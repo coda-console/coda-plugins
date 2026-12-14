@@ -408,36 +408,45 @@ export const canRestore = (text, last) => text.trim() === '' && Boolean(last);
 export const isRestore = (event, text, last) => event.key === 'ArrowUp' && !event.isComposing && event.keyCode !== 229 && canRestore(text, last);
 
 /**
- * 管家目录准备的结果：`open` 去控制面签，`reused` 去控制面签并留着「重新发起」（复用的那条可能已被拒，重发要带 force），
- * `done` 目录已就绪无事可做，`error` 展示 `text`（`force` 为重试时要带 force）。
+ * 管家目录准备的结果。排进控制面只是提议，要本人签署才会创建目录，绝不当成已批准：
+ * `open` 新排了一条待签、`reused` 查到匹配待签，都去控制面签；`unconfirmed` 只记得旧编号，先手动核对；
+ * `done` 目录已就绪无事可做；`rejected` 控制面明确拒绝、`error` 没有发起（读不到目录或待签、没发出去等），都展示 `text` 并可重试（`force` 为重试时要带 force）；
+ * `unknown` 不知道有没有排上，展示 `text`，先去控制面核对，再试只走不带 force 的安全重入（先查待签、复用已有的那条）。
  */
 export function preparedOutcome(message) {
   if (message?.ok === true) {
     if (message.status === 'pending') return { kind: 'open' };
-    if (message.status === 'reused') return { kind: 'reused', force: message.canForce === true };
+    if (message.status === 'reused' || message.status === 'unconfirmed') return { kind: message.status, force: message.canForce === true };
     if (message.status === 'exists') return { kind: 'done' };
   }
-  return { kind: 'error', text: message?.error?.message || '准备没有成功，请重试', force: message?.canForce === true };
+  const text = message?.error?.message || '准备没有成功，请重试';
+  if (message?.status === 'unknown') return { kind: 'unknown', text, force: false };
+  return { kind: message?.status === 'rejected' ? 'rejected' : 'error', text, force: message?.canForce === true };
 }
 
 export const PREPARE_WAIT = 20000;
 
 /**
  * 准备管家目录的一次请求：`send(message)` 发出（被拒就抛），`setTimer`/`clearTimer` 是时钟，`done(outcome)` 收结果（同 preparedOutcome）。
- * 发送失败或等不到回复（wait 毫秒）都以 error 收场，force 为 false：没发出去或不知道有没有排上，不强制重提。
+ * 发送失败以 error 收场（没发出去）；等不到回复（wait 毫秒）是 unknown（不知道有没有排上）；force 都为 false，不强制重提。
+ * 每一轮带自己的 `request` 序号，main.mjs 原样回显：只有当前这一轮还在等时，它的计时、发送失败与回复才收场；旧一轮的、收场后或 `stop()` 后到的一律不算。
+ * `stop()`：目录已就绪，不再等这一轮。
  */
 export function prepareFlow({ send, setTimer, clearTimer, done, wait = PREPARE_WAIT }) {
-  let timer = null;
+  let timer = null, round = 0;
+  const waiting = request => timer !== null && request === round;
   const finish = outcome => { clearTimer(timer); timer = null; done(outcome); };
   return {
     async start(force) {
       if (timer !== null) clearTimer(timer);
-      const mine = timer = setTimer(() => { if (timer === mine) finish({ kind: 'error', text: '等了很久没有回音，请重试', force: false }); }, wait);
-      try { await send({ type: 'prepareProject', ...(force ? { force: true } : {}) }); } catch (error) {
-        if (timer === mine) finish({ kind: 'error', text: `没发出去：${error?.message ?? error}`, force: false });
+      const request = ++round;
+      timer = setTimer(() => { if (waiting(request)) finish({ kind: 'unknown', text: '等了很久没有回音', force: false }); }, wait);
+      try { await send({ type: 'prepareProject', request, ...(force ? { force: true } : {}) }); } catch (error) {
+        if (waiting(request)) finish({ kind: 'error', text: `没发出去：${error?.message ?? error}`, force: false });
       }
     },
-    reply(message) { if (timer !== null) finish(preparedOutcome(message)); },
+    reply(message) { if (waiting(message?.request)) finish(preparedOutcome(message)); },
+    stop() { clearTimer(timer); timer = null; },
   };
 }
 

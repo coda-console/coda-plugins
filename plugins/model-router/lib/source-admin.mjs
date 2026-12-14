@@ -1,7 +1,8 @@
 // 流式服务 `source-admin`：管理页原地增删改本机 Sources 的 HTTP 入口。只给本机与已配对的客户端（管理页）调用，别的后端与插件一律 403；响应一律 JSON、no-store，绝不回显 API Key。
 //   GET  /sources          → { sources: [...] }
 //   POST /sources          → 新建或更新（body 是 Source 配置，加 apiKeyAction: keep|set|clear 与 set 时的 apiKey；createOnly: true 时 id 已有就回 400，不覆盖；expectedRevision 给了就要求现存条目的 configRevision 与之相等，否则 409），回完整条目
-//   POST /sources/delete   → { id }
+//   POST /sources/delete   → { target: { id, expectedRevision } }：条件删除，持有机上这条的 configRevision 与之相等才删，否则 409、什么也没动；
+//                            只带 target、不带顶层 id（旧版持有机只认顶层 id，收到它会回 404 而不会无条件删）。旧客户端的 { id } 照旧无条件删除。
 //   POST /sources/models   → { id }（已保存的）或 { source, apiKey? }（临时配置，Key 不落盘），回 { ids }
 //   POST /sources/test     → { id }（已保存的）或 { source, apiKey? }（临时配置，Key 不落盘），回 { ok, status, models?, latencyMs, error? }
 export const MAX_BODY = 256 * 1024;
@@ -37,9 +38,17 @@ export function sourceAdmin(service, log = () => {}) {
       const { apiKeyAction, apiKey, createOnly, expectedRevision, ...config } = body;
       return respond(200, await service.save(config, { apiKeyAction, apiKey, createOnly, expectedRevision }));
     },
-    async '/sources/delete'({ id }) {
-      const gone = typeof id === 'string' ? await service.remove(id) : null;
-      return gone ? respond(200, { ...gone, deleted: true }) : missing(id);
+    async '/sources/delete'({ target, ...rest }) {
+      if (target === undefined) {
+        const gone = typeof rest.id === 'string' ? await service.remove(rest.id) : null;
+        return gone ? respond(200, { ...gone, deleted: true }) : missing(rest.id);
+      }
+      if (Object.keys(rest).length) throw new TypeError('条件删除只收 target，不能再带顶层 id 等字段');
+      if (target === null || typeof target !== 'object' || Array.isArray(target) || Object.keys(target).some(key => key !== 'id' && key !== 'expectedRevision')) throw new TypeError('target 须为只含 id 与 expectedRevision 的对象');
+      if (typeof target.id !== 'string') throw new TypeError('target.id 须为字符串');
+      if (!Number.isSafeInteger(target.expectedRevision) || target.expectedRevision < 1) throw new TypeError('target.expectedRevision 须为正整数');
+      const gone = await service.remove(target.id, { expectedRevision: target.expectedRevision });
+      return gone ? respond(200, { ...gone, deleted: true }) : missing(target.id);
     },
     async '/sources/models'({ id, source, apiKey }) {
       if (source !== undefined) return respond(200, { ids: await upstream(service.trial(source, apiKey)) });

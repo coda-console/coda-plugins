@@ -22,7 +22,7 @@ export async function activate(coda) {
       view.onMessage(async message => {
         const name = message?.type;
         if (!Object.hasOwn(actions, name) || typeof message.rid !== 'string') return;
-        try { view.postMessage({ type: 'reply', rid: message.rid, ok: true, value: await actions[name](message) }); }
+        try { view.postMessage({ type: 'reply', rid: message.rid, ok: true, value: await actions[name](message, { fromView: true }) }); }
         catch (e) { view.postMessage({ type: 'reply', rid: message.rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
       });
     },

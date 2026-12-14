@@ -185,14 +185,15 @@ test('轻点按目录状态分支：ready 在 Mac 开输入框、在 iPhone 直�
   assert.equal(tapped({ status: 'ready' }, { tucked: 'left', panel: 'menu' }), 'untuck', '半藏的先探出');
 });
 
-test('准备管家目录的结果：新排上去控制面，复用的去控制面并可强制重新发起，出错展示并允许重试', () => {
+test('准备管家目录的结果：新排上去控制面，复用的去控制面并可强制重新发起；明确拒绝、没发起与结果不明分开，都不强制', () => {
   assert.deepEqual(preparedOutcome({ ok: true, status: 'pending', actionId: 'a' }), { kind: 'open' });
   assert.deepEqual(preparedOutcome({ ok: true, status: 'reused', actionId: 'a', canForce: true }), { kind: 'reused', force: true });
   assert.deepEqual(preparedOutcome({ ok: true, status: 'exists' }), { kind: 'done' });
   assert.deepEqual(preparedOutcome({ ok: false, status: 'error', error: { message: '读不到控制面的待签' } }), { kind: 'error', text: '读不到控制面的待签', force: false },
     '查不到待签就不知道排没排着，重试不强制');
-  assert.equal(preparedOutcome({ ok: false, status: 'rejected', error: { message: '没有权限' } }).kind, 'error');
-  assert.equal(preparedOutcome({ ok: false, status: 'unknown', error: { message: '请到控制面页确认' } }).text, '请到控制面页确认');
+  assert.deepEqual(preparedOutcome({ ok: false, status: 'rejected', error: { message: '没有权限' } }), { kind: 'rejected', text: '没有权限', force: false });
+  assert.deepEqual(preparedOutcome({ ok: false, status: 'unknown', error: { message: '请到控制面页确认' } }), { kind: 'unknown', text: '请到控制面页确认', force: false },
+    '不知道排没排上：再试只走不带 force 的安全重入');
   assert.equal(preparedOutcome({ ok: false, status: 'error' }).text, '准备没有成功，请重试');
 });
 
@@ -666,36 +667,62 @@ test('气泡从高缩到矮时 place 返回空：恢复旧摆位后画出的气�
   assert.deepEqual(landing(flipped, [sizeOf(flipped.rect)]).caret, { x: flipped.caret, y: flipped.bubble.y });
 });
 
-test('准备管家目录：发送被拒或等不到回复都以错误收场，可以重试；回复先到则不再超时', async () => {
-  const timers = new Map(), sent = [], done = [];
-  let id = 0, fail = null;
-  const flow = () => prepareFlow({ send: async message => { sent.push(message); if (fail) throw fail; },
+const prepareSetup = () => {
+  const timers = new Map(), sent = [], done = [], sends = [];
+  let id = 0;
+  const flow = prepareFlow({ send: message => { sent.push(message); const d = {}; sends.push(new Promise((resolve, reject) => Object.assign(d, { resolve, reject }))); sends.at(-1).d = d; return sends.at(-1); },
     setTimer: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearTimer: handle => timers.delete(handle), done: outcome => done.push(outcome) });
-  const f = flow();
-  fail = new Error('页面已断开');
-  await f.start(false);
+  return { flow, timers, sent, done, sends };
+};
+
+test('准备管家目录：发送被拒是没发起、等不到回复是结果不明，都可以再试；回复先到则不再超时', async () => {
+  const { flow: f, timers, sent, done, sends } = prepareSetup();
+  const first = f.start(false);
+  sends[0].d.reject(new Error('页面已断开'));
+  await first;
   assert.deepEqual(done.pop(), { kind: 'error', text: '没发出去：页面已断开', force: false });
   assert.equal(timers.size, 0, '发送失败后超时被撤掉');
-  fail = null;
-  await f.start(true);
-  assert.deepEqual(sent.at(-1), { type: 'prepareProject', force: true });
+  f.start(true);
+  assert.deepEqual(sent.at(-1), { type: 'prepareProject', request: 2, force: true });
   assert.equal([...timers.values()][0].ms, 20000);
   [...timers.values()][0].fn();                                            // 一直没有回复
-  assert.equal(done.pop().kind, 'error');
+  assert.deepEqual(done.pop(), { kind: 'unknown', text: '等了很久没有回音', force: false });
   assert.equal(timers.size, 0);
-  f.reply({ ok: true, status: 'pending', actionId: 'a' });
+  f.reply({ request: 2, ok: true, status: 'pending', actionId: 'a' });
   assert.equal(done.length, 0, '超时后迟到的回复不再处理');
-  await f.start(false);
-  assert.deepEqual(sent.at(-1), { type: 'prepareProject' });
-  f.reply({ ok: true, status: 'pending', actionId: 'a' });
+  f.start(false);
+  assert.deepEqual(sent.at(-1), { type: 'prepareProject', request: 3 });
+  f.reply({ request: 3, ok: true, status: 'pending', actionId: 'a' });
   assert.deepEqual(done.pop(), { kind: 'open' });
   assert.equal(timers.size, 0);
-  f.reply({ ok: false, status: 'error' });
+  f.reply({ request: 3, ok: false, status: 'error' });
   assert.equal(done.length, 0, '没有在等的时候回复被忽略');
-  await f.start(false); await f.start(false);                              // 重复开始只留一个计时
+  f.start(false); f.start(false);                                          // 重复开始只留一个计时
   assert.equal(timers.size, 1);
 });
 
+test('准备管家目录的轮次：旧一轮的计时、发送失败与迟到回复都结束不了新一轮；只有回显当前 request 的回复算数；stop 后什么也不收', async () => {
+  const { flow: f, timers, done, sends } = prepareSetup();
+  f.start(false);                                                          // 第 1 轮：一直在发
+  const [old] = [...timers.values()];
+  f.start(false);                                                          // 第 2 轮开始，第 1 轮作废
+  old.fn();                                                                // 第 1 轮的计时（宿主没撤掉也一样）
+  sends[0].d.reject(new Error('断了'));                                    // 第 1 轮的发送失败
+  await flush();
+  f.reply({ request: 1, ok: true, status: 'pending', actionId: 'old' });  // 第 1 轮迟到的回复
+  f.reply({ ok: true, status: 'pending', actionId: 'none' });             // 没带 request 的
+  assert.equal(done.length, 0, 'round 2 is still waiting');
+  assert.equal(timers.size, 1);
+  f.reply({ request: 2, ok: false, status: 'unknown', error: { message: '不明' } });
+  assert.deepEqual(done.pop(), { kind: 'unknown', text: '不明', force: false });
+  f.start(false);                                                          // 第 3 轮：目录已就绪
+  f.stop();
+  assert.equal(timers.size, 0, 'the wait is over');
+  sends[2].d.reject(new Error('断了'));
+  await flush();
+  f.reply({ request: 3, ok: true, status: 'pending', actionId: 'late' });
+  assert.equal(done.length, 0, 'nothing after stop');
+});
 
 // MARK: 帧图加载、半藏露出的那一截、启动不卡屏幕列表
 

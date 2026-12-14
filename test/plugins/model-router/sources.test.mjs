@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/model-router/main.mjs';
-import { PROTOCOLS, normalizeSource, requestHeaders } from '../../../plugins/model-router/lib/protocols.mjs';
+import { PROTOCOLS, normalizeSource, publicConfig, requestHeaders } from '../../../plugins/model-router/lib/protocols.mjs';
 import { MAX_BODY } from '../../../plugins/model-router/lib/source-admin.mjs';
 import { SourceStore } from '../../../plugins/model-router/lib/source-store.mjs';
+import { SourceService } from '../../../plugins/model-router/lib/source-service.mjs';
 import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { createHarness, json, settle, upstream, waitFor } from './harness.mjs';
 
@@ -93,6 +94,53 @@ test('协议校验：非法 id、name、protocol、baseUrl、authMode、headers�
   for (const [input, pattern] of cases) assert.match(problemOf(input) ?? '', pattern, JSON.stringify(input)?.slice(0, 120));
   assert.equal(normalizeSource(base({ authMode: 'none' })).problem, undefined);
   assert.equal(normalizeSource(base({ models: [] })).problem, undefined);
+});
+
+test('extraBody 根为 0，对象成员与数组元素在 16 层可用，17 层先报深度，兄弟按原顺序深度优先', () => {
+  const check = extraBody => problemOf(base({ extraBody }));
+  const depth = 'extraBody 嵌套超过 16 层', finite = 'extraBody 含非有限数字';
+  for (const wrap of [value => ({ value }), value => [value]]) {
+    for (let value of [null, false, 1, 'x', {}, []]) {
+      for (let i = 1; i < 16; i++) value = wrap(value);
+      assert.equal(check({ value }), undefined);
+      assert.equal(check({ value: wrap(value) }), depth);
+    }
+  }
+  const nested = leaf => {
+    for (let i = 0; i < 16; i++) leaf = [leaf];
+    return leaf;
+  };
+  assert.equal(check({ deep: nested(Infinity) }), depth);
+  assert.equal(check({ deep: nested(0), overflow: Infinity }), depth);
+  assert.equal(check({ overflow: Infinity, deep: nested(0) }), finite);
+  assert.equal(check({ items: [{ bad: '\ud800' }, Infinity] }), 'extraBody 含不合法的字符串');
+  assert.equal(check({ items: [Infinity, { bad: '\ud800' }] }), finite);
+  assert.match(problemOf(base({ headers: { 'x-a': 1 }, extraBody: { deep: nested(Infinity) } })), /^headers\.x-a /);
+});
+
+test('共用规整：持有机存下的公开配置就是 normalizeSource 的结果，publicConfig 只取配置字段；拿掉 Buffer 后校验、按字节的上限与拒绝语义照旧', t => {
+  const input = base({ name: ' 名 ', baseUrl: 'https://x.com/v1/', authMode: 'header', authHeader: 'X-K', models: [' a', 'a '], headers: { 'X-Org': 'o' }, capabilities: ['text', 'text'] });
+  const store = new SourceStore(tempDir(t));
+  const record = store.save(input, { apiKeyAction: 'set', apiKey: KEY });
+  assert.deepEqual(publicConfig(record), normalizeSource(input).source);
+  assert.deepEqual(Object.keys(record).filter(key => !Object.hasOwn(publicConfig(record), key)).sort(), ['configRevision', 'keySet', 'updatedAt']);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+  delete globalThis.Buffer;
+  t.after(() => Object.defineProperty(globalThis, 'Buffer', saved));
+  assert.deepEqual(normalizeSource(input).source, publicConfig(record));
+  // 按 UTF-8 字节算：41 个 200 字的汉字型号是 1 + 41 × 603 = 24724 字节，超 24 KiB（按字符只有 8324）；40 个是 24121 字节，照收。
+  const models = n => Array.from({ length: n }, (_, i) => '汉'.repeat(199) + String.fromCharCode(0x4e00 + i));
+  assert.match(problemOf(base({ models: models(41) })) ?? '', /models 序列化后至多 24576 字节/);
+  assert.equal(problemOf(base({ models: models(40) })), undefined);
+  // extraBody {"a":"…"}：8 + 3 × 5458 + 2 = 16384 字节恰好到上限，多一个字节就拒绝。
+  const fill = '汉'.repeat(5458);
+  assert.equal(problemOf(base({ extraBody: { a: `${fill}xx` } })), undefined);
+  assert.match(problemOf(base({ extraBody: { a: `${fill}xxx` } })) ?? '', /extraBody 序列化后至多 16384 字节/);
+  // 未知字段（含读回条目才有的 keySet、configRevision）在校验时拒绝，不被丢掉；大小写不同的重复请求头拒绝，不合并。
+  assert.match(problemOf({ ...input, keySet: true }) ?? '', /不认识 keySet/);
+  assert.match(problemOf(record) ?? '', /不认识 configRevision/);
+  assert.match(problemOf(base({ headers: { 'X-A': 'a', 'x-a': 'b' } })) ?? '', /headers 的头 x-a 重复/);
+  assert.throws(() => store.save(base({ headers: { 'X-A': 'a', 'x-a': 'b' } })), /重复/);
 });
 
 test('requestHeaders：鉴权按协议默认与 authMode，Key 为 null 或 none 不带鉴权头', () => {
@@ -643,4 +691,73 @@ test('SourceStore：文件系统错误只留错误码，不带路径（写密文
   const message = messageOf(() => store.delete('main'));
   assert.match(message, /^删除本地 API Key 失败（[A-Z_]+）$/);
   assert.equal(message.includes(dir), false);
+});
+
+// 条件删除：管理页的删除只发 { target: { id, expectedRevision } }，绑定用户确认时看到的配置版本。
+const target = (id, expectedRevision) => ({ method: 'POST', body: { target: { id, expectedRevision } } });
+
+test('source-admin 条件删除：确认后同 id 删了又重建、或被更新，旧确认一律 409 且什么也没动；用当前版本才删；旧客户端的 { id } 照旧无条件删', async t => {
+  const h = await start(t);
+  await save(h, base(), { apiKeyAction: 'set', apiKey: KEY });   // 用户确认时看到的是第 1 版
+  const keyFile = join(h.state, 'source-secrets', 'main.key'), NEW = 'sk-NEW-9876543210';
+  assert.equal((await h.admin('/sources/delete', { method: 'POST', body: { id: 'main' } })).response.status, 200, '旧客户端 { id }：无条件删');
+  const rebuilt = await save(h, base({ name: '重建的' }), { apiKeyAction: 'set', apiKey: NEW });
+  assert.equal(rebuilt.configRevision, 2, '重建从已删的最高版本往上续');
+  const intact = async (revision, name) => {
+    assert.deepEqual((await h.admin('/sources')).body.sources.map(item => [item.id, item.name, item.configRevision, item.keySet]), [['main', name, revision, true]]);
+    assert.equal(readFileSync(keyFile, 'utf8'), NEW);
+    assert.deepEqual((await h.recordsOf(SOURCE)).map(({ id, spec }) => [id, spec.configRevision]), [[rebuilt.recordId, revision]]);
+  };
+  const stale = await h.admin('/sources/delete', target('main', 1));
+  assert.equal(stale.response.status, 409);
+  assert.match(stale.body.error.message, /已不是确认删除时的配置第 1 版/);
+  await intact(2, '重建的');
+  await save(h, base({ name: '又改了' }));   // 第 3 版
+  assert.equal((await h.admin('/sources/delete', target('main', 2))).response.status, 409, '确认后被更新');
+  await intact(3, '又改了');
+  assert.deepEqual((await h.admin('/sources/delete', target('main', 3))).body, { id: 'main', recordId: rebuilt.recordId, deleted: true });
+  assert.deepEqual((await h.admin('/sources')).body.sources, []);
+  assert.equal(existsSync(keyFile), false);
+  assert.equal((await h.recordsOf(SOURCE)).length, 0);
+  assert.equal((await h.admin('/sources/delete', target('main', 3))).response.status, 404);
+});
+
+test('source-admin 条件删除：参数严格校验，非法一律 400 且什么也没动', async t => {
+  const h = await start(t);
+  await save(h, base(), { apiKeyAction: 'set', apiKey: KEY });
+  for (const body of [
+    { id: 'main', target: { id: 'main', expectedRevision: 1 } },   // 同时带顶层 id
+    { target: { id: 'main', expectedRevision: 1 }, force: true },
+    { target: null }, { target: [] }, { target: 'main' },
+    { target: { id: 'main' } }, { target: { id: 'main', expectedRevision: 0 } }, { target: { id: 'main', expectedRevision: '1' } }, { target: { id: 'main', expectedRevision: 1.5 } },
+    { target: { id: 1, expectedRevision: 1 } }, { target: { expectedRevision: 1 } }, { target: { id: 'main', expectedRevision: 1, name: 'x' } },
+  ]) assert.equal((await h.admin('/sources/delete', { method: 'POST', body })).response.status, 400, JSON.stringify(body));
+  assert.equal((await h.admin('/sources')).body.sources.length, 1);
+  assert.equal(readFileSync(join(h.state, 'source-secrets', 'main.key'), 'utf8'), KEY);
+  assert.equal((await h.recordsOf(SOURCE)).length, 1);
+});
+
+test('SourceService.remove 条件删除在串行区里核对：排队期间版本变了就 409，不撤记录、不动 Key 与配置；版本相符才撤记录再删', async t => {
+  const dir = tempDir(t), deletes = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const coda = { replace: async () => [], put: async ref => { await gate; return { id: `rec-${ref.key}` }; }, delete: async ref => { deletes.push(ref.key); } };
+  const service = new SourceService(coda, { dir });
+  await service.start();
+  service.store.save(base(), { apiKeyAction: 'set', apiKey: KEY });   // 第 1 版（直接落盘，不占串行区）
+  const busy = service.save(base({ id: 'other' }));                    // 占住串行区：发记录卡在 gate
+  const update = service.save(base({ name: '排队中改名' }));            // 排在后面，会把 main 升到第 2 版
+  assert.equal(service.list().find(item => item.id === 'main').configRevision, 1, '发删除时还是第 1 版');
+  const removing = service.remove('main', { expectedRevision: 1 });
+  release();
+  await busy;
+  assert.equal((await update).configRevision, 2);
+  await assert.rejects(removing, error => error.status === 409);
+  assert.deepEqual(deletes, [], '没撤记录');
+  assert.equal(service.store.readSecret('main'), KEY);
+  assert.equal(service.list().find(item => item.id === 'main').name, '排队中改名');
+  assert.deepEqual(await service.remove('main', { expectedRevision: 2 }), { id: 'main', recordId: 'rec-main' });
+  assert.deepEqual(deletes, ['main']);
+  assert.equal(service.store.has('main'), false);
+  assert.equal(service.store.readSecret('main'), null);
 });

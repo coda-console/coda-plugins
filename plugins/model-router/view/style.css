@@ -90,3 +90,7 @@ select { flex: 1 1 180px; }
 .field input[type="text"], .field input[type="password"], .field select, .field textarea { width: 100%; padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); border-radius: 8px; background: var(--coda-background, Canvas); }
 .field textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: .9em; }
 .form .check { margin: 4px 10px 4px 0; }
+/* 表单底栏与二次确认：左「取消」，右具体动作。 */
+.line.bar { justify-content: space-between; }
+.confirm { margin-top: 6px; }
+.confirm > p { margin-bottom: 6px; }

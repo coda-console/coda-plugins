@@ -79,9 +79,13 @@ const PROXY_STATUS = { available: 'active', missing: 'revoked', author: 'revoked
 
 // 远程执行授出：正本在网关机（读到它的成员机 B），撤权只能交给 B；目标实际所在的持有机是 target.owner。
 // 个人好友（granteePerson 为 true）才归入全空间个人好友；false 或证实不了的 null 一律按 B 单机归属。
-function execOut(member, grant, friends, members) {
+export function execGrantFriend(member, grant, friends) {
   const person = grant.granteePerson === true ? friendOnMember(friends, member, { author: grant.friend }) : null;
-  const friend = person?.identityKind === 'person' ? person : machineFriend(friends, member.id, grant.friend);
+  return person?.identityKind === 'person' ? person : machineFriend(friends, member.id, grant.friend);
+}
+
+function execOut(member, grant, friends, members) {
+  const friend = execGrantFriend(member, grant, friends);
   const status = grant.revokedAt !== undefined && grant.status !== 'revoking' ? 'revoked' : member.offline ? 'gateway_unreachable' : EXEC_STATUS[grant.status] ?? 'active';
   const holder = grant.target.owner ?? member.id;
   return row({ type: 'exec', direction: 'out', grantId: grant.grant, friend, status,

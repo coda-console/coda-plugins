@@ -13,4 +13,5 @@ export const fill = (node, ...children) => node.replaceChildren(...children.flat
 export const message = error => String(error?.message ?? error);
 export const empty = (text, small) => h('p', { class: small ? 'empty small' : 'empty' }, text);
 export const tag = (text, kind) => h('span', { class: `tag${kind ? ` ${kind}` : ''}` }, text);
-export const act = (text, onclick, extra = {}) => h('button', { class: 'act', onclick, ...extra }, text);
+// 一律 type="button"：页面里没有表单提交，文本框里按回车不会触发任何按钮。
+export const act = (text, onclick, extra = {}) => h('button', { class: 'act', type: 'button', onclick, ...extra }, text);

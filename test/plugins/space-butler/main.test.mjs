@@ -39,7 +39,7 @@ function host({ projects = [], threads = [], live = threads.map(entry => entry.i
       if (queue instanceof Error) throw queue;
       if (pages) { const at = Number(input.cursor ?? 0); return { actions: pages[at], ...(at + 1 < pages.length ? { next: String(at + 1) } : {}) }; }
       assert.deepEqual(input, { state: 'pending' });
-      return { actions: queue };
+      return { actions: typeof queue === 'function' ? await queue() : queue };
     },
     call: async (ref, operation, input) => { calls.push({ ref, operation, input }); return invoke ? invoke() : { actionId: 'a1', state: 'pending' }; },
   };
@@ -95,10 +95,10 @@ test('a configured directory that is gone falls back to the only qualified one, 
 test('a configured directory that is gone with nothing to fall back to is missing, and prepare proposes one', async t => {
   const { h, page, state } = await started({ projects: [project('p9', '别的', { tags: ['coda-admin'] })], settings: { 'space-butler.project': 'gone' } }, t);
   assert.deepEqual(state().project, { status: 'missing', staleProjectId: 'gone' });
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 1);
-  assert.deepEqual(page.got.at(-1), { type: 'prepared', ok: true, status: 'pending', actionId: 'a1' });
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
 });
 
 test('with nothing configured the tagged empty directory is found, then the one named 空间管家', async t => {
@@ -130,33 +130,62 @@ test('no directory is missing', async t => {
 test('prepare proposes the directory once, and the approved directory turns it ready', async t => {
   const { h, page, state } = await started({}, t);
   const prepared = () => page.got.filter(m => m.type === 'prepared').at(-1);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.deepEqual(h.calls, [{ ref: { kind: 'coda/control@1', id: 'm1' }, operation: 'invoke', input: {
     kind: 'coda/machine@1', id: 'm1', operation: 'create-project', input: { provider: 'empty', name: '空间管家', tags: ['space-butler', 'coda-admin'] },
     reason: '准备一个可使用控制面工具的管家会话目录', mode: 'propose' } }]);
-  assert.deepEqual(prepared(), { type: 'prepared', ok: true, status: 'pending', actionId: 'a1' });
+  assert.deepEqual(prepared(), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   h.queue([proposal('a1')]);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 1, 'already queued: not queued again');
-  assert.deepEqual(prepared(), { type: 'prepared', ok: true, status: 'reused', actionId: 'a1', canForce: true });
+  assert.deepEqual(prepared(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true });
   h.put('coda/project@1', GOOD);
   assert.equal(state().project.status, 'ready');
 });
 
+for (const [entry, ready] of [[GOOD, true], [project('p2', '别的', { tags: ['coda-admin'] }), false]]) {
+  test(`prepare receives ${ready ? 'the butler directory' : 'an unrelated project'} while reading pending actions`, async t => {
+    const pending = Promise.withResolvers();
+    const actions = t.mock.fn(() => pending.promise);
+    const { h, page, state } = await started({ actions }, t);
+    const reply = page.tell({ type: 'prepareProject', request: 28 });
+    await tick();
+    assert.equal(actions.mock.callCount(), 1);
+    h.put('coda/project@1', entry);
+    assert.equal(state().project.status, ready ? 'ready' : 'missing');
+    pending.resolve([]);
+    await reply;
+    assert.equal(actions.mock.callCount(), 1);
+    assert.equal(h.calls.length, ready ? 0 : 1);
+    assert.deepEqual(page.got.at(-1), ready
+      ? { type: 'prepared', request: 28, ok: true, status: 'exists', project: state().project }
+      : { type: 'prepared', request: 28, ok: true, status: 'pending', actionId: 'a1' });
+  });
+}
+
+test('two rounds pressed together share one proposal, and each reply carries its own request', async t => {
+  const { h, page } = await started({}, t);
+  page.tell({ type: 'prepareProject', request: 1 });
+  page.tell({ type: 'prepareProject', request: 2 });
+  await tick();
+  assert.equal(h.calls.length, 1, 'still proposed once');
+  assert.deepEqual(page.got.filter(m => m.type === 'prepared').map(m => [m.request, m.status, m.actionId]), [[1, 'pending', 'a1'], [2, 'pending', 'a1']]);
+});
+
 test('an action already queued by an earlier run is reused', async t => {
   const { h, page } = await started({ actions: [proposal('old')] }, t);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 0);
-  assert.deepEqual(page.got.at(-1), { type: 'prepared', ok: true, status: 'reused', actionId: 'old', canForce: true });
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'old', canForce: true });
 });
 
 test('prepare reads the directories again first and does nothing when one is there', async t => {
   const { h, page } = await started({}, t);
   h.put('coda/project@1', GOOD);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 0);
   assert.equal(page.got.at(-1).status, 'exists');
@@ -165,17 +194,26 @@ test('prepare reads the directories again first and does nothing when one is the
 
 test('a refused or failed proposal is reported', async t => {
   const refused = await started({ invoke: () => { throw Object.assign(new Error('没有权限'), { code: 'forbidden' }); } }, t);
-  refused.page.tell({ type: 'prepareProject' });
+  refused.page.tell({ type: 'prepareProject', request: 7 });
   await tick();
-  assert.deepEqual(refused.page.got.at(-1), { type: 'prepared', ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
+  assert.deepEqual(refused.page.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
   deactivate();
-  const broken = await started({ invoke: () => { throw new Error('断了'); } }, t);
-  broken.page.tell({ type: 'prepareProject' });
+  const unsent = await started({ invoke: () => { throw Object.assign(new Error('控制面没就绪'), { code: 'unavailable', effects: 'none' }); } }, t);
+  unsent.page.tell({ type: 'prepareProject', request: 7 });
   await tick();
-  assert.equal(broken.page.got.at(-1).status, 'error');
+  assert.deepEqual(unsent.page.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'error', error: { code: 'unavailable', message: '控制面没就绪' } },
+    'surely not invoked: a plain error, retried directly');
   deactivate();
+  for (const failure of [new Error('断了'), Object.assign(new Error('超时'), { code: 'timeout' }), Object.assign(new Error('只做了一部分'), { code: 'error', effects: 'some' })]) {
+    const broken = await started({ invoke: () => { throw failure; } }, t);
+    broken.page.tell({ type: 'prepareProject', request: 7 });
+    await tick();
+    assert.deepEqual(broken.page.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'unknown', error: { code: failure.code ?? 'error', message: failure.message } },
+      `${failure.message}: it may have reached the control plane`);
+    deactivate();
+  }
   const unknown = await started({ invoke: () => ({ state: 'completed' }) }, t);
-  unknown.page.tell({ type: 'prepareProject' });
+  unknown.page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(unknown.page.got.at(-1).status, 'unknown');
 });
@@ -255,22 +293,22 @@ test('without a butler directory there are no threads, and stopping lets every s
 
 test('a queue that does not show our own action does not let it be proposed twice, until the queue is empty again', async t => {
   const { h, page } = await started({ count: 0 }, t);
-  const prepare = async () => { page.tell({ type: 'prepareProject' }); await tick(); return page.got.at(-1); };
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'pending', actionId: 'a1' });
+  const prepare = async () => { page.tell({ type: 'prepareProject', request: 7 }); await tick(); return page.got.at(-1); };
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   h.count(1);
   h.watched('coda/control@1', { type: 'MODIFIED', id: 'm1' });
   await tick();
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the host listed nothing: ours is remembered');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the host listed nothing: ours is remembered');
   assert.equal(h.calls.length, 1);
   h.count(0);
   h.watched('coda/control@1', { type: 'MODIFIED', id: 'm1' });
   await tick();
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'pending', actionId: 'a1' });
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   assert.equal(h.calls.length, 2, 'nothing waits any more: proposed again');
   h.count(1);
   h.watched('coda/control@1', { type: 'MODIFIED', id: 'm1' });
   await tick();
-  page.tell({ type: 'prepareProject', force: true });
+  page.tell({ type: 'prepareProject', request: 7, force: true });
   await tick();
   assert.equal(h.calls.length, 3, 'forced');
 });
@@ -279,13 +317,13 @@ test('only our own proposal in the queue is reused, wherever its page is', async
   const others = [proposal('x1', { provider: 'path' }), proposal('x2', { tags: ['coda-admin'] }), proposal('x3', { name: '别的' }),
     proposal('x4', {}, { machine: 'm2' }), proposal('x5', {}, { state: 'running' }), { ...proposal('x6'), operation: 'set-plugin-tags' }];
   const { h, page } = await started({ pages: [others, [proposal('mine')]] }, t);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 0);
-  assert.deepEqual(page.got.at(-1), { type: 'prepared', ok: true, status: 'reused', actionId: 'mine', canForce: true });
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'mine', canForce: true });
   deactivate();
   const none = await started({ pages: [others, others.slice(0, 1)] }, t);
-  none.page.tell({ type: 'prepareProject' });
+  none.page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(none.h.calls.length, 1, 'a look-alike is not ours');
 });
@@ -294,21 +332,21 @@ test('a directory list that cannot be read again keeps what is known and tells t
   const { h, page, state } = await started({ projects: [GOOD] }, t);
   assert.equal(state().project.status, 'ready');
   h.failList(Object.assign(new Error('忙'), { code: 'busy' }));
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
-  assert.deepEqual(page.got.at(-1), { type: 'prepared', ok: false, status: 'error', error: { code: 'busy', message: '读不到本机的目录：忙' } });
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'error', error: { code: 'busy', message: '读不到本机的目录：忙' } });
   assert.equal(h.calls.length, 0);
   assert.equal(state().project.status, 'ready', 'the known directories stay');
 });
 
 test('a second press before the new count has been heard reads it afresh and does not queue again', async t => {
   const { h, page } = await started({ count: 0 }, t);
-  const prepare = async () => { page.tell({ type: 'prepareProject' }); await tick(); return page.got.at(-1); };
+  const prepare = async () => { page.tell({ type: 'prepareProject', request: 7 }); await tick(); return page.got.at(-1); };
   assert.equal((await prepare()).actionId, 'a1');
   h.count(1);
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the count held in memory is still the old 0');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the count held in memory is still the old 0');
   h.count(new Error('unsupported'));
-  assert.equal((await prepare()).status, 'reused', 'an unknown count is not an empty queue');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'an unknown count is not an empty queue');
   assert.equal(h.calls.length, 1);
   h.count(0);
   assert.equal((await prepare()).status, 'pending');
@@ -317,33 +355,36 @@ test('a second press before the new count has been heard reads it afresh and doe
 
 test('a pending list that cannot be read is an error, and nothing is proposed', async t => {
   const { h, page } = await started({ actions: Object.assign(new Error('断了'), { code: 'unavailable' }) }, t);
-  page.tell({ type: 'prepareProject' });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
   assert.equal(h.calls.length, 0, 'not knowing what waits is not an empty queue');
-  assert.deepEqual(page.got.at(-1), { type: 'prepared', ok: false, status: 'error', error: { code: 'unavailable', message: '读不到控制面的待签：断了' } });
+  assert.deepEqual(page.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'error', error: { code: 'unavailable', message: '读不到控制面的待签：断了' } });
 });
 
 test('after ours is turned down while other actions still wait, force proposes it again', async t => {
   const { h, page } = await started({ count: 0 }, t);
-  const prepare = async (force) => { page.tell({ type: 'prepareProject', ...(force ? { force: true } : {}) }); await tick(); return page.got.at(-1); };
+  const prepare = async (force) => { page.tell({ type: 'prepareProject', request: 7, ...(force ? { force: true } : {}) }); await tick(); return page.got.at(-1); };
   assert.equal((await prepare()).status, 'pending');
   h.queue([proposal('x1', { name: '别的' })]);
   h.count(1);
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'turned down, yet another one keeps the queue from emptying');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'turned down, yet another one keeps the queue from emptying');
   assert.equal(h.calls.length, 1);
-  assert.deepEqual(await prepare(true), { type: 'prepared', ok: true, status: 'pending', actionId: 'a1' });
+  assert.deepEqual(await prepare(true), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   assert.equal(h.calls.length, 2, 'forced: queued again');
+  h.queue([proposal('matched')]);
+  assert.deepEqual(await prepare(true), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'matched', canForce: true });
+  assert.equal(h.calls.length, 2, 'force still reuses a matching proposal');
 });
 
 test('a forced retry that cannot read the pending list keeps the earlier proposal for the next plain press', async t => {
   const { h, page } = await started({ count: 0 }, t);
-  const prepare = async (force) => { page.tell({ type: 'prepareProject', ...(force ? { force: true } : {}) }); await tick(); return page.got.at(-1); };
+  const prepare = async (force) => { page.tell({ type: 'prepareProject', request: 7, ...(force ? { force: true } : {}) }); await tick(); return page.got.at(-1); };
   assert.equal((await prepare()).actionId, 'a1');
   h.count(1);
   h.queue(new Error('断了'));
   assert.equal((await prepare(true)).status, 'error');
   h.queue([]);
-  assert.deepEqual(await prepare(), { type: 'prepared', ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the failed force did not drop it');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the failed force did not drop it');
   assert.equal(h.calls.length, 1);
 });
 
