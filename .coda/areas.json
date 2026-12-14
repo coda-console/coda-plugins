@@ -11,6 +11,7 @@
   "grok-bot 插件": ["plugins/grok-bot/"],
   "host 插件": ["plugins/host/"],
   "kimi 插件": ["plugins/kimi/"],
+  "mac-maintenance 插件": ["plugins/mac-maintenance/"],
   "magpie 插件": ["plugins/magpie/"],
   "memory 插件": ["plugins/memory/"],
   "network-log 插件": ["plugins/network-log/"],
