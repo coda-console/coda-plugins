@@ -478,22 +478,30 @@ test('保留期「取消」：还原成这台机器上已存的值，丢掉预�
   assert.deepEqual(log.queries.filter(q => q.operation === 'preview-retention').at(-1).input, { rawRetentionHours: 2, m1RetentionHours: 48, m15RetentionDays: 30 });
 });
 
-test('预览在途时点「取消」：迟到的预览丢弃，不能用来确认应用', async t => {
-  const gate = deferred();
-  const { page, log } = await open(t, { handlers: { 'preview-retention': () => gate.promise } });
-  type(page, '原始点保留（小时）', '1');
-  page.button('预览影响').click();
-  await flush();
-  retentionCancel(page).click();
-  gate.resolve(PREVIEWED('late'));
-  await flush();
-  assert.doesNotMatch(page.text(), /预计删除/);
-  assert.ok(off(page.button('确认应用')));
-  page.button('确认应用').click();
-  await flush();
-  assert.equal(log.calls.length, 0);
-  assert.equal(input(page, '原始点保留（小时）').value, '2');
-});
+for (const edited of [false, true]) {
+  for (const outcome of ['成功', '报错']) {
+    test(`预览在途时点「取消」：${edited ? '改值后预览' : '未改值直接预览'}，迟到的${outcome}回包丢弃，不能确认应用`, async t => {
+      const gate = deferred();
+      const { page, log } = await open(t, { handlers: { 'preview-retention': () => gate.promise } });
+      if (edited) type(page, '原始点保留（小时）', '1');
+      page.button('预览影响').click();
+      await flush();
+      const cancel = retentionCancel(page);
+      assert.ok(!off(cancel), '预览在途时应能取消');
+      cancel.click();
+      if (outcome === '成功') gate.resolve(PREVIEWED('late'));
+      else gate.reject(new Error('迟到的预览错误'));
+      await flush();
+      assert.deepEqual(TIERS.map(label => input(page, label).value), ['2', '48', '30']);
+      assert.doesNotMatch(page.text(), /预计删除|迟到的预览错误/);
+      assert.ok(off(retentionCancel(page)));
+      assert.ok(off(page.button('确认应用')));
+      page.button('确认应用').click();
+      await flush();
+      assert.equal(log.calls.length, 0);
+    });
+  }
+}
 
 test('应用在途：「取消」与重复点「确认应用」都不收，只发一次写', async t => {
   const gate = deferred();

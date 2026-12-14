@@ -387,7 +387,7 @@ function drawRetentionOut() {
   if (preview) items.push(previewBox(preview.result));
   if (applied) items.push(appliedBox(applied));
   items.push(h('div', { class: 'actions' },
-    h('button', { class: 'btn small', disabled: busy === 'apply' || !(dirty || preview || applied || retentionError) ? true : null, onclick: cancelRetention }, '取消'),
+    h('button', { class: 'btn small', disabled: busy === 'apply' || !(busy === 'preview' || dirty || preview || applied || retentionError) ? true : null, onclick: cancelRetention }, '取消'),
     h('span', { class: 'spacer' }),
     h('button', { class: 'btn small primary', disabled: busy || !preview ? true : null, onclick: applyRetention }, busy === 'apply' ? '应用中…' : '确认应用')));
   out.replaceChildren(...items);
