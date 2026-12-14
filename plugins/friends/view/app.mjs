@@ -613,8 +613,9 @@ function detailFriend() {
   if (!d) return undefined;
   // 逐机移除的进度和结果只属于确认时的好友，不能跟着节点转给别人。
   const match = friends.find(f => f.key === d.key);
-  if (d.removeAll) return friends.find(f => f.connections.some(c => d.removeAll.rows.has(c.row))) ?? match;
-  const found = match ?? friends.find(f => f.connections.some(c => d.nodes.some(n => n.memberId === c.memberId && n.node === c.node)));
+  const found = d.removeAll
+    ? friends.find(f => f.connections.some(c => d.removeAll.rows.has(c.row))) ?? match
+    : match ?? friends.find(f => f.connections.some(c => d.nodes.some(n => n.memberId === c.memberId && n.node === c.node)));
   if (found && found.key !== d.key) {
     const keyed = Boolean(friendAuthor(found)) && !d.author;
     // 抽屉能跟着节点换到另一位好友，最近的操作只属于发起查询的好友条目。

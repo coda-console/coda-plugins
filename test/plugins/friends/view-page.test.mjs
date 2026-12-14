@@ -1896,10 +1896,10 @@ test('a legacy bare-machine remote-exec grant is kept apart under its machine, a
 });
 
 // 每台的回执与目录推送独立控制；假 DOM 也能触发禁用或重画前的按钮，检查真正的发送入口。
-async function removalPage(t, nextA) {
+async function removalPage(t, nextA, share) {
   const a = deferred(), b = deferred();
   const replies = { a: [a.promise, nextA], b: [b.promise] };
-  const { page, log, detail } = await openPerson(t, { call: (_, { machine }) => replies[machine].shift() });
+  const { page, log, detail } = await openPerson(t, { share, call: (_, { machine }) => replies[machine].shift() });
   const button = (label, index) => buttonIn(page, index == null ? detail : channelsIn(page, detail)[index], label);
   const click = (label, index) => button(label, index).fire('click');
   const all = () => { click('从所有电脑移除…'); click('从所有电脑移除'); };
@@ -2130,21 +2130,50 @@ test('regrouped channel: a removed machine upgrading to a person stays removed u
   assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
 });
 
-test('regrouped channel: bulk removal retains the result when only B’s conflict remains', async t => {
-  const { a, b, log, detail, all, calls } = await removalPage(t);
-  feed(log, 'b', { friends: [{ ...PERSON('n2'), conflict: true }] });
-  all();
-  a.resolve();
-  await flush();
-  assert.deepEqual(calls(), [removeA, removeB]);
-  feed(log, 'a', { friends: [] });
-  b.reject(new Error('冲突未解决'));
-  await flush();
-  assert.equal(detail.hidden, false);
-  assert.ok(detail.textContent.includes('A：已移除 1 条连接'));
-  assert.ok(detail.textContent.includes('B：失败：冲突未解决'));
-  assert.deepEqual(calls(), [removeA, removeB]);
-});
+for (const prior of ['unopened', 'cached', 'late']) {
+  test(`regrouped channel: bulk removal retains the result when only B’s conflict remains, operations ${prior}`, async t => {
+    const old = deferred();
+    const share = { 'ledger.list': byMachine({ a: old.promise, b: () => { throw new Error('旧分组读取失败'); } }) };
+    const { a, b, page, log, detail, all, calls } = await removalPage(t, undefined, share);
+    const reads = () => sentOf(log, 'ledger.list').map(({ machine, msg }) => [machine, msg.friend, msg.limit]);
+    feed(log, 'b', { friends: [{ ...PERSON('n2'), conflict: true }] });
+    if (prior !== 'unopened') {
+      await openOps(page);
+      assert.deepEqual(reads(), [['a', FRIEND, 20], ['b', FRIEND, 20]]);
+      if (prior === 'cached') {
+        old.resolve(ledgerRows('旧分组记录'));
+        await flush();
+        assert.match(opsOf(page).textContent, /旧分组记录/);
+      }
+    }
+    all();
+    a.resolve();
+    await flush();
+    assert.deepEqual(calls(), [removeA, removeB]);
+    feed(log, 'a', { friends: [] });
+    b.reject(new Error('冲突未解决'));
+    await flush();
+    assert.equal(detail.hidden, false);
+    const previous = opsOf(page).textContent;
+    share['ledger.list'] = () => {
+      if (prior === 'cached') throw new Error('账本不可用');
+      return ledgerRows('B 的单机记录');
+    };
+    const before = reads().length;
+    await openOps(page);
+    if (prior === 'late') {
+      old.resolve(ledgerRows('旧分组记录'));
+      await flush();
+    }
+    assert.doesNotMatch(previous, /旧分组/);
+    assert.deepEqual(reads().slice(before), [['b', FRIEND, 20]]);
+    assert.match(opsOf(page).textContent, prior === 'cached' ? /B 读不到操作记录：账本不可用/ : /B 的单机记录/);
+    assert.doesNotMatch(opsOf(page).textContent, /正在读取|旧分组/);
+    assert.ok(detail.textContent.includes('A：已移除 1 条连接'));
+    assert.ok(detail.textContent.includes('B：失败：冲突未解决'));
+    assert.deepEqual(calls(), [removeA, removeB]);
+  });
+}
 
 test('directory gap: a node alone cannot attach a keyless removal to a new friend', async t => {
   const gate = deferred();
