@@ -3,7 +3,7 @@
   "id": "android",
   "displayName": "安卓手机",
   "description": "由安卓手机自己保管一条并发组记录，借出记录设置，归还复原并熄屏",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "coda": {
     "channels": [
       "preview"

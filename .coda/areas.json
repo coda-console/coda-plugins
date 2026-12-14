@@ -9,7 +9,6 @@
   "git 插件": ["plugins/git/"],
   "grok 插件": ["plugins/grok/"],
   "grok-bot 插件": ["plugins/grok-bot/"],
-  "host 插件": ["plugins/host/"],
   "kimi 插件": ["plugins/kimi/"],
   "mac-maintenance 插件": ["plugins/mac-maintenance/"],
   "magpie 插件": ["plugins/magpie/"],

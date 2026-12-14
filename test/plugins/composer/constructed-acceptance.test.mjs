@@ -44,7 +44,7 @@ function fixture(t) {
   delete process.env.CODA_ACCEPTANCE_CLIENT_DIR;
   delete process.env.CODA_ACCEPTANCE_BACKEND_DIR;
   t.after(() => { process.env = before; rmSync(root, { recursive: true, force: true }); });
-  const mac = { platform: 'mac', itemId: 'm', slug: 'demo', targetLabel: '工作室', deviceGroup: 'host', name: '演示',
+  const mac = { platform: 'mac', itemId: 'm', slug: 'demo', targetLabel: '工作室', deviceGroup: 'device:studio', name: '演示',
     build: { artifact: '/input/with space' }, guidePlan: { landing: '看到会话', action: '点击发送' } };
   const ios = { ...mac, platform: 'ios', itemId: 'i', targetLabel: '测试手机', deviceGroup: 'phone', udid: 'device-1', lanHost: '10.0.0.1' };
   const input = { ownerRunId: 'run', runAttempt: 1, stageId: 'stage',

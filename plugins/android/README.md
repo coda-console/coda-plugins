@@ -6,7 +6,7 @@
 
 升级注意：原先的本体、链路记录由 Coda 的迁移删去，借着的手机不接续；组名由 `entity:<UUID>` 改为 `device:<设备名>`，请在 xiaomi 上把 `android.name` 设成 `xiaomi`（与 testbed 的写法一致），testbed 的 `testbed.entities` 不再用。
 
-版本 0.4.1。只装在 xiaomi（Mi 10 Pro）的 Debian chroot 后端，插件宿主须为 root，能用 `nsenter -t 1 -m -- sh` 执行 Android 命令。不依赖 host 插件，也不把手机登记为构建执行环境；无运行时依赖。
+版本 0.4.2。只装在 xiaomi（Mi 10 Pro）的 Debian chroot 后端，插件宿主须为 root，能用 `nsenter -t 1 -m -- sh` 执行 Android 命令。不把手机登记为构建执行环境；无运行时依赖。
 
 启动时、设置变化时写一条 `coda/group@1`（key 为 `device`），保管方就是 xiaomi。记录 ID 由宿主按后端、插件、种类和 key 派生，每次启动相同，插件不生成也不保存；插件只写 `spec`，`status`（`free`、`lending`、`held`、`returning`、`failed` 与持有方）归 Coda。勿在两个实例同时声明。记录的 `spec`：
 

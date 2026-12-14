@@ -19,7 +19,6 @@ plugins/pi/              Pi：每个会话起一个运行机的 pi --mode rpc，
 plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，资源页登录
 plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按 Tag 路由账号），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
-plugins/host/            宿主资源：Xcode 构建、Apple 模拟器与项目要求排队的命令共用这台机器的一组名额（组 host、持锁执行 run-held、host-sim），资源「构建名额」
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务提供给 Pi 等插件，安装时装好 Magpie 并让网关常驻
 plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可预填来源配置、由用户在确认卡上核对并填 API Key 后保存（list-sources、save-source），策略在各机之间无中心同步
@@ -31,7 +30,7 @@ plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
 plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向好友公开用量（含按型号的借用汇总与直接借用对端归属）；熟人消耗榜按 Accord 身份合并多台机器的用量（coda/usage@1 与 coda/machine@1 只读，friends/social@1 可选读与发布）
 plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机带 `space-butler` 与 `coda-admin` 标签的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
-plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏；依赖宿主资源
+plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
 plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates

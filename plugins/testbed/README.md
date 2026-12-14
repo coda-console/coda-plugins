@@ -1,12 +1,12 @@
 # 测试机
 
-5.2.0 不再向 host 插件登记设备种类，`host-sim --kind` 转发已停用。请直接用 `testbed-sim run --kind <设备名> -- <命令>`。
+**历史迁移说明** 5.2.0 不再向 host 插件登记设备种类，`host-sim --kind` 转发已停用。请直接用 `testbed-sim run --kind <设备名> -- <命令>`。
 
 5.1.0 新增已登记的 Mac 验收目标。`resolve-testbed` 保留 `group`、`platform`、`adb`，增加 `name`、`udid` 和 `sshHost`。只有 iOS 返回 UDID，只有 Mac 返回 SSH 目标，其他平台对应字段为空串。
 
-5.0.0（接口破坏性变更）：不再依赖宿主资源插件：删清单里的 `extensionDependencies`，`host/kind@1` 从 `protocolImplementations` 改到 `optionalProtocolImplementations`；会话里的入口就是命令 `testbed-sim run|check --kind <设备名> …`，面向会话的用法与报错都写 `testbed-sim`。装了宿主资源插件时，它的 `host-sim` 遇到设备名仍转交给 `testbed-sim`，旧用法不受影响。黑屏 App 的 `build.sh` 不再经 `host-sim` 占构建名额，直接编译。`engines.coda` 升到 17（`optionalProtocolImplementations` 的 Level），只给预览渠道。
+**历史迁移说明** 5.0.0（接口破坏性变更）：不再依赖宿主资源插件：删清单里的 `extensionDependencies`，`host/kind@1` 从 `protocolImplementations` 改到 `optionalProtocolImplementations`；会话里的入口就是命令 `testbed-sim run|check --kind <设备名> …`，面向会话的用法与报错都写 `testbed-sim`。装了宿主资源插件时，它的 `host-sim` 遇到设备名仍转交给 `testbed-sim`，旧用法不受影响。黑屏 App 的 `build.sh` 不再经 `host-sim` 占构建名额，直接编译。`engines.coda` 升到 17（`optionalProtocolImplementations` 的 Level），只给预览渠道。
 
-4.0.0（接口破坏性变更）：删清单里的 `extensions`，改写 `host/kind@1` 记录（命令 `scripts/kind.mjs`，key `devices`，spec 是 `{ "command": "testbed-sim" }`），并带命令 `testbed-sim`（就是原来的 `scripts/host-sim.mjs`）；宿主资源插件的 `host-sim` 遇到设备名，从 `PATH` 上找 `testbed-sim` 转交。`engines.coda` 仍是 6，只给预览渠道。
+**历史迁移说明** 4.0.0（接口破坏性变更）：删清单里的 `extensions`，改写 `host/kind@1` 记录（命令 `scripts/kind.mjs`，key `devices`，spec 是 `{ "command": "testbed-sim" }`），并带命令 `testbed-sim`（就是原来的 `scripts/host-sim.mjs`）；宿主资源插件的 `host-sim` 遇到设备名，从 `PATH` 上找 `testbed-sim` 转交。`engines.coda` 仍是 6，只给预览渠道。
 
 3.1.0：资源「测试机」改由记录命令 `scripts/resource.mjs` 写 `coda/resource@1` 记录（类型 `devices`），不再是清单里的 `contributes.resources`。设备登记读不了时，命令以非零退出，原因写在标准错误的最后一行：Coda 保留上一份记录，资源页显示「更新失败：原因」。需要先带 `coda/resource@1` 的 Coda（API Level 6）。只给预览渠道。
 

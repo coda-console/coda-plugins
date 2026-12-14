@@ -4,7 +4,7 @@
   "displayName": "测试机",
   "description": "排队使用 iPhone、iPad、安卓测试机与登记的 Mac",
   "icon": { "symbol": "iphone", "color": "gray" },
-  "version": "5.2.0",
+  "version": "5.2.1",
   "engines": {
     "coda": 17
   },

@@ -2,7 +2,7 @@
 
 在频繁编译或创建 worktree 的 Mac 上，macOS 27 的文件事件服务 `fseventsd` 可能持续累积路径记录，占用数 GB 内存（[coda#2448](https://github.com/coda-console/coda/issues/2448)）。「文件事件服务守护」定时检查占用，超过阈值时重启服务。
 
-## 从宿主资源（host）迁移
+## 历史迁移说明：从宿主资源（host）迁移
 
 1. 安装「Mac 维护」（`@coda-console/mac-maintenance`）。
 2. 在需要守护的每台 Mac 上打开「Mac 维护」的「守护文件事件服务」。如果以前改过周期或阈值，请在这里重新设置。
