@@ -617,7 +617,8 @@ function detailFriend() {
   const found = match ?? friends.find(f => f.connections.some(c => d.nodes.some(n => n.memberId === c.memberId && n.node === c.node)));
   if (found && found.key !== d.key) {
     const keyed = Boolean(friendAuthor(found)) && !d.author;
-    Object.assign(d, { key: found.key, author: friendAuthor(found) });
+    // 抽屉能跟着节点换到另一位好友，最近的操作只属于发起查询的好友条目。
+    Object.assign(d, { key: found.key, author: friendAuthor(found), ops: null, opsOpen: false });
     if (keyed) readResources();
   }
   if (found) d.nodes = found.connections.map(c => ({ memberId: c.memberId, node: c.node }));
@@ -1033,7 +1034,7 @@ async function readOps(d) {
   const scope = new Set(f.identityKind === 'person' ? f.connections.map(c => c.memberId) : [f.memberId]);
   const online = members.filter(m => scope.has(m.id) && m.loaded && !m.offline);
   const got = await Promise.all(online.map(m => ask(m, 'ledger.list', { friend: d.author, limit: 20 }).then(rows => ({ rows }), error => ({ error, m }))));
-  if (state.detail !== d) return;
+  if (state.detail !== d || d.key !== f.key) return;
   const failed = got.filter(one => one.error);
   d.ops = { rows: got.flatMap(one => one.rows ?? []).sort((a, b) => b.at - a.at), problem: failed.length ? failed.map(one => `${one.m.name} 读不到操作记录：${one.error.message}`).join('；') : null };
   draw();

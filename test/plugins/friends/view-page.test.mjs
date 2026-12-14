@@ -3088,11 +3088,12 @@ test('a row revoke left 撤销待确认 and then refused by the holder on a back
   assert.equal(badgeOf(page, row()), '可用');
 });
 
+const ledgerRows = summary => [{ at: 1000, request: summary, exitCode: 0, ms: 1200, command: { summary } }];
+const opsOf = page => page.all(n => n.tag === 'details' && cls(n) === 'ops', scrims(page)[0])[0];
+const openOps = async page => { const ops = opsOf(page); ops.open = true; ops.fire('toggle'); await flush(); return opsOf(page); };
+
 test('recent operations of a bare machine key bound on A and on B ask only that entry\'s machine; a person asks only the machines TA has channels on', async t => {
-  const op = summary => [{ at: 1000, request: summary, exitCode: 0, ms: 1200, command: { summary } }];
-  const ledger = byMachine({ a: op('A 上的记录'), b: op('B 上的记录'), c: op('C 上的记录') });
-  const opsOf = page => page.all(n => n.tag === 'details' && cls(n) === 'ops', scrims(page)[0])[0];
-  const openOps = async page => { const ops = opsOf(page); ops.open = true; ops.fire('toggle'); await flush(); return opsOf(page); };
+  const ledger = byMachine({ a: ledgerRows('A 上的记录'), b: ledgerRows('B 上的记录'), c: ledgerRows('C 上的记录') });
   const bare = await open(t, { machines: [A, B], share: { 'ledger.list': ledger } });
   feed(bare.log, 'a', { friends: [{ node: 'n1', author: FRIEND, bound: true }] });
   feed(bare.log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
@@ -3111,6 +3112,102 @@ test('recent operations of a bare machine key bound on A and on B ask only that 
   await flush();
   await openOps(person.page);
   assert.deepEqual(sentOf(person.log, 'ledger.list').map(s => s.machine).sort(), ['a', 'b'], 'not C, where TA has no channel');
+});
+
+async function removeWithOps(t, timing, result) {
+  const removal = deferred(), ledger = deferred(), status = { friends: [PERSON('n1')] };
+  const { page, log } = await open(t, { machines: [A, B], call: () => removal.promise,
+    share: { 'ledger.list': msg => msg.friend === FRIEND ? ledger.promise : ledgerRows('Q 的记录') } });
+  const reads = () => sentOf(log, 'ledger.list').map(({ machine, msg }) => [machine, msg.friend, msg.limit]);
+  const reply = async () => {
+    if (result === 'error') ledger.reject(new Error('P 的读取错误'));
+    else ledger.resolve(ledgerRows('P 的记录'));
+    await flush();
+  };
+  feed(log, 'a', status);
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  await openOps(page);
+  assert.deepEqual(reads(), [['a', FRIEND, 20]]);
+  if (timing === 'cached') {
+    await reply();
+    assert.ok(opsOf(page).textContent.includes(result === 'error' ? 'P 的读取错误' : 'P 的记录'));
+  }
+  const conns = page.all(n => cls(n) === 'conn-details', detail)[0];
+  conns.open = true;
+  conns.fire('toggle');
+  buttonIn(page, detail, '移除好友…').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
+  assert.match(detail.textContent, /正在移除/);
+  assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+  return { page, log, detail, removal, status, reads, reply };
+}
+
+for (const [route, timing, result] of [
+  ['gap', 'cached', 'row'], ['gap', 'cached', 'error'], ['gap', 'late', 'row'], ['gap', 'late', 'error'],
+  ['direct', 'late', 'row'], ['direct', 'late', 'error'], ['cross-machine', 'late', 'row'],
+]) {
+  test(`recent operations during removal: ${route}, ${timing} ${result}`, async t => {
+    const { page, log, detail, removal, reads, reply } = await removeWithOps(t, timing, result);
+    const holder = route === 'cross-machine' ? 'b' : 'a';
+    const checkQ = () => {
+      assert.equal(detail.hidden, false);
+      assert.ok(detail.textContent.includes(OTHER));
+      assert.doesNotMatch(detail.textContent, /P 的记录|P 的读取错误|正在移除|移除失败|已移除|确定吗/);
+      assert.equal(buttonIn(page, detail, '移除好友…').attrs.disabled, undefined);
+    };
+    if (route !== 'direct') feed(log, 'a', { friends: [] });
+    feed(log, holder, replacement);
+    if (holder === 'b') {
+      assert.ok(detail.textContent.includes(FRIEND));
+      removal.resolve({});
+      await flush();
+      assert.equal(detail.hidden, true);
+      tiles(page)[0].fire('click');
+      await flush();
+    }
+    checkQ();
+    if (route === 'gap' && timing === 'late') {
+      await reply();
+      checkQ();
+    }
+    assert.deepEqual(reads(), [['a', FRIEND, 20]]);
+    const ops = opsOf(page);
+    if (ops.attrs.open !== undefined) { ops.open = false; ops.fire('toggle'); }
+    await openOps(page);
+    assert.match(opsOf(page).textContent, /Q 的记录/);
+    if (route !== 'gap') {
+      await reply();
+      checkQ();
+      assert.match(opsOf(page).textContent, /Q 的记录/);
+    }
+    if (holder === 'a') removal.resolve({});
+    await flush();
+    feed(log, holder, replacement);
+    checkQ();
+    assert.match(opsOf(page).textContent, /Q 的记录/);
+    assert.deepEqual(reads(), [['a', FRIEND, 20], [holder, OTHER, 20]]);
+    assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+  });
+}
+
+test('recent operations during removal: restored friend keeps history and pending confirmation', async t => {
+  const { page, log, detail, removal, status, reads } = await removeWithOps(t, 'cached', 'row');
+  feed(log, 'a', { friends: [] });
+  feed(log, 'a', status);
+  assert.ok(detail.textContent.includes(FRIEND));
+  assert.match(opsOf(page).textContent, /P 的记录/);
+  const confirm = buttonIn(page, detail, '移除好友');
+  assert.notEqual(confirm.attrs.disabled, undefined);
+  confirm.fire('click');
+  removal.resolve({});
+  await flush();
+  feed(log, 'a', status);
+  assert.equal(detail.hidden, true);
+  assert.equal(tiles(page).length, 0);
+  assert.deepEqual(reads(), [['a', FRIEND, 20]]);
+  assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
 });
 
 test('a directories-only remote exec grant left 结果待确认 shows the directories it was submitted with on its placeholder row, never 整台机器', async t => {
