@@ -203,3 +203,15 @@ test('gateway choice goes recent success, then preferred machine, then freshness
   assert.deepEqual(order({ selfAuthor: ME }), ['a', 'c']);
   assert.deepEqual(selectGatewayChannel(pal, { selfAuthor: KEY(7) }).reason, 'no_usable_channel');
 });
+
+test('a retained machine key cannot route as a person while the personal certificate is inactive', () => {
+  const [expired, active] = spaceFriends([
+    member('a', { friends: [cert('expired', { bound: false, machine: PAL2 })] }),
+    member('b', { friends: [cert('active', { machine: KEY(7) })] }),
+  ]);
+  assert.equal(expired.rootAuthor, null);
+  assert.equal(expired.connections[0].peerMachine, PAL2);
+  assert.equal(selectGatewayChannel(expired).reason, 'no_usable_channel');
+  assert.deepEqual(active.connections.map(c => c.node), ['active']);
+  assert.equal(selectGatewayChannel(active).channel.memberId, 'b');
+});
