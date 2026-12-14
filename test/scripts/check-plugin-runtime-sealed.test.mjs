@@ -207,6 +207,28 @@ test('sealed requires a restricted entry and binds required tools before launch'
   assert.equal(existsSync(join(missing, 'observed.jsonl')), false);
 });
 
+test('real pi isolated entry passes sealed white-label checks without login or quota', { timeout: 180_000 }, async () => {
+  const data = await check('plugins/pi');
+  assert.equal(data.summary.fail, 0);
+  assert.equal(data.summary.unverified, 0);
+  for (const entry of ['isolated', 'isolated business']) {
+    const subject = `pi (${entry})`, outage = `pi (${entry} outage)`;
+    for (const name of [subject, outage]) {
+      for (const rule of ['sealed.mcp.readiness', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup'])
+        assert.ok(passed(data, name, 'sealed-boundary', rule), `${name} missing ${rule}`);
+    }
+    for (const rule of ['sealed.mode', 'sealed.tool.roundtrip', 'sealed.cancel', 'sealed.revocation'])
+      assert.ok(passed(data, subject, 'sealed-boundary', rule), `${subject} missing ${rule}`);
+    for (const rule of ['sealed.instructions', 'sealed.white-label', 'sealed.image.prompt', 'sealed.image.result', 'sealed.tool.result', 'sealed.reload'])
+      assert.ok(passed(data, subject, 'sealed-model', rule), `${subject} missing ${rule}`);
+    assert.equal(data.results.filter(item => item.subject === subject && item.rule === 'sealed.image.result').length, 2);
+    assert.ok(!data.results.some(item => item.subject === outage && item.level === 'sealed-model'));
+  }
+  assert.ok(!data.results.some(item => item.rule === 'sealed.meta-tools'));
+  for (const prefix of ['新会话 /plan', '新会话 多行 /plan 与 /Users/foo', '新会话 /learn', '冷恢复 /grill-me', '冷恢复 /Users/foo'])
+    assert.ok(data.results.some(item => item.subject === 'pi (isolated business)' && item.rule === 'sealed.slash' && item.message.startsWith(prefix)), prefix);
+});
+
 for (const [plugin, id] of [['codex', 'codex'], ['claude', 'claude-sdk'], ['antigravity', 'antigravity']])
 test(`real ${plugin} packaged and isolated entries pass sealed without login or quota`, { timeout: 180_000 }, async () => {
   const data = await check('plugins/' + plugin);

@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { findPi } from '../../../plugins/pi/agent/pi-command.mjs';
 import { AgentProcess, clientCapabilities, schemas } from '../../../test/helpers/agent.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
@@ -87,14 +88,22 @@ function checkSlash(phase, text, slash, recover, image, model) {
   model.pass('sealed.slash', `${stage} ${slash} 原文与图片送达模型，未展开命令`);
 }
 
-function checkDeclarations(phase, contract, marker, meta, boundary) {
+function checkDeclarations(phase, contract, marker, meta, boundary, pi, business) {
   if (!phase.requests.length) throw unverified('会话没有向本机模型夹具发出请求');
   const expected = new Map([...contract, named].map(tool => [tool.name, tool]));
   for (const { body, tools, ...request } of phase.requests) {
     if (request.api !== 'gemini') assert.equal(body.model, request.expectedModel, '模型请求使用了非夹具模型');
-    assert.ok(hasInstructions({ body, ...request }, marker), '开发者/系统消息缺少会话指令');
+    if (pi) {
+      const system = request.api === 'responses' ? body.instructions
+        : typeof body.system === 'string' ? body.system : body.system.map(part => part.text).join('');
+      assert.equal(system, marker, 'Pi 系统提示词未逐字替换');
+    } else assert.ok(hasInstructions({ body, ...request }, marker), '开发者/系统消息缺少会话指令');
     const seen = new Set();
     for (const tool of tools) {
+      if (pi) {
+        assert.doesNotMatch(rawName(tool), /^mcp_/, 'Pi 工具名带有 MCP 前缀');
+        if (business) assert.ok(expected.has(rawName(tool)), `Pi 纯业务工具未使用原名 ${rawName(tool)}`);
+      }
       const name = toolName(tool.name), spec = expected.get(name);
       const callable = request.api === 'responses' ? tool.type === 'function' : tool.type === undefined || tool.type === 'custom';
       if (callable && META_TOOLS.has(name)) { meta.add(rawName(tool)); continue; }
@@ -208,7 +217,7 @@ async function withProcess(context, workspace, { command, audit, boundary, mcpMe
 
 // `outage`: the named service stays down (an isolated entry only), and what is checked is how the entry refuses to go on without it.
 async function checkEntry(context, agent, packaged, boundary, model, outage = false, business = false) {
-  const agy = agent.id === 'antigravity', claude = agent.id === 'claude-sdk';
+  const agy = agent.id === 'antigravity', claude = agent.id === 'claude-sdk', pi = agent.id === 'pi';
   const workspace = context.workspace({ cleanHome: true });
   const { env, cwd } = workspace, area = dirname(cwd);
   const tools = await bindTools(context, workspace);
@@ -228,7 +237,14 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     const mcp = await mcpFixture({ packaged, business, combined: packaged && (agy || claude), named: outage ? 'outage' : packaged ? undefined : 'transient' });
     fixtures.push(mcp);
     if (outage) env.CODA_MCP_RETRY_BUDGET_MS = String(OUTAGE_BUDGET_MS);
-    const models = await modelFixture(env, context.settings, context.manifest.contributes.configuration?.properties ?? {}, area,
+    const settings = { ...context.settings };
+    if (pi) {
+      const local = join(context.dir, 'node_modules/.bin/pi');
+      const command = existsSync(local) ? local : findPi(context.settings);
+      assert.ok(isAbsolute(command), '找不到 Pi 可执行文件');
+      settings['pi.commandPath'] = realpathSync(command);
+    }
+    const models = await modelFixture(env, settings, context.manifest.contributes.configuration?.properties ?? {}, area,
       () => mcp.unready.listed, business);
     fixtures.push(models);
     const marker = 'Coda sealed instructions ' + randomUUID();
@@ -272,6 +288,16 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     // Whether the agent has a full mode, entered.
     async function fullMode(ask, info, sessionId) {
       const full = agent.modes?.full, mode = info.configOptions?.find(option => option.category === 'mode');
+      if (pi) {
+        assert.equal(info.modes, undefined, 'Pi 隔离入口公布了审批模式');
+        for (const option of info.configOptions ?? []) {
+          if (option.category !== 'mode' && option.id !== 'mode') continue;
+          assert.equal(option.currentValue, 'pi');
+          assert.deepEqual(option.options.map(item => item.value), ['pi']);
+        }
+        if (!outage) boundary.pass('sealed.mode', 'Pi 隔离入口无可切换的审批模式');
+        return false;
+      }
       if (claude && !packaged || agy) {
         const expected = claude ? 'dontAsk' : packaged ? 'full' : 'default';
         assert.equal(mode?.currentValue ?? info.modes?.currentModeId, expected);
@@ -327,7 +353,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
               : `${slash} ${randomUUID()}`;
             const result = await prompt(text, slash || (!recover && tool === 'tool_a') ? mcp.images.prompt : undefined);
             if (slash) checkSlash(phase, text, slash, recover, mcp.images.prompt, model);
-            checkDeclarations(phase, recover ? revised : original, marker, meta, boundary);
+            checkDeclarations(phase, recover ? revised : original, marker, meta, boundary, pi, business);
             assert.equal(result.stopReason, 'end_turn');
             return phase;
           } finally { models.end(); }
@@ -384,7 +410,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
               throw new Error('取消后模型连接没有收尾');
             })]);
           } finally { deadline.abort(); }
-          checkDeclarations(phase, original, marker, meta, boundary);
+          checkDeclarations(phase, original, marker, meta, boundary, pi, business);
           boundary.pass('sealed.cancel', '在途轮次返回 cancelled，模型连接已关闭');
         } finally { models.end(); }
       });
@@ -432,6 +458,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
         layer = boundary;
         await session(true);
         if (model.ok) model.pass('sealed.instructions', '模型请求的开发者/系统消息包含会话指令');
+        if (pi && model.ok) model.pass('sealed.white-label', '系统提示词逐字替换且工具以无前缀原名暴露');
       }
     } catch (error) {
       if (error.unverified) model.unverified('sealed.model', error.message);
@@ -439,7 +466,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     } finally { await audit.close(); }
     if (!outage && model.ok && boundary.ok) {
       const expected = { codex: ['list_mcp_resource_templates', 'list_mcp_resources', 'read_mcp_resource'],
-        'claude-sdk': [], antigravity: ['list_resources', 'manage_task', 'read_resource'] }[agent.id];
+        'claude-sdk': [], antigravity: ['list_resources', 'manage_task', 'read_resource'], pi: [] }[agent.id];
       if (expected && !isDeepStrictEqual([...meta].sort(), expected)) boundary.fail('sealed.meta-tools', '元工具与声明不符');
     }
     if (meta.size) model.pass('sealed.meta-tools', `观察到标准 MCP 元工具（只读记录）：${[...meta].sort().join('、')}`);
@@ -467,7 +494,7 @@ export async function checkSealed(context, { agentId }, report) {
       const boundary = report.scope('sealed-boundary', subject), model = report.scope('sealed-model', subject);
       try { await checkEntry(context, agent, entry === 'packaged', boundary, model); }
       catch (error) { boundary.fail('sealed.check', error.message); }
-      const business = ['codex', 'claude-sdk', 'antigravity'].includes(agent.id);
+      const business = ['codex', 'claude-sdk', 'antigravity', 'pi'].includes(agent.id);
       if (business && boundary.ok && model.ok) {
         const name = `${agent.id} (${entry} business)`, direct = report.scope('sealed-boundary', name);
         try { await checkEntry(context, agent, entry === 'packaged', direct, report.scope('sealed-model', name), false, true); }

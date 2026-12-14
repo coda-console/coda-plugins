@@ -50,12 +50,12 @@ jobs:
       - run: npm ci
       - run: node scripts/install-plugins.mjs
       # Pi 程序是 plugins/pi 的开发依赖（@earendil-works/pi-coding-agent，版本由它的 package-lock.json 钉住），
-      # 只在 pi 组里装：install-plugins.mjs 的 npm ci --omit=dev 不装开发依赖，所以排在它之后。
+      # pi 组和 other 组的隔离门禁都需要它。install-plugins.mjs 会省略开发依赖，所以排在它之后。
       - name: 装 plugins/pi 的开发依赖（Pi 程序）
-        if: matrix.group == 'pi'
+        if: matrix.group == 'pi' || matrix.group == 'other'
         working-directory: plugins/pi
         run: npm ci --ignore-scripts --no-audit --no-fund
-      # check-plugin-runtime-sealed.test.mjs 在 other 组，三个真实入口都必须通过，不能跳过。
+      # check-plugin-runtime-sealed.test.mjs 在 other 组，所有真实入口都必须通过，不能跳过。
       - name: 安装回环验证用 agy 1.5.30（Linux x64）
         if: matrix.group == 'other'
         run: |

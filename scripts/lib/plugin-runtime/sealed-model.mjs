@@ -160,8 +160,15 @@ export async function modelFixture(env, settings, properties, directory, listed,
   writeFileSync(keyFile, 'sealed-fixture-key', { mode: 0o600 });
   env.CODA_MODEL_PROVIDERS = JSON.stringify(Object.fromEntries(Object.entries(MODELS).map(([ref, { api }]) =>
     [ref, { api, url: `${server.url}/model/${ref}/v1`, keyFile, title: ref }])));
-  const selections = Object.entries(properties).filter(([, { items }]) => items?.format === 'coda-model-provider')
-    .map(([name, { items }]) => [name, Object.keys(MODELS).filter(ref => items.modelApis?.includes(MODELS[ref].api) ?? true)]);
-  env.CODA_PLUGIN_SETTINGS = JSON.stringify({ ...settings, ...Object.fromEntries(selections) });
+  const selections = { ...settings };
+  for (const [name, { type, items, additionalProperties }] of Object.entries(properties)) {
+    const row = type === 'object' && additionalProperties?.properties;
+    const source = row ? row.source : items;
+    if (source?.format !== 'coda-model-provider') continue;
+    const refs = Object.keys(MODELS).filter(ref => source.modelApis?.includes(MODELS[ref].api) ?? true);
+    // List sealed-messages first for Pi, whose Messages requests carry the literal system prompt in body.system.
+    selections[name] = row ? Object.fromEntries(refs.sort().map(ref => [ref, { source: ref, ...(row.vision && { vision: true }) }])) : refs;
+  }
+  env.CODA_PLUGIN_SETTINGS = JSON.stringify(selections);
   return { ...server, requests, arrivals, begin(tool, hold) { return phase = { requests: [], tool, hold }; }, end() { phase = undefined; } };
 }
