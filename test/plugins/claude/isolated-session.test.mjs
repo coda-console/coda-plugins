@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
+import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { fixtureSdk } from './fixture-sdk.mjs';
 
 const unrestricted = {
@@ -226,6 +227,22 @@ test('a rename given up as its turn ran out lands before the next title is read,
   assert.equal(c.stored(), '旧标题');
   assert.equal(generated, 1);
   assert.equal(renames, 1);
+});
+
+test('an attempt given up while it reads the stored title asks no generator after, not even the query it is woken in', async () => {
+  const reading = Promise.withResolvers(), read = Promise.withResolvers(), asked = [];
+  const title = new SessionTitle({ cwd: '/project', sessionId: 'session', alive: () => true, publish: async () => assert.fail('given up'),
+    sdk: { getSessionInfo: () => { read.resolve(); return reading.promise; }, renameSession: async () => assert.fail('given up') },
+    query: { generateSessionTitle: async () => { asked.push('first'); return '旧标题'; } } });
+  title.append('enough context for a useful title');
+  const attempt = title.refresh(true);
+  await read.promise;
+  // The turn ran out (settleIsolatedTitle) and the session woke in a query of its own (receive) before the read came back.
+  title.abandon();
+  title.query = { generateSessionTitle: async () => { asked.push('woken'); return '新标题'; } };
+  reading.resolve({});
+  await attempt;
+  assert.deepEqual(asked, []);
 });
 
 test('an isolated session whose SDK ends while its title is worked out answers the turn at once', { timeout: 5000 }, async t => {

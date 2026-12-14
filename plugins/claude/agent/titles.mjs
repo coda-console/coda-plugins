@@ -48,6 +48,8 @@ export class SessionTitle {
     await this.writing;
     if (!alive()) return;
     const info = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
+    // Given up while it read (a borrowed turn ran out, and the session may wake in another query since): nothing more is asked.
+    if (!alive()) return;
     let title = info?.customTitle;
     if (!title && generate && !this.settled && this.context.trim().length >= 10 &&
         typeof this.query.generateSessionTitle === 'function') {
