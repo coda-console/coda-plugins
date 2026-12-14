@@ -11,6 +11,7 @@ import { Duplex, duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { foldFriendPair, signingBytes } from '../../../plugins/friends/lib/friend-graph.mjs';
 import { GRAPH_SYNC, MAX_FRAME, TUNNEL_CONTEXT, createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
+import { pointProblem } from '@coda-console/protocol/validate';
 
 const error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
 
@@ -27,7 +28,11 @@ const key = n => `ed25519:${n.toString(16).padStart(64, '0')}`;
 const machineKey = tag => `ed25519:${tag.repeat(64 / tag.length)}`;
 const D = key(0xd);
 const [X, Y, Z] = [v.rounds.x, v.rounds.y, v.rounds.z];
-const link = (author, machine, more = {}) => ({ mode: 'link', bound: true, author, machine, node: `node-${machine.slice(8, 12)}`, linkId: `link-${machine.slice(8, 12)}`, ...more });
+const manifest = JSON.parse(readFileSync(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
+const candidatesSchema = manifest.contributes.protocols.find(one => one.name === GRAPH_SYNC).operations['legacy-candidates'].result;
+// 加入方一侧的好友行（mode: link，带 linkId）；邀请方一侧是 mode: node、没有 linkId（见 inviter）。
+const link = (author, machine, more = {}) => ({ mode: 'link', bound: true, certified: true, author, machine, node: `node-${machine.slice(8, 12)}`, linkId: `link-${machine.slice(8, 12)}`, ...more });
+const inviter = (author, machine, more = {}) => ({ mode: 'node', bound: true, certified: true, author, machine, node: `node-${machine.slice(8, 12)}`, ...more });
 const headText = head => `${head.lane}|${head.author}|${head.id}|${head.version}|${head.sig}`;
 const owner = node => ({ machine: node.machine, principal: { owner: true, subject: node.root } });
 const unsignedEnvelope = (op, input, id = `req-${op}`) => ({ v: 1, id, op, input });
@@ -49,6 +54,9 @@ async function readAll(stream) {
 // 假宿主：每个节点一台机器；graph-sync 记录与协议调用只在同一空间里通，隧道按路由上的机器找节点。
 function world(t) {
   const records = new Map(), watchers = new Set(), nodes = new Map(), tunnels = [];
+  // 外拨隧道计数：每台机器此刻开着的、历史峰值；tunnelLimit 模拟宿主的单作者外拨上限，超了就拒绝拨号。
+  const dialing = new Map(), peaks = new Map();
+  let tunnelLimit = Infinity, remoteGate = null, replyGate = null;
   // 隧道中继上扣住应答：gate(text) 返回 Promise 时等它再转给拨号方。honorSignal 为 false 时宿主不理拨号方的 signal
   // （模拟应答与中止赛跑、应答先到），只剩插件自己在 await 之后的核验挡着。
   let gate = null, honorSignal = true;
@@ -56,11 +64,15 @@ function world(t) {
   const reachable = (watcher, record) => watcher.node.space === record.space && watcher.node.online && nodes.get(record.owner).online;
   const notify = (record, type) => { for (const w of watchers) if (reachable(w, record)) w.cb({ type, id: record.id, entry: viewOf(record, w.node.machine) }); };
 
-  async function remote(from, target, op, input) {
+  async function remote(from, target, op, input, options) {
     from.calls.push([target.kind, op]);
+    from.remotes.push({ op, target: target.id, input: structuredClone(input), options });
+    await remoteGate?.(from, op);
     const record = records.get(target.id), holder = nodes.get(record?.owner);
     if (!record || record.space !== from.space || !from.online || !holder.online) throw error('service_unavailable', '连不上', { effects: 'none' });
-    return structuredClone(await holder.handlers.get(op)(structuredClone(input), { caller: { plugin: 'friends', machine: from.machine } }));
+    const result = structuredClone(await holder.handlers.get(op)(structuredClone(input), { caller: { plugin: 'friends', machine: from.machine } }));
+    await replyGate?.(from, op);
+    return result;
   }
   // 同真实宿主：authorize 与交付给的是同一份带 tunnelId 的来访信息。
   async function open(target, visitor, signal) {
@@ -91,11 +103,19 @@ function world(t) {
     const target = nodes.get(route[0].machine);
     if (!from.online || !target?.online || target.root !== route[0].author) throw error('next_unavailable', '对方不在线', { effects: 'none' });
     if (endpoint.plugin !== 'friends' || endpoint.name !== 'graph-sync' || !target.endpoint) throw error('endpoint_unavailable', '对方没有这个端点', { effects: 'none' });
-    return open(target, { author: from.root, machine: from.machine, context }, signal);
+    const busy = dialing.get(from.machine) ?? 0;
+    if (busy >= tunnelLimit) throw error('rate_limited', '外拨隧道太多', { effects: 'none' });
+    dialing.set(from.machine, busy + 1);
+    peaks.set(from.machine, Math.max(peaks.get(from.machine) ?? 0, busy + 1));
+    const release = () => dialing.set(from.machine, dialing.get(from.machine) - 1);
+    let client;
+    try { client = await open(target, { author: from.root, machine: from.machine, context }, signal); } catch (e) { release(); throw e; }
+    client.once('close', release);
+    return client;
   }
 
-  async function node({ space, machine, root = null, friends = [], active = true, dir = true, online = true, debounceMs = 5 }) {
-    const self = { space, machine, root, friends, active, online, handlers: new Map(), service: null, endpoint: null, calls: [] };
+  async function node({ space, machine, root = null, friends = [], active = true, dir = true, online = true, debounceMs = 5, replicaTimeoutMs, maxPositionPages, maxResumePeers }) {
+    const self = { space, machine, root, friends, active, online, handlers: new Map(), service: null, endpoint: null, calls: [], remotes: [] };
     const coda = {
       plugin: { id: 'friends' },
       error,
@@ -123,20 +143,22 @@ function world(t) {
         for (const record of records.values()) if (reachable(w, record)) cb({ type: 'ADDED', id: record.id, entry: viewOf(record, machine) });
         return { dispose: () => watchers.delete(w) };
       },
-      query: (target, op, input) => remote(self, target, op, input),
-      call: (target, op, input) => remote(self, target, op, input),
+      query: (target, op, input, options) => remote(self, target, op, input, options),
+      call: (target, op, input, options) => remote(self, target, op, input, options),
       openTunnel: options => dial(self, options),
     };
     const path = dir ? mkdtempSync(join(tmpdir(), 'graph-sync-')) : undefined;
-    const sync = createGraphSync(coda, { dir: path, debounceMs, intervalMs: 3_600_000 });
+    const sync = createGraphSync(coda, { dir: path, debounceMs, intervalMs: 3_600_000, ...(replicaTimeoutMs === undefined ? {} : { replicaTimeoutMs }),
+      ...(maxPositionPages === undefined ? {} : { maxPositionPages }), ...(maxResumePeers === undefined ? {} : { maxResumePeers }) });
     t.after(() => { sync.stop(); if (path) rmSync(path, { recursive: true, force: true }); });
     nodes.set(machine, self);
     Object.assign(self, { coda, sync });
-    // 本机 Accord 记录变了（网关转来的事件）：patch 改 root、friends、active。
+    // 本机 Accord 记录变了（网关转来的事件）：patch 改 root、friends、active。同宿主：绑了个人根时证书的 key 是本机机器钥匙，
+    // 没绑时 spec.author 就是机器钥匙、certificate 为 null。
     self.setAccord = (patch = {}) => {
       Object.assign(self, patch);
-      sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: self.root },
-        status: { certificate: self.root ? { root: self.root, active: self.active } : null, friends: self.friends } } });
+      sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: self.root ?? machine },
+        status: { certificate: self.root ? { key: machine, root: self.root, active: self.active, from: 0, until: 1 } : null, friends: self.friends } } });
     };
     await sync.start();
     self.setAccord();
@@ -188,6 +210,19 @@ function world(t) {
     tunnels,
     setGate(fn) { gate = fn; },
     setHonorSignal(on) { honorSignal = on; },
+    setTunnelLimit(n) { tunnelLimit = n; },
+    peakTunnels: machine => peaks.get(machine) ?? 0,
+    resetPeaks() { peaks.clear(); },
+    // 同空间的 query / call 先过这一关（返回 Promise 时等它）。
+    setRemoteGate(fn) { remoteGate = fn; },
+    // 对方已经处理完、应答还在路上：返回 Promise 时等它再交回调用方。
+    setReplyGate(fn) { replyGate = fn; },
+    // 某台的 graph-sync 记录被删：同空间各个 watch 收到 DELETED。
+    remove(target) {
+      const id = `gs-${target.machine}`, record = records.get(id);
+      for (const w of watchers) if (reachable(w, record)) w.cb({ type: 'DELETED', id });
+      records.delete(id);
+    },
     // 节点上下线：上线时同空间的记录重新推给各个 watch（宿主看到可用性变化）。
     setOnline(target, on) {
       target.online = on;
@@ -278,33 +313,47 @@ test('native graph-sync refuses everyone but this machine\'s owner, wrong paths 
   assert.deepEqual(await (await a1.request(scan)).json(), refusal('unavailable'));
 });
 
-test('legacy-candidates projects bound joinLink friends per root, pages by peerRoot, and never writes or signs', async t => {
+test('legacy-candidates projects certified friend channels of both joinLink sides per root, pages by peerRoot, and never writes or signs', async t => {
   const w = world(t);
-  const [MB1, MB2, MC1, MD1] = ['b1', 'b2', 'c1', 'd1'].map(machineKey);
+  const [MB1, MB2, MC1, MD1, MF1] = ['b1', 'b2', 'c1', 'd1', 'f1'].map(machineKey);
+  const F = key(0xf);
   const friends = [
     link(B, MB1, { node: 'n1', linkId: 'l1' }),
     link(B, MB2, { node: 'n0', linkId: 'l2' }),
     link(B, MB1, { node: 'n1', linkId: 'l1' }),
     link(machineKey('cc'), MC1, { bindingAuthor: C, node: 'n3', linkId: 'l3' }),
+    // 邀请方一侧：mode 为 node，没有 linkId 字段。
+    inviter(F, MF1, { node: 'nf' }),
     link(D, MD1, { bound: false }),
     link(D, MD1, { conflict: true }),
     link(A, machineKey('a9')),
     link(key(0xe), machineKey('e1'), { node: '' }),
-    link(key(0xf), machineKey('f1'), { linkId: undefined }),
     link(key(0x10), 'not-a-key'),
-    { ...link(key(0x11), machineKey('11')), mode: 'join' },
+    // 裸机器绑定：对方没用个人根认证（certified 不是 true），或作者就是对方机器本身。
+    link(key(0x12), machineKey('12'), { certified: false }),
+    link(key(0x13), machineKey('13'), { certified: undefined }),
+    link(machineKey('14'), machineKey('14'), { certified: false }),
+    inviter(machineKey('15'), machineKey('15')),
   ];
   const a1 = await w.node({ space: 'S', machine: machineKey('a1'), root: A, friends });
   const expected = {
     [B]: { selfRoot: A, peerRoot: B, links: [{ node: 'n0', linkId: 'l2', machine: MB2 }, { node: 'n1', linkId: 'l1', machine: MB1 }] },
     [C]: { selfRoot: A, peerRoot: C, links: [{ node: 'n3', linkId: 'l3', machine: MC1 }] },
+    [F]: { selfRoot: A, peerRoot: F, links: [{ node: 'nf', linkId: '', machine: MF1 }] },
   };
-  const order = [B, C].sort();
-  assert.deepEqual((await a1.native('legacy-candidates', { peer: null, after: null, limit: 32 })).result, { candidates: order.map(root => expected[root]), nextAfter: null });
-  const first = (await a1.native('legacy-candidates', { peer: null, after: null, limit: 1 })).result;
-  assert.deepEqual(first, { candidates: [expected[order[0]]], nextAfter: order[0] });
-  assert.deepEqual((await a1.native('legacy-candidates', { peer: null, after: first.nextAfter, limit: 1 })).result, { candidates: [expected[order[1]]], nextAfter: null });
-  assert.deepEqual((await a1.native('legacy-candidates', { peer: null, after: order[1], limit: 1 })).result, { candidates: [], nextAfter: null });
+  const order = [B, C, F].sort();
+  const all = (await a1.native('legacy-candidates', { peer: null, after: null, limit: 32 })).result;
+  assert.deepEqual(all, { candidates: order.map(root => expected[root]), nextAfter: null });
+  assert.equal(pointProblem(candidatesSchema, all, 'result'), null, '空 linkId 也合清单的 schema');
+  const pages = [];
+  for (let after = null; ;) {
+    const page = (await a1.native('legacy-candidates', { peer: null, after, limit: 1 })).result;
+    pages.push(page);
+    if (page.nextAfter === null) break;
+    after = page.nextAfter;
+  }
+  assert.deepEqual(pages, order.map((root, i) => ({ candidates: [expected[root]], nextAfter: i < order.length - 1 ? root : null })));
+  assert.deepEqual((await a1.native('legacy-candidates', { peer: null, after: order.at(-1), limit: 1 })).result, { candidates: [], nextAfter: null });
   // 同空间的本插件也能读，别的插件、好友不行；非 null 的 peer 不收。
   const handler = a1.handlers.get('legacy-candidates');
   assert.deepEqual(await handler({ peer: null, after: null, limit: 32 }, { caller: { plugin: 'friends', machine: machineKey('a2') } }), { candidates: order.map(root => expected[root]), nextAfter: null });
@@ -466,7 +515,8 @@ test('one reconcile round with a direct friend runs every page of scan, fetch an
   await eventually(async () => (await a1.heads()).length === 342 && (await b1.heads()).length === 342, '两边都是 340 个墓碑加 A 的 claim 与 reserve');
   assert.deepEqual(JSON.stringify((await a1.heads()).map(headText).sort()), JSON.stringify((await b1.heads()).map(headText).sort()));
   assert.equal(a1.calls.filter(([kind]) => kind === 'tunnel').length, 1);
-  assert.deepEqual(w.tunnels.map(one => [one.from, one.ops]), [[MA1, [...Array(11).fill('scan'), ...Array(11).fill('fetch'), 'push']]]);
+  // 每扫一页就拉回这一页缺的，扫完再推。
+  assert.deepEqual(w.tunnels.map(one => [one.from, one.ops]), [[MA1, [...Array(11).fill(['scan', 'fetch']).flat(), 'push']]]);
 });
 
 test('a start that fails part way closes what it opened and never publishes, even when Accord changes afterwards', async t => {
@@ -560,4 +610,391 @@ test('the same tunnelId from two friend machines keeps two admissions: unbinding
   assert.equal(b.text, '', '已解绑的 B 借到了 C 的准入任期');
   const c = await deliver(fromC);
   assert.equal(JSON.parse(c.text).ok, true);
+});
+
+test('the inviter-side node channel (no linkId) and the joiner-side link channel are one tunnel pair: each side dials the other and both reconcile', async t => {
+  const w = world(t);
+  const [MA1, MB1] = ['a1', 'b1'].map(machineKey);
+  // 宿主 joinLink：发邀请的 A 一侧是 mode: node 且没有 linkId，扫码加入的 B 一侧是 mode: link 带 linkId。
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: [inviter(B, MB1, { node: 'nb' })], active: false });
+  const b1 = await w.node({ space: 'SB', machine: MB1, root: B, friends: [link(A, MA1)], active: false });
+  assert.deepEqual(await a1.push([claim(A, B, 1, X)]), ['stored']);
+  assert.deepEqual(await b1.push([claim(B, A, 1, X, 'accept')]), ['stored']);
+  // 邀请方拨加入方。
+  a1.setAccord({ active: true });
+  await eventually(async () => foldFriendPair(await a1.facts(), A, B).state === 'active' && foldFriendPair(await b1.facts(), A, B).state === 'active', 'A 拨 B 后两边都 active');
+  // 加入方拨邀请方：邀请方按 node 通道放行。
+  a1.setAccord({ active: false });
+  assert.deepEqual(await b1.push([closeOf(B, A, Z)]), ['stored']);
+  b1.setAccord({ active: true });
+  await eventually(async () => (await a1.heads()).some(head => head.lane === 'close' && head.author === B), 'B 拨 A 后 A 收到 B 的墓碑');
+  assert.ok(w.tunnels.some(one => one.from === MA1 && one.to === MB1) && w.tunnels.some(one => one.from === MB1 && one.to === MA1));
+  const candidates = (await a1.native('legacy-candidates', { peer: null, after: null, limit: 32 })).result;
+  assert.deepEqual(candidates, { candidates: [{ selfRoot: A, peerRoot: B, links: [{ node: 'nb', linkId: '', machine: MB1 }] }], nextAfter: null });
+  assert.equal(pointProblem(candidatesSchema, candidates, 'result'), null);
+});
+
+test('bare machine bindings never get a personal-root tunnel: uncertified rows and rows whose author is the machine are neither admitted nor dialed, and a local accord without a personal root serves nothing', async t => {
+  const w = world(t);
+  const [MA1, MB1, MC1] = ['a1', 'b1', 'c1'].map(machineKey);
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: [link(B, MB1, { certified: false }), link(MC1, MC1, { certified: false }), inviter(MC1, MC1)] });
+  await w.node({ space: 'SB', machine: MB1, root: B, friends: [link(A, MA1)], active: false });
+  await a1.sync.sync();
+  assert.deepEqual(a1.calls.filter(([kind]) => kind === 'tunnel'), []);
+  assert.deepEqual((await a1.native('legacy-candidates', { peer: null, after: null, limit: 32 })).result, { candidates: [], nextAfter: null });
+  for (const peer of [{ author: B, machine: MB1 }, { author: MC1, machine: MC1 }]) {
+    assert.equal(await a1.endpoint.authorize({ ...peer, context: TUNNEL_CONTEXT, tunnelId: randomUUID() }), false, JSON.stringify(peer));
+  }
+
+  // 本机没绑个人根：spec.author 是机器钥匙、certificate 为 null。
+  const bare = await w.node({ space: 'SC', machine: MC1, friends: [link(A, MA1)] });
+  assert.throws(() => bare.handlers.get('scan')({ peer: null, cursor: null, limit: 1 }, { caller: { plugin: 'friends' } }), { code: 'unavailable' });
+  assert.equal(await bare.endpoint.authorize({ author: A, machine: MA1, context: TUNNEL_CONTEXT, tunnelId: randomUUID() }), false);
+  await bare.sync.sync();
+  assert.deepEqual(bare.calls.filter(([kind]) => kind === 'tunnel'), []);
+
+  // 证书的 key 就是 root（机器钥匙充当个人根）也不算。
+  a1.sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { key: A, root: A, active: true, from: 0, until: 1 }, friends: [link(B, MB1)] } } });
+  assert.deepEqual((await a1.native('scan', { peer: null, cursor: null, limit: 1 })).error, { code: 'unavailable', effects: 'none' });
+  assert.equal(await a1.endpoint.authorize({ author: B, machine: MB1, context: TUNNEL_CONTEXT, tunnelId: randomUUID() }), false);
+});
+
+test('six certified friend links all converge in one sync under a host cap of two outbound tunnels, at most two at a time', async t => {
+  const w = world(t);
+  const MA1 = machineKey('a1');
+  const peers = Array.from({ length: 6 }, (_, i) => ({ root: key(0x20 + i), machine: machineKey(`e${i}`) }));
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: peers.map(peer => link(peer.root, peer.machine)), debounceMs: 3_600_000 });
+  assert.ok((await a1.push(peers.map(peer => claim(A, peer.root, 1)))).every(outcome => outcome === 'stored'));
+  await a1.sync.sync();
+  const nodes = await Promise.all(peers.map((peer, i) => w.node({ space: `S${i}`, machine: peer.machine, root: peer.root, friends: [link(A, MA1)], active: false })));
+  w.setTunnelLimit(2);
+  w.resetPeaks();
+  const before = w.tunnels.length;
+  await a1.sync.sync();
+  for (const [i, one] of nodes.entries()) {
+    assert.ok((await one.heads()).some(head => head.lane === 'claim' && head.author === A && head.id === peers[i].root), `好友 ${i} 没收到`);
+  }
+  assert.equal(w.peakTunnels(MA1), 2);
+  assert.deepEqual(w.tunnels.slice(before).map(one => one.to).sort(), peers.map(peer => peer.machine).sort());
+});
+
+// 只有一台同空间副本的假宿主：query 由测试给；call（push）只计数。
+async function replicaOnly(t, query) {
+  const dir = mkdtempSync(join(tmpdir(), 'graph-sync-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let watcher;
+  const pushes = [];
+  const coda = {
+    plugin: { id: 'friends' },
+    error,
+    handle: () => ({ dispose() {} }),
+    serve: async () => ({ dispose() {} }),
+    serveTunnel: async () => ({ dispose() {} }),
+    put: async () => ({}),
+    watch: async (kind, cb) => { watcher = cb; return { dispose() {} }; },
+    query,
+    call: async (...args) => { pushes.push(args); return { results: [] }; },
+    openTunnel: async () => assert.fail('不该拨号'),
+  };
+  const sync = createGraphSync(coda, { dir, debounceMs: 5, intervalMs: 3_600_000 });
+  t.after(() => sync.stop());
+  sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { key: machineKey('a1'), root: A, active: true }, friends: [] } } });
+  await sync.start();
+  watcher({ type: 'ADDED', id: 'r1', entry: { id: 'r1', plugin: 'friends', spec: { wire: 1, author: A } } });
+  return { sync, pushes };
+}
+
+test('a replica answering scan with a repeated cursor, a stalled or empty page or a malformed page or fetch ends the round at once instead of looping', async t => {
+  const epoch = 'e'.repeat(32), head = n => ({ lane: 'close', author: A, id: `${B}/${n.toString(16).padStart(32, '0')}`, version: 1, sig: '0'.repeat(128) });
+  const nothing = input => ({ reset: false, items: input.heads.map(() => null) });
+  const cases = {
+    'repeated nextCursor': { scan: (_, n) => ({ reset: false, epoch, heads: [head(n)], nextCursor: 'same' }), pages: 2, fetch: nothing, fetches: 1 },
+    'cursor moves but the heads do not': { scan: (_, n) => ({ reset: false, epoch, heads: [head(0)], nextCursor: `c${n}` }), pages: 2, fetch: nothing, fetches: 1 },
+    'empty page with a cursor': { scan: (_, n) => ({ reset: false, epoch, heads: [], nextCursor: `c${n}` }), pages: 1 },
+    'heads not an array': { scan: () => ({ reset: false, epoch, heads: 'x', nextCursor: null }), pages: 1 },
+    'empty nextCursor': { scan: () => ({ reset: false, epoch, heads: [], nextCursor: '' }), pages: 1 },
+    'page not an object': { scan: () => null, pages: 1 },
+    'fetch items not an array': { scan: () => ({ reset: false, epoch, heads: [head(0)], nextCursor: null }), fetch: () => ({ reset: false, items: 'x' }), pages: 1, fetches: 1 },
+  };
+  for (const [name, { scan, fetch, pages, fetches: fetchesPerRound = 0 }] of Object.entries(cases)) {
+    const scans = [], fetches = [];
+    let n = 0;
+    const { sync, pushes } = await replicaOnly(t, async (target, op, input) => {
+      if (op === 'fetch') { fetches.push(input); return fetch(input); }
+      scans.push(input.cursor);
+      return scan(input, n++);
+    });
+    await sync.sync();
+    const rounds = scans.filter(cursor => cursor === null).length;
+    assert.ok(rounds >= 1, name);
+    assert.equal(scans.length, rounds * pages, name);
+    assert.equal(fetches.length, rounds * fetchesPerRound, name);
+    assert.deepEqual(pushes, [], name);
+  }
+});
+
+test('a round over a replica beyond maxPositionPages pulls page by page, keeps its place without pushing, and the next round resumes from the cursor and converges', async t => {
+  const w = world(t);
+  const [MA1, MA2] = ['a1', 'a2'].map(machineKey);
+  let hang = true;
+  // A2 问别台一律挂起（它不会主动把事实推过来），A1 在 hang 期间问 A2 挂起。
+  w.setRemoteGate(from => (from.machine === MA2 || hang ? new Promise(() => {}) : undefined));
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+  // 160 个墓碑：每页 32 条，正好 5 页。
+  const closes = Array.from({ length: 160 }, (_, i) => closeOf(A, B, (0x1000 + i).toString(16).padStart(32, '0')));
+  assert.ok((await a2.push(closes)).every(outcome => outcome === 'stored'));
+  const a1 = await w.node({ space: 'S', machine: MA1, root: A, replicaTimeoutMs: 30, maxPositionPages: 3, debounceMs: 3_600_000 });
+  assert.deepEqual(await a1.push([claim(A, C, 1, Y)]), ['stored']);
+  await a1.sync.sync();
+  hang = false;
+
+  // 第 1 轮：扫 3 页、每页拉回入库，不外推。
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', 'scan', 'fetch', 'scan', 'fetch']);
+  assert.equal((await a1.heads()).filter(head => head.lane === 'close').length, 96);
+  assert.equal((await a2.heads()).some(head => head.lane === 'claim' && head.id === C), false);
+
+  // 第 2 轮：从续扫游标接着扫完余下 2 页，再把 A1 独有的推过去。
+  const cursor = a1.remotes[4].input.cursor;
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', 'scan', 'fetch', 'push']);
+  assert.notEqual(a1.remotes[0].input.cursor, null);
+  assert.notEqual(a1.remotes[0].input.cursor, cursor);
+  assert.ok(await sameHeads(a1, a2), '两台三层 Head 一致');
+  assert.equal((await a1.heads()).filter(head => head.lane === 'close').length, 160);
+});
+
+test('a same-space replica that never answers times out, or is cut by a root change or stop, and frees its flight; the next sync succeeds', async t => {
+  const w = world(t);
+  const [MA1, MA2, MA3, MA4] = ['a1', 'a2', 'a3', 'a4'].map(machineKey);
+  let hang = true;
+  // A2 问别台一律挂起（它不会主动把事实推过来），别台问 A2 在 hang 期间挂起。
+  w.setRemoteGate((from, op) => (from.machine === MA2 || hang || (from.machine === MA4 && op === 'push') ? new Promise(() => {}) : undefined));
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+  assert.deepEqual(await a2.push([claim(A, B, 1, X)]), ['stored']);
+  const has = async one => (await one.heads()).some(head => head.lane === 'claim' && head.id === B);
+
+  // 短超时：挂起的 query 30ms 后失败，sync 返回，单飞让出来。
+  const a1 = await w.node({ space: 'S', machine: MA1, root: A, replicaTimeoutMs: 30 });
+  assert.deepEqual(await a1.push([claim(A, C, 1, Y)]), ['stored']);
+  let at = performance.now();
+  await a1.sync.sync();
+  assert.ok(performance.now() - at < 2000);
+  assert.equal(await has(a1), false);
+  hang = false;
+  await a1.sync.sync();
+  assert.ok(await has(a1), '恢复后再同步拿到 A2 的事实');
+
+  // 宿主拿到的是任期 signal 与 timeout；A1 推过去的也一样。
+  assert.ok(a1.remotes.some(one => one.op === 'push'));
+  for (const { options } of a1.remotes) {
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(options.timeout, 30);
+  }
+
+  // 默认 15 秒超时：换根让在途的 query 立即中止（交给宿主的 signal 随之 aborted），之后不再外推；换回来后同步成功。
+  hang = true;
+  const a3 = await w.node({ space: 'S', machine: MA3, root: A });
+  assert.deepEqual(await a3.push([claim(A, D, 1, Z)]), ['stored']);
+  let pending = a3.sync.sync();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  at = performance.now();
+  a3.setAccord({ root: C });
+  await pending;
+  assert.ok(performance.now() - at < 2000);
+  const hung = a3.remotes.at(-1);
+  assert.equal(hung.op, 'scan');
+  assert.equal(hung.options.timeout, 15_000);
+  assert.equal(hung.options.signal.aborted, true);
+  assert.ok(!a3.remotes.some(one => one.op === 'push'));
+  hang = false;
+  a3.setAccord({ root: A });
+  await a3.sync.sync();
+  assert.ok(await has(a3), '换回根身份后同步成功');
+
+  // stop 同样立即中止在途的 call（push：A4 推给同空间的另外三台各挂一次），交给宿主的 signal 随之 aborted，不再有后续 push。
+  const a4 = await w.node({ space: 'S', machine: MA4, root: A });
+  assert.deepEqual(await a4.push([claim(A, key(0x77), 1)]), ['stored']);
+  pending = a4.sync.sync();
+  await eventually(() => a4.remotes.some(one => one.op === 'push'), 'A4 推到 A2 时挂起');
+  at = performance.now();
+  a4.sync.stop();
+  await pending;
+  assert.ok(performance.now() - at < 2000);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const pushes = a4.remotes.filter(one => one.op === 'push');
+  assert.equal(new Set(pushes.map(one => one.target)).size, pushes.length, '每台至多一次 push');
+  assert.ok(pushes.every(one => one.options.signal.aborted && one.options.timeout === 15_000));
+});
+
+const roundOf = n => n.toString(16).padStart(32, '0');
+const closeCount = async one => (await one.heads()).filter(head => head.lane === 'close').length;
+
+test('resuming across rounds keeps only { epoch, cursor, lastKey, pendingPushKeys }: interleaved facts on both sides converge over several budgeted rounds', async t => {
+  const w = world(t);
+  const [MA1, MA2] = ['a1', 'a2'].map(machineKey);
+  let hang = true;
+  w.setRemoteGate(from => (from.machine === MA2 || hang ? new Promise(() => {}) : undefined));
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+  // 对方 160 个墓碑（偶数轮次，5 页），本机 40 个（奇数轮次），交错落在对方前 3 页的区间里。
+  assert.ok((await a2.push(Array.from({ length: 160 }, (_, i) => closeOf(A, B, roundOf(0x1000 + 2 * i))))).every(outcome => outcome === 'stored'));
+  const a1 = await w.node({ space: 'S', machine: MA1, root: A, replicaTimeoutMs: 30, maxPositionPages: 2, debounceMs: 3_600_000 });
+  assert.ok((await a1.push(Array.from({ length: 40 }, (_, i) => closeOf(A, B, roundOf(0x1001 + 2 * i))))).every(outcome => outcome === 'stored'));
+  await a1.sync.sync();
+  hang = false;
+  const key = `replica\ngs-${MA2}`;
+
+  for (const [round, closes] of [[1, 40 + 64], [2, 40 + 128]]) {
+    a1.remotes.length = 0;
+    await a1.sync.sync();
+    assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', 'scan', 'fetch'], `第 ${round} 轮`);
+    const state = a1.sync.resumeStates().get(key);
+    assert.deepEqual(Object.keys(state).sort(), ['cursor', 'epoch', 'lastKey', 'pendingPushKeys'], '续扫状态里没有远端全量 Head 或游标集合');
+    assert.equal(typeof state.lastKey, 'string');
+    assert.equal(state.pendingPushKeys.length, 40, '只记本机待推的键');
+    assert.equal(await closeCount(a1), closes);
+    assert.equal(await closeCount(a2), 160, '扫完之前不外推');
+  }
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', 'push', 'push']);
+  assert.equal(a1.sync.resumeStates().has(key), false);
+  assert.ok(await sameHeads(a1, a2));
+  assert.equal(await closeCount(a1), 200);
+});
+
+test('local facts missing on the replica are pushed in a bounded batch of 1024 mid-scan, and the next round finishes the rest', async t => {
+  const w = world(t);
+  const [MA1, MA2] = ['a1', 'a2'].map(machineKey);
+  let hang = true;
+  w.setRemoteGate(from => (from.machine === MA2 || hang ? new Promise(() => {}) : undefined));
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+  assert.ok((await a2.push(Array.from({ length: 96 }, (_, i) => closeOf(A, B, roundOf(0x2000 + i))))).every(outcome => outcome === 'stored'));
+  const a1 = await w.node({ space: 'S', machine: MA1, root: A, replicaTimeoutMs: 30, debounceMs: 3_600_000 });
+  // 本机 1100 个墓碑，键都排在对方第一页之前。
+  assert.ok((await a1.push(Array.from({ length: 1100 }, (_, i) => closeOf(A, B, roundOf(i))))).every(outcome => outcome === 'stored'));
+  await a1.sync.sync();
+  hang = false;
+
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', ...Array(32).fill('push')]);
+  assert.equal(await closeCount(a2), 96 + 1024);
+  assert.equal(a1.sync.resumeStates().size, 0);
+
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.deepEqual(a1.remotes.filter(one => one.op === 'push').length, 3);
+  assert.equal(a1.remotes[0].input.cursor, null, '推过一批后从头扫');
+  assert.ok(await sameHeads(a1, a2));
+  assert.equal(await closeCount(a1), 1196);
+});
+
+test('resume positions are dropped at once when the friend is unbound, the replica changes or is removed, the root changes, or sync stops', async t => {
+  const w = world(t);
+  const many = n => Array.from({ length: n }, (_, i) => closeOf(A, B, roundOf(0x3000 + i)));
+
+  // 直连好友：B 那边 2 页，A1 每轮只扫 1 页。
+  const [MA1, MB1] = ['a1', 'b1'].map(machineKey);
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: [link(B, MB1)], active: false, debounceMs: 3_600_000, maxPositionPages: 1 });
+  const b1 = await w.node({ space: 'SB', machine: MB1, root: B, friends: [link(A, MA1)], active: false });
+  assert.ok((await b1.push(Array.from({ length: 64 }, (_, i) => closeOf(B, A, roundOf(0x4000 + i))))).every(outcome => outcome === 'stored'));
+  a1.setAccord({ active: true });
+  const tunnelKey = `tunnel\n${B}\n${MB1}`;
+  await eventually(() => a1.sync.resumeStates().has(tunnelKey), '直连好友的续扫位置');
+  a1.setAccord({ friends: [] });
+  assert.equal(a1.sync.resumeStates().has(tunnelKey), false, '解绑后续扫位置还在');
+
+  // 同空间副本。
+  const [MA2, MA3] = ['a2', 'a3'].map(machineKey);
+  w.setRemoteGate(from => (from.machine === MA2 ? new Promise(() => {}) : undefined));
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+  assert.ok((await a2.push(many(64))).every(outcome => outcome === 'stored'));
+  const a3 = await w.node({ space: 'S', machine: MA3, root: A, debounceMs: 3_600_000, maxPositionPages: 1 });
+  const replicaKey = `replica\ngs-${MA2}`, resumed = () => a3.sync.resumeStates().has(replicaKey);
+  await eventually(resumed, '副本的续扫位置');
+  // 副本改绑别的根身份（不再可同步）。
+  a2.setAccord({ root: C });
+  await eventually(() => !resumed(), '副本变更后清掉');
+  a2.setAccord({ root: A });
+  await eventually(resumed, '副本恢复后再记下');
+  w.remove(a2);
+  assert.equal(resumed(), false, '副本移除后续扫位置还在');
+
+  // 换根与停用（另一个空间）。
+  const MA4 = machineKey('a4');
+  w.setRemoteGate(from => (from.machine === MA2 || from.machine === MA4 ? new Promise(() => {}) : undefined));
+  const a4 = await w.node({ space: 'S2', machine: MA4, root: A, replicaTimeoutMs: 30 });
+  assert.ok((await a4.push(many(64))).every(outcome => outcome === 'stored'));
+  const a5 = await w.node({ space: 'S2', machine: machineKey('a5'), root: A, debounceMs: 3_600_000, maxPositionPages: 1 });
+  await eventually(() => a5.sync.resumeStates().size > 0, '换根前的续扫位置');
+  a5.setAccord({ root: C });
+  assert.equal(a5.sync.resumeStates().size, 0, '换根后续扫位置还在');
+  a5.setAccord({ root: A });
+  await eventually(() => a5.sync.resumeStates().size > 0, '换回后再记下');
+  a5.sync.stop();
+  assert.equal(a5.sync.resumeStates().size, 0, '停用后续扫位置还在');
+});
+
+test('a scan reply still in flight when sync stops, the root changes or the replica is removed never writes a resume position back', async t => {
+  for (const cut of ['none', 'stop', 'root', 'remove']) {
+    const w = world(t);
+    const [MA1, MA2] = ['a1', 'a2'].map(machineKey);
+    w.setRemoteGate(from => (from.machine === MA2 ? new Promise(() => {}) : undefined));
+    const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30 });
+    const closes = Array.from({ length: 64 }, (_, i) => closeOf(A, B, roundOf(0x5000 + i)));
+    assert.ok((await a2.push(closes)).every(outcome => outcome === 'stored'));
+    let release = null;
+    w.setReplyGate((from, op) => (from.machine === MA1 && op === 'scan' && !release ? new Promise(resolve => { release = resolve; }) : undefined));
+    // A1 已有这页的全部内容：扫描应答回来后不再 fetch，紧接着就是写回续扫位置。
+    const a1 = await w.node({ space: 'S', machine: MA1, root: A, debounceMs: 3_600_000, maxPositionPages: 1, online: false });
+    assert.ok((await a1.push(closes)).every(outcome => outcome === 'stored'));
+    w.setOnline(a1, true);
+    await eventually(() => release, `${cut}：扫描应答被扣住`);
+    if (cut === 'stop') a1.sync.stop();
+    if (cut === 'root') a1.setAccord({ root: C });
+    if (cut === 'remove') w.remove(a2);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(a1.sync.resumeStates().size, cut === 'none' ? 1 : 0, cut);
+  }
+});
+
+test('with room for two resume positions, four links over the page budget never evict each other and all converge in three syncs', async t => {
+  const w = world(t);
+  const MA1 = machineKey('a1');
+  const peers = Array.from({ length: 4 }, (_, i) => ({ root: key(0x30 + i), machine: machineKey(`f${i}`) }));
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: peers.map(peer => link(peer.root, peer.machine)), debounceMs: 3_600_000,
+    maxPositionPages: 1, maxResumePeers: 2 });
+  assert.ok((await a1.push(peers.map(peer => claim(A, peer.root, 1)))).every(outcome => outcome === 'stored'));
+  await a1.sync.sync();
+  // 每位好友那边有 A 关掉的 64 轮（2 页，按副本收进去），A1 每轮只扫 1 页。
+  const nodes = [];
+  for (const [i, peer] of peers.entries()) {
+    const one = await w.node({ space: `S${i}`, machine: peer.machine, root: peer.root, friends: [link(A, MA1)], active: false });
+    const closes = Array.from({ length: 64 }, (_, n) => item(closeOf(A, peer.root, roundOf(0x6000 + n))));
+    for (const batch of [closes.slice(0, 32), closes.slice(32)]) {
+      assert.ok((await one.handlers.get('push')({ peer: null, items: batch }, { caller: { plugin: 'friends' } })).results.every(outcome => outcome === 'stored'));
+    }
+    nodes.push(one);
+  }
+  const keyOf = machine => `tunnel\n${peers.find(peer => peer.machine === machine).root}\n${machine}`;
+  const firstTwo = from => new Set(w.tunnels.slice(from, from + 2).map(one => keyOf(one.to)));
+  // 第 1 轮：先进槽的两条记下续扫位置，后两条记满了不挤掉它们。
+  let at = w.tunnels.length;
+  await a1.sync.sync();
+  const kept = new Set(a1.sync.resumeStates().keys());
+  assert.deepEqual(kept, firstTwo(at));
+  // 第 2 轮：记着续扫位置的两条排在最前面。
+  at = w.tunnels.length;
+  await a1.sync.sync();
+  assert.deepEqual(firstTwo(at), kept);
+  assert.ok(a1.sync.resumeStates().size <= 2);
+  await a1.sync.sync();
+  assert.equal(await closeCount(a1), 4 * 64);
+  for (const [i, one] of nodes.entries()) {
+    assert.ok((await one.heads()).some(head => head.lane === 'claim' && head.author === A && head.id === peers[i].root), `好友 ${i} 没收到 A 的 claim`);
+  }
 });

@@ -426,7 +426,7 @@
                           "type": "object",
                           "properties": {
                             "node": { "type": "string", "minLength": 1 },
-                            "linkId": { "type": "string", "minLength": 1 },
+                            "linkId": { "type": "string" },
                             "machine": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
                           },
                           "required": ["node", "linkId", "machine"],

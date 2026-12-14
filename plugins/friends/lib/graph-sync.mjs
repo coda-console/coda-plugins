@@ -5,7 +5,8 @@
 //   push 按本人提交（source = "author"，配额生效），只收 selfRoot 自己的 claim / close；
 // - 协议操作（同空间的 friends ↔ friends）：只认本插件的调用，push 按副本（source = "replica"）收；本机按对方的记录自动双向对齐；
 // - 好友隧道端点 `graph-sync`（跨空间的直连好友，单跳，不经中继）：只放行本机实际绑定的直连好友机器，范围钉死在 {selfRoot, 对方根身份} 这一对，
-//   不给 legacy-candidates；本机证书有效时也主动拨这些好友对齐，一轮对齐只开一条隧道，在上面顺序一问一答多帧。
+//   不给 legacy-candidates；本机证书有效时也主动拨这些好友对齐，一轮对齐只开一条隧道，在上面顺序一问一答多帧；
+//   外拨隧道全局至多 MAX_TUNNEL_CONCURRENCY 条（宿主单作者外拨上限 4，给 friend-chat 留余量），每轮从递增的轮转起点排队，不让固定顺序饿死后面的好友。
 // 任期：当前 selfRoot 与每条有效直连链路各有一个 AbortController，换根、解绑即 abort，在途的隧道与对齐立即中断，不再落库、不再外推。
 // legacy-candidates 只从 Accord 的好友行投出历史 joinLink 好友，不写事实库、不签任何记录（补签只能由本人在客户端做）。
 import { randomUUID } from 'node:crypto';
@@ -24,8 +25,10 @@ const LANES = ['claim', 'reserve', 'close'];
 const WIRE_CODES = ['invalid_input', 'forbidden', 'unavailable'];
 const SHAPES = { scan: ['cursor', 'limit', 'peer'], fetch: ['epoch', 'heads', 'peer'], push: ['items', 'peer'], 'legacy-candidates': ['after', 'limit', 'peer'] };
 const TUNNEL_TIMEOUT_MS = 30_000;
+const MAX_TUNNEL_CONCURRENCY = 2;
 const ADMIT_MS = 15_000;
 const SCAN_RETRIES = 3;
+const MAX_BUFFERED_PUSH = 1024;
 const KEY = /^ed25519:[0-9a-f]{64}$/, EPOCH = /^[0-9a-f]{32}$/, SIG = /^[0-9a-f]{128}$/;
 
 const isKey = value => typeof value === 'string' && KEY.test(value);
@@ -36,36 +39,43 @@ const pageOk = value => Number.isSafeInteger(value) && value >= 1 && value <= PA
 const headOk = head => hasKeys(head, ['author', 'id', 'lane', 'sig', 'version']) && LANES.includes(head.lane) && isKey(head.author)
   && typeof head.id === 'string' && Number.isSafeInteger(head.version) && head.version >= 0 && typeof head.sig === 'string' && SIG.test(head.sig);
 const itemOk = item => hasKeys(item, ['lane', 'record']) && LANES.includes(item.lane) && isPlain(item.record);
+// Head 的键：合法记录的 lane、author、id 都是可见 ASCII，键的字符串序就是事实库 scan 的 (lane, author, id) 序。
 const headKey = head => `${head.lane}\n${head.author}\n${head.id}`;
 const batches = list => Array.from({ length: Math.ceil(list.length / PAGE_MAX) }, (_, i) => list.slice(i * PAGE_MAX, (i + 1) * PAGE_MAX));
 const ascii = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-/** 本机 Accord 记录锚定的个人根：spec.author 合法，且状态里有 certificate 键时证书在、root 与它相同；否则 null。 */
+/**
+ * 本机 Accord 记录锚定的个人根：状态里有个人根证书（非空对象），证书的 root 是合法公钥且等于 spec.author，证书的 key（本机机器钥匙）不是 root；否则 null。
+ * 本机没绑个人根时 spec.author 是机器公钥、certificate 为 null，不算。
+ */
 export function selfRootOf(accord) {
-  const author = accord?.spec?.author, status = accord?.status ?? {};
-  if (!isKey(author)) return null;
-  if (Object.hasOwn(status, 'certificate') && (status.certificate === null || status.certificate?.root !== author)) return null;
+  const author = accord?.spec?.author, cert = accord?.status?.certificate;
+  if (!isPlain(cert) || !isKey(cert.root) || cert.root !== author || (isKey(cert.key) && cert.key === cert.root)) return null;
   return author;
 }
 
-/** 本机实际绑定的直连好友链路：mode 为 link、已绑定、无冲突，对方根身份（bindingAuthor ?? author）与机器都是合法公钥且不是本人。 */
+/**
+ * 本机实际绑定、对方已用个人根证书认证的好友链路（邀请方的 node 与加入方的 link 都算）：已绑定、已认证、无冲突、node 非空，
+ * 对方根身份（bindingAuthor ?? author）与机器都是合法公钥，根身份不是本人、也不是对方机器本身（排除裸机器绑定）。
+ */
 export function boundLinks(accord, selfRoot) {
   const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
   return friends.flatMap(friend => {
-    if (friend?.mode !== 'link' || friend.bound !== true || friend.conflict === true || !isKey(friend.machine)) return [];
+    if (friend?.bound !== true || friend.certified !== true || friend.conflict === true || !nonEmpty(friend.node) || !isKey(friend.machine)) return [];
     const peerRoot = friend.bindingAuthor ?? friend.author;
-    return isKey(peerRoot) && peerRoot !== selfRoot ? [{ peerRoot, machine: friend.machine, node: friend.node, linkId: friend.linkId }] : [];
+    return isKey(peerRoot) && peerRoot !== selfRoot && peerRoot !== friend.machine ? [{ peerRoot, machine: friend.machine, node: friend.node, linkId: friend.linkId }] : [];
   });
 }
 
 /**
- * 存量 joinLink 好友的待补签候选（纯投影）：按对方根身份聚合各条机器链路（按 node、linkId、machine 排序去重），
- * 候选按 peerRoot ASCII 升序，`after` 之后取 `limit` 条，后面还有就给 nextAfter。
+ * 存量 joinLink 好友的待补签候选（纯投影）：按对方根身份聚合各条机器链路（按 node、linkId、machine 排序去重；
+ * 邀请方一侧的 node 通道没有 linkId，给空字符串），候选按 peerRoot ASCII 升序，`after` 之后取 `limit` 条，后面还有就给 nextAfter。
  */
 export function legacyCandidates(accord, selfRoot, { after, limit }) {
   const byPeer = new Map();
-  for (const { peerRoot, machine, node, linkId } of boundLinks(accord, selfRoot)) {
-    if (!nonEmpty(node) || !nonEmpty(linkId) || (after !== null && peerRoot <= after)) continue;
+  for (const { peerRoot, machine, node, linkId: raw } of boundLinks(accord, selfRoot)) {
+    if (after !== null && peerRoot <= after) continue;
+    const linkId = typeof raw === 'string' ? raw : '';
     if (!byPeer.has(peerRoot)) byPeer.set(peerRoot, new Map());
     byPeer.get(peerRoot).set(`${node}\n${linkId}\n${machine}`, { node, linkId, machine });
   }
@@ -124,16 +134,20 @@ const idOf = envelope => (isPlain(envelope) && nonEmpty(envelope.id) ? envelope.
 const parse = text => { try { return JSON.parse(text); } catch { return null; } };
 
 /**
- * `dir`：插件状态目录（没有就不开事实库，三条通路都答 unavailable）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期。
+ * `dir`：插件状态目录（没有就不开事实库，三条通路都答 unavailable）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
+ * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
+ * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
  * 给 { onAccord, start, stop, sync }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
-export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000 } = {}) {
+export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000, replicaTimeoutMs = 15_000, maxPositionPages = 1024, maxResumePeers = 256 } = {}) {
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
   const invalid = () => fail('invalid_input', '同步请求不合法');
   const interrupted = () => fail('interrupted', '身份或好友绑定已变，这一轮同步中止', 'unknown');
-  const halt = new AbortController(), handles = [], replicas = new Map(), flights = new Map(), kicked = new Set(), linkTerms = new Map(), admitted = new Map();
+  const malformed = () => fail('unavailable', '对方的同步应答不合法', 'unknown');
+  const halt = new AbortController(), handles = [], replicas = new Map(), flights = new Map(), kicked = new Set(), linkTerms = new Map(), admitted = new Map(), resumes = new Map();
   let accord = null, selfRoot = null, store = null, started = false, stopped = false, published, publishing = Promise.resolve(), linksSeen = '', debounce = null, interval = null;
-  let rootTerm = new AbortController();
+  let rootTerm = new AbortController(), rotation = 0, tunnelsBusy = 0;
+  const tunnelQueue = [];
   const active = () => started && !stopped && store !== null;
   const linkKey = (peerRoot, machine) => `${peerRoot}\n${machine}`;
 
@@ -270,7 +284,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   async function openSession(link, signal) {
     const stream = await coda.openTunnel({ route: [{ author: link.peerRoot, machine: link.machine }], endpoint: { plugin: PLUGIN, name: SERVICE },
       context: TUNNEL_CONTEXT, signal });
-    const replies = frames(stream);
+    const replies = frames(stream), closed = new Promise(resolve => stream.once('close', resolve));
     return {
       async ask(op, input) {
         const id = randomUUID(), timer = setTimeout(() => stream.destroy(), TUNNEL_TIMEOUT_MS);
@@ -283,7 +297,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           return reply.result;
         } finally { clearTimeout(timer); }
       },
-      close() { stream.end(); stream.destroy(); },
+      // 等流的 close 事件发出再返回，外拨名额随后才让给下一条，不和宿主的并发计数打架。
+      async close() {
+        stream.end();
+        stream.destroy();
+        await closed;
+      },
     };
   }
 
@@ -298,54 +317,86 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     } while (cursor !== null);
     return heads;
   }
-  // 对方的全部 Head；中途 reset 就从头重扫，至多重试 SCAN_RETRIES 次，还不行给 null。
-  async function remoteHeads(ask, remotePeer) {
-    for (let attempt = 0; attempt <= SCAN_RETRIES; attempt++) {
-      const heads = new Map();
-      let cursor = null, epoch = null, reset = false;
-      do {
-        const page = await ask('scan', { peer: remotePeer, cursor, limit: PAGE_MAX });
-        if (page.reset) { reset = true; break; }
-        epoch = page.epoch;
-        for (const head of page.heads) heads.set(headKey(head), head);
-        cursor = page.nextCursor;
-      } while (cursor !== null);
-      if (!reset) return { epoch, heads };
-    }
-    return null;
-  }
-  // 一轮：先拉对方有而本机没有或较旧的，再把本机有而对方（这一轮的扫描快照里）没有或较旧的推过去。
-  // `remotePeer` 是发给对方的 input.peer，`peer` 是本机事实库的范围；`signal` 是起始时的任期（selfRoot 与链路），
-  // `valid` 核对目标仍可同步：每次问对方之前、拿回应答之后都核一遍，失效就中止，不落库、不外推。
+  // 一轮：边分页扫对方边拉回这一页里本机没有或较旧的 Head，同时按同一顺序走本机这一轮开始时的 Head，
+  // 把落在这一页区间（上一页末尾, 这一页末尾]（末页到本机末尾）里、对方缺的或较旧的本机键记进待推。
+  // `key` 是对方（同空间副本或直连链路）的单飞键，`remotePeer` 是发给对方的 input.peer，`peer` 是本机事实库的范围；
+  // `signal` 是起始时的任期（selfRoot 与链路），`valid` 核对目标仍可同步：每次问对方之前、拿回应答之后都核一遍，失效就中止，不落库、不外推。
   // 读库、落库之前紧挨着再同步核一次（ask 返回到这里之间还隔着微任务）。
-  async function reconcile(remoteAsk, { remotePeer, peer, signal, valid = () => true }) {
+  // 每页校验结构、本轮游标不重复、Head 的键严格递增（续扫时首条须大于上次的末尾），不对就抛错结束这一轮（续扫位置一并作废）。
+  // 结束条件：扫完（末页）就把待推连同本机尾部推过去；非末页待推攒到 MAX_BUFFERED_PUSH 就先推这批、从头再来；
+  // 一轮扫满 maxPositionPages 页还没完就只记 { epoch, cursor, lastKey, pendingPushKeys }，先不外推（推过去会让对方的游标作废），下一轮续扫；
+  // 写回前同步再核一遍任期与目标，失效就丢掉；已记着的对方原地更新，没记着的只在还有空位时记（不挤掉别人没走完的续扫）。
+  // 中途对方 reset 或 epoch 变了就从头再扫（至多重试 SCAN_RETRIES 次）。
+  async function reconcile(remoteAsk, { key, remotePeer, peer, signal, valid = () => true }) {
     const expectedRoot = ready();
-    const live = () => { if (signal.aborted || !valid() || selfRoot !== expectedRoot) throw interrupted(); };
+    const alive = () => !stopped && !signal.aborted && valid() && selfRoot === expectedRoot;
+    const live = () => { if (!alive()) throw interrupted(); };
+    // 对方应答不合法：这个对方的续扫位置一并作废。
+    const bad = () => { resumes.delete(key); return malformed(); };
     const ask = async (op, input) => {
       live();
       const result = await remoteAsk(op, input);
       live();
       return result;
     };
-    const remote = await remoteHeads(ask, remotePeer);
-    if (!remote) return;
-    live();
-    const before = localHeads(peer);
-    const wanted = [...remote.heads.values()].filter(head => { const mine = before.get(headKey(head)); return !mine || higher(head, mine); });
-    for (const heads of batches(wanted)) {
-      const got = await ask('fetch', { peer: remotePeer, epoch: remote.epoch, heads });
-      if (got.reset) return;
-      const items = got.items.filter(Boolean);
-      live();
-      if (items.length) pushLocal(items, peer, 'replica');
+    const before = localHeads(peer), mine = [...before.keys()];
+    // 推本机现有的这些键（这一轮的快照里已经没有、或取的时候已被更新的跳过）。
+    const pushKeys = async keys => {
+      for (const heads of batches(keys.map(one => before.get(one)).filter(Boolean))) {
+        live();
+        const items = store.fetch({ servedRoot: ready(), peer, epoch: store.epoch, heads }).items.filter(Boolean);
+        if (items.length) await ask('push', { peer: remotePeer, items });
+      }
+    };
+    let resume = resumes.get(key), pages = 0;
+    for (let attempt = 0; attempt <= SCAN_RETRIES; attempt++) {
+      let { epoch = null, cursor = null, lastKey = null, pendingPushKeys: pending = [] } = resume ?? {};
+      resume = undefined;
+      const seen = new Set();
+      let at = lastKey === null ? 0 : mine.findIndex(one => one > lastKey);
+      if (at < 0) at = mine.length;
+      for (;;) {
+        const page = await ask('scan', { peer: remotePeer, cursor, limit: PAGE_MAX });
+        if (!isPlain(page)) throw bad();
+        if (page.reset === true) break;
+        if (!nonEmpty(page.epoch) || !Array.isArray(page.heads) || !(page.nextCursor === null || nonEmpty(page.nextCursor)) || seen.has(page.nextCursor)
+          || (page.nextCursor !== null && !page.heads.length)) throw bad();
+        if (epoch !== null && page.epoch !== epoch) break;
+        const theirs = new Map();
+        for (const head of page.heads) {
+          const one = headKey(head);
+          if (lastKey !== null && one <= lastKey) throw bad();
+          lastKey = one;
+          theirs.set(one, head);
+        }
+        seen.add(page.nextCursor);
+        epoch = page.epoch;
+        cursor = page.nextCursor;
+        const wanted = page.heads.filter(head => { const local = before.get(headKey(head)); return !local || higher(head, local); });
+        if (wanted.length) {
+          const got = await ask('fetch', { peer: remotePeer, epoch, heads: wanted });
+          if (got?.reset === true) break;
+          if (!Array.isArray(got?.items)) throw bad();
+          const items = got.items.filter(Boolean);
+          live();
+          if (items.length) pushLocal(items, peer, 'replica');
+        }
+        for (; at < mine.length && (cursor === null || (mine[at] <= lastKey && pending.length < MAX_BUFFERED_PUSH)); at++) {
+          const head = theirs.get(mine[at]);
+          if (!head || higher(before.get(mine[at]), head)) pending.push(mine[at]);
+        }
+        if (cursor === null || pending.length >= MAX_BUFFERED_PUSH) {
+          resumes.delete(key);
+          return pushKeys(pending);
+        }
+        if (++pages >= maxPositionPages) {
+          if (!alive()) return void resumes.delete(key);
+          if (resumes.has(key) || resumes.size < maxResumePeers) resumes.set(key, { epoch, cursor, lastKey, pendingPushKeys: pending });
+          return;
+        }
+      }
     }
-    live();
-    const missing = [...localHeads(peer).values()].filter(head => { const theirs = remote.heads.get(headKey(head)); return !theirs || higher(head, theirs); });
-    for (const heads of batches(missing)) {
-      live();
-      const items = store.fetch({ servedRoot: ready(), peer, epoch: store.epoch, heads }).items.filter(Boolean);
-      if (items.length) await ask('push', { peer: remotePeer, items });
-    }
+    resumes.delete(key);
   }
 
   // 单飞：同一个对象同时只有一轮，期间又被要求的，跑完再来一轮。失败静默跳过（对方没升级、离线、没证书都不影响别的功能）。
@@ -363,26 +414,57 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     flights.set(key, one);
     return one.done;
   }
+  // 同空间副本的一次 query / call：任期 signal 与 timeout 交给宿主；另在本地竞速，超时或任期中止就失败，不让无应答的副本一直占着单飞。
+  async function bounded(request, signal) {
+    let timer, abort;
+    try {
+      return await Promise.race([request(), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(fail('unavailable', '同空间副本没有及时应答', 'unknown')), replicaTimeoutMs);
+        abort = () => reject(interrupted());
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+      })]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    }
+  }
   const eligible = entry => entry.local !== true && entry.plugin === PLUGIN && entry.spec?.wire === 1 && (entry.spec.author == null || entry.spec.author === selfRoot);
   function syncReplica(entry) {
     if (!active()) return Promise.resolve();
-    const target = { kind: GRAPH_SYNC, id: entry.id };
-    return flight(`replica\n${entry.id}`, () => {
-      const signal = AbortSignal.any([halt.signal, rootTerm.signal]);
-      return reconcile((op, input) => (op === 'push' ? coda.call(target, op, input) : coda.query(target, op, input)),
-        { remotePeer: null, peer: null, signal, valid: () => replicas.has(entry.id) && eligible(replicas.get(entry.id)) });
+    const target = { kind: GRAPH_SYNC, id: entry.id }, key = `replica\n${entry.id}`;
+    return flight(key, () => {
+      const signal = AbortSignal.any([halt.signal, rootTerm.signal]), options = { signal, timeout: replicaTimeoutMs };
+      return reconcile((op, input) => bounded(() => (op === 'push' ? coda.call(target, op, input, options) : coda.query(target, op, input, options)), signal),
+        { key, remotePeer: null, peer: null, signal, valid: () => replicas.has(entry.id) && eligible(replicas.get(entry.id)) });
     });
   }
-  const syncReplicas = () => Promise.all([...replicas.values()].filter(eligible).map(syncReplica));
+  // 记着续扫位置的对方排在前面（稳定排序，其余保持原顺序）：先走完它们、腾出续扫空位。
+  const resumedFirst = (list, keyOf) => list.sort((a, b) => resumes.has(keyOf(b)) - resumes.has(keyOf(a)));
+  const syncReplicas = () => Promise.all(resumedFirst([...replicas.values()].filter(eligible), entry => `replica\n${entry.id}`).map(syncReplica));
+  // 外拨隧道名额：同时至多 MAX_TUNNEL_CONCURRENCY 条，其余按先来后到排队；释放时直接交给排在最前的。
+  async function withTunnelSlot(work) {
+    if (tunnelsBusy < MAX_TUNNEL_CONCURRENCY) tunnelsBusy++;
+    else await new Promise(resolve => tunnelQueue.push(resolve));
+    try { return await work(); } finally {
+      const next = tunnelQueue.shift();
+      if (next) next(); else tunnelsBusy--;
+    }
+  }
+  // 每轮从递增的轮转起点把全部待同步链路依次排进名额队列。
   function syncLinks(roots = null) {
     if (!active() || selfRoot === null || accord?.status?.certificate?.active !== true) return Promise.resolve();
-    const links = new Map(boundLinks(accord, selfRoot).filter(link => !roots || roots.has(link.peerRoot)).map(link => [linkKey(link.peerRoot, link.machine), link]));
-    return Promise.all([...links].map(([key, link]) => flight(`tunnel\n${key}`, async () => {
+    const links = [...new Map(boundLinks(accord, selfRoot).filter(link => !roots || roots.has(link.peerRoot)).map(link => [linkKey(link.peerRoot, link.machine), link]))];
+    const start = links.length ? rotation++ % links.length : 0;
+    const queue = resumedFirst([...links.slice(start), ...links.slice(0, start)], ([key]) => `tunnel\n${key}`);
+    return Promise.all(queue.map(([key, link]) => flight(`tunnel\n${key}`, () => withTunnelSlot(async () => {
       const term = linkTerms.get(key);
       if (!term) return;
       const signal = AbortSignal.any([halt.signal, rootTerm.signal, term.signal]), session = await openSession(link, signal);
-      try { await reconcile(session.ask, { remotePeer: selfRoot, peer: link.peerRoot, signal }); } finally { session.close(); }
-    })));
+      try {
+        await reconcile(session.ask, { key: `tunnel\n${key}`, remotePeer: selfRoot, peer: link.peerRoot, signal, valid: () => linkTerms.get(key) === term });
+      } finally { await session.close(); }
+    }))));
   }
   // 本机有了新事实：短防抖后和同空间副本、与这些根身份相关的直连好友各对齐一轮。
   function kick(roots) {
@@ -413,6 +495,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
 
   function stop() {
     stopped = true;
+    resumes.clear();
     halt.abort();
     clearTimeout(debounce);
     clearInterval(interval);
@@ -432,10 +515,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         linkTerms.clear();
         selfRoot = root;
         store?.setServedRoots(root === null ? [] : [root]);
+        resumes.clear();
       }
       const links = new Set(boundLinks(accord, selfRoot).map(link => linkKey(link.peerRoot, link.machine)));
       for (const [key, term] of linkTerms) if (!links.has(key)) { term.abort(); linkTerms.delete(key); }
       for (const key of links) if (!linkTerms.has(key)) linkTerms.set(key, new AbortController());
+      for (const key of resumes.keys()) if (key.startsWith('tunnel\n') && !links.has(key.slice('tunnel\n'.length))) resumes.delete(key);
       if (rootChanged) {
         publish();
         syncReplicas();
@@ -454,10 +539,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         handles.push(await coda.serve(SERVICE, service));
         handles.push(await coda.serveTunnel({ endpoints: { [SERVICE]: { authorize, handle: handleTunnel } } }));
         handles.push(await coda.watch(GRAPH_SYNC, ({ type, id, entry } = {}) => {
-          if (type === 'DELETED') return void replicas.delete(id ?? entry?.id);
+          if (type === 'DELETED') {
+            replicas.delete(id ?? entry?.id);
+            return void resumes.delete(`replica\n${id ?? entry?.id}`);
+          }
           if (!entry?.id || entry.local === true) return;
           replicas.set(entry.id, entry);
-          if (eligible(entry)) syncReplica(entry);
+          if (eligible(entry)) syncReplica(entry); else resumes.delete(`replica\n${entry.id}`);
         }, { scope: 'available' }));
         interval = setInterval(() => { publish(); syncReplicas(); syncLinks(); }, intervalMs);
         interval.unref?.();
@@ -472,6 +560,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     },
     /** 立即和全部同空间副本、直连好友各对齐一轮，等它们跑完。 */
     sync: () => Promise.all([syncReplicas(), syncLinks()]),
+    /** 诊断用：各对方（单飞键）当前记着的续扫位置。 */
+    resumeStates: () => new Map(resumes),
     stop,
   };
 }

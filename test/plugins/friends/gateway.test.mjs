@@ -15,7 +15,7 @@ import { definitionProblem } from '@coda-console/protocol/protocol';
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const SOCIAL = 'friends/social@1';
 const A = `ed25519:${'a'.repeat(64)}`, B = `ed25519:${'b'.repeat(64)}`, MK = `ed25519:${'c'.repeat(64)}`, F1 = `ed25519:${'1'.repeat(64)}`, F2 = `ed25519:${'2'.repeat(64)}`, F3 = `ed25519:${'3'.repeat(64)}`;
-const RESERVED = ['binding', 'profile', 'friends', 'coda/profile', 'coda/friends', 'friends/card'];
+const RESERVED = ['binding', 'profile', 'friends', 'coda/profile', 'coda/friends', 'friends/card', 'coda/friend-claim', 'coda/friend-close'];
 const ACTIVE = { active: true, until: 1_900_000_000 }, EXPIRED = { active: false };
 
 const until = async (check, what = '条件') => {
@@ -172,7 +172,7 @@ test('records passes id, cursor, limit and includeAudience through to Accord and
   assert.equal(g.accord.queries.at(-1).kind, 'profile');
 });
 
-test('publish refuses the six reserved kinds; a good one is synced and its body released, the same content is skipped, a new author sends it again', async t => {
+test('publish refuses the eight reserved kinds; a good one is synced and its body released, the same content is skipped, a new author sends it again', async t => {
   const g = await gateway(t);
   for (const kind of RESERVED) await rejects(g.publish({ kind, id: 'self', body: { name: 'x' } }));
   await rejects(g.publish({ kind: 'x', id: 'i', body: [] }));
@@ -717,6 +717,16 @@ test('friends/card is refused by publish and retract, without touching Accord or
   await rejects(g.publish({ kind: 'friends/card', id: 'self', body: { name: 'x' } }));
   await rejects(g.retract({ kind: 'friends/card', id: 'self' }));
   await rejects(g.retract({ kind: 'friends/card' }));
+  assert.deepEqual(g.accord.calls, []);
+  assert.deepEqual(await g.outbox(), {});
+});
+
+test('friend facts coda/friend-claim and coda/friend-close are refused by publish and retract (invalid_input), without touching Accord or the outbox', async t => {
+  const g = await gateway(t);
+  for (const kind of ['coda/friend-claim', 'coda/friend-close']) {
+    await rejects(g.publish({ kind, id: B, body: { roundId: null } }));
+    await rejects(g.retract({ kind, id: B }));
+  }
   assert.deepEqual(g.accord.calls, []);
   assert.deepEqual(await g.outbox(), {});
 });
