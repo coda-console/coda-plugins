@@ -16,8 +16,8 @@ const directory = async t => {
 };
 const refuses = (fn, pattern = /./) => assert.throws(fn, error => error.code === 'invalid_input' && pattern.test(error.message));
 
-test('the six reserved kinds are refused, and a kind must have Accord\'s shape', () => {
-  assert.deepEqual([...RESERVED_KINDS].sort(), ['binding', 'coda/friends', 'coda/profile', 'friends', 'friends/card', 'profile']);
+test('the eight reserved kinds are refused, and a kind must have Accord\'s shape', () => {
+  assert.deepEqual([...RESERVED_KINDS].sort(), ['binding', 'coda/friend-claim', 'coda/friend-close', 'coda/friends', 'coda/profile', 'friends', 'friends/card', 'profile']);
   for (const kind of RESERVED_KINDS) refuses(() => checkKind(kind), /保留类型/);
   for (const kind of ['Upper', '1abc', 'a/b/c', 'a/', '/b', '', 'a_b', `a${'b'.repeat(64)}`, undefined, 3]) refuses(() => checkKind(kind));
   for (const kind of ['x', 'ns/name', 'a-b/c-d', `a${'b'.repeat(63)}`, 'profiles', 'coda/profiles']) assert.equal(checkKind(kind), kind);
@@ -158,6 +158,21 @@ test('reading the outbox drops entries of a reserved kind such as a stale friend
   const clean = await readOutbox(dir);
   assert.equal(clean.dropped, 0);
   assert.deepEqual(JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8')).entries, { 'p:x:i': keep });
+});
+
+test('friend facts are never queued by the gateway: coda/friend-claim and coda/friend-close are refused and dropped from an old outbox', async t => {
+  for (const kind of ['coda/friend-claim', 'coda/friend-close']) {
+    refuses(() => checkKind(kind), /保留类型/);
+    refuses(() => checkPublish({ kind, id: B, body: { roundId: null } }), /保留类型/);
+  }
+  const dir = await directory(t);
+  const claimEntry = queuePublish(undefined, { kind: 'coda/friend-claim', id: B, body: { roundId: null }, audience: ['public'] }, 1);
+  const closeRetract = queueRetract(undefined, 'coda/friend-close', `${B}/r`, A, 2);
+  const keep = queuePublish(undefined, { kind: 'x', id: 'i', body: { v: 1 }, audience: ['public'] }, 3);
+  await writeFile(join(dir, 'outbox.json'), JSON.stringify({ seq: 3, entries: { [entryKey('coda/friend-claim', B)]: claimEntry, [retractKey(A, 'coda/friend-close', `${B}/r`)]: closeRetract, [entryKey('x', 'i')]: keep } }));
+  const read = await readOutbox(dir);
+  assert.deepEqual(read, { 'p:x:i': keep });
+  assert.equal(read.dropped, 2);
 });
 
 test('markSynced no longer keeps body.createdAt, and an old synced entry with a stale lastCreatedAt still reads', async t => {
