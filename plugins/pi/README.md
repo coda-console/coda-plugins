@@ -6,17 +6,14 @@
 
 - 插件优先接管这台机器已有的 Pi：先看 `pi.commandPath`，再看 PATH，以及 npm、Homebrew、Bun、Volta、pnpm、nvm、fnm、asdf 等常见安装位置。
 - 没找到可运行的 Pi 时，安装流程用 Coda 自带的 Node/npm 把插件验证过的系列（`@earendil-works/pi-coding-agent@X.Y`，即该系列最新补丁；X.Y 见下面的版本约定）装到用户预期的 `~/.local` npm prefix，入口是 `~/.local/bin/pi`。
-- **版本约定**：插件版本 `X.Y.Z` 里，`X.Y` 是它验证过的 Pi 系列（Pi 的 `X.Y.*`），`Z` 是插件自己的补丁号；`package.json` 的 `version` 是唯一来源，运行时从它读出系列（读不到，或不是 ≥1.1 的系列，回退到 `1.5`）。运行时最低版本门槛是 `X.Y.0`；普通 CI 固定验证 devDependency 里的 Pi。
-  - 低于 `X.Y.0`：不支持，按下面的流程升级或报错。
-  - `X.Y.*`：已验证。
-  - 更高的次版本或主版本：照常使用，但 setup 输出一行「尚未验证」提示，建议更新插件；绝不因为你自己升级了 Pi 就起不来。
-  - 想用新于验证系列的 Pi，等插件跟进新系列；你自己升级 Pi 时插件只提示「尚未验证」，不阻止。
-  - 为什么不是「版本号严格等于 Pi 版本」：插件自己的修复没有版本号可用——Coda 比较版本时忽略 `+build`，npm 也会规整掉它，`-pre` 又排在正式版之前，所以第三段留给插件自己的补丁号。
-- 插件只在缺失或低于验证系列时处理 Pi：缺失或插件管理的安装装验证系列的最新补丁，npm 安装在原 prefix 原地升级，Homebrew、Bun、pnpm 按各自工具给出的版本，无法识别来源的自定义安装升不了，会报错并提示用原来的安装工具升级。没有「跟随最新版」开关（1.5.0 曾有，1.5.1 起移除）：想用新于验证系列的 Pi，等插件跟进新系列；你自己升级 Pi 时插件只提示「尚未验证」，不阻止。
+- **版本约定**：插件独立发布。验证过的 Pi 系列为 `1.5`，最低支持稳定版 `1.5.2`，由 `agent/pi-command.mjs` 指定。插件升级到 1.6.0 后，npm 仍安装 Pi 1.5 系列的最新补丁。CI 固定验证 devDependency 中的 Pi 1.5.2。
+  - 低于最低版本时升级或报错。
+  - 更高的次版本或主版本照常使用，setup 会提示「尚未验证」。
+- 插件只在缺失或低于最低版本时处理 Pi：缺失或插件管理的安装装验证系列的最新补丁，npm 安装在原 prefix 原地升级，Homebrew、Bun、pnpm 按各自工具给出的版本，无法识别来源的自定义安装升不了，会报错并提示用原来的安装工具升级。没有「跟随最新版」开关（1.5.0 曾有，1.5.1 起移除）：想用新于验证系列的 Pi，等插件跟进新系列；你自己升级 Pi 时插件只提示「尚未验证」，不阻止。
 - 自定义脚本、独立下载等无法识别来源的安装，以及显式 `pi.commandPath` 指向的 Pi，会被接管和验证，但插件不会改动它们：显式路径是你自己的选择，低于最低版本时 setup 只会失败并给出指引。要让插件自动升级，请把 `pi.commandPath` 留为 `pi`，让它发现并接管 npm、Homebrew、Bun 或 pnpm 的安装。
 - 还要在 Coda 里添加 provider（见下），或在 pi 里完成登录。
 - Node 由 Coda 提供（`$CODA_NODE`）。Pi 是独立的本机安装；Pi 1.5.2 只作为开发、CI 与兼容扫描的 devDependency。
-- 直接使用本机 Pi 的配置、登录、扩展与会话目录（`$PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`），插件不复制也不改写它们；Coda 里开的会话也能在 `pi --resume` 里看到。
+- 普通会话直接使用本机 Pi 的配置、登录、扩展与会话目录（`$PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`），插件不复制也不改写它们；Coda 里开的会话也能在 `pi --resume` 里看到。
 
 ## 安装
 
@@ -33,7 +30,7 @@
 | --- | --- | --- |
 | `pi.commandPath` | `pi` | 留为 `pi` 时自动接管本机已有 Pi；未安装时使用插件安装到 `~/.local/bin` 的 Pi。填其他命令或绝对路径时强制指定，显式路径不会被静默替换。 |
 | `pi.extraArgs` | 空 | 追加到 `pi --mode rpc` 的额外 CLI 参数。 |
-| `pi.providers` | 无 | 一行一个 provider：地址、Key（密文）、协议、推理、上下文长度、最大输出。行名就是 Pi 里的 provider 名（不能带 `/`）。 |
+| `pi.providers` | 无 | 一行一个 provider：地址、Key（密文）、协议、推理、图片输入、图片模型、上下文长度、最大输出。行名就是 Pi 里的 provider 名（不能带 `/`）。 |
 
 ## Provider
 
@@ -45,15 +42,28 @@
 - 刷新：在 Coda 里点「重新读取模型」，Pi 重新启动、重新列。地址暂时连不上时用上次列出的（存在插件状态目录的 `provider-models.json`）。
 - 与 `~/.pi/agent/models.json` 里的 provider 同名时，以 Coda 这一行为准。
 - 需要支持密文、几列表格、模型服务与「检查可用模型」的 Coda（coda-console/coda#1387、#1410）。
+- 图片能力默认关闭。勾选「图片输入」（`vision`）后，该来源的所有模型都能接收用户图片与工具图片结果。只开放部分模型时，在「图片模型」（`visionModels`）填写英文逗号分隔的裸模型 ID，如 `model-a,model-b`，逐个精确匹配。运行时也接受字符串数组。
 
-## 协议映射
+## 隔离会话
+
+插件要求 Coda API 级别 61 或更高。旧宿主拒收能力与就绪状态字段时，插件改发基础记录，本次激活期间沿用该格式。
+
+插件启动和设置改变时，按本机原生 Pi 记录发布 `coda/agent-runtime@1`，探测 CLI 版本与已配置来源的实时目录。模型按 `来源/模型ID` 选择，默认使用首个可用模型。目录中至少一个模型启用图片时才声明图片能力，实际收发图片请选支持图片的模型。凭据状态以能否列出模型为准。
+
+Core 通过 `agent/isolated-entry.mjs` 开启独立的 ACP 会话。工作区、HOME、Pi 配置与会话文件都在 `CODA_ISOLATED_DIR` 内。隔离入口忽略 `pi.extraArgs` 和宿主的登录、配置、上下文文件、扩展、技能与模板。用户输入按原文发送。会话指令的 append 和 replace 均直接替换系统提示词，文本块用空行连接，无指令时只使用一句中立提示。
+
+每次新建或冷恢复都向协商的反向 MCP 服务重新列出工具，按原名注册并重新启动 Pi。重名或与内置工具冲突会拒绝打开会话。没有服务时不开放任何工具。恢复时使用原会话文件和最新授权。
+
+发现工具时，连接中断和 HTTP 502、503、504 会触发指数退避重试。发现超时或重试预算耗尽才报告 `service_unavailable`。默认预算为 5 秒，可通过 `CODA_MCP_RETRY_BUDGET_MS` 调整。权限、协议及工具名错误直接返回，工具调用不自动重试。
+
+## 普通会话协议映射
 
 - `systemPrompt` 写入插件状态目录，并通过 `--append-system-prompt` 生效。
 - 模型与推理强度映射为 `configOptions`，并转成 Pi 的 `set_model` / `set_thinking_level`。两项各有一个「Pi 默认」（`_meta.coda.default`）：
   取新会话第一次启动时 Pi 自己生效的模型与推理强度，按会话存在插件状态目录的 `defaults/`，重启 Pi、恢复会话后不变；推理强度的默认只在那个模型上提供。
   此前建的会话没有这份记录，不提供「Pi 默认」。
 - `agentInfo.version` 报实际运行的 `pi --version`；无法识别或低于最低版本时拒绝启动会话并给出升级指引。
-- 报一个固定的「工作模式」（`mode`，只有「默认」一项）：Pi 没有审批模式，但 Coda 只把带模式的会话记成新会话的快捷方式，没有它，新开的 Pi 会话推理强度总是没选、只显示图标。
+- Pi 只有一个固定的「默认」工作模式（`pi`），对应 Coda 的 `full` 档，跨机隔离会话也使用这一映射。Pi 没有审批模式，工具按 Pi 自己的配置执行。Coda 会记住带模式的会话，供新会话沿用模型和推理强度。
 - `mcpServers`（含 Coda 自己的 `coda` 服务器）转成 Pi 的 `mcp.json` 形式，由 `agent/coda-mcp.mjs` 扩展用 `pi.registerMcpServer` 注册、交 Pi 连接；
   配置经插件状态目录里 0600 的文件传递，不进命令行参数与环境变量；`env` 与 `headers` 的值按 Pi 的字面量写法转义（`$` 写成 `$$`，开头的 `!` 写成 `$!`），Pi 不会把它们当命令执行或展开变量。`coda` 服务器的工具直接暴露给模型（`exposure: direct`），其余按 Pi 默认（codemode）。
   `~/.pi/agent/mcp.json` 里有同名服务器时以它为准；不支持 SSE 服务器。
@@ -104,7 +114,7 @@ node plugins/pi/scripts/check-pi-compat.mjs --accept
 
 ## Pi 运行时管理
 
-插件不会把 Pi 复制进自己的版本目录。它直接使用机器上的安装和配置，所以 Coda 里的会话、`pi --resume` 与用户自己的 Pi 共用 `~/.pi/agent` 下的登录、模型、扩展和会话。
+插件不会把 Pi 复制进自己的版本目录。普通会话直接使用机器上的安装和配置，所以 Coda 里的会话、`pi --resume` 与用户自己的 Pi 共用 `~/.pi/agent` 下的登录、模型、扩展和会话。
 
 安装或更新插件、保存插件设置后，Coda 都会运行 `agent/setup.mjs`：
 
@@ -129,11 +139,11 @@ Coda 官方 Claude SDK 和 Codex 插件把各自的 SDK/CLI 锁在插件依赖�
 
 合进 `coda-plugins` 的 main 后，由仓库的 `.github/workflows/publish.yml`（`scripts/publish-npm.mjs`）把 npm 上还没有的版本发布为 `@coda-console/pi`，发布前跑与 PR 相同的 CI（含上面的 `pi` 组）。
 
-所以发新版就是在 PR 里把 `plugins/pi/package.json` 与 `package-lock.json` 的版本加一（改了 `plugins/pi/` 下任何文件都要加，CI 的 `node scripts/check-versions.mjs` 核对），合并后由发布流程发布。插件自己的修复只加补丁号（`1.5.2` → `1.5.3`）；验证了新的 Pi 系列（如 1.6）时，把 `X.Y` 对齐过去、补丁号归零（`1.6.0`），同时把 devDependency 的 Pi 钉到该系列并更新 `compat/pi-snapshot.json`。
+所以发新版就是在 PR 里把 `plugins/pi/package.json` 与 `package-lock.json` 的版本加一（改了 `plugins/pi/` 下任何文件都要加，CI 的 `node scripts/check-versions.mjs` 核对），合并后由发布流程发布。验证新 Pi 版本时，单独更新运行时常量、devDependency 和 `compat/pi-snapshot.json`。
 
 ## Pi 1.5 的适配结论
 
-插件 1.5.2 验证了 Pi 1.5.2 的 RPC 与 MCP 配置，Coda 内置 MCP 工具可以继续直接提供给模型。最低支持版本为 Pi 1.5.0。详见 [Pi 1.5.2 评估](compat/NOTES.md#pi-152-评估基线-150--152)。
+插件 1.5.2 验证了 Pi 1.5.2 的 RPC 与 MCP 配置，Coda 内置 MCP 工具可以继续直接提供给模型。目前最低支持版本为 Pi 1.5.2。详见 [Pi 1.5.2 评估](compat/NOTES.md#pi-152-评估基线-150--152)。
 
 对 1.5.0 的扫描没有确定不兼容项，因此插件版本对齐到 1.5.0。与 RPC 集成相关的几项：
 

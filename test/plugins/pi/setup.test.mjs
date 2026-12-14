@@ -26,7 +26,7 @@ const npmActual = join(home, '.local/lib/node_modules/@earendil-works/pi-coding-
 
 function machine({
   versions = {},
-  updateResult = { version: '1.5.0', path: own, installed: true },
+  updateResult = { version: '1.5.2', path: own, installed: true },
   realpath = path => path,
 } = {}) {
   const ran = [];
@@ -118,17 +118,17 @@ test('a pi file on PATH that cannot execute is skipped', async t => {
   const broken = join(brokenDir, 'pi');
   const working = join(workingDir, 'pi');
   await writeFile(broken, '#!/bin/sh\n');
-  await writeFile(working, '#!/bin/sh\necho 1.5.0\n');
+  await writeFile(working, '#!/bin/sh\necho 1.5.2\n');
   await chmod(working, 0o755);
   assert.equal(findPi({}, { env: { PATH: `${brokenDir}:${workingDir}` }, home: dir }), working);
 });
 
 test('an existing supported Pi is taken over without invoking npm', () => {
-  const m = machine({ versions: { '/usr/local/bin/pi': () => ({ status: 0, stdout: 'pi 1.5.0\n' }) } });
+  const m = machine({ versions: { '/usr/local/bin/pi': () => ({ status: 0, stdout: 'pi 1.5.2\n' }) } });
   assert.equal(setup({ env: {}, home, ...m.options, find: () => '/usr/local/bin/pi' }), 0);
   assert.deepEqual(m.ran, [['/usr/local/bin/pi', '--version']]);
   assert.equal(m.updates.length, 0);
-  assert.deepEqual(m.said, ['已有 Pi 1.5.0 可用：/usr/local/bin/pi']);
+  assert.deepEqual(m.said, ['已有 Pi 1.5.2 可用：/usr/local/bin/pi']);
 });
 
 test('setup cleans a stale committed backup before taking over the existing Pi', async t => {
@@ -148,7 +148,7 @@ test('setup cleans a stale committed backup before taking over the existing Pi',
   }));
   await writeFile(join(lock, 'owner-999999999-0f0f'), '');
   const m = machine({
-    versions: { [runtimeCommand]: () => ({ status: 0, stdout: '1.5.0\n' }) },
+    versions: { [runtimeCommand]: () => ({ status: 0, stdout: '1.5.2\n' }) },
     realpath: path => path === runtimeCommand ? runtimeActual : path,
   });
 
@@ -160,7 +160,7 @@ test('setup cleans a stale committed backup before taking over the existing Pi',
   }), 0);
   await assert.rejects(stat(backup), error => error.code === 'ENOENT');
   await assert.rejects(stat(lock), error => error.code === 'ENOENT');
-  assert.deepEqual(m.said, [`已有 Pi 1.5.0 可用：${runtimeCommand}`]);
+  assert.deepEqual(m.said, [`已有 Pi 1.5.2 可用：${runtimeCommand}`]);
 });
 
 test('a missing Pi installs the verified series into ~/.local/bin', () => {
@@ -184,7 +184,7 @@ test('a leftover pi.updateLatest value is ignored: setup behaves exactly as with
     }],
     ['below the series, npm', 0, {
       versions: { [external]: () => ({ status: 0, stdout: '1.2.0\n' }) },
-      updateResult: { version: '1.5.0', path: external },
+      updateResult: { version: '1.5.2', path: external },
       realpath: () => npmGlobal,
       find: () => external,
     }],
@@ -229,7 +229,7 @@ test('an automatically discovered npm copy below the minimum is upgraded in plac
   assert.equal(setup({ env: {}, home, ...m.options, find: () => own }), 0);
   assert.equal(m.updates.length, 1);
   assert.equal(m.updates[0].series, PI_SERIES);
-  assert.equal(m.said.at(-1), `已升级到兼容版本 Pi 1.5.0：${own}`);
+  assert.equal(m.said.at(-1), `已升级到兼容版本 Pi 1.5.2：${own}`);
 });
 
 const forbiddenGuidance = ['跟随最新版', '留为 pi 让插件自动安装'];
@@ -245,7 +245,7 @@ test('an explicit npm path below the series is protected, and the guidance says 
   assert.equal(old.said.length, 1);
   const line = old.said[0];
   assert.ok(line.startsWith(`! Pi 1.0.9（${own}）不满足最低版本 ${MIN_PI_VERSION}（需要该版本或更新的稳定版）`));
-  assert.match(line, new RegExp(`你在 pi\\.commandPath 里指定的，插件不会改动它.*升到 ${PI_SERIES} 或更新.*清空 pi\\.commandPath`));
+  assert.match(line, new RegExp(`你在 pi\\.commandPath 里指定的，插件不会改动它.*升到 ${MIN_PI_VERSION} 或更新.*清空 pi\\.commandPath`));
   assert.ok(!line.includes('低于最低版本'));
   for (const text of forbiddenGuidance) assert.ok(!line.includes(text), text);
 });
@@ -254,21 +254,21 @@ test('a recognized npm global install below the series is upgraded in its own pr
   const external = '/opt/homebrew/bin/pi';
   const m = machine({
     versions: { [external]: () => ({ status: 0, stdout: '1.2.0\n' }) },
-    updateResult: { version: '1.5.0', path: external },
+    updateResult: { version: '1.5.2', path: external },
     realpath: () => '/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
   });
   assert.equal(setup({ env: {}, home, ...m.options, find: () => external }), 0);
   assert.equal(m.updates.length, 1);
   assert.equal(m.updates[0].series, PI_SERIES);
   assert.equal(m.said[0], `更新 Pi ${PI_SERIES}.x 到 /opt/homebrew`);
-  assert.equal(m.said.at(-1), `已升级到兼容版本 Pi 1.5.0：${external}`);
+  assert.equal(m.said.at(-1), `已升级到兼容版本 Pi 1.5.2：${external}`);
 });
 
 test('an existing Pi inside the series is never touched, whatever installed it', () => {
   const external = '/opt/homebrew/bin/pi';
   for (const [name, realpath] of [
     ['npm', () => '/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'],
-    ['Homebrew', path => path === external ? '/opt/homebrew/Cellar/pi-coding-agent/1.5.0/bin/pi' : path],
+    ['Homebrew', path => path === external ? '/opt/homebrew/Cellar/pi-coding-agent/1.5.2/bin/pi' : path],
     ['custom', path => path],
   ]) {
     const m = machine({ versions: { [external]: () => ({ status: 0, stdout: `${PI_SERIES}.3\n` }) }, realpath });
@@ -282,14 +282,14 @@ test('a Homebrew formula below the series is upgraded through brew and reports w
   const external = '/opt/homebrew/bin/pi';
   const m = machine({
     versions: { [external]: () => ({ status: 0, stdout: '1.2.0\n' }) },
-    updateResult: { version: '1.5.0', path: external },
+    updateResult: { version: '1.5.2', path: external },
     realpath: path => path === external ? '/opt/homebrew/Cellar/pi-coding-agent/1.2.0/bin/pi' : path,
   });
   assert.equal(setup({ env: {}, home, ...m.options, find: () => external }), 0);
   assert.equal(m.updates.length, 1);
   assert.deepEqual(m.said, [
     '更新 Pi latest 到 Homebrew（brew upgrade pi-coding-agent）',
-    `已升级到兼容版本 Pi 1.5.0：${external}`,
+    `已升级到兼容版本 Pi 1.5.2：${external}`,
   ]);
 });
 
@@ -304,7 +304,7 @@ test('pnpm 11 and environment-configured Bun and pnpm homes are searched', () =>
 });
 
 test('custom installers are taken over but never overwritten or falsely reported as updatable', () => {
-  const current = machine({ versions: { '/custom/pi': () => ({ status: 0, stdout: '1.5.0\n' }) } });
+  const current = machine({ versions: { '/custom/pi': () => ({ status: 0, stdout: '1.5.2\n' }) } });
   assert.equal(setup({ env: {}, home, ...current.options, find: () => '/custom/pi' }), 0);
   assert.equal(current.updates.length, 0);
 
@@ -322,7 +322,7 @@ test('custom installers are taken over but never overwritten or falsely reported
     assert.equal(old.said.length, 1);
     const line = old.said[0];
     assert.ok(line.startsWith(`! Pi ${reported}（/custom/pi）不满足最低版本 ${MIN_PI_VERSION}（需要该版本或更新的稳定版）`), line);
-    assert.match(line, new RegExp(`来源无法自动升级.*升到 ${PI_SERIES} 或更新.*改用 npm、Homebrew、Bun 或 pnpm 安装`));
+    assert.match(line, new RegExp(`来源无法自动升级.*升到 ${MIN_PI_VERSION} 或更新.*改用 npm、Homebrew、Bun 或 pnpm 安装`));
     assert.ok(!line.includes('低于最低版本'));
     assert.ok(!line.includes('清空 pi.commandPath'));
     for (const text of forbiddenGuidance) assert.ok(!line.includes(text), text);
@@ -364,13 +364,13 @@ test('an update failure keeps a Pi that turned supported meanwhile', () => {
   const external = '/opt/homebrew/bin/pi';
   let probes = 0;
   const m = machine({
-    versions: { [external]: () => ({ status: 0, stdout: ++probes === 1 ? '1.2.0\n' : '1.5.0\n' }) },
+    versions: { [external]: () => ({ status: 0, stdout: ++probes === 1 ? '1.2.0\n' : '1.5.2\n' }) },
     updateResult: new Error('npm registry unavailable'),
     realpath: () => '/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
   });
   assert.equal(setup({ env: {}, home, ...m.options, find: () => external }), 0);
   assert.equal(m.updates.length, 1);
-  assert.match(m.said.at(-1), /继续使用已有的 Pi 1\.5\.0.*npm registry unavailable/);
+  assert.match(m.said.at(-1), /继续使用已有的 Pi 1\.5\.2.*npm registry unavailable/);
 });
 
 test('a failed rollback fails setup even though the Pi seen before the update was supported', () => {
@@ -418,7 +418,7 @@ async function legacyInstall(t, version) {
   });
   const m = machine({
     versions: { [command]: () => ({ status: 0, stdout: `${version}\n` }) },
-    updateResult: { version: '1.5.0', path: command },
+    updateResult: { version: '1.5.2', path: command },
     realpath: realpathSync,
   });
   return { root, prefix, env, command, find, m };
@@ -437,7 +437,7 @@ test('a too-old 0.3 plugin copy is updated in its own prefix and verified where 
   assert.equal(setup({ env: legacy.env, home: legacy.root, ...legacy.m.options, find: legacy.find }), 0);
   assert.equal(legacy.m.updates.length, 1);
   assert.equal(legacy.m.said[0], `更新 Pi ${PI_SERIES}.x 到 ${legacy.prefix}`);
-  assert.equal(legacy.m.said.at(-1), `已升级到兼容版本 Pi 1.5.0：${legacy.command}`);
+  assert.equal(legacy.m.said.at(-1), `已升级到兼容版本 Pi 1.5.2：${legacy.command}`);
 });
 
 test('an explicit 0.3 path below the series is left alone and fails with guidance', async t => {
@@ -475,7 +475,7 @@ test('a Pi newer than the verified series is used with an unverified note, never
     assert.ok(m.said[1].includes(`Pi ${newer}`) && m.said[1].includes(`${PI_SERIES} 系列`) && m.said[1].includes('更新'));
     assert.ok(m.said.every(line => !line.startsWith('!')));
   }
-  // Any patch of the verified series is verified: no note.
+  // Any supported patch of the verified series is verified: no note.
   for (const verified of [MIN_PI_VERSION, `${PI_SERIES}.9`]) {
     const m = machine({ versions: { '/usr/local/bin/pi': () => ({ status: 0, stdout: `${verified}\n` }) } });
     assert.equal(setup({ env: {}, home, ...m.options, find: () => '/usr/local/bin/pi' }), 0);
@@ -521,7 +521,7 @@ test('manifest and minimum-version metadata agree with the managed local runtime
   const root = join(import.meta.dirname, '../../../plugins/pi');
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
-  assert.equal(manifest.version.split('.').slice(0, 2).join('.'), PI_SERIES);
+  assert.equal(PI_SERIES, '1.5');
   assert.match(manifest.devDependencies[PACKAGE], new RegExp(`^${PI_SERIES.replace('.', '\\.')}\\.\\d+$`));
   assert.equal(manifest.dependencies[PACKAGE], undefined);
   assert.equal(manifest.devDependencies[PACKAGE], VERIFIED_PI_VERSION);
@@ -536,11 +536,9 @@ test('manifest and minimum-version metadata agree with the managed local runtime
   assert.match(ci, /node plugins\/pi\/scripts\/check-pi-compat\.mjs --pi plugins\/pi\/node_modules\/\.bin\/pi/);
   assert.match(manifest.contributes.configuration.properties['pi.commandPath'].description, /PATH.*npm.*Homebrew/);
   // The series policy is explained where users read it; there is no setting to follow latest.
-  assert.match(manifest.contributes.agents[0].setupHint, /验证过的系列.*X\.Y.*新于该系列的 Pi 照常使用/s);
+  assert.match(manifest.contributes.agents[0].setupHint, /验证过的系列.*1\.5\.2.*新于该系列的 Pi 照常使用/s);
   const readme = await readFile(join(root, 'README.md'), 'utf8');
-  assert.match(readme, /版本约定.*X\.Y\.Z.*验证过的 Pi 系列/s);
-  assert.match(readme, /为什么不是「版本号严格等于 Pi 版本」/);
-  assert.match(readme, /想用新于验证系列的 Pi，等插件跟进新系列/);
+  assert.match(readme, /版本约定.*1\.5.*1\.5\.2/);
   assert.equal(lock.version, manifest.version);
   assert.equal(lock.packages[''].version, manifest.version);
 });

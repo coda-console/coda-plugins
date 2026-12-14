@@ -15,6 +15,11 @@ function keyOf(file) {
   try { return readFileSync(file, 'utf8').trim() || undefined; } catch (e) { log(`读不到 provider 的 Key：${e.message}`); return undefined; }
 }
 
+function inputs({ vision, visionModels }, id) {
+  const ids = typeof visionModels === 'string' ? visionModels.split(',').map(value => value.trim()) : visionModels;
+  return vision === true || ids?.includes(id) ? ['text', 'image'] : ['text'];
+}
+
 // The models a provider's address lists, as Pi takes them: the row's defaults, a context window the list gives instead
 // (OpenRouter's `context_length`, vLLM's `max_model_len`, llama.cpp's `meta.n_ctx_train`). Asked as the API it is called
 // with (`row.api`) asks: a proxy that serves both (CLIProxy) lists other names to an Anthropic client, names its OpenAI
@@ -31,7 +36,7 @@ export async function listModels(row, key, fetcher = fetch) {
     id: model.id,
     name: typeof model.display_name === 'string' ? model.display_name : typeof model.name === 'string' ? model.name : model.id,
     reasoning: row.reasoning ?? true,
-    input: ['text'],
+    input: inputs(row, model.id),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: [model.context_length, model.max_model_len, model.meta?.n_ctx_train].find(n => Number.isInteger(n) && n > 0) ?? row.contextWindow ?? 128000,
     maxTokens: row.maxTokens ?? 16384,
@@ -61,7 +66,7 @@ export default async function codaProviders(pi) {
     if (!at) { log(`跳过 provider「${name}」：${name.includes('/') ? '名称不能带 /' : row?.source ? `来源 ${row.source} 在这台机器上没有` : '没有地址'}`); return null; }
     let models;
     try { models = await listModels({ ...row, url: at.url, api: at.api }, at.key); cache[name] = models; }
-    catch (e) { models = cache[name] ?? []; log(`provider「${name}」列不出模型（${e.message}）${models.length ? '，用上次列出的' : ''}`); }
+    catch (e) { models = (cache[name] ?? []).map(model => ({ ...model, input: inputs(row, model.id) })); log(`provider「${name}」列不出模型（${e.message}）${models.length ? '，用上次列出的' : ''}`); }
     if (!models.length) return null;
     pi.registerProvider(name, { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models });
     return name;

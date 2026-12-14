@@ -5,7 +5,8 @@
       {
         "name": "abort",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -23,7 +24,8 @@
       {
         "name": "get_available_thinking_levels",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -41,19 +43,22 @@
       {
         "name": "get_state",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
         "name": "prompt",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
         "name": "set_model",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -65,7 +70,8 @@
       {
         "name": "set_thinking_level",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -80,14 +86,16 @@
         "name": "--mode",
         "sources": [
           "agent/entry.mjs",
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": true
       },
       {
         "name": "--session-id",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": true
       },
@@ -103,7 +111,8 @@
       {
         "name": "-e",
         "sources": [
-          "agent/pi-args.mjs"
+          "agent/pi-args.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": true
       },
@@ -131,49 +140,56 @@
       {
         "name": "--no-tools",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-extensions",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-mcp",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-skills",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-prompt-templates",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-themes",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
       {
         "name": "--no-context-files",
         "sources": [
-          "agent/titles.mjs"
+          "agent/titles.mjs",
+          "agent/isolated-entry.mjs"
         ],
         "takesValue": false
       },
@@ -213,6 +229,27 @@
         "sources": [
           "agent/pi-args.mjs"
         ]
+      },
+      {
+        "name": "--session",
+        "sources": [
+          "agent/isolated-entry.mjs"
+        ],
+        "takesValue": true
+      },
+      {
+        "name": "--tools",
+        "sources": [
+          "agent/isolated-entry.mjs"
+        ],
+        "takesValue": true
+      },
+      {
+        "name": "--no-approve",
+        "sources": [
+          "agent/isolated-entry.mjs"
+        ],
+        "takesValue": false
       }
     ],
     "events": [
@@ -259,13 +296,15 @@
       {
         "name": "message_update",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
         "name": "tool_execution_start",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -277,7 +316,8 @@
       {
         "name": "tool_execution_end",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
@@ -289,13 +329,15 @@
       {
         "name": "agent_settled",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       },
       {
         "name": "agent_end",
         "sources": [
-          "agent/entry.mjs"
+          "agent/entry.mjs",
+          "agent/isolated-entry.mjs"
         ]
       }
     ],
@@ -310,9 +352,24 @@
       {
         "name": "registerProvider",
         "sources": [
-          "agent/providers.mjs"
+          "agent/providers.mjs",
+          "agent/isolated-providers.mjs"
         ],
         "signature": "registerProvider(name: string, config: ProviderConfig): void"
+      },
+      {
+        "name": "registerTool",
+        "sources": [
+          "agent/isolated-tools.mjs"
+        ],
+        "signature": "registerTool<TParams extends TSchema = TSchema, TDetails = unknown, TState = any>(tool: ToolDefinition<TParams, TDetails, TState>): void"
+      },
+      {
+        "name": "on",
+        "sources": [
+          "agent/isolated-tools.mjs"
+        ],
+        "signature": "on(event: \"before_agent_start\", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): () => void"
       }
     ],
     "uiMethods": [
