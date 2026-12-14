@@ -242,6 +242,52 @@ test('超时是结果不明：核对并重试准备不带 force、只发一次�
   assert.equal(p.prepares().length, 3, 'checking proposes nothing');
 });
 
+for (const route of ['普通重开', '超时后安全重试', '超时核对后重开']) {
+  test(`仅记住旧编号（${route}）：先手动核对，只有重新发起才带 force`, async t => {
+    const p = await inFlight(t);
+    if (route === '普通重开') {
+      p.reply({ ok: true, status: 'pending', actionId: 'a1' });
+      await flush();
+      p.escape();
+    } else {
+      p.tick(20000);
+      if (route === '超时核对后重开') {
+        p.click('去控制面核对');
+        await flush();
+      }
+    }
+    if (route === '超时后安全重试') p.click('核对并重试准备');
+    else { p.hands().tap(); p.click('准备管家目录'); }
+    await flush();
+    assert.deepEqual(p.prepares(), [{ type: 'prepareProject', request: 1 }, { type: 'prepareProject', request: 2 }]);
+    const opens = p.log.opened.length;
+    const remembered = { ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true };
+    p.reply(remembered);
+    await flush();
+    const panel = ['上次提议的状态尚未确认，请先去控制面核对。若已被拒，可以重新发起。', '[去控制面核对]', '[重新发起]'];
+    assert.deepEqual(p.shown(), panel);
+    assert.equal(p.log.opened.length, opens);
+    p.click('去控制面核对');
+    p.click('去控制面核对');
+    await flush();
+    assert.equal(p.log.opened.length, opens + 1);
+    assert.equal(p.prepares().length, 2);
+    assert.equal(p.shown(), null);
+
+    p.hands().tap();
+    p.click('准备管家目录');
+    await flush();
+    assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 3 });
+    p.reply(remembered);
+    await flush();
+    assert.deepEqual(p.shown(), panel);
+    assert.equal(p.log.opened.length, opens + 1);
+    p.click('重新发起');
+    await flush();
+    assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 4, force: true });
+  });
+}
+
 test('复用已有的提议：去控制面签并留「重新发起」（带 force）；目录出现就解锁收起，之后的超时与迟到回复不碰重开的面板', async t => {
   const p = await inFlight(t);
   p.reply({ ok: true, status: 'reused', actionId: 'a1', canForce: true });

@@ -298,7 +298,7 @@ test('a queue that does not show our own action does not let it be proposed twic
   h.count(1);
   h.watched('coda/control@1', { type: 'MODIFIED', id: 'm1' });
   await tick();
-  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the host listed nothing: ours is remembered');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the host listed nothing: ours is remembered');
   assert.equal(h.calls.length, 1);
   h.count(0);
   h.watched('coda/control@1', { type: 'MODIFIED', id: 'm1' });
@@ -344,9 +344,9 @@ test('a second press before the new count has been heard reads it afresh and doe
   const prepare = async () => { page.tell({ type: 'prepareProject', request: 7 }); await tick(); return page.got.at(-1); };
   assert.equal((await prepare()).actionId, 'a1');
   h.count(1);
-  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the count held in memory is still the old 0');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the count held in memory is still the old 0');
   h.count(new Error('unsupported'));
-  assert.equal((await prepare()).status, 'reused', 'an unknown count is not an empty queue');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'an unknown count is not an empty queue');
   assert.equal(h.calls.length, 1);
   h.count(0);
   assert.equal((await prepare()).status, 'pending');
@@ -367,10 +367,13 @@ test('after ours is turned down while other actions still wait, force proposes i
   assert.equal((await prepare()).status, 'pending');
   h.queue([proposal('x1', { name: '别的' })]);
   h.count(1);
-  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'turned down, yet another one keeps the queue from emptying');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'turned down, yet another one keeps the queue from emptying');
   assert.equal(h.calls.length, 1);
   assert.deepEqual(await prepare(true), { type: 'prepared', request: 7, ok: true, status: 'pending', actionId: 'a1' });
   assert.equal(h.calls.length, 2, 'forced: queued again');
+  h.queue([proposal('matched')]);
+  assert.deepEqual(await prepare(true), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'matched', canForce: true });
+  assert.equal(h.calls.length, 2, 'force still reuses a matching proposal');
 });
 
 test('a forced retry that cannot read the pending list keeps the earlier proposal for the next plain press', async t => {
@@ -381,7 +384,7 @@ test('a forced retry that cannot read the pending list keeps the earlier proposa
   h.queue(new Error('断了'));
   assert.equal((await prepare(true)).status, 'error');
   h.queue([]);
-  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'reused', actionId: 'a1', canForce: true }, 'the failed force did not drop it');
+  assert.deepEqual(await prepare(), { type: 'prepared', request: 7, ok: true, status: 'unconfirmed', actionId: 'a1', canForce: true }, 'the failed force did not drop it');
   assert.equal(h.calls.length, 1);
 });
 

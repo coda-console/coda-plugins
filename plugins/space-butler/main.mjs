@@ -129,17 +129,17 @@ export async function activate(coda) {
       return { ok: false, status: 'error', error: { code: error?.code ?? 'error', message: `读不到控制面的待签：${error?.message ?? error}` } };
     }
     if (!queued && proposed && !force) {
-      // 内存里的待签数可能还是入队前的旧值：现查一次，明确为 0 才算队列清空，可以重提；查不到当作还在排着。
+      // 内存里的待签数可能还是入队前的旧值：现查一次，明确为 0 才算队列清空，可以重提。
       let fresh = null;
       try { fresh = countOf(await coda.query(control(), 'pending-count', {})); } catch {}
       if (fresh === 0) proposed = null;
-      queued = proposed;
     }
     // 查待签期间，watch 可能已经收到了管家目录。
     const current = snapshot().project;
     if (current.status !== 'missing') return { ok: true, status: 'exists', project: current };
-    // 复用的那条可能已被拒（别的待签让队列不空），所以允许强制重提（canForce）。
     if (queued) return { ok: true, status: 'reused', actionId: queued, canForce: true };
+    // 旧编号只能防止重复提议，其他操作也可能让待签数不为零。
+    if (proposed && !force) return { ok: true, status: 'unconfirmed', actionId: proposed, canForce: true };
     let called;
     try {
       called = await coda.call(control(), 'invoke', { kind: MACHINE, id: machineId, operation: 'create-project',

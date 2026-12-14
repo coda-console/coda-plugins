@@ -409,14 +409,14 @@ export const isRestore = (event, text, last) => event.key === 'ArrowUp' && !even
 
 /**
  * 管家目录准备的结果。排进控制面只是提议，要本人签署才会创建目录，绝不当成已批准：
- * `open` 新排了一条待签、去控制面签；`reused` 已有一条在排、去控制面签并留着「重新发起」（复用的那条可能已被拒，重发要带 force）；
+ * `open` 新排了一条待签、`reused` 查到匹配待签，都去控制面签；`unconfirmed` 只记得旧编号，先手动核对；
  * `done` 目录已就绪无事可做；`rejected` 控制面明确拒绝、`error` 没有发起（读不到目录或待签、没发出去等），都展示 `text` 并可重试（`force` 为重试时要带 force）；
  * `unknown` 不知道有没有排上，展示 `text`，先去控制面核对，再试只走不带 force 的安全重入（先查待签、复用已有的那条）。
  */
 export function preparedOutcome(message) {
   if (message?.ok === true) {
     if (message.status === 'pending') return { kind: 'open' };
-    if (message.status === 'reused') return { kind: 'reused', force: message.canForce === true };
+    if (message.status === 'reused' || message.status === 'unconfirmed') return { kind: message.status, force: message.canForce === true };
     if (message.status === 'exists') return { kind: 'done' };
   }
   const text = message?.error?.message || '准备没有成功，请重试';
