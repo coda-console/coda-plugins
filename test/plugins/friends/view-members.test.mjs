@@ -126,8 +126,8 @@ test('healthy certified channels of one root author on several machines make one
   assert.equal(rest.length, 0);
   assert.deepEqual([pal.identityKind, pal.rootAuthor, pal.title, pal.online], ['person', PAL, titleOf(PAL), true]);
   assert.deepEqual(pal.connections, [
-    { memberId: 'b', memberTitle: 'B', offline: false, selfAuthor: SELF_B, node: 'n2', scope: 'chat', peerNode: 'peer-n2', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 9, conflict: false },
-    { memberId: 'a', memberTitle: 'A', offline: false, selfAuthor: ME, node: 'n1', scope: 'full', peerNode: 'peer-n1', peerMachine: 'pm', status: 'bound', certified: true, updatedAt: 5, conflict: false },
+    { memberId: 'b', memberTitle: 'B', offline: false, selfAuthor: SELF_B, node: 'n2', scope: 'chat', peerNode: 'peer-n2', peerMachine: 'pm', renewalPending: false, status: 'bound', certified: true, updatedAt: 9, conflict: false },
+    { memberId: 'a', memberTitle: 'A', offline: false, selfAuthor: ME, node: 'n1', scope: 'full', peerNode: 'peer-n1', peerMachine: 'pm', renewalPending: false, status: 'bound', certified: true, updatedAt: 5, conflict: false },
   ]);
   assert.deepEqual(pal.removal, [{ memberId: 'a', nodes: ['n1'] }, { memberId: 'b', nodes: ['n2'] }], 'per-machine removal list in view order');
 });
@@ -202,4 +202,16 @@ test('gateway choice goes recent success, then preferred machine, then freshness
   assert.deepEqual(order({ recentSuccessMemberIds: ['a'], preferMemberId: 'c' }), ['a', 'c', 'b']);
   assert.deepEqual(order({ selfAuthor: ME }), ['a', 'c']);
   assert.deepEqual(selectGatewayChannel(pal, { selfAuthor: KEY(7) }).reason, 'no_usable_channel');
+});
+
+test('a retained machine key cannot route as a person while the personal certificate is inactive', () => {
+  const [expired, active] = spaceFriends([
+    member('a', { friends: [cert('expired', { bound: false, machine: PAL2 })] }),
+    member('b', { friends: [cert('active', { machine: KEY(7) })] }),
+  ]);
+  assert.equal(expired.rootAuthor, null);
+  assert.equal(expired.connections[0].peerMachine, PAL2);
+  assert.equal(selectGatewayChannel(expired).reason, 'no_usable_channel');
+  assert.deepEqual(active.connections.map(c => c.node), ['active']);
+  assert.equal(selectGatewayChannel(active).channel.memberId, 'b');
 });
