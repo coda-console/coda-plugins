@@ -1,0 +1,60 @@
+{
+  "name": "@coda-console/backend-watch",
+  "id": "backend-watch",
+  "displayName": "后端巡检",
+  "description": "从另一台机器监测后端卡顿和会话打开体验，在异常与恢复时提醒机主",
+  "icon": { "symbol": "waveform.path.ecg", "color": "teal" },
+  "version": "0.1.0",
+  "categories": ["机器与资源"],
+  "engines": { "node": ">=24", "coda": 73 },
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "extensionDependencies": ["diagnostics", "metrics"],
+  "uses": {
+    "coda/machine@1": ["read"],
+    "diagnostics/backend@1": ["read"],
+    "metrics/series@1": ["read"],
+    "backend-watch/monitor@1": ["read"]
+  },
+  "contributes": {
+    "configuration": {
+      "title": "后端巡检",
+      "properties": {
+        "backend-watch.target": {
+          "title": "被监控的机器", "type": "string", "format": "coda-record", "recordKinds": ["coda/machine@1"],
+          "order": 1, "default": "", "description": "选择另一台机器后每分钟巡检，异常与恢复会出现在巡检消息中。请先在对方的机器诊断设置里允许本机。留空停止巡检。"
+        }
+      }
+    },
+    "protocols": [{
+      "name": "backend-watch/monitor@1", "title": "后端巡检",
+      "description": "探测机持有的监控状态、版本对比和有限现场",
+      "spec": { "type": "object", "required": ["name", "target"], "additionalProperties": false,
+        "properties": { "name": { "type": "string" }, "target": { "type": "string" } } },
+      "status": { "type": "object", "additionalProperties": false },
+      "operations": {
+        "report": {
+          "safe": true, "description": "查询当前探测状态、最近的分钟窗口、各版本统计及异常现场",
+          "input": { "type": "object", "additionalProperties": false },
+          "result": { "type": "object", "required": ["target", "state", "minutes", "versions", "incidents"],
+            "properties": {
+              "target": { "type": "string" }, "state": { "type": "string" },
+              "minutes": { "type": "array", "items": { "type": "object" } },
+              "versions": { "type": "array", "items": { "type": "object" } },
+              "incidents": { "type": "array", "items": { "type": "object" } }
+            } }
+        }
+      },
+      "permissions": {
+        "read": { "title": "查看巡检状态、趋势和现场摘要", "read": true, "operations": ["report"] }
+      }
+    }],
+    "protocolImplementations": ["backend-watch/monitor@1", "metrics/source@1", "coda/session@1"],
+    "views": [{ "id": "monitor", "title": "后端巡检", "entry": "view/index.html", "icon": "waveform.path.ecg", "frame": "document", "in": ["page"] }]
+  },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/backend-watch" },
+  "publishConfig": { "access": "public" },
+  "files": ["main.mjs", "lib", "view"]
+}

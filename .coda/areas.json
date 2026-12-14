@@ -1,5 +1,6 @@
 {
   "antigravity 插件": ["plugins/antigravity/"],
+  "backend-watch 插件": ["plugins/backend-watch/"],
   "claude 插件": ["plugins/claude/"],
   "codex 插件": ["plugins/codex/"],
   "composer 插件": ["plugins/composer/"],
