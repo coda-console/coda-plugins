@@ -1,5 +1,5 @@
 // 好友事实同步 friends/graph-sync@1：把好友事实库（lib/friend-facts-store.mjs）里的已验签 coda/friend-claim / coda/friend-close
-// 按 claim / reserve / close 三层 Head 做集合对齐。服务范围是本机 coda/accord@1 local 记录锚定的个人根 selfRoot，没有就一律 unavailable。
+// 按 claim / reserve / close 三层 Head 做集合对齐。服务范围是本机 coda/accord@1 local 记录锚定的个人根 selfRoot，未绑根时已登记的服务与协议操作答 unavailable。
 // 三条通路，请求都是 scan / fetch / push（加只读的 legacy-candidates），事实库照样逐条重验签名：
 // - 具名服务 `graph-sync`（Mac / iPhone 原生客户端，POST /v1 的 JSON 信封）：只认本机机主的人证（caller.principal.subject === selfRoot），
 //   push 按本人提交（source = "author"，配额生效），只收 selfRoot 自己的 claim / close；
@@ -38,11 +38,12 @@ const nonEmpty = value => typeof value === 'string' && value.length > 0;
 const pageOk = value => Number.isSafeInteger(value) && value >= 1 && value <= PAGE_MAX;
 const headOk = head => hasKeys(head, ['author', 'id', 'lane', 'sig', 'version']) && LANES.includes(head.lane) && isKey(head.author)
   && typeof head.id === 'string' && Number.isSafeInteger(head.version) && head.version >= 0 && typeof head.sig === 'string' && SIG.test(head.sig);
+const accepted = outcome => outcome === 'stored' || outcome === 'known';
 const itemOk = item => hasKeys(item, ['lane', 'record']) && LANES.includes(item.lane) && isPlain(item.record);
 // Head 的键：合法记录的 lane、author、id 都是可见 ASCII，键的字符串序就是事实库 scan 的 (lane, author, id) 序。
 const headKey = head => `${head.lane}\n${head.author}\n${head.id}`;
 // fetch 的一项正是所要的 Head：层、种类、作者、键（reserve 的键是 "<对方>/<roundId>"）、版本与签名逐项一致。
-const fetchedAs = (item, head) => isPlain(item) && item.lane === head.lane && isPlain(item.record) && typeof item.record.id === 'string'
+const fetchedAs = (item, head) => itemOk(item) && item.lane === head.lane && typeof item.record.id === 'string'
   && item.record.kind === (head.lane === 'close' ? CLOSE_KIND : CLAIM_KIND) && item.record.author === head.author
   && (head.lane === 'reserve' ? typeof item.record.body?.roundId === 'string' && `${item.record.id}/${item.record.body.roundId}` === head.id : item.record.id === head.id)
   && item.record.version === head.version && item.record.sig === head.sig;
@@ -107,6 +108,12 @@ async function* frames(chunks) {
   if (buffered.length) yield null;
 }
 
+function writeFrame(stream, envelope) {
+  const line = JSON.stringify(envelope) + '\n';
+  if (Buffer.byteLength(line) > MAX_FRAME) throw new Error('同步帧太长');
+  return stream.write(line);
+}
+
 // 写缓冲排空（drain）；流出错、关闭或 `signal` 中止就放弃。
 function drained(stream, signal) {
   return new Promise((resolve, reject) => {
@@ -139,7 +146,7 @@ const idOf = envelope => (isPlain(envelope) && nonEmpty(envelope.id) ? envelope.
 const parse = text => { try { return JSON.parse(text); } catch { return null; } };
 
 /**
- * `dir`：插件状态目录（没有就不开事实库，三条通路都答 unavailable）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
+ * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
  * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
  * 给 { onAccord, start, stop, sync }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
@@ -148,7 +155,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
   const invalid = () => fail('invalid_input', '同步请求不合法');
   const interrupted = () => fail('interrupted', '身份或好友绑定已变，这一轮同步中止', 'unknown');
-  const malformed = () => fail('unavailable', '对方的同步应答不合法', 'unknown');
   const halt = new AbortController(), handles = [], replicas = new Map(), flights = new Map(), kicked = new Set(), linkTerms = new Map(), admitted = new Map(), resumes = new Map();
   let accord = null, selfRoot = null, store = null, started = false, stopped = false, published, publishing = Promise.resolve(), linksSeen = '', debounce = null, interval = null;
   let rootTerm = new AbortController(), rotation = 0, tunnelsBusy = 0;
@@ -156,6 +162,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   const active = () => started && !stopped && store !== null;
   const linkKey = (peerRoot, machine) => `${peerRoot}\n${machine}`;
 
+  function malformed(key) {
+    resumes.delete(key);
+    return fail('unavailable', '对方的同步应答不合法', 'unknown');
+  }
   const ready = () => {
     if (!store || selfRoot === null) throw fail('unavailable', '这台还没有绑定个人身份，或没有插件状态目录，好友事实不同步');
     return selfRoot;
@@ -220,7 +230,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   function protocolHandler(op) {
     return (input, { caller } = {}) => {
       if (caller?.plugin !== PLUGIN || caller.friend) throw fail('forbidden', '好友事实只同步给同空间的好友插件');
-      ready();
+      const root = ready();
+      // 旧版同空间请求没有 expectedRoot。新版逐次核对，目录滞后时也不能跨根读写。
+      if (isPlain(input) && Object.hasOwn(input, 'expectedRoot')) {
+        const { expectedRoot, ...fields } = input;
+        if (expectedRoot !== root) throw fail('forbidden', '目标当前服务的个人根已变');
+        input = fields;
+      }
       checkInput(op, input);
       return perform(op, input, { peer: input.peer, source: 'replica' });
     };
@@ -275,7 +291,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           return perform(op, input, { peer: peer.author, source: 'replica' });
         });
         // 写缓冲满了先等排空，再读下一帧请求；等的时候仍受这一帧的超时与 cut 管。
-        const flowing = stream.write(`${JSON.stringify({ v: 1, id, ...reply })}\n`);
+        const flowing = writeFrame(stream, { v: 1, id, ...reply });
         arm();
         if (!flowing) await drained(stream, cut);
       }
@@ -286,7 +302,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     }
   }
   // 一轮对齐用的一条隧道：ask 顺序写一行请求、读一行应答，每帧 30 秒；`signal` 中止即断开。
-  async function openSession(link, signal) {
+  async function openSession(link, signal, key) {
     const stream = await coda.openTunnel({ route: [{ author: link.peerRoot, machine: link.machine }], endpoint: { plugin: PLUGIN, name: SERVICE },
       context: TUNNEL_CONTEXT, signal });
     const replies = frames(stream), closed = new Promise(resolve => stream.once('close', resolve));
@@ -295,11 +311,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         const id = randomUUID(), timer = setTimeout(() => stream.destroy(), TUNNEL_TIMEOUT_MS);
         timer.unref?.();
         try {
-          if (!stream.write(`${JSON.stringify({ v: 1, id, op, input })}\n`)) await drained(stream, signal);
+          if (!writeFrame(stream, { v: 1, id, op, input })) await drained(stream, signal);
           const { value } = await replies.next(), reply = typeof value === 'string' ? parse(value) : null;
-          if (reply?.v !== 1 || reply.id !== id || (reply.ok !== true && !isPlain(reply.error))) throw fail('unavailable', '好友的同步应答不合法', 'unknown');
-          if (reply.ok !== true) throw fail(String(reply.error.code), '好友拒绝了同步请求', reply.error.effects === 'none' ? 'none' : 'unknown');
-          return reply.result;
+          if (reply?.v !== 1 || reply.id !== id) throw malformed(key);
+          if (reply.ok === true && hasKeys(reply, ['v', 'id', 'ok', 'result'])) return reply.result;
+          if (reply.ok !== false || !hasKeys(reply, ['v', 'id', 'ok', 'error']) || !hasKeys(reply.error, ['code', 'effects'])
+            || !WIRE_CODES.includes(reply.error.code) || !['none', 'unknown'].includes(reply.error.effects)) throw malformed(key);
+          throw fail(reply.error.code, '好友拒绝了同步请求', reply.error.effects);
         } finally { clearTimeout(timer); }
       },
       // 等流的 close 事件发出再返回，外拨名额随后才让给下一条，不和宿主的并发计数打架。
@@ -337,8 +355,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     const expectedRoot = ready();
     const alive = () => !stopped && !signal.aborted && valid() && selfRoot === expectedRoot;
     const live = () => { if (!alive()) throw interrupted(); };
-    // 对方应答不合法：这个对方的续扫位置一并作废。
-    const bad = () => { resumes.delete(key); return malformed(); };
     const ask = async (op, input) => {
       live();
       const result = await remoteAsk(op, input);
@@ -351,27 +367,32 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       for (const heads of batches(keys.map(one => before.get(one)).filter(Boolean))) {
         live();
         const items = store.fetch({ servedRoot: ready(), peer, epoch: store.epoch, heads }).items.filter(Boolean);
-        if (items.length) await ask('push', { peer: remotePeer, items });
+        if (!items.length) continue;
+        const reply = await ask('push', { peer: remotePeer, items });
+        if (!hasKeys(reply, ['results']) || !Array.isArray(reply.results) || reply.results.length !== items.length
+          || !reply.results.every(accepted)) throw malformed(key);
       }
     };
     let resume = resumes.get(key), pages = 0;
     for (let attempt = 0; attempt <= SCAN_RETRIES; attempt++) {
-      let { epoch = null, cursor = null, lastKey = null, pendingPushKeys: pending = [] } = resume ?? {};
+      let { epoch = null, cursor = null, lastKey = null } = resume ?? {};
+      const pending = resume?.pendingPushKeys.slice() ?? [];
       resume = undefined;
-      const seen = new Set();
+      const seen = new Set(cursor === null ? [] : [cursor]);
       let at = lastKey === null ? 0 : mine.findIndex(one => one > lastKey);
       if (at < 0) at = mine.length;
       for (;;) {
         const page = await ask('scan', { peer: remotePeer, cursor, limit: PAGE_MAX });
-        if (!isPlain(page)) throw bad();
-        if (page.reset === true) break;
-        if (!nonEmpty(page.epoch) || !Array.isArray(page.heads) || !(page.nextCursor === null || nonEmpty(page.nextCursor)) || seen.has(page.nextCursor)
-          || (page.nextCursor !== null && !page.heads.length)) throw bad();
+        if (hasKeys(page, ['reset']) && page.reset === true) break;
+        if (!hasKeys(page, ['reset', 'epoch', 'heads', 'nextCursor']) || page.reset !== false || typeof page.epoch !== 'string' || !EPOCH.test(page.epoch)
+          || !Array.isArray(page.heads) || page.heads.length > PAGE_MAX || !page.heads.every(headOk)
+          || (page.nextCursor !== null && (!page.heads.length || typeof page.nextCursor !== 'string'
+            || !/^[A-Za-z0-9_-]{1,512}$/.test(page.nextCursor) || seen.has(page.nextCursor)))) throw malformed(key);
         if (epoch !== null && page.epoch !== epoch) break;
         const theirs = new Map();
         for (const head of page.heads) {
           const one = headKey(head);
-          if (lastKey !== null && one <= lastKey) throw bad();
+          if (lastKey !== null && one <= lastKey) throw malformed(key);
           lastKey = one;
           theirs.set(one, head);
         }
@@ -381,16 +402,16 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         const wanted = page.heads.filter(head => { const local = before.get(headKey(head)); return !local || higher(head, local); });
         if (wanted.length) {
           const got = await ask('fetch', { peer: remotePeer, epoch, heads: wanted });
-          if (got?.reset !== true && (!Array.isArray(got?.items) || got.items.length !== wanted.length
-            || got.items.some((one, i) => one !== null && !fetchedAs(one, wanted[i])))) throw bad();
+          const reset = hasKeys(got, ['reset']) && got.reset === true;
+          if (!reset && (!hasKeys(got, ['reset', 'items']) || got.reset !== false || !Array.isArray(got.items) || got.items.length !== wanted.length
+            || got.items.some((one, i) => one !== null && !fetchedAs(one, wanted[i])))) throw malformed(key);
           // 对方在 scan 与 fetch 之间更新了这些键（给 null）：从头重扫拿最新的 Head，不按过期的视图结束这一轮。
-          if (got.reset === true || got.items.includes(null)) {
+          if (reset || got.items.includes(null)) {
             resumes.delete(key);
             break;
           }
           live();
-          // 对方给的是非法记录（结构、签名或带证书不对）：这个对方不可信，结束这一轮、不再外推。
-          if (pushLocal(got.items, peer, 'replica').results.some(one => ['bad_record', 'bad_signature', 'cert_forbidden'].includes(one))) throw bad();
+          if (!pushLocal(got.items, peer, 'replica').results.every(accepted)) throw malformed(key);
         }
         for (; at < mine.length && (cursor === null || (mine[at] <= lastKey && pending.length < MAX_BUFFERED_PUSH)); at++) {
           const head = theirs.get(mine[at]);
@@ -447,7 +468,11 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     const target = { kind: GRAPH_SYNC, id: entry.id }, key = `replica\n${entry.id}`;
     return flight(key, () => {
       const signal = AbortSignal.any([halt.signal, rootTerm.signal]), options = { signal, timeout: replicaTimeoutMs };
-      return reconcile((op, input) => bounded(() => (op === 'push' ? coda.call(target, op, input, options) : coda.query(target, op, input, options)), signal),
+      const expectedRoot = selfRoot;
+      return reconcile((op, input) => bounded(() => {
+        const request = { ...input, expectedRoot };
+        return op === 'push' ? coda.call(target, op, request, options) : coda.query(target, op, request, options);
+      }, signal),
         { key, remotePeer: null, peer: null, signal, valid: () => replicas.has(entry.id) && eligible(replicas.get(entry.id)) });
     });
   }
@@ -472,7 +497,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     return Promise.all(queue.map(([key, link]) => flight(`tunnel\n${key}`, () => withTunnelSlot(async () => {
       const term = linkTerms.get(key);
       if (!term) return;
-      const signal = AbortSignal.any([halt.signal, rootTerm.signal, term.signal]), session = await openSession(link, signal);
+      const signal = AbortSignal.any([halt.signal, rootTerm.signal, term.signal]), session = await openSession(link, signal, `tunnel\n${key}`);
       try {
         await reconcile(session.ask, { key: `tunnel\n${key}`, remotePeer: selfRoot, peer: link.peerRoot, signal, valid: () => linkTerms.get(key) === term });
       } finally { await session.close(); }
@@ -493,8 +518,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   }
 
   // 宿主跨重启保留上次发布的 local 记录：这次不可服务（没有状态目录、开库或登记失败）就撤回它，别让客户端与同空间副本还把这台当持有机。
+  let retryRetraction;
   async function retract() {
-    try { await coda.delete({ kind: GRAPH_SYNC, key: 'local' }); } catch { /* 本来就没有，或宿主暂不可写 */ }
+    try { await coda.delete({ kind: GRAPH_SYNC, key: 'local' }); } catch (e) {
+      if (e?.code === 'not_found' || stopped) return;
+      retryRetraction = setTimeout(retract, intervalMs);
+      retryRetraction.unref?.();
+    }
   }
 
   // 本机的 friends/graph-sync@1 记录：spec.author 跟着 selfRoot，没变不重写；写失败等下次变化或后台对账再写。
@@ -510,8 +540,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     });
   }
 
-  function stop() {
-    stopped = true;
+  function disposeSync() {
     resumes.clear();
     halt.abort();
     clearTimeout(debounce);
@@ -552,7 +581,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     async start() {
       try {
         if (dir) store = openFriendFactsStore(join(dir, FRIEND_FACTS_DB), { servedRoots: selfRoot === null ? [] : [selfRoot] });
-        else await retract();
         for (const op of OPS) handles.push(coda.handle(GRAPH_SYNC, op, protocolHandler(op)));
         handles.push(await coda.serve(SERVICE, service));
         handles.push(await coda.serveTunnel({ endpoints: { [SERVICE]: { authorize, handle: handleTunnel } } }));
@@ -565,6 +593,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           replicas.set(entry.id, entry);
           if (eligible(entry)) syncReplica(entry); else resumes.delete(`replica\n${entry.id}`);
         }, { scope: 'available' }));
+        if (!store) return retract();
         interval = setInterval(() => { publish(); syncReplicas(); syncLinks(); }, intervalMs);
         interval.unref?.();
         started = true;
@@ -572,7 +601,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         syncReplicas();
         syncLinks();
       } catch (e) {
-        stop();
+        disposeSync();
         await retract();
         throw e;
       }
@@ -581,6 +610,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     sync: () => Promise.all([syncReplicas(), syncLinks()]),
     /** 诊断用：各对方（单飞键）当前记着的续扫位置。 */
     resumeStates: () => new Map(resumes),
-    stop,
+    stop() {
+      stopped = true;
+      clearTimeout(retryRetraction);
+      disposeSync();
+    },
   };
 }

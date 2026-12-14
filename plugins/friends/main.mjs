@@ -115,7 +115,7 @@ export async function activate(coda) {
     handles.push(graphAccord);
   } catch (e) {
     graphAccord.dispose();
-    graphSync = null;
+    // 保留实例到 deactivate，以便重试撤回旧记录并在停用时取消重试。
     console.error(`好友事实同步没能启动：${e?.message ?? e}`);
   }
   await gateway.start();

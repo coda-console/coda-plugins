@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.35.0",
+  "version": "0.35.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -257,6 +257,7 @@
             "input": {
               "type": "object",
               "properties": {
+                "expectedRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "cursor": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,512}$" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
@@ -306,6 +307,7 @@
             "input": {
               "type": "object",
               "properties": {
+                "expectedRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "epoch": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
                 "heads": {
@@ -368,6 +370,7 @@
             "input": {
               "type": "object",
               "properties": {
+                "expectedRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "items": {
                   "type": "array",
@@ -402,6 +405,7 @@
             "input": {
               "type": "object",
               "properties": {
+                "expectedRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "peer": { "type": "null" },
                 "after": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
