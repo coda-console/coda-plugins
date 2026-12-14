@@ -64,7 +64,7 @@ export async function mcpFixture({ packaged, named: fault, business = false, com
       unready.refused++;
       return res.writeHead(503).end();
     }
-    if (id === undefined) return res.writeHead(202).end();
+    if (id === undefined) return res.writeHead(202).end('null');
     if (method === 'initialize') return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} },
       serverInfo: { name, version: '1' } });
     if (method === 'ping') return reply({});
