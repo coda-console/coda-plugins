@@ -4,7 +4,7 @@
 // 也能按测试的需要扣住应答（gate）。
 import assert from 'node:assert/strict';
 import { createPrivateKey, randomUUID, sign } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex, duplexPair } from 'node:stream';
@@ -678,16 +678,16 @@ test('six certified friend links all converge in one sync under a host cap of tw
   assert.deepEqual(w.tunnels.slice(before).map(one => one.to).sort(), peers.map(peer => peer.machine).sort());
 });
 
-// 只有一台同空间副本的假宿主：query 由测试给；call（push）只计数。
-async function replicaOnly(t, query) {
+// 只有一台同空间副本的假宿主：query 由测试给；call（push）只计数。`local`：本机事先有的事实（一轮正常走完就会推给副本）。
+async function replicaOnly(t, query, local = []) {
   const dir = mkdtempSync(join(tmpdir(), 'graph-sync-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let watcher;
-  const pushes = [];
+  const pushes = [], handlers = new Map();
   const coda = {
     plugin: { id: 'friends' },
     error,
-    handle: () => ({ dispose() {} }),
+    handle: (kind, op, fn) => { handlers.set(op, fn); return { dispose() {} }; },
     serve: async () => ({ dispose() {} }),
     serveTunnel: async () => ({ dispose() {} }),
     put: async () => ({}),
@@ -696,37 +696,51 @@ async function replicaOnly(t, query) {
     call: async (...args) => { pushes.push(args); return { results: [] }; },
     openTunnel: async () => assert.fail('不该拨号'),
   };
-  const sync = createGraphSync(coda, { dir, debounceMs: 5, intervalMs: 3_600_000 });
+  const sync = createGraphSync(coda, { dir, debounceMs: 3_600_000, intervalMs: 3_600_000 });
   t.after(() => sync.stop());
   sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { key: machineKey('a1'), root: A, active: true }, friends: [] } } });
   await sync.start();
+  if (local.length) assert.ok(handlers.get('push')({ peer: null, items: local.map(item) }, { caller: { plugin: 'friends' } }).results.every(one => one === 'stored'));
   watcher({ type: 'ADDED', id: 'r1', entry: { id: 'r1', plugin: 'friends', spec: { wire: 1, author: A } } });
   return { sync, pushes };
 }
 
 test('a replica answering scan with a repeated cursor, a stalled or empty page or a malformed page or fetch ends the round at once instead of looping', async t => {
   const epoch = 'e'.repeat(32), head = n => ({ lane: 'close', author: A, id: `${B}/${n.toString(16).padStart(32, '0')}`, version: 1, sig: '0'.repeat(128) });
-  const nothing = input => ({ reset: false, items: input.heads.map(() => null) });
+  // 原样给回所要的 Head（签名是假的，入库时 bad_signature）。
+  const record = h => ({ author: h.author, kind: 'coda/friend-close', id: h.id, version: h.version, body: { roundId: h.id.split('/')[1] }, sig: h.sig });
+  const echo = input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record(h) })) });
+  const one = { scan: () => ({ reset: false, epoch, heads: [head(0)], nextCursor: null }), pages: 1, fetches: 1 };
   const cases = {
-    'repeated nextCursor': { scan: (_, n) => ({ reset: false, epoch, heads: [head(n)], nextCursor: 'same' }), pages: 2, fetch: nothing, fetches: 1 },
-    'cursor moves but the heads do not': { scan: (_, n) => ({ reset: false, epoch, heads: [head(0)], nextCursor: `c${n}` }), pages: 2, fetch: nothing, fetches: 1 },
+    'repeated nextCursor': { scan: (_, n) => ({ reset: false, epoch, heads: [head(n)], nextCursor: 'same' }), pages: 2, fetch: echo, fetches: 1 },
+    'cursor moves but the heads do not': { scan: (_, n) => ({ reset: false, epoch, heads: [head(0)], nextCursor: `c${n}` }), pages: 2, fetch: echo, fetches: 1 },
     'empty page with a cursor': { scan: (_, n) => ({ reset: false, epoch, heads: [], nextCursor: `c${n}` }), pages: 1 },
     'heads not an array': { scan: () => ({ reset: false, epoch, heads: 'x', nextCursor: null }), pages: 1 },
     'empty nextCursor': { scan: () => ({ reset: false, epoch, heads: [], nextCursor: '' }), pages: 1 },
     'page not an object': { scan: () => null, pages: 1 },
-    'fetch items not an array': { scan: () => ({ reset: false, epoch, heads: [head(0)], nextCursor: null }), fetch: () => ({ reset: false, items: 'x' }), pages: 1, fetches: 1 },
+    'fetch items not an array': { ...one, fetch: () => ({ reset: false, items: 'x' }) },
+    // 条数不符、或某项不是所要的那个 Head（版本、签名、层、键对不上），都不收、立即结束这一轮。
+    'fetch answers fewer items than asked': { ...one, fetch: () => ({ reset: false, items: [] }) },
+    'fetch answers more items than asked': { ...one, fetch: input => ({ reset: false, items: [...echo(input).items, null] }) },
+    'fetch answers another version': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, version: 2 }) })) }) },
+    'fetch answers another signature': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, sig: '1'.repeat(128) }) })) }) },
+    'fetch answers another lane': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: 'reserve', record: record(h) })) }) },
+    'fetch answers another key': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, id: `${B}/${'f'.repeat(32)}` }) })) }) },
+    // 每次 fetch 都给 null（对方一直在改这个键）：从头重扫，3 次重试用完就抛错，不按过期的视图推过去。
+    'fetch keeps answering null': { ...one, fetch: input => ({ reset: false, items: input.heads.map(() => null) }), attempts: 4 },
   };
-  for (const [name, { scan, fetch, pages, fetches: fetchesPerRound = 0 }] of Object.entries(cases)) {
+  for (const [name, { scan, fetch, pages, fetches: fetchesPerRound = 0, attempts = 1 }] of Object.entries(cases)) {
     const scans = [], fetches = [];
     let n = 0;
     const { sync, pushes } = await replicaOnly(t, async (target, op, input) => {
       if (op === 'fetch') { fetches.push(input); return fetch(input); }
       scans.push(input.cursor);
       return scan(input, n++);
-    });
+    }, [claim(A, C, 1, Y)]);
     await sync.sync();
     const rounds = scans.filter(cursor => cursor === null).length;
     assert.ok(rounds >= 1, name);
+    assert.equal(rounds % attempts, 0, name);
     assert.equal(scans.length, rounds * pages, name);
     assert.equal(fetches.length, rounds * fetchesPerRound, name);
     assert.deepEqual(pushes, [], name);
@@ -996,5 +1010,93 @@ test('with room for two resume positions, four links over the page budget never 
   assert.equal(await closeCount(a1), 4 * 64);
   for (const [i, one] of nodes.entries()) {
     assert.ok((await one.heads()).some(head => head.lane === 'claim' && head.author === A && head.id === peers[i].root), `好友 ${i} 没收到 A 的 claim`);
+  }
+});
+
+// 对方在末页 scan 与 fetch 之间把 claim 更新成更高版本：首轮 fetch 给 null，本轮从头重扫拿到新 Head 再拉，最终拉齐最新声明。
+test('a replica that updates a claim between the last scan page and its fetch answers null; the round rescans and pulls the newer claim', async t => {
+  const w = world(t);
+  const [MA1, MA2] = ['a1', 'a2'].map(machineKey);
+  let hang = true, armed = false;
+  // A2 问别台一律挂起（它不会主动把事实推过来）；A1 第一次 fetch 之前，A2 本人把 B 的 claim 从 x 轮改到 y 轮。
+  w.setRemoteGate(async (from, op) => {
+    if (from.machine === MA2 || hang) return new Promise(() => {});
+    if (armed && op === 'fetch') {
+      armed = false;
+      assert.deepEqual(await a2.push([claim(A, B, 2, Y)]), ['stored']);
+    }
+  });
+  const a2 = await w.node({ space: 'S', machine: MA2, root: A, replicaTimeoutMs: 30, debounceMs: 3_600_000 });
+  assert.deepEqual(await a2.push([claim(A, B, 1, X)]), ['stored']);
+  const a1 = await w.node({ space: 'S', machine: MA1, root: A, replicaTimeoutMs: 30, debounceMs: 3_600_000 });
+  await a1.sync.sync();
+  hang = false;
+  armed = true;
+  a1.remotes.length = 0;
+  await a1.sync.sync();
+  assert.equal(armed, false);
+  assert.deepEqual(a1.remotes.map(one => one.op), ['scan', 'fetch', 'scan', 'fetch']);
+  assert.ok(await sameHeads(a1, a2), '两台三层 Head 一致');
+  assert.ok((await a1.heads()).some(head => head.lane === 'claim' && head.id === B && head.version === 2));
+});
+
+test('a direct friend that updates its claim between the last scan page and the fetch makes the tunnel round rescan and pull the newer claim', async t => {
+  const w = world(t);
+  const [MA1, MB1] = ['a1', 'b1'].map(machineKey);
+  const a1 = await w.node({ space: 'SA', machine: MA1, root: A, friends: [link(B, MB1)], active: false, debounceMs: 3_600_000 });
+  const b1 = await w.node({ space: 'SB', machine: MB1, root: B, friends: [link(A, MA1)], active: false, debounceMs: 3_600_000 });
+  assert.deepEqual(await b1.push([claim(B, A, 1, X, 'accept')]), ['stored']);
+  // 第一页 scan 的应答转给 A1 之前，B1 本人把 claim 改到 y 轮。
+  let armed = true;
+  w.setGate(async text => {
+    if (!armed || !text.includes('"heads"')) return;
+    armed = false;
+    assert.deepEqual(await b1.push([claim(B, A, 2, Y)]), ['stored']);
+  });
+  a1.setAccord({ active: true });
+  await eventually(() => sameHeads(a1, b1), '两边 Head 一致');
+  assert.ok((await a1.heads()).some(head => head.lane === 'claim' && head.author === B && head.version === 2));
+  assert.deepEqual(w.tunnels.map(one => [one.from, one.ops]), [[MA1, ['scan', 'fetch', 'scan', 'fetch']]]);
+});
+
+// 宿主跨重启保留上次发布的 local 记录：再启动时没有状态目录、开库失败或登记失败，都要撤回它。
+test('a restart without a state directory, with a database that will not open or with a failing registration retracts the local record kept from the last run', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'graph-sync-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const kept = new Map();
+  const host = ({ tunnel = true } = {}) => ({
+    plugin: { id: 'friends' },
+    error,
+    handle: () => ({ dispose() {} }),
+    serve: async () => ({ dispose() {} }),
+    serveTunnel: async () => { if (!tunnel) throw error('forbidden', '清单没有声明这个隧道端点', { effects: 'none' }); return { dispose() {} }; },
+    watch: async () => ({ dispose() {} }),
+    put: async ({ kind, key: recordKey }, { spec }) => { kept.set(`${kind}/${recordKey}`, spec); return {}; },
+    delete: async ({ kind, key: recordKey }) => { kept.delete(`${kind}/${recordKey}`); },
+    openTunnel: async () => assert.fail('不该拨号'),
+  });
+  const accord = { type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { key: machineKey('a1'), root: A, active: true }, friends: [] } } };
+  const publishOnce = async () => {
+    const sync = createGraphSync(host(), { dir, intervalMs: 3_600_000 });
+    await sync.start();
+    sync.onAccord(accord);
+    await eventually(() => kept.has(`${GRAPH_SYNC}/local`), '发布了 local 记录');
+    sync.stop();
+  };
+  const notADirectory = join(dir, 'file');
+  writeFileSync(notADirectory, '');
+  const restarts = {
+    'no state directory': { options: {}, ok: true },
+    'database does not open': { options: { dir: notADirectory } },
+    'registration throws': { options: { dir }, host: { tunnel: false } },
+  };
+  for (const [name, { options, host: hostOptions, ok }] of Object.entries(restarts)) {
+    await publishOnce();
+    const sync = createGraphSync(host(hostOptions), { ...options, intervalMs: 3_600_000 });
+    t.after(() => sync.stop());
+    if (ok) await sync.start(); else await assert.rejects(sync.start(), name);
+    sync.onAccord(accord);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(kept.has(`${GRAPH_SYNC}/local`), false, name);
   }
 });

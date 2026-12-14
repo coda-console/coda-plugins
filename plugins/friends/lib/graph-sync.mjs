@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { FRIEND_FACTS_DB, PAGE_MAX, openFriendFactsStore } from './friend-facts-store.mjs';
-import { factOf, higher } from './friend-graph.mjs';
+import { CLAIM_KIND, CLOSE_KIND, factOf, higher } from './friend-graph.mjs';
 
 export const GRAPH_SYNC = 'friends/graph-sync@1';
 export const SERVICE = 'graph-sync';
@@ -41,6 +41,11 @@ const headOk = head => hasKeys(head, ['author', 'id', 'lane', 'sig', 'version'])
 const itemOk = item => hasKeys(item, ['lane', 'record']) && LANES.includes(item.lane) && isPlain(item.record);
 // Head 的键：合法记录的 lane、author、id 都是可见 ASCII，键的字符串序就是事实库 scan 的 (lane, author, id) 序。
 const headKey = head => `${head.lane}\n${head.author}\n${head.id}`;
+// fetch 的一项正是所要的 Head：层、种类、作者、键（reserve 的键是 "<对方>/<roundId>"）、版本与签名逐项一致。
+const fetchedAs = (item, head) => isPlain(item) && item.lane === head.lane && isPlain(item.record)
+  && item.record.kind === (head.lane === 'close' ? CLOSE_KIND : CLAIM_KIND) && item.record.author === head.author
+  && (head.lane === 'reserve' ? `${item.record.id}/${item.record.body?.roundId}` : item.record.id) === head.id
+  && item.record.version === head.version && item.record.sig === head.sig;
 const batches = list => Array.from({ length: Math.ceil(list.length / PAGE_MAX) }, (_, i) => list.slice(i * PAGE_MAX, (i + 1) * PAGE_MAX));
 const ascii = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -326,7 +331,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   // 结束条件：扫完（末页）就把待推连同本机尾部推过去；非末页待推攒到 MAX_BUFFERED_PUSH 就先推这批、从头再来；
   // 一轮扫满 maxPositionPages 页还没完就只记 { epoch, cursor, lastKey, pendingPushKeys }，先不外推（推过去会让对方的游标作废），下一轮续扫；
   // 写回前同步再核一遍任期与目标，失效就丢掉；已记着的对方原地更新，没记着的只在还有空位时记（不挤掉别人没走完的续扫）。
-  // 中途对方 reset 或 epoch 变了就从头再扫（至多重试 SCAN_RETRIES 次）。
+  // 中途对方 reset、epoch 变了或 fetch 给了 null（对方刚更新了这个键）就从头再扫（至多重试 SCAN_RETRIES 次，用完抛错）；
+  // fetch 的条数与所要的不符、或某项不是所要的那个 Head，抛错结束这一轮。
   async function reconcile(remoteAsk, { key, remotePeer, peer, signal, valid = () => true }) {
     const expectedRoot = ready();
     const alive = () => !stopped && !signal.aborted && valid() && selfRoot === expectedRoot;
@@ -375,11 +381,15 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         const wanted = page.heads.filter(head => { const local = before.get(headKey(head)); return !local || higher(head, local); });
         if (wanted.length) {
           const got = await ask('fetch', { peer: remotePeer, epoch, heads: wanted });
-          if (got?.reset === true) break;
-          if (!Array.isArray(got?.items)) throw bad();
-          const items = got.items.filter(Boolean);
+          if (got?.reset !== true && (!Array.isArray(got?.items) || got.items.length !== wanted.length
+            || got.items.some((one, i) => one !== null && !fetchedAs(one, wanted[i])))) throw bad();
+          // 对方在 scan 与 fetch 之间更新了这些键（给 null）：从头重扫拿最新的 Head，不按过期的视图结束这一轮。
+          if (got.reset === true || got.items.includes(null)) {
+            resumes.delete(key);
+            break;
+          }
           live();
-          if (items.length) pushLocal(items, peer, 'replica');
+          pushLocal(got.items, peer, 'replica');
         }
         for (; at < mine.length && (cursor === null || (mine[at] <= lastKey && pending.length < MAX_BUFFERED_PUSH)); at++) {
           const head = theirs.get(mine[at]);
@@ -397,6 +407,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       }
     }
     resumes.delete(key);
+    throw fail('unavailable', '对方的事实在对齐途中一直在变，重扫次数用完', 'unknown');
   }
 
   // 单飞：同一个对象同时只有一轮，期间又被要求的，跑完再来一轮。失败静默跳过（对方没升级、离线、没证书都不影响别的功能）。
@@ -480,6 +491,11 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     debounce.unref?.();
   }
 
+  // 宿主跨重启保留上次发布的 local 记录：这次不可服务（没有状态目录、开库或登记失败）就撤回它，别让客户端与同空间副本还把这台当持有机。
+  async function retract() {
+    try { await coda.delete({ kind: GRAPH_SYNC, key: 'local' }); } catch { /* 本来就没有，或宿主暂不可写 */ }
+  }
+
   // 本机的 friends/graph-sync@1 记录：spec.author 跟着 selfRoot，没变不重写；写失败等下次变化或后台对账再写。
   function publish() {
     if (!active()) return;
@@ -531,10 +547,11 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         syncLinks();
       }
     },
-    // 事实库与各个登记全部就绪才算启动、才发布记录；中途出错全部收起再抛出。
+    // 事实库与各个登记全部就绪才算启动、才发布记录；中途出错全部收起、撤回上次的记录再抛出。没有状态目录也撤回上次的记录。
     async start() {
       try {
         if (dir) store = openFriendFactsStore(join(dir, FRIEND_FACTS_DB), { servedRoots: selfRoot === null ? [] : [selfRoot] });
+        else await retract();
         for (const op of OPS) handles.push(coda.handle(GRAPH_SYNC, op, protocolHandler(op)));
         handles.push(await coda.serve(SERVICE, service));
         handles.push(await coda.serveTunnel({ endpoints: { [SERVICE]: { authorize, handle: handleTunnel } } }));
@@ -555,6 +572,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         syncLinks();
       } catch (e) {
         stop();
+        await retract();
         throw e;
       }
     },
