@@ -74,6 +74,13 @@ const named = (button, name) => button?.title?.trim() === name || button?.descri
 const isSecure = field => field?.role === 'AXSecureTextField' || field?.subrole === 'AXSecureTextField';
 const list = value => Array.isArray(value) ? value : [];
 
+// 交给本人只需确认当前授权和附属窗口，自动操作仍须逐项核实 Helper、控件和文案。
+export function isEscalationSheet(snapshot, expectedId) {
+  return snapshot?.frontBundle === SAFARI && snapshot.axTrusted !== false && snapshot.sheet?.attachedToWindow === true
+    && npmUrl(snapshot.url)?.pathname === '/escalate/webauthn' && expectedId && cliAuthId(snapshot.url) === expectedId
+    && signInTargets(joinTexts(list(snapshot.sheet.texts))).every(target => target === 'npmjs.com');
+}
+
 function classifySheet(snapshot) {
   const sheet = snapshot.sheet;
   if (list(snapshot.helperPids).length === 0) return ['unknown', '存在附属 Sheet，但 AuthenticationServices.Helper 没有运行'];
@@ -144,6 +151,15 @@ function classify(snapshot, expectedId) {
   if (!expectedId || cliAuthId(snapshot.url) !== expectedId) return ['unknown', '活动网页不属于本次 CLI 授权（可能切到了别的 npm 窗口或标签页）'];
   const web = snapshot.web ?? {};
   const checkboxes = list(web.checkboxes), fields = list(web.textFields), buttons = list(web.buttons);
+
+  // 升级验证的 Sheet 挡住了网页，不能操作背后的控件。
+  if (snapshot.sheet && url.pathname === '/escalate/webauthn') {
+    const result = classifySheet(snapshot);
+    if (fields.some(isSecure) && ['passkey-choice', 'passkey-confirm'].includes(result[0])) {
+      return ['passkey-manual', '通行密钥弹窗下的网页含密码框'];
+    }
+    return result;
+  }
 
   const titled = [snapshot.windowTitle, snapshot.webTitle].some(title => CHALLENGE_TITLE.test(title?.trim() ?? ''));
   const widget = list(web.embeddedAreas).some(area => CHALLENGE_WIDGET.test(`${area?.description ?? ''} ${area?.title ?? ''}`));

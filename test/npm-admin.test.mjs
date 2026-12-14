@@ -564,6 +564,52 @@ for (const outcome of ['选中行', '写入失败', '没有可用动作']) test(
   assert.equal((await running).ok, true);
 });
 
+for (const [outcome, expectedActions] of [
+  ['多凭据选中首行', ['press-passkey-choice']],
+  ['无法识别多凭据', []],
+  ['弹窗 secure=1', []],
+  ['网页 secure=1', []],
+  ['点击成功但面板未变', ['press-passkey-choice']],
+  ['点击网页时出现弹窗', ['press-web-button']],
+]) {
+  test(`poll-step：/escalate/webauthn ${outcome}`, async () => {
+    const h = pollHarness([]);
+    h.auth(1);
+    const secure = { enabled: true, helperOwned: true, bundleId: 'com.apple.AuthenticationServices.Helper', linkedToSafariWindow: true };
+    const sheet = { sheets: 1, attachedToWindow: true, texts: ['登录“npmjs.com”'], buttons: ['取消', '继续'],
+      choiceControls: 4, trustedChoiceControls: outcome === '无法识别多凭据' ? 2 : 4, selectableRow: true,
+      secureFields: outcome === '弹窗 secure=1' ? [secure] : [] };
+    const snapshot = { axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1],
+      url: 'https://www.npmjs.com/escalate/webauthn?next=/login/cli/1',
+      web: { buttons: [{ title: 'Use security key' }], textFields: outcome === '网页 secure=1' ? [{ subrole: 'AXSecureTextField' }] : [] },
+      sheet: outcome === '点击网页时出现弹窗' ? null : sheet };
+    const actions = [];
+    Object.assign(h.browser, safariBrowser(async (command, args) => {
+      if (command === 'open') return { status: 0 };
+      if (args[0] === 'snapshot') return { status: 0, stdout: JSON.stringify(snapshot) };
+      actions.push(args[0]);
+      if (args[0] === 'press-web-button') {
+        snapshot.sheet = sheet;
+        return { status: 1, stdout: JSON.stringify({ reason: '按钮已消失' }) };
+      }
+      if (outcome === '多凭据选中首行') snapshot.sheet = { ...sheet, choiceControls: 0, secureFields: [secure] };
+      return { status: 0, stdout: JSON.stringify({ ok: true, pressed: '继续' }) };
+    }));
+    const result = await h.poll();
+    assert.equal(result.action, outcome === '多凭据选中首行' ? 'system_auth' : 'operate_desktop');
+    if (outcome === '无法识别多凭据') {
+      for (let i = 0; i < POLL_LIMITS.repeats; i++) assert.equal((await h.poll()).action, 'operate_desktop');
+      const state = readState(h.dir, FILES.state);
+      writeState(h.dir, FILES.state, { ...state, steps: POLL_LIMITS.steps });
+      assert.equal((await h.poll()).action, 'operate_desktop');
+      writeState(h.dir, FILES.state, { ...state, startedAt: -POLL_LIMITS.total });
+      assert.equal((await h.poll()).action, 'operate_desktop');
+    }
+    assert.deepEqual(actions, expectedActions);
+    assert.equal(readState(h.dir, FILES.abort), null);
+  });
+}
+
 test('poll-step：选择报错时面板已变化，重新识别后继续，不交出已消失的选择框', async () => {
   const h = pollHarness(['passkey-choice', 'passkey-confirm', 'passkey-password-ready']);
   h.browser.choosePasskey = async () => { throw new Error('原选择框已关闭'); };
@@ -798,7 +844,7 @@ test('poll-step：Safari 切到另一个 npm 授权的窗口或标签页时观�
     return pollStep({ dir, browser: safariBrowser(runner), now: () => time, sleep: async ms => { time += ms; } }).then(result => ({ result, log, dir }));
   };
   assert.equal((await run('https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2Fthis-one')).result.action, 'system_auth', '同一授权时照常交给系统代填');
-  for (const url of ['https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2Fother-one', 'https://www.npmjs.com/auth/cli/other-one', 'https://www.npmjs.com/login']) {
+  for (const url of ['https://www.npmjs.com/escalate/webauthn?next=/login/cli/other-one', 'https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2Fother-one', 'https://www.npmjs.com/auth/cli/other-one', 'https://www.npmjs.com/login']) {
     const { result, log, dir } = await run(url);
     assert.equal(result.action, 'abort', url);
     // 块 1 给出的脱敏现场原样透传进 browser-abort.json 与 poll-step 的 reason，不截断。

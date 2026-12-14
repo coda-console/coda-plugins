@@ -20,7 +20,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cliAuthId, createRunner, observeSafari, openAuthUrl, pressHumanCheckbox, pressPasskeyChoice, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
+import { cliAuthId, createRunner, isEscalationSheet, observeSafari, openAuthUrl, pressHumanCheckbox, pressPasskeyChoice, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
 import { ptyCommand } from './npm-pty.mjs';
 import { REGISTRY, REGISTRY_FLAGS, REPO, WORKFLOW, assertOwned, deprecateInput, packages, registryVersion, selectPackages } from './publish-npm.mjs';
 
@@ -297,24 +297,21 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
   const reply = (action, reason = '') => { save(); return { action, reason }; };
   const abort = reason => { writeAbort(dir, reason); return reply('abort', reason); };
   const over = key => (state.asks[key] = (state.asks[key] ?? 0) + 1) > (key === 'login' ? 1 : limits.repeats);
-  const askDesktop = reason => {
-    state.acted = true;
-    return over('operate_desktop') ? abort(`本人操作后仍停在通行密钥弹窗：${reason}`) : reply('operate_desktop', reason);
-  };
   try {
-    if (state.steps > limits.steps) return abort(`轮询超过 ${limits.steps} 步`);
     if (state.steps > 1) await sleep(limits.settle);
-    let unknownSince = null, passkeyFailure;
+    let unknownSince = null, passkeyAttempt, keyFailure;
     for (;;) {
       if (readState(dir, FILES.done)) return reply('done', 'npm CLI 已结束');
-      if (now() - state.startedAt > limits.total) return abort(`等待 npm 授权超过 ${Math.round(limits.total / 60_000)} 分钟`);
+      const limit = state.steps > limits.steps ? `轮询超过 ${limits.steps} 步`
+        : now() - state.startedAt > limits.total ? `等待 npm 授权超过 ${Math.round(limits.total / 60_000)} 分钟` : null;
       const auth = readState(dir, FILES.auth);
       if (auth && auth.seq > state.seq) {
+        if (limit) return abort(limit);
         await browser.open(auth.url);
         Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null, checkboxMissed: false });
         save();
         unknownSince = null;
-        passkeyFailure = null;
+        passkeyAttempt = keyFailure = null;
         await sleep(limits.settle);
         continue;
       }
@@ -323,6 +320,13 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
         // 观测要一点时间：其间 CLI 结束、这次授权完成或来了新链接，快照就过时了，不据它做任何决定。
         if (readState(dir, FILES.done)) return reply('done', 'npm CLI 已结束');
         if (readState(dir, FILES.auth)?.seq > state.seq || readState(dir, FILES.settled)?.seq >= state.seq) continue;
+        const escalation = isEscalationSheet(page.snapshot, state.authId);
+        const askDesktop = reason => {
+          state.acted = true;
+          return !escalation && over('operate_desktop') ? abort(`本人操作后仍停在通行密钥弹窗：${reason}`) : reply('operate_desktop', reason);
+        };
+        const stop = reason => escalation ? askDesktop(reason) : abort(reason);
+        if (limit || keyFailure) return stop(limit || keyFailure);
         if (page.state !== 'unknown') unknownSince = null;
         switch (page.state) {
           case 'human-checkbox':
@@ -348,14 +352,16 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
             return askDesktop(page.reason);
           case 'passkey-choice':
           case 'passkey-confirm':
-            if (passkeyFailure?.state === page.state) return askDesktop(passkeyFailure.reason);
+            if (passkeyAttempt?.state === page.state) return askDesktop(passkeyAttempt.reason);
             if (over(page.state)) return askDesktop(`多次点击后仍停在 ${page.state}：${page.reason}`);
             try {
               if (page.state === 'passkey-choice') await browser.choosePasskey(state.authId);
               else await browser.continuePasskey(state.authId);
               state.acted = true;
+              // AX 返回成功也要等下一次观测确认面板前进，原面板仍在就交给本人。
+              if (escalation) passkeyAttempt = { state: page.state, reason: `操作后仍停在 ${page.state}` };
             } catch (error) {
-              passkeyFailure = { state: page.state, reason: error.message };
+              passkeyAttempt = { state: page.state, reason: error.message };
             }
             save();
             await sleep(limits.settle);
@@ -375,16 +381,22 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
           }
           case 'npm-security-key':
             if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
-            await browser.press('Use security key', state.authId);
+            try {
+              await browser.press('Use security key', state.authId);
+            } catch (error) {
+              // 点击与弹窗出现可能交错，重新观测后再决定是否中止。
+              keyFailure = `Safari 点击出错：${error.message}`;
+            }
             state.acted = true;
             save();
             await sleep(limits.settle);
             continue;
           case 'passkey-password-ready':
-            if (over('system_auth')) return abort(`系统密码提交后仍停在 Passkey 密码框：${page.reason}`);
+            if (over('system_auth')) return stop(`系统密码提交后仍停在 Passkey 密码框：${page.reason}`);
             state.acted = true;
             return { ...reply('system_auth', page.reason), auth_seq: state.seq, auth_id: state.authId };
           default: {
+            if (escalation) return askDesktop(page.reason);
             unknownSince ??= now();
             const grace = state.acted ? limits.actedGrace : limits.grace;
             if (now() - unknownSince < grace) break;
@@ -393,7 +405,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
               : `Safari 页面无法识别：${page.reason}`);
           }
         }
-      }
+      } else if (limit) return abort(limit);
       await sleep(limits.interval);
     }
   } catch (error) {

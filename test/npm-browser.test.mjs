@@ -562,6 +562,14 @@ func choiceProbe(_ url: String) -> [String: Any] {
     _ = N("cell", "AXCell", row, ["owner": K.safari])
     let selectable = observedSheet(url, picker).report()
     table.attrs["AXIdentifier"] = "other"
+    let otherTable = observedSheet(url, picker).report()
+    row.attrs["AXEnabled"] = "1"
+    let second = N("second", "AXRow", table, ["owner": K.safari])
+    _ = N("cell2", "AXCell", second, ["owner": K.safari])
+    let noContinue = observedSheet(url, picker).report()
+    _ = N("continue", "AXButton", picker, ["AXTitle": "继续", "AXIdentifier": "CredentialPickerContinueButton"])
+    let multi = observedSheet(url, picker)
+    let selected = credentialRow(multi.sheet!, mockReader, multi.page.gaps)
     let titleGap = N("titleGap", "AXSheet")
     _ = N("text6", "AXStaticText", titleGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
     _ = N("radio3", "AXRadioButton", titleGap, ["owner": K.helper], ["AXPress"])
@@ -578,7 +586,8 @@ func choiceProbe(_ url: String) -> [String: Any] {
     let subTarget = firstClickable(subObs.sheet!.choices)!
     return ["same": same, "replaced": replaced, "partial": partial,
             "popup": observedSheet(url, popup).report(), "nopress": observedSheet(url, dead).report(),
-            "selectable": selectable, "otherTable": observedSheet(url, picker).report(),
+            "selectable": selectable, "otherTable": otherTable,
+            "multi": multi.report(), "firstRow": selected?.element === row, "noContinue": noContinue,
             "skipFirst": observedSheet(url, skip).report(),
             "titleBlocked": continueOnSameSheet(titleObs, expected, titleTarget.sheet) != nil,
             "titleIncomplete": titleObs.page.gaps.reason != nil,
@@ -633,6 +642,10 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     assert.equal(probe.selectable.sheet.selectableRow, true);
     assert.equal(seen(probe.selectable).state, 'passkey-choice');
     assert.equal(seen(probe.otherTable).state, 'passkey-manual');
+    assert.equal(seen(probe.noContinue).state, 'passkey-manual');
+    assert.equal(probe.multi.sheet.choiceControls, 4);
+    assert.equal(seen(probe.multi).state, 'passkey-choice');
+    assert.equal(probe.firstRow, true);
     assert.equal(probe.popup.sheet.clickableChoice, false);
     assert.equal(probe.popup.sheet.choiceControls, 1);
     assert.match(seen(probe.popup).reason, /AXPopUpButton/);
