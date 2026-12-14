@@ -706,8 +706,10 @@ async function replicaOnly(t, query, local = []) {
 }
 
 test('a replica answering scan with a repeated cursor, a stalled or empty page or a malformed page or fetch ends the round at once instead of looping', async t => {
-  const epoch = 'e'.repeat(32), head = n => ({ lane: 'close', author: A, id: `${B}/${n.toString(16).padStart(32, '0')}`, version: 1, sig: '0'.repeat(128) });
-  // 原样给回所要的 Head（签名是假的，入库时 bad_signature）。
+  // 默认是 C 的墓碑：不在本机服务范围里（入库时 out_of_scope，不是非法记录）；作者给 A 的入库时 bad_signature。
+  const epoch = 'e'.repeat(32), head = (n, author = C) => ({ lane: 'close', author, id: `${B}/${n.toString(16).padStart(32, '0')}`, version: 1, sig: '0'.repeat(128) });
+  const reserve = { lane: 'reserve', author: A, id: `${B}/${X}`, version: 1, sig: '0'.repeat(128) };
+  // 原样给回所要的 Head（签名是假的）。
   const record = h => ({ author: h.author, kind: 'coda/friend-close', id: h.id, version: h.version, body: { roundId: h.id.split('/')[1] }, sig: h.sig });
   const echo = input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record(h) })) });
   const one = { scan: () => ({ reset: false, epoch, heads: [head(0)], nextCursor: null }), pages: 1, fetches: 1 };
@@ -726,6 +728,11 @@ test('a replica answering scan with a repeated cursor, a stalled or empty page o
     'fetch answers another signature': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, sig: '1'.repeat(128) }) })) }) },
     'fetch answers another lane': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: 'reserve', record: record(h) })) }) },
     'fetch answers another key': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, id: `${B}/${'f'.repeat(32)}` }) })) }) },
+    // 应答项与 Head 一致，但入库时是非法记录（签名不对）：不再外推给这个对方。
+    'fetch answers a record whose signature fails': { ...one, scan: () => ({ reset: false, epoch, heads: [head(0, A)], nextCursor: null }), fetch: echo },
+    // reserve 的 roundId 是数组：模板字符串会把 [X] 拼成同一个键，须先要求是字符串。
+    'fetch answers a reserve whose roundId is an array': { ...one, scan: () => ({ reset: false, epoch, heads: [reserve], nextCursor: null }),
+      fetch: () => ({ reset: false, items: [{ lane: 'reserve', record: { author: A, kind: 'coda/friend-claim', id: B, version: 1, body: { roundId: [X], role: 'init' }, sig: reserve.sig } }] }) },
     // 每次 fetch 都给 null（对方一直在改这个键）：从头重扫，3 次重试用完就抛错，不按过期的视图推过去。
     'fetch keeps answering null': { ...one, fetch: input => ({ reset: false, items: input.heads.map(() => null) }), attempts: 4 },
   };
@@ -744,6 +751,7 @@ test('a replica answering scan with a repeated cursor, a stalled or empty page o
     assert.equal(scans.length, rounds * pages, name);
     assert.equal(fetches.length, rounds * fetchesPerRound, name);
     assert.deepEqual(pushes, [], name);
+    assert.equal(sync.resumeStates().size, 0, name);
   }
 });
 

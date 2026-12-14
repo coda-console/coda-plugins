@@ -42,9 +42,9 @@ const itemOk = item => hasKeys(item, ['lane', 'record']) && LANES.includes(item.
 // Head 的键：合法记录的 lane、author、id 都是可见 ASCII，键的字符串序就是事实库 scan 的 (lane, author, id) 序。
 const headKey = head => `${head.lane}\n${head.author}\n${head.id}`;
 // fetch 的一项正是所要的 Head：层、种类、作者、键（reserve 的键是 "<对方>/<roundId>"）、版本与签名逐项一致。
-const fetchedAs = (item, head) => isPlain(item) && item.lane === head.lane && isPlain(item.record)
+const fetchedAs = (item, head) => isPlain(item) && item.lane === head.lane && isPlain(item.record) && typeof item.record.id === 'string'
   && item.record.kind === (head.lane === 'close' ? CLOSE_KIND : CLAIM_KIND) && item.record.author === head.author
-  && (head.lane === 'reserve' ? `${item.record.id}/${item.record.body?.roundId}` : item.record.id) === head.id
+  && (head.lane === 'reserve' ? typeof item.record.body?.roundId === 'string' && `${item.record.id}/${item.record.body.roundId}` === head.id : item.record.id === head.id)
   && item.record.version === head.version && item.record.sig === head.sig;
 const batches = list => Array.from({ length: Math.ceil(list.length / PAGE_MAX) }, (_, i) => list.slice(i * PAGE_MAX, (i + 1) * PAGE_MAX));
 const ascii = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -389,7 +389,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
             break;
           }
           live();
-          pushLocal(got.items, peer, 'replica');
+          // 对方给的是非法记录（结构、签名或带证书不对）：这个对方不可信，结束这一轮、不再外推。
+          if (pushLocal(got.items, peer, 'replica').results.some(one => ['bad_record', 'bad_signature', 'cert_forbidden'].includes(one))) throw bad();
         }
         for (; at < mine.length && (cursor === null || (mine[at] <= lastKey && pending.length < MAX_BUFFERED_PUSH)); at++) {
           const head = theirs.get(mine[at]);
