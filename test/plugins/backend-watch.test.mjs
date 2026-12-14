@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Watch } from '../../plugins/backend-watch/main.mjs';
@@ -366,6 +366,48 @@ test('an unavailable feed on startup does not stop monitoring or lose an active 
   assert.equal(handlers.get('report')().alerts, 'enabled');
   assert.equal(published.get(SESSION)[0].status.head, saved.notices[0].cursor);
   assert.equal(saved.notices.length, 1);
+});
+
+test('an unreadable checkpoint lets the observer keep probing in memory without overwriting evidence', async t => {
+  for (const saved of ['{"v":1,', '{"v":2}']) {
+    const { api, watch, handlers, published } = setup(t);
+    const root = dir(t), file = join(root, 'watch.json');
+    watch.store = journal(root);
+    writeFileSync(file, saved);
+    await watch.start();
+    await api.turn();
+    const report = handlers.get('report');
+    assert.equal(report().storageError, 'read');
+    assert.equal(report().probes.length, 1);
+    assert.equal(published.get(SESSION)[0].status.head, handlers.get('read')({}).cursor);
+    assert.equal(readFileSync(file, 'utf8'), saved);
+    api.change({});
+    await watch.serial;
+    api.change(api.settings.get());
+    await watch.serial;
+    await api.turn();
+    assert.equal(report().storageError, null);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).probes.length, 1);
+  }
+});
+
+test('a failed save does not delay alerts and the next save includes the missing observation', async t => {
+  const { api, watch, handlers, published, storage, saves, now } = setup(t);
+  const save = storage.save;
+  storage.save = async () => { throw new Error('disk full'); };
+  await watch.start();
+  await api.turn();
+  const report = handlers.get('report');
+  assert.equal(report().storageError, 'write');
+  assert.equal(published.get(SESSION)[0].status.head, handlers.get('read')({}).cursor);
+  storage.save = save;
+  now.value = minute(2) + 3100;
+  watch.schedule(watch.stopper.signal, now.value);
+  api.query = async () => reply(2, [row(2)]);
+  await api.turn();
+  assert.equal(report().storageError, null);
+  assert.equal(saves[0].probes.length, 2);
+  assert.deepEqual(events(saves[0]), ['opened']);
 });
 
 test('after losing contact the last ten windows can be backfilled without losing the two builds or duplicating points', t => {

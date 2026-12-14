@@ -38,7 +38,8 @@ function status(state, machine, name) {
     noReport ? h('p', styled('warn', '最近一分钟无会话上报，打开体验未知')) : null,
     current.map(i => h('p', styled('bad', reasons[i.reason] + ' · ' + date(i.at) + ' 起'))),
     state.gapAt ? h('p', '最近一次探测中断后于 ' + date(state.gapAt) + ' 重新采样') : null,
-    state.storageError ? h('p', styled('bad', '现场保存失败，当前记录只在内存中')) : null,
+    state.storageError === 'read' ? h('p', styled('bad', '旧存档无法读取，已保留原文件。巡检和提醒继续，新现场仅保留到本次巡检结束。')) : null,
+    state.storageError === 'write' ? h('p', styled('bad', '现场保存失败，当前记录只在内存中，下次探测会重试。')) : null,
     state.alerts === 'pending' ? h('p', styled('warn', '提醒待发布，下一轮会重试')) :
       h('p', '异常和恢复通过巡检消息提醒'));
 }

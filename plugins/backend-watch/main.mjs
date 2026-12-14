@@ -1,6 +1,6 @@
 import { journal } from './lib/journal.mjs';
 import { SESSION, feed, readNotices } from './lib/notices.mjs';
-import { MINUTE, observe } from './lib/monitor.mjs';
+import { initial, MINUTE, observe } from './lib/monitor.mjs';
 import { probe } from './lib/probe.mjs';
 import { sample } from './lib/source.mjs';
 
@@ -56,10 +56,19 @@ export class Watch {
     const apply = async () => {
       if (signal.aborted) return;
       this.sourceId = null;
-      this.storageError = false;
+      this.storageError = null;
       this.targetName = null;
       if (!target) await this.store.clear();
-      const data = target ? await this.store.load(target, this.now()) : null;
+      let data = null;
+      if (target) {
+        try { data = await this.store.load(target, this.now()); }
+        catch {
+          // A damaged or newer checkpoint may still be recoverable. Keep monitoring without replacing it.
+          this.storageError = 'read';
+          data = initial(target);
+          console.error('后端巡检无法读取存档，本次仅在内存中巡检');
+        }
+      }
       if (signal.aborted) return;
       this.data = data;
       this.published = null;
@@ -102,10 +111,12 @@ export class Watch {
     const delayed = start - due > 30000 || at - start > 15000;
     if (reading.name) this.targetName = reading.name;
     observe(data, delayed ? { state: 'observer' } : reading, at, Math.max(0, at - start));
-    try { await this.store.save(data); this.storageError = false; }
-    catch {
-      this.storageError = true;
-      console.error('后端巡检无法保存现场，当前记录只在内存中');
+    if (this.storageError !== 'read') {
+      try { await this.store.save(data); this.storageError = null; }
+      catch {
+        this.storageError = 'write';
+        console.error('后端巡检无法保存现场，当前记录只在内存中');
+      }
     }
     if (!signal.aborted) await this.publish(data);
   }
