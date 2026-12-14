@@ -265,15 +265,23 @@ func firstClickable<E>(_ choices: [Choice<E>]) -> Choice<E>? {
     return first
 }
 
-// macOS 27.2 的凭据表里 AXRow 没有 AXEnabled，AXCell 已启用但没有 AXPress。
-// 只允许选中该单元格所属的第一行，不向后寻找其他凭据。
-func credentialRow<E>(_ choices: [Choice<E>], _ r: Reader<E>, _ gaps: Gaps) -> Choice<E>? {
-    guard let cell = firstCredential(choices), cell.role == "AXCell",
-          let row = choices.first(where: { $0.role == "AXRow" }), row.trusted,
+// AXRow 可能没有 AXEnabled，按树序锁定首行，用其 AXCell 判断是否可选。
+// 多行表也可由同一 AuthorizationView 的凭据继续按钮识别，不能只凭行数猜测。
+func credentialRow<E>(_ scan: SheetScan<E>, _ r: Reader<E>, _ gaps: Gaps) -> Choice<E>? {
+    let rows = scan.choices.filter { $0.role == "AXRow" }
+    guard let row = rows.first, row.trusted,
+          let cell = scan.choices.first(where: { $0.role == "AXCell" }), cell.trusted, cell.enabled,
           let parent = r.tree.parent(cell.element), r.tree.same(parent, row.element),
           let table = r.tree.parent(row.element), r.tree.role(table) == "AXTable", r.enabled(table),
-          r.text(table, "AXIdentifier", gaps) == "SingleCredentialProviderTable",
           r.text(row.sheet, "AXIdentifier", gaps) == "AuthorizationView" else { return nil }
+    if r.text(table, "AXIdentifier", gaps) == "SingleCredentialProviderTable" { return row }
+    let buttons = scan.buttonElements.filter { K.continueTitles.contains($0.name) }
+    guard rows.count > 1, rows.dropFirst().allSatisfy({ other in
+              guard let parent = r.tree.parent(other.element) else { return false }
+              return r.tree.same(parent, table)
+          }),
+          buttons.count == 1, r.text(buttons[0].element, "AXIdentifier", gaps) == "CredentialPickerContinueButton",
+          let owner = nearestSheet(buttons[0].element, r.tree), r.tree.same(owner, row.sheet) else { return nil }
     return row
 }
 
@@ -344,7 +352,7 @@ struct Observation<E> {
         var sheetValue: Any = NSNull()
         if let s = sheet {
             let clickable = firstClickable(s.choices) != nil
-            let selectableRow = !clickable && credentialRow(s.choices, page.r, page.gaps) != nil
+            let selectableRow = credentialRow(s, page.r, page.gaps) != nil
             sheetValue = ["sheets": s.count, "texts": s.texts, "buttons": s.buttons,
                           "secureFields": s.secure, "choiceControls": s.choiceControls, "trustedChoiceControls": s.trustedChoiceControls,
                           "clickableChoice": clickable, "selectableRow": selectableRow,
@@ -501,7 +509,7 @@ func continueOnSameSheet<E>(_ o: Observation<E>, _ expected: String, _ sheet: E)
     return (matches[0].element, matches[0].name)
 }
 
-// 优先 AXPress，凭据表的单元格不能按时选中父行。
+// 凭据表先选中首行，其他可按的选择控件走 AXPress。
 // 点完只有仍在同一张 Sheet、扫描完整（含按钮文案与密码框子角色）、且有唯一的「继续 / Continue」才再点。密码框留给系统密码卡片。
 func pressPasskeyChoice(_ expected: String) -> Never {
     let o = observe()
@@ -514,23 +522,25 @@ func pressPasskeyChoice(_ expected: String) -> Never {
         fail("无法确认凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗")
     }
     if !mentionsOnlyNpmjs(sheet.texts) { fail("Sheet 文本没有精确指向 npmjs.com") }
-    if let target = firstClickable(sheet.choices) {
-        let selected = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
-        guard selected == .success else { fail("AXPress 失败（\(selected.rawValue)）") }
-        if let next = continueOnSameSheet(observe(), expected, target.sheet) { press(next.element, next.name) }
-    } else if let row = credentialRow(sheet.choices, axReader, o.page.gaps) {
+    let row = credentialRow(sheet, axReader, o.page.gaps)
+    if let reason = o.page.gaps.reason { fail(reason) }
+    if let row {
         guard AXUIElementSetAttributeValue(row.element, "AXSelected" as CFString, kCFBooleanTrue) == .success else {
             fail("无法设置通行密钥行的 AXSelected")
         }
         let current = observe()
         guard let scan = current.sheet, scan.trustedChoiceControls == scan.choiceControls,
-              let first = credentialRow(scan.choices, axReader, current.page.gaps),
+              let first = credentialRow(scan, axReader, current.page.gaps),
               let next = continueOnSameSheet(current, expected, row.sheet),
               CFEqual(first.element, row.element), attr(row.element, "AXSelected") as? Bool == true,
               text(next.element, "AXIdentifier") == "CredentialPickerContinueButton" else {
             fail("无法确认第一行已选中且原弹窗仍有继续按钮")
         }
         press(next.element, next.name)
+    } else if let target = firstClickable(sheet.choices) {
+        let selected = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+        guard selected == .success else { fail("AXPress 失败（\(selected.rawValue)）") }
+        if let next = continueOnSameSheet(observe(), expected, target.sheet) { press(next.element, next.name) }
     } else { fail(unclickableChoiceReason(sheet.choices)) }
     emit(["ok": true, "pressed": "passkey-choice"])
     exit(0)
