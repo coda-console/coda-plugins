@@ -372,10 +372,13 @@ const renameDirty = () => rename && rename.rev !== rename.synced && renameInput.
 function syncRename(info) {
   const slot = rename && slotOf(rename.who, 'rename', rename.group);
   const waiting = !!rename && (ui.writing === slot || pending.has(slot));
-  // 新快照更新比较基线，只有人没再动过的输入才一起更新。
   if (info && !waiting && fresh > rename.held) {
-    // 手动改回原名后，若只因远端改名才变成脏稿，失焦不能替人覆盖远端。
-    if (rename.rev !== rename.synced && info.title !== rename.base && renameInput.value.trim() === singleLineTitle(rename.base)) rename.rejected = rename.rev;
+    // 手动改回原名的稿仍可显式保存；只差首尾空白的输入随新群名更新。
+    if (info.title !== rename.base && rename.rev !== rename.synced && rename.rev !== rename.rejected) {
+      const original = singleLineTitle(rename.base);
+      if (renameInput.value === original) rename.rejected = rename.rev;
+      else if (renameInput.value.trim() === original.trim()) rename.synced = rename.rev;
+    }
     rename.base = info.title;
     if (rename.rev === rename.synced) renameInput.value = rename.base;
   }
@@ -399,7 +402,7 @@ async function saveTitle(how) {
   if (how === 'blur' && rev === r.rejected) return;
   if (!title) { ui.notes.set(slot, requiredTitle); return draw(); }
   ui.notes.delete(slot);
-  if (title === singleLineTitle(r.base)) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
+  if (title === singleLineTitle(r.base).trim()) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
   // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
   await write('rename', r.group, 'groupRename', { group: r.group, title }, { ok: '群名已更新', done: (result, seen) => renameDraft(r.key, d => {
     if (result === 'ok') {

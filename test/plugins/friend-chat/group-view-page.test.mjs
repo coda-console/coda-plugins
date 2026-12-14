@@ -515,20 +515,58 @@ const titled = (titles = {}) => {
   return data;
 };
 
-test('群名就地编辑：单行框清除换行不算编辑，失焦、回车和取消都不写', async t => {
-  const titles = { [OTHER]: '甲\n乙' };
+async function openSingleLineTitle(t, original) {
+  const titles = { [OTHER]: original };
   const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
     groupSnapshot: () => titled(titles),
     groupRename: msg => { titles[msg.group] = msg.title; return {}; },
   } });
   await openGroup(page, '小组');
-  const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+  const input = titleInput(page);
   // 只在这个复用的群名框上模拟浏览器给单行 input 赋值时清除 CR/LF。
   let value = input.value;
   Object.defineProperty(input, 'value', {
     get: () => value,
     set: next => { value = next.replace(/[\r\n]/g, ''); },
   });
+  return { titles, page, log, input };
+}
+
+const paddedTitle = ' \r\n甲\r\n乙\n\t ';
+for (const [scenario, original, how, remote, edit] of [
+  ['两端加空格后', ' 甲乙\t ', '失焦'],
+  ['含换行，两端加空格后', paddedTitle, '失焦'],
+  ['含换行，两端加空格后', paddedTitle, '回车'],
+  ['含换行，两端加空格后收到新快照再', paddedTitle, '失焦', '远\n端'],
+  ['含换行，两端加空格后收到新快照再', paddedTitle, '回车', '远\n端'],
+  ['含换行，两端加空格后收到新快照再', paddedTitle, '点 ✓', '远\n端'],
+  ['含换行，修改正文后', paddedTitle, '回车', null, '新群名'],
+]) {
+  test('群名就地编辑：原名带首尾空白，' + scenario + how, async t => {
+    const { titles, page, log, input } = await openSingleLineTitle(t, original);
+    await openGroup(page, original);
+    assert.equal(input.value, ' 甲乙\t ');
+    type(input, edit ?? ` ${input.value} `);
+    if (remote) {
+      titles[OTHER] = remote;
+      page.intervals[0]();
+      await flush();
+      assert.ok(groupHead(page, remote));
+    }
+    if (how === '回车') await press(input, 'Enter');
+    else if (how === '失焦') await blur(input);
+    else { labeled(page, '保存群名').click(); await flush(); }
+    const writes = log.sent.filter(one => one.msg.type === 'groupRename').map(one => [one.msg.payload, one.machine]);
+    assert.deepEqual(writes, edit ? [[{ expectedRoot: ME, group: OTHER, title: edit }, 'b']] : []);
+    const expected = edit ?? remote ?? original;
+    assert.equal(titles[OTHER], expected);
+    assert.ok(groupHead(page, expected));
+  });
+}
+
+test('群名就地编辑：单行框清除换行不算编辑，失焦、回车和取消都不写', async t => {
+  const { titles, page, log, input } = await openSingleLineTitle(t, '甲\n乙');
+  const no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
   const unchanged = async expected => {
     assert.equal(input.value, expected);
     input.focus();
