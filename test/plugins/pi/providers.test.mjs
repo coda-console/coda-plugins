@@ -64,12 +64,18 @@ test("a row choosing a model service another plugin provides uses its address an
   assert.deepEqual(registered.map(([name, config]) => [name, config.baseUrl, config.apiKey, config.api]), [["cli", "https://proxy/v1", "sk-proxy", "openai-completions"]]);
 });
 
-test('vision applies to the whole source or exact bare model IDs only', async () => {
+test('vision defaults on and a nonempty list of bare model IDs overrides the source switch', async () => {
   const fetcher = answer({ data: [{ id: 'a' }, { id: 'a-large' }] });
   const inputs = async row => (await listModels({ url: 'https://example.org', ...row }, undefined, fetcher)).map(m => m.input);
   const text = ['text'], image = ['text', 'image'];
-  assert.deepEqual(await inputs({}), [text, text]);
+  assert.deepEqual(await inputs({}), [image, image]);
   assert.deepEqual(await inputs({ vision: true }), [image, image]);
+  assert.deepEqual(await inputs({ vision: false }), [text, text]);
   assert.deepEqual(await inputs({ visionModels: ['a-large', 'local/a'] }), [text, image]);
   assert.deepEqual(await inputs({ visionModels: 'other, a-large' }), [text, image]);
+  assert.deepEqual(await inputs({ vision: true, visionModels: 'a-large' }), [text, image]);
+  assert.deepEqual(await inputs({ vision: false, visionModels: 'a-large' }), [text, image]);
+  assert.deepEqual(await inputs({ vision: false, visionModels: ' , ' }), [text, text]);
+  assert.deepEqual(await inputs({ visionModels: [' ', ' a-large '] }), [text, image]);
+  assert.deepEqual(await inputs({ visionModels: [' ', ''] }), [image, image]);
 });
