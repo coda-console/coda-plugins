@@ -3,7 +3,7 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "把本机的 Pi coding agent 接进 Coda",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "categories": [
     "Agent"
   ],
@@ -115,14 +115,14 @@
                 "type": "boolean",
                 "title": "图片输入",
                 "order": 7,
-                "default": false,
-                "description": "开启后该来源的全部模型支持用户图片输入和工具图片结果。"
+                "default": true,
+                "description": "默认对该来源的全部模型启用用户图片输入和工具图片结果。纯文本来源可关闭此项。填写「图片模型」后以列表为准。"
               },
               "visionModels": {
                 "type": "string",
                 "title": "图片模型",
                 "order": 8,
-                "description": "按裸模型 ID 精确开启图片能力，多个 ID 用英文逗号分隔。"
+                "description": "用英文逗号分隔裸模型 ID。列表非空时，无论「图片输入」是否开启，都只为精确匹配的模型启用图片能力。运行时也接受字符串数组。"
               }
             }
           }

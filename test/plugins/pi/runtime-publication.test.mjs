@@ -44,7 +44,7 @@ test('Pi publishes the local native agent and refreshes readiness, models and vi
   writeFileSync(command, '#!/bin/sh\necho 1.5.2\n', { mode: 0o755 });
   const service = await loopback((_req, res) => json(res, { data: [{ id: 'org/chat' }] }));
   t.after(() => service.close());
-  const settings = { 'pi.commandPath': command, 'pi.providers': { cloud: { source: 'proxy', visionModels: ['org/chat'] } } };
+  const settings = { 'pi.commandPath': command, 'pi.providers': { cloud: { source: 'proxy' } } };
   const native = { id: 'native', local: true, plugin: 'coda', spec: { plugin: 'pi', agent: 'pi' } };
   let spec;
   const coda = {
@@ -82,6 +82,16 @@ test('Pi publishes the local native agent and refreshes readiness, models and vi
   assert.deepEqual(spec.capabilities, { isolation: 'app-sealed', mcpReload: 'cold-reload', systemPrompt: true,
     modalities: { imageInput: true, imageToolResult: true }, residualMetaTools: [] });
   assert.deepEqual(spec.readiness, { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } });
+  const cloud = settings['pi.providers'].cloud;
+  cloud.vision = false;
+  await change();
+  assert.deepEqual(spec.capabilities.modalities, { imageInput: false, imageToolResult: false });
+  cloud.visionModels = ['org/chat'];
+  await change();
+  assert.deepEqual(spec.capabilities.modalities, { imageInput: true, imageToolResult: true });
+  cloud.visionModels = 'cloud/org/chat';
+  await change();
+  assert.deepEqual(spec.capabilities.modalities, { imageInput: false, imageToolResult: false });
   settings['pi.providers'] = {};
   writeFileSync(command, '#!/bin/sh\necho 1.5.1\n');
   await change();

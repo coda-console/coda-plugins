@@ -16,8 +16,10 @@ function keyOf(file) {
 }
 
 function inputs({ vision, visionModels }, id) {
-  const ids = typeof visionModels === 'string' ? visionModels.split(',').map(value => value.trim()) : visionModels;
-  return vision === true || ids?.includes(id) ? ['text', 'image'] : ['text'];
+  const values = typeof visionModels === 'string' ? visionModels.split(',') : visionModels;
+  const ids = Array.isArray(values) ? values.map(v => String(v).trim()).filter(Boolean) : [];
+  const enabled = ids.length > 0 ? ids.includes(id) : vision !== false;
+  return enabled ? ['text', 'image'] : ['text'];
 }
 
 // The models a provider's address lists, as Pi takes them: the row's defaults, a context window the list gives instead
