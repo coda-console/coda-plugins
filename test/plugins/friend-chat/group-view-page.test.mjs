@@ -3113,6 +3113,99 @@ const TO_CAROL = [{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'l
 const invitee = page => page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
 const shown = page => page.all(n => n.tag === 'option' && 'selected' in n.attrs, invitee(page)).map(o => o.textContent);
 
+test('邀请签发后按对象防重，旧读取和刷新失败不解锁，新快照名单相同也可再邀', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const data = { ...titled(), friends: [CAROL_F, DAVE_F] };
+  const old = deferred(), first = deferred(), second = deferred();
+  const reads = [data, old.promise, first.promise, second.promise];
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => reads.shift() ?? data } });
+  const pick = name => {
+    const select = invitee(page);
+    assert.ok(!disabled(select));
+    select.focus();
+    select.value = page.all(n => n.tag === 'option' && n.textContent === name, select)[0].attrs.value;
+    select.fire('change');
+    assert.ok(document.activeElement === invitee(page));
+    assert.deepEqual(shown(page), [name]);
+  };
+  await openGroup(page, '小组');
+  await click(page, '刷新');
+  await click(page, '邀请入群');
+  assert.ok(page.text().includes('邀请已签发'));
+  assert.equal(sentOf(log, 'groupSnapshot').length, 3);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
+  old.resolve(data);
+  await flush();
+  assert.ok(disabled(page.button('邀请入群')));
+  await openGroup(page, '另一组');
+  assert.ok(!disabled(page.button('邀请入群')) && !page.text().includes('邀请已签发'));
+  await openGroup(page, '小组');
+  pick(DAVE_AT);
+  assert.ok(!disabled(page.button('邀请入群')));
+  await click(page, '邀请入群');
+  const both = [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']];
+  assert.deepEqual(sentOf(log, 'groupInvite'), both);
+  first.resolve(data);
+  await flush();
+  assert.ok(disabled(page.button('邀请入群')));
+  pick(CAROL_AT);
+  assert.ok(disabled(page.button('邀请入群')));
+  await click(page, '邀请入群');
+  second.reject(new Error('离线'));
+  await flush();
+  assert.ok(page.text().includes('读取失败：离线'));
+  assert.ok(disabled(page.button('邀请入群')));
+  pick(DAVE_AT);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), both);
+  await click(page, '刷新');
+  assert.ok(!disabled(page.button('邀请入群')));
+  pick(CAROL_AT);
+  assert.ok(!disabled(page.button('邀请入群')));
+  const joined = structuredClone(data);
+  joined.groups[0].members.push(CAROL_F);
+  reads.push(joined);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [...both, TO_CAROL]);
+  assert.deepEqual(shown(page), ['请重新选择要邀请的好友']);
+  assert.ok(disabled(page.button('邀请入群')));
+});
+
+test('邀请超时后迟到成功：同一快照重新采纳才放开，切身份不沿用提示或限制', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reply = deferred(), fresh = deferred(), next = deferred();
+  const data = snapshot();
+  let read = data;
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => read, groupInvite: () => reply.promise } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await timeout(t);
+  assert.ok(!disabled(page.button('结束等待')));
+  read = fresh.promise;
+  reply.resolve({});
+  await flush();
+  assert.ok(page.text().includes('邀请已签发') && !page.button('结束等待'));
+  assert.ok(disabled(page.button('邀请入群')) && !disabled(invitee(page)));
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
+  fresh.resolve(data);
+  await flush();
+  assert.ok(!disabled(page.button('邀请入群')));
+  read = next.promise;
+  await click(page, '邀请入群');
+  assert.ok(disabled(page.button('邀请入群')));
+  read = snapshot({ root: DAVE });
+  await click(page, '刷新');
+  await openGroup(page, '小组');
+  next.resolve(data);
+  await flush();
+  assert.ok(!page.text().includes('邀请已签发') && !disabled(page.button('邀请入群')));
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL, TO_CAROL]);
+  assert.deepEqual(writesOf(log).map(({ msg }) => msg.payload.expectedRoot), [ME, ME, DAVE]);
+});
+
 for (const state of ['同身份未决', '同机另一身份未决', '无未决']) {
   for (const submit of ['点击', '回车']) {
     test(`相同轮询快照：${state}，保留另一群邀请焦点，${submit}只邀请 Dave 一次`, async t => {

@@ -34,8 +34,10 @@ let seen = '', generation = 0, reading = 0, stamp = 0, fresh = 0, bound = null;
 // 按公钥拉黑与各群成员行的「拉黑」共用它。收到的群邀请两种答复也共用一行，待办消失时停止等待。只有这次请求自己的回复
 // （晚到的也算）能结案；这台最新一次、同一个人身份的读成功落下时只写出现状（observed），不当成这次成功，
 // 有了现状才给「结束等待」（零写入）。失败的读、按代次作废的旧读、别台的读、换了身份的读都不算。
-// 群邀请成功后也沿用行锁，直到回执后发起的快照被采纳。此时只等列表更新，答复结果已确定。
+// 群邀请答复成功后也沿用行锁，直到回执后发起的快照被采纳。此时只等列表更新，答复结果已确定。
 const pending = new Map();
+// 邀请签发成功只锁该群的该位好友，记下回执时的读取代次，仍可改选其他好友。
+const issued = new Map();
 // 换机器或身份时暂存的输入（`create|范围`、`block|范围`，{ value, rev }）与收起了的改名草稿（`rename|范围|群`）。
 // rev 是编辑代次：人每打一次字就换一个，写结案时只动还是提交时那一版的草稿。
 const drafts = new Map();
@@ -147,14 +149,16 @@ function finish(job, error) {
   job.seen = undefined;
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
+    if (job.op === 'invite') issued.set(`${job.slot}|${friendKey(job.target)}`, generation);
     if (job.op === 'respond') {
       job.confirmedAt = generation;
       pending.set(job.slot, job);
     }
     if (ownsNotice && job.op !== 'block') {
       ui.notice = { kind: 'ok', text: job.ok };
+      if (job.op === 'invite') ui.notice.inviteGroup = job.row;
       if (job.op === 'respond') ui.notice.invite = job.row;
-    } else if (job.op !== 'respond' && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block });
+    } else if (job.op !== 'respond' && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block, target: job.target });
     job.done('ok');
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
@@ -198,6 +202,13 @@ function observe(machine, data) {
   const listed = data && new Set(data.pendingInvites.map(one => one.group));
   if (data) {
     reconcileBlocks(machine, data);
+    const invites = slotOf(`${machine}|${data.root}`, 'invite');
+    for (const [key, confirmedAt] of issued) {
+      if (key.startsWith(invites) && fresh > confirmedAt) {
+        issued.delete(key);
+        changed = true;
+      }
+    }
     // 行内提示随待办一起移除。顶部保留最近的结果，直到同群邀请再次出现。
     const head = slotOf(`${machine}|${data.root}`, 'respond');
     for (const slot of ui.notes.keys()) if (slot.startsWith(head) && !listed.has(slot.slice(head.length))) ui.notes.delete(slot);
@@ -504,7 +515,7 @@ function noteOf(op, row, chosen) {
 // ---- 各节 ----
 function status(data) {
   const invite = ui.notice?.invite;
-  let text = ui.notice?.text;
+  let text = ui.notice?.inviteGroup && ui.notice.inviteGroup !== ui.open ? null : ui.notice?.text;
   if (invite && !text) text = data.groups.some(one => one.group === invite && one.active) ? '当前已加入群聊' : '该群当前暂无待处理邀请';
   return h('section', { class: 'stack' },
     h('div', { class: 'line' },
@@ -593,6 +604,7 @@ const invitable = (data, info) => { const taken = new Set(info.members.map(membe
 const chosenOf = (at, options) => (ui.choice.has(at) ? options.find(one => friendKey(one) === friendKey(ui.choice.get(at))) : options[0]);
 function inviting(data, info) {
   const who = scope(), at = `${who}|${info.group}`, slot = slotOf(who, 'invite', info.group), off = locked('invite', info.group);
+  const alreadyIssued = one => issued.has(`${slot}|${friendKey(one)}`);
   // 在途或未决时只显示提交时的对象，不随名单重排、对方入群而换人。
   const sent = pending.get(slot)?.target ?? (ui.writing === slot ? ui.choice.get(at) : null);
   const options = sent ? [sent] : invitable(data, info);
@@ -628,11 +640,11 @@ function inviting(data, info) {
     // 点按钮时按这一刻的快照与选择找人，不用画页面时的。
     button('邀请入群', () => {
       const now = live(), one = now && chosenOf(at, now);
-      if (!one) return;
+      if (!one || alreadyIssued(one)) return;
       ui.choice.set(at, one);
       write('invite', info.group, 'groupInvite', { group: info.group, author: one.author, machine: one.machine, channel: one.channel, scope: one.scope },
         { ok: `${inviteTarget(one)}。邀请已签发，正在投递给对方；对方暂时不可达时会自动补投`, target: one });
-    }, { disabled: off || !data.certActive || !chosen }));
+    }, { disabled: off || !data.certActive || !chosen || alreadyIssued(chosen) }));
   return [controls, note];
 }
 
