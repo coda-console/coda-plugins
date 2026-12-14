@@ -166,6 +166,11 @@ export function certStateOf(accord) {
 const RANK = { conflict: 0, pending: 1, bound: 2 };
 export const statusOf = friend => friend.conflict ? 'conflict' : friend.bound ? 'bound' : 'pending';
 
+// Accord 的 machine 取自 boundMachine，解绑、拉黑或冲突时为空。个人证书失效时
+// 仍保留原绑定的两把钥匙。不能把只有机器公钥的待互认记录当成这种绑定。
+export const hasMachineBinding = (friend, isAuthor) => !friend.conflict && isAuthor(friend.machine)
+  && (friend.bound === true || (friend.bound === false && friend.certified === true && isAuthor(friend.author)));
+
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const channelOf = friend => ({ node: friend.node, mode: typeof friend.mode === 'string' && friend.mode ? friend.mode : null, peerNode: friend.peerNode ?? null, scope: friend.scope,
   author: friend.author ?? null, machine: typeof friend.machine === 'string' && friend.machine ? friend.machine : null,
