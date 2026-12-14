@@ -846,7 +846,7 @@ switch (action) {
     const attempt = (state.attempt ?? 0) + 1;
     const ready = { v: 1, delivery: env.DELIVERY, source: 'develop', runId: env.GITHUB_RUN_ID, attempt, projectId: project,
       repo: `${url.host}/${url.repo}`, pr: { number: Number(url.number), url: url.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
-      lane: state.branch, method: 'merge',
+      method: 'merge',
       checks: { checkRuns: state.checks.runs, premergeRuns: JSON.parse(env.PREMERGE_RUNS), githubHead: now.headRefOid } };
     // 这一版带问题放行：附上放行记录（可选字段，v1 其余字段不变），交付在批准卡上写明、纳入签署内容。
     const override = reviewOverride();

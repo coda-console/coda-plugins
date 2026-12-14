@@ -644,7 +644,7 @@ test('交付的门禁前记下目标分支与提交，门禁后版本没变才�
   const ready = f.run('ready', READY(env, { METHOD: 'rebase', CHECK_RUNS: JSON.stringify(checkRuns), PREMERGE_RUNS: JSON.stringify(premergeRuns) }));
   assert.equal(ready.route, 'ready');
   const expected = { v: 1, delivery: DELIVERY, source: 'simple', runId: 'run-1', attempt: 1, projectId: 'p1', repo: 'github.com/acme/app', pr: { number: 7, url: PR },
-    base: 'main', checkedBase: base, head, lane: 'simple/run-1', method: 'rebase', checks: { checkRuns, premergeRuns, githubHead: head } };
+    base: 'main', checkedBase: base, head, method: 'rebase', checks: { checkRuns, premergeRuns, githubHead: head } };
   assert.deepEqual(JSON.parse(ready.memberReady), expected);
   assert.deepEqual(f.state().ready, expected);
   assert.ok(f.asked().some(args => args[1] === 'pull-request-runs' && args[2] === JSON.stringify({ project: 'p1', url: PR })), '问的是这个项目里跟着这个 PR 的运行');
@@ -854,7 +854,7 @@ test('交付里评审与带问题放行属于推送时的版本：H1 过审后�
   assert.deepEqual(released.reviewOverride, { by: 'agent', reworks: 0, reason: '上游已挡住',
     openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] });
   assert.deepEqual([released.v, released.head, released.source, released.attempt], [1, h2, 'simple', 2]);
-  assert.deepEqual(Object.keys(released), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'lane', 'method', 'checks', 'reviewOverride']);
+  assert.deepEqual(Object.keys(released), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'reviewOverride']);
   const h3 = f.commit('three', '修好 GitHub 检查');
   f.run('push', env);
   assert.deepEqual([f.state().reviewed, f.state().reviewOverride, f.state().reworks], [false, undefined, 0]);

@@ -1,5 +1,7 @@
 # 宿主资源
 
+6.1.0：会话开场不再要求使用 `run-held`。编译直接执行，只有确需互斥的项目或脚本才显式使用 `run-held`。
+
 6.0.2：判断运行是否已结束，改读 `coda/workflow-run@1` 记录，不再用模块的旧接口 `coda.api`（Coda 将删掉它）；清单加 `uses`。清理行为不变。`engines.coda` 仍是 6。
 
 6.0.1：删掉 6.0.0 为逐个升级暂留的扩展点 `kinds` 声明，转交只走 `host/kind@1`。
@@ -20,19 +22,18 @@
 
 2.4.0：删掉外派执行（Coda 已不再把步骤交给别台执行）：`execute` 的处理函数、源码获取与工作副本、独立 worker 与 hook，以及设置 `host.enabled`、`host.labels`；`run-held` 只在本机排队，不再收 `local`，也不再去空间里别的 Mac 跑。只给预览渠道。
 
-**验证**：纯规则、模拟器登记与清点、run-held 脚本、超时、取消与流程形状在 `test/plugins/host/`。真实 Coda 存储／资源账本装配留 Coda 仓库验证。包含 host-sim 的完整插件测试经会话的 `workflow_run` → `run-held` 运行，不启动真实模拟器。
+**验证**：纯规则、模拟器登记与清点、run-held 脚本、超时、取消与流程形状在 `test/plugins/host/`。真实 Coda 存储／资源账本装配留 Coda 仓库验证。插件测试不启动真实模拟器。
 
 ## 现有持锁执行与模拟器工具
 
-这个后端实例的 Apple 模拟器、Xcode 构建和项目要求排队的命令共用一组名额，会话里的这类命令经这个插件排队与执行。名额是流程引擎的[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组) `host`，
+需要互斥的命令可以共用这个后端实例的一组名额。名额是流程引擎的[并发组](https://github.com/coda-console/coda/blob/main/docs/workflows.md#并发组) `host`，
 每个[后端实例](https://github.com/coda-console/coda/blob/main/docs/deployment.md#后端实例)各有一组，同一台 Mac 上的两个实例互不相干；插件用一条记录给出名额，也就是组 `host` 的容量，Coda 内核不认识它。
 
 从 Coda 的商店安装（npm 包 `@coda-console/host`，分类「机器与资源」），不随 Coda 默认装上；没装时流程步骤写 `coda:group="host"` 照样排队，容量按 1，
 会话里也没有 `host-sim`。用法给 Agent 的部分在 Skill `host-slots`（`skills/host-slots/SKILL.md`）。
 
-**范围**：插件的说明让会话的 Agent 把三类命令交给持锁执行：Xcode 构建、用 Apple 模拟器的命令、会调用 `host-sim` 的项目脚本。
-别的命令（其他项目的构建、测试、静态检查）直接执行，不因为是构建就排队；项目要别的命令也排队，就在项目说明（如 `AGENTS.md`）里写明，
-或让脚本经 `host-sim` 自己排队（见下文）。流程步骤占不占名额由流程自己用 `coda:group="host"` 声明。
+**范围**：Xcode 构建和模拟器命令默认直接执行。需要互斥时，在项目说明（如 `AGENTS.md`）里写明哪些命令要用 `run-held`，或在脚本里用 `host-sim` 检查名额。
+流程步骤按需声明 `coda:group="host"`。
 
 **入口**：会话的 Agent 用 `workflow_run` 调用能力 `run-held`（持锁执行），`inputs` 给 `command`（要执行的命令，由 `$SHELL -c` 执行）、
 `cwd`（在哪个目录执行，绝对路径），用模拟器时 `what` 为 `模拟器`（默认 `构建`）。命令一律在这台排队、在这台跑。
@@ -42,8 +43,7 @@
 
 `host-sim` 是这个插件放在会话 `PATH` 上的[命令](https://github.com/coda-console/coda/blob/main/docs/plugins.md#命令)（`scripts/host-sim.mjs`），只在已占着的名额里用：持锁执行的命令里（`HOST_SIM_LEASE`），
 或占着组 `host` 的流程步骤里（`CODA_GROUPS`）。在会话里不在名额中调用 `host-sim run --kind build|simulator -- <命令>` 时拒绝（退出码 2），
-提示改由 Agent 用 `workflow_run` 调用 `run-held` 执行这条命令；所以经 `host-sim` 自己排队的项目脚本（`scripts/check.sh` 的编译范围、iOS 构建与测试入口）
-在会话里整条交给 `run-held` 执行，脚本本身不必改写。别的 `--kind`（测试机的设备名）交给 `host/kind@1` 记录给出的命令（见下文，[测试机](../testbed/README.md)的 `testbed-sim`）。
+提示改由 Agent 用 `workflow_run` 调用 `run-held` 执行这条命令。需要这类名额的项目脚本在会话里整条交给 `run-held` 执行。别的 `--kind`（测试机的设备名）交给 `host/kind@1` 记录给出的命令（见下文，[测试机](../testbed/README.md)的 `testbed-sim`）。
 
 **总时限**：`what=模拟器` 默认 60 分钟，其他 `run-held` 默认 30 分钟；从命令启动开始计时，不含排队。
 长批次在 `inputs` 显式给 `timeoutMinutes`，如 `{ "command": "bash scripts/ios-ui-test.sh", "cwd": "/path/to/project", "what": "模拟器", "timeoutMinutes": 120 }`。

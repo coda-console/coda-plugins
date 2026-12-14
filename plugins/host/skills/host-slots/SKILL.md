@@ -1,15 +1,17 @@
 ---
 name: host-slots
-description: 宿主资源插件的名额怎么用：会话里用 run-held 执行 Xcode 构建、用模拟器的命令和调用 host-sim 的项目脚本；流程步骤写 coda:group="host"；项目脚本怎样经 host-sim 自己排队。写占名额的流程步骤、项目脚本，或 host-sim 报错时读。
+description: 项目或脚本确需互斥时，如何使用 run-held、流程步骤的 coda:group="host" 和 host-sim。写占名额的流程步骤、项目脚本，或 host-sim 报错时读。
 ---
 
 # 宿主资源的名额
 
-这台机器的 Coda 后端实例有一组名额（并发组 `host`，容量是插件设置「名额数」，写在插件给出的组记录里，整台后端只有这一个值），Xcode 构建、Apple 模拟器和项目要求排队的命令共用。
+这台机器的 Coda 后端实例有一组名额（并发组 `host`，容量是插件设置「名额数」，写在插件给出的组记录里，整台后端只有这一个值），供需要互斥的命令共用。
 
 ## 会话里
 
-- Xcode 构建、用 Apple 模拟器的命令、会调用 `host-sim` 的项目脚本，不直接跑：用 `workflow_run` 调用能力 `run-held`，
+编译（包括 Xcode 构建）和模拟器命令默认直接执行。只有项目明确要求互斥，或脚本用 `host-sim` 要求构建或模拟器名额时，才显式使用 `run-held`。
+
+- 用 `workflow_run` 调用能力 `run-held`，
   `inputs` 给 `command`（整条命令，由 `$SHELL -c` 执行）与 `cwd`（绝对路径，一般是你的工作目录），用模拟器另给 `what` 为 `模拟器`。命令只在这台排队、在这台跑。
 - 总时限从命令启动开始计时，不含排队：`what=模拟器` 默认 60 分钟，其余默认 30 分钟。
   长批次在 `inputs` 显式给 `timeoutMinutes: 120` 等正数调高（最多 1440 分钟；0 按种类默认）。
@@ -19,11 +21,10 @@ description: 宿主资源插件的名额怎么用：会话里用 run-held 执行
 - 排队与执行由 Coda 管：结束得快就随这次调用返回结果，否则结果之后送回会话；调用先返回了，命令照常执行，要停用 `workflow_cancel`。
   命令失败这次调用也失败，结果带着输出的末尾，`exit_code` 是命令的退出码。
 - 原生子 Agent 不能调用 `run-held`：把这一步交回主 Agent，或由主 Agent 用 `spawn` 派一个 Coda 子会话。
-- 别的命令（其他项目的构建、测试、静态检查）直接执行，除非项目说明（如 `AGENTS.md`）要求排队。
 
 ## 流程步骤里
 
-- 要占名额的步骤（Xcode 构建、模拟器、调用 `host-sim` 的脚本，以及项目要和它们一起排队的重活）写 `coda:group="host"`，只在需要的那一步写：
+- 只在需要互斥的步骤上写 `coda:group="host"`：
 
   ```xml
   <scriptTask id="build" name="构建" scriptFormat="bash" coda:group="host" coda:timeout="60">

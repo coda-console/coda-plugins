@@ -1567,7 +1567,7 @@ test('交付：版本没变、没有别的运行跟着这个 PR，交出完整�
   const first = ready(f).outputs, head = f.state().head;
   assert.equal(first.route, 'ready');
   const expected = { v: 1, delivery: 'deliver-1', source: 'develop', runId: 'run-1', attempt: 1, projectId: 'p1', repo: 'github.com/example/fixture', pr: { number: 1, url: PR },
-    base: 'main', checkedBase: f.remote('main'), head, lane: 'req/run-1', method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head } };
+    base: 'main', checkedBase: f.remote('main'), head, method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head } };
   assert.deepEqual(JSON.parse(first.memberReady), expected);
   assert.deepEqual(Object.keys(JSON.parse(first.memberReady)), Object.keys(expected), '字段顺序同 simple');
   assert.equal(head, f.remote('req/run-1'));
@@ -1877,7 +1877,7 @@ test('交付：带问题放行的版本 memberReady（仍是 v1、原字段不�
   overriddenPiece(f, 'piece-1', commit);
   f.progress('submit', '汇报'); f.run('sync-base', { FIXER: 'false' }); f.run('pr'); f.run('checks-passed', { RUNS: JSON.stringify(CHECKS) });
   const member = JSON.parse(ready(f).outputs.memberReady);
-  assert.deepEqual(Object.keys(member), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'lane', 'method', 'checks', 'reviewOverride']);
+  assert.deepEqual(Object.keys(member), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'reviewOverride']);
   assert.equal(member.v, 1);
   assert.deepEqual(member.reviewOverride, { by: 'agent', reason: '块「块 piece-1」（运行 piece-1，已退回 4 轮）：\n只影响少见路径', openFindings: OPEN }, '收口为 { by, reason, openFindings }');
   // 从头重跑建需求分支：块的合入结果留着。

@@ -402,7 +402,7 @@ switch (action) {
     const attempt = (state.attempt ?? 0) + 1;
     const ready = { v: 1, delivery, source: 'simple', runId: env.GITHUB_RUN_ID, attempt, projectId: self('run', { run: env.GITHUB_RUN_ID }).project,
       repo: `${parsed.host}/${parsed.repo}`, pr: { number: Number(parsed.number), url: parsed.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
-      lane: state.lane, method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
+      method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
       checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
     // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
     const override = overrideOf(state);

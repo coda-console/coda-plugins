@@ -4,7 +4,7 @@
   "displayName": "宿主资源",
   "description": "Xcode、模拟器的排队名额",
   "icon": { "symbol": "hammer.fill", "color": "gray" },
-  "version": "6.0.2",
+  "version": "6.1.0",
   "engines": {
     "coda": 6
   },
@@ -56,7 +56,6 @@
         "operations": {}
       }
     ],
-    "instructions": "Xcode 构建、模拟器及 host-sim 脚本用 workflow_run 调 run-held：inputs 给 command、cwd，模拟器加 what=模拟器；只在本机排队。模拟器60、其他30分钟，timeoutMinutes 调高；idleMinutes 10分钟无输出即失败，0关闭。原生子 Agent 交主会话；其他命令直接执行。",
     "configuration": {
       "title": "宿主资源",
       "properties": {
