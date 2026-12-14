@@ -1978,6 +1978,9 @@ const lendingSpecs = host => host.usageRecords().filter(spec => spec.kind === le
 test('借用同步：读得到执行记录就随用量发布 coda/token-lending 月块（按型号的数加直接对端，没有授权、执行号），本机目录里是同一份；只出现在借用里的型号也有价格', async t => {
   freeze(t);
   const rig = borrowing(t), { host } = rig;
+  // 随机来源 UUID 也可能含有 e-1，执行号用不会和它相撞的标记，仍检查整个发布内容。
+  const executionId = 'private-execution-1';
+  host.executions[0].executionId = executionId;
   activate(host.coda);
   await host.boot();
   const [spec] = lendingSpecs(host), sourceId = spec.sourceId, month = monthOf(now);
@@ -1987,7 +1990,7 @@ test('借用同步：读得到执行记录就随用量发布 coda/token-lending 
     peers: [PAL_AUTHOR], peerRows: [[0, 0, 10, 0, 0, 0, 1]] });
   const sent = host.published.filter(item => item.kind === lendingKind);
   assert.deepEqual(sent, [{ kind: lendingKind, id: spec.id, body: spec.body }]);
-  assert.ok(!JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes('e-1') && !JSON.stringify(host.published).includes('"a"'), '没有出借方运行时、执行号与授权号');
+  assert.ok(!JSON.stringify(host.published).includes(RUNTIME_ID) && !JSON.stringify(host.published).includes(executionId) && !JSON.stringify(host.published).includes('"a"'), '没有出借方运行时、执行号与授权号');
   assert.deepEqual(JSON.stringify(host.published).split(PAL_AUTHOR).length - 1, 1, '好友的公钥只在借用块的 peers 里出现一次');
   assert.equal(host.state().syncState, 'synced');
   assert.ok(Object.keys(indexOf(host.coda.plugin.state)).some(key => key.endsWith(`:${lendingKind}:${spec.id}`)));
