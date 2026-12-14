@@ -122,13 +122,13 @@ test('isolated queries wait for their result, idle and settlements, then resume 
 
 // A borrowed session's title goes back inside the execution of the turn it follows: told before that turn is answered, and the
 // session not let go to sleep while it is worked out; a generator that stalls holds the answer only as long as it is let.
-async function titledSession(t, { generate, titleWaitMs }) {
+async function titledSession(t, { generate, titleWaitMs, rename = async (title, store) => store(title) }) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-title-'));
   const fixture = fixtureSdk(), launches = [];
   let stored = null;
   const sdk = { ...fixture,
     async getSessionInfo(id, options) { const info = fixture.getSessionInfo(id, options); return info && { ...info, customTitle: stored }; },
-    async renameSession(_id, title) { stored = title; },
+    renameSession: (_id, title) => rename(title, value => { stored = value; }),
     query(input) {
       const index = launches.length, query = Object.assign(fixture.query(input), { generateSessionTitle: (context, options) => generate(context, options, index) });
       launches.push(query);
@@ -204,6 +204,28 @@ test('an input queued behind a turn whose title stalls runs after that title is 
   assert.deepEqual(titles, [{ sessionUpdate: 'session_info_update', title: '第二轮标题' }]);
   assert.ok(c.said.indexOf(titles[0]) < c.said.lastIndexOf('answered'));
   assert.equal(c.stored(), '第二轮标题');
+});
+
+test('a rename given up as its turn ran out lands before the next title is read, and is not overwritten by it', { timeout: 5000 }, async t => {
+  let renames = 0, generated = 0, land;
+  const c = await titledSession(t, { titleWaitMs: 50,
+    generate: () => ++generated === 1 ? '旧标题' : '新标题',
+    rename: (title, store) => {
+      if (++renames === 1) return new Promise(resolve => { land = () => { land = null; store(title); resolve(); }; });
+      // Were the next title written while the first rename is still on its way, that one would land after it.
+      store(title); land?.();
+    } });
+  assert.equal((await c.turn('Please fix the empty thinking messages')).stopReason, 'end_turn');
+  await until(t, () => c.session.phase === 'sleeping');
+  assert.equal((await c.turn('And keep the spacing between them')).stopReason, 'end_turn');
+  land?.();
+  await until(t, () => c.session.phase === 'sleeping');
+  assert.equal((await c.turn('one more')).stopReason, 'end_turn');
+  const titles = c.said.filter(update => update?.sessionUpdate === 'session_info_update').map(update => update.title);
+  assert.deepEqual(titles, ['旧标题']);
+  assert.equal(c.stored(), '旧标题');
+  assert.equal(generated, 1);
+  assert.equal(renames, 1);
 });
 
 test('an isolated session whose SDK ends while its title is worked out answers the turn at once', { timeout: 5000 }, async t => {

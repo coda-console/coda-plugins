@@ -25,6 +25,8 @@ export async function settleTitle(work, { signal, timeout = TITLE_WAIT_MS } = {}
 
 export class SessionTitle {
   context = ''; settled = false; pending = null; last = null; epoch = 0;
+  // The last rename begun, settled or not: one an attempt given up began still lands, and what is stored is read after it.
+  writing = null;
   constructor({ sdk, query, cwd, sessionId, publish, alive, onError = () => {} }) {
     Object.assign(this, { sdk, query, cwd, sessionId, publish, alive, onError });
   }
@@ -38,10 +40,12 @@ export class SessionTitle {
     return this.pending;
   }
   // The attempts going are given up (one that stalls past what a borrowed turn waits for it): a refresh after this does not wait
-  // on them, and what they come to later is neither stored nor told. Their context stays, for the next attempt.
+  // on them, and what they come to later is neither stored nor told, but a rename already begun is waited for before the title
+  // is read again (`writing`). Their context stays, for the next attempt.
   abandon() { this.epoch++; this.pending = null; }
   async update(generate, epoch = this.epoch) {
     const alive = () => epoch === this.epoch && this.alive();
+    await this.writing;
     if (!alive()) return;
     const info = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
     let title = info?.customTitle;
@@ -53,8 +57,11 @@ export class SessionTitle {
       const current = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
       if (!alive()) return;
       if (current?.customTitle) title = current.customTitle;
-      else if (typeof title === 'string' && title.trim())
-        await this.sdk.renameSession(this.sessionId, title, { dir: this.cwd });
+      else if (typeof title === 'string' && title.trim()) {
+        const write = this.sdk.renameSession(this.sessionId, title, { dir: this.cwd });
+        this.writing = Promise.resolve(write).catch(() => {});
+        await write;
+      }
     }
     if (!alive() || typeof title !== 'string' || !title.trim()) return;
     title = title.replace(/\s+/g, ' ').trim();
