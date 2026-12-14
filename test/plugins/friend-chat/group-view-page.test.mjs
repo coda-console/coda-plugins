@@ -3113,6 +3113,65 @@ const TO_CAROL = [{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'l
 const invitee = page => page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
 const shown = page => page.all(n => n.tag === 'option' && 'selected' in n.attrs, invitee(page)).map(o => o.textContent);
 
+const CAROL_C2 = { ...CAROL_F, channel: 'link:carol-c2', scope: 's2' };
+function pickInvitee(page, index) {
+  const select = invitee(page);
+  assert.ok(!disabled(select));
+  select.value = page.all(n => n.tag === 'option', select)[index].attrs.value;
+  select.fire('change');
+  assert.ok('selected' in page.all(n => n.tag === 'option', invitee(page))[index].attrs);
+}
+
+test('邀请签发后同人同机跨通道防重，旧读取和刷新失败不解锁，新快照后可走第二条通道', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const data = snapshot({ friends: [CAROL_F, CAROL_C2, DAVE_F] });
+  const old = deferred(), refresh = deferred();
+  const reads = [data, old.promise, refresh.promise];
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => reads.shift() ?? data } });
+  await openGroup(page, '小组');
+  await click(page, '刷新');
+  const stale = page.button('邀请入群');
+  await click(page, '邀请入群');
+  assert.ok(page.text().includes('邀请已签发'));
+  pickInvitee(page, 1);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
+  old.resolve(data);
+  await flush();
+  assert.ok(disabled(page.button('邀请入群')));
+  pickInvitee(page, 2);
+  pickInvitee(page, 1);
+  stale.click();
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
+  refresh.reject(new Error('离线'));
+  await flush();
+  assert.ok(page.text().includes('读取失败：离线'));
+  assert.ok(disabled(page.button('邀请入群')));
+  await click(page, '刷新');
+  assert.ok(!disabled(page.button('邀请入群')));
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ ...TO_CAROL[0], channel: 'link:carol-c2', scope: 's2' }, 'a']]);
+});
+
+test('首邀走第二条通道，刷新前同人不同机、同机不同人即使同名也可邀请', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const friends = [CAROL_F, CAROL_C2, { ...CAROL_F, machine: key('f5'), channel: 'link:other-device' },
+    { ...CAROL_F, author: DAVE, channel: 'link:dave' }];
+  const reads = [snapshot({ friends })];
+  const { page, log } = await open(t, { answer: { groupSnapshot: () => reads.shift() ?? new Promise(() => {}) } });
+  await openGroup(page, '小组');
+  for (const index of [1, 2, 3]) {
+    pickInvitee(page, index);
+    assert.equal(sentOf(log, 'groupInvite').length, index - 1);
+    assert.ok(!disabled(page.button('邀请入群')));
+    await click(page, '邀请入群');
+  }
+  assert.deepEqual(sentOf(log, 'groupInvite'), friends.slice(1).map(({ author, machine, channel, scope }) =>
+    [{ group: GROUP, author, machine, channel, scope }, 'a']));
+});
+
 test('邀请签发后按对象防重，旧读取和刷新失败不解锁，新快照名单相同也可再邀', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const data = { ...titled(), friends: [CAROL_F, DAVE_F] };

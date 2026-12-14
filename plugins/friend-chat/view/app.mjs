@@ -149,7 +149,7 @@ function finish(job, error) {
   job.seen = undefined;
   const ownsNotice = job.who === scope() && ui.notice?.slot === job.slot;
   if (!error) {
-    if (job.op === 'invite') issued.set(`${job.slot}|${friendKey(job.target)}`, generation);
+    if (job.op === 'invite') issued.set(issuedKey(job.slot, job.target), generation);
     if (job.op === 'respond') {
       job.confirmedAt = generation;
       pending.set(job.slot, job);
@@ -599,12 +599,14 @@ function requests(data) {
 }
 
 const friendKey = one => `${one.author}|${one.machine}|${one.channel}`;
+// 通道用于选择和投递，签发的 admit 只认受邀人和机器公钥。
+const issuedKey = (slot, one) => `${slot}|${one.author}|${one.machine}`;
 const invitable = (data, info) => { const taken = new Set(info.members.map(member => member.author)); return data.friends.filter(one => !taken.has(one.author)); };
 // 没选过时默认首项；选过（含点邀请时用的默认项）的人眼下不可选就是没选，要人重新选，不落回首项。
 const chosenOf = (at, options) => (ui.choice.has(at) ? options.find(one => friendKey(one) === friendKey(ui.choice.get(at))) : options[0]);
 function inviting(data, info) {
   const who = scope(), at = `${who}|${info.group}`, slot = slotOf(who, 'invite', info.group), off = locked('invite', info.group);
-  const alreadyIssued = one => issued.has(`${slot}|${friendKey(one)}`);
+  const alreadyIssued = one => issued.has(issuedKey(slot, one));
   // 在途或未决时只显示提交时的对象，不随名单重排、对方入群而换人。
   const sent = pending.get(slot)?.target ?? (ui.writing === slot ? ui.choice.get(at) : null);
   const options = sent ? [sent] : invitable(data, info);
