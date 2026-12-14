@@ -82,11 +82,14 @@ export async function checkFakeLive({ live = true, fail, version, transformEntry
     const records = readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse);
     if (live) {
       for (const rule of ['agent.initialize', 'live.instructions', 'live.prompt', 'live.cancel']) assert.ok(passed(report, rule), `${rule} 未通过`);
-      assertResumeEvidence(report, records);
+      // The checker opens a separate session to verify declared modes before the live turns.
+      const liveStart = records.findIndex(r => r.kind === 'start' && r.args.includes('--append-system-prompt'));
+      assert.notEqual(liveStart, -1, '必须传递系统提示词');
+      const liveRecords = records.slice(liveStart);
+      assertResumeEvidence(report, liveRecords);
       for (const type of ['get_state', 'get_available_models', 'get_commands', 'prompt']) assert.ok(records.some(r => r.command?.type === type), `${type} 未执行`);
-      assertCancelEvidence(records);
+      assertCancelEvidence(liveRecords);
       assert.ok(records.some(r => r.kind === 'start' && r.args.includes('--print')), '必须运行标题子进程');
-      assert.ok(records.some(r => r.kind === 'start' && r.args.includes('--append-system-prompt')), '必须传递系统提示词');
       assert.ok(records.some(r => r.kind === 'close' || r.kind === 'term'), '必须关闭 Pi');
     }
     return report;

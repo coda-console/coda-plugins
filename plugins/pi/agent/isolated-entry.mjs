@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildConfigOptions, modelValue, parseModelValue } from './config-options.mjs';
+import { PI_MODE, buildConfigOptions, modelValue, parseModelValue } from './config-options.mjs';
 import { discoverTools } from './isolated-tools.mjs';
 import { readLines } from './lines.mjs';
 import { assertPiVersion, envForPiCommand, findPi, piVersion } from './pi-command.mjs';
@@ -54,11 +54,15 @@ function event(s, record) {
 }
 
 async function configure(s, id, value) {
+  if (id === 'mode') {
+    if (value !== PI_MODE) throw Object.assign(new Error(`不支持的工作模式：${value}`), { code: -32602 });
+    return { configOptions: s.configOptions };
+  }
   if (id === 'model' && s.models.some(model => modelValue(model) === value)) {
     await s.pi.send('set_model', parseModelValue(value));
   } else if (id === 'thinking' && s.thinkingLevels.includes(value)) {
     await s.pi.send('set_thinking_level', { level: value });
-  } else if (id !== 'mode' || value !== 'pi') throw new Error('无效的会话选项');
+  } else throw new Error('无效的会话选项');
   const state = await s.pi.send('get_state');
   s.currentModelValue = modelValue(state.model);
   s.currentThinkingLevel = state.thinkingLevel;
@@ -166,7 +170,8 @@ async function receive(line) {
   busy = true;
   try { emit({ id, result: await dispatch(method, params) }); }
   catch (error) {
-    emit({ id, error: { code: error.code === -32601 ? -32601 : -32603, message: error.message, data: error.data } });
+    const code = error.code === -32601 || error.code === -32602 ? error.code : -32603;
+    emit({ id, error: { code, message: error.message, data: error.data } });
   } finally { busy = false; }
 }
 

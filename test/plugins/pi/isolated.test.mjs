@@ -9,7 +9,7 @@ import { hasImage, modelFixture, outputFor } from '../../../scripts/lib/plugin-r
 
 const plugin = resolve(import.meta.dirname, '../../../plugins/pi');
 const pi = join(plugin, 'node_modules/.bin/pi');
-const { isolated } = JSON.parse(readFileSync(join(plugin, 'package.json'))).contributes.agents[0];
+const { isolated, modes } = JSON.parse(readFileSync(join(plugin, 'package.json'))).contributes.agents[0];
 
 test('isolated Pi sends literal turns, exact instructions and only current MCP tools across cold load',
   { skip: !existsSync(pi) && 'install Pi devDependency' }, async t => {
@@ -43,6 +43,11 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
       });
       sessionId ??= info.sessionId;
       assert.equal(info.sessionId, sessionId);
+      const mode = { sessionId, configId: 'mode' };
+      assert.equal(modes.full, 'pi');
+      assert.deepEqual(await ask('session/set_config_option', { ...mode, value: modes.full }), { configOptions: info.configOptions });
+      const { error } = await proc.request('session/set_config_option', { ...mode, value: 'manual' });
+      assert.equal(error.code, -32602);
       assert.equal(info.configOptions.find(o => o.id === 'model').currentValue, 'local/coda-sealed-messages');
       const turn = async tool => {
         const phase = model.begin(tool);
