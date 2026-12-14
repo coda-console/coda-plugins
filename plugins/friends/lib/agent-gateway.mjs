@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { RUNTIME, isClaudeAgent, isAntigravityAgent, isCodexAgent } from './agent-lending.mjs';
-import { statusOf } from './friends.mjs';
+import { hasMachineBinding } from './friends.mjs';
 import { KIND_AGENTS, KIND_AGENT_TARGETS, isAuthor, machineOf, signerOf, targetId, verifyAgents, verifyAgentTargets } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
 import { lineageOf } from './transit-runtime.mjs';
@@ -13,6 +13,12 @@ export { targetId } from './rpc-format.mjs';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const GATEWAY_KEY = 'local', MAX_TARGETS = 500;
 export const RUNTIME_GATEWAY = 'coda/agent-runtime-gateway@1';
+
+// 出借端的目录由接入机器签发。按人借入时，必须由借用端证明自己的个人身份。
+const activeRootOf = accord => {
+  const signer = signerOf(accord);
+  return signer.person && signer.canSign ? signer.author : null;
+};
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 // 协议 location 的上限：200 个字符，按码点计（Ajv 的 maxLength 也是这样算）。
@@ -75,7 +81,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     let accord = null;
     try { accord = await coda.get(ACCORD); } catch (e) { if (e?.code !== 'not_found') throw e; /* 没有 Accord：没有身份，也没有好友 */ }
     const me = machineOf(accord);
-    const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine));
+    const friends = (Array.isArray(accord?.status?.friends) ? accord.status.friends : []).filter(friend => hasMachineBinding(friend, isAuthor));
     const versionedIds = new Set();
     // borrowed：每个目标的出借方运行时与授权号（借用执行记录的 providerId、authorizationId）归哪位好友（有根身份用根身份，没有用机器钥匙），给借用对照用。
     const runtimeTargets = [], runtimeRoutes = new Map(), borrowed = [], targets = [];
@@ -84,7 +90,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
       const titles = identityTitles(friends.map(nick));
       const [legacy, versioned] = await Promise.all([KIND_AGENTS, KIND_AGENT_TARGETS]
         .map(kind => pages({ kind, includeAudience: true }, Infinity)));
-      const signer = signerOf(accord), root = signer.person && signer.canSign ? signer.author : null;
+      const root = activeRootOf(accord);
       const records = [...versioned.records, ...legacy.records];
       for (const record of records.filter(one => one?.local !== true).sort((a, b) => (a.author < b.author ? -1 : a.author > b.author ? 1 : 0))) {
         const friend = friends.find(one => one.machine === record.author);
@@ -140,7 +146,7 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
           const gateway = v2 && spec.delegatedRuntime === true ? checked.body.gateway : undefined;
           runtimeRoutes.set(runtimeTarget, { target, author: friend.machine, channel: friend.node, scope: friend.scope,
             ...(gateway ? { gateway } : {}),
-            ...(checked.body.subjectKind === 'rootAuthor' ? { root } : {}) });
+            ...(checked.body.subjectKind === 'rootAuthor' ? { root } : { granteeMachine: me }) });
         }
       }
     }
@@ -177,10 +183,9 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     const next = current.runtimeRoutes.get(target);
     if (!next) return null;
     const accord = await coda.get(ACCORD);
-    const bound = accord?.status.friends.some(friend => statusOf(friend) === 'bound' && friend.machine === next.author
+    const bound = accord?.status.friends.some(friend => hasMachineBinding(friend, isAuthor) && friend.machine === next.author
       && friend.node === next.channel && friend.scope === next.scope);
-    const signer = signerOf(accord);
-    if (!bound || next.root && !(signer.person && signer.canSign && signer.author === next.root)) return null;
+    if (!bound || (next.root ? activeRootOf(accord) !== next.root : machineOf(accord) !== next.granteeMachine)) return null;
     return {
       friend: { channel: next.channel, scope: next.scope, kind: next.gateway ? RUNTIME_GATEWAY : RUNTIME,
         id: next.gateway ?? next.target },
