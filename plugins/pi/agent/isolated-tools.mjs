@@ -16,11 +16,11 @@ async function send(route, method, params, signal, id) {
     body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
   }).catch(transportFailure);
   if (!response.ok) throw Object.assign(new Error(`MCP ${method} HTTP ${response.status}`), { status: response.status });
-  const body = await response.text().catch(transportFailure);
-  if (id === undefined && !body) return;
-  const message = JSON.parse(body);
-  if (message.error) throw new Error(message.error.message);
   if (id === undefined) return;
+  const body = await response.text().catch(transportFailure);
+  const message = JSON.parse(body);
+  if (!message || typeof message !== 'object') throw new Error(`MCP ${method} 响应无效`);
+  if (message.error) throw new Error(message.error.message);
   if (message.id !== id) throw new Error('MCP 响应 ID 不匹配');
   if (!message.result) throw new Error('MCP 响应缺少结果');
   if (method === 'initialize') {

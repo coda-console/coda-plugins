@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import isolatedTools, { discoverTools } from '../../../plugins/pi/agent/isolated-tools.mjs';
 import { json, loopback, readJson } from '../../../scripts/lib/plugin-runtime/sealed-http.mjs';
 
-test('reverse tools use original names, pagination, negotiated routes, errors and cancellation', { timeout: 5000 }, async t => {
+test('reverse tools support discovery, calls and cancellation with HTTP 202 null notification replies', { timeout: 5000 }, async t => {
   const started = Promise.withResolvers(), cancelled = Promise.withResolvers();
   let failedCalls = 0;
   const server = await loopback(async (req, res, path) => {
@@ -18,7 +18,7 @@ test('reverse tools use original names, pagination, negotiated routes, errors an
     }
     assert.equal(req.headers['mcp-session-id'], path.slice(1));
     if (method === 'notifications/cancelled') cancelled.resolve(params.requestId);
-    if (id === undefined) return res.writeHead(202).end();
+    if (id === undefined) return res.writeHead(202).end('null');
     if (method === 'tools/list') {
       const first = path === '/workspace' && !params.cursor;
       const name = first ? 'read_thread' : path === '/workspace' ? 'next' : path.slice(1);
@@ -60,6 +60,18 @@ test('reverse tools use original names, pagination, negotiated routes, errors an
   assert.equal((await result).isError, true);
   await assert.rejects(discoverTools(server.url, ['bash']), /冲突/);
   await assert.rejects(discoverTools(server.url, ['workspace', 'next']), /冲突/);
+  assert.deepEqual(server.errors, []);
+});
+
+test('MCP discovery rejects HTTP 200 null for a request with an ID', async t => {
+  const server = await loopback(async (req, res) => {
+    const { id, method } = await readJson(req);
+    assert.equal(method, 'initialize');
+    assert.notEqual(id, undefined);
+    res.writeHead(200).end('null');
+  });
+  t.after(() => server.close());
+  await assert.rejects(discoverTools(server.url, ['service']), { name: 'Error', message: 'MCP initialize 响应无效' });
   assert.deepEqual(server.errors, []);
 });
 
