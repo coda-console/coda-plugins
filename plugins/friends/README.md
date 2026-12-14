@@ -299,13 +299,24 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 - 旧版留在 `outbox.json` 里的保留类型条目（如已下线的名片 `friends/card`、升级前入队的 `friends/rpc-*`）读表时直接丢掉，随启动或下一次冲洗落盘清理，不补发、也不挡着别的待发条目。插件不会去撤回 Accord 里历史上已发布的旧名片记录。
 - 暂停与恢复某个 `kind` 的外发：`coda self policy.setKind '{"kind":"…","paused":true}'`，`coda self policy.get` 读现状（`policy.json`）；暂停只拦发布，不拦撤回。
 
-## 好友事实引擎（尚未接入）
+## 好友事实引擎
 
-`lib/friend-graph.mjs` 与 `lib/friend-facts-store.mjs` 是零信任好友通道第一层的事实引擎（`coda-env#115`），与客户端 CodaCore 共用线级规格与测试向量 `test/plugins/friends/fixtures/friend-graph-v1.json`；这一版只有库与测试，插件入口还没有挂载它们。
+`lib/friend-graph.mjs` 与 `lib/friend-facts-store.mjs` 是零信任好友通道第一层的事实引擎（`coda-env#115`），与客户端 CodaCore 共用线级规格与测试向量 `test/plugins/friends/fixtures/friend-graph-v1.json`；同步与对外入口见下一节「好友事实同步」。
 
 - **记录**。`coda/friend-claim`（`id` 是对方根身份，`body` 为 `{"roundId": null}` 或 `{"roundId", "role": "init"|"accept", "endpoints"?}`）与 `coda/friend-close`（`id` 是 `<对方>/<roundId>`，永久关轮）。字段精确匹配、整条 JCS 至多 4096 字节；带 `cert` 一律 `cert_forbidden`；签名字节是 `UTF8("accord:record:1\n" + JCS(去掉 sig 的记录))`，用 `author` 的 Ed25519 公钥直接验。
 - **折叠**。每个 `(author, kind, id)` 取 `(version, sig)` 最大的一条；任一方的墓碑关掉该轮；双方指向同一未关轮次且一 `init` 一 `accept` 为 `active`，否则取 `(version, author)` 最大的开放 `init` 为 `pending`，都没有为 `none`。
 - **事实库**。独立的 `friend-facts.sqlite`（`node:sqlite`，WAL，写事务 `BEGIN IMMEDIATE`），分 `claim`、`reserve`、`close` 三层，每个作者占用三层键数之和，配额默认 1024：只拦本人提交（`source: "author"`）新增键的声明；节点转带（`replica`）照收以保证分区恢复后收敛；关轮不受配额限制并消去本作者同轮的预留。`scan`、`fetch`、`push` 每次至多 32 条，游标绑定库的 `epoch`、修订号（有一条 `stored` 的 `push` 才加 1）、范围与位置，对不上答 `{ reset: true }`：翻页途中库有实际变更就从头扫，不漏游标之前的新事实。
+
+## 好友事实同步
+
+`lib/graph-sync.mjs` 实现 `friends/graph-sync@1`，把好友事实库按 `claim` / `reserve` / `close` 三层 Head 做集合对齐。三条通路共用同一组操作：`scan`（`{ peer, cursor, limit }`，给 `{ reset: true }` 或 `{ reset: false, epoch, heads, nextCursor }`）、`fetch`（`{ peer, epoch, heads }`，按完整 Head 取原始记录，对不上的给 `null`）、`push`（`{ peer, items }`，逐条给 `stored`、`known`、`quota`、`out_of_scope`、`bad_record`、`bad_signature`、`cert_forbidden`），每次至多 32 条；事实库对每条推来的记录都重新验签。
+
+- **服务范围**。跟着本机 `coda/accord@1` 的 `local` 记录：`spec.author` 是合法公钥、且状态里有 `certificate` 时证书在并且 `root` 与它相同，本机就锚定这个个人根 `selfRoot`，事实库只服务它；没绑个人身份或没有插件状态目录时，三条通路一律答 `unavailable`。有状态目录、且事实库与各项登记（协议操作、具名服务、隧道端点、`watch`）全部就绪后，本机才发布 `friends/graph-sync@1` 记录（key `local`，`spec` 为 `{ wire: 1, author: selfRoot 或 null }`），`selfRoot` 变了才重写；启动中途出错就关库、撤回已做的登记，不发布、不对齐，也不影响插件其余功能；原生客户端按空间快照里 `plugin` 为 `friends`、`spec.wire` 为 1 的这条记录找持有机。
+- **原生客户端：具名服务 `graph-sync`**。Mac / iPhone（`AccordFriendGraphSyncClient`）`POST /v1`，请求体至多 256 KiB（超了 413，别的路径 404，别的方法 405）。请求是 `{ v: 1, id, op, input }`，`op` 为 `scan`、`fetch`、`push`、`legacy-candidates`，`input.peer` 必须是 `null`；应答 HTTP 200 的 `{ v: 1, id, ok: true, result }` 或 `{ v: 1, id, ok: false, error: { code, effects } }`，`code` 只有 `invalid_input`、`forbidden`、`unavailable`，`effects` 只有 `none`、`unknown`；读不出 `id` 的给 HTTP 400。只认本机机主本人：调用方不能是插件或好友，`caller.principal.owner` 为 `true` 且 `subject` 等于 `selfRoot`，否则 `forbidden`。`push` 按本人提交（`source: "author"`）：只收 `selfRoot` 自己的 `claim` / `close`，新增键受配额限制（超了 `quota`）。
+- **存量好友的待补签候选 `legacy-candidates`**。`{ peer: null, after, limit }`，从 Accord 好友行里挑 `mode` 为 `link`、已绑定、无冲突、对方根身份（`bindingAuthor ?? author`）与机器都是合法公钥且不是本人、`node` 与 `linkId` 非空的历史 joinLink 好友，按对方根身份聚合各条机器链路（按 `node`、`linkId`、`machine` 排序去重），候选按 `peerRoot` 升序分页，后面还有就给 `nextAfter`。这是纯只读投影：不写事实库，也绝不用机器钥匙代签 `coda/friend-claim` 或 `coda/friend-close`，补签只能由本人在客户端做。
+- **同空间多台：协议操作**。只认同空间本插件（`caller.plugin` 为 `friends`、不是好友）的调用，`push` 按副本（`source: "replica"`）收，配额不拦，离线分区恢复后三层都确定性收敛。本机 `watch` 同空间别台的 `friends/graph-sync@1` 记录（`spec.author` 填了的须与本机 `selfRoot` 相同），对每台单飞地做一轮双向对齐：分页 `scan` 对方（中途 `reset` 从头再扫，至多重试 3 次），`fetch` 本机缺的或 `(version, sig)` 更高的 Head 入库，再把对方这一轮快照里缺的或较旧的本机条目 `push` 过去。本机有新事实（`stored`）后短防抖再对齐一轮，另有周期后台对账；停用时定时器、登记与事实库一并收起。
+- **跨空间直连好友：单跳隧道端点 `graph-sync`**。清单只声明好友隧道端点（`contributes.friendTunnels.endpoints`），不做中继。终点只放行上下文为 `friends-graph-sync-v1`、单跳直连（宿主给的来访信息里没有 `policy`，`hops` 缺省或为 1；经中继的多跳隧道必带 `policy`，一律拒绝）、来访根身份不是本人、且 `(根身份, 机器)` 是本机当前已绑定、无冲突的直连好友的连接。一条连接上顺序一问一答多帧：每帧一行 JSON 加 LF（至多 256 KiB，超了断开），每帧 30 秒内要到；对端结束写半边后本端结束。主动对齐时一轮只开一条隧道，`scan`、`fetch`、`push` 的各页都在这条上走，不会每页重拨撞上宿主的拨号限流。范围钉死在 `{selfRoot, 对方根身份}` 这一对（`input.peer` 只能是 `null`、本人或对方），`scan` / `fetch` / `push` 都碰不到第三方好友的事实；`legacy-candidates` 一律 `forbidden`，不向对方泄露本机好友列表。本机个人证书有效时，好友列表变化、本机有和某位好友相关的新事实以及周期对账时，经 `coda.openTunnel` 主动拨这些直连好友机器，按同样的拉取再推送对齐这一对；对方没升级、离线、没证书等失败静默跳过，不影响网关其余功能。
+- **任期**。当前 `selfRoot` 与每条有效直连链路 `(对方根身份, 机器)` 各有一个任期：换根、解绑个人身份或某条链路不再是已绑定直连好友时立即中止，在途的隧道（来访的与拨出的）随即断开；对齐时每次问对方之前、拿回应答之后都再核一遍任期（同空间副本另核对方记录仍可同步），失效就整轮中止，拿回的事实不落库、本机的事实不再外推。终点放行来访时按宿主的 `tunnelId` 记下当时的任期，交付时只认这一份（期间换根、解绑或 15 秒内没交付即作废，交付即销毁）；隧道写缓冲满时先等排空再读下一帧请求。
 
 ## 已下线的功能
 

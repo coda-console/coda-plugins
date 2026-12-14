@@ -49,7 +49,7 @@ const visible = (servedRoot, peer, author, counterparty) => (peer === null
   : (author === servedRoot && counterparty === peer) || (author === peer && counterparty === servedRoot));
 
 /**
- * `path`：库文件路径（如 <stateDir>/friend-facts.sqlite）；`servedRoots`：本节点服务的个人根身份；`quota`：每个作者的键数上限。
+ * `path`：库文件路径（如 <stateDir>/friend-facts.sqlite）；`servedRoots`：本节点服务的个人根身份（之后可用 setServedRoots 换）；`quota`：每个作者的键数上限。
  * 方法都是同步的。
  */
 export function openFriendFactsStore(path, { servedRoots, quota = DEFAULT_QUOTA } = {}) {
@@ -152,6 +152,12 @@ export function openFriendFactsStore(path, { servedRoots, quota = DEFAULT_QUOTA 
   return {
     epoch,
     used,
+
+    /** 换成新的服务范围（本机当前锚定的个人根身份；没有就是空表，scan / fetch / push 一律 out_of_scope）。 */
+    setServedRoots(roots) {
+      served.clear();
+      for (const root of roots) served.add(root);
+    },
 
     /** 一对根身份按库中 claim 与 close 折叠（不读 reserve）。 */
     foldPair(authorA, authorB) {

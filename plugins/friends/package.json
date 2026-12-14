@@ -26,8 +26,10 @@
       "publish",
       "manage",
       "friend-streams",
-      "friend-shares"
+      "friend-shares",
+      "friend-tunnels"
     ],
+    "friends/graph-sync@1": ["read", "sync"],
     "coda/thread@1": ["read"],
     "coda/session@1": ["read"],
     "coda/machine@1": [
@@ -236,6 +238,216 @@
         "permissions": {
           "read": { "title": "查看好友列表、读取好友分享的记录", "read": true, "operations": ["friends", "records"] },
           "publish": { "title": "通过好友网关发布、撤回记录、查看待发队列", "operations": ["publish", "retract", "outbox"] }
+        }
+      },
+      {
+        "name": "friends/graph-sync@1",
+        "title": "好友事实同步",
+        "description": "按 claim / reserve / close 三层 Head 对齐已验签的 coda/friend-claim 与 coda/friend-close（只在本机锚定的个人根 spec.author 范围内，没有就答 unavailable）：同空间各台本插件之间经这组操作双向对齐，push 按副本逐条重验签名；legacy-candidates 只读列出历史 joinLink 好友的待补签候选，不写库、不代签。原生客户端走具名服务 graph-sync，跨空间直连好友走好友隧道端点 graph-sync。",
+        "spec": {
+          "type": "object",
+          "properties": { "wire": { "const": 1 }, "author": { "type": ["string", "null"] } },
+          "required": ["wire"],
+          "additionalProperties": false
+        },
+        "status": { "type": "object", "additionalProperties": false },
+        "operations": {
+          "scan": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
+                "cursor": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,512}$" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
+              },
+              "required": ["peer", "cursor", "limit"],
+              "additionalProperties": false
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": { "reset": { "const": true } },
+                  "required": ["reset"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "reset": { "const": false },
+                    "epoch": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+                    "heads": {
+                      "type": "array",
+                      "maxItems": 32,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "lane": { "enum": ["claim", "reserve", "close"] },
+                          "author": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
+                          "id": { "type": "string" },
+                          "version": { "type": "integer", "minimum": 0 },
+                          "sig": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+                        },
+                        "required": ["lane", "author", "id", "version", "sig"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "nextCursor": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,512}$" }
+                  },
+                  "required": ["reset", "epoch", "heads", "nextCursor"],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "fetch": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
+                "epoch": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+                "heads": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "lane": { "enum": ["claim", "reserve", "close"] },
+                      "author": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
+                      "id": { "type": "string" },
+                      "version": { "type": "integer", "minimum": 0 },
+                      "sig": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+                    },
+                    "required": ["lane", "author", "id", "version", "sig"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["peer", "epoch", "heads"],
+              "additionalProperties": false
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": { "reset": { "const": true } },
+                  "required": ["reset"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "reset": { "const": false },
+                    "items": {
+                      "type": "array",
+                      "maxItems": 32,
+                      "items": {
+                        "anyOf": [
+                          { "type": "null" },
+                          {
+                            "type": "object",
+                            "properties": { "lane": { "enum": ["claim", "reserve", "close"] }, "record": { "type": "object" } },
+                            "required": ["lane", "record"],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": ["reset", "items"],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "push": {
+            "idempotent": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "peer": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
+                "items": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "object",
+                    "properties": { "lane": { "enum": ["claim", "reserve", "close"] }, "record": { "type": "object" } },
+                    "required": ["lane", "record"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["peer", "items"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "results": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": { "enum": ["stored", "known", "quota", "out_of_scope", "bad_record", "bad_signature", "cert_forbidden"] }
+                }
+              },
+              "required": ["results"],
+              "additionalProperties": false
+            }
+          },
+          "legacy-candidates": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "peer": { "type": "null" },
+                "after": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
+              },
+              "required": ["peer", "after", "limit"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "candidates": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "selfRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
+                      "peerRoot": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" },
+                      "links": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "node": { "type": "string", "minLength": 1 },
+                            "linkId": { "type": "string", "minLength": 1 },
+                            "machine": { "type": "string", "pattern": "^ed25519:[0-9a-f]{64}$" }
+                          },
+                          "required": ["node", "linkId", "machine"],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": ["selfRoot", "peerRoot", "links"],
+                    "additionalProperties": false
+                  }
+                },
+                "nextAfter": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" }
+              },
+              "required": ["candidates", "nextAfter"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "读取好友事实同步摘要与候选", "operations": ["scan", "fetch", "legacy-candidates"] },
+          "sync": { "title": "推送已验签好友事实", "operations": ["push"] }
         }
       },
       {
@@ -603,6 +815,7 @@
     ],
     "protocolImplementations": [
       "friends/social@1",
+      "friends/graph-sync@1",
       "friends/machine@1",
       "friends/agent-lending@1",
       "friends/session-share@1",
@@ -620,6 +833,7 @@
     "optionalProtocolImplementations": [
       "remote-exec/machine@1"
     ],
+    "friendTunnels": { "endpoints": ["graph-sync"] },
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
