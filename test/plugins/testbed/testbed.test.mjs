@@ -43,7 +43,7 @@ test('the resources are each device registered here, who uses it, who borrowed i
   const one = (runId, title, thread, since, more = {}) => ({ runId, workflow: 'w', title, status: null, threadId: 't', thread, since, ...more });
   const groups = [{ name: 'device:iphone-testbed', occupied: 1, queue: [one('r4', null, '另一个会话', ago(3), { capacity: 1 })],
     holders: [one('r5', 'iphone-testbed：xcrun devicectl', '会话甲', ago(0), { borrowed: true, leaving: false }), one('r3', 'iphone-testbed：看首页', '会话甲', ago(12), { borrowed: false, leaving: false })] },
-  { name: 'host', occupied: 1, holders: [one('r1', 'testflight', null, ago(75), { borrowed: false, leaving: false })], queue: [] }];
+  { name: 'deploy', occupied: 1, holders: [one('r1', 'testflight', null, ago(75), { borrowed: false, leaving: false })], queue: [] }];
   // Nothing of the machine is on the PATH or in the home directory but this Node.
   const bare = temporary(t), node = await barePath(bare);
   const read = async state => {
@@ -120,7 +120,6 @@ test('切黑屏 launches the black screen app over devicectl, or runs the device
 
 test('the black screen build goes straight to building: here it stops at the provisioning profile, there being none', async t => {
   const tools = temporary(t);
-  assert.doesNotMatch(readFileSync(join(dir, 'blackscreen/build.sh'), 'utf8'), /run-held/);
   const built = await run('sh "$CODA_PLUGIN_PATH/blackscreen/build.sh" out profile', env({ CODA_THREAD_ID: 'thread', HOME: tools, PATH: process.env.PATH }));
   assert.equal(built.code, 1); assert.match(built.stderr, /找不到描述文件：profile/);
 });
@@ -163,13 +162,13 @@ test('inside a command on the device, or a step holding its group, testbed-sim r
   const heldSim = (args, extra) => sim(args, { CODA_PLUGIN_STATE: state, ...extra });
   const lease = await heldSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: `coda-run:${phone.id}` });
   assert.deepEqual([lease.code, lease.stdout], [0, `coda-run:${phone.id}\n`]);
-  const group = await heldSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_GROUPS: `host device:${phone.id}` });
+  const group = await heldSim(`run --kind ${phone.id} -- sh -c 'echo "$HOST_SIM_LEASE"'`, { CODA_GROUPS: `deploy device:${phone.id}` });
   assert.deepEqual([group.code, group.stdout], [0, `coda-group:device:${phone.id}\n`]);
   assert.equal((await heldSim(`check --kind ${phone.id}`, { HOST_SIM_LEASE: `coda-run:${phone.id}` })).code, 0);
-  // Holding another device, or a build slot, is not holding this one.
+  // Holding another device, or a deployment group, is not holding this one.
   const other = await heldSim(`check --kind ${phone.id}`, { CODA_THREAD_ID: 'thread', HOST_SIM_LEASE: 'coda-run:ipad-testbed' });
   assert.equal(other.code, 1); assert.match(other.stderr, /^testbed-sim：不在测试机 iphone-testbed 里：先用 testbed-sim run --kind iphone-testbed/);
-  const step = await heldSim(`run --kind ${phone.id} -- true`, { CODA_GROUPS: 'host' });
+  const step = await heldSim(`run --kind ${phone.id} -- true`, { CODA_GROUPS: 'deploy' });
   assert.equal(step.code, 1); assert.match(step.stderr, /testbed-sim：这一步没有占着组 device:iphone-testbed：测试机调用能力 use-testbed/);
   const outside = await heldSim(`run --kind ${phone.id} -- true`, {});
   assert.equal(outside.code, 1); assert.match(outside.stderr, /只能在 Coda 的会话或流程步骤里用/);

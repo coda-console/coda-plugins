@@ -12,7 +12,7 @@ import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/pro
 import { workflowProblem } from '@coda-console/protocol/workflow';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
-const COENABLED = [['composer', 'review'], ['host', 'mac-maintenance']];
+const COENABLED = [['composer', 'review']];
 const COPIES = [
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],

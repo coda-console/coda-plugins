@@ -1,6 +1,6 @@
 # Git 源
 
-`@coda-console/git` 提供本机 Git 源登记和只读 Git smart HTTP。需要系统 Git（支持 protocol v2、`--path-format=absolute`）及 API Level 66 的 Coda。不接收机器 ID、机器列表或空间配置，不依赖 host，不改变执行／部署准入。
+`@coda-console/git` 提供本机 Git 源登记和只读 Git smart HTTP。需要系统 Git（支持 protocol v2、`--path-format=absolute`）及 API Level 66 的 Coda。不接收机器 ID、机器列表或空间配置，不改变执行／部署准入。
 
 0.10.0：本机的源改由会话工具管理。新协议 `git/registry@1`（「Git 源登记」）每台一条记录，操作 `register`、`get`、`delete` 归会话可用的权限组 `manage`，会话里是工具 `git_registry_register`、`git_registry_get`、`git_registry_delete`；只接受这台机器自己的、不是访客的会话（`caller.machine` 是这台，`caller.principal.owner` 不是 `false`，不带 `caller.plugin`：本机插件也不行），与原管理入口的 `caller.local` 同一个意思。Skill 不再引导 Agent 直接请求服务 `repository`；服务本身与它的行为不变。`engines.coda` 升到 66（读 `caller.principal`）。
 

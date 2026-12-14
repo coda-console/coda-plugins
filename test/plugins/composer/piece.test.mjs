@@ -597,7 +597,7 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
 test('执行者固定说明：直接运行与改动相关的测试或构建，验证命令传出原始退出码，改坏验证只跑命中的用例，结果自己送回、不另起 Monitor', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute');
   const prompt = f.calls('agent')[0].prompt;
-  assert.doesNotMatch(prompt, /run-held|\bstatus=/);
+  assert.doesNotMatch(prompt, /\bstatus=/);
   assert.doesNotMatch(prompt, /check\.sh backend|完整 workflows 套件|客户端编译/);
   for (const text of ['直接运行与本次改动直接相关的测试或构建', '与改动无关的全套或界面检查不在这里重复',
     '验证命令必须把原始检查的退出码传出去', 'rc=0; <检查> > "$log" 2>&1 || rc=$?; tail -n 80 "$log"; exit "$rc"',
