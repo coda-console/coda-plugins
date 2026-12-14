@@ -130,8 +130,8 @@ export function setup({
     if (installable && !explicitlyConfigured) return install();
     const below = `Pi ${version}（${launch}）不满足最低版本 ${MIN_PI_VERSION}（需要该版本或更新的稳定版）`;
     fail(explicitlyConfigured
-      ? `${below}。这个 Pi 是你在 pi.commandPath 里指定的，插件不会改动它：请用原来的安装工具把它升到 ${PI_SERIES} 或更新，或清空 pi.commandPath（留为 pi）；清空后若它是 npm、Homebrew、Bun 或 pnpm 安装的，插件会原地升级它。`
-      : `${below}，且它的来源无法自动升级。请用原来的工具把它升到 ${PI_SERIES} 或更新，或改用 npm、Homebrew、Bun 或 pnpm 安装。`);
+      ? `${below}。这个 Pi 是你在 pi.commandPath 里指定的，插件不会改动它：请用原来的安装工具把它升到 ${MIN_PI_VERSION} 或更新，或清空 pi.commandPath（留为 pi）；清空后若它是 npm、Homebrew、Bun 或 pnpm 安装的，插件会原地升级它。`
+      : `${below}，且它的来源无法自动升级。请用原来的工具把它升到 ${MIN_PI_VERSION} 或更新，或改用 npm、Homebrew、Bun 或 pnpm 安装。`);
     return 1;
   }
 

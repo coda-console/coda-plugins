@@ -97,7 +97,7 @@ function packageFixture(t, version = '1.2.0') {
 
 // npm and Pi on a real temporary filesystem: `pi --version` prints the file its command resolves to.
 function npmMachine({
-  latest = '1.5.0',
+  latest = '1.5.2',
   install = args => writeInstall(stageOf(args), latest),
   aliases = {},
   version = () => null,
@@ -129,7 +129,7 @@ function npmMachine({
 
 function runFor({
   commandVersions = {},
-  npmLatest = '1.5.0',
+  npmLatest = '1.5.2',
   installStatus = 0,
   installedVersion = null,
   afterInstallVersion = npmLatest,
@@ -289,7 +289,7 @@ test('wrapperTarget rejects shell logic it cannot identify safely', () => {
     `#!/bin/sh\nexec ../bin/pi "$@"\n`,
     `#!/bin/sh\necho unsafe\nexec /opt/homebrew/bin/pi "$@"\n`,
     `#!/bin/sh\nexec /opt/homebrew/bin/pi "$@"\nexec /tmp/other "$@"\n`,
-    `#!/usr/bin/env node\nconsole.log("1.5.0")\n`,
+    `#!/usr/bin/env node\nconsole.log("1.5.2")\n`,
     `#!/bin/sh\nPATH=/one\nPATH=/two\nexec /opt/homebrew/bin/pi "$@"\n`,
   ];
   for (const source of cases) {
@@ -305,7 +305,7 @@ test('inspectRuntime reports a missing, current or outdated runtime', () => {
   assert.deepEqual(inspectRuntime({ env: {}, home, node, run: missingRun, find: () => 'pi' }), {
     path: null,
     version: null,
-    latest: '1.5.0',
+    latest: '1.5.2',
     latestError: null,
     owner: { kind: 'none' },
     updateAvailable: false,
@@ -313,9 +313,9 @@ test('inspectRuntime reports a missing, current or outdated runtime', () => {
   });
 
   const current = inspectRuntime({
-    env: {}, home, node, run: runFor({ installedVersion: '1.5.0' }).run, find: () => own, realpath: managedRealpath,
+    env: {}, home, node, run: runFor({ installedVersion: '1.5.2' }).run, find: () => own, realpath: managedRealpath,
   });
-  assert.equal(current.version, '1.5.0');
+  assert.equal(current.version, '1.5.2');
   assert.equal(current.owner.kind, 'managed');
   assert.equal(current.updateAvailable, false);
 
@@ -340,7 +340,7 @@ test('updatePi installs into ~/.local for a missing Pi through a stage', t => {
     run: m.run,
     find: () => existsSync(command) ? command : 'pi',
   });
-  assert.equal(result.version, '1.5.0');
+  assert.equal(result.version, '1.5.2');
   assert.equal(result.installed, true);
   assert.equal(result.path, command);
   assert.equal(m.installs.length, 1);
@@ -348,9 +348,9 @@ test('updatePi installs into ~/.local for a missing Pi through a stage', t => {
   assert.ok(stageOf(install).startsWith(join(prefix, '.coda-pi-stage-')));
   assert.deepEqual(install.toSpliced(4, 1), [
     npm, 'install', '--global', '--prefix', '--ignore-scripts',
-    '--no-fund', '--no-audit', '--no-update-notifier', `${PACKAGE}@1.5.0`,
+    '--no-fund', '--no-audit', '--no-update-notifier', `${PACKAGE}@1.5.2`,
   ]);
-  assert.equal(readFileSync(command, 'utf8'), '1.5.0\n');
+  assert.equal(readFileSync(command, 'utf8'), '1.5.2\n');
   assert.deepEqual(leftovers(prefix), []);
 });
 
@@ -403,14 +403,14 @@ test('npm writes only the stage; the existing npm install changes after the stag
     install: args => {
       assert.notEqual(stageOf(args), fixture.prefix);
       assert.equal(readFileSync(fixture.cli, 'utf8'), '1.2.0\n');
-      writeInstall(stageOf(args), '1.5.0');
+      writeInstall(stageOf(args), '1.5.2');
     },
   });
 
   const result = updatePi({ env: {}, home: fixture.root, node, run: m.run, find: () => fixture.command });
-  assert.equal(result.version, '1.5.0');
+  assert.equal(result.version, '1.5.2');
   assert.equal(result.prefix, fixture.prefix);
-  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.0\n');
+  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.2\n');
   assert.equal(readlinkSync(fixture.command), fixture.commandTarget);
   assert.deepEqual(leftovers(fixture.prefix), []);
 });
@@ -428,12 +428,12 @@ test('a Pi installed by the 0.3 plugin is updated in its own prefix under plugin
   const result = updatePi({ env, home: root, node, run: npmMachine().run, find: () => command });
   assert.equal(result.path, command);
   assert.equal(result.prefix, prefix);
-  assert.equal(readFileSync(command, 'utf8'), '1.5.0\n');
+  assert.equal(readFileSync(command, 'utf8'), '1.5.2\n');
   assert.equal(existsSync(managedPrefix(env, root)), false);
 });
 
 test('updatePi skips npm when the installed Pi is already latest', () => {
-  const m = runFor({ installedVersion: '1.5.0' });
+  const m = runFor({ installedVersion: '1.5.2' });
   const external = '/opt/homebrew/bin/pi';
   const result = updatePi({
     env: {},
@@ -443,14 +443,14 @@ test('updatePi skips npm when the installed Pi is already latest', () => {
     find: () => external,
     realpath: () => '/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
   });
-  assert.equal(result.version, '1.5.0');
-  assert.equal(result.latest, '1.5.0');
+  assert.equal(result.version, '1.5.2');
+  assert.equal(result.latest, '1.5.2');
   assert.equal(result.changed, false);
   assert.equal(m.ran.some(args => args[2] === 'install'), false);
 });
 
 test('updatePi refuses custom installers before contacting npm', () => {
-  const custom = runFor({ commandVersions: { '/custom/pi': () => ({ status: 0, stdout: '1.5.0' }) } });
+  const custom = runFor({ commandVersions: { '/custom/pi': () => ({ status: 0, stdout: '1.5.2' }) } });
   assert.throws(() => updatePi({
     env: {}, home, node, run: custom.run, find: () => '/custom/pi', realpath: () => '/custom/pi',
   }), /无法自动升级/);
@@ -491,7 +491,7 @@ test('a committed install that fails verification is rolled back', t => {
   const fixture = packageFixture(t);
   // The staged Pi runs; once moved into place the same version no longer starts.
   const m = npmMachine({
-    version: command => command === fixture.command && readFileSync(fixture.cli, 'utf8') === '1.5.0\n'
+    version: command => command === fixture.command && readFileSync(fixture.cli, 'utf8') === '1.5.2\n'
       ? { status: 1, stderr: 'broken after move' }
       : null,
   });
@@ -509,7 +509,7 @@ test('a failed rollback is reported as RollbackError and keeps the backup', t =>
   const scope = dirname(fixture.packageDir);
   const m = npmMachine({
     version: command => {
-      if (command !== fixture.command || readFileSync(fixture.cli, 'utf8') !== '1.5.0\n') return null;
+      if (command !== fixture.command || readFileSync(fixture.cli, 'utf8') !== '1.5.2\n') return null;
       // Verification of the committed install fails, and the package location can no longer be restored.
       rmSync(scope, { recursive: true, force: true });
       writeFileSync(scope, 'not a directory\n');
@@ -543,7 +543,7 @@ test('a committed backup is cleaned on recovery without rolling back the new ins
   const fixture = packageFixture(t, '1.2.0');
   const backupRoot = mkdtempSync(join(fixture.prefix, backupName));
   renameSync(fixture.packageDir, join(backupRoot, 'package'));
-  fixture.writePackageVersion('1.5.0');
+  fixture.writePackageVersion('1.5.2');
   const transaction = fixture.transaction({
     package: { moved: true },
   });
@@ -551,7 +551,7 @@ test('a committed backup is cleaned on recovery without rolling back the new ins
   writeFileSync(join(backupRoot, 'transaction.json'), `${JSON.stringify(transaction, null, 2)}\n`);
 
   assert.equal(recoverInterruptedInstallation(fixture.prefix), true);
-  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.0\n');
+  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.2\n');
   assert.equal(existsSync(backupRoot), false);
 });
 
@@ -644,7 +644,7 @@ test('setup recovery removes a stale lock and leftovers of dead updaters', t => 
   const fixture = packageFixture(t);
   holdLock(fixture.prefix);
   const stage = mkdtempSync(join(fixture.prefix, '.coda-pi-stage-'));
-  writeInstall(stage, '1.5.0');
+  writeInstall(stage, '1.5.2');
   const deadDraft = mkdtempSync(`${lockPath(fixture.prefix)}.new-${deadPid}-`);
   const liveDraft = mkdtempSync(`${lockPath(fixture.prefix)}.new-${process.pid}-`);
 
@@ -652,7 +652,7 @@ test('setup recovery removes a stale lock and leftovers of dead updaters', t => 
   assert.deepEqual(leftovers(fixture.prefix), [liveDraft.slice(fixture.prefix.length + 1)]);
   assert.equal(existsSync(deadDraft), false);
   // An npm process orphaned by a killed setup may still write its stage; the install is not affected.
-  writeInstall(stage, '1.5.0');
+  writeInstall(stage, '1.5.2');
   assert.equal(readFileSync(fixture.cli, 'utf8'), '1.2.0\n');
 });
 
@@ -744,10 +744,10 @@ test('updatePi upgrades the npm installation behind a recognized shell wrapper',
     run: m.run,
     find: () => wrapper,
   });
-  assert.equal(result.version, '1.5.0');
+  assert.equal(result.version, '1.5.2');
   assert.equal(result.path, wrapper);
   assert.equal(result.prefix, fixture.prefix);
-  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.0\n');
+  assert.equal(readFileSync(fixture.cli, 'utf8'), '1.5.2\n');
 });
 
 test('recovery is a no-op when the npm prefix does not exist', () => {
@@ -827,7 +827,7 @@ test('a pre-11 pnpm shim is followed through its $basedir path', () => {
 });
 
 // `pi --version` reports `before` until the tool's update command has run.
-function toolMachine({ owner, latest = '1.5.0', stable = latest, before = '1.2.0', after = latest, status = 0 }) {
+function toolMachine({ owner, latest = '1.5.2', stable = latest, before = '1.2.0', after = latest, status = 0 }) {
   const calls = [];
   let updated = false;
   const run = (command, args, options) => {
@@ -847,17 +847,17 @@ function toolMachine({ owner, latest = '1.5.0', stable = latest, before = '1.2.0
 test('updatePi upgrades a Homebrew formula with brew, to the version Homebrew offers', t => {
   const layout = toolLayouts(t);
   const command = join(layout.brewPrefix, 'bin/pi');
-  const m = toolMachine({ latest: '1.6.0', stable: '1.5.0', after: '1.5.0' });
+  const m = toolMachine({ latest: '1.6.0', stable: '1.5.2', after: '1.5.2' });
   const result = updatePi({ env: { PATH: '/usr/bin' }, home: layout.root, node, run: m.run, find: () => command });
-  assert.equal(result.version, '1.5.0');
-  assert.equal(result.latest, '1.5.0');
+  assert.equal(result.version, '1.5.2');
+  assert.equal(result.latest, '1.5.2');
   assert.equal(result.changed, true);
   assert.deepEqual(m.calls.filter(call => call.command !== command).map(call => [call.command, ...call.args]), [
     [join(layout.brewPrefix, 'bin/brew'), 'info', '--json=v2', 'pi-coding-agent'],
     [join(layout.brewPrefix, 'bin/brew'), 'upgrade', 'pi-coding-agent'],
   ]);
 
-  const current = toolMachine({ before: '1.5.0' });
+  const current = toolMachine({ before: '1.5.2' });
   assert.equal(updatePi({ env: {}, home: layout.root, node, run: current.run, find: () => command }).changed, false);
   assert.equal(current.updates().length, 0);
 });
@@ -866,19 +866,19 @@ test('updatePi adds the exact npm latest with Bun or pnpm in their own homes', t
   const layout = toolLayouts(t);
   const bun = toolMachine({});
   const bunCommand = join(layout.bunRoot, 'bin/pi');
-  assert.equal(updatePi({ env: { PATH: '/usr/bin' }, home: layout.root, node, run: bun.run, find: () => bunCommand }).version, '1.5.0');
+  assert.equal(updatePi({ env: { PATH: '/usr/bin' }, home: layout.root, node, run: bun.run, find: () => bunCommand }).version, '1.5.2');
   const [bunUpdate] = bun.updates();
-  assert.deepEqual([bunUpdate.command, ...bunUpdate.args], ['bun', 'add', '--global', `${PACKAGE}@1.5.0`]);
+  assert.deepEqual([bunUpdate.command, ...bunUpdate.args], ['bun', 'add', '--global', `${PACKAGE}@1.5.2`]);
   assert.equal(bunUpdate.env.BUN_INSTALL, layout.bunRoot);
   assert.ok(bunUpdate.env.PATH.startsWith(`${join(layout.bunRoot, 'bin')}:`));
 
   writeFileSync(join(layout.pnpmHome, 'pnpm'), '#!/bin/sh\n', { mode: 0o755 });
   const pnpm = toolMachine({});
   const pnpmCommand = join(layout.pnpmHome, 'bin/pi');
-  assert.equal(updatePi({ env: { PATH: '/usr/bin' }, home: layout.root, node, run: pnpm.run, find: () => pnpmCommand }).version, '1.5.0');
+  assert.equal(updatePi({ env: { PATH: '/usr/bin' }, home: layout.root, node, run: pnpm.run, find: () => pnpmCommand }).version, '1.5.2');
   const [pnpmUpdate] = pnpm.updates();
   assert.deepEqual([pnpmUpdate.command, ...pnpmUpdate.args],
-    [join(layout.pnpmHome, 'pnpm'), 'add', '--global', `${PACKAGE}@1.5.0`]);
+    [join(layout.pnpmHome, 'pnpm'), 'add', '--global', `${PACKAGE}@1.5.2`]);
   // The group's builds follow the user's pnpm policy (allowBuilds); nothing here overrides it.
   assert.ok(!pnpmUpdate.args.some(arg => arg.includes('ignore-scripts')));
   assert.equal(pnpmUpdate.env.npm_config_ignore_scripts, undefined);
@@ -895,9 +895,9 @@ test('Homebrew, Bun and pnpm cannot pin a series: they keep installing what they
   assert.equal(bun.calls.find(call => call.args[1] === 'view').args[2], `${PACKAGE}@latest`);
   assert.equal(bun.updates()[0].args.at(-1), `${PACKAGE}@1.6.0`);
 
-  const brew = toolMachine({ latest: '1.6.0', stable: '1.5.0', after: '1.5.0' });
+  const brew = toolMachine({ latest: '1.6.0', stable: '1.5.2', after: '1.5.2' });
   const brewCommand = join(layout.brewPrefix, 'bin/pi');
-  assert.equal(updatePi({ env: {}, home: layout.root, node, run: brew.run, find: () => brewCommand, series: '1.4' }).version, '1.5.0');
+  assert.equal(updatePi({ env: {}, home: layout.root, node, run: brew.run, find: () => brewCommand, series: '1.4' }).version, '1.5.2');
 });
 
 test('tool updates refuse a prerelease and fail when the tool or the result does', t => {
@@ -910,7 +910,7 @@ test('tool updates refuse a prerelease and fail when the tool or the result does
   assert.equal(prerelease.updates().length, 0);
 
   assert.throws(update(toolMachine({ status: 1 })), error => !(error instanceof RollbackError) && /Bun 全局安装.*更新 Pi 失败：tool failed/.test(error.message));
-  assert.throws(update(toolMachine({ after: '1.2.0' })), /Pi 1\.2\.0 仍低于 npm latest 1\.5\.0/);
+  assert.throws(update(toolMachine({ after: '1.2.0' })), /Pi 1\.2\.0 仍低于 npm latest 1\.5\.2/);
 });
 
 test('a pnpm 11 install group is re-added whole, keeping its other tools at their installed versions', t => {
@@ -924,8 +924,8 @@ test('a pnpm 11 install group is re-added whole, keeping its other tools at thei
   const update = m => updatePi({ env: {}, home: layout.root, node, run: m.run, find: () => command });
 
   const m = toolMachine({});
-  assert.equal(update(m).version, '1.5.0');
-  assert.equal(m.updates()[0].args.at(-1), `${PACKAGE}@1.5.0,semver@7.8.5,local@file:/tools/local`);
+  assert.equal(update(m).version, '1.5.2');
+  assert.equal(m.updates()[0].args.at(-1), `${PACKAGE}@1.5.2,semver@7.8.5,local@file:/tools/local`);
 
   writeFileSync(join(layout.pnpmGroup, 'package.json'), JSON.stringify({
     dependencies: { [PACKAGE]: '1.2.0', odd: 'file:/a,b' },
@@ -947,5 +947,5 @@ test('a pre-11 shared pnpm global directory updates Pi alone', t => {
   assert.equal(owner.group, undefined);
   const m = toolMachine({});
   updatePi({ env: {}, home: root, node, run: m.run, find: () => join(root, 'pi') });
-  assert.equal(m.updates()[0].args.at(-1), `${PACKAGE}@1.5.0`);
+  assert.equal(m.updates()[0].args.at(-1), `${PACKAGE}@1.5.2`);
 });

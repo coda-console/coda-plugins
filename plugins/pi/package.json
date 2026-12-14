@@ -3,7 +3,7 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "把本机的 Pi coding agent 接进 Coda",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "categories": [
     "Agent"
   ],
@@ -25,7 +25,10 @@
           "${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json",
           "${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json"
         ],
-        "setupHint": "插件会接管这台机器已有的 Pi，没装时自动安装插件验证过的系列（版本号前两段 X.Y），新于该系列的 Pi 照常使用但提示尚未验证；想用更新的 Pi 请等插件跟进新系列。装不上时在插件页重试准备运行环境"
+        "setupHint": "插件会接管这台机器已有的 Pi，没装时自动安装插件验证过的系列（Pi 1.5，最低 1.5.2），新于该系列的 Pi 照常使用但提示尚未验证；想用更新的 Pi 请等插件跟进新系列。装不上时在插件页重试准备运行环境",
+        "isolated": {
+          "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/isolated-entry.mjs\""
+        }
       }
     ],
     "configuration": {
@@ -102,6 +105,19 @@
                 "order": 6,
                 "minimum": 1,
                 "default": 16384
+              },
+              "vision": {
+                "type": "boolean",
+                "title": "图片输入",
+                "order": 7,
+                "default": false,
+                "description": "开启后该来源的全部模型支持用户图片输入和工具图片结果。"
+              },
+              "visionModels": {
+                "type": "string",
+                "title": "图片模型",
+                "order": 8,
+                "description": "按裸模型 ID 精确开启图片能力，多个 ID 用英文逗号分隔。"
               }
             }
           }
@@ -110,9 +126,13 @@
     },
     "setup": {
       "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/setup.mjs\""
-    }
+    },
+    "protocolImplementations": [
+      "coda/agent-runtime@1"
+    ]
   },
   "engines": {
+    "coda": 61,
     "node": ">=22.19.0"
   },
   "license": "MIT",
@@ -126,10 +146,20 @@
   },
   "files": [
     "agent",
-    "icons"
+    "icons",
+    "main.mjs"
   ],
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.2"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "uses": {
+    "coda/agent@1": [
+      "read"
+    ]
+  }
 }
