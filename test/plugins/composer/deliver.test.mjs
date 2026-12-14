@@ -684,11 +684,11 @@ test('登记输错不存在的运行 ID：回到收集卡给出反馈供更正�
 // —— 6. 跨项目合并后流程 ——
 test('run-workflows 用真实合并提交和 expectedOptions，所有挂点的 run 原样取自签署，按名称无例外', t => {
   const run = [{ id: 'run', label: '运行' }];
-  const { f } = approvedTwo(t, { hooks: { 'develop-1': [joiner('deploy', '部署', run), joiner('preview-lane-reclaim', '收尾', run)] },
+  const { f } = approvedTwo(t, { hooks: { 'develop-1': [joiner('deploy', '部署', run), joiner('merged-hook-sample', '收尾', run)] },
     inputs: { i_1_0_0: 'prod-42', i_1_1_0: 'signed-2' } });
   assert.deepEqual(cardOptions(f.ledger(), [1]).options.map(o => o.inputs),
     [[{ id: 'i_1_0_0', label: '运行' }], [{ id: 'i_1_1_0', label: '运行' }]]);
-  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }], ['preview-lane-reclaim', { run: 'signed-2' }]]);
+  assert.deepEqual(f.ledger().members[1].selected.map(h => [h.workflow, h.inputs]), [['deploy', { run: 'prod-42' }], ['merged-hook-sample', { run: 'signed-2' }]]);
   f.run('merge');
   const simple = f.run('hook-next').outputs;
   assert.deepEqual({ ...simple }, { route: 'run', member: 'simple-1', hook: 'deploy', project: 'p-coda', commit: sha('m1'), only: '["deploy"]', expected: DIGEST('1'), inputs: '{}' });
@@ -699,13 +699,13 @@ test('run-workflows 用真实合并提交和 expectedOptions，所有挂点的 r
   assert.deepEqual([develop.project, develop.commit, develop.only, develop.expected], ['p-ui', sha('m7'), '["deploy"]', DIGEST('1')]);
   assert.deepEqual(JSON.parse(develop.inputs), { run: 'prod-42' }, 'deploy 用用户签署的 run');
   f.run('hook-done', { RUNS: '[]' });
-  const reclaim = f.run('hook-next').outputs;
-  assert.deepEqual([reclaim.only, JSON.parse(reclaim.inputs)], ['["preview-lane-reclaim"]', { run: 'signed-2' }]);
+  const sample = f.run('hook-next').outputs;
+  assert.deepEqual([sample.only, JSON.parse(sample.inputs)], ['["merged-hook-sample"]', { run: 'signed-2' }]);
   f.run('hook-done', { RUNS: '[]' });
   assert.equal(f.run('hook-next').outputs.route, 'done');
   const summary = f.run('summary').outputs.text;
   assert.match(summary, /coda\*\* https:\/\/github\.com\/acme\/coda\/pull\/1 → m1m1/);
-  assert.match(summary, /preview-lane-reclaim：已运行/);
+  assert.match(summary, /merged-hook-sample：已运行/);
   assert.match(summary, /acknowledge-merged/);
 });
 const CHILD_FAILED = [{ executionId: 'e2', state: 'failed', error: '「合并后的流程」失败：调用的流程没有成功：通知（失败：「部署」失败：项目 p-ops 在挂点 merged 的加入者已经变了（binding_conflict））', called: [{ run: 'child-9', workflow: 'notify', state: 'failed' }] }];
