@@ -444,7 +444,10 @@ function flushAdd() {
 // ---- 全空间好友 ----
 // 列表与详情都按 spaceFriends 的条目；条目的状态由通道合出：有冲突的是冲突，有已互认的是已互认，否则待互认。
 const RANK = { conflict: 0, pending: 1, bound: 2, held: 3 };
-const friendStatus = f => (f.heldOnly ? 'held' : f.connections.some(c => c.status === 'conflict') ? 'conflict' : f.connections.some(c => c.status === 'bound') ? 'bound' : 'pending');
+// 只用于显示。个人证书失效时 Accord 仍返回已绑定的机器公钥。保留原通道 status 给授权与选路。
+const connectionStatus = c => c.renewalPending ? 'bound' : c.status;
+const RENEWAL = '个人授权待续签';
+const friendStatus = f => (f.heldOnly ? 'held' : f.connections.some(c => c.status === 'conflict') ? 'conflict' : f.connections.some(c => connectionStatus(c) === 'bound') ? 'bound' : 'pending');
 const friendAuthor = f => f.rootAuthor ?? f.author ?? null;
 const friendUpdated = f => Math.max(0, ...f.connections.map(c => c.updatedAt));
 let friends = [], titles = new Map();
@@ -494,7 +497,7 @@ const friendAvatar = f => resolveAvatar({ author: friendAuthor(f), name: friendT
 // 个人好友写全空间几台电脑能联系上 TA；单机条目写它在哪台。
 function reachText(f) {
   if (f.heldOnly) return '没有好友连接，只剩待撤销的授权';
-  if (f.identityKind !== 'person') return `仅 ${machineName(f.memberId)}`;
+  if (f.identityKind !== 'person') return `仅 ${machineName(f.memberId)}${f.connections.some(c => c.offline) ? '（离线）' : ''}`;
   const on = new Set(f.connections.map(c => c.memberId)), up = new Set(f.connections.filter(c => !c.offline && c.status === 'bound' && !c.conflict).map(c => c.memberId));
   return up.size ? `全空间 ${up.size}/${on.size} 台可达` : '全空间：所在电脑都离线';
 }
@@ -1028,12 +1031,13 @@ const CONFLICT = '对方的密钥与之前互认的不一致，可能换了设�
 // 多条连接时，逐条列出：通道键、机器、范围只在条与条之间有差别时才写出来，否则分不清；几台电脑时写明在哪台。
 function connRow(f, ch) {
   const m = memberById(ch.memberId), key = rowKey(m, ch.node), busy = state.busy.has(key), notice = state.notice.get(key);
+  const status = connectionStatus(ch);
   const machines = new Set(f.connections.map(c => c.peerMachine).filter(Boolean)), scopes = new Set(f.connections.map(c => c.scope));
   const sub = [multi ? `在 ${m.name}` : null, ch.peerNode && ch.node !== ch.peerNode ? ch.node : null, machines.size > 1 && ch.peerMachine ? `机器 @${shortAuthor(ch.peerMachine)}` : null,
-    scopes.size > 1 ? ch.scope : null, ch.offline && multi ? '离线' : null].filter(Boolean);
+    scopes.size > 1 ? ch.scope : null, ch.offline && multi ? '离线' : null, ch.renewalPending ? RENEWAL : null].filter(Boolean);
   return h('li', { class: 'g-row conn', 'aria-busy': busy ? 'true' : null },
     h('div', { class: 'g-info' }, h('span', { class: 'g-name mono conn-name' }, ch.peerNode ?? ch.node), sub.length ? h('span', { class: 'g-sub conn-sub' }, sub.join(' · ')) : null),
-    h('span', { class: `badge ${ch.status}` }, STATUS_TEXT[ch.status]),
+    h('span', { class: `badge ${status}` }, STATUS_TEXT[status]),
     h('div', { class: 'conn-body' },
       ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
       h('div', { class: 'actions' }, ...(state.removing === key
@@ -1054,7 +1058,8 @@ function drawConnections(d, f) {
   fill(detail.conns, h('summary', {}, '连接详情', h('span', { class: 'count' }, String(f.connections.length))),
     conflicts.length ? h('p', { class: 'warn-box' }, `${conflicts.map(c => machineName(c.memberId)).join('、')} 上有密钥冲突的通道：已隔离，不经它授权或同步，别的电脑上的通道不受影响。`) : null,
     many ? h('ul', { class: 'glist' }, f.connections.map(c => connRow(f, c)))
-      : [h('dl', { class: 'facts' }, ...fact('节点', h('span', { class: 'mono' }, ch.peerNode ?? ch.node)), ...fact('连接', STATUS_TEXT[ch.status]), ...(multi ? fact('电脑', m.name) : [])),
+      : [h('dl', { class: 'facts' }, ...fact('节点', h('span', { class: 'mono' }, ch.peerNode ?? ch.node)),
+          ...fact('连接', STATUS_TEXT[connectionStatus(ch)]), ...(ch.renewalPending ? fact('个人授权', '待续签') : []), ...(multi ? fact('电脑', m.offline ? m.name + '（离线）' : m.name) : [])),
         ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
         h('div', { class: 'actions split' }, ...(state.removing === key
           ? [h('span', { class: 'secondary' }, '移除后不再同步这位好友，确定吗？'), h('span', { class: 'spacer' }),
@@ -1078,7 +1083,8 @@ function drawDetail() {
       h('div', { class: 'mini-names' }, h('div', { class: 'mini-name truncate selectable' }, accordName({ author, title }))),
       h('span', { class: `badge ${status}` }, STATUS_TEXT[status])),
     h('p', { class: 'g-sub identity' }, f.identityKind === 'person' ? `个人好友 · ${reachText(f)}`
-      : f.identityKind === 'pending' ? `待互认 · 在 ${machineName(f.memberId)}` : `单机好友 · 仅在 ${machineName(f.memberId)}：未经个人证书认证，不并入个人好友`)));
+      : f.connections.some(c => c.renewalPending) ? `单机好友 · ${reachText(f)} · ${RENEWAL}，对方续签后自动更新`
+      : status === 'pending' ? `待互认 · 在 ${machineName(f.memberId)}` : `单机好友 · 仅在 ${machineName(f.memberId)}：未经个人证书认证，不并入个人好友`)));
   detail.info.replaceChildren(...fact('公钥', author ? h('span', { class: 'mono key-full' }, author) : h('span', { class: 'secondary' }, '密钥未互认'),
     author ? h('button', { class: 'btn quiet small', type: 'button', onclick: () => copyFriendKey(author) }, '复制公钥') : null,
     copied ? h('span', { class: copied.kind }, copied.text) : null));
@@ -1428,11 +1434,13 @@ async function flushShare() {
 
 // ---- 好友列表与各台电脑 ----
 function friendTile(f) {
-  const count = f.connections.length, pending = f.connections.filter(c => c.status === 'pending').length, status = friendStatus(f), author = friendAuthor(f), title = friendTitle(f);
+  const count = f.connections.length, status = friendStatus(f), author = friendAuthor(f), title = friendTitle(f);
+  const pending = f.connections.filter(c => connectionStatus(c) === 'pending').length, renewal = f.connections.some(c => c.renewalPending);
   const meta = [author ? `@${shortAuthor(author)}` : '密钥未互认', count > 1 ? `${count} 条连接${status === 'bound' && pending ? `（${pending} 待互认）` : ''}` : null, multi || f.heldOnly ? reachText(f) : null].filter(Boolean).join(' · ');
-  return h('li', {}, h('button', { class: 'f-tile', type: 'button', 'data-focus-id': `friend:${f.key}`, 'aria-label': `${title}，${STATUS_TEXT[status]}${count > 1 ? `，${count} 条连接` : ''}${multi ? `，${reachText(f)}` : ''}`, onclick: e => openDetail(f, e?.currentTarget) },
+  return h('li', {}, h('button', { class: 'f-tile', type: 'button', 'data-focus-id': `friend:${f.key}`, 'aria-label': `${title}，${STATUS_TEXT[status]}${renewal ? '，' + RENEWAL : ''}${count > 1 ? `，${count} 条连接` : ''}${multi ? `，${reachText(f)}` : ''}`, onclick: e => openDetail(f, e?.currentTarget) },
     avatar(friendAvatar(f), 'sm'),
-    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, accordName({ author, title })), h('span', { class: 'f-meta truncate' }, meta)),
+    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, accordName({ author, title })), h('span', { class: 'f-meta truncate' }, meta),
+      renewal ? h('span', { class: 'g-sub' }, RENEWAL) : null),
     h('span', { class: `badge ${status}` }, STATUS_TEXT[status])));
 }
 const netButton = m => (canNet() ? [h('span', { class: 'spacer' }), h('button', { class: 'kebab', type: 'button', title: '网络节点', 'aria-label': '网络节点', 'data-focus-id': `net:${m.id}`, disabled: netBusy, onclick: e => openNet(m, e?.currentTarget) }, netIcon())] : null);

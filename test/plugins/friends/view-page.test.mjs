@@ -3813,3 +3813,74 @@ test('with another friend\'s detail open, holder C coming back online shows TA a
   assert.equal(listsOn(log, 'c'), 1);
   assert.ok(tiles(page).some(one => one.textContent.includes(identityTitle(FRIEND)) && one.textContent.includes('无好友连接')), page.text());
 });
+
+test('machine recognition survives a lapsed personal certificate without enabling personal grants', async t => {
+  const { page, log } = await open(t);
+  const egg = { node: 'egg', author: FRIEND, machine: OTHER, certified: true, bound: false };
+  feed(log, 'a', { friends: [egg] });
+  await flush();
+  assert.match(heroes(page)[0].textContent, /1 位已互认/);
+  const [tile] = tiles(page);
+  for (const text of [tile.textContent, tile.attrs['aria-label']]) {
+    assert.match(text, /已互认/);
+    assert.match(text, /个人授权待续签/);
+    assert.doesNotMatch(text, /待互认/);
+  }
+  tile.fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  assert.match(detail.textContent, /个人授权待续签/);
+  assert.doesNotMatch(detail.textContent, /待互认|个人好友 · 全空间/);
+  assert.equal(buttonIn(page, detail, '授予…').attrs.disabled, '');
+  feed(log, 'a', { friends: [{ ...egg, bound: true }] });
+  await flush();
+  assert.doesNotMatch(tiles(page)[0].textContent + detail.textContent, /待续签/);
+  assert.match(detail.textContent, /个人好友 · 全空间/);
+  assert.equal(buttonIn(page, detail, '授予…').attrs.disabled, undefined);
+  assert.deepEqual(log.calls, []);
+});
+
+test('machine recognition keeps conflicts, pending channels and offline members distinct', async t => {
+  const { page, log } = await open(t, { machines: [A, B], offline: ['b'] });
+  const egg = { node: 'egg', author: FRIEND, machine: OTHER, certified: true, bound: false };
+  feed(log, 'a', { friends: [{ ...egg, conflict: true }, { ...egg, author: THIRD, node: 'new', machine: null }] });
+  feed(log, 'b', { friends: [egg, { ...egg, node: 'waiting', machine: null }] });
+  await flush();
+  const [conflict, pending, bound] = tiles(page);
+  assert.match(conflict.textContent, /密钥冲突/);
+  assert.match(pending.textContent, /待互认/);
+  assert.doesNotMatch(conflict.textContent + pending.textContent, /待续签/);
+  assert.match(bound.textContent, /2 条连接（1 待互认）/);
+  for (const text of ['已互认', '个人授权待续签', '离线']) assert.ok(bound.textContent.includes(text), text);
+  bound.fire('click');
+  await flush();
+  const channels = channelsIn(page, scrims(page)[0]);
+  assert.equal(channels.filter(c => c.textContent.includes('待互认')).length, 1);
+  assert.ok(channels.some(c => c.textContent.includes('个人授权待续签') && c.textContent.includes('已互认')));
+});
+
+test('machine recognition never promotes pending records with only a machine key or incomplete certification', async t => {
+  const { page, log } = await open(t);
+  const pending = { machine: OTHER, author: FRIEND, bound: false };
+  const friends = [
+    { ...pending, node: 'missing' },
+    { ...pending, node: 'unknown', certified: null },
+    { ...pending, node: 'bare', certified: false },
+    { ...pending, node: 'anonymous', certified: true, author: null },
+    { ...pending, node: 'invalid', certified: true, author: 'not-a-key' },
+    { node: 'missing-bound', machine: OTHER, author: FRIEND, certified: true },
+  ];
+  feed(log, 'a', { friends });
+  await flush();
+  assert.match(heroes(page)[0].textContent, /0 位已互认/);
+  assert.match(heroes(page)[0].textContent, /3 待互认/);
+  for (const tile of tiles(page)) {
+    assert.match(tile.textContent, /待互认/);
+    assert.doesNotMatch(tile.textContent, /已互认|待续签/);
+  }
+  tiles(page).find(tile => tile.textContent.includes(identityTitle(FRIEND))).fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  assert.doesNotMatch(detail.textContent, /已互认|待续签/);
+  assert.equal(channelsIn(page, detail).filter(c => c.textContent.includes('待互认')).length, 4);
+});
