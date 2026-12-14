@@ -481,13 +481,15 @@ export class ClaudeSession {
     this.advanceScheduled = true;
     setImmediate(() => {
       this.advanceScheduled = false;
-      if (this.transition || this.prompts.size) return;
+      // Neither the next input nor sleep comes before the last turn's title has settled or been given up (settleIsolatedTitle):
+      // a turn's title is worked out apart from the next one's.
+      if (this.transition || this.prompts.size || this.titling) return;
       if (this.pendingInputs.length && ['sleeping', 'running'].includes(this.phase)) {
         this.transition = this.runIsolatedInput().finally(() => this.isolatedTransitionEnded());
       } else if (this.phase === 'running'
           && this.matchedResult && this.execution === 'idle'
           && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
-          && !this.titling && this.borrowed.isolated.settled()) {
+          && this.borrowed.isolated.settled()) {
         this.phase = 'parking';
         this.transition = this.parkIsolated().finally(() => this.isolatedTransitionEnded());
       }
@@ -1189,7 +1191,8 @@ export class ClaudeSession {
       this.prompts.clear(); this.usage.drop();
     }
     const titled = this.title?.refresh(!failed && !cancelled);
-    // A borrowed session holds the prompt just answered (runIsolatedInput) and its rest until the title settles, bounded.
+    // A borrowed session holds the prompt just answered (runIsolatedInput), the next input and its rest (advanceIsolated) until
+    // the title settles, bounded.
     if (this.pendingInputs) this.titleWait = this.settleIsolatedTitle(titled);
   }
   async settleIsolatedTitle(titled) {

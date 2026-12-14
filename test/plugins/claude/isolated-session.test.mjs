@@ -193,6 +193,19 @@ test('an isolated title that stalls holds its turn only as long as it is let, an
   assert.equal(titles().length, 1);
 });
 
+test('an input queued behind a turn whose title stalls runs after that title is given up, and is titled itself', { timeout: 5000 }, async t => {
+  let calls = 0;
+  const c = await titledSession(t, { titleWaitMs: 50, generate: () => ++calls === 1 ? new Promise(() => {}) : '第二轮标题' });
+  const first = c.turn('Please fix the empty thinking messages'), second = c.turn('And keep the spacing between them');
+  assert.equal((await first).stopReason, 'end_turn');
+  assert.equal((await second).stopReason, 'end_turn');
+  assert.equal(calls, 2);
+  const titles = c.said.filter(update => update?.sessionUpdate === 'session_info_update');
+  assert.deepEqual(titles, [{ sessionUpdate: 'session_info_update', title: '第二轮标题' }]);
+  assert.ok(c.said.indexOf(titles[0]) < c.said.lastIndexOf('answered'));
+  assert.equal(c.stored(), '第二轮标题');
+});
+
 test('an isolated session whose SDK ends while its title is worked out answers the turn at once', { timeout: 5000 }, async t => {
   const generating = Promise.withResolvers();
   const c = await titledSession(t, { titleWaitMs: 60_000, generate: () => { generating.resolve(); return new Promise(() => {}); } });
