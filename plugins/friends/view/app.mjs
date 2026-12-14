@@ -39,8 +39,8 @@ const LEND_POLL_MS = 5000;
 
 // 视图里的每台电脑各存一份数据；没有 friends/machine@1 记录的 `loaded` 为 false。成员在页面生命周期内只增不减：会话入口写明的持有机不在视图里时
 // （如单网关页面），核对过后补进来，当作一台没装好友插件的成员（见 flushShare）。
-// 节点的名字、忙碌、错误、已收回按（电脑, 控制服务器节点 ID）记在 m.fn 里，不与好友通道的 state.busy / state.notice 混用（那两个按 Accord 的 node 记）。
-const pageMember = m => ({ ...m, entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } });
+// 节点的名字、忙碌、错误、已收回按（电脑, 控制服务器节点 ID）记在 m.fn 里，不与好友通道的 state.busy / state.notice 混用（那两个按好友、电脑和 Accord 的 node 记）。
+const pageMember = m => ({ ...m, rows: new Map(), removals: new Map(), entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } });
 const members = listMembers(coda).map(pageMember);
 const multi = members.length > 1;
 let firstRead = false, loadError = null;   // firstRead：第一次读完（成功或失败）才画，之后记录变了才重画
@@ -48,7 +48,6 @@ let firstRead = false, loadError = null;   // firstRead：第一次读完（成�
 const state = { busy: new Set(), writing: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
 let netBusy = false, netView = null; // 同一页同一时间只有一个好友节点操作在途；netView 是开着的抽屉里读到的内容
 const via = m => ({ machine: m.id });
-const rowKey = (m, node) => `${m.id}\u0000${node}`;
 const memberById = id => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
 // 一台机器的名字：视图里的成员用成员名，好友的机器钥匙用短公钥，别的用短 ID。
 const machineName = id => memberById(id)?.name ?? (isAuthor(id) ? `@${shortAuthor(id)}` : id ? String(id).slice(0, 8) : '—');
@@ -82,17 +81,41 @@ addEventListener('message', event => {
 });
 
 // ---- 读目录里各台的 friends/machine@1 ----
+// 行键跟着同一台上的同一通道走，不跟展示分组走。缺字段时保留已知钥匙；
+// 裸机器的 author 是机器钥匙，绑个人证书后才有独立的根钥匙。
+function channelRow(previous = {}, { author, machine, certified, createdAt }) {
+  // 同一好友重新接纳后可以复用原节点和钥匙。两次都知道创建时间才能据此判定重建。
+  const rebuilt = previous.createdAt != null && createdAt != null && previous.createdAt !== createdAt;
+  const changedMachine = previous.machine && machine && previous.machine !== machine;
+  const changedAuthor = previous.author && author && previous.author !== author;
+  const upgraded = certified && !previous.certified && previous.author === (machine || previous.machine);
+  const row = rebuilt || changedMachine || (changedAuthor && !upgraded) ? {} : previous;
+  if (createdAt != null) row.createdAt = createdAt;
+  if (machine) row.machine = machine;
+  if (author) { row.author = author; row.certified ||= certified; }
+  return row;
+}
+// 目录断过一帧后要有钥匙能对上，单凭节点不能把在途移除交给新记录。
+function returningRemoval(m, { node, author, machine }) {
+  const key = m.removals.get(node);
+  if (key && ((author && author === key.author) || (machine && (machine === key.machine || machine === key.author)))) return key;
+}
+function clearRow(key) {
+  gone.delete(key); state.busy.delete(key); state.notice.delete(key);
+  if (state.removing === key) state.removing = null;
+}
 // 条目没了（DELETED）当这台没有记录。记录里的好友表一变，已成功移除而等推送确认的通道就可以清理了。
 function onChange({ type, entry }) {
   const m = memberOf(members, entry?.owner);
   if (!m) return;
   const previousAuthor = m.author;
   applyEntry(m, type === 'DELETED' ? null : entry);
-  if (previousAuthor !== m.author && claim && !claim.outcome && claim.phase !== 'busy') drawClaim();
-  for (const [key, one] of gone) {
-    if (one.m !== m || m.friends.some(f => f.node === one.node)) continue;
-    gone.delete(key); state.busy.delete(key); state.notice.delete(key);
+  const rows = new Map(m.friends.map(f => [f.node, channelRow(m.rows.get(f.node) ?? returningRemoval(m, f), f)]));
+  for (const [node, key] of m.rows) {
+    if (rows.get(node) !== key && m.removals.get(node) !== key) clearRow(key);
   }
+  m.rows = rows;
+  if (previousAuthor !== m.author && claim && !claim.outcome && claim.phase !== 'busy') drawClaim();
   if (firstRead) draw();
 }
 // 哪几台离线：只有 coda/machine@1 的 offline 说得出，它到点不推送，所以打开时读一次，之后隔一会儿再读；读不到就都当在线。
@@ -560,8 +583,10 @@ const liveNotes = () => [...liveErrors].map(([id, message]) => h('div', { class:
 const heldOnly = root => ({ key: `person:${root}`, identityKind: 'person', rootAuthor: root, memberId: null, title: shortAuthor(root), connections: [], online: false, removal: [], heldOnly: true });
 function readFriends() {
   titles = memberTitles(members);
+  const directory = spaceFriends(members, titles);
+  for (const f of directory) for (const ch of f.connections) ch.row = memberById(ch.memberId).rows.get(ch.node);
   // 最后一条连接的移除回执先到时，目录里的旧记录不能再撑着详情或成为授权对象。
-  const found = spaceFriends(members, titles).filter(f => !gone.size || f.connections.length !== 1 || !removedChannel(f.connections[0])?.last);
+  const found = directory.filter(f => !gone.size || f.connections.length !== 1 || !gone.get(f.connections[0].row));
   const people = new Set(found.map(f => f.rootAuthor));
   // 撤销还没结案（结果待确认、无法确认）的身份：持有机上那份读到已撤也留着，等这笔写结案（查回、知道了）才随授权清空拿掉，详情与「查回」不被收走。
   const unsettled = writes.all().filter(e => e.pending.operation.endsWith('.revoke') && e.pending.friendKey?.startsWith('person:')).map(e => e.pending.friendKey.slice('person:'.length));
@@ -586,7 +611,10 @@ function reachText(f) {
 function detailFriend() {
   const d = state.detail;
   if (!d) return undefined;
-  const found = friends.find(f => f.key === d.key) ?? friends.find(f => f.connections.some(c => d.nodes.some(n => n.memberId === c.memberId && n.node === c.node)));
+  // 逐机移除的进度和结果只属于确认时的好友，不能跟着节点转给别人。
+  const match = friends.find(f => f.key === d.key);
+  if (d.removeAll) return friends.find(f => f.connections.some(c => d.removeAll.rows.has(c.row))) ?? match;
+  const found = match ?? friends.find(f => f.connections.some(c => d.nodes.some(n => n.memberId === c.memberId && n.node === c.node)));
   if (found && found.key !== d.key) {
     const keyed = Boolean(friendAuthor(found)) && !d.author;
     Object.assign(d, { key: found.key, author: friendAuthor(found) });
@@ -1087,70 +1115,77 @@ function drawResources(d, f) {
 }
 
 // ---- 连接详情：通道明细、冲突提示、单机解绑与逐机移除 ----
-const currentChannel = (f, m, node) => friends.find(one => one.key === f.key)?.connections.some(c => c.memberId === m.id && c.node === node);
-async function handshake(f, m, ch) {
-  const key = rowKey(m, ch.node);
-  if (state.busy.has(key) || !currentChannel(f, m, ch.node)) return;
+async function handshake(m, ch) {
+  const key = ch.row;
+  if (state.busy.has(key) || m.rows.get(ch.node) !== key) return;
   state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在互认…' }); draw();
   let notice;
   try { await coda.call(LOCAL, 'handshake', { node: ch.node, ...(ch.peerNode ? { peerNode: ch.peerNode } : {}) }, via(m)); notice = { kind: 'ok', text: '互认完成' }; }
   catch (e) { notice = { kind: 'error', text: `互认失败：${e.message}` }; }
-  state.notice.set(key, notice); state.busy.delete(key); state.writing.delete(key); draw();
+  if (m.rows.get(ch.node) === key) state.notice.set(key, notice);
+  state.busy.delete(key); state.writing.delete(key); draw();
 }
 // 移除回执和目录推送都可能先到。授予表单退出前不连带收掉它，退出后按最新记录再收详情。
 function closeRemovedDetail() {
   if (!layers.includes(shareForm.dialog)) closeDialog(detail.dialog);
 }
-// 移除已成功、却还在等 Accord 推送确认这条通道消失的连接。
+// 移除已成功、却还在等 Accord 推送确认这条通道消失的连接。值表示是否单独移除了最后一条。
 const gone = new Map();
-const removedChannel = ch => gone.get(rowKey(memberById(ch.memberId), ch.node));
 // 多连接详情仍展示等推送的通道，但授权时不能再经它写入。
 function shareFriends() {
-  return gone.size ? friends.map(f => ({ ...f, connections: f.connections.filter(ch => !removedChannel(ch)) })) : friends;
+  return gone.size ? friends.map(f => ({ ...f, connections: f.connections.filter(ch => !gone.has(ch.row)) })) : friends;
 }
-async function remove(friend, m, ch) {
-  const key = rowKey(m, ch.node);
-  if (state.busy.has(key) || !currentChannel(friend, m, ch.node)) return;
+// 目录可能先短暂漏掉原通道。在途时保留它的行键，恢复时仍由 channelRow 核对身份。
+async function sendRemoval(m, node, key) {
+  m.removals.set(node, key);
+  try { await coda.call(LOCAL, 'remove', { node }, via(m)); }
+  finally {
+    if (m.removals.get(node) === key) m.removals.delete(node);
+    if (m.rows.get(node) !== key) clearRow(key);
+  }
+}
+async function remove(m, ch) {
+  const key = ch.row;
+  if (state.busy.has(key) || m.rows.get(ch.node) !== key) return;
   state.busy.add(key); state.writing.add(key); state.notice.set(key, { kind: 'progress', text: '正在移除…' }); draw();
   let failure = null;
-  try { await coda.call(LOCAL, 'remove', { node: ch.node }, via(m)); }
+  try { await sendRemoval(m, ch.node, key); }
   catch (e) { failure = { kind: 'error', text: `移除失败：${e.message}` }; }
   state.writing.delete(key);
+  if (m.rows.get(ch.node) !== key) return draw();
   if (failure) { state.busy.delete(key); state.notice.set(key, failure); }
   else {
     if (state.removing === key) state.removing = null;
     // 只剩这一条连接就没有好友可看了；多条时留着弹层，等 Accord 推送变化后画出剩下的连接（最后一条没了，重画时弹层自己关）。
-    const f = detailFriend(), last = f && f.connections.length === 1 && f.connections[0].memberId === m.id && f.connections[0].node === ch.node;
+    const f = detailFriend(), last = f?.connections.length === 1 && f.connections[0].row === key;
     // 推送还没把这条通道拿掉时，它保持不可操作，免得对已移除的通道再发请求；推送到了（onChange）再清理。
-    if (m.friends.some(one => one.node === ch.node)) gone.set(key, { m, node: ch.node, last });
-    else { state.busy.delete(key); state.notice.delete(key); }
+    gone.set(key, last);
     if (last) closeRemovedDetail();
   }
   draw();
 }
 // 逐机移除：按各台的通道逐条移除，按机汇总（离线的不发、失败的写原因），不虚称全部完成。
-const channelWriting = f => f.connections.some(c => state.writing.has(rowKey(memberById(c.memberId), c.node)));
+const channelWriting = f => f.connections.some(c => state.writing.has(c.row));
 async function removeEverywhere(d, f) {
   if (d.removeAll?.busy || channelWriting(f)) return;
   state.removing = null;
-  d.removeAll = { busy: true, results: [] };
+  d.removeAll = { busy: true, results: [], rows: new Set(f.connections.map(c => c.row)) };
   for (const { memberId, nodes } of f.removal) {
     const m = memberById(memberId);
     if (!m || m.offline) { d.removeAll.results.push({ name: machineName(memberId), ok: false, message: '离线，没有移除' }); continue; }
     const failures = [], skipped = [];
     // f.removal 固定为确认时的清单。等待前一条时，其他连接仍可独立操作，目录也可能已变化。
     for (const node of nodes) {
-      const key = rowKey(m, node);
-      if (!currentChannel(f, m, node)) { skipped.push('原连接已不在目录中'); continue; }
+      const key = m.rows.get(node);
+      if (!d.removeAll.rows.has(key)) { skipped.push('原连接已不在目录中'); continue; }
       if (state.busy.has(key)) { skipped.push(gone.has(key) ? '已单独移除' : '其他操作处理中'); continue; }
       if (m.offline) { skipped.push('电脑离线'); continue; }
       state.busy.add(key);
       state.notice.delete(key);
       draw();
       try {
-        await coda.call(LOCAL, 'remove', { node }, via(m));
-        if (m.friends.some(one => one.node === node)) gone.set(key, { m, node });
-        else state.busy.delete(key);
+        await sendRemoval(m, node, key);
+        if (m.rows.get(node) === key) gone.set(key, false);
       } catch (e) { state.busy.delete(key); failures.push(e.message); }
     }
     const done = nodes.length - failures.length - skipped.length;
@@ -1164,12 +1199,14 @@ async function removeEverywhere(d, f) {
   draw();
 }
 function removeAllView(d, f) {
-  const r = d.removeAll, ok = r?.results.every(one => one.ok);
+  const r = d.removeAll && f.connections.some(c => d.removeAll.rows.has(c.row)) ? d.removeAll : null;
+  if (!r && f.removal.length < 2) return null;
   if (r && !r.busy) {
+    const ok = r.results.every(one => one.ok);
     return h('div', { class: ok ? 'note-box' : 'warn-box', role: 'status' }, h('p', {}, ok ? `已从 ${r.results.length} 台电脑移除` : '没有全部移除：'),
       h('ul', { class: 'plain' }, r.results.map(one => h('li', {}, `${one.name}：${one.message}`))));
   }
-  const busy = r?.busy || channelWriting(f);
+  const busy = d.removeAll?.busy || channelWriting(f);
   if (state.removing === `all:${f.key}`) {
     return h('div', { class: 'stack' }, h('p', { class: 'secondary' }, `从 ${f.removal.length} 台电脑上逐一移除 TA，确定吗？`),
       h('div', { class: 'actions' }, h('button', { class: 'btn quiet small', type: 'button', onclick: () => { state.removing = null; draw(); } }, '取消'), h('span', { class: 'spacer' }),
@@ -1184,7 +1221,7 @@ const removeConfirm = (text, label, busy, run) => [h('span', { class: 'secondary
 const CONFLICT = '对方的密钥与之前互认的不一致，可能换了设备或身份。确认是本人后可「重新互认」，否则建议移除。';
 // 多条连接时，逐条列出：通道键、机器、范围只在条与条之间有差别时才写出来，否则分不清；几台电脑时写明在哪台。
 function connRow(f, ch) {
-  const m = memberById(ch.memberId), key = rowKey(m, ch.node), busy = state.busy.has(key), notice = state.notice.get(key);
+  const m = memberById(ch.memberId), key = ch.row, busy = state.busy.has(key), notice = state.notice.get(key);
   const machines = new Set(f.connections.map(c => c.peerMachine).filter(Boolean)), scopes = new Set(f.connections.map(c => c.scope));
   const sub = [multi ? `在 ${m.name}` : null, ch.peerNode && ch.node !== ch.peerNode ? ch.node : null, machines.size > 1 && ch.peerMachine ? `机器 @${shortAuthor(ch.peerMachine)}` : null,
     scopes.size > 1 ? ch.scope : null, ch.offline && multi ? '离线' : null].filter(Boolean);
@@ -1194,8 +1231,8 @@ function connRow(f, ch) {
     h('div', { class: 'conn-body' },
       ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
       h('div', { class: 'actions' }, ...(state.removing === key
-        ? removeConfirm('移除这条连接后不再经它同步，确定吗？', '移除这条连接', busy, () => remove(f, m, ch))
-        : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(f, m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
+        ? removeConfirm('移除这条连接后不再经它同步，确定吗？', '移除这条连接', busy, () => remove(m, ch))
+        : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
           h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { if (state.busy.has(key)) return; state.removing = key; draw(); } }, '移除…')])),
       notice ? h('p', { class: notice.kind }, notice.text) : null));
 }
@@ -1203,8 +1240,8 @@ function drawConnections(d, f) {
   // 只剩授权、没有好友连接的身份：没有连接可列。
   detail.conns.hidden = !f.connections.length;
   if (detail.conns.hidden) return;
-  const many = f.connections.length > 1, [ch] = f.connections, m = memberById(ch.memberId), key = rowKey(m, ch.node);
-  const busy = state.busy.has(key), notice = state.notice.get(key), machinesOf = new Set(f.connections.map(c => c.memberId));
+  const many = f.connections.length > 1, [ch] = f.connections, m = memberById(ch.memberId), key = ch.row;
+  const busy = state.busy.has(key), notice = state.notice.get(key);
   const conflicts = f.identityKind === 'person' ? f.connections.filter(c => c.conflict) : [];
   fill(detail.conns, h('summary', {}, '连接详情', h('span', { class: 'count' }, String(f.connections.length))),
     conflicts.length ? h('p', { class: 'warn-box' }, `${conflicts.map(c => machineName(c.memberId)).join('、')} 上有密钥冲突的通道：已隔离，不经它授权或同步，别的电脑上的通道不受影响。`) : null,
@@ -1212,12 +1249,12 @@ function drawConnections(d, f) {
       : [h('dl', { class: 'facts' }, ...fact('节点', h('span', { class: 'mono' }, ch.peerNode ?? ch.node)), ...fact('连接', STATUS_TEXT[ch.status]), ...(multi ? fact('电脑', m.name) : [])),
         ch.status === 'conflict' ? h('p', { class: 'warn-box' }, CONFLICT) : null,
         h('div', { class: 'actions split' }, ...(state.removing === key
-          ? removeConfirm('移除后不再同步这位好友，确定吗？', '移除好友', busy, () => remove(f, m, ch))
-          : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(f, m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
+          ? removeConfirm('移除后不再同步这位好友，确定吗？', '移除好友', busy, () => remove(m, ch))
+          : [h('button', { class: 'btn quiet small', type: 'button', disabled: busy, onclick: () => handshake(m, ch) }, '重新互认'), h('span', { class: 'spacer' }),
             h('button', { class: 'btn danger small', type: 'button', disabled: busy, onclick: () => { if (state.busy.has(key)) return; state.removing = key; draw(); } }, '移除好友…')])),
         notice ? h('p', { class: notice.kind }, notice.text) : null],
     // 逐机移除开始后，某台的记录先没了（只剩一台）也留着它的进度与按机汇总。
-    machinesOf.size > 1 || d.removeAll ? removeAllView(d, f) : null);
+    removeAllView(d, f));
   detail.conns.open = d.connsOpen;
 }
 detail.conns.addEventListener('toggle', e => { if (state.detail) state.detail.connsOpen = e.target.open; });

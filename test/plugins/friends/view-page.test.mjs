@@ -1912,6 +1912,309 @@ async function removalPage(t, nextA) {
 }
 
 const removeA = ['a', 'n1', 'remove'], removeB = ['b', 'n2', 'remove'];
+const replacement = { friends: [{ ...PERSON('n1'), author: OTHER }] };
+async function checkReplacement(page, detail, author = OTHER) {
+  const tile = tiles(page).find(one => one.textContent.includes(identityTitle(author)));
+  assert.ok(tile, 'replacement is listed');
+  if (detail.hidden) tile.fire('click');
+  await flush();
+  assert.ok(detail.textContent.includes(author));
+  assert.doesNotMatch(detail.textContent, /正在移除|正在逐机移除|移除失败|已移除|已从|没有全部移除/);
+  for (const label of ['重新互认', '移除好友…']) assert.equal(buttonIn(page, detail, label).attrs.disabled, undefined);
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  const form = formOf(page);
+  buttonIn(page, form, '更换').fire('click');
+  assert.equal(pickIn(page, form, identityTitle(author)).attrs.disabled, undefined);
+}
+
+for (const order of ['reply first', 'directory first']) {
+  test(`reused node: single removal, ${order}`, async t => {
+    const { page, log, detail, removal, status } = await startRemoval(t);
+    if (order === 'reply first') {
+      removal.resolve({});
+      await flush();
+      for (const record of [{ friends: [{ ...PERSON('n1'), peerNode: 'renamed' }] }, status]) {
+        feed(log, 'a', record);
+        assert.equal(tiles(page).length, 0, 'late records for the removed identity stay hidden');
+      }
+    } else feed(log, 'a', { friends: [] });
+    feed(log, 'a', replacement);
+    assert.equal(tiles(page).length, 1);
+    if (order === 'directory first') removal.resolve({});
+    await flush();
+    feed(log, 'a', replacement);
+    await checkReplacement(page, detail);
+    assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+  });
+}
+
+test('reused node: bulk removal leaves the other machine locked only for its original friend', async t => {
+  const { a, b, page, log, detail, all, calls, locked } = await removalPage(t);
+  feed(log, 'b', { friends: [PERSON('n1')] });
+  all();
+  a.resolve();
+  await flush();
+  b.resolve();
+  await flush();
+  feed(log, 'a', { friends: [{ ...PERSON('n1'), peerNode: 'renamed' }] });
+  locked(0);
+  locked(1);
+  feed(log, 'a', replacement);
+  assert.notEqual(buttonIn(page, detail, '重新互认').attrs.disabled, undefined);
+  headCloseOf(page, detail).fire('click');
+  await checkReplacement(page, detail);
+  assert.deepEqual(calls(), [removeA, ['b', 'n1', 'remove']]);
+});
+
+test('reused node: late bulk reply and summary belong to the original friend', async t => {
+  const { a, b, page, log, detail, all, calls } = await removalPage(t);
+  all();
+  a.resolve();
+  await flush();
+  feed(log, 'a', { friends: [] });
+  feed(log, 'b', { friends: [{ ...PERSON('n2'), author: OTHER }] });
+  b.resolve();
+  await flush();
+  await checkReplacement(page, detail);
+  assert.deepEqual(calls(), [removeA, removeB]);
+});
+
+test('reused node: a late refusal cannot overwrite a new handshake', async t => {
+  const next = deferred();
+  const { a, page, log, detail, click, calls } = await removalPage(t, next.promise);
+  feed(log, 'b', { friends: [] });
+  click('移除好友…');
+  click('移除好友');
+  feed(log, 'a', replacement);
+  assert.ok(buttonIn(page, detail, '重新互认'), 'new friend has no old confirmation');
+  click('重新互认');
+  a.reject(new Error('旧连接拒绝'));
+  await flush();
+  assert.ok(detail.textContent.includes('正在互认…'));
+  assert.doesNotMatch(detail.textContent, /旧连接拒绝/);
+  assert.notEqual(buttonIn(page, detail, '移除好友…').attrs.disabled, undefined);
+  next.resolve();
+  await flush();
+  assert.ok(detail.textContent.includes('互认完成'));
+  assert.deepEqual(calls(), [removeA, ['a', 'n1', 'handshake']]);
+});
+
+const originalTime = 1700000000000;
+const admitted = (node, createdAt = originalTime) => ({ friends: [{ ...PERSON(node), createdAt }] });
+for (const order of ['direct', 'via-empty']) {
+  test(`readmission: ${order} keeps the new connection usable before and after the old reply`, async t => {
+    const { a, page, log, detail, click, calls } = await removalPage(t);
+    feed(log, 'b', { friends: [] });
+    feed(log, 'a', admitted('n1'));
+    click('移除好友…');
+    click('移除好友');
+    if (order === 'via-empty') feed(log, 'a', { friends: [] });
+    feed(log, 'a', admitted('n1', originalTime + 1000));
+    assert.equal(tiles(page).length, 1);
+    assert.doesNotMatch(detail.textContent, /确定吗/);
+    await checkReplacement(page, detail, FRIEND);
+    buttonIn(page, footOf(page, formOf(page)), '取消').fire('click');
+    assert.deepEqual(calls(), [removeA]);
+    a.resolve({ ok: true });
+    await flush();
+    assert.equal(detail.hidden, false);
+    await checkReplacement(page, detail, FRIEND);
+    assert.deepEqual(calls(), [removeA]);
+  });
+}
+
+test('readmission: bulk removal skips B rebuilt before its turn and leaves A’s new connection alone', async t => {
+  const { a, page, log, detail, all, button, calls } = await removalPage(t);
+  feed(log, 'a', admitted('n1'));
+  feed(log, 'b', admitted('n2'));
+  all();
+  feed(log, 'b', admitted('n2', originalTime + 1000));
+  a.resolve();
+  await flush();
+  assert.deepEqual(calls(), [removeA]);
+  assert.ok(detail.textContent.includes('B：跳过 1 条'));
+  for (const label of ['重新互认', '移除…']) assert.equal(button(label, 1).attrs.disabled, undefined);
+  feed(log, 'a', admitted('n1', originalTime + 1000));
+  for (const label of ['重新互认', '移除…']) assert.equal(button(label, 0).attrs.disabled, undefined);
+  assert.doesNotMatch(detail.textContent, /已移除|没有全部移除/);
+  assert.equal(buttonIn(page, detail, '从所有电脑移除…').attrs.disabled, undefined);
+  assert.deepEqual(calls(), [removeA]);
+});
+
+test('readmission: a late bulk reply does not lock a rebuilt connection or leave its progress', async t => {
+  const { a, b, page, log, detail, all, calls } = await removalPage(t);
+  feed(log, 'b', admitted('n2'));
+  all();
+  a.resolve();
+  await flush();
+  feed(log, 'a', { friends: [] });
+  feed(log, 'b', { friends: [] });
+  feed(log, 'b', admitted('n2', originalTime + 1000));
+  await checkReplacement(page, detail, FRIEND);
+  buttonIn(page, footOf(page, formOf(page)), '取消').fire('click');
+  b.resolve();
+  await flush();
+  await checkReplacement(page, detail, FRIEND);
+  assert.deepEqual(calls(), [removeA, removeB]);
+});
+
+test('readmission: updatedAt, directory version and missing createdAt preserve the original removal', async t => {
+  const { a, page, log, detail, click, calls } = await removalPage(t);
+  feed(log, 'b', { friends: [] });
+  feed(log, 'a', admitted('n1'));
+  click('移除好友…');
+  click('移除好友');
+  for (const [version, createdAt] of [[1001, originalTime], [1002, undefined]]) {
+    log.watches[0].cb({ type: 'MODIFIED', entry: { owner: 'a', version, spec: { author: AUTHOR },
+      status: { friends: [{ ...PERSON('n1'), createdAt, updatedAt: originalTime + version }] } } });
+    assert.ok(detail.textContent.includes('正在移除…'));
+    click('移除好友');
+  }
+  a.resolve();
+  await flush();
+  assert.equal(tiles(page).length, 0);
+  feed(log, 'a', admitted('n1', originalTime + 1000));
+  await checkReplacement(page, detail, FRIEND);
+  assert.deepEqual(calls(), [removeA]);
+});
+
+test('regrouped channel: binding a pending node keeps its removal locked and its refusal visible', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { call: () => gate.promise });
+  feed(log, 'a', { friends: [{ node: 'n1', bound: false }] });
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0], button = label => buttonIn(page, detail, label);
+  const handshake = button('重新互认');
+  button('移除好友…').fire('click');
+  const confirm = button('移除好友');
+  confirm.fire('click');
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  assert.ok(detail.textContent.includes(FRIEND));
+  handshake.fire('click');
+  confirm.fire('click');
+  button('移除好友…')?.fire('click');
+  button('移除好友').fire('click');
+  assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+  assert.notEqual(button('移除好友').attrs.disabled, undefined);
+  assert.ok(detail.textContent.includes('正在移除…'));
+  gate.reject(new Error('持有机拒绝'));
+  await flush();
+  assert.ok(detail.textContent.includes('移除失败：持有机拒绝'));
+  assert.equal(button('移除好友').attrs.disabled, undefined);
+});
+
+test('regrouped channel: a removed machine upgrading to a person stays removed until the root changes', async t => {
+  const { page, log } = await open(t);
+  const machine = { node: 'n1', author: FM, machine: FM, bound: true };
+  feed(log, 'a', { friends: [machine] });
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  buttonIn(page, detail, '移除好友…').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
+  await flush();
+  for (const record of [
+    { node: 'n1', machine: FM, certified: true },
+    PERSON('n1'),
+    { ...PERSON('n1'), certified: false, peerNode: 'renamed' },
+    PERSON('n1'),
+    { node: 'n1' },
+  ]) {
+    feed(log, 'a', { friends: [record] });
+    assert.equal(tiles(page).length, 0, 'the old connection stays hidden');
+  }
+  feed(log, 'a', replacement);
+  await checkReplacement(page, detail);
+  assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+});
+
+test('regrouped channel: bulk removal retains the result when only B’s conflict remains', async t => {
+  const { a, b, log, detail, all, calls } = await removalPage(t);
+  feed(log, 'b', { friends: [{ ...PERSON('n2'), conflict: true }] });
+  all();
+  a.resolve();
+  await flush();
+  assert.deepEqual(calls(), [removeA, removeB]);
+  feed(log, 'a', { friends: [] });
+  b.reject(new Error('冲突未解决'));
+  await flush();
+  assert.equal(detail.hidden, false);
+  assert.ok(detail.textContent.includes('A：已移除 1 条连接'));
+  assert.ok(detail.textContent.includes('B：失败：冲突未解决'));
+  assert.deepEqual(calls(), [removeA, removeB]);
+});
+
+test('directory gap: a node alone cannot attach a keyless removal to a new friend', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { call: () => gate.promise });
+  feed(log, 'a', { friends: [{ node: 'n1', bound: false }] });
+  tiles(page)[0].fire('click');
+  const detail = scrims(page)[0];
+  buttonIn(page, detail, '移除好友…').fire('click');
+  buttonIn(page, detail, '移除好友').fire('click');
+  feed(log, 'a', { friends: [] });
+  feed(log, 'a', replacement);
+  gate.resolve();
+  await flush();
+  await checkReplacement(page, detail);
+  assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+});
+
+for (const result of ['success', 'refused', 'timeout']) {
+  test(`directory gap: single removal still owns the restored connection until ${result}`, async t => {
+    const { page, log, detail, removal, status } = await startRemoval(t);
+    const button = label => buttonIn(page, detail, label);
+    feed(log, 'a', { friends: [] });
+    assert.equal(tiles(page).length, 0);
+    feed(log, 'a', status);
+    assert.equal(tiles(page).length, 1);
+    assert.ok(detail.textContent.includes(FRIEND) && detail.textContent.includes('正在移除…'));
+    assert.notEqual(button('移除好友').attrs.disabled, undefined);
+    button('移除好友').fire('click');
+    const reason = result === 'timeout' ? '请求超时' : '拒绝移除';
+    if (result === 'success') removal.resolve({});
+    else removal.reject(new Error(reason));
+    await flush();
+    feed(log, 'a', status);
+    assert.equal(detail.hidden, result === 'success');
+    assert.equal(tiles(page).length, result === 'success' ? 0 : 1);
+    if (result !== 'success') {
+      assert.ok(detail.textContent.includes(`移除失败：${reason}`));
+      assert.equal(button('移除好友').attrs.disabled, undefined);
+    }
+    assert.deepEqual(log.calls, [{ machine: 'a', op: 'remove', input: { node: 'n1' } }]);
+  });
+}
+
+for (const result of ['success', 'refused']) {
+  test(`directory gap: bulk removal keeps the restored row locked and reports ${result}`, async t => {
+    const { a, b, page, log, detail, all, button, click, calls, locked } = await removalPage(t);
+    all();
+    feed(log, 'a', { friends: [] });
+    feed(log, 'a', { friends: [PERSON('n1')] });
+    assert.equal(channelsIn(page, detail).length, 2);
+    locked(0);
+    click('重新互认', 0);
+    click('移除…', 0);
+    assert.deepEqual(calls(), [removeA]);
+    if (result === 'success') a.resolve();
+    else a.reject(new Error('拒绝移除'));
+    await flush();
+    b.resolve();
+    await flush();
+    feed(log, 'a', { friends: [PERSON('n1')] });
+    assert.equal(detail.hidden, false);
+    assert.ok(detail.textContent.includes('B：已移除 1 条连接'));
+    assert.ok(detail.textContent.includes(result === 'success' ? 'A：已移除 1 条连接' : 'A：失败：拒绝移除'));
+    if (result === 'success') locked(0);
+    else assert.equal(button('移除…', 0).attrs.disabled, undefined);
+    locked(1);
+    assert.deepEqual(calls(), [removeA, removeB]);
+  });
+}
+
 for (const action of ['single', 'handshake']) {
   test(`all-${action}: a pending bulk removal owns A until the directory drops it`, async t => {
     const { a, b, all, button, click, calls, locked } = await removalPage(t);
