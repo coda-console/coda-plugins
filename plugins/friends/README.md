@@ -299,6 +299,14 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 - 旧版留在 `outbox.json` 里的保留类型条目（如已下线的名片 `friends/card`、升级前入队的 `friends/rpc-*`）读表时直接丢掉，随启动或下一次冲洗落盘清理，不补发、也不挡着别的待发条目。插件不会去撤回 Accord 里历史上已发布的旧名片记录。
 - 暂停与恢复某个 `kind` 的外发：`coda self policy.setKind '{"kind":"…","paused":true}'`，`coda self policy.get` 读现状（`policy.json`）；暂停只拦发布，不拦撤回。
 
+## 好友事实引擎（尚未接入）
+
+`lib/friend-graph.mjs` 与 `lib/friend-facts-store.mjs` 是零信任好友通道第一层的事实引擎（`coda-env#115`），与客户端 CodaCore 共用线级规格与测试向量 `test/plugins/friends/fixtures/friend-graph-v1.json`；这一版只有库与测试，插件入口还没有挂载它们。
+
+- **记录**。`coda/friend-claim`（`id` 是对方根身份，`body` 为 `{"roundId": null}` 或 `{"roundId", "role": "init"|"accept", "endpoints"?}`）与 `coda/friend-close`（`id` 是 `<对方>/<roundId>`，永久关轮）。字段精确匹配、整条 JCS 至多 4096 字节；带 `cert` 一律 `cert_forbidden`；签名字节是 `UTF8("accord:record:1\n" + JCS(去掉 sig 的记录))`，用 `author` 的 Ed25519 公钥直接验。
+- **折叠**。每个 `(author, kind, id)` 取 `(version, sig)` 最大的一条；任一方的墓碑关掉该轮；双方指向同一未关轮次且一 `init` 一 `accept` 为 `active`，否则取 `(version, author)` 最大的开放 `init` 为 `pending`，都没有为 `none`。
+- **事实库**。独立的 `friend-facts.sqlite`（`node:sqlite`，WAL，写事务 `BEGIN IMMEDIATE`），分 `claim`、`reserve`、`close` 三层，每个作者占用三层键数之和，配额默认 1024：只拦本人提交（`source: "author"`）新增键的声明；节点转带（`replica`）照收以保证分区恢复后收敛；关轮不受配额限制并消去本作者同轮的预留。`scan`、`fetch`、`push` 每次至多 32 条，游标绑定库的 `epoch`、修订号（有一条 `stored` 的 `push` 才加 1）、范围与位置，对不上答 `{ reset: true }`：翻页途中库有实际变更就从头扫，不漏游标之前的新事实。
+
 ## 已下线的功能
 
 名片编辑（昵称、照片、Emoji、字标、主题色、裁剪上传）、本机备注（`notes.json`、`coda self notes.*`）、`set-card`、私信 `send-dm`、动态 `post-feed` 与 `dm`、`feed` 两条帧流都已移除。插件本地写 `outbox.json`、`policy.json` 与授权用的 `rpc/` 目录（授权、发出项、操作记录）；旧版留下的 `notes.json` 不再被读取。

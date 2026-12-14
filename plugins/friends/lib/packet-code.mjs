@@ -5,6 +5,9 @@
 // 签名本身（含可选 cert）交宿主 coda/accord@1:verify 验，这里只管格式。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
+import { canonicalize } from './jcs.mjs';
+
+export { canonicalize };
 
 export const PACKET_KIND = 'friends/quota-packet';
 export const PACKET_PREFIX = 'coda-packet-v1:';
@@ -23,25 +26,6 @@ const isTime = value => Number.isSafeInteger(value) && value >= 0;
 const textOk = (value, chars = Infinity) => typeof value === 'string' && value !== '' && value.isWellFormed() && !CONTROL.test(value)
   && Buffer.byteLength(value) <= FIELD_BYTES && [...value].length <= chars;
 const invalid = message => Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
-
-/** RFC 8785 JCS：对象键按 UTF-16 码元排序，数字按 ECMAScript 的最短写法，字符串只转义 JSON 必须转义的；孤立代理项与非有限数抛错。 */
-export function canonicalize(value) {
-  if (value === null || typeof value === 'boolean') return JSON.stringify(value);
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new TypeError('JCS 不接受非有限数');
-    return JSON.stringify(value);
-  }
-  if (typeof value === 'string') {
-    if (!value.isWellFormed()) throw new TypeError('JCS 不接受孤立的代理项');
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
-  if (isPlain(value)) {
-    return `{${Object.keys(value).filter(key => value[key] !== undefined).sort()
-      .map(key => `${canonicalize(key)}:${canonicalize(value[key])}`).join(',')}}`;
-  }
-  throw new TypeError(`JCS 不接受 ${typeof value}`);
-}
 
 /** 红包正文的问题：合格给 null，否则给原因。 */
 export function packetBodyProblem(body) {

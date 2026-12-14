@@ -1,0 +1,42 @@
+{
+  "v": 1,
+  "seeds": {
+    "A": "0101010101010101010101010101010101010101010101010101010101010101",
+    "B": "0202020202020202020202020202020202020202020202020202020202020202",
+    "C": "0303030303030303030303030303030303030303030303030303030303030303"
+  },
+  "authors": {
+    "A": "ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "B": "ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    "C": "ed25519:ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+  },
+  "rounds": {
+    "x": "10101010101010101010101010101010",
+    "y": "20202020202020202020202020202020",
+    "z": "30303030303030303030303030303030"
+  },
+  "hSigningBytesSha256": "8968a119a558e4d393cdc1367716d80e8eee37a663dfd607545fd2fe260d18a5",
+  "records": {
+    "a": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","version":1,"body":{"roundId":"10101010101010101010101010101010","role":"init"},"sig":"32b733fe72787f44844793703e05c1908c4f1524f243764c75f1e0fff41d78b8bd947acc5e0b3fd8c21e85fe16e68c94465ad6f59ca2aec4b67a3ec66eca1306"},
+    "b": {"author":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","kind":"coda/friend-claim","id":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","version":1,"body":{"roundId":"10101010101010101010101010101010","role":"accept"},"sig":"3ca5df2ef0970871184eaceefb95b0f3df45604b618bf8686e8c96a0484e1e54682b64c91f0da09b7eb688fd68676835433b781f75f7f01032dd29b792dbb008"},
+    "c": {"author":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","kind":"coda/friend-claim","id":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","version":1,"body":{"roundId":"20202020202020202020202020202020","role":"init"},"sig":"86e3d30e660d1a2d161beadd7e149758567749fb42a658b38ccb5e638ed68e776d355f7ac99be14979fa951d86a7e1f698caddf2ec781c87bc7221097b8fac0a"},
+    "d": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-close","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394/10101010101010101010101010101010","version":2,"body":{"roundId":"10101010101010101010101010101010"},"sig":"bc661c3dfad70f7782e054a7387f2738ac6d7fc1b54b5caa6b90c45c9c5e336cdb4243294a7bd1dd92e375c2c187fe57064f16f28f1921adb2116fd241258504"},
+    "e": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","version":3,"body":{"roundId":"10101010101010101010101010101010","role":"init"},"sig":"428aecc53cf7027a76c3e04f35b09d451e30d08b1ea02ce4982b7f18681b326c95826a9e9e88a174d31d6a44ecd32a113c8b4b476d9de8a5f53c885ae4a88008"},
+    "f": {"author":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","kind":"coda/friend-claim","id":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","version":2,"body":{"roundId":null},"sig":"b4368bc38e356b58f2de4acfd9c3d63c3468638819764c209bb6b6f5802a416d0db5e26dd29b85c27c0d56956110f6ec21b0e88264f2795bd24af83215d4f40a"},
+    "g": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1","version":2,"body":{"roundId":"20202020202020202020202020202020","role":"init"},"sig":"bb6f9b5417d6fc7c4236ad639ca65ca0c58dc06a46b0e9dbc34ef0d59b90c378de59ba841feebf1295d19c4fe15f99e05e1e01d916cd3b76d27bb39c01c12b0c"},
+    "h": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","version":4,"body":{"roundId":"30303030303030303030303030303030","role":"init","endpoints":[{"root":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","machine":"ed25519:ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"}]},"sig":"da378a15cd59d9c1cb4061a7017ad4211abda7872ea793f9b2b5a4130a264220ae8eea64f18a448ae5d017d0bb53db0235e793e578a9fbdefda296cb55de8f01"},
+    "i": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","version":1,"body":{"roundId":"10101010101010101010101010101010","role":"init"},"cert":{"key":"ed25519:ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1","from":0,"until":9,"sig":"7ae71b2b283429f0ec961ba4e2b40e339189a6d41568782607c6f0e581a3331a4030dfec671c5333a76b269a32bed20e21b048129259c17f2ced2253c77bab0f"},"sig":"eeb6164f82e5d9a130ecda857fb2c643c043189e3f8c57b0d5a9e4c4d0d52e66917f63d8c7208c6568fc27e92e9621110edda2850e08b3d5d20fee846dbb3a0f"},
+    "j": {"author":"ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c","kind":"coda/friend-claim","id":"ed25519:8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","version":1,"body":{"roundId":"20202020202020202020202020202020","role":"init"},"sig":"32b733fe72787f44844793703e05c1908c4f1524f243764c75f1e0fff41d78b8bd947acc5e0b3fd8c21e85fe16e68c94465ad6f59ca2aec4b67a3ec66eca1306"}
+  },
+  "cases": [
+    {"id":"active","in":["a","b"],"pair":["A","B"],"state":"active","round":"x"},
+    {"id":"dual-init","in":["a","c"],"pair":["A","B"],"state":"pending","round":"x","init":"A"},
+    {"id":"same-version","in":["a","b","c"],"pair":["A","B"],"state":"pending","round":"x","init":"A","claimB":"c"},
+    {"id":"close-first","in":["d","a","b","e"],"pair":["A","B"],"state":"none","closed":["x"]},
+    {"id":"clear-wins","in":["a","f","b"],"pair":["A","B"],"state":"pending","round":"x","init":"A","claimB":"f"},
+    {"id":"extensions","in":["i","j"],"reject":{"i":"cert_forbidden","j":"bad_signature"}},
+    {"id":"signed-endpoint","in":["h"],"pair":["A","B"],"state":"pending","round":"z","init":"A"},
+    {"id":"quota-and-close","quota":4,"steps":[["a","author","stored",2],["g","author","stored",4],["h","author","quota",4],["d","author","stored",4],["d","author","known",4],["e","author","stored",4]],"pair":["A","B"],"state":"none","closed":["x"]},
+    {"id":"partition-merge","quota":4,"partitions":[["a","g"],["h"]],"usedA":5,"extra":[["d","replica","stored",5]],"pair":["A","B"],"state":"pending","round":"z","init":"A"}
+  ]
+}
