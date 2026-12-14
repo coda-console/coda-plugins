@@ -120,6 +120,59 @@ test('isolated queries wait for their result, idle and settlements, then resume 
   assert.equal(ends, 0);
 });
 
+// A borrowed session's title goes back inside the execution of the turn it follows: told before that turn is answered, and the
+// session not let go to sleep while it is worked out; a generator that stalls holds the answer only as long as it is let.
+async function titledSession(t, { generate, titleWaitMs }) {
+  const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-title-'));
+  const fixture = fixtureSdk(), launches = [];
+  let stored = null;
+  const sdk = { ...fixture,
+    async getSessionInfo(id, options) { const info = fixture.getSessionInfo(id, options); return info && { ...info, customTitle: stored }; },
+    async renameSession(_id, title) { stored = title; },
+    query(input) { const query = Object.assign(fixture.query(input), { generateSessionTitle: generate }); launches.push(query); return query; } };
+  const session = new ClaudeSession({ sdk, titleWaitMs, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
+    isolated: { ...unrestricted, settled: () => true } } });
+  t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
+  const said = [];
+  session.client = { notify: async (method, params) => said.push(params.update?.sessionUpdate === 'session_info_update' ? params.update : method) };
+  await session.open({ cwd: '/project', _meta: { coda: { friendMcpNames: ['coda'] } } });
+  const turn = text => session.prompt({ prompt: [{ type: 'text', text }] }).then(answer => { said.push('answered'); return answer; });
+  return { session, said, launches, turn, stored: () => stored };
+}
+
+test('an isolated session tells its title before its turn is answered, and sleeps only after', { timeout: 5000 }, async t => {
+  const generating = Promise.withResolvers(), held = Promise.withResolvers();
+  const c = await titledSession(t, { generate: async (context, options) => { generating.resolve({ context, options }); return held.promise; } });
+  const answered = c.turn('Please fix the empty thinking messages');
+  const { context, options } = await generating.promise;
+  assert.match(context, /empty thinking messages/);
+  assert.deepEqual(options, { persist: false });
+  await delay(30);
+  assert.ok(!c.said.includes('answered'));
+  assert.equal(c.session.phase, 'running');
+  held.resolve('隐藏空白思考');
+  assert.equal((await answered).stopReason, 'end_turn');
+  const titled = c.said.findIndex(update => update?.sessionUpdate === 'session_info_update');
+  assert.deepEqual(c.said[titled], { sessionUpdate: 'session_info_update', title: '隐藏空白思考' });
+  assert.ok(titled < c.said.indexOf('answered'));
+  assert.equal(c.stored(), '隐藏空白思考');
+  await until(t, () => c.session.phase === 'sleeping');
+
+  // Woken in a query of its own, the title it has is the one it keeps: nothing generated again, nothing told again.
+  assert.equal((await c.turn('another')).stopReason, 'end_turn');
+  assert.equal(c.launches.length, 2);
+  assert.equal(c.said.filter(update => update?.sessionUpdate === 'session_info_update').length, 1);
+});
+
+test('an isolated title that stalls holds its turn only as long as it is let', { timeout: 5000 }, async t => {
+  const c = await titledSession(t, { titleWaitMs: 50, generate: () => new Promise(() => {}) });
+  const started = Date.now();
+  assert.equal((await c.turn('Please fix the empty thinking messages')).stopReason, 'end_turn');
+  assert.ok(Date.now() - started >= 40);
+  assert.ok(!c.said.some(update => update?.sessionUpdate === 'session_info_update'));
+  await until(t, () => c.session.phase === 'sleeping');
+});
+
 test('unexpected isolated SDK EOF still ends the ACP session', { timeout: 5000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-eof-'));
   const fixture = fixtureSdk(), started = Promise.withResolvers(), ended = Promise.withResolvers();

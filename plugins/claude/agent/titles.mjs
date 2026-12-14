@@ -1,6 +1,28 @@
 // SDK headless sessions do not automatically generate the CLI's topic title.
 // Use the same native generator as the ACP adapter, without blocking the event
 // pump or asking the main conversation to produce extra output.
+// A borrowed (isolated) session's title is told inside the turn whose result it follows, so that it travels with that turn's
+// execution to the borrower: its prompt is answered once the title settles, within `timeout`, or at once when the session is
+// let go (`signal`). A generator that stalls never holds the turn longer than that.
+export const TITLE_WAIT_MS = 15_000;
+export async function settleTitle(work, { signal, timeout = TITLE_WAIT_MS } = {}) {
+  if (signal?.aborted) return;
+  let timer, abort;
+  try {
+    await Promise.race([
+      Promise.resolve().then(work).catch(() => {}),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, timeout);
+        abort = resolve;
+        signal?.addEventListener('abort', abort, { once: true });
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
 export class SessionTitle {
   context = ''; settled = false; pending = null; last = null;
   constructor({ sdk, query, cwd, sessionId, publish, alive, onError = () => {} }) {

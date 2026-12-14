@@ -21,7 +21,7 @@ import { workspaceOffered } from './workspace.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
-import { SessionTitle } from './titles.mjs';
+import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
 import { permissionRequest } from './permissions.mjs';
 import { agentPolicy } from './policy.mjs';
@@ -141,9 +141,10 @@ export const retryBudget = (env, fallback) => {
 
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
-  // told of the main thread's cache, and of its wakeups' times, is read by.
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout }) {
-    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
+  // told of the main thread's cache, and of its wakeups' times, is read by. `titleWaitMs`: how long a borrowed session's answer waits
+  // for its title (titles.mjs settleTitle).
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout, titleWaitMs = TITLE_WAIT_MS }) {
+    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded, titleWaitMs });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
@@ -485,7 +486,7 @@ export class ClaudeSession {
       } else if (this.phase === 'running'
           && this.matchedResult && this.execution === 'idle'
           && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
-          && this.borrowed.isolated.settled()) {
+          && !this.titling && this.borrowed.isolated.settled()) {
         this.phase = 'parking';
         this.transition = this.parkIsolated().finally(() => this.isolatedTransitionEnded());
       }
@@ -526,7 +527,8 @@ export class ClaudeSession {
         const { input, resolve, reject } = this.pendingInputs.shift();
         this.matchedResult = false;
         this.execution = 'running';
-        this.sendPrompt(input).then(resolve, reject);
+        // Its title, worked out as its result came (result), is told before it is answered: within its execution.
+        this.sendPrompt(input).then(async answer => { await this.titleWait; resolve(answer); }, reject);
       }
     } catch (error) {
       if (!this.wake?.signal.aborted && this.phase !== 'closing') {
@@ -778,7 +780,6 @@ export class ClaudeSession {
   get asking() { return [...this.withdrawals.values()].includes(this.sessionId); }
   // What is said to the session goes into what its title is made of.
   heard(content) {
-    if (this.pendingInputs) return;
     this.titleContext = ((this.titleContext ?? '') + '\n' + content + '\n').slice(-1000);
     if (this.title) { this.title.append(this.titleContext); this.titleContext = ''; }
   }
@@ -930,7 +931,9 @@ export class ClaudeSession {
         // The model this turn runs as chosen: a model chosen while it goes is the next turn's.
         this.turnAsked = this.current.model;
         this.turnModels = new Set([m.model]);
-        if (!this.pendingInputs && !this.title) {
+        // A borrowed session's query is started again each time it wakes: its title is worked out with the one going.
+        if (this.title) this.title.query = this.query;
+        else {
           const sessionId = this.sessionId;
           this.title = new SessionTitle({ sdk: this.sdk, query: this.query, cwd: this.cwd, sessionId, alive: () => ['starting', 'running'].includes(this.phase),
             publish: title => this.update(sessionId, { sessionUpdate: 'session_info_update', title }) });
@@ -1182,7 +1185,14 @@ export class ClaudeSession {
       for (const prompt of this.prompts.values()) prompt.reject(unsent);
       this.prompts.clear(); this.usage.drop();
     }
-    void this.title?.refresh(!failed && !cancelled);
+    const titled = this.title?.refresh(!failed && !cancelled);
+    // A borrowed session holds the prompt just answered (runIsolatedInput) and its rest until the title settles, bounded.
+    if (this.pendingInputs) this.titleWait = this.settleIsolatedTitle(titled);
+  }
+  async settleIsolatedTitle(titled) {
+    this.titling = (this.titling ?? 0) + 1;
+    try { await settleTitle(() => titled, { signal: this.borrowed.isolated.signal, timeout: this.titleWaitMs }); }
+    finally { if (!--this.titling) this.advanceIsolated(); }
   }
   async close() {
     if (this.pendingInputs) {
