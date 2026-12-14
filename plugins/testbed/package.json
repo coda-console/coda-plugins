@@ -4,7 +4,7 @@
   "displayName": "测试机",
   "description": "排队使用 iPhone、iPad、安卓测试机与登记的 Mac",
   "icon": { "symbol": "iphone", "color": "gray" },
-  "version": "5.1.0",
+  "version": "5.2.0",
   "engines": {
     "coda": 17
   },
@@ -25,7 +25,7 @@
     "commands": [
       {
         "name": "testbed-sim",
-        "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/host-sim.mjs\""
+        "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/testbed-sim.mjs\""
       }
     ],
     "instructions": "用 iPhone/iPad 或安卓测试机：workflow_run 调 use-testbed，inputs 给 device（设备名）或 select（如 platform=android）和 instructions；要装 App 再给 app（绝对路径）。拿到任务后用 testbed-sim run --kind <设备名> -- <命令> 操作，做完用 workflow_task 答复。",
@@ -51,17 +51,10 @@
       "coda/group@1",
       "coda/resource@1"
     ],
-    "optionalProtocolImplementations": [
-      "host/kind@1"
-    ],
     "records": [
       {
         "kind": "coda/resource@1",
         "command": "scripts/resource.mjs"
-      },
-      {
-        "kind": "host/kind@1",
-        "command": "scripts/kind.mjs"
       }
     ]
   },

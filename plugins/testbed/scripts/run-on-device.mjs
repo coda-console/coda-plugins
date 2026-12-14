@@ -1,4 +1,4 @@
-// The step of 在测试机上执行 that runs the command a session's testbed-sim handed over for a test device (scripts/host-sim.mjs),
+// The step of 在测试机上执行 that runs the command a session's testbed-sim handed over for a test device (scripts/testbed-sim.mjs),
 // once the device is lent to it: in the session's directory, with the session's environment, as if testbed-sim had run it
 // there; for an Android device, with `ANDROID_SERIAL` its adb address. Its commands see the device as theirs
 // (`HOST_SIM_LEASE`), so that a project script calling testbed-sim again for it inside runs at once. The command's exit

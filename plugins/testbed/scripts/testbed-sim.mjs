@@ -1,6 +1,5 @@
-// This plugin's command `testbed-sim` (README.md): `testbed-sim run|check --kind <设备名> …` for a test device. The host plugin's
-// `host-sim`, when installed, hands a device kind to it whole (the record `host/kind@1`). In a session doing that device's task, a
-// command is handed to the capability 在测试机上执行 and followed with `coda run`: Coda lends it the device the task holds
+// This plugin's command `testbed-sim` (README.md): `testbed-sim run|check --kind <设备名> …` for a test device.
+// In a session doing that device's task, a command is handed to the capability 在测试机上执行 and followed with `coda run`: Coda lends it the device the task holds
 // and runs it in the session's directory, with its environment. Inside that command (`HOST_SIM_LEASE=coda-run:<设备名>`),
 // or in a step whose run holds the device's group (`CODA_GROUPS` names device:<设备名>), it runs at once.
 import { resolveDevice } from './resolve-device.mjs';
@@ -40,7 +39,7 @@ if (command === 'run' && (held || thread)) {
     // not lent, say —, so it goes then; let go of (75, or a signal), the run goes on and reads it however late that is.
     const env = session();
     delete env.HOST_SIM_LEASE; delete env.HOST_SIM_DEVICES;
-    const dir = join(process.env.TMPDIR || tmpdir(), 'coda-host-sim');
+    const dir = join(process.env.TMPDIR || tmpdir(), 'coda-testbed-sim');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const spec = join(dir, `${randomUUID()}.json`);
     writeFileSync(spec, JSON.stringify({ argv, cwd: process.cwd(), env, kind }), { mode: 0o600 });
