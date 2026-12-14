@@ -159,7 +159,8 @@ export class ClaudeSession {
     // Packaged by the host (`CODA_AGENT_POLICY`, policy.mjs): its tools are only the MCP servers it gives at open.
     this.packaged = agentPolicy(env, !!borrowed) === 'packaged';
     // `lifetime`: aborted as the session ends, so that nothing it still answers waits on what can no longer come (a title).
-    if (borrowed?.isolated) { this.pendingInputs = []; this.lifetime = new AbortController(); }
+    // `titleWaits`: what stops each wait for a turn's title (settleIsolatedTitle), as Coda stops the session's work (cancel).
+    if (borrowed?.isolated) { this.pendingInputs = []; this.lifetime = new AbortController(); this.titleWaits = new Set(); }
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
@@ -684,6 +685,8 @@ export class ClaudeSession {
   cancel({ sessionId }) {
     if (sessionId !== this.sessionId) return;
     if (this.pendingInputs) {
+      // A turn already done is answered at once as it ended, its title given up.
+      for (const wait of this.titleWaits) wait.abort();
       for (const input of this.pendingInputs.splice(0)) input.resolve({ stopReason: 'cancelled' });
       if (this.phase === 'waking') {
         this.wake.abort();
@@ -1197,11 +1200,16 @@ export class ClaudeSession {
   }
   async settleIsolatedTitle(titled) {
     this.titling = (this.titling ?? 0) + 1;
+    const stopped = new AbortController();
+    this.titleWaits.add(stopped);
     try {
-      const signal = AbortSignal.any([this.borrowed.isolated.signal, this.lifetime.signal]);
+      const signal = AbortSignal.any([this.borrowed.isolated.signal, this.lifetime.signal, stopped.signal]);
       // One not settled in time is given up, so that the next turn's title is tried afresh with the query it runs in.
       if (!await settleTitle(() => titled, { signal, timeout: this.titleWaitMs })) this.title?.abandon();
-    } finally { if (!--this.titling) this.advanceIsolated(); }
+    } finally {
+      this.titleWaits.delete(stopped);
+      if (!--this.titling) this.advanceIsolated();
+    }
   }
   async close() {
     if (this.pendingInputs) {

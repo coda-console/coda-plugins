@@ -140,9 +140,9 @@ async function titledSession(t, { generate, titleWaitMs, rename = async (title, 
   t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
   const said = [];
   session.client = { notify: async (method, params) => said.push(params.update?.sessionUpdate === 'session_info_update' ? params.update : method) };
-  await session.open({ cwd: '/project', _meta: { coda: { friendMcpNames: ['coda'] } } });
+  const { sessionId } = await session.open({ cwd: '/project', _meta: { coda: { friendMcpNames: ['coda'] } } });
   const turn = text => session.prompt({ prompt: [{ type: 'text', text }] }).then(answer => { said.push('answered'); return answer; });
-  return { session, said, launches, turn, stored: () => stored };
+  return { session, sessionId, said, launches, turn, stored: () => stored };
 }
 
 test('an isolated session tells its title before its turn is answered, and sleeps only after', { timeout: 5000 }, async t => {
@@ -243,6 +243,17 @@ test('an attempt given up while it reads the stored title asks no generator afte
   reading.resolve({});
   await attempt;
   assert.deepEqual(asked, []);
+});
+
+test('stopping an isolated session while its done turn waits on its title answers that turn at once', { timeout: 5000 }, async t => {
+  const generating = Promise.withResolvers();
+  const c = await titledSession(t, { titleWaitMs: 60_000, generate: () => { generating.resolve(); return new Promise(() => {}); } });
+  const answered = c.turn('Please fix the empty thinking messages');
+  await generating.promise;
+  c.session.cancel({ sessionId: c.sessionId });
+  assert.equal((await answered).stopReason, 'end_turn');
+  assert.ok(!c.said.some(update => update?.sessionUpdate === 'session_info_update'));
+  await until(t, () => c.session.phase === 'sleeping');
 });
 
 test('an isolated session whose SDK ends while its title is worked out answers the turn at once', { timeout: 5000 }, async t => {
