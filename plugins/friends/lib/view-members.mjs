@@ -2,7 +2,7 @@
 // 页面不自己选机器：App 的全局视图里有哪几台，页面就显示哪几台；数据是目录里的 friends/machine@1，没有这条记录的成员（没装插件、旧版）不出节。
 
 import { identityTitles, isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
-import { certStateOf, mergeFriendRows, statusOf } from './friends.mjs';
+import { certStateOf, hasMachineBinding, mergeFriendRows, statusOf } from './friends.mjs';
 
 /** 页面上全部成员的本人 author 与全部好友的 author 一起算的展示名（author → 标题）：跨电脑的同昵称同尾号撞号时向左加位。 */
 const authorsOf = members => members.flatMap(m => [m.author, ...m.friends.map(friend => friend.author)]);
@@ -76,9 +76,7 @@ const isGatewayChannel = (friend, c) => friend.identityKind === 'person' && AUTH
 
 const channelFrom = (member, friend) => ({ memberId: member.id, memberTitle: member.name, offline: member.offline, selfAuthor: member.author,
   node: friend.node, scope: friend.scope, peerNode: friend.peerNode ?? null, peerMachine: typeof friend.machine === 'string' && friend.machine ? friend.machine : null,
-  // 仅用于展示。旧摘要可能只有机器公钥，不能据此认定曾经通过个人证书互认。
-  renewalPending: friend.bound === false && friend.certified === true && !friend.conflict &&
-    isAuthor(friend.author) && isAuthor(friend.machine),
+  renewalPending: friend.bound === false && hasMachineBinding(friend, isAuthor),
   status: statusOf(friend), certified: friend.certified === true, updatedAt: friend.updatedAt ?? 0, conflict: Boolean(friend.conflict) });
 
 const byChannel = (a, b) => CHANNEL_RANK[a.status] - CHANNEL_RANK[b.status] || b.updatedAt - a.updatedAt || compareText(a.memberId, b.memberId) || compareText(a.node, b.node);
