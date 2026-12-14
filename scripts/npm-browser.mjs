@@ -84,9 +84,9 @@ function classifySheet(snapshot) {
         || !mentionsOnlyNpmjs(list(sheet.texts))) {
       return ['unknown', '无法确认多凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗'];
     }
-    // clickableChoice 与 safari-ax 的 firstClickable 是同一条规则：没有可 AXPress 的单选、行或单元格就不是可自动点的选择。
-    if (sheet.clickableChoice !== true) {
-      return ['unknown', typeof sheet.choiceReason === 'string' && sheet.choiceReason
+    // 仅在已核实归属的选择面板上，AXPress 和行选择都不可用才交给本人。
+    if (sheet.clickableChoice !== true && sheet.selectableRow !== true) {
+      return ['passkey-manual', typeof sheet.choiceReason === 'string' && sheet.choiceReason
         ? sheet.choiceReason : '通行密钥弹窗有选择控件，但不能自动点第一条'];
     }
     return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有凭据可选'];

@@ -2,10 +2,10 @@
 //   snapshot                         只读，输出 JSON
 //   press-web-button <按钮名> <id>   仅 "Sign In" / "Use security key"
 //   press-passkey-continue <id>      仅 npmjs.com 的 Passkey 确认弹窗里的「继续 / Continue」
-//   press-passkey-choice <id>        仅 npmjs.com 的多凭据弹窗：点第一条可 AXPress 的通行密钥；第二次扫描完整且「继续」仍在同一张 Sheet 上才再点
+//   press-passkey-choice <id>        仅 npmjs.com 的多凭据弹窗：用 AXPress 或 AXSelected 选第一条通行密钥；第二次扫描完整且「继续」仍在同一张 Sheet 上才再点
 //   press-human-checkbox <id>        仅恰好一个已启用、文案匹配的人机验证复选框
 // <id> 是本次 CLI 授权的标识：点击时焦点窗口活动网页的 AXURL 必须属于它（路径 /auth/cli/<id>、/login/cli/<id> 或 next=/login/cli/<id>）。
-// 点击一律走 AXPress，不合成鼠标事件；绝不读取任何输入框的值（密码框只报告存在与归属）。
+// 只用 AXPress 和 AXSelected，不合成鼠标事件；绝不读取任何输入框的值（密码框只报告存在与归属）。
 import AppKit
 import ApplicationServices
 import Foundation
@@ -265,6 +265,18 @@ func firstClickable<E>(_ choices: [Choice<E>]) -> Choice<E>? {
     return first
 }
 
+// macOS 27.2 的凭据表里 AXRow 没有 AXEnabled，AXCell 已启用但没有 AXPress。
+// 只允许选中该单元格所属的第一行，不向后寻找其他凭据。
+func credentialRow<E>(_ choices: [Choice<E>], _ r: Reader<E>, _ gaps: Gaps) -> Choice<E>? {
+    guard let cell = firstCredential(choices), cell.role == "AXCell",
+          let row = choices.first(where: { $0.role == "AXRow" }), row.trusted,
+          let parent = r.tree.parent(cell.element), r.tree.same(parent, row.element),
+          let table = r.tree.parent(row.element), r.tree.role(table) == "AXTable", r.enabled(table),
+          r.text(table, "AXIdentifier", gaps) == "SingleCredentialProviderTable",
+          r.text(row.sheet, "AXIdentifier", gaps) == "AuthorizationView" else { return nil }
+    return row
+}
+
 func unclickableChoiceReason<E>(_ choices: [Choice<E>]) -> String {
     if let first = firstCredential(choices), !first.canPress { return "第一条通行密钥（\(first.role)）不支持 AXPress" }
     let roles = Array(Set(choices.map(\.role))).sorted().joined(separator: "、")
@@ -332,10 +344,11 @@ struct Observation<E> {
         var sheetValue: Any = NSNull()
         if let s = sheet {
             let clickable = firstClickable(s.choices) != nil
+            let selectableRow = !clickable && credentialRow(s.choices, page.r, page.gaps) != nil
             sheetValue = ["sheets": s.count, "texts": s.texts, "buttons": s.buttons,
                           "secureFields": s.secure, "choiceControls": s.choiceControls, "trustedChoiceControls": s.trustedChoiceControls,
-                          "clickableChoice": clickable,
-                          "choiceReason": json(s.choiceControls > 0 && !clickable ? unclickableChoiceReason(s.choices) : nil),
+                          "clickableChoice": clickable, "selectableRow": selectableRow,
+                          "choiceReason": json(s.choiceControls > 0 && !clickable && !selectableRow ? unclickableChoiceReason(s.choices) : nil),
                           "attachedToWindow": s.attachedToWindow]
         }
         return ["axTrusted": trusted, "frontBundle": json(front), "safariRunning": safariRunning,
@@ -488,7 +501,7 @@ func continueOnSameSheet<E>(_ o: Observation<E>, _ expected: String, _ sheet: E)
     return (matches[0].element, matches[0].name)
 }
 
-// 多凭据弹窗不交给远程桌面：只点第一条已启用且可信的单选、行或单元格。这一条不能 AXPress 就停，不改点后面的。
+// 优先 AXPress，凭据表的单元格不能按时选中父行。
 // 点完只有仍在同一张 Sheet、扫描完整（含按钮文案与密码框子角色）、且有唯一的「继续 / Continue」才再点。密码框留给系统密码卡片。
 func pressPasskeyChoice(_ expected: String) -> Never {
     let o = observe()
@@ -501,10 +514,24 @@ func pressPasskeyChoice(_ expected: String) -> Never {
         fail("无法确认凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗")
     }
     if !mentionsOnlyNpmjs(sheet.texts) { fail("Sheet 文本没有精确指向 npmjs.com") }
-    guard let target = firstClickable(sheet.choices) else { fail(unclickableChoiceReason(sheet.choices)) }
-    let selected = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
-    guard selected == .success else { fail("AXPress 失败（\(selected.rawValue)）") }
-    if let next = continueOnSameSheet(observe(), expected, target.sheet) { press(next.element, next.name) }
+    if let target = firstClickable(sheet.choices) {
+        let selected = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
+        guard selected == .success else { fail("AXPress 失败（\(selected.rawValue)）") }
+        if let next = continueOnSameSheet(observe(), expected, target.sheet) { press(next.element, next.name) }
+    } else if let row = credentialRow(sheet.choices, axReader, o.page.gaps) {
+        guard AXUIElementSetAttributeValue(row.element, "AXSelected" as CFString, kCFBooleanTrue) == .success else {
+            fail("无法设置通行密钥行的 AXSelected")
+        }
+        let current = observe()
+        guard let scan = current.sheet, scan.trustedChoiceControls == scan.choiceControls,
+              let first = credentialRow(scan.choices, axReader, current.page.gaps),
+              let next = continueOnSameSheet(current, expected, row.sheet),
+              CFEqual(first.element, row.element), attr(row.element, "AXSelected") as? Bool == true,
+              text(next.element, "AXIdentifier") == "CredentialPickerContinueButton" else {
+            fail("无法确认第一行已选中且原弹窗仍有继续按钮")
+        }
+        press(next.element, next.name)
+    } else { fail(unclickableChoiceReason(sheet.choices)) }
     emit(["ok": true, "pressed": "passkey-choice"])
     exit(0)
 }

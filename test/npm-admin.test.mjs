@@ -524,10 +524,58 @@ test('poll-step：多凭据通行密钥自己点第一条，点完出现密码�
   assert.equal(h.calls.some(([action]) => action === 'choose_passkey'), false);
 });
 
-test('poll-step：通行密钥选择点完仍在就放弃；点的过程中 CLI 结束则完成', async () => {
+for (const outcome of ['选中行', '写入失败', '没有可用动作']) test(`poll-step：AXCell 不支持 AXPress，${outcome}，交回后继续观测原授权`, async () => {
+  const h = cliHarness('ok');
+  const running = runCli({ mode: 'deprecate', name: NAME, version: '1.2.3', message: 'm' }, h.options);
+  const sheet = { sheets: 1, attachedToWindow: true, texts: ['登录“npmjs.com”'], buttons: ['取消', '继续'],
+    choiceControls: 2, trustedChoiceControls: 2, clickableChoice: false, selectableRow: outcome !== '没有可用动作', secureFields: [] };
+  const snapshot = { axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1], sheet,
+    url: 'https://www.npmjs.com/escalate/webauthn?next=/login/cli/login-1' };
+  const password = () => {
+    snapshot.sheet = { ...sheet, choiceControls: 0, secureFields: [{ enabled: true, helperOwned: true,
+      bundleId: 'com.apple.AuthenticationServices.Helper', linkedToSafariWindow: true }] };
+  };
+  const calls = [];
+  const browser = safariBrowser(async (command, args) => {
+    calls.push(command === 'open' ? command : args[0]);
+    if (args[0] === 'press-passkey-choice') {
+      if (outcome === '写入失败') return { status: 1, stdout: JSON.stringify({ reason: '无法设置 AXSelected' }) };
+      password();
+      return { status: 0, stdout: JSON.stringify({ ok: true, pressed: '继续' }) };
+    }
+    return { status: 0, stdout: JSON.stringify(snapshot) };
+  });
+  let time = 0;
+  const poll = () => pollStep({ dir: h.dir, browser, now: () => time, sleep: async ms => { time += ms; } });
+  try {
+    await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+    if (outcome !== '选中行') {
+      assert.equal((await poll()).action, 'operate_desktop');
+      assert.equal(readState(h.dir, FILES.abort), null);
+      assert.equal(readState(h.dir, FILES.done), null);
+      password();
+    }
+    const result = await poll();
+    assert.equal(result.action, 'system_auth');
+    assert.equal(result.auth_id, 'login-1');
+    assert.equal(calls.filter(c => c === 'open').length, 1);
+    assert.equal(calls.filter(c => c === 'press-passkey-choice').length, outcome === '没有可用动作' ? 0 : 1);
+  } finally { writeFileSync(`${h.log}.release`, ''); }
+  assert.equal((await running).ok, true);
+});
+
+test('poll-step：选择报错时面板已变化，重新识别后继续，不交出已消失的选择框', async () => {
+  const h = pollHarness(['passkey-choice', 'passkey-confirm', 'passkey-password-ready']);
+  h.browser.choosePasskey = async () => { throw new Error('原选择框已关闭'); };
+  h.auth(1);
+  assert.equal((await h.poll()).action, 'system_auth');
+  assert.deepEqual(h.calls.filter(([verb]) => verb === 'continue'), [['continue', '1']]);
+});
+
+test('poll-step：通行密钥选择点完仍在就交给本人；点的过程中 CLI 结束则完成', async () => {
   const stuck = pollHarness(['passkey-choice']);
   stuck.auth(1);
-  assert.match((await stuck.poll()).reason, /多次点击后仍停在 passkey-choice/);
+  assert.equal((await stuck.poll()).action, 'operate_desktop');
   assert.equal(stuck.calls.filter(([verb]) => verb === 'choose-passkey').length, POLL_LIMITS.repeats);
 
   let clicked = false;
@@ -916,11 +964,14 @@ test('verify-bootstrap：provenance 的仓库、工作流、tarball SHA-512、�
   await assert.rejects(verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: onlyPublish.fetch, run: fakeGh([[]]).run, install: async () => assert.fail() }), /没有 SLSA provenance/);
 });
 
-test('npm-admin.bpmn 只运行已合并提交，通行密钥选择不交远程桌面，系统密码仍弹卡片', () => {
+test('npm-admin.bpmn 只运行已合并提交，通行密钥自动选择失败交给本人，系统密码仍弹卡片', () => {
   const bpmn = readFileSync(BPMN, 'utf8');
   assert.match(bpmn, /coda:mergedOnly="true"/);
   for (const element of ['verify-human', 'secret-request', 'secret-fill']) assert.match(bpmn, new RegExp(`calledElement="${element}"`));
-  assert.equal(bpmn.includes('operate-desktop'), false);
+  assert.match(bpmn, /sourceRef="action" targetRef="desktop">\s*<conditionExpression[^>]*>=poll.action = "operate_desktop"</);
+  assert.match(bpmn, /id="desktop"[^>]*calledElement="operate-desktop"[^]*?"bundleID":"com.apple.Safari","role":"AXSheet","identifier":"AuthorizationView"/);
+  assert.match(bpmn, /sourceRef="desktopOk" targetRef="toPoll">\s*<conditionExpression[^>]*>=desktop.result = "done"</);
+  assert.match(bpmn, /id="desktop-failed" sourceRef="desktopOk" targetRef="abortDesktop"[^]*?{{desktop.result}}[^]*?abort-browser/);
   assert.equal(bpmn.includes('choose_passkey'), false);
   assert.match(bpmn, /calledElement="secret-fill"/);
   assert.match(bpmn, /name="target" value="system"/);

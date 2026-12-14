@@ -282,9 +282,9 @@ export const POLL_LIMITS = Object.freeze({
   interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, loginGrace: 15_000, total: 45 * 60_000, steps: 80, repeats: 3,
 });
 
-// 一次调用推进到流程要做的下一件事：done / verify_human / need_credentials / fill_login / system_auth / abort。
+// 一次调用推进到流程要做的下一件事：done / verify_human / operate_desktop / need_credentials / fill_login / system_auth / abort。
 // human-checkbox 不交出去：本次授权里自己点一次复选框，点完还在才改为 verify_human。
-// passkey-choice 也不交出去：自己点第一条通行密钥；点完出现系统密码框才返回 system_auth。
+// 通行密钥先自动选择，操作失败后重新观测，仍在通行密钥面板才交给本人。
 // need_credentials 另带 credentials：reuse 先试本会话已存的凭据，request 直接弹 secret-request。
 // browser-state.json 记已打开的 seq 与其授权标识、本 seq 各动作的次数、是否已动手。只在已打开的 seq 还没被 auth-settled.json 标成完成时观测页面；
 // 完成后旧页面停在哪里都不管，只等新链接或 cli-done。页面无法识别时每一轮仍先看 cli-done 与新链接；
@@ -297,10 +297,14 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
   const reply = (action, reason = '') => { save(); return { action, reason }; };
   const abort = reason => { writeAbort(dir, reason); return reply('abort', reason); };
   const over = key => (state.asks[key] = (state.asks[key] ?? 0) + 1) > (key === 'login' ? 1 : limits.repeats);
+  const askDesktop = reason => {
+    state.acted = true;
+    return over('operate_desktop') ? abort(`本人操作后仍停在通行密钥弹窗：${reason}`) : reply('operate_desktop', reason);
+  };
   try {
     if (state.steps > limits.steps) return abort(`轮询超过 ${limits.steps} 步`);
     if (state.steps > 1) await sleep(limits.settle);
-    let unknownSince = null;
+    let unknownSince = null, passkeyFailure;
     for (;;) {
       if (readState(dir, FILES.done)) return reply('done', 'npm CLI 已结束');
       if (now() - state.startedAt > limits.total) return abort(`等待 npm 授权超过 ${Math.round(limits.total / 60_000)} 分钟`);
@@ -310,6 +314,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
         Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null, checkboxMissed: false });
         save();
         unknownSince = null;
+        passkeyFailure = null;
         await sleep(limits.settle);
         continue;
       }
@@ -339,10 +344,19 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
             continue;
           case 'cloudflare-turnstile':
             return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
+          case 'passkey-manual':
+            return askDesktop(page.reason);
           case 'passkey-choice':
-            if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
-            await browser.choosePasskey(state.authId);
-            state.acted = true;
+          case 'passkey-confirm':
+            if (passkeyFailure?.state === page.state) return askDesktop(passkeyFailure.reason);
+            if (over(page.state)) return askDesktop(`多次点击后仍停在 ${page.state}：${page.reason}`);
+            try {
+              if (page.state === 'passkey-choice') await browser.choosePasskey(state.authId);
+              else await browser.continuePasskey(state.authId);
+              state.acted = true;
+            } catch (error) {
+              passkeyFailure = { state: page.state, reason: error.message };
+            }
             save();
             await sleep(limits.settle);
             continue;
@@ -360,10 +374,8 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
             return state.credentials ? reply('fill_login', page.reason) : { ...reply('need_credentials', page.reason), credentials: 'reuse' };
           }
           case 'npm-security-key':
-          case 'passkey-confirm':
             if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
-            if (page.state === 'npm-security-key') await browser.press('Use security key', state.authId);
-            else await browser.continuePasskey(state.authId);
+            await browser.press('Use security key', state.authId);
             state.acted = true;
             save();
             await sleep(limits.settle);
