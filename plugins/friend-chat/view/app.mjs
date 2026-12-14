@@ -366,17 +366,20 @@ function bindRename() {
   }
   syncRename(info);
 }
+// 单行框赋值时会去掉 CR/LF。只用框里能显示的初值判断改动，保留快照里的原名。
+const singleLineTitle = title => title.replace(/[\r\n]/g, '');
+const renameDirty = () => rename && rename.rev !== rename.synced && renameInput.value !== singleLineTitle(rename.base);
 function syncRename(info) {
   const slot = rename && slotOf(rename.who, 'rename', rename.group);
   const waiting = !!rename && (ui.writing === slot || pending.has(slot));
   // 新快照更新比较基线，只有人没再动过的输入才一起更新。
   if (info && !waiting && fresh > rename.held) {
     // 手动改回原名后，若只因远端改名才变成脏稿，失焦不能替人覆盖远端。
-    if (rename.rev !== rename.synced && info.title !== rename.base && renameInput.value.trim() === rename.base) rename.rejected = rename.rev;
+    if (rename.rev !== rename.synced && info.title !== rename.base && renameInput.value.trim() === singleLineTitle(rename.base)) rename.rejected = rename.rev;
     rename.base = info.title;
     if (rename.rev === rename.synced) renameInput.value = rename.base;
   }
-  renameNo.hidden = renameOk.hidden = !rename || renameInput.value === rename.base;
+  renameNo.hidden = renameOk.hidden = !renameDirty();
   // 只撤本行的必填提示，不重画打断组字，也不按文案误清服务端拒绝。
   if (ui.notes.get(slot) === requiredTitle && renameInput.value.trim()) {
     ui.notes.delete(slot);
@@ -390,13 +393,13 @@ function syncRename(info) {
 async function saveTitle(how) {
   pressing = null;
   const r = rename;
-  if (!r || r.who !== scope()) return;
-  const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), raw = renameInput.value, title = raw.trim(), rev = r.rev;
-  if (raw === r.base || ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
+  if (!renameDirty() || r.who !== scope()) return;
+  const slot = slotOf(r.who, 'rename', r.group), info = ui.data?.groups.find(one => one.group === r.group), title = renameInput.value.trim(), rev = r.rev;
+  if (ui.busy || pending.has(slot) || !info?.active || !ui.data.certActive) return;
   if (how === 'blur' && rev === r.rejected) return;
   if (!title) { ui.notes.set(slot, requiredTitle); return draw(); }
   ui.notes.delete(slot);
-  if (title === r.base) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
+  if (title === singleLineTitle(r.base)) { renameInput.value = r.base; r.synced = r.rev; return draw(); }
   // 成功只把基线推进到新群名；人在途中又改过（哪怕改回旧名）就留着那份新稿，没改过才把输入框换成规范后的新名。
   await write('rename', r.group, 'groupRename', { group: r.group, title }, { ok: '群名已更新', done: (result, seen) => renameDraft(r.key, d => {
     if (result === 'ok') {

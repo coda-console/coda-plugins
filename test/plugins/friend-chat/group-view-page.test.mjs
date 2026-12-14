@@ -515,6 +515,72 @@ const titled = (titles = {}) => {
   return data;
 };
 
+test('群名就地编辑：单行框清除换行不算编辑，失焦、回车和取消都不写', async t => {
+  const titles = { [OTHER]: '甲\n乙' };
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
+    groupSnapshot: () => titled(titles),
+    groupRename: msg => { titles[msg.group] = msg.title; return {}; },
+  } });
+  await openGroup(page, '小组');
+  const input = titleInput(page), no = labeled(page, '取消改名'), ok = labeled(page, '保存群名');
+  // 只在这个复用的群名框上模拟浏览器给单行 input 赋值时清除 CR/LF。
+  let value = input.value;
+  Object.defineProperty(input, 'value', {
+    get: () => value,
+    set: next => { value = next.replace(/[\r\n]/g, ''); },
+  });
+  const unchanged = async expected => {
+    assert.equal(input.value, expected);
+    input.focus();
+    await blur(input);
+    assert.deepEqual(sentOf(log, 'groupRename'), [], '只聚焦再失焦不写');
+    assert.ok(no.hidden && ok.hidden);
+    input.focus();
+    await press(input, 'Enter');
+    await press(input, 'Escape');
+    await blur(input);
+    assert.deepEqual(sentOf(log, 'groupRename'), []);
+    assert.ok(no.hidden && ok.hidden);
+  };
+  await unchanged('小组');
+  await openGroup(page, titles[OTHER]);
+  await unchanged('甲乙');
+  for (const how of ['失焦', '回车']) {
+    const save = () => how === '失焦' ? blur(input) : press(input, 'Enter');
+    type(input, '甲乙丙');
+    type(input, '甲乙');
+    await save();
+    assert.deepEqual(sentOf(log, 'groupRename'), [], '退格还原后' + how + '不写');
+    assert.ok(no.hidden && ok.hidden);
+    type(input, '  甲乙  ');
+    await save();
+    assert.deepEqual(sentOf(log, 'groupRename'), [], '只改首尾空白后' + how + '不写');
+    assert.equal(input.value, '甲乙');
+    assert.ok(no.hidden && ok.hidden);
+    assert.equal(titles[OTHER], '甲\n乙');
+  }
+  titles[OTHER] = '丙\r丁\r\n戊';
+  page.intervals[0]();
+  await flush();
+  await unchanged('丙丁戊');
+
+  type(input, '丙丁戊己');
+  type(input, '丙丁戊');
+  titles[OTHER] = '远端\n新名';
+  page.intervals[0]();
+  await flush();
+  assert.equal(input.value, '丙丁戊');
+  await blur(input);
+  assert.deepEqual(sentOf(log, 'groupRename'), [], '退格还原后收到新快照，失焦不覆盖远端');
+  type(input, '放弃的改名');
+  assert.ok(!no.hidden && !ok.hidden);
+  await press(input, 'Escape');
+  await unchanged('远端新名');
+  type(input, '  新群名  ');
+  await blur(input);
+  assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: OTHER, title: '新群名' }, 'b']]);
+});
+
 test('群名就地编辑：改脏才在输入框右侧露出 ×、✓（有读屏名），回车同 ✓；在途时再回车、失焦、点 ✓ 都不重复提交', async t => {
   const titles = {}, reply = deferred();
   const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
