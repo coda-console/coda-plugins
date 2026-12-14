@@ -26,6 +26,17 @@ export function createGroupViewBridge(coda, groups) {
     if (!isAuthor(input?.author)) throw fail('invalid_input', '须为 ed25519:… 公钥');
     return input.author;
   };
+  const checkRoot = (owner, actual = groups.selfRoot()) => {
+    if (owner !== actual) throw fail('invalid_state', '个人身份已切换，请刷新并重新核对身份');
+  };
+  // self.handle 保留原入参。页面把身份和必填字段一起封装，旧持有机也会因缺少顶层业务字段而拒绝。
+  const personal = action => async (input, { fromView } = {}) => {
+    if (!fromView) return action(input, groups.selfRoot());
+    const payload = input.payload;
+    if (!isAuthor(payload?.expectedRoot)) throw fail('invalid_input', '缺少有效的个人身份，请升级好友对话插件并刷新群聊页面，重新核对身份');
+    checkRoot(payload.expectedRoot);
+    return action(payload, payload.expectedRoot);
+  };
   // 一块 base64 正文：标准 base64（长度为 4 的倍数），解码后 1 字节到 48 KiB。
   const chunkOf = (value, what) => {
     const problem = () => fail('invalid_input', `${what}须为 base64，解码后 1 字节到 ${CHUNK_BYTES} 字节`);
@@ -46,7 +57,8 @@ export function createGroupViewBridge(coda, groups) {
 
   async function groupSnapshot() {
     const entry = await coda.get(ACCORD), view = accordView(entry), certificate = entry?.status?.certificate ?? null;
-    const root = groups.selfRoot();
+    const root = view.selfRoot;
+    checkRoot(root);
     // 与私聊同一口径：个人根签名、证书 active（宿主按时间窗口算好的）。
     const certActive = resolveAccordPeers(entry).canSign;
     const listed = (await groups.listGroups()).filter(info => info.active || info.history);
@@ -57,10 +69,12 @@ export function createGroupViewBridge(coda, groups) {
     const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
       ...[...invites.values()].map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
       ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.entries(info.neighbors).flat(2)])])]);
+    const provideSessions = (await coda.settings?.get())?.[PROVIDE] !== false;
+    checkRoot(root);
     return {
       root, machine: view.selfMachine, certActive,
       ...(Number.isFinite(certificate?.until) ? { certUntil: certificate.until } : {}),
-      provideSessions: (await coda.settings?.get())?.[PROVIDE] !== false,
+      provideSessions,
       groups: listed.map(info => {
         const add = adds.get(info.group), statusOf = author => add?.members.find(one => one.author === author);
         return {
@@ -72,7 +86,7 @@ export function createGroupViewBridge(coda, groups) {
           incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
         };
       }),
-      pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title,
+      pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title, admitHash: one.admitHash,
         inviter: { author: one.from.author, name: titles.get(one.from.author), machine: one.from.machine } })),
       friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
       blocked: blocked.map(one => ({ author: one.author, since: one.since, name: titles.get(one.author) })),
@@ -81,18 +95,19 @@ export function createGroupViewBridge(coda, groups) {
 
   return {
     groupSnapshot,
-    groupCreate: async input => groups.createGroup({ title: text(input?.title, '群名') }),
+    groupCreate: personal((input, owner) => groups.createGroup({ title: text(input?.title, '群名') }, owner)),
     // 只能邀请此刻绑定了个人身份的直连未拉黑好友：通道、范围以本机 Accord 为准，不信页面给的。
-    async groupInvite(input) {
+    groupInvite: personal(async (input, owner) => {
       const group = groupId(input), view = accordView(await coda.get(ACCORD));
+      checkRoot(owner, view.selfRoot);
       const friend = invitees(view).find(one => one.author === input?.author && one.machine === input.machine && one.channel === input.channel && one.scope === input.scope);
       if (!friend) throw fail('invalid_input', '对方不是可邀请的直连好友');
-      return groups.inviteFriend(group, friend);
-    },
-    groupAcceptInvite: async input => groups.acceptInvite(groupId(input)),
-    async groupDeclineInvite(input) { await groups.declineInvite(groupId(input)); return {}; },
-    groupRename: async input => groups.updateTitle(groupId(input), text(input?.title, '群名')),
-    groupLeave: async input => groups.leaveGroup(groupId(input)),
+      return groups.inviteFriend(group, friend, owner);
+    }),
+    groupAcceptInvite: personal((input, owner) => groups.acceptInvite(groupId(input), owner)),
+    groupDeclineInvite: personal(async (input, owner) => { await groups.declineInvite(groupId(input), owner); return {}; }),
+    groupRename: personal((input, owner) => groups.updateTitle(groupId(input), text(input?.title, '群名'), owner)),
+    groupLeave: personal((input, owner) => groups.leaveGroup(groupId(input), owner)),
     async groupBlock(input) {
       const author = authorOf(input);
       if (author === groups.selfRoot() || author === accordView(await coda.get(ACCORD)).selfMachine) throw fail('invalid_input', '不能拉黑自己');

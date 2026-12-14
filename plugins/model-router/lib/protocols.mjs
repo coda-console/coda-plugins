@@ -1,4 +1,4 @@
-// Sources（上游连接）的协议定义与配置校验。纯函数，不碰 Coda 与文件系统。
+// Sources（上游连接）的协议定义与配置校验。纯函数，不碰 Coda 与文件系统，也不用 Node 专属全局（管理页核对保存结果时在浏览器里用同一套规整）。
 //   { id, name, protocol, baseUrl, authMode, authHeader?, models, headers, extraBody, capabilities, enabled }
 // API Key 不在其中：它只存在本机的密文文件里（source-store.mjs），请求头里由持有机在发上游请求时才拼上（requestHeaders）。
 
@@ -23,19 +23,43 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 const RESERVED = ['host', 'content-length', 'content-type', 'content-encoding', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'expect', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection'];
 // 凭据只走密文通道：headers 里不许放这些头。
 const CREDENTIALS = ['authorization', 'x-api-key', 'x-goog-api-key', 'cookie', 'set-cookie'];
-const ALLOWED = ['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled'];
+// 非密配置的全部字段：normalizeSource 只收这些（别的一律拒绝），规整结果也只含这些。
+export const CONFIG_FIELDS = ['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled'];
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isPlain = value => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const encoder = new TextEncoder();
+const byteLength = text => encoder.encode(text).length;   // UTF-8 字节数；JSON.stringify 的结果总是合规的 UTF-16，与 Buffer.byteLength 相同
 
-function jsonProblem(value, depth = 0) {
-  if (depth > LIMITS.depth) return `嵌套超过 ${LIMITS.depth} 层`;
-  if (value === null || typeof value === 'boolean') return null;
-  if (typeof value === 'string') return value.isWellFormed() ? null : '含不合法的字符串';
-  if (typeof value === 'number') return Number.isFinite(value) ? null : '含非有限数字';
-  if (Array.isArray(value)) return value.map(item => jsonProblem(item, depth + 1)).find(Boolean) ?? null;
-  if (isPlain(value)) return Object.values(value).map(item => jsonProblem(item, depth + 1)).find(Boolean) ?? null;
-  return '须为纯 JSON';
+export const NON_FINITE = '含非有限数字';
+
+// 根为 0，成员和元素（含标量）各加一层。逆序入栈，让持有机按原顺序深度优先报首错。
+// 页面只预检已解析 JSON 的序列化风险：超深也要继续找会被写成 null 的非有限数字。
+export function extraBodyProblem(value, { preflight = false } = {}) {
+  let depthProblem = null;
+  for (const stack = [[value, 0]]; stack.length;) {
+    const [item, depth] = stack.pop();
+    if (depth > LIMITS.depth) {
+      depthProblem ??= `嵌套超过 ${LIMITS.depth} 层`;
+      if (!preflight) return depthProblem;
+    }
+    if (item === null || typeof item === 'boolean') continue;
+    if (typeof item === 'number') {
+      if (!Number.isFinite(item)) return NON_FINITE;
+      continue;
+    }
+    if (typeof item === 'string') {
+      if (!preflight && !item.isWellFormed()) return '含不合法的字符串';
+      continue;
+    }
+    const array = Array.isArray(item);
+    if (!preflight && !array && !isPlain(item)) return '须为纯 JSON';
+    const children = array ? item : Object.values(item);
+    for (let i = children.length - 1; i >= 0; i--) {
+      if (i in children) stack.push([children[i], depth + 1]);
+    }
+  }
+  return depthProblem;
 }
 
 function baseUrlProblem(value) {
@@ -60,7 +84,7 @@ function headerName(value, where) {
 export function normalizeSource(input) {
   const fail = problem => ({ problem });
   if (!isPlain(input)) return fail('Source 须为对象');
-  const stray = Object.keys(input).find(key => !ALLOWED.includes(key));
+  const stray = Object.keys(input).find(key => !CONFIG_FIELDS.includes(key));
   if (stray) return fail(`不认识 ${stray}`);
   const { id, name, protocol, baseUrl, authMode = 'default', authHeader, models = [], headers = {}, extraBody = {}, enabled = true } = input;
   if (typeof id !== 'string' || !ID.test(id)) return fail('id 须为 1–64 个字母、数字、- 或 _');
@@ -77,7 +101,7 @@ export function normalizeSource(input) {
   if (models.some(model => typeof model !== 'string' || model.length > LIMITS.text || !model.isWellFormed())) return fail(`models 的每项须为至多 ${LIMITS.text} 个字符的字符串`);
   const modelList = [...new Set(models.map(model => model.trim()).filter(Boolean))];
   if (modelList.length > LIMITS.models) return fail(`models 至多 ${LIMITS.models} 项`);
-  if (Buffer.byteLength(JSON.stringify(modelList)) > LIMITS.modelsBytes) return fail(`models 序列化后至多 ${LIMITS.modelsBytes} 字节`);
+  if (byteLength(JSON.stringify(modelList)) > LIMITS.modelsBytes) return fail(`models 序列化后至多 ${LIMITS.modelsBytes} 字节`);
   if (!isPlain(headers)) return fail('headers 须为对象');
   const entries = Object.entries(headers);
   if (entries.length > LIMITS.headers) return fail(`headers 至多 ${LIMITS.headers} 项`);
@@ -92,9 +116,9 @@ export function normalizeSource(input) {
     if (typeof value !== 'string' || value.length > LIMITS.headerValue || CONTROL.test(value) || !value.isWellFormed()) return fail(`headers.${lower} 须为至多 ${LIMITS.headerValue} 个字符、不含换行与控制字符的字符串`);
   }
   if (!isPlain(extraBody)) return fail('extraBody 须为纯 JSON 对象');
-  const body = jsonProblem(extraBody);
+  const body = extraBodyProblem(extraBody);
   if (body) return fail(`extraBody ${body}`);
-  if (Buffer.byteLength(JSON.stringify(extraBody)) > LIMITS.extraBytes) return fail(`extraBody 序列化后至多 ${LIMITS.extraBytes} 字节`);
+  if (byteLength(JSON.stringify(extraBody)) > LIMITS.extraBytes) return fail(`extraBody 序列化后至多 ${LIMITS.extraBytes} 字节`);
   const capabilities = input.capabilities === undefined ? [...PROTOCOLS[protocol].capabilities] : input.capabilities;
   if (!Array.isArray(capabilities) || capabilities.some(item => !CAPABILITIES.includes(item))) return fail(`capabilities 须为 ${CAPABILITIES.join('、')} 中的字符串数组`);
   if (typeof enabled !== 'boolean') return fail('enabled 须为布尔');
@@ -106,6 +130,9 @@ export function normalizeSource(input) {
     },
   };
 }
+
+// 条目的非密配置：按 CONFIG_FIELDS 取有的字段，读回条目里的 keySet、configRevision、recordId 与运行信息都不算。
+export const publicConfig = entry => Object.fromEntries(CONFIG_FIELDS.filter(key => Object.hasOwn(entry, key)).map(key => [key, entry[key]]));
 
 // 去掉首尾空白与结尾的斜杠：拼路径时不会出现 //。
 const trimUrl = value => value.trim().replace(/\/+$/, '');

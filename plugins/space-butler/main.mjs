@@ -129,20 +129,25 @@ export async function activate(coda) {
       return { ok: false, status: 'error', error: { code: error?.code ?? 'error', message: `读不到控制面的待签：${error?.message ?? error}` } };
     }
     if (!queued && proposed && !force) {
-      // 内存里的待签数可能还是入队前的旧值：现查一次，明确为 0 才算队列清空，可以重提；查不到当作还在排着。
+      // 内存里的待签数可能还是入队前的旧值：现查一次，明确为 0 才算队列清空，可以重提。
       let fresh = null;
       try { fresh = countOf(await coda.query(control(), 'pending-count', {})); } catch {}
       if (fresh === 0) proposed = null;
-      queued = proposed;
     }
-    // 复用的那条可能已被拒（别的待签让队列不空），所以允许强制重提（canForce）。
+    // 查待签期间，watch 可能已经收到了管家目录。
+    const current = snapshot().project;
+    if (current.status !== 'missing') return { ok: true, status: 'exists', project: current };
     if (queued) return { ok: true, status: 'reused', actionId: queued, canForce: true };
+    // 旧编号只能防止重复提议，其他操作也可能让待签数不为零。
+    if (proposed && !force) return { ok: true, status: 'unconfirmed', actionId: proposed, canForce: true };
     let called;
     try {
       called = await coda.call(control(), 'invoke', { kind: MACHINE, id: machineId, operation: 'create-project',
         input: { provider: 'empty', name: NAME, tags: [PLUGIN, ADMIN] }, reason: '准备一个可使用控制面工具的管家会话目录', mode: 'propose' });
     } catch (error) {
-      return { ok: false, status: error?.code === 'forbidden' ? 'rejected' : 'error', error: { code: error?.code ?? 'error', message: error?.message ?? String(error) } };
+      // 明确拒绝（forbidden）或确定没调成（effects: none）可以直接重试；超时、断线等可能已经送达，是 unknown，要先去控制面核对。
+      const status = error?.code === 'forbidden' ? 'rejected' : error?.effects === 'none' ? 'error' : 'unknown';
+      return { ok: false, status, error: { code: error?.code ?? 'error', message: error?.message ?? String(error) } };
     }
     if (called?.state === 'pending' && called.actionId) { proposed = called.actionId; return { ok: true, status: 'pending', actionId: proposed }; }
     return { ok: false, status: 'unknown', error: { code: 'unknown', message: '控制面没有给出明确的结果，请到控制面页确认' } };
@@ -158,7 +163,7 @@ export async function activate(coda) {
           if (typeof message.id === 'string' && projects.has(message.id)) { chosen = message.id; update(); }
         } else if (message?.type === 'prepareProject') {
           preparing ??= prepareProject(message.force === true).finally(() => { preparing = null; });
-          view.postMessage({ type: 'prepared', ...await preparing });
+          view.postMessage({ type: 'prepared', request: message.request, ...await preparing });   // 回显这一轮的 request，页面只认自己在等的那一轮
         }
       });
     },

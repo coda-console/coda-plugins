@@ -134,25 +134,33 @@ test('source-get：远端经 source-ops 流读到持有机的配置；离线、�
     [reply(200, { source: 'x', clashId: null }), /回包不合规/],
     [reply(200, { source: null }), /回包不合规/],
     [reply(200, { source: null, clashId: 3 }), /回包不合规/],
-    [reply(200, { source: { ...hit.source, id: 'other' }, clashId: null }), /回包不合规/],
-    [reply(200, { source: { ...hit.source, keySet: 'yes' }, clashId: null }), /回包不合规/],
-    [reply(200, { source: { ...hit.source, configRevision: 0 }, clashId: null }), /回包不合规/],
-    [reply(200, { source: { ...hit.source, recordId: 7 }, clashId: null }), /回包不合规/],
-    [reply(200, { source: { ...hit.source, baseUrl: 'ftp://x' }, clashId: null }), /回包不合规/],
   ]) { a.coda.openStream = open; await assert.rejects(a.host.self('source-get', { holder: 'Mac B', id: 'main' }), pattern); }
   a.peers.machine('machine-bbbb', { offline: true });
   await assert.rejects(a.host.self('source-get', { holder: 'Mac B', id: 'main' }), /离线/);
 });
 
-test('source-get：远端回包只按白名单字段投影，不透传未声明的字段', async t => {
+test('source-get：远端回包规整完整配置，不透传未声明的字段', async t => {
   const { a, b } = await pair(t);
-  await save(b, { source: base({ models: ['m1'] }), apiKeyAction: 'set', apiKeyFile: keyFile(t) });
+  const source = base({
+    authMode: 'header', authHeader: 'X-Token', models: [' m1 ', 'm1'], headers: { 'X-Region': 'east' },
+    extraBody: { options: [{ flags: [true, null, 1] }] }, capabilities: ['text'], enabled: false,
+  });
+  await save(b, { source, apiKeyAction: 'set', apiKeyFile: keyFile(t) });
   const real = (await b.host.self('source-get', { id: 'main' })).source;
-  a.coda.openStream = async () => new Response(JSON.stringify({ source: { ...real, apiKey: KEY, extra: 1 }, clashId: null, other: 2 }), { status: 200 });
+  a.coda.openStream = async () => new Response(JSON.stringify({ source: { ...real, ...source, apiKey: KEY, extra: 1 }, clashId: null, other: 2 }), { status: 200 });
   const out = await a.host.self('source-get', { holder: 'Mac B', id: 'main' });
   assert.deepEqual(out.source, real);
   assert.deepEqual(Object.keys(out).sort(), ['clashId', 'holder', 'source']);
   assert.equal(JSON.stringify(out).includes(KEY), false);
+});
+
+test('source-get：非 header 模式可省略 authHeader，recordId 可为空，updatedAt 缺省或非法时不返回', async t => {
+  const { a } = await pair(t);
+  const source = base({ authMode: 'default', models: [], headers: {}, extraBody: {}, capabilities: [], enabled: true, recordId: null, keySet: false, configRevision: 1 });
+  for (const updatedAt of [undefined, '123']) {
+    a.coda.openStream = async () => Response.json({ source: { ...source, updatedAt }, clashId: null });
+    assert.deepEqual((await a.host.self('source-get', { holder: 'Mac B', id: 'main' })).source, source);
+  }
 });
 
 test('source-get：远端回包缺了持久化配置的必填字段或类型不符时被拒（upstream_failed），不让默认值补上', async t => {
@@ -161,7 +169,11 @@ test('source-get：远端回包缺了持久化配置的必填字段或类型不�
   const real = (await b.host.self('source-get', { id: 'main' })).source;
   const answer = source => async () => new Response(JSON.stringify({ source, clashId: null }), { status: 200 });
   const broken = {
-    ...Object.fromEntries(['name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled'].map(key => [`缺 ${key}`, { ...real, [key]: undefined }])),
+    ...Object.fromEntries(['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled', 'recordId', 'keySet', 'configRevision'].map(key => [`缺 ${key}`, { ...real, [key]: undefined }])),
+    'id 不符': { ...real, id: 'other' }, 'baseUrl 非法': { ...real, baseUrl: 'ftp://x' },
+    'keySet 非布尔': { ...real, keySet: 'yes' }, 'recordId 是数字': { ...real, recordId: 7 },
+    '版本为零': { ...real, configRevision: 0 }, '版本超出安全整数': { ...real, configRevision: Number.MAX_SAFE_INTEGER + 1 },
+    '非 header 模式显式传 null': { ...real, authMode: 'default', authHeader: null },
     'models 非数组': { ...real, models: 'm' }, 'capabilities 含非字符串': { ...real, capabilities: [1] }, 'headers 是数组': { ...real, headers: [] }, 'extraBody 是 null': { ...real, extraBody: null },
     'enabled 是字符串': { ...real, enabled: 'true' }, 'authHeader 非字符串': { ...real, authHeader: 3 },
   };

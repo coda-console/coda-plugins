@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { spaceFriends } from '../../../plugins/friends/lib/view-members.mjs';
 import { projectResources, reconcilePendingRequest, startPendingRequest, trackNotices } from '../../../plugins/friends/view/resource-model.mjs';
 import * as sessions from '../../../plugins/friends/view/session-adapter.mjs';
+import { createWrites, writeNote } from '../../../plugins/friends/view/share-form.mjs';
 
 const KEY = c => `ed25519:${c.repeat(64)}`;
 const ME = KEY('e'), PAL = KEY('1'), PAL_A = KEY('3'), PAL_B = KEY('4'), OLD = KEY('2');
@@ -470,4 +471,18 @@ test('v2 retract reports each gateway whose notice was taken back (onRetracted),
   sessions.retract({ members: f.members, grant: { ...grantOf(), v: 2, noticeGateways: ['mac-b', 'mac-b2'] }, onRetracted: id => retracted.push(id) }, f.ask);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual([f.asked.filter(([, type]) => type === 'sessions.unannounce').map(([id]) => id), retracted], [['mac-b', 'mac-b2'], ['mac-b']]);
+});
+
+test('the write behind the form: a refusal (effects none) from the holder fails it with the reason so the form can show it and keep the draft; no answer keeps it 结果待确认 on its own requestId, never told as failed', async () => {
+  const sent = [], replies = [Object.assign(new Error('持有机拒绝：这个会话已归档'), { refused: true, remote: true, code: 'invalid_state' }), new Error('模块没有回应')];
+  const writes = createWrites({ members: [{ id: 'mac-a' }], onChange() {},
+    ask: async (m, operation, input) => { sent.push({ machine: m.id, operation, input }); throw replies.shift(); } });
+  const refused = await writes.submit({ operation: 'sessions.grant', member: { id: 'mac-a' }, input: { subject: { kind: 'rootAuthor', key: PAL } }, autoRetry: true });
+  assert.deepEqual([refused.pending.state, refused.pending.error], ['failed', '持有机拒绝：这个会话已归档']);
+  const unknown = await writes.submit({ operation: 'sessions.grant', member: { id: 'mac-a' }, input: { subject: { kind: 'rootAuthor', key: PAL } }, autoRetry: true });
+  assert.equal(unknown.pending.state, 'pending');
+  assert.equal(sent[1].input.requestId, unknown.pending.requestId, 'the original requestId is kept for retry and lookup');
+  assert.notEqual(sent[0].input.requestId, sent[1].input.requestId);
+  assert.match(writeNote(unknown), /^结果待确认/);
+  assert.deepEqual(writes.all().map(one => one.pending.requestId), [unknown.pending.requestId], 'only the unknown one is still tracked');
 });
