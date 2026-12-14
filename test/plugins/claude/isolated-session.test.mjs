@@ -129,7 +129,11 @@ async function titledSession(t, { generate, titleWaitMs }) {
   const sdk = { ...fixture,
     async getSessionInfo(id, options) { const info = fixture.getSessionInfo(id, options); return info && { ...info, customTitle: stored }; },
     async renameSession(_id, title) { stored = title; },
-    query(input) { const query = Object.assign(fixture.query(input), { generateSessionTitle: generate }); launches.push(query); return query; } };
+    query(input) {
+      const index = launches.length, query = Object.assign(fixture.query(input), { generateSessionTitle: (context, options) => generate(context, options, index) });
+      launches.push(query);
+      return query;
+    } };
   const session = new ClaudeSession({ sdk, titleWaitMs, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
     isolated: { ...unrestricted, settled: () => true } } });
   t.after(async () => { await session.close(); await rm(directory, { force: true, recursive: true }); });
@@ -164,13 +168,40 @@ test('an isolated session tells its title before its turn is answered, and sleep
   assert.equal(c.said.filter(update => update?.sessionUpdate === 'session_info_update').length, 1);
 });
 
-test('an isolated title that stalls holds its turn only as long as it is let', { timeout: 5000 }, async t => {
-  const c = await titledSession(t, { titleWaitMs: 50, generate: () => new Promise(() => {}) });
+test('an isolated title that stalls holds its turn only as long as it is let, and the next turn tries afresh', { timeout: 5000 }, async t => {
+  const stalled = Promise.withResolvers(), asked = [];
+  const c = await titledSession(t, { titleWaitMs: 50, generate: (_context, _options, index) => {
+    asked.push(index);
+    return index === 0 ? stalled.promise : '第二轮标题';
+  } });
   const started = Date.now();
   assert.equal((await c.turn('Please fix the empty thinking messages')).stopReason, 'end_turn');
   assert.ok(Date.now() - started >= 40);
-  assert.ok(!c.said.some(update => update?.sessionUpdate === 'session_info_update'));
+  const titles = () => c.said.filter(update => update?.sessionUpdate === 'session_info_update');
+  assert.deepEqual(titles(), []);
   await until(t, () => c.session.phase === 'sleeping');
+
+  // Woken in a query of its own, the title is worked out with that query's generator, not behind the one given up.
+  assert.equal((await c.turn('another')).stopReason, 'end_turn');
+  assert.deepEqual(asked, [0, 1]);
+  assert.deepEqual(titles(), [{ sessionUpdate: 'session_info_update', title: '第二轮标题' }]);
+  assert.ok(c.said.indexOf(titles()[0]) < c.said.lastIndexOf('answered'));
+  // What the one given up comes to later is neither stored nor told.
+  stalled.resolve('过时的标题');
+  await delay(20);
+  assert.equal(c.stored(), '第二轮标题');
+  assert.equal(titles().length, 1);
+});
+
+test('an isolated session whose SDK ends while its title is worked out answers the turn at once', { timeout: 5000 }, async t => {
+  const generating = Promise.withResolvers();
+  const c = await titledSession(t, { titleWaitMs: 60_000, generate: () => { generating.resolve(); return new Promise(() => {}); } });
+  const answered = c.turn('Please fix the empty thinking messages');
+  await generating.promise;
+  c.launches[0].close();
+  assert.equal((await answered).stopReason, 'end_turn');
+  assert.equal(c.session.phase, 'ended');
+  assert.ok(!c.said.some(update => update?.sessionUpdate === 'session_info_update'));
 });
 
 test('unexpected isolated SDK EOF still ends the ACP session', { timeout: 5000 }, async t => {
