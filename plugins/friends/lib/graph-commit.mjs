@@ -4,14 +4,14 @@ import { PAGE_MAX } from './friend-facts-store.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 
-export function createGraphCommit(coda, store, bounded) {
+export function createGraphCommit(coda, store, bounded, timeout) {
   let tail = Promise.resolve(), term, supported;
 
   async function send(current, input, expected) {
     const { epoch, tx, phase, part = 0, seq } = input;
     const { signal } = current;
     signal.throwIfAborted();
-    const options = { id: [epoch, tx, phase, part].join('/'), signal, timeout: 15_000 };
+    const options = { id: [epoch, tx, phase, part].join('/'), signal, timeout };
     const result = await bounded(() => coda.call(ACCORD, 'commit-friend-facts', input, options), options).catch(e => {
       if (e?.code === 'timeout') throw coda.error('unavailable', '好友事实交接超时', { effects: 'unknown' });
       throw e;

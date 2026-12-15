@@ -4,11 +4,11 @@ import { mock, test } from 'node:test';
 import { ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, workEnvironmentBlueprintProblem } from '@coda-console/protocol/validate';
 import { createMockCoda } from '../helpers/mock-coda.mjs';
-import { activate } from './hosted-label-sample/main.mjs';
-import manifest from './hosted-label-sample/package.json' with { type: 'json' };
-import recipe from './hosted-label-sample/recipe.json' with { type: 'json' };
-import { activate as isolate } from './hosted-isolated/main.mjs';
-import isolated from './hosted-isolated/package.json' with { type: 'json' };
+import { activate } from '../fixtures/hosted-label-sample/main.mjs';
+import manifest from '../fixtures/hosted-label-sample/package.json' with { type: 'json' };
+import recipe from '../fixtures/hosted-label-sample/recipe.json' with { type: 'json' };
+import { activate as isolate } from '../fixtures/hosted-isolated/main.mjs';
+import isolated from '../fixtures/hosted-isolated/package.json' with { type: 'json' };
 
 const dataset = 'hosted-label-sample/dataset@1';
 const mark = 'hosted-label-sample/mark@1';
@@ -99,7 +99,7 @@ test('B1、B2 与机主共享两题，交错写同题、改答、重启仍各自
   }
   await check();
   host.close();
-  const restarted = await import('./hosted-label-sample/main.mjs?restart');
+  const restarted = await import('../fixtures/hosted-label-sample/main.mjs?restart');
   await restarted.activate(host.coda);
   await check();
 });

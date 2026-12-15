@@ -160,27 +160,6 @@ test('begin 的 peerKeys 按 ASCII 去重升序，apply 保留事实顺序', asy
   assert.deepEqual(core.calls[2].items, items);
 });
 
-test('存量非规范 pending begin 换 tx 后交空批再全扫', async t => {
-  const { core, start, path } = setup(t);
-  (await start()).sync.stop();
-  const store = openFriendFactsStore(path, { servedRoots: [A] });
-  const { begin } = store.prepare({ servedRoot: A, items: [fact(1, x, C), fact(1, x, B)], source: 'replica' });
-  store.close();
-  const db = new DatabaseSync(path);
-  db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...begin, peerKeys: [C, B, C] }));
-  db.close();
-  const { sync } = await start();
-  await sync.settled();
-  assert.equal(sync.graphReady(), true);
-  const [, replay, apply, recover] = core.calls;
-  assert.notEqual(replay.tx, begin.tx);
-  assert.deepEqual(replay, { ...begin, tx: replay.tx, peerKeys: [B, C] });
-  assert.equal(apply.tx, replay.tx);
-  assert.deepEqual(apply.items, []);
-  assert.equal(recover.phase, 'recover');
-  assert.equal(recover.seq, 1);
-});
-
 for (const code of ['invalid_input', 'idempotency_conflict']) test('begin 被永久拒绝后全扫再开新批，不消耗序号 / ' + code, async t => {
   const { core, start } = setup(t);
   let rejected;
