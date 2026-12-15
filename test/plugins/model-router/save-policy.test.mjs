@@ -37,6 +37,11 @@ test('savePolicy 保留 base（包括 null），没有运行 ID 或 groups 不�
     return native(command, args);
   });
   assert.deepEqual(JSON.parse(call[4]), { groups, base: null });
+  const mapping = { defaultGroup: null, models: { 'gemini-x': 'haiku' } };
+  await savePolicy({ groups: JSON.stringify(groups), gemini: JSON.stringify(mapping), runId: 'run-2g' }, async (command, args) => { call = args; return native(command, args); });
+  assert.deepEqual(JSON.parse(call[4]), { groups, gemini: mapping });
+  await savePolicy({ groups: JSON.stringify(groups), gemini: 'null', runId: 'run-2n' }, async (command, args) => { call = args; return native(command, args); });
+  assert.deepEqual(JSON.parse(call[4]), { groups, gemini: null });
   const never = async () => { throw new Error('不该发调用'); };
   await assert.rejects(savePolicy({ groups: '[]', runId: 'run-3' }, never), /groups 须是 JSON 对象/);
   await assert.rejects(savePolicy({ groups: JSON.stringify(groups) }, never), /GITHUB_RUN_ID/);
@@ -55,7 +60,7 @@ test('脚本入口把 version JSON 写入 GITHUB_OUTPUT', t => {
   assert.equal(readFileSync(output, 'utf8'), `version=${JSON.stringify(version)}\n`);
 });
 
-test('save-policy 能力把 groups、base 交给插件步骤并返回 version', async () => {
+test('save-policy 能力把 groups、base、gemini 交给插件步骤并返回 version', async () => {
   const { root, problem } = await readWorkflow(readFileSync(new URL('../../../plugins/model-router/.coda/capabilities/save-policy.bpmn', import.meta.url), 'utf8'), 'save-policy');
   assert.ok(!problem, problem);
   const process = root.rootElements.find(element => element.$type === 'bpmn:Process');
@@ -63,6 +68,7 @@ test('save-policy 能力把 groups、base 交给插件步骤并返回 version', 
   const values = Object.fromEntries(task.extensionElements.values.map(value => [value.name, value.value]));
   assert.equal(values.POLICY_GROUPS, '=inputs.groups');
   assert.equal(values.POLICY_BASE, '=inputs.base');
+  assert.equal(values.POLICY_GEMINI, '=inputs.gemini');
   const end = process.flowElements.find(element => element.id === 'end');
   assert.deepEqual(end.extensionElements.values.map(value => [value.name, value.value]), [['version', '=save.version']]);
 });

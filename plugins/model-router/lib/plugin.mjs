@@ -1,4 +1,4 @@
-// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
+// 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
 // 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、管理服务 source-admin）。
 import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds, fetchModels } from './models.mjs';
@@ -206,12 +206,12 @@ export class ModelRouter {
     };
   }
 
-  // 同型号映射（与 magpie/models@1 同形）：已应用策略里声明了 canonicalModel 的组名 → 底层型号名，services 是本机已登记的三个逻辑模型服务。
+  // 同型号映射（与 magpie/models@1 同形）：已应用策略里声明了 canonicalModel 的组名 → 底层型号名，services 是本机已登记的三个透传逻辑模型服务。
   names() {
     const groups = Object.entries(this.sync.applied?.groups ?? {});
     return {
       names: Object.fromEntries(groups.filter(([, { canonicalModel }]) => canonicalModel).map(([name, { canonicalModel }]) => [name, canonicalModel])),
-      services: [...this.handles.values()].map(({ handle }) => handle.service),
+      services: [...this.handles].filter(([api]) => APIS.includes(api)).map(([, { handle }]) => handle.service),   // Gemini 服务的型号名不是组名，不在映射里
     };
   }
 

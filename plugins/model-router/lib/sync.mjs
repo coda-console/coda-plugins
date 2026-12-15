@@ -4,7 +4,7 @@
 // （不升 generation、不改 editor），所以编辑者离线后新上线的机器也能从任一存活节点拿到最新策略，且不会引起写入风暴。
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { POLICY, compare, validateGroups, validateSnapshot, validateVersion } from './policy.mjs';
+import { POLICY, compare, validateGemini, validateGroups, validateSnapshot, validateVersion } from './policy.mjs';
 
 export const KEY = 'node';
 export const REFRESH_MS = 60_000;
@@ -15,7 +15,7 @@ export class PolicySync {
   // `summary()`：本机冷却项数等摘要；`onApplied(snapshot)`：新策略生效后。
   constructor(coda, { now = Date.now, log = () => {}, refreshMs = REFRESH_MS, summary = () => ({ cooldowns: 0 }), onApplied = () => {} } = {}) {
     Object.assign(this, { coda, now, log, refreshMs, summary, onApplied });
-    this.applied = null;          // 本机已应用的快照 { version, groups }；只整个换掉，不原地改（进行中的请求冻结的就是它）
+    this.applied = null;          // 本机已应用的快照 { version, groups, gemini? }；只整个换掉，不原地改（进行中的请求冻结的就是它）
     this.maxGeneration = 0;       // 已应用的与 watch 见过的所有记录中最大的 generation
     this.machineId = null; this.machineName = null;
     this.writing = Promise.resolve(); this.written = null; this.failed = false;
@@ -75,8 +75,8 @@ export class PolicySync {
     } catch (error) { this.log(`读不到本机的机器记录：${message(error)}`); }
   }
 
-  adopt({ version, groups }) {
-    this.applied = { version: structuredClone(version), groups: structuredClone(groups) };
+  adopt({ version, groups, gemini }) {
+    this.applied = { version: structuredClone(version), groups: structuredClone(groups), ...(gemini === undefined ? {} : { gemini: structuredClone(gemini) }) };
     this.maxGeneration = Math.max(this.maxGeneration, version.generation);
     this.onApplied(this.applied);
   }
@@ -103,10 +103,10 @@ export class PolicySync {
   flush() {
     const write = this.writing.then(async () => {
       if (this.stopped) return null;
-      const { version, groups } = this.applied ?? { version: null, groups: {} }, summary = this.summary();
+      const { version, groups, gemini } = this.applied ?? { version: null, groups: {} }, summary = this.summary();
       const status = { version, machine: this.machineName, refreshedAt: this.now(), cooldowns: summary.cooldowns };
       try {
-        await this.coda.put({ kind: POLICY, key: KEY }, { spec: { version, groups }, status });
+        await this.coda.put({ kind: POLICY, key: KEY }, { spec: { version, groups, ...(gemini === undefined ? {} : { gemini }) }, status });
         this.written = this.digest();
         this.failed = false;
         return null;
@@ -124,8 +124,9 @@ export class PolicySync {
     return this.writing;
   }
 
-  async save({ groups, base }) {
-    const bad = validateGroups(groups);
+  // `gemini`：不给保留已应用的映射，null 清掉（回到默认映射）。
+  async save({ groups, base, gemini }) {
+    const bad = validateGroups(groups) ?? (gemini === undefined || gemini === null ? null : validateGemini(gemini));
     if (bad) throw this.error('invalid_input', bad);
     if (base !== undefined && base !== null) {
       const problem = validateVersion(base);
@@ -135,7 +136,8 @@ export class PolicySync {
     if (!this.machineId) throw this.error('unavailable', '读不到本机的稳定机器 ID，暂时不能保存');
     const current = this.applied?.version ?? null;
     if (base !== undefined && compare(base, current) !== 0) throw this.error('conflict', '本机的策略已经变了，请刷新后重试');
-    const snapshot = { version: { generation: this.maxGeneration + 1, editor: this.machineId }, groups };
+    const mapping = gemini === undefined ? this.applied?.gemini : gemini ?? undefined;
+    const snapshot = { version: { generation: this.maxGeneration + 1, editor: this.machineId }, groups, ...(mapping === undefined ? {} : { gemini: mapping }) };
     const problem = validateSnapshot(snapshot);
     if (problem) throw this.error('invalid_input', problem);
     this.adopt(snapshot);

@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.4.1",
+  "version": "0.5.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -20,7 +20,8 @@
     "modelProviders": [
       { "id": "openai", "title": "模型路由 · OpenAI Chat", "api": "openai-completions", "scope": "local" },
       { "id": "responses", "title": "模型路由 · OpenAI Responses", "api": "openai-responses", "scope": "local" },
-      { "id": "anthropic", "title": "模型路由 · Anthropic", "api": "anthropic-messages", "scope": "local" }
+      { "id": "anthropic", "title": "模型路由 · Anthropic", "api": "anthropic-messages", "scope": "local" },
+      { "id": "gemini", "title": "模型路由 · Gemini", "api": "gemini-generate", "scope": "local" }
     ],
     "protocols": [
       {
@@ -42,6 +43,10 @@
             "groups": {
               "type": "object",
               "description": "组名 → { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } }；形状与上限由插件校验。"
+            },
+            "gemini": {
+              "type": "object",
+              "description": "可选：Gemini 格式服务的型号名映射 { defaultGroup: 组名 | null, models: { <Gemini 型号名>: 组名 } }；不写时用插件内置的默认映射（都到 deepseek-v4.1-flash）。旧版节点不认这个字段，会忽略带它的快照。"
             }
           },
           "required": ["version", "groups"],
@@ -162,6 +167,7 @@
                       "at": { "type": "integer" },
                       "group": { "type": "string" },
                       "api": { "type": "string" },
+                      "requestedModel": { "type": "string" },
                       "leafId": { "type": ["string", "null"] },
                       "model": { "type": ["string", "null"] },
                       "tier": { "type": ["string", "null"] },
@@ -228,6 +234,7 @@
               "type": "object",
               "properties": {
                 "groups": { "type": "object" },
+                "gemini": { "type": ["object", "null"] },
                 "base": {
                   "type": ["object", "null"],
                   "properties": {

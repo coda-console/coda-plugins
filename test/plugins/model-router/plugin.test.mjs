@@ -23,11 +23,12 @@ async function start(t, { state = mkdtempSync(join(tmpdir(), 'model-router-')), 
   return { ...h, state, policyFile: () => JSON.parse(readFileSync(join(state, 'policy.json'), 'utf8')) };
 }
 
-test('启动：向 Coda 登记三个本机逻辑模型服务，地址按各自的基址', async t => {
+test('启动：向 Coda 登记四个本机逻辑模型服务，地址按各自的基址', async t => {
   const h = await start(t);
-  assert.deepEqual(h.services.state.handles.map(({ id, api }) => [id, api]), [['openai', 'openai-completions'], ['responses', 'openai-responses'], ['anthropic', 'anthropic-messages']]);
+  assert.deepEqual(h.services.state.handles.map(({ id, api }) => [id, api]), [['openai', 'openai-completions'], ['responses', 'openai-responses'], ['anthropic', 'anthropic-messages'], ['gemini', 'gemini-generate']]);
   assert.deepEqual([...h.views.keys()], ['manage']);
-  const [openai, responses, anthropic] = h.services.state.handles.map(({ url }) => new URL(url));
+  const [openai, responses, anthropic, gemini] = h.services.state.handles.map(({ url }) => new URL(url));
+  assert.equal(gemini.pathname, '/gemini');
   assert.equal(openai.hostname, '127.0.0.1');
   assert.equal(openai.pathname, '/openai/v1');
   assert.equal(responses.pathname, '/responses/v1');
@@ -126,6 +127,28 @@ test('save：generation 取见过的最大值加一，editor 是本机机器 ID�
   assert.deepEqual(own.spec.version, version);
   assert.deepEqual(Object.keys(own.spec.groups), ['n']);
   assert.deepEqual((await h.call('status', {})).groups['openai-completions'], ['n']);
+});
+
+test('save 与同步：gemini 映射不给就保留、null 清掉、形状不对拒绝；随快照落盘、写记录、从别的节点同步；Gemini 服务的 revision 随映射变', async t => {
+  const h = await start(t);
+  const deepseek = { 'deepseek-v4.1-flash': { tiers: free([[1, 'm']]) }, other: { tiers: free([[2, 'k']]) } };
+  const gemini = h.services.state.handles.find(({ id }) => id === 'gemini');
+  const mapping = { defaultGroup: null, models: { 'gemini-x': 'other' } };
+  const first = await h.call('save', { groups: groups(deepseek), gemini: mapping });
+  assert.deepEqual(h.policyFile().gemini, mapping);
+  assert.deepEqual((await h.own()).spec.gemini, mapping);
+  assert.equal(gemini.revision, revisionOf(h.policyFile(), 'gemini-generate'));
+  const kept = await h.call('save', { groups: groups(deepseek), base: first.version });   // 管理页只发 groups：映射保留
+  assert.deepEqual(h.policyFile().gemini, mapping);
+  await h.call('save', { groups: groups(deepseek), base: kept.version, gemini: null });
+  assert.equal(h.policyFile().gemini, undefined);
+  assert.equal((await h.own()).spec.gemini, undefined);
+  assert.equal(gemini.revision, revisionOf(h.policyFile(), 'gemini-generate'));
+  await assert.rejects(h.call('save', { groups: groups(deepseek), gemini: { defaultGroup: 'x', models: { 'bad name': 'x' } } }), /型号名/);
+  h.emit({ ...snapshot(50, 'peer', deepseek), gemini: mapping });
+  await settle(); await settle();
+  assert.deepEqual(h.policyFile().gemini, mapping);
+  assert.deepEqual((await h.own()).spec.gemini, mapping);
 });
 
 test('save：base 与本机已应用的版本不符返回 conflict；没有策略时 base 为 null 才对；groups 为空合法', async t => {
@@ -444,7 +467,7 @@ test('deactivate：释放全部资源（登记的服务、订阅、监听端口�
   assert.equal(h.services.state.listeners.size, 1);
   assert.equal(h.watchers.size, 1);
   await deactivate();
-  assert.deepEqual(h.services.state.handles.map(({ disposed }) => disposed), [true, true, true]);
+  assert.deepEqual(h.services.state.handles.map(({ disposed }) => disposed), [true, true, true, true]);
   assert.equal(h.services.state.listeners.size, 0);
   assert.equal(h.watchers.size, 0);
   await waitFor(() => upstreamClosed, '进行中的上游请求被销毁');
@@ -461,7 +484,7 @@ test('重新 activate 先收掉上一次的资源', async t => {
   const again = createHarness({ state: h.state });
   t.after(() => again.host.close());
   await activate(again.coda, { log: () => {}, refreshMs: 3_600_000 });
-  assert.deepEqual(h.services.state.handles.map(({ disposed }) => disposed), [true, true, true]);
+  assert.deepEqual(h.services.state.handles.map(({ disposed }) => disposed), [true, true, true, true]);
   assert.equal(h.services.state.listeners.size, 0);
 });
 
@@ -470,13 +493,13 @@ const MODELS = 'model-router/models@1';
 const names = h => h.host.call({ kind: MODELS, id: 'self' }, 'names', {});
 const SERVICES = ['coda://openai-completions/openai', 'coda://openai-responses/responses', 'coda://anthropic-messages/anthropic'];
 
-test('同型号映射：本机一条记录（spec { version: 1 }），没有策略时 names 为空，services 恰为三个本机逻辑服务', async t => {
+test('同型号映射：本机一条记录（spec { version: 1 }），没有策略时 names 为空，services 恰为三个本机透传逻辑服务', async t => {
   const h = await start(t);
   const entries = await h.coda.list(MODELS, { scope: 'local' });
   assert.equal(entries.length, 1);
   assert.deepEqual(entries[0].spec, { version: 1 });
   assert.deepEqual(await names(h), { names: {}, services: SERVICES });
-  assert.deepEqual(SERVICES, h.services.state.handles.map(({ service }) => service));
+  assert.deepEqual(SERVICES, h.services.state.handles.slice(0, 3).map(({ service }) => service));   // 不含 Gemini 服务：它的型号名不是组名
 });
 
 test('同型号映射：只列声明了非空 canonicalModel 的组，不论配在哪个接口；策略更新后随之变化', async t => {

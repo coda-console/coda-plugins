@@ -6,11 +6,11 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 
-export async function savePolicy({ groups, base = '', runId }, exec = execute) {
+export async function savePolicy({ groups, base = '', gemini = '', runId }, exec = execute) {
   const parsed = JSON.parse(groups);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('groups 须是 JSON 对象');
   if (!runId) throw new Error('缺少 GITHUB_RUN_ID，不能保证重复调用不重复保存');
-  const input = { groups: parsed, ...(base === '' ? {} : { base: JSON.parse(base) }) };
+  const input = { groups: parsed, ...(base === '' ? {} : { base: JSON.parse(base) }), ...(gemini === '' ? {} : { gemini: JSON.parse(gemini) }) };
   const options = { timeout: 35_000, maxBuffer: 1024 * 1024 };
   const { stdout: lookup } = await exec('coda', ['self', 'policy-record', '{}'], options);
   const { id } = JSON.parse(lookup);
@@ -24,7 +24,7 @@ export async function savePolicy({ groups, base = '', runId }, exec = execute) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const result = await savePolicy({ groups: process.env.POLICY_GROUPS, base: process.env.POLICY_BASE ?? '', runId: process.env.GITHUB_RUN_ID });
+    const result = await savePolicy({ groups: process.env.POLICY_GROUPS, base: process.env.POLICY_BASE ?? '', gemini: process.env.POLICY_GEMINI ?? '', runId: process.env.GITHUB_RUN_ID });
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `version=${JSON.stringify(result.version)}\n`);
     console.log(JSON.stringify(result));
   } catch (error) {
