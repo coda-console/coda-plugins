@@ -24,8 +24,8 @@ const source = (id, owner, spec = {}) => ({ id, owner, spec: { id: `s-${id}`, na
 const modelGrant = (grantId, over = {}) => ({ grantId, resource: { kind: SOURCE, id: SRC, holder: 'mac-a' }, subject: { kind: 'rootAuthor', key: PAL }, capability: 'model-use',
   state: 'active', createdAt: 1, updatedAt: 1, ...over });
 
-// `directory` 是空间里的 model-router/source@1，`machines`、`plugins` 是 coda/machine@1、coda/plugin@1 的条目。
-function pageCoda({ calls = {}, queries = {}, directory, machine, machines = [], plugins = [] } = {}) {
+// `directory` 是空间里的 model-router/source@1，`machines`、`plugins`、`policies` 是 coda/machine@1、coda/plugin@1、model-router/policy@1 的条目。
+function pageCoda({ calls = {}, queries = {}, directory, machine, machines = [], plugins = [], policies = [] } = {}) {
   const log = { calls: [], queries: [] };
   const answer = async (table, ref, op, input) => {
     const reply = table[`${ref.id} ${op}`] ?? table[op];
@@ -36,7 +36,7 @@ function pageCoda({ calls = {}, queries = {}, directory, machine, machines = [],
     call: async (ref, op, input, options) => { log.calls.push([ref, op, input, options]); return answer(calls, ref, op, input); },
     query: async (ref, op, input) => { log.queries.push([ref, op, input]); return (await answer(queries, ref, op, input)) ?? (op === 'list' ? { grants: [] } : undefined); },
     list: async kind => {
-      const value = { [SOURCE]: directory ?? [], 'coda/machine@1': machines, 'coda/plugin@1': plugins }[kind];
+      const value = { [SOURCE]: directory ?? [], 'coda/machine@1': machines, 'coda/plugin@1': plugins, 'model-router/policy@1': policies }[kind];
       assert.ok(value, kind);
       if (value instanceof Error) throw value;
       return value;
@@ -240,7 +240,7 @@ test('列表与投影：A 的模型授权（三种接口与来源按资源种类
   const mine = friends.find(g => g.key === f.pal.key);
   assert.deepEqual(mine.out.model.map(r => [r.grantId, r.status, r.resource.kind, r.resource.name, r.actions]).sort(),
     [['g1', 'active', SOURCE, 'Claude 主力', ['revoke']], ['g2', 'catalog_pending', SOURCE, 'Claude 主力', ['revoke', 'announce']], ['g3', 'revoked', SOURCE, 'Claude 主力', []],
-      ['g4', 'active', CHAT, 'Magpie', ['revoke']]]);
+      ['g4', 'active', CHAT, 'Magpie', ['revoke']]], 'Level 79 读出的原生授权（不带 conditions）改不了范围，来源记录也不行');
   assert.equal(mine.out.model.find(r => r.grantId === 'g2').raw.discovery, 'missing');
   assert.deepEqual(mine.in.model.map(r => [r.grantId, r.status, r.resource.holder, r.resource.name]), [['g7', 'active', 'their-a', 'Claude 主力']]);
   // A 离线：授权簿读不到，models.list 也不问它。
@@ -356,4 +356,106 @@ test('投影：持有机读不到时页面留着的上次已知授权（stale）
   assert.equal(project(notices(id => (id === 'mac-a' ? { error: new Error('模块没有回应') } : ok))).modelsUnread, true);
   assert.equal(project(notices(id => (id === 'mac-b' ? { ...ok, truncated: true } : ok))).modelsUnread, true);
   assert.equal(project({}).modelsUnread, false);
+});
+
+// ---- 按型号授权（宿主 API Level 80 起）：conditions、update-scope、型号列表、粘贴引用与旧宿主 ----
+
+test('按型号授权 · 签发：原生服务带 conditions——全部型号是 {}，指定型号是 { models }；不给 conditions（来源记录、旧宿主）就不带', async () => {
+  const f = fixture({ replies: { 'models.announce': input => ({ grantId: input.grantId, state: 'announced' }) } });
+  const b = f.members[1];
+  const coda = pageCoda({ calls: { issue: input => modelGrant('g1', { resource: input.resource, conditions: input.conditions }) }, queries: { get: ({ grantId }) => modelGrant(grantId) } });
+  const issue = (conditions, requestId) => models.grant({ member: b, members: f.members, friend: f.pal, target: { kind: CHAT, id: SVC, name: 'Magpie' }, conditions, requestId }, f.ask, coda);
+  await issue({}, 'r-all');
+  await issue({ models: ['gpt-x', 'strata/qwen4'] }, 'r-some');
+  await issue(undefined, 'r-none');
+  const base = { resource: { kind: CHAT, id: SVC, holder: 'mac-b' }, subject: { kind: 'rootAuthor', key: PAL }, capability: 'model-use' };
+  assert.deepEqual(coda.log.calls.map(([ref, op, input, options]) => [ref.id, op, input, options]), [
+    ['mac-b', 'issue', { ...base, conditions: {} }, { id: 'r-all' }],
+    ['mac-b', 'issue', { ...base, conditions: { models: ['gpt-x', 'strata/qwen4'] } }, { id: 'r-some' }],
+    ['mac-b', 'issue', base, { id: 'r-none' }],
+  ]);
+});
+
+test('按型号授权 · 改范围：update-scope 只发给持有机（{ grantId, conditions }，调用 id 即 requestId），给回持有机答的授权；持有机明确拒绝是 refused', async () => {
+  const f = fixture();
+  const answered = modelGrant('g1', { resource: { kind: CHAT, id: SVC, holder: 'mac-b' }, conditions: { models: ['b-model', 'a-model'] }, updatedAt: 9 });
+  const coda = pageCoda({ calls: { 'mac-b update-scope': answered } });
+  const held = modelGrant('g1', { resource: { kind: CHAT, id: SVC, holder: 'mac-b' } });
+  assert.equal(await models.updateScope({ member: f.members[1], grant: held, conditions: { models: ['a-model', 'b-model'] }, requestId: 'r-u1' }, coda), answered, '以持有机的答复为准');
+  await models.updateScope({ member: f.members[1], grant: held, conditions: {}, requestId: 'r-u2' }, coda);
+  assert.deepEqual(coda.log.calls.map(([ref, op, input, options]) => [ref.kind, ref.id, op, input, options]), [
+    [RG, 'mac-b', 'update-scope', { grantId: 'g1', conditions: { models: ['a-model', 'b-model'] } }, { id: 'r-u1' }],
+    [RG, 'mac-b', 'update-scope', { grantId: 'g1', conditions: {} }, { id: 'r-u2' }],
+  ]);
+  const refusing = pageCoda({ calls: { 'update-scope': Object.assign(new Error('授权已撤销'), { code: 'conflict', effects: 'none' }) } });
+  await assert.rejects(models.updateScope({ member: f.members[1], grant: held, conditions: {}, requestId: 'r-u3' }, refusing), error => error.refused === true && error.remote === true);
+  assert.equal(models.scopeBlocked(CHAT, 'mac-b'), null, '别的拒绝不当成旧宿主');
+  // 查回改范围：lookup-request 命中的就是改后的授权，不发通知。
+  const looking = pageCoda({ queries: { 'lookup-request': { status: 'found', operation: 'update-scope', outcome: { result: answered } } } });
+  assert.deepEqual(await models.lookup({ member: f.members[1], requestId: 'r-u1' }, f.ask, looking), { status: 'found', operation: 'update-scope', outcome: answered });
+  assert.deepEqual(f.asked, []);
+});
+
+test('按型号授权 · 支不支持只认只读信号：授权簿读出的原生 model-use 授权带 conditions 是 Level 80、不带是 Level 79，没有原生授权的不确定；写被拒（哪怕是 invalid_input）都不记', async () => {
+  const f = fixture();
+  const on = (holder, over = {}) => modelGrant(`g-${holder}`, { resource: { kind: CHAT, id: SVC, holder }, ...over });
+  const listing = { 'h79 list': { grants: [on('h79')] }, 'h80 list': { grants: [on('h80', { conditions: {} })] }, 'hsrc list': { grants: [modelGrant('g-src')] } };
+  // 载入时按种类的探测（targets）与详情的列表（list）都是只读信号。
+  const members = [member('hq', []), ...['h79', 'h80', 'hsrc', 'hnone'].map(id => member(id, [], { loaded: false }))];
+  await models.targets(members, async () => ['h79', 'h80', 'hsrc', 'hnone'].map(id => service(CHAT, SVC, id, id)), pageCoda({ queries: listing }), () => {});
+  assert.deepEqual(['h79', 'h80', 'hsrc', 'hnone'].map(models.hostScope), ['legacy', 'scoped', null, null], '来源记录的授权不算信号');
+  assert.equal(models.scopeBlocked(CHAT, 'H79'), models.OLD_HOST);
+  assert.equal(models.scopeBlocked(CHAT, 'h80'), null);
+  assert.equal(models.scopeBlocked(CHAT, 'hnone'), null, '不确定：照常可按型号');
+  assert.equal(models.scopeBlocked(SOURCE, 'h80'), models.SOURCE_ALL);
+  await models.list([member('hlist', [], { loaded: false })], f.ask, pageCoda({ queries: { 'hlist list': ({ resource }) => ({ grants: resource.kind === CHAT ? [on('hlist', { conditions: { models: ['a'] } })] : [] }) } }), () => {});
+  assert.equal(models.hostScope('hlist'), 'scoped');
+  // 写被拒：Level 80 的普通 invalid_input、不确定的台带 conditions 被拒，都不记。
+  const refusing = pageCoda({ calls: { issue: Object.assign(new Error('conditions 不合声明的条件'), { code: 'invalid_input', effects: 'none' }) } });
+  for (const id of ['h80', 'hnone']) {
+    await assert.rejects(models.grant({ member: member(id, [], { loaded: false }), members: f.members, friend: f.pal, target: { kind: CHAT, id: SVC }, conditions: { models: ['x'] }, requestId: `r-${id}` }, f.ask, refusing),
+      error => error.refused === true && error.code === 'invalid_input');
+  }
+  assert.deepEqual([models.hostScope('h80'), models.hostScope('hnone')], ['scoped', null]);
+  // 写成了的回执也是信号：不带 conditions 签成（只有 Level 79 收）就是 Level 79。
+  const bare = pageCoda({ calls: { issue: input => on('hbare', input.conditions ? { conditions: input.conditions } : {}) }, queries: { get: () => on('hbare') } });
+  await models.grant({ member: member('hbare', [], { loaded: false }), members: f.members, friend: f.pal, target: { kind: CHAT, id: SVC }, requestId: 'r-bare' }, f.ask, bare);
+  assert.equal(models.hostScope('hbare'), 'legacy');
+});
+
+test('按型号授权 · 显示：不带 conditions 的旧授权、conditions {} 都是全部型号（null），{ models } 给型号列表', () => {
+  assert.equal(models.scopedModels(modelGrant('g1')), null);
+  assert.equal(models.scopedModels(modelGrant('g2', { conditions: {} })), null);
+  assert.deepEqual(models.scopedModels(modelGrant('g3', { conditions: { models: ['a', 'b'] } })), ['a', 'b']);
+});
+
+test('按型号授权 · 型号 ID 的约束：非空、去重，每项 1–200 字符，至多 100 项', () => {
+  assert.equal(models.modelsProblem(['a', 'b/c']), null);
+  assert.equal(models.modelsProblem([]), '至少选一个型号');
+  assert.equal(models.modelsProblem(['a', 'a']), '型号有重复');
+  assert.match(models.modelsProblem(['x'.repeat(201)]), /^型号 ID 至多 200 个字符/);
+  assert.equal(models.modelsProblem(['x'.repeat(200)]), null);
+  assert.equal(models.modelsProblem(Array.from({ length: 101 }, (_, i) => `m${i}`)), '至多 100 个型号，现在 101 个');
+  assert.equal(models.modelsProblem(Array.from({ length: 100 }, (_, i) => `m${i}`)), null);
+});
+
+test('按型号授权 · 粘贴引用：coda://<接口名>/<UUID>?model=<型号> 认三种接口，UUID 小写、型号经 URL 解码（%2F 是 /）；别的不认', () => {
+  assert.deepEqual(models.parseRef(`coda://openai-completions/${SVC.toUpperCase()}?model=strata%2Fqwen4-35b-a3b-ud-iq4-xs`),
+    { kind: CHAT, id: SVC, model: 'strata/qwen4-35b-a3b-ud-iq4-xs' });
+  assert.deepEqual(models.parseRef(`  coda://anthropic-messages/${SVC}?effort=high&model=claude%20x+y  `), { kind: ANTHROPIC, id: SVC, model: 'claude x+y' }, '+ 不当空格');
+  assert.deepEqual(models.parseRef(`coda://openai-responses/${SVC}`), { kind: RESPONSES, id: SVC });
+  assert.equal(models.parseRef(`coda://gemini-generate/${SVC}?model=x`), null);
+  assert.equal(models.parseRef(`coda://openai-completions/not-a-uuid?model=x`), null);
+  assert.equal(models.parseRef(`coda://openai-completions/${SVC}?model=%E0%A4%A`), null, '坏编码不认');
+  assert.equal(models.parseRef('Magpie'), null);
+});
+
+test('按型号授权 · 型号列表：问空间里 model-router 的策略记录（model-router/policy@1 models，leafId 是服务 ID），持有机那台优先、再本机、再别台，问不成问下一台；都不成或没有就抛错', async () => {
+  const policies = [{ id: 'p-z', owner: 'mac-z' }, { id: 'p-a', owner: 'mac-a' }, { id: 'p-b', owner: 'MAC-B' }];
+  const coda = pageCoda({ machine: 'mac-a', policies, queries: { 'p-b models': new Error('叶子没有回答'), 'p-a models': { ids: ['gpt-x', 'm2'] } } });
+  assert.deepEqual(await models.modelIds(coda, { id: SVC, holder: 'mac-b' }), ['gpt-x', 'm2']);
+  assert.deepEqual(coda.log.queries.map(([ref, op, input]) => [ref.kind, ref.id, op, input]), [
+    ['model-router/policy@1', 'p-b', 'models', { leafId: SVC }], ['model-router/policy@1', 'p-a', 'models', { leafId: SVC }]]);
+  await assert.rejects(models.modelIds(pageCoda({ policies: [{ id: 'p-a', owner: 'mac-a' }], queries: { models: new Error('上游没回答') } }), { id: SVC, holder: 'mac-b' }), /上游没回答/);
+  await assert.rejects(models.modelIds(pageCoda(), { id: SVC, holder: 'mac-b' }), /没有装模型管理与路由/);
 });

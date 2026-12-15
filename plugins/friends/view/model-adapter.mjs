@@ -1,6 +1,6 @@
 // 模型分享的薄适配层（页面只经它读写模型授权，与 session-adapter.mjs 同样的分工），返回结构即 resource-model 的 `reads[成员]`：
 // - 授权正本在服务所在的持有机 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）：资源 `{ kind, id, holder }` 是空间里的原生模型服务
-//   （kind 是接口名 openai-completions、openai-responses、anthropic-messages，id 是服务 UUID）或 model-router/source@1 的来源记录，能力 `model-use`（不带 conditions），只授给经个人证书认证的好友（rootAuthor），裸机器绑定的一律拒绝。机主在页面里直接对 A 调 issue、revoke（调用 id 就是 requestId），
+//   （kind 是接口名 openai-completions、openai-responses、anthropic-messages，id 是服务 UUID）或 model-router/source@1 的来源记录，能力 `model-use`，只授给经个人证书认证的好友（rootAuthor），裸机器绑定的一律拒绝。机主在页面里直接对 A 调 issue、update-scope、revoke（调用 id 就是 requestId），
 //   结果待确认时按 lookup-request 查回（命中、明确查无、A 不可达照常抛错）。签发的三条路径（直接成功、原 requestId 重试、查回命中）共用一个收尾（settle）：
 //   先按授权号向 A `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，给回的结果带 `notice` 让表单如实写出。
 // - 落盘后经一台己方在线的好友网关 B 发发现通知（models.announce，friends/model-use-notice）：没发出去不影响 A 上已生效的授权；
@@ -10,11 +10,19 @@
 //   原生服务的持有机不在这一页的成员里（如只在网关上打开）时经空间机器目录找到它，`join` 补进成员（没装好友插件的成员），列出、签发、详情都直接对它。
 //   另用 optionalUses 读空间里的 model-router/source@1，只列启用的 Anthropic Messages 来源（没装 model-router 就没有这部分）。
 //   能不能签：载入时按条目的资源种类向持有机探一次授权簿（旧宿主不认原生种类），离线与否在绘制、提交时按此刻的机器状态重判（unavailable）；最终以持有机的答复为准。
+// - 按型号授权（宿主 API Level 80 起）：原生服务的 model-use 带 conditions `{}`（全部型号）或 `{ models }`（只限这些上游型号 ID），改范围走 update-scope；
+//   不带 conditions 的旧授权等同全部型号。来源记录的 model-use 没声明 conditions，一律不带。页面与插件模块都读不到持有机的 API Level，
+//   支不支持只认只读信号（hostScopes）：Level 80 的授权簿读出的原生服务 model-use 授权都带 conditions（不带的旧授权读作 {}），Level 79 的都不带。
+//   每次读到一台的原生模型授权（载入时按种类的探测、详情的列表、写的回执）就按此刻读到的记下；一份原生模型授权都没有的台不确定，照常按所选的范围签。
+// - 型号列表：经空间里 model-router 的 model-router/policy@1 `models`（`{ leafId: 服务 ID }`，被问的节点替页面向服务要型号名），持有机那台的策略记录优先、
+//   再本机、再别台；没装 model-router 或都问不成就退为手动填写型号 ID。
 import { selectGatewayChannel } from '../lib/view-members.mjs';
 import { RESOURCE_GRANT, lookup as lookupGrant, personRoot } from './session-adapter.mjs';
 
 export const MODEL_SOURCE = 'model-router/source@1';
-const CAPABILITY = 'model-use', PAGE = 100, MACHINE = 'coda/machine@1', PLUGIN = 'coda/plugin@1';
+const CAPABILITY = 'model-use', PAGE = 100, MACHINE = 'coda/machine@1', PLUGIN = 'coda/plugin@1', POLICY = 'model-router/policy@1';
+// conditions.models 的约束（宿主契约）：非空、去重，每项 1–200 字符，至多 100 项。
+export const MODELS_MAX = 100, MODEL_ID_MAX = 200;
 // 好友插件从 0.40.0 起答 models.targets。
 const TARGETS_SINCE = [0, 40, 0];
 const atLeast = (version, min) => {
@@ -25,6 +33,8 @@ const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toL
 export const PERSON_REQUIRED = '模型只分享给经个人证书认证的好友：TA 在这里只是单机绑定，请先让 TA 完成个人证书';
 export const NO_MODEL = '空间里还没有可分享的模型：先添加 OpenAI Chat、OpenAI Responses 或 Anthropic Messages 接口的模型服务，或在模型管理与路由里启用一条 Anthropic Messages 来源';
 export const HOLDER_OFFLINE = '持有机离线，暂不能签发';
+export const OLD_HOST = '持有机的宿主较旧（Coda API Level 79），不支持按型号授权：只能按全部型号签发';
+export const SOURCE_ALL = '模型管理与路由的来源只能按全部型号授权';
 // 原生模型服务的三种接口（与 lib/model-share.mjs 的 MODEL_APIS 同序）与给人看的协议名。
 export const MODEL_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
 const API_TEXT = { 'openai-completions': 'OpenAI Chat', 'openai-responses': 'OpenAI Responses', 'anthropic-messages': 'Anthropic Messages' };
@@ -42,10 +52,61 @@ const noticeShape = ({ holder, source, sourceName, ...notice }) => (notice.targe
   : { ...notice, api: 'anthropic-messages', target: { kind: MODEL_SOURCE, id: source, holder }, displayName: sourceName });
 const listShape = reply => ({ ...reply, announced: reply.announced?.map(noticeShape), received: reply.received?.map(noticeShape) });
 
-// 页面直调持有机的写：持有机亲自答的，明确什么也没写（effects none）是拒绝。
+// 持有机（小写 ID）→ 读到的信号：'scoped'（Level 80 起，按型号授权）或 'legacy'（Level 79）；没读到原生模型授权的不在这里（不确定）。
+const hostScopes = new Map();
+// 读到持有机 `holder` 的这些授权：其中有原生服务的 model-use 授权，就按它们带不带 conditions 记下这台的信号。
+function learn(holder, grants) {
+  const native = grants.filter(grant => grant.capability === CAPABILITY && MODEL_APIS.includes(grant.resource?.kind));
+  if (native.length) hostScopes.set(holder.toLowerCase(), native.some(grant => grant.conditions !== undefined) ? 'scoped' : 'legacy');
+}
+// 页面直调持有机的写：持有机亲自答的，明确什么也没写（effects none）是拒绝。答回的授权也是信号。
 async function write(coda, holder, operation, input, requestId) {
-  try { return await coda.call(book(holder), operation, input, { id: requestId }); }
+  let reply;
+  try { reply = await coda.call(book(holder), operation, input, { id: requestId }); }
   catch (error) { throw Object.assign(error, { refused: error?.effects === 'none', remote: true }); }
+  learn(holder, [reply]);
+  return reply;
+}
+
+/** 持有机 `holder` 支不支持按型号授权的只读信号：'scoped'、'legacy'，没读到为 null（不确定）。 */
+export const hostScope = holder => hostScopes.get(String(holder).toLowerCase()) ?? null;
+/** 这条目标（`kind`）在持有机 `holder`（机器 ID）上能不能按型号授权：能（或不确定）给 null，不能给原因（来源记录不带条件；读到持有机是 Level 79）。 */
+export const scopeBlocked = (kind, holder) => (!MODEL_APIS.includes(kind) ? SOURCE_ALL : hostScope(holder) === 'legacy' ? OLD_HOST : null);
+/** 授权的型号范围：`{ models }` 限定型号的给回型号 ID 列表，全部型号（含不带 conditions 的旧授权）给 null。 */
+export const scopedModels = grant => grant.conditions?.models ?? null;
+/** 型号 ID 列表的问题（空、重复、长度、个数），没有给 null。 */
+export function modelsProblem(ids) {
+  if (!ids.length) return '至少选一个型号';
+  if (ids.length > MODELS_MAX) return `至多 ${MODELS_MAX} 个型号，现在 ${ids.length} 个`;
+  const bad = ids.find(id => id.length > MODEL_ID_MAX);
+  if (bad) return `型号 ID 至多 ${MODEL_ID_MAX} 个字符：${bad.slice(0, 40)}…`;
+  return new Set(ids).size === ids.length ? null : '型号有重复';
+}
+
+/**
+ * 粘贴或输入的模型服务引用 `coda://<接口名>/<UUID>?model=<型号>`：给回 `{ kind, id, model? }`（id 小写，model 经 URL 解码）；不是三种接口的服务引用给 null。
+ */
+export function parseRef(text) {
+  const match = /^coda:\/\/([a-z-]+)\/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\/?(?:\?([^#]*))?(?:#.*)?$/.exec(text.trim());
+  if (!match || !MODEL_APIS.includes(match[1])) return null;
+  const raw = (match[3] ?? '').split('&').find(part => part.startsWith('model='))?.slice(6);
+  let model;
+  try { model = raw ? decodeURIComponent(raw) : undefined; } catch { return null; }
+  return { kind: match[1], id: match[2].toLowerCase(), ...(model ? { model } : {}) };
+}
+
+/**
+ * 一个原生模型服务（`id`，持有机 `holder`）的型号 ID：问空间里 model-router 的策略记录（model-router/policy@1 `models`），持有机那台优先、再本机、再别台，
+ * 一台问不成就问下一台；空间里没有、都问不成就抛最后一个错（页面退为手动填写）。
+ */
+export async function modelIds(coda, { id, holder }) {
+  const rank = entry => (sameId(entry.owner, holder) ? 0 : sameId(entry.owner, coda.machine?.id) ? 1 : 2);
+  const policies = (await coda.list(POLICY)).sort((a, b) => rank(a) - rank(b));
+  let failure = new Error('空间里没有装模型管理与路由（model-router）的电脑');
+  for (const entry of policies) {
+    try { return (await coda.query({ kind: POLICY, id: entry.id }, 'models', { leafId: id })).ids; } catch (error) { failure = error; }
+  }
+  throw failure;
 }
 
 // 一台持有机上一种资源的模型授权（不论状态），翻页读全。
@@ -57,6 +118,7 @@ async function grantsOf(coda, holder, kind) {
     grants.push(...page.grants.filter(grant => grant.capability === CAPABILITY && grant.resource?.kind === kind));
     cursor = page.nextCursor;
   } while (cursor);
+  learn(holder, grants);
   return grants;
 }
 // 一台持有机上的模型授权：三种接口与来源记录各读各的。旧宿主（API Level 78）的 list 不认原生种类（invalid_input），那几种当作没有，来源照读；
@@ -118,11 +180,11 @@ export async function targets(members, ask, coda, join) {
     ...routed.filter(entry => entry.spec?.protocol === 'anthropic-messages' && entry.spec.enabled === true && memberById(members, entry.owner))
       .map(entry => ({ kind: MODEL_SOURCE, id: entry.id, api: 'anthropic-messages', name: entry.spec.name || entry.spec.id || entry.id, memberId: memberById(members, entry.owner).id })),
   ];
-  // 探的是这种资源能不能在它的授权簿里列：旧宿主不认原生种类，来源照常。
+  // 探的是这种资源能不能在它的授权簿里列：旧宿主不认原生种类，来源照常。读到的授权顺带记下持有机支不支持按型号授权（learn）。
   const probeKey = t => `${t.memberId}\u0000${t.kind}`;
   const probes = [...new Map(found.filter(t => !memberById(members, t.memberId).offline).map(t => [probeKey(t), t])).values()];
   const unsupported = new Map(await Promise.all(probes.map(async t => [probeKey(t), await coda.query(book(t.memberId), 'list', { resource: { kind: t.kind }, limit: 1 })
-    .then(() => null, error => `持有机暂不能签发（宿主版本过旧或读不到授权簿：${error.message}）`)])));
+    .then(page => { learn(t.memberId, page.grants); return null; }, error => `持有机暂不能签发（宿主版本过旧或读不到授权簿：${error.message}）`)])));
   const at = t => members.indexOf(memberById(members, t.memberId));
   found.sort((x, y) => at(x) - at(y) || MODEL_APIS.indexOf(x.api) - MODEL_APIS.indexOf(y.api) || x.name.localeCompare(y.name));
   return { targets: found.map(t => (unsupported.get(probeKey(t)) ? { ...t, unsupported: unsupported.get(probeKey(t)) } : t)), hint: found.length ? null : NO_MODEL, problems };
@@ -183,13 +245,20 @@ async function settle({ member, members, friend, name, grant }, ask, coda) {
   return { ...now, ...await announce({ members, friend, grant: now, name }, ask) };
 }
 
-/** 授出：在持有机 `member` 的 coda/resource-grant@1 上 issue（`target` 的 kind、id，能力 model-use），再按 settle 收尾；给回持有机此刻的授权、`announcedBy` 与可能的 `notice`。 */
-export async function grant({ member, members, friend, target, requestId }, ask, coda) {
+/**
+ * 授出：在持有机 `member` 的 coda/resource-grant@1 上 issue（`target` 的 kind、id，能力 model-use；给了 `conditions` 就带上：`{}` 全部型号或 `{ models }`），
+ * 再按 settle 收尾；给回持有机此刻的授权、`announcedBy` 与可能的 `notice`。
+ */
+export async function grant({ member, members, friend, target, conditions, requestId }, ask, coda) {
   const root = personRoot(friend);
   if (!root) throw refusal(PERSON_REQUIRED, 'invalid_input');
-  const issued = await write(coda, member.id, 'issue', { resource: { kind: target.kind, id: target.id, holder: member.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY }, requestId);
+  const issued = await write(coda, member.id, 'issue', { resource: { kind: target.kind, id: target.id, holder: member.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY,
+    ...(conditions ? { conditions } : {}) }, requestId);
   return settle({ member, members, friend, name: target.name, grant: issued }, ask, coda);
 }
+
+/** 改范围：只发给持有机 A 的 update-scope（只写 conditions），给回 A 改后的授权；结果以 A 的答复为准。 */
+export const updateScope = ({ member, grant: held, conditions, requestId }, coda) => write(coda, member.id, 'update-scope', { grantId: held.grantId, conditions }, requestId);
 
 /** 撤销：只发给持有机 A，A 答已撤即生效（撤回通知在撤销确认后由页面调 retract）。 */
 export const revoke = ({ member, grant: held, requestId }, coda) => write(coda, member.id, 'revoke', { grantId: held.grantId }, requestId);

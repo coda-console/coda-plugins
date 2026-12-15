@@ -8,6 +8,7 @@
 // 重写到正本时已超窗（request_expired）不是拒绝：首发可能早已落盘，停止重写、留着原 requestId 只读查回。
 import { shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
+import { MODEL_APIS } from './model-adapter.mjs';
 
 export { REQUEST_WINDOW_MS };
 export const TYPES = Object.freeze(['session', 'agent', 'exec', 'model']);
@@ -172,6 +173,8 @@ function sessionGrantOut(member, grant, friends, members, notice, missing, title
 // 模型授出：正本在服务所在的持有机 `member`（读到 coda/resource-grant@1 的就是它），撤权只发给它。`noticeBy` 是这次读到发过发现通知的各台，
 // 没读到的是发现同步待补（catalog_pending，照样能撤、能补发；`raw.discovery` 说是确实没发 'missing' 还是有网关读不到 'unknown'）。
 // `stale`：持有机这次读不到（整台，或只是这种资源），这是页面留着的上次已知的授权：没撤、没过期的按持有机离线、状态待核实（`raw.stale`）。
+// 原生服务的授权可改型号范围（restrict，经持有机的 update-scope）；型号范围在 `raw.conditions`。读出来不带 conditions 的是 Level 79 持有机上的授权：
+// 等同全部型号，改不了范围（Level 80 把不带的旧授权读作 {}）。
 function modelGrantOut(member, grant, friends, members, noticeBy, known, title, stale) {
   const key = grant.subject.key;
   const friend = friends.find(f => f.identityKind === 'person' && f.rootAuthor === key)
@@ -181,7 +184,7 @@ function modelGrantOut(member, grant, friends, members, noticeBy, known, title, 
   return row({ type: 'model', direction: 'out', grantId: grant.grantId, friend, status,
     resource: { kind: grant.resource.kind, id: grant.resource.id, name: grant.display?.resourceTitle ?? title ?? null, holder: member.id },
     gatewayMachine: noticeBy[0] ?? member.id, revokeTargetMachine: member.id, scopeSummary: '调用模型', originNote: `正本在持有机 ${member.name}${via}`,
-    actions: liveActions(status, status === 'catalog_pending' ? ['announce'] : []),
+    actions: liveActions(status, [...status === 'catalog_pending' ? ['announce'] : [], ...MODEL_APIS.includes(grant.resource.kind) && grant.conditions !== undefined ? ['restrict'] : []]),
     raw: { ...grant, ...(noticeBy.length ? {} : { discovery: known ? 'missing' : 'unknown' }), ...(stale ? { stale: true } : {}) } });
 }
 

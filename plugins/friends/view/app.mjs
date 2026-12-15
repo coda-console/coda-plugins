@@ -886,7 +886,8 @@ function resourceRow(d, f, row) {
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
-    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null, h('span', { class: 'g-sub origin' }, row.originNote),
+    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null,
+      row.type === 'model' && row.direction === 'out' && !raw.requestId ? modelScopeView(`m:${row.key}`, models.scopedModels(raw)) : null, h('span', { class: 'g-sub origin' }, row.originNote),
       ...notes.filter(Boolean).map(text => h('span', { class: `g-sub${text === error ? ' error' : ''}` }, text)),
       raw.quota && row.direction === 'out' ? h('span', { class: 'g-sub' }, `[${formatUtc(raw.quota.from)}, ${formatUtc(raw.quota.to)}) · 最多 ${raw.quota.limit} 轮`) : null],
     badge, menu: menu.length ? menu : null, body: borrowed });
@@ -1044,6 +1045,13 @@ function scopeView(key, restrict, short) {
   return h('details', { class: 'scope', open: scopeOpen.has(key), ontoggle: e => { if (e.target.open) scopeOpen.add(key); else scopeOpen.delete(key); } },
     h('summary', { class: 'g-sub' }, short ? `仅限目录 · ${dirs.length} 个` : [h('span', { class: 'sum-main' }, `仅限目录 · ${first.path}`), h('span', { class: 'sum-tail' }, `（${ACCESS[first.access]}）${dirs.length > 1 ? `等 ${dirs.length} 个` : ''}`)]),
     h('ul', { class: 'dirs' }, dirs.map(dir => h('li', {}, h('span', { class: 'tag' }, ACCESS[dir.access]), h('span', { class: 'mono selectable' }, dir.path)))));
+}
+// 模型授出的型号范围：全部型号（含不带 conditions 的旧授权），或列出型号；多于 3 个折叠成「N 个型号」，展开看全部。
+function modelScopeView(key, ids) {
+  if (!ids) return h('span', { class: 'g-sub' }, '全部型号');
+  if (ids.length <= 3) return h('span', { class: 'g-sub selectable' }, `型号：${ids.join('、')}`);
+  return h('details', { class: 'scope', open: scopeOpen.has(key), ontoggle: e => { if (e.target.open) scopeOpen.add(key); else scopeOpen.delete(key); } },
+    h('summary', { class: 'g-sub' }, `${ids.length} 个型号`), h('ul', { class: 'dirs' }, ids.map(id => h('li', {}, h('span', { class: 'mono selectable' }, id)))));
 }
 const duration = ms => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} 秒` : ms < 60_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`);
 function outcomeOf(row) {
@@ -1693,6 +1701,12 @@ const writes = createWrites({ ask, members, onChange: entry => {
   const { retract, retractModel } = entry.meta;
   // 模型撤销确认生效：请各台在线网关尽力撤回发现通知。
   if (phase === 'done' && retractModel) models.retract({ members, grant: retractModel }, ask);
+  // 模型改范围结案：持有机答的授权（直接回执或查回命中）按（持有机, 授权号）写进详情现有的快照，紧接着的重读读不到也显示新范围；之后读成的再校准。
+  // 只写不比快照旧的（updatedAt 不小于快照里的）：查回的历史回执盖不掉已经读到的更新的授权。
+  if (phase === 'done' && operation === 'models.updateScope') {
+    const grants = state.detail?.reads[outcome.resource.holder]?.modelGrants?.grants, at = grants?.findIndex(one => one.grantId === outcome.grantId) ?? -1;
+    if (at >= 0 && outcome.updatedAt >= grants[at].updatedAt) grants[at] = outcome;
+  }
   if (phase === 'done' && retract) {
     const key = noticeKey(retract), gateways = [...new Set([...retract.noticeGateways ?? [], ...noticeGateways.get(key) ?? []])];
     sessions.retract({ members, grant: { ...retract, noticeGateways: gateways }, onRetracted: id => noticeGateways.get(key).delete(id) }, ask);
