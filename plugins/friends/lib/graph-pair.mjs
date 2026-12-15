@@ -16,9 +16,10 @@ function limiter() {
       for (const [key, bucket] of buckets) if (now - bucket.at >= MINUTE) buckets.delete(key);
       sweep = now + MINUTE;
     }
-    const busy = flights.get(node) ?? 0;
+    // 纯关轮另有自己的在途名额，不被普通同步占满。
+    const lane = closing ? 'close:' + node : node, busy = flights.get(lane) ?? 0;
     if (busy >= LIMITS.inFlight) return null;
-    // 所有桶一起扣。纯关轮另留每对、每来源各 8 次的滚动窗口，仍共用节点在途上限。
+    // 所有桶一起扣。纯关轮另留每对、每来源各 8 次的滚动窗口，不占普通桶。
     const next = new Map();
     if (closing) {
       for (const key of ['close:' + node, root + '/' + author]) {
@@ -35,11 +36,11 @@ function limiter() {
       }
     }
     for (const [key, bucket] of next) buckets.set(key, bucket);
-    flights.set(node, busy + 1);
+    flights.set(lane, busy + 1);
     return () => {
-      const left = flights.get(node) - 1;
-      if (left) flights.set(node, left);
-      else flights.delete(node);
+      const left = flights.get(lane) - 1;
+      if (left) flights.set(lane, left);
+      else flights.delete(lane);
     };
   };
 }

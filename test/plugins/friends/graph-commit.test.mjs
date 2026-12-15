@@ -3,6 +3,7 @@ import { createPrivateKey, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { duplexPair } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import Ajv from 'ajv/dist/2020.js';
@@ -10,7 +11,7 @@ import schema from '@coda-console/protocol/schemas/accord/friend-graph-v1.json' 
 import vectors from './fixtures/friend-graph-v1.json' with { type: 'json' };
 import { checkFriendRecord, foldFriendPair, signingBytes } from '../../../plugins/friends/lib/friend-graph.mjs';
 import { openFriendFactsStore, FRIEND_FACTS_DB } from '../../../plugins/friends/lib/friend-facts-store.mjs';
-import { createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
+import { GRAPH_SYNC, TUNNEL_CONTEXT, createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
 
 const ajv = new Ajv().addSchema(schema);
 const inputOk = ajv.getSchema(schema.$id + '#/$defs/CommitInput');
@@ -81,19 +82,32 @@ function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'graph-commit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const core = kernel();
-  async function start(call = core.call, root = A) {
-    let service;
+  async function start(call = core.call, root = A, query) {
+    let service, tunnel, watcher;
     const handlers = new Map();
     const sync = createGraphSync({
-      error, call, handle: (_, op, fn) => { handlers.set(op, fn); }, serve: (_, fn) => { service = fn; },
-      serveTunnel() {}, watch() {}, put() {},
+      error, call, query, handle: (_, op, fn) => { handlers.set(op, fn); }, serve: (_, fn) => { service = fn; },
+      serveTunnel: ({ endpoints }) => { tunnel = endpoints['graph-sync']; }, watch: (_, fn) => { watcher = fn; }, put() {},
     }, { dir, debounceMs: 3600000 });
     t.after(() => sync.stop());
-    const bind = root => sync.onAccord({ entry: { spec: { author: root }, status: { certificate: { root } } } });
+    const bind = (root, friends) => sync.onAccord({ entry: { spec: { author: root }, status: { certificate: { root }, friends } } });
     bind(root);
     await sync.start();
     return {
-      sync, bind,
+      sync, bind, replicaEntry: entry => watcher({ type: 'ADDED', id: entry.id, entry }),
+      // 好友隧道上的一问一答：返回应答帧。
+      async tunnelAsk(peer, op, input) {
+        assert.equal(await tunnel.authorize({ ...peer, context: TUNNEL_CONTEXT }), true);
+        const [client, server] = duplexPair(), chunks = [];
+        tunnel.handle(peer, server, { signal: new AbortController().signal });
+        client.write(JSON.stringify({ v: 1, id: 'req', op, input }) + '\n');
+        client.end();
+        for await (const chunk of client) chunks.push(chunk);
+        return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      },
+      heads: async () => (await (await service(new Request('http://local/v1', { method: 'POST',
+        body: JSON.stringify({ v: 1, id: 'req', op: 'scan', input: { peer: null, cursor: null, limit: 32 } }) }),
+      { caller: { principal: { owner: true, subject: root } } })).json()).result.heads,
       replica: items => handlers.get('push')({ peer: null, items }, { caller: { plugin: 'friends' } }),
       owner: async items => (await service(new Request('http://local/v1', { method: 'POST',
         body: JSON.stringify({ v: 1, id: 'req', op: 'push', input: { peer: null, items } }) }),
@@ -158,27 +172,6 @@ test('begin 的 peerKeys 按 ASCII 去重升序，apply 保留事实顺序', asy
   await replica(items);
   assert.deepEqual(core.calls[1].peerKeys, [B, C]);
   assert.deepEqual(core.calls[2].items, items);
-});
-
-test('存量非规范 pending begin 换 tx 后交空批再全扫', async t => {
-  const { core, start, path } = setup(t);
-  (await start()).sync.stop();
-  const store = openFriendFactsStore(path, { servedRoots: [A] });
-  const { begin } = store.prepare({ servedRoot: A, items: [fact(1, x, C), fact(1, x, B)], source: 'replica' });
-  store.close();
-  const db = new DatabaseSync(path);
-  db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...begin, peerKeys: [C, B, C] }));
-  db.close();
-  const { sync } = await start();
-  await sync.settled();
-  assert.equal(sync.graphReady(), true);
-  const [, replay, apply, recover] = core.calls;
-  assert.notEqual(replay.tx, begin.tx);
-  assert.deepEqual(replay, { ...begin, tx: replay.tx, peerKeys: [B, C] });
-  assert.equal(apply.tx, replay.tx);
-  assert.deepEqual(apply.items, []);
-  assert.equal(recover.phase, 'recover');
-  assert.equal(recover.seq, 1);
 });
 
 for (const code of ['invalid_input', 'idempotency_conflict']) test('begin 被永久拒绝后全扫再开新批，不消耗序号 / ' + code, async t => {
@@ -364,4 +357,139 @@ test('全扫末页没有 ready 时不接新写，按相同 tx 和 part 重试', 
   assert.deepEqual((await owner([fact(1)])).result.results, ['stored']);
   assert.deepEqual(core.calls[2], core.calls[0]);
   assert.equal(sync.graphReady(), true);
+});
+
+// 好友隧道 push 与同空间副本拉回也走同一个写口：宿主 commit-friend-facts 生效时，begin、apply 完成后才答复、才继续。
+const M = 'ed25519:' + 'b'.repeat(64);
+const friend = { mode: 'node', bound: true, certified: true, author: B, machine: M, node: 'n1' };
+const tunnelPeer = { author: B, machine: M };
+
+function logged(core, log, onApply) {
+  return async (...args) => {
+    const { phase } = args[2];
+    if (phase === 'begin' && args[2].peerKeys) log.push('begin');
+    if (phase === 'apply') await onApply?.();
+    const result = await core.call(...args);
+    if (phase === 'apply') log.push('apply');
+    return result;
+  };
+}
+
+test('好友隧道 push 先完成 begin、apply 才答复，并在事实库落下', async t => {
+  const { core, start } = setup(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), log = [];
+  const { bind, tunnelAsk } = await start(logged(core, log, async () => { entered.resolve(); await release.promise; }));
+  bind(A, [friend]);
+  let answered = false;
+  const reply = tunnelAsk(tunnelPeer, 'push', { peer: A, items: [fact(1, x, B)] }).then(r => { answered = true; return r; });
+  await Promise.race([entered.promise, reply]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(log, ['begin']);
+  assert.equal(answered, false);
+  release.resolve();
+  assert.deepEqual((await reply).result, { results: ['stored'] });
+  assert.deepEqual(log, ['begin', 'apply']);
+  assert.deepEqual(core.calls.filter(call => call.phase === 'apply').flatMap(call => call.items), [fact(1, x, B)]);
+});
+
+test('好友隧道 push 的 begin 被内核拒绝时不推进水位，不答成功，也不落库', async t => {
+  const { core, start } = setup(t);
+  const log = [];
+  let refuse = true;
+  const { bind, tunnelAsk, heads } = await start(async (...args) => {
+    if (refuse && args[2].phase === 'begin') { log.push('begin'); throw error('invalid_input', '拒绝', { effects: 'none' }); }
+    return core.call(...args);
+  });
+  bind(A, [friend]);
+  const rejected = await tunnelAsk(tunnelPeer, 'push', { peer: A, items: [fact(1, x, B)] });
+  assert.deepEqual(rejected, { v: 1, id: 'req', ok: false, error: { code: 'invalid_input', effects: 'none' } });
+  assert.deepEqual(log, ['begin']);
+  assert.deepEqual(core.calls.filter(call => call.phase === 'apply'), []);
+  assert.deepEqual(await heads(), []);
+  refuse = false;
+  assert.deepEqual((await tunnelAsk(tunnelPeer, 'push', { peer: A, items: [fact(1, x, B)] })).result, { results: ['stored'] });
+  assert.equal(core.calls.at(-1).seq, 1);
+});
+
+test('好友隧道 push 的 apply 失败不答成功', async t => {
+  const { core, start } = setup(t);
+  const { bind, tunnelAsk } = await start(async (...args) => {
+    if (args[2].phase === 'apply') throw error('unavailable', '确认丢失', { effects: 'unknown' });
+    return core.call(...args);
+  });
+  bind(A, [friend]);
+  const reply = await tunnelAsk(tunnelPeer, 'push', { peer: A, items: [fact(1, x, B)] });
+  assert.deepEqual(reply, { v: 1, id: 'req', ok: false, error: { code: 'unavailable', effects: 'unknown' } });
+});
+
+// 副本是另一台同空间的 friends：scan、fetch 读它自己的事实库，push 也落进去。
+function replicaPeer(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'graph-commit-replica-'));
+  const remote = openFriendFactsStore(join(dir, FRIEND_FACTS_DB), { servedRoots: [A] });
+  t.after(() => { remote.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(remote.push({ servedRoot: A, source: 'replica', items: [fact(1, x, B)] }).results, ['stored']);
+  const pushes = [];
+  return {
+    remote, pushes,
+    query: (target, op, { peer, cursor, limit, epoch, heads }) => {
+      assert.deepEqual(target, { kind: GRAPH_SYNC, id: 'r1' });
+      return op === 'scan' ? remote.scan({ servedRoot: A, peer, cursor, limit }) : remote.fetch({ servedRoot: A, peer, epoch, heads });
+    },
+    push(target, op, { peer, items }) {
+      assert.deepEqual(target, { kind: GRAPH_SYNC, id: 'r1' });
+      pushes.push(items);
+      return remote.push({ servedRoot: A, peer, source: 'replica', items });
+    },
+  };
+}
+const replicaEntry = { id: 'r1', plugin: 'friends', spec: { wire: 1, author: A } };
+
+test('同空间副本拉回的事实先完成 begin、apply，才继续向副本推本机事实', async t => {
+  const { core, start } = setup(t);
+  const peer = replicaPeer(t), entered = Promise.withResolvers(), release = Promise.withResolvers(), log = [];
+  let armed = false;
+  const hostCall = logged(core, log, async () => { if (armed) { entered.resolve(); await release.promise; } });
+  const { replica, replicaEntry: join, sync } = await start((target, ...args) => target.kind === GRAPH_SYNC ? peer.push(target, ...args) : hostCall(target, ...args), A, peer.query);
+  // 本机已有的 A 声明，副本没有；副本有的 B 声明，本机没有。
+  assert.deepEqual((await replica([fact(1)])).results, ['stored']);
+  log.length = 0;
+  armed = true;
+  join(replicaEntry);
+  const done = sync.sync();
+  await Promise.race([entered.promise, done]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(log, ['begin']);
+  assert.deepEqual(peer.pushes, []);
+  release.resolve();
+  await done;
+  assert.deepEqual(log, ['begin', 'apply']);
+  assert.deepEqual(peer.pushes.flat().map(({ lane, record }) => [lane, record.author]), [['claim', A], ['reserve', A]]);
+  assert.deepEqual(core.calls.filter(call => call.phase === 'apply').at(-1).items, [fact(1, x, B)]);
+});
+
+test('同空间副本拉回的 begin 被内核拒绝时，不落库、不继续推，不推进水位', async t => {
+  const { core, start } = setup(t);
+  const peer = replicaPeer(t), rejected = [];
+  let refuse = false;
+  const { replica, replicaEntry: join, sync, heads } = await start((target, ...args) => {
+    if (target.kind === GRAPH_SYNC) return peer.push(target, ...args);
+    if (refuse && args[1].phase === 'begin') { rejected.push(args[1]); throw error('invalid_input', '拒绝', { effects: 'none' }); }
+    return core.call(target, ...args);
+  }, A, peer.query);
+  await replica([fact(1)]);
+  const before = core.calls.length;
+  refuse = true;
+  join(replicaEntry);
+  await sync.sync();
+  // 被拒的 begin 确实发出过；被拒期间内核没有收到 apply，只剩恢复用的全扫。
+  assert.ok(rejected.length >= 1);
+  assert.ok(core.calls.slice(before).every(call => call.phase === 'recover'));
+  assert.equal(core.calls.slice(before).some(call => call.phase === 'apply'), false);
+  assert.deepEqual(peer.pushes, []);
+  assert.deepEqual((await heads()).map(head => head.author), [A, A]);
+  refuse = false;
+  await sync.sync();
+  assert.equal(core.calls.at(-1).phase, 'apply');
+  assert.equal(core.calls.at(-1).seq, 2);
+  assert.deepEqual((await heads()).map(head => head.author), [B, A, B, A]);
 });

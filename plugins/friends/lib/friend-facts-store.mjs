@@ -87,14 +87,6 @@ function initialize(db, served, quota) {
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0')");
     // v1 的 meta 可直接扩展，旧库保留 epoch、rev 和全部 Head。
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')");
-    // 旧 begin 的内容变更时，须在重放前连同新幂等键一起落盘。
-    const input = pending();
-    if (input?.phase === 'begin') {
-      const peerKeys = [...new Set(input.peerKeys)].sort();
-      if (input.peerKeys.some((key, i) => key !== peerKeys[i])) {
-        db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...input, tx: randomUUID(), peerKeys }));
-      }
-    }
     return db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get().value;
   });
 
