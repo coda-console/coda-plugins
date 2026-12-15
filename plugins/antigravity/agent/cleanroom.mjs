@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,17 @@ const UNLISTED = '主控 MCP 未列出全部已授权工具';
 const merged = (server, tool) => server ? `${server}__${tool}` : tool;
 // What the guest's ACP session is opened in (its own empty directory).
 export const GUEST_CWD = '/workspace/view/tmp';
+// The agy builds the release gate passed on a Mac with HVF (scripts/antigravity-cleanroom-gate.mjs), by whole-file SHA-256.
+const VERIFIED = new URL('../cleanroom-verified.json', import.meta.url);
+export const UNVERIFIED = 'agy 版本未经门禁验证';
+
+// Whether the release gate verified this agy (its path `agy`, its digest `sha256`). One it did not is started all the same: that it
+// was not is only logged, and said in the readiness (friend-runtime.mjs).
+export async function gateVerified(agy, sha256) {
+  if (JSON.parse(await readFile(VERIFIED, 'utf8')).agy.some(entry => entry.sha256 === sha256)) return true;
+  console.warn(`净室实验：${UNVERIFIED}（${agy}，SHA-256 ${sha256}）`);
+  return false;
+}
 
 // The experiment as the settings Coda hands this process give it, or null when it is off.
 export function cleanroomSettings(env, cache) {
@@ -29,15 +40,21 @@ export function cleanroomSettings(env, cache) {
   return { layer: settings['antigravity.cleanroomLayer'] || '', relay: settings['antigravity.cleanroomModelRelay'] || '', cache };
 }
 
-// agy's whole-file SHA-256, worked out again only when its size or mtime is not the one `cacheFile` was written for.
+// agy's whole-file SHA-256, worked out again only when its size or mtime is not the one `cacheFile` was written for. A cache that
+// is not there or cannot be parsed is a miss. The plugin process (its readiness) and the entries (their launches) refresh it at
+// once: it is written whole, to a file of its own beside it renamed over it.
 export async function agyDigest(path, cacheFile) {
   const { size, mtimeMs } = await stat(path);
-  const cached = await readFile(cacheFile, 'utf8').then(JSON.parse, () => null);
+  const text = await readFile(cacheFile, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
+  let cached;
+  try { cached = text && JSON.parse(text); } catch {}
   if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs) return cached.sha256;
   const hash = createHash('sha256');
   await pipeline(createReadStream(path), hash);
   const sha256 = hash.digest('hex');
-  await writeFile(cacheFile, JSON.stringify({ path, size, mtimeMs, sha256 }), { mode: 0o600 });
+  const staged = `${cacheFile}.${randomUUID()}`;
+  await writeFile(staged, JSON.stringify({ path, size, mtimeMs, sha256 }), { mode: 0o600 });
+  await rename(staged, cacheFile);
   return sha256;
 }
 
@@ -67,6 +84,7 @@ export async function launchCleanroom(run, agy) {
   const twice = [...new Set(names.filter((name, index) => names.indexOf(name) !== index))];
   if (twice.length) throw new Error(`合并后的 MCP 工具名重复：${twice.join('、')}`);
   const sha256 = await agyDigest(agy, cache);
+  await gateVerified(agy, sha256);
   const parent = await privateDirectory(join(run.directory, 'cleanroom'));
   const session = randomUUID(), home = join(parent, session);
   // A socket path is short (104 bytes on macOS): the endpoint's is in a private directory of its own under the temporary one.

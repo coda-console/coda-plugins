@@ -61,7 +61,9 @@ const write = message => process.stdout.write(JSON.stringify(message) + '\n');
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   if (message.method === 'initialize') {
-    write({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    write({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: 1, agentCapabilities: {
+      // As agy 1.5.20 declares them: every capability twice, the second time in snake case.
+      loadSession: true, load_session: true, sessionCapabilities: { close: {}, load: {}, list: {} }, session_capabilities: { resume: {}, close: {}, load: {}, list: {} } } } });
   } else if (message.method === 'session/new') {
     if (mode === 'fail-open') fail();
     if (mode === 'killed') process.kill(process.pid, 'SIGKILL');

@@ -85,7 +85,7 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
     return next();
   };
   return { root, directory, agy, relay, calls, child, exited, send, next, initialize, open, record, ran,
-    parent: join(directory, 'cleanroom') };
+    parent: join(directory, 'cleanroom'), stderr: () => stderr };
 }
 
 const exists = path => stat(path).then(() => true, () => false);
@@ -143,7 +143,11 @@ test('on, agy is started through the clean room entry with its digest worked out
 test('a clean room session, its HOME new each time, cannot be resumed: loadSession is not declared and session/load or session/resume is refused', { timeout: 30000 }, async t => {
   const room = await cleanroom(t, 'ok');
   const started = await room.initialize();
-  assert.notEqual(started.result.agentCapabilities.loadSession, true);
+  // Neither in camel case nor in the snake case agy declares each capability in again.
+  const { loadSession, load_session, sessionCapabilities, session_capabilities } = started.result.agentCapabilities;
+  assert.deepEqual([loadSession, load_session], [false, false]);
+  assert.deepEqual(sessionCapabilities, { close: {}, list: {} });
+  assert.deepEqual(session_capabilities, { close: {}, list: {} });
   for (const [id, method] of [[2, 'session/load'], [3, 'session/resume']]) {
     room.send({ id, method, params: { sessionId: '8f3a2c1e-0b7d-4e5f-9a6b-1c2d3e4f5a6b', cwd: '/elsewhere', mcpServers: [] } });
     const answer = await room.next();
@@ -360,4 +364,57 @@ test('the digest of agy is worked out again only when its size or mtime changed'
   // Another size.
   await writeFile(agy, 'three');
   assert.equal(await agyDigest(agy, cache), sha('three'));
+});
+
+test('the verified list is what the release gate wrote: an agy is verified by its whole-file SHA-256 alone', async () => {
+  const { gateVerified } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const { agy } = JSON.parse(await readFile(new URL('../../../plugins/antigravity/cleanroom-verified.json', import.meta.url), 'utf8'));
+  assert.ok(Array.isArray(agy));
+  for (const entry of agy) {
+    assert.deepEqual(Object.keys(entry).sort(), ['sha256', 'version']);
+    assert.match(entry.version, /^\d+\.\d+\.\d+$/);
+    assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+    assert.equal(await gateVerified('/listed/agy', entry.sha256), true);
+  }
+  assert.equal(await gateVerified('/other/agy', '0'.repeat(64)), false);
+});
+
+test('an agy the gate did not verify starts as usual, and the entry logs that it was not verified', { timeout: 30000 }, async t => {
+  const room = await cleanroom(t, 'ok');
+  const opened = await room.open();
+  assert.ok(opened.result.sessionId);
+  const { sha256 } = await room.record();
+  assert.ok(room.stderr().includes(`净室实验：agy 版本未经门禁验证（${room.agy}，SHA-256 ${sha256}）`), room.stderr());
+});
+
+test('the readiness probe and a launch refreshing the digest cache together never read it half written', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-race-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cache = join(root, 'cleanroom-agy-sha256.json');
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  // Each side has the cache written for the other's agy each time it looks, so both work the digest out again and write the cache
+  // over and over, the one reading while the other writes.
+  const side = async name => {
+    const agy = join(root, name);
+    await writeFile(agy, name.repeat(1000));
+    for (let n = 0; n < 300; n++) assert.equal(await agyDigest(agy, cache), sha(name.repeat(1000)));
+  };
+  await Promise.all([side('readiness'), side('launch')]);
+  assert.match(JSON.parse(await readFile(cache, 'utf8')).sha256, /^[0-9a-f]{64}$/);
+  // No temporary file of a write is left beside it.
+  assert.deepEqual((await readdir(root)).sort(), ['cleanroom-agy-sha256.json', 'launch', 'readiness']);
+});
+
+test('a digest cache that cannot be parsed is a miss: the digest is worked out again and the cache written whole', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-torn-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agy = join(root, 'agy'), cache = join(root, 'cache.json');
+  await writeFile(agy, 'one');
+  for (const torn of ['', '{"path":', 'not json']) {
+    await writeFile(cache, torn);
+    assert.equal(await agyDigest(agy, cache), createHash('sha256').update('one').digest('hex'));
+    assert.equal(JSON.parse(await readFile(cache, 'utf8')).path, agy);
+  }
 });
