@@ -1,4 +1,4 @@
-// 随机交错：并发上报、同窗冲突、引擎强杀与重启、账本追加失败或短写、压缩临时文件不完整、引擎丢样本或写失败、
+// 随机交错：并发上报、同窗冲突、引擎强杀与重启（含重启通知落在账本追加途中）、账本追加失败或短写、压缩临时文件不完整、引擎丢样本或写失败、
 // 预算暂停与恢复、模块停用与重开、时间流逝，按固定种子排出几百个序列，每一步之后核对 journal.mjs 顶部写的不变量。
 // 失败时报出种子与操作序列；OBSERVE_INTERLEAVE_SEEDS 可改序列数，OBSERVE_INTERLEAVE_SEED 只跑这一个种子，
 // OBSERVE_INTERLEAVE_TRACE=1 时每个种子报出引擎请求序列与最终数据的摘要，用来核对同一种子两次跑出的 I/O 顺序一致。
@@ -116,6 +116,25 @@ async function sequence(t, seed) {
         log.push(`crossfire ${where}`);
       });
     },
+    // 重启通知落在账本追加途中：这一批发出后的第一次追加停在屏障上（假文件的 hold），停在那里强杀、起新一代，
+    // 再放它落盘；这一批没有追加（被拒或全是重放）就在之后强杀。
+    async midAppend() {
+      log.push('mid-append');
+      await ops.report(async settled => {
+        let hit, release;
+        const reached = new Promise(resolve => { hit = resolve; });
+        const fault = { file: 'journal.jsonl', kind: 'hold', hit, until: new Promise(resolve => { release = resolve; }) };
+        faults.unshift(fault);
+        const where = await Promise.race([reached.then(() => 'hit'), settled.then(() => 'done')]);
+        if (faults.includes(fault)) faults.splice(faults.indexOf(fault), 1);
+        engine.down();
+        sinceFlush = 0;
+        const restarted = up('abnormal');
+        release();
+        await restarted;
+        log.push(`mid-append ${where}`);
+      });
+    },
     // 追加失败或短写，先放过几次写入再发作（可能落在标记发出之后记进度的那一次）。
     async appendFault() {
       const kind = r.pick(['fail', 'short']), skip = r.int(4);
@@ -143,7 +162,7 @@ async function sequence(t, seed) {
       await mod.journal.tick();
     },
   };
-  const weights = [['report', 6], ['kill', 1], ['up', 2], ['restart', 1], ['crossfire', 1.5], ['appendFault', 1.5], ['compactFault', 0.5], ['drop', 1], ['fail', 1], ['budget', 1], ['module', 1], ['time', 4]];
+  const weights = [['report', 6], ['kill', 1], ['up', 2], ['restart', 1], ['crossfire', 1.5], ['midAppend', 1.5], ['appendFault', 1.5], ['compactFault', 0.5], ['drop', 1], ['fail', 1], ['budget', 1], ['module', 1], ['time', 4]];
   const total = weights.reduce((sum, [, w]) => sum + w, 0);
   const choose = () => { let x = r.next() * total; for (const [name, w] of weights) if ((x -= w) < 0) return name; return 'time'; };
 
@@ -171,7 +190,7 @@ async function sequence(t, seed) {
     check();
     if (process.env.OBSERVE_INTERLEAVE_TRACE) {
       const data = vm.samples().map(s => [s.metric, s.ts, s.value]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
-      t.diagnostic(`trace ${createHash('sha256').update(JSON.stringify([log, vm.requests, data])).digest('hex').slice(0, 16)} requests=${vm.requests.length} crossfire-hits=${log.filter(line => line === 'crossfire hit').length}`);
+      t.diagnostic(`trace ${createHash('sha256').update(JSON.stringify([log, vm.requests, data])).digest('hex').slice(0, 16)} requests=${vm.requests.length} crossfire-hits=${log.filter(line => line === 'crossfire hit').length} mid-append-hits=${log.filter(line => line === 'mid-append hit').length}`);
     }
   } catch (error) {
     throw new Error(`种子 ${seed} 失败：${error.message}\n操作序列：\n  ${log.join('\n  ')}`, { cause: error });

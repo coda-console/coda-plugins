@@ -151,11 +151,11 @@
 | `from`、`to` | 起点、终点，epoch 毫秒；`to` 默认现在 |
 | `stepMs` | 步长，默认按时间窗自选（约 300 个点，向上取整到分钟） |
 
-结果：`status`（`ok` 或 `empty`，`empty` 带 `reason`）、`mode`、`from`、`to`（实际终点）、`stepMs`、`requestedTo`、`clamped`、`series`（`labels` 加 `points`）、`reasons`（结果里出现过的原因码的说明）；预置查询另有 `excludedWindows`（被剔除的不完整窗口数）与 `warnings`。每个点 `{ t, state, v?, reason?, excluded? }`，`t` 是点所在步长格的终点（对齐到 `stepMs` 的整倍数；`t` 管终点落在 `(t − 步长, t]` 里的窗口）：
+结果：`status`（`ok` 或 `empty`，`empty` 带 `reason`）、`mode`、`from`、`to`（实际终点）、`stepMs`、`requestedTo`、`clamped`、`series`（`labels` 加 `points`）、`reasons`（结果里出现过的原因码的说明）；预置查询另有 `excludedWindows`（被剔除的不完整窗口数）、`unattributedIncompleteWindows`（其中归属不明的窗口数，见下文「归属不明的标记 0」）与 `warnings`。每个点 `{ t, state, v?, reason?, excluded? }`，`t` 是点所在步长格的终点（对齐到 `stepMs` 的整倍数；`t` 管终点落在 `(t − 步长, t]` 里的窗口）：
 
 | `state` | 含义 |
 | --- | --- |
-| `value` | 有值 `v`；`excluded` 是这一格里被剔除的不完整窗口数 |
+| `value` | 有值 `v`；`excluded` 是这一格里被剔除的不完整窗口数（不含归属不明的） |
 | `gap` | 缺口，从不当 0。`reason`：`missing`（缺报）、`incomplete`（窗口不完整或还没核对完）、`engine_unreturned`（自由表达式：引擎没给这一步的值）、`bucket_mismatch`（P95：桶界不一致，不能合并） |
 | `undefined` | 输入窗口都完整，但结果没有定义；`reason` 为 `no_events`（窗口内一个事件也没有，P95 不返回 0）。按实际输入的窗口判，不看引擎返回值 |
 
@@ -185,7 +185,8 @@
 
 - `count`：每个点是终点落在这一格里、且完整的窗口的增量之和；`by` 的每个取值一条序列。显式报的 0 是值；这一格里该序列没有样本（缺报，或清单以外）是 `gap`，不推断为 0。
 - `p95`：先按（`producer`、`node`、实际窗口终点）查 `observe_window_complete` 标记，剔除不完整（标记为 0 或没有标记）的窗口，数量记在点的 `excluded` 与结果的 `excludedWindows`；再把这一格里完整窗口的同组直方图按桶合并，按桶内线性插值求分位（与 `histogram_quantile` 同口径；落在 `+Inf` 桶就取最高的有限桶界）。合并要求桶界完全一致：不一致的点是 `gap`（`bucket_mismatch`），`warnings` 写明各方的桶界与「请用 `producer` 参数分开求」。合并后总数为 0 是 `undefined`（`no_events`）。
-- 终点：不晚于最后一个完整窗口所在的格，也不晚于「现在 − 31 秒」。结果的 `to` 是实际终点，`clamped` 为真说明被截（请求的终点在 `requestedTo`）；没有任何完整窗口时是 `empty`。
+- 终点：不晚于最后一个完整窗口所在的格，也不晚于「现在 − 31 秒」。结果的 `to` 是实际终点，`clamped` 为真说明被截（请求的终点在 `requestedTo`）；没有任何完整窗口时是 `empty`，仍带 `excludedWindows` 与 `unattributedIncompleteWindows`（同样按下一条的归属规则算）。
+- 归属不明的标记 0：一个窗口只有完整性标记 0、这个指标没有样本时，标记上只有 `producer`、`node`。分组不按业务标签（`by` 为空）、或 `by` 含 `producer`、`node` 时，它按对得上的 `producer`、`node` 算进那些分组，让它们那一格是 `incomplete`（P95 不判 `no_events`）；`by` 只有业务标签时，只算进样本来自同一（`producer`、`node`）的分组。哪个分组都归不上的，不改任何分组的点（也不计进点的 `excluded`），只计入 `excludedWindows`，数量另给 `unattributedIncompleteWindows`。
 
 **尾点与缓存**（真引擎 v1.158.0 上验证过，见 `test/plugins/observe/query-real.test.mjs`）：
 
@@ -200,7 +201,7 @@
 - **涨幅** `ratio = (当前 − 基线) / 基线`（2 表示 +200%），只列当前大于基线的，在 `growth` 里按 `ratio` 从大到小，同涨幅按增量。
 - **没有基线**：基线窗口里没有完整窗口给这条序列样本的，列入 `appeared`（新出现），按当前值从大到小。
 - **基线为 0**：基线里有这条序列、合计为 0 的，不算涨幅，列入 `zeroBaseline`，按绝对增量（= 当前值）从大到小。
-- **不完整的窗口不参与比较**：只算标记为 1 的窗口，两边各自剔除；`windows` 给出两侧完整与被剔除的窗口数。基线或当前一侧没有完整窗口时，`warnings` 会说。
+- **不完整的窗口不参与比较**：只算标记为 1 的窗口，两边各自剔除；`windows` 给出两侧完整与被剔除的窗口数。其中只有标记 0、没有样本，且这个生产方在两侧都没有任何序列（序列按生产方分，归不上）的窗口数另给 `unattributedIncompleteWindows`。基线或当前一侧没有完整窗口时，`warnings` 会说。
 
 ### 限制
 

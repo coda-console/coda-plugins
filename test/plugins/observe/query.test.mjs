@@ -388,6 +388,54 @@ test('a group cell that only has a marker of 0 from its producer is incomplete, 
   ]);
 });
 
+test('grouped by business labels only, a marker-only 0 that no group can claim by producer and node leaves group A with its own state and is counted only at query level, for count, P95 and top-growth', async t => {
+  // count：同一格里 producer-a 完整（route=list 3），producer-b 只有标记 0（标记上没有 route，哪组都归不上）。
+  const c = await setup(t);
+  await c.inbox.report(counter(T, 3), caller('producer-a'));
+  await c.inbox.report(markOnly(counter(T, 0)), caller('producer-b'));
+  const count = await c.query.range({ ...COUNT_QUERY, to: T + 3 * MINUTE });
+  valid('range', 'result', count);
+  assert.deepEqual(count.series.map(s => s.labels), [{ route: 'list' }]);
+  samePoints(count.series[0].points, [{ t: T + MINUTE, state: 'value', v: 3 }]);
+  assert.deepEqual([count.excludedWindows, count.unattributedIncompleteWindows], [1, 1]);
+  // P95：A 组完整的零事件窗口仍是 no_events，不因别家的标记 0 变成缺口。
+  const p = await setup(t);
+  await p.inbox.report(hist(T, [0, 0, 0]), caller('producer-a'));
+  await p.inbox.report(markOnly(hist(T, [0, 0, 0])), caller('producer-b'));
+  const p95 = await p.query.range({ ...P95_QUERY, by: ['route'], to: T + 3 * MINUTE });
+  valid('range', 'result', p95);
+  samePoints(p95.series[0].points, [{ t: T + MINUTE, state: 'undefined', reason: 'no_events' }]);
+  assert.deepEqual([p95.excludedWindows, p95.unattributedIncompleteWindows], [1, 1]);
+  // top-growth：当前一侧 producer-b 只有标记 0、没有任何序列，归属不明；基线 producer-a 的标记 0 归得上它自己的序列。
+  const E = T + 20 * MINUTE;
+  await c.inbox.report(markOnly(counter(E - 7 * MINUTE, 0)), caller('producer-a'));
+  await c.inbox.report(counter(E - 2 * MINUTE, 6), caller('producer-a'));
+  await c.inbox.report(markOnly(counter(E - 2 * MINUTE, 0)), caller('producer-b'));
+  const growth = await c.query.topGrowth({ to: E, windowMinutes: 5 });
+  valid('top-growth', 'result', growth);
+  assert.deepEqual(growth.windows, { current: { complete: 1, excluded: 1 }, baseline: { complete: 0, excluded: 1 } });
+  assert.equal(growth.unattributedIncompleteWindows, 1);
+});
+
+test('grouped by business labels only, a marker-only 0 goes to the groups whose samples come from the same producer and node, and only to them', async t => {
+  const { query, inbox } = await setup(t);
+  const a = caller('producer-a');
+  await inbox.report(counter(T, 3), a);
+  await inbox.report(counter(T, 2, 'read'), caller('producer-c'));
+  await inbox.report(markOnly(counter(T + MINUTE, 0)), a);
+  await inbox.report(counter(T + 2 * MINUTE, 4), a);
+  const result = await query.range({ ...COUNT_QUERY, to: T + 4 * MINUTE });
+  const byRoute = Object.fromEntries(result.series.map(s => [s.labels.route, s.points]));
+  samePoints(byRoute.list, [
+    { t: T + MINUTE, state: 'value', v: 3 },
+    { t: T + 2 * MINUTE, state: 'gap', reason: 'incomplete', excluded: 1 },
+    { t: T + 3 * MINUTE, state: 'value', v: 4 },
+  ]);
+  // read 组的样本只来自 producer-c：producer-a 的标记 0 不归它，这一格仍是缺报。
+  assert.deepEqual(byRoute.read.map(p => [p.state, p.reason ?? p.v]), [['value', 2], ['gap', 'missing'], ['gap', 'missing']]);
+  assert.deepEqual([result.excludedWindows, result.unattributedIncompleteWindows], [1, 0]);
+});
+
 test('a query with no complete window still reports the windows it excluded, once per (producer, node, window end)', async t => {
   const { query, inbox, vm } = await setup(t);
   await inbox.report(hist(T, [1, 0, 0], { manifest: false }), caller('producer-a'));
@@ -401,6 +449,18 @@ test('a query with no complete window still reports the windows it excluded, onc
   assert.deepEqual([p95.status, p95.excludedWindows], ['empty', 4]);
   const count = await query.range({ preset: 'count', metric: 'requests_total', ...range });
   assert.deepEqual([count.status, count.excludedWindows], ['empty', 4]);
+});
+
+test('an empty preset result still counts a marker-only 0 that no group can claim, for count and P95', async t => {
+  const { query, inbox } = await setup(t);
+  // 范围里只有 producer-b 一个只有标记 0 的窗口，没有任何样本。
+  await inbox.report(markOnly(counter(T, 0)), caller('producer-b'));
+  const range = { from: T + MINUTE, to: T + 5 * MINUTE, stepMs: MINUTE };
+  for (const input of [{ ...COUNT_QUERY, ...range }, { ...P95_QUERY, ...range }]) {
+    const result = await query.range(input);
+    valid('range', 'result', result);
+    assert.deepEqual([result.status, result.excludedWindows, result.unattributedIncompleteWindows], ['empty', 1, 1], input.preset);
+  }
 });
 
 // 假引擎里放 n 条 requests_total 序列（各一个样本，终点 T）和 T 处的完整性标记。
@@ -421,4 +481,23 @@ test('more than 10,000 points (groups × cells) is too_large before any point is
   seed(vm, 7);
   await assert.rejects(query.range({ preset: 'count', metric: 'requests_total', by: ['route'], from: T - 1_499 * MINUTE, to: T, stepMs: MINUTE }),
     error => { code('too_large')(error); assert.match(error.message, /序列数乘点数超过上限 10000/); return true; });
+});
+
+test('attribution at review scale: 20,000 business-label groups and 20,000 unattributed marker-only 0s finish well within the query timeout, and the empty path keeps the group limits', { timeout: LIMITS.timeoutMs }, async t => {
+  const N = 20_000, { query, vm } = await setup(t);
+  // T 处 producer-a 一个没有标记的窗口里 N 条 route 各不相同的样本（N 个分组），另有 N 个别家生产方只有标记 0 的窗口。
+  for (let i = 0; i < N; i++) {
+    vm.disk.set(`series-${i}`, { metric: { __name__: 'requests_total', route: `r${i}`, producer: 'producer-a', node: 'n1' }, value: 1, ts: T });
+    vm.disk.set(`marker-${i}`, { metric: { __name__: COMPLETE, producer: `q${i}`, node: 'n1' }, value: 0, ts: T });
+  }
+  const input = { preset: 'count', metric: 'requests_total', by: ['route'], from: T - MINUTE, to: T + MINUTE, stepMs: MINUTE };
+  // 默认上限下，空结果路径同样在第 101 个分组处报 too_large。
+  await assert.rejects(query.range(input), error => { code('too_large')(error); assert.match(error.message, /分组超过上限 100 个/); return true; });
+  // 上限放到刚好装得下（N 个分组 × 3 个点）：没有完整窗口，结果为空，剔除 1 + N 个窗口，其中 N 个归属不明。
+  const wide = new Query({ access: () => query.access(), limits: { ...LIMITS, maxSeries: N, maxTotalPoints: 3 * N } });
+  const started = performance.now(), result = await wide.range(input), took = performance.now() - started;
+  assert.deepEqual([result.status, result.excludedWindows, result.unattributedIncompleteWindows], ['empty', 1 + N, N]);
+  await assert.rejects(new Query({ access: () => query.access(), limits: { ...LIMITS, maxSeries: N, maxTotalPoints: 3 * N - 1 } }).range(input), code('too_large'));
+  // 宽松上界：比查询超时短得多（逐个标记扫全部分组是 N × N 次核对，远超这个时间）。
+  assert.ok(took < LIMITS.timeoutMs / 4, `${Math.round(took)} ms`);
 });

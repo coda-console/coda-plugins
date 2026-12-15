@@ -184,11 +184,11 @@ export class Query {
     const last = done === null ? null : Math.min(gridLast, Math.floor(done / step) * step);
     const base = { mode: preset, metric, from: first, to: last, stepMs: step, requestedTo: to, clamped: last === null || last < requested };
     if (last === null || last < first)
-      return this.#finish({ ...base, to: gridLast, status: 'empty', reason: '这段时间里没有完整的窗口', series: [], reasons: {}, excludedWindows: excludedCount(markers, samples, { first, last: gridLast, step }) });
-    const { series, excludedWindows, warnings } = (preset === 'p95' ? p95Preset : countPreset)({ samples, markers, first, last, step, by, limits: this.limits });
+      return this.#finish({ ...base, to: gridLast, status: 'empty', reason: '这段时间里没有完整的窗口', series: [], reasons: {}, ...excludedCount({ markers, samples, first, last: gridLast, step, by, limits: this.limits }) });
+    const { series, excludedWindows, unattributedIncompleteWindows, warnings } = (preset === 'p95' ? p95Preset : countPreset)({ samples, markers, first, last, step, by, limits: this.limits });
     return this.#finish({
       ...base, status: series.length ? 'ok' : 'empty', ...series.length ? {} : { reason: '没有符合条件的序列' },
-      series, reasons: this.#reasons(series), excludedWindows, ...warnings.length ? { warnings } : {},
+      series, reasons: this.#reasons(series), excludedWindows, unattributedIncompleteWindows, ...warnings.length ? { warnings } : {},
     });
   }
 

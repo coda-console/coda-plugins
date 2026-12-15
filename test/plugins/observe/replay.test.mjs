@@ -120,31 +120,48 @@ test('an empty window whose marker failed to write stays marking in the journal,
   assert.deepEqual(states(dir).at(-1).state, 'written');
 });
 
-test('a window appended while a replay starts is not marked written by that replay until its own samples are verified', async t => {
+// 新窗口的追加卡在中途时，引擎被杀又起来（重启通知落在追加途中）；drop 时新窗口的样本在新引擎上被丢、核对不过。
+async function restartMidAppend(t, drop) {
   const faults = [];
-  const { vm, engine, inbox, journal, at, pass } = await setup(t, { open: faultyOpen(faults) });
+  const r = await setup(t, { open: faultyOpen(faults) });
+  const { vm, engine, inbox, at } = r;
   await engine.ready('clean');
   await inbox.report(report(at(0), { value: 1 }), caller());
-  // 新窗口的追加卡在中途时，引擎被杀又起来，开始重放。
   let release;
   faults.push({ file: 'journal.jsonl', kind: 'hold', until: new Promise(resolve => { release = resolve; }) });
   const pending = inbox.report(report(at(1), { value: 2 }), caller());
   while (faults.length) await new Promise(resolve => setTimeout(resolve, 1));
   engine.down();
-  vm.drop = line => line.timestamps[0] === at(2) && line.metric.__name__ === 'requests_total';
+  if (drop) vm.drop = line => line.timestamps[0] === at(2) && line.metric.__name__ === 'requests_total';
   const restart = engine.ready('abnormal');
   release();
-  assert.equal((await pending).state, 'accepted');
+  await pending;
   await restart;
-  // 本轮名单在通知时取下，不含还在追加的新窗口：本轮照常收尾，新窗口按自己的进度补写（样本被丢，核对不过）。
-  assert.equal(journal.status().replaying, null);
+  return r;
+}
+
+test('a window still being appended when the restart notice arrives is in that replay: while it fails on the new engine, new windows are still refused', async t => {
+  const { vm, inbox, journal, at, pass } = await restartMidAppend(t, true);
+  // 本轮名单等在途的追加落定后才取，含这个新窗口；它核对不过，重放没收尾，写入资格不重开。
+  assert.deepEqual(journal.status().replaying, { left: 1, failed: 1 });
   assert.equal(journal.status().pending, 1);
   assert.deepEqual(values(vm), [1]);
   assert.deepEqual(vm.find(COMPLETE).map(s => s.ts), [at(1)]);
+  await assert.rejects(inbox.report(report(at(3), { value: 4 }), caller()), error => error.code === 'service_unavailable' && error.reason === 'replaying');
   vm.drop = null;
   await pass(5_000);
   assert.equal(journal.status().replaying, null);
   assert.equal(journal.status().pending, 0);
+  assert.deepEqual(values(vm), [1, 2]);
+  assert.deepEqual(vm.find(COMPLETE).map(s => [s.ts, s.value]).sort(), [[at(1), 1], [at(2), 1]]);
+  assert.equal((await inbox.report(report(at(3), { value: 4 }), caller())).state, 'written');
+});
+
+test('a restart notice that arrives in the middle of an append replays the window being appended and writes it', async t => {
+  const { vm, journal, at } = await restartMidAppend(t, false);
+  assert.equal(journal.status().replaying, null);
+  assert.equal(journal.status().pending, 0);
+  assert.equal(journal.health.replayed, 2);
   assert.deepEqual(values(vm), [1, 2]);
   assert.deepEqual(vm.find(COMPLETE).map(s => [s.ts, s.value]).sort(), [[at(1), 1], [at(2), 1]]);
 });
@@ -224,10 +241,11 @@ test('a catch-up write already queued when a restart notice arrives runs only af
   release();
   await Promise.all([other, drain, restart]);
   assert.ok(closed);
+  // 第 2 代的写入里，最后一次重放写入之前没有普通写入（在途追加的窗口也在重放名单里，可能就没有普通写入）。
   const fresh = writes.filter(x => x.generation === 2);
-  const lastReplay = fresh.findLastIndex(x => x.replaying), firstOrdinary = fresh.findIndex(x => !x.replaying);
+  const lastReplay = fresh.findLastIndex(x => x.replaying);
   assert.equal(fresh[0].replaying, true);
-  assert.ok(firstOrdinary > lastReplay, JSON.stringify(fresh));
+  assert.ok(fresh.slice(0, lastReplay).every(x => x.replaying), JSON.stringify(fresh));
   assert.equal(journal.status().pending, 0);
   assert.deepEqual(vm.find(COMPLETE).map(s => [s.ts, s.value]).sort(), [[at(1), 1], [at(2), 1], [at(3), 1]]);
 });

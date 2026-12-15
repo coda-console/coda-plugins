@@ -67,51 +67,92 @@ export function lastComplete(markers) {
   return last;
 }
 
+const SYSTEM = ['producer', 'node'];
+const sourceOf = labels => `${labels.producer}\u0000${labels.node}`;
+
 const group = (labels, by) => {
   const picked = Object.fromEntries(by.map(key => [key, labels[key] ?? '']));
   return { key: JSON.stringify(picked), labels: picked };
 };
 
+// 分组与归属索引。只有标记 0 的窗口（标记上只有 producer、node）按归属键归组：分组只按业务标签时，归属键是样本的来源
+// （producer、node），标记归给样本来自同一来源的分组；否则是 by 里选的系统字段（by 为空时所有样本同一个键），
+// 标记归给这些字段对得上的分组。claims：归属键 → 有这个键的样本所在的分组。哪个分组都不归的是「归属不明」。
+function newGrouping(by) {
+  const system = SYSTEM.filter(key => by.includes(key));
+  const claimKey = by.length > 0 && !system.length ? sourceOf : labels => JSON.stringify(system.map(key => labels[key]));
+  return { by, groups: new Map(), claims: new Map(), claimKey };
+}
+
+// 只有标记 0 的窗口归组：每个标记按归属键查一次索引；同一格同一个键只给分组记一次。
+// 归到的分组这一格有不完整的输入（记进 unconfirmed）；返回每一格里归属不明的标记数。
+function attribute(slots, { claims, claimKey }) {
+  const unattributed = new Map();
+  for (const [t, info] of slots) {
+    const done = new Set();
+    let n = 0;
+    for (const m of info.markOnly) {
+      const key = claimKey(m), owners = claims.get(key);
+      if (!owners) n++;
+      else if (!done.has(key)) { done.add(key); for (const g of owners) g.unconfirmed.add(t); }
+    }
+    unattributed.set(t, n);
+  }
+  return unattributed;
+}
+const total = counts => [...counts.values()].reduce((a, b) => a + b, 0);
+
 // 逐点出结果：有完整窗口里的样本就是 value（附被剔除的不完整窗口数），否则 gap，写明原因。
-function points(slots, groups, valueOf) {
-  const series = [...groups.values()].sort((a, b) => (a.key < b.key ? -1 : 1)).map(g => ({
+// 归属不明的标记 0 不进任何分组的状态，也不进点的 excluded，只算进查询级的 excludedWindows，另报 unattributed。
+function points(slots, grouping, valueOf) {
+  const unattributed = attribute(slots, grouping);
+  const series = [...grouping.groups.values()].sort((a, b) => (a.key < b.key ? -1 : 1)).map(g => ({
     labels: g.labels,
     points: [...slots].map(([t, info]) => {
-      const cell = g.cells.get(t), excluded = info.incomplete ? { excluded: info.incomplete } : {};
-      // 这个分组自己的不完整输入：它的样本落在被剔除的窗口里，或有只有标记 0 的窗口能按 producer、node 归给它。
-      const own = g.unconfirmed.has(t) || info.markOnly.some(m => Object.entries(g.labels).every(([key, value]) => (key !== 'producer' && key !== 'node') || m[key] === value));
+      const n = info.incomplete - unattributed.get(t), cell = g.cells.get(t), excluded = n ? { excluded: n } : {};
+      // 这个分组自己的不完整输入：它的样本落在被剔除的窗口里，或有只有标记 0 的窗口归给它。
+      const own = g.unconfirmed.has(t);
       if (cell) return { t, ...valueOf(cell, g, own), ...excluded };
       return { t, state: 'gap', reason: own ? 'incomplete' : 'missing', ...excluded };
     }),
   }));
-  return series;
+  return { series, unattributed: total(unattributed) };
 }
 const newGroup = ({ key, labels }) => ({ key, labels, cells: new Map(), unconfirmed: new Set() });
-// 分组一出现就核对上限：序列数、序列数 × 点数超了立刻报 too_large，不先构造点数组。
-const groupOf = (groups, labels, by, slots, limits) => {
+// 样本所在的分组（没有就建，建时核对上限：序列数、序列数 × 点数超了立刻报 too_large，不先构造点数组），并记进归属索引。
+const groupOf = ({ by, groups, claims, claimKey }, labels, slots, limits) => {
   const g = group(labels, by);
   if (!groups.has(g.key)) {
     groups.set(g.key, newGroup(g));
     if (groups.size > limits.maxSeries) throw new ObserveError('too_large', `分组超过上限 ${limits.maxSeries} 个，请用 match 或更少的 by`);
     if (groups.size * slots.size > limits.maxTotalPoints) throw new ObserveError('too_large', `序列数乘点数超过上限 ${limits.maxTotalPoints}，请加大 stepMs 或收窄`);
   }
-  return groups.get(g.key);
+  const found = groups.get(g.key), key = claimKey(labels);
+  if (!claims.has(key)) claims.set(key, new Set());
+  claims.get(key).add(found);
+  return found;
 };
 const excludedIn = slots => [...slots.values()].reduce((n, s) => n + s.incomplete, 0);
-// 区间里被剔除的窗口数（不论有没有完整窗口）：查询落空时也要报。
-export const excludedCount = (markers, samples, grid) => excludedIn(slotsOf(markers, samples, grid));
+// 区间里被剔除的窗口数与其中归属不明的（不论有没有完整窗口）：查询落空时也要报，归属规则同有结果时。
+// 建分组同样受序列数与点数的上限约束。
+export function excludedCount({ markers, samples, first, last, step, by, limits }) {
+  const slots = slotsOf(markers, samples, { first, last, step }), grouping = newGrouping(by);
+  for (const sample of samples) if (slots.has(slotOf(sample.ts, step))) groupOf(grouping, sample.labels, slots, limits);
+  return { excludedWindows: excludedIn(slots), unattributedIncompleteWindows: total(attribute(slots, grouping)) };
+}
 
 // 某计数器按 by 标签分组的窗口计数：每个点是终点落在这一格里的完整窗口的增量之和。
 export function countPreset({ samples, markers, first, last, step, by, limits }) {
-  const slots = slotsOf(markers, samples, { first, last, step }), groups = new Map();
+  const slots = slotsOf(markers, samples, { first, last, step }), grouping = newGrouping(by);
   for (const sample of samples) {
     const t = slotOf(sample.ts, step);
     if (!slots.has(t)) continue;
-    const g = groupOf(groups, sample.labels, by, slots, limits);
+    const g = groupOf(grouping, sample.labels, slots, limits);
     if (!completeAt(markers, sample)) { g.unconfirmed.add(t); continue; }
     g.cells.set(t, { sum: (g.cells.get(t)?.sum ?? 0) + sample.value });
   }
-  return { series: points(slots, groups, cell => ({ state: 'value', v: cell.sum })), excludedWindows: excludedIn(slots), warnings: [] };
+  const { series, unattributed } = points(slots, grouping, cell => ({ state: 'value', v: cell.sum }));
+  return { series, excludedWindows: excludedIn(slots), unattributedIncompleteWindows: unattributed, warnings: [] };
 }
 
 const boundOf = le => (le === '+Inf' ? Infinity : Number(le));
@@ -128,18 +169,18 @@ export function quantile(q, bounds, cumulative) {
 
 // 某直方图的 P95：每个点把这一格里完整窗口的同组直方图按桶合起来（桶界必须完全一致）再求分位；合出来总数是 0 就是 undefined。
 export function p95Preset({ samples, markers, first, last, step, by, limits }) {
-  const slots = slotsOf(markers, samples, { first, last, step }), groups = new Map(), warnings = [];
+  const slots = slotsOf(markers, samples, { first, last, step }), grouping = newGrouping(by), warnings = [];
   for (const sample of samples) {
     const t = slotOf(sample.ts, step);
     if (!slots.has(t)) continue;
-    const g = groupOf(groups, sample.labels, by, slots, limits);
+    const g = groupOf(grouping, sample.labels, slots, limits);
     if (!completeAt(markers, sample)) { g.unconfirmed.add(t); continue; }
     const { le, ...rest } = sample.labels, histograms = g.cells.get(t) ?? new Map();
     g.cells.set(t, histograms);
     const key = windowKey(rest.producer, rest.node, sample.ts) + JSON.stringify(sorted(rest));
     histograms.set(key, [...histograms.get(key) ?? [], { le, bound: boundOf(le), count: sample.value, producer: rest.producer }]);
   }
-  const series = points(slots, groups, (histograms, g, own) => {
+  const { series, unattributed } = points(slots, grouping, (histograms, g, own) => {
     const shapes = [...histograms.values()].map(buckets => buckets.map(b => b.le).sort((a, b) => boundOf(a) - boundOf(b)).join(','));
     if (new Set(shapes).size > 1 || !shapes[0].split(',').includes('+Inf')) {
       const producers = [...new Set([...histograms.values()].flat().map(b => b.producer))].join('、');
@@ -155,7 +196,7 @@ export function p95Preset({ samples, markers, first, last, step, by, limits }) {
     const v = quantile(0.95, ordered.map(([le]) => boundOf(le)), cumulative);
     return v === null ? { state: 'undefined', reason: 'no_finite_bucket' } : { state: 'value', v: Number(v.toPrecision(12)) };
   });
-  return { series, excludedWindows: excludedIn(slots), warnings };
+  return { series, excludedWindows: excludedIn(slots), unattributedIncompleteWindows: unattributed, warnings };
 }
 
 // 涨幅排行：当前窗口 (end − W, end] 与基线窗口 (end − 2W, end − W] 里完整窗口的计数器增量（直方图取事件总数）按序列求和比较。
@@ -163,6 +204,7 @@ export function p95Preset({ samples, markers, first, last, step, by, limits }) {
 //   基线里有这条序列但合计为 0：不算涨幅，另列 zeroBaseline，按绝对增量（= 当前）从大到小。
 //   基线里没有这条序列（没有完整窗口给它样本）：另列 appeared（新出现），按当前值从大到小。
 //   不完整的窗口（标记为 0 或没有标记）不进任何一边。序列 = 生产方 + 指标名 + 标签（不含 node，各节点相加）。
+//   只有标记 0、没有样本的窗口，这个生产方在两侧都没有样本（哪条序列都归不上）的，另计 unattributedIncompleteWindows。
 export function growth({ samples, markers, end, windowMs, limit }) {
   const mid = end - windowMs, start = end - 2 * windowMs, series = new Map();
   const side = { current: { complete: 0, excluded: 0 }, baseline: { complete: 0, excluded: 0 } };
@@ -186,6 +228,12 @@ export function growth({ samples, markers, end, windowMs, limit }) {
     s[part] = (s[part] ?? 0) + sample.value;
     series.set(key, s);
   }
+  const inRange = samples.filter(s => s.ts > start && s.ts <= end), producers = new Set(inRange.map(s => s.labels.producer));
+  const sampled = new Set(inRange.map(s => windowKey(s.labels.producer, s.labels.node, s.ts)));
+  let unattributed = 0;
+  for (const m of markers.values()) {
+    if (m.ts > start && m.ts <= end && !m.complete && !sampled.has(windowKey(m.producer, m.node, m.ts)) && !producers.has(m.producer)) unattributed++;
+  }
   const items = { growth: [], zeroBaseline: [], appeared: [] };
   for (const s of series.values()) {
     if (!(s.current > 0)) continue;
@@ -202,5 +250,5 @@ export function growth({ samples, markers, end, windowMs, limit }) {
   const warnings = [];
   if (!side.current.complete) warnings.push('当前窗口里没有完整窗口，没有可比的数据');
   else if (!side.baseline.complete) warnings.push('基线窗口里没有完整窗口：所有序列都按「新出现」列出');
-  return { ...Object.fromEntries(Object.entries(items).map(([key, list]) => [key, list.slice(0, limit)])), totals, windows: side, warnings };
+  return { ...Object.fromEntries(Object.entries(items).map(([key, list]) => [key, list.slice(0, limit)])), totals, windows: side, unattributedIncompleteWindows: unattributed, warnings };
 }

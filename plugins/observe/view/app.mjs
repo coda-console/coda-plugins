@@ -125,6 +125,7 @@ function growthCard() {
   return h('section', { class: 'card' }, h('h2', {}, '涨幅排行'),
     state.growthError ? h('p', { class: 'note bad' }, state.growthError) : null,
     g ? [h('p', { class: 'hint' }, `最近 ${g.windowMs / 60_000} 分钟 对比 前 ${g.windowMs / 60_000} 分钟，完整窗口 ${g.windows.current.complete} / ${g.windows.baseline.complete}，剔除不完整 ${g.windows.current.excluded} / ${g.windows.baseline.excluded}`),
+      g.unattributedIncompleteWindows ? h('p', { class: 'hint' }, `其中 ${g.unattributedIncompleteWindows} 个只有完整性标记 0、生产方没有任何序列，归不到序列`) : null,
       ...g.warnings.map(w => h('p', { class: 'note warn' }, w)),
       group('涨幅', '(当前 − 基线) / 基线', g.growth, 'up'), group('基线为 0', '按绝对增量排序', g.zeroBaseline, 'up'), group('新出现', '基线里没有这条序列', g.appeared, 'up'),
       empty && !g.warnings.length ? h('p', { class: 'empty' }, '没有序列涨幅超过基线') : null] : null);
@@ -134,14 +135,18 @@ function legend(result) {
   return h('ul', { class: 'legend' }, result.series.slice(0, COLORS.length).map((s, i) =>
     h('li', {}, h('i', { style: `background:${COLORS[i]}` }), labelText(s.labels))));
 }
+// 剔除说明：空结果也显示，让人知道是因为什么被剔除了。
+const excludedNotes = result => [
+  result.excludedWindows ? h('p', { class: 'hint' }, `已剔除 ${result.excludedWindows} 个不完整窗口`) : null,
+  result.unattributedIncompleteWindows ? h('p', { class: 'hint' }, `其中 ${result.unattributedIncompleteWindows} 个只有完整性标记 0、归不到任何分组（标记上只有 producer、node，没有业务标签），没有算进各组的点`) : null];
 function notes(result) {
   return [result.clamped ? h('p', { class: 'hint' }, `终点截到 ${clock(result.to)}（${result.mode === 'expr' ? '当前时间前 31 秒' : '最后一个完整窗口'}）`) : null,
-    result.excludedWindows ? h('p', { class: 'hint' }, `已剔除 ${result.excludedWindows} 个不完整窗口`) : null,
+    ...excludedNotes(result),
     ...(result.warnings ?? []).map(w => h('p', { class: 'note warn' }, w)),
     Object.keys(result.reasons).length ? h('details', {}, h('summary', {}, '缺口与未定义的说明'), ...Object.entries(result.reasons).map(([k, v]) => h('p', { class: 'hint' }, `${k}：${v}`))) : null];
 }
 const resultView = result => result.status === 'empty'
-  ? h('p', { class: 'empty' }, result.reason) : [chart(result, result.reasons), legend(result), ...notes(result)];
+  ? [h('p', { class: 'empty' }, result.reason), ...excludedNotes(result)] : [chart(result, result.reasons), legend(result), ...notes(result)];
 
 function chartCard() {
   const choices = metrics(), metric = current();

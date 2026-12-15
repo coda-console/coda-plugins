@@ -163,13 +163,13 @@ export const report = (start, { value = 3, catalogVersion = 1, from = 0, manifes
 };
 
 // 会出错的文件打开：faults 里排着的故障按文件名后缀命中一次。short 只写一半并如实报一半（短写）；
-// fail 写一半后抛错（如磁盘写满）；lie 写一半却报全写完了；hold 等 until 兑现后再照常写（卡在追加中途）。
+// fail 写一半后抛错（如磁盘写满）；lie 写一半却报全写完了；hold 等 until 兑现后再照常写（卡在追加中途），停下时调 hit()（有的话）。
 // skip：先放过这么多次写入再发作。
 export function faultyOpen(faults) {
   return async (path, flags) => {
     const handle = await open(path, flags);
     const fire = async (fault, buffer, offset, length) => {
-      if (fault.kind === 'hold') { await fault.until; return handle.write(buffer, offset, length); }
+      if (fault.kind === 'hold') { fault.hit?.(); await fault.until; return handle.write(buffer, offset, length); }
       const half = Math.max(1, length >> 1);
       await handle.write(buffer, offset, half);
       if (fault.kind === 'fail') throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });

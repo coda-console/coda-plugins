@@ -26,10 +26,10 @@ const status = (over = {}) => ({
 const item = (over = {}) => ({ producer: 'producer-a', metric: 'requests_total', labels: { route: 'list' }, kind: 'counter', current: 6, baseline: 2, delta: 4, ratio: 2, ...over });
 const growth = (over = {}) => ({ end: NOW, windowMs: 60 * MIN, limit: 10, growth: [item()], zeroBaseline: [item({ labels: { route: 'read' }, baseline: 0, current: 5, delta: 5, ratio: undefined })],
   appeared: [item({ metric: 'latency_seconds', kind: 'histogram', labels: {}, baseline: null, current: 3, delta: 3, ratio: undefined })], totals: {},
-  windows: { current: { complete: 55, excluded: 5 }, baseline: { complete: 60, excluded: 0 } }, warnings: [], ...over });
+  windows: { current: { complete: 55, excluded: 5 }, baseline: { complete: 60, excluded: 0 } }, unattributedIncompleteWindows: 2, warnings: [], ...over });
 const points = (...states) => states.map((state, i) => ({ t: NOW - (states.length - i) * MIN, state, ...state === 'value' ? { v: i + 1 } : { reason: state === 'gap' ? 'missing' : 'no_events' } }));
 const range = (over = {}) => ({ status: 'ok', mode: 'p95', from: NOW - 5 * MIN, to: NOW, stepMs: MIN, series: [{ labels: {}, points: points('value', 'value', 'gap', 'value', 'undefined') }],
-  reasons: { missing: '缺报', no_events: '窗口内没有事件' }, excludedWindows: 2, clamped: true, ...over });
+  reasons: { missing: '缺报', no_events: '窗口内没有事件' }, excludedWindows: 2, unattributedIncompleteWindows: 1, clamped: true, ...over });
 
 function fakeCoda({ handlers = {}, records = [{ kind: KIND, id: 'r1', spec: { name: '观测' } }] } = {}) {
   const log = { lists: [], queries: [] };
@@ -81,6 +81,8 @@ test('reads only through list and query with the machine, shows the status card,
   assert.match(text, /新出现/);
   assert.match(text, /完整窗口 55 \/ 60，剔除不完整 5 \/ 0/);
   assert.match(text, /已剔除 2 个不完整窗口/);
+  assert.match(text, /其中 1 个只有完整性标记 0、归不到任何分组/);
+  assert.match(text, /其中 2 个只有完整性标记 0、生产方没有任何序列/);
   assert.match(text, /终点截到/);
 });
 
@@ -146,6 +148,14 @@ test('a free expression is run over the chosen range and its answer or its error
   page.button('运行').click();
   await flush();
   assert.match(page.text(), /引擎不接受这个查询：cannot parse/);
+});
+
+test('an empty preset result keeps the note on excluded windows, so the reason for the emptiness is visible', async t => {
+  const { page } = await open(t, { handlers: { range: () => range({ status: 'empty', reason: '这段时间里没有完整的窗口', series: [], reasons: {}, excludedWindows: 1, unattributedIncompleteWindows: 1 }) } });
+  const text = page.text();
+  assert.match(text, /这段时间里没有完整的窗口/);
+  assert.match(text, /已剔除 1 个不完整窗口/);
+  assert.match(text, /其中 1 个只有完整性标记 0、归不到任何分组/);
 });
 
 test('a missing record or a failing status reads as a plain message, not a blank page', async t => {

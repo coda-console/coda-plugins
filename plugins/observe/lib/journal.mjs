@@ -381,12 +381,12 @@ export class Journal {
     return true;
   }
 
-  // 引擎每次就绪（含本代第一次）：在通知里当场关掉普通写入资格（新上报与普通补写），取下此刻保留着的作本轮名单，
+  // 引擎每次就绪（含本代第一次）：在通知里当场关掉普通写入资格（新上报与普通补写），再在执行器里取本轮名单（#replay），
   // 全部重放一遍。队列里已经排着的普通任务执行时见资格已关就让出，等本代重放成功、资格重开后再补写。
-  // 本轮之后才落定的窗口不在名单里，按自己的进度在重放之后补写。
+  // 通知到达时正在追加的窗口还没进内存：名单排在它后面取，等它落定，所以也在名单里。
   onEngineRestart() {
     this.last = { ...this.engine.status(), at: this.clock.now() };
-    this.replaying = { todo: this.#retained(), failed: 0 };
+    this.replaying = { todo: this.#retained(), failed: 0, settling: true };
     return this.#replay();
   }
 
@@ -396,6 +396,11 @@ export class Journal {
     if (!run || run.running) return;
     run.running = true;
     try {
+      // 本轮名单在执行器里重取：已经开始的追加都落定了，在途的窗口也进名单。
+      if (run.settling) {
+        run.todo = await this.#run(() => this.#retained());
+        run.settling = false;
+      }
       run.failed = 0;
       for (const w of [...run.todo]) {
         if (this.replaying !== run || !this.gate().ok) return;
