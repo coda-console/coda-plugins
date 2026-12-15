@@ -114,6 +114,12 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
     ...Object.fromEntries(network.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) };
 }
 
+// The services of agy's configuration that have tools to list: the ones a session is not ready without.
+export const required = run => [['workspace', run.workspaceTools], ...run.mcpTools].filter(([, tools]) => tools.length);
+// Whether every such service has had all its tools given to agy (`delivered`: the names per service) and its list to its end (`finished`).
+export const listedWhole = (run, delivered, finished) => required(run)
+  .every(([service, tools]) => finished.has(service) && tools.every(tool => delivered.get(service)?.has(tool)));
+
 export const eagerTools = names => Object.fromEntries(names.map(name => [name, { eager: true }]));
 export const turnState = run => new Turns({ home: () => run.home });
 
@@ -168,6 +174,7 @@ export async function* sealedMessages(run, maxBytes, refusal) {
       yield value;
     }
   } finally {
+    run.unanswered = run.turns.pendingIds();
     run.turns.clear();
     run.flush.length = 0;
   }
