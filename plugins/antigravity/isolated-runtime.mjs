@@ -61,8 +61,10 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     if (result?.installed !== undefined) readiness.installed = result.installed;
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
-    if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
+    if (result?.reason) catalog.reason = result.reason;
+    else if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
     const credentials = { state: result?.credentials ?? 'error' };
+    if (result?.credentialsReason) credentials.reason = result.credentialsReason;
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     const status = { ...readiness, credentials, catalog };
     const snapshot = JSON.stringify(status);

@@ -1,0 +1,49 @@
+{
+  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest, credential and TCP grants). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
+  "timeout": "24h",
+  "executable": "/workspace/view/bin/agy",
+  "argv": ["acp", "--disable-telemetry", "--dangerously-skip-permissions"],
+  "cwd": "/workspace/view/tmp",
+  "token": "home/.gemini/antigravity-cli/antigravity-oauth-token",
+  "settings": { "disableTelemetry": true },
+  "tcp": ["daily-cloudcode-pa.googleapis.com:443", "aicode.googleapis.com:443", "oauth2.googleapis.com:443", "www.googleapis.com:443"],
+  "guest": {
+    "anonMiB": 256,
+    "random": true,
+    "clock": true,
+    "home": "home",
+    "env": [
+      "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+      "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+      "GODEBUG=asyncpreemptoff=1",
+      "HOME=/workspace/view/home",
+      "TMPDIR=/workspace/view/tmp",
+      "TZ=UTC",
+      "LANG=en_US.UTF-8"
+    ],
+    "absent": [
+      "/workspace/view/third_party/go/gc/src", "/workspace/view/home/go/src",
+      "/usr/local/share/mime/globs2", "/usr/share/mime/globs2", "/etc/mime.types",
+      "/etc/apache2/mime.types", "/etc/apache/mime.types", "/etc/httpd/conf/mime.types",
+      "/Library/Application Support/Antigravity/admin_settings.json",
+      "/etc/mercurial/hgrc.d/fig.hgignore", "/dev/urandom", "/usr/bin/cs",
+      "/workspace/.citc", "/workspace/.hg", "/workspace/.jj", "/workspace/.git", "/workspace/.repo",
+      "/.citc", "/.hg", "/.jj", "/.git", "/.repo",
+      "/workspace/view/tmp/.codeium.yaml", "/workspace/view/tmp/.codeium.yml", "/workspace/view/tmp/codeium.yaml", "/workspace/view/tmp/codeium.yml",
+      "/workspace/view/.codeium.yaml", "/workspace/view/.codeium.yml", "/workspace/view/codeium.yaml", "/workspace/view/codeium.yml",
+      "/workspace/.codeium.yaml", "/workspace/.codeium.yml", "/workspace/codeium.yaml", "/workspace/codeium.yml",
+      "/.codeium.yaml", "/.codeium.yml", "/codeium.yaml", "/codeium.yml",
+      "/workspace/view/tmp/.citc/workspace_id", "/workspace/view/tmp/.gemini/config.json",
+      "/workspace/view/.citc/workspace_id", "/workspace/view/.gemini/config.json"
+    ],
+    "loopback": true,
+    "eventFDs": 48,
+    "eventWork": 1048576,
+    "stdioMiB": 1024,
+    "nullDevice": true,
+    "refuseFork": true,
+    "hostDir": { "path": "/workspace/view/home", "bytes": 1073741824, "files": 65536, "keep": true },
+    "hardware": { "calls": 5000000, "exits": 10000000 }
+  },
+  "directories": ["home", "home/go", "tmp", "bin", "third_party", "third_party/go", "third_party/go/gc"]
+}

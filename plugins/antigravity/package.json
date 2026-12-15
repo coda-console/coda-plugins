@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.11.4",
+  "version": "1.12.0",
   "engines": {
     "coda": 61
   },
@@ -42,6 +42,23 @@
         "setupHint": "请在「资源」里为运行机添加 Antigravity。"
       }
     ],
+    "configuration": {
+      "title": "Antigravity",
+      "properties": {
+        "antigravity.layerPath": {
+          "title": "出借用的 Layer 制品路径",
+          "type": "string",
+          "default": "",
+          "description": "出借机上带 Hypervisor 授权的 agent-layer `layer` 可执行文件的绝对路径。借出的 Antigravity 会话在它的 HVF 引擎里运行；留空则出借运行时报未就绪。"
+        },
+        "antigravity.layerSha256": {
+          "title": "Layer 制品的 SHA-256",
+          "type": "string",
+          "default": "",
+          "description": "上面那个文件的 SHA-256（64 位十六进制）。摘要不符时出借运行时报未就绪，也不启动会话。"
+        }
+      }
+    },
     "protocols": [
       {
         "name": "antigravity/friend-runtime@1",

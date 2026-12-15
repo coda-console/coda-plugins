@@ -93,7 +93,7 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
     return result;
   } };
   const probeDirs = [];
-  await activate(coda, { recheckLogin: async () => login, launch: (run, options) => start(run, {
+  await activate(coda, { layerReady: async () => ({ ok: true }), recheckLogin: async () => login, probeLaunch: (run, options) => start(run, {
     ...options, executable: () => process.execPath, login: async () => fixtureToken,
     spawnAgent(_command, _args, options) {
       probeDirs.push(run.directory);
@@ -141,13 +141,14 @@ test('the friend runtime reads the CLI binding from the plugin process', async t
   t.after(async () => { await deactivate(); await host.close(); });
   let loginReads = 0;
   const probeStarted = Promise.withResolvers();
-  const id = await activate(host.coda, { launch: (run, options) => start(run, {
+  const launch = (run, options) => start(run, {
     ...options, login: async () => {
       if (run.directory.includes('catalog-probe-')) probeStarted.resolve();
       else loginReads++;
       return null;
     },
-  }) });
+  });
+  const id = await activate(host.coda, { layerReady: async () => ({ ok: true }), launch, probeLaunch: launch });
   const connect = async () => {
     const query = new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
     const url = 'http://stream/?' + query, ref = { kind, id }, caller = { caller: { plugin: 'friends' } };

@@ -131,10 +131,18 @@ export async function launchSealed(run, binary, { spawnAgent = spawn, stderr = '
   });
 }
 
+// With `run.graceMs` (agent/layer.mjs) the agent is first let end on its own as its input closes, and signalled (`run.killSignal`) only
+// if it is still running after that.
 export function killSealed(run) {
-  if (run.child?.pid) {
-    try { process.kill(-run.child.pid, 'SIGKILL'); } catch {}
-  }
+  const { child } = run;
+  if (!child?.pid) return;
+  const kill = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { process.kill(-child.pid, run.killSignal ?? 'SIGKILL'); } catch {}
+  };
+  if (!run.graceMs) return kill();
+  child.stdin.end();
+  setTimeout(kill, run.graceMs).unref();
 }
 
 export const sendFrame = (stream, message) => new Promise((resolve, reject) => {

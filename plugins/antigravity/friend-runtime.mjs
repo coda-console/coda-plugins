@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
+import { checkLayer, layerConfig, layerExit, startLayer } from './agent/layer.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
 import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, retryBudget, rpc,
@@ -26,7 +27,12 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
 let dispose;
 
-export async function activate(coda, { launch = start, readyMs, recheckLogin = readCredential } = {}) {
+// `launch` starts the friend stream's sealed agy; `probeLaunch` the catalog probe's, in agent-layer as lent sessions run.
+export async function activate(coda, { launch = start, probeLaunch = startLayer, readyMs, recheckLogin = readCredential,
+  layerReady = async () => {
+    const config = layerConfig(await coda.settings.get());
+    return { ...await checkLayer(config), config };
+  } } = {}) {
   const runs = new Map();
   const executable = signal => boundAgy(coda, signal);
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -82,12 +88,20 @@ export async function activate(coda, { launch = start, readyMs, recheckLogin = r
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
     async discoverCatalog(signal, previous) {
-      // Once ACP supplied a catalog, recheck login without opening another agy session.
-      if (previous) {
+      // Lent sessions run in agent-layer, and so is the runtime judged: a usable Layer, then the catalog agy reads in its guest,
+      // logged in with the token it fetched through the Layer's credential bridge.
+      const layer = await layerReady();
+      signal.throwIfAborted();
+      if (!layer.ok) return { models: [], failed: true, installed: false, reason: layer.reason };
+      // Once that Layer supplied a catalog, recheck login without opening another agy session.
+      if (previous && previous.layer === layer.config?.sha256) {
         const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
         return { ...previous, credentials };
       }
-      return discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+      const result = await discoverCatalog(root, options => openRun({ ...options, layer: true, executable, fail,
+        launch: (run, started) => probeLaunch(run, { ...started, layer: layer.config }) }), signal);
+      if (result.credentials === 'error') result.credentialsReason = 'Layer 路径未取到登录令牌';
+      return { ...result, layer: layer.config?.sha256 };
     },
   });
   dispose = () => {
@@ -109,9 +123,12 @@ export function deactivate() {
 // `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with, as an internal error (-32603):
 // a service not available is no invalid parameter.
 // Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
-export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
+// With `layer` (agent/layer.mjs launches agy in agent-layer) nothing of MCP is offered to agy: requests still pending when the
+// Layer exits are answered with the error of its exit.
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, layer = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
-  const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
+  const run = { core, catalog, layer, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
+  const pending = new Set();
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
   run.turns = turnState(run);
@@ -125,7 +142,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   };
   live.addEventListener('abort', release, { once: true });
   try {
-    run.router = await loopback(run, forward);
+    if (!layer) run.router = await loopback(run, forward);
     // A source once offered is looked for again after a passing failure: a session never goes on without it.
     run.discover = name => discoverTools(name, forward, live, true);
     run.fail = fail;
@@ -153,6 +170,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
       try {
         await run.launching?.catch(() => {});
         await run.closed;
+        await run.settled;
         await cleanFiles(run);
         if (run.probe && run.scratch) await rm(run.directory, { recursive: true, force: true });
       } finally {
@@ -189,12 +207,20 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           }
           const options = value.result?.configOptions ?? value.params?.update?.configOptions;
           if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
+          if (!value.method) pending.delete(value.id);
           yield value;
         }
+        const error = layer && pending.size && !live.aborted && layerExit(await run.closed);
+        if (error) for (const id of pending) yield { ...rpc, id, error };
       } finally { if (!core) { stop.abort(); await cleanup; } }
     }
     return { probeStatus: run.probeStatus, output: messages(), done: cleanup, send: async value => {
+      const asked = layer && value.method && Object.hasOwn(value, 'id');
+      if (asked) pending.add(value.id);
       try { await input(run, value); } catch (error) {
+        // Written as the Layer went away: its exit answers the request.
+        if (asked && run.child && !run.child.stdin.writable && !live.aborted) return;
+        if (asked) pending.delete(value.id);
         if (!core || live.aborted || error.code || error.rpcCode) throw error;
         if (!Object.hasOwn(value, 'id')) return;
         throw Object.assign(error, { rpcCode: (methods.has(value.method) || value.method === 'session/load') ? -32602 : -32601 });
@@ -241,7 +267,7 @@ async function discoverCatalog(root, open, cancellation) {
       const effort = byModel[choice.value].find(option => option?.category === 'thought_level' && option.type === 'select');
       return { ...named(choice), efforts: choices(effort).map(named) };
     });
-    return { models, defaultModel: model.currentValue, agentCapabilities, credentials: 'ready', installed: true };
+    return { models, defaultModel: model.currentValue, agentCapabilities, credentials: native.probeStatus.credentials, installed: true };
   } catch {
     return { models: [], failed: true, agentCapabilities, ...native?.probeStatus };
   } finally {
@@ -308,8 +334,8 @@ async function input(run, value) {
     run.initializeId = id;
     // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
     const names = params._meta?.coda?.friendMcpNames;
-    run.workspaceMode = !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
-    const offered = mcpNames(names);
+    run.workspaceMode = run.layer ? 'off' : !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
+    const offered = run.layer ? [] : mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
         try { return [name, await run.discover(name)]; } catch (error) {
@@ -333,7 +359,7 @@ async function input(run, value) {
   if (method === 'session/new' || method === 'session/resume') {
     const sessionId = method === 'session/resume' ? params.sessionId : undefined;
     if (run.selected || run.go.size || method === 'session/resume' && !UUID.test(sessionId)) return reject('Antigravity 会话不匹配');
-    const config = { cwd: run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
+    const config = { cwd: run.guestCwd ?? run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
     translateInstructions(config);
     run.probe = method === 'session/new' && params._meta?.coda?.probe === true;
     // agy is asked under an id of its own: the client may use its id again for another request once an opening has failed.

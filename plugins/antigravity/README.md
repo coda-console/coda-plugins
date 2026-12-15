@@ -109,6 +109,25 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 - **工具执行**在借用方项目里。`initialize` 的 `friendMcpNames` 明确包含 `workspace` 时，根 MCP 必须列出至少一个 `workspace__` 工具。根拒权（-32601）、列完所有页仍无工作区工具或重试后仍不可用时，出借端以 `service_unavailable`、`effects: none` 拒绝初始化，不接收提示。显式名单不含 `workspace`（包括空名单）时不探测根。旧桥未传名单时仍探测根，拒权或没有工作区工具时省略工作区服务。出借端只向 agy 露出项目机 `tools/list` 实际列出的、名字以 `workspace__` 开头的工具（启动时沿分页问一次，瞬时失败同样在预算内退避重发，不再写死工具名）：只有前三个的旧项目机照常就绪，`workspace__bash_output`、`workspace__bash_stop` 及之后新增的 `workspace__` 工具自动露出，其余根工具（如 `remote_exec`）不露出。发现超时、持续 503 或回包无效时，初始化返回 `service_unavailable`。就绪按各页实际交付的工具累积判定：写进 agy 配置、工具非空的每个服务（`workspace` 和每个具名服务，如 `coda`）已发现的工具都经回环 `tools/list` 交给 agy，才算就绪（以垫片 `friend-mcp.mjs` 把 `tools/list` 应答写给 agy 之后向回环上报的工具名为准，主控回了什么不算；垫片只上报成功应答里实际写出的、名单内的工具）；没有任何服务有工具可列时不等 agy 列表，直接就绪。agy 在 `session/new`、`session/resume` 时（不必等 `session/prompt`，1.5.20 实测新建与恢复都如此）就启动全部服务并逐个 `initialize`、`tools/list`，出借端据此在这两个请求的应答之前等就绪，再留 150 ms 给 agy 异步登记，这次开会话从发出到选定会话（或失败、放弃）一直占着，期间再来的开会话请求以「Antigravity 会话不匹配」拒绝；预算 10 秒，超时则这次开会话失败为 `service_unavailable`（顶层 `data: {code: 'service_unavailable', effects: 'none'}`；同一请求 ID 不会再有第二条应答：它从开会话的在途表里移除并记为已放弃，agy 之后迟到的成功或错误应答都被丢弃，也不挡住之后的开会话），首个 `session/prompt` 前仍有同一道兜底，超时不把 prompt 交给 agy：Core 隔离入口回 -32603 并带 `data._meta.coda.failure: {kind: 'service_unavailable', input: 'not_accepted'}`（借用端按未接收输入重试），好友借用 v1 旧桥回 `service_unavailable`。封装会话在首个 `session/prompt` 前等 `coda` 的全部工具页交付，超时同样带 `not_accepted`。文件读写限项目内，命令默认人工审批，也可在会话中明确选择「跳过所有审批」。命令卡显示工作目录和执行结果。好友离线、MCP 未就绪或撤权时，会话说明原因；撤权中止连接和在途工具。
 - 已有 Antigravity 授权沿用原授权号，Magpie 的旧入口仍可用。
 
+### 在 agent-layer 里出借（1.12.0 起）
+
+Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`）不再用「净室 + MCP 工具」：出借机在 [agent-layer](https://github.com/coda-console/agent-layer) 的 HVF 引擎里运行原版 `agy acp`（`layer guest -hardware -live-stdio`）。好友插件旧的 `antigravity/friend-runtime@1` 流仍走原来的净室路径。
+
+- **Layer 制品**：使用 agent-layer 发布的 darwin/arm64 制品，即 `make release` 产出的 `layer` 和 `manifest.json`（见 agent-layer README 的「发布制品」）。插件设置 `antigravity.layerPath` 填 `layer` 的绝对路径，`antigravity.layerSha256` 填清单中的 `artifact.sha256`。两项未设、文件缺失或摘要不符时不启动会话。
+- **就绪**：按出借会话实际经过的 Layer 路径判断，不沿用旧净室路径的结论。
+  - 模型目录探测先检查 Layer 制品，首选 `layer selfcheck --json`（`layer-selfcheck@1`）。只要它输出结构化报告，就以报告为准：退出 0 且 `engines.hvf.available` 为真才算可用，退出非零一律判为未就绪。未就绪原因按 `engines.hvf.reason` 区分：`not-built`、`hypervisor-unsupported`、`entitlement-missing`、`hypervisor-unavailable` 各有对应说明，其他情况报「Layer 自检未通过」。
+  - 程序被系统以 SIGKILL（137）结束时，报「未签名或签名已损坏」。自检超过 15 秒报「Layer 自检超时」；其他方式结束或输出无法解析的，报「Layer 自检没有给出报告」。这些情况都判为未就绪，不再看启动探针。
+  - 只有明确认出是旧 Layer 时才回退为一次启动探针：退出 1、stdout 为空，stderr 是不含 `selfcheck` 的 `layer: usage: …` 用法行。探针在 `guest -hardware` 下运行一次固定摘要的 `/usr/bin/true`。
+  - 制品不可用时，发布 `installed: false` 和 `catalog: {state: 'error', reason}`。
+  - 制品可用时，目录探测本身也在 Layer 中运行 agy，模型目录取自客体里的 agy。只有客体经取件桥取到令牌后，`credentials` 才是 `ready`。出借机有登录、但令牌没能经 Layer 路径送达时为 `error`，原因为「Layer 路径未取到登录令牌」。
+  - 此后账号资源变化时只复查本机登录，且仅限 Layer 制品未更换；换了制品就重新探测。
+- **策略**：模板 `agent/layer-policy.json` 随插件版本管理，每个会话实例化一份，写进会话私有目录 `layer/<时间>/policy.json`。实例化时填入 agy 的真实路径和 SHA-256，argv 为 `acp --disable-telemetry --dangerously-skip-permissions`，不带 `--agent` 预设。agy 的 HOME 用会话的私有目录 `home/`，以 `guest.hostDir` 直通并跨次保留，供恢复会话使用。另开回环（`guest.loopback`）、`refuseFork`（钥匙串探测的 fork 得到 EAGAIN，agy 改用文件存储）、`stdioMiB` 1024、`eventWork` 1,048,576 等。审计目录 `layer/<时间>/state` 每次新建，保留最近 8 份。
+- **网络**：Layer 的 `guest.tcp` 只能逐个列出目标，做不到默认放行。模板列出登录态需要的 `daily-cloudcode-pa`、`aicode`、`oauth2`、`www` 四个 `googleapis.com:443`，各以 `-tcp-direct` 直拨同名主机，不经出借机的 HTTP 代理。
+- **登录令牌**：不再写进 HOME。策略在 agy 的令牌路径声明虚拟凭据文件（`guest.credentials`），由适配器的 `credential-file@1` 取件桥（`agent/credential-bridge.mjs`，0700 Unix 套接字，X25519 + AES-256-GCM 信封）在客体首次读取时现读钥匙串或令牌文件供给，明文不落盘。HOME 里以前留下的令牌文件和 MCP 配置在启动前删除。令牌路径是 `home/.gemini/antigravity-cli/antigravity-oauth-token`，虚拟凭据文件叠在直通的 HOME 上，需要 agent-layer `158fa65` 及之后的 Layer。已用假令牌和本机 HTTPS Sink 实测：令牌经桥只取件一次；会话目录、审计和策略里都没有明文；agy 带着令牌请求了 `www.googleapis.com/oauth2/v2/userinfo` 和 `daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`。
+- **生命周期**：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/set_config_option` 照转，`session/load` 转成 `session/resume`。会话的 cwd 固定为客体里的 `/workspace/view/tmp`。收尾时先关 agy 的标准输入让它自行退出，5 秒后仍未退出才发 SIGTERM。一收到 Layer 的退出状态，就立即以 -32603 回答所有在途请求：125 为「Layer 会话失败」，75 为「Layer 会话已挂起」；退出码为 0 但仍有请求未应答时为「Antigravity 已退出，没有应答这个请求」；被信号结束或 agy 自身的退出码另有各自的说明。`data.layer` 带退出码与信号。关闭取件桥和对本次审计运行 `layer verify` 都放在其后的后台收尾，不挡应答，结果只写进插件 stderr 日志。Layer 的诊断末行也只写进出借机的日志，不发给借用方；就绪原因同样不带 Layer 原话。
+- **MCP**：Layer 模式不向客体注入任何 MCP，`initialize` 里点名的 `friendMcpNames` 不再发现，开会话的应答里 `friendMcpNames` 为空，`CODA_ISOLATED_MCP` 暂不使用。MCP 注入代码仍保留给旧路径，等文件和命令中介接上后再删。
+- **过渡期限制**：文件和命令还没有回项目机执行。agy 的原生工具只能看到空视图，命令因拒绝 fork 而失败，读未声明路径会让 Layer 以 125 结束会话。HVF 的 `calls`（≤5,000,000）、`eventWork`（≤1,048,576，一次 initialize、新建和一轮约用 10–16 万）和 `-timeout`（24h）都按单个 Layer 进程计，长会话可能用尽而以 125 结束。
+
 更多见[好友插件](../friends/README.md#把-agent-借给好友)。
 
 ## 已知限制
