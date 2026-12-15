@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
+import { agyDigest, gateVerified, GUEST_CWD, launchCleanroom, stopCleanroom, UNVERIFIED } from './agent/cleanroom.mjs';
+import { endedError } from './agent/exit.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
-import { cleanFiles, eagerTools, killSealed, launchSealed, prepare, readLogin as readCredential, retryBudget, rpc,
+import { cleanFiles, eagerTools, killSealed, launchSealed, listedWhole, prepare, readLogin as readCredential, required, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
@@ -79,15 +81,23 @@ export async function activate(coda, { launch = start, readyMs, recheckLogin = r
     await rm(join(root, 'friend-sessions', grant), { recursive: true, force: true });
     return {};
   });
+  // With the clean room experiment on, what the readiness says of an agy the release gate did not verify (cleanroom.mjs).
+  const unverified = async signal => {
+    if ((await coda.settings.get())['antigravity.cleanroom'] !== true) return null;
+    const binary = await executable(signal);
+    const agy = binary && await realpath(binary);
+    return agy && !await gateVerified(agy, await agyDigest(agy, join(root, 'cleanroom-agy-sha256.json'))) ? UNVERIFIED : null;
+  };
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
     async discoverCatalog(signal, previous) {
       // Once ACP supplied a catalog, recheck login without opening another agy session.
-      if (previous) {
-        const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
-        return { ...previous, credentials };
-      }
-      return discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+      const result = previous
+        ? { ...previous, credentials: await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error') }
+        : await discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+      // What cannot be told (agy not to be read) is logged and says nothing in the readiness; the launch fails on it itself.
+      const notice = await unverified(signal).catch(error => { console.warn(`净室实验：无法判断 agy 是否经门禁验证：${error.message}`); return null; });
+      return { ...result, notice };
     },
   });
   dispose = () => {
@@ -109,9 +119,10 @@ export function deactivate() {
 // `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with, as an internal error (-32603):
 // a service not available is no invalid parameter.
 // Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
-export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
+// With `cleanroom` (cleanroom.mjs, the Core entry's experiment) agy is started by the clean room entry and nothing else.
+export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, cleanroom = null, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
-  const run = { core, catalog, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
+  const run = { core, catalog, cleanroom, forward, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), inflight: new Map(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
   run.turns = turnState(run);
@@ -121,13 +132,15 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   const release = () => {
     run.router?.close();
     run.started.reject(live.reason);
-    killSealed(run);
+    // The clean room entry is asked to end, so that it winds its session up (HOME, audit) itself.
+    if (run.cleanroom) void stopCleanroom(run);
+    else killSealed(run);
   };
   live.addEventListener('abort', release, { once: true });
   try {
     run.router = await loopback(run, forward);
     // A source once offered is looked for again after a passing failure: a session never goes on without it.
-    run.discover = name => discoverTools(name, forward, live, true);
+    run.discover = (name, session) => discoverTools(name, forward, live, true, session);
     run.fail = fail;
     live.throwIfAborted();
     run.launch = () => run.launching ??= (async () => {
@@ -154,6 +167,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
         await run.launching?.catch(() => {});
         await run.closed;
         await cleanFiles(run);
+        await run.dispose?.();
         if (run.probe && run.scratch) await rm(run.directory, { recursive: true, force: true });
       } finally {
         forget();
@@ -169,6 +183,17 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           if (Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
             delete run.initializeId;
             sealedCapabilities(value.result);
+            // A clean room session's HOME is a new one each time, gone with it: none can be resumed or loaded, in camel case or in
+            // the snake case agy declares each capability in again.
+            if (run.cleanroom) {
+              const capabilities = value.result.agentCapabilities;
+              capabilities.loadSession = false;
+              if ('load_session' in capabilities) capabilities.load_session = false;
+              for (const key of ['sessionCapabilities', 'session_capabilities']) {
+                delete capabilities[key]?.resume;
+                delete capabilities[key]?.load;
+              }
+            }
           }
           // An opening that failed for its tools was answered by that failure: whatever agy says of it is not passed on.
           if (!value.method && run.abandoned.has(value.id)) continue;
@@ -180,8 +205,15 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
               run.go.delete(nativeId);
               opening.refused.resolve(true);
             } else {
-              // The answer waits for the tools of every service to be listed to agy; if they are not, `input` fails the opening instead.
-              if (opening.listed && !await opening.listed) { run.go.delete(nativeId); continue; }
+              // The answer waits for the tools of every service to be listed to agy; if they are not, `input` fails the opening instead,
+              // unless the clean room entry ended, even once they were: the opening is then answered with why, below.
+              const listed = !opening.listed || await opening.listed;
+              if (run.failure) continue;
+              if (!listed) {
+                run.go.delete(nativeId);
+                run.inflight.delete(nativeId);
+                continue;
+              }
               run.selected = opening.sessionId ?? value.result?.sessionId;
               run.go.delete(nativeId);
               value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
@@ -189,7 +221,20 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           }
           const options = value.result?.configOptions ?? value.params?.update?.configOptions;
           if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
+          if (!value.method) run.inflight.delete(nativeId);
           yield value;
+        }
+        // The clean room entry ended by itself, whatever its exit code: what agy was asked and did not answer is answered once with
+        // why, a prompt as its session ended (as the local entry does), anything else as an unavailability. With nothing asked a
+        // failed run fails.
+        if (run.cleanroom && !live.aborted && await run.closed) {
+          const failure = run.failure ?? '净室会话失败：退出码 0';
+          const unavailable = { code: -32603, message: failure, data: { code: 'service_unavailable', effects: 'none' } };
+          const answers = [...[...run.inflight.values()].map(id => [id, unavailable]), ...run.unanswered.map(id => [id, endedError(failure)])];
+          for (const opening of run.go.values()) opening.refused.resolve(true);
+          run.go.clear();
+          if (!answers.length && run.failure) throw new Error(failure);
+          for (const [id, error] of answers) yield { ...rpc, id, error };
         }
       } finally { if (!core) { stop.abort(); await cleanup; } }
     }
@@ -206,6 +251,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
     try {
       await run.closed;
       await cleanFiles(run);
+      await run.dispose?.();
     } finally {
       forget();
       run.done.resolve();
@@ -269,9 +315,10 @@ export async function start(run, { executable, login = readCredential, spawnAgen
   if (!binary) throw new Error('出借机没有可用的 Antigravity CLI');
   const agy = await realpath(binary).catch(() => { throw new Error('出借机没有可用的 Antigravity CLI'); });
   run.probeStatus.installed = true;
-  const token = await login(run.signal);
+  // The clean room has no login: its model relay answers for it.
+  const token = run.cleanroom ? null : await login(run.signal);
   run.probeStatus.credentials = token ? 'ready' : 'missing';
-  if (!token) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
+  if (!token && !run.cleanroom) throw Object.assign(new Error('出借机的 Antigravity 登录不可用，请在出借机检查登录'), { rpcCode: -32000 });
   run.signal.throwIfAborted();
   if (!run.catalog && run.workspaceMode !== 'off') {
     try {
@@ -283,6 +330,7 @@ export async function start(run, { executable, login = readCredential, spawnAgen
       throw new Error('主控未提供会话所需的 workspace 工具');
   }
   run.signal.throwIfAborted();
+  if (run.cleanroom) return launchCleanroom(run, agy);
   const node = await realpath(process.execPath);
   const shim = await realpath(MCP);
   // The shims try the controller again within the budget set here, if one is.
@@ -327,26 +375,31 @@ async function input(run, value) {
       }
     }
     await run.launch();
-    return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } });
+    // The clean room entry may refuse once started: its exit answers initialize then (openRun), not this write.
+    return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } }).catch(error => { if (!run.cleanroom) throw error; });
   }
   if (!run.child) return reject('Antigravity 尚未初始化');
   if (method === 'session/new' || method === 'session/resume') {
+    if (run.cleanroom && method === 'session/resume') return reject('净室会话不能恢复');
     const sessionId = method === 'session/resume' ? params.sessionId : undefined;
     if (run.selected || run.go.size || method === 'session/resume' && !UUID.test(sessionId)) return reject('Antigravity 会话不匹配');
-    const config = { cwd: run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
+    const config = { cwd: run.cleanroom ? GUEST_CWD : run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
     translateInstructions(config);
     run.probe = method === 'session/new' && params._meta?.coda?.probe === true;
     // agy is asked under an id of its own: the client may use its id again for another request once an opening has failed.
     const nativeId = randomUUID();
     const opening = { clientId: id, sessionId, listed: run.probe || run.catalog ? null : toolsListed(run), refused: Promise.withResolvers() };
     run.go.set(nativeId, opening);
-    await send(run, { ...rpc, id: nativeId, method, params: config });
+    await send(run, { ...rpc, id: nativeId, method, params: config }, id);
     // agy starts and lists every configured service as it opens the session, with no prompt: the opening is answered only when it has.
     if (opening.listed && !await Promise.race([opening.listed, opening.refused.promise])) {
       run.signal.throwIfAborted();
+      if (run.failure) return; // answered as the clean room entry ended (openRun)
       run.go.delete(nativeId);
+      run.inflight.delete(nativeId);
       run.abandoned.add(nativeId);
-      throw run.fail('service_unavailable', UNREADY);
+      // The clean room's tools refused: none will be listed in this run, so the entry ends once this is answered (isolated-entry.mjs).
+      throw Object.assign(run.fail('service_unavailable', UNREADY), run.toolsFailed ? { fatal: true } : {});
     }
     return;
   }
@@ -372,13 +425,12 @@ async function input(run, value) {
   return send(run, { ...rpc, method, params: { sessionId: run.selected } });
 }
 
-async function send(run, message) {
+// A request agy is sent is in flight (`run.inflight`, by its ID to agy, to the ID it is answered to with) until agy first answers it.
+async function send(run, message, answerTo = message.id) {
   run.signal.throwIfAborted();
+  if (Object.hasOwn(message, 'id')) run.inflight.set(message.id, answerTo);
   return sendFrame(run.child.stdin, message);
 }
-
-// The services of agy's configuration that have tools to list: the ones a session is not ready without.
-const required = run => [['workspace', run.workspaceTools], ...run.mcpTools].filter(([, tools]) => tools.length);
 
 // Whether the tools of every service in agy's configuration have been listed to it, within `run.readyMs` (false: not in time).
 async function toolsListed(run) {
@@ -403,11 +455,11 @@ async function toolsListed(run) {
 
 // A named source's tools as the project machine lists them (none given: the workspace's), within one budget (retryBudget). A
 // failure is logged with its stage and kind; with `again`, one that may pass (not a refusal of the source) is tried again
-// within the budget, waiting longer each time.
-async function discoverTools(server, forward, deadline, again = false) {
+// within the budget, waiting longer each time. `session` is given the tools listed and the headers of the session they were in.
+async function discoverTools(server, forward, deadline, again = false, session = {}) {
   const signal = AbortSignal.any([deadline, AbortSignal.timeout(retryBudget(10_000))]), began = Date.now();
   for (let tries = 0; ; tries++) {
-    try { return await listTools(server, forward, signal); } catch (error) {
+    try { return await listTools(server, forward, signal, session); } catch (error) {
       deadline.throwIfAborted();
       const kind = signal.aborted ? '超时' : error.kind ?? '传输失败';
       console.warn(`好友会话 MCP 未能在出借端发现工具：${server ?? 'workspace'}（${error.stage ?? '握手'}，${Date.now() - began} ms，${kind}）`);
@@ -421,8 +473,8 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { kind, ...extra });
 
 // The source's whole list or a failure: one that is not an answer, or that goes on past 8 pages or 512 tools, lists nothing.
-async function listTools(server, forward, signal) {
-  const headers = {};
+async function listTools(server, forward, signal, session) {
+  const headers = session.headers = {};
   const send = async (method, params, id) => {
     const stage = method === 'tools/list' ? '列表' : '握手';
     const body = JSON.stringify({ ...rpc, method, params, id });
@@ -454,6 +506,7 @@ async function listTools(server, forward, signal) {
   headers['mcp-protocol-version'] = initialized.protocolVersion;
   await send('notifications/initialized', {});
   const names = new Set();
+  session.tools = [];
   let cursor;
   for (let page = 0; ; page++) {
     const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
@@ -465,6 +518,7 @@ async function listTools(server, forward, signal) {
       if (names.has(name)) continue;
       if (names.size === 512) throw failed('列表超出上限', { stage: '列表' });
       names.add(name);
+      session.tools.push(tool);
     }
     cursor = list.nextCursor;
     if (cursor === undefined || cursor === null || cursor === '') return [...names];
@@ -502,8 +556,7 @@ async function loopback(run, forward) {
         for (const tool of told.delivered) seen.add(tool);
         if (told.done === true) finished.add(service);
         else if (told.done === false) finished.delete(service);
-        if (required(run).every(([service, tools]) => finished.has(service) && tools.every(tool => delivered.get(service)?.has(tool))))
-          run.toolListSent.resolve();
+        if (listedWhole(run, delivered, finished)) run.toolListSent.resolve();
         return response.writeHead(204).end();
       }
       const command = JSON.parse(body);

@@ -505,6 +505,8 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
 查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
 
+Antigravity 的净室实验另有一道本机发布门禁，需要 HVF，CI 不跑。发布带净室改动的 `@coda-console/antigravity` 之前，先在 Apple Silicon Mac 上运行 `node scripts/antigravity-cleanroom-gate.mjs --layer <layer>`（`<layer>` 是本机自用的 layer），并提交它更新的 `plugins/antigravity/cleanroom-verified.json`，见[插件说明](plugins/antigravity/README.md#发布门禁)。
+
 首次接入（或新增包）由组织维护者执行，要求 npm 11.15.0 以上、账号已启用 2FA，并有对应包的写权限：
 
 ```sh
