@@ -77,6 +77,7 @@ function initialize(db, served, quota) {
       throw e;
     }
   };
+  const pending = () => JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'pending'").get()?.value ?? 'null');
   const epoch = tx(() => {
     const version = Number(db.prepare('PRAGMA user_version').get().user_version);
     if (version > MIGRATIONS.length) throw refuse('corrupt', `好友事实库的版本 ${version} 比本插件新，停止使用`);
@@ -86,6 +87,14 @@ function initialize(db, served, quota) {
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0')");
     // v1 的 meta 可直接扩展，旧库保留 epoch、rev 和全部 Head。
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')");
+    // 旧 begin 的内容变更时，须在重放前连同新幂等键一起落盘。
+    const input = pending();
+    if (input?.phase === 'begin') {
+      const peerKeys = [...new Set(input.peerKeys)].sort();
+      if (input.peerKeys.some((key, i) => key !== peerKeys[i])) {
+        db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...input, tx: randomUUID(), peerKeys }));
+      }
+    }
     return db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get().value;
   });
 
@@ -176,7 +185,6 @@ function initialize(db, served, quota) {
   }
 
   const seq = () => Number(db.prepare("SELECT value FROM meta WHERE key = 'seq'").get().value);
-  const pending = () => JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'pending'").get()?.value ?? 'null');
   function clearPending(input) {
     const deleted = db.prepare("DELETE FROM meta WHERE key = 'pending' AND value = ?").run(JSON.stringify(input));
     if (!deleted.changes) throw refuse('conflict', '好友事实交接已失效');
@@ -276,7 +284,7 @@ function initialize(db, served, quota) {
           peers.add(record.author === ownerRoot ? factOf(record).peer : record.author);
         }
         if (!peers.size) return { result };
-        const begin = { v: 1, ownerRoot, epoch, seq: seq() + 1, tx: randomUUID(), phase: 'begin', peerKeys: [...peers] };
+        const begin = { v: 1, ownerRoot, epoch, seq: seq() + 1, tx: randomUUID(), phase: 'begin', peerKeys: [...peers].sort() };
         db.prepare("INSERT INTO meta VALUES ('pending', ?)").run(JSON.stringify(begin));
         return { begin };
       });

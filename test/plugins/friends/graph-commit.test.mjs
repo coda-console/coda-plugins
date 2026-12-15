@@ -150,6 +150,54 @@ test('同批跳轮再转回永久撤权，等待 apply 才回本人，副本写�
   assert.deepEqual(core.calls.map(p => p.phase), ['recover', 'begin', 'apply', 'begin', 'apply', 'begin', 'apply']);
 });
 
+test('begin 的 peerKeys 按 ASCII 去重升序，apply 保留事实顺序', async t => {
+  const { core, start } = setup(t);
+  const { replica } = await start();
+  const items = [fact(1, x, C), fact(1, x, B), fact(2, y, C)];
+  await replica(items);
+  assert.deepEqual(core.calls[1].peerKeys, [B, C]);
+  assert.deepEqual(core.calls[2].items, items);
+});
+
+test('存量非规范 pending begin 换 tx 后交空批再全扫', async t => {
+  const { core, start, path } = setup(t);
+  (await start()).sync.stop();
+  const store = openFriendFactsStore(path, { servedRoots: [A] });
+  const { begin } = store.prepare({ servedRoot: A, items: [fact(1, x, C), fact(1, x, B)], source: 'replica' });
+  store.close();
+  const db = new DatabaseSync(path);
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...begin, peerKeys: [C, B, C] }));
+  db.close();
+  const { sync } = await start();
+  assert.equal(sync.graphReady(), true);
+  const [, replay, apply, recover] = core.calls;
+  assert.notEqual(replay.tx, begin.tx);
+  assert.deepEqual(replay, { ...begin, tx: replay.tx, peerKeys: [B, C] });
+  assert.equal(apply.tx, replay.tx);
+  assert.deepEqual(apply.items, []);
+  assert.equal(recover.phase, 'recover');
+  assert.equal(recover.seq, 1);
+});
+
+for (const code of ['invalid_input', 'idempotency_conflict']) test('begin 被永久拒绝后全扫再开新批，不消耗序号 / ' + code, async t => {
+  const { core, start } = setup(t);
+  let rejected;
+  const { replica, sync } = await start(async (...args) => {
+    const input = args[2];
+    if (input.phase === 'begin') {
+      rejected ??= input.tx;
+      if (input.tx === rejected) throw error(code, '拒绝本批', { effects: 'none' });
+    }
+    return core.call(...args);
+  });
+  await assert.rejects(replica([fact(1)]), { code, effects: 'none' });
+  assert.equal(sync.graphReady(), false);
+  assert.deepEqual((await replica([fact(2)])).results, ['stored']);
+  assert.deepEqual(core.calls.map(p => [p.phase, p.seq]), [['recover', 0], ['recover', 0], ['begin', 1], ['apply', 1]]);
+  assert.deepEqual(core.records, [fact(2).record]);
+  assert.equal(sync.graphReady(), true);
+});
+
 for (const point of ['begin', 'SQLite', 'ACK']) test('退出后重开原库，原 tx 恢复一次再全扫 / ' + point, async t => {
   const { core, start } = setup(t);
   const barrier = Promise.withResolvers(), release = Promise.withResolvers();

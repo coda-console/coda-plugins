@@ -22,7 +22,11 @@ export function createGraphCommit(coda, store) {
   async function finish(current, pending, batch, live) {
     let result;
     if (pending.phase === 'begin') {
-      await send(current, pending, 'blocked');
+      try { await send(current, pending, 'blocked'); } catch (e) {
+        current.signal.throwIfAborted();
+        if (e?.effects === 'none' && ['invalid_input', 'idempotency_conflict'].includes(e.code)) store.clearPending(pending);
+        throw e;
+      }
       current.signal.throwIfAborted();
       live?.();
       ({ apply: pending, result } = store.commit(pending, batch));
