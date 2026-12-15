@@ -12,7 +12,6 @@ const MAX_BYTES = 1024 * 1024;
 const proxy = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
 const network = [...proxy, ...proxy.map(key => key.toLowerCase()), 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'];
 const presets = {
-  friend: ['Coda friend agent', 'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.'],
   packaged: ['Coda packaged agent', 'Use only the MCP tools granted by Coda. The local workspace is private and empty.'],
 };
 export const rpc = { jsonrpc: '2.0' };
@@ -93,8 +92,7 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
   await privateDirectory(cwd);
   const scratch = run.scratch = await mkdtemp(join(directory, 'process-'));
   const preset = run.preset = 'coda-' + kind;
-  const [description, instructions] = presets[kind];
-  const prompt = kind === 'friend' && !mcpServers.workspace ? 'Use only the MCP tools granted by Coda.' : instructions;
+  const [description, prompt] = presets[kind];
   const agents = await privateDirectory(join(config, 'agents'));
   const agent = await privateDirectory(join(agents, preset));
   // Use rename so existing file permissions and links cannot affect these writes.

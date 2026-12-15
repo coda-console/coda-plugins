@@ -33,9 +33,10 @@ export const edit = (path, target, replacement, at = `${WS}/`) => ({ name: 'edit
 export const command = (line, wait = 5000) => ({ name: 'run_command', args: { CommandLine: line, toolSummary: 'Test command', WaitMsBeforeAsync: wait } });
 
 // Gemini API key mode answered here: a prompt `coda-step:<name>` of one of `scripts` gets its calls of agy's own tools, one per
-// answer, then DONE; each tool result is kept under that name.
+// answer, then DONE; each tool result is kept under that name. `heard`: each text agy tells the model, in order (its prompts and
+// its own notices, as of a background command's end).
 export async function scriptedGemini(t, scripts) {
-  const results = Object.fromEntries(Object.keys(scripts).map(name => [name, []]));
+  const results = Object.fromEntries(Object.keys(scripts).map(name => [name, []])), heard = [];
   let current, step = 0;
   const server = createServer(async (request, response) => {
     const body = JSON.parse(await text(request));
@@ -43,6 +44,7 @@ export async function scriptedGemini(t, scripts) {
     const tools = (body.tools ?? []).some(tool => tool.functionDeclarations?.length);
     const answered = parts.filter(part => part.functionResponse).map(part => part.functionResponse);
     const said = parts.map(part => part.text ?? '').join('\n');
+    if (said) heard.push(said);
     let reply = [{ text: 'OK' }];
     const named = said.match(/coda-step:(\w+)/)?.[1];
     if (tools && !answered.length && Object.hasOwn(scripts, named)) [current, step] = [named, 0];
@@ -59,7 +61,7 @@ export async function scriptedGemini(t, scripts) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { port: server.address().port, results };
+  return { port: server.address().port, results, heard };
 }
 
 // One lent session over openRun as the Core entry drives it, its callbacks to `callback`; `turn(on)` tells the project
@@ -67,7 +69,6 @@ export async function scriptedGemini(t, scripts) {
 // ends the processes the turn started).
 export async function lend(t, { callback, scripts, turn = () => {}, cancelled = () => {} }) {
   const directory = await mkdtemp(join(tmpdir(), 'agy-layer-lend-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
   const fake = await scriptedGemini(t, scripts);
   const roots = join(directory, 'roots.pem');
   await writeFile(roots, '');
@@ -75,7 +76,7 @@ export async function lend(t, { callback, scripts, turn = () => {}, cancelled = 
     env: [`GEMINI_API_KEY=fake-${randomBytes(8).toString('hex')}`, `GOOGLE_GEMINI_BASE_URL=http://${MODEL}/gemini`],
     tcp: { [MODEL]: `127.0.0.1:${fake.port}` } };
   const stop = new AbortController(), layer = { path: LAYER, sha256: await fileDigest(LAYER) };
-  const native = await openRun({ directory: join(directory, 'run'), stop, signal: stop.signal, core: true, layer: true, forward: forwardTo(callback),
+  const native = await openRun({ directory: join(directory, 'run'), stop, signal: stop.signal, forward: forwardTo(callback),
     executable: async () => AGY, launch: (run, options) => startLayer(run, { ...options, layer, login: async () => '{}', profile }) });
   const asked = new Map();
   const pump = (async () => {
@@ -89,14 +90,16 @@ export async function lend(t, { callback, scripts, turn = () => {}, cancelled = 
     return waiting.promise;
   };
   const close = async () => { stop.abort(); await native.done; await pump.catch(() => {}); };
+  // The session goes before its directory: one still running (a test that failed) is not left writing into it as it goes.
   t.after(close);
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const result = message => { assert.ok(message.result, JSON.stringify(message.error)); return message.result; };
   result(await ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: { friendMcpNames: [], providerMcpNames: [FILES_SERVER] } } }));
   const opened = result(await ask('session/new', { cwd: '/project', mcpServers: [] }));
   // No MCP for agy in the Layer.
   assert.deepEqual(opened._meta.coda.friendMcpNames, []);
   return {
-    results: fake.results, close,
+    results: fake.results, heard: fake.heard, close,
     // A turn of `name`'s script, ending as `stopReason`: its tool results.
     async prompt(name, stopReason = 'end_turn') {
       turn(true);

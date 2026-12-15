@@ -141,6 +141,9 @@ test('a conflict, the safe mode and a revocation come back as the project machin
   project.revoke();
   assert.deepEqual((await ask({ op: 'read', path: 'notes.txt', version: safe.attr.version, offset: 0, length: 10 })).header,
     { id: 5, error: 'ESTALE', generation: 3, message: '连接或授权已失效' });
+  assert.deepEqual((await ask({ op: 'spawn', path: '/bin/echo', argv: ['echo'], cwd: '', env: {} })).header,
+    { id: 6, error: 'ESTALE', generation: 3, message: '连接或授权已失效' });
+  assert.deepEqual(project.spawned, []);
   // What the provider answers itself is of the latest generation it has seen.
   assert.equal((await ask({ op: 'chmod', path: 'notes.txt' })).header.generation, 3);
   assert.equal(project.content('notes.txt'), 'changed by another');
@@ -230,7 +233,7 @@ test('a session/cancel ends the turn\'s file operations before it is passed to a
     if (message.method === 'session/prompt') turn = busyTurn(t, side, project);
     done();
   } });
-  const native = await openRun({ directory: await mkdtemp('/tmp/agy-fp-run-'), stop, signal: stop.signal, core: true, layer: true,
+  const native = await openRun({ directory: await mkdtemp('/tmp/agy-fp-run-'), stop, signal: stop.signal,
     forward: forwardTo(project.url), executable: async () => process.execPath,
     launch: async run => {
       side = await layerSide(t, project, run.forward);

@@ -15,7 +15,7 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => sto
 // What its own stop (a signal it was sent) cuts short, as it starts or later, ends it as asked; anything else is reported.
 const stopped = error => { if (!signal.aborted || error?.name !== 'AbortError') throw error; };
 const native = await openRun({
-  directory, stop, signal, core: true, layer: true, executable: () => agyTool(), launch: startLayer, forward: callbackForward(callback, signal),
+  directory, stop, signal, executable: () => agyTool(), launch: startLayer, forward: callbackForward(callback, signal),
 }).catch(stopped);
 async function emit(message) {
   if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });

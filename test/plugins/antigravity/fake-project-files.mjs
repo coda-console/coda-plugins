@@ -9,8 +9,10 @@
 // program's path either absolute or, as `cwd`, from the checkout's root (the shape the backend takes up after 4fbd277), a write of
 // at most 512 KiB, at most 8
 // waiting on an output or an end (more: EAGAIN), their stderr into stdout by a shell. What follows one is answered whatever the
-// mode, turn or authorization; a new generation kills those of the one before, and `endTurn()` those started (as the backend does
-// when a turn is cancelled). A wait with `timeout` (ms; the shape agreed with the backend after 0b87863) answers EAGAIN once that
+// mode, turn or authorization, whichever generation it is now; a new generation ends those of the one before as the backend's
+// `expire` does (backend 972f0b1 remote-mcp-files.mjs): their input and output shut at once, what they held let go, an output read
+// of one answered EOF, its end told as it was and then, once told with each stream's, the process forgotten (ESRCH); `endTurn()`
+// kills those started (as the backend does when a turn is cancelled). `told[id]`: what each process's output gave, as answered. A wait with `timeout` (ms; the shape agreed with the backend after 0b87863) answers EAGAIN once that
 // passes with the process still running, its end left to be told. `busy(op)` true answers a call EAGAIN, `full(op)` true answers it HTTP 503 (the lender's entrance),
 // neither running it. Its MCP handshake and `tools/list` list `tools`, a tool of each operation, the wait's with its `timeout` (as
 // the backend after 972f0b1); a test may take some away.
@@ -80,17 +82,20 @@ export async function fakeProject(t, files = {}) {
     await mkdir(dirname(join(dir, path)), { recursive: true });
     await writeFile(join(dir, path), content);
   }
-  // A new generation: the processes of those before it are killed, their output let go.
+  // A new generation: the processes of those before it are ended, their input and output shut, what they held let go.
   const renew = () => {
     generation++;
-    for (const proc of running.values()) if (proc.generation !== generation) kill(proc);
+    for (const proc of running.values()) if (proc.generation !== generation) {
+      proc.child.stdin?.destroy();
+      kill(proc);
+    }
   };
   const kill = proc => {
     for (const each of Object.values(proc.output)) each.shut();
     try { process.kill(-proc.child.pid, 'SIGKILL'); } catch {}
   };
   const project = {
-    mode: 'full', turn: true, revoked: false, calls: [], cancelled: [], largest: 0, dir, spawned: [], writes: [], killed: [],
+    mode: 'full', turn: true, revoked: false, calls: [], cancelled: [], largest: 0, dir, spawned: [], writes: [], killed: [], told: {},
     // Called with each tool call before it is answered: what it returns is awaited (an approval held), a change made.
     hold: async () => {},
     busy: () => false, full: () => false,
@@ -100,6 +105,8 @@ export async function fakeProject(t, files = {}) {
     // The turn cancelled: what it started is killed.
     endTurn() { for (const proc of running.values()) kill(proc); },
     running: () => [...running.values()].filter(proc => proc.exit === undefined).map(proc => proc.id),
+    // Whether a process is still known (not yet forgotten once its end and each stream's were told).
+    known: id => running.has(id),
     change(path, content) { Object.assign(nodes.get(path), { data: Buffer.from(content), revision: revision() }); },
     bytes: path => nodes.get(path)?.data,
     content: path => nodes.get(path)?.data?.toString(),
@@ -252,7 +259,9 @@ export async function fakeProject(t, files = {}) {
   ops.output = async ({ process: id, stream, length }, signal) => {
     const proc = known(id);
     const data = await proc.output[stream].take(length, signal);
-    if (!data) { forget(proc); return { eof: true }; }
+    // Of a generation gone: what it held is told under none after it.
+    if (!data || proc.generation !== generation) { proc.output[stream].done = true; forget(proc); return { eof: true }; }
+    project.told[id] = (project.told[id] ?? '') + data;
     return { data: data.toString('base64') };
   };
   ops.close = ({ process: id, stream }) => {

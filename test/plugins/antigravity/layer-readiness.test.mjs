@@ -83,7 +83,7 @@ async function published(t, settings) {
     if (ref.kind === KIND && body.spec.readiness?.catalog.state === 'error') readiness.resolve(body.spec.readiness);
     return host.coda.put(ref, body);
   } };
-  await activate(coda, { launch: () => assert.fail('agy is not probed without a ready Layer') });
+  await activate(coda, { probeLaunch: () => assert.fail('agy is not probed without a ready Layer') });
   return readiness.promise;
 }
 
@@ -119,7 +119,7 @@ for (const [name, change, missing, commands] of [
     t.after(() => rm(directory, { recursive: true, force: true }));
     const stop = new AbortController();
     let launched;
-    const native = await openRun({ directory, stop, signal: stop.signal, core: true, layer: true, forward: forwardTo(project.url),
+    const native = await openRun({ directory, stop, signal: stop.signal, forward: forwardTo(project.url),
       executable: async () => process.execPath, launch: async run => { launched = run; throw new Error('no Layer here'); } });
     t.after(async () => { stop.abort(); await native.done; });
     const initialized = native.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda } } });

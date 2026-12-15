@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
 import { filesProvider } from '../../../plugins/antigravity/agent/files-provider.mjs';
 import { fileDigest } from '../../../plugins/antigravity/agent/layer.mjs';
 import { FILES_SERVER, fakeProject, forwardTo, refusal } from './fake-project-files.mjs';
-import { BACKEND, LAYER, WS, command, exec, lend, read, skip } from './layer-fixture.mjs';
+import { BACKEND, LAYER, WS, command, edit, exec, lend, read, skip } from './layer-fixture.mjs';
 
 const KiB = 1024, MiB = 1024 * KiB;
 const until = async (check, ms = 60_000) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await delay(20); };
@@ -27,6 +27,18 @@ function ran(result) {
   return { output: result.output.split('Command output:\n')[1] ?? '', code: Number(result.output.match(/exited with code (\d+)/)?.[1] ?? 0) };
 }
 const failedToRun = result => /Command failed to run: fork\/exec \/bin\/zsh: (.*)\./.exec(result.output)?.[1];
+// The first command the project machine ran, once what it wrote first (`marker`) has gone back through the callback: its id and pid.
+async function started(project, marker = 'started') {
+  await until(() => project.told[project.spawned[0]?.id]?.includes(marker), 30_000);
+  assert.ok(project.told[project.spawned[0]?.id]?.includes(marker), `${marker} 没有经回调交出`);
+  return project.spawned[0];
+}
+// One call of the project machine's file tools, made as the adapter makes it but by the test: its result.
+const direct = async (project, op, args) => {
+  const answer = await forwardTo(project.url)(JSON.stringify({ server: FILES_SERVER, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'files__' + op, arguments: args } }) }), AbortSignal.timeout(10_000));
+  return JSON.parse(JSON.parse(answer.body).result.content[0].text);
+};
 
 test('agy runs its commands at the project machine: output and exit codes back, approvals, the safe mode, a cancel, retries, no keychain', { skip, timeout: 600_000 }, async t => {
   const project = await fakeProject(t, { 'notes.txt': 'hello\n', 'src/a.js': 'a\n' });
@@ -137,6 +149,112 @@ test('a turn cancelled as its command runs is cancelled, the project machine\'s 
   assert.deepEqual(project.running(), []);
   const { report } = await session.audit();
   assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+});
+
+// Manual: the project machine holds a start for its approval past the 10 s the friend stream's MCP callbacks once had at most;
+// approved after 12 s, the command runs and its output and exit code come back to agy, nothing given up on the way.
+test('a start approved after 12 s runs, its output and exit code back to agy', { skip, timeout: 120_000 }, async t => {
+  const project = await fakeProject(t);
+  const session = await lend(t, { callback: project.url, scripts: { APPROVED: [command('echo approved-late; exit 3', 60_000)] } });
+  let approval;
+  project.hold = op => op === 'spawn' ? (approval = Promise.withResolvers()).promise : undefined;
+  const approved = session.prompt('APPROVED');
+  await until(() => approval);
+  const asked = Date.now();
+  await delay(12_000);
+  assert.deepEqual(project.spawned, []);
+  approval.resolve();
+  assert.deepEqual(ran((await approved)[0]), { output: 'approved-late\n', code: 3 });
+  assert.ok(Date.now() - asked >= 12_000);
+  assert.deepEqual(project.cancelled, []);
+  const { report } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+});
+
+// A command that writes nothing for 15 s, then writes and exits: its output read as it comes, its end asked for in bounded waits
+// (each answered EAGAIN at its timeout while it runs). agy waits for it at most 10 s (WaitMsBeforeAsync) before it goes on in the
+// background; as it ends, agy tells the model its output and exit code.
+test('a command silent for 15 s, then writing and exiting: agy gets its output and exit code', { skip, timeout: 120_000 }, async t => {
+  const project = await fakeProject(t);
+  const session = await lend(t, { callback: project.url, scripts: { SILENT: [command('sleep 15; echo after-silence; exit 4', 10_000)] } });
+  const began = Date.now();
+  assert.match((await session.prompt('SILENT'))[0].output, /running as a background task/);
+  assert.ok(Date.now() - began >= 15_000);
+  const ended = session.heard.find(said => said.includes('finished with result'));
+  assert.match(ended, /Command exited with code 4\.\n\nCommand output:\nafter-silence\n/);
+  // Its end asked for again as each wait timed out.
+  const waits = project.calls.filter(call => call.op === 'wait').length;
+  assert.ok(waits > 1, `${waits} 次 wait`);
+  assert.deepEqual(project.cancelled, []);
+  const { report } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+});
+
+// A revocation as a command runs: the project machine ends the processes of the authorization gone (as the backend does) and
+// answers every file operation and start after it ESTALE (reads and writes through agy: layer-files.test.mjs; a start asked of it:
+// files-provider.test.mjs). agy is told its command ended; its next start is refused, the Layer finding the workspace, its working
+// directory, stale before any start is asked; the session ends as agy does, not failed (Layer 125).
+test('a revocation ends the running command and refuses the next start; the session does not fail', { skip, timeout: 120_000 }, async t => {
+  const project = await fakeProject(t);
+  const session = await lend(t, { callback: project.url, scripts: {
+    RUNNING: [command('echo started; sleep 30; echo late', 20_000)], REVOKED: [command('echo after')],
+  } });
+  const running = session.prompt('RUNNING');
+  const { pid } = await started(project);
+  project.revoke();
+  await until(() => !alive(pid), 10_000);
+  assert.ok(!alive(pid), 'the revoked command is ended');
+  const { output } = ran((await running)[0]);
+  assert.match(output, /^started\n/);
+  assert.doesNotMatch(output, /late/);
+  assert.match((await session.prompt('REVOKED'))[0].output, new RegExp(`Command failed to run: ${WS}: no such directory`));
+  assert.equal(project.spawned.length, 1);
+  const { report, mount } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+  assert.ok(mount.some(event => event.result === 'e70'), JSON.stringify(mount));
+});
+
+// A new generation (the mode or policy changed at the project machine; `setMode` to the same mode moves it on alone): the file
+// versions and the processes of the one before are let go there, as the backend lets them go. agy's edit, made on a version of
+// the old one, fails; its command of the old one ends, and that process and the version agy read, asked again once all of it
+// settled, are gone; what agy does next, under the new one, goes through.
+test('a new generation lets the old file versions and processes go; what follows under the new one goes through', { skip, timeout: 180_000 }, async t => {
+  const NOTES = 'line one\nthe word BEFORE stays here\n';
+  const project = await fakeProject(t, { 'notes.txt': NOTES });
+  const session = await lend(t, { callback: project.url, scripts: {
+    STALE: [edit('notes.txt', 'BEFORE', 'STALE')],
+    RUNNING: [read('notes.txt'), command('echo started; sleep 300; echo late', 10_000)],
+    AFTER: [edit('notes.txt', 'BEFORE', 'AFTER'), command('echo after-$((6*7))')],
+  } });
+  const generation = project.generation;
+  // The generation moves on as agy's commit, made on the version it read, is on its way.
+  project.hold = op => { if (op === 'commit') { project.hold = async () => {}; project.setMode('full'); } };
+  const [stale] = await session.prompt('STALE');
+  assert.ok(typeof stale.error === 'string' && stale.error.length > 0, JSON.stringify(stale));
+  assert.equal(project.generation, generation + 1);
+  assert.equal(project.content('notes.txt'), NOTES);
+  const running = session.prompt('RUNNING');
+  const { id, pid } = await started(project);
+  const { version } = project.calls.findLast(call => call.op === 'read' && call.path === 'notes.txt');
+  project.setMode('full');
+  // What was in flight on the old process settles (its output's end and its own told to the Layer, the process then forgotten),
+  // and the old generation's process handle and file version, asked anew under the new one, are no more.
+  await until(() => !project.known(id), 10_000);
+  assert.deepEqual(await direct(project, 'wait', { process: id, timeout: 100 }), { error: 'ESRCH', generation: generation + 2 });
+  assert.deepEqual(await direct(project, 'read', { path: 'notes.txt', version, offset: 0, length: 10 }), { error: 'ESTALE', generation: generation + 2 });
+  assert.ok(!alive(pid), 'the command of the old generation is ended');
+  const [notes, ended] = await running;
+  assert.match(notes.output, /the word BEFORE stays here/);
+  assert.doesNotMatch(ran(ended).output, /late/);
+  // New handles, as agy takes them under the new generation, go through.
+  const [edited, after] = await session.prompt('AFTER');
+  assert.match(edited.output, /Made 1 replacement/);
+  assert.equal(project.content('notes.txt'), NOTES.replace('BEFORE', 'AFTER'));
+  assert.deepEqual(ran(after), { output: 'after-42\n', code: 0 });
+  const { report, events } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+  const commits = events.filter(event => event.target === 'notes.txt' && /^mount-(commit|close)$/.test(event.op)).map(event => `${event.op} ${event.result}`);
+  assert.ok(commits.some(line => line.endsWith('e70')) && commits.includes('mount-commit allow'), JSON.stringify(commits));
 });
 
 // A long session: a command writing about 3 MB (seq 1 450000) turn after turn, in one Layer. Each output comes whole and the
@@ -313,7 +431,10 @@ async function backendProject(t, files, mode = 'full') {
     const answer = await isolatedCallback({ method: 'POST', body, server: name }, bridge, stop.signal, () => !!turn, () => {}, () => ({ gen: 1, turn }));
     const { params } = JSON.parse(body);
     if (params?.name) {
-      const call = { name: params.name, error: answer.status === 200 && JSON.parse(JSON.parse(answer.body).result?.content?.[0]?.text ?? '{}').error };
+      const result = answer.status === 200 ? JSON.parse(JSON.parse(answer.body).result?.content?.[0]?.text ?? '{}') : {};
+      // A wait that was told an end: its exit code (or signal) as well.
+      const ended = params.name === 'files__wait' && !result.error ? { exit: result.exit ?? result.signal } : {};
+      const call = { name: params.name, error: answer.status === 200 && result.error, ...ended };
       calls.push(call);
       await onCall(call);
     }
@@ -345,9 +466,9 @@ test('against the backend\'s own callbacks: commands run in a real checkout, exi
   assert.deepEqual(ran((await session.prompt('RUN'))[0]), { output: 'notes.txt\nbackend-42\nmade\n', code: 0 });
   assert.equal(await readFile(join(checkout, 'made.txt'), 'utf8'), 'made\n');
   assert.deepEqual(ran((await session.prompt('FAIL'))[0]), { output: 'failing\n', code: 5 });
-  // A command running past its waits: the backend answers each EAGAIN at its timeout, its end kept. The command is let go only as
-  // the second such answer is sent, so the wait asked after it, and none before, is told its exit. (Not let go in 30 s, the command
-  // ends by itself and says so.)
+  // A command running past its waits: the backend answers each EAGAIN at its timeout (1 s), its end kept. The command is let go
+  // only as the second such answer is sent; it ends within a poll (50 ms) of that, and one of the next 10 waits, those before it
+  // still EAGAIN, is told its exit code. (Not let go in 30 s, the command ends by itself and says so.)
   const before = [], after = [];
   project.watch(async call => {
     if (call.name !== 'files__wait') return;
@@ -357,7 +478,10 @@ test('against the backend\'s own callbacks: commands run in a real checkout, exi
   });
   assert.deepEqual(ran((await session.prompt('SLOW'))[0]), { output: 'released\n', code: 0 });
   const refused = { name: 'files__wait', error: 'EAGAIN' };
-  assert.deepEqual({ before, after }, { before: [refused, refused], after: [{ name: 'files__wait', error: undefined }] });
+  assert.deepEqual(before, [refused, refused]);
+  const told = after.findIndex(call => !call.error);
+  assert.ok(told >= 0 && told < 10, JSON.stringify(after));
+  assert.deepEqual(after.slice(0, told + 1), [...Array(told).fill(refused), { name: 'files__wait', error: undefined, exit: 0 }]);
   project.watch(() => {});
   // 9. agy in the checkout's root: relative paths read and edited by its commands there, the change seen through the mount,
   // committed with git. (agy's own file tools take absolute paths only.)

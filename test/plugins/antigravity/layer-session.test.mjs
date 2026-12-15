@@ -101,7 +101,7 @@ async function fakeGemini(t, key) {
 async function lend(t, directory, { profile, login, path = LAYER, agy = AGY }) {
   const stop = new AbortController(), layer = { path, sha256: await fileDigest(path) };
   const project = await fakeProject(t);
-  const native = await openRun({ directory, stop, signal: stop.signal, core: true, layer: true, forward: forwardTo(project.url),
+  const native = await openRun({ directory, stop, signal: stop.signal, forward: forwardTo(project.url),
     executable: async () => agy, launch: (run, options) => startLayer(run, { ...options, layer, login, profile }) });
   const seen = [], asked = new Map();
   const pump = (async () => {
