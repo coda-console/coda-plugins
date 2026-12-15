@@ -4,13 +4,15 @@ import { Engine, locateEngine } from './lib/engine.mjs';
 import { INBOX, Inbox } from './lib/inbox.mjs';
 import { Journal, ObserveError } from './lib/journal.mjs';
 import { nodeId } from './lib/nodes.mjs';
+import { QUERY, Query } from './lib/query.mjs';
 import { VmWriter } from './lib/vm.mjs';
 
 const MiB = 2 ** 20;
+const STATUS_MAX_BYTES = 256 * 1024;
 const budgetBytes = settings => (settings['observe.storageBudgetMB'] ?? DEFAULTS.maxBytes / MiB) * MiB;
 
 // 本机的 observe：托管引擎，按磁盘预算决定能不能入库，经 observe/inbox@1 的 report 收本机插件的上报，落账本后写进引擎。
-// 查询与看板由后续模块接在这里暴露的接口上。
+// 经 observe/query@1 查询（range、top-growth、status），看板读同一组操作；生产方辅助库由后续模块接上。
 // binary 只供测试与开发入口显式指定引擎路径；正式激活不传，按平台子包定位。
 export class Observe {
   constructor(coda, { stateDir = coda.plugin.state, binary = null, clock } = {}) {
@@ -27,6 +29,7 @@ export class Observe {
       writer: new VmWriter(),
     });
     this.inbox = new Inbox({ journal: this.journal, clock });
+    this.query = new Query({ access: () => this.engine.access(), clock });
   }
   async start() {
     let updated = false;
@@ -43,19 +46,27 @@ export class Observe {
     this.journal.start();
     // 不等引擎就绪：激活不被拖住，进度看 status()。
     this.engine.start();
-    this.handler = this.coda.handle(INBOX, 'report', async (input, ctx) => {
-      try { return await this.inbox.report(input, ctx.caller); }
+    const guarded = fn => async (input, ctx) => {
+      try { return await fn(input, ctx); }
       catch (error) {
         throw error instanceof ObserveError ? this.coda.error(error.code, error.message, { effects: error.effects, retryAfterMs: error.retryAfterMs }) : error;
       }
-    });
+    };
+    this.handlers = [
+      this.coda.handle(INBOX, 'report', guarded((input, ctx) => this.inbox.report(input, ctx.caller))),
+      this.coda.handle(QUERY, 'range', guarded((input, ctx) => this.query.range(input, ctx))),
+      this.coda.handle(QUERY, 'top-growth', guarded((input, ctx) => this.query.topGrowth(input, ctx))),
+      this.coda.handle(QUERY, 'status', guarded(() => this.report())),
+    ];
+    // 本机的查询记录：看板与 Agent 工具用 list({ scope: 'local' }) 找到它再查询。
+    await this.coda.put({ kind: QUERY, key: 'local' }, { spec: { name: '观测' } });
     // 本机的收件记录：生产方用 list({ scope: 'local' }) 找到它再调 report。它的持有方就是本机，ctx.caller.machine 与之比对。
     const entry = await this.coda.put({ kind: INBOX, key: 'local' }, { spec: {} });
     this.inbox.local = { machine: entry.owner, node: await nodeId(this.stateDir, entry.owner) };
   }
   async stop() {
     this.subscription?.dispose();
-    this.handler?.dispose();
+    for (const handler of this.handlers ?? []) handler.dispose();
     this.restarts?.dispose();
     this.budget.stop();
     await this.journal.stop();
@@ -82,6 +93,25 @@ export class Observe {
     const paused = engine.state === 'ready' && (budget.paused || budget.error !== null);
     return { state: paused ? 'paused' : engine.state, reason: paused ? budget.error?.reason ?? budget.reason : engine.reason,
       since: paused ? budget.error?.since ?? budget.since : engine.since, engine, budget };
+  }
+  // status 操作的结果：引擎、预算、账本的状态与原因，入库闸门，健康计数，以及各生产方当前目录里的指标摘要
+  // （名称、类型、单位、标签键与各标签的枚举个数，不含枚举值）。不含引擎的地址与凭据。
+  // 整份序列化后不超过 STATUS_MAX_BYTES：状态、预算、暂停原因这些固定部分始终保留，目录摘要放不下的部分截掉并标 truncated。
+  report() {
+    const gate = this.gate();
+    const head = { ...this.status(), ingest: gate.ok ? { ok: true } : { ok: false, reason: gate.reason }, journal: this.journal.status(), health: this.health(), catalog: [], truncated: false };
+    let room = STATUS_MAX_BYTES - Buffer.byteLength(JSON.stringify(head));
+    for (const [producer, versions] of this.journal.catalogs) {
+      const latest = [...versions.values()].sort((a, b) => b.version - a.version)[0];
+      for (const m of latest.metrics) {
+        const labels = Object.fromEntries(Object.entries(m.labels ?? {}).map(([key, values]) => [key, values.length]));
+        const entry = { producer, version: latest.version, name: m.name, type: m.type, unit: m.unit, labels };
+        room -= Buffer.byteLength(JSON.stringify(entry)) + 1;
+        if (room < 0) return { ...head, truncated: true };
+        head.catalog.push(entry);
+      }
+    }
+    return head;
   }
   canIngest() { return this.engine.status().state === 'ready' && this.budget.canIngest(); }
   engineAccess() { return this.engine.access(); }

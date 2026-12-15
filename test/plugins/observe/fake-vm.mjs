@@ -19,6 +19,9 @@ const keep = (store, key, sample) => { const old = store.get(key); if (!old || s
 export async function fakeVm(t) {
   const vm = {
     memory: new Map(), disk: new Map(), imports: 0, batches: [], generation: 0, alive: false, requests: [], pause: null,
+    queryRange: null, // (params) => ({ status?, body }) 回 /api/v1/query_range；没设就 404
+    queries: [], // 收到的 query_range 参数
+    exports: [], // 收到的 export 参数
     fail: null, // 导入回这个状态码
     drop: null, // (line) => true 的行被静默跳过
     hold: null, // 导入前等这个 Promise
@@ -66,11 +69,20 @@ export async function fakeVm(t) {
     }
     if (url.pathname === '/internal/force_flush') { res.writeHead(200); return res.end(); }
     if (url.pathname === '/api/v1/export') {
-      const match = Object.fromEntries([...url.searchParams.get('match[]').matchAll(/(\w+)="([^"]*)"/g)].map(m => [m[1], m[2]]));
+      // match[] 可以多个（取并集），每个选择器的条件是 key="value"（相等）或 key=~"regex"（整串匹配）。
+      const selectors = url.searchParams.getAll('match[]').map(text => [...text.matchAll(/(\w+)(=~|=)"((?:[^"\\]|\\.)*)"/g)].map(m => [m[1], m[2] === '=' ? v => v === m[3] : v => new RegExp(`^(?:${m[3]})$`).test(v)]));
       const start = Math.round(Number(url.searchParams.get('start')) * 1000), end = Math.round(Number(url.searchParams.get('end')) * 1000);
-      const out = vm.samples().filter(s => s.ts >= start && s.ts <= end && Object.entries(match).every(([k, v]) => s.metric[k] === v));
+      vm.exports.push(Object.fromEntries(url.searchParams));
+      const out = vm.samples().filter(s => s.ts >= start && s.ts <= end && selectors.some(list => list.every(([k, test]) => test(s.metric[k] ?? ''))));
       res.writeHead(200);
       return res.end(out.map(s => JSON.stringify({ metric: s.metric, values: [s.value], timestamps: [s.ts] })).join('\n'));
+    }
+    if (url.pathname === '/api/v1/query_range' && vm.queryRange) {
+      const params = new URLSearchParams(body || url.search);
+      vm.queries.push(Object.fromEntries(params));
+      const { status = 200, body: out } = await vm.queryRange(params);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(out));
     }
     res.writeHead(404);
     res.end();

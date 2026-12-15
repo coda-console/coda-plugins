@@ -2,7 +2,7 @@
 
 在每台机器上托管一个本机时序引擎（VictoriaMetrics 单机社区版，下称引擎），按磁盘预算决定能不能收存观测数据。设计见 coda-env 的 `docs/proposals/observability-plugin.md`。
 
-**现状**：有引擎托管、磁盘预算，以及上报协议 `observe/inbox@1` 与持久账本、重放。查询与 Agent 工具、看板、生产方辅助库都还没有：本机插件已能上报，数据进了引擎，但还没有对外查询的入口。
+**现状**：有引擎托管、磁盘预算、上报协议 `observe/inbox@1` 与持久账本、重放，以及读的一侧：查询协议 `observe/query@1`（同时是会话里的 Agent 工具）和看板。生产方辅助库还没有。
 
 ## 引擎从哪来
 
@@ -126,6 +126,102 @@
 ### 健康计数
 
 `Observe.health()` 给出本代模块的内存计数：新收的窗口数与样本数、同值重放的样本数、按原因的拒收数（整份拒收按 `forbidden`、`invalid_input`、`conflict`、`catalog_conflict`、`engine`、`paused`、`replaying`，逐条拒收按上面的原因码，另有 `storage_error`、`manifest_conflict`）、重放写入的窗口数、冲突的样本数，以及账本的状态（窗口数、留着样本的、待写入的、重放进度、健康运行累计时长、账本字节与已淘汰字节）。
+
+## 查询
+
+### 协议与工具
+
+- observe 定义并实现 `observe/query@1`，三个操作都是 `safe` 的立即结果：`range`、`top-growth`、`status`。权限组 `read` 开放给会话，宿主据此生成 Agent 工具 `observe_query_range`、`observe_query_top-growth`、`observe_query_status`（加 Agent 的前缀）；输入的根是普通对象，互斥关系（`expr` 与 `preset` 二选一）在处理器里校验。结果连同信封不超过 1 MiB。
+- observe 激活时发布一条稳定的本机记录（`key` 为 `local`，`spec` 只有 `name`）。看板与工具用 `list({ scope: 'local' })` 找到它再查询；不写 `target` 时工具取本机这条。
+- 引擎的地址与凭据只在 observe 模块里用，不进记录、结果、日志和页面。引擎不在就绪状态时，`range`、`top-growth` 回 `service_unavailable`，`status` 照常回答原因。
+
+### `status`
+
+输入 `{}`。结果：`state`、`reason`（`paused` 时是暂停原因）、`since`，引擎 `engine`、磁盘预算 `budget`、账本 `journal`、入库闸门 `ingest`（`{ ok, reason? }`）、健康计数 `health`，以及 `catalog`：各生产方当前最高目录版本里的指标摘要（`producer`、`name`、`type`、`unit`、`version`，和 `labels`：标签键 → 枚举值个数，不返回枚举值本身）。整份 `status` 序列化后不超过 256 KiB：引擎、预算、账本、暂停原因等固定部分始终保留，目录摘要放不下的部分被截掉，`truncated` 为真。查 `range` 前用它找指标名与标签。
+
+### `range`
+
+输入（`from` 必填；`expr` 与 `preset` 二选一）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `expr` | 自由表达式，至多 2000 字符 |
+| `preset` | `count`：计数器（名字以 `_total` 结尾）按 `by` 标签分组的窗口计数；`p95`：直方图（名字不带 `_bucket` 等后缀）的 P95 |
+| `metric`、`by`、`match`、`producer`、`node` | 只用于 `preset`：指标名；至多 4 个分组标签（可含 `producer`、`node`）；标签相等过滤（不收 `le`）；只取这个生产方 / 节点 |
+| `from`、`to` | 起点、终点，epoch 毫秒；`to` 默认现在 |
+| `stepMs` | 步长，默认按时间窗自选（约 300 个点，向上取整到分钟） |
+
+结果：`status`（`ok` 或 `empty`，`empty` 带 `reason`）、`mode`、`from`、`to`（实际终点）、`stepMs`、`requestedTo`、`clamped`、`series`（`labels` 加 `points`）、`reasons`（结果里出现过的原因码的说明）；预置查询另有 `excludedWindows`（被剔除的不完整窗口数）与 `warnings`。每个点 `{ t, state, v?, reason?, excluded? }`，`t` 是点所在步长格的终点（对齐到 `stepMs` 的整倍数；`t` 管终点落在 `(t − 步长, t]` 里的窗口）：
+
+| `state` | 含义 |
+| --- | --- |
+| `value` | 有值 `v`；`excluded` 是这一格里被剔除的不完整窗口数 |
+| `gap` | 缺口，从不当 0。`reason`：`missing`（缺报）、`incomplete`（窗口不完整或还没核对完）、`engine_unreturned`（自由表达式：引擎没给这一步的值）、`bucket_mismatch`（P95：桶界不一致，不能合并） |
+| `undefined` | 输入窗口都完整，但结果没有定义；`reason` 为 `no_events`（窗口内一个事件也没有，P95 不返回 0）。按实际输入的窗口判，不看引擎返回值 |
+
+```json
+{ "preset": "p95", "metric": "latency_seconds", "from": 1797335520000, "to": 1797336060000, "stepMs": 60000 }
+```
+```json
+{ "status": "ok", "mode": "p95", "from": 1797335520000, "to": 1797335700000, "stepMs": 60000, "requestedTo": 1797336060000, "clamped": true,
+  "series": [{ "labels": {}, "points": [
+    { "t": 1797335520000, "state": "value", "v": 0.94375, "excluded": 1 },
+    { "t": 1797335580000, "state": "undefined", "reason": "no_events" },
+    { "t": 1797335640000, "state": "gap", "reason": "missing" },
+    { "t": 1797335700000, "state": "value", "v": 0.91 } ] }],
+  "reasons": { "no_events": "…", "missing": "…" }, "excludedWindows": 1 }
+```
+
+**自由表达式**经引擎的 `/api/v1/query_range` 求值：PromQL 兼容、MetricsQL 求值。与 PromQL 的差异（以 <https://docs.victoriametrics.com/metricsql/> 为准）：
+
+- `rate`、`increase` 会用窗口之前的最后一个样本，且不做 Prometheus 式外推；
+- `NaN` 样本被从输出里全部去掉：PromQL 返回一串 `NaN` 的查询（如 `(-1)^0.5`），MetricsQL 返回空结果；
+- 指标名：函数与二元运算默认去掉指标名，但对不改变原序列含义的函数保留（如 `min_over_time(foo)`、`round(foo)`）；`sum_over_time`、`count_over_time`、`rate`、`increase` 等会去掉；任何函数加 `keep_metric_names` 修饰都保留。结果里的指标名原样透传；
+- 区间选择器的窗口可以省略（隐式窗口），PromQL 不允许。
+
+计数器与直方图桶存的是**窗口区间值**（时间戳是窗口终点），求和用 `sum_over_time(x[步长])`，**不要对它们用 `rate()`、`increase()`**。自由表达式**不保证剔除不完整窗口**。逐点状态的承诺收窄为：只对返回里出现的序列，给引擎没给值的步长补 `gap`（`engine_unreturned`）；整段只算出 `NaN` 的分组被引擎整条去掉，结果里没有它；整个结果为空时返回 `status: "empty"`，`reason` 为「引擎未返回任何序列」。
+
+**预置查询**不经 PromQL：observe 用 `/api/v1/export` 取原始逐窗样本和完整性标记自己算。
+
+- `count`：每个点是终点落在这一格里、且完整的窗口的增量之和；`by` 的每个取值一条序列。显式报的 0 是值；这一格里该序列没有样本（缺报，或清单以外）是 `gap`，不推断为 0。
+- `p95`：先按（`producer`、`node`、实际窗口终点）查 `observe_window_complete` 标记，剔除不完整（标记为 0 或没有标记）的窗口，数量记在点的 `excluded` 与结果的 `excludedWindows`；再把这一格里完整窗口的同组直方图按桶合并，按桶内线性插值求分位（与 `histogram_quantile` 同口径；落在 `+Inf` 桶就取最高的有限桶界）。合并要求桶界完全一致：不一致的点是 `gap`（`bucket_mismatch`），`warnings` 写明各方的桶界与「请用 `producer` 参数分开求」。合并后总数为 0 是 `undefined`（`no_events`）。
+- 终点：不晚于最后一个完整窗口所在的格，也不晚于「现在 − 31 秒」。结果的 `to` 是实际终点，`clamped` 为真说明被截（请求的终点在 `requestedTo`）；没有任何完整窗口时是 `empty`。
+
+**尾点与缓存**（真引擎 v1.158.0 上验证过，见 `test/plugins/observe/query-real.test.mjs`）：
+
+- 尾点替换：引擎默认的 `-search.latencyOffset` 是 30 秒（observe 起引擎不改它，常量 `LATENCY_OFFSET_MS`）；`query_range` 会把比「现在 − 30 秒」更新的点换成更早的值（验证：每 15 秒一个点的序列，最近 30 秒内的点都被换成 30 秒前的值，加 `latency_offset=1ms` 就不换）。observe 的做法是把终点截在「现在 − 31 秒」之前（再加预置查询的上一条），所以结果里没有被替换的点；预置查询读的是 export，本来就没有这个替换。
+- 查询缓存：补报写进较早的区间后，引擎的结果缓存不一定重算（验证：同一条 `query_range`，补报后不带参数仍回旧结果，带 `nocache=1` 才是新的）。自由表达式每次都带 `nocache=1`；预置查询与 `top-growth` 读 export，不经结果缓存。所以补报之后再查同一区间能看到新数据。
+
+### `top-growth`
+
+比较当前窗口 `(to − W, to]` 与基线窗口 `(to − 2W, to − W]`，列计数器与直方图事件数涨幅最大的序列。输入（都可省）：`windowMinutes`（W，5 到 360，默认 60）、`limit`（每一列取前几个，至多 50，默认 10）、`to`（默认现在，最晚取「现在 − 31 秒」）、`producer`、`node`。规则固定：
+
+- **序列**：生产方 + 指标名 + 标签（不含 `node`，各节点相加）。计数器取 `*_total`；直方图取事件总数（`le="+Inf"` 那一桶），指标名去掉 `_bucket`。读数不参与。
+- **涨幅** `ratio = (当前 − 基线) / 基线`（2 表示 +200%），只列当前大于基线的，在 `growth` 里按 `ratio` 从大到小，同涨幅按增量。
+- **没有基线**：基线窗口里没有完整窗口给这条序列样本的，列入 `appeared`（新出现），按当前值从大到小。
+- **基线为 0**：基线里有这条序列、合计为 0 的，不算涨幅，列入 `zeroBaseline`，按绝对增量（= 当前值）从大到小。
+- **不完整的窗口不参与比较**：只算标记为 1 的窗口，两边各自剔除；`windows` 给出两侧完整与被剔除的窗口数。基线或当前一侧没有完整窗口时，`warnings` 会说。
+
+### 限制
+
+| 项 | 取值 |
+| --- | --- |
+| 时间窗 | 至多 7 天 |
+| 步长 `stepMs` | 60000 到 86400000 毫秒 |
+| 每条序列的点数 | 至多 1500 |
+| 序列数 | 至多 100；序列数 × 点数至多 10000 |
+| 自由表达式长度 | 至多 2000 字符 |
+| 同时进行的查询 | 4 个，超出回 `service_unavailable`（`retryAfterMs` 1000） |
+| 超时 | 20 秒，回 `timeout` |
+| 结果大小 | 序列化后至多约 900 KiB，超出回 `too_large`（信封上限 1 MiB） |
+| 读引擎的数据 | export 至多 48 MiB、40 万个样本，超出回 `too_large` |
+| 涨幅排行 | `windowMinutes` 5 到 360，`limit` 至多 50 |
+
+输入不合规回 `invalid_input`，引擎拒绝表达式（4xx）也是 `invalid_input` 并带引擎的说明，引擎其他错误回 `engine_error`。
+
+### 看板
+
+`contributes.views` 的 `page`（单独一页）与 `side`（会话旁）指向同一个 `view/index.html`，只用 `window.coda.list` 与 `window.coda.query` 走 `observe/query@1`：状态卡（含暂停原因）、涨幅排行、可选指标的预置图（纯 SVG：`value` 连成线，`gap` 画浅色竖条，`undefined` 画空心圆，缺口不当 0）、自由表达式输入框。页面里没有引擎的地址与凭据；单列布局，手机宽度（约 360pt）下可用。
 
 ## 状态目录
 

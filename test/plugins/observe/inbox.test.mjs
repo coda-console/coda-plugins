@@ -30,7 +30,7 @@ test('the manifest defines observe/inbox@1 with a submit group that is not open 
   assert.equal(inbox.operations.report.safe, undefined);
   assert.deepEqual(inbox.permissions, { submit: { title: inbox.permissions.submit.title, read: true, operations: ['report'] } });
   assert.equal(inbox.friendCapabilities, undefined);
-  assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1']);
+  assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1', 'observe/query@1']);
 });
 
 test('a window is journaled, written with producer and node labels, read back, and the completeness marker goes last on its own', async t => {

@@ -1,0 +1,45 @@
+/* 观测看板：沿用 App 的外观语义色（--coda-*），暗/亮自适应；手机单列优先（约 360pt 宽），宽屏时放宽留白。 */
+:root {
+  font: var(--coda-font-size, 13px)/1.45 var(--coda-font, -apple-system, system-ui, sans-serif);
+  color: var(--coda-foreground, #1d1d1f); background: transparent;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+main { max-width: 720px; margin: 0 auto; padding: 10px 12px 24px; display: grid; gap: 12px; min-width: 0; }
+button, select, input { font: inherit; color: inherit; }
+button { border: 0; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--coda-accent, #0a84ff); outline-offset: 2px; border-radius: 6px; }
+header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 1.25em; flex: 1 1 auto; }
+h2 { margin: 0; font-size: 1em; }
+h3 { margin: 10px 0 0; font-size: .95em; }
+p { margin: 4px 0; }
+.btn { padding: 5px 12px; border-radius: 8px; background: var(--coda-fill, rgba(120, 120, 128, .12)); white-space: nowrap; }
+.btn.primary { background: var(--coda-accent, #0a84ff); color: #fff; }
+.card { padding: 12px; border-radius: 12px; background: var(--coda-card, rgba(120, 120, 128, .08)); min-width: 0; }
+.line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.badge { padding: 1px 8px; border-radius: 8px; font-size: .88em; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
+.badge.good, .num.up { color: var(--coda-green, #248a3d); }
+.badge.warn { color: var(--coda-orange, #c93400); }
+.badge.bad { color: var(--coda-red, #d70015); }
+.note { padding: 6px 10px; border-radius: 8px; overflow-wrap: anywhere; }
+.note.bad { background: color-mix(in srgb, var(--coda-red, #ff3b30) 14%, transparent); color: var(--coda-red, #d70015); }
+.note.warn { background: color-mix(in srgb, var(--coda-orange, #ff9500) 16%, transparent); color: var(--coda-orange, #c93400); }
+.hint, .sub, .empty { color: var(--coda-secondary, #6e6e73); }
+.kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; margin: 8px 0 0; }
+.kv dt { color: var(--coda-secondary, #6e6e73); }
+.kv dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.rows { list-style: none; margin: 4px 0 0; padding: 0; }
+.rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; padding: 5px 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
+.rows .name { font-weight: 600; overflow-wrap: anywhere; }
+.rows .sub { grid-column: 1; font-size: .92em; overflow-wrap: anywhere; }
+.rows .num { grid-column: 2; grid-row: 1 / span 2; align-self: center; text-align: right; font-variant-numeric: tabular-nums; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.controls select, .controls input { min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); background: var(--coda-background, transparent); }
+.controls input { flex: 1 1 160px; font-family: var(--coda-mono, ui-monospace, Menlo, monospace); }
+.chart { display: block; width: 100%; height: auto; margin-top: 6px; }
+.legend { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.legend li { display: flex; align-items: center; gap: 5px; overflow-wrap: anywhere; }
+.legend i { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+summary { cursor: pointer; color: var(--coda-secondary, #6e6e73); }
