@@ -1,4 +1,5 @@
 // 本地纯透传 HTTP 路由器：监听 127.0.0.1，按请求体里的 model（逻辑组名）选一个物理叶子，原样转发。
+// 例外是 Gemini 格式服务：请求经 gemini.mjs 翻成 OpenAI Chat 走 openai-completions 的同一套路由，回复翻回 Gemini。
 // 响应头提交之前按状态码换下一个叶子；一旦开始往客户端写，就不再重试、不拼接别的模型的输出。
 // 不记录请求与响应的正文，不记录任何认证头。
 import http from 'node:http';
@@ -7,7 +8,8 @@ import { randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { eligibleTiers, groupNames, hasApi } from './policy.mjs';
+import { GEMINI_API, eligibleTiers, geminiGroup, geminiNames, groupNames, hasApi, isGeminiName } from './policy.mjs';
+import { GeminiReply, RequestError, modelEntry, parsePath, sendError as sendGeminiError, toChat } from './gemini.mjs';
 import { TraceLog } from './trace-log.mjs';
 
 // `base` 是登记给 Coda 的地址的路径；`infer` 是推理端点（在 base 之后），`list` 是模型列表端点。
@@ -16,6 +18,8 @@ export const SERVICES = [
   { id: 'responses', api: 'openai-responses', base: '/responses/v1', infer: '/responses', list: ['/models'] },
   // Anthropic 基址不含 /v1：客户端请求 /anthropic/v1/messages；有的客户端把基址直接接 /models，也认。
   { id: 'anthropic', api: 'anthropic-messages', base: '/anthropic', infer: '/v1/messages', list: ['/v1/models', '/models'] },
+  // Gemini 基址不含版本：客户端请求 /gemini/v1beta/models/<型号>:streamGenerateContent 等，翻成 OpenAI Chat 后经组的 openai-completions 路由（见 gemini.mjs）。
+  { id: 'gemini', api: GEMINI_API, base: '/gemini' },
 ];
 export const LIMITS = {
   body: 32 * 1024 * 1024, attempts: 24, connectMs: 10_000, headersMs: 600_000, totalMs: 15 * 60_000,
@@ -278,6 +282,7 @@ export class RouterServer {
     const service = SERVICES.find(one => pathname === one.base || pathname.startsWith(`${one.base}/`));
     if (!service) { sendError(res, 'openai-completions', 404, `没有这个路径：${pathname}`); return; }
     const path = pathname.slice(service.base.length), rest = url.slice(service.base.length);
+    if (service.api === GEMINI_API) { await this.gemini(req, res, path, url.slice(pathname.length)); return; }
     const known = service.list.includes(path) ? 'GET' : path === service.infer ? 'POST' : null;
     if (!known) { sendError(res, service.api, 404, `没有这个路径：${pathname}`); return; }
     if (req.method !== known) { sendError(res, service.api, 405, `${pathname} 只收 ${known}`, { allow: known }); return; }
@@ -301,13 +306,54 @@ export class RouterServer {
     res.end(body);
   }
 
-  async infer(req, res, service, rest) {
-    const gone = { value: this.closing, request: null };
-    this.activeGone.add(gone);
-    try { await this.route(req, res, service, rest, gone); } finally { this.activeGone.delete(gone); }
+  // Gemini 格式：列表与单个型号就地回答；generateContent / streamGenerateContent 翻成 OpenAI Chat 交给 openai-completions 的路由，回复经 GeminiReply 翻回。
+  // 客户端的 ?key= 与 x-goog-api-key 不转发：上游请求只带 JSON 头与占位凭据，路径固定为 /chat/completions。
+  async gemini(req, res, path, search) {
+    const parsed = parsePath(path), where = `/gemini${path}`;
+    if (!parsed) { sendGeminiError(res, 404, `没有这个路径：${where}`); return; }
+    const { name, action } = parsed, method = action ? 'POST' : 'GET';
+    if (action && action !== 'generateContent' && action !== 'streamGenerateContent') { sendGeminiError(res, 404, `不支持 ${action}`); return; }
+    if (req.method !== method) { sendGeminiError(res, 405, `${where} 只收 ${method}`, { allow: method }); return; }
+    const policy = this.getPolicy(), chat = SERVICES[0].api;
+    if (!action) {
+      if (name === null) { this.json(res, { models: geminiNames(policy).map(([one, group]) => modelEntry(one, group, this.getLimits(group, chat))) }); return; }
+      const group = isGeminiName(name) ? geminiGroup(policy, name) : null;
+      if (!group) { sendGeminiError(res, 404, `型号 ${name} 没有映射到可用的模型组`); return; }
+      this.json(res, modelEntry(name, group, this.getLimits(group, chat)));
+      return;
+    }
+    if (!isGeminiName(name)) { sendGeminiError(res, 404, '型号名不合规则'); return; }
+    const stream = action === 'streamGenerateContent';
+    if (stream && new URLSearchParams(search).get('alt') !== 'sse') { sendGeminiError(res, 400, 'streamGenerateContent 只支持 alt=sse'); return; }
+    const reply = new GeminiReply(res, { stream, model: name });
+    res.on('close', () => { if (!res.writableFinished) reply.destroy(); });
+    const entry = {
+      api: GEMINI_API, requestedModel: name, headers: { 'content-type': 'application/json', 'accept-encoding': 'identity' },
+      prepare: (body, snapshot) => {
+        const group = geminiGroup(snapshot, name);
+        if (!group) throw new RequestError(404, `型号 ${name} 没有映射到可用的模型组`);
+        const { chat: translated, thoughts } = toChat(body, { stream });
+        reply.thoughts = thoughts;
+        return { body: { ...translated, model: group }, group };
+      },
+    };
+    await this.infer(req, reply, SERVICES[0], SERVICES[0].infer, entry);
   }
 
-  async route(req, res, { api }, rest, gone) {
+  json(res, value) {
+    const body = Buffer.from(JSON.stringify(value));
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length });
+    res.end(body);
+  }
+
+  async infer(req, res, service, rest, entry) {
+    const gone = { value: this.closing, request: null };
+    this.activeGone.add(gone);
+    try { await this.route(req, res, service, rest, gone, entry); } finally { this.activeGone.delete(gone); }
+  }
+
+  // `entry`：别的格式的入口（目前只有 Gemini）：{ api（记进记录）, requestedModel（已校验，记进记录）, headers（代替客户端的请求头）, prepare(body, policy) → { body, group }（翻不了抛 RequestError）}。
+  async route(req, res, { api }, rest, gone, entry = null) {
     const started = this.now(), requestId = this.nextRequestId(), mark = { 'x-coda-router-request': requestId };
     // 脱敏的逐候选轨迹：只记叶子 ID、型号、tier、状态码、耗时与固定枚举，不记任何请求、响应正文、认证头与上游错误文案。
     // 普通跳过项至多占 steps - attempts 条（尝试项一条不丢），超出的只计数；预算截断项优先保留（见 skip）。
@@ -315,7 +361,7 @@ export class RouterServer {
     let group = '', attempts = 0;
     const steps = [], skips = { count: 0, plain: 0, budget: false }, skipRoom = this.limits.steps - this.limits.attempts;
     const finish = (fields, forwarded) => {
-      const record = { at: started, group, api, ...fields, ms: this.now() - started, switched: attempts > 1, requestId, attempts, skipped: skips.count, budgetExhausted: skips.budget, streamBroken: false, steps };
+      const record = { at: started, group, api: entry?.api ?? api, ...(entry ? { requestedModel: entry.requestedModel } : {}), ...fields, ms: this.now() - started, switched: attempts > 1, requestId, attempts, skipped: skips.count, budgetExhausted: skips.budget, streamBroken: false, steps };
       this.record(record);
       if (!forwarded) this.trace?.write(record);
       return record;
@@ -336,7 +382,15 @@ export class RouterServer {
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { refuse(400, '请求体不是 JSON'); return; }
     if (!isObject(body)) { refuse(400, '请求体须为 JSON 对象'); return; }
-    const policy = this.getPolicy(), name = body.model;   // 本次请求冻结的快照：之后策略换了也不影响这一次
+    const policy = this.getPolicy();   // 本次请求冻结的快照：之后策略换了也不影响这一次
+    let name = body.model;
+    if (entry) {
+      try { ({ body, group: name } = entry.prepare(body, policy)); } catch (problem) {
+        if (!(problem instanceof RequestError)) throw problem;
+        refuse(problem.status, problem.message);
+        return;
+      }
+    }
     if (typeof name !== 'string' || !hasApi(policy, name, api)) { refuse(404, `没有模型组 ${typeof name === 'string' ? name : ''}`.trim()); return; }
     group = name;
     if (api === 'openai-responses' && body.previous_response_id != null) {
@@ -344,7 +398,7 @@ export class RouterServer {
       return;
     }
     res.on('close', () => { if (!res.writableFinished) { gone.value = true; gone.request?.destroy(); } });
-    const headers = this.upstreamHeaders(req.headers, api);
+    const headers = this.upstreamHeaders(entry?.headers ?? req.headers, api);
     const generation = this.cooldowns.generation, cool = (key, ms, reason, kind) => this.cooldowns.set(key, ms, reason, kind, generation);
     const skipped = { items: [] }, queue = candidates(policy, name, api, this.getLeaves(), this.cooldowns, skipped);
     let broken = false;
@@ -379,7 +433,13 @@ export class RouterServer {
         const record = finish({ leafId: leaf.id, model: member.model, tier: tier.name, cost: tier.cost, status: outcome.status }, true);
         // 转发的流在下游关闭时才有最终耗时与是否中断；此时才落盘，且只落这一次（小响应可能在这里之前就写完了，close 已经发过）。
         let settled = false;
-        const settle = () => { if (!settled) { settled = true; record.ms = this.now() - started; record.streamBroken = broken; this.trace?.write(record); } };
+        // res.outcome：Gemini 入口把上游的 2xx 转换判成失败时的最终状态（见 gemini.mjs 的 GeminiReply），记录以它为准。
+        const settle = () => {
+          if (settled) return;
+          settled = true; record.ms = this.now() - started; record.streamBroken = broken;
+          if (res.outcome) { record.status = res.outcome.status; record.streamBroken ||= res.outcome.broken; }
+          this.trace?.write(record);
+        };
         if (res.writableFinished || res.destroyed) settle(); else res.once('close', settle);
         return;
       }

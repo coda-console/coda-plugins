@@ -62,17 +62,43 @@
 - 查询参数 `?mode=route` 是别的机器的日常路由复用这条流（跨机来源的转发）：`mode` 与 `requestId` 都不转发，不校验 `requestId`，也不写评测回执。
 - 回执用记录的操作查：`receipt`（`{ requestId }`，没有或不属于这条来源回 `null`）与 `recent-receipts`（`{ limit? }`，默认 20 条、至多 100，新的在前）。
 
-## 三个本机逻辑模型服务
+## 本机逻辑模型服务
 
-插件为每种接口提供一个 `scope: "local"` 的模型服务，名字在各台机器上相同（`models/l-…`），在模型服务的选择里就是「模型路由 · …」：
+插件为每种接口提供一个 `scope: "local"` 的模型服务，名字在各台机器上相同（`models/l-…`），在模型服务的选择里就是「模型路由 · …」。前三个是纯透传，第四个 Gemini 服务把请求翻成 OpenAI Chat 再路由（见下文「Gemini 格式服务」）：
 
 | 服务 | 接口 | 客户端请求的路径（在 Coda 的本机入口之后） |
 | --- | --- | --- |
 | 模型路由 · OpenAI Chat | `openai-completions` | `GET /models`、`POST /chat/completions` |
 | 模型路由 · OpenAI Responses | `openai-responses` | `GET /models`、`POST /responses` |
 | 模型路由 · Anthropic | `anthropic-messages` | `GET /v1/models`（也认 `/models`）、`POST /v1/messages` |
+| 模型路由 · Gemini | `gemini-generate` | `GET /v1beta/models`、`GET /v1beta/models/<型号>`、`POST /v1beta/models/<型号>:generateContent`、`POST /v1beta/models/<型号>:streamGenerateContent?alt=sse`（`/v1/…` 也认） |
 
-它们在本机一个只监听 `127.0.0.1` 的 HTTP 路由器上（端口随机，启动时经 `coda.modelServices.registerLocal` 登记，日志里打印各服务的 `models/l-…` 名）。路由器是**纯透传**：不转换协议，不记录请求与响应的正文，也不记录任何认证头。
+它们在本机一个只监听 `127.0.0.1` 的 HTTP 路由器上（端口随机，启动时经 `coda.modelServices.registerLocal` 登记，日志里打印各服务的 `models/l-…` 名）。前三个服务**纯透传**：不转换协议；所有服务都不记录请求与响应的正文，也不记录任何认证头。Gemini 服务要求宿主认识接口名 `gemini-generate`。
+
+## Gemini 格式服务（`gemini-generate`）
+
+给只会说 Gemini 协议的客户端（如 Mac 上原版 Antigravity CLI 的 `agy acp`，Gemini API Key 模式）用逻辑组里的模型。登记的地址是 `http://127.0.0.1:<端口>/gemini`，客户端自己在后面接 `/v1beta/…`。`agy 1.5.20` 实测：`GOOGLE_GEMINI_BASE_URL` 带路径前缀（`…/gemini`）照常可用，请求是 `POST <基址>/v1beta/models/<型号>:streamGenerateContent?alt=sse`，每次提问还会多一个不带工具的 `gemini-3.1-flash-lite-preview` 辅助请求。
+
+- **鉴权**：客户端的 `x-goog-api-key` 头与 `?key=` 查询参数都不校验、不转发；上游请求只带 JSON 头、`accept-encoding: identity` 与占位凭据 `Bearer coda`，路径固定为 `<叶子>/chat/completions`，查询串不转发。
+- **型号名 → 逻辑组**：按策略里的 `gemini` 映射（见下文「策略」）；单独配了的名字到它的组，其余到 `defaultGroup`。没写 `gemini` 时用内置默认：`gemini-3.1-pro-preview`、`gemini-3.1-flash-lite-preview` 与其余所有名字都到 `deepseek-v4.1-flash`。映射到的组须配了 `openai-completions`，路由就走这个组（叶子选择、换叶子、冷却、预算与轨迹和 OpenAI Chat 服务完全同一套）。映射不到回 `404`。
+- **模型列表**：`GET /v1beta/models` 列出映射表里单独配了、且目标组可用的名字（`name` 为 `models/<型号>`，`version` 是目标组名，目标组已知的窗口上限给成 `inputTokenLimit` / `outputTokenLimit`，`supportedGenerationMethods` 为 `generateContent`、`streamGenerateContent`）；`GET /v1beta/models/<型号>` 回单项。
+- **请求翻译**（Gemini → OpenAI Chat）：
+  - `systemInstruction` 的文本段用换行连成一条 `system` 消息；`contents` 里 `user`（也认旧的 `function`）的文本段用换行连成 `user` 消息，`model` 的文本段直接相连成 `assistant` 消息。
+  - `functionCall` 变成 `assistant` 的 `tool_calls`（`args` 原样序列化成 `arguments`）；`functionResponse` 不论在哪个角色里（agy 把它放在 `role: "model"` 的一轮里）都变成 `tool` 消息，`content` 是整个 `response` 对象的 JSON。调用 ID：有 `id` 就用；`functionCall` 没有就按位置生成 `call_<轮>_<段>`（同一份历史每次生成的一样）；`functionResponse` 没有就配上一条带调用的 `assistant` 里同名、还没配过的那个。
+  - `tools[].functionDeclarations` 变成 OpenAI `tools`：`parameters`（Gemini Schema）的大写类型名转小写、`nullable: true` 转成 `["<类型>", "null"]`、丢掉 `propertyOrdering`，其余关键字原样；`parametersJsonSchema` 原样；都没有给空对象 schema。`toolConfig.functionCallingConfig.mode`：`AUTO`/`VALIDATED` → `auto`；`NONE` → 照样带上工具声明、`tool_choice: none`；`ANY` → `required`，带非空的 `allowedFunctionNames` 时只把名字在白名单里的声明交给上游，一个都对不上回 `400`（不发上游）。白名单只在 `ANY` 下生效。
+  - `generationConfig`：`temperature`、`topP` → `top_p`、`maxOutputTokens` → `max_tokens`、`stopSequences` → `stop`、`presencePenalty`、`frequencyPenalty`、`seed`；`responseMimeType: "application/json"` → `response_format: { type: "json_object" }`；`candidateCount` 只收 `1`。流式请求加 `stream: true` 与 `stream_options.include_usage`。
+  - **明确忽略**：`thought: true` 的段、`thoughtSignature`、`googleSearch` / `codeExecution` / `urlContext` 等内置工具、`safetySettings`、`generationConfig` 的 `topK`、`thinkingConfig`（只读其中 `includeThoughts`）、`responseSchema` / `responseJsonSchema`、`responseModalities` 等。
+  - **报 `400`**：`inlineData`（图片等）、`fileData`、`executableCode`、`codeExecutionResult`、`videoMetadata`、`cachedContent`、`candidateCount` 不为 1、不认识的段、`user` 轮里的 `functionCall`、`streamGenerateContent` 不带 `alt=sse`（JSON 数组流不支持）。`countTokens` 等别的动作 `404`。
+- **回复翻译**（OpenAI Chat → Gemini）：上游回 SSE 还是 JSON 都认。SSE 的 `200` 头到第一次有块要写时才发。文本增量边到边发成 SSE 的 `data:` 块（`candidates[0].content.parts`、`role: "model"`、`modelVersion` 为请求的型号名、`responseId` 为请求关联号）；`tool_calls` 的参数分片按 `index` 拼完整，结束时才发 `functionCall`（`id` 用上游的调用 ID，没有就生成），参数拼出来不是 JSON 对象的丢掉并把结束原因标成 `MALFORMED_FUNCTION_CALL`。结束块带 `finishReason`（`stop` / `tool_calls` → `STOP`，`length` → `MAX_TOKENS`，`content_filter` → `SAFETY`，其余或缺失 → `OTHER`）与 `usageMetadata`（`promptTokenCount`、`candidatesTokenCount`（不含思考）、`totalTokenCount`，有就带 `thoughtsTokenCount`、`cachedContentTokenCount`）。上游的思考段（`reasoning_content`）只在请求的 `thinkingConfig.includeThoughts` 为 `true` 时作为 `thought: true` 段给出，否则丢掉。非流式请求回一条同形的 JSON。
+- **错误**：上游的非 2xx（含全部失败时回放的那条）与路由器本地的拒绝都翻成 Gemini 错误 `{ error: { code, message, status } }`，HTTP 状态码不变（`400` `INVALID_ARGUMENT`、`401` `UNAUTHENTICATED`、`403` `PERMISSION_DENIED`、`404` `NOT_FOUND`、`429` `RESOURCE_EXHAUSTED`、`500` `INTERNAL`、`502`/`503` `UNAVAILABLE`、`504` `DEADLINE_EXCEEDED`，其余 4xx `INVALID_ARGUMENT`、5xx `INTERNAL`），`message` 取上游错误的 `error.message`；诊断头 `x-coda-router-*` 与 `Retry-After` 照带。流中途断开照旧直接断开客户端。
+- **上游 2xx 却给不出有效回复**一律按失败处理，不当成功交给客户端：
+  - 形状不对：不是对象、没有 `choices` 数组、`choices` 里有非对象（`null`、数组、标量）、`message` / `delta` 在但不是对象、文本不是字符串、`tool_calls` 不是对象数组（含 `null` 元素）、`function` 的字段类型不对、整条回复没有第 0 个候选（所以 `{}` 也算）。校验宁宽勿严：`message` / `delta` 缺失（或为 `null`）按空增量处理、照常读 `finish_reason`，所以只带 `finish_reason` 的终止帧、Azure 的内容过滤注释帧（`content_filter_results`、`content_filter_offsets`，这些字段不读）与 `choices: []` 只带 `usage` 的帧都照常接受；过滤导致的终止 `finish_reason: content_filter` 映射成 `SAFETY`。
+  - 回答不是 JSON，或 SSE 里有不是 JSON 的 `data`。
+  - 回答或流里出现上游的 `error` 对象。
+  - SSE 既没有 `finish_reason` 也没有 `[DONE]` 就结束（只有 `[DONE]` 算完成，`finishReason` 为 `OTHER`）。
+
+  还没往客户端写就回 Gemini `502`（`UNAVAILABLE`）；SSE 已经开始写就再发一个 `data: { "error": { code: 502, … } }` 块，写出后断开连接，不发 `finishReason`。之后上游再来的数据丢掉，上游请求被取消。路由记录按转换后的结果记：`status` 为 `502`，已经开始写的还记 `streamBroken: true`（逐候选轨迹里的 `forwarded` 仍是上游当时的状态码）。没有 `data` 行的 SSE 事件（`:` 注释、keepalive、只有 `event:` 的）按 SSE 规范本来就不带内容，照常跳过。
+- **轨迹**：记录的 `api` 为 `gemini-generate`，另有 `requestedModel`（请求的 Gemini 型号名，校验过才记），`group` 是实际的逻辑组，叶子、型号与逐候选轨迹同其他服务。
 
 ## 策略与无中心同步（`model-router/policy@1`）
 
@@ -81,22 +107,25 @@
 ```
 { version: { generation, editor },
   groups: { <组名>: { canonicalModel?, paidFallback,
-    apis: { <接口>: { tiers: [{ name, cost: "free"|"paid", preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } }
+    apis: { <接口>: { tiers: [{ name, cost: "free"|"paid", preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } },
+  gemini?: { defaultGroup: <组名> | null, models: { <Gemini 型号名>: <组名> } } }
 ```
+
+- `gemini` 是 Gemini 格式服务的型号名映射（可选，型号名与组名同一套字符规则，至多 100 项；指向的组不存在或没配 `openai-completions` 不算错，请求时回 `404`）。不写就用内置默认（都到 `deepseek-v4.1-flash`）。**旧版节点（0.4.x）不认这个字段**，会忽略带它的快照，所以写了 `gemini` 之后请把各节点都升到 0.5.0。
 
 - 成员的 `leafId` 是物理叶子的 ID，**也可以是一条来源的记录 ID**（`status.sources[].recordId`）：见下文「路由与故障切换」。
 - 组名只允许字母、数字、`.`、`_`、`-`（字母数字开头，至多 128 个字符）；`groups` 为空对象合法（删光组后防旧组复活）。整条记录须小于 Coda 的单记录上限，校验有组数、tier 数、成员数与字符串长度的上限。
 - 版本全序：`generation` 大者胜，相同按 `editor` 字典序（大者胜）；完全相同是同一个版本。
 - 每台装了本插件的机器持有**自己的一条**记录：`spec` 是本机已应用的完整快照（本机还没有策略时是 `{ version: null, groups: {} }`，这样的记录让管理页找得到这台节点、存下第一份策略；任何节点看到 `version` 为 `null` 的记录一律忽略，不当作更高的版本），`status` 是同步摘要（已应用的版本、本机名、最近刷新时间、冷却项个数，不含任何密钥与请求内容）。摘要只在策略变化时立即写，否则至多每 60 秒一次且只在摘要变了才写，冷却的频繁变化不会写记录。
 - 启动先读状态目录里的 `policy.json`（损坏则忽略并记日志）使其生效，再监听全空间的策略记录。看到任何一条记录的版本**严格高于**本机已应用的、且结构合法，就立即生效、原子落盘，并把**同一个 version 原样**写进本机记录（不升 generation、不改 editor）。同版本、更低的版本和不合法的记录一律忽略。所以编辑者离线后，新上线的机器也能从任一存活节点拿到最新策略，也不会引起写入风暴。
-- 操作 `save`（写权限组）：`{ groups, base? }`。给了 `base` 且不等于本机已应用的版本（`null` 表示本机还没有策略）回 `conflict`，调用方刷新后重试。新版本的 `generation` 是本机见过的最大 generation 加一，`editor` 是本机的稳定机器 ID（`coda/machine@1`，读不到则 `unavailable`）。
+- 操作 `save`（写权限组）：`{ groups, base?, gemini? }`；`gemini` 不给就沿用本机已应用的映射（管理页只发 `groups`，不会把它冲掉），给 `null` 清掉回到默认映射。给了 `base` 且不等于本机已应用的版本（`null` 表示本机还没有策略）回 `conflict`，调用方刷新后重试。新版本的 `generation` 是本机见过的最大 generation 加一，`editor` 是本机的稳定机器 ID（`coda/machine@1`，读不到则 `unavailable`）。
 - 操作 `status`（safe，读权限组）：本机已应用的版本、各接口下的组名、当前的物理叶子表（不含叶子的地址；读取失败时保留上一次成功的表，按 1s、2s、4s…封顶 60s 退避自动重读直到成功）、空间里全部机器的来源摘要 `sources`（6 种协议，非密字段，含持有机、在线与就绪状态）、生效中的冷却项、最近 50 条路由记录（时间、组名、接口、命中的叶子与模型、tier 名与 cost、状态码、耗时、是否切换过）。只含非密信息，管理页读它。
 - 操作 `models`（safe，读权限组）：输入 `{ leafId }`（也可以是一条来源的记录 ID：本机的来源由本机去问，别的机器的转给持有机），在被调用的节点上用本机的叶子表找到该叶子（找不到回 `not_found`），以占位凭据 GET 它的模型列表，只回 `{ ids }`：去重、排序、至多 2000 个型号名（超过 200 个字符的丢掉，填不进成员型号）。路径同转发规则：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（叶子地址已以 `/v1` 结尾则不重复；`has_more` / `last_id` 翻页，至多 3 页）；超时 10 秒、响应体至多 4 MiB、不跟随重定向。叶子没有回答、非 2xx、响应不是 JSON 或没有 `data` 列表回 `upstream_failed`，消息里只有状态码或原因，不含上游的头与正文。管理页不能直接发 HTTP，拉型号靠它。
 - 登记给 Coda 的 `revision` 随该接口下可见组名与各组已公布的窗口上限联动，细节见下文「`/models` 的口径」；成员、tier、冷却的变化本身不触发。
 
 ## 原生保存能力
 
-`save-policy`（`.coda/capabilities/save-policy.bpmn`）让 Agent 经 `workflow_run` 保存策略，不用操作管理页：`inputs.groups` 是完整逻辑模型组的 JSON 对象文本（会替换当前 `groups`，不是增量补丁），`inputs.base` 可选，是加载策略时的 `version` JSON 文本（`null` 表示还没有策略，留空不检查冲突）。
+`save-policy`（`.coda/capabilities/save-policy.bpmn`）让 Agent 经 `workflow_run` 保存策略，不用操作管理页：`inputs.groups` 是完整逻辑模型组的 JSON 对象文本（会替换当前 `groups`，不是增量补丁），`inputs.base` 可选，是加载策略时的 `version` JSON 文本（`null` 表示还没有策略，留空不检查冲突），`inputs.gemini` 可选，是 Gemini 型号名映射的 JSON 文本（`null` 回到默认映射，留空保留现有映射）。
 流程步骤以本插件身份调用本机 `model-router/policy@1` 的 `node.save`，返回保存后的 `version`；`base` 的冲突检查与直接调 `save` 相同。同一次运行用运行 ID 作幂等键，重试不会重复保存。
 
 ## 来源的原生能力：`list-sources` 与 `save-source`
@@ -156,7 +185,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 ```
 
 - `names`：本机已应用的策略里所有声明了非空 `canonicalModel` 的组，组名 → `canonicalModel`（不论组配在哪些接口下）；没有策略、没有声明时是 `{}`。策略更新后下一次查询就是新的。
-- `services`：本机已登记的三个逻辑模型服务的资源引用（`registerLocal` 返回的 `service`），尚未登记的不列；映射只对走这些服务的请求有效。
+- `services`：本机已登记的三个透传逻辑模型服务的资源引用（`registerLocal` 返回的 `service`），尚未登记的不列；映射只对走这些服务的请求有效。Gemini 服务不列：它的请求型号是 Gemini 型号名，不是组名。
 - 只读、无副作用，不含叶子的地址、密钥与请求内容。
 
 ## 管理页
@@ -249,7 +278,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 
 每条都带 `leafId`、`model`、`tier`、`cost`。客户端在尝试途中取消的请求记一条 `status: 499`、`leafId: null` 的完成态记录，已走过的候选与进行中的那次（`aborted`）都在 `steps` 里。已提交的流后来中断的，记录上 `streamBroken: true` 且 `ms` 更新为最终耗时。
 
-**隐私边界**：记录、状态输出与磁盘日志里只有叶子 ID、型号、tier 名、状态码、耗时与上面的固定枚举；没有请求体、响应体、提示词与输出文本、认证头、API Key、带查询串的地址，也没有上游的原始错误文案。
+**隐私边界**：记录、状态输出与磁盘日志里只有叶子 ID、型号、tier 名、状态码、耗时与上面的固定枚举（Gemini 服务的记录另有校验过的请求型号名 `requestedModel`）；没有请求体、响应体、提示词与输出文本、认证头、API Key、带查询串的地址，也没有上游的原始错误文案。
 
 ### 落盘日志 `route-trace.jsonl`
 
@@ -275,7 +304,7 @@ Agent 不用操作管理页，也能让用户在一张确认卡上核对并保�
 ## 已知限制
 
 - 不支持有状态的 `previous_response_id`（`openai-responses` 请求带它直接 `400`）：响应存在某一台叶子上，跨节点路由不了，请带完整上下文。
-- 不跨协议转换：OpenAI Chat、Responses、Anthropic 各自的组只路由到同一接口的叶子。
+- 不跨协议转换：OpenAI Chat、Responses、Anthropic 各自的组只路由到同一接口的叶子。唯一的例外是 Gemini 格式服务，它只把 Gemini 请求翻成 OpenAI Chat，走组的 `openai-completions`；图片、文件等非文本输入不支持（见上文）。
 - 叶子不可达时的切换只发生在响应头之前；响应已经开始后出错，只记一次短冷却，由客户端自己重试。
 - 冷却与 `status` 里最近的路由记录只在内存里，重启清零；要复盘重启之前的请求看状态目录的 `route-trace.jsonl`（只留最近约 4 MiB，且只有脱敏的轨迹，没有请求与响应正文）。
 - 轨迹的 `steps` 至多 64 条，候选极多时跳过项只计入 `skipped` 而不逐条记。

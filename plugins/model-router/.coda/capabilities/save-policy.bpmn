@@ -4,6 +4,7 @@
     <extensionElements>
       <coda:input name="groups" required="true" description="完整逻辑模型组的 JSON 对象文本；会替换当前 groups，不是增量补丁" />
       <coda:input name="base" default="" description="可选：加载策略时的 version JSON 文本；写 null 表示还没有策略。留空则不检查冲突" />
+      <coda:input name="gemini" default="" description="可选：Gemini 型号名映射的 JSON 文本 {&quot;defaultGroup&quot;: 组名或 null, &quot;models&quot;: {型号名: 组名}}；写 null 回到默认映射，留空保留现有映射" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="to-save" sourceRef="start" targetRef="save" />
@@ -11,6 +12,7 @@
       <extensionElements>
         <coda:env name="POLICY_GROUPS" value="=inputs.groups" />
         <coda:env name="POLICY_BASE" value="=inputs.base" />
+        <coda:env name="POLICY_GEMINI" value="=inputs.gemini" />
         <coda:output name="version" />
       </extensionElements>
       <script>node "$CODA_PLUGIN_PATH/scripts/save-policy.mjs"</script>
