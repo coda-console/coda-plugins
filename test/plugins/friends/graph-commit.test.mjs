@@ -114,6 +114,7 @@ test('v1 库原地升级，启动按实际 Head 分页，末页 ACK 前不 ready
   db.exec("DELETE FROM meta WHERE key='seq'");
   db.close();
   const { sync } = await start();
+  await sync.settled();
   assert.equal(sync.graphReady(), true);
   assert.deepEqual(core.calls.map(p => [p.epoch, p.seq, p.phase, p.part, p.last, p.items.length]),
     [[epoch, 0, 'recover', 0, false, 32], [epoch, 0, 'recover', 1, true, 1]]);
@@ -169,6 +170,7 @@ test('存量非规范 pending begin 换 tx 后交空批再全扫', async t => {
   db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify({ ...begin, peerKeys: [C, B, C] }));
   db.close();
   const { sync } = await start();
+  await sync.settled();
   assert.equal(sync.graphReady(), true);
   const [, replay, apply, recover] = core.calls;
   assert.notEqual(replay.tx, begin.tx);
@@ -214,6 +216,7 @@ for (const point of ['begin', 'SQLite', 'ACK']) test('退出后重开原库，�
   release.resolve();
   assert.equal((await pushing).ok, false);
   const second = await start();
+  await second.sync.settled();
   assert.equal(second.sync.graphReady(), true);
   const applied = core.calls.filter(p => p.phase === 'apply');
   assert.equal(applied.length, point === 'ACK' ? 2 : 1);
@@ -301,10 +304,50 @@ test('旧宿主没有操作时仍可同步，升级全扫后才可使用工作�
   assert.equal(core.canOpen(), false);
   old.sync.stop();
   const { sync, replica } = await start();
+  await sync.settled();
   assert.equal(sync.graphReady(), true);
   assert.equal(core.canOpen(), true);
   await replica([fact(2, x, B, 'close'), fact(3, x, B)]);
   assert.equal(core.canOpen(), false);
+});
+
+test('首轮交接不阻塞启动，超时后保持未就绪，重放同一页成功才 ready', async t => {
+  const { start, core } = setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let first;
+  const { sync } = await start(async (...args) => {
+    if (!first) {
+      first = { input: args[2], timeout: args[3].timeout };
+      return new Promise(() => {});
+    }
+    return core.call(...args);
+  });
+  assert.equal(first.timeout, 15_000);
+  assert.equal(sync.graphReady(), false);
+  t.mock.timers.tick(15_000);
+  await sync.settled();
+  assert.equal(sync.graphReady(), false);
+  t.mock.timers.tick(10 * 60_000);
+  await sync.settled();
+  assert.deepEqual(core.calls, [first.input]);
+  assert.equal(sync.graphReady(), true);
+});
+
+test('宿主先报 begin 超时也按结果未知处理，保留原批等待恢复', async t => {
+  const { start, core } = setup(t);
+  let timedOut;
+  const { sync, owner } = await start(async (...args) => {
+    if (!timedOut && args[2].phase === 'begin') {
+      timedOut = args[2];
+      throw error('timeout', '交接超时', { effects: 'none' });
+    }
+    return core.call(...args);
+  });
+  assert.deepEqual((await owner([fact(1)])).error, { code: 'unavailable', effects: 'unknown' });
+  assert.equal(sync.graphReady(), false);
+  assert.deepEqual((await owner([fact(1)])).result.results, ['stored']);
+  assert.deepEqual(core.calls[1], timedOut);
+  assert.equal(sync.graphReady(), true);
 });
 
 test('全扫末页没有 ready 时不接新写，按相同 tx 和 part 重试', async t => {

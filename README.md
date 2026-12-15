@@ -25,6 +25,7 @@ plugins/model-router/    模型管理与路由：管理空间里各机的上游�
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史
 plugins/backend-watch/   后端巡检：从另一台获授权的机器探测后端，查看会话体验与版本趋势，接收异常与恢复提醒
 plugins/friends/         好友：Accord 身份与好友关系管理、接受好友邀请并互认、业务无关的好友网关
+plugins/eggclaw-label/   小蛋标注：在持有机的私有工作环境中展示样题，按身份保存个人答案
 plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的好友收发 coda/accord@1 签名的对话消息，实现 coda/session@1
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
@@ -66,7 +67,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 | `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |
 | `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；资源页上可从 Coda 安装、登录） |
 | `opencode` | `jsonc-parser` 3.3.1 | 已登录的 OpenCode CLI 2.1.4 及以上（设置动作安装或升级，OpenCode 1 升到 2） |
-| `friends` | `@coda-console/protocol` 6.58.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
+| `friends` | `@coda-console/protocol` 6.63.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
 | `friend-chat` | `@coda-console/protocol` 6.29.0（`blob` 路径校验，入站附件指针须合乎 `coda/session@1`；`accord` 子路径的展示名、撞号加位与几何纹格子） | — |
 
 带依赖的插件各有自己的 `package-lock.json`（`node_modules` 不提交）；Coda 在插件的版本目录里 `npm ci` 装它们，

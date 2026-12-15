@@ -54,6 +54,34 @@ test('activate registers the policy and sharing handlers, the gateway operations
   assert.deepEqual([...h.views.keys()], ['friends']);
 });
 
+test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent 网关', async t => {
+  const { coda, streams, operations } = await host(t);
+  t.after(deactivate);
+  const root = 'ed25519:' + '1'.repeat(64);
+  coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
+  coda.watch = async (kind, notify) => {
+    if (kind === 'coda/accord@1') notify({ type: 'ADDED', entry: { spec: { author: root }, status: { certificate: { root } } } });
+  };
+  let pending;
+  coda.call = async (_, op, input) => {
+    if (op === 'commit-friend-facts') {
+      pending = input;
+      return new Promise(() => {});
+    }
+  };
+  const stream = t.mock.method(coda, 'stream');
+  const activation = activate(coda);
+  await t.waitFor(() => activation);
+  assert.equal(pending.phase, 'recover');
+  const share = stream.mock.calls.find(({ arguments: [kind, name] }) => kind === 'friends/session-share@1' && name === 'share').arguments[2];
+  const request = new Request('http://local/status?share=s&holder=h&kind=coda/thread@1&session=t');
+  coda.openStream = async (_, name) => new Response(name);
+  const response = await share(request, { caller: { friend: { rootAuthor: 'ed25519:' + '2'.repeat(64) } } });
+  assert.equal(await response.text(), 'friend-read');
+  assert.ok(streams.includes('friends/session-share@1/read'));
+  assert.ok(operations.includes('coda/agent-runtime-gateway@1/route'));
+});
+
 test('activation clears the retired Claude mirror cache and preserves other plugin state', async t => {
   const h = await host(t);
   t.after(deactivate);
