@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.35.1",
+  "version": "0.36.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 72
+    "coda": 76
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -27,7 +27,8 @@
       "manage",
       "friend-streams",
       "friend-shares",
-      "friend-tunnels"
+      "friend-tunnels",
+      "graph-intake"
     ],
     "friends/graph-sync@1": ["read", "sync"],
     "coda/thread@1": ["read"],
@@ -873,6 +874,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.58.0"
+    "@coda-console/protocol": "6.63.0"
   }
 }
