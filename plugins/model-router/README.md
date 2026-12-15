@@ -113,7 +113,7 @@
 
 好友把模型分享给你之后，它在你这台机器（好友机 D）的 model-router 里就是一个普通的路由叶子，按协议进逻辑组，用起来与本机来源、物理服务一样，不另加限制。
 
-- **要装 friends**：目录与调用都由本机的好友插件（0.39.0 及以上）提供：`package.json` 以 `optionalUses` 申请 `friends/model-share@1` 的 `local-router`（`catalog` 操作与 `call` 流），本插件只调本机那条 `friends/model-share@1` 记录。没装 friends、friends 还没起来或目录读不到时 model-router 照常运行，好友叶子一律按**缺席**处理（引用它们的成员跳过，与叶子表里没有的成员一样），只在原因变了时记一次日志。
+- **要装 friends**：目录与调用都由本机的好友插件（0.40.0 及以上）提供：`package.json` 以 `optionalUses` 申请 `friends/model-share@1` 的 `local-router`（`catalog` 操作与 `call` 流），本插件只调本机那条 `friends/model-share@1` 记录。没装 friends、friends 还没起来或目录读不到时 model-router 照常运行，好友叶子一律按**缺席**处理（引用它们的成员跳过，与叶子表里没有的成员一样），只在原因变了时记一次日志。
 - **投影为叶子**：启动时读一次 friends 的目录，之后由机器记录的周期重读（每 30 秒）顺带触发，不另设定时器；好友目录读得慢也不拖住机器记录的重读，上一次还没读完时不再另发，合并到在途的那一次。每条收到的分享是一个只读叶子：ID 直接沿用 friends 给的稳定叶子 ID（16 位十六进制，不随显示名、网关或授权号变），`kind` 是分享的真实协议（`openai-completions`、`openai-responses`、`anthropic-messages`），型号是目录里的型号 ID（`<叶子 ID>/<上游原 ID>`）。分享新增、撤回后，下一次读取时叶子随之增减。成员型号的长度上限为这 17 个字符的稳定前缀另留出来（上游原 ID 与别的叶子一样至多 200 个字符），更长的型号存不进成员，管理页与 `models` 操作都不列。
 - **按协议进逻辑组**：成员的 `leafId` 填好友叶子的 ID、`model` 填它的型号 ID；好友叶子按自身协议进组，只有组里同协议的接口才选得到它（Chat 分享只进组的 `openai-completions`，依此类推）。客户端分别经本机逻辑模型服务的入口使用：**Claude 走「模型路由 · Anthropic」、Codex 走「模型路由 · OpenAI Responses」、Chat 客户端走「模型路由 · OpenAI Chat」**。好友叶子与持有机都**不做跨协议翻译**：持有机收到的总是分享本身的协议。本机的 Gemini 入口沿用现有的 Gemini→Chat 翻译（在本机完成）后走组的 `openai-completions`，所以也可以用到好友的 Chat 叶子，持有机收到的仍是 Chat 请求。
 - **调用**：选中好友叶子后，路由器经本机 friends 的 `call` 流（`POST <协议路径>?leaf=<叶子 ID>`，路径是 `/chat/completions`、`/responses`、`/messages`）转发，状态码、响应头（含 `Retry-After`）与 SSE 原样透传，客户端走了就取消这次调用。分类、冷却与切换与别的成员同一套：例如持有机拒绝（撤权，friends 答 `403`）按鉴权失败冷却这个额度池、换下一个成员；网关或持有机连不上（`503`）冷却整片叶子；`call` 流开不起来（如 friends 刚卸载）按连接失败处理。
