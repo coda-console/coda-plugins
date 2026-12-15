@@ -305,12 +305,13 @@ function usageList(q, lines, ranking, noPeers) {
         render();
       } }, pinned.includes(row.key) ? '移回其他' : '拉进曲线') : null;
       const label = people ? accordName({ author: row.author, title: row.label }) : labelOf(groupBy, row.key, row.label);
+      const ledger = people ? ranking.entries.find(e => e.author === row.author)?.ledger : null;
       const note = !q.canDrill ? (metric === 'tokens' ? worthOf(row) : tokens(row.totalTokens) + ' Token')
         : metric === 'tokens' ? rowNote(row) : `${tokens(row.totalTokens)} Token · ${metric === 'cost' ? count(row.turns) + ' 回合' : worthOf(row)}`;
       return h('div', { class: row.self ? 'row me' : 'row' },
         h('button', { class: 'drill', disabled: q.metricUnsupported, onclick: q.canDrill ? drill : () => light(row.key) },
           people && h('span', { class: 'rank num' }, String(i + 1)), !q.metricUnsupported && dot(color),
-          h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, label), row.self && row.author ? h('span', { class: 'tag' }, '我') : null),
+          h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, label), row.self && row.author ? h('span', { class: 'tag' }, '我') : null, ledgerTag(ledger)),
             !q.metricUnsupported && h('span', { class: 's num' }, note)),
           h('span', { class: 'amt num' }, q.metricUnsupported ? '—' : format(row.val)), q.canDrill && h('span', { class: 'chev', 'aria-hidden': 'true' })), pin);
     })),
@@ -342,7 +343,7 @@ function usageDetail(cube, mine, data, person, model) {
     if (extra.length) detail = h('ul', { class: 'models' }, extra.map(name => borrowedOnlyRow(name, scope)));
   }
   return h('div', { class: 'detail' }, model && h('h2', {}, modelLabel(model), h('span', {}, data ? '该成员的完整型号统计' : '请求明细')), detail,
-    data && appSection(data.apps, scope), data && person !== 'me' && !data.self && (begging.entries.find(e => e.author === person)?.incomplete || lending.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
+    data && ledgerNote(data.ledger), data && appSection(data.apps, scope), data && person !== 'me' && !data.self && (begging.entries.find(e => e.author === person)?.incomplete || lending.incomplete) ? h('p', { class: 'lend-hint warn' }, PARTIAL) : null);
 }
 
 const PALETTE = [['orange', '#ff9500'], ['green', '#34c759'], ['pink', '#ff2d55'], ['purple', '#bf5af2'], ['teal', '#30b0c7']];
@@ -672,6 +673,12 @@ function lendBoard({ friends, entries, unshared, legacy }) {
 
 // 榜单行的副行：有查不到价的 Token 时写明；全部查不到价，金额位置写「未计价」。
 const rowNote = e => [worthOf(e), `${count(e.turns)} 回合`].join(' · ');
+
+// 本机记账的访客：榜单行标出和回执对账的结果，展开后写本机已记账、已签与未签的 Token（金额一律按本机记账算，回执只对账）。
+const LEDGER = { signed: ['已签', 'in'], unsigned: ['未签', 'out'], partial: ['部分未签', 'out'], mismatch: ['不一致', 'out'] };
+const ledgerTag = ledger => (ledger ? h('span', { class: `btag ${LEDGER[ledger.state][1]}` }, LEDGER[ledger.state][0]) : null);
+const ledgerNote = ledger => (ledger ? h('p', { class: 'hint' }, `本机已记账 ${tokens(ledger.meteredTokens)} · 已签 ${tokens(ledger.signedTokens)} · 未签 ${tokens(ledger.unsignedTokens)}`,
+  ledger.mismatch ? ` · ${ledger.mismatch} 格与回执不一致，以本机记账为准` : '') : null);
 
 // 消耗榜展开人物后，型号列表下面按应用列出带应用标签的消耗（回执里的 `app`，名字取本机插件的显示名、没有就是原应用 ID），点开是分型号的 Token 与金额；
 // 没有应用标签的普通消耗（空 `app`）不列，别的展示不变。名字与型号名都经文本节点渲染。

@@ -4,7 +4,7 @@
   "displayName": "Token 消耗榜",
   "description": "看本机的 Token 用量，并和好友比一比（默认向好友公开）",
   "icon": { "symbol": "chart.bar.fill", "color": "orange" },
-  "version": "0.20.0",
+  "version": "0.21.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -35,13 +35,13 @@
       {
         "name": "token-board/usage@1",
         "title": "Token 用量与分享状态",
-        "description": "各台机器的本机用量（月块日归档与 48 小时曲线）、分享状态、型号价格，以及从好友网关镜像来的好友与自己别的设备的签名记录；Token 消耗榜页面读它们，不逐台发消息。",
+        "description": "各台机器的本机用量（月块日归档与 48 小时曲线）、本机记账的访客与插件用量、分享状态、型号价格，以及从好友网关镜像来的好友与自己别的设备的签名记录；Token 消耗榜页面读它们，不逐台发消息。",
         "spec": {
           "type": "object",
           "required": ["record"],
           "additionalProperties": false,
           "properties": {
-            "record": { "enum": ["usage", "state", "mirror", "prices", "lending", "resource-usage", "plugins"] },
+            "record": { "enum": ["usage", "state", "mirror", "prices", "lending", "resource-usage", "plugins", "metered"] },
             "kind": { "enum": ["coda/token-day", "coda/token-today", "coda/token-lending", "coda/resource-usage"] },
             "id": { "type": "string", "minLength": 1, "maxLength": 256 },
             "author": { "type": ["string", "null"], "pattern": "^ed25519:[0-9a-f]{64}$" },
@@ -55,6 +55,7 @@
             "sig": { "type": "string", "pattern": "^[0-9a-f]+$" },
             "audience": { "type": "array", "items": { "type": "string" } },
             "receiptsIncomplete": { "type": "boolean" },
+            "provider": { "type": ["string", "null"], "pattern": "^[^\\s/]{1,100}$" },
             "names": { "type": "object", "additionalProperties": { "type": "string" } },
             "share": { "type": "boolean" },
             "syncState": {
@@ -142,12 +143,12 @@
             },
             {
               "title": "这台的状态",
-              "description": "这台机器的同步状态：默认公开（0.18.0 起 share 固定为 true、withdrawal 固定为 null，两个字段留着是为了读空间里还没升级的旧机写出的状态：它们可能是关着分享、还有没撤回完的记录）、同步状态、上次同步成功的时刻（毫秒，没有为 null）、要人处理的同步错误（没有为 null）、本机的好友身份，以及好友网关里的好友身份。",
+              "description": "这台机器的同步状态（provider 是本机记账生效时这台作为提供方的来源 ID，旧版没有）：默认公开（0.18.0 起 share 固定为 true、withdrawal 固定为 null，两个字段留着是为了读空间里还没升级的旧机写出的状态：它们可能是关着分享、还有没撤回完的记录）、同步状态、上次同步成功的时刻（毫秒，没有为 null）、要人处理的同步错误（没有为 null）、本机的好友身份，以及好友网关里的好友身份。",
               "required": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends"],
               "properties": {
                 "record": { "const": "state" }
               },
-              "propertyNames": { "enum": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends", "receiptsIncomplete"] }
+              "propertyNames": { "enum": ["record", "share", "syncState", "lastSyncAt", "error", "withdrawal", "author", "friends", "receiptsIncomplete", "provider"] }
             },
             {
               "title": "镜像的签名记录",
@@ -169,6 +170,25 @@
                 "kind": { "const": "coda/resource-usage" }
               },
               "propertyNames": { "enum": ["record", "author", "kind", "id", "version", "sig", "audience", "body"] }
+            },
+            {
+              "title": "本机记账",
+              "description": "这台作为提供方已记账、却不在本机用量记录里的用量（只在本机目录里，不发给好友）：Agent 轮次桶里的访客（回不回签都算），与宿主支持时的插件自报桶。按（UTC 日, 人）一条：provider 是这台的来源 ID（提供机回执里的 provider），person 是访客的根身份，null 是机主名下；每项是一个应用（app，插件自报）或 Agent（agent，访客的轮次）下的一个型号身份（model 的 i、a、s、u、m），slots 是 [30 分钟槽起点, input, output, cacheRead, cacheWrite, 回合, 已上报回合]（放不下时折成整日一槽并合并小型号）。author 是写它时的本机作者，sourceId 同本机用量记录。",
+              "required": ["record", "author", "sourceId", "body"],
+              "properties": {
+                "record": { "const": "metered" },
+                "body": {
+                  "required": ["v", "provider", "day", "person", "items"],
+                  "properties": {
+                    "v": { "const": 1 },
+                    "provider": { "type": "string" },
+                    "day": { "type": "string" },
+                    "person": { "type": ["string", "null"] },
+                    "items": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              },
+              "propertyNames": { "enum": ["record", "author", "sourceId", "body"] }
             },
             {
               "title": "插件显示名",
