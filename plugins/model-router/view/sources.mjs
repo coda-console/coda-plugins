@@ -7,6 +7,7 @@
 // 目标从机器列表里消失时，下拉标出它不可用，「新建 Source」、新建、测试、拉型号一律不发，直到它回来或人另选。
 // 同一持有机上同一 id 的保存与删除互斥（按持有机 + id 认，别机的同名来源不受影响）。删除一律是条件删除：绑定确认时看到的持有机、id 与配置版本，版本对不上持有机回 409、什么也没动。
 // 明确拒绝只证明那一次没写。有未决请求时，原机当前版本必须高于所有未决删除目标，才能零写入保留。
+// 总览末尾另有只读的「好友分享」分组：锚点收到的好友模型分享（显示名、协议、型号、来自哪位好友），不能编辑或删除。
 // 外来文字（名称、地址、型号、错误）只经 textContent / 文本节点渲染。
 import { AUTH_MODES, CAPABILITIES, NON_FINITE, PROTOCOLS, extraBodyProblem, normalizeSource, publicConfig } from '../lib/protocols.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
@@ -23,6 +24,8 @@ export const SUFFIXES = {
 };
 export const directPath = source => `/v1/records/model-router%2Fsource@1/${source.recordId}/streams/direct${SUFFIXES[source.protocol]}`;
 
+// 好友分享来自哪位好友：签发人根身份的前 8 位（完整的放在 title 里）。
+const friendOf = friend => `好友 ${friend.issuerRoot.slice(0, 8)}`;
 const AUTH_LABELS = { default: '协议默认', bearer: 'Bearer 令牌', header: '自定义请求头', none: '免鉴权' };
 const CAP_LABELS = { text: '文本', structured: '结构化', vision: '视觉', decision: '决策' };
 // 好友授权（coda/resource-grant@1）按记录 ID 认，记录 ID 由持有机与来源 id 决定：页面查不到有没有授权，删除确认一律提示。
@@ -80,8 +83,8 @@ const jsonObject = (text, label) => {
   return value;
 };
 
-// nodes()：已知节点（{ owner, name, local }）；sources()：锚点 status 里全空间的 Source 摘要；refresh()：重读锚点 status 并重画。
-export function createSources({ nodes, sources, refresh }) {
+// nodes()：已知节点（{ owner, name, local }）；sources()：锚点 status 里全空间的 Source 摘要；friends()：锚点收到的好友分享；refresh()：重读锚点 status 并重画。
+export function createSources({ nodes, sources, friends, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Map(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 已见配置版本与最近一次测试或拉型号；等二次确认的删除（持有机/id → 打开确认时那一版的快照，刷新换了版本也不换绑）；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
@@ -722,7 +725,14 @@ export function createSources({ nodes, sources, refresh }) {
       all.length ? places.map(owner => {
         const group = all.filter(source => source.owner === owner).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
         return h('div', { class: 'place' }, h('h3', {}, group[0].location, group[0].local ? tag('本机') : null, group[0].offline ? tag('离线', 'warn') : null), group.map(source => sourceCard(source, inline.get(rowKey(source)) === source)));
-      }) : empty(shelf.length ? '空间目录里还没有已发布的来源。' : '空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'));
+      }) : empty(shelf.length ? '空间目录里还没有已发布的来源。' : '空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'),
+      friends().length ? h('div', { class: 'place friends' }, h('h3', {}, '好友分享', tag('只读')), friends().map(friendCard)) : null);
+  }
+  function friendCard(friend) {
+    const names = friend.models.map(model => model.displayName);
+    return h('div', { class: 'card friend' },
+      h('div', { class: 'line' }, h('span', { class: 'who truncate' }, friend.displayName, tag(PROTOCOL_LABELS[friend.api] ?? friend.api)), h('span', { class: 'tags', title: friend.issuerRoot }, tag(friendOf(friend)))),
+      h('p', { class: 'secondary small' }, names.length ? modelsText(names) : '还没有型号'));
   }
   function drawManage() {
     const owner = chosen(), list = lists.get(owner), gone = Boolean(owner) && !present(owner), options = listed(), missing = unlisted().filter(item => item.owner === owner).length;
