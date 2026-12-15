@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -120,6 +120,48 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
   assert.deepEqual(latest.models, catalog.models);
   assert.equal(probeDirs.length, 1);
   assert.equal(existsSync(probeDirs[0]), false);
+});
+
+test('with the clean room experiment on, the readiness says so of an agy the release gate did not verify, and logs it', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-unverified-'));
+  const agy = join(dir, 'agy');
+  await writeFile(agy, 'an agy the gate never saw');
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
+    settings: { 'antigravity.cleanroom': true } });
+  host.coda.spawn = (command, args) => {
+    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy }) }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
+    return child;
+  };
+  const warned = t.mock.method(console, 'warn', () => {});
+  t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  let latest;
+  const published = [];
+  const coda = { ...host.coda, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    if (ref.kind === runtime && body.spec.readiness) published.push(latest = body.spec.readiness);
+    return result;
+  } };
+  await activate(coda, { recheckLogin: async () => fixtureToken, launch: (run, options) => start(run, {
+    ...options, executable: () => process.execPath, login: async () => fixtureToken,
+    spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('fixture.mjs', import.meta.url)), 'acp'], options),
+  }) });
+  const until = async check => { for (let n = 0; n < 300 && !check(); n++) await delay(10); assert.ok(check(), JSON.stringify(latest)); };
+  // Started as usual: the catalog is ready, the reason beside it says the agy was not verified.
+  await until(() => latest?.catalog.state === 'ready');
+  assert.deepEqual(latest.catalog, { state: 'ready', reason: 'agy 版本未经门禁验证' });
+  assert.equal(latest.credentials.state, 'ready');
+  const sha256 = createHash('sha256').update('an agy the gate never saw').digest('hex');
+  const said = `净室实验：agy 版本未经门禁验证（${await realpath(agy)}，SHA-256 ${sha256}）`;
+  assert.ok(warned.mock.calls.some(call => call.arguments[0] === said));
+  // Off, nothing is said; on again, it is said again.
+  await host.setSettings({ 'antigravity.cleanroom': false });
+  await until(() => latest.catalog.reason === undefined);
+  assert.deepEqual(latest.catalog, { state: 'ready' });
+  await host.setSettings({ 'antigravity.cleanroom': true });
+  await until(() => latest.catalog.reason !== undefined);
+  assert.deepEqual(latest.catalog, { state: 'ready', reason: 'agy 版本未经门禁验证' });
 });
 
 test('the friend runtime reads the CLI binding from the plugin process', async t => {

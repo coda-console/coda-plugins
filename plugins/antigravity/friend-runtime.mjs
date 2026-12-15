@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
-import { GUEST_CWD, launchCleanroom, stopCleanroom } from './agent/cleanroom.mjs';
+import { agyDigest, gateVerified, GUEST_CWD, launchCleanroom, stopCleanroom, UNVERIFIED } from './agent/cleanroom.mjs';
 import { endedError } from './agent/exit.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
 import { cleanFiles, eagerTools, killSealed, launchSealed, listedWhole, prepare, readLogin as readCredential, required, retryBudget, rpc,
@@ -81,15 +81,21 @@ export async function activate(coda, { launch = start, readyMs, recheckLogin = r
     await rm(join(root, 'friend-sessions', grant), { recursive: true, force: true });
     return {};
   });
+  // With the clean room experiment on, what the readiness says of an agy the release gate did not verify (cleanroom.mjs).
+  const unverified = async signal => {
+    if ((await coda.settings.get())['antigravity.cleanroom'] !== true) return null;
+    const binary = await executable(signal);
+    const agy = binary && await realpath(binary);
+    return agy && !await gateVerified(agy, await agyDigest(agy, join(root, 'cleanroom-agy-sha256.json'))) ? UNVERIFIED : null;
+  };
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
     async discoverCatalog(signal, previous) {
       // Once ACP supplied a catalog, recheck login without opening another agy session.
-      if (previous) {
-        const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
-        return { ...previous, credentials };
-      }
-      return discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+      const result = previous
+        ? { ...previous, credentials: await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error') }
+        : await discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
+      return { ...result, notice: await unverified(signal).catch(() => null) };
     },
   });
   dispose = () => {
@@ -175,11 +181,16 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           if (Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
             delete run.initializeId;
             sealedCapabilities(value.result);
-            // A clean room session's HOME is a new one each time, gone with it: none can be resumed.
+            // A clean room session's HOME is a new one each time, gone with it: none can be resumed or loaded, in camel case or in
+            // the snake case agy declares each capability in again.
             if (run.cleanroom) {
               const capabilities = value.result.agentCapabilities;
               capabilities.loadSession = false;
-              delete capabilities.sessionCapabilities?.resume;
+              if ('load_session' in capabilities) capabilities.load_session = false;
+              for (const key of ['sessionCapabilities', 'session_capabilities']) {
+                delete capabilities[key]?.resume;
+                delete capabilities[key]?.load;
+              }
             }
           }
           // An opening that failed for its tools was answered by that failure: whatever agy says of it is not passed on.
