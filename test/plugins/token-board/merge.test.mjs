@@ -5,7 +5,7 @@ import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
 import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
 import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, mirrorDay, mirrorLending, mirrorOf, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorDay, mirrorLending, mirrorOf, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
 
 const WINDOW = { from: DAY, to: NOW + 1 };
 const inputOf = (summary, author) => summary.board.entries.find(entry => entry.author === author)?.input;
@@ -821,4 +821,88 @@ test('进行中的 UTC 日早晨仍计入当天归档，结束后右界未过中
   }
   assert.equal(summarize(entries, WINDOW).mine.input, 99);
   assert.equal(summarize(entries, { ...WINDOW, now: DAY + DAYS }).mine.input, 0);
+});
+
+// ——— 本机记账：提供方已记账的访客与插件自报用量，回执只对账 ———
+
+const GUEST = `ed25519:${'e'.repeat(64)}`;
+const guestBucket = (start, input, over = {}) => ({ start, person: GUEST, agent: 'label-guide', service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1, ...over });
+const appBucket = (start, input, person = '', app = 'eggclaw-label') => ({ start, person, agent: '', app, service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 });
+const SLOT = DAY + 2 * SLOT_MS;
+// 消费方签的回执：provider 是提供机来源 ID，一格 [槽起点, input, 0, 0, 0]。
+const receiptOf = (author, provider, input, { app = '', slot = SLOT, version = 1, sig = 'aa' } = {}) => ({ author, kind: 'coda/resource-usage', id: `${provider}/2026-11-20`, version, sig, audience: ['public'],
+  body: { v: 1, provider, day: '2026-11-20', unit: 'token', items: [{ app, model: { i: 'openai-responses', a: 'gpt-5' }, slots: [[slot, input, 0, 0, 0]] }] } });
+const ledgerBoard = (...rest) => summarize([stateOf(X, { author: A, provider: 'x' }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), pluginsOf(X, { 'eggclaw-label': '小蛋标注' }), ...rest], WINDOW);
+const entryOf = (summary, author) => summary.board.entries.find(entry => entry.author === author);
+
+test('本机记账：访客没签回的 Agent 轮次按本机记账以访客身份上榜（不在好友里也上榜）；机主自己的行与之前一致', () => {
+  const before = ledgerBoard();
+  const summary = ledgerBoard(...meteredOf(X, { author: A, sourceId: 'x', buckets: [guestBucket(SLOT, 700)] }));
+  const guest = entryOf(summary, GUEST);
+  assert.equal(guest.totalTokens, 700);
+  assert.deepEqual(guest.models[0].agents.map(agent => [agent.agent, agent.totalTokens]), [['label-guide', 700]], '按 Agent 展示');
+  assert.equal(guest.apps, undefined, 'Agent 轮次没有应用标签');
+  assert.deepEqual(guest.ledger, { meteredTokens: 700, signedTokens: 0, unsignedTokens: 700, mismatch: 0, state: 'unsigned' });
+  assert.equal(summary.board.friends, 0, '访客不改好友数');
+  assert.deepEqual([entryOf(summary, A).totalTokens, summary.mine.totalTokens], [entryOf(before, A).totalTokens, before.mine.totalTokens], '机主自己的行不变');
+});
+
+test('本机记账：插件自报按插件 ID 归属——person 为空记作机主名下的插件后台用量（进「我」与本人行的应用），非空的归该访客', () => {
+  const summary = ledgerBoard(...meteredOf(X, { author: A, sourceId: 'x', buckets: [appBucket(SLOT, 300), appBucket(SLOT, 40, GUEST)] }));
+  const self = entryOf(summary, A), guest = entryOf(summary, GUEST);
+  assert.equal(self.totalTokens, 100 + 300);
+  assert.deepEqual(self.apps.map(app => [app.app, app.name, app.totalTokens]), [['eggclaw-label', '小蛋标注', 300]]);
+  assert.equal(summary.mine.totalTokens, 100 + 300, '「我」也含机主名下的插件自报');
+  assert.deepEqual(summary.mine.apps.map(app => [app.name, app.totalTokens]), [['小蛋标注', 300]]);
+  assert.deepEqual(guest.apps.map(app => [app.name, app.totalTokens]), [['小蛋标注', 40]]);
+  assert.equal(guest.ledger.state, 'unsigned');
+  // 没有好友网关（本机没有作者）：机主名下的插件自报只进「我」，cube 里记在 me 下、应用维度是插件名。
+  const anonymous = summarize([stateOf(X, { provider: 'x' }), ...usageOf(X, { author: null, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), pluginsOf(X, { 'eggclaw-label': '小蛋标注' }),
+    ...meteredOf(X, { sourceId: 'x', buckets: [appBucket(SLOT, 300)] })], { ...WINDOW, range: 'today' });
+  assert.equal(anonymous.mine.totalTokens, 400);
+  assert.deepEqual(anonymous.cube.facts.filter(fact => fact.person === 'me').map(fact => [fact.agent, fact.input]).sort(), [['claude', 100], ['小蛋标注', 300]]);
+});
+
+test('本机记账：本机提供的用量与同键回执、好友镜像的同一笔不重复计——金额以记账为准，回执只标已签；数不同的标不一致；非本机提供的回执照旧计入', () => {
+  const metered = meteredOf(X, { author: A, sourceId: 'x', buckets: [guestBucket(SLOT, 700)] });
+  // 同一格的本地回执与好友镜像（同一笔，按作者、kind、id 去重）：已签，不再相加。
+  const signed = ledgerBoard(...metered, resourceUsageOf(X, receiptOf(GUEST, 'x', 700)), mirrorOf(X, { ...receiptOf(GUEST, 'x', 700), version: 1 }));
+  assert.equal(entryOf(signed, GUEST).totalTokens, 700);
+  assert.deepEqual(entryOf(signed, GUEST).ledger, { meteredTokens: 700, signedTokens: 700, unsignedTokens: 0, mismatch: 0, state: 'signed' });
+  // 回执数与记账数不同：以记账为准，标不一致。
+  const odd = ledgerBoard(...metered, resourceUsageOf(X, receiptOf(GUEST, 'x', 650)));
+  assert.equal(entryOf(odd, GUEST).totalTokens, 700);
+  assert.deepEqual([entryOf(odd, GUEST).ledger.mismatch, entryOf(odd, GUEST).ledger.state], [1, 'mismatch']);
+  // 别的机器（provider 不是本机记账的）的回执照旧计入，按应用列出。
+  const elsewhere = ledgerBoard(...metered, mirrorOf(X, { ...receiptOf(GUEST, 'phone', 55, { app: 'eggclaw-label' }) }));
+  assert.equal(entryOf(elsewhere, GUEST).totalTokens, 700 + 55);
+  assert.deepEqual(entryOf(elsewhere, GUEST).apps.map(app => [app.name, app.totalTokens]), [['小蛋标注', 55]]);
+  assert.equal(entryOf(elsewhere, GUEST).ledger.state, 'unsigned', '别处的回执不参与这台的对账');
+});
+
+test('本机记账：状态里声明了 provider 的设备，即使这个窗口里没有访客记账行，它的本机回执也只对账不相加；没升级的设备（状态没有 provider、没有记账）回执照旧计入', () => {
+  const receipt = resourceUsageOf(X, receiptOf(GUEST, 'prov', 80, { app: 'eggclaw-label' }));
+  assert.equal(entryOf(ledgerBoard(receipt), GUEST), undefined, '本机提供的回执不再单独上榜');
+  const old = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), receipt], WINDOW);
+  assert.equal(entryOf(old, GUEST).totalTokens, 80);
+});
+
+test('本机记账：服务标识不是 coda:// 引用（decisions、model-router/source@1/…）时，本机记账与回执按同一服务键对账，全额签名的标已签', () => {
+  const services = ['decisions', 'model-router/source@1/bec3d897-271d-4c59-a613-cbdf196cccc3'];
+  const metered = meteredOf(X, { author: A, sourceId: 'x', buckets: services.map(service => guestBucket(SLOT, 700, { service })) });
+  const receipt = { ...receiptOf(GUEST, 'x', 700) };
+  receipt.body = { ...receipt.body, items: services.map(i => ({ app: '', model: { i, a: 'gpt-5' }, slots: [[SLOT, 700, 0, 0, 0]] })) };
+  const guest = entryOf(ledgerBoard(...metered, resourceUsageOf(X, receipt)), GUEST);
+  assert.equal(guest.totalTokens, 1400, '金额仍按本机记账');
+  assert.deepEqual(guest.ledger, { meteredTokens: 1400, signedTokens: 1400, unsignedTokens: 0, mismatch: 0, state: 'signed' });
+});
+
+test('本机记账：同型号映射只在本机记账里，对账按模型身份（不含 u）比较，映射后的名字不造成不一致；价格与型号归并沿用 costOf 与 modelName', () => {
+  const metered = meteredOf(X, { author: A, sourceId: 'x', buckets: [{ ...guestBucket(SLOT, 700), same: 'deepseek-v4.1-flash' }] });
+  const summary = summarize([stateOf(X, { author: A, provider: 'x' }), ...metered, resourceUsageOf(X, receiptOf(GUEST, 'x', 700)), pricesOf(X, { 'deepseek-v4.1-flash': [1000, 0, 0, 0] })], { ...WINDOW, prices: mergePrices([{ source: 'litellm', fetchedAt: 1, models: { 'deepseek-v4.1-flash': [1000, 0, 0, 0] } }]) });
+  const guest = entryOf(summary, GUEST);
+  assert.equal(guest.ledger.state, 'signed');
+  assert.deepEqual(guest.models.map(model => [model.model, model.totalTokens]), [['deepseek-v4.1-flash', 700]]);
+  assert.ok(Math.abs(guest.cost - 0.7) < 1e-9);
+  assert.ok(usedModels(metered.map(entry => entry.spec)).has('deepseek-v4.1-flash'), '价格记录也查本机记账里的型号');
 });

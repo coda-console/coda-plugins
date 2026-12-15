@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { FakeNode, deferred, flush, openPage } from '../view-dom.mjs';
-import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, mirrorLending, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, lendingBodyOf, lendingOf, lendingUsageOf, meteredOf, mirrorLending, mirrorToday, pluginsOf, pricesOf, resourceUsageOf, stateOf, usageOf } from './boards.mjs';
 
 process.env.TZ = 'UTC';
 const KIND = 'token-board/usage@1';
@@ -1257,6 +1257,30 @@ test('WebView 没有 Node 的 Buffer：带签认回执的榜单照常渲染，�
   page.all(n => n.tag === 'button', row)[0].fire('click');
   await flush();
   assert.ok(page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注') && n.textContent.includes('1.00K')).length === 1);
+});
+
+test('本机记账：访客行标「已签」「未签」，展开写本机已记账、已签、未签；机主名下的插件后台用量在本人行的应用里显示插件名', async t => {
+  const SLOT = DAY + 3_600_000, D = `ed25519:${'d'.repeat(64)}`;
+  const guest = (person, input) => ({ start: SLOT, person, agent: 'label-guide', service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 });
+  const plugin = { start: SLOT, person: '', agent: '', app: 'eggclaw-label', service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', input: 300, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 };
+  const receipt = resourceUsageOf(X, { author: C, kind: 'coda/resource-usage', id: 'x/2026-11-20', version: 1, sig: 'aa', body: { v: 1, provider: 'x', day: '2026-11-20', unit: 'token', items: [
+    { app: '', model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[SLOT, 2000, 0, 0, 0]] }] } });
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [], provider: 'x' }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }),
+    ...meteredOf(X, { author: A, sourceId: 'x', buckets: [guest(C, 2000), guest(D, 500), plugin] }), receipt, pluginsOf(X, { 'eggclaw-label': '小蛋标注' })]);
+  const rowOf = text => rowsOf(page).find(row => row.textContent.includes(text));
+  const tagsOf = row => page.all(n => n.attrs?.class?.startsWith('btag'), row).map(n => n.textContent);
+  const signed = rowOf('2.00K'), unsigned = rowOf('500');
+  assert.deepEqual([tagsOf(signed), tagsOf(unsigned)], [['已签'], ['未签']], '回执与记账同数的已签，没回执的未签；金额都按本机记账');
+  assert.deepEqual(tagsOf(rowOf('我')), [], '本人行不带对账标记');
+  page.all(n => n.tag === 'button', unsigned)[0].fire('click');
+  await flush();
+  assert.ok(page.text().includes('本机已记账 500 · 已签 0 · 未签 500'));
+  page.button('重置').click();
+  await flush();
+  page.all(n => n.tag === 'button', rowOf('我'))[0].fire('click');
+  await flush();
+  const head = page.all(n => n.tag === 'button' && n.textContent.includes('小蛋标注'))[0];
+  assert.ok(head && head.textContent.includes('300'), '插件后台用量按插件名列在本人的应用里');
 });
 
 // ——— 好友发来的直接对端（借自谁、借给谁、经手谁）———

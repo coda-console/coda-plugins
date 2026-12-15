@@ -5,7 +5,8 @@
 // - usage：一台机器的本机用量（月块日归档的一块，或 48 小时曲线），带作者、sourceId 与弃用的旧来源 ID；
 // - state：这台的同步状态、本机作者与好友网关给的好友作者；
 // - mirror：好友与自己别的设备的签名记录（kind、id、version、body），各台镜像来的可能是同一条的不同版本；
-// - lending：这台和好友之间的借用（lending.mjs），各台各算各的执行记录，页面合起来按时间窗取。
+// - lending：这台和好友之间的借用（lending.mjs），各台各算各的执行记录，页面合起来按时间窗取；
+// - metered：一台提供机自己记账的、不在 usage 里的用量（访客的 Agent 轮次与插件自报），只在目录里，见 summarize 的说明。
 // 「我」是各台 usage 的合计（不分作者）。好友榜每个（作者, sourceId）只算一次：有那台本机用量记录的用本机的，否则取各台镜像里
 // （作者, kind, id）版本最大的一条；同一作者下 retired 的旧来源一律不要；窗口的拼法在 aggregateLeaderboard 里。
 // 已知边界：好友撤回记录后，还没同步到的那台会让旧数多显示一会儿，不处理。
@@ -14,7 +15,7 @@ import { identityTitles } from 'coda-view://lib/v1/accord.js';
 import { HOUR_MS } from './time-window.mjs';
 import { costOf } from './prices.mjs';
 import { summarizeLending } from './lending.mjs';
-import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, PEER_KEY, readArchiveRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
+import { aggregateLeaderboard, compareEntries, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, LENDING_SYNC_KIND, lendingModels, liveReceipts, modelName, PEER_KEY, readArchiveRecord, readMeteredRecord, readTodayRecord, readLendingRecord, RESOURCE_USAGE_KIND, serviceKey, sourceOf, Tally, TODAY_CURVE_KIND, trendBuckets } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
 const keyOf = (...parts) => JSON.stringify(parts);
@@ -22,6 +23,20 @@ const keyOf = (...parts) => JSON.stringify(parts);
 const asRecord = (spec, author, version) => ({ author, kind: spec.kind, id: spec.id, version, body: spec.body });
 // 撤回留下的空记录体：好友撤回了就是没分享。
 const withdrawn = spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body);
+// 一台设备的稳定标识：目录条目的持有方，没有取来源 ID，再没有取展示名。
+const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
+const tokensOf = row => row.input + row.output + row.cacheRead + row.cacheWrite;
+// 对账格：同一提供方、同一人、同一模型身份（不含本机的同型号映射，回执里没有它；服务键两边都过 serviceKey）、同一 30 分钟槽。
+const cellOf = (provider, person, row) => keyOf(provider, person, serviceKey(row.api), row.asked ?? null, row.served ?? null, row.model ?? null, row.start);
+// 每个按应用分的汇总并成一份（多台设备的同一应用相加）。
+function mergeApps(lists) {
+  const byApp = new Map();
+  for (const app of lists.flat()) {
+    if (!byApp.has(app.app)) byApp.set(app.app, new Tally());
+    for (const model of app.models) byApp.get(app.app).addModel(model);
+  }
+  return [...byApp].map(([app, tally]) => ({ app, ...tally.result() })).sort((a, b) => b.totalTokens - a.totalTokens || (a.app < b.app ? -1 : a.app > b.app ? 1 : 0));
+}
 
 // 金额：价格表 `prices`（mergePrices 的结果）按型号名查价；查不到价的型号金额记 0，它的 Token 记在 unpricedTokens 上，合计只加查得到价的部分。
 // 每个型号行连同名下的请求来源、Agent、设备各行都带 `cost`（美元）与 `unpricedTokens`；一个人（或「我」）的合计是各型号行之和。
@@ -134,6 +149,12 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
  *   槽位并入时间窗合计、金额与趋势；榜单每项另带 `apps`（有应用标签或回执时才有）：按 `app` 汇总 `{ app, name, ...合计与分模型 }`，`name` 取插件记录里的显示名、没有就是 `app` 本身，空串 `app` 是普通会话；
  * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画页脚；
  * - `lending`：时间窗里和好友之间的借用（lending.mjs 的 summarizeLending），不改上面任何合计。
+ * - 本机记账（`metered` 记录，readMeteredRecord）：各台提供机按自己的账本计入访客的 Agent 轮次与插件自报用量，**回不回签都算**。访客（`person`）按身份上榜（同回执作者，不改好友数），
+ *   `person` 为 null 的是机主名下的插件自报：并进「我」（`mine`，另带 `apps`）与记录作者（写它时的本机作者）的榜单行，按插件 ID 列进 `apps`。
+ *   **本机提供**的判定：回执的 `provider`（提供机来源 ID）等于目录里某条本机记账的 `provider` 或某台状态记录声明的 `provider`（本机记账已生效，没有访客也算），
+ *   或这条回执是某台本机记账已生效的设备从自己的提供机（`coda/usage@1` 的 `receipts`）读来的；
+ *   这样的回执（本地的与好友镜像来的同一笔）金额一律不再相加，只用来对账：每位访客带 `ledger` `{ meteredTokens, signedTokens, unsignedTokens, mismatch, state }`
+ *   （已记账、已签、没有回执的格子的已记账 Token、回执数与记账数不同的格子数；`state` 是 signed、unsigned、partial 或 mismatch）。别的提供方的回执照旧计入。
  * - `titles`：榜上的作者、签认回执作者、这台借用里的好友与三榜（含 transit）里出现的全部直接对端一起消歧一次的展示名 `Map<公钥, '昵称 #尾号'>`（第三方对端只在这里有名字，不进榜单）；`selves` 是这台各机身份（状态记录的作者）的集合，直接对端命中它就是「我」。
  * - `charity`（慈善榜，按 originOut 借出）与 `begging`（乞讨榜，按 finalIn 借入）：`{ friends, entries, unshared, legacy, mine }`，数据来自 `coda/token-lending` v1（同消耗榜的取舍；本机没有它的机器退而用自己的 lending 记录，不双计）。
  *   `entries` 是有借用汇总的人（含「我」，0 也是真实的 0），按 Token、回合、作者排名，每项带 `rank`、`author`、`displayId`、`self`、合计（含 `cost`、`unpricedTokens`、`models`、`incomplete`）与独立的 `transit`（经手转借的明细，同结构，不影响名次与合计）；
@@ -144,14 +165,15 @@ function aggregate(records, authors, { from, to, now, bucketOf }, receipts = [],
  *   `mine` 是各台本机的合计（同结构，也带 `transit`），`available` 表示本机至少有一个借用来源（可读到的空汇总或 lending 记录），为 false 时合计的 0 不是真实的 0。借用汇总不进上面的消耗榜与「我」。
  */
 export function summarize(entries, { from, to, prices = {}, range, now = to - 1 }) {
-  const states = [], usage = [], mirrors = [], lending = [], lendingUsage = [], lendingMirrors = [], lendingEntries = [], receiptRecords = [], pluginNames = new Map();
+  const states = [], usage = [], mirrors = [], lending = [], lendingUsage = [], lendingMirrors = [], lendingEntries = [], receiptRecords = [], localReceipts = [], meteredEntries = [], pluginNames = new Map();
   for (const entry of entries) {
     const record = entry.spec?.record;
     if (record === 'state') states.push(entry);
     else if (record === 'usage') (entry.spec.kind === LENDING_SYNC_KIND ? lendingUsage : usage).push(entry);
     else if (record === 'mirror' && entry.spec.kind === LENDING_SYNC_KIND) lendingMirrors.push(entry.spec);
     else if (record === 'mirror' && [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND].includes(entry.spec.kind)) mirrors.push(entry.spec);
-    else if (record === 'resource-usage' || (record === 'mirror' && entry.spec.kind === RESOURCE_USAGE_KIND)) receiptRecords.push(entry.spec);
+    else if (record === 'resource-usage' || (record === 'mirror' && entry.spec.kind === RESOURCE_USAGE_KIND)) { receiptRecords.push(entry.spec); if (record === 'resource-usage') localReceipts.push(entry); }
+    else if (record === 'metered') meteredEntries.push(entry);
     else if (record === 'plugins') { for (const [id, name] of Object.entries(entry.spec.names ?? {})) if (typeof name === 'string' && name) pluginNames.set(id, name); }
     else if (record === 'lending') { lending.push(entry.spec.body); lendingEntries.push(entry); }
   }
@@ -168,6 +190,16 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     return !local.has(source) && !retired.has(source) && !withdrawn(spec);
   });
 
+  // 本机记账：同一（提供方, 日, 人）只取一条。
+  const ledgers = new Map();
+  for (const entry of meteredEntries) { const read = readMeteredRecord(entry.spec); if (read) ledgers.set(keyOf(read.provider, read.day, read.person), { entry, read }); }
+  // 本机记账生效的设备（有记账记录，或状态里声明了 provider：没有访客的那台也算），与它们作为提供方的来源 ID。
+  const declared = states.filter(({ spec }) => typeof spec.provider === 'string' && spec.provider);
+  const meteredDevices = new Set([...[...ledgers.values()].map(({ entry }) => deviceOf(entry)), ...declared.map(deviceOf)]);
+  const ledgered = new Set([...[...ledgers.values()].map(({ read }) => read.provider), ...declared.map(({ spec }) => spec.provider),
+    ...localReceipts.filter(entry => meteredDevices.has(deviceOf(entry)) && typeof entry.spec.body?.provider === 'string').map(entry => entry.spec.body.provider)]);
+  const ownLedger = Map.groupBy([...ledgers.values()].filter(({ read }) => read.person === null), ({ entry }) => String(deviceOf(entry)));
+
   const coverage = directoryCoverage([...usage.map(entry => entry.spec), ...remote]);
   const { earliestDayStart, earliestCurveStart } = coverage;
   const short = to - from <= 48 * HOUR_MS;
@@ -180,7 +212,7 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   // 「我」按机器各算一遍（各自的窗口去重与回合归因），再把各台的型号行并成总计：设备明细与型号总计出自同一份结果，Token 与回合完全守恒。
   // 按稳定的设备标识（owner、没有就取来源 ID，再没有取展示名）分组，展示名只是标签，不当分组键；重名的设备在展示名后加设备标识的尾部区分，
   // 标签避开所有不重名设备的原名和已生成的标签：尾号相撞就向左加位，加到整个标识仍相撞再加编号。
-  const byDevice = Map.groupBy(usage, entry => entry.owner || entry.spec.sourceId || entry.location), tally = new Tally(trend?.indexOf), perModel = new Map();
+  const byDevice = Map.groupBy(usage, deviceOf), tally = new Tally(trend?.indexOf), perModel = new Map(), mineApps = [];
   const devices = [...byDevice].map(([device, group]) => ({ id: String(device), group, name: group[0].location }));
   const nameCount = Map.groupBy(devices, device => device.name);
   const taken = new Set(devices.filter(device => nameCount.get(device.name).length === 1).map(device => device.name));
@@ -205,9 +237,11 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   }
   for (const { id, machine, group } of machines) {
     for (const { spec } of group) if (selves.has(spec.author)) devicesBySource.set(keyOf(spec.author, spec.sourceId), id);
-    const fallback = trend && !selves.size ? (_, source, row) => collect('me', id, row) : undefined;
-    const own = aggregate(group.map(({ spec }) => asRecord(spec, ALL, 0)), [ALL], window, [], fallback).entries[0];
+    const fallback = trend && !selves.size ? (_, source, row, app) => collect('me', id, row, app) : undefined;
+    // 这台机主名下的插件自报（本机记账里 person 为 null 的）一起算进「我」。
+    const own = aggregate(group.map(({ spec }) => asRecord(spec, ALL, 0)), [ALL], window, (ownLedger.get(id) ?? []).map(({ read }) => ({ author: ALL, read })), fallback).entries[0];
     tally.addSeries(own.series);
+    if (own.apps) mineApps.push(own.apps);
     for (const model of own.models) {
       tally.addModel(model);
       if (!machine || !(model.totalTokens > 0 || model.turns > 0)) continue;
@@ -217,7 +251,9 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   }
   const totals = tally.result();
   const byUse = (a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
+  const apps = mergeApps(mineApps).map(app => ({ ...withTotals(app, prices), name: pluginNames.get(app.app) ?? app.app }));
   const mine = withTotals({ machines: machines.map(({ machine }) => machine), ...totals, models: totals.models.map(model => ({ ...model, machines: (perModel.get(model.model) ?? []).sort(byUse) })) }, prices);
+  if (apps.length) mine.apps = apps;
 
   const authors = [...new Set([...selves, ...states.flatMap(({ spec }) => spec.friends)])];
   const records = [...usage.filter(({ spec }) => spec.author).map(({ spec }) => asRecord(spec, spec.author, 0)), ...remote.map(spec => asRecord(spec, spec.author, spec.version))];
@@ -225,7 +261,6 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   // 本机的机器有非空的 lending 明细就用它（型号没被并成 other，能展开、能计价），这台的借用汇总只用来屏蔽同源镜像、并入没读全的标记；
   // 没有明细行的（可读到的空借用）仍用借用汇总确认真实的 0；本机没有借用汇总的机器（没装好友插件、旧版本）也用自己的 lending 记录，不双计。
   const lendingRead = (spec, local) => { const read = readLendingRecord(spec); return read && { ...read, author: spec.author, version: spec.version ?? 0, id: spec.id, local }; };
-  const deviceOf = entry => entry.owner || entry.spec.sourceId || entry.location;
   // 读不懂的本机 lending 记录（normalized 不是布尔、models 不是数组）先剔除：它既不屏蔽同设备合法的借用汇总，也不变成一个空的来源去上榜。
   const validLending = lendingEntries.flatMap(entry => { const models = lendingModels(entry.spec.body); return models ? [{ entry, models }] : []; });
   const detailed = new Set(validLending.filter(({ entry }) => entry.spec.body?.rows?.length).map(({ entry }) => deviceOf(entry)));
@@ -269,8 +304,28 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
     ...fallback,
   ];
   // 消费方签的资源消耗记录（提供机本地回执与好友镜像按 (作者, kind, id) 去重）：签名人上榜，即使不在好友里；不改好友数与未分享数。
-  const receipts = liveReceipts(receiptRecords), friendSet = new Set(authors);
-  const receiptAuthors = [...new Set(receipts.map(receipt => receipt.author))].filter(author => !friendSet.has(author));
+  // 本机提供的回执（provider 有本机记账）金额以记账为准，不再相加，只对账；别的提供方的照旧计入。
+  const signedReceipts = liveReceipts(receiptRecords), friendSet = new Set(authors);
+  const receipts = signedReceipts.filter(receipt => !ledgered.has(receipt.read.sourceId));
+  // 本机记账按回执的样子交给聚合：访客按身份；机主名下的插件自报归写它时的本机作者（没有作者的只进上面的「我」），带上来源 ID 认设备。
+  const metered = [...ledgers.values()].flatMap(({ entry, read }) => {
+    const author = read.person ?? entry.spec.author;
+    return author ? [{ author, read, source: read.person === null ? entry.spec.sourceId : null }] : [];
+  });
+  const receiptAuthors = [...new Set([...receipts, ...metered].map(receipt => receipt.author))].filter(author => !friendSet.has(author));
+  // 对账：时间窗里每位访客按格比本机记账与本机提供的回执。
+  const cells = new Map(), cell = key => cells.get(key) ?? cells.set(key, { metered: 0, signed: 0 }).get(key);
+  const inWindow = row => row.start >= from && row.start < to;
+  for (const { read } of ledgers.values()) if (read.person !== null) for (const row of read.items.flatMap(item => item.rows)) if (inWindow(row)) cell(cellOf(read.provider, read.person, row)).metered += tokensOf(row);
+  for (const { author, read } of signedReceipts) if (ledgered.has(read.sourceId)) for (const row of read.items.flatMap(item => item.rows)) if (inWindow(row)) cell(cellOf(read.sourceId, author, row)).signed += tokensOf(row);
+  const ledgerOf = new Map();
+  for (const [key, one] of cells) {
+    const person = JSON.parse(key)[1], ledger = ledgerOf.get(person) ?? ledgerOf.set(person, { meteredTokens: 0, signedTokens: 0, unsignedTokens: 0, mismatch: 0 }).get(person);
+    ledger.meteredTokens += one.metered; ledger.signedTokens += one.signed;
+    if (!one.signed) ledger.unsignedTokens += one.metered;
+    else if (one.signed !== one.metered) ledger.mismatch += 1;
+  }
+  for (const ledger of ledgerOf.values()) ledger.state = ledger.mismatch ? 'mismatch' : !ledger.signedTokens ? 'unsigned' : ledger.unsignedTokens ? 'partial' : 'signed';
   // 展示名按这次的全部身份一起算一次：同昵称、末 4 位尾号相同的才向左加位。除了榜上的作者与签认回执的作者，
   // 还有这台借用明细里的好友，以及三榜（含 transit）里出现的直接对端；非好友的第三方对端只在这里解析出「昵称 #尾号」，不进榜单。
   const lendingSummary = summarizeLending(lending, { from, to, prices });
@@ -279,8 +334,8 @@ export function summarize(entries, { from, to, prices = {}, range, now = to - 1 
   // 本人的消耗是不是全来自本机各台：参与榜单的记录里有仅镜像（本机没有那台的用量记录）的设备就不是，借用明细对不上那部分。
   const mirrored = new Set(remote.map(spec => spec.author));
   const onUsage = trend ? (author, source, row, app) => collect(author, devicesBySource.get(keyOf(author, source)) ?? null, row, app) : undefined;
-  const people = aggregate(records, [...authors, ...receiptAuthors], window, receipts, onUsage).entries
-    .map(({ apps, ...person }) => ({ ...withTotals(person, prices), ...(apps && { apps: apps.map(({ series, ...app }) => ({ ...withTotals(app, prices), name: pluginNames.get(app.app) ?? app.app })) }), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
+  const people = aggregate(records, [...authors, ...receiptAuthors], window, [...receipts, ...metered], onUsage).entries
+    .map(({ apps, ...person }) => ({ ...withTotals(person, prices), ...(apps && { apps: apps.map(({ series, ...app }) => ({ ...withTotals(app, prices), name: pluginNames.get(app.app) ?? app.app })) }), self: selves.has(person.author), ...(selves.has(person.author) && { allLocal: !mirrored.has(person.author) }), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知', ...(ledgerOf.has(person.author) && { ledger: ledgerOf.get(person.author) }) }));
   const ranked = people.filter(person => person.shared || person.hasReceipts).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self && friendSet.has(person.author)).length, entries: ranked, unshared: people.filter(person => !person.shared && friendSet.has(person.author)).length };
 
