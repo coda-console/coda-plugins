@@ -58,7 +58,14 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       for (const owner of records) cb({ type: 'ADDED', entry: { owner, spec: { author: AUTHOR }, status: { friends: [] } } });
       return watch ? watch(kind) : Promise.resolve({ dispose() {} });
     },
-    async list(kind) { log.lists.push(kind); return kind === 'coda/machine@1' ? [...offline.map(id => ({ id, status: { offline: true } })), ...directory[kind] ?? []] : directory[kind] ?? []; },
+    async list(kind) {
+      log.lists.push(kind);
+      if (kind === 'coda/machine@1') return [...offline.map(id => ({ id, status: { offline: true } })), ...directory[kind] ?? []];
+      // 只取一次：有的测试用一次性的 getter 按顺序给目录。
+      const value = directory[kind];
+      if (value instanceof Error) throw value;
+      return value ?? [];
+    },
     async query(target, op, params) { log.queries.push({ target, op, params }); return target.kind !== RG ? { records: [] } : op === 'get' ? got(target, params) : grants(target, op, params); },
     async call(target, op, input, options) {
       if (target.kind === RG) {
@@ -4428,7 +4435,8 @@ test('the gateway A that announced a grant is offline when its revoke is sent an
 
 // ---- 同一轮刷新每台持有机只读一次授权簿：详情这一轮已读的，首页用它那一份 ----
 const OTHER_PERSON = { node: 'n3', author: OTHER, bound: true, certified: true, machine: `ed25519:${'4b'.repeat(32)}`, peerNode: 'other' };
-const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list').length;
+// 只数会话授权簿的读：模型授权另按资源种类（model-router/source@1）单独读，不算在内。
+const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list' && q.params?.resource?.kind !== 'model-router/source@1').length;
 test('with another friend\'s detail open, holder C coming back online is read once: the detail\'s read feeds the list too, so a second read that would fail never pushes out TA, who still shows up as 无好友连接', async t => {
   const offline = ['c'];
   let reads = 0;
@@ -6879,3 +6887,149 @@ test('machine recognition never promotes pending records with only a machine key
   assert.doesNotMatch(detail.textContent, /已互认|待续签/);
   assert.equal(channelsIn(page, detail).filter(c => c.textContent.includes('待互认')).length, 4);
 });
+
+// ---- 分享模型：正本在来源所在持有机的 coda/resource-grant@1（能力 model-use），经网关发通知 ----
+const MODEL = 'model-router/source@1', SRC = '3b8e1c52-1f0a-4f6e-9d7c-2a5b8c9d0e1f';
+const modelSource = (id, owner, spec = {}) => ({ id, owner, spec: { id: `s-${id.slice(0, 4)}`, name: 'Claude 主力', protocol: 'anthropic-messages', enabled: true, ...spec } });
+const MODEL_DIRECTORY = { [MODEL]: [modelSource(SRC, 'b'), modelSource('aaaaaaaa-0000-4000-8000-000000000001', 'b', { name: '停用的', enabled: false }),
+  modelSource('aaaaaaaa-0000-4000-8000-000000000002', 'a', { name: 'OpenAI 的', protocol: 'openai-completions' })] };
+const modelGrantOn = (grantId, over = {}) => ({ grantId, resource: { kind: MODEL, id: SRC, holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'model-use',
+  state: 'active', createdAt: 1, updatedAt: 1, ...over });
+const MODEL_SHARE_REPLIES = { 'models.list': () => ({ announced: [], received: [], truncated: false }), 'models.announce': msg => ({ grantId: msg.grantId, state: 'announced' }),
+  'models.unannounce': msg => ({ grantId: msg.grantId, state: 'retracted' }) };
+
+test('分享模型：类型筛选有「模型」，只列启用的 Anthropic 来源；签发在来源所在的持有机 B 上 issue（model-use，调用 id 即 requestId），再经网关发通知，表单收起', async t => {
+  const { page, log, form } = await openForm(t, { directory: MODEL_DIRECTORY, share: MODEL_SHARE_REPLIES,
+    grants: (target, op, input) => (op === 'issue' ? modelGrantOn('gm1', { resource: input.resource }) : op === 'list' ? { grants: [] } : { status: 'not-found' }) });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  const picks = page.all(n => n.tag === 'button' && cls(n) === 'pick', form);
+  assert.deepEqual(picks.map(n => n.textContent.includes('Claude 主力')), [true], 'disabled and non-Anthropic sources are not offered');
+  pickIn(page, form, 'Claude 主力').fire('click');
+  assert.ok(form.textContent.includes('调用模型'), form.textContent);
+  const foot = footOf(page, form).textContent;
+  for (const part of [identityTitle(FRIEND), '模型 · Claude 主力', 'B', '调用模型']) assert.ok(foot.includes(part), part);
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  const issued = log.calls.filter(c => c.op === 'issue');
+  assert.deepEqual(issued.map(c => [c.machine, c.input]), [['b', { resource: { kind: MODEL, id: SRC, holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'model-use' }]]);
+  assert.ok(issued[0].id, 'the call id is the requestId');
+  assert.deepEqual(sentOf(log, 'models.announce').map(s => [s.msg.grantId, s.msg.holder, s.msg.source, s.msg.sourceName, s.msg.friend]), [['gm1', 'b', SRC, 'Claude 主力', FRIEND]]);
+  assert.equal(form.hidden, true);
+});
+
+test('分享模型：空间里没装 model-router 时页面照常，筛到「模型」写明没有可分享的来源，别的资源照常可选，不报读取故障', async t => {
+  const { page, form } = await openForm(t, { directory: { [MODEL]: Object.assign(new Error('没有这个协议'), { code: 'not_found' }) }, share: { ...MODEL_SHARE_REPLIES, 'grants.targets': () => TARGETS } });
+  await flush();
+  assert.ok(pickIn(page, form, '书房的 Mac mini'), 'remote exec still offered');
+  assert.equal(page.all(n => cls(n) === 'warn-box', form).length, 0, 'not a read failure');
+  tabIn(page, form, '模型').fire('click');
+  assert.ok(form.textContent.includes('没有电脑装模型管理与路由插件（model-router）'), form.textContent);
+});
+
+test('分享模型：签发结果不明时「查回」按 lookup-request 查持有机：不可达仍待确认，明确查无是结果无法确认', async t => {
+  stubTimers(t);
+  const lookups = [() => { throw refusedWith('peer_offline', 'B 离线'); }, () => ({ status: 'not-found' })];
+  const { page, log, form } = await openForm(t, { directory: MODEL_DIRECTORY, share: MODEL_SHARE_REPLIES,
+    grants: (target, op) => (op === 'issue' ? (() => { throw Object.assign(new Error('等不到回应'), { code: 'timeout', effects: 'unknown' }); })()
+      : op === 'lookup-request' ? lookups.shift()() : { grants: [] }) });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  pickIn(page, form, 'Claude 主力').fire('click');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('结果待确认'));
+  buttonIn(page, footOf(page, form), '查回').fire('click');
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('结果待确认') && footOf(page, form).textContent.includes('B 离线'), footOf(page, form).textContent);
+  buttonIn(page, footOf(page, form), '查回').fire('click');
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('结果无法确认'), footOf(page, form).textContent);
+  const [issue] = log.calls.filter(c => c.op === 'issue');
+  assert.deepEqual(log.queries.filter(q => q.op === 'lookup-request').map(q => [q.target, q.params]), [[{ kind: RG, id: 'b' }, { requestId: issue.id }], [{ kind: RG, id: 'b' }, { requestId: issue.id }]]);
+});
+
+test('分享模型：好友详情列出「分享给 TA 的模型」及状态；撤销只发给持有机 B，确认后请各台网关撤回通知，行变已撤销', async t => {
+  let grant = modelGrantOn('gm1');
+  const notice = { v: 1, issuerRoot: AUTHOR, grantId: 'gm1', holder: 'b', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: FRIEND };
+  const { page, log, detail } = await openPerson(t, { directory: MODEL_DIRECTORY,
+    share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: { announced: [notice], received: [], truncated: false }, default: { announced: [], received: [], truncated: false } }) },
+    grants: (target, op) => {
+      if (op === 'revoke') { grant = modelGrantOn('gm1', { state: 'revoked', revokedAt: 5 }); return grant; }
+      return op === 'list' ? { grants: target.id === 'b' ? [grant] : [] } : { status: 'not-found' };
+    } });
+  await flush();
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  assert.ok(groupHeads(page, detail).includes('分享给 TA 的模型'));
+  assert.equal(badgeOf(page, row()), '可用');
+  assert.ok(row().textContent.includes('调用模型') && row().textContent.includes('持有机 B'));
+  kebabOf(page, row()).fire('click');
+  menuItem(page, detail, '撤销').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'revoke').map(c => [c.machine, c.input]), [['b', { grantId: 'gm1' }]]);
+  assert.deepEqual(sentOf(log, 'models.unannounce').map(s => [s.machine, s.msg.grantId]).sort(), [['a', 'gm1'], ['b', 'gm1']]);
+  assert.equal(badgeOf(page, row()), '已撤销');
+});
+
+test('分享模型：签发后持有机上这份授权已撤销——不发通知，表单留着如实写出，只能关闭', async t => {
+  let issued = false;
+  const { page, log, form } = await openForm(t, { directory: MODEL_DIRECTORY, share: MODEL_SHARE_REPLIES,
+    grants: (target, op, input) => {
+      if (op === 'issue') { issued = true; return modelGrantOn('gm1', { resource: input.resource }); }
+      return op === 'list' ? { grants: issued && target.id === 'b' ? [modelGrantOn('gm1', { state: 'revoked', revokedAt: 5 })] : [] } : { status: 'not-found' };
+    } });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  pickIn(page, form, 'Claude 主力').fire('click');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  assert.equal(form.hidden, false);
+  assert.ok(form.textContent.includes('授权已签发，但它在持有机上此刻已撤销：没有发发现通知'), form.textContent);
+  assert.deepEqual(log.queries.filter(q => q.op === 'get').map(q => [q.target.id, q.params]), [['b', { grantId: 'gm1' }]]);
+  assert.deepEqual(sentOf(log, 'models.announce'), []);
+  assert.equal(buttonIn(page, footOf(page, form), '授权调用').disabled, true);
+  buttonIn(page, footOf(page, form), '关闭').fire('click');
+  assert.equal(form.hidden, true);
+});
+
+test('分享模型：候选网关都缺新版 model-router（model_router_missing）——按顺序都试过，表单写明「没有可用的网关」', async t => {
+  const { page, log, form } = await openForm(t, { directory: MODEL_DIRECTORY,
+    share: { ...MODEL_SHARE_REPLIES, 'models.announce': () => { throw refusedWith('model_router_missing', '这台电脑没装新版 model-router'); } },
+    grants: (target, op, input) => (op === 'issue' ? modelGrantOn('gm1', { resource: input.resource }) : op === 'list' ? { grants: [] } : { status: 'not-found' }) });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  pickIn(page, form, 'Claude 主力').fire('click');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  assert.deepEqual(sentOf(log, 'models.announce').map(s => s.machine).sort(), ['a', 'b']);
+  assert.equal(form.hidden, false);
+  assert.ok(form.textContent.includes('没有可用的网关：请在与该好友互认的机器上安装新版 model-router'), form.textContent);
+});
+
+test('分享模型：持有机 B 掉线后重读读不到，详情留着上次已知的授权行，标「持有机离线 / 状态待核实」', async t => {
+  const offline = [];
+  const notice = { v: 1, issuerRoot: AUTHOR, grantId: 'gm1', holder: 'b', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: FRIEND };
+  const { page, detail } = await openPerson(t, { offline, directory: MODEL_DIRECTORY,
+    share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: { announced: [notice], received: [], truncated: false }, default: { announced: [], received: [], truncated: false } }) },
+    grants: (target, op) => (op === 'list' ? { grants: target.id === 'b' ? [modelGrantOn('gm1')] : [] } : { status: 'not-found' }) });
+  await flush();
+  const row = () => listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  assert.equal(badgeOf(page, row()), '可用');
+  offline.push('b');
+  await page.intervals[0]();
+  await flush();
+  assert.ok(row(), 'the last known row stays');
+  assert.equal(badgeOf(page, row()), '持有机离线 / 状态待核实');
+});
+
+for (const [label, answer] of [['读取失败', () => { throw new Error('模块没有回应'); }], ['列表被截断', () => ({ announced: [], received: [], truncated: true })]]) {
+  test(`分享模型：收到的模型分享通知${label}（首次就读不到）——「TA 授给我」写未读全，不说「TA 还没有授给你模型」`, async t => {
+    const { page, detail } = await openPerson(t, { share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: answer, default: { announced: [], received: [], truncated: false } }) } });
+    await flush();
+    tabIn(page, detail, 'TA 授给我').fire('click');
+    assert.ok(detail.textContent.includes('未读全：有电脑的模型分享通知读取失败或列表被截断'), detail.textContent);
+    tabIn(page, detail, '模型').fire('click');
+    assert.ok(detail.textContent.includes('未读全：有电脑的模型分享通知读取失败或列表被截断'), detail.textContent);
+    assert.ok(!detail.textContent.includes('TA 还没有授给你模型'), detail.textContent);
+  });
+}

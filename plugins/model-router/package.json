@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.5.0",
+  "version": "0.6.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -406,11 +406,20 @@
             "shape": "http",
             "subprotocol": "model-router-upstream/1",
             "input": { "type": "object", "additionalProperties": false }
+          },
+          "friend-use": {
+            "description": "好友调用这条 Source（只限 Anthropic Messages 来源）：只接受经好友网关单跳委托、带 rootAuthor 的请求，持有机宿主先按 coda/resource-grant@1 核授权。只放行 POST /messages、POST /messages/count_tokens 与 GET /models；Key 由持有机注入，调用方的凭据头一律丢弃，mode、requestId 不转发，不写回执；上游的状态码、响应头（含 Retry-After）与响应流原样透传。不在任何权限组里：插件不能以自身身份打开。",
+            "shape": "http",
+            "subprotocol": "model-router-upstream/1",
+            "input": { "type": "object", "additionalProperties": false }
           }
         },
         "permissions": {
           "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"] },
           "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"] }
+        },
+        "friendCapabilities": {
+          "model-use": { "title": "调用模型", "streams": ["friend-use"] }
         }
       }
     ],
@@ -427,7 +436,7 @@
       }
     ]
   },
-  "engines": { "node": ">=24", "coda": 30 },
+  "engines": { "node": ">=24", "coda": 72 },
   "license": "MIT",
   "repository": {
     "type": "git",

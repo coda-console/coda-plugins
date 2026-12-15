@@ -74,8 +74,8 @@ const parseOutputs = text => Object.fromEntries([...text.matchAll(/^(\w+)<<(CODA
 
 // ---------- 静态契约 ----------
 
-test('清单：版本 0.5.0、三个能力都登记，instructions 在 200 字内并点名三个能力', () => {
-  assert.equal(manifest.version, '0.5.0');
+test('清单：版本 0.6.0、三个能力都登记，instructions 在 200 字内并点名三个能力', () => {
+  assert.equal(manifest.version, '0.6.0');
   assert.deepEqual(manifest.contributes.capabilities, ['save-policy', 'list-sources', 'save-source']);
   const { instructions } = manifest.contributes;
   assert.ok(instructions.length <= 200, `${instructions.length} 字`);

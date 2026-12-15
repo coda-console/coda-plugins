@@ -63,7 +63,7 @@ const textOk = value => typeof value === 'string' && value.length > 0 && value.l
 const noticeOk = record => record?.body?.v === 2 && textOk(record.body.grantId) && record.body.grantId === record.id && textOk(record.body.holder)
   && isAuthor(record.body.issuerRoot) && targetOk(record.body.target) && record.body.target.operation === 'read';
 // 本机连到这个根身份的、带个人证书的已互认通道（裸机器绑定、待互认、冲突的都不算），更新新的在前。
-const rootChannels = (friends, root) => friends.filter(friend => statusOf(friend) === 'bound' && friend.certified === true && friend.author === root)
+export const rootChannels = (friends, root) => friends.filter(friend => statusOf(friend) === 'bound' && friend.certified === true && friend.author === root)
   .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 // v1 的读只认 v1 授权：friends/session-read 种类、`body.v` 不是 2（历史上混在这个种类里的发现通知也不认）。
 const legacyGrant = record => record.kind === KIND_SESSION_READ && record.body?.v !== 2;
