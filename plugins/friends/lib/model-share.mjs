@@ -1,0 +1,143 @@
+// 好友模型分享（先导）：网关 B 上的模型桥与定向发现通知。不做额度、结算，也不记账；准入全在持有机 A。
+// 链路：好友机 D 的本机代理 → D 打开本机 coda/accord@1 的 `friend` 流 → 本机（B）friends/model-share@1 记录（key `local`）的 `use` 流
+// → 单跳委托（`delegateFriend: <A 的机器 ID>`）打开 A 上 model-router/source@1 那条来源记录的 `friend-use` 流 → A 的宿主按 coda/resource-grant@1
+// 核好友的 rootAuthor → A 注入 Key 发上游。Key 不出 A。
+// - 桥（`use`）：只收好友（caller.friend）的请求；目标固定是 model-router/source@1 的 friend-use，只放行 POST /messages、POST /messages/count_tokens、
+//   GET /models。定位参数（查询串）`holder`（A 的机器 ID）、`source`（来源记录 ID）校验形状后剥离，其余查询参数照转；`kind`、`stream` 是保留的定位名，
+//   给了只许是 model-router/source@1 与 friend-use，同样剥离。不看 caller.friend.rootAuthor（普通好友入站不带它）：身份由宿主从已验证的入站上下文
+//   放进委托，A 侧硬性核验。只转内容与协商头（content-type、accept、anthropic-version、anthropic-beta），调用方的鉴权头不转；请求体与应答（含 SSE）
+//   原样流式透传，应答头由宿主按白名单带回（含 Retry-After）。桥不存授权、不记用量、不缓存任何正本。
+// - 发现通知（保留种类 friends/model-use-notice）：本机机器钥匙直签，ID 是 A 上的授权号，受众恰是好友的根身份，
+//   body `{ v: 1, issuerRoot, grantId, holder, source, capability: "model-use", sourceName, bridge }`。只有本机装着带 friend-use 流的
+//   model-router（0.6.0 及以上，宿主委托定位要认识它的协议定义；不够就报 model_router_missing）、绑着个人证书、
+//   且和这位好友有带个人证书的已互认通道时才发。撤回是同一 ID、保留原内容、受众为空的发布。它只是发现投影，任何准入都不读它。
+// - 收到的通知（list 的 received）：签它的机器钥匙须正是本机连到 issuerRoot 的个人证书通道那一头，按（签发人根身份, 授权号）只列一次。
+import { isAuthor, machineOf } from './rpc-format.mjs';
+import { rootChannels } from './session-read.mjs';
+
+export const MODEL_SHARE = 'friends/model-share@1';
+export const MODEL_SOURCE = 'model-router/source@1';
+export const KIND_MODEL_USE_NOTICE = 'friends/model-use-notice';
+export const MODEL_CAPABILITY = 'model-use';
+export const ROUTER_MISSING = 'model_router_missing';
+const PLUGIN = 'coda/plugin@1';
+// model-router 从 0.6.0 起在 model-router/source@1 里声明 friend-use 流。
+const ROUTER_FRIEND_USE = [0, 6, 0];
+const atLeast = (version, min) => {
+  const parts = String(version).split(/[.+-]/).slice(0, 3).map(Number);
+  const at = min.findIndex((one, i) => parts[i] !== one);
+  return at < 0 || parts[at] > min[at];
+};
+const FRIEND_USE = 'friend-use';
+const ACCORD = { kind: 'coda/accord@1', id: 'local' };
+const ROUTES = { '/messages': 'POST', '/messages/count_tokens': 'POST', '/models': 'GET' };
+const PASS_HEADERS = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta'];
+const UNREACHABLE = new Set(['peer_offline', 'service_unavailable']);
+const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const uuidOk = value => typeof value === 'string' && UUID.test(value);
+const textOk = (value, max = 2048) => typeof value === 'string' && value.length > 0 && value.length <= max;
+
+const invalid = message => Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
+// Anthropic 形状的错误应答（D 上的客户端照常解析）。
+const failure = (status, message) => Response.json({ type: 'error', error: { type: 'invalid_request_error', message } }, { status, headers: { 'cache-control': 'no-store' } });
+
+/** 一条发现通知的内容是否合规（ID 即授权号）。接收侧与本机列表共用。 */
+export const noticeOk = record => {
+  const body = record?.body;
+  return body?.v === 1 && textOk(body.grantId) && body.grantId === record.id && uuidOk(body.holder) && uuidOk(body.source)
+    && body.capability === MODEL_CAPABILITY && isAuthor(body.issuerRoot) && textOk(body.sourceName, 200) && uuidOk(body.bridge);
+};
+
+/**
+ * `signNotice`、`retractNotice`、`pages`：网关的机器钥匙直签、撤回入口与翻页读取（gateway.mjs 的 signSessionRead、retractSessionRead、pages）。
+ */
+export function createModelShare(coda, { signNotice, retractNotice, pages }) {
+  let bridge = null;
+
+  async function start() {
+    bridge = await coda.put({ kind: MODEL_SHARE, key: 'local' }, { spec: {} });
+    return bridge;
+  }
+
+  // ---- 桥 ----
+  async function use(request, { caller, signal }) {
+    if (!caller?.friend) throw coda.error('forbidden', '模型桥只收好友的请求', { effects: 'none' });
+    const url = new URL(request.url), params = url.searchParams;
+    const holder = params.get('holder'), source = params.get('source');
+    if (params.has('kind') && params.get('kind') !== MODEL_SOURCE || params.has('stream') && params.get('stream') !== FRIEND_USE)
+      return failure(400, `模型桥只转发到 ${MODEL_SOURCE} 的 ${FRIEND_USE}`);
+    if (!uuidOk(holder) || !uuidOk(source)) return failure(400, '需要有效的持有机（holder）与来源记录（source）');
+    const method = ROUTES[url.pathname];
+    if (!method) return failure(400, `不支持的路径：${url.pathname}`);
+    if (request.method !== method) return failure(405, `${url.pathname} 只接受 ${method}`);
+    for (const name of ['holder', 'source', 'kind', 'stream']) params.delete(name);
+    const headers = Object.fromEntries(PASS_HEADERS.flatMap(name => { const value = request.headers.get(name); return value === null ? [] : [[name, value]]; }));
+    const search = params.size ? `?${params}` : '';
+    try {
+      return await coda.openStream({ kind: MODEL_SOURCE, id: source }, FRIEND_USE, {
+        method, suffix: url.pathname, search, headers, signal, delegateFriend: holder, ...(method === 'POST' ? { body: request.body } : {}),
+      });
+    } catch (error) {
+      if (UNREACHABLE.has(error?.code)) throw coda.error('holder_offline', `持有这个模型来源的电脑现在连不上：${error.message}`, { effects: 'none' });
+      throw error;
+    }
+  }
+
+  // ---- 发现通知 ----
+  async function me() {
+    const accord = await coda.get(ACCORD);
+    return { accord, author: accord?.spec?.author ?? null, machine: machineOf(accord), friends: Array.isArray(accord?.status?.friends) ? accord.status.friends : [] };
+  }
+
+  // 把持有机 A 上已生效的授权 `grantId` 告诉好友 `friend`（根身份）。同一授权号再发是同一条（补发）。
+  async function announce({ grantId, holder, source, sourceName, friend } = {}) {
+    if (!textOk(grantId) || !uuidOk(holder) || !uuidOk(source) || !textOk(sourceName, 200) || !isAuthor(friend))
+      throw invalid('需要授权号、持有机、来源记录、来源名称与好友的根身份');
+    const router = (await coda.list(PLUGIN, { scope: 'local' })).find(entry => entry.id === 'model-router');
+    if (!router || !atLeast(router.spec?.version, ROUTER_FRIEND_USE))
+      throw coda.error(ROUTER_MISSING, '这台电脑没装 0.6.0 及以上的模型管理与路由插件（model-router），认不出 friend-use 流，好友经它调用不了模型，没有发通知', { effects: 'none' });
+    const { accord, author, machine, friends } = await me();
+    if (!accord?.status?.certificate || !isAuthor(author))
+      throw coda.error('invalid_state', '这台电脑没有个人证书，发不了模型分享的发现通知', { effects: 'none' });
+    if (!rootChannels(friends, friend).length) throw invalid('这台电脑和 TA 没有带个人证书的已互认通道');
+    if (!bridge) throw coda.error('service_unavailable', '模型桥还没就绪', { effects: 'none' });
+    const body = { v: 1, issuerRoot: author, grantId, holder, source, capability: MODEL_CAPABILITY, sourceName, bridge: bridge.id };
+    await signNotice({ kind: KIND_MODEL_USE_NOTICE, id: grantId, body, audience: [friend], expectAuthor: machine });
+    return { grantId, state: 'announced', bridge: bridge.id };
+  }
+
+  // 撤回本机发的那条通知（保留原内容、受众为空）；没有或已撤的给 absent，读不出机器钥匙报 invalid_state。
+  async function unannounce({ grantId } = {}) {
+    if (!textOk(grantId)) throw invalid('需要授权号');
+    const { machine } = await me();
+    if (!machine) throw coda.error('invalid_state', '读不出本机的机器钥匙，查不了这条发现通知，没有撤回', { effects: 'none' });
+    const { records } = await pages({ kind: KIND_MODEL_USE_NOTICE, author: machine, id: grantId, includeAudience: true });
+    const row = records.find(record => record?.local === true && record.author === machine && noticeOk(record) && record.audience?.length > 0);
+    if (!row) return { grantId, state: 'absent' };
+    await retractNotice({ kind: KIND_MODEL_USE_NOTICE, id: grantId, body: row.body, expectAuthor: machine });
+    return { grantId, state: 'retracted' };
+  }
+
+  // 本机发出的（announced）与收到的（received）通知。读不出本机机器钥匙时本机发的按没读全（truncated）报。
+  async function list() {
+    const { author, machine, friends } = await me();
+    const [own, theirs] = await Promise.all([
+      machine ? pages({ kind: KIND_MODEL_USE_NOTICE, author: machine, includeAudience: true }) : { records: [], truncated: true },
+      pages({ kind: KIND_MODEL_USE_NOTICE, includeAudience: true }),
+    ]);
+    const announced = own.records.filter(record => record?.local === true && record.author === machine && record.audience?.length === 1 && noticeOk(record))
+      .map(record => ({ ...record.body, to: record.audience[0] }));
+    const seen = new Set();
+    const received = theirs.records.flatMap(record => {
+      if (record?.local === true || record?.audience?.length !== 1 || record.audience[0] !== author || !noticeOk(record)) return [];
+      const { issuerRoot } = record.body, key = `${issuerRoot}\u0000${record.id}`;
+      const channel = rootChannels(friends, issuerRoot).find(friend => friend.machine === record.author);
+      if (!channel || seen.has(key)) return [];
+      seen.add(key);
+      return [{ ...record.body, from: issuerRoot, gateway: record.author, channel: { node: channel.node, peerNode: channel.peerNode ?? null } }];
+    });
+    return { bridge: bridge?.id ?? null, announced, received, truncated: own.truncated || theirs.truncated };
+  }
+
+  return { start, use, announce, unannounce, list };
+}

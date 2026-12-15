@@ -25,6 +25,8 @@ export const directPath = source => `/v1/records/model-router%2Fsource@1/${sourc
 
 const AUTH_LABELS = { default: '协议默认', bearer: 'Bearer 令牌', header: '自定义请求头', none: '免鉴权' };
 const CAP_LABELS = { text: '文本', structured: '结构化', vision: '视觉', decision: '决策' };
+// 好友授权（coda/resource-grant@1）按记录 ID 认，记录 ID 由持有机与来源 id 决定：页面查不到有没有授权，删除确认一律提示。
+const SHARE_HINT = '已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销。';
 const PREVIEW = 20;
 const MAX_MODELS = 200;
 const adminUrl = (owner, path) => `coda-view://service/source-admin${path}?coda-machine=${encodeURIComponent(owner)}`;
@@ -665,6 +667,7 @@ export function createSources({ nodes, sources, refresh }) {
       onCard ? deleteProgress(removal.source, true)
         : removal && removal.state !== 'busy' ? h('p', { class: 'warn small' }, '删除待核对，见上方「待核对的删除」')
         : asked ? h('div', { class: 'confirm' }, h('p', { class: 'small' }, `删除「${asked.name}」（配置第 ${asked.configRevision} 版）？持有机上的配置与 API Key 一并删除，不能恢复；这期间它被改过或重建就不会删。`),
+          h('p', { class: 'small' }, SHARE_HINT),
           h('div', { class: 'line bar' }, act('取消', () => { if (deleting.has(key) || confirming.get(key) !== asked) return; confirming.delete(key); drawOverview(); }),
             act('删除这条来源', () => { if (confirming.get(key) === asked) remove(asked); }, { class: 'act danger' }))) : null,
       result?.state === 'ok' ? h('p', { class: result.ok ? 'ok small' : 'warn small' }, result.text) : null,
@@ -677,7 +680,7 @@ export function createSources({ nodes, sources, refresh }) {
   function unsettledActions(key, item, source, allowKeep) {
     const version = overviewVersion;
     const where = nameOf(item.source.owner), live = () => version === overviewVersion, asked = item.asked;
-    if (item.state === 'confirm') return [h('p', { class: 'small' }, `再删一次 ${where} 上的「${asked.name}」（${asked.id}，配置第 ${asked.revision} 版）？只发给这台持有机的这一版，配置与 API Key 一并删除，不能恢复。`),
+    if (item.state === 'confirm') return [h('p', { class: 'small' }, `再删一次 ${where} 上的「${asked.name}」（${asked.id}，配置第 ${asked.revision} 版）？只发给这台持有机的这一版，配置与 API Key 一并删除，不能恢复。`), h('p', { class: 'small' }, SHARE_HINT),
       h('div', { class: 'line bar' }, act('取消', () => { if (live() && item.asked === asked) { Object.assign(item, { state: 'remains', asked: null }); drawOverview(); } }),
         act('删除这条来源', () => live() && again(key, item, asked), { class: 'act danger' }))];
     return h('div', { class: 'line' }, act(item.state === 'checking' ? '核对中…' : '核对删除结果', () => live() && verifyDelete(key), { disabled: item.state === 'checking' }),

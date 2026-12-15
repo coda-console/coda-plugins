@@ -1,5 +1,5 @@
 // 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
-// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、管理服务 source-admin）。
+// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、好友调用流 friend-use、管理服务 source-admin）。
 import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds, fetchModels } from './models.mjs';
 import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
@@ -61,6 +61,7 @@ export class ModelRouter {
         coda.self.handle('source-save', input => this.sourceOps.save(input)),
       );
       this.disposables.push(await coda.stream(SOURCE, 'direct', (request, ctx) => this.sources.direct(request, ctx)));
+      this.disposables.push(await coda.stream(SOURCE, 'friend-use', (request, ctx) => this.sources.friendUse(request, ctx)));
       this.disposables.push(await coda.stream(POLICY, 'source-ops', serveSourceOps(this.sources, this.log)));
       await this.sync.start();
       await this.sources.start();
