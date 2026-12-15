@@ -5,11 +5,12 @@
 // npm test 覆盖净室门禁，--live 手动运行。
 // 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录）。
 //   node scripts/check-plugins.mjs
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
+import { LOCK, manifestProblems, packageId } from './lib/observe-vm.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
@@ -51,6 +52,18 @@ export function coenabledProblems(root = PLUGINS, pairs = COENABLED) {
   return problems;
 }
 
+// observe 托管 VictoriaMetrics 的平台子包是纯 npm 包：没有 contributes，不按插件规则校验，只核对自己的清单约定与说明文件。
+export const observeVmPlatform = id => Object.keys(LOCK.platforms).find(platform => packageId(platform) === id);
+
+export function observeVmProblems(dir, id, platform = observeVmPlatform(id)) {
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); }
+  catch (e) { return [`plugins/${id}/package.json：${e.message}`]; }
+  const problems = manifestProblems(platform, manifest).map(problem => `plugins/${id}/package.json：${problem}`);
+  if (!existsSync(join(dir, 'README.md'))) problems.push(`plugins/${id}/README.md：缺少说明文件`);
+  return problems;
+}
+
 export async function pluginProblems(dir, id) {
   const problems = [];
   let manifest;
@@ -73,9 +86,9 @@ export async function pluginProblems(dir, id) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const ids = readdirSync(PLUGINS).sort(), problems = [];
-  for (const id of ids) problems.push(...await pluginProblems(join(PLUGINS, id), id));
+  for (const id of ids) problems.push(...observeVmPlatform(id) ? observeVmProblems(join(PLUGINS, id), id) : await pluginProblems(join(PLUGINS, id), id));
   problems.push(...copyProblems(), ...coenabledProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);
-  console.log(`${ids.length} 个插件的清单与工作流都通过静态校验`);
+  console.log(`${ids.length} 个插件与纯 npm 包的清单都通过静态校验`);
 }

@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- npm 兜底操作：新包首发（mode=bootstrap：占位、可信发布配置，再由 publish.yml 发首个版本）与单版本废弃（mode=deprecate）。
+<!-- npm 兜底操作：新包首发（mode=bootstrap：占位、可信发布配置，再由 publish.yml 发首个版本）、单版本废弃（mode=deprecate）
+     与只核验首发（mode=verify：不登录 npm，触发或复用 publish.yml，再核验该包的目标版本）。
+     几个新包先后首发时，每个 bootstrap 带 defer=true 只做占位与可信发布配置，全部完成后对每个包各跑一次 verify：第一次触发整批发布，之后复用它。
      常规发版走 .github/workflows/publish.yml。两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 的非密文状态文件交流（scripts/npm-admin.mjs）：
      分支 1 在隔离 npmrc 下跑 npm CLI；分支 2 在 Safari 打开授权链接。识别到唯一且已启用的人机验证复选框时脚本自己点一次，点完仍是质询、
      或多个复选框认不出时才要人机验证（verify-human）。通行密钥优先自动选第一条，AX 操作失败才交给本人。
@@ -16,10 +18,11 @@
   <process id="npm-admin" name="npm 首发与废弃" isExecutable="true" coda:mergedOnly="true" coda:concurrency="npm-admin"
     coda:title="npm {{inputs.mode}} {{inputs.package}}">
     <extensionElements>
-      <coda:input name="mode" required="true" description="bootstrap（新包首发：占位与可信发布配置，再经 publish.yml 发布并核验）或 deprecate（废弃单个版本）" />
-      <coda:input name="package" required="true" description="@coda-console/* 包名；bootstrap 时须是本仓 plugins/ 下的公开包" />
-      <coda:input name="version" default="" description="deprecate：要废弃的精确版本；bootstrap：可不填，填了须等于本仓 package.json 的版本" />
-      <coda:input name="message" default="" description="deprecate 的废弃说明；bootstrap 不填" />
+      <coda:input name="mode" required="true" description="bootstrap（新包首发：占位与可信发布配置，再经 publish.yml 发布并核验）、verify（不登录 npm，只经 publish.yml 发布并核验已首发包的目标版本）或 deprecate（废弃单个版本）" />
+      <coda:input name="package" required="true" description="@coda-console/* 包名；bootstrap、verify 时须是本仓 plugins/ 下的公开包" />
+      <coda:input name="version" default="" description="deprecate：要废弃的精确版本；bootstrap、verify：可不填，填了须等于本仓 package.json 的版本" />
+      <coda:input name="message" default="" description="deprecate 的废弃说明；bootstrap、verify 不填" />
+      <coda:input name="defer" default="" description="只接受留空、true、false，其他值预检就失败；bootstrap 填 true：只占位并配置可信发布，不发布也不核验，留给之后的 verify 整批发布" />
     </extensionElements>
 
     <startEvent id="start" />
@@ -30,7 +33,9 @@
         <coda:env name="PACKAGE" value="=inputs.package" />
         <coda:env name="VERSION" value="=inputs.version" />
         <coda:env name="MESSAGE" value="=inputs.message" />
+        <coda:env name="DEFER" value="=inputs.defer" />
         <coda:output name="needs_write" />
+        <coda:output name="defer" />
         <coda:output name="version" />
         <coda:output name="registry" />
       </extensionElements>
@@ -39,7 +44,10 @@
     <sequenceFlow id="to-needs-write" sourceRef="preflight" targetRef="needsWrite" />
     <exclusiveGateway id="needsWrite" default="to-fork" />
     <sequenceFlow id="to-skipped" sourceRef="needsWrite" targetRef="skipped">
-      <conditionExpression xsi:type="tFormalExpression">=preflight.needs_write = false</conditionExpression>
+      <conditionExpression xsi:type="tFormalExpression">=preflight.needs_write = false and not(inputs.mode = "verify")</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="to-verify-only" sourceRef="needsWrite" targetRef="toVerify">
+      <conditionExpression xsi:type="tFormalExpression">=inputs.mode = "verify"</conditionExpression>
     </sequenceFlow>
     <endEvent id="skipped" name="无需写入" coda:status="{{inputs.package}}@{{preflight.version}} 已是目标状态">
       <extensionElements>
@@ -416,9 +424,20 @@
     </scriptTask>
     <sequenceFlow id="to-is-bootstrap" sourceRef="verdict" targetRef="isBootstrap" />
     <exclusiveGateway id="isBootstrap" default="to-finished" />
-    <sequenceFlow id="to-verify" sourceRef="isBootstrap" targetRef="verifyBootstrap">
-      <conditionExpression xsi:type="tFormalExpression">=inputs.mode = "bootstrap"</conditionExpression>
+    <sequenceFlow id="to-verify" sourceRef="isBootstrap" targetRef="toVerify">
+      <conditionExpression xsi:type="tFormalExpression">=inputs.mode = "bootstrap" and preflight.defer = false</conditionExpression>
     </sequenceFlow>
+    <sequenceFlow id="to-deferred" sourceRef="isBootstrap" targetRef="deferred">
+      <conditionExpression xsi:type="tFormalExpression">=inputs.mode = "bootstrap" and preflight.defer = true</conditionExpression>
+    </sequenceFlow>
+    <endEvent id="deferred" name="已占位，待整批发布" coda:status="{{inputs.package}}@{{preflight.version}} 已占位并配置可信发布，待 verify 整批发布">
+      <extensionElements>
+        <coda:output name="result" value="done" />
+        <coda:output name="message" value="{{inputs.package}}@{{preflight.version}} 已占位并配置可信发布；还没有发布，等所有新包都占位后对每个包运行 verify。" />
+      </extensionElements>
+    </endEvent>
+    <exclusiveGateway id="toVerify" />
+    <sequenceFlow id="to-verify-task" sourceRef="toVerify" targetRef="verifyBootstrap" />
     <scriptTask id="verifyBootstrap" name="发布并核验首个版本" scriptFormat="bash" coda:timeout="60">
       <extensionElements>
         <coda:env name="PACKAGE" value="=inputs.package" />
@@ -431,7 +450,7 @@
     <endEvent id="finished" name="完成" coda:status="npm {{inputs.mode}} {{inputs.package}} 已完成">
       <extensionElements>
         <coda:output name="result" value="done" />
-        <coda:output name="message" value="{{if inputs.mode = &quot;bootstrap&quot; then inputs.package + &quot;@&quot; + preflight.version + &quot; 已首发：占位与可信发布已配置，publish.yml 发布的版本已核对 SHA-1，provenance 的 SHA-512 与构建工作流（本仓 publish.yml）一致。&quot; else inputs.package + &quot;@&quot; + preflight.version + &quot; 已废弃。&quot;}}" />
+        <coda:output name="message" value="{{if inputs.mode = &quot;bootstrap&quot; then inputs.package + &quot;@&quot; + preflight.version + &quot; 已首发：占位与可信发布已配置，publish.yml 发布的版本已核对 SHA-1，provenance 的 SHA-512 与构建工作流（本仓 publish.yml）一致。&quot; else if inputs.mode = &quot;verify&quot; then inputs.package + &quot;@&quot; + preflight.version + &quot; 已核验：publish.yml 发布的版本已核对 SHA-1，provenance 的 SHA-512 与构建工作流（本仓 publish.yml）一致。&quot; else inputs.package + &quot;@&quot; + preflight.version + &quot; 已废弃。&quot;}}" />
       </extensionElements>
     </endEvent>
   </process>

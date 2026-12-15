@@ -1,0 +1,30 @@
+{
+  "version": "1.158.0",
+  "release": "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.158.0",
+  "license": {
+    "url": "https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/6d5ff24883ed5786c22948bc4fd2b5826c0de3c6/LICENSE",
+    "bytes": 10739,
+    "sha256": "778f2412aa6e874bf0e2482e17a119ea53ba508ae6ddd924859a1f32f6e2740f"
+  },
+  "notice": "v1.158.0 的归档只有二进制，仓库该提交也没有 NOTICE 文件，所以包里只放 LICENSE",
+  "platforms": {
+    "darwin-arm64": {
+      "asset": "victoria-metrics-darwin-arm64-v1.158.0.tar.gz",
+      "bytes": 13537939,
+      "sha256": "80f6fb9282ad51359733083c39f81f8bbe8e169a9227ff07214217ecb13ae330",
+      "member": "victoria-metrics-prod"
+    },
+    "linux-x64": {
+      "asset": "victoria-metrics-linux-amd64-v1.158.0.tar.gz",
+      "bytes": 14945978,
+      "sha256": "e79ed8a7f4c83d5ec11f14e701120ed79d6724a8d613b82c3bcc1505edb0c311",
+      "member": "victoria-metrics-prod"
+    },
+    "linux-arm64": {
+      "asset": "victoria-metrics-linux-arm64-v1.158.0.tar.gz",
+      "bytes": 13500866,
+      "sha256": "e3ae7b253a1b949e3e37c8eec70b97e7d767e9a09974a83b28e2ec72381729aa",
+      "member": "victoria-metrics-prod"
+    }
+  }
+}
