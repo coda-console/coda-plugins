@@ -50,6 +50,8 @@ const state = { busy: new Set(), writing: new Set(), notice: new Map(), heroNoti
 let netBusy = false, netView = null; // 同一页同一时间只有一个好友节点操作在途；netView 是开着的抽屉里读到的内容
 const via = m => ({ machine: m.id });
 const memberById = id => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
+// 模型服务的持有机不在这一页（如只在网关上打开）：model-adapter 经空间机器目录核对过就补进成员（没装好友插件），之后选择器、授出、列出与撤销都直接对它。
+const joinHolder = holder => { if (!memberById(holder.id)) members.push(pageMember(holder)); };
 // 一台机器的名字：视图里的成员用成员名，好友的机器钥匙用短公钥，别的用短 ID。
 const machineName = id => memberById(id)?.name ?? (isAuthor(id) ? `@${shortAuthor(id)}` : id ? String(id).slice(0, 8) : '—');
 function say(target, text, kind = 'hint') { target.className = kind; target.textContent = text; }
@@ -727,12 +729,13 @@ function readResources(names = [...Object.keys(READS), 'sessions', 'models'], { 
   // 模型：每台在线持有机 coda/resource-grant@1 上的模型授权，与装了好友插件的各台的 models.list（发出、收到的发现通知）。
   if (names.includes('models')) {
     const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'models')]));
-    models.list(members, ask, coda).then(reads => {
+    models.list(members, ask, coda, joinHolder).then(reads => {
       for (const [id, value] of Object.entries(reads)) {
         if (!current(d, id, 'models', gens.get(id))) continue;
-        // 持有机这次读不到：留着上次读到的模型授权，标为待核实，不让只含错误的结果盖掉。
-        const before = d.reads[id]?.modelGrants;
+        // 持有机这次读不到：留着上次读到的模型授权，标为待核实，不让只含错误的结果盖掉；只有几种资源没读成的，那几种留着上次的、逐条标待核实。
+        const before = d.reads[id]?.modelGrants, unread = value.modelGrants.unread;
         if (value.modelGrants.error && before?.grants) value.modelGrants = { ...before, stale: true };
+        if (unread && before?.grants) value.modelGrants.grants.push(...before.grants.filter(g => unread.some(one => one.kind === g.resource.kind)).map(g => ({ ...g, stale: true })));
         Object.assign(d.reads[id] ??= {}, value);
       }
       draw();
@@ -1708,7 +1711,7 @@ const writes = createWrites({ ask, members, onChange: entry => {
   draw();
 } });
 const dialogs = { make: makeDialog, show: showDialog, close: closeDialog, sync: syncDialogs, canShow };
-const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: shareFriends, titleOf: friendTitle, outRows: outRowsOf,
+const shareForm = createShareForm({ ask, coda, members, writes, dialogs, friends: shareFriends, titleOf: friendTitle, outRows: outRowsOf, join: joinHolder,
   grantTable: id => grantTables.get(id), ensureGrantTables, onClose: succeeded => {
     if (!succeeded) shareSeq++;
     if (state.detail && !detailFriend()) queueMicrotask(draw);

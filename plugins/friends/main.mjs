@@ -21,9 +21,10 @@
 //   原生客户端走具名服务 graph-sync（只认机主人证），同空间各台经协议操作、跨空间直连好友经单跳隧道自动双向对齐。出错不影响别的功能。
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
-// - 模型分享（lib/model-share.mjs）：本机作网关 B 的模型桥 friends/model-share@1 的 `use` 流（好友请求单跳委托到持有机的 model-router/source@1 friend-use），
-//   与发现通知 friends/model-use-notice 的发出、撤回、列表（`models.announce|models.unannounce|models.list`）；授权正本在持有机，好友页直调。
-//   本机作好友机 D 的本机代理（lib/model-proxy.mjs）：把收到的模型分享登记成本机模型服务 `friend`（scope local、ownerOnly），经好友通道转给网关 B。
+// - 模型分享（lib/model-share.mjs）：本机作网关 B 的模型桥 friends/model-share@1 的 `use` 流（好友请求单跳委托到持有机上原生接口或 model-router/source@1 目标的 friend-use），
+//   与发现通知 friends/model-use-notice 的发出、撤回、列表（`models.announce|models.unannounce|models.list`），以及可分享的原生模型服务（`models.targets`）；
+//   授权正本在持有机，好友页直调。
+//   本机作好友机 D（lib/model-proxy.mjs）：同一条记录上给本机 model-router 的目录操作 `catalog` 与调用流 `call`，经好友通道转给网关 B。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
@@ -53,7 +54,7 @@ const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'pack
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
 let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
-let packetStore = null, settlement = null, packets = null, transit = null, graphSync = null, modelProxy = null;
+let packetStore = null, settlement = null, packets = null, transit = null, graphSync = null;
 const handles = [];
 
 export async function activate(coda) {
@@ -75,6 +76,8 @@ export async function activate(coda) {
     'models.list': models.list,
     'models.announce': models.announce,
     'models.unannounce': models.unannounce,
+    // 空间里可分享的原生模型服务（三种接口，不带地址与 Key），好友页的「模型」候选。
+    'models.targets': models.targets,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);
@@ -133,9 +136,9 @@ export async function activate(coda) {
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
   handles.push(await coda.stream(MODEL_SHARE, 'use', models.use));
-  await models.start();
-  modelProxy = createModelProxy(coda, { list: models.list });
-  modelProxy.start().catch(e => console.error(`好友分享的模型的本机代理没能启动：${e?.message ?? e}`));
+  const modelProxy = createModelProxy(coda, { list: models.list, owner: (await models.start()).owner });
+  handles.push(await coda.handle(MODEL_SHARE, 'catalog', modelProxy.catalog));
+  handles.push(await coda.stream(MODEL_SHARE, 'call', modelProxy.call));
   borrowedQuota = createBorrowedQuota(coda, { targets: () => agentGateway?.targets() ?? [] });
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
     // 借入目标变了：转借红包在同空间发布的 offer（上游 lineage、可用性）跟着重发。
@@ -180,8 +183,6 @@ export async function activate(coda) {
 }
 
 export function deactivate() {
-  modelProxy?.stop();
-  modelProxy = null;
   graphSync?.stop();
   graphSync = null;
   transit?.stop();

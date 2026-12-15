@@ -1,47 +1,41 @@
-// 好友模型分享（先导）：好友机 D 上的本机代理。只做 D 本机出站：不声明好友入站、不进空间目录、不进出借发现。
-// 链路：D 的 Claude → 本机 127.0.0.1 随机端口（清单 contributes.modelProviders 的 `friend`，scope local、ownerOnly，经 coda.modelServices.registerLocal 登记）
-// → D 的 coda/accord@1 `friend` 流 → 网关 B 的 friends/model-share@1 桥记录（ID 是通知里的 `bridge`）的 `use` 流 → 持有机 A 的 model-router/source@1 friend-use。
-// - 来源：本机收到的有效发现通知（lib/model-share.mjs 的 list().received：签它的机器钥匙正是本机连到签发人的个人证书通道那一头）。
-//   每 15 秒对齐一次（启动时不读，先按空集合登记），Claude 调 /models、或请求了列表里没有的型号时当场对齐。
-//   只有完整（没截断）的通知列表里缺席的才当撤回；截断的列表只增改、不删。持有机明确答 `revoked` 的当场移除。不做额度与结算，准入全在持有机。
-// - 路径（基址不含 /v1，与 model-router 的 Anthropic 服务一致）：`GET /v1/models`（也认 `/models`）、`POST /v1/messages`、`POST /v1/messages/count_tokens`。
-// - 型号 ID：一律是 `<来源标识>/<上游原 ID>`，来源标识是（签发人根身份, 来源记录 ID）的 SHA-256 前 12 位十六进制，不用会变的显示名。
-//   一个 ID 永远只指那一个来源：来源撤回后它的 ID 答 404，不会落到别的来源（哪怕那边有同名型号）。
-// - GET /models：逐个来源经好友通道按 Anthropic 游标翻页读它的 GET /models（`limit` 1000、`after_id`，至多 10 页），每个来源有截止时间并把取消传下去，
-//   挂住的来源不拖住别的来源与后续轮次。读失败（非 2xx、形状不对、超时、通道不通）保留这个来源上一次确认的快照，没有快照就暂不可用（不列）；
-//   翻到页数上限或游标异常是「未读全」：读到的加上快照里没再读到的一起留着。型号集合变了 revision 跟着变（宿主据此让 Claude 刷新）。
-// - POST：按请求体的 `model` 找到通知（签发人、B 桥记录、A 机器、来源记录），按签发人根身份选本机连到签通知那台网关的通道（已互认、个人证书、新的在前），
-//   没打通（not_found、peer_offline、service_unavailable）换下一条；只把请求体顶层 `model` 的值改回上游原 ID，其余原文逐字节照发。只转 content-type、accept、anthropic-version、anthropic-beta：
-//   本地鉴权头（Authorization、x-api-key 等）不出机。应答（含 SSE、Retry-After）原样流式带回。
-// - 错误（Anthropic 形状）：持有机拒绝（forbidden、revoked）403；网关都不通或持有机连不上 503；未知型号 404。
-// 边界：回环端口不设鉴权（与别的本机模型服务同一边界），本机任何能连到 127.0.0.1 的进程都能直连它，以 D 机主的好友身份调用。
+// 好友模型分享（二期）：好友机 D 上给本机 model-router 用的两个窄接口，挂在本机 friends/model-share@1 记录（key `local`）上。
+// 只做 D 本机出站：不列进 friendStreams、不进空间目录、不进出借发现；调用方只认本机的 model-router 插件（caller.plugin 是 model-router、
+// caller.machine 是这条记录的 owner，不是好友、不是委托好友、不是客户端），同空间别的机器、页面、别的插件一律 forbidden（effects none）。
+// 链路：D 的 model-router → `catalog` 操作 / `call` 流 → D 的 coda/accord@1 `friend` 流 → 网关 B 的 friends/model-share@1 桥记录（ID 是通知里的
+// `bridge`）的 `use` 流 → 持有机 X 上目标记录的 friend-use。
+// - 来源：本机收到的有效发现通知（lib/model-share.mjs 的 list().received，已规范化成 v2 字段）。按需对齐：`catalog` 每次全量重读型号，
+//   `call` 遇到目录里没有的型号当场对齐一次。只有完整（没截断）的通知列表里缺席的才当撤回；截断的列表只增改、不删。持有机明确答 `revoked` 的当场移除。
+// - 叶子 ID：（签发人根身份, target.kind, target.id, target.holder, api）的 SHA-256 前 16 位十六进制，不用会变的显示名。
+//   型号 ID：一律是 `<叶子 ID>/<上游原 ID>`。一个 ID 永远只指那一个目标：撤回后答 404，不会落到别的目标（哪怕那边有同名型号）。
+// - 目录：逐个来源经好友通道读它的 GET /models；Anthropic 按游标翻页（`limit` 1000、`after_id`，至多 10 页），OpenAI 两种读一页（`has_more` 为真算未读全）。
+//   每个来源有截止时间并把取消传下去，挂住的来源不拖住别的来源。读失败（非 2xx、形状不对、超时、通道不通）保留这个来源上一次确认的快照，
+//   没有快照就暂不可用（不列）；翻到页数上限或游标异常是「未读全」：读到的加上快照里没再读到的一起留着。型号集合变了 revision 跟着变。
+// - 调用：按叶子 ID 与型号找到通知，按签发人根身份选本机连到签通知那台网关的通道（已互认、个人证书、新的在前），没打通（not_found、peer_offline、
+//   service_unavailable）换下一条；只把请求体顶层 `model` 的值改回上游原 ID，其余原文逐字节照发。只转 content-type、accept、anthropic-version、
+//   anthropic-beta。应答（含 SSE、Retry-After）原样流式带回。
+// - 错误（目标协议形状，见 model-share.mjs 的 failure）：持有机拒绝（forbidden、revoked）403；网关都不通或持有机连不上 503；未知叶子、型号或路径 404；
+//   请求体不对、路径与叶子的协议不配 400；方法不对 405；别的失败 502。
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
-import { createServer } from 'node:http';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { POLL_MS } from './rpc-holder.mjs';
-import { MODEL_SHARE } from './model-share.mjs';
+import { MODEL_SHARE, MODEL_SOURCE, PASS_HEADERS, failure } from './model-share.mjs';
 import { rootChannels } from './session-read.mjs';
 
-export const MODEL_PROVIDER = 'friend';
+const ROUTER = 'model-router';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
-const ROUTES = { '/v1/messages': ['POST', '/messages'], '/v1/messages/count_tokens': ['POST', '/messages/count_tokens'], '/v1/models': ['GET', '/models'], '/models': ['GET', '/models'] };
-const PASS_HEADERS = ['content-type', 'accept', 'anthropic-version', 'anthropic-beta'];
-const DROP_HEADERS = new Set(['connection', 'content-length', 'content-encoding', 'transfer-encoding', 'keep-alive']);
-const LOCATORS = ['holder', 'source', 'kind', 'stream'];
+const ANTHROPIC = 'anthropic-messages';
+// 调用流放行的协议路径 → 它属于的接口。型号列表只经 `catalog` 给。
+const CALL_PATHS = { '/chat/completions': 'openai-completions', '/responses': 'openai-responses', '/messages': ANTHROPIC, '/messages/count_tokens': ANTHROPIC };
+const LOCATORS = ['leaf', 'holder', 'source', 'kind', 'id', 'stream'];
 // 开流时抛出的这几种是这条通道没打通，换下一条。
 const UNROUTED = new Set(['not_found', 'peer_offline', 'service_unavailable']);
 const DENIED = new Set(['forbidden', 'revoked']);
 const UNREACHABLE = new Set(['gateway_unreachable', 'holder_offline', ...UNROUTED]);
-const ERROR_TYPES = { 400: 'invalid_request_error', 403: 'permission_error', 404: 'not_found_error', 405: 'invalid_request_error' };
+const LEAF = /^[0-9a-f]{16}$/;
 
-const failure = (status, message) => Response.json({ type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message } }, { status, headers: { 'cache-control': 'no-store' } });
 const keyOf = notice => `${notice.from}\u0000${notice.grantId}`;
 const MODEL_PAGES = 10, PAGE_LIMIT = 1000;
 export const MODELS_TIMEOUT_MS = 10_000;
-/** 来源标识：（签发人根身份, 来源记录 ID）派生，型号 ID 的前缀。 */
-export const sourceTag = notice => createHash('sha256').update(`${notice.from}\u0000${notice.source}`).digest('hex').slice(0, 12);
+/** 叶子 ID：签发人根身份 + 完整 target + api 派生。 */
+export const leafOf = ({ issuerRoot, target, api }) => createHash('sha256').update([issuerRoot, target.kind, target.id, target.holder, api].join('\u0000')).digest('hex').slice(0, 16);
 // 截止时间一到就不再等（下面的流即使不理会取消也一样）。
 const within = (work, signal) => new Promise((resolve, reject) => {
   signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -71,18 +65,31 @@ function topModelSpan(text) {
   return span;
 }
 
-/** `list`：lib/model-share.mjs 的 list（用它的 received 与 truncated）。`modelsTimeoutMs`：每个来源一轮目录读取的截止时间。 */
-export function createModelProxy(coda, { list, timers = globalThis, pollMs = POLL_MS, modelsTimeoutMs = MODELS_TIMEOUT_MS, log = text => console.error(text) }) {
+/**
+ * `list`：lib/model-share.mjs 的 list（用它的 received 与 truncated）。`owner`：本机 friends/model-share@1 记录的 owner（本机机器 ID）。
+ * `modelsTimeoutMs`：每个来源一轮目录读取的截止时间。
+ */
+export function createModelProxy(coda, { list, owner, modelsTimeoutMs = MODELS_TIMEOUT_MS, log = text => console.error(text) }) {
   // 键（签发人根身份, 授权号）→ { notice, models }；models 是上一次确认的上游型号快照，从没读成是 null（暂不可用）。
   const sources = new Map(), revoked = new Set();
-  let catalog = new Map(), revision = null, service = null, server = null, timer = null, stopped = false, queue = Promise.resolve();
+  // shelves：叶子 ID → 给出它的那条通知（只收已确认型号快照的，空快照也算）；catalog：型号 ID → 型号，只用来填叶子。
+  let shelves = new Map(), catalog = new Map(), revision = null, truncated = false, queue = Promise.resolve();
+
+  function admit(ctx) {
+    const caller = ctx?.caller;
+    if (caller?.plugin !== ROUTER || typeof owner !== 'string' || caller.machine !== owner || caller.friend || caller.delegatedFriend || caller.role === 'client')
+      throw coda.error('forbidden', '收到的好友模型分享只给本机的模型管理与路由插件（model-router）用', { effects: 'none' });
+  }
 
   // 经好友通道开 B 的桥：只试本机连到签发人、且正是签通知那台网关的个人证书通道。
   async function forward(notice, { method, path, search = new URLSearchParams(), headers, body, signal }) {
     const accord = await coda.get(ACCORD);
     const channels = rootChannels(Array.isArray(accord?.status?.friends) ? accord.status.friends : [], notice.from).filter(friend => friend.machine === notice.gateway);
     for (const name of LOCATORS) search.delete(name);
-    const query = `?${new URLSearchParams([['holder', notice.holder], ['source', notice.source], ...search])}`;
+    const { kind, id, holder } = notice.target;
+    // 来源记录目标沿用旧的 holder + source（签它的可能是还只认旧参数的网关）；原生目标用 holder + kind + id。
+    const locate = kind === MODEL_SOURCE ? [['holder', holder], ['source', id]] : [['holder', holder], ['kind', kind], ['id', id]];
+    const query = `?${new URLSearchParams([...locate, ...search])}`;
     for (const friend of channels) {
       const suffix = `/${[friend.node, friend.scope, MODEL_SHARE, notice.bridge].map(encodeURIComponent).join('/')}/streams/use${path}`;
       try { return await coda.openStream(ACCORD, 'friend', { method, suffix, search: query, headers, signal, ...(body === undefined ? {} : { body }) }); }
@@ -96,19 +103,20 @@ export function createModelProxy(coda, { list, timers = globalThis, pollMs = POL
     sources.delete(key);
   }
 
-  // 按游标翻页读一个来源的型号：{ models, complete }；非 2xx、形状不对抛错（整轮算读失败）。
+  // 读一个来源的型号：{ models, complete }；非 2xx、形状不对抛错（整轮算读失败）。Anthropic 按游标翻页，OpenAI 读一页。
+  // 可选的显示名在这里规整：不是字符串就用型号 ID。
   async function readPages(notice, signal) {
-    const models = [];
+    const paged = notice.api === ANTHROPIC, models = [];
     let after = null;
     for (let page = 0; page < MODEL_PAGES; page++) {
-      const search = new URLSearchParams({ limit: String(PAGE_LIMIT), ...(after ? { after_id: after } : {}) });
+      const search = new URLSearchParams(paged ? { limit: String(PAGE_LIMIT), ...(after ? { after_id: after } : {}) } : {});
       const response = await forward(notice, { method: 'GET', path: '/models', search, headers: { accept: 'application/json' }, signal });
       if (!response.ok) throw new Error(`GET /models 答 ${response.status}`);
       const body = await response.json();
       if (!Array.isArray(body?.data) || !body.data.every(model => typeof model?.id === 'string' && model.id)) throw new Error('GET /models 的应答形状不对');
-      models.push(...body.data);
+      models.push(...body.data.map(({ id, display_name }) => ({ id, display_name: typeof display_name === 'string' ? display_name : id })));
       if (body.has_more !== true) return { models, complete: true };
-      if (typeof body.last_id !== 'string' || body.last_id === after) return { models, complete: false };
+      if (!paged || typeof body.last_id !== 'string' || body.last_id === after) return { models, complete: false };
       after = body.last_id;
     }
     return { models, complete: false };
@@ -120,39 +128,40 @@ export function createModelProxy(coda, { list, timers = globalThis, pollMs = POL
       const signal = AbortSignal.timeout(modelsTimeoutMs);
       const { models, complete } = await within(readPages(notice, signal), signal);
       if (complete) return models;
-      log(`好友分享的模型没读全（${notice.sourceName}）：保留读到的与上次的`);
+      log(`好友分享的模型没读全（${notice.displayName}）：保留读到的与上次的`);
       const seen = new Set(models.map(model => model.id));
       return [...models, ...(known ?? []).filter(model => !seen.has(model.id))];
     } catch (error) {
       if (error?.code === 'revoked') forget(key);
-      else log(`读不出好友分享的模型（${notice.sourceName}），${known ? '沿用上次的' : '暂不可用'}：${error?.message ?? error}`);
+      else log(`读不出好友分享的模型（${notice.displayName}），${known ? '沿用上次的' : '暂不可用'}：${error?.message ?? error}`);
       return known;
     }
   }
 
-  // 按来源标识（见文件头）排型号；集合变了才换 revision。同一来源有几条通知（不同授权号）时按键序只认第一条。
+  // 按叶子与型号 ID（见文件头）排型号；同一叶子有几条通知（不同授权号）时按键序只认第一条（叶子的显示名也取它）给出的同名型号。
+  // 叶子按已确认的快照建（空列表也成叶子），从没读成的不建。叶子或型号集合变了才换 revision。
   function rebuild() {
-    const next = new Map();
+    const next = new Map(), leaves = new Map();
     for (const [key, { notice, models }] of [...sources].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
       if (revoked.has(key) || !models) continue;
-      const tag = sourceTag(notice);
+      const leaf = leafOf(notice);
+      if (!leaves.has(leaf)) leaves.set(leaf, notice);
       for (const model of models) {
-        const id = `${tag}/${model.id}`;
-        if (!next.has(id)) next.set(id, { key, notice, upstream: model.id, model });
+        const id = `${leaf}/${model.id}`;
+        if (!next.has(id)) next.set(id, { key, leaf, notice, upstream: model.id, model });
       }
     }
+    shelves = leaves;
     catalog = next;
-    const digest = createHash('sha256').update([...next].map(([id, { key }]) => `${id}\u0000${key}`).sort().join('\n')).digest('hex').slice(0, 16);
-    if (digest === revision) return;
-    revision = digest;
-    service?.update({ revision });
+    revision = createHash('sha256').update([...leaves.keys(), ...[...next].map(([id, { key }]) => `${id}\u0000${key}`)].sort().join('\n')).digest('hex').slice(0, 16);
   }
 
   // 对齐收到的通知：完整列表里缺席的移除（截断的不删）；新来的（或 refetch 时全部）读一次型号。排成一条队。
   function sync({ refetch = false } = {}) {
     const run = queue.then(async () => {
-      const { received, truncated } = await list();
-      const live = new Map(received.map(notice => [keyOf(notice), notice]));
+      const read = await list();
+      truncated = read.truncated;
+      const live = new Map(read.received.map(notice => [keyOf(notice), notice]));
       if (!truncated) for (const key of [...sources.keys(), ...revoked]) if (!live.has(key)) { sources.delete(key); revoked.delete(key); }
       await Promise.all([...live].filter(([key]) => !revoked.has(key)).map(async ([key, notice]) => {
         const known = sources.get(key);
@@ -165,83 +174,51 @@ export function createModelProxy(coda, { list, timers = globalThis, pollMs = POL
     queue = run.catch(() => {});
     return run;
   }
-  const kick = () => { sync().catch(error => log(`好友分享的模型没能刷新：${error?.message ?? error}`)); };
 
-  async function models() {
+  // `catalog` 操作（safe）：收到的分享，每项一个叶子。
+  async function listLeaves(_input, ctx) {
+    admit(ctx);
     await sync({ refetch: true });
-    const data = [...catalog].map(([id, { notice, model }]) => ({
-      type: 'model', id, display_name: `${model.display_name ?? model.id}（${notice.sourceName}）`, ...(model.created_at ? { created_at: model.created_at } : {}),
-    }));
-    return Response.json({ data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null });
+    const leaves = new Map([...shelves].map(([leaf, notice]) => [leaf, { id: leaf, api: notice.api, displayName: notice.displayName, issuerRoot: notice.issuerRoot, models: [] }]));
+    for (const [id, { leaf, upstream, model }] of catalog) leaves.get(leaf).models.push({ id, upstream, displayName: model.display_name });
+    return { revision, truncated, leaves: [...leaves.values()] };
   }
 
-  async function call(method, path, request, url, signal) {
-    const raw = Buffer.concat(await Array.fromAsync(request));
+  // `call` 流：`?leaf=<叶子 ID>`，后缀是协议路径（只 POST），请求体顶层 `model` 是目录里这片叶子的型号 ID。
+  async function call(request, ctx) {
+    admit(ctx);
+    const url = new URL(request.url), api = Object.hasOwn(CALL_PATHS, url.pathname) ? CALL_PATHS[url.pathname] : null;
+    if (!api) return failure(null, 404, `不支持的路径：${url.pathname}`);
+    if (request.method !== 'POST') return failure(api, 405, `${url.pathname} 只接受 POST`);
+    const leaf = url.searchParams.get('leaf');
+    if (!LEAF.test(leaf ?? '')) return failure(api, 400, '需要有效的叶子 ID（leaf）', 'invalid_leaf');
+    const raw = Buffer.from(await request.arrayBuffer());
     const text = raw.toString('utf8');
     let body;
-    try { body = JSON.parse(text); } catch { return failure(400, '请求体不是 JSON'); }
-    if (typeof body?.model !== 'string') return failure(400, '请求体缺 model');
-    if (!catalog.has(body.model)) await sync();
+    try { body = JSON.parse(text); } catch { return failure(api, 400, '请求体不是 JSON', 'invalid_body'); }
+    if (typeof body?.model !== 'string') return failure(api, 400, '请求体缺 model', 'invalid_body');
+    // 按需刷新失败也按协议答错误体（准入拒绝在上面 admit，仍是开流前抛出）。
+    if (catalog.get(body.model)?.leaf !== leaf) {
+      try { await sync(); }
+      catch (error) { return failure(api, UNREACHABLE.has(error?.code) ? 503 : 502, `好友分享的模型目录没能刷新：${error?.message ?? error}`, error?.code ?? null); }
+    }
     const entry = catalog.get(body.model);
-    if (!entry) return failure(404, `没有好友分享的这个模型：${body.model}`);
-    const headers = Object.fromEntries(PASS_HEADERS.flatMap(name => typeof request.headers[name] === 'string' ? [[name, request.headers[name]]] : []));
+    if (entry?.leaf !== leaf) return failure(api, 404, `没有好友分享的这个模型：${body.model}`, 'model_not_found');
+    if (entry.notice.api !== api) return failure(api, 400, `这个模型走 ${entry.notice.api}，不接 ${url.pathname}`, 'wrong_api');
+    const headers = Object.fromEntries(PASS_HEADERS.flatMap(name => { const value = request.headers.get(name); return value === null ? [] : [[name, value]]; }));
     const [start, stop] = topModelSpan(text);
     const sent = Buffer.concat([raw.subarray(0, Buffer.byteLength(text.slice(0, start))), Buffer.from(JSON.stringify(entry.upstream)), raw.subarray(Buffer.byteLength(text.slice(0, stop)))]);
     try {
-      return await forward(entry.notice, { method, path, search: url.searchParams, headers, body: sent, signal });
+      return await forward(entry.notice, { method: 'POST', path: url.pathname, search: url.searchParams, headers, body: sent, signal: ctx?.signal });
     } catch (error) {
       if (DENIED.has(error?.code)) {
         if (error.code === 'revoked') { forget(entry.key); rebuild(); }
-        return failure(403, '这个模型的分享已撤销或你无权使用');
+        return failure(api, 403, '这个模型的分享已撤销或你无权使用', error.code);
       }
-      if (UNREACHABLE.has(error?.code)) return failure(503, `好友的网关或持有这个模型的电脑现在连不上：${error.message}`);
-      return failure(502, `好友分享的模型调用失败：${error?.message ?? error}`);
+      if (UNREACHABLE.has(error?.code)) return failure(api, 503, `好友的网关或持有这个模型的电脑现在连不上：${error.message}`, error.code);
+      return failure(api, 502, `好友分享的模型调用失败：${error?.message ?? error}`, error?.code ?? null);
     }
   }
 
-  async function respond(request, signal) {
-    const url = new URL(request.url, 'http://127.0.0.1');
-    const route = ROUTES[url.pathname];
-    if (!route) return failure(404, `不支持的路径：${url.pathname}`);
-    const [method, path] = route;
-    if (request.method !== method) return failure(405, `${url.pathname} 只接受 ${method}`);
-    return method === 'GET' ? models() : call(method, path, request, url, signal);
-  }
-
-  async function serve(request, reply) {
-    const aborted = new AbortController();
-    reply.on('close', () => { if (!reply.writableFinished) aborted.abort(); });
-    const response = await respond(request, aborted.signal).catch(error => failure(502, String(error?.message ?? error)));
-    reply.writeHead(response.status, [...response.headers].filter(([name]) => !DROP_HEADERS.has(name)).flat());
-    if (!response.body) return reply.end();
-    await pipeline(Readable.fromWeb(response.body), reply).catch(() => {});
-  }
-
-  return {
-    sync,
-    async start() {
-      const http = createServer(serve);
-      http.listen(0, '127.0.0.1');
-      await once(http, 'listening');
-      // 空闲的回环端口不拖住进程（与定时器同样 unref）；在途的连接照常保持。
-      http.unref();
-      // 端口还没开好就停了：close 在开好之前不生效，这里补关。
-      if (stopped) return void http.close();
-      server = http;
-      rebuild();
-      service = coda.modelServices.registerLocal(MODEL_PROVIDER, { url: `http://127.0.0.1:${server.address().port}`, revision });
-      timer = timers.setInterval(kick, pollMs);
-      timer?.unref?.();
-    },
-    stop() {
-      stopped = true;
-      if (timer) timers.clearInterval(timer);
-      timer = null;
-      service?.dispose();
-      service = null;
-      server?.closeAllConnections();
-      server?.close();
-      server = null;
-    },
-  };
+  return { catalog: listLeaves, call, sync };
 }
