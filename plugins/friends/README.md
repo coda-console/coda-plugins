@@ -378,9 +378,30 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 | --- | --- |
 | 持有机 A | 0.6.0 及以上的 model-router，配好这条 Anthropic 来源与 Key；授权正本在 A 的 `coda/resource-grant@1`，不必装好友插件 |
 | 网关 B | 本版好友插件，**另要装新版 model-router（0.6.0 及以上）**：宿主委托定位前要认识 `model-router/source@1` 的完整协议定义（`friend-use` 流与 `model-use` 能力）；B 上不用配任何来源 |
-| 好友机 D | 好友插件（本机代理在下一版） |
+| 好友机 D | 本版好友插件（0.38.0 及以上，宿主要到 API Level 78）与新版 claude 插件；**不需要** model-router，也不配任何来源或 Key |
 
 - **授出**：好友详情「授予…」的统一表单里类型选「模型」，列出空间里启用的 Anthropic Messages 来源（按持有机分组；没装 model-router 或没有这样的来源时，筛到「模型」写明原因，页面其余照常）。只授给经个人证书认证的好友（`rootAuthor`），裸机器绑定的不可选并写明原因。页面直接对 A 调 `issue`（`{ resource: { kind: 'model-router/source@1', id: <来源记录 ID>, holder: A }, subject: { kind: 'rootAuthor', key }, capability: 'model-use' }`，调用 id 就是 `requestId`）；结果不明的在保留窗口内按原 `requestId` 重发，「查回」问 A 的 `lookup-request`：命中即终态，明确查无是「结果无法确认」，A 不可达仍「结果待确认」。直接成功、原 `requestId` 重试、查回命中三条路径共用一个收尾：先按授权号向 A `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，表单留着写明原因，只能「关闭」。
 - **发现通知**：A 落盘后经一台在线的、与 TA 有个人证书通道的网关 B 发 `models.announce`：保留种类 `friends/model-use-notice`，B 的机器钥匙直签，ID 是授权号，受众恰是 TA 的根身份，`body: { v: 1, issuerRoot, grantId, holder, source, capability: 'model-use', sourceName, bridge }`（`bridge` 是 B 上桥记录的 ID）。B 没装 0.6.0 及以上的 model-router（按本机 `coda/plugin@1` 记录的版本认，friend-use 流从这一版起才有）就拒发 `model_router_missing`，没绑个人证书、或和 TA 没有带个人证书的已互认通道也不发。页面按候选网关的顺序逐台试，试过的都缺新版 model-router 时表单写明「没有可用的网关：请在与该好友互认的机器上安装新版 model-router」（补发时写在那一行上）。它只是发现投影，不是授权表：任何准入都不读它。收到的一方（`models.list` 的 `received`）要求签它的机器钥匙正是本机连到 `issuerRoot` 的个人证书通道那一头，按（签发人根身份, 授权号）只列一次。
 - **列出与撤销**：好友详情的「分享给 TA 的模型」读各台在线持有机 `coda/resource-grant@1` 上 `model-use` 的授权（按资源种类读，含已撤销、已过期），状态有可用、发现同步待补（看不到网关发过的通知，可补发、可撤销）、持有机离线、已撤销、已过期；持有机这次读不到（离线、出错）时留着详情里上次读到的授权行，没撤、没过期的标「持有机离线 / 状态待核实」。「TA 分享给我的模型」列收到的通知；有电脑的通知读取失败或只读到截断的一页（首次就读不到也一样）时写「未读全」，不说「TA 还没有授给你模型」。撤销只发给 A，A 确认就生效；之后请各台在线网关尽力撤回通知（`models.unannounce`，同一 ID、保留原内容、受众为空）。
 - **网关 B 的桥**：`friends/model-share@1` 的记录 key 是 `local`，流 `use`（在 `friendStreams` 里对好友开放）。只收好友的请求，目标固定是 `model-router/source@1` 的 `friend-use`；只放行 `POST /messages`、`POST /messages/count_tokens`、`GET /models`（别的路径 `400`、方法不对 `405`，Anthropic 形状的错误）。查询参数 `holder`（A 的机器 ID）、`source`（来源记录 ID）是定位参数，须是 UUID，校验后剥离；`kind`、`stream` 也是保留的定位名，给了只许是 `model-router/source@1` 与 `friend-use`；其余查询参数照转。不读 `caller.friend.rootAuthor`（普通好友入站不带它）：好友身份由宿主从已验证的入站上下文放进委托，A 硬性核验。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`，调用方的鉴权头一律不转；请求体与应答（含 SSE）流式透传，应答头由宿主按白名单带回（含 `Retry-After`）；A 连不上答 `holder_offline`，A 的准入拒绝（`forbidden`、`revoked`）原样带回。桥不存授权、不记用量、不缓存任何正本。
+
+#### 好友机 D 的本机代理
+
+D 上的好友插件在 `127.0.0.1` 的随机端口起一个 HTTP 服务（`lib/model-proxy.mjs`），用 `coda.modelServices.registerLocal` 登记成本机模型服务「好友分享的模型」（清单 `contributes.modelProviders` 的 `friend`：`api: "anthropic-messages"`、`scope: "local"`、`ownerOnly: true`）。它只做 D 本机出站：不声明好友入站、不进空间目录、不跨机交付、不进出借发现。
+
+- **在 Claude 里选**：D 上打开 claude 插件的设置「模型服务」（`claude.modelProviders`），勾选「好友分享的模型」；之后会话的模型列表里多一组，列的就是好友分享给你的型号，选中哪个，那个会话就经好友通道走那条来源。没有收到分享时这一组是空的。
+- **型号列表**（`GET /v1/models`，也认 `/models`）：汇总本机收到的有效发现通知（见上「发现通知」的接收校验），逐个经好友通道按 Anthropic 游标翻页读来源的 `GET /models`（`limit=1000`、`after_id=<上一页的 last_id>`，至多 10 页），按 Anthropic 列表格式（`data[].type/id/display_name`、`has_more: false`）返回，`display_name` 后面括注来源显示名。型号集合变了 revision 就变，Claude 据此刷新。收到的通知每 15 秒对齐一次（启动时不读，先按空集合登记）；Claude 调 `/models`、或请求了列表里没有的型号时当场对齐。
+- **型号 ID 绑定来源、永不改绑**：每个型号一律写成 `<来源标识>/<上游原 ID>`，来源标识是（签发人根身份, 来源记录 ID）的 SHA-256 前 12 位十六进制，不用会变的显示名；调用时代理改回上游原 ID 再发。来源撤回后它的 ID 一律答 `404`，哪怕之后另一位好友的来源有同名型号，请求也不会发到那边。不带来源标识的裸型号名不认。
+- **读不出与空列表分开**：读取失败（非 2xx、应答形状不对、超时、通道不通）保留这个来源上一次确认的快照；从没读成的来源暂不可用，不列出，也不当成空列表。只有来源答了有效的空列表才清空它的型号。翻到 10 页上限、或 `has_more` 为真却没有可用的 `last_id`（缺了或与上一页相同）算「未读全」：读到的加上快照里这次没读到的一起留着，并在插件日志里写明没读全。
+- **截止时间**：每个来源一轮目录读取限时 10 秒，到时取消它的流并放弃这一轮（照上条沿用快照）；一个来源挂住不拖住别的来源，也不拖住下一轮。
+- **调用**（`POST /v1/messages`、`POST /v1/messages/count_tokens`）：按请求体的 `model` 找到对应通知（签发人、B 的桥记录、持有机 A、来源记录），按签发人根身份选本机连到**签这条通知的那台网关**的通道（已互认、个人证书认证、更新的在前），开 `coda/accord@1` 的 `friend` 流到 B 桥的 `use`；没打通（`not_found`、`peer_offline`、`service_unavailable`）换下一条。请求体只把顶层 `model` 的值改回上游原 ID，其余原文逐字节照发（大整数、嵌套对象里同名的 `model` 都不动）；应答（含 SSE）流式透传，查询参数照转（`holder`、`source`、`kind`、`stream` 由代理按通知填）。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`：Claude 带的本地鉴权头（`Authorization`、`x-api-key`）不出机；`Retry-After` 等应答头原样带回。
+- **错误**（都是 Anthropic 错误体 `{ type: "error", error: { type, message } }`）：持有机拒绝（`forbidden`、`revoked`）回 `403`「这个模型的分享已撤销或你无权使用」；网关都连不上或持有机连不上（`holder_offline`）回 `503`；型号不在列表里回 `404`。
+- **撤销**：通知撤回（受众为空）后，下次对齐就从型号列表移除——只按**完整**的通知列表判缺席：本机读到的通知列表被截断（`truncated`）时只增改、不删任何分享。持有机明确答 `revoked` 的，当场移除、不再去问它。准入只认 A 的正本，撤权对下一次请求生效。
+- **`ownerOnly` 的含义**：这个服务只交给 D 机主本人的会话；受限访客会话与借出的隔离运行时拿不到它，也不能把它的型号设成访客邀请或授权的默认值、锁定值，免得把好友给你的授权转授给第三方。由宿主执行（API Level 78），插件只声明。
+- **已知边界**：回环端口不设鉴权，与别的本机模型服务是同一个边界，先导期接受：本机任何能连到 `127.0.0.1` 的进程（不限同一系统用户）都能直连这个端口，以 D 机主的好友身份调用好友分享的模型。
+
+| 机器 | 装什么 | 做什么 |
+| --- | --- | --- |
+| 持有机 A | model-router 0.6.0 及以上，配好 Anthropic 来源与 Key | 授权正本（`coda/resource-grant@1`），按好友根身份放行 `friend-use`，Key 不出 A |
+| 网关 B | 好友插件 + model-router 0.6.0 及以上（不配来源） | 发、撤发现通知；桥 `friends/model-share@1` 的 `use` 单跳委托到 A |
+| 好友机 D | 好友插件 0.38.0 及以上 + 新版 claude（不要 model-router） | 本机代理「好友分享的模型」，Claude 经它调用 |
