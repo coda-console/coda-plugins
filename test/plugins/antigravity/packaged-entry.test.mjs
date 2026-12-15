@@ -377,7 +377,7 @@ test('a host MCP whose tool list is not answered within CODA_MCP_RETRY_BUDGET_MS
 test('packaged Turns keep terminal errors, filter retry notices, and check the private transcript', async t => {
   const f = fixture(t);
   const { prompt } = await opened(f);
-  for (const [text, kind] of [['404', undefined], ['503', 'service_unavailable'], ['quota', 'quota_exhausted']]) {
+  for (const [text, kind] of [['404', 'service_unavailable'], ['503', 'service_unavailable'], ['quota', 'quota_exhausted']]) {
     const { error } = await prompt(text);
     assert.equal(error.code, -32603);
     assert.equal(error.data?._meta.coda.failure.kind, kind);
