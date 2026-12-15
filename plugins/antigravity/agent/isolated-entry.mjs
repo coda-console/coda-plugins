@@ -1,8 +1,10 @@
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
+import { join } from 'node:path';
 import { readFrames } from '@coda-console/protocol/frames';
 import { openRun } from '../friend-runtime.mjs';
 import { agyTool } from '../scripts/agy.mjs';
+import { cleanroomSettings } from './cleanroom.mjs';
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.env;
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
@@ -12,6 +14,7 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => sto
 const stopped = error => { if (!signal.aborted || error?.name !== 'AbortError') throw error; };
 const native = await openRun({
   directory, stop, signal, core: true, executable: () => agyTool(),
+  cleanroom: cleanroomSettings(process.env, join(process.env.CODA_PLUGIN_STATE ?? directory, 'cleanroom-agy-sha256.json')),
   async forward(payload, requestSignal) {
     const { server, headers, body } = JSON.parse(payload);
     const response = await fetch(server ? callback + '/' + server : callback, {

@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.11.4",
+  "version": "1.11.5",
   "engines": {
     "coda": 61
   },
@@ -14,6 +14,32 @@
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
+    "configuration": {
+      "title": "Antigravity",
+      "properties": {
+        "antigravity.cleanroom": {
+          "title": "净室实验",
+          "type": "boolean",
+          "order": 0,
+          "default": false,
+          "description": "实验性，默认关闭。打开后，这台机器上的 Core 隔离会话改由 Layer 的 agy-cleanroom 入口启动 agy：启动时现算 agy 的 SHA-256，MCP 改走插件在本机提供的 HTTP 端点，不带入 Antigravity 登录。入口拒绝或不可用时会话报不可用，不会改用普通启动。"
+        },
+        "antigravity.cleanroomLayer": {
+          "title": "净室 layer 路径",
+          "type": "string",
+          "order": 1,
+          "default": "",
+          "description": "本机 layer 可执行文件的绝对路径。净室实验打开而这里为空或无法运行时，会话报不可用。"
+        },
+        "antigravity.cleanroomModelRelay": {
+          "title": "净室模型中继",
+          "type": "string",
+          "order": 2,
+          "default": "",
+          "description": "模型中继 Unix 套接字的绝对路径，原样交给入口的 -model-relay。净室实验打开而这里为空时，会话报不可用。"
+        }
+      }
+    },
     "agents": [
       {
         "id": "antigravity",
