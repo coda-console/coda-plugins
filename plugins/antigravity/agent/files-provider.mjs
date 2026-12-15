@@ -28,6 +28,18 @@ const RETRY_MS = 50, RETRY_MOST_MS = 2000;
 const FOLLOW = new Set(['write', 'output', 'close', 'wait', 'signal']);
 const OPS = new Set(['stat', 'readdir', 'read', 'create', 'commit', 'truncate', 'mkdir', 'unlink', 'rmdir', 'rename', 'spawn', ...FOLLOW]);
 
+// What the tools a project machine's provider lists (`tools/list`, as the session's authorization lets it list them) say. `gaps`:
+// what this adapter cannot do without, the reads, and a wait that takes a `timeout` where one is listed (the backend after 972f0b1;
+// an end is asked for WAIT_MS at a time). `commands`: whether a process may start (`files__spawn`, hidden in safe mode and by a grant
+// narrowed to fewer operations). The provider's tools and its process tools came to the backend together: one with the first and
+// not the second is only ever an authorization that allows no commands.
+export function providerTools(tools) {
+  const listed = new Map(tools.map(tool => [tool.name, tool]));
+  const gaps = ['stat', 'readdir', 'read'].map(op => 'files__' + op).filter(name => !listed.has(name));
+  if (listed.has('files__wait') && !listed.get('files__wait').inputSchema?.properties?.timeout) gaps.push('files__wait.timeout');
+  return { gaps, commands: listed.has('files__spawn') };
+}
+
 // The project machine runs no process on a terminal (ENOTSUP), and agy runs each command on one: such a process is started on pipes
 // instead, its errors into its output, the one stream the Layer reads of a terminal (the guest still has its terminal device, and
 // what the process writes comes to it as written). The process has no terminal: isatty is false, nothing interactive works.
@@ -67,8 +79,9 @@ function slots(size) {
 // ECANCELED, those in flight are cancelled at the project machine (and answered so), a commit still arriving is let go and
 // answered so once its frames are in; none of them is sent after it. What follows a process is left going: the project machine ends
 // the turn's processes as the turn ends, and their ends are told. `close()`, or the Layer gone, kills the processes not yet waited
-// for and ends every call in flight.
-export async function filesProvider(path, server, forward) {
+// for and ends every call in flight. Without `commands` (the session's authorization allows none), a start is answered EACCES
+// here and logged, the project machine not asked.
+export async function filesProvider(path, server, forward, { commands = true } = {}) {
   const calls = new Map(), others = slots(OTHERS);
   const rooms = Object.fromEntries(Object.entries(ROOMS).map(([name, size]) => [name, slots(size)]));
   rooms.close = rooms.signal;
@@ -137,7 +150,10 @@ export async function filesProvider(path, server, forward) {
     calls.set(id, { stop, turn: !FOLLOW.has(op) });
     let result;
     try {
-      result = op === 'commit' ? await commit(args, data, stop.signal) : op === 'write' && !args.eof ? await write(args, data, stop.signal)
+      if (op === 'spawn' && !commands) {
+        console.error('Antigravity Layer 的进程启动没有转给项目机：这次授权不允许跑命令');
+        result = { error: 'EACCES' };
+      } else result = op === 'commit' ? await commit(args, data, stop.signal) : op === 'write' && !args.eof ? await write(args, data, stop.signal)
         : await call(op, op === 'spawn' ? started(args) : args, stop.signal);
     } catch (error) {
       // Cancelled by the Layer (it takes no answer then), by the turn's cancel, or as the session ends.

@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { checkLayer, fileDigest } from '../../../plugins/antigravity/agent/layer.mjs';
-import { activate, deactivate } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { activate, deactivate, openRun } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
 
 const KIND = 'coda/agent-runtime@1';
 const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'antigravity', agent: 'antigravity' } };
@@ -95,5 +96,46 @@ for (const [name, setup, reason] of [
     const { path, sha256 } = await setup(t);
     const readiness = await published(t, { 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 });
     assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
+  });
+}
+
+// The project machine's side of a lent session, its provider's tools as the session's authorization lists them. One that names no
+// provider, lists no reads, or lists a wait that takes no `timeout`, is told at initialize that its Coda needs updating; no Layer
+// starts. One that lists no start of a process (safe mode hides it with the file changes) starts its Layer with no commands.
+const only = ops => project => { project.tools = project.tools.filter(tool => ops.includes(tool.name.slice(7))); };
+for (const [name, change, missing, commands] of [
+  ['names no provider', () => ({ providerMcpNames: undefined }), /没有提供工作区文件与命令的提供方工具/],
+  ['lists a wait without its timeout', project => { project.tools.find(tool => tool.name === 'files__wait').inputSchema.properties = { process: {} }; },
+    /提供方工具缺少 files__wait\.timeout/],
+  ['lists no reads', only(['create', 'commit', 'spawn', 'wait']), /提供方工具缺少 files__stat、files__readdir、files__read/],
+  ['lists what safe mode lists, no start of a process', only(['stat', 'readdir', 'read', 'write', 'output', 'close', 'wait', 'signal']), null, false],
+  ['lists only the reads', only(['stat', 'readdir', 'read']), null, false],
+  ['lists them all', () => {}, null, true],
+]) {
+  test(`a lent session whose project machine ${name} ${missing ? 'fails at initialize, before any Layer' : `starts its Layer ${commands ? 'with' : 'without'} commands`}`, async t => {
+    const project = await fakeProject(t);
+    const coda = { friendMcpNames: [], providerMcpNames: [FILES_SERVER], ...change(project) };
+    const directory = await mkdtemp(join(tmpdir(), 'agy-provider-ready-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const stop = new AbortController();
+    let launched;
+    const native = await openRun({ directory, stop, signal: stop.signal, core: true, layer: true, forward: forwardTo(project.url),
+      executable: async () => process.execPath, launch: async run => { launched = run; throw new Error('no Layer here'); } });
+    t.after(async () => { stop.abort(); await native.done; });
+    const initialized = native.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda } } });
+    if (!missing) {
+      await assert.rejects(initialized, /no Layer here/);
+      assert.equal(launched?.commands, commands);
+      return;
+    }
+    await assert.rejects(initialized, error => {
+      assert.equal(error.rpcCode, -32603);
+      assert.match(error.message, /^项目机的 Coda 需要更新：/);
+      assert.match(error.message, missing);
+      assert.deepEqual(error.failure, { code: 'invalid_state', effects: 'none' });
+      return true;
+    });
+    assert.equal(launched, undefined);
+    assert.deepEqual(project.calls, []);
   });
 }

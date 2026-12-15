@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
+import { providerTools } from './agent/files-provider.mjs';
 import { checkLayer, layerConfig, layerExit, startLayer } from './agent/layer.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
@@ -147,7 +148,7 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   try {
     if (!layer) run.router = await loopback(run, forward);
     // A source once offered is looked for again after a passing failure: a session never goes on without it.
-    run.discover = name => discoverTools(name, forward, live, true);
+    run.discover = async name => (await discoverTools(name, forward, live, true)).map(tool => tool.name);
     run.fail = fail;
     live.throwIfAborted();
     run.launch = () => run.launching ??= (async () => {
@@ -339,6 +340,7 @@ async function input(run, value) {
     const names = params._meta?.coda?.friendMcpNames;
     run.workspaceMode = run.layer ? 'off' : !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
     if (run.layer) run.provider = providerName(params._meta?.coda?.providerMcpNames);
+    if (run.layer && !run.catalog) await providerReady(run);
     const offered = run.layer ? [] : mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
@@ -433,6 +435,23 @@ async function toolsListed(run) {
   }
 }
 
+// A lent session's Layer has the project machine's provider tools (files-provider.mjs) for its workspace and commands, and nothing
+// else of it: a project machine that names no provider, or lists one short of what the adapter needs, is told so as the session
+// starts (its Coda is older than the Layer lending), before any Layer runs, not once its calls are refused. One that lists no start
+// of a process (safe mode, a narrower grant) lends with no commands (`run.commands`).
+async function providerReady(run) {
+  const outdated = missing => run.fail('invalid_state', `项目机的 Coda 需要更新：${missing}，不能借用在 Layer 里运行的 Antigravity`);
+  if (!run.provider) throw outdated('没有提供工作区文件与命令的提供方工具');
+  let tools;
+  try { tools = await discoverTools(run.provider, run.forward, run.signal, true); } catch {
+    run.signal.throwIfAborted();
+    throw run.fail('service_unavailable', '出借端暂时未能列出项目机的提供方工具');
+  }
+  const { gaps, commands } = providerTools(tools);
+  if (gaps.length) throw outdated(`提供方工具缺少 ${gaps.join('、')}`);
+  run.commands = commands;
+}
+
 // A named source's tools as the project machine lists them (none given: the workspace's), within one budget (retryBudget). A
 // failure is logged with its stage and kind; with `again`, one that may pass (not a refusal of the source) is tried again
 // within the budget, waiting longer each time.
@@ -452,7 +471,7 @@ async function discoverTools(server, forward, deadline, again = false) {
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failed = (kind, extra) => Object.assign(new Error('主控 MCP 未就绪'), { kind, ...extra });
 
-// The source's whole list or a failure: one that is not an answer, or that goes on past 8 pages or 512 tools, lists nothing.
+// The source's whole list (each tool as listed) or a failure: one that is not an answer, or that goes on past 8 pages or 512 tools, lists nothing.
 async function listTools(server, forward, signal) {
   const headers = {};
   const send = async (method, params, id) => {
@@ -485,7 +504,7 @@ async function listTools(server, forward, signal) {
     throw failed('回包无效', { stage: '回包' });
   headers['mcp-protocol-version'] = initialized.protocolVersion;
   await send('notifications/initialized', {});
-  const names = new Set();
+  const tools = new Map();
   let cursor;
   for (let page = 0; ; page++) {
     const list = await send('tools/list', cursor ? { cursor } : {}, 2 + page);
@@ -494,14 +513,14 @@ async function listTools(server, forward, signal) {
       // A list with an entry that is no named tool is no answer: it is not taken short of that entry.
       if (!isObject(tool) || typeof tool.name !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(tool.name)) throw failed('回包无效', { stage: '列表' });
       const { name } = tool;
-      if (names.has(name)) continue;
-      if (names.size === 512) throw failed('列表超出上限', { stage: '列表' });
-      names.add(name);
+      if (tools.has(name)) continue;
+      if (tools.size === 512) throw failed('列表超出上限', { stage: '列表' });
+      tools.set(name, tool);
     }
     cursor = list.nextCursor;
-    if (cursor === undefined || cursor === null || cursor === '') return [...names];
+    if (cursor === undefined || cursor === null || cursor === '') return [...tools.values()];
     if (typeof cursor !== 'string') throw failed('回包无效', { stage: '列表' });
-    if (page === 7 || names.size === 512) throw failed('列表超出上限', { stage: '列表' });
+    if (page === 7 || tools.size === 512) throw failed('列表超出上限', { stage: '列表' });
   }
 }
 

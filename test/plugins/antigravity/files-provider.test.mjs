@@ -24,10 +24,11 @@ function frame(header, data = Buffer.alloc(0)) {
   return Buffer.concat([length, head, size, data]);
 }
 
-// The Layer's end of the connection: `ask` sends a request (and continuation frames) and resolves with its answer.
-async function layerSide(t, project, forward = forwardTo(project.url)) {
+// The Layer's end of the connection: `ask` sends a request (and continuation frames) and resolves with its answer. `options` are
+// filesProvider's.
+async function layerSide(t, project, forward = forwardTo(project.url), options) {
   const dir = await mkdtemp('/tmp/agy-fp-');
-  const provider = await filesProvider(join(dir, 'p'), FILES_SERVER, forward);
+  const provider = await filesProvider(join(dir, 'p'), FILES_SERVER, forward, options);
   const socket = connect(provider.path);
   await once(socket, 'connect');
   t.after(async () => { socket.destroy(); provider.close(); await rm(dir, { recursive: true, force: true }); });
@@ -378,13 +379,31 @@ test('no wait for an end and no start held for approval keeps any process from i
 });
 
 // Processes that run on, their ends asked for, as many as the ends' share: one that ended among them is told at once.
-test('an end is told as it comes, whatever else runs on: two that run on do not hold back the end of a third', async t => {
+// An authorization that allows no commands (the project machine listed no `files__spawn`): a start is refused here, EACCES, and
+// logged; the project machine is not asked. Its files are, as before.
+test('without commands a start is answered EACCES and logged, the project machine not asked; files go on', async t => {
+  const project = await fakeProject(t, { 'notes.txt': 'hello' });
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+  const side = await layerSide(t, project, undefined, { commands: false });
+  const { header } = await side.ask({ op: 'spawn', path: '/bin/zsh', argv: ['zsh', '-c', 'echo hi'], cwd: '', env: {} });
+  assert.deepEqual((({ id, ...rest }) => rest)(header), { error: 'EACCES', generation: 1 });
+  assert.deepEqual(logged, ['Antigravity Layer 的进程启动没有转给项目机：这次授权不允许跑命令']);
+  assert.equal((await side.ask({ op: 'stat', path: 'notes.txt' })).header.attr.size, 5);
+  assert.deepEqual(project.calls.map(call => call.op), ['stat']);
+});
+
+// Each step is waited for by what it leaves behind, never by a count it could pass unseen, and no longer than a few seconds.
+test('an end is told as it comes, whatever else runs on: two that run on do not hold back the end of a third', { timeout: 30_000 }, async t => {
   const project = await fakeProject(t);
   const side = await layerSide(t, project);
   const start = async command => (await side.ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', command], cwd: '', env: {}, group: true })).header.process;
   const servers = [await start('sleep 30'), await start('sleep 30')];
   const ends = servers.map(process => side.ask({ op: 'wait', process }));
-  await until(() => project.calls.filter(call => call.op === 'wait').length === 2);
+  // Both ends asked for at the project machine: the ends' share taken.
+  const asked = () => servers.every(process => project.calls.some(call => call.op === 'wait' && call.process === process));
+  await until(asked, 5000);
+  assert.ok(asked(), JSON.stringify(project.calls));
   const third = await start('exit 5');
   const at = Date.now();
   assert.deepEqual((({ id, ...rest }) => rest)((await side.ask({ op: 'wait', process: third })).header), { exit: 5, generation: 1 });

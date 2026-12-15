@@ -18,6 +18,7 @@ import { credentialBridge } from '../../../plugins/antigravity/agent/credential-
 import { fileDigest, layerExit, layerPolicy, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
 import { activate, deactivate, openRun } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
+import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
 
 const LAYER = process.env.CODA_TEST_AGY_LAYER;
 const AGY = process.env.CODA_TEST_AGY ?? join(homedir(), '.local/bin/agy');
@@ -53,6 +54,19 @@ test('the policy: outbound TCP direct by default, commands to the project machin
   assert.deepEqual(guest.exec.default, { action: 'provider' });
   assert.deepEqual(guest.exec.env, { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] });
   assert.ok(guest.env.includes('PATH=/bin:/usr/bin'));
+  // Memory and budgets for a long session: within what an HVF Layer allows (agent-layer 12cfd0a, README 会话预算), each enough
+  // for a hundred turns of its reference use (a command of about 3 MB each turn: some 30,000 calls, 13,000 exits, 2,500 of event
+  // work and 3 MB through pipes a turn); their reasons (`limits`) stay in the template.
+  for (const { policy } of [plain, redirected, layerPolicy({ agy: '/agy', sha256, mount: true })]) {
+    const { anonMiB, hardware, eventWork, pipeMiB, stdioMiB } = policy.guest;
+    assert.equal(anonMiB, 512);
+    assert.ok(hardware.calls <= 2 ** 31 && hardware.calls >= 100 * 30_000, hardware.calls);
+    assert.ok(hardware.exits <= 2 ** 32 && hardware.exits >= 100 * 13_000, hardware.exits);
+    assert.ok(eventWork <= 2 ** 30 && eventWork >= 100 * 2500, eventWork);
+    assert.ok(pipeMiB <= 65536 && pipeMiB >= 100 * 3, pipeMiB);
+    assert.equal(stdioMiB, 1024);
+    assert.ok(!JSON.stringify(policy).includes('limits'));
+  }
 });
 
 const listen = async server => { await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); return server.address().port; };
@@ -82,10 +96,12 @@ async function fakeGemini(t, key) {
   return { port, exchanges, slow: slow.promise };
 }
 
-// An ACP client of one lent session over openRun, as the Core entry drives it.
-async function lend(t, directory, { profile, login, path = LAYER, agy = AGY, forward = () => assert.fail('Layer 模式不经 MCP 回调') }) {
+// An ACP client of one lent session over openRun, as the Core entry drives it, its project machine a fake one with its provider
+// tools (`initialize` names them with PROVIDER).
+async function lend(t, directory, { profile, login, path = LAYER, agy = AGY }) {
   const stop = new AbortController(), layer = { path, sha256: await fileDigest(path) };
-  const native = await openRun({ directory, stop, signal: stop.signal, core: true, layer: true, forward,
+  const project = await fakeProject(t);
+  const native = await openRun({ directory, stop, signal: stop.signal, core: true, layer: true, forward: forwardTo(project.url),
     executable: async () => agy, launch: (run, options) => startLayer(run, { ...options, layer, login, profile }) });
   const seen = [], asked = new Map();
   const pump = (async () => {
@@ -107,6 +123,7 @@ async function lend(t, directory, { profile, login, path = LAYER, agy = AGY, for
   return { ask, close, seen, send: message => native.send(message) };
 }
 
+const PROVIDER = { providerMcpNames: [FILES_SERVER] };
 const result = message => { assert.ok(message.result, JSON.stringify(message.error)); return message.result; };
 const reply = (seen, sessionId) => seen.filter(message => message.params?.sessionId === sessionId
   && message.params.update?.sessionUpdate === 'agent_message_chunk').map(message => message.params.update.content.text).join('');
@@ -172,7 +189,7 @@ test('Gemini API key mode: initialize, a new session, two turns, the session loa
   const login = async () => fakeToken().text;
 
   const first = await lend(t, directory, { profile, login });
-  const init = result(await first.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } }));
+  const init = result(await first.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: { friendMcpNames: ['workspace', 'coda'], ...PROVIDER } } }));
   assert.equal(init.agentCapabilities.loadSession, true);
   const opened = result(await first.ask('session/new', { cwd: '/project', mcpServers: [] }));
   const { sessionId } = opened;
@@ -183,7 +200,7 @@ test('Gemini API key mode: initialize, a new session, two turns, the session loa
   await first.close();
 
   const second = await lend(t, directory, { profile, login });
-  result(await second.ask('initialize', { protocolVersion: 1, clientCapabilities: {} }));
+  result(await second.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: PROVIDER } }));
   result(await second.ask('session/load', { sessionId, cwd: '/project', mcpServers: [] }));
   const before = fake.exchanges.length;
   assert.equal(result(await second.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'And once more: OK.' }] })).stopReason, 'end_turn');
@@ -214,7 +231,7 @@ test('a Layer that fails answers the pending request with its exit', { skip, tim
   const logged = [];
   t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
   const session = await lend(t, directory, { profile: { env: ['NOT-A-VARIABLE'] }, login: async () => fakeToken().text });
-  const { error } = await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const { error } = await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: PROVIDER } });
   assert.deepEqual(error, { code: -32603, message: 'Layer 会话失败', data: { layer: { exit: 125, signal: null, state: 'failed' } } });
   await session.close();
   // Layer's own reason is kept in the lender's log, not sent to the borrower.
@@ -265,7 +282,7 @@ for (const [code, error] of [
     const layer = await heldAuditLayer(t, code);
     const session = await lend(t, directory, { path: layer.path, agy: process.execPath, login: async () => fakeToken().text });
     // The audit cannot settle until it is released below: the answer comes first or not at all.
-    assert.deepEqual((await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {} })).error, error);
+    assert.deepEqual((await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: PROVIDER } })).error, error);
     await layer.begun;
     assert.ok(!logged.some(line => line.startsWith('Antigravity Layer 审计校验')), logged.join('\n'));
     await layer.release();
@@ -315,7 +332,7 @@ test('login mode: the token is fetched through the bridge, never on disk, and ca
   const { token, sink, profile } = await loginProfile(t);
   let reads = 0;
   const session = await lend(t, directory, { profile, login: async () => { reads++; return token.text; } });
-  result(await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {} }));
+  result(await session.ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: PROVIDER } }));
   // The sink refuses the token: the session may or may not open.
   await session.ask('session/new', { cwd: '/project', mcpServers: [] });
   await session.close();

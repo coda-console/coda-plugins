@@ -1,7 +1,7 @@
 // A lent agy's commands, for real (layer-fixture.mjs): the policy's `guest.exec` rules give the shell agy runs a command with to
 // the project machine, through this adapter (agent/files-provider.mjs) and the isolated runtime's MCP callback. The project
 // machine is fake-project-files.mjs (the backend's contract, processes run for real), or, with CODA_TEST_CODA_BACKEND (a coda
-// checkout's `backend` at 4fbd277 or later, its packages installed), the backend's own callback handling, commands and all, over
+// checkout's `backend` at 972f0b1 or later, its packages installed), the backend's own callback handling, commands and all, over
 // a real checkout. agy's model is a local fake; no model request leaves the machine.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -67,8 +67,7 @@ test('agy runs its commands at the project machine: output and exit codes back, 
   assert.equal(project.spawned.length, spawnedBefore + 1);
   project.busy = project.full = () => false;
 
-  // 6. A large output (1.3 MB), read as the guest's pipe takes it. (Much more, past a first turn, runs agy out of the Layer's
-  // 256 MiB of guest memory: README, 已知限制.)
+  // 6. A large output (1.3 MB), read as the guest's pipe takes it. (Turn after turn of more: the test of a long session below.)
   const outputs = project.calls.length;
   const [large] = await session.prompt('LARGE');
   assert.match(large.output, /\n200000\n/);
@@ -116,33 +115,59 @@ test('agy runs its commands at the project machine: output and exit codes back, 
   t.diagnostic(`exec 审计：${JSON.stringify(Object.entries(Object.groupBy(execs, line => line)).map(([key, list]) => `${key}×${list.length}`))}`);
 });
 
-// 5. The turn cancelled as its command runs. The project machine ends the turn's process (the backend does as the cancel
-// passes it); the Layer gone, the adapter kills what was not waited for. agy, cancelling a command it runs, asks the system a
-// sysctl the Layer does not answer (agent-layer 5761e81: `unsupported guest sysctl`), which ends the session with 125: told as
-// it is, not hidden.
-test('a turn cancelled as its command runs: the project machine\'s process ends', { skip, timeout: 300_000 }, async t => {
+// 5. The turn cancelled as its command runs: agy ends the command's process tree (the Layer answers the sysctl it asks of it,
+// agent-layer 12cfd0a) and the turn is cancelled; the project machine ends the turn's process (the backend does as the cancel passes
+// it). The same session, its Layer the same, goes on to its next turn.
+test('a turn cancelled as its command runs is cancelled, the project machine\'s process ends, and the session\'s next turn completes', { skip, timeout: 300_000 }, async t => {
   const project = await fakeProject(t, { 'notes.txt': 'hello\n' });
-  const logged = [];
-  t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
   const session = await lend(t, { callback: project.url, cancelled: () => project.endTurn(), scripts: {
     RUNNING: [command('echo started; sleep 30; echo late', 10_000)],
+    NEXT: [command('echo next-$((6*7))')],
   } });
-  const running = session.prompt('RUNNING', 'cancelled').then(() => 'cancelled', error => error.message);
+  const running = session.prompt('RUNNING', 'cancelled');
   await until(() => project.spawned.length);
   const { pid } = project.spawned[0];
   assert.ok(alive(pid));
   await delay(500);
   await session.cancel();
-  const outcome = await running;
+  await running;
   await until(() => !alive(pid), 10_000);
   assert.ok(!alive(pid));
-  await session.close();
-  if (outcome !== 'cancelled') {
-    assert.match(outcome, /Layer 会话失败/);
-    await until(() => logged.some(line => line.includes('unsupported guest sysctl')), 5000);
-    assert.ok(logged.some(line => line.includes('unsupported guest sysctl')), logged.join('\n'));
+  assert.deepEqual(ran((await session.prompt('NEXT'))[0]), { output: 'next-42\n', code: 0 });
+  assert.deepEqual(project.running(), []);
+  const { report } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+});
+
+// A long session: a command writing about 3 MB (seq 1 450000) turn after turn, in one Layer. Each output comes whole and the
+// session goes on: the policy's memory (anonMiB) and budgets (pipe, calls, exits, eventWork) carry it, where the Layer's defaults
+// end it with 125 within three turns (agent/layer-policy.json `limits`).
+test('a command writing about 3 MB, turn after turn: each output whole, the session goes on', { skip, timeout: 900_000 }, async t => {
+  const project = await fakeProject(t);
+  const session = await lend(t, { callback: project.url, scripts: { BIG: [command('seq 1 450000', 60_000)], SMALL: [command('echo still-here')] } });
+  for (let turn = 1; turn <= 6; turn++) {
+    const { output, code } = ran((await session.prompt('BIG')).at(-1));
+    assert.equal(code, 0);
+    assert.match(output, /\n449999\n450000\n$/);
+    t.diagnostic(`第 ${turn} 轮：${output.length} 字节`);
   }
-  t.diagnostic(`取消后的会话：${outcome === 'cancelled' ? 'cancelled' : 'Layer 以 125 结束（unsupported guest sysctl）'}`);
+  assert.deepEqual(ran((await session.prompt('SMALL'))[0]), { output: 'still-here\n', code: 0 });
+  const { report } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+  t.diagnostic(`用量：${JSON.stringify(report.trace)}`);
+});
+
+// A path the policy does not declare is not there for agy, as on any system (ENOENT; agent-layer 12cfd0a), and the session goes on.
+test('a path the policy does not declare is not there for agy (ENOENT), and the session goes on', { skip, timeout: 300_000 }, async t => {
+  const project = await fakeProject(t, { 'notes.txt': 'hello\n' });
+  const session = await lend(t, { callback: project.url, scripts: { OUTSIDE: [read('/opt/coda-undeclared/notes.txt', '')], INSIDE: [read('notes.txt')] } });
+  const [outside] = await session.prompt('OUTSIDE');
+  // ENOENT as Go says it (fs.ErrNotExist).
+  assert.match(outside.error, /file does not exist/);
+  assert.match((await session.prompt('INSIDE'))[0].output, /hello/);
+  const { report, events } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+  assert.ok(events.some(event => event.result === 'undeclared'), JSON.stringify(events.filter(event => event.result !== 'allow').slice(0, 40)));
 });
 
 // A guest that starts a program at the project machine with a pipe at each end, as a C program does (posix_spawn): `probe <input
@@ -251,9 +276,10 @@ test('a program of the workspace started by its guest path runs at the project m
 
 // The backend's own handling of the callback (isolated-adapter.mjs isolatedCallback over remote-mcp.mjs openRemoteMcp, its
 // processes the session's commands of workspace-commands.mjs), as the project machine runs it, over a real git checkout: its
-// callback `url`, `setTurn(id)` (the turn a call is made in, null for none), `end(turn)` its processes ended as a cancel ends them.
-// `timed`: whether its files__wait takes a `timeout`, which this adapter asks every end with (the backend after 0b87863).
-async function backendProject(t, files) {
+// callback `url`, `setTurn(id)` (the turn a call is made in, null for none), `end(turn)` its processes ended as a cancel ends them;
+// `calls`, each tool call it answered: its tool and the error it was answered with, if any; `watch(onCall)`, each such call awaited
+// by `onCall` before its answer is sent. `mode`: the mode the session's authorization selects.
+async function backendProject(t, files, mode = 'full') {
   const backend = path => import(join(BACKEND, 'src', path));
   const [{ openRemoteMcp, FILES_SERVER: named }, { isolatedCallback }, { WorkspaceCommands }, { ProcessStart }, { ProcessWatch }, { Clock }] =
     await Promise.all(['components/session-config/remote-mcp.mjs', 'components/session-config/isolated-adapter.mjs',
@@ -271,47 +297,68 @@ async function backendProject(t, files) {
   const liveness = new ProcessWatch({ every: 100 });
   const manager = new WorkspaceCommands({ stateDir: join(temp, 'state'), packageRoot: BACKEND, start: new ProcessStart({}), clock: new Clock(), liveness, grace: 300 });
   const modes = ['safe', 'manual', 'auto', 'full'];
-  const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: 'full',
+  const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: mode,
     parent: modes, policy: modes, grant: modes, supported: modes, allows: () => true };
   const bridge = await openRemoteMcp({ binding: { mode: 'remote-mcp' }, participant: 'p', connectionGeneration: 'g', checkout, current: () => state,
     commands: { manager, threadId: 't1', origin: () => null }, env: process.env });
   t.after(async () => { bridge.close(); await manager.stopForThread('t1', 'test over'); manager.close(); liveness.close(); });
   // As remote-runtime.mjs: what a call starts is the turn's it is made in, and ends as that turn is cancelled.
-  let turn = null;
+  let turn = null, onCall = () => {};
+  const calls = [];
   const server = createServer(async (request, response) => {
     const body = await text(request), name = request.url.split('/').pop();
     // Given up on by the adapter (as Core's mcpCancel): not a response that was sent, which a process started goes on after.
     const stop = new AbortController();
     response.once('close', () => { if (!response.writableFinished) stop.abort(); });
     const answer = await isolatedCallback({ method: 'POST', body, server: name }, bridge, stop.signal, () => !!turn, () => {}, () => ({ gen: 1, turn }));
+    const { params } = JSON.parse(body);
+    if (params?.name) {
+      const call = { name: params.name, error: answer.status === 200 && JSON.parse(JSON.parse(answer.body).result?.content?.[0]?.text ?? '{}').error };
+      calls.push(call);
+      await onCall(call);
+    }
     response.writeHead(answer.status, answer.headers).end(answer.body);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const { result } = await bridge.call(FILES_SERVER, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-  const timed = !!result.tools.find(tool => tool.name === 'files__wait')?.inputSchema.properties.timeout;
-  return { url: `http://127.0.0.1:${server.address().port}/callback`, checkout, git, manager, timed,
+  return { url: `http://127.0.0.1:${server.address().port}/callback`, checkout, git, manager, calls, watch: watcher => { onCall = watcher; },
     setTurn: id => { turn = id; }, end: id => bridge.end({ turn: id }) };
 }
-const UNTIMED = '等 backend 的 wait 超时合入：它的 files__wait 还不收 timeout，本适配器每次等结束都带它';
+const NO_BACKEND = 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 972f0b1 起的 backend 目录，已装依赖）';
 
-test('against the backend\'s own callbacks: commands run in a real checkout, exit codes back, a relative edit committed with git, a cancel ends a command', {
-  skip: skip || (!BACKEND && 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 0b87863 起的 backend 目录，已装依赖）'), timeout: 600_000 }, async t => {
+test('against the backend\'s own callbacks: commands run in a real checkout, exit codes back, an end waited for in bounded waits, a relative edit committed with git, a cancelled turn and the next', {
+  skip: skip || (!BACKEND && NO_BACKEND), timeout: 600_000 }, async t => {
   const project = await backendProject(t, { 'notes.txt': 'line one\nthe word BEFORE stays here\n' });
-  if (!project.timed) return t.skip(UNTIMED);
   const { checkout, git, manager } = project;
   let current, turns = 0;
   const session = await lend(t, { callback: project.url,
     turn: on => project.setTurn(on ? current = `turn-${++turns}` : null), cancelled: () => project.end(current), scripts: {
       RUN: [command('ls && echo backend-$((6*7)) && printf "made\\n" > made.txt && cat made.txt')],
       FAIL: [command('echo failing; exit 5')],
+      // Waits for its release (the file `go`), at most 30 s.
+      SLOW: [command('for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done; [ -e go ] && echo released || echo never-released')],
       RELATIVE: [command("cat notes.txt && sed -i '' s/BEFORE/AFTER/ notes.txt"), read('notes.txt'),
         command('git add notes.txt && git -c user.name=agy -c user.email=agy@example.com commit -qm "edit by agy" && git log -1 --format=%s')],
       RUNNING: [command('echo started; sleep 30', 10_000)],
+      NEXT: [command('echo next-$((6*7))')],
     } });
   assert.deepEqual(ran((await session.prompt('RUN'))[0]), { output: 'notes.txt\nbackend-42\nmade\n', code: 0 });
   assert.equal(await readFile(join(checkout, 'made.txt'), 'utf8'), 'made\n');
   assert.deepEqual(ran((await session.prompt('FAIL'))[0]), { output: 'failing\n', code: 5 });
+  // A command running past its waits: the backend answers each EAGAIN at its timeout, its end kept. The command is let go only as
+  // the second such answer is sent, so the wait asked after it, and none before, is told its exit. (Not let go in 30 s, the command
+  // ends by itself and says so.)
+  const before = [], after = [];
+  project.watch(async call => {
+    if (call.name !== 'files__wait') return;
+    if (before.length === 2) return after.push(call);
+    before.push(call);
+    if (before.length === 2) await writeFile(join(checkout, 'go'), '');
+  });
+  assert.deepEqual(ran((await session.prompt('SLOW'))[0]), { output: 'released\n', code: 0 });
+  const refused = { name: 'files__wait', error: 'EAGAIN' };
+  assert.deepEqual({ before, after }, { before: [refused, refused], after: [{ name: 'files__wait', error: undefined }] });
+  project.watch(() => {});
   // 9. agy in the checkout's root: relative paths read and edited by its commands there, the change seen through the mount,
   // committed with git. (agy's own file tools take absolute paths only.)
   const [edited, notes, committed] = await session.prompt('RELATIVE');
@@ -319,26 +366,50 @@ test('against the backend\'s own callbacks: commands run in a real checkout, exi
   assert.match(notes.output, /the word AFTER stays here/);
   assert.deepEqual(ran(committed), { output: 'edit by agy\n', code: 0 });
   assert.equal((await git('show', 'HEAD:notes.txt')).stdout, 'line one\nthe word AFTER stays here\n');
-  // 5. A cancel as the command runs: the backend ends the turn's process (the session may end with it, as above).
-  const running = session.prompt('RUNNING', 'cancelled').then(() => 'cancelled', error => error.message);
+  // 5. A cancel as the command runs: the turn is cancelled, the backend ends the turn's process, the session's next turn completes.
+  const running = session.prompt('RUNNING', 'cancelled');
   let pid;
   await until(() => (pid = manager.tasks && [...manager.tasks.values()].find(task => task.meta?.command?.includes('sleep 30'))?.meta.pid));
   assert.ok(pid && alive(pid), 'the command runs');
   await delay(500);
   await session.cancel();
-  const outcome = await running;
+  await running;
   await until(() => !alive(pid), 10_000);
   assert.ok(!alive(pid));
-  assert.ok(outcome === 'cancelled' || /Layer 会话失败/.test(outcome), outcome);
+  assert.deepEqual(ran((await session.prompt('NEXT'))[0]), { output: 'next-42\n', code: 0 });
+  const { report } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+});
+
+// Safe mode: the backend lists no start of a process (nor any file change), and the session starts all the same, with no commands.
+// agy reads the workspace; its command's shell is refused at the lender (EACCES, logged), never asked of the backend; it goes on.
+test('against the backend\'s own callbacks in safe mode: the session starts, reads the workspace, a command\'s start is EACCES at the lender, and it goes on', {
+  skip: skip || (!BACKEND && NO_BACKEND), timeout: 300_000 }, async t => {
+  const project = await backendProject(t, { 'notes.txt': 'line one\nthe word BEFORE stays here\n' }, 'safe');
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+  const session = await lend(t, { callback: project.url, turn: on => project.setTurn(on ? 'turn' : null), scripts: {
+    READ: [read('notes.txt')], RUN: [command('echo ran > ran.txt')], AGAIN: [read('notes.txt')],
+  } });
+  assert.match((await session.prompt('READ'))[0].output, /the word BEFORE stays here/);
+  assert.equal(failedToRun((await session.prompt('RUN'))[0]), 'permission denied');
+  assert.match((await session.prompt('AGAIN'))[0].output, /the word BEFORE stays here/);
+  assert.ok(logged.includes('Antigravity Layer 的进程启动没有转给项目机：这次授权不允许跑命令'), logged.join('\n'));
+  assert.ok(!project.calls.some(call => call.name === 'files__spawn'), JSON.stringify(project.calls));
+  assert.ok(project.calls.some(call => call.name === 'files__read' && !call.error), JSON.stringify(project.calls));
+  await assert.rejects(readFile(join(project.checkout, 'ran.txt')), { code: 'ENOENT' });
+  const { report, events } = await session.audit();
+  assert.deepEqual([report.status, report.trace.result], ['success', 'exit-0']);
+  assert.ok(events.some(event => event.op === 'remote-spawn' && event.result === 'e13'), JSON.stringify(events.filter(event => event.op?.startsWith('remote-'))));
 });
 
 // The guest starts a script of the workspace by its path in the guest; the backend, its checkout elsewhere, runs it from its root.
 test('against the backend\'s own callbacks: a program of the workspace started by its guest path runs in the checkout', {
-  skip: skip || clang || (!BACKEND && 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 0b87863 起的 backend 目录，已装依赖）'), timeout: 120_000 }, async t => {
+  skip: skip || clang || (!BACKEND && NO_BACKEND), timeout: 120_000 }, async t => {
   const project = await backendProject(t, { 'tool': '#!/bin/sh\necho "ran in $(pwd -P) with $1" > ran.txt\n' });
-  if (!project.timed) return t.skip(UNTIMED);
   project.setTurn('probe');
   const stdout = await probe(t, project.url, ['0', `${WS}/tool`, 'tool', 'arg'], [{ prefix: `${WS}/`, action: 'provider' }]);
   assert.match(stdout, /^out 0 \w+ exit 0\n$/);
   assert.equal(await readFile(join(project.checkout, 'ran.txt'), 'utf8'), `ran in ${project.checkout} with arg\n`);
+  assert.deepEqual(project.calls.filter(call => call.name === 'files__spawn'), [{ name: 'files__spawn', error: undefined }]);
 });

@@ -199,7 +199,7 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   try {
     bridge = await credentialBridge(join(sockets, 'c'), new Map([[record, { ...TOKEN, read: signal => login(signal) }]]),
       { onFetch: ({ ok }) => { if (ok) run.probeStatus.credentials = 'ready'; } });
-    if (run.provider) run.files = provider = await filesProvider(join(sockets, 'p'), run.provider, run.forward);
+    if (run.provider) run.files = provider = await filesProvider(join(sockets, 'p'), run.provider, run.forward, { commands: run.commands });
   } catch (error) {
     await release();
     throw error;

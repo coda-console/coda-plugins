@@ -12,7 +12,8 @@
 // mode, turn or authorization; a new generation kills those of the one before, and `endTurn()` those started (as the backend does
 // when a turn is cancelled). A wait with `timeout` (ms; the shape agreed with the backend after 0b87863) answers EAGAIN once that
 // passes with the process still running, its end left to be told. `busy(op)` true answers a call EAGAIN, `full(op)` true answers it HTTP 503 (the lender's entrance),
-// neither running it.
+// neither running it. Its MCP handshake and `tools/list` list `tools`, a tool of each operation, the wait's with its `timeout` (as
+// the backend after 972f0b1); a test may take some away.
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -93,7 +94,7 @@ export async function fakeProject(t, files = {}) {
     // Called with each tool call before it is answered: what it returns is awaited (an approval held), a change made.
     hold: async () => {},
     busy: () => false, full: () => false,
-    url: '',
+    url: '', tools: [],
     setMode(mode) { project.mode = mode; renew(); },
     revoke() { project.revoked = true; renew(); },
     // The turn cancelled: what it started is killed.
@@ -276,6 +277,8 @@ export async function fakeProject(t, files = {}) {
     return {};
   };
   t.after(() => { for (const proc of running.values()) kill(proc); });
+  project.tools = Object.keys(ops).map(op => ({ name: 'files__' + op, inputSchema: { type: 'object',
+    properties: op === 'wait' ? { process: { type: 'string' }, timeout: { type: 'integer', minimum: 0, maximum: 60_000 } } : {} } }));
 
   const server = createServer(async (request, response) => {
     // A request its caller gave up on as it was sent.
@@ -284,6 +287,11 @@ export async function fakeProject(t, files = {}) {
     project.largest = Math.max(project.largest, Buffer.byteLength(body));
     const { id, method, params } = JSON.parse(body);
     const name = params?.name ?? '', op = name.replace(/^files__/, ''), args = params?.arguments ?? {};
+    const json = answer => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, ...answer }));
+    if (request.url === `/callback/${FILES_SERVER}` && method === 'initialize')
+      return json({ result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: FILES_SERVER, version: '1' } } });
+    if (request.url === `/callback/${FILES_SERVER}` && method === 'notifications/initialized') return response.writeHead(202).end();
+    if (request.url === `/callback/${FILES_SERVER}` && method === 'tools/list') return json({ result: { tools: project.tools } });
     if (request.url !== `/callback/${FILES_SERVER}` || method !== 'tools/call' || !ops[op])
       return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: '工具没有授权' } }));
     const { data: _, ...shown } = args;

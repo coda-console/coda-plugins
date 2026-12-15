@@ -59,11 +59,19 @@ test('a frame the entry cannot read is still reported', async t => {
   assert.match(stderr, /不是合法的 JSON/);
 });
 
+// The project machine's provider (its tools listed in full, as the backend after 972f0b1 lists them), as the lent session checks it.
+const PROVIDER = 'coda.workspace-files';
+const providerTools = ['stat', 'readdir', 'read', 'create', 'upload', 'commit', 'truncate', 'mkdir', 'unlink', 'rmdir', 'rename', 'spawn',
+  'write', 'output', 'close', 'wait', 'signal'].map(op => ({ name: 'files__' + op, inputSchema: { type: 'object', properties: op === 'wait' ? { timeout: { type: 'integer' } } : {} } }));
+const provider = message => message.method === 'initialize' ? { result: { protocolVersion: message.params.protocolVersion, capabilities: {} } }
+  : message.method === 'tools/list' ? { result: { tools: providerTools } } : 202;
+
 // As for any agent that fails to start, the entry ends once it has answered.
 test('without a ready Layer, initialize is answered with its reason, the MCP offered is never called, and the entry ends', async t => {
   let called = 0;
-  const { child, exited, next } = await entry(t, () => { called++; return null; }, undefined, { CODA_PLUGIN_SETTINGS: '{}' });
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['workspace', 'coda'] } } } }) + '\n');
+  const { child, exited, next } = await entry(t, (server, message) => server === PROVIDER ? provider(message) : (called++, null), undefined, { CODA_PLUGIN_SETTINGS: '{}' });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1,
+    _meta: { coda: { friendMcpNames: ['workspace', 'coda'], providerMcpNames: [PROVIDER] } } } }) + '\n');
   const answer = await next();
   assert.equal(answer.id, 1);
   assert.equal(answer.error.message, '出借机未配置 Layer 制品的路径和 SHA-256');

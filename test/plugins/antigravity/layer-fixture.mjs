@@ -110,12 +110,14 @@ export async function lend(t, { callback, scripts, turn = () => {}, cancelled = 
       await native.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: opened.sessionId } });
       cancelled();
     },
-    // The audit of the session's Layer, once it ended: verified, and no TCP connection but to the fake model (no request left
-    // the machine). `mount`: the mount's records.
+    // The audit of the session's one Layer, once it ended: verified, and no TCP connection but to the fake model (no request
+    // left the machine). `mount`: the mount's records.
     async audit() {
       await close();
       const root = join(directory, 'run', 'layer');
-      const [name] = await readdir(root);
+      const names = await readdir(root);
+      assert.equal(names.length, 1, 'one Layer for the whole session');
+      const [name] = names;
       const state = join(root, name, 'state');
       const report = JSON.parse((await exec(LAYER, ['verify', state])).stdout);
       const events = (await readFile(join(state, 'audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);

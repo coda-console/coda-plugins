@@ -1,6 +1,6 @@
 {
-  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest and credential grant; when the project machine offers its files it mounts `workspace` as agy's working directory and puts `exec` in place of guest.refuseFork, each rule's `why` left here). Outbound TCP not redirected goes direct (guest.tcpDefault). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
-  "timeout": "24h",
+  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest and credential grant; when the project machine offers its files it mounts `workspace` as agy's working directory and puts `exec` in place of guest.refuseFork, each rule's `why` left here). Outbound TCP not redirected goes direct (guest.tcpDefault). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20. The session's memory and budgets (all per Layer process, agent-layer 12cfd0a or later) are set for a session of a hundred turns or more and more than a day: `limits` says why each is as it is.",
+  "timeout": "168h",
   "executable": "/workspace/view/bin/agy",
   "argv": ["acp", "--disable-telemetry", "--dangerously-skip-permissions"],
   "cwd": "/workspace/view/tmp",
@@ -8,7 +8,7 @@
   "token": "home/.gemini/antigravity-cli/antigravity-oauth-token",
   "settings": { "disableTelemetry": true },
   "guest": {
-    "anonMiB": 256,
+    "anonMiB": 512,
     "random": true,
     "clock": true,
     "home": "home",
@@ -39,12 +39,24 @@
     "loopback": true,
     "tcpDefault": "direct",
     "eventFDs": 48,
-    "eventWork": 1048576,
+    "eventWork": 1073741824,
+    "pipeMiB": 16384,
     "stdioMiB": 1024,
     "nullDevice": true,
     "refuseFork": true,
     "hostDir": { "path": "/workspace/view/home", "bytes": 1073741824, "files": 65536, "keep": true },
-    "hardware": { "calls": 5000000, "exits": 10000000 }
+    "hardware": { "calls": 200000000, "exits": 400000000 }
+  },
+  "limits": {
+    "reference": "本插件 layer-commands.test.mjs 用 agent-layer 12cfd0a 实测（原版 agy 1.5.20、离线假模型、HVF）：每轮一条约 3 MB 输出的命令（seq 1 450000），7 轮共约 18 万次调用（trace entries）、8.4 万次退出、1.2 万 eventWork、管道 18 MB、在用页峰值约 283 MB；agy 空闲时也按墙钟消耗，每秒约 67 次调用、33 次退出、411 eventWork。agent-layer README「会话预算」：16 轮同样的命令在用页峰值约 405 MiB",
+    "anonMiB": "HVF 允许的最大值 512（数据池 768 MiB 还要放映像、堆和栈）。长会话峰值到 405 MiB；原来的 256 在第二轮约 2.7 MB 输出时就用尽",
+    "hardware.calls": "2 亿：约 8,000 轮上面那种命令，或空闲约 34 天，都在 timeout 的 7 天之外留了余量。Layer 允许到 2^31",
+    "hardware.exits": "4 亿：约 3 万轮，或空闲约 140 天。Layer 允许到 2^32",
+    "eventWork": "2^30，Layer 允许的最大值：空闲每秒约 411，7 天约 2.5 亿，这里留约 4 倍；每轮命令另用约 1.7 千",
+    "pipeMiB": "16 GiB，约 5,000 轮每轮 3 MB 的命令输出（默认 8 MiB 撑不过三轮）。Layer 允许到 65536",
+    "stdioMiB": "ACP 往返的每个方向 1 GiB，已是 Layer 允许的最大值；上面那种命令每轮在 stdout 上约 23 KB",
+    "steps": "只计软件引擎；出借只跑 HVF（-hardware），不设",
+    "timeout": "7 天：一个出借运行时可以开着跨过一个工作周，空闲也不结束；结束会话的是运行时关闭。Layer 不设上限，calls、exits、eventWork 都按这段时长的空闲消耗留足"
   },
   "exec": {
     "rules": [
