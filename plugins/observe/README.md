@@ -2,7 +2,7 @@
 
 在每台机器上托管一个本机时序引擎（VictoriaMetrics 单机社区版，下称引擎），按磁盘预算决定能不能收存观测数据。设计见 coda-env 的 `docs/proposals/observability-plugin.md`。
 
-**现状**：有引擎托管、磁盘预算、上报协议 `observe/inbox@1` 与持久账本、重放，以及读的一侧：查询协议 `observe/query@1`（同时是会话里的 Agent 工具）和看板。生产方辅助库还没有。
+**现状**：有引擎托管、磁盘预算、上报协议 `observe/inbox@1` 与持久账本、重放，以及读的一侧：查询协议 `observe/query@1`（同时是会话里的 Agent 工具）和看板，以及让任何插件都能打点的生产方辅助库（`producer/observe-producer.mjs`），observe 自己的健康指标也用它上报。
 
 ## 引擎从哪来
 
@@ -126,6 +126,85 @@
 ### 健康计数
 
 `Observe.health()` 给出本代模块的内存计数：新收的窗口数与样本数、同值重放的样本数、按原因的拒收数（整份拒收按 `forbidden`、`invalid_input`、`conflict`、`catalog_conflict`、`engine`、`paused`、`replaying`，逐条拒收按上面的原因码，另有 `storage_error`、`manifest_conflict`）、重放写入的窗口数、冲突的样本数，以及账本的状态（窗口数、留着样本的、待写入的、重放进度、健康运行累计时长、账本字节与已淘汰字节）。
+
+## 怎么给你的插件打点
+
+辅助库只用 Node 内置模块。正本是 `plugins/observe/producer/` 下的 `observe-producer.mjs` 和它依赖的 `observe-catalog.mjs`（随 observe 一起发布），别的插件把这两个文件**照抄成自己插件里的副本**，并在 `scripts/check-plugins.mjs` 的 `COPIES` 里登记，仓库检查逐字核对；示例生产方 `examples/observe-producer/`（不在 `plugins/`，不发布）是一份可跑的参考，装法见它的 README。
+
+清单里声明可选依赖，没装 observe 时插件照常运行：
+
+```json
+"optionalUses": { "observe/inbox@1": ["submit"] }
+```
+
+最短的接入：
+
+```js
+import { createProducer } from './lib/observe-producer.mjs';
+
+const CATALOG = {
+  version: 1,
+  from: 1767225600000, // 写死的毫秒时间戳，见下
+  metrics: [
+    { name: 'requests_total', type: 'counter', unit: '1', help: '请求数', labels: { route: ['list', 'read', 'other'] } },
+    { name: 'latency_seconds', type: 'histogram', unit: 'seconds', help: '耗时', buckets: [0.05, 0.25, 1] },
+    { name: 'queue_depth', type: 'gauge', unit: '1', help: '队列长度' },
+  ],
+};
+
+let producer;
+export function activate(coda) {
+  producer = createProducer({ coda, catalog: CATALOG });
+  const listed = producer.bind('requests_total', { route: 'list' }); // 声明时绑定：标签值不在枚举里就地抛错
+  const latency = producer.bind('latency_seconds');
+  const depth = producer.bind('queue_depth');
+  producer.start();
+  // 热路径：
+  listed.inc();
+  latency.observe(0.12);
+  depth.set(3);
+}
+export function deactivate() { producer?.stop(); }
+```
+
+### 三条约束
+
+1. **标签只能取枚举值。** 目录里每个标签都列出全部取值，`bind` 时值不在枚举里、缺标签键或多标签键都立刻抛错；observe 也会逐条拒收枚举外的值（`label_value`），不会归入 `other`。要归入 `other`，由你在代码里先映射再选句柄。`bindAll(name)` 一次拿到某个指标全部标签组合的句柄。
+2. **热路径上不能有动态值。** 句柄在声明时绑好，热路径只做 `inc()`、`set()`、`observe()`：对预分配的槽位做数值加减，不拼字符串、不查字典、不建对象、不派发异步任务（微基准见 `test/plugins/observe/producer.bench.mjs`）。动态的东西（路由名、错误码、用户 ID）不能直接当标签；先在冷路径把它映射到枚举值，再用对应的句柄。
+3. **`from` 必须固定。** `catalog.from` 是这份目录生效的起点，写死在代码里，重启后不变，不能取 `Date.now()` 之类的运行时间。observe 按（生产方、`version`）绑定目录和它的 `from`，同一版本再来时内容或 `from` 变了整份拒收。
+
+**改目录的规矩**：目录里任何一处变了（加指标、改枚举、改桶界，连说明和单位也算），就必须升 `version` 并换新的 `from`，新版本的 `from` 要晚于旧版本已经上报过的窗口的终点（取发布之后的一个写死的整点或整日），否则旧账本会拒收；在新 `from` 之前该版本不报。observe 自己的目录（`lib/self-metrics.mjs`）用快照测试守着这条：每个版本的摘要记在 `test/plugins/observe/self-metrics-catalog.test.mjs`，内容变了而版本没升，测试就红。
+
+目录先序列化成实际上报的形态（JSON 往返一次）再校验，所以稀疏数组之类（`[, 1]` 变成 `[null, 1]`）声明时就被拒。目录规则（指标名 snake_case、计数器以 `_total` 结尾、保留标签、标签值须是非空文本、数量上限等）同「上报」一节。校验是 `producer/observe-catalog.mjs` 里同一份纯代码：observe 的收件用它，库在 `createProducer` 时也用它，所以库声明时拒绝的目录和 observe 拒收的目录完全一致。它是辅助库的一部分，副本与 `observe-producer.mjs` 一起抄、一起在 `COPIES` 里登记。
+
+### 库做的事
+
+- **按自然分钟封窗**：每个进程只用一个对齐整分钟的定时器；每个整分钟封一个窗口 `[end − 1 分钟, end)`，计数器与直方图桶取窗口增量，读数取最后一次 `set` 的值（至今没设过的不报，这一分钟没再设就沿用上一次的值，`observedAt` 取窗口终点）。所有已绑定的句柄都写进完整性清单，没有变化的计数器显式报 0，所以窗口会被判为完整。进程停止时当前这一分钟没封的计数丢弃。**封窗晚到不谎报完整**：定时器比分钟边界晚触发超过 1 秒（事件循环被占住、机器休眠），或错过了一个以上的边界时，槽位里的增量混着边界前后的打点，拆不到各分钟，所以这个窗口不报，计入 `stats().late` 并留一条诊断（`late`）。库把两件事分开判：这个窗口的增量能不能归到一个分钟（晚到超过 1 秒，或错过边界，都不能）；这次清槽有没有越过边界、吃掉下一个窗口开头的打点（只有晚到超过 1 秒才算）。所以晚到超过 1 秒时，下一个窗口也不报，再往后恢复；错过边界、但回调恰好在整分钟、清槽正落在边界上时（比如时钟跳变），只丢这一个窗口，下一个窗口是完整的，照常上报。不会把不能归属的窗口当成完整窗口，查询时那几分钟是缺报的缺口。早于 `from` 的窗口不报。
+- **发现与上报**：用 `coda.list('observe/inbox@1', { scope: 'local' })` 找本机的收件记录，再用 `coda.call` 调 `report`。协议不存在（`not_found`）或本机没有记录时什么都不报，也不攒新窗口，每个整分钟重新找一次，所以 observe 中途装上或卸载都能自然恢复或停止；`forbidden`（没有权限或宿主拒绝）时同样不攒，并在 `producer.stats().diagnostic` 里留一条诊断，每分钟再试，权限给了就恢复。
+- **重试**：待报队列至多 60 个窗口，满了丢最旧的并计入 `stats().dropped`；回执只对应发出去的那个窗口，等回执期间它被挤出队列的话，晚到的回执直接忽略，不会误动现在的队首。失败、结果未知、`service_unavailable`、`storage_error` 等，按 1、2、4、8 分钟（以后一直 8 分钟）的退避，用**同一份**已封好的报文对象重发，内容不会再变。收到 `accepted` 只说明 observe 已落账本，库继续用同一份报文确认到 `written` 才算完成；回执里有 `conflict` 或 `manifest_conflict` 就按回执处理、不再重发；`invalid_input`、`conflict` 的整份拒收重发结果相同，丢弃该窗口并留诊断。
+- `producer.stats()` 给出 `{ state, pending, sent, dropped, late, diagnostic }`；`state` 是 `unknown`、`ready`、`absent`（没有 observe）、`forbidden`。
+
+选项：`createProducer({ coda, catalog, clock, collect, transport })`。`collect` 在每次封窗前同步调一次，供生产方把进程内已有的计数或读数写进句柄；`transport` 换掉默认的宿主发现与调用（observe 自己进程内上报用）；`clock` 是 `{ now, setTimeout, clearTimeout }`，测试换成假的。
+
+## observe 自己的健康指标
+
+observe 用同一个辅助库上报自己，生产方身份固定为 `observe`。传输走进程内：直接交给 inbox 的 `report`，不经宿主与网络，但和别的生产方一样要经过目录校验、账本与回执，也和别的指标一样按窗口完整性查询。代码在 `lib/self-metrics.mjs`。第一批指标（目录版本 1）：
+
+| 指标 | 类型 | 标签 | 来源 |
+| --- | --- | --- | --- |
+| `observe_ingest_windows_total` | counter | `result`：`accepted`（有新样本被收下）、`replay`（没有新样本、没有拒收项，全是已收过的同值重放）、`rejected`（没有新样本被收下且有拒收：整份被拒，或样本全被拒，如全部冲突） | 按 `report` 的回执分类（`lib/self-metrics.mjs` 的 `resultOf`），不是按调用成败 |
+| `observe_rejected_samples_total` | counter | `reason`：账本健康计数里的拒收原因（`shape`、`metric`、`label_key`、`label_missing`、`label_value`、`buckets`、`value`、`timestamp`、`duplicate`、`conflict`、`manifest_conflict`、`forbidden`、`invalid_input`、`catalog_conflict`、`engine`、`paused`、`replaying`、`unavailable`、`service_unavailable`、`storage_error`，不认识的归 `other`） | 健康计数的增量 |
+| `observe_replay_windows_total` | counter | 无 | 重放写进引擎的窗口数 |
+| `observe_conflicts_total` | counter | 无 | 冲突的样本数 |
+| `observe_engine_restarts_total` | counter | `exit`：`clean`、`unknown`、`abnormal`（上次退出的分类） | 引擎每次就绪（含启动） |
+| `observe_budget_paused` | gauge | 无 | 磁盘预算暂停入库（或统计失败）为 1，否则 0 |
+| `observe_journal_bytes` | gauge | 无 | 账本字节数 |
+| `observe_engine_resident_memory_bytes` | gauge | 无 | 引擎自己的 `/metrics`（带凭据）的 `process_resident_memory_bytes` |
+| `observe_engine_cpu_seconds` | gauge | 无 | 引擎 `/metrics` 的 `process_cpu_seconds_total`（累计 CPU 秒，用 gauge 报，求速率自己对窗口差） |
+
+目录现在是版本 2、`from` 为 2026-12-16T00:00:00Z（版本 1 的 `result` 是 `duplicate`），在这个时刻之前 observe 不报自己的指标。
+
+引擎的内存与 CPU 在每次封窗时读一次引擎的 `/metrics`（不起 `ps` 子进程），读到的值记进下一个窗口；读不到（引擎没就绪、请求失败、没有这一项）就是缺口，不当 0。实测 v1.158.0：Linux 的 `/metrics` 有这两项，darwin 只有 `process_cpu_seconds_total`、没有 `process_resident_memory_bytes`，所以 macOS 上内存读数是缺口。
 
 ## 查询
 

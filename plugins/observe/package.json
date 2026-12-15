@@ -4,7 +4,7 @@
   "displayName": "观测",
   "description": "在本机托管时序引擎，收本机插件上报的打点计数，按磁盘预算入库，并提供查询、涨幅排行与看板",
   "icon": { "symbol": "chart.xyaxis.line", "color": "indigo" },
-  "version": "0.3.0",
+  "version": "0.4.0",
   "categories": ["机器与资源"],
   "engines": { "node": ">=24", "coda": 73 },
   "type": "module",
@@ -87,5 +87,5 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/observe" },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib", "view"]
+  "files": ["main.mjs", "lib", "producer", "view"]
 }

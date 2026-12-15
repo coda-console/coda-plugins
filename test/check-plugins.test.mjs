@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { coenabledProblems, copyProblems, observeVmPlatform, observeVmProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, COPIES, copyProblems, observeVmPlatform, observeVmProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
@@ -84,6 +84,7 @@ test('copies shared between plugins must stay identical', t => {
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'b/x.mjs']]), []);
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'c/x.mjs']]), ['plugins/a/x.mjs 与 plugins/c/x.mjs 须逐字相同，改一份要同步另一份']);
   assert.deepEqual(copyProblems(), []);
+  assert.ok(COPIES.some(([source, copy]) => source === 'observe/producer/observe-producer.mjs' && copy === '../examples/observe-producer/lib/observe-producer.mjs'));
 });
 
 test('constructed acceptance and floating character code must stay identical in their respective plugins', t => {
@@ -93,7 +94,8 @@ test('constructed acceptance and floating character code must stay identical in 
     'composer/scripts/constructed-acceptance.mjs': 'one',
     'review/scripts/constructed-acceptance.mjs': 'two',
   });
-  assert.deepEqual(copyProblems(dir), [
+  // 副本在 plugins/ 之外（examples/）的那条不在这个临时目录里。
+  assert.deepEqual(copyProblems(dir, COPIES.filter(([, copy]) => !copy.startsWith('../'))), [
     'plugins/desktop-pet/view/float.js 与 plugins/space-butler/view/float.js 须逐字相同，改一份要同步另一份',
     'plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份',
   ]);

@@ -5,6 +5,7 @@ import { INBOX, Inbox } from './lib/inbox.mjs';
 import { Journal, ObserveError } from './lib/journal.mjs';
 import { nodeId } from './lib/nodes.mjs';
 import { QUERY, Query } from './lib/query.mjs';
+import { resultOf, SelfMetrics } from './lib/self-metrics.mjs';
 import { VmWriter } from './lib/vm.mjs';
 
 const MiB = 2 ** 20;
@@ -12,10 +13,10 @@ const STATUS_MAX_BYTES = 256 * 1024;
 const budgetBytes = settings => (settings['observe.storageBudgetMB'] ?? DEFAULTS.maxBytes / MiB) * MiB;
 
 // 本机的 observe：托管引擎，按磁盘预算决定能不能入库，经 observe/inbox@1 的 report 收本机插件的上报，落账本后写进引擎。
-// 经 observe/query@1 查询（range、top-growth、status），看板读同一组操作；生产方辅助库由后续模块接上。
+// 经 observe/query@1 查询（range、top-growth、status），看板读同一组操作。生产方辅助库在 producer/，observe 自己的健康指标用它经进程内传输上报（lib/self-metrics.mjs）。
 // binary 只供测试与开发入口显式指定引擎路径；正式激活不传，按平台子包定位。
 export class Observe {
-  constructor(coda, { stateDir = coda.plugin.state, binary = null, clock } = {}) {
+  constructor(coda, { stateDir = coda.plugin.state, binary = null, clock, fetch } = {}) {
     this.coda = coda;
     this.stateDir = stateDir;
     this.budget = new Budget({ dir: stateDir, clock });
@@ -30,6 +31,7 @@ export class Observe {
     });
     this.inbox = new Inbox({ journal: this.journal, clock });
     this.query = new Query({ access: () => this.engine.access(), clock });
+    this.metrics = new SelfMetrics(this, { clock, fetch });
   }
   async start() {
     let updated = false;
@@ -53,7 +55,7 @@ export class Observe {
       }
     };
     this.handlers = [
-      this.coda.handle(INBOX, 'report', guarded((input, ctx) => this.inbox.report(input, ctx.caller))),
+      this.coda.handle(INBOX, 'report', guarded((input, ctx) => this.ingest(input, ctx.caller))),
       this.coda.handle(QUERY, 'range', guarded((input, ctx) => this.query.range(input, ctx))),
       this.coda.handle(QUERY, 'top-growth', guarded((input, ctx) => this.query.topGrowth(input, ctx))),
       this.coda.handle(QUERY, 'status', guarded(() => this.report())),
@@ -63,14 +65,27 @@ export class Observe {
     // 本机的收件记录：生产方用 list({ scope: 'local' }) 找到它再调 report。它的持有方就是本机，ctx.caller.machine 与之比对。
     const entry = await this.coda.put({ kind: INBOX, key: 'local' }, { spec: {} });
     this.inbox.local = { machine: entry.owner, node: await nodeId(this.stateDir, entry.owner) };
+    this.metrics.start();
   }
   async stop() {
+    this.metrics.stop();
     this.subscription?.dispose();
     for (const handler of this.handlers ?? []) handler.dispose();
     this.restarts?.dispose();
     this.budget.stop();
     await this.journal.stop();
     return this.engine.stop();
+  }
+  // report 的入口：收件之外按结果计数（收下、重放、拒收，见 resultOf），宿主调用与 observe 自己的上报都走这里。
+  async ingest(input, caller) {
+    try {
+      const receipt = await this.inbox.report(input, caller);
+      this.metrics.window(resultOf(receipt));
+      return receipt;
+    } catch (error) {
+      this.metrics.window('rejected');
+      throw error;
+    }
   }
   // 能不能写引擎：引擎就绪且预算放行。不能时给出原因（reasonCode 进健康计数）。
   gate() {

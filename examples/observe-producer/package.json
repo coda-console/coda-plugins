@@ -1,0 +1,34 @@
+{
+  "name": "@coda-console/observe-producer-example",
+  "id": "observe-producer-example",
+  "displayName": "打点示例",
+  "description": "示例生产方：用 observe 的辅助库声明三个指标并打点，配合观测插件跑通上报与查询（仅供本机目录绑定，不发布）",
+  "icon": { "symbol": "waveform.path.ecg", "color": "teal" },
+  "version": "0.1.0",
+  "private": true,
+  "categories": ["机器与资源"],
+  "engines": { "node": ">=24", "coda": 73 },
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "optionalUses": { "observe/inbox@1": ["submit"] },
+  "contributes": {
+    "protocols": [{
+      "name": "observe-producer-example/demo@1",
+      "title": "打点示例",
+      "description": "示例生产方的本机记录：对它调 hit，手动打一次点",
+      "spec": { "type": "object", "additionalProperties": false },
+      "status": { "type": "object", "additionalProperties": false },
+      "operations": {
+        "hit": {
+          "description": "模拟处理了若干个请求：按 route 给 example_requests_total 加 count，并记一次耗时与队列长度。route 不在 list、read 里的按 other 计",
+          "input": { "type": "object", "additionalProperties": false, "properties": {
+            "route": { "type": "string" }, "count": { "type": "integer", "minimum": 1, "maximum": 1000 }, "seconds": { "type": "number", "minimum": 0 }
+          } },
+          "result": { "type": "object", "required": ["route", "count"], "additionalProperties": false, "properties": { "route": { "type": "string" }, "count": { "type": "integer" } } }
+        }
+      }
+    }],
+    "protocolImplementations": ["observe-producer-example/demo@1"]
+  }
+}

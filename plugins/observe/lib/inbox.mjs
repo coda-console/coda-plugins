@@ -1,75 +1,28 @@
 // observe/inbox@1 的 report：认来历、校验报文自带的目录与样本、展开成引擎的导入行，交给账本判幂等与冲突。
 // 报文格式与各条规则见 README「上报」。
 import { createHash } from 'node:crypto';
+import { CatalogError, integer as catalogInteger, isObject, keysOnly as catalogKeysOnly, normalizeCatalog } from '../producer/observe-catalog.mjs';
 import { realClock } from './clock.mjs';
 import { BACKFILL_MS, ObserveError, sampleKey } from './journal.mjs';
 
 export const INBOX = 'observe/inbox@1';
 
-const NAME = /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/, LABEL = /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/;
-const RESERVED_LABELS = new Set(['producer', 'node', 'le']);
-const LIMITS = { metrics: 500, labels: 16, values: 1000, valueChars: 128, buckets: 64, samples: 10_000, windowMs: 3_600_000, skewMs: 5 * 60_000, text: 512 };
-const TYPES = new Set(['counter', 'gauge', 'histogram']);
+const LIMITS = { samples: 10_000, windowMs: 3_600_000, skewMs: 5 * 60_000 };
 const REJECTED_LISTED = 100;
 
 const invalid = message => new ObserveError('invalid_input', message);
-const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const keysOnly = (value, allowed, where) => {
-  const extra = Object.keys(value).filter(key => !allowed.includes(key));
-  if (extra.length) throw invalid(`${where}有未定义的字段 ${extra.join('、')}`);
+// 目录与共用的几个校验函数在 producer/observe-catalog.mjs，抛的是 CatalogError；这里转成整份拒收的 invalid_input。
+const wrap = fn => (...args) => {
+  try { return fn(...args); } catch (error) { throw error instanceof CatalogError ? invalid(error.message) : error; }
 };
-const text = (value, where, max = LIMITS.text) => {
-  if (typeof value !== 'string' || value.length > max) throw invalid(`${where}须是不超过 ${max} 个字符的文本`);
-  return value;
-};
-const integer = (value, where, min = 0) => {
-  if (!Number.isSafeInteger(value) || value < min) throw invalid(`${where}须是不小于 ${min} 的整数`);
-  return value;
-};
+const keysOnly = wrap(catalogKeysOnly), integer = wrap(catalogInteger);
 
-// 目录：{ version, from, metrics: [{ name, type, unit, help, labels?: { 键: [枚举值] }, buckets? }] }。
 // 返回规范化后的目录（指标按名排序、枚举值排序）与它的摘要；同一 (producer, version) 只认同一份摘要。
-export function parseCatalog(catalog) {
-  if (!isObject(catalog)) throw invalid('catalog 须是对象');
-  keysOnly(catalog, ['version', 'from', 'metrics'], 'catalog ');
-  const version = integer(catalog.version, 'catalog.version ', 1), from = integer(catalog.from, 'catalog.from ');
-  if (!Array.isArray(catalog.metrics) || !catalog.metrics.length || catalog.metrics.length > LIMITS.metrics)
-    throw invalid(`catalog.metrics 须是 1–${LIMITS.metrics} 项的数组`);
-  const metrics = new Map();
-  for (const metric of catalog.metrics) {
-    if (!isObject(metric)) throw invalid('catalog.metrics 的每项须是对象');
-    keysOnly(metric, ['name', 'type', 'unit', 'help', 'labels', 'buckets'], `指标 ${metric.name} `);
-    const { name, type } = metric;
-    if (typeof name !== 'string' || !NAME.test(name) || name.length > 200) throw invalid(`指标名 ${name} 须是 snake_case`);
-    if (name.startsWith('observe_window_')) throw invalid(`指标名前缀 observe_window_ 留给 observe 自己`);
-    if (metrics.has(name)) throw invalid(`指标 ${name} 重复声明`);
-    if (!TYPES.has(type)) throw invalid(`指标 ${name} 的类型须是 counter、gauge 或 histogram`);
-    if (type === 'counter' && !name.endsWith('_total')) throw invalid(`计数器 ${name} 须以 _total 结尾`);
-    if (type !== 'counter' && /_(total|bucket|count|sum)$/.test(name)) throw invalid(`${type === 'gauge' ? '读数' : '直方图'} ${name} 不能以 _total、_bucket、_count、_sum 结尾`);
-    const labels = {};
-    const declared = metric.labels ?? {};
-    if (!isObject(declared) || Object.keys(declared).length > LIMITS.labels) throw invalid(`指标 ${name} 的 labels 须是至多 ${LIMITS.labels} 个键的对象`);
-    for (const key of Object.keys(declared).sort()) {
-      if (!LABEL.test(key) || RESERVED_LABELS.has(key)) throw invalid(`指标 ${name} 的标签名 ${key} 不合规或是保留名（producer、node、le）`);
-      const values = declared[key];
-      if (!Array.isArray(values) || !values.length || values.length > LIMITS.values || new Set(values).size !== values.length
-        || values.some(value => typeof value !== 'string' || !value || value.length > LIMITS.valueChars))
-        throw invalid(`指标 ${name} 的标签 ${key} 须列出 1–${LIMITS.values} 个不重复的非空枚举值`);
-      labels[key] = [...values].sort();
-    }
-    let buckets;
-    if (type === 'histogram') {
-      buckets = metric.buckets;
-      if (!Array.isArray(buckets) || !buckets.length || buckets.length > LIMITS.buckets || buckets.some(b => !Number.isFinite(b))
-        || buckets.some((b, i) => i && b <= buckets[i - 1]))
-        throw invalid(`直方图 ${name} 的 buckets 须是 1–${LIMITS.buckets} 个严格递增的有限数（+Inf 隐含）`);
-    } else if (metric.buckets !== undefined) throw invalid(`只有直方图写 buckets（${name}）`);
-    metrics.set(name, { name, type, unit: text(metric.unit, `指标 ${name} 的 unit `, 32), help: text(metric.help, `指标 ${name} 的 help `), labels, ...buckets ? { buckets: [...buckets] } : {} });
-  }
-  const sorted = [...metrics.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
-  const hash = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
-  return { version, from, metrics: sorted, hash, byName: metrics };
-}
+export const parseCatalog = catalog => {
+  const normalized = wrap(normalizeCatalog)(catalog);
+  const hash = createHash('sha256').update(JSON.stringify(normalized.metrics)).digest('hex');
+  return { ...normalized, hash };
+};
 
 // 窗口 [start, end)：计数器与直方图桶记窗口增量，时间戳取 end；读数取 observedAt，须在 (start, end]。
 export function parseWindow(window, catalog, now) {
