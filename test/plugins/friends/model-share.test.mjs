@@ -320,3 +320,18 @@ test('通知：目标是 model-router/source@1 而本机没装 model-router、�
   const t = await setup({ plugins: [{ id: 'model-router', spec: { version: '0.10.2' } }] });
   try { assert.equal((await announce(t.models)).state, 'announced'); } finally { await t.cleanup(); }
 });
+
+test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic 三种接口，持有机记为 holder，不带地址与 Key', async () => {
+  const t = await setup();
+  try {
+    const leaf = (kind, id, owner, more = {}) => ({ kind, id, name: `models/s-${id.slice(0, 4)}`, owner, location: 'Mac Studio', ref: 'magpie/x', title: `服务 ${kind}`,
+      url: 'http://127.0.0.1:9/v1', path: '/v1', stamp: 's', local: false, offline: false, heardAt: 1, ...more });
+    t.coda.modelServices = { listPhysical: async () => [leaf(CHAT, TARGET, HOLDER), leaf(RESPONSES, SOURCE, HOLDER, { offline: true }), leaf(ANTHROPIC, BRIDGE, HOLDER, { local: true }),
+      leaf('gemini-generate', GRANT, HOLDER)] };
+    const listed = await t.models.targets();
+    assert.deepEqual(listed.map(one => [one.kind, one.id, one.holder, one.offline, one.local]),
+      [[CHAT, TARGET, HOLDER, false, false], [RESPONSES, SOURCE, HOLDER, true, false], [ANTHROPIC, BRIDGE, HOLDER, false, true]]);
+    assert.deepEqual(Object.keys(listed[0]).sort(), ['holder', 'id', 'kind', 'local', 'location', 'name', 'offline', 'ref', 'title']);
+    assert.ok(!JSON.stringify(listed).includes('127.0.0.1'), '不带地址');
+  } finally { await t.cleanup(); }
+});

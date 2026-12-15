@@ -22,7 +22,8 @@
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
 // - 模型分享（lib/model-share.mjs）：本机作网关 B 的模型桥 friends/model-share@1 的 `use` 流（好友请求单跳委托到持有机上原生接口或 model-router/source@1 目标的 friend-use），
-//   与发现通知 friends/model-use-notice 的发出、撤回、列表（`models.announce|models.unannounce|models.list`）；授权正本在持有机，好友页直调。
+//   与发现通知 friends/model-use-notice 的发出、撤回、列表（`models.announce|models.unannounce|models.list`），以及可分享的原生模型服务（`models.targets`）；
+//   授权正本在持有机，好友页直调。
 //   本机作好友机 D（lib/model-proxy.mjs）：同一条记录上给本机 model-router 的目录操作 `catalog` 与调用流 `call`，经好友通道转给网关 B。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -75,6 +76,8 @@ export async function activate(coda) {
     'models.list': models.list,
     'models.announce': models.announce,
     'models.unannounce': models.unannounce,
+    // 空间里可分享的原生模型服务（三种接口，不带地址与 Key），好友页的「模型」候选。
+    'models.targets': models.targets,
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);

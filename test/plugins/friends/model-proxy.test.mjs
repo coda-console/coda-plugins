@@ -65,14 +65,14 @@ const post = (t1, path, model, { leaf = model.split('/')[0], search = '', header
 }), ROUTER);
 const posts = coda => coda.opened.filter(call => call.path !== '/models');
 
-test('清单：没有 modelProviders.friend；catalog（safe）与 call 挂在 friends/model-share@1，只给 local-router 权限组，不进 friendStreams；API Level 不动', () => {
+test('清单：没有 modelProviders.friend；catalog（safe）与 call 挂在 friends/model-share@1，只给 local-router 权限组，不进 friendStreams；API Level 79（持有机核验原生模型服务授权的同批宿主）', () => {
   assert.equal(manifest.contributes.modelProviders, undefined);
   const protocol = manifest.contributes.protocols.find(one => one.name === MODEL_SHARE);
   assert.equal(protocol.operations.catalog.safe, true);
   assert.equal(protocol.streams.call.shape, 'http');
   assert.deepEqual(protocol.permissions, { 'local-router': { title: protocol.permissions['local-router'].title, read: true, operations: ['catalog'], streams: ['call'] } });
   assert.deepEqual(manifest.contributes.friendStreams.find(one => one.kind === MODEL_SHARE), { kind: MODEL_SHARE, streams: ['use'] }, '好友入站只有桥的 use');
-  assert.equal(manifest.engines.coda, 78);
+  assert.equal(manifest.engines.coda, 79);
 });
 
 test('调用方：只认本机的 model-router 插件；页面、客户端、别的插件、别的机器上的 model-router、好友、委托好友一律 forbidden，什么也不读不转', async () => {

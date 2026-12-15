@@ -14,6 +14,7 @@
 //   都要绑着个人证书、且和这位好友有带个人证书的已互认通道才发。撤回是同一 ID、保留原内容、受众为空的发布。它只是发现投影，任何准入都不读它。
 //   旧版 v1 `{ v: 1, issuerRoot, grantId, holder, source, capability, sourceName, bridge }` 照认，列出时规范化成
 //   `api: "anthropic-messages"`、`target: { kind: "model-router/source@1", id: source, holder }`、`displayName: sourceName`。只认 v1 的旧接收端见到 v2 就忽略。
+// - 可分享的原生模型服务（targets）：coda.modelServices.listPhysical() 里三种接口的服务，只给好友页显示与定位的字段，不给地址与 Key。
 // - 收到的通知（list 的 received）：签它的机器钥匙须正是本机连到 issuerRoot 的个人证书通道那一头，按（签发人根身份, 授权号）只列一次。
 import { isAuthor, machineOf } from './rpc-format.mjs';
 import { rootChannels } from './session-read.mjs';
@@ -170,5 +171,12 @@ export function createModelShare(coda, { signNotice, retractNotice, pages }) {
     return { bridge: bridge?.id ?? null, announced, received, truncated: own.truncated || theirs.truncated };
   }
 
-  return { start, use, announce, unannounce, list };
+  // ---- 可分享的原生模型服务 ----
+  // 空间里三种接口的模型服务（listPhysical），只给显示与定位：`holder` 是持有机 ID，不给地址（url、path）与 Key。
+  async function targets() {
+    return (await coda.modelServices.listPhysical()).filter(one => MODEL_APIS.includes(one.kind))
+      .map(({ kind, id, name, owner, location, ref, title, local, offline }) => ({ kind, id, holder: owner, name, title, ref, location, local, offline }));
+  }
+
+  return { start, use, announce, unannounce, list, targets };
 }

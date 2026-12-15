@@ -1,19 +1,35 @@
 // 模型分享的薄适配层（页面只经它读写模型授权，与 session-adapter.mjs 同样的分工），返回结构即 resource-model 的 `reads[成员]`：
-// - 授权正本在来源所在的持有机 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）：资源是 model-router/source@1 的来源记录，
-//   能力 `model-use`，只授给经个人证书认证的好友（rootAuthor），裸机器绑定的一律拒绝。机主在页面里直接对 A 调 issue、revoke（调用 id 就是 requestId），
+// - 授权正本在服务所在的持有机 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）：资源 `{ kind, id, holder }` 是空间里的原生模型服务
+//   （kind 是接口名 openai-completions、openai-responses、anthropic-messages，id 是服务 UUID）或 model-router/source@1 的来源记录，能力 `model-use`（不带 conditions），只授给经个人证书认证的好友（rootAuthor），裸机器绑定的一律拒绝。机主在页面里直接对 A 调 issue、revoke（调用 id 就是 requestId），
 //   结果待确认时按 lookup-request 查回（命中、明确查无、A 不可达照常抛错）。签发的三条路径（直接成功、原 requestId 重试、查回命中）共用一个收尾（settle）：
 //   先按授权号向 A `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，给回的结果带 `notice` 让表单如实写出。
 // - 落盘后经一台己方在线的好友网关 B 发发现通知（models.announce，friends/model-use-notice）：没发出去不影响 A 上已生效的授权；
 //   撤销确认生效后请各台在线网关尽力撤回（models.unannounce）。通知只是让好友看得见入口，准不准只看 A 上的正本。
-// - 可分享的来源：用 optionalUses 读空间里的 model-router/source@1，只列启用的 Anthropic Messages 来源；没装 model-router 的空间照常运行，给可读提示。
+// - 可分享的模型：原生模型服务由一台在线、装了好友插件的电脑的模块经 coda.modelServices.listPhysical() 列出（models.targets，只要上面三种接口，
+//   不带地址与 Key）：按空间里 coda/plugin@1 记下的好友插件版本，声明了 models.targets（0.40.0 起）的在前、本机优先，明确是旧版的不问，一台问不成就问下一台。
+//   原生服务的持有机不在这一页的成员里（如只在网关上打开）时经空间机器目录找到它，`join` 补进成员（没装好友插件的成员），列出、签发、详情都直接对它。
+//   另用 optionalUses 读空间里的 model-router/source@1，只列启用的 Anthropic Messages 来源（没装 model-router 就没有这部分）。
+//   能不能签：载入时按条目的资源种类向持有机探一次授权簿（旧宿主不认原生种类），离线与否在绘制、提交时按此刻的机器状态重判（unavailable）；最终以持有机的答复为准。
 import { selectGatewayChannel } from '../lib/view-members.mjs';
 import { RESOURCE_GRANT, lookup as lookupGrant, personRoot } from './session-adapter.mjs';
 
 export const MODEL_SOURCE = 'model-router/source@1';
-const CAPABILITY = 'model-use', PAGE = 100;
+const CAPABILITY = 'model-use', PAGE = 100, MACHINE = 'coda/machine@1', PLUGIN = 'coda/plugin@1';
+// 好友插件从 0.40.0 起答 models.targets。
+const TARGETS_SINCE = [0, 40, 0];
+const atLeast = (version, min) => {
+  const parts = String(version).split(/[.+-]/).slice(0, 3).map(Number), at = min.findIndex((one, i) => parts[i] !== one);
+  return at < 0 || parts[at] > min[at];
+};
+const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 export const PERSON_REQUIRED = '模型只分享给经个人证书认证的好友：TA 在这里只是单机绑定，请先让 TA 完成个人证书';
-export const NO_ROUTER = '空间里没有电脑装模型管理与路由插件（model-router），没有可分享的模型来源';
-export const NO_SOURCE = '空间里还没有启用的 Anthropic Messages 模型来源：先在模型管理与路由里添加并启用一条';
+export const NO_MODEL = '空间里还没有可分享的模型：先添加 OpenAI Chat、OpenAI Responses 或 Anthropic Messages 接口的模型服务，或在模型管理与路由里启用一条 Anthropic Messages 来源';
+export const HOLDER_OFFLINE = '持有机离线，暂不能签发';
+// 原生模型服务的三种接口（与 lib/model-share.mjs 的 MODEL_APIS 同序）与给人看的协议名。
+export const MODEL_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+const API_TEXT = { 'openai-completions': 'OpenAI Chat', 'openai-responses': 'OpenAI Responses', 'anthropic-messages': 'Anthropic Messages' };
+/** 一条可分享模型的协议名（来源记录一律是 Anthropic Messages）。 */
+export const apiText = api => API_TEXT[api] ?? api;
 export const NO_GATEWAY = '没有可用的网关：请在与该好友互认的机器上安装新版 model-router';
 // 网关没装带 friend-use 流的 model-router 时 models.announce 的拒绝码（lib/model-share.mjs 的 ROUTER_MISSING）。
 const ROUTER_MISSING = 'model_router_missing';
@@ -32,39 +48,103 @@ async function write(coda, holder, operation, input, requestId) {
   catch (error) { throw Object.assign(error, { refused: error?.effects === 'none', remote: true }); }
 }
 
-// 一台持有机上的模型授权（不论状态），按资源种类筛、翻页读全。
-async function modelGrants(coda, holder) {
+// 一台持有机上一种资源的模型授权（不论状态），翻页读全。
+async function grantsOf(coda, holder, kind) {
   const grants = [];
   let cursor;
   do {
-    const page = await coda.query(book(holder), 'list', { resource: { kind: MODEL_SOURCE }, limit: PAGE, ...(cursor ? { cursor } : {}) });
-    grants.push(...page.grants.filter(grant => grant.capability === CAPABILITY && grant.resource?.kind === MODEL_SOURCE));
+    const page = await coda.query(book(holder), 'list', { resource: { kind }, limit: PAGE, ...(cursor ? { cursor } : {}) });
+    grants.push(...page.grants.filter(grant => grant.capability === CAPABILITY && grant.resource?.kind === kind));
     cursor = page.nextCursor;
   } while (cursor);
   return grants;
 }
-
-/** 空间里可分享的模型来源（启用的 Anthropic Messages、持有机在成员里），每条带 `memberId`；读不到或没有时 `hint` 是给人看的原因。 */
-export async function targets(members, coda) {
-  let entries;
-  try { entries = await coda.list(MODEL_SOURCE); }
-  catch (error) { return { targets: [], hint: error?.code === 'not_found' ? NO_ROUTER : `读不到模型来源：${error.message}` }; }
-  const found = entries.filter(entry => entry.spec?.protocol === 'anthropic-messages' && entry.spec.enabled === true && memberById(members, entry.owner))
-    .map(entry => ({ id: entry.id, name: entry.spec.name || entry.spec.id || entry.id, memberId: memberById(members, entry.owner).id }));
-  return { targets: found, hint: found.length ? null : NO_SOURCE };
+// 一台持有机上的模型授权：三种接口与来源记录各读各的。旧宿主（API Level 78）的 list 不认原生种类（invalid_input），那几种当作没有，来源照读；
+// 别的原因没读成的种类记进 `unread`（`[{ kind, error }]`），读成的照样给回；一种也没读成才抛错。
+async function modelGrants(coda, holder) {
+  const reads = await Promise.all([...MODEL_APIS, MODEL_SOURCE].map(kind => grantsOf(coda, holder, kind).then(grants => ({ kind, grants }), error => ({ kind, error }))));
+  const unread = reads.filter(one => one.error && !(MODEL_APIS.includes(one.kind) && one.error.code === 'invalid_input'));
+  if (!reads.some(one => one.grants)) throw (unread[0] ?? reads[0]).error;
+  return { grants: reads.flatMap(one => one.grants ?? []), ...(unread.length ? { unread } : {}) };
 }
+
+// 空间里的原生模型服务（models.targets）：在线、装了好友插件的各台，按 coda/plugin@1 记下的好友插件版本排——声明了 models.targets 的在前、本机优先，
+// 读不到版本的在后，明确是旧版的不问；一台问不成（出错、没有回应）就问下一台，都不成才抛最后一个错。
+async function services(members, ask, coda) {
+  const plugins = await coda.list(PLUGIN).catch(() => []);
+  const rank = member => {
+    const version = plugins.find(entry => entry.id === 'friends' && sameId(entry.owner, member.id))?.spec?.version;
+    return version === undefined ? 1 : atLeast(version, TARGETS_SINCE) ? 0 : null;
+  };
+  const local = member => (sameId(member.id, coda.machine?.id) ? 0 : 1);
+  const candidates = members.filter(m => m.loaded !== false && !m.offline && rank(m) !== null).sort((a, b) => rank(a) - rank(b) || local(a) - local(b));
+  let failure = new Error('没有在线、装了新版好友插件的电脑');
+  for (const member of candidates) {
+    try { return await ask(member, 'models.targets'); } catch (error) { failure = error; }
+  }
+  throw failure;
+}
+// 原生服务的持有机不在成员里的：经空间机器目录找到它，给一台没装好友插件的成员 `{ id, name, offline, loaded: false }`（离线看机器记录与服务的离线标记）；
+// 目录里没有的不给。
+async function outsideHolders(members, native, coda) {
+  const ids = [...new Set(native.map(one => one.holder).filter(id => !memberById(members, id)))];
+  if (!ids.length) return [];
+  const machines = await coda.list(MACHINE);
+  return ids.flatMap(id => {
+    const machine = machines.find(one => sameId(one.id, id));
+    return machine ? [{ id: machine.id, name: machine.spec?.name || machine.id, loaded: false,
+      offline: machine.status?.offline === true || native.some(one => sameId(one.holder, id) && one.offline === true) }] : [];
+  });
+}
+// 空间里启用的 Anthropic Messages 来源；没装 model-router（not_found）就是没有。
+const sources = coda => coda.list(MODEL_SOURCE).catch(error => (error?.code === 'not_found' ? [] : Promise.reject(error)));
+
+/**
+ * 空间里可分享的模型，每条 `{ kind, id, api, name, memberId }`，按持有机（成员顺序）、协议、名称排。原生服务的持有机不在成员里的，经空间机器目录找到后
+ * `join(holder)` 补进成员（`members` 就是页面的那一份）。载入时在线的持有机按条目的资源种类探一次授权簿，签不了的带 `unsupported`（原因）；离线另看 unavailable。
+ * 某一路读不到写进 `problems`（`{ message }`），一条也没有时 `hint` 是给人看的原因。
+ */
+export async function targets(members, ask, coda, join) {
+  const problems = [];
+  const [native, routed] = await Promise.all([
+    services(members, ask, coda).then(list => list.filter(one => MODEL_APIS.includes(one.kind)))
+      .catch(error => { problems.push({ message: `读不到空间里的模型服务：${error.message}` }); return []; }),
+    sources(coda).catch(error => { problems.push({ message: `读不到模型来源：${error.message}` }); return []; }),
+  ]);
+  for (const holder of await outsideHolders(members, native, coda).catch(error => { problems.push({ message: `读不到空间里的机器：${error.message}` }); return []; })) join(holder);
+  const found = [
+    ...native.filter(one => memberById(members, one.holder))
+      .map(one => ({ kind: one.kind, id: one.id, api: one.kind, name: one.title || one.id, memberId: memberById(members, one.holder).id })),
+    ...routed.filter(entry => entry.spec?.protocol === 'anthropic-messages' && entry.spec.enabled === true && memberById(members, entry.owner))
+      .map(entry => ({ kind: MODEL_SOURCE, id: entry.id, api: 'anthropic-messages', name: entry.spec.name || entry.spec.id || entry.id, memberId: memberById(members, entry.owner).id })),
+  ];
+  // 探的是这种资源能不能在它的授权簿里列：旧宿主不认原生种类，来源照常。
+  const probeKey = t => `${t.memberId}\u0000${t.kind}`;
+  const probes = [...new Map(found.filter(t => !memberById(members, t.memberId).offline).map(t => [probeKey(t), t])).values()];
+  const unsupported = new Map(await Promise.all(probes.map(async t => [probeKey(t), await coda.query(book(t.memberId), 'list', { resource: { kind: t.kind }, limit: 1 })
+    .then(() => null, error => `持有机暂不能签发（宿主版本过旧或读不到授权簿：${error.message}）`)])));
+  const at = t => members.indexOf(memberById(members, t.memberId));
+  found.sort((x, y) => at(x) - at(y) || MODEL_APIS.indexOf(x.api) - MODEL_APIS.indexOf(y.api) || x.name.localeCompare(y.name));
+  return { targets: found.map(t => (unsupported.get(probeKey(t)) ? { ...t, unsupported: unsupported.get(probeKey(t)) } : t)), hint: found.length ? null : NO_MODEL, problems };
+}
+
+/** 此刻能不能在持有机 `holder`（页面成员，离线跟着机器目录走）上签这一条：离线或载入时探过签不了的给原因，否则 null。绘制与提交时各判一次，最终以持有机的答复为准。 */
+export const unavailable = (target, holder) => (holder.offline ? HOLDER_OFFLINE : target.unsupported ?? null);
 
 /**
  * 各台的模型授权与通知，直接作 resource-model 的 `reads`：每台在线的（含没装好友插件的持有机）读它 coda/resource-grant@1 上的模型授权
- * （`modelGrants: { grants, titles }`，`titles` 是来源记录 ID → 名称），装了好友插件的另问 models.list（`models`，发出与收到的通知）；离线的标离线。
+ * （`modelGrants: { grants, titles, unread? }`，`titles` 是服务或来源记录 ID → 名称，`unread` 见 modelGrants），装了好友插件的另问 models.list（`models`，发出与收到的通知）；
+ * 离线的标离线。原生服务的持有机不在成员里的，同 targets 经 `join` 补进成员后一起读。
  */
-export async function list(members, ask, coda) {
-  const titles = await coda.list(MODEL_SOURCE).then(entries => Object.fromEntries(entries.map(entry => [entry.id, entry.spec?.name ?? entry.id])), () => ({}));
+export async function list(members, ask, coda, join) {
+  const [native, routed] = await Promise.all([services(members, ask, coda).catch(() => []), coda.list(MODEL_SOURCE).catch(() => [])]);
+  for (const holder of await outsideHolders(members, native, coda).catch(() => [])) join(holder);
+  const titles = Object.fromEntries([...native.map(one => [one.id, one.title || one.id]), ...routed.map(entry => [entry.id, entry.spec?.name ?? entry.id])]);
   const pairs = await Promise.all(members.map(async member => {
     const offline = code => ({ error: Object.assign(new Error(`${member.name} 离线`), { code }) });
     const [models, modelGrantsRead] = await Promise.all([
       member.loaded === false ? undefined : member.offline ? offline('peer_offline') : ask(member, 'models.list').then(listShape, error => ({ error })),
-      member.offline ? offline('holder_offline') : modelGrants(coda, member.id).then(grants => ({ grants, titles }), error => ({ error })),
+      member.offline ? offline('holder_offline') : modelGrants(coda, member.id).then(read => ({ ...read, titles }), error => ({ error })),
     ]);
     return [member.id, { ...(models === undefined ? {} : { models }), modelGrants: modelGrantsRead }];
   }));
@@ -82,7 +162,8 @@ export async function announce({ members, friend, grant, name }, ask) {
   for (const one of tried) {
     const gateway = memberById(members, one.memberId);
     try {
-      await ask(gateway, 'models.announce', { grantId: grant.grantId, api: 'anthropic-messages', target: { kind: MODEL_SOURCE, id: grant.resource.id, holder: grant.resource.holder },
+      await ask(gateway, 'models.announce', { grantId: grant.grantId, api: MODEL_APIS.includes(grant.resource.kind) ? grant.resource.kind : 'anthropic-messages',
+        target: { kind: grant.resource.kind, id: grant.resource.id, holder: grant.resource.holder },
         displayName: name || grant.resource.id, friend: grant.subject.key });
       return { announcedBy: gateway.id };
     } catch (error) {
@@ -102,11 +183,11 @@ async function settle({ member, members, friend, name, grant }, ask, coda) {
   return { ...now, ...await announce({ members, friend, grant: now, name }, ask) };
 }
 
-/** 授出：在持有机 `member` 的 coda/resource-grant@1 上 issue（能力 model-use），再按 settle 收尾；给回持有机此刻的授权、`announcedBy` 与可能的 `notice`。 */
+/** 授出：在持有机 `member` 的 coda/resource-grant@1 上 issue（`target` 的 kind、id，能力 model-use），再按 settle 收尾；给回持有机此刻的授权、`announcedBy` 与可能的 `notice`。 */
 export async function grant({ member, members, friend, target, requestId }, ask, coda) {
   const root = personRoot(friend);
   if (!root) throw refusal(PERSON_REQUIRED, 'invalid_input');
-  const issued = await write(coda, member.id, 'issue', { resource: { kind: MODEL_SOURCE, id: target.id, holder: member.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY }, requestId);
+  const issued = await write(coda, member.id, 'issue', { resource: { kind: target.kind, id: target.id, holder: member.id }, subject: { kind: 'rootAuthor', key: root }, capability: CAPABILITY }, requestId);
   return settle({ member, members, friend, name: target.name, grant: issued }, ask, coda);
 }
 

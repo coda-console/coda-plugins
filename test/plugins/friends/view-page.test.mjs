@@ -19,7 +19,7 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
-  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [],
+  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [], 'models.targets': () => [],
   'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
 // 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
 // `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无；按授权号的 get 从那台的 list 里找，找不到就给那台调用最近答出的那一份。
@@ -4436,7 +4436,9 @@ test('the gateway A that announced a grant is offline when its revoke is sent an
 // ---- 同一轮刷新每台持有机只读一次授权簿：详情这一轮已读的，首页用它那一份 ----
 const OTHER_PERSON = { node: 'n3', author: OTHER, bound: true, certified: true, machine: `ed25519:${'4b'.repeat(32)}`, peerNode: 'other' };
 // 只数会话授权簿的读：模型授权另按资源种类（model-router/source@1）单独读，不算在内。
-const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list' && q.params?.resource?.kind !== 'model-router/source@1').length;
+// 只数会话授权的读：模型授权按三种接口与来源记录各读一次，不算在内。
+const MODEL_GRANT_KINDS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'model-router/source@1'];
+const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list' && !MODEL_GRANT_KINDS.includes(q.params?.resource?.kind)).length;
 test('with another friend\'s detail open, holder C coming back online is read once: the detail\'s read feeds the list too, so a second read that would fail never pushes out TA, who still shows up as 无好友连接', async t => {
   const offline = ['c'];
   let reads = 0;
@@ -6918,13 +6920,91 @@ test('分享模型：类型筛选有「模型」，只列启用的 Anthropic 来
   assert.equal(form.hidden, true);
 });
 
-test('分享模型：空间里没装 model-router 时页面照常，筛到「模型」写明没有可分享的来源，别的资源照常可选，不报读取故障', async t => {
+test('分享模型：原生模型服务（模块 models.targets 列的，只三种接口）与 Anthropic 来源同列，写名称、协议、持有机；选原生服务在它的持有机上按 { kind: 接口名, id, holder } 签发，通知的 api、target 对应它', async t => {
+  const SVC = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f';
+  const services = [{ kind: 'openai-completions', id: SVC, holder: 'b', name: 'models/s-5c6d', title: 'Magpie', ref: 'magpie/openai', location: 'B', local: false, offline: false },
+    { kind: 'gemini-generate', id: 'g-1', holder: 'b', name: 'models/s-g', title: 'Gemini', ref: 'x', location: 'B', local: false, offline: false }];
+  const { page, log, form } = await openForm(t, { directory: MODEL_DIRECTORY, share: { ...MODEL_SHARE_REPLIES, 'models.targets': () => services },
+    grants: (target, op, input) => (op === 'issue' ? modelGrantOn('gm2', { resource: input.resource }) : op === 'get' ? modelGrantOn('gm2', { resource: { kind: 'openai-completions', id: SVC, holder: 'b' } })
+      : op === 'list' ? { grants: [] } : { status: 'not-found' }) });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  const picks = page.all(n => n.tag === 'button' && cls(n) === 'pick', form).map(n => n.textContent);
+  assert.equal(picks.length, 2, picks.join(' | '));
+  assert.ok(picks.some(text => text.includes('Magpie') && text.includes('OpenAI Chat')) && picks.some(text => text.includes('Claude 主力') && text.includes('Anthropic Messages')), picks.join(' | '));
+  assert.ok(!form.textContent.includes('Gemini'));
+  pickIn(page, form, 'Magpie').fire('click');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  const issued = log.calls.filter(c => c.op === 'issue');
+  assert.deepEqual(issued.map(c => [c.machine, c.input]), [['b', { resource: { kind: 'openai-completions', id: SVC, holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'model-use' }]]);
+  assert.deepEqual(sentOf(log, 'models.announce').map(s => [s.msg.grantId, s.msg.api, s.msg.target, s.msg.displayName]), [['gm2', 'openai-completions', { kind: 'openai-completions', id: SVC, holder: 'b' }, 'Magpie']]);
+});
+
+test('分享模型：持有机在提交前离线了——选择器与底栏都按此刻的机器状态改成不可签发，不发 issue；回来后照常可签', async t => {
+  const SVC = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f', offline = [];
+  const services = [{ kind: 'openai-completions', id: SVC, holder: 'b', name: 'models/s-5c6d', title: 'Magpie', ref: 'magpie/openai', location: 'B', local: false, offline: false }];
+  const { page, log, form } = await openForm(t, { offline, share: { ...MODEL_SHARE_REPLIES, 'models.targets': () => services },
+    grants: (target, op, input) => (op === 'issue' ? modelGrantOn('gm3', { resource: input.resource }) : op === 'list' ? { grants: [] } : { status: 'not-found' }) });
+  await flush();
+  tabIn(page, form, '模型').fire('click');
+  assert.ok(!('disabled' in pickIn(page, form, 'Magpie').attrs));
+  assert.deepEqual(log.queries.filter(q => q.target.kind === RG && q.params?.limit === 1 && q.params.resource).map(q => [q.target.id, q.params.resource]), [['b', { kind: 'openai-completions' }]], '按原生种类探');
+  pickIn(page, form, 'Magpie').fire('click');
+  offline.push('b');
+  await page.intervals[0]();
+  await flush();
+  const submit = () => buttonIn(page, footOf(page, form), '授权调用');
+  assert.ok(submit().disabled && footOf(page, form).textContent.includes('持有机离线，暂不能签发'), footOf(page, form).textContent);
+  submit().fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue'), []);
+  offline.length = 0;
+  await page.intervals[0]();
+  await flush();
+  assert.equal(submit().disabled, false, footOf(page, form).textContent);
+});
+
+test('分享模型：页面只在网关 B 上打开、服务在 A 上（不是这一页的成员）——经空间机器目录找到 A，列在 A 下，在 A 上签发、经 B 发通知，详情读 A 的授权簿列出它', async t => {
+  const SVC = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f';
+  const services = [{ kind: 'openai-completions', id: SVC, holder: 'a', name: 'models/s-5c6d', title: 'Magpie', ref: 'magpie/openai', location: '书房 A', local: false, offline: false }];
+  const issued = [];
+  const grants = (target, op, input) => {
+    if (op === 'issue') { const one = modelGrantOn('gm4', { resource: input.resource }); issued.push(one); return one; }
+    if (op === 'list') return { grants: target.id === 'a' && input.resource?.kind === 'openai-completions' && input.limit !== 1 ? issued : [] };
+    return { status: 'not-found' };
+  };
+  const { page, log } = await open(t, { machines: [B], directory: { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: { offline: false } }] },
+    share: { ...MODEL_SHARE_REPLIES, 'models.targets': () => services }, grants });
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  buttonIn(page, detail, '授予…').fire('click');
+  await flush();
+  const form = formOf(page);
+  tabIn(page, form, '模型').fire('click');
+  const group = page.all(n => cls(n) === 'pick-group', form).find(one => page.all(n => cls(n) === 'pick-head', one)[0].children[0] === '书房 A');
+  assert.ok(group && group.textContent.includes('Magpie') && group.textContent.includes('OpenAI Chat'), form.textContent);
+  pickIn(page, form, 'Magpie').fire('click');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => [c.machine, c.input.resource]), [['a', { kind: 'openai-completions', id: SVC, holder: 'a' }]]);
+  assert.deepEqual(sentOf(log, 'models.announce').map(s => [s.machine, s.msg.target]), [['b', { kind: 'openai-completions', id: SVC, holder: 'a' }]], '网关仍按好友通道选 B');
+  assert.deepEqual(log.sent.filter(s => s.machine === 'a'), [], 'A 没装好友插件，从不被问');
+  await flush();
+  const row = listRows(page, detail).find(one => one.textContent.includes('Magpie'));
+  assert.ok(row && row.textContent.includes('书房 A'), detail.textContent);
+});
+
+test('分享模型：空间里没装 model-router、也没有原生模型服务时页面照常，筛到「模型」写明没有可分享的模型，别的资源照常可选，不报读取故障', async t => {
   const { page, form } = await openForm(t, { directory: { [MODEL]: Object.assign(new Error('没有这个协议'), { code: 'not_found' }) }, share: { ...MODEL_SHARE_REPLIES, 'grants.targets': () => TARGETS } });
   await flush();
   assert.ok(pickIn(page, form, '书房的 Mac mini'), 'remote exec still offered');
   assert.equal(page.all(n => cls(n) === 'warn-box', form).length, 0, 'not a read failure');
   tabIn(page, form, '模型').fire('click');
-  assert.ok(form.textContent.includes('没有电脑装模型管理与路由插件（model-router）'), form.textContent);
+  assert.ok(form.textContent.includes('空间里还没有可分享的模型'), form.textContent);
 });
 
 test('分享模型：签发结果不明时「查回」按 lookup-request 查持有机：不可达仍待确认，明确查无是结果无法确认', async t => {
