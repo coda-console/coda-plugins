@@ -469,11 +469,11 @@ test('同空间副本拉回的事实先完成 begin、apply，才继续向副本
 
 test('同空间副本拉回的 begin 被内核拒绝时，不落库、不继续推，不推进水位', async t => {
   const { core, start } = setup(t);
-  const peer = replicaPeer(t);
+  const peer = replicaPeer(t), rejected = [];
   let refuse = false;
   const { replica, replicaEntry: join, sync, heads } = await start((target, ...args) => {
     if (target.kind === GRAPH_SYNC) return peer.push(target, ...args);
-    if (refuse && args[1].phase === 'begin') throw error('invalid_input', '拒绝', { effects: 'none' });
+    if (refuse && args[1].phase === 'begin') { rejected.push(args[1]); throw error('invalid_input', '拒绝', { effects: 'none' }); }
     return core.call(target, ...args);
   }, A, peer.query);
   await replica([fact(1)]);
@@ -481,8 +481,10 @@ test('同空间副本拉回的 begin 被内核拒绝时，不落库、不继续�
   refuse = true;
   join(replicaEntry);
   await sync.sync();
-  // 内核没有收到 begin 之后的任何交接；被拒后只剩恢复用的全扫。
+  // 被拒的 begin 确实发出过；被拒期间内核没有收到 apply，只剩恢复用的全扫。
+  assert.ok(rejected.length >= 1);
   assert.ok(core.calls.slice(before).every(call => call.phase === 'recover'));
+  assert.equal(core.calls.slice(before).some(call => call.phase === 'apply'), false);
   assert.deepEqual(peer.pushes, []);
   assert.deepEqual((await heads()).map(head => head.author), [A, A]);
   refuse = false;
