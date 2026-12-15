@@ -74,7 +74,10 @@ export function createGraphPair({ ready, checkInput, perform, fail, isKey }) {
       const release = admit(JSON.stringify([control, clientNode]), peer, root, closing);
       if (!release) throw fail('rate_limited', '同步过于频繁，请稍后重试');
       try {
-        if (!commit.ready()) throw fail('unavailable', '事实交接尚未就绪');
+        if (!commit.ready()) {
+          commit.retry();
+          throw fail('unavailable', '事实交接尚未就绪');
+        }
         const { closed } = store.hostedPair(root, peer, roundId);
         if (closed && op === 'fetch' && input.heads.some(head => head.lane !== 'close' || !head.id.endsWith('/' + roundId))) throw forbidden();
         return await perform(op, input, { peer, source: 'hosted', live, roundId, closeOnly: closed ? roundId : null });

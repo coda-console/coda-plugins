@@ -62,7 +62,7 @@ async function setup(t, seed = [init], onCommit) {
     if (reply.error?.code === 'rate_limited') assert.equal(reply.error.effects, 'none');
     return reply;
   }
-  return { call, bind, replica, applied, store, scan: caller => call('scan', page, caller), push: (items, caller) => call('push', { items }, caller) };
+  return { call, bind, replica, applied, store, settled: sync.settled, scan: caller => call('scan', page, caller), push: (items, caller) => call('push', { items }, caller) };
 }
 
 test('纯端从本轮 init 到接受、查回、关轮，只能同步本对，关闭后只能查回同轮墓碑', async t => {
@@ -130,6 +130,38 @@ test('逐项拒越权、错轮、同角色、代签、坏签名、首推超额�
   assert.equal(store.used(B), 2);
   assert.deepEqual((await push([fact(B, A, 'accept', 3, null), accept])).result.results, ['stored', 'known']);
   assert.equal(store.foldPair(A, B).state, 'pending');
+});
+
+test('交接失败后只靠 /pair 扫描触发恢复，本次不等恢复，下一次可用', async t => {
+  const release = Promise.withResolvers();
+  let attempts = 0;
+  const { scan, settled } = await setup(t, [init], async () => {
+    if (++attempts === 1) throw error('unavailable', '确认丢失', { effects: 'unknown' });
+    await release.promise;
+  });
+  assert.equal((await scan()).error.code, 'unavailable');
+  assert.equal(attempts, 2);
+  release.resolve();
+  await settled();
+  assert.ok((await scan()).ok);
+});
+
+test('并发 /pair 只触发一轮恢复，恢复失败后限流请求不重试', async t => {
+  const release = Promise.withResolvers();
+  let attempts = 0;
+  const { scan, settled } = await setup(t, [init], async () => {
+    if (++attempts > 1) await release.promise;
+    throw error('unavailable', '确认丢失', { effects: 'unknown' });
+  });
+  const replies = await Promise.all(Array.from({ length: 7 }, () => scan()));
+  for (const reply of replies) assert.equal(reply.error.code, 'unavailable');
+  assert.equal((await scan()).error.code, 'unavailable');
+  release.resolve();
+  await settled();
+  assert.equal(attempts, 2);
+  assert.equal((await scan()).error.code, 'rate_limited');
+  await settled();
+  assert.equal(attempts, 2);
 });
 
 test('begin 在途换根再切回，旧任期不能落库', async t => {

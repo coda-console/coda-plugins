@@ -68,14 +68,19 @@ export function createGraphCommit(coda, store) {
 
   function enqueue(batch, live) {
     const current = term;
+    if (!batch) current.retryQueued = true;
     const work = tail.then(async () => {
+      if (!batch) current.retryQueued = false;
       current.signal.throwIfAborted();
       if (!current.ready && supported !== false) {
+        current.recovering = true;
         try { await recover(current); } catch (e) {
           // 只有宿主首次明确表示没有该操作才走旧同步。超时、拒权或本次运行已确认支持时不能降级。
           current.signal.throwIfAborted();
           if (supported !== undefined || e?.effects === 'unknown' || !['not_found', 'unsupported'].includes(e?.code)) throw e;
           supported = false;
+        } finally {
+          current.recovering = false;
         }
       }
       current.signal.throwIfAborted();
@@ -101,7 +106,7 @@ export function createGraphCommit(coda, store) {
       term = ownerRoot && { ownerRoot, signal, ready: false };
       if (term) enqueue();
     },
-    retry() { if (term && !term.ready && supported !== false) enqueue(); },
+    retry() { if (term && !term.ready && supported !== false && !term.retryQueued && !term.recovering) enqueue(); },
     settled: () => tail,
     ready: () => term?.ready === true && !term.signal.aborted,
     push: (batch, live) => enqueue(batch, live),
