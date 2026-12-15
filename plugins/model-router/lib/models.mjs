@@ -66,7 +66,10 @@ export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { s
   return { models, complete };
 }
 
+// fetchModels 的 models（按 id 去重的 Map）→ 排序、至多 `limits.ids` 个型号名。
+export const modelIds = (models, options = {}) => [...models.keys()].sort().slice(0, options.limits?.ids ?? LIMITS.ids);
+
 // 返回去重、排序、至多 `limits.ids` 个型号名；失败抛 Error。
 export async function fetchModelIds(leaf, options = {}) {
-  return [...(await fetchModels(leaf, options)).models.keys()].sort().slice(0, options.limits?.ids ?? LIMITS.ids);
+  return modelIds((await fetchModels(leaf, options)).models, options);
 }

@@ -1,4 +1,4 @@
-// 统一填单：授予会话只读、借出 Agent、授予远程执行（指定好友），改范围、改展示名都走这一张表单；发红包另见 packet-form.mjs，共用这里的写管线与资源选择器。
+// 统一填单：授予会话只读、借出 Agent、授予远程执行、分享模型（指定好友），改范围、改展示名都走这一张表单；发红包另见 packet-form.mjs，共用这里的写管线与资源选择器。
 // - 写管线（createWrites）：每次提交先生成唯一 requestId、锁定原路径（发往哪台、哪个操作）与正本持有机，按 resource-model 的恢复状态机推进：
 //   结果不明的写只在保留窗口内按原路径、原 requestId 自动重写，超窗（含重写到正本时答 request_expired）不再写、只读查回；查回命中转终态，正本明确查无转「结果无法确认」并停止重发，
 //   传输或离线错误保持「结果待确认」。随时可以点「查回」凭原 requestId 只读查一次。
@@ -10,10 +10,11 @@ import { fill, h, keepFocus } from './dom.mjs';
 import { createDirEditor, dirProblems, problemOf, scopeSummary } from './directory-form.mjs';
 import { fillConfirm } from './form-shell.mjs';
 import { REQUEST_LABELS, canAutoRetryWrite, lookupRequestOf, nextRecoveryStep, reconcilePendingRequest, startPendingRequest } from './resource-model.mjs';
+import * as models from './model-adapter.mjs';
 import * as sessions from './session-adapter.mjs';
 
 const RECOVER_MS = 3000;
-export const TYPE_TEXT = { session: '会话', agent: 'Agent', exec: '远程执行机器' };
+export const TYPE_TEXT = { session: '会话', agent: 'Agent', exec: '远程执行机器', model: '模型' };
 const MACHINE_KIND = 'remote-exec/machine@1';
 const LABEL_MAX = 120;
 // 仅限目录要先到目标机探测（持有方最长等 30 秒），页面多等一会儿再算没有回应。
@@ -121,13 +122,13 @@ export function writeNote(entry) {
 /**
  * 一个资源项：`{ key, type, id, name, sub, holder, holderName, holderHint, why, raw }`；`why` 是不能选的原因。按 `holder`（持有机 ID）分组、`holderName` 作组名，
  * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
- * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器）。
+ * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器 / 模型）。`set` 的 `hints` 是按类型的空列表说明（筛到这一类却没有时显示）。
  */
 export function createPicker({ label, onPick, types = null, onEdit }) {
   const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false', oninput: () => { onEdit?.(); drawList(); } });
   const segs = types ? h('div', { class: 'segs', role: 'tablist', 'aria-label': '资源类型' }) : null;
   const list = h('div', { class: 'pick-groups', role: 'listbox', 'aria-label': label }), notes = h('div', {});
-  let items = null, problem = null, type = 'all', selected = null, frozen = false, failures = [], retry = null;
+  let items = null, problem = null, hints = {}, type = 'all', selected = null, frozen = false, failures = [], retry = null;
   // 读不到的来源：哪类资源、哪台机器、原因，醒目写在列表上面，读到的照常可选；给了 retry 就带「重新读取」。
   function drawNotes() {
     fill(notes, failures.length ? h('div', { class: 'warn-box', role: 'alert' }, failures.map(one => h('p', {}, one)),
@@ -146,7 +147,7 @@ export function createPicker({ label, onPick, types = null, onEdit }) {
     if (items === null) return fill(list, h('p', { class: 'empty' }, '正在读取…'));
     const q = search.value.trim().toLowerCase();
     const shown = items.filter(item => (type === 'all' || item.type === type) && (!q || `${item.name} ${item.sub ?? ''} ${item.holderName}`.toLowerCase().includes(q)));
-    if (!shown.length) return fill(list, h('p', { class: 'empty' }, items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源'));
+    if (!shown.length) return fill(list, h('p', { class: 'empty' }, !q && hints[type] ? hints[type] : items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源'));
     const groups = new Map();
     for (const item of shown) { const key = item.holder ?? item.holderName; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); }
     fill(list, [...groups.values()].map(group => {
@@ -167,7 +168,7 @@ export function createPicker({ label, onPick, types = null, onEdit }) {
   drawList();
   return {
     node: h('div', { class: 'picker' }, search, segs, notes, list),
-    set(next, why = null) { items = next; problem = why; drawList(); },
+    set(next, why = null, notes = {}) { items = next; problem = why; hints = notes; drawList(); },
     setType(next) { type = next; drawSegs(); drawList(); },
     select(key) { selected = key; drawList(); },
     /** 读不到的来源（每条一句，含类型与机器）与重新读取。 */
@@ -189,7 +190,7 @@ export function holderLabel(members, id, name, others = []) {
 }
 
 const bound = friend => friend.connections.some(c => c.status === 'bound');
-// 还算授着的会话授出行：可用、持有机离线、发现同步待补，以及正在授出的。
+// 还算授着的会话、模型授出行：可用、持有机离线、发现同步待补，以及正在授出的。
 const SESSION_LIVE = ['active', 'holder_offline', 'catalog_pending', 'pending'];
 const authorOf = friend => friend.rootAuthor ?? friend.author ?? null;
 const certifiedRoot = friend => (friend.identityKind === 'person' ? friend.rootAuthor : null);
@@ -215,7 +216,7 @@ export function createShareForm(env) {
   const nameOf = id => memberById(id)?.name ?? (id ? String(id).slice(0, 8) : '本机');
   const labelOf = (id, name = nameOf(id), others = []) => holderLabel(members, id, name, others);
   // 提交中、或这笔写还没落到终态：表单里的可改控件一律冻结，确认栏停在提交那一刻的快照。
-  const locked = () => f.busy || Boolean(f.entry);
+  const locked = () => f.busy || Boolean(f.entry) || Boolean(f.settled);
 
   // 可经哪几台成员机授出：个人好友是 selectGatewayChannel 排好的在线已认证通道所在的各台，单机条目就是它那台；一台都没有的给原因。
   function gatewayIds(friend) {
@@ -249,12 +250,12 @@ export function createShareForm(env) {
   function open({ mode = 'grant', friend = null, type = null, resource = null, row = null, notice = null, trigger }) {
     if (!dialogs.canShow(dialog, true)) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
-      dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, problems: [] }, catalogGen: 0, problem: null, notice,
+      dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] }, catalogGen: 0, problem: null, notice,
       entry: null, busy: false, succeeded: false, edited: false, held: null };
     // 列出授权的管理机可以没有好友直连。开表时兼作直连入口的，不能在这条连接消失后改走别台。
     if (mode === 'rename') f.requiresDirectGateway = gatewayIds(friend).ids.includes(row.gatewayMachine);
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
-    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec'], onEdit: edit, onPick: item => { edit(); f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
+    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec', 'model'], onEdit: edit, onPick: item => { edit(); f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
     if (type) f.picker.setType(type);
     f.parts = { who: h('section', { class: 'form-sec' }), res: h('section', { class: 'form-sec' }), cfg: h('section', { class: 'form-sec' }), notice: h('div', { 'aria-live': 'polite' }),
       summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }),
@@ -310,13 +311,19 @@ export function createShareForm(env) {
   // 成功与失败都丢掉，不写也不画。读不到的按「类型 · 机器：原因」记下，不当作空目录。
   function load() {
     const mine = f, gen = ++mine.catalogGen, friend = friendNow(), { member } = gatewayOf(friend);
-    const catalog = mine.catalog = { exec: null, agent: null, session: null, problems: [] };
+    const catalog = mine.catalog = { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] };
     const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); drawPicker(); };
     const fail = (type, machine, message) => catalog.problems.push(`读不到${machine ? ` ${machine} 上的` : ''}${TYPE_TEXT[type]}：${message}`);
     sessions.targets(members, ask, coda).then(take(({ targets, problems }) => {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
+    // 模型：空间里三种接口的原生模型服务与 model-router/source@1 的 Anthropic 来源；一条也没有不算读取故障，只在筛到「模型」时说明。
+    // 原生服务的持有机不在这一页的成员里的，经空间机器目录核对后由页面补进成员（env.join）。
+    models.targets(members, ask, coda, env.join).then(take(({ targets, hint, problems }) => {
+      catalog.model = targets; catalog.modelHint = hint;
+      catalog.problems.push(...problems.map(one => one.message));
+    }));
     if (member) {
       ask(member, 'grants.targets').then(take(list => { catalog.exec = list.map(t => ({ ...t, gateway: member.id })); }), take(e => { catalog.exec = []; fail('exec', member.name, e.message); }));
       ask(member, 'agents.targets').then(take(list => { catalog.agent = list.map(t => ({ ...t, gateway: member.id })); }), take(e => { catalog.agent = []; fail('agent', member.name, e.message); }));
@@ -337,7 +344,11 @@ export function createShareForm(env) {
       return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
         why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : sessionTaken(friend, t.memberId, t.kind, t.id) ? '已授给 TA' : '', raw: t };
     });
-    const all = [...session, ...agent, ...exec], holders = all.map(item => [item.holder, item.holderName]);
+    const modelTaken = (holder, id) => (env.outRows(friend) ?? []).some(r => r.type === 'model' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.id === id);
+    const model = (f.catalog.model ?? []).map(t => ({ key: `model:${t.memberId}:${t.id}`, type: 'model', id: t.id, name: t.name, sub: models.apiText(t.api), holder: t.memberId, holderName: nameOf(t.memberId),
+      why: models.unavailable(t, memberById(t.memberId)) ?? (!friend ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法分享模型' : modelTaken(t.memberId, t.id) ? '已授给 TA' : ''),
+      raw: t }));
+    const all = [...session, ...agent, ...exec, ...model], holders = all.map(item => [item.holder, item.holderName]);
     // 同名持有机：条目上也写明带短尾号的持有机（Agent 的说明行本来就写出借机）。
     return all.map(item => {
       const holderName = labelOf(item.holder, item.holderName, holders);
@@ -346,9 +357,9 @@ export function createShareForm(env) {
   }
   function drawPicker() {
     if (!f || f.resource) return;
-    const loading = f.catalog.session === null || f.catalog.exec === null || f.catalog.agent === null;
+    const loading = f.catalog.session === null || f.catalog.exec === null || f.catalog.agent === null || f.catalog.model === null;
     f.picker.setFailures(loading ? [] : f.catalog.problems, load);
-    f.picker.set(loading ? null : items());
+    f.picker.set(loading ? null : items(), null, f.catalog.modelHint ? { model: f.catalog.modelHint } : {});
   }
 
   // 结构变化才整段重画：对象、资源、配置三段。
@@ -374,7 +385,7 @@ export function createShareForm(env) {
     keepFocus(() => fill(f.parts.who, h('h4', { class: 'sub-head' }, '授予对象'), chip ?? h('p', { class: 'hint' }, '先选一位好友'),
       f.choosingFriend && !fixed ? h('ul', { class: 'glist', role: 'radiogroup', 'aria-label': '授予对象' }, choices.length ? choices.map(one => h('li', {},
         h('button', { class: 'pick', type: 'button', role: 'radio', 'aria-checked': String(one.key === f.friendKey), 'data-focus-id': `who:${one.key}`, disabled: locked(),
-          onclick: () => { edit(); f.friendKey = one.key; f.choosingFriend = false; if (f.resource && f.resource.type !== 'session') f.resource = null; build(); load(); } },
+          onclick: () => { edit(); f.friendKey = one.key; f.choosingFriend = false; if (f.resource && !['session', 'model'].includes(f.resource.type)) f.resource = null; build(); load(); } },
         h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, env.titleOf(one)), h('span', { class: 'g-sub truncate' }, one.identityKind === 'person' ? '个人好友' : `仅在 ${nameOf(one.memberId)}`)))))
         : h('p', { class: 'empty' }, '还没有已互认的好友')) : null));
   }
@@ -395,6 +406,8 @@ export function createShareForm(env) {
     f.labelInput = null; f.labelError = null; f.dirEditor = null;
     if (!type) return fill(f.parts.cfg);
     if (type === 'session') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' }, '只读：TA 只能查看这个会话的消息与进度，不能发消息、不能操作；随时可以撤销。'));
+    if (type === 'model') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' },
+      '调用模型：TA 可以经你的好友网关调用这个模型服务（只限对话、列型号等模型接口），API Key 不离开持有机。不限额、不记账；随时可以撤销，撤销对 TA 的下一次请求生效。'));
     if (type === 'agent') {
       const input = f.labelInput = h('input', { type: 'text', maxlength: String(LABEL_MAX + 1), 'aria-label': '展示名', placeholder: f.resource?.name ?? f.row?.resource.name ?? 'Agent',
         oninput: e => { edit(); f.label = e.target.value; update(); } });
@@ -471,6 +484,17 @@ export function createShareForm(env) {
         send: body => sessions.grant({ member, members, friend, target: { ...target, title: r.name }, requestId: body.requestId }, ask, coda),
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) };
     }
+    // 模型授权的正本在服务所在的持有机（coda/resource-grant@1，可以没装好友插件），只授给个人好友的根身份；结果不明的按原 requestId 重发，超窗只查回。
+    if (type === 'model') {
+      const member = memberById(r.holder), root = sessions.personRoot(friend);
+      if (!member) return { problem: '找不到这个模型服务所在的电脑' };
+      const blocked = models.unavailable(r.raw, member);
+      if (blocked) return { problem: blocked };
+      if (!root) return { problem: models.PERSON_REQUIRED };
+      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id } }, scope: '调用模型', autoRetry: true,
+        send: body => models.grant({ member, members, friend, target: { kind: r.raw.kind, id: r.id, name: r.name }, requestId: body.requestId }, ask, coda),
+        look: pending => models.lookup({ member, requestId: pending.requestId, issued: { members, friend, name: r.name } }, ask, coda) };
+    }
     const { member, why } = gatewayOf(friend, type);
     if (!member) return { problem: why };
     if (type === 'agent') {
@@ -505,11 +529,11 @@ export function createShareForm(env) {
     f.dirEditor?.setServerRows(f.problem?.rows ?? []);
     if (f.frozen !== frozen) { f.frozen = frozen; f.picker.setFrozen(frozen); }
     fillConfirm(f.parts.summary, frozen ? f.sent : confirmOf(d));
-    const label = { session: '授权只读', agent: '借出', exec: '授予' }[d.type ?? (f.mode === 'grant' ? f.resource : f.row)?.type] ?? '授予';
+    const label = { session: '授权只读', agent: '借出', exec: '授予', model: '授权调用' }[d.type ?? (f.mode === 'grant' ? f.resource : f.row)?.type] ?? '授予';
     f.parts.submit.disabled = frozen || Boolean(d.problem);
     f.parts.submit.textContent = f.busy ? '正在提交…' : f.mode === 'restrict' ? '保存范围' : f.mode === 'rename' ? '保存' : label;
     // 结果待确认时已没有可取消的草稿，退出改称「关闭」（这笔写照旧留在写管线里，在资源行上可查回）。
-    f.parts.cancel.textContent = f.entry ? '关闭' : '取消';
+    f.parts.cancel.textContent = f.entry || f.settled ? '关闭' : '取消';
     f.parts.cancel.disabled = dialog.busy();
     dialogs.sync();
     fill(f.parts.notice, f.notice ? h('p', { class: 'hint' }, f.notice) : null,
@@ -539,8 +563,10 @@ export function createShareForm(env) {
   // 写有了结果：成功关表单；明确拒绝写出原因、留着表单可改；结果不明的留着这笔写的状态与「查回」。
   function settle(entry) {
     const { state } = entry.pending;
-    if (state === 'done') { f.succeeded = true; close(); return; }
-    if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
+    // 模型授权已落盘、却没发通知（持有机上已撤或过期、核对不了、没有可用的网关）：表单留着如实写出原因，只能关闭。
+    if (state === 'done' && !entry.pending.outcome?.notice) { f.succeeded = true; close(); return; }
+    if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, problem: { text: entry.pending.outcome.notice } });
+    else if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
     drawWho(); drawResource(); drawConfig();
     update();

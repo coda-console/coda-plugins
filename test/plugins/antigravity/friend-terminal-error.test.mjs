@@ -75,11 +75,11 @@ async function lend(t, { core, turns }) {
 
 const MODES = [['Core isolation', true], ['friend borrowing', false]];
 for (const [mode, core] of MODES) {
-  test(`${mode}: a 404 chunk and end_turn is the error of the turn, a plain one, and the chunk is not told`, async t => {
+  test(`${mode}: the transient 404 chunk followed by end_turn is a service failure, and the chunk is not told`, async t => {
     const { prompt, warn } = await lend(t, { core, turns: [{ updates: [notice(NOT_FOUND)] }] });
     const reply = await prompt();
     assert.equal(reply.result, undefined);
-    assert.deepEqual([reply.error.code, reply.error.message, reply.error.data], [-32603, NOT_FOUND, undefined]);
+    assert.deepEqual([reply.error.code, reply.error.message, reply.error.data._meta.coda.failure], [-32603, NOT_FOUND, { kind: 'service_unavailable', input: 'accepted' }]);
     assert.deepEqual(reply.before, []);
     assert.match(warn.mock.calls.map(call => call.arguments[0]).join('\n'), /NOT_FOUND/);
   });
@@ -167,6 +167,7 @@ for (const [mode, core] of MODES) {
       { steps: [input(9), apiError(10, CAPACITY), answer(11)] },
       { steps: [apiError(12, CAPACITY)] },
       { steps: [input(13), apiError(14, CAPACITY)], stopReason: 'cancelled' },
+      { steps: [input(15), apiError(16, NOT_FOUND)] },
     ] });
     const server = await prompt();
     assert.equal(server.result, undefined);
@@ -182,6 +183,8 @@ for (const [mode, core] of MODES) {
     assert.equal((await prompt()).result.stopReason, 'end_turn', 'a model step after the error');
     assert.equal((await prompt()).result.stopReason, 'end_turn', 'no user input step in this turn');
     assert.equal((await prompt()).result.stopReason, 'cancelled');
+    const { error } = await prompt();
+    assert.deepEqual([error.code, error.message, error.data._meta.coda.failure], [-32603, NOT_FOUND, { kind: 'service_unavailable', input: 'accepted' }]);
   });
 
   test(`${mode}: a prompt that cannot be written is not left waiting for an answer`, async t => {
