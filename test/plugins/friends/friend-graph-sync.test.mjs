@@ -146,7 +146,10 @@ function world(t) {
         return { dispose: () => watchers.delete(w) };
       },
       query: (target, op, input, options) => remote(self, target, op, input, options),
-      call: (target, op, input, options) => remote(self, target, op, input, options),
+      async call(target, op, input, options) {
+        if (op === 'commit-friend-facts') throw error('unsupported', '旧宿主');
+        return remote(self, target, op, input, options);
+      },
       openTunnel: options => dial(self, options),
     };
     const path = dir ? mkdtempSync(join(tmpdir(), 'graph-sync-')) : undefined;
@@ -696,14 +699,18 @@ async function replicaOnly(t, query, local = []) {
     put: async () => ({}),
     watch: async (kind, cb) => { watcher = cb; return { dispose() {} }; },
     query,
-    call: async (...args) => { pushes.push(args); return { results: args[2].items.map(() => 'stored') }; },
+    call: async (...args) => {
+      if (args[1] === 'commit-friend-facts') throw error('unsupported', '旧宿主');
+      pushes.push(args);
+      return { results: args[2].items.map(() => 'stored') };
+    },
     openTunnel: async () => assert.fail('不该拨号'),
   };
   const sync = createGraphSync(coda, { dir, debounceMs: 3_600_000, intervalMs: 3_600_000 });
   t.after(() => sync.stop());
   sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { key: machineKey('a1'), root: A, active: true }, friends: [] } } });
   await sync.start();
-  if (local.length) assert.ok(handlers.get('push')({ peer: null, items: local.map(item) }, { caller: { plugin: 'friends' } }).results.every(one => one === 'stored'));
+  if (local.length) assert.ok((await handlers.get('push')({ peer: null, items: local.map(item) }, { caller: { plugin: 'friends' } })).results.every(one => one === 'stored'));
   watcher({ type: 'ADDED', id: 'r1', entry: { id: 'r1', plugin: 'friends', spec: { wire: 1, author: A } } });
   return { sync, pushes };
 }

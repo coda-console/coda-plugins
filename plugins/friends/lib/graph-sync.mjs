@@ -11,6 +11,7 @@
 // legacy-candidates 只从 Accord 的好友行投出历史 joinLink 好友，不写事实库、不签任何记录（补签只能由本人在客户端做）。
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { createGraphCommit } from './graph-commit.mjs';
 import { FRIEND_FACTS_DB, PAGE_MAX, openFriendFactsStore } from './friend-facts-store.mjs';
 import { CLAIM_KIND, CLOSE_KIND, factOf, higher } from './friend-graph.mjs';
 
@@ -156,7 +157,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   const invalid = () => fail('invalid_input', '同步请求不合法');
   const interrupted = () => fail('interrupted', '身份或好友绑定已变，这一轮同步中止', 'unknown');
   const halt = new AbortController(), handles = [], replicas = new Map(), flights = new Map(), kicked = new Set(), linkTerms = new Map(), admitted = new Map(), resumes = new Map();
-  let accord = null, selfRoot = null, store = null, started = false, stopped = false, published, publishing = Promise.resolve(), linksSeen = '', debounce = null, interval = null;
+  let accord = null, selfRoot = null, store = null, commit = null, started = false, stopped = false, published, publishing = Promise.resolve(), linksSeen = '', debounce = null, interval = null;
   let rootTerm = new AbortController(), rotation = 0, tunnelsBusy = 0;
   const tunnelQueue = [];
   const active = () => started && !stopped && store !== null;
@@ -167,7 +168,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     return fail('unavailable', '对方的同步应答不合法', 'unknown');
   }
   const ready = () => {
-    if (!store || selfRoot === null) throw fail('unavailable', '这台还没有绑定个人身份，或没有插件状态目录，好友事实不同步');
+    if (!active() || selfRoot === null) throw fail('unavailable', '这台还没有绑定个人身份，或没有插件状态目录，好友事实不同步');
     return selfRoot;
   };
   function checkInput(op, input) {
@@ -180,15 +181,18 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   }
 
   // 在本机事实库上做一个操作：`peer` 是事实库的范围（null 为本人的全部），`source` 是 push 的来源。
-  function perform(op, input, { peer, source }) {
+  function perform(op, input, { peer, source, live }) {
     const servedRoot = ready();
     if (op === 'scan') return store.scan({ servedRoot, peer, cursor: input.cursor, limit: input.limit });
     if (op === 'fetch') return store.fetch({ servedRoot, peer, epoch: input.epoch, heads: input.heads });
-    if (op === 'push') return pushLocal(input.items, peer, source);
+    if (op === 'push') return pushLocal(input.items, peer, source, live);
     return legacyCandidates(accord, servedRoot, input);
   }
-  function pushLocal(items, peer, source) {
-    const result = store.push({ servedRoot: ready(), peer, items, source });
+  async function pushLocal(items, peer, source, live) {
+    const signal = rootTerm.signal;
+    const result = await commit.push({ servedRoot: ready(), peer, items, source }, live);
+    signal.throwIfAborted();
+    live?.();
     const touched = new Set();
     result.results.forEach((outcome, i) => {
       if (outcome !== 'stored') return;
@@ -200,10 +204,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   }
 
   // 信封：顶层只收 { v: 1, id, op, input }；业务拒绝只给线上约定的三个 code，effects 只有 none 与 unknown。
-  function answer(envelope, ops, run) {
+  async function answer(envelope, ops, run) {
     try {
       if (!hasKeys(envelope, ['id', 'input', 'op', 'v']) || envelope.v !== 1 || !ops.includes(envelope.op) || !isPlain(envelope.input)) throw invalid();
-      return { ok: true, result: run(envelope.op, envelope.input) };
+      return { ok: true, result: await run(envelope.op, envelope.input) };
     } catch (e) {
       return { ok: false, error: { code: WIRE_CODES.includes(e?.code) ? e.code : 'unavailable', effects: e?.effects === 'none' ? 'none' : 'unknown' } };
     }
@@ -217,7 +221,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     if (text === null) return new Response(null, { status: 413 });
     const envelope = parse(text), id = idOf(envelope);
     if (id === null) return new Response(null, { status: 400 });
-    return json(200, { v: 1, id, ...answer(envelope, OPS, (op, input) => {
+    return json(200, { v: 1, id, ...await answer(envelope, OPS, (op, input) => {
       const root = ready();
       if (caller?.plugin || caller?.friend || caller?.principal?.owner !== true || caller.principal.subject !== root) throw fail('forbidden', '只有本机机主本人能同步好友事实');
       checkInput(op, input);
@@ -283,13 +287,14 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       for await (const line of frames(stream.iterator({ destroyOnReturn: false }))) {
         if (cut.aborted || selfRoot !== admit.root) throw interrupted();
         const envelope = line === null ? null : parse(line), id = idOf(envelope);
-        const reply = id === null ? { ok: false, error: { code: 'invalid_input', effects: 'none' } } : answer(envelope, OPS, (op, input) => {
+        const reply = id === null ? { ok: false, error: { code: 'invalid_input', effects: 'none' } } : await answer(envelope, OPS, (op, input) => {
           if (!TUNNEL_OPS.includes(op)) throw fail('forbidden', '好友隧道不给待补签候选');
           const root = ready();
           checkInput(op, input);
           if (input.peer !== null && input.peer !== root && input.peer !== peer.author) throw invalid();
-          return perform(op, input, { peer: peer.author, source: 'replica' });
+          return perform(op, input, { peer: peer.author, source: 'replica', live: () => cut.throwIfAborted() });
         });
+        if (cut.aborted) throw interrupted();
         // 写缓冲满了先等排空，再读下一帧请求；等的时候仍受这一帧的超时与 cut 管。
         const flowing = writeFrame(stream, { v: 1, id, ...reply });
         arm();
@@ -411,7 +416,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
             break;
           }
           live();
-          if (!pushLocal(got.items, peer, 'replica').results.every(accepted)) throw malformed(key);
+          if (!(await pushLocal(got.items, peer, 'replica', live)).results.every(accepted)) throw malformed(key);
+          live();
         }
         for (; at < mine.length && (cursor === null || (mine[at] <= lastKey && pending.length < MAX_BUFFERED_PUSH)); at++) {
           const head = theirs.get(mine[at]);
@@ -543,11 +549,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   function disposeSync() {
     resumes.clear();
     halt.abort();
+    rootTerm.abort();
     clearTimeout(debounce);
     clearInterval(interval);
     for (const handle of handles.splice(0)) handle?.dispose?.();
     store?.close();
     store = null;
+    commit = null;
   }
 
   return {
@@ -561,6 +569,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         linkTerms.clear();
         selfRoot = root;
         store?.setServedRoots(root === null ? [] : [root]);
+        commit?.bind(root, rootTerm.signal);
         resumes.clear();
       }
       const links = new Set(boundLinks(accord, selfRoot).map(link => linkKey(link.peerRoot, link.machine)));
@@ -594,7 +603,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           if (eligible(entry)) syncReplica(entry); else resumes.delete(`replica\n${entry.id}`);
         }, { scope: 'available' }));
         if (!store) return retract();
-        interval = setInterval(() => { publish(); syncReplicas(); syncLinks(); }, intervalMs);
+        commit = createGraphCommit(coda, store);
+        if (selfRoot) commit.bind(selfRoot, rootTerm.signal);
+        await commit.settled();
+        interval = setInterval(() => { commit.retry(); publish(); syncReplicas(); syncLinks(); }, intervalMs);
         interval.unref?.();
         started = true;
         publish();
@@ -608,6 +620,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     },
     /** 立即和全部同空间副本、直连好友各对齐一轮，等它们跑完。 */
     sync: () => Promise.all([syncReplicas(), syncLinks()]),
+    settled: () => commit?.settled(),
+    graphReady: () => commit?.ready() ?? false,
     /** 诊断用：各对方（单飞键）当前记着的续扫位置。 */
     resumeStates: () => new Map(resumes),
     stop() {

@@ -9,7 +9,7 @@
 // 同步：scan 按 (lane, author, id) ASCII 升序分页列 Head，fetch 按完整 Head 取原始记录，push 在单个事务里逐条接纳。
 // epoch 建库时随机生成并落盘，写入不变（fetch 按它与完整 Head 核对）；meta 里的修订号 rev 在 push 有一条 stored 时同事务加 1。
 // 游标绑定 epoch、rev、范围与位置，对不上一律 { reset: true }：翻页途中 heads 有任何实际变更，续扫就要从头来，不会漏掉游标之前的新事实。
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -84,6 +84,8 @@ function initialize(db, served, quota) {
     db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('epoch', ?)").run(randomBytes(16).toString('hex'));
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0')");
+    // v1 的 meta 可直接扩展，旧库保留 epoch、rev 和全部 Head。
+    db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')");
     return db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get().value;
   });
 
@@ -141,6 +143,24 @@ function initialize(db, served, quota) {
     if (claimWins) put('claim', counterparty, record, counterparty);
     if (reserveWins) put('reserve', roundKey, record, counterparty);
     return 'stored';
+  }
+
+  function write({ servedRoot, peer = null, items, source }) {
+    checkServed(servedRoot);
+    checkPeer(peer);
+    if (source !== 'author' && source !== 'replica') throw refuse('invalid_input', 'source 须是 author 或 replica');
+    if (!Array.isArray(items)) throw refuse('invalid_input', 'items 须是数组');
+    pageSize(items.length, 'items 条数');
+    const results = items.map(item => (item && LANES.includes(item.lane) ? accept(item.lane, item.record, source, servedRoot, peer) : 'bad_record'));
+    if (results.includes('stored')) bumpRev.run();
+    return { results };
+  }
+
+  const seq = () => Number(db.prepare("SELECT value FROM meta WHERE key = 'seq'").get().value);
+  const pending = () => JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'pending'").get()?.value ?? 'null');
+  function clearPending(input) {
+    const deleted = db.prepare("DELETE FROM meta WHERE key = 'pending' AND value = ?").run(JSON.stringify(input));
+    if (!deleted.changes) throw refuse('conflict', '好友事实交接已失效');
   }
 
   const cursorOf = (servedRoot, peer, rev, head) =>
@@ -217,16 +237,43 @@ function initialize(db, served, quota) {
     },
 
     /** 单个事务里逐条接纳 { lane, record }：{ results: Outcome[] }；存储出错整批回滚并抛出。 */
-    push({ servedRoot, peer = null, items, source }) {
-      checkServed(servedRoot);
-      checkPeer(peer);
-      if (source !== 'author' && source !== 'replica') throw refuse('invalid_input', 'source 须是 author 或 replica');
-      if (!Array.isArray(items)) throw refuse('invalid_input', 'items 须是数组');
-      pageSize(items.length, 'items 条数');
+    push: batch => tx(() => write(batch)),
+
+    seq,
+    pending,
+    clearPending,
+
+    // 在可回滚的保存点里复用整批接纳逻辑，已知、越权、超额或签名错误都不阻挡好友。
+    prepare(batch) {
       return tx(() => {
-        const results = items.map(item => (item && LANES.includes(item.lane) ? accept(item.lane, item.record, source, servedRoot, peer) : 'bad_record'));
-        if (results.includes('stored')) bumpRev.run();
-        return { results };
+        db.exec('SAVEPOINT preview');
+        const result = write(batch);
+        db.exec('ROLLBACK TO preview; RELEASE preview');
+        const ownerRoot = batch.servedRoot, peers = new Set();
+        for (const [i, outcome] of result.results.entries()) {
+          if (outcome !== 'stored') continue;
+          const { record } = batch.items[i];
+          peers.add(record.author === ownerRoot ? factOf(record).peer : record.author);
+        }
+        if (!peers.size) return { result };
+        const begin = { v: 1, ownerRoot, epoch, seq: seq() + 1, tx: randomUUID(), phase: 'begin', peerKeys: [...peers] };
+        db.prepare("INSERT INTO meta VALUES ('pending', ?)").run(JSON.stringify(begin));
+        return { begin };
+      });
+    },
+
+    // 仍是 begin 说明上次没有提交，恢复时只推进水位、交空批。任何时候都不跨 await 持有写事务。
+    commit(begin, batch) {
+      return tx(() => {
+        checkServed(begin.ownerRoot);
+        if (begin.seq !== seq() + 1 || pending()?.tx !== begin.tx) throw refuse('conflict', '好友事实交接次序不符');
+        const result = batch ? write(batch) : { results: [] };
+        const items = batch ? batch.items.filter((_, i) => result.results[i] === 'stored') : [];
+        const { peerKeys, ...header } = begin;
+        const apply = { ...header, phase: 'apply', items };
+        db.prepare("UPDATE meta SET value = ? WHERE key = 'seq'").run(String(begin.seq));
+        db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify(apply));
+        return { result, apply };
       });
     },
 
