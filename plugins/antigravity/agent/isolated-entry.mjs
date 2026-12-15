@@ -33,6 +33,8 @@ const input = async () => {
       if (!error.rpcCode) throw error;
       if (Object.hasOwn(message, 'id'))
         await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message, ...(error.failure ? { data: error.failure } : {}) } });
+      // A run that can open no session (friend-runtime.mjs) ends failed once it said why, for Core to start it again.
+      if (error.fatal) throw error;
     }
   }
 };

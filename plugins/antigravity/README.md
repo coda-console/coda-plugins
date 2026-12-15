@@ -110,14 +110,14 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 打开后，隔离入口（`agent/isolated-entry.mjs`）不读 Antigravity 登录，也不写 `mcp_config.json`、令牌文件或 agy 预设，而是以空环境运行 `layer agy-cleanroom`，参数依次为 `-agy`、`-sha256`、`-session`、`-home-parent`、`-model-relay`、`-mcp-socket`。
 
-- **摘要**：启动时现算 agy 整文件的 SHA-256，按路径、大小和 mtime 缓存在 `$CODA_PLUGIN_STATE/cleanroom-agy-sha256.json`，三者有一项变化就重算。就绪探测和启动可能同时刷新这份缓存，所以先写同目录的临时文件再改名替换；读到解析不了的缓存按未命中处理，重新计算。
+- **摘要**：启动时现算 agy 整文件的 SHA-256，按路径、大小、mtime、inode 和 ctime 缓存在 `$CODA_PLUGIN_STATE/cleanroom-agy-sha256.json`，有一项变化就重算（同大小、保留 mtime 的替换或原地改写也会重算）。就绪探测和启动可能同时刷新这份缓存，所以先写同目录的临时文件再改名替换；读到解析不了的缓存按未命中处理，重新计算。
 - **会话与 HOME**：会话 ID 每次随机生成。HOME 的父目录是隔离目录下的 `cleanroom/`，权限 0700。ACP 的 `session/new` 用 `cwd: /workspace/view/tmp`、`mcpServers: []`。
 - **不能恢复**：每个会话的 HOME 都是新的，随会话删除，所以 `initialize` 的应答不声明恢复能力：`loadSession` 与 agy 以 snake_case 重复声明的 `load_session` 都为 `false`，`sessionCapabilities` 与 `session_capabilities` 去掉 `resume` 和 `load`。收到 `session/load` 或 `session/resume` 时回错，原因是「净室会话不能恢复」。
 - **MCP**：插件在宿主进程里提供 Streamable HTTP 端点，监听系统临时目录下私有目录里的 `mcp.sock`，客体里只有这一个 `coda` 服务器，不起 stdio 垫片。工作区工具保持原名，具名服务的工具加 `<服务名>__` 前缀。工具名单只取启动时发现、已授权的那些，调用在列出时的上游会话里转给主控，由主控逐次核权。对 GET、DELETE 等请求一律回 405。
   - 合并后只要有重名（例如 `foo` 的 `bar__baz` 与 `foo__bar` 的 `baz`），就在启动前以 `service_unavailable` 拒绝 `initialize`，原因列出重名的工具，入口不启动。
-  - 端点把 `tools/list` 应答写出后，才算工具已交付。判定条件与好友借用的垫片相同：每个有工具的服务，已授权的工具都已交给 agy。agy 首次列工具时，主控若少了任何一个已授权工具（被刷新掉或授权变了），或用 -32601 拒绝、列不出整个服务，端点回 -32603「主控 MCP 未列出全部已授权工具」，正在等工具的开会话立即以 `service_unavailable` 失败，不标成就绪。
+  - 端点把 `tools/list` 应答写出后，才算工具已交付。判定条件与好友借用的垫片相同：每个有工具的服务，已授权的工具都已交给 agy。agy 首次列工具时，主控若少了任何一个已授权工具（被刷新掉或授权变了），或用 -32601 拒绝、列不出整个服务，端点回 -32603「主控 MCP 未列出全部已授权工具」，正在等工具的开会话立即以 `service_unavailable` 失败，不标成就绪。这次运行不会再列出工具，所以隔离入口回完这条错误就以失败退出，由编排层重启，不再接收新的请求。
   - 路由表只在完整列出、且应答已完整写给 agy 时整张替换。之后 agy 再列工具若遇到上面任何一种情况，或在应答写完前断开，已交付工具仍按原来的路由和上游会话调用；前一种情况端点同样回 -32603。
-- **失败**：layer 路径或模型中继未设置，或 layer 起不来，`initialize` 以 `service_unavailable` 回错，并写明原因。入口在 agy 答 `initialize` 之前退出 126 时，同样以 `service_unavailable` 回错，原因取自它那一行 JSON 的 `refused`、`capability` 和 `message`。initialize 之后入口自己退出 125（或其他非零退出码）时，正在进行的工具等待立即结束（包括 agy 已答开会话、工具还没列完，或列完后那 150 ms 等待期间的情况），没答的请求都带上原因 `净室会话失败：layer: …` 回错：开会话按 `service_unavailable`，进行中的 `session/prompt` 按会话已结束（`_meta.coda.failure.kind: session_ended`，与本机入口在 agy 意外退出时相同）。没有在途请求时，隔离入口带着这条原因失败退出。任何情况下都不改用普通启动。
+- **失败**：layer 路径或模型中继未设置，或 layer 起不来，`initialize` 以 `service_unavailable` 回错，并写明原因。入口在 agy 答 `initialize` 之前退出 126 时，同样以 `service_unavailable` 回错，原因取自它那一行 JSON 的 `refused`、`capability` 和 `message`。initialize 之后入口自己退出 125（或其他非零退出码）时，正在进行的工具等待立即结束（包括 agy 已答开会话、工具还没列完，或列完后那 150 ms 等待期间的情况）。入口不是被要求停止、自己退出时，不论退出码（包括 0），转给 agy 而 agy 还没答的请求都各回一次错，原因为 `净室会话失败：layer: …`（退出码 0 时为 `净室会话失败：退出码 0`）；agy 已经答过的（包括答错的 `initialize`）不再回。`initialize`、开会话和 `session/set_config_option` 按 `service_unavailable`，进行中的 `session/prompt` 按会话已结束（`_meta.coda.failure.kind: session_ended`，与本机入口在 agy 意外退出时相同）。没有在途请求、入口又是非零退出时，隔离入口带着这条原因失败退出。任何情况下都不改用普通启动。
 - **停止**：会话停止时不直接强杀入口：先关它的标准输入（agy 读到 EOF 正常结束），5 秒内没退出再发 SIGTERM，再过 5 秒仍没退出才 SIGKILL 它的进程组，让已建立的会话由入口自己删除 HOME、写完审计。
 - **清理**：插件不删入口在 HOME 父目录下建的任何东西，不论入口怎样结束（126 的各种拒启包括 `session-exists`、125、被信号杀死），`<会话>` 这个 HOME 和 `<会话>.audit` 都不删。正常路径上入口自己清理；被异常杀死后留下的残留，与审计目录一样由运维按时间统一回收。插件只删自己建的 MCP 套接字目录。
 - **未经门禁的 agy**：1.11.6 起，插件随发布带 `cleanroom-verified.json`，列出发布门禁验证过的 agy 版本和整文件 SHA-256。开关打开时，本机 agy 的摘要若不在清单里，会话照常启动，入口在日志里写「净室实验：agy 版本未经门禁验证（路径，SHA-256 …）」。隔离运行时记录的就绪状态在 `readiness.catalog.reason` 里写「agy 版本未经门禁验证」，不改变各项状态。改设置后重新判断。
@@ -164,7 +164,7 @@ node scripts/antigravity-cleanroom-gate.mjs --layer <layer> [--agy <agy>] [--ben
 - **首次回复**：从入口进程启动，经 `session/new`，到这次提示的第一段 `agent_message_chunk`。
 - **CPU、峰值 RSS**：由 `/usr/bin/time -l` 统计整棵进程树，CPU 为用户态加系统态之和，RSS 取其中最大的单个进程。净室为 layer（agy 在其中运行），现有方式为 agy。
 - **冷恢复**：会话结束后，在同一隔离目录新起入口，到会话重新可用为止。净室不能恢复，所以测的是新开一个会话（`session/new` 应答）。现有方式测的是 `session/resume` 原会话的应答。
-- 净室在启动时现算 agy 的摘要，并按路径、大小和 mtime 缓存在插件状态目录。测量共用同一个状态目录，预热后命中缓存。入口自己启动前还会整份核对一遍摘要，这部分计入净室的启动时间。
+- 净室在启动时现算 agy 的摘要，并按路径、大小、mtime、inode 和 ctime 缓存在插件状态目录。测量共用同一个状态目录，预热后命中缓存。入口自己启动前还会整份核对一遍摘要，这部分计入净室的启动时间。
 
 ## 借给好友
 

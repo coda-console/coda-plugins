@@ -122,7 +122,7 @@ export function deactivate() {
 // With `cleanroom` (cleanroom.mjs, the Core entry's experiment) agy is started by the clean room entry and nothing else.
 export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, cleanroom = null, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
-  const run = { core, catalog, cleanroom, forward, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
+  const run = { core, catalog, cleanroom, forward, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), inflight: new Map(), selected: null };
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
   run.turns = turnState(run);
@@ -209,7 +209,11 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
               // unless the clean room entry ended, even once they were: the opening is then answered with why, below.
               const listed = !opening.listed || await opening.listed;
               if (run.failure) continue;
-              if (!listed) { run.go.delete(nativeId); continue; }
+              if (!listed) {
+                run.go.delete(nativeId);
+                run.inflight.delete(nativeId);
+                continue;
+              }
               run.selected = opening.sessionId ?? value.result?.sessionId;
               run.go.delete(nativeId);
               value.result = { ...value.result, _meta: { coda: { friendMcpNames: run.mcpNames } } };
@@ -217,18 +221,19 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
           }
           const options = value.result?.configOptions ?? value.params?.update?.configOptions;
           if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
+          if (!value.method) run.inflight.delete(nativeId);
           yield value;
         }
-        // The clean room entry ended by itself: what agy was asked and did not answer is answered with why, initialize and an
-        // opening as an unavailability, a prompt as its session ended (as the local entry does). With nothing asked the run fails.
-        const failure = run.cleanroom && !live.aborted && await run.closed.then(() => run.failure);
-        if (failure) {
+        // The clean room entry ended by itself, whatever its exit code: what agy was asked and did not answer is answered once with
+        // why, a prompt as its session ended (as the local entry does), anything else as an unavailability. With nothing asked a
+        // failed run fails.
+        if (run.cleanroom && !live.aborted && await run.closed) {
+          const failure = run.failure ?? '净室会话失败：退出码 0';
           const unavailable = { code: -32603, message: failure, data: { code: 'service_unavailable', effects: 'none' } };
-          const answers = [...Object.hasOwn(run, 'initializeId') ? [[run.initializeId, unavailable]] : [],
-            ...[...run.go.values()].map(opening => [opening.clientId, unavailable]), ...run.unanswered.map(id => [id, endedError(failure)])];
+          const answers = [...[...run.inflight.values()].map(id => [id, unavailable]), ...run.unanswered.map(id => [id, endedError(failure)])];
           for (const opening of run.go.values()) opening.refused.resolve(true);
           run.go.clear();
-          if (!answers.length) throw new Error(failure);
+          if (!answers.length && run.failure) throw new Error(failure);
           for (const [id, error] of answers) yield { ...rpc, id, error };
         }
       } finally { if (!core) { stop.abort(); await cleanup; } }
@@ -385,14 +390,16 @@ async function input(run, value) {
     const nativeId = randomUUID();
     const opening = { clientId: id, sessionId, listed: run.probe || run.catalog ? null : toolsListed(run), refused: Promise.withResolvers() };
     run.go.set(nativeId, opening);
-    await send(run, { ...rpc, id: nativeId, method, params: config });
+    await send(run, { ...rpc, id: nativeId, method, params: config }, id);
     // agy starts and lists every configured service as it opens the session, with no prompt: the opening is answered only when it has.
     if (opening.listed && !await Promise.race([opening.listed, opening.refused.promise])) {
       run.signal.throwIfAborted();
       if (run.failure) return; // answered as the clean room entry ended (openRun)
       run.go.delete(nativeId);
+      run.inflight.delete(nativeId);
       run.abandoned.add(nativeId);
-      throw run.fail('service_unavailable', UNREADY);
+      // The clean room's tools refused: none will be listed in this run, so the entry ends once this is answered (isolated-entry.mjs).
+      throw Object.assign(run.fail('service_unavailable', UNREADY), run.toolsFailed ? { fatal: true } : {});
     }
     return;
   }
@@ -418,8 +425,10 @@ async function input(run, value) {
   return send(run, { ...rpc, method, params: { sessionId: run.selected } });
 }
 
-async function send(run, message) {
+// A request agy is sent is in flight (`run.inflight`, by its ID to agy, to the ID it is answered to with) until agy first answers it.
+async function send(run, message, answerTo = message.id) {
   run.signal.throwIfAborted();
+  if (Object.hasOwn(message, 'id')) run.inflight.set(message.id, answerTo);
   return sendFrame(run.child.stdin, message);
 }
 

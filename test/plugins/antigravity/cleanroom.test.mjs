@@ -3,12 +3,13 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -55,23 +56,32 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
   mcp.listen(0, '127.0.0.1');
   await once(mcp, 'listening');
   const relay = join(root, 'relay.sock');
-  const child = spawn(process.execPath, [ENTRY], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
-    CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: `http://127.0.0.1:${mcp.address().port}/callback`, CODA_PLUGIN_STATE: state,
-    CODA_TOOLS: JSON.stringify({ agy }), ...env,
-    CODA_PLUGIN_SETTINGS: JSON.stringify(settings ?? { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer, 'antigravity.cleanroomModelRelay': relay }) } });
-  let stderr = '';
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  const exited = once(child, 'close').then(([code, signal]) => ({ code, signal, stderr }));
+  const room = {}, children = [];
+  let stderr = '', lines;
+  // Started as Core starts it, and again as Core restarts it once it ended: the same controller, state and directories.
+  const start = () => {
+    const child = spawn(process.execPath, [ENTRY], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
+      CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: `http://127.0.0.1:${mcp.address().port}/callback`, CODA_PLUGIN_STATE: state,
+      CODA_TOOLS: JSON.stringify({ agy }), ...env,
+      CODA_PLUGIN_SETTINGS: JSON.stringify(settings ?? { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer, 'antigravity.cleanroomModelRelay': relay }) } });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const exited = once(child, 'close').then(([code, signal]) => ({ code, signal, stderr }));
+    children.push({ child, exited });
+    lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    Object.assign(room, { child, exited });
+  };
+  start();
   // Stopped as Core stops it, the entry has the fake layer wind up before the directories are removed.
   t.after(async () => {
-    child.kill('SIGTERM');
-    await exited;
+    for (const { child, exited } of children) {
+      child.kill('SIGTERM');
+      await exited;
+    }
     mcp.closeAllConnections();
     mcp.close();
     await rm(root, { recursive: true, force: true });
   });
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  const send = message => room.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
   const next = async () => JSON.parse((await lines.next()).value);
   const initialize = () => {
     send({ id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: names } } } });
@@ -84,8 +94,8 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
     send({ id: 2, method: 'session/new', params: { cwd: '/elsewhere', mcpServers: [] } });
     return next();
   };
-  return { root, directory, agy, relay, calls, child, exited, send, next, initialize, open, record, ran,
-    parent: join(directory, 'cleanroom'), stderr: () => stderr };
+  return Object.assign(room, { root, directory, agy, relay, calls, send, next, initialize, open, record, ran, restart: start,
+    parent: join(directory, 'cleanroom'), stderr: () => stderr });
 }
 
 const exists = path => stat(path).then(() => true, () => false);
@@ -158,17 +168,21 @@ test('a clean room session, its HOME new each time, cannot be resumed: loadSessi
 });
 
 // Listed when the run starts, then, when agy lists the tools, gone or the whole source refused: the opening fails on that, not marked
-// ready (the wait for the tools outlasts the test), and agy is refused the list too (read once the fake layer, stopped, has done with
-// the opening).
+// ready (the wait for the tools outlasts the test), and agy is refused the list too. The entry then ends, failed, for Core to start
+// again; started again, with the whole list given, it opens a session.
 for (const [what, coda] of [['missing from', []], ['refused (-32601) with the whole source of', { error: { code: -32601, message: 'Method not found' } }]]) {
-  test(`a granted tool ${what} the list agy is given fails the opening at once, not marked ready`, { timeout: 30000 }, async t => {
-    const room = await cleanroom(t, 'ok', { env: WAIT, lists: { ...listed, coda: n => n === 0 ? listed.coda : coda } });
+  test(`a granted tool ${what} the list agy is given fails the opening at once, not marked ready, and ends the entry`, { timeout: 30000 }, async t => {
+    const room = await cleanroom(t, 'ok', { env: WAIT, lists: { ...listed, coda: n => n === 1 ? coda : listed.coda } });
     const opened = await room.open();
     assert.equal(opened.id, 2);
     assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
-    room.child.kill('SIGTERM');
-    await room.exited;
+    const ended = await Promise.race([room.exited, delay(10000, null)]);
+    assert.ok(ended, 'the entry still runs');
+    assert.notEqual(ended.code, 0);
     assert.equal((await room.record()).tools.code, -32603);
+    room.restart();
+    assert.ok((await room.open()).result.sessionId);
+    assert.deepEqual((await room.record()).tools, ['workspace__bash', 'coda__workflow_task']);
   });
 }
 
@@ -325,6 +339,82 @@ test('an opening agy answered is answered with the failure of an entry that ende
   await opening;
 });
 
+// openRun alone, as above, offered no source: `end` has the entry exit with `code` (and the failure cleanroom.mjs records for it), and
+// `rest` reads what openRun says from then on (and how it ended, if by an error).
+async function piped(t) {
+  const { openRun } = await import('../../../plugins/antigravity/friend-runtime.mjs');
+  const directory = await mkdtemp(join(tmpdir(), 'agy-run-'));
+  const stdin = new PassThrough(), stdout = new PassThrough(), closed = Promise.withResolvers(), stop = new AbortController();
+  let run;
+  const native = await openRun({ directory, stop, signal: stop.signal, core: true, cleanroom: {}, remember: given => { run = given; },
+    launch: async given => Object.assign(given, { child: { stdin, stdout }, closed: closed.promise }),
+    forward: async () => { throw new Error('no source was offered'); } });
+  t.after(async () => {
+    stop.abort();
+    closed.resolve({ code: 125, signal: null });
+    await native.done;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const agy = createInterface({ input: stdin })[Symbol.asyncIterator]();
+  return {
+    native,
+    asked: async () => JSON.parse((await agy.next()).value),
+    say: message => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'),
+    next: async () => (await native.output.next()).value,
+    initialize: () => native.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: [] } } } }),
+    end(code, failure) {
+      run.failure = failure;
+      stdout.end();
+      closed.resolve({ code, signal: null });
+    },
+    async rest() {
+      const frames = [];
+      try { for await (const frame of native.output) frames.push(frame); } catch (error) { return { frames, error }; }
+      return { frames };
+    },
+  };
+}
+
+const FAILED = '净室会话失败：layer: guest load failed', UNAVAILABLE = { code: 'service_unavailable', effects: 'none' };
+
+test('an initialize agy answered with an error is not answered again as the entry then fails (125)', async t => {
+  const pipe = await piped(t);
+  const started = pipe.initialize();
+  pipe.say({ id: (await pipe.asked()).id, error: { code: -32603, message: 'agy refused' } });
+  await started;
+  pipe.end(125, FAILED);
+  const { frames } = await pipe.rest();
+  assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message]), [[1, 'agy refused']]);
+});
+
+test('a session/set_config_option agy has not answered is answered with the failure of an entry that ended (125)', async t => {
+  const pipe = await piped(t);
+  const started = pipe.initialize();
+  pipe.say({ id: (await pipe.asked()).id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  await started;
+  assert.equal((await pipe.next()).id, 1);
+  const opening = pipe.native.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: {} });
+  pipe.say({ id: (await pipe.asked()).id, result: { sessionId: 'agy-session', configOptions: [{ id: 'model', category: 'model', type: 'select' }] } });
+  await opening;
+  assert.equal((await pipe.next()).result.sessionId, 'agy-session');
+  const setting = pipe.native.send({ jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId: 'agy-session', configId: 'model', value: 'other' } });
+  assert.equal((await pipe.asked()).method, 'session/set_config_option');
+  await setting;
+  pipe.end(125, FAILED);
+  const { frames } = await pipe.rest();
+  assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message, frame.error?.data]), [[3, FAILED, UNAVAILABLE]]);
+});
+
+test('an initialize agy has not answered is answered once as the entry ends, even with exit code 0', async t => {
+  const pipe = await piped(t);
+  const started = pipe.initialize();
+  await pipe.asked();
+  await started;
+  pipe.end(0, null);
+  const { frames } = await pipe.rest();
+  assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message, frame.error?.data]), [[1, '净室会话失败：退出码 0', UNAVAILABLE]]);
+});
+
 test('a failure (125) after agy answered an opening whose tools it has not listed ends the wait for them and answers with its reason', { timeout: 30000 }, async t => {
   const room = await cleanroom(t, 'fail-unlisted', { env: WAIT });
   const opened = await room.open();
@@ -364,6 +454,29 @@ test('the digest of agy is worked out again only when its size or mtime changed'
   // Another size.
   await writeFile(agy, 'three');
   assert.equal(await agyDigest(agy, cache), sha('three'));
+});
+
+test('the digest of agy is worked out again when its inode or ctime changed, its path, size and mtime as they were', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-same-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agy = join(root, 'agy'), cache = join(root, 'cache.json'), then = new Date('2026-01-01T00:00:00Z');
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  await writeFile(agy, 'one');
+  await utimes(agy, then, then);
+  assert.equal(await agyDigest(agy, cache), sha('one'));
+  // Written over in place, its mtime put back: the same inode, another ctime.
+  const { ino } = await stat(agy);
+  await writeFile(agy, 'two');
+  await utimes(agy, then, then);
+  assert.equal((await stat(agy)).ino, ino);
+  assert.equal(await agyDigest(agy, cache), sha('two'));
+  // Replaced by another file of the same size and mtime, renamed over it: another inode.
+  await writeFile(join(root, 'new'), 'six');
+  await utimes(join(root, 'new'), then, then);
+  await rename(join(root, 'new'), agy);
+  assert.notEqual((await stat(agy)).ino, ino);
+  assert.equal(await agyDigest(agy, cache), sha('six'));
 });
 
 test('the verified list is what the release gate wrote: an agy is verified by its whole-file SHA-256 alone', async () => {

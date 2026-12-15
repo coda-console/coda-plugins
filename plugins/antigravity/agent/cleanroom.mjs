@@ -40,20 +40,20 @@ export function cleanroomSettings(env, cache) {
   return { layer: settings['antigravity.cleanroomLayer'] || '', relay: settings['antigravity.cleanroomModelRelay'] || '', cache };
 }
 
-// agy's whole-file SHA-256, worked out again only when its size or mtime is not the one `cacheFile` was written for. A cache that
-// is not there or cannot be parsed is a miss. The plugin process (its readiness) and the entries (their launches) refresh it at
+// agy's whole-file SHA-256, worked out again only when its size, mtime, inode or ctime is not the one `cacheFile` was written for (a
+// file replaced, or written over in place, with its size and mtime kept). A cache that is not there or cannot be parsed is a miss. The plugin process (its readiness) and the entries (their launches) refresh it at
 // once: it is written whole, to a file of its own beside it renamed over it.
 export async function agyDigest(path, cacheFile) {
-  const { size, mtimeMs } = await stat(path);
+  const { size, mtimeMs, ino, ctimeMs } = await stat(path);
   const text = await readFile(cacheFile, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
   let cached;
   try { cached = text && JSON.parse(text); } catch {}
-  if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs) return cached.sha256;
+  if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino && cached.ctimeMs === ctimeMs) return cached.sha256;
   const hash = createHash('sha256');
   await pipeline(createReadStream(path), hash);
   const sha256 = hash.digest('hex');
   const staged = `${cacheFile}.${randomUUID()}`;
-  await writeFile(staged, JSON.stringify({ path, size, mtimeMs, sha256 }), { mode: 0o600 });
+  await writeFile(staged, JSON.stringify({ path, size, mtimeMs, ino, ctimeMs, sha256 }), { mode: 0o600 });
   await rename(staged, cacheFile);
   return sha256;
 }
@@ -131,7 +131,9 @@ export async function stopCleanroom(run) {
 }
 
 // The run's tools will not be listed to agy (a wait for them, as an opening's, fails at once); once they have been, nothing changes.
+// An opening that fails on it ends the Core entry once answered (`toolsFailed`, friend-runtime.mjs): it is started again.
 function failTools(run, reason) {
+  run.toolsFailed = true;
   run.toolListSent.promise.catch(() => {});
   run.toolListSent.reject(new Error(reason));
 }
