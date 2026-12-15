@@ -1,9 +1,9 @@
 // A lent agy session in agent-layer's HVF engine: `layer guest -hardware -live-stdio` runs the original `agy acp` with a policy
 // made per session from layer-policy.json. agy's HOME is the session's private host directory (guest.hostDir); its login
 // token is a virtual credential file, served on demand by credential-bridge.mjs and never written to disk. When the project
-// machine offers its files (`run.provider`), its checkout is the guest's workspace: a mount whose provider is files-provider.mjs;
-// nothing else of the project is in the guest. agy's working directory stays outside it for now: in the mount, agy's concurrent
-// look for its context files there at each turn holds more guest threads than the Layer lets live at once (16).
+// machine offers its files (`run.provider`), its checkout is the guest's workspace and agy's working directory: a mount whose
+// provider is files-provider.mjs, which also runs at the project machine the programs the policy's `exec` rules give it (agy's
+// commands); nothing else of the project is in the guest.
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
@@ -113,19 +113,23 @@ export function layerExit({ code, signal }) {
 }
 
 // The session's policy. `profile` adds to the template (tests run Gemini API key mode against a local fake upstream):
-// argv, env, settings, `tcp` (guest target → upstream; default every template host to itself), tlsRoots. `mount`: the workspace
-// is a provider mount.
+// argv, env, settings, `tcp` (guest target → upstream it is redirected to; any other goes direct), tlsRoots. `mount`: the
+// workspace is a provider mount, and the `exec` rules decide where a program agy starts runs (they and guest.refuseFork
+// exclude each other).
 export function layerPolicy({ agy, sha256, profile = {}, mount = false }) {
-  const tcp = profile.tcp ?? Object.fromEntries(template.tcp.map(target => [target, target]));
+  const tcp = profile.tcp ?? {};
+  const { refuseFork, ...rest } = template.guest;
+  const why = ({ why: _, ...rule }) => rule;
   const guest = {
-    ...template.guest,
+    ...rest,
     argv: [template.executable, ...template.argv, ...profile.argv ?? []],
     source: agy, executable: template.executable, sha256,
-    env: [...template.guest.env, ...profile.env ?? []],
-    tcp: Object.keys(tcp),
+    env: [...template.guest.env, ...mount ? [template.exec.path.env] : [], ...profile.env ?? []],
+    ...Object.keys(tcp).length ? { tcp: Object.keys(tcp) } : {},
     credentials: { [template.token]: TOKEN },
     ...profile.tlsRoots ? { tlsRoots: profile.tlsRoots } : {},
-    ...mount ? { mount: { path: template.workspace.path, provider: template.workspace.provider } } : {},
+    ...mount ? { mount: { path: template.workspace.path, provider: template.workspace.provider },
+      exec: { rules: template.exec.rules.map(why), default: why(template.exec.default), env: why(template.exec.env) } } : { refuseFork },
   };
   return { policy: { guest, files: {}, directories: [...template.directories, ...mount ? [template.workspace.directory] : []] }, tcp };
 }
@@ -200,7 +204,7 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
     await release();
     throw error;
   }
-  run.guestCwd = template.cwd;
+  run.guestCwd = provider ? template.workspace.path : template.cwd;
   run.state = join(session, 'state');
   // agy ends on EOF and the Layer settles the audit; SIGTERM only for one that does not end in time (Layer then exits 125).
   run.killSignal = 'SIGTERM';

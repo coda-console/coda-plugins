@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { filesProvider } from '../../../plugins/antigravity/agent/files-provider.mjs';
 import { openRun } from '../../../plugins/antigravity/friend-runtime.mjs';
-import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
+import { FILES_SERVER, fakeProject, forwardTo, refusal } from './fake-project-files.mjs';
 
 const MiB = 1024 * 1024;
 
@@ -162,18 +162,18 @@ test('a cancel reaches the project machine, a held call waits as long as it is h
   // The protocol lets a cancelled request be answered or not: it is, ECANCELED; the cancel itself is not.
   assert.deepEqual((await slow).header, { id: 10, generation: 1, error: 'ECANCELED' });
   assert.ok(!answered.includes(12));
-  // More than the runtime takes at once wait here for one to end.
+  // More than the file operations' share of the runtime's callbacks (4) wait here for one to end.
   const many = Array.from({ length: 10 }, (_, i) => ask({ id: 20 + i, op: 'stat', path: 'gone' }));
-  await until(() => project.calls.length === 10);
+  await until(() => project.calls.length === 6);
   await delay(100);
-  assert.equal(project.calls.length, 10);
+  assert.equal(project.calls.length, 6);
   socket.destroy();
-  await until(() => project.cancelled.length === 9);
-  assert.equal(project.calls.length, 10);
+  await until(() => project.cancelled.length === 5);
+  assert.equal(project.calls.length, 6);
   void many;
 });
 
-// A turn with writes in flight at the project machine (8, as many as are sent at once), two waiting here, and a commit whose
+// A turn with writes in flight at the project machine (4, as many file changes as are sent at once), six waiting here, and a commit whose
 // frames are still arriving.
 async function busyTurn(t, side, project) {
   const versions = {};
@@ -186,7 +186,7 @@ async function busyTurn(t, side, project) {
     side.ask({ op: 'commit', path: `f${i}`, base: versions[`f${i}`], size: 2, segments: [[0, 2]], length: 2 }, Buffer.from('hi')));
   const big = side.ask({ id: 99, op: 'commit', path: 'big.bin', base: versions['big.bin'], size: 2 * MiB, segments: [[0, 2 * MiB]], length: 2 * MiB },
     Buffer.alloc(MiB, 1));
-  await until(() => project.calls.length === asked + 8);
+  await until(() => project.calls.length === asked + 4);
   return { writes, big, approval, sent: project.calls.length };
 }
 
@@ -197,7 +197,7 @@ test('the turn\'s cancel ends its writes waiting, in flight and arriving: none r
   side.provider.cancel();
   for (const write of writes) assert.equal((await write).header.error, 'ECANCELED');
   // Those in flight are cancelled at the project machine.
-  await until(() => project.cancelled.length === 8);
+  await until(() => project.cancelled.length === 4);
   // The rest of the commit still comes, and is let go.
   side.send({ id: 99, op: 'data' }, Buffer.alloc(MiB, 2));
   assert.equal((await big).header.error, 'ECANCELED');
@@ -251,9 +251,204 @@ test('a session/cancel ends the turn\'s file operations before it is passed to a
   await native.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
   assert.deepEqual(told, ['initialize', 'session/new', 'session/prompt', 'session/cancel']);
   // The approvals end only once those in flight are cancelled (or in a second): then nothing more may be sent.
-  await until(() => project.cancelled.length === 8, 1000);
+  await until(() => project.cancelled.length === 4, 1000);
   approval.resolve();
   for (const write of writes) assert.equal((await write).header.error, 'ECANCELED');
   await delay(200);
   assert.equal(project.calls.length, sent);
+});
+
+// All of a process's output stream, as the Layer reads it: answers of at most `length` bytes until its end.
+async function drain(ask, process, length = MiB) {
+  const parts = [];
+  for (;;) {
+    const { header, data } = await ask({ op: 'output', process, stream: 'stdout', length });
+    assert.equal(header.error, undefined, JSON.stringify(header));
+    if (header.eof) return Buffer.concat(parts);
+    assert.ok(data.length > 0 && data.length <= length);
+    parts.push(data);
+  }
+}
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('a process: its start (a terminal asked for runs on pipes), input, output and end are one call each, its exit status as given', async t => {
+  const project = await fakeProject(t, { 'notes.txt': 'hello' });
+  const { ask } = await layerSide(t, project);
+  const spawned = await ask({ op: 'spawn', path: '/bin/zsh', argv: ['zsh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '', env: { TERM: 'dumb' },
+    group: true, pty: { rows: 24, cols: 80 } });
+  assert.deepEqual(spawned.header, { id: 1, process: 'cmd_1', generation: 1 });
+  assert.deepEqual(project.spawned.map(({ id, pid, ...rest }) => rest), [{ path: '/bin/zsh', argv: ['zsh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '',
+    env: { TERM: 'dumb' }, group: true, stdin: 'pipe', stdout: 'pipe', stderr: 'stdout' }]);
+  assert.deepEqual((await ask({ op: 'write', process: 'cmd_1' }, Buffer.from('typed\n'))).header, { id: 2, generation: 1 });
+  assert.deepEqual((await ask({ op: 'write', process: 'cmd_1', eof: true })).header, { id: 3, generation: 1 });
+  assert.equal((await drain(ask, 'cmd_1')).toString(), 'typed\nnotes.txt\noops\n');
+  assert.deepEqual((({ id, ...rest }) => rest)((await ask({ op: 'wait', process: 'cmd_1' })).header), { exit: 3, generation: 1 });
+  // Pipes asked for are pipes; an error of the project machine comes back as it is.
+  const piped = await ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', 'kill -TERM $$'], cwd: '', env: {}, stdin: 'null', stdout: 'pipe', stderr: 'pipe' });
+  assert.deepEqual(project.spawned[1].stderr, 'pipe');
+  // The Layer reads no more of them (the guest closed its ends): its end is asked for then.
+  for (const stream of ['stdout', 'stderr']) await ask({ op: 'close', process: piped.header.process, stream });
+  assert.deepEqual((({ id, ...rest }) => rest)((await ask({ op: 'wait', process: piped.header.process })).header), { signal: 'SIGTERM', generation: 1 });
+  assert.deepEqual((({ id, ...rest }) => rest)((await ask({ op: 'signal', process: 'cmd_9', signal: 'SIGTERM' })).header), { error: 'ESRCH', generation: 1 });
+  assert.equal((await ask({ op: 'spawn', path: '/no/such', argv: ['x'], cwd: '', env: {} })).header.error, 'ENOENT');
+  assert.deepEqual(project.calls.map(call => call.op).filter(op => op !== 'output'), ['spawn', 'write', 'write', 'wait', 'spawn', 'close', 'close', 'wait', 'signal', 'spawn']);
+});
+
+test('input over 512 KiB goes in writes of that in order, answered once all are taken; output comes in reads of what is asked', async t => {
+  const big = Buffer.alloc(MiB + 3);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 7) % 251;
+  const project = await fakeProject(t);
+  const { ask } = await layerSide(t, project);
+  const { process } = (await ask({ op: 'spawn', path: '/bin/cat', argv: ['cat'], cwd: '', env: {}, stdin: 'pipe', stdout: 'pipe', stderr: 'null' })).header;
+  const output = drain(ask, process, 300 * 1024);
+  // As the Layer sends it: at most 1 MiB a write.
+  assert.equal((await ask({ op: 'write', process }, big.subarray(0, MiB))).header.error, undefined);
+  assert.equal((await ask({ op: 'write', process }, big.subarray(MiB))).header.error, undefined);
+  await ask({ op: 'write', process, eof: true });
+  assert.deepEqual(await output, big);
+  assert.deepEqual(project.writes, [512 * 1024, 512 * 1024, 3]);
+  assert.ok(project.largest <= MiB, String(project.largest));
+  assert.equal((await ask({ op: 'wait', process })).header.exit, 0);
+});
+
+test('a call refused for want of room (EAGAIN, the entrance\'s 503) is asked again until it runs: nothing lost, nothing twice', async t => {
+  const project = await fakeProject(t);
+  const refused = new Set();
+  // Each operation's first call is refused (a start only by the entrance: see below), its second turned away at the entrance, then
+  // it runs.
+  project.busy = op => op !== 'spawn' && !refused.has(op) && refused.add(op);
+  project.full = op => !refused.has(op + '503') && refused.add(op + '503');
+  const { ask } = await layerSide(t, project);
+  const { header } = await ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', 'read line; echo "got $line"; exit 4'], cwd: '', env: {}, pty: { rows: 1, cols: 1 } });
+  assert.equal(header.process, 'cmd_1');
+  assert.equal((await ask({ op: 'write', process: 'cmd_1' }, Buffer.from('once\n'))).header.error, undefined);
+  assert.equal((await drain(ask, 'cmd_1')).toString(), 'got once\n');
+  assert.deepEqual((await ask({ op: 'wait', process: 'cmd_1' })).header, { id: 5, exit: 4, generation: 1 });
+  assert.equal(project.spawned.length, 1);
+  assert.deepEqual(project.writes, [5]);
+  const asked = op => project.calls.filter(call => call.op === op).length;
+  assert.deepEqual([asked('spawn'), asked('write'), asked('wait')], [2, 3, 3]);
+});
+
+test('a start the project machine refuses EAGAIN after its approval goes to the Layer as it is: approved once, not asked again', async t => {
+  const project = await fakeProject(t);
+  const side = await layerSide(t, project);
+  // As many processes as the project machine runs at once.
+  for (let i = 0; i < 16; i++) await side.ask({ op: 'spawn', path: '/bin/sleep', argv: ['sleep', '30'], cwd: '', env: {}, group: true });
+  let approvals = 0;
+  project.hold = op => { if (op === 'spawn') approvals++; };
+  const { header } = await side.ask({ op: 'spawn', path: '/bin/echo', argv: ['echo', 'one more'], cwd: '', env: {} });
+  assert.deepEqual((({ id, ...rest }) => rest)(header), { error: 'EAGAIN', generation: 1 });
+  await delay(300);
+  assert.equal(approvals, 1);
+  assert.equal(project.calls.filter(call => call.op === 'spawn').length, 17);
+});
+
+// What the Layer does with each process it starts: its end asked for at once, its output read as it comes, its input written.
+test('no wait for an end and no start held for approval keeps any process from its output or input: many under backpressure all finish', async t => {
+  const project = await fakeProject(t);
+  const approval = Promise.withResolvers();
+  project.hold = (op, { argv }) => op === 'spawn' && argv[1] === 'held' ? approval.promise : undefined;
+  const side = await layerSide(t, project);
+  // Ten processes each writing 3 MB (three times what the project machine holds of a stream), their ends asked for before their
+  // output is read; one more that reads 2 MiB of input before it writes them back.
+  const size = 3_000_000, input = Buffer.alloc(2 * MiB, 7);
+  const start = async (argv, streams) => {
+    const { process } = (await side.ask({ op: 'spawn', path: argv[0], argv, cwd: '', env: {}, ...streams })).header;
+    return { process, end: side.ask({ op: 'wait', process }) };
+  };
+  const writers = [];
+  for (let i = 0; i < 10; i++) writers.push(await start(['/bin/sh', '-c', `head -c ${size} /dev/zero`], { pty: { rows: 24, cols: 80 } }));
+  const cat = await start(['/bin/cat'], { stdin: 'pipe', stdout: 'pipe', stderr: 'null' });
+  // Starts held for an approval, more than the share of starts and file changes.
+  const held = Array.from({ length: 6 }, () => side.ask({ op: 'spawn', path: '/bin/echo', argv: ['echo', 'held'], cwd: '', env: {} }));
+  await until(() => project.calls.filter(call => call.op === 'spawn').length === 11 + 4);
+  const runs = writers.map(async ({ process, end }) => [(await drain(side.ask, process)).length, (await end).header.exit]);
+  const echo = (async () => {
+    const output = drain(side.ask, cat.process);
+    for (let at = 0; at < input.length; at += MiB)
+      assert.equal((await side.ask({ op: 'write', process: cat.process }, input.subarray(at, at + MiB))).header.error, undefined);
+    await side.ask({ op: 'write', process: cat.process, eof: true });
+    return [(await output).equals(input), (await cat.end).header.exit];
+  })();
+  assert.deepEqual(await Promise.all(runs), Array.from({ length: 10 }, () => [size, 0]));
+  assert.deepEqual(await echo, [true, 0]);
+  approval.resolve();
+  for (const each of held) assert.equal((await each).header.error, undefined);
+});
+
+// Processes that run on, their ends asked for, as many as the ends' share: one that ended among them is told at once.
+test('an end is told as it comes, whatever else runs on: two that run on do not hold back the end of a third', async t => {
+  const project = await fakeProject(t);
+  const side = await layerSide(t, project);
+  const start = async command => (await side.ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', command], cwd: '', env: {}, group: true })).header.process;
+  const servers = [await start('sleep 30'), await start('sleep 30')];
+  const ends = servers.map(process => side.ask({ op: 'wait', process }));
+  await until(() => project.calls.filter(call => call.op === 'wait').length === 2);
+  const third = await start('exit 5');
+  const at = Date.now();
+  assert.deepEqual((({ id, ...rest }) => rest)((await side.ask({ op: 'wait', process: third })).header), { exit: 5, generation: 1 });
+  assert.ok(Date.now() - at < 3000, `${Date.now() - at} ms`);
+  // The others are still asked for, each a second at a time, and told once they end.
+  assert.ok(project.calls.filter(call => call.op === 'wait' && call.process === servers[0]).every(call => call.timeout === 1000));
+  for (const process of servers) await side.ask({ op: 'signal', process, signal: 'SIGTERM', group: true });
+  for (const end of ends) assert.equal((await end).header.signal, 'SIGTERM');
+});
+
+test('a program of the mount is started by its path from the checkout\'s root, wherever the checkout is; one elsewhere as it is', async t => {
+  const project = await fakeProject(t, { 'bin/tool': '#!/bin/sh\necho "tool in $(pwd -P | sed s,.*/,,) with $1"\n' });
+  await chmod(join(project.dir, 'bin/tool'), 0o755);
+  const side = await layerSide(t, project);
+  await side.ask({ op: 'hello', protocol: 1, root: '/workspace/view/ws' });
+  const run = async (path, cwd) => {
+    const { process } = (await side.ask({ op: 'spawn', path, argv: ['tool', 'arg'], cwd, env: {}, stdout: 'pipe' })).header;
+    return (await drain(side.ask, process)).toString();
+  };
+  assert.equal(await run('/workspace/view/ws/bin/tool', 'bin'), 'tool in bin with arg\n');
+  assert.equal(await run('/bin/echo', ''), 'arg\n');
+  assert.deepEqual(project.spawned.map(spawned => spawned.path), ['bin/tool', '/bin/echo']);
+});
+
+test('the turn\'s cancel ends a start held for approval, not a process going: its end is told as the project machine ends it', async t => {
+  const project = await fakeProject(t);
+  const approval = Promise.withResolvers();
+  project.hold = op => op === 'spawn' ? approval.promise : undefined;
+  const side = await layerSide(t, project);
+  const held = side.ask({ op: 'spawn', path: '/bin/echo', argv: ['echo', 'never'], cwd: '', env: {} });
+  await until(() => project.calls.length === 1);
+  side.provider.cancel();
+  assert.deepEqual((await held).header, { id: 1, generation: 1, error: 'ECANCELED' });
+  await until(() => project.cancelled.length === 1);
+  approval.resolve();
+  await delay(100);
+  assert.deepEqual(project.spawned, []);
+
+  project.hold = async () => {};
+  const { process } = (await side.ask({ op: 'spawn', path: '/bin/sleep', argv: ['sleep', '30'], cwd: '', env: {}, group: true, stdout: 'pipe' })).header;
+  const end = side.ask({ op: 'wait', process });
+  const output = side.ask({ op: 'output', process, stream: 'stdout', length: 10 });
+  await until(() => project.calls.filter(call => call.op === 'wait').length === 1);
+  side.provider.cancel();
+  await delay(200);
+  assert.deepEqual(side.answered, [1, 2]);
+  // The project machine ends the turn's processes as it is cancelled.
+  project.endTurn();
+  assert.deepEqual((await end).header, { id: 3, signal: 'SIGKILL', generation: 1 });
+  assert.equal((await output).header.eof, true);
+});
+
+test('the Layer gone, what it started and did not wait for is killed with its group at the project machine', async t => {
+  const project = await fakeProject(t);
+  const side = await layerSide(t, project);
+  const started = [];
+  for (const command of ['sleep 30', 'exit 0']) {
+    const { process } = (await side.ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', command], cwd: '', env: {}, group: true })).header;
+    started.push(process);
+  }
+  assert.equal((await side.ask({ op: 'wait', process: started[1] })).header.exit, 0);
+  side.socket.destroy();
+  await until(() => project.killed.length === 1, 2000);
+  assert.deepEqual(project.killed, [{ id: started[0], signal: 'SIGKILL', group: true }]);
+  await until(() => project.running().length === 0, 2000);
+  assert.deepEqual(project.running(), []);
 });

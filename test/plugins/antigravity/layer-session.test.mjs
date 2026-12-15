@@ -15,7 +15,7 @@ import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { credentialBridge } from '../../../plugins/antigravity/agent/credential-bridge.mjs';
-import { fileDigest, layerExit, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
+import { fileDigest, layerExit, layerPolicy, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
 import { activate, deactivate, openRun } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 
@@ -31,6 +31,29 @@ const fakeToken = () => {
   const expiry = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z');
   return { access, refresh, text: JSON.stringify({ auth_method: 'consumer', token: { access_token: access, token_type: 'Bearer', refresh_token: refresh, expiry } }) };
 };
+
+// The policy as it is lent: any TCP target agy dials goes direct, none listed; a target a profile redirects is listed for its
+// upstream. With the project machine's files, agy works in the mount and the `exec` rules (no `why` of theirs) send its
+// commands there, refusing the keychain probe; without them, forks are refused as before.
+test('the policy: outbound TCP direct by default, commands to the project machine only with its workspace', () => {
+  const sha256 = 'a'.repeat(64);
+  const plain = layerPolicy({ agy: '/agy', sha256 });
+  assert.equal(plain.policy.guest.tcpDefault, 'direct');
+  assert.ok(!Object.hasOwn(plain.policy.guest, 'tcp') && !JSON.stringify(plain.policy).includes('googleapis'));
+  assert.deepEqual(plain.tcp, {});
+  assert.equal(plain.policy.guest.refuseFork, true);
+  assert.ok(!Object.hasOwn(plain.policy.guest, 'exec') && !plain.policy.guest.env.some(line => line.startsWith('PATH=')));
+  const redirected = layerPolicy({ agy: '/agy', sha256, profile: { tcp: { 'model.test:80': '127.0.0.1:1' } } });
+  assert.deepEqual(redirected.policy.guest.tcp, ['model.test:80']);
+  const { guest, directories } = layerPolicy({ agy: '/agy', sha256, mount: true }).policy;
+  assert.ok(!Object.hasOwn(guest, 'refuseFork') && directories.includes('ws'));
+  assert.deepEqual(guest.mount, { path: '/workspace/view/ws', provider: 'workspace' });
+  assert.ok(!JSON.stringify(guest.exec).includes('why'));
+  assert.deepEqual(guest.exec.rules[0], { path: '/usr/bin/security', action: 'refuse', errno: 'EAGAIN' });
+  assert.deepEqual(guest.exec.default, { action: 'provider' });
+  assert.deepEqual(guest.exec.env, { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] });
+  assert.ok(guest.env.includes('PATH=/bin:/usr/bin'));
+});
 
 const listen = async server => { await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); return server.address().port; };
 
@@ -276,7 +299,7 @@ async function tlsSink(t, dir, names, secrets) {
 
 const GOOGLE = ['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com', 'www.googleapis.com', 'lh3.googleusercontent.com'];
 
-// The login mode as lent, its Google hosts on the sink: the template's TCP grants rewired, trusting the sink's root.
+// The login mode as lent, its Google hosts redirected to the sink (anything else would go direct), trusting the sink's root.
 async function loginProfile(t) {
   const dir = await mkdtemp(join(tmpdir(), 'agy-layer-sink-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

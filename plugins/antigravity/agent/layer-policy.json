@@ -1,5 +1,5 @@
 {
-  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest, credential and TCP grants, and mounts `workspace` when the project machine offers its files). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
+  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest and credential grant; when the project machine offers its files it mounts `workspace` as agy's working directory and puts `exec` in place of guest.refuseFork, each rule's `why` left here). Outbound TCP not redirected goes direct (guest.tcpDefault). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
   "timeout": "24h",
   "executable": "/workspace/view/bin/agy",
   "argv": ["acp", "--disable-telemetry", "--dangerously-skip-permissions"],
@@ -7,7 +7,6 @@
   "workspace": { "path": "/workspace/view/ws", "directory": "ws", "provider": "workspace" },
   "token": "home/.gemini/antigravity-cli/antigravity-oauth-token",
   "settings": { "disableTelemetry": true },
-  "tcp": ["daily-cloudcode-pa.googleapis.com:443", "aicode.googleapis.com:443", "oauth2.googleapis.com:443", "www.googleapis.com:443"],
   "guest": {
     "anonMiB": 256,
     "random": true,
@@ -38,6 +37,7 @@
       "/workspace/view/.citc/workspace_id", "/workspace/view/.gemini/config.json"
     ],
     "loopback": true,
+    "tcpDefault": "direct",
     "eventFDs": 48,
     "eventWork": 1048576,
     "stdioMiB": 1024,
@@ -45,6 +45,19 @@
     "refuseFork": true,
     "hostDir": { "path": "/workspace/view/home", "bytes": 1073741824, "files": 65536, "keep": true },
     "hardware": { "calls": 5000000, "exits": 10000000 }
+  },
+  "exec": {
+    "rules": [
+      { "path": "/usr/bin/security", "action": "refuse", "errno": "EAGAIN", "why": "agy 的钥匙串探测（security find-generic-password）：出借机的钥匙串不给客体，也不交给项目机。EAGAIN 让 agy 改用文件令牌（即虚拟凭据），与原 guest.refuseFork 结果相同" },
+      { "prefix": "/workspace/view/ws/", "action": "provider", "why": "工作区里的程序属于项目，交给项目机" },
+      { "prefix": "/workspace/view/", "action": "image", "why": "agy 本体、私有 HOME、临时区里的程序只在客体里作为映像运行，不交给项目机。只有 guest.programs 声明过的才能运行；agy 1.5.20 用不到，所以一个也没声明" },
+      { "path": "/bin/zsh", "action": "provider", "why": "agy 的命令工具用 zsh 跑命令。写成精确规则，客体按 PATH 查找时能找到它" },
+      { "path": "/bin/bash", "action": "provider", "why": "同上，项目命令常用的 shell" },
+      { "path": "/bin/sh", "action": "provider", "why": "同上" }
+    ],
+    "default": { "action": "provider", "why": "其余程序（git、构建工具等）都是项目命令，交给项目机，按它的 PATH、审批和档位执行" },
+    "env": { "inherit": ["TERM", "LANG", "PAGER", "GIT_PAGER"], "why": "agy 给命令设的这几项照传；HOME、TMPDIR 等指向客体私有目录的不传，命令用项目机自己的环境" },
+    "path": { "env": "PATH=/bin:/usr/bin", "why": "只在客体里用：agy 按 PATH 找 zsh，精确规则让它在 /bin 下可见。不在 env.inherit 里，命令照用项目机的 PATH" }
   },
   "directories": ["home", "home/go", "tmp", "bin", "third_party", "third_party/go", "third_party/go/gc"]
 }
