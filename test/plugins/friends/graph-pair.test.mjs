@@ -53,6 +53,7 @@ async function setup(t, seed = [init], onCommit) {
   const bind = root => sync.onAccord({ entry: { spec: { author: root }, status: { certificate: { root } } } });
   bind(A);
   await sync.start();
+  await sync.settled();
   async function call(op, fields, caller = hosted(), path = '/pair') {
     const input = { expectedRoot: A, peer: B, ...fields };
     const response = await service(new Request('http://local' + path, { method: 'POST', body: JSON.stringify({ v: 1, id: 'req', op, input }) }), { caller });
