@@ -120,19 +120,27 @@ test('observe reports paused while the engine is ready but the budget is over', 
   writeFileSync(bin, '');
   chmodSync(bin, 0o755);
   let listener;
+  const handlers = [], records = [];
   const coda = {
     plugin: { state: dir }, spawn: fake.spawn,
     settings: { get: async () => ({ 'observe.storageBudgetMB': 1 }), onChange: fn => { listener = fn; return { dispose() {} }; } },
+    handle: (kind, operation) => { handlers.push([kind, operation]); return { dispose() {} }; },
+    put: async (ref, body) => { records.push([ref, body]); return { owner: 'machine-a', id: 'r1' }; },
   };
   const observe = new Observe(coda, { binary: bin });
   t.after(() => observe.stop());
   writeFileSync(join(dir, 'big'), Buffer.alloc(MiB));
   await observe.start();
+  // 上报入口：登记 report、发布本机收件记录，按记录的持有方认本机并分配节点短 ID。
+  assert.deepEqual(handlers, [['observe/inbox@1', 'report']]);
+  assert.deepEqual(records, [[{ kind: 'observe/inbox@1', key: 'local' }, { spec: {} }]]);
+  assert.deepEqual(observe.inbox.local, { machine: 'machine-a', node: 'n1' });
   await until(() => observe.engine.status().state === 'ready');
   assert.equal(fake.children[0].program, bin);
   assert.equal(observe.status().state, 'paused');
   assert.match(observe.status().reason, /高水位/);
   assert.equal(observe.canIngest(), false);
+  assert.match(observe.gate().reason, /暂停入库/);
   assert.ok(observe.engineAccess());
   listener({ 'observe.storageBudgetMB': 2048 });
   await until(() => observe.canIngest());
