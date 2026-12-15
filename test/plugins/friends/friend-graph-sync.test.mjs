@@ -69,7 +69,8 @@ function world(t) {
     from.remotes.push({ op, target: target.id, input: structuredClone(input), options });
     await remoteGate?.(from, op);
     const record = records.get(target.id), holder = nodes.get(record?.owner);
-    if (!record || record.space !== from.space || !from.online || !holder.online) throw error('service_unavailable', '连不上', { effects: 'none' });
+    if (!record) throw error('not_found', '没有这条记录');
+    if (record.space !== from.space || !from.online || !holder.online) throw error('service_unavailable', '连不上', { effects: 'none' });
     const result = structuredClone(await holder.handlers.get(op)(structuredClone(input), { caller: { plugin: 'friends', machine: from.machine } }));
     await replyGate?.(from, op);
     return result;
@@ -136,6 +137,7 @@ function world(t) {
         notify(record, type);
         return record;
       },
+      async delete() { records.delete(`gs-${machine}`); },
       async watch(kind, cb) {
         assert.equal(kind, GRAPH_SYNC);
         const w = { node: self, cb };
@@ -534,6 +536,7 @@ test('a start that fails part way closes what it opened and never publishes, eve
     openTunnel: async () => assert.fail('没启动成功不该拨号'),
   };
   const sync = createGraphSync(coda, { dir, debounceMs: 5 });
+  t.after(() => sync.stop());
   await assert.rejects(sync.start(), { code: 'forbidden' });
   sync.onAccord({ type: 'MODIFIED', entry: { spec: { author: A }, status: { certificate: { root: A, active: true }, friends: [link(B, machineKey('b1'))] } } });
   await sync.sync();
@@ -693,7 +696,7 @@ async function replicaOnly(t, query, local = []) {
     put: async () => ({}),
     watch: async (kind, cb) => { watcher = cb; return { dispose() {} }; },
     query,
-    call: async (...args) => { pushes.push(args); return { results: [] }; },
+    call: async (...args) => { pushes.push(args); return { results: args[2].items.map(() => 'stored') }; },
     openTunnel: async () => assert.fail('不该拨号'),
   };
   const sync = createGraphSync(coda, { dir, debounceMs: 3_600_000, intervalMs: 3_600_000 });
@@ -706,16 +709,19 @@ async function replicaOnly(t, query, local = []) {
 }
 
 test('a replica answering scan with a repeated cursor, a stalled or empty page or a malformed page or fetch ends the round at once instead of looping', async t => {
-  // 默认是 C 的墓碑：不在本机服务范围里（入库时 out_of_scope，不是非法记录）；作者给 A 的入库时 bad_signature。
-  const epoch = 'e'.repeat(32), head = (n, author = C) => ({ lane: 'close', author, id: `${B}/${n.toString(16).padStart(32, '0')}`, version: 1, sig: '0'.repeat(128) });
+  // 分页用本机范围内的合法墓碑，以便走到下一页。
+  const epoch = 'e'.repeat(32), head = (n, author = A) => {
+    const { id, version, sig } = closeOf(author, B, roundOf(n));
+    return { lane: 'close', author, id, version, sig };
+  };
   const reserve = { lane: 'reserve', author: A, id: `${B}/${X}`, version: 1, sig: '0'.repeat(128) };
-  // 原样给回所要的 Head（签名是假的）。
+  // 原样给回所要的 Head。
   const record = h => ({ author: h.author, kind: 'coda/friend-close', id: h.id, version: h.version, body: { roundId: h.id.split('/')[1] }, sig: h.sig });
   const echo = input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record(h) })) });
   const one = { scan: () => ({ reset: false, epoch, heads: [head(0)], nextCursor: null }), pages: 1, fetches: 1 };
   const cases = {
     'repeated nextCursor': { scan: (_, n) => ({ reset: false, epoch, heads: [head(n)], nextCursor: 'same' }), pages: 2, fetch: echo, fetches: 1 },
-    'cursor moves but the heads do not': { scan: (_, n) => ({ reset: false, epoch, heads: [head(0)], nextCursor: `c${n}` }), pages: 2, fetch: echo, fetches: 1 },
+    'cursor moves but the heads do not': { scan: (_, n) => ({ reset: false, epoch, heads: [head(Math.floor(n / 2))], nextCursor: `c${n}` }), pages: 2, fetch: echo, fetches: 1 },
     'empty page with a cursor': { scan: (_, n) => ({ reset: false, epoch, heads: [], nextCursor: `c${n}` }), pages: 1 },
     'heads not an array': { scan: () => ({ reset: false, epoch, heads: 'x', nextCursor: null }), pages: 1 },
     'empty nextCursor': { scan: () => ({ reset: false, epoch, heads: [], nextCursor: '' }), pages: 1 },
@@ -728,8 +734,9 @@ test('a replica answering scan with a repeated cursor, a stalled or empty page o
     'fetch answers another signature': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, sig: '1'.repeat(128) }) })) }) },
     'fetch answers another lane': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: 'reserve', record: record(h) })) }) },
     'fetch answers another key': { ...one, fetch: input => ({ reset: false, items: input.heads.map(h => ({ lane: h.lane, record: record({ ...h, id: `${B}/${'f'.repeat(32)}` }) })) }) },
-    // 应答项与 Head 一致，但入库时是非法记录（签名不对）：不再外推给这个对方。
-    'fetch answers a record whose signature fails': { ...one, scan: () => ({ reset: false, epoch, heads: [head(0, A)], nextCursor: null }), fetch: echo },
+    // 应答项与 Head 一致，但入库时被拒收：不再外推给这个对方。
+    'fetch answers an out-of-scope record': { ...one, scan: () => ({ reset: false, epoch, heads: [head(0, C)], nextCursor: null }), fetch: echo },
+    'fetch answers a record whose signature fails': { ...one, scan: () => ({ reset: false, epoch, heads: [{ ...head(0), sig: '0'.repeat(128) }], nextCursor: null }), fetch: echo },
     // reserve 的 roundId 是数组：模板字符串会把 [X] 拼成同一个键，须先要求是字符串。
     'fetch answers a reserve whose roundId is an array': { ...one, scan: () => ({ reset: false, epoch, heads: [reserve], nextCursor: null }),
       fetch: () => ({ reset: false, items: [{ lane: 'reserve', record: { author: A, kind: 'coda/friend-claim', id: B, version: 1, body: { roundId: [X], role: 'init' }, sig: reserve.sig } }] }) },
@@ -1106,5 +1113,159 @@ test('a restart without a state directory, with a database that will not open or
     sync.onAccord(accord);
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(kept.has(`${GRAPH_SYNC}/local`), false, name);
+  }
+});
+
+test('same-space dispatch finds an unbound holder but not a holder without a state directory', async t => {
+  const w = world(t);
+  const client = await w.node({ space: 'S', machine: machineKey('a1'), root: A });
+  const query = node => client.coda.query({ kind: GRAPH_SYNC, id: `gs-${node.machine}` }, 'scan', { peer: null, cursor: null, limit: 1 });
+  await assert.rejects(query(await w.node({ space: 'S', machine: machineKey('a2') })), { code: 'unavailable' });
+  await assert.rejects(query(await w.node({ space: 'S', machine: machineKey('a3'), dir: false, root: A })), { code: 'not_found' });
+  const readme = readFileSync(new URL('../../../plugins/friends/README.md', import.meta.url), 'utf8');
+  assert.match(readme.split('## 好友事实同步')[1].split('## 已下线')[0], /没有状态目录.*撤回.*not_found/);
+});
+
+for (const dir of [false, true]) {
+  test(`retraction retries after host recovery (${dir ? 'failed registration' : 'no state directory'})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    const path = mkdtempSync(join(tmpdir(), 'graph-sync-'));
+    t.after(() => rmSync(path, { recursive: true, force: true }));
+    let attempts = 0, kept = true;
+    const sync = createGraphSync({
+      handle: () => ({ dispose() {} }), serve: async () => ({}), watch: async () => ({}),
+      serveTunnel: async () => { if (dir) throw error('forbidden'); return {}; },
+      async delete() {
+        if (++attempts === 1) throw error('service_unavailable');
+        kept = false;
+      },
+    }, { dir: dir ? path : undefined, intervalMs: 10 });
+    t.after(() => sync.stop());
+    if (dir) await assert.rejects(sync.start(), { code: 'forbidden' }); else await sync.start();
+    assert.equal(kept, true);
+    t.mock.timers.tick(10);
+    await Promise.resolve();
+    assert.equal(kept, false);
+    t.mock.timers.tick(20);
+    assert.equal(attempts, 2);
+  });
+}
+
+test('a stale directory cannot sync with a holder that changed its root', async t => {
+  const w = world(t);
+  const a = await w.node({ space: 'S', machine: machineKey('a1'), root: A, debounceMs: 3_600_000 });
+  const holder = await w.node({ space: 'S', machine: machineKey('a2'), root: A, debounceMs: 3_600_000 });
+  await Promise.all([a.sync.sync(), holder.sync.sync()]);
+  holder.coda.put = async () => { throw error('service_unavailable'); };
+  await a.push([claim(A, B, 1), claim(A, C, 1)]);
+  a.remotes.length = 0;
+  w.setRemoteGate((from, op) => { if (from === a && op === 'push') holder.setAccord({ root: B }); });
+  await a.sync.sync();
+  assert.deepEqual(await holder.heads(), []);
+  await a.sync.sync();
+  assert.deepEqual(a.remotes.map(one => one.op), ['scan', 'push', 'scan']);
+  assert.ok(a.remotes.every(one => one.input.expectedRoot === A));
+  const operations = manifest.contributes.protocols.find(one => one.name === GRAPH_SYNC).operations;
+  const inputs = { scan: { cursor: null, limit: 1 }, fetch: { epoch: 'e'.repeat(32), heads: await a.heads() },
+    push: { items: [item(claim(A, B, 2))] }, 'legacy-candidates': { after: null, limit: 1 } };
+  for (const [op, fields] of Object.entries(inputs)) {
+    const input = { ...fields, expectedRoot: A, peer: null };
+    assert.equal(pointProblem(operations[op].input, input, 'input'), null);
+    assert.throws(() => holder.handlers.get(op)(input, { caller: { plugin: 'friends' } }), { code: 'forbidden' });
+  }
+});
+
+test('interrupted resume retries page three without duplicating the interleaved tombstone', async t => {
+  const w = world(t);
+  const remote = await w.node({ space: 'S', machine: machineKey('a2'), root: A, debounceMs: 3_600_000 });
+  const local = await w.node({ space: 'S', machine: machineKey('a1'), root: A, debounceMs: 3_600_000, maxPositionPages: 2 });
+  await Promise.all([remote.sync.sync(), local.sync.sync()]);
+  await remote.push(Array.from({ length: 128 }, (_, i) => closeOf(A, B, roundOf(2 * i))));
+  const extra = closeOf(A, B, roundOf(133));
+  await local.push([extra]);
+  let page = 0;
+  w.setRemoteGate((from, op) => { if (op === 'scan' && ++page === 4) throw error('service_unavailable'); });
+  for (let i = 0; i < 3; i++) await local.sync.sync();
+  assert.deepEqual(local.remotes.filter(one => one.op === 'push').flatMap(one => one.input.items), [item(extra)]);
+});
+
+test('an oversized tunnel response closes the stream before writing any bytes', async t => {
+  const machine = machineKey('b1');
+  const a = await world(t).node({ space: 'SA', machine: machineKey('a1'), root: A, friends: [link(B, machine)], active: false });
+  await a.push([claim(A, B, 1, X)]);
+  const request = id => JSON.stringify(unsignedEnvelope('scan', { peer: null, cursor: null, limit: 32 }, id)) + '\n';
+  const line = request('长'.repeat(Math.floor((MAX_FRAME - Buffer.byteLength(request(''))) / 3)));
+  const send = async text => {
+    let bytes = 0;
+    const stream = new Duplex({ read() {}, write(chunk, encoding, done) { bytes += chunk.length; done(); } });
+    stream.push(text);
+    stream.push(null);
+    await a.endpoint.handle({ author: B, machine, context: TUNNEL_CONTEXT }, stream, { signal: new AbortController().signal });
+    return { bytes, stream };
+  };
+  const overhead = (await send(request('a'))).bytes - 1;
+  assert.equal((await send(request('a'.repeat(MAX_FRAME - overhead)))).bytes, MAX_FRAME);
+  const { bytes, stream } = await send(line);
+  assert.equal(bytes, 0);
+  assert.equal(stream.destroyed, true);
+});
+
+test('malformed tunnel replies stop the round before fetch or push', async t => {
+  const w = world(t);
+  const a = await w.node({ space: 'SA', machine: machineKey('a1'), root: A, debounceMs: 3_600_000 });
+  await a.push([claim(A, B, 1)]);
+  const [head] = await a.heads();
+  const epoch = 'e'.repeat(32), page = { reset: false, epoch, heads: [], nextCursor: null };
+  const peerClaim = claim(B, A, 1);
+  const peerHead = { ...head, author: B, id: A, sig: peerClaim.sig };
+  const ops = [];
+  let respond;
+  a.coda.openTunnel = async () => new Duplex({ read() {}, write(chunk, encoding, done) {
+    const { id, op } = JSON.parse(chunk);
+    ops.push(op);
+    const answer = respond(op);
+    this.push(JSON.stringify({ v: 1, id, ok: true, ...answer }) + '\n');
+    done();
+  } });
+  respond = op => ({ result: op === 'scan' ? page : { results: ['known'] } });
+  a.setAccord({ friends: [link(B, machineKey('b1'))] });
+  await a.sync.sync();
+  assert.ok(ops.includes('push'));
+  for (const answer of [
+    { result: { epoch, heads: [], nextCursor: null } }, { result: { ...page, epoch: 'not-an-epoch' } },
+    { result: { ...page, heads: [{ ...head, sig: 'x' }] } }, { result: { ...page, heads: [head], nextCursor: '?' } },
+    { result: { ...page, heads: Array.from({ length: 33 }, (_, i) => ({ ...head, id: key(i) })) } },
+    { result: { reset: true, heads: [] } }, { result: page, error: {} },
+  ]) {
+    ops.length = 0;
+    respond = () => answer;
+    await a.sync.sync();
+    assert.deepEqual(ops, ['scan']);
+  }
+  for (const result of [{ items: [item(peerClaim)] }, { reset: true, items: [] }, { reset: false, items: [{ ...item(peerClaim), extra: true }] }]) {
+    ops.length = 0;
+    respond = op => ({ result: op === 'scan' ? { ...page, heads: [peerHead] } : result });
+    await a.sync.sync();
+    assert.deepEqual(ops, ['scan', 'fetch']);
+    assert.deepEqual(await a.heads(), [head]);
+  }
+});
+
+test('partial rejection or an invalid push reply stops before the second batch', async t => {
+  const w = world(t);
+  const a = await w.node({ space: 'S', machine: machineKey('a1'), root: A, debounceMs: 3_600_000 });
+  const b = await w.node({ space: 'S', machine: machineKey('a2'), root: A, debounceMs: 3_600_000 });
+  await Promise.all([a.sync.sync(), b.sync.sync()]);
+  await a.push(Array.from({ length: 36 }, (_, i) => closeOf(A, B, roundOf(i))));
+  for (const outcome of ['out_of_scope', 'quota', 'bad_signature', 'unknown', null, 'known']) {
+    const sizes = [];
+    a.coda.call = async (target, op, { items }) => {
+      sizes.push(items.length);
+      const results = items.map(() => 'stored');
+      if (outcome === null) results.pop(); else results[2] = outcome;
+      return { results };
+    };
+    await a.sync.sync();
+    assert.deepEqual(sizes, outcome === 'known' ? [32, 4] : [32], outcome);
   }
 });

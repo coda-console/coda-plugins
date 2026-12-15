@@ -56,6 +56,15 @@ export function openFriendFactsStore(path, { servedRoots, quota = DEFAULT_QUOTA 
   const served = new Set(servedRoots);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
+  try {
+    return initialize(db, served, quota);
+  } catch (e) {
+    db.close();
+    throw e;
+  }
+}
+
+function initialize(db, served, quota) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
   const tx = fn => {
     db.exec('BEGIN IMMEDIATE');

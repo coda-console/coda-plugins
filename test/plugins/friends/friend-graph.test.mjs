@@ -5,7 +5,7 @@ import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { StatementSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { checkFriendRecord, foldFriendGraph, foldFriendPair, latestRecords, signingBytes } from '../../../plugins/friends/lib/friend-graph.mjs';
 import { openFriendFactsStore } from '../../../plugins/friends/lib/friend-facts-store.mjs';
@@ -254,3 +254,13 @@ for (const [hook, sql] of [['get', "key = 'rev'"], ['all', 'ORDER BY lane']]) {
     assert.deepEqual(reader.scan({ servedRoot: A, cursor: null, limit: 1 }).heads.map(head => [head.lane, head.author]), [['claim', B]]);
   });
 }
+
+test('a newer friend facts database is closed before corrupt reaches the caller', t => {
+  const path = join(tempDir(t), 'friend-facts.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA user_version = 2');
+  db.close();
+  const exec = t.mock.method(DatabaseSync.prototype, 'exec');
+  assert.throws(() => openFriendFactsStore(path, { servedRoots: [A] }), { code: 'corrupt' });
+  assert.equal(exec.mock.calls[0].this.isOpen, false);
+});

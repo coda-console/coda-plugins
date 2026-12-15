@@ -215,3 +215,19 @@ test('borrowed.list and borrowed.refresh answer the borrowed targets with their 
   await replied(page, 'b1');
   assert.deepEqual(page.got.find(m => m.rid === 'b1'), { type: 'reply', rid: 'b1', ok: true, value: { targets: [] } });
 });
+
+test('deactivation cancels retraction retries even when graph sync failed to start', async t => {
+  const { coda } = await host(t, null);
+  t.after(deactivate);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  coda.serveTunnel = async () => { throw new Error('registration failed'); };
+  coda.delete = async () => { attempts++; throw new Error('host unavailable'); };
+  await activate(coda);
+  t.mock.timers.tick(600_000);
+  await Promise.resolve();
+  assert.equal(attempts, 2);
+  deactivate();
+  t.mock.timers.tick(600_000);
+  assert.equal(attempts, 2);
+});
