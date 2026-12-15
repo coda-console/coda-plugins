@@ -350,6 +350,6 @@ test('端到端：启动时本机服务登记完成之后才发起元数据请�
     listing: harness => ({ fetch: (...args) => { seen.push(harness.services.state.handles.length); return control.fetch(...args); } }),
   });
   await waitFor(() => seen.length === 1, '请求发出');
-  assert.deepEqual(seen, [3]);
-  assert.equal(h.services.state.handles.length, 3);
+  assert.deepEqual(seen, [4]);
+  assert.equal(h.services.state.handles.length, 4);
 });

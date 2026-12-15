@@ -34,7 +34,7 @@ export const snapshot = (generation, editor, spec) => ({ version: { generation, 
 // 假的 coda.modelServices：`leaves` 是 listPhysical 的回答，`change()` 触发 onPhysicalChanged，`handles` 是登记过的本机服务。
 export function fakeModelServices(leaves = []) {
   const state = { leaves, listeners: new Set(), handles: [], listCalls: 0, gate: null, fail: false };
-  const apis = { openai: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages' };
+  const apis = { openai: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages', gemini: 'gemini-generate' };
   const api = {
     // 拉取开始时的叶子表，拉的途中变了也不改：像真实的慢查询那样可能过时。
     async listPhysical() { state.listCalls++; if (state.fail) throw new Error('listPhysical 失败'); const listed = structuredClone(state.leaves); await state.gate; return listed; },

@@ -1,11 +1,16 @@
 // 路由策略快照：形状、校验与全序比较。纯函数，不碰 Coda，也不用 node:*（管理页在 WebView 里直接 import 它）。
-//   { version: { generation, editor }, groups: { <组名>: { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } } }
+//   { version: { generation, editor }, groups: { <组名>: { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } },
+//     gemini?: { defaultGroup: <组名> | null, models: { <Gemini 型号名>: <组名> } } }
 
 export const POLICY = 'model-router/policy@1';
 export const MODELS = 'model-router/models@1';
 export const APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+// Gemini 格式服务的接口名：请求按型号名映射到逻辑组，经组的 openai-completions 路由。
+export const GEMINI_API = 'gemini-generate';
+// 策略里没写 gemini 时的映射：agy 常用的两个型号名与其余所有名字都到 DeepSeek 组。
+export const DEFAULT_GEMINI = { defaultGroup: 'deepseek-v4.1-flash', models: { 'gemini-3.1-pro-preview': 'deepseek-v4.1-flash', 'gemini-3.1-flash-lite-preview': 'deepseek-v4.1-flash' } };
 // 单条记录须小于 Coda 的 64 KiB（含状态与外壳）：快照序列化后留出余量。
-export const LIMITS = { groups: 100, tiers: 8, members: 64, text: 200, bytes: 56 * 1024 };
+export const LIMITS = { groups: 100, tiers: 8, members: 64, geminiModels: 100, text: 200, bytes: 56 * 1024 };
 const GROUP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -81,12 +86,28 @@ export function validateGroups(groups) {
   return null;
 }
 
+// Gemini 型号名映射：只校验形状，指向的组不在或没配 openai-completions 时请求回 404。
+export function validateGemini(gemini) {
+  if (!isObject(gemini)) return 'gemini 须为对象';
+  const stray = unknownKey(gemini, ['defaultGroup', 'models']);
+  if (stray) return `gemini 不认识 ${stray}`;
+  if (gemini.defaultGroup !== null && !(typeof gemini.defaultGroup === 'string' && GROUP_NAME.test(gemini.defaultGroup))) return 'gemini.defaultGroup 须为组名或 null';
+  if (!isObject(gemini.models)) return 'gemini.models 须为对象';
+  const names = Object.keys(gemini.models);
+  if (names.length > LIMITS.geminiModels) return `gemini.models 至多 ${LIMITS.geminiModels} 项`;
+  for (const name of names) {
+    if (!GROUP_NAME.test(name)) return `gemini.models 的型号名 ${JSON.stringify(name)} 不合规则（字母数字开头，只含字母数字与 . _ -，至多 128 个字符）`;
+    if (typeof gemini.models[name] !== 'string' || !GROUP_NAME.test(gemini.models[name])) return `gemini.models.${name} 须为组名`;
+  }
+  return null;
+}
+
 // 完整快照（含 version）；null 为合法。
 export function validateSnapshot(snapshot) {
   if (!isObject(snapshot)) return '快照须为对象';
-  const stray = unknownKey(snapshot, ['version', 'groups']);
+  const stray = unknownKey(snapshot, ['version', 'groups', 'gemini']);
   if (stray) return `快照不认识 ${stray}`;
-  const problem = validateVersion(snapshot.version) ?? validateGroups(snapshot.groups);
+  const problem = validateVersion(snapshot.version) ?? validateGroups(snapshot.groups) ?? (snapshot.gemini === undefined ? null : validateGemini(snapshot.gemini));
   if (problem) return problem;
   if (new TextEncoder().encode(JSON.stringify(snapshot)).length > LIMITS.bytes) return `快照序列化后超过 ${LIMITS.bytes} 字节`;
   return null;
@@ -103,6 +124,17 @@ export const hasGroup = (snapshot, name) => Boolean(snapshot) && Object.hasOwn(s
 // 配了这个接口的组才对该接口可见。
 export const hasApi = (snapshot, name, api) => hasGroup(snapshot, name) && Object.hasOwn(snapshot.groups[name].apis, api);
 export const groupNames = (snapshot, api) => snapshot ? Object.keys(snapshot.groups).filter(name => hasApi(snapshot, name, api)).sort() : [];
+
+export const isGeminiName = name => typeof name === 'string' && GROUP_NAME.test(name);
+// Gemini 型号名 → 逻辑组名：单独配的优先，其余走 defaultGroup；映射到的组须配了 openai-completions，否则为 null。
+export function geminiGroup(snapshot, name) {
+  const { defaultGroup, models } = snapshot?.gemini ?? DEFAULT_GEMINI;
+  const group = Object.hasOwn(models, name) ? models[name] : defaultGroup;
+  return group !== null && hasApi(snapshot, group, 'openai-completions') ? group : null;
+}
+// 可映射的 Gemini 型号名（单独配了且组可用的），排序后连同目标组：[[型号名, 组名]]。
+export const geminiNames = snapshot => Object.keys((snapshot?.gemini ?? DEFAULT_GEMINI).models).sort()
+  .map(name => [name, geminiGroup(snapshot, name)]).filter(([, group]) => group !== null);
 
 // 静态候选资格：该接口下可进入的 tier（付费 tier 只在 paidFallback 时进）里，未停用、叶子存在（`leafById`：id → 叶子）且接口匹配的成员，按 tier 顺序逐 tier 给出。
 // 不含运行时状态（离线、冷却）与去重，由调用方自己处理。
