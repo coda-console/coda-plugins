@@ -24,6 +24,7 @@ import { ACCESS } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, execGrantFriend, projectResources, trackNotices } from './resource-model.mjs';
+import * as models from './model-adapter.mjs';
 import * as sessions from './session-adapter.mjs';
 import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
@@ -690,14 +691,14 @@ const READS = {
 // 比轮询间隔还慢的读因此照样收得到。
 const nextGen = (d, memberId, name) => { const key = `${memberId}:${name}`, gen = (d.gens.get(key) ?? 0) + 1; d.gens.set(key, gen); return gen; };
 const current = (d, memberId, name, gen) => state.detail === d && d.gens.get(`${memberId}:${name}`) === gen;
-// `only` 给了只重读这几台（成员上下线变了）；会话一项照旧整个重读（sessions.list 一次读各台）。给回这一轮读没读会话（即各台在线持有机的授权簿）。
-function readResources(names = [...Object.keys(READS), 'sessions'], { poll = false, only = null } = {}) {
+// `only` 给了只重读这几台（成员上下线变了）；会话、模型两项照旧整个重读（sessions.list、models.list 一次读各台）。给回这一轮读没读会话（即各台在线持有机的授权簿）。
+function readResources(names = [...Object.keys(READS), 'sessions', 'models'], { poll = false, only = null } = {}) {
   const d = state.detail;
   if (!d || !d.author) return;
   const online = members.filter(m => m.loaded && (!only || only.has(m.id)));
   for (const m of online) {
     d.reads[m.id] ??= {};
-    for (const name of names.filter(one => one !== 'sessions')) {
+    for (const name of names.filter(one => one !== 'sessions' && one !== 'models')) {
       const key = `${m.id}:${name}`;
       if (poll && d.inflight.has(key)) continue;
       const gen = nextGen(d, m.id, name);
@@ -720,6 +721,20 @@ function readResources(names = [...Object.keys(READS), 'sessions'], { poll = fal
       const fresh = Object.fromEntries(Object.entries(reads).filter(([id]) => current(d, id, 'sessions', gens.get(id))));
       for (const [id, value] of Object.entries(fresh)) Object.assign(d.reads[id] ??= {}, value);
       trackNotices(noticeGateways, members, fresh);
+      draw();
+    });
+  }
+  // 模型：每台在线持有机 coda/resource-grant@1 上的模型授权，与装了好友插件的各台的 models.list（发出、收到的发现通知）。
+  if (names.includes('models')) {
+    const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'models')]));
+    models.list(members, ask, coda).then(reads => {
+      for (const [id, value] of Object.entries(reads)) {
+        if (!current(d, id, 'models', gens.get(id))) continue;
+        // 持有机这次读不到：留着上次读到的模型授权，标为待核实，不让只含错误的结果盖掉。
+        const before = d.reads[id]?.modelGrants;
+        if (value.modelGrants.error && before?.grants) value.modelGrants = { ...before, stale: true };
+        Object.assign(d.reads[id] ??= {}, value);
+      }
       draw();
     });
   }
@@ -746,7 +761,7 @@ const noticeGateways = new Map();
 // 投影：这位好友（与同作者按单机归属的旧授权）的授出、收到；带上写管线里结果不明的授出。
 // 撤销还没结案的（结果待确认、无法确认）带着提交时的那一行（meta.row）：持有机此刻读不到时照它补出这一行与查回。
 function projection(d) {
-  const requests = writes.all().filter(e => ['grants.grant', 'agents.grant', 'sessions.grant'].includes(e.pending.operation)).map(e => e.pending);
+  const requests = writes.all().filter(e => ['grants.grant', 'agents.grant', 'sessions.grant', 'models.grant'].includes(e.pending.operation)).map(e => e.pending);
   const unsettled = writes.all().filter(e => e.meta.row).map(e => e.meta.row);
   return projectResources({ members, friends, reads: d.reads, requests, unsettled, unannounced, noticeGateways });
 }
@@ -755,7 +770,7 @@ function friendGroups(d, f) {
   const mine = all.friends.find(g => g.key === f.key);
   // 个人好友：同一作者按单机归属的（裸机器旧授权、找不到个人通道的）单独列出，写明在哪台，不并入。
   const legacy = f.identityKind === 'person' && author ? all.friends.filter(g => g.key !== f.key && g.key.endsWith(`:a:${author}`) && !friends.some(one => one.key === g.key)) : [];
-  return { mine, legacy, problems: all.problems, truncated: all.truncated };
+  return { mine, legacy, problems: all.problems, truncated: all.truncated, modelsUnread: all.modelsUnread };
 }
 // 这位好友此刻的授出行（统一表单据此判断「已授给 TA」）；TA 的详情没开着时给 null（这一页不知道，表单自己向持有机核对）。
 function outRowsOf(f, agentGateway) {
@@ -767,14 +782,14 @@ function outRowsOf(f, agentGateway) {
     return projectResources({ members, friends, reads }).friends.find(g => g.key === f.key)?.out.agent ?? [];
   }
   const { mine } = friendGroups(d, f);
-  return mine ? [...mine.out.session, ...mine.out.agent, ...mine.out.exec] : [];
+  return mine ? [...mine.out.session, ...mine.out.agent, ...mine.out.exec, ...mine.out.model] : [];
 }
 
 const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机离线', 'pending'], gateway_unreachable: ['网关不可达', 'pending'], unavailable: ['不可用', 'pending'],
   target_unreachable: ['目标读取失败', 'pending'], sign_unavailable: ['本机签名不可用', 'pending'],
   catalog_pending: ['目录待同步', 'pending'], exhausted: ['已用完', 'pending'], paused_audit: ['待核算，已暂停', 'conflict'], pending: ['待确认', 'busy'],
   unconfirmed: ['结果无法确认', 'conflict'], revoked: ['已撤销', 'conflict'], expired: ['已过期', 'pending'] };
-const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权' };
+const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权', models: '模型分享的发现通知', modelGrants: '持有机上的模型授权' };
 // 远程执行行的细分状态（投影只分大类）。
 const EXEC_NOTE = { target_off: '目标已关闭', target_missing: '目标不在了', target_offline: '目标离线', target_unreachable: '网关读不到这台目标，持有机可能仍在线', no_identity: '读不出本机身份', revoking: '撤销中，正在取消对方的调用',
   machine_changed: '本机的机器钥匙变了，授权已停用', grantee_changed: 'TA 换了签名身份，授权已停用' };
@@ -782,8 +797,8 @@ const PROXY_NOTE = { off: 'TA 那边没开远程执行', channel: '和 TA 的通
 const EDITABLE = new Set(['available', 'target_off', 'target_offline', 'target_unreachable']);
 const PACKET_GRANT_STATUS = { active: ['可用', 'bound'], exhausted: ['已用完', 'pending'], expired: ['已过期', 'pending'], revoked: ['已收回', 'conflict'],
   paused_audit: ['待核算，已暂停', 'conflict'], upstream_unavailable: ['上游不可用', 'conflict'] };
-const REVOKE_NOTE = { exec: '同时取消对方正在跑的调用', agent: '同时断开 TA 正在用的连接', session: 'TA 不能再看这个会话' };
-const CREATES = ['grants.grant', 'agents.grant', 'sessions.grant', 'packets.issue'];
+const REVOKE_NOTE = { exec: '同时取消对方正在跑的调用', agent: '同时断开 TA 正在用的连接', session: 'TA 不能再看这个会话', model: 'TA 从下一次请求起不能再调用' };
+const CREATES = ['grants.grant', 'agents.grant', 'sessions.grant', 'models.grant', 'packets.issue'];
 const formatUtc = ms => new Date(ms).toISOString();
 // 收到的代理机器名 `<机器名>@<好友昵称>`：拆分字段齐全时只给好友身份片段上统一样式，缺字段（重启后读回的）照旧显示 name。
 const proxyName = ({ name, machineName: box, ownerAuthor, ownerTitle }) => (box && ownerAuthor && ownerTitle ? [box, '@', accordName({ author: ownerAuthor, title: ownerTitle })] : name);
@@ -793,6 +808,7 @@ function rowName(d, row) {
   if (raw.requestId) return `${TYPE_TEXT[row.type]} · ${row.resource.id ?? '提交中'}`;
   if (row.type === 'exec') return row.direction === 'in' ? proxyName(raw) : raw.target?.name ?? row.resource.id;
   if (row.type === 'agent') return row.resource.name || d.agentTitles.get(row.resource.id)?.title || raw.title || 'Agent';
+  if (row.type === 'model') return row.resource.name ?? '模型';
   return row.resource.name ?? '会话';
 }
 // 拒绝原因留在详情之外，关了再开、后台重试被拒也能看到。远程执行授出的正本在签发网关，
@@ -836,6 +852,12 @@ function resourceRow(d, f, row) {
     if (subject?.kind === 'machine') notes.push(`旧版单机授权（机器 @${shortAuthor(subject.key)}）`);
   }
   // 跨机会话授权已在持有机生效、看不到好友的发现通知：确实没发的写「待补」，有网关读不到、确认不了的写「未确认」；都照样能撤、能补发。
+  if (row.type === 'model' && raw.stale) badge = ['持有机离线 / 状态待核实', 'pending'];
+  if (row.type === 'model' && row.status === 'catalog_pending') {
+    badge = [raw.discovery === 'unknown' ? '发现同步未确认' : '发现同步待补', 'pending'];
+    notes.push(raw.discovery === 'unknown' ? '授权已在持有机生效；有网关此刻读不到，确认不了 TA 是否已收到发现通知：可补发，或随时撤销'
+      : '授权已在持有机生效，TA 那边还看不到入口：补发发现通知，或随时撤销');
+  }
   if (row.type === 'session' && row.status === 'catalog_pending') {
     if (raw.discovery === 'unknown') { badge = ['发现同步未确认', 'pending']; notes.push('授权已在持有机生效；有网关此刻读不到，确认不了 TA 是否已收到发现通知：可补发，或随时撤销'); }
     else { badge = ['发现同步待补', 'pending']; notes.push('授权已在持有机生效，TA 那边还看不到入口：补发发现通知，或随时撤销'); }
@@ -877,7 +899,11 @@ async function revokeRow(d, f, row, trigger) {
   const { raw } = row;
   // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；撤销确认生效（直接答了或查回确认）后由写管线统一请发过通知的网关撤回（meta.retract）。
   // 历史单机的交给签发它的那台。
-  const call = row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
+  // 模型：只发给持有机，确认生效后由写管线请各台在线网关撤回发现通知（meta.retractModel）。
+  const call = row.type === 'model' ? { operation: 'models.revoke', input: { grant: row.grantId }, meta: { retractModel: raw },
+    send: body => models.revoke({ member, grant: raw, requestId: body.requestId }, coda),
+    look: pending => models.lookup({ member, requestId: pending.requestId }, ask, coda) }
+    : row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
     : row.type === 'agent' ? { operation: 'agents.revoke', input: { agent: row.resource.id, holder: row.resource.holder, grant: row.grantId } }
       : raw.v === 2 ? { operation: 'sessions.revoke', input: { grant: row.grantId }, meta: { retract: raw },
         send: body => sessions.revoke({ member, members, grant: raw, requestId: body.requestId }, ask, coda),
@@ -894,10 +920,11 @@ async function revokeRow(d, f, row, trigger) {
 async function announceRow(d, f, row) {
   state.menu = null;
   d.rowErrors.delete(row.key);
-  const by = await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask);
-  if (by !== null) unannounced.delete(noticeKey(row.raw));
-  if (!by) d.rowErrors.set(row.key, by === null ? '没有补发出去：TA 所在的网关此刻都连不上或都没发出去' : '补发没有收到回执：确认不了是否已发出');
-  readResources(['sessions']);
+  const { announcedBy: by, notice } = row.type === 'model' ? await models.announce({ members, friend: f, grant: row.raw, name: row.resource.name }, ask)
+    : { announcedBy: await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask) };
+  if (by !== null && row.type === 'session') unannounced.delete(noticeKey(row.raw));
+  if (!by) d.rowErrors.set(row.key, notice ?? (by === null ? '没有补发出去：TA 所在的网关此刻都连不上或都没发出去' : '补发没有收到回执：确认不了是否已发出'));
+  readResources([row.type === 'model' ? 'models' : 'sessions']);
   draw();
 }
 async function openSession(d, row) {
@@ -1064,12 +1091,15 @@ function shareRow({ key, name, tag, sub, subKind, scope, badge, busy, menu, body
 }
 
 const DIRS = [['out', '我授给 TA'], ['in', 'TA 授给我']];
-const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], ['exec', '远程执行机器']];
-const TYPES = ['session', 'agent', 'exec'];
-const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器' }, in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器' } };
+const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], ['exec', '远程执行机器'], ['model', '模型']];
+const TYPES = ['session', 'agent', 'exec', 'model'];
+// 收到的模型分享通知有电脑读不到或只读到截断的一页。
+const MODELS_UNREAD = '未读全：有电脑的模型分享通知读取失败或列表被截断，TA 分享给我的模型列不出来不等于没有';
+const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
+  in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
 function drawResources(d, f) {
   if (!d.author) return fill(detail.res, h('p', { class: 'hint' }, '还没有和 TA 完成互认，互认后才能互相授权。'));
-  const { mine, legacy, problems, truncated } = friendGroups(d, f);
+  const { mine, legacy, problems, truncated, modelsUnread } = friendGroups(d, f);
   // 重开时按授权行归属接回原请求，包括个人详情下单列的单机旧授权，不受方向和类型筛选影响。
   for (const { busy, meta: { row, writeKey } } of writes.all()) {
     if (!busy || !row) continue;
@@ -1091,11 +1121,13 @@ function drawResources(d, f) {
     if (!rows.length && d.filter === 'all') return null;
     return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
       h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
+        : type === 'model' && dir === 'in' && modelsUnread ? MODELS_UNREAD
         : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
   const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length, empty = !mineRows.length && !legacy.some(g => rowsOf(g).length) && d.filter === 'all';
   // 会话授权没读全（有电脑的列表被截断，或读不出它的机器钥匙）：不说成确实没有；整页没有可列的就在列表处说明，否则在列表下面说明。
-  const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。') : null;
+  const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。')
+    : dir === 'in' && modelsUnread ? h('p', { class: 'hint' }, MODELS_UNREAD) : null;
   const canGrant = f.connections.some(c => c.status === 'bound');
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
@@ -1655,7 +1687,9 @@ const writes = createWrites({ ask, members, onChange: entry => {
   if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
   // 跨机会话撤销确认生效（持有机直接答了，或查回确认）：同一处收尾，请发过通知、此刻在线的网关尽力撤回。哪些网关发过按（持有机, 授权号）取此刻
   // 最新确认的（noticeGateways，含撤销待确认期间才上线、读到的），并上提交时那一行记着的。
-  const { retract } = entry.meta;
+  const { retract, retractModel } = entry.meta;
+  // 模型撤销确认生效：请各台在线网关尽力撤回发现通知。
+  if (phase === 'done' && retractModel) models.retract({ members, grant: retractModel }, ask);
   if (phase === 'done' && retract) {
     const key = noticeKey(retract), gateways = [...new Set([...retract.noticeGateways ?? [], ...noticeGateways.get(key) ?? []])];
     sessions.retract({ members, grant: { ...retract, noticeGateways: gateways }, onRetracted: id => noticeGateways.get(key).delete(id) }, ask);

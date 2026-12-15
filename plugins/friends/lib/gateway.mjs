@@ -7,12 +7,13 @@ import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind
   nextSeq, queuePublish, queueRetract, readOutbox, withState, writeOutbox } from './outbox.mjs';
 import { readPolicy, setKindPaused } from './policy.mjs';
 import { KIND_CALL, RPC_KINDS, isAuthor, isRpcKind, machineOf, senderField, signerOf } from './rpc-format.mjs';
+import { KIND_MODEL_USE_NOTICE } from './model-share.mjs';
 import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE } from './session-read.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
 const MAX_PAGES = 50;
-const SESSION_READ_KINDS = [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE];
+const SESSION_READ_KINDS = [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE, KIND_MODEL_USE_NOTICE];
 const REJECTED = new Set(['invalid_input', 'forbidden']);
 const message = e => String(e?.message ?? e);
 const interrupted = effects => Object.assign(new Error('好友网关已停止'), { code: 'interrupted', effects });
@@ -367,8 +368,9 @@ export function createGateway(coda, dir) {
     return { state: 'retracted', ...(Number.isSafeInteger(result?.version) ? { version: result.version } : {}) };
   }
 
-  // ---- 好友读会话的授权（friends/session-read）与跨机会话的发现通知（friends/session-read-notice），见 session-read.mjs ----
-  // 只给好友插件自己的会话授权模块用：`kind` 只许这两种（不给是授权），机器钥匙直签（signer: "machine"，作者即本机机器钥匙），不看证书、不进待发队列。
+  // ---- 好友读会话的授权（friends/session-read）与跨机会话的发现通知（friends/session-read-notice），见 session-read.mjs；
+  // 模型分享的发现通知（friends/model-use-notice）也走这里，见 model-share.mjs ----
+  // 只给好友插件自己的会话授权与模型分享模块用：`kind` 只许这三种（不给是会话授权），机器钥匙直签（signer: "machine"，作者即本机机器钥匙），不看证书、不进待发队列。
   // `expectAuthor` 是调用方记在意图里的签发机器钥匙：发布前先与本机此刻的机器钥匙核对，不符当场失败（invalid_state），不用新钥匙发；
   // 符合再作为 expectAuthor 传给 coda/accord@1.publish。
   // 受众：签发时恰是一位好友的公钥；撤销时为空。签不了（读不出机器钥匙）当场失败（invalid_state），什么也不发。

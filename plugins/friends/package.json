@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.36.0",
+  "version": "0.37.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -45,6 +45,8 @@
   },
   "optionalUses": {
     "coda/usage@1": ["settlement"],
+    "model-router/source@1": ["read"],
+    "coda/plugin@1": ["read"],
     "claude/friend-runtime@1": ["session"],
     "antigravity/friend-runtime@1": ["session"],
     "codex/friend-runtime@1": ["session"],
@@ -76,6 +78,17 @@
         "streams": {
           "read": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } },
           "share": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } }
+        }
+      },
+      {
+        "name": "friends/model-share@1",
+        "title": "好友模型分享的网关桥",
+        "description": "网关机上一条记录（key local）：好友经它调用空间里分享给 TA 的模型来源。流 use 只收好友，目标固定是 model-router/source@1 的 friend-use，只放行 POST /messages、POST /messages/count_tokens、GET /models；查询参数 holder（持有机 ID）与 source（来源记录 ID）定位，校验后剥离，以好友当前请求单跳委托（delegateFriend）交给持有机，由持有机宿主按 coda/resource-grant@1 核好友的根身份。不存授权、不记用量，Key 不出持有机；请求体与应答（含 SSE）流式透传。",
+        "operations": {},
+        "spec": { "type": "object", "additionalProperties": false },
+        "status": { "type": "object", "additionalProperties": false },
+        "streams": {
+          "use": { "shape": "http", "subprotocol": "model-router-upstream/1", "input": { "type": "object", "additionalProperties": false } }
         }
       },
       {
@@ -824,6 +837,7 @@
       "friends/machine@1",
       "friends/agent-lending@1",
       "friends/session-share@1",
+      "friends/model-share@1",
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1",
       "coda/agent-runtime@1",
@@ -841,6 +855,7 @@
     "friendTunnels": { "endpoints": ["graph-sync"] },
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
+      { "kind": "friends/model-share@1", "streams": ["use"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
@@ -853,6 +868,7 @@
       "friends/rpc-agent-targets",
       "friends/session-read",
       "friends/session-read-notice",
+      "friends/model-use-notice",
       "friends/quota-packet",
       "friends/bridge-entry"
     ]
