@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "name": "寄宿标注测试",
+  "minimumIsolation": "app-sealed",
+  "selectionMode": "preset",
+  "presets": [{ "presetId": "labeler", "title": "标注助手" }],
+  "defaultPresetId": "labeler",
+  "plugins": [{
+    "plugin": "hosted-label-sample",
+    "source": { "kind": "npm", "package": "@coda-console/hosted-label-sample", "version": "0.1.0" },
+    "grants": [
+      { "protocol": "hosted-label-sample/dataset@1", "operation": "my-tasks" },
+      { "protocol": "hosted-label-sample/dataset@1", "operation": "set-label" }
+    ]
+  }]
+}

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
-const DATASET = 'eggclaw-label/dataset@1';
-const MARK = 'eggclaw-label/mark@1';
+const DATASET = 'hosted-label-sample/dataset@1';
+const MARK = 'hosted-label-sample/mark@1';
 const items = [
   { itemId: 'rain', text: '“出门记得带伞，下午有雨。”提到了天气吗？' },
   { itemId: 'book', text: '“我把书还给了图书馆。”提到了天气吗？' },

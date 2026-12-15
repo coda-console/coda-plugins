@@ -129,8 +129,6 @@ export async function activate(coda) {
     console.error(`好友事实同步没能启动：${e?.message ?? e}`);
   }
   await gateway.start();
-  // 首次 Accord 通知可能在 gateway.start 内才到，等该根的事实交接结束。
-  await graphSync.settled();
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));

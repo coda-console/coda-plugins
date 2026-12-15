@@ -462,12 +462,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     flights.set(key, one);
     return one.done;
   }
-  // 同空间副本的一次 query / call：任期 signal 与 timeout 交给宿主；另在本地竞速，超时或任期中止就失败，不让无应答的副本一直占着单飞。
-  async function bounded(request, signal) {
+  // 副本同步和本机交接都把 signal 与 timeout 交给宿主，另在本地竞速，避免无应答时卡住队列。
+  async function bounded(request, { signal, timeout }) {
     let timer, abort;
     try {
       return await Promise.race([request(), new Promise((_, reject) => {
-        timer = setTimeout(() => reject(fail('unavailable', '同空间副本没有及时应答', 'unknown')), replicaTimeoutMs);
+        timer = setTimeout(() => reject(fail('unavailable', '好友事实同步没有及时应答', 'unknown')), timeout);
         abort = () => reject(interrupted());
         signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted) abort();
@@ -487,7 +487,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       return reconcile((op, input) => bounded(() => {
         const request = { ...input, expectedRoot };
         return op === 'push' ? coda.call(target, op, request, options) : coda.query(target, op, request, options);
-      }, signal),
+      }, options),
         { key, remotePeer: null, peer: null, signal, valid: () => replicas.has(entry.id) && eligible(replicas.get(entry.id)) });
     });
   }
@@ -612,9 +612,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           if (eligible(entry)) syncReplica(entry); else resumes.delete(`replica\n${entry.id}`);
         }, { scope: 'available' }));
         if (!store) return retract();
-        commit = createGraphCommit(coda, store);
+        commit = createGraphCommit(coda, store, bounded);
         if (selfRoot) commit.bind(selfRoot, rootTerm.signal);
-        await commit.settled();
         interval = setInterval(() => { commit.retry(); publish(); syncReplicas(); syncLinks(); }, intervalMs);
         interval.unref?.();
         started = true;
