@@ -17,6 +17,9 @@
 //   页面按 (作者, kind, id) 去重后并进消耗榜；应用名（回执里的 app）经可选的 coda/plugin@1 读本机插件的显示名；
 // - 机主身份（哪些带 person 的桶算机主自用）：有好友网关就用它给的本机作者；没有（没装、停用）就退到本机核心资源 `coda/accord@1` 的 `spec.author`（可选、只读，监听它的变化），
 //   两者都没有就没有机主身份，只留无 person 的匿名桶；不管哪种，别的 person 的桶（访客与他人的未签用量）都不算机主自用。
+// - 本机记账（`metered` 记录，只在本机目录里，不发布、不撤回）：本机作为提供方已记账、却不进本机用量记录的那部分——Agent 轮次桶里的访客行（回不回签都算），
+//   与宿主支持 `scope: 'app'`（coda/usage@1 记录的 `spec.capabilities.bucketScope`）时的插件自报桶；按（UTC 日, 人）各一条，每次同步按归档窗口用宿主已落库的桶整份重算（旧口径不叠加）。
+//   旧宿主没有这个能力就跳过插件自报这一路，访客照常。页面按提供方给回执去重与对账（lib/merge.mjs）。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -24,7 +27,7 @@ import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
+  buildMeteredBodies, fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -57,6 +60,7 @@ const SHARED_KINDS = [DAY_ARCHIVE_KIND, TODAY_CURVE_KIND, LENDING_SYNC_KIND];
 const MIRROR_KINDS = [...SHARED_KINDS, RESOURCE_USAGE_KIND];
 const RECEIPT_PAGE = 100;
 const NO_CAPABILITY = new Set(['not_found', 'forbidden']);   // 老后端、没权限：当作没有
+const BUCKET_SCOPE = 'bucketScope';   // coda/usage@1 的能力位：buckets 接受 scope: 'app'（插件自报桶）
 const receiptKey = receipt => createHash('sha256').update(JSON.stringify([receipt.author, receipt.kind, receipt.id])).digest('hex');
 const lendingKey = id => `${LENDING_SYNC_KIND}\0${id}`;
 const message = e => String(e?.message ?? e).slice(0, 200);
@@ -159,6 +163,7 @@ class Board {
     this.lastSyncAt = null;
     this.lastError = null;
     this.curveError = null;      // 分钟曲线重建失败不改写完整同步的结果；任一路重建曲线成功就清除。
+    this.meteredError = null;    // 本机记账（读宿主用量桶）上次重算失败的原因：只写进状态的 error 给页脚，不碰好友发布与撤回的状态；重算成功就清除
     this.local = new Map();      // 本机用量记录的全集：月块日归档与 48 小时曲线，按 `<kind>\0<id>`
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
@@ -167,6 +172,8 @@ class Board {
     this.lendingState = null;      // 最近一次 refreshLending 的结果：'fresh' 读到了、'unavailable' 明确没有这组能力、'stale' 瞬时没读到
     this.lending = [];           // 这台的借用记录体（lib/lending.mjs 的 lendingParts）；没有借用或读不到是空的
     this.lendingFresh = null;    // 最近一次 refreshLending 读到的、要发给好友的借用汇总 `{ 月块键: 记录体 }`；没读成是 null
+    this.metered = [];           // 本机记账的记录 spec（访客的 Agent 轮次与插件自报，buildMeteredBodies），每次同步整份重算
+    this.provider = null;        // 本机记账生效（至少重算成功过一次）后是这台的来源 ID，写进状态记录：页面据此把这台提供的回执只当对账
     this.receipts = [];          // 本机提供机投影来的已签 coda/resource-usage 回执（coda/usage@1 的 receipts），去掉 audience 后的 `{ author, kind, id, version, sig, body }`
     this.receiptsIncomplete = false;   // 本机回执上次没读全、沿用着旧快照
     this.mirrorCut = new Set();        // 镜像里 coda/resource-usage 被截断、沿用着旧快照的作者
@@ -276,10 +283,11 @@ class Board {
     try {
       for (const { spec } of await this.coda.list(KIND, { scope: 'local' })) {
         if (spec.record === 'usage') this.local.set(`${spec.kind}\0${spec.id}`, spec);
+        else if (spec.record === 'metered') this.metered.push(spec);
         else if (spec.record === 'resource-usage') { if (isPublicAudience(spec.audience)) this.receipts.push(spec); }   // 没有受众（旧缓存）或不是公开的，恢复时就丢掉
         else if (spec.record === 'plugins') this.pluginNames = spec.names;
         else if (spec.record === 'mirror' && MIRROR_KINDS.includes(spec.kind) && (spec.kind !== RESOURCE_USAGE_KIND || isPublicAudience(spec.audience))) this.mirror.set(`${spec.author}\0${spec.kind}`, [...this.mirror.get(`${spec.author}\0${spec.kind}`) ?? [], spec]);
-        else if (spec.record === 'state') this.friends = spec.friends;
+        else if (spec.record === 'state') { this.friends = spec.friends; if (spec.provider === this.sourceId) this.provider = spec.provider; }
         else if (spec.record === 'lending') this.lending.push(spec.body);
       }
     } catch (e) { console.error('Token 消耗榜读不到已有的记录：', message(e)); }
@@ -288,10 +296,10 @@ class Board {
   // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
     // share、withdrawal 是兼容空间里还没升级的旧机（页面按它们画页脚）：本机固定默认公开、没有撤回。
-    const error = [...new Set([this.lastError, this.curveError].filter(Boolean))].join(' · ') || null;
+    const error = [...new Set([this.lastError, this.curveError, this.meteredError].filter(Boolean))].join(' · ') || null;
     const state = { record: 'state', share: true, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
-      error, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0 };
-    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.lending.map(body => ({ record: 'lending', body }))]);
+      error, withdrawal: null, author: this.currentAuthor, friends: this.friends, receiptsIncomplete: this.receiptsIncomplete || this.mirrorCut.size > 0, provider: this.provider };
+    const used = usedModels([...this.local.values(), ...[...this.mirror.values()].flat(), ...this.receipts, ...this.metered, ...this.lending.map(body => ({ record: 'lending', body }))]);
     // 缓存里缺的型号也查内置表。按来源分别投影，不把快照报价写成新拉到的在线价。
     const sources = [{ ...this.prices, key: 'prices' }];
     if (this.prices !== this.builtin) sources.push({ ...this.builtin, key: 'prices/builtin' });
@@ -305,6 +313,7 @@ class Board {
     })).filter(({ spec }, i) => !i || Object.keys(spec.models).length);
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
+      ...this.metered.map((spec, i) => ({ key: `metered/${i}`, spec })),
       ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
       ...this.receipts.map(spec => ({ key: `receipt/${receiptKey(spec)}`, spec: { record: 'resource-usage', ...spec } })),
       ...(Object.keys(this.pluginNames).length ? [{ key: 'plugins', spec: { record: 'plugins', names: this.pluginNames } }] : []),
@@ -325,11 +334,32 @@ class Board {
   // 本机桶里算作机主的：匿名桶（无 person）与机主本人的桶（person 是机主身份）；别的 person 的访客与他人的未签桶一律不算机主自用。
   // 机主身份：有好友网关就是它给的本机作者（没有身份就没有机主身份）；没有网关就退到本机 coda/accord@1 的 spec.author，读不到也是没有。
   async ownRows(gateway, from, to, loadSame = this.sameLoader()) {
+    const { owner, buckets } = await this.readBuckets(gateway, from, to, loadSame);
+    return recoverBuckets(ownBuckets(buckets, owner), this.sourceId, readRecovery(this.dir));
+  }
+  // 本机的 Agent 轮次桶（套好同型号映射）与机主身份。
+  async readBuckets(gateway, from, to, loadSame) {
     const owner = gateway ? gateway.status.author ?? null : await this.accordOwner();
-    const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
-    const buckets = (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
-    const own = ownBuckets(buckets, owner);
-    return recoverBuckets(own, this.sourceId, readRecovery(this.dir));
+    return { owner, buckets: await this.mapped((await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets, loadSame) };
+  }
+  async mapped(fetched, loadSame) {
+    return (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
+  }
+  // 插件自报桶（`scope: 'app'`，每行带 app）：宿主没声明这个能力（旧宿主）、没有提供机记录或报 invalid_input 就没有这一路，返回空；别的错照抛，留着上一份本机记账。
+  async appBuckets(from, to, loadSame) {
+    let entry;
+    try { entry = (await this.coda.list(USAGE.kind, { scope: 'local' }))?.[0]; } catch (e) { if (NO_CAPABILITY.has(e?.code)) return []; throw e; }
+    if (entry?.spec?.capabilities?.[BUCKET_SCOPE] !== true) return [];
+    let fetched;
+    try { fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', { ...input, scope: 'app' }), { from, to })).buckets; } catch (e) { if (e?.code === 'invalid_input' || NO_CAPABILITY.has(e?.code)) return []; throw e; }
+    return this.mapped(fetched, loadSame);
+  }
+  // 本机记账：Agent 轮次桶里不算机主自用的（访客）加上插件自报桶，按（UTC 日, 人）打成记录；提供方是这台的来源 ID（即提供机给回执写的 provider）。
+  async refreshMetered(buckets, owner, from, to, loadSame, author) {
+    const visitors = buckets.filter(bucket => bucket.person && bucket.person !== owner);
+    const rows = [...visitors, ...await this.appBuckets(from, to, loadSame)];
+    this.metered = buildMeteredBodies(rows, { provider: this.sourceId, owner }).map(({ body }) => ({ record: 'metered', author, sourceId: this.sourceId, body }));
+    this.provider = this.sourceId;
   }
   // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
   async accordOwner() {
@@ -605,14 +635,16 @@ class Board {
         if (await this.refreshLending(loadSame) !== 'stale') this.lendingPending = false;
         const now = Date.now(), d = new Date(now - ARCHIVE_DAYS * DAY_MS);
         const from = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), sourceId = this.sourceId;
-        // 本机用量记录与发布的都只有这个作者名下的用量：person 是它或无身份的行；别的身份的行不进以它签名的记录。
-        const buckets = await this.ownRows(gateway, from, now + 1, loadSame);
+        // 本机用量记录与发布的都只有这个作者名下的用量：person 是它或无身份的行；别的身份的行不进以它签名的记录，另进本机记账。
+        const { owner, buckets: all } = await this.readBuckets(gateway, from, now + 1, loadSame);
+        const buckets = recoverBuckets(ownBuckets(all, owner), sourceId, readRecovery(this.dir));
         const jobs = [...Object.entries(buildArchiveBodies(buckets)).map(([part, body]) => [DAY_ARCHIVE_KIND, `${sourceId}/${part}`, body]), [TODAY_CURVE_KIND, sourceId, buildTodayBody(buckets, { now })],
           ...Object.entries(this.lendingFresh ?? {}).map(([part, body]) => [LENDING_SYNC_KIND, `${sourceId}/${part}`, body])];
         // 借用汇总没读成时，local 里上次读到的原样留着，不发布。
         const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
         this.curveError = null;
+        try { await this.refreshMetered(all, owner, from, now + 1, loadSame, author); this.meteredError = null; } catch (e) { this.meteredError = `读不到本机记账的用量：${message(e)}`; }
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;

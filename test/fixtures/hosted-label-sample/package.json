@@ -1,7 +1,7 @@
 {
-  "name": "@coda-console/eggclaw-label",
-  "id": "eggclaw-label",
-  "displayName": "小蛋标注",
+  "name": "@coda-console/hosted-label-sample",
+  "id": "hosted-label-sample",
+  "displayName": "寄宿标注测试",
   "description": "共享题面，每人独立标注",
   "version": "0.1.0",
   "engines": { "coda": 76 },
@@ -9,15 +9,15 @@
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
-  "uses": { "eggclaw-label/dataset@1": ["labels"] },
+  "uses": { "hosted-label-sample/dataset@1": ["labels"] },
   "contributes": {
     "views": [
       { "id": "labels", "title": "我的标注", "entry": "side.html", "in": ["side"] }
     ],
-    "protocolImplementations": ["eggclaw-label/dataset@1", "eggclaw-label/mark@1"],
+    "protocolImplementations": ["hosted-label-sample/dataset@1", "hosted-label-sample/mark@1"],
     "protocols": [
       {
-        "name": "eggclaw-label/dataset@1",
+        "name": "hosted-label-sample/dataset@1",
         "title": "共同题面",
         "resource": { "columns": ["title"] },
         "spec": {
@@ -76,7 +76,7 @@
         }
       },
       {
-        "name": "eggclaw-label/mark@1",
+        "name": "hosted-label-sample/mark@1",
         "title": "个人标注",
         "spec": {
           "type": "object", "required": ["subject", "itemId", "label"], "additionalProperties": false,
@@ -90,12 +90,5 @@
       }
     ]
   },
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/coda-console/coda-plugins.git",
-    "directory": "plugins/eggclaw-label"
-  },
-  "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "side.html", "README.md"]
+  "private": true
 }

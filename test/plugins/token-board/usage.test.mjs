@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
-  LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
+  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildMeteredBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
+  LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readMeteredRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
 } from '../../../plugins/token-board/lib/usage.mjs';
 
 const bucket = (start, over = {}) => ({ start, agent: 'claude', model: 'opus', input: 10, output: 5, cacheRead: 100, cacheWrite: 1, turns: 2, reportedTurns: 2, ...over });
@@ -1014,4 +1014,25 @@ test('readLendingRecord：历史记录里 -free／:free 的型号读回时也归
   const body = { v: 1, models: ['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'deepseek-v4.1-flash', 'my-free-model'], incomplete: false,
     rows: [0, 1, 2, 3].map(model => [Date.UTC(2026, 10, 20), 0, model, 1, 0, 0, 0, 1]) };
   assert.deepEqual(readLendingRecord({ id: 'dev/2026-11', body }).rows.map(row => row.model), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'my-free-model']);
+});
+
+test('本机记账：按（UTC 日, 人）打包，机主（person 空或是机主）记 null；插件自报带 app、访客轮次带 agent；超预算先折成整日再并小型号，总量不变；读回校验', () => {
+  const app = (start, input, person = '', name = 'eggclaw-label', model = 'm') => ({ start, person, agent: '', app: name, model, input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 });
+  const bodies = buildMeteredBodies([app(DAY0, 3), app(DAY0 + BUCKET_MS, 4, A), bucket(DAY0, { person: B, agent: 'guide' }), app(DAY0 + DAY_MS, 1, B)], { provider: 'mac', owner: A });
+  assert.deepEqual(bodies.map(({ day, person }) => [day, person]), [['2026-11-01', null], ['2026-11-01', B], ['2026-11-02', B]]);
+  assert.deepEqual(bodies[0].body, { v: 1, provider: 'mac', day: '2026-11-01', person: null, items: [{ app: 'eggclaw-label', model: { m: 'm' }, slots: [[DAY0, 7, 0, 0, 0, 0, 0]] }] }, '同一 30 分钟槽的两个十分钟桶相加');
+  const read = readMeteredRecord({ body: bodies[1].body });
+  assert.deepEqual(read.items.map(item => [item.app, item.rows[0].agent, item.rows[0].input, item.rows[0].turns]), [[undefined, 'guide', 10, 2]]);
+  // 预算很小：先整日一槽，再只留最大的型号，其余并成 other。
+  const many = Array.from({ length: 30 }, (_, i) => app(DAY0 + (i % 48) * 1_800_000, 100 + i, '', 'p', `model-${i}`));
+  const [folded] = buildMeteredBodies(many, { provider: 'mac', maxBytes: 300 });
+  const sum = body => body.items.reduce((total, item) => total + item.slots.reduce((one, slot) => one + slot[1], 0), 0);
+  assert.equal(sum(folded.body), many.reduce((total, row) => total + row.input, 0));
+  assert.ok(folded.body.items.every(item => item.slots.length === 1 && item.slots[0][0] === DAY0));
+  assert.ok(folded.body.items.some(item => item.model.m === 'other'));
+  assert.ok(JSON.stringify(folded.body).length <= 300);
+  // 不合格的：provider 带 /、日期不对、槽不在这一天、项同时有 app 与 agent。
+  assert.equal(readMeteredRecord({ body: { ...bodies[0].body, provider: 'a/b' } }), null);
+  assert.equal(readMeteredRecord({ body: { ...bodies[0].body, day: '2026-02-30' } }), null);
+  assert.deepEqual(readMeteredRecord({ body: { ...bodies[0].body, items: [{ app: 'x', agent: 'y', model: { m: 'm' }, slots: [[DAY0, 1, 0, 0, 0, 0, 0]] }, { app: 'x', model: { m: 'm' }, slots: [[DAY0 + DAY_MS, 1, 0, 0, 0, 0, 0]] }] } }).items, []);
 });

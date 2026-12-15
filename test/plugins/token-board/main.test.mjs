@@ -55,6 +55,8 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
   const host = {
     calls, published, attempts, retractCalls, queued, touched, views, records,
     usage,
+    appUsage: [],              // 插件自报桶（buckets 的 scope: 'app'，每行带 app）；宿主声明 capabilities.bucketScope 才会被读
+    bucketReads: [],           // buckets 查询收到的入参
     written: structuredClone(previous),   // 目录里本插件的记录：上次 coda.replace 交出的全集 [{ key, spec }]（重启后留在目录里）
     settingsReads: 0,          // 模块碰了几次设置（读或听）：用量默认公开，没有设置项，应当一直是 0
     replaces: 0,               // replace 调了几次
@@ -214,7 +216,11 @@ function fake({ usage = [], records = [], friends, state, previous = [] } = {}) 
           const start = input.after ? Number(input.after) : 0, end = start + Math.min(input.limit, host.receiptPageSize ?? input.limit);
           return { receipts: structuredClone(host.receipts.slice(start, end)), more: end < host.receipts.length, nextCursor: end < host.receipts.length ? String(end) : null };
         }
-        if (ref.kind === 'coda/usage@1') return { buckets: host.usage.filter(b => b.start >= input.from && b.start < input.to), truncated: false };
+        if (ref.kind === 'coda/usage@1') {
+          host.bucketReads.push(structuredClone(input));
+          if (input.scope === 'app' && host.appUsage instanceof Error) throw host.appUsage;
+          return { buckets: (input.scope === 'app' ? host.appUsage : host.usage).filter(b => b.start >= input.from && b.start < input.to), truncated: false };
+        }
         assert.deepEqual(ref, { kind: SOCIAL, id: 'local' });
         if (operation === 'friends') {
           if (host.friendsError) throw host.friendsError;
@@ -436,7 +442,7 @@ test('旧版升级：目录里留着关了分享的旧状态记录与关分享�
   activate(host.coda);
   await host.boot();
   assert.deepEqual(kindsOf(host.published), [dayKind, todayKind], 'prefs.json 里的 share: false 不再算数：照样发布');
-  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false });
+  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false, provider: sourceIdOf(state) });
   assert.equal(readFileSync(join(state, 'prefs.json'), 'utf8'), before, 'prefs.json 原样留着，模块不再碰它');
   assert.deepEqual(host.retractCalls, [], '不撤回任何东西');
 });
@@ -817,7 +823,7 @@ test('目录里的记录：状态、本机用量（月块日归档与 48 小时�
   const sourceId = sourceIdOf(state);
   assert.equal(host.replaces >= 1, true);
   assert.deepEqual(host.written.map(item => item.key).filter(key => !key.startsWith('mirror/')).sort(), ['prices', 'state', `usage/${dayKind}/${sourceId}/2026-02`, `usage/${dayKind}/${sourceId}/2026-03`, `usage/${todayKind}/${sourceId}`].sort());
-  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false });
+  assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND], receiptsIncomplete: false, provider: sourceIdOf(state) });
   const [archive] = host.usageRecords().filter(spec => spec.id === `${sourceId}/${monthOf(at)}`);
   assert.deepEqual(archive, { record: 'usage', kind: dayKind, id: `${sourceId}/${monthOf(at)}`, author: AUTHOR, sourceId, legacy: [], body: buildArchiveBodies([bucket(at)])[monthOf(at)] });
   assert.deepEqual(host.usageRecords().find(spec => spec.kind === todayKind).body, buildTodayBody([bucket(at)], { now }));
@@ -2368,8 +2374,13 @@ const slotAt = Math.floor(startOfBucket(now) / 1_800_000) * 1_800_000 - 1_800_00
 const receiptOf = (author, { id = `prov/${dayOf(slotAt)}`, version = 1, sig = 'aa', input = 1000, app = 'eggclaw-label' } = {}) => ({ author, kind: RU, id, version, audience: ['public'], sig,
   body: { v: 1, provider: id.slice(0, id.lastIndexOf('/')), day: dayOf(slotAt), unit: 'token', items: [{ app, model: { a: 'gpt-5', i: 'openai-responses' }, slots: [[slotAt, input, 0, 0, 0]] }] } });
 const rankedBy = (host, prices = { 'gpt-5': [1.25, 10, 0.125, 0] }) => summarize(host.written.map(({ key, spec }) => ({ owner: 'me', location: 'Mac', local: true, id: key, version: '1', spec })), { from: win()[0], to: win()[1], prices });
+// 只验回执的读取、翻页与去重：把写出去的记录当成一台还没有本机记账的提供机（旧版：状态里没有 provider、没有 metered）交给页面，回执照旧计入。
+const receiptsOnly = host => summarize(host.written.filter(({ spec }) => spec.record !== 'metered').map(({ key, spec }) => {
+  const { provider, ...rest } = spec;
+  return { owner: 'me', location: 'Mac', local: true, id: key, version: '1', spec: spec.record === 'state' ? rest : spec };
+}), { from: win()[0], to: win()[1], prices: { 'gpt-5': [1.25, 10, 0.125, 0] } });
 
-test('没有好友网关：访客的未签桶不算机主自用；访客签认的资源消耗回执直接上榜并折算金额（带应用名），旧后端读 receipts 报 not_found 时降级为空', async t => {
+test('没有好友网关：访客的未签桶不算机主自用、按本机记账以访客身份上榜并折算金额；本机提供的回执不再相加，只对账；旧后端读 receipts 报 not_found 时降级为空', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const host = fake({ state, usage: [bucket(at), tagged(at, GUEST)] });
@@ -2382,9 +2393,10 @@ test('没有好友网关：访客的未签桶不算机主自用；访客签认�
   assert.equal(summary.mine.input, 10, '访客的 1000 不记到机主头上');
   assert.ok(host.usageRecords().every(spec => spec.body.v === 3 && !JSON.stringify(spec.body).includes('"i":"openai-responses"')), '写进本机记录与发布的用量也不含访客的桶');
   const guest = summary.board.entries.find(entry => entry.author === GUEST);
-  assert.equal(guest.totalTokens, 1000);
+  assert.equal(guest.totalTokens, 1000, '访客的未签桶按本机记账计入；同一笔的本机回执（另一个槽）不再相加');
   assert.ok(Math.abs(guest.cost - 0.00125) < 1e-9);
-  assert.deepEqual(guest.apps.map(app => [app.app, app.name]), [['eggclaw-label', '小蛋标注']]);
+  assert.equal(guest.apps, undefined, '访客的 Agent 轮次没有应用标签');
+  assert.deepEqual(guest.ledger, { meteredTokens: 1000, signedTokens: 1000, unsignedTokens: 1000, mismatch: 1, state: 'mismatch' }, '回执落在记账里没有的格：标不一致');
   assert.deepEqual(summary.board.friends, 0, '访客不是好友');
   const archiveStart = Math.floor((now - 32 * 86_400_000) / 86_400_000) * 86_400_000;
   assert.deepEqual(host.receiptReads[0], { from: archiveStart, limit: 100 }, '带上和归档窗口一致的时间下界');
@@ -2412,7 +2424,7 @@ test('回执翻页读全（沿 nextCursor）；本地回执与好友镜像的同
   await host.sync();
   assert.deepEqual(host.receiptReads.slice(-2).map(input => input.after), [undefined, '100'], '翻了两页');
   assert.ok(host.calls.some(([, op, input]) => op === 'records' && input.kind === RU && input.includeAudience === true), '拉镜像时带 includeAudience');
-  const summary = rankedBy(host);
+  const summary = receiptsOnly(host);
   const friend = summary.board.entries.find(entry => entry.author === FRIEND);
   // prov/day：version 2（镜像）胜过 version 1（本地）；prov2/day：同 version 5，sig bb > aa 取本地的 444；带 cert 的镜像记录整条不要。
   assert.equal(friend.totalTokens, 222 + 444);
@@ -2454,7 +2466,7 @@ test('提供机状态里的 receiptSeq 变了才重读回执（去抖）；没�
   host.receipts = [receiptOf(GUEST, { input: 9 })];
   await host.debounced();
   assert.equal(reads(), before + 1);
-  assert.equal(rankedBy(host).board.entries.find(entry => entry.author === GUEST)?.totalTokens, 9, '新回执写进了目录');
+  assert.equal(receiptsOnly(host).board.entries.find(entry => entry.author === GUEST)?.totalTokens, 9, '新回执写进了目录');
   delete held[MIRROR_DEBOUNCE_MS];
   host.usageWatches[0]({ type: 'MODIFIED', id: 'local', entry: { status: { receiptSeq: 7 } } });
   await host.debounced();
@@ -2588,7 +2600,7 @@ test('回执与好友镜像的翻页没有 50 页的硬上限：55 页、游标�
   assert.equal(host.state().receiptsIncomplete, false);
   assert.equal(host.written.filter(({ spec }) => spec.record === 'resource-usage').length, pages, '本地快照完整');
   assert.equal(host.mirrored().filter(spec => spec.kind === RU).length, pages, '镜像快照完整');
-  const summary = rankedBy(host);
+  const summary = receiptsOnly(host);
   assert.deepEqual([summary.board.entries.find(entry => entry.author === GUEST).totalTokens, summary.board.entries.find(entry => entry.author === FRIEND).totalTokens], [2 * pages, pages]);
   // 数据集又长了一页：照样读到末页、换上新快照。
   host.receipts.push(receiptOf(GUEST, { id: `l${pages}/${dayOf(slotAt)}`, input: 2 }));
@@ -2820,4 +2832,99 @@ test('曲线和完整同步遇到同一补算错误只显示一次，曲线恢�
   assert.equal(host.state().error, error);
   await host.sync();
   assert.equal(host.state().error, null);
+});
+
+// ——— 本机记账：访客与插件自报按提供方的账本计入 ———
+
+const appBucketOf = (start, input, person = '', app = 'eggclaw-label') => ({ start, person, agent: '', app, service: 'coda://openai-responses/11111111-2222-3333-4444-555555555555', asked: 'gpt-5', served: null, input, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 });
+const meteredOf = host => host.written.filter(({ spec }) => spec.record === 'metered').map(({ spec }) => spec);
+
+test('本机记账：访客的 Agent 轮次与插件自报（scope: app，宿主声明 bucketScope 才读）写进本机目录、不发布；机主发布的记录与没有访客时逐字相同', async t => {
+  freeze(t);
+  const at = startOfBucket(now), own = [bucket(at)];
+  const plain = fake({ state: mkdir(t), usage: own });
+  activate(plain.coda);
+  await plain.boot();
+  const state = mkdir(t);
+  const host = fake({ state, usage: [...own, tagged(at, GUEST)] });
+  host.usageCapabilities = { resourceUsage: true, bucketScope: true };
+  host.appUsage = [appBucketOf(at, 300), appBucketOf(at, 40, GUEST), appBucketOf(at, 7, AUTHOR, 'magpie')];
+  host.plugins = [{ id: 'eggclaw-label', spec: { name: '小蛋标注' } }];
+  activate(host.coda);
+  await host.boot();
+  assert.ok(host.bucketReads.some(input => input.scope === 'app'), '读了插件自报桶');
+  assert.deepEqual(host.published.map(({ kind, body }) => [kind, body]), plain.published.map(({ kind, body }) => [kind, body]), '发布给好友的口径不变：不含访客与插件自报');
+  assert.deepEqual(host.usageRecords().map(spec => spec.body), plain.usageRecords().map(spec => spec.body), '本机用量记录（机主的行）与之前一致');
+  const sourceId = sourceIdOf(state);
+  assert.deepEqual(meteredOf(host).map(spec => [spec.body.provider, spec.body.person, spec.author, spec.sourceId]), [[sourceId, null, AUTHOR, sourceId], [sourceId, GUEST, AUTHOR, sourceId]]);
+  assert.equal(host.state().provider, sourceId);
+  const summary = rankedBy(host);
+  const self = summary.board.entries.find(entry => entry.author === AUTHOR), guest = summary.board.entries.find(entry => entry.author === GUEST);
+  assert.deepEqual(self.apps.map(app => [app.name, app.totalTokens]), [['magpie', 7], ['小蛋标注', 300]].sort((a, b) => b[1] - a[1]), 'person 为空与是机主的插件自报都记在机主名下');
+  assert.equal(guest.totalTokens, 1000 + 40, '访客没签回的也计入');
+  assert.deepEqual(guest.apps.map(app => [app.name, app.totalTokens]), [['小蛋标注', 40]]);
+  assert.equal(guest.ledger.state, 'unsigned');
+});
+
+test('本机记账：旧宿主（没声明 bucketScope，或 scope 报 invalid_input）跳过插件自报这一路，访客照常计入、不报错、榜单不空', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  for (const setup of [host => { host.usageCapabilities = { resourceUsage: true }; }, host => { host.usageCapabilities = { resourceUsage: true, bucketScope: true }; host.appUsage = Object.assign(new Error('scope 不认识'), { code: 'invalid_input' }); }]) {
+    const host = fake({ state: mkdir(t), usage: [bucket(at), tagged(at, GUEST)] });
+    setup(host);
+    if (!(host.appUsage instanceof Error)) host.appUsage = [appBucketOf(at, 300)];
+    activate(host.coda);
+    await host.boot();
+    assert.equal(host.state().error, null);
+    assert.equal(host.state().syncState, 'synced');
+    const summary = rankedBy(host);
+    assert.equal(summary.board.entries.find(entry => entry.author === AUTHOR).totalTokens, 116, '机主的行照旧，没有插件自报');
+    assert.equal(summary.board.entries.find(entry => entry.author === GUEST).totalTokens, 1000);
+  }
+  // 读插件自报遇到别的错：留着上一份本机记账，页脚写原因，机主的用量照常发布、同步状态不变。
+  const host = fake({ state: mkdir(t), usage: [bucket(at)] });
+  host.usageCapabilities = { resourceUsage: true, bucketScope: true };
+  host.appUsage = [appBucketOf(at, 300)];
+  activate(host.coda);
+  await host.boot();
+  host.appUsage = Object.assign(new Error('宿主忙'), { code: 'internal' });
+  await host.sync();
+  assert.deepEqual(meteredOf(host).map(spec => spec.body.items[0].slots[0][1]), [300]);
+  assert.match(host.state().error, /读不到本机记账的用量/);
+  assert.equal(host.state().syncState, 'synced');
+  assert.deepEqual(kindsOf(host.published), [dayKind, todayKind]);
+  host.appUsage = [appBucketOf(at, 50)];
+  await host.sync();
+  assert.equal(host.state().error, null, '重算成功就清掉');
+});
+
+test('本机记账：插件桶读取失败不挡好友发布与旧来源撤回，发布状态照常 synced', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), old = '11111111-2222-3333-4444-555555555555';
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: old }));
+  const records = [{ author: AUTHOR, kind: todayKind, id: old, version: 1, local: false, body: buildTodayBody([bucket(at)], { now }) }];
+  const host = fake({ state, usage: [bucket(at)], records });
+  host.machine = 'machine-1';
+  host.usageCapabilities = { resourceUsage: true, bucketScope: true };
+  host.appUsage = Object.assign(new Error('宿主忙'), { code: 'internal' });
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(host.published.map(p => p.id), [`machine-1/${monthOf(at)}`, 'machine-1']);
+  assert.deepEqual(retracts(host), [[todayKind, old]], '旧来源照常撤回');
+  assert.equal(host.state().syncState, 'synced');
+  assert.equal(host.state().lastSyncAt, now);
+  assert.match(host.state().error, /读不到本机记账的用量/);
+});
+
+test('本机记账：历史回填按归档窗口用宿主已落库的桶重算，每次整份替换，旧口径不叠加', async t => {
+  freeze(t);
+  const at = startOfBucket(now), old = Date.UTC(2026, 1, 3, 4), stale = Date.UTC(2025, 11, 1);
+  const host = fake({ state: mkdir(t), usage: [bucket(at), tagged(at, GUEST), tagged(old, GUEST, { input: 20 }), tagged(stale, GUEST, { input: 99 })] });
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(meteredOf(host).map(spec => [spec.body.day, spec.body.items[0].slots.reduce((sum, slot) => sum + slot[1], 0)]), [['2026-02-03', 20], [dayOf(at), 1000]], '归档窗口（32 天前所在月初起）里的都补上，更早的不算');
+  host.usage = [bucket(at), tagged(at, GUEST, { input: 600 })];
+  await host.sync();
+  assert.deepEqual(meteredOf(host).map(spec => [spec.body.day, spec.body.items[0].slots[0][1]]), [[dayOf(at), 600]], '重算后整份换掉，不和上一份相加');
 });

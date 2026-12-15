@@ -150,7 +150,7 @@ const parse = text => { try { return JSON.parse(text); } catch { return null; } 
 
 /**
  * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
- * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
+ * `replicaTimeoutMs`：同空间副本单次 query / call 与本机事实交接（`commit-friend-facts`）至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
  * 给 { onAccord, start, stop, sync }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
@@ -194,7 +194,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     const signal = rootTerm.signal;
     const result = await commit.push({ servedRoot: ready(), peer, items, source, roundId }, live);
     signal.throwIfAborted();
-    live?.();
     const touched = new Set();
     result.results.forEach((outcome, i) => {
       if (outcome !== 'stored') return;
@@ -462,12 +461,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     flights.set(key, one);
     return one.done;
   }
-  // 同空间副本的一次 query / call：任期 signal 与 timeout 交给宿主；另在本地竞速，超时或任期中止就失败，不让无应答的副本一直占着单飞。
-  async function bounded(request, signal) {
+  // 副本同步和本机交接都把 signal 与 timeout 交给宿主，另在本地竞速，避免无应答时卡住队列。
+  async function bounded(request, { signal, timeout }) {
     let timer, abort;
     try {
       return await Promise.race([request(), new Promise((_, reject) => {
-        timer = setTimeout(() => reject(fail('unavailable', '同空间副本没有及时应答', 'unknown')), replicaTimeoutMs);
+        timer = setTimeout(() => reject(fail('unavailable', '好友事实同步没有及时应答', 'unknown')), timeout);
         abort = () => reject(interrupted());
         signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted) abort();
@@ -487,7 +486,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       return reconcile((op, input) => bounded(() => {
         const request = { ...input, expectedRoot };
         return op === 'push' ? coda.call(target, op, request, options) : coda.query(target, op, request, options);
-      }, signal),
+      }, options),
         { key, remotePeer: null, peer: null, signal, valid: () => replicas.has(entry.id) && eligible(replicas.get(entry.id)) });
     });
   }
@@ -612,9 +611,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           if (eligible(entry)) syncReplica(entry); else resumes.delete(`replica\n${entry.id}`);
         }, { scope: 'available' }));
         if (!store) return retract();
-        commit = createGraphCommit(coda, store);
+        commit = createGraphCommit(coda, store, bounded, replicaTimeoutMs);
         if (selfRoot) commit.bind(selfRoot, rootTerm.signal);
-        await commit.settled();
         interval = setInterval(() => { commit.retry(); publish(); syncReplicas(); syncLinks(); }, intervalMs);
         interval.unref?.();
         started = true;

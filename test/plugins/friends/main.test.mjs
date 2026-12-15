@@ -36,13 +36,13 @@ test('activate registers the policy and sharing handlers, the gateway operations
   t.after(deactivate);
   await activate(h.coda);
   await settled();
-  assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+  assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'models.announce', 'models.list', 'models.targets', 'models.unannounce',
     'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce']);
   // 转借：中转运行时的 execution-grant、transit-route 与 forget。
   assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['execution-grant', 'forget', 'transit-route'].map(name => `coda/agent-runtime@1/${name}`),
     ...['execution-grant', 'list-grants', 'lookup-request', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
-    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec',
+    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'friends/model-share@1/catalog', 'remote-exec/machine@1/exec',
     ...['scan', 'fetch', 'push', 'legacy-candidates'].map(name => `friends/graph-sync@1/${name}`)].sort());
   // 好友事实同步：原生客户端的具名服务与直连好友的隧道端点。
   assert.deepEqual(h.served, ['service graph-sync', 'tunnel graph-sync']);
@@ -50,8 +50,36 @@ test('activate registers the policy and sharing handlers, the gateway operations
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
     'friends/agent-bridge@1/session-v2', 'friends/agent-bridge@1/quota-summary', 'friends/agent-bridge@1/packet-claim', 'friends/agent-bridge@1/packet-budget',
-    'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
+    'friends/model-share@1/call', 'friends/model-share@1/use', 'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
+});
+
+test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent 网关', async t => {
+  const { coda, streams, operations } = await host(t);
+  t.after(deactivate);
+  const root = 'ed25519:' + '1'.repeat(64);
+  coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
+  coda.watch = async (kind, notify) => {
+    if (kind === 'coda/accord@1') notify({ type: 'ADDED', entry: { spec: { author: root }, status: { certificate: { root } } } });
+  };
+  let pending;
+  coda.call = async (_, op, input) => {
+    if (op === 'commit-friend-facts') {
+      pending = input;
+      return new Promise(() => {});
+    }
+  };
+  const stream = t.mock.method(coda, 'stream');
+  const activation = activate(coda);
+  await t.waitFor(() => activation, { timeout: 10_000 });
+  assert.equal(pending.phase, 'recover');
+  const share = stream.mock.calls.find(({ arguments: [kind, name] }) => kind === 'friends/session-share@1' && name === 'share').arguments[2];
+  const request = new Request('http://local/status?share=s&holder=h&kind=coda/thread@1&session=t');
+  coda.openStream = async (_, name) => new Response(name);
+  const response = await share(request, { caller: { friend: { rootAuthor: 'ed25519:' + '2'.repeat(64) } } });
+  assert.equal(await response.text(), 'friend-read');
+  assert.ok(streams.includes('friends/session-share@1/read'));
+  assert.ok(operations.includes('coda/agent-runtime-gateway@1/route'));
 });
 
 test('activation clears the retired Claude mirror cache and preserves other plugin state', async t => {
@@ -156,11 +184,11 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
   assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
-    ...['fetch', 'legacy-candidates', 'push', 'scan'].map(name => `friends/graph-sync@1/${name}`), 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
-    'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list',
+    ...['fetch', 'legacy-candidates', 'push', 'scan'].map(name => `friends/graph-sync@1/${name}`), 'friends/model-share@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+    'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'models.announce', 'models.list', 'models.targets', 'models.unannounce',
     'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
     'policy.get', 'policy.setKind', 'proxies.list', 'service graph-sync', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce',
-    'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch']);
+    'stream friends/model-share@1/call', 'stream friends/model-share@1/use', 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch']);
   deactivate();
 });
 

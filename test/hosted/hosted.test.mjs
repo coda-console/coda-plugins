@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import { ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, workEnvironmentBlueprintProblem } from '@coda-console/protocol/validate';
-import { createMockCoda } from '../../helpers/mock-coda.mjs';
-import { activate } from '../../../plugins/eggclaw-label/main.mjs';
-import manifest from '../../../plugins/eggclaw-label/package.json' with { type: 'json' };
-import { activate as isolate } from '../../fixtures/hosted-isolated/main.mjs';
-import isolated from '../../fixtures/hosted-isolated/package.json' with { type: 'json' };
+import { createMockCoda } from '../helpers/mock-coda.mjs';
+import { activate } from '../fixtures/hosted-label-sample/main.mjs';
+import manifest from '../fixtures/hosted-label-sample/package.json' with { type: 'json' };
+import recipe from '../fixtures/hosted-label-sample/recipe.json' with { type: 'json' };
+import { activate as isolate } from '../fixtures/hosted-isolated/main.mjs';
+import isolated from '../fixtures/hosted-isolated/package.json' with { type: 'json' };
 
-const dataset = 'eggclaw-label/dataset@1';
-const mark = 'eggclaw-label/mark@1';
+const dataset = 'hosted-label-sample/dataset@1';
+const mark = 'hosted-label-sample/mark@1';
 const key = digit => 'ed25519:' + digit.repeat(64);
 const owner = { subject: key('a'), owner: true };
 const b1 = { subject: key('1'), owner: false, hosted: true };
@@ -35,9 +35,8 @@ async function start(pkg = manifest, load = activate) {
 }
 
 test('配方只授予题面上的两个操作，页面和会话没有 mark 的原始读权限', async () => {
+  assert.equal(manifestProblem(manifest), null);
   assert.equal(ownedProtocolsProblem(manifest), null);
-  const readme = readFileSync(new URL('../../../plugins/eggclaw-label/README.md', import.meta.url), 'utf8');
-  const recipe = JSON.parse(readme.split('```json')[1].split('```')[0]);
   assert.equal(workEnvironmentBlueprintProblem(recipe), null);
   assert.deepEqual(recipe.slots ?? [], []);
   const operations = ['my-tasks', 'set-label'];
@@ -100,7 +99,7 @@ test('B1、B2 与机主共享两题，交错写同题、改答、重启仍各自
   }
   await check();
   host.close();
-  const restarted = await import('../../../plugins/eggclaw-label/main.mjs?restart');
+  const restarted = await import('../fixtures/hosted-label-sample/main.mjs?restart');
   await restarted.activate(host.coda);
   await check();
 });

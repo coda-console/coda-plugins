@@ -53,6 +53,7 @@ async function setup(t, seed = [init], onCommit) {
   const bind = root => sync.onAccord({ entry: { spec: { author: root }, status: { certificate: { root } } } });
   bind(A);
   await sync.start();
+  await sync.settled();
   async function call(op, fields, caller = hosted(), path = '/pair') {
     const input = { expectedRoot: A, peer: B, ...fields };
     const response = await service(new Request('http://local' + path, { method: 'POST', body: JSON.stringify({ v: 1, id: 'req', op, input }) }), { caller });
@@ -234,6 +235,16 @@ test('每来源最多两项在途，交接中途换寄宿身份不能写入', as
   assert.equal(store.used(B), 0);
 });
 
+test('交接完成后调用方身份再变，已生效的写入不会被报成失败', async t => {
+  const caller = hosted();
+  const { push, store, applied } = await setup(t, [init], ({ phase }) => {
+    if (phase === 'apply') caller.principal = hosted(C).principal;
+  });
+  assert.deepEqual((await push([accept], caller)).result.results, ['stored']);
+  assert.deepEqual(applied, [accept]);
+  assert.equal(store.foldPair(A, B).state, 'active');
+});
+
 test('旧绑定不能跨轮写，新轮以本机已签邀请为准，较旧确认不补建预留', async t => {
   const { push, scan, replica, store } = await setup(t, [init, fact(B, A, 'accept', 3, null)]);
   assert.deepEqual((await push([accept])).result.results, ['known']);
@@ -243,4 +254,18 @@ test('旧绑定不能跨轮写，新轮以本机已签邀请为准，较旧确�
   assert.equal((await push([close])).error.code, 'forbidden');
   assert.deepEqual((await push([fact(B, A, 'accept', 4, y)], { ...hosted(), roundId: y })).result.results, ['stored']);
   assert.equal(store.foldPair(A, B).roundId, y);
+});
+
+test('普通同步占满两个在途名额时关轮仍能进，关轮自己也只有两个名额；空批不走关轮', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { push, call } = await setup(t, [init], async ({ phase }) => {
+    if (phase === 'begin') { entered.resolve(); await release.promise; }
+  });
+  entered.promise.then(release.resolve);
+  const caller = hosted();
+  // 同一刻发出：交接一开始，后到的请求就会被「交接未就绪」挡掉，限流的名额只在这之前占着。
+  const replies = await Promise.all([accept, accept, accept, close, close, close].map(one => push([one], caller)));
+  assert.deepEqual(replies.map(reply => reply.result?.results[0] ?? reply.error.code),
+    ['stored', 'known', 'rate_limited', 'stored', 'known', 'rate_limited']);
+  assert.equal((await call('push', { items: [] }, caller)).error.code, 'invalid_input');
 });

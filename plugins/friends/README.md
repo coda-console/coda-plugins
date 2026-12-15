@@ -44,7 +44,7 @@ Claude SDK 的授权、借用和撤权见[把 Agent 借给好友](#把-agent-借
 
 **逐机移除**：好友在几台电脑上都有通道时，「连接详情」里有「从所有电脑移除…」：二次确认后只处理确认时列出的连接。单条移除或重新互认在途时，暂不能启动逐机移除。逐机移除时只锁住正在处理的连接，其他连接仍可单独操作。每次发送前核对好友、电脑和节点，跳过离线、已消失、已移除或仍在处理的连接，不追加新连接。最后按电脑列出移除数量、跳过和失败原因。移除成功的旧行在目录更新前不能再移除或互认，明确失败后可重新确认移除。同一台电脑的节点换绑给其他好友后，旧连接的移除状态和迟到回执不影响新好友的展示、授权、互认或移除。
 
-**统一填单**：授予会话只读、借出 Agent、授予远程执行、改范围、改展示名用同一张表单（`view/share-form.mjs`），发红包是它的红包分享码模式（`view/packet-form.mjs`）。
+**统一填单**：授予会话只读、借出 Agent、授予远程执行、分享模型（见「分享模型」）、改范围、改展示名用同一张表单（`view/share-form.mjs`），发红包是它的红包分享码模式（`view/packet-form.mjs`）。
 
 - **入口预填**：从好友详情开，授予对象已填好，可核对、可「更换」；从会话入口（`coda.args.sessionShare` 或 `context`）开，按会话目标上写明的持有机（`memberId` / `owner` / `machine`）预填会话，不默认取第一台，授予对象由人选；从「发红包」开，进入红包模式，「发新红包」与「已发记录」分两栏。
 - **资源选择器**：关键词实时搜索（搜索框不随列表重画重建），按持有机 ID 分组（两台电脑同名时，分组标题、选中的资源与底部确认栏的持有机都写成「名字 · ID 末 6 位」，不会混成一组），同名的条目带上可辨认的信息，不能选的在条目里写明原因（远程执行没打开、已授给 TA、对方尚未完成身份认证、这台上还没有已互认的通道）。
@@ -311,13 +311,13 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 `lib/graph-sync.mjs` 实现 `friends/graph-sync@1`，把好友事实库按 `claim` / `reserve` / `close` 三层 Head 做集合对齐。四条通路共用同一组操作：`scan`（`{ peer, cursor, limit }`，给 `{ reset: true }` 或 `{ reset: false, epoch, heads, nextCursor }`）、`fetch`（`{ peer, epoch, heads }`，按完整 Head 取原始记录，对不上的给 `null`）、`push`（`{ peer, items }`，逐条给 `stored`、`known`、`quota`、`out_of_scope`、`bad_record`、`bad_signature`、`cert_forbidden`），每次至多 32 条；事实库对每条推来的记录都重新验签。
 
-- **本机事实交接**。此版声明 Coda API Level 76 和 `coda/accord@1` 的 `graph-intake`。各通路的写入串行处理。预验后有可采纳项才向本机 `local` 调用 `commit-friend-facts`，等 `begin` 确认阻挡相关好友，再把事实、独立序号和按接收顺序采纳的增量一起提交到 SQLite。`apply` 确认 `ready` 后才答成功并触发对齐。`begin` 的 `peerKeys` 去重后按 ASCII 升序排列，旧批需调整时换新 `tx` 落盘再重放。若内核对 `begin` 返回 `invalid_input` 或 `idempotency_conflict` 且 `effects: none`，丢弃该批并返回错误，不推进序号，下次写入、周期对账或 `/pair` 触发恢复时直接全扫。其他交接失败保留待确认批，先重试原批。启动时先补交原批（仅有 `begin` 则交空批），再按当前根分页全扫 `recover`，换根作废旧交接。旧库原地补齐元数据。宿主首次明确返回 `not_found` 或 `unsupported` 时沿用原同步，不能据此开放工作台。寄宿准入由内核核验，插件的同步成功不代表获准寄宿。
+- **本机事实交接**。此版声明 Coda API Level 76 和 `coda/accord@1` 的 `graph-intake`。各通路的写入串行处理。预验后有可采纳项才向本机 `local` 调用 `commit-friend-facts`，等 `begin` 确认阻挡相关好友，再把事实、独立序号和按接收顺序采纳的增量一起提交到 SQLite。`apply` 确认 `ready` 后才答成功并触发对齐。`begin` 的 `peerKeys` 去重后按 ASCII 升序排列。若内核对 `begin` 返回 `invalid_input` 或 `idempotency_conflict` 且 `effects: none`，丢弃该批并返回错误，不推进序号，下次写入、周期对账或 `/pair` 触发恢复时直接全扫。其他交接失败保留待确认批，先重试原批。启动时在后台恢复，插件激活、会话分享和 Agent 网关无需等待。每次 `commit-friend-facts` 最多等 15 秒，超时按结果未知（`effects: unknown`）处理，交接保持未就绪，等待下次写入、周期对账或 `/pair` 触发恢复。恢复时先补交原批（仅有 `begin` 则交空批），再按当前根分页全扫 `recover`，换根作废旧交接。旧库原地补齐元数据。宿主首次明确返回 `not_found` 或 `unsupported` 时沿用原同步，不能据此开放工作台。寄宿准入由内核核验，插件的同步成功不代表获准寄宿。
 - **服务范围**。跟着本机 `coda/accord@1` 的 `local` 记录：状态里有个人根证书 `certificate`（非空对象），其 `root` 是合法公钥且等于 `spec.author`，证书的 `key`（本机机器钥匙）不是 `root`，本机就锚定这个个人根 `selfRoot`（没绑个人根时 `spec.author` 是机器公钥、`certificate` 为 `null`，不算），事实库只服务它。没绑个人身份或没有插件状态目录时，原生客户端的具名服务 `graph-sync` 答 `unavailable`，同空间协议操作则取决于持有机记录是否存在。有记录但没绑个人根时，先核验调用方是同空间的 `friends` 插件（否则答 `forbidden`），通过后答 `unavailable`。没有状态目录或启动失败时，撤回 `local` 记录后，同空间副本无法发现这台持有机，用旧 ID 调用也会由宿主在分发前返回 `not_found`。跨空间好友隧道在本机没绑个人身份时由宿主在握手阶段拒绝，走不到插件的 `authorize`。握手通过后，若插件没有事实库（如没有状态目录）、没有当前个人根或没有对应的直连链路，`authorize` 返回 `false`，对端收到 `denied`。这两种拒绝都不会建立隧道，也没有业务应答。有状态目录、且事实库与各项登记（协议操作、具名服务、隧道端点、`watch`）全部就绪后，本机才发布 `friends/graph-sync@1` 记录（key `local`，`spec` 为 `{ wire: 1, author: selfRoot 或 null }`），`selfRoot` 变了才重写；启动中途出错（含开库失败）就关库、撤回已做的登记，不发布、不对齐，也不影响插件其余功能；宿主跨重启保留上次发布的 `local` 记录，所以没有状态目录或启动失败时还会 `coda.delete` 撤回它，撤回失败则按对账周期重试，直到成功、确认记录不存在或插件停用。原生客户端按宿主空间快照（`snapshot?listing=2`）里 `provider` 为 `"friends"`、`spec.wire` 为 1 的这条协议记录找持有机；插件侧 `coda.watch('friends/graph-sync@1')` 给的条目用的是 `plugin` 字段（同为 `friends`），两边字段名不同。
 - **原生客户端：具名服务 `graph-sync`**。Mac / iPhone（`AccordFriendGraphSyncClient`）`POST /v1`，请求体至多 256 KiB（超了 413，除内部 `/pair` 外的其他路径 404，别的方法 405）。请求是 `{ v: 1, id, op, input }`，`op` 为 `scan`、`fetch`、`push`、`legacy-candidates`，`input.peer` 必须是 `null`；应答 HTTP 200 的 `{ v: 1, id, ok: true, result }` 或 `{ v: 1, id, ok: false, error: { code, effects } }`，`code` 只有 `invalid_input`、`forbidden`、`unavailable`，`effects` 只有 `none`、`unknown`；读不出 `id` 的给 HTTP 400。只认本机机主本人：调用方不能是插件或好友，`caller.principal.owner` 为 `true` 且 `subject` 等于 `selfRoot`，否则 `forbidden`。`push` 按本人提交（`source: "author"`）：只收 `selfRoot` 自己的 `claim` / `close`，新增键受配额限制（超了 `quota`）。
 - **纯客户端直连持有机**。客户端经 `/v1/calls`，宿主核验人证、节点绑定、当前本机 graph ID 和范围后，内部向 `graph-sync` 分发 `POST /pair`（上限 256 KiB）。使用与 `/v1` 相同的信封，`id` 为 requestId。宿主单独传 `caller = { local: true, principal: { subject: b, owner: false, hosted: true }, control, clientNode, roundId }`。后三项取自可信来源与邀请绑定。禁止从客户端直调服务或从请求体构造主体。机主、普通好友、插件、副本和未认证请求均不能经此入口访问。
   - 只收协议 6.63.0 的 `HostedScanInput`、`HostedFetchInput`、`HostedPushInput`，均须带 `expectedRoot: a, peer: b`，其余字段依次为 `cursor, limit`、`epoch, heads`、`items`。无锚根或交接未就绪答 `unavailable`。交接未就绪时，通过限流的请求会触发后台恢复，已排队或正在恢复时不重复触发，本次请求不等恢复完成。多传身份或来源等字段答 `invalid_input`。根、对端、绑定轮次不符，未获机主本轮已签邀请且未互认，查询第三方 Head 或 `legacy-candidates` 均答 `forbidden`。只返回 a↔b 双向事实，关轮后仅能补送或查回本轮墓碑。
   - `push` 固定为 `source: "hosted"`，逐项回执。只收 b 直签给 a 的本轮互补角色 claim、清空或本轮 close，冒名、第三人、错轮或关闭后再确认给 `out_of_scope`。自送 reserve 给 `bad_record`，旧声明给 `known` 且不补建预留。首次至多写一条当前声明，由库自动预留同轮关轮槽。超出首次限制或净增后该作者的 claim 与 reserve 超过 1024 槽给 `quota`。close 永久保留，删除同作者同轮预留，不占新声明预算。
-  - 同步按来源 `(control, clientNode)`、作者 b、整机同时限流，每分钟分别补充 60、60、600 次，突发 8、8、64。纯关轮另按每对、每来源每分钟各 8 次，重复记录去重。每节点最多 2 个请求在途。限流在写前返回 HTTP 429，信封中 `error = { code: "rate_limited", effects: "none" }`，请稍后重试。
+  - 同步按来源 `(control, clientNode)`、作者 b、整机同时限流，每分钟分别补充 60、60、600 次，突发 8、8、64。请求只含本对本轮 close 的纯关轮不占上面三个令牌桶，另按每对、每来源各自滚动 60 秒内至多 8 次计数，重复的 close 照样计数。普通请求每节点最多 2 个在途，纯关轮另有 2 个在途名额，不被普通请求占满。限流在写前返回 HTTP 429，信封中 `error = { code: "rate_limited", effects: "none" }`，请稍后重试。
 - **存量好友的待补签候选 `legacy-candidates`**。`{ peer: null, after, limit }`，从 Accord 好友行里挑已绑定个人根证书的好友通道（含邀请方 `node` 与加入方 `link`）：已绑定（`bound`）、已认证（`certified`）、无冲突、`node` 非空，对方根身份（`bindingAuthor ?? author`）与机器都是合法公钥、根身份不是本人也不是对方机器本身（裸机器绑定一律不算）的历史 joinLink 好友，按对方根身份聚合各条机器链路（按 `node`、`linkId`、`machine` 排序去重；邀请方一侧没有 `linkId`，给空字符串），候选按 `peerRoot` 升序分页，后面还有就给 `nextAfter`。这是纯只读投影：不写事实库，也绝不用机器钥匙代签 `coda/friend-claim` 或 `coda/friend-close`，补签只能由本人在客户端做。
 - **同空间多台：协议操作**。只认同空间本插件（`caller.plugin` 为 `friends`、不是好友）的调用，`push` 按副本（`source: "replica"`）收，配额不拦，离线分区恢复后三层都确定性收敛。本机 `watch` 同空间别台的 `friends/graph-sync@1` 记录（`spec.author` 填了的须与本机 `selfRoot` 相同），对每台单飞地做一轮双向对齐。同空间操作可带 `expectedRoot`，新版主动对齐每次都带上本机个人根，接收端在读写前与当前服务根核对，不一致就答 `forbidden`。仍接受旧版未带该字段的请求。旧端若拒绝新字段，不去掉它重试。对齐时先分页 `scan` 对方，每扫一页就 `fetch` 这页里本机缺的或 `(version, sig)` 更高的 Head 入库（中途 `reset`、`epoch` 变了或 `fetch` 有一项给 `null`（对方在 `scan` 与 `fetch` 之间更新了这个键）就从头再扫，至多重试 3 次，用完这一轮报错结束、不外推；`fetch` 的条数与所要的不符，或某项的层、种类、作者、键（`id`、`reserve` 的 `body.roundId` 须是字符串）、版本与签名不是所要的那个 Head，或拉回的记录有任何一条被拒收，即抛错结束这一轮、不再外推；每页校验结构，游标重复、非末页为空或 Head 没按 `(lane, author, id)` 严格递增即抛错结束这一轮），同时按同一 `(lane, author, id)` 顺序走本机的 Head，把落在这一页区间里、对方缺的或较旧的本机键记进待推，扫完连同本机尾部一起 `push` 过去。每批应答必须与推送条数一致且逐项为 `stored` 或 `known`，否则立即停止，不发下一批。没扫完但待推已攒到 1024 条，就先推这批、下一轮从头再扫。一轮至多扫 1024 页：扫不完就只记下续扫位置（`epoch`、游标、上一页末尾的键与待推的键，不留对方的 Head 与游标集合；写回前再核一遍任期与目标；至多记 256 个对方，记满了新来的不记、不挤掉别人没走完的续扫）正常结束、先不外推，下一轮接着扫，续扫中断时本轮新增的待推键不写回旧游标。续扫的首条须排在记下的末尾之后；调度时记着续扫位置的对方排在最前面，先走完、腾出空位。停用、换根、好友解绑、副本删除或不再可同步时，对应的续扫位置立即丢掉。对同空间副本的每次 `query` / `call` 把任期 `signal` 与 `timeout`（15 秒）交给宿主，本地也至多等 15 秒，超时或换根、停用即这一轮失败，不让无应答的副本一直占着单飞。本机有新事实（`stored`）后短防抖再对齐一轮，另有周期后台对账；停用时定时器、登记与事实库一并收起。
 - **跨空间直连好友：单跳隧道端点 `graph-sync`**。清单只声明好友隧道端点（`contributes.friendTunnels.endpoints`），不做中继。终点只放行上下文为 `friends-graph-sync-v1`、单跳直连（宿主给的来访信息里没有 `policy`，`hops` 缺省或为 1；经中继的多跳隧道必带 `policy`，一律拒绝）、来访根身份不是本人、且 `(根身份, 机器)` 是本机当前已绑定、已认证个人根证书、无冲突的好友通道（邀请方 `node` 与加入方 `link` 都算，裸机器绑定不算）的连接。一条连接上顺序一问一答多帧：每帧一行 JSON 加 LF（发送前按 UTF-8 字节检查，含 LF 至多 256 KiB，超限不写出并断开），每帧 30 秒内要到；对端结束写半边后本端结束。主动对齐时一轮只开一条隧道，`scan`、`fetch`、`push` 的各页都在这条上走，不会每页重拨撞上宿主的拨号限流。逐帧核对应答信封，各操作按协议声明校验结果。异常页或拒收会结束本轮，丢弃续扫位置，不再外推。范围钉死在 `{selfRoot, 对方根身份}` 这一对（`input.peer` 只能是 `null`、本人或对方），`scan` / `fetch` / `push` 都碰不到第三方好友的事实；`legacy-candidates` 一律 `forbidden`，不向对方泄露本机好友列表。本机个人证书有效时，好友列表变化、本机有和某位好友相关的新事实以及周期对账时，经 `coda.openTunnel` 主动拨这些直连好友机器，按同样的拉取再推送对齐这一对：外拨隧道同时至多 2 条（宿主单作者外拨上限 4，给 `friend-chat` 留余量），每轮从递增的轮转起点排队依次拨，好友再多也不会有链路长期轮不到；对方没升级、离线、没证书等失败静默跳过，不影响网关其余功能。
@@ -330,8 +330,8 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）与 `lend`（好友桥开六条流、撤权时 `forget`）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
-- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话与模型授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）；`model-router/source@1` 的 `read`（好友页列空间里可分享的模型来源，没装模型管理与路由就没有这部分，见「分享模型」）；`coda/plugin@1` 的 `read`（作网关发模型分享通知前，看本机装的 model-router 版本；好友页挑问 `models.targets` 的电脑时看各台的好友插件版本）。
+- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`、`friends/model-use-notice`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
 - 好友页读目录里的 `friends/machine@1`，Accord 的写（接受、互认、移除）在页面交互时发起；模块在 `activate` 时监听本机 Accord 记录（证书、好友表），用来刷新网关记录、写 `friends/machine@1`、证书恢复后冲洗待发队列。
@@ -364,3 +364,71 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 - 旧版单机会话共享（v1）照旧：列出、打开、撤销都不变，撤销交给签发它的那台（保留原目标与 ID，只清空受众；那台此刻读不出本机机器钥匙时报 `invalid_state`、不记请求账，不当成查无，钥匙恢复后同号重试照常撤）；收到的打开 `coda://shared-sessions/<授权 ID>?author=<编码后的机器公钥>`，经 `friends/session-share@1` 的 `local/read` 流、持有端 `share` 流转给本机 Accord 服务，接收端由持有机的拒绝区分撤销和拨号失败。
 - 历史裸机器绑定的远程执行旧授权仍留在原网关 B：在 B 上使用，撤权也只交给 B，不迁到持有机。
+
+### 分享模型
+
+空间里任何模型服务都能按引用分享给好友调用：机主在好友页按服务引用逐人授权，正本在服务真正的持有机 X 上，由 X 的宿主原生授权。目标是三种原生接口（`openai-completions`、`openai-responses`、`anthropic-messages`，记录 ID 是服务 UUID）的模型服务，持有机可以是空间里任一台；现有的 **Anthropic Messages** 模型来源（`model-router/source@1`）照旧可分享。不做额度、结算，也不记账——授权了就能调，撤权对下一次请求生效；API Key 不出持有机。
+
+```
+好友机 D 的 model-router → D 上 friends/model-share@1 的 call 流 → D 的 coda/accord@1 friend 流 → 网关 B：friends/model-share@1 的 use 流
+  → 单跳委托（delegateFriend: X）→ 持有机 X：目标记录的 friend-use 流 → X 的宿主按 coda/resource-grant@1 核好友的 rootAuthor → 上游
+```
+
+三机拓扑（下文的持有机 X 就是 A）：
+
+| 角色 | 要装什么 |
+| --- | --- |
+| 持有机 A（X） | 服务的持有机，可以是空间里任一台：**新宿主（Coda API Level 79）**，宿主原生的模型服务（或 0.6.0 及以上的 model-router 来源），配好 Key；授权正本在 A 的 `coda/resource-grant@1`（`{ kind, id, holder }`，能力 `model-use`，不带 conditions），不必装好友插件 |
+| 好友网关 B | **新宿主（API Level 79）与本版好友插件**；目标是 `model-router/source@1` 时另要装新版 model-router（0.6.0 及以上）：宿主委托定位前要认识它的完整协议定义（`friend-use` 流与 `model-use` 能力）。原生接口目标宿主自己认识。B 上不用配任何来源 |
+| 好友机 D | **本版好友插件与 model-router**（经下面「给本机 model-router 的接口」接入）；不配任何来源或 Key |
+
+- **授出**：好友详情「授予…」的统一表单里类型选「模型」，同时列出两种（界面上不分，只写名称、协议、机器，例如「Magpie · OpenAI Chat · Mac Studio」，按持有机分组、组内按协议排）：
+  - 空间里的原生模型服务：页面经一台在线、装了好友插件的电脑的模块 `models.targets` 读，模块调 `coda.modelServices.listPhysical()`，只留 Chat、Responses、Anthropic 三种接口，答 `[{ kind, id, holder, name, title, ref, location, local, offline }]`，不带地址与 Key。问哪台按空间里 `coda/plugin@1` 记下的好友插件版本排：0.40.0 及以上（声明了 `models.targets`）的在前、本机优先，读不到版本的在后，明确是旧版的不问；一台出错或没有回应就问下一台，都不成才写「读不到空间里的模型服务」。服务的持有机不在这一页的成员里（如只在网关上打开管理页）时，经空间机器目录（`coda/machine@1`）找到它补进成员（没装好友插件的成员，离线看机器记录与服务的 `offline`），选择器、签发、详情都直接对它；网关仍按好友通道选；
+  - 空间里启用的 Anthropic Messages 来源（`model-router/source@1`，没装 model-router 就没有这部分）。
+
+  一条也没有时，筛到「模型」写明原因；某一路读不到写在列表上面，页面其余照常。载入时按条目的资源种类向持有机探一次 `list`（`{ resource: { kind }, limit: 1 }`）：旧宿主（API Level 78）不认原生接口名，它的原生服务显示为不可签发，来源照常。持有机离线在绘制选择器与提交时都按此刻的机器状态重判；能不能签最终以持有机的答复为准。只授给经个人证书认证的好友（`rootAuthor`），裸机器绑定的不可选并写明原因。页面直接对条目的持有机 `holder` 调 `issue`（`{ resource: { kind: <接口名或 'model-router/source@1'>, id: <服务 UUID 或来源记录 ID>, holder: X }, subject: { kind: 'rootAuthor', key }, capability: 'model-use' }`，调用 id 就是 `requestId`）；查回（`lookup-request`）、核对（`get`）与撤销（`revoke`）也都只发给这台 X；结果不明的在保留窗口内按原 `requestId` 重发，「查回」问持有机的 `lookup-request`：命中即终态，明确查无是「结果无法确认」，持有机不可达仍「结果待确认」。直接成功、原 `requestId` 重试、查回命中三条路径共用一个收尾：先按授权号向持有机 `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，表单留着写明原因，只能「关闭」。
+- **发现通知（v2）**：落盘并向 X 核对仍有效后，经一台在线的、与 TA 有个人证书通道的网关 B 发 `models.announce`（`api` 与 `target` 就是这份授权的服务：原生服务的 `api` 是它的接口名，来源记录是 `anthropic-messages`；输入 `{ grantId, api, target: { kind, id, holder }, displayName, friend }`）：保留种类 `friends/model-use-notice`，B 的机器钥匙直签，ID 是授权号，受众恰是 TA 的根身份，`body: { v: 2, issuerRoot, grantId, api, target: { kind, id, holder }, capability: 'model-use', displayName, bridge }`（`bridge` 是 B 上桥记录的 ID）。`api` 与 `target` 须配得上：原生目标的 `kind` 就是 `api`；`model-router/source@1` 只配 `anthropic-messages`。目标是来源记录而 B 没装 0.6.0 及以上的 model-router（按本机 `coda/plugin@1` 记录的版本认）就拒发 `model_router_missing`；没绑个人证书、或和 TA 没有带个人证书的已互认通道也不发。页面按候选网关的顺序逐台试，试过的都缺新版 model-router 时表单写明「没有可用的网关：请在与该好友互认的机器上安装新版 model-router」（补发时写在那一行上）。它只是发现投影，不是授权表：任何准入都不读它。
+- **v1 兼容**：早先的 v1 通知 `body: { v: 1, issuerRoot, grantId, holder, source, capability, sourceName, bridge }` 照认，`models.list` 列出（发出的 `announced` 与收到的 `received`）时一律规范化成 v2 字段：`api: "anthropic-messages"`、`target: { kind: "model-router/source@1", id: <source>, holder }`、`displayName: <sourceName>`，`v` 保留原值；撤回时保留 v1 原内容。好友页读各台 `models.list` 回包时也照同样的规则规整（`view/model-adapter.mjs`），发出、收到两路都认新旧两种形状，同一轮里混着旧版（0.38.0）与新版机器的回包照常画。只认 v1 的旧接收端（要 `body.v` 为 1、顶层有 `holder` / `source`）见到 v2 就忽略。收到的一方要求签它的机器钥匙正是本机连到 `issuerRoot` 的个人证书通道那一头，按（签发人根身份, 授权号）只列一次。
+- **列出与撤销**：好友详情的「分享给 TA 的模型」读各台在线持有机 `coda/resource-grant@1` 上 `model-use` 的授权（三种接口与 `model-router/source@1` 按资源种类各读各的，原生服务与来源的授权同列，含已撤销、已过期；状态以持有机正本为准。旧宿主不认原生种类时只读来源授权，照列照撤，不算读取失败；别的原因只有几种没读成的，读成的照列，没读成的那几种按读取故障报，上次读到的行留着标「持有机离线 / 状态待核实」），状态有可用、发现同步待补（看不到网关发过的通知，可补发、可撤销）、持有机离线、已撤销、已过期；持有机这次读不到（离线、出错）时留着详情里上次读到的授权行，没撤、没过期的标「持有机离线 / 状态待核实」。「TA 分享给我的模型」列收到的通知；有电脑的通知读取失败或只读到截断的一页（首次就读不到也一样）时写「未读全」，不说「TA 还没有授给你模型」。撤销只发给持有机，确认就生效；之后请各台在线网关尽力撤回通知（`models.unannounce`，同一 ID、保留原内容、受众为空）。
+- **网关 B 的桥**：`friends/model-share@1` 的记录 key 是 `local`，流 `use`（在 `friendStreams` 里对好友开放，只这一条）。只收好友的请求，目标只认三种原生接口名与 `model-router/source@1`，流固定是 `friend-use`。定位参数（查询串）`holder`（持有机 ID）、`kind`、`id`；旧请求的 `holder` + `source`（`kind` 只许缺省或 `model-router/source@1`，不能同时给 `id`）照认；`stream` 给了只许是 `friend-use`。`holder` 与目标 ID 须是 UUID，校验后全部剥离，其余查询参数照转。按目标协议预检路径（基址不含 `/v1`），最终白名单在持有机宿主：
+
+  | 目标 | 放行 |
+  | --- | --- |
+  | `openai-completions` | `GET /models`、`POST /chat/completions` |
+  | `openai-responses` | `GET /models`、`POST /responses` |
+  | `anthropic-messages`、`model-router/source@1` | `POST /messages`、`POST /messages/count_tokens`、`GET /models` |
+
+  别的路径 `400`、方法不对 `405`，错误体按目标协议的形状（OpenAI `{ error: { type, code, message } }`，其余 Anthropic `{ type: "error", error: { type, message } }`）。不读 `caller.friend.rootAuthor`（普通好友入站不带它）：好友身份由宿主从已验证的入站上下文放进委托，持有机硬性核验。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`，调用方的鉴权头一律不转；请求体与应答（含 SSE）流式透传，应答头由宿主按白名单带回（含 `Retry-After`）；持有机连不上答 `holder_offline`，持有机的准入拒绝（`forbidden`、`revoked`）原样带回。桥不存授权、不记用量、不缓存任何正本。
+
+#### 给本机 model-router 的接口（好友机 D）
+
+D 上的好友插件不再自己提供本机模型服务（一期的回环代理与 `contributes.modelProviders` 的 `friend` 已删除），改在本机同一条 `friends/model-share@1` 记录（key `local`）上给本机 model-router 两个窄接口（`lib/model-proxy.mjs`），由它统一接进路由：
+
+- **权限组**：`friends/model-share@1` 的 `local-router`（`operations: ["catalog"]`、`streams: ["call"]`）。两项都不进 `friendStreams`。插件里再硬性核调用方：只认 `caller.plugin` 是 `model-router`、`caller.machine` 正是这条记录的 owner（本机）、不是好友、不是委托好友、不是客户端的请求；页面、客户端、别的插件、同空间别的机器上的 model-router 一律 `forbidden`（`effects: none`），什么也不读不转。
+- **目录 `catalog`**（safe 操作，输入 `{}`）：答 `{ revision, truncated, leaves: [{ id, api, displayName, issuerRoot, models: [{ id, upstream, displayName }] }] }`。每次调用都重读收到的通知并逐个经好友通道读目标的 `GET /models`。叶子按已确认的型号快照建，型号只用来填充：持有机答了有效的空列表，叶子照常出现、`models: []`；从没读成的目标暂不可用，不出叶子。型号的 `displayName` 取上游可选的显示名，不是字符串就用上游型号 ID。`revision` 随型号集合变；`truncated` 是收到的通知列表没读全。
+- **叶子 ID**：（签发人根身份, `target.kind`, `target.id`, `target.holder`, `api`）以 `\0` 连接后 SHA-256 的前 16 位十六进制，不随显示名、授权号变。**型号 ID** 一律是 `<叶子 ID>/<上游原 ID>`：一个 ID 永远只指那一个目标，目标撤回后答 `404`，哪怕另一位好友的目标有同名型号也不改绑。同一叶子有几条通知（不同授权号）时按键序只认第一条给出的同名型号。
+- **调用 `call`**（http 流）：`POST <协议路径>?leaf=<叶子 ID>`，协议路径是 `/chat/completions`（openai-completions）、`/responses`（openai-responses）、`/messages`、`/messages/count_tokens`（anthropic-messages，含来源记录目标），请求体顶层 `model` 是这片叶子的型号 ID。目录里没有这个型号时当场对齐一次再找。按通知选本机连到**签这条通知的那台网关**的通道（已互认、个人证书认证、更新的在前），开 `coda/accord@1` 的 `friend` 流到 B 桥的 `use`；没打通（`not_found`、`peer_offline`、`service_unavailable`）换下一条。定位参数由通知填入（来源记录目标用 `holder` + `source`，照顾只认旧参数的网关；原生目标用 `holder` + `kind` + `id`），调用方给的 `leaf` 与定位名一律剥离，其余查询参数照转。请求体只把顶层 `model` 的值改回上游原 ID，其余原文逐字节照发（大整数、嵌套对象里同名的 `model`、转义、空白都不动）。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`；应答（含 SSE、`Retry-After`）原样流式带回。
+- **型号读取**：Anthropic 按游标翻页（`limit=1000`、`after_id=<上一页的 last_id>`，至多 10 页）；OpenAI 两种只读一页（`has_more` 为真算未读全）。读取失败（非 2xx、应答形状不对、超时、通道不通）保留这个目标上一次确认的快照；从没读成的暂不可用、不列，也不当成空列表；只有有效的空列表才清空。翻到页数上限、或 `has_more` 为真却没有可用的 `last_id` 算「未读全」：读到的加上快照里这次没读到的一起留着，并写插件日志。每个目标一轮限时 10 秒，到时取消它的流；一个目标挂住不拖住别的。
+- **撤销**：只按**完整**的通知列表判缺席：读到的通知列表被截断时只增改、不删。持有机明确答 `revoked` 的当场移除、不再去问它。
+- **错误**（按路径所属协议的形状：OpenAI `{ error: { type, code, message } }`，Anthropic `{ type: "error", error: { type, message } }`）：
+
+  | 情形 | 状态 | `code`（OpenAI） |
+  | --- | --- | --- |
+  | 持有机拒绝（`forbidden`、`revoked`） | 403 `permission_error` | `forbidden` / `revoked` |
+  | 网关都连不上、持有机连不上 | 503 `api_error` | `gateway_unreachable` / `holder_offline` / … |
+  | 型号不在目录、当场刷新目录也失败 | 连不上 503，别的 502 `api_error` | 原错误码 |
+  | 未知叶子或型号 | 404 `not_found_error` | `model_not_found` |
+  | 未知路径 | 404 `not_found_error` | — |
+  | `leaf` 缺或畸形 | 400 | `invalid_leaf` |
+  | 请求体不是 JSON 或缺 `model` | 400 | `invalid_body` |
+  | 路径与叶子的协议不配 | 400 | `wrong_api` |
+  | 不是 POST | 405 | — |
+  | 别的失败 | 502 `api_error` | 原错误码 |
+
+  调用方不对是在开流前抛 `forbidden`（`effects: none`），不是 HTTP 应答。
+
+| 机器 | 装什么 | 做什么 |
+| --- | --- | --- |
+| 持有机 A（X），空间里任一台 | 新宿主（API Level 79）；原生模型服务，或 model-router 0.6.0 及以上的来源 | 授权正本（`coda/resource-grant@1`），按好友根身份放行 `friend-use`，Key 不出 A |
+| 好友网关 B | 新宿主（API Level 79）+ 好友插件 0.40.0 及以上（来源记录目标另要 model-router 0.6.0 及以上，不配来源） | 发、撤发现通知；桥 `friends/model-share@1` 的 `use` 单跳委托到 A |
+| 好友机 D | 好友插件 0.40.0 及以上 + model-router | 本机 model-router 经 `catalog` / `call` 调用收到的分享 |

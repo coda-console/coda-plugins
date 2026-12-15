@@ -1,6 +1,6 @@
 // 造目录里 token-board/usage@1 的记录条目（页面 watch 到的样子 `{ owner, location, local, id, version, spec }`）：本机用量、这台的状态、镜像来的签名记录。
 // 记录体用真的 buildArchiveBodies、buildTodayBody 造，和模块写出去的一致。
-import { buildArchiveBodies, buildTodayBody } from '../../../plugins/token-board/lib/usage.mjs';
+import { buildArchiveBodies, buildMeteredBodies, buildTodayBody } from '../../../plugins/token-board/lib/usage.mjs';
 
 export const A = `ed25519:${'a'.repeat(64)}`, B = `ed25519:${'b'.repeat(64)}`, C = `ed25519:${'c'.repeat(64)}`;
 export const DAY = Date.UTC(2026, 10, 20);
@@ -14,8 +14,8 @@ let count = 0;
 const entry = (machine, spec) => ({ owner: machine.id, location: machine.name, local: machine.id === 'x', id: `record-${++count}`, version: String(count), spec });
 
 // 一台的状态记录。
-export const stateOf = (machine, { author = null, share = true, syncState = 'synced', lastSyncAt = null, error = null, withdrawal = null, friends = [] } = {}) =>
-  entry(machine, { record: 'state', share, syncState, lastSyncAt, error, withdrawal, author, friends });
+export const stateOf = (machine, { author = null, share = true, syncState = 'synced', lastSyncAt = null, error = null, withdrawal = null, friends = [], provider } = {}) =>
+  entry(machine, { record: 'state', share, syncState, lastSyncAt, error, withdrawal, author, friends, ...(provider === undefined ? {} : { provider }) });
 
 // 一台的本机用量记录（月块日归档与 48 小时曲线两条）：author 是写它时的作者，legacy 是这台已弃用的旧来源 ID。
 export const usageOf = (machine, { author, sourceId, buckets, legacy = [], now = NOW, month = '2026-11' }) => [
@@ -42,3 +42,7 @@ export const lendingOf = (machine, body) => entry(machine, { record: 'lending', 
 // 提供机本地的 coda/resource-usage 回执（消费方根签，目录里去掉了 audience）与本机插件的显示名。
 export const resourceUsageOf = (machine, record) => entry(machine, { record: 'resource-usage', ...record });
 export const pluginsOf = (machine, names) => entry(machine, { record: 'plugins', names });
+
+// 一台的本机记账（访客的 Agent 轮次与插件自报桶，buildMeteredBodies 造）：owner 是这台的机主身份，author 是写它时的本机作者。
+export const meteredOf = (machine, { author = null, sourceId, owner = author, buckets }) =>
+  buildMeteredBodies(buckets, { provider: sourceId, owner }).map(({ body }) => entry(machine, { record: 'metered', author, sourceId, body }));
