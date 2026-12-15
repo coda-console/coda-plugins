@@ -376,6 +376,67 @@ test('按型号授权 · 签发：原生服务带 conditions——全部型号�
   ]);
 });
 
+test('宿主自动发通知 · Level 80（原生服务授权读出带 conditions）：签发、查回命中都核对现态、有效才给回 info，不发 v2；撤销与撤回通知也不动；Level 79 与来源记录照旧发', async () => {
+  const native = (grantId, over = {}) => modelGrant(grantId, { resource: { kind: CHAT, id: SVC, holder: 'mac-b' }, ...over });
+  const f = fixture({ replies: { 'models.announce': input => ({ grantId: input.grantId, state: 'announced' }), 'models.unannounce': input => ({ grantId: input.grantId, state: 'retracted' }) } });
+  const b = f.members[1], a = f.members[0];
+  const coda = pageCoda({ calls: { issue: input => native('g80', { conditions: input.conditions }), revoke: native('g80', { state: 'revoked', conditions: {} }) },
+    queries: { get: ({ grantId }) => native(grantId), 'lookup-request': { status: 'found', operation: 'issue', outcome: { result: native('g81', { conditions: { models: ['gpt-x'] } }) } } } });
+  const target = { kind: CHAT, id: SVC, name: 'Magpie' };
+  const issued = await models.grant({ member: b, members: f.members, friend: f.pal, target, conditions: {}, requestId: 'r-80' }, f.ask, coda);
+  assert.deepEqual([issued.grantId, issued.info, issued.notice, issued.announcedBy], ['g80', '好友的 Coda 升级后，会在模型服务列表里直接看到这项服务，勾上就能用', undefined, undefined]);
+  const found = await models.lookup({ member: b, requestId: 'r-81', issued: { members: f.members, friend: f.pal, name: 'Magpie' } }, f.ask, coda);
+  assert.equal(found.outcome.info, issued.info);
+  assert.deepEqual(coda.log.queries.map(([, op]) => op), ['get', 'lookup-request', 'get'], '签发与查回命中都先向持有机核对现态');
+  assert.equal((await models.revoke({ member: b, grant: native('g80', { conditions: {} }), requestId: 'r-82' }, coda)).state, 'revoked');
+  models.retract({ members: f.members, grant: native('g80', { conditions: {} }) }, f.ask);
+  models.retract({ members: f.members, grant: native('g80', { conditions: { models: ['gpt-x'] } }) }, f.ask);
+  assert.deepEqual(f.asked, [], '一条 v2 通知都没发、没撤');
+  assert.equal(models.hostAnnounces(native('g80', { conditions: {} })), true);
+  assert.equal(models.hostAnnounces(native('g79')), false, 'Level 79 或判断不了（不带 conditions）');
+  assert.equal(models.hostAnnounces(modelGrant('gs')), false, '来源记录不带 conditions');
+  // Level 79：回执不带 conditions，照旧核对、发通知、撤回。
+  const old = pageCoda({ calls: { issue: input => native('g79', { resource: input.resource }) }, queries: { get: ({ grantId }) => native(grantId) } });
+  const legacy = await models.grant({ member: b, members: f.members, friend: f.pal, target, requestId: 'r-79' }, f.ask, old);
+  assert.ok(['mac-a', 'mac-b'].includes(legacy.announcedBy));
+  assert.equal(legacy.info, '好友用的是新版 Coda 时，要等这台持有机升级后才能直接使用；旧版好友仍可经 model-router 使用');
+  assert.deepEqual(f.asked.map(([, type]) => type), ['models.announce']);
+  models.retract({ members: [a, b], grant: native('g79') }, f.ask);
+  assert.deepEqual(f.asked.filter(([, type]) => type === 'models.unannounce').map(([id]) => id), ['mac-a', 'mac-b'], 'Level 79 照旧请各台撤回');
+  // 来源记录：即使宿主是 Level 80，来源的通知照旧。
+  const source = pageCoda({ calls: { issue: input => modelGrant('gs1', { resource: input.resource }) }, queries: { get: ({ grantId }) => modelGrant(grantId) } });
+  await models.grant({ member: a, members: f.members, friend: f.pal, target: { kind: SOURCE, id: SRC, name: 'Claude 主力' }, requestId: 'r-s' }, f.ask, source);
+  assert.equal(f.asked.filter(([, type]) => type === 'models.announce').length, 2);
+});
+
+test('宿主自动发通知 · 签发回执丢失期间授权被撤销：查回拿到 active 回执，仍按持有机此刻的状态核对——已撤销就不给 info（不显示成功说明），Level 80 与 Level 79 一样', async t => {
+  for (const conditions of [{}, undefined]) {
+    const grantOf = over => modelGrant('g1', { resource: { kind: CHAT, id: SVC, holder: 'mac-b' }, ...(conditions ? { conditions } : {}), ...over });
+    const one = issuing(t, { issue: unknownWrite, get: () => grantOf({ state: 'revoked', revokedAt: 5 }), lookup: () => ({ status: 'found', operation: 'issue', outcome: { result: grantOf() } }) });
+    const entry = await one.submit();
+    await one.writes.lookup(entry.pending.requestId);
+    assert.deepEqual([entry.pending.state, entry.pending.outcome.state, entry.pending.outcome.info], ['done', 'revoked', undefined], JSON.stringify(conditions));
+    assert.match(entry.pending.outcome.notice, /已撤销/);
+    assert.deepEqual(one.announced(), []);
+  }
+});
+
+test('宿主自动发通知 · 投影：带 conditions 的原生授权一律可用（不看页面发的通知、没有补发）；不带的（Level 79）与来源记录没通知照旧待补；收到的原生旧 v2 通知不成行，只给好友标 nativeNotices', () => {
+  const f = fixture();
+  const native80 = modelGrant('g80', { resource: { kind: CHAT, id: SVC, holder: 'mac-a' }, conditions: {} }), native79 = modelGrant('g79', { resource: { kind: CHAT, id: SVC2, holder: 'mac-a' } });
+  const nativeIn = { v: 2, issuerRoot: PAL, grantId: 'gi1', api: CHAT, target: { kind: CHAT, id: SVC, holder: 'their-a' }, capability: 'model-use', displayName: 'TA 的服务', bridge: 'br', from: PAL, gateway: PAL_B, channel: { node: 'b1', peerNode: null } };
+  const sourceIn = { ...nativeIn, grantId: 'gi2', api: ANTHROPIC, target: { kind: SOURCE, id: SRC, holder: 'their-a' }, displayName: 'TA 的来源' };
+  const reads = { 'mac-a': { modelGrants: { grants: [native80, native79, modelGrant('gs')], titles: {} } }, 'mac-b': { models: { announced: [], received: [nativeIn, sourceIn], truncated: false } } };
+  const { friends } = projectResources({ members: f.members, friends: f.friends, reads });
+  const mine = friends.find(g => g.key === f.pal.key);
+  assert.deepEqual(mine.out.model.map(r => [r.grantId, r.status, r.actions]).sort(), [['g79', 'catalog_pending', ['revoke', 'announce']], ['g80', 'active', ['revoke', 'restrict']], ['gs', 'catalog_pending', ['revoke', 'announce']]]);
+  assert.equal(mine.out.model.find(r => r.grantId === 'g80').raw.discovery, undefined);
+  assert.deepEqual(mine.in.model.map(r => r.grantId), ['gi2'], '原生接口的旧通知不成行');
+  assert.equal(mine.nativeNotices, true);
+  const none = projectResources({ members: f.members, friends: f.friends, reads: { 'mac-b': { models: { announced: [], received: [sourceIn], truncated: false } } } });
+  assert.equal(none.friends.find(g => g.key === f.pal.key).nativeNotices, false);
+});
+
 test('按型号授权 · 改范围：update-scope 只发给持有机（{ grantId, conditions }，调用 id 即 requestId），给回持有机答的授权；持有机明确拒绝是 refused', async () => {
   const f = fixture();
   const answered = modelGrant('g1', { resource: { kind: CHAT, id: SVC, holder: 'mac-b' }, conditions: { models: ['b-model', 'a-model'] }, updatedAt: 9 });

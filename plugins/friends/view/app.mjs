@@ -1106,6 +1106,8 @@ const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], [
 const TYPES = ['session', 'agent', 'exec', 'model'];
 // 收到的模型分享通知有电脑读不到或只读到截断的一页。
 const MODELS_UNREAD = '未读全：有电脑的模型分享通知读取失败或列表被截断，TA 分享给我的模型列不出来不等于没有';
+// 好友旧的原生接口发现通知不再列成可用来源：新版 Coda 直接把原生模型服务挂进模型服务列表。
+const NATIVE_MODELS_NOTE = '原生模型分享由 Coda 直接挂到模型服务列表';
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
 function drawResources(d, f) {
@@ -1124,7 +1126,8 @@ function drawResources(d, f) {
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
   // 没动过方向的：我授给 TA 是空的、TA 授给我有东西，就先看后者。
-  if (!d.dirChosen) d.dir = !total('out') && total('in') ? 'in' : 'out';
+  const native = [mine, ...legacy].some(group => group?.nativeNotices);
+  if (!d.dirChosen) d.dir = !total('out') && (total('in') || native) ? 'in' : 'out';
   const dir = d.dir, types = d.filter === 'all' ? TYPES : [d.filter];
   const rowsOf = group => types.flatMap(type => (group ? group[dir][type] : []).map(row => ({ type, row })));
   const block = rowsByType => types.map(type => {
@@ -1132,6 +1135,7 @@ function drawResources(d, f) {
     if (!rows.length && d.filter === 'all') return null;
     return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
       h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
+        : type === 'model' && dir === 'in' && native ? NATIVE_MODELS_NOTE
         : type === 'model' && dir === 'in' && modelsUnread ? MODELS_UNREAD
         : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
@@ -1149,10 +1153,12 @@ function drawResources(d, f) {
       onclick: e => openManualShare({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
     loading ? h('p', { class: 'empty' }, '正在读取…') : empty
-      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西')) : block(mineRows),
+      ? (dir === 'in' && native ? [h('ul', { class: 'glist' }, emptyRow(NATIVE_MODELS_NOTE)), unread] : unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西'))) : block(mineRows),
     legacy.map(group => (rowsOf(group).length ? h('div', { class: 'legacy' }, h('h4', { class: 'sub-head' }, `单机旧授权 · 在 ${machineName(group.key.split(':a:')[0])} 上`),
       h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group))) : null)),
     empty ? null : unread,
+    // 空态与模型分组的空行里已经写了这句；有别的行时补在列表下面。
+    dir === 'in' && native && !empty && (d.filter === 'all' || mineRows.some(one => one.type === 'model')) ? h('p', { class: 'hint' }, NATIVE_MODELS_NOTE) : null,
     h('details', { class: 'ops', open: d.opsOpen, ontoggle: e => {
       if (e.target.open === d.opsOpen) return;
       d.opsOpen = e.target.open;

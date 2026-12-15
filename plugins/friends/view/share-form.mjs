@@ -653,8 +653,10 @@ export function createShareForm(env) {
   function settle(entry) {
     const { state } = entry.pending;
     // 模型授权已落盘、却没发通知（持有机上已撤或过期、核对不了、没有可用的网关）：表单留着如实写出原因，只能关闭。
-    if (state === 'done' && !entry.pending.outcome?.notice) { f.succeeded = true; close(); return; }
-    if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, problem: { text: entry.pending.outcome.notice } });
+    // 带 `info` 的（模型授权成了，写明好友那边怎么用）：表单留着显示它，只能关闭；带 `notice` 的优先写原因。
+    const outcome = entry.pending.outcome;
+    if (state === 'done' && !outcome?.notice && !outcome?.info) { f.succeeded = true; close(); return; }
+    if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, ...(outcome.notice ? { problem: { text: outcome.notice } } : { notice: outcome.info }) });
     // 全部型号带 {} 被不确定的持有机（没有只读信号）答 invalid_input：Level 80 不会因 {} 拒绝，可能是不认条件的 Level 79，不带 conditions 重签一次
     // （范围不变；这次成了，回执就是 Level 79 的信号）。指定型号被拒绝照常写出原因，不改范围重签；也不因此把整台记成旧宿主。
     else if (state === 'failed' && unsureBare(entry.error)) { f.model.bare = true; f.entry = null; submit(); return; }

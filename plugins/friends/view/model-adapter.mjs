@@ -5,6 +5,11 @@
 //   先按授权号向 A `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，给回的结果带 `notice` 让表单如实写出。
 // - 落盘后经一台己方在线的好友网关 B 发发现通知（models.announce，friends/model-use-notice）：没发出去不影响 A 上已生效的授权；
 //   撤销确认生效后请各台在线网关尽力撤回（models.unannounce）。通知只是让好友看得见入口，准不准只看 A 上的正本。
+//   例外：持有机支持按型号授权（Level 80 起）时，原生接口授权的签发、改范围、撤销由宿主自动发 coda/model-use-notice（v3）给被授权人，好友的宿主直接把服务挂进他的模型服务列表，
+//   这里不再发 v2 通知、不撤回、也不补发（hostAnnounces，读到的授权带 conditions 即是；Level 79 或判断不了时照旧发 v2）。来源记录（model-router/source@1）的通知照旧。
+//   签发的收尾一律先向持有机 get 核对现态，仍有效才显示成功说明。
+//   持有机是 Level 79 时只服务旧版好友（friends 0.40.x + model-router）：这一版的好友机不再接收原生接口的 v2 通知，所以签发后表单写明这一点（OLD_HOST_NOTICE）。
+//   friends/model-share@1 的网关桥 `use` 里原生接口的部分（二期兼容路径）下一版退役；来源记录（一期）照旧。
 // - 可分享的模型：原生模型服务由一台在线、装了好友插件的电脑的模块经 coda.modelServices.listPhysical() 列出（models.targets，只要上面三种接口，
 //   不带地址与 Key）：按空间里 coda/plugin@1 记下的好友插件版本，声明了 models.targets（0.40.0 起）的在前、本机优先，明确是旧版的不问，一台问不成就问下一台。
 //   原生服务的持有机不在这一页的成员里（如只在网关上打开）时经空间机器目录找到它，`join` 补进成员（没装好友插件的成员），列出、签发、详情都直接对它。
@@ -43,7 +48,12 @@ export const apiText = api => API_TEXT[api] ?? api;
 export const NO_GATEWAY = '没有可用的网关：请在与该好友互认的机器上安装新版 model-router';
 // 网关没装带 friend-use 流的 model-router 时 models.announce 的拒绝码（lib/model-share.mjs 的 ROUTER_MISSING）。
 const ROUTER_MISSING = 'model_router_missing';
-const STATE_NOTICE = { revoked: '授权已签发，但它在持有机上此刻已撤销：没有发发现通知', expired: '授权已签发，但它在持有机上此刻已过期：没有发发现通知' };
+const HOST_NOTICE = '好友的 Coda 升级后，会在模型服务列表里直接看到这项服务，勾上就能用';
+// Level 79 或判断不了的持有机：v2 通知只有旧版好友（friends 0.40.x + model-router）认。
+const OLD_HOST_NOTICE = '好友用的是新版 Coda 时，要等这台持有机升级后才能直接使用；旧版好友仍可经 model-router 使用';
+const STATE_TEXT = { revoked: '已撤销', expired: '已过期' };
+/** 这份授权的发现通知由持有机的宿主自动发（Level 80 起的原生模型服务授权，读出来带 conditions）：页面不再发 v2 通知、不撤回、不补发。 */
+export const hostAnnounces = grant => MODEL_APIS.includes(grant.resource?.kind) && grant.conditions !== undefined;
 const book = holder => ({ kind: RESOURCE_GRANT, id: holder });
 const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
 const refusal = (message, code) => Object.assign(new Error(message), { code, refused: true });
@@ -236,13 +246,16 @@ export async function announce({ members, friend, grant, name }, ask) {
   return { announcedBy: unknown ? undefined : null, ...(tried.length && missing === tried.length ? { notice: NO_GATEWAY } : {}) };
 }
 
-// 签发的收尾：按授权号向持有机核对它此刻的状态，仍有效才发通知（见文件头）。
+// 签发的收尾：按授权号向持有机核对它此刻的状态，仍有效才往下走（见文件头）：宿主自动发通知的（hostAnnounces）不发 v2，带 `info` 告诉机主好友那边怎么看到；\n// 其余发 v2 通知，原生接口发出去了另带 `info`（OLD_HOST_NOTICE）。已撤销、已过期或核对不了的不发、不带 `info`，只带 `notice`。
 async function settle({ member, members, friend, name, grant }, ask, coda) {
+  const host = hostAnnounces(grant), skipped = host ? '' : '：没有发发现通知';
   let now;
   try { now = await coda.query(book(member.id), 'get', { grantId: grant.grantId }); }
-  catch (error) { return { ...grant, announcedBy: undefined, notice: `授权已签发，但核对不了它此刻的状态（${error.message}）：没有发发现通知，可在好友详情里补发` }; }
-  if (now.state !== 'active') return { ...now, announcedBy: null, notice: STATE_NOTICE[now.state] };
-  return { ...now, ...await announce({ members, friend, grant: now, name }, ask) };
+  catch (error) { return { ...grant, announcedBy: undefined, notice: `授权已签发，但核对不了它此刻的状态（${error.message}）${skipped}${host ? '' : '，可在好友详情里补发'}` }; }
+  if (now.state !== 'active') return { ...now, announcedBy: null, notice: `授权已签发，但它在持有机上此刻${STATE_TEXT[now.state]}${skipped}` };
+  if (host || hostAnnounces(now)) return { ...now, info: HOST_NOTICE };
+  const sent = await announce({ members, friend, grant: now, name }, ask);
+  return { ...now, ...sent, ...(sent.announcedBy && MODEL_APIS.includes(now.resource.kind) ? { info: OLD_HOST_NOTICE } : {}) };
 }
 
 /**
@@ -263,8 +276,9 @@ export const updateScope = ({ member, grant: held, conditions, requestId }, coda
 /** 撤销：只发给持有机 A，A 答已撤即生效（撤回通知在撤销确认后由页面调 retract）。 */
 export const revoke = ({ member, grant: held, requestId }, coda) => write(coda, member.id, 'revoke', { grantId: held.grantId }, requestId);
 
-/** 撤销确认生效之后：请此刻在线、装了好友插件的各台尽力撤回这份授权的通知，不等、失败也不影响 A 上的结果。 */
+/** 撤销确认生效之后：请此刻在线、装了好友插件的各台尽力撤回这份授权的通知，不等、失败也不影响 A 上的结果；宿主自动发通知的（hostAnnounces）由宿主撤回，这里不动。 */
 export function retract({ members, grant: held }, ask) {
+  if (hostAnnounces(held)) return;
   for (const member of members) if (member.loaded !== false && !member.offline) ask(member, 'models.unannounce', { grantId: held.grantId }).catch(() => {});
 }
 
