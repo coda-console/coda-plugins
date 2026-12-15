@@ -24,6 +24,18 @@ const text = (value, where, max = LIMITS.text) => {
   return value;
 };
 
+// 一条样本或清单项的标签对照目录里的指标：键须恰好是声明的（只认自有键，constructor 这类原型链上的名字不算声明过），
+// 值须是文本且在枚举里。不合规回 { reason, message }，合规回 null。
+export function labelProblem(metric, given) {
+  const undeclared = Object.keys(given).filter(key => !Object.hasOwn(metric.labels, key));
+  if (undeclared.length) return { reason: 'label_key', message: `指标 ${metric.name} 没有声明标签 ${undeclared.join('、')}` };
+  for (const key of Object.keys(metric.labels)) {
+    if (!Object.hasOwn(given, key)) return { reason: 'label_missing', message: `缺标签 ${key}` };
+    if (typeof given[key] !== 'string' || !metric.labels[key].includes(given[key])) return { reason: 'label_value', message: `标签 ${key} 的值不在声明的枚举里` };
+  }
+  return null;
+}
+
 // 校验并规范化：指标按名排序、枚举值排序。不合规抛 CatalogError。
 export function normalizeCatalog(catalog) {
   if (!isObject(catalog)) throw invalid('catalog 须是对象');

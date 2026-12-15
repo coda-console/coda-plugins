@@ -1,9 +1,9 @@
 // observe/inbox@1 的 report：认来历、校验报文自带的目录与样本、展开成引擎的导入行，交给账本判幂等与冲突。
 // 报文格式与各条规则见 README「上报」。
 import { createHash } from 'node:crypto';
-import { CatalogError, integer as catalogInteger, isObject, keysOnly as catalogKeysOnly, normalizeCatalog } from '../producer/observe-catalog.mjs';
+import { CatalogError, integer as catalogInteger, isObject, keysOnly as catalogKeysOnly, labelProblem, normalizeCatalog } from '../producer/observe-catalog.mjs';
 import { realClock } from './clock.mjs';
-import { BACKFILL_MS, ObserveError, sampleKey } from './journal.mjs';
+import { BACKFILL_MS, ObserveError, sampleKey, seriesKey } from './journal.mjs';
 
 export const INBOX = 'observe/inbox@1';
 
@@ -52,14 +52,9 @@ export function expand({ catalog, window: { start, end }, samples }, who) {
     if (extra.length) return rejected.push(reject(index, 'shape', `${metric.type} 样本不收 ${extra.join('、')}`));
     const given = sample.labels ?? {};
     if (!isObject(given)) return rejected.push(reject(index, 'shape', 'labels 须是对象'));
-    const undeclared = Object.keys(given).filter(key => !(key in metric.labels));
-    if (undeclared.length) return rejected.push(reject(index, 'label_key', `指标 ${metric.name} 没有声明标签 ${undeclared.join('、')}`));
-    const labels = {};
-    for (const key of Object.keys(metric.labels)) {
-      if (!(key in given)) return rejected.push(reject(index, 'label_missing', `缺标签 ${key}`));
-      if (!metric.labels[key].includes(given[key])) return rejected.push(reject(index, 'label_value', `标签 ${key} 的值不在声明的枚举里`));
-      labels[key] = given[key];
-    }
+    const problem = labelProblem(metric, given);
+    if (problem) return rejected.push(reject(index, problem.reason, problem.message));
+    const labels = Object.fromEntries(Object.keys(metric.labels).map(key => [key, given[key]]));
     let ts = end;
     if (metric.type === 'gauge') {
       ts = sample.observedAt;
@@ -90,7 +85,7 @@ export function expand({ catalog, window: { start, end }, samples }, who) {
 }
 
 // 完整性清单：本窗口包含的每个序列（指标名加标签）各一项，附值——计数器与读数是 value（读数另带 observedAt），
-// 直方图是 count（窗口内总数，即 le="+Inf" 那一桶）；显式的 0 也列进去。换成 [[样本键, 值]]，按键排序，账本据此逐项核对。
+// 直方图是 count（窗口内总数，即 le="+Inf" 那一桶）；显式的 0 也列进去。换成 [[序列键, 时间戳, 值]]，账本据此逐项核对。
 export function parseManifest(manifest, { catalog, window: { start, end } }, who) {
   if (!Array.isArray(manifest) || manifest.length > LIMITS.samples) throw invalid(`manifest 须是至多 ${LIMITS.samples} 项的数组`);
   const pairs = new Map();
@@ -101,9 +96,11 @@ export function parseManifest(manifest, { catalog, window: { start, end } }, who
     if (!metric) throw invalid(`${where}的指标 ${item.metric} 不在目录里`);
     const fields = { counter: ['value'], gauge: ['value', 'observedAt'], histogram: ['count'] }[metric.type];
     keysOnly(item, ['metric', 'labels', ...fields], where);
+    // 标签与样本同一套校验：键须恰好是目录里声明的，值须在枚举里。
     const labels = item.labels ?? {};
-    if (!isObject(labels) || Object.entries(labels).some(([key, value]) => !(key in metric.labels) || typeof value !== 'string'))
-      throw invalid(`${where}的标签须是目录里声明过的键与文本值`);
+    if (!isObject(labels)) throw invalid(`${where}的 labels 须是对象`);
+    const problem = labelProblem(metric, labels);
+    if (problem) throw invalid(`${where}：${problem.message}`);
     let entry;
     if (metric.type === 'histogram') {
       if (!Number.isSafeInteger(item.count) || item.count < 0) throw invalid(`${where}的 count 须是非负整数`);
@@ -116,9 +113,9 @@ export function parseManifest(manifest, { catalog, window: { start, end } }, who
     }
     const key = sampleKey(entry);
     if (pairs.has(key)) throw invalid(`${where}与前面的项是同一序列`);
-    pairs.set(key, entry.values[0]);
+    pairs.set(key, [seriesKey(entry.metric), entry.timestamps[0], entry.values[0]]);
   });
-  return [...pairs].sort(([a], [b]) => (a < b ? -1 : 1));
+  return [...pairs.values()];
 }
 
 export class Inbox {

@@ -164,9 +164,16 @@ export const report = (start, { value = 3, catalogVersion = 1, from = 0, manifes
 
 // 会出错的文件打开：faults 里排着的故障按文件名后缀命中一次。short 只写一半并如实报一半（短写）；
 // fail 写一半后抛错（如磁盘写满）；lie 写一半却报全写完了；hold 等 until 兑现后再照常写（卡在追加中途），停下时调 hit()（有的话）。
-// skip：先放过这么多次写入再发作。
+// open、close：打开或关闭这个路径时抛 EACCES（关闭时句柄照样关掉）。skip：先放过这么多次写入再发作。
+const WRITES = ['short', 'fail', 'lie', 'hold'];
+const denied = () => Object.assign(new Error('permission denied'), { code: 'EACCES' });
 export function faultyOpen(faults) {
+  const take = (path, kinds) => {
+    const i = faults.findIndex(f => path.endsWith(f.file) && kinds.includes(f.kind));
+    return i < 0 ? null : faults.splice(i, 1)[0];
+  };
   return async (path, flags) => {
+    if (take(path, ['open'])) throw denied();
     const handle = await open(path, flags);
     const fire = async (fault, buffer, offset, length) => {
       if (fault.kind === 'hold') { fault.hit?.(); await fault.until; return handle.write(buffer, offset, length); }
@@ -177,11 +184,16 @@ export function faultyOpen(faults) {
     };
     return {
       write(buffer, offset, length) {
-        const i = faults.findIndex(f => path.endsWith(f.file));
+        const i = faults.findIndex(f => path.endsWith(f.file) && WRITES.includes(f.kind));
         if (i < 0 || faults[i].skip-- > 0) return handle.write(buffer, offset, length);
         return fire(faults.splice(i, 1)[0], buffer, offset, length);
       },
-      sync: () => handle.sync(), close: () => handle.close(),
+      read: (...args) => handle.read(...args),
+      sync: () => handle.sync(),
+      async close() {
+        await handle.close();
+        if (take(path, ['close'])) throw denied();
+      },
     };
   };
 }

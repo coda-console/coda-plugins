@@ -3,6 +3,10 @@
 // 引擎写入成功不等于落盘（内存缓冲按 -inmemoryDataFlushInterval 落盘），所以样本再按引擎健康运行时长保留一段；
 // 每一代模块打开账本时、以及引擎每次重新就绪时，先暂停新入库，把保留着的全部重放一遍，成功后才恢复入库并从这一刻重新计保留期。
 // 释放样本之后，各样本键的值仍按墙钟保留到补报期限，期限内的重报照样判幂等或冲突，过期的窗口不再收。
+// 宿主内存里的索引是紧凑的：样本引用的序列键全局驻留成整数 ID（同一序列各窗口共用一份，压缩时回收活窗口不再引用的），每个窗口的
+// 样本键值是共用索引区里的一段（升序的紧凑键加对应的值，Float64Array），二分查找，判幂等与冲突都按精确的键比，不用哈希。
+// 完整性清单只在窗口到 written 之前常驻，之后只记它在账本里的位置，要用（同窗重报比清单、补齐后重算完整性、压缩）时从账本读回；
+// 清单里的序列不登记 ID，被样本引用着的记 ID，别的直接记序列键。
 // 追加、重放、补写、改状态、淘汰与压缩都在同一个串行执行器里（#run），一次只有一件在改账本与窗口状态。
 //
 // 不变量（随机交错测试 test/plugins/observe/interleave.test.mjs 逐步核对）：
@@ -15,7 +19,6 @@
 // 4. 已回执 written 的样本，之后任何强杀重启都还查得到。做法：样本按引擎健康运行时长保留，每次重新就绪全量重放。
 // 发标记前先把「准备发布，值为 v」记进账本（intent）：写入结果不确定时按记下的值续写；intent 或已发布的值是 1 时，
 // 窗口就算完整，之后的冲突只拒那一条，不再改成 0（引擎同一毫秒留最大值，降不下来）。
-import { createHash } from 'node:crypto';
 import { mkdir, open as openFile, readFile, rename, rm, stat, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { realClock } from './clock.mjs';
@@ -32,6 +35,14 @@ export const STATES = ['accepted', 'verified', 'marking', 'written'];
 const TICK_MS = 5_000;
 // 已淘汰的字节超过账本的一半，或超过这个数，就压缩。
 const DEAD_MAX = 4 * 2 ** 20;
+// 账本的第一行：格式版本。没有它的是旧格式（样本键是截短的哈希），读不回精确的索引。
+const FORMAT = { t: 'journal', format: 2 };
+// 紧凑键 = 序列 ID × SPAN + 时间戳距窗口终点的毫秒数。窗口不长于 1 小时（< 2^22 毫秒），ID < 2^31，乘积在 2^53 以内，Float64 精确表示。
+const SPAN = 2 ** 22;
+// 共用索引区的最小容量（Float64 个数）。
+const ARENA_MIN = 4096;
+// 压缩时按这么大的块写临时文件、读原账本，不在内存里拼出整份账本。
+const CHUNK = 2 ** 20;
 
 export class ObserveError extends Error {
   // reason：健康计数里的拒收原因，不写就用 code。
@@ -42,13 +53,37 @@ export class ObserveError extends Error {
 }
 
 // 样本键：导入行的序列（指标名加全部标签，含 producer、node）与时间戳。计数器与直方图桶的时间戳是窗口终点，
-// 窗口不重叠，所以同一窗口里它就是（node、producer、序列、区间起点）；读数的时间戳是 observedAt。
-export const sampleKey = line => createHash('sha256')
-  .update(JSON.stringify([Object.entries(line.metric).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)), line.timestamps[0]]))
-  .digest('hex').slice(0, 16);
+// 窗口不重叠，所以同一窗口里它就是（node、producer、序列、区间起点）；读数的时间戳是 observedAt。两者都是精确的文本，不是哈希。
+export const seriesKey = metric => JSON.stringify(Object.entries(metric).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+export const sampleKey = line => JSON.stringify([seriesKey(line.metric), line.timestamps[0]]);
 const windowKey = ({ node, producer, start }) => JSON.stringify([node, producer, start]);
 const streamKey = ({ node, producer }) => JSON.stringify([node, producer]);
 const marker = (w, value) => ({ metric: { __name__: COMPLETE, producer: w.producer, node: w.node }, values: [value], timestamps: [w.end] });
+
+// [[紧凑键, 值]] → Float64Array：前一半是升序的键，后一半是对应的值。
+function pack(pairs) {
+  pairs.sort((a, b) => a[0] - b[0]);
+  const n = pairs.length, out = new Float64Array(2 * n);
+  pairs.forEach(([key, value], i) => { out[i] = key; out[n + i] = value; });
+  return out;
+}
+// 清单项 [序列键, 时间戳, 值] 按（序列键、时间戳）排序。
+const byKey = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]);
+// 索引区里一段的 [[序列 ID, 距终点的毫秒, 值]]（keep 筛紧凑键）。
+const triples = (a, from, n, keep = () => true) => {
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep(a[from + i])) out.push([Math.floor(a[from + i] / SPAN), a[from + i] % SPAN, a[from + n + i]]);
+  return out;
+};
+// 在 a[from, from + n) 的升序键里二分找 key，返回相对下标，没有是 -1。
+function find(a, from, n, key) {
+  for (let lo = 0, hi = n - 1; lo <= hi;) {
+    const mid = (lo + hi) >> 1, k = a[from + mid];
+    if (k === key) return mid;
+    if (k < key) lo = mid + 1; else hi = mid - 1;
+  }
+  return -1;
+}
 
 // 写满整个缓冲：短写就接着写剩下的。
 async function writeAll(handle, buffer) {
@@ -76,6 +111,13 @@ export class Journal {
     this.catalogs = new Map(); // producer → Map(version → { version, from, hash, metrics })
     this.windows = new Map(); // windowKey → 窗口
     this.streams = new Map(); // streamKey → Set(窗口)
+    this.ids = new Map(); // 样本引用的序列键 → 序列 ID（全局驻留；压缩时只留活窗口还引用的，重新编号）
+    this.keys = []; // 序列 ID → 序列键
+    this.names = new Map(); // producer、node 的文本驻留，各窗口共用一份
+    // 共用索引区：每个窗口占 [off, off + 2n) 一段（n 个升序紧凑键，再 n 个值）；窗口改索引或被回收时旧段成了空洞（garbage），空洞过半就重排。
+    this.arena = new Float64Array(ARENA_MIN);
+    this.used = 0;
+    this.garbage = 0;
     this.healthy = 0; // 本代模块里引擎健康运行（就绪且不在重放）的累计毫秒
     this.replaying = null; // 重放中：{ todo: Set(本轮要重放的窗口), failed }
     this.bytes = 0; // 账本里已确认的字节数（最后一条完整记录的边界）
@@ -97,20 +139,28 @@ export class Journal {
     await mkdir(this.dir, { recursive: true });
     let buffer = Buffer.alloc(0);
     try { buffer = await readFile(this.file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const end = buffer.lastIndexOf(0x0a) + 1;
+    let end = buffer.lastIndexOf(0x0a) + 1;
     if (end < buffer.length) {
       await truncate(this.file, end);
       console.error(`observe：账本末尾有 ${buffer.length - end} 字节的残行，已截掉`);
     }
-    this.bytes = end;
+    // 旧格式（0.5.1 及以前，没发布过）的样本键与清单是截短的哈希，换不成精确的序列 ID：改名留着，从空账本开始。
+    if (end && buffer.toString('utf8', 0, buffer.indexOf(0x0a)) !== JSON.stringify(FORMAT)) {
+      await rename(this.file, join(this.dir, 'journal.v1.jsonl'));
+      console.error('observe：账本是旧格式，读不回精确的样本索引，已改名为 journal.v1.jsonl，从空账本开始');
+      end = 0;
+    }
+    // 逐行读回，直接建紧凑索引：样本只给保留中的窗口留整行，清单到 written 就不再常驻。
     for (let offset = 0; offset < end;) {
       const next = buffer.indexOf(0x0a, offset) + 1;
       const raw = buffer.subarray(offset, next);
-      offset = next;
       let event;
-      try { event = JSON.parse(raw.toString('utf8')); } catch { this.dead += raw.length; continue; }
-      this.#apply(event, raw.length);
+      try { event = JSON.parse(raw.toString('utf8')); } catch { this.dead += raw.length; offset = next; continue; }
+      this.#apply(event, raw.length, offset);
+      offset = next;
     }
+    this.bytes = end;
+    if (!end) await this.#append([FORMAT]);
     this.replaying = { todo: this.#retained(), failed: 0 };
   }
 
@@ -137,14 +187,87 @@ export class Journal {
   // 要重放的：还留着样本的，和还没到 written 的。
   #retained() { return new Set([...this.windows.values()].filter(w => w.lines || w.state !== 'written')); }
 
+  #name(text) {
+    const known = this.names.get(text);
+    if (known !== undefined) return known;
+    this.names.set(text, text);
+    return text;
+  }
+
+  // 窗口里某个紧凑键的值，没有是 undefined。
+  #value(w, key) {
+    const i = find(this.arena, w.off, w.n, key);
+    return i < 0 ? undefined : this.arena[w.off + w.n + i];
+  }
+  #key(w, series, ts) {
+    const id = this.ids.get(series);
+    return id === undefined ? undefined : id * SPAN + (w.end - ts);
+  }
+  // 窗口里样本键（序列键、时间戳）的值，没有是 undefined。
+  valueOf(w, series, ts) {
+    const key = this.#key(w, series, ts);
+    return key === undefined ? undefined : this.#value(w, key);
+  }
+
+  // 新样本并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。
+  #index(w, pairs) {
+    for (let i = 0; i < w.n; i++) pairs.push([this.arena[w.off + i], this.arena[w.off + w.n + i]]);
+    const merged = pack(pairs);
+    this.garbage += 2 * w.n;
+    w.n = 0;
+    if (this.used + merged.length > this.arena.length) this.#repack(merged.length);
+    this.arena.set(merged, this.used);
+    w.off = this.used;
+    w.n = merged.length / 2;
+    this.used += merged.length;
+  }
+
+  // 重排索引区：只拷活的段，容量留 1.5 倍（再留出 extra 个位置）；空洞多时这一步也把索引区缩回去。
+  #repack(extra) {
+    const arena = new Float64Array(Math.max(ARENA_MIN, Math.ceil((this.used - this.garbage + extra) * 1.5)));
+    let used = 0;
+    for (const w of this.windows.values()) {
+      arena.set(this.arena.subarray(w.off, w.off + 2 * w.n), used);
+      w.off = used;
+      used += 2 * w.n;
+    }
+    Object.assign(this, { arena, used, garbage: 0 });
+  }
+
+  // 账本里的清单 [[序列 ID 或序列键, 距终点的毫秒, 值]] → [[序列键, 时间戳, 值]]，按键排好。
+  #decode(w, list) {
+    return list.map(([series, offset, value]) => [typeof series === 'number' ? this.keys[series] : series, w.end - offset, value]).sort(byKey);
+  }
+  // [[序列键, 时间戳, 值]] → 账本里的形式：序列有 ID 的记 ID，没有的记序列键。
+  #encode(w, manifest, idOf) {
+    return manifest.map(([series, ts, value]) => [idOf(series) ?? series, w.end - ts, value]);
+  }
+
+  // 窗口的清单 [[序列键, 时间戳, 值]]，没有是 null。已不常驻的按记下的位置从账本读回；调用方在执行器里，读的时候账本不会被压缩替换。
+  async #manifestOf(w) {
+    if (w.manifest || w.manifestAt === null) return w.manifest;
+    const handle = await this.openFile(this.file, 'r'), buffer = Buffer.alloc(w.manifestBytes);
+    try { await handle.read(buffer, 0, buffer.length, w.manifestAt); } finally { await handle.close(); }
+    return this.#decode(w, JSON.parse(buffer.toString('utf8')).manifest);
+  }
+
+  // 窗口清单的 [[序列键, 时间戳, 值]]，没有清单是 null（核对与排查用）。
+  manifestOf(w) { return this.#run(() => this.#manifestOf(w)); }
+
   #bind({ producer, version, from, hash, metrics }) {
     let versions = this.catalogs.get(producer);
     if (!versions) this.catalogs.set(producer, versions = new Map());
     versions.set(version, { version, from, hash, metrics });
   }
 
-  // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead。
-  #apply(event, size) {
+  // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead；at 是它在文件里的起点。
+  #apply(event, size, at) {
+    if (event.t === 'journal') return;
+    if (event.t === 'series') {
+      this.ids.set(event.key, event.id);
+      this.keys[event.id] = event.key;
+      return;
+    }
     if (event.t === 'catalog') return this.#bind(event);
     const key = windowKey(event);
     let w = this.windows.get(key);
@@ -152,47 +275,59 @@ export class Journal {
       if (w) this.dead += w.metaBytes;
       else {
         // 没有进度记录的窗口（不该有）按最保守的 accepted 处理：样本与标记都重写。
-        // lines：保留期内的样本（没有样本、标记仍待写或待重放的窗口是空表），已释放为 null（只留 values 作索引）。
+        // lines：保留期内的样本（紧凑键 → 整行；没有样本、标记仍待写或待重放的窗口是空表），已释放为 null（只留索引区里的键值）。
         // 「已释放」显式记在窗口元数据（released）里，压缩写出、读回照用：已释放的不进重放名单，不算保留中。
-        w = { values: new Map(), lines: event.released ? null : new Map(), state: 'accepted', published: null, intent: null, verifiedGen: null, markedGen: null, writtenAt: this.healthy, payloadBytes: 0, indexBytes: 0, stateBytes: 0 };
+        // off、n：索引区里的那一段；manifest：常驻的清单（[[序列键, 时间戳, 值]]），manifestAt、manifestBytes：清单在账本里的位置，没有清单为 null。
+        w = { lines: event.released ? null : new Map(), state: 'accepted', published: null, intent: null, verifiedGen: null, markedGen: null, writtenAt: this.healthy,
+          off: 0, n: 0, manifest: null, manifestAt: null, manifestBytes: 0, payloadBytes: 0, indexBytes: 0, stateBytes: 0 };
         this.windows.set(key, w);
         let stream = this.streams.get(streamKey(event));
         if (!stream) this.streams.set(streamKey(event), stream = new Set());
         stream.add(w);
       }
-      const { producer, node, start, end, version, manifest, rejected } = event;
-      return Object.assign(w, { producer, node, start, end, version, manifest, rejected, metaBytes: size });
+      const { producer, node, start, end, version, rejected } = event;
+      return Object.assign(w, { producer: this.#name(producer), node: this.#name(node), start, end, version, rejected, metaBytes: size });
     }
     if (!w) return void (this.dead += size);
-    if (event.t === 'lines') {
+    if (event.t === 'manifest') {
+      Object.assign(w, { manifest: this.#decode(w, event.manifest), manifestAt: at, manifestBytes: size });
+    } else if (event.t === 'lines') {
       w.lines ??= new Map();
-      for (const line of event.lines) {
-        const k = sampleKey(line);
-        w.values.set(k, line.values[0]);
-        w.lines.set(k, line);
-      }
+      this.#index(w, event.lines.map(line => {
+        const key = this.#key(w, seriesKey(line.metric), line.timestamps[0]);
+        w.lines.set(key, line);
+        return [key, line.values[0]];
+      }));
       w.payloadBytes += size;
     } else if (event.t === 'index') {
-      for (const [k, value] of Object.entries(event.values)) w.values.set(k, value);
+      this.#index(w, event.values.map(([id, offset, value]) => [id * SPAN + offset, value]));
       w.indexBytes += size;
     } else if (event.t === 'state') {
       this.dead += w.stateBytes;
       Object.assign(w, { state: event.state, published: event.published, intent: event.intent ?? null, stateBytes: size });
+      // 标记发布并核对完，清单就不再常驻，之后要用时按 manifestAt 从账本读回。
+      if (event.state === 'written') w.manifest = null;
     } else this.dead += size;
   }
 
   #forget(w) {
-    this.dead += w.metaBytes + w.payloadBytes + w.indexBytes + w.stateBytes;
+    this.dead += w.metaBytes + w.manifestBytes + w.payloadBytes + w.indexBytes + w.stateBytes;
+    this.garbage += 2 * w.n;
     this.windows.delete(windowKey(w));
     this.streams.get(streamKey(w))?.delete(w);
   }
 
   // 清单已匹配：清单不空，且清单里每一项都有收下的样本、值也对得上。清单以外的序列不推断。
-  #matched(w) { return w.manifest?.length > 0 && w.manifest.every(([k, value]) => w.values.get(k) === value); }
+  #matched(w, manifest) { return manifest.length > 0 && manifest.every(([series, ts, value]) => this.valueOf(w, series, ts) === value); }
   // 标记 1 可能已经发出去了：已按 1 发布，或记下了要按 1 发布（结果不确定也算）。
   #sent(w) { return w.published === 1 || w.intent === 1; }
   // 完整性结论：标记 1 可能已发出的就是完整（撤不回）；否则要清单已匹配、且从没拒收过。
-  #complete(w) { return this.#sent(w) || (!w.rejected && this.#matched(w)); }
+  async #complete(w) {
+    if (this.#sent(w)) return true;
+    if (w.rejected) return false;
+    const manifest = await this.#manifestOf(w);
+    return manifest !== null && this.#matched(w, manifest);
+  }
 
   // 目录按 (producer, version) 绑定：同版本的内容（摘要）与生效起点 from 都必须一致；窗口归它起点所在的版本管
   // （按已绑定的 from），不许跨进下一版本的生效范围；新版本号要比已有的都大，from 不早于这个生产方已收窗口的终点。返回要不要新绑定。
@@ -217,7 +352,7 @@ export class Journal {
 
   // 判幂等与冲突后落账本。窗口区间、目录版本不一致或与别的窗口重叠，整份拒收；清单与先收的不同时保留先收的，算一次拒收；
   // 样本逐条按样本键判：同键同值是重放，同键异值是冲突（只拒这一条，保留先收的值），新键收下。
-  // samples：[{ index, lines }]，一条样本展开的导入行；rejected：校验拒收的条数；manifest：[[样本键, 值]]，没带为 null。
+  // samples：[{ index, lines }]，一条样本展开的导入行；rejected：校验拒收的条数；manifest：[[序列键, 时间戳, 值]]，没带为 null。
   // 要写账本时须能写引擎（就绪、预算放行）且不在重放，否则整份不收、不落账本。
   accept({ producer, node, catalog, start, end, samples, rejected, manifest }) {
     return this.#run(async () => {
@@ -236,28 +371,38 @@ export class Journal {
       const added = [], conflicts = [];
       let accepted = 0, duplicates = 0;
       for (const { index, lines } of samples) {
-        const states = lines.map(line => { const v = w?.values.get(sampleKey(line)); return v === undefined ? 'new' : v === line.values[0] ? 'same' : 'diff'; });
+        const states = lines.map(line => { const v = w && this.valueOf(w, seriesKey(line.metric), line.timestamps[0]); return v === undefined ? 'new' : v === line.values[0] ? 'same' : 'diff'; });
         if (states.every(s => s === 'new')) { added.push(...lines); accepted++; }
         else if (states.every(s => s === 'same')) duplicates++;
         else conflicts.push(index);
       }
-      const manifestConflict = manifest !== null && w?.manifest != null && JSON.stringify(manifest) !== JSON.stringify(w.manifest);
+      const hasManifest = w !== undefined && w.manifestAt !== null;
+      const manifestConflict = manifest !== null && hasManifest && !this.#same(await this.#manifestOf(w), manifest);
       // 标记 1 可能发出之前的拒收（校验、冲突或清单不同）都记下，窗口就此不完整；之后再来的只拒那一条，窗口仍完整。
       const reject = (rejected > 0 || conflicts.length > 0 || manifestConflict) && !(w && this.#sent(w)) && !w?.rejected;
-      const adopt = manifest !== null && !w?.manifest;
+      const adopt = manifest !== null && !hasManifest;
       const meta = !w || reject || adopt;
       if (meta || added.length) {
         const gate = this.replaying ? { ok: false, reason: '正在把账本重放进引擎，重放完才收新样本', reasonCode: 'replaying' } : this.gate();
         if (!gate.ok) throw new ObserveError('service_unavailable', gate.reason, { retryAfterMs: 10_000, reason: gate.reasonCode ?? 'unavailable' });
+        // 样本里头一回出现的序列先在账本里登记 ID（series），和用到它的事件同一次追加、排在前面；落盘之后才进内存的驻留表。
+        // 清单不登记：清单项的序列有 ID 就记 ID，没有就记序列键。
+        const fresh = new Map();
+        for (const line of added) {
+          const series = seriesKey(line.metric);
+          if (!this.ids.has(series) && !fresh.has(series)) fresh.set(series, this.keys.length + fresh.size);
+        }
+        const entries = adopt ? this.#encode({ end }, manifest, series => this.ids.get(series) ?? fresh.get(series)) : null;
         const events = [];
         if (bind) events.push({ t: 'catalog', producer, version: catalog.version, from: catalog.from, hash: catalog.hash, metrics: catalog.metrics });
-        if (meta) events.push({ t: 'window', producer, node, start, end, version: catalog.version, manifest: adopt ? manifest : w?.manifest ?? null, rejected: reject || (w?.rejected ?? false), released: w ? w.lines === null : false });
+        for (const [key, id] of fresh) events.push({ t: 'series', id, key });
+        if (!w || reject) events.push({ t: 'window', producer, node, start, end, version: catalog.version, rejected: reject || (w?.rejected ?? false), released: w ? w.lines === null : false });
+        if (adopt) events.push({ t: 'manifest', producer, node, start, manifest: entries });
         if (added.length) events.push({ t: 'lines', producer, node, start, lines: added });
         // 新样本要先写样本；只改了元数据（新窗口、拒收、收下清单）的，标记要重发。
         const state = added.length ? 'accepted' : !w || w.state === 'written' ? 'marking' : w.state;
         if (!w || state !== w.state) events.push({ t: 'state', producer, node, start, state, published: w?.published ?? null, intent: w?.intent ?? null });
-        const sizes = await this.#append(events);
-        events.forEach((event, i) => this.#apply(event, sizes[i]));
+        await this.#append(events);
         if (!w) this.health.windows++;
         w = this.windows.get(key);
       }
@@ -268,7 +413,12 @@ export class Journal {
     });
   }
 
-  // 追加到账本：写满再 fsync。失败时把文件截回上一条已确认记录的边界，截好之前不再追加；这次不算收下。
+  // 同窗重报的清单与先收的是否相同：都按（序列键、时间戳）排好，逐项精确比序列键、时间戳与值。
+  #same(stored, manifest) {
+    return stored.length === manifest.length && manifest.toSorted(byKey).every(([series, ts, value], i) => series === stored[i][0] && ts === stored[i][1] && value === stored[i][2]);
+  }
+
+  // 追加到账本：写满再 fsync，然后才落到内存。失败时把文件截回上一条已确认记录的边界，截好之前不再追加；这次不算收下。
   async #append(events) {
     const texts = events.map(event => JSON.stringify(event) + '\n'), buffer = Buffer.from(texts.join(''));
     if (this.torn) {
@@ -286,42 +436,98 @@ export class Journal {
       await truncate(this.file, this.bytes).then(() => { this.torn = false; }, () => {});
       throw new ObserveError('storage_error', `账本写入失败，这次没有收下：${error.message}`, { effects: this.torn ? 'unknown' : 'none' });
     }
+    let at = this.bytes;
     this.bytes += buffer.length;
-    return texts.map(text => Buffer.byteLength(text));
+    texts.forEach((text, i) => {
+      const size = Buffer.byteLength(text);
+      this.#apply(events[i], size, at);
+      at += size;
+    });
   }
 
-  // 只留活的内容：全部目录绑定；每个窗口的元数据、已释放样本的键值（index）、还留着的样本（lines）。
-  // 先写临时文件、写满并 fsync，核对长度对上才改名替换；对不上就删掉临时文件、保留原账本。
+  // 只留活的内容：格式行、活窗口的样本还引用着的序列 ID 与全部目录绑定；每个窗口的元数据、清单、已释放样本的键值（index）、
+  // 还留着的样本（lines）。序列 ID 按原先后重编成 0..k-1（保序，各窗口那段键的升序不变），别的序列不再驻留，清单里引用它们的改记序列键。
+  // 边生成边按块写进临时文件，不在内存里拼出整份账本；不常驻的清单从原账本按块顺序读出。写满并 fsync，核对长度对上才替换；
+  // 对不上就删掉临时文件、保留原账本。目录在替换之前打开，打不开就不替换；改名一成功，内存里的字节边界、清单位置与序列 ID 当场切到新账本，
+  // 之后目录同步或关闭失败只记下来。
   async #compact() {
-    const texts = [], sizes = [];
-    const push = event => { const text = JSON.stringify(event) + '\n'; texts.push(text); return Buffer.byteLength(text); };
-    for (const [producer, versions] of this.catalogs) for (const c of versions.values()) push({ t: 'catalog', producer, ...c });
-    for (const w of this.windows.values()) {
-      const { producer, node, start, end, version, manifest, rejected } = w;
-      const size = { meta: push({ t: 'window', producer, node, start, end, version, manifest, rejected, released: !w.lines }), index: 0, payload: 0 };
-      const evicted = [...w.values].filter(([k]) => !w.lines?.has(k));
-      if (evicted.length) size.index = push({ t: 'index', producer, node, start, values: Object.fromEntries(evicted) });
-      if (w.lines?.size) size.payload = push({ t: 'lines', producer, node, start, lines: [...w.lines.values()] });
-      size.state = push({ t: 'state', producer, node, start, state: w.state, published: w.published, intent: w.intent });
-      sizes.push([w, size]);
+    const live = new Set();
+    for (const w of this.windows.values()) for (let i = 0; i < w.n; i++) live.add(Math.floor(this.arena[w.off + i] / SPAN));
+    const kept = [...live].sort((x, y) => x - y), renumber = new Map(kept.map((id, i) => [id, i]));
+    const idOf = series => renumber.get(this.ids.get(series)), rekey = key => renumber.get(Math.floor(key / SPAN)) * SPAN + key % SPAN;
+    const sizes = [], tmp = this.file + '.tmp', handle = await this.openFile(tmp, 'w');
+    const reader = [...this.windows.values()].some(w => w.manifestAt !== null && !w.manifest) ? await this.openFile(this.file, 'r') : null;
+    let at = 0, chunk = [], pending = 0, block = { at: 0, buffer: Buffer.alloc(0) };
+    const flush = async () => {
+      await writeAll(handle, Buffer.from(chunk.join('')));
+      chunk = [];
+      pending = 0;
+    };
+    const push = async event => {
+      const text = JSON.stringify(event) + '\n', size = Buffer.byteLength(text);
+      chunk.push(text);
+      at += size;
+      if ((pending += size) >= CHUNK) await flush();
+      return size;
+    };
+    // 原账本里 [from, from + length) 的文本：窗口按账本里的先后排，所以按块往后读，一块用完再读下一块。
+    const copy = async (from, length) => {
+      if (from < block.at || from + length > block.at + block.buffer.length) {
+        const buffer = Buffer.alloc(Math.max(length, CHUNK)), { bytesRead } = await reader.read(buffer, 0, buffer.length, from);
+        block = { at: from, buffer: buffer.subarray(0, bytesRead) };
+      }
+      return block.buffer.toString('utf8', from - block.at, from - block.at + length);
+    };
+    try {
+      await push(FORMAT);
+      for (const [id, old] of kept.entries()) await push({ t: 'series', id, key: this.keys[old] });
+      for (const [producer, versions] of this.catalogs) for (const c of versions.values()) await push({ t: 'catalog', producer, ...c });
+      for (const w of this.windows.values()) {
+        const { producer, node, start, end, version, rejected } = w;
+        const size = { meta: await push({ t: 'window', producer, node, start, end, version, rejected, released: !w.lines }), manifestAt: null, manifest: 0, index: 0, payload: 0 };
+        if (w.manifestAt !== null) {
+          const manifest = w.manifest ?? this.#decode(w, JSON.parse(await copy(w.manifestAt, w.manifestBytes)).manifest);
+          size.manifestAt = at;
+          size.manifest = await push({ t: 'manifest', producer, node, start, manifest: this.#encode(w, manifest, idOf) });
+        }
+        const evicted = triples(this.arena, w.off, w.n, key => !w.lines?.has(key)).map(([id, offset, value]) => [renumber.get(id), offset, value]);
+        if (evicted.length) size.index = await push({ t: 'index', producer, node, start, values: evicted });
+        if (w.lines?.size) size.payload = await push({ t: 'lines', producer, node, start, lines: [...w.lines.values()] });
+        size.state = await push({ t: 'state', producer, node, start, state: w.state, published: w.published, intent: w.intent });
+        sizes.push([w, size]);
+      }
+      await flush();
+      await handle.sync();
+    } finally {
+      await handle.close();
+      await reader?.close();
     }
-    const buffer = Buffer.from(texts.join('')), tmp = this.file + '.tmp';
-    const handle = await this.openFile(tmp, 'w');
-    try { await writeAll(handle, buffer); await handle.sync(); } finally { await handle.close(); }
     const { size } = await stat(tmp);
-    if (size !== buffer.length) {
+    if (size !== at) {
       await rm(tmp, { force: true });
-      throw new Error(`压缩的临时文件不完整：应有 ${buffer.length} 字节，实际 ${size} 字节，保留原账本`);
+      throw new Error(`压缩的临时文件不完整：应有 ${at} 字节，实际 ${size} 字节，保留原账本`);
     }
-    await this.fd?.close();
-    this.fd = null;
-    await rename(tmp, this.file);
-    const dir = await openFile(this.dir, 'r');
-    try { await dir.sync(); } catch { /* 有的平台不许 fsync 目录 */ } finally { await dir.close(); }
-    this.bytes = buffer.length;
+    const dir = await this.openFile(this.dir, 'r');
+    try {
+      await this.fd?.close();
+      this.fd = null;
+      await rename(tmp, this.file);
+    } catch (error) {
+      await dir.close().catch(() => {});
+      throw error;
+    }
+    this.bytes = at;
     this.dead = 0;
     this.torn = false;
-    for (const [w, size] of sizes) Object.assign(w, { metaBytes: size.meta, indexBytes: size.index, payloadBytes: size.payload, stateBytes: size.state });
+    for (const [w, size] of sizes) Object.assign(w, { metaBytes: size.meta, manifestAt: size.manifestAt, manifestBytes: size.manifest, indexBytes: size.index, payloadBytes: size.payload, stateBytes: size.state });
+    this.keys = kept.map(old => this.keys[old]);
+    this.ids = new Map(this.keys.map((key, id) => [key, id]));
+    for (const w of this.windows.values()) {
+      for (let i = 0; i < w.n; i++) this.arena[w.off + i] = rekey(this.arena[w.off + i]);
+      if (w.lines) w.lines = new Map([...w.lines].map(([key, line]) => [rekey(key), line]));
+    }
+    try { await dir.sync(); } catch (error) { console.error(`observe：压缩后同步账本目录失败（新账本已换上）：${error.message}`); }
+    try { await dir.close(); } catch (error) { console.error(`observe：压缩后关闭账本目录失败（新账本已换上）：${error.message}`); }
   }
 
   // 新收的样本当场试写一次，回执要的 written 与 complete 在同一个执行器任务里读出。写不进就留在账本里，由定时补写。
@@ -330,8 +536,9 @@ export class Journal {
   writeNow(w) {
     return this.#run(async () => {
       if (w.state !== 'written') await this.#advance(w).catch(error => this.#failed(error));
-      const target = this.#target();
-      return { written: w.state === 'written' && target !== null && (!w.lines || w.markedGen === target.generation), complete: this.#complete(w) };
+      // 算完整性可能要读盘：引擎是否就绪、是哪一代，在这最后一次等待之后才取。
+      const complete = await this.#complete(w), target = this.#target();
+      return { written: w.state === 'written' && target !== null && (!w.lines || w.markedGen === target.generation), complete };
     });
   }
 
@@ -340,8 +547,7 @@ export class Journal {
   #setState(w, changes) {
     const next = { state: w.state, published: w.published, intent: w.intent, ...changes };
     if (next.state === w.state && next.published === w.published && next.intent === w.intent) return;
-    const event = { t: 'state', producer: w.producer, node: w.node, start: w.start, ...next };
-    return this.#append([event]).then(([size]) => this.#apply(event, size));
+    return this.#append([{ t: 'state', producer: w.producer, node: w.node, start: w.start, ...next }]);
   }
 
   // 这一次写入打到的引擎：任务开头取定进程（端口与凭据）和代次，写完每一步都核对还是它，换了代这次就作废。
@@ -370,7 +576,7 @@ export class Journal {
       w.verifiedGen = target.generation;
     }
     if (rewrite || w.state !== 'written') {
-      const value = this.#complete(w) ? 1 : 0;
+      const value = await this.#complete(w) ? 1 : 0;
       await this.#setState(w, { intent: value });
       await this.writer.write([marker(w, value)], w, target.access);
       this.#still(target);
@@ -449,6 +655,7 @@ export class Journal {
         }
         if (!w.lines && w.state === 'written' && w.end < now - this.backfillMs) this.#forget(w);
       }
+      if (this.garbage > this.used / 2 && this.arena.length > ARENA_MIN) this.#repack(0);
       if (this.dead > this.bytes / 2 || this.dead > DEAD_MAX) {
         await this.#compact().catch(error => console.error(`observe：压缩账本失败：${error.message}`));
       }

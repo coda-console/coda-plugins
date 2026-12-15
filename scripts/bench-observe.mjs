@@ -426,42 +426,63 @@ function makeFleet({ host, nodes, from, seed = 1, tally, rec }) {
 }
 
 // 每个生产方各一条串行车道，依次补报 count 个一分钟窗口（从 first 起），所有车道并行；目录的生效起点是 from。
-// 被暂停、重放挡住时等 retryAfter 再试；超过 giveUpAt（毫秒时刻）就放弃这条车道。返回各错误码的次数、收下的窗口数与放弃的车道数。
+// 被暂停、重放挡住时等 retryAfter 再试；超过 giveUpAt（毫秒时刻）就放弃这条车道。返回各错误码的次数、收下的窗口数、放弃的车道数，
+// 最后一个「已写入」回执到达的时刻（lastReceiptMark，到达即记，在写回执日志之前）与全部车道收尾、日志写完的时刻（finishedMark），
+// 两者是 performance.now()（亚毫秒），强杀计时用；finishedAt 是墙钟。
 // 错误按收件端的语义分：只有 service_unavailable（引擎不在、预算暂停、正在重放，带 retryAfterMs）与 storage_error（账本写入失败，这次没收下）
 // 可恢复，等一会儿用同一份报文重发；invalid_input、conflict、forbidden 这类整份拒收，原样重发结果相同，立即失败整个阶段，不重试。
+// storage_error 能不能恢复确认不了（磁盘写满、文件系统出错都可能一直不好）：一个窗口第一次遇到它时定一个绝对期限
+// （STORAGE_GRACE_MS 之后），之后遇到 service_unavailable 或 accepted 都不重置，拿到 written 才清除。每次发送前查这个期限，在途的那次
+// 也只等到期限为止，凡是还要接着等的分支都查；过了期限才到的回执（含 written）不算成功。期限一过就让阶段失败，由入口关掉采样器与宿主。
 const RETRYABLE = new Set(['service_unavailable', 'storage_error']);
+const STORAGE_GRACE_MS = 2 * MINUTE;
 
 async function burst({ host, specs, from, first, count, rnd, tally, rec, bad = false, giveUpAt = Infinity }) {
   const errors = {};
-  let done = 0, abandoned = 0, failure = null;
+  let done = 0, abandoned = 0, failure = null, lastReceiptMark = null;
   await Promise.all(specs.map(async spec => {
     const catalog = CATALOGS[spec.kind](from);
     for (let i = 0; i < count && !failure; i++) {
       const body = windowBody(catalog, first + i * MINUTE, rnd, bad);
+      let storageDeadline = null;
+      const expired = () => storageDeadline !== null && Date.now() >= storageDeadline;
+      // 重试前的等待也不越过期限。
+      const wait = ms => sleep(storageDeadline === null ? ms : Math.min(ms, storageDeadline - Date.now()));
+      const fail = error => {
+        failure ??= Object.assign(new Error(`${spec.id} 的窗口 ${body.window.start} 自第一次 storage_error 起 ${STORAGE_GRACE_MS / 1000} 秒仍没写入，不再重试${error ? `：${error.message}` : ''}`), { code: 'storage_error' });
+      };
       while (!failure) {
+        if (expired()) return fail();
         const began = performance.now();
         try {
-          const reply = await host.report(spec.id, body);
+          const sending = host.report(spec.id, body);
+          // 定了期限之后，在途的这一次也只等到期限为止；到点（null）或回执到得太晚，都按期限已过处理。
+          const reply = storageDeadline === null ? await sending : await Promise.race([sending, sleep(storageDeadline - Date.now()).then(() => null)]);
+          if (reply === null || expired()) return fail();
+          if (reply.receipt.state === 'written') lastReceiptMark = performance.now();
           rec?.add(spec.id, body, reply, performance.now() - began);
           if (reply.receipt.state === 'written') { tally?.add(spec.id, body, reply.receipt.complete); done++; break; }
           // accepted：账本收下了，引擎暂时写不进（如预算暂停）；按同一份报文隔一会儿再确认，同辅助库。
           errors.accepted = (errors.accepted ?? 0) + 1;
+          if (expired()) return fail();
           if (Date.now() > giveUpAt) { abandoned++; return; }
-          await sleep(1000);
+          await wait(1000);
         } catch (error) {
           errors[error.code] = (errors[error.code] ?? 0) + 1;
           if (!RETRYABLE.has(error.code)) {
             failure ??= Object.assign(new Error(`${spec.id} 的窗口 ${body.window.start} 被拒收，不可恢复，不重试：${error.code}：${error.message}`), { code: error.code });
             return;
           }
+          if (error.code === 'storage_error') storageDeadline ??= Date.now() + STORAGE_GRACE_MS;
+          if (expired()) return fail(error);
           if (Date.now() > giveUpAt) { abandoned++; return; }
-          await sleep(Math.min(error.retryAfterMs ?? 500, 2000));
+          await wait(Math.min(error.retryAfterMs ?? 500, 2000));
         }
       }
     }
   }));
   if (failure) throw failure;
-  return { errors, done, abandoned, finishedAt: Date.now() };
+  return { errors, done, abandoned, lastReceiptMark, finishedMark: performance.now(), finishedAt: Date.now() };
 }
 
 // ---------------------------------------------------------------- 阶段
@@ -531,7 +552,7 @@ async function backfillPhase(ctx, name = 'backfill', defaultHours = 2) {
   const sampler = new Sampler({ file: join(ctx.out, `${name}-samples.jsonl`), host, state, intervalMs: name === 'day' ? 2000 : 1000, duEveryMs: name === 'day' ? 30_000 : 10_000 });
   sampler.start();
   await sleep(5000);
-  const t0 = Date.now(), memTimeline = [];
+  const t0 = Date.now(), memTimeline = [{ t: t0, windows: 0, ...(await host.call({ op: 'mem' })).mem }];
   const memTimer = setInterval(async () => { try { memTimeline.push({ t: Date.now(), windows: tally.total.windows, ...(await host.call({ op: 'mem' })).mem }); } catch {} }, name === 'day' ? 120_000 : 30_000);
   log(`${name}：${specs.length} 个生产方 × ${count} 个窗口 = ${specs.length * count} 个窗口，${seriesOf(nodes)} 条序列`);
   const result = await burst({ host, specs, from, first, count, rnd: prng(7), tally, rec });
@@ -558,13 +579,13 @@ async function backfillPhase(ctx, name = 'backfill', defaultHours = 2) {
   const before = breakdown(state), beforeApparent = apparent(state);
   const merge = await host.call({ op: 'merge' });
   await sleep(20_000);
-  const merged = breakdown(state);
+  const merged = breakdown(state), hostMemAtEnd = (await host.call({ op: 'mem' })).mem, hostPsAtEnd = ps(host.pid);
   const summary = { phase: name, nodes, hours, windows: specs.length * count, catchUpSeconds: Number(((t1 - t0) / 1000).toFixed(1)),
     windowsPerSecond: Number((specs.length * count / ((t1 - t0) / 1000)).toFixed(1)), result,
     host: usage(sampler.rows, 'host', t0, t1), vm: usage(sampler.rows, 'vm', t0, t1),
     afterSettling: { host: usage(sampler.rows, 'host', t1 + 60_000, t2), vm: usage(sampler.rows, 'vm', t1 + 60_000, t2) },
     latency: latency(rec.records), disk: { stateKbSeries: duSeries(sampler.rows, t0, t2), apparentBytesBeforeMerge: beforeApparent, apparentBytesAfterMerge: apparent(state), sizes: { beforeMerge: before, afterMerge: merged, mergeMs: Number(merge.ms.toFixed(0)), bytesPerPointAfterMerge: Number((merged['vm/data'] / actual.points).toFixed(2)) } },
-    verify: { expected: tally.total, actual, equal: tally.total.points === actual.points && tally.total.requests === actual.requests }, journal: status.journal, hostMem: status.mem, hostMemAfterGc: heapAfterGc, memTimeline, queries };
+    verify: { expected: tally.total, actual, equal: tally.total.points === actual.points && tally.total.requests === actual.requests }, journal: status.journal, hostMem: status.mem, hostMemAfterGc: heapAfterGc, hostMemAtEnd, hostPsAtEnd, memTimeline, queries };
   await host.stop();
   cleanup(ctx, state);
   return finish(ctx, name, summary);
@@ -654,9 +675,10 @@ async function killPhase(ctx) {
   // 期望值是发送侧已经累计的，恢复之后才读引擎核对。
   const first1 = R - minutes * MINUTE;
   const k1 = await burst({ host, specs, from, first: first1, count: minutes, rnd: prng(21), tally, rec });
-  const pid1 = host.vmPid, expected1 = { ...tally.total }, killedAt1 = Date.now();
+  const pid1 = host.vmPid, expected1 = { ...tally.total }, killMark1 = performance.now(), killedAt1 = Date.now();
   process.kill(pid1, 'SIGKILL');
-  const killDelay1 = killedAt1 - k1.finishedAt;
+  // 起点是最后一个回执到达的时刻，含之后同步写回执日志与收尾的时间；另记日志写完到强杀。
+  const killDelay1 = { fromLastReceiptMs: killMark1 - k1.lastReceiptMark, fromLogsWrittenMs: killMark1 - k1.finishedMark };
   const r1 = await recover(host, killedAt1, pid1);
   await waitReady(host);
   const post1 = await host.call({ op: 'verify' });
@@ -673,10 +695,10 @@ async function killPhase(ctx) {
   log('kill K3', JSON.stringify(summary.k3));
   // K2：再补报一批，拿到最后一个回执后立刻把宿主和引擎一起 kill -9（之前不调 verify、不读状态），停机超过保留期（90 秒）后重启宿主。
   const k2 = await burst({ host, specs, from, first: R - 2 * minutes * MINUTE, count: minutes, rnd: prng(22), tally, rec });
-  const vmPid = host.vmPid, hostPid = host.pid, expected2 = { ...tally.total }, killedAt2 = Date.now();
+  const vmPid = host.vmPid, hostPid = host.pid, expected2 = { ...tally.total }, killMark2 = performance.now(), killedAt2 = Date.now();
   process.kill(vmPid, 'SIGKILL');
   process.kill(hostPid, 'SIGKILL');
-  const killDelay2 = killedAt2 - k2.finishedAt;
+  const killDelay2 = { fromLastReceiptMs: killMark2 - k2.lastReceiptMark, fromLogsWrittenMs: killMark2 - k2.finishedMark };
   await sampler.stop();
   await new Promise(resolve => (host.exited ? resolve() : host.child.once('exit', resolve)));
   await sleep(90_000);

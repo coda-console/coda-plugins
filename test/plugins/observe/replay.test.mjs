@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { open as fsOpen } from 'node:fs/promises';
 import { join } from 'node:path';
-import { COMPLETE, RETAIN_MS } from '../../../plugins/observe/lib/journal.mjs';
+import { COMPLETE, RETAIN_MS, seriesKey } from '../../../plugins/observe/lib/journal.mjs';
 import { VmWriter } from '../../../plugins/observe/lib/vm.mjs';
-import { caller, fakeEngine, fakeVm, faultyOpen, MINUTE, report, rig } from './fake-vm.mjs';
+import { caller, catalog, fakeEngine, fakeVm, faultyOpen, LOCAL, manifestOf, MINUTE, report, rig } from './fake-vm.mjs';
 import { fakeClock, stateDir } from './fakes.mjs';
 
 const code = expected => error => { assert.equal(error.code, expected, error.message); return true; };
@@ -427,4 +428,123 @@ test('a torn last line found on open is cut off so later appends do not join it'
   assert.ok(lines.every(line => JSON.parse(line)));
   const last = await setup(t, { dir, vm: first.vm, engine: first.engine });
   assert.equal(last.journal.status().windows, 2);
+});
+
+test('a journal in the old format (keys were truncated hashes) is moved aside, and a fresh one starts with the format line', async t => {
+  t.mock.method(console, 'error', () => {});
+  const dir = stateDir(t);
+  writeFileSync(file(dir), '{"t":"window","producer":"producer-a","node":"n1","start":0,"end":60000,"version":1,"manifest":[["0123456789abcdef",1]],"rejected":false,"released":true}\n');
+  const { journal, engine, inbox, at } = await setup(t, { dir });
+  assert.equal(journal.status().windows, 0);
+  assert.ok(existsSync(join(dir, 'journal.v1.jsonl')));
+  await engine.ready('clean');
+  assert.equal((await inbox.report(report(at(0)), caller())).state, 'written');
+  assert.deepEqual(JSON.parse(readFileSync(file(dir), 'utf8').split('\n')[0]), { t: 'journal', format: 2 });
+});
+
+// 窗口已写、清单不常驻且没对上（完整性要读盘算）时原样重报：读清单的那次等待里引擎退出或换代，回执不能是 written。
+for (const event of ['exits', 'restarts']) {
+  test(`the receipt is decided after the manifest read: an engine that ${event} while it is read gets no written receipt`, async t => {
+    let reads = 0, during = null;
+    const open = async (path, flags) => {
+      const handle = await fsOpen(path, flags);
+      if (flags === 'r' && path.endsWith('journal.jsonl') && during && ++reads === 2) during();
+      return handle;
+    };
+    const { engine, inbox, journal, at } = await setup(t, { open });
+    await engine.ready('clean');
+    const samples = [{ metric: 'requests_total', labels: { route: 'list' }, value: 3 }];
+    const body = { ...report(at(0), { samples }), manifest: [...manifestOf(samples), { metric: 'requests_total', labels: { route: 'read' }, value: 5 }] };
+    assert.deepEqual(pick(await inbox.report(body, caller())), ['written', false]);
+    assert.ok(journal.status().retained === 1 && [...journal.windows.values()][0].manifest === null);
+    // 第 1 次读清单在收件比对时，第 2 次在算回执的完整性时。
+    let restarted;
+    during = () => { engine.down(); if (event === 'restarts') restarted = engine.ready('abnormal'); };
+    const receipt = await inbox.report(body, caller());
+    assert.equal(reads, 2);
+    assert.deepEqual([receipt.replay, ...pick(receipt)], [true, 'accepted', false]);
+    await restarted;
+  });
+}
+const pick = receipt => [receipt.state, receipt.complete];
+
+// 压缩替换前后目录打不开或关不上：打不开就不替换；替换之后关不上只记下来，内存已经对着新账本。两种情况下同一窗口原样重报都照常。
+for (const kind of ['open', 'close']) {
+  test(`an EACCES on ${kind === 'open' ? 'opening' : 'closing'} the journal directory around a compaction leaves the index pointing at the journal in use, and the same windows report again as replays`, async t => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const faults = [];
+    const { dir, engine, inbox, journal, at, pass } = await setup(t, { open: faultyOpen(faults) });
+    await engine.ready('clean');
+    for (let n = 0; n < 3; n++) await inbox.report(report(at(n), { value: n }), caller());
+    faults.push({ file: dir, kind });
+    await pass(RETAIN_MS);
+    assert.equal(faults.length, 0);
+    assert.equal(journal.status().deadBytes === 0, kind === 'close');
+    assert.ok(errors.mock.calls.some(call => /EACCES|permission denied/.test(call.arguments[0])));
+    for (let n = 0; n < 3; n++) {
+      const again = await inbox.report(report(at(n), { value: n }), caller());
+      assert.deepEqual([again.replay, again.state, again.complete, again.rejected], [true, 'written', true, []]);
+    }
+    assert.deepEqual((await inbox.report(report(at(1), { value: 9 }), caller())).rejected.map(r => r.reason), ['manifest_conflict', 'conflict']);
+  });
+}
+
+test('series that only manifests name are never interned, and those only expired windows referenced are reclaimed by compaction: the table and the journal stay bounded', async t => {
+  const dir = stateDir(t), clock = fakeClock(), vm = await fakeVm(t), engine = fakeEngine(vm);
+  const options = { dir, clock, vm, engine, backfillMs: 10 * MINUTE };
+  const first = await rig(t, options);
+  await engine.ready('clean');
+  const pass = async (journal, ms) => { clock.advance(ms); await journal.tick(); };
+  const values = { key: Array.from({ length: 80 }, (_, i) => `k${i}`) };
+  const cat = catalog(1, 0, { metrics: [{ name: 'hits_total', type: 'counter', unit: '1', help: '命中', labels: values }] });
+  const series = i => seriesKey({ __name__: 'hits_total', key: `k${i}`, producer: 'producer-a', node: LOCAL.node });
+  // 每个窗口的样本换一个新标签值，清单另列一个只在清单里出现的新值。
+  const body = (i, value = 1) => ({ catalog: cat, window: { start: clock.now() - 2 * MINUTE, end: clock.now() - MINUTE },
+    samples: [{ metric: 'hits_total', labels: { key: `k${2 * i}` }, value }],
+    manifest: [{ metric: 'hits_total', labels: { key: `k${2 * i}` }, value }, { metric: 'hits_total', labels: { key: `k${2 * i + 1}` }, value: 0 }] });
+  let most = 0;
+  for (let i = 0; i < 39; i++) {
+    assert.equal((await first.inbox.report(body(i), caller())).state, 'written');
+    most = Math.max(most, first.journal.keys.length);
+    if (i < 38) await pass(first.journal, MINUTE);
+  }
+  for (let i = 0; i < 39; i++) assert.equal(first.journal.ids.has(series(2 * i + 1)), false);
+  // 补报期限 10 分钟：活窗口至多 11 个。驻留表里另有已过期窗口的序列，留到下一次压缩（已淘汰字节过半）为止，
+  // 所以至多约两倍于活窗口，而不是随 39 个窗口一直涨。
+  assert.ok(most <= 22, `驻留表最多 ${most} 项`);
+  // 重编号之后读回：同一窗口原样重报是重放，改了值是冲突。
+  await first.close();
+  engine.down();
+  const next = await rig(t, options);
+  await engine.ready('clean');
+  assert.equal((await next.inbox.report(body(38), caller())).replay, true);
+  assert.deepEqual((await next.inbox.report(body(38, 2), caller())).rejected.map(r => r.reason), ['manifest_conflict', 'conflict']);
+  // 全部过期：窗口与序列都回收，压缩后的账本只剩格式行与目录绑定。
+  for (let i = 0; i < 4; i++) await pass(next.journal, 5 * MINUTE);
+  assert.deepEqual([next.journal.status().windows, next.journal.keys.length, next.journal.ids.size, next.journal.status().deadBytes], [0, 0, 0, 0]);
+  assert.deepEqual([...new Set(readFileSync(file(dir), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line).t))], ['journal', 'catalog']);
+});
+
+test('manifest labels go through the same catalog check as samples: a value outside the declared enum, a missing key or an undeclared key is refused', async t => {
+  const { engine, inbox, at } = await setup(t);
+  await engine.ready('clean');
+  const samples = [{ metric: 'requests_total', labels: { route: 'list' }, value: 1 }];
+  for (const labels of [{ route: 'nope' }, {}, { route: 'list', extra: 'x' }]) {
+    await assert.rejects(inbox.report({ ...report(at(0), { samples }), manifest: [{ metric: 'requests_total', labels, value: 1 }] }, caller()), code('invalid_input'));
+  }
+  assert.equal((await inbox.report({ ...report(at(0), { samples }), manifest: manifestOf(samples) }, caller())).state, 'written');
+});
+
+test('a label key only counts as declared if the catalog declares it itself: constructor and other names on the prototype chain are refused for a metric without labels, in manifests and in samples', async t => {
+  const { engine, inbox, at } = await setup(t);
+  await engine.ready('clean');
+  const sample = { metric: 'queue_depth', value: 2, observedAt: at(1) };
+  for (const key of ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__']) {
+    for (const value of [1, 'x']) {
+      const labels = JSON.parse(`{${JSON.stringify(key)}:${JSON.stringify(value)}}`);
+      await assert.rejects(inbox.report({ ...report(at(0), { samples: [sample] }), manifest: [{ ...sample, labels }] }, caller()), code('invalid_input'));
+      const receipt = await inbox.report(report(at(0), { samples: [{ ...sample, labels }], manifest: false }), caller());
+      assert.deepEqual(receipt.rejected.map(r => r.reason), ['label_key'], `${key}=${value}`);
+    }
+  }
 });

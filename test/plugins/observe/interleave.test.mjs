@@ -45,15 +45,16 @@ async function sequence(t, seed) {
   const markerOf = end => Math.max(-1, ...vm.find(COMPLETE).filter(s => s.ts === end).map(s => s.value));
   const quiet = () => engine.state === 'ready' && mod.journal.replaying === null;
 
-  const check = () => {
+  const check = async () => {
     const samples = inVm();
-    // 1. 标记为 1 ⇒ 清单里每个样本都在引擎里，值等于账本里先到的那个值。
+    // 1. 标记为 1 ⇒ 清单里每个样本都在引擎里，值等于账本里先到的那个值。清单不常驻的从账本读回。
     for (const m of vm.find(COMPLETE).filter(s => s.value === 1)) {
       const w = [...mod.journal.windows.values()].find(x => x.end === m.ts && x.producer === m.metric.producer);
       assert.ok(w, `标记 1 的窗口 ${m.ts} 不在账本里`);
-      for (const [k, value] of w.manifest ?? []) {
-        assert.equal(samples.get(k)?.value, w.values.get(k), `窗口 ${m.ts} 标记为 1，清单样本 ${k} 在引擎里是 ${samples.get(k)?.value}`);
-        assert.equal(w.values.get(k), value);
+      for (const [series, ts, value] of await mod.journal.manifestOf(w) ?? []) {
+        const k = JSON.stringify([series, ts]), first = mod.journal.valueOf(w, series, ts);
+        assert.equal(samples.get(k)?.value, first, `窗口 ${m.ts} 标记为 1，清单样本 ${k} 在引擎里是 ${samples.get(k)?.value}`);
+        assert.equal(first, value);
       }
     }
     // 4. 已回执 written 的样本：重放收尾、引擎就绪时都查得到。
@@ -169,7 +170,7 @@ async function sequence(t, seed) {
   try {
     for (let step = 0; step < STEPS; step++) {
       await ops[choose()]();
-      check();
+      await check();
     }
     // 3. 故障停止：有限步之内每个已接收的窗口都到 written，重放收尾。
     log.push('heal');
@@ -181,13 +182,13 @@ async function sequence(t, seed) {
     for (let i = 0; i < 40 && !(quiet() && mod.journal.status().pending === 0); i++) await ops.time();
     assert.ok(quiet(), `故障停止后重放没有收尾：${JSON.stringify(mod.journal.status())}`);
     assert.equal(mod.journal.status().pending, 0, '故障停止后仍有窗口没到 written');
-    check();
+    await check();
     // 4. 再强杀重启一次，已回执 written 的样本都还在。
     log.push('final kill');
     engine.down();
     await up('abnormal');
     for (let i = 0; i < 5 && !quiet(); i++) await ops.time();
-    check();
+    await check();
     if (process.env.OBSERVE_INTERLEAVE_TRACE) {
       const data = vm.samples().map(s => [s.metric, s.ts, s.value]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
       t.diagnostic(`trace ${createHash('sha256').update(JSON.stringify([log, vm.requests, data])).digest('hex').slice(0, 16)} requests=${vm.requests.length} crossfire-hits=${log.filter(line => line === 'crossfire hit').length} mid-append-hits=${log.filter(line => line === 'mid-append hit').length}`);
