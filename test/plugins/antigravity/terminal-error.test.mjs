@@ -66,26 +66,28 @@ test('the notice is told from an agent message that is exactly that one line, wi
   assert.deepEqual(failedError(timed, { now: 0 }).data._meta.coda.failure, { kind: 'quota_exhausted', resetAt: '1970-01-06T17:33:39.000Z' });
   assert.deepEqual(failedError('RESOURCE_EXHAUSTED (code 429): ' + quota).data._meta.coda.failure, { kind: 'quota_exhausted' });
   assert.equal(failedError('RESOURCE_EXHAUSTED (code 429): Too many requests').data, undefined);
-  assert.equal(failedError(NOT_FOUND).data, undefined);
+  assert.deepEqual(failedError(` \n${NOT_FOUND} \n`).data._meta.coda.failure, { kind: 'service_unavailable', input: 'accepted' });
   assert.deepEqual(failedError(CAPACITY).data._meta.coda.failure, { kind: 'service_unavailable', input: 'accepted' });
   assert.deepEqual([serverNotice(CAPACITY), serverNotice(NOT_FOUND), serverNotice(QUOTING)], [true, false, false]);
   assert.equal(failedError(QUOTING, { server: false }).data, undefined);
   assert.notEqual(failedError(QUOTING).data, undefined, 'a transcript error is still told from its whole text');
 });
 
-test('a 404 after a completed tool is the error of the turn, a plain one; the tool and the earlier text stay, the chunk is not told', async t => {
+test('the transient 404 after a completed tool is a service failure; the tool and the earlier text stay, the chunk is not told', async t => {
   const { prompt, seen, p } = await turn(t, [chunk('Looking.'), tool('tool_call', 'in_progress'), tool('tool_call_update', 'completed'), notice(NOT_FOUND)]);
   const { result, error } = await prompt();
   assert.equal(result, undefined);
-  assert.deepEqual([error.code, error.message, error.data], [-32603, NOT_FOUND, undefined]);
+  assert.deepEqual([error.code, error.message, error.data._meta.coda.failure], [-32603, NOT_FOUND, { kind: 'service_unavailable', input: 'accepted' }]);
   assert.deepEqual(seen(), ['text:Looking.', 'tool_call:in_progress', 'tool_call_update:completed']);
   await stderr(p, /NOT_FOUND/);
 });
 
-test('a 4xx whose text quotes a 5xx is a plain error', async t => {
-  const { prompt } = await turn(t, [notice(QUOTING)]);
-  const { error } = await prompt();
-  assert.deepEqual([error.code, error.message, error.data], [-32603, QUOTING, undefined]);
+test('other 4xx notices remain plain errors, even when quoting a 5xx', async t => {
+  for (const text of ['PERMISSION_DENIED (code 403): Access denied.', 'NOT_FOUND (code 404): Model not found.', `${NOT_FOUND} More details.`, QUOTING]) {
+    const { prompt } = await turn(t, [notice(text)]);
+    const { error } = await prompt();
+    assert.deepEqual([error.code, error.message, error.data], [-32603, text, undefined]);
+  }
 });
 
 test('a 503 after a completed tool is a service failure whose input was accepted', async t => {

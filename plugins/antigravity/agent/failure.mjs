@@ -14,7 +14,8 @@ function quotaFailure(text, now) {
 }
 
 export function failedError(text, { server = SERVER_ERROR.test(text), now = Date.now() } = {}) {
-  const failure = QUOTA.test(text) ? quotaFailure(text, now) : server ? { kind: 'service_unavailable', input: 'accepted' } : null;
+  const unavailable = server || text.trim() === 'NOT_FOUND (code 404): Requested entity was not found.';
+  const failure = QUOTA.test(text) ? quotaFailure(text, now) : unavailable ? { kind: 'service_unavailable', input: 'accepted' } : null;
   return { code: -32603, message: text, ...(failure && { data: { _meta: { coda: { failure } } } }) };
 }
 
