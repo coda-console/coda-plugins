@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的标注</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.6 system-ui; }
+  body { margin: 16px; }
+  h1 { font-size: 18px; margin: 0; }
+  fieldset { margin: 20px 0; padding: 0; border: none; min-width: 0; }
+  legend { padding: 0 0 10px; }
+  button { border: 1px solid #8887; background: transparent; color: inherit; font: inherit;
+    border-radius: 10px; width: 46%; margin-right: 3%; min-height: 44px; }
+  button[aria-pressed=true] { background: #14644f; color: white; }
+</style>
+<h1>我的标注</h1>
+<main></main>
+<p role="status">正在加载题目…</p>
+<script type="module">
+  const coda = window.coda;
+  const kind = 'eggclaw-label/dataset@1';
+  const message = document.querySelector('[role=status]');
+  try {
+    const [dataset] = await coda.list(kind, { scope: 'local' });
+    const ref = { kind, id: dataset.id };
+    const { items } = await coda.query(ref, 'my-tasks', {});
+    message.textContent = '';
+    for (const { itemId, text, label } of items) {
+      const group = document.createElement('fieldset');
+      const question = document.createElement('legend');
+      question.textContent = text;
+      group.append(question);
+      for (const [value, title] of [['yes', '是'], ['no', '否']]) {
+        const button = document.createElement('button');
+        button.textContent = title;
+        button.setAttribute('aria-pressed', label === value);
+        button.onclick = async () => {
+          group.disabled = true;
+          try {
+            await coda.call(ref, 'set-label', { itemId, label: value });
+            for (const choice of group.querySelectorAll('button')) choice.setAttribute('aria-pressed', choice === button);
+            message.textContent = '已保存';
+          } catch {
+            message.textContent = '保存失败，请重新打开侧栏查看。';
+          } finally {
+            group.disabled = false;
+          }
+        };
+        group.append(button);
+      }
+      document.querySelector('main').append(group);
+    }
+  } catch {
+    message.textContent = '暂时无法读取题目，请重新打开侧栏。';
+  }
+</script>
+</html>
