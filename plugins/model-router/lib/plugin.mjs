@@ -1,8 +1,8 @@
 // 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
-// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、好友调用流 friend-use、管理服务 source-admin）。
+// 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、本机收到的好友分享（friends/model-share@1 的 catalog 与 call，同样并进叶子表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、好友调用流 friend-use、管理服务 source-admin）。
 import { LeafMetadata } from './metadata.mjs';
-import { fetchModelIds, fetchModels } from './models.mjs';
-import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
+import { fetchModelIds, fetchModels, modelIds } from './models.mjs';
+import { APIS, MODELS, POLICY, fitsModel, groupNames } from './policy.mjs';
 import { SOURCE } from './protocols.mjs';
 import { revisionOf } from './revision.mjs';
 import { sourceAdmin } from './source-admin.mjs';
@@ -18,12 +18,15 @@ const sourceLeaf = ({ id, spec, status, local, owner, location }, offline) => ({
   origin: 'source', id, kind: spec.protocol, name: spec.name, sourceId: spec.id, local: Boolean(local), owner, location,
   offline: offline || spec.enabled === false || status?.ready === false, stamp: String(spec.configRevision),
 });
+// 收到的好友分享：本机 friends 的一条 friends/model-share@1 记录给出目录（catalog）与调用流（call）；每片投影成一个只读叶子，ID 沿用 friends 给的。
+const SHARE = 'friends/model-share@1';
+const friendLeaf = (record, { id, api, displayName, issuerRoot, models }) => ({ origin: 'friend', id, kind: api, name: displayName, issuerRoot, models, record, local: false, offline: false, stamp: '' });
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
   constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs = 30_000, sourceOpsTimeouts } = {}) {
     Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs, maxBodyBytes, machineRefreshMs, sourceOpsTimeouts });
-    this.leaves = []; this.physical = []; this.sourceRecords = new Map(); this.machineRecords = new Map(); this.handles = new Map(); this.disposables = []; this.stopped = false;
+    this.leaves = []; this.physical = []; this.friends = []; this.friendError = null; this.friendRead = null; this.sourceRecords = new Map(); this.machineRecords = new Map(); this.handles = new Map(); this.disposables = []; this.stopped = false;
     this.refreshing = null; this.again = false; this.failures = 0; this.retry = null; this.machineTimer = null;
   }
 
@@ -79,6 +82,7 @@ export class ModelRouter {
       for (const record of await coda.list(MACHINE)) if (!touchedMachines.has(record.id)) this.machineRecords.set(record.id, record);
       this.merge();
       await this.refreshLeaves();
+      this.refreshFriends();
       for (const { id, api, base } of SERVICES) {
         const revision = revisionOf(this.sync.applied, api, this.getLimits);
         const handle = coda.modelServices.registerLocal(id, { url: `http://127.0.0.1:${port}${base}`, revision });
@@ -145,6 +149,7 @@ export class ModelRouter {
         this.machineRecords = new Map((await this.coda.list(MACHINE)).map(record => [record.id, record]));
         if (this.offlineMachines() !== before) { this.merge(); this.metadata.sync(); this.revise(); }
       } catch (error) { this.log(`重读机器记录失败：${message(error)}`); }
+      this.refreshFriends();
       if (!this.stopped) this.scheduleMachines();
     }, this.machineRefreshMs);
   }
@@ -161,10 +166,32 @@ export class ModelRouter {
     this.revise();
   }
 
-  // 路由叶子表：物理服务加空间里标准 3 接口的 Source。
+  // 收到的好友分享：启动时读一次 friends 的目录，之后由机器记录的周期重读顺带触发（不等它读完，不拖住机器记录的节奏）；在途的读取合并成一次。
+  // 没装 friends、读不到（含暂时不可用）一律当没有好友叶子（缺席），只在原因变了时记一次日志。
+  refreshFriends() {
+    this.friendRead ??= this.readFriends().finally(() => { this.friendRead = null; });
+    return this.friendRead;
+  }
+
+  async readFriends() {
+    let friends = [];
+    try {
+      const record = (await this.coda.list(SHARE, { scope: 'local' })).find(entry => entry.local && entry.plugin === 'friends');
+      if (record) friends = (await this.coda.query({ kind: SHARE, id: record.id }, 'catalog', {})).leaves.map(leaf => friendLeaf(record.id, leaf));
+      this.friendError = null;
+    } catch (error) {
+      if (error?.code !== 'not_found' && message(error) !== this.friendError) this.log(`读不到收到的好友分享，好友叶子按缺席处理：${message(error)}`);
+      this.friendError = message(error);
+    }
+    if (this.stopped || JSON.stringify(friends) === JSON.stringify(this.friends)) return;
+    this.friends = friends;
+    this.merge(); this.metadata.sync(); this.revise();
+  }
+
+  // 路由叶子表：物理服务、空间里标准 3 接口的 Source 与本机收到的好友分享。
   merge() {
     const sources = [...this.sourceRecords.values()].filter(({ spec }) => APIS.includes(spec.protocol)).map(record => sourceLeaf(record, this.sourceOffline(record)));
-    this.leaves = [...this.physical.map(leaf => ({ ...leaf, origin: 'service' })), ...sources];
+    this.leaves = [...this.physical.map(leaf => ({ ...leaf, origin: 'service' })), ...sources, ...this.friends];
   }
 
   // 空间里任一台机器的 Source 记录变了（含本机 source-admin 的增删改）。
@@ -175,16 +202,22 @@ export class ModelRouter {
     this.revise();
   }
 
-  // Source 叶子的一次调用：本机的直接执行，别的机器的经持有机的 direct 流（mode=route：不记评测回执）。
+  // Source 叶子的一次调用：本机的直接执行，别的机器的经持有机的 direct 流（mode=route：不记评测回执）；好友分享经本机 friends 的 call 流（?leaf=叶子 ID）。
   callSource(leaf, { method, path, search = '', headers, body }, { signal, overrideModel } = {}) {
+    if (leaf.origin === 'friend') {
+      const params = new URLSearchParams(search);
+      params.set('leaf', leaf.id);
+      return this.coda.openStream({ kind: SHARE, id: leaf.record }, 'call', { method, suffix: path, search: `?${params}`, headers, body: body.toString('utf8'), signal });
+    }
     if (leaf.local) return this.sources.invokeLocal(leaf.id, { method, path, search, headers, body }, { signal, overrideModel });
     const params = new URLSearchParams(search);
     params.set('mode', 'route');
     return this.coda.openStream({ kind: SOURCE, id: leaf.id }, 'direct', { method, suffix: path, search: `?${params}`, headers, ...(body === undefined ? {} : { body: body.toString('utf8') }), signal });
   }
 
-  // 叶子型号信息：物理服务直接问它的地址；Source 借自己的调用通道，列表解析与分页沿用 fetchModels。
+  // 叶子型号信息：物理服务直接问它的地址；Source 借自己的调用通道，列表解析与分页沿用 fetchModels；好友分享用目录里能存进成员的型号（没有窗口上限）。
   fetchLeafModels(leaf, options) {
+    if (leaf.origin === 'friend') return { models: new Map(leaf.models.filter(({ id }) => fitsModel(leaf.id, id)).map(({ id }) => [id, {}])), complete: true };
     if (leaf.origin !== 'source') return fetchModels(leaf, options);
     const fetch = (url, { signal }) => this.callSource(leaf, { method: 'GET', path: '/models', search: new URL(url).search }, { signal });
     return fetchModels({ kind: leaf.kind, url: 'http://source.invalid' }, { ...options, fetch });
@@ -202,6 +235,7 @@ export class ModelRouter {
         enabled: spec.enabled, keySet: spec.keySet, configRevision: spec.configRevision, owner, location, local: Boolean(local), offline: this.sourceOffline(record),
         ready: status?.ready === true, ...(status?.lastError ? { lastError: status.lastError } : {}),
       }; }),
+      friends: this.friends.map(({ id, kind, name, issuerRoot, models }) => ({ id, api: kind, displayName: name, issuerRoot, models })),
       cooldowns: this.cooldowns.entries(),
       recent: this.server.recent(),
     };
@@ -216,8 +250,10 @@ export class ModelRouter {
     };
   }
 
-  // 管理页不能直接发 HTTP：由被调用的节点替它去问叶子要型号名；leafId 可以是物理服务，也可以是任一台机器的 Source 记录。
+  // 管理页不能直接发 HTTP：由被调用的节点替它去问叶子要型号名；leafId 可以是物理服务、任一台机器的 Source 记录，或本机收到的好友分享（答目录里的型号 ID）。
   async models({ leafId }) {
+    const friend = this.friends.find(one => one.id === leafId);
+    if (friend) return { ids: modelIds(this.fetchLeafModels(friend).models, this.listing) };
     // 物理表刷新不了就用已知的，不挡着 Source 的型号查询。
     const leaf = (await this.coda.modelServices.listPhysical().catch(() => this.physical)).find(one => one.id === leafId), record = this.sourceRecords.get(leafId);
     if (!leaf && !record) throw this.coda.error('not_found', `没有这个物理模型服务或 Source：${leafId}`, { effects: 'none' });

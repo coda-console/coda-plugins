@@ -318,8 +318,12 @@ export function createShareForm(env) {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
-    // 模型来源读全空间的 model-router/source@1；没装 model-router、没有启用的 Anthropic 来源都不算读取故障，只在筛到「模型」时说明。
-    models.targets(members, coda).then(take(({ targets, hint }) => { catalog.model = targets; catalog.modelHint = hint; }));
+    // 模型：空间里三种接口的原生模型服务与 model-router/source@1 的 Anthropic 来源；一条也没有不算读取故障，只在筛到「模型」时说明。
+    // 原生服务的持有机不在这一页的成员里的，经空间机器目录核对后由页面补进成员（env.join）。
+    models.targets(members, ask, coda, env.join).then(take(({ targets, hint, problems }) => {
+      catalog.model = targets; catalog.modelHint = hint;
+      catalog.problems.push(...problems.map(one => one.message));
+    }));
     if (member) {
       ask(member, 'grants.targets').then(take(list => { catalog.exec = list.map(t => ({ ...t, gateway: member.id })); }), take(e => { catalog.exec = []; fail('exec', member.name, e.message); }));
       ask(member, 'agents.targets').then(take(list => { catalog.agent = list.map(t => ({ ...t, gateway: member.id })); }), take(e => { catalog.agent = []; fail('agent', member.name, e.message); }));
@@ -341,8 +345,9 @@ export function createShareForm(env) {
         why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : sessionTaken(friend, t.memberId, t.kind, t.id) ? '已授给 TA' : '', raw: t };
     });
     const modelTaken = (holder, id) => (env.outRows(friend) ?? []).some(r => r.type === 'model' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.id === id);
-    const model = (f.catalog.model ?? []).map(t => ({ key: `model:${t.memberId}:${t.id}`, type: 'model', id: t.id, name: t.name, sub: 'Anthropic Messages', holder: t.memberId, holderName: nameOf(t.memberId),
-      why: !friend ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法分享模型' : modelTaken(t.memberId, t.id) ? '已授给 TA' : '', raw: t }));
+    const model = (f.catalog.model ?? []).map(t => ({ key: `model:${t.memberId}:${t.id}`, type: 'model', id: t.id, name: t.name, sub: models.apiText(t.api), holder: t.memberId, holderName: nameOf(t.memberId),
+      why: models.unavailable(t, memberById(t.memberId)) ?? (!friend ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法分享模型' : modelTaken(t.memberId, t.id) ? '已授给 TA' : ''),
+      raw: t }));
     const all = [...session, ...agent, ...exec, ...model], holders = all.map(item => [item.holder, item.holderName]);
     // 同名持有机：条目上也写明带短尾号的持有机（Agent 的说明行本来就写出借机）。
     return all.map(item => {
@@ -402,7 +407,7 @@ export function createShareForm(env) {
     if (!type) return fill(f.parts.cfg);
     if (type === 'session') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' }, '只读：TA 只能查看这个会话的消息与进度，不能发消息、不能操作；随时可以撤销。'));
     if (type === 'model') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' },
-      '调用模型：TA 可以经你的好友网关调用这条模型来源（只有发消息、数 token 与列型号），API Key 不离开持有机。不限额、不记账；随时可以撤销，撤销对 TA 的下一次请求生效。'));
+      '调用模型：TA 可以经你的好友网关调用这个模型服务（只限对话、列型号等模型接口），API Key 不离开持有机。不限额、不记账；随时可以撤销，撤销对 TA 的下一次请求生效。'));
     if (type === 'agent') {
       const input = f.labelInput = h('input', { type: 'text', maxlength: String(LABEL_MAX + 1), 'aria-label': '展示名', placeholder: f.resource?.name ?? f.row?.resource.name ?? 'Agent',
         oninput: e => { edit(); f.label = e.target.value; update(); } });
@@ -479,13 +484,15 @@ export function createShareForm(env) {
         send: body => sessions.grant({ member, members, friend, target: { ...target, title: r.name }, requestId: body.requestId }, ask, coda),
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) };
     }
-    // 模型授权的正本在来源所在的持有机（coda/resource-grant@1，可以没装好友插件），只授给个人好友的根身份；结果不明的按原 requestId 重发，超窗只查回。
+    // 模型授权的正本在服务所在的持有机（coda/resource-grant@1，可以没装好友插件），只授给个人好友的根身份；结果不明的按原 requestId 重发，超窗只查回。
     if (type === 'model') {
       const member = memberById(r.holder), root = sessions.personRoot(friend);
-      if (!member) return { problem: '找不到这条模型来源所在的电脑' };
+      if (!member) return { problem: '找不到这个模型服务所在的电脑' };
+      const blocked = models.unavailable(r.raw, member);
+      if (blocked) return { problem: blocked };
       if (!root) return { problem: models.PERSON_REQUIRED };
-      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: models.MODEL_SOURCE, id: r.id } }, scope: '调用模型', autoRetry: true,
-        send: body => models.grant({ member, members, friend, target: { id: r.id, name: r.name }, requestId: body.requestId }, ask, coda),
+      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id } }, scope: '调用模型', autoRetry: true,
+        send: body => models.grant({ member, members, friend, target: { kind: r.raw.kind, id: r.id, name: r.name }, requestId: body.requestId }, ask, coda),
         look: pending => models.lookup({ member, requestId: pending.requestId, issued: { members, friend, name: r.name } }, ask, coda) };
     }
     const { member, why } = gatewayOf(friend, type);

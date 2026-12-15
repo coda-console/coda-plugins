@@ -169,9 +169,9 @@ function sessionGrantOut(member, grant, friends, members, notice, missing, title
     raw: { ...grant, v: 2, ...(gateways.length ? { noticeGateways: gateways } : {}), ...(notice ? {} : { discovery: missing ? 'missing' : 'unknown' }) } });
 }
 
-// 模型授出：正本在来源所在的持有机 `member`（读到 coda/resource-grant@1 的就是它），撤权只发给它。`noticeBy` 是这次读到发过发现通知的各台，
+// 模型授出：正本在服务所在的持有机 `member`（读到 coda/resource-grant@1 的就是它），撤权只发给它。`noticeBy` 是这次读到发过发现通知的各台，
 // 没读到的是发现同步待补（catalog_pending，照样能撤、能补发；`raw.discovery` 说是确实没发 'missing' 还是有网关读不到 'unknown'）。
-// `stale`：持有机这次读不到，这是页面留着的上次已知的授权：没撤、没过期的按持有机离线、状态待核实（`raw.stale`）。
+// `stale`：持有机这次读不到（整台，或只是这种资源），这是页面留着的上次已知的授权：没撤、没过期的按持有机离线、状态待核实（`raw.stale`）。
 function modelGrantOut(member, grant, friends, members, noticeBy, known, title, stale) {
   const key = grant.subject.key;
   const friend = friends.find(f => f.identityKind === 'person' && f.rootAuthor === key)
@@ -185,11 +185,11 @@ function modelGrantOut(member, grant, friends, members, noticeBy, known, title, 
     raw: { ...grant, ...(noticeBy.length ? {} : { discovery: known ? 'missing' : 'unknown' }), ...(stale ? { stale: true } : {}) } });
 }
 
-// 模型收到：好友网关发来的发现通知（models.list 的 received，签名机器已核对属于签发人根身份），按（签发人根身份, 授权号）成行。
+// 模型收到：好友网关发来的发现通知（models.list 的 received，签名机器已核对属于签发人根身份，字段已规范化成 v2），按（签发人根身份, 授权号）成行。
 function modelIn(member, notice, friends) {
   const friend = friendByChannel(friends, member.id, notice.channel?.node) ?? machineFriend(friends, member.id, notice.from);
   return row({ type: 'model', direction: 'in', grantId: notice.grantId, friend, status: member.offline ? 'gateway_unreachable' : 'active',
-    resource: { kind: 'model-router/source@1', id: notice.source, name: notice.sourceName, holder: notice.holder },
+    resource: { kind: notice.target.kind, id: notice.target.id, name: notice.displayName, holder: notice.target.holder },
     gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: '调用模型',
     originNote: `好友分享给 ${member.name}（签发人 ${shortAuthor(notice.from)}，正本在 TA 的持有机上）`, actions: [], raw: notice, member, key: `model:in:${notice.from}:${notice.grantId}` });
 }
@@ -282,15 +282,18 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
     if (value === undefined || failed(value)) { modelNoticesKnown = false; modelsUnread ||= value !== undefined; continue; }
     if (value.truncated) { modelNoticesKnown = false; modelsUnread = true; }
     for (const one of value.announced ?? []) {
-      const key = `${one.holder}\u0000${one.grantId}`;
+      const key = `${one.target.holder}\u0000${one.grantId}`;
       modelNotices.set(key, [...modelNotices.get(key) ?? [], member.id]);
     }
     for (const one of value.received ?? []) receive(modelIn(member, one, friends));
   }
   for (const member of members) {
     const book = read(member, 'modelGrants');
+    // 只有几种资源没读成（book.unread）：照读成的列，没读成的按那台的读取故障报。
+    for (const one of book?.unread ?? []) problems.push({ memberId: member.id, source: 'modelGrants', code: one.error.code ?? 'read_failed', message: one.error.message });
     for (const grant of book?.grants ?? [])
-      rows.push(modelGrantOut(member, grant, friends, members, modelNotices.get(`${grant.resource.holder}\u0000${grant.grantId}`) ?? [], modelNoticesKnown, book.titles?.[grant.resource.id], book.stale));
+      rows.push(modelGrantOut(member, grant, friends, members, modelNotices.get(`${grant.resource.holder}\u0000${grant.grantId}`) ?? [], modelNoticesKnown, book.titles?.[grant.resource.id],
+        book.stale || grant.stale === true));
   }
   const addAgent = (member, grant) => {
     const key = `${grant.holder ?? member.id}/${grant.grant}`;

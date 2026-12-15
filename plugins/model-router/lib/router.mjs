@@ -236,7 +236,7 @@ function collect(response, limit, ms, timers) {
 
 export class RouterServer {
   // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens? }。
-  // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source（origin 为 source）时的调用，回 Response；叶子表里没有 Source 叶子时可以不给。
+  // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source 或好友分享（origin 为 source、friend）时的调用，回 Response；叶子表里没有这两种叶子时可以不给。
   // `stateDir`：给了就把每条完成态的脱敏路由记录落盘到它下面的 route-trace.jsonl（`maxBytes` 为单文件上限）；不给不落盘。
   // `timers`、`transports`、`nextRequestId` 只为测试注入：定时器的 set/clear，按协议发请求的 http/https，与请求关联号的生成。
   constructor({ getPolicy, getLeaves, getLimits = () => ({}), callSource, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https }, stateDir, maxBytes, maxQueue, nextRequestId = () => randomBytes(6).toString('hex') }) {
@@ -481,9 +481,9 @@ export class RouterServer {
 
   // 一次尝试：{ forwarded, status }（已开始回客户端）、{ gone }（客户端走了）、{ failed, kind?, failure? }（换下一个；failed 是进轨迹的安全摘要，failure 是留着的失败响应）。
   // 已开始回客户端后上游流中断（客户端还在）时调 `onBroken()`。
-  attempt(args) { return args.leaf.origin === 'source' ? this.attemptSource(args) : this.attemptService(args); }
+  attempt(args) { return args.leaf.origin === 'source' || args.leaf.origin === 'friend' ? this.attemptSource(args) : this.attemptService(args); }
 
-  // Source 叶子：本机的直接执行，远端的经持有机的 direct 流；分类、冷却与透传和物理服务同一套。
+  // Source 与好友分享叶子：本机 Source 直接执行，远端的经持有机的 direct 流，好友分享经本机 friends 的 call 流；分类、冷却与透传和物理服务同一套。
   async attemptSource({ res, gone, rest, body, headers, leaf, member, tier, cool, requestId, onBroken }) {
     const query = rest.indexOf('?'), path = query < 0 ? rest : rest.slice(0, query), search = query < 0 ? '' : rest.slice(query);
     const stop = new AbortController(), payload = JSON.stringify({ ...body, model: member.model });
