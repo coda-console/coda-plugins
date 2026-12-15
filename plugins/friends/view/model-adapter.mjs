@@ -21,6 +21,10 @@ const STATE_NOTICE = { revoked: '授权已签发，但它在持有机上此刻�
 const book = holder => ({ kind: RESOURCE_GRANT, id: holder });
 const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
 const refusal = (message, code) => Object.assign(new Error(message), { code, refused: true });
+// 各台 models.list 的通知规整成同一种内部形状（v2 字段）：好友插件 0.38.0 的顶层 holder、source、sourceName 换成 api、target、displayName。
+const noticeShape = ({ holder, source, sourceName, ...notice }) => (notice.target ? notice
+  : { ...notice, api: 'anthropic-messages', target: { kind: MODEL_SOURCE, id: source, holder }, displayName: sourceName });
+const listShape = reply => ({ ...reply, announced: reply.announced?.map(noticeShape), received: reply.received?.map(noticeShape) });
 
 // 页面直调持有机的写：持有机亲自答的，明确什么也没写（effects none）是拒绝。
 async function write(coda, holder, operation, input, requestId) {
@@ -59,7 +63,7 @@ export async function list(members, ask, coda) {
   const pairs = await Promise.all(members.map(async member => {
     const offline = code => ({ error: Object.assign(new Error(`${member.name} 离线`), { code }) });
     const [models, modelGrantsRead] = await Promise.all([
-      member.loaded === false ? undefined : member.offline ? offline('peer_offline') : ask(member, 'models.list').catch(error => ({ error })),
+      member.loaded === false ? undefined : member.offline ? offline('peer_offline') : ask(member, 'models.list').then(listShape, error => ({ error })),
       member.offline ? offline('holder_offline') : modelGrants(coda, member.id).then(grants => ({ grants, titles }), error => ({ error })),
     ]);
     return [member.id, { ...(models === undefined ? {} : { models }), modelGrants: modelGrantsRead }];
@@ -78,7 +82,8 @@ export async function announce({ members, friend, grant, name }, ask) {
   for (const one of tried) {
     const gateway = memberById(members, one.memberId);
     try {
-      await ask(gateway, 'models.announce', { grantId: grant.grantId, holder: grant.resource.holder, source: grant.resource.id, sourceName: name || grant.resource.id, friend: grant.subject.key });
+      await ask(gateway, 'models.announce', { grantId: grant.grantId, api: 'anthropic-messages', target: { kind: MODEL_SOURCE, id: grant.resource.id, holder: grant.resource.holder },
+        displayName: name || grant.resource.id, friend: grant.subject.key });
       return { announcedBy: gateway.id };
     } catch (error) {
       if (error.code === ROUTER_MISSING) missing++;

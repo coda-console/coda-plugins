@@ -185,11 +185,11 @@ function modelGrantOut(member, grant, friends, members, noticeBy, known, title, 
     raw: { ...grant, ...(noticeBy.length ? {} : { discovery: known ? 'missing' : 'unknown' }), ...(stale ? { stale: true } : {}) } });
 }
 
-// 模型收到：好友网关发来的发现通知（models.list 的 received，签名机器已核对属于签发人根身份），按（签发人根身份, 授权号）成行。
+// 模型收到：好友网关发来的发现通知（models.list 的 received，签名机器已核对属于签发人根身份，字段已规范化成 v2），按（签发人根身份, 授权号）成行。
 function modelIn(member, notice, friends) {
   const friend = friendByChannel(friends, member.id, notice.channel?.node) ?? machineFriend(friends, member.id, notice.from);
   return row({ type: 'model', direction: 'in', grantId: notice.grantId, friend, status: member.offline ? 'gateway_unreachable' : 'active',
-    resource: { kind: 'model-router/source@1', id: notice.source, name: notice.sourceName, holder: notice.holder },
+    resource: { kind: notice.target.kind, id: notice.target.id, name: notice.displayName, holder: notice.target.holder },
     gatewayMachine: member.id, revokeTargetMachine: null, scopeSummary: '调用模型',
     originNote: `好友分享给 ${member.name}（签发人 ${shortAuthor(notice.from)}，正本在 TA 的持有机上）`, actions: [], raw: notice, member, key: `model:in:${notice.from}:${notice.grantId}` });
 }
@@ -282,7 +282,7 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
     if (value === undefined || failed(value)) { modelNoticesKnown = false; modelsUnread ||= value !== undefined; continue; }
     if (value.truncated) { modelNoticesKnown = false; modelsUnread = true; }
     for (const one of value.announced ?? []) {
-      const key = `${one.holder}\u0000${one.grantId}`;
+      const key = `${one.target.holder}\u0000${one.grantId}`;
       modelNotices.set(key, [...modelNotices.get(key) ?? [], member.id]);
     }
     for (const one of value.received ?? []) receive(modelIn(member, one, friends));

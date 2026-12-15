@@ -6914,7 +6914,7 @@ test('分享模型：类型筛选有「模型」，只列启用的 Anthropic 来
   const issued = log.calls.filter(c => c.op === 'issue');
   assert.deepEqual(issued.map(c => [c.machine, c.input]), [['b', { resource: { kind: MODEL, id: SRC, holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'model-use' }]]);
   assert.ok(issued[0].id, 'the call id is the requestId');
-  assert.deepEqual(sentOf(log, 'models.announce').map(s => [s.msg.grantId, s.msg.holder, s.msg.source, s.msg.sourceName, s.msg.friend]), [['gm1', 'b', SRC, 'Claude 主力', FRIEND]]);
+  assert.deepEqual(sentOf(log, 'models.announce').map(s => [s.msg.grantId, s.msg.api, s.msg.target, s.msg.displayName, s.msg.friend]), [['gm1', 'anthropic-messages', { kind: MODEL, id: SRC, holder: 'b' }, 'Claude 主力', FRIEND]]);
   assert.equal(form.hidden, true);
 });
 
@@ -6951,7 +6951,7 @@ test('分享模型：签发结果不明时「查回」按 lookup-request 查持�
 
 test('分享模型：好友详情列出「分享给 TA 的模型」及状态；撤销只发给持有机 B，确认后请各台网关撤回通知，行变已撤销', async t => {
   let grant = modelGrantOn('gm1');
-  const notice = { v: 1, issuerRoot: AUTHOR, grantId: 'gm1', holder: 'b', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: FRIEND };
+  const notice = { v: 2, issuerRoot: AUTHOR, grantId: 'gm1', api: 'anthropic-messages', target: { kind: MODEL, id: SRC, holder: 'b' }, capability: 'model-use', displayName: 'Claude 主力', bridge: 'br', to: FRIEND };
   const { page, log, detail } = await openPerson(t, { directory: MODEL_DIRECTORY,
     share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: { announced: [notice], received: [], truncated: false }, default: { announced: [], received: [], truncated: false } }) },
     grants: (target, op) => {
@@ -6969,6 +6969,27 @@ test('分享模型：好友详情列出「分享给 TA 的模型」及状态；�
   assert.deepEqual(log.calls.filter(c => c.op === 'revoke').map(c => [c.machine, c.input]), [['b', { grantId: 'gm1' }]]);
   assert.deepEqual(sentOf(log, 'models.unannounce').map(s => [s.machine, s.msg.grantId]).sort(), [['a', 'gm1'], ['b', 'gm1']]);
   assert.equal(badgeOf(page, row()), '已撤销');
+});
+
+test('分享模型：同一轮里旧版（0.38.0，顶层 holder / source / sourceName）与新版机器的 models.list 回包混着来——发出、收到两路都规整成同一种形状，页面照常画', async t => {
+  const legacyOut = { v: 1, issuerRoot: AUTHOR, grantId: 'gm1', holder: 'b', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: FRIEND };
+  const legacyIn = { v: 1, issuerRoot: FRIEND, grantId: 'gi1', holder: 'ta-x', source: SRC, capability: 'model-use', sourceName: 'TA 的旧来源', bridge: 'br',
+    from: FRIEND, gateway: FRIEND, channel: { node: 'n1', peerNode: null } };
+  const newIn = { v: 2, issuerRoot: FRIEND, grantId: 'gi2', api: 'openai-completions', target: { kind: 'openai-completions', id: SRC, holder: 'ta-y' }, capability: 'model-use',
+    displayName: 'TA 的新目标', bridge: 'br', from: FRIEND, gateway: FRIEND, channel: { node: 'n2', peerNode: null } };
+  const { page, detail } = await openPerson(t, { directory: MODEL_DIRECTORY,
+    share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: { announced: [legacyOut], received: [legacyIn], truncated: false }, b: { announced: [], received: [newIn], truncated: false } }) },
+    grants: (target, op) => (op === 'list' ? { grants: target.id === 'b' ? [modelGrantOn('gm1')] : [] } : { status: 'not-found' }) });
+  await flush();
+  const out = listRows(page, detail).find(one => one.textContent.includes('Claude 主力'));
+  assert.equal(badgeOf(page, out), '可用', '旧版网关发过的通知认得出，不标发现同步待补');
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  await flush();
+  for (const [name, holder] of [['TA 的旧来源', 'ta-x'], ['TA 的新目标', 'ta-y']]) {
+    const row = listRows(page, detail).find(one => one.textContent.includes(name));
+    assert.ok(row, name);
+    assert.ok(row.textContent.includes(`持有机 ${holder}`) && row.textContent.includes('调用模型'), row.textContent);
+  }
 });
 
 test('分享模型：签发后持有机上这份授权已撤销——不发通知，表单留着如实写出，只能关闭', async t => {
@@ -7008,7 +7029,7 @@ test('分享模型：候选网关都缺新版 model-router（model_router_missin
 
 test('分享模型：持有机 B 掉线后重读读不到，详情留着上次已知的授权行，标「持有机离线 / 状态待核实」', async t => {
   const offline = [];
-  const notice = { v: 1, issuerRoot: AUTHOR, grantId: 'gm1', holder: 'b', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: FRIEND };
+  const notice = { v: 2, issuerRoot: AUTHOR, grantId: 'gm1', api: 'anthropic-messages', target: { kind: MODEL, id: SRC, holder: 'b' }, capability: 'model-use', displayName: 'Claude 主力', bridge: 'br', to: FRIEND };
   const { page, detail } = await openPerson(t, { offline, directory: MODEL_DIRECTORY,
     share: { ...MODEL_SHARE_REPLIES, 'models.list': byMachine({ a: { announced: [notice], received: [], truncated: false }, default: { announced: [], received: [], truncated: false } }) },
     grants: (target, op) => (op === 'list' ? { grants: target.id === 'b' ? [modelGrantOn('gm1')] : [] } : { status: 'not-found' }) });

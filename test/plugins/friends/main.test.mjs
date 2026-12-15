@@ -9,7 +9,7 @@ import { activate, deactivate } from '../../../plugins/friends/main.mjs';
 async function host(t, state, listed = []) {
   const dir = state === undefined ? await mkdtemp(join(tmpdir(), 'friends-main-')) : state;
   if (state === undefined) t.after(() => rm(dir, { recursive: true, force: true }));
-  const self = new Map(), views = new Map(), operations = [], streams = [], served = [], disposed = [], models = [];
+  const self = new Map(), views = new Map(), operations = [], streams = [], served = [], disposed = [];
   const never = name => () => { throw new Error(`activate must not call coda.${name}`); };
   const coda = { plugin: { id: 'friends', path: '/x', state: dir }, query: never('query'), call: never('call'),
     get: async () => null, list: async (kind, filter) => { listed.push([kind, filter]); return []; }, put: async () => ({}), watch: async () => ({ dispose: () => disposed.push('watch') }),
@@ -19,14 +19,13 @@ async function host(t, state, listed = []) {
     serve: async name => { served.push(`service ${name}`); return { dispose: () => disposed.push(`service ${name}`) }; },
     serveTunnel: async ({ endpoints }) => { served.push(`tunnel ${Object.keys(endpoints)}`); return { dispose: () => disposed.push(`tunnel ${Object.keys(endpoints)}`) }; },
     self: { handle: (name, fn) => { self.set(name, fn); return { dispose: () => disposed.push(name) }; } },
-    modelServices: { registerLocal: (id, entry) => { models.push([id, entry.url]); return { update() {}, dispose: () => disposed.push(`model ${id}`) }; } },
     views: { register: (id, provider) => { views.set(id, provider); return { dispose() {} }; } } };
   const open = () => {
     const page = { got: [], tell: null };
     views.get('friends').open({ postMessage: m => { page.got.push(m); return true; }, onMessage: fn => { page.tell = fn; }, onClose() {} });
     return page;
   };
-  return { coda, dir, self, views, operations, streams, served, disposed, models, open };
+  return { coda, dir, self, views, operations, streams, served, disposed, open };
 }
 const settled = () => new Promise(resolve => setTimeout(resolve, 30));
 // 等到页面收到这条消息的回复（最多 5 秒）：有的回复要读磁盘，机器忙时比固定的几十毫秒慢，回复的先后就会乱。
@@ -43,7 +42,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['execution-grant', 'forget', 'transit-route'].map(name => `coda/agent-runtime@1/${name}`),
     ...['execution-grant', 'list-grants', 'lookup-request', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
-    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec',
+    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'friends/model-share@1/catalog', 'remote-exec/machine@1/exec',
     ...['scan', 'fetch', 'push', 'legacy-candidates'].map(name => `friends/graph-sync@1/${name}`)].sort());
   // 好友事实同步：原生客户端的具名服务与直连好友的隧道端点。
   assert.deepEqual(h.served, ['service graph-sync', 'tunnel graph-sync']);
@@ -51,11 +50,8 @@ test('activate registers the policy and sharing handlers, the gateway operations
   const six = kind => ['acp-in', 'acp-out', 'attachment-in', 'file-out', 'project-in', 'project-out'].map(name => `${kind}/${name}`);
   assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
     'friends/agent-bridge@1/session-v2', 'friends/agent-bridge@1/quota-summary', 'friends/agent-bridge@1/packet-claim', 'friends/agent-bridge@1/packet-budget',
-    'friends/model-share@1/use', 'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
+    'friends/model-share@1/call', 'friends/model-share@1/use', 'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push'].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
-  // 好友机 D 的本机代理：本机模型服务 friend 登记在回环随机端口。
-  assert.deepEqual(h.models.map(([id]) => id), ['friend']);
-  assert.match(h.models[0][1], /^http:\/\/127\.0\.0\.1:\d+$/);
 });
 
 test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent 网关', async t => {
@@ -188,11 +184,11 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
   deactivate();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
   assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
-    ...['fetch', 'legacy-candidates', 'push', 'scan'].map(name => `friends/graph-sync@1/${name}`), 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
-    'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'model friend', 'models.announce', 'models.list', 'models.unannounce',
+    ...['fetch', 'legacy-candidates', 'push', 'scan'].map(name => `friends/graph-sync@1/${name}`), 'friends/model-share@1/catalog', 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
+    'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'models.announce', 'models.list', 'models.unannounce',
     'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
     'policy.get', 'policy.setKind', 'proxies.list', 'service graph-sync', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce',
-    'stream friends/model-share@1/use', 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch']);
+    'stream friends/model-share@1/call', 'stream friends/model-share@1/use', 'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch']);
   deactivate();
 });
 

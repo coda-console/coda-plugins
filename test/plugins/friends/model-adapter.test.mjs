@@ -60,7 +60,7 @@ test('签发：在持有机 A 的 coda/resource-grant@1 上 issue（model-use，
   assert.deepEqual(coda.log.queries.map(([ref, op, input]) => [ref.id, op, input]), [['mac-a', 'get', { grantId: 'g1' }]], '发通知前先向持有机核对');
   assert.equal(issued.grantId, 'g1');
   assert.ok(['mac-a', 'mac-b'].includes(issued.announcedBy));
-  assert.deepEqual(f.asked.map(([, type, input]) => [type, input]), [['models.announce', { grantId: 'g1', holder: 'mac-a', source: SRC, sourceName: 'Claude 主力', friend: PAL }]]);
+  assert.deepEqual(f.asked.map(([, type, input]) => [type, input]), [['models.announce', { grantId: 'g1', api: 'anthropic-messages', target: { kind: SOURCE, id: SRC, holder: 'mac-a' }, displayName: 'Claude 主力', friend: PAL }]]);
   await assert.rejects(models.grant({ member: a, members: f.members, friend: f.bare, target: { id: SRC }, requestId: 'r-2' }, f.ask, coda),
     error => error.refused === true && error.message === models.PERSON_REQUIRED);
   assert.equal(coda.log.calls.length, 1);
@@ -108,8 +108,8 @@ test('lookup-request 的三种结果经写管线展示：命中 → 完成，明
 });
 
 test('列表与投影：A 的模型授权（按资源种类读）与各台 models.list 的通知投成「模型」行：已通知为可用、没通知为发现同步待补、已撤、持有机离线；收到的通知成 TA 授给我的一行', async () => {
-  const notice = { v: 1, issuerRoot: ME, grantId: 'g1', holder: 'mac-a', source: SRC, capability: 'model-use', sourceName: 'Claude 主力', bridge: 'br', to: PAL };
-  const received = { ...notice, grantId: 'g7', holder: 'their-a', issuerRoot: PAL, from: PAL, gateway: PAL_B, channel: { node: 'b1', peerNode: null } };
+  const notice = { v: 2, issuerRoot: ME, grantId: 'g1', api: 'anthropic-messages', target: { kind: SOURCE, id: SRC, holder: 'mac-a' }, capability: 'model-use', displayName: 'Claude 主力', bridge: 'br', to: PAL };
+  const received = { ...notice, grantId: 'g7', target: { kind: SOURCE, id: SRC, holder: 'their-a' }, issuerRoot: PAL, from: PAL, gateway: PAL_B, channel: { node: 'b1', peerNode: null } };
   const f = fixture({ replies: { 'mac-a models.list': { announced: [], received: [], truncated: false }, 'mac-b models.list': { announced: [notice], received: [received], truncated: false } } });
   const coda = pageCoda({ directory: [source(SRC, 'mac-a', { name: 'Claude 主力' })],
     queries: { 'mac-a list': { grants: [modelGrant('g1'), modelGrant('g2'), modelGrant('g3', { state: 'revoked' }), { ...modelGrant('gs'), capability: 'session-read' }] } } });
