@@ -406,6 +406,36 @@ test('missing a boundary drops the window that cannot be attributed to one minut
   assert.equal(coda.calls.length, 3);
 });
 
+test('the event loop blocked for over a minute and the catch-up seal lands within tolerance: the hits between the boundary and the clearing are never in a complete window', async () => {
+  const clock = lateClock(T + 30_000), coda = host();
+  const producer = createProducer({ coda, catalog: catalog(), clock });
+  const hit = producer.bind('requests_total', { route: 'list' });
+  producer.start();
+  await settle();
+  hit.inc(3);
+  // 事件循环从 12:00:30 卡到 12:02:00.5：错过 12:01 与 12:02 两个边界，补封在 12:02 的容差内，这个窗口累计了两分钟的打点，不报；
+  // 12:02:00 到 12:02:00.5 之间的 4 次打点属于下一个窗口，被这次清槽带走。
+  clock.now = () => T + 2 * MINUTE + 200;
+  hit.inc(4);
+  clock.fire(T + 2 * MINUTE + 500);
+  await settle();
+  assert.deepEqual([coda.calls.length, producer.stats().late], [0, 1]);
+
+  // 下一个窗口准时封，但它开头的打点已被清掉：不能报成完整的窗口。
+  hit.inc(5);
+  clock.fire(T + 3 * MINUTE);
+  await settle();
+  assert.deepEqual([coda.calls.length, producer.stats().late], [0, 2]);
+
+  hit.inc(6);
+  clock.fire(T + 4 * MINUTE);
+  await settle();
+  const body = JSON.parse(coda.bodies[0]);
+  assert.deepEqual(body.window, { start: T + 3 * MINUTE, end: T + 4 * MINUTE });
+  assert.equal(body.samples[0].value, 6);
+  assert.deepEqual(producer.stats().late, 2);
+});
+
 test('stop: the timer and the call in flight are cancelled', async () => {
   const { clock, coda, hits, minute, producer } = await setup();
   let signal;

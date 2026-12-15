@@ -104,6 +104,16 @@ test('catalog: same version must keep its content; a new version takes over from
   await assert.rejects(inbox.report(report(at(7), { catalogVersion: 3, from: at(1) }), caller()), error => error.code === 'conflict' && /生效起点/.test(error.message));
 });
 
+test('catalog: before the new version is bound an old window ending past its from is taken and the binding fails; the version number is still free, a later from binds it', async t => {
+  const { inbox } = await ready(t);
+  await inbox.report(report(at(0)), caller());
+  // 新版本 2 从 at(5) 起，还没有绑定；旧版本在切换点之后又报了 [at(5), at(6))：收下。
+  assert.equal((await inbox.report(report(at(5)), caller())).state, 'written');
+  await assert.rejects(inbox.report(report(at(5), { catalogVersion: 2, from: at(5) }), caller()), error => error.code === 'conflict' && /生效起点/.test(error.message));
+  // 绑定失败什么都没写：同一个版本号换一个更晚的 from 就能绑定，不用升版本。
+  assert.equal((await inbox.report(report(at(6), { catalogVersion: 2, from: at(6) }), caller())).state, 'written');
+});
+
 test('catalog: the same version with only its from moved earlier is refused, and the bound from decides which windows it covers', async t => {
   const dir = stateDir(t);
   const { inbox, close } = await ready(t, { dir });

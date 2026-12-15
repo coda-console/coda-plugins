@@ -6,9 +6,10 @@ import { realClock } from './clock.mjs';
 
 const MiB = 2 ** 20, GiB = 2 ** 30;
 
-// 临时默认值，容量实测（提案第十节）后再定。
+// 默认值取自 Mac 上的容量实测（plugins/observe/BENCHMARK.md「磁盘预算默认值」）：8 个节点、每节点 150 条序列、再加 40 个本机生产方，
+// 补满 24 小时窗口账本约 125 MB、引擎 30 天约 70 MB；预算是上限不是占用，留够余量，高水位与低水位的间隔（预算的 20%）大于补报突发的瞬时峰值。
 export const DEFAULTS = Object.freeze({
-  maxBytes: 2 * GiB, // 状态目录的字节预算，可由设置 observe.storageBudgetMB 改
+  maxBytes: GiB, // 状态目录的字节预算，可由设置 observe.storageBudgetMB 改
   highRatio: 0.9, // 状态目录达到预算的这个比例就暂停入库
   lowRatio: 0.7, // 暂停后降到这个比例以下才恢复
   retentionPeriod: '30d', // 引擎 -retentionPeriod

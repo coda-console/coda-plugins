@@ -26,13 +26,16 @@ export const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:regist
 // npm trust rejects any flag it does not define (EUSAGE Unknown flag), the scope flag included.
 export const TRUST_FLAGS = [`--registry=${REGISTRY}`];
 
+// `private: true` 的包不发布（同 npm 自己的语义：npm publish 对它报 EPRIVATE），也不要求公开包名。
+const isPrivate = ({ manifest }) => manifest.private === true;
+
 export function packages(root = ROOT) {
   return readdirSync(join(root, 'plugins')).sort().map(id => `plugins/${id}`).map(path => {
     const dir = resolve(root, path), manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    if (!NAME.test(manifest.name) || manifest.publishConfig?.access !== 'public')
+    if (manifest.private !== true && (!NAME.test(manifest.name) || manifest.publishConfig?.access !== 'public'))
       throw new Error(`${path} 没有公开的 @coda-console 包名`);
     return { dir, manifest };
-  });
+  }).filter(entry => !isPrivate(entry));
 }
 
 // Only a registry 404 means absent; authentication, network and server failures must stop the release.
@@ -218,7 +221,7 @@ export async function deprecate({ name, version, message }, run = spawnSync, sle
 
 // The packages whose current version npm does not have yet: what a plain run would publish.
 export function pending(list, run = spawnSync) {
-  return list.filter(({ manifest }) => !published(`${manifest.name}@${manifest.version}`, run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
+  return list.filter(entry => !isPrivate(entry)).filter(({ manifest }) => !published(`${manifest.name}@${manifest.version}`, run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
 }
 
 // What `npm pack` would put in the archive; observe's VictoriaMetrics packages carry a staged binary that git does not.

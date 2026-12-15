@@ -139,15 +139,17 @@ export class Producer {
   // 提早 1 秒内到也算这一分钟；下一次对齐到下一个整分钟。
   // 两件事分开判：
   // 1. 这个窗口的增量能不能归到一个分钟：晚到超过 1 秒（槽位里混着边界前后的打点），或错过了一个以上的边界（槽位里是好几分钟的累计），都不能，这个窗口不报。
-  // 2. 这次清槽有没有越过边界、吃掉下一个窗口开头的打点：只有晚到超过 1 秒才算，那下一个窗口也不报；
+  // 2. 这次清槽有没有越过边界、吃掉下一个窗口开头的打点：晚到超过 1 秒算；错过了边界（事件循环卡住一分钟以上）后补封，
+  //    只要清槽在可归属的边界之后（哪怕在容差内）也算，因为这个窗口已被丢弃，边界之后到清槽之间的打点没有地方可算，下一个窗口也不报；
   //    清槽恰好落在边界上（比如时钟跳变后回调正好在整分钟）没吃掉任何打点，下一个窗口照常报。
   #tick() {
     const now = this.clock.now(), end = Math.floor((now + TOLERANCE_MS) / MINUTE) * MINUTE;
     this.timer = this.clock.setTimeout(() => this.#tick(), end + MINUTE - now);
     if (end <= this.sealed) return;
     const late = now - end > TOLERANCE_MS;
-    const reliable = !late && end - this.sealed <= MINUTE && !this.lateOpen;
-    this.lateOpen = late;
+    const missed = end - this.sealed > MINUTE;
+    const reliable = !late && !missed && !this.lateOpen;
+    this.lateOpen = late || (missed && now > end);
     this.sealed = end;
     this.#seal(end, reliable);
     if (this.skip > 0) this.skip--;

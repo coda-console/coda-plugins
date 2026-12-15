@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -490,4 +490,56 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   assert.match(job('archives'), /node scripts\/publish-npm\.mjs --dry-run --plan "\$RUNNER_TEMP\/plan\.json"/);
   assert.match(job('publish'), /node scripts\/publish-npm\.mjs --plan "\$RUNNER_TEMP\/plan\.json"/);
   for (const name of ['archives', 'publish']) assert.match(job(name), /printf '%s' "\$PENDING" > "\$RUNNER_TEMP\/plan\.json"/);
+});
+
+test('a package with private: true is neither listed, planned nor published; the three VM packages still are', async t => {
+  // 夹具：一个 private 的包（没有公开包名也不报错）和一个普通的公开包。
+  const root = mkdtempSync(join(tmpdir(), 'publish-npm-private-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [id, manifest] of Object.entries({
+    held: { name: '@coda-console/held', version: '0.1.0', private: true },
+    open: { name: '@coda-console/open', version: '0.1.0', publishConfig: { access: 'public' } },
+  })) {
+    mkdirSync(join(root, 'plugins', id), { recursive: true });
+    writeFileSync(join(root, 'plugins', id, 'package.json'), JSON.stringify(manifest));
+  }
+  assert.deepEqual(packages(root).map(({ manifest }) => manifest.name), ['@coda-console/open']);
+  // 没有 private 的包仍要有公开包名。
+  writeFileSync(join(root, 'plugins', 'open', 'package.json'), JSON.stringify({ name: '@coda-console/open', version: '0.1.0' }));
+  assert.throws(() => packages(root), /没有公开的 @coda-console 包名/);
+
+  // pending 自己也跳过 private（直接给它一份清单时）：不问 registry。
+  const asked = [];
+  const held = { dir: '/plugins/held', manifest: { name: '@coda-console/held', version: '0.1.0', private: true } };
+  assert.deepEqual(pending([held, pkg], (...args) => { asked.push(args[1][1]); return E404; }), [{ name: NAME, version: '1.2.3' }]);
+  assert.deepEqual(asked, [`${NAME}@1.2.3`]);
+
+  // 本仓：observe 现在是 private，三个 VM 子包照常进计划、进 dry-run、进发布。
+  const names = packages().map(({ manifest }) => manifest.name);
+  assert.ok(!names.includes('@coda-console/observe'));
+  for (const platform of ['darwin-arm64', 'linux-x64', 'linux-arm64']) assert.ok(names.includes(packageName(platform)), platform);
+  assert.equal(JSON.parse(readFileSync(new URL('../plugins/observe/package.json', import.meta.url), 'utf8')).private, true);
+
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  t.mock.method(process.stdout, 'write', () => true);
+  await main(['--emit-plan'], { run: fakeNpm({ view: E404 }).run });
+  const plan = JSON.parse(lines.join('\n')).map(({ name }) => name);
+  assert.ok(!plan.includes('@coda-console/observe'));
+  assert.equal(plan.filter(name => name.includes('/observe-vm-')).length, 3);
+
+  const all = packages();
+  const pack = (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: cwd.includes('/observe-vm-') ? vmFiles() : [] }]) });
+  const dry = fakeNpm({ pack, view: E404 });
+  await main(['--dry-run'], { run: dry.run });
+  const packed = dry.calls.filter(({ args }) => args[0] === 'pack').map(({ options }) => options.cwd);
+  assert.ok(!packed.some(dir => dir.endsWith('/plugins/observe')));
+  assert.equal(packed.filter(dir => dir.includes('/observe-vm-')).length, 3);
+  assert.equal(packed.length, all.length);
+
+  const real = fakeNpm({ pack, view: E404, publish: { status: 0, stdout: '', stderr: '' } });
+  await main([], { run: real.run });
+  const sent = real.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd);
+  assert.ok(!sent.some(dir => dir.endsWith('/plugins/observe')));
+  assert.equal(sent.filter(dir => dir.includes('/observe-vm-')).length, 3);
 });

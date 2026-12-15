@@ -4,7 +4,8 @@
   "displayName": "观测",
   "description": "在本机托管时序引擎，收本机插件上报的打点计数，按磁盘预算入库，并提供查询、涨幅排行与看板",
   "icon": { "symbol": "chart.xyaxis.line", "color": "indigo" },
-  "version": "0.4.0",
+  "version": "0.5.1",
+  "private": true,
   "categories": ["机器与资源"],
   "engines": { "node": ">=24", "coda": 73 },
   "type": "module",
@@ -15,7 +16,7 @@
       "title": "观测",
       "properties": {
         "observe.storageBudgetMB": {
-          "title": "存储预算（MB）", "type": "integer", "order": 1, "minimum": 256, "default": 2048,
+          "title": "存储预算（MB）", "type": "integer", "order": 1, "minimum": 256, "default": 1024,
           "description": "观测数据在这台机器上最多占用的空间，包括时序库、待重放数据与缓存。用到预算的 90% 时暂停入库，降到 70% 以下后恢复。磁盘剩余空间不足时同样暂停。"
         }
       }
@@ -87,5 +88,5 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/observe" },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib", "producer", "view"]
+  "files": ["main.mjs", "lib", "producer", "view", "BENCHMARK.md"]
 }
