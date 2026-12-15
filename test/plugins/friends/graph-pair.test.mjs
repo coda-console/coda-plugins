@@ -255,3 +255,17 @@ test('旧绑定不能跨轮写，新轮以本机已签邀请为准，较旧确�
   assert.deepEqual((await push([fact(B, A, 'accept', 4, y)], { ...hosted(), roundId: y })).result.results, ['stored']);
   assert.equal(store.foldPair(A, B).roundId, y);
 });
+
+test('普通同步占满两个在途名额时关轮仍能进，关轮自己也只有两个名额；空批不走关轮', async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { push, call } = await setup(t, [init], async ({ phase }) => {
+    if (phase === 'begin') { entered.resolve(); await release.promise; }
+  });
+  entered.promise.then(release.resolve);
+  const caller = hosted();
+  // 同一刻发出：交接一开始，后到的请求就会被「交接未就绪」挡掉，限流的名额只在这之前占着。
+  const replies = await Promise.all([accept, accept, accept, close, close, close].map(one => push([one], caller)));
+  assert.deepEqual(replies.map(reply => reply.result?.results[0] ?? reply.error.code),
+    ['stored', 'known', 'rate_limited', 'stored', 'known', 'rate_limited']);
+  assert.equal((await call('push', { items: [] }, caller)).error.code, 'invalid_input');
+});
