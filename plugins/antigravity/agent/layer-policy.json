@@ -1,9 +1,10 @@
 {
-  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest, credential and TCP grants). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
+  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest, credential and TCP grants, and mounts `workspace` when the project machine offers its files). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20.",
   "timeout": "24h",
   "executable": "/workspace/view/bin/agy",
   "argv": ["acp", "--disable-telemetry", "--dangerously-skip-permissions"],
   "cwd": "/workspace/view/tmp",
+  "workspace": { "path": "/workspace/view/ws", "directory": "ws", "provider": "workspace" },
   "token": "home/.gemini/antigravity-cli/antigravity-oauth-token",
   "settings": { "disableTelemetry": true },
   "tcp": ["daily-cloudcode-pa.googleapis.com:443", "aicode.googleapis.com:443", "oauth2.googleapis.com:443", "www.googleapis.com:443"],

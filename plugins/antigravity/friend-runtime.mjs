@@ -25,6 +25,8 @@ const methods = new Set(['initialize', 'session/new', 'session/resume', 'session
 // The project machine's workspace tools are the `workspace__` ones it lists; those (older ones list the first three) are what is exposed.
 const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
   .filter(name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['workspace', 'controller'].includes(name)).slice(0, 32);
+// The project machine's file server for a Layer's workspace mount (`providerMcpNames`): the first it names, as a callback can name it.
+const providerName = names => (Array.isArray(names) ? names : []).find(name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name));
 let dispose;
 
 // `launch` starts the friend stream's sealed agy; `probeLaunch` the catalog probe's, in agent-layer as lent sessions run.
@@ -123,11 +125,12 @@ export function deactivate() {
 // `fail` of the Core entry keeps the category (`failure`) for the JSON-RPC error's `data` it answers with, as an internal error (-32603):
 // a service not available is no invalid parameter.
 // Every service of the session is listed to agy within `readyMs` of its opening, or the opening fails as a passing unavailability.
-// With `layer` (agent/layer.mjs launches agy in agent-layer) nothing of MCP is offered to agy: requests still pending when the
-// Layer exits are answered with the error of its exit.
+// With `layer` (agent/layer.mjs launches agy in agent-layer) nothing of MCP is offered to agy: the project machine's files, where
+// it offers them, are the Layer's workspace mount, served through `forward`; requests still pending when the Layer exits are
+// answered with the error of its exit.
 export async function openRun({ directory, stop, signal: live, grant, forward, core = false, catalog = false, layer = false, remember = () => {}, forget = () => {}, launch = start, executable, readyMs = retryBudget(10_000),
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
-  const run = { core, catalog, layer, readyMs, grant, directory, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
+  const run = { core, catalog, layer, readyMs, grant, directory, forward, stop, signal: live, mcpNames: [], mcpTools: new Map(), workspaceTools: [], started: Promise.withResolvers(), done: Promise.withResolvers(), toolListSent: Promise.withResolvers(), toolsReady: false, configs: new Set(), go: new Map(), abandoned: new Set(), selected: null };
   const pending = new Set();
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
@@ -335,6 +338,7 @@ async function input(run, value) {
     // Eager MCP tools avoid exposing the CLI's native file reader for lazy tool schemas.
     const names = params._meta?.coda?.friendMcpNames;
     run.workspaceMode = run.layer ? 'off' : !Array.isArray(names) ? 'legacy' : names.includes('workspace') ? 'required' : 'off';
+    if (run.layer) run.provider = providerName(params._meta?.coda?.providerMcpNames);
     const offered = run.layer ? [] : mcpNames(names);
     for (let offset = 0; offset < offered.length; offset += 8) {
       const discovered = await Promise.all(offered.slice(offset, offset + 8).map(async name => {
@@ -395,6 +399,8 @@ async function input(run, value) {
     if (!run.configs.has(configId) || typeof value !== 'string') return reject('该 Antigravity 配置不可用');
     return send(run, { ...rpc, id, method, params: { sessionId: run.selected, configId, value } });
   }
+  // The cancel ends the turn's file operations first: none waiting or arriving is sent to the project machine after it.
+  run.files?.cancel();
   return send(run, { ...rpc, method, params: { sessionId: run.selected } });
 }
 

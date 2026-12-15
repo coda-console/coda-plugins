@@ -1,6 +1,9 @@
 // A lent agy session in agent-layer's HVF engine: `layer guest -hardware -live-stdio` runs the original `agy acp` with a policy
 // made per session from layer-policy.json. agy's HOME is the session's private host directory (guest.hostDir); its login
-// token is a virtual credential file, served on demand by credential-bridge.mjs and never written to disk.
+// token is a virtual credential file, served on demand by credential-bridge.mjs and never written to disk. When the project
+// machine offers its files (`run.provider`), its checkout is the guest's workspace: a mount whose provider is files-provider.mjs;
+// nothing else of the project is in the guest. agy's working directory stays outside it for now: in the mount, agy's concurrent
+// look for its context files there at each turn holds more guest threads than the Layer lets live at once (16).
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
@@ -9,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { credentialBridge } from './credential-bridge.mjs';
+import { filesProvider } from './files-provider.mjs';
 import { cleanFiles, layout, privateDirectory, readLogin } from './sealed-runtime.mjs';
 
 const exec = promisify(execFile);
@@ -109,8 +113,9 @@ export function layerExit({ code, signal }) {
 }
 
 // The session's policy. `profile` adds to the template (tests run Gemini API key mode against a local fake upstream):
-// argv, env, settings, `tcp` (guest target → upstream; default every template host to itself), tlsRoots.
-export function layerPolicy({ agy, sha256, profile = {} }) {
+// argv, env, settings, `tcp` (guest target → upstream; default every template host to itself), tlsRoots. `mount`: the workspace
+// is a provider mount.
+export function layerPolicy({ agy, sha256, profile = {}, mount = false }) {
   const tcp = profile.tcp ?? Object.fromEntries(template.tcp.map(target => [target, target]));
   const guest = {
     ...template.guest,
@@ -120,8 +125,9 @@ export function layerPolicy({ agy, sha256, profile = {} }) {
     tcp: Object.keys(tcp),
     credentials: { [template.token]: TOKEN },
     ...profile.tlsRoots ? { tlsRoots: profile.tlsRoots } : {},
+    ...mount ? { mount: { path: template.workspace.path, provider: template.workspace.provider } } : {},
   };
-  return { policy: { guest, files: {}, directories: template.directories }, tcp };
+  return { policy: { guest, files: {}, directories: [...template.directories, ...mount ? [template.workspace.directory] : []] }, tcp };
 }
 
 async function pruneAudits(dir) {
@@ -145,7 +151,8 @@ export async function verifyAudit(path, state, { run = exec } = {}) {
 }
 
 // Starts agy in the Layer for `run` (friend-runtime.mjs openRun). `executable` finds agy; `layer` is layerConfig();
-// `login` reads the lender's token when the guest first opens its token file.
+// `login` reads the lender's token when the guest first opens its token file. `run.provider` names the project machine's file
+// server, reached through `run.forward`.
 export async function startLayer(run, { executable, layer = layerConfig(), login = readLogin, profile, spawnLayer = spawn }) {
   const found = await artifact(layer);
   if (found.reason) throw new Error(found.reason);
@@ -172,15 +179,27 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
     await rename(staged, target);
   };
   await install(join(run.data, 'settings.json'), JSON.stringify({ ...template.settings, ...profile?.settings }));
-  const { policy, tcp } = layerPolicy({ agy, sha256: await fileDigest(agy), profile });
+  const { policy, tcp } = layerPolicy({ agy, sha256: await fileDigest(agy), profile, mount: !!run.provider });
   const policyFile = join(session, 'policy.json');
   await install(policyFile, JSON.stringify(policy));
   // Unix socket paths are short (104 bytes on macOS), a TMPDIR may not be: the bridge lives in a private directory of its own
   // under /tmp, which both supported systems have.
   const sockets = await mkdtemp('/tmp/agy-');
   const record = randomUUID();
-  const bridge = await credentialBridge(join(sockets, 'c'), new Map([[record, { ...TOKEN, read: signal => login(signal) }]]),
-    { onFetch: ({ ok }) => { if (ok) run.probeStatus.credentials = 'ready'; } });
+  let bridge, provider;
+  const release = async () => {
+    provider?.close();
+    await bridge?.close();
+    await rm(sockets, { recursive: true, force: true });
+  };
+  try {
+    bridge = await credentialBridge(join(sockets, 'c'), new Map([[record, { ...TOKEN, read: signal => login(signal) }]]),
+      { onFetch: ({ ok }) => { if (ok) run.probeStatus.credentials = 'ready'; } });
+    if (run.provider) run.files = provider = await filesProvider(join(sockets, 'p'), run.provider, run.forward);
+  } catch (error) {
+    await release();
+    throw error;
+  }
   run.guestCwd = template.cwd;
   run.state = join(session, 'state');
   // agy ends on EOF and the Layer settles the audit; SIGTERM only for one that does not end in time (Layer then exits 125).
@@ -188,8 +207,8 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   run.graceMs = 5000;
   const args = ['guest', '-hardware', '-live-stdio', '-policy', policyFile, '-state', run.state, '-timeout', template.timeout,
     '-host-dir', run.home, '-credential-socket', bridge.path, '-credential', `${TOKEN.id}=${record}`,
-    ...Object.entries(tcp).flatMap(([target, upstream]) => ['-tcp-direct', `${target}=${upstream}`])];
-  const release = async () => { await bridge.close(); await rm(sockets, { recursive: true, force: true }); };
+    ...Object.entries(tcp).flatMap(([target, upstream]) => ['-tcp-direct', `${target}=${upstream}`]),
+    ...provider ? ['-provider', `${template.workspace.provider}=${provider.path}`] : []];
   let child;
   try {
     run.signal.throwIfAborted();

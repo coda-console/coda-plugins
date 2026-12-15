@@ -3,17 +3,20 @@ import { Readable } from 'node:stream';
 import { readFrames } from '@coda-console/protocol/frames';
 import { openRun } from '../friend-runtime.mjs';
 import { agyTool } from '../scripts/agy.mjs';
+import { callbackForward } from './callback.mjs';
 import { startLayer } from './layer.mjs';
 
-// agy runs in agent-layer (layer.mjs) and is offered no MCP: CODA_ISOLATED_MCP stays unused until the Layer mediates
-// files and commands through the controller's workspace callbacks.
-const { CODA_ISOLATED_DIR: directory } = process.env;
-if (!directory) throw new Error('缺少 Core 隔离运行时环境');
+// agy runs in agent-layer (layer.mjs) and is offered no MCP: CODA_ISOLATED_MCP carries only the Layer's file operations on the
+// workspace, to the project machine's file server (files-provider.mjs).
+const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.env;
+if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
 const stop = new AbortController(), { signal } = stop;
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
 // What its own stop (a signal it was sent) cuts short, as it starts or later, ends it as asked; anything else is reported.
 const stopped = error => { if (!signal.aborted || error?.name !== 'AbortError') throw error; };
-const native = await openRun({ directory, stop, signal, core: true, layer: true, executable: () => agyTool(), launch: startLayer }).catch(stopped);
+const native = await openRun({
+  directory, stop, signal, core: true, layer: true, executable: () => agyTool(), launch: startLayer, forward: callbackForward(callback, signal),
+}).catch(stopped);
 async function emit(message) {
   if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
 }
