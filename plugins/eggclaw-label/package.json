@@ -19,9 +19,11 @@
       {
         "name": "eggclaw-label/dataset@1",
         "title": "共同题面",
+        "resource": { "columns": ["title"] },
         "spec": {
-          "type": "object", "required": ["items"], "additionalProperties": false,
+          "type": "object", "required": ["title", "items"], "additionalProperties": false,
           "properties": {
+            "title": { "type": "string", "minLength": 1 },
             "items": {
               "type": "array",
               "items": {

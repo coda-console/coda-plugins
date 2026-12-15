@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, workEnvironmentBlueprintProblem } from '@coda-console/protocol/validate';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
@@ -22,12 +22,13 @@ const invalid = { code: 'invalid_input' };
 async function start(pkg = manifest, load = activate) {
   const plugin = { id: pkg.id, protocols: pkg.contributes.protocols };
   const host = createMockCoda({ plugin });
+  const register = mock.method(host.coda.views, 'register');
   await load(host.coda);
   const kind = plugin.protocols[0].name;
   const [{ id }] = await host.coda.list(kind);
   const call = (principal, operation, input) => host.call({ kind, id }, operation, input, { caller: { principal } });
   return {
-    ...host, as: call,
+    ...host, as: call, register,
     tasks: async principal => (await call(principal, 'my-tasks', {})).items,
     set: (principal, label, itemId = 'rain') => call(principal, 'set-label', { itemId, label }),
   };
@@ -47,11 +48,17 @@ test('配方只授予题面上的两个操作，页面和会话没有 mark 的�
   assert.equal(manifest.coda.hosting, 'shared-v1');
   assert.deepEqual(manifest.uses, { [dataset]: ['labels'] });
   const [questions, marks] = manifest.contributes.protocols;
+  assert.deepEqual(questions.resource.columns, ['title']);
+  assert.ok(questions.spec.required.includes('title'));
+  assert.deepEqual(questions.spec.properties.title, { type: 'string', minLength: 1 });
   assert.deepEqual(questions.permissions.labels.operations, operations);
   assert.equal(questions.operations['my-tasks'].safe, true);
   assert.deepEqual(marks.operations, {});
   assert.equal(marks.permissions, undefined);
   const host = await start();
+  const [viewId, view] = host.register.mock.calls[0].arguments;
+  assert.equal(viewId, 'labels');
+  assert.equal(typeof view.open, 'function');
   assert.deepEqual(host.registered(), { operations: operations.map(op => dataset + '/' + op), streams: [] });
   await host.set(b1, 'yes');
   const [other] = await host.coda.list(mark);
@@ -82,7 +89,7 @@ test('B1、B2 与机主共享两题，交错写同题、改答、重启仍各自
     assert.deepEqual(answers.map(items => items.map(i => i.label)), [['no', null], [null, 'yes'], ['yes', null], ['no', null]]);
     const [row] = await host.coda.list(dataset);
     assert.equal(row.key, 'public');
-    assert.deepEqual(row.spec, { items: questions.map(({ itemId, text }) => ({ itemId, text })) });
+    assert.deepEqual(row.spec, { title: '共同题面', items: questions.map(({ itemId, text }) => ({ itemId, text })) });
     assert.deepEqual(row.status, {});
     const marks = await host.coda.list(mark);
     assert.equal(marks.length, 3);

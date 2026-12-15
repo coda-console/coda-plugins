@@ -11,7 +11,8 @@ const items = [
 const markKey = (subject, itemId) => createHash('sha256').update(JSON.stringify([subject, itemId])).digest('hex');
 
 export async function activate(coda) {
-  const dataset = await coda.put({ kind: DATASET, key: 'public' }, { spec: { items }, status: {} });
+  const dataset = await coda.put({ kind: DATASET, key: 'public' }, { spec: { title: '共同题面', items }, status: {} });
+  coda.views.register('labels', { open() {} });
 
   function subjectOf(ctx, expected) {
     ctx.signal.throwIfAborted();
