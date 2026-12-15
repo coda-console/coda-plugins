@@ -25,7 +25,6 @@ plugins/model-router/    模型管理与路由：管理空间里各机的上游�
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史
 plugins/backend-watch/   后端巡检：从另一台获授权的机器探测后端，查看会话体验与版本趋势，接收异常与恢复提醒
 plugins/friends/         好友：Accord 身份与好友关系管理、接受好友邀请并互认、业务无关的好友网关
-plugins/eggclaw-label/   小蛋标注：在持有机的私有工作环境中展示样题，按身份保存个人答案
 plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的好友收发 coda/accord@1 签名的对话消息，实现 coda/session@1
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
