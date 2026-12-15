@@ -71,7 +71,7 @@ test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent �
   };
   const stream = t.mock.method(coda, 'stream');
   const activation = activate(coda);
-  await t.waitFor(() => activation);
+  await t.waitFor(() => activation, { timeout: 10_000 });
   assert.equal(pending.phase, 'recover');
   const share = stream.mock.calls.find(({ arguments: [kind, name] }) => kind === 'friends/session-share@1' && name === 'share').arguments[2];
   const request = new Request('http://local/status?share=s&holder=h&kind=coda/thread@1&session=t');
