@@ -1064,6 +1064,7 @@ for (const pending of [false, true]) test(`来源版本冲突 · 条件删除使
     assert.match(v.text(), /已回填 1 个型号/);
   }
   await v.press('删除');
+  assert.match(v.text(), /已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销/);
   assert.equal(v.buttons('删除这条来源')[0].attrs.disabled, undefined);
   await v.press('删除这条来源');
   assert.match(v.text(), /没有删除.*已不是确认时的配置第 3 版/);
@@ -5584,6 +5585,7 @@ test('删除未完成：配置仍在时入口留着、显示当前目标，再�
   v.admin.calls.length = 0;
   await v.click(v.buttons('再次删除…')[0]);
   assert.ok(panel().includes('再删一次 rig 上的「rig 现名」（s1，配置第 1 版）？'));
+  assert.ok(panel().includes('已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销'));
   await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '取消', v.classes('card unsettled')[0])[0]);
   assert.deepEqual(v.admin.posts(), [], '取消不发');
   await v.click(v.buttons('再次删除…')[0]);

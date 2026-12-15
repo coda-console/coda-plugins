@@ -167,21 +167,46 @@ export class SourceService {
     const refuse = (status, text) => { note({ error: text }, status); return failure(status, text); };
     if (!source) return refuse(404, `没有这个 Source：${record.id}`);
     if (!source.enabled) return refuse(503, `Source ${source.id} 已停用`);
-    const apiKey = this.store.readSecret(source.id);   // 与上面的配置是同一刻的快照：等请求体时配置改了，也不会把新 Key 发给旧地址
-    const route = resolve(source, request.method, url.pathname);   // 路径与方法先验，不合规则不读请求体
-    if (route.status) return refuse(route.status, route.text);
+    const sent = await this.forward(source, request, url, signal);
+    if (sent.status) return refuse(sent.status, sent.text);
+    const { response, requestedModel, finished } = sent;
+    finished.then(({ actualModel, error }) => note({ requestedModel, actualModel, error }, response.status));
+    return response;
+  }
+
+  // friend-use 流：好友经网关委托来的单次调用。宿主已按 coda/resource-grant@1 核过好友的 rootAuthor 才进这里；这里只认带 rootAuthor 的委托，
+  // 只给 Anthropic Messages 来源，路径白名单与 direct 的 Anthropic 一致。mode、requestId 都不转发，也不写回执；anthropic-beta 取并集；其余（Key 注入、调用方凭据丢弃、透传）同 direct。
+  async friendUse(request, { record, caller, signal }) {
+    if (!caller?.delegatedFriend?.rootAuthor) return failure(403, 'friend-use 只接受经好友委托、带 rootAuthor 的调用');
+    const source = this.find(record);
+    if (!source) return failure(404, `没有这个 Source：${record.id}`);
+    if (!source.enabled) return failure(503, `Source ${source.id} 已停用`);
+    if (source.protocol !== 'anthropic-messages') return failure(403, `Source ${source.id} 不是 Anthropic Messages 来源，不能给好友调用`);
+    const url = new URL(request.url);
+    url.searchParams.delete('mode');
+    url.searchParams.delete('requestId');
+    // anthropic-beta 取好友的值与来源配置值的并集（好友的在前、去重）；来源配置的头本会盖过调用方的，所以合好了放进来源这一份。
+    const beta = [...new Set([request.headers.get('anthropic-beta'), source.headers['anthropic-beta']].flatMap(value => value?.split(',') ?? []).map(one => one.trim()).filter(Boolean))];
+    const target = beta.length ? { ...source, headers: { ...source.headers, 'anthropic-beta': beta.join(',') } } : source;
+    const sent = await this.forward(target, request, url, signal);
+    return sent.status ? failure(sent.status, sent.text) : sent.response;
+  }
+
+  // direct 与 friend-use 共用的一次上游调用：路径与方法先验，不合规则不读请求体。本地拒绝回 { status, text }，否则回 invokeSource 的结果。
+  async forward(source, request, url, signal) {
+    const apiKey = this.store.readSecret(source.id);   // 与调用方刚查到的配置是同一刻的快照：等请求体时配置改了，也不会把新 Key 发给旧地址
+    const route = resolve(source, request.method, url.pathname);
+    if (route.status) return route;
     let body = null;
     if (request.method !== 'GET') {
       try { body = await readBody(request, signal, this.maxBodyBytes); } catch (error) {
-        if (signal.aborted) return refuse(499, '已取消');
-        return error.status === 413 ? refuse(413, message(error)) : refuse(400, `读取请求体失败：${message(error)}`);
+        if (signal.aborted) return { status: 499, text: '已取消' };
+        return error.status === 413 ? { status: 413, text: message(error) } : { status: 400, text: `读取请求体失败：${message(error)}` };
       }
     }
-    const { response, requestedModel, finished } = await invokeSource(source, apiKey, {
+    return invokeSource(source, apiKey, {
       method: request.method, path: url.pathname, search: url.search, headers: Object.fromEntries(request.headers), body,
     }, { signal, fetch: this.listing?.fetch });
-    finished.then(({ actualModel, error }) => note({ requestedModel, actualModel, error }, response.status));
-    return response;
   }
 
   // 本机的日常路由直接调本机 Source（记录 ID 或 Source id）：不经环回 HTTP，不记回执；overrideModel 盖过请求体里的 model。返回完整 Response。
