@@ -10,7 +10,7 @@ import { saveAtomic } from './deliver-lib.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, UNVERIFIED_WARNING, validateApprovalWithAcceptance } from './acceptance.mjs';
-import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewIndex, scopeViolations, talk } from './shared.mjs';
+import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewDelivery, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
@@ -450,7 +450,7 @@ switch (action) {
     let open = [];
     try { open = compact(JSON.parse(env.PIECE_OPEN || '[]')); } catch { open = []; }
     const overridden = env.PIECE_OVERRIDDEN === 'true', reason = (env.PIECE_REASON ?? '').trim();
-    (state.pieceResults ??= {})[env.PIECE_RUN] = { commit: env.COMMIT, title: env.TITLE, overridden, reason, open, returns: Number(env.PIECE_RETURNS) || 0 };
+    (state.pieceResults ??= {})[env.PIECE_RUN] = { commit: env.COMMIT, title: env.TITLE, overridden, reason, open, returns: Number(env.PIECE_RETURNS) || 0, note: env.PIECE_NOTE };
     back(`块「${env.TITLE}」已合进需求分支 ${state.branch}：提交 ${env.COMMIT}，运行 coda://workflow-runs/${env.PIECE_RUN}。${overridden
       ? `\n这一块带着 ${open.length} 条未关闭的必须修合入（你写的放行理由：${flat(reason)}）：会写进最终汇总与合并批准卡，不会自动合并，由用户最终确认；填了整体评审者的不会因为只合进这一块而跳过整体评审。` : ''}`);
     break;
@@ -588,6 +588,10 @@ switch (action) {
     output('review', String(!direct && env.REVIEWER === 'true' && (state.again || unvetted || (contracted ? state.overall?.head !== state.head
       : state.overall ? stale : !(state.landed.length === 1 && piecesReviewed() && !pieceOverrides().length)))));
     output('evidence', `项目检查：\n${checksText(state.checks, state.head)}`);
+    // 交给整体评审者的交付说明：还在需求分支上的块按合入先后，每段以序号、合入提交的短提交号和块运行开头（不截），再是块名与说明，绑定这次评的需求分支 head；
+    // 超出入参预算时按块截断（shared.mjs）。
+    output('delivery', reviewDelivery(state.head, (state.livePieces ?? []).map(run => ({ run, ...state.pieceResults[run] })).filter(p => p.note)
+      .map((p, i) => ({ source: `块 ${i + 1}（提交 ${p.commit.slice(0, 12)}，运行 coda://workflow-runs/${p.run}）`, text: `「${p.title}」的交付说明：\n${p.note}`, run: p.run }))));
     break;
   case 'lead-plan': {
     if (!currentRevision()) { output('route', 'progress'); break; }

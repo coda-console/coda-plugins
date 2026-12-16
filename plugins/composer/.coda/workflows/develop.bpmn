@@ -161,7 +161,7 @@
         <coda:env name="TITLE" value="=progress-result.title" /><coda:env name="COMMIT" value="=piece.commit" /><coda:env name="PIECE_RUN" value="=piece.run" /><coda:env name="REVIEWED" value="=piece.reviewed" /><coda:env name="BY" value="=piece.by" />
         <coda:env name="PIECE_OVERRIDDEN" value="=piece.overridden" /><coda:env name="PIECE_REASON" value="=piece.overrideReason" />
         <coda:env name="PIECE_OPEN" value="=piece.open" /><coda:env name="PIECE_RETURNS" value="=piece.returns" />
-        <coda:env name="PIECE_SOURCE" value="=piece.source" />
+        <coda:env name="PIECE_SOURCE" value="=piece.source" /><coda:env name="PIECE_NOTE" value="=piece.note" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" piece-landed</script>
     </scriptTask>
@@ -276,16 +276,18 @@
     <!-- 整体评审（README.md「整体评审」）：项目检查有了结论再定这次评不评：填了整体评审者、不是只合进了一块（跟上目标分支的块不算）且它评成过（还在的块有带问题放行的不算）、
          这次运行还没评过（或这次勾了「重新整体评审」）才评，由整体评审者调一次 review-commit 评整条需求分支（目标分支最新提交…需求分支 head 的三点 diff）。
          评审没完成时 review-commit 照常结束（INCOMPLETE），出错边界只接调用本身没成。评不评都经过「整理整体评审」：这次没评或没有必须修就往下走，
-         小问题、原有问题写进 PR 描述和汇总；有必须修或没评成交主 Agent「整体评审结论」。自动合并的判定 auto 也只在这里。 -->
+         小问题、原有问题写进 PR 描述和汇总；有必须修或没评成交主 Agent「整体评审结论」。自动合并的判定 auto 也只在这里。
+         delivery 是还在需求分支上的各块的交付说明（绑定被评的需求分支 head）；review 低于 5.6.0 不认识它时为空，走不带它的 overall-call-legacy（引擎拒收没声明的参数）。 -->
     <scriptTask id="overall-plan" name="定整体评审" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="REVIEWER" value="=inputs.overallReviewer != null" /><coda:output name="route" /><coda:output name="review" /><coda:output name="evidence" /></extensionElements>
+      <extensionElements><coda:env name="REVIEWER" value="=inputs.overallReviewer != null" /><coda:output name="route" /><coda:output name="review" /><coda:output name="evidence" /><coda:output name="delivery" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" overall-plan</script>
     </scriptTask>
     <sequenceFlow id="overall-plan-choice" sourceRef="overall-plan" targetRef="overall-choice" />
     <exclusiveGateway id="overall-choice" name="这次整体评审吗" default="overall-skip" />
     <sequenceFlow id="overall-drift" sourceRef="overall-choice" targetRef="resume"><conditionExpression xsi:type="tFormalExpression">=overall-plan.route = "progress"</conditionExpression></sequenceFlow>
     <sequenceFlow id="overall-lead" sourceRef="overall-choice" targetRef="lead-plan"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview = true and overall-plan.route != "progress"</conditionExpression></sequenceFlow>
-    <sequenceFlow id="overall-needed" sourceRef="overall-choice" targetRef="overall-call"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and overall-plan.review = true</conditionExpression></sequenceFlow>
+    <sequenceFlow id="overall-needed" sourceRef="overall-choice" targetRef="overall-call"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and overall-plan.review = true and overall-plan.delivery != ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="overall-needed-legacy" sourceRef="overall-choice" targetRef="overall-call-legacy"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and overall-plan.review = true and overall-plan.delivery = ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="overall-skip" sourceRef="overall-choice" targetRef="overall" />
     <scriptTask id="lead-plan" name="整理直审索引" scriptFormat="bash" coda:timeout="5">
       <extensionElements><coda:output name="route" /><coda:output name="index" /><coda:output name="checks" /><coda:output name="sources" /><coda:output name="note" /></extensionElements>
@@ -331,10 +333,23 @@
         <coda:param name="task" value="=pr.task" />
         <coda:param name="reviewer" value="=inputs.overallReviewer" />
         <coda:param name="evidence" value="=overall-plan.evidence" />
+        <coda:param name="delivery" value="=overall-plan.delivery" />
       </extensionElements>
     </callActivity>
     <boundaryEvent id="overall-failed" attachedToRef="overall-call"><errorEventDefinition /></boundaryEvent>
     <sequenceFlow id="overall-failed-lost" sourceRef="overall-failed" targetRef="overall-lost" />
+    <callActivity id="overall-call-legacy" name="评审整条需求分支" calledElement="review-commit">
+      <extensionElements>
+        <coda:param name="base" value="=pr.base" />
+        <coda:param name="head" value="=pr.head" />
+        <coda:param name="task" value="=pr.task" />
+        <coda:param name="reviewer" value="=inputs.overallReviewer" />
+        <coda:param name="evidence" value="=overall-plan.evidence" />
+      </extensionElements>
+    </callActivity>
+    <boundaryEvent id="overall-failed-legacy" attachedToRef="overall-call-legacy"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="overall-failed-legacy-lost" sourceRef="overall-failed-legacy" targetRef="overall-lost" />
+    <sequenceFlow id="overall-call-legacy-done" sourceRef="overall-call-legacy" targetRef="overall-reviewed" />
     <scriptTask id="overall-lost" name="记下整体评审没评成" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" overall-lost</script>
     </scriptTask>
@@ -342,8 +357,10 @@
     <sequenceFlow id="overall-call-done" sourceRef="overall-call" targetRef="overall-reviewed" />
     <scriptTask id="overall-reviewed" name="记下整体评审结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="DECISION" value="=overall-call.decision" /><coda:env name="FINDINGS" value="=overall-call.findings" />
-        <coda:env name="LINE" value="=overall-call.line" /><coda:env name="REPORT" value="=overall-call.report" />
+        <coda:env name="DECISION" value='=(if overall-plan.delivery = "" then overall-call-legacy else overall-call).decision' />
+        <coda:env name="FINDINGS" value='=(if overall-plan.delivery = "" then overall-call-legacy else overall-call).findings' />
+        <coda:env name="LINE" value='=(if overall-plan.delivery = "" then overall-call-legacy else overall-call).line' />
+        <coda:env name="REPORT" value='=(if overall-plan.delivery = "" then overall-call-legacy else overall-call).report' />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" overall-reviewed</script>
     </scriptTask>

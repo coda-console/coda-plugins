@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const output = (name, value) => {
@@ -155,6 +155,32 @@ export function reviewIndex(base, head) {
     ...files.length > limit ? [`已截断，剩余 ${files.length - limit} 个文件。`] : [],
     `按需读取：\n\n    git diff --name-status -M ${range}\n    git diff ${range} -- <path>`].join('\n\n');
 }
+
+// 交给 review-commit 的 delivery 入参（执行者交付说明，绑定被评的 head）：review 5.6.0 起才声明它，给被调能力传它没声明的参数会让调用直接失败。
+// 被调的能力取自本运行开工时拷下的那一份 review，它与本插件的拷贝（CODA_PLUGIN_PATH）同在一个目录下，按它的版本判断；
+// 低于 5.6.0 或没有这一份（没装 review）时给空串，流程走不带 delivery 的那一个调用。
+// 引擎给被调流程的文字参数至多 16384 字，超了调用直接失败：序列化后的 delivery 控制在 DELIVERY_LIMIT 以内，留出余量。
+// parts 是一块块说明 [{ source, text, run }]：source 是来源标识与块运行链接，不截；text（标题与正文）超了按比例缩，只留开头和结尾，
+// 截断处写明全文见哪个块运行；缩到 0 时每块只剩 source。只剩 source 仍放不下时给空串，走不带 delivery 的调用，评审照常。
+export const DELIVERY_LIMIT = 12000;
+const keepEnds = (text, size, mark) => {
+  if (text.length <= size) return text;
+  if (!size) return '';
+  const keep = Math.max(0, size - mark.length), front = Math.ceil(keep / 2);
+  return `${text.slice(0, front)}${mark}${text.slice(text.length - (keep - front))}`;
+};
+export const reviewDelivery = (head, parts) => {
+  const manifest = join(process.env.CODA_PLUGIN_PATH, '..', 'review', 'package.json');
+  if (!existsSync(manifest)) return '';
+  const [major, minor] = JSON.parse(readFileSync(manifest, 'utf8')).version.split('.').map(Number);
+  if (major < 5 || (major === 5 && minor < 6)) return '';
+  const fits = text => JSON.stringify({ head, text }).length <= DELIVERY_LIMIT;
+  const total = parts.reduce((sum, p) => sum + p.text.length, 0) || 1;
+  const joined = budget => parts.map(p => `${p.source}${keepEnds(p.text, Math.floor(budget * p.text.length / total), `\n…（已截断，全文见块运行 coda://workflow-runs/${p.run}）…\n`)}`).join('\n\n');
+  let budget = total, text = joined(budget);
+  while (!fits(text) && budget > 0) text = joined(budget = Math.floor(budget * 0.9));
+  return fits(text) ? JSON.stringify({ head, text }) : '';
+};
 
 export function clipReviewNote(text) {
   const limit = 2048, suffix = '\n（交付说明已截断）', bytes = Buffer.from(text);
