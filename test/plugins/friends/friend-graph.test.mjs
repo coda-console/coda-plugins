@@ -1,7 +1,7 @@
 // 好友事实（coda/friend-claim、coda/friend-close）对着与客户端 CodaCore 共用的 friend-graph-v1.json 逐条校验：
 // 签名字节、9 个折叠用例，以及独立 SQLite 事实库的配额、关轮预留、重启持久化与 scan / fetch / push 同步。
 import assert from 'node:assert/strict';
-import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -48,6 +48,33 @@ function syncInto(target, source) {
     cursor = page.nextCursor;
   } while (cursor);
 }
+
+for (const phase of ['begin', 'apply']) test('upgrade pending ' + phase + ' preserves heads and accepts the batch exactly once', t => {
+  const dir = tempDir(t), store = openStore(t, undefined, dir);
+  assert.equal(pushOne(store, 'a', 'author'), 'stored');
+  // 旧版 begin 只有对端名单。apply 和关轮墓碑在同一事务里落盘。
+  const committed = phase === 'apply';
+  if (committed) assert.equal(pushOne(store, 'd', 'author'), 'stored');
+  const before = store.scan({ servedRoot: A, limit: 32 });
+  store.close();
+  const db = new DatabaseSync(join(dir, 'friend-facts.sqlite'));
+  t.after(() => db.close());
+  const pending = { v: 1, phase, ownerRoot: A, epoch: before.epoch, seq: 2, tx: randomUUID(),
+    ...(committed ? { items: [{ lane: 'close', record: records.d }] } : { peerKeys: [B] }) };
+  db.prepare("INSERT OR REPLACE INTO meta VALUES ('seq', ?), ('pending', ?)").run(committed ? '2' : '1', JSON.stringify(pending));
+  const rev = () => db.prepare("SELECT value FROM meta WHERE key = 'rev'").get().value;
+  const reopened = openStore(t, undefined, dir);
+  assert.equal(db.prepare("SELECT 1 FROM meta WHERE key = 'pending'").get(), undefined);
+  assert.deepEqual(reopened.scan({ servedRoot: A, limit: 32 }), before);
+  assert.equal(rev(), committed ? '2' : '1');
+  assert.equal(pushOne(reopened, 'd', 'author'), committed ? 'known' : 'stored');
+  reopened.close();
+  const again = openStore(t, undefined, dir);
+  assert.equal(pushOne(again, 'd', 'author'), 'known');
+  assert.deepEqual(again.foldPair(A, B).closed, [rounds.x]);
+  assert.equal(rev(), '2');
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+});
 
 test('seeds derive the vector authors', () => {
   for (const [name, seed] of Object.entries(v.seeds)) {
