@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { MODEL_APIS, targets } from '../../../plugins/friends/lib/model-targets.mjs';
+import { MODEL_APIS, received, targets } from '../../../plugins/friends/lib/model-targets.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', A = '3b8e1c52-1f0a-4f6e-9d7c-2a5b8c9d0e1f', B = '7d2a4c1e-0b3f-4a5d-8e6c-1f2a3b4c5d6e';
@@ -28,4 +28,28 @@ test('可分享的原生模型服务（targets）：只留 Chat、Responses、An
     [[CHAT, C, HOLDER, false, false], [RESPONSES, A, HOLDER, true, false], [ANTHROPIC, B, HOLDER, false, true]]);
   assert.deepEqual(Object.keys(listed[0]).sort(), ['holder', 'id', 'kind', 'local', 'location', 'name', 'offline', 'ref', 'title']);
   assert.ok(!JSON.stringify(listed).includes('127.0.0.1'), '不带地址');
+});
+
+test('只读投影核对好友、单一受众、通知版本和目标，不透传范围摘要或其他记录', async () => {
+  const author = 'ed25519:' + '1'.repeat(64), recipient = 'ed25519:' + '2'.repeat(64);
+  const status = { certificate: { root: recipient, active: true }, friends: [{ author, certified: true, bound: true }] };
+  const coda = { get: async ref => {
+    assert.deepEqual(ref, { kind: 'coda/accord@1', id: 'local' });
+    return { spec: { author: recipient }, status };
+  } };
+  const kind = 'coda/model-use-notice', target = { kind: CHAT, id: B, holder: HOLDER };
+  const body = { v: 3, capability: 'model-use', api: CHAT, grantId: A, target, displayName: 'Huihui', scope: 'a'.repeat(64) };
+  const row = { author, kind, id: A, version: 7, audience: [recipient], body };
+  const gateway = { pages: async input => {
+    assert.deepEqual(input, { kind, author, includeAudience: true });
+    return { records: [row, { ...row, author: recipient }, { ...row, audience: [] }, { ...row, audience: [recipient, author] },
+      { ...row, audience: [author] }, { ...row, id: D }, { ...row, body: { ...body, v: 2 } },
+      { ...row, body: { ...body, api: RESPONSES } }, { ...row, body: { ...body, scope: 'bad' } }], truncated: true };
+  } };
+  assert.deepEqual(await received(coda, gateway, { author, recipient }), {
+    services: [{ api: CHAT, id: B, holder: HOLDER, version: 7, name: 'Huihui' }], truncated: true,
+  });
+  await assert.rejects(received(coda, gateway, { author, recipient: author }), /身份/);
+  status.friends[0].certified = false;
+  await assert.rejects(received(coda, gateway, { author, recipient }), /好友通道/);
 });

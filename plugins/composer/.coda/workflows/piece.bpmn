@@ -57,20 +57,35 @@
     <sequenceFlow id="gate-revise" sourceRef="gate-route" targetRef="revise" />
     <sequenceFlow id="checks-passed" sourceRef="checks" targetRef="gate-passed" />
     <!-- 检查通过后定评审范围：主 Agent 退回修改之后是复评（base 是上次评过的 head，previous 带还没关的必须修），否则评需求分支 head 到这次交付；
-         task 是任务书原文后附主 Agent 历次的退回意见。 -->
+         task 是任务书原文后附主 Agent 历次的退回意见；delivery 是执行者对这次交付的交付说明（绑定被评的 head），review 低于 5.6.0 不认识它时为空。 -->
     <scriptTask id="gate-passed" name="记录检查并定评审范围" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
         <coda:env name="RUNS" value="=checks.runs" />
-        <coda:output name="base" /><coda:output name="head" /><coda:output name="task" /><coda:output name="checks" /><coda:output name="previous" />
+        <coda:output name="base" /><coda:output name="head" /><coda:output name="task" /><coda:output name="checks" /><coda:output name="previous" /><coda:output name="delivery" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" gate-passed</script>
     </scriptTask>
     <sequenceFlow id="gate-passed-review" sourceRef="gate-passed" targetRef="review-choice" />
     <exclusiveGateway id="review-choice" name="是否评审" default="review-skip" />
-    <sequenceFlow id="review-needed" sourceRef="review-choice" targetRef="review-call"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and inputs.reviewer != null</conditionExpression></sequenceFlow>
+    <sequenceFlow id="review-needed" sourceRef="review-choice" targetRef="review-call"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and inputs.reviewer != null and gate-passed.delivery != ""</conditionExpression></sequenceFlow>
+    <sequenceFlow id="review-needed-legacy" sourceRef="review-choice" targetRef="review-call-legacy"><conditionExpression xsi:type="tFormalExpression">=inputs.leadDirectReview != true and inputs.reviewer != null and gate-passed.delivery = ""</conditionExpression></sequenceFlow>
     <sequenceFlow id="review-skip" sourceRef="review-choice" targetRef="report" />
-    <!-- 评审只调一次 review-commit；评审没完成时它照常结束（decision 为 INCOMPLETE），出错边界只接调用本身没成。两种都照常出审查卡，结论不决定去向。 -->
+    <!-- 评审只调一次 review-commit；评审没完成时它照常结束（decision 为 INCOMPLETE），出错边界只接调用本身没成。两种都照常出审查卡，结论不决定去向。
+         引擎拒收被调能力没声明的参数，review 低于 5.6.0 时走不带 delivery 的 review-call-legacy，其余相同。 -->
     <callActivity id="review-call" name="评审这次交付" calledElement="review-commit">
+      <extensionElements>
+        <coda:param name="base" value="=gate-passed.base" />
+        <coda:param name="head" value="=gate-passed.head" />
+        <coda:param name="task" value="=gate-passed.task" />
+        <coda:param name="reviewer" value="=inputs.reviewer" />
+        <coda:param name="evidence" value="=gate-passed.checks" />
+        <coda:param name="previous" value="=gate-passed.previous" />
+        <coda:param name="delivery" value="=gate-passed.delivery" />
+      </extensionElements>
+    </callActivity>
+    <boundaryEvent id="review-failed" attachedToRef="review-call"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="review-failed-lost" sourceRef="review-failed" targetRef="review-lost" />
+    <callActivity id="review-call-legacy" name="评审这次交付" calledElement="review-commit">
       <extensionElements>
         <coda:param name="base" value="=gate-passed.base" />
         <coda:param name="head" value="=gate-passed.head" />
@@ -80,8 +95,9 @@
         <coda:param name="previous" value="=gate-passed.previous" />
       </extensionElements>
     </callActivity>
-    <boundaryEvent id="review-failed" attachedToRef="review-call"><errorEventDefinition /></boundaryEvent>
-    <sequenceFlow id="review-failed-lost" sourceRef="review-failed" targetRef="review-lost" />
+    <boundaryEvent id="review-failed-legacy" attachedToRef="review-call-legacy"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="review-failed-legacy-lost" sourceRef="review-failed-legacy" targetRef="review-lost" />
+    <sequenceFlow id="review-call-legacy-done" sourceRef="review-call-legacy" targetRef="reviewed" />
     <scriptTask id="review-lost" name="记下没评成" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" review-lost</script>
     </scriptTask>
@@ -89,8 +105,11 @@
     <sequenceFlow id="review-call-done" sourceRef="review-call" targetRef="reviewed" />
     <scriptTask id="reviewed" name="评审结果入账" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="DECISION" value="=review-call.decision" /><coda:env name="FINDINGS" value="=review-call.findings" /><coda:env name="LINE" value="=review-call.line" />
-        <coda:env name="REPORT" value="=review-call.report" /><coda:env name="RESOLUTIONS" value="=review-call.resolutions" />
+        <coda:env name="DECISION" value='=(if gate-passed.delivery = "" then review-call-legacy else review-call).decision' />
+        <coda:env name="FINDINGS" value='=(if gate-passed.delivery = "" then review-call-legacy else review-call).findings' />
+        <coda:env name="LINE" value='=(if gate-passed.delivery = "" then review-call-legacy else review-call).line' />
+        <coda:env name="REPORT" value='=(if gate-passed.delivery = "" then review-call-legacy else review-call).report' />
+        <coda:env name="RESOLUTIONS" value='=(if gate-passed.delivery = "" then review-call-legacy else review-call).resolutions' />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" reviewed</script>
     </scriptTask>
@@ -165,7 +184,7 @@
     <scriptTask id="land" name="试合并并合进需求分支" scriptFormat="bash" coda:timeout="10" coda:retry="3">
       <extensionElements>
         <coda:output name="route" /><coda:output name="commit" /><coda:output name="reviewed" /><coda:output name="by" /><coda:output name="source" />
-        <coda:output name="overridden" /><coda:output name="overrideReason" /><coda:output name="open" /><coda:output name="returns" />
+        <coda:output name="overridden" /><coda:output name="overrideReason" /><coda:output name="open" /><coda:output name="returns" /><coda:output name="note" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" land</script>
     </scriptTask>
@@ -179,7 +198,7 @@
         <coda:output name="commit" value="=land.commit" /><coda:output name="run" value="=run.id" /><coda:output name="reviewed" value="=land.reviewed" /><coda:output name="by" value="=land.by" />
         <coda:output name="source" value='=if inputs.leadDirectReview then land.source else ""' />
         <coda:output name="overridden" value="=land.overridden" /><coda:output name="overrideReason" value="=land.overrideReason" />
-        <coda:output name="open" value="=land.open" /><coda:output name="returns" value="=land.returns" />
+        <coda:output name="open" value="=land.open" /><coda:output name="returns" value="=land.returns" /><coda:output name="note" value="=land.note" />
       </extensionElements>
     </endEvent>
     <scriptTask id="abandon" name="删除临时分支" scriptFormat="bash" coda:timeout="5" coda:retry="3">

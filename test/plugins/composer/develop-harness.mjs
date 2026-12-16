@@ -28,12 +28,14 @@ export function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const work = join(root, 'work'), origin = join(root, 'origin.git'), bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
   for (const path of [work, bin, artifacts]) mkdirSync(path);
+  // 本运行拷下的 review 插件（与 CODA_PLUGIN_PATH 同在 plugins/ 下）：整体评审按它的版本决定带不带 delivery。
+  mkdirSync(join(root, 'plugins', 'review'), { recursive: true }); writeFileSync(join(root, 'plugins', 'review', 'package.json'), JSON.stringify({ version: '5.6.0' }));
   fakeCoda(bin);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root,
     GITHUB_RUN_ID: 'run-1', GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '输入框', GOAL: '输入框可以输入', BASE: '',
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    FIXTURE: root, CODA_RUNS: JSON.stringify(RUNS), GH_CONFIG_DIR: join(root, 'gh-config') };
+    FIXTURE: root, CODA_RUNS: JSON.stringify(RUNS), GH_CONFIG_DIR: join(root, 'gh-config'), CODA_PLUGIN_PATH: join(root, 'plugins', 'composer') };
   const git = (...args) => {
     const result = spawnSync(realGit, args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);

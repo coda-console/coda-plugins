@@ -3,7 +3,9 @@
      评 head 相对它与 base 的共同祖先的改动（同 git diff base...head）；PR 标题与正文的位置放调用方的任务书，没有 PR，不查 GitHub 检查，不留评论；调用方带了已有验证就转给评审方。评审重点按插件设置。
      评审没完成（会话重试后仍失败，或回复末尾没有合格的 review 代码块）时照常结束：decision 为 INCOMPLETE，findings 为空数组，line 写明原因，
      report 是评审方返回的文字；只有参数不对（提交号无效、找不到共同祖先）时这一步失败。能力：只被调用，输出 findings 是全部发现的 JSON 数组，每条带级别 level（must、nit、existing）与类别 kind；只有 must 要求修改。
-     带了 previous（调用方上次评审没关的必须修，带编号）就是复评：base 是上一轮评过的提交，只评之后的变动，评审方照现在的代码对每条判断解决了没有（resolutions），findings 只列新发现；判仍未解决（upheld）的每条在 reason 里写明现在的代码还缺什么，没写就按评审没完成（INCOMPLETE）。 -->
+     带了 previous（调用方上次评审没关的必须修，带编号）就是复评：base 是上一轮评过的提交，只评之后的变动，评审方照现在的代码对每条判断解决了没有（resolutions），findings 只列新发现；判仍未解决（upheld）的每条在 reason 里写明现在的代码还缺什么，没写就按评审没完成（INCOMPLETE）。
+     带了 delivery（执行者的交付说明与它对应的 head）且 head 就是被评审的提交，就作为要核对的数据交给评审方，否则丢弃并记进 notes。
+     review 代码块不合格式时，在同一评审会话里带着逐字段的错误清单要它只重新输出一次；仍不合格才是 INCOMPLETE，错误清单记进 notes。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   id="review-commit-definitions" targetNamespace="https://coda.pub/plugins/review">
   <process id="review-commit" name="评审一段提交" isExecutable="true" coda:title="评审 {{substring(inputs.head, 1, 12)}}">
@@ -15,6 +17,7 @@
       <coda:input name="focus" label="关注点" description="请评审方特别关注的地方，可空" />
       <coda:input name="evidence" label="已有验证" description="调用方已有的验证证据，一段文字（如项目检查的结果）；带了就转给评审方按评审规则复用，可空" />
       <coda:input name="previous" label="上次没关的必须修" description="给了就是复评：只评上一轮评过的提交（base）之后的变动，并逐条判断旧的必须修解决了没有。JSON 数组，上次评审没关的必须修（每条有 id、level、kind、title、location、detail）；可空，空就是完整评审" />
+      <coda:input name="delivery" label="执行者交付说明" description="可空。JSON 对象 {&quot;head&quot;: 完整提交号, &quot;text&quot;: 说明正文}：执行者对它交出的提交写的交付说明；head 等于被评审的提交才作为要核对的数据交给评审方，否则丢弃并在 notes 里说明" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="to-review" sourceRef="start" targetRef="review" />
@@ -28,8 +31,9 @@
         <coda:env name="FOCUS" value="=inputs.focus" />
         <coda:env name="EVIDENCE" value="=inputs.evidence" />
         <coda:env name="PREVIOUS" value="=inputs.previous" />
+        <coda:env name="DELIVERY" value="=inputs.delivery" />
         <coda:output name="decision" /><coda:output name="findings" /><coda:output name="line" /><coda:output name="report" />
-        <coda:output name="head" /><coda:output name="base" /><coda:output name="resolutions" />
+        <coda:output name="head" /><coda:output name="base" /><coda:output name="resolutions" /><coda:output name="notes" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/review.mjs" commit</script>
     </scriptTask>
@@ -42,6 +46,7 @@
       <coda:output name="head" value="=review.head" />
       <coda:output name="base" value="=review.base" />
       <coda:output name="resolutions" value="=review.resolutions" />
+      <coda:output name="notes" value="=review.notes" />
     </extensionElements></endEvent>
   </process>
 </definitions>

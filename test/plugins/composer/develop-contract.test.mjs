@@ -33,7 +33,7 @@ function fixture(t) {
     GITHUB_RUN_ID: 'run-1', GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '输入框', GOAL: '输入框可以输入', BASE: '',
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    FIXTURE: root };
+    FIXTURE: root, CODA_PLUGIN_PATH: join(root, 'plugins', 'composer') };
   const git = (...args) => {
     const result = spawnSync(realGit, args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -205,8 +205,9 @@ const DIFFERENT = {
   checks: '项目检查按 pr.withContract 把契约交给它',
   'checks-passed': '多传 CONTRACT：记下这次通过的检查带没带契约',
   'overall-plan': '多传 CONTRACT：整体评审按 head 定评不评',
-  'overall-needed': '监督开发开启直审时不调第三方评审',
-  'overall-reviewed': '多传 CONTRACT：契约模式的必须修带编号',
+  'overall-needed': '监督开发开启直审时不调第三方评审；review 不认识 delivery 时改走 overall-call-legacy',
+  'overall-call': '监督开发把各块的交付说明作为 delivery 交给整体评审者',
+  'overall-reviewed': '多传 CONTRACT：契约模式的必须修带编号；监督开发按 delivery 取两个评审调用之一的结果',
   overall: '多传 CONTRACT：自动合并按契约模式判定',
   'review-result': '多传 CONTRACT：契约模式才按备注关掉必须修',
   'overall-accept': '整体评审往下走直接到合并前检查，没有设备验收',

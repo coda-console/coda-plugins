@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { workerCommits } from './lead-review.mjs';
-import { agentArgs, changes, checksText, clipReviewNote, declinedIn, git, instructions, output, resumeText, reviewIndex } from './shared.mjs';
+import { agentArgs, changes, checksText, clipReviewNote, declinedIn, git, instructions, output, resumeText, reviewDelivery, reviewIndex } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'piece.json');
@@ -182,6 +182,7 @@ switch (action) {
   }
   // 检查通过：记下检查，定这次评审的范围。主 Agent 退回修改之后是复评：base 是上次评过的 head，previous 带还没关的必须修；
   // 第 3 次起总是复评。轮次随已有验证传给评审者，任务书里的退回次数不能用来推算轮次。
+  // delivery 是执行者对这次交付（被评的 head）的最后一条交付说明，复评时就是新 head 的那一份；review 不认识它时为空。
   case 'gate-passed': {
     state.checks = { head: state.executor.head, runs: JSON.parse(env.RUNS) };
     state.failures = [];
@@ -197,6 +198,7 @@ switch (action) {
       : '没有上次评成的提交，无法确认最新增量，不新增 must。';
     output('checks', `这是同一块的第 ${round} 次评审。${scope}\n${checksText(state.checks, state.executor.head)}`);
     output('previous', again ? JSON.stringify(open().map(({ id, level, kind, title, location, detail }) => ({ id, level, kind, title, location, detail }))) : '');
+    output('delivery', reviewDelivery(state.executor.head, [{ source: '', text: lastReply(state.executor.answer ?? ''), run: env.GITHUB_RUN_ID }]));
     save();
     break;
   }
@@ -303,7 +305,7 @@ switch (action) {
       if (state.landedResult?.commit === landed) return;
       const must = open();
       state.landedResult = { commit: landed, reviewed: Boolean(state.outcome?.report && state.outcome.head === head), by: 'agent', overridden: must.length > 0,
-        overrideReason: must.length ? state.overrideReason ?? '' : '', returns: state.returns,
+        overrideReason: must.length ? state.overrideReason ?? '' : '', returns: state.returns, note: lastReply(state.executor.answer ?? ''),
         open: must.map(({ id, level, title, location, detail }) => ({ id, level, title, location: location ?? '', detail: detail ?? '' })),
         ...state.leadDirectReview && { source: state.landingSource?.landed === landed ? state.landingSource : null } };
       save();
@@ -355,6 +357,8 @@ switch (action) {
     output('overrideReason', result.overrideReason);
     output('open', JSON.stringify(result.open));
     output('returns', result.returns);
+    // note：执行者最后一条交付说明，需求运行的整体评审按块拼起来交给评审者。
+    output('note', result.note);
     if (state.leadDirectReview) output('source', JSON.stringify(result.source ?? null));
     break;
   }

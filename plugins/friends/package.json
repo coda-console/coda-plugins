@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.42.1",
+  "version": "0.43.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -27,8 +27,7 @@
       "manage",
       "friend-streams",
       "friend-shares",
-      "friend-tunnels",
-      "graph-intake"
+      "friend-tunnels"
     ],
     "friends/graph-sync@1": ["read", "sync"],
     "coda/thread@1": ["read"],

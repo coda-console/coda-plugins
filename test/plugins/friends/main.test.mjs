@@ -54,7 +54,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   assert.deepEqual([...h.views.keys()], ['friends']);
 });
 
-test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent 网关', async t => {
+test('已绑定个人根时激活会话分享和 Agent 网关', async t => {
   const { coda, streams, operations } = await host(t);
   t.after(deactivate);
   const root = 'ed25519:' + '1'.repeat(64);
@@ -62,17 +62,8 @@ test('首轮交接一直不应答时仍能激活，登记会话分享和 Agent �
   coda.watch = async (kind, notify) => {
     if (kind === 'coda/accord@1') notify({ type: 'ADDED', entry: { spec: { author: root }, status: { certificate: { root } } } });
   };
-  let pending;
-  coda.call = async (_, op, input) => {
-    if (op === 'commit-friend-facts') {
-      pending = input;
-      return new Promise(() => {});
-    }
-  };
   const stream = t.mock.method(coda, 'stream');
-  const activation = activate(coda);
-  await t.waitFor(() => activation, { timeout: 10_000 });
-  assert.equal(pending.phase, 'recover');
+  await activate(coda);
   const share = stream.mock.calls.find(({ arguments: [kind, name] }) => kind === 'friends/session-share@1' && name === 'share').arguments[2];
   const request = new Request('http://local/status?share=s&holder=h&kind=coda/thread@1&session=t');
   coda.openStream = async (_, name) => new Response(name);
@@ -258,4 +249,32 @@ test('deactivation cancels retraction retries even when graph sync failed to sta
   deactivate();
   t.mock.timers.tick(600_000);
   assert.equal(attempts, 2);
+});
+
+test('好友详情只读本机收到的模型通知，沿用 Accord 翻页，不增加 self 操作', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  await activate(h.coda);
+  assert.equal(h.self.has('models.received'), false);
+  const author = 'ed25519:' + '1'.repeat(64), recipient = 'ed25519:' + '2'.repeat(64);
+  const id = '4222bb00-2222-4444-aaaa-111111111111', api = 'anthropic-messages';
+  const accord = { kind: 'coda/accord@1', id: 'local' }, kind = 'coda/model-use-notice';
+  const record = { author, kind, id, version: 5, audience: [recipient], body: { v: 3, api, capability: 'model-use', grantId: id,
+    target: { kind: api, holder: 'rig', id }, displayName: '测试服务' } };
+  h.coda.get = async () => ({ spec: { author: recipient }, status: {
+    certificate: { root: recipient, active: true }, friends: [{ author, certified: true, bound: true }],
+  } });
+  const inputs = [];
+  h.coda.query = async (target, op, input) => {
+    assert.deepEqual(target, accord);
+    assert.equal(op, 'records');
+    inputs.push(input);
+    return input.cursor ? { records: [record], truncated: false } : { records: [], truncated: true, nextCursor: 'second' };
+  };
+  const page = h.open();
+  page.tell({ type: 'models.received', rid: 'read', author, recipient });
+  await replied(page, 'read');
+  const first = { author, kind, limit: 200, includeAudience: true };
+  assert.deepEqual(inputs, [first, { ...first, cursor: 'second' }]);
+  assert.deepEqual(page.got[0].value, { services: [{ api, holder: 'rig', id, version: 5, name: '测试服务' }], truncated: false });
 });

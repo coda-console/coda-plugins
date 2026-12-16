@@ -238,6 +238,76 @@ test('块列表也列出在合并提交第二父链上的块：跟上目标分�
   assert.deepEqual(list.filter(line => !line.includes('piece-b')).map(line => line.slice(3, 15)), [synced.slice(0, 12), head.slice(0, 12)], 'first-parent 上没带标记的照列');
 });
 
+test('整体评审带上各块的交付说明：delivery 绑定需求分支被评的 head，每段标明出自哪一块；review 低于 5.6.0 时不传', async t => {
+  const { params, route } = await definition();
+  const f = fixture(t); f.run('branch');
+  const first = f.land('one', 'first', '块一\n\nCoda-Piece: piece-1');
+  const second = f.land('two', 'second', '块二\n\nCoda-Piece: piece-2');
+  for (const [title, commit, run, note] of [['块一', first, 'piece-1', '## 交付说明\n1. 块一做到了'], ['块二', second, 'piece-2', '## 交付说明\n1. 块二做到了']]) {
+    f.run('piece-landed', { TITLE: title, COMMIT: commit, PIECE_RUN: run, BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0', PIECE_NOTE: note });
+  }
+  f.progress('submit', '汇报');
+  const pr = f.run('pr').outputs;
+  f.run('checks-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'c1' }]) });
+  const plan = f.run('overall-plan', { REVIEWER: 'true' }).outputs;
+  assert.equal(plan.review, 'true');
+  assert.deepEqual(JSON.parse(plan.delivery), { head: pr.head, text: [
+    `块 1（提交 ${first.slice(0, 12)}，运行 coda://workflow-runs/piece-1）「块一」的交付说明：\n## 交付说明\n1. 块一做到了`,
+    `块 2（提交 ${second.slice(0, 12)}，运行 coda://workflow-runs/piece-2）「块二」的交付说明：\n## 交付说明\n1. 块二做到了`].join('\n\n') });
+  const context = { inputs: { leadDirectReview: false, overallReviewer: { agent: 'grok' } }, pr, 'overall-plan': typedOutputs(plan) };
+  assert.equal(route('overall-choice', context), 'overall-call');
+  assert.equal(evaluate(params('overall-call').delivery.slice(1), context).value, plan.delivery);
+  assert.equal(evaluate(params('overall-call').head.slice(1), context).value, JSON.parse(plan.delivery).head);
+
+  writeFileSync(join(f.root, 'plugins', 'review', 'package.json'), JSON.stringify({ version: '5.5.4' }));
+  const old = f.run('overall-plan', { REVIEWER: 'true' }).outputs;
+  assert.equal(old.delivery, '');
+  assert.equal(route('overall-choice', { ...context, 'overall-plan': typedOutputs(old) }), 'overall-call-legacy');
+  assert.ok(!('delivery' in params('overall-call-legacy')));
+});
+
+test('多块交付说明合计超过 review-commit 入参上限：整体评审照常发起，delivery 不超限（留余量），每块按比例截断并写明全文在哪个块运行', async t => {
+  const { route } = await definition();
+  const f = fixture(t); f.run('branch');
+  const runs = ['piece-1', 'piece-2', 'piece-3'];
+  for (const [i, run] of runs.entries()) {
+    const commit = f.land(`f${i}`, run, `${run}\n\nCoda-Piece: ${run}`);
+    f.run('piece-landed', { TITLE: run, COMMIT: commit, PIECE_RUN: run, BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0',
+      PIECE_NOTE: `开头-${run}\n${'说明"\\'.repeat(3000)}\n结尾-${run}` });
+  }
+  f.progress('submit', '汇报');
+  const pr = f.run('pr').outputs;
+  f.run('checks-passed', { RUNS: '[]' });
+  const plan = f.run('overall-plan', { REVIEWER: 'true' }).outputs;
+  assert.equal(plan.review, 'true');
+  assert.ok(plan.delivery.length <= 12000, `delivery ${plan.delivery.length} 字，超过预算`);
+  const { head, text } = JSON.parse(plan.delivery);
+  assert.equal(head, pr.head);
+  for (const run of runs) {
+    assert.ok(text.includes(`「${run}」`) && text.includes(`开头-${run}`) && text.includes(`结尾-${run}`), `${run} 留下开头和结尾`);
+    assert.ok(text.includes(`已截断，全文见块运行 coda://workflow-runs/${run}`), `${run} 有截断标记`);
+  }
+  assert.equal(route('overall-choice', { inputs: { leadDirectReview: false }, 'overall-plan': typedOutputs(plan) }), 'overall-call', '照常发起整体评审');
+});
+
+test('32 块、每块标题都很长：按块截断，每一块的来源标识（序号、短提交号）和块运行链接都在，总长度不超预算', async t => {
+  const f = fixture(t); f.run('branch');
+  const landed = [];
+  for (let i = 1; i <= 32; i++) {
+    const run = `piece-${i}`, commit = f.land(`f${i}`, run, `${run}\n\nCoda-Piece: ${run}`);
+    landed.push({ i, run, commit });
+    f.run('piece-landed', { TITLE: `第 ${i} 块${'很长的标题'.repeat(120)}`, COMMIT: commit, PIECE_RUN: run, BY: 'agent', PIECE_OVERRIDDEN: 'false', PIECE_OPEN: '[]', PIECE_RETURNS: '0',
+      PIECE_NOTE: `## 交付说明\n1. 第 ${i} 块做到了` });
+  }
+  f.progress('submit', '汇报');
+  f.run('pr');
+  f.run('checks-passed', { RUNS: '[]' });
+  const { delivery } = f.run('overall-plan', { REVIEWER: 'true' }).outputs;
+  assert.ok(delivery.length <= 12000, `delivery ${delivery.length} 字，超过预算`);
+  const { text } = JSON.parse(delivery);
+  for (const { i, run, commit } of landed) assert.ok(text.includes(`块 ${i}（提交 ${commit.slice(0, 12)}，运行 coda://workflow-runs/${run}）`), `第 ${i} 块的来源标识和运行链接`);
+});
+
 test('项目检查按需求分支 head 复用：同一 head 通过过就不再跑，需求分支动了就再跑', async t => {
   const { route } = await definition();
   const f = fixture(t); f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报');
@@ -348,7 +418,7 @@ test('整体评审评不评：填了整体评审者、不是只合进了一块�
   f.advanceMain('n', 'main again');
   submitTo(f);
   assert.equal(f.state().pushed.length, 1, '提交验收时流程又推了一个合并提交');
-  assert.deepEqual(plan(), { route: 'pass', review: 'false', evidence: '项目检查：\ntest: succeeded coda://workflow-runs/c1' }, '只有一块且它评成过：跳过');
+  assert.deepEqual(plan(), { route: 'pass', review: 'false', evidence: '项目检查：\ntest: succeeded coda://workflow-runs/c1', delivery: JSON.stringify({ head: f.state().head, text: '' }) }, '只有一块且它评成过：跳过');
   f.land('two', 'second', '块二\n\nCoda-Piece: piece-2');
   f.run('piece-landed', { TITLE: '块二', COMMIT: 'd'.repeat(40), PIECE_RUN: 'piece-2', REVIEWED: 'true' });
   submitTo(f);
@@ -666,7 +736,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('piece'), 'piece-landed');
   assert.equal(next('piece-landed'), 'resume');
   assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by',
-    PIECE_OVERRIDDEN: '=piece.overridden', PIECE_REASON: '=piece.overrideReason', PIECE_OPEN: '=piece.open', PIECE_RETURNS: '=piece.returns', PIECE_SOURCE: '=piece.source' });
+    PIECE_OVERRIDDEN: '=piece.overridden', PIECE_REASON: '=piece.overrideReason', PIECE_OPEN: '=piece.open', PIECE_RETURNS: '=piece.returns', PIECE_SOURCE: '=piece.source', PIECE_NOTE: '=piece.note' });
   assert.deepEqual(params('progress-result').FIXER, '=inputs.executor != null');
   // 填了整体评审者，提交验收的说明里写怎么评；批准卡写评没评过的是「整理整体评审」的 note。
   const overallSaid = [...doc.matchAll(/{{(.*?)}}/gs)].find(m => m[1].includes('inputs.overallReviewer'))[1];
@@ -738,7 +808,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
     assert.equal(route(`after-${task}`, { [task]: { route: 'cleanup' } }), 'acceptance-cleanup', `${step}失败：还在用的验收环境先回收`);
   }
   // 整体评审：「定整体评审」说评才调一次 review-commit（一位整体评审者，评整条需求分支，不增量复评）；评不评、评没评成都经过「整理整体评审」。
-  assert.deepEqual(params('overall-plan'), { REVIEWER: '=inputs.overallReviewer != null', route: undefined, review: undefined, evidence: undefined });
+  assert.deepEqual(params('overall-plan'), { REVIEWER: '=inputs.overallReviewer != null', route: undefined, review: undefined, evidence: undefined, delivery: undefined });
   // 评审之前核对版本：变了回到进行中，不评一个已经不是 PR 上的版本（直审也一样）。
   for (const leadDirectReview of [false, true]) assert.equal(route('overall-choice', { inputs: { leadDirectReview }, 'overall-plan': { route: 'progress' } }), 'resume');
   assert.equal(route('overall-choice', { inputs: { leadDirectReview: true }, 'overall-plan': { route: 'pass' } }), 'lead-plan');
@@ -746,11 +816,19 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(route('overall-route', { inputs: { leadDirectReview: false }, overall: { route: 'progress' } }), 'resume', '评审之后版本变了：不限直审都回到进行中');
   assert.equal(next('overall-plan'), 'overall-choice');
   for (const [review, target] of [[true, 'overall-call'], [false, 'overall']]) assert.equal(route('overall-choice', { 'overall-plan': { review } }), target);
-  assert.equal(nodes['overall-call'].calledElement, 'review-commit');
-  assert.deepEqual(params('overall-call'), { base: '=pr.base', head: '=pr.head', task: '=pr.task', reviewer: '=inputs.overallReviewer', evidence: '=overall-plan.evidence' });
-  assert.equal(nodes['overall-failed'].attachedToRef.id, 'overall-call');
-  assert.deepEqual([next('overall-failed'), next('overall-lost'), next('overall-call'), next('overall-reviewed')], ['overall-lost', 'overall', 'overall-reviewed', 'overall']);
-  assert.deepEqual(params('overall-reviewed'), { DECISION: '=overall-call.decision', FINDINGS: '=overall-call.findings', LINE: '=overall-call.line', REPORT: '=overall-call.report' });
+  // review 低于 5.6.0 不认识 delivery：「定整体评审」给空的 delivery，走不带它的那一个调用，结果同样入账。
+  for (const id of ['overall-call', 'overall-call-legacy']) assert.equal(nodes[id].calledElement, 'review-commit', id);
+  const overallParams = { base: '=pr.base', head: '=pr.head', task: '=pr.task', reviewer: '=inputs.overallReviewer', evidence: '=overall-plan.evidence' };
+  assert.deepEqual(params('overall-call'), { ...overallParams, delivery: '=overall-plan.delivery' });
+  assert.deepEqual(params('overall-call-legacy'), overallParams);
+  for (const [delivery, target] of [['{}', 'overall-call'], ['', 'overall-call-legacy']]) assert.equal(route('overall-choice', { inputs: { leadDirectReview: false }, 'overall-plan': { route: 'pass', review: true, delivery } }), target);
+  assert.deepEqual(['overall-failed', 'overall-failed-legacy'].map(id => nodes[id].attachedToRef.id), ['overall-call', 'overall-call-legacy']);
+  assert.deepEqual([next('overall-failed'), next('overall-failed-legacy'), next('overall-lost'), next('overall-call'), next('overall-call-legacy'), next('overall-reviewed')], ['overall-lost', 'overall-lost', 'overall', 'overall-reviewed', 'overall-reviewed', 'overall']);
+  for (const [name, output] of [['DECISION', 'decision'], ['FINDINGS', 'findings'], ['LINE', 'line'], ['REPORT', 'report']]) {
+    for (const [delivery, expected] of [['{}', 'new'], ['', 'legacy']]) {
+      assert.equal(evaluate(params('overall-reviewed')[name].slice(1), { 'overall-plan': { delivery }, 'overall-call': { [output]: 'new' }, 'overall-call-legacy': { [output]: 'legacy' } }).value, expected, `${name}（delivery=${delivery}）`);
+    }
+  }
   assert.deepEqual(params('overall'), { SUMMARY: '=pr.summary', AUTO: '=inputs.autoMerge', route: undefined, summary: undefined, auto: undefined, review: undefined, note: undefined, overridden: undefined });
   for (const [value, target] of [['review', 'review'], ['accept', 'acceptance-choice']]) assert.equal(route('overall-route', { overall: { route: value } }), target);
   for (const id of ['overall-round', 'reviews', 'overall-triage', 'overall-fix', 'overall-rounds', 'reviewed']) assert.ok(!nodes[id], `${id} 已删`);

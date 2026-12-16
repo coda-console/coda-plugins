@@ -71,7 +71,7 @@ test('the session that opened the pull request is given the rules the reviewer w
   stub('gh', 'exit 0');
   // The reviewer keeps what it was asked and finds one blocking problem.
   stub('coda-agent', `while [ "$1" != --prompt-file ]; do shift; done; cp "$2" ${JSON.stringify(prompt)}
-printf '%s\\n' '\`\`\`review' '{"findings":[{"level":"must","title":"t"}]}' '\`\`\`'`);
+printf '%s\\n' '${JSON.stringify({ session: 's', answer: '```review\n{"findings":[{"level":"must","title":"t"}]}\n```' })}'`);
   const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args],
     { cwd: work, encoding: 'utf8' }).stdout.trim();
   git('init', '-q');
@@ -380,7 +380,7 @@ test('review.mjs counts a rework when the last review asked for changes and this
   mkdirSync(bin); mkdirSync(work);
   const stub = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   stub('gh', 'exit 0');
-  stub('coda-agent', `printf '%s\\n' '\`\`\`review' '{"findings":[{"level":"must","title":"t"}]}' '\`\`\`'`);
+  stub('coda-agent', `printf '%s\\n' '${JSON.stringify({ session: 's', answer: '```review\n{"findings":[{"level":"must","title":"t"}]}\n```' })}'`);
   const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args], { cwd: work, encoding: 'utf8' }).stdout.trim();
   git('init', '-q'); writeFileSync(join(work, 'a'), '1'); git('add', '.'); git('commit', '-qm', 'base');
   const base = git('rev-parse', 'HEAD');
@@ -488,7 +488,7 @@ test('review.mjs lists every open must in openList, number, title and place only
   const stub = (name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   stub('gh', 'exit 0');
   const findings = [{ level: 'must', title: '第一条：长说明', location: 'a.js:1', detail: '很长'.repeat(2000) }, { level: 'must', title: '第二条：排在长意见后面', location: 'b.js:2', detail: '短' }];
-  writeFileSync(join(root, 'reply.txt'), ['```review', JSON.stringify({ findings }), '```'].join('\n'));
+  writeFileSync(join(root, 'reply.txt'), JSON.stringify({ session: 's', answer: ['```review', JSON.stringify({ findings }), '```'].join('\n') }));
   stub('coda-agent', `cat ${JSON.stringify(join(root, 'reply.txt'))}`);
   const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgSign=false', ...args], { cwd: work, encoding: 'utf8' }).stdout.trim();
   git('init', '-q'); writeFileSync(join(work, 'a'), '1'); git('add', '.'); git('commit', '-qm', 'base');
@@ -516,7 +516,7 @@ test('review.mjs lists every open must in openList, number, title and place only
   assert.match(out.reportDetails, new RegExp(`^<details>\\n<summary>最近一次评审全文（提交 ${head}）</summary>\\n\\n[\\s\\S]*\\n\\n</details>$`));
   assert.ok(out.reportDetails.includes(out.report.trim()), '全文就是 report');
   // 报告里有字面的 </details>、截断（12000）时正好落在围栏代码块里：封装后折叠块仍只有一个，围栏补上闭合，外层 </details> 不被吞。
-  writeFileSync(join(root, 'reply.txt'), ['```review', JSON.stringify({ findings: [{ level: 'must', title: '含标签', location: 'c.js:3', detail: `说明 </details> 与 <details> 字样\n\`\`\`js\n${'x'.repeat(13000)}` }] }), '```'].join('\n'));
+  writeFileSync(join(root, 'reply.txt'), JSON.stringify({ session: 's', answer: ['```review', JSON.stringify({ findings: [{ level: 'must', title: '含标签', location: 'c.js:3', detail: `说明 </details> 与 <details> 字样\n\`\`\`js\n${'x'.repeat(13000)}` }] }), '```'].join('\n') }));
   writeFileSync(outputs, '');
   const again = spawnSync(process.execPath, [script], { cwd: work, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root, GITHUB_OUTPUT: outputs,
     REVIEWERS: JSON.stringify({ '*': { agent: 'codex' } }), PRINCIPLES: '[]',
