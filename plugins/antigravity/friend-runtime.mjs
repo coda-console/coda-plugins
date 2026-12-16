@@ -123,8 +123,10 @@ export function deactivate() {
 // answered with the error of its exit.
 export async function openRun({ directory, stop, signal: live, forward, catalog = false, remember = () => {}, launch = startLayer, executable,
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
+  // `chosen`: each configuration the client set on the connection and agy took, its last value, in the order last set; `setting`:
+  // the client's sets not yet answered, by request id.
   const run = { catalog, directory, forward, stop, signal: live, workspaceMode: 'off', done: Promise.withResolvers(), configs: new Set(), go: new Map(), selected: null,
-    internal: new Map() };
+    internal: new Map(), chosen: new Map(), setting: new Map() };
   const pending = new Set();
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
@@ -163,19 +165,27 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
     live.addEventListener('abort', () => reject(live.reason), { once: true });
     promise.then(resolve, reject);
   });
-  // agy, cold again after a snapshot that could not be restored, is opened as the connection had it: initialized and its
-  // session resumed, under ids of the adapter's own whose answers go no further (messages).
+  // agy, cold again after a snapshot that could not be restored, is opened as the connection had it: initialized, its session
+  // resumed and given again what the client chose of its configuration where the resume has another value (agy cold starts from
+  // its defaults; a model set again may change the thinking level, so each is compared with the latest answer), under ids of the
+  // adapter's own whose answers go no further (messages). One refused fails the reopening: the request does not go on.
   const reopen = async () => {
     const ask = async (method, params) => {
       const id = randomUUID(), answer = Promise.withResolvers();
       answer.promise.catch(() => {});
       run.internal.set(id, answer);
       await send(run, { ...rpc, id, method, params });
-      const { error } = await answer.promise;
+      const { result, error } = await answer.promise;
       if (error) throw new Error(error.message);
+      return result;
     };
     await ask('initialize', { protocolVersion: 1, clientCapabilities: {} });
-    if (run.selected) await ask('session/resume', { ...run.opened, sessionId: run.selected });
+    if (!run.selected) return;
+    let options = (await ask('session/resume', { ...run.opened, sessionId: run.selected }))?.configOptions;
+    for (const [configId, value] of run.chosen) {
+      if (options?.find(option => option.id === configId)?.currentValue === value) continue;
+      options = (await ask('session/set_config_option', { sessionId: run.selected, configId, value }))?.configOptions ?? options;
+    }
   };
   // The next Layer, once the one before has gone (its output read to its end, its process reaped). One that cannot be reopened is
   // ended, the request told why, and the next request tries again; requests go to agy only once it is ready.
@@ -290,6 +300,14 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
             run.selected = opening.sessionId ?? value.result?.sessionId;
             // agy is given no MCP service.
             value.result = { ...value.result, _meta: { coda: { friendMcpNames: [] } } };
+          }
+        }
+        const set = !value.method && run.setting.get(value.id);
+        if (set) {
+          run.setting.delete(value.id);
+          if (!value.error) {
+            run.chosen.delete(set.configId);
+            run.chosen.set(set.configId, set.value);
           }
         }
         const options = value.result?.configOptions ?? value.params?.update?.configOptions;
@@ -414,6 +432,7 @@ async function input(run, value) {
   if (method === 'session/set_config_option') {
     const { configId, value } = params;
     if (!run.configs.has(configId) || typeof value !== 'string') return reject('该 Antigravity 配置不可用');
+    run.setting.set(id, { configId, value });
     return send(run, { ...rpc, id, method, params: { sessionId: run.selected, configId, value } });
   }
   // The cancel ends the turn's file operations first: none waiting or arriving is sent to the project machine after it.

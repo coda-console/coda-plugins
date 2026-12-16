@@ -1,7 +1,8 @@
 // Kept in both independently published Agent packages.
 import { createHash } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { UNBOUND } from './agent/snapshot.mjs';
 
 const KIND = 'coda/agent-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -97,11 +98,19 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     const peer = caller.delegatedFriend ?? caller.friend;
     if (peer) {
       if (principal[0] !== 'friend' || principal[1] !== (peer.rootAuthor ?? null)) return null;
-      return friendGrant(peer, participant, authorizationId, caller.delegatedFriend ? undefined : peer.machine)
-        .then(policy => {
+      const legacy = !caller.delegatedFriend;
+      return friendGrant(peer, participant, authorizationId, legacy ? peer.machine : undefined)
+        .then(async policy => {
           if (!policy) return null;
-          const { subject, isolation, ...grant } = policy;
-          return { ...grant, scope: friendIdentity(isolation ?? peer) };
+          const { subject, isolation, ...grant } = policy, who = friendIdentity(isolation ?? peer);
+          // The direct route has no participant binding that revoking the grant would find: its session is marked, before Core
+          // starts the adapter in it, never to be saved to disk (agent/snapshot.mjs UNBOUND).
+          if (legacy && authorizationId === null) {
+            const directory = scope(who, participant);
+            await mkdir(directory, { recursive: true, mode: 0o700 });
+            await writeFile(join(directory, UNBOUND), '');
+          }
+          return { ...grant, scope: who };
         });
     }
     if (principal[0] === 'backend' && principal[1] === caller.machine && caller.machine && !caller.plugin

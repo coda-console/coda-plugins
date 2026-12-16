@@ -8,7 +8,9 @@
 // (FAKE_AGY_EXTRA_MODEL adds `extra`). `agy --version` says FAKE_AGY_VERSION (1.5.9); each native session/new is a line
 // `new <cwd>` in the file FAKE_AGY_LOG, after FAKE_AGY_DELAY ms; FAKE_AGY_HOLD_CONFIG has the collection's agy (run in the catalog's directory) never answer a set_config_option; FAKE_AGY_FAIL_MODEL is a model it refuses to switch to,
 // FAKE_AGY_SIGNED_OUT has session/new answer -32000, FAKE_AGY_BAD_LEVEL is a model whose thinking level it says is `ultra`,
-// which is not one of the model's. A `session/prompt` is answered `end_turn` (or its params' `stopReason`), after it has appended the steps of
+// which is not one of the model's. Each session keeps its model and thinking level as set (a level not of its model is -32602; a
+// model set anew goes back to its default level), and a set is answered with them as they now are. A `session/prompt` is answered
+// `end_turn` (or its params' `stopReason`) with the model and thinking level it ran under (`config`), after it has appended the steps of
 // FAKE_AGY_TURN ({file, steps, files, updates, error}) to the transcript file, and written the JSON of `files` (path -> value); an item of `updates` with a
 // `method` is sent as that message of its own (a request to the client, say), and `error` answers the prompt with that JSON-RPC error. `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
 // line on the standard error), a line `models` in FAKE_AGY_LOG_MODELS each time; FAKE_AGY_MODELS_FAIL has it fail.
@@ -65,15 +67,21 @@ if (process.argv[2] === 'conversations') {
 } else {
 const modes = new Map();
 const models = new Map();
+const thoughts = new Map();
 const asking = new Map();
 const refusing = new Set();
 if (process.env.FAKE_AGY_EXIT_DELAY) process.on('SIGTERM', () => {});
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const announce = (sessionId, modeId) => { modes.set(sessionId, modeId); send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: modeId } } }); };
-const configOptions = sessionId => {
+// The session's model and thinking level as they are now (a model set anew goes back to its default level).
+const current = sessionId => {
   const model = models.get(sessionId) ?? 'm', levels = LEVELS[model];
+  return { model, levels, thought: levels && (model === process.env.FAKE_AGY_BAD_LEVEL ? 'ultra' : thoughts.get(sessionId) ?? (levels.includes('medium') ? 'medium' : levels[0])) };
+};
+const configOptions = sessionId => {
+  const { model, levels, thought } = current(sessionId);
   return [{ id: 'model', category: 'model', type: 'select', currentValue: model, options: Object.keys(LEVELS).map(value => ({ value, name: `模型 ${value} ☃` })) },
-    ...(levels ? [{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: model === process.env.FAKE_AGY_BAD_LEVEL ? 'ultra' : levels.includes('medium') ? 'medium' : levels[0], options: levels.map(value => ({ value, name: value })) }] : []),
+    ...(levels ? [{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: thought, options: levels.map(value => ({ value, name: value })) }] : []),
     { id: 'mode', category: 'mode', type: 'select', currentValue: modes.get(sessionId) ?? 'default', options: MODES.map(value => ({ value, name: value })) }];
 };
 const sessionResult = (m, sessionId) => {
@@ -110,13 +118,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     const { configId, value } = m.params;
     if (configId === 'model' && (!(value in LEVELS) || value === process.env.FAKE_AGY_FAIL_MODEL)) { send({ id: m.id, error: { code: -32602, message: `invalid model ${value}` } }); return; }
     if (process.env.FAKE_AGY_HOLD_CONFIG && process.cwd().endsWith('catalog-cwd')) return;
-    if (configId === 'model') models.set(sessionId, value);
+    if (configId === 'thought_level' && !current(sessionId).levels?.includes(value)) { send({ id: m.id, error: { code: -32602, message: `invalid thinking level ${value}` } }); return; }
+    if (configId === 'model') {
+      models.set(sessionId, value);
+      thoughts.delete(sessionId);
+    }
+    if (configId === 'thought_level') thoughts.set(sessionId, value);
     send({ id: m.id, result: { configOptions: configOptions(sessionId) } });
   }
   else if (m.method === 'session/prompt') {
     let error;
     if (process.env.FAKE_AGY_TURN) { const { file, steps = [], files = {}, updates = [], ...turn } = JSON.parse(process.env.FAKE_AGY_TURN); error = turn.error; for (const update of updates) send(update.method ? update : { method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } }
-    send({ id: m.id, ...(error ? { error } : { result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn' } }) });
+    const { model, thought } = current(sessionId);
+    send({ id: m.id, ...(error ? { error } : { result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn', config: { model, thought_level: thought } } }) });
   }
   else if (m.method === 'session/close') { note('close'); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/refuse') { refusing.add(sessionId); send({ id: m.id, result: {} }); }

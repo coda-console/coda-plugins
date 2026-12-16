@@ -45,9 +45,25 @@ export async function savedSession(store) {
   throw new Error('saved.json 无效');
 }
 
+// A session opened by a friend through the direct route of older versions has no participant binding, and revoking its grant
+// does not find its directory (Friends clears a grant's sessions by their bindings). Its isolated runtime marks the directory so
+// (isolated-runtime.mjs, as it admits the connection), and a marked session is never saved: nothing of it would go with the grant.
+export const UNBOUND = 'unbound-grant';
+
+// The store let go: moved aside first, so that none of it is restored again even where it cannot be deleted (what is left aside
+// is in the session's directory and goes with it), then deleted. Either failing is thrown.
+export async function discardStore(store) {
+  const aside = `${store}.${randomUUID()}`;
+  try { await rename(store, aside); } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  await rm(aside, { recursive: true, force: true });
+}
+
 // A new chain of snapshots: what an earlier one left goes, and a fresh key is made.
 export async function freshStore(store) {
-  await rm(store, { recursive: true, force: true });
+  await discardStore(store);
   await privateDirectory(store);
   await writeFile(join(store, KEY), randomBytes(32), { mode: 0o600, flag: 'wx' });
 }

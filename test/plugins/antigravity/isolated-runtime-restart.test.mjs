@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.mjs';
@@ -34,7 +37,10 @@ test('restarting keeps the published catalog until discovery refreshes it', asyn
 });
 
 async function admission(t, { bridges, query }) {
-  const host = createMockCoda({ plugin: { id: 'antigravity' }, records: [native, ...bridges] });
+  // A session the direct route opens is marked under the state (agent/snapshot.mjs UNBOUND).
+  const state = await mkdtemp(join(tmpdir(), 'agy-admission-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const host = createMockCoda({ plugin: { id: 'antigravity', state }, records: [native, ...bridges] });
   const coda = { ...host.coda, query };
   const dispose = await registerRuntime(coda, { agent, title: 'Antigravity' });
   t.after(async () => { dispose(); await host.close(); });

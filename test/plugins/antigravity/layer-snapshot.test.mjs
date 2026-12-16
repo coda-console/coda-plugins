@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer as createHttp } from 'node:http';
@@ -108,8 +108,9 @@ async function isolated(t) {
 // One connection to the lent session in `directory`, as the Core entry drives openRun. `writes`: the ACP methods the adapter
 // wrote to the Layer (agy); `launches`: the arguments of each Layer it started and its exit; `stray`: answers to no request of
 // the connection's. With `project`, the project machine offers its files (a mount); without, the session has none (the run
-// skips the provider check, as a catalog run does). `start` starts each Layer process in place of spawn.
-async function connect(t, { directory, layer, profile, project, start = spawn }) {
+// skips the provider check, as a catalog run does). `start` starts each Layer process in place of spawn; `agy` is the agy it is
+// given.
+async function connect(t, { directory, layer, profile, project, start = spawn, agy = AGY }) {
   const stop = new AbortController(), writes = [], launches = [], updates = [], stray = [];
   const spawnLayer = (path, args, options) => {
     const child = start(path, args, options);
@@ -123,7 +124,7 @@ async function connect(t, { directory, layer, profile, project, start = spawn })
     return child;
   };
   const native = await openRun({ directory, stop, signal: stop.signal, catalog: !project,
-    forward: project ? forwardTo(project.url) : () => ({ status: 403, body: '' }), executable: async () => AGY,
+    forward: project ? forwardTo(project.url) : () => ({ status: 403, body: '' }), executable: async () => agy,
     launch: (run, options) => startLayer(run, { ...options, layer, login: async () => '{}', profile, spawnLayer }) });
   const asked = new Map();
   const pump = (async () => {
@@ -563,6 +564,165 @@ test('generations: woken cold, the Layer answers nothing and the connection goes
     await until(() => link.layers.length === 2, 5_000);
     await link.close();
     assert.ok((await asked).answer.error, 'the request is answered with an error');
+  });
+
+// Woken cold on the same connection (the snapshot refused), agy is opened as the connection had it, its configuration included:
+// each Layer a stand-in for agy (fixture.mjs, a cold start on its defaults, model `m` at `medium`; a prompt's answer says the model
+// and thinking level it ran under), saved by exiting, woken cold (`wake` false) with the environment `woken` gives next. `writes`:
+// what the adapter wrote each Layer, in order.
+test('woken cold on the same connection, agy is given again the model and thinking level the client chose before the prompt goes on; one it refuses fails the prompt, and the next request tries again',
+  { timeout: 30_000 }, async t => {
+    const fixture = fileURLToPath(new URL('./fixture.mjs', import.meta.url));
+    const directory = join(await mkdtemp(join(tmpdir(), 'agy-generations-config-')), 'run');
+    t.after(() => rm(join(directory, '..'), { recursive: true, force: true }));
+    const writes = [], layers = [], woken = [];
+    const start = async (run, env) => {
+      await standIn(fixture, { args: ['acp'], env })(run);
+      const sent = [], write = run.child.stdin.write.bind(run.child.stdin);
+      run.child.stdin.write = (chunk, ...rest) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const { method, params } = JSON.parse(line);
+          sent.push(method === 'session/set_config_option' ? [method, params.configId, params.value] : [method]);
+        }
+        return write(chunk, ...rest);
+      };
+      writes.push(sent);
+      layers.push(run.child);
+    };
+    const stop = new AbortController(), updates = [], stray = [];
+    const native = await openRun({ directory, stop, signal: stop.signal, catalog: true, forward: () => ({ status: 403, body: '' }),
+      launch: async run => {
+        await start(run);
+        run.park = async () => {
+          run.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 'exit', method: 'fake/exit', params: {} }) + '\n');
+          return true;
+        };
+        run.wake = async () => {
+          await start(run, woken.shift());
+          return false;
+        };
+      } });
+    const asked = new Map();
+    const pump = (async () => {
+      for await (const message of native.output) {
+        if (message.method === 'session/update') updates.push(message.params.update);
+        else if (!message.method && asked.has(message.id)) asked.get(message.id).resolve(message);
+        else if (!message.method) stray.push(message);
+      }
+    })();
+    let id = 0;
+    const ask = (method, params) => {
+      const waiting = Promise.withResolvers();
+      asked.set(++id, waiting);
+      native.send({ jsonrpc: '2.0', id, method, params }).catch(error => waiting.resolve({ error: { message: error.message } }));
+      return waiting.promise;
+    };
+    t.after(async () => { stop.abort(); await native.done; await pump; });
+    const rests = () => until(() => layers.at(-1).exitCode !== null, 10_000);
+    const prompt = text => ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    // A prompt answered, under the model and thinking level chosen.
+    const chosen = answer => assert.deepEqual([answer.result?.stopReason, answer.result?.config], ['end_turn', { model: 'xh', thought_level: 'high' }],
+      JSON.stringify(answer));
+    assert.ok((await ask('initialize', { protocolVersion: 1, clientCapabilities: {} })).result);
+    const { result: { sessionId } } = await ask('session/new', { cwd: '/project', mcpServers: [] });
+    for (const [configId, value] of [['model', 'xh'], ['thought_level', 'high']])
+      assert.ok((await ask('session/set_config_option', { sessionId, configId, value })).result);
+    // A choice agy refuses is not the connection's: it is not set again.
+    assert.ok((await ask('session/set_config_option', { sessionId, configId: 'model', value: 'nonesuch' })).error);
+    chosen(await prompt('one'));
+
+    await rests();
+    woken.push(undefined);
+    chosen(await prompt('two'));
+    assert.deepEqual(writes[1], [['initialize'], ['session/resume'], ['session/set_config_option', 'model', 'xh'],
+      ['session/set_config_option', 'thought_level', 'high'], ['session/prompt']]);
+
+    // agy refuses the model as it is set again: the prompt is told and not sent; the next request wakes it again.
+    await rests();
+    woken.push({ FAKE_AGY_FAIL_MODEL: 'xh' }, undefined);
+    assert.match((await prompt('three')).error?.message ?? '', /Antigravity 未能重新打开会话：invalid model xh/);
+    assert.deepEqual(writes[2], [['initialize'], ['session/resume'], ['session/set_config_option', 'model', 'xh']]);
+    chosen(await prompt('four'));
+    assert.deepEqual(writes[3].at(-1), ['session/prompt']);
+    assert.deepEqual(stray, [], 'the answers to the adapter\'s own requests go no further');
+  });
+
+// startLayer around a Layer stood in by generations-agent.mjs (agy's part, each request answered), which begins its session as
+// the Layer does (its -state directory made): what the adapter decides of saving before and around a Layer, with no Layer and no
+// agy. The stand-in is the artifact (not executable: the audit's verification fails, logged only); agy is this node.
+const STAND_IN = fileURLToPath(new URL('./generations-agent.mjs', import.meta.url));
+const standInLayer = (_path, args, options) => {
+  mkdirSync(args[args.indexOf('-state') + 1], { recursive: true });
+  return spawn(process.execPath, [STAND_IN, 'good', 'L'], options);
+};
+const standInConfig = async () => ({ path: STAND_IN, sha256: await fileDigest(STAND_IN), snapshot: true });
+const standInRound = async (t, directory) => {
+  const link = await connect(t, { directory, layer: await standInConfig(), start: standInLayer, agy: process.execPath });
+  await link.initialize();
+  assert.equal(await link.prompt(await link.open(), 'hello'), 'reply from L');
+  await link.close();
+  return link;
+};
+
+test('a snapshot store that cannot be made anew (its directory not writable) turns saving off for the connection: agy starts cold without the saving flags, and the snapshot it held is never restored',
+  { timeout: 30_000 }, async t => {
+    const logged = logs(t);
+    const root = await mkdtemp(join(tmpdir(), 'agy-snapshot-store-')), directory = join(root, 'run'), store = join(directory, 'snapshots');
+    const { sha256 } = await standInConfig();
+    await mkdir(store, { recursive: true, mode: 0o700 });
+    await writeFile(join(store, 'key'), randomBytes(32), { mode: 0o600 });
+    await writeFile(join(store, 'saved.json'), JSON.stringify({ session: 'gone', snapshot: 'one.snap', generation: 1, initialize: {}, layerSha256: sha256 }));
+    await writeFile(join(store, 'one.snap'), randomBytes(64));
+    await chmod(store, 0o500);
+    t.after(async () => {
+      for (const name of await readdir(directory)) if (name.startsWith('snapshots')) await chmod(join(directory, name), 0o700);
+      await rm(root, { recursive: true, force: true });
+    });
+
+    let link = await standInRound(t, directory);
+    assert.deepEqual(link.launches.map(launch => [control(launch), launch.args.includes('-restore'), launch.detached, launch.descriptors]), [[false, false, true, 3]]);
+    assert.match(logged.join('\n'), /空闲存盘不可用，本次冷启动不带存盘参数：快照存储出错：/);
+    assert.ok(!existsSync(join(store, 'saved.json')), 'the snapshot is no longer where a restore finds it');
+
+    // The next connection makes a store anew and saves as before; nothing is restored.
+    link = await standInRound(t, directory);
+    assert.deepEqual(link.launches.map(launch => [control(launch), launch.args.includes('-restore')]), [[true, false]]);
+    assert.ok(existsSync(join(store, 'key')) && !existsSync(join(store, 'saved.json')));
+  });
+
+test('a friend\'s session opened through the direct route of older versions (no participant binding, so revoking the grant cannot find it) is marked as its grant is admitted and never saved: agy starts cold without the saving flags, the reason logged, a store left there goes; a delegated session saves',
+  { timeout: 30_000 }, async t => {
+    const logged = logs(t);
+    const state = await mkdtemp(join(tmpdir(), 'agy-snapshot-unbound-'));
+    t.after(() => rm(state, { recursive: true, force: true }));
+    const kind = 'coda/agent-runtime@1', machine = 'ed25519:' + randomBytes(32).toString('hex');
+    const host = createMockCoda({ plugin: { id: 'antigravity', state }, records: [
+      { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'antigravity', agent: 'antigravity' } },
+      { kind: 'friends/agent-bridge@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'friends', spec: {} }] });
+    const coda = { ...host.coda, query: async () => ({ subject: { kind: 'machine', key: machine }, id: randomUUID(), from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE_INTEGER }) };
+    const dispose = await registerRuntime(coda, { agent: 'antigravity', title: 'Antigravity' });
+    t.after(async () => { dispose(); await host.close(); });
+    const [{ id }] = await host.coda.list(kind, { scope: 'local' });
+    const opened = async caller => {
+      const participant = randomUUID();
+      const { scope } = await host.contribute(kind, 'execution-grant', { record: { kind, id }, caller, principal: ['friend', null, machine], participant, authorizationId: null });
+      return join(state, 'isolated-sessions', createHash('sha256').update(scope).digest('hex'), participant);
+    };
+    const direct = await opened({ friend: { machine } }), delegated = await opened({ delegatedFriend: { machine } });
+    assert.ok(existsSync(join(direct, 'unbound-grant')) && !existsSync(join(delegated, 'unbound-grant')));
+    // What an earlier session there saved goes, unrestored.
+    await mkdir(join(direct, 'snapshots'), { mode: 0o700 });
+    await writeFile(join(direct, 'snapshots', 'saved.json'), '{}');
+
+    let link = await standInRound(t, direct);
+    assert.deepEqual(link.launches.map(launch => [control(launch), launch.args.includes('-restore'), launch.detached, launch.descriptors]), [[false, false, true, 3]]);
+    assert.match(logged.join('\n'), /空闲存盘不可用，本次冷启动不带存盘参数：会话经旧版直连入口打开/);
+    assert.match(logged.join('\n'), /空闲存盘未进行，按冷恢复结束 Layer：会话经旧版直连入口打开/);
+    assert.ok(!existsSync(join(direct, 'snapshots')));
+
+    await mkdir(delegated, { recursive: true, mode: 0o700 });
+    link = await standInRound(t, delegated);
+    assert.deepEqual(link.launches.map(control), [true]);
   });
 
 // Lending as Core runs it: its session host (CODA_TEST_CODA_BACKEND's adapters/session-host.mjs) in isolated mode holding the

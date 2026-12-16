@@ -175,7 +175,7 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
 
 ### 空闲存盘与恢复（1.18.0 起，正式出借配置 1.19.0 起）
 
-项目机在会话静止约 5 秒后放掉借用连接，出借端随即结束这次的 Layer。原来的做法是关 agy 的标准输入让它退出，下一轮在新的 Layer 里由 `session/load`（转成 `session/resume`）冷恢复，agy 每次都往自己的上下文插一条 server restart 系统消息（「All your subagents and background tasks have been stopped due to server restart…」），这条消息会进到模型请求里。现在改为请 Layer 把整个客体存盘（agent-layer README「暂停、盘点与恢复」「存盘与跨进程恢复」），下一轮用 `-restore` 从快照接着跑：agy 还是原来那个进程状态，没有冷启动，也就没有这条消息。插件设置 `antigravity.idleSnapshot`（默认开）关掉后完全是原来的做法：不建控制套接字，不生成密钥、代次记录和快照，留下的 `snapshots/` 在下一次启动时删掉。代码在 `agent/snapshot.mjs`。
+项目机在会话静止约 5 秒后放掉借用连接，出借端随即结束这次的 Layer。原来的做法是关 agy 的标准输入让它退出，下一轮在新的 Layer 里由 `session/load`（转成 `session/resume`）冷恢复，agy 每次都往自己的上下文插一条 server restart 系统消息（「All your subagents and background tasks have been stopped due to server restart…」），这条消息会进到模型请求里。现在改为请 Layer 把整个客体存盘（agent-layer README「暂停、盘点与恢复」「存盘与跨进程恢复」），下一轮用 `-restore` 从快照接着跑：agy 还是原来那个进程状态，没有冷启动，也就没有这条消息。插件设置 `antigravity.idleSnapshot`（默认开）关掉后完全是原来的做法：不建控制套接字，不生成密钥、代次记录和快照，留下的 `snapshots/` 在下一次启动时删掉（删不掉只记日志，会话照常）。代码在 `agent/snapshot.mjs`。
 
 - **哪些会话能存**（1.19.0 起）：能不能存，由 Layer 自己说了算。适配器不按版本号或引擎名判断：`layer selfcheck --json`（`layer-selfcheck@1`）没有存盘能力这一项，所以靠 Layer 对启动参数和控制请求的回答。
   - 设置开着时，每次启动 Layer 都带上 `-control`、`-snapshot-key`、`-generation`，正式出借配置（HVF 加工作区挂载）也一样。
@@ -183,6 +183,10 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
   - 更早的 Layer 在会话开始前就拒绝这些参数，比如 agent-layer main 不接受 `-control` 与 `-provider` 同用，也不接受快照参数与 `-hardware` 同用。这时它会退出，而且不留会话的状态目录。适配器据此认出这种情况：日志记「空闲存盘不可用，本次冷启动不带存盘参数：<Layer 的原话>」，删掉 `snapshots/`，然后在同一个会话目录里不带这些参数重新启动。这次的 Layer 照旧自成进程组，连接离开时照原来的做法结束，日志记「空闲存盘未进行，按冷恢复结束 Layer：Layer 不接受存盘参数：…」，下一轮冷恢复。
   - 判断「会话已开始」的依据是 Layer 建好了 `-state` 目录：启动后每 20 毫秒看一次，直到目录出现或进程退出。
   - 模型目录探测的会话（`run.probe`）不存盘，也不记日志。
+  - 经旧版直连入口打开的好友会话不存盘（1.19.1 起）。这类连接（`caller.friend`，没有 `delegatedFriend`）由好友插件按好友机器找授权，不建参与者绑定。撤权只按绑定找会话（`forget-isolated`），找不到它的会话目录；旧版 `forget` 也只删 `friend-sessions/<授权>`。它存下的快照（里面有出借机登录令牌的内存副本）就会在撤权后留在盘上，之后同一台好友机器拿到另一份授权、同一参与者再连进来时，还可能被领取。
+    - 做法：隔离运行时准入这类连接（`execution-grant`，`authorizationId` 为空）时，在 Core 将用的会话目录里放一个标记文件 `unbound-grant`。适配器启动 Layer 时见到标记就不带存盘参数，删掉目录里已有的 `snapshots/`，每轮照旧冷恢复。日志记「空闲存盘不可用，本次冷启动不带存盘参数：会话经旧版直连入口打开，没有参与者绑定，撤权找不到它的会话目录」。
+    - 标记只随会话目录一起删除：同一目录之后经委托入口打开，也不存盘。这样偏保守，直连只是旧版的过渡入口。
+    - 没有改成「让撤权也找到这类目录」：目录按好友身份和参与者划分，不含授权号，撤权时要么找不到，要么会连同这位好友其他仍有效授权的会话一起删掉。
 - **关闭时序（查实）**：
   - 借出的连接由出借端 Core 的 session host 以隔离模式托管（backend `isolated-runtimes.mjs` 的 `openHosted`，可续接的连接都走这里）。
   - 项目机在会话静止满 5 秒后放掉连接（backend `service.mjs` 的 `restDeadline`，默认 5000 毫秒，从会话最后一次变化算起），出借端随即 `close` 托管。
@@ -206,6 +210,12 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
   - agy 静止时一请求就能暂停；一次 dump 在较闲的机器上约 1.3 秒（约 150 MB）。存好之后 Layer 已经不在了，`close` 几十毫秒就结束。
   - 关闭时只做收尾：已经存好的，Layer 早已退出；存盘还在进行的，等它在预算内结束；然后照原来的做法关 stdin、宽限期后 SIGTERM。
   - 同一连接在存盘之后又来了请求（项目机还没放掉连接，用户就又说话了），适配器在进程内唤醒：用 `-restore` 在原会话上起新的 Layer，请求照常转给恢复后的 agy，不重发 `initialize`、`session/resume`。恢复不成（见下）就冷启动，由适配器用自己的请求号先发 `initialize`，再按原来打开会话时的参数发 `session/resume`。这两条请求的应答不往外转，然后才转这个请求。冷启动的 agy 照旧会插 server restart 通知。
+  - 冷启动的 agy 回到默认配置，适配器重设客户端选过的配置（1.19.1 起）：
+    - 记什么：客户端在这条连接上设过、agy 也应答成功的每项配置（`session/set_config_option`）。每项只记最后一次的值，按最后设定的先后排。
+    - 怎么比：内部的 `session/resume` 之后，逐项与 agy 当前的值比对。先用 resume 应答里的 `configOptions`，每重设一项就换成那次应答里的；模型重设后思考等级可能随之变化，所以思考等级按最新应答再比。
+    - 不一致就由适配器用自己的请求号重设，应答不外传。全部一致之后才转这个请求。
+    - 重设被拒时按唤醒失败处理：这个请求报「Antigravity 未能重新打开会话：<原因>」，不带着错的配置发出去，下一请求重新唤醒。
+    - 跨连接的冷恢复由项目机 backend（`adapters/acp.mjs`）核对并恢复配置，不经这里。
   - 按代次衔接：同一连接上，旧一代 Layer 的输出读到 EOF、进程也已回收，才启动下一代；输出按代次读，读完旧一代再接着读新一代，项目机那边看到的是同一条连接。旧 Layer 的 stdout 可能晚于唤醒才结束（存盘后进程退出了，输出却还开着），这时唤醒就等它结束。收尾时等的是当前这一代。
   - 唤醒完成（恢复成功，或者冷启动后重开成功）之后，才转发这个请求。冷启动后适配器自己的 `initialize`、`session/resume` 遇到两种情况会被明确拒绝：那一代 Layer 的输出结束了（它在应答之前退出），或者连接取消了；不会一直挂着。
   - 唤醒失败（Layer 起不来、重开时被拒或 Layer 退出）时：结束那一代 Layer，把「Antigravity 未能重新打开会话：<原因>」作为错误回给当前请求，连接仍处在待唤醒状态，下一个请求重新尝试（没有快照可恢复就冷启动）。`send` 和收尾都照常结束。连接在唤醒途中离开时（1.19.0 起），这个请求按取消结束：适配器自己的 `initialize`、`session/resume` 在连接离开时被拒，唤醒抛出的是连接的取消原因，而不是内部请求被拒的错误。所以 `send` 照常结束，入口也照常退出。以前抛的是内部错误，`agent/isolated-entry.mjs` 认不出这是取消，适配器以 1 退出。
@@ -232,13 +242,19 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
     - 审计不在了，或者轮询审计时读出错。
 
     这条路是：先杀掉可能已经启动的那个 Layer 进程并等它收尾；再记「快照未能恢复，改为冷恢复：<原因>」；然后把整个 `snapshots/` 换成新的一套（快照、`saved.json`、代次记录、密钥都删掉，生成新密钥）；最后在新的 Layer 会话里冷启动，`initialize` 照常转给 agy。`initialize` 不会因此失败，下一轮连接也不会再读到同一份坏快照。
+
+    快照存储本身出错时（1.19.1 起）：
+    - 换新一套时，先把 `snapshots/` 整个改名挪开（`snapshots.<随机 UUID>`，仍在会话目录里，随会话结束或撤权一起删），再删挪开的那份，然后建新目录、生成密钥。
+    - 任何一步失败（比如 `snapshots/` 不可写，里面的文件删不掉），只关掉这条连接的存盘：Layer 不带存盘参数照常冷启动，这条连接之后不再存盘。日志记「空闲存盘不可用，本次冷启动不带存盘参数：快照存储出错：<原因>」。
+    - 挪开在删除之前，所以只要改名成功，原处就不再有 `saved.json`，旧快照不会被下一连接领取；下一连接见不到 `snapshots/`，照常新建一套。
+    - 以前这里一出错就跳过冷启动，会话起不来。
 - **快照与密钥**：都放在出借会话的私有目录（`CODA_ISOLATED_DIR`，即 `<插件状态>/isolated-sessions/<调用方摘要>/<参与者>`）下的 `snapshots/`，目录为 0700，由 `privateDirectory` 核对属主和权限：
   - `key`：32 字节随机数（`crypto.randomBytes`），以 `wx`、0600 新建。会话冷启动一次就重新生成一次，同一条存盘、恢复链共用一把。
   - `generation`：Layer 的代次记录，由 Layer 用启动方密钥认证。
   - 最多一份 `*.snap`：快照被恢复领取后就删掉，换一条链时（冷启动）整个目录重建。
   - `saved.json`：0600。
   - Layer 会话目录（`layer/<时间>-<id>/`，含审计和 `config.json`）在 `snapshots/` 之外，符合 `-generation` 必须在会话目录之外的要求。
-  - 会话结束（Core 的 `forget`）、撤权（好友插件的 `forget-isolated`）都由隔离运行时先停掉进程，再删整个会话目录，快照、代次记录和密钥一起删掉。会话目录里的旧版 `forget`（`friend-sessions/<授权>`）不涉及这些文件。
+  - 会话结束（Core 的 `forget`）、撤权（好友插件的 `forget-isolated`）都由隔离运行时先停掉进程，再删整个会话目录，快照、代次记录和密钥一起删掉。会话目录里的旧版 `forget`（`friend-sessions/<授权>`）不涉及这些文件。撤权按参与者绑定找会话，没有绑定的旧版直连会话找不到，所以这类会话不存盘（见上「哪些会话能存」）。
 - **密钥方案与理由**（评审重点）：
   - 密钥放在出借会话自己的私有目录里，而不是钥匙串或内存。
     - 不放内存：出借端在连接离开时就退出了，下一轮是新进程，内存里的密钥带不过去。插件宿主进程虽然常驻，但把密钥交给隔离入口要新建一条通道，施工规则不允许。
@@ -331,6 +347,11 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
       - 触发：第二代用 `fstat` 看到管道里有了字节，也就是适配器自己的 `initialize` 已写出（观察到的写入只有这一条）。这时托管 `close`，不靠固定的等待时间。
       - 结果：从适配器收到 SIGTERM 起，prompt 的 `send` 以 AbortError 了结约 1 毫秒，`done` 约 30 毫秒，适配器以 0 退出约 30 毫秒，都在 800 毫秒内，`ps` 里没有残留。
       - 撤回修复（唤醒时照旧抛内部错误）后，这条用例变红：`send` 以普通 Error 了结，入口认不出这是取消。
+  - 1.19.1 补的三处，不需要真 Layer（`layer-snapshot.test.mjs` 与 `revoke-snapshot.test.mjs`）：
+    - 同连接冷唤醒重设配置：替身 agy 是 `fixture.mjs`，存盘就是让它退出，唤醒按快照被拒处理（冷启动）。先选模型 `xh`、思考等级 `high`（另有一次被拒的选择，不算数），存盘，再发 prompt：新 agy 依次收到 `initialize`、`session/resume`、两条 `set_config_option`（`model=xh`、`thought_level=high`），然后才是 prompt。下一次唤醒的替身拒绝 `xh`：prompt 报「未能重新打开会话：invalid model xh」，没有发给 agy；再下一个 prompt 重新唤醒，照常完成。去掉重设后这条用例变红。
+    - 快照存储不可写：`snapshots/`（含 `key`、指向旧快照的 `saved.json`）设成 0500。这次连接冷启动照常完成，Layer（替身）只启动一次，参数里没有存盘参数和 `-restore`，原处不再有 `saved.json`；下一连接新建一套、带存盘参数启动，也不恢复。去掉兜底后这条用例变红：会话起不来。
+    - 旧版直连：好友直连的准入在会话目录里留下标记，委托入口不留。直连的会话冷启动不带存盘参数，日志写明原因，已有的 `snapshots/` 删掉；委托入口的会话照常带存盘参数。去掉标记判断后这条用例变红。
+    - 真实撤权路径：Friends（`agents.grant`、参与者绑定、`agents.revoke`）和激活的 Antigravity 插件各在一个测试宿主里；撤权经 `forget-isolated` 删掉 Core 用的会话目录，快照和密钥都不在了。让 Friends 不再按绑定发 `forget-isolated` 后，这条用例变红。
 
 更多见[好友插件](../friends/README.md#把-agent-借给好友)。
 

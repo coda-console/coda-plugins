@@ -15,7 +15,7 @@ import { promisify } from 'node:util';
 import { credentialBridge } from './credential-bridge.mjs';
 import { filesProvider } from './files-provider.mjs';
 import { cleanFiles, layout, privateDirectory, readLogin } from './sealed-runtime.mjs';
-import { auditSize, consumed, freshStore, GENERATION, KEY, restored, savedSession, snapshotStore, suspend } from './snapshot.mjs';
+import { auditSize, consumed, discardStore, freshStore, GENERATION, KEY, restored, savedSession, snapshotStore, suspend, UNBOUND } from './snapshot.mjs';
 
 const exec = promisify(execFile);
 const template = JSON.parse(await readFile(new URL('./layer-policy.json', import.meta.url), 'utf8'));
@@ -181,9 +181,18 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   // An idle session is saved to disk (snapshot.mjs) where the Layer says it can: it is started for saving where the setting is on,
   // and whether a session at rest is saved is its own answer to pause, inventory and dump. A Layer that refuses the flags before
   // the session begins (one older than saving under HVF or with the workspace mount) is started again without them (cold).
+  // Saving goes off for the connection, the reason logged, where the session has no reliable grant (UNBOUND) or its store
+  // cannot be made anew: agy starts cold without the flags, and the next request of the connection brings no saved Layer.
   const hardware = !profile?.steps, store = snapshotStore(run.directory);
   let saving = layer.snapshot;
-  if (!saving) await rm(store, { recursive: true, force: true });
+  const unsaved = (reason, said = reason) => {
+    saving = false;
+    delete run.park;
+    run.unsaved = reason;
+    console.error(`Antigravity 空闲存盘不可用，本次冷启动不带存盘参数：${said}`);
+  };
+  if (saving && existsSync(join(run.directory, UNBOUND))) unsaved('会话经旧版直连入口打开，没有参与者绑定，撤权找不到它的会话目录');
+  if (!saving) await discardStore(store).catch(error => console.error(`Antigravity 未能清掉不再使用的快照存储：${error.message}`));
   const tcp = profile?.tcp ?? {};
   // agy ends on EOF and the Layer settles the audit; SIGTERM only for one that does not end in time (Layer then exits 125).
   run.killSignal = 'SIGTERM';
@@ -283,7 +292,7 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
       if (run.child && run.child.exitCode === null && run.child.signalCode === null) run.child.kill('SIGKILL');
       await run.settled;
     }
-    if (saving) await freshStore(store);
+    if (saving) await freshStore(store).catch(error => unsaved(`快照存储出错：${error.message}`));
     await cold();
     return false;
   };
@@ -302,11 +311,9 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
     await install(join(session, 'policy.json'), JSON.stringify(policy));
     const stderr = await spawnGuest(session, []);
     if (!saving || await began()) return;
-    saving = false;
-    run.unsaved = `Layer 不接受存盘参数：${stderr()}`;
-    console.error(`Antigravity 空闲存盘不可用，本次冷启动不带存盘参数：${stderr()}`);
+    unsaved(`Layer 不接受存盘参数：${stderr()}`, stderr());
     await run.settled;
-    await rm(store, { recursive: true, force: true });
+    await discardStore(store).catch(error => console.error(`Antigravity 未能清掉不再使用的快照存储：${error.message}`));
     await spawnGuest(session, []);
   };
   // The Layer began the session once its state directory is there; one that exits leaving none refused it before it began.
