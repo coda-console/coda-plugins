@@ -7,6 +7,8 @@ export const MODELS = 'model-router/models@1';
 export const APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
 // Gemini 格式服务的接口名：请求按型号名映射到逻辑组，经组的 openai-completions 路由。
 export const GEMINI_API = 'gemini-generate';
+// Gemini 服务的输入模态：生成入口拒绝 inlineData（见 gemini.mjs 的 sortParts），固定只收文字，不跟随映射组的视觉能力（型号条目与 revision 共用）。
+export const GEMINI_INPUT_MODALITIES = Object.freeze(['text']);
 // 策略里没写 gemini 时的映射：agy 常用的两个型号名与其余所有名字都到 DeepSeek 组。
 export const DEFAULT_GEMINI = { defaultGroup: 'deepseek-v4.1-flash', models: { 'gemini-3.1-pro-preview': 'deepseek-v4.1-flash', 'gemini-3.1-flash-lite-preview': 'deepseek-v4.1-flash' } };
 // 单条记录须小于 Coda 的 64 KiB（含状态与外壳）：快照序列化后留出余量。

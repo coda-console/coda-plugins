@@ -1,6 +1,7 @@
 // 拉一个物理叶子的型号名与窗口上限（管理页填成员型号、`/models` 透出组上限用）：以占位凭据 GET 它的模型列表，只取 `data[]` 里的 id 与窗口字段，不回传任何头或正文。
 // 路径与块 1 的转发规则一致：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（叶子地址已以 /v1 结尾则不重复，见 upstreamUrl；分页跟 has_more / last_id）。
 import { LIMITS as POLICY_LIMITS } from './policy.mjs';
+import { validModalities } from './protocols.mjs';
 import { upstreamUrl } from './router.mjs';
 
 export const LIMITS = { ms: 10_000, bytes: 4 * 1024 * 1024, pages: 3, pageSize: 1000, ids: 2000 };
@@ -43,7 +44,7 @@ const OUTPUT = ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max
 const positive = (item, names) => names.map(name => item[name]).find(value => Number.isSafeInteger(value) && value > 0);
 
 // `headers`：给了就整个替换占位头（Source 的真实鉴权头，持有机自己用）。
-// 返回 `{ models, complete }`：models 是按 id 去重的 Map<id, { context_length?, max_output_tokens? }>，不截断个数（单页字节数与页数上限已界定内存）；
+// 返回 `{ models, complete }`：models 是按 id 去重的 Map<id, { context_length?, max_output_tokens?, input_modalities? }>（input_modalities 只在条目自带合法值时有，否则未知），不截断个数（单页字节数与页数上限已界定内存）；
 // complete 为 false 表示 Anthropic 分页没翻完（到页数上限仍 has_more，或 has_more 却没有合法 last_id：缺失、空串或与上一页相同）。失败抛 Error（消息里没有上游的头或正文）。
 export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { set: setTimeout, clear: clearTimeout }, limits = {}, signal, headers } = {}) {
   const used = { fetch, timers, signal, limits: { ...LIMITS, ...limits } };
@@ -56,8 +57,8 @@ export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { s
     if (!Array.isArray(body?.data)) throw new Error('响应里没有 data 列表');
     for (const item of body.data) {
       if (typeof item?.id !== 'string' || !item.id || item.id.length > POLICY_LIMITS.text || models.has(item.id)) continue;
-      const context = positive(item, CONTEXT), output = positive(item, OUTPUT);
-      models.set(item.id, { ...(context && { context_length: context }), ...(output && { max_output_tokens: output }) });
+      const context = positive(item, CONTEXT), output = positive(item, OUTPUT), modalities = validModalities(item.input_modalities);
+      models.set(item.id, { ...(context && { context_length: context }), ...(output && { max_output_tokens: output }), ...(modalities && { input_modalities: modalities }) });
     }
     if (!anthropic || body.has_more !== true) break;
     if (typeof body.last_id !== 'string' || !body.last_id || body.last_id === after || page + 1 === used.limits.pages) { complete = false; break; }

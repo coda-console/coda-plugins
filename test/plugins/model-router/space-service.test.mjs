@@ -76,7 +76,7 @@ test('打开后按协议调 provide（回环 /sources/<id> 基址，OpenAI 带 /
     assert.equal((await h.save(config({ id, name: `来源 ${protocol}`, protocol, spaceService: true }))).status, 200);
     const handle = h.provided().at(-1);
     assert.match(handle.id, /^source-[0-9a-f]{24}$/);
-    assert.deepEqual({ ...handle.entry, incarnation: typeof handle.entry.incarnation }, { api: protocol, title: `来源 ${protocol}`, url: `${h.origin}/sources/${id}${suffix}`, incarnation: 'string', keySet: false });
+    assert.deepEqual({ ...handle.entry, incarnation: typeof handle.entry.incarnation, revision: typeof handle.entry.revision }, { api: protocol, title: `来源 ${protocol}`, url: `${h.origin}/sources/${id}${suffix}`, incarnation: 'string', revision: 'string', keySet: false });
     await waitFor(async () => (await h.record(id)).status.service === uuidOf(handle), `${protocol} 的 status.service`);
     assert.equal((await h.record(id)).spec.spaceService, true);
   }
@@ -251,4 +251,29 @@ test('含旧好友分享成员的策略快照（型号到旧版上限 217 个字
   assert.equal((await again.call('status', {})).version?.generation, 5, '重启后从 policy.json 载入，不丢');
   assert.equal((await ask(again, 'mixed')).status, 200);
   assert.deepEqual([...h.logs, ...again.logs].filter(text => /不合规则|出错|忽略/.test(text)), []);
+});
+
+test('revision：首次登记就带，来源从含 vision 改成纯文本后 update 带新的 revision，服务 ID 不变、不重新登记', async t => {
+  const h = await machine(t);
+  cleanup(t, h.state);
+  await h.save(config({ spaceService: true, capabilities: ['text', 'vision'] }));
+  const handle = h.provided().at(-1);
+  assert.match(handle.entry.revision, /^[0-9a-f]{16}$/);
+  assert.ok(!JSON.stringify(handle.entry).includes(KEY));
+  await waitFor(async () => (await h.record('main')).status.service, '首次登记');
+  const service = (await h.record('main')).status.service;
+  await h.save(config({ spaceService: true, capabilities: ['text', 'vision', 'structured'] }));
+  assert.deepEqual(handle.updates, []);   // 模态不变：revision 不变，不更新
+  await h.save(config({ spaceService: true, capabilities: ['text'] }));
+  assert.equal(handle.updates.length, 1);
+  assert.match(handle.updates[0].revision, /^[0-9a-f]{16}$/);
+  assert.notEqual(handle.updates[0].revision, handle.entry.revision);
+  assert.equal(h.provided().length, 1);
+  assert.equal(handle.disposed, false);
+  assert.equal((await h.record('main')).status.service, service);
+  // 重启后（沿用状态目录）首次登记带的就是新模态的 revision。
+  await h.stop();
+  const again = await machine(t, { state: h.state });
+  await waitFor(async () => (await again.record('main'))?.status.service === service, '重启后同一服务 ID');
+  assert.equal(again.provided()[0].entry.revision, handle.updates[0].revision);
 });
