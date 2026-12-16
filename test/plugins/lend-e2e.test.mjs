@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { PassThrough, Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
+import { test } from 'node:test';
+import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
+import { runLend } from '../../plugins/codex/agent/lend.mjs';
+import { fakeResponses } from '../helpers/codex-responses.mjs';
+import { fakeProject } from './antigravity/fake-project-files.mjs';
+
+const release = process.env.LEND_E2E_RELEASE;
+const options = { skip: !release && '需要 LEND_E2E_RELEASE 指向 HVF 发布目录', timeout: 60000 };
+const cwd = '/workspace/view/ws';
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = await fakeProject(t, { 'note.txt': 'before\n' });
+  const path = resolve(release, 'manifest.json');
+  const sha256 = createHash('sha256').update(await readFile(path)).digest('hex');
+  const directory = join(root, 'session');
+  function start(plugin, env) {
+    const pluginPath = resolve('plugins', plugin);
+    const { contributes } = JSON.parse(readFileSync(join(pluginPath, 'package.json')));
+    const child = spawn('/bin/sh', ['-c', contributes.agents[0].isolated.command], {
+      env: { CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginPath, HOME: root,
+        CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: project.url, ...env },
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => stderr += chunk);
+    const closed = once(child, 'close');
+    t.after(async () => { child.kill(); await closed; });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const frames = [];
+    async function until(matches) {
+      for (;;) {
+        const { value, done } = await lines.next();
+        if (done) { await closed; assert.fail(stderr || 'entry exited'); }
+        const frame = JSON.parse(value);
+        frames.push(frame);
+        if (matches(frame)) return frame;
+      }
+    }
+    let next = 0;
+    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+    async function ask(method, params) {
+      const id = ++next;
+      send({ id, method, params });
+      const answer = await until(frame => !frame.method && frame.id === id);
+      assert.ok(answer.result, JSON.stringify(answer.error) + stderr);
+      return answer.result;
+    }
+    return { send, ask, until, frames, log: () => stderr, close: async () => { child.stdin.end(); assert.equal((await closed)[0], 0, stderr); } };
+  }
+  return { start, root, directory, path, sha256, project };
+}
+
+async function server(t, respond) {
+  const model = createServer(respond);
+  model.keepAliveTimeout = 30000;
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  return '127.0.0.1:' + model.address().port;
+}
+
+test('parked Codex forwards native turn notifications through layer-lend', {
+  ...options, skip: options.skip || process.env.CODA_CODEX_TEST_LEND !== '1' && '需要 CODA_CODEX_TEST_LEND=1',
+}, async t => {
+  const key = 'sk-test-' + randomUUID();
+  const f = await fixture(t);
+  const model = await fakeResponses(t, ['gpt-5.4']);
+  await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
+  const app = f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: new URL(model.url).host,
+    CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: f.sha256 });
+  await app.ask('initialize', { clientInfo: { name: 'offline', version: '1' } });
+  app.send({ method: 'initialized' });
+  const { thread } = await app.ask('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'danger-full-access' });
+  const { turn } = await app.ask('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'say Codex ran' }] });
+  const completed = frame => frame.method === 'turn/completed' && frame.params.turn.id === turn.id;
+  const end = app.frames.find(completed) ?? await app.until(completed);
+  assert.equal(end.params.turn.status, 'completed');
+  assert.ok(app.frames.some(frame => frame.method === 'turn/started' && frame.params.turn.id === turn.id));
+  assert.ok(end.params.turn.items.some(item => item.text === 'Codex ran'));
+  assert.ok(model.requests.some(req => req.authorization === 'Bearer ' + key));
+  await app.close();
+});
+
+test('Antigravity isolated command runs project tools, parks a live connection and resumes without restart', options, async t => {
+  const Path = cwd + '/note.txt';
+  const calls = [{ name: 'read_file', args: { Path } },
+    { name: 'edit_file', args: { Path, Target: 'before', Replacement: 'after' } },
+    { name: 'run_command', args: { CommandLine: 'echo project-ok', toolSummary: 'Test command', WaitMsBeforeAsync: 5000 } }];
+  const bodies = [], results = [];
+  const f = await fixture(t);
+  const proxy = await server(t, async (req, res) => {
+    const body = JSON.parse(await text(req));
+    bodies.push(body);
+    const parts = body.contents?.at(-1)?.parts ?? [];
+    results.push(...parts.filter(p => p.functionResponse).map(p => p.functionResponse.response));
+    const call = body.tools?.some(tool => tool.functionDeclarations?.length) && calls.shift();
+    const reply = call ? { functionCall: call } : { text: 'OFFLINE' };
+    const answer = { candidates: [{ content: { role: 'model', parts: [reply] }, finishReason: 'STOP', index: 0 }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }, modelVersion: 'fake' };
+    const url = new URL(req.url, 'http://fake');
+    if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
+  });
+  const connect = await agy(f, proxy, true);
+  const init = { protocolVersion: 1, clientCapabilities: {} };
+  const session = { cwd: '/project', mcpServers: [] };
+  const first = connect();
+  const hello = await first.ask('initialize', init);
+  assert.deepEqual(hello.agentCapabilities._meta.coda.workspaceAccess, { mode: 'provider-mount', root: cwd });
+  const { sessionId } = await first.ask('session/new', session);
+  const prompt = async (app, text) => {
+    const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    assert.equal(reply.stopReason, 'end_turn');
+  };
+  await prompt(first, 'first round');
+  assert.match(JSON.stringify(results[0]), /before/);
+  assert.equal(f.project.content('note.txt'), 'after\n');
+  assert.match(JSON.stringify(results.at(-1)), /project-ok/);
+  assert.ok(f.project.spawned.some(proc => proc.argv.includes('echo project-ok')));
+  await t.waitFor(() => assert.match(first.log(), /tcp-recent waived [1-9]/), { timeout: 10000 });
+  await first.close();
+  const saved = JSON.parse(await readFile(join(f.directory, 'snapshots/saved.json')));
+  const second = connect();
+  assert.deepEqual(await second.ask('initialize', init), hello);
+  await second.ask('session/load', { ...session, sessionId });
+  await prompt(second, 'second round');
+  await second.close();
+  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  assert.ok(audit.includes('"op":"restore"'));
+  const transcript = await readFile(join(f.directory, 'home/.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs/transcript.jsonl'), 'utf8');
+  assert.match(transcript, /second round/);
+  assert.ok(second.frames.some(frame => frame.params?.update?.content?.text === 'OFFLINE'));
+  assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server restart/i);
+});
+
+async function agy(f, proxy, gemini) {
+  const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'roots.pem');
+  await writeFile(tlsRoots, '');
+  await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
+  await writeFile(profile, JSON.stringify(gemini ? { settings: { modelProvider: 'gemini' },
+    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'http://model.layer.test:8080/gemini' },
+    network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.layer.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
+      tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
+        'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
+  return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': f.path, 'antigravity.layerSha256': f.sha256 }),
+    CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login });
+}
+
+test('Antigravity login mode fetches the virtual token without creating a guest file', options, async t => {
+  const f = await fixture(t);
+  const proxy = await server(t, (_, res) => res.writeHead(401).end());
+  const connect = await agy(f, proxy, false);
+  const app = connect();
+  await app.ask('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  app.send({ id: 2, method: 'session/new', params: { cwd: '/project', mcpServers: [] } });
+  await app.until(frame => frame.id === 2);
+  await app.close();
+  const [name] = await readdir(join(f.directory, 'layer'));
+  const audit = await readFile(join(f.directory, 'layer', name, 'state/audit.jsonl'), 'utf8');
+  const token = 'home/.gemini/antigravity-cli/antigravity-oauth-token';
+  assert.ok(audit.trim().split('\n').map(JSON.parse).some(e => e.op === 'credential-file' && e.target === token && e.result === 'fetched'));
+  assert.ok(!existsSync(join(f.directory, token)));
+});
+
+test('real layer-lend carries app-server notification frames unchanged from a guest echo process', options, async t => {
+  const f = await fixture(t);
+  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1', CODEX_HOME: f.root });
+  const adapter = codexAdapter({ source: '/bin/cat' });
+  adapter.descriptor.harness = { source: adapter.descriptor.harness.source };
+  adapter.descriptor.network = { tcpDefault: 'deny' };
+  const observed = [], output = new PassThrough(), stderr = new PassThrough();
+  // Captured from the pinned native Codex 0.177.3 app-server with fakeResponses and a temporary auth.json.
+  const input = await readFile(new URL('../fixtures/codex-offline-turn.jsonl', import.meta.url));
+  const result = await runLend({ ...adapter, onFrame(frame) {
+    adapter.onFrame(frame);
+    observed.push(adapter.idle());
+  } }, { input: Readable.from([input]), output, stderr, manifest: { path: f.path, sha256: f.sha256 },
+    directory: f.directory, callback: f.project.url });
+  assert.equal(result.code, 0, stderr.read()?.toString());
+  assert.deepEqual(output.read(), input);
+  assert.deepEqual(observed, [false, true]);
+});

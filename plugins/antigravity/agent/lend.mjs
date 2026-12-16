@@ -1,8 +1,8 @@
 // lend@1. Both independently published plugins carry this file (scripts/check-plugins.mjs).
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { readFile, realpath } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -16,6 +16,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // The plugin pins manifest.json. The runner checks its own sibling Layer.
 async function locate({ path, sha256 }, descriptor, signal) {
+  if (!path || !sha256) return { message: '出借机未配置 Layer 制品清单的路径和 SHA-256' };
   const bytes = await readFile(path).catch(() => null);
   if (!bytes) return { message: '出借机缺少出借运行器制品清单' };
   if (digest(bytes) !== sha256) return { message: '出借运行器制品清单摘要不符' };
@@ -24,8 +25,11 @@ async function locate({ path, sha256 }, descriptor, signal) {
   const runners = Array.isArray(manifest?.artifacts) ? manifest.artifacts.filter(a => a?.name === 'layer-lend') : [];
   const [runner] = runners;
   if (manifest?.schema !== 'layer-release@1' || runners.length !== 1 || typeof runner.path !== 'string'
-    || isAbsolute(runner.path) || runner.path.split('/').includes('..')) return { message: '出借运行器制品清单无效' };
-  const binary = join(dirname(path), runner.path);
+    || basename(path) !== 'manifest.json' || basename(runner.path) !== runner.path) return { message: '出借运行器制品清单无效' };
+  // layer-lend resolves manifest.json next to its real executable.
+  const binary = await realpath(join(dirname(path), runner.path)).catch(() => null);
+  if (!binary) return { message: '出借机缺少出借运行器' };
+  if (dirname(binary) !== await realpath(dirname(path))) return { message: '出借运行器与制品清单不在同一目录' };
   const file = await readFile(binary).catch(() => null);
   if (!file) return { message: '出借机缺少出借运行器' };
   if (file.length !== runner.size || digest(file) !== runner.sha256) return { message: '出借运行器制品摘要不符' };
@@ -42,11 +46,11 @@ async function locate({ path, sha256 }, descriptor, signal) {
 // Observe both directions without re-encoding ACP. Request ids are scoped to the sender.
 function activity(adapter) {
   const pending = [new Set(), new Set()], partial = ['', ''];
-  let last = performance.now();
+  let revision = 0;
   function observe(stream, side) {
     const decoder = new StringDecoder();
     function data(chunk) {
-      last = performance.now();
+      revision++;
       const lines = (partial[side] + decoder.write(chunk)).split('\n');
       partial[side] = lines.pop();
       for (const line of lines) {
@@ -62,9 +66,11 @@ function activity(adapter) {
     stream.on('data', data);
     return () => stream.off('data', data);
   }
-  function idle({ quietMs, pending: count }) {
-    return count === 0 && quietMs > 0 && performance.now() - last >= quietMs
-      && !partial.some(Boolean) && !pending.some(ids => ids.size);
+  // quietMs is measured before the output pipe. Re-timing it here can reject the only check for this turn.
+  async function idle({ quietMs, pending: count }, signal) {
+    if (count !== 0 || !(quietMs > 0) || partial.some(Boolean) || pending.some(ids => ids.size)) return false;
+    const before = revision;
+    return await within(500, signal, adapter.idle) === true && revision === before;
   }
   return { observe, idle };
 }
@@ -83,8 +89,7 @@ async function answer({ method, params }, adapter, frames, signal) {
     return { result: { data: bytes ? Buffer.from(bytes).toString('base64') : null } };
   }
   if (method === 'idle.check') {
-    const idle = frames.idle(params) && await within(500, signal, adapter.idle) === true && frames.idle(params);
-    return { result: { idle } };
+    return { result: { idle: await frames.idle(params, signal) } };
   }
   return { error: { code: -32601, message: 'Method not found' } };
 }

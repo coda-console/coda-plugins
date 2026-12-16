@@ -9,42 +9,50 @@ if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境'
 const stop = new AbortController(), { signal } = stop;
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
 
-const processHost = {
-  frames: { read: readFrames },
-  async spawn(command, args, options) {
-    const child = spawn(command, args, { ...options, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    child.exited = new Promise(resolve => child.once('close', resolve));
-    await once(child, 'spawn');
-    return child;
-  },
-};
-
-const native = await openIsolated(processHost, {
-  directory, stop, signal,
-  async forward({ server, headers, body }, requestSignal) {
-    const response = await fetch(callback + '/' + server, {
-      method: 'POST', headers, body, signal: AbortSignal.any([signal, requestSignal]),
-    });
-    return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
-  },
-});
-async function emit(message) {
-  if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
-}
-const input = async () => {
-  for await (const message of readFrames(Readable.toWeb(process.stdin), { maxBytes: FRAME_BYTES })) {
-    try { await native.send(message); }
-    catch (error) {
-      if (!error.rpcCode) throw error;
-      if (Object.hasOwn(message, 'id'))
-        await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message } });
-    }
-  }
-};
-try {
-  await Promise.race([input(), (async () => { for await (const message of native.output) await emit(message); })()]);
-} finally {
-  stop.abort();
+if (process.env.CODA_CODEX_TEST_LEND === '1') {
+  const { testLend } = await import('./lend-adapter.mjs');
+  process.exitCode = await testLend({ directory, callback, signal });
   process.stdin.destroy();
-  await native.done;
+} else await sealed();
+
+async function sealed() {
+  const processHost = {
+    frames: { read: readFrames },
+    async spawn(command, args, options) {
+      const child = spawn(command, args, { ...options, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      child.exited = new Promise(resolve => child.once('close', resolve));
+      await once(child, 'spawn');
+      return child;
+    },
+  };
+
+  const native = await openIsolated(processHost, {
+    directory, stop, signal,
+    async forward({ server, headers, body }, requestSignal) {
+      const response = await fetch(callback + '/' + server, {
+        method: 'POST', headers, body, signal: AbortSignal.any([signal, requestSignal]),
+      });
+      return { status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() };
+    },
+  });
+  async function emit(message) {
+    if (!process.stdout.write(JSON.stringify(message) + '\n')) await once(process.stdout, 'drain', { signal });
+  }
+  const input = async () => {
+    for await (const message of readFrames(Readable.toWeb(process.stdin), { maxBytes: FRAME_BYTES })) {
+      try { await native.send(message); }
+      catch (error) {
+        if (!error.rpcCode) throw error;
+        if (Object.hasOwn(message, 'id'))
+          await emit({ jsonrpc: '2.0', id: message.id, error: { code: error.rpcCode, message: error.message } });
+      }
+    }
+  };
+  try {
+    await Promise.race([input(), (async () => { for await (const message of native.output) await emit(message); })()]);
+  } finally {
+    stop.abort();
+    process.stdin.destroy();
+    await native.done;
+  }
 }

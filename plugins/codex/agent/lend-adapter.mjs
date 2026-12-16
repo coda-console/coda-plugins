@@ -1,6 +1,7 @@
-// Parked. No production entry imports this module. Only the native app-server belongs in the guest.
+// Parked behind CODA_CODEX_TEST_LEND. Only the native app-server belongs in the guest.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { runLend } from './lend.mjs';
 import { nativeCodex } from './isolated-config.mjs';
 import { hostCodexHome } from './sealed-catalog.mjs';
 
@@ -18,6 +19,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
     home: { directories: ['.codex', '.codex/sqlite'] },
+    view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: {
       rules: [
         { path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
@@ -39,4 +41,26 @@ export function codexAdapter({ source, modelProxy } = {}) {
     },
     idle: () => turns.size === 0,
   };
+}
+
+// Native app-server stdio only. Core never sets these test variables.
+export async function testLend(options) {
+  const adapter = codexAdapter();
+  const { CODA_CODEX_TEST_MANIFEST: path, CODA_CODEX_TEST_SHA256: sha256, CODA_CODEX_TEST_MODEL: proxy } = process.env;
+  if (proxy) {
+    adapter.descriptor.network = { tcpDefault: 'deny', tcp: { 'model.layer.test:8080': proxy } };
+    adapter.descriptor.home.files = { '.codex/config.toml': `model = "gpt-5.4"
+cli_auth_credentials_store = "file"
+model_provider = "offline"
+[model_providers.offline]
+name = "Offline"
+base_url = "http://model.layer.test:8080/v1"
+wire_api = "responses"
+requires_openai_auth = true
+` };
+  }
+  const { code, readiness } = await runLend(adapter, { ...options, manifest: { path, sha256 },
+    onLog: log => console.error(log.message) });
+  if (readiness?.installed === false) console.error(readiness.catalog.reason);
+  return code ?? 1;
 }

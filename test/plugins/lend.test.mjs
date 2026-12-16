@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
-import { antigravityAdapter } from '../../plugins/antigravity/agent/lend-adapter.mjs';
+import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import { readLogin } from '../../plugins/antigravity/agent/sealed-runtime.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { runLend } from '../../plugins/antigravity/agent/lend.mjs';
@@ -69,13 +71,13 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   assert.deepEqual(f.states, [running.params, exited]);
   assert.deepEqual(f.reports, [{ installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'probing' } }]);
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot'],
+    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot'], idleSnapshot: true,
     harness: { source, executable: '/workspace/view/bin/agy', argv: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
       env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1',
-        HOME: '/workspace/view/home', TMPDIR: '/workspace/view/tmp', TZ: 'UTC', LANG: 'en_US.UTF-8', PATH: '/bin:/usr/bin' } },
+        TMPDIR: '/workspace/view/tmp' } },
     home: { directories: ['.gemini/config', '.gemini/antigravity-cli'], files: { '.gemini/antigravity-cli/settings.json': '{"disableTelemetry":true}' },
       remove: ['.gemini/config/mcp_config.json'] },
-    view: { directories: ['home/go', 'third_party', 'third_party/go', 'third_party/go/gc'], absent: policy.guest.absent },
+    view: { directories: ['home/go', 'third_party', 'third_party/go', 'third_party/go/gc'], absent: policy.view.absent },
     exec: { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'EAGAIN' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] } },
     network: { tcpDefault: 'direct', tcp: { 'daily-cloudcode-pa.googleapis.com:443': modelProxy,
@@ -103,6 +105,7 @@ test('parked Codex requires explicit test opt-in, reads a temporary auth.json an
     harness: { source: '/opt/test/codex', argv: ['app-server'], sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
       env: { CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
     home: { directories: ['.codex', '.codex/sqlite'] },
+    view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },
     network: { tcpDefault: 'direct', tcp: { 'chatgpt.com:443': modelProxy, 'api.openai.com:443': modelProxy } },
@@ -114,13 +117,25 @@ test('idle requires silence, no partial frames and no open request in either dir
   const f = await release(t, [ready, running, quiet, idle,
     { output: '{"jsonrpc":"2.0","method":"session/request_permission","id":0}\n{"id":0,"res' }, quiet, idle,
     { output: 'ult":{}}\n' }, quiet, idle, { notify: 'log', params: { level: 'info', message: 'answer' } }, quiet,
-    { ask: 'idle.check', params: { quietMs: 5000, pending: 0 } },
+    { ask: 'idle.check', params: { quietMs: 0, pending: 0 } },
     { ask: 'idle.check', params: { quietMs: 5, pending: 1 } }, idle]);
   const input = new PassThrough();
   input.write('{"jsonrpc":"2.0","method":"session/prompt","id":0}\n');
   const result = await runLend(agy(), { ...f.launch, input, onLog: () => input.end('{"id":0,"result":{}}\n') });
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
   assert.deepEqual(await f.results(), [false, false, false, false, false, true].map(idle => ({ idle })));
+});
+
+test('new ACP traffic invalidates a pending idle confirmation', async t => {
+  const f = await release(t, [ready, running, quiet, idle]);
+  const input = new PassThrough();
+  const adapter = { ...agy(), idle() {
+    input.write('{"jsonrpc":"2.0","method":"initialized"}\n');
+    return true;
+  } };
+  const result = await runLend(adapter, { ...f.launch, input });
+  assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
+  assert.deepEqual(await f.results(), [{ idle: false }]);
 });
 
 test('hung callbacks time out to missing and busy, and the channel stays usable', async t => {
@@ -133,13 +148,13 @@ test('hung callbacks time out to missing and busy, and the channel stays usable'
   assert.deepEqual(await f.results(), [{ data: null }, { idle: false }, { code: -32601, message: 'Method not found' }]);
 });
 
-test('disabled snapshot needs no feature and never grants idle, failed credential reads return null', async t => {
-  const f = await release(t, [ready, running, credential('agy-token'), quiet, idle],
-    { version: { features: ['workspace', 'credentials'] } });
+test('disabled snapshot explicitly declines storage and never grants idle, failed credential reads return null', async t => {
+  const f = await release(t, [ready, running, credential('agy-token'), quiet, idle]);
   const adapter = antigravityAdapter({ source, snapshot: false, login: async () => { throw new Error('local failure'); } });
   const result = await runLend(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
   assert.deepEqual(await f.results(), [{ data: null }, { idle: false }]);
+  assert.equal((await f.descriptor()).idleSnapshot, false);
 });
 
 test('wrong protocol or missing feature is rejected before run', async t => {
@@ -163,6 +178,13 @@ test('missing runner and tampered release never run', async t => {
   await writeFile(f.launch.manifest.path, '{}');
   assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /清单摘要不符/);
   assert.ok(f.reports.every(status => !status.installed));
+});
+
+test('a runner in another release would use an unpinned sibling manifest', async t => {
+  const f = await release(t), other = await release(t);
+  await rm(f.binary);
+  await symlink(other.binary, f.binary);
+  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /不在同一目录/);
 });
 
 test('unknown failure reason keeps message public and detail local, overriding exit code', async t => {
@@ -192,4 +214,21 @@ test('cancellation sends stop over fd 4', async t => {
   const stop = new AbortController();
   const result = await runLend(agy(), { ...f.launch, signal: stop.signal, onState: () => stop.abort() });
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
+});
+
+test('Antigravity rejects a single binary pin and declines idle storage on the legacy direct route', async t => {
+  const f = await release(t, [ready, running]);
+  const { path, sha256 } = f.launch.manifest;
+  const settings = { 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256.toUpperCase() };
+  assert.deepEqual(layerConfig(settings), { path, sha256, snapshot: true });
+  assert.equal(layerConfig({ ...settings, 'antigravity.layerPath': '/old/layer' }).path, '');
+  assert.equal(layerConfig({ ...settings, 'antigravity.idleSnapshot': false }).snapshot, false);
+  await writeFile(join(f.directory, 'unbound-grant'), '');
+  await promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
+    CODA_PLUGIN_SETTINGS: JSON.stringify(settings), CODA_TOOLS: JSON.stringify({ agy: source }),
+    CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+  } });
+  const descriptor = await f.descriptor();
+  assert.ok(descriptor.requires.includes('idle-snapshot'));
+  assert.equal(descriptor.idleSnapshot, false);
 });
