@@ -15,6 +15,7 @@ import { LOCK, manifestProblems, osCpu, packageId, packageName } from './lib/obs
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
 export const COPIES = [
+  ['antigravity/agent/lend.mjs', 'codex/agent/lend.mjs'],
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],

@@ -36,6 +36,8 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 ### 好友借用隔离运行时（A1）
 
+现行出借仍走 `app-sealed`。仅测试用的 `agent/lend-adapter.mjs` 要求 `CODA_CODEX_TEST_LEND=1`，Core 不设置该变量。仓库根目录的 `node --test test/plugins/lend.test.mjs` 用临时登录文件和假运行器验证原生 `app-server` 的 `lend@1` 描述与轮次判断。
+
 宿主下限以 `package.json` 的 `engines.coda` 为准（当前 61）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
 
 - **模型发现**：插件激活时先发布借用运行时，重启时保留已发布的目录。随后在后台临时目录运行 `agent/catalog-probe.mjs`，通过同一目录加载逻辑读取内置模型和速度档，可向已配置服务查询模型。探测无需登录、不开线程、不写模型服务缓存，结束后清理临时目录。成功时回填可见模型、默认模型和推理档位。

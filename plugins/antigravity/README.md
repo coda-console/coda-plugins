@@ -100,6 +100,8 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ## 借给好友
 
+开发测试中的 `agent/lend-adapter.mjs` 从现有策略提取 agy 配置，`agent/lend.mjs` 按测试提供的清单路径和 SHA-256 校验并启动假运行器。可在仓库根目录运行 `node --test test/plugins/lend.test.mjs` 验证 `lend@1`。现行出借入口仍使用 `agent/layer.mjs`。
+
 在 Coda 好友详情的「借给 TA 的 Agent」中，按原生资源 UUID 把本机或同空间的 Antigravity 授给好友。授权后，好友可以反复新建会话，续话沿用原授权。
 
 - **只走 Layer**（1.16.0 起）：出借只走 Core 隔离运行时（`coda/agent-runtime@1`，见下「在 agent-layer 里出借」），agy 在 agent-layer 里运行，看不到、也调不了任何 MCP 工具。好友插件的旧兼容入口，即 `antigravity/friend-runtime@1` 的 `session` 流（老版本借用方的 `acp-out`／`acp-in` 与 `session-v2` 会转到这里），不再启动 agy、Layer 或任何进程：流先发 `{"ready": true}`，对写进来的第一个请求回 JSON-RPC 错误 `-32603`「Antigravity 出借已改为在 agent-layer 中运行，请借用方把 Coda 更新到支持 Layer 出借的版本」，随即结束，之后再写回 `not_found`。老版本借用方看到的就是这条提示。原先的「净室 + MCP」（私有 HOME 里直接起 agy、`coda-friend` 预设、stdio 垫片 `friend-mcp.mjs` 经回环转发主控 MCP、按垫片上报等工具列表）已整段删除。这条记录本身照旧发布：好友插件授权前检查它，撤权时调它的 `forget`（结束该授权的旧流，并删掉旧版本在 `friend-sessions/<授权>` 下留的目录），Core 好友清理调 `forget-isolated`，模型目录探测也挂在它上面。
