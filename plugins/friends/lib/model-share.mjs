@@ -1,4 +1,6 @@
-// 好友模型分享（二期，宿主原生）：网关 B 上的模型桥与定向发现通知。不做额度、结算，也不记账；准入全在持有机 X。
+// 好友模型分享（二期，宿主原生）：网关 B 上的模型桥与定向发现通知。
+// 下一版退役的只有二期原生接口的兼容路径：持有机支持按型号授权（Level 80）后，原生接口的发现与调用都由宿主原生处理（宿主自动发 coda/model-use-notice v3，好友机直接挂出模型服务），
+// 桥（`use`）里原生接口的部分与原生接口的 v2 通知只保留给二期已发出的旧通知（旧版好友）；来源记录（model-router/source@1）的一期分享、桥与通知照旧。不做额度、结算，也不记账；准入全在持有机 X。
 // 链路：好友机 D 的本机 model-router → D 上本插件 friends/model-share@1 的 `call` 流（lib/model-proxy.mjs）→ D 的 coda/accord@1 `friend` 流
 // → B 的 friends/model-share@1 记录（key `local`）的 `use` 流 → 单跳委托（`delegateFriend: <X 的机器 ID>`）打开 X 上目标记录的 `friend-use` 流
 // → X 的宿主按 coda/resource-grant@1（`{ kind, id, holder }`，能力 model-use）核好友的 rootAuthor → X 注入 Key 发上游。Key 不出 X。
