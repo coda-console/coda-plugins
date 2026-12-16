@@ -250,3 +250,31 @@ test('deactivation cancels retraction retries even when graph sync failed to sta
   t.mock.timers.tick(600_000);
   assert.equal(attempts, 2);
 });
+
+test('好友详情只读本机收到的模型通知，沿用 Accord 翻页，不增加 self 操作', async t => {
+  const h = await host(t);
+  t.after(deactivate);
+  await activate(h.coda);
+  assert.equal(h.self.has('models.received'), false);
+  const author = 'ed25519:' + '1'.repeat(64), recipient = 'ed25519:' + '2'.repeat(64);
+  const id = '4222bb00-2222-4444-aaaa-111111111111', api = 'anthropic-messages';
+  const accord = { kind: 'coda/accord@1', id: 'local' }, kind = 'coda/model-use-notice';
+  const record = { author, kind, id, version: 5, audience: [recipient], body: { v: 3, api, capability: 'model-use', grantId: id,
+    target: { kind: api, holder: 'rig', id }, displayName: '测试服务' } };
+  h.coda.get = async () => ({ spec: { author: recipient }, status: {
+    certificate: { root: recipient, active: true }, friends: [{ author, certified: true, bound: true }],
+  } });
+  const inputs = [];
+  h.coda.query = async (target, op, input) => {
+    assert.deepEqual(target, accord);
+    assert.equal(op, 'records');
+    inputs.push(input);
+    return input.cursor ? { records: [record], truncated: false } : { records: [], truncated: true, nextCursor: 'second' };
+  };
+  const page = h.open();
+  page.tell({ type: 'models.received', rid: 'read', author, recipient });
+  await replied(page, 'read');
+  const first = { author, kind, limit: 200, includeAudience: true };
+  assert.deepEqual(inputs, [first, { ...first, cursor: 'second' }]);
+  assert.deepEqual(page.got[0].value, { services: [{ api, holder: 'rig', id, version: 5, name: '测试服务' }], truncated: false });
+});
