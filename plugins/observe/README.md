@@ -8,12 +8,8 @@
 
 - 引擎二进制在平台子包 `@coda-console/observe-vm-<平台>` 的 `bin/victoria-metrics` 里（`darwin-arm64`、`linux-x64`、`linux-arm64`）。observe 按当前平台解析这个包，核对文件存在且可执行。
 - 平台不支持、子包没装或文件不能执行时，状态是「引擎不可用」并写明原因，不重试，也不影响插件激活。
-- 子包还没发到 npm，observe 暂不声明 `optionalDependencies`，所以现在从商店或 Git 装上都是「引擎不可用」。钉版本与 `npm-shrinkwrap.json` 在后续版本补上。
-- **首发门槛**：在那之前 observe 不能以「没有引擎依赖」的状态发布，所以它的 `package.json` 现在带 `"private": true`，`scripts/publish-npm.mjs` 跳过 private 的包（不进发布计划、`--dry-run`、`--bootstrap`、真正的发布；和 npm 自己对 private 包的语义一致），三个平台子包照常发布。**撤门槛的步骤**（下一阶段的单独 PR，等三个子包已经发到 npm 之后）：
-  1. 在 `optionalDependencies` 里钉住三个子包的版本；
-  2. 生成 `npm-shrinkwrap.json`（锁住子包的完整性摘要）；
-  3. 同一个 PR 里去掉 `"private": true`，并升版本号；
-  4. 合入后按根 README「首次接入」的步骤对 `@coda-console/observe` 做占位与可信发布配置，再发布。
+- observe 在 `optionalDependencies` 里把三个子包精确钉成 `1.0.0`（不带 `^`、`~`），并带两份内容相同的锁（`scripts/install-plugins.mjs` 以 `package-lock.json` 的存在来发现要安装的插件；两份同在时 `npm ci` 优先读 `npm-shrinkwrap.json`；发到 npm 的包里只带 shrinkwrap。两份可能分别在不同路径上生效，所以要求逐项一致），都锁住三个子包的 `version`、`resolved`、`integrity`、`optional`、`os`、`cpu`。`node scripts/check-plugins.mjs` 核对这两份锁与清单的钉版本一致、两份彼此一致；联网的 `test/plugins/observe/engine-install.test.mjs`（设 `CODA_TEST_NETWORK=1` 才跑，不进 CI）再核对 integrity 与 registry 一致，并按锁在临时目录 `npm ci` 后确认引擎能被定位、`-version` 与锁定表一致。改了钉版本或升了 observe 的版本号，要在干净目录里用 `npm install --package-lock-only --ignore-scripts` 重新生成 `package-lock.json`，再 `npm shrinkwrap` 得到 `npm-shrinkwrap.json`（它会把 package-lock 改名，所以先留一份当 package-lock）。
+- **发布状态**：`"private": true` 的首发门槛已撤（子包已发到 npm，observe 已接上它们），`scripts/publish-npm.mjs` 现在把 observe 当普通包处理，包内文件含 `npm-shrinkwrap.json`。**下一步**：合入 main 后，按根 README「首次接入」的步骤对 `@coda-console/observe` 做占位（bootstrap）与可信发布配置，再发布；在那之前 npm 上还没有这个包。
 - 正式激活只按平台子包定位。测试与开发入口可在构造 `Observe`（`{ binary }`）或调用 `locateEngine`（`{ override }`）时显式给出二进制路径；插件不读环境变量，也没有对应的设置。仓库的真实引擎测试在测试代码里读 `CODA_OBSERVE_VM_BINARY`，不设时用 `node scripts/stage-observe-vm.mjs` 放进子包的那份。
 - 本版钉住上游 v1.158.0（与仓库 `scripts/observe-vm-lock.json` 一致）。起引擎前先运行 `<二进制> -version` 读出完整发布版本（含 `-rc.1` 这类后缀，不在发布标签上的构建另带提交数），与钉住的版本完全一致才放行，否则不打开数据目录，状态为「版本不符」；5 秒内没结束（终止探测进程）或读不出版本算「引擎不可用」。
 

@@ -500,7 +500,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 
 `plugins/*` 各自发布为公开 npm 包；仓库根是私有的测试根（`coda-plugins`），不发布；包名带 scope，插件 ID 单独写在清单的 `id`。
 `repository.directory` 指向插件所在目录。Coda 必须先支持清单的 `id`，才能从改名后的仓库或 npm 读取这些插件。
-插件在仓库里的锁文件仍供 Git 来源安装与本仓库测试使用；npm 包不带 `package-lock.json`，从 npm 安装时按依赖声明解析。
+插件在仓库里的锁文件仍供 Git 来源安装与本仓库测试使用；npm 包不带 `package-lock.json`，从 npm 安装时按依赖声明解析；observe 另带 `npm-shrinkwrap.json`（锁住三个平台子包的完整性摘要）：发到 npm 的包里只带它，从 npm 安装时按它解析。observe 同时有两份锁：`scripts/install-plugins.mjs` 以 `package-lock.json` 的存在来发现要安装的插件，而两份锁同时存在时 `npm ci` 优先读 `npm-shrinkwrap.json`；两份锁可能分别在不同路径上生效，所以 `scripts/check-plugins.mjs` 要求它们逐项一致。
 
 合入 main 或手动发起时，`.github/workflows/publish.yml` 调用与 PR 相同的 CI，并行检查 npm 包内容。main 上每次提交只跑一次全量检查，全部通过后才逐包发布 npm 上尚不存在的版本。发布流程串行排队。
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
@@ -531,15 +531,15 @@ npm 包设置里的 Publishing access 保持 npm 的默认设置，不另行收�
 - `publish-npm.mjs` 对这三个包在 `--dry-run` 和真正发布前都核对打包清单：有二进制且带可执行位、有 `LICENSE`、`os` / `cpu` 正确、没有多余文件；不带 `--plan` 单独跑 `--dry-run --package <VM 子包>` 时，不管 registry 上有没有这个版本，都照常检查本地打包内容，本地没暂存二进制就失败。
 - 子包的 npm 版本是独立编号，从 `1.0.0` 起单调递增，与上游版本无关；上游版本只记在锁定表里。换上游版本（先核对发布页的最新稳定版，摘要取自资产的 sha256）、重新打包都只是递增 npm 版本，不会撞上已发布的版本号。锁定表里的上游版本、LICENSE 或某个平台的条目变了，`scripts/check-versions.mjs` 要求对应子包的 npm 版本同时升（上游版本或 LICENSE 变了是三个都要升）。细则见各包的 README。
 
-**首发步骤**。新名字有四个：`@coda-console/observe-vm-darwin-arm64`、`@coda-console/observe-vm-linux-x64`、`@coda-console/observe-vm-linux-arm64`，以及后续合入的 `@coda-console/observe`。占位与可信发布配置要逐个做，但发布只想整批跑一次，所以用 npm-admin 流程（`workflow_run`，`.coda/workflows/npm-admin.bpmn`）的两个模式配合：
+**首发步骤**。新名字有四个：`@coda-console/observe-vm-darwin-arm64`、`@coda-console/observe-vm-linux-x64`、`@coda-console/observe-vm-linux-arm64`，以及 `@coda-console/observe`（已接上三个子包、去掉了 `private` 门槛，合入 main 后照下面第 2 步占位）。占位与可信发布配置要逐个做，但发布只想整批跑一次，所以用 npm-admin 流程（`workflow_run`，`.coda/workflows/npm-admin.bpmn`）的两个模式配合：
 
 1. 包目录先合入 main（`bootstrap` 与 `verify` 都按 main 上 `plugins/` 的清单与版本工作）。合入时 `publish.yml` 的 push 运行会在这些还没有 npm 名字的包上失败，属预期；`plugins/` 里排在它们之后的包这一轮没发出去，等第 3 步的整批发布一并补上。
-2. 对每个新名字各跑一次 `mode=bootstrap defer=true package=<名字>`：发 `0.0.0` 占位、配置可信发布，到此为止，不触发发布也不核验。`defer` 只接受留空、`true`、`false`，且 `true` 只配 `bootstrap`；别的值（如拼错的 `tru`）在预检就失败，此时 npm 上什么都还没写。顺序：`observe-vm-darwin-arm64`、`observe-vm-linux-x64`、`observe-vm-linux-arm64`，observe 的包目录合入 main 后再加 `@coda-console/observe`。
+2. 对每个新名字各跑一次 `mode=bootstrap defer=true package=<名字>`：发 `0.0.0` 占位、配置可信发布，到此为止，不触发发布也不核验。`defer` 只接受留空、`true`、`false`，且 `true` 只配 `bootstrap`；别的值（如拼错的 `tru`）在预检就失败，此时 npm 上什么都还没写。顺序：`observe-vm-darwin-arm64`、`observe-vm-linux-x64`、`observe-vm-linux-arm64`，`@coda-console/observe` 排在三个子包之后（它的包目录已在 main）。
 3. 所有要首发的名字都占位后，对每个名字各跑一次 `mode=verify package=<名字>`：第一个会触发（或复用 main 当前 HEAD 上进行中的）`publish.yml`，一次发布全部缺失的版本；其余的发现版本已上线，只核验 SHA-1 与 provenance。`verify` 不登录 npm。
 4. 第 2 步的新配置须在两天内完成第一次成功发布（npm 的限制），第 3 步要赶在这个窗口内。
 
 核验时本机装不了的平台包（例如在 Mac 上核验 Linux 子包）不跑 `npm install`，改用 `npm view <名>@<版本> dist.integrity os cpu --json` 与 registry 的版本文档比对完整性摘要与 `os` / `cpu`。
-observe 主包的 `npm-shrinkwrap.json` 要锁子包的完整性摘要，只有子包发布后才拿得到，所以实际分两轮：先对三个子包做第 2、3 步，observe 合入后再对它做第 2、3 步；若之后能在发布前拿到摘要，四个名字也可以合成一轮。
+三个子包已发布（`1.0.0`），observe 的 `npm-shrinkwrap.json` 与 `package-lock.json` 已锁住它们的完整性摘要；现在只剩 `@coda-console/observe` 本身：对它做第 2、3 步（占位、可信发布配置，再整批发布）。
 
 ## 校验
 
