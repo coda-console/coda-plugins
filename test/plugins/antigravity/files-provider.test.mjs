@@ -278,10 +278,11 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 test('a process: its start (a terminal asked for runs on pipes), input, output and end are one call each, its exit status as given', async t => {
   const project = await fakeProject(t, { 'notes.txt': 'hello' });
   const { ask } = await layerSide(t, project);
-  const spawned = await ask({ op: 'spawn', path: '/bin/zsh', argv: ['zsh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '', env: { TERM: 'dumb' },
+  // A shell every system has (Linux runners have no zsh: the project machine's start would end at once, 127, before any input).
+  const spawned = await ask({ op: 'spawn', path: '/bin/sh', argv: ['sh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '', env: { TERM: 'dumb' },
     group: true, pty: { rows: 24, cols: 80 } });
   assert.deepEqual(spawned.header, { id: 1, process: 'cmd_1', generation: 1 });
-  assert.deepEqual(project.spawned.map(({ id, pid, ...rest }) => rest), [{ path: '/bin/zsh', argv: ['zsh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '',
+  assert.deepEqual(project.spawned.map(({ id, pid, ...rest }) => rest), [{ path: '/bin/sh', argv: ['sh', '-c', 'cat; ls; echo oops >&2; exit 3'], cwd: '',
     env: { TERM: 'dumb' }, group: true, stdin: 'pipe', stdout: 'pipe', stderr: 'stdout' }]);
   assert.deepEqual((await ask({ op: 'write', process: 'cmd_1' }, Buffer.from('typed\n'))).header, { id: 2, generation: 1 });
   assert.deepEqual((await ask({ op: 'write', process: 'cmd_1', eof: true })).header, { id: 3, generation: 1 });

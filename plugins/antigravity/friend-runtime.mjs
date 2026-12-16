@@ -171,7 +171,13 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
       for await (const value of sealedMessages(run, 2 * MAX_BYTES, '出借端不接受 ACP 工具回调')) {
         if (Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
           delete run.initializeId;
-          sealedCapabilities(value.result);
+          const { agentCapabilities } = sealedCapabilities(value.result);
+          // The project machine's workspace is a mount, agy's working directory (startLayer): declared, so that the project machine
+          // gives agy instructions for working in it, not those of a workspace MCP.
+          if (run.files) {
+            const meta = agentCapabilities._meta ??= {};
+            meta.coda = { ...meta.coda, workspaceAccess: { mode: 'provider-mount', root: run.guestCwd } };
+          }
         }
         const nativeId = value.id, opening = run.go.get(nativeId);
         if (opening && !value.method) {

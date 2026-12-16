@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
+import { fileDigest, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
 import { activate, deactivate, openRun, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
@@ -226,6 +227,70 @@ test('the Core isolated entry splits the slash words of a prompt, so that agy re
     text('上下文\n请看 /'), text('plan 和 /'), text('Users/foo'), image, text('/'), text('learn\t/'), text('grill-me a/b / '),
     text('//'), text('plan'), text('a //'), text('plan /'), text('x'),
   ]);
+});
+
+// A run as the Core isolated entry opens it, through the Layer launch itself (startLayer) up to the Layer's start: in its place the
+// stand-in agy runs, in the run's private home. With the project machine's provider, the workspace is mounted. `instructions`: the
+// session's systemPrompt, given what initialize answered.
+async function layerRun(t, { catalog = false, offered = !catalog, instructions = async () => undefined } = {}) {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-layer-run-'));
+  const project = await fakeProject(t);
+  const stop = new AbortController();
+  const layer = { path: TURNS, sha256: await fileDigest(TURNS) };
+  const launch = (run, started) => startLayer(run, { ...started, layer, login: async () => 'fake-local-only',
+    spawnLayer: (file, args, options) => spawn(process.execPath, [TURNS], { ...options, env: { HOME: run.home } }) });
+  const native = await openRun({ directory: dir, stop, signal: stop.signal, catalog, executable: () => TURNS, launch, forward: forwardTo(project.url) });
+  t.after(async () => { stop.abort(); await native.done; await native.output.return(); await rm(dir, { recursive: true, force: true }); });
+  const call = async (id, method, params) => {
+    await native.send({ jsonrpc: '2.0', id, method, params });
+    for (;;) {
+      const { value, done } = await native.output.next();
+      assert.equal(done, false);
+      if (value.id === id) return value;
+    }
+  };
+  const { result: { agentCapabilities } } = await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: [],
+    ...offered ? { providerMcpNames: [FILES_SERVER] } : {} } } });
+  const systemPrompt = await instructions(agentCapabilities);
+  const { result: { received } } = await call(2, 'session/new', { cwd: '/project', mcpServers: [], ...systemPrompt ? { systemPrompt } : {},
+    ...catalog ? { _meta: { coda: { probe: true } } } : {} });
+  return { agentCapabilities, cwd: received.cwd, received };
+}
+
+test('a lent session with the project machine\'s workspace mounted declares it at initialize: agy\'s working directory, the mount', async t => {
+  const { agentCapabilities, cwd } = await layerRun(t);
+  assert.deepEqual(agentCapabilities._meta?.coda?.workspaceAccess, { mode: 'provider-mount', root: '/workspace/view/ws' });
+  assert.equal(cwd, agentCapabilities._meta.coda.workspaceAccess.root);
+});
+
+test('a run with no provider, so no mount (the catalog probe), declares no workspace access', async t => {
+  const { agentCapabilities, cwd } = await layerRun(t, { catalog: true });
+  assert.equal(agentCapabilities._meta?.coda?.workspaceAccess, undefined);
+  assert.notEqual(cwd, '/workspace/view/ws');
+});
+
+// The project machine as it is (CODA_TEST_CODA_BACKEND: a coda checkout's `backend` at 3cb4599 or later, its packages installed) takes
+// the declaration with its own check, as adapters/acp.mjs does, and words the borrowed session's instructions with its own builder
+// for that access (service.mjs `borrowedWorkspaceContext(cwd, { mount: access.root })`): what agy is given is the mounted version.
+const BACKEND = process.env.CODA_TEST_CODA_BACKEND;
+test('against the backend\'s own handling of the declaration: agy is told to work in the mount, not through a workspace MCP', {
+  skip: !BACKEND && 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 3cb4599 起的 backend 目录，已装依赖）' }, async t => {
+  const { workspaceAccessProblem } = await import(join(BACKEND, 'src/domain/agent-protocol.mjs'));
+  const { borrowedWorkspaceContext } = await import(join(BACKEND, 'src/components/session-config/borrowed-workspace-context.mjs'));
+  const checkout = await realpath(await mkdtemp(join(tmpdir(), 'agy-backend-checkout-')));
+  t.after(() => rm(checkout, { recursive: true, force: true }));
+  await promisify(execFile)('git', ['init', '-q', '-b', 'main', checkout]);
+  const { cwd, received } = await layerRun(t, { instructions: async ({ _meta }) => {
+    const declared = _meta?.coda?.workspaceAccess;
+    assert.equal(workspaceAccessProblem(declared, true), null);
+    const text = await borrowedWorkspaceContext(checkout, { skills: [], skillsDirs: [], mount: declared.root });
+    return { mode: 'append', content: [{ type: 'text', text }] };
+  } });
+  const told = received._meta.antigravity.systemPrompt.append;
+  assert.ok(told.includes(`你的工作目录是 ${JSON.stringify(cwd)}，它挂载了项目机上的工作副本 ${JSON.stringify(checkout)}`), told);
+  assert.ok(told.includes(`例如写到 ${JSON.stringify(cwd + '/tmp/sketch.html')} 的草图，引用 ${JSON.stringify(join(checkout, 'tmp/sketch.html'))}`), told);
+  assert.doesNotMatch(told, /通过 workspace MCP/);
 });
 
 // A home with the CLI's token file as the lender's own (never the friend session's private home).
