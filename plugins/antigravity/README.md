@@ -85,97 +85,92 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 1.11.4 起，终态报错块和会话记录中的上游错误去掉首尾空白后，若错误文字恰为 `NOT_FOUND (code 404): Requested entity was not found.`，入口按 5xx 同样的方式标记 `service_unavailable` 和 `input: accepted`，由 Coda 按 15、30、60 秒重试。其他 404 说明不触发这条规则。
 
-1.11.3 起，封装会话和明确未提供 `workspace` 的隔离会话都不发布 agy 的原生命令。每个文本块中，块首或空白后的一串斜杠若紧跟非空白字符，入口在最后一个斜杠后分块，防止 agy 展开 `/plan` 等技能。首投、带 `<rejoin>` 上下文的输入和冷恢复都保留原文及同行图片。目录会话和带 `workspace` 的借用会话保持原行为。
+1.11.3 起，封装会话和明确未提供 `workspace` 的隔离会话都不发布 agy 的原生命令（1.16.0 起出借会话一律如此）。每个文本块中，块首或空白后的一串斜杠若紧跟非空白字符，入口在最后一个斜杠后分块，防止 agy 展开 `/plan` 等技能。首投、带 `<rejoin>` 上下文的输入和冷恢复都保留原文及同行图片。目录会话保持原行为。
 
 1.11.2 在隔离运行时记录中分别发布 CLI 安装状态、凭据状态与模型目录探测结果。支持就绪状态的宿主上，凭据或模型目录未就绪时，首次在 30 秒后复查。就绪状态不变时，复查间隔逐次翻倍，最长 10 分钟。就绪状态改变或事件触发复查时，间隔重置为 30 秒。两者都就绪后停止定时复查。本机账号资源变化仍会触发复查，若发现未就绪则恢复定时复查。目录探测成功后只读当前 CLI 登录，不再为复查打开 agy 会话。状态和目录没变化时不重复发布。系统提示和图片输入能力来自 agy 初始化应答。封装和借用都在应用层隔离，冷恢复重新加载工具，保留 `list_resources`、`manage_task`、`read_resource`。回环验证中两个入口的小图结果均内联，大图结果给出私有目录内的文件引用。
 
 从 1.11.0 起，清单声明 `packaged: true`。Coda 启动封装会话时设置 `CODA_AGENT_POLICY=packaged`，入口转到 `agent/packaged-entry.mjs`。普通会话沿用原入口行为。
 
-- **运行环境**。封装会话支持 macOS 和 Linux，与好友借用共用 `sealed-runtime.mjs`。它用 `tools: []` 的 `coda-packaged` 预设，在私有 `HOME`、`TMPDIR` 和空工作区启动 `agy acp`。凭据桥只带入运行机当前的一份 Antigravity 登录，查找顺序与好友借用相同。网络环境只继承白名单内的代理变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及小写形式）和 CA 变量（`SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`）。
+- **运行环境**。封装会话支持 macOS 和 Linux，运行在 `sealed-runtime.mjs` 上（Layer 出借只复用其中的目录布局、清理和登录读取）。它用 `tools: []` 的 `coda-packaged` 预设，在私有 `HOME`、`TMPDIR` 和空工作区启动 `agy acp`。凭据桥只带入运行机当前的一份 Antigravity 登录，查找顺序与好友借用读出借机登录时相同。网络环境只继承白名单内的代理变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及小写形式）和 CA 变量（`SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`）。
 - **工具**。只接收当前宿主的一个 `coda` stdio MCP 描述符，校验 Node 命令、当前线程、令牌、`mcp.sock` 和封装参数。支持源码的 `src/adapters/mcp-shim.mjs` 和正式包的 `dist/role.mjs mcp-shim`。中继冷启动时复查插件工具，按实际工具列表以 `eager` 方式装配，中继确认所有 `tools/list` 页都已写到 agy 的标准输入后，再留 150 毫秒给 agy 登记工具，才发送首轮提示。等待超时返回 `service_unavailable` 和 `input: not_accepted`。中继只处理初始化、探活、工具列表、名单内工具调用和在途工具取消。冷恢复重新发现工具，新增、修改和删除在下一轮生效。
 - **模式**。对外固定显示 `full`。入口拒绝越界的 `fs/*`、`terminal/*` 和原生权限请求，宿主仍负责 MCP 调用的权限。
 - **恢复与清理**。私有目录依次选用 `$CODA_SESSION_TMP/antigravity-packaged`、`$CODA_PLUGIN_STATE/antigravity-packaged/<线程 ID 的 SHA-256>` 和进程临时目录。退出时清理临时令牌、MCP 配置、工作区和进程临时文件。前两种目录保留私有会话记录供恢复，使用进程临时目录时退出即删除整个目录。
 - **实测工具边界**。agy 1.5.20 发给模型的工具声明只有宿主授权的 Coda MCP 工具，以及三个精确名称的残留元工具 `list_resources`、`read_resource`、`manage_task`。原生文件、终端、编辑、搜索、网络和子 Agent 工具均未出现。测试宿主声明资源能力时，中继拒绝 `resources/list` 和 `resources/read`。正式宿主未声明该能力，两条路径均无资源请求抵达宿主。`manage_task` 的 `list` 返回无运行中的后台任务。
 - **实测图片边界**。agy 1.5.20 把 24,713 字节的 ACP 提示 PNG 和小尺寸 MCP 结果 PNG 内联到模型请求。大尺寸 MCP 结果 PNG 会落盘，本次样本为 24,713 字节（超过 16 KiB），模型只收到文件路径引用。用 `read_resource` 尝试读取该引用也失败，封装会话没有原生读盘工具。
 
-## 净室实验
-
-1.11.5 起，Core 隔离会话可以改由 Layer 的 `agy-cleanroom` 入口启动 agy。这是实验功能，默认关闭，只在本机离线假模型下用过。设置在「设置 › 插件 › Antigravity」，按机器分别填写：
-
-| 设置 | 含义 |
-| --- | --- |
-| `antigravity.cleanroom` | 开关，默认 `false`。关闭时与之前完全一样。 |
-| `antigravity.cleanroomLayer` | 本机 layer 可执行文件的绝对路径。 |
-| `antigravity.cleanroomModelRelay` | 模型中继的 Unix 套接字，原样交给 `-model-relay`。 |
-
-打开后，隔离入口（`agent/isolated-entry.mjs`）不读 Antigravity 登录，也不写 `mcp_config.json`、令牌文件或 agy 预设，而是以空环境运行 `layer agy-cleanroom`，参数依次为 `-agy`、`-sha256`、`-session`、`-home-parent`、`-model-relay`、`-mcp-socket`。
-
-- **摘要**：启动时现算 agy 整文件的 SHA-256，按路径、大小、mtime、inode 和 ctime 缓存在 `$CODA_PLUGIN_STATE/cleanroom-agy-sha256.json`，有一项变化就重算（同大小、保留 mtime 的替换或原地改写也会重算）。就绪探测和启动可能同时刷新这份缓存，所以先写同目录的临时文件再改名替换；读到解析不了的缓存按未命中处理，重新计算。
-- **会话与 HOME**：会话 ID 每次随机生成。HOME 的父目录是隔离目录下的 `cleanroom/`，权限 0700。ACP 的 `session/new` 用 `cwd: /workspace/view/tmp`、`mcpServers: []`。
-- **不能恢复**：每个会话的 HOME 都是新的，随会话删除，所以 `initialize` 的应答不声明恢复能力：`loadSession` 与 agy 以 snake_case 重复声明的 `load_session` 都为 `false`，`sessionCapabilities` 与 `session_capabilities` 去掉 `resume` 和 `load`。收到 `session/load` 或 `session/resume` 时回错，原因是「净室会话不能恢复」。
-- **MCP**：插件在宿主进程里提供 Streamable HTTP 端点，监听系统临时目录下私有目录里的 `mcp.sock`，客体里只有这一个 `coda` 服务器，不起 stdio 垫片。工作区工具保持原名，具名服务的工具加 `<服务名>__` 前缀。工具名单只取启动时发现、已授权的那些，调用在列出时的上游会话里转给主控，由主控逐次核权。对 GET、DELETE 等请求一律回 405。
-  - 合并后只要有重名（例如 `foo` 的 `bar__baz` 与 `foo__bar` 的 `baz`），就在启动前以 `service_unavailable` 拒绝 `initialize`，原因列出重名的工具，入口不启动。
-  - 端点把 `tools/list` 应答写出后，才算工具已交付。判定条件与好友借用的垫片相同：每个有工具的服务，已授权的工具都已交给 agy。agy 首次列工具时，主控若少了任何一个已授权工具（被刷新掉或授权变了），或用 -32601 拒绝、列不出整个服务，端点回 -32603「主控 MCP 未列出全部已授权工具」，正在等工具的开会话立即以 `service_unavailable` 失败，不标成就绪。这次运行不会再列出工具，所以隔离入口回完这条错误就以失败退出，由编排层重启，不再接收新的请求。
-  - 路由表只在完整列出、且应答已完整写给 agy 时整张替换。之后 agy 再列工具若遇到上面任何一种情况，或在应答写完前断开，已交付工具仍按原来的路由和上游会话调用；前一种情况端点同样回 -32603。
-- **失败**：layer 路径或模型中继未设置，或 layer 起不来，`initialize` 以 `service_unavailable` 回错，并写明原因。入口在 agy 答 `initialize` 之前退出 126 时，同样以 `service_unavailable` 回错，原因取自它那一行 JSON 的 `refused`、`capability` 和 `message`。initialize 之后入口自己退出 125（或其他非零退出码）时，正在进行的工具等待立即结束（包括 agy 已答开会话、工具还没列完，或列完后那 150 ms 等待期间的情况）。入口不是被要求停止、自己退出时，不论退出码（包括 0），转给 agy 而 agy 还没答的请求都各回一次错，原因为 `净室会话失败：layer: …`（退出码 0 时为 `净室会话失败：退出码 0`）；agy 已经答过的（包括答错的 `initialize`）不再回。`initialize`、开会话和 `session/set_config_option` 按 `service_unavailable`，进行中的 `session/prompt` 按会话已结束（`_meta.coda.failure.kind: session_ended`，与本机入口在 agy 意外退出时相同）。没有在途请求、入口又是非零退出时，隔离入口带着这条原因失败退出。任何情况下都不改用普通启动。
-- **停止**：会话停止时不直接强杀入口：先关它的标准输入（agy 读到 EOF 正常结束），5 秒内没退出再发 SIGTERM，再过 5 秒仍没退出才 SIGKILL 它的进程组，让已建立的会话由入口自己删除 HOME、写完审计。
-- **清理**：插件不删入口在 HOME 父目录下建的任何东西，不论入口怎样结束（126 的各种拒启包括 `session-exists`、125、被信号杀死），`<会话>` 这个 HOME 和 `<会话>.audit` 都不删。正常路径上入口自己清理；被异常杀死后留下的残留，与审计目录一样由运维按时间统一回收。插件只删自己建的 MCP 套接字目录。
-- **未经门禁的 agy**：1.11.6 起，插件随发布带 `cleanroom-verified.json`，列出发布门禁验证过的 agy 版本和整文件 SHA-256。开关打开时，本机 agy 的摘要若不在清单里，会话照常启动，入口在日志里写「净室实验：agy 版本未经门禁验证（路径，SHA-256 …）」。隔离运行时记录的就绪状态在 `readiness.catalog.reason` 里写「agy 版本未经门禁验证」，不改变各项状态。改设置后重新判断。
-- **范围**：好友借用（v1 流）和模型目录探测仍按普通方式启动。
-
-### 发布门禁
-
-发布前在有 HVF 的 Apple Silicon Mac 上手动运行。CI 不跑这一项，`npm test` 也不需要 HVF：
-
-```sh
-node scripts/antigravity-cleanroom-gate.mjs --layer <layer> [--agy <agy>] [--bench]
-```
-
-`<layer>` 是本机自用的 layer：用 `hvexperiment` 标签构建，以 ad hoc 方式签名，只带 `com.apple.security.hypervisor` 一项权限声明，不对外分发。`--agy` 默认 `~/.local/bin/agy`。
-
-脚本先用 `cp -p` 把 agy 复制成一份临时快照，保留签名，并用 `codesign --verify --strict` 检查。之后读版本、算 SHA-256、跑验收和 `--bench`，用的都是这份快照，跑完删除。这样即使原路径上的 agy 中途被原地升级，清单登记的也还是验收过的那个二进制。
-
-脚本用快照和 layer 运行 `test/plugins/antigravity/cleanroom-real.test.mjs`，要求全部用例都运行并通过，不能有跳过的用例。全部通过后，把快照的版本和整文件 SHA-256 写进 `plugins/antigravity/cleanroom-verified.json`，这个文件随发布一起提交。用例未全部通过时不写清单。
-
-真机用例本身由 `CODA_TEST_AGY` 与 `CODA_TEST_AGY_CLEANROOM_LAYER` 两个环境变量开启，没有设置时跳过。它们从 Core 隔离调用方一侧启动 `agent/isolated-entry.mjs`，使用离线假模型和只授予一个工具的假 Core，检查以下几点：
-
-- 每次模型请求（包括没有 `tools` 字段的请求）都整体校验。`tools` 里只能有 `functionDeclarations` 组，只声明已登记的空壳元工具（`call_mcp_tool`、`list_resources`、`read_resource`、`manage_task`）；`googleSearch` 这类额外工具组也算未登记工具。系统指令里的 MCP 清单按 `<mcp_servers>` 标签边界逐段校验，只能有一个 `coda` 服务器和那一个获授权工具。出现任何未登记的工具，用例都会失败。
-- 主控列出、但不是工作区工具的根工具，由端点拒绝，调用不会到达主控。
-- 主控撤掉授权后，agy 按原路由再调这个工具，会以失败结束这一轮，不会卡住，也不会到达业务处理器。
-- 适配器重启后，`session/load` 和 `session/resume` 被拒绝。新开的会话带的是新的系统指令，agy 落盘的工具 schema 与授权的一致，工具可以调用。重启前后的全部模型请求都按上面的规则检查。
-
-`--bench` 在验收通过后，在同一套夹具下对照净室与现有启动方式（开关关闭，宿主上直接启动 agy，再给出假模型的地址和 API Key），结果以 JSON 和表格输出。适配器和包装它的 `/usr/bin/time` 在同一个独立进程组里。每轮结束时，不论成败，都先关闭这一轮的适配器：关输入后 30 秒内没退出，就对整组发 SIGTERM，5 秒后仍没退出再发 SIGKILL，然后才删这一轮的目录。首个适配器和冷恢复的适配器都必须以退出码 0 结束，否则这一轮失败，报错里带它的 stderr，不计入样本。并发的几路要全部清理完，才关闭共用夹具；从建好临时目录起，后面任何一步出错（包括读不到本机型号），都会关闭夹具、删除目录。任何一路失败，脚本都以非零退出码结束，不会挂住。
-
-### 对照数据
-
-2026-12-15 在 Mac17,14（Apple M5 Max）、macOS 27.2.1（26B131）上运行门禁和 `--bench`。agy 1.5.20 的 SHA-256 为 `5928eb6cde4b8d0bdf40808e5b9ced4769ed1ca3ca9d95e2344678ef0bebbf14`。真机验收 3 项全部通过，这个版本已写进清单。
-
-两条路径用同一套夹具：离线假模型、只授予一个工具的假 Core、提示「reply OK」。每次测量都新起一个 Core 隔离入口。各项先跑 1 轮预热（不计入），再单路跑 5 轮，然后 4 路同时启动跑 5 轮。每轮取各会话的 p50 和 p95，表中是 5 轮的中位数。
-
-| 指标 | 净室 单路 | 净室 4 路 p50 | 净室 4 路 p95 | 现有 单路 | 现有 4 路 p50 | 现有 4 路 p95 |
-| --- | --: | --: | --: | --: | --: | --: |
-| 启动（ms） | 311 | 324 | 326 | 104 | 113 | 114 |
-| 首次回复（ms） | 668 | 695 | 729 | 337 | 358 | 360 |
-| CPU（s） | 0.52 | 0.63 | 0.63 | 0.24 | 0.29 | 0.29 |
-| 峰值 RSS（MiB） | 494 | 494 | 494 | 181 | 181 | 182 |
-| 冷恢复（ms） | 594 | 652 | 669 | 324 | 354 | 356 |
-
-- **启动**：从入口进程启动到 `initialize` 应答。
-- **首次回复**：从入口进程启动，经 `session/new`，到这次提示的第一段 `agent_message_chunk`。
-- **CPU、峰值 RSS**：由 `/usr/bin/time -l` 统计整棵进程树，CPU 为用户态加系统态之和，RSS 取其中最大的单个进程。净室为 layer（agy 在其中运行），现有方式为 agy。
-- **冷恢复**：会话结束后，在同一隔离目录新起入口，到会话重新可用为止。净室不能恢复，所以测的是新开一个会话（`session/new` 应答）。现有方式测的是 `session/resume` 原会话的应答。
-- 净室在启动时现算 agy 的摘要，并按路径、大小、mtime、inode 和 ctime 缓存在插件状态目录。测量共用同一个状态目录，预热后命中缓存。入口自己启动前还会整份核对一遍摘要，这部分计入净室的启动时间。
-
 ## 借给好友
 
 在 Coda 好友详情的「借给 TA 的 Agent」中，按原生资源 UUID 把本机或同空间的 Antigravity 授给好友。授权后，好友可以反复新建会话，续话沿用原授权。
 
-- **出借端**为 macOS 或 Linux，使用出借机当前的 Antigravity 登录与额度。不再使用 OS 沙箱（不用 Seatbelt 或 `bwrap`），`agy acp` 直接在出借机启动，靠应用层隔离：私有 `HOME` 与 `TMPDIR`、空工作区、`tools: []` 的 `coda-friend` 预设、只含主控 MCP 的配置，会话结束清理临时令牌与目录。登录凭据留在出借机：macOS 先读钥匙串、失败回退文件令牌 `~/.gemini/antigravity-cli/antigravity-oauth-token`；Linux 先读该文件令牌，没有再试 Secret Service（`secret-tool`）。Antigravity 1.8.13 需要 Core 61，好友网关需要支持 Core 选路的 Friends 0.27.6。
+- **只走 Layer**（1.16.0 起）：出借只走 Core 隔离运行时（`coda/agent-runtime@1`，见下「在 agent-layer 里出借」），agy 在 agent-layer 里运行，看不到、也调不了任何 MCP 工具。好友插件的旧兼容入口，即 `antigravity/friend-runtime@1` 的 `session` 流（老版本借用方的 `acp-out`／`acp-in` 与 `session-v2` 会转到这里），不再启动 agy、Layer 或任何进程：流先发 `{"ready": true}`，对写进来的第一个请求回 JSON-RPC 错误 `-32603`「Antigravity 出借已改为在 agent-layer 中运行，请借用方把 Coda 更新到支持 Layer 出借的版本」，随即结束，之后再写回 `not_found`。老版本借用方看到的就是这条提示。原先的「净室 + MCP」（私有 HOME 里直接起 agy、`coda-friend` 预设、stdio 垫片 `friend-mcp.mjs` 经回环转发主控 MCP、按垫片上报等工具列表）已整段删除。这条记录本身照旧发布：好友插件授权前检查它，撤权时调它的 `forget`（结束该授权的旧流，并删掉旧版本在 `friend-sessions/<授权>` 下留的目录），Core 好友清理调 `forget-isolated`，模型目录探测也挂在它上面。
+- **出借端**须是能跑 agent-layer HVF 的 Apple Silicon Mac（见下「Layer 制品」），使用出借机当前的 Antigravity 登录与额度。登录凭据留在出借机，只经 Layer 的取件桥交给客体：macOS 先读钥匙串、失败回退文件令牌 `~/.gemini/antigravity-cli/antigravity-oauth-token`；Linux 先读该文件令牌，没有再试 Secret Service（`secret-tool`）。Antigravity 1.8.13 需要 Core 61，好友网关需要支持 Core 选路的 Friends 0.27.6。
 - **借用端**新建会话或设置下一轮时，可选择出借方的模型和该模型支持的思考强度，也可以沿用「模型默认」。模型目录在出借端插件启动后用临时隔离会话采集，采集结束后清理。采集失败时仍可按默认设置借用。
-- **终态错误与重试提示**：出借端（Core 隔离与好友借用两条路径共用 `friend-runtime.mjs`）按本机入口同样的规则处理 agy 的 ACP 输出（`agent/turns.mjs`，复用 `failure.mjs`、`retry.mjs`、`background.mjs`）。单行 `⚠ NOT_FOUND (code 404): …` 之类的终态报错块（及个人额度用尽提示）在有进行中的 `session/prompt` 时暂存，回执 `end_turn` 到时改回 -32603 错误（5xx 和上述 1.11.4 所列的特定 404 带 `service_unavailable`，额度用尽带 `quota_exhausted`），不当作助手正文；暂存期间来了实质进展则原样放行，回执不是 `end_turn` 也放行，回执本身是错误则丢弃。单行 `⚠ API error (attempt N): …` 重试提示不转发。ACP 上没说话（无回复文字、无成功工具）就 `end_turn` 的一轮，若隔离 `HOME` 下 `.gemini/antigravity-cli/brain/<会话>/.system_generated/logs/transcript.jsonl` 的最后一步是上游错误，同样改回错误；只读文件、不起轮询、读不到就照常 `end_turn`。这些提示只写 stderr，不碰 JSON-RPC 的 stdout。判据细则见「已知限制」的「隐藏的失败」。
-- **主控 MCP 的发现与重试**：`initialize` 的 `_meta.coda.friendMcpNames` 里点名的每个具名服务都要发现成功，主控显式回 `tools: []` 或 -32601 拒权的照旧省略，其余失败（含 `coda`）在 10 秒内退避重发，仍失败就以 `service_unavailable` 拒绝 `initialize`，不再静默少挂服务。发现时带上服务在 `initialize` 应答里下发的 `mcp-session-id`（头名不分大小写），`text/event-stream` 应答按 `data:` 行取对应 `id` 的那条；`initialize` 的结果须带非空字符串 `protocolVersion`，每页列表须是带 `tools` 数组的对象、数组每项都须是名字合法的工具对象（如 `[{}]`、`[null]` 或混有这样一项），否则按无效回包；`nextCursor` 缺省、`null` 或空串才算列完，其他非字符串（含 `0`、`false`）按无效回包；列表超过 512 个工具或 8 页后仍有 `nextCursor` 按超出上限失败，不截断放行。agy 的 stdio 垫片（`agent/friend-mcp.mjs`）遇到网络异常、HTTP 502/503/504、回包读取中断或 JSON（含 `data:` 行）无法解析时，对无副作用的 `initialize`、`notifications/initialized`、`tools/list` 在约 5 秒内按 100 ms 起的指数退避重发（在途请求、读回包和退避共用这一个 5 秒期限，到期不再多发；会话头和协议版本头只取自成功且带 result、无 error 的回包，`initialize` 开始时先清掉旧头）；完整的 HTTP 200 回包解析成功、协议上却不对（没有对应 `id` 的应答，或 `initialize` 没有 error 也没有带非空字符串 `protocolVersion` 的 result）时不重发，当场向 agy 回 -32603，不留任何会话头和协议版本头；垫片把 `initialize`、`notifications/initialized`、`tools/list` 逐个串行处理，其他请求（含 `tools/call`）排在它们之后；只有 `initialize` 和 `notifications/initialized` 都在当前上游会话被接受（通知回非 2xx 也算失败）才算握手完成，收到新 `initialize`、通知失败，或 `initialize`、`tools/list` 遇可重试失败即作废；`tools/call` 失败只拒绝这一条，不作废已完成的握手，之后的调用照常发给主控。`notifications/initialized` 重发前先用 agy 最近一次的 `initialize` 静默重新开会话；`tools/list` 在握手未完成时，先在同一期限内静默重做 `initialize` 与通知、换上新会话头再发，重做遇不可重试失败或超时就在本地回 -32603、不发列表；都不向 agy 重复写 `initialize` 应答。`tools/call` 等其他请求在握手未完成时直接在本地回 -32603，不发给主控。分页列表的续页若遇上会话重建（旧会话的游标不再有效），垫片在同一期限内从新会话首页起重拉已交付过的页数拿到对应游标（重拉各页的工具名同样上报回环），再以 agy 原请求的 `id` 应答这一页；新会话页数不够时回空页。`tools/call` 不重发，以免重复执行有副作用的工具。环境变量 `CODA_MCP_RETRY_BUDGET_MS`（毫秒，正整数）设了时，发现与阶段二等待（原 10 秒）、垫片重试（原 5 秒；出借端把它写进 agy 的环境和 MCP 配置里每个垫片的 `env`）以及封装会话的宿主 MCP 发现（原 9 秒）和首轮等待（原 5 秒）都改用这个预算。封装会话的中继不走 HTTP，无此问题；它在打开阶段（宿主 MCP 退出、发现超时或失败）以带 `data: { code: 'service_unavailable', effects: 'none' }` 的 -32603 拒绝，可重开。
-- **工具执行**在借用方项目里。`initialize` 的 `friendMcpNames` 明确包含 `workspace` 时，根 MCP 必须列出至少一个 `workspace__` 工具。根拒权（-32601）、列完所有页仍无工作区工具或重试后仍不可用时，出借端以 `service_unavailable`、`effects: none` 拒绝初始化，不接收提示。显式名单不含 `workspace`（包括空名单）时不探测根。旧桥未传名单时仍探测根，拒权或没有工作区工具时省略工作区服务。出借端只向 agy 露出项目机 `tools/list` 实际列出的、名字以 `workspace__` 开头的工具（启动时沿分页问一次，瞬时失败同样在预算内退避重发，不再写死工具名）：只有前三个的旧项目机照常就绪，`workspace__bash_output`、`workspace__bash_stop` 及之后新增的 `workspace__` 工具自动露出，其余根工具（如 `remote_exec`）不露出。发现超时、持续 503 或回包无效时，初始化返回 `service_unavailable`。就绪按各页实际交付的工具累积判定：写进 agy 配置、工具非空的每个服务（`workspace` 和每个具名服务，如 `coda`）已发现的工具都经回环 `tools/list` 交给 agy，才算就绪（以垫片 `friend-mcp.mjs` 把 `tools/list` 应答写给 agy 之后向回环上报的工具名为准，主控回了什么不算；垫片只上报成功应答里实际写出的、名单内的工具）；没有任何服务有工具可列时不等 agy 列表，直接就绪。agy 在 `session/new`、`session/resume` 时（不必等 `session/prompt`，1.5.20 实测新建与恢复都如此）就启动全部服务并逐个 `initialize`、`tools/list`，出借端据此在这两个请求的应答之前等就绪，再留 150 ms 给 agy 异步登记，这次开会话从发出到选定会话（或失败、放弃）一直占着，期间再来的开会话请求以「Antigravity 会话不匹配」拒绝；预算 10 秒，超时则这次开会话失败为 `service_unavailable`（顶层 `data: {code: 'service_unavailable', effects: 'none'}`；同一请求 ID 不会再有第二条应答：它从开会话的在途表里移除并记为已放弃，agy 之后迟到的成功或错误应答都被丢弃，也不挡住之后的开会话），首个 `session/prompt` 前仍有同一道兜底，超时不把 prompt 交给 agy：Core 隔离入口回 -32603 并带 `data._meta.coda.failure: {kind: 'service_unavailable', input: 'not_accepted'}`（借用端按未接收输入重试），好友借用 v1 旧桥回 `service_unavailable`。封装会话在首个 `session/prompt` 前等 `coda` 的全部工具页交付，超时同样带 `not_accepted`。文件读写限项目内，命令默认人工审批，也可在会话中明确选择「跳过所有审批」。命令卡显示工作目录和执行结果。好友离线、MCP 未就绪或撤权时，会话说明原因；撤权中止连接和在途工具。
-- 已有 Antigravity 授权沿用原授权号，Magpie 的旧入口仍可用。
+- **终态错误与重试提示**：出借端（Core 隔离入口，`friend-runtime.mjs` 的 `openRun`）按本机入口同样的规则处理 agy 的 ACP 输出（`agent/turns.mjs`，复用 `failure.mjs`、`retry.mjs`、`background.mjs`）。单行 `⚠ NOT_FOUND (code 404): …` 之类的终态报错块（及个人额度用尽提示）在有进行中的 `session/prompt` 时暂存，回执 `end_turn` 到时改回 -32603 错误（5xx 和上述 1.11.4 所列的特定 404 带 `service_unavailable`，额度用尽带 `quota_exhausted`），不当作助手正文；暂存期间来了实质进展则原样放行，回执不是 `end_turn` 也放行，回执本身是错误则丢弃。单行 `⚠ API error (attempt N): …` 重试提示不转发。ACP 上没说话（无回复文字、无成功工具）就 `end_turn` 的一轮，若会话私有 `HOME` 下 `.gemini/antigravity-cli/brain/<会话>/.system_generated/logs/transcript.jsonl` 的最后一步是上游错误，同样改回错误；只读文件、不起轮询、读不到就照常 `end_turn`。这些提示只写 stderr，不碰 JSON-RPC 的 stdout。判据细则见「已知限制」的「隐藏的失败」。
+- **提供方工具的发现**：`initialize` 时按 `_meta.coda.providerMcpNames` 点名的提供方向项目机问一次工具列表（见下「项目机就绪」）。发现时带上服务在 `initialize` 应答里下发的 `mcp-session-id`（头名不分大小写），`text/event-stream` 应答按 `data:` 行取对应 `id` 的那条；`initialize` 的结果须带非空字符串 `protocolVersion`，每页列表须是带 `tools` 数组的对象、数组每项都须是名字合法的工具对象，否则按无效回包；`nextCursor` 缺省、`null` 或空串才算列完，其他非字符串按无效回包；列表超过 512 个工具或 8 页后仍有 `nextCursor` 按超出上限失败。瞬时失败在 10 秒内退避重发。环境变量 `CODA_MCP_RETRY_BUDGET_MS`（毫秒，正整数）设了时，这项发现（原 10 秒）以及封装会话的宿主 MCP 发现（原 9 秒）和首轮等待（原 5 秒）都改用这个预算。封装会话的中继不走 HTTP；它在打开阶段（宿主 MCP 退出、发现超时或失败）以带 `data: { code: 'service_unavailable', effects: 'none' }` 的 -32603 拒绝，可重开。
+- 已有 Antigravity 授权沿用原授权号；Magpie 等走好友旧流的入口只会收到上面那条更新提示。
+
+### 在 agent-layer 里出借（1.12.0 起）
+
+Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`）不再用「净室 + MCP 工具」：出借机在 [agent-layer](https://github.com/coda-console/agent-layer) 的 HVF 引擎里运行原版 `agy acp`（`layer guest -hardware -live-stdio`）。好友插件旧的 `antigravity/friend-runtime@1` 流见上「只走 Layer」。
+
+- **Layer 制品**：使用 agent-layer 发布的 darwin/arm64 制品，即 `make release` 产出的 `layer` 和 `manifest.json`（见 agent-layer README 的「发布制品」）。插件设置 `antigravity.layerPath` 填 `layer` 的绝对路径，`antigravity.layerSha256` 填清单中的 `artifact.sha256`。两项未设、文件缺失或摘要不符时不启动会话。
+  - 出借机这样取得制品：在 Apple Silicon Mac 上检出 agent-layer，在仓库根目录运行 `make release`（需要 Go、Xcode 命令行工具和 Python 3；不设 `LAYER_SIGN_IDENTITY` 时为 ad hoc 签名，带 Hypervisor 授权，脚本自己跑过 `selfcheck`）。产物在 `dist/release/`：`antigravity.layerPath` 填 `dist/release/layer` 的绝对路径（可以先复制到固定位置，摘要不变），`antigravity.layerSha256` 填 `dist/release/manifest.json` 里的 `artifact.sha256`（与 `shasum -a 256 layer` 一致）。
+  - 最低版本：agent-layer `12cfd0a`（需求分支 `req/9aa74111-58c4-49b9-b852-021b75751ea3` 的提交，合入主干后以合入后的版本为准）。下面的策略要用它放宽的 `anonMiB`、`pipeMiB`、长会话预算和补上的 sysctl；更早的 Layer 会在启动前拒绝这份策略（超出它的上限），会话起不来。
+- **就绪**：按出借会话实际经过的 Layer 路径判断，不沿用旧净室路径的结论。
+  - 模型目录探测先检查 Layer 制品，首选 `layer selfcheck --json`（`layer-selfcheck@1`）。只要它输出结构化报告，就以报告为准：退出 0 且 `engines.hvf.available` 为真才算可用，退出非零一律判为未就绪。未就绪原因按 `engines.hvf.reason` 区分：`not-built`、`hypervisor-unsupported`、`entitlement-missing`、`hypervisor-unavailable` 各有对应说明，其他情况报「Layer 自检未通过」。
+  - 程序被系统以 SIGKILL（137）结束时，报「未签名或签名已损坏」。自检超过 15 秒报「Layer 自检超时」；其他方式结束或输出无法解析的，报「Layer 自检没有给出报告」。这些情况都判为未就绪，不再看启动探针。
+  - 只有明确认出是旧 Layer 时才回退为一次启动探针：退出 1、stdout 为空，stderr 是不含 `selfcheck` 的 `layer: usage: …` 用法行。探针在 `guest -hardware` 下运行一次固定摘要的 `/usr/bin/true`。
+  - 制品不可用时，发布 `installed: false` 和 `catalog: {state: 'error', reason}`。
+  - 制品可用时，目录探测本身也在 Layer 中运行 agy，模型目录取自客体里的 agy。只有客体经取件桥取到令牌后，`credentials` 才是 `ready`。出借机有登录、但令牌没能经 Layer 路径送达时为 `error`，原因为「Layer 路径未取到登录令牌」。
+  - 此后账号资源变化时只复查本机登录，且仅限 Layer 制品未更换；换了制品就重新探测。
+- **项目机就绪**（1.15.0 起）：Layer 出借要求项目机的 backend 提供工作区的提供方工具（见下「工作区挂载」「命令」）。`initialize` 时、启动 Layer 之前，适配器先看 `_meta.coda.providerMcpNames`，再经同一条回调对点名的服务做 MCP 握手和 `tools/list`（与发现主控 MCP 同一套分页与重试）。backend 的 `tools/list` 按这次授权过滤：safe 档只列读取类（`files__stat`、`readdir`、`read`）和跟进已起进程的（`write`、`output`、`close`、`wait`、`signal`），按操作收紧的授权也会藏掉一部分。所以只这样判断，不要求 backend 加任何字段：
+  - 必须满足：点名了提供方，且列表里有 `files__stat`、`files__readdir`、`files__read`；列出了 `files__wait` 的，它的 `inputSchema.properties` 里必须有 `timeout`（backend `972f0b1` 起）。不满足就以 -32603 拒绝 `initialize`，`data: {code: 'invalid_state', effects: 'none'}`，消息为「项目机的 Coda 需要更新：……，不能借用在 Layer 里运行的 Antigravity」，中间写明缺的是提供方还是哪些工具（如 `files__wait.timeout`）。这是确定的拒绝，不是临时故障，不会重试；Layer 不启动。
+  - 列表里没有 `files__spawn`：按「这次授权不允许跑命令」处理，会话照常启动。之后 Layer 发来的 `spawn`，适配器直接回 EACCES，并在出借机日志记「Antigravity Layer 的进程启动没有转给项目机：这次授权不允许跑命令」，不去调项目机；agy 的命令得到 `permission denied`，会话继续。这个判断在会话开始时定下，会话中途改授权不会重新判断。提供方工具和进程工具是同一次交付合入 backend 的，没有哪个已发布的 backend 有提供方却没有进程工具，所以这样不会把真正的旧版本放进来。
+  - 其他工具（文件修改、`upload` 等）缺了不在这里判断：照常转给项目机，由它按档位回 EROFS 之类的错误。
+  - 列表本身取不到（网络、回调失败，退避重试 10 秒后仍失败）：以 `service_unavailable` 拒绝，可重开。
+  - 模型目录探测不经项目机，不做这项检查。
+- **策略**：模板 `agent/layer-policy.json` 随插件版本管理，每个会话实例化一份，写进会话私有目录 `layer/<时间>/policy.json`。实例化时填入 agy 的真实路径和 SHA-256，argv 为 `acp --disable-telemetry --dangerously-skip-permissions`，不带 `--agent` 预设。agy 的 HOME 用会话的私有目录 `home/`，以 `guest.hostDir` 直通并跨次保留，供恢复会话使用。另开回环（`guest.loopback`）等；内存和长会话预算见下「会话预算」。挂了工作区时用 `guest.exec` 规则（见下「命令」），没挂时仍用 `refuseFork`（两者不能同用）：钥匙串探测的 fork 都得到 EAGAIN，agy 改用文件存储。审计目录 `layer/<时间>/state` 每次新建，保留最近 8 份。
+- **网络**（1.14.0 起）：策略写 `guest.tcpDefault: "direct"`，agy 连的目标都由出借机直接拨号，不再逐个列出 Google 端点（登录态要的 `daily-cloudcode-pa`、`aicode`、`oauth2`、`www` 等 `googleapis.com:443` 照常直连），也不经出借机的 HTTP 代理。`guest.tcp` 只在有重定向时出现：测试用 `-tcp-direct` 把假模型或假 Google 的名字接到本机端口，其余目标仍直连；没有重定向时整项省略（Layer 不接受空列表）。需要 agent-layer `e484530` 及之后的 Layer。
+- **登录令牌**：不再写进 HOME。策略在 agy 的令牌路径声明虚拟凭据文件（`guest.credentials`），由适配器的 `credential-file@1` 取件桥（`agent/credential-bridge.mjs`，0700 Unix 套接字，X25519 + AES-256-GCM 信封）在客体首次读取时现读钥匙串或令牌文件供给，明文不落盘。HOME 里以前留下的令牌文件和 MCP 配置在启动前删除。令牌路径是 `home/.gemini/antigravity-cli/antigravity-oauth-token`，虚拟凭据文件叠在直通的 HOME 上，需要 agent-layer `158fa65` 及之后的 Layer。已用假令牌和本机 HTTPS Sink 实测：令牌经桥只取件一次；会话目录、审计和策略里都没有明文；agy 带着令牌请求了 `www.googleapis.com/oauth2/v2/userinfo` 和 `daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`。
+- **生命周期**：`initialize`、`session/new`、`session/prompt`、`session/cancel`、`session/set_config_option` 照转，`session/load` 转成 `session/resume`。会话的 cwd 在挂了工作区时是挂载根 `/workspace/view/ws`，没挂时是客体里的 `/workspace/view/tmp`。收尾时先关 agy 的标准输入让它自行退出，5 秒后仍未退出才发 SIGTERM。一收到 Layer 的退出状态，就立即以 -32603 回答所有在途请求：125 为「Layer 会话失败」，75 为「Layer 会话已挂起」；退出码为 0 但仍有请求未应答时为「Antigravity 已退出，没有应答这个请求」；被信号结束或 agy 自身的退出码另有各自的说明。`data.layer` 带退出码与信号。关闭取件桥和对本次审计运行 `layer verify` 都放在其后的后台收尾，不挡应答，结果只写进插件 stderr 日志。Layer 的诊断末行也只写进出借机的日志，不发给借用方；就绪原因同样不带 Layer 原话。
+- **工作区挂载**：`initialize` 的 `_meta.coda.providerMcpNames` 点名项目机的文件服务（backend 的 `coda.workspace-files`），借用会话的工作区（项目机的 checkout）挂成客体里的 `/workspace/view/ws`（`guest.mount`，提供方名 `workspace`），挂载根以外的项目路径在客体里都不存在。没点名的出借会话在开始时就被拒绝（见上「项目机就绪」）；只有不经项目机的模型目录探测不挂。私有 HOME 照旧是出借机本地的 `guest.hostDir`。挂了工作区时（1.17.0 起），适配器在回给 Core 的 `initialize` 应答里合并声明 `agentCapabilities._meta.coda.workspaceAccess = { mode: "provider-mount", root: "/workspace/view/ws" }`，`root` 就是 agy 的 cwd。项目机（backend `3cb4599` 起）据此给 agy 挂载版工作区指令：工作目录就是挂载，用原生工具读写，回复里引用项目机上的绝对路径；没有这个声明时项目机给的是「通过 workspace MCP」的指令，对 Layer 里的 agy 不对。没挂工作区（模型目录探测）时不声明；封装入口也不声明。需要 agent-layer `d867315` 及之后的 Layer。
+  - 适配器自己当提供方（`agent/files-provider.mjs`）：启动 Layer 前在 `/tmp/agy-*`（0700）里监听 Unix 套接字，经 `-provider workspace=<套接字>` 交给 Layer，只收一条连接。按 agent-layer `research/provider/README.md` 协议 1 应答：`hello` 当场答协议 1；`stat`、`readdir`、`read`、`create`、`commit`、`truncate`、`mkdir`、`unlink`、`rmdir`、`rename` 每个一对一转成项目机的 `files__<op>` 工具调用，参数原样，经现有的隔离运行时回调（`CODA_ISOLATED_MCP` → Core runtime-out → 项目机）送出；结果字段、`attr` 里的版本、`error`、`message`、`generation` 原样交回 Layer，`read` 的 base64 `data` 解成帧数据。适配器不解释 errno、不判断版本、不自造撤权事件；只有回调本身失败（503 以外的非 200、JSON-RPC 错误）时答 `EIO`，Layer 发来不认识的操作答 `ENOTSUP`，这两种和 `hello` 用最近一次见到的 `generation`。
+  - 分块：Layer 的一次 `read` 至多 1 MiB，项目机一次也至多 1 MiB，一对一转发。回调请求至多 1 MiB JSON，所以 `commit` 收齐 Layer 的续帧后，超过 512 KiB 的部分先按 512 KiB 一段用 `files__upload` 依次暂存，最后一段随 `files__commit`（带 `upload`）提交。
+  - 并发与阻塞：每类回调各有自己的额度，合计 16 个，正是 Core 隔离运行时一次收的回调数；同类的多出来就在适配器里排队。读输出（`output`）6 个、等结束（`wait`）2 个，合计 8 个，正是项目机同时收的长轮询数；写标准输入（含 EOF）2 个；`close`、`signal` 2 个；起进程（`spawn`）和文件操作 4 个。这样，推进在途进程的操作（读输出、写输入、关流、发信号）永远不会被等结束的 `wait`、等审批的 `spawn` 或文件提交占掉额度，两头的上限也都不会因适配器自己的调用而拒绝。`wait` 不固定占位：每次都带 `timeout: 1000`（毫秒）发出，进程一秒内没结束，项目机就回 `EAGAIN`（带 generation，不取走结束状态），适配器让出位子、排到同类队尾再问。已经结束的进程轮到就立即返回，所以无论有多少长驻进程（开发服务之类）在跑，其他进程的结束状态都能拿到，也不必为轮转去取消在途的 `wait`（那样可能丢掉退出码）。重试时都先让出位子再退避。输出流共用 6 个额度：同时有 6 条以上没有数据的流在等时，其余流要等其中之一有数据或结束（agy 的命令每条只有一条输出流）。等审批之类的长阻塞照常挂着，适配器不设超时：环回回调用 `node:http` 发（`agent/callback.mjs`），不用 fetch，因为 fetch 会在 300 秒内没收到响应头时截断请求；只有显式取消会结束它。重试：出借端入口满、回 HTTP 503 时，请求还没派发，什么操作都按 50 毫秒起、每次加倍、最长 2 秒退避后原样重发，直到执行或被取消。项目机因名额满回 `EAGAIN` 时，`output`、`wait` 等操作同样重试；`spawn` 不重试，因为它的 `EAGAIN` 是审批通过之后才因进程数满而拒绝的，再发一次就要人再批一次，所以原样交给 Layer，客体的 fork 或 spawn 得到 EAGAIN。
+  - 取消与收尾：Layer 的 `cancel` 中止对应回调的 HTTP 请求，Core 据此向项目机发 `mcpCancel`，被取消的请求答 `ECANCELED`（协议允许答或不答，Layer 忽略）。ACP `session/cancel` 转给 agy 之前，先结束这一轮的文件操作和还没起来的进程（`spawn`，含等审批的）：排队的直接答 `ECANCELED`，在途的中止回调、把取消传到项目机后也答 `ECANCELED`，还在收续帧的提交丢掉已收的数据，收齐后答 `ECANCELED`。这些操作此后都不会再派发到项目机，之后的新操作照常转发。已经起来的进程，它的 `write`、`output`、`close`、`wait`、`signal` 不因取消中断：项目机在这一轮取消时结束这一轮起的进程（backend 的 `bridge.end({turn})`），结束状态照实经 `wait` 交回。Layer 退出或连接断开时，对已起来、还没 `wait` 到结束的进程各发一次带 `group` 的 `signal SIGKILL`，再中止在途回调；会话结束时关掉监听和连接，同样收尾。项目机的撤权、换档和连接换代由它的 `generation` 和 `ESTALE`／`EACCES`／`EROFS` 体现，原样到 Layer；换代时旧代的进程由项目机结束。
+  - cwd 在挂载根（1.14.0 起）：agy 每轮开头在 cwd 下并发探测 `GEMINI.md`、`AGENTS.md`、`.agents/` 等，这些都经提供方问项目机，所以会读到项目里的 `AGENTS.md`、`GEMINI.md`。阻塞在提供方上的客体线程不再计入 Layer 的活动线程上限，需要 agent-layer `e484530` 及之后的 Layer。agy 自己的文件工具（`read_file`、`edit_file`）只收绝对路径 `/workspace/view/ws/…`；相对路径用在它的命令里，命令的工作目录就是项目根。
+  - 已实测（`test/plugins/antigravity/layer-files.test.mjs`，真实 Layer `d867315`，1.14.0 起用 `5761e81`、1.15.0 起用 `12cfd0a` 重跑 + 原版 agy + 离线假模型）：agy 用 `read_file` 读工作区文件，用 `edit_file` 改文件并提交到项目机；提交途中另有写入时审计记 `mount-commit conflict`，agy 在 `close` 上拿到 EBUSY；safe 档 `open` 拿到 EROFS；撤权后读写都是 ESTALE。agy 1.5 没有原生的列目录工具，列目录另用 Layer 里的 `/bin/ls` 经同一挂载分页验证。另对 backend `9594e20` 的真实回调实现（`isolatedCallback` + `openRemoteMcp`）跑通读、改、提交。
+- **命令**（1.14.0 起，挂了工作区时）：agy 的命令工具用 `zsh -c` 在终端上跑命令。策略的 `guest.exec` 规则决定客体每次 exec 去哪里（语法见 agent-layer README「远程执行（`guest.exec`）」：按顺序取第一条命中的，`path` 精确匹配，`prefix` 按前缀，都不中用 `default`）。交给项目机的，由适配器按提供方协议 1 的进程操作转成项目机的命令工具，项目机的命令管理器和审批照常管它们。需要 agent-layer `645cd2d` 及之后的 Layer。规则和理由都写在模板里（每条的 `why` 在实例化时去掉）：
+
+  | 程序 | 动作 | 理由 |
+  | --- | --- | --- |
+  | `/usr/bin/security` | 拒绝，`EAGAIN` | agy 的钥匙串探测。出借机的钥匙串不给客体，也不交给项目机；EAGAIN 让 agy 改用文件令牌（即虚拟凭据），与原 `refuseFork` 结果相同 |
+  | `/workspace/view/ws/` 下 | 项目机 | 工作区里的程序属于项目 |
+  | `/workspace/view/` 下其余 | 客体映像 | agy 本体、私有 HOME、临时区里的程序只在客体里跑，不交给项目机。只有 `guest.programs` 声明过的能跑；agy 1.5.20 用不到，所以一个也没声明 |
+  | `/bin/zsh`、`/bin/bash`、`/bin/sh` | 项目机 | agy 用 zsh 跑命令；写成精确规则，客体按 `PATH` 能找到它们 |
+  | 其余（git、构建工具等） | 项目机 | 项目命令，按项目机的 `PATH`、审批和档位执行 |
+
+  - 环境：只把 agy 给命令设的 `TERM`、`LANG`、`PAGER`、`GIT_PAGER` 传过去（`exec.env.inherit`），叠在项目机为项目准备的环境上；客体的 `HOME`、`TMPDIR` 等不传。客体另加 `PATH=/bin:/usr/bin`，只为让 agy 找到 zsh，不传给项目机。
+  - 操作映射（一对一，经同一条 `CODA_ISOLATED_MCP` 回调）：`spawn` → `files__spawn`（`cwd` 相对挂载根，项目根为空串；程序路径在挂载内时同样换算成相对 checkout 根的路径，例如 `/workspace/view/ws/bin/tool` 送 `bin/tool`，挂载根取自 Layer `hello` 里的 `root`；挂载外的绝对路径照原样。backend `0b87863` 起按 `cwd` 同一套根锚定规则解析）；`write` → `files__write`（Layer 一帧至多 1 MiB，超过 512 KiB 时按 512 KiB 依次写，全部收下才答；`eof` 原样）；`output` → `files__output`（base64 `data` 解成帧数据，`eof` 原样）；`close` → `files__close`；`wait` → `files__wait`（带 `timeout: 1000`，`exit` 或 `signal` 原样；需要 backend `972f0b1` 起支持 `timeout`，开始时核对）；`signal` → `files__signal`。errno、`generation`、退出状态原样交回 Layer。
+  - 终端：项目机目前不提供真终端（`pty` 回 ENOTSUP，而且是审批之后才判），agy 的命令却都要终端，失败后也不退回管道。所以带 `pty` 的 spawn 在项目机上按管道执行：适配器把它改成 `stdin`、`stdout` 管道加 `stderr: "stdout"`，窗口大小不传。客体这边不变：agy 照样拿到终端设备，Layer 把这一条输出流原样写回去，命令输出原样回到 agy。项目机那边的命令看到的不是终端：`isatty` 为假，颜色和分页一般自动关掉，没有行规程，交互式程序（要终端的编辑器、分页器、密码提示等）不可用。项目机提供真 PTY 是后续项。
+  - 已实测（`test/plugins/antigravity/layer-commands.test.mjs`，真实 Layer `5761e81`，1.15.0 起用 `12cfd0a` 重跑 + 原版 agy 1.5.20 + 离线假模型，项目机为按 backend `4fbd277` 契约实现的假项目机）：`ls`、`echo`、写文件再 `cat` 的输出和退出码回到 agy；失败命令的非零退出码回到 agy；manual 档等审批时进程不起，批准后照跑，拒绝时 agy 得到 `permission denied`，等审批时取消这一轮则 `spawn` 被撤回（审计 `remote-spawn cancelled`），进程从未起来；safe 档拒绝启动；约 1.3 MB 的输出分多次 `output` 完整到达；每类进程调用各先被入口 503 拒一次、`output`／`wait` 再被 `EAGAIN` 拒一次，输出不丢不重、退出码不变；钥匙串探测审计为 `exec-refuse /usr/bin/security e35`，agy 照常继续。另用 C 探针（`posix_spawn` 两端管道）验证 2.5 MiB 的标准输入和输出经真实 Layer 按序完整往返，期间进程调用间歇被 `EAGAIN`／503 拒绝；客体直接 `posix_spawn` 工作区里的脚本 `/workspace/view/ws/tool`，项目机（checkout 在别的目录）收到 `tool`，在 checkout 根下跑通（这个 Layer 每次 `write` 只送客体管道里的 64 KiB，512 KiB 分段由 `files-provider.test.mjs` 按协议帧验证）。对 backend `972f0b1` 的真实回调实现（`isolatedCallback` + `openRemoteMcp` + 命令管理器，`CODA_TEST_CODA_BACKEND` 指向它）的对照组（1.15.0 起不再跳过，用 Layer `12cfd0a` 跑）：开始时的提供方核对经它的 `tools/list` 通过；safe 档下它不列 `files__spawn`，会话照常启动，`read_file` 读到工作区文件，agy 的命令在出借端就拿到 EACCES（审计 `remote-spawn e13`，backend 没收到 `files__spawn`），之后照常读文件；客体直接起 `/workspace/view/ws/tool`，在 checkout 根下跑通；命令在真实 checkout 里跑，退出码回到 agy；命令等一个放行文件，测试看到它的 `files__wait` 两次在 1 秒超时上回 `EAGAIN` 之后（在第二次应答发出前）才放行，放行后至多 10 次 `wait`（每次 1 秒超时）之内拿到退出码 0，之前的都是 `EAGAIN`（命令 30 秒没等到放行就自己结束并报出来；1.16.0 起按这个有界次数判，连跑 20 次通过）；命令里用相对路径读改 `notes.txt`，`read_file` 读到改后的内容，再 `git commit`；取消正在跑命令的一轮，结果是 `cancelled`，backend 结束这一轮的进程，同一会话的下一轮照常完成。适配器层（`files-provider.test.mjs`）另验证：两个长驻进程的 `wait` 在途时，第三个进程退出后一秒内拿到退出码（等两个 `wait` 都到项目机用显式条件加 5 秒兜底，整条 30 秒超时，连跑 20 次不挂）；十个进程各写 3 MB（项目机每条流只缓存 1 MiB）且先发了 `wait`，同时还有六个等审批的 `spawn`，另一个进程要读 2 MiB 输入后再写回，全部完成；审批通过后项目机回 `EAGAIN` 的 spawn 原样交回，只批一次。
+  - 已实测（1.16.0 起，同上的真实 Layer `12cfd0a` + 原版 agy + 离线假模型 + 假项目机）：manual 档项目机把 `spawn` 压着审批 12 秒（超过旧好友流 MCP 回调的 10 秒硬上限）再批准，命令照跑，输出和退出码回到 agy，中途没有任何调用被放弃；命令先 15 秒没有输出再输出并以 4 退出，`output` 一直等着、`wait` 按 1 秒超时反复回 `EAGAIN`，agy 等满 10 秒（`WaitMsBeforeAsync` 的上限）把它转后台，命令结束时 agy 向模型报出输出和退出码 4；撤权时项目机结束这次授权的进程，正在跑的命令被收尾，agy 收到它结束，之后的命令在 Layer 查工作目录时就拿到 ESTALE（`no such directory`，项目机没收到 `spawn`；文件读写的 ESTALE 见上「工作区挂载」，项目机直接收到的 `spawn` 回 ESTALE 由 `files-provider.test.mjs` 验证），会话照常以 0 结束，不是 125；换代（档位、策略变了，代数加一）后，基于旧代版本的 `edit_file` 提交回 ESTALE、文件不变，旧代的进程被结束；在途操作收尾后，在新代用旧代的进程句柄再问回 ESRCH（项目机已遗忘它），用旧代的文件版本再读回 ESTALE，之后新代下的改文件和命令都照常。假项目机按 backend `972f0b1` 的 `expire` 处理旧代进程：关它的输入输出、结束进程，旧代进程的输出读到 EOF，结束照实报一次后遗忘；撤权用例等到 `started` 确实经回调交出后才撤权（不靠固定等待，连跑 20 次通过）。
+- **MCP**：Layer 模式不向客体注入任何 MCP，`initialize` 里点名的 `friendMcpNames` 不再发现，开会话的应答里 `friendMcpNames` 为空。`CODA_ISOLATED_MCP` 只承载工作区挂载的文件和进程回调。1.16.0 起旧的「净室 + MCP」注入代码已删除。1.11.5～1.11.6 的「净室实验」（`antigravity.cleanroom` 等设置、`agy-cleanroom` 入口、插件本机 MCP 端点与它的发布门禁）也一并去掉，这几项设置不再生效。
+- **会话预算**（1.15.0 起）：预算都按单个 Layer 进程（一次出借会话）累计。模板显式写出下面的取值，每项的理由写在模板的 `limits` 里（实例化时不进策略）。参考用量是本插件用 Layer `12cfd0a` 实测的：原版 agy、离线假模型，每轮一条约 3 MB 输出的命令（`seq 1 450000`），7 轮共约 18 万次调用、8.4 万次退出、1.2 万 eventWork、管道 18 MB、在用页峰值约 283 MB；agy 空闲时也按墙钟消耗，每秒约 67 次调用、33 次退出、411 eventWork。
+
+  | 项 | 取值 | Layer 上限 | 理由 |
+  | --- | --- | --- | --- |
+  | `guest.anonMiB` | 512 | HVF 512 | HVF 允许的最大值。agent-layer 实测 16 轮同样的命令峰值约 405 MiB；原来的 256 在第二轮就用尽 |
+  | `guest.pipeMiB` | 16384 | 65536 | 约 5,000 轮每轮 3 MB；默认 8 MiB 第三轮就用尽 |
+  | `guest.hardware.calls` | 200,000,000 | 2^31 | 约 8,000 轮，或空闲约 34 天 |
+  | `guest.hardware.exits` | 400,000,000 | 2^32 | 约 3 万轮，或空闲约 140 天 |
+  | `guest.eventWork` | 1,073,741,824（2^30） | 2^30 | 空闲每秒约 411，7 天约 2.5 亿，留约 4 倍 |
+  | `guest.stdioMiB` | 1024 | 1024 | ACP 每个方向；上面那种命令每轮约 23 KB |
+  | `-timeout` | 168h | 不设上限 | 出借运行时可以开着跨过一个工作周，空闲也不结束；会话由运行时关闭结束 |
+
+  `guest.steps` 只计软件引擎，出借只跑 HVF，不设。哪一项用尽时 Layer 仍以 125 结束会话（借用方收到「Layer 会话失败」），出借机日志里的 Layer 诊断末行写明是哪一项、用了多少、上限多少。
+- **系统层缺口**（Layer `12cfd0a` 起不再结束会话）：读策略没声明的路径，agy 拿到 ENOENT（审计 `undeclared`），会话继续；明确拒绝的为 EACCES，经过普通文件的为 ENOTDIR。取消一个正在跑命令的轮次时，agy 查进程树用的 `kern.proc.pid`、`kern.proc.all` 由 Layer 按 Darwin 语义回答，这一轮回 `cancelled`，同一个 Layer 进程接着完成下一轮，项目机那边这一轮的进程被收尾。已实测（`layer-commands.test.mjs`）：取消后下一轮照常完成；每轮约 3 MB 输出连跑 6 轮再跑一轮小命令，会话不中断，审计 `exit-0`；`read_file` 读 `/opt/…` 拿到 `file does not exist`，下一轮照常读工作区文件。把策略退回原来的取值（`anonMiB` 256、默认管道、旧的调用与事件预算）时，同一条多轮用例在第二轮以 125（`guest page allocation limit`）结束；只去掉 `pipeMiB` 时在第三轮以 125（`guest pipe transfer limit`）结束。
+- **仍有的限制**：`stdioMiB` 已是 Layer 的上限，ACP 往返每个方向累计 1 GiB 后会话以 125 结束；在用匿名页以 HVF 的 512 MiB 为顶，agy 自身的内存随会话变长持续增长时仍可能用尽。两种情况都可以用 `session/load` 在新的 Layer 进程里接着这个会话。
 
 更多见[好友插件](../friends/README.md#把-agent-借给好友)。
 

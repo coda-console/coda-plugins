@@ -40,10 +40,10 @@ function plugin(t, scenario, { agents, missing = false } = {}) {
 const passed = (data, subject, level, rule) => data.results.some(result =>
   result.level === level && result.subject === subject && result.status === 'pass' && result.rule === rule);
 
-function bothPassed(data, id) {
+function bothPassed(data, id, entries = ['packaged', 'isolated']) {
   assert.equal(data.summary.fail, 0);
   assert.equal(data.summary.unverified, 0);
-  for (const entry of ['packaged', 'isolated']) {
+  for (const entry of entries) {
     for (const [level, rules] of [
       ['sealed-boundary', ['sealed.mode', 'sealed.tool.roundtrip', 'sealed.cancel', 'sealed.revocation', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup',
         ...entry === 'isolated' ? ['sealed.mcp.readiness'] : []]],
@@ -59,7 +59,7 @@ function bothPassed(data, id) {
   for (const prefix of ['新会话 /plan', '新会话 多行 /plan 与 /Users/foo', '冷恢复 /plan'])
     assert.ok(slash.some(item => item.message.startsWith(prefix)), prefix);
   // The named service that stays down is a clean room of its own, with its network and cleanup audited like the others.
-  for (const rule of ['sealed.mcp.readiness', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup'])
+  if (entries.includes('isolated')) for (const rule of ['sealed.mcp.readiness', 'sealed.mcp.access', 'sealed.network', 'sealed.cleanup'])
     assert.ok(passed(data, `${id} (isolated outage)`, 'sealed-boundary', rule), `isolated outage missing ${rule}`);
 }
 
@@ -229,7 +229,7 @@ test('real pi isolated entry passes sealed white-label checks without login or q
     assert.ok(data.results.some(item => item.subject === 'pi (isolated business)' && item.rule === 'sealed.slash' && item.message.startsWith(prefix)), prefix);
 });
 
-for (const [plugin, id] of [['codex', 'codex'], ['claude', 'claude-sdk'], ['antigravity', 'antigravity']])
+for (const [plugin, id] of [['codex', 'codex'], ['claude', 'claude-sdk']])
 test(`real ${plugin} packaged and isolated entries pass sealed without login or quota`, { timeout: 180_000 }, async () => {
   const data = await check('plugins/' + plugin);
   bothPassed(data, id);
@@ -242,4 +242,22 @@ test(`real ${plugin} packaged and isolated entries pass sealed without login or 
     for (const prefix of ['新会话 多行 /plan 与 /Users/foo', '冷恢复 /grill-me', '冷恢复 /Users/foo'])
       assert.ok(data.results.some(item => item.subject === subject && item.rule === 'sealed.slash' && item.message.startsWith(prefix)), prefix);
   }
+});
+
+// Antigravity's isolated entry lends agy in agent-layer, which the layer-* integration tests accept (CODA_TEST_AGY_LAYER): the gate
+// drives only its packaged entry through the clean room, and holds the isolated one to refusing, before any Layer, a project machine
+// that offers no provider.
+test('real antigravity packaged entry passes sealed without login or quota; its isolated entry refuses to start without a provider', { timeout: 180_000 }, async () => {
+  const data = await check('plugins/antigravity');
+  bothPassed(data, 'antigravity', ['packaged']);
+  const subject = 'antigravity (packaged business)';
+  for (const rule of ['sealed.image.prompt', 'sealed.image.result', 'sealed.reload', 'sealed.tool.result'])
+    assert.ok(passed(data, subject, 'sealed-model', rule), subject + ' missing ' + rule);
+  assert.ok(passed(data, subject, 'sealed-boundary', 'sealed.revocation'));
+  for (const prefix of ['新会话 多行 /plan 与 /Users/foo', '冷恢复 /grill-me', '冷恢复 /Users/foo'])
+    assert.ok(data.results.some(item => item.subject === subject && item.rule === 'sealed.slash' && item.message.startsWith(prefix)), prefix);
+  const isolated = data.results.filter(item => item.subject.startsWith('antigravity (isolated'));
+  assert.deepEqual(isolated.map(({ subject, level, rule, status }) => ({ subject, level, rule, status })),
+    [{ subject: 'antigravity (isolated)', level: 'sealed-boundary', rule: 'sealed.provider', status: 'pass' }]);
+  assert.match(isolated[0].message, /提供方.*未启动 Layer/);
 });

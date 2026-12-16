@@ -61,10 +61,10 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     if (result?.installed !== undefined) readiness.installed = result.installed;
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
-    if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
-    // What else the discovery has to say of the agent (the readiness has no field of its own for it) goes with the catalog's reason.
-    if (result?.notice) catalog.reason = [catalog.reason, result.notice].filter(Boolean).join('；');
+    if (result?.reason) catalog.reason = result.reason;
+    else if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
     const credentials = { state: result?.credentials ?? 'error' };
+    if (result?.credentialsReason) credentials.reason = result.credentialsReason;
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     const status = { ...readiness, credentials, catalog };
     const snapshot = JSON.stringify(status);
@@ -191,12 +191,9 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     if (type === 'ADDED' && previous === undefined) return; // Initial snapshot.
     if (entry.plugin === coda.plugin.id) changed();
   }, { scope: 'local' }) : null;
-  // So is a change of the plugin's settings (one may change what the discovery has to say).
-  const settings = discoverCatalog && schema === 0 ? coda.settings.onChange(changed) : null;
   probeCatalog();
   return () => {
     watcher?.dispose();
-    settings?.dispose();
     catalogStop.abort();
     clearTimeout(timer);
     forget.dispose();

@@ -138,6 +138,12 @@ test('initialize and cold catalog collection run without MCP in private homes an
   assert.deepEqual(f.host(), []);
 });
 
+// Only the Layer's lent session works in a mount: the packaged entry declares no workspace access, named provider or not.
+test('the packaged entry\'s initialize declares no workspace access', async t => {
+  const { result } = await fixture(t).start().ask('initialize', { ...hello, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
+  assert.equal(result.agentCapabilities._meta?.coda?.workspaceAccess, undefined);
+});
+
 for (const packaged of [false, true]) test(`sealed open uses the ${packaged ? 'dist role' : 'source'} shim and delivers all tool pages`, async t => {
   const f = fixture(t, { coldLists: packaged ? 1 : 0, pageDelay: 300, callMcp: true });
   const { ask } = await initialized(f);

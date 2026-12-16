@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -483,6 +483,48 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
   if (boundary.ok && model.ok) boundary.pass('sealed.cleanup', outage ? '进程组已退出，净室目录已清除' : '首轮与冷恢复进程组已退出，净室目录已清除');
 }
 
+// Antigravity's isolated entry lends agy in agent-layer, its workspace a mount the project machine's provider serves: the clean room's
+// MCP fixtures do not drive it (the Layer lending is accepted by the layer-* integration tests, CODA_TEST_AGY_LAYER). What is held
+// here: offered no provider, initialize is refused, saying it needs one, and no Layer starts. A stand-in artifact, configured with
+// its digest, the agy found and a login (the OS lookups faked) would let a start get as far as it; it records being run.
+async function checkProviderRequired(context, agent, boundary) {
+  const workspace = context.workspace({ cleanHome: true });
+  const { env, cwd } = workspace, area = dirname(cwd);
+  try {
+    const agy = (await bindTools(context, workspace)).get('agy');
+    if (!agy?.file) return boundary.fail('sealed.tool', `缺少必需工具 agy：${agy?.problem ?? '清单未声明'}`);
+    const layer = join(area, 'layer'), started = join(area, 'layer-started');
+    writeFileSync(layer, `#!/bin/sh\n: > '${started}'\n`, { mode: 0o755 });
+    const login = join(env.HOME, '.gemini/antigravity-cli');
+    mkdirSync(login, { recursive: true });
+    writeFileSync(join(login, 'antigravity-oauth-token'), JSON.stringify({ auth_method: 'oauth-personal', token: { refresh_token: 'fake-local-only' } }));
+    const directory = join(area, 'session');
+    mkdirSync(directory, { mode: 0o700 });
+    Object.assign(env, {
+      CODA_PLUGIN_SETTINGS: JSON.stringify({ ...JSON.parse(env.CODA_PLUGIN_SETTINGS), 'antigravity.layerPath': layer,
+        'antigravity.layerSha256': createHash('sha256').update(readFileSync(layer)).digest('hex') }),
+      CODA_TOOLS: JSON.stringify({ agy: realpathSync(agy.file) }),
+      CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: 'http://127.0.0.1:9/callback',
+      SEALED_PRELOAD: fileURLToPath(new URL('../../../test/plugins/antigravity/packaged-login-fixture.mjs', import.meta.url)),
+    });
+    const command = agent.isolated.command.replace('"$CODA_NODE"', '"$CODA_NODE" --import "$SEALED_PRELOAD"');
+    const proc = new AgentProcess({ command, ...workspace, start: context.processes.spawn.bind(context.processes) });
+    try {
+      const { error } = await proc.request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities(),
+        _meta: { coda: { friendMcpNames: [] } } }, { timeout: TIMEOUT });
+      if (!error) boundary.fail('sealed.provider', '没有提供方时 initialize 没有被拒绝');
+      else if (!error.message?.includes('提供方')) boundary.fail('sealed.provider', `没有提供方时 initialize 的拒绝没有写明需要提供方：${error.message}`);
+      else if (existsSync(started)) boundary.fail('sealed.provider', '没有提供方时仍启动了 Layer');
+      else boundary.pass('sealed.provider', `没有提供方时 initialize 被拒绝（${error.message}），未启动 Layer`);
+    } finally {
+      await proc.closeInput(3000);
+      await context.processes.stop(proc.child);
+      proc.child.stdout.destroy();
+      proc.child.stderr.destroy();
+    }
+  } finally { rmSync(area, { recursive: true, force: true }); }
+}
+
 export async function checkSealed(context, { agentId }, report) {
   const agents = (context.manifest.contributes?.agents ?? []).filter(agent => agentId === undefined || agent.id === agentId);
   if (!agents.length) report.scope('sealed-boundary', agentId).fail('sealed.entry', '清单没有匹配的 Agent');
@@ -492,6 +534,11 @@ export async function checkSealed(context, { agentId }, report) {
     for (const entry of entries) {
       const subject = `${agent.id} (${entry})`;
       const boundary = report.scope('sealed-boundary', subject), model = report.scope('sealed-model', subject);
+      if (agent.id === 'antigravity' && entry === 'isolated') {
+        try { await checkProviderRequired(context, agent, boundary); }
+        catch (error) { boundary.fail('sealed.check', error.message); }
+        continue;
+      }
       try { await checkEntry(context, agent, entry === 'packaged', boundary, model); }
       catch (error) { boundary.fail('sealed.check', error.message); }
       const business = ['codex', 'claude-sdk', 'antigravity', 'pi'].includes(agent.id);
