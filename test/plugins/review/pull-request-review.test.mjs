@@ -386,3 +386,25 @@ test('someone else\'s pull request is re-reviewed whole: the full diff again, wi
   assert.ok(prompt.includes('"旧的错"') && prompt.includes('resolutions 字段'));
   assert.doesNotMatch(prompt, /只评它到/);
 });
+
+test('simple reviews by URL count each completed review even without a PR event', t => {
+  const f = fixture(t);
+  const view = { number: 7, url: URL_7, headRefOid: f.base, baseRefOid: f.base, baseRefName: 'main' };
+  let last = {};
+  for (let round = 1; round <= 3; round++) {
+    const done = f.run([scripts('review')], { PR: URL_7, VIEW: JSON.stringify(view), REVIEWER: JSON.stringify(f.row), LAST: JSON.stringify(last) });
+    assert.equal(done.code, 0, done.said);
+    assert.equal(done.out.count, String(round));
+    assert.ok(f.prompt().includes(`该 PR 的第 ${round} 次评审`));
+    last = done.out;
+  }
+});
+
+test('third foreign review compares the previous diff as data without checking out either head', t => {
+  const f = fixture(t), before = 'e'.repeat(40);
+  const done = f.review({ PULL_REQUEST: JSON.stringify(f.event), LAST: JSON.stringify({ count: '2', head: before, open: '[]' }), DIFF });
+  assert.equal(done.code, 0, done.said);
+  assert.ok(!done.calls.some(c => c.name === 'git'));
+  assert.match(f.prompt(), /<<<(PR-OLD-DIFF-[0-9a-f]{8})\nDIFF OF ANOTHER VERSION\n\1>>>/);
+  assert.ok(f.prompt().includes(`对照上次提交 ${before} 与本次提交的两份改动确定增量`));
+});

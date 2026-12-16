@@ -56,7 +56,10 @@ const tryMerge = tip => {
 const removeTemp = () => { if (git('ls-remote', '--heads', 'origin', `refs/heads/${state.temp}`)) git('push', 'origin', '--delete', `refs/heads/${state.temp}`); };
 
 // 评审账本（README.md「评审」）：state.findings 只记必须修，编号 #1、#2……，之后几轮沿用；status 为 open、resolved、withdrawn、superseded（完整评审作废）、
-// declined（主 Agent 在退回意见里定了不改，流程自己关掉，不再交评审者）。state.reviewed 是上次评成的 head，换人或合并需求分支时清掉（到下一次评成为止都是完整评审），state.outcome 是这次交付的评审结果，state.notes 是历次退回意见。
+// declined（主 Agent 在退回意见里定了不改，流程自己关掉，不再交评审者）。state.reviewed 是上次评成的 head，前两次评审遇到换人或合并需求分支时清掉，state.outcome 是这次交付的评审结果，state.notes 是历次退回意见。
+// 第 3 次起即使换人或合并，也要保留上次评成的提交和仍未关闭的 must。
+const reviewRound = () => (state.round ?? 0) + 1;
+const resetReview = () => { if (reviewRound() < 3) delete state.reviewed; };
 const FLAG = { contract: '对外契约', scope: '任务范围' };
 const flat = text => String(text ?? '').replace(/\s*[\r\n]+\s*/g, ' ');
 const open = () => (state.findings ?? []).filter(f => f.status === 'open');
@@ -178,17 +181,21 @@ switch (action) {
     break;
   }
   // 检查通过：记下检查，定这次评审的范围。主 Agent 退回修改之后是复评：base 是上次评过的 head，previous 带还没关的必须修；
-  // 其余（第一次、换人、合并需求分支之后）评需求分支 head 到这次交付的全部改动。
+  // 第 3 次起总是复评。轮次随已有验证传给评审者，任务书里的退回次数不能用来推算轮次。
   case 'gate-passed': {
     state.checks = { head: state.executor.head, runs: JSON.parse(env.RUNS) };
     state.failures = [];
     state.feedback = '';
-    const again = Boolean(state.rereview && state.reviewed);
+    const round = reviewRound();
+    const again = Boolean(state.reviewed && (state.rereview || round >= 3));
     state.full = !again;
     output('base', again ? state.reviewed : state.tip);
     output('head', state.executor.head);
     output('task', state.leadDirectReview ? '' : reviewTask());
-    output('checks', checksText(state.checks, state.executor.head));
+    const scope = round < 3 ? '' : again
+      ? `仅核对未关闭的旧 must 和最新增量引入的回归。用 git diff ${state.reviewed} ${state.executor.head} 对照两版，排除需求分支 ${state.tip} 自身的改动。增量以外的新发现最多算 nit。`
+      : '没有上次评成的提交，无法确认最新增量，不新增 must。';
+    output('checks', `这是同一块的第 ${round} 次评审。${scope}\n${checksText(state.checks, state.executor.head)}`);
     output('previous', again ? JSON.stringify(open().map(({ id, level, kind, title, location, detail }) => ({ id, level, kind, title, location, detail }))) : '');
     save();
     break;
@@ -208,7 +215,7 @@ switch (action) {
       for (const { level, kind, title, location, detail } of findings.filter(f => f.level === 'must')) ledger.push({ id: `#${ledger.length + 1}`, level, kind, title, location, detail, status: 'open' });
       // 新的评审结论到了：之前带问题放行的理由针对的是旧结论，作废，合入前按这次的结论重新决定。
       delete state.overrideReason;
-      state.round = (state.round ?? 0) + 1;
+      state.round = reviewRound();
       const report = join(env.CODA_ARTIFACTS, `review-${state.round}.md`);
       writeFileSync(report, env.REPORT);
       state.reviewed = head;
@@ -260,8 +267,8 @@ switch (action) {
     else {
       state.feedback = choice === 'sync' ? `${syncText(state.branch)}${note.trim() ? `\n\n主 Agent 的备注：\n${note}` : ''}` : note;
       if (choice === 'land' && unresolved) state.overrideReason = note.trim();
-      // 换人从需求分支 head 重做、合并需求分支会带进别的块：之后的评审都是完整评审，直到有一次评成。
-      if (choice === 'sync' || choice === 'swap') delete state.reviewed;
+      // 换人或合并需求分支后，前两次评审重新看整块。
+      if (choice === 'sync' || choice === 'swap') resetReview();
     }
     save();
     output('route', blocked ? 'review' : choice === 'sync' ? 'revise' : choice);
@@ -316,7 +323,7 @@ switch (action) {
       // 合并后的树和需求分支 head 的树相同：交付没有可合入的内容，不生成空提交，交回执行者。
       if (merged.tree && merged.tree === git('rev-parse', `${tip}^{tree}`)) {
         state.feedback = `这次交付相对需求分支 ${state.branch} 没有改动，没有可以合入的内容：先对照需求分支确认这一项的改动都已提交到当前分支，补上后再回报。`;
-        delete state.reviewed;
+        resetReview();
         save();
         output('route', 'sync');
         break;
@@ -330,7 +337,7 @@ switch (action) {
     }
     if (!commit) {
       state.feedback = syncText(state.branch, files);
-      delete state.reviewed;
+      resetReview();
       save();
       output('route', 'sync');
       break;
