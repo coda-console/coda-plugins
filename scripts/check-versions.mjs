@@ -23,7 +23,7 @@ export function checkVersions(base, cwd = process.cwd()) {
     return result.stdout;
   };
   const fork = git('merge-base', base, 'HEAD').trim();
-  const changed = new Set(git('diff', '--name-only', fork, 'HEAD', '--', 'plugins/').split('\n')
+  const changed = new Set(git('diff', '--name-only', '-z', fork, 'HEAD', '--', 'plugins/').split('\0')
     .map(path => /^plugins\/([^/]+)\//.exec(path)?.[1]).filter(Boolean));
   const lock = ref => { try { return JSON.parse(git('show', `${ref}:scripts/observe-vm-lock.json`)); } catch { return undefined; } };
   const [was, now] = [lock(fork), lock('HEAD')];

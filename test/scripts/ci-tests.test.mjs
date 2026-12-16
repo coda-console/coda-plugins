@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { globSync, readFileSync } from 'node:fs';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { pattern, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
+import { changedTests, pattern, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
 
 test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agent 净室门禁', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -25,4 +27,74 @@ test('矩阵列出每一组，选错组不能误报通过', () => {
   const failed = spawnSync(process.execPath, [script, 'unknown'], { encoding: 'utf8' });
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /未知或空的测试组/);
+});
+
+test('块阶段检查只挑改动涉及的插件的测试，develop 组留给 PR CI', t => {
+  const root = mkdtempSync(join(tmpdir(), 'ci-tests-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: root }).status, 0, args.join(' '));
+  const write = path => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), path); };
+  for (const path of ['plugins/composer/main.mjs', 'plugins/metrics/main.mjs', 'plugins/grok/main.mjs', 'test/plugins/composer/piece.test.mjs',
+    'test/plugins/composer/develop.test.mjs', 'test/plugins/metrics-store.test.mjs', 'test/plugins/grok/entry.test.mjs', 'test/plugins/grok-bot/entry.test.mjs'])
+    write(path);
+  git('init', '-q', '-b', 'main'); git('config', 'user.name', 't'); git('config', 'user.email', 't@example.invalid'); git('config', 'commit.gpgsign', 'false');
+  git('add', '.'); git('commit', '-qm', 'base');
+  git('checkout', '-qb', 'change');
+  assert.deepEqual(changedTests('main', root), { ids: [], files: [], skipped: [] });
+  write('plugins/composer/README.md'); write('plugins/metrics/view.mjs'); write('test/plugins/grok/more.test.mjs');
+  git('add', '.'); git('commit', '-qm', 'change');
+  assert.deepEqual(changedTests('main', root), {
+    ids: ['composer', 'grok', 'metrics'],
+    files: ['test/plugins/composer/piece.test.mjs', 'test/plugins/grok/entry.test.mjs', 'test/plugins/grok/more.test.mjs', 'test/plugins/metrics-store.test.mjs'],
+    skipped: [],
+  });
+});
+
+// 临时仓库：base 提交 paths，切到 change 分支；Git 默认给非 ASCII 路径加引号转义，这里显式打开免得受全局配置影响。
+function repo(t, paths) {
+  const root = mkdtempSync(join(tmpdir(), 'ci-tests-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: root }).status, 0, args.join(' '));
+  const write = (path, text) => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), text); };
+  for (const path of paths) write(path, 'base');
+  git('init', '-q', '-b', 'main'); git('config', 'user.name', 't'); git('config', 'user.email', 't@example.invalid'); git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.quotepath', 'true');
+  git('add', '.'); git('commit', '-qm', 'base');
+  git('checkout', '-qb', 'change');
+  return { root, git, change: (...paths) => { for (const path of paths) write(path, 'change'); git('add', '.'); git('commit', '-qm', 'change'); } };
+}
+
+test('只改平铺的测试文件：认出它属于哪个插件，归不到插件的就跑它本身', t => {
+  const { root, change } = repo(t, ['plugins/metrics/main.mjs', 'test/plugins/metrics-store.test.mjs', 'test/plugins/metrics-view.test.mjs',
+    'test/plugins/compact-names.test.mjs', 'plugins/grok/main.mjs', 'test/plugins/grok/entry.test.mjs']);
+  change('test/plugins/metrics-store.test.mjs');
+  assert.deepEqual(changedTests('main', root), { ids: ['metrics'], files: ['test/plugins/metrics-store.test.mjs', 'test/plugins/metrics-view.test.mjs'], skipped: [] });
+  change('test/plugins/compact-names.test.mjs');
+  assert.deepEqual(changedTests('main', root), {
+    ids: ['metrics'], files: ['test/plugins/compact-names.test.mjs', 'test/plugins/metrics-store.test.mjs', 'test/plugins/metrics-view.test.mjs'], skipped: [],
+  });
+});
+
+test('只改一个文件名被 Git 转义的测试文件也认得出', t => {
+  const { root, change } = repo(t, ['plugins/grok/main.mjs', 'test/plugins/grok/entry.test.mjs', 'plugins/metrics/main.mjs', 'test/plugins/metrics-store.test.mjs']);
+  change('test/plugins/grok/中文.test.mjs');
+  assert.deepEqual(changedTests('main', root), { ids: ['grok'], files: ['test/plugins/grok/entry.test.mjs', 'test/plugins/grok/中文.test.mjs'], skipped: [] });
+});
+
+test('把插件下的文件移出插件，来源插件的测试也要选中', t => {
+  const { root, git } = repo(t, ['plugins/grok/helper.mjs', 'plugins/grok/main.mjs', 'test/plugins/grok/entry.test.mjs', 'plugins/metrics/main.mjs']);
+  mkdirSync(join(root, 'test/helpers'), { recursive: true });
+  git('mv', 'plugins/grok/helper.mjs', 'test/helpers/helper.mjs'); git('commit', '-qm', 'move');
+  assert.deepEqual(changedTests('main', root), { ids: ['grok'], files: ['test/plugins/grok/entry.test.mjs'], skipped: [] });
+});
+
+test('只改要额外环境（Pi 程序、agy）的独立测试：没有 Pi 时不失败，明确标出交给 PR CI', t => {
+  const sealed = 'test/scripts/check-plugin-runtime-sealed.test.mjs';
+  const { root, change } = repo(t, ['plugins/pi/package.json', sealed]);
+  mkdirSync(join(root, 'scripts')); copyFileSync('scripts/ci-tests.mjs', join(root, 'scripts/ci-tests.mjs'));
+  change(sealed);
+  assert.deepEqual(changedTests('main', root), { ids: [], files: [], skipped: [sealed] });
+  const result = spawnSync(process.execPath, ['scripts/ci-tests.mjs', '--changed', 'main'], { cwd: root, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`需额外环境，交给 PR CI：${sealed}`));
 });

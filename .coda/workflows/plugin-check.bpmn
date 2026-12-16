@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 插件项目检查（加入挂点 check）：开发流程每一块评审前、提交验收时对一个提交跑一遍，没通过就让调用它的运行失败。
+     依次是：改了的插件都升了版本（与 origin/main 的分叉点比）、静态校验插件清单与工作流、只跑改动涉及的插件的测试
+     （scripts/ci-tests.mjs 的 changed 模式，不含 develop 组）。完整的分组测试仍由 PR 的 GitHub CI 跑。每步各自检出这个提交。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
+  id="plugin-check-definitions" targetNamespace="https://coda.pub/workflows/coda-plugins">
+  <process id="plugin-check" name="插件项目检查" isExecutable="true">
+    <extensionElements>
+      <coda:join hook="check" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-versions" sourceRef="start" targetRef="versions" />
+    <scriptTask id="versions" name="改了的插件都升了版本" scriptFormat="bash" coda:timeout="5">
+      <script>node scripts/check-versions.mjs origin/main</script>
+    </scriptTask>
+    <sequenceFlow id="to-manifests" sourceRef="versions" targetRef="manifests" />
+    <scriptTask id="manifests" name="静态校验插件清单与工作流" scriptFormat="bash" coda:timeout="5" coda:retry="2">
+      <script>set -e
+npm ci --no-audit --no-fund
+node scripts/check-plugins.mjs</script>
+    </scriptTask>
+    <sequenceFlow id="to-tests" sourceRef="manifests" targetRef="tests" />
+    <scriptTask id="tests" name="改动涉及的插件的测试" scriptFormat="bash" coda:timeout="10">
+      <script>set -e
+npm ci --no-audit --no-fund
+node scripts/ci-tests.mjs --changed origin/main</script>
+    </scriptTask>
+    <sequenceFlow id="to-end" sourceRef="tests" targetRef="end" />
+    <endEvent id="end" />
+  </process>
+</definitions>
