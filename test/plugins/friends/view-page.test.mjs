@@ -804,7 +804,7 @@ test('one watch without a machine reads the directory records, drawn once after 
   holder.page = await openPage(t, 'plugins/friends/view/app.mjs', coda);
   await flush();
   assert.deepEqual(log.watches.map(w => w.kind), ['friends/machine@1']);
-  assert.deepEqual(log.lists, ['coda/machine@1']);
+  assert.deepEqual(log.lists, ['coda/plugin@1', 'coda/machine@1']);
   assert.deepEqual(heroes(holder.page), [], 'nothing is drawn while the first read is not done: no loading placeholders');
   gate.resolve({ dispose() {} });
   await flush();
@@ -3039,6 +3039,21 @@ test('a periodic poll never voids an Agent list slower than its interval: two po
   assert.equal(badgeOf(page, row()), '已撤销', 'the list asked before the write is dropped');
 });
 
+const FRIENDS_ON_AB = { 'coda/plugin@1': [{ id: 'friends', owner: 'a' }, { id: 'friends', owner: 'b' }] };
+test('the details page reads each machine\'s Agent grants as that machine\'s own copy only (local: true), on open and on every poll, so no machine is made to ask its peers; rows from each machine still show', async t => {
+  stubTimers(t);
+  const { page, log, detail } = await openPerson(t, { directory: FRIENDS_ON_AB, share: { 'agents.list': byMachine({ a: { grants: [lentRow()] }, b: { grants: [lentRow({ grant: 'l2', label: 'B 的', holder: 'b' })] } }) } });
+  feed(log, 'b', { friends: [] });
+  await flush();
+  page.intervals[1](); await flush();
+  page.intervals[1](); await flush();
+  const lists = sentOf(log, 'agents.list');
+  assert.ok(lists.length >= 2);
+  assert.deepEqual(lists.map(s => s.msg.local), lists.map(() => true));
+  const text = listRows(page, detail).map(one => one.textContent).join('\n');
+  assert.ok(text.includes('Claude 主力') && text.includes('B 的'), text);
+});
+
 const CORRUPT = { 'grants.list': byMachine({ a: { corrupt: 'grants.json', grants: [] }, default: { grants: [] } }) };
 test('a grants.list whose table is corrupt is that machine\'s read failure, not an empty list; remote exec is granted through the healthy machine instead', async t => {
   const { page, log, detail, form } = await openForm(t, { share: { ...CORRUPT, 'grants.targets': () => TARGETS, 'grants.grant': () => execOut('g5') } });
@@ -4184,7 +4199,8 @@ test('the pinned page of gateway B revokes an Agent lent on holder A (not a memb
   let revoked = false;
   const lent = () => ({ grant: 'la', agent: AG, subject: { kind: 'rootAuthor', key: FRIEND }, label: 'A 上的 Claude', holder: 'a', status: revoked ? 'revoked' : 'available', createdAt: 1,
     idempotentRequests: true, ...(revoked ? { revokedAt: 5 } : {}) });
-  const { page, log } = await open(t, { machines: [B], share: { 'agents.list': () => ({ grants: [lent()] }),
+  // B 遵守 local：只带 local 时只回 B 自己持有的（没有）；A 不在视图里，页面够不到它，所以不带 local 的旧调用才由 B 代列 A 的。
+  const { page, log } = await open(t, { machines: [B], directory: FRIENDS_ON_AB, share: { 'agents.list': msg => ({ grants: msg.local ? [] : [lent()] }),
     'agents.revoke': () => { revoked = true; return deferred().promise; }, 'agents.lookup': () => ({ status: 'found', operation: 'agents.revoke', outcome: lent() }) } });
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
@@ -4208,6 +4224,32 @@ test('the pinned page of gateway B revokes an Agent lent on holder A (not a memb
   assert.deepEqual(sentOf(log, 'agents.lookup').map(s => [s.machine, s.msg.requestId, s.msg.holder]), [['b', sent.msg.requestId, 'a']], 'looked up through B, for holder A');
   assert.equal(badgeOf(page, row()), '已撤销');
   assert.equal(sentOf(log, 'agents.revoke').length, 1);
+});
+
+// 单网关页面里持有机 A 离线：B 代列时记下读不到 A 的借出授权，页面写明是哪台，不当成没有。
+test('on a single-gateway page the Agent grants of an offline holder A not in the view are named as unreadable, not shown as none', async t => {
+  const listed = msg => ({ grants: [], ...(msg.local ? {} : { memberErrors: [{ holder: 'a', code: 'peer_offline' }] }) });
+  const { page, log } = await open(t, { machines: [B], directory: FRIENDS_ON_AB, share: { 'agents.list': listed } });
+  feed(log, 'b', { friends: [PERSON('n2')] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  assert.ok(detail.textContent.includes('a：读不到借出的 Agent：peer_offline'), detail.textContent);
+});
+
+test('with both machines in the view, an offline holder A is named as unreadable for its Agent grants', async t => {
+  const { detail } = await openPerson(t, { offline: ['a'], directory: FRIENDS_ON_AB, share: { 'agents.list': byMachine({ b: { grants: [] } }) } });
+  assert.ok(detail.textContent.includes('A：读不到借出的 Agent：A 离线'), detail.textContent);
+});
+
+// 还没升级的成员忽略 local，照旧跨机列别台的：同一份授权被两台各列一次，页面按持有机与授权号去重，不重复也不丢。
+test('a page that sends local: true to members still on the old version, which ignore it and each list the other holder\'s grants too, shows every grant exactly once', async t => {
+  const onA = lentRow({ grant: 'l1', label: 'A 的', holder: 'a' }), onB = lentRow({ grant: 'l2', label: 'B 的', holder: 'b' });
+  const { page, log, detail } = await openPerson(t, { directory: FRIENDS_ON_AB, share: { 'agents.list': () => ({ grants: [onA, onB] }) } });
+  assert.ok(sentOf(log, 'agents.list').every(s => s.msg.local === true), 'the page asks as the new version does');
+  const rows = listRows(page, detail).map(one => one.textContent);
+  assert.deepEqual([rows.filter(text => text.includes('A 的')).length, rows.filter(text => text.includes('B 的')).length], [1, 1], rows.join('\n'));
 });
 
 // ---- 移除最后一条好友连接后，持有机上仍有效的会话授权照样能看、能撤 ----

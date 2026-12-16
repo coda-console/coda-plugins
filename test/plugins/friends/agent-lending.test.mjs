@@ -1802,6 +1802,32 @@ test('agents.list marks each grant idempotent only where its copy is recorded by
   assert.deepEqual(marks, { [mine.grant]: true, 'on-old-bridge': false, 'on-new-bridge': true });
 });
 
+test('agents.list with local: true, the details page\'s read, answers from this machine\'s own copy: however often it refreshes no list-grants goes out or comes in, the rows and their idempotent mark are as before, and nothing is asked of a peer; the CLI form still lists the other holder\'s grants', async t => {
+  const records = [{ kind: BRIDGE, id: 'remote-bridge', owner: 'remote-owner', plugin: 'friends', spec: { author: key('7') }, status: { idempotentRequests: true } }];
+  const h = await setup(t, { records });
+  const mine = await h.self['agents.grant']({ subject: ROOT, agent: PRIMARY });
+  const query = h.coda.query;
+  let out = 0, inbound = 0;
+  // 出站的 list-grants 由本机自己的桥处理函数当对端答，入站按它被调用的次数记。
+  h.coda.query = async (ref, operation, input) => {
+    if (ref.kind !== BRIDGE) return query(ref, operation, input);
+    assert.equal(operation, 'list-grants');
+    out++;
+    const answered = await h.host.call({ kind: BRIDGE, id: h.bridge.id }, operation, input, { caller: { machine: 'remote-owner', plugin: 'friends' } });
+    inbound++;
+    return { grants: [...answered.grants, { grant: 'on-remote', agent: PRIMARY, subject: ROOT, holder: 'remote-owner', status: 'available' }] };
+  };
+  for (let i = 0; i < 3; i++) {
+    const listed = await h.self['agents.list']({ local: true });
+    assert.deepEqual(listed.grants.map(one => [one.grant, one.idempotentRequests]), [[mine.grant, true]]);
+    assert.equal('memberErrors' in listed, false);
+  }
+  assert.deepEqual([out, inbound], [0, 0], 'the page read causes no list-grants out or in');
+  const all = (await h.self['agents.list']()).grants.map(one => one.grant);
+  assert.deepEqual(all.filter(grant => grant === 'on-remote'), ['on-remote'], 'the CLI form still lists the other holder\'s grants');
+  assert.deepEqual([out, inbound], [1, 1]);
+});
+
 test('an Agent write the entrance cannot route — no bridge of the holder it names — is refused before it reaches any holder and says so with routed: false (grant, edit and lookup alike); a refusal the holder itself gives carries no such mark', async t => {
   const h = await setup(t, { records: [{ kind: BRIDGE, id: 'bridge-a', owner: 'mac-a', plugin: 'friends', spec: { author: key('7') }, status: { offers: [], idempotentRequests: true } }] });
   const unrouted = { code: 'not_found', effects: 'none', routed: false };

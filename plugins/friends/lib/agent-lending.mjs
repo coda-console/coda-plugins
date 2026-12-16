@@ -507,10 +507,12 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   }
 
   // 同空间别的持有机此刻离线的：它的授权读不到，记进 `memberErrors`（`{ holder, code }`，有才带），页面据此不把读不到当成没有授权。
+  // 页面给 `local: true`：逐台读各台自己的正本、自己聚合，所以只回本机持有的行，不向别的持有机查（也就不产生 `memberErrors`）；CLI 不带它，照旧跨机列。
   // 每一行的 `idempotentRequests`：经本机改这一行（agents.edit、agents.revoke）落盘的那份正本按 requestId 记账、同号重试只生效一次——
   // 本机持有的是 true；别台持有的只有那台在自己的好友桥记录上声明过才是 true（同 targets）。
-  const list = async () => {
+  const list = async input => {
     const local = await localList(), memberErrors = [];
+    if (input?.local === true) return { grants: local.grants.map(grant => ({ ...grant, idempotentRequests: true })) };
     const others = await Promise.all((await bridges()).filter(bridge => !bridge.local)
       .map(async ({ id, owner: holder, status }) => {
         try { return (await coda.query({ kind: BRIDGE, id }, 'list-grants', {})).grants.map(grant => ({ ...grant, idempotentRequests: status?.idempotentRequests === true })); }
