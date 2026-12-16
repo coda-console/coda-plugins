@@ -29,7 +29,7 @@ import * as sessions from './session-adapter.mjs';
 import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
 const ACCORD = 'coda/accord@1', LOCAL = { kind: ACCORD, id: 'local' };
-const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1';
+const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1', PLUGIN = 'coda/plugin@1';
 const coda = window.coda;
 const root = document.getElementById('root');
 const STATUS_TEXT = { bound: '已互认', pending: '待互认', conflict: '密钥冲突', held: '无好友连接' };
@@ -125,8 +125,20 @@ function onChange({ type, entry }) {
 async function readOffline() {
   try { return applyOffline(members, await coda.list(MACHINE)); } catch { return false; }
 }
+// 空间里装了好友插件的各台（机器 ID 小写）：读不到、或一台也没列出就是 null。借出的 Agent 授权是否只读各台本机的正本取决于它（见 readsLocal）。
+let friendHolders = null;
+async function readFriendHolders() {
+  try {
+    const owners = (await coda.list(PLUGIN)).filter(entry => entry?.id === 'friends' && typeof entry.owner === 'string').map(entry => entry.owner.toLowerCase());
+    friendHolders = owners.length ? new Set(owners) : null;
+  } catch { friendHolders = null; }
+}
+// 每台持有机的本机正本都在视图里读得到，才让各台只列本机持有的授权（`local`）；有持有机不在视图里（单网关页面）、或拿不到持有机列表时，
+// 退回不带 `local` 的旧调用：由网关代列别的持有机的授权，那几行的显示、撤销（经网关转给持有机）与持有机离线的提示才不丢。
+const readsLocal = () => friendHolders !== null && [...friendHolders].every(id => members.some(m => m.loaded && m.id.toLowerCase() === id));
 async function start() {
   await Promise.all([
+    readFriendHolders(),
     Promise.resolve(coda.watch(MACHINE_RECORD, onChange)).catch(e => { loadError = `读不到好友信息：${e.message}`; }),
     readOffline(),
   ]);
@@ -136,6 +148,7 @@ async function start() {
   // 上下线变了：开着的详情重读变了的那几台的数据源（读取代次丢掉此前发出、晚到的旧读数），不停在旧的离线结果上；
   // 回到在线的那几台不论详情开没开，都重读它们的有效会话授权（首页据此出现只剩授权的身份）：详情这一轮读会话时已读各台的授权簿，首页就用它那一份，不另读。
   setInterval(async () => {
+    readFriendHolders();
     const before = new Map(members.map(m => [m.id, m.offline]));
     if (!await readOffline()) return;
     if (!readResources(undefined, { only: new Set(members.filter(m => before.get(m.id) !== m.offline).map(m => m.id)) }))
@@ -685,7 +698,7 @@ function ensureGrantTables(ids, { recheck = false } = {}) {
 
 // 详情的资源读数：各台在线成员的授出、收到与借入（原样），按 resource-model 投影。`names` 给了只重读这几项（轮询借出、借入）。
 const READS = {
-  grants: readGrantTable, proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list'), borrowed: m => ask(m, 'borrowed.list'),
+  grants: readGrantTable, proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list', readsLocal() ? { local: true } : {}), borrowed: m => ask(m, 'borrowed.list'),
   titles: m => ask(m, 'agents.targets'),
 };
 // 读取代次：每个（成员, 数据源）各自递增，发起读取时记下；回来时（成败都一样）不是最新那次就丢掉。写结案后的重读、借入刷新都会推进代次，
