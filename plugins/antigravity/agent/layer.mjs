@@ -10,6 +10,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { credentialBridge } from './credential-bridge.mjs';
 import { filesProvider } from './files-provider.mjs';
@@ -115,11 +116,6 @@ export function layerExit({ code, signal }) {
   return { code: -32603, message: `Antigravity 在 Layer 内以 ${code} 退出`, data };
 }
 
-// Why the Layer cannot save a session started with these flags, or null. agent-layer main refuses before the session starts
-// -snapshot-key, -generation and -restore with -hardware, and -control with -provider: the one place to change as it lifts them.
-const unsavable = ({ hardware, provider }) =>
-  hardware ? 'Layer 不接受 -hardware 与快照参数同用' : provider ? 'Layer 不接受 -control 与 -provider 同用' : null;
-
 // The session's policy. `profile` adds to the template (tests run Gemini API key mode against a local fake upstream):
 // argv, env, settings, `tcp` (guest target → upstream it is redirected to; any other goes direct), tlsRoots, and `steps`, which
 // runs the guest on the pure Go engine with that step budget in place of HVF's. `mount`: the workspace is a provider mount, and
@@ -182,16 +178,16 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   // A home used before Layer may hold a token or MCP configuration written for the guest: neither may stay.
   await cleanFiles({ mcpFile: run.mcpFile, tokenFile: run.tokenFile });
   const audits = await privateDirectory(join(run.directory, 'layer'));
-  // An idle session is saved to disk (snapshot.mjs) only where the Layer can (unsavable).
+  // An idle session is saved to disk (snapshot.mjs) where the Layer says it can: it is started for saving where the setting is on,
+  // and whether a session at rest is saved is its own answer to pause, inventory and dump. A Layer that refuses the flags before
+  // the session begins (one older than saving under HVF or with the workspace mount) is started again without them (cold).
   const hardware = !profile?.steps, store = snapshotStore(run.directory);
-  const unsaved = unsavable({ hardware, provider: !!run.provider });
-  const saving = layer.snapshot && !unsaved;
+  let saving = layer.snapshot;
   if (!saving) await rm(store, { recursive: true, force: true });
   const tcp = profile?.tcp ?? {};
   // agy ends on EOF and the Layer settles the audit; SIGTERM only for one that does not end in time (Layer then exits 125).
   run.killSignal = 'SIGTERM';
   run.graceMs = 5000;
-  run.sameGroup = saving;
   // One Layer process on `session` (its policy and audit), with what it reaches outside the guest made for it: the credential
   // bridge, the project machine's file server, the control socket where it is saved. Returns the tail of its stderr.
   const spawnGuest = async (session, extra) => {
@@ -217,6 +213,7 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
     run.session = basename(session);
     run.state = join(session, 'state');
     run.control = saving ? join(sockets, 'k') : undefined;
+    run.sameGroup = saving;
     const args = ['guest', ...hardware ? ['-hardware'] : [], '-live-stdio', '-policy', join(session, 'policy.json'), '-state', run.state,
       '-timeout', template.timeout, '-host-dir', run.home, '-credential-socket', bridge.path, '-credential', `${TOKEN.id}=${record}`,
       ...Object.entries(tcp).flatMap(([target, upstream]) => ['-tcp-direct', `${target}=${upstream}`]),
@@ -261,6 +258,7 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   const restore = async () => {
     const saved = await savedSession(store);
     if (!saved) return false;
+    if (saved.layerSha256 !== run.layerSha256) throw new Error('快照由另一份 Layer 制品存下，制品摘要不符');
     const session = join(audits, saved.session), audit = join(session, 'state', 'audit.jsonl');
     const base = await auditSize(audit);
     const stderr = await spawnGuest(session, ['-restore', join(store, saved.snapshot)]);
@@ -274,6 +272,9 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   // is let go: its Layer, if it started, ended, the whole store made anew (snapshot, `saved.json`, generation record, key), and
   // agy started cold as it would without one.
   const boot = async () => {
+    // The artifact each Layer is started from, read anew each time (the file at the path may have been replaced since the connection
+    // began): a snapshot another one dumped is not restored, and the next save records this one (snapshot.mjs suspend).
+    run.layerSha256 = await fileDigest(found.path);
     if (saving) try {
       if (await restore()) return true;
     } catch (error) {
@@ -299,10 +300,26 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
     await install(join(run.data, 'settings.json'), JSON.stringify({ ...template.settings, ...profile?.settings }));
     const { policy } = layerPolicy({ agy, sha256: await fileDigest(agy), profile, mount: !!run.provider });
     await install(join(session, 'policy.json'), JSON.stringify(policy));
+    const stderr = await spawnGuest(session, []);
+    if (!saving || await began()) return;
+    saving = false;
+    run.unsaved = `Layer 不接受存盘参数：${stderr()}`;
+    console.error(`Antigravity 空闲存盘不可用，本次冷启动不带存盘参数：${stderr()}`);
+    await run.settled;
+    await rm(store, { recursive: true, force: true });
     await spawnGuest(session, []);
+  };
+  // The Layer began the session once its state directory is there; one that exits leaving none refused it before it began.
+  const began = async () => {
+    let exited = false;
+    run.closed.then(() => { exited = true; });
+    for (;;) {
+      if (existsSync(run.state)) return true;
+      if (exited) return false;
+      await delay(20, undefined, { signal: run.signal });
+    }
   };
   run.restored = await boot();
   // Saved while the connection rests, brought back by its next request (friend-runtime.mjs openRun).
   if (saving) Object.assign(run, { park: () => suspend(run, store), wake: boot });
-  else if (layer.snapshot) run.unsaved = unsaved;
 }

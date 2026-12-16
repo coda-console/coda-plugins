@@ -3,7 +3,8 @@
 // with no cold start (and so no "server restart" notice of its own). Everything of it is under the lent session's private
 // directory (`snapshots/`, 0700): the launcher key (`key`, 0600, 32 random bytes, made anew for each cold start), Layer's
 // generation record (`generation`), at most one snapshot and `saved.json`, what the next start needs to restore it (the Layer
-// session it belongs to, its generation, and agy's answer to the first initialize, which the adapter gives in its place).
+// session it belongs to, its generation, agy's answer to the first initialize, which the adapter gives in its place, and the SHA-256
+// of the Layer artifact that dumped it: only the same artifact restores it).
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
@@ -22,10 +23,12 @@ const SAVED = 'saved.json';
 // SIGKILL (session-host.mjs, TERM_GRACE; an agent cannot ask for more), less than a dump of agy takes. After PARK_MS with no
 // message either way and nothing unanswered (friend-runtime.mjs openRun), the Layer is saved, within CONTROL_MS from connecting
 // to its control socket to the last answer (a resume after a refusal included): by 4.5 s, before Core lets go. The guest is
-// given PAUSE_MS to reach a safe point (an idle agy reaches one at once); a dump of agy takes about 1.1 s at 140 MB.
-export const PARK_MS = 1500;
+// given PAUSE_MS to reach a safe point (an idle agy reaches one at once). The 4.5 s are split by what was measured (README「空闲
+// 存盘与恢复」): agy's last message after a turn's answer came at most 0.8 s after it, so 1 s at rest is rest; the dump is nearly all
+// of a save (about 1.3 s at 150 MB on a quiet machine) and took up to 3.2 s, once 4 s, under heavy disk and CPU load.
+export const PARK_MS = 1000;
 const PAUSE_MS = 1000;
-export const CONTROL_MS = 3000;
+export const CONTROL_MS = 3500;
 const RESTORE_MS = 120_000;
 
 export const snapshotStore = directory => join(directory, 'snapshots');
@@ -102,29 +105,37 @@ async function control(path, budgetMs) {
 // suspended on a committed dump; `saved.json` is written once it says the snapshot can be restored. Whether the Layer goes: true
 // once it is dumped; false when a step is refused or fails and the guest runs on (not paused, or resumed), its reason logged.
 // One that may be left paused (a resume not answered, the budget spent waiting) is ended at once (SIGTERM, which the Layer
-// takes in pause), and goes too; the next request starts agy cold. All of it is over within `budgetMs`.
+// takes in pause), and goes too; the next request starts agy cold. All of it is over within `budgetMs`. How long each step took
+// (connecting, each op until its answer or the budget's end) is logged with the outcome.
 export async function suspend(run, store, budgetMs = CONTROL_MS) {
   let socket, paused = false;
+  const spent = [], steps = () => spent.map(([step, ms]) => `${step} ${ms} ms`).join('，');
+  const timed = async (step, promise) => {
+    const began = Date.now();
+    try { return await promise(); } finally { spent.push([step, Date.now() - began]); }
+  };
+  const ask = request => timed(request.op, () => socket.ask(request));
   try {
     if (!run.initialized) throw new Error('agy 还没有应答 initialize');
-    socket = await control(run.control, budgetMs);
+    socket = await timed('connect', () => control(run.control, budgetMs));
     paused = true;
-    const pausing = await socket.ask({ op: 'pause', timeoutMs: PAUSE_MS });
+    const asked = Date.now();
+    const pausing = await ask({ op: 'pause', timeoutMs: PAUSE_MS });
     if (!pausing.ok) {
       paused = false;
       throw new Error(`暂停未成：${pausing.reason}`);
     }
     let dumped;
     try {
-      const counted = await socket.ask({ op: 'inventory' });
+      const counted = await ask({ op: 'inventory' });
       if (!counted.ok) throw new Error(`盘点未成：${counted.reason}`);
       if (!counted.inventory?.saveable) throw new Error(`盘点有阻挡项：${(counted.inventory?.blockers ?? []).join('；').slice(0, 300)}`);
       const name = `${randomUUID()}.snap`;
-      dumped = await socket.ask({ op: 'dump', path: join(store, name) });
+      dumped = await ask({ op: 'dump', path: join(store, name) });
       if (!dumped.ok) throw new Error(`存盘被拒：${dumped.reason}`);
       dumped.name = name;
     } catch (error) {
-      if ((await socket.ask({ op: 'resume' }).catch(() => null))?.ok) paused = false;
+      if ((await ask({ op: 'resume' }).catch(() => null))?.ok) paused = false;
       throw error;
     }
     // Committed: the Layer leaves as suspended whether or not the snapshot can be restored.
@@ -136,12 +147,12 @@ export async function suspend(run, store, budgetMs = CONTROL_MS) {
     }
     const staged = join(store, `${SAVED}.${randomUUID()}`);
     await writeFile(staged, JSON.stringify({ session: run.session, snapshot: dumped.name, generation: snapshot.generation,
-      initialize: run.initialized }), { mode: 0o600, flag: 'wx' });
+      initialize: run.initialized, layerSha256: run.layerSha256 }), { mode: 0o600, flag: 'wx' });
     await rename(staged, join(store, SAVED));
-    console.error(`Antigravity 会话已空闲存盘（代次 ${snapshot.generation}，${snapshot.bytes} 字节）`);
+    console.error(`Antigravity 会话已空闲存盘（代次 ${snapshot.generation}，${snapshot.bytes} 字节，暂停到存好 ${Date.now() - asked} 毫秒；${steps()}）`);
     return true;
   } catch (error) {
-    console.error(`Antigravity 空闲存盘未成，${paused ? '结束 Layer，下一请求冷启动' : 'Layer 照常运行'}：${error.message}`);
+    console.error(`Antigravity 空闲存盘未成，${paused ? '结束 Layer，下一请求冷启动' : 'Layer 照常运行'}：${error.message}${spent.length ? `（${steps()}）` : ''}`);
     if (paused) run.child.kill('SIGTERM');
     return paused;
   } finally {

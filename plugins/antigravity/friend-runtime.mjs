@@ -187,7 +187,8 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
       following(run.child);
       if (!restored) await reopen();
     } catch (error) {
-      if (live.aborted) throw error;
+      // Cut short by the connection going (its own requests refused as it went): the request ends as the connection does.
+      if (live.aborted) throw live.reason;
       run.child.kill('SIGTERM');
       throw fail('service_unavailable', `Antigravity 未能重新打开会话：${error.message}`);
     }

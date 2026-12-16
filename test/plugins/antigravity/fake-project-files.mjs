@@ -21,7 +21,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { callbackForward } from '../../../plugins/antigravity/agent/callback.mjs';
 
@@ -100,6 +100,8 @@ export async function fakeProject(t, files = {}) {
     hold: async () => {},
     busy: () => false, full: () => false,
     url: '', tools: [],
+    // Each request whose body is no JSON: its URL, headers and bytes as they came (base64), answered 400.
+    garbled: [],
     setMode(mode) { project.mode = mode; renew(); },
     revoke() { project.revoked = true; renew(); },
     // The turn cancelled: what it started is killed.
@@ -291,10 +293,16 @@ export async function fakeProject(t, files = {}) {
 
   const server = createServer(async (request, response) => {
     // A request its caller gave up on as it was sent.
-    const body = await text(request).catch(() => null);
-    if (body === null) return;
-    project.largest = Math.max(project.largest, Buffer.byteLength(body));
-    const { id, method, params } = JSON.parse(body);
+    const bytes = await buffer(request).catch(() => null);
+    if (bytes === null) return;
+    const body = bytes.toString('utf8');
+    project.largest = Math.max(project.largest, bytes.length);
+    let message;
+    try { message = JSON.parse(body); } catch {
+      project.garbled.push({ url: request.url, headers: request.headers, bytes: bytes.toString('base64') });
+      return response.writeHead(400).end();
+    }
+    const { id, method, params } = message;
     const name = params?.name ?? '', op = name.replace(/^files__/, ''), args = params?.arguments ?? {};
     const json = answer => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, ...answer }));
     if (request.url === `/callback/${FILES_SERVER}` && method === 'initialize')

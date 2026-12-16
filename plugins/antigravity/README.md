@@ -115,6 +115,7 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
 
 - **Layer 制品**：使用 agent-layer 发布的 darwin/arm64 制品，即 `make release` 产出的 `layer` 和 `manifest.json`（见 agent-layer README 的「发布制品」）。插件设置 `antigravity.layerPath` 填 `layer` 的绝对路径，`antigravity.layerSha256` 填清单中的 `artifact.sha256`。两项未设、文件缺失或摘要不符时不启动会话。
   - 出借机这样取得制品：在 Apple Silicon Mac 上检出 agent-layer，在仓库根目录运行 `make release`（需要 Go、Xcode 命令行工具和 Python 3；不设 `LAYER_SIGN_IDENTITY` 时为 ad hoc 签名，带 Hypervisor 授权，脚本自己跑过 `selfcheck`）。产物在 `dist/release/`：`antigravity.layerPath` 填 `dist/release/layer` 的绝对路径（可以先复制到固定位置，摘要不变），`antigravity.layerSha256` 填 `dist/release/manifest.json` 里的 `artifact.sha256`（与 `shasum -a 256 layer` 一致）。
+  - 空闲存盘（1.19.0 起，见下「空闲存盘与恢复」）：现在的出借配置（HVF 加工作区挂载）要存盘，需要 agent-layer `5165134`（需求分支 `req/37634256-8d26-46a1-9133-cc0a7aeee311` 的 head，合入主干后以合入后的版本为准）。它在 HVF 上支持暂停、盘点、存盘和恢复，`-control` 可以和 `-provider`、`guest.exec` 同用，挂载的节点表随快照保存。更早的 Layer 照样能出借，只是每次都冷恢复。
   - 最低版本：agent-layer `12cfd0a`（需求分支 `req/9aa74111-58c4-49b9-b852-021b75751ea3` 的提交，合入主干后以合入后的版本为准）。下面的策略要用它放宽的 `anonMiB`、`pipeMiB`、长会话预算和补上的 sysctl；更早的 Layer 会在启动前拒绝这份策略（超出它的上限），会话起不来。
 - **就绪**：按出借会话实际经过的 Layer 路径判断，不沿用旧净室路径的结论。
   - 模型目录探测先检查 Layer 制品，首选 `layer selfcheck --json`（`layer-selfcheck@1`）。只要它输出结构化报告，就以报告为准：退出 0 且 `engines.hvf.available` 为真才算可用，退出非零一律判为未就绪。未就绪原因按 `engines.hvf.reason` 区分：`not-built`、`hypervisor-unsupported`、`entitlement-missing`、`hypervisor-unavailable` 各有对应说明，其他情况报「Layer 自检未通过」。
@@ -172,11 +173,16 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
 - **系统层缺口**（Layer `12cfd0a` 起不再结束会话）：读策略没声明的路径，agy 拿到 ENOENT（审计 `undeclared`），会话继续；明确拒绝的为 EACCES，经过普通文件的为 ENOTDIR。取消一个正在跑命令的轮次时，agy 查进程树用的 `kern.proc.pid`、`kern.proc.all` 由 Layer 按 Darwin 语义回答，这一轮回 `cancelled`，同一个 Layer 进程接着完成下一轮，项目机那边这一轮的进程被收尾。已实测（`layer-commands.test.mjs`）：取消后下一轮照常完成；每轮约 3 MB 输出连跑 6 轮再跑一轮小命令，会话不中断，审计 `exit-0`；`read_file` 读 `/opt/…` 拿到 `file does not exist`，下一轮照常读工作区文件。把策略退回原来的取值（`anonMiB` 256、默认管道、旧的调用与事件预算）时，同一条多轮用例在第二轮以 125（`guest page allocation limit`）结束；只去掉 `pipeMiB` 时在第三轮以 125（`guest pipe transfer limit`）结束。
 - **仍有的限制**：`stdioMiB` 已是 Layer 的上限，ACP 往返每个方向累计 1 GiB 后会话以 125 结束；在用匿名页以 HVF 的 512 MiB 为顶，agy 自身的内存随会话变长持续增长时仍可能用尽。两种情况都可以用 `session/load` 在新的 Layer 进程里接着这个会话。
 
-### 空闲存盘与恢复（1.18.0 起）
+### 空闲存盘与恢复（1.18.0 起，正式出借配置 1.19.0 起）
 
 项目机在会话静止约 5 秒后放掉借用连接，出借端随即结束这次的 Layer。原来的做法是关 agy 的标准输入让它退出，下一轮在新的 Layer 里由 `session/load`（转成 `session/resume`）冷恢复，agy 每次都往自己的上下文插一条 server restart 系统消息（「All your subagents and background tasks have been stopped due to server restart…」），这条消息会进到模型请求里。现在改为请 Layer 把整个客体存盘（agent-layer README「暂停、盘点与恢复」「存盘与跨进程恢复」），下一轮用 `-restore` 从快照接着跑：agy 还是原来那个进程状态，没有冷启动，也就没有这条消息。插件设置 `antigravity.idleSnapshot`（默认开）关掉后完全是原来的做法：不建控制套接字，不生成密钥、代次记录和快照，留下的 `snapshots/` 在下一次启动时删掉。代码在 `agent/snapshot.mjs`。
 
-- **哪些会话能存**：Layer 只能在软件引擎（纯 Go、基本块）上存盘，而且 `-control` 不能和 `-provider` 同用。agent-layer main 在启动前就拒绝 `-snapshot-key`、`-generation`、`-restore` 与 `-hardware` 同用，也拒绝 `-control` 与 `-provider` 同用。所以只有「软件引擎、没有工作区挂载」的会话才带上这几个开关。现在的出借配置是 HVF 加工作区挂载，适配器连暂停都不能请求：连接离开时照原来的做法结束 Layer，日志记「Antigravity 空闲存盘未进行，按冷恢复结束 Layer：Layer 不接受 -hardware 与快照参数同用」（软件引擎带挂载时，原因是「Layer 不接受 -control 与 -provider 同用」）。这两条限制只在 `agent/layer.mjs` 的 `unsavable` 一处判断，按 Layer 的启动开关来判，不写引擎名。等 agent-layer 放开这两条（需求分支 `req/37634256-8d26-46a1-9133-cc0a7aeee311`），只改这一处，存盘、恢复、回退的流程不用变。模型目录探测的会话（`run.probe`）不存盘，也不记日志。
+- **哪些会话能存**（1.19.0 起）：能不能存，由 Layer 自己说了算。适配器不按版本号或引擎名判断：`layer selfcheck --json`（`layer-selfcheck@1`）没有存盘能力这一项，所以靠 Layer 对启动参数和控制请求的回答。
+  - 设置开着时，每次启动 Layer 都带上 `-control`、`-snapshot-key`、`-generation`，正式出借配置（HVF 加工作区挂载）也一样。
+  - 支持存盘的 Layer（见上「Layer 制品」）照常启动。连接静止后，适配器请求 `pause`、`inventory`、`dump`，能不能存由这几个应答决定（见下「存盘失败的分支」）。
+  - 更早的 Layer 在会话开始前就拒绝这些参数，比如 agent-layer main 不接受 `-control` 与 `-provider` 同用，也不接受快照参数与 `-hardware` 同用。这时它会退出，而且不留会话的状态目录。适配器据此认出这种情况：日志记「空闲存盘不可用，本次冷启动不带存盘参数：<Layer 的原话>」，删掉 `snapshots/`，然后在同一个会话目录里不带这些参数重新启动。这次的 Layer 照旧自成进程组，连接离开时照原来的做法结束，日志记「空闲存盘未进行，按冷恢复结束 Layer：Layer 不接受存盘参数：…」，下一轮冷恢复。
+  - 判断「会话已开始」的依据是 Layer 建好了 `-state` 目录：启动后每 20 毫秒看一次，直到目录出现或进程退出。
+  - 模型目录探测的会话（`run.probe`）不存盘，也不记日志。
 - **关闭时序（查实）**：
   - 借出的连接由出借端 Core 的 session host 以隔离模式托管（backend `isolated-runtimes.mjs` 的 `openHosted`，可续接的连接都走这里）。
   - 项目机在会话静止满 5 秒后放掉连接（backend `service.mjs` 的 `restDeadline`，默认 5000 毫秒，从会话最后一次变化算起），出借端随即 `close` 托管。
@@ -185,29 +191,40 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
   - 实测（backend main `9a799ea` 的 `session-host.mjs --isolated`，替身适配器收到 SIGTERM 后不退出）：`close` 之后 0 毫秒收到 SIGTERM，804 毫秒被 SIGKILL。与适配器同一进程组的子进程一起被收掉；自成一组的（1.18.0 起初的 Layer 就是 `detached`）还活着。
   - 也就是说，关闭时再存盘（agy 约 1 秒）在托管下做不完；而被暂停的 Layer 如果自成一组，适配器被杀后就会一直留着，占着内存。
 - **在关闭之前存盘**（与 Core 的 5 秒空闲回收配合）：
-  - 连接上双向都没有消息、也没有 agy 未应答的请求，静止满 `PARK_MS`（1.5 秒）后，适配器主动存盘：`pause`（`timeoutMs` 1000），`inventory`，盘点 `saveable` 为真时 `dump` 到 `snapshots/<随机 UUID>.snap`。Layer 以 75（已挂起）退出，内存随之释放。
-  - 从连上控制套接字到最后一个应答（包括失败后补发的 `resume`），共用一个预算 `CONTROL_MS` = 3 秒。所以存盘最晚在最后一条消息之后 4.5 秒结束，早于项目机的 5 秒；而项目机的 5 秒是从它收到最后一次变化时才开始算的，比出借端看到的还要晚一点。
-  - agy 静止时一请求就能暂停；一次 dump 实测约 1.1 秒（约 140 MB）。经托管实测：第一轮答完后 2.5 秒存好，之后的 `close` 48 毫秒就结束了，因为 Layer 已经不在了。
+  - 连接上双向都没有消息、也没有 agy 未应答的请求，静止满 `PARK_MS`（1 秒，1.19.0 起；1.18.0 为 1.5 秒）后，适配器主动存盘：`pause`（`timeoutMs` 1000），`inventory`，盘点 `saveable` 为真时 `dump` 到 `snapshots/<随机 UUID>.snap`。Layer 以 75（已挂起）退出，内存随之释放。
+  - 从连上控制套接字到最后一个应答（包括失败后补发的 `resume`），共用一个预算 `CONTROL_MS` = 3.5 秒（1.19.0 起；1.18.0 为 3 秒）。所以存盘最晚在最后一条消息之后 4.5 秒结束，早于项目机的 5 秒；而项目机的 5 秒是从它收到最后一次变化时才开始算的，比出借端看到的还要晚一点。日志里写出每一步的用时（connect、pause、inventory、dump、resume），成功和失败都写。
+  - 这 4.5 秒为什么这样分（1.19.0 起，实测于正式出借配置，agy 1.5.20，快照约 120–160 MB）：
+    - 一次存盘的时间几乎全在 `dump`。pause 和 inventory 各只要几毫秒，最多见过一次 pause 253 毫秒。
+    - dump 的用时取决于磁盘：
+      - 机器较闲（load 约 7）：80 次，中位数 1.29 秒，最大 1.74 秒；
+      - 只加 CPU 满载（load 35–47）：24 次，最大 2.57 秒；
+      - 同时有持续写盘：3 秒上限下 18 次里有 3 次撞上上限；把上限临时放开后，29 次中位数 1.70 秒、p90 2.21 秒，有 4 次超过 3 秒，最长约 4 秒。
+    - 实际出借机上有编译、备份、索引在写盘时，3 秒预算会让一部分存盘退回冷恢复。
+    - 测试在并行时的失败也是同一原因：机器上别的会话在跑 Swift 编译（写盘），那时没有别的 Layer 在跑，所以不是测试互相抢 HVF。
+    - 静默判断：答完一轮后 agy 的尾随消息只出现在第一轮，最晚 +800 毫秒。所以 1 秒没有消息就算静止，比 1.5 秒提前 0.5 秒开始，这 0.5 秒给了 dump；总长仍是 4.5 秒，余量不变。
+    - 放到 3.5 秒后，上面写盘压力下的 dump 大部分都能存上；最长约 4 秒的那种仍会超出，照设计退回冷恢复。
+  - agy 静止时一请求就能暂停；一次 dump 在较闲的机器上约 1.3 秒（约 150 MB）。存好之后 Layer 已经不在了，`close` 几十毫秒就结束。
   - 关闭时只做收尾：已经存好的，Layer 早已退出；存盘还在进行的，等它在预算内结束；然后照原来的做法关 stdin、宽限期后 SIGTERM。
   - 同一连接在存盘之后又来了请求（项目机还没放掉连接，用户就又说话了），适配器在进程内唤醒：用 `-restore` 在原会话上起新的 Layer，请求照常转给恢复后的 agy，不重发 `initialize`、`session/resume`。恢复不成（见下）就冷启动，由适配器用自己的请求号先发 `initialize`，再按原来打开会话时的参数发 `session/resume`。这两条请求的应答不往外转，然后才转这个请求。冷启动的 agy 照旧会插 server restart 通知。
   - 按代次衔接：同一连接上，旧一代 Layer 的输出读到 EOF、进程也已回收，才启动下一代；输出按代次读，读完旧一代再接着读新一代，项目机那边看到的是同一条连接。旧 Layer 的 stdout 可能晚于唤醒才结束（存盘后进程退出了，输出却还开着），这时唤醒就等它结束。收尾时等的是当前这一代。
   - 唤醒完成（恢复成功，或者冷启动后重开成功）之后，才转发这个请求。冷启动后适配器自己的 `initialize`、`session/resume` 遇到两种情况会被明确拒绝：那一代 Layer 的输出结束了（它在应答之前退出），或者连接取消了；不会一直挂着。
-  - 唤醒失败（Layer 起不来、重开时被拒或 Layer 退出）时：结束那一代 Layer，把「Antigravity 未能重新打开会话：<原因>」作为错误回给当前请求，连接仍处在待唤醒状态，下一个请求重新尝试（没有快照可恢复就冷启动）。`send` 和收尾都照常结束。
+  - 唤醒失败（Layer 起不来、重开时被拒或 Layer 退出）时：结束那一代 Layer，把「Antigravity 未能重新打开会话：<原因>」作为错误回给当前请求，连接仍处在待唤醒状态，下一个请求重新尝试（没有快照可恢复就冷启动）。`send` 和收尾都照常结束。连接在唤醒途中离开时（1.19.0 起），这个请求按取消结束：适配器自己的 `initialize`、`session/resume` 在连接离开时被拒，唤醒抛出的是连接的取消原因，而不是内部请求被拒的错误。所以 `send` 照常结束，入口也照常退出。以前抛的是内部错误，`agent/isolated-entry.mjs` 认不出这是取消，适配器以 1 退出。
 - **不留暂停的孤儿 Layer**：
   - 能存盘的 Layer 不再自成进程组（`detached: false`），留在适配器的进程组里。session host 对适配器进程组的 SIGTERM 和 800 毫秒后的 SIGKILL 会一并落到它身上。Layer 暂停时收到 SIGTERM 会直接终止；正在 dump 时，等 dump 有了结果再退出；SIGKILL 则无条件结束它。所以无论适配器卡在哪一步被杀，都不会留下 Layer。
   - 选这个办法而不是「适配器保证先收掉它」，是因为适配器自己也会在 800 毫秒时被 SIGKILL，它保证不了什么。
-  - 不能存盘的 Layer（现在的 HVF 加挂载）照旧自成一组，靠 stdin 关闭让 agy 退出，行为不变。
+  - 不带存盘参数启动的 Layer（设置关掉，或 Layer 不接受这些参数）照旧自成一组，靠 stdin 关闭让 agy 退出，行为不变。
   - 适配器在同一进程组里给 Layer 发信号时，发给 Layer 进程本身（`killSealed` 的 `run.sameGroup`）。
 - **存盘失败的分支**：
-  - `pause` 被拒、连不上控制套接字：Layer 照常运行，下次再有动静、又静止满 1.5 秒时再试。
+  - `pause` 被拒、连不上控制套接字：Layer 照常运行，下次再有动静、又静止满 `PARK_MS` 时再试。
   - `inventory` 失败或有阻挡项、`dump` 被拒（提交之前）：补发 `resume`；`resume` 应答了，Layer 照常运行。
   - `resume` 没有应答，或者预算在任何一步耗尽（这时 Layer 可能停在暂停上）：关掉控制套接字，给 Layer 发 SIGTERM（暂停中的 Layer 会立即终止）。下一请求在进程内冷启动，下一连接冷恢复。
   - 日志分别记「空闲存盘未成，Layer 照常运行：<原因>」和「空闲存盘未成，结束 Layer，下一请求冷启动：<原因>」。阻挡项写进日志，截到 300 字。
-  - `dump` 已提交时，`restorable` 为真就写 `saved.json`（先写临时文件再改名；内容是 Layer 会话目录名、快照文件名、代次和 agy 对第一次 `initialize` 的应答），日志记「已空闲存盘（代次 N，字节数）」；为假就删掉快照，日志记 `problem`。
+  - `dump` 已提交时，`restorable` 为真就写 `saved.json`（先写临时文件再改名；内容是 Layer 会话目录名、快照文件名、代次、agy 对第一次 `initialize` 的应答，以及存盘时所用 Layer 制品的 SHA-256 `layerSha256`），日志记「已空闲存盘（代次 N，字节数，暂停到存好的毫秒数）」；为假就删掉快照，日志记 `problem`。
   - 会话不会因为这些失败而失败。存盘只在没有在途请求时进行，已经交给项目机的执行结果不受影响。
 - **恢复**：
   - 下一连接：下一轮连接的 `initialize` 启动 Layer 时，如果 `saved.json` 可读，就在原来的 Layer 会话目录上，用原来的策略文件、`-timeout`、`-host-dir`，加 `-restore <快照>` 启动。凭据桥、提供方套接字和控制套接字都按这次连接新建；`-credential` 的记录号也是新的；`-tcp-direct` 的上游以这次为准。客体里的 HOME 不重写。等到审计里出现这一代的 `restore` 记录，才算恢复成功（最多等 120 秒）。成功后删掉被领取的快照和 `saved.json`（领取过的快照不能再恢复），这次的 `initialize` 由适配器按保存的 agy 应答直接回复，不转给已经初始化过的 agy。项目机随后发的 `session/load` 照旧转成 `session/resume`：对已恢复的 agy 再发 resume 不会产生通知。
   - 恢复不成（下一连接和进程内唤醒都一样）：除了取消（连接已经离开），恢复过程中的任何错误都走同一条路。包括：
+    - 换了 Layer 制品（1.19.0 起）：每次启动 Layer 之前，适配器都重新计算 `antigravity.layerPath` 处文件的 SHA-256。这包括下一连接的第一次启动，也包括同一连接里存盘之后的再唤醒。`saved.json` 的 `layerSha256` 与这个摘要不同，或者没有这一项（1.18.0 存的），就不拿这份文件去恢复旧快照，在启动 Layer 之前放弃，原因是「快照由另一份 Layer 制品存下，制品摘要不符」。冷启动后，下一次存盘记下的是这次实际运行的文件的摘要。配置的 `antigravity.layerSha256` 仍只在连接打开时核对，不符就不启动会话；同一连接里路径上的文件被换掉之后，再唤醒冷启动用的就是换上的那份文件（1.18.0 的唤醒同样直接启动路径上的文件，也不核对）；
     - Layer 拒绝快照（损坏：`snapshot is not the one generation N was dumped as`；代次不符：换回旧代的快照；引擎不支持），在客体运行前退出；
     - 等 restore 记录超时；
     - `saved.json` 读不了或内容无效（不存在算没有快照，不算错误）；
@@ -236,7 +253,7 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
     - 每条链一把，冷启动就换，旧链的快照即使留下也用不了；
     - 会话结束或撤权时，密钥和快照一起删除。
   - 快照里有什么：快照是客体内存的整份副本。agy 读过的登录令牌在它的内存里，所以也在快照里（加密）。令牌文件本身是 Layer 的虚拟凭据文件，经取件桥现取，不落盘；凭据文件开着时 Layer 拒绝存盘。所以这把密钥实际保护的是出借机的 Antigravity 登录：能读到密钥的同用户进程也能解开快照，但它本来就能直接读这个登录（钥匙串或令牌文件），所以没有越过现有边界。
-- **已实测**（`test/plugins/antigravity/layer-snapshot.test.mjs`，agent-layer main `b3f5363` 的 `make release` 制品，同一个文件里有 HVF 和纯 Go 引擎；原版 agy 1.5.20；离线假模型只按请求里带的历史回答；不碰钥匙串，密钥是适配器在临时目录里生成的）：
+- **已实测**（`test/plugins/antigravity/layer-snapshot.test.mjs`，1.19.0 起整份用 agent-layer `5165134` 的 `make release` 制品重跑（1.18.0 时用的是 main `b3f5363`），同一个文件里有 HVF 和纯 Go 引擎；原版 agy 1.5.20；离线假模型只按请求里带的历史回答；不碰钥匙串，密钥是适配器在临时目录里生成的）：
   - 纯 Go、无挂载：
     - 第一轮告诉 agy 一个口令，连接静止后存盘（代次 1，约 137 MB）；
     - 第二轮由 `-restore` 接回：`initialize` 的应答与第一轮相同，agy 的标准输入上只有 `session/resume` 和 `session/prompt`，没有 `initialize`；模型请求和 agy 的 `transcript.jsonl` 里都没有 server restart；第二轮答出了第一轮的口令；被领取的快照已删掉，离开时存成代次 2，目录里只剩这一份；
@@ -244,7 +261,59 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
     - Core 的 `forget` 之后，整个目录（快照、代次记录、密钥）都不在了。
   - 快照中间翻转一个字节：恢复被拒，冷启动后会话照常；好友撤权 `forget-isolated` 后，目录一并删除。
   - 设置关掉：Layer 的参数里没有 `-control`、`-snapshot-key`、`-generation`，只有三路 stdio，不建 `snapshots/`；下一轮 agy 收到的是 `initialize`、`session/resume`，模型请求里有 server restart，和以前一致。
-  - HVF 加挂载（现在的出借配置）：不带控制开关，日志记下原因，下一轮冷恢复，会话照常完成，模型请求里同样有 server restart。
+  - 生产入口（1.19.0 起；需要 `CODA_TEST_CODA_BACKEND`，即 backend main `9a799ea` 起的目录）：
+    - 用例照 Core 的做法起 session host：`--isolated -- /bin/sh -c <清单的 isolated.command>`，运行的就是 `agent/isolated-entry.mjs` 本身，不是测试另写的入口。环境只给 Core 和出借机会给的东西：
+      - `CODA_PLUGIN_SETTINGS`：`antigravity.layerPath`、`antigravity.layerSha256`、`antigravity.idleSnapshot`；
+      - `CODA_TOOLS`：agy 的路径；
+      - `CODA_ISOLATED_DIR`；
+      - `HOME`：一个空的临时目录。
+    - 项目机：`CODA_ISOLATED_MCP` 是 session host 自己的入口，每个回调经托管连接交给用例，再由假项目机应答。
+    - 入口有两个只在测试时生效的口子，Core 从不设置：
+      - `CODA_ANTIGRAVITY_TEST_PROFILE`：指向一个 JSON 文件，作为 Layer 的 profile 叠在出借策略上，用来接假模型（agy 的 `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL` 和 `modelProvider`，再加 TCP 重定向）。agy 去 Google 的连接重定向到本机一个立即关闭连接的 sink；实测一次也没连。
+      - `CODA_ANTIGRAVITY_TEST_LOGIN`：指向一份临时令牌文件，作为出借机的登录，取代钥匙串和 CLI 的令牌文件，两者都不读。
+    - 不碰钥匙串：观察器记下适配器启动的每个程序（`ChildProcess.prototype.spawn`，`execFile` 也经过它）。每组用例结束时断言其中没有 `security`；同时断言确实看到了 Layer 的启动，证明观察器在工作。撤掉登录口子、改回把令牌放进 `HOME` 后，这条断言变红：抓到两次 `/usr/bin/security`。
+    - 观察：`test/plugins/antigravity/observe-entry.mjs` 经 `NODE_OPTIONS=--import` 只旁听，不改行为。它记下适配器收到 SIGTERM 和退出的时刻、每行日志、每个 Layer 的启动参数、写给 Layer 的 ACP 方法和 Layer 的结束；再经模块钩子 `observe-hooks.mjs` 记下 prompt 的 `send` 和整个 `done` 什么时候了结。
+    - 时限断言：
+      - 「存盘在 Core 的 5 秒回收之前完成」：从连接上最后一条消息（两个方向都算，含 MCP 回调）到适配器记下「已空闲存盘」，必须少于 5000 毫秒；
+      - 「宽限内退出」：从适配器收到 SIGTERM 到它退出，必须少于 800 毫秒，而且退出码为 0；
+      - 端到端的 `close` 用时只写进诊断，不参与断言。
+    - 制品替身：替身 Layer 是一个可执行文件（`#!node`，运行 `fake-layer.mjs`），放在 `antigravity.layerPath`，摘要照样钉住。
+    - 连续四轮：每轮答完后存盘，`ps` 里这个会话的 Layer 在连接还在时就已退出，内存随之释放；`close` 不留进程。下一连接用 `-restore` 接回：启动参数同时有 `-hardware`、`-provider`、`-control`、`-restore`，且留在适配器进程组；`initialize` 的应答与第一轮相同；agy 只收到 `session/resume`、`session/prompt`。每轮都答出第一轮的口令，模型请求和 `transcript.jsonl` 里都没有 server restart，被领取的快照已删掉，`saved.json` 记着当前制品的 `layerSha256`。一次运行的数据（日志「暂停到存好」是从 `pause` 到 `dump` 应答的时间；restore 时间是从下一连接的 `initialize` 起算）：
+
+      | 代次 | 最后一条消息到存好 | 暂停到存好 | 快照 | restore 到 `initialize` 应答 | 到 `session/load` 应答（可接收下一轮） |
+      | --- | --- | --- | --- | --- | --- |
+      | 1 | 2400 ms | 1397 ms | 123 MB | 1839 ms | 1847 ms |
+      | 2 | 2422 ms | 1419 ms | 142 MB | 2106 ms | 2113 ms |
+      | 3 | 2329 ms | 1326 ms | 146 MB | 2278 ms | 2292 ms |
+      | 4 | 2404 ms | 1401 ms | 147 MB | — | — |
+
+      连跑记录（生产入口的 8 条用例；机器上同时跑着其他会话的 Swift 编译，没有别的 Layer）：
+      - 1.19.0 定稿（静默 1 秒、预算 3.5 秒）：连跑 20 次全过，load average 中位数 8.8、最大 15.2。
+        - 存盘 80 次：dump 中位数 1435 毫秒、最大 1736 毫秒；pause 最多 2 毫秒。
+        - 从最后一条消息到存好 260 次：中位数 2367 毫秒、最大 2751 毫秒。
+        - 从收到 SIGTERM 到适配器退出 280 次：中位数 13 毫秒、最大 70 毫秒。
+        - 恢复到可接收下一轮 60 次：中位数 2120 毫秒、最大 3152 毫秒。
+        - 第一轮答完后的尾随消息出现在 +670 到 +819 毫秒，与 1 秒的静默判断相距约 0.2 秒。负载更重时尾随消息可能晚于 1 秒；那时存盘会在 agy 发出它之前开始：要么暂停被拒、等这条消息之后再试，要么存下的 agy 恢复后再发出它。两种都不丢东西。
+      - 同样的写盘加 CPU 压力（4 路持续 1 GiB 写盘加 `sync`、12 路满载，load 中位数 14、最大 20）下：
+        - 3 秒预算时 18 次存盘有 3 次超出；
+        - 3.5 秒预算时 23 次有 2 次超出（那次的磁盘更慢，dump 中位数 2.0 秒）。
+        - 预算的重新分配只能缓解，消除不了。在 Core 5 秒的约束下，插件这边能挪的只有这 0.5 秒；再多就得让存盘延伸进 Core 关闭后的 800 毫秒宽限期，这一点没有做。
+      - 1.19.0 定稿之前的两组各 20 次（静默 1.5 秒、预算 3 秒）各有 2 次失败：
+        - 2 次是写盘负载下超出 3 秒预算；
+        - 1 次是冷恢复那轮的口令断言过严，已改；
+        - 1 次是假项目机收到一个解析不了的请求体（`fake-project-files.mjs` 的 `JSON.parse`），原因未查明。之后的追查：
+          - 请求体在传输中被截断时，Node 的 HTTP 服务端读到的是 ECONNRESET，不会拿到半截正文（实验确认），所以假项目机收到的是一个完整的请求；
+          - 经 session host 入口压测 1840 次回调，并按 2 毫秒步长扫过 keep-alive 5 秒超时的窗口：0 次；
+          - 在 300 个临时端口上监听 5 分钟：没有外来连接；
+          - 加上两端抓取（host 客户端收到的帧、假项目机收到的原始字节）之后，又跑了 20 次全套、20 次定稿全套、32 次四轮用例和 28 次相关两条用例：0 次。
+          - 现在假项目机遇到这类请求会记下 URL、请求头和原始字节并答 400，不再抛出；每组用例结束时断言两端都没有抓到。
+
+    - 一轮结束时项目机上还有命令在跑：agy 把命令转到后台，而且要等后台命令结束才结束这一轮。所以用例在命令运行中取消这一轮，并让项目机替身对 agy 的结束请求（`signal`）答 EAGAIN，命令就还留在项目机上。用例一直等到日志里出现这条盘点阻挡项：「child pid N runs at the provider, which a save does not hold」。这是 Layer `remote-process` 类别的原文（`internal/arm64/inventory.go`；盘点应答只给阻挡项文字，类别码只写进 `dump` 被拒时的审计）。其他原因的存盘失败不算数。确认之后才检查：项目机上进程仍在跑，Layer 照常运行，没有快照，也没有「已空闲存盘」。适配器补发 `resume`，日志记「空闲存盘未成，Layer 照常运行：盘点有阻挡项：…」。`close` 时 Layer 随进程组结束，不留进程。下一连接冷启动（agy 收到 `initialize`、`session/resume`，模型请求里有 server restart），照常答出口令；这时没有命令在跑，又能存盘了。
+    - 恢复被拒：快照中间翻转一个字节时，Layer 以 125 拒绝，适配器换新的一套冷启动；换成另一份制品（同一构建以别的标识重签，摘要不同）时，适配器不启动带 `-restore` 的 Layer，直接冷启动，日志记「快照由另一份 Layer 制品存下，制品摘要不符」。两种情况下旧快照和 `saved.json` 都删掉，会话照常答出口令，新链存下的 `layerSha256` 是这次的制品，下一连接能从新链恢复。去掉摘要比对后，换制品的那种情况变红：另一份制品照样把旧快照恢复了。
+    - 同一连接里换制品：存盘之后，把另一份制品改名覆盖到原路径上，同一连接再发 prompt。唤醒时启动的是一个不带 `-restore` 的 Layer，写给它的依次是 `initialize`、`session/resume`、`session/prompt`，日志记摘要不符，旧快照删掉，模型请求里有 server restart，口令照常答出；下一次存盘的 `layerSha256` 是换上的那份文件。改成只在连接开始时算一次摘要后，这条用例变红：唤醒时用另一份制品恢复了旧快照。
+    - 设置关掉：启动参数只有 `-hardware`、`-provider`，Layer 自成进程组，不建 `snapshots/`；下一连接冷启动，有 server restart，和以前一致。
+    - Layer 不接受存盘参数（openRun 层，替身照 agent-layer main 的原话在会话开始前以 125 拒绝带 `-control` 的启动）：适配器在同一会话目录里不带这些参数重启真 Layer，第二个 Layer 自成进程组、只有三路 stdio，会话照常完成，两条日志都在，不留 `snapshots/`。
+    - 用 `unsavable()` 的旧限制替换新的判断后，连续存盘那条用例变红：15 秒内没有存盘，日志记「Layer 不接受 -hardware 与快照参数同用」。
   - 恢复不成的四种情况（纯 Go、无挂载，每种都先由上一轮存好一份快照）：删掉密钥、密钥改成不可读（0000）、`saved.json` 写坏、Layer 会话的 `audit.jsonl` 改成不可读（Layer 已经带 `-restore` 起来之后，第一次轮询就读出错）。每种都是 `initialize` 成功并转给 agy，日志写明原因，`snapshots/` 里只剩新生成的密钥（和代次记录），`session/load` 照常；离开时存成新链的代次 1。最后一次正常恢复，第二轮仍答出第一轮的口令。
   - 「没有重启通知」的检查要等 agy 的 `transcript.jsonl` 里有第二轮的回复，而且 1 秒内不再增长，才去查；文件不存在或 30 秒内等不到就判失败。
   - 对假控制套接字（`suspend`，预算设为 500 毫秒）：`pause` 被拒时不发 `resume`，Layer 照常运行；盘点有阻挡项、`dump` 被拒时补发 `resume`，应答了就照常运行；补发的 `resume` 不回、`pause` 不回，都在预算内给 Layer 发 SIGTERM。原因都写进日志。
@@ -254,10 +323,14 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
     - 冷唤醒时 Layer 在应答内部 `initialize` 之前退出、内部 `session/resume` 被拒：当前 prompt 收到错误，下一个 prompt 重新唤醒后照常回复，内部请求的应答没有外传，连接能正常收尾。去掉「输出结束时拒绝内部请求」，前一种就挂住；把清除存盘状态提到重开之前，后一种的下一个 prompt 就绕过重开，打到已结束的 Layer 上。
     - 冷唤醒时 Layer 什么都不应答、连接随即取消：prompt 收到错误，收尾结束。
   - 同一连接恢复的用例（纯 Go 真 Layer）在读 `saved.json` 之前，先等 Layer 退出，再等对应代次的元数据写好（文件出现、代次对上，最多 15 秒）；连跑 20 次全过。
-  - 经托管入口（backend main `9a799ea` 的 session host 以隔离模式托管 `test/plugins/antigravity/hosted-entry.mjs`，它与 `agent/isolated-entry.mjs` 的循环逐行相同，只是换成测试的 Layer 配置；需要 `CODA_TEST_CODA_BACKEND`）：
-    - 纯 Go 真 Layer：第一轮答完 2.5 秒存好，`close` 48 毫秒结束；`ps` 里没有这个会话目录的进程；下一连接由 `-restore` 接回，第二轮答出口令，模型请求和 `transcript.jsonl` 里都没有 server restart；再次存好后 `close`，同样不留进程。
-    - 替身 Layer（`fake-layer.mjs`：被要求暂停后不再因 stdin 结束而退出，也不理 SIGTERM，和卡住的暂停中 Layer 一样）不回 `pause`，存盘卡住时托管 `close`：810 毫秒结束，`ps` 里没有残留。这个用例在 Layer 改回自成进程组时变红，`ps` 里能看到留下的替身。
-    - 替身每个应答都晚 1.2 秒（单看每一个都在 3 秒内）：`pause` 到 Layer 被结束约 3 秒，`dump` 的应答（3.6 秒）没等到，`saved.json` 没写。所以是共用一个预算，不是逐个请求计时；改成逐请求计时后，这个用例变红（8.4 秒才结束）。`close` 之后同样不留进程。
+  - 生产入口下的替身 Layer：
+    - 不回 `pause`：替身被要求暂停后不再因 stdin 结束而退出，也不理 SIGTERM，和卡住的暂停中 Layer 一样。存盘卡住时托管 `close`，适配器还在预算内等存盘，到宽限期由 session host 的 SIGKILL 连同进程组里的替身一起结束，`ps` 里没有残留。
+    - 每个应答都晚 1.2 秒（单看每一个都在 3 秒内）：从 `pause` 到 Layer 被结束约 3 秒，`dump` 的应答（3.6 秒）没等到，`saved.json` 没写。所以是共用一个预算，不是逐个请求计时。`close` 之后同样不留进程。
+    - 托管取消回归（1.19.0 起）：
+      - 场景：替身第一代照常存盘（快照不可恢复，`dump` 应答后以 75 退出）。下一个 prompt 冷唤醒出第二代，它卡住，从不读 stdin，收到 SIGTERM 才以 125 退出，真 Layer 也是这样。
+      - 触发：第二代用 `fstat` 看到管道里有了字节，也就是适配器自己的 `initialize` 已写出（观察到的写入只有这一条）。这时托管 `close`，不靠固定的等待时间。
+      - 结果：从适配器收到 SIGTERM 起，prompt 的 `send` 以 AbortError 了结约 1 毫秒，`done` 约 30 毫秒，适配器以 0 退出约 30 毫秒，都在 800 毫秒内，`ps` 里没有残留。
+      - 撤回修复（唤醒时照旧抛内部错误）后，这条用例变红：`send` 以普通 Error 了结，入口认不出这是取消。
 
 更多见[好友插件](../friends/README.md#把-agent-借给好友)。
 

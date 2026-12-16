@@ -1,15 +1,15 @@
 // An idle lent session saved to disk and restored by the next connection (agent/snapshot.mjs), for real: the original agy in a
 // real Layer (layer-fixture.mjs's CODA_TEST_AGY_LAYER, whose build also has the pure Go engine), its model a local fake that
 // answers from the history it is sent; no model request leaves the machine, no keychain is read (the launcher key is the one
-// the adapter makes in the session's directory). Saving runs on the pure Go engine with no workspace mount (the Layer saves
-// nothing else yet); the lending configuration (HVF, mount) is let go as before, the reason logged. The control protocol
-// steps that fail are driven against a fake control socket.
+// the adapter makes in the session's directory). Saving runs on the pure Go engine with no workspace mount, and in the lending
+// configuration (HVF, the project machine's workspace mounted, its commands) at the production entry under Core's session host.
+// The control protocol steps that fail are driven against a fake control socket.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { once } from 'node:events';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer as createHttp } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -21,22 +21,25 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { fileDigest, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
-import { suspend } from '../../../plugins/antigravity/agent/snapshot.mjs';
+import { CONTROL_MS, suspend } from '../../../plugins/antigravity/agent/snapshot.mjs';
 import { openRun } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { registerRuntime } from '../../../plugins/antigravity/isolated-runtime.mjs';
 import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
 import { standIn } from './stand-in-launch.mjs';
-import { AGY, BACKEND, LAYER, exec, skip } from './layer-fixture.mjs';
+import { AGY, BACKEND, LAYER, command, exec, skip } from './layer-fixture.mjs';
 
 const MODEL = 'model.layer.test:8080';
 const ASK = 'What was the code word I asked you to remember? Reply with the code word only.';
 const CODE = /layer-code-[0-9a-f]{24}/g;
 const NOTICE = 'server restart';
 const remember = code => `Remember the code word ${code}. Reply with exactly OK and nothing else.`;
+// A turn whose command goes on at the project machine (agy moves it to the background after 2 s and waits for it).
+const LONG = 'coda-step:LONG';
 
 // Gemini API key mode answered here, from the history each request carries (never from memory): the question for the code
 // word, in what the user said since the model last spoke (a cold resume adds its notice after the question), gets the one
-// code word earlier in the conversation; anything else, OK. Every request body is kept.
+// code word earlier in the conversation; LONG (with agy's tools offered), a command that goes on running; anything else, OK.
+// Every request body is kept.
 async function codeModel(t) {
   const bodies = [];
   const server = createHttp(async (request, response) => {
@@ -45,8 +48,10 @@ async function codeModel(t) {
     const contents = body.contents ?? [];
     const turn = contents.findLastIndex(content => content.role === 'model') + 1;
     const codes = [...new Set(JSON.stringify(contents.slice(0, turn)).match(CODE) ?? [])];
-    const said = JSON.stringify(contents.slice(turn)).includes(ASK) ? (codes.length === 1 ? codes[0] : 'NO-SINGLE-CODE') : 'OK';
-    const answer = { candidates: [{ content: { role: 'model', parts: [{ text: said }] }, finishReason: 'STOP', index: 0 }],
+    const recent = JSON.stringify(contents.slice(turn)), tools = (body.tools ?? []).some(tool => tool.functionDeclarations?.length);
+    const said = recent.includes(ASK) ? { text: codes.length === 1 ? codes[0] : 'NO-SINGLE-CODE' }
+      : recent.includes(LONG) && tools ? { functionCall: command('echo started; sleep 300; echo late', 2000) } : { text: 'OK' };
+    const answer = { candidates: [{ content: { role: 'model', parts: [said] }, finishReason: 'STOP', index: 0 }],
       usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }, modelVersion: 'fake' };
     const url = new URL(request.url, 'http://fake');
     if (url.searchParams.get('alt') === 'sse') return response.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
@@ -103,11 +108,11 @@ async function isolated(t) {
 // One connection to the lent session in `directory`, as the Core entry drives openRun. `writes`: the ACP methods the adapter
 // wrote to the Layer (agy); `launches`: the arguments of each Layer it started and its exit; `stray`: answers to no request of
 // the connection's. With `project`, the project machine offers its files (a mount); without, the session has none (the run
-// skips the provider check, as a catalog run does).
-async function connect(t, { directory, layer, profile, project }) {
+// skips the provider check, as a catalog run does). `start` starts each Layer process in place of spawn.
+async function connect(t, { directory, layer, profile, project, start = spawn }) {
   const stop = new AbortController(), writes = [], launches = [], updates = [], stray = [];
   const spawnLayer = (path, args, options) => {
-    const child = spawn(path, args, options);
+    const child = start(path, args, options);
     launches.push({ args, descriptors: options.stdio.length, detached: options.detached,
       exited: new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal }))) });
     const write = child.stdin.write.bind(child.stdin);
@@ -370,35 +375,6 @@ test('pure Go Layer: a restore that cannot go ahead (key deleted, key unreadable
     await link.close();
   });
 
-test('HVF Layer with the workspace mount (the lending configuration): the session is not saved, the reason is logged, and the next connection starts cold',
-  { skip, timeout: 600_000 }, async t => {
-    const logged = logs(t);
-    const model = await codeModel(t);
-    const profile = await profileFor(t, model, { go: false });
-    const project = await fakeProject(t, { 'notes.txt': 'notes\n' });
-    const directory = join(await mkdtemp(join(tmpdir(), 'agy-snapshot-hvf-')), 'run');
-    t.after(() => rm(join(directory, '..'), { recursive: true, force: true }));
-    const layer = { path: LAYER, sha256: await fileDigest(LAYER), snapshot: true };
-    const code = `layer-code-${randomBytes(12).toString('hex')}`;
-    let link = await connect(t, { directory, layer, profile, project });
-    await link.initialize();
-    const sessionId = await link.open();
-    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
-    await link.close();
-    assert.ok(link.launches.every(launch => launch.args.includes('-hardware') && launch.args.includes('-provider') && !control(launch)));
-    assert.match(logged.join('\n'), /空闲存盘未进行，按冷恢复结束 Layer：Layer 不接受 -hardware 与快照参数同用/);
-    assert.ok(!existsSync(join(directory, 'snapshots')));
-
-    link = await connect(t, { directory, layer, profile, project });
-    await link.initialize();
-    assert.ok(link.writes.includes('initialize'));
-    const asked = model.bodies.length;
-    await link.load(sessionId);
-    assert.equal(await link.prompt(sessionId, ASK), code);
-    assert.ok(JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'a cold resume tells the model of a restart');
-    await link.close();
-  });
-
 // A fake Layer control socket answering each op as `answers` says (ok by default, null: never), the ops it was asked kept.
 async function fakeControl(t, answers) {
   const dir = await mkdtemp('/tmp/agy-ctl-');
@@ -589,47 +565,153 @@ test('generations: woken cold, the Layer answers nothing and the connection goes
     assert.ok((await asked).answer.error, 'the request is answered with an error');
   });
 
-// Core's session host (CODA_TEST_CODA_BACKEND's adapters/session-host.mjs) in isolated mode, holding the lent adapter as a lent
-// connection's: hosted-entry.mjs, agent/isolated-entry.mjs with the test's Layer configuration (`config`), in `directory`.
-// `ask` sends an ACP request through the host's socket; `close()` closes it as Core does when it lets the connection go, and
-// resolves once the host has finished: how long that took, and the end of the adapter's standard error the host told.
+// Lending as Core runs it: its session host (CODA_TEST_CODA_BACKEND's adapters/session-host.mjs) in isolated mode holding the
+// manifest's `isolated.command` (agent/isolated-entry.mjs, as it is), given what Core and the lender machine give it: the plugin
+// settings (CODA_PLUGIN_SETTINGS: the Layer artifact, its digest, idle saving), the agy Coda found (CODA_TOOLS), the session's
+// directory (CODA_ISOLATED_DIR), a HOME of its own, and the project machine through the host's MCP entrance
+// (CODA_ISOLATED_MCP), each callback answered here by a fake project machine. What a test gives the entry from outside: the fake
+// model, the Layer profile it reads from CODA_ANTIGRAVITY_TEST_PROFILE (agy's own calls to Google go to a local sink that closes
+// them), and the lender's login, a temporary token file it reads from CODA_ANTIGRAVITY_TEST_LOGIN in place of the keychain: no
+// keychain is asked, which the session checks as it ends (no `security` started). observe-entry.mjs watches the adapter (marks:
+// its SIGTERM and exit, its log lines, each program it starts, the Layers and what it writes them, how a prompt's send and the
+// run's done settle). These tests judge times (a save before Core's 5 s at rest, an exit within the host's grace), which a busy
+// disk lengthens (a dump writes the whole guest): run this file alone, not alongside other Layer tests (--test-concurrency=1).
 const HOST = BACKEND && join(BACKEND, 'src/adapters/session-host.mjs');
 const hostedSkip = skip || (!BACKEND ? 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 9a799ea 起的 backend 目录，已装依赖）' : false);
-async function hosted(t, directory, config) {
+const PLUGIN = fileURLToPath(new URL('../../../plugins/antigravity', import.meta.url));
+const ISOLATED = JSON.parse(await readFile(join(PLUGIN, 'package.json'), 'utf8')).contributes.agents.find(agent => agent.id === 'antigravity').isolated.command;
+const OBSERVE = fileURLToPath(new URL('./observe-entry.mjs', import.meta.url));
+// Core's session host: SIGTERM to the adapter's group, SIGKILL this long after (domain/agent-protocol.mjs TERM_GRACE). Core lets a
+// lent connection go once the session has rested this long (service.mjs restDeadline).
+const TERM_GRACE = 800, REST = 5000;
+const GOOGLE = ['www.googleapis.com:443', 'oauth2.googleapis.com:443', 'daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.googleapis.com:443'];
+
+// One lending session (its directory, home, project machine, model) and its connections. `model`: a fake model (the code word one)
+// and the profile naming it; none for a stand-in Layer. `connect(layer, snapshot)`: a connection, its Layer the artifact at `layer`
+// with that digest in the settings. `marks()`: observe-entry.mjs's marks so far; `logged(from)`: the adapter's log lines from mark
+// `from`; `saved(link, generation)`: `saved.json` once the adapter logged that generation saved (and the mark's time) after the
+// save the last call found, or the connection closed and the failure told with what it logged; `trace(from)`: the Layers started from mark `from` on (`launches`), the ACP
+// methods written to them (`writes`), their ends.
+async function lending(t, { model = true } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'agy-lending-'));
+  const directory = join(root, 'run'), home = join(root, 'home'), file = join(root, 'observe.ndjson'), login = join(root, 'login');
+  await mkdir(directory, { mode: 0o700 });
+  await mkdir(home, { mode: 0o700 });
+  await writeFile(login, JSON.stringify({ auth_method: 'oauth', token: { access_token: `fake-${randomBytes(8).toString('hex')}` } }), { mode: 0o600 });
+  const project = await fakeProject(t, { 'notes.txt': 'notes\n' });
+  const forward = forwardTo(project.url), garbled = [];
+  let fake, profile, sunk = 0;
+  if (model) {
+    fake = await codeModel(t);
+    const sink = createServer(socket => { sunk++; socket.destroy(); });
+    await new Promise(resolve => sink.listen(0, '127.0.0.1', resolve));
+    t.after(() => sink.close());
+    const given = await profileFor(t, fake, { go: false });
+    given.tcp = { ...given.tcp, ...Object.fromEntries(GOOGLE.map(target => [target, `127.0.0.1:${sink.address().port}`])) };
+    profile = join(root, 'profile.json');
+    await writeFile(profile, JSON.stringify(given));
+  }
+  const marks = async () => existsSync(file) ? (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)) : [];
+  const logged = async (from = 0) => (await marks()).slice(from).filter(mark => mark.log).map(mark => mark.log);
+  // No keychain was asked: of the programs the adapters started (the Layers among them, so the watch saw them), none is `security`.
+  t.after(async () => {
+    try {
+      const started = (await marks()).filter(mark => mark.started).map(mark => mark.started);
+      assert.ok(started.length, 'the adapter was watched');
+      assert.deepEqual(started.filter(program => program.endsWith('/security') || program === 'security'), []);
+      // Each MCP callback came through the host whole, and reached the project machine whole.
+      assert.deepEqual([garbled, project.garbled], [[], []]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  t.after(async () => { if (sunk) t.diagnostic(`agy 对 Google 的连接被本机 sink 关掉 ${sunk} 次`); });
+  let found = 0;
+  return {
+    directory, project, model: fake, marks, logged,
+    connect: async (layer = LAYER, snapshot = true) => host(t, directory, {
+      CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': layer, 'antigravity.layerSha256': await fileDigest(layer), 'antigravity.idleSnapshot': snapshot }),
+      CODA_TOOLS: JSON.stringify({ agy: AGY }), HOME: home, CODA_ANTIGRAVITY_TEST_LOGIN: login, CODA_TEST_OBSERVE: file,
+      ...profile ? { CODA_ANTIGRAVITY_TEST_PROFILE: profile } : {},
+    }, forward, garbled),
+    async saved(link, generation) {
+      const said = new RegExp(`已空闲存盘（代次 ${generation}，`), next = async () => (await marks()).findIndex((mark, index) => index >= found && said.test(mark.log ?? ''));
+      try {
+        await until(async () => await next() >= 0, 15_000);
+      } catch (error) {
+        assert.fail(`${error.message}\n${(await link.close()).stderr}`);
+      }
+      found = await next();
+      return { ...await saved(directory), at: (await marks())[found++].at };
+    },
+    async trace(from) {
+      const seen = (await marks()).slice(from);
+      return { launches: seen.filter(mark => mark.launch), writes: seen.filter(mark => 'write' in mark).map(mark => mark.write),
+        ended: seen.filter(mark => mark.ended).map(mark => mark.ended) };
+    },
+  };
+}
+
+// The session host holding the entry in `directory` with `env`, a connection of it as the backend attaches: `ask` sends an ACP
+// request and waits for its answer, `post` only sends it, `notify` sends a notification; each MCP callback of the adapter is
+// answered by `forward` (the project machine); one whose request body is no JSON is kept in `garbled` (the host's frame as it
+// came), and forwarded all the same. `before(at)`: the time of the last message on the connection (either way, callbacks
+// included) before `at`, where Core's rest begins; `since(at)`: how long after `at` each message since came. `close()` closes it as Core does when it lets the connection go, and resolves
+// once the host has finished: how long that took (for the log only), how the adapter exited, the end of its standard error.
+async function host(t, directory, env, forward, garbled) {
   const dir = await mkdtemp('/tmp/agyh-');
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const host = spawn(process.execPath, [HOST, '--dir', join(dir, 'h'), '--cwd', directory, '--isolated', process.execPath,
-    fileURLToPath(new URL('./hosted-entry.mjs', import.meta.url))],
-  { env: { ...process.env, CODA_ISOLATED_DIR: directory, CODA_TEST_HOSTED: JSON.stringify(config) }, stdio: ['ignore', 'ignore', 'inherit'] });
-  const exited = once(host, 'exit');
+  const child = spawn(process.execPath, [HOST, '--dir', join(dir, 'h'), '--cwd', directory, '--isolated', '--', '/bin/sh', '-c', ISOLATED],
+    { env: { ...process.env, ...env, CODA_ISOLATED_DIR: directory, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: PLUGIN,
+      NODE_OPTIONS: `--import ${OBSERVE}` }, stdio: ['ignore', 'ignore', 'inherit'] });
+  const exited = once(child, 'exit');
   while (!existsSync(join(dir, 'h', 'sock'))) await delay(20);
   // A test that failed before its close leaves neither the host nor the adapter's group (and a Layer in it) running.
   const { agentPid } = JSON.parse(await readFile(join(dir, 'h', 'host.json'), 'utf8'));
-  t.after(() => { for (const pid of [host.pid, -agentPid]) try { process.kill(pid, 'SIGKILL'); } catch {} });
+  t.after(() => { for (const pid of [child.pid, -agentPid]) try { process.kill(pid, 'SIGKILL'); } catch {} });
   const socket = createConnection(join(dir, 'h', 'sock'));
   await once(socket, 'connect');
-  const waiting = new Map(), updates = [], ended = Promise.withResolvers();
-  createInterface({ input: socket }).on('line', line => {
+  const waiting = new Map(), updates = [], messages = [], ended = Promise.withResolvers();
+  const send = message => {
+    messages.push(Date.now());
+    socket.write(JSON.stringify({ type: 'send', message }) + '\n');
+  };
+  createInterface({ input: socket }).on('line', async line => {
     const frame = JSON.parse(line);
     if (frame.type === 'exit') ended.resolve(frame);
     if (frame.type !== 'entry' || frame.dir !== 'in') return;
+    messages.push(Date.now());
     const { message } = frame;
+    if (message.method === '_coda/isolated/mcp') {
+      const { server, method, headers, body } = message.params.request;
+      try { JSON.parse(body); } catch { garbled.push(line); }
+      const { status, headers: answered, body: text } = await forward(JSON.stringify({ server, method, headers, body }), new AbortController().signal);
+      return send({ jsonrpc: '2.0', id: message.id, result: { status, headers: answered, body: text } });
+    }
     if (message.method === 'session/update') updates.push(message.params.update);
     else if (!message.method) waiting.get(message.id)?.resolve(message);
   });
   socket.write(JSON.stringify({ type: 'attach', protocol: 1 }) + '\n');
   let id = 0;
-  const ask = async (method, params) => {
+  const post = (method, params) => {
     const answer = Promise.withResolvers();
     waiting.set(++id, answer);
-    socket.write(JSON.stringify({ type: 'send', message: { jsonrpc: '2.0', id, method, params } }) + '\n');
-    const message = await answer.promise;
+    send({ jsonrpc: '2.0', id, method, params });
+    return answer.promise;
+  };
+  const ask = async (method, params) => {
+    const message = await post(method, params);
     assert.ok(message.result, JSON.stringify(message.error));
     return message.result;
   };
   return {
-    ask,
-    initialize: () => ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: { friendMcpNames: [] } } }),
+    ask, post,
+    notify: (method, params) => send({ jsonrpc: '2.0', method, params }),
+    before: at => messages.findLast(time => time <= at),
+    since: at => messages.filter(time => time > at).map(time => time - at),
+    initialize: () => ask('initialize', { protocolVersion: 1, clientCapabilities: {}, _meta: { coda: { friendMcpNames: [], providerMcpNames: [FILES_SERVER] } } }),
+    open: () => ask('session/new', { cwd: '/project', mcpServers: [] }).then(opened => opened.sessionId),
+    load: sessionId => ask('session/load', { sessionId, cwd: '/project', mcpServers: [] }),
     async prompt(sessionId, said) {
       const from = updates.length;
       assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: said }] })).stopReason, 'end_turn');
@@ -639,10 +721,13 @@ async function hosted(t, directory, config) {
       const sent = Date.now();
       socket.write(JSON.stringify({ type: 'close' }) + '\n');
       const [frame] = await Promise.all([ended.promise, exited]);
-      return { ms: Date.now() - sent, stderr: frame.stderr ?? '' };
+      return { ms: Date.now() - sent, code: frame.code, signal: frame.signal, stderr: frame.stderr ?? '' };
     },
   };
 }
+
+// A cold resume's turn may say something of the restart before it answers: the answer is its last line.
+const answered = said => said.split('\n').filter(Boolean).at(-1);
 
 // The processes still running whose command line names `directory` (a Layer's -host-dir and -state are in it), once the host
 // has gone: none may be left.
@@ -654,88 +739,333 @@ async function leftIn(directory) {
     await delay(100);
   }
 }
+// The Layer processes still running for the session in `directory` (the host names it too).
+const layersIn = async directory => (await exec('/bin/ps', ['-Ao', 'pid=,args='])).stdout.split('\n')
+  .filter(line => line.includes(directory) && line.includes(' guest '));
+const flags = launch => ['-hardware', '-provider', '-control', '-snapshot-key', '-generation', '-restore'].filter(flag => launch.launch.includes(flag));
 
-
-test('hosted (Core session host, pure Go Layer): the resting session is saved before Core lets the connection go, the close ends at once with no Layer left, and the next connection restores it',
-  { skip: hostedSkip, timeout: 600_000 }, async t => {
-    const model = await codeModel(t);
-    const profile = await profileFor(t, model, { go: true });
-    const directory = join(await mkdtemp(join(tmpdir(), 'agy-snapshot-hosted-')), 'run');
-    t.after(() => rm(join(directory, '..'), { recursive: true, force: true }));
-    await mkdir(directory, { mode: 0o700 });
-    const config = { agy: AGY, layer: { path: LAYER, sha256: await fileDigest(LAYER), snapshot: true }, profile };
-    const code = `layer-code-${randomBytes(12).toString('hex')}`;
-
-    let link = await hosted(t, directory, config);
-    await link.initialize();
-    const { sessionId } = await link.ask('session/new', { cwd: '/project', mcpServers: [] });
-    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
-    const answered = Date.now();
-    await until(() => existsSync(join(directory, 'snapshots', 'saved.json')), 15_000);
-    const parked = Date.now() - answered;
-    // Saved before Core's 5 s at rest, with room to spare.
-    assert.ok(parked < 4500, `${parked} ms`);
-    let closed = await link.close();
-    t.diagnostic(`第一轮答完 ${parked} ms 存好；close 到托管退出 ${closed.ms} ms`);
-    assert.ok(closed.ms < 800 + 500, `${closed.ms} ms`);
-    assert.match(closed.stderr, /已空闲存盘（代次 1/);
-    assert.deepEqual(await leftIn(directory), []);
-
-    link = await hosted(t, directory, config);
-    await link.initialize();
-    const asked = model.bodies.length;
-    await link.ask('session/load', { sessionId, cwd: '/project', mcpServers: [] });
-    assert.equal(await link.prompt(sessionId, ASK), code);
-    assert.ok(!JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'no restart notice to the model');
-    assert.ok(!(await secondTurn(directory, sessionId, code)).toLowerCase().includes(NOTICE), 'no restart notice in the transcript');
-    await savedAt(directory, 2);
-    closed = await link.close();
-    assert.ok(closed.ms < 800 + 500, `${closed.ms} ms`);
-    assert.doesNotMatch(closed.stderr, /快照未能恢复/);
-    assert.deepEqual(await leftIn(directory), []);
-  });
-
-// A stand-in for the Layer process (fake-layer.mjs), started by startLayer as the Layer that saves: agy's part answered, its
-// control socket answering as `answers` says (each op: { ms, answer } after ms, or null: never), ignoring SIGTERM.
-async function stalled(t, answers) {
-  const directory = join(await mkdtemp(join(tmpdir(), 'agy-snapshot-stalled-')), 'run');
-  t.after(() => rm(join(directory, '..'), { recursive: true, force: true }));
-  await mkdir(directory, { mode: 0o700 });
-  const log = join(directory, '..', 'fake-layer.ndjson');
-  const config = { agy: AGY, layer: { path: LAYER, sha256: await fileDigest(LAYER), snapshot: true }, profile: { steps: 1 },
-    fake: { script: fileURLToPath(new URL('./fake-layer.mjs', import.meta.url)), log, answers } };
-  const marks = async () => existsSync(log) ? (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line)) : [];
-  const link = await hosted(t, directory, config);
-  await link.initialize();
-  await link.ask('session/new', { cwd: '/project', mcpServers: [] });
-  return { directory, link, marks };
+// The connection closed as Core lets it go: the adapter, sent SIGTERM with its group, exits of itself (0) within the host's grace,
+// from the SIGTERM it was sent (observe-entry.mjs); nothing of the session is left running. How long the close took end to end is
+// told, not judged.
+async function closes(t, lent, link) {
+  const from = (await lent.marks()).length;
+  const closed = await link.close();
+  const seen = (await lent.marks()).slice(from);
+  const term = seen.find(mark => mark.signal === 'SIGTERM'), exit = seen.find(mark => 'exit' in mark);
+  assert.ok(term && exit, JSON.stringify(seen.filter(mark => !mark.log)));
+  t.diagnostic(`SIGTERM 到适配器退出 ${exit.at - term.at} ms（close 到托管退出 ${closed.ms} ms）`);
+  assert.ok(exit.at - term.at < TERM_GRACE, `${exit.at - term.at} ms`);
+  assert.deepEqual([exit.exit, closed.code, closed.signal], [0, 0, null], closed.stderr);
+  assert.deepEqual(await leftIn(lent.directory), []);
+  return closed;
+}
+// Saved before Core lets the connection go: from the last message on the connection (where Core's rest begins) to the save.
+function savedInTime(t, link, saved) {
+  const rested = saved.at - link.before(saved.at);
+  t.diagnostic(`最后一条消息到存好 ${rested} ms`);
+  assert.ok(rested < REST, `${rested} ms`);
+  return rested;
 }
 
-test('hosted: the control socket does not answer the pause and Core lets the connection go meanwhile; the close still ends within the host\'s grace and no Layer is left, though it ignores SIGTERM',
-  { skip: hostedSkip, timeout: 60_000 }, async t => {
-    const { directory, link, marks } = await stalled(t, { pause: null });
-    await until(async () => (await marks()).some(mark => mark.op === 'pause'), 10_000);
-    const closed = await link.close();
-    t.diagnostic(`close 到托管退出 ${closed.ms} ms`);
-    assert.ok(closed.ms < 800 + 500, `${closed.ms} ms`);
-    assert.deepEqual(await leftIn(directory), []);
-    assert.ok((await marks()).some(mark => mark.signal === 'SIGTERM'), 'the host signalled the Layer with the adapter\'s group');
+test('lending (production entry, HVF with the workspace mount): each round at rest is saved and its Layer ends; the next connection restores it, with no restart notice and no initialize to agy, round after round',
+  { skip: hostedSkip, timeout: 1_800_000 }, async t => {
+    const lent = await lending(t);
+    const { directory, model } = lent, store = join(directory, 'snapshots');
+    const code = `layer-code-${randomBytes(12).toString('hex')}`;
+    let link = await lent.connect();
+    const first = await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
+    let answered = Date.now();
+    const rounds = [];
+    for (let generation = 1; generation <= 4; generation++) {
+      const saved = await lent.saved(link, generation);
+      const rested = savedInTime(t, link, saved);
+      // What came on the connection after the turn's answer, and the adapter's account of the save (each step's time).
+      t.diagnostic(`代次 ${generation}：答完后的消息 ${link.since(answered).filter(after => after < saved.at - answered).map(after => `+${after}`).join(' ')} ms；` +
+        (await lent.logged()).findLast(line => line.includes(`已空闲存盘（代次 ${generation}，`)));
+      // Its Layer is gone (its memory with it) while the connection is still there.
+      await until(async () => !(await layersIn(directory)).length, 5_000);
+      assert.equal(saved.layerSha256, await fileDigest(LAYER));
+      const bytes = (await stat(join(store, saved.snapshot))).size;
+      const dumped = Number((await lent.logged()).findLast(line => line.includes(`已空闲存盘（代次 ${generation}，`)).match(/暂停到存好 (\d+) 毫秒/)[1]);
+      await closes(t, lent, link);
+      if (generation === 4) {
+        rounds.push({ generation, rested, dumped, bytes });
+        break;
+      }
+
+      const from = (await lent.marks()).length, asked = model.bodies.length;
+      link = await lent.connect();
+      const began = Date.now();
+      assert.deepEqual(await link.initialize(), first);
+      const restored = Date.now() - began;
+      await link.load(sessionId);
+      const ready = Date.now() - began;
+      assert.equal(await link.prompt(sessionId, ASK), code, `round ${generation + 1} has the first round in its context`);
+      answered = Date.now();
+      const { launches, writes } = await lent.trace(from);
+      assert.deepEqual(launches.map(flags), [['-hardware', '-provider', '-control', '-snapshot-key', '-generation', '-restore']]);
+      assert.ok(launches.every(launch => launch.detached === false));
+      assert.deepEqual(writes, ['session/resume', 'session/prompt'], 'agy is not given initialize');
+      assert.ok(!JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'no restart notice to the model');
+      assert.ok(!(await secondTurn(directory, sessionId, code)).toLowerCase().includes(NOTICE), 'no restart notice in the transcript');
+      assert.ok(!existsSync(join(store, saved.snapshot)), 'the snapshot taken by the restore is gone');
+      rounds.push({ generation, rested, dumped, bytes, restored, ready });
+    }
+    for (const round of rounds) t.diagnostic(`代次 ${round.generation}：最后一条消息到存好 ${round.rested} ms，暂停到存好 ${round.dumped} ms，快照 ${round.bytes} 字节` +
+      (round.restored ? `；下一连接 initialize 恢复 ${round.restored} ms，到 session/load 应答（可接收下一轮）${round.ready} ms` : ''));
   });
 
-test('hosted: answers that each come within the control budget but not all of them: the budget is one for all, the Layer is ended at its end, nothing saved, and the close leaves no Layer',
-  { skip: hostedSkip, timeout: 60_000 }, async t => {
-    const ok = answer => ({ ms: 1200, answer });
-    const { directory, link, marks } = await stalled(t, { pause: ok({ ok: true, state: 'paused' }), inventory: ok(saveable),
-      dump: ok({ ok: true, state: 'suspended', snapshot: { restorable: true, generation: 1, bytes: 1 } }) });
-    await until(async () => (await marks()).some(mark => mark.signal === 'SIGTERM'), 15_000);
-    const seen = await marks(), at = op => seen.find(mark => mark.op === op || mark.signal === op).at;
-    assert.deepEqual(seen.filter(mark => mark.op).map(mark => mark.op), ['pause', 'inventory', 'dump']);
-    // From the pause asked to the Layer ended: the one budget (3 s), short of the dump's answer (3.6 s).
-    const spent = at('SIGTERM') - at('pause');
-    assert.ok(spent >= 2900 && spent < 3500, `${spent} ms`);
+test('lending (production entry): a round that ends with its command still running at the project machine is not saved (the Layer\'s inventory finds the process at the provider), the Layer ends as before, and the next connection starts cold and goes on',
+  { skip: hostedSkip, timeout: 900_000 }, async t => {
+    const lent = await lending(t);
+    const { directory, model, project } = lent;
+    const code = `layer-code-${randomBytes(12).toString('hex')}`;
+    let link = await lent.connect();
+    await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
+    // agy waits for a command it moved to the background before it ends the turn; the turn is cancelled as the command runs,
+    // and the project machine, busy, does not take agy's stop of it (EAGAIN): the round ends with the command running there.
+    const { busy } = project;
+    project.busy = op => op === 'signal';
+    const from = (await lent.marks()).length;
+    const turn = link.post('session/prompt', { sessionId, prompt: [{ type: 'text', text: LONG }] });
+    await until(() => project.spawned.length, 60_000);
+    await delay(4000);
+    link.notify('session/cancel', { sessionId });
+    assert.equal((await turn).result?.stopReason, 'cancelled', JSON.stringify(await turn));
+    // At rest, the Layer's inventory names the process at the provider (its remote-process blocker), and the Layer runs on.
+    const refused = /空闲存盘未成，Layer 照常运行：盘点有阻挡项：(.*；)?child pid \d+ runs at the provider, which a save does not hold/;
+    await until(async () => (await lent.logged(from)).some(line => refused.test(line)), 15_000);
+    t.diagnostic((await lent.logged(from)).filter(line => line.includes('空闲存盘')).join('\n'));
+    assert.deepEqual(project.running().length, 1);
+    assert.equal((await layersIn(directory)).length, 1);
     assert.ok(!existsSync(join(directory, 'snapshots', 'saved.json')));
+    assert.ok(!(await lent.logged(from)).some(line => line.includes('已空闲存盘')));
+    await closes(t, lent, link);
+    project.busy = busy;
+
+    const cold = (await lent.marks()).length, asked = model.bodies.length;
+    link = await lent.connect();
+    await link.initialize();
+    await link.load(sessionId);
+    assert.equal(answered(await link.prompt(sessionId, ASK)), code);
+    const { launches, writes } = await lent.trace(cold);
+    assert.ok(launches.length === 1 && !flags(launches[0]).includes('-restore'), JSON.stringify(launches.map(flags)));
+    assert.deepEqual(writes.slice(0, 2), ['initialize', 'session/resume']);
+    assert.ok(JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'a cold resume tells the model of a restart');
+    // With nothing running, the cold session is saved again.
+    savedInTime(t, link, await lent.saved(link, 1));
+    await closes(t, lent, link);
+  });
+
+// The same build signed again under another identifier, with the same entitlements, at `path`: another artifact, of another digest.
+async function resigned(path) {
+  const entitlements = `${path}.plist`;
+  await copyFile(LAYER, path);
+  await writeFile(entitlements, (await exec('/usr/bin/codesign', ['-d', '--entitlements', '-', '--xml', LAYER])).stdout);
+  await exec('/usr/bin/codesign', ['-f', '-s', '-', '-i', 'agy-test-other-layer', '--entitlements', entitlements, path]);
+  assert.notEqual(await fileDigest(path), await fileDigest(LAYER));
+  return path;
+}
+
+test('lending (production entry): a restore refused, of a damaged snapshot or of one another Layer artifact dumped, starts agy cold and the snapshot goes',
+  { skip: hostedSkip, timeout: 1_200_000 }, async t => {
+    const lent = await lending(t);
+    const { directory } = lent, store = join(directory, 'snapshots');
+    const other = await resigned(join(directory, '..', 'other-layer'));
+    const code = `layer-code-${randomBytes(12).toString('hex')}`;
+    let link = await lent.connect();
+    await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
+
+    // The chain's newest generation: the first connection's, then that of the chain each refused restore starts, restored once.
+    let generation = 1;
+    for (const [name, artifact, reason, refused] of [
+      ['a damaged snapshot', LAYER, /快照未能恢复，改为冷恢复：Layer 以 \d+ 退出：.+/, async ({ snapshot }) => {
+        const file = join(store, snapshot), bytes = await readFile(file);
+        bytes[bytes.length >> 1] ^= 0xff;
+        await writeFile(file, bytes);
+      }],
+      ['another Layer artifact', other, /快照未能恢复，改为冷恢复：快照由另一份 Layer 制品存下，制品摘要不符/, async () => {}],
+    ]) {
+      const saved = await lent.saved(link, generation);
+      await closes(t, lent, link);
+      await refused(saved);
+      const from = (await lent.marks()).length;
+      link = await lent.connect(artifact);
+      await link.initialize();
+      const { launches, writes } = await lent.trace(from);
+      // The damaged one is refused by the Layer, which started restoring it; the other artifact never restores it.
+      assert.deepEqual(launches.map(launch => flags(launch).includes('-restore')), artifact === LAYER ? [true, false] : [false], name);
+      assert.equal(writes[0], 'initialize', `${name}: agy started cold`);
+      assert.ok((await lent.logged(from)).some(line => reason.test(line)), name);
+      assert.ok(!existsSync(join(store, saved.snapshot)) && !existsSync(join(store, 'saved.json')), `${name}: the snapshot is gone`);
+      await link.load(sessionId);
+      assert.equal(answered(await link.prompt(sessionId, ASK)), code, name);
+      const again = await lent.saved(link, 1);
+      assert.equal(again.layerSha256, await fileDigest(artifact), name);
+      await closes(t, lent, link);
+      link = await lent.connect(artifact);
+      await link.initialize();
+      await link.load(sessionId);
+      assert.equal(await link.prompt(sessionId, ASK), code, `${name}: the new chain restores`);
+      generation = 2;
+    }
+    await lent.saved(link, 2);
+    await closes(t, lent, link);
+  });
+
+test('lending (production entry): the artifact at the Layer path replaced while the connection rests saved: the next round starts cold from the file there, and the next save records it',
+  { skip: hostedSkip, timeout: 900_000 }, async t => {
+    const lent = await lending(t);
+    const { directory, model } = lent, store = join(directory, 'snapshots');
+    const path = join(directory, '..', 'layer');
+    await copyFile(LAYER, path);
+    const other = await resigned(join(directory, '..', 'other-layer'));
+    const code = `layer-code-${randomBytes(12).toString('hex')}`;
+    const link = await lent.connect(path);
+    await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
+    const saved = await lent.saved(link, 1);
+    assert.equal(saved.layerSha256, await fileDigest(LAYER));
+    // Replaced as an update would replace it: another file renamed over the path.
+    await rename(other, path);
+    const from = (await lent.marks()).length, asked = model.bodies.length;
+    assert.equal(answered(await link.prompt(sessionId, ASK)), code);
+    const { launches, writes } = await lent.trace(from);
+    assert.deepEqual(launches.map(launch => flags(launch).includes('-restore')), [false], 'the snapshot is not restored by the other artifact');
+    assert.deepEqual(writes, ['initialize', 'session/resume', 'session/prompt']);
+    assert.ok((await lent.logged(from)).some(line => /快照未能恢复，改为冷恢复：快照由另一份 Layer 制品存下，制品摘要不符/.test(line)));
+    assert.ok(!existsSync(join(store, saved.snapshot)));
+    assert.ok(JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'cold: agy tells the model of a restart');
+    const again = await lent.saved(link, 1);
+    assert.equal(again.layerSha256, await fileDigest(path), 'the save records the artifact it ran on');
+    await closes(t, lent, link);
+  });
+
+test('lending (production entry) with idle saving off: no control socket, key or snapshot; the Layer ends as before and the next connection starts agy cold',
+  { skip: hostedSkip, timeout: 900_000 }, async t => {
+    const lent = await lending(t);
+    const { directory, model } = lent;
+    const code = `layer-code-${randomBytes(12).toString('hex')}`;
+    let link = await lent.connect(LAYER, false);
+    await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, remember(code)), 'OK');
+    await closes(t, lent, link);
+    const from = (await lent.marks()).length, asked = model.bodies.length;
+    link = await lent.connect(LAYER, false);
+    await link.initialize();
+    await link.load(sessionId);
+    assert.equal(answered(await link.prompt(sessionId, ASK)), code);
+    await closes(t, lent, link);
+    const { launches } = await lent.trace(0);
+    assert.ok(launches.length === 2 && launches.every(launch => flags(launch).join() === '-hardware,-provider' && launch.detached),
+      JSON.stringify(launches.map(flags)));
+    assert.deepEqual((await lent.trace(from)).writes.slice(0, 2), ['initialize', 'session/resume']);
+    assert.ok(!(await lent.logged()).some(line => line.includes('空闲存盘')));
+    assert.ok(JSON.stringify(model.bodies.slice(asked)).toLowerCase().includes(NOTICE), 'a cold resume tells the model of a restart');
+    assert.ok(!existsSync(join(directory, 'snapshots')));
+  });
+
+// A stand-in for the Layer (fake-layer.mjs) pinned as the Layer artifact (an executable that runs it with `answers` and `stuck`),
+// at the production entry: agy's part answered, its control socket answering as `answers` says (each op: { ms, answer } after ms,
+// or null: never), ignoring SIGTERM; from its `stuck`th start on, stuck before reading anything. `fake()`: its marks.
+async function stalled(t, answers, stuck) {
+  const lent = await lending(t, { model: false });
+  const log = join(lent.directory, '..', 'fake-layer.ndjson'), artifact = join(lent.directory, '..', 'fake-layer');
+  const config = JSON.stringify({ log, answers, stuck });
+  await writeFile(artifact, `#!${process.execPath}\nprocess.argv.splice(2, 0, ${JSON.stringify(config)});\n` +
+    `import(${JSON.stringify(new URL('./fake-layer.mjs', import.meta.url).href)});\n`, { mode: 0o755 });
+  const fake = async () => existsSync(log) ? (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line)) : [];
+  const link = await lent.connect(artifact);
+  await link.initialize();
+  const sessionId = await link.open();
+  return { lent, link, fake, sessionId };
+}
+
+test('production entry: the control socket does not answer the pause and Core lets the connection go meanwhile; the host ends the adapter\'s group at its grace and no Layer is left, though it ignores SIGTERM',
+  { skip: hostedSkip, timeout: 60_000 }, async t => {
+    const { lent, link, fake } = await stalled(t, { pause: null });
+    await until(async () => (await fake()).some(mark => mark.op === 'pause'), 10_000);
     const closed = await link.close();
-    assert.ok(closed.ms < 800 + 500, `${closed.ms} ms`);
-    assert.match(closed.stderr, /空闲存盘未成，结束 Layer，下一请求冷启动：控制通道 3000 毫秒内没有应答完/);
-    assert.deepEqual(await leftIn(directory), []);
+    t.diagnostic(`close 到托管退出 ${closed.ms} ms`);
+    // The adapter waits for the save within its budget: the host's SIGKILL at its grace ends it and the Layer in its group.
+    assert.deepEqual([closed.code, closed.signal], [null, 'SIGKILL']);
+    assert.deepEqual(await leftIn(lent.directory), []);
+    assert.ok((await fake()).some(mark => mark.signal === 'SIGTERM'), 'the host signalled the Layer with the adapter\'s group');
+  });
+
+test('production entry: answers that each come within the control budget but not all of them: the budget is one for all, the Layer is ended at its end, nothing saved, and the close leaves no Layer',
+  { skip: hostedSkip, timeout: 60_000 }, async t => {
+    const ok = answer => ({ ms: 1400, answer });
+    const { lent, link, fake } = await stalled(t, { pause: ok({ ok: true, state: 'paused' }), inventory: ok(saveable),
+      dump: ok({ ok: true, state: 'suspended', snapshot: { restorable: true, generation: 1, bytes: 1 } }) });
+    await until(async () => (await fake()).some(mark => mark.signal === 'SIGTERM'), 15_000);
+    const seen = await fake(), at = op => seen.find(mark => mark.op === op || mark.signal === op).at;
+    assert.deepEqual(seen.filter(mark => mark.op).map(mark => mark.op), ['pause', 'inventory', 'dump']);
+    // From the pause asked to the Layer ended: the one budget, short of the dump's answer (4.2 s).
+    const spent = at('SIGTERM') - at('pause');
+    assert.ok(spent >= CONTROL_MS - 100 && spent < 4200, `${spent} ms`);
+    assert.ok(!existsSync(join(lent.directory, 'snapshots', 'saved.json')));
+    assert.ok((await lent.logged()).some(line => new RegExp(`空闲存盘未成，结束 Layer，下一请求冷启动：控制通道 ${CONTROL_MS} 毫秒内没有应答完`).test(line)));
+    const closed = await link.close();
+    t.diagnostic(`close 到托管退出 ${closed.ms} ms`);
+    assert.deepEqual(await leftIn(lent.directory), []);
+  });
+
+test('production entry: woken cold, the Layer is stuck before it reads anything and Core lets the connection go once the adapter\'s own initialize is written to it: the prompt\'s send and the run\'s done settle within the host\'s grace, the adapter exits 0 and no Layer is left',
+  { skip: hostedSkip, timeout: 60_000 }, async t => {
+    const at = answer => ({ ms: 0, answer });
+    const { lent, link, fake, sessionId } = await stalled(t, { pause: at({ ok: true, state: 'paused' }), inventory: at(saveable),
+      dump: at({ ok: true, state: 'suspended', snapshot: { restorable: false, generation: 1, bytes: 1, problem: 'stand-in' } }) }, 2);
+    await until(async () => (await fake()).some(mark => mark.op === 'dump'), 10_000);
+    // The next prompt wakes the connection: no snapshot, so a cold Layer, to which the adapter writes its own initialize first.
+    const from = (await lent.marks()).length;
+    link.post('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+    await until(async () => (await fake()).some(mark => mark.stdin), 10_000);
+    const { launches, writes } = await lent.trace(from);
+    assert.deepEqual([launches.length, writes], [1, ['initialize']]);
+    const closed = await link.close();
+    const seen = (await lent.marks()).slice(from), mark = test => seen.find(test);
+    const term = mark(each => each.signal === 'SIGTERM'), sent = mark(each => each.send), done = mark(each => each.done), exit = mark(each => 'exit' in each);
+    assert.ok(term && sent && done && exit, JSON.stringify(seen.filter(each => !each.log)));
+    t.diagnostic(`SIGTERM 后 send ${sent.send}（${sent.error ?? ''}）${sent.at - term.at} ms，done ${done.at - term.at} ms，退出 ${exit.at - term.at} ms；close 到托管退出 ${closed.ms} ms`);
+    // The prompt's send ends as the connection does (cancelled), and the run is done, each within the grace.
+    assert.deepEqual([sent.send, sent.error], ['rejected', 'AbortError']);
+    assert.ok(sent.at - term.at < TERM_GRACE && done.at - term.at < TERM_GRACE, `send ${sent.at - term.at} ms, done ${done.at - term.at} ms`);
+    assert.ok(exit.at - term.at < TERM_GRACE, `${exit.at - term.at} ms`);
+    assert.deepEqual([exit.exit, closed.code, closed.signal], [0, 0, null], closed.stderr);
+    assert.deepEqual(await leftIn(lent.directory), []);
+    assert.ok((await fake()).some(each => each.signal === 'SIGTERM'), 'the stuck Layer was ended with the adapter\'s group');
+  });
+
+test('HVF Layer with the workspace mount, of a Layer that refuses the saving flags before the session begins (one older than saving there): started again without them, the session goes on, the reason logged',
+  { skip, timeout: 600_000 }, async t => {
+    const logged = logs(t);
+    const model = await codeModel(t);
+    const profile = await profileFor(t, model, { go: false });
+    const project = await fakeProject(t, { 'notes.txt': 'notes\n' });
+    const directory = join(await mkdtemp(join(tmpdir(), 'agy-snapshot-older-')), 'run');
+    t.after(() => rm(join(directory, '..'), { recursive: true, force: true }));
+    const layer = { path: LAYER, sha256: await fileDigest(LAYER), snapshot: true };
+    // What agent-layer main before HVF saving says to these flags, before any session.
+    const older = (path, args, options) => args.includes('-control')
+      ? spawn('/bin/sh', ['-c', 'echo "layer: -provider requires one -policy without -stream, -batch-policy or -control" >&2; exit 125'], options)
+      : spawn(path, args, options);
+    const link = await connect(t, { directory, layer, profile, project, start: older });
+    await link.initialize();
+    const sessionId = await link.open();
+    assert.equal(await link.prompt(sessionId, 'Reply with exactly OK and nothing else.'), 'OK');
+    await link.close();
+    assert.deepEqual(link.launches.map(launch => [control(launch), launch.detached, launch.descriptors]), [[true, false, 4], [false, true, 3]]);
+    assert.deepEqual(link.writes.filter(Boolean).slice(0, 2), ['initialize', 'session/new']);
+    assert.match(logged.join('\n'), /空闲存盘不可用，本次冷启动不带存盘参数：-provider requires one -policy/);
+    assert.match(logged.join('\n'), /空闲存盘未进行，按冷恢复结束 Layer：Layer 不接受存盘参数/);
+    assert.ok(!existsSync(join(directory, 'snapshots')));
   });
