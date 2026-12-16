@@ -196,6 +196,8 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
   - 也就是说，关闭时再存盘（agy 约 1 秒）在托管下做不完；而被暂停的 Layer 如果自成一组，适配器被杀后就会一直留着，占着内存。
 - **在关闭之前存盘**（与 Core 的 5 秒空闲回收配合）：
   - 连接上双向都没有消息、也没有 agy 未应答的请求，静止满 `PARK_MS`（1 秒，1.19.0 起；1.18.0 为 1.5 秒）后，适配器主动存盘：`pause`（`timeoutMs` 1000），`inventory`，盘点 `saveable` 为真时 `dump` 到 `snapshots/<随机 UUID>.snap`。Layer 以 75（已挂起）退出，内存随之释放。
+  - **模型长连接（1.19.2 起）**：只有上面的空闲条件成立时，适配器才在 `inventory` 和 `dump` 中分别声明 `"waive":["tcp-recent"]`（agent-layer `75e1ec8` 起）。模型已答完但仍保持连接时，agy 最近 10 秒内读过对端数据这一项不再阻挡存盘。未读、待发、等回复等其他阻挡项照常检查。盘点的豁免不延续到存盘，日志「已空闲存盘」里的 `tcp-recent waived N 条连接` 按 `dump` 应答的 `waived` 数组计数，空数组记 0。恢复后 Layer 把原有直拨连接呈现为重置，agy 自己重连。
+  - **旧 Layer**：实测 `229648f` 忽略 `waive`，`inventory` 和 `dump` 成功应答都没有 `waived`。适配器记录不支持豁免的原因，沿用该次结果，后续步骤不带 `waive`。若 Layer 明确因 `waive` 报错，则在同一控制连接和预算内去掉参数重试该步。盘点仍受阻时照常 `resume`，当前会话继续运行，连接回收后下一轮冷恢复。
   - 从连上控制套接字到最后一个应答（包括失败后补发的 `resume`），共用一个预算 `CONTROL_MS` = 3.5 秒（1.19.0 起；1.18.0 为 3 秒）。所以存盘最晚在最后一条消息之后 4.5 秒结束，早于项目机的 5 秒；而项目机的 5 秒是从它收到最后一次变化时才开始算的，比出借端看到的还要晚一点。日志里写出每一步的用时（connect、pause、inventory、dump、resume），成功和失败都写。
   - 这 4.5 秒为什么这样分（1.19.0 起，实测于正式出借配置，agy 1.5.20，快照约 120–160 MB）：
     - 一次存盘的时间几乎全在 `dump`。pause 和 inventory 各只要几毫秒，最多见过一次 pause 253 毫秒。
@@ -294,6 +296,7 @@ Core 隔离运行时（清单的 `isolated.command`，`agent/isolated-entry.mjs`
       - 「宽限内退出」：从适配器收到 SIGTERM 到它退出，必须少于 800 毫秒，而且退出码为 0；
       - 端到端的 `close` 用时只写进诊断，不参与断言。
     - 制品替身：替身 Layer 是一个可执行文件（`#!node`，运行 `fake-layer.mjs`），放在 `antigravity.layerPath`，摘要照样钉住。
+    - 长连接对照（1.19.2）：离线假模型结束 HTTP 应答后保持连接，keep-alive 超时设为 30 秒。用 Layer `229648f` 时，盘点因 `tcp-recent` 被挡（上次读取距今 1734 毫秒），原连接和冷恢复后都能答出口令。换成 `75e1ec8` 后连续四轮都存好，每轮日志记 `tcp-recent waived 1 条连接`，第二轮起假模型每轮都收到新连接上的请求。
     - 连续四轮：每轮答完后存盘，`ps` 里这个会话的 Layer 在连接还在时就已退出，内存随之释放；`close` 不留进程。下一连接用 `-restore` 接回：启动参数同时有 `-hardware`、`-provider`、`-control`、`-restore`，且留在适配器进程组；`initialize` 的应答与第一轮相同；agy 只收到 `session/resume`、`session/prompt`。每轮都答出第一轮的口令，模型请求和 `transcript.jsonl` 里都没有 server restart，被领取的快照已删掉，`saved.json` 记着当前制品的 `layerSha256`。一次运行的数据（日志「暂停到存好」是从 `pause` 到 `dump` 应答的时间；restore 时间是从下一连接的 `initialize` 起算）：
 
       | 代次 | 最后一条消息到存好 | 暂停到存好 | 快照 | restore 到 `initialize` 应答 | 到 `session/load` 应答（可接收下一轮） |
