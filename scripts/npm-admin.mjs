@@ -6,7 +6,7 @@
 // 其余告诉流程下一步要凭据还是系统密码。
 // 放弃时写 browser-abort.json，run-cli 随即停下。隔离的 npmrc 与 token 只在 run-cli 的私有临时目录里，用完 logout 并删除。
 // 每个子命令的参数取自环境变量：
-//   MODE PACKAGE VERSION MESSAGE  preflight | run-cli | verify-bootstrap
+//   MODE PACKAGE VERSION MESSAGE DEFER  preflight | run-cli | verify-bootstrap（MODE 为 bootstrap、verify 或 deprecate；verify 不登录 npm）
 //   SECRETS                       unpack-secrets（secret-request 的 secrets JSON 字符串）
 //   reuse-secrets | load-secrets  记下本会话已存的固定内存句柄 / 取出本次运行记下的句柄与下一个要填的字段供代填
 //   REASON                        abort-browser
@@ -62,16 +62,21 @@ async function versionDoc(name, version, fetch) {
   return data;
 }
 
-// bootstrap：包须在本仓公开清单里，目标版本就是本仓 package.json 的版本（publish.yml 发的就是它）。
+// bootstrap、verify：包须在本仓公开清单里，目标版本就是本仓 package.json 的版本（publish.yml 发的就是它）；verify 不写 npm，不需要登录。
 // deprecate：沿用 publish-npm.mjs --deprecate 的输入规则、单版本读取与仓库归属（本仓清单内，或 registry repository 指向本仓）；
 // 版本须已在 npm 上，已带同样的废弃说明时不必再写。
-export async function preflight({ mode, name, version = '', message = '' }, { fetch = globalThis.fetch, list = packages } = {}) {
-  if (mode === 'bootstrap') {
-    if (message) throw new Error('bootstrap 不接受 message');
+// defer 只认缺省（空）、true、false，且 true 只配 bootstrap：写 npm 之前就在这里拒绝别的值（如拼错的 tru），流程据返回的布尔值分支。
+const DEFER = new Map([['', false], ['false', false], ['true', true]]);
+
+export async function preflight({ mode, name, version = '', message = '', defer = '' }, { fetch = globalThis.fetch, list = packages } = {}) {
+  if (!DEFER.has(defer)) throw new Error(`defer 只能留空、true 或 false：${defer}`);
+  if (DEFER.get(defer) && mode !== 'bootstrap') throw new Error(`defer=true 只用于 bootstrap：${mode}`);
+  if (mode === 'bootstrap' || mode === 'verify') {
+    if (message) throw new Error(`${mode} 不接受 message`);
     const [{ manifest }] = selectPackages(list(), name);
-    if (version && version !== manifest.version) throw new Error(`bootstrap 的 version 只能是 ${name} 在本仓的版本 ${manifest.version}：${version}`);
+    if (version && version !== manifest.version) throw new Error(`${mode} 的 version 只能是 ${name} 在本仓的版本 ${manifest.version}：${version}`);
     const data = await versionDoc(name, manifest.version, fetch);
-    return { needs_write: true, version: manifest.version, registry: data ? 'published' : 'missing' };
+    return { needs_write: mode === 'bootstrap', defer: DEFER.get(defer), version: manifest.version, registry: data ? 'published' : 'missing' };
   }
   if (mode === 'deprecate') {
     const text = deprecateInput({ name, version, message });
@@ -79,9 +84,9 @@ export async function preflight({ mode, name, version = '', message = '' }, { fe
     if (data?.version !== version) throw new Error(`${name}@${version} 在 npm 上不存在`);
     assertOwned(name, data, list());
     const done = data.deprecated === text;
-    return { needs_write: !done, version, registry: done ? 'deprecated' : 'published' };
+    return { needs_write: !done, defer: false, version, registry: done ? 'deprecated' : 'published' };
   }
-  throw new Error(`mode 只能是 bootstrap 或 deprecate：${mode}`);
+  throw new Error(`mode 只能是 bootstrap、verify 或 deprecate：${mode}`);
 }
 
 const HANDLE = /^memory:\S+$/;
@@ -514,6 +519,13 @@ async function checkProvenance({ name, version, url, bytes }, fetch) {
     throw new Error(`provenance 的构建工作流是 ${workflow?.repository} 的 ${workflow?.path}，预期 https://github.com/${REPO} 的 ${WORKFLOW_PATH}；ref 是 ${workflow?.ref}，预期 ${MAIN_REF}`);
 }
 
+// npm 的 os / cpu 规则：列表为空不限；`!` 开头的是排除项；有正向项时当前值必须在其中。
+const allows = (list, value) => {
+  const denied = list?.filter(item => item.startsWith('!')).map(item => item.slice(1)) ?? [], allowed = list?.filter(item => !item.startsWith('!')) ?? [];
+  return !denied.includes(value) && (!allowed.length || allowed.includes(value));
+};
+export const installable = ({ os, cpu }, platform = process.platform, arch = process.arch) => allows(os, platform) && allows(cpu, arch);
+
 function npmInstall(name, version) {
   const dir = mkdtempSync(join(tmpdir(), 'npm-admin-install-'));
   try {
@@ -521,6 +533,15 @@ function npmInstall(name, version) {
     const result = spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...REGISTRY_FLAGS, `${name}@${version}`], { cwd: dir, stdio: 'inherit' });
     if (result.status !== 0) throw new Error(`npm install ${name}@${version} 失败：${result.error?.message ?? `退出码 ${result.status}`}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// 本机装不了的平台包（os / cpu 不符）不 npm install：只让 npm 再读一遍 registry 上的完整性摘要与 os / cpu，须与已核对的版本文档一致。
+function npmView(name, version, data, run) {
+  const result = run('npm', ['view', `${name}@${version}`, 'dist.integrity', 'os', 'cpu', '--json', ...REGISTRY_FLAGS], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`npm view ${name}@${version} 失败：${result.error?.message ?? (result.stderr?.trim() || `退出码 ${result.status}`)}`);
+  const seen = JSON.parse(result.stdout);
+  if (seen['dist.integrity'] !== data.dist.integrity || JSON.stringify(seen.os) !== JSON.stringify(data.os) || JSON.stringify(seen.cpu) !== JSON.stringify(data.cpu))
+    throw new Error(`npm view ${name}@${version} 与 registry 版本文档不一致：${result.stdout.trim()}`);
 }
 
 export const VERIFY_LIMITS = Object.freeze({ interval: 15_000, total: 20 * 60_000, dispatch: 12 });
@@ -550,8 +571,10 @@ export async function verifyBootstrap({ name, version }, {
   const actual = createHash('sha1').update(bytes).digest('hex');
   if (actual !== shasum) throw new Error(`${name}@${version} 的 tarball SHA-1 ${actual} 与 dist.shasum ${shasum} 不符`);
   await checkProvenance({ name, version, url: data.dist.attestations.url, bytes }, fetch);
-  await install(name, version);
-  console.log(`${name}@${version} 已上线：SHA-1 ${shasum} 一致，provenance 指向本仓 ${WORKFLOW_PATH} 构建的同一 tarball，可以安装`);
+  const local = installable(data);
+  if (local) await install(name, version);
+  else npmView(name, version, data, run);
+  console.log(`${name}@${version} 已上线：SHA-1 ${shasum} 一致，provenance 指向本仓 ${WORKFLOW_PATH} 构建的同一 tarball，${local ? '可以安装' : `本机（${process.platform}-${process.arch}）装不了，改核对 npm view 的完整性摘要与 os / cpu 一致`}`);
 }
 
 function summary(env, text) {
@@ -561,7 +584,7 @@ function summary(env, text) {
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const [command, ...rest] = argv;
-  const input = { mode: env.MODE, name: env.PACKAGE ?? '', version: env.VERSION ?? '', message: env.MESSAGE ?? '' };
+  const input = { mode: env.MODE, name: env.PACKAGE ?? '', version: env.VERSION ?? '', message: env.MESSAGE ?? '', defer: env.DEFER ?? '' };
   const dir = () => stateDir(env.CODA_ARTIFACTS);
   if (command === 'verify-system-auth') {
     const { values } = parseArgs({ args: rest, options: { seq: { type: 'string' }, 'auth-id': { type: 'string' } } });
@@ -574,7 +597,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       rmSync(dir(), { recursive: true, force: true });
       const result = await preflight(input);
       writeOutputs(result, env.GITHUB_OUTPUT);
-      return summary(env, result.needs_write ? `${input.name}@${result.version}：npm 上现为 ${result.registry}，需要登录 npm 执行 ${input.mode}`
+      return summary(env, input.mode === 'verify' ? `${input.name}@${result.version}：npm 上现为 ${result.registry}，不登录 npm，只核验（没上线就经 publish.yml 发布）`
+        : result.needs_write ? `${input.name}@${result.version}：npm 上现为 ${result.registry}，需要登录 npm 执行 ${input.mode}`
         : `${input.name}@${result.version} 已带同样的废弃说明，无需写入`);
     }
     case 'unpack-secrets':

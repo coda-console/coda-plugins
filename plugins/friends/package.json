@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.40.2",
+  "version": "0.41.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -46,6 +46,7 @@
   "optionalUses": {
     "coda/usage@1": ["settlement"],
     "model-router/source@1": ["read"],
+    "model-router/policy@1": ["read"],
     "coda/plugin@1": ["read"],
     "claude/friend-runtime@1": ["session"],
     "antigravity/friend-runtime@1": ["session"],

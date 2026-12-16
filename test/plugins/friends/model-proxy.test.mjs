@@ -18,8 +18,8 @@ const FRIENDS = [
 const OWNER = '11111111-2222-4333-8444-555555555555';
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages';
-// 收到的第 n 条通知（已规范化成 v2 字段）；`kind` 给 model-router/source@1 就是旧版 v1 通知规范化来的。
-const notice = (n, { from = R1, gateway = G1, displayName = `S${n}`, api = ANTHROPIC, kind = api } = {}) => ({
+// 收到的第 n 条通知（已规范化成 v2 字段）；默认是来源记录（model-router/source@1，旧版 v1 通知规范化来的），`kind` 给原生接口名就是原生服务的 v2 通知。
+const notice = (n, { from = R1, gateway = G1, displayName = `S${n}`, api = ANTHROPIC, kind = MODEL_SOURCE } = {}) => ({
   v: kind === MODEL_SOURCE ? 1 : 2, issuerRoot: from, grantId: `grant-${n}`, api, target: { kind, id: uuid(200 + n), holder: uuid(100 + n) }, capability: 'model-use',
   displayName, bridge: uuid(300 + n), from, gateway, channel: { node: 'n1', peerNode: null },
 });
@@ -92,53 +92,63 @@ test('调用方：只认本机的 model-router 插件；页面、客户端、别
   assert.deepEqual([t1.state.listed, t1.coda.opened], [0, []]);
 });
 
-test('目录：每项一个叶子（签发根 + 完整 target + api 派生，不随显示名变），带 api、显示名、型号；同名型号各自成条；只走签通知的网关；按目标协议给定位参数', async () => {
-  const chat = notice(1, { api: CHAT, displayName: 'Alpha' }), resp = notice(2, { api: RESPONSES }), legacy = notice(3, { from: R2, gateway: G2, kind: MODEL_SOURCE, displayName: 'Beta' });
-  const t1 = setup([chat, resp, legacy]);
-  t1.coda.models[uuid(301)] = () => Response.json({ object: 'list', data: [{ id: 'gpt-x', object: 'model' }, { id: 'shared', object: 'model' }] });
-  Object.assign(t1.coda.models, { [uuid(302)]: ['gpt-r'], [uuid(303)]: ['claude-b', 'shared'] });
+test('目录：只列来源记录，每项一个叶子（签发根 + 完整 target + api 派生，不随显示名变），带 api、显示名、型号；同名型号各自成条；只走签通知的网关；原生接口的通知不进目录', async () => {
+  const one = notice(1, { displayName: 'Alpha' }), two = notice(2, { from: R2, gateway: G2, displayName: 'Beta' });
+  const native = [notice(3, { api: CHAT, kind: CHAT }), notice(4, { api: RESPONSES, kind: RESPONSES }), notice(5, { kind: ANTHROPIC })];
+  const t1 = setup([one, ...native, two]);
+  Object.assign(t1.coda.models, { [uuid(301)]: ['claude-a', 'shared'], [uuid(302)]: ['claude-b', 'shared'], [uuid(303)]: ['gpt-x'], [uuid(304)]: ['gpt-r'], [uuid(305)]: ['claude-n'] });
   const first = await t1.proxy.catalog({}, ROUTER);
   assert.equal(first.truncated, false);
   assert.match(first.revision, /^[0-9a-f]{16}$/);
-  assert.deepEqual(first.leaves.sort((a, b) => a.api < b.api ? -1 : 1), [
-    { id: leafOf(legacy), api: ANTHROPIC, displayName: 'Beta', issuerRoot: R2, models: [
-      { id: idOf(legacy, 'claude-b'), upstream: 'claude-b', displayName: 'CLAUDE-B' }, { id: idOf(legacy, 'shared'), upstream: 'shared', displayName: 'SHARED' }] },
-    { id: leafOf(chat), api: CHAT, displayName: 'Alpha', issuerRoot: R1, models: [
-      { id: idOf(chat, 'gpt-x'), upstream: 'gpt-x', displayName: 'gpt-x' }, { id: idOf(chat, 'shared'), upstream: 'shared', displayName: 'shared' }] },
-    { id: leafOf(resp), api: RESPONSES, displayName: 'S2', issuerRoot: R1, models: [{ id: idOf(resp, 'gpt-r'), upstream: 'gpt-r', displayName: 'GPT-R' }] },
+  assert.deepEqual(first.leaves.sort((a, b) => a.displayName < b.displayName ? -1 : 1), [
+    { id: leafOf(one), api: ANTHROPIC, displayName: 'Alpha', issuerRoot: R1, models: [
+      { id: idOf(one, 'claude-a'), upstream: 'claude-a', displayName: 'CLAUDE-A' }, { id: idOf(one, 'shared'), upstream: 'shared', displayName: 'SHARED' }] },
+    { id: leafOf(two), api: ANTHROPIC, displayName: 'Beta', issuerRoot: R2, models: [
+      { id: idOf(two, 'claude-b'), upstream: 'claude-b', displayName: 'CLAUDE-B' }, { id: idOf(two, 'shared'), upstream: 'shared', displayName: 'SHARED' }] },
   ]);
   assert.ok(first.leaves.every(leaf => /^[0-9a-f]{16}$/.test(leaf.id)));
-  const variants = [{ issuerRoot: R2 }, { api: RESPONSES, target: { ...chat.target, kind: RESPONSES } }, { target: { ...chat.target, id: uuid(9) } }, { target: { ...chat.target, holder: uuid(9) } }];
-  assert.equal(new Set([chat, ...variants.map(more => ({ ...chat, ...more }))].map(leafOf)).size, 5, '签发根、target 的哪一项或 api 不同，叶子就不同');
-  assert.equal(leafOf({ ...chat, displayName: '改名了', grantId: 'other' }), leafOf(chat), '显示名、授权号不进叶子');
+  const variants = [{ issuerRoot: R2 }, { api: RESPONSES }, { target: { ...one.target, id: uuid(9) } }, { target: { ...one.target, holder: uuid(9) } }, { target: { ...one.target, kind: ANTHROPIC } }];
+  assert.equal(new Set([one, ...variants.map(more => ({ ...one, ...more }))].map(leafOf)).size, 6, '签发根、target 的哪一项或 api 不同，叶子就不同');
+  assert.equal(leafOf({ ...one, displayName: '改名了', grantId: 'other' }), leafOf(one), '显示名、授权号不进叶子');
   assert.deepEqual(t1.coda.opened.map(({ node, kind, bridge, stream, path, method, params }) => [node, kind, bridge, stream, path, method, params]).sort(), [
-    ['n1', MODEL_SHARE, uuid(301), 'streams/use', '/models', 'GET', { holder: uuid(101), kind: CHAT, id: uuid(201) }],
-    ['n1', MODEL_SHARE, uuid(302), 'streams/use', '/models', 'GET', { holder: uuid(102), kind: RESPONSES, id: uuid(202) }],
-    ['n2', MODEL_SHARE, uuid(303), 'streams/use', '/models', 'GET', { holder: uuid(103), source: uuid(203), limit: '1000' }],
-  ], 'OpenAI 读一页不带翻页参数；来源记录目标沿用 holder + source');
+    ['n1', MODEL_SHARE, uuid(301), 'streams/use', '/models', 'GET', { holder: uuid(101), source: uuid(201), limit: '1000' }],
+    ['n2', MODEL_SHARE, uuid(302), 'streams/use', '/models', 'GET', { holder: uuid(102), source: uuid(202), limit: '1000' }],
+  ], '来源记录目标沿用 holder + source，原生接口的通知一个也没读');
   // 显示名改了叶子与型号 ID 不变，revision 也不变；型号集合变了 revision 才变。
-  t1.state.received = [{ ...chat, displayName: '改名了' }, resp, legacy];
+  t1.state.received = [{ ...one, displayName: '改名了' }, ...native, two];
   const again = await t1.proxy.catalog({}, ROUTER);
   assert.equal(again.revision, first.revision);
-  assert.equal(again.leaves.find(leaf => leaf.id === leafOf(chat)).displayName, '改名了');
-  t1.coda.models[uuid(302)] = ['gpt-r', 'gpt-r2'];
+  assert.equal(again.leaves.find(leaf => leaf.id === leafOf(one)).displayName, '改名了');
+  t1.coda.models[uuid(302)] = ['claude-b', 'claude-b2'];
   assert.notEqual((await t1.proxy.catalog({}, ROUTER)).revision, first.revision);
 });
 
-test('调用：三种协议各转到自己的路径；请求体只换顶层 model、查询参数照转、定位参数由通知填入；剥本地鉴权头', async () => {
-  const chat = notice(1, { api: CHAT }), resp = notice(2, { api: RESPONSES }), legacy = notice(3, { kind: MODEL_SOURCE });
-  const t1 = setup([chat, resp, legacy]);
-  Object.assign(t1.coda.models, { [uuid(301)]: ['gpt-x'], [uuid(302)]: ['gpt-r'], [uuid(303)]: ['claude-a'] });
+test('原生接口的通知：call 一律拒绝（叶子不存在，404），不发往网关；也不读它的型号', async () => {
+  const native = notice(1, { api: CHAT, kind: CHAT }), nativeAnthropic = notice(2, { kind: ANTHROPIC });
+  const t1 = setup([native, nativeAnthropic]);
+  Object.assign(t1.coda.models, { [uuid(301)]: ['gpt-x'], [uuid(302)]: ['claude-a'] });
+  t1.coda.answer = () => Response.json({ ok: true });
+  assert.deepEqual((await t1.proxy.catalog({}, ROUTER)).leaves, []);
+  for (const [one, path, upstream] of [[native, '/messages', 'gpt-x'], [nativeAnthropic, '/messages', 'claude-a'], [nativeAnthropic, '/messages/count_tokens', 'claude-a']]) {
+    const response = await post(t1, path, idOf(one, upstream));
+    const body = await response.json();
+    assert.deepEqual([response.status, body.type, body.error.type], [404, 'error', 'not_found_error'], `${one.target.kind} ${path}`);
+  }
+  const chat = await post(t1, '/chat/completions', idOf(native, 'gpt-x'));
+  assert.equal(chat.status, 404);
+  assert.deepEqual(t1.coda.opened, [], '没有任何请求发往网关');
+});
+
+test('调用：请求体只换顶层 model、查询参数照转、定位参数由通知填入；剥本地鉴权头', async () => {
+  const legacy = notice(3);
+  const t1 = setup([legacy]);
+  t1.coda.models[uuid(303)] = ['claude-a'];
   await listed(t1);
   t1.coda.answer = call => Response.json({ path: call.path });
   const headers = { authorization: 'Bearer LOCAL-TOKEN', 'x-api-key': 'LOCAL-KEY', cookie: 'a=LOCAL', accept: 'application/json', 'anthropic-version': '2023-06-01' };
-  for (const [one, path, upstream] of [[chat, '/chat/completions', 'gpt-x'], [resp, '/responses', 'gpt-r'], [legacy, '/messages', 'claude-a']]) {
-    const response = await post(t1, path, idOf(one, upstream), { headers, search: '&beta=true&holder=EVIL&kind=EVIL&id=EVIL&source=EVIL&stream=x' });
-    assert.deepEqual([response.status, await response.json()], [200, { path }], path);
-  }
+  const response = await post(t1, '/messages', idOf(legacy, 'claude-a'), { headers, search: '&beta=true&holder=EVIL&kind=EVIL&id=EVIL&source=EVIL&stream=x' });
+  assert.deepEqual([response.status, await response.json()], [200, { path: '/messages' }]);
   assert.deepEqual(posts(t1.coda).map(({ node, bridge, path, method, params, text }) => [node, bridge, path, method, params, JSON.parse(text).model]), [
-    ['n1', uuid(301), '/chat/completions', 'POST', { holder: uuid(101), kind: CHAT, id: uuid(201), beta: 'true' }, 'gpt-x'],
-    ['n1', uuid(302), '/responses', 'POST', { holder: uuid(102), kind: RESPONSES, id: uuid(202), beta: 'true' }, 'gpt-r'],
     ['n1', uuid(303), '/messages', 'POST', { holder: uuid(103), source: uuid(203), beta: 'true' }, 'claude-a'],
   ]);
   for (const call of posts(t1.coda)) {
@@ -186,59 +196,54 @@ test('count_tokens：转到 POST /messages/count_tokens，应答原样', async (
 });
 
 test('只改顶层 model 的值，其余原文逐字节照发：大整数、嵌套的同名 model、转义、空白、非 ASCII 都不动', async () => {
-  const anthropic = notice(1), chat = notice(2, { api: CHAT });
-  const t1 = setup([anthropic, chat]);
-  Object.assign(t1.coda.models, { [uuid(301)]: ['claude-a'], [uuid(302)]: ['claude-a'] });
+  const anthropic = notice(1);
+  const t1 = setup([anthropic]);
+  t1.coda.models[uuid(301)] = ['claude-a'];
   t1.coda.answer = () => Response.json({ ok: true });
   const raw = (model, value) => `{ "max_tokens" : 9007199254740993,"temperature":1.50,\n  "metadata":{"model":"keep-me","nested":{"model":["x",{"model":1e400}]}},\n`
     + `  "mo\\u0064el_hint":"model","messages":[{"role":"user","content":"引用 \\"model\\": \\"${model}\\" }"}],\t"model"  :  ${value} , "tail":[1,2.0,-0e0,true,null]}`;
-  for (const [one, path] of [[anthropic, '/messages'], [anthropic, '/messages/count_tokens'], [chat, '/chat/completions']]) {
-    const id = idOf(one, 'claude-a');
+  for (const path of ['/messages', '/messages/count_tokens']) {
+    const id = idOf(anthropic, 'claude-a');
     const response = await post(t1, path, id, { raw: raw(id, JSON.stringify(id)) });
     assert.equal(response.status, 200, path);
     assert.equal(t1.coda.opened.at(-1).text, raw(id, '"claude-a"'), path);
   }
 });
 
-test('错误：按目标协议的形状；未知型号或叶子 404、叶子与路径的协议不配 400、坏叶子与坏请求体 400、未知路径 404、GET 405；持有机拒绝 403（revoked 当场移除）、连不上 503、别的 502', async () => {
-  const a = notice(1), c = notice(2, { from: R2, gateway: G2, api: CHAT });
+test('错误：Anthropic 形状；未知型号或叶子 404、坏叶子与坏请求体 400、未知路径（含 OpenAI 的两条）404、GET 405；持有机拒绝 403（revoked 当场移除）、连不上 503、别的 502', async () => {
+  const a = notice(1), c = notice(2, { from: R2, gateway: G2 });
   const t1 = setup([a, c]);
-  Object.assign(t1.coda.models, { [uuid(301)]: ['claude-a'], [uuid(302)]: ['gpt-c'] });
+  Object.assign(t1.coda.models, { [uuid(301)]: ['claude-a'], [uuid(302)]: ['claude-c'] });
   await listed(t1);
-  const A = idOf(a, 'claude-a'), C = idOf(c, 'gpt-c');
-  const anthropic = async (response, status, type) => {
+  const A = idOf(a, 'claude-a'), C = idOf(c, 'claude-c');
+  const anthropic = async (response, status, type, code) => {
     const body = await response.json();
     assert.deepEqual([response.status, body.type, body.error.type], [status, 'error', type]);
     return body;
   };
-  const openai = async (response, status, type, code) => {
-    const body = await response.json();
-    assert.deepEqual([response.status, body.error.type, body.error.code], [status, type, code]);
-    return body;
-  };
   await anthropic(await post(t1, '/messages', `${leafOf(a)}/claude-zzz`), 404, 'not_found_error');
-  await openai(await post(t1, '/chat/completions', 'gpt-c', { leaf: leafOf(c) }), 404, 'not_found_error', 'model_not_found');
-  await openai(await post(t1, '/chat/completions', C, { leaf: leafOf(a) }), 404, 'not_found_error', 'model_not_found');
-  await openai(await post(t1, '/responses', C), 400, 'invalid_request_error', 'wrong_api');
-  await anthropic(await post(t1, '/messages', C), 400, 'invalid_request_error');
-  await openai(await post(t1, '/chat/completions', C, { leaf: 'not-a-leaf' }), 400, 'invalid_request_error', 'invalid_leaf');
-  await openai(await post(t1, '/chat/completions', C, { raw: '{"model":' }), 400, 'invalid_request_error', 'invalid_body');
+  await anthropic(await post(t1, '/messages', 'claude-c', { leaf: leafOf(c) }), 404, 'not_found_error');
+  await anthropic(await post(t1, '/messages', C, { leaf: leafOf(a) }), 404, 'not_found_error');
+  await anthropic(await post(t1, '/messages', C, { leaf: 'not-a-leaf' }), 400, 'invalid_request_error');
+  await anthropic(await post(t1, '/messages', C, { raw: '{"model":' }), 400, 'invalid_request_error');
   await anthropic(await post(t1, '/messages', A, { raw: '{"max_tokens":1}' }), 400, 'invalid_request_error');
   await anthropic(await post(t1, '/models', A), 404, 'not_found_error');
   await anthropic(await post(t1, '/v1/messages', A), 404, 'not_found_error');
-  await openai(await t1.proxy.call(new Request(`http://friends.local/chat/completions?leaf=${leafOf(c)}`), ROUTER), 405, 'invalid_request_error', null);
+  await anthropic(await post(t1, '/chat/completions', A), 404, 'not_found_error');
+  await anthropic(await post(t1, '/responses', A), 404, 'not_found_error');
+  await anthropic(await t1.proxy.call(new Request(`http://friends.local/messages?leaf=${leafOf(c)}`), ROUTER), 405, 'invalid_request_error');
   assert.deepEqual(posts(t1.coda), [], '上面这些都没转出去');
 
   t1.coda.answer = () => { throw fail('forbidden'); };
-  const denied = await openai(await post(t1, '/chat/completions', C), 403, 'permission_error', 'forbidden');
+  const denied = await anthropic(await post(t1, '/messages', C), 403, 'permission_error');
   assert.equal(denied.error.message, '这个模型的分享已撤销或你无权使用');
   assert.deepEqual((await listed(t1)).sort(), [A, C].sort(), 'forbidden 不移除');
   t1.coda.answer = () => { throw fail('service_unavailable'); };
   await anthropic(await post(t1, '/messages', A), 503, 'api_error');
   t1.coda.answer = () => { throw fail('holder_offline'); };
-  await openai(await post(t1, '/chat/completions', C), 503, 'api_error', 'holder_offline');
+  await anthropic(await post(t1, '/messages', C), 503, 'api_error');
   t1.coda.answer = () => { throw fail('boom'); };
-  await openai(await post(t1, '/chat/completions', C), 502, 'api_error', 'boom');
+  await anthropic(await post(t1, '/messages', C), 502, 'api_error');
   const { revision } = await t1.proxy.catalog({}, ROUTER);
   t1.coda.answer = () => { throw fail('revoked'); };
   await anthropic(await post(t1, '/messages', A), 403, 'permission_error');
@@ -321,12 +326,12 @@ test('读取失败与有效空列表分开：非 2xx、形状不对、超时、�
 });
 
 test('叶子按已确认的分享快照建：持有机答了有效的空列表，叶子照常出现、models 为空；首次就读失败的仍暂不可用、不出叶子', async () => {
-  const empty = notice(1, { api: CHAT, displayName: '空的' }), broken = notice(2, { from: R2, gateway: G2 });
+  const empty = notice(1, { displayName: '空的' }), broken = notice(2, { from: R2, gateway: G2 });
   const t1 = setup([empty, broken]);
   t1.coda.models[uuid(301)] = [];
   t1.coda.models[uuid(302)] = () => Response.json({}, { status: 502 });
   const first = await t1.proxy.catalog({}, ROUTER);
-  assert.deepEqual(first.leaves, [{ id: leafOf(empty), api: CHAT, displayName: '空的', issuerRoot: R1, models: [] }]);
+  assert.deepEqual(first.leaves, [{ id: leafOf(empty), api: ANTHROPIC, displayName: '空的', issuerRoot: R1, models: [] }]);
   assert.ok(t1.logs.some(line => line.includes('暂不可用')));
   // 读成以后才出叶子；型号集合与叶子集合变了 revision 都变。
   t1.coda.models[uuid(302)] = ['claude-b'];
@@ -340,28 +345,28 @@ test('叶子按已确认的分享快照建：持有机答了有效的空列表�
 });
 
 test('显示名在读取边界规整：不是字符串就用型号 ID；一个目标给了坏显示名，别的叶子照常列出', async () => {
-  const bad = notice(1), good = notice(2, { from: R2, gateway: G2, api: RESPONSES });
+  const bad = notice(1), good = notice(2, { from: R2, gateway: G2 });
   const t1 = setup([bad, good]);
   t1.coda.models[uuid(301)] = () => Response.json({ data: [{ id: 'claude-obj', display_name: { text: 'x' } }, { id: 'claude-num', display_name: 7 }, { id: 'claude-null', display_name: null }], has_more: false });
-  t1.coda.models[uuid(302)] = ['gpt-r'];
+  t1.coda.models[uuid(302)] = ['claude-r'];
   const { leaves } = await t1.proxy.catalog({}, ROUTER);
   assert.deepEqual(leaves.map(leaf => [leaf.id, leaf.models.map(model => [model.id, model.displayName])]).sort(), [
     [leafOf(bad), [[idOf(bad, 'claude-obj'), 'claude-obj'], [idOf(bad, 'claude-num'), 'claude-num'], [idOf(bad, 'claude-null'), 'claude-null']]],
-    [leafOf(good), [[idOf(good, 'gpt-r'), 'GPT-R']]],
+    [leafOf(good), [[idOf(good, 'claude-r'), 'CLAUDE-R']]],
   ].sort());
   assert.ok(leaves.every(leaf => leaf.models.every(model => typeof model.displayName === 'string')));
 });
 
-test('调用时按需刷新失败：按路径所属协议答约定的错误体（连不上 503、别的 502），不抛给开流方；调用方不对仍在开流前拒', async () => {
+test('调用时按需刷新失败：答 Anthropic 形状的错误体（连不上 503、别的 502），不抛给开流方；调用方不对仍在开流前拒', async () => {
   const one = notice(1);
   const t1 = setup([one]);
   t1.coda.models[uuid(301)] = ['claude-a'];
   const reads = [fail('service_unavailable', 'Accord 读不到'), new Error('坏了')];
   const proxy = createModelProxy(t1.coda, { list: async () => { throw reads.shift(); }, owner: OWNER, log: () => {} });
   const ask = (path, model) => proxy.call(new Request(`http://friends.local${path}?leaf=${leafOf(one)}`, { method: 'POST', body: JSON.stringify({ model }) }), ROUTER);
-  const unreachable = await ask('/chat/completions', idOf(one, 'claude-a'));
+  const unreachable = await ask('/messages/count_tokens', idOf(one, 'claude-a'));
   assert.equal(unreachable.status, 503);
-  assert.deepEqual((await unreachable.json()).error.code, 'service_unavailable');
+  assert.match((await unreachable.json()).error.message, /Accord 读不到/);
   const broken = await ask('/messages', idOf(one, 'claude-a'));
   const body = await broken.json();
   assert.deepEqual([broken.status, body.type, body.error.type], [502, 'error', 'api_error']);
@@ -371,8 +376,8 @@ test('调用时按需刷新失败：按路径所属协议答约定的错误体�
   assert.deepEqual(t1.coda.opened, []);
 });
 
-test('翻页：Anthropic 按 has_more / last_id 带 after_id 读完两页；到页数上限或游标异常算未读全，保留读到的与上次的；OpenAI 说还有也算未读全', async () => {
-  const one = notice(1), chat = notice(2, { api: CHAT });
+test('翻页：Anthropic 按 has_more / last_id 带 after_id 读完两页；到页数上限或游标异常算未读全，保留读到的与上次的', async () => {
+  const one = notice(1);
   const t1 = setup([one]);
   t1.coda.models[uuid(301)] = call => call.params.after_id === 'claude-b'
     ? Response.json(page(['claude-c']))
@@ -380,8 +385,8 @@ test('翻页：Anthropic 按 has_more / last_id 带 after_id 读完两页；到�
   t1.coda.opened.length = 0;
   assert.deepEqual(await listed(t1), ['claude-a', 'claude-b', 'claude-c'].map(id => idOf(one, id)));
   assert.deepEqual(t1.coda.opened.map(call => call.params), [
-    { holder: uuid(101), kind: ANTHROPIC, id: uuid(201), limit: '1000' },
-    { holder: uuid(101), kind: ANTHROPIC, id: uuid(201), limit: '1000', after_id: 'claude-b' },
+    { holder: uuid(101), source: uuid(201), limit: '1000' },
+    { holder: uuid(101), source: uuid(201), limit: '1000', after_id: 'claude-b' },
   ]);
   // 游标异常：has_more 却没有 last_id。读到的 claude-a 留着，上次的 claude-b、claude-c 也留着。
   t1.coda.models[uuid(301)] = () => Response.json({ ...page(['claude-a']), has_more: true });
@@ -393,14 +398,6 @@ test('翻页：Anthropic 按 has_more / last_id 带 after_id 读完两页；到�
   const ids = await listed(t1);
   assert.equal(n, 10);
   assert.deepEqual(ids, [...Array.from({ length: 10 }, (_, i) => `m${i + 1}`), 'claude-a', 'claude-b', 'claude-c'].map(id => idOf(one, id)));
-  // OpenAI：只读一页；说还有就并上次的快照。
-  t1.state.received = [chat];
-  t1.coda.models[uuid(302)] = ['gpt-a', 'gpt-b'];
-  assert.deepEqual(await listed(t1), ['gpt-a', 'gpt-b'].map(id => idOf(chat, id)));
-  t1.coda.models[uuid(302)] = () => Response.json({ object: 'list', data: [{ id: 'gpt-a' }], has_more: true, last_id: 'gpt-a' });
-  t1.coda.opened.length = 0;
-  assert.deepEqual(await listed(t1), ['gpt-a', 'gpt-b'].map(id => idOf(chat, id)));
-  assert.equal(t1.coda.opened.length, 1);
 });
 
 test('截止时间：一个来源挂住（不理会取消）不拖住别的来源与下一轮；取消信号传给了它的流', async () => {

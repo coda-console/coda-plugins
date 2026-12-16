@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { coenabledProblems, copyProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, COPIES, copyProblems, observeVmPlatform, observeVmProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
@@ -83,6 +84,7 @@ test('copies shared between plugins must stay identical', t => {
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'b/x.mjs']]), []);
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'c/x.mjs']]), ['plugins/a/x.mjs 与 plugins/c/x.mjs 须逐字相同，改一份要同步另一份']);
   assert.deepEqual(copyProblems(), []);
+  assert.ok(COPIES.some(([source, copy]) => source === 'observe/producer/observe-producer.mjs' && copy === '../examples/observe-producer/lib/observe-producer.mjs'));
 });
 
 test('constructed acceptance and floating character code must stay identical in their respective plugins', t => {
@@ -92,8 +94,35 @@ test('constructed acceptance and floating character code must stay identical in 
     'composer/scripts/constructed-acceptance.mjs': 'one',
     'review/scripts/constructed-acceptance.mjs': 'two',
   });
-  assert.deepEqual(copyProblems(dir), [
+  // 副本在 plugins/ 之外（examples/）的那条不在这个临时目录里。
+  assert.deepEqual(copyProblems(dir, COPIES.filter(([, copy]) => !copy.startsWith('../'))), [
     'plugins/desktop-pet/view/float.js 与 plugins/space-butler/view/float.js 须逐字相同，改一份要同步另一份',
     'plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份',
   ]);
+});
+
+test('observe 的 VictoriaMetrics 平台子包按纯 npm 包校验：不要求 contributes，仓里三个都通过', () => {
+  assert.equal(observeVmPlatform('metrics'), undefined);
+  const platforms = Object.keys(LOCK.platforms);
+  for (const platform of platforms) {
+    assert.equal(observeVmPlatform(packageId(platform)), platform);
+    const dir = new URL(`../plugins/${packageId(platform)}`, import.meta.url).pathname;
+    assert.deepEqual(observeVmProblems(dir, packageId(platform)), []);
+  }
+});
+
+test('纯 npm 包自己的检查：名字、版本、os / cpu、files、contributes 或缺 README 都报', t => {
+  const real = JSON.parse(readFileSync(new URL('../plugins/observe-vm-linux-x64/package.json', import.meta.url), 'utf8'));
+  const problems = (over, files = { 'README.md': '# x' }) => observeVmProblems(plugin(t, { 'package.json': JSON.stringify({ ...real, ...over }), ...files }), 'observe-vm-linux-x64', 'linux-x64');
+  assert.deepEqual(problems({}), []);
+  assert.match(problems({ name: '@coda-console/observe-vm-linux-arm64' })[0], /name 须为 @coda-console\/observe-vm-linux-x64/);
+  assert.match(problems({ os: ['darwin'] })[0], /os 须为/);
+  assert.match(problems({ cpu: ['arm64'] })[0], /cpu 须为/);
+  assert.match(problems({ files: ['bin', 'LICENSE', 'README.md'] })[0], /files 须为/);
+  assert.match(problems({ contributes: { configuration: {} } })[0], /不应有 contributes/);
+  assert.match(problems({ scripts: { postinstall: 'curl x' } })[0], /不应有 scripts/);
+  assert.match(problems({}, {})[0], /缺少说明文件/);
+  // npm 版本是独立编号，与上游版本无关；只要是 x.y.z。
+  for (const version of ['1.0.0', '1.0.1', '2.3.4']) assert.deepEqual(problems({ version }), []);
+  for (const version of [LOCK.version.replace(/\d+$/, 'x'), '1.2', '1.0.0-1']) assert.match(problems({ version })[0], /version 须是 x\.y\.z/);
 });

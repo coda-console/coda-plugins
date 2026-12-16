@@ -330,7 +330,7 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话与模型授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）；`model-router/source@1` 的 `read`（好友页列空间里可分享的模型来源，没装模型管理与路由就没有这部分，见「分享模型」）；`coda/plugin@1` 的 `read`（作网关发模型分享通知前，看本机装的 model-router 版本；好友页挑问 `models.targets` 的电脑时看各台的好友插件版本）。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话与模型授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`update-scope`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）；`model-router/source@1` 的 `read`（好友页列空间里可分享的模型来源，没装模型管理与路由就没有这部分，见「分享模型」）；`model-router/policy@1` 的 `read`（好友页按型号授权时经它的 `models` 列原生模型服务的型号名，没装模型管理与路由就退为手动填写型号 ID）；`coda/plugin@1` 的 `read`（作网关发模型分享通知前，看本机装的 model-router 版本；好友页挑问 `models.targets` 的电脑时看各台的好友插件版本）。
 - 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`、`friends/model-use-notice`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
@@ -369,6 +369,23 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 空间里任何模型服务都能按引用分享给好友调用：机主在好友页按服务引用逐人授权，正本在服务真正的持有机 X 上，由 X 的宿主原生授权。目标是三种原生接口（`openai-completions`、`openai-responses`、`anthropic-messages`，记录 ID 是服务 UUID）的模型服务，持有机可以是空间里任一台；现有的 **Anthropic Messages** 模型来源（`model-router/source@1`）照旧可分享。不做额度、结算，也不记账——授权了就能调，撤权对下一次请求生效；API Key 不出持有机。
 
+两条路径，按目标和持有机的宿主分：
+
+- **原生接口（宿主 API Level 80 起，按型号授权那一档）**：宿主自己处理发现与接收。持有机 A 的宿主在 `model-use` 授权签发、改范围、撤销时自动发宿主种类的通知 `coda/model-use-notice`（v3）给被授权人；好友机 D 的宿主直接在本机挂出普通模型服务 `models/f-…`，Claude、Codex 的模型服务列表里直接出现，勾上就能用。D 不需要好友插件，也不需要 model-router；网关 B 也由宿主原生入站、委托给 A。本插件在这条路径上**不发 v2 发现通知**，不撤回、不补发。
+- **来源记录（`model-router/source@1`，一期）**：沿用下文的 v2 发现通知、B 的桥与 D 的 `catalog` / `call`，行为不变，不在退役之列。
+
+**支持的组合**（原生接口，按持有机 A 的宿主分）：
+
+| 持有机 A | 好友 D | 结果 |
+| --- | --- | --- |
+| Level 80 起 | 新版 Coda（宿主直接挂出服务） | 好友的模型服务列表里直接出现 `models/f-…`，勾上就能用 |
+| Level 79，或页面判断不了 | 旧版好友（friends 0.40.x + model-router） | 页面照旧发 v2 通知，旧版好友经 model-router 使用 |
+| Level 79，或页面判断不了 | 新版 Coda | **用不了**：新版 D 不再接收原生接口的 v2 通知，要等这台持有机升级到 Level 80 后才能直接使用；签发后表单写明这一点 |
+
+D 侧 `catalog` / `call` 因此只提供来源记录。
+
+**退役范围**：只有二期原生接口的兼容路径下一版退役——网关桥 `friends/model-share@1` 的 `use` 流里原生接口的部分，以及原生接口的 v2 通知。一期 `model-router/source@1` 的 `catalog` / `call` 与网关转发继续使用。
+
 ```
 好友机 D 的 model-router → D 上 friends/model-share@1 的 call 流 → D 的 coda/accord@1 friend 流 → 网关 B：friends/model-share@1 的 use 流
   → 单跳委托（delegateFriend: X）→ 持有机 X：目标记录的 friend-use 流 → X 的宿主按 coda/resource-grant@1 核好友的 rootAuthor → 上游
@@ -378,19 +395,25 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 | 角色 | 要装什么 |
 | --- | --- |
-| 持有机 A（X） | 服务的持有机，可以是空间里任一台：**新宿主（Coda API Level 79）**，宿主原生的模型服务（或 0.6.0 及以上的 model-router 来源），配好 Key；授权正本在 A 的 `coda/resource-grant@1`（`{ kind, id, holder }`，能力 `model-use`，不带 conditions），不必装好友插件 |
-| 好友网关 B | **新宿主（API Level 79）与本版好友插件**；目标是 `model-router/source@1` 时另要装新版 model-router（0.6.0 及以上）：宿主委托定位前要认识它的完整协议定义（`friend-use` 流与 `model-use` 能力）。原生接口目标宿主自己认识。B 上不用配任何来源 |
-| 好友机 D | **本版好友插件与 model-router**（经下面「给本机 model-router 的接口」接入）；不配任何来源或 Key |
+| 持有机 A（X） | 服务的持有机，可以是空间里任一台：**新宿主（Coda API Level 79）**，宿主原生的模型服务（或 0.6.0 及以上的 model-router 来源），配好 Key；**Level 80 起，原生接口授权的发现通知由 A 的宿主自动发给被授权人（v3）；Level 79 的 A 只能服务旧版好友（friends 0.40.x + model-router）**；授权正本在 A 的 `coda/resource-grant@1`（`{ kind, id, holder }`，能力 `model-use`）；**按型号授权要 A 是 API Level 80 及以上的宿主**，Level 79 只能按全部型号授权。不必装好友插件 |
+| 好友网关 B | 来源记录与 Level 79 的原生接口（后者只服务旧版好友）：**新宿主（API Level 79）与本版好友插件**；目标是 `model-router/source@1` 时另要装新版 model-router（0.6.0 及以上）：宿主委托定位前要认识它的完整协议定义（`friend-use` 流与 `model-use` 能力）。B 上不用配任何来源。Level 80 的原生接口分享由宿主原生入站，不经好友插件的桥 |
+| 好友机 D | 来源记录：**本版好友插件与 model-router**（经下面「给本机 model-router 的接口」接入）；不配任何来源或 Key。原生接口：持有机是 Level 80 起时，只要新版宿主，由宿主直接在本机挂出 `models/f-…` 服务，不需要好友插件、不需要 model-router；持有机是 Level 79 的，新版 D 用不了，旧版好友（friends 0.40.x + model-router）才能经 v2 通知使用 |
 
 - **授出**：好友详情「授予…」的统一表单里类型选「模型」，同时列出两种（界面上不分，只写名称、协议、机器，例如「Magpie · OpenAI Chat · Mac Studio」，按持有机分组、组内按协议排）：
   - 空间里的原生模型服务：页面经一台在线、装了好友插件的电脑的模块 `models.targets` 读，模块调 `coda.modelServices.listPhysical()`，只留 Chat、Responses、Anthropic 三种接口，答 `[{ kind, id, holder, name, title, ref, location, local, offline }]`，不带地址与 Key。问哪台按空间里 `coda/plugin@1` 记下的好友插件版本排：0.40.0 及以上（声明了 `models.targets`）的在前、本机优先，读不到版本的在后，明确是旧版的不问；一台出错或没有回应就问下一台，都不成才写「读不到空间里的模型服务」。服务的持有机不在这一页的成员里（如只在网关上打开管理页）时，经空间机器目录（`coda/machine@1`）找到它补进成员（没装好友插件的成员，离线看机器记录与服务的 `offline`），选择器、签发、详情都直接对它；网关仍按好友通道选；
   - 空间里启用的 Anthropic Messages 来源（`model-router/source@1`，没装 model-router 就没有这部分）。
 
-  一条也没有时，筛到「模型」写明原因；某一路读不到写在列表上面，页面其余照常。载入时按条目的资源种类向持有机探一次 `list`（`{ resource: { kind }, limit: 1 }`）：旧宿主（API Level 78）不认原生接口名，它的原生服务显示为不可签发，来源照常。持有机离线在绘制选择器与提交时都按此刻的机器状态重判；能不能签最终以持有机的答复为准。只授给经个人证书认证的好友（`rootAuthor`），裸机器绑定的不可选并写明原因。页面直接对条目的持有机 `holder` 调 `issue`（`{ resource: { kind: <接口名或 'model-router/source@1'>, id: <服务 UUID 或来源记录 ID>, holder: X }, subject: { kind: 'rootAuthor', key }, capability: 'model-use' }`，调用 id 就是 `requestId`）；查回（`lookup-request`）、核对（`get`）与撤销（`revoke`）也都只发给这台 X；结果不明的在保留窗口内按原 `requestId` 重发，「查回」问持有机的 `lookup-request`：命中即终态，明确查无是「结果无法确认」，持有机不可达仍「结果待确认」。直接成功、原 `requestId` 重试、查回命中三条路径共用一个收尾：先按授权号向持有机 `get` 它此刻的状态，仍有效才发通知；已撤销、已过期或核对不了就不发，表单留着写明原因，只能「关闭」。
-- **发现通知（v2）**：落盘并向 X 核对仍有效后，经一台在线的、与 TA 有个人证书通道的网关 B 发 `models.announce`（`api` 与 `target` 就是这份授权的服务：原生服务的 `api` 是它的接口名，来源记录是 `anthropic-messages`；输入 `{ grantId, api, target: { kind, id, holder }, displayName, friend }`）：保留种类 `friends/model-use-notice`，B 的机器钥匙直签，ID 是授权号，受众恰是 TA 的根身份，`body: { v: 2, issuerRoot, grantId, api, target: { kind, id, holder }, capability: 'model-use', displayName, bridge }`（`bridge` 是 B 上桥记录的 ID）。`api` 与 `target` 须配得上：原生目标的 `kind` 就是 `api`；`model-router/source@1` 只配 `anthropic-messages`。目标是来源记录而 B 没装 0.6.0 及以上的 model-router（按本机 `coda/plugin@1` 记录的版本认）就拒发 `model_router_missing`；没绑个人证书、或和 TA 没有带个人证书的已互认通道也不发。页面按候选网关的顺序逐台试，试过的都缺新版 model-router 时表单写明「没有可用的网关：请在与该好友互认的机器上安装新版 model-router」（补发时写在那一行上）。它只是发现投影，不是授权表：任何准入都不读它。
+  一条也没有时，筛到「模型」写明原因；某一路读不到写在列表上面，页面其余照常。载入时按条目的资源种类向持有机探一次 `list`（`{ resource: { kind }, limit: 1 }`）：旧宿主（API Level 78）不认原生接口名，它的原生服务显示为不可签发，来源照常。持有机离线在绘制选择器与提交时都按此刻的机器状态重判；能不能签最终以持有机的答复为准。只授给经个人证书认证的好友（`rootAuthor`），裸机器绑定的不可选并写明原因。页面直接对条目的持有机 `holder` 调 `issue`（`{ resource: { kind: <接口名或 'model-router/source@1'>, id: <服务 UUID 或来源记录 ID>, holder: X }, subject: { kind: 'rootAuthor', key }, capability: 'model-use', conditions? }`，`conditions` 见下面「按型号授权」，调用 id 就是 `requestId`）；查回（`lookup-request`）、核对（`get`）与撤销（`revoke`）也都只发给这台 X；结果不明的在保留窗口内按原 `requestId` 重发，「查回」问持有机的 `lookup-request`：命中即终态，明确查无是「结果无法确认」，持有机不可达仍「结果待确认」。直接成功、原 `requestId` 重试、查回命中三条路径共用一个收尾：先按授权号向持有机 `get` 它此刻的状态，仍有效才往下走；已撤销、已过期或核对不了就不发、不显示成功说明，表单留着写明原因，只能「关闭」。仍有效时：持有机是 Level 80（原生接口授权读出来带 `conditions`）的，宿主自动发通知，页面不发 v2，表单留着写明「好友的 Coda 升级后，会在模型服务列表里直接看到这项服务，勾上就能用」；Level 79 或判断不了的照旧发 v2，原生接口发出去后表单写明「好友用的是新版 Coda 时，要等这台持有机升级后才能直接使用；旧版好友仍可经 model-router 使用」；都只能「关闭」。
+- **按型号授权**（持有机宿主 API Level 80 起，只限原生模型服务）：选中原生服务后选「全部型号」或「指定型号」。原生服务的 `model-use` 是带条件的能力，`issue` 带 `conditions`：全部型号是 `{}`，指定型号是 `{ models: [<上游型号 ID>…] }`（非空、去重，每项 1–200 字符，至多 100 项；页面提交前就按这些约束校验）。持有机按范围过滤 `GET /models`、拒绝范围外的型号，好友侧的目录与 model-router 不用改。
+  - **型号列表**：页面经空间里 model-router 的 `model-router/policy@1` `models`（`{ leafId: <服务 UUID> }`，被问的节点替页面向服务要型号名）读，持有机那台的策略记录优先、再本机、再别台，一台问不成就问下一台；没装 model-router、都问不成或列表为空时退为手动填写型号 ID（每行一个，已预填的保留）。
+  - **粘贴引用**：在资源搜索框里整段粘贴 `coda://<接口名>/<UUID>?model=<型号>`，或输入后按回车确认，选中这项服务、切到「指定型号」并预选这个型号（`model` 经 URL 解码，如 `strata%2Fqwen4-35b-a3b-ud-iq4-xs` 是 `strata/qwen4-35b-a3b-ud-iq4-xs`）；不带 `model` 的只选中服务。逐字输入只当搜索词，不自动选中。应用后清空搜索框，点「更换」可以换别的服务。
+  - **改范围**：「分享给 TA 的模型」里原生服务的授权行有「修改范围…」，可改成全部型号或改型号列表，经 `update-scope`（`{ grantId, conditions }`，只写 conditions）发往持有机 X；结果以 X 的答复为准：X 答回（或查回命中）的授权按（持有机, 授权号）写进详情现有的快照（只写 `updatedAt` 不比快照里旧的，查回的历史回执盖不掉已读到的更新的授权），紧接着的重读失败也显示新范围，之后读成的再校准。
+  - **显示**：授权行写「全部型号」，或列出型号；多于 3 个折叠成「N 个型号」，展开看全部。不带 conditions 的旧授权等同全部型号：Level 80 的持有机把它读作 `{}`，可经「修改范围…」补上型号；Level 79 读出来不带 conditions，没有「修改范围…」。
+  - **旧宿主**：页面与插件模块都读不到持有机的 API Level，支不支持只认只读信号——持有机授权簿读出的原生服务 `model-use` 授权：Level 80 的都带 `conditions`（不带的旧授权读作 `{}`），Level 79 的都不带。载入时按种类的探测（`list`，`limit: 1`）、详情的列表与写的回执都会记下这个信号。读到是 Level 79 的，首次签发前「指定型号」就禁用并写明原因，只按全部型号签发、不带 `conditions`。一份原生模型授权都没有的持有机不确定：照常按所选的范围带 `conditions` 签；被拒（哪怕是 `invalid_input`）都照实写出，不把整台记成旧宿主，「指定型号」也从不改成全部型号重签。只有选的是全部型号、带 `{}` 被不确定的持有机答 `invalid_input` 时（Level 80 不会因 `{}` 拒绝），不带 `conditions` 重签一次（范围不变）；签成了，回执不带 `conditions` 就是 Level 79 的信号。`model-router/source@1` 来源的 `model-use` 没声明条件，一律按全部型号、不带 `conditions`。本插件 `engines.coda` 仍是 79。
+- **发现通知（v2）**：只用于来源记录与 Level 79（或判断不了）的持有机上的原生接口授权；**Level 80 持有机上的原生接口授权不发**（签发、改范围、撤销都由宿主自动发 `coda/model-use-notice` v3 给被授权人，页面不调 `models.announce` / `models.unannounce`，也没有「补发发现通知」）。落盘并向 X 核对仍有效后（Level 80 也核对，只是核对后不发 v2、表单写明好友的 Coda 升级后会在模型服务列表里看到；Level 79 发出后表单写明「好友用的是新版 Coda 时，要等这台持有机升级后才能直接使用；旧版好友仍可经 model-router 使用」），经一台在线的、与 TA 有个人证书通道的网关 B 发 `models.announce`（`api` 与 `target` 就是这份授权的服务：原生服务的 `api` 是它的接口名，来源记录是 `anthropic-messages`；输入 `{ grantId, api, target: { kind, id, holder }, displayName, friend }`）：保留种类 `friends/model-use-notice`，B 的机器钥匙直签，ID 是授权号，受众恰是 TA 的根身份，`body: { v: 2, issuerRoot, grantId, api, target: { kind, id, holder }, capability: 'model-use', displayName, bridge }`（`bridge` 是 B 上桥记录的 ID）。`api` 与 `target` 须配得上：原生目标的 `kind` 就是 `api`（这条兼容路径下一版退役）；`model-router/source@1` 只配 `anthropic-messages`。目标是来源记录而 B 没装 0.6.0 及以上的 model-router（按本机 `coda/plugin@1` 记录的版本认）就拒发 `model_router_missing`；没绑个人证书、或和 TA 没有带个人证书的已互认通道也不发。页面按候选网关的顺序逐台试，试过的都缺新版 model-router 时表单写明「没有可用的网关：请在与该好友互认的机器上安装新版 model-router」（补发时写在那一行上）。它只是发现投影，不是授权表：任何准入都不读它。
 - **v1 兼容**：早先的 v1 通知 `body: { v: 1, issuerRoot, grantId, holder, source, capability, sourceName, bridge }` 照认，`models.list` 列出（发出的 `announced` 与收到的 `received`）时一律规范化成 v2 字段：`api: "anthropic-messages"`、`target: { kind: "model-router/source@1", id: <source>, holder }`、`displayName: <sourceName>`，`v` 保留原值；撤回时保留 v1 原内容。好友页读各台 `models.list` 回包时也照同样的规则规整（`view/model-adapter.mjs`），发出、收到两路都认新旧两种形状，同一轮里混着旧版（0.38.0）与新版机器的回包照常画。只认 v1 的旧接收端（要 `body.v` 为 1、顶层有 `holder` / `source`）见到 v2 就忽略。收到的一方要求签它的机器钥匙正是本机连到 `issuerRoot` 的个人证书通道那一头，按（签发人根身份, 授权号）只列一次。
-- **列出与撤销**：好友详情的「分享给 TA 的模型」读各台在线持有机 `coda/resource-grant@1` 上 `model-use` 的授权（三种接口与 `model-router/source@1` 按资源种类各读各的，原生服务与来源的授权同列，含已撤销、已过期；状态以持有机正本为准。旧宿主不认原生种类时只读来源授权，照列照撤，不算读取失败；别的原因只有几种没读成的，读成的照列，没读成的那几种按读取故障报，上次读到的行留着标「持有机离线 / 状态待核实」），状态有可用、发现同步待补（看不到网关发过的通知，可补发、可撤销）、持有机离线、已撤销、已过期；持有机这次读不到（离线、出错）时留着详情里上次读到的授权行，没撤、没过期的标「持有机离线 / 状态待核实」。「TA 分享给我的模型」列收到的通知；有电脑的通知读取失败或只读到截断的一页（首次就读不到也一样）时写「未读全」，不说「TA 还没有授给你模型」。撤销只发给持有机，确认就生效；之后请各台在线网关尽力撤回通知（`models.unannounce`，同一 ID、保留原内容、受众为空）。
-- **网关 B 的桥**：`friends/model-share@1` 的记录 key 是 `local`，流 `use`（在 `friendStreams` 里对好友开放，只这一条）。只收好友的请求，目标只认三种原生接口名与 `model-router/source@1`，流固定是 `friend-use`。定位参数（查询串）`holder`（持有机 ID）、`kind`、`id`；旧请求的 `holder` + `source`（`kind` 只许缺省或 `model-router/source@1`，不能同时给 `id`）照认；`stream` 给了只许是 `friend-use`。`holder` 与目标 ID 须是 UUID，校验后全部剥离，其余查询参数照转。按目标协议预检路径（基址不含 `/v1`），最终白名单在持有机宿主：
+- **列出与撤销**：好友详情的「分享给 TA 的模型」读各台在线持有机 `coda/resource-grant@1` 上 `model-use` 的授权（三种接口与 `model-router/source@1` 按资源种类各读各的，原生服务与来源的授权同列，含已撤销、已过期；状态以持有机正本为准。旧宿主不认原生种类时只读来源授权，照列照撤，不算读取失败；别的原因只有几种没读成的，读成的照列，没读成的那几种按读取故障报，上次读到的行留着标「持有机离线 / 状态待核实」），状态有可用、发现同步待补（看不到网关发过的通知，可补发、可撤销；只有来源记录与 Level 79 的原生授权会有，Level 80 的原生授权不看通知，不标待补、也不显示缺网关或缺 model-router 的提示）、持有机离线、已撤销、已过期；持有机这次读不到（离线、出错）时留着详情里上次读到的授权行，没撤、没过期的标「持有机离线 / 状态待核实」。「TA 分享给我的模型」列收到的来源记录通知（原生接口的旧 v2 通知不再列为可用来源，只写一行「原生模型分享由 Coda 直接挂到模型服务列表」）；有电脑的通知读取失败或只读到截断的一页（首次就读不到也一样）时写「未读全」，不说「TA 还没有授给你模型」。撤销只发给持有机，确认就生效；之后请各台在线网关尽力撤回通知（`models.unannounce`，同一 ID、保留原内容、受众为空；Level 80 的原生授权由宿主撤回，这里不动）。
+- **网关 B 的桥**（来源记录照旧；**二期原生接口的兼容路径——`use` 里原生接口的部分——下一版退役**：Level 80 的原生接口分享由宿主原生入站，只剩持有二期旧通知的旧版好友还走它）：`friends/model-share@1` 的记录 key 是 `local`，流 `use`（在 `friendStreams` 里对好友开放，只这一条）。只收好友的请求，目标只认三种原生接口名与 `model-router/source@1`，流固定是 `friend-use`。定位参数（查询串）`holder`（持有机 ID）、`kind`、`id`；旧请求的 `holder` + `source`（`kind` 只许缺省或 `model-router/source@1`，不能同时给 `id`）照认；`stream` 给了只许是 `friend-use`。`holder` 与目标 ID 须是 UUID，校验后全部剥离，其余查询参数照转。按目标协议预检路径（基址不含 `/v1`），最终白名单在持有机宿主：
 
   | 目标 | 放行 |
   | --- | --- |
@@ -402,33 +425,33 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 #### 给本机 model-router 的接口（好友机 D）
 
+只服务来源记录（`model-router/source@1`）的分享，一期的 `catalog` / `call` 与网关转发继续使用。原生三种接口的分享由宿主直接挂到模型服务列表（Level 79 的持有机只服务旧版好友，见上面的组合表），`catalog` 不再返回原生条目，`call` 对原生叶子拒绝（叶子不存在，`404` `not_found_error`；OpenAI 的 `/chat/completions`、`/responses` 按未知路径同样 `404` `not_found_error`）；收到的旧 v2 原生通知不列。
+
 D 上的好友插件不再自己提供本机模型服务（一期的回环代理与 `contributes.modelProviders` 的 `friend` 已删除），改在本机同一条 `friends/model-share@1` 记录（key `local`）上给本机 model-router 两个窄接口（`lib/model-proxy.mjs`），由它统一接进路由：
 
 - **权限组**：`friends/model-share@1` 的 `local-router`（`operations: ["catalog"]`、`streams: ["call"]`）。两项都不进 `friendStreams`。插件里再硬性核调用方：只认 `caller.plugin` 是 `model-router`、`caller.machine` 正是这条记录的 owner（本机）、不是好友、不是委托好友、不是客户端的请求；页面、客户端、别的插件、同空间别的机器上的 model-router 一律 `forbidden`（`effects: none`），什么也不读不转。
-- **目录 `catalog`**（safe 操作，输入 `{}`）：答 `{ revision, truncated, leaves: [{ id, api, displayName, issuerRoot, models: [{ id, upstream, displayName }] }] }`。每次调用都重读收到的通知并逐个经好友通道读目标的 `GET /models`。叶子按已确认的型号快照建，型号只用来填充：持有机答了有效的空列表，叶子照常出现、`models: []`；从没读成的目标暂不可用，不出叶子。型号的 `displayName` 取上游可选的显示名，不是字符串就用上游型号 ID。`revision` 随型号集合变；`truncated` 是收到的通知列表没读全。
+- **目录 `catalog`**（safe 操作，输入 `{}`）：只含来源记录，答 `{ revision, truncated, leaves: [{ id, api, displayName, issuerRoot, models: [{ id, upstream, displayName }] }] }`。每次调用都重读收到的通知并逐个经好友通道读目标的 `GET /models`。叶子按已确认的型号快照建，型号只用来填充：持有机答了有效的空列表，叶子照常出现、`models: []`；从没读成的目标暂不可用，不出叶子。型号的 `displayName` 取上游可选的显示名，不是字符串就用上游型号 ID。`revision` 随型号集合变；`truncated` 是收到的通知列表没读全。
 - **叶子 ID**：（签发人根身份, `target.kind`, `target.id`, `target.holder`, `api`）以 `\0` 连接后 SHA-256 的前 16 位十六进制，不随显示名、授权号变。**型号 ID** 一律是 `<叶子 ID>/<上游原 ID>`：一个 ID 永远只指那一个目标，目标撤回后答 `404`，哪怕另一位好友的目标有同名型号也不改绑。同一叶子有几条通知（不同授权号）时按键序只认第一条给出的同名型号。
-- **调用 `call`**（http 流）：`POST <协议路径>?leaf=<叶子 ID>`，协议路径是 `/chat/completions`（openai-completions）、`/responses`（openai-responses）、`/messages`、`/messages/count_tokens`（anthropic-messages，含来源记录目标），请求体顶层 `model` 是这片叶子的型号 ID。目录里没有这个型号时当场对齐一次再找。按通知选本机连到**签这条通知的那台网关**的通道（已互认、个人证书认证、更新的在前），开 `coda/accord@1` 的 `friend` 流到 B 桥的 `use`；没打通（`not_found`、`peer_offline`、`service_unavailable`）换下一条。定位参数由通知填入（来源记录目标用 `holder` + `source`，照顾只认旧参数的网关；原生目标用 `holder` + `kind` + `id`），调用方给的 `leaf` 与定位名一律剥离，其余查询参数照转。请求体只把顶层 `model` 的值改回上游原 ID，其余原文逐字节照发（大整数、嵌套对象里同名的 `model`、转义、空白都不动）。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`；应答（含 SSE、`Retry-After`）原样流式带回。
-- **型号读取**：Anthropic 按游标翻页（`limit=1000`、`after_id=<上一页的 last_id>`，至多 10 页）；OpenAI 两种只读一页（`has_more` 为真算未读全）。读取失败（非 2xx、应答形状不对、超时、通道不通）保留这个目标上一次确认的快照；从没读成的暂不可用、不列，也不当成空列表；只有有效的空列表才清空。翻到页数上限、或 `has_more` 为真却没有可用的 `last_id` 算「未读全」：读到的加上快照里这次没读到的一起留着，并写插件日志。每个目标一轮限时 10 秒，到时取消它的流；一个目标挂住不拖住别的。
+- **调用 `call`**（http 流）：`POST <协议路径>?leaf=<叶子 ID>`，协议路径是 `/messages`、`/messages/count_tokens`（来源记录只有 Anthropic 接口），请求体顶层 `model` 是这片叶子的型号 ID。目录里没有这个型号时当场对齐一次再找。按通知选本机连到**签这条通知的那台网关**的通道（已互认、个人证书认证、更新的在前），开 `coda/accord@1` 的 `friend` 流到 B 桥的 `use`；没打通（`not_found`、`peer_offline`、`service_unavailable`）换下一条。定位参数由通知填入（来源记录目标用 `holder` + `source`，照顾只认旧参数的网关），调用方给的 `leaf` 与定位名一律剥离，其余查询参数照转。请求体只把顶层 `model` 的值改回上游原 ID，其余原文逐字节照发（大整数、嵌套对象里同名的 `model`、转义、空白都不动）。只转 `content-type`、`accept`、`anthropic-version`、`anthropic-beta`；应答（含 SSE、`Retry-After`）原样流式带回。
+- **型号读取**：按游标翻页（`limit=1000`、`after_id=<上一页的 last_id>`，至多 10 页）。读取失败（非 2xx、应答形状不对、超时、通道不通）保留这个目标上一次确认的快照；从没读成的暂不可用、不列，也不当成空列表；只有有效的空列表才清空。翻到页数上限、或 `has_more` 为真却没有可用的 `last_id` 算「未读全」：读到的加上快照里这次没读到的一起留着，并写插件日志。每个目标一轮限时 10 秒，到时取消它的流；一个目标挂住不拖住别的。
 - **撤销**：只按**完整**的通知列表判缺席：读到的通知列表被截断时只增改、不删。持有机明确答 `revoked` 的当场移除、不再去问它。
-- **错误**（按路径所属协议的形状：OpenAI `{ error: { type, code, message } }`，Anthropic `{ type: "error", error: { type, message } }`）：
+- **错误**（Anthropic 形状 `{ type: "error", error: { type, message } }`；原生接口的叶子、OpenAI 两条路径按未知叶子、未知路径答 404）：
 
-  | 情形 | 状态 | `code`（OpenAI） |
+  | 情形 | 状态 | 错误类型 |
   | --- | --- | --- |
-  | 持有机拒绝（`forbidden`、`revoked`） | 403 `permission_error` | `forbidden` / `revoked` |
-  | 网关都连不上、持有机连不上 | 503 `api_error` | `gateway_unreachable` / `holder_offline` / … |
-  | 型号不在目录、当场刷新目录也失败 | 连不上 503，别的 502 `api_error` | 原错误码 |
-  | 未知叶子或型号 | 404 `not_found_error` | `model_not_found` |
-  | 未知路径 | 404 `not_found_error` | — |
-  | `leaf` 缺或畸形 | 400 | `invalid_leaf` |
-  | 请求体不是 JSON 或缺 `model` | 400 | `invalid_body` |
-  | 路径与叶子的协议不配 | 400 | `wrong_api` |
-  | 不是 POST | 405 | — |
-  | 别的失败 | 502 `api_error` | 原错误码 |
+  | 持有机拒绝（`forbidden`、`revoked`） | 403 | `permission_error` |
+  | 网关都连不上、持有机连不上 | 503 | `api_error` |
+  | 型号不在目录、当场刷新目录也失败 | 连不上 503，别的 502 | `api_error` |
+  | 未知叶子或型号（含原生接口的叶子） | 404 | `not_found_error` |
+  | 未知路径 | 404 | `not_found_error` |
+  | `leaf` 缺或畸形、请求体不是 JSON 或缺 `model` | 400 | `invalid_request_error` |
+  | 不是 POST | 405 | `invalid_request_error` |
+  | 别的失败 | 502 | `api_error` |
 
   调用方不对是在开流前抛 `forbidden`（`effects: none`），不是 HTTP 应答。
 
 | 机器 | 装什么 | 做什么 |
 | --- | --- | --- |
 | 持有机 A（X），空间里任一台 | 新宿主（API Level 79）；原生模型服务，或 model-router 0.6.0 及以上的来源 | 授权正本（`coda/resource-grant@1`），按好友根身份放行 `friend-use`，Key 不出 A |
-| 好友网关 B | 新宿主（API Level 79）+ 好友插件 0.40.0 及以上（来源记录目标另要 model-router 0.6.0 及以上，不配来源） | 发、撤发现通知；桥 `friends/model-share@1` 的 `use` 单跳委托到 A |
-| 好友机 D | 好友插件 0.40.0 及以上 + model-router | 本机 model-router 经 `catalog` / `call` 调用收到的分享 |
+| 好友网关 B | 新宿主（API Level 79）+ 好友插件 0.40.0 及以上（来源记录目标另要 model-router 0.6.0 及以上，不配来源） | 来源记录与 Level 79 原生接口：发、撤发现通知；桥 `friends/model-share@1` 的 `use` 单跳委托到 A（其中原生接口的部分下一版退役，来源记录照旧）。Level 80 原生接口由宿主原生入站 |
+| 好友机 D | 来源记录：好友插件 0.40.0 及以上 + model-router；原生接口（Level 80）：只要新版宿主 | 来源记录：本机 model-router 经 `catalog` / `call` 调用收到的分享。原生接口：宿主直接挂出 `models/f-…` 服务 |

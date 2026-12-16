@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Default: publish versions not on npm yet. --bootstrap: reserve missing names at 0.0.0 and configure trusted publishing.
 // Run bootstrap only after publish.yml is on main, then dispatch it within npm's two-day validation window.
+// --emit-plan prints the packages whose version is not on npm yet as JSON ([{ name, version }]): what publish.yml is about to publish.
+// --plan <file> takes that list back: --dry-run and the real publish then handle exactly the listed packages and never ask the registry which ones to do,
+// so every job of publish.yml works on the one list. Without it, --dry-run inspects every package and a plain run asks the registry.
 // --package <name> narrows any mode to one package of this repo. --deprecate --package <name> --version <v> --message <m>
 // deprecates exactly one version and verifies it; the package may already be gone from plugins/ if its registry repository is this repo.
 import { spawn, spawnSync } from 'node:child_process';
@@ -11,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ptyCommand } from './npm-pty.mjs';
+import { archiveProblems, platformOf } from './lib/observe-vm.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 export const REGISTRY = 'https://registry.npmjs.org';
@@ -22,13 +26,16 @@ export const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:regist
 // npm trust rejects any flag it does not define (EUSAGE Unknown flag), the scope flag included.
 export const TRUST_FLAGS = [`--registry=${REGISTRY}`];
 
+// `private: true` 的包不发布（同 npm 自己的语义：npm publish 对它报 EPRIVATE），也不要求公开包名。
+const isPrivate = ({ manifest }) => manifest.private === true;
+
 export function packages(root = ROOT) {
   return readdirSync(join(root, 'plugins')).sort().map(id => `plugins/${id}`).map(path => {
     const dir = resolve(root, path), manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    if (!NAME.test(manifest.name) || manifest.publishConfig?.access !== 'public')
+    if (manifest.private !== true && (!NAME.test(manifest.name) || manifest.publishConfig?.access !== 'public'))
       throw new Error(`${path} 没有公开的 @coda-console 包名`);
     return { dir, manifest };
-  });
+  }).filter(entry => !isPrivate(entry));
 }
 
 // Only a registry 404 means absent; authentication, network and server failures must stop the release.
@@ -212,9 +219,39 @@ export async function deprecate({ name, version, message }, run = spawnSync, sle
   throw new Error(`${name}@${version} 废弃核验失败：预期 ${JSON.stringify(text)}，${problem}`);
 }
 
+// The packages whose current version npm does not have yet: what a plain run would publish.
+export function pending(list, run = spawnSync) {
+  return list.filter(entry => !isPrivate(entry)).filter(({ manifest }) => !published(`${manifest.name}@${manifest.version}`, run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
+}
+
+// What `npm pack` would put in the archive; observe's VictoriaMetrics packages carry a staged binary that git does not.
+export function inspect({ dir, manifest }, run = spawnSync) {
+  const { name, version } = manifest;
+  const result = run('npm', ['pack', '--dry-run', '--ignore-scripts', '--json', ...REGISTRY_FLAGS], { cwd: dir, encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`打包检查 ${name} 失败：${result.error?.message ?? (result.stderr?.trim() || `npm 退出码 ${result.status}`)}`);
+  const [archive] = JSON.parse(result.stdout);
+  if (!Array.isArray(archive?.files)) throw new Error(`打包检查 ${name} 失败：npm 未返回包里的文件清单`);
+  const entry = manifest.contributes?.agentWorkspaceDriver?.entry?.replace(/^\.\//, '');
+  if (entry && !archive.files.some(file => file.path === entry)) throw new Error(`打包检查 ${name}@${version} 失败：包内缺少 agentWorkspaceDriver 入口 ${entry}`);
+  const platform = platformOf(name), problems = platform ? archiveProblems(platform, manifest, archive.files) : [];
+  if (problems.length) throw new Error(`打包检查 ${name}@${version} 失败：\n${problems.map(line => `  ${line}`).join('\n')}`);
+  return archive;
+}
+
+// The planned name@version set, every entry of which must be a package of this repo at that very version.
+export function readPlan(file, all) {
+  const entries = JSON.parse(readFileSync(file, 'utf8'));
+  for (const { name, version } of entries)
+    if (!all.some(({ manifest }) => manifest.name === name && manifest.version === version)) throw new Error(`--plan 里的 ${name}@${version} 不是本仓现在的包与版本`);
+  return new Set(entries.map(({ name, version }) => `${name}@${version}`));
+}
+
 export async function main(argv = process.argv.slice(2), { run = spawnSync, sleep = delay, list = packages, fetch = globalThis.fetch } = {}) {
   const { values } = parseArgs({ args: argv, options: { bootstrap: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, package: { type: 'string' },
-    deprecate: { type: 'boolean' }, version: { type: 'string' }, message: { type: 'string' } } });
+    deprecate: { type: 'boolean' }, version: { type: 'string' }, message: { type: 'string' }, plan: { type: 'string' }, 'emit-plan': { type: 'boolean' } } });
+  if (values['emit-plan']) return console.log(JSON.stringify(pending(selectPackages(list(), values.package), run)));
+  if (values.plan !== undefined && (values.bootstrap || values.deprecate)) throw new Error('--plan 只用于发布与 --dry-run，不能与 --bootstrap、--deprecate 同用');
+  const plan = values.plan === undefined ? undefined : readPlan(values.plan, list());
   if (values.deprecate) {
     if (values.bootstrap || values['dry-run']) throw new Error('--deprecate 不能与 --bootstrap、--dry-run 同用');
     return deprecate({ name: values.package, version: values.version, message: values.message }, run, sleep, fetch, list);
@@ -222,18 +259,15 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
   if (values.version !== undefined || values.message !== undefined) throw new Error('--version、--message 只用于 --deprecate');
   for (const { dir, manifest } of selectPackages(list(), values.package)) {
     const { name, version } = manifest;
+    if (plan && !plan.has(`${name}@${version}`)) continue;
     if (values['dry-run']) {
-      const result = run('npm', ['pack', '--dry-run', '--ignore-scripts', '--json', ...REGISTRY_FLAGS], { cwd: dir, encoding: 'utf8' });
-      if (result.status !== 0) throw new Error(`打包检查 ${name} 失败：${result.error?.message ?? (result.stderr?.trim() || `npm 退出码 ${result.status}`)}`);
-      const [archive] = JSON.parse(result.stdout);
-      if (!Array.isArray(archive?.files)) throw new Error(`打包检查 ${name} 失败：npm 未返回包里的文件清单`);
-      const entry = manifest.contributes?.agentWorkspaceDriver?.entry?.replace(/^\.\//, '');
-      if (entry && !archive.files.some(file => file.path === entry)) throw new Error(`打包检查 ${name}@${version} 失败：包内缺少 agentWorkspaceDriver 入口 ${entry}`);
+      const archive = inspect({ dir, manifest }, run);
       console.log(`${name}@${version}（${archive.files.length} 个文件）`);
       continue;
     }
     if (!values.bootstrap) {
-      if (published(`${name}@${version}`, run)) { console.log(`${name}@${version} 已发布，跳过`); continue; }
+      if (!plan && published(`${name}@${version}`, run)) { console.log(`${name}@${version} 已发布，跳过`); continue; }
+      if (platformOf(name)) inspect({ dir, manifest }, run); // 二进制子包：没放进二进制就不能发
       publish(`${name}@${version}`, dir, run);
       continue;
     }

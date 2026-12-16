@@ -123,9 +123,13 @@ export function writeNote(entry) {
  * 一个资源项：`{ key, type, id, name, sub, holder, holderName, holderHint, why, raw }`；`why` 是不能选的原因。按 `holder`（持有机 ID）分组、`holderName` 作组名，
  * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
  * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器 / 模型）。`set` 的 `hints` 是按类型的空列表说明（筛到这一类却没有时显示）。
+ * `onSearch(text, confirmed)`（可省）在每次输入后先调：`confirmed` 是这次是整段粘贴或按了回车（逐字输入为 false）；答 true 表示它已按输入的内容处理
+ * （如粘贴的引用选中了条目），不再重画列表。
  */
-export function createPicker({ label, onPick, types = null, onEdit }) {
-  const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false', oninput: () => { onEdit?.(); drawList(); } });
+export function createPicker({ label, onPick, types = null, onEdit, onSearch }) {
+  const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false',
+    oninput: e => { onEdit?.(); if (!onSearch?.(search.value, e.inputType === 'insertFromPaste')) drawList(); },
+    onkeydown: e => { if (e.key === 'Enter' && onSearch?.(search.value, true)) e.preventDefault(); } });
   const segs = types ? h('div', { class: 'segs', role: 'tablist', 'aria-label': '资源类型' }) : null;
   const list = h('div', { class: 'pick-groups', role: 'listbox', 'aria-label': label }), notes = h('div', {});
   let items = null, problem = null, hints = {}, type = 'all', selected = null, frozen = false, failures = [], retry = null;
@@ -171,6 +175,8 @@ export function createPicker({ label, onPick, types = null, onEdit }) {
     set(next, why = null, notes = {}) { items = next; problem = why; hints = notes; drawList(); },
     setType(next) { type = next; drawSegs(); drawList(); },
     select(key) { selected = key; drawList(); },
+    /** 清空搜索词。 */
+    clear() { search.value = ''; drawList(); },
     /** 读不到的来源（每条一句，含类型与机器）与重新读取。 */
     setFailures(next, onRetry = null) { failures = next; retry = onRetry; drawNotes(); },
     setFrozen(value) { if (frozen === value) return; frozen = value; search.disabled = value; drawSegs(); drawNotes(); drawList(); },
@@ -251,11 +257,11 @@ export function createShareForm(env) {
     if (!dialogs.canShow(dialog, true)) return null;
     f = { mode, friendKey: friend?.key ?? null, choosingFriend: !friend, type, resource, row, label: row?.raw?.label ?? '', exec: { mode: row?.raw?.restrict ? 'dirs' : 'whole',
       dirs: row?.raw?.restrict?.dirs.map(dir => ({ ...dir })) ?? [{ path: '', access: 'rw' }] }, catalog: { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] }, catalogGen: 0, problem: null, notice,
-      entry: null, busy: false, succeeded: false, edited: false, held: null };
+      entry: null, busy: false, succeeded: false, edited: false, held: null, model: row?.type === 'model' ? modelDraft(models.scopedModels(row.raw) ?? []) : null };
     // 列出授权的管理机可以没有好友直连。开表时兼作直连入口的，不能在这条连接消失后改走别台。
     if (mode === 'rename') f.requiresDirectGateway = gatewayIds(friend).ids.includes(row.gatewayMachine);
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
-    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec', 'model'], onEdit: edit, onPick: item => { edit(); f.resource = item; f.problem = null; f.picker.select(item.key); build(); } });
+    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec', 'model'], onEdit: edit, onPick: item => pick(item), onSearch: searchRef });
     if (type) f.picker.setType(type);
     f.parts = { who: h('section', { class: 'form-sec' }), res: h('section', { class: 'form-sec' }), cfg: h('section', { class: 'form-sec' }), notice: h('div', { 'aria-live': 'polite' }),
       summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }),
@@ -266,8 +272,43 @@ export function createShareForm(env) {
     dialogs.show(dialog, { over: true, trigger });
     build();
     if (mode === 'grant') load();
-    if (mode === 'restrict') loadTarget(f);
+    if (mode === 'restrict' && row.type === 'model') loadModels(f, row.resource);
+    else if (mode === 'restrict') loadTarget(f);
     return f;
+  }
+  // 选定一项资源；模型另起一份型号范围草稿（给了 `model` 就切到「指定型号」并预选它），原生服务去读它的型号列表。
+  function pick(item, model) {
+    edit(); f.resource = item; f.problem = null; f.picker.select(item.key);
+    if (item.type === 'model') f.model = modelDraft(model ? [model] : []);
+    build();
+    if (item.type === 'model') loadModels(f, { kind: item.raw.kind, id: item.id, holder: item.holder });
+  }
+  // 整段粘贴或按回车确认的模型服务引用 coda://<接口名>/<UUID>?model=<型号>（型号经 URL 解码）记作 `f.ref`；逐字输入只当搜索词，并丢掉没用上的引用。
+  function searchRef(text, confirmed) {
+    f.ref = confirmed ? models.parseRef(text) : null;
+    return applyRef();
+  }
+  // 应用记下的引用：选中这项服务，带型号的切到「指定型号」并预选它，清空搜索框（点「更换」能换别的、重画也不再选回）。清单还在读时留着，
+  // 读到后 drawPicker 再对一次；对不上（不在清单里、不能选）的丢掉，照常当搜索词。
+  function applyRef() {
+    if (!f.ref || f.resource || f.catalog.model === null) return false;
+    const { kind, id, model } = f.ref;
+    f.ref = null;
+    const item = items().find(one => one.type === 'model' && one.raw.kind === kind && one.id.toLowerCase() === id && !one.why);
+    if (!item) return false;
+    f.picker.clear();
+    pick(item, model);
+    return true;
+  }
+  // 模型的型号范围草稿：`mode` 是 all（全部型号）或 some（指定型号），`picked` 是选中的型号 ID；`ids` 是读到的型号列表（读之前为 null），
+  // 读不到（`idsError`）或列表为空时退为手动填写（`text`，每行一个）。
+  const modelDraft = picked => ({ mode: picked.length ? 'some' : 'all', picked, ids: null, idsError: null, text: picked.join('\n') });
+  // 读一项原生服务的型号列表（model-adapter.modelIds）；来源记录只按全部型号授权，不读。读回来这张表单、这份草稿还在才重画。
+  function loadModels(mine, { kind, id, holder }) {
+    const draft = mine.model;
+    if (!models.MODEL_APIS.includes(kind)) return;
+    models.modelIds(coda, { id, holder }).then(ids => { draft.ids = ids; }, error => { draft.idsError = error.message; })
+      .then(() => { if (f !== mine || mine.model !== draft || locked()) return; drawConfig(); update(); });
   }
   // 改范围：目标机的系统（能不能选仅限目录）取自可授出的记录；读到了、与已知的不同才重画范围一段。
   function loadTarget(mine) {
@@ -360,6 +401,7 @@ export function createShareForm(env) {
     const loading = f.catalog.session === null || f.catalog.exec === null || f.catalog.agent === null || f.catalog.model === null;
     f.picker.setFailures(loading ? [] : f.catalog.problems, load);
     f.picker.set(loading ? null : items(), null, f.catalog.modelHint ? { model: f.catalog.modelHint } : {});
+    if (!loading) applyRef();
   }
 
   // 结构变化才整段重画：对象、资源、配置三段。
@@ -406,8 +448,9 @@ export function createShareForm(env) {
     f.labelInput = null; f.labelError = null; f.dirEditor = null;
     if (!type) return fill(f.parts.cfg);
     if (type === 'session') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' }, '只读：TA 只能查看这个会话的消息与进度，不能发消息、不能操作；随时可以撤销。'));
-    if (type === 'model') return fill(f.parts.cfg, h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' },
-      '调用模型：TA 可以经你的好友网关调用这个模型服务（只限对话、列型号等模型接口），API Key 不离开持有机。不限额、不记账；随时可以撤销，撤销对 TA 的下一次请求生效。'));
+    if (type === 'model') return fill(f.parts.cfg, f.mode === 'grant' ? [h('h4', { class: 'sub-head' }, '权限'), h('p', { class: 'note-box' },
+      '调用模型：TA 可以经你的好友网关调用这个模型服务（只限对话、列型号等模型接口），API Key 不离开持有机。不限额、不记账；随时可以撤销，撤销对 TA 的下一次请求生效。')] : null,
+    modelConfig());
     if (type === 'agent') {
       const input = f.labelInput = h('input', { type: 'text', maxlength: String(LABEL_MAX + 1), 'aria-label': '展示名', placeholder: f.resource?.name ?? f.row?.resource.name ?? 'Agent',
         oninput: e => { edit(); f.label = e.target.value; update(); } });
@@ -433,11 +476,43 @@ export function createShareForm(env) {
       f.dirEditor?.node);
   }
 
+  // 模型的目标（kind、id、持有机）：签发时是选定的服务，改范围时是这份授权的资源。
+  const modelTarget = () => (f.mode === 'grant' ? { kind: f.resource.raw.kind, id: f.resource.id, holder: f.resource.holder } : f.row.resource);
+  // 型号范围一段：「全部型号」与「指定型号」；签不了按型号的（来源记录、读到持有机是 Level 79）禁用「指定型号」并写明原因。指定型号时从读到的型号列表多选，
+  // 读不到或列表为空就退为手动填写型号 ID（保留已预填的）。
+  function modelConfig() {
+    const m = f.model, target = modelTarget(), blocked = models.scopeBlocked(target.kind, target.holder), frozen = locked();
+    const option = (mode, label, note, off) => h('label', { class: `opt${m.mode === mode ? ' on' : ''}${off ? ' off' : ''}` },
+      h('input', { type: 'radio', name: 'model-scope', checked: m.mode === mode, disabled: off || frozen, onchange: () => { edit(); m.mode = mode; f.problem = null; drawConfig(); update(); } }),
+      h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, label), h('span', { class: 'g-sub' }, note)));
+    const manual = m.idsError !== null || m.ids?.length === 0;
+    const toggle = id => e => { edit(); m.picked = e.target.checked ? [...m.picked, id] : m.picked.filter(one => one !== id); update(); };
+    const list = m.mode !== 'some' || blocked ? null
+      : manual ? h('div', {}, h('p', { class: 'hint' }, `${m.idsError ? `读不到这个服务的型号列表（${m.idsError}）` : '这个服务没有列出型号'}：请手动填写型号 ID，每行一个`),
+        Object.assign(h('textarea', { 'aria-label': '型号 ID', rows: '4', autocomplete: 'off', spellcheck: 'false', disabled: frozen,
+          oninput: e => { edit(); m.text = e.target.value; m.picked = m.text.split('\n').map(line => line.trim()).filter(Boolean); update(); } }), { value: m.text }))
+      : m.ids === null ? h('p', { class: 'hint' }, '正在读取这个服务的型号…')
+        : h('div', { class: 'opts', role: 'group', 'aria-label': '型号' }, [...m.picked.filter(id => !m.ids.includes(id)), ...m.ids].map(id => h('label', { class: 'opt' },
+          h('input', { type: 'checkbox', checked: m.picked.includes(id), disabled: frozen, onchange: toggle(id) }), h('span', { class: 'g-name mono' }, id))));
+    return [h('h4', { class: 'sub-head' }, '型号'), h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '型号范围' },
+      option('all', '全部型号', 'TA 能调这个服务的全部型号'), option('some', '指定型号', blocked ?? 'TA 只能调选中的型号，别的型号持有机直接拒绝', Boolean(blocked))), list];
+  }
+  // 这次写的型号范围：`conditions`（{} 或 { models }；签不了按型号的、或全部型号按 Level 79 重签的（`bare`）不带）与摘要，或 { problem }。
+  // 指定型号从不改成全部型号：签不了就是问题。
+  function modelScope() {
+    const target = modelTarget(), blocked = models.scopeBlocked(target.kind, target.holder), { mode, picked, bare } = f.model;
+    if (blocked && mode === 'some') return { problem: blocked };
+    if (mode === 'all' && (blocked || bare)) return { scope: '调用模型 · 全部型号' };
+    if (mode === 'all') return { conditions: {}, scope: '调用模型 · 全部型号' };
+    const problem = models.modelsProblem(picked);
+    return problem ? { problem } : { conditions: { models: [...picked] }, scope: `调用模型 · ${picked.length > 3 ? `${picked.length} 个型号` : picked.join('、')}` };
+  }
+
   // 这次要提交的：{ problem } 或写管线的参数与摘要。
   function draft() {
     const friend = friendNow();
     if (!friend) return { problem: f.friendKey ? '原选定的授权对象当前不可用' : '先选授予对象' };
-    if (f.mode === 'restrict' && !gatewayIds(friend).ids.includes(f.row.gatewayMachine)) return { problem: '原授权网关当前不可用' };
+    if (f.mode === 'restrict' && f.row.type !== 'model' && !gatewayIds(friend).ids.includes(f.row.gatewayMachine)) return { problem: '原授权网关当前不可用' };
     const type = f.mode === 'grant' ? f.resource?.type : f.row.type;
     if (!type) return { problem: '先选一个资源' };
     if (type === 'agent') { const bad = labelProblem(f.label); if (bad) return { problem: bad, label: true }; }
@@ -446,6 +521,17 @@ export function createShareForm(env) {
       const check = dirProblems(f.exec.dirs);
       if (!check.ok) return { problem: check.form ?? '目录有要改的地方，见各行的提示' };
       restrict = { dirs: f.exec.dirs.map(({ path, access }) => ({ path, access })) };
+    }
+    // 模型改范围：只发给持有机的 update-scope（只写 conditions），结果以持有机的答复为准；旧宿主改不了。
+    if (f.mode === 'restrict' && type === 'model') {
+      const member = memberById(f.row.revokeTargetMachine);
+      if (!member) return { problem: '这份授权的持有机不在这个视图里' };
+      if (member.offline) return { problem: '持有机离线，暂不能改范围' };
+      const { problem, conditions, scope } = modelScope();
+      if (problem) return { problem };
+      return { type, member, operation: 'models.updateScope', input: { grant: f.row.grantId, conditions }, scope, autoRetry: true,
+        send: body => models.updateScope({ member, grant: f.row.raw, conditions, requestId: body.requestId }, coda),
+        look: pending => models.lookup({ member, requestId: pending.requestId }, ask, coda) };
     }
     // 自动重发只给实际写入端明确声明过按 requestId 幂等恢复的（见 createWrites 的 autoRetry）：远程执行的正本在网关机，看它自己的 grants.list
     // （页面共用的授权表 env.grantTable，经它授出、改范围的那台一定读过）；改名经列出这一行的那台转给持有机，看它的 agents.list 给这一行标的。
@@ -485,14 +571,17 @@ export function createShareForm(env) {
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) };
     }
     // 模型授权的正本在服务所在的持有机（coda/resource-grant@1，可以没装好友插件），只授给个人好友的根身份；结果不明的按原 requestId 重发，超窗只查回。
+    // 原生服务带型号范围（conditions），来源记录与旧宿主不带。
     if (type === 'model') {
       const member = memberById(r.holder), root = sessions.personRoot(friend);
       if (!member) return { problem: '找不到这个模型服务所在的电脑' };
       const blocked = models.unavailable(r.raw, member);
       if (blocked) return { problem: blocked };
       if (!root) return { problem: models.PERSON_REQUIRED };
-      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id } }, scope: '调用模型', autoRetry: true,
-        send: body => models.grant({ member, members, friend, target: { kind: r.raw.kind, id: r.id, name: r.name }, requestId: body.requestId }, ask, coda),
+      const { problem, conditions, scope } = modelScope();
+      if (problem) return { problem };
+      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id }, ...(conditions ? { conditions } : {}) }, scope, autoRetry: true,
+        send: body => models.grant({ member, members, friend, target: { kind: r.raw.kind, id: r.id, name: r.name }, conditions, requestId: body.requestId }, ask, coda),
         look: pending => models.lookup({ member, requestId: pending.requestId, issued: { members, friend, name: r.name } }, ask, coda) };
     }
     const { member, why } = gatewayOf(friend, type);
@@ -564,14 +653,21 @@ export function createShareForm(env) {
   function settle(entry) {
     const { state } = entry.pending;
     // 模型授权已落盘、却没发通知（持有机上已撤或过期、核对不了、没有可用的网关）：表单留着如实写出原因，只能关闭。
-    if (state === 'done' && !entry.pending.outcome?.notice) { f.succeeded = true; close(); return; }
-    if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, problem: { text: entry.pending.outcome.notice } });
+    // 带 `info` 的（模型授权成了，写明好友那边怎么用）：表单留着显示它，只能关闭；带 `notice` 的优先写原因。
+    const outcome = entry.pending.outcome;
+    if (state === 'done' && !outcome?.notice && !outcome?.info) { f.succeeded = true; close(); return; }
+    if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, ...(outcome.notice ? { problem: { text: outcome.notice } } : { notice: outcome.info }) });
+    // 全部型号带 {} 被不确定的持有机（没有只读信号）答 invalid_input：Level 80 不会因 {} 拒绝，可能是不认条件的 Level 79，不带 conditions 重签一次
+    // （范围不变；这次成了，回执就是 Level 79 的信号）。指定型号被拒绝照常写出原因，不改范围重签；也不因此把整台记成旧宿主。
+    else if (state === 'failed' && unsureBare(entry.error)) { f.model.bare = true; f.entry = null; submit(); return; }
     else if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
     drawWho(); drawResource(); drawConfig();
     update();
   }
   function close() { if (f && !dialog.busy()) dialogs.close(dialog); }
+  const unsureBare = error => f.mode === 'grant' && f.resource?.type === 'model' && f.model.mode === 'all' && !f.model.bare && models.MODEL_APIS.includes(f.resource.raw.kind)
+    && models.hostScope(f.resource.holder) === null && error?.code === 'invalid_input' && error.effects === 'none';
 
   return {
     dialog, open, edited: () => f?.edited,

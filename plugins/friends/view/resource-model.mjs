@@ -8,6 +8,7 @@
 // 重写到正本时已超窗（request_expired）不是拒绝：首发可能早已落盘，停止重写、留着原 requestId 只读查回。
 import { shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { REQUEST_WINDOW_MS } from '../lib/request-log.mjs';
+import { MODEL_APIS, hostAnnounces } from './model-adapter.mjs';
 
 export { REQUEST_WINDOW_MS };
 export const TYPES = Object.freeze(['session', 'agent', 'exec', 'model']);
@@ -170,19 +171,24 @@ function sessionGrantOut(member, grant, friends, members, notice, missing, title
 }
 
 // 模型授出：正本在服务所在的持有机 `member`（读到 coda/resource-grant@1 的就是它），撤权只发给它。`noticeBy` 是这次读到发过发现通知的各台，
-// 没读到的是发现同步待补（catalog_pending，照样能撤、能补发；`raw.discovery` 说是确实没发 'missing' 还是有网关读不到 'unknown'）。
+// 没读到的是发现同步待补（catalog_pending，照样能撤、能补发；`raw.discovery` 说是确实没发 'missing' 还是有网关读不到 'unknown'）；
+// 原生服务授权由持有机的宿主自动发通知（hostAnnounces）的不在此列：一律可用，不标待补、不能补发。
 // `stale`：持有机这次读不到（整台，或只是这种资源），这是页面留着的上次已知的授权：没撤、没过期的按持有机离线、状态待核实（`raw.stale`）。
+// 原生服务的授权可改型号范围（restrict，经持有机的 update-scope）；型号范围在 `raw.conditions`。读出来不带 conditions 的是 Level 79 持有机上的授权：
+// 等同全部型号，改不了范围（Level 80 把不带的旧授权读作 {}）。
 function modelGrantOut(member, grant, friends, members, noticeBy, known, title, stale) {
   const key = grant.subject.key;
   const friend = friends.find(f => f.identityKind === 'person' && f.rootAuthor === key)
     ?? { key: `person:${key}`, identityKind: 'person', rootAuthor: key, title: shortAuthor(key), connections: [], online: false, removal: [] };
-  const status = grant.state === 'revoked' ? 'revoked' : grant.state === 'expired' ? 'expired' : member.offline || stale ? 'holder_offline' : noticeBy.length ? 'active' : 'catalog_pending';
-  const via = noticeBy.length ? `，经 ${noticeBy.map(id => memberById(members, id)?.name ?? id).join('、')} 通知 TA` : status === 'catalog_pending' ? '，发现通知待补发' : '';
+  // 宿主自动发通知的（Level 80 起的原生服务授权）：不看页面发的 v2 通知，没有发现同步待补，也没有补发。
+  const byHost = hostAnnounces(grant);
+  const status = grant.state === 'revoked' ? 'revoked' : grant.state === 'expired' ? 'expired' : member.offline || stale ? 'holder_offline' : noticeBy.length || byHost ? 'active' : 'catalog_pending';
+  const via = byHost ? '，好友的 Coda 升级后会在模型服务列表里直接看到' : noticeBy.length ? `，经 ${noticeBy.map(id => memberById(members, id)?.name ?? id).join('、')} 通知 TA` : status === 'catalog_pending' ? '，发现通知待补发' : '';
   return row({ type: 'model', direction: 'out', grantId: grant.grantId, friend, status,
     resource: { kind: grant.resource.kind, id: grant.resource.id, name: grant.display?.resourceTitle ?? title ?? null, holder: member.id },
     gatewayMachine: noticeBy[0] ?? member.id, revokeTargetMachine: member.id, scopeSummary: '调用模型', originNote: `正本在持有机 ${member.name}${via}`,
-    actions: liveActions(status, status === 'catalog_pending' ? ['announce'] : []),
-    raw: { ...grant, ...(noticeBy.length ? {} : { discovery: known ? 'missing' : 'unknown' }), ...(stale ? { stale: true } : {}) } });
+    actions: liveActions(status, [...status === 'catalog_pending' ? ['announce'] : [], ...MODEL_APIS.includes(grant.resource.kind) && grant.conditions !== undefined ? ['restrict'] : []]),
+    raw: { ...grant, ...(noticeBy.length || byHost ? {} : { discovery: known ? 'missing' : 'unknown' }), ...(stale ? { stale: true } : {}) } });
 }
 
 // 模型收到：好友网关发来的发现通知（models.list 的 received，签名机器已核对属于签发人根身份，字段已规范化成 v2），按（签发人根身份, 授权号）成行。
@@ -225,7 +231,8 @@ function sessionIn(member, grant, friends) {
  * `unsettled`：撤销还没结案的那几行（页面提交撤销时记下的行）：这次没投出同键的行（持有机离线、读不到）就照原样补上，「撤销待确认」与查回不随读取失败消失。
  * `unannounced`：这一页明确没发出发现通知的跨机会话授权（`持有机\u0000授权号`，回执丢了、结果未知的不在内），网关离线、列表读不全时也按确实没发标出。
  * `noticeGateways`：已确认发过各份发现通知的网关（见 trackNotices，页面跨刷新留着的），不给就按这次的 `reads` 算。
- * 返回 `{ friends: [{ key, friend, out: { session, agent, exec, model }, in: { session, agent, exec, model } }], issuances, problems, truncated, modelsUnread }`：
+ * 返回 `{ friends: [{ key, friend, nativeNotices, out: { session, agent, exec, model }, in: { session, agent, exec, model } }], issuances, problems, truncated, modelsUnread }`：
+ * `nativeNotices` 是这位好友发来过原生接口的旧 v2 通知（不列成行，页面写一行说明）；
  * `modelsUnread` 是有装了好友插件的电脑的 models.list 读失败或只读到截断的一页（收到的模型分享可能没列全）；
  * Agent 行按 `{ holder, grant }` 跨机去重；红包已领的授权与 Agent 行按 grantId 去重，红包本身（发放记录）在 `issuances`；
  * 读失败或持有机离线读不到的（agents.list 的 memberErrors）在 `problems`。
@@ -275,7 +282,7 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
     }
   }
   // 模型授出：发现通知取各台 models.list 的 announced（同一份几台都发过的全记下）；有一台没读到或读到截断的一页就说不准哪份还没通知。
-  const modelNotices = new Map();
+  const modelNotices = new Map(), nativeNotices = new Set();
   let modelNoticesKnown = true, modelsUnread = false;
   for (const member of members.filter(m => m.loaded !== false)) {
     const value = reads[member.id]?.models;
@@ -285,7 +292,11 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
       const key = `${one.target.holder}\u0000${one.grantId}`;
       modelNotices.set(key, [...modelNotices.get(key) ?? [], member.id]);
     }
-    for (const one of value.received ?? []) receive(modelIn(member, one, friends));
+    // 原生接口的旧 v2 通知不再列为可用来源（宿主直接把服务挂进模型服务列表），只记下这位好友有，页面写一行说明。
+    for (const one of value.received ?? []) {
+      const entry = modelIn(member, one, friends);
+      if (MODEL_APIS.includes(one.target.kind)) nativeNotices.add(entry.friendKey); else receive(entry);
+    }
   }
   for (const member of members) {
     const book = read(member, 'modelGrants');
@@ -334,7 +345,7 @@ export function projectResources({ members, friends, reads = {}, requests = [], 
   for (const request of requests) if (request.state === 'pending' || request.state === 'unconfirmed') rows.push(requestRow(request, friends, members));
   const shown = new Set(rows.map(one => one.key));
   for (const one of unsettled) if (!shown.has(one.key)) rows.push({ ...one });
-  return { friends: group(rows, friends), issuances, problems, truncated, modelsUnread };
+  return { friends: group(rows, friends, nativeNotices), issuances, problems, truncated, modelsUnread };
 }
 
 /**
@@ -362,14 +373,16 @@ function requestRow(request, friends, members) {
     originNote: REQUEST_LABELS[request.state], actions: request.state === 'pending' ? ['lookup'] : [], raw: request });
 }
 
-function group(rows, friends) {
+function group(rows, friends, nativeNotices) {
   const groups = new Map();
   const empty = () => ({ session: [], agent: [], exec: [], model: [] });
   for (const f of friends) groups.set(f.key, { key: f.key, friend: f, out: empty(), in: empty() });
+  for (const key of nativeNotices) if (!groups.has(key)) groups.set(key, { key, friend: null, out: empty(), in: empty() });
   for (const one of rows) {
     if (!groups.has(one.friendKey)) groups.set(one.friendKey, { key: one.friendKey, friend: null, out: empty(), in: empty() });
     groups.get(one.friendKey)[one.direction][one.type].push(one);
   }
+  for (const one of groups.values()) one.nativeNotices = nativeNotices.has(one.key);
   for (const one of groups.values()) for (const direction of ['out', 'in']) tagSessions(one[direction].session.filter(r => !r.raw.requestId));
   return [...groups.values()];
 }

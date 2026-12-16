@@ -3,9 +3,11 @@
 //   node scripts/check-versions.mjs <base>   与 <base> 的分叉点比较，CI 在 PR 上传 origin/<目标分支>
 // 改动了 plugins/<id>/ 下任何文件（含 package-lock.json）的插件，version 须是合法的 x.y.z 且高于分叉点上的；
 // 新加的插件不比。测试在 test/plugins/<id>/，只改测试不用升。
+// observe-vm-<平台> 子包另有一条：scripts/observe-vm-lock.json 里上游版本或该平台的摘要变了，它的 npm 版本也必须升（npm 版本是独立编号，不跟上游走）。
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { packageId } from './lib/observe-vm.mjs';
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/;
 export const newer = (a, b) => {
@@ -23,6 +25,14 @@ export function checkVersions(base, cwd = process.cwd()) {
   const fork = git('merge-base', base, 'HEAD').trim();
   const changed = new Set(git('diff', '--name-only', fork, 'HEAD', '--', 'plugins/').split('\n')
     .map(path => /^plugins\/([^/]+)\//.exec(path)?.[1]).filter(Boolean));
+  const lock = ref => { try { return JSON.parse(git('show', `${ref}:scripts/observe-vm-lock.json`)); } catch { return undefined; } };
+  const [was, now] = [lock(fork), lock('HEAD')];
+  if (was && now) {
+    // 上游版本或 LICENSE 变了，三个包都要升；否则只有摘要等条目变了的那个平台要升。
+    const shared = was.version !== now.version || JSON.stringify(was.license) !== JSON.stringify(now.license);
+    for (const platform of new Set([...Object.keys(was.platforms), ...Object.keys(now.platforms)]))
+      if (shared || JSON.stringify(was.platforms[platform]) !== JSON.stringify(now.platforms[platform])) changed.add(packageId(platform));
+  }
   const problems = [];
   for (const id of [...changed].sort()) {
     const read = ref => { try { return JSON.parse(git('show', `${ref}:plugins/${id}/package.json`)).version; } catch { return undefined; } };
