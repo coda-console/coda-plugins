@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { bootstrap, deprecate, main, packages, publish, published, selectPackages } from '../scripts/publish-npm.mjs';
+import { bootstrap, deprecate, main, packages, pending, publish, published, selectPackages } from '../scripts/publish-npm.mjs';
+import { BINARY, expectedFiles, packageName } from '../scripts/lib/observe-vm.mjs';
 
 test('only a missing npm version is eligible for publication; registry failures stop it', () => {
   assert.equal(published('@coda-console/claude@1.0.0', () => ({ status: 0, stdout: '"1.0.0"' })), true);
@@ -47,6 +48,14 @@ const noTrust = `No trust configurations found for package (${NAME})`;
 const trustText = (over = {}) => Object.entries({
   id: 'abc', type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', permissions: 'publish', ...over,
 }).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}: ${value}`).join('\n');
+
+// observe's VictoriaMetrics platform packages: what `npm pack --json` lists, and the real manifest of one.
+const vmFiles = (over = {}) => expectedFiles().map(path => ({ path, mode: path === BINARY ? 0o755 : 0o644, ...over[path] }));
+const vmPackage = (platform = 'linux-x64') => {
+  const dir = new URL(`../plugins/observe-vm-${platform}`, import.meta.url).pathname;
+  return { dir, manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) };
+};
+const packing = files => fakeNpm({ view: E404, pack: { status: 0, stdout: JSON.stringify([{ files }]) } }).run;
 
 // A fake npm that records calls and answers by subcommand.
 function fakeNpm(answers) {
@@ -319,14 +328,16 @@ test('without new flags, default publishing and --dry-run behave as before for e
   t.mock.method(console, 'log', () => {});
   t.mock.method(process.stdout, 'write', () => true);
   const all = packages(), spec = ({ manifest }) => `${manifest.name}@${manifest.version}`;
-  const dry = fakeNpm({ pack: (_args, { cwd }) => {
-    const entry = all.find(({ dir }) => dir === cwd).manifest.contributes?.agentWorkspaceDriver?.entry;
-    return { status: 0, stdout: JSON.stringify([{ files: entry ? [{ path: entry }] : [] }]) };
-  } });
+  const pack = (_args, { cwd }) => {
+    const { manifest } = all.find(({ dir }) => dir === cwd), entry = manifest.contributes?.agentWorkspaceDriver?.entry;
+    return { status: 0, stdout: JSON.stringify([{ files: manifest.name.includes('/observe-vm-') ? vmFiles() : entry ? [{ path: entry }] : [] }]) };
+  };
+  // VictoriaMetrics 子包还没发布（view 404）才检查包内容；其余包一律 pack。
+  const dry = fakeNpm({ pack, view: E404 });
   await main(['--dry-run'], { run: dry.run });
-  assert.deepEqual(dry.calls.map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', '--json', ...REG], dir]));
+  assert.deepEqual(dry.calls.filter(({ args }) => args[0] === 'pack').map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', '--json', ...REG], dir]));
 
-  const missing = fakeNpm({ view: E404, publish: { status: 0, stdout: '', stderr: '' } });
+  const missing = fakeNpm({ view: E404, pack, publish: { status: 0, stdout: '', stderr: '' } });
   await main([], { run: missing.run });
   assert.deepEqual(missing.calls.filter(({ args }) => args[0] === 'view').map(({ args }) => args[1]), all.map(spec));
   assert.deepEqual(missing.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd), all.map(({ dir }) => dir));
@@ -347,4 +358,187 @@ test('--dry-run rejects an npm archive missing its declared workspace driver', a
   const run = files => fakeNpm({ pack: { status: 0, stdout: JSON.stringify([{ files: files.map(path => ({ path })) }]) } }).run;
   await assert.rejects(main(['--dry-run'], { list, run: run(['main.mjs']) }), /包内缺少 agentWorkspaceDriver 入口 agent-workspace\/entry\.mjs/);
   await main(['--dry-run'], { list, run: run(['main.mjs', 'agent-workspace/entry.mjs']) });
+});
+
+test('--dry-run 对 observe 的 VictoriaMetrics 子包：二进制、LICENSE 与可执行位齐全才通过', async t => {
+  t.mock.method(console, 'log', () => {});
+  for (const platform of ['darwin-arm64', 'linux-x64', 'linux-arm64'])
+    await main(['--dry-run', '--package', packageName(platform)], { list: () => [vmPackage(platform)], run: packing(vmFiles()) });
+});
+
+test('--dry-run 对 VictoriaMetrics 子包：缺二进制、缺可执行位、多余文件、os / cpu 不对都失败', async t => {
+  t.mock.method(console, 'log', () => {});
+  const list = () => [vmPackage()];
+  const fails = (files, message, manifest) => assert.rejects(main(['--dry-run'], { list: manifest ? () => [{ ...vmPackage(), manifest }] : list, run: packing(files) }), message);
+  await fails(vmFiles().filter(file => file.path !== BINARY), /包内缺少 bin\/victoria-metrics（先运行 scripts\/stage-observe-vm\.mjs）/);
+  await fails(vmFiles().filter(file => file.path !== 'LICENSE'), /包内缺少 LICENSE/);
+  await fails(vmFiles({ [BINARY]: { mode: 0o644 } }), /bin\/victoria-metrics 没有可执行位（mode 644）/);
+  await fails([...vmFiles(), { path: 'bin/extra', mode: 0o755 }], /包内有多余文件 bin\/extra/);
+  await fails(vmFiles(), /os 须为 \["linux"\]/, { ...vmPackage().manifest, os: ['darwin'] });
+  await fails(vmFiles(), /cpu 须为 \["x64"\]/, { ...vmPackage().manifest, cpu: ['arm64'] });
+});
+
+test('真正发布 VictoriaMetrics 子包前也核对包内容：没放二进制就不调 npm publish', async t => {
+  t.mock.method(console, 'log', () => {});
+  const list = () => [vmPackage()];
+  const bare = fakeNpm({ view: E404, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles().filter(file => file.path !== BINARY) }]) } });
+  await assert.rejects(main([], { list, run: bare.run }), /包内缺少 bin\/victoria-metrics/);
+  assert.equal(bare.calls.some(({ args }) => args[0] === 'publish'), false);
+  const staged = fakeNpm({ view: E404, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles() }]) }, publish: { status: 0, stdout: '', stderr: '' } });
+  await main([], { list, run: staged.run });
+  assert.deepEqual(staged.verbs(), ['view', 'pack', 'publish']);
+});
+
+const STAGE = new URL('../scripts/stage-observe-vm.mjs', import.meta.url).pathname;
+const NO_NETWORK = new URL('./fixtures/no-network.mjs', import.meta.url).pathname;
+const stageCli = pendingList => spawnSync(process.execPath, ['--import', NO_NETWORK, STAGE, '--pending', JSON.stringify(pendingList)], { encoding: 'utf8' });
+
+test('--emit-plan 只列 npm 上还没有的版本；三个 VM 子包都已发布、只升普通插件版本时，整个流程不访问 VM 下载地址', async t => {
+  const all = packages(), vm = all.filter(({ manifest }) => manifest.name.includes('/observe-vm-'));
+  assert.equal(vm.length, 3);
+  // 只有 claude 的当前版本没发布过，其余（含三个子包）都已在 npm 上。
+  const view = (args) => args[1] === `@coda-console/claude@${all.find(({ manifest }) => manifest.name === '@coda-console/claude').manifest.version}` ? E404 : { status: 0, stdout: '"x"' };
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  await main(['--emit-plan'], { run: fakeNpm({ view }).run });
+  const plan = JSON.parse(lines.join('\n'));
+  assert.deepEqual(plan.map(({ name }) => name), ['@coda-console/claude']);
+  assert.deepEqual(pending(vm, fakeNpm({ view: { status: 0, stdout: '"x"' } }).run), []);
+
+  // 这份清单交给暂存脚本：没有 VM 子包就不下载（预加载把 fetch 换成抛错，仍然成功），并且什么都不写。
+  const staged = stageCli(plan);
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.match(staged.stdout, /没有待发的 VictoriaMetrics 子包，不下载/);
+  // 对照：清单里有一个子包，就会去下载它（在这里被预加载拦下，证明路径是通的）。
+  const withVm = stageCli([...plan, { name: vm[0].manifest.name, version: vm[0].manifest.version }]);
+  assert.equal(withVm.status, 1);
+  assert.match(withVm.stderr, /访问了网络：https:\/\/raw\.githubusercontent\.com\/VictoriaMetrics\//);
+});
+
+// A plan file as publish.yml writes it from the plan job's output.
+function planFile(t, entries) {
+  const dir = mkdtempSync(join(tmpdir(), 'publish-plan-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'plan.json');
+  writeFileSync(file, JSON.stringify(entries));
+  return file;
+}
+const bareVm = files => ({ view: files, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles().filter(file => file.path !== BINARY) }]) } });
+
+test('不带 --plan 单独 dry-run 一个已发布版本的 VM 子包：照常检查本地打包内容，缺二进制必须失败', async t => {
+  t.mock.method(console, 'log', () => {});
+  const list = () => [vmPackage()];
+  const published = fakeNpm(bareVm({ status: 0, stdout: '"x"' }));
+  await assert.rejects(main(['--dry-run', '--package', packageName('linux-x64')], { list, run: published.run }), /包内缺少 bin\/victoria-metrics/);
+  assert.deepEqual(published.verbs(), ['pack'], 'registry 上有没有这个版本都不影响，也不去问');
+  const staged = fakeNpm({ view: { status: 0, stdout: '"x"' }, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles() }]) } });
+  await main(['--dry-run'], { list, run: staged.run });
+  assert.deepEqual(staged.verbs(), ['pack']);
+});
+
+test('--plan <文件>：dry-run 与发布只处理清单里的包，执行时不查 registry', async t => {
+  t.mock.method(console, 'log', () => {});
+  const other = { dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3' } };
+  const list = () => [vmPackage(), other];
+  const plan = planFile(t, [{ name: NAME, version: '1.2.3' }]);
+
+  // VM 子包不在清单里：即使本地没暂存二进制也不检查、不发布；registry 一次都不问。
+  const dry = fakeNpm({ pack: (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: cwd === other.dir ? [] : vmFiles().filter(file => file.path !== BINARY) }]) }) });
+  await main(['--dry-run', '--plan', plan], { list, run: dry.run });
+  assert.deepEqual(dry.calls.map(({ args, options }) => [args[0], options.cwd]), [['pack', other.dir]]);
+
+  const real = fakeNpm({ publish: { status: 0, stdout: '', stderr: '' } });
+  await main(['--plan', plan], { list, run: real.run });
+  assert.deepEqual(real.calls.map(({ args, options }) => [args[0], options.cwd]), [['publish', other.dir]]);
+
+  // 清单里的包即使 registry 上已有也照发（view 会说已发布，但脚本不去问）：重复版本由 npm 自己拒绝。
+  const taken = fakeNpm({ view: { status: 0, stdout: '"x"' }, publish: { status: 1, stdout: '', stderr: 'You cannot publish over the previously published versions: 1.2.3.' } });
+  await main(['--plan', plan], { list, run: taken.run });
+  assert.deepEqual(taken.verbs(), ['publish']);
+
+  // 清单里有 VM 子包：照常核对包内容，没暂存二进制就不发。
+  const listed = planFile(t, [{ name: packageName('linux-x64'), version: vmPackage().manifest.version }]);
+  const missing = fakeNpm(bareVm(E404));
+  await assert.rejects(main(['--plan', listed], { list, run: missing.run }), /包内缺少 bin\/victoria-metrics/);
+  assert.deepEqual(missing.verbs(), ['pack']);
+  const staged = fakeNpm({ pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles() }]) }, publish: { status: 0, stdout: '', stderr: '' } });
+  await main(['--plan', listed], { list, run: staged.run });
+  assert.deepEqual(staged.verbs(), ['pack', 'publish']);
+});
+
+test('--plan：清单里不是本仓现在的包与版本就失败，也不能与 --bootstrap、--deprecate 同用', async t => {
+  const list = () => [{ dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3' } }];
+  const { run, calls } = fakeNpm({});
+  for (const entry of [{ name: NAME, version: '9.9.9' }, { name: '@coda-console/nope', version: '1.2.3' }])
+    await assert.rejects(main(['--plan', planFile(t, [entry])], { list, run }), /--plan 里的 .* 不是本仓现在的包与版本/);
+  const plan = planFile(t, []);
+  for (const flag of ['--bootstrap', '--deprecate']) await assert.rejects(main([flag, '--plan', plan], { list, run }), /--plan 只用于发布与 --dry-run/);
+  await main(['--plan', plan], { list, run });
+  assert.equal(calls.length, 0, '空清单什么都不做');
+});
+
+test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存，不再无条件下载', () => {
+  const yml = readFileSync(new URL('../.github/workflows/publish.yml', import.meta.url), 'utf8');
+  const job = name => yml.match(new RegExp(`\\n  ${name}:\\n[^]*?(?=\\n  [a-z]+:\\n|$)`))[0];
+  assert.match(job('plan'), /pending=\$\(node scripts\/publish-npm\.mjs --emit-plan\)\n\s+echo "pending=\$pending" >> "\$GITHUB_OUTPUT"/);
+  for (const name of ['archives', 'publish']) {
+    assert.match(job(name), /needs: (plan|\[plan, check, archives\])/);
+    assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-observe-vm\.mjs --pending "\$PENDING"/);
+  }
+  assert.equal([...yml.matchAll(/stage-observe-vm\.mjs(?! --pending)/g)].length, 0);
+  // 归档检查与真正发布都带 --plan <文件>：执行时不再自己查 registry。
+  assert.match(job('archives'), /node scripts\/publish-npm\.mjs --dry-run --plan "\$RUNNER_TEMP\/plan\.json"/);
+  assert.match(job('publish'), /node scripts\/publish-npm\.mjs --plan "\$RUNNER_TEMP\/plan\.json"/);
+  for (const name of ['archives', 'publish']) assert.match(job(name), /printf '%s' "\$PENDING" > "\$RUNNER_TEMP\/plan\.json"/);
+});
+
+test('a package with private: true is neither listed, planned nor published; observe and the three VM packages are', async t => {
+  // 夹具：一个 private 的包（没有公开包名也不报错）和一个普通的公开包。
+  const root = mkdtempSync(join(tmpdir(), 'publish-npm-private-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [id, manifest] of Object.entries({
+    held: { name: '@coda-console/held', version: '0.1.0', private: true },
+    open: { name: '@coda-console/open', version: '0.1.0', publishConfig: { access: 'public' } },
+  })) {
+    mkdirSync(join(root, 'plugins', id), { recursive: true });
+    writeFileSync(join(root, 'plugins', id, 'package.json'), JSON.stringify(manifest));
+  }
+  assert.deepEqual(packages(root).map(({ manifest }) => manifest.name), ['@coda-console/open']);
+  // 没有 private 的包仍要有公开包名。
+  writeFileSync(join(root, 'plugins', 'open', 'package.json'), JSON.stringify({ name: '@coda-console/open', version: '0.1.0' }));
+  assert.throws(() => packages(root), /没有公开的 @coda-console 包名/);
+
+  // pending 自己也跳过 private（直接给它一份清单时）：不问 registry。
+  const asked = [];
+  const held = { dir: '/plugins/held', manifest: { name: '@coda-console/held', version: '0.1.0', private: true } };
+  assert.deepEqual(pending([held, pkg], (...args) => { asked.push(args[1][1]); return E404; }), [{ name: NAME, version: '1.2.3' }]);
+  assert.deepEqual(asked, [`${NAME}@1.2.3`]);
+
+  // 本仓：observe 已接上三个 VM 子包、去掉了 private，和三个 VM 子包一样进计划、进 dry-run、进发布。
+  const names = packages().map(({ manifest }) => manifest.name);
+  for (const name of ['@coda-console/observe', ...['darwin-arm64', 'linux-x64', 'linux-arm64'].map(packageName)]) assert.ok(names.includes(name), name);
+  assert.equal(JSON.parse(readFileSync(new URL('../plugins/observe/package.json', import.meta.url), 'utf8')).private, undefined);
+
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  t.mock.method(process.stdout, 'write', () => true);
+  await main(['--emit-plan'], { run: fakeNpm({ view: E404 }).run });
+  const plan = JSON.parse(lines.join('\n')).map(({ name }) => name);
+  assert.ok(plan.includes('@coda-console/observe'));
+  assert.equal(plan.filter(name => name.includes('/observe-vm-')).length, 3);
+
+  const all = packages();
+  const pack = (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: cwd.includes('/observe-vm-') ? vmFiles() : [] }]) });
+  const dry = fakeNpm({ pack, view: E404 });
+  await main(['--dry-run'], { run: dry.run });
+  const packed = dry.calls.filter(({ args }) => args[0] === 'pack').map(({ options }) => options.cwd);
+  assert.ok(packed.some(dir => dir.endsWith('/plugins/observe')));
+  assert.equal(packed.filter(dir => dir.includes('/observe-vm-')).length, 3);
+  assert.equal(packed.length, all.length);
+
+  const real = fakeNpm({ pack, view: E404, publish: { status: 0, stdout: '', stderr: '' } });
+  await main([], { run: real.run });
+  const sent = real.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd);
+  assert.ok(sent.some(dir => dir.endsWith('/plugins/observe')));
+  assert.equal(sent.filter(dir => dir.includes('/observe-vm-')).length, 3);
 });

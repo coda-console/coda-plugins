@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "from": 1767225600000,
+  "metrics": [
+    {
+      "name": "observe_ingest_windows_total",
+      "type": "counter",
+      "unit": "1",
+      "help": "report 调用的结果：accepted 收下了新样本，duplicate 全是已收过的重放，rejected 整份被拒",
+      "labels": {
+        "result": [
+          "accepted",
+          "duplicate",
+          "rejected"
+        ]
+      }
+    },
+    {
+      "name": "observe_rejected_samples_total",
+      "type": "counter",
+      "unit": "1",
+      "help": "按原因的拒收数（逐条样本的原因与整份拒收的原因同一张表）",
+      "labels": {
+        "reason": [
+          "shape",
+          "metric",
+          "label_key",
+          "label_missing",
+          "label_value",
+          "buckets",
+          "value",
+          "timestamp",
+          "duplicate",
+          "conflict",
+          "manifest_conflict",
+          "forbidden",
+          "invalid_input",
+          "catalog_conflict",
+          "engine",
+          "paused",
+          "replaying",
+          "unavailable",
+          "service_unavailable",
+          "storage_error",
+          "other"
+        ]
+      }
+    },
+    {
+      "name": "observe_replay_windows_total",
+      "type": "counter",
+      "unit": "1",
+      "help": "引擎重新就绪后重放写进引擎的窗口数"
+    },
+    {
+      "name": "observe_conflicts_total",
+      "type": "counter",
+      "unit": "1",
+      "help": "同一样本键收到不同值的冲突数"
+    },
+    {
+      "name": "observe_engine_restarts_total",
+      "type": "counter",
+      "unit": "1",
+      "help": "引擎就绪的次数（含启动），按上次退出的分类",
+      "labels": {
+        "exit": [
+          "clean",
+          "unknown",
+          "abnormal"
+        ]
+      }
+    },
+    {
+      "name": "observe_budget_paused",
+      "type": "gauge",
+      "unit": "1",
+      "help": "磁盘预算暂停入库为 1，否则为 0"
+    },
+    {
+      "name": "observe_journal_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "上报账本的字节数"
+    },
+    {
+      "name": "observe_engine_resident_memory_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "引擎进程常驻内存（引擎 /metrics 的 process_resident_memory_bytes）"
+    },
+    {
+      "name": "observe_engine_cpu_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "引擎进程累计 CPU 时间（引擎 /metrics 的 process_cpu_seconds_total）"
+    }
+  ]
+}

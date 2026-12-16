@@ -12,7 +12,6 @@ const MAX_BYTES = 1024 * 1024;
 const proxy = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
 const network = [...proxy, ...proxy.map(key => key.toLowerCase()), 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'];
 const presets = {
-  friend: ['Coda friend agent', 'Use the workspace MCP tools with project-relative paths. All project files and commands are on the controller.'],
   packaged: ['Coda packaged agent', 'Use only the MCP tools granted by Coda. The local workspace is private and empty.'],
 };
 export const rpc = { jsonrpc: '2.0' };
@@ -93,8 +92,7 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
   await privateDirectory(cwd);
   const scratch = run.scratch = await mkdtemp(join(directory, 'process-'));
   const preset = run.preset = 'coda-' + kind;
-  const [description, instructions] = presets[kind];
-  const prompt = kind === 'friend' && !mcpServers.workspace ? 'Use only the MCP tools granted by Coda.' : instructions;
+  const [description, prompt] = presets[kind];
   const agents = await privateDirectory(join(config, 'agents'));
   const agent = await privateDirectory(join(agents, preset));
   // Use rename so existing file permissions and links cannot affect these writes.
@@ -114,12 +112,6 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
     ...Object.fromEntries(network.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) };
 }
 
-// The services of agy's configuration that have tools to list: the ones a session is not ready without.
-export const required = run => [['workspace', run.workspaceTools], ...run.mcpTools].filter(([, tools]) => tools.length);
-// Whether every such service has had all its tools given to agy (`delivered`: the names per service) and its list to its end (`finished`).
-export const listedWhole = (run, delivered, finished) => required(run)
-  .every(([service, tools]) => finished.has(service) && tools.every(tool => delivered.get(service)?.has(tool)));
-
 export const eagerTools = names => Object.fromEntries(names.map(name => [name, { eager: true }]));
 export const turnState = run => new Turns({ home: () => run.home });
 
@@ -137,24 +129,23 @@ export async function launchSealed(run, binary, { spawnAgent = spawn, stderr = '
   });
 }
 
+// With `run.graceMs` (agent/layer.mjs) the agent is first let end on its own as its input closes, and signalled (`run.killSignal`) only
+// if it is still running after that.
 export function killSealed(run) {
-  if (run.child?.pid) {
-    try { process.kill(-run.child.pid, 'SIGKILL'); } catch {}
-  }
+  const { child } = run;
+  if (!child?.pid) return;
+  const kill = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { process.kill(-child.pid, run.killSignal ?? 'SIGKILL'); } catch {}
+  };
+  if (!run.graceMs) return kill();
+  child.stdin.end();
+  setTimeout(kill, run.graceMs).unref();
 }
 
 export const sendFrame = (stream, message) => new Promise((resolve, reject) => {
   stream.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve());
 });
-
-// A write the clean room entry (`run.cleanroom`) is no longer there to take (its input closed, EPIPE) fails nothing by itself: what was
-// asked stays in flight (or its prompt pending) and is answered with why as the entry ends, as for any other end of it. Its input
-// gone, the entry is ended (`run.endEntry`, once, bounded: openRun) so that it does end, though its process may stay.
-export function entryGone(run, error) {
-  if (!run.cleanroom || !['EPIPE', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END'].includes(error.code)) return false;
-  run.endEntry ??= run.endCleanroom();
-  return true;
-}
 
 export function sealedCapabilities(result) {
   const capabilities = result.agentCapabilities ??= {};
@@ -177,14 +168,12 @@ export async function* sealedMessages(run, maxBytes, refusal) {
       for (const held of screened.before) yield held;
       if (!screened.keep) continue;
       if (value.method && Object.hasOwn(value, 'id')) {
-        await sendFrame(run.child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } })
-          .catch(error => { if (!entryGone(run, error)) throw error; });
+        await sendFrame(run.child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } });
         continue;
       }
       yield value;
     }
   } finally {
-    run.unanswered = run.turns.pendingIds();
     run.turns.clear();
     run.flush.length = 0;
   }
@@ -204,7 +193,6 @@ export async function sendPrompt(run, id, sessionId, prompt) {
     if (run.workspaceMode === 'off') prompt = prompt.flatMap(literalBlocks);
     await sendFrame(run.child.stdin, { ...rpc, id, method: 'session/prompt', params: { sessionId, prompt } });
   } catch (error) {
-    if (entryGone(run, error)) return;
     run.turns.abandon(id);
     throw error;
   }

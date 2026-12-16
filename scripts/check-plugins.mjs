@@ -5,18 +5,22 @@
 // npm test 覆盖净室门禁，--live 手动运行。
 // 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录）。
 //   node scripts/check-plugins.mjs
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
+import { LOCK, manifestProblems, osCpu, packageId, packageName } from './lib/observe-vm.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
-const COPIES = [
+export const COPIES = [
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],
+  // observe 的生产方辅助库：正本在 observe，示例生产方（examples/，不发布）与别的生产方照抄副本。
+  ['observe/producer/observe-producer.mjs', '../examples/observe-producer/lib/observe-producer.mjs'],
+  ['observe/producer/observe-catalog.mjs', '../examples/observe-producer/lib/observe-catalog.mjs'],
 ];
 
 export function copyProblems(root = PLUGINS, copies = COPIES) {
@@ -51,6 +55,58 @@ export function coenabledProblems(root = PLUGINS, pairs = COENABLED) {
   return problems;
 }
 
+// observe 托管 VictoriaMetrics 的平台子包是纯 npm 包：没有 contributes，不按插件规则校验，只核对自己的清单约定与说明文件。
+export const observeVmPlatform = id => Object.keys(LOCK.platforms).find(platform => packageId(platform) === id);
+
+export function observeVmProblems(dir, id, platform = observeVmPlatform(id)) {
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); }
+  catch (e) { return [`plugins/${id}/package.json：${e.message}`]; }
+  const problems = manifestProblems(platform, manifest).map(problem => `plugins/${id}/package.json：${problem}`);
+  if (!existsSync(join(dir, 'README.md'))) problems.push(`plugins/${id}/README.md：缺少说明文件`);
+  return problems;
+}
+
+// observe 主包把三个平台子包钉成精确版本，各带 package-lock.json 与 npm-shrinkwrap.json。install-plugins.mjs 以 package-lock.json 的存在发现要装的插件；两份同在时 npm ci 优先读
+// npm-shrinkwrap.json；发到 npm 的包只带 shrinkwrap。两份可能分别在不同路径上生效，所以两份锁里三个平台条目
+// 的 version、resolved、integrity、optional、os、cpu 须与清单的钉版本一致、彼此逐字相同。与 registry 的 integrity 比对要联网，在 test/plugins/observe/engine-install.test.mjs。
+export const OBSERVE_LOCKS = ['package-lock.json', 'npm-shrinkwrap.json'];
+export function observeLockProblems(dir, platforms = Object.keys(LOCK.platforms)) {
+  const problems = [], read = file => { try { return JSON.parse(readFileSync(join(dir, file), 'utf8')); } catch (e) { problems.push(`plugins/observe/${file}：${e.message}`); } };
+  const manifest = read('package.json');
+  if (!manifest) return problems;
+  const pins = Object.fromEntries(platforms.map(platform => [packageName(platform), manifest.optionalDependencies?.[packageName(platform)]]));
+  for (const [name, version] of Object.entries(pins)) if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) problems.push(`plugins/observe/package.json：optionalDependencies 须把 ${name} 钉成精确版本 x.y.z，实际 ${version}`);
+  // npm 只在 files 白名单里列了它才把 npm-shrinkwrap.json 打进包（package-lock.json 从不打入）。
+  if (!manifest.files?.includes('npm-shrinkwrap.json')) problems.push('plugins/observe/package.json：files 须含 npm-shrinkwrap.json，否则 npm 包里没有它');
+  if (Object.keys(manifest.optionalDependencies ?? {}).length !== platforms.length) problems.push('plugins/observe/package.json：optionalDependencies 只能是三个平台子包');
+  const entries = OBSERVE_LOCKS.map(file => {
+    const lock = read(file);
+    if (!lock) return {};
+    const tag = `plugins/observe/${file}`, found = lock.packages ?? {}, root = found[''] ?? {};
+    if (lock.name !== manifest.name || root.name !== manifest.name) problems.push(`${tag}：name 与 package.json 不同`);
+    if (lock.version !== manifest.version || root.version !== manifest.version) problems.push(`${tag}：version 须与 package.json 的 ${manifest.version} 一致（升版本后重新生成）`);
+    if (JSON.stringify(root.optionalDependencies) !== JSON.stringify(manifest.optionalDependencies)) problems.push(`${tag}：根条目的 optionalDependencies 与 package.json 不同`);
+    const extra = Object.keys(found).filter(key => key && !platforms.some(platform => key === `node_modules/${packageName(platform)}`));
+    if (extra.length) problems.push(`${tag}：多出条目 ${extra.join('、')}`);
+    const entries = {};
+    for (const platform of platforms) {
+      const name = packageName(platform), entry = entries[platform] = found[`node_modules/${name}`], [os, cpu] = osCpu(platform);
+      if (!entry) { problems.push(`${tag}：缺少 ${name}`); continue; }
+      if (entry.version !== pins[name]) problems.push(`${tag}：${name} 的 version 须为钉住的 ${pins[name]}，实际 ${entry.version}`);
+      if (entry.resolved !== `https://registry.npmjs.org/${name}/-/${name.split('/')[1]}-${pins[name]}.tgz`) problems.push(`${tag}：${name} 的 resolved 不是 registry 上 ${pins[name]} 的包：${entry.resolved}`);
+      if (!/^sha512-[A-Za-z0-9+/]{86}==$/.test(entry.integrity ?? '')) problems.push(`${tag}：${name} 的 integrity 须是 sha512，实际 ${entry.integrity}`);
+      if (entry.optional !== true) problems.push(`${tag}：${name} 须标 optional: true`);
+      if (JSON.stringify(entry.os) !== JSON.stringify([os]) || JSON.stringify(entry.cpu) !== JSON.stringify([cpu])) problems.push(`${tag}：${name} 的 os / cpu 须为 ["${os}"] / ["${cpu}"]`);
+    }
+    return entries;
+  });
+  for (const platform of platforms) {
+    if (JSON.stringify(entries[0][platform]) !== JSON.stringify(entries[1][platform])) problems.push(`plugins/observe：${packageName(platform)} 在 ${OBSERVE_LOCKS.join(' 与 ')} 里不一致`);
+  }
+  return problems;
+}
+
 export async function pluginProblems(dir, id) {
   const problems = [];
   let manifest;
@@ -73,9 +129,9 @@ export async function pluginProblems(dir, id) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const ids = readdirSync(PLUGINS).sort(), problems = [];
-  for (const id of ids) problems.push(...await pluginProblems(join(PLUGINS, id), id));
-  problems.push(...copyProblems(), ...coenabledProblems());
+  for (const id of ids) problems.push(...observeVmPlatform(id) ? observeVmProblems(join(PLUGINS, id), id) : await pluginProblems(join(PLUGINS, id), id));
+  problems.push(...observeLockProblems(join(PLUGINS, 'observe')), ...copyProblems(), ...coenabledProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);
-  console.log(`${ids.length} 个插件的清单与工作流都通过静态校验`);
+  console.log(`${ids.length} 个插件与纯 npm 包的清单都通过静态校验`);
 }

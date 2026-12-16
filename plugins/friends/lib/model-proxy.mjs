@@ -3,18 +3,20 @@
 // caller.machine 是这条记录的 owner，不是好友、不是委托好友、不是客户端），同空间别的机器、页面、别的插件一律 forbidden（effects none）。
 // 链路：D 的 model-router → `catalog` 操作 / `call` 流 → D 的 coda/accord@1 `friend` 流 → 网关 B 的 friends/model-share@1 桥记录（ID 是通知里的
 // `bridge`）的 `use` 流 → 持有机 X 上目标记录的 friend-use。
-// - 来源：本机收到的有效发现通知（lib/model-share.mjs 的 list().received，已规范化成 v2 字段）。按需对齐：`catalog` 每次全量重读型号，
+// - 来源：本机收到的有效发现通知里目标是 model-router/source@1 的来源记录（lib/model-share.mjs 的 list().received，已规范化成 v2 字段）。
+//   原生三种接口（openai-completions、openai-responses、anthropic-messages）的分享不走这里：宿主直接在本机挂出模型服务（models/f-…），旧的 v2 通知
+//   一律不进目录、`call` 也不接（叶子不存在，答 404）。一期来源记录的 `catalog` / `call` 与网关转发继续使用，不在下一版退役之列（退役的只有二期原生接口的兼容路径）。按需对齐：`catalog` 每次全量重读型号，
 //   `call` 遇到目录里没有的型号当场对齐一次。只有完整（没截断）的通知列表里缺席的才当撤回；截断的列表只增改、不删。持有机明确答 `revoked` 的当场移除。
 // - 叶子 ID：（签发人根身份, target.kind, target.id, target.holder, api）的 SHA-256 前 16 位十六进制，不用会变的显示名。
 //   型号 ID：一律是 `<叶子 ID>/<上游原 ID>`。一个 ID 永远只指那一个目标：撤回后答 404，不会落到别的目标（哪怕那边有同名型号）。
-// - 目录：逐个来源经好友通道读它的 GET /models；Anthropic 按游标翻页（`limit` 1000、`after_id`，至多 10 页），OpenAI 两种读一页（`has_more` 为真算未读全）。
+// - 目录：逐个来源经好友通道读它的 GET /models；按游标翻页（`limit` 1000、`after_id`，至多 10 页）。
 //   每个来源有截止时间并把取消传下去，挂住的来源不拖住别的来源。读失败（非 2xx、形状不对、超时、通道不通）保留这个来源上一次确认的快照，
 //   没有快照就暂不可用（不列）；翻到页数上限或游标异常是「未读全」：读到的加上快照里没再读到的一起留着。型号集合变了 revision 跟着变。
 // - 调用：按叶子 ID 与型号找到通知，按签发人根身份选本机连到签通知那台网关的通道（已互认、个人证书、新的在前），没打通（not_found、peer_offline、
 //   service_unavailable）换下一条；只把请求体顶层 `model` 的值改回上游原 ID，其余原文逐字节照发。只转 content-type、accept、anthropic-version、
 //   anthropic-beta。应答（含 SSE、Retry-After）原样流式带回。
 // - 错误（目标协议形状，见 model-share.mjs 的 failure）：持有机拒绝（forbidden、revoked）403；网关都不通或持有机连不上 503；未知叶子、型号或路径 404；
-//   请求体不对、路径与叶子的协议不配 400；方法不对 405；别的失败 502。
+//   请求体不对 400；方法不对 405；别的失败 502。
 import { createHash } from 'node:crypto';
 import { MODEL_SHARE, MODEL_SOURCE, PASS_HEADERS, failure } from './model-share.mjs';
 import { rootChannels } from './session-read.mjs';
@@ -22,8 +24,8 @@ import { rootChannels } from './session-read.mjs';
 const ROUTER = 'model-router';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const ANTHROPIC = 'anthropic-messages';
-// 调用流放行的协议路径 → 它属于的接口。型号列表只经 `catalog` 给。
-const CALL_PATHS = { '/chat/completions': 'openai-completions', '/responses': 'openai-responses', '/messages': ANTHROPIC, '/messages/count_tokens': ANTHROPIC };
+// 调用流放行的协议路径（来源记录只有 Anthropic 那两条）。型号列表只经 `catalog` 给。
+const CALL_PATHS = ['/messages', '/messages/count_tokens'];
 const LOCATORS = ['leaf', 'holder', 'source', 'kind', 'id', 'stream'];
 // 开流时抛出的这几种是这条通道没打通，换下一条。
 const UNROUTED = new Set(['not_found', 'peer_offline', 'service_unavailable']);
@@ -103,20 +105,20 @@ export function createModelProxy(coda, { list, owner, modelsTimeoutMs = MODELS_T
     sources.delete(key);
   }
 
-  // 读一个来源的型号：{ models, complete }；非 2xx、形状不对抛错（整轮算读失败）。Anthropic 按游标翻页，OpenAI 读一页。
+  // 读一个来源的型号：{ models, complete }；非 2xx、形状不对抛错（整轮算读失败）。按游标翻页。
   // 可选的显示名在这里规整：不是字符串就用型号 ID。
   async function readPages(notice, signal) {
-    const paged = notice.api === ANTHROPIC, models = [];
+    const models = [];
     let after = null;
     for (let page = 0; page < MODEL_PAGES; page++) {
-      const search = new URLSearchParams(paged ? { limit: String(PAGE_LIMIT), ...(after ? { after_id: after } : {}) } : {});
+      const search = new URLSearchParams({ limit: String(PAGE_LIMIT), ...(after ? { after_id: after } : {}) });
       const response = await forward(notice, { method: 'GET', path: '/models', search, headers: { accept: 'application/json' }, signal });
       if (!response.ok) throw new Error(`GET /models 答 ${response.status}`);
       const body = await response.json();
       if (!Array.isArray(body?.data) || !body.data.every(model => typeof model?.id === 'string' && model.id)) throw new Error('GET /models 的应答形状不对');
       models.push(...body.data.map(({ id, display_name }) => ({ id, display_name: typeof display_name === 'string' ? display_name : id })));
       if (body.has_more !== true) return { models, complete: true };
-      if (!paged || typeof body.last_id !== 'string' || body.last_id === after) return { models, complete: false };
+      if (typeof body.last_id !== 'string' || body.last_id === after) return { models, complete: false };
       after = body.last_id;
     }
     return { models, complete: false };
@@ -161,7 +163,7 @@ export function createModelProxy(coda, { list, owner, modelsTimeoutMs = MODELS_T
     const run = queue.then(async () => {
       const read = await list();
       truncated = read.truncated;
-      const live = new Map(read.received.map(notice => [keyOf(notice), notice]));
+      const live = new Map(read.received.filter(notice => notice.target.kind === MODEL_SOURCE).map(notice => [keyOf(notice), notice]));
       if (!truncated) for (const key of [...sources.keys(), ...revoked]) if (!live.has(key)) { sources.delete(key); revoked.delete(key); }
       await Promise.all([...live].filter(([key]) => !revoked.has(key)).map(async ([key, notice]) => {
         const known = sources.get(key);
@@ -187,24 +189,23 @@ export function createModelProxy(coda, { list, owner, modelsTimeoutMs = MODELS_T
   // `call` 流：`?leaf=<叶子 ID>`，后缀是协议路径（只 POST），请求体顶层 `model` 是目录里这片叶子的型号 ID。
   async function call(request, ctx) {
     admit(ctx);
-    const url = new URL(request.url), api = Object.hasOwn(CALL_PATHS, url.pathname) ? CALL_PATHS[url.pathname] : null;
-    if (!api) return failure(null, 404, `不支持的路径：${url.pathname}`);
-    if (request.method !== 'POST') return failure(api, 405, `${url.pathname} 只接受 POST`);
+    const url = new URL(request.url);
+    if (!CALL_PATHS.includes(url.pathname)) return failure(ANTHROPIC, 404, `不支持的路径：${url.pathname}`);
+    if (request.method !== 'POST') return failure(ANTHROPIC, 405, `${url.pathname} 只接受 POST`);
     const leaf = url.searchParams.get('leaf');
-    if (!LEAF.test(leaf ?? '')) return failure(api, 400, '需要有效的叶子 ID（leaf）', 'invalid_leaf');
+    if (!LEAF.test(leaf ?? '')) return failure(ANTHROPIC, 400, '需要有效的叶子 ID（leaf）', 'invalid_leaf');
     const raw = Buffer.from(await request.arrayBuffer());
     const text = raw.toString('utf8');
     let body;
-    try { body = JSON.parse(text); } catch { return failure(api, 400, '请求体不是 JSON', 'invalid_body'); }
-    if (typeof body?.model !== 'string') return failure(api, 400, '请求体缺 model', 'invalid_body');
+    try { body = JSON.parse(text); } catch { return failure(ANTHROPIC, 400, '请求体不是 JSON', 'invalid_body'); }
+    if (typeof body?.model !== 'string') return failure(ANTHROPIC, 400, '请求体缺 model', 'invalid_body');
     // 按需刷新失败也按协议答错误体（准入拒绝在上面 admit，仍是开流前抛出）。
     if (catalog.get(body.model)?.leaf !== leaf) {
       try { await sync(); }
-      catch (error) { return failure(api, UNREACHABLE.has(error?.code) ? 503 : 502, `好友分享的模型目录没能刷新：${error?.message ?? error}`, error?.code ?? null); }
+      catch (error) { return failure(ANTHROPIC, UNREACHABLE.has(error?.code) ? 503 : 502, `好友分享的模型目录没能刷新：${error?.message ?? error}`, error?.code ?? null); }
     }
     const entry = catalog.get(body.model);
-    if (entry?.leaf !== leaf) return failure(api, 404, `没有好友分享的这个模型：${body.model}`, 'model_not_found');
-    if (entry.notice.api !== api) return failure(api, 400, `这个模型走 ${entry.notice.api}，不接 ${url.pathname}`, 'wrong_api');
+    if (entry?.leaf !== leaf) return failure(ANTHROPIC, 404, `没有好友分享的这个模型：${body.model}`, 'model_not_found');
     const headers = Object.fromEntries(PASS_HEADERS.flatMap(name => { const value = request.headers.get(name); return value === null ? [] : [[name, value]]; }));
     const [start, stop] = topModelSpan(text);
     const sent = Buffer.concat([raw.subarray(0, Buffer.byteLength(text.slice(0, start))), Buffer.from(JSON.stringify(entry.upstream)), raw.subarray(Buffer.byteLength(text.slice(0, stop)))]);
@@ -213,10 +214,10 @@ export function createModelProxy(coda, { list, owner, modelsTimeoutMs = MODELS_T
     } catch (error) {
       if (DENIED.has(error?.code)) {
         if (error.code === 'revoked') { forget(entry.key); rebuild(); }
-        return failure(api, 403, '这个模型的分享已撤销或你无权使用', error.code);
+        return failure(ANTHROPIC, 403, '这个模型的分享已撤销或你无权使用', error.code);
       }
-      if (UNREACHABLE.has(error?.code)) return failure(api, 503, `好友的网关或持有这个模型的电脑现在连不上：${error.message}`, error.code);
-      return failure(api, 502, `好友分享的模型调用失败：${error?.message ?? error}`, error?.code ?? null);
+      if (UNREACHABLE.has(error?.code)) return failure(ANTHROPIC, 503, `好友的网关或持有这个模型的电脑现在连不上：${error.message}`, error.code);
+      return failure(ANTHROPIC, 502, `好友分享的模型调用失败：${error?.message ?? error}`, error?.code ?? null);
     }
   }
 

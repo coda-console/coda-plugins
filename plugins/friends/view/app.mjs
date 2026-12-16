@@ -886,7 +886,8 @@ function resourceRow(d, f, row) {
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
-    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null, h('span', { class: 'g-sub origin' }, row.originNote),
+    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null,
+      row.type === 'model' && row.direction === 'out' && !raw.requestId ? modelScopeView(`m:${row.key}`, models.scopedModels(raw)) : null, h('span', { class: 'g-sub origin' }, row.originNote),
       ...notes.filter(Boolean).map(text => h('span', { class: `g-sub${text === error ? ' error' : ''}` }, text)),
       raw.quota && row.direction === 'out' ? h('span', { class: 'g-sub' }, `[${formatUtc(raw.quota.from)}, ${formatUtc(raw.quota.to)}) · 最多 ${raw.quota.limit} 轮`) : null],
     badge, menu: menu.length ? menu : null, body: borrowed });
@@ -1045,6 +1046,13 @@ function scopeView(key, restrict, short) {
     h('summary', { class: 'g-sub' }, short ? `仅限目录 · ${dirs.length} 个` : [h('span', { class: 'sum-main' }, `仅限目录 · ${first.path}`), h('span', { class: 'sum-tail' }, `（${ACCESS[first.access]}）${dirs.length > 1 ? `等 ${dirs.length} 个` : ''}`)]),
     h('ul', { class: 'dirs' }, dirs.map(dir => h('li', {}, h('span', { class: 'tag' }, ACCESS[dir.access]), h('span', { class: 'mono selectable' }, dir.path)))));
 }
+// 模型授出的型号范围：全部型号（含不带 conditions 的旧授权），或列出型号；多于 3 个折叠成「N 个型号」，展开看全部。
+function modelScopeView(key, ids) {
+  if (!ids) return h('span', { class: 'g-sub' }, '全部型号');
+  if (ids.length <= 3) return h('span', { class: 'g-sub selectable' }, `型号：${ids.join('、')}`);
+  return h('details', { class: 'scope', open: scopeOpen.has(key), ontoggle: e => { if (e.target.open) scopeOpen.add(key); else scopeOpen.delete(key); } },
+    h('summary', { class: 'g-sub' }, `${ids.length} 个型号`), h('ul', { class: 'dirs' }, ids.map(id => h('li', {}, h('span', { class: 'mono selectable' }, id)))));
+}
 const duration = ms => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} 秒` : ms < 60_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`);
 function outcomeOf(row) {
   if (row.outcome === 'rejected') return ['被拒绝', 'conflict'];
@@ -1098,6 +1106,8 @@ const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], [
 const TYPES = ['session', 'agent', 'exec', 'model'];
 // 收到的模型分享通知有电脑读不到或只读到截断的一页。
 const MODELS_UNREAD = '未读全：有电脑的模型分享通知读取失败或列表被截断，TA 分享给我的模型列不出来不等于没有';
+// 好友旧的原生接口发现通知不再列成可用来源：新版 Coda 直接把原生模型服务挂进模型服务列表。
+const NATIVE_MODELS_NOTE = '原生模型分享由 Coda 直接挂到模型服务列表';
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
 function drawResources(d, f) {
@@ -1116,7 +1126,8 @@ function drawResources(d, f) {
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
   // 没动过方向的：我授给 TA 是空的、TA 授给我有东西，就先看后者。
-  if (!d.dirChosen) d.dir = !total('out') && total('in') ? 'in' : 'out';
+  const native = [mine, ...legacy].some(group => group?.nativeNotices);
+  if (!d.dirChosen) d.dir = !total('out') && (total('in') || native) ? 'in' : 'out';
   const dir = d.dir, types = d.filter === 'all' ? TYPES : [d.filter];
   const rowsOf = group => types.flatMap(type => (group ? group[dir][type] : []).map(row => ({ type, row })));
   const block = rowsByType => types.map(type => {
@@ -1124,6 +1135,7 @@ function drawResources(d, f) {
     if (!rows.length && d.filter === 'all') return null;
     return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
       h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
+        : type === 'model' && dir === 'in' && native ? NATIVE_MODELS_NOTE
         : type === 'model' && dir === 'in' && modelsUnread ? MODELS_UNREAD
         : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
@@ -1141,10 +1153,12 @@ function drawResources(d, f) {
       onclick: e => openManualShare({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
     loading ? h('p', { class: 'empty' }, '正在读取…') : empty
-      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西')) : block(mineRows),
+      ? (dir === 'in' && native ? [h('ul', { class: 'glist' }, emptyRow(NATIVE_MODELS_NOTE)), unread] : unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西'))) : block(mineRows),
     legacy.map(group => (rowsOf(group).length ? h('div', { class: 'legacy' }, h('h4', { class: 'sub-head' }, `单机旧授权 · 在 ${machineName(group.key.split(':a:')[0])} 上`),
       h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group))) : null)),
     empty ? null : unread,
+    // 空态与模型分组的空行里已经写了这句；有别的行时补在列表下面。
+    dir === 'in' && native && !empty && (d.filter === 'all' || mineRows.some(one => one.type === 'model')) ? h('p', { class: 'hint' }, NATIVE_MODELS_NOTE) : null,
     h('details', { class: 'ops', open: d.opsOpen, ontoggle: e => {
       if (e.target.open === d.opsOpen) return;
       d.opsOpen = e.target.open;
@@ -1693,6 +1707,12 @@ const writes = createWrites({ ask, members, onChange: entry => {
   const { retract, retractModel } = entry.meta;
   // 模型撤销确认生效：请各台在线网关尽力撤回发现通知。
   if (phase === 'done' && retractModel) models.retract({ members, grant: retractModel }, ask);
+  // 模型改范围结案：持有机答的授权（直接回执或查回命中）按（持有机, 授权号）写进详情现有的快照，紧接着的重读读不到也显示新范围；之后读成的再校准。
+  // 只写不比快照旧的（updatedAt 不小于快照里的）：查回的历史回执盖不掉已经读到的更新的授权。
+  if (phase === 'done' && operation === 'models.updateScope') {
+    const grants = state.detail?.reads[outcome.resource.holder]?.modelGrants?.grants, at = grants?.findIndex(one => one.grantId === outcome.grantId) ?? -1;
+    if (at >= 0 && outcome.updatedAt >= grants[at].updatedAt) grants[at] = outcome;
+  }
   if (phase === 'done' && retract) {
     const key = noticeKey(retract), gateways = [...new Set([...retract.noticeGateways ?? [], ...noticeGateways.get(key) ?? []])];
     sessions.retract({ members, grant: { ...retract, noticeGateways: gateways }, onRetracted: id => noticeGateways.get(key).delete(id) }, ask);

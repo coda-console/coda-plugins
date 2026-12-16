@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { coenabledProblems, copyProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, COPIES, copyProblems, observeLockProblems, OBSERVE_LOCKS, observeVmPlatform, observeVmProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
@@ -83,6 +84,7 @@ test('copies shared between plugins must stay identical', t => {
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'b/x.mjs']]), []);
   assert.deepEqual(copyProblems(dir, [['a/x.mjs', 'c/x.mjs']]), ['plugins/a/x.mjs 与 plugins/c/x.mjs 须逐字相同，改一份要同步另一份']);
   assert.deepEqual(copyProblems(), []);
+  assert.ok(COPIES.some(([source, copy]) => source === 'observe/producer/observe-producer.mjs' && copy === '../examples/observe-producer/lib/observe-producer.mjs'));
 });
 
 test('constructed acceptance and floating character code must stay identical in their respective plugins', t => {
@@ -92,8 +94,68 @@ test('constructed acceptance and floating character code must stay identical in 
     'composer/scripts/constructed-acceptance.mjs': 'one',
     'review/scripts/constructed-acceptance.mjs': 'two',
   });
-  assert.deepEqual(copyProblems(dir), [
+  // 副本在 plugins/ 之外（examples/）的那条不在这个临时目录里。
+  assert.deepEqual(copyProblems(dir, COPIES.filter(([, copy]) => !copy.startsWith('../'))), [
     'plugins/desktop-pet/view/float.js 与 plugins/space-butler/view/float.js 须逐字相同，改一份要同步另一份',
     'plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份',
   ]);
+});
+
+test('observe 的 VictoriaMetrics 平台子包按纯 npm 包校验：不要求 contributes，仓里三个都通过', () => {
+  assert.equal(observeVmPlatform('metrics'), undefined);
+  const platforms = Object.keys(LOCK.platforms);
+  for (const platform of platforms) {
+    assert.equal(observeVmPlatform(packageId(platform)), platform);
+    const dir = new URL(`../plugins/${packageId(platform)}`, import.meta.url).pathname;
+    assert.deepEqual(observeVmProblems(dir, packageId(platform)), []);
+  }
+});
+
+test('纯 npm 包自己的检查：名字、版本、os / cpu、files、contributes 或缺 README 都报', t => {
+  const real = JSON.parse(readFileSync(new URL('../plugins/observe-vm-linux-x64/package.json', import.meta.url), 'utf8'));
+  const problems = (over, files = { 'README.md': '# x' }) => observeVmProblems(plugin(t, { 'package.json': JSON.stringify({ ...real, ...over }), ...files }), 'observe-vm-linux-x64', 'linux-x64');
+  assert.deepEqual(problems({}), []);
+  assert.match(problems({ name: '@coda-console/observe-vm-linux-arm64' })[0], /name 须为 @coda-console\/observe-vm-linux-x64/);
+  assert.match(problems({ os: ['darwin'] })[0], /os 须为/);
+  assert.match(problems({ cpu: ['arm64'] })[0], /cpu 须为/);
+  assert.match(problems({ files: ['bin', 'LICENSE', 'README.md'] })[0], /files 须为/);
+  assert.match(problems({ contributes: { configuration: {} } })[0], /不应有 contributes/);
+  assert.match(problems({ scripts: { postinstall: 'curl x' } })[0], /不应有 scripts/);
+  assert.match(problems({}, {})[0], /缺少说明文件/);
+  // npm 版本是独立编号，与上游版本无关；只要是 x.y.z。
+  for (const version of ['1.0.0', '1.0.1', '2.3.4']) assert.deepEqual(problems({ version }), []);
+  for (const version of [LOCK.version.replace(/\d+$/, 'x'), '1.2', '1.0.0-1']) assert.match(problems({ version })[0], /version 须是 x\.y\.z/);
+});
+
+test('observe 的两份锁：仓里的钉版本、package-lock.json 与 npm-shrinkwrap.json 三个平台条目都核对通过', () => {
+  assert.deepEqual(observeLockProblems(new URL('../plugins/observe', import.meta.url).pathname), []);
+});
+
+test('observe 的两份锁：钉得不精确、条目的任何一项不符或两份不一致都报', t => {
+  const read = file => readFileSync(new URL(`../plugins/observe/${file}`, import.meta.url), 'utf8');
+  const platform = 'linux-x64', key = `node_modules/@coda-console/observe-vm-${platform}`;
+  // changes：对清单与两份锁（解析后的对象）各做一处修改，再写进临时目录。
+  const problems = ({ manifest = () => {}, lock = () => {}, only } = {}) => {
+    const files = { 'package.json': JSON.parse(read('package.json')) };
+    for (const file of OBSERVE_LOCKS) files[file] = JSON.parse(read(file));
+    manifest(files['package.json']);
+    for (const file of OBSERVE_LOCKS) if (!only || only === file) lock(files[file]);
+    return observeLockProblems(plugin(t, Object.fromEntries(Object.entries(files).map(([file, body]) => [file, JSON.stringify(body)]))));
+  };
+  assert.deepEqual(problems(), []);
+  assert.match(problems({ manifest: m => { m.optionalDependencies[`@coda-console/observe-vm-${platform}`] = '^1.0.0'; } })[0], /钉成精确版本/);
+  assert.match(problems({ manifest: m => { delete m.optionalDependencies[`@coda-console/observe-vm-${platform}`]; } })[0], /钉成精确版本/);
+  assert.match(problems({ manifest: m => { m.optionalDependencies.left = '1.0.0'; } })[0], /只能是三个平台子包/);
+  assert.match(problems({ manifest: m => { m.files = m.files.filter(file => file !== 'npm-shrinkwrap.json'); } })[0], /files 须含 npm-shrinkwrap\.json/);
+  assert.match(problems({ manifest: m => { m.version = '9.9.9'; } })[0], /version 须与 package.json 的 9\.9\.9 一致/);
+  for (const [field, value, expected] of [['version', '1.0.1', /version 须为钉住的 1\.0\.0/], ['resolved', 'https://example.test/x.tgz', /resolved 不是 registry/],
+    ['integrity', 'sha1-abc', /integrity 须是 sha512/], ['optional', undefined, /optional: true/], ['os', ['darwin'], /os \/ cpu/], ['cpu', ['arm64'], /os \/ cpu/]]) {
+    const found = problems({ lock: l => { if (value === undefined) delete l.packages[key][field]; else l.packages[key][field] = value; } });
+    assert.match(found.join('\n'), expected, field);
+  }
+  assert.match(problems({ lock: l => { delete l.packages[key]; } }).join('\n'), /缺少 @coda-console\/observe-vm-linux-x64/);
+  assert.match(problems({ lock: l => { l.packages['node_modules/left'] = { version: '1.0.0' }; } }).join('\n'), /多出条目 node_modules\/left/);
+  // 只改了其中一份的摘要（格式仍合法）：两份不一致。
+  const other = 'sha512-' + 'A'.repeat(86) + '==';
+  assert.match(problems({ only: 'npm-shrinkwrap.json', lock: l => { l.packages[key].integrity = other; } }).join('\n'), /在 package-lock\.json 与 npm-shrinkwrap\.json 里不一致/);
 });

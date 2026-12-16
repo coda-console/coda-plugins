@@ -16,17 +16,41 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/ci.yml
+  # 本次要发的包与版本（npm 上还没有的那些）：archives 与 publish 共用这一份清单，只在清单里有 VictoriaMetrics 子包时才下载它的归档。
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      pending: ${{ steps.plan.outputs.pending }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: plan
+        run: |
+          pending=$(node scripts/publish-npm.mjs --emit-plan)
+          echo "pending=$pending" >> "$GITHUB_OUTPUT"
   archives:
+    needs: plan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # observe 的 VictoriaMetrics 平台子包不把二进制放进仓：待发清单里有它才按锁定表下载并核对，再检查包里有它。
+      - name: Stage VictoriaMetrics binaries
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
       - name: Inspect npm archives
-        run: node scripts/publish-npm.mjs --dry-run
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: |
+          printf '%s' "$PENDING" > "$RUNNER_TEMP/plan.json"
+          node scripts/publish-npm.mjs --dry-run --plan "$RUNNER_TEMP/plan.json"
   publish:
-    needs: [check, archives]
+    needs: [plan, check, archives]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -37,5 +61,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Publish missing versions using OIDC
-        run: node scripts/publish-npm.mjs
+      # 各 job 各自 checkout，archives 里放好的文件不会带到这里；在发布的 job 里再放一次，发出去的包里才有核对过的二进制。
+      - name: Stage VictoriaMetrics binaries
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
+      - name: Publish planned versions using OIDC
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: |
+          printf '%s' "$PENDING" > "$RUNNER_TEMP/plan.json"
+          node scripts/publish-npm.mjs --plan "$RUNNER_TEMP/plan.json"

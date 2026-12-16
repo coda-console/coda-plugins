@@ -10,7 +10,6 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ENTRY = fileURLToPath(new URL('../../../plugins/antigravity/agent/isolated-entry.mjs', import.meta.url));
-const HOLD = new URL('listen-hold.mjs', import.meta.url).href;
 
 // The Core isolated entry as Core starts it, with `env` added, its MCP callbacks answered by `answer(server, message)` (null: 502, a
 // number: that status); `preload` imported into it first.
@@ -52,15 +51,6 @@ test('a stop signal ends the entry cleanly, without an uncaught AbortError', asy
   assert.doesNotMatch(stderr, /AbortError/);
 });
 
-test('a stop signal as the entry starts ends it cleanly, its start undone', async t => {
-  const { child, exited, held } = await entry(t, undefined, HOLD);
-  await held;
-  child.kill('SIGTERM');
-  const { code, signal, stderr } = await exited;
-  assert.deepEqual({ code, signal }, { code: 0, signal: null });
-  assert.doesNotMatch(stderr, /AbortError/);
-});
-
 test('a frame the entry cannot read is still reported', async t => {
   const { child, exited } = await entry(t);
   child.stdin.write('not json\n');
@@ -69,53 +59,24 @@ test('a frame the entry cannot read is still reported', async t => {
   assert.match(stderr, /不是合法的 JSON/);
 });
 
-// Offered `names`, with the tool list of `failing` never answering (502), the one of `coda` and `empty` listing as given: initialize is answered
-// with the error of the unavailability, and the entry stops cleanly after it.
-async function undiscovered(t, names, failing) {
-  const { child, exited, next } = await entry(t, (server, message) => {
-    if (message.method === 'initialize') return { result: { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } } };
-    if (server === failing && message.method === 'tools/list') return null;
-    if (message.method === 'tools/list') return { result: { tools: server === 'empty' ? [] : [{ name: 'workflow_task', inputSchema: { type: 'object' } }] } };
-    return { result: {} };
-  });
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: names } } } }) + '\n');
-  const answer = await next();
-  child.kill('SIGTERM');
-  const { code, stderr } = await exited;
-  assert.equal(code, 0);
-  assert.doesNotMatch(stderr, /AbortError/);
-  return { answer, stderr };
-}
+// The project machine's provider (its tools listed in full, as the backend after 972f0b1 lists them), as the lent session checks it.
+const PROVIDER = 'coda.workspace-files';
+const providerTools = ['stat', 'readdir', 'read', 'create', 'upload', 'commit', 'truncate', 'mkdir', 'unlink', 'rmdir', 'rename', 'spawn',
+  'write', 'output', 'close', 'wait', 'signal'].map(op => ({ name: 'files__' + op, inputSchema: { type: 'object', properties: op === 'wait' ? { timeout: { type: 'integer' } } : {} } }));
+const provider = message => message.method === 'initialize' ? { result: { protocolVersion: message.params.protocolVersion, capabilities: {} } }
+  : message.method === 'tools/list' ? { result: { tools: providerTools } } : 202;
 
-test('a source that stays undiscovered, `coda` or any other one offered, answers initialize with a passing unavailability, then stops cleanly', { timeout: 30000 }, async t => {
-  const [coda, other] = await Promise.all([
-    undiscovered(t, ['coda'], 'coda'),
-    // The others offered go well (or list nothing) but `docs` does not: the session does not go on without it.
-    undiscovered(t, ['coda', 'empty', 'docs'], 'docs'),
-  ]);
-  assert.equal(coda.answer.id, 1);
-  assert.deepEqual(coda.answer.error.data, { code: 'service_unavailable', effects: 'none' });
-  assert.match(coda.answer.error.message, /coda/);
-  assert.match(coda.stderr, /好友会话 MCP 未能在出借端发现工具：coda（列表，\d+ ms，(HTTP 502|超时)）/);
-  assert.equal(other.answer.id, 1);
-  assert.deepEqual(other.answer.error.data, { code: 'service_unavailable', effects: 'none' });
-  assert.equal(other.answer.error.message, '出借端暂时未能发现主控的 docs 工具');
-  assert.match(other.stderr, /好友会话 MCP 未能在出借端发现工具：docs（列表，\d+ ms，(HTTP 502|超时)）/);
-});
-
-test('with CODA_MCP_RETRY_BUDGET_MS set, as the sealed outage check sets it, a named source that keeps answering 503 is given up on within it', { timeout: 30000 }, async t => {
-  const { child, exited, next } = await entry(t, (server, message) => server === 'coda' ? 503
-    : { result: message.method === 'initialize' ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} } }
-      : message.method === 'tools/list' ? { tools: [{ name: 'workspace__bash', inputSchema: { type: 'object' } }] } : {} },
-  undefined, { CODA_MCP_RETRY_BUDGET_MS: '1000' });
-  const before = Date.now();
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, _meta: { coda: { friendMcpNames: ['coda'] } } } }) + '\n');
+// As for any agent that fails to start, the entry ends once it has answered.
+test('without a ready Layer, initialize is answered with its reason, the MCP offered is never called, and the entry ends', async t => {
+  let called = 0;
+  const { child, exited, next } = await entry(t, (server, message) => server === PROVIDER ? provider(message) : (called++, null), undefined, { CODA_PLUGIN_SETTINGS: '{}' });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1,
+    _meta: { coda: { friendMcpNames: ['workspace', 'coda'], providerMcpNames: [PROVIDER] } } } }) + '\n');
   const answer = await next();
-  const spent = Date.now() - before;
   assert.equal(answer.id, 1);
+  assert.equal(answer.error.message, '出借机未配置 Layer 制品的路径和 SHA-256');
   assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
-  // Well within the 10 seconds the sealed check gives the whole outage from the start of the entry.
-  assert.ok(spent < 4000, `answered after ${spent} ms`);
-  child.kill('SIGTERM');
-  assert.equal((await exited).code, 0);
+  const { stderr } = await exited;
+  assert.doesNotMatch(stderr, /AbortError/);
+  assert.equal(called, 0);
 });
