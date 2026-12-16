@@ -24,6 +24,7 @@ plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务�
 plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可预填来源配置、由用户在确认卡上核对并填 API Key 后保存（list-sources、save-source），策略在各机之间无中心同步
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史
 plugins/backend-watch/   后端巡检：从另一台获授权的机器探测后端，查看会话体验与版本趋势，接收异常与恢复提醒
+plugins/observe/         观测：在本机托管 VictoriaMetrics 时序引擎（鉴权、探活、退避重启、换版本核对），按磁盘预算暂停或恢复入库；上报协议与持久账本、查询（含会话里的 Agent 工具）与看板；生产方辅助库待后续版本
 plugins/friends/         好友：Accord 身份与好友关系管理、接受好友邀请并互认、业务无关的好友网关
 plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的好友收发 coda/accord@1 签名的对话消息，实现 coda/session@1
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
@@ -503,7 +504,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 
 合入 main 或手动发起时，`.github/workflows/publish.yml` 调用与 PR 相同的 CI，并行检查 npm 包内容。main 上每次提交只跑一次全量检查，全部通过后才逐包发布 npm 上尚不存在的版本。发布流程串行排队。
 只有发布步骤有 `id-token: write`，由 GitHub 托管运行机通过 npm Trusted Publishing 鉴权并生成 provenance，不配置 npm 写令牌。
-查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
+`package.json` 带 `"private": true` 的包不发布：不进 `--emit-plan`、`--dry-run`、`--bootstrap` 与真正的发布，也不要求公开包名（清单校验与版本校验照常）。查询 registry 失败会停下，只有明确的 404 才按未发布处理；已发布的版本跳过；`npm publish` 被拒绝、且 npm 说明该版本已存在时（如刚发的版本 registry 还读不到）也当作已发布，接着发后面的包，其他失败仍停下。修复失败后可重新运行同一个工作流。
 
 Antigravity 的净室实验另有一道本机发布门禁，需要 HVF，CI 不跑。发布带净室改动的 `@coda-console/antigravity` 之前，先在 Apple Silicon Mac 上运行 `node scripts/antigravity-cleanroom-gate.mjs --layer <layer>`（`<layer>` 是本机自用的 layer），并提交它更新的 `plugins/antigravity/cleanroom-verified.json`，见[插件说明](plugins/antigravity/README.md#发布门禁)。
 
@@ -511,7 +512,7 @@ Antigravity 的净室实验另有一道本机发布门禁，需要 HVF，CI 不�
 
 ```sh
 npm login
-node scripts/publish-npm.mjs --dry-run   # 检查所有包实际会打入哪些文件，不发布
+node scripts/publish-npm.mjs --dry-run   # 检查所有包实际会打入哪些文件，不发布（VM 子包要先 node scripts/stage-observe-vm.mjs，否则按缺二进制报错）
 node scripts/publish-npm.mjs --bootstrap
 gh workflow run publish.yml --repo coda-console/coda-plugins --ref main
 ```
@@ -521,6 +522,26 @@ gh workflow run publish.yml --repo coda-console/coda-plugins --ref main
 已有可信发布配置会显示出来供维护者核对，不自动覆盖。首次 2FA 验证可选择五分钟内不再询问，包与包之间停两秒以免限流。
 配置后立即发起上述 GitHub 工作流：npm 要求新配置在两天内完成第一次成功发布，由 CI 发布仓库里的实际版本并验证信任关系。
 npm 包设置里的 Publishing access 保持 npm 的默认设置，不另行收紧；CI 经 OIDC 发布，不配置 npm 写令牌。
+
+### observe 的 VictoriaMetrics 子包（纯 npm 包）
+
+`plugins/observe-vm-darwin-arm64`、`observe-vm-linux-x64`、`observe-vm-linux-arm64` 是 observe 插件以 `optionalDependencies` 引用的三个平台子包，只装 VictoriaMetrics 单机社区版的上游官方二进制与 `LICENSE`。
+它们**不是 Coda 插件**：没有 `contributes`，`scripts/check-plugins.mjs` 不按插件规则校验，只核对它们自己的清单约定（名字、版本、`os` / `cpu`、`files` 白名单、不带脚本与依赖）。
+
+- 上游版本、资产名、字节数、SHA-256 与归档内成员名钉在 `scripts/observe-vm-lock.json`，三个包共用；二进制不进仓（`.gitignore` 忽略 `bin/` 与 `LICENSE`）。
+- `node scripts/stage-observe-vm.mjs [<平台> …]` 按锁定表下载、核对大小与 SHA-256、解出二进制并设可执行位、放入 `LICENSE`；任何一项不符就失败，不写文件。`publish.yml` 先由 `plan` job 用 `node scripts/publish-npm.mjs --emit-plan` 算出本次要发的包与版本（npm 上还没有的那些），`archives` 与 `publish` 两个 job 共用这份清单：各自运行 `stage-observe-vm.mjs --pending <清单>`，再把清单写成文件交给 `publish-npm.mjs --plan <文件>`（job 之间不共享文件）。带 `--plan` 时 `--dry-run` 和真正发布只处理清单里的包，执行时不再查 registry 决定发哪些，所以不会出现「plan 时已发布、执行时又查到 404」而去检查或发布没暂存过的 VM 子包。清单里有 VM 子包才下载那个平台的归档与 LICENSE，没有就一个字节都不下载，所以只升普通插件版本的发布不依赖上游下载地址。
+- `publish-npm.mjs` 对这三个包在 `--dry-run` 和真正发布前都核对打包清单：有二进制且带可执行位、有 `LICENSE`、`os` / `cpu` 正确、没有多余文件；不带 `--plan` 单独跑 `--dry-run --package <VM 子包>` 时，不管 registry 上有没有这个版本，都照常检查本地打包内容，本地没暂存二进制就失败。
+- 子包的 npm 版本是独立编号，从 `1.0.0` 起单调递增，与上游版本无关；上游版本只记在锁定表里。换上游版本（先核对发布页的最新稳定版，摘要取自资产的 sha256）、重新打包都只是递增 npm 版本，不会撞上已发布的版本号。锁定表里的上游版本、LICENSE 或某个平台的条目变了，`scripts/check-versions.mjs` 要求对应子包的 npm 版本同时升（上游版本或 LICENSE 变了是三个都要升）。细则见各包的 README。
+
+**首发步骤**。新名字有四个：`@coda-console/observe-vm-darwin-arm64`、`@coda-console/observe-vm-linux-x64`、`@coda-console/observe-vm-linux-arm64`，以及后续合入的 `@coda-console/observe`。占位与可信发布配置要逐个做，但发布只想整批跑一次，所以用 npm-admin 流程（`workflow_run`，`.coda/workflows/npm-admin.bpmn`）的两个模式配合：
+
+1. 包目录先合入 main（`bootstrap` 与 `verify` 都按 main 上 `plugins/` 的清单与版本工作）。合入时 `publish.yml` 的 push 运行会在这些还没有 npm 名字的包上失败，属预期；`plugins/` 里排在它们之后的包这一轮没发出去，等第 3 步的整批发布一并补上。
+2. 对每个新名字各跑一次 `mode=bootstrap defer=true package=<名字>`：发 `0.0.0` 占位、配置可信发布，到此为止，不触发发布也不核验。`defer` 只接受留空、`true`、`false`，且 `true` 只配 `bootstrap`；别的值（如拼错的 `tru`）在预检就失败，此时 npm 上什么都还没写。顺序：`observe-vm-darwin-arm64`、`observe-vm-linux-x64`、`observe-vm-linux-arm64`，observe 的包目录合入 main 后再加 `@coda-console/observe`。
+3. 所有要首发的名字都占位后，对每个名字各跑一次 `mode=verify package=<名字>`：第一个会触发（或复用 main 当前 HEAD 上进行中的）`publish.yml`，一次发布全部缺失的版本；其余的发现版本已上线，只核验 SHA-1 与 provenance。`verify` 不登录 npm。
+4. 第 2 步的新配置须在两天内完成第一次成功发布（npm 的限制），第 3 步要赶在这个窗口内。
+
+核验时本机装不了的平台包（例如在 Mac 上核验 Linux 子包）不跑 `npm install`，改用 `npm view <名>@<版本> dist.integrity os cpu --json` 与 registry 的版本文档比对完整性摘要与 `os` / `cpu`。
+observe 主包的 `npm-shrinkwrap.json` 要锁子包的完整性摘要，只有子包发布后才拿得到，所以实际分两轮：先对三个子包做第 2、3 步，observe 合入后再对它做第 2、3 步；若之后能在发布前拿到摘要，四个名字也可以合成一轮。
 
 ## 校验
 

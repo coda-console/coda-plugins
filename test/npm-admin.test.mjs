@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  FILES, POLL_LIMITS, SAVED_FILE, SAVED_HANDLES, finish, main, pollStep, preflight, readState, runCli, safariBrowser, submitLogin, unpackSecretHandles, verifyBootstrap, verifySystemAuth,
+  FILES, POLL_LIMITS, SAVED_FILE, SAVED_HANDLES, finish, installable, main, pollStep, preflight, readState, runCli, safariBrowser, submitLogin, unpackSecretHandles, verifyBootstrap, verifySystemAuth,
   writeAbort, writeState,
 } from '../scripts/npm-admin.mjs';
 
@@ -84,21 +84,29 @@ const OWN = { type: 'git', url: 'git+https://github.com/coda-console/coda-plugin
 test('preflight：bootstrap 只认本仓公开包；deprecate 校验规则与 registry 现状', async () => {
   const list = () => [{ dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3' } }];
   const missing = fakeFetch({});
-  assert.deepEqual(await preflight({ mode: 'bootstrap', name: NAME }, { fetch: missing.fetch, list }), { needs_write: true, version: '1.2.3', registry: 'missing' });
+  assert.deepEqual(await preflight({ mode: 'bootstrap', name: NAME }, { fetch: missing.fetch, list }), { defer: false, needs_write: true, version: '1.2.3', registry: 'missing' });
   assert.deepEqual(missing.calls, [VERSION_URL]);
   await assert.rejects(preflight({ mode: 'bootstrap', name: '@coda-console/nope' }, { fetch: missing.fetch, list }), /不在本仓公开包清单/);
   await assert.rejects(preflight({ mode: 'bootstrap', name: NAME, version: '9.9.9' }, { fetch: missing.fetch, list }), /只能是 .* 1\.2\.3/);
   await assert.rejects(preflight({ mode: 'publish', name: NAME }, { fetch: missing.fetch, list }), /mode 只能是/);
 
+  // verify 不写 npm：同样只认本仓公开包与本仓版本，但 needs_write 为 false，流程不登录 npm。
+  assert.deepEqual(await preflight({ mode: 'verify', name: NAME }, { fetch: missing.fetch, list }), { defer: false, needs_write: false, version: '1.2.3', registry: 'missing' });
+  assert.deepEqual(await preflight({ mode: 'verify', name: NAME, version: '1.2.3' }, { fetch: fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3' })] }).fetch, list }),
+    { defer: false, needs_write: false, version: '1.2.3', registry: 'published' });
+  await assert.rejects(preflight({ mode: 'verify', name: '@coda-console/nope' }, { fetch: missing.fetch, list }), /不在本仓公开包清单/);
+  await assert.rejects(preflight({ mode: 'verify', name: NAME, version: '9.9.9' }, { fetch: missing.fetch, list }), /verify 的 version 只能是 .* 1\.2\.3/);
+  await assert.rejects(preflight({ mode: 'verify', name: NAME, message: 'm' }, { fetch: missing.fetch, list }), /verify 不接受 message/);
+
   const live = fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3' })] });
   assert.deepEqual(await preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: '请升级' }, { fetch: live.fetch, list }),
-    { needs_write: true, version: '1.2.3', registry: 'published' });
+    { defer: false, needs_write: true, version: '1.2.3', registry: 'published' });
   const done = fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3', deprecated: '请升级' })] });
   assert.deepEqual(await preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: ' 请升级 ' }, { fetch: done.fetch, list }),
-    { needs_write: true, version: '1.2.3', registry: 'published' }, '带首尾空白的说明按原文比对，不裁剪');
+    { defer: false, needs_write: true, version: '1.2.3', registry: 'published' }, '带首尾空白的说明按原文比对，不裁剪');
   const padded = fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3', deprecated: ' 请升级 ' })] });
   assert.deepEqual(await preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: ' 请升级 ' }, { fetch: padded.fetch, list }),
-    { needs_write: false, version: '1.2.3', registry: 'deprecated' });
+    { defer: false, needs_write: false, version: '1.2.3', registry: 'deprecated' });
   await assert.rejects(preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: '请升级' }, { fetch: missing.fetch, list }), /不存在/);
   for (const [name, version, message, error] of [['foo', '1.2.3', 'm', /package/], [NAME, '^1.2.3', 'm', /semver/], [NAME, '1.2.3+b', 'm', /semver/], [NAME, '1.2.3', '  ', /message/]])
     await assert.rejects(preflight({ mode: 'deprecate', name, version, message }, { fetch: live.fetch, list }), error);
@@ -111,7 +119,7 @@ test('preflight deprecate：清单外的包只有 registry repository 指向本�
     return preflight({ mode: 'deprecate', name, version: '0.4.0', message: '已退役' },
       { fetch: fakeFetch({ [url]: [json({ version: '0.4.0', ...(repository !== undefined && { repository }) })] }).fetch, list });
   };
-  const published = { needs_write: true, version: '0.4.0', registry: 'published' };
+  const published = { defer: false, needs_write: true, version: '0.4.0', registry: 'published' };
   assert.deepEqual(await check(NAME, undefined), published, '清单内的包不看 repository');
   assert.deepEqual(await check('@coda-console/relay', OWN), published, '源码已删的退役包凭 registry repository 放行');
   assert.deepEqual(await check('@coda-console/relay', 'https://github.com/coda-console/coda-plugins'), published);
@@ -1073,4 +1081,71 @@ test('npm-admin.bpmn 首次登录先试填本会话已存的凭据，只在句�
   assert.doesNotMatch(bpmn, /=unpack\./);
   for (const [id, field] of [['fillUser', 'username'], ['fillUserRetry', 'username'], ['fillPass', 'password'], ['fillPassRetry', 'password']])
     assert.match(element(id), new RegExp(`name="path" value="=handles\\.${field}"`), id);
+});
+
+test('installable：按 npm 的 os / cpu 规则判断本机装不装得上', () => {
+  assert.equal(installable({}, 'darwin', 'arm64'), true);
+  assert.equal(installable({ os: ['darwin'], cpu: ['arm64'] }, 'darwin', 'arm64'), true);
+  assert.equal(installable({ os: ['linux'], cpu: ['x64'] }, 'darwin', 'arm64'), false);
+  assert.equal(installable({ os: ['darwin'], cpu: ['x64'] }, 'darwin', 'arm64'), false);
+  assert.equal(installable({ os: ['!win32'], cpu: ['x64', 'arm64'] }, 'darwin', 'arm64'), true);
+  assert.equal(installable({ os: ['!darwin'] }, 'darwin', 'arm64'), false);
+});
+
+test('verify-bootstrap：本机装不了的平台包不 npm install，改用 npm view 核对完整性摘要与 os / cpu', async t => {
+  t.mock.method(console, 'log', () => {});
+  const dist = { tarball: TARBALL, shasum: createHash('sha1').update(BYTES).digest('hex'), integrity: 'sha512-abc', attestations: { url: ATTESTATIONS, provenance: { predicateType: 'https://slsa.dev/provenance/v1' } } };
+  const doc = json({ version: '1.2.3', os: ['plan9'], cpu: ['x64'], dist });
+  const views = [];
+  const viewing = answer => (cmd, args, options) => {
+    if (cmd !== 'npm') return fakeGh([[]]).run(cmd, args, options);
+    views.push(args);
+    return { status: 0, stdout: JSON.stringify(answer) };
+  };
+  const run = viewing({ 'dist.integrity': 'sha512-abc', os: ['plan9'], cpu: ['x64'] });
+  const fetchFor = () => fakeFetch({ [VERSION_URL]: [doc], [TARBALL]: [tarball], [ATTESTATIONS]: [attestations()] }).fetch;
+  await verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: fetchFor(), run, sleep: async () => {}, install: async () => assert.fail('装不了的平台不能 npm install') });
+  assert.deepEqual(views, [['view', `${NAME}@1.2.3`, 'dist.integrity', 'os', 'cpu', '--json', '--registry=https://registry.npmjs.org', '--@coda-console:registry=https://registry.npmjs.org']]);
+  for (const answer of [{ 'dist.integrity': 'sha512-other', os: ['plan9'], cpu: ['x64'] }, { 'dist.integrity': 'sha512-abc', os: ['linux'], cpu: ['x64'] }, { 'dist.integrity': 'sha512-abc', os: ['plan9'], cpu: ['arm64'] }])
+    await assert.rejects(verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: fetchFor(), run: viewing(answer), sleep: async () => {}, install: async () => assert.fail() }), /npm view .* 与 registry 版本文档不一致/);
+  await assert.rejects(verifyBootstrap({ name: NAME, version: '1.2.3' }, { fetch: fetchFor(), run: () => ({ status: 1, stderr: 'E500' }), sleep: async () => {}, install: async () => assert.fail() }), /npm view .* 失败：E500/);
+});
+
+test('npm-admin.bpmn：verify 不登录 npm 直接核验，bootstrap 带 defer=true 只占位、不发布', () => {
+  const bpmn = readFileSync(BPMN, 'utf8');
+  const flow = id => bpmn.match(new RegExp(`<sequenceFlow id="${id}"[^]*?(?:/>|</sequenceFlow>)`))[0];
+  assert.match(bpmn, /<coda:input name="defer" default="" /);
+  assert.match(flow('to-skipped'), /=preflight\.needs_write = false and not\(inputs\.mode = "verify"\)/);
+  assert.match(flow('to-verify-only'), /sourceRef="needsWrite" targetRef="toVerify"[^]*=inputs\.mode = "verify"/);
+  assert.match(flow('to-verify'), /sourceRef="isBootstrap" targetRef="toVerify"[^]*=inputs\.mode = "bootstrap" and preflight\.defer = false/);
+  assert.match(flow('to-deferred'), /sourceRef="isBootstrap" targetRef="deferred"[^]*=inputs\.mode = "bootstrap" and preflight\.defer = true/);
+  assert.doesNotMatch(bpmn, /inputs\.defer = /, '分支只看预检校验过的布尔值，不再比字符串');
+  assert.match(bpmn, /<coda:env name="DEFER" value="=inputs\.defer" \/>\s*<coda:output name="needs_write" \/>\s*<coda:output name="defer" \/>/);
+  assert.deepEqual([...bpmn.matchAll(/sourceRef="(\w+)" targetRef="verifyBootstrap"/g)].map(match => match[1]), ['toVerify']);
+  assert.match(bpmn, /<endEvent id="deferred"/);
+});
+
+test('defer 在任何 npm 写入之前校验：tru 等非法值预检就失败，不查 registry、不登录、不触发发布', async () => {
+  const list = () => [{ dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3' } }];
+  for (const defer of ['tru', 'True', 'yes', '1', ' true', 'constructor'])
+    for (const mode of ['bootstrap', 'verify']) {
+      const untouched = fakeFetch({});
+      await assert.rejects(preflight({ mode, name: NAME, defer }, { fetch: untouched.fetch, list }), /defer 只能留空、true 或 false/);
+      assert.deepEqual(untouched.calls, []);
+    }
+  // true 只配 bootstrap。
+  for (const mode of ['verify', 'deprecate'])
+    await assert.rejects(preflight({ mode, name: NAME, version: '1.2.3', message: 'm', defer: 'true' }, { fetch: fakeFetch({}).fetch, list }), /defer=true 只用于 bootstrap/);
+  const ok = fakeFetch({});
+  for (const [defer, expected] of [['', false], ['false', false], ['true', true]])
+    assert.equal((await preflight({ mode: 'bootstrap', name: NAME, defer }, { fetch: ok.fetch, list })).defer, expected);
+
+  // 流程第一步就是预检：它失败，其后的登录、占位、发布一步都不会开始。
+  const artifacts = temp(), output = join(temp(), 'output');
+  writeFileSync(output, '');
+  await assert.rejects(main(['preflight'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output, MODE: 'bootstrap', PACKAGE: NAME, DEFER: 'tru' }), /defer 只能留空、true 或 false：tru/);
+  assert.equal(readFileSync(output, 'utf8'), '', '没有任何输出，网关不会往下走');
+  const bpmn = readFileSync(BPMN, 'utf8');
+  assert.match(bpmn, /<sequenceFlow id="to-preflight" sourceRef="start" targetRef="preflight" \/>/);
+  assert.match(bpmn, /<sequenceFlow id="to-needs-write" sourceRef="preflight" targetRef="needsWrite" \/>/);
 });

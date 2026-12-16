@@ -1,0 +1,25 @@
+{
+  "name": "@coda-console/observe-vm-linux-arm64",
+  "version": "1.0.0",
+  "description": "VictoriaMetrics 单机版（linux-arm64 二进制），由 observe 插件引用，不是 Coda 插件",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/observe-vm-linux-arm64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/victoria-metrics",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

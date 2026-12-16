@@ -14,6 +14,7 @@
   "magpie 插件": ["plugins/magpie/"],
   "memory 插件": ["plugins/memory/"],
   "network-log 插件": ["plugins/network-log/"],
+  "observe 插件": ["plugins/observe/"],
   "opencode 插件": ["plugins/opencode/"],
   "review 插件": ["plugins/review/"],
   "scheduler 插件": ["plugins/scheduler/"],
