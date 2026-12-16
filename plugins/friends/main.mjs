@@ -21,10 +21,8 @@
 //   原生客户端走具名服务 graph-sync（只认机主人证），同空间各台经协议操作、跨空间直连好友经单跳隧道自动双向对齐。出错不影响别的功能。
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
-// - 模型分享（lib/model-share.mjs）：本机作网关 B 的模型桥 friends/model-share@1 的 `use` 流（好友请求单跳委托到持有机上原生接口或 model-router/source@1 目标的 friend-use），
-//   与发现通知 friends/model-use-notice 的发出、撤回、列表（`models.announce|models.unannounce|models.list`），以及可分享的原生模型服务（`models.targets`）；
-//   授权正本在持有机，好友页直调。
-//   本机作好友机 D（lib/model-proxy.mjs）：同一条记录上给本机 model-router 的目录操作 `catalog` 与调用流 `call`，经好友通道转给网关 B。
+// - 模型分享：只列可分享的原生模型服务（lib/model-targets.mjs，`models.targets`）；授权正本在持有机，签发、改范围、撤销由好友页直调持有机，
+//   发现、接收与网关入站全由宿主原生处理。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
@@ -34,8 +32,7 @@ import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
 import { createGraphSync } from './lib/graph-sync.mjs';
 import { createLendingRecord } from './lib/lending-record.mjs';
-import { createModelProxy } from './lib/model-proxy.mjs';
-import { MODEL_SHARE, createModelShare } from './lib/model-share.mjs';
+import { targets as modelTargets } from './lib/model-targets.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { openPacketStore } from './lib/packet-store.mjs';
 import { createPacketSettlement } from './lib/packet-settlement.mjs';
@@ -61,7 +58,6 @@ export async function activate(coda) {
   const dir = coda.plugin.state;
   gateway = createGateway(coda, dir);
   const sessionShares = createSessionRead(coda, gateway, { dir });
-  const models = createModelShare(coda, { signNotice: gateway.signSessionRead, retractNotice: gateway.retractSessionRead, pages: gateway.pages });
   // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
   const shared = {
     'sessions.list': sessionShares.list,
@@ -72,12 +68,8 @@ export async function activate(coda) {
     // 跨机 v2 会话授权（正本在持有机的 coda/resource-grant@1）的发现通知：本机作网关发出、撤回。
     'sessions.announce': sessionShares.announce,
     'sessions.unannounce': sessionShares.unannounce,
-    // 模型分享（正本在持有机的 coda/resource-grant@1）的发现通知：本机作网关发出、撤回、列出。
-    'models.list': models.list,
-    'models.announce': models.announce,
-    'models.unannounce': models.unannounce,
     // 空间里可分享的原生模型服务（三种接口，不带地址与 Key），好友页的「模型」候选。
-    'models.targets': models.targets,
+    'models.targets': () => modelTargets(coda),
     ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
       if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
       return holder.self[name](input);
@@ -135,10 +127,6 @@ export async function activate(coda) {
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
-  handles.push(await coda.stream(MODEL_SHARE, 'use', models.use));
-  const modelProxy = createModelProxy(coda, { list: models.list, owner: (await models.start()).owner });
-  handles.push(await coda.handle(MODEL_SHARE, 'catalog', modelProxy.catalog));
-  handles.push(await coda.stream(MODEL_SHARE, 'call', modelProxy.call));
   borrowedQuota = createBorrowedQuota(coda, { targets: () => agentGateway?.targets() ?? [] });
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
     // 借入目标变了：转借红包在同空间发布的 offer（上游 lineage、可用性）跟着重发。
