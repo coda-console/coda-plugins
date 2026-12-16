@@ -10,22 +10,25 @@ import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
 import { evaluateTyped } from './feel.mjs';
+import { DELIVERY_LIMIT, reviewDelivery } from '../../../plugins/composer/scripts/shared.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/piece.mjs', import.meta.url));
 const workflow = readFileSync(new URL('../../../plugins/composer/.coda/workflows/piece.bpmn', import.meta.url), 'utf8');
 const BRANCH = 'req/develop-1', TEMP = 'piece/pr-run-1';
 
-function fixture(t, { sync = false } = {}) {
+// review：本运行拷下的 review 插件的版本（与 CODA_PLUGIN_PATH 同在 plugins/ 下），null 是没有这一份。
+function fixture(t, { sync = false, review = '5.6.0' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'composer-piece-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const work = join(root, 'work'), origin = join(root, 'origin.git'), bin = join(root, 'bin'), artifacts = join(root, 'artifacts');
   for (const path of [work, bin, artifacts]) mkdirSync(path);
+  if (review) { mkdirSync(join(root, 'plugins', 'review'), { recursive: true }); writeFileSync(join(root, 'plugins', 'review', 'package.json'), JSON.stringify({ version: review })); }
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root,
     GITHUB_RUN_ID: 'pr-run-1', GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1',
     BRANCH, BASE: 'main', TITLE: '输入框可以输入', TASK: '## 背景\n\n输入框没反应\n\n## 验收\n- 能输入', SYNC: String(sync),
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    FIXTURE: root, EXECUTOR: JSON.stringify({ agent: 'codex' }) };
+    FIXTURE: root, EXECUTOR: JSON.stringify({ agent: 'codex' }), CODA_PLUGIN_PATH: join(root, 'plugins', 'composer') };
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -177,6 +180,7 @@ test('合进需求分支：试合并需求分支当前 head，干净时把这一
   assert.deepEqual(f.git('diff', '--name-only', tip, landed.commit).split('\n'), ['first-step', 'one'], '两个提交压成一个');
   assert.equal(f.remote(TEMP), '', '临时分支已删');
   assert.deepEqual(f.calls('gh'), [], '不开 PR、不合 PR');
+  assert.equal(landed.note, '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange', '执行者最后一条回复交回需求运行，供整体评审');
 });
 
 test('合进需求分支时交付相对需求分支没有改动（空交付，或净改动为零只剩合并提交）：不生成提交、不推送，带说明交回同一执行会话，不算退回', t => {
@@ -226,14 +230,14 @@ test('删临时分支失败：合入提交已推进需求分支，这一步仍�
   assert.equal(f.remote(TEMP), f.state().executor.head, '临时分支还在');
   // 合入结果在推进需求分支前就记下了；再跑 land 时即使状态又变了（比如评审账本、退回次数），认出已合入的提交就原样交出记下的结果。
   const landedResult = f.state().landedResult;
-  assert.deepEqual({ ...landedResult, commit: undefined }, { commit: undefined, reviewed: false, by: 'agent', overridden: false, overrideReason: '', returns: 0, open: [] });
+  assert.deepEqual({ ...landedResult, commit: undefined }, { commit: undefined, reviewed: false, by: 'agent', overridden: false, overrideReason: '', returns: 0, note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange', open: [] });
   assert.equal(landedResult.commit, f.landedCommits()[0]);
   const state = f.state();
   writeFileSync(join(f.env.CODA_ARTIFACTS, 'piece.json'), JSON.stringify({ ...state, returns: 7, overrideReason: '后来的理由',
     findings: [{ id: '#1', level: 'must', title: '后来才评出来的', location: 'x', detail: '', status: 'open' }], outcome: { head: state.executor.head, report: 'r' } }));
   rmSync(hook);
   const replay = f.run('land').outputs;
-  assert.deepEqual(replay, { route: 'landed', commit: landedResult.commit, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0' });
+  assert.deepEqual(replay, { route: 'landed', commit: landedResult.commit, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange' });
   assert.equal(f.landedCommits().length, 1, '不合入第二次');
   assert.equal(f.remote(TEMP), '', '这次删掉了临时分支');
 });
@@ -302,7 +306,7 @@ test('跟上目标分支的块：执行者收到合并 origin/<base> 的说明�
   const head = f.state().executor.head;
   assert.equal(f.git('rev-parse', `${head}^@`).split('\n').length, 2, '执行者交的是合并提交');
   f.delivered();
-  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0' });
+  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nmerged main' });
   assert.equal(f.remote(BRANCH), head, '需求分支快进到这个合并提交');
   f.git('merge-base', '--is-ancestor', main, f.remote(BRANCH));
   assert.equal(f.remote(TEMP), '');
@@ -360,7 +364,8 @@ test('审查前检查失败自动续作同一会话，连续三次交回主 Agen
     if (i < 3) { f.task('code', `fix ${i}`); f.run('revise'); assert.equal(f.state().executor.session, session); }
   }
   assert.equal(f.run('review').outputs.feedback.split('项目检查未通过').length - 1, 3);
-  const passed = f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-1' }]) }).outputs;
+  const { delivery, ...passed } = f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-1' }]) }).outputs;
+  assert.equal(JSON.parse(delivery).head, f.state().executor.head);
   assert.deepEqual(passed, { base: f.remote(BRANCH), head: f.state().executor.head, task: f.env.TASK, checks: '这是同一块的第 1 次评审。\ntest: succeeded coda://workflow-runs/check-1', previous: '' });
   assert.equal(f.run('review').outputs.checks, 'test: succeeded coda://workflow-runs/check-1');
 });
@@ -564,8 +569,8 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   for (const id of ['landed', 'abandoned']) assert.equal(nodes[id].notify, 'true', `${id} 结果回发起会话`);
   assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['by', '=land.by'],
     ['source', '=if inputs.leadDirectReview then land.source else ""'], ['overridden', '=land.overridden'], ['overrideReason', '=land.overrideReason'],
-    ['open', '=land.open'], ['returns', '=land.returns']]);
-  assert.deepEqual(values(nodes.land).map(v => v.name), ['route', 'commit', 'reviewed', 'by', 'source', 'overridden', 'overrideReason', 'open', 'returns']);
+    ['open', '=land.open'], ['returns', '=land.returns'], ['note', '=land.note']]);
+  assert.deepEqual(values(nodes.land).map(v => v.name), ['route', 'commit', 'reviewed', 'by', 'source', 'overridden', 'overrideReason', 'open', 'returns', 'note']);
   assert.equal(next('abandon'), 'abandoned');
   // 放弃以出错结束：运行失败，原因就是这个结束事件的名字，callActivity 调它的流程由出错边界接住、拿到原因。
   assert.deepEqual(nodes.abandoned.eventDefinitions.map(e => e.$type), ['bpmn:ErrorEventDefinition']);
@@ -577,15 +582,21 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
     assert.ok(evaluate(expression, { inputs: { sync } }).value.includes(text));
   }
 
-  // 评审：只调一次 review-commit，评完（含没评成、调用没成）都照常整理材料出审查卡，结论不决定去向。
-  assert.deepEqual(elements.filter(e => e.calledElement === 'review-commit').map(e => e.id), ['review-call']);
+  // 评审：只调一次 review-commit（review 低于 5.6.0 时走不带 delivery 的那一个），评完（含没评成、调用没成）都照常整理材料出审查卡，结论不决定去向。
+  assert.deepEqual(elements.filter(e => e.calledElement === 'review-commit').map(e => e.id), ['review-call', 'review-call-legacy']);
   assert.ok(!elements.some(e => e.$type === 'bpmn:SubProcess' || e.loopCharacteristics), '没有多位评审者同时评');
-  assert.deepEqual(params('review-call'), { base: '=gate-passed.base', head: '=gate-passed.head', task: '=gate-passed.task', reviewer: '=inputs.reviewer', evidence: '=gate-passed.checks', previous: '=gate-passed.previous' });
+  const reviewParams = { base: '=gate-passed.base', head: '=gate-passed.head', task: '=gate-passed.task', reviewer: '=inputs.reviewer', evidence: '=gate-passed.checks', previous: '=gate-passed.previous' };
+  assert.deepEqual(params('review-call'), { ...reviewParams, delivery: '=gate-passed.delivery' });
+  assert.deepEqual(params('review-call-legacy'), reviewParams);
   for (const [reviewer, target] of [[{ agent: 'a1' }, 'review-call'], [null, 'report']]) assert.equal(route('review-choice', { inputs: { reviewer } }), target);
-  assert.equal(next('review-call'), 'reviewed');
-  assert.deepEqual(params('reviewed'), { DECISION: '=review-call.decision', FINDINGS: '=review-call.findings', LINE: '=review-call.line', REPORT: '=review-call.report', RESOLUTIONS: '=review-call.resolutions' });
-  assert.equal(nodes['review-failed'].attachedToRef.id, 'review-call');
-  assert.equal(next('review-failed'), 'review-lost');
+  for (const id of ['review-call', 'review-call-legacy']) assert.equal(next(id), 'reviewed', id);
+  for (const [name, output] of [['DECISION', 'decision'], ['FINDINGS', 'findings'], ['LINE', 'line'], ['REPORT', 'report'], ['RESOLUTIONS', 'resolutions']]) {
+    for (const [delivery, from] of [['{}', 'review-call'], ['', 'review-call-legacy']]) {
+      assert.equal(evaluate(params('reviewed')[name].slice(1), { 'gate-passed': { delivery }, 'review-call': { [output]: 'new' }, 'review-call-legacy': { [output]: 'legacy' } }).value, from === 'review-call' ? 'new' : 'legacy', `${name} 取自 ${from}`);
+    }
+  }
+  for (const id of ['review-failed', 'review-failed-legacy']) assert.equal(next(id), 'review-lost', id);
+  assert.deepEqual(['review-failed', 'review-failed-legacy'].map(id => nodes[id].attachedToRef.id), ['review-call', 'review-call-legacy']);
   for (const id of ['reviewed', 'review-lost']) assert.equal(next(id), 'report', id);
   assert.doesNotMatch(workflow, /triage|address|rounds|minor|autoLandMinor|reviewer2/);
   assert.doesNotMatch(workflow, /reviewerOnce|首次评审|\.first\b/);
@@ -769,12 +780,61 @@ test('执行者交块的格式：固定说明要求最后一条以「交付说�
   assert.equal(f.run('review').outputs.answer, '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\n改好了');
 });
 
+test('块评审带上执行者交付说明：delivery 的 head 是被评的 head、text 是最后一条交付说明；复评只带新 head 那一份', async t => {
+  const { params, route } = await definition();
+  const f = fixture(t); f.task('one', withReport('能输入：做到了')); f.run('execute'); f.run('gate');
+  const first = f.run('gate-passed', { RUNS: '[]' }).outputs, firstHead = f.state().executor.head;
+  assert.deepEqual(JSON.parse(first.delivery), { head: firstHead, text: '## 交付说明\n1. 能输入：做到了\n2. node --test one.test.mjs，通过' });
+  assert.equal(first.head, firstHead);
+  assert.equal(route('review-choice', { inputs: { reviewer: { agent: 'a1' } }, 'gate-passed': first }), 'review-call');
+  assert.equal(evaluate(params('review-call').delivery.slice(1), { 'gate-passed': first }).value, first.delivery);
+  f.run('reviewed', verdict([MUST]));
+  assert.equal(f.decide('revise', '修 #1'), 'revise'); f.task('one', withReport('失败路径有退出码了')); f.run('revise'); f.run('gate');
+  const again = f.run('gate-passed', { RUNS: '[]' }).outputs, secondHead = f.state().executor.head;
+  assert.notEqual(secondHead, firstHead);
+  assert.equal(again.head, secondHead);
+  assert.deepEqual(JSON.parse(again.delivery), { head: secondHead, text: '## 交付说明\n1. 失败路径有退出码了\n2. node --test one.test.mjs，通过' }, '复评只带新 head 的那一份');
+  assert.doesNotMatch(again.delivery, /能输入：做到了/);
+  // 原有的执行者答复照旧放在审查卡上。
+  assert.equal(f.run('review').outputs.answer, '## 交付说明\n1. 失败路径有退出码了\n2. node --test one.test.mjs，通过');
+});
+
+test('块评审的单份交付说明同样按入参预算截断：只留开头和结尾，写明全文见本块运行', t => {
+  const f = fixture(t);
+  process.env.CODA_PLUGIN_PATH = f.env.CODA_PLUGIN_PATH;
+  const head = 'a'.repeat(40), value = reviewDelivery(head, [{ source: '', text: `开头\n${'长"\\'.repeat(20000)}\n结尾`, run: 'pr-run-1' }]);
+  assert.ok(value.length <= DELIVERY_LIMIT && DELIVERY_LIMIT < 16 * 1024, `${value.length}`);
+  const { text } = JSON.parse(value);
+  assert.ok(text.startsWith('开头\n') && text.endsWith('\n结尾'));
+  assert.ok(text.includes('已截断，全文见块运行 coda://workflow-runs/pr-run-1'));
+});
+
+test('review 低于 5.6.0（不认识 delivery）或没有 review：不传 delivery，走不带它的评审调用，评审照常入账', async t => {
+  const { params, route } = await definition();
+  for (const review of ['5.5.4', '4.9.0', null]) {
+    const f = fixture(t, { review }); f.task('one', withReport('能输入：做到了')); f.run('execute'); f.run('gate');
+    const passed = f.run('gate-passed', { RUNS: '[]' }).outputs;
+    assert.equal(passed.delivery, '', String(review));
+    assert.equal(route('review-choice', { inputs: { reviewer: { agent: 'a1' } }, 'gate-passed': passed }), 'review-call-legacy', String(review));
+    assert.ok(!('delivery' in params('review-call-legacy')));
+    const legacy = { decision: 'REQUEST_CHANGES', findings: JSON.stringify([MUST]), line: '评审结论一句话', report: '评审原文全文', resolutions: '[]' };
+    const env = Object.fromEntries(Object.entries(params('reviewed')).map(([k, v]) => [k, evaluate(v.slice(1), { 'gate-passed': passed, 'review-call-legacy': legacy }).value]));
+    f.run('reviewed', env);
+    assert.deepEqual(f.state().findings.map(x => [x.id, x.title, x.status]), [['#1', MUST.title, 'open']], String(review));
+  }
+  for (const review of ['5.6.0', '5.10.1', '6.0.0']) {
+    const f = fixture(t, { review }); f.task('one', withReport('做到了')); f.run('execute'); f.run('gate');
+    assert.equal(JSON.parse(f.run('gate-passed', { RUNS: '[]' }).outputs.delivery).head, f.state().executor.head, review);
+  }
+});
+
 test('一位评审者：评审要求修改也直接出审查卡；一页结论写必须修逐条、小问题与原有问题只给条数、评审原文路径、改动范围与看改动的命令', async t => {
   const { nodes } = await definition();
   const f = fixture(t); f.task('one', withReport('能输入：做到了')); f.run('execute');
   const passed = (f.run('gate'), f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-1' }]) }).outputs);
   const head = f.state().executor.head, tip = f.remote(BRANCH);
-  assert.deepEqual(passed, { base: tip, head, task: f.env.TASK, checks: '这是同一块的第 1 次评审。\ntest: succeeded coda://workflow-runs/check-1', previous: '' }, '第一次评需求分支 head 到这次交付');
+  assert.deepEqual(passed, { base: tip, head, task: f.env.TASK, checks: '这是同一块的第 1 次评审。\ntest: succeeded coda://workflow-runs/check-1', previous: '',
+    delivery: JSON.stringify({ head, text: '## 交付说明\n1. 能输入：做到了\n2. node --test one.test.mjs，通过' }) }, '第一次评需求分支 head 到这次交付');
   f.run('reviewed', verdict([MUST, NIT, CONTRACT, OLD, { ...NIT, kind: 'contract', title: '小问题也动了契约' }]));
   const card = f.run('review', { REVIEWER: 'true' }).outputs, report = join(f.env.CODA_ARTIFACTS, 'review-1.md');
   assert.equal(card.review, ['评审结论一句话', '必须修 2 条：', '- #1 漏了失败路径（one:1）', '- #2 改了输出格式（one:2）〔评审者认为涉及对外契约〕',
@@ -949,7 +1009,7 @@ test('带问题放行：还有未关闭的必须修时合进需求分支必须�
   assert.equal(f.state().overrideReason, '只影响少见路径，已记 https://github.com/acme/app/issues/3');
   const landed = f.run('land').outputs;
   assert.deepEqual({ ...landed, commit: undefined }, { route: 'landed', commit: undefined, reviewed: 'true', by: 'agent', overridden: 'true',
-    overrideReason: '只影响少见路径，已记 https://github.com/acme/app/issues/3', open: JSON.stringify([{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }]), returns: '3' });
+    overrideReason: '只影响少见路径，已记 https://github.com/acme/app/issues/3', open: JSON.stringify([{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }]), returns: '3', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nfix 3' });
   assert.equal(f.remote(BRANCH), landed.commit);
   // 重跑 land（已合入）：照样交出同样的结果。
   assert.deepEqual(f.run('land').outputs, landed);
