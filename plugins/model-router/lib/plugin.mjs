@@ -4,7 +4,7 @@
 import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds, fetchModels } from './models.mjs';
 import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
-import { SOURCE } from './protocols.mjs';
+import { SOURCE, modalitiesOf } from './protocols.mjs';
 import { revisionOf } from './revision.mjs';
 import { sourceAdmin } from './source-admin.mjs';
 import { SourceOps, serveSourceOps } from './source-ops.mjs';
@@ -17,7 +17,7 @@ const message = error => String(error?.message ?? error).slice(0, 200);
 const MACHINE = 'coda/machine@1';
 const sourceLeaf = ({ id, spec, status, local, owner, location }, offline) => ({
   origin: 'source', id, kind: spec.protocol, name: spec.name, sourceId: spec.id, local: Boolean(local), owner, location,
-  offline: offline || spec.enabled === false || status?.ready === false, stamp: String(spec.configRevision),
+  offline: offline || spec.enabled === false || status?.ready === false, stamp: String(spec.configRevision), inputModalities: modalitiesOf(spec.capabilities),
 });
 const defaultLog = text => console.error(`model-router：${text}`);
 
@@ -98,9 +98,10 @@ export class ModelRouter {
     this.appliedVersion = JSON.stringify(version);
   }
 
-  getLimits = (name, api) => this.metadata.limits(name, api);
+  // 组的窗口上限与输入模态（input_modalities，未知时没有这个键）：`/models` 与 revision 都读它。
+  getLimits = (name, api) => { const input = this.metadata.modalities(name, api); return { ...this.metadata.limits(name, api), ...(input && { input_modalities: input }) }; };
 
-  // 只有某个接口下可见的组名集合或组的窗口上限变了才更新 revision：成员、tier、冷却变化都不触发。
+  // 只有某个接口下可见的组名集合、组的窗口上限或输入模态变了才更新 revision：成员、tier、冷却变化都不触发。
   revise() {
     for (const [api, entry] of this.handles) {
       const revision = revisionOf(this.sync.applied, api, this.getLimits);

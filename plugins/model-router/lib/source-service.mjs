@@ -3,12 +3,22 @@
 // 打开了 spaceService 的来源经 coda.modelServices.provide 登记成本机的空间模型服务（地址是路由器回环上的 /sources/<id>，由 serveProvided 接），登记结果写进记录的 status。
 import { createHash, randomUUID } from 'node:crypto';
 import { LIMITS as LISTING, fetchModelIds } from './models.mjs';
-import { PROTOCOLS, SOURCE, authOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
+import { PROTOCOLS, SOURCE, authOf, modalitiesOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
 import { Receipts } from './receipts.mjs';
 import { SourceStore } from './source-store.mjs';
 import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// /sources/<id> 的型号列表应答：给每个条目写入来源配置决定的 input_modalities（覆盖上游自带的同名字段），状态码、头、分页字段与条目的其他字段原样保留；解析不了、没有 data 数组就原样回。
+async function withModalities(response, modalities) {
+  let body;
+  try { body = JSON.parse(await response.clone().text()); } catch { return response; }
+  if (!Array.isArray(body?.data)) return response;
+  const data = body.data.map(item => isObject(item) ? { ...item, input_modalities: modalities } : item);
+  return new Response(JSON.stringify({ ...body, data }), { status: response.status, statusText: response.statusText, headers: response.headers });
+}
 
 // 来源的非密摘要投影：持有机记录的 spec、source-save 回执与 list 摘要共用这一处计算。
 export function projectSourceSummary(source) {
@@ -241,8 +251,9 @@ export class SourceService {
     const source = this.store.toPublicRecord(id);
     if (!source?.spaceService) return failure(404, `没有作为空间模型服务提供的来源：${id}`);
     if (!source.enabled) return failure(503, `Source ${source.id} 已停用`);
-    const sent = await this.forward(source, request, new URL(request.url), signal, { stateless: true });
-    return sent.status ? failure(sent.status, sent.text) : sent.response;
+    const url = new URL(request.url), sent = await this.forward(source, request, url, signal, { stateless: true });
+    if (sent.status) return failure(sent.status, sent.text);
+    return request.method === 'GET' && url.pathname === '/models' && sent.response.ok ? withModalities(sent.response, modalitiesOf(source.capabilities)) : sent.response;
   }
 
   // direct 与 /sources/<id> 共用的一次上游调用：路径与方法先验，不合规则不读请求体。本地拒绝回 { status, text }，否则回 invokeSource 的结果。

@@ -363,10 +363,10 @@ export class GeminiReply extends Writable {
 
 // 模型列表里的一项：型号名 → 它映射到的逻辑组；组已知的窗口上限随项给出。
 export function modelEntry(name, group, limits = {}) {
-  const { context_length: input, max_output_tokens: output } = limits;
+  const { context_length: input, max_output_tokens: output, input_modalities: modalities } = limits;
   return {
     name: `models/${name}`, baseModelId: name, version: group, displayName: name, description: `模型路由：映射到逻辑组 ${group}`,
-    ...(input !== undefined ? { inputTokenLimit: input } : {}), ...(output !== undefined ? { outputTokenLimit: output } : {}),
+    ...(input !== undefined ? { inputTokenLimit: input } : {}), ...(output !== undefined ? { outputTokenLimit: output } : {}), ...(modalities ? { input_modalities: modalities } : {}),
     supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
   };
 }
