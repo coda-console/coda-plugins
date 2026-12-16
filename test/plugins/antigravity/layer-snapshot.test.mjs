@@ -41,10 +41,11 @@ const LONG = 'coda-step:LONG';
 // code word earlier in the conversation; LONG (with agy's tools offered), a command that goes on running; anything else, OK.
 // Every request body is kept.
 async function codeModel(t) {
-  const bodies = [];
+  const bodies = [], sockets = new Set();
   const server = createHttp(async (request, response) => {
     const body = JSON.parse(await text(request));
     bodies.push(body);
+    sockets.add(request.socket);
     const contents = body.contents ?? [];
     const turn = contents.findLastIndex(content => content.role === 'model') + 1;
     const codes = [...new Set(JSON.stringify(contents.slice(0, turn)).match(CODE) ?? [])];
@@ -57,9 +58,11 @@ async function codeModel(t) {
     if (url.searchParams.get('alt') === 'sse') return response.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
   });
+  // End the HTTP response but leave the TCP connection open past Layer's 10 s tcp-recent window.
+  server.keepAliveTimeout = 30_000;
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { port: server.address().port, bodies };
+  return { port: server.address().port, bodies, sockets };
 }
 
 async function profileFor(t, model, { go }) {
@@ -387,10 +390,11 @@ async function fakeControl(t, answers) {
     socket.setEncoding('utf8').on('data', chunk => {
       buffered += chunk;
       for (let end; (end = buffered.indexOf('\n')) >= 0;) {
-        const { op } = JSON.parse(buffered.slice(0, end));
+        const { op, waive } = JSON.parse(buffered.slice(0, end));
         buffered = buffered.slice(end + 1);
-        ops.push(op);
-        const answer = Object.hasOwn(answers, op) ? answers[op] : { ok: true };
+        ops.push([op, waive]);
+        const reply = Object.hasOwn(answers, op) ? answers[op] : { ok: true };
+        const answer = typeof reply === 'function' ? reply(waive) : reply;
         if (answer) socket.write(JSON.stringify(answer) + '\n');
       }
     });
@@ -403,6 +407,25 @@ async function fakeControl(t, answers) {
 
 const saveable = { ok: true, inventory: { saveable: true, blockers: [] } };
 const blocked = { ok: true, inventory: { saveable: false, blockers: ['tcp connection 2 awaits a reply'] } };
+
+const recent = ['tcp-recent'];
+const rejectWaive = waive => waive ? { ok: false, reason: 'unknown field "waive"' } : blocked;
+const committed = { ok: true, snapshot: { restorable: true, generation: 1, bytes: 1 } };
+for (const [name, answers, ops, saved, message] of [
+  ['ignored by an older Layer', { inventory: saveable, dump: committed },
+    [['inventory', recent], ['dump', undefined]], true, /不支持 tcp-recent 豁免（inventory 应答没有 waived/],
+  ['rejected by an older Layer', { inventory: rejectWaive },
+    [['inventory', recent], ['inventory', undefined], ['resume', undefined]], false, /不支持 tcp-recent 豁免（inventory unknown field "waive"/],
+  ['checked again at dump', { inventory: { ...saveable, waived: [] }, dump: { ...committed, waived: [{ conn: 1, code: 'tcp-recent' }] } },
+    [['inventory', recent], ['dump', recent]], true, /已空闲存盘.*tcp-recent waived 1 条连接/],
+]) test(`suspend: tcp-recent waiver ${name}`, async t => {
+  const logged = logs(t);
+  const layer = await fakeControl(t, answers);
+  assert.equal(await suspend({ control: layer.path, initialized: {}, session: 's' }, layer.dir), saved);
+  assert.deepEqual(layer.ops, [['pause', undefined], ...ops]);
+  assert.match(logged.join('\n'), message);
+  assert.ok(logged.some(line => line.includes(saved ? '已空闲存盘' : 'Layer 照常运行')));
+});
 
 for (const [name, answers, asked, ends, reason] of [
   ['the pause is refused', { pause: { ok: false, reason: 'thread 1 waits in place' } }, ['pause'], false, /Layer 照常运行：暂停未成：thread 1 waits in place/],
@@ -420,7 +443,7 @@ for (const [name, answers, asked, ends, reason] of [
   const began = Date.now();
   assert.equal(await suspend({ control: layer.path, initialized: {}, session: 's', child: { kill: signal => killed.push(signal) } }, store, 500), ends);
   assert.ok(Date.now() - began < 1500);
-  assert.deepEqual(layer.ops, asked);
+  assert.deepEqual(layer.ops.map(([op]) => op), asked);
   assert.deepEqual(killed, ends ? ['SIGTERM'] : []);
   assert.match(logged.join('\n'), new RegExp(`空闲存盘未成，${reason.source}`));
   assert.deepEqual(await readdir(store), []);
@@ -941,14 +964,15 @@ test('lending (production entry, HVF with the workspace mount): each round at re
     for (let generation = 1; generation <= 4; generation++) {
       const saved = await lent.saved(link, generation);
       const rested = savedInTime(t, link, saved);
+      const log = (await lent.logged()).findLast(line => line.includes(`已空闲存盘（代次 ${generation}，`));
+      assert.match(log, /tcp-recent waived [1-9]\d* 条连接/);
       // What came on the connection after the turn's answer, and the adapter's account of the save (each step's time).
-      t.diagnostic(`代次 ${generation}：答完后的消息 ${link.since(answered).filter(after => after < saved.at - answered).map(after => `+${after}`).join(' ')} ms；` +
-        (await lent.logged()).findLast(line => line.includes(`已空闲存盘（代次 ${generation}，`)));
+      t.diagnostic(`代次 ${generation}：答完后的消息 ${link.since(answered).filter(after => after < saved.at - answered).map(after => `+${after}`).join(' ')} ms；${log}`);
       // Its Layer is gone (its memory with it) while the connection is still there.
       await until(async () => !(await layersIn(directory)).length, 5_000);
       assert.equal(saved.layerSha256, await fileDigest(LAYER));
       const bytes = (await stat(join(store, saved.snapshot))).size;
-      const dumped = Number((await lent.logged()).findLast(line => line.includes(`已空闲存盘（代次 ${generation}，`)).match(/暂停到存好 (\d+) 毫秒/)[1]);
+      const dumped = Number(log.match(/暂停到存好 (\d+) 毫秒/)[1]);
       await closes(t, lent, link);
       if (generation === 4) {
         rounds.push({ generation, rested, dumped, bytes });
@@ -956,6 +980,7 @@ test('lending (production entry, HVF with the workspace mount): each round at re
       }
 
       const from = (await lent.marks()).length, asked = model.bodies.length;
+      const connections = model.sockets.size;
       link = await lent.connect();
       const began = Date.now();
       assert.deepEqual(await link.initialize(), first);
@@ -964,6 +989,7 @@ test('lending (production entry, HVF with the workspace mount): each round at re
       const ready = Date.now() - began;
       assert.equal(await link.prompt(sessionId, ASK), code, `round ${generation + 1} has the first round in its context`);
       answered = Date.now();
+      assert.ok(model.sockets.size > connections, 'restored agy reconnected to the model');
       const { launches, writes } = await lent.trace(from);
       assert.deepEqual(launches.map(flags), [['-hardware', '-provider', '-control', '-snapshot-key', '-generation', '-restore']]);
       assert.ok(launches.every(launch => launch.detached === false));

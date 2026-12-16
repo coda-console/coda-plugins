@@ -131,6 +131,18 @@ export async function suspend(run, store, budgetMs = CONTROL_MS) {
     try { return await promise(); } finally { spent.push([step, Date.now() - began]); }
   };
   const ask = request => timed(request.op, () => socket.ask(request));
+  // Only rest() parks the guest: no outstanding agy request, even if a keep-alive socket was read recently.
+  // Each op checks afresh. Older Layers ignore waive, so their successful answer already used the ordinary rules.
+  let waive = true;
+  const askIdle = async request => {
+    if (!waive) return ask(request);
+    const answer = await ask({ ...request, waive: ['tcp-recent'] });
+    const unsupported = answer.ok ? !answer.waived : /waive/i.test(answer.reason);
+    if (!unsupported) return answer;
+    waive = false;
+    console.error(`Antigravity 空闲存盘：Layer 不支持 tcp-recent 豁免（${request.op} ${answer.ok ? '应答没有 waived' : answer.reason}），按原规则检查`);
+    return answer.ok ? answer : ask(request);
+  };
   try {
     if (!run.initialized) throw new Error('agy 还没有应答 initialize');
     socket = await timed('connect', () => control(run.control, budgetMs));
@@ -143,11 +155,11 @@ export async function suspend(run, store, budgetMs = CONTROL_MS) {
     }
     let dumped;
     try {
-      const counted = await ask({ op: 'inventory' });
+      const counted = await askIdle({ op: 'inventory' });
       if (!counted.ok) throw new Error(`盘点未成：${counted.reason}`);
       if (!counted.inventory?.saveable) throw new Error(`盘点有阻挡项：${(counted.inventory?.blockers ?? []).join('；').slice(0, 300)}`);
       const name = `${randomUUID()}.snap`;
-      dumped = await ask({ op: 'dump', path: join(store, name) });
+      dumped = await askIdle({ op: 'dump', path: join(store, name) });
       if (!dumped.ok) throw new Error(`存盘被拒：${dumped.reason}`);
       dumped.name = name;
     } catch (error) {
@@ -165,7 +177,8 @@ export async function suspend(run, store, budgetMs = CONTROL_MS) {
     await writeFile(staged, JSON.stringify({ session: run.session, snapshot: dumped.name, generation: snapshot.generation,
       initialize: run.initialized, layerSha256: run.layerSha256 }), { mode: 0o600, flag: 'wx' });
     await rename(staged, join(store, SAVED));
-    console.error(`Antigravity 会话已空闲存盘（代次 ${snapshot.generation}，${snapshot.bytes} 字节，暂停到存好 ${Date.now() - asked} 毫秒；${steps()}）`);
+    const waived = dumped.waived ? `，tcp-recent waived ${dumped.waived.length} 条连接` : '';
+    console.error(`Antigravity 会话已空闲存盘（代次 ${snapshot.generation}，${snapshot.bytes} 字节${waived}，暂停到存好 ${Date.now() - asked} 毫秒；${steps()}）`);
     return true;
   } catch (error) {
     console.error(`Antigravity 空闲存盘未成，${paused ? '结束 Layer，下一请求冷启动' : 'Layer 照常运行'}：${error.message}${spent.length ? `（${steps()}）` : ''}`);
