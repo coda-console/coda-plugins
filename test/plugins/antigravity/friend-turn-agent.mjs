@@ -2,6 +2,7 @@
 // `session/prompt`, the last one repeated): {updates, steps, stopReason, error, hold}. `updates` are sent as session updates of the session (an item
 // with a `method` is sent as it is), `steps` are appended to the session's transcript.jsonl under its HOME (as agy writes them), and the prompt is
 // answered `end_turn`, `stopReason`, or the JSON-RPC `error`; with `hold` it is answered `cancelled` only when a `session/cancel` comes.
+// A session it opens is answered with what it was given (`received`).
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,7 +18,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   else if (method === 'session/new') {
     mkdirSync(join(file, '..'), { recursive: true });
     writeFileSync(file, '');
-    send({ id, result: { sessionId: SESSION } });
+    send({ id, result: { sessionId: SESSION, received: params } });
   } else if (method === 'session/cancel') {
     if (holding) { send({ id: holding, result: { stopReason: 'cancelled' } }); holding = null; }
   } else if (method === 'session/prompt') {
