@@ -27,7 +27,7 @@ const node = (key, name, over = {}) => ({ key, name, local: false, version: [1, 
 const versionOf = n => (n.version && { generation: n.version[0], editor: n.version[1] });
 const entryOf = n => ({ owner: `owner-${n.key}`, location: n.name, local: n.local, id: `rec-${n.key}`, plugin: 'model-router', version: '1',
   spec: n.version ? snapshot(n.version[0], n.version[1], n.spec) : { version: null, groups: {} }, status: { version: versionOf(n), machine: n.name, refreshedAt: n.refreshedAt, cooldowns: n.cooldowns } });
-const statusOf = n => ({ version: versionOf(n), groups: { [CHAT]: [], [RESP]: [], [ANT]: [] }, leaves: n.leaves, sources: n.sources ?? [], ...(n.friends ? { friends: n.friends } : {}), cooldowns: n.cooldownItems, recent: n.recent });
+const statusOf = n => ({ version: versionOf(n), groups: { [CHAT]: [], [RESP]: [], [ANT]: [] }, leaves: n.leaves, sources: n.sources ?? [], cooldowns: n.cooldownItems, recent: n.recent });
 const refused = (code, text, effects = 'none') => Object.assign(new Error(text), { code, effects });
 
 // window.coda：watch 由测试把现有的记录交完再放行；query / call 按节点答，`down` 里的节点一律连不上；任何带 machine 的读、postMessage 都直接失败。
@@ -1064,7 +1064,7 @@ for (const pending of [false, true]) test(`来源版本冲突 · 条件删除使
     assert.match(v.text(), /已回填 1 个型号/);
   }
   await v.press('删除');
-  assert.match(v.text(), /已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销/);
+  assert.match(v.text(), /好友页按它签发的授权一并失效；同 id 重建是新的服务，不继承旧授权/);
   assert.equal(v.buttons('删除这条来源')[0].attrs.disabled, undefined);
   await v.press('删除这条来源');
   assert.match(v.text(), /没有删除.*已不是确认时的配置第 3 版/);
@@ -5585,7 +5585,7 @@ test('删除未完成：配置仍在时入口留着、显示当前目标，再�
   v.admin.calls.length = 0;
   await v.click(v.buttons('再次删除…')[0]);
   assert.ok(panel().includes('再删一次 rig 上的「rig 现名」（s1，配置第 1 版）？'));
-  assert.ok(panel().includes('已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销'));
+  assert.ok(panel().includes('好友页按它签发的授权一并失效；同 id 重建是新的服务，不继承旧授权'));
   await v.click(v.page.all(n => n.tag === 'button' && n.textContent === '取消', v.classes('card unsettled')[0])[0]);
   assert.deepEqual(v.admin.posts(), [], '取消不发');
   await v.click(v.buttons('再次删除…')[0]);
@@ -7545,60 +7545,4 @@ test('目录仍是第 1 版，编辑已从原机读到第 2 版：旧版成功�
   assert.equal(keyBox.value, SECRET);
   assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
   assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's1', expectedRevision: 1 } }]);
-});
-
-// 锚点收到的好友分享（status.friends）：Chat 的带两个型号，Anthropic 的还没有型号。
-const FRIEND_CHAT = 'a1b2c3d4e5f60718', FRIEND_ANT = '0f1e2d3c4b5a6978';
-const FRIENDS = [
-  { id: FRIEND_CHAT, api: CHAT, displayName: '小明的 GPT', issuerRoot: 'rootAAAA1111bbbb', models: [{ id: `${FRIEND_CHAT}/gpt-5`, upstream: 'gpt-5', displayName: 'GPT-5' }, { id: `${FRIEND_CHAT}/gpt-5-mini`, upstream: 'gpt-5-mini', displayName: 'GPT-5 mini' }] },
-  { id: FRIEND_ANT, api: ANT, displayName: '小红的 Claude', issuerRoot: 'rootBBBB2222cccc', models: [] },
-];
-
-test('来源页签的「好友分享」分组：只读列出显示名、协议、型号与来自哪位好友，没有任何按钮；没有分享时不出现', async t => {
-  const v = await openSources(t, [node('x', 'Mac', { local: true, sources: SOURCES, friends: FRIENDS }), Y]);
-  const friendCards = v.page.all(n => n.attrs?.class === 'card friend');
-  assert.equal(friendCards.length, 2);
-  assert.ok(v.text().includes('好友分享只读'));
-  const [chat, ant] = friendCards.map(card => card.textContent);
-  assert.ok(chat.includes('小明的 GPT') && chat.includes('OpenAI Chat') && chat.includes('好友 rootAAAA') && chat.includes('2 个型号：GPT-5、GPT-5 mini'), chat);
-  assert.ok(ant.includes('小红的 Claude') && ant.includes('Anthropic Messages') && ant.includes('好友 rootBBBB') && ant.includes('还没有型号'), ant);
-  assert.deepEqual(friendCards.flatMap(card => v.page.all(n => n.tag === 'button', card)), [], '不能编辑、删除、测试');
-  assert.equal(cards(v).length, SOURCES.length, '来源卡片不受影响');
-  const none = await openSources(t);
-  assert.ok(!none.text().includes('好友分享'));
-});
-
-test('路由组成员下拉：按协议列出好友分享（只显示分享的显示名），与来源、物理叶子放在一起；选中后型号直接点选，保存成员的 leafId 是好友叶子 ID', async t => {
-  const v = await open(t, [node('x', 'Mac', { local: true, friends: FRIENDS }), Y]);
-  const labels = select => select.children.map(option => option.textContent);
-  assert.deepEqual(labels(v.labelled('叶子')[0]), ['Mac · 叶子一', 'rig · 叶子二', '小明的 GPT'], 'Chat 只列 Chat 的分享，不标好友身份');
-  await v.click(v.buttons('提供此协议')[1]);
-  await v.click(v.buttons('添加 tier')[1]);
-  await v.type(v.labelled('tier 名称')[1], '好友');
-  await v.click(v.buttons('添加成员')[1]);
-  assert.deepEqual(labels(v.labelled('叶子')[2]), ['rig · 叶子三（离线）', '小红的 Claude'], 'Anthropic 只列 Anthropic 的分享');
-  await v.click(v.buttons('添加成员')[0]);
-  await v.pick(v.labelled('叶子')[2], FRIEND_CHAT);
-  assert.deepEqual(v.classes('chip').map(chip => chip.textContent), [`${FRIEND_CHAT}/gpt-5`, `${FRIEND_CHAT}/gpt-5-mini`], '目录里的型号直接点选');
-  await v.click(v.classes('chip')[0]);
-  await v.pick(v.labelled('叶子')[3], FRIEND_ANT);
-  await v.type(v.labelled('型号')[3], `${FRIEND_ANT}/claude`);
-  await v.click(v.buttons('保存策略')[0]);
-  const saved = lastSave(v.log).input.groups.g.apis;
-  assert.deepEqual(saved[CHAT].tiers[0].members[2], { leafId: FRIEND_CHAT, model: `${FRIEND_CHAT}/gpt-5`, enabled: true });
-  assert.deepEqual(saved[ANT].tiers[0].members[0], { leafId: FRIEND_ANT, model: `${FRIEND_ANT}/claude`, enabled: true });
-});
-
-test('好友成员的型号一律取当前 status.friends：没有「拉取型号」、不缓存；上游换了型号，刷新后只列新型号；存不进成员的超长型号不列', async t => {
-  const model = upstream => ({ id: `${FRIEND_CHAT}/${upstream}`, upstream, displayName: upstream });
-  const x = node('x', 'Mac', { local: true, spec: { g: { tiers: free([[FRIEND_CHAT, `${FRIEND_CHAT}/old-a`]]) } }, friends: [{ ...FRIENDS[0], models: [model('old-a'), model('old-b'), model('z'.repeat(201))] }] });
-  const v = await open(t, [x]);
-  const chips = () => v.classes('chip').map(chip => chip.textContent);
-  await v.type(v.labelled('型号')[0], '');
-  assert.deepEqual(chips(), [`${FRIEND_CHAT}/old-a`, `${FRIEND_CHAT}/old-b`], '超过 200 个字符的上游型号存不进成员，不列');
-  assert.deepEqual(v.page.all(n => n.tag === 'button' && n.textContent === '拉取型号', v.classes('member')[0]), [], '好友成员没有「拉取型号」');
-  x.friends = [{ ...FRIENDS[0], models: [model('new-a')] }];
-  await v.click(v.buttons('刷新')[0]);
-  assert.deepEqual(chips(), [`${FRIEND_CHAT}/new-a`], '只列新型号');
-  assert.deepEqual(v.log.queries.filter(q => q.operation === 'models'), [], '不为好友目录另拉型号');
 });

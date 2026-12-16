@@ -59,6 +59,19 @@ function merged(source, body, headers, overrideModel) {
   return { body: Buffer.from(JSON.stringify(next)), model: next.model };
 }
 
+// 作为空间模型服务提供的 Responses 来源（stateless）：合并 extraBody 之后、转发之前再查一遍正文，持有机上不留可续接的状态。
+// 不论内容类型都按 JSON 读：不能带 previous_response_id、conversation，不能 background: true、store: true；store 没写补 false。返回 { body } 或 { problem }。
+function stateless(body) {
+  let parsed;
+  try { parsed = JSON.parse(body?.toString('utf8') ?? ''); } catch {}
+  if (!isObject(parsed)) return { problem: '请求体须为 JSON 对象' };
+  if (parsed.previous_response_id != null) return { problem: '不支持有状态的 previous_response_id，请带完整的上下文重试' };
+  if (parsed.conversation != null) return { problem: '不支持有状态的 conversation，请带完整的上下文重试' };
+  if (parsed.background === true) return { problem: '不支持 background: true' };
+  if (parsed.store === true) return { problem: '不支持 store: true' };
+  return { body: parsed.store === undefined ? Buffer.from(JSON.stringify({ ...parsed, store: false })) : body };
+}
+
 const modelOf = json => {
   const one = Array.isArray(json) ? json.map(modelOf).find(Boolean) : json?.model ?? json?.modelVersion ?? json?.message?.model ?? json?.response?.model;
   return typeof one === 'string' && one ? one.slice(0, 200) : null;
@@ -105,14 +118,20 @@ function relay(response, type, signal, key, settle) {
 
 // request：{ method, path, search?, headers?, body? }（path 是协议的路径后缀，body 是 Buffer）。
 // 返回 { response, requestedModel, finished }：response 是（含本机拒绝与失败的）完整 Response；
-// finished 在响应体读完、出错或被中止后落定为 { actualModel, error }，从不 reject。
-export async function invokeSource(source, apiKey, request, { signal, fetch = globalThis.fetch, overrideModel } = {}) {
+// finished 在响应体读完、出错或被中止后落定为 { actualModel, error }，从不 reject。`stateless`：Responses 推理请求的正文二次校验（见 stateless），不合规则回 400、不转发。
+export async function invokeSource(source, apiKey, request, { signal, fetch = globalThis.fetch, overrideModel, stateless: checked = false } = {}) {
   const local = (status, text, requestedModel = null) => ({ response: failure(status, text), requestedModel, finished: Promise.resolve({ actualModel: null, error: text }) });
   const route = resolve(source, request.method, request.path);
   if (route.status) return local(route.status, route.text);
   if (authOf(source).kind !== 'none' && !apiKey) return local(503, '这个 Source 还没有设置 API Key');
   const caller = stripHeaders(request.headers ?? {}, [...DROPPED, authOf(source).header].filter(Boolean));
-  const { body, model } = merged(source, request.body, caller, overrideModel);
+  let { body, model } = merged(source, request.body, caller, overrideModel);
+  if (checked && source.protocol === 'openai-responses' && route.endpoint === '/responses') {
+    const sealed = stateless(body);
+    if (sealed.problem) return local(400, sealed.problem);
+    ({ body } = sealed);
+    caller['content-type'] = 'application/json';
+  }
   const requestedModel = typeof model === 'string' ? model : route.model ?? null;
   const params = new URLSearchParams(request.search ?? '');
   params.delete('key');   // 凭据只由本机注入，任何协议都不转发调用方的 key 查询参数
