@@ -7,9 +7,15 @@
 // killed: as ok, but dies by SIGKILL once asked to open a session, its HOME and audit left behind.
 // fail-open, fail-prompt: as ok, but exit 125 with a `layer: …` line once asked to open a session, or for a prompt.
 // fail-unlisted: as ok, but answers an opening at once, before listing the tools, then exits 125.
+// exit-unlisted: as fail-unlisted, but exits 0.
+// exit-held: as ok, but exits 0 as soon as it has answered an opening (the tools listed), while a process of its own it leaves running
+// holds its stderr open for a while: the entry is exited long before it is closed.
+// close-stdin: as ok, but closes its own input once it has answered an opening, and goes on running (SIGTERM ends it as in ok).
+// close-stdin-held: as close-stdin, with a process of its own, left running for 5 s, that holds its stderr open.
 // refresh: as ok, but lists the tools again and calls one after the first listing, before answering the opening.
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -71,6 +77,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       write({ jsonrpc: '2.0', id: message.id, result: { sessionId: randomUUID() } });
       fail();
     }
+    if (mode === 'exit-unlisted') {
+      write({ jsonrpc: '2.0', id: message.id, result: { sessionId: randomUUID() } });
+      process.exit(0);
+    }
     record.sessionNew = message.params;
     record.wellKnown = (await mcp('GET', '/.well-known/oauth-protected-resource/mcp')).status;
     record.initialize = (await rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agy', version: '1' } })).body;
@@ -84,7 +94,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       record.after = (await rpc(5, 'tools/call', { name: 'coda__workflow_task', arguments: {} })).body;
     }
     save();
+    if (mode === 'exit-held') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: randomUUID() } }) + '\n', () => {
+        spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'], { detached: true, stdio: ['ignore', 'ignore', 2] }).unref();
+        process.exit(0);
+      });
+      await new Promise(() => {});
+    }
     write({ jsonrpc: '2.0', id: message.id, result: { sessionId: randomUUID() } });
+    if (mode === 'close-stdin' || mode === 'close-stdin-held') {
+      if (mode === 'close-stdin-held') spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { detached: true, stdio: ['ignore', 'ignore', 2] }).unref();
+      closeSync(0);
+      setInterval(() => {}, 1000);
+      await new Promise(() => {});
+    }
   } else if (message.method === 'session/prompt') {
     if (mode === 'fail-prompt') fail();
     write({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } });

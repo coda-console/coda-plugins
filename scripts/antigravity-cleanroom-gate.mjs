@@ -13,7 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { asked, versionOf } from '../plugins/antigravity/scripts/agy.mjs';
-import { adapter, ENTRY, fakeCore, fakeModel, initialize, prompt, SEALED_ENTRY, sessionNew } from '../test/plugins/antigravity/cleanroom-real-fixture.mjs';
+import { adapter, cleaned, ENTRY, fakeCore, fakeModel, initialize, layerGroups, prompt, reapLayers, registerLayers, SEALED_ENTRY, sessionNew } from '../test/plugins/antigravity/cleanroom-real-fixture.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MANIFEST = join(ROOT, 'plugins/antigravity/cleanroom-verified.json');
@@ -69,8 +69,11 @@ async function gate() {
 async function bench(rounds, width, verified) {
   const root = await realpath(await mkdtemp('/tmp/agy-bench-'));
   let model, core, result;
-  // From its directory on, the fixture is closed and removed however the bench ends.
-  try {
+  // The groups of the Layers the cycles started, to end whatever becomes of the cycles.
+  const groups = layerGroups();
+  // From its directory on, the fixture is closed and removed however the bench ends; each of these steps is done whichever of them
+  // fails, and the bench's own failure (the first of them, otherwise) is the one thrown.
+  await cleaned(async () => {
     model = await fakeModel(join(root, 'relay.sock'));
     core = await fakeCore();
     // One plugin state for all cycles, as on a machine: the clean room's digest of agy is cached there.
@@ -84,7 +87,7 @@ async function bench(rounds, width, verified) {
     };
     result = { machine: machine(), agy: verified, rounds, width, paths: {} };
     for (const [name, path] of Object.entries(paths)) {
-      const one = () => cycle(root, state, core, path);
+      const one = () => cycle(root, state, core, groups, path);
       await one();
       const report = result.paths[name] = {};
       for (const n of [1, width]) {
@@ -102,11 +105,7 @@ async function bench(rounds, width, verified) {
           p95: median(perRound.map(r => r[metric].p95)) }]));
       }
     }
-  } finally {
-    model?.close();
-    core?.close();
-    await rm(root, { recursive: true, force: true });
-  }
+  }, () => reapLayers(groups), () => model?.close(), () => core?.close(), () => rm(root, { recursive: true, force: true }));
   console.log(JSON.stringify(result, null, 1));
   console.log(table(result));
   if (values.json) await writeFile(values.json, JSON.stringify(result, null, 1) + '\n');
@@ -124,7 +123,7 @@ function percentile(xs, q) {
 // (startup), opens a session and gives the first chunk of the reply to "reply OK" (first reply), both from its spawn; closed, its
 // tree's user plus system CPU and the peak RSS of its largest process. Then a new adapter on the same directory makes a session
 // usable again (cold): a new one in the clean room, which resumes none, the same one resumed in the existing launch.
-async function cycle(root, state, core, { entry, env }) {
+async function cycle(root, state, core, groups, { entry, env }) {
   const directory = await mkdtemp(join(root, 'isolated-'));
   const base = { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: core.url, CODA_PLUGIN_STATE: state, CODA_TOOLS: JSON.stringify({ agy }), ...env };
   const adapters = [];
@@ -133,12 +132,15 @@ async function cycle(root, state, core, { entry, env }) {
     adapters.push(one);
     return one;
   };
-  try {
+  // However the cycle went, its adapters have ended and no Layer of theirs is left (an adapter killed leaves its Layer running in a
+  // group of its own) before its directory is removed.
+  return cleaned(async () => {
     const first = start({ entry, wrap: ['/usr/bin/time', '-l'] });
     const startupMs = answered(await first.request('initialize', initialize)).at;
     const { sessionId } = answered(await first.request('session/new', sessionNew('bench'))).result;
     const before = first.notes.length;
     answered(await first.request('session/prompt', prompt(sessionId, 'reply OK')));
+    await registerLayers(groups, directory);
     const firstReplyMs = first.notes.slice(before).find(note => note.message.params?.update?.sessionUpdate === 'agent_message_chunk')?.at;
     const { code, stderr } = await first.close();
     const times = /([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys/.exec(stderr), rss = /(\d+)\s+maximum resident set size/.exec(stderr);
@@ -147,14 +149,12 @@ async function cycle(root, state, core, { entry, env }) {
     answered(await again.request('initialize', initialize));
     const coldMs = answered(entry === ENTRY ? await again.request('session/new', sessionNew('bench'))
       : await again.request('session/resume', { sessionId, cwd: '/no-project', mcpServers: [] })).at;
+    await registerLayers(groups, directory);
     const cold = await again.close();
     if (cold.code !== 0) throw new Error(`冷恢复的适配器没有正常结束（${cold.code ?? cold.signal}）：${cold.stderr.slice(-2000)}`);
     return { startupMs, firstReplyMs, cpuS: Number(times[2]) + Number(times[3]), rssMiB: Number(rss[1]) / 2 ** 20, coldMs };
-  } finally {
-    // However the cycle went, its adapters have ended before its directory is removed.
-    await Promise.all(adapters.map(one => one.stop()));
-    await rm(directory, { recursive: true, force: true });
-  }
+  }, () => registerLayers(groups, directory), () => Promise.all(adapters.map(one => one.stop())), () => reapLayers(groups, directory),
+  () => rm(directory, { recursive: true, force: true }));
 }
 
 function answered(message) {

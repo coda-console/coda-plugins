@@ -10,7 +10,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { syncBuiltinESMExports } from 'node:module';
@@ -103,6 +103,12 @@ async function cleanroom(t, mode, { settings, layerSha256, cwd, names = ['worksp
     parent: join(directory, 'cleanroom'), stderr: () => stderr });
 }
 
+// The entry stopped as Core stops it and waited for to be closed: what it wrote to stderr is then all there is.
+const stopped = async room => {
+  room.child.kill('SIGTERM');
+  return (await room.exited).stderr;
+};
+
 const exists = path => stat(path).then(() => true, () => false);
 // A wait for the tools (and a retry of the controller) longer than any test: what fails an opening is the event, never the clock.
 const WAIT = { CODA_MCP_RETRY_BUDGET_MS: '3600000' };
@@ -161,9 +167,9 @@ test('on with no digest of the layer set, or one that is not the layer\'s, the s
     const answer = await room.initialize();
     assert.equal(answer.error.message, `净室入口 layer 不可启动：${reason}`);
     assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
-    await room.exited;
+    const { stderr } = await room.exited;
     // What is logged is the layer's path and its actual digest, and nothing is started in its place.
-    assert.ok(room.stderr().includes(`净室实验：${reason}（${room.layer}，SHA-256 ${room.actual}）`), room.stderr());
+    assert.ok(stderr.includes(`净室实验：${reason}（${room.layer}，SHA-256 ${room.actual}）`), stderr);
     await assert.rejects(stat(join(room.root, 'record.json')), { code: 'ENOENT' });
     assert.equal(await room.ran(), false);
   }
@@ -213,8 +219,9 @@ test('a digest cache that cannot be written is logged and changes nothing: the l
   const room = await cleanroom(t, 'ok', { env: { CODA_PLUGIN_STATE: '/nonexistent/state' } });
   assert.ok((await room.open()).result.sessionId);
   assert.equal((await room.record()).command, 'agy-cleanroom');
-  assert.ok(room.stderr().includes('摘要缓存写入失败（/nonexistent/state/cleanroom-layer-sha256.json）'), room.stderr());
-  assert.ok(room.stderr().includes('摘要缓存写入失败（/nonexistent/state/cleanroom-agy-sha256.json）'), room.stderr());
+  const stderr = await stopped(room);
+  assert.ok(stderr.includes('摘要缓存写入失败（/nonexistent/state/cleanroom-layer-sha256.json）'), stderr);
+  assert.ok(stderr.includes('摘要缓存写入失败（/nonexistent/state/cleanroom-agy-sha256.json）'), stderr);
 });
 
 test('a cache that cannot be read or renamed over is logged only: the layer whose digest is the one set is started', { timeout: 30000 }, async t => {
@@ -222,9 +229,10 @@ test('a cache that cannot be read or renamed over is logged only: the layer whos
   // A directory where the cache file is: reading it fails, and so does the rename over it.
   for (const name of ['cleanroom-layer-sha256.json', 'cleanroom-agy-sha256.json']) await mkdir(join(room.state, name));
   assert.ok((await room.open()).result.sessionId);
+  const stderr = await stopped(room);
   for (const name of ['cleanroom-layer-sha256.json', 'cleanroom-agy-sha256.json']) {
-    assert.ok(room.stderr().includes(`摘要缓存读取失败（${join(room.state, name)}）`), room.stderr());
-    assert.ok(room.stderr().includes(`摘要缓存写入失败（${join(room.state, name)}）`), room.stderr());
+    assert.ok(stderr.includes(`摘要缓存读取失败（${join(room.state, name)}）`), stderr);
+    assert.ok(stderr.includes(`摘要缓存写入失败（${join(room.state, name)}）`), stderr);
   }
 });
 
@@ -476,11 +484,12 @@ test('an opening agy answered is answered with the failure of an entry that ende
 
 // openRun alone, as above, offered no source: `end` has the entry exit with `code` (and the failure cleanroom.mjs records for it), and
 // `rest` reads what openRun says from then on (and how it ended, if by an error).
-async function piped(t) {
+async function piped(t, wrap = stdin => stdin) {
   const { openRun } = await import('../../../plugins/antigravity/friend-runtime.mjs');
   const directory = await mkdtemp(join(tmpdir(), 'agy-run-'));
-  const stdin = new PassThrough(), stdout = new PassThrough(), closed = Promise.withResolvers(), stop = new AbortController();
+  const stdin = wrap(new PassThrough()), stdout = new PassThrough(), closed = Promise.withResolvers(), stop = new AbortController();
   let run;
+  stdin.on('error', () => {});
   const native = await openRun({ directory, stop, signal: stop.signal, core: true, cleanroom: {}, remember: given => { run = given; },
     launch: async given => Object.assign(given, { child: { stdin, stdout }, closed: closed.promise }),
     forward: async () => { throw new Error('no source was offered'); } });
@@ -492,7 +501,7 @@ async function piped(t) {
   });
   const agy = createInterface({ input: stdin })[Symbol.asyncIterator]();
   return {
-    native,
+    native, cut: false,
     asked: async () => JSON.parse((await agy.next()).value),
     say: message => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'),
     next: async () => (await native.output.next()).value,
@@ -550,11 +559,92 @@ test('an initialize agy has not answered is answered once as the entry ends, eve
   assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message, frame.error?.data]), [[1, '净室会话失败：退出码 0', UNAVAILABLE]]);
 });
 
+// A write to an entry whose input is closed (EPIPE) fails nothing by itself: what was asked is answered with why as the entry ends.
+async function broken(t) {
+  const pipe = await piped(t, stdin => Object.assign(stdin, { write(data, encoding, done) {
+    if (!pipe.cut) return Writable.prototype.write.call(this, data, encoding, done);
+    (typeof encoding === 'function' ? encoding : done)(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    return false;
+  } }));
+  const started = pipe.initialize();
+  pipe.say({ id: (await pipe.asked()).id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  await started;
+  assert.equal((await pipe.next()).id, 1);
+  const opening = pipe.native.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: {} });
+  pipe.say({ id: (await pipe.asked()).id, result: { sessionId: 'agy-session', configOptions: [{ id: 'model', category: 'model', type: 'select' }] } });
+  await opening;
+  assert.equal((await pipe.next()).result.sessionId, 'agy-session');
+  pipe.cut = true;
+  return pipe;
+}
+
+test('a session/set_config_option written to an entry that is gone (EPIPE) is answered with the failure of the entry that ended', async t => {
+  const pipe = await broken(t);
+  await pipe.native.send({ jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId: 'agy-session', configId: 'model', value: 'other' } });
+  pipe.end(125, FAILED);
+  const { frames } = await pipe.rest();
+  assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message, frame.error?.data]), [[3, FAILED, UNAVAILABLE]]);
+});
+
+test('a session/prompt written to an entry that is gone (EPIPE) is answered as its session ended, and later writes fail no differently', async t => {
+  const pipe = await broken(t);
+  const prompt = id => pipe.native.send({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: 'agy-session', prompt: [{ type: 'text', text: 'hi' }] } });
+  await prompt(3);
+  await prompt(4);
+  pipe.end(125, FAILED);
+  const { frames } = await pipe.rest();
+  assert.deepEqual(frames.map(frame => [frame.id, frame.error?.message, frame.error?.data?._meta?.coda?.failure?.kind]),
+    [[3, FAILED, 'session_ended'], [4, FAILED, 'session_ended']]);
+});
+
+test('an entry that closed its input and stays running is ended within the time given: what was asked of it is answered with an error', { timeout: 30000 }, async t => {
+  const room = await cleanroom(t, 'close-stdin');
+  const { result: { sessionId } } = await room.open();
+  const began = performance.now();
+  room.send({ id: 3, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: 'hi' }] } });
+  // Not left waiting on an entry that no longer reads: well within the time it is given to wind its session up, to be killed past it.
+  const ended = await Promise.race([room.next(), delay(8000, undefined, { ref: false }).then(() => assert.fail('the prompt was not answered within 8 s'))]);
+  assert.ok(performance.now() - began < 8000);
+  assert.equal(ended.id, 3);
+  assert.match(ended.error.message, /^净室会话失败/);
+  assert.equal(ended.error.data._meta.coda.failure.kind, 'session_ended');
+});
+
+test('an entry that exited while a process of its own holds its stderr open is settled at its exit: what was asked of it is answered with an error', { timeout: 30000 }, async t => {
+  // The entry's input is closed (EPIPE), it is ended and exits (125); its stderr is held open for 5 s, past what is waited for here.
+  const room = await cleanroom(t, 'close-stdin-held');
+  const { result: { sessionId } } = await room.open();
+  room.send({ id: 3, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: 'hi' }] } });
+  const ended = await Promise.race([room.next(), delay(3000, undefined, { ref: false }).then(() => assert.fail('the prompt was not answered within 3 s'))]);
+  assert.equal(ended.id, 3);
+  assert.match(ended.error.message, /^净室会话失败/);
+  assert.equal(ended.error.data._meta.coda.failure.kind, 'session_ended');
+});
+
 test('a failure (125) after agy answered an opening whose tools it has not listed ends the wait for them and answers with its reason', { timeout: 30000 }, async t => {
   const room = await cleanroom(t, 'fail-unlisted', { env: WAIT });
   const opened = await room.open();
   assert.equal(opened.id, 2);
   assert.equal(opened.error.message, '净室会话失败：layer: guest load failed');
+  assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
+});
+
+test('an entry that exits 0 by itself before its session is open fails the opening at once with that reason, not as one that opened', { timeout: 30000 }, async t => {
+  // A wait for the tools short enough to end the test with the old answer (the tools not ready), where it would be one only the clock ends.
+  const room = await cleanroom(t, 'exit-unlisted', { env: { CODA_MCP_RETRY_BUDGET_MS: '3000' } });
+  const opened = await room.open();
+  assert.equal(opened.id, 2);
+  assert.equal(opened.result, undefined);
+  assert.equal(opened.error.message, '净室入口在会话就绪前退出：退出码 0');
+  assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
+});
+
+test('an entry that exits 0 right after answering an opening, its stderr held open past the wait for the tools, fails it, never opened', { timeout: 30000 }, async t => {
+  const room = await cleanroom(t, 'exit-held');
+  const opened = await room.open();
+  assert.equal(opened.id, 2);
+  assert.equal(opened.result, undefined);
+  assert.equal(opened.error.message, '净室入口在会话就绪前退出：退出码 0');
   assert.deepEqual(opened.error.data, { code: 'service_unavailable', effects: 'none' });
 });
 
@@ -633,7 +723,8 @@ test('an agy the gate did not verify starts as usual, and the entry logs that it
   const opened = await room.open();
   assert.ok(opened.result.sessionId);
   const { sha256 } = await room.record();
-  assert.ok(room.stderr().includes(`净室实验：agy 版本未经门禁验证（${room.agy}，SHA-256 ${sha256}）`), room.stderr());
+  const stderr = await stopped(room);
+  assert.ok(stderr.includes(`净室实验：agy 版本未经门禁验证（${room.agy}，SHA-256 ${sha256}）`), stderr);
 });
 
 test('the readiness probe and a launch refreshing the digest cache together never read it half written', async t => {
@@ -653,6 +744,40 @@ test('the readiness probe and a launch refreshing the digest cache together neve
   assert.match(JSON.parse(await readFile(cache, 'utf8')).sha256, /^[0-9a-f]{64}$/);
   // No temporary file of a write is left beside it.
   assert.deepEqual((await readdir(root)).sort(), ['cleanroom-agy-sha256.json', 'launch', 'readiness']);
+});
+
+test('a digest cache damaged (not parsed, or not in the form written) is logged as one that cannot be read, and is a miss: the digest is worked out again', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-damaged-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agy = join(root, 'agy'), cache = join(root, 'cache.json');
+  await writeFile(agy, 'one');
+  const sha256 = createHash('sha256').update('one').digest('hex');
+  const { size, mtimeMs, ino, ctimeMs } = await stat(agy);
+  const metadata = { path: agy, size, mtimeMs, ino, ctimeMs };
+  const warned = t.mock.method(console, 'warn', () => {});
+  const said = () => warned.mock.calls.map(call => call.arguments[0]).filter(line => line.startsWith(`净室实验：摘要缓存读取失败（${cache}）：`));
+  for (const [torn, reason] of [['', /JSON/], ['{"path":', /JSON/], ['not json', /JSON/], ['null', /格式不对/], ['[]', /格式不对/],
+    ['{}', /格式不对/], [JSON.stringify({ ...metadata, size: 'big', sha256 }), /格式不对/],
+    // Its metadata are the file's, so a digest that is none would be taken for the file's, and refuse a layer set right.
+    [JSON.stringify({ ...metadata, sha256: 'not a digest' }), /格式不对/],
+    // An array of one digest is taken for a string by a pattern: what a hit returns would be the array, and refuse a layer set right.
+    [JSON.stringify({ ...metadata, sha256: [sha256] }), /格式不对/]]) {
+    warned.mock.resetCalls();
+    await writeFile(cache, torn);
+    assert.equal(await agyDigest(agy, cache), sha256, torn);
+    assert.equal(said().length, 1, `${torn}: ${said()}`);
+    assert.match(said()[0], reason);
+    assert.deepEqual(JSON.parse(await readFile(cache, 'utf8')), { ...metadata, sha256 });
+  }
+  // A cache that is not there, one for another file and a good one say nothing.
+  warned.mock.resetCalls();
+  await rm(cache);
+  assert.equal(await agyDigest(agy, cache), sha256);
+  await writeFile(cache, JSON.stringify({ ...metadata, path: '/other/agy', sha256: 'f'.repeat(64) }));
+  assert.equal(await agyDigest(agy, cache), sha256);
+  assert.equal(await agyDigest(agy, cache), sha256);
+  assert.deepEqual(said(), []);
 });
 
 test('a digest cache that cannot be parsed is a miss: the digest is worked out again and the cache written whole', async t => {

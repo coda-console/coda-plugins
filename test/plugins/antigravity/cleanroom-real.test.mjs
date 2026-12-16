@@ -7,13 +7,15 @@
 // stand for that.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { adapter, checkOffer, fakeCore, fakeModel, initialize, prompt, sessionNew, systemText, TOOL, UNOFFERED } from './cleanroom-real-fixture.mjs';
+import { adapter, checkOffer, cleaned, fakeCore, fakeModel, initialize, layerGroups, prompt, reapLayers, registerLayers, sessionNew, systemText, TOOL, UNOFFERED } from './cleanroom-real-fixture.mjs';
 
 const agy = process.env.CODA_TEST_AGY, layer = process.env.CODA_TEST_AGY_CLEANROOM_LAYER;
 const skip = process.platform !== 'darwin' || process.arch !== 'arm64' || !agy || !layer
@@ -78,16 +80,95 @@ test('an adapter stuck past its deadline is ended with the wrapper it runs under
   const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const inner = async () => Number(await readFile(pidFile, 'utf8').catch(() => 0));
   t.after(async () => {
-    for (const pid of [one.child.pid, await inner()]) if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+    // The adapter's whole group (the wrapper and the adapter under it), whether or not it ever wrote its PID.
+    try { process.kill(-one.child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    await one.exited;
     await rm(root, { recursive: true, force: true });
   });
-  while (!await inner()) await delay(20);
+  // The adapter that never writes its PID fails the test here, cleaned up, not at its time limit with the wait still running.
+  for (const waited = performance.now(); !await inner();) {
+    if (performance.now() - waited > 5000) assert.fail(`the adapter wrote no PID to ${pidFile} within 5000 ms`);
+    await delay(20);
+  }
   const t0 = performance.now();
   await assert.rejects(one.close(300, 300), /not ended within 300 ms/);
   assert.ok(performance.now() - t0 < 5000, `${performance.now() - t0} ms`);
   const pid = await inner();
   for (let n = 0; n < 50 && alive(pid); n++) await delay(20);
   assert.deepEqual([alive(one.child.pid), alive(pid)], [false, false]);
+});
+
+test('a fake model with one endpoint that cannot listen closes the other before it fails', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-model-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const servers = () => process.getActiveResourcesInfo().filter(name => name === 'TCPServerWrap').length;
+  const before = servers();
+  // The relay's directory is not there: that one fails, the one on loopback listens.
+  await assert.rejects(fakeModel(join(root, 'none', 'relay.sock')), { syscall: 'listen' });
+  for (let n = 0; n < 50 && servers() > before; n++) await delay(20);
+  assert.equal(servers(), before);
+});
+
+test('the registered Layer groups of a directory are ended, a member left after its leader exited too; those of another are left', { timeout: 15_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-reap-'));
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // Whatever has been started is ended with its group (the leader's PID, with its member) and removed, however the test ends: a wait
+  // for a member that times out, or an assertion that fails, too.
+  const leaders = [];
+  t.after(async () => {
+    for (const leader of leaders) {
+      try { process.kill(-leader.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; }
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  // A stand-in for the entry's Layer (`layer agy-cleanroom … -home-parent <parent> …`), in a group of its own, deaf to SIGTERM, and
+  // with a member in that group whose command line says nothing of the Layer; its PID is written where `pids` reads it.
+  const layer = (parent, pidFile) => spawn(process.execPath, ['-e', `
+    const { spawn } = require('node:child_process');
+    const member = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+    require('node:fs').writeFileSync(process.argv[1], String(member.pid));
+    process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)`, pidFile, 'agy-cleanroom', '-home-parent', parent], { detached: true, stdio: 'ignore' });
+  const started = async (parent, name) => {
+    const pidFile = join(root, name), child = layer(parent, pidFile);
+    leaders.push(child);
+    for (const waited = performance.now(); !await readFile(pidFile, 'utf8').catch(() => '');) {
+      if (performance.now() - waited > 5000) assert.fail(`no member of ${name} within 5000 ms`);
+      await delay(20);
+    }
+    return { leader: child, member: Number(await readFile(pidFile, 'utf8')) };
+  };
+  const mine = await started(join(root, 'one', 'cleanroom'), 'one'), other = await started(join(root, 'two', 'cleanroom'), 'two');
+  const groups = layerGroups();
+  await registerLayers(groups, join(root, 'one'));
+  assert.deepEqual([...groups], [[join(root, 'one'), new Set([mine.leader.pid])]]);
+  // The leader exits (a group's leader is its PID), its member stays: no command line of it names the Layer any more.
+  process.kill(mine.leader.pid, 'SIGKILL');
+  await once(mine.leader, 'close');
+  assert.equal(alive(mine.member), true);
+  const afterwards = layerGroups();
+  await registerLayers(afterwards, join(root, 'one'));
+  assert.equal(afterwards.size, 0);
+  reapLayers(groups, join(root, 'one'));
+  for (let n = 0; n < 50 && alive(mine.member); n++) await delay(20);
+  assert.deepEqual([alive(mine.member), alive(other.member), alive(other.leader.pid)], [false, true, true]);
+  assert.equal(groups.size, 0);
+  // Nothing of a directory is left to end the second time.
+  reapLayers(groups, join(root, 'one'));
+});
+
+test('every step of a cleanup is done, whichever fails, and the first failure of all (the work\'s own if it failed) is the one thrown', async () => {
+  const done = [];
+  const step = (name, failure) => async () => { done.push(name); if (failure) throw failure; };
+  const [first, second, work] = [new Error('first step'), new Error('second step'), new Error('work')];
+  await assert.rejects(cleaned(async () => 1, step('a', first), step('b'), step('c', second)), first);
+  assert.deepEqual(done.splice(0), ['a', 'b', 'c']);
+  await assert.rejects(cleaned(async () => { throw work; }, step('a', first), step('b')), work);
+  assert.deepEqual(done.splice(0), ['a', 'b']);
+  // A step that throws as it is called, not as it is awaited, does not stop the others either.
+  await assert.rejects(cleaned(async () => 1, () => { throw first; }, step('b')), first);
+  assert.deepEqual(done.splice(0), ['b']);
+  assert.equal(await cleaned(async () => 'value', step('a'), step('b')), 'value');
+  assert.deepEqual(done.splice(0), ['a', 'b']);
 });
 
 // A machine of the test's own: the fake model behind a relay socket, the fake Core, the isolated directory Core keeps for the

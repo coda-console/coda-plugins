@@ -12,7 +12,7 @@ import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { agyDigest, gateVerified, GUEST_CWD, launchCleanroom, layerRefusal, stopCleanroom, UNVERIFIED } from './agent/cleanroom.mjs';
 import { endedError } from './agent/exit.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
-import { cleanFiles, eagerTools, killSealed, launchSealed, listedWhole, prepare, readLogin as readCredential, required, retryBudget, rpc,
+import { cleanFiles, eagerTools, entryGone, killSealed, launchSealed, listedWhole, prepare, readLogin as readCredential, required, retryBudget, rpc,
   sealedCapabilities, sealedMessages, sendFrame, sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
@@ -136,6 +136,10 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
   run.turns = turnState(run);
   run.flush = []; // notices a new prompt let go of, to be passed on before the next message of agy
   remember(run);
+  run.endCleanroom = () => stopCleanroom(run, true);
+  // The clean room entry's process has exited, or the time to end it ran out (cleanroom.mjs): what was asked of it is settled then, not
+  // when its stderr closes (a process of its own may hold that open for ever).
+  run.over = Promise.withResolvers();
   run.started.promise.catch(() => {});
   const release = () => {
     run.router?.close();
@@ -235,7 +239,8 @@ export async function openRun({ directory, stop, signal: live, grant, forward, c
         // The clean room entry ended by itself, whatever its exit code: what agy was asked and did not answer is answered once with
         // why, a prompt as its session ended (as the local entry does), anything else as an unavailability. With nothing asked a
         // failed run fails.
-        if (run.cleanroom && !live.aborted && await run.closed) {
+        if (run.cleanroom && !live.aborted) {
+          await Promise.race([run.closed, run.over.promise]);
           const failure = run.failure ?? '净室会话失败：退出码 0';
           const unavailable = { code: -32603, message: failure, data: { code: 'service_unavailable', effects: 'none' } };
           const answers = [...[...run.inflight.values()].map(id => [id, unavailable]), ...run.unanswered.map(id => [id, endedError(failure)])];
@@ -437,7 +442,7 @@ async function input(run, value) {
 async function send(run, message, answerTo = message.id) {
   run.signal.throwIfAborted();
   if (Object.hasOwn(message, 'id')) run.inflight.set(message.id, answerTo);
-  return sendFrame(run.child.stdin, message);
+  return sendFrame(run.child.stdin, message).catch(error => { if (!entryGone(run, error)) throw error; });
 }
 
 // Whether the tools of every service in agy's configuration have been listed to it, within `run.readyMs` (false: not in time).

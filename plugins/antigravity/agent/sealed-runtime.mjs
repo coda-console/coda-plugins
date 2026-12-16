@@ -147,6 +147,15 @@ export const sendFrame = (stream, message) => new Promise((resolve, reject) => {
   stream.write(JSON.stringify(message) + '\n', error => error ? reject(error) : resolve());
 });
 
+// A write the clean room entry (`run.cleanroom`) is no longer there to take (its input closed, EPIPE) fails nothing by itself: what was
+// asked stays in flight (or its prompt pending) and is answered with why as the entry ends, as for any other end of it. Its input
+// gone, the entry is ended (`run.endEntry`, once, bounded: openRun) so that it does end, though its process may stay.
+export function entryGone(run, error) {
+  if (!run.cleanroom || !['EPIPE', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END'].includes(error.code)) return false;
+  run.endEntry ??= run.endCleanroom();
+  return true;
+}
+
 export function sealedCapabilities(result) {
   const capabilities = result.agentCapabilities ??= {};
   capabilities.loadSession = true;
@@ -168,7 +177,8 @@ export async function* sealedMessages(run, maxBytes, refusal) {
       for (const held of screened.before) yield held;
       if (!screened.keep) continue;
       if (value.method && Object.hasOwn(value, 'id')) {
-        await sendFrame(run.child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } });
+        await sendFrame(run.child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } })
+          .catch(error => { if (!entryGone(run, error)) throw error; });
         continue;
       }
       yield value;
@@ -194,6 +204,7 @@ export async function sendPrompt(run, id, sessionId, prompt) {
     if (run.workspaceMode === 'off') prompt = prompt.flatMap(literalBlocks);
     await sendFrame(run.child.stdin, { ...rpc, id, method: 'session/prompt', params: { sessionId, prompt } });
   } catch (error) {
+    if (entryGone(run, error)) return;
     run.turns.abandon(id);
     throw error;
   }

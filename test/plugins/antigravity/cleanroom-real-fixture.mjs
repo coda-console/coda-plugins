@@ -1,11 +1,14 @@
 // The offline fixture of the clean room's acceptance on a Mac with HVF (cleanroom-real.test.mjs) and of the release gate's
 // comparison (scripts/antigravity-cleanroom-gate.mjs): a fake Gemini upstream, a fake Core MCP granting one tool, and the Core
 // isolated entry run as Core runs it. No real model, account, token or keychain is used.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export const ENTRY = fileURLToPath(new URL('../../../plugins/antigravity/agent/isolated-entry.mjs', import.meta.url));
 // The Core isolated entry with the experiment off, launching agy as it does now, on the fake model (cleanroom-bench-entry.mjs).
@@ -43,11 +46,57 @@ export async function fakeModel(relay) {
     response.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${JSON.stringify(answer)}\r\n\r\n`);
   };
   const servers = [createServer(handler), createServer(handler)];
+  const close = () => { for (const server of servers) { server.closeAllConnections(); server.close(); } };
   servers[0].listen(relay);
   servers[1].listen(0, '127.0.0.1');
-  await Promise.all(servers.map(server => once(server, 'listening')));
-  return { bodies, url: `http://127.0.0.1:${servers[1].address().port}`,
-    close() { for (const server of servers) { server.closeAllConnections(); server.close(); } } };
+  // One that cannot listen leaves no other listening: those that did are closed before the failure is thrown.
+  const settled = await Promise.allSettled(servers.map(server => once(server, 'listening')));
+  const failed = settled.find(result => result.status === 'rejected');
+  if (failed) {
+    close();
+    throw failed.reason;
+  }
+  return { bodies, url: `http://127.0.0.1:${servers[1].address().port}`, close };
+}
+
+// The process groups of the clean room entries (`layer agy-cleanroom`) started under each directory, as `registerLayers` found them: a
+// Map of the directory to a Set of their PGIDs. An adapter killed or stuck leaves its Layer running in a group of its own, out of reach
+// of a signal to the adapter's.
+export const layerGroups = () => new Map();
+
+// Registers the groups of the entries whose HOME parent is under `directory`, while their leaders (whose command line says so) run: the
+// members of a group have no such command line, and are found by the group afterwards. Asked without blocking, for the sake of the
+// timing of the cycles that run beside it.
+export async function registerLayers(groups, directory) {
+  const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,pgid=,command='], { maxBuffer: 64 * 1024 * 1024 });
+  for (const line of stdout.split('\n')) {
+    const found = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (found && found[3].includes(' agy-cleanroom ') && found[3].includes(` -home-parent ${directory}`)) {
+      if (!groups.has(directory)) groups.set(directory, new Set());
+      groups.get(directory).add(Number(found[2]));
+    }
+  }
+}
+
+// Ends the registered groups (those of `directory`, or all) with SIGKILL, whether or not their leaders are still there, and forgets them.
+// A group with no live process left is no error (macOS says EPERM of one whose members are all zombies).
+export function reapLayers(groups, directory) {
+  for (const [key, pgids] of [...groups]) {
+    if (directory !== undefined && key !== directory) continue;
+    for (const pgid of pgids) {
+      try { process.kill(-pgid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; }
+    }
+    groups.delete(key);
+  }
+}
+
+// `work`, then every one of `steps` however `work` and the steps before went: the first failure of all, `work`'s if it failed, is the
+// one thrown; the value of `work` is returned otherwise.
+export async function cleaned(work, ...steps) {
+  const outcome = await work().then(value => ({ value }), error => ({ error }));
+  for (const step of steps) await Promise.resolve().then(step).catch(error => { if (!('error' in outcome)) outcome.error = error; });
+  if ('error' in outcome) throw outcome.error;
+  return outcome.value;
 }
 
 // Core's MCP callback (CODA_ISOLATED_MCP) for the session: its root lists TOOL and UNOFFERED, and rules on each call as Core does.

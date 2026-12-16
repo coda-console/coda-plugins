@@ -42,6 +42,7 @@ export function cleanroomSettings(env, cache, layerCache) {
     relay: settings['antigravity.cleanroomModelRelay'] || '', cache, layerCache };
 }
 
+export const EXITED_UNREADY = '净室入口在会话就绪前退出：退出码 0';
 export const LAYER_PATH_UNSET = '未设置 Layer 路径';
 export const LAYER_UNSET = '未设置 Layer 摘要';
 export const LAYER_MISMATCH = 'Layer 摘要不符';
@@ -70,9 +71,13 @@ export async function layerRefusal({ layer, layerSha256: expected, layerCache })
 
 const NOT_REGULAR = 'NOT_REGULAR';
 
+// A cache as agyDigest writes it: anything else (not an object, a field missing or of another type) is a cache that is damaged.
+const wellFormed = cached => typeof cached?.path === 'string' && ['size', 'mtimeMs', 'ino', 'ctimeMs'].every(key => Number.isFinite(cached[key]))
+  && typeof cached.sha256 === 'string' && /^[0-9a-f]{64}$/.test(cached.sha256);
+
 // agy's (or the Layer's: each in a cache file of its own) whole-file SHA-256, worked out again only when its size, mtime, inode or
 // ctime is not the one `cacheFile` was written for (a file replaced, or written over in place, with its size and mtime kept). A cache
-// that is not there or cannot be parsed is a miss. Its metadata and the content come from one open file, never from two lookups of
+// that is not there, cannot be parsed or is not in the form written is a miss (the last two are logged as a cache that cannot be read). Its metadata and the content come from one open file, never from two lookups of
 // the path (a link pointed elsewhere between them), and what is written is not kept if the metadata changed while it was read. The
 // plugin process (its readiness) and the entries (their launches) refresh it at once: it is written whole, to a file of its own beside
 // it renamed over it. A cache that cannot be read, written or cleaned up after is logged, and the digest is the same: only the file
@@ -85,8 +90,12 @@ export async function agyDigest(path, cacheFile) {
     if (!stats.isFile()) throw Object.assign(new Error(`${path} 不是普通文件`), { code: NOT_REGULAR });
     const { size, mtimeMs, ino, ctimeMs } = stats;
     let cached;
-    try { cached = JSON.parse(await readFile(cacheFile, 'utf8')); } catch (error) {
-      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) console.warn(`净室实验：摘要缓存读取失败（${cacheFile}）：${error.message}`);
+    try {
+      cached = JSON.parse(await readFile(cacheFile, 'utf8'));
+      if (!wellFormed(cached)) throw new Error('格式不对');
+    } catch (error) {
+      cached = undefined;
+      if (error.code !== 'ENOENT') console.warn(`净室实验：摘要缓存读取失败（${cacheFile}）：${error.message}`);
     }
     if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino && cached.ctimeMs === ctimeMs) return cached.sha256;
     const hash = createHash('sha256');
@@ -157,10 +166,20 @@ export async function launchCleanroom(run, agy) {
   child.stdin.on('error', () => {});
   child.stderr.setEncoding('utf8').on('data', text => { run.stderr = (run.stderr + text).slice(-64 * 1024); });
   // Why the entry ended, if it failed (`run.failure`): a wait for the tools ends with it at once, and what agy was asked and did not
-  // answer is answered with it (openRun).
-  run.closed = new Promise(resolve => child.once('close', (code, signal) => {
-    run.failure = cleanroomFailure({ code, signal }, run.stderr);
+  // answer is answered with it (openRun). An entry that ended by itself before the session was opened has failed, with whatever exit
+  // code (0 too).
+  const ended = (code, signal) => {
+    run.failure = cleanroomFailure({ code, signal }, run.stderr) ?? (code === 0 && !run.selected && !run.signal.aborted ? EXITED_UNREADY : null);
     if (run.failure) failTools(run, run.failure);
+  };
+  // Its exit already stops any opening from being let go as ready: a process of its own may hold its stderr open long after, and
+  // its close (the stderr whole) is what tells the reason.
+  child.once('exit', (code, signal) => {
+    ended(code, signal);
+    run.over.resolve();
+  });
+  run.closed = new Promise(resolve => child.once('close', (code, signal) => {
+    ended(code, signal);
     resolve({ code, signal });
   }));
   await new Promise((resolve, reject) => {
@@ -170,15 +189,18 @@ export async function launchCleanroom(run, agy) {
 }
 
 // The entry asked to end as its launcher stops: its input closed (agy's EOF), then SIGTERM, each given GRACE_MS to wind the session
-// up in (its HOME removed, its audit ended); only then is it killed.
-export async function stopCleanroom(run) {
+// up in (its HOME removed, its audit ended); only then is it killed. One whose input is already gone (`gone`, a write to it gave EPIPE)
+// has no EOF to wait on: it is sent SIGTERM at once. Its process exited, or the kill sent: what was asked of it is settled (`run.over`).
+// Its stderr closing, which a process of its own may hold open, is waited for by neither.
+export async function stopCleanroom(run, gone = false) {
   const { child } = run;
   if (!child?.pid) return;
   child.stdin.end();
   for (const [target, signal] of [[child.pid, 'SIGTERM'], [-child.pid, 'SIGKILL']]) {
-    if (await Promise.race([run.closed.then(() => true), delay(GRACE_MS, false, { ref: false })])) return;
+    if (await Promise.race([run.closed.then(() => true), run.over.promise.then(() => true), delay(gone && signal === 'SIGTERM' ? 0 : GRACE_MS, false, { ref: false })])) return;
     try { process.kill(target, signal); } catch {}
   }
+  run.over.resolve();
 }
 
 // The run's tools will not be listed to agy (a wait for them, as an opening's, fails at once); once they have been, nothing changes.
