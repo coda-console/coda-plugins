@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Budget, DEFAULTS } from './lib/budget.mjs';
 import { Engine, locateEngine } from './lib/engine.mjs';
@@ -133,12 +134,24 @@ export class Observe {
   onEngineRestart(listener) { return this.engine.onRestart(listener); }
 }
 
+// 清单里 contributes.views 声明的视图 ID：宿主打开带 main 的插件视图时，只认模块经 coda.views.register 登记过的处理者，没登记就拒绝（view_failed）。
+// 页面只走 window.coda 的授权桥（list、query），不靠处理者下发 message 或 collection，所以处理者的 open 是空的。
+const viewIds = () => JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).contributes.views.map(view => view.id);
+
 let observe;
+let views = [];
+const releaseViews = () => {
+  for (const view of views) view.dispose();
+  views = [];
+};
 export async function activate(coda) {
+  await deactivate();
+  views = viewIds().map(id => coda.views.register(id, { open() {} }));
   observe = new Observe(coda);
-  await observe.start();
+  try { await observe.start(); } catch (error) { releaseViews(); throw error; }
 }
 export function deactivate() {
+  releaseViews();
   const current = observe;
   observe = null;
   return current?.stop();

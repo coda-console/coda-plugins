@@ -322,7 +322,7 @@ observe 用同一个辅助库上报自己，生产方身份固定为 `observe`�
 
 ### 看板
 
-`contributes.views` 的 `page`（单独一页）与 `side`（会话旁）指向同一个 `view/index.html`，只用 `window.coda.list` 与 `window.coda.query` 走 `observe/query@1`：状态卡（含暂停原因）、涨幅排行、可选指标的预置图（纯 SVG：`value` 连成线，`gap` 画浅色竖条，`undefined` 画空心圆，缺口不当 0）、自由表达式输入框。页面里没有引擎的地址与凭据；单列布局，手机宽度（约 360pt）下可用。
+`contributes.views` 的 `page`（单独一页）与 `side`（会话旁）指向同一个 `view/index.html`，只用 `window.coda.list` 与 `window.coda.query` 走 `observe/query@1`：状态卡（含暂停原因）、涨幅排行、可选指标的预置图（纯 SVG：`value` 连成线，`gap` 画浅色竖条，`undefined` 画空心圆，缺口不当 0）、自由表达式输入框。模块在激活时按清单的 `contributes.views` 逐个调 `coda.views.register` 登记这两个视图（宿主只认登记过的处理者，页面不靠处理者下发数据，处理者的 `open` 为空），停用时释放。页面里没有引擎的地址与凭据；单列布局，手机宽度（约 360pt）下可用。
 
 ## 状态目录
 
