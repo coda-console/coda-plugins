@@ -1,0 +1,31 @@
+// 可分享的原生模型服务（lib/model-targets.mjs）与清单：好友模型分享只走宿主原生一条路，好友插件不再声明模型桥、通知种类或好友流。
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import { MODEL_APIS, targets } from '../../../plugins/friends/lib/model-targets.mjs';
+
+const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
+const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', A = '3b8e1c52-1f0a-4f6e-9d7c-2a5b8c9d0e1f', B = '7d2a4c1e-0b3f-4a5d-8e6c-1f2a3b4c5d6e';
+const C = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f', D = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages';
+
+test('清单：没有 friends/model-share@1 协议、实现与好友流，没有保留种类 friends/model-use-notice，不读 model-router/source@1；宿主须 Level 80', () => {
+  const text = JSON.stringify(manifest);
+  assert.ok(!text.includes('friends/model-share@1'));
+  assert.ok(!text.includes('friends/model-use-notice'));
+  assert.ok(!text.includes('model-router/source@1'));
+  assert.equal(manifest.engines.coda, 80);
+});
+
+test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic 三种接口，持有机记为 holder，不带地址与 Key', async () => {
+  const leaf = (kind, id, owner, more = {}) => ({ kind, id, name: `models/s-${id.slice(0, 4)}`, owner, location: 'Mac Studio', ref: 'magpie/x', title: `服务 ${kind}`,
+    url: 'http://127.0.0.1:9/v1', path: '/v1', stamp: 's', local: false, offline: false, heardAt: 1, ...more });
+  const coda = { modelServices: { listPhysical: async () => [leaf(CHAT, C, HOLDER), leaf(RESPONSES, A, HOLDER, { offline: true }), leaf(ANTHROPIC, B, HOLDER, { local: true }),
+    leaf('gemini-generate', D, HOLDER)] } };
+  const listed = await targets(coda);
+  assert.deepEqual(MODEL_APIS, [CHAT, RESPONSES, ANTHROPIC]);
+  assert.deepEqual(listed.map(one => [one.kind, one.id, one.holder, one.offline, one.local]),
+    [[CHAT, C, HOLDER, false, false], [RESPONSES, A, HOLDER, true, false], [ANTHROPIC, B, HOLDER, false, true]]);
+  assert.deepEqual(Object.keys(listed[0]).sort(), ['holder', 'id', 'kind', 'local', 'location', 'name', 'offline', 'ref', 'title']);
+  assert.ok(!JSON.stringify(listed).includes('127.0.0.1'), '不带地址');
+});

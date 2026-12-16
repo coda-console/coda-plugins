@@ -303,10 +303,9 @@ export function createShareForm(env) {
   // 模型的型号范围草稿：`mode` 是 all（全部型号）或 some（指定型号），`picked` 是选中的型号 ID；`ids` 是读到的型号列表（读之前为 null），
   // 读不到（`idsError`）或列表为空时退为手动填写（`text`，每行一个）。
   const modelDraft = picked => ({ mode: picked.length ? 'some' : 'all', picked, ids: null, idsError: null, text: picked.join('\n') });
-  // 读一项原生服务的型号列表（model-adapter.modelIds）；来源记录只按全部型号授权，不读。读回来这张表单、这份草稿还在才重画。
-  function loadModels(mine, { kind, id, holder }) {
+  // 读一项原生服务的型号列表（model-adapter.modelIds）。读回来这张表单、这份草稿还在才重画。
+  function loadModels(mine, { id, holder }) {
     const draft = mine.model;
-    if (!models.MODEL_APIS.includes(kind)) return;
     models.modelIds(coda, { id, holder }).then(ids => { draft.ids = ids; }, error => { draft.idsError = error.message; })
       .then(() => { if (f !== mine || mine.model !== draft || locked()) return; drawConfig(); update(); });
   }
@@ -359,7 +358,7 @@ export function createShareForm(env) {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
-    // 模型：空间里三种接口的原生模型服务与 model-router/source@1 的 Anthropic 来源；一条也没有不算读取故障，只在筛到「模型」时说明。
+    // 模型：空间里三种接口的原生模型服务；一条也没有不算读取故障，只在筛到「模型」时说明。
     // 原生服务的持有机不在这一页的成员里的，经空间机器目录核对后由页面补进成员（env.join）。
     models.targets(members, ask, coda, env.join).then(take(({ targets, hint, problems }) => {
       catalog.model = targets; catalog.modelHint = hint;
@@ -476,18 +475,15 @@ export function createShareForm(env) {
       f.dirEditor?.node);
   }
 
-  // 模型的目标（kind、id、持有机）：签发时是选定的服务，改范围时是这份授权的资源。
-  const modelTarget = () => (f.mode === 'grant' ? { kind: f.resource.raw.kind, id: f.resource.id, holder: f.resource.holder } : f.row.resource);
-  // 型号范围一段：「全部型号」与「指定型号」；签不了按型号的（来源记录、读到持有机是 Level 79）禁用「指定型号」并写明原因。指定型号时从读到的型号列表多选，
-  // 读不到或列表为空就退为手动填写型号 ID（保留已预填的）。
+  // 型号范围一段：「全部型号」与「指定型号」。指定型号时从读到的型号列表多选，读不到或列表为空就退为手动填写型号 ID（保留已预填的）。
   function modelConfig() {
-    const m = f.model, target = modelTarget(), blocked = models.scopeBlocked(target.kind, target.holder), frozen = locked();
+    const m = f.model, frozen = locked();
     const option = (mode, label, note, off) => h('label', { class: `opt${m.mode === mode ? ' on' : ''}${off ? ' off' : ''}` },
       h('input', { type: 'radio', name: 'model-scope', checked: m.mode === mode, disabled: off || frozen, onchange: () => { edit(); m.mode = mode; f.problem = null; drawConfig(); update(); } }),
       h('span', { class: 'g-info' }, h('span', { class: 'g-name' }, label), h('span', { class: 'g-sub' }, note)));
     const manual = m.idsError !== null || m.ids?.length === 0;
     const toggle = id => e => { edit(); m.picked = e.target.checked ? [...m.picked, id] : m.picked.filter(one => one !== id); update(); };
-    const list = m.mode !== 'some' || blocked ? null
+    const list = m.mode !== 'some' ? null
       : manual ? h('div', {}, h('p', { class: 'hint' }, `${m.idsError ? `读不到这个服务的型号列表（${m.idsError}）` : '这个服务没有列出型号'}：请手动填写型号 ID，每行一个`),
         Object.assign(h('textarea', { 'aria-label': '型号 ID', rows: '4', autocomplete: 'off', spellcheck: 'false', disabled: frozen,
           oninput: e => { edit(); m.text = e.target.value; m.picked = m.text.split('\n').map(line => line.trim()).filter(Boolean); update(); } }), { value: m.text }))
@@ -495,14 +491,11 @@ export function createShareForm(env) {
         : h('div', { class: 'opts', role: 'group', 'aria-label': '型号' }, [...m.picked.filter(id => !m.ids.includes(id)), ...m.ids].map(id => h('label', { class: 'opt' },
           h('input', { type: 'checkbox', checked: m.picked.includes(id), disabled: frozen, onchange: toggle(id) }), h('span', { class: 'g-name mono' }, id))));
     return [h('h4', { class: 'sub-head' }, '型号'), h('div', { class: 'opts', role: 'radiogroup', 'aria-label': '型号范围' },
-      option('all', '全部型号', 'TA 能调这个服务的全部型号'), option('some', '指定型号', blocked ?? 'TA 只能调选中的型号，别的型号持有机直接拒绝', Boolean(blocked))), list];
+      option('all', '全部型号', 'TA 能调这个服务的全部型号'), option('some', '指定型号', 'TA 只能调选中的型号，别的型号持有机直接拒绝')), list];
   }
-  // 这次写的型号范围：`conditions`（{} 或 { models }；签不了按型号的、或全部型号按 Level 79 重签的（`bare`）不带）与摘要，或 { problem }。
-  // 指定型号从不改成全部型号：签不了就是问题。
+  // 这次写的型号范围：`conditions`（{} 或 { models }）与摘要，或 { problem }。
   function modelScope() {
-    const target = modelTarget(), blocked = models.scopeBlocked(target.kind, target.holder), { mode, picked, bare } = f.model;
-    if (blocked && mode === 'some') return { problem: blocked };
-    if (mode === 'all' && (blocked || bare)) return { scope: '调用模型 · 全部型号' };
+    const { mode, picked } = f.model;
     if (mode === 'all') return { conditions: {}, scope: '调用模型 · 全部型号' };
     const problem = models.modelsProblem(picked);
     return problem ? { problem } : { conditions: { models: [...picked] }, scope: `调用模型 · ${picked.length > 3 ? `${picked.length} 个型号` : picked.join('、')}` };
@@ -571,7 +564,7 @@ export function createShareForm(env) {
         look: pending => sessions.lookup({ member, requestId: pending.requestId, v2: true }, ask, coda) };
     }
     // 模型授权的正本在服务所在的持有机（coda/resource-grant@1，可以没装好友插件），只授给个人好友的根身份；结果不明的按原 requestId 重发，超窗只查回。
-    // 原生服务带型号范围（conditions），来源记录与旧宿主不带。
+    // 一律带型号范围（conditions）。
     if (type === 'model') {
       const member = memberById(r.holder), root = sessions.personRoot(friend);
       if (!member) return { problem: '找不到这个模型服务所在的电脑' };
@@ -580,9 +573,9 @@ export function createShareForm(env) {
       if (!root) return { problem: models.PERSON_REQUIRED };
       const { problem, conditions, scope } = modelScope();
       if (problem) return { problem };
-      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id }, ...(conditions ? { conditions } : {}) }, scope, autoRetry: true,
-        send: body => models.grant({ member, members, friend, target: { kind: r.raw.kind, id: r.id, name: r.name }, conditions, requestId: body.requestId }, ask, coda),
-        look: pending => models.lookup({ member, requestId: pending.requestId, issued: { members, friend, name: r.name } }, ask, coda) };
+      return { type, member, operation: 'models.grant', input: { subject: { kind: 'rootAuthor', key: root }, target: { kind: r.raw.kind, id: r.id }, conditions }, scope, autoRetry: true,
+        send: body => models.grant({ member, friend, target: { kind: r.raw.kind, id: r.id }, conditions, requestId: body.requestId }, coda),
+        look: pending => models.lookup({ member, requestId: pending.requestId, issued: true }, ask, coda) };
     }
     const { member, why } = gatewayOf(friend, type);
     if (!member) return { problem: why };
@@ -652,22 +645,19 @@ export function createShareForm(env) {
   // 写有了结果：成功关表单；明确拒绝写出原因、留着表单可改；结果不明的留着这笔写的状态与「查回」。
   function settle(entry) {
     const { state } = entry.pending;
-    // 模型授权已落盘、却没发通知（持有机上已撤或过期、核对不了、没有可用的网关）：表单留着如实写出原因，只能关闭。
+    // 模型授权已落盘、却核对不成（持有机上已撤或过期、核对不了）：表单留着如实写出原因，只能关闭。
     // 带 `info` 的（模型授权成了，写明好友那边怎么用）：表单留着显示它，只能关闭；带 `notice` 的优先写原因。
     const outcome = entry.pending.outcome;
     if (state === 'done' && !outcome?.notice && !outcome?.info) { f.succeeded = true; close(); return; }
     if (state === 'done') Object.assign(f, { succeeded: true, settled: true, entry: null, ...(outcome.notice ? { problem: { text: outcome.notice } } : { notice: outcome.info }) });
-    // 全部型号带 {} 被不确定的持有机（没有只读信号）答 invalid_input：Level 80 不会因 {} 拒绝，可能是不认条件的 Level 79，不带 conditions 重签一次
-    // （范围不变；这次成了，回执就是 Level 79 的信号）。指定型号被拒绝照常写出原因，不改范围重签；也不因此把整台记成旧宿主。
-    else if (state === 'failed' && unsureBare(entry.error)) { f.model.bare = true; f.entry = null; submit(); return; }
+    // 持有机明确答不能附 conditions（低于 Level 80）：全部、指定型号都写版本太旧；别的输入错误照常写出原因。也不因此把整台记成旧宿主。
+    else if (state === 'failed' && f.resource?.type === 'model' && models.conditionsUnsupported(entry.error)) { f.problem = { text: models.OLD_HOST }; f.entry = null; }
     else if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
     drawWho(); drawResource(); drawConfig();
     update();
   }
   function close() { if (f && !dialog.busy()) dialogs.close(dialog); }
-  const unsureBare = error => f.mode === 'grant' && f.resource?.type === 'model' && f.model.mode === 'all' && !f.model.bare && models.MODEL_APIS.includes(f.resource.raw.kind)
-    && models.hostScope(f.resource.holder) === null && error?.code === 'invalid_input' && error.effects === 'none';
 
   return {
     dialog, open, edited: () => f?.edited,
