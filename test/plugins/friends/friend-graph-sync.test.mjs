@@ -146,10 +146,7 @@ function world(t) {
         return { dispose: () => watchers.delete(w) };
       },
       query: (target, op, input, options) => remote(self, target, op, input, options),
-      async call(target, op, input, options) {
-        if (op === 'commit-friend-facts') throw error('unsupported', '旧宿主');
-        return remote(self, target, op, input, options);
-      },
+      call: (target, op, input, options) => remote(self, target, op, input, options),
       openTunnel: options => dial(self, options),
     };
     const path = dir ? mkdtempSync(join(tmpdir(), 'graph-sync-')) : undefined;
@@ -249,6 +246,26 @@ const sameHeads = async (a, b) => {
   const [x, y] = await Promise.all([a.heads(), b.heads()]);
   return JSON.stringify(x.map(headText).sort()) === JSON.stringify(y.map(headText).sort());
 };
+
+for (const supported of [true, false]) test('direct write with graph-intake ' + (supported ? 'present' : 'absent'), async t => {
+  const node = await world(t).node({ space: 'S', machine: machineKey('a1') });
+  const call = t.mock.method(node.coda, 'call', async (_, op, input) => {
+    assert.equal(op, 'commit-friend-facts');
+    if (!supported) throw error('unsupported', '没有这项操作', { effects: 'none' });
+    return { tx: input.tx, seq: input.seq, state: input.phase === 'begin' ? 'blocked' : 'ready' };
+  });
+  node.setAccord({ root: A });
+  const record = claim(A, B, 1, X);
+  assert.deepEqual(await node.push([record, record]), ['stored', 'known']);
+  assert.deepEqual(await node.facts(), [record, record]);
+  assert.equal(call.mock.callCount(), 0);
+});
+
+test('graph-sync returns 404 for /pair', async t => {
+  const node = await world(t).node({ space: 'S', machine: machineKey('a1'), root: A });
+  const response = await node.request(unsignedEnvelope('scan', { expectedRoot: A, peer: B, cursor: null, limit: 32 }), { path: '/pair' });
+  assert.equal(response.status, 404);
+});
 
 test('native graph-sync: the owner pushes as author (quota and own records only), scans, fetches; responses carry the wire envelope and headers', async t => {
   const w = world(t);
@@ -700,7 +717,6 @@ async function replicaOnly(t, query, local = []) {
     watch: async (kind, cb) => { watcher = cb; return { dispose() {} }; },
     query,
     call: async (...args) => {
-      if (args[1] === 'commit-friend-facts') throw error('unsupported', '旧宿主');
       pushes.push(args);
       return { results: args[2].items.map(() => 'stored') };
     },

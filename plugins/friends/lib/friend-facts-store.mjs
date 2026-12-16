@@ -4,12 +4,12 @@
 //   claim    每个 (author, peer) 一条当前声明（含 {"roundId": null} 清空），id = peer；
 //   reserve  每个 (author, peer, roundId) 一条已接纳的非空 claim 原始记录，id = "<peer>/<roundId>"：只为关轮预留槽位，折叠不读它；
 //   close    每个 (author, peer, roundId) 一条永久墓碑，id 同上；落库时同事务删掉本作者同 id 的 reserve。
-// 每个作者的占用 used = 三层键数之和，配额 quota（默认 1024）拦本人和寄宿作者提交的 claim 新增键（寄宿不计墓碑）；
+// 每个作者的占用 used = 三层键数之和，配额 quota（默认 1024）只拦本人直接提交（source = "author"）的 claim 新增键；
 // 已认证节点转带的（source = "replica"）照收，保证分区恢复后确定性收敛；close 不受配额限制。
 // 同步：scan 按 (lane, author, id) ASCII 升序分页列 Head，fetch 按完整 Head 取原始记录，push 在单个事务里逐条接纳。
 // epoch 建库时随机生成并落盘，写入不变（fetch 按它与完整 Head 核对）；meta 里的修订号 rev 在 push 有一条 stored 时同事务加 1。
 // 游标绑定 epoch、rev、范围与位置，对不上一律 { reset: true }：翻页途中 heads 有任何实际变更，续扫就要从头来，不会漏掉游标之前的新事实。
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -77,7 +77,6 @@ function initialize(db, served, quota) {
       throw e;
     }
   };
-  const pending = () => JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'pending'").get()?.value ?? 'null');
   const epoch = tx(() => {
     const version = Number(db.prepare('PRAGMA user_version').get().user_version);
     if (version > MIGRATIONS.length) throw refuse('corrupt', `好友事实库的版本 ${version} 比本插件新，停止使用`);
@@ -85,8 +84,8 @@ function initialize(db, served, quota) {
     db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('epoch', ?)").run(randomBytes(16).toString('hex'));
     db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0')");
-    // v1 的 meta 可直接扩展，旧库保留 epoch、rev 和全部 Head。
-    db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')");
+    // 旧版预览只记对端名单，提交时则已将事实和标记原子写入。两种状态都以 heads 为准。
+    db.exec("DELETE FROM meta WHERE key = 'pending'");
     return db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get().value;
   });
 
@@ -94,7 +93,6 @@ function initialize(db, served, quota) {
   const putHead = db.prepare('INSERT OR REPLACE INTO heads (lane, author, id, peer, version, sig, record) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const dropHead = db.prepare('DELETE FROM heads WHERE lane = ? AND author = ? AND id = ?');
   const countOf = db.prepare('SELECT COUNT(*) AS n FROM heads WHERE author = ?');
-  const hostedCount = db.prepare("SELECT COUNT(*) AS n FROM heads WHERE author = ? AND lane != 'close'");
   const revOf = db.prepare("SELECT value FROM meta WHERE key = 'rev'");
   const bumpRev = db.prepare("UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rev'");
   const put = (lane, id, record, peer) => putHead.run(lane, record.author, id, peer, record.version, record.sig, canonicalize(record));
@@ -106,38 +104,22 @@ function initialize(db, served, quota) {
     if (peer !== null && typeof peer !== 'string') throw refuse('invalid_input', 'peer 须是根身份或 null');
   };
 
-  // 只认当前 claim。机主为接受方时，必须已有另一方同轮 init。已关闭的绑定仅供补送、查回墓碑。
-  function hostedPair(servedRoot, peer, roundId) {
-    const owner = getHead.get('claim', servedRoot, peer);
-    const other = getHead.get('claim', peer, servedRoot);
-    const body = owner && JSON.parse(owner.record).body;
-    const remote = other && JSON.parse(other.record).body;
-    if (!roundId || !body || body.roundId !== roundId || (body.role !== 'init' && !(remote?.roundId === roundId && remote.role === 'init'))) {
-      throw refuse('forbidden', '没有本轮邀请');
-    }
-    const closed = getHead.get('close', servedRoot, peer + '/' + roundId) || getHead.get('close', peer, servedRoot + '/' + roundId);
-    return { roundId, role: body.role === 'init' ? 'accept' : 'init', closed: !!closed, first: !other };
-  }
-
-  function accept(lane, record, source, servedRoot, peer, pair) {
+  function accept(lane, record, source, servedRoot, peer) {
     const problem = friendRecordProblem(record);
     if (problem) return problem;
     const isClaim = record.kind === CLAIM_KIND;
     const { peer: counterparty, round } = factOf(record);
     if (lane === 'close' ? record.kind !== CLOSE_KIND : !isClaim || (lane === 'reserve' && round === null)) return 'bad_record';
-    if (source !== 'replica' && lane === 'reserve') return 'bad_record';
+    if (source === 'author' && lane === 'reserve') return 'bad_record';
     if (!served.has(record.author) && !served.has(counterparty)) return 'out_of_scope';
     if (!visible(servedRoot, peer, record.author, counterparty)) return 'out_of_scope';
     if (source === 'author' && record.author !== servedRoot) return 'out_of_scope';
-    if (pair && (record.author !== peer || (round !== null && round !== pair.roundId)
-      || (isClaim && (pair.closed || (round !== null && record.body.role !== pair.role))))) return 'out_of_scope';
     if (!friendSignatureOk(record)) return 'bad_signature';
 
     const { author } = record;
     if (lane === 'close') {
       const cur = getHead.get('close', author, record.id);
       if (cur && !higher(record, cur)) return 'known';
-      if (pair) pair.closed = true;
       put('close', record.id, record, counterparty);
       dropHead.run('reserve', author, record.id);
       return 'stored';
@@ -153,33 +135,14 @@ function initialize(db, served, quota) {
     }
     const claim = getHead.get('claim', author, counterparty);
     const claimWins = !claim || higher(record, claim);
-    if (source !== 'replica') {
+    if (source === 'author') {
       if (!claimWins) return 'known';
-      if (pair?.first && claim) return 'quota';
       const added = (claim ? 0 : 1) + (roundKey !== null && !closed && !reserve ? 1 : 0);
-      if (added > 0 && (pair ? hostedCount.get(author).n : used(author)) + added > quota) return 'quota';
+      if (added > 0 && used(author) + added > quota) return 'quota';
     } else if (!claimWins && !reserveWins) return 'known';
     if (claimWins) put('claim', counterparty, record, counterparty);
     if (reserveWins) put('reserve', roundKey, record, counterparty);
     return 'stored';
-  }
-
-  function write({ servedRoot, peer = null, items, source, roundId }) {
-    checkServed(servedRoot);
-    checkPeer(peer);
-    if (!['author', 'hosted', 'replica'].includes(source)) throw refuse('invalid_input', 'source 须是 author、hosted 或 replica');
-    if (!Array.isArray(items)) throw refuse('invalid_input', 'items 须是数组');
-    pageSize(items.length, 'items 条数');
-    const pair = source === 'hosted' ? hostedPair(servedRoot, peer, roundId) : null;
-    const results = items.map(item => (item && LANES.includes(item.lane) ? accept(item.lane, item.record, source, servedRoot, peer, pair) : 'bad_record'));
-    if (results.includes('stored')) bumpRev.run();
-    return { results };
-  }
-
-  const seq = () => Number(db.prepare("SELECT value FROM meta WHERE key = 'seq'").get().value);
-  function clearPending(input) {
-    const deleted = db.prepare("DELETE FROM meta WHERE key = 'pending' AND value = ?").run(JSON.stringify(input));
-    if (!deleted.changes) throw refuse('conflict', '好友事实交接已失效');
   }
 
   const cursorOf = (servedRoot, peer, rev, head) =>
@@ -193,7 +156,6 @@ function initialize(db, served, quota) {
     return parts.slice(3);
   }
   const scope = 'CASE WHEN ? IS NULL THEN (author = ? OR peer = ?) ELSE ((author = ? AND peer = ?) OR (author = ? AND peer = ?)) END';
-  const scanClosed = db.prepare("SELECT lane, author, id, version, sig FROM heads WHERE lane = 'close' AND ((author = ? AND id = ?) OR (author = ? AND id = ?)) AND (lane, author, id) > (?, ?, ?) ORDER BY lane, author, id");
   const scanFirst = db.prepare(`SELECT lane, author, id, version, sig FROM heads WHERE ${scope} ORDER BY lane, author, id LIMIT ?`);
   const scanAfter = db.prepare(`SELECT lane, author, id, version, sig FROM heads WHERE ${scope} AND (lane, author, id) > (?, ?, ?) ORDER BY lane, author, id LIMIT ?`);
   const scopeArgs = (servedRoot, peer) => [peer, servedRoot, servedRoot, servedRoot, peer, peer, servedRoot];
@@ -201,7 +163,6 @@ function initialize(db, served, quota) {
   return {
     epoch,
     used,
-    hostedPair,
 
     /** 换成新的服务范围（本机当前锚定的个人根身份；没有就是空表，scan / fetch / push 一律 out_of_scope）。 */
     setServedRoots(roots) {
@@ -217,7 +178,7 @@ function initialize(db, served, quota) {
     },
 
     /** { reset: false, epoch, heads, nextCursor } | { reset: true }；cursor 为 null 从头列，nextCursor 为 null 表示列完。 */
-    scan({ servedRoot, peer = null, cursor = null, limit, closeOnly = null }) {
+    scan({ servedRoot, peer = null, cursor = null, limit }) {
       checkServed(servedRoot);
       checkPeer(peer);
       pageSize(limit, 'limit');
@@ -225,12 +186,13 @@ function initialize(db, served, quota) {
       db.exec('BEGIN');
       try {
         const rev = revOf.get().value;
-        const at = cursor === null ? null : position(cursor, servedRoot, peer, rev);
-        if (cursor !== null && !at) return { reset: true };
         let rows;
-        if (closeOnly) rows = scanClosed.all(servedRoot, peer + '/' + closeOnly, peer, servedRoot + '/' + closeOnly, ...(at ?? ['', '', '']));
-        else if (at) rows = scanAfter.all(...scopeArgs(servedRoot, peer), ...at, limit + 1);
-        else rows = scanFirst.all(...scopeArgs(servedRoot, peer), limit + 1);
+        if (cursor === null) rows = scanFirst.all(...scopeArgs(servedRoot, peer), limit + 1);
+        else {
+          const at = position(cursor, servedRoot, peer, rev);
+          if (!at) return { reset: true };
+          rows = scanAfter.all(...scopeArgs(servedRoot, peer), ...at, limit + 1);
+        }
         const heads = rows.slice(0, limit).map(row => ({ lane: row.lane, author: row.author, id: row.id, version: row.version, sig: row.sig }));
         return { reset: false, epoch, heads, nextCursor: rows.length > limit ? cursorOf(servedRoot, peer, rev, heads.at(-1)) : null };
       } finally {
@@ -257,43 +219,16 @@ function initialize(db, served, quota) {
     },
 
     /** 单个事务里逐条接纳 { lane, record }：{ results: Outcome[] }；存储出错整批回滚并抛出。 */
-    push: batch => tx(() => write(batch)),
-
-    seq,
-    pending,
-    clearPending,
-
-    // 在可回滚的保存点里复用整批接纳逻辑，已知、越权、超额或签名错误都不阻挡好友。
-    prepare(batch) {
+    push({ servedRoot, peer = null, items, source }) {
+      checkServed(servedRoot);
+      checkPeer(peer);
+      if (source !== 'author' && source !== 'replica') throw refuse('invalid_input', 'source 须是 author 或 replica');
+      if (!Array.isArray(items)) throw refuse('invalid_input', 'items 须是数组');
+      pageSize(items.length, 'items 条数');
       return tx(() => {
-        db.exec('SAVEPOINT preview');
-        const result = write(batch);
-        db.exec('ROLLBACK TO preview; RELEASE preview');
-        const ownerRoot = batch.servedRoot, peers = new Set();
-        for (const [i, outcome] of result.results.entries()) {
-          if (outcome !== 'stored') continue;
-          const { record } = batch.items[i];
-          peers.add(record.author === ownerRoot ? factOf(record).peer : record.author);
-        }
-        if (!peers.size) return { result };
-        const begin = { v: 1, ownerRoot, epoch, seq: seq() + 1, tx: randomUUID(), phase: 'begin', peerKeys: [...peers].sort() };
-        db.prepare("INSERT INTO meta VALUES ('pending', ?)").run(JSON.stringify(begin));
-        return { begin };
-      });
-    },
-
-    // 仍是 begin 说明上次没有提交，恢复时只推进水位、交空批。任何时候都不跨 await 持有写事务。
-    commit(begin, batch) {
-      return tx(() => {
-        checkServed(begin.ownerRoot);
-        if (begin.seq !== seq() + 1 || pending()?.tx !== begin.tx) throw refuse('conflict', '好友事实交接次序不符');
-        const result = batch ? write(batch) : { results: [] };
-        const items = batch ? batch.items.filter((_, i) => result.results[i] === 'stored') : [];
-        const { peerKeys, ...header } = begin;
-        const apply = { ...header, phase: 'apply', items };
-        db.prepare("UPDATE meta SET value = ? WHERE key = 'seq'").run(String(begin.seq));
-        db.prepare("UPDATE meta SET value = ? WHERE key = 'pending'").run(JSON.stringify(apply));
-        return { result, apply };
+        const results = items.map(item => (item && LANES.includes(item.lane) ? accept(item.lane, item.record, source, servedRoot, peer) : 'bad_record'));
+        if (results.includes('stored')) bumpRev.run();
+        return { results };
       });
     },
 
