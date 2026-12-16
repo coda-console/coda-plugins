@@ -348,9 +348,13 @@ test('简易开发的流程定义：开启时什么都不必选，第一张任�
   const tail = /\{\{(if answer-record\.feedback[^}]*)\}\}$/.exec(doc)[1];
   assert.deepEqual([evaluate(tail, { 'answer-record': null }).value, evaluate(tail, { 'answer-record': { feedback: '' } }).value, evaluate(tail, { 'answer-record': { feedback: '要写理由' } }).value], ['', '', '\n要写理由']);
   assert.equal(params('review').BLOCKING, undefined, '没有阻塞级别');
-  // 复评拿上次的评审；交付的每个新版本整个重评，不拿。
+  // 交付前两次完整评审，第 3 次起也拿上次的评审。
   const last = (delivery, review) => evaluate(params('review').LAST.slice(1), { inputs: { delivery }, review }).value;
-  assert.deepEqual([last('', { open: ['x'] }), last('deliver-1', { open: ['x'] })], [{ open: ['x'] }, null]);
+  assert.equal(last('deliver-1', null), null);
+  const first = { count: '1', open: '[]' }, second = { count: '2', head: 'h', open: '[{"id":"x"}]' };
+  assert.deepEqual(last('', first), first);
+  assert.deepEqual(last('deliver-1', first), { count: '1' });
+  assert.deepEqual(last('deliver-1', second), second);
   // 处理评审意见：暂不合并直接结束；其余经「记下处理评审意见」：理由为空回原卡，放行回「开 PR 或更新」（不再评审），已修改去推送。
   assert.equal(route('answer-how', { answer: { chose: { stop: true } } }), 'stop-down');
   for (const chose of [{ kept: true }, { fixed: true }]) assert.equal(route('answer-how', { answer: { chose } }), 'answer-record');
@@ -1021,9 +1025,10 @@ test('简易开发的「开 PR 或更新」声明了 overridden 输出：按声�
   const outputs = Object.fromEntries(Object.entries(f.run('pr', { DEVICES: 'false' })).filter(([name]) => declared.has(name)).map(([k, v]) => [k, typed(v)]));
   assert.equal(outputs.overridden, true);
   assert.equal(evaluate(nodes.approve.status.slice(1), { pr: outputs }).value, '评审要求修改（主 Agent 带问题放行）：等你确认合并');
-  // simple 的评审步骤只声明它用得到的输出：没有 count、changesAt、reworks。
+  // simple 的评审步骤只声明它用得到的输出：count 供下次评审用，返工另计。
   const reviewOutputs = (nodes.review.extensionElements?.values ?? []).filter(v => v.$type === 'coda:Output').map(v => v.name);
-  for (const name of ['count', 'changesAt', 'reworks']) assert.ok(!reviewOutputs.includes(name), name);
+  assert.ok(reviewOutputs.includes('count'));
+  for (const name of ['changesAt', 'reworks']) assert.ok(!reviewOutputs.includes(name), name);
 });
 
 test('简易开发、反思开发、PR 生命流程：可选的 contract 输入只在非空时作为 contract 交给 check 挂点', async () => {

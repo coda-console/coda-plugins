@@ -361,8 +361,8 @@ test('审查前检查失败自动续作同一会话，连续三次交回主 Agen
   }
   assert.equal(f.run('review').outputs.feedback.split('项目检查未通过').length - 1, 3);
   const passed = f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-1' }]) }).outputs;
-  assert.deepEqual(passed, { base: f.remote(BRANCH), head: f.state().executor.head, task: f.env.TASK, checks: 'test: succeeded coda://workflow-runs/check-1', previous: '' });
-  assert.equal(f.run('review').outputs.checks, passed.checks);
+  assert.deepEqual(passed, { base: f.remote(BRANCH), head: f.state().executor.head, task: f.env.TASK, checks: '这是同一块的第 1 次评审。\ntest: succeeded coda://workflow-runs/check-1', previous: '' });
+  assert.equal(f.run('review').outputs.checks, 'test: succeeded coda://workflow-runs/check-1');
 });
 
 test('普通块交付相对需求分支没有新提交：不进检查和评审，自动退回同一执行会话并计入连续失败，三次交主 Agent；sync 块没有新提交照常合入', t => {
@@ -774,7 +774,7 @@ test('一位评审者：评审要求修改也直接出审查卡；一页结论�
   const f = fixture(t); f.task('one', withReport('能输入：做到了')); f.run('execute');
   const passed = (f.run('gate'), f.run('gate-passed', { RUNS: JSON.stringify([{ workflow: 'test', state: 'succeeded', runId: 'check-1' }]) }).outputs);
   const head = f.state().executor.head, tip = f.remote(BRANCH);
-  assert.deepEqual(passed, { base: tip, head, task: f.env.TASK, checks: 'test: succeeded coda://workflow-runs/check-1', previous: '' }, '第一次评需求分支 head 到这次交付');
+  assert.deepEqual(passed, { base: tip, head, task: f.env.TASK, checks: '这是同一块的第 1 次评审。\ntest: succeeded coda://workflow-runs/check-1', previous: '' }, '第一次评需求分支 head 到这次交付');
   f.run('reviewed', verdict([MUST, NIT, CONTRACT, OLD, { ...NIT, kind: 'contract', title: '小问题也动了契约' }]));
   const card = f.run('review', { REVIEWER: 'true' }).outputs, report = join(f.env.CODA_ARTIFACTS, 'review-1.md');
   assert.equal(card.review, ['评审结论一句话', '必须修 2 条：', '- #1 漏了失败路径（one:1）', '- #2 改了输出格式（one:2）〔评审者认为涉及对外契约〕',
@@ -824,19 +824,23 @@ test('退回之后复评：只评上次评过的提交之后的变动，带上�
   // 第二次退回：只带上还开着的 #3，任务书后附两次的意见。
   f.decide('revise', '修 #3'); f.task('one', 'again'); f.run('revise'); f.run('gate');
   const third = f.run('gate-passed', { RUNS: '[]' }).outputs;
+  assert.match(again.checks, /^这是同一块的第 2 次评审。\n/);
   assert.equal(third.base, second);
+  assert.match(third.checks, /^这是同一块的第 3 次评审。仅核对未关闭的旧 must 和最新增量引入的回归/);
+  assert.ok(third.checks.includes(`git diff ${second} ${third.head}`));
   assert.deepEqual(JSON.parse(third.previous).map(x => x.id), ['#3']);
   assert.ok(third.task.includes('第 1 次：\n修 #1') && third.task.includes('第 2 次：\n修 #3'));
   f.run('reviewed', verdict([], { RESOLUTIONS: JSON.stringify([{ id: '#3', status: 'resolved' }]) }));
   assert.ok(f.run('review', { REVIEWER: 'true' }).outputs.review.startsWith('评审结论一句话\n必须修 0 条。\n小问题 0 条'));
 
-  // 换人或合并需求分支之后回到完整评审：base 是需求分支 head，之前没关的作废。
+  // 第三次以后即使合并需求分支也要核对旧项。
   f.run('reviewed', verdict([MUST]));
   assert.equal(f.decide('sync'), 'revise'); f.task('one', 'merged'); f.run('revise'); f.run('gate');
-  const full = f.run('gate-passed', { RUNS: '[]' }).outputs;
-  assert.deepEqual([full.base, full.previous], [f.remote(BRANCH), '']);
-  f.run('reviewed', verdict([]));
-  assert.equal(f.state().findings.at(-1).status, 'superseded');
+  const afterSync = f.run('gate-passed', { RUNS: '[]' }).outputs;
+  assert.equal(afterSync.base, third.head);
+  assert.deepEqual(JSON.parse(afterSync.previous), [{ id: '#4', ...MUST }]);
+  f.run('reviewed', verdict([], { RESOLUTIONS: JSON.stringify([{ id: '#4', status: 'resolved' }]) }));
+  assert.equal(f.state().findings.at(-1).status, 'resolved');
 });
 
 // 换人、让执行者合并需求分支（审查卡上选，或合入时试合并有冲突）之后，到有一次完整评审评成为止都按完整评审算，不带之前的发现：
@@ -885,6 +889,7 @@ test('复评没评成（评审者出错、超时、答复不合格，或调用�
   const lost = f.run('review', { REVIEWER: 'true' }).outputs.review;
   assert.match(lost, /^没评成：调用 review-commit 没有成功，原因见本运行 coda:\/\/workflow-runs\/pr-run-1 的「评审这次交付」（workflow_status）。/);
   assert.ok(lost.endsWith(listed), lost);
+  assert.match(f.run('gate-passed', { RUNS: '[]' }).outputs.checks, /^这是同一块的第 2 次评审。/, '没评成不计轮次');
   // 项目检查没过时没有评审，不列；没有开着的必须修时也不列。
   f.run('gate'); f.run('gate-failed');
   assert.equal(f.run('review', { REVIEWER: 'true' }).outputs.review, '项目检查没通过，这次交付没有评审。');

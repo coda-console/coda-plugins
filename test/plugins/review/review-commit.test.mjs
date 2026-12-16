@@ -335,15 +335,24 @@ test('three reviews in a row, the second on the same commit: a new must is numbe
   const p = project(t), at = `${p.head.slice(0, 12)}-`;
   const first = p.reviewPr({ AGENT_REPLY: JSON.stringify({ findings: [{ level: 'must', title: '旧的错' }] }) });
   assert.deepEqual(JSON.parse(first.out.open).map(f => f.id), [`${at}1`]);
+  assert.match(first.out.rules, /该 PR 的第 1 次评审/);
+  for (const part of ['触发路径：给出具体输入或状态', '后果：沿这条路径', '基线已有同样问题归 existing', '最多算 nit']) assert.ok(first.out.rules.includes(part), part);
   // The same commit again: the old must upheld, one new must and a nit.
   const second = p.reviewPr({ LAST: JSON.stringify(first.out), AGENT_REPLY: JSON.stringify({ findings: [{ level: 'must', title: '新的错' }, { level: 'nit', title: '小' }],
     resolutions: [{ id: `${at}1`, status: 'upheld', reason: '还是错' }] }) });
   assert.equal(second.code, 0, second.said);
   assert.deepEqual(JSON.parse(second.out.open).map(f => [f.id, f.title]), [[`${at}1`, '旧的错'], [`${at}2`, '新的错']], '新发现接着最大序号编，旧发现保留原编号');
+  assert.match(second.out.rules, /该 PR 的第 2 次评审/);
   // Fixed on top: both old musts are judged, each once.
   p.git('commit', '--allow-empty', '-qm', 'fix'); const fixed = p.git('rev-parse', 'HEAD');
   const third = p.reviewPr({ LAST: JSON.stringify(second.out), AGENT_REPLY: JSON.stringify({ findings: [],
     resolutions: [{ id: `${at}1`, status: 'resolved' }, { id: `${at}2`, status: 'resolved' }] }) }, fixed);
   assert.deepEqual([third.code, third.out.decision], [0, 'APPROVE'], third.said);
   assert.equal(third.out.open, '[]');
+  assert.match(third.out.rules, /该 PR 的第 3 次评审/);
+  assert.match(p.prompt(), /只核对仍未关闭的旧 must 和最新增量.*增量以外新发现的问题最多算 nit/);
+  assert.ok(p.prompt().includes(`git diff ${p.head} ${fixed}`));
+  assert.equal(p.reviewPr({ LAST: JSON.stringify(third.out), AGENT_REPLY: '{"findings":[]}' }, fixed).code, 0);
+  assert.match(p.prompt(), /该 PR 的第 4 次评审。没有可确认的新提交/);
+  assert.doesNotMatch(p.prompt(), /这次评整份改动|resolutions 字段/);
 });

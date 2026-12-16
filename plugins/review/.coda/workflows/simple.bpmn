@@ -103,7 +103,7 @@
     <sequenceFlow id="pr-premerge" sourceRef="after-pr" targetRef="premerge" />
 
     <!-- 评审：每个新提交都复评（LAST 是上次的评审，只评之后的变动）；同一版评审通过或带问题放行后，只重跑检查。
-         交付：每个新版本整个重新评审，不带上次的评审（LAST 空）。旧版本的评审结论与带问题放行在推送时都清掉，返工次数不清。 -->
+         交付：前两次整份评审，只传计数。第 3 次起带上次的提交和未关项复核。旧版本的评审结论与带问题放行在推送时都清掉，返工次数不清。 -->
     <scriptTask id="review" name="评审" coda:audience="user" coda:timeout="120" coda:status="评审中" scriptFormat="bash">
       <extensionElements>
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
@@ -112,10 +112,10 @@
         <coda:env name="SESSION" value="=github.event.coda.session" />
         <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
         <coda:env name="PR" value="=pr.url" />
-        <coda:env name="LAST" value='=if inputs.delivery != "" then null else review' />
+        <coda:env name="LAST" value='=if inputs.delivery != "" and number(review.count) &lt; 2 then {count: review.count} else review' />
         <coda:output name="decision" /><coda:output name="passed" /><coda:output name="changes" /><coda:output name="line" />
         <coda:output name="findings" /><coda:output name="report" /><coda:output name="rules" /><coda:output name="files" />
-        <coda:output name="pr" /><coda:output name="open" /><coda:output name="head" /><coda:output name="base" />
+        <coda:output name="count" /><coda:output name="pr" /><coda:output name="open" /><coda:output name="head" /><coda:output name="base" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/review.mjs"</script>
     </scriptTask>

@@ -34,6 +34,6 @@
 
 {{focus}}
 
-回复的最后，单独给出一个代码块：开头一行是三个反引号加 review，结尾一行是三个反引号，中间是一个 JSON 对象，只有 findings 一个字段，是发现的数组，每条有 level（按评审规则里的三种级别：must 必须修、nit 小问题、existing 原有问题）、kind（类别，按评审规则里的六类之一：correctness、contract、scope、test-quality、documentation、style）、title（一句话）、location（文件:行，可空）、detail（问题、触发条件与建议）；没有发现时 findings 是空数组。
+回复的最后，单独给出一个代码块：开头一行是三个反引号加 review，结尾一行是三个反引号，中间是一个 JSON 对象，只有 findings 一个字段，是发现的数组，每条有 level（按评审规则里的三种级别：must 必须修、nit 小问题、existing 原有问题）、kind（类别，按评审规则里的六类之一：correctness、contract、scope、test-quality、documentation、style）、title（一句话）、location（文件:行，must 必填）、detail（问题与建议，must 必须写明触发路径、后果和基线对照）；没有发现时 findings 是空数组。
 
 {{resolutions}}
