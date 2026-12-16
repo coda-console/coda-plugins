@@ -102,8 +102,10 @@ test('parked Codex requires explicit test opt-in, reads a temporary auth.json an
   assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }, { idle: true }]);
   assert.deepEqual(await f.descriptor(), {
     schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
-    harness: { source: '/opt/test/codex', argv: ['app-server'], sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
-      env: { CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
+    limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
+    harness: { source: '/opt/test/codex', argv: ['app-server', '-c', 'features.shell_snapshot=false'],
+      sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
+      env: { RUST_MIN_STACK: '524288', CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
     home: { directories: ['.codex', '.codex/sqlite'] },
     view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },

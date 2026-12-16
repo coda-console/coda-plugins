@@ -38,7 +38,9 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。只有显式设置 `CODA_CODEX_TEST_LEND=1` 时，`agent/core-isolated-entry.mjs` 才加载停放中的测试入口，按 `CODA_CODEX_TEST_MANIFEST` 和 `CODA_CODEX_TEST_SHA256` 校验发布清单并启动 `layer-lend`。Core 不设置该开关。此路径的标准流直接使用原生 `app-server` 协议。插件观察 `turn/started`、`turn/completed`，所有轮次结束后才能确认空闲。
 
-离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json` 和本机模型地址 `CODA_CODEX_TEST_MODEL`。agent-layer `ac9bf83` 的 HVF 上，Codex 0.177.3 仍会在初始化前报 `guest thread deadlock`。同文件的客体回显测试用本机原版 app-server 离线回合录下的两条通知，单独验证运行器透传和忙闲判断。
+离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json` 和本机模型地址 `CODA_CODEX_TEST_MODEL`。2026-12-16 在 agent-layer `f62b2e3` 的 HVF 上用 Codex 0.177.3 验证了虚拟凭据、项目机读写与命令执行、空闲存盘和同一线程恢复后的第二轮。两轮都从运行器 stdout 收到上述通知。
+
+测试适配器按这次实测设置堆额度 64 MiB、线程栈与局部存储总额度 128 MiB、累计工作线程上限 256 和 `RUST_MIN_STACK=524288`。出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 
 宿主下限以 `package.json` 的 `engines.coda` 为准（当前 61）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
 

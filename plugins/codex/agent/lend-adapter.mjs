@@ -12,10 +12,21 @@ export function codexAdapter({ source, modelProxy } = {}) {
   const auth = join(hostCodexHome(process.env), 'auth.json');
   const descriptor = {
     schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
+    limits: {
+      heapMiB: 64, // 2026-12-16 HVF 实测，Codex 0.177.3 的客体堆额度。
+      threadMiB: 128, // 2026-12-16 HVF 实测，在用线程栈与线程局部存储总额度。
+      maxThreads: 256, // 2026-12-16 HVF 实测，会话累计创建的工作线程上限。
+    },
     harness: {
-      source: source ?? nativeCodex(), argv: ['app-server'],
-      env: { CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite',
-        TMPDIR: '/workspace/view/home/.tmp' },
+      source: source ?? nativeCodex(),
+      // 2026-12-16 HVF 实测，出借时命令在项目机执行，读不到客体 HOME 里的 shell 快照。
+      argv: ['app-server', '-c', 'features.shell_snapshot=false'],
+      env: {
+        RUST_MIN_STACK: '524288', // 2026-12-16 HVF 实测，Rust 工作线程栈设为 512 KiB。
+        CODEX_HOME: '/workspace/view/home/.codex',
+        CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', // 2026-12-16 HVF 实测，私有 HOME 内可写。
+        TMPDIR: '/workspace/view/home/.tmp', // 2026-12-16 HVF 实测，Layer 提供的可写临时目录。
+      },
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
     home: { directories: ['.codex', '.codex/sqlite'] },

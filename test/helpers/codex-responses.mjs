@@ -48,7 +48,7 @@ export async function fakeResponses(t, models, selectTool = () => undefined, ans
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
-  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests, seen };
+  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests, seen, server };
 }
 
 function declarations(tools, path, namespace = '') {
