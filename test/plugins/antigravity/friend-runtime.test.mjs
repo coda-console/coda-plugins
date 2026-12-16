@@ -127,8 +127,12 @@ test('with the clean room experiment on, the readiness says so of an agy the rel
   const dir = await mkdtemp(join(tmpdir(), 'agy-unverified-'));
   const agy = join(dir, 'agy');
   await writeFile(agy, 'an agy the gate never saw');
+  const layer = join(dir, 'layer');
+  await writeFile(layer, 'a layer');
+  const settings = { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer,
+    'antigravity.cleanroomLayerSha256': createHash('sha256').update('a layer').digest('hex') };
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
-    settings: { 'antigravity.cleanroom': true } });
+    settings });
   host.coda.spawn = (command, args) => {
     const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy }) }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
@@ -156,12 +160,77 @@ test('with the clean room experiment on, the readiness says so of an agy the rel
   const said = `净室实验：agy 版本未经门禁验证（${await realpath(agy)}，SHA-256 ${sha256}）`;
   assert.ok(warned.mock.calls.some(call => call.arguments[0] === said));
   // Off, nothing is said; on again, it is said again.
-  await host.setSettings({ 'antigravity.cleanroom': false });
+  await host.setSettings({ ...settings, 'antigravity.cleanroom': false });
   await until(() => latest.catalog.reason === undefined);
   assert.deepEqual(latest.catalog, { state: 'ready' });
-  await host.setSettings({ 'antigravity.cleanroom': true });
+  await host.setSettings(settings);
   await until(() => latest.catalog.reason !== undefined);
   assert.deepEqual(latest.catalog, { state: 'ready', reason: 'agy 版本未经门禁验证' });
+});
+
+test('with the clean room experiment on, a layer with no digest set, or one that is not its own, makes the catalog unavailable with the reason, and logs it', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-layer-digest-'));
+  const agy = join(dir, 'agy'), layer = join(dir, 'layer');
+  await writeFile(agy, 'an agy the gate never saw');
+  await writeFile(layer, 'a layer');
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols },
+    settings: { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer } });
+  host.coda.spawn = (command, args) => {
+    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy }) }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
+    return child;
+  };
+  const warned = t.mock.method(console, 'warn', () => {});
+  t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  let latest;
+  const coda = { ...host.coda, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    if (ref.kind === runtime && body.spec.readiness) latest = body.spec.readiness;
+    return result;
+  } };
+  await activate(coda, { recheckLogin: async () => fixtureToken, launch: (run, options) => start(run, {
+    ...options, executable: () => process.execPath, login: async () => fixtureToken,
+    spawnAgent: (_command, _args, options) => spawn(process.execPath, [fileURLToPath(new URL('fixture.mjs', import.meta.url)), 'acp'], options),
+  }) });
+  const until = async check => { for (let n = 0; n < 300 && !check(); n++) await delay(10); assert.ok(check(), JSON.stringify(latest)); };
+  const set = (sha256, on = true, path = layer) => host.setSettings({ 'antigravity.cleanroom': on, 'antigravity.cleanroomLayer': path, 'antigravity.cleanroomLayerSha256': sha256 });
+  const said = (reason, sha256) => warned.mock.calls.some(call => call.arguments[0] === `净室实验：${reason}（${layer}，SHA-256 ${sha256}）`);
+  const actual = createHash('sha256').update('a layer').digest('hex');
+  // Nothing but the switch on: unavailable as the launch refuses it.
+  await set(undefined, true, '');
+  await until(() => latest?.catalog.reason === '未设置 Layer 路径');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: '未设置 Layer 路径' });
+  // No digest set: unavailable, with the actual digest and the path logged.
+  await set(undefined);
+  await until(() => latest.catalog.reason === '未设置 Layer 摘要');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: '未设置 Layer 摘要' });
+  assert.ok(said('未设置 Layer 摘要', actual));
+  // A digest that is not the layer's.
+  await set('0'.repeat(64));
+  await until(() => latest.catalog.reason === 'Layer 摘要不符');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: 'Layer 摘要不符' });
+  assert.ok(said('Layer 摘要不符', actual));
+  // The layer's own: the catalog is ready (the agy being one the gate did not verify is said beside it, as before).
+  await set(actual);
+  await until(() => latest.catalog.state === 'ready');
+  assert.deepEqual(latest.catalog, { state: 'ready', reason: 'agy 版本未经门禁验证' });
+  // A layer that cannot be read, or whose path is not absolute, is unavailable as well, each with its reason: with no digest set, that one.
+  const gone = join(dir, 'gone');
+  await set(actual, true, gone);
+  await until(() => latest.catalog.reason === 'Layer 读取失败：ENOENT');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: 'Layer 读取失败：ENOENT' });
+  await set('', true, gone);
+  await until(() => latest.catalog.reason === '未设置 Layer 摘要');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: '未设置 Layer 摘要' });
+  assert.ok(warned.mock.calls.some(call => call.arguments[0] === `净室实验：未设置 Layer 摘要（${gone}，读取失败：ENOENT）`));
+  await set(actual, true, 'layer');
+  await until(() => latest.catalog.reason === 'Layer 路径不是绝对路径');
+  assert.deepEqual(latest.catalog, { state: 'error', reason: 'Layer 路径不是绝对路径' });
+  // Off, the layer is not looked at.
+  await set('', false);
+  await until(() => latest.catalog.reason === undefined);
+  assert.deepEqual(latest.catalog, { state: 'ready' });
 });
 
 test('the friend runtime reads the CLI binding from the plugin process', async t => {

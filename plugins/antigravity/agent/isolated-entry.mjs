@@ -14,7 +14,8 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => sto
 const stopped = error => { if (!signal.aborted || error?.name !== 'AbortError') throw error; };
 const native = await openRun({
   directory, stop, signal, core: true, executable: () => agyTool(),
-  cleanroom: cleanroomSettings(process.env, join(process.env.CODA_PLUGIN_STATE ?? directory, 'cleanroom-agy-sha256.json')),
+  cleanroom: cleanroomSettings(process.env, join(process.env.CODA_PLUGIN_STATE ?? directory, 'cleanroom-agy-sha256.json'),
+    join(process.env.CODA_PLUGIN_STATE ?? directory, 'cleanroom-layer-sha256.json')),
   async forward(payload, requestSignal) {
     const { server, headers, body } = JSON.parse(payload);
     const response = await fetch(server ? callback + '/' + server : callback, {

@@ -31,6 +31,8 @@ if (values.help || !values.layer) {
 }
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('净室门禁只能在有 HVF 的 Apple Silicon Mac 上跑');
 const layer = await realpath(values.layer), source = await realpath(values.agy ?? join(homedir(), '.local/bin/agy'));
+// What the settings expect of the layer: the launcher starts none it does not hold the whole-file SHA-256 of.
+const layerSha256 = createHash('sha256').update(await readFile(layer)).digest('hex');
 
 async function gate() {
   const copied = spawnSync('/bin/cp', ['-p', source, agy], { encoding: 'utf8' });
@@ -76,7 +78,8 @@ async function bench(rounds, width, verified) {
     await mkdir(state);
     const paths = {
       cleanroom: { entry: ENTRY, env: { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.cleanroom': true,
-        'antigravity.cleanroomLayer': layer, 'antigravity.cleanroomModelRelay': join(root, 'relay.sock') }) } },
+        'antigravity.cleanroomLayer': layer, 'antigravity.cleanroomLayerSha256': layerSha256,
+        'antigravity.cleanroomModelRelay': join(root, 'relay.sock') }) } },
       sealed: { entry: SEALED_ENTRY, env: { FIXTURE_MODEL_URL: model.url } },
     };
     result = { machine: machine(), agy: verified, rounds, width, paths: {} };

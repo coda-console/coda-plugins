@@ -3,11 +3,11 @@
 // session's HOME, the model relay's socket and the socket of an MCP endpoint served here; anything else of the guest it fixes itself.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { listedWhole, privateDirectory, rpc } from './sealed-runtime.mjs';
@@ -32,30 +32,80 @@ export async function gateVerified(agy, sha256) {
   return false;
 }
 
-// The experiment as the settings Coda hands this process give it, or null when it is off.
-export function cleanroomSettings(env, cache) {
+// The experiment as the settings Coda hands this process give it, or null when it is off. `cache` and `layerCache` are the files of
+// the digests of agy and of the Layer (agyDigest).
+export function cleanroomSettings(env, cache, layerCache) {
   let settings;
   try { settings = JSON.parse(env.CODA_PLUGIN_SETTINGS || '{}'); } catch { return null; }
   if (settings['antigravity.cleanroom'] !== true) return null;
-  return { layer: settings['antigravity.cleanroomLayer'] || '', relay: settings['antigravity.cleanroomModelRelay'] || '', cache };
+  return { layer: settings['antigravity.cleanroomLayer'] || '', layerSha256: settings['antigravity.cleanroomLayerSha256'] || '',
+    relay: settings['antigravity.cleanroomModelRelay'] || '', cache, layerCache };
 }
 
-// agy's whole-file SHA-256, worked out again only when its size, mtime, inode or ctime is not the one `cacheFile` was written for (a
-// file replaced, or written over in place, with its size and mtime kept). A cache that is not there or cannot be parsed is a miss. The plugin process (its readiness) and the entries (their launches) refresh it at
-// once: it is written whole, to a file of its own beside it renamed over it.
+export const LAYER_PATH_UNSET = '未设置 Layer 路径';
+export const LAYER_UNSET = '未设置 Layer 摘要';
+export const LAYER_MISMATCH = 'Layer 摘要不符';
+export const LAYER_RELATIVE = 'Layer 路径不是绝对路径';
+export const LAYER_UNREADABLE = 'Layer 读取失败';
+export const LAYER_NOT_FILE = 'Layer 不是普通文件';
+
+// Why the Layer at `layer` may not be started, or null if its whole-file SHA-256 is `expected`, the one the launcher keeps in its
+// settings (nowhere beside the Layer, nor taken from the Layer as it is the first time). The path is absolute, so the file looked at
+// is the one started whatever the directory either runs in. What is told of it is logged: its path and actual digest, if it was read.
+// The readiness and the launch both ask this of what the settings give, set or not.
+export async function layerRefusal({ layer, layerSha256: expected, layerCache }) {
+  const refuse = (reason, detail) => {
+    console.warn(`净室实验：${reason}（${layer}${detail ? `，${detail}` : ''}）`);
+    return reason;
+  };
+  if (!layer) return refuse(LAYER_PATH_UNSET);
+  if (!isAbsolute(layer)) return refuse(LAYER_RELATIVE);
+  let sha256, failure;
+  try { sha256 = await agyDigest(layer, layerCache); } catch (error) { failure = error.code ?? error.message; }
+  if (!expected) return refuse(LAYER_UNSET, failure ? `读取失败：${failure}` : `SHA-256 ${sha256}`);
+  if (failure === NOT_REGULAR) return refuse(LAYER_NOT_FILE);
+  if (failure) return refuse(`${LAYER_UNREADABLE}：${failure}`);
+  return sha256 === expected.trim().toLowerCase() ? null : refuse(LAYER_MISMATCH, `SHA-256 ${sha256}`);
+}
+
+const NOT_REGULAR = 'NOT_REGULAR';
+
+// agy's (or the Layer's: each in a cache file of its own) whole-file SHA-256, worked out again only when its size, mtime, inode or
+// ctime is not the one `cacheFile` was written for (a file replaced, or written over in place, with its size and mtime kept). A cache
+// that is not there or cannot be parsed is a miss. Its metadata and the content come from one open file, never from two lookups of
+// the path (a link pointed elsewhere between them), and what is written is not kept if the metadata changed while it was read. The
+// plugin process (its readiness) and the entries (their launches) refresh it at once: it is written whole, to a file of its own beside
+// it renamed over it. A cache that cannot be read, written or cleaned up after is logged, and the digest is the same: only the file
+// itself, read and hashed, can fail it. The file is opened without waiting (a FIFO
+// with no writer would hold the open for ever) and refused unless it is a regular file, by the descriptor's own metadata.
 export async function agyDigest(path, cacheFile) {
-  const { size, mtimeMs, ino, ctimeMs } = await stat(path);
-  const text = await readFile(cacheFile, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; });
-  let cached;
-  try { cached = text && JSON.parse(text); } catch {}
-  if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino && cached.ctimeMs === ctimeMs) return cached.sha256;
-  const hash = createHash('sha256');
-  await pipeline(createReadStream(path), hash);
-  const sha256 = hash.digest('hex');
-  const staged = `${cacheFile}.${randomUUID()}`;
-  await writeFile(staged, JSON.stringify({ path, size, mtimeMs, ino, ctimeMs, sha256 }), { mode: 0o600 });
-  await rename(staged, cacheFile);
-  return sha256;
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile()) throw Object.assign(new Error(`${path} 不是普通文件`), { code: NOT_REGULAR });
+    const { size, mtimeMs, ino, ctimeMs } = stats;
+    let cached;
+    try { cached = JSON.parse(await readFile(cacheFile, 'utf8')); } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) console.warn(`净室实验：摘要缓存读取失败（${cacheFile}）：${error.message}`);
+    }
+    if (cached?.path === path && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino && cached.ctimeMs === ctimeMs) return cached.sha256;
+    const hash = createHash('sha256');
+    await pipeline(file.createReadStream({ autoClose: false }), hash);
+    const sha256 = hash.digest('hex');
+    const after = await file.stat();
+    if (after.size !== size || after.mtimeMs !== mtimeMs || after.ino !== ino || after.ctimeMs !== ctimeMs) return sha256;
+    const staged = `${cacheFile}.${randomUUID()}`;
+    try {
+      await writeFile(staged, JSON.stringify({ path, size, mtimeMs, ino, ctimeMs, sha256 }), { mode: 0o600 });
+      await rename(staged, cacheFile);
+    } catch (error) {
+      console.warn(`净室实验：摘要缓存写入失败（${cacheFile}）：${error.message}`);
+      await rm(staged, { force: true }).catch(cleaning => console.warn(`净室实验：摘要缓存暂存文件清理失败（${staged}）：${cleaning.message}`));
+    }
+    return sha256;
+  } finally {
+    await file.close();
+  }
 }
 
 // The reason of a refusal (exit 126): the one JSON line the entry writes before the session, if it could be read.
@@ -78,7 +128,8 @@ export function cleanroomFailure({ code, signal }, stderr) {
 // started, fails the launch; nothing else is started instead.
 export async function launchCleanroom(run, agy) {
   const { layer, relay, cache } = run.cleanroom;
-  if (!layer) throw new Error('净室实验没有设置 layer 路径');
+  const refused = await layerRefusal(run.cleanroom);
+  if (refused) throw new Error(`净室入口 layer 不可启动：${refused}`);
   if (!relay) throw new Error('净室实验没有设置模型中继');
   const names = [...run.workspaceTools, ...[...run.mcpTools].flatMap(([server, tools]) => tools.map(tool => merged(server, tool)))];
   const twice = [...new Set(names.filter((name, index) => names.indexOf(name) !== index))];

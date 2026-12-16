@@ -105,19 +105,25 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 | 设置 | 含义 |
 | --- | --- |
 | `antigravity.cleanroom` | 开关，默认 `false`。关闭时与之前完全一样。 |
-| `antigravity.cleanroomLayer` | 本机 layer 可执行文件的绝对路径。 |
+| `antigravity.cleanroomLayer` | 本机 layer 可执行文件的绝对路径。填相对路径时拒绝启动（核对和启动要落在同一个文件上，相对路径会随两处的工作目录指向不同文件）。 |
+| `antigravity.cleanroomLayerSha256` | 期望的 layer 整文件 SHA-256（64 位十六进制，大小写不拘），没有默认值。1.11.7 起开关打开时必须设置。 |
 | `antigravity.cleanroomModelRelay` | 模型中继的 Unix 套接字，原样交给 `-model-relay`。 |
 
 打开后，隔离入口（`agent/isolated-entry.mjs`）不读 Antigravity 登录，也不写 `mcp_config.json`、令牌文件或 agy 预设，而是以空环境运行 `layer agy-cleanroom`，参数依次为 `-agy`、`-sha256`、`-session`、`-home-parent`、`-model-relay`、`-mcp-socket`。
 
 - **摘要**：启动时现算 agy 整文件的 SHA-256，按路径、大小、mtime、inode 和 ctime 缓存在 `$CODA_PLUGIN_STATE/cleanroom-agy-sha256.json`，有一项变化就重算（同大小、保留 mtime 的替换或原地改写也会重算）。就绪探测和启动可能同时刷新这份缓存，所以先写同目录的临时文件再改名替换；读到解析不了的缓存按未命中处理，重新计算。
+- **核对 layer**：1.11.7 起，每次启动入口前，插件先算 layer 整文件的 SHA-256，与 `antigravity.cleanroomLayerSha256` 对照，只在开关打开时生效。期望值写在这台机器的 Coda 设置里，由你在带外核对后填写（例如自己构建、签名后算出，或从构建记录里取）；插件不从 layer 同目录的任何旁路文件读取（能换掉程序的人也能换掉旁路文件），也不会在首次使用时记下当前值（那等于没有核对）。设置里的期望值不分大小写。
+  - 拒绝启动的情形有六种，会话以 `service_unavailable` 回错，原因为「净室入口 layer 不可启动：」加下列之一，agy 和 layer 都不启动，更不会改用普通启动：「未设置 Layer 路径」；「Layer 路径不是绝对路径」；「未设置 Layer 摘要」；「Layer 摘要不符」；「Layer 不是普通文件」（例如命名管道，用非阻塞方式打开、对同一个描述符 `fstat` 判断，不会卡住）；「Layer 读取失败：<错误码>」（例如文件不存在 `ENOENT`）。按这个顺序判断，但期望摘要没有设置时，不论 layer 读不读得到，原因都是「未设置 Layer 摘要」。日志里写出 layer 的路径；读到了就同时写实际摘要，例如「净室实验：Layer 摘要不符（路径，SHA-256 …）」，方便你核对后填入。
+  - 隔离运行时记录的就绪状态与启动共用同一个校验：开关打开后，只要有上面任何一种情形（包括什么都没填），`readiness.catalog` 就是 `error`（不可用），`reason` 与启动时拒绝的原因一致（读取失败带错误码）。改设置后重新判断。agy 的门禁提示读取失败与此分开处理：只写日志，不影响就绪状态。
+  - layer 的摘要和 agy 的摘要用同一套缓存：按路径、大小、mtime、inode 和 ctime 命中，原子写入。元数据和内容都取自同一个已打开的文件（`fstat`），读完再核对一次元数据，读取期间变过就不写缓存（符号链接在两次查找之间改指向，不会把一个文件的摘要记在另一个文件名下）。缓存这一侧的任何步骤出错（读缓存、写暂存文件、改名、清理暂存文件，例如目录不存在或不可写、磁盘满），核对仍用算出来的摘要，只各写一条「摘要缓存读取失败」「摘要缓存写入失败」或「摘要缓存暂存文件清理失败」的日志，不影响核对结果和启动；只有读文件和算散列失败才会让核对失败。layer 的缓存在 `$CODA_PLUGIN_STATE/cleanroom-layer-sha256.json`（缓存只存一项，与 agy 的分文件存放，免得互相覆盖）。
+  - **已知局限**：核对完到 layer 真正被执行之间有一个时间窗口，期间有人能写这个文件的话，可以把它换成别的程序。这里没有消除：要消除只能让核对和执行落在同一个已打开的文件上，而 layer 需要带 Hypervisor 权限声明的签名，从文件描述符路径执行并不可靠，为此改动启动方式超出本项的范围。所以 layer 所在目录和文件应只有你自己能写。
 - **会话与 HOME**：会话 ID 每次随机生成。HOME 的父目录是隔离目录下的 `cleanroom/`，权限 0700。ACP 的 `session/new` 用 `cwd: /workspace/view/tmp`、`mcpServers: []`。
 - **不能恢复**：每个会话的 HOME 都是新的，随会话删除，所以 `initialize` 的应答不声明恢复能力：`loadSession` 与 agy 以 snake_case 重复声明的 `load_session` 都为 `false`，`sessionCapabilities` 与 `session_capabilities` 去掉 `resume` 和 `load`。收到 `session/load` 或 `session/resume` 时回错，原因是「净室会话不能恢复」。
 - **MCP**：插件在宿主进程里提供 Streamable HTTP 端点，监听系统临时目录下私有目录里的 `mcp.sock`，客体里只有这一个 `coda` 服务器，不起 stdio 垫片。工作区工具保持原名，具名服务的工具加 `<服务名>__` 前缀。工具名单只取启动时发现、已授权的那些，调用在列出时的上游会话里转给主控，由主控逐次核权。对 GET、DELETE 等请求一律回 405。
   - 合并后只要有重名（例如 `foo` 的 `bar__baz` 与 `foo__bar` 的 `baz`），就在启动前以 `service_unavailable` 拒绝 `initialize`，原因列出重名的工具，入口不启动。
   - 端点把 `tools/list` 应答写出后，才算工具已交付。判定条件与好友借用的垫片相同：每个有工具的服务，已授权的工具都已交给 agy。agy 首次列工具时，主控若少了任何一个已授权工具（被刷新掉或授权变了），或用 -32601 拒绝、列不出整个服务，端点回 -32603「主控 MCP 未列出全部已授权工具」，正在等工具的开会话立即以 `service_unavailable` 失败，不标成就绪。这次运行不会再列出工具，所以隔离入口回完这条错误就以失败退出，由编排层重启，不再接收新的请求。
   - 路由表只在完整列出、且应答已完整写给 agy 时整张替换。之后 agy 再列工具若遇到上面任何一种情况，或在应答写完前断开，已交付工具仍按原来的路由和上游会话调用；前一种情况端点同样回 -32603。
-- **失败**：layer 路径或模型中继未设置，或 layer 起不来，`initialize` 以 `service_unavailable` 回错，并写明原因。入口在 agy 答 `initialize` 之前退出 126 时，同样以 `service_unavailable` 回错，原因取自它那一行 JSON 的 `refused`、`capability` 和 `message`。initialize 之后入口自己退出 125（或其他非零退出码）时，正在进行的工具等待立即结束（包括 agy 已答开会话、工具还没列完，或列完后那 150 ms 等待期间的情况）。入口不是被要求停止、自己退出时，不论退出码（包括 0），转给 agy 而 agy 还没答的请求都各回一次错，原因为 `净室会话失败：layer: …`（退出码 0 时为 `净室会话失败：退出码 0`）；agy 已经答过的（包括答错的 `initialize`）不再回。`initialize`、开会话和 `session/set_config_option` 按 `service_unavailable`，进行中的 `session/prompt` 按会话已结束（`_meta.coda.failure.kind: session_ended`，与本机入口在 agy 意外退出时相同）。没有在途请求、入口又是非零退出时，隔离入口带着这条原因失败退出。任何情况下都不改用普通启动。
+- **失败**：layer 路径、layer 摘要或模型中继未设置，layer 摘要不符，或 layer 起不来，`initialize` 以 `service_unavailable` 回错，并写明原因。入口在 agy 答 `initialize` 之前退出 126 时，同样以 `service_unavailable` 回错，原因取自它那一行 JSON 的 `refused`、`capability` 和 `message`。initialize 之后入口自己退出 125（或其他非零退出码）时，正在进行的工具等待立即结束（包括 agy 已答开会话、工具还没列完，或列完后那 150 ms 等待期间的情况）。入口不是被要求停止、自己退出时，不论退出码（包括 0），转给 agy 而 agy 还没答的请求都各回一次错，原因为 `净室会话失败：layer: …`（退出码 0 时为 `净室会话失败：退出码 0`）；agy 已经答过的（包括答错的 `initialize`）不再回。`initialize`、开会话和 `session/set_config_option` 按 `service_unavailable`，进行中的 `session/prompt` 按会话已结束（`_meta.coda.failure.kind: session_ended`，与本机入口在 agy 意外退出时相同）。没有在途请求、入口又是非零退出时，隔离入口带着这条原因失败退出。任何情况下都不改用普通启动。
 - **停止**：会话停止时不直接强杀入口：先关它的标准输入（agy 读到 EOF 正常结束），5 秒内没退出再发 SIGTERM，再过 5 秒仍没退出才 SIGKILL 它的进程组，让已建立的会话由入口自己删除 HOME、写完审计。
 - **清理**：插件不删入口在 HOME 父目录下建的任何东西，不论入口怎样结束（126 的各种拒启包括 `session-exists`、125、被信号杀死），`<会话>` 这个 HOME 和 `<会话>.audit` 都不删。正常路径上入口自己清理；被异常杀死后留下的残留，与审计目录一样由运维按时间统一回收。插件只删自己建的 MCP 套接字目录。
 - **未经门禁的 agy**：1.11.6 起，插件随发布带 `cleanroom-verified.json`，列出发布门禁验证过的 agy 版本和整文件 SHA-256。开关打开时，本机 agy 的摘要若不在清单里，会话照常启动，入口在日志里写「净室实验：agy 版本未经门禁验证（路径，SHA-256 …）」。隔离运行时记录的就绪状态在 `readiness.catalog.reason` 里写「agy 版本未经门禁验证」，不改变各项状态。改设置后重新判断。
@@ -137,7 +143,7 @@ node scripts/antigravity-cleanroom-gate.mjs --layer <layer> [--agy <agy>] [--ben
 
 脚本用快照和 layer 运行 `test/plugins/antigravity/cleanroom-real.test.mjs`，要求全部用例都运行并通过，不能有跳过的用例。全部通过后，把快照的版本和整文件 SHA-256 写进 `plugins/antigravity/cleanroom-verified.json`，这个文件随发布一起提交。用例未全部通过时不写清单。
 
-真机用例本身由 `CODA_TEST_AGY` 与 `CODA_TEST_AGY_CLEANROOM_LAYER` 两个环境变量开启，没有设置时跳过。它们从 Core 隔离调用方一侧启动 `agent/isolated-entry.mjs`，使用离线假模型和只授予一个工具的假 Core，检查以下几点：
+真机用例本身由 `CODA_TEST_AGY` 与 `CODA_TEST_AGY_CLEANROOM_LAYER` 两个环境变量开启，没有设置时跳过；它自己算出 layer 的整文件 SHA-256，按 `antigravity.cleanroomLayerSha256` 传入，门禁的对照测量也一样。它们从 Core 隔离调用方一侧启动 `agent/isolated-entry.mjs`，使用离线假模型和只授予一个工具的假 Core，检查以下几点：
 
 - 每次模型请求（包括没有 `tools` 字段的请求）都整体校验。`tools` 里只能有 `functionDeclarations` 组，只声明已登记的空壳元工具（`call_mcp_tool`、`list_resources`、`read_resource`、`manage_task`）；`googleSearch` 这类额外工具组也算未登记工具。系统指令里的 MCP 清单按 `<mcp_servers>` 标签边界逐段校验，只能有一个 `coda` 服务器和那一个获授权工具。出现任何未登记的工具，用例都会失败。
 - 主控列出、但不是工作区工具的根工具，由端点拒绝，调用不会到达主控。

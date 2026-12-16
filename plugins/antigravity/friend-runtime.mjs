@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
-import { agyDigest, gateVerified, GUEST_CWD, launchCleanroom, stopCleanroom, UNVERIFIED } from './agent/cleanroom.mjs';
+import { agyDigest, gateVerified, GUEST_CWD, launchCleanroom, layerRefusal, stopCleanroom, UNVERIFIED } from './agent/cleanroom.mjs';
 import { endedError } from './agent/exit.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
 import { cleanFiles, eagerTools, killSealed, launchSealed, listedWhole, prepare, readLogin as readCredential, required, retryBudget, rpc,
@@ -81,12 +81,21 @@ export async function activate(coda, { launch = start, readyMs, recheckLogin = r
     await rm(join(root, 'friend-sessions', grant), { recursive: true, force: true });
     return {};
   });
-  // With the clean room experiment on, what the readiness says of an agy the release gate did not verify (cleanroom.mjs).
   const unverified = async signal => {
-    if ((await coda.settings.get())['antigravity.cleanroom'] !== true) return null;
     const binary = await executable(signal);
     const agy = binary && await realpath(binary);
     return agy && !await gateVerified(agy, await agyDigest(agy, join(root, 'cleanroom-agy-sha256.json'))) ? UNVERIFIED : null;
+  };
+  // With the clean room experiment on, what the readiness says of it: a Layer that may not be started makes the catalog unavailable
+  // (the launch refuses it, too), an agy the release gate did not verify is only said (cleanroom.mjs).
+  const cleanroomStatus = async signal => {
+    const settings = await coda.settings.get();
+    if (settings['antigravity.cleanroom'] !== true) return { notice: null };
+    const refused = await layerRefusal({ layer: settings['antigravity.cleanroomLayer'] || '', layerSha256: settings['antigravity.cleanroomLayerSha256'],
+      layerCache: join(root, 'cleanroom-layer-sha256.json') });
+    if (refused) return { failed: true, notice: refused };
+    // What cannot be told of agy (not to be read) is logged and says nothing in the readiness; the launch fails on it itself.
+    return { notice: await unverified(signal).catch(error => { console.warn(`净室实验：无法判断 agy 是否经门禁验证：${error.message}`); return null; }) };
   };
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
@@ -95,9 +104,8 @@ export async function activate(coda, { launch = start, readyMs, recheckLogin = r
       const result = previous
         ? { ...previous, credentials: await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error') }
         : await discoverCatalog(root, options => openRun({ ...options, executable, fail, launch }), signal);
-      // What cannot be told (agy not to be read) is logged and says nothing in the readiness; the launch fails on it itself.
-      const notice = await unverified(signal).catch(error => { console.warn(`净室实验：无法判断 agy 是否经门禁验证：${error.message}`); return null; });
-      return { ...result, notice };
+      const status = await cleanroomStatus(signal);
+      return { ...result, ...status, failed: result.failed || status.failed };
     },
   });
   dispose = () => {

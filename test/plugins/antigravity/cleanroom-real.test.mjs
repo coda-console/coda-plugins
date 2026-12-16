@@ -6,7 +6,8 @@
 // With the experiment off nothing changed: the existing tests (cleanroom.test.mjs, friend-runtime.test.mjs, packaged-real.test.mjs)
 // stand for that.
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,8 @@ import { adapter, checkOffer, fakeCore, fakeModel, initialize, prompt, sessionNe
 const agy = process.env.CODA_TEST_AGY, layer = process.env.CODA_TEST_AGY_CLEANROOM_LAYER;
 const skip = process.platform !== 'darwin' || process.arch !== 'arm64' || !agy || !layer
   ? 'needs a Mac with Apple Silicon, CODA_TEST_AGY and CODA_TEST_AGY_CLEANROOM_LAYER' : false;
+// The digest the settings expect of the layer: the launcher refuses a layer it does not hold the digest of.
+const layerSha256 = skip ? '' : createHash('sha256').update(readFileSync(layer)).digest('hex');
 
 test('the offer check takes the listing agy writes, and fails on any tool not registered', () => {
   const block = listing => '<mcp_servers>\nThe following MCP servers and their available tools are listed below, following this format:\n'
@@ -107,7 +110,7 @@ async function room(t) {
   const start = () => {
     const one = adapter({ CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: core.url, CODA_PLUGIN_STATE: state, CODA_TOOLS: JSON.stringify({ agy }),
       CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer,
-        'antigravity.cleanroomModelRelay': join(root, 'relay.sock') }) });
+        'antigravity.cleanroomLayerSha256': layerSha256, 'antigravity.cleanroomModelRelay': join(root, 'relay.sock') }) });
     adapters.push(one);
     return one;
   };

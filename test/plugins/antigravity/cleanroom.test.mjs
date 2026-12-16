@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +13,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const ENTRY = fileURLToPath(new URL('../../../plugins/antigravity/agent/isolated-entry.mjs', import.meta.url));
@@ -19,11 +22,11 @@ const ok = { protocolVersion: '2025-03-26', capabilities: { tools: {} } };
 const listed = { workspace: [{ name: 'workspace__bash', inputSchema: { type: 'object' } }, { name: 'remote_exec', inputSchema: { type: 'object' } }],
   coda: [{ name: 'workflow_task', inputSchema: { type: 'object' } }] };
 
-// The Core isolated entry, as Core starts it, with the clean room experiment set as `settings` gives it (by default: on, the fake
+// The Core isolated entry, as Core starts it, with the clean room experiment set as `settings` (or a function of the layer, its digest and the relay) gives it (by default: on, the fake
 // `layer agy-cleanroom` of cleanroom-layer.mjs in `mode`, a relay socket path), offered the sources `names` and its MCP callbacks
 // answered from `lists` (a source's tools, or a function of how many times it was listed before giving them, or of an error), its
-// environment with `env` added.
-async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lists = listed, env = {} } = {}) {
+// environment with `env` added. `layerSha256` is the digest the settings expect of the layer (by default its actual one; a function gives it from that).
+async function cleanroom(t, mode, { settings, layerSha256, cwd, names = ['workspace', 'coda'], lists = listed, env = {} } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agy-cleanroom-')));
   const directory = join(root, 'isolated'), state = join(root, 'state'), agy = join(root, 'agy'), layer = join(root, 'layer');
   await mkdir(directory, { mode: 0o700 });
@@ -33,6 +36,7 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
   await writeFile(layer, `#!/bin/sh\nexec '${process.execPath}' '${LAYER}' ${mode} '${root}/record.json' "$@"\n`);
   await chmod(agy, 0o755);
   await chmod(layer, 0o755);
+  const actual = createHash('sha256').update(await readFile(layer)).digest('hex');
   const calls = [], times = {}, starts = {};
   const mcp = createServer(async (request, response) => {
     const message = JSON.parse(await new Response(request).text());
@@ -60,10 +64,11 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
   let stderr = '', lines;
   // Started as Core starts it, and again as Core restarts it once it ended: the same controller, state and directories.
   const start = () => {
-    const child = spawn(process.execPath, [ENTRY], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
+    const child = spawn(process.execPath, [ENTRY], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
       CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: `http://127.0.0.1:${mcp.address().port}/callback`, CODA_PLUGIN_STATE: state,
       CODA_TOOLS: JSON.stringify({ agy }), ...env,
-      CODA_PLUGIN_SETTINGS: JSON.stringify(settings ?? { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer, 'antigravity.cleanroomModelRelay': relay }) } });
+      CODA_PLUGIN_SETTINGS: JSON.stringify((typeof settings === 'function' ? settings({ layer, actual, relay }) : settings) ?? { 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': layer,
+        'antigravity.cleanroomLayerSha256': typeof layerSha256 === 'function' ? layerSha256(actual) : layerSha256 ?? actual, 'antigravity.cleanroomModelRelay': relay }) } });
     child.stderr.on('data', chunk => { stderr += chunk; });
     const exited = once(child, 'close').then(([code, signal]) => ({ code, signal, stderr }));
     children.push({ child, exited });
@@ -94,7 +99,7 @@ async function cleanroom(t, mode, { settings, names = ['workspace', 'coda'], lis
     send({ id: 2, method: 'session/new', params: { cwd: '/elsewhere', mcpServers: [] } });
     return next();
   };
-  return Object.assign(room, { root, directory, agy, relay, calls, send, next, initialize, open, record, ran, restart: start,
+  return Object.assign(room, { root, directory, state, agy, layer, actual, relay, calls, send, next, initialize, open, record, ran, restart: start,
     parent: join(directory, 'cleanroom'), stderr: () => stderr });
 }
 
@@ -148,6 +153,136 @@ test('on, agy is started through the clean room entry with its digest worked out
   assert.deepEqual(await audited(home), ['start', 'home-cleanup', 'end']);
   assert.equal(await exists(home), false);
   assert.equal(await exists(record.flags['-mcp-socket']), false);
+});
+
+test('on with no digest of the layer set, or one that is not the layer\'s, the session is unavailable with the reason, and neither the layer nor agy is started', { timeout: 30000 }, async t => {
+  for (const [expected, reason] of [['', '未设置 Layer 摘要'], ['0'.repeat(64), 'Layer 摘要不符']]) {
+    const room = await cleanroom(t, 'ok', { layerSha256: expected });
+    const answer = await room.initialize();
+    assert.equal(answer.error.message, `净室入口 layer 不可启动：${reason}`);
+    assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
+    await room.exited;
+    // What is logged is the layer's path and its actual digest, and nothing is started in its place.
+    assert.ok(room.stderr().includes(`净室实验：${reason}（${room.layer}，SHA-256 ${room.actual}）`), room.stderr());
+    await assert.rejects(stat(join(room.root, 'record.json')), { code: 'ENOENT' });
+    assert.equal(await room.ran(), false);
+  }
+});
+
+test('a layer set with a relative path is refused, though the directory the entry runs in has a file of that name: the file looked at is the one started', { timeout: 30000 }, async t => {
+  const elsewhere = await mkdtemp(join(tmpdir(), 'agy-cwd-'));
+  t.after(() => rm(elsewhere, { recursive: true, force: true }));
+  const room = await cleanroom(t, 'ok', { cwd: elsewhere, settings: ({ actual, relay }) => ({ 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': './layer',
+    'antigravity.cleanroomLayerSha256': actual, 'antigravity.cleanroomModelRelay': relay }) });
+  // The entry's own directory has the very file the digest is of; the layer it would start (in the HOME's parent) is not that one.
+  await copyFile(room.layer, join(elsewhere, 'layer'));
+  const answer = await room.initialize();
+  assert.equal(answer.error.message, '净室入口 layer 不可启动：Layer 路径不是绝对路径');
+  assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
+  await room.exited;
+  await assert.rejects(stat(join(room.root, 'record.json')), { code: 'ENOENT' });
+  assert.equal(await room.ran(), false);
+});
+
+test('a layer that cannot be read is refused with that as the reason, and with no digest set the reason is that one', { timeout: 30000 }, async t => {
+  for (const [layerSha256, reason] of [['f'.repeat(64), '净室入口 layer 不可启动：Layer 读取失败：ENOENT'], ['', '净室入口 layer 不可启动：未设置 Layer 摘要']]) {
+    const room = await cleanroom(t, 'ok', { layerSha256, settings: ({ relay }) => ({ 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': '/nonexistent/layer',
+      'antigravity.cleanroomLayerSha256': layerSha256, 'antigravity.cleanroomModelRelay': relay }) });
+    const answer = await room.initialize();
+    assert.equal(answer.error.message, reason);
+    await room.exited;
+    assert.equal(await room.ran(), false);
+  }
+});
+
+test('a layer that is a FIFO with no writer is refused at once, not waited for, and so is an agy', { timeout: 10000 }, async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const room = await cleanroom(t, 'ok', { settings: ({ relay }) => ({ 'antigravity.cleanroom': true, 'antigravity.cleanroomLayer': join(tmpdir(), 'agy-fifo-' + process.pid),
+    'antigravity.cleanroomLayerSha256': 'f'.repeat(64), 'antigravity.cleanroomModelRelay': relay }) });
+  const fifo = join(tmpdir(), 'agy-fifo-' + process.pid);
+  execFileSync('mkfifo', [fifo]);
+  t.after(() => rm(fifo, { force: true }));
+  const answer = await room.initialize();
+  assert.equal(answer.error.message, '净室入口 layer 不可启动：Layer 不是普通文件');
+  await assert.rejects(agyDigest(fifo, join(room.root, 'cache.json')), { code: 'NOT_REGULAR' });
+  await room.exited;
+  assert.equal(await room.ran(), false);
+});
+
+test('a digest cache that cannot be written is logged and changes nothing: the layer whose digest is the one set is started', { timeout: 30000 }, async t => {
+  const room = await cleanroom(t, 'ok', { env: { CODA_PLUGIN_STATE: '/nonexistent/state' } });
+  assert.ok((await room.open()).result.sessionId);
+  assert.equal((await room.record()).command, 'agy-cleanroom');
+  assert.ok(room.stderr().includes('摘要缓存写入失败（/nonexistent/state/cleanroom-layer-sha256.json）'), room.stderr());
+  assert.ok(room.stderr().includes('摘要缓存写入失败（/nonexistent/state/cleanroom-agy-sha256.json）'), room.stderr());
+});
+
+test('a cache that cannot be read or renamed over is logged only: the layer whose digest is the one set is started', { timeout: 30000 }, async t => {
+  const room = await cleanroom(t, 'ok');
+  // A directory where the cache file is: reading it fails, and so does the rename over it.
+  for (const name of ['cleanroom-layer-sha256.json', 'cleanroom-agy-sha256.json']) await mkdir(join(room.state, name));
+  assert.ok((await room.open()).result.sessionId);
+  for (const name of ['cleanroom-layer-sha256.json', 'cleanroom-agy-sha256.json']) {
+    assert.ok(room.stderr().includes(`摘要缓存读取失败（${join(room.state, name)}）`), room.stderr());
+    assert.ok(room.stderr().includes(`摘要缓存写入失败（${join(room.state, name)}）`), room.stderr());
+  }
+});
+
+test('a staged cache file that cannot be removed is logged only, and the digest is the one worked out', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-staged-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agy = join(root, 'agy'), cache = join(root, 'cache.json');
+  await writeFile(agy, 'one');
+  const warned = t.mock.method(console, 'warn', () => {});
+  // The rename fails with the staged file written, and then its removal fails as well.
+  t.mock.method(fsPromises, 'rename', async () => { throw new Error('rename denied'); });
+  t.mock.method(fsPromises, 'rm', async () => { throw new Error('remove denied'); });
+  syncBuiltinESMExports();
+  t.after(() => syncBuiltinESMExports());
+  assert.equal(await agyDigest(agy, cache), createHash('sha256').update('one').digest('hex'));
+  const said = warned.mock.calls.map(call => call.arguments[0]);
+  assert.ok(said.some(line => line.startsWith(`净室实验：摘要缓存写入失败（${cache}）：rename denied`)), said.join('\n'));
+  assert.ok(said.some(line => /^净室实验：摘要缓存暂存文件清理失败（.*cache\.json\.[0-9a-f-]+）：remove denied$/.test(line)), said.join('\n'));
+});
+
+test('a digest is not kept in the cache when the file changed while it was read', async t => {
+  const { agyDigest } = await import('../../../plugins/antigravity/agent/cleanroom.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'agy-digest-changed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const agy = join(root, 'agy'), cache = join(root, 'cache.json');
+  await writeFile(agy, 'one');
+  // The file is written over, its metadata with it, as it is being read.
+  let read = 0;
+  const open = fsPromises.open;
+  t.mock.method(fsPromises, 'open', async (...args) => {
+    const handle = await open(...args);
+    const stream = handle.createReadStream.bind(handle);
+    handle.createReadStream = options => {
+      read++;
+      writeFileSync(agy, 'two, longer');
+      return stream(options);
+    };
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => syncBuiltinESMExports());
+  await agyDigest(agy, cache);
+  assert.equal(read, 1);
+  assert.deepEqual((await readdir(root)).sort(), ['agy']);
+  // Read again with nothing changing under it, it is kept.
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal(await agyDigest(agy, cache), createHash('sha256').update('two, longer').digest('hex'));
+  assert.deepEqual((await readdir(root)).sort(), ['agy', 'cache.json']);
+});
+
+test('on with the digest of the layer set, in either case of hex digits, the layer is started as usual', { timeout: 30000 }, async t => {
+  for (const layerSha256 of [actual => actual, actual => actual.toUpperCase()]) {
+    const room = await cleanroom(t, 'ok', { layerSha256 });
+    assert.ok((await room.open()).result.sessionId);
+    assert.equal((await room.record()).command, 'agy-cleanroom');
+  }
 });
 
 test('a clean room session, its HOME new each time, cannot be resumed: loadSession is not declared and session/load or session/resume is refused', { timeout: 30000 }, async t => {
@@ -430,6 +565,7 @@ test('on with no layer set, or one that cannot be run, the session is unavailabl
     const answer = await room.initialize();
     assert.deepEqual(answer.error.data, { code: 'service_unavailable', effects: 'none' });
     assert.match(answer.error.message, /layer/);
+    if (!settings['antigravity.cleanroomLayer']) assert.equal(answer.error.message, '净室入口 layer 不可启动：未设置 Layer 路径');
     await room.exited;
     assert.equal(await room.ran(), false);
   }
