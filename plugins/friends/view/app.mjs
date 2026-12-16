@@ -112,6 +112,7 @@ function onChange({ type, entry }) {
   const m = memberOf(members, entry?.owner);
   if (!m) return;
   const previousAuthor = m.author;
+  state.detail?.modelReads.delete(m.id);
   applyEntry(m, type === 'DELETED' ? null : entry);
   const rows = new Map(m.friends.map(f => [f.node, channelRow(m.rows.get(f.node) ?? returningRemoval(m, f), f)]));
   for (const [node, key] of m.rows) {
@@ -151,7 +152,9 @@ async function start() {
     readFriendHolders();
     const before = new Map(members.map(m => [m.id, m.offline]));
     if (!await readOffline()) return;
-    if (!readResources(undefined, { only: new Set(members.filter(m => before.get(m.id) !== m.offline).map(m => m.id)) }))
+    const changed = new Set(members.filter(m => before.get(m.id) !== m.offline).map(m => m.id));
+    for (const id of changed) state.detail?.modelReads.delete(id);
+    if (!readResources(undefined, { only: changed }))
       readLiveGrants(members.filter(m => before.get(m.id) === true && !m.offline).map(m => m.id));
     draw();
   }, OFFLINE_POLL_MS);
@@ -657,7 +660,7 @@ function openDetail(f, trigger) {
   // 先按当前弹层准入，再让这位好友在途的撤销重试锁住已显示的详情。
   if (!showDialog(detail.dialog, { trigger })) return;
   state.detail = { key: f.key, author: friendAuthor(f), nodes: f.connections.map(c => ({ memberId: c.memberId, node: c.node })), dir: 'out', dirChosen: false, filter: 'all',
-    reads: {}, gens: new Map(), inflight: new Map(), revokes: new WeakSet(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
+    modelReads: new Map(), reads: {}, gens: new Map(), inflight: new Map(), revokes: new WeakSet(), agentTitles: new Map(), ops: null, opsOpen: false, connsOpen: false, borrowErrors: new Map(), rowErrors: new Map(), removeAll: null };
   state.removing = null; state.menu = null;
   drawDetail();
   syncDialogs();
@@ -1112,10 +1115,11 @@ function shareRow({ key, name, tag, sub, subKind, scope, badge, busy, menu, body
 const DIRS = [['out', '我授给 TA'], ['in', 'TA 授给我']];
 const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], ['exec', '远程执行机器'], ['model', '模型']];
 const TYPES = ['session', 'agent', 'exec', 'model'];
-// 收到的模型分享不在这里成行：Coda 直接把它挂进本机的模型服务列表。
-const NATIVE_MODELS_NOTE = '好友分享给你的模型在本机的模型服务列表里';
-// 「TA 授给我」列出的资源类型（模型不在这里列）。
-const IN_EMPTY = 'TA 还没有授给你会话、Agent 或远程执行机器';
+function receivedModelRow(service) {
+  const plugin = { 'openai-completions': 'OpenCode', 'openai-responses': 'Codex', 'anthropic-messages': 'Claude' }[service.api];
+  return shareRow({ name: `好友 · ${service.name}`.slice(0, 80), sub: models.apiText(service.api), badge: ['已收到通知', 'pending'],
+    scope: h('span', { class: 'g-sub' }, `在「设置 › 插件 › ${plugin} › 模型服务」中勾选此服务。能否调用以实际请求为准。`) });
+}
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
 function drawResources(d, f) {
@@ -1131,18 +1135,25 @@ function drawResources(d, f) {
     const issuer = row.type === 'exec' && memberById(row.revokeTargetMachine);
     if (belongs || (issuer?.loaded && execGrantFriend(issuer, row.raw, friends) === f)) d.revokes.add(row);
   }
+  const received = models.received(f, members, d.modelReads, ask, () => { if (state.detail === d) draw(); });
+  if (mine) mine.in.model = received.rows;
+  const uncertain = received.loading || received.incomplete;
+  const modelHint = !f.rootAuthor ? '模型分享需要与个人身份互认。' : received.loading ? '正在读取模型分享通知…' : received.incomplete ? '模型分享通知未读全，请检查好友通道和接收电脑的好友插件版本。' : null;
+  const countText = (n, partial) => partial ? (n ? `${n}+` : '—') : String(n);
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
   // 没动过方向的：我授给 TA 是空的、TA 授给我有东西，就先看后者。
   if (!d.dirChosen) d.dir = !total('out') && total('in') ? 'in' : 'out';
   const dir = d.dir, types = d.filter === 'all' ? TYPES : [d.filter];
   const rowsOf = group => types.flatMap(type => (group ? group[dir][type] : []).map(row => ({ type, row })));
-  const block = rowsByType => types.map(type => {
-    const rows = rowsByType.filter(one => one.type === type).map(one => resourceRow(d, f, one.row));
+  const block = (rowsByType, legacyGroup = false) => types.map(type => {
+    const incoming = type === 'model' && dir === 'in';
+    if (incoming && legacyGroup) return null;
+    const rows = rowsByType.filter(one => one.type === type).map(one => incoming ? receivedModelRow(one.row) : resourceRow(d, f, one.row));
     if (!rows.length && d.filter === 'all') return null;
-    return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
+    return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, countText(rows.length, incoming && uncertain))),
       h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
-        : type === 'model' && dir === 'in' ? NATIVE_MODELS_NOTE
+        : incoming ? modelHint ?? '暂未收到模型分享通知'
         : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
   const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length, empty = !mineRows.length && !legacy.some(g => rowsOf(g).length) && d.filter === 'all';
@@ -1151,19 +1162,19 @@ function drawResources(d, f) {
   const canGrant = f.connections.some(c => c.status === 'bound');
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
-      onclick: () => { d.dir = id; d.dirChosen = true; draw(); } }, label, h('span', { class: 'count' }, String(total(id)))))),
+      onclick: () => { d.dir = id; d.dirChosen = true; draw(); } }, label, h('span', { class: 'count' }, countText(total(id), id === 'in' && uncertain))))),
     h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id), 'data-focus-id': `filter:${id}`,
       onclick: () => { d.filter = id; draw(); } }, label))),
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
       onclick: e => openManualShare({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
     loading ? h('p', { class: 'empty' }, '正在读取…') : empty
-      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : IN_EMPTY)) : block(mineRows),
+      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : modelHint ?? '暂未收到 TA 分享的资源')) : block(mineRows),
     legacy.map(group => (rowsOf(group).length ? h('div', { class: 'legacy' }, h('h4', { class: 'sub-head' }, `单机旧授权 · 在 ${machineName(group.key.split(':a:')[0])} 上`),
-      h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group))) : null)),
+      h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group), true)) : null)),
     empty ? null : unread,
-    // 「TA 授给我」的「全部」下补一句分享来的模型在哪（筛到「模型」时空行里已经写了）。
-    !loading && dir === 'in' && d.filter === 'all' ? h('p', { class: 'hint' }, NATIVE_MODELS_NOTE) : null,
+    dir === 'in' && modelHint && ((d.filter === 'all' && !empty) || (d.filter === 'model' && received.rows.length))
+      ? h('p', { class: 'hint' }, modelHint) : null,
     h('details', { class: 'ops', open: d.opsOpen, ontoggle: e => {
       if (e.target.open === d.opsOpen) return;
       d.opsOpen = e.target.open;

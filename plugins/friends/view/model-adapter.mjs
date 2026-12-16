@@ -1,5 +1,5 @@
 // 模型分享的薄适配层（页面只经它读写模型授权，与 session-adapter.mjs 同样的分工），返回结构即 resource-model 的 `reads[成员]`。
-// 好友模型分享只走宿主原生一条路：这里只管授权的签发、改范围、撤销，发现通知（coda/model-use-notice v3）、接收端挂出 models/f-…、网关入站都由宿主做。
+// 好友模型分享只走宿主原生一条路：这里读收到的通知，负责授出的签发、改范围、撤销。发布发现通知（coda/model-use-notice v3）、接收端挂出 models/f-…、网关入站都由宿主做。
 // - 授权正本在服务所在的持有机 A 的 coda/resource-grant@1（记录 ID 就是 A 的机器 ID，A 不必装好友插件）：资源 `{ kind, id, holder }` 是空间里的原生模型服务
 //   （kind 是接口名 openai-completions、openai-responses、anthropic-messages，id 是服务 UUID），能力 `model-use`，只授给经个人证书认证的好友（rootAuthor），裸机器绑定的一律拒绝。
 //   机主在页面里直接对 A 调 issue、update-scope、revoke（调用 id 就是 requestId），结果待确认时按 lookup-request 查回（命中、明确查无、A 不可达照常抛错）。
@@ -228,4 +228,35 @@ export const revoke = ({ member, grant: held, requestId }, coda) => write(coda, 
 export async function lookup({ member, requestId, issued = false }, ask, coda) {
   const found = await lookupGrant({ member, requestId, v2: true }, ask, coda);
   return issued && found?.outcome ? { ...found, outcome: await settle({ member, grant: found.outcome }, coda) } : found;
+}
+
+// 详情按好友和接收身份读通知。同一授权可能从几台传来，同一目标也可能有多份授权，按宿主的服务口径合并。
+export function received(friend, members, cache, ask, redraw) {
+  const services = new Map(), seen = new Set();
+  let loading = false, incomplete = false;
+  for (const channel of friend.connections) {
+    if (!friend.rootAuthor || !channel.certified || channel.conflict || channel.status !== 'bound' || seen.has(channel.memberId)) continue;
+    seen.add(channel.memberId);
+    const member = memberById(members, channel.memberId);
+    if (!member?.author || member.offline) { incomplete = true; continue; }
+    const input = { author: friend.rootAuthor, recipient: member.author };
+    const previous = cache.get(member.id);
+    if (previous?.author !== input.author || previous.recipient !== input.recipient) {
+      const read = { ...input, pending: true };
+      cache.set(member.id, read);
+      ask(member, 'models.received', input).then(value => { read.value = value; }, () => { read.value = null; }).finally(() => {
+        read.pending = false;
+        if (cache.get(member.id) === read) redraw();
+      });
+    }
+    const { pending, value } = cache.get(member.id);
+    if (pending) { loading = true; continue; }
+    if (!Array.isArray(value?.services)) { incomplete = true; continue; }
+    if (value.truncated !== false) incomplete = true;
+    for (const service of value.services) {
+      const target = JSON.stringify([service.holder, service.api, service.id]);
+      if (!services.has(target) || services.get(target).version < service.version) services.set(target, service);
+    }
+  }
+  return { rows: [...services.values()], loading, incomplete: incomplete || !seen.size };
 }

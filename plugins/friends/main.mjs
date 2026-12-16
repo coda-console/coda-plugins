@@ -21,7 +21,7 @@
 //   原生客户端走具名服务 graph-sync（只认机主人证），同空间各台经协议操作、跨空间直连好友经单跳隧道自动双向对齐。出错不影响别的功能。
 // - 转借（lib/transit-runtime.mjs）：借入的 Agent 再发成红包时，本机发布中转 coda/agent-runtime@1（spec.transit），答 Core 的 transit-route、
 //   execution-grant 与 forget；lineage 防环。
-// - 模型分享：只列可分享的原生模型服务（lib/model-targets.mjs，`models.targets`）；授权正本在持有机，签发、改范围、撤销由好友页直调持有机，
+// - 模型分享：列收到的通知和可分享的原生模型服务（lib/model-targets.mjs，`models.targets`）；授权正本在持有机，签发、改范围、撤销由好友页直调持有机，
 //   发现、接收与网关入站全由宿主原生处理。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -32,7 +32,7 @@ import { createSessionRead, SHARE } from './lib/session-read.mjs';
 import { createGateway } from './lib/gateway.mjs';
 import { createGraphSync } from './lib/graph-sync.mjs';
 import { createLendingRecord } from './lib/lending-record.mjs';
-import { targets as modelTargets } from './lib/model-targets.mjs';
+import { targets as modelTargets, received as receivedModels } from './lib/model-targets.mjs';
 import { createMachineRecord } from './lib/machine-record.mjs';
 import { openPacketStore } from './lib/packet-store.mjs';
 import { createPacketSettlement } from './lib/packet-settlement.mjs';
@@ -98,12 +98,13 @@ export async function activate(coda) {
         owner: entry.owner ?? null,
         restrictHint: sandboxHint(entry.spec?.os), ...(holder ? { idempotentRequests: true } : {}) })),
   };
+  const page = { ...shared, 'models.received': input => receivedModels(coda, gateway, input) };
   coda.views.register('friends', {
     open(view) {
       view.onMessage(async message => {
         const { type: name, rid, ...input } = message ?? {};
-        if (!Object.hasOwn(shared, name) || typeof rid !== 'string') return;
-        try { view.postMessage({ type: 'reply', rid, ok: true, value: await shared[name](input) }); }
+        if (!Object.hasOwn(page, name) || typeof rid !== 'string') return;
+        try { view.postMessage({ type: 'reply', rid, ok: true, value: await page[name](input) }); }
         // `routed: false`：入口还没转到正本就拒了（如找不到持有机的好友桥），不是正本的业务答复。
         catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}), ...(e?.routed === false ? { routed: false } : {}) }); }
       });

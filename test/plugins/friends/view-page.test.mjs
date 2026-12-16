@@ -19,7 +19,7 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
-  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [], 'models.targets': () => [],
+  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [], 'models.targets': () => [], 'models.received': () => ({ services: [], truncated: false }),
   'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
 // 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
 // `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无；按授权号的 get 从那台的 list 里找，找不到就给那台调用最近答出的那一份。
@@ -1827,9 +1827,19 @@ const type = (node, value) => { node.value = value; node.fire('input', { target:
 const refusedWith = (code, message) => Object.assign(new Error(message), { code, effects: 'none' });
 // 超过 1 秒的定时器（模块回应的期限、写管线的恢复间隔）交给测试手动拨。
 function stubTimers(t) {
-  const real = globalThis.setTimeout, timers = [];
-  globalThis.setTimeout = (fn, ms, ...args) => (ms >= 1000 ? (timers.push({ fn, ms }), { unref() {} }) : real(fn, ms, ...args));
-  t.after(() => { globalThis.setTimeout = real; });
+  const real = globalThis.setTimeout, clear = globalThis.clearTimeout, timers = [];
+  // 详情同时读通知和处理授权写。已回包的读会取消超时，不能抢走仍在途的写的同档计时器。
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms < 1000 || !ms) return real(fn, ms, ...args);
+    const timer = { fn, ms, unref() {} };
+    timers.push(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = timer => {
+    const at = timers.indexOf(timer);
+    if (at < 0) clear(timer); else timers.splice(at, 1);
+  };
+  t.after(() => { globalThis.setTimeout = real; globalThis.clearTimeout = clear; });
   return { has: ms => timers.some(one => one.ms === ms), fire: ms => { const at = timers.findLastIndex(x => x.ms === ms); const [one] = timers.splice(at, 1); one.fn(); } };
 }
 const TARGETS = [{ id: 'rx-1', name: '书房的 Mac mini', os: 'Darwin 24.2.0', user: 'leavan', available: true, restrictHint: true, owner: 'a' },
@@ -7161,19 +7171,69 @@ test('分享模型 · 签发回执丢失期间授权被撤销：查回拿到 act
   assert.deepEqual(sentOf(log, 'models.announce'), []);
 });
 
-test('收到的：好友分享给我的模型不在这里成行——「全部」下空态只说本页列出的类型并写明模型在本机的模型服务列表里，筛到「模型」也写这句；不问任何一台 models.list', async t => {
-  const NOTE = '好友分享给你的模型在本机的模型服务列表里';
-  const { page, log, detail } = await openPerson(t);
-  await flush();
+test('收到的模型：两台收到同一服务只计一次，显示最新名字、接口和启用入口，不声称可用', async t => {
+  const service = { api: 'openai-completions', holder: 'rig', id: NATIVE };
+  const { page, log, detail } = await openPerson(t, { share: { 'models.received': (msg, machine) => {
+    assert.equal(msg.author, FRIEND);
+    return { services: [{ ...service, version: machine === 'a' ? 2 : 1, name: machine === 'a' ? 'Huihui' : '旧名' }], truncated: false };
+  } } });
   tabIn(page, detail, 'TA 授给我').fire('click');
-  await flush();
-  assert.ok(detail.textContent.includes('TA 还没有授给你会话、Agent 或远程执行机器') && detail.textContent.includes(NOTE), detail.textContent);
-  assert.ok(!detail.textContent.includes('TA 还没有授给你东西'), detail.textContent);
+  assert.equal(tabIn(page, detail, 'TA 授给我').textContent, 'TA 授给我1');
+  assert.match(detail.textContent, /好友 · Huihui/);
   tabIn(page, detail, '模型').fire('click');
-  await flush();
-  assert.ok(detail.textContent.includes(NOTE) && !detail.textContent.includes('TA 还没有授给你模型'), detail.textContent);
-  assert.equal(listRows(page, detail).length, 0);
+  const rows = listRows(page, detail);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].textContent, /OpenAI Chat.*OpenCode.*已收到通知/);
+  assert.doesNotMatch(rows[0].textContent, /可用|撤销|旧名/);
   assert.deepEqual(modelNotices(log), []);
+});
+
+test('收到的模型：读失败或截断时不把未知显示成零', async t => {
+  const { page, detail } = await openPerson(t, { share: { 'models.received': byMachine({
+    a: () => { throw new Error('不可达'); }, b: { services: [], truncated: true },
+  }) } });
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  assert.doesNotMatch(detail.textContent, /TA 授给我0|还没有授给你/);
+  tabIn(page, detail, '模型').fire('click');
+  assert.match(detail.textContent, /模型分享通知未读全/);
+  assert.doesNotMatch(detail.textContent, /TA 分享给我的模型0/);
+});
+
+test('收到的模型：一台离线时保留另一台的通知，部分计数与完整计数有别', async t => {
+  const { page, detail } = await openPerson(t, { offline: ['b'], share: {
+    'models.received': () => ({ services: [{ api: 'openai-responses', holder: 'rig', id: NATIVE, name: '测试', version: 1 }], truncated: false }),
+  } });
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  assert.match(detail.textContent, /TA 授给我1[+]/);
+  assert.match(detail.textContent, /OpenAI Responses.*Codex.*模型分享通知未读全/);
+});
+
+test('收到的模型：接收身份切换后，旧身份迟到的通知不能进入新详情', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { share: { 'models.received': msg => msg.recipient === AUTHOR
+    ? gate.promise : { services: [], truncated: false } } });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  tabIn(page, detail, '模型').fire('click');
+  assert.match(detail.textContent, /正在读取模型分享通知/);
+  assert.doesNotMatch(detail.textContent, /TA 授给我0|TA 分享给我的模型0/);
+  feed(log, 'a', { friends: [PERSON('n1')] }, ME2);
+  await flush();
+  gate.resolve({ services: [{ api: 'anthropic-messages', id: NATIVE, holder: 'rig', version: 7, name: '旧身份服务' }], truncated: false });
+  await flush();
+  assert.match(detail.textContent, /暂未收到模型分享通知/);
+  assert.doesNotMatch(detail.textContent, /旧身份服务/);
+});
+
+test('收到的模型：完整的空列表只表示没有收到通知', async t => {
+  const { page, detail } = await openPerson(t);
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  tabIn(page, detail, '模型').fire('click');
+  assert.match(detail.textContent, /暂未收到模型分享通知/);
 });
 
 // ---- 按型号授权：原生服务的 model-use 带 conditions（{} 全部型号、{ models } 指定型号），改范围走 update-scope ----
