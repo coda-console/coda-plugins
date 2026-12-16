@@ -5,7 +5,7 @@
 // 也不把匹配的快照当成功回执（节点写盘失败时内存与记录照样是新版本），只陈述看到的事实。
 // 诊断（冷却、最近的路由记录）是锚点那台机器的本地信息。外来文字（机器名、型号名、叶子名）只经 textContent / 文本节点渲染，从不拼进 innerHTML。
 // 页面分两个页签：「路由组」（上面这些）与「来源」（view/sources.mjs，全空间 Sources 总览与对持有机的管理、锚点收到的好友分享）；成员下拉同时列同协议的 Sources、物理叶子与好友分享。
-import { APIS, POLICY, compare, fitsModel, validateSnapshot, validateVersion } from '../lib/policy.mjs';
+import { APIS, POLICY, compare, validateSnapshot, validateVersion } from '../lib/policy.mjs';
 import { API_LABELS, blankGroup, blankMember, blankTier, duplicateName, move, toDraft, toGroups } from './draft.mjs';
 import { act, empty, fill, h, message, tag } from './dom.mjs';
 import { sameJson } from './json.mjs';
@@ -49,8 +49,7 @@ const anchorNode = () => nodes().find(node => node.id === anchor);
 const ref = node => ({ kind: POLICY, id: node.id });
 const leaves = () => status?.leaves ?? [];
 const sources = () => status?.sources ?? [];
-const friends = () => status?.friends ?? [];
-const leafTitle = id => leaves().find(leaf => leaf.id === id)?.title ?? sources().find(source => source.recordId === id)?.name ?? friends().find(friend => friend.id === id)?.displayName ?? shortId(id);
+const leafTitle = id => leaves().find(leaf => leaf.id === id)?.title ?? sources().find(source => source.recordId === id)?.name ?? shortId(id);
 
 // ——— 读记录 ———
 let queued = false;
@@ -411,7 +410,7 @@ function discard() {
 
 // ——— 画面 ———
 const parts = { tabs: h('nav', { class: 'tabs', role: 'tablist' }), groups: h('div', { class: 'tabpage groups' }), top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), reload: h('span'), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }), body: h('div', { class: 'body' }) };
-const sourcesTab = createSources({ nodes, sources, friends, refresh: () => refresh().then(drawAll) });
+const sourcesTab = createSources({ nodes, sources, refresh: () => refresh().then(drawAll) });
 let tab = 'groups';   // 默认停在「路由组」
 
 function drawAll() { drawTabs(); drawTop(); drawEditor(); drawLeaves(); drawDiag(); sourcesTab.draw(); }
@@ -503,21 +502,19 @@ function tierBlock(api, tiers, tier, index) {
     own.length ? null : empty('没有这个协议的叶子，加不了成员。', true));
 }
 
-// 成员下拉：同协议的来源（值是记录 ID）在前，物理叶子（值是叶子 ID）与好友分享（值是 friends 给的叶子 ID，只显示分享的显示名）在后；非对话协议的来源不是路由成员，不列。
-// 好友分享的型号一律取当前 status.friends 里能存进成员的那些，直接给点选，不另拉、不缓存。
+// 成员下拉：同协议的来源（值是记录 ID）在前，物理叶子（值是叶子 ID）在后；非对话协议的来源不是路由成员，不列。
 const placeOf = item => `${item.location}${item.offline ? ' · 离线' : ''}`;
 const sourceState = source => `${source.enabled ? '' : ' · 已停用'}${source.enabled && !source.ready ? ' · 未就绪' : ''}`;
 const choices = api => [
   ...sources().filter(source => source.protocol === api).map(source => ({ id: source.recordId, label: `来源 · ${source.name}（${placeOf(source)}${sourceState(source)}）`, models: source.models })),
   ...leaves().filter(leaf => leaf.kind === api).map(leaf => ({ id: leaf.id, label: `${leaf.location} · ${leaf.title}${leaf.offline ? '（离线）' : ''}` })),
-  ...friends().filter(friend => friend.api === api).map(friend => ({ id: friend.id, label: friend.displayName, friend: true, models: friend.models.map(model => model.id).filter(id => fitsModel(friend.id, id)) })),
 ];
 
 function memberRow(api, own, members, member, index) {
   const found = own.find(choice => choice.id === member.leafId), known = Boolean(found);
   const options = [...own.map(choice => [choice.id, choice.label]), ...(known ? [] : [[member.leafId, `未知叶子 ${shortId(member.leafId)}`]])];
   const chips = h('div', { class: 'chips' });
-  const list = found?.friend ? { state: 'ok', ids: found.models } : modelLists.get(member.leafId) ?? (found?.models?.length ? { state: 'ok', ids: found.models } : undefined);   // 好友分享与已有静态型号的来源直接给点选
+  const list = modelLists.get(member.leafId) ?? (found?.models?.length ? { state: 'ok', ids: found.models } : undefined);   // 已有静态型号的来源直接给点选
   const drawChips = () => {
     if (list?.state !== 'ok') { fill(chips); return; }
     const hits = list.ids.filter(id => id.toLowerCase().includes(member.model.toLowerCase()));
@@ -529,7 +526,7 @@ function memberRow(api, own, members, member, index) {
     h('div', { class: 'line' }, select(member.leafId, options, value => { member.leafId = value; }, '叶子'), check(member.enabled, '启用', value => { member.enabled = value; }),
       step('上移', () => move(members, index, -1)), step('下移', () => move(members, index, 1)), step('删除', () => members.splice(index, 1))),
     h('div', { class: 'line' }, input(member.model, '型号', value => { member.model = value; drawChips(); }, '型号'), input(member.pool, '额度池（可选）', value => { member.pool = value; }, '额度池'),
-      found?.friend ? null : act(list?.state === 'loading' ? '拉取中…' : '拉取型号', () => fetchModels(member.leafId), { disabled: !known || list?.state === 'loading' })),
+      act(list?.state === 'loading' ? '拉取中…' : '拉取型号', () => fetchModels(member.leafId), { disabled: !known || list?.state === 'loading' })),
     list?.state === 'error' ? h('p', { class: 'warn small' }, `拉不到型号：${list.error}`) : null,
     chips);
 }

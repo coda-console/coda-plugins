@@ -1,5 +1,6 @@
 // model-router 测试的共用件：假的 coda.modelServices、本地假上游、按「叶子编号」造叶子与策略。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
@@ -32,8 +33,10 @@ export function groups(spec) {
 export const snapshot = (generation, editor, spec) => ({ version: { generation, editor }, groups: groups(spec) });
 
 // 假的 coda.modelServices：`leaves` 是 listPhysical 的回答，`change()` 触发 onPhysicalChanged，`handles` 是登记过的本机服务。
+// `provided` 是 provide 给出的全部句柄（服务 UUID 由 id、api、incarnation 派生，同样的三者得同一个）；`refuse` 是一个错误时 provide 当场抛它，
+// `reject` 是一个错误时 ready 以它失败；`gate` 给了 ready 就先等它。
 export function fakeModelServices(leaves = []) {
-  const state = { leaves, listeners: new Set(), handles: [], listCalls: 0, gate: null, fail: false };
+  const state = { leaves, listeners: new Set(), handles: [], listCalls: 0, gate: null, fail: false, provided: [], refuse: null, reject: null };
   const apis = { openai: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages', gemini: 'gemini-generate' };
   const api = {
     // 拉取开始时的叶子表，拉的途中变了也不改：像真实的慢查询那样可能过时。
@@ -45,6 +48,21 @@ export function fakeModelServices(leaves = []) {
         dispose() { this.disposed = true; },
       };
       state.handles.push(handle);
+      return handle;
+    },
+    provide(id, entry) {
+      if (state.refuse) throw state.refuse;
+      const hex = createHash('sha256').update(`${id}\0${entry.api}\0${entry.incarnation}`).digest('hex');
+      const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+      const reject = state.reject;
+      const handle = {
+        id, api: entry.api, name: `models/s-${id}`, service: `coda://${entry.api}/${uuid}`, entry: structuredClone(entry), updates: [], disposed: false,
+        ready: Promise.resolve(state.gate).then(() => { if (reject) throw reject; }),
+        update(next) { this.updates.push(next); },
+        async dispose() { this.disposed = true; },
+      };
+      handle.ready.catch(() => {});
+      state.provided.push(handle);
       return handle;
     },
     onPhysicalChanged(fn) { state.listeners.add(fn); return { dispose() { state.listeners.delete(fn); } }; },

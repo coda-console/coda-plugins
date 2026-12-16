@@ -1,5 +1,6 @@
 // Sources 的本机存储：非密配置在 sources.json（临时文件 + rename 原子写回），API Key 单独在 source-secrets/<id>.key（目录 0700、文件 0600）。
 // 密文不进 sources.json、记录、日志与错误文本；对外只有 `keySet`，原 Key 只能经 readSecret 给持有机发上游请求用。方法都是同步的，一次一件。
+import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ID, normalizeApiKey, normalizeSource } from './protocols.mjs';
@@ -16,7 +17,7 @@ export class SourceStore {
     Object.assign(this, { now, log });
     this.file = join(dir, 'sources.json');
     this.secrets = join(dir, 'source-secrets');
-    this.sources = new Map();   // id → { ...规整后的配置, configRevision, updatedAt }
+    this.sources = new Map();   // id → { ...规整后的配置, configRevision, updatedAt, incarnation }（incarnation 见 save）
     this.retired = new Map();   // 小写 id → 已删来源的最高 configRevision：同 id 重建从它往上续，旧确认卡不会撞上新来源的版本号
   }
 
@@ -32,12 +33,12 @@ export class SourceStore {
       if (ID.test(key) && key === key.toLowerCase() && Number.isSafeInteger(revision) && revision > 0) this.retired.set(key, revision);
     }
     for (const [id, one] of Object.entries(saved.sources)) {
-      const { configRevision, updatedAt, ...config } = one, { source, problem } = normalizeSource(config);
-      if (problem || source.id !== id || this.clash(id) || !Number.isSafeInteger(configRevision) || configRevision < 1 || !Number.isSafeInteger(updatedAt)) {
-        this.log(`sources.json 里的 ${id} 不合规则，忽略：${problem ?? '版本、时间或 id 不合规'}`);
+      const { configRevision, updatedAt, incarnation, ...config } = one, { source, problem } = normalizeSource(config);
+      if (problem || source.id !== id || this.clash(id) || !Number.isSafeInteger(configRevision) || configRevision < 1 || !Number.isSafeInteger(updatedAt) || (incarnation !== undefined && !ID.test(incarnation))) {
+        this.log(`sources.json 里的 ${id} 不合规则，忽略：${problem ?? '版本、时间、incarnation 或 id 不合规'}`);
         continue;
       }
-      this.sources.set(id, { ...source, configRevision, updatedAt });
+      this.sources.set(id, { ...source, configRevision, updatedAt, ...(incarnation === undefined ? {} : { incarnation }) });
     }
   }
 
@@ -107,7 +108,10 @@ export class SourceStore {
     nextRetired.delete(lower);   // 重建后 live 条目已承载更高版本，水位不必再留
     const nextRevision = Math.max(this.sources.get(source.id)?.configRevision ?? 0, this.retired.get(lower) ?? 0) + 1;
     if (!Number.isSafeInteger(nextRevision)) throw new TypeError('来源版本号已达上限');
-    const entry = { ...source, configRevision: nextRevision, updatedAt: this.now() };
+    // incarnation：这条来源的这一次「出生」，作为空间模型服务提供时的身份（服务 ID 由它派生）。新建时生成，之后的保存、重启、开关切换都不变；
+    // 删掉后同 id 重建是新的一次出生，生成新的，旧授权不会落到新来源上。0.8.0 之前建的来源没有，第一次保存时补上。
+    const incarnation = (fresh ? null : this.sources.get(source.id).incarnation) ?? randomUUID();
+    const entry = { ...source, configRevision: nextRevision, updatedAt: this.now(), incarnation };
     // 密文先于配置：写不下或删不掉就什么配置也没变（effects: none）；配置写不下时，新建的 Source 回滚刚写的密文：回滚成功仍是 none，其余动过 Key 的都是 unknown。
     try {
       if (key !== null) this.writeSecret(source.id, key);
@@ -137,11 +141,16 @@ export class SourceStore {
     return old;
   }
 
-  // 公共摘要：配置 + keySet，绝不含 Key。
+  // 公共摘要：配置 + keySet，绝不含 Key（incarnation 也不在其中，见 incarnation()）。
   toPublicRecord(id) {
     const entry = this.sources.get(id);
-    return entry ? { ...structuredClone(entry), keySet: this.keySet(id) } : null;
+    if (!entry) return null;
+    const { incarnation, ...rest } = structuredClone(entry);
+    return { ...rest, keySet: this.keySet(id) };
   }
+
+  // 作为空间模型服务提供时的 incarnation；没有这个 id 或还没生成是 null。
+  incarnation(id) { return this.sources.get(id)?.incarnation ?? null; }
 
   list() { return [...this.sources.keys()].map(id => this.toPublicRecord(id)); }
 }

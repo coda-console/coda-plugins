@@ -76,7 +76,7 @@ test('source-list：本机在前、其余按名称与 ID 排序；离线标记�
   assert.equal(holders[0].recordId, (await a.own()).id);
   assert.deepEqual(sources.map(({ id }) => id).sort(), ['main', 'remote']);
   const main = sources.find(({ id }) => id === 'main'), remote = sources.find(({ id }) => id === 'remote');
-  assert.deepEqual(Object.keys(main).sort(), ['authMode', 'baseUrlHost', 'capabilities', 'configRevision', 'enabled', 'holder', 'holderName', 'id', 'keySet', 'local', 'models', 'name', 'offline', 'protocol', 'ready', 'recordId'].sort());
+  assert.deepEqual(Object.keys(main).sort(), ['authMode', 'baseUrlHost', 'capabilities', 'configRevision', 'enabled', 'holder', 'holderName', 'id', 'keySet', 'spaceService', 'local', 'models', 'name', 'offline', 'protocol', 'ready', 'recordId'].sort());
   assert.deepEqual([main.holder, main.holderName, main.local, main.baseUrlHost, main.keySet, main.ready], [(await a.own()).owner, 'Mac A', true, 'api.example.com', true, true]);
   assert.deepEqual([remote.holder, remote.holderName, remote.local, remote.offline, remote.baseUrlHost], ['machine-bbbb', 'Mac B', false, false, 'b.example.com']);
   const text = JSON.stringify([holders, sources, a.logs]);
@@ -159,7 +159,7 @@ test('source-get：非 header 模式可省略 authHeader，recordId 可为空，
   const source = base({ authMode: 'default', models: [], headers: {}, extraBody: {}, capabilities: [], enabled: true, recordId: null, keySet: false, configRevision: 1 });
   for (const updatedAt of [undefined, '123']) {
     a.coda.openStream = async () => Response.json({ source: { ...source, updatedAt }, clashId: null });
-    assert.deepEqual((await a.host.self('source-get', { holder: 'Mac B', id: 'main' })).source, source);
+    assert.deepEqual((await a.host.self('source-get', { holder: 'Mac B', id: 'main' })).source, { ...source, spaceService: false });   // 0.8.0 之前的持有机不回 spaceService：规整成关闭
   }
 });
 
@@ -202,7 +202,7 @@ test('source-save 本机：新建、keep/set/clear Key、更新保留 recordId�
   const created = await save(h, { source: base({ models: ['m1'] }), apiKeyAction: 'set', apiKeyFile: file });
   assert.deepEqual([created.ok, created.created, created.holder.local, created.source.holder, created.source.holderName, created.source.keySet, created.source.ready, created.source.configRevision],
     [true, true, true, (await h.own()).owner, 'Mac A', true, true, 1]);
-  assert.deepEqual(Object.keys(created.source).sort(), ['authMode', 'baseUrlHost', 'capabilities', 'configRevision', 'enabled', 'holder', 'holderName', 'id', 'keySet', 'models', 'name', 'protocol', 'ready', 'recordId'].sort());
+  assert.deepEqual(Object.keys(created.source).sort(), ['authMode', 'baseUrlHost', 'capabilities', 'configRevision', 'enabled', 'holder', 'holderName', 'id', 'keySet', 'spaceService', 'models', 'name', 'protocol', 'ready', 'recordId'].sort());
   assert.equal(secretOf(h), KEY);
   assert.equal(existsSync(file), false);
   const kept = await save(h, { source: base({ name: '改名' }) });

@@ -92,8 +92,8 @@ function summaryEntry(value, id) {
   if (!isObject(value) || value.id !== id || !(value.recordId === null || typeof value.recordId === 'string') || typeof value.name !== 'string' || typeof value.protocol !== 'string'
     || typeof value.baseUrlHost !== 'string' || !['none', 'configured'].includes(value.authMode) || !isStrings(value.models) || !isStrings(value.capabilities)
     || ['enabled', 'keySet', 'ready'].some(key => typeof value[key] !== 'boolean') || !isRevision(value.configRevision)) return null;
-  const { recordId, name, protocol, baseUrlHost, authMode, models, capabilities, enabled, keySet, ready, configRevision } = value;
-  return { recordId, id, name, protocol, baseUrlHost, authMode, models, capabilities, enabled, keySet, ready, configRevision };
+  const { recordId, name, protocol, baseUrlHost, authMode, models, capabilities, enabled, spaceService, keySet, ready, configRevision } = value;
+  return { recordId, id, name, protocol, baseUrlHost, authMode, models, capabilities, enabled, ...(typeof spaceService === 'boolean' ? { spaceService } : {}), keySet, ready, configRevision };   // spaceService：0.8.0 之前的持有机没有
 }
 const CLIENT_CODES = { 400: 'invalid_input', 403: 'forbidden', 404: 'unsupported', 409: 'conflict', 413: 'invalid_input' };
 

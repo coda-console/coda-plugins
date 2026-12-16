@@ -13,14 +13,12 @@ export const DEFAULT_GEMINI = { defaultGroup: 'deepseek-v4.1-flash', models: { '
 export const LIMITS = { groups: 100, tiers: 8, members: 64, geminiModels: 100, text: 200, bytes: 56 * 1024 };
 const GROUP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// 好友分享叶子的 ID（friends 给的 16 位十六进制）：只在收到分享的那台机器上有，别处按叶子缺席跳过。
+// 已删除的一期好友分享叶子的 ID 格式（16 位十六进制）：仍按合法格式收下，让还含这类旧成员的策略快照照样合法、能同步；这类叶子不再出现，成员一律按叶子缺席跳过。
 const FRIEND_LEAF = /^[0-9a-f]{16}$/;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // 字符串须是良构的 UTF-16：孤立的代理码元在 JSON 里合法，却编不进 URL 与 HTTP 头。
 const text = (value, max = LIMITS.text) => typeof value === 'string' && value.length > 0 && value.length <= max && value.isWellFormed();
-// 成员型号能不能存：好友分享的型号 ID 是 `<叶子 ID>/<上游原 ID>`，为这 17 个字符的稳定前缀另留长度，上游原 ID 与别的叶子一样至多 200 个字符。
-export const fitsModel = (leafId, model) => text(model, LIMITS.text + (FRIEND_LEAF.test(leafId) ? leafId.length + 1 : 0));
 const unknownKey = (object, allowed) => Object.keys(object).find(key => !allowed.includes(key));
 
 export function validateVersion(version) {
@@ -36,8 +34,9 @@ function validateMember(member, where) {
   if (!isObject(member)) return `${where} 须为对象`;
   const stray = unknownKey(member, ['leafId', 'model', 'pool', 'enabled']);
   if (stray) return `${where} 不认识 ${stray}`;
-  if (typeof member.leafId !== 'string' || !(UUID.test(member.leafId) || FRIEND_LEAF.test(member.leafId))) return `${where}.leafId 须为 UUID 或好友分享的叶子 ID`;
-  if (!fitsModel(member.leafId, member.model)) return `${where}.model 须为非空字符串`;
+  if (typeof member.leafId !== 'string' || !(UUID.test(member.leafId) || FRIEND_LEAF.test(member.leafId))) return `${where}.leafId 须为 UUID 或旧的好友分享叶子 ID`;
+  // 旧好友成员的型号是 `<叶子 ID>/<上游原 ID>`：沿用旧版为这 17 个字符前缀另留的长度，含这类成员的快照才照样合法、能同步（路由时按叶子缺席跳过）。
+  if (!text(member.model, LIMITS.text + (FRIEND_LEAF.test(member.leafId) ? member.leafId.length + 1 : 0))) return `${where}.model 须为非空字符串`;
   if (member.pool !== undefined && !text(member.pool)) return `${where}.pool 须为非空字符串`;
   if (typeof member.enabled !== 'boolean') return `${where}.enabled 须为布尔`;
   return null;

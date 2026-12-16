@@ -238,7 +238,7 @@ test('禁用、未就绪、离线的 Source 不被选中；google-gemini、decis
   const byId = Object.fromEntries(sources.map(source => [source.id, source]));
   assert.deepEqual(byId.live, {
     recordId: live.recordId, id: 'live', name: '可用', protocol: 'openai-completions', baseUrlHost: new URL(live.up.url).host, authMode: 'configured', models: [],
-    capabilities: ['text', 'structured', 'vision'], enabled: true, keySet: true, configRevision: live.source.configRevision, owner: TEST_OWNER, location: 'local',
+    capabilities: ['text', 'structured', 'vision'], enabled: true, spaceService: false, keySet: true, configRevision: live.source.configRevision, owner: TEST_OWNER, location: 'local',
     local: true, offline: false, ready: true,
   });
   assert.equal(byId.off.enabled, false); assert.equal(byId.off.ready, false);

@@ -1,5 +1,6 @@
 // 本地纯透传 HTTP 路由器：监听 127.0.0.1，按请求体里的 model（逻辑组名）选一个物理叶子，原样转发。
-// 例外是 Gemini 格式服务：请求经 gemini.mjs 翻成 OpenAI Chat 走 openai-completions 的同一套路由，回复翻回 Gemini。
+// 例外是 Gemini 格式服务：请求经 gemini.mjs 翻成 OpenAI Chat 走 openai-completions 的同一套路由，回复翻回 Gemini；
+// 以及 /sources/<来源 ID>：作为空间模型服务提供的本机来源的薄别名，原样交给 serveSource（来源直连的同一套转发），不选叶子。
 // 响应头提交之前按状态码换下一个叶子；一旦开始往客户端写，就不再重试、不拼接别的模型的输出。
 // 不记录请求与响应的正文，不记录任何认证头。
 import http from 'node:http';
@@ -29,6 +30,8 @@ export const COOLDOWN = {
   fail: 15_000, auth: 5 * 60_000, retryDefault: 60_000, retryMin: 5_000, retryMax: 300_000,
   quotaDefault: 15 * 60_000, quotaMin: 5 * 60_000, quotaMax: 6 * 60 * 60_000,
 };
+// 作为空间模型服务提供的来源的入口：/sources/<来源 ID> 之后是协议路径（OpenAI 两种的基址带 /v1，Anthropic 的客户端同样请求 /v1/…，开头的 /v1 一律去掉）。
+const SOURCE_PATH = /^\/sources\/([A-Za-z0-9_-]{1,64})(\/.*)?$/;
 const HOP = new Set(['connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const message = error => String(error?.message ?? error).slice(0, 200);
@@ -236,11 +239,12 @@ function collect(response, limit, ms, timers) {
 
 export class RouterServer {
   // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens? }。
-  // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source 或好友分享（origin 为 source、friend）时的调用，回 Response；叶子表里没有这两种叶子时可以不给。
+  // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source（origin 为 source）时的调用，回 Response；叶子表里没有 Source 叶子时可以不给。
+  // `serveSource(来源 ID, request, signal)`：/sources/<来源 ID> 入口的一次调用（request 是 Web Request，路径已是协议后缀），回 Response；不给时这个入口一律 404。
   // `stateDir`：给了就把每条完成态的脱敏路由记录落盘到它下面的 route-trace.jsonl（`maxBytes` 为单文件上限）；不给不落盘。
   // `timers`、`transports`、`nextRequestId` 只为测试注入：定时器的 set/clear，按协议发请求的 http/https，与请求关联号的生成。
-  constructor({ getPolicy, getLeaves, getLimits = () => ({}), callSource, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https }, stateDir, maxBytes, maxQueue, nextRequestId = () => randomBytes(6).toString('hex') }) {
-    Object.assign(this, { getPolicy, getLeaves, getLimits, callSource, cooldowns, now, log, timers, transports, nextRequestId });
+  constructor({ getPolicy, getLeaves, getLimits = () => ({}), callSource, serveSource, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https }, stateDir, maxBytes, maxQueue, nextRequestId = () => randomBytes(6).toString('hex') }) {
+    Object.assign(this, { getPolicy, getLeaves, getLimits, callSource, serveSource, cooldowns, now, log, timers, transports, nextRequestId });
     this.limits = { ...LIMITS, ...limits };
     this.server = null; this.closing = false; this.active = new Set(); this.activeGone = new Set(); this.inflight = new Set(); this.records = [];
     this.trace = stateDir ? new TraceLog({ dir: stateDir, maxBytes, maxQueue, log }) : null;
@@ -279,6 +283,8 @@ export class RouterServer {
 
   async dispatch(req, res) {
     const url = req.url ?? '/', query = url.indexOf('?'), pathname = query < 0 ? url : url.slice(0, query);
+    const source = SOURCE_PATH.exec(pathname);
+    if (source && this.serveSource) { await this.source(req, res, source[1], (source[2] ?? '').replace(/^\/v1(?=\/|$)/, ''), url.slice(pathname.length)); return; }
     const service = SERVICES.find(one => pathname === one.base || pathname.startsWith(`${one.base}/`));
     if (!service) { sendError(res, 'openai-completions', 404, `没有这个路径：${pathname}`); return; }
     const path = pathname.slice(service.base.length), rest = url.slice(service.base.length);
@@ -288,6 +294,24 @@ export class RouterServer {
     if (req.method !== known) { sendError(res, service.api, 405, `${pathname} 只收 ${known}`, { allow: known }); return; }
     if (known === 'GET') this.models(res, service);
     else await this.infer(req, res, service, rest);
+  }
+
+  // /sources/<来源 ID> 的一次调用：请求原样（方法、头、流式请求体、查询串）交给 serveSource，响应原样回；客户端走了或路由器关闭时取消。
+  async source(req, res, id, path, search) {
+    const stop = new AbortController(), handle = { destroy: () => stop.abort() };
+    this.active.add(handle);
+    res.on('close', () => { if (!res.writableFinished) stop.abort(); });
+    try {
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+      const body = req.method === 'GET' || req.method === 'HEAD' ? null : Readable.toWeb(req);
+      const request = new Request(`http://127.0.0.1${path || '/'}${search}`, { method: req.method, headers, body, duplex: 'half' });
+      const response = await this.serveSource(id, request, stop.signal);
+      if (stop.signal.aborted) { response.body?.cancel().catch(() => {}); return; }
+      res.writeHead(response.status, stripHeaders(Object.fromEntries(response.headers)));
+      if (response.body) await pipeline(Readable.fromWeb(response.body), res).catch(() => {});
+      else res.end();
+    } finally { this.active.delete(handle); }
   }
 
   // 策略里该 api 下的全部组名（叶子离线也留着），同时合 OpenAI 与 Anthropic 的列表口径；已知的窗口上限随组透出，未知的省略。
@@ -481,9 +505,9 @@ export class RouterServer {
 
   // 一次尝试：{ forwarded, status }（已开始回客户端）、{ gone }（客户端走了）、{ failed, kind?, failure? }（换下一个；failed 是进轨迹的安全摘要，failure 是留着的失败响应）。
   // 已开始回客户端后上游流中断（客户端还在）时调 `onBroken()`。
-  attempt(args) { return args.leaf.origin === 'source' || args.leaf.origin === 'friend' ? this.attemptSource(args) : this.attemptService(args); }
+  attempt(args) { return args.leaf.origin === 'source' ? this.attemptSource(args) : this.attemptService(args); }
 
-  // Source 与好友分享叶子：本机 Source 直接执行，远端的经持有机的 direct 流，好友分享经本机 friends 的 call 流；分类、冷却与透传和物理服务同一套。
+  // Source 叶子：本机 Source 直接执行，远端的经持有机的 direct 流；分类、冷却与透传和物理服务同一套。
   async attemptSource({ res, gone, rest, body, headers, leaf, member, tier, cool, requestId, onBroken }) {
     const query = rest.indexOf('?'), path = query < 0 ? rest : rest.slice(0, query), search = query < 0 ? '' : rest.slice(query);
     const stop = new AbortController(), payload = JSON.stringify({ ...body, model: member.model });

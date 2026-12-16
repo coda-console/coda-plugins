@@ -74,8 +74,9 @@ const parseOutputs = text => Object.fromEntries([...text.matchAll(/^(\w+)<<(CODA
 
 // ---------- 静态契约 ----------
 
-test('清单：版本 0.7.1、三个能力都登记，instructions 在 200 字内并点名三个能力', () => {
-  assert.equal(manifest.version, '0.7.1');
+test('清单：版本号取自 package.json 且是 x.y.z，宿主至少 Level 81（coda.modelServices.provide）；三个能力都登记，instructions 在 200 字内并点名三个能力', () => {
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.ok(manifest.engines.coda >= 81, `engines.coda ${manifest.engines.coda}`);
   assert.deepEqual(manifest.contributes.capabilities, ['save-policy', 'list-sources', 'save-source']);
   const { instructions } = manifest.contributes;
   assert.ok(instructions.length <= 200, `${instructions.length} 字`);
@@ -296,7 +297,7 @@ test('check：局部更新保留未传字段，绑定现有版本与持有机', 
   assert.equal(out.ok, true, out.error);
   const { source, ...plan } = JSON.parse(out.plan);
   assert.deepEqual(plan, { holder: me, holderName: 'Mac A', isNew: false, createOnly: false, expectedRevision: 1, clearApiKey: false });
-  assert.deepEqual(source, { id: 'main', name: '改名', protocol: 'openai-completions', baseUrl: 'https://api.example.com/v1', authMode: 'header', authHeader: 'x-token', models: ['m1', 'm2'], headers: { 'x-org': 'acme' }, extraBody: { top_p: 0.5 }, capabilities: ['text'], enabled: false });
+  assert.deepEqual(source, { id: 'main', name: '改名', protocol: 'openai-completions', baseUrl: 'https://api.example.com/v1', authMode: 'header', authHeader: 'x-token', models: ['m1', 'm2'], headers: { 'x-org': 'acme' }, extraBody: { top_p: 0.5 }, capabilities: ['text'], enabled: false, spaceService: false });
   assert.equal(out.title, '更新来源：改名（Mac A）');
   assert.equal(field(out, 'name').default, '改名');
   assert.equal(field(out, 'baseUrl').default, 'https://api.example.com/v1');

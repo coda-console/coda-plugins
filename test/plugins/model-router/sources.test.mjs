@@ -50,7 +50,7 @@ test('协议校验：6 种协议都能规整，默认鉴权与默认能力按协
     assert.deepEqual(PROTOCOLS[protocol].auth, auth);
     const { source, problem } = normalizeSource(base({ protocol }));
     assert.equal(problem, undefined);
-    assert.deepEqual(source, { id: 'main', name: '主上游', protocol, baseUrl: 'https://api.example.com/v1', authMode: 'default', models: [], headers: {}, extraBody: {}, capabilities, enabled: true });
+    assert.deepEqual(source, { id: 'main', name: '主上游', protocol, baseUrl: 'https://api.example.com/v1', authMode: 'default', models: [], headers: {}, extraBody: {}, capabilities, enabled: true, spaceService: false });
   }
 });
 
@@ -61,7 +61,7 @@ test('协议校验：规整字段（去空白、去重、头名小写、结尾�
   }));
   assert.deepEqual(source, {
     id: 'main', name: '名字', protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:8000/v1', authMode: 'header', authHeader: 'x-token',
-    models: ['a', 'b'], headers: { 'x-org': 'acme' }, extraBody: { temperature: 0.2, stop: ['x'] }, capabilities: ['text', 'vision'], enabled: false,
+    models: ['a', 'b'], headers: { 'x-org': 'acme' }, extraBody: { temperature: 0.2, stop: ['x'] }, capabilities: ['text', 'vision'], enabled: false, spaceService: false,
   });
 });
 
@@ -236,10 +236,10 @@ test('启动：本机 Sources 发布为 model-router/source@1 记录，spec 与 
   const records = await h.recordsOf(SOURCE);
   assert.deepEqual(records.map(({ spec }) => spec.id).sort(), ['local', 'main']);   // 不在本机配置里的旧记录被撤下
   const main = records.find(({ spec }) => spec.id === 'main'), local = records.find(({ spec }) => spec.id === 'local');
-  assert.deepEqual(main.spec, { id: 'main', name: '主上游', protocol: 'openai-completions', baseUrlHost: 'api.example.com', authMode: 'configured', models: ['m1'], capabilities: ['text', 'structured', 'vision'], enabled: true, keySet: true, configRevision: 1 });
+  assert.deepEqual(main.spec, { id: 'main', name: '主上游', protocol: 'openai-completions', baseUrlHost: 'api.example.com', authMode: 'configured', models: ['m1'], capabilities: ['text', 'structured', 'vision'], enabled: true, spaceService: false, keySet: true, configRevision: 1 });
   assert.equal(main.status.machine, 'Mac A');
   assert.equal(main.status.ready, true);
-  assert.deepEqual(local.spec, { id: 'local', name: '本地', protocol: 'system-one', baseUrlHost: '127.0.0.1:9000', authMode: 'none', models: [], capabilities: ['decision'], enabled: false, keySet: false, configRevision: 1 });
+  assert.deepEqual(local.spec, { id: 'local', name: '本地', protocol: 'system-one', baseUrlHost: '127.0.0.1:9000', authMode: 'none', models: [], capabilities: ['decision'], enabled: false, spaceService: false, keySet: false, configRevision: 1 });
   assert.equal(local.status.ready, false);   // 已禁用：记录保留，enabled 为 false
   const listed = (await h.admin('/sources')).body.sources;
   assert.deepEqual(listed.map(({ recordId }) => recordId).sort(), records.map(({ id }) => id).sort());
@@ -253,7 +253,7 @@ test('source-admin：增删改查、no-store 响应头、同 id 更新保留 rec
   assert.deepEqual((await call('/sources')).body, { sources: [] });
   const created = (await call('/sources', { method: 'POST', body: base({ models: ['m'], headers: { 'x-org': 'a' }, extraBody: { top_p: 0.5 }, apiKeyAction: 'set', apiKey: KEY }) })).body;
   assert.match(created.recordId, /./);
-  assert.deepEqual(Object.keys(created).sort(), ['authMode', 'baseUrl', 'capabilities', 'configRevision', 'enabled', 'extraBody', 'headers', 'id', 'keySet', 'models', 'name', 'protocol', 'recordId', 'updatedAt'].sort());
+  assert.deepEqual(Object.keys(created).sort(), ['authMode', 'baseUrl', 'capabilities', 'configRevision', 'enabled', 'extraBody', 'headers', 'id', 'keySet', 'models', 'name', 'protocol', 'recordId', 'spaceService', 'updatedAt'].sort());
   assert.equal(created.keySet, true);
   assert.equal(created.configRevision, 1);
   assert.deepEqual(created.headers, { 'x-org': 'a' });

@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.41.1",
+  "version": "0.42.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 79
+    "coda": 80
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -45,7 +45,6 @@
   },
   "optionalUses": {
     "coda/usage@1": ["settlement"],
-    "model-router/source@1": ["read"],
     "model-router/policy@1": ["read"],
     "coda/plugin@1": ["read"],
     "claude/friend-runtime@1": ["session"],
@@ -79,58 +78,6 @@
         "streams": {
           "read": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } },
           "share": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } }
-        }
-      },
-      {
-        "name": "friends/model-share@1",
-        "title": "好友模型分享的网关桥与收到的分享",
-        "description": "每台一条记录（key local）。作网关：流 use 只收好友，目标只认三种原生接口名（openai-completions、openai-responses、anthropic-messages，ID 是 UUID）与旧的 model-router/source@1 的 friend-use；查询参数 holder（持有机 ID）、kind、id 定位（旧请求的 holder + source 照认），校验后剥离，按目标协议预检路径（Chat：GET /models、POST /chat/completions；Responses：GET /models、POST /responses；Anthropic 与来源记录：POST /messages、POST /messages/count_tokens、GET /models），以好友当前请求单跳委托（delegateFriend）交给持有机，由持有机宿主按 coda/resource-grant@1 核好友的根身份。不存授权、不记用量，Key 不出持有机；请求体与应答（含 SSE）流式透传。作好友机：操作 catalog 列出收到的分享（每项一个叶子：ID、api、显示名、型号），流 call 按叶子 ID（查询参数 leaf）与协议路径经好友通道转给分享方的网关；这两项只给本机的 model-router 插件，别的调用方一律 forbidden。",
-        "operations": {
-          "catalog": {
-            "safe": true,
-            "input": { "type": "object", "additionalProperties": false },
-            "result": {
-              "type": "object",
-              "properties": {
-                "revision": { "type": "string" },
-                "truncated": { "type": "boolean" },
-                "leaves": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "id": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-                      "api": { "enum": ["openai-completions", "openai-responses", "anthropic-messages"] },
-                      "displayName": { "type": "string" },
-                      "issuerRoot": { "type": "string" },
-                      "models": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": { "id": { "type": "string" }, "upstream": { "type": "string" }, "displayName": { "type": "string" } },
-                          "required": ["id", "upstream", "displayName"],
-                          "additionalProperties": false
-                        }
-                      }
-                    },
-                    "required": ["id", "api", "displayName", "issuerRoot", "models"],
-                    "additionalProperties": false
-                  }
-                }
-              },
-              "required": ["revision", "truncated", "leaves"],
-              "additionalProperties": false
-            }
-          }
-        },
-        "spec": { "type": "object", "additionalProperties": false },
-        "status": { "type": "object", "additionalProperties": false },
-        "streams": {
-          "use": { "shape": "http", "subprotocol": "model-router-upstream/1", "input": { "type": "object", "additionalProperties": false } },
-          "call": { "shape": "http", "subprotocol": "model-router-upstream/1", "input": { "type": "object", "additionalProperties": false } }
-        },
-        "permissions": {
-          "local-router": { "title": "本机模型管理与路由读取收到的好友模型分享，并经好友通道调用", "read": true, "operations": ["catalog"], "streams": ["call"] }
         }
       },
       {
@@ -879,7 +826,6 @@
       "friends/machine@1",
       "friends/agent-lending@1",
       "friends/session-share@1",
-      "friends/model-share@1",
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1",
       "coda/agent-runtime@1",
@@ -897,7 +843,6 @@
     "friendTunnels": { "endpoints": ["graph-sync"] },
     "friendStreams": [
       { "kind": "friends/session-share@1", "streams": ["share"] },
-      { "kind": "friends/model-share@1", "streams": ["use"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
@@ -910,7 +855,6 @@
       "friends/rpc-agent-targets",
       "friends/session-read",
       "friends/session-read-notice",
-      "friends/model-use-notice",
       "friends/quota-packet",
       "friends/bridge-entry"
     ]
