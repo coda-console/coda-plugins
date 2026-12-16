@@ -492,7 +492,7 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   for (const name of ['archives', 'publish']) assert.match(job(name), /printf '%s' "\$PENDING" > "\$RUNNER_TEMP\/plan\.json"/);
 });
 
-test('a package with private: true is neither listed, planned nor published; the three VM packages still are', async t => {
+test('a package with private: true is neither listed, planned nor published; observe and the three VM packages are', async t => {
   // 夹具：一个 private 的包（没有公开包名也不报错）和一个普通的公开包。
   const root = mkdtempSync(join(tmpdir(), 'publish-npm-private-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -514,18 +514,17 @@ test('a package with private: true is neither listed, planned nor published; the
   assert.deepEqual(pending([held, pkg], (...args) => { asked.push(args[1][1]); return E404; }), [{ name: NAME, version: '1.2.3' }]);
   assert.deepEqual(asked, [`${NAME}@1.2.3`]);
 
-  // 本仓：observe 现在是 private，三个 VM 子包照常进计划、进 dry-run、进发布。
+  // 本仓：observe 已接上三个 VM 子包、去掉了 private，和三个 VM 子包一样进计划、进 dry-run、进发布。
   const names = packages().map(({ manifest }) => manifest.name);
-  assert.ok(!names.includes('@coda-console/observe'));
-  for (const platform of ['darwin-arm64', 'linux-x64', 'linux-arm64']) assert.ok(names.includes(packageName(platform)), platform);
-  assert.equal(JSON.parse(readFileSync(new URL('../plugins/observe/package.json', import.meta.url), 'utf8')).private, true);
+  for (const name of ['@coda-console/observe', ...['darwin-arm64', 'linux-x64', 'linux-arm64'].map(packageName)]) assert.ok(names.includes(name), name);
+  assert.equal(JSON.parse(readFileSync(new URL('../plugins/observe/package.json', import.meta.url), 'utf8')).private, undefined);
 
   const lines = [];
   t.mock.method(console, 'log', line => lines.push(line));
   t.mock.method(process.stdout, 'write', () => true);
   await main(['--emit-plan'], { run: fakeNpm({ view: E404 }).run });
   const plan = JSON.parse(lines.join('\n')).map(({ name }) => name);
-  assert.ok(!plan.includes('@coda-console/observe'));
+  assert.ok(plan.includes('@coda-console/observe'));
   assert.equal(plan.filter(name => name.includes('/observe-vm-')).length, 3);
 
   const all = packages();
@@ -533,13 +532,13 @@ test('a package with private: true is neither listed, planned nor published; the
   const dry = fakeNpm({ pack, view: E404 });
   await main(['--dry-run'], { run: dry.run });
   const packed = dry.calls.filter(({ args }) => args[0] === 'pack').map(({ options }) => options.cwd);
-  assert.ok(!packed.some(dir => dir.endsWith('/plugins/observe')));
+  assert.ok(packed.some(dir => dir.endsWith('/plugins/observe')));
   assert.equal(packed.filter(dir => dir.includes('/observe-vm-')).length, 3);
   assert.equal(packed.length, all.length);
 
   const real = fakeNpm({ pack, view: E404, publish: { status: 0, stdout: '', stderr: '' } });
   await main([], { run: real.run });
   const sent = real.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd);
-  assert.ok(!sent.some(dir => dir.endsWith('/plugins/observe')));
+  assert.ok(sent.some(dir => dir.endsWith('/plugins/observe')));
   assert.equal(sent.filter(dir => dir.includes('/observe-vm-')).length, 3);
 });
