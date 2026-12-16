@@ -31,7 +31,9 @@ test('Claude and Antigravity leave runtime streams to Core and resolve grants wi
     assert.deepEqual(contributes.friendStreams.find(one => one.kind === runtime)?.streams, ['runtime-out', 'runtime-in', 'runtime-result']);
     const { registerRuntime } = await import(new URL('isolated-runtime.mjs', path));
     const agent = id === 'claude' ? 'claude-sdk' : id;
-    const host = createMockCoda({ plugin: { id } });
+    // Antigravity marks the directory of a session opened by the direct route under its state (agent/snapshot.mjs UNBOUND).
+    const state = await mkdtemp(join(tmpdir(), 'agy-grant-state-'));
+    const host = createMockCoda({ plugin: { id, state } });
     const streams = [];
     const target = randomUUID(), native = randomUUID(), participant = randomUUID(), bridge = randomUUID();
     const bridgeKind = 'friends/agent-bridge@1';
@@ -68,6 +70,7 @@ test('Claude and Antigravity leave runtime streams to Core and resolve grants wi
     } finally {
       dispose();
       await host.close();
+      await rm(state, { recursive: true, force: true });
     }
   }
 });

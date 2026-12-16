@@ -7,13 +7,15 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { credentialBridge } from './credential-bridge.mjs';
 import { filesProvider } from './files-provider.mjs';
 import { cleanFiles, layout, privateDirectory, readLogin } from './sealed-runtime.mjs';
+import { auditSize, consumed, discardStore, freshStore, GENERATION, KEY, restored, savedSession, snapshotStore, suspend, UNBOUND } from './snapshot.mjs';
 
 const exec = promisify(execFile);
 const template = JSON.parse(await readFile(new URL('./layer-policy.json', import.meta.url), 'utf8'));
@@ -22,9 +24,11 @@ const AUDITS_KEPT = 8;
 // Layer's own exit codes; any other is the guest's (agy's) exit status.
 const FAILED = 125, SUSPENDED = 75;
 
-// Where the Layer artifact is and its expected SHA-256, from the plugin settings (CODA_PLUGIN_SETTINGS for processes Coda starts).
+// Where the Layer artifact is and its expected SHA-256, and whether an idle session is saved to disk (snapshot.mjs), from the
+// plugin settings (CODA_PLUGIN_SETTINGS for processes Coda starts).
 export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')) {
-  return { path: settings?.['antigravity.layerPath'] || '', sha256: (settings?.['antigravity.layerSha256'] || '').toLowerCase() };
+  return { path: settings?.['antigravity.layerPath'] || '', sha256: (settings?.['antigravity.layerSha256'] || '').toLowerCase(),
+    snapshot: settings?.['antigravity.idleSnapshot'] !== false };
 }
 
 export async function fileDigest(path) {
@@ -113,12 +117,12 @@ export function layerExit({ code, signal }) {
 }
 
 // The session's policy. `profile` adds to the template (tests run Gemini API key mode against a local fake upstream):
-// argv, env, settings, `tcp` (guest target → upstream it is redirected to; any other goes direct), tlsRoots. `mount`: the
-// workspace is a provider mount, and the `exec` rules decide where a program agy starts runs (they and guest.refuseFork
-// exclude each other).
+// argv, env, settings, `tcp` (guest target → upstream it is redirected to; any other goes direct), tlsRoots, and `steps`, which
+// runs the guest on the pure Go engine with that step budget in place of HVF's. `mount`: the workspace is a provider mount, and
+// the `exec` rules decide where a program agy starts runs (they and guest.refuseFork exclude each other).
 export function layerPolicy({ agy, sha256, profile = {}, mount = false }) {
   const tcp = profile.tcp ?? {};
-  const { refuseFork, ...rest } = template.guest;
+  const { refuseFork, hardware, ...rest } = template.guest;
   const why = ({ why: _, ...rule }) => rule;
   const guest = {
     ...rest,
@@ -126,6 +130,7 @@ export function layerPolicy({ agy, sha256, profile = {}, mount = false }) {
     source: agy, executable: template.executable, sha256,
     env: [...template.guest.env, ...mount ? [template.exec.path.env] : [], ...profile.env ?? []],
     ...Object.keys(tcp).length ? { tcp: Object.keys(tcp) } : {},
+    ...profile.steps ? { steps: profile.steps } : { hardware },
     credentials: { [template.token]: TOKEN },
     ...profile.tlsRoots ? { tlsRoots: profile.tlsRoots } : {},
     ...mount ? { mount: { path: template.workspace.path, provider: template.workspace.provider },
@@ -173,69 +178,155 @@ export async function startLayer(run, { executable, layer = layerConfig(), login
   // A home used before Layer may hold a token or MCP configuration written for the guest: neither may stay.
   await cleanFiles({ mcpFile: run.mcpFile, tokenFile: run.tokenFile });
   const audits = await privateDirectory(join(run.directory, 'layer'));
-  await pruneAudits(audits);
-  const session = join(audits, new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8));
-  await mkdir(session, { mode: 0o700 });
-  // Staged outside the guest's home and renamed in, so that nothing the guest left there (a link) is followed.
-  const install = async (target, content) => {
-    const staged = join(session, 'install');
-    await writeFile(staged, content, { mode: 0o600, flag: 'wx' });
-    await rename(staged, target);
+  // An idle session is saved to disk (snapshot.mjs) where the Layer says it can: it is started for saving where the setting is on,
+  // and whether a session at rest is saved is its own answer to pause, inventory and dump. A Layer that refuses the flags before
+  // the session begins (one older than saving under HVF or with the workspace mount) is started again without them (cold).
+  // Saving goes off for the connection, the reason logged, where the session has no reliable grant (UNBOUND) or its store
+  // cannot be made anew: agy starts cold without the flags, and the next request of the connection brings no saved Layer.
+  const hardware = !profile?.steps, store = snapshotStore(run.directory);
+  let saving = layer.snapshot;
+  const unsaved = (reason, said = reason) => {
+    saving = false;
+    delete run.park;
+    run.unsaved = reason;
+    console.error(`Antigravity 空闲存盘不可用，本次冷启动不带存盘参数：${said}`);
   };
-  await install(join(run.data, 'settings.json'), JSON.stringify({ ...template.settings, ...profile?.settings }));
-  const { policy, tcp } = layerPolicy({ agy, sha256: await fileDigest(agy), profile, mount: !!run.provider });
-  const policyFile = join(session, 'policy.json');
-  await install(policyFile, JSON.stringify(policy));
-  // Unix socket paths are short (104 bytes on macOS), a TMPDIR may not be: the bridge lives in a private directory of its own
-  // under /tmp, which both supported systems have.
-  const sockets = await mkdtemp('/tmp/agy-');
-  const record = randomUUID();
-  let bridge, provider;
-  const release = async () => {
-    provider?.close();
-    await bridge?.close();
-    await rm(sockets, { recursive: true, force: true });
-  };
-  try {
-    bridge = await credentialBridge(join(sockets, 'c'), new Map([[record, { ...TOKEN, read: signal => login(signal) }]]),
-      { onFetch: ({ ok }) => { if (ok) run.probeStatus.credentials = 'ready'; } });
-    if (run.provider) run.files = provider = await filesProvider(join(sockets, 'p'), run.provider, run.forward, { commands: run.commands });
-  } catch (error) {
-    await release();
-    throw error;
-  }
-  run.guestCwd = provider ? template.workspace.path : template.cwd;
-  run.state = join(session, 'state');
+  if (saving && existsSync(join(run.directory, UNBOUND))) unsaved('会话经旧版直连入口打开，没有参与者绑定，撤权找不到它的会话目录');
+  if (!saving) await discardStore(store).catch(error => console.error(`Antigravity 未能清掉不再使用的快照存储：${error.message}`));
+  const tcp = profile?.tcp ?? {};
   // agy ends on EOF and the Layer settles the audit; SIGTERM only for one that does not end in time (Layer then exits 125).
   run.killSignal = 'SIGTERM';
   run.graceMs = 5000;
-  const args = ['guest', '-hardware', '-live-stdio', '-policy', policyFile, '-state', run.state, '-timeout', template.timeout,
-    '-host-dir', run.home, '-credential-socket', bridge.path, '-credential', `${TOKEN.id}=${record}`,
-    ...Object.entries(tcp).flatMap(([target, upstream]) => ['-tcp-direct', `${target}=${upstream}`]),
-    ...provider ? ['-provider', `${template.workspace.provider}=${provider.path}`] : []];
-  let child;
-  try {
-    run.signal.throwIfAborted();
-    child = spawnLayer(found.path, args, { cwd: run.directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: {} });
-    run.child = child;
-    child.stdin.on('error', () => {});
-    // Layer's diagnostics and agy's own stderr: only the tail is kept, for the reason of a failed session.
-    let stderr = '';
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
-    // The exit answers what is pending at once (friend-runtime.mjs); closing the bridge and verifying the audit settle after it,
-    // into the log only.
-    run.closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
-    run.settled = run.closed.then(async exit => {
+  // One Layer process on `session` (its policy and audit), with what it reaches outside the guest made for it: the credential
+  // bridge, the project machine's file server, the control socket where it is saved. Returns the tail of its stderr.
+  const spawnGuest = async (session, extra) => {
+    // Unix socket paths are short (104 bytes on macOS), a TMPDIR may not be: the bridge lives in a private directory of its own
+    // under /tmp, which both supported systems have.
+    const sockets = await mkdtemp('/tmp/agy-');
+    const record = randomUUID();
+    let bridge, provider;
+    const release = async () => {
+      provider?.close();
+      await bridge?.close();
+      await rm(sockets, { recursive: true, force: true });
+    };
+    try {
+      bridge = await credentialBridge(join(sockets, 'c'), new Map([[record, { ...TOKEN, read: signal => login(signal) }]]),
+        { onFetch: ({ ok }) => { if (ok) run.probeStatus.credentials = 'ready'; } });
+      if (run.provider) run.files = provider = await filesProvider(join(sockets, 'p'), run.provider, run.forward, { commands: run.commands });
+    } catch (error) {
       await release();
-      if (exit.code !== 0) console.error(`Antigravity Layer 以 ${exit.code ?? exit.signal} 退出：${lastLine(stderr)}`);
-      await verifyAudit(found.path, run.state);
-    });
-    await new Promise((resolve, reject) => {
-      child.on('error', reject);
-      child.once('spawn', resolve);
-    });
-  } catch (error) {
-    if (!child) await release();
-    throw error;
-  }
+      throw error;
+    }
+    run.guestCwd = provider ? template.workspace.path : template.cwd;
+    run.session = basename(session);
+    run.state = join(session, 'state');
+    run.control = saving ? join(sockets, 'k') : undefined;
+    run.sameGroup = saving;
+    const args = ['guest', ...hardware ? ['-hardware'] : [], '-live-stdio', '-policy', join(session, 'policy.json'), '-state', run.state,
+      '-timeout', template.timeout, '-host-dir', run.home, '-credential-socket', bridge.path, '-credential', `${TOKEN.id}=${record}`,
+      ...Object.entries(tcp).flatMap(([target, upstream]) => ['-tcp-direct', `${target}=${upstream}`]),
+      ...provider ? ['-provider', `${template.workspace.provider}=${provider.path}`] : [],
+      // The launcher key goes to the Layer as its descriptor 3, read and closed by it.
+      ...saving ? ['-control', run.control, '-snapshot-key', '3', '-generation', join(store, GENERATION)] : [], ...extra];
+    let child, key, stderr = '';
+    try {
+      if (saving) key = await open(join(store, KEY), 'r');
+      run.signal.throwIfAborted();
+      // A Layer that saves stays in the adapter's process group: whatever ends the adapter's group (Core's session host sends it
+      // SIGTERM and 800 ms later SIGKILL) ends it too, so that none is left paused behind it. Any other is a group of its own,
+      // as it always was, and ends as agy does at the end of its input.
+      child = spawnLayer(found.path, args, { cwd: run.directory, detached: !saving, stdio: ['pipe', 'pipe', 'pipe', ...key ? [key.fd] : []], env: {} });
+      run.child = child;
+      child.stdin.on('error', () => {});
+      // Layer's diagnostics and agy's own stderr: only the tail is kept, for the reason of a failed session.
+      child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+      // The exit answers what is pending at once (friend-runtime.mjs); closing the bridge and verifying the audit settle after it,
+      // into the log only.
+      run.closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+      run.settled = run.closed.then(async exit => {
+        await release();
+        if (exit.code !== 0 && exit.code !== SUSPENDED) console.error(`Antigravity Layer 以 ${exit.code ?? exit.signal} 退出：${lastLine(stderr)}`);
+        await verifyAudit(found.path, run.state);
+      });
+      await new Promise((resolve, reject) => {
+        child.on('error', reject);
+        child.once('spawn', resolve);
+      });
+    } catch (error) {
+      if (!child) await release();
+      throw error;
+    } finally {
+      await key?.close();
+    }
+    return () => lastLine(stderr);
+  };
+  // The saved session continues in a Layer restoring it, under its own policy and audit; the provider names and credential
+  // bridge are this connection's. True once agy runs on from the snapshot, false when there is none; anything that keeps it
+  // from that (the Layer refusing the snapshot, a key, `saved.json` or audit missing or unreadable) is thrown.
+  const restore = async () => {
+    const saved = await savedSession(store);
+    if (!saved) return false;
+    if (saved.layerSha256 !== run.layerSha256) throw new Error('快照由另一份 Layer 制品存下，制品摘要不符');
+    const session = join(audits, saved.session), audit = join(session, 'state', 'audit.jsonl');
+    const base = await auditSize(audit);
+    const stderr = await spawnGuest(session, ['-restore', join(store, saved.snapshot)]);
+    const refused = await restored(run, audit, base, saved.generation, stderr);
+    if (refused) throw new Error(refused);
+    await consumed(store, saved);
+    run.initialized = saved.initialize;
+    return true;
+  };
+  // agy in a Layer: restored where a snapshot is (true), cold otherwise. Short of a cancel, a snapshot that cannot be restored
+  // is let go: its Layer, if it started, ended, the whole store made anew (snapshot, `saved.json`, generation record, key), and
+  // agy started cold as it would without one.
+  const boot = async () => {
+    // The artifact each Layer is started from, read anew each time (the file at the path may have been replaced since the connection
+    // began): a snapshot another one dumped is not restored, and the next save records this one (snapshot.mjs suspend).
+    run.layerSha256 = await fileDigest(found.path);
+    if (saving) try {
+      if (await restore()) return true;
+    } catch (error) {
+      if (run.signal.aborted) throw error;
+      console.error(`Antigravity 快照未能恢复，改为冷恢复：${error.message}`);
+      if (run.child && run.child.exitCode === null && run.child.signalCode === null) run.child.kill('SIGKILL');
+      await run.settled;
+    }
+    if (saving) await freshStore(store).catch(error => unsaved(`快照存储出错：${error.message}`));
+    await cold();
+    return false;
+  };
+  const cold = async () => {
+    await pruneAudits(audits);
+    const session = join(audits, new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8));
+    await mkdir(session, { mode: 0o700 });
+    // Staged outside the guest's home and renamed in, so that nothing the guest left there (a link) is followed.
+    const install = async (target, content) => {
+      const staged = join(session, 'install');
+      await writeFile(staged, content, { mode: 0o600, flag: 'wx' });
+      await rename(staged, target);
+    };
+    await install(join(run.data, 'settings.json'), JSON.stringify({ ...template.settings, ...profile?.settings }));
+    const { policy } = layerPolicy({ agy, sha256: await fileDigest(agy), profile, mount: !!run.provider });
+    await install(join(session, 'policy.json'), JSON.stringify(policy));
+    const stderr = await spawnGuest(session, []);
+    if (!saving || await began()) return;
+    unsaved(`Layer 不接受存盘参数：${stderr()}`, stderr());
+    await run.settled;
+    await discardStore(store).catch(error => console.error(`Antigravity 未能清掉不再使用的快照存储：${error.message}`));
+    await spawnGuest(session, []);
+  };
+  // The Layer began the session once its state directory is there; one that exits leaving none refused it before it began.
+  const began = async () => {
+    let exited = false;
+    run.closed.then(() => { exited = true; });
+    for (;;) {
+      if (existsSync(run.state)) return true;
+      if (exited) return false;
+      await delay(20, undefined, { signal: run.signal });
+    }
+  };
+  run.restored = await boot();
+  // Saved while the connection rests, brought back by its next request (friend-runtime.mjs openRun).
+  if (saving) Object.assign(run, { park: () => suspend(run, store), wake: boot });
 }

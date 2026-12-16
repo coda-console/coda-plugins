@@ -130,13 +130,13 @@ export async function launchSealed(run, binary, { spawnAgent = spawn, stderr = '
 }
 
 // With `run.graceMs` (agent/layer.mjs) the agent is first let end on its own as its input closes, and signalled (`run.killSignal`) only
-// if it is still running after that.
+// if it is still running after that: its process group, or the agent alone where it is in this process's (`run.sameGroup`).
 export function killSealed(run) {
   const { child } = run;
   if (!child?.pid) return;
   const kill = () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
-    try { process.kill(-child.pid, run.killSignal ?? 'SIGKILL'); } catch {}
+    try { process.kill(run.sameGroup ? child.pid : -child.pid, run.killSignal ?? 'SIGKILL'); } catch {}
   };
   if (!run.graceMs) return kill();
   child.stdin.end();
@@ -157,9 +157,10 @@ export function sealedCapabilities(result) {
   return result;
 }
 
-export async function* sealedMessages(run, maxBytes, refusal) {
+// The output of `child` (the run's agent, unless one of its Layers is named).
+export async function* sealedMessages(run, maxBytes, refusal, child = run.child) {
   try {
-    for await (const value of readFrames(Readable.toWeb(run.child.stdout), { maxBytes })) {
+    for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes })) {
       if (value?.jsonrpc !== '2.0') continue;
       if (run.workspaceMode === 'off' && value.method === 'session/update'
         && value.params?.update?.sessionUpdate === 'available_commands_update') continue;
@@ -168,7 +169,7 @@ export async function* sealedMessages(run, maxBytes, refusal) {
       for (const held of screened.before) yield held;
       if (!screened.keep) continue;
       if (value.method && Object.hasOwn(value, 'id')) {
-        await sendFrame(run.child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } });
+        await sendFrame(child.stdin, { ...rpc, id: value.id, error: { code: -32601, message: refusal } });
         continue;
       }
       yield value;

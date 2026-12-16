@@ -13,6 +13,7 @@ import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { translateInstructions } from './agent/instructions.mjs';
 import { cleanFiles, killSealed, readLogin as readCredential, retryBudget, rpc, sealedCapabilities, sealedMessages, sendFrame,
   sendPrompt, supported, turnState } from './agent/sealed-runtime.mjs';
+import { PARK_MS } from './agent/snapshot.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
 const KIND = 'antigravity/friend-runtime@1';
@@ -122,7 +123,10 @@ export function deactivate() {
 // answered with the error of its exit.
 export async function openRun({ directory, stop, signal: live, forward, catalog = false, remember = () => {}, launch = startLayer, executable,
   fail = (code, message) => Object.assign(new Error(message), { rpcCode: -32603, failure: { code, effects: 'none' } }) }) {
-  const run = { catalog, directory, forward, stop, signal: live, workspaceMode: 'off', done: Promise.withResolvers(), configs: new Set(), go: new Map(), selected: null };
+  // `chosen`: each configuration the client set on the connection and agy took, its last value, in the order last set; `setting`:
+  // the client's sets not yet answered, by request id.
+  const run = { catalog, directory, forward, stop, signal: live, workspaceMode: 'off', done: Promise.withResolvers(), configs: new Set(), go: new Map(), selected: null,
+    internal: new Map(), chosen: new Map(), setting: new Map() };
   const pending = new Set();
   // agy's final upstream errors and retry notices, as agent/entry.mjs treats them (turns.mjs); it reads the transcript under `run.home`.
   run.probeStatus = { credentials: 'error', installed: false };
@@ -131,9 +135,93 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
   remember(run);
   const started = Promise.withResolvers();
   started.promise.catch(() => {});
+  // A Layer that can be saved (agent/snapshot.mjs; never a catalog probe's) is saved while the connection rests, before Core
+  // lets the connection go: PARK_MS after the last message either way with nothing unanswered, the Layer saves the session and
+  // goes (`run.park`, true once it goes). The next request of the connection brings the next Layer (`awake`), and only once it
+  // is ready does the request go on: restored, or cold and reopened.
+  let idle;
+  const rest = () => {
+    clearTimeout(idle);
+    if (run.park && !run.probe && !pending.size && !run.parking && !live.aborted) idle = setTimeout(() => {
+      run.parking = run.park().then(gone => {
+        if (!gone) run.parking = undefined;
+        return gone;
+      });
+    }, PARK_MS);
+  };
+  // The Layers of the connection one after another: each next one handed to the reading of the output (frames) once woken, none
+  // (null) as the connection goes. `run.drained` is settled once the output of the one being read has been read to its end.
+  const queue = [];
+  let take;
+  const following = child => { if (take) take(child); else queue.push(child); take = undefined; };
+  const followed = () => queue.length ? Promise.resolve(queue.shift()) : new Promise(resolve => { take = resolve; });
+  // The adapter's own requests of a Layer (reopen) are refused once its output has ended or the connection goes.
+  const refuseInternal = reason => {
+    for (const answer of run.internal.values()) answer.reject(new Error(reason));
+    run.internal.clear();
+  };
+  const waited = promise => new Promise((resolve, reject) => {
+    if (live.aborted) return reject(live.reason);
+    live.addEventListener('abort', () => reject(live.reason), { once: true });
+    promise.then(resolve, reject);
+  });
+  // agy, cold again after a snapshot that could not be restored, is opened as the connection had it: initialized, its session
+  // resumed and given again what the client chose of its configuration where the resume has another value (agy cold starts from
+  // its defaults; a model set again may change the thinking level, so each is compared with the latest answer), under ids of the
+  // adapter's own whose answers go no further (messages). One refused fails the reopening: the request does not go on.
+  const reopen = async () => {
+    const ask = async (method, params) => {
+      const id = randomUUID(), answer = Promise.withResolvers();
+      answer.promise.catch(() => {});
+      run.internal.set(id, answer);
+      await send(run, { ...rpc, id, method, params });
+      const { result, error } = await answer.promise;
+      if (error) throw new Error(error.message);
+      return result;
+    };
+    await ask('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    if (!run.selected) return;
+    let options = (await ask('session/resume', { ...run.opened, sessionId: run.selected }))?.configOptions;
+    for (const [configId, value] of run.chosen) {
+      if (options?.find(option => option.id === configId)?.currentValue === value) continue;
+      options = (await ask('session/set_config_option', { sessionId: run.selected, configId, value }))?.configOptions ?? options;
+    }
+  };
+  // The next Layer, once the one before has gone (its output read to its end, its process reaped). One that cannot be reopened is
+  // ended, the request told why, and the next request tries again; requests go to agy only once it is ready.
+  const wake = async () => {
+    await waited(run.drained.promise);
+    await waited(run.closed);
+    try {
+      const restored = await run.wake();
+      following(run.child);
+      if (!restored) await reopen();
+    } catch (error) {
+      // Cut short by the connection going (its own requests refused as it went): the request ends as the connection does.
+      if (live.aborted) throw live.reason;
+      run.child.kill('SIGTERM');
+      throw fail('service_unavailable', `Antigravity 未能重新打开会话：${error.message}`);
+    }
+    run.parking = undefined;
+  };
+  run.awake = async () => {
+    clearTimeout(idle);
+    if (!run.parking || !(await run.parking)) return;
+    run.waking ??= wake().finally(() => { run.waking = undefined; });
+    await run.waking;
+  };
+  // As the connection goes, a save under way is let end (within its budget), a Layer being brought back let come up or fail, and
+  // whatever Layer is there ended as before; a Layer saved is gone already.
   const release = () => {
     started.reject(live.reason);
-    killSealed(run);
+    clearTimeout(idle);
+    following(null);
+    refuseInternal('连接已结束');
+    run.released ??= (async () => {
+      if (run.unsaved && !run.probe) console.error(`Antigravity 空闲存盘未进行，按冷恢复结束 Layer：${run.unsaved}`);
+      await run.parking;
+      await run.waking?.catch(() => {});
+    })().finally(() => killSealed(run));
   };
   live.addEventListener('abort', release, { once: true });
   try {
@@ -157,6 +245,8 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
       });
       try {
         await run.launching?.catch(() => {});
+        await run.released;
+        await run.waking?.catch(() => {});
         await run.closed;
         await run.settled;
         await cleanFiles(run);
@@ -166,11 +256,34 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
       }
     })();
     cleanup.catch(() => {});
-    async function* messages() {
+    // agy restored from a snapshot was initialized by the first connection: its answer then, kept with the snapshot, is this
+    // connection's (input).
+    // The output is read Layer by Layer: after one saved (or ended by a save that failed, or by a wake that did), the next.
+    async function* frames() {
       await started.promise;
-      for await (const value of sealedMessages(run, 2 * MAX_BYTES, '出借端不接受 ACP 工具回调')) {
+      if (run.restored) yield { ...rpc, id: run.initializeId, result: structuredClone(run.initialized) };
+      for (let child = run.child; child; child = await followed()) {
+        const drained = run.drained = Promise.withResolvers();
+        try {
+          yield* sealedMessages(run, 2 * MAX_BYTES, '出借端不接受 ACP 工具回调', child);
+        } finally {
+          refuseInternal('Layer 在应答之前退出');
+          drained.resolve();
+        }
+        if (!run.parking || !(await run.parking)) return;
+      }
+    }
+    async function* messages() {
+      for await (const value of frames()) {
+        const internal = !value.method && run.internal.get(value.id);
+        if (internal) {
+          run.internal.delete(value.id);
+          internal.resolve(value);
+          continue;
+        }
         if (Object.hasOwn(run, 'initializeId') && value.id === run.initializeId && !value.method && value.result) {
           delete run.initializeId;
+          run.initialized ??= structuredClone(value.result);
           const { agentCapabilities } = sealedCapabilities(value.result);
           // The project machine's workspace is a mount, agy's working directory (startLayer): declared, so that the project machine
           // gives agy instructions for working in it, not those of a workspace MCP.
@@ -189,9 +302,18 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
             value.result = { ...value.result, _meta: { coda: { friendMcpNames: [] } } };
           }
         }
+        const set = !value.method && run.setting.get(value.id);
+        if (set) {
+          run.setting.delete(value.id);
+          if (!value.error) {
+            run.chosen.delete(set.configId);
+            run.chosen.set(set.configId, set.value);
+          }
+        }
         const options = value.result?.configOptions ?? value.params?.update?.configOptions;
         if (Array.isArray(options)) run.configs = new Set(options.filter(option => option.category !== 'mode').map(option => option.id));
         if (!value.method) pending.delete(value.id);
+        rest();
         yield value;
       }
       const error = pending.size && !live.aborted && layerExit(await run.closed);
@@ -200,9 +322,10 @@ export async function openRun({ directory, stop, signal: live, forward, catalog 
     return { probeStatus: run.probeStatus, output: messages(), done: cleanup, send: async value => {
       const asked = value.method && Object.hasOwn(value, 'id');
       if (asked) pending.add(value.id);
-      try { await input(run, value); } catch (error) {
+      clearTimeout(idle);
+      try { await input(run, value); rest(); } catch (error) {
         // Written as the Layer went away: its exit answers the request.
-        if (asked && run.child && !run.child.stdin.writable && !live.aborted) return;
+        if (asked && !error.rpcCode && run.child && !run.child.stdin.writable && !live.aborted) return;
         if (asked) pending.delete(value.id);
         if (live.aborted || error.code || error.rpcCode) throw error;
         if (!Object.hasOwn(value, 'id')) return;
@@ -283,14 +406,17 @@ async function input(run, value) {
     run.provider = providerName(params._meta?.coda?.providerMcpNames);
     if (!run.catalog) await providerReady(run);
     await run.launch();
+    if (run.restored) return;
     return send(run, { ...rpc, id, method, params: { protocolVersion: 1, clientCapabilities: {} } });
   }
   if (!run.child) return reject('Antigravity 尚未初始化');
+  await run.awake();
   if (method === 'session/new' || method === 'session/resume') {
     const sessionId = method === 'session/resume' ? params.sessionId : undefined;
     if (run.selected || run.go.size || method === 'session/resume' && !UUID.test(sessionId)) return reject('Antigravity 会话不匹配');
     const config = { cwd: run.guestCwd ?? run.cwd, mcpServers: [], ...(sessionId ? { sessionId } : {}), systemPrompt: params.systemPrompt };
     translateInstructions(config);
+    run.opened = config;
     run.probe = method === 'session/new' && params._meta?.coda?.probe === true;
     // agy is asked under an id of its own: the client may use its id again for another request once an opening has failed.
     const nativeId = randomUUID();
@@ -306,6 +432,7 @@ async function input(run, value) {
   if (method === 'session/set_config_option') {
     const { configId, value } = params;
     if (!run.configs.has(configId) || typeof value !== 'string') return reject('该 Antigravity 配置不可用');
+    run.setting.set(id, { configId, value });
     return send(run, { ...rpc, id, method, params: { sessionId: run.selected, configId, value } });
   }
   // The cancel ends the turn's file operations first: none waiting or arriving is sent to the project machine after it.

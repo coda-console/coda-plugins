@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.17.0",
+  "version": "1.19.1",
   "engines": {
     "coda": 61
   },
@@ -56,6 +56,12 @@
           "type": "string",
           "default": "",
           "description": "上面那个文件的 SHA-256（64 位十六进制）。摘要不符时出借运行时报未就绪，也不启动会话。"
+        },
+        "antigravity.idleSnapshot": {
+          "title": "空闲时存盘借出的会话",
+          "type": "boolean",
+          "default": true,
+          "description": "借出的会话空闲、连接离开时，先让 Layer 把 agy 整体存盘，下次连接从快照接着跑（agy 不会以为自己重启过）；Layer 不接受存盘参数或拒绝这次存盘时照旧冷恢复，并在日志里写明原因；换了 Layer 制品后旧快照作废。关掉则完全按原来的做法：结束 agy，下次冷恢复，不留快照和密钥。"
         }
       }
     },
