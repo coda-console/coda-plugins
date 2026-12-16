@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { imageBlock, mcpFixture, textBlock } from '../../../scripts/lib/plugin-runtime/sealed-mcp.mjs';
-import { hasImage, modelFixture, outputFor } from '../../../scripts/lib/plugin-runtime/sealed-model.mjs';
+import { blocks, hasImage, modelFixture, outputFor } from '../../../scripts/lib/plugin-runtime/sealed-model.mjs';
 
 const plugin = resolve(import.meta.dirname, '../../../plugins/pi');
 const pi = join(plugin, 'node_modules/.bin/pi');
@@ -100,3 +100,48 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
     }
   }
 });
+
+// Pi sees only what the listing declares: a text-only entry makes it swap the user's and the tool's images for its placeholders.
+for (const [modalities, image] of [[['text'], false], [['text', 'image'], true]]) {
+  test(`isolated Pi follows the listed input_modalities ${JSON.stringify(modalities)} when vision is not set`,
+    { skip: !existsSync(pi) && 'install Pi devDependency' }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-modalities-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const mcp = await mcpFixture({ business: true, named: 'transient' });
+    t.after(() => mcp.close());
+    const env = { PATH: process.env.PATH, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: plugin,
+      CODA_ISOLATED_DIR: dir, CODA_ISOLATED_MCP: mcp.url };
+    const settings = { 'pi.commandPath': pi, 'pi.providers': { local: { source: 'sealed-messages', reasoning: false } } };
+    const model = await modelFixture(env, settings, {}, dir, () => mcp.unready.listed, true, modalities);
+    t.after(() => model.close());
+    const proc = new AgentProcess({ command: isolated.command, env, cwd: dir, onMessage: () => {} });
+    const ask = async (method, params) => {
+      const { result, error } = await proc.request(method, params, { timeout: 15000 });
+      assert.ifError(error && new Error(error.message + '\n' + proc.stderr));
+      return result;
+    };
+    try {
+      await ask('initialize', { _meta: { coda: { friendMcpNames: mcp.names } } });
+      const { sessionId } = await ask('session/new', { systemPrompt: { mode: 'replace', content: [textBlock('rules')] } });
+      const phase = model.begin('tool_a');
+      await ask('session/prompt', { sessionId, prompt: [textBlock('look'), imageBlock(mcp.images.prompt)] });
+      model.end();
+      // The first request carries the user's image, the last also the tool's images.
+      assert.ok(phase.requests.length >= 2);
+      const placeholders = request => JSON.stringify(request.body.messages).match(/\((?:tool )?image omitted: model does not support images\)/g) ?? [];
+      if (image) {
+        assert.ok(hasImage(phase.requests[0].body.messages, mcp.images.prompt));
+        assert.ok(hasImage(phase.requests.at(-1).body.messages, mcp.images.large));
+        for (const request of phase.requests) assert.deepEqual(placeholders(request), []);
+      } else {
+        for (const request of phase.requests) {
+          assert.deepEqual(blocks(request.body.messages, ['image']), []);
+          assert.ok(placeholders(request).includes('(image omitted: model does not support images)'));
+        }
+        assert.ok(placeholders(phase.requests.at(-1)).includes('(tool image omitted: model does not support images)'));
+      }
+    } finally {
+      if (await proc.closeInput(3000) === null) proc.kill();
+    }
+  });
+}

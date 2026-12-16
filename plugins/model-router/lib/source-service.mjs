@@ -3,12 +3,57 @@
 // 打开了 spaceService 的来源经 coda.modelServices.provide 登记成本机的空间模型服务（地址是路由器回环上的 /sources/<id>，由 serveProvided 接），登记结果写进记录的 status。
 import { createHash, randomUUID } from 'node:crypto';
 import { LIMITS as LISTING, fetchModelIds } from './models.mjs';
-import { PROTOCOLS, SOURCE, authOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
+import { PROTOCOLS, SOURCE, authOf, modalitiesOf, normalizeApiKey, normalizeSource, requestHeaders } from './protocols.mjs';
 import { Receipts } from './receipts.mjs';
 import { SourceStore } from './source-store.mjs';
 import { baseOf, failure, invokeSource, resolve } from './upstream.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// 来源的输入模态摘要（登记给 Coda 的 revision）：只依赖模态，不含 Key 等敏感值；模态变它就变。
+const modalitiesRevision = capabilities => createHash('sha256').update(`modalities\0${(modalitiesOf(capabilities) ?? []).join(',')}`).digest('hex').slice(0, 16);
+// 改写后不再对应上游的缓存验证器与传输头。
+// 要被改写的列表不向上游转发调用方的条件请求头，否则上游可能回 304，下游拿不到改写后的列表。
+const CONDITIONAL = ['if-none-match', 'if-modified-since'];
+const STALE = ['etag', 'last-modified', 'content-length', 'content-encoding'];
+
+// 把已读的前缀接上剩余的流原样透传；消费端取消时一并取消上游读取。
+const resumed = (chunks, reader) => new ReadableStream({
+  async pull(controller) {
+    if (chunks.length) { controller.enqueue(chunks.shift()); return; }
+    const { done, value } = await reader.read();
+    if (done) controller.close(); else controller.enqueue(value);
+  },
+  cancel: reason => reader.cancel(reason),
+}, { highWaterMark: 0 });
+
+// /sources/<id> 的型号列表应答：按字节读，最多 limit 字节。读完且能解析出 data 数组，就给每个条目写入来源配置决定的 input_modalities（覆盖上游自带的同名字段），
+// 状态码、分页字段与条目的其他字段原样保留，去掉不再成立的验证器与传输头；超限、解析不了、没有 data 数组就原样回（超限时前缀接上剩余流）。
+async function withModalities(response, modalities, limit, signal) {
+  const reader = response.body?.getReader();
+  if (!reader) return response;
+  const chunks = [];
+  let size = 0, done = false;
+  try {
+    while (!done && size <= limit) {
+      const next = await reader.read();
+      done = next.done;
+      if (!done) { chunks.push(next.value); size += next.value.length; }
+    }
+  } catch { return failure(signal?.aborted ? 499 : 502, signal?.aborted ? '已取消' : '读取上游型号列表失败'); }
+  const init = { status: response.status, statusText: response.statusText, headers: response.headers };
+  if (!done) return new Response(resumed(chunks, reader), init);
+  const raw = Buffer.concat(chunks);
+  let body;
+  try { body = JSON.parse(raw.toString('utf8')); } catch { return new Response(raw, init); }
+  if (!Array.isArray(body?.data)) return new Response(raw, init);
+  const headers = new Headers(response.headers);
+  for (const name of STALE) headers.delete(name);
+  headers.set('cache-control', 'no-store');
+  const data = body.data.map(item => isObject(item) ? { ...item, input_modalities: modalities } : item);
+  return new Response(JSON.stringify({ ...body, data }), { ...init, headers });
+}
 
 // 来源的非密摘要投影：持有机记录的 spec、source-save 回执与 list 摘要共用这一处计算。
 export function projectSourceSummary(source) {
@@ -49,7 +94,7 @@ export class SourceService {
     this.store = new SourceStore(dir, { now, log });
     this.recordIds = new Map();   // Source id → 宿主给记录的 ID
     this.errors = new Map();      // Source id → 最近一次探测的失败（成功后清掉）
-    this.provided = new Map();    // Source id → 作为空间模型服务的登记 { api, title, url, incarnation, keySet, handle?, service?, error? }
+    this.provided = new Map();    // Source id → 作为空间模型服务的登记 { api, title, url, incarnation, keySet, revision, handle?, service?, error? }
     this.origin = null;           // 路由器回环的根地址；就绪（provideAll）之前与停用（withdrawAll）之后为 null，不登记
     this.turn = Promise.resolve();
   }
@@ -211,16 +256,16 @@ export class SourceService {
   }
 
   // 让一条来源的空间模型服务登记与当前配置相符（在串行区里调）：关了、删了、协议、名称或 incarnation 变了，或上次登记失败，就先撤下旧的；
-  // 地址或 keySet 变了用 update()。要提供而没有登记时调 provide：ready 兑现后写 service，失败写 serviceError，两者都重发记录。
+  // 地址、keySet 或 revision（输入模态摘要）变了用 update()。要提供而没有登记时调 provide：ready 兑现后写 service，失败写 serviceError，两者都重发记录。
   async offer(id) {
     const source = this.store.toPublicRecord(id), current = this.provided.get(id);
     const want = source?.spaceService && this.origin !== null ? {
-      api: source.protocol, title: source.name, incarnation: this.store.incarnation(id), keySet: source.keySet,
+      api: source.protocol, title: source.name, incarnation: this.store.incarnation(id), keySet: source.keySet, revision: modalitiesRevision(source.capabilities),
       url: `${this.origin}/sources/${source.id}${source.protocol === 'anthropic-messages' ? '' : '/v1'}`,
     } : null;
     if (current) {
       if (want && !current.error && ['api', 'title', 'incarnation'].every(key => current[key] === want[key])) {
-        if (current.url !== want.url || current.keySet !== want.keySet) { current.handle.update({ url: want.url, keySet: want.keySet }); Object.assign(current, want); }
+        if (['url', 'keySet', 'revision'].some(key => current[key] !== want[key])) { current.handle.update({ url: want.url, keySet: want.keySet, revision: want.revision }); Object.assign(current, want); }
         return;
       }
       this.provided.delete(id);
@@ -241,12 +286,14 @@ export class SourceService {
     const source = this.store.toPublicRecord(id);
     if (!source?.spaceService) return failure(404, `没有作为空间模型服务提供的来源：${id}`);
     if (!source.enabled) return failure(503, `Source ${source.id} 已停用`);
-    const sent = await this.forward(source, request, new URL(request.url), signal, { stateless: true });
-    return sent.status ? failure(sent.status, sent.text) : sent.response;
+    const url = new URL(request.url), models = request.method === 'GET' && url.pathname === '/models';
+    const sent = await this.forward(source, request, url, signal, { stateless: true, uncached: models });
+    if (sent.status) return failure(sent.status, sent.text);
+    return models && sent.response.ok ? withModalities(sent.response, modalitiesOf(source.capabilities), { ...LISTING, ...this.listing?.limits }.bytes, signal) : sent.response;
   }
 
   // direct 与 /sources/<id> 共用的一次上游调用：路径与方法先验，不合规则不读请求体。本地拒绝回 { status, text }，否则回 invokeSource 的结果。
-  async forward(source, request, url, signal, { stateless = false } = {}) {
+  async forward(source, request, url, signal, { stateless = false, uncached = false } = {}) {
     const apiKey = this.store.readSecret(source.id);   // 与调用方刚查到的配置是同一刻的快照：等请求体时配置改了，也不会把新 Key 发给旧地址
     const route = resolve(source, request.method, url.pathname);
     if (route.status) return route;
@@ -258,7 +305,7 @@ export class SourceService {
       }
     }
     return invokeSource(source, apiKey, {
-      method: request.method, path: url.pathname, search: url.search, headers: Object.fromEntries(request.headers), body,
+      method: request.method, path: url.pathname, search: url.search, headers: Object.fromEntries([...request.headers].filter(([name]) => !(uncached && CONDITIONAL.includes(name)))), body,
     }, { signal, fetch: this.listing?.fetch, stateless });
   }
 

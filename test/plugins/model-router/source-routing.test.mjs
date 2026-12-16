@@ -249,7 +249,7 @@ test('禁用、未就绪、离线的 Source 不被选中；google-gemini、decis
   const leaves = Object.fromEntries(h.router.leaves.filter(({ origin }) => origin === 'source').map(one => [one.sourceId, one]));
   assert.deepEqual(Object.keys(leaves).sort(), ['far', 'keyless', 'live', 'off']);
   assert.deepEqual(Object.fromEntries(Object.entries(leaves).map(([id, one]) => [id, one.offline])), { live: false, off: true, keyless: true, far: true });
-  assert.deepEqual(leaves.live, { origin: 'source', id: live.recordId, kind: 'openai-completions', name: '可用', sourceId: 'live', local: true, owner: TEST_OWNER, location: 'local', offline: false, stamp: String(live.source.configRevision) });
+  assert.deepEqual(leaves.live, { origin: 'source', id: live.recordId, kind: 'openai-completions', name: '可用', sourceId: 'live', local: true, owner: TEST_OWNER, location: 'local', offline: false, stamp: String(live.source.configRevision), inputModalities: ['text', 'image'] });
   await h.save({ g: { tiers: free([[off.recordId, 'm'], [keyless.recordId, 'm'], [far.recordId, 'm'], [gemini.recordId, 'm'], [decisions.recordId, 'm'], [systemOne.recordId, 'm'], [live.recordId, 'live-m']], { preferLocal: false }) } });
   const reply = await h.ask('openai-completions');
   assert.equal(reply.status, 200);

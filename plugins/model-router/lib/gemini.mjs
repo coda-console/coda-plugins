@@ -2,6 +2,7 @@
 // 路由本身（选叶子、换叶子、冷却、轨迹）全交给 router.mjs 的 openai-completions 路由；这里不记录、不打印任何正文。
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { GEMINI_INPUT_MODALITIES } from './policy.mjs';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -361,12 +362,12 @@ export class GeminiReply extends Writable {
   }
 }
 
-// 模型列表里的一项：型号名 → 它映射到的逻辑组；组已知的窗口上限随项给出。
+// 模型列表里的一项：型号名 → 它映射到的逻辑组；组已知的窗口上限随项给出。输入模态固定是 GEMINI_INPUT_MODALITIES（生成入口拒绝 inlineData，见 sortParts）。
 export function modelEntry(name, group, limits = {}) {
   const { context_length: input, max_output_tokens: output } = limits;
   return {
     name: `models/${name}`, baseModelId: name, version: group, displayName: name, description: `模型路由：映射到逻辑组 ${group}`,
-    ...(input !== undefined ? { inputTokenLimit: input } : {}), ...(output !== undefined ? { outputTokenLimit: output } : {}),
+    ...(input !== undefined ? { inputTokenLimit: input } : {}), ...(output !== undefined ? { outputTokenLimit: output } : {}), input_modalities: GEMINI_INPUT_MODALITIES,
     supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
   };
 }

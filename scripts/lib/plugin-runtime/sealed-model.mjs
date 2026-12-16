@@ -106,9 +106,10 @@ export function hasInstructions({ body, api }, marker) {
   return [system].flat(Infinity).some(part => (typeof part === 'string' ? part : part?.text)?.includes(marker));
 }
 
+// `modalities` is what `/models` declares as `input_modalities` (none when undefined).
 // `arrivals` has one entry for each request the model route is asked for, made as it arrives, before its body is read: what `listed()`
 // (the tool lists the named service had answered) was by then.
-export async function modelFixture(env, settings, properties, directory, listed, business = false) {
+export async function modelFixture(env, settings, properties, directory, listed, business = false, modalities = undefined) {
   const requests = [], arrivals = [], ids = new Map();
   let phase;
   const server = await loopback(async (req, res, path) => {
@@ -116,7 +117,7 @@ export async function modelFixture(env, settings, properties, directory, listed,
     const model = Object.hasOwn(MODELS, ref) ? MODELS[ref].model : null;
     const gemini = /\/models\/([^/:]+):streamGenerateContent$/.exec(path);
     if (!gemini && (!model || version !== 'v1')) return res.writeHead(404).end();
-    if (req.method === 'GET' && endpoint === 'models') return json(res, { data: [{ id: model, type: 'model', display_name: model }], has_more: false });
+    if (req.method === 'GET' && endpoint === 'models') return json(res, { data: [{ id: model, type: 'model', display_name: model, input_modalities: modalities }], has_more: false });
     const api = gemini ? 'gemini' : ref === 'sealed-responses' ? 'responses' : 'messages';
     if (req.method !== 'POST' || !gemini && endpoint !== api) return res.writeHead(404).end();
     arrivals.push(listed());

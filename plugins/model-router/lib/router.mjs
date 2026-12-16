@@ -238,7 +238,7 @@ function collect(response, limit, ms, timers) {
 }
 
 export class RouterServer {
-  // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens? }。
+  // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens?, input_modalities? }。
   // `callSource(leaf, { method, path, search, headers, body }, { signal, overrideModel })`：叶子是 Source（origin 为 source）时的调用，回 Response；叶子表里没有 Source 叶子时可以不给。
   // `serveSource(来源 ID, request, signal)`：/sources/<来源 ID> 入口的一次调用（request 是 Web Request，路径已是协议后缀），回 Response；不给时这个入口一律 404。
   // `stateDir`：给了就把每条完成态的脱敏路由记录落盘到它下面的 route-trace.jsonl（`maxBytes` 为单文件上限）；不给不落盘。
@@ -321,8 +321,8 @@ export class RouterServer {
     const body = Buffer.from(JSON.stringify({
       object: 'list',
       data: names.map(id => {
-        const { context_length: context, max_output_tokens: output } = this.getLimits(id, api);
-        return { id, object: 'model', type: 'model', display_name: id, created, created_at: createdAt, owned_by: 'model-router', ...(context !== undefined && { context_length: context }), ...(output !== undefined && { max_output_tokens: output }) };
+        const { context_length: context, max_output_tokens: output, input_modalities: input } = this.getLimits(id, api);
+        return { id, object: 'model', type: 'model', display_name: id, created, created_at: createdAt, owned_by: 'model-router', ...(context !== undefined && { context_length: context }), ...(output !== undefined && { max_output_tokens: output }), ...(input && { input_modalities: input }) };
       }),
       has_more: false, first_id: names[0] ?? null, last_id: names.at(-1) ?? null,
     }));
