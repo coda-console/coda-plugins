@@ -19,7 +19,8 @@ const URL_7 = 'https://github.com/acme/app/pull/7';
 // The commands the scripts run, each noted with its arguments as one JSON line. gh answers the compare of COMPARE (the path
 // asked for) with DIFF, any other compare with a diff of another version, or fails with DIFF_FAIL; the guidelines of the base
 // commit with GUIDELINES (or the failure GUIDE_FAIL says); `pr view` with VIEW and the author question with ANSWER. git is
-// the real one, noted. coda-agent keeps its prompt and answers with the findings VERDICT names.
+// the real one, noted. coda-agent keeps its first prompt (not that of a repair round in the same session) and answers, as
+// `coda-agent --json` does, with the findings VERDICT names.
 const FAKES = String.raw`
 const { appendFileSync, copyFileSync } = require('node:fs');
 const [name, args] = [require('node:path').basename(process.argv[1]), process.argv.slice(2)];
@@ -33,10 +34,11 @@ else if (name === 'gh') {
   else if (args[0] === 'pr' && args[1] === 'view') console.log(process.env.VIEW);
   else if (args[0] === 'api') { if (process.env.ANSWER === 'fail') fail('HTTP 401: Bad credentials'); console.log(process.env.ANSWER); }
 } else {
-  copyFileSync(args[args.indexOf('--prompt-file') + 1], process.env.FIXTURE + '/prompt.md');
-  if (process.env.AGENT_NOBASE) { console.log('没有启动 Agent：无法确定 Agent 步骤要检出的提交'); process.exit(1); }
-  if (process.env.VERDICT === 'changes') console.log('看过了。\n` + '```' + String.raw`review\n{"findings":[{"level":"must","title":"阻塞","location":"a:1","detail":"d"}]}\n` + '```' + String.raw`');
-  else console.log('看过了。\n` + '```' + String.raw`review\n{"findings":[]}\n` + '```' + String.raw`');
+  if (args[0] !== '--continue') copyFileSync(args[args.indexOf('--prompt-file') + 1], process.env.FIXTURE + '/prompt.md');
+  const fence = String.fromCharCode(96).repeat(3), say = answer => console.log(JSON.stringify({ session: 's-1', answer }));
+  if (process.env.AGENT_NOBASE) { say('没有启动 Agent：无法确定 Agent 步骤要检出的提交'); process.exit(1); }
+  const findings = process.env.VERDICT === 'changes' ? '{"findings":[{"level":"must","title":"阻塞","location":"a:1","detail":"d"}]}' : '{"findings":[]}';
+  say(['看过了。', fence + 'review', findings, fence].join('\n'));
 }
 `;
 
@@ -86,7 +88,7 @@ for (const [verdict, decision] of [['approve', 'APPROVE'], ['changes', 'REQUEST_
       [['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/vnd.github.diff', f.compare], ['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/vnd.github.raw+json', 'repos/acme/app/contents/.coda/review.md'],
         ['coda-agent', '--agent', 'codex', '--model', 'm1'], ['gh', 'pr', 'comment', URL_7, '--body']]);
     const agent = done.calls[2].args;
-    assert.deepEqual(agent, ['--agent', 'codex', '--model', 'm1', '--effort', 'high', '--commit', f.base, '--title', '交叉评审 PR #7', '--prompt-file', agent.at(-1)]);
+    assert.deepEqual(agent, ['--agent', 'codex', '--model', 'm1', '--effort', 'high', '--commit', f.base, '--title', '交叉评审 PR #7', '--json', '--prompt-file', agent.at(-1)]);
     assert.ok(!agent.includes('--mode') && !agent.includes('--option') && !agent.includes(f.head), agent.join(' '));
     const comment = done.calls[3].args;
     assert.deepEqual(comment.slice(0, 3), ['pr', 'comment', URL_7]);
