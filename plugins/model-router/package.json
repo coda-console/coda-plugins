@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.7.1",
+  "version": "0.9.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -13,9 +13,6 @@
     "coda/machine@1": ["read"],
     "model-router/policy@1": ["read", "write", "manage-sources"],
     "model-router/source@1": ["read", "invoke"]
-  },
-  "optionalUses": {
-    "friends/model-share@1": ["local-router"]
   },
   "contributes": {
     "capabilities": ["save-policy", "list-sources", "save-source"],
@@ -76,7 +73,7 @@
         "operations": {
           "status": {
             "safe": true,
-            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表、空间里全部 Sources 的摘要（非密字段）与本机收到的好友模型分享、生效中的冷却项与最近的路由记录（至多 50 条；每条带请求关联号 requestId 与脱敏的逐候选轨迹 steps，只含叶子 ID、型号、tier、状态码、耗时与固定枚举，不含请求、响应正文、认证头与上游错误文案）。",
+            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表、空间里全部 Sources 的摘要（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条；每条带请求关联号 requestId 与脱敏的逐候选轨迹 steps，只含叶子 ID、型号、tier、状态码、耗时与固定枚举，不含请求、响应正文、认证头与上游错误文案）。",
             "input": { "type": "object", "additionalProperties": false },
             "result": {
               "type": "object",
@@ -135,6 +132,7 @@
                       "models": { "type": "array", "items": { "type": "string" } },
                       "capabilities": { "type": "array", "items": { "type": "string" } },
                       "enabled": { "type": "boolean" },
+                      "spaceService": { "type": "boolean" },
                       "keySet": { "type": "boolean" },
                       "configRevision": { "type": "integer" },
                       "owner": { "type": "string" },
@@ -142,33 +140,11 @@
                       "local": { "type": "boolean" },
                       "offline": { "type": "boolean" },
                       "ready": { "type": "boolean" },
-                      "lastError": { "type": "string" }
+                      "lastError": { "type": "string" },
+                      "service": { "type": "string" },
+                      "serviceError": { "type": "string" }
                     },
                     "required": ["recordId", "id", "name", "protocol", "baseUrlHost", "authMode", "models", "capabilities", "enabled", "keySet", "configRevision", "owner", "location", "local", "offline", "ready"],
-                    "additionalProperties": false
-                  }
-                },
-                "friends": {
-                  "type": "array",
-                  "description": "本机收到的好友模型分享（本机 friends 的目录，没装 friends 或读不到时为空）：每项一个只读叶子，逻辑组成员的 leafId 可以直接是它的 id，model 是 models 里的 id。",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "id": { "type": "string" },
-                      "api": { "type": "string" },
-                      "displayName": { "type": "string" },
-                      "issuerRoot": { "type": "string" },
-                      "models": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": { "id": { "type": "string" }, "upstream": { "type": "string" }, "displayName": { "type": "string" } },
-                          "required": ["id", "upstream", "displayName"],
-                          "additionalProperties": false
-                        }
-                      }
-                    },
-                    "required": ["id", "api", "displayName", "issuerRoot", "models"],
                     "additionalProperties": false
                   }
                 },
@@ -241,7 +217,7 @@
           },
           "models": {
             "safe": true,
-            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。leafId 也可以是空间里一条 Source 记录的 ID：本机的 Source 由本机去问，别的机器的转给持有机。leafId 是本机收到的好友分享叶子时，直接答 friends 目录里它的型号 ID。物理叶子与 Source 都找不到回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
+            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。leafId 也可以是空间里一条 Source 记录的 ID：本机的 Source 由本机去问，别的机器的转给持有机。物理叶子与 Source 都找不到回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
             "input": {
               "type": "object",
               "properties": { "leafId": { "type": "string", "minLength": 1, "maxLength": 256 } },
@@ -362,6 +338,7 @@
             "models": { "type": "array", "maxItems": 200, "items": { "type": "string", "minLength": 1, "maxLength": 200 }, "description": "静态配置的型号名；为空时标准协议由持有机去问上游。" },
             "capabilities": { "type": "array", "maxItems": 4, "items": { "enum": ["text", "structured", "vision", "decision"] } },
             "enabled": { "type": "boolean", "title": "启用" },
+            "spaceService": { "type": "boolean", "default": false, "title": "作为空间模型服务提供", "description": "默认关闭，只有 OpenAI Chat / Responses、Anthropic Messages 来源可以打开。打开后这条来源由持有机登记成本机的空间物理模型服务：和其他空间物理服务一样，本人空间里的各台机器、访客和借出的 Agent 都能看到、能用，也能在好友页按服务签发授权；这是机主的显式选择。" },
             "keySet": { "type": "boolean", "title": "已设置 Key", "description": "持有机上是否存了 API Key（只是有没有，不含 Key）。" },
             "configRevision": { "type": "integer", "minimum": 1, "description": "这条配置在持有机上的修改序号，每次保存加一。" }
           },
@@ -374,7 +351,9 @@
             "machine": { "type": ["string", "null"] },
             "ready": { "type": "boolean", "description": "已启用，且免鉴权或已设置 Key。" },
             "refreshedAt": { "type": "integer", "minimum": 0 },
-            "lastError": { "type": "string", "maxLength": 200, "description": "最近一次向上游探测型号失败的原因（不含 Key 与上游正文）；探测成功后消失。" }
+            "lastError": { "type": "string", "maxLength": 200, "description": "最近一次向上游探测型号失败的原因（不含 Key 与上游正文）；探测成功后消失。" },
+            "service": { "type": "string", "maxLength": 200, "description": "打开了 spaceService 且宿主已收下登记时，登记出的空间模型服务 ID（物理服务的 UUID）；关掉开关或删除后消失。" },
+            "serviceError": { "type": "string", "maxLength": 200, "description": "打开了 spaceService 但登记被拒的原因（如超出节点预算、重名）；下次保存这条来源或重启时重试。" }
           },
           "required": ["machine", "ready", "refreshedAt"],
           "additionalProperties": false
@@ -433,20 +412,11 @@
             "shape": "http",
             "subprotocol": "model-router-upstream/1",
             "input": { "type": "object", "additionalProperties": false }
-          },
-          "friend-use": {
-            "description": "好友调用这条 Source（只限 Anthropic Messages 来源）：只接受经好友网关单跳委托、带 rootAuthor 的请求，持有机宿主先按 coda/resource-grant@1 核授权。只放行 POST /messages、POST /messages/count_tokens 与 GET /models；Key 由持有机注入，调用方的凭据头一律丢弃，mode、requestId 不转发，不写回执；上游的状态码、响应头（含 Retry-After）与响应流原样透传。不在任何权限组里：插件不能以自身身份打开。",
-            "shape": "http",
-            "subprotocol": "model-router-upstream/1",
-            "input": { "type": "object", "additionalProperties": false }
           }
         },
         "permissions": {
           "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"] },
           "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"] }
-        },
-        "friendCapabilities": {
-          "model-use": { "title": "调用模型", "streams": ["friend-use"] }
         }
       }
     ],
@@ -463,7 +433,7 @@
       }
     ]
   },
-  "engines": { "node": ">=24", "coda": 72 },
+  "engines": { "node": ">=24", "coda": 81 },
   "license": "MIT",
   "repository": {
     "type": "git",

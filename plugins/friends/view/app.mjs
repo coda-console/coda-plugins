@@ -29,7 +29,7 @@ import * as sessions from './session-adapter.mjs';
 import { TYPE_TEXT, createShareForm, createWrites, holderLabel, writeNote } from './share-form.mjs';
 
 const ACCORD = 'coda/accord@1', LOCAL = { kind: ACCORD, id: 'local' };
-const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1';
+const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1', PLUGIN = 'coda/plugin@1';
 const coda = window.coda;
 const root = document.getElementById('root');
 const STATUS_TEXT = { bound: '已互认', pending: '待互认', conflict: '密钥冲突', held: '无好友连接' };
@@ -125,8 +125,20 @@ function onChange({ type, entry }) {
 async function readOffline() {
   try { return applyOffline(members, await coda.list(MACHINE)); } catch { return false; }
 }
+// 空间里装了好友插件的各台（机器 ID 小写）：读不到、或一台也没列出就是 null。借出的 Agent 授权是否只读各台本机的正本取决于它（见 readsLocal）。
+let friendHolders = null;
+async function readFriendHolders() {
+  try {
+    const owners = (await coda.list(PLUGIN)).filter(entry => entry?.id === 'friends' && typeof entry.owner === 'string').map(entry => entry.owner.toLowerCase());
+    friendHolders = owners.length ? new Set(owners) : null;
+  } catch { friendHolders = null; }
+}
+// 每台持有机的本机正本都在视图里读得到，才让各台只列本机持有的授权（`local`）；有持有机不在视图里（单网关页面）、或拿不到持有机列表时，
+// 退回不带 `local` 的旧调用：由网关代列别的持有机的授权，那几行的显示、撤销（经网关转给持有机）与持有机离线的提示才不丢。
+const readsLocal = () => friendHolders !== null && [...friendHolders].every(id => members.some(m => m.loaded && m.id.toLowerCase() === id));
 async function start() {
   await Promise.all([
+    readFriendHolders(),
     Promise.resolve(coda.watch(MACHINE_RECORD, onChange)).catch(e => { loadError = `读不到好友信息：${e.message}`; }),
     readOffline(),
   ]);
@@ -136,6 +148,7 @@ async function start() {
   // 上下线变了：开着的详情重读变了的那几台的数据源（读取代次丢掉此前发出、晚到的旧读数），不停在旧的离线结果上；
   // 回到在线的那几台不论详情开没开，都重读它们的有效会话授权（首页据此出现只剩授权的身份）：详情这一轮读会话时已读各台的授权簿，首页就用它那一份，不另读。
   setInterval(async () => {
+    readFriendHolders();
     const before = new Map(members.map(m => [m.id, m.offline]));
     if (!await readOffline()) return;
     if (!readResources(undefined, { only: new Set(members.filter(m => before.get(m.id) !== m.offline).map(m => m.id)) }))
@@ -685,7 +698,7 @@ function ensureGrantTables(ids, { recheck = false } = {}) {
 
 // 详情的资源读数：各台在线成员的授出、收到与借入（原样），按 resource-model 投影。`names` 给了只重读这几项（轮询借出、借入）。
 const READS = {
-  grants: readGrantTable, proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list'), borrowed: m => ask(m, 'borrowed.list'),
+  grants: readGrantTable, proxies: m => ask(m, 'proxies.list'), agents: m => ask(m, 'agents.list', readsLocal() ? { local: true } : {}), borrowed: m => ask(m, 'borrowed.list'),
   titles: m => ask(m, 'agents.targets'),
 };
 // 读取代次：每个（成员, 数据源）各自递增，发起读取时记下；回来时（成败都一样）不是最新那次就丢掉。写结案后的重读、借入刷新都会推进代次，
@@ -693,7 +706,7 @@ const READS = {
 // 比轮询间隔还慢的读因此照样收得到。
 const nextGen = (d, memberId, name) => { const key = `${memberId}:${name}`, gen = (d.gens.get(key) ?? 0) + 1; d.gens.set(key, gen); return gen; };
 const current = (d, memberId, name, gen) => state.detail === d && d.gens.get(`${memberId}:${name}`) === gen;
-// `only` 给了只重读这几台（成员上下线变了）；会话、模型两项照旧整个重读（sessions.list、models.list 一次读各台）。给回这一轮读没读会话（即各台在线持有机的授权簿）。
+// `only` 给了只重读这几台（成员上下线变了）；会话、模型两项照旧整个重读（sessions.list、模型授权一次读各台）。给回这一轮读没读会话（即各台在线持有机的授权簿）。
 function readResources(names = [...Object.keys(READS), 'sessions', 'models'], { poll = false, only = null } = {}) {
   const d = state.detail;
   if (!d || !d.author) return;
@@ -726,7 +739,7 @@ function readResources(names = [...Object.keys(READS), 'sessions', 'models'], { 
       draw();
     });
   }
-  // 模型：每台在线持有机 coda/resource-grant@1 上的模型授权，与装了好友插件的各台的 models.list（发出、收到的发现通知）。
+  // 模型：每台在线持有机 coda/resource-grant@1 上的模型授权。
   if (names.includes('models')) {
     const gens = new Map(members.map(m => [m.id, nextGen(d, m.id, 'models')]));
     models.list(members, ask, coda, joinHolder).then(reads => {
@@ -773,7 +786,7 @@ function friendGroups(d, f) {
   const mine = all.friends.find(g => g.key === f.key);
   // 个人好友：同一作者按单机归属的（裸机器旧授权、找不到个人通道的）单独列出，写明在哪台，不并入。
   const legacy = f.identityKind === 'person' && author ? all.friends.filter(g => g.key !== f.key && g.key.endsWith(`:a:${author}`) && !friends.some(one => one.key === g.key)) : [];
-  return { mine, legacy, problems: all.problems, truncated: all.truncated, modelsUnread: all.modelsUnread };
+  return { mine, legacy, problems: all.problems, truncated: all.truncated };
 }
 // 这位好友此刻的授出行（统一表单据此判断「已授给 TA」）；TA 的详情没开着时给 null（这一页不知道，表单自己向持有机核对）。
 function outRowsOf(f, agentGateway) {
@@ -792,7 +805,7 @@ const STATUS_LABEL = { active: ['可用', 'bound'], holder_offline: ['持有机�
   target_unreachable: ['目标读取失败', 'pending'], sign_unavailable: ['本机签名不可用', 'pending'],
   catalog_pending: ['目录待同步', 'pending'], exhausted: ['已用完', 'pending'], paused_audit: ['待核算，已暂停', 'conflict'], pending: ['待确认', 'busy'],
   unconfirmed: ['结果无法确认', 'conflict'], revoked: ['已撤销', 'conflict'], expired: ['已过期', 'pending'] };
-const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权', models: '模型分享的发现通知', modelGrants: '持有机上的模型授权' };
+const SOURCE_TEXT = { grants: '授出的远程执行', proxies: 'TA 授给我的远程执行', agents: '借出的 Agent', borrowed: '借入的 Agent', sessions: '会话共享', resourceGrants: '持有机上的会话授权', modelGrants: '持有机上的模型授权' };
 // 远程执行行的细分状态（投影只分大类）。
 const EXEC_NOTE = { target_off: '目标已关闭', target_missing: '目标不在了', target_offline: '目标离线', target_unreachable: '网关读不到这台目标，持有机可能仍在线', no_identity: '读不出本机身份', revoking: '撤销中，正在取消对方的调用',
   machine_changed: '本机的机器钥匙变了，授权已停用', grantee_changed: 'TA 换了签名身份，授权已停用' };
@@ -856,11 +869,7 @@ function resourceRow(d, f, row) {
   }
   // 跨机会话授权已在持有机生效、看不到好友的发现通知：确实没发的写「待补」，有网关读不到、确认不了的写「未确认」；都照样能撤、能补发。
   if (row.type === 'model' && raw.stale) badge = ['持有机离线 / 状态待核实', 'pending'];
-  if (row.type === 'model' && row.status === 'catalog_pending') {
-    badge = [raw.discovery === 'unknown' ? '发现同步未确认' : '发现同步待补', 'pending'];
-    notes.push(raw.discovery === 'unknown' ? '授权已在持有机生效；有网关此刻读不到，确认不了 TA 是否已收到发现通知：可补发，或随时撤销'
-      : '授权已在持有机生效，TA 那边还看不到入口：补发发现通知，或随时撤销');
-  }
+  if (row.type === 'model' && row.status === 'unavailable') { badge = ['当前不可用', 'pending']; notes.push('持有机的 Coda 需要升级，好友才能收到'); }
   if (row.type === 'session' && row.status === 'catalog_pending') {
     if (raw.discovery === 'unknown') { badge = ['发现同步未确认', 'pending']; notes.push('授权已在持有机生效；有网关此刻读不到，确认不了 TA 是否已收到发现通知：可补发，或随时撤销'); }
     else { badge = ['发现同步待补', 'pending']; notes.push('授权已在持有机生效，TA 那边还看不到入口：补发发现通知，或随时撤销'); }
@@ -903,8 +912,8 @@ async function revokeRow(d, f, row, trigger) {
   const { raw } = row;
   // 会话：跨机的（v2）只发给持有机，网关都离线也照样撤；撤销确认生效（直接答了或查回确认）后由写管线统一请发过通知的网关撤回（meta.retract）。
   // 历史单机的交给签发它的那台。
-  // 模型：只发给持有机，确认生效后由写管线请各台在线网关撤回发现通知（meta.retractModel）。
-  const call = row.type === 'model' ? { operation: 'models.revoke', input: { grant: row.grantId }, meta: { retractModel: raw },
+  // 模型：只发给持有机，发现通知由持有机的宿主撤回。
+  const call = row.type === 'model' ? { operation: 'models.revoke', input: { grant: row.grantId },
     send: body => models.revoke({ member, grant: raw, requestId: body.requestId }, coda),
     look: pending => models.lookup({ member, requestId: pending.requestId }, ask, coda) }
     : row.type === 'exec' ? { operation: 'grants.revoke', input: { grant: row.grantId } }
@@ -924,11 +933,10 @@ async function revokeRow(d, f, row, trigger) {
 async function announceRow(d, f, row) {
   state.menu = null;
   d.rowErrors.delete(row.key);
-  const { announcedBy: by, notice } = row.type === 'model' ? await models.announce({ members, friend: f, grant: row.raw, name: row.resource.name }, ask)
-    : { announcedBy: await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask) };
-  if (by !== null && row.type === 'session') unannounced.delete(noticeKey(row.raw));
-  if (!by) d.rowErrors.set(row.key, notice ?? (by === null ? '没有补发出去：TA 所在的网关此刻都连不上或都没发出去' : '补发没有收到回执：确认不了是否已发出'));
-  readResources([row.type === 'model' ? 'models' : 'sessions']);
+  const by = await sessions.announce({ members, friend: f, grant: row.raw, title: row.resource.name }, ask);
+  if (by !== null) unannounced.delete(noticeKey(row.raw));
+  if (!by) d.rowErrors.set(row.key, by === null ? '没有补发出去：TA 所在的网关此刻都连不上或都没发出去' : '补发没有收到回执：确认不了是否已发出');
+  readResources(['sessions']);
   draw();
 }
 async function openSession(d, row) {
@@ -1104,15 +1112,15 @@ function shareRow({ key, name, tag, sub, subKind, scope, badge, busy, menu, body
 const DIRS = [['out', '我授给 TA'], ['in', 'TA 授给我']];
 const FILTERS = [['all', '全部'], ['session', '会话'], ['agent', 'Agent'], ['exec', '远程执行机器'], ['model', '模型']];
 const TYPES = ['session', 'agent', 'exec', 'model'];
-// 收到的模型分享通知有电脑读不到或只读到截断的一页。
-const MODELS_UNREAD = '未读全：有电脑的模型分享通知读取失败或列表被截断，TA 分享给我的模型列不出来不等于没有';
-// 好友旧的原生接口发现通知不再列成可用来源：新版 Coda 直接把原生模型服务挂进模型服务列表。
-const NATIVE_MODELS_NOTE = '原生模型分享由 Coda 直接挂到模型服务列表';
+// 收到的模型分享不在这里成行：Coda 直接把它挂进本机的模型服务列表。
+const NATIVE_MODELS_NOTE = '好友分享给你的模型在本机的模型服务列表里';
+// 「TA 授给我」列出的资源类型（模型不在这里列）。
+const IN_EMPTY = 'TA 还没有授给你会话、Agent 或远程执行机器';
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
 function drawResources(d, f) {
   if (!d.author) return fill(detail.res, h('p', { class: 'hint' }, '还没有和 TA 完成互认，互认后才能互相授权。'));
-  const { mine, legacy, problems, truncated, modelsUnread } = friendGroups(d, f);
+  const { mine, legacy, problems, truncated } = friendGroups(d, f);
   // 重开时按授权行归属接回原请求，包括个人详情下单列的单机旧授权，不受方向和类型筛选影响。
   for (const { busy, meta: { row, writeKey } } of writes.all()) {
     if (!busy || !row) continue;
@@ -1126,8 +1134,7 @@ function drawResources(d, f) {
   const count = (group, dir) => (group ? TYPES.reduce((n, type) => n + group[dir][type].length, 0) : 0);
   const total = dir => count(mine, dir) + legacy.reduce((n, g) => n + count(g, dir), 0);
   // 没动过方向的：我授给 TA 是空的、TA 授给我有东西，就先看后者。
-  const native = [mine, ...legacy].some(group => group?.nativeNotices);
-  if (!d.dirChosen) d.dir = !total('out') && (total('in') || native) ? 'in' : 'out';
+  if (!d.dirChosen) d.dir = !total('out') && total('in') ? 'in' : 'out';
   const dir = d.dir, types = d.filter === 'all' ? TYPES : [d.filter];
   const rowsOf = group => types.flatMap(type => (group ? group[dir][type] : []).map(row => ({ type, row })));
   const block = rowsByType => types.map(type => {
@@ -1135,14 +1142,12 @@ function drawResources(d, f) {
     if (!rows.length && d.filter === 'all') return null;
     return h('div', { class: 'res-group' }, h('h4', { class: 'sub-head' }, GROUP_TITLE[dir][type], h('span', { class: 'count' }, String(rows.length))),
       h('ul', { class: 'glist' }, rows.length ? rows : emptyRow(type === 'session' && truncated ? '部分会话授权未读全，列不出来不等于没有'
-        : type === 'model' && dir === 'in' && native ? NATIVE_MODELS_NOTE
-        : type === 'model' && dir === 'in' && modelsUnread ? MODELS_UNREAD
+        : type === 'model' && dir === 'in' ? NATIVE_MODELS_NOTE
         : dir === 'out' ? `还没有授给 TA 的${TYPE_TEXT[type]}` : `TA 还没有授给你${TYPE_TEXT[type]}`)));
   });
   const mineRows = rowsOf(mine), loading = !Object.keys(d.reads).length, empty = !mineRows.length && !legacy.some(g => rowsOf(g).length) && d.filter === 'all';
   // 会话授权没读全（有电脑的列表被截断，或读不出它的机器钥匙）：不说成确实没有；整页没有可列的就在列表处说明，否则在列表下面说明。
-  const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。')
-    : dir === 'in' && modelsUnread ? h('p', { class: 'hint' }, MODELS_UNREAD) : null;
+  const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。') : null;
   const canGrant = f.connections.some(c => c.status === 'bound');
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
@@ -1153,12 +1158,12 @@ function drawResources(d, f) {
       onclick: e => openManualShare({ friend: f, type: d.filter === 'all' ? null : d.filter, trigger: e?.currentTarget }) }, '授予…')) : null,
     problems.length ? h('div', { class: 'note-box' }, problems.map(p => h('p', { class: 'g-sub error' }, `${machineName(p.holder ?? p.memberId)}：读不到${SOURCE_TEXT[p.source] ?? ''}：${p.message || p.code}；那台上的此刻显示不出来，不等于没有`))) : null,
     loading ? h('p', { class: 'empty' }, '正在读取…') : empty
-      ? (dir === 'in' && native ? [h('ul', { class: 'glist' }, emptyRow(NATIVE_MODELS_NOTE)), unread] : unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : 'TA 还没有授给你东西'))) : block(mineRows),
+      ? unread ?? h('ul', { class: 'glist' }, emptyRow(dir === 'out' ? '还没有授给 TA 的东西' : IN_EMPTY)) : block(mineRows),
     legacy.map(group => (rowsOf(group).length ? h('div', { class: 'legacy' }, h('h4', { class: 'sub-head' }, `单机旧授权 · 在 ${machineName(group.key.split(':a:')[0])} 上`),
       h('p', { class: 'g-sub' }, '这些按单台机器签发，没有经过个人证书，不并入个人好友。'), block(rowsOf(group))) : null)),
     empty ? null : unread,
-    // 空态与模型分组的空行里已经写了这句；有别的行时补在列表下面。
-    dir === 'in' && native && !empty && (d.filter === 'all' || mineRows.some(one => one.type === 'model')) ? h('p', { class: 'hint' }, NATIVE_MODELS_NOTE) : null,
+    // 「TA 授给我」的「全部」下补一句分享来的模型在哪（筛到「模型」时空行里已经写了）。
+    !loading && dir === 'in' && d.filter === 'all' ? h('p', { class: 'hint' }, NATIVE_MODELS_NOTE) : null,
     h('details', { class: 'ops', open: d.opsOpen, ontoggle: e => {
       if (e.target.open === d.opsOpen) return;
       d.opsOpen = e.target.open;
@@ -1704,9 +1709,7 @@ const writes = createWrites({ ask, members, onChange: entry => {
   if (phase === 'done' && operation === 'sessions.grant' && outcome?.announcedBy === null) unannounced.add(noticeKey(outcome));
   // 跨机会话撤销确认生效（持有机直接答了，或查回确认）：同一处收尾，请发过通知、此刻在线的网关尽力撤回。哪些网关发过按（持有机, 授权号）取此刻
   // 最新确认的（noticeGateways，含撤销待确认期间才上线、读到的），并上提交时那一行记着的。
-  const { retract, retractModel } = entry.meta;
-  // 模型撤销确认生效：请各台在线网关尽力撤回发现通知。
-  if (phase === 'done' && retractModel) models.retract({ members, grant: retractModel }, ask);
+  const { retract } = entry.meta;
   // 模型改范围结案：持有机答的授权（直接回执或查回命中）按（持有机, 授权号）写进详情现有的快照，紧接着的重读读不到也显示新范围；之后读成的再校准。
   // 只写不比快照旧的（updatedAt 不小于快照里的）：查回的历史回执盖不掉已经读到的更新的授权。
   if (phase === 'done' && operation === 'models.updateScope') {

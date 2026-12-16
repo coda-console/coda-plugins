@@ -24,12 +24,16 @@ export const SUFFIXES = {
 };
 export const directPath = source => `/v1/records/model-router%2Fsource@1/${source.recordId}/streams/direct${SUFFIXES[source.protocol]}`;
 
-// 好友分享来自哪位好友：签发人根身份的前 8 位（完整的放在 title 里）。
-const friendOf = friend => `好友 ${friend.issuerRoot.slice(0, 8)}`;
 const AUTH_LABELS = { default: '协议默认', bearer: 'Bearer 令牌', header: '自定义请求头', none: '免鉴权' };
 const CAP_LABELS = { text: '文本', structured: '结构化', vision: '视觉', decision: '决策' };
 // 好友授权（coda/resource-grant@1）按记录 ID 认，记录 ID 由持有机与来源 id 决定：页面查不到有没有授权，删除确认一律提示。
-const SHARE_HINT = '已分享给好友的授权不会随删除撤销，同 id 重建会恢复分享；要停止分享请先在好友页撤销。';
+const SHARE_HINT = '作为空间模型服务提供的来源删除后，它登记的服务随之撤下，好友页按它签发的授权一并失效；同 id 重建是新的服务，不继承旧授权。';
+const SPACE_HINT = '默认关闭。打开后这条来源登记成本机的空间物理模型服务：和其他空间物理服务一样，本人空间里的各台机器、访客和借出的 Agent 都能看到、能用，也能在好友页按服务签发授权。Key 仍只在持有机本地注入。';
+// 作为空间模型服务提供的状态：已提供（服务 ID）、登记中、登记失败的原因或未开；只有 OpenAI Chat / Responses、Anthropic 来源有这个开关。
+const spaceTag = source => !PROTOCOLS[source.protocol]?.standard ? null
+  : !source.spaceService ? tag('未作为空间服务提供')
+  : source.service ? tag(`已提供 · ${source.service}`, 'on')
+  : source.serviceError ? tag(`提供失败：${source.serviceError}`, 'warn') : tag('空间服务登记中');
 const PREVIEW = 20;
 const MAX_MODELS = 200;
 const adminUrl = (owner, path) => `coda-view://service/source-admin${path}?coda-machine=${encodeURIComponent(owner)}`;
@@ -58,22 +62,22 @@ const describeTest = result => {
 };
 const blankForm = () => ({
   editing: false, owner: null, id: '', name: '', protocol: 'openai-completions', baseUrl: '', authMode: 'default', authHeader: '', models: '',
-  capabilities: [...PROTOCOLS['openai-completions'].capabilities], headers: '', extraBody: '', enabled: true, keySet: false, clearKey: false, busy: false, note: null,
+  capabilities: [...PROTOCOLS['openai-completions'].capabilities], headers: '', extraBody: '', enabled: true, spaceService: false, keySet: false, clearKey: false, busy: false, note: null,
 });
 const keyStatus = value => value === true ? '已配置' : value === false ? '未配置' : '未知';
 const formOf = (owner, entry) => ({
   ...blankForm(), editing: true, owner, id: entry.id, name: entry.name, protocol: entry.protocol, baseUrl: entry.baseUrl, authMode: entry.authMode, authHeader: entry.authHeader ?? '',
-  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, keySet: typeof entry.keySet === 'boolean' ? entry.keySet : undefined, saved: entry, revision: entry.configRevision,
+  models: entry.models.join('\n'), capabilities: [...entry.capabilities], enabled: entry.enabled, spaceService: entry.spaceService === true, keySet: typeof entry.keySet === 'boolean' ? entry.keySet : undefined, saved: entry, revision: entry.configRevision,
   headers: Object.keys(entry.headers ?? {}).length ? JSON.stringify(entry.headers, null, 2) : '', extraBody: Object.keys(entry.extraBody ?? {}).length ? JSON.stringify(entry.extraBody, null, 2) : '',
 });
 // 决定「测试 / 拉型号」连的是哪里的字段：协议、地址、鉴权与普通请求头（规整后比较）。
 const connectionOf = config => JSON.stringify([config.protocol, config.baseUrl.trim().replace(/\/+$/, ''), config.authMode, config.authMode === 'header' ? (config.authHeader ?? '').trim().toLowerCase() : '',
   Object.entries(config.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]).sort()]);
 // 核对保存结果：提交的配置经持有机保存时的同一个 normalizeSource 得出应存下的公开配置，与读回条目的公开配置比较内容（不含 keySet、版本与运行信息）；
-// 提交的配置规整不了（持有机会拒绝）或没有这条，都算不一致。
+// 提交的配置规整不了（持有机会拒绝）或没有这条，都算不一致。0.8.0 之前的持有机读回的条目没有 spaceService，即关闭。
 const sameConfig = (sent, entry) => {
   const { source } = normalizeSource(sent);
-  return Boolean(source && entry) && sameJson(publicConfig(source), publicConfig(entry));
+  return Boolean(source && entry) && sameJson(publicConfig(source), { spaceService: false, ...publicConfig(entry) });
 };
 const jsonObject = (text, label) => {
   if (!text.trim()) return {};
@@ -83,8 +87,8 @@ const jsonObject = (text, label) => {
   return value;
 };
 
-// nodes()：已知节点（{ owner, name, local }）；sources()：锚点 status 里全空间的 Source 摘要；friends()：锚点收到的好友分享；refresh()：重读锚点 status 并重画。
-export function createSources({ nodes, sources, friends, refresh }) {
+// nodes()：已知节点（{ owner, name, local }）；sources()：锚点 status 里全空间的 Source 摘要；refresh()：重读锚点 status 并重画。
+export function createSources({ nodes, sources, refresh }) {
   const parts = { overview: h('section'), manage: h('section'), form: h('div', { class: 'card form' }) };
   const root = h('div', { class: 'sources' }, parts.overview, parts.manage);
   const lists = new Map(), results = new Map(), confirming = new Map(), copied = new Map(), expanded = new Set();   // 持有机 → 它的管理列表；Source → 已见配置版本与最近一次测试或拉型号；等二次确认的删除（持有机/id → 打开确认时那一版的快照，刷新换了版本也不换绑）；复制结果；展开着的直连信息（记录 ID，重画后保持展开）
@@ -413,6 +417,8 @@ export function createSources({ nodes, sources, friends, refresh }) {
     return {
       id: form.id.trim(), name: form.name, protocol: form.protocol, baseUrl: form.baseUrl, authMode: form.authMode, ...(form.authMode === 'header' ? { authHeader: form.authHeader.trim() } : {}),
       models, headers: jsonObject(form.headers, 'headers'), extraBody: jsonObject(form.extraBody, 'extraBody'), capabilities: form.capabilities, enabled: form.enabled,
+      // 只在打开时才写：关着就是默认值，旧版持有机也认得这份配置。
+      ...(form.spaceService && PROTOCOLS[form.protocol].standard ? { spaceService: true } : {}),
     };
   }
   function keyFields() {
@@ -632,6 +638,7 @@ export function createSources({ nodes, sources, friends, refresh }) {
       h('div', { class: 'line' }, h('span', { class: 'secondary small' }, '能力'), CAPABILITIES.map(name => box(form.capabilities.includes(name), CAP_LABELS[name], checked => {
         form.capabilities = CAPABILITIES.filter(item => (item === name ? checked : form.capabilities.includes(item)));
       }, `能力：${CAP_LABELS[name]}`)), box(form.enabled, '启用', value => { form.enabled = value; }, '启用')),
+      PROTOCOLS[form.protocol].standard ? h('div', { class: 'field' }, box(form.spaceService, '作为空间模型服务提供', value => { form.spaceService = value; }), h('span', { class: 'secondary small' }, SPACE_HINT)) : null,
       field('额外请求头 headers（可选，JSON 对象；凭据请用 API Key）', area('headers', '额外请求头 headers', '{"x-team": "demo"}')),
       field('额外请求体 extraBody（可选，JSON 对象，作为请求体顶层默认值）', area('extraBody', '额外请求体 extraBody', '{"temperature": 0.2}')),
       form.conflict ? h('p', { class: 'warn' }, form.conflict) : null,
@@ -660,7 +667,7 @@ export function createSources({ nodes, sources, friends, refresh }) {
       h('div', { class: 'line' }, h('span', { class: 'who truncate' }, source.name, tag(PROTOCOL_LABELS[source.protocol] ?? source.protocol)),
         h('span', { class: 'tags' }, source.offline ? tag('持有机离线', 'warn') : tag('在线', 'on'), tag(source.enabled ? '已启用' : '已停用', source.enabled ? 'on' : 'warn'),
           conflict ? tag('Key 状态待核对', 'warn') : [tag(ready ? '就绪' : '未就绪', ready ? 'on' : 'warn'),
-            source.authMode === 'none' ? tag('免鉴权') : keySet ? tag('已配 Key', 'on') : tag('未配 Key', 'warn')])),
+            source.authMode === 'none' ? tag('免鉴权') : keySet ? tag('已配 Key', 'on') : tag('未配 Key', 'warn')], spaceTag(source))),
       h('p', { class: 'secondary small num' }, `${source.id} · ${source.baseUrlHost} · ${source.models.length} 个型号 · 配置第 ${source.configRevision} 版`),
       result && !result.hideLastError && keySet === source.keySet && source.lastError ? h('p', { class: 'warn small' }, `最近一次探测失败：${source.lastError}`) : null,
       h('div', { class: 'line' }, act('编辑', () => edit(source), { disabled: locked() || Boolean(removal) }), act(result?.kind === 'test' && result.state === 'loading' ? '测试中…' : '测试连接', checkAction(result, 'test'), { disabled }),
@@ -725,14 +732,7 @@ export function createSources({ nodes, sources, friends, refresh }) {
       all.length ? places.map(owner => {
         const group = all.filter(source => source.owner === owner).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
         return h('div', { class: 'place' }, h('h3', {}, group[0].location, group[0].local ? tag('本机') : null, group[0].offline ? tag('离线', 'warn') : null), group.map(source => sourceCard(source, inline.get(rowKey(source)) === source)));
-      }) : empty(shelf.length ? '空间目录里还没有已发布的来源。' : '空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'),
-      friends().length ? h('div', { class: 'place friends' }, h('h3', {}, '好友分享', tag('只读')), friends().map(friendCard)) : null);
-  }
-  function friendCard(friend) {
-    const names = friend.models.map(model => model.displayName);
-    return h('div', { class: 'card friend' },
-      h('div', { class: 'line' }, h('span', { class: 'who truncate' }, friend.displayName, tag(PROTOCOL_LABELS[friend.api] ?? friend.api)), h('span', { class: 'tags', title: friend.issuerRoot }, tag(friendOf(friend)))),
-      h('p', { class: 'secondary small' }, names.length ? modelsText(names) : '还没有型号'));
+      }) : empty(shelf.length ? '空间目录里还没有已发布的来源。' : '空间里还没有来源：在下面选一台目标持有机，点「新建 Source」添加第一条上游连接。'));
   }
   function drawManage() {
     const owner = chosen(), list = lists.get(owner), gone = Boolean(owner) && !present(owner), options = listed(), missing = unlisted().filter(item => item.owner === owner).length;

@@ -39,11 +39,11 @@
 
 - 插件启动 Pi 时带上 `agent/providers.mjs` 扩展，它对每一行请求「地址/models」，把列出的模型注册成这个 provider 的模型；Key 从 Coda 的密文文件读（`CODA_PLUGIN_SECRETS`），不进 `models.json`。
 - 列表给了上下文长度（OpenRouter 的 `context_length`、vLLM 的 `max_model_len`、llama.cpp 的 `meta.n_ctx_train`）就用它，否则用这一行的「上下文长度」；推理与最大输出取这一行的。
-- 刷新：在 Coda 里点「重新读取模型」，Pi 重新启动、重新列。地址暂时连不上时用上次列出的（存在插件状态目录的 `provider-models.json`）。
+- 刷新：在 Coda 里点「重新读取模型」，Pi 重新启动、重新列。地址暂时连不上时用上次列出的（存在插件状态目录的 `provider-models.json`，含各模型的 `input_modalities` 声明，图片能力按当前设置重算）。
 - 与 `~/.pi/agent/models.json` 里的 provider 同名时，以 Coda 这一行为准。
 - 需要支持密文、几列表格、模型服务与「检查可用模型」的 Coda（coda-console/coda#1387、#1410）。
-- 「图片输入」（`vision`）默认开启。新来源和未显式设置 `vision` 的已有来源（如「模型路由」）默认对所有模型启用用户图片输入和工具图片结果。纯文本来源可关闭「图片输入」（`vision: false`）并留空「图片模型」。
-- 如需限定模型，在「图片模型」（`visionModels`）中填写英文逗号分隔的裸模型 ID，如 `model-a,model-b`，不加来源前缀。运行时也接受字符串数组。去除首尾空白并忽略空项后，若列表非空，只有 ID 精确匹配的模型启用图片能力，即使「图片输入」已关闭也按列表生效。列表为空时按「图片输入」设置生效。
+- 「图片输入」（`vision`）默认开启，含义是允许发图，但服从模型服务：开启时每个模型按 `/models` 条目里的 `input_modalities` 声明（`["text"]` 为纯文本，不发图；`["text","image"]` 能收图；其他取值按没有声明），没有声明就对该模型启用用户图片输入和工具图片结果。关闭「图片输入」（`vision: false`）则全部模型都不发图。
+- 如需限定模型，在「图片模型」（`visionModels`）中填写英文逗号分隔的裸模型 ID，如 `model-a,model-b`，不加来源前缀。运行时也接受字符串数组。去除首尾空白并忽略空项后，若列表非空，只有 ID 精确匹配的模型启用图片能力，即使「图片输入」已关闭也按列表生效。列表为空时按「图片输入」设置生效，再不然按模型服务的声明。
 
 ## 隔离会话
 

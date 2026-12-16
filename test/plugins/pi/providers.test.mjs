@@ -79,3 +79,56 @@ test('vision defaults on and a nonempty list of bare model IDs overrides the sou
   assert.deepEqual(await inputs({ visionModels: [' ', ' a-large '] }), [text, image]);
   assert.deepEqual(await inputs({ visionModels: [' ', ''] }), [image, image]);
 });
+
+test("a listed entry's input_modalities decide a model's input unless the row turns vision off or lists vision models", async () => {
+  const text = ["text"], image = ["text", "image"];
+  const entries = [{ id: "t", input_modalities: ["text"] }, { id: "v", input_modalities: ["text", "image"] }, { id: "none" },
+    { id: "bad-image", input_modalities: ["image"] }, { id: "bad-word", input_modalities: ["text", "audio"] }, { id: "bad-type", input_modalities: "text" },
+    { id: "empty", input_modalities: [] }];
+  const inputs = async row => (await listModels({ url: "https://example.org", ...row }, undefined, answer({ data: entries }))).map(m => m.input);
+  // Declared, else images allowed; anything else the entry says counts as no declaration.
+  assert.deepEqual(await inputs({}), [text, image, image, image, image, image, image]);
+  // Coda leaves a column nobody set null.
+  assert.deepEqual(await inputs({ vision: null, visionModels: null }), [text, image, image, image, image, image, image]);
+  // `vision` off sends no image; on only allows them, so a text-only declaration still holds.
+  assert.deepEqual(await inputs({ vision: false }), Array(7).fill(text));
+  assert.deepEqual(await inputs({ vision: true }), [text, image, image, image, image, image, image]);
+  // A nonempty list of vision models is above both.
+  assert.deepEqual(await inputs({ visionModels: "t,none", vision: false }), [image, text, image, text, text, text, text]);
+  assert.deepEqual(await inputs({ visionModels: ["v"], vision: true }), [text, image, text, text, text, text, text]);
+  // An empty list is no list.
+  assert.deepEqual(await inputs({ visionModels: " , " }), [text, image, image, image, image, image, image]);
+});
+
+test("a provider out of reach is worked out again from the declarations it listed last and the settings of the day", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-modalities-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const saved = { ...process.env }, fetched = globalThis.fetch;
+  t.after(() => { process.env = saved; globalThis.fetch = fetched; });
+  process.env.CODA_PLUGIN_STATE = dir;
+  process.env.CODA_PLUGIN_SECRETS = "{}";
+  const settings = row => { process.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ "pi.providers": { rig: { url: "https://rig/v1", ...row } } }); };
+  const run = async () => {
+    const registered = [];
+    await codaProviders({ registerProvider: (name, config) => registered.push(...config.models.map(m => [m.id, m.input])) });
+    return registered;
+  };
+  const text = ["text"], image = ["text", "image"];
+  settings({});
+  globalThis.fetch = answer({ data: [{ id: "t", input_modalities: ["text"] }, { id: "v", input_modalities: ["text", "image"] }, { id: "none" }] });
+  assert.deepEqual(await run(), [["t", text], ["v", image], ["none", image]]);
+  const cached = JSON.parse(await readFile(join(dir, "provider-models.json"), "utf8")).rig;
+  assert.deepEqual(cached.map(m => m.modalities), [["text"], ["text", "image"], undefined]);
+  globalThis.fetch = async () => { throw new Error("offline"); };
+  assert.deepEqual(await run(), [["t", text], ["v", image], ["none", image]]);
+  settings({ vision: false });
+  assert.deepEqual(await run(), [["t", text], ["v", text], ["none", text]]);
+  settings({ vision: true });
+  assert.deepEqual(await run(), [["t", text], ["v", image], ["none", image]]);
+  settings({ visionModels: "t" });
+  assert.deepEqual(await run(), [["t", image], ["v", text], ["none", text]]);
+  // A cache written before declarations were kept has none: unknown.
+  await writeFile(join(dir, "provider-models.json"), JSON.stringify({ rig: cached.map(({ modalities, ...model }) => ({ ...model, input: ["text"] })) }));
+  settings({});
+  assert.deepEqual(await run(), [["t", image], ["v", image], ["none", image]]);
+});

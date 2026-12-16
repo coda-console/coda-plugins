@@ -15,10 +15,17 @@ function keyOf(file) {
   try { return readFileSync(file, 'utf8').trim() || undefined; } catch (e) { log(`读不到 provider 的 Key：${e.message}`); return undefined; }
 }
 
-function inputs({ vision, visionModels }, id) {
+// What a listed entry says it takes in (model-router's `input_modalities`): true for ['text','image'], false for ['text'],
+// undefined for no declaration or any other value.
+const sees = value => Array.isArray(value) && value.length === 1 && value[0] === 'text' ? false
+  : Array.isArray(value) && value.length === 2 && value.includes('text') && value.includes('image') ? true : undefined;
+
+// A model's input, first that applies: the row's list of vision models, `vision` off, the entry's own declaration, else
+// images allowed. `vision` on only allows images: an entry that declares text only still gets none.
+function inputs({ vision, visionModels }, id, modalities) {
   const values = typeof visionModels === 'string' ? visionModels.split(',') : visionModels;
   const ids = Array.isArray(values) ? values.map(v => String(v).trim()).filter(Boolean) : [];
-  const enabled = ids.length > 0 ? ids.includes(id) : vision !== false;
+  const enabled = ids.length > 0 ? ids.includes(id) : vision === false ? false : sees(modalities) ?? true;
   return enabled ? ['text', 'image'] : ['text'];
 }
 
@@ -38,7 +45,9 @@ export async function listModels(row, key, fetcher = fetch) {
     id: model.id,
     name: typeof model.display_name === 'string' ? model.display_name : typeof model.name === 'string' ? model.name : model.id,
     reasoning: row.reasoning ?? true,
-    input: inputs(row, model.id),
+    // The entry's own declaration is kept as listed, so a cached model can be worked out again under the settings of the day.
+    modalities: model.input_modalities,
+    input: inputs(row, model.id, model.input_modalities),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: [model.context_length, model.max_model_len, model.meta?.n_ctx_train].find(n => Number.isInteger(n) && n > 0) ?? row.contextWindow ?? 128000,
     maxTokens: row.maxTokens ?? 16384,
@@ -68,7 +77,7 @@ export default async function codaProviders(pi) {
     if (!at) { log(`跳过 provider「${name}」：${name.includes('/') ? '名称不能带 /' : row?.source ? `来源 ${row.source} 在这台机器上没有` : '没有地址'}`); return null; }
     let models;
     try { models = await listModels({ ...row, url: at.url, api: at.api }, at.key); cache[name] = models; }
-    catch (e) { models = (cache[name] ?? []).map(model => ({ ...model, input: inputs(row, model.id) })); log(`provider「${name}」列不出模型（${e.message}）${models.length ? '，用上次列出的' : ''}`); }
+    catch (e) { models = (cache[name] ?? []).map(model => ({ ...model, input: inputs(row, model.id, model.modalities) })); log(`provider「${name}」列不出模型（${e.message}）${models.length ? '，用上次列出的' : ''}`); }
     if (!models.length) return null;
     pi.registerProvider(name, { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models });
     return name;

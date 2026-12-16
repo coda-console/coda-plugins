@@ -1,10 +1,10 @@
 // Sources（上游连接）的协议定义与配置校验。纯函数，不碰 Coda 与文件系统，也不用 Node 专属全局（管理页核对保存结果时在浏览器里用同一套规整）。
-//   { id, name, protocol, baseUrl, authMode, authHeader?, models, headers, extraBody, capabilities, enabled }
+//   { id, name, protocol, baseUrl, authMode, authHeader?, models, headers, extraBody, capabilities, enabled, spaceService }
 // API Key 不在其中：它只存在本机的密文文件里（source-store.mjs），请求头里由持有机在发上游请求时才拼上（requestHeaders）。
 
 export const SOURCE = 'model-router/source@1';
 export const CAPABILITIES = ['text', 'structured', 'vision', 'decision'];
-// auth：协议默认的鉴权 { kind: 'bearer' } 或 { kind: 'header', header }；standard：有统一的 GET /models，能探测上游型号；headers：协议自带的固定请求头。
+// auth：协议默认的鉴权 { kind: 'bearer' } 或 { kind: 'header', header }；standard：有统一的 GET /models，能探测上游型号，也只有这三种能作为空间模型服务提供（spaceService）；headers：协议自带的固定请求头。
 export const PROTOCOLS = {
   'openai-responses': { auth: { kind: 'bearer' }, standard: true, capabilities: ['text', 'structured', 'vision'], headers: {} },
   'openai-completions': { auth: { kind: 'bearer' }, standard: true, capabilities: ['text', 'structured', 'vision'], headers: {} },
@@ -13,6 +13,10 @@ export const PROTOCOLS = {
   decisions: { auth: { kind: 'bearer' }, standard: false, capabilities: ['decision'], headers: {} },
   'system-one': { auth: { kind: 'bearer' }, standard: false, capabilities: ['decision'], headers: {} },
 };
+// 输入模态（`/models` 条目的 input_modalities）：来源的 capabilities 含 vision 是 ['text','image']，否则 ['text']；capabilities 不是数组（读不到）为 undefined，即未知。
+export const modalitiesOf = capabilities => Array.isArray(capabilities) ? (capabilities.includes('vision') ? ['text', 'image'] : ['text']) : undefined;
+// 上游条目自带的 input_modalities：只认 ['text'] 与 ['text','image'] 两种，其余一律当没有（未知）。
+export const validModalities = value => Array.isArray(value) && (value.length === 1 ? value[0] === 'text' : value.length === 2 && value[0] === 'text' && value[1] === 'image') ? [...value] : undefined;
 export const AUTH_MODES = ['default', 'bearer', 'header', 'none'];
 export const LIMITS = { name: 100, models: 200, text: 200, modelsBytes: 24 * 1024, headers: 32, headerValue: 1024, extraBytes: 16 * 1024, depth: 16, key: 4096, host: 300 };
 
@@ -24,7 +28,8 @@ const RESERVED = ['host', 'content-length', 'content-type', 'content-encoding', 
 // 凭据只走密文通道：headers 里不许放这些头。
 const CREDENTIALS = ['authorization', 'x-api-key', 'x-goog-api-key', 'cookie', 'set-cookie'];
 // 非密配置的全部字段：normalizeSource 只收这些（别的一律拒绝），规整结果也只含这些。
-export const CONFIG_FIELDS = ['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled'];
+// spaceService：作为本机的空间模型服务提供（默认关闭）；打开后与其他空间物理服务一样，本人空间各台机器、访客与借出的 Agent 都能看到、能用。
+export const CONFIG_FIELDS = ['id', 'name', 'protocol', 'baseUrl', 'authMode', 'authHeader', 'models', 'headers', 'extraBody', 'capabilities', 'enabled', 'spaceService'];
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isPlain = value => isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -86,7 +91,7 @@ export function normalizeSource(input) {
   if (!isPlain(input)) return fail('Source 须为对象');
   const stray = Object.keys(input).find(key => !CONFIG_FIELDS.includes(key));
   if (stray) return fail(`不认识 ${stray}`);
-  const { id, name, protocol, baseUrl, authMode = 'default', authHeader, models = [], headers = {}, extraBody = {}, enabled = true } = input;
+  const { id, name, protocol, baseUrl, authMode = 'default', authHeader, models = [], headers = {}, extraBody = {}, enabled = true, spaceService = false } = input;
   if (typeof id !== 'string' || !ID.test(id)) return fail('id 须为 1–64 个字母、数字、- 或 _');
   if (typeof name !== 'string' || !name.trim() || name.trim().length > LIMITS.name || !name.isWellFormed()) return fail(`name 须为 1–${LIMITS.name} 个字符的非空字符串`);
   if (typeof protocol !== 'string' || !Object.hasOwn(PROTOCOLS, protocol)) return fail(`protocol 须为 ${Object.keys(PROTOCOLS).join('、')} 之一`);
@@ -122,11 +127,13 @@ export function normalizeSource(input) {
   const capabilities = input.capabilities === undefined ? [...PROTOCOLS[protocol].capabilities] : input.capabilities;
   if (!Array.isArray(capabilities) || capabilities.some(item => !CAPABILITIES.includes(item))) return fail(`capabilities 须为 ${CAPABILITIES.join('、')} 中的字符串数组`);
   if (typeof enabled !== 'boolean') return fail('enabled 须为布尔');
+  if (typeof spaceService !== 'boolean') return fail('spaceService 须为布尔');
+  if (spaceService && !PROTOCOLS[protocol].standard) return fail('只有 OpenAI Chat / Responses、Anthropic Messages 来源能作为空间模型服务提供');
   return {
     source: {
       id, name: name.trim(), protocol, baseUrl: trimUrl(baseUrl), authMode, ...(authMode === 'header' ? { authHeader: authHeader.toLowerCase() } : {}),
       models: modelList, headers: Object.fromEntries(entries.map(([key, value]) => [key.toLowerCase(), value])), extraBody: structuredClone(extraBody),
-      capabilities: [...new Set(capabilities)], enabled,
+      capabilities: [...new Set(capabilities)], enabled, spaceService,
     },
   };
 }

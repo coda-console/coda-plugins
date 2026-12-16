@@ -4,8 +4,8 @@ import { eligibleTiers } from './policy.mjs';
 
 export const METADATA = { ttlMs: 5 * 60_000, retryMs: 15_000, concurrency: 4 };
 const message = error => String(error?.message ?? error).slice(0, 200);
-// Source 与好友分享叶子没有地址：以来源与 ID、配置序号（stamp）为身份。
-export const identityOf = leaf => `${leaf.kind}\0${leaf.origin === 'source' || leaf.origin === 'friend' ? `${leaf.origin}:${leaf.id}` : leaf.url}\0${leaf.stamp ?? ''}`;
+// Source 叶子没有地址：以来源与 ID、配置序号（stamp）为身份。
+export const identityOf = leaf => `${leaf.kind}\0${leaf.origin === 'source' ? `${leaf.origin}:${leaf.id}` : leaf.url}\0${leaf.stamp ?? ''}`;
 
 // 组在某接口下的上限，两个字段各自独立：候选成员（忽略冷却，含暂时离线但同身份已有缓存的叶子）里只要有在线成员还没有该字段的值
 // （在途、失败或上游没给），就省略该字段，免得小窗口成员未知时被别的成员提前公布出偏大的值；否则取已知值的最小，都未知也省略。
@@ -30,6 +30,28 @@ export function groupLimits(policy, leaves, name, api, cache) {
   return limits;
 }
 
+// 一个候选成员的输入模态：来源叶子以来源配置（capabilities）为准，物理叶子取它 /models 里该型号自带的合法值；读不到是 undefined（未知）。
+const memberModalities = (leaf, model, cache) => {
+  if (leaf.origin === 'source') return leaf.inputModalities;
+  const entry = cache.get(leaf.id);
+  return entry?.key === identityOf(leaf) ? entry.models?.get(model)?.input_modalities : undefined;
+};
+
+// 组在某接口下的输入模态，按策略里全部可能接单的候选（含允许的回退层，忽略冷却与离线）聚合：任一明确是纯文本 → ['text']；全部明确含图 → ['text','image']；其余（含有未知成员、没有候选）→ undefined，即不声明。
+export function groupModalities(policy, leaves, name, api, cache) {
+  const byId = new Map(leaves.map(leaf => [leaf.id, leaf]));
+  let candidates = 0, unknown = false;
+  for (const { members } of eligibleTiers(policy, name, api, byId)) {
+    for (const { member, leaf } of members) {
+      const found = memberModalities(leaf, member.model, cache);
+      if (found?.length === 1) return ['text'];
+      candidates++;
+      if (!found) unknown = true;
+    }
+  }
+  return candidates && !unknown ? ['text', 'image'] : undefined;
+}
+
 export class LeafMetadata {
   // `getPolicy()`、`getLeaves()` 同路由器；`onChange()`：缓存的型号信息变了之后。`listing` 只为测试注入 fetch、timers、limits。
   constructor({ getPolicy, getLeaves, onChange, now = Date.now, log = () => {}, timers = { set: setTimeout, clear: clearTimeout }, listing, ttlMs = METADATA.ttlMs, retryMs = METADATA.retryMs, fetchModels = defaultFetchModels }) {
@@ -40,6 +62,7 @@ export class LeafMetadata {
   }
 
   limits(name, api) { return groupLimits(this.getPolicy(), this.getLeaves(), name, api, this.cache); }
+  modalities(name, api) { return groupModalities(this.getPolicy(), this.getLeaves(), name, api, this.cache); }
 
   // 当前策略实际引用的在线叶子。
   referenced() {

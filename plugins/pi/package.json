@@ -3,7 +3,7 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "把本机的 Pi coding agent 接进 Coda",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "categories": [
     "Agent"
   ],
@@ -116,7 +116,7 @@
                 "title": "图片输入",
                 "order": 7,
                 "default": true,
-                "description": "默认对该来源的全部模型启用用户图片输入和工具图片结果。纯文本来源可关闭此项。填写「图片模型」后以列表为准。"
+                "description": "开启时按模型服务 /models 的声明：声明只收文本的模型不发图，没有声明的模型允许发用户图片输入和工具图片结果；关闭则全部模型都不发图。填写「图片模型」后以列表为准。"
               },
               "visionModels": {
                 "type": "string",
