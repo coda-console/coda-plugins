@@ -38,11 +38,13 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。其子进程按 `CODA_CODEX_TEST_MANIFEST` 和 `CODA_CODEX_TEST_SHA256` 校验制品，运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
 
+Layer 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Layer 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Layer 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
+
 测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复会话时把 `/project` 映射到 `/workspace/view/ws`。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Layer 负责隔离。插件观察 `turn/started` 和 `turn/completed`，所有轮次结束后才能确认空闲。存盘后 Core 断开，下一进程重新启动 codex-acp。恢复成功时运行器用存盘里的应答回复 app-server 的 `initialize`，随后 `session/load` 和 `session/resume` 都由 codex-acp 用原线程 ID 发 `thread/resume`。
 
 测试路只通过 `credential.read` 向客体提供出借机 `${CODEX_HOME:-~/.codex}/auth.json`，不接钥匙串、`codex.accountHosting` 或多账号。虚拟文件只读，Layer 拒绝写回。入口检查本次连接的 ChatGPT 令牌有效期，剩余不超过 60 秒或 app-server 请求令牌续期时明确报错。轮内由 CLI 自行续期产生的写入失败按原生错误上报。插件不会替出借机更新登录，需在出借机更新登录后新建会话。
 
-离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json` 和本机模型地址 `CODA_CODEX_TEST_MODEL`。2026-12-17 在 agent-layer `32cdcee` 的 HVF 上用 Codex 0.177.3 验证了 ACP 跨进程恢复、用量、项目机读写与命令、手动审批和取消。
+离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json` 和本机模型地址 `CODA_CODEX_TEST_MODEL`。2026-12-17 在 agent-layer `22e416a` 的 HVF 上用 Codex 0.177.3 验证了假 ChatGPT 登录不请求插件、apps 和模型目录，以及 ACP 跨进程恢复、用量、项目机读写与命令、手动审批和取消。
 
 测试适配器按这次实测设置堆额度 64 MiB、线程栈与局部存储总额度 128 MiB、累计工作线程上限 256 和 `RUST_MIN_STACK=524288`。出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 

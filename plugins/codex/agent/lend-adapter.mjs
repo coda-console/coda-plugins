@@ -1,14 +1,17 @@
 // Parked behind CODA_CODEX_TEST_LEND. Only the native app-server belongs in the guest.
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SignInAgain } from '../lib/errors.mjs';
 import { authOf } from '../scripts/manager.mjs';
 import { CodexLoginError } from './errors.mjs';
 import { runLend } from './lend.mjs';
-import { nativeCodex } from './isolated-config.mjs';
-import { hostCodexHome } from './sealed-catalog.mjs';
+import { borrowedConfig, borrowedModels, cliArgs, nativeCodex } from './isolated-config.mjs';
+import { hostCodexHome, prepareSealedRoot, readBundledCatalog } from './sealed-catalog.mjs';
 
+const catalogFile = '.codex/model-catalog.json';
+const config = borrowedConfig('/workspace/view/home/' + catalogFile);
 const loginFile = () => join(hostCodexHome(process.env), 'auth.json');
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
 
@@ -24,8 +27,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
     },
     harness: {
       source: source ?? nativeCodex(),
-      // 2026-12-16 HVF 实测，出借时命令在项目机执行，读不到客体 HOME 里的 shell 快照。
-      argv: ['app-server', '-c', 'features.shell_snapshot=false'],
+      argv: ['app-server', ...cliArgs(config)],
       env: {
         RUST_MIN_STACK: '524288', // 2026-12-16 HVF 实测，Rust 工作线程栈设为 512 KiB。
         CODEX_HOME: '/workspace/view/home/.codex',
@@ -34,7 +36,9 @@ export function codexAdapter({ source, modelProxy } = {}) {
       },
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
-    home: { directories: ['.codex', '.codex/sqlite'] },
+    // With bundled skills disabled, pre-create the empty directory. Without it Layer 22e416a
+    // refuses the snapshot because of live CoreFoundation objects.
+    home: { directories: ['.codex', '.codex/sqlite', '.codex/skills'] },
     view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: {
       rules: [
@@ -64,7 +68,7 @@ export async function testLend(root) {
   const { startIsolatedAcp } = await import('./sealed-entry.mjs');
   for (const name of ['CODEX_PATH', 'DEFAULT_AUTH_REQUEST', 'ACP_DEBUG', 'APP_SERVER_LOGS', 'MODEL_PROVIDER']) delete process.env[name];
   // codex-acp supplies a thread-level features table, replacing the CLI's -c setting.
-  process.env.CODEX_CONFIG = JSON.stringify({ features: { shell_snapshot: false } });
+  process.env.CODEX_CONFIG = JSON.stringify(config);
   process.env.INITIAL_AGENT_MODE = 'agent-full-access';
   const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env };
   const label = 'Layer Codex';
@@ -91,18 +95,26 @@ if (import.meta.main) {
   const stop = new AbortController();
   for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
   const adapter = codexAdapter();
+  // Probe outside the guest HOME so even the CLI's startup files stay separate from Layer's virtual login.
+  const scratch = await mkdtemp(join(tmpdir(), 'codex-bundled-'));
+  try {
+    const bundled = await readBundledCatalog(prepareSealedRoot(scratch), { executable: adapter.descriptor.harness.source, signal: stop.signal });
+    adapter.descriptor.home.files = { [catalogFile]: JSON.stringify({ models: borrowedModels(bundled) }) };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
   const { CODA_CODEX_TEST_MANIFEST: path, CODA_CODEX_TEST_SHA256: sha256, CODA_CODEX_TEST_MODEL: proxy } = process.env;
   if (proxy) {
     adapter.descriptor.network = { tcpDefault: 'deny', tcp: { 'model.layer.test:8080': proxy } };
-    adapter.descriptor.home.files = { '.codex/config.toml': `model = "gpt-5.4"
-cli_auth_credentials_store = "file"
+    adapter.descriptor.home.files['.codex/config.toml'] = `model = "gpt-5.4"
+chatgpt_base_url = "http://model.layer.test:8080/backend-api"
 model_provider = "offline"
 [model_providers.offline]
 name = "Offline"
 base_url = "http://model.layer.test:8080/v1"
 wire_api = "responses"
 requires_openai_auth = true
-` };
+`;
   }
   const { code, readiness } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: { path, sha256 },
     onLog: log => console.error(log.message) });

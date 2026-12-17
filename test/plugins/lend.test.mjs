@@ -11,6 +11,7 @@ import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent
 import { readLogin } from '../../plugins/antigravity/agent/sealed-runtime.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { runLend } from '../../plugins/antigravity/agent/lend.mjs';
+import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
 import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
 
@@ -100,13 +101,17 @@ test('parked Codex requires explicit test opt-in, reads a temporary auth.json an
   const result = await runCodex(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
   assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }, { idle: true }]);
+  const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
+  for (const name of ['approval_policy', 'sandbox_mode', 'include_permissions_instructions']) delete config[name];
+  delete config.features.shell_tool;
+  delete config.features.view_image;
   assert.deepEqual(await f.descriptor(), {
     schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
     limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
-    harness: { source: '/opt/test/codex', argv: ['app-server', '-c', 'features.shell_snapshot=false'],
+    harness: { source: '/opt/test/codex', argv: ['app-server', ...cliArgs(config)],
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
       env: { RUST_MIN_STACK: '524288', CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
-    home: { directories: ['.codex', '.codex/sqlite'] },
+    home: { directories: ['.codex', '.codex/sqlite', '.codex/skills'] },
     view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },

@@ -82,6 +82,18 @@ async function codex(t, commands) {
   const model = await fakeResponses(t, ['gpt-5.4'], () => {
     const cmd = commands.shift();
     if (cmd) return { name: 'exec_command', arguments: { cmd, login: false, shell: '/bin/bash' } };
+  }, {
+    '/backend-api/codex/analytics-events/events': {},
+    '/backend-api/wham/settings/user': {},
+    '/backend-api/wham/accounts/check': { account_ordering: ['offline'],
+      accounts: [{ id: 'offline', plan_type: 'pro', workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT' }] },
+  });
+  t.after(() => {
+    const paths = model.seen.map(({ method, path }) => method + ' ' + path);
+    t.diagnostic(JSON.stringify(paths));
+    const allowed = ['POST /v1/responses', 'GET /backend-api/wham/accounts/check',
+      'GET /backend-api/wham/settings/user', 'POST /backend-api/codex/analytics-events/events'];
+    assert.deepEqual(paths.filter(path => !allowed.includes(path)), []);
   });
   model.server.keepAliveTimeout = 0;
   await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
@@ -96,10 +108,31 @@ async function codex(t, commands) {
       return saved;
     }, { timeout: 10000 });
     await app.close();
+    assert.ok(!existsSync(join(f.directory, 'home/.codex/plugins/.remote-plugin-install-staging')));
     return saved;
   }
   return { f, key, model, connect, init, session, park };
 }
+
+test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins or apps', codexOptions, async t => {
+  const { f, model, connect, init, session, park } = await codex(t, []);
+  // An API key alone does not exercise ChatGPT's account plugin discovery.
+  const jwt = claims => 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
+  const access = jwt({ exp: Math.floor(Date.now() / 1000) + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline', chatgpt_plan_type: 'pro' } });
+  await writeFile(join(f.root, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
+    tokens: { access_token: access, id_token: jwt({ email: 'offline@example.com' }), refresh_token: 'fake', account_id: 'offline' } }));
+  const app = connect();
+  await app.ask('initialize', init);
+  const { sessionId } = await app.ask('session/new', session);
+  const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'offline' }] });
+  assert.equal(reply.stopReason, 'end_turn');
+  await park(app, 1);
+  const catalog = JSON.parse(await readFile(join(f.directory, 'home/.codex/model-catalog.json')));
+  assert.ok(catalog.models.some(model => model.shell_type === 'unified_exec' && model.apply_patch_tool_type === 'freeform'));
+  assert.ok(catalog.models.every(model => model.tool_mode === 'direct'));
+  assert.ok(model.seen.some(req => req.path === '/backend-api/wham/accounts/check'));
+  assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + access));
+});
 
 test('Codex isolated ACP runs project tools and loads the same thread after Layer restore', codexOptions, async t => {
   const marker = 'printf project-ok > marker.txt && cat result.txt';
