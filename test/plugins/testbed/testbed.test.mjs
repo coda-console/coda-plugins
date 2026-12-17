@@ -120,7 +120,7 @@ test('切黑屏 launches the black screen app over devicectl, or runs the device
 
 test('the black screen build goes straight to building: here it stops at the provisioning profile, there being none', async t => {
   const tools = temporary(t);
-  const built = await run('sh "$CODA_PLUGIN_PATH/blackscreen/build.sh" out profile', env({ CODA_THREAD_ID: 'thread', HOME: tools, PATH: process.env.PATH }));
+  const built = await run('sh "$CODA_PLUGIN_PATH/blackscreen/build.sh" "$HOME/out" profile', env({ CODA_THREAD_ID: 'thread', HOME: tools, PATH: process.env.PATH }));
   assert.equal(built.code, 1); assert.match(built.stderr, /找不到描述文件：profile/);
 });
 

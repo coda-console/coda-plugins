@@ -133,7 +133,7 @@ test('observe reports paused while the engine is ready but the budget is over', 
   await observe.start();
   // 上报入口：登记 report、发布本机收件记录，按记录的持有方认本机并分配节点短 ID；查询入口：登记三个操作、发布本机查询记录。
   assert.deepEqual(handlers, [['observe/inbox@1', 'report'], ['observe/query@1', 'range'], ['observe/query@1', 'top-growth'], ['observe/query@1', 'status']]);
-  assert.deepEqual(records, [[{ kind: 'observe/query@1', key: 'local' }, { spec: { name: '观测' } }], [{ kind: 'observe/inbox@1', key: 'local' }, { spec: {} }]]);
+  assert.deepEqual(records, [[{ kind: 'observe/query@1', key: 'local' }, { spec: { name: '观测' } }], [{ kind: 'observe/inbox@1', key: 'local' }, { spec: { accepting: false } }]]);
   assert.deepEqual(observe.inbox.local, { machine: 'machine-a', node: 'n1' });
   await until(() => observe.engine.status().state === 'ready');
   assert.equal(fake.children[0].program, bin);

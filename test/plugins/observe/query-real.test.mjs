@@ -6,6 +6,7 @@ import { spawn as spawnChild } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Observe } from '../../../plugins/observe/main.mjs';
 import { Engine, locateEngine } from '../../../plugins/observe/lib/engine.mjs';
 import { Inbox } from '../../../plugins/observe/lib/inbox.mjs';
 import { Journal } from '../../../plugins/observe/lib/journal.mjs';
@@ -105,4 +106,32 @@ test('a real engine: P95 over complete windows, a backfill into a queried range,
   for (const p of points) assert.equal(p.v, samples.filter(x => x.ts <= p.t).at(-1).value, `${p.t}`);
   assert.ok(!points.some(p => p.v === 100));
   t.diagnostic(`截后的最后一个点 ${JSON.stringify(points.at(-1))}，终点 ${tail.to}（现在 − ${now - tail.to} ms）`);
+});
+
+test('native owner report reaches real VM and native range reads it after reception closes', { skip: !present && `没有引擎二进制：${binary}` }, async t => {
+  let change;
+  const handlers = new Map(), published = [];
+  const observe = new Observe({
+    plugin: { state: stateDir(t) }, spawn,
+    settings: { get: async () => ({ 'observe.acceptRemote': true }), onChange(fn) { change = fn; return { dispose() {} }; } },
+    handle(kind, op, fn) { handlers.set(op, fn); return { dispose() {} }; },
+    async put(ref, { spec }) {
+      if (ref.kind === 'observe/inbox@1') published.push(spec.accepting);
+      return { owner: 'machine-real' };
+    },
+    error: (code, message) => Object.assign(new Error(message), { code }),
+  }, { binary });
+  t.after(() => observe.stop());
+  await observe.start();
+  await waitFor(() => observe.canIngest());
+  const ctx = { caller: { machine: 'machine-real', source: 'native', device: 'phone', parent: { kind: 'device', id: 'phone' },
+    principal: { owner: true, subject: 'owner' } } };
+  const receipt = await handlers.get('report')(counter(T, 7), ctx);
+  assert.equal(receipt.state, 'written');
+  assert.equal(receipt.producer, 'client');
+  change({ 'observe.acceptRemote': false });
+  await assert.rejects(handlers.get('report')(counter(T + MINUTE, 8), ctx), { code: 'forbidden' });
+  const result = await handlers.get('range')({ ...COUNT_QUERY, producer: 'client', node: receipt.node }, ctx);
+  assert.deepEqual(values(result), [[T + MINUTE, 7]]);
+  assert.deepEqual(published, [true, false]);
 });

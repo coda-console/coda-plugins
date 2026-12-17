@@ -125,7 +125,7 @@ export async function rig(t, { dir, clock = realClock, vm, engine, budget = { ok
   const journal = new Journal({ dir, engine, clock, gate, writer: new VmWriter({ timeoutMs: 2_000 }), ...options });
   await journal.open();
   const subscription = engine.onRestart(event => journal.onEngineRestart(event));
-  const inbox = new Inbox({ journal, clock });
+  const inbox = new Inbox({ journal, stateDir: dir, clock });
   inbox.local = LOCAL;
   // 同模块停用：不再听引擎、关掉账本。
   const close = async () => { subscription.dispose(); await journal.stop(); };

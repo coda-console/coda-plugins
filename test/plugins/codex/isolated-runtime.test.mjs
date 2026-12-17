@@ -35,9 +35,41 @@ const runtime = { name: KIND, streams: { 'runtime-out': { shape: 'read' }, 'runt
 const rpc = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
 const grant = { id: randomUUID(), from: 0, to: 100, limit: 1 };
 
+// node:test runs after hooks in registration order and stops on the first error. Unwind
+// each session in reverse so its writers exit before their directories are removed.
+function sessionResources(t) {
+  const stack = new AsyncDisposableStack();
+  t.after(() => stack.disposeAsync());
+  return {
+    after: fn => stack.defer(fn),
+    async directory(prefix) {
+      const dir = await mkdtemp(join(tmpdir(), prefix));
+      stack.defer(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+      return dir;
+    },
+  };
+}
+
+// Model a final file write during shutdown and a failure after that last write.
+test('an isolated session keeps its directory through shutdown and removes it even on error', async t => {
+  let dispose;
+  const resources = sessionResources({ after(fn) { dispose = fn; } });
+  const dir = await resources.directory('coda-codex-teardown-');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const failure = new Error('shutdown failed');
+  resources.after(async () => {
+    await writeFile(join(dir, 'last'), 'last write');
+    throw failure;
+  });
+  await assert.rejects(dispose(), error => error === failure);
+  await assert.rejects(readdir(dir), { code: 'ENOENT' });
+});
+
 async function fixture(t, { records = [native, bridge], ...options } = {}) {
-  const state = await realpath(await mkdtemp(join(tmpdir(), 'coda-isolated-codex-')));
+  const resources = sessionResources(t);
+  const state = await realpath(await resources.directory('coda-isolated-codex-'));
   const mock = createMockCoda({ plugin: { id: 'codex', state }, records, protocols: [runtime] });
+  resources.after(() => mock.close());
   const { coda } = mock;
   coda.query = async (record, operation, input) => {
     assert.deepEqual(record, { kind: bridge.kind, id: bridge.id });
@@ -47,11 +79,7 @@ async function fixture(t, { records = [native, bridge], ...options } = {}) {
     return { ...grant, subject: { kind: 'rootAuthor', key: peer.rootAuthor }, isolation: peer };
   };
   const stop = await registerIsolated(coda, { platform: 'darwin', ...options });
-  t.after(async () => {
-    await stop?.();
-    mock.close();
-    await rm(state, { recursive: true, force: true });
-  });
+  if (stop) resources.after(stop);
   const [record] = await coda.list(KIND);
   const ref = record && { kind: KIND, id: record.id };
   const participant = randomUUID(), connection = randomUUID();
@@ -186,6 +214,7 @@ test('nativeCodex resolves the locked macOS and Linux packages to their native e
 // `fault(server, method, count, id)`: a response to give instead of the project machine's (`count`: how many times that method has been
 // asked of that server). `open: false` leaves the session for the test to open.
 async function nativeSession(t, { catalogOverride, initialModel = 'first/test-first', notes = true, login = 'apiKey', legacy = false, fault, open = true } = {}) {
+  const resources = sessionResources(t);
   const updates = [], callbacks = [];
   const mcp = { tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }] };
   const select = body => body.input.findLastIndex(item => item.type === 'function_call_output') < body.input.findLastIndex(item => item.role === 'user')
@@ -194,16 +223,15 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
   const jwt = claims => ['{"alg":"none"}', JSON.stringify(claims), 'sig'].map(part => Buffer.from(part).toString('base64url')).join('.');
   const access = jwt({ exp: Math.floor(Date.now() / 1000) + 3600,
     'https://api.openai.com/auth': { chatgpt_account_id: account, chatgpt_plan_type: 'pro', chatgpt_user_id: 'user-borrowed' } });
-  const own = await fakeResponses(t, [], select, { '/backend-api/wham/accounts/check': {
+  const own = await fakeResponses(resources, [], select, { '/backend-api/wham/accounts/check': {
     account_ordering: [account], accounts: [{ id: account, plan_type: 'pro',
       workspace_backend_origin: 'https://chatgpt.com', account_routing_override: 'NO_CONSTRAINT' }],
   } });
-  const first = await fakeResponses(t, ['test-first', 'test-other'], select);
-  const second = await fakeResponses(t, ['test-second'], select);
+  const first = await fakeResponses(resources, ['test-first', 'test-other'], select);
+  const second = await fakeResponses(resources, ['test-second'], select);
   const providers = Object.fromEntries(Object.entries({ first, second }).map(([name, { url }]) =>
     [name, { api: 'openai-responses', url }]));
-  const serviceState = await mkdtemp(join(tmpdir(), 'coda-isolated-codex-services-'));
-  t.after(() => rm(serviceState, { recursive: true, force: true }));
+  const serviceState = await resources.directory('coda-isolated-codex-services-');
   for (const [name, provider] of Object.entries(providers)) {
     provider.keyFile = join(serviceState, name);
     await writeFile(provider.keyFile, 'key-' + name);
@@ -225,8 +253,8 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
         return { tokens: { accessToken: access, chatgptAccountId: account, chatgptPlanType: 'pro' } };
       },
     });
+    resources.after(() => bridge.stop());
     await bridge.start();
-    t.after(() => bridge.stop());
   }
 
   const loader = join(serviceState, 'loader.mjs');
@@ -250,7 +278,7 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
     } });
   `);
   const children = [];
-  const f = await fixture(t);
+  const f = await fixture(resources);
   const grantScope = (await f.admit(backend, ['backend', TEST_OWNER])).scope;
   const hash = createHash('sha256').update(grantScope).digest('hex');
   const directory = join(f.coda.plugin.state, 'isolated-sessions', hash, f.participant);
@@ -322,7 +350,7 @@ async function nativeSession(t, { catalogOverride, initialModel = 'first/test-fi
       return answer.result;
     };
     const run = { send, reply, reading, async stop() { stop.abort(); await nativeRuntime.done; } };
-    t.after(() => run.stop());
+    resources.after(() => run.stop());
     const initialized = await send('initialize', { protocolVersion: 1 });
     return { ...run, initialized };
   }
@@ -844,8 +872,8 @@ const unavailable = status => ({ status, headers: {}, body: '' });
 // A router with a stand-in for the native CLI: it says `test/seen` of each open it is given, and answers the latest one (with `reply`) once
 // it is asked to cancel. `post` is a request of the CLI to the router, `open` the host's session open, `next` the next thing it said.
 async function routerSession(t, forward, reply = { code: -32603, message: 'required MCP server failed to start' }) {
-  const directory = await mkdtemp(join(tmpdir(), 'coda-codex-router-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const resources = sessionResources(t);
+  const directory = await resources.directory('coda-codex-router-');
   const script = `
     const { createInterface } = require('node:readline');
     let open;
@@ -868,7 +896,7 @@ async function routerSession(t, forward, reply = { code: -32603, message: 'requi
       return child;
     },
   }, { directory, stop, signal: stop.signal, forward });
-  t.after(async () => { stop.abort(); await runtime.done; });
+  resources.after(async () => { stop.abort(); await runtime.done; });
   const output = runtime.output[Symbol.asyncIterator]();
   const router = {
     post: (method, signal) => fetch(url + 'notes', { method: 'POST', signal,

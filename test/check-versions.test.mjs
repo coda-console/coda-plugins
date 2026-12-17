@@ -37,6 +37,20 @@ test('a changed plugin needs a higher version; tests, new plugins and untouched 
   assert.deepEqual(checkVersions('main', root), []);
 });
 
+test('只改插件下一个中文文件名的文件（Git 默认加引号转义）也要升版本', t => {
+  const root = mkdtempSync(join(tmpdir(), 'plugin-versions-quoted-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: root }).status, 0, args.join(' '));
+  const write = (path, text) => { mkdirSync(join(root, path, '..'), { recursive: true }); writeFileSync(join(root, path), text); };
+  git('init', '-q', '-b', 'main'); git('config', 'user.name', 't'); git('config', 'user.email', 't@example.invalid'); git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.quotepath', 'true');
+  write('plugins/codex/package.json', JSON.stringify({ name: 'codex', version: '1.4.0' }));
+  git('add', '.'); git('commit', '-qm', 'base');
+  git('checkout', '-qb', 'change');
+  write('plugins/codex/说明.md', 'x'); git('add', '.'); git('commit', '-qm', 'change');
+  assert.deepEqual(checkVersions('main', root), ['plugins/codex 改了，version 须高于 1.4.0（现在是 1.4.0）']);
+});
+
 test('observe-vm 子包：锁定表的上游版本、LICENSE 或某个平台的条目变了，对应子包的 npm 版本必须同时升', t => {
   const root = mkdtempSync(join(tmpdir(), 'plugin-versions-lock-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
