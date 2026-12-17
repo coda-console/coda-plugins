@@ -155,7 +155,7 @@ done
 
 **隔离边界**。B 的当次互认消费摘要、C 运行状态和插件开流交接为测试输入。好友来源取自夹具接纳原签名绑定后的 runtime 重读，未从真实 C 连接传入。A 主动发提示、管理来历、续租及长租约监视未接入。B 的定位签答和内存去重沿用上一节。状态节点签头、网络可达性、A 对 B 的证书与在途委托来源跟踪、成员持续失效通知及文件式证明消费沿用宿主测试替身。未验证生产持久消费、自动重发提示、真实双机或 use，未操作真实授权和标注。
 
-## Mac 好友页到本机导航（独立实验）
+## Mac 好友页到本机导航（历史实验，both 见末节复测）
 
 **只验到原生接纳导航。** 插件 `b794a0e9466b0bac970492b687ad72ed27171ce8`，Mac 客户端 `5628f15ee0b17227c237e4dd0c3133540163c4e5`。与上面的网关实验分开运行。未连真实双机、查授权或打开助手。该版 Mac 的 `PluginViewWindows.provide` 要求有 `packagedService` 才装配导航，`Sources` 中未找到生产赋值。缺少该来源时页面仍可读好友，入口隐藏。
 
@@ -186,3 +186,44 @@ node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{friends,m
 | D 也提供视图，仍只有 C 连到 P | 本机优先选 D，C 行可见，D 自己的记录无通道。原生只取文档机持有的行，无提示。模拟 D 离线，页面向 C 的新实例发出 `again:true`，文档仍属 D。原 listener 在 D 实例消失时关闭导航，`OpenTarget.packagedDocument` 返回 nil，按钮仍隐藏。此限制在 Mac 侧，插件未换写 owner 或自行选锚。 |
 
 无点按的五组均为 `open 0 admitted 0`。在 D 无插件组，用系统界面自动化在独立前台窗口点一次原按钮，保留 WebKit 用户激活、主帧、窗口可见性和活动文档检查。收到一次 `open`，原参数为 `{machine:null,target:{view:"friends",args:{packagedAccess:{providerRoot:P}}}}`。经 `OpenTarget.packagedProvider` 和 `navigate` 重读一次，回调一次。测试延迟空答复至机主受限，按钮未恢复。未向页面回传助手数据。仓内 Node 用例的模拟事件只作回归，不作为这次点按的证据。
+
+## 两台都提供好友页，只有 C 连到 P（both 复测）
+
+**需求分支打包页与修复后的 Mac 可以配合，npm 已发布页仍不显示入口。** 同一台 Mac 上分次运行，插件归档取 `0f455f37636ce2f151d4d22ebc43e873c8ecf625`，本地 `npm pack` 得到 friends 0.43.5。另直接解包 npm 的 `@coda-console/friends@0.43.4` 作发布对照。以下均为 D 文档收到 C 行、已有双签、补齐可信服务后的观察。
+
+| 页面 | Mac | 原生与页面结果 |
+| --- | --- | --- |
+| 分支包 | `80f4ab7afd0712c2e78568ca48e2d7a97cfc9d4d` | 旧导航只认实例机持有的行。未调用 read，通知 0，按钮 0。 |
+| 分支包 | `c240ea724e826534e8bbab4a9b922bebf33970ab` | P 的 owners 为 C，候选为 C。通知 1，P 的「TA 授给我」有 1 个「封装助手」，计数仍为 0。 |
+| npm 0.43.4 | 同一修复版 | 原生发出 1 份 P 提示，按钮 0。该包 `view/app.mjs` 没订阅 `packagedNavigation`，`view/packaged-navigation.mjs` 的 `current` 恒返回 null。分支已有订阅，无需再改页面。 |
+
+### 复现
+
+在插件仓根按文首安装锁定依赖，使用 Node 24、Xcode 和 bash。导出 `CLIENT` 和 `BACKEND` 指向有上述 Mac 提交及下述宿主提交的本地 Git 仓根。新脚本与脱敏日志分别在 Coda 附件目录的 `friends-webkit-both.sh`、`friends-webkit-both.log`，旧附件未替换。日志按每次运行分别给机号、实例、记录、根与轮次编号。
+
+```sh
+set -e
+driver="$HOME/.local/state/coda/data/uploads/friends-webkit-both.sh"
+BEFORE=1 bash "$driver"
+bash "$driver"
+RELEASE=1 bash "$driver"
+bash "$driver" --idle
+# 等待 WAIT FOR CLICK，仅在 Friends Trial · temporary 窗口点一次「封装助手」
+bash "$driver" --click
+node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{friends,machine-record,view-*}.test.mjs
+```
+
+### 走过的路径和替身
+
+- 原驱动把 key `local` 当成 id，又用 `anchor.machine == c` 限制候选。此次临时副本从宿主 `2ed376f69d8274ae4cc77c98e8b1ac1ea2b3503c` 归档导入 `backend/src/components/protocols/record-rules.mjs`，对包内 `machineRecord` 的结果补实际 owner 和 `recordId(owner, 'friends', 'friends/machine@1', 'local')`。日志 old、new 首组中 D=id1，C=id2，C、D 的记录分别是 id3、id4，两个实验各用新生成的身份。
+- 两版用相同夹具提供空间成员、安装与在线状态、机主准入、临时证书、服务登记和空授权。D 有本机宿主，好友列表为空。C 有绑定及认证摘要，网关处理器绑定 P。测试生成并签署邀请和接受，经内存图谱端同步。按各版 `AppModel+FriendPackaged` 的调用方式接线，旧版按 opener 查同一份服务表，新版将导航算出的 owners 原样传入，独立遍历当前范围成员取得服务候选。实际由 `AccordFriendGraphCoordinator.packagedHints` 核轮次及成员、服务，驱动不生成提示。未运行完整 AppModel，成员范围变化用服务查询范围模拟，未改页面的成员快照。
+- `PluginViewAnchors.mac/described/directory` 自选 D。非持久 WKWebView 载入原包、客户端 host/page 脚本与标准库。独立脚本世界操作详情、切方向和读 DOM。原页发出 `watch {"filter":null,"machine":null,"name":"friends/machine@1"}`。原参数进 `FriendPackagedNavigation.observing`，经实例 exchange、scoped、answered，页面先获答，观察者收到同一答复和 reached。文档、活动实例和 reached 均为 D 的 id5，行 owner 仍为 C、D。ready 接 listen 和 loaded，增量经 receive、原 listener 和 changed，通知经客户端事件入口回页。消息转交、目录答复、变更队列、普通资源空答和打开回调由驱动提供。没有替换 window.coda 或调用页面回调。
+
+### 失效与点按
+
+- 两版各跑 6 组不点按实验，全部 open、接纳均为 0。D 无插件回退 C 和 D=C 均能显示。无导航、只有目录行而缺可信服务时隐藏。修复版 both 中另一好友及反方向均无按钮。D 的无关 MODIFIED 未重发提示。C 删除会撤提示、收详情，删除先于首答时迟到快照也未恢复好友或提示，ADDED 后重现。
+- C 退出候选范围、处理器停用、机主受限、关轮或只有新邀请时隐藏，恢复范围、服务、机主或新轮双签后重现。同值重登记替换按钮并保留焦点，脚本点旧节点无 open。同根重登后旧文档收到 C 更新仍隐藏。另让 D 实例消失，页面带 `again:true` 改向 C 新实例订阅。原 listener 关闭导航，`OpenTarget.packagedDocument` 为空，C 再更新也不能让旧 D 文档打开入口。
+- 无点按未触发助手请求、业务签名或助手查权。实验的 API 网络端和签名钥匙读取一旦调用就失败，未接真实授权账。夹具签证书与图谱事实另计。原页普通资源查询仍发生，both 首次提示前后 `coda/resource-grant@1` 的 list 均累计 10 次，post 均累计 14 次。首轮点按已验完晚答，随后驱动断言等待期间所有 post 不变而失败（first-click，退出码 133）。静置 6 秒也有两台各一次 `agents.list`、`borrowed.list`，对应原页 5 秒轮询。驱动改为核对这两类消息且无新增 list，保留原时限，独立重跑通过。
+- 两次分别只在独立临时窗口用系统界面自动化点一次原按钮。保留原页可信事件、WebKit 用户激活、主帧、当前 WebView、前台窗口与活动文档检查。复验只收到一次 `open {"machine":null,"target":{"view":"friends","args":{"packagedAccess":{"providerRoot":P}}}}`。经 `OpenTarget.packagedProvider` 和 `navigate` 重读一次，打开回调一次。等待时按钮禁用，机主受限后撤下，再交回空答复仍隐藏。Node 回归 670 例通过，含扫码与焦点。
+
+**仅验到原生导航接纳。** 修复版 `PluginViewWindows.provide` 仍要求 `packagedService`，在该提交的 Sources 未找到生产赋值。未验证生产装配、真实双机发现、助手窗口或授权裁决。生产保持关闭。
