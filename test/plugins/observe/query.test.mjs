@@ -312,7 +312,7 @@ test('status stays under 256 KiB with a huge catalog: enum values are counted no
   // 3000 个指标、每个 50000 个枚举值：完整目录有上百 MB。
   const values = Array.from({ length: 50_000 }, (_, i) => `value-${i}`);
   const metrics = Array.from({ length: 3_000 }, (_, i) => ({ name: `m${i}_total`, type: 'counter', unit: '1', help: 'x'.repeat(200), labels: { a: values, b: ['x', 'y'] } }));
-  const journal = { catalogs: new Map([['producer-a', new Map([[1, { version: 1, metrics }]])]]), status: () => ({ windows: 1 }) };
+  const journal = { catalogs: new Map([['producer-a', new Map([[1, { producer: 'producer-a', version: 1, metrics }]])]]), status: () => ({ windows: 1 }) };
   const report = statusOf(journal);
   valid('status', 'result', report);
   assert.ok(Buffer.byteLength(JSON.stringify(report)) <= 256 * 1024);

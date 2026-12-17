@@ -30,6 +30,8 @@ test('the manifest defines observe/inbox@1 with a submit group that is not open 
   assert.equal(inbox.operations.report.safe, undefined);
   assert.deepEqual(inbox.permissions, { submit: { title: inbox.permissions.submit.title, read: true, operations: ['report'] } });
   assert.equal(inbox.friendCapabilities, undefined);
+  assert.deepEqual(inbox.resourceCapabilities, { 'submit-report': { title: '上报观测窗口', operations: ['report'] } });
+  assert.deepEqual(MANIFEST.contributes.protocols[1].resourceCapabilities, { 'read-range': { title: '查询时间范围内的观测数据', operations: ['range'] } });
   assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1', 'observe/query@1']);
 });
 
@@ -65,7 +67,46 @@ test('the marker is not sent as complete when a histogram bucket did not make it
   assert.deepEqual(markers(vm), [1]);
 });
 
-test('identity: only this machine and a plugin the host recognised may report; self-claims are not taken', async t => {
+const ios = { machine: LOCAL.machine, source: 'native', device: 'phone', principal: { owner: true, subject: 'owner' } };
+const mac = { machine: LOCAL.machine, source: 'native', local: true, principal: ios.principal };
+
+test('native reports require current acceptance and a verified owner, and never take a page as a plugin', async t => {
+  const { inbox, vm } = await ready(t);
+  const body = report(at(0));
+  await assert.rejects(inbox.report(body, ios), code('forbidden'));
+  inbox.accepting = true;
+  for (const origin of [caller('plugin', { source: 'page', principal: ios.principal }), { ...ios, source: 'page' },
+    { ...ios, principal: { owner: false, subject: 'guest' } }, { ...ios, principal: undefined }, { ...mac, principal: { owner: true } }])
+    await assert.rejects(inbox.report(body, origin), code('forbidden'));
+  assert.deepEqual(vm.samples(), []);
+});
+
+test('native clients bind catalogs and windows per node across restart, reject conflicts and enforce labels and budget', async t => {
+  const dir = stateDir(t);
+  const first = await ready(t, { dir });
+  first.inbox.accepting = true;
+  const phone = report(at(0)), desktop = report(at(0), { value: 8 });
+  desktop.catalog.metrics[0].help = 'Mac 请求数';
+  const [a, b] = await Promise.all([first.inbox.report(phone, ios), first.inbox.report(desktop, mac)]);
+  assert.deepEqual([a.producer, b.producer, a.state, b.state], ['client', 'client', 'written', 'written']);
+  assert.notEqual(a.node, b.node);
+  assert.deepEqual(first.vm.find('requests_total', { producer: 'client' }).map(s => [s.metric.node, s.value]).sort(), [[a.node, 3], [b.node, 8]].sort());
+  await first.close();
+  const { inbox, budget } = await ready(t, { dir });
+  inbox.accepting = true;
+  const replay = await inbox.report(phone, ios);
+  assert.deepEqual([replay.node, replay.replay, replay.samples.accepted], [a.node, true, 0]);
+  await assert.rejects(inbox.report(desktop, ios), code('conflict'));
+  const conflict = await inbox.report(report(at(0), { value: 9, manifest: false }), ios);
+  assert.deepEqual(conflict.rejected.map(r => r.reason), ['conflict']);
+  const bad = report(at(1), { manifest: false });
+  bad.samples[0].labels.route = 'unknown';
+  assert.deepEqual((await inbox.report(bad, ios)).rejected.map(r => r.reason), ['label_value']);
+  budget.ok = false;
+  await assert.rejects(inbox.report(report(at(2)), ios), code('service_unavailable'));
+});
+
+test('identity: only a recognised local plugin may report without native access; self-claims are not taken', async t => {
   const { vm, inbox, journal } = await ready(t);
   const body = report(at(0));
   await assert.rejects(inbox.report(body, { machine: 'machine-b', plugin: 'producer-a' }), code('forbidden'));

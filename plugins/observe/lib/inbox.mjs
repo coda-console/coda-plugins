@@ -2,6 +2,7 @@
 // 报文格式与各条规则见 README「上报」。
 import { createHash } from 'node:crypto';
 import { CatalogError, integer as catalogInteger, isObject, keysOnly as catalogKeysOnly, labelProblem, normalizeCatalog } from '../producer/observe-catalog.mjs';
+import { nodeId } from './nodes.mjs';
 import { realClock } from './clock.mjs';
 import { BACKFILL_MS, ObserveError, sampleKey, seriesKey } from './journal.mjs';
 
@@ -120,35 +121,47 @@ export function parseManifest(manifest, { catalog, window: { start, end } }, who
 
 export class Inbox {
   // journal：账本（journal.mjs）。local：{ machine, node }，本机记录发布、短 ID 分配之后才有。
-  constructor({ journal, clock = realClock }) {
-    Object.assign(this, { journal, clock });
+  constructor({ journal, stateDir, clock = realClock }) {
+    Object.assign(this, { journal, stateDir, clock });
+    this.accepting = false;
+    this.allocating = Promise.resolve();
     this.local = null;
   }
 
-  // 只收本机、宿主认出插件的调用；好友、访客、设备与别台来的一律拒。生产方就是宿主给的插件 ID。
-  identify(caller) {
+  // 宿主核验原生机主和设备，本机插件仍按插件 ID 认。客户端并发首次上报时串行分配节点，避免覆盖 nodes.json。
+  async identify(caller) {
     if (!this.local) throw new ObserveError('service_unavailable', 'observe 还没认出本机，稍后再报', { retryAfterMs: 5_000 });
     if (caller?.friend || caller?.delegatedFriend) throw new ObserveError('forbidden', '好友不能向 observe 上报');
     if (caller?.principal && caller.principal.owner !== true) throw new ObserveError('forbidden', '访客引起的调用不能向 observe 上报');
     if (caller?.machine !== this.local.machine) throw new ObserveError('forbidden', 'observe 只收本机的上报');
+    if (caller.source === 'page') throw new ObserveError('forbidden', '页面不能向 observe 上报');
+    if (caller.source === 'native') {
+      if (!this.accepting) throw new ObserveError('forbidden', '未开启接收原生客户端的观测数据');
+      if (!caller.principal?.subject) throw new ObserveError('forbidden', '原生上报需要已验证的机主身份');
+      const identity = JSON.stringify(['client', caller.principal.subject, caller.device ?? null]);
+      const allocate = () => nodeId(this.stateDir, identity);
+      this.allocating = this.allocating.then(allocate, allocate);
+      const node = await this.allocating;
+      return { producer: 'client', node, catalogNode: node };
+    }
     if (caller?.device) throw new ObserveError('forbidden', '设备上的页面不能向 observe 上报');
     if (typeof caller?.plugin !== 'string' || !caller.plugin) throw new ObserveError('forbidden', 'observe 只收插件的上报：宿主没有认出调用方插件');
-    return caller.plugin;
+    return { producer: caller.plugin, node: this.local.node };
   }
 
   async report(input, caller) {
     const { health } = this.journal;
     try {
-      const producer = this.identify(caller), { node } = this.local;
+      const who = await this.identify(caller), { producer, node } = who;
       if (!isObject(input)) throw invalid('报文须是对象');
       keysOnly(input, ['catalog', 'window', 'samples', 'manifest'], '报文');
       const catalog = parseCatalog(input.catalog);
       const window = parseWindow(input.window, catalog, this.clock.now());
       if (!Array.isArray(input.samples) || input.samples.length > LIMITS.samples) throw invalid(`samples 须是至多 ${LIMITS.samples} 项的数组`);
-      const who = { producer, node }, parsed = { catalog, window, samples: input.samples };
+      const parsed = { catalog, window, samples: input.samples };
       const manifest = input.manifest === undefined ? null : parseManifest(input.manifest, parsed, who);
       const { groups, rejected } = expand(parsed, who);
-      const result = await this.journal.accept({ producer, node, catalog, ...window, samples: groups, rejected: rejected.length, manifest });
+      const result = await this.journal.accept({ ...who, catalog, ...window, samples: groups, rejected: rejected.length, manifest });
       const conflicts = result.conflicts.map(index => reject(index, 'conflict', '同一样本键已收过不同的值，保留先收的'));
       const all = [...result.manifestConflict ? [reject(null, 'manifest_conflict', '完整性清单与先收的不同，保留先收的')] : [],
         ...[...rejected, ...conflicts].sort((a, b) => a.index - b.index)];

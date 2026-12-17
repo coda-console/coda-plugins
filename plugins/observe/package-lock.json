@@ -1,15 +1,15 @@
 {
   "name": "@coda-console/observe",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@coda-console/observe",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "license": "MIT",
       "engines": {
-        "coda": 73,
+        "coda": 85,
         "node": ">=24"
       },
       "optionalDependencies": {
