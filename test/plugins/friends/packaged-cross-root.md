@@ -23,13 +23,16 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
   proto="$d/node_modules/@coda-console/protocol"
   mkdir -p "$proto"
-  git -C "$BACKEND" archive f8faaa30e5a5292d8ad48652a8e90893c071cc0d backend | tar -x -C "$d"
+  git -C "$BACKEND" archive b401e5f1778d19fea9f690f6d88bb1096d2a2245 backend | tar -x -C "$d"
   git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
   ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
   chmod -R a-w "$proto" "$d/backend"
   (cd "$proto" && node --test test/friend-packaged-discovery.test.mjs)
   CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
+  for linked in C B; do
+    CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern="native mutual selection, link on $linked" test/plugins/friends/packaged-cross-root.mjs
+  done
   mkdir -p "$d/plugins/friends" "$d/test/plugins/friends"
   cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
   printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
@@ -40,6 +43,10 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline|holder discovery|holder rejects|holder requires|holder drops|holder stops' test/access-grants.test.mjs test/friend-four-machine.test.mjs test/packaged-ingress.test.mjs)
 )
 ```
+
+在插件起点 `0facdf41` 上，按上面的归档步骤只换宿主，跨根命令加 `--test-name-pattern='native mutual selection'`，两例均失败，退出码 1。C link 在末尾独立请求读到 0 包（原第 899 行），B link 第三次挑战未得到签答（原第 822 行）。两处观察都复制了处理器上下文。宿主 `record-streams.mjs` 的 `takeIncomingDiscovery` 只按原对象取一次 HTTP 交换，副本在读包前即被拒绝。
+
+改用 HTTP 回写和解码器观察后，文首命令均退出 0。跨根 5 例通过，两个方向另起进程各复跑 1 例通过。好友定向 258 例、扫码及封装助手页面定向 32 例、协议 5 例、独立 `packaged-holder.mjs`（含导入用例）50 例、宿主定向 9 例均通过。持有机实验与宿主定向同用本节的 `b401e5f1` 归档。
 
 ## 实测边界
 
@@ -81,8 +88,9 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 - **C 的证据**。R 用临时根私钥签给 C 的人证，绑定请求 ID、方法、路径和规范 Route 正文摘要。C 经 requestPackagedSelection 在本机定位、签验 Owner，按 P 从认证绑定和本机目录选出 B，重核本机记录、运行服务和轮次。真实 friends.openStream 经 crossing 只向 B 的实记录发一次 incoming-discovery。
 - **B 的证据**。B 从原连接认证来机，在 answerPackagedDiscovery 内读前核反向接纳、C 的定向地址、本机唯一网关和本轮。按本侧通道、端点、scope、证书和记录验 MutualQuery 后签答。C 在原等待内验签、消费，再签 Selected。实验观察实际校验调用，按发现向量的字段集解码每次出站正文，核两端通道、服务与记录、挑战和 Route 摘要、期限及 Selected 双证和签名。重放同一 Route 不再开流。
-- **计数**。每种拓扑各 4 次挑战，依次是 B 缺轮次交接拒绝、首次成功、签答延迟后失效、新轮成功。每次 nonce 不同。只有单签、仅有地址未交接轮次、错机主、撤回后或新轮请求旧轮号都不开好友流。撤回后重发同一 UUID 也拒旧版本。两端先核临时授权账为空，不登记提示。观测期间 accessGrants 的 list、packagedStatus、preparePackaged，protocolCalls.open 和 PluginHost.streamRecord 各 0 次。这四次跨根仅有规范挑战，没有 Owner、人证、本人业务正文、提示或业务派发。另在每组末尾发送一次本人请求验证拒绝，见文末。
-- **失效**。C 为 link 时在 C 收齐原 HTTP 签答、交回宿主前暂停。B 为 link 时在 B 签完、调用原 HTTP send 前暂停。观察者用当时的 C 快照独立验签。只暂阻图谱隧道升级，暂停侧向本机原图谱提交根直签 friend-close。等工作进程取消传回后，原操作信号已中止，本端 current 为空，对端工作进程仍读到旧轮次。恢复隧道，另一侧主动对齐才观察到关轮。待两份地址撤回，重新双签新轮并发布地址，再释放原答。C 可解码原字节但没有进入互认证明核验，B 的原 send 拒绝并报 AbortError。两种旧操作都无成功应答，仅新轮新请求可成功。
+- **计数**。每种拓扑各 4 次挑战，依次是 B 缺轮次交接拒绝、首次成功、签答延迟后失效、新轮成功。每次核对本次 Route 摘要、轮次、通道、两端记录和机钥目标。四个 nonce 互异，且各自与 Route 的 nonce 不同。只有单签、仅有地址未交接轮次、错机主、撤回后或新轮请求旧轮号都不开好友流。撤回后重发同一 UUID 也拒旧版本。两端先核临时授权账为空，不登记提示。观测期间 accessGrants 的 list、packagedStatus、preparePackaged，protocolCalls.open 和 PluginHost.streamRecord 各 0 次。这四次跨根仅有规范挑战，没有 Owner、人证、本人业务正文、提示或业务派发。另在每组末尾发送一次本人请求验证拒绝，见「真实入站到哪一步」。
+- **失效**。C link 暂停在 C 已收齐 HTTP 签答、尚未交回宿主时。B link 只截住目标 POST 的一次 `ServerResponse.end(bytes)`，此时 B 已签答，原 `send` 已调用 `writeHead`，正文尚未交付。两组都用当时的 C 快照独立验签。只暂阻图谱隧道升级，暂停侧向本机图谱提交根直签 friend-close。等工作进程取消传回，本端已无轮次，对端工作进程仍读到旧轮次。B link 组此时已确认 B 的原响应被销毁且未写完，C 的第三次开流失败，Route 未成功。没有替换 `send` 或读取它的内部异常。
+- **恢复**。恢复隧道，对端主动对齐后才观察到关轮。等两份地址撤回，重新双签新轮、发布地址。C link 组原开流信号持续中止，此时放行旧答，C 解出原证明，未进入证明核验，Route 失败。B link 组原 HTTP 响应仍未完成。两组都拒绝旧轮号，只有新请求在新轮成功。每组 C 的宿主只核验两次互认证明，分别对应首次和新轮的 Selected。
 
 ### 最早的生产缺口
 
@@ -132,9 +140,9 @@ for file in packaged-provider packaged-receiver; do
 done
 ```
 
-先等原处理器返回，再在 B 通过 `hint` 撤回并重报或结束原租约，在 C 则取消本次上游证据，最后才读原 `Response`。旧实现的 `finally` 已结束操作，六例均能读出向量原文。修复后六例均拒读。完整插件隔离实验 43 例通过，另核有效时的原文、头、状态与次数，正常续租、无关好友、空定位、关轮、换根切回、服务变更、重登、截止与清理。
+先等原处理器返回，再在 B 通过 `hint` 撤回并重报或结束原租约，在 C 则取消本次上游证据，最后才读原 `Response`。旧实现的 `finally` 已结束操作，六例均能读出向量原文。修复后六例均拒读。当时的插件隔离实验 43 例通过，另核有效时的原文、头、状态与次数，正常续租、无关好友、空定位、关轮、换根切回、服务变更、重登、截止与清理。
 
-**最早不可观察的位置**是本跳调用方从正文流取走唯一一块字节时。插件无法观察其后的宿主缓冲和 HTTP 完成，也没有这段期间的取消交接。实验中 C 读完 B 的原文后，只有 B 收到的撤回不会通知 C，C 仍按本次本地信号和期限处理。A 改账而通知未抵达 B 也不能视为 B 已知撤回。未重做宿主联验，生产入口保持关闭。
+**最早不可观察的位置**是本跳调用方从正文流取走唯一一块字节时。插件无法观察其后的宿主缓冲和 HTTP 完成，也没有这段期间的取消交接。实验中 C 读完 B 的原文后，只有 B 收到的撤回不会通知 C，C 仍按本次本地信号和期限处理。A 改账而通知未抵达 B 也不能视为 B 已知撤回。本节的业务正文实验没有覆盖宿主 HTTP 回写，生产入口保持关闭。
 
 ## 从提供方网关到持有机
 
@@ -142,7 +150,7 @@ done
 
 ### 真实入站到哪一步
 
-- 在上述两种拓扑各一次成功换轮选路后，用当轮 R 直签规范 discover，经 C 的真实 `Friends.openStream` 发到 B 的实际 UUID。已核好友绑定，B 的 `answerStream` 在通用分发前截获，`answerPackagedDiscovery` 重核本侧绑定、候选、轮次并读完原字节。首个拒绝是 `application/packaged-location.mjs` 的 `mutual` 要求正文有挑战字段 `role`，本人 Request 没有。对外为 `not_found`。两组均未进入 `decodeMutualQuery`，未创建 `delegationSource`，未调用 `ProtocolCalls.open`、`PluginHost.streamRecord` 或查账。这里的目标为临时机钥，不接 A。
+- 在上述两种拓扑各一次成功换轮选路后，用当轮 R 直签规范 discover，经 C 的真实 `Friends.openStream` 发到 B 的实际 UUID。已核好友绑定，B 的 `answerStream` 在通用分发前截获，`answerPackagedDiscovery` 重核本侧绑定、候选、轮次并读完原字节。没有 `role` 的 Request 进入 `incomingRequest`。每组观察到 `decodeStream` 一次，入参逐字节等于原文，解码结果交给 `checkIncoming` 一次并通过。最终对外为 `not_found`。按该宿主源码，此处缺少可消费的同一请求证明（`only(matches)`）。本实验没有提供持续通道任期，B 不会保留跨流证明，先前 Route 的摘要也与本次 Request 不同。两组均未进入 `decodeMutualQuery`，未创建 `delegationSource`，未调用 `ProtocolCalls.open`、`PluginHost.streamRecord` 或查账。这里的目标为临时机钥，不接 A。
 - 另用原工作进程的 `coda.openStream` 做拒绝对照。`adapters/plugin-modules.mjs` 清掉自带的委托与上下文头，带 `delegateFriend` 时附上目标和异步局部的 `friendContext`。普通调用没有该上下文，`components/plugins/plugin-host.mjs` 在 `delegation` 检查处返回 `forbidden`，进入 `answerPluginStream` 零次。去掉委托则进入一次，返回 `not_found`。通用好友流原本需要宿主在活跃入站上登记绑定插件和来源的上下文，随信号结束而销毁。此处没有伪造或移借上下文。
 - 即使具备上下文，按 `transport/record-streams.mjs` 代码，`answerPluginStream` 只解析普通记录路径，`PACKAGED_ACCESS` 分支却要求已委托路径、无待转委托对象、无派生上下文且主体为 backend，先于通用转送拒绝。这个分支条件由源码核对。生产需宿主在已核好友入站内交接本次业务互认、来源、持续取消和只向指定 A 发原文的能力。现有清单与权限不变，缺交接继续拒绝。
 
@@ -243,4 +251,4 @@ export CODA_TEST_PLUGINS="$PWD" CODA_TEST_PACKAGED_PROTOCOL="$proto"
 
 - 在插件 `abac3e977b62bcaf07cd2a77efe52bbf413347e4` 上只跑第一条测试，模式收窄为 `使用方签 init`。B 已完整对齐，但只返回轮次号和信号，宿主原 `checkRound` 第 30 行报 `forbidden`。修复后两种邀请方向均从返回值的 `receiver.author` 取 R，验签及两次复核通过。
 - 第二个钩子只在内存改宿主测试夹具。用宿主临时身份签署声明，分别交给图谱测试的 B、C，走各自 SQLite 和模拟直连。把 B 的图谱实例接到同进程的 `friendRounds('provider-hint')`，替换该用例的 `alignedPair`。C 图谱节点离线时，原 HTTP 入口、`guarded` 和 `receiveHint` 接受登记、续报和撤回。各次交接前、后分别观察到 5 次双参数读取。交接时 P 本地重签或 R 重签经同步到达，信号未换，旧回执均被拒。扣住 HTTP 回执后，证书失效再恢复并重新对齐相同双签，或同步收到 R 关轮，旧回执均未完成。含反例共读取 31 次正文、交接 20 次、完成 3 次成功回执。
-- 沿用宿主夹具的临时运行登记、管理来历、连接和租约信号及处理器交接替身。未验证真实工作进程同步交接、持续失效通知或实机。文首跨根选路脚本仍须使用原固定宿主。新宿主的 `takeIncomingDiscovery` 按原上下文对象取请求，脚本两处复制上下文的拦截在改动前后都失败（第 899、822 行）。
+- 沿用宿主夹具的临时运行登记、管理来历、连接和租约信号及处理器交接替身。未验证真实工作进程同步交接、持续失效通知或实机。本节加载钩子的历史结果仅对应 `ca1c2046`。文首跨根选路在 `b401e5f1` 上独立复测，不加载这些钩子。

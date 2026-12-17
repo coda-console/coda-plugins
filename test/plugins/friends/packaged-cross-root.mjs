@@ -181,6 +181,7 @@ async function machine(t, name, link, root = generateIdentity()) {
   mkdirSync(net, { recursive: true });
   writeFileSync(join(net, 'proof.key'), secret.toString('hex'));
   const entry = mobileServer(service, { devices: { device: auth => auth === 'Bearer owner' ? 'phone' : null }, entries: [] });
+  m.entry = entry;
   entry.on('request', req => {
     m.entered.push(req.method + ' ' + req.url);
     if (req.method === 'GET' && req.url === '/v1/accord/binding') m.headers = req.headers;
@@ -773,7 +774,6 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
     assert.deepEqual(incoming, query);
     codec.checkMutualQuery(query, reverse, held, Date.now());
     assert.deepEqual([reverse.peer.channel, snapshot.peer.channel], [b.channel, c.channel]);
-    assert.notEqual(query.nonce, request.nonce);
     assert.deepEqual([proof.serviceID, proof.recordId, query.sender, query.senderRecordId],
       [b.service.serviceID, b.record.id, c.service.serviceID, c.record.id]);
     codec.checkMutualProof(proof, query, snapshot, { ...expected, requestHash: codec.digest(request),
@@ -794,7 +794,8 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
   await candidate(c);
   await assert.rejects(c.check(old));
 
-  // Hold genuine bytes on C after HTTP, or on B just before the original HTTP send.
+  // Hold C's received proof or B's HTTP completion without touching the one-shot discovery context.
+  const path = streamPath(b.record, 'incoming-discovery');
   const reached = Promise.withResolvers(), release = Promise.withResolvers(), late = Promise.withResolvers();
   if (linked === 'C') {
     t.mock.method(c.service.packagedAccess.wire, 'decode', (type, raw) => {
@@ -809,17 +810,22 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
       return response;
     });
   } else {
-    const host = b.service.packagedAccess, answer = host.discovery;
-    t.mock.method(host, 'discovery').mock.mockImplementationOnce(input => answer({ ...input, async send(bytes, active) {
-      reached.resolve({ bytes, signal: active });
-      await release.promise;
-      const sending = input.send(bytes, active);
-      late.resolve(assert.rejects(sending, { name: 'AbortError' }));
-      return sending;
-    } }));
+    const pause = (req, res) => {
+      if (req.method !== 'POST' || req.url !== path) return;
+      b.entry.off('request', pause);
+      const end = res.end.bind(res);
+      res.end = bytes => {
+        res.end = end;
+        if (res.statusCode !== 200) return end(bytes);
+        reached.resolve({ bytes, res });
+        return res;
+      };
+    };
+    b.entry.prependListener('request', pause);
+    t.after(() => b.entry.off('request', pause));
   }
   const pending = route(), response = refuse(pending);
-  const { bytes, signal } = await Promise.race([reached.promise, response.then(() => assert.fail('no signed reply'))]);
+  const { bytes, signal, res } = await Promise.race([reached.promise, response.then(() => assert.fail('no signed reply'))]);
   const proof = codec.decode('GatewayProof', bytes);
   const [query] = received.mock.calls.at(-1).arguments;
   await binding(c, 'outgoing', true, snapshot => {
@@ -828,13 +834,19 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
       peer: snapshot.peer, peerRecordId: snapshot.candidate, round: { state: 'active', roundId: firstC.roundId },
       requestHash: codec.digest(pending), pending: codec.digest(query) }, Date.now());
   });
-  assert.equal(signal.aborted, false);
+  if (linked === 'C') assert.equal(signal.aborted, false);
+  else assert.ok(!res.destroyed && !res.writableFinished);
   const [local, remote, here, there] = linked === 'C' ? [c, b, firstC, firstB] : [b, c, firstB, firstC];
   local.pauseSync = true; // Only the graph tunnel, not directory or selection HTTP.
   await local.push({ lane: 'close', record: signRecord({ kind: 'coda/friend-close', author: local.root.author,
     id: remote.root.author + '/' + here.roundId, version: 1, body: { roundId: here.roundId } }, local.root.privateKey) });
   await here.ended;
-  assert.ok(signal.aborted);
+  if (linked === 'C') assert.ok(signal.aborted);
+  else {
+    await response;
+    await assert.rejects(open.mock.calls[2].result);
+    assert.ok(res.destroyed && !res.writableFinished);
+  }
   assert.equal(await observeRound(local), null);
   assert.equal(there.signal.aborted, false);
   assert.equal(await remote.probe('round', remote.pair()), there.roundId);
@@ -847,19 +859,20 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
   const nextC = await observeRound(c), nextB = await observeRound(b);
   assert.notEqual(nextC.roundId, firstC.roundId);
   assert.equal(nextC.roundId, nextB.roundId);
-  assert.ok(firstC.signal.aborted && firstB.signal.aborted && signal.aborted);
-  release.resolve();
-  const actual = await late.promise;
-  if (linked === 'C') assert.deepEqual(actual, proof);
-  await response;
+  assert.ok(firstC.signal.aborted && firstB.signal.aborted);
+  if (linked === 'C') {
+    assert.ok(signal.aborted);
+    release.resolve();
+    assert.deepEqual(await late.promise, proof);
+    await response;
+  } else assert.ok(res.destroyed && !res.writableFinished);
   assert.equal(verified.mock.callCount(), 1);
   await refuse(route(firstC.roundId));
   assert.equal(open.mock.callCount(), 3);
   const fresh = route(nextC.roundId);
   await select(fresh);
 
-  const path = 'POST ' + streamPath(b.record, 'incoming-discovery');
-  assert.deepEqual(b.entered.filter(item => item.includes('/streams/')), Array(4).fill(path));
+  assert.deepEqual(b.entered.filter(item => item.includes('/streams/')), Array(4).fill('POST ' + path));
   assert.equal(open.mock.callCount(), 4);
   assert.equal(c.open.mock.callCount(), 4);
   assert.equal(b.open.mock.callCount(), 0);
@@ -871,6 +884,9 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
     const query = codec.decode('MutualQuery', Buffer.from(await challenges[i]));
     assert.deepEqual(Object.keys(query).sort(), Object.keys(vectors.selection.query).sort());
     assert.equal(query.requestHash, codec.digest(requests[i]));
+    assert.notEqual(query.nonce, requests[i].nonce);
+    assert.deepEqual([query.sender, query.senderRecordId, query.audience, query.recordId, query.roundId],
+      [c.service.serviceID, c.record.id, b.key, b.record.id, requests[i].roundId]);
     nonces.add(query.nonce);
   }
   assert.equal(nonces.size, 4);
@@ -883,12 +899,8 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
   const body = codec.canonical(value), host = b.service.packagedAccess;
   const decode = t.mock.method(host.wire, 'decodeMutualQuery');
   const source = t.mock.method(b.friends, 'delegationSource');
-  const reads = [], discovery = host.discovery;
-  host.discovery = input => discovery({ ...input, async read() {
-    const raw = await input.read();
-    reads.push(raw);
-    return raw;
-  } });
+  const reads = t.mock.method(host.wire, 'decodeStream');
+  const incoming = t.mock.method(host.wire, 'checkIncoming');
   await binding(c, 'outgoing', true, async ({ peer }, signal) => {
     codec.checkIncoming(value, 'incoming-discovery', { ...value, friend: inbound(b) }, Date.now());
     await assert.rejects(dial(peer, { kind: KIND, id: b.record.id }, 'incoming-discovery', {
@@ -896,7 +908,12 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
       body: new Response(body).body, signal,
     }), { code: 'not_found' });
   });
-  assert.deepEqual(reads, [Buffer.from(body)]);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(reads.mock.calls[0].arguments[1], Buffer.from(body));
+  assert.deepEqual(reads.mock.calls[0].result, value);
+  assert.equal(incoming.mock.callCount(), 1);
+  assert.equal(incoming.mock.calls[0].arguments[0], reads.mock.calls[0].result);
+  assert.equal(incoming.mock.calls[0].error, undefined);
   assert.equal(decode.mock.callCount(), 0);
   assert.equal(source.mock.callCount(), 0);
   assert.equal(b.open.mock.callCount(), 0);
