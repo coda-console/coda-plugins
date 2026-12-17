@@ -149,7 +149,7 @@ const parse = text => { try { return JSON.parse(text); } catch { return null; } 
  * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
  * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
- * 给 { onAccord, start, stop, sync, rounds, receiverRounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
+ * 给 { onAccord, start, stop, sync, rounds, receiverRounds, providerHintRounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
 export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000, replicaTimeoutMs = 15_000, maxPositionPages = 1024, maxResumePeers = 256 } = {}) {
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
@@ -180,8 +180,15 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     current(root, peer, machine) {
       const round = aligned.get(peer);
       if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true) return null;
-      const pair = store.foldPair(root, peer, role === 'receiver' && machine !== undefined);
+      const hint = role === 'provider-hint';
+      if (hint && machine !== undefined) return null;
+      const pair = store.foldPair(root, peer, hint || (role === 'receiver' && machine !== undefined));
       if (pair.roundId !== round.roundId) return null;
+      if (hint) {
+        // A 与本机同根，核提示只依赖 P、R 的轮次，按本机根在前取声明。
+        const [provider, receiver] = pair.claims;
+        return { roundId: round.roundId, signal: round.signal, closed: false, provider, receiver };
+      }
       if (machine === undefined) return { roundId: round.roundId, signal: round.signal };
       const link = linkTerms.get(linkKey(peer, machine));
       if (!link) return null;
@@ -603,6 +610,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   return {
     rounds: roundsFor(),
     receiverRounds: roundsFor('receiver'),
+    providerHintRounds: roundsFor('provider-hint'),
     onAccord({ type, entry } = {}) {
       accord = type === 'DELETED' ? null : entry ?? null;
       const root = selfRootOf(accord), rootChanged = root !== selfRoot;

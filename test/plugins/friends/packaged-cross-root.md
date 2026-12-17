@@ -227,3 +227,20 @@ node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{friends,m
 - 两次分别只在独立临时窗口用系统界面自动化点一次原按钮。保留原页可信事件、WebKit 用户激活、主帧、当前 WebView、前台窗口与活动文档检查。复验只收到一次 `open {"machine":null,"target":{"view":"friends","args":{"packagedAccess":{"providerRoot":P}}}}`。经 `OpenTarget.packagedProvider` 和 `navigate` 重读一次，打开回调一次。等待时按钮禁用，机主受限后撤下，再交回空答复仍隐藏。Node 回归 670 例通过，含扫码与焦点。
 
 **仅验到原生导航接纳。** 修复版 `PluginViewWindows.provide` 仍要求 `packagedService`，在该提交的 Sources 未找到生产赋值。未验证生产装配、真实双机发现、助手窗口或授权裁决。生产保持关闭。
+
+## 提供方 B 核验同身份 A 的提示
+
+单独按文首命令准备临时归档，宿主改取 `ca1c2046b29a4a6bb897f449506a3bf91d1f17ea`，协议仍为 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844`。在设为只读后，从插件仓根执行以下命令。两个加载钩子随本次交付附上，常规测试不加载。
+
+```sh
+set -e
+u="$HOME/.local/state/coda/data/uploads"
+cp "$u/friends-provider-hint-round.mjs" "$d/probe.mjs"
+node --import "$d/probe.mjs" --test --test-name-pattern='使用方签' test/plugins/friends/friend-graph-sync.test.mjs
+export CODA_TEST_PLUGINS="$PWD" CODA_TEST_PACKAGED_PROTOCOL="$proto"
+(cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --import "$u/friends-provider-hint.mjs" --test-name-pattern='provider hint after' test/friend-four-machine.test.mjs)
+```
+
+- 在插件 `abac3e977b62bcaf07cd2a77efe52bbf413347e4` 上只跑第一条测试，模式收窄为 `使用方签 init`。B 已完整对齐，但只返回轮次号和信号，宿主原 `checkRound` 第 30 行报 `forbidden`。修复后两种邀请方向均从返回值的 `receiver.author` 取 R，验签及两次复核通过。
+- 第二个钩子只在内存改宿主测试夹具。用宿主临时身份签署声明，分别交给图谱测试的 B、C，走各自 SQLite 和模拟直连。把 B 的图谱实例接到同进程的 `friendRounds('provider-hint')`，替换该用例的 `alignedPair`。C 图谱节点离线时，原 HTTP 入口、`guarded` 和 `receiveHint` 接受登记、续报和撤回。各次交接前、后分别观察到 5 次双参数读取。交接时 P 本地重签或 R 重签经同步到达，信号未换，旧回执均被拒。扣住 HTTP 回执后，证书失效再恢复并重新对齐相同双签，或同步收到 R 关轮，旧回执均未完成。含反例共读取 31 次正文、交接 20 次、完成 3 次成功回执。
+- 沿用宿主夹具的临时运行登记、管理来历、连接和租约信号及处理器交接替身。未验证真实工作进程同步交接、持续失效通知或实机。文首跨根选路脚本仍须使用原固定宿主。新宿主的 `takeIncomingDiscovery` 按原上下文对象取请求，脚本两处复制上下文的拦截在改动前后都失败（第 899、822 行）。

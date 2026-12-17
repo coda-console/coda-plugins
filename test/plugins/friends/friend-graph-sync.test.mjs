@@ -1304,7 +1304,7 @@ test('partial rejection or an invalid push reply stops before the second batch',
   }
 });
 
-for (const role of ['init', 'accept']) test(`使用方签 ${role} 时按根方向重读同轮双签，任一方关轮均失效`, async t => {
+for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);
   const base = { debounceMs: 3_600_000, active: false };
@@ -1317,7 +1317,12 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时按根方�
   a.setAccord({ active: true });
   await a.sync.sync();
   assert.equal(current(), null);
+  const hint = () => b.sync.providerHintRounds.current(B, A);
+  b.setAccord({ active: true });
+  await b.sync.sync();
+  assert.equal(hint(), null);
   await b.push([provider]);
+  await b.sync.sync();
   await a.sync.sync();
   const first = current();
   const plain = a.sync.rounds.current(A, B, mb);
@@ -1325,6 +1330,24 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时按根方�
   assert.equal(first.signal, plain.signal);
   assert.deepEqual(first, { ...plain, closed: false, receiver, provider });
   assert.equal(a.sync.receiverRounds.current(A, B, ma), null);
+  a.online = false;
+  const pair = b.sync.rounds.current(B, A);
+  assert.deepEqual(Object.keys(pair).sort(), ['roundId', 'signal']);
+  assert.deepEqual(b.sync.receiverRounds.current(B, A), pair);
+  assert.equal(b.sync.providerHintRounds.current(B, A, ma), null);
+  assert.equal(b.sync.providerHintRounds.current(A, B), null);
+  const initial = hint();
+  assert.deepEqual(initial, { ...pair, closed: false, provider, receiver });
+  assert.equal(initial.signal, pair.signal);
+  assert.equal(initial.signal.aborted, false);
+  const renewed = signed({ ...provider, version: 2, body: { ...provider.body, endpoints: [{ root: B, machine: mb }] } });
+  await b.push([renewed, claim(B, C, 1, Y)]);
+  const reread = hint();
+  assert.equal(reread.signal, initial.signal);
+  assert.deepEqual(reread.provider, renewed);
+  reread.provider.body.endpoints.length = 0;
+  reread.receiver.sig = '';
+  assert.deepEqual(hint(), { ...pair, closed: false, provider: renewed, receiver });
   const updated = signed({ ...receiver, version: 2, body: { ...receiver.body, endpoints: [{ root: A, machine: ma }] } });
   await a.push([updated, claim(A, C, 1, Y)]);
   const next = current();
@@ -1333,8 +1356,16 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时按根方�
   next.receiver.body.endpoints.length = 0;
   next.provider.sig = '';
   assert.deepEqual(current(), { ...plain, closed: false, receiver: updated, provider });
+  a.online = true;
+  await b.sync.sync();
+  assert.equal(hint().signal, initial.signal);
+  assert.equal(initial.signal.aborted, false);
+  assert.deepEqual(hint().receiver, updated);
   if (role === 'init') await a.push([closeOf(A, B, X)]);
   else await b.push([closeOf(B, A, X)]);
+  await b.sync.sync();
+  assert.equal(initial.signal.aborted, true);
+  assert.equal(hint(), null);
   await a.sync.sync();
   assert.equal(first.signal.aborted, true);
   assert.equal(current(), null);
@@ -1349,6 +1380,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
   const c = await w.node({ ...base, space: 'C', machine: mc, root: C, friends: [link(A, ma)] });
   const { rounds } = a.sync;
+  const hint = () => a.sync.providerHintRounds.current(A, B);
   const current = () => a.sync.receiverRounds.current(A, B, mb);
   await a.push([claim(A, B, 1, X), claim(A, C, 1, Z)]);
   await b.push([claim(B, A, 1, Y, 'accept')]);
@@ -1356,6 +1388,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   a.setAccord({ active: true });
   await a.sync.sync();
   assert.equal(current(), null);
+  assert.equal(hint(), null);
   const other = rounds.current(A, C, mc);
   assert.equal(other.roundId, Z);
   await b.push([claim(B, A, 2, X, 'accept')]);
@@ -1364,7 +1397,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   assert.equal(first.roundId, X);
   assert.equal(rounds.current(B, A), null);
   assert.equal(rounds.current(A, B, mc), null);
-  const pair = rounds.current(A, B).signal;
+  const pair = hint().signal;
   a.setAccord();
   assert.equal(current().signal, first.signal);
   assert.equal(rounds.current(A, B).signal, pair);
@@ -1377,10 +1410,13 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   assert.equal(first.signal.aborted, true);
   assert.equal(pair.aborted, true);
   assert.equal(current(), null);
+  assert.equal(hint(), null);
   await a.push([claim(A, B, 3, X)]);
   await a.sync.sync();
   const restored = current();
   assert.equal(restored.roundId, X);
+  assert.equal(hint().provider.version, 3);
+  assert.equal(pair.aborted, true);
   assert.equal(first.signal.aborted, true);
   await a.push([claim(A, B, 4, Z)]);
   assert.equal(restored.signal.aborted, true);
@@ -1395,6 +1431,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   a.setAccord({ friends: [friends[1], second] });
   assert.equal(next.signal.aborted, true);
   assert.equal(current(), null);
+  assert.equal(hint().signal, shared);
   a.setAccord({ friends: [...friends, second] });
   assert.equal(current().signal.aborted, false);
   assert.equal(next.signal.aborted, true);
@@ -1411,25 +1448,31 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   a.setAccord({ friends });
   await a.sync.sync();
   assert.equal(current(), null);
+  assert.equal(hint(), null);
   b.online = true;
   await a.sync.sync();
-  const old = current(), identity = rounds.signal;
+  const old = current(), identity = rounds.signal, oldHint = hint();
   a.setAccord({ root: D });
   assert.equal(old.signal.aborted, true);
   assert.equal(identity.aborted, true);
+  assert.equal(oldHint.signal.aborted, true);
   assert.equal(other.signal.aborted, true);
   b.online = false;
   a.setAccord({ root: A });
   await a.sync.sync();
   assert.equal(current(), null);
+  assert.equal(hint(), null);
   b.online = true;
   await a.sync.sync();
   const last = current();
   assert.equal(last.roundId, Z);
+  assert.notEqual(hint().signal, oldHint.signal);
+  assert.equal(oldHint.signal.aborted, true);
   assert.equal(old.signal.aborted, true);
   a.sync.stop();
   assert.equal(last.signal.aborted, true);
   assert.equal(current(), null);
+  assert.equal(hint(), null);
 });
 
 for (const field of ['active', 'key', 'from', 'until']) {
@@ -1459,7 +1502,9 @@ for (const field of ['active', 'key', 'from', 'until']) {
     const read = () => gatewayCandidate({ node, record }, evidence, rounds);
     const candidate = read();
     assert.equal(candidate.id, provider.query.recordId);
+    const hint = () => c.sync.providerHintRounds.current(root, author);
     const signals = [rounds.signal, rounds.current(root, author, machine).signal, rounds.current(root, author).signal, candidate.signal];
+    assert.equal(hint().signal, rounds.current(root, author).signal);
     assert.equal(providerRound.roundId, candidate.roundId);
     notify({ ...cert });
     assert.ok(signals.every(signal => !signal.aborted));
@@ -1468,15 +1513,18 @@ for (const field of ['active', 'key', 'from', 'until']) {
     notify({ ...cert, [field]: changes[field] });
     assert.ok(signals.every(signal => signal.aborted));
     assert.equal(rounds.current(root, author), null);
+    assert.equal(hint(), null);
     assert.equal(providerRound.signal.aborted, false);
     notify(cert);
     await c.sync.sync();
     assert.equal(rounds.current(root, author), null);
+    assert.equal(hint(), null);
     assert.equal(rounds.current(root, author, machine), null);
     assert.throws(read, /forbidden/);
     b.online = true;
     await c.sync.sync();
     assert.equal(read().roundId, candidate.roundId);
+    assert.equal(hint().roundId, candidate.roundId);
     assert.ok(signals.every(signal => signal.aborted));
     assert.equal(evidence.signal.aborted, false);
   });
@@ -1499,6 +1547,7 @@ async function latePush(t, lost, restored) {
   assert.equal(foldFriendPair(await a.facts(), A, B).state, 'active');
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
+  assert.equal(a.sync.providerHintRounds.current(A, B), null);
   const reached = Promise.withResolvers(), release = Promise.withResolvers();
   w.setHonorSignal(false);
   w.setGate(text => {
@@ -1517,6 +1566,7 @@ async function latePush(t, lost, restored) {
   await pending;
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
+  assert.equal(a.sync.providerHintRounds.current(A, B), null);
   b.online = true;
   await a.sync.sync();
   assert.equal(current(), null);
