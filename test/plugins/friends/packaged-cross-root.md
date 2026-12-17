@@ -4,7 +4,7 @@
 
 ## 复现
 
-本次首次双签用下方「本机视图提交与首次单跳对齐」的独立归档。文首四机和同进程实验沿用各自的历史版本。
+本次定向发布用下方「本机视图提交与首次单跳对齐」的独立归档。文首四机和同进程实验沿用各自的历史版本。
 
 在 plugins 仓根使用 Node 24 和 zsh。根测试和 friends 分别按锁文件安装正式 npm 包 `@coda-console/protocol@6.72.0`。实验通过包导出的 `friend-packaged-access-v1`、`schemas/friend-packaged-access/records-v1.json` 和 `vectors/friend-packaged-location-v1.json` 加载校验器、记录 Schema 和定位向量。
 
@@ -56,27 +56,24 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 ### 本机视图提交与首次单跳对齐
 
-插件起点 `57948fd482f2e00c0555caf2f99299b55032d03b`。用 Node 24.21.0、zsh 和文首两条 npm ci。设置 `BACKEND`、`PROTOCOL` 和 `CLIENT` 指向本地 Git 仓根。客户端只读对照，不参与运行。先在起点用同样的独立归档跑 `CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern='native mutual selection' "$f"`，原两例通过，当时由探针手动触发同步。
+插件起点 `b66739911ad3ea414887b5f023067f4f572e4a7a`。用 Node 24.21.0、zsh 和文首两条 npm ci。设置 `BACKEND`、`PROTOCOL` 指向本地 Git 仓根。首次图谱对齐的历史对照用插件 `57948fd4`、宿主 `d6c24a3b`。
 
 ```sh
 (
   set -eo pipefail
-  git -C "$CLIENT" show 8b38a9e3645b4022af3664c163b1a431be715ce0:Sources/CodaCore/AccordFriendGraphSyncClient.swift
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
   proto="$d/node_modules/@coda-console/protocol"
   mkdir -p "$proto"
-  git -C "$BACKEND" archive d6c24a3b5d76c82db7065fcd0b623c098d208f4a backend | tar -x -C "$d"
+  git -C "$BACKEND" archive 0a2e9af8f0eae0ff39bdc84adab70b0519772b27 backend | tar -x -C "$d"
   git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
   ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
   chmod -R a-w "$proto" "$d/backend"
   f=test/plugins/friends/packaged-cross-root.mjs
   CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 "$f"
-  for linked in C B; do
-    CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern="native mutual selection, link on $linked" "$f"
-  done
-  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{friend-graph,friend-graph-sync}.test.mjs
+  CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern='native mutual selection' "$f"
+  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,friend-graph,friend-graph-sync}.test.mjs
   node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code' test/plugins/friends/view-page.test.mjs
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
 )
@@ -84,7 +81,11 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 **依赖**。用 `require.resolve('@coda-console/protocol/friend-packaged-access-v1')` 核对。仓根测试、随 friends 复制的工作进程依赖和归档 backend 各自从本级 node_modules 加载锁定版 6.72.0。跨根测试按绝对路径从只读协议归档取 6.73.0 的发现向量和注入宿主的校验器。各处 Ajv 均为 8.20.0，协议归档通过软链接使用 friends 的副本。
 
-C link 由 R 发起，B link 由 P 发起。各自单跑 1 例、全文件 6 例通过。两侧首次对齐没有互等，未改产品。移除临时源码导出、处理器截取和手动同步后，每组仍有 4 次挑战、2 次 Selected，助手查权、提示校验和业务派发均为零。保留地址撤回前后普通记录收发、撤回、关轮在途失效和换轮拒旧答。好友图谱 72 例、页面扫码 23 例、宿主 ordinary scan 1 例通过。
+**起点复现**。两组 native mutual selection 均通过。另在起点的临时测试副本跑 `--test-name-pattern='cross-root candidate only, link on B'`。在 `missing` 后、`stop` 前读 B 的 `live()`、`current()`、`protocols.list(KIND)`，两端的 `stored(..., b.key, c.key)` 和 C 的 `snapshot()`。B 已缺流，轮次与 UUID 未变。B 本机行来源为空，C 缓存来源为 node，两行版本相同且 gone 为 0。C 重拉仍收到同一签名，验签成功。B 仍在发布，宿主已拒绝本地受理。旧签名本身不能证明在线。
+
+**本次有效区间**。宿主 `withPackagedBinding` 在 `requireCandidate: false` 下先检查本机接纳、端点、机证和 `localGateway`，不读对端 UUID。隔离夹具另核双方独占归属与校验器。每次只在 `guarded` 回调内交接，最长 30 秒，机证更早到期则截短。终止、缺流及正常返回都会经同一临时标识通知工作进程取消。日志 `guard → worker (ms)` 从宿主收到 abort 计到工作进程执行 abort 后，本次完整六例实测 0–2 毫秒。使用同机毫秒时钟，0 表示在同一毫秒内，不包括撤回落库和目录传播。缺少生产持续交接，夹具直接检查两端能力，不能证明远端变化同步可见。没有续期或常驻隧道。
+
+**本次结果**。完整跨根实验 6 例通过。C link 由 R 发起，B link 由 P 发起。每组仍有 4 次挑战、2 次 Selected，助手查权、提示校验和业务派发均为零。保留地址撤回前后普通记录收发、撤回、关轮在途失效和换轮拒旧答。地址、接收器和图谱共 126 例，页面扫码 23 例，宿主 ordinary scan 1 例通过。
 
 实际经过的入口与替身见下方「实测边界」。未跑 Swift App、相机、实体双机或生产跨进程交接。常规测试不需要上述归档。
 
@@ -241,7 +242,7 @@ JS
 
 双方先从空图谱、空授权、无提示和无定向地址开始。原生信封为 `{v:1,id,op,input}`，peer 为 null，逐次核回包版本、id、ok 和结果。每份 claim 或 close 只在签署端提交一次有效 push，结果为 stored。接受端用本机 scan 返回的 epoch 和 Head 做 fetch，核对收到的 init 原件，此时两边都无有效轮次，Route 失败且未开好友流。再由接受端签交 accept。沿用网关的 Accord 订阅、事实变化通知和原计时器。在回环升级处核签开隧道票据，确认两向 friends/graph-sync 均为本机到对端单跳。用宿主 until 只读观察进展，由每例 30 秒总时限约束。
 
-两边先各自用普通 `friendRounds()` 检查对齐，再按本端角色读取互认双签，逐份比对原件，确认仍无地址才由夹具触发发布。没有从测试传入轮次或同步标志。只在本机主动对指定根完整扫完、已验事实提交且待推获接纳后，按本机锚和对方根折叠认定。另见 `friend-graph-sync.test.mjs` 的隔离机器实验，覆盖首批已有双签但未扫完、迟到应答、不同轮、清空再恢复、换轮、换根切回、解绑、无关更新和停止。单测的宿主与处理器依赖替身不作为跨根成功证据。
+两边先各自用普通 `friendRounds()` 检查对齐，再按本端角色读取互认双签，逐份比对原件，各自就绪即由本侧宿主交接。登记自行复核并发布。首次落库时同步检查，另一侧还没有发布行，本侧也没有对端原件。没有从测试传入轮次或同步标志。只在本机主动对指定根完整扫完、已验事实提交且待推获接纳后，按本机锚和对方根折叠认定。另见 `friend-graph-sync.test.mjs` 的隔离机器实验，覆盖首批已有双签但未扫完、迟到应答、不同轮、清空再恢复、换轮、换根切回、解绑、无关更新和停止。单测的宿主与处理器依赖替身不作为跨根成功证据。
 
 发布经工作进程调用 Accord。接收从宿主取原件和来源，以独立只读 SQL 查询当前版本。候选用例在两侧宿主装入正式 wire 与 profile。地址操作在真实 `withPackagedBinding` 回调内执行，测试模拟把快照交给工作进程和进程内的取消信号。宿主自己的监视和取消、插件登记与图谱的取消均为真实路径。没有从一端向另一端注入 UUID 或互认结果。仅候选竞态用探针扣住 B 的发布结果，观察落库后经 B 的视图实例提交本人签名关轮，检查在途发布与原候选信号已中止、晚答被拒和地址撤回。C 经原图谱同步获知关轮后也撤回本机发布。
 
@@ -250,7 +251,8 @@ JS
 - 其他插件直读、代发、空受众撤回均被宿主拒绝。经 social 读、发布和撤回也被拒绝。网关单测另验旧 outbox 丢弃发布及撤回、普通排队项仍可发送。没有有效轮次时插件拒绝发布，缺本地登记时宿主拒绝交接。
 - 两向通过 `RecordDirectoryHost.request` 取快照并等实际跟随落库。每向各一条，机器直签不带 cert，唯一受众和记录 ID 都是目标机钥。用 `checkGatewayAddress` 核原件，拒错来源、同根另一机器、投影、篡改与被替换版本。同 R 的 X 在 B 获接纳后仍看不到给 C 的地址。仅测试观察者跨库比对 UUID 与实际记录。
 - 两端分别用 `withPackagedBinding` 的 incoming、outgoing 和 `checkLocalBinding` 核本地唯一记录、空 spec/status、归属、机钥和端点。宿主的 `localGateway` 调真实 `runningStreams` 核运行实例。未发布时要求候选会失败，发布后 `requireCandidate: true` 在两端双向读回目标 UUID。此检查只证本端。
-- 同一模块重复启动、另一模块实例争用登记均被拒，原记录与运行实例不变。探针释放真实 incoming-use 句柄，缺流立即取消 B 在途检查。B 停止登记后原候选失效，旧地址自动撤回，C 观察到撤回后也拒绝晚答。注入第四条流登记失败和写入后订阅失败，核无残留记录，重登全部六流成功，旧实例仍失效，新 UUID 必须重新发布。B 移除 node 后取消旧候选并自动撤回，重新接纳和对齐不能复活旧操作。
+- 同一模块重复启动、另一模块实例争用登记均被拒，原记录与运行实例不变。探针释放真实 incoming-use 句柄，缺流立即取消 B 在途检查。B 尚未停止，轮次与实记录仍在，已自动撤回。C 观察到撤回后拒绝晚答。取消 B 的单次核验也会撤回，此时六流仍在。注入第四条流登记失败和写入后订阅失败，核无残留记录，重登全部六流成功，旧实例仍失效，新 UUID 必须重新发布。B 移除 node 后取消旧候选并自动撤回，重新接纳和对齐不能复活旧操作。
+- B 给同根另一机 X 单独发布后，取消 X 的核验只撤 X 那行，给 C 的原件不变。换号时在工作进程内扣住 Accord 已提交的旧发布回执。停止登记并重登，确认新输入已入队、目录仍为旧版本才放行。旧发布以 AbortError 结束，新 UUID 版本升高，旧候选被拒。全程没有等旧撤回再交新输入。
 - 实测工作进程内停止再启登记，并在两端主动调用隔离入口的 `deactivate`，确认旧运行实例失效且记录清空。没有测试整机重启、崩溃清理或生产监视器。宿主 `PluginHost` 可拒绝已退出当前代的工作进程写记录。若遗留记录，插件拒绝抢占或删除，需宿主确认归属后清理。
 
 ### 仅候选阶段的边界

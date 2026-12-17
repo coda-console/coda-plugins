@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import * as protocol from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import * as friends from './main.mjs';
+import { createAddressPublisher } from './lib/packaged-address.mjs';
 import { createPackagedProvider } from './lib/packaged-provider.mjs';
 import { createPackagedReceiver, INBOUND, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
@@ -66,9 +67,16 @@ async function register(coda, facts, { profile, evidenceFor, signSelected, signL
       else end.abort();
     }, { scope: 'local' }));
     requireThat(found && !end.signal.aborted, 'conflict');
-    return { dispose, source: provider.source, addressContext(input) {
+    return { dispose, source: provider.source, addressContext(input, purpose) {
       requireThat(!end.signal.aborted && input.gateways.length === 1 && input.gateways[0].id === record.id);
-      return { ...input, signal: AbortSignal.any([end.signal, input.signal]) };
+      requireThat(input.signal instanceof AbortSignal && !input.signal.aborted);
+      const context = { ...input, signal: AbortSignal.any([end.signal, input.signal]) };
+      if (purpose !== 'publish') return context;
+      const { local: { key }, peer: { machine } } = input;
+      requireThat(input.local.id === record.owner);
+      // 排队期间仍只使用本次登记的 UUID。
+      context.gateways = [{ ...input.gateways[0], id: record.id }];
+      return createAddressPublisher(coda, facts, key, machine).publish(context);
     } };
   } catch (error) {
     await dispose();

@@ -46,11 +46,15 @@ function activeRound(facts, root, peer, machine, request) {
 }
 
 // B 也用同一份认证绑定、实际记录及流版本判断。开流能力只在出站侧要求。
-function matchesBinding({ node, mode, linkId, scope, peerNode, machine, bound, author }, peer, local) {
+export function matchesChannel({ node, mode, linkId, scope, peerNode, machine, bound, author }, peer, root) {
   if (bound !== true || !peerNode || !scope || scope === '.' || scope === '..' || (mode === 'node' ? node !== 'node:' + peerNode
     : mode !== 'link' || !linkId || node !== 'link:' + linkId)) return false;
-  return peer?.online === true && peer.channel === node && peer.scope === scope
-    && peer.endpoint === peerNode && peer.machine === machine && peer.root === author
+  return peer.channel === node && peer.scope === scope
+    && peer.endpoint === peerNode && peer.machine === machine && root === author;
+}
+
+function matchesBinding(channel, peer, local) {
+  return peer?.online === true && matchesChannel(channel, peer, peer.root)
     && peer.localKey === local.key && peer.localRoot === local.root;
 }
 

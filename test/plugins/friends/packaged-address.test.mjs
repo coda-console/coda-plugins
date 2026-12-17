@@ -12,14 +12,18 @@ const { root, audience: key, receiver: id, recordId } = receiver.query;
 const { root: author, audience: machine } = provider.query;
 const roundId = 'a'.repeat(32);
 // 这里只隔离地址校验器。真实双端对齐和轮次失效见 packaged-cross-root.mjs。
-const facts = { current: () => ({ roundId, signal: new AbortController().signal }) };
+const facts = {
+  allowsIncoming: (_, root, target, supplied, { check }) => root === author && target === machine && supplied === undefined
+    && check({ node, mode: 'node', peerNode: 'provider', scope: locations.channel.scope, machine, bound: true, author, until: provider.proof.cert.until }),
+  current: () => ({ roundId, signal: new AbortController().signal }),
+};
 const gateway = { kind: 'friends/packaged-access@1', provider: 'friends', owner: id, id: recordId };
 const node = 'node:provider';
 function setup(t) {
   t.mock.method(Date, 'now', () => receiver.query.iat);
   const end = new AbortController();
   const evidence = { local: { root, key, id, cert: receiver.proof.cert }, current: true, supported: true,
-    peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.proof.cert },
+    peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, endpoint: 'provider', scope: locations.channel.scope, cert: provider.proof.cert },
     signal: end.signal, version: b.version, gateways: [gateway] };
   const calls = [];
   const coda = { async call(ref, name, input) {
@@ -27,7 +31,7 @@ function setup(t) {
     assert.equal(name, 'publish');
     calls.push(input);
   } };
-  return { end, evidence, calls, publisher: createAddressPublisher(coda, facts, key, machine) };
+  return { end, evidence, calls, coda, publisher: createAddressPublisher(coda, facts, key, machine) };
 }
 
 test('the isolated gateway adds only discovery delegation and leaves the shipped manifest intact', () => {
@@ -82,15 +86,29 @@ test('binding, capability, current certificates and round are independent of the
   assert.deepEqual(calls, []);
 });
 
+test('publishing rechecks the local binding and blocks, including after the write', async t => {
+  const { evidence, publisher, calls } = setup(t);
+  for (const patch of [{ channel: 'node:other' }, { endpoint: 'other' }, { scope: 'other' }]) {
+    await assert.rejects(publisher.publish({ ...evidence, peer: { ...evidence.peer, ...patch } }), /forbidden/);
+  }
+  const allowed = t.mock.method(facts, 'allowsIncoming', () => false);
+  await assert.rejects(publisher.publish(evidence), /forbidden/);
+  assert.deepEqual(calls, []);
+  allowed.mock.mockImplementationOnce(() => true);
+  await assert.rejects(publisher.publish(evidence), /forbidden/);
+  assert.deepEqual(calls.map(input => input.audience), [[machine], []]);
+});
+
 test('only the latest publication can cancel its row, including cancellation during signing', async t => {
-  const { evidence, publisher, calls, end } = setup(t);
+  const { evidence, publisher, calls, end, coda } = setup(t);
   await publisher.publish(evidence);
   const row = { kind: b.kind, id: machine, expectAuthor: key, signer: 'machine' };
   assert.deepEqual(calls, [{ ...row, body: { id: recordId }, audience: [machine] }]);
   const next = new AbortController();
-  await publisher.publish({ ...evidence, signal: next.signal, gateways: [{ ...gateway, id: replacement.body.id }] });
+  const another = createAddressPublisher(coda, facts, key, machine);
+  await another.publish({ ...evidence, signal: next.signal, gateways: [{ ...gateway, id: replacement.body.id }] });
   end.abort();
-  await setImmediate();
+  await publisher.withdraw();
   assert.equal(calls.length, 2);
   next.abort();
   await setImmediate();
