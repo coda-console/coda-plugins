@@ -62,12 +62,12 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 1. 先让 C 接纳 B。B 对 C 的 runtime 入站为空，withPackagedBinding 在查询运行服务前拒绝，C 的 renew 被拒。再让 B 接纳 C，两向 binding GET 与接纳前深等。双方各执行一次成功续交换，此阶段 C、B 实收 binding PUT 分别 2、3 次（B 含一次被拒）。`renew: true` 走 Friends 的校验及写绑定路径，成功只回 ok 和被接纳作者，可能更新状态。它不提供只读、绑定本次请求和当前双方服务的签答。
 2. 两端分别用 nodeCaller、boundFriend(runtime)、packagedEndpoint 验本侧根和在线端点。本机快照不能拼接成互认。断开 B 后 C 仍能读旧投影，实时端点为空，GET 返回 502 且 B 收到 0 次该 GET。另根证书替换被锚拒绝，清除 C 证书后其本地门禁拒绝，B 新 GET 见裸机，旧绑定仍认 R，B 向 C 续交换仍成功，C 已因关轮撤回地址。未模拟成功迁锚。
-3. 实跑 friendStreamOf，缺 ID 不能解析，两条 incoming 填入目录所得 ID 才能组成路径。冻结向量的 GatewayQuery 可按原 select 解码，两条 incoming 均拒绝该形状。select 预检只限同根同空间，`transport/record-streams.mjs` 的兼容分支也只允许 backend 的 select 进入专门处理。incoming 只收相应本人 Request，locate 已须确定 B。用它反查互认就要在满足开流条件前先开流。C 的 receiverPaths 和 B 的 incoming 共用 matchesPeer，实测两侧绑定加地址均不满足，地址也不能解作 GatewayProof。探针只用无正文的普通插件上下文直接核六个处理器拒绝，两个 use 均为 unsupported。全程 `accessGrants.list/packagedStatus/preparePackaged`、crossing 好友开流、HTTP 流投递、`protocolCalls.open` 和 `PluginHost.streamRecord` 各 0 次。
+3. 实跑 friendStreamOf，缺 ID 不能解析，两条 incoming 填入目录所得 ID 才能组成路径。冻结向量的 GatewayQuery 可按原 select 解码，两条 incoming 均拒绝该形状。select 预检只限同根同空间，`transport/record-streams.mjs` 的兼容分支也只允许 backend 的 select 进入专门处理。incoming 只收相应本人 Request，locate 已须确定 B。用它反查互认就要在满足开流条件前先开流。两侧分别用 matchesPeer 核对，实测绑定加地址均不满足，地址也不能解作 GatewayProof。探针只用无正文的普通插件上下文直接核六个处理器拒绝，两个 use 均为 unsupported。全程 `accessGrants.list/packagedStatus/preparePackaged`、crossing 好友开流、HTTP 流投递、`protocolCalls.open` 和 `PluginHost.streamRecord` 各 0 次。
 4. `application/packaged-location.mjs` 的 `withPackagedBinding` 只核本端。`withPackagedSelection` 的同根定位证明不能证明反向接纳。`PluginHost.streamRecord` 交给 `coda.stream` 的 record、input、caller 和断流 signal 不含当次认证快照、限定签答及依赖失效通知。需在业务流前让双方各自核实对端对本次请求、受众、端点与范围、有效根和轮次的接纳及其当前持有记录、提供方和运行能力。候选寻址可沿用签名目录，现有抽象没有承载其余证据的合法往返。若继续需另审宿主证明能力，通道绑定层无需知道业务。本轮未改 GET、传输或协议。未签 Selected，未发业务请求，未测 D、A、真实设备及最终授权。以后即使证明齐全，仍须 A 逐次核本人签名、委托和原授权单行、代次、撤销及锁定状态。
 
-## 提供方 B 的隔离发现实验
+## 两端网关的隔离发现实验
 
-本节独立于前面的宿主回环实验。仅验证插件 B，**没有完成宿主互认或双机发现联验**。使用 Node 24，在本仓根执行。6.73.0 未发布，临时目录只读挂入协议 PR #147 的指定提交，Ajv 用 friends 锁定的安装。没有修改工作树的安装解析或锁文件。常规测试不加载本节脚本。
+本节独立于前面的宿主回环实验。验证插件 C 与 B 的登记处理器，**没有完成宿主互认或双机发现联验**。使用 Node 24，在本仓根执行。6.73.0 未发布，临时目录只读挂入协议 PR #147 的指定提交，Ajv 用 friends 锁定的安装。没有修改工作树的安装解析或锁文件。常规测试不加载本节脚本。
 
 ```sh
 (
@@ -75,7 +75,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
   d=$(mktemp -d)
   proto="$d/node_modules/@coda-console/protocol"
-  trap 'chmod -R u+w "$proto" && rm -rf "$d"' EXIT
+  trap 'chmod -R u+w "$proto" && rm -r -- "${d:?}"' EXIT
   mkdir -p "$proto" "$d/plugins/friends" "$d/test/plugins/friends"
   gh api repos/coda-console/coda-protocol/tarball/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 > "$d/archive.tgz"
   tar -xzf "$d/archive.tgz" -C "$proto" --strip-components 1
@@ -83,6 +83,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
   cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
   printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
+  cp -R "$d/plugins/friends" "$d/plugins/receiver"
   cp test/plugins/friends/packaged-discovery.mjs "$d/test/plugins/friends/"
   cd "$d"
   (cd "$proto" && node --test test/friend-packaged-discovery.test.mjs)
@@ -90,6 +91,8 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 )
 ```
 
-- **实际运行**。临时副本启动原 friends，仅多导出已有的 graphSync 来投递 Accord 快照和手动对齐。两侧临时 SQLite 接收根直签声明，经原单跳图谱同步，B 用 `friendRounds()` 核本轮。只向 `packaged.mjs` 经 `coda.stream` 登记的处理器交付 Request，走来源映射、记录 ID、取消检查和原 provider。正式向量的 HintAck 摘要、定位签答、发现原文与目标逐项核对。另用新根临时签名验证同轮号隔离，用向量测试钥匙重签撤回、错档和混入可用项等反例。协议仓自己的测试另跑，不计作插件互认。
-- **模拟边界**。测试宿主模拟插件 API、真实记录所需的快照、图谱连接、时钟与失效事件。按请求对象一次取出预设的宿主核验结果，未在连接上挑战。仅测试进程模拟 `consumeLocate` 去重、`signLocated` 签答和 `openAccept` 对端响应。未验证持久消费、跨机委托签名、A 的授权或撤销裁决。没有接触真实授权、助手或标注。
-- **仍缺的交接**。`answerStream` 须在 `PluginHost.streamRecord` 交付前区分 A 的真实管理来历和 C 的好友来历，在 `withPackagedBinding` 等宿主核验内确认实际服务和本次互认的一次消费。普通 `coda.stream` 没有给 `packaged.mjs` 的 `evidenceFor` 提供这些证据、独立租约监视与同步取消，也没有给 `createPackagedProvider` 交付上述三项限定能力。测试里的摘要字段只描述可信交接结果，不能从入包或 caller 读取。宿主未接线时保持拒绝，不新增 IPC、路由或签名接口。
+- **实际运行**。两份临时副本各自启动原 friends，仅多导出已有的 graphSync 来投递 Accord 快照和手动对齐。两侧临时 SQLite 接收根直签声明，经原单跳图谱同步，C 与 B 各用 `friendRounds()` 核本轮。只向 `packaged.mjs` 经 `coda.stream` 登记的处理器交付 Request，走来源映射、记录 ID、取消检查和原 receiver、provider。正式向量的 HintAck 摘要、定位签答、发现原文与目标逐项核对。另用新根临时签名验证同轮号隔离，用向量测试钥匙重签撤回、错档和混入可用项等反例。协议仓自己的测试另跑，不计作插件互认。
+- **模拟边界**。测试宿主模拟插件 API、真实记录所需的快照、图谱连接、时钟与失效事件。D 的原生来历、成员、机证及 C/B 的实记录与运行状态由测试宿主交接。用向量测试钥匙和本次登记 UUID 为每个操作单独签挑战及证明，实跑 `decodeMutualQuery`、`checkMutualQuery`、`checkMutualProof`。未在连接上挑战。一次交接及消费只用进程内 WeakMap 模拟，按请求对象交接，按当次 peer 核对并取走原操作摘要。限定签答 `signSelected`、`signLocated`、`consumeLocate` 去重和 A 的 `openAccept` 对端答复也由测试替代。未验证持久消费、跨机委托签名、A 的授权或撤销裁决。没有接触真实授权、助手或标注。
+- **实际出站**。D 经 C 与 D=C 各走一次选路，选路零业务开流。每组经原受限开流参数送出五次，依次为空定位、登记后定位、定向发现、下一页和撤回后定位。测试接线把原字节送进 B 登记的 incoming-discovery，逐次比对实际路径、头、正文和次数，只有两次发现委托给 A。另验同轮另一根不可见、错误证据零转送、过期或重放拒绝、已签选路不重签，以及 B 回包被替换后 C 独立拒绝。关轮、解绑、换根和重登走真实图谱或登记失效，断线与换证模拟宿主中止信号，撤回走登记的 hint。均核在途取消和晚答丢弃。
+- **C 仍缺的交接**。C 宿主须在专用入口核 D 及 Owner、绑定、候选和运行实例，挑战后原子消费并在依赖失效时中止。内部 `evidenceFor` 的 `consumed` 是这次操作的核验结果，含摘要、档位、轮次、B、通道与端点、双方 serviceID 与记录 UUID 和截止时间。若已完成 select，交接对应 `selected`，否则仅允许宿主按本次 Route 限定签答。转送须由宿主把原 `peer.openStream` 限于本次绑定并在发送前复核。缺交接拒绝，插件不发挑战或持钥。
+- **B 仍缺的交接**。`answerStream` 须在 `PluginHost.streamRecord` 交付前区分 A 的真实管理来历和 C 的好友来历，在 `withPackagedBinding` 等宿主核验内确认实际服务和本次互认的一次消费。普通 `coda.stream` 没有给 `packaged.mjs` 的 `evidenceFor` 提供这些证据、独立租约监视与同步取消，也没有给 `createPackagedProvider` 交付上述三项限定能力。测试里的摘要字段只描述可信交接结果，不能从入包或 caller 读取。宿主未接线时保持拒绝，不新增 IPC、路由或签名接口。

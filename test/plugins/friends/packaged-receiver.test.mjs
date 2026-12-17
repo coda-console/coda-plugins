@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { createPackagedProvider } from '../../../plugins/friends/lib/packaged-provider.mjs';
-import { createPackagedReceiver, forward, readEntity, receiverPaths } from '../../../plugins/friends/lib/packaged-receiver.mjs';
+import { createPackagedReceiver, forward, gatewayStreams, readEntity, receiverPaths } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 import graph from './fixtures/friend-graph-v1.json' with { type: 'json' };
 
 const { authors: { A: r, B: p }, rounds: { x: roundId } } = graph;
@@ -29,7 +29,7 @@ function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
     streams: Object.fromEntries(names.map(name => [name, { shape: 'http', subprotocol: 'friend-packaged-access/1' }])),
   });
   const local = { id: randomUUID(), key: c, root: r, space };
-  local.record = record(local.id, c, ['select', 'forward-discovery', 'forward-use']);
+  local.record = record(local.id, c, gatewayStreams);
   const sender = { id: d === c ? local.id : randomUUID(), key: d, root: r, space, profile, enabled: true };
   const friend = {
     node: link ? 'link:x' : 'node:y', scope: 'coda-tailnet/site', peerNode: 'y', author: p, machine: b,
@@ -40,10 +40,11 @@ function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
     id: randomUUID(), machine: b, root: p, localKey: c, localRoot: r, channel: friend.node, scope: friend.scope,
     endpoint: 'y', mutual: true, online: true, openStream(...args) { calls.push(args); return json('reply'); },
   };
-  peer.record = record(peer.id, b, ['incoming-discovery', 'incoming-use']);
+  peer.record = record(peer.id, b, gatewayStreams);
   const status = { friends: [friend], blocked: [], certificate: { root: r, key: c, active: true } };
   const evidence = {
-    source: { ...sender, origin: 'native-owner' }, members: [sender], local, peers: [peer],
+    source: { ...sender, origin: 'native-owner' },
+    members: d === c ? [sender] : [sender, { ...sender, id: local.id, key: c }], local, peers: [peer],
     accord: { spec: { author: r }, status }, signal: new AbortController().signal,
   };
   const stream = { kind, id: local.record.id, name: 'forward-use' };
@@ -90,12 +91,10 @@ test('错来源、未就绪、错轮、拉黑、禁用或旧 C 均拒绝', t => 
   }
 });
 
-test('单边、错端点、冲突、裸机器、错范围、记录定位不符、旧 B 或已签给其他 B 均无路径', t => {
+test('单边、错端点、冲突、裸机器、错范围或已签给其他 B 均无路径', t => {
   for (const change of [
-    x => x.peer.mutual = false, x => x.peer.endpoint = 'z', x => x.friend.node = 'node:z',
+    x => x.peer.endpoint = 'z', x => x.friend.node = 'node:z',
     x => x.peer.scope = space, x => x.peer.localRoot = p, x => x.peer.machine = key('5'),
-    x => x.peer.record.owner = randomUUID(), x => x.peer.record.id = 'local', x => x.peer.record.machine = r,
-    x => x.peer.record.profile = 'old', x => delete x.peer.record.streams['incoming-discovery'],
     x => x.peer.online = false, x => x.status.blocked.push({ author: b }), x => x.request.b = key('4'),
   ]) {
     const x = setup(t);
@@ -164,6 +163,8 @@ function receiver(t, { respond = () => json('{"result":{}}'), checkForward, chec
   const x = setup(t);
   const { c, d } = x.request;
   x.evidence.local.cert = { key: c, until: 60000 };
+  x.sender.cert = { key: d, until: 60000 };
+  x.evidence.members[1].cert = x.evidence.local.cert;
   x.peer.cert = { key: b, until: 60000 };
   x.peer.openStream = (...args) => {
     x.calls.push(args);
@@ -171,18 +172,21 @@ function receiver(t, { respond = () => json('{"result":{}}'), checkForward, chec
   };
   const decode = (_, bytes) => JSON.parse(bytes);
   const protocol = {
-    decodeStream: decode, decode, canonical: JSON.stringify, checkCert() {}, checkSelected() {},
+    checkMutualQuery() {}, checkMutualProof() {}, decodeStream: decode, decode, canonical: JSON.stringify, checkCert() {}, checkSelected() {},
     checkForward: t.mock.fn(checkForward), checkReply: t.mock.fn(checkReply),
   };
   const signSelected = t.mock.fn(() => 'signed');
   const receive = createPackagedReceiver({ protocol, facts: x.facts, signSelected, now: () => 1000 });
   const upstream = new AbortController();
-  function send(name, request, requestHash = randomUUID()) {
-    const owner = { d, requestHash, exp: 2000 };
+  function send(name, request, requestHash = randomUUID(), peer = x.peer) {
+    const owner = { d, dCert: x.sender.cert, requestHash, iat: 1000, exp: 2000 };
+    const consumed = { requestHash, profile, roundId, b: peer.machine, channel: peer.channel, scope: peer.scope,
+      endpoint: peer.endpoint, sender: x.evidence.local.id, serviceID: peer.id,
+      senderRecordId: x.stream.id, recordId: peer.record.id, exp: owner.exp };
     return receive({
       ...x.stream, name, method: 'POST', suffix: '', search: '', signal: upstream.signal,
       headers: new Headers(headers), body: json(JSON.stringify({ owner, request })).body,
-    }, x.evidence);
+    }, { ...x.evidence, consumed });
   }
   function addNewerPath(machine) {
     const peer = { ...x.peer, channel: 'node:z', endpoint: 'z', machine, cert: { key: machine, until: 60000 } };
@@ -192,27 +196,80 @@ function receiver(t, { respond = () => json('{"result":{}}'), checkForward, chec
     }
     x.evidence.peers.push(peer);
     x.status.friends.push({ ...x.friend, node: peer.channel, peerNode: peer.endpoint, machine, updatedAt: 10 });
+    return peer;
   }
   const route = { v: 1, profile, r, p, roundId, c, d, nonce: '1'.repeat(32) };
   const action = name => ({ ...x.request, command: { action: name }, sig: 'original' });
   return { ...x, protocol, signSelected, upstream, send, addNewerPath, route, action };
 }
 
-test('receive select 只签答，先选最新通道，成功转送后优先上次成功的 B', async t => {
+test('选候选不依赖互认，完整档也不能凭候选或旧协议转送', async t => {
   const x = receiver(t);
-  x.addNewerPath(key('4'));
-  const select = async route => (await x.send('select', route)).json();
+  const record = x.peer.record;
+  delete x.peer.record;
+  x.peer.mutual = false;
+  assert.equal(x.paths().length, 1);
+  x.peer.record = record;
+  await assert.rejects(x.send('forward-discovery', x.action('locate')), /forbidden/);
+  x.peer.mutual = true;
+  delete x.protocol.checkMutualProof;
+  const receive = createPackagedReceiver({ ...x, profile });
+  await assert.rejects(receive(x.stream, x.evidence), /unsupported/);
+  assert.equal(x.calls.length, 0);
+});
+
+test('旧 B、实际记录定位或归属不符均不放行', async t => {
+  for (const change of [
+    x => x.peer.record.owner = randomUUID(), x => x.peer.record.id = 'local', x => x.peer.record.machine = r,
+    x => x.peer.record.profile = 'old', x => delete x.peer.record.streams['incoming-discovery'],
+  ]) {
+    const x = receiver(t);
+    change(x);
+    await assert.rejects(x.send('forward-discovery', x.action('locate')), /gateway_unreachable/);
+    assert.equal(x.calls.length, 0);
+  }
+});
+
+test('receive select 只签答，本次宿主已核的 B 优先于本地排序和上次路径', async t => {
+  const x = receiver(t);
+  const newer = x.addNewerPath(key('4'));
+  const select = async (route, peer) => (await x.send('select', route, undefined, peer)).json();
   const first = await select(x.route);
-  assert.equal(first.b, key('4'));
+  assert.equal(first.b, b);
   assert.deepEqual(first, { ...x.signSelected.mock.calls[0].arguments[0], sig: 'signed' });
   assert.equal(x.calls.length, 0);
 
   await x.send('forward-discovery', x.action('locate'));
-  const next = await select({ ...x.route, nonce: '2'.repeat(32) });
-  assert.equal(next.b, b);
+  const next = await select({ ...x.route, nonce: '2'.repeat(32) }, newer);
+  assert.equal(next.b, key('4'));
   assert.equal(x.signSelected.mock.callCount(), 2);
   assert.equal(x.calls.length, 1);
   assert.ok(x.calls[0][2].suffix.endsWith('/' + x.peer.record.id + '/streams/incoming-discovery'));
+});
+
+test('同一 B 有两条通道，本次只发给宿主已核的非首项，不沿用上一条', async t => {
+  const x = receiver(t);
+  const newer = x.addNewerPath(b);
+  await x.send('forward-discovery', x.action('locate'), undefined, newer);
+  await x.send('forward-discovery', x.action('discover'));
+  x.friend.updatedAt = 20;
+  await x.send('forward-discovery', x.action('discover'), undefined, newer);
+  assert.deepEqual(x.calls.map(([, , opts]) => opts.suffix.split('/')[1]), ['node%3Az', 'node%3Ay', 'node%3Az']);
+});
+
+test('同一 B 的已核通道失效、重复或矛盾时不改投另一条', async t => {
+  for (const change of [
+    x => x.peer.online = false,
+    x => x.status.friends.push({ ...x.friend }),
+    x => x.evidence.peers.push({ ...x.peer }),
+    x => x.evidence.peers.push({ ...x.peer, id: randomUUID() }),
+  ]) {
+    const x = receiver(t);
+    x.addNewerPath(b);
+    change(x);
+    await assert.rejects(x.send('forward-discovery', x.action('locate')));
+    assert.equal(x.calls.length, 0);
+  }
 });
 
 test('receive 按流只送内层请求，验回后原样返回，重放同一 Owner 不再开流', async t => {
@@ -261,8 +318,8 @@ for (const [cause, controls] of [
   ['验回失败', { checkReply() { throw new Error('signature'); } }],
 ]) test('receive 写入后遇到' + cause + '，结果为 unknown，有其他通道也不重做', async t => {
   const x = receiver(t, controls);
-  x.addNewerPath(b);
-  await assert.rejects(x.send('forward-use', x.action('apply')), { code: 'unknown', effects: 'unknown' });
+  const newer = x.addNewerPath(b);
+  await assert.rejects(x.send('forward-use', x.action('apply'), undefined, newer), { code: 'unknown', effects: 'unknown' });
   assert.equal(x.calls.length, 1);
   assert.ok(x.calls[0][2].suffix.startsWith('/node%3Az/'));
 });
@@ -290,7 +347,6 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
   const x = receiver(t), { c } = x.request, a = same ? b : key('4');
   const lease = new AbortController(), valid = new AbortController();
   const local = { id: x.peer.id, key: b, root: p, space: 'provider', cert: x.peer.cert, record: x.peer.record };
-  local.record.streams.hint = local.record.streams['incoming-use'];
   const id = same ? local.id : randomUUID();
   const member = { id, key: a, root: p, space: local.space, profile, enabled: true,
     record: { kind: 'coda/packaged-access@1', id, owner: id, machine: a, profile, enabled: true, streams: {
@@ -359,7 +415,8 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
 
 test('旧校验器不能装配 discovery，未知档不能回退', async t => {
   const x = pair(t);
-  for (const profile of ['discovery/1', 'unknown']) {
+  delete x.deps.protocol.checkMutualQuery;
+  for (const profile of ['discovery/1', 'unknown', x.local.record.profile]) {
     const receive = createPackagedProvider({ ...x.deps, profile });
     await assert.rejects(receive({ name: 'hint' }, x.management), /unsupported/);
   }

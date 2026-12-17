@@ -3,13 +3,11 @@ import { once } from 'node:events';
 import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
 import {
-  KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
-  matchesPeer, isWrite, readEntity, readResponse,
+  KIND, PROFILE, DISCOVERY, gatewayStreams, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
+  currentMember, supportsProfile, matchesPeer, isWrite, readEntity, readResponse,
 } from './packaged-receiver.mjs';
 
-export const DISCOVERY = 'discovery/1';
 const streams = ['hint', ...OUTBOUND];
-const gatewayStreams = [...INBOUND, ...streams];
 const accept = ['accept-discovery', 'accept-use'];
 const index = ({ r, p, roundId, b }, space) => JSON.stringify([space, r, p, roundId, b]);
 
@@ -82,12 +80,9 @@ function directory(now) {
 }
 
 function holder({ source, members, local, leaseSignal }, hint, profile) {
-  const matches = members.filter(one => one.id === source.id || one.key === source.key);
-  const [member] = matches;
+  const member = currentMember(members, source, profile);
   requireThat(source.origin === 'holder-management' && isUuid(source.id) && isAuthor(source.key)
-    && matches.length === 1 && member.id === source.id && member.key === source.key
-    && member.root === local.root && source.root === local.root
-    && member.space === local.space && source.space === local.space && member.enabled === true && member.profile === profile
+    && source.root === local.root && source.space === local.space
     && (member.id === local.id) === (member.key === local.key) && member.key === hint.a
     && ![local.root, hint.r].includes(member.key) && leaseSignal instanceof AbortSignal && !leaseSignal.aborted);
   requireThat(member.record?.id === member.id
@@ -102,13 +97,13 @@ function incoming({ source, peer, local, accord }, profile, requestHash) {
   requireThat(isAuthor(r) && isAuthor(c) && friend.author === r && friend.bindingAuthor === r
     && peer.channel === friend.channel && peer.scope === friend.scope
     && rootChannels(accord.status.friends, r).some(channel => channel.machine === c
-      && matchesPeer(channel, peer, local, profile === DISCOVERY ? gatewayStreams : INBOUND, profile)));
+      && matchesPeer(channel, peer, local, gatewayStreams, profile)));
   return { friend, r, c };
 }
 
 export function createPackagedProvider({ protocol, facts, profile = PROFILE, registration, consumeLocate, signLocated, now = Date.now }) {
   const discovery = profile === DISCOVERY;
-  const supported = (profile === PROFILE || (discovery && typeof protocol?.checkMutualQuery === 'function'))
+  const supported = supportsProfile(protocol, profile)
     && typeof consumeLocate === 'function' && typeof signLocated === 'function'
     && ['decodeStream', 'decode', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming',
       'checkTarget', 'checkReply', 'delegationTarget'].every(name => typeof protocol?.[name] === 'function');
@@ -125,7 +120,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       const { local, accord, peer, leaseSignal } = evidence;
       const { root: p, key: b, space } = local, { certificate, blocked } = accord.status;
       requireThat(stream.kind === KIND && stream.id === local.record.id
-        && supports(local.record, local.id, b, discovery ? gatewayStreams : streams, profile), 'unsupported');
+        && supports(local.record, local.id, b, gatewayStreams, profile), 'unsupported');
       requireThat(space && isAuthor(p) && isAuthor(b) && b !== p && accord.spec.author === p
         && certificate?.active === true && certificate.root === p && certificate.key === b);
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
