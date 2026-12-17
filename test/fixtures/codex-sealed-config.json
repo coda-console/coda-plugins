@@ -1,0 +1,54 @@
+{
+  "model_catalog_json": "/catalog.json",
+  "web_search": "disabled",
+  "approval_policy": "never",
+  "sandbox_mode": "read-only",
+  "include_permissions_instructions": false,
+  "project_doc_max_bytes": 0,
+  "project_root_markers": [],
+  "cli_auth_credentials_store": "file",
+  "check_for_update_on_startup": false,
+  "agents": {
+    "enabled": false
+  },
+  "skills": {
+    "bundled": {
+      "enabled": false
+    },
+    "include_instructions": false
+  },
+  "tools": {
+    "update_plan": {
+      "enabled": false
+    },
+    "experimental_request_user_input": {
+      "enabled": false
+    }
+  },
+  "features": {
+    "shell_tool": false,
+    "view_image": false,
+    "code_mode": false,
+    "code_mode_only": false,
+    "js_repl": false,
+    "tool_search": false,
+    "apps": false,
+    "plugins": false,
+    "goals": false,
+    "sleep_tool": false,
+    "current_time_reminder": false,
+    "image_generation": false,
+    "request_permissions_tool": false,
+    "web_search_request": false,
+    "multi_agent": false,
+    "multi_agent_v2": false,
+    "shell_snapshot": false,
+    "memories": false,
+    "incremental_tools": false,
+    "incremental_tools_legacy": false,
+    "incremental_tools_legacy_gcp": false,
+    "skill_mcp_dependency_install": false,
+    "default_mode_request_user_input": false,
+    "enable_mcp_apps": false
+  }
+}

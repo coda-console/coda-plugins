@@ -1,26 +1,14 @@
 {
-  "comment": "Template of the Layer policy a lent agy session runs under (agent/layer.mjs fills in the agy source, digest and credential grant; when the project machine offers its files it mounts `workspace` as agy's working directory and puts `exec` in place of guest.refuseFork, each rule's `why` left here). Outbound TCP not redirected goes direct (guest.tcpDefault). Layout and absent paths follow agent-layer tests/guest_agy.py for agy 1.5.20. The session's memory and budgets (all per Layer process, agent-layer 12cfd0a or later) are set for a session of a hundred turns or more and more than a day: `limits` says why each is as it is.",
-  "timeout": "168h",
   "executable": "/workspace/view/bin/agy",
   "argv": ["acp", "--disable-telemetry", "--dangerously-skip-permissions"],
-  "cwd": "/workspace/view/tmp",
-  "workspace": { "path": "/workspace/view/ws", "directory": "ws", "provider": "workspace" },
-  "token": "home/.gemini/antigravity-cli/antigravity-oauth-token",
-  "settings": { "disableTelemetry": true },
-  "guest": {
-    "anonMiB": 512,
-    "random": true,
-    "clock": true,
-    "home": "home",
-    "env": [
-      "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-      "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
-      "GODEBUG=asyncpreemptoff=1",
-      "HOME=/workspace/view/home",
-      "TMPDIR=/workspace/view/tmp",
-      "TZ=UTC",
-      "LANG=en_US.UTF-8"
-    ],
+  "env": {
+    "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+    "GODEBUG": "asyncpreemptoff=1",
+    "TMPDIR": "/workspace/view/tmp"
+  },
+  "view": {
+    "directories": ["home/go", "third_party", "third_party/go", "third_party/go/gc"],
     "absent": [
       "/workspace/view/third_party/go/gc/src", "/workspace/view/home/go/src",
       "/usr/local/share/mime/globs2", "/usr/share/mime/globs2", "/etc/mime.types",
@@ -35,41 +23,15 @@
       "/.codeium.yaml", "/.codeium.yml", "/codeium.yaml", "/codeium.yml",
       "/workspace/view/tmp/.citc/workspace_id", "/workspace/view/tmp/.gemini/config.json",
       "/workspace/view/.citc/workspace_id", "/workspace/view/.gemini/config.json"
-    ],
-    "loopback": true,
-    "tcpDefault": "direct",
-    "eventFDs": 48,
-    "eventWork": 1073741824,
-    "pipeMiB": 16384,
-    "stdioMiB": 1024,
-    "nullDevice": true,
-    "refuseFork": true,
-    "hostDir": { "path": "/workspace/view/home", "bytes": 1073741824, "files": 65536, "keep": true },
-    "hardware": { "calls": 200000000, "exits": 400000000 }
-  },
-  "limits": {
-    "reference": "本插件 layer-commands.test.mjs 用 agent-layer 12cfd0a 实测（原版 agy 1.5.20、离线假模型、HVF）：每轮一条约 3 MB 输出的命令（seq 1 450000），7 轮共约 18 万次调用（trace entries）、8.4 万次退出、1.2 万 eventWork、管道 18 MB、在用页峰值约 283 MB；agy 空闲时也按墙钟消耗，每秒约 67 次调用、33 次退出、411 eventWork。agent-layer README「会话预算」：16 轮同样的命令在用页峰值约 405 MiB",
-    "anonMiB": "HVF 允许的最大值 512（数据池 768 MiB 还要放映像、堆和栈）。长会话峰值到 405 MiB；原来的 256 在第二轮约 2.7 MB 输出时就用尽",
-    "hardware.calls": "2 亿：约 8,000 轮上面那种命令，或空闲约 34 天，都在 timeout 的 7 天之外留了余量。Layer 允许到 2^31",
-    "hardware.exits": "4 亿：约 3 万轮，或空闲约 140 天。Layer 允许到 2^32",
-    "eventWork": "2^30，Layer 允许的最大值：空闲每秒约 411，7 天约 2.5 亿，这里留约 4 倍；每轮命令另用约 1.7 千",
-    "pipeMiB": "16 GiB，约 5,000 轮每轮 3 MB 的命令输出（默认 8 MiB 撑不过三轮）。Layer 允许到 65536",
-    "stdioMiB": "ACP 往返的每个方向 1 GiB，已是 Layer 允许的最大值；上面那种命令每轮在 stdout 上约 23 KB",
-    "steps": "只计软件引擎；出借只跑 HVF（-hardware），不设",
-    "timeout": "7 天：一个出借运行时可以开着跨过一个工作周，空闲也不结束；结束会话的是运行时关闭。Layer 不设上限，calls、exits、eventWork 都按这段时长的空闲消耗留足"
+    ]
   },
   "exec": {
     "rules": [
-      { "path": "/usr/bin/security", "action": "refuse", "errno": "EAGAIN", "why": "agy 的钥匙串探测（security find-generic-password）：出借机的钥匙串不给客体，也不交给项目机。EAGAIN 让 agy 改用文件令牌（即虚拟凭据），与原 guest.refuseFork 结果相同" },
-      { "prefix": "/workspace/view/ws/", "action": "provider", "why": "工作区里的程序属于项目，交给项目机" },
-      { "prefix": "/workspace/view/", "action": "image", "why": "agy 本体、私有 HOME、临时区里的程序只在客体里作为映像运行，不交给项目机。只有 guest.programs 声明过的才能运行；agy 1.5.20 用不到，所以一个也没声明" },
-      { "path": "/bin/zsh", "action": "provider", "why": "agy 的命令工具用 zsh 跑命令。写成精确规则，客体按 PATH 查找时能找到它" },
-      { "path": "/bin/bash", "action": "provider", "why": "同上，项目命令常用的 shell" },
-      { "path": "/bin/sh", "action": "provider", "why": "同上" }
+      { "path": "/usr/bin/security", "action": "refuse", "errno": "EAGAIN" },
+      { "path": "/bin/zsh", "action": "provider" },
+      { "path": "/bin/bash", "action": "provider" },
+      { "path": "/bin/sh", "action": "provider" }
     ],
-    "default": { "action": "provider", "why": "其余程序（git、构建工具等）都是项目命令，交给项目机，按它的 PATH、审批和档位执行" },
-    "env": { "inherit": ["TERM", "LANG", "PAGER", "GIT_PAGER"], "why": "agy 给命令设的这几项照传；HOME、TMPDIR 等指向客体私有目录的不传，命令用项目机自己的环境" },
-    "path": { "env": "PATH=/bin:/usr/bin", "why": "只在客体里用：agy 按 PATH 找 zsh，精确规则让它在 /bin 下可见。不在 env.inherit 里，命令照用项目机的 PATH" }
-  },
-  "directories": ["home", "home/go", "tmp", "bin", "third_party", "third_party/go", "third_party/go/gc"]
+    "env": { "inherit": ["TERM", "LANG", "PAGER", "GIT_PAGER"] }
+  }
 }

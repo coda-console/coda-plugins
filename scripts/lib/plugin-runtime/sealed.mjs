@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { findPi } from '../../../plugins/pi/agent/pi-command.mjs';
-import { AgentProcess, clientCapabilities, schemas } from '../../../test/helpers/agent.mjs';
+import { AgentProcess, clientCapabilities, Exited, schemas } from '../../../test/helpers/agent.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
 import { imageBlock, mcpFixture, named, original, revised, textBlock } from './sealed-mcp.mjs';
@@ -483,45 +483,65 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
   if (boundary.ok && model.ok) boundary.pass('sealed.cleanup', outage ? '进程组已退出，净室目录已清除' : '首轮与冷恢复进程组已退出，净室目录已清除');
 }
 
-// Antigravity's isolated entry lends agy in agent-layer, its workspace a mount the project machine's provider serves: the clean room's
-// MCP fixtures do not drive it (the Layer lending is accepted by the layer-* integration tests, CODA_TEST_AGY_LAYER). What is held
-// here: offered no provider, initialize is refused, saying it needs one, and no Layer starts. A stand-in artifact, configured with
-// its digest, the agy found and a login (the OS lookups faked) would let a start get as far as it; it records being run.
+// The runner discovers the provider before serving ACP. A refused startup reports readiness on fd 4
+// and exits without answering initialize. Real guest and provider coverage lives in lend-e2e.test.mjs.
 async function checkProviderRequired(context, agent, boundary) {
   const workspace = context.workspace({ cleanHome: true });
   const { env, cwd } = workspace, area = dirname(cwd);
   try {
     const agy = (await bindTools(context, workspace)).get('agy');
     if (!agy?.file) return boundary.fail('sealed.tool', `缺少必需工具 agy：${agy?.problem ?? '清单未声明'}`);
-    const layer = join(area, 'layer'), started = join(area, 'layer-started');
-    writeFileSync(layer, `#!/bin/sh\n: > '${started}'\n`, { mode: 0o755 });
-    const login = join(env.HOME, '.gemini/antigravity-cli');
-    mkdirSync(login, { recursive: true });
-    writeFileSync(join(login, 'antigravity-oauth-token'), JSON.stringify({ auth_method: 'oauth-personal', token: { refresh_token: 'fake-local-only' } }));
-    const directory = join(area, 'session');
+    const directory = join(area, 'session'), manifest = join(area, 'manifest.json');
     mkdirSync(directory, { mode: 0o700 });
-    Object.assign(env, {
-      CODA_PLUGIN_SETTINGS: JSON.stringify({ ...JSON.parse(env.CODA_PLUGIN_SETTINGS), 'antigravity.layerPath': layer,
-        'antigravity.layerSha256': createHash('sha256').update(readFileSync(layer)).digest('hex') }),
-      CODA_TOOLS: JSON.stringify({ agy: realpathSync(agy.file) }),
-      CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: 'http://127.0.0.1:9/callback',
-      SEALED_PRELOAD: fileURLToPath(new URL('../../../test/plugins/antigravity/packaged-login-fixture.mjs', import.meta.url)),
-    });
-    const command = agent.isolated.command.replace('"$CODA_NODE"', '"$CODA_NODE" --import "$SEALED_PRELOAD"');
-    const proc = new AgentProcess({ command, ...workspace, start: context.processes.spawn.bind(context.processes) });
-    try {
-      const { error } = await proc.request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities(),
-        _meta: { coda: { friendMcpNames: [] } } }, { timeout: TIMEOUT });
-      if (!error) boundary.fail('sealed.provider', '没有提供方时 initialize 没有被拒绝');
-      else if (!error.message?.includes('提供方')) boundary.fail('sealed.provider', `没有提供方时 initialize 的拒绝没有写明需要提供方：${error.message}`);
-      else if (existsSync(started)) boundary.fail('sealed.provider', '没有提供方时仍启动了 Layer');
-      else boundary.pass('sealed.provider', `没有提供方时 initialize 被拒绝（${error.message}），未启动 Layer`);
-    } finally {
-      await proc.closeInput(3000);
-      await context.processes.stop(proc.child);
-      proc.child.stdout.destroy();
-      proc.child.stderr.destroy();
+    const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+    function artifact(name, content) {
+      writeFileSync(join(area, name), content, { mode: 0o755 });
+      return { name, path: name, size: Buffer.byteLength(content), sha256: digest(content) };
     }
+    const layer = artifact('layer', '#!/bin/sh\n: > "${0%/*}/layer-started"\n');
+    const fixture = new URL('../../../test/fixtures/fake-layer-lend.mjs', import.meta.url);
+    const runner = artifact('layer-lend', `#!${process.execPath}\n${readFileSync(fixture, 'utf8')}`);
+    const message = '出借运行器内部错误', detail = 'missing files__read';
+    writeFileSync(join(area, 'plan.json'), JSON.stringify({ directory, exit: 70, steps: [
+      { notify: 'readiness', params: { installed: false, reason: 'internal', message, detail } },
+    ] }));
+    Object.assign(env, {
+      CODA_TOOLS: JSON.stringify({ agy: realpathSync(agy.file) }),
+      CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: 'test-callback',
+      CODA_ANTIGRAVITY_TEST_LOGIN: join(area, 'no-login'),
+    });
+    async function refused(pin, code, reason) {
+      env.CODA_PLUGIN_SETTINGS = JSON.stringify({ ...context.settings, 'antigravity.layerPath': manifest, 'antigravity.layerSha256': pin });
+      const proc = new AgentProcess({ command: agent.isolated.command, ...workspace, start: context.processes.spawn.bind(context.processes) });
+      try {
+        await assert.rejects(proc.request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities() }, { timeout: TIMEOUT }),
+          error => error instanceof Exited && error.exit.code === code && proc.lastWords() === reason);
+        return proc.stderr;
+      } finally {
+        await proc.closeInput(3000);
+        await context.processes.stop(proc.child);
+        proc.child.stdout.destroy();
+        proc.child.stderr.destroy();
+      }
+    }
+    function pin(artifact) {
+      const release = JSON.stringify({ schema: 'layer-release@1', artifacts: [layer, artifact] });
+      writeFileSync(manifest, release);
+      return digest(release);
+    }
+    const wrong = '0'.repeat(64);
+    const badRunner = pin({ ...runner, sha256: wrong });
+    await refused(wrong, 1, '出借运行器制品清单摘要不符');
+    await refused(badRunner, 1, '出借运行器制品摘要不符');
+    const received = join(area, 'received.json');
+    assert.ok(!existsSync(received), '摘要不符时仍启动了 layer-lend');
+    const stderr = await refused(pin(runner), 70, message);
+    const descriptor = JSON.parse(readFileSync(received, 'utf8'));
+    assert.equal(descriptor.schema, 'lend@1');
+    assert.ok(descriptor.requires.includes('workspace'), '未向 layer-lend 请求工作区提供方');
+    assert.ok(stderr.split('\n').includes(detail), '未记录运行器给出的提供方拒绝原因');
+    assert.ok(!existsSync(join(area, 'layer-started')), '插件直接启动了 Layer');
+    boundary.pass('sealed.provider', `清单摘要校验通过，layer-lend 报告提供方缺失（${detail}），入口以 70 退出，未启动 Layer`);
   } finally { rmSync(area, { recursive: true, force: true }); }
 }
 

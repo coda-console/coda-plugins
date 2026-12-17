@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/ci.yml
-  # 本次要发的包与版本（npm 上还没有的那些）：archives 与 publish 共用这一份清单，只在清单里有 VictoriaMetrics 子包时才下载它的归档。
+  # 本次要发的包与版本（npm 上还没有的那些）：archives 与 publish 共用这一份清单，只在清单里有相应平台子包时才下载它的归档。
   plan:
     runs-on: ubuntu-latest
     outputs:
@@ -43,6 +43,10 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
+      - name: Stage signed Layer binaries
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: node scripts/stage-layer.mjs --pending "$PENDING"
       - name: Inspect npm archives
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
@@ -66,6 +70,10 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
+      - name: Stage signed Layer binaries
+        env:
+          PENDING: ${{ needs.plan.outputs.pending }}
+        run: node scripts/stage-layer.mjs --pending "$PENDING"
       - name: Publish planned versions using OIDC
         env:
           PENDING: ${{ needs.plan.outputs.pending }}

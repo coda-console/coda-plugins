@@ -10,11 +10,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
-import { LOCK, manifestProblems, osCpu, packageId, packageName } from './lib/observe-vm.mjs';
+import { LOCK, osCpu, packageName } from './lib/observe-vm.mjs';
+import { manifestProblems, platformPackages } from './lib/platform-package.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
 export const COPIES = [
+  ['antigravity/agent/lend.mjs', 'codex/agent/lend.mjs'],
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],
@@ -55,14 +57,15 @@ export function coenabledProblems(root = PLUGINS, pairs = COENABLED) {
   return problems;
 }
 
-// observe 托管 VictoriaMetrics 的平台子包是纯 npm 包：没有 contributes，不按插件规则校验，只核对自己的清单约定与说明文件。
-export const observeVmPlatform = id => Object.keys(LOCK.platforms).find(platform => packageId(platform) === id);
+// 平台子包只核对自己的清单约定与说明文件。
+export const platformPackage = id => platformPackages.find(pkg => pkg.id === id);
 
-export function observeVmProblems(dir, id, platform = observeVmPlatform(id)) {
+export function platformProblems(dir, pkg) {
+  const { id } = pkg;
   let manifest;
   try { manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); }
   catch (e) { return [`plugins/${id}/package.json：${e.message}`]; }
-  const problems = manifestProblems(platform, manifest).map(problem => `plugins/${id}/package.json：${problem}`);
+  const problems = manifestProblems(pkg, manifest).map(problem => `plugins/${id}/package.json：${problem}`);
   if (!existsSync(join(dir, 'README.md'))) problems.push(`plugins/${id}/README.md：缺少说明文件`);
   return problems;
 }
@@ -129,7 +132,10 @@ export async function pluginProblems(dir, id) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const ids = readdirSync(PLUGINS).sort(), problems = [];
-  for (const id of ids) problems.push(...observeVmPlatform(id) ? observeVmProblems(join(PLUGINS, id), id) : await pluginProblems(join(PLUGINS, id), id));
+  for (const id of ids) {
+    const pkg = platformPackage(id), dir = join(PLUGINS, id);
+    problems.push(...pkg ? platformProblems(dir, pkg) : await pluginProblems(dir, id));
+  }
   problems.push(...observeLockProblems(join(PLUGINS, 'observe')), ...copyProblems(), ...coenabledProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);

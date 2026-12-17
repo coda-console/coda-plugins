@@ -39,6 +39,7 @@ export async function fakeResponses(t, models, selectTool = () => undefined, ans
     const events = [
       { type: 'response.created', response: { ...response, output: [], status: 'in_progress' } },
       { type: 'response.output_item.added', item, output_index: 0 },
+      ...call ? [] : [{ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: item.content[0].text }],
       { type: 'response.output_item.done', item, output_index: 0 },
       { type: 'response.completed', response },
     ];
@@ -48,7 +49,7 @@ export async function fakeResponses(t, models, selectTool = () => undefined, ans
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
-  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests, seen };
+  return { url: 'http://127.0.0.1:' + server.address().port + '/v1', requests, seen, server };
 }
 
 function declarations(tools, path, namespace = '') {

@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.8.3",
+  "version": "2.9.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -17,6 +17,8 @@
   "categories": [
     "Agent"
   ],
+  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.0.0" },
+  "layerManifestSha256": "dc9030be5e005d6e9cd595cd8a8cc6ff5ddd0769ce23d3735aacac8658314a8a",
   "dependencies": {
     "@agentclientprotocol/codex-acp": "1.12.0",
     "@coda-console/protocol": "6.46.0",
@@ -480,6 +482,7 @@
     "access": "public"
   },
   "files": [
+    "npm-shrinkwrap.json",
     "main.mjs",
     "lib",
     "agent",

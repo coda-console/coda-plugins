@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { bootstrap, deprecate, main, packages, pending, publish, published, selectPackages } from '../scripts/publish-npm.mjs';
+import { LAYER, RELEASE } from '../scripts/lib/platform-package.mjs';
 import { BINARY, expectedFiles, packageName } from '../scripts/lib/observe-vm.mjs';
 
 test('only a missing npm version is eligible for publication; registry failures stop it', () => {
@@ -51,6 +52,11 @@ const trustText = (over = {}) => Object.entries({
 
 // observe's VictoriaMetrics platform packages: what `npm pack --json` lists, and the real manifest of one.
 const vmFiles = (over = {}) => expectedFiles().map(path => ({ path, mode: path === BINARY ? 0o755 : 0o644, ...over[path] }));
+const layerFiles = () => [
+  ...Object.entries(RELEASE.files).map(([path, { mode, bytes }]) => ({ path, mode: Number.parseInt(mode, 8), size: bytes })),
+  { path: 'README.md' }, { path: 'LICENSE' }, { path: 'package.json' },
+];
+const platformFiles = cwd => cwd.endsWith(LAYER.id) ? layerFiles() : cwd.includes('/observe-vm-') ? vmFiles() : [];
 const vmPackage = (platform = 'linux-x64') => {
   const dir = new URL(`../plugins/observe-vm-${platform}`, import.meta.url).pathname;
   return { dir, manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) };
@@ -330,9 +336,9 @@ test('without new flags, default publishing and --dry-run behave as before for e
   const all = packages(), spec = ({ manifest }) => `${manifest.name}@${manifest.version}`;
   const pack = (_args, { cwd }) => {
     const { manifest } = all.find(({ dir }) => dir === cwd), entry = manifest.contributes?.agentWorkspaceDriver?.entry;
-    return { status: 0, stdout: JSON.stringify([{ files: manifest.name.includes('/observe-vm-') ? vmFiles() : entry ? [{ path: entry }] : [] }]) };
+    return { status: 0, stdout: JSON.stringify([{ files: entry ? [{ path: entry }] : platformFiles(cwd) }]) };
   };
-  // VictoriaMetrics 子包还没发布（view 404）才检查包内容；其余包一律 pack。
+  // dry-run 检查全部包，真正发布只检查待发的平台包。
   const dry = fakeNpm({ pack, view: E404 });
   await main(['--dry-run'], { run: dry.run });
   assert.deepEqual(dry.calls.filter(({ args }) => args[0] === 'pack').map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', '--json', ...REG], dir]));
@@ -387,6 +393,15 @@ test('真正发布 VictoriaMetrics 子包前也核对包内容：没放二进制
   const staged = fakeNpm({ view: E404, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles() }]) }, publish: { status: 0, stdout: '', stderr: '' } });
   await main([], { list, run: staged.run });
   assert.deepEqual(staged.verbs(), ['view', 'pack', 'publish']);
+});
+
+test('Layer 在发布前拒绝缺文件、夹带源码、大小或权限不符的包', async () => {
+  const list = () => packages().filter(({ manifest }) => manifest.name === LAYER.name);
+  const fails = (files, problem) => assert.rejects(main([], { list, run: packing(files) }), problem);
+  await fails(layerFiles().filter(file => file.path !== 'layer-lend'), /包内缺少 layer-lend/);
+  await fails([...layerFiles(), { path: 'main.go' }], /包内有多余文件 main.go/);
+  await fails(layerFiles().map(file => ({ ...file, size: 0 })), /manifest.json 大小不符/);
+  await fails(layerFiles().map(file => ({ ...file, mode: 0o644 })), /layer 权限不符/);
 });
 
 const STAGE = new URL('../scripts/stage-observe-vm.mjs', import.meta.url).pathname;
@@ -484,6 +499,7 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   for (const name of ['archives', 'publish']) {
     assert.match(job(name), /needs: (plan|\[plan, check, archives\])/);
     assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-observe-vm\.mjs --pending "\$PENDING"/);
+    assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-layer\.mjs --pending "\$PENDING"/);
   }
   assert.equal([...yml.matchAll(/stage-observe-vm\.mjs(?! --pending)/g)].length, 0);
   // 归档检查与真正发布都带 --plan <文件>：执行时不再自己查 registry。
@@ -528,7 +544,7 @@ test('a package with private: true is neither listed, planned nor published; obs
   assert.equal(plan.filter(name => name.includes('/observe-vm-')).length, 3);
 
   const all = packages();
-  const pack = (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: cwd.includes('/observe-vm-') ? vmFiles() : [] }]) });
+  const pack = (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: platformFiles(cwd) }]) });
   const dry = fakeNpm({ pack, view: E404 });
   await main(['--dry-run'], { run: dry.run });
   const packed = dry.calls.filter(({ args }) => args[0] === 'pack').map(({ options }) => options.cwd);

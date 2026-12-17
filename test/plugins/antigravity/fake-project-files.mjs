@@ -23,7 +23,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
-import { callbackForward } from '../../../plugins/antigravity/agent/callback.mjs';
 
 export const FILES_SERVER = 'coda.workspace-files';
 const PAGE_BYTES = 60 * 1024;
@@ -226,7 +225,7 @@ export async function fakeProject(t, files = {}) {
     const together = stderr === 'stdout', as = value => value === 'pipe' ? 'pipe' : 'ignore';
     const program = path.startsWith('/') ? path : join(dir, path);
     const run = together ? ['/bin/bash', ['-c', 'exec -a "$0" "$@" 2>&1', argv[0], program, ...argv.slice(1)]] : [program, argv.slice(1), argv[0]];
-    const child = spawn(run[0], run[1], { argv0: run[2], cwd: join(dir, cwd), env: { ...process.env, ...env }, detached: true,
+    const child = spawn(run[0], run[1], { argv0: run[2], cwd: join(dir, cwd), env: { HOME: dir, PATH: process.env.PATH, ...env }, detached: true,
       stdio: [as(stdin), as(stdout), together ? 'ignore' : as(stderr)] });
     child.stdin?.on('error', () => {});
     const id = `cmd_${++spawned}`;
@@ -345,6 +344,3 @@ export async function fakeProject(t, files = {}) {
   project.url = `http://127.0.0.1:${server.address().port}/callback`;
   return project;
 }
-
-// openRun's `forward` as the Core isolated entry makes it (agent/isolated-entry.mjs).
-export const forwardTo = callback => callbackForward(callback, new AbortController().signal);
