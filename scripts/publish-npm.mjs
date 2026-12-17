@@ -14,7 +14,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ptyCommand } from './npm-pty.mjs';
-import { archiveProblems, platformOf } from './lib/observe-vm.mjs';
+import { archiveProblems, platformPackages } from './lib/platform-package.mjs';
+
+const platformOf = name => platformPackages.find(pkg => pkg.name === name);
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 export const REGISTRY = 'https://registry.npmjs.org';
@@ -224,7 +226,7 @@ export function pending(list, run = spawnSync) {
   return list.filter(entry => !isPrivate(entry)).filter(({ manifest }) => !published(`${manifest.name}@${manifest.version}`, run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
 }
 
-// What `npm pack` would put in the archive; observe's VictoriaMetrics packages carry a staged binary that git does not.
+// What `npm pack` would put in the archive; platform packages carry a staged binary that git does not.
 export function inspect({ dir, manifest }, run = spawnSync) {
   const { name, version } = manifest;
   const result = run('npm', ['pack', '--dry-run', '--ignore-scripts', '--json', ...REGISTRY_FLAGS], { cwd: dir, encoding: 'utf8' });
