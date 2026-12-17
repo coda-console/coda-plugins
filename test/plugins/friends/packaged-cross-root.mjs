@@ -1006,9 +1006,12 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
 for (const legacy of ['C', 'B', 'CB'])
 test('legacy worker ' + legacy + ' cannot enable discovery', t => selection(t, 'C', false, legacy));
 
-async function selection(t, linked, split, legacy = '') {
+test('independent workers relay discover to A: 200, end-to-end verification and refusals', t =>
+  selection(t, 'C', true, '', true));
+
+async function selection(t, linked, split, legacy = '', discover = false) {
   const space = { name: 'r', members: [] };
-  let connection = new AbortController(), certified = true, forwarding;
+  let connection = new AbortController(), certified = true;
   const channel = new AbortController();
   t.after(() => channel.abort());
   const term = evidence => evidence.direction === 'outgoing' ? channel.signal : connection.signal;
@@ -1020,13 +1023,14 @@ async function selection(t, linked, split, legacy = '') {
     assemble(service) {
       if (!split) return;
       service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
-      service.packagedAccess['forward-discovery'] = input => forwarding = receiver.location.answerPackagedForward(service, input);
+      service.packagedAccess['forward-discovery'] = input => receiver.location.answerPackagedForward(service, input);
     },
   });
   const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
     rounds: { current: (...args) => b.currentTerm?.(...args) } } });
+  const providerSpace = { name: 'p', members: [] };
   const b = await machine(t, '2', linked === 'B' ? 'to-c' : null, generateIdentity(), {
-    start: provider.start, legacy: legacy.includes('B'),
+    start: provider.start, space: providerSpace, legacy: legacy.includes('B'),
     assemble(service) {
       provider.location.startPackagedLocation(service.friends);
       service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
@@ -1227,6 +1231,80 @@ async function selection(t, linked, split, legacy = '') {
   await select(first);
   await refuse(first);
   assert.notEqual(c.root.author, b.root.author);
+  if (discover) {
+    const holderWire = { ...codec };
+    const relay = t.mock.method(holderWire, 'checkRelay');
+    const round = { ...firstB, signal: new AbortController().signal };
+    const discovery = { ...membership(() => b), current: assert.fail };
+    const holder = await isolatedLoader({ host: { profile: DISCOVERY, wire: holderWire }, discovery,
+      currentRound: (p, r) => p === b.root.author && r === d.root.author && round });
+    const a = await machine(t, '4', null, b.root, { native: true, start: holder.start, space: providerSpace });
+    Object.assign(b.service.packagedAccess, membership(() => a));
+    await pair(a, b, 'provider');
+    await listed(a, b.root);
+    const start = streamPath({ kind: records.host.name, id: d.id }, 'start-discovery');
+    const make = () => {
+      const iat = Date.now();
+      const request = { ...vectors.discover, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
+        audience: a.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
+      request.sig = sign(null, codec.signingBytes('Request', request), d.root.privateKey).toString('hex');
+      return request;
+    };
+    const send = request => signedPost(d, start, codec.canonical(request));
+    const request = make(), response = await send(request);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.status, 200, bytes.toString());
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, request, Date.now());
+    assert.deepEqual(reply.result.data, { items: [], cursor: null });
+    assert.equal(relay.mock.callCount(), 1);
+    const [packet, context] = relay.mock.calls[0].arguments;
+    assert.equal(context.sender, b.key);
+    assert.deepEqual(packet, owner.mock.calls.at(-1).arguments[0]);
+    assert.deepEqual(Buffer.from(await challenges.at(-1)), Buffer.from(codec.canonical(packet)));
+    assert.equal(verified.mock.callCount(), 1); // Only select needed mutual.
+    for (const m of [b, c]) noDispatch(m);
+
+    // Exercise A directly over the same authenticated transport, even past C's replay cache.
+    const { record, name, search } = codec.delegationTarget(request, a.id);
+    const accept = (value, sender = b) => sender.crossing.openStream({ owner: a.id }, record, name,
+      { method: 'POST', suffix: '', search, headers: { 'content-type': 'application/json' },
+        body: new Response(codec.canonical(value)).body, signal: new AbortController().signal });
+    await assert.rejects(accept(packet), { code: 'replay' });
+    const flip = sig => (sig[0] === '0' ? '1' : '0') + sig.slice(1);
+    for (const change of [{ sig: flip(packet.owner.sig) }, { dCert: c.cert }, { d: c.key }]) {
+      await assert.rejects(accept({ ...packet, owner: { ...packet.owner, ...change } }), { code: 'not_found' });
+      assert.ok(relay.mock.calls.at(-1).error);
+    }
+    const other = await machine(t, '5', null, b.root, { native: true, start: (await isolatedLoader({ host: {} })).start,
+      space: providerSpace });
+    Object.assign(discovery, membership(() => other));
+    await until(async () => {
+      await a.service.recordDirectoryHost.follow();
+      return a.service.callKernelHost.delegationKeyOf(other.id) === other.key;
+    }, 'other member');
+    await assert.rejects(accept(packet, other), { code: 'not_found' });
+    assert.equal(relay.mock.calls.at(-1).arguments[1].sender, other.key);
+    assert.equal(relay.mock.calls.at(-1).error.message, 'binding');
+    Object.assign(discovery, membership(() => b));
+    const refusedAtHolder = async () => {
+      const before = relay.mock.callCount();
+      const response = await send(make());
+      await response.arrayBuffer();
+      assert.notEqual(response.status, 200);
+      assert.equal(relay.mock.callCount(), before + 1);
+      assert.equal(relay.mock.calls.at(-1).error, undefined);
+    };
+    a.friends.block(d.key);
+    await refusedAtHolder();
+    a.friends.unblock(d.key);
+    const restored = await send(make());
+    assert.equal(restored.status, 200);
+    await restored.arrayBuffer();
+    round.closed = true;
+    await refusedAtHolder();
+    return;
+  }
   await ordinaryRecord(c, 'selected');
   assert.equal(open.mock.callCount(), 2);
   const old = original(c);
@@ -1385,7 +1463,7 @@ async function selection(t, linked, split, legacy = '') {
     assert.equal(d.open.mock.callCount(), 0);
     assert.equal(native.location.pendingCount(d.friends), 0);
 
-    // A separate native locate must stop at the missing activation-bound handoff.
+    // B verifies locate but does not yet serve it over the relay.
     const iat = Date.now();
     const locate = { ...vectors.locate, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
       audience: b.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
@@ -1395,25 +1473,22 @@ async function selection(t, linked, split, legacy = '') {
     const incomingRequest = t.mock.method(b.service.packagedAccess.wire, 'checkIncoming');
     const answer = t.mock.method(d.service.packagedAccess.wire, 'checkReply');
     const reply = await signedPost(d, streamPath({ kind: records.host.name, id: d.id }, 'start-discovery'), codec.canonical(locate));
-    assert.equal(reply.status, 409);
-    assert.equal((await reply.json()).error.code, 'handler_error');
-    await assert.rejects(forwarding, { code: 'unsupported', message: '当前好友登记缺少受限转交和开流能力' });
+    assert.equal(reply.status, 501);
+    assert.deepEqual(codec.decode('Failure', Buffer.from(await reply.arrayBuffer())),
+      { v: 1, profile: DISCOVERY, error: 'unsupported', effects: 'none' });
     assert.deepEqual(hops.mock.calls.slice(start).map(call => call.arguments[2]), ['select', 'forward-discovery']);
     assert.deepEqual(checked.mock.calls.at(-1).arguments[0], locate);
     const [packet, name, expected] = owner.mock.calls.at(-1).arguments;
     assert.equal(name, 'forward-discovery');
     codec.checkForward(packet, name, expected, Date.now());
     assert.deepEqual(packet.request, locate);
-    assert.equal(incomingRequest.mock.callCount(), 0);
+    assert.equal(incomingRequest.mock.callCount(), 1);
+    incomingRequest.mock.restore();
     assert.equal(answer.mock.callCount(), 0);
     assert.deepEqual(c.arrivals.at(-1), [streamPath(c.record, name), 'backend:' + d.id, undefined, undefined]);
     assert.equal(open.mock.callCount(), before + 1);
-    assert.equal(verified.mock.callCount(), checks + 1);
-    assert.equal(verified.mock.calls.at(-1).error, undefined);
-    const [proof, query, snapshot, evidence] = verified.mock.calls.at(-1).arguments;
-    codec.checkMutualProof(proof, query, snapshot, { ...evidence, requestHash: codec.digest(locate),
-      pending: codec.digest(query) }, Date.now());
-    assert.deepEqual(codec.decode('MutualQuery', Buffer.from(await challenges.at(-1))), query);
+    assert.equal(verified.mock.callCount(), checks);
+    assert.deepEqual(codec.decode('Forward', Buffer.from(await challenges.at(-1))), packet);
     assert.equal(receiver.location.pendingCount(c.friends), 0);
     assert.deepEqual(b.entered.filter(item => item.includes('/streams/')), Array(before + 1).fill('POST ' + path));
   }
