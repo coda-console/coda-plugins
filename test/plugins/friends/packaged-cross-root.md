@@ -52,6 +52,48 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 )
 ```
 
+### 撤下发现地址前后的普通好友记录
+
+插件起点 `3e5c8abab0a221334e58649dd01c8f5882f0097e`。本节独立复跑，用 Node 24、zsh 和上面的两条 npm ci，设置好 `BACKEND` 和 `PROTOCOL`。不加载历史四机钩子。
+
+```sh
+(
+  set -eo pipefail
+  d=$(mktemp -d)
+  trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
+  proto="$d/node_modules/@coda-console/protocol"
+  mkdir -p "$proto"
+  git -C "$BACKEND" archive d6c24a3b5d76c82db7065fcd0b623c098d208f4a backend | tar -x -C "$d"
+  git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
+  (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
+  ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
+  chmod -R a-w "$proto" "$d/backend"
+  f=test/plugins/friends/packaged-cross-root.mjs
+  CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 "$f"
+  for linked in C B; do
+    CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern="native mutual selection, link on $linked" "$f"
+  done
+  (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|holder discovery follows the original managed grant' test/access-grants.test.mjs test/packaged-ingress.test.mjs)
+  node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code' test/plugins/friends/view-page.test.mjs
+
+  mkdir -p "$d/plugins/friends" "$d/test/plugins/friends"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
+  printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
+  cp -R "$d/plugins/friends" "$d/plugins/receiver"
+  cp test/plugins/friends/packaged-{discovery,holder}.mjs "$d/test/plugins/friends/"
+  (cd "$d" && node --test --test-name-pattern='两端登记，空定位' test/plugins/friends/packaged-discovery.mjs)
+  (cd "$d" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
+)
+```
+
+**依赖**。用 `require.resolve('@coda-console/protocol/friend-packaged-access-v1')` 核对。仓根测试、随 friends 复制的工作进程依赖和归档 backend 各自从本级 node_modules 加载锁定版 6.72.0。跨根测试按绝对路径从只读协议归档取 6.73.0 的发现向量和注入宿主的校验器。上述同进程实验的两个插件副本没有自带依赖，向上解析到该归档。各处 Ajv 均为 8.20.0，协议归档通过软链接使用 friends 的副本。
+
+**跨根结果**。原无授权互认两例先通过。补测后全文件 6 例通过，C link 和 B link 单跑各 1 例通过。每种拓扑用两个临时个人根、机证、独立 SQLite 和一条接纳的 node/link 好友路径。两边的 other 经本机 friends 工作进程调用 `friends/social@1`。发送端 publish 经发件箱交给 `coda/accord@1`，以机证代个人根签署，走原目录分发和受控回环。接收端 other 经 records 读出 `local: false` 后，才比对两端签名原件，验签并核对来源通道、作者、机证、唯一受众、版本和正文。每次用普通类型 `x` 和新 ID，先查空，收到后由发送端 retract，等到对端同一查询为空。
+
+- 互认成功后 C 发给 B 一条。只撤 B 的发现地址，旧地址和新选路均被拒。绑定与双签轮次仍有效，C、B 各发一条新内容给对方，撤回均生效。恢复地址后旧地址仍无效。后续原关轮、重签及迟答拒绝另验。互认期间助手查权和业务派发均为零。
+- **逐条关闭另验**。同进程两端登记 2 例通过，D 分机和 D=C 都从空定位到一条提示，发现、翻页后撤回再定位为空。该组用签答和持有机替身。独立持有机 1 例和宿主原账 1 例通过，临时授权只开一行，关闭后即使旧提示还在也查不到该行，撤回后定位为空，重开换代。
+- **扫码另验**。宿主 ordinary scan 1 例通过，重复认领沿用原授权，普通响应不带好友条件。好友页扫码和二维码入口 23 例通过，使用页面桥替身。未用相机或实体双机。普通记录只证明好友定向分发，未发送真实私聊，未验证助手跨工作进程完整交接。
+
 ### C 发现按本机 Accord 复核已核销路径
 
 插件起点 `cc27003e`。按文首用只读宿主 `cd4d97e8`、协议 `880dd4ae`，先跑工作进程和四机，再跑需要临时导出图谱的独立向量。只读对照宿主 `dcd2d6b3` 的 `forwardProvider`、`mutual`、`deliverForward` 及 native 测试。没有修改宿主交接。

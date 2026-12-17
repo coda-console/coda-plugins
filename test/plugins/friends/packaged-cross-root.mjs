@@ -726,6 +726,36 @@ function sendRoute(c, route, owner = c.root) {
   } });
 }
 
+async function ordinaryRecord(sender, phase) {
+  const receiver = sender.peer;
+  const social = (m, name, input) => m.probe('social', { name, input }, 'other');
+  const key = { kind: 'x', id: randomUUID() };
+  const ref = { ...key, author: sender.root.author };
+  const read = async () => (await social(receiver, 'records', { ...ref, includeAudience: true })).records;
+  const body = { from: sender.node, phase }, audience = [receiver.root.author];
+  assert.deepEqual(await read(), []);
+  const result = await social(sender, 'publish', { ...key, body, audience });
+  assert.equal(result.state, 'synced');
+  assert.equal(result.author, ref.author);
+  const visible = await until(async () => {
+    const rows = await read();
+    return rows.length && rows;
+  }, 'ordinary record via friends/social@1');
+
+  // Only after the receiving plugin sees it, compare the signed originals at both ends.
+  const { node, record } = receiver.friends.directory.get(ref);
+  assert.equal(node, receiver.channel);
+  assert.deepEqual(record, sender.friends.get(ref).record);
+  assert.equal(verifyRecord(record).ok, true);
+  const { sig, cert, ...projection } = record;
+  assert.deepEqual(cert, sender.friends.certInfo().cert);
+  assert.deepEqual(projection, { ...ref, body, audience, version: result.version });
+  assert.deepEqual(visible, [{ ...projection, local: false }]);
+
+  assert.deepEqual(await social(sender, 'retract', key), { state: 'retracted', count: 1 });
+  await until(async () => (await read()).length === 0, 'ordinary record retracted at peer');
+}
+
 for (const linked of ['C', 'B']) test('native mutual selection, link on ' + linked, async t => {
   const c = await machine(t, '1', linked === 'C' ? 'to-b' : null);
   const b = await machine(t, '2', linked === 'B' ? 'to-c' : null);
@@ -807,12 +837,22 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
   const first = route(firstC.roundId);
   await select(first);
   await refuse(first);
+  assert.notEqual(c.root.author, b.root.author);
+  await ordinaryRecord(c, 'selected');
   assert.equal(open.mock.callCount(), 2);
   const old = original(c);
   await b.probe('withdraw', {});
   await until(() => !original(c), 'B address withdrawn');
   await assert.rejects(c.check(old));
   await refuse(route());
+  for (const m of [c, b]) {
+    const bound = m.friends.list().filter(row => row.bound);
+    assert.deepEqual(bound.map(row => [row.node, row.author, row.machine]), [[m.channel, m.peer.root.author, m.peer.key]]);
+    assert.equal(await m.probe('round', m.pair()), firstC.roundId);
+    await ordinaryRecord(m, 'withdrawn');
+  }
+  assert.ok(!firstC.signal.aborted && !firstB.signal.aborted);
+  await assert.rejects(c.check(old));
   assert.equal(open.mock.callCount(), 2);
   await b.publish();
   await candidate(c);
