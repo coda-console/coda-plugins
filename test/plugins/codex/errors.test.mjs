@@ -13,7 +13,7 @@ import { SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
 const fixture = fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
-test('startIsolatedAcp reports a pending writeback fault once, then explains -32000 with tokens as refresh failure', async t => {
+test('startIsolatedAcp reports a refresh rejection once and preserves the next generic authentication error', async t => {
   const root = await mkdtemp(join(tmpdir(), 'codex-lend-'));
   const entry = new URL('../../../plugins/codex/agent/sealed-entry.mjs', import.meta.url);
   const server = `
@@ -30,14 +30,14 @@ test('startIsolatedAcp reports a pending writeback fault once, then explains -32
     const launch = { command: process.execPath, args: ['--input-type=module', '-e', ${JSON.stringify(server)}],
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
     await startIsolatedAcp({ root: process.cwd(), workspace: '/workspace/view/ws', mounted: true, launch,
-      lend: { hasTokens: true, fault: '出借机写回 Codex 登录超时' } });`;
+      lend: { refreshError: new Error('服务端拒绝刷新（refresh_token_invalidated），请在出借机重新登录') } });`;
   const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} --input-type=module -e ${quote(script)}`,
     cwd: root, env: { HOME: root, CODEX_HOME: root } });
   t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
   const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
   const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.equal(init.error, undefined);
-  for (const message of ['出借机写回 Codex 登录超时', 'Codex 令牌刷新失败，请在出借机检查登录']) {
+  for (const message of ['服务端拒绝刷新（refresh_token_invalidated），请在出借机重新登录', '出借的 Codex 认证失败：Authentication required']) {
     const { error } = await request('session/new', { cwd: root, mcpServers: [] });
     assert.equal(error.code, -32603);
     assert.equal(error.message, message);

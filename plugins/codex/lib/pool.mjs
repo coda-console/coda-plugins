@@ -14,7 +14,7 @@ const MODEL = /^[\w.:/-]{1,64}$/;
 const plainModel = model => typeof model === 'string' && MODEL.test(model) && model.split('.').length < 3;
 // What crosses the pool's edge as a failure: one of the four kinds, made anew and said as the kind says it (whatever message the
 // error had stays behind); anything unrecognized is temporary.
-const fault = error => { const kind = faultOf(error) ?? new TransientError(); return new kind.constructor(undefined, { retryAfterMs: kind.retryAfterMs, resetAt: kind.resetAt }); };
+const fault = error => { const kind = faultOf(error) ?? new TransientError(); return new kind.constructor(undefined, kind); };
 
 export class AccountPool {
   #at; #now; #readQuota; #leaseTokens; #max; #quotaSlots; #ttl; #rateMs; #exhaustedMs;

@@ -39,7 +39,15 @@ export class Fault extends Error {
   toJSON() { return { code: this.code, message: this.constructor.text, retryAfterMs: this.retryAfterMs, resetAt: this.resetAt }; }
 }
 // A failure that only signing in again cures, of a managed account: its login missing, expired, unreadable or another's.
-export class SignInAgain extends Fault { static text = '账号登录已失效，请在「资源」重新登录该账号'; code = 'sign_in_again'; }
+export class SignInAgain extends Fault {
+  static text = '账号登录已失效，请在「资源」重新登录该账号';
+  code = 'sign_in_again';
+  constructor(message, { refreshCode } = {}) {
+    super(message);
+    if (['refresh_token_reused', 'refresh_token_expired', 'refresh_token_invalidated'].includes(refreshCode)) this.refreshCode = refreshCode;
+  }
+  toJSON() { return { ...super.toJSON(), ...this.refreshCode && { refreshCode: this.refreshCode } }; }
+}
 // A momentary rate limit (429).
 export class RateLimitError extends Fault { static text = '该账号暂时被限流，请稍后再试'; code = 'rate_limited'; }
 // A long window's quota used up; `resetAt` is when it comes back, an ISO time.
@@ -48,7 +56,7 @@ export class QuotaExhaustedError extends Fault { static text = '该账号的额�
 export class TransientError extends Fault { static text = 'Codex 暂时不可用，请稍后再试'; code = 'transient'; }
 
 const kinds = { sign_in_again: SignInAgain, rate_limited: RateLimitError, quota_exhausted: QuotaExhaustedError, transient: TransientError };
-export const faultFromJSON = ({ code, retryAfterMs, resetAt } = {}) => kinds[code] ? new kinds[code](undefined, { retryAfterMs, resetAt }) : null;
+export const faultFromJSON = ({ code, retryAfterMs, resetAt, refreshCode } = {}) => kinds[code] ? new kinds[code](undefined, { retryAfterMs, resetAt, refreshCode }) : null;
 
 // What a failure said, whole: its message, and what a reply of Codex's app-server kept of it (scripts/app-server.mjs).
 const data = error => error?.data && typeof error.data === 'object' && !Array.isArray(error.data) ? error.data : {};
@@ -69,8 +77,18 @@ export const needsSignIn = error => {
   if (error instanceof SignInAgain) return true;
   const status = statusOf(error);
   if (status !== undefined) return status === 401;
-  return /authentication required|not (logged|signed) in|unauthori[sz]ed|\b(?:status(?: code)?:? ?|http ?)401\b|\b401\s+unauthori[sz]ed\b|refresh_token_(reused|expired|invalidated)|token[^.]*\b(expired|invalid|revoked)\b|auth\.json|failed to (load|read) auth/i.test(said(error));
+  const text = said(error);
+  return /authentication required|not (logged|signed) in|unauthori[sz]ed|\b(?:status(?: code)?:? ?|http ?)401\b|\b401\s+unauthori[sz]ed\b|token[^.]*\b(expired|invalid|revoked)\b|auth\.json|failed to (load|read) auth/i.test(text) || !!refreshRejection(text);
 };
+
+// The pinned CLI translates OAuth codes into fixed diagnostics. Keep only the classification.
+export function refreshRejection(text) {
+  const code = text.match(/\brefresh_token_(?:reused|expired|invalidated)\b/)?.[0];
+  if (code) return code;
+  if (text.includes('your refresh token was already used')) return 'refresh_token_reused';
+  if (text.includes('your refresh token has expired')) return 'refresh_token_expired';
+  if (text.includes('your refresh token was revoked')) return 'refresh_token_invalidated';
+}
 
 const exhausted = /usage limit|quota exceeded/i;
 const limited = /\b429\b|rate.?limit|too many requests/i;
@@ -85,11 +103,10 @@ export function faultOf(error) {
   const quota = data(error).codexErrorInfo === 'usageLimitExceeded' || providerQuota.test(text) || exhausted.test(text);
   const exhaustedNow = () => new QuotaExhaustedError(undefined, { resetAt: quotaReset({ message: text }, data(error)) });
   const limitedNow = () => new RateLimitError(undefined, { retryAfterMs: suggestedWait(text) });
-  if (status === 401) return new SignInAgain();
+  if (needsSignIn(error)) return new SignInAgain(undefined, { refreshCode: refreshRejection(text) });
   if (status === 429) return quota ? exhaustedNow() : limitedNow();
   if (status >= 500 && status <= 599) return new TransientError();
   if (status !== undefined) return data(error).codexErrorInfo === 'usageLimitExceeded' ? exhaustedNow() : null;
-  if (needsSignIn(error)) return new SignInAgain();
   if (quota) return exhaustedNow();
   if (limited.test(text)) return limitedNow();
   if (transient.test(text)) return new TransientError();

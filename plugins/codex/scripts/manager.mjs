@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { withAccountHome } from './codex.mjs';
 import { multipleAccounts } from '../lib/config.mjs';
-import { SignInAgain, TransientError, faultOf, needsSignIn } from '../lib/errors.mjs';
+import { SignInAgain, TransientError, faultOf } from '../lib/errors.mjs';
 
 const ID = /^[a-f0-9]{64}$/;
 // Whether「多账号」is on: the plugin's settings as Coda hands them to its processes.
@@ -195,7 +195,10 @@ export async function withManagedAccount(account, work, at = paths(), options) {
 }
 // The failure of a renewal, as what it is: only a login Codex says is no good is `SignInAgain`; a limit, an exhausted quota, a
 // timeout, the network or anything not recognized is said as it is, and is not the login.
-const renewalFailure = error => needsSignIn(error) ? new SignInAgain(unavailable) : faultOf(error) ?? new TransientError();
+function renewalFailure(error) {
+  const fault = faultOf(error);
+  return fault instanceof SignInAgain ? new SignInAgain(unavailable, fault) : fault ?? new TransientError();
+}
 // What the account bridge hands to Codex, and nothing else.
 export const rpcTokens = ({ accessToken, chatgptAccountId, chatgptPlanType }) => ({ accessToken, chatgptAccountId, ...(chatgptPlanType ? { chatgptPlanType } : {}) });
 // Renew only when needed or explicitly requested after a rejected access token. Recheck under the lock so concurrent sessions do not

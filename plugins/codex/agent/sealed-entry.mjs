@@ -19,7 +19,7 @@ import { SignInAgain } from '../lib/errors.mjs';
 import { authOf, readAuth, rpcTokens } from '../scripts/manager.mjs';
 import { withAppServer } from '../scripts/app-server.mjs';
 import { TURNS, leased, renewedTokens, same, signInTokens, sourceOf } from './accounts.mjs';
-import { CodexLoginError, explainCodexError, reportedCodexFailures } from './errors.mjs';
+import { borrowedError, CodexLoginError, explainCodexError, reportedCodexFailures } from './errors.mjs';
 import { INSTRUCTIONS, codaDeveloperInstructions, instructedCodexThreads, sessionInstructions, settleInstructions, stageInstructions } from './instructions.mjs';
 import { hostCodexHome, prepareSealedRoot, readSealedCatalog } from './sealed-catalog.mjs';
 import { isolatedCommand, nativeCodex, packagedConfig } from './isolated-config.mjs';
@@ -76,6 +76,12 @@ export async function startSealed({ root: directory, createTools, label, hint })
   env.CODEX_CONFIG = JSON.stringify(providing);
   env.MODEL_PROVIDER = slot;
 
+  return startIsolatedAcp({ root, label, workspace, launch, tools: createTools(root),
+    models: new Set(entries.models.map(model => model.slug)),
+    ...isolatedLogin({ host, executable, config, slot, label, opensSignedOut: services.services.length > 0 }) });
+}
+
+export function isolatedLogin({ host, executable, config, slot, label, opensSignedOut = false, lend, renewEnv }) {
   function replaceAuth(file, text) {
     writeFileSync(`${file}.${process.pid}`, text, { mode: 0o600 });
     renameSync(`${file}.${process.pid}`, file);
@@ -87,7 +93,7 @@ export async function startSealed({ root: directory, createTools, label, hint })
       const root = prepareSealedRoot(scratch), copy = join(root, 'home');
       writeFileSync(join(copy, 'auth.json'), text, { mode: 0o600 });
       const plan = isolatedCommand({ executable, root, config });
-      await withAppServer(server => work(server, copy), { command: [plan.command, ...plan.args], env: plan.env, cwd: plan.cwd });
+      await withAppServer(server => work(server, copy), { command: [plan.command, ...plan.args], env: { ...plan.env, ...renewEnv }, cwd: plan.cwd });
       const { tokens, last_refresh } = readAuth(copy).auth, original = JSON.parse(text);
       if (tokens.access_token !== original.tokens?.access_token) write(JSON.stringify({ ...original, tokens, last_refresh }, null, 2));
     } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -195,9 +201,10 @@ export async function startSealed({ root: directory, createTools, label, hint })
   function signIn(connection, { method, params }) {
     let state = signedIn.get(connection);
     if (!state) signedIn.set(connection, state = { own: true, queue: Promise.resolve() });
-    if (method === 'thread/start' || method === 'thread/resume') state.own = params?.config?.model_providers?.[slot]?.requires_openai_auth === true;
+    if (slot && (method === 'thread/start' || method === 'thread/resume')) state.own = params?.config?.model_providers?.[slot]?.requires_openai_auth === true;
     if (method !== 'account/read' && !(state.own && SIGNED.has(method))) return;
     const next = state.queue.then(async () => {
+      if (lend) lend.refreshError = null;
       try {
         const selected = await accounts.selected();
         if (!selected) throw new SignInAgain(accounts.missing ?? '还没有选定账号，请在「资源」选择或登录一个');
@@ -209,22 +216,28 @@ export async function startSealed({ root: directory, createTools, label, hint })
         // Whose they are, should the login have been replaced since it was chosen (null when that cannot be told).
         Object.assign(state, { applied: 'instanceId' in lease ? { ...selected, instanceId: lease.instanceId } : selected, accountId: lease.tokens.chatgptAccountId ?? null, generation: lease.generation ?? null });
       } catch (error) {
-        throw new CodexLoginError(error, label);
+        throw new CodexLoginError(error, label, !!lend);
       }
     });
     state.queue = next.catch(() => {});
-    return services.services.length && !TURNS.includes(method) ? state.queue : next;
+    return opensSignedOut && !TURNS.includes(method) ? state.queue : next;
   }
 
-  return startIsolatedAcp({ root, label, workspace, launch, tools: createTools(root),
-    models: new Set(entries.models.map(model => model.slug)), ready: signIn, opensSignedOut: services.services.length > 0,
+  return { ready: signIn, opensSignedOut,
     // Renew only for the account the app-server was signed in to.
     async refresh(connection, params) {
       const state = signedIn.get(connection);
-      const renewed = await renewedTokens(accounts, { account: state?.applied, accountId: state?.accountId, generation: state?.generation }, params?.previousAccountId);
-      state.generation = renewed.generation;
-      return rpcTokens(renewed.tokens);
-    } });
+      try {
+        const renewed = await renewedTokens(accounts, { account: state?.applied, accountId: state?.accountId, generation: state?.generation }, params?.previousAccountId);
+        state.generation = renewed.generation;
+        return rpcTokens(renewed.tokens);
+      } catch (error) {
+        // The app-server may turn the callback error into a generic 401 at turn completion.
+        if (!lend) throw error;
+        lend.refreshError = new CodexLoginError(error, label, true);
+        throw lend.refreshError;
+      }
+    } };
 }
 
 // A mounted workspace has native tools and no reverse MCP services.
@@ -288,13 +301,12 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
   listen(line => {
     let message = parse(line);
     // Core maps -32000 to “未登录” during open. Preserve the lender's actual failure.
-    if (mounted && message?.error && (opening?.id === message.id || waits.asked.get(message.id)?.prompt)) {
-      if (runtime.lend.fault) {
-        message.error = { code: -32603, message: runtime.lend.fault };
-        runtime.lend.fault = null;
-      } else if (message.error.code === -32000 && runtime.lend.hasTokens) {
-        message.error = { ...message.error, code: -32603, message: 'Codex 令牌刷新失败，请在出借机检查登录' };
-      }
+    if (mounted && message?.error) {
+      const { fault, refreshError } = runtime.lend;
+      if ((fault || refreshError) && (opening?.id === message.id || waits.asked.get(message.id)?.prompt)) {
+        message.error = { code: -32603, message: fault ?? refreshError.message };
+        runtime.lend.refreshError = null;
+      } else message.error = borrowedError(message.error);
     }
     if (mounted && message?.method === 'session/request_permission') return say(message);
     // No file or terminal of the host's.

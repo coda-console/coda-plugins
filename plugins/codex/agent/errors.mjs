@@ -22,13 +22,27 @@ export function explainCodexError(message) {
 // bare 401 or 403 also cover a wrong API key or a missing permission, which logging in again does not mend, so they stay unmarked.
 const loginLost = /^Your access token could not be refreshed\b[^\n]*\bsign in again\b/;
 
+function borrowedReason(error, fault = faultOf(error)) {
+  const rejection = fault?.refreshCode;
+  if (rejection) return `服务端拒绝刷新（${rejection}），请在出借机重新登录`;
+  if (error.code === 'no_selection') return '出借机未选定可用的 Codex 账号，请在「资源」选择账号';
+  if (error.code === 'no_account') return '托管机未选定可用的 Codex 账号，请在托管机的「资源」选择账号';
+  if (error.code === 'sign_in_again') return '出借机的 Codex 账号已删除或登录不可用';
+  return error.message;
+}
+
+export function borrowedError(error) {
+  if (error.code !== -32000) return error;
+  return { ...error, code: -32603, message: `出借的 Codex 认证失败：${borrowedReason(error)}` };
+}
+
 // Failures while handing a login to the app-server happen before it receives the turn.
 export class CodexLoginError extends Error {
-  constructor(error, label = '封装 Codex') {
-    super(`${label} 没能登录 Codex 账号：${error.message}`);
+  constructor(error, label = '封装 Codex', borrowed = false) {
     const fault = faultOf(error), code = fault?.code ?? error.code;
+    super(borrowed ? `出借的 Codex 认证失败：${borrowedReason(error, fault)}` : `${label} 没能登录 Codex 账号：${error.message}`);
     let failure;
-    if (code === 'sign_in_again' || code === 'no_selection' || loginLost.test(error.message))
+    if (!borrowed && (code === 'sign_in_again' || code === 'no_selection' || loginLost.test(error.message)))
       failure = { kind: 'auth_required', login: 'Codex 账号' };
     else if (code === 'quota_exhausted')
       failure = { kind: code, ...(fault?.resetAt && { resetAt: fault.resetAt }) };
