@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -12,7 +14,7 @@ import { readLogin } from '../../plugins/antigravity/agent/sealed-runtime.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { projectInstructions, runLend } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
-import { codexAdapter, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
+import { codexAdapter, lendSession, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -127,7 +129,7 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
   t.mock.property(process, 'env', {});
   assert.throws(() => codexAdapter(), /仅供测试/);
   const f = await release(t, [ready, running, credential('codex-auth'), idle],
-    { version: { features: ['credentials', 'workspace'] } });
+    { version: { features: ['credentials', 'workspace', 'credential-writeback'] } });
   const auth = '{"tokens":{"access_token":"temporary-test"}}';
   await writeFile(join(f.directory, 'auth.json'), auth, { mode: 0o600 });
   process.env.CODA_CODEX_TEST_LEND = '1';
@@ -137,13 +139,15 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
   assert.deepEqual(manifest, f.launch.manifest);
   const result = await runCodex(adapter, { ...f.launch, manifest });
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }]);
+  const { revision } = await adapter.readCredential();
+  assert.ok(revision && Buffer.byteLength(revision) <= 256);
+  assert.deepEqual(await f.results(), [{ data: hash(auth), revision }, { idle: false }]);
   const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
   for (const name of ['approval_policy', 'sandbox_mode', 'include_permissions_instructions']) delete config[name];
   delete config.features.shell_tool;
   delete config.features.view_image;
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace'],
+    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'credential-writeback'],
     limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
     harness: { source: '/opt/test/codex', argv: ['app-server', ...cliArgs(config)],
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
@@ -153,8 +157,108 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },
     network: { tcpDefault: 'direct', tcp: { 'chatgpt.com:443': modelProxy, 'api.openai.com:443': modelProxy } },
-    credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json' }],
+    credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json', writeback: true, stagingPrefix: '.auth-' }],
   });
+});
+
+const encode = text => Buffer.from(text).toString('base64');
+const commit = (expectedRevision, data) => ({ id: 'codex-auth', version: 'v1', operationId: 'op1', expectedRevision, data });
+
+async function writableCodex(t, steps = []) {
+  const f = await release(t, [ready, running, ...steps],
+    { version: { features: ['credentials', 'workspace', 'credential-writeback'] } });
+  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1', CODEX_HOME: f.directory });
+  const states = [];
+  const adapter = codexAdapter({ source: '/opt/test/codex', report: state => states.push(state) });
+  return { ...f, adapter, states, path: join(f.directory, 'auth.json') };
+}
+
+test('Codex writes only valid JSON, advances the revision and rejects deletion and stale writes', async t => {
+  const { adapter, path } = await writableCodex(t);
+  assert.deepEqual(await adapter.readCredential(), { data: null });
+  const first = await adapter.commitCredential(commit(null, encode('{}')));
+  assert.equal(first.result, 'committed');
+  const data = encode('{"generation":2}');
+  const second = await adapter.commitCredential(commit(first.revision, data));
+  assert.equal(second.result, 'committed');
+  assert.notEqual(second.revision, first.revision);
+  assert.deepEqual(await adapter.readCredential(), { data, revision: second.revision });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal((await adapter.commitCredential(commit(second.revision, encode('{')))).result, 'rejected');
+  assert.deepEqual(await adapter.commitCredential(commit(second.revision, null)),
+    { result: 'rejected', reason: '借用会话不删除出借机登录' });
+  assert.equal(await readFile(path, 'base64'), data);
+  await writeFile(path, '{"generation":3}');
+  assert.deepEqual(await adapter.commitCredential(commit(second.revision, data)), { result: 'conflict' });
+  assert.deepEqual(await readJSON(path), { generation: 3 });
+});
+
+// Signal after acquiring the real locks. Only replace the file once the test releases the writer.
+async function writer(t, directory, both) {
+  const child = spawn('/usr/bin/python3', ['-IS', '-c', `
+import fcntl, os, sys
+if len(sys.argv) > 1:
+    first = open('auth.lock', 'a')
+    fcntl.flock(first, fcntl.LOCK_EX)
+second = open('auth.json.lock', 'a')
+fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+print('locked', flush=True)
+if sys.stdin.readline():
+    with open('.auth-writer', 'w') as f:
+        f.write('{"host":true}')
+    os.replace('.auth-writer', 'auth.json')
+`, ...both ? ['both'] : []], { cwd: directory });
+  t.after(() => child.stdin.end());
+  await once(child.stdout, 'data');
+  return child;
+}
+
+test('Codex re-reads under both locks after another process replaces the original', async t => {
+  const { adapter, directory, path, states } = await writableCodex(t);
+  await writeFile(path, '{}');
+  const { revision } = await adapter.readCredential();
+  const child = await writer(t, directory, true);
+  const pending = adapter.commitCredential(commit(revision, encode('{"guest":true}')));
+  const waiting = Symbol();
+  assert.equal(await Promise.race([pending, delay(200, waiting)]), waiting);
+  child.stdin.end('replace\n');
+  assert.deepEqual(await pending, { result: 'conflict' });
+  assert.match(states.at(-1).fault, /写回冲突/);
+  const latest = await adapter.readCredential();
+  assert.notEqual(latest.revision, revision);
+  assert.equal(latest.data, encode('{"host":true}'));
+});
+
+test('Codex reports a writeback conflict once and lets the next turn refresh without an ACP error reply', async t => {
+  const { adapter, path, states } = await writableCodex(t);
+  const session = lendSession();
+  await writeFile(path, '{}');
+  const { revision } = await adapter.readCredential();
+  await writeFile(path, '{"host":true}');
+  const data = encode('{"refreshed":true}');
+  assert.equal((await adapter.commitCredential(commit(revision, data))).result, 'conflict');
+  Object.assign(session.lend, states.at(-1));
+  const start = () => session.ready(null, { method: 'turn/start' });
+  assert.throws(start, /写回冲突/);
+  assert.doesNotThrow(start);
+  const latest = await adapter.readCredential();
+  assert.equal((await adapter.commitCredential(commit(latest.revision, data))).result, 'committed');
+  assert.equal(await readFile(path, 'base64'), data);
+});
+
+test('Codex answers credential.commit with a JSON-RPC error before the runner deadline on a busy second lock', async t => {
+  const f = await writableCodex(t, [{ ask: 'credential.commit', params: commit(null, encode('{}')) }]);
+  await writer(t, f.directory, false);
+  let start;
+  const result = await runCodex({ ...f.adapter, commitCredential(...args) {
+    start = performance.now();
+    return f.adapter.commitCredential(...args);
+  } }, f.launch);
+  assert.ok(performance.now() - start < 4500);
+  assert.equal(result.code, 0);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据写回失败' }]);
+  assert.match(f.states.at(-1).fault, /写回.*超时/);
+  assert.deepEqual(await f.adapter.readCredential(), { data: null });
 });
 
 test('idle requires silence, no partial frames and no open request in either direction, even for the same id', async t => {

@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createHttpsServer, request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -111,7 +111,7 @@ const codexOptions = {
   ...options, skip: options.skip || process.env.CODA_CODEX_TEST_LEND !== '1' && '需要 CODA_CODEX_TEST_LEND=1',
 };
 
-async function codex(t, commands, environment) {
+async function codex(t, commands, environment, refresh) {
   const key = 'sk-test-' + randomUUID();
   const f = await fixture(t, environment);
   const model = await fakeResponses(t, ['gpt-5.4'], () => {
@@ -119,6 +119,7 @@ async function codex(t, commands, environment) {
     if (typeof cmd !== 'string') return cmd;
     return { name: 'exec_command', arguments: { cmd, login: false, ...!environment && { shell: '/bin/bash' } } };
   }, {
+    ...refresh && { '/oauth/token': refresh },
     '/backend-api/codex/analytics-events/events': {},
     '/backend-api/wham/settings/user': {},
     '/backend-api/wham/accounts/check': { account_ordering: ['offline'],
@@ -129,9 +130,16 @@ async function codex(t, commands, environment) {
     t.diagnostic(JSON.stringify(paths));
     const allowed = ['POST /v1/responses', 'GET /backend-api/wham/accounts/check',
       'GET /backend-api/wham/settings/user', 'POST /backend-api/codex/analytics-events/events'];
+    if (refresh !== undefined) allowed.push('POST /oauth/token');
     assert.deepEqual(paths.filter(path => !allowed.includes(path)), []);
   });
-  const proxy = await server(t, (req, res) => model.server.emit('request', req, res), f.root);
+  const proxy = await server(t, (req, res) => {
+    if (refresh === false && req.url === '/oauth/token') {
+      model.seen.push({ method: req.method, path: req.url });
+      return res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'refresh_token_expired' } }));
+    }
+    model.server.emit('request', req, res);
+  }, f.root);
   await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
   const connect = () => f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: proxy,
     CODA_CODEX_TEST_TLS_ROOTS: join(f.root, 'ca.pem'),
@@ -146,13 +154,103 @@ async function codex(t, commands, environment) {
   return { f, key, model, connect, init, session, close };
 }
 
+function chatgptTokens(seconds, refresh) {
+  const jwt = claims => 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
+  const access = jwt({ exp: Math.floor(Date.now() / 1000) + seconds, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline', chatgpt_plan_type: 'pro' } });
+  return { access_token: access, id_token: jwt({ email: 'offline@example.com' }), refresh_token: refresh, account_id: 'offline' };
+}
+
+function login(f, tokens) {
+  return writeFile(join(f.root, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(), tokens }));
+}
+
+test('Codex adapter saves a rotated refresh token from a local HTTPS service without Layer', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-refresh-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.mock.property(process, 'env', { ...process.env, CODA_CODEX_TEST_LEND: '1', CODEX_HOME: root, HOME: root });
+  await login({ root }, chatgptTokens(-3600, 'old'));
+  const address = await server(t, async (req, res) => {
+    const body = JSON.parse(await text(req));
+    if (body.refresh_token !== 'old') return res.writeHead(401).end();
+    res.end(JSON.stringify(chatgptTokens(3600, 'rotated')));
+  }, root);
+  const adapter = codexAdapter({ source: '/opt/test/codex' });
+  const { data, revision } = await adapter.readCredential();
+  const auth = JSON.parse(Buffer.from(data, 'base64'));
+  const req = request('https://' + address + '/oauth/token', {
+    method: 'POST', ca: await readFile(join(root, 'ca.pem')), servername: 'model.layer.test',
+  });
+  req.end(JSON.stringify({ grant_type: 'refresh_token', refresh_token: auth.tokens.refresh_token }));
+  const [response] = await once(req, 'response');
+  assert.equal(response.statusCode, 200);
+  auth.tokens = JSON.parse(await text(response));
+  const reply = await adapter.commitCredential({ id: 'codex-auth', version: 'v1', operationId: 'rotate',
+    expectedRevision: revision, data: Buffer.from(JSON.stringify(auth)).toString('base64') });
+  assert.equal(reply.result, 'committed');
+  assert.equal(JSON.parse(await readFile(join(root, 'auth.json'))).tokens.refresh_token, 'rotated');
+});
+
+test('Codex refreshes an expired login over HTTPS and writes the rotated refresh token back through Layer', codexOptions, async t => {
+  const rotated = chatgptTokens(3600, 'rotated');
+  const { f, model, connect, init, session, close } = await codex(t, [], undefined, rotated);
+  await login(f, chatgptTokens(-3600, 'old'));
+  const app = connect();
+  await app.ask('initialize', init);
+  const { sessionId } = await app.ask('session/new', session);
+  const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'offline' }] });
+  assert.equal(reply.stopReason, 'end_turn');
+  await close(app);
+  assert.deepEqual(model.requests.filter(r => r.path === '/oauth/token').map(r => JSON.parse(r.text).refresh_token), ['old']);
+  assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + rotated.access_token));
+  assert.deepEqual(JSON.parse(await readFile(join(f.root, 'auth.json'))).tokens, rotated);
+});
+
+test('Codex reports a refresh writeback timeout to the project without requesting login', codexOptions, async t => {
+  const { f, connect, init, session } = await codex(t, [], undefined, chatgptTokens(3600, 'guest'));
+  await login(f, chatgptTokens(-3600, 'old'));
+  const holder = spawn('/usr/bin/python3', ['-IS', '-c', `
+import fcntl, sys
+lock = open('auth.lock', 'a')
+fcntl.flock(lock, fcntl.LOCK_EX)
+print('ready', flush=True)
+sys.stdin.read()
+`], { cwd: f.root });
+  t.after(() => holder.stdin.end());
+  await once(holder.stdout, 'data');
+  const app = connect();
+  await app.ask('initialize', init);
+  app.send({ id: 2, method: 'session/new', params: session });
+  const { error } = await app.until(frame => frame.id === 2);
+  assert.equal(error.code, -32603);
+  assert.match(error.message, /写回.*超时/);
+  assert.doesNotMatch(error.message, /未登录/);
+});
+
+test('Codex still requests login when auth.json is missing', codexOptions, async t => {
+  const { f, connect, init, session } = await codex(t, []);
+  await rm(join(f.root, 'auth.json'));
+  const app = connect();
+  await app.ask('initialize', init);
+  app.send({ id: 2, method: 'session/new', params: session });
+  const { error } = await app.until(frame => frame.id === 2);
+  assert.equal(error.code, -32000);
+});
+
+test('Codex reports Layer preflight failures to the project', codexOptions, async t => {
+  const { f, init } = await codex(t, []);
+  const app = f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1',
+    CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: '0'.repeat(64) });
+  app.send({ id: 1, method: 'initialize', params: init });
+  const { error } = await app.until(frame => frame.id === 1);
+  assert.equal(error.code, -32603);
+  assert.match(error.message, /出借运行器制品清单摘要不符/);
+});
+
 test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins or apps', codexOptions, async t => {
   const { f, model, connect, init, session, close } = await codex(t, []);
   // An API key alone does not exercise ChatGPT's account plugin discovery.
-  const jwt = claims => 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
-  const access = jwt({ exp: Math.floor(Date.now() / 1000) + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline', chatgpt_plan_type: 'pro' } });
-  await writeFile(join(f.root, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
-    tokens: { access_token: access, id_token: jwt({ email: 'offline@example.com' }), refresh_token: 'fake', account_id: 'offline' } }));
+  const tokens = chatgptTokens(3600, 'fake');
+  await login(f, tokens);
   const app = connect();
   await app.ask('initialize', init);
   const { sessionId } = await app.ask('session/new', session);
@@ -163,7 +261,7 @@ test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins 
   assert.ok(catalog.models.some(model => model.shell_type === 'unified_exec' && model.apply_patch_tool_type === 'freeform'));
   assert.ok(catalog.models.every(model => model.tool_mode === 'direct'));
   assert.ok(model.seen.some(req => req.path === '/backend-api/wham/accounts/check'));
-  assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + access));
+  assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + tokens.access_token));
 });
 
 test('Codex cold starts a new Layer process and resumes the conversation without snapshots', codexOptions, async t => {
@@ -293,20 +391,16 @@ test('Codex isolated ACP resumes, asks for manual approval and cancels a turn', 
   await close(app);
 });
 
-test('Codex isolated ACP reports an expired ChatGPT login on read-only auth.json', codexOptions, async t => {
-  const { f, connect, init, session, model } = await codex(t, []);
-  const claims = { exp: 1, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline' } };
-  const token = 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
-  const auth = JSON.stringify({ tokens: { access_token: token, refresh_token: 'fake' } });
-  await writeFile(join(f.root, 'auth.json'), auth);
+test('Codex reports a rejected token refresh without masking it as missing login', codexOptions, async t => {
+  const { f, connect, init, session, model } = await codex(t, [], undefined, false);
+  await login(f, chatgptTokens(-3600, 'expired'));
   const app = connect();
   await app.ask('initialize', init);
   app.send({ method: 'session/new', id: 2, params: session });
   const { error } = await app.until(frame => frame.id === 2);
-  assert.equal(error?.code, -32000, JSON.stringify(error));
-  assert.match(error.message, /auth.json 只读，无法续期/);
-  assert.equal(await readFile(join(f.root, 'auth.json'), 'utf8'), auth);
-  assert.equal(model.requests.length, 0);
+  assert.ok(model.seen.some(req => req.path === '/oauth/token'));
+  assert.equal(error.code, -32603);
+  assert.match(error.message, /令牌刷新失败/);
 });
 
 for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, parks a live connection and resumes without restart (${environment?.platform ?? 'legacy'})`, options, async t => {
