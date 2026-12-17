@@ -17,8 +17,8 @@ function requireThat(ok, code = 'forbidden') {
   if (!ok) throw failure(code);
 }
 
-function supports(record, id, machine, streams) {
-  return isUuid(id) && record?.kind === KIND && isUuid(record.id) && record.owner === id && record.machine === machine
+function supports(record, id, machine, streams, kind = KIND) {
+  return isUuid(id) && record?.kind === kind && isUuid(record.id) && record.owner === id && record.machine === machine
     && record.profile === PROFILE && record.enabled === true
     && streams.every(name => record.streams?.[name]?.shape === 'http' && record.streams[name].subprotocol === 'friend-packaged-access/1');
 }
@@ -28,6 +28,18 @@ function activeRound(facts, r, p, requested) {
   requireThat(round.state === 'active' && round.roundId === requested);
   return round.roundId;
 }
+
+// B 也用同一份认证绑定、实际记录及流版本判断。开流能力只在出站侧要求。
+export function matchesPeer({ node, mode, linkId, scope, peerNode, machine, bound, author }, peer, local, streams) {
+  if (bound !== true || !peerNode || !scope || scope === '.' || scope === '..' || (mode === 'node' ? node !== 'node:' + peerNode
+    : mode !== 'link' || !linkId || node !== 'link:' + linkId)) return false;
+  return peer?.mutual === true && peer.online === true && peer.channel === node && peer.scope === scope
+    && peer.endpoint === peerNode && peer.machine === machine && peer.root === author
+    && peer.localKey === local.key && peer.localRoot === local.root && supports(peer.record, peer.id, machine, streams);
+}
+
+export const isWrite = action => ['create', 'send', 'apply', 'view-open', 'view-close'].includes(action);
+export { KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound };
 
 // 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
 export function receiverPaths({ source, local, members, accord, peers, synced }, facts, stream, request) {
@@ -49,15 +61,12 @@ export function receiverPaths({ source, local, members, accord, peers, synced },
   const roundId = activeRound(facts, r, p, request.roundId);
   const expected = { r, p, roundId, d: sender.key, c, space };
   const paths = [];
-  for (const { node, mode, linkId, scope, peerNode, machine: b, bound } of channels) {
-    if (bound !== true || !isAuthor(b) || [r, p, c, sender.key].includes(b) || blocked.some(row => row.author === b)) continue;
+  for (const channel of channels) {
+    const { node, scope, machine: b } = channel;
+    if (!isAuthor(b) || [r, p, c, sender.key].includes(b) || blocked.some(row => row.author === b)) continue;
     if (stream.name !== 'select' && b !== request.b) continue;
-    if (!peerNode || !scope || scope === '.' || scope === '..' || (mode === 'node' ? node !== 'node:' + peerNode
-      : mode !== 'link' || !linkId || node !== 'link:' + linkId)) continue;
     const peer = peers.find(one => one.channel === node && one.scope === scope);
-    if (peer?.mutual !== true || peer.online !== true || peer.endpoint !== peerNode || peer.machine !== b
-      || peer.root !== p || peer.localKey !== c || peer.localRoot !== r || typeof peer.openStream !== 'function'
-      || !supports(peer.record, peer.id, b, OUTBOUND)) continue;
+    if (!matchesPeer(channel, peer, local, OUTBOUND) || typeof peer.openStream !== 'function') continue;
     paths.push({ node, scope, peer, expected: { ...expected, b } });
   }
   return paths;
@@ -96,6 +105,10 @@ export async function forward({ node, scope, peer }, name, bytes, signal) {
   const response = await peer.openStream({ kind: 'coda/accord@1', id: 'local' }, 'friend', {
     method: 'POST', suffix: '/' + path + '/streams/' + incoming, headers: JSON_HEADERS, body: bytes, signal,
   });
+  return readResponse(response, signal);
+}
+
+export async function readResponse(response, signal) {
   requireThat(response.status === 200 || !response.ok, 'invalid');
   const body = await readEntity(response, signal, response.ok ? 524288 : LIMIT);
   return { status: response.status, body };
@@ -152,7 +165,7 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
       timer = setTimeout(expire, deadline - now());
       consume(owner, time);
       const cancelled = once(signal, 'abort');
-      function beforeReturn() {
+      function checkRound() {
         activeRound(facts, r, p, roundId);
         current();
       }
@@ -162,13 +175,13 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
         current();
         const answer = { ...selected, sig };
         protocol.checkSelected(answer, request, now());
-        beforeReturn();
+        checkRound();
         return new Response(protocol.canonical(answer), { headers: JSON_HEADERS });
       }
       const bytes = Buffer.from(protocol.canonical(request));
-      current();
+      checkRound();
       sent = true;
-      uncertainWrite = ['create', 'send', 'apply', 'view-open', 'view-close'].includes(request.command.action);
+      uncertainWrite = isWrite(request.command.action);
       const response = await Promise.race([forward(path, stream.name, bytes, signal), cancelled]);
       current();
       const { status, body } = response;
@@ -181,14 +194,14 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
         protocol.decode('Failure', body);
         if (uncertainWrite) throw failure('unknown');
       }
-      beforeReturn();
+      checkRound();
       if (success) last.set(memo, { roundId, node: path.node, scope: path.scope, b: expected.b });
       return new Response(body, { status, headers: JSON_HEADERS });
     } catch (error) {
       if (uncertainWrite) throw failure('unknown', 'unknown');
       if (now() >= deadline || end.signal.aborted) throw failure('timeout');
       if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');
-      if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'gateway_unreachable'].includes(error?.code))
+      if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'gateway_unreachable', 'holder_offline', 'unconfirmed'].includes(error?.code))
         throw failure(error.code);
       throw failure(sent ? 'gateway_unreachable' : 'invalid');
     } finally {
