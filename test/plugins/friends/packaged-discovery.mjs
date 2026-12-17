@@ -35,7 +35,7 @@ const link = (author, machine) => ({ author, machine, bound: true, certified: tr
 const accord = { spec: { author: p }, status: { blocked: [], friends: [link(r, c)], certificate: { root: p, key: b, active: true } } };
 
 // 原图谱服务和临时 SQLite。宿主仅把单跳图谱流接到对应好友的服务。
-function host(t, author = p, machine = b, owner = full.target.sender) {
+export function host(t, author = p, machine = b, owner = full.target.sender, protocols) {
   const state = mkdtempSync(join(tmpdir(), 'friends-discovery-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const handle = () => ({ dispose() {} });
@@ -47,8 +47,11 @@ function host(t, author = p, machine = b, owner = full.target.sender) {
     ready: ready.promise, async replace(type) { if (type === 'friends/agent-lending@1') ready.resolve(); },
     handle, self: { handle }, views: { register: handle }, protocols: { register: handle },
     get: async () => null, list: async () => [], delete: async () => {},
-    async put(ref) {
-      if (ref.kind === kind) record = { kind, owner, id: randomUUID() };
+    async put(ref, value) {
+      if (ref.kind === kind) {
+        record = { kind, owner, id: randomUUID() };
+        if (protocols) protocols.put({ kind, id: record.id, ...value }, 'friends', ref.key);
+      }
       return ref.kind === kind ? record : {};
     },
     async watch(type, cb) {
@@ -80,8 +83,9 @@ function host(t, author = p, machine = b, owner = full.target.sender) {
   };
 }
 
-async function pair(t, api, receiver, provider, machine, origin) {
-  const other = origin ?? host(t);
+export async function pair(t, api, receiver, provider, machine, origin, anchor) {
+  const p = provider.author, b = (anchor ?? accord).status.certificate.key;
+  const other = origin ?? host(t, receiver.author, machine);
   const sync = origin ? client.graphSync : createGraphSync(other, { dir: other.plugin.state });
   if (!origin) {
     await sync.start();
@@ -94,25 +98,17 @@ async function pair(t, api, receiver, provider, machine, origin) {
   await other.push(author, receiver);
   api.peers.set(author, other.endpoint);
   await api.push(p, provider);
-  graphSync.onAccord({ entry: { ...accord, status: { ...accord.status,
+  graphSync.onAccord({ entry: anchor ?? { ...accord, status: { ...accord.status,
     friends: [...api.peers.keys()].map(root => link(root, root === r ? c : machine)) } } });
   await graphSync.sync();
-  assert.equal(friendRounds().current(p, author, machine)?.roundId, roundId);
+  assert.equal(friendRounds().current(p, author, machine)?.roundId, receiver.body.roundId);
 }
 
-async function setup(t, origin) {
-  let now = full.now;
-  t.mock.method(Date, 'now', () => now);
-  const api = host(t);
-  await activate(api);
-  t.after(async () => { await stop(); deactivate(); });
-  graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
-  await api.ready;
-  await pair(t, api, full.manage.receiver, full.manage.provider, c, origin);
+export async function registerProvider(t, api, key) {
   const handoff = new WeakMap(), used = new Set();
   const signLocated = t.mock.fn(answer => {
     assert.equal(answer.result.action, 'locate');
-    return signed('Reply', answer, keys.b).sig;
+    return signed('Reply', answer, key).sig;
   });
   const consumeLocate = t.mock.fn(({ audience, r, proofId }) => {
     const key = audience + r + proofId;
@@ -127,6 +123,25 @@ async function setup(t, origin) {
   } };
   await start(api, capabilities);
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
+  function delivery(name, value, evidence, ctx = {}, body = canonical(value)) {
+    const req = new Request('http://local/', { method: 'POST', headers, body });
+    handoff.set(req, evidence);
+    return () => api.handlers.get(name)(req, { record: api.record, signal: live(), ...ctx });
+  }
+  const send = (...args) => delivery(...args)();
+  return { capabilities, delivery, send, signLocated, consumeLocate };
+}
+
+async function setup(t, origin) {
+  let now = full.now;
+  t.mock.method(Date, 'now', () => now);
+  const api = host(t);
+  await activate(api);
+  t.after(async () => { await stop(); deactivate(); });
+  graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
+  await api.ready;
+  await pair(t, api, full.manage.receiver, full.manage.provider, c, origin);
+  const { capabilities, delivery, send, signLocated, consumeLocate } = await registerProvider(t, api, keys.b);
   const local = { id: api.record.owner, key: b, root: p, space, cert: f.selected.bCert,
     record: gateway(api.record.owner, b, api.record.id) };
   const member = { id, key: a, root: p, space, cert: hint.aCert, profile, enabled: true,
@@ -141,12 +156,6 @@ async function setup(t, origin) {
   const openAccept = t.mock.fn(() => json(f.discovered));
   const inbound = value => ({ local, accord, peer, signal: live(), openAccept,
     source: { origin: 'friend', friend, consumedRequestHash: digest(value) } });
-  function delivery(name, value, evidence, ctx = {}, body = canonical(value)) {
-    const req = new Request('http://local/', { method: 'POST', headers, body });
-    handoff.set(req, evidence);
-    return () => api.handlers.get(name)(req, { record: api.record, signal: live(), ...ctx });
-  }
-  const send = (...args) => delivery(...args)();
   const enter = (value, evidence = inbound(value), ctx) => send('incoming-discovery', value, evidence, ctx);
   const offer = (value = hint, evidence = management) => send('hint', value, evidence);
   async function locate(value = request(f.locate), evidence) {

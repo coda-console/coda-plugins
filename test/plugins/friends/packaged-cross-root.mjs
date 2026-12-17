@@ -1,6 +1,6 @@
 // Opt in with the read-only backend and protocol archives in packaged-cross-root.md.
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -97,6 +97,12 @@ async function machine(t, name, link, root = generateIdentity()) {
               catch (error) { refused[name] = error.code; }
             }
             return refused;
+          });
+          probe('ordinary', async ({ record, name, method, suffix, search, body, delegateFriend }) => {
+            try {
+              await coda.openStream(record, name, { method, suffix, search, body, delegateFriend,
+                headers: { 'content-type': 'application/json' } });
+            } catch (error) { return error.code; }
           });
           probe('missing', async () => { await last.dispose(); return {}; });
           probe('deactivate', async () => { await deactivate(); return {}; });
@@ -868,5 +874,36 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
     nonces.add(query.nonce);
   }
   assert.equal(nonces.size, 4);
+  // A signed business Request on the very same live friend path is not a mutual challenge.
+  const iat = Date.now();
+  const value = { ...vectors.discover, r: c.root.author, p: b.root.author, d: c.key, c: c.key, b: b.key,
+    audience: generateIdentity().author, roundId: fresh.roundId, iat, exp: iat + 30000 };
+  value.sig = sign(null, codec.signingBytes('Request', value), c.root.privateKey).toString('hex');
+  const target = codec.delegationTarget(value, randomUUID());
+  const body = codec.canonical(value), host = b.service.packagedAccess;
+  const decode = t.mock.method(host.wire, 'decodeMutualQuery');
+  const source = t.mock.method(b.friends, 'delegationSource');
+  const reads = [], discovery = host.discovery;
+  host.discovery = input => discovery({ ...input, async read() {
+    const raw = await input.read();
+    reads.push(raw);
+    return raw;
+  } });
+  await binding(c, 'outgoing', true, async ({ peer }, signal) => {
+    codec.checkIncoming(value, 'incoming-discovery', { ...value, friend: inbound(b) }, Date.now());
+    await assert.rejects(dial(peer, { kind: KIND, id: b.record.id }, 'incoming-discovery', {
+      method: 'POST', suffix: '', search: '', headers: { 'content-type': 'application/json' },
+      body: new Response(body).body, signal,
+    }), { code: 'not_found' });
+  });
+  assert.deepEqual(reads, [Buffer.from(body)]);
+  assert.equal(decode.mock.callCount(), 0);
+  assert.equal(source.mock.callCount(), 0);
+  assert.equal(b.open.mock.callCount(), 0);
+  const entrance = t.mock.method(b.service.providers.pluginHost, 'answerStream');
+  assert.equal(await b.probe('ordinary', { ...target, body, delegateFriend: target.record.id }), 'forbidden');
+  assert.equal(entrance.mock.callCount(), 0);
+  assert.equal(await b.probe('ordinary', { ...target, body }), 'not_found');
+  assert.equal(entrance.mock.callCount(), 1);
   for (const m of [c, b]) noDispatch(m);
 });
