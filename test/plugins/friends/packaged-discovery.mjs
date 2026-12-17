@@ -305,8 +305,11 @@ for (const cause of ['续租', '撤回', '失联', '关轮', '解绑', '换根',
   });
   const pending = x.enter(f.discover);
   const signal = await opened.promise;
-  if (cause === '撤回' || cause === '续租')
-    await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: cause === '撤回' ? 'withdraw' : 'offer' }, keys.a));
+  if (cause === '撤回') await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a));
+  if (cause === '续租') {
+    await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a), { ...x.management, leaseSignal: live() });
+    x.lease.abort();
+  }
   if (cause.endsWith('到期')) {
     x.tick();
     t.mock.timers.tick(1);
@@ -643,6 +646,95 @@ for (const value of [f.locate, f.discover]) {
   });
 }
 
+function replacement(x) {
+  const cert = signed('Cert', { ...hint.aCert, until: hint.aCert.until + 1000 }, keys.p);
+  const value = signed('Hint', { ...hint, aCert: cert, iat: x.tick() }, keys.a);
+  wire.checkCert(hint.aCert, p, a, Date.now());
+  wire.checkHint(value, { profile, r, p, roundId, b, a }, Date.now());
+  const evidence = { ...x.management, members: [{ ...x.member, cert: { ...cert } }], leaseSignal: live() };
+  return { value, evidence };
+}
+
+async function replaceCertificate(x) {
+  const { value, evidence } = replacement(x);
+  const ack = wire.decode('HintAck', await (await x.offer(value, evidence)).bytes());
+  assert.equal(ack.hintHash, digest(value));
+  assert.equal(x.lease.signal.aborted, false);
+  return value;
+}
+
+test('B 同钥换证立即取消在途发现，换回原证也不收晚答', async t => {
+  const x = await setup(t);
+  await x.offer();
+  const opened = Promise.withResolvers(), response = Promise.withResolvers();
+  x.openAccept.mock.mockImplementationOnce((record, name, options) => {
+    opened.resolve(options.signal);
+    return response.promise;
+  });
+  const pending = x.enter(f.discover);
+  const signal = await opened.promise;
+  const current = await replaceCertificate(x);
+  assert.equal(signal.aborted, true);
+  const rejected = assert.rejects(pending, { code: 'cancelled' });
+  x.lease.abort();
+  assert.deepEqual(await x.locate(), [current]);
+  const value = request(f.discover);
+  const reply = signed('Reply', { ...f.discovered, requestHash: digest(value) }, keys.a);
+  x.openAccept.mock.mockImplementation(() => json(reply));
+  assert.deepEqual(await (await x.enter(value)).json(), reply);
+  await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a), { ...x.management, leaseSignal: live() });
+  response.resolve(json(f.discovered));
+  await rejected;
+  assert.equal(x.openAccept.mock.callCount(), 2);
+});
+
+for (const value of [f.locate, f.discover]) test('B 同钥换证拒读原正文 ' + value.command.action, async t => {
+  const x = await setup(t);
+  await x.offer();
+  const response = await x.enter(value);
+  assert.equal(response.bodyUsed, false);
+  await replaceCertificate(x);
+  await assert.rejects(response.bytes(), { code: 'cancelled' });
+});
+
+test('B 拒绝换证提示不影响原租约和待读正文', async t => {
+  const x = await setup(t);
+  const current = signed('Hint', { ...hint, iat: x.tick() }, keys.a);
+  await x.offer(current);
+  const response = await x.enter(f.discover);
+  const { value, evidence } = replacement(x);
+  await assert.rejects(x.offer(value, x.management));
+  await assert.rejects(x.offer(value, { ...evidence, source: { ...evidence.source, origin: 'friend' } }));
+  await assert.rejects(x.offer(signed('Hint', value, keys.b), evidence));
+  const cert = signed('Cert', value.aCert, keys.r);
+  await assert.rejects(x.offer(signed('Hint', { ...value, aCert: cert }, keys.a),
+    { ...evidence, members: [{ ...x.member, cert }] }));
+  for (const iat of [hint.iat, current.iat])
+    await assert.rejects(x.offer(signed('Hint', { ...value, iat }, keys.a), evidence), { code: 'conflict' });
+  assert.deepEqual(await x.locate(), [current]);
+  assert.equal(await response.text(), canonical(f.discovered));
+  x.lease.abort();
+  assert.deepEqual(await x.locate(), []);
+});
+
+test('B 同钥换证不打断同轮另一持有机的发现', async t => {
+  const x = await setup(t);
+  await x.offer();
+  const { local, member, management } = x;
+  const self = { ...member, key: b, id: local.id, cert: local.cert,
+    record: { ...member.record, machine: b, owner: local.id, id: local.id } };
+  const same = signed('Hint', { ...hint, a: b, aCert: local.cert }, keys.b);
+  await x.offer(same, { ...management, source: { ...management.source, key: b, id: local.id },
+    members: [self], leaseSignal: live() });
+  const value = request(f.discover, { audience: b });
+  const reply = signed('Reply', { ...f.discovered, audience: b, requestHash: digest(value) }, keys.b);
+  x.openAccept.mock.mockImplementation(() => json(reply));
+  const response = await x.enter(value);
+  const current = await replaceCertificate(x);
+  assert.deepEqual(await x.locate(), [current, same]);
+  assert.equal(await response.text(), canonical(reply));
+});
+
 test('B 待读期间正常续租、另一人的撤回不影响本次原文和空定位', async t => {
   const x = await setup(t);
   const { other } = await anotherFriend(t, x.api);
@@ -699,6 +791,18 @@ test('B 拉取时复核提示期限，不等定时器触发', async t => {
   x.tick();
   await assert.rejects(located.bytes());
   await assert.rejects(discovered.bytes());
+});
+
+test('B 同证续租不延长已签定位期限', async t => {
+  const x = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await x.offer(signed('Hint', { ...hint, exp: full.now + 2 }, keys.a));
+  const response = await x.enter(f.locate);
+  const renewal = signed('Hint', { ...hint, iat: x.tick() }, keys.a);
+  await x.offer(renewal, { ...x.management, leaseSignal: live() });
+  x.tick();
+  await assert.rejects(response.bytes(), { code: 'timeout' });
+  assert.deepEqual(await x.locate(), [renewal]);
 });
 
 test('B 读完、取消或无人读取到签答截止均释放本次委托', async t => {

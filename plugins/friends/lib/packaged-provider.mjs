@@ -12,7 +12,7 @@ const accept = ['accept-discovery', 'accept-use'];
 const index = ({ r, p, roundId, b }, space) => JSON.stringify([space, r, p, roundId, b]);
 
 // 水位与有效定位分开。即使撤回先到，也要挡住尚可能有效的旧包。
-function directory(now) {
+function directory(now, protocol) {
   const groups = new Map();
   let size = 0;
 
@@ -43,8 +43,10 @@ function directory(now) {
       size--;
     }, hint.iat + 60000 - now()).unref();
 
-    // 同一持有机正常续租不打断在途请求。撤回、失联或定位变化须中止旧委托。
-    if (row.offer && (hint.state === 'withdraw' || row.offer.id !== id || row.offer.until <= now())) row.offer.stop();
+    // 发现档同钥换证也须中止旧委托，同证续租才沿用原信号。
+    if (row.offer && (hint.state === 'withdraw' || row.offer.id !== id || row.offer.until <= now()
+      || (hint.profile === DISCOVERY && protocol.canonical(row.offer.hint.aCert) !== protocol.canonical(hint.aCert))))
+      row.offer.stop();
     if (hint.state === 'withdraw') return;
     const end = row.offer?.end ?? new AbortController();
     row.offer?.detach();
@@ -107,7 +109,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
     && typeof consumeLocate === 'function' && typeof signLocated === 'function'
     && ['decodeStream', 'decode', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming',
       'checkTarget', 'checkReply', 'delegationTarget'].every(name => typeof protocol?.[name] === 'function');
-  const hints = directory(now);
+  const hints = directory(now, protocol);
 
   return async function receive(stream, evidence) {
     const end = new AbortController();
