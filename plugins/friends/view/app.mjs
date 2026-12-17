@@ -22,6 +22,7 @@ import { applyEntry, applyOffline, identities, listMembers, memberOf, memberTitl
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { ACCESS } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
+import { packagedEntry } from './packaged-navigation.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, execGrantFriend, projectResources, trackNotices } from './resource-model.mjs';
 import * as models from './model-adapter.mjs';
@@ -1163,6 +1164,7 @@ function drawResources(d, f) {
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
       onclick: () => { d.dir = id; d.dirChosen = true; draw(); } }, label, h('span', { class: 'count' }, countText(total(id), id === 'in' && uncertain))))),
+    dir === 'in' && packagedEntry(coda, d, f, () => state.detail === d && topDialog() === detail.dialog, draw),
     h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id), 'data-focus-id': `filter:${id}`,
       onclick: () => { d.filter = id; draw(); } }, label))),
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
