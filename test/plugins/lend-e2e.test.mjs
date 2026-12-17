@@ -72,40 +72,57 @@ async function server(t, respond) {
   return '127.0.0.1:' + model.address().port;
 }
 
-test('parked Codex forwards native turn notifications through layer-lend', {
+const codexOptions = {
   ...options, skip: options.skip || process.env.CODA_CODEX_TEST_LEND !== '1' && '需要 CODA_CODEX_TEST_LEND=1',
-}, async t => {
+};
+
+async function codex(t, commands) {
   const key = 'sk-test-' + randomUUID();
   const f = await fixture(t);
-  const marker = 'printf project-ok > marker.txt && cat result.txt';
-  const commands = ['cat note.txt', 'printf written > result.txt', marker];
   const model = await fakeResponses(t, ['gpt-5.4'], () => {
     const cmd = commands.shift();
     if (cmd) return { name: 'exec_command', arguments: { cmd, login: false, shell: '/bin/bash' } };
   });
   model.server.keepAliveTimeout = 0;
   await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
-  const app = f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: new URL(model.url).host,
+  const connect = () => f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: new URL(model.url).host,
     CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: f.sha256 });
-  await app.ask('initialize', { clientInfo: { name: 'offline', version: '1' } });
-  app.send({ method: 'initialized' });
-  const { thread } = await app.ask('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'danger-full-access' });
-  async function round(text, generation) {
-    const { turn } = await app.ask('turn/start', { threadId: thread.id, input: [{ type: 'text', text }] });
-    const completed = frame => frame.method === 'turn/completed' && frame.params.turn.id === turn.id;
-    const end = app.frames.find(completed) ?? await app.until(completed);
-    const events = app.frames.filter(frame => frame.params?.turn?.id === turn.id).map(frame => frame.method);
-    assert.deepEqual(events, ['turn/started', 'turn/completed']);
-    assert.equal(end.params.turn.status, 'completed');
-    assert.ok(end.params.turn.items.some(item => item.text === 'Codex ran'));
-    t.diagnostic(`stdout ${turn.id} ${events.join(' → ')} (${end.params.turn.status})`);
-    return t.waitFor(async () => {
+  const init = { protocolVersion: 1, clientCapabilities: {} };
+  const session = { cwd: '/project', mcpServers: [] };
+  async function park(app, generation) {
+    const saved = await t.waitFor(async () => {
       const saved = JSON.parse(await readFile(join(f.directory, 'snapshots/saved.json')));
       assert.equal(saved.generation, generation);
       return saved;
     }, { timeout: 10000 });
+    await app.close();
+    return saved;
   }
-  const saved = await round('first round', 1);
+  return { f, key, model, connect, init, session, park };
+}
+
+test('Codex isolated ACP runs project tools and loads the same thread after Layer restore', codexOptions, async t => {
+  const marker = 'printf project-ok > marker.txt && cat result.txt';
+  const { f, key, model, connect, init, session, park } = await codex(t, ['cat note.txt', 'printf written > result.txt', marker]);
+  const first = connect();
+  const hello = await first.ask('initialize', init);
+  assert.deepEqual(hello.agentCapabilities._meta.coda.workspaceAccess, { mode: 'provider-mount', root: cwd });
+  const { sessionId, models } = await first.ask('session/new', session);
+  const modelId = models.availableModels[0].modelId;
+  const [modelName] = modelId.split('[');
+  await first.ask('session/set_mode', { sessionId, modeId: 'agent-full-access' });
+  await first.ask('session/set_model', { sessionId, modelId });
+  async function round(app, text, generation) {
+    const start = app.frames.length;
+    const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    assert.equal(reply.usage.totalTokens, generation === 1 ? 60 : 15);
+    assert.equal(reply.stopReason, 'end_turn');
+    assert.ok(app.frames.slice(start).some(frame => frame.params?.sessionId === sessionId && frame.params.update?.content?.text === 'Codex ran'));
+    const saved = await park(app, generation);
+    t.diagnostic(`${sessionId} ${text} → ${reply.stopReason}, ${reply.usage.totalTokens} tokens, snapshot ${saved.generation}`);
+    return saved;
+  }
+  const saved = await round(first, 'first round', 1);
   const results = model.requests.at(-1).body.input.filter(item => item.type === 'function_call_output');
   assert.equal(results.length, 3);
   for (const result of results) assert.match(result.output, /exited with code 0/);
@@ -116,17 +133,80 @@ test('parked Codex forwards native turn notifications through layer-lend', {
   assert.ok(f.project.spawned.some(proc => proc.argv.includes(marker)));
   assert.equal(await readFile(join(f.project.dir, 'marker.txt'), 'utf8'), 'project-ok');
 
-  const resumed = await round('second round', 2);
+  const second = connect();
+  assert.deepEqual(await second.ask('initialize', init), hello);
+  await second.ask('session/load', { ...session, sessionId });
+  const steer = await second.ask('_session/steering', { sessionId, prompt: [{ type: 'text', text: 'idle' }] });
+  assert.equal(steer.outcome, 'promptRequired');
+  await second.ask('session/set_config_option', { sessionId, configId: 'model', value: modelName });
+  const resumed = await round(second, 'second round', 2);
   assert.equal(resumed.session, saved.session);
   assert.equal(model.requests.length, 5);
   assert.ok(model.requests.every(req => req.authorization === 'Bearer ' + key));
+  assert.ok(model.requests.every(req => req.body.model === modelName));
   const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
   const entries = audit.trim().split('\n').map(JSON.parse);
   assert.ok(entries.some(e => e.op === 'restore' && e.generation === saved.generation));
   assert.ok(entries.some(e => e.op === 'credential-file' && e.target === 'home/.codex/auth.json' && e.result === 'fetched'));
   assert.ok(!audit.includes(key));
   assert.ok(!existsSync(join(f.directory, 'home/.codex/auth.json')));
-  await app.close();
+  const sessions = join(f.directory, 'home/.codex/sessions');
+  const file = (await readdir(sessions, { recursive: true })).find(name => name.endsWith(sessionId + '.jsonl'));
+  const transcript = await readFile(join(sessions, file), 'utf8');
+  assert.equal(JSON.parse(transcript.split('\n')[0]).payload.cwd, cwd);
+  assert.match(transcript, /first round/);
+  assert.match(transcript, /second round/);
+  assert.doesNotMatch(transcript + JSON.stringify([model.requests, first.frames, second.frames]), /server[ _-]restart|turn_aborted|服务重启/i);
+});
+
+test('Codex isolated ACP resumes, asks for manual approval and cancels a turn', codexOptions, async t => {
+  const command = 'printf approved > approved.txt';
+  const { f, connect, init, session, park } = await codex(t, [null, command, 'printf cancelled > cancelled.txt']);
+  const initial = connect();
+  await initial.ask('initialize', init);
+  const { sessionId } = await initial.ask('session/new', session);
+  await initial.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'before resume' }] });
+  await park(initial, 1);
+  const app = connect();
+  await app.ask('initialize', init);
+  await app.ask('session/resume', { ...session, sessionId });
+  await app.ask('session/set_mode', { sessionId, modeId: 'manual' });
+  app.send({ id: 'prompt', method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: 'manual' }] } });
+  const permission = async () => {
+    const frame = await app.until(frame => frame.method === 'session/request_permission' || frame.id === 'prompt');
+    assert.equal(frame.method, 'session/request_permission', JSON.stringify(frame));
+    return frame;
+  };
+  const first = await permission();
+  const optionId = first.params.options.find(option => option.kind === 'allow_once').optionId;
+  app.send({ id: first.id, result: { outcome: { outcome: 'selected', optionId } } });
+  const second = await permission();
+  assert.equal(await readFile(join(f.project.dir, 'approved.txt'), 'utf8'), 'approved');
+  app.send({ method: 'session/cancel', params: { sessionId } });
+  app.send({ id: second.id, result: { outcome: { outcome: 'cancelled' } } });
+  const answer = await app.until(frame => frame.id === 'prompt');
+  assert.equal(answer.result?.stopReason, 'cancelled', JSON.stringify(answer));
+  assert.ok(!existsSync(join(f.project.dir, 'cancelled.txt')));
+  const { sessions } = await app.ask('session/list', { cwd: '/project' });
+  assert.ok(sessions.some(item => item.sessionId === sessionId));
+  await app.ask('session/close', { sessionId });
+  await park(app, 2);
+});
+
+test('Codex isolated ACP reports an expired ChatGPT login on read-only auth.json', codexOptions, async t => {
+  const { f, connect, init, session, model } = await codex(t, []);
+  const claims = { exp: 1, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline' } };
+  const token = 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
+  const auth = JSON.stringify({ tokens: { access_token: token, refresh_token: 'fake' } });
+  await writeFile(join(f.root, 'auth.json'), auth);
+  const app = connect();
+  await app.ask('initialize', init);
+  app.send({ method: 'session/new', id: 2, params: session });
+  const { error } = await app.until(frame => frame.id === 2);
+  assert.equal(error?.code, -32000, JSON.stringify(error));
+  assert.match(error.message, /auth.json 只读，无法续期/);
+  assert.equal(await readFile(join(f.root, 'auth.json'), 'utf8'), auth);
+  assert.equal(model.requests.length, 0);
 });
 
 test('Antigravity isolated command runs project tools, parks a live connection and resumes without restart', options, async t => {
@@ -178,7 +258,7 @@ test('Antigravity isolated command runs project tools, parks a live connection a
   const transcript = await readFile(join(f.directory, 'home/.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs/transcript.jsonl'), 'utf8');
   assert.match(transcript, /second round/);
   assert.ok(second.frames.some(frame => frame.params?.update?.content?.text === 'OFFLINE'));
-  assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server restart/i);
+  assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server[ _-]restart|turn_aborted|服务重启/i);
 });
 
 async function agy(f, proxy, gemini) {

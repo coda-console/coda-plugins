@@ -1,15 +1,20 @@
 // Parked behind CODA_CODEX_TEST_LEND. Only the native app-server belongs in the guest.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SignInAgain } from '../lib/errors.mjs';
+import { authOf } from '../scripts/manager.mjs';
+import { CodexLoginError } from './errors.mjs';
 import { runLend } from './lend.mjs';
 import { nativeCodex } from './isolated-config.mjs';
 import { hostCodexHome } from './sealed-catalog.mjs';
 
+const loginFile = () => join(hostCodexHome(process.env), 'auth.json');
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
 
 export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Layer 出借仅供测试');
-  const auth = join(hostCodexHome(process.env), 'auth.json');
+  const auth = loginFile();
   const descriptor = {
     schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
     limits: {
@@ -54,8 +59,37 @@ export function codexAdapter({ source, modelProxy } = {}) {
   };
 }
 
-// Native app-server stdio only. Core never sets these test variables.
-export async function testLend(options) {
+// The outer process speaks ACP. Only the child serving codex-acp's private app-server pipe runs lend.
+export async function testLend(root) {
+  const { startIsolatedAcp } = await import('./sealed-entry.mjs');
+  for (const name of ['CODEX_PATH', 'DEFAULT_AUTH_REQUEST', 'ACP_DEBUG', 'APP_SERVER_LOGS', 'MODEL_PROVIDER']) delete process.env[name];
+  // codex-acp supplies a thread-level features table, replacing the CLI's -c setting.
+  process.env.CODEX_CONFIG = JSON.stringify({ features: { shell_snapshot: false } });
+  process.env.INITIAL_AGENT_MODE = 'agent-full-access';
+  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env };
+  const label = 'Layer Codex';
+  function refresh() {
+    throw new CodexLoginError(new SignInAgain('虚拟 auth.json 只读，无法续期 ChatGPT 登录，请在出借机更新登录后新建会话'), label);
+  }
+  // The guest keeps its file login. Check its expiry without handing tokens to codex-acp.
+  let expires;
+  await startIsolatedAcp({ root, label, workspace: '/workspace/view/ws', mounted: true, launch, refresh,
+    async ready(_, { method }) {
+      if (!['account/read', 'thread/start', 'thread/resume', 'turn/start'].includes(method)) return;
+      if (expires === undefined) {
+        try {
+          const auth = JSON.parse(await readFile(loginFile(), 'utf8'));
+          expires = auth.tokens ? authOf(auth).expires : Infinity;
+        } catch { throw new CodexLoginError(new SignInAgain('无法读取出借机的 auth.json'), label); }
+      }
+      if (expires <= Date.now() + 60_000) refresh();
+    } });
+}
+
+if (import.meta.main) {
+  const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback } = process.env;
+  const stop = new AbortController();
+  for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
   const adapter = codexAdapter();
   const { CODA_CODEX_TEST_MANIFEST: path, CODA_CODEX_TEST_SHA256: sha256, CODA_CODEX_TEST_MODEL: proxy } = process.env;
   if (proxy) {
@@ -70,8 +104,9 @@ wire_api = "responses"
 requires_openai_auth = true
 ` };
   }
-  const { code, readiness } = await runLend(adapter, { ...options, manifest: { path, sha256 },
+  const { code, readiness } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: { path, sha256 },
     onLog: log => console.error(log.message) });
   if (readiness?.installed === false) console.error(readiness.catalog.reason);
-  return code ?? 1;
+  process.exitCode = code ?? 1;
+  process.stdin.destroy();
 }

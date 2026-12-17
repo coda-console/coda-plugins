@@ -11,8 +11,8 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => sto
 
 if (process.env.CODA_CODEX_TEST_LEND === '1') {
   const { testLend } = await import('./lend-adapter.mjs');
-  process.exitCode = await testLend({ directory, callback, signal });
-  process.stdin.destroy();
+  signal.addEventListener('abort', () => process.stdin.destroy());
+  await testLend(directory);
 } else await sealed();
 
 async function sealed() {
