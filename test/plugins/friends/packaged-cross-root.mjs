@@ -1,71 +1,265 @@
-// Opt in with the read-only backend archive in packaged-cross-root.md.
+// Opt in with the read-only backend and npm installs in packaged-cross-root.md.
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
+import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
-import { KIND, PROFILE, INBOUND, OUTBOUND, matchesPeer } from '../../../plugins/friends/lib/packaged-receiver.mjs';
+import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
+import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
+import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
+import { DISCOVERY, KIND, INBOUND, OUTBOUND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
 const archive = process.env.CODA_PACKAGED_ARCHIVE;
 const backend = path => import(join(archive, 'backend', path));
-const { start } = await backend('test/application.mjs');
 const { shippedPlugins } = await backend('test/shipped-plugins.mjs');
 const { until } = await backend('test/until.mjs');
 const { readPlugin } = await backend('src/components/plugins/plugin-rules.mjs');
+const { usesRefusal } = await backend('src/components/plugins/plugin-extensions.mjs');
 const { networkDirectory, nodeCaller } = await backend('src/components/network/node.mjs');
-const { generateIdentity, signCert, verifyRecord } = await backend('src/domain/accord.mjs');
+const { generateIdentity, signCert, signRecord, verifyRecord } = await backend('src/domain/accord.mjs');
+const { OPENING_HEADER, decodeAndVerifyOpeningTicket } = await backend('src/domain/friend-tunnel.mjs');
 const { crossingAt } = await backend('src/crossing/index.mjs');
 const { mobileServer } = await backend('src/transport/mobile.mjs');
 const { friendStreamOf } = await backend('src/transport/record-streams.mjs');
+const { MachineRecord, machineFacts } = await backend('src/components/machine-status/machine-record.mjs');
+const { streamPath } = await backend('src/adapters/http-stream.mjs');
+const { MAX_PROOF_BYTES, encodeWirePayload, sha256Body, signPersonProof } = await backend('src/domain/action-ticket.mjs');
+const protocol = join(archive, 'node_modules/@coda-console/protocol');
+const { default: archived } = await import(join(protocol, 'package.json'), { with: { type: 'json' } });
+assert.equal(archived.name, '@coda-console/protocol');
+assert.equal(archived.version, manifest.dependencies[archived.name]);
+const legacyProtocol = join(archive, 'legacy/node_modules/@coda-console/protocol');
+const { default: legacyLock } = await import(join(archive, 'legacy/package-lock.json'), { with: { type: 'json' } });
+assert.equal(legacyLock.packages['node_modules/@coda-console/protocol'].integrity,
+  'sha512-OxIPgic8mt1Ra20xwGWUAuXJN8uURfx0eAra99EQkY75RLPHeABW5GQffmLx+cIrx/Gjbyu65qTimrZftZNd3Q==');
+const legacyWire = await import(join(legacyProtocol, 'friend-packaged-access-v1.mjs'));
+const codec = await import(join(protocol, 'friend-packaged-access-v1.mjs'));
+assert.equal(typeof codec.checkGatewayAddress, 'function');
+assert.equal(supportsProfile(codec, DISCOVERY), true);
+const { default: vectors } = await import(join(protocol, 'vectors/friend-packaged-discovery-v1.json'), { with: { type: 'json' } });
 const { withPackagedBinding } = await backend('src/application/packaged-location.mjs');
 const { gateway, friendStreams } = records;
 const scope = 'coda-tailnet/isolated';
-const kind = 'friends/test-packaged-address'; // Test reservation only. No production kind or stream registration.
-const uses = { 'coda/accord@1': ['read', 'publish'] };
-const contributes = { protocols: [gateway], protocolImplementations: [KIND], friendStreams, reservedAccordKinds: [kind] };
+assert.equal(kind, 'friends/packaged-address');
+assert.ok(manifest.contributes.reservedAccordKinds.includes(kind));
+assert.ok(!manifest.contributes.protocolImplementations.includes(KIND));
+const uses = { 'friends/social@1': ['read', 'publish'], 'coda/accord@1': ['read', 'publish'] };
+const isolated = packagedManifest(manifest);
+delete isolated.contributes.records; // No CLI resource refresh in the isolated host.
+const names = Object.keys(gateway.streams);
+
+// Collect the archived cases without launching their runner watchdog. Export test fixtures only.
+const fixture = import.meta.resolve(join(archive, 'backend/test/friend-four-machine.test.mjs'));
+const { collect } = await backend('test/suite.mjs');
+collect(fileURLToPath(fixture));
+const hook = registerHooks({ load(url, context, next) {
+  const loaded = next(url, context);
+  return url === fixture ? { ...loaded, source: loaded.source.toString().replace("import './processes.mjs';", '') +
+    '\nexport { trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams };' } : loaded;
+} });
+const { trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams } = await import(fixture).finally(() => hook.deregister());
+
+test('only the isolated friends manifest can request delegation for discovery', async t => {
+  const ordinary = readPlugin(fileURLToPath(new URL('../../../plugins/friends/', import.meta.url)), { kind: 'builtin' });
+  const b = await machine(t, '2', null);
+  await b.register();
+  const trial = b.service.plugins.current(b.record.provider);
+  const { host } = records;
+  const refusal = (plugin, need, definition) => usesRefusal(plugin, host.name, need, definition, false);
+  const discovery = { stream: 'accept-discovery' };
+  assert.match(refusal(ordinary, discovery, host), /权限组 accept-discovery/);
+  assert.match(refusal(trial, discovery), /任何权限组/);
+  assert.equal(refusal(trial, discovery, host), null);
+  for (const stream of Object.keys(host.streams)) {
+    if (stream !== discovery.stream) assert.ok(refusal(trial, { stream }, host), stream);
+  }
+  assert.ok(refusal(trial, 'read', host));
+});
+
 const operations = `
   const accord = { kind: 'coda/accord@1', id: 'local' };
   const probe = (name, fn) => coda.protocols.register('probe', name, fn);
   probe('publish', input => coda.call(accord, 'publish', input));
   probe('read', input => coda.query(accord, 'records', input));`;
-const registration = `
-  probe('put', key => coda.put({ kind: '${KIND}', key }, { spec: {} }));
-  probe('drop', key => coda.delete({ kind: '${KIND}', key }));`;
+const social = `
+  probe('social', async ({ name, input }) => {
+    const [row] = await coda.list('friends/social@1', { scope: 'local' });
+    const ref = { kind: 'friends/social@1', id: row.id };
+    return name === 'records' ? coda.query(ref, name, input) : coda.call(ref, name, input);
+  });`;
 
 // As in backend/test/friend-four-machine: real SQLite, worker, HTTP entry and crossing.
-// Only the state node (topology, dialing and the receiving node's sender signature) is simulated.
-async function machine(t, name, link, root = generateIdentity()) {
+// The state node and the handoff of trusted evidence are test fixtures.
+async function machine(t, name, link, root = generateIdentity(), trial) {
   const dir = mkdtempSync(join(tmpdir(), 'fp-'));
   const catalog = new Map([...shippedPlugins()].map(([id, plugin]) => [id, { ...plugin, startup: false }]));
-  for (const id of ['friends', 'other']) {
+  const plugins = trial?.native ? [] : ['friends', 'other'];
+  for (const id of plugins) {
     const at = join(dir, id);
-    mkdirSync(at);
-    writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', main: 'main.mjs', uses,
-      ...id === 'friends' ? { contributes } : {} }));
-    writeFileSync(join(at, 'main.mjs'), 'export function activate(coda) {' + operations + (id === 'friends' ? registration : '') + '}');
-    catalog.set(id, readPlugin(at, { kind: 'builtin' }));
+    if (id === 'friends') {
+      cpSync(new URL('../../../plugins/friends/', import.meta.url), at, { recursive: true });
+      const installed = join(at, 'node_modules/@coda-console/protocol');
+      if (trial?.legacy) {
+        rmSync(installed, { recursive: true });
+        cpSync(legacyProtocol, installed, { recursive: true });
+      }
+      writeFileSync(join(at, 'package.json'), JSON.stringify({ ...isolated, main: 'probe.mjs' }));
+      writeFileSync(join(at, 'probe.mjs'), `
+        import protocol from '@coda-console/protocol/package.json' with { type: 'json' };
+        import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
+        import { DISCOVERY, supportsProfile } from './lib/packaged-receiver.mjs';
+        import { gatewayCandidate } from './lib/packaged-address.mjs';
+        import { friendRounds } from './main.mjs';
+        import { activate as real, deactivate, start, stop } from './packaged.mjs';
+        export { deactivate };
+        export async function activate(coda) {
+          let last, hold, release, queued, late;
+          const sources = new Map();
+          const handlers = new Map();
+          const api = { ...coda, async call(ref, op, input, options) {
+            const result = await coda.call(ref, op, input, options);
+            if (input.kind === '${kind}' && input.audience.length && hold) {
+              if (hold === 'close') {
+                if (!options.signal.aborted) await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+              } else await release.promise;
+            }
+            return result;
+          }, async stream(kind, name, handler) {
+            const handle = await coda.stream(kind, name, handler);
+            if (kind === '${KIND}') {
+              handlers.set(name, handler);
+              if (name === 'incoming-use') last = handle;
+            }
+            return handle;
+          } };
+          let registration = await real(api);
+          ${operations}
+          // 只直接检查插件拒绝分支。不给正文，不经任何开流或查权路径。
+          probe('guards', async () => {
+            const [row] = await coda.list('${KIND}', { scope: 'local' });
+            const record = { kind: '${KIND}', id: row.id };
+            const ctx = { record, caller: { plugin: 'friends' }, signal: new AbortController().signal };
+            const refused = {};
+            for (const [name, handler] of handlers) {
+              try { await handler(new Request('http://stream/', { method: 'POST' }), ctx); }
+              catch (error) { refused[name] = error.code; }
+            }
+            return refused;
+          });
+          probe('ordinary', async ({ record, name, method, suffix, search, body, delegateFriend }) => {
+            try {
+              await coda.openStream(record, name, { method, suffix, search, body, delegateFriend,
+                headers: { 'content-type': 'application/json' } });
+            } catch (error) { return error.code; }
+          });
+          probe('missing', async () => { await last.dispose(); return {}; });
+          probe('deactivate', async () => { await deactivate(); return {}; });
+          probe('duplicate', async () => {
+            const other = await import('./packaged.mjs?another');
+            await other.start(api);
+            return {};
+          });
+          probe('stop', async () => { await stop(); return {}; });
+          probe('start', async () => { registration = await start(api); return {}; });
+          probe('failAfterPut', () => start({ ...api, watch() { throw new Error('no watch'); } }));
+          probe('fail', () => start({ ...api, stream(kind, name, handler) {
+            if (name === 'hint') throw new Error('interrupted');
+            return api.stream(kind, name, handler);
+          } }));
+          probe('protocol', () => ({
+            url: import.meta.resolve('@coda-console/protocol/friend-packaged-access-v1'),
+            name: protocol.name, version: protocol.version, discovery: supportsProfile(wire, DISCOVERY),
+            address: typeof wire.checkGatewayAddress, query: typeof wire.checkMutualQuery, proof: typeof wire.checkMutualProof,
+          }));
+          const facts = friendRounds();
+          // One outstanding term per worker. Retain the actual signal across both probe calls.
+          let term;
+          probe('round', ({ root, peer, machine, role }) => {
+            if (!role) return facts.current(root, peer, machine)?.roundId ?? null;
+            const current = friendRounds(role).current(root, peer, machine);
+            if (!current) return null;
+            const { signal, ...snapshot } = current;
+            term = signal;
+            return snapshot;
+          });
+          probe('ended', async () => {
+            const signal = term;
+            if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            return signal.aborted;
+          });
+          let candidate;
+          probe('hold', mode => {
+            hold = mode;
+            release = Promise.withResolvers();
+            queued = Promise.withResolvers();
+            return {};
+          });
+          probe('queued', () => queued.promise);
+          probe('release', () => { hold = null; release.resolve(); return late; });
+          probe('cancelled', () => candidate.signal.aborted);
+          probe('expired', token => {
+            sources.get(token).abort();
+            sources.delete(token);
+            return Date.now();
+          });
+          probe('address', ({ token, input, row }) => {
+            const source = new AbortController();
+            sources.set(token, source);
+            const evidence = { ...input, signal: source.signal };
+            if (row === undefined) {
+              const result = registration.addressContext(evidence, 'publish');
+              if (hold === 'replace') {
+                if (late) queued.resolve(true);
+                else late = result.then(() => 'accepted', error => error.name);
+              }
+              return result;
+            }
+            candidate = gatewayCandidate(row, registration.addressContext(evidence), facts);
+            return candidate && { id: candidate.id, roundId: candidate.roundId };
+          });
+        }`);
+    } else {
+      mkdirSync(at);
+      writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', main: 'main.mjs', uses }));
+      writeFileSync(join(at, 'main.mjs'), 'export function activate(coda) {' + operations + social + '}');
+    }
+    catalog.set(id, { ...readPlugin(at, { kind: 'builtin' }), startup: false });
   }
-  const extensions = { role: () => null, friendClient: () => false,
+  const space = trial?.space ?? { name, members: [] };
+  const extensions = { role: sender => sender.tags?.includes(space.name)
+    ? { role: 'backend', device: 'backend:' + sender.owner, space: 'coda-space/' + space.name } : null, friendClient: () => false,
     friend: sender => sender.entrance === 'friend' ? { device: 'node:' + sender.node, scope } : null };
-  const app = await start({ root: join(dir, 'state'), serviceID: randomUUID(), plugins: { catalog }, pluginHost: { leaseMs: Infinity }, extensions });
+  const launch = trial?.start ?? (await isolatedLoader({ host: { profile: locations.receiver.query.profile, wire: codec } })).start;
+  const app = await launch({ root: join(dir, 'state'), serviceID: randomUUID(), plugins: { catalog }, pluginHost: { leaseMs: Infinity }, extensions,
+    assemble: trial?.assemble });
   const { service } = app, { friends, providers: { pluginHost: host } } = service;
-  const m = { service, friends, link, online: true, node: 'n-' + name, ip: '100.64.0.' + name, entered: [], root, peers: [] };
+  const m = { service, id: service.serviceID, friends, link, online: true, node: 'n-' + name, ip: '100.64.0.' + name,
+    entered: [], arrivals: [], root, peers: [] };
+  space.members.push(m);
   const net = networkDirectory(service.root), secret = randomBytes(32);
   mkdirSync(net, { recursive: true });
   writeFileSync(join(net, 'proof.key'), secret.toString('hex'));
-  const entry = mobileServer(service, { devices: { device: () => null }, entries: [] });
+  const entry = mobileServer(service, { devices: { device: auth => auth === 'Bearer owner' ? 'phone' : null }, entries: [] });
+  m.entry = entry;
   entry.on('request', req => {
+    if (req.url.includes('/streams/') && req.headers['x-coda-space-peer']) {
+      const caller = nodeCaller(service.root, req.headers, extensions.role, extensions.friend, extensions.friendClient);
+      m.arrivals.push([req.url, caller.device, req.headers['x-coda-person-proof'], req.headers.authorization]);
+    }
     m.entered.push(req.method + ' ' + req.url);
     if (req.method === 'GET' && req.url === '/v1/accord/binding') m.headers = req.headers;
   });
   await new Promise(resolve => entry.listen(0, '127.0.0.1', resolve));
   m.port = entry.address().port;
+  m.url = 'http://127.0.0.1:' + m.port;
   m.sign = sender => {
     const value = Buffer.from(JSON.stringify(sender)).toString('base64url');
     return { 'x-coda-space-peer': value, 'x-coda-space-proof': createHmac('sha256', secret).update(value).digest('hex') };
@@ -74,25 +268,67 @@ async function machine(t, name, link, root = generateIdentity()) {
     const path = new URL(req.url, 'http://node').pathname;
     const reply = (value, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
     const peers = m.peers.map(({ node, ip, online }) => ({ node, ip, online, tags: [] }));
-    if (path === '/backends') return reply({ owners: {} });
+    if (path === '/backends') return reply({ owners: Object.fromEntries(space.members.map(at =>
+      [at.id, { name: at.node, connected: at.online }])) });
     if (path === '/status') return reply({ state: 'online', node: m.node, ip: m.ip });
     if (path === '/peers') return reply({ peers: link ? [] : peers });
     if (path === '/links') return reply({ links: m.joined ? [{ link, node: m.node, state: 'online', peers }] : [] });
     if (link && path === '/links/' + link && req.method === 'POST') { m.joined = true; return reply({}); }
     const prefix = (link ? '/links/' + link : '') + '/dial/';
-    const peer = m.peers.find(p => path.startsWith(prefix + p.ip + '/'));
+    const forward = /^\/forward\/([^/]+)(\/.*)$/.exec(req.url);
+    const peer = forward ? space.members.find(at => at !== m && at.id === forward[1])
+      : m.peers.find(p => path.startsWith(prefix + p.ip + '/'));
     if (!peer) return reply({}, 404);
     if (!peer.online) return reply({ error: 'offline' }, 502);
-    const sender = { node: m.node, ...peer.link ? { link: peer.link } : { entrance: 'friend' } };
+    const sender = forward ? { node: m.node, owner: m.id, tags: [space.name] }
+      : { node: m.node, ...peer.link ? { link: peer.link } : { entrance: 'friend' } };
     const { authorization, host, ...headers } = req.headers;
-    const out = request({ hostname: '127.0.0.1', port: peer.port, method: req.method, path: req.url.slice(prefix.length + peer.ip.length),
+    const out = request({ hostname: '127.0.0.1', port: peer.port, method: req.method,
+      path: forward ? forward[2] : req.url.slice(prefix.length + peer.ip.length),
       headers: { ...headers, ...peer.sign(sender) } }, answer => { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); });
     out.on('error', () => res.destroy());
     res.on('close', () => out.destroy());
     req.pipe(out);
   });
+  // Relay the existing single-hop graph-sync upgrade, as in backend/test/friend-tunnel-world.
+  node.on('upgrade', async (req, socket) => {
+    socket.on('error', () => socket.destroy());
+    const [, ip, path] = /\/dial\/([^/]+)(\/.*)$/.exec(req.url);
+    const peer = m.peers.find(p => p.ip === ip);
+    if (!peer?.online) return socket.destroy();
+    const { ticket } = decodeAndVerifyOpeningTicket(req.headers[OPENING_HEADER], { now: Date.now() });
+    const graph = ticket?.endpoint.plugin === 'friends' && ticket.endpoint.name === 'graph-sync';
+    const gate = graph && (m.graphGate ?? peer.graphGate);
+    if (gate) {
+      gate.reached.resolve();
+      await gate.release.promise;
+    }
+    const sender = { node: m.node, ...peer.link ? { link: peer.link } : { entrance: 'friend' } };
+    const { authorization, host, ...headers } = req.headers;
+    const out = request({ hostname: '127.0.0.1', port: peer.port, path, headers: { ...headers, ...peer.sign(sender) } });
+    out.on('upgrade', (res, remote, head) => {
+      if (graph) m.graphRoute = ticket.route;
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ' + res.headers.upgrade + '\r\n\r\n');
+      socket.write(head);
+      remote.on('error', () => remote.destroy());
+      remote.on('close', () => socket.destroy());
+      socket.on('close', () => remote.destroy());
+      socket.pipe(remote).pipe(socket);
+    });
+    out.on('response', res => { res.resume(); socket.destroy(); });
+    out.on('error', () => socket.destroy());
+    out.end();
+  });
   await new Promise(resolve => node.listen(join(net, 'control.sock'), resolve));
   t.after(async () => {
+    await m.source?.finish();
+    if (m.instance) await viewPost(m, m.instance + '/stop', {});
+    // Release any outstanding worker observation before the host drains calls.
+    if (trial && !trial.native) {
+      await m.probe('deactivate', {});
+      await m.observed?.ended;
+    }
+    m.machine?.close();
     service.recordDirectoryHost.stop();
     for (const server of [node, entry]) {
       server.closeAllConnections();
@@ -101,21 +337,58 @@ async function machine(t, name, link, root = generateIdentity()) {
     await app.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
-  service.crossingModule = crossingAt(service.root);
+  service.crossingModule = crossingAt(service.root, (owner, subject) => friends.coreClaim(owner, subject, service.serviceID));
   m.crossing = service.crossing();
   m.dispatch = t.mock.method(service.protocolCalls, 'open');
-  m.live = t.mock.method(host, 'runningStreams');
+  m.live = () => host.runningStreams('friends', KIND, names);
+  const readGrants = service.accessGrants.list.bind(service.accessGrants), initial = readGrants();
+  assert.deepEqual(initial.grants, []);
+  m.unchanged = () => assert.deepEqual(readGrants(), initial);
+  m.business = ['list', 'packagedStatus', 'preparePackaged'].map(name => t.mock.method(service.accessGrants, name));
+  m.business.push(t.mock.method(host, 'streamRecord'));
   m.open = t.mock.method(m.crossing, 'openFriendStream');
   friends.networkScope = () => scope;
-  friends.friendScope = () => 'coda-space/' + name;
+  friends.friendScope = () => 'coda-space/' + space.name;
   m.key = friends.delegationKey();
-  const cert = signCert({ key: m.key, from: Date.now() - 1000, until: Date.now() + 3600000 }, m.root.privateKey);
-  friends.setCert({ root: m.root.author, cert, establishAnchor: true });
-  service.packagedAccess = { profile: PROFILE, wire };
-  for (const id of ['friends', 'other']) service.plugins.install(id);
+  m.cert = signCert({ key: m.key, from: Date.now() - 1000, until: Date.now() + 3600000 }, m.root.privateKey);
+  friends.setCert({ root: m.root.author, cert: m.cert, establishAnchor: true });
+  if (trial) await publishMachine(m);
+  for (const id of plugins) service.plugins.install(id);
+  assert.equal(service.plugins.installedRows().has('friends'), !trial?.native);
   host.listening(service.serviceID);
   m.probe = (method, input, plugin = 'friends') => host.contribute(plugin, 'probe', method, input);
-  m.record = await m.probe('put', 'first');
+  m.check = row => withAddress(m, send => send(row ?? null));
+  m.pair = () => ({ root: friends.rootAuthor(), peer: friends.boundAuthor(m.channel), machine: friends.boundMachine(m.channel) });
+  m.current = () => m.probe('round', m.pair());
+  m.register = async (restart = false) => {
+    if (restart) await m.probe('start', {});
+    else {
+      await m.probe('read', { kind });
+      const from = createRequire(join(dir, 'friends/packaged.mjs'));
+      const path = from.resolve('@coda-console/protocol/friend-packaged-access-v1');
+      assert.equal(path, join(realpathSync(dir), 'friends/node_modules/@coda-console/protocol/friend-packaged-access-v1.mjs'));
+      m.installedWire = await import(path);
+      const { url, ...checks } = await m.probe('protocol', {});
+      assert.equal(fileURLToPath(url), path);
+      const mutual = trial?.legacy ? 'undefined' : 'function';
+      assert.deepEqual(checks, { name: archived.name, version: trial?.legacy ? '6.72.0' : archived.version, discovery: !trial?.legacy,
+        address: 'function', query: mutual, proof: mutual });
+      if (trial?.legacy) {
+        assert.deepEqual(service.protocols.list(KIND), []);
+        assert.equal(m.live(), null);
+        await assert.rejects(m.probe('start', {}), /unsupported/);
+        return;
+      }
+    }
+    const rows = service.protocols.list(KIND);
+    assert.equal(rows.length, 1);
+    [m.record] = rows;
+    wire.checkShape('UUID', m.record.id);
+    assert.equal(m.record.provider, 'friends');
+    assert.deepEqual(m.record.spec, {});
+    assert.deepEqual(m.record.status, {});
+    assert.ok(m.live().current());
+  };
   return m;
 }
 
@@ -126,15 +399,148 @@ async function connect(m, peer) {
   if (m.link) await m.friends.joinLink({ authKey: randomUUID(), linkId: m.link, scope, peerNode: peer.node, expectedAuthor: peer.root.author });
   m.dial = { ...m.link ? { link: m.link } : {}, ip: peer.ip, port: 8443 };
   m.read = () => m.crossing.readBinding(m.dial);
-  m.snapshot = async () => (await m.service.recordDirectoryHost.request(m.channel, { v: 1, type: 'snapshot' })).records;
+  m.snapshot = async () => (await m.service.recordDirectoryHost.request(m.channel, { v: 1, type: 'snapshot' })).records.filter(row => row.kind === kind);
   m.candidates = async () => (await m.probe('read', { kind, author: m.friends.boundMachine(m.channel), includeAudience: true })).records;
 }
 
-function address(m, withdraw = false) {
-  const { machine, rootAuthor } = inbound(m);
-  assert.equal(rootAuthor, m.peer.root.author);
-  return { kind, id: machine, body: withdraw ? {} : { id: m.record.id },
-    signer: 'machine', expectAuthor: m.key, audience: withdraw ? [] : [machine] };
+// ProductAPIFriendGraphTransport opens a local view without loading its page.
+async function viewPost(m, path, input) {
+  const response = await signedPost(m, path, JSON.stringify(input));
+  const reply = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(reply));
+  return reply;
+}
+
+async function openGraph(m) {
+  const { instance } = await viewPost(m, '/v1/plugins/friends/views/friends/instances', { context: { session: null, args: null } });
+  assert.ok(instance);
+  m.instance = '/v1/plugins/friends/instances/' + instance;
+  const path = m.instance + '/services/graph-sync/v1';
+  const envelope = (op, input) => ({ v: 1, id: randomUUID(), op, input: { peer: null, ...input } });
+  const exchange = async request => {
+    const { result, ...reply } = await viewPost(m, path, request);
+    assert.deepEqual(reply, { v: 1, id: request.id, ok: true });
+    return result;
+  };
+  m.push = async (item, checkAudience = false) => {
+    const request = envelope('push', { items: [item] });
+    if (checkAudience) {
+      const refused = await signedPost(m, path, JSON.stringify(request), m.root, m.peer.key);
+      assert.equal(refused.status, 401);
+      assert.equal((await refused.json()).error.code, 'proof_audience_mismatch');
+      assert.deepEqual((await m.scan()).heads, []);
+    }
+    assert.deepEqual(await exchange(request), { results: ['stored'] });
+  };
+  m.scan = () => exchange(envelope('scan', { cursor: null, limit: 16 }));
+  // Only send the heads returned by this machine's own scan back to its service.
+  m.fact = async sig => {
+    const { epoch, heads } = await m.scan();
+    const head = heads.find(h => h.sig === sig);
+    if (!head) return null;
+    const { reset, items } = await exchange(envelope('fetch', { epoch, heads: [head] }));
+    assert.equal(reset, false);
+    return items[0];
+  };
+  assert.deepEqual((await m.scan()).heads, []);
+}
+
+async function round(init, accept, version = 1, afterInit, ready) {
+  const roundId = randomBytes(16).toString('hex');
+  const claims = {};
+  for (const m of [init, accept]) {
+    const record = signRecord({
+      author: m.root.author, kind: 'coda/friend-claim', id: m.peer.root.author, version,
+      body: { roundId, role: m === init ? 'init' : 'accept' },
+    }, m.root.privateKey);
+    const role = m.service.packagedAccess.gatewayRole;
+    if (role) claims[role] = record;
+    const item = { lane: 'claim', record };
+    await m.push(item, m === init && version === 1);
+    if (m === init) {
+      assert.deepEqual(await until(() => accept.fact(record.sig), 'init at accepting worker'), item);
+      await afterInit?.(roundId);
+    }
+  }
+  await Promise.all([init, accept].map(async m => {
+    m.roundId = await until(m.current, 'worker aligned by direct graph sync');
+    assert.equal(m.roundId, roundId);
+    assert.deepEqual(m.graphRoute, [m, m.peer].map(one => ({ author: one.root.author, machine: one.key })));
+    const role = m.service.packagedAccess.gatewayRole;
+    if (role) assert.deepEqual(await m.probe('round', { ...m.pair(), role }), { roundId, closed: false, ...claims });
+    await ready?.(m);
+  }));
+}
+
+// The transport of this snapshot to the worker is simulated. Local admission is checked by the archive.
+async function binding(m, direction, requireCandidate, inspect, upstream = new AbortController().signal) {
+  if (direction === 'incoming') await m.peer.read();
+  const context = direction === 'incoming' ? { headers: m.headers } : { channel: m.channel };
+  return withPackagedBinding(m.service, { ...context, direction, root: m.peer.root.author,
+    signal: upstream, requireCandidate }, async (snapshot, signal, verify) => {
+    await verify();
+    const { wire, profile } = m.service.packagedAccess;
+    wire.checkLocalBinding(snapshot, { profile, direction, endpoint: m.node, root: m.root.author, key: m.key,
+      serviceID: m.service.serviceID, recordId: m.record.id, current: !signal.aborted,
+      peer: { machine: m.peer.key, rootAuthor: m.peer.root.author, endpoint: m.peer.node, channel: m.channel, scope } }, Date.now());
+    return inspect(snapshot, signal);
+  });
+}
+
+// Bridge one real guard only. Normal return also aborts the signal in guarded.finally.
+async function withAddress(m, work, upstream) {
+  let notified;
+  try {
+    return await binding(m, 'outgoing', false, ({ local, peer, record }, signal) => {
+      const token = randomUUID();
+      const gateways = m.service.protocols.list(KIND).map(row => ({ ...row, owner: record.owner }));
+      // The fixture knows both installations on disk. No worker state crosses this boundary.
+      const supported = [m, m.peer].every(one => {
+        const owner = one.friends.reservedBy(kind);
+        const { wire } = one.service.packagedAccess;
+        return owner?.active && owner.plugin === 'friends' && typeof wire.checkGatewayAddress === 'function'
+          && supportsProfile(wire, DISCOVERY) && supportsProfile(one.installedWire, DISCOVERY);
+      });
+      const input = { local, peer, gateways, current: !signal.aborted, supported };
+      return work(row => {
+        signal.throwIfAborted();
+        if (row !== undefined) {
+          const head = stored(m, peer.machine, local.key);
+          if (head?.source === m.channel && !head.gone) input.version = head.version;
+        }
+        signal.addEventListener('abort', () => {
+          const start = Date.now();
+          notified = m.probe('expired', token).then(at => {
+            if (row === undefined) console.log(m.node, 'guard → worker (ms)', at - start);
+          });
+        }, { once: true });
+        return m.probe('address', { token, input, row });
+      }, input);
+    }, upstream);
+  } finally { await notified; }
+}
+
+// Keep the assertion window inside this single bounded verification. No renewal.
+async function handoff(m, row) {
+  const upstream = new AbortController(), ready = Promise.withResolvers(), release = Promise.withResolvers();
+  const pending = withAddress(m, async send => {
+    await send(row);
+    ready.resolve();
+    return release.promise;
+  }, upstream.signal);
+  const ended = pending.catch(error => error);
+  await Promise.race([ready.promise, pending]);
+  const source = {
+    async finish() { release.resolve(); return ended; },
+    async cancel() { upstream.abort(); await assert.rejects(pending); },
+    async invalidated() { await assert.rejects(pending); },
+  };
+  if (row === undefined) m.source = source;
+  return source;
+}
+
+function original(m) {
+  return m.friends.directory.get({ author: m.friends.boundMachine(m.channel), kind, id: m.key });
 }
 
 async function admit(m) {
@@ -152,19 +558,20 @@ function inbound(m) {
   return m.friends.boundFriend(caller, { runtime: true });
 }
 
-async function denied(m, direction, reachedService) {
-  // Re-read the sender from a fresh, real node-signed GET. No incoming business request.
-  if (direction === 'incoming') await m.peer.read();
-  const context = direction === 'incoming' ? { headers: m.headers } : { channel: m.channel };
-  m.live.mock.resetCalls();
-  await assert.rejects(withPackagedBinding(m.service, { ...context, direction, root: m.peer.root.author,
-    signal: new AbortController().signal }, assert.fail), { code: 'forbidden' });
-  assert.equal(m.live.mock.callCount(), Number(reachedService));
-  if (reachedService) {
-    const [call] = m.live.mock.calls;
-    assert.deepEqual(call.arguments, ['friends', KIND, Object.keys(gateway.streams)]);
-    assert.equal(call.result, null);
-  }
+async function denied(m, direction, requireCandidate = false) {
+  await assert.rejects(binding(m, direction, requireCandidate, assert.fail), { code: 'forbidden' });
+}
+
+async function heldCandidate(m, direction) {
+  const entered = Promise.withResolvers(), late = Promise.withResolvers();
+  const pending = binding(m, direction, true, (_, signal) => { entered.resolve(signal); return late.promise; });
+  const active = await Promise.race([entered.promise, pending]);
+  const rejected = assert.rejects(pending, { code: 'forbidden' });
+  return { async rejectLate() {
+    assert.ok(active.aborted);
+    late.resolve('late');
+    await rejected;
+  } };
 }
 
 function stored(m, author, id) {
@@ -172,6 +579,15 @@ function stored(m, author, id) {
   try {
     return db.prepare('SELECT source, version, gone FROM directory_records WHERE kind=? AND author=? AND id=?').get(kind, author, id);
   } finally { db.close(); }
+}
+
+function withdrawal(m, before) {
+  const { record } = m.friends.directory.get({ kind, author: m.key, id: m.peer.key });
+  assert.ok(record.version > before);
+  assert.equal(verifyRecord(record).ok, true);
+  assert.equal(wire.checkGatewayAddress(record, { author: m.key, audience: m.peer.key,
+    version: stored(m, m.key, m.peer.key).version, current: true }), null);
+  return record;
 }
 
 async function candidate(m) {
@@ -200,6 +616,15 @@ async function candidate(m) {
   const row = stored(m, peer.key, m.key);
   assert.equal(row.source, m.channel);
   assert.equal(row.version, signed.version);
+  const raw = original(m);
+  assert.deepEqual(raw.record, signed);
+  assert.deepEqual(await m.check(raw), { id, roundId: m.roundId });
+  for (const direction of ['incoming', 'outgoing']) {
+    assert.equal(await binding(m, direction, true, snapshot => snapshot.candidate), id);
+  }
+  await assert.rejects(m.check({ ...raw, node: 'node:wrong' }));
+  await assert.rejects(m.check({ ...raw, record: projection[0] }));
+  await assert.rejects(m.check({ ...raw, record: { ...signed, body: { id: randomUUID() } } }));
   const path = [m.channel, scope, KIND].map(encodeURIComponent).join('/');
   for (const name of OUTBOUND) {
     const parse = value => friendStreamOf({ url: 'http://local/' + path + '/' + value + '/streams/' + name });
@@ -213,7 +638,12 @@ async function candidate(m) {
 function noBusiness(m) {
   assert.equal(m.open.mock.callCount(), 0);
   assert.equal(m.entered.filter(path => path.includes('/streams/')).length, 0);
+  noDispatch(m);
+}
+
+function noDispatch(m) {
   assert.equal(m.dispatch.mock.callCount(), 0);
+  for (const method of m.business) assert.equal(method.mock.callCount(), 0);
 }
 
 for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + linked, async t => {
@@ -226,26 +656,52 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   await admit(b);
   assert.equal(inbound(c).rootAuthor, b.root.author);
   assert.equal(inbound(b), null);
-  await denied(b, 'incoming', false);
+  await denied(b, 'incoming');
   await assert.rejects(renew(c), { code: 'forbidden' });
   assert.deepEqual(await c.snapshot(), []);
+  await admit(c);
+  await c.register();
+  await b.register();
+  await denied(c, 'outgoing', true);
+  const first = b.live();
+  await assert.rejects(b.probe('start', {}), /conflict/);
+  await assert.rejects(b.probe('duplicate', {}), /conflict/);
+  assert.ok(first.current());
+  assert.deepEqual(b.service.protocols.list(KIND), [b.record]);
   assert.deepEqual(await c.candidates(), []);
-  const input = address(c);
+  const input = { kind, id: b.key, body: { id: c.record.id }, signer: 'machine', expectAuthor: c.key, audience: [b.key] };
   await assert.rejects(c.probe('publish', input, 'other'), /归插件 friends/);
+  await assert.rejects(c.probe('publish', { ...input, body: {}, audience: [] }, 'other'), /归插件 friends/);
   await assert.rejects(c.probe('publish', { ...input, kind: 'friends/unreserved' }), /机器钥匙只签/);
   await assert.rejects(c.probe('publish', { ...input, expectAuthor: c.root.author }), /预期的作者/);
-  await admit(c);
-  await c.probe('publish', input);
+  for (const [name, args] of [['records', { kind }], ['publish', { kind, id: input.id, body: input.body }], ['retract', { kind }]]) {
+    await assert.rejects(c.probe('social', { name, input: args }, 'other'), /保留类型/);
+  }
+  await assert.rejects(handoff(c));
+  assert.deepEqual(await b.snapshot(), []);
+  await openGraph(c);
+  await openGraph(b);
+  await round(c, b);
+  b.service.packagedAccess.wire = { ...codec, checkGatewayAddress: undefined };
+  await assert.rejects(handoff(c), /forbidden/);
+  assert.equal(stored(c, c.key, b.key), undefined);
+  b.service.packagedAccess.wire = legacyWire;
+  await assert.rejects(handoff(c), /forbidden/);
+  assert.equal(stored(c, c.key, b.key), undefined);
+  b.service.packagedAccess.wire = codec;
+  await handoff(c);
   assert.deepEqual(await c.read(), b.binding);
   assert.deepEqual(await b.read(), c.binding);
-  await b.probe('publish', address(b));
+  await handoff(b);
   for (const m of [c, b]) {
     assert.deepEqual(await renew(m), { ok: true, author: m.root.author });
     assert.equal(inbound(m).rootAuthor, m.peer.root.author);
     assert.equal(await m.friends.packagedEndpoint(m.channel), m.node);
-    await denied(m, 'incoming', true);
-    await denied(m, 'outgoing', true);
     m.received = await candidate(m);
+    assert.deepEqual(await m.probe('guards', {}), {
+      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'forbidden', 'forward-discovery': 'forbidden',
+      'incoming-use': 'unsupported', 'forward-use': 'unsupported',
+    });
     rejectCandidate(m, m === c ? OUTBOUND : INBOUND);
     assert.ok(m.entered.includes('POST /v1/directory'));
   }
@@ -260,16 +716,33 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     await admit(x);
     const { bindingToken } = x.friends.registerInvite({ scope, expectedAuthor: b.root.author });
     await b.crossing.putBinding({ ip: x.ip, port: 8443 }, await x.read(), bindingToken);
+    await x.register();
     assert.equal(inbound(x).rootAuthor, b.root.author);
     assert.equal(b.friends.boundAuthor('node:' + x.node), c.root.author);
     assert.deepEqual(await x.snapshot(), []);
     assert.deepEqual(await x.candidates(), []);
+    const other = { ...b, peer: x, channel: 'node:' + x.node };
+    await withAddress(other, async (send, input) => {
+      assert.equal(input.peer.machine, x.key);
+      input.version = stored(b, c.key, b.key).version;
+      await assert.rejects(send({ ...original(b), node: input.peer.channel }), /binding/);
+    });
+    const [forC] = await c.snapshot();
+    await handoff(other);
+    const [forX] = await x.snapshot();
+    assert.deepEqual(forX.audience, [x.key]);
+    assert.deepEqual(forX.body, forC.body);
+    await other.source.cancel();
+    await until(() => stored(b, b.key, x.key).version > forX.version, 'withdraw only for X');
+    withdrawal(other, forX.version);
+    assert.deepEqual(await c.snapshot(), [forC]);
     noBusiness(x);
     await c.read(); // subsequent checks at B concern C, not X
   }
 
   b.online = false;
   assert.equal(await c.friends.packagedEndpoint(c.channel), null);
+  await denied(c, 'outgoing', true);
   const before = b.entered.filter(path => path === 'GET /v1/accord/binding').length;
   await assert.rejects(c.read(), { status: 502 });
   assert.equal(b.entered.filter(path => path === 'GET /v1/accord/binding').length, before);
@@ -280,52 +753,136 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   if (!b.link) {
     // Removing a node hides an existing signed address, without changing the GET.
     await b.friends.remove(b.channel);
-    assert.equal(stored(b, b.key, c.key).version, c.received.version);
+    await b.source.invalidated();
+    await until(() => stored(b, b.key, c.key).version > c.received.version, 'withdraw after unbind');
+    assert.equal(await b.probe('cancelled', {}), true);
     assert.equal(inbound(b), null);
     assert.deepEqual(await c.read(), b.binding);
     await assert.rejects(renew(c), { code: 'forbidden' });
     assert.deepEqual(await c.snapshot(), []);
-    await denied(b, 'incoming', false);
+    await denied(b, 'incoming');
     rejectCandidate(c, OUTBOUND);
     await admit(c);
-    assert.deepEqual(await candidate(c), c.received);
+    assert.deepEqual(await c.snapshot(), []);
+    assert.equal(await until(b.current, 'worker round after rebind'), b.roundId);
+    assert.equal(await b.probe('cancelled', {}), true);
+    await handoff(b);
+    c.received = await candidate(c);
+    b.received = await candidate(b);
   }
 
-  await b.probe('drop', 'first');
-  assert.equal(b.service.protocols.get(KIND, c.received.body.id), null);
-  await denied(b, 'incoming', false);
-  b.record = await b.probe('put', 'second');
-  assert.notEqual(b.record.id, c.received.body.id);
-  assert.deepEqual(await c.candidates(), [c.received]);
-  assert.deepEqual((await c.snapshot())[0].body, c.received.body);
-  rejectCandidate(c, OUTBOUND);
-  await b.probe('publish', address(b));
-  const replacement = await candidate(c);
-  rejectCandidate(c, OUTBOUND, replacement);
-  assert.ok(replacement.version > c.received.version);
-  await denied(b, 'incoming', true);
+  const old = original(c);
+  // Hold inspections open on both machines. Local stream loss and remote withdrawal
+  // independently invalidate the host's result, even if the callback ignores abort.
+  const remote = await heldCandidate(c, 'outgoing');
+  const local = await heldCandidate(b, 'incoming');
+  await b.probe('missing', {});
+  await local.rejectLate();
+  assert.equal(first.current(), false);
+  assert.equal(b.live(), null);
+  await denied(b, 'incoming');
 
-  const withdrawn = await b.probe('publish', address(b, true));
-  assert.ok(withdrawn.version > replacement.version);
+  await b.source.invalidated();
+  assert.equal(await b.current(), b.roundId);
+  assert.deepEqual(b.service.protocols.list(KIND), [b.record]);
+  assert.equal(verifyRecord(old.record).ok, true);
+  await until(() => stored(b, b.key, c.key).version > c.received.version, 'withdraw after stream loss');
+  const lost = withdrawal(b, c.received.version);
+  assert.deepEqual(await c.snapshot(), []);
+  await until(() => !original(c), 'stream loss replicated');
+  await remote.rejectLate();
+  await denied(c, 'outgoing', true);
+  await assert.rejects(c.check(old));
+  await b.probe('stop', {});
+  assert.equal(await b.probe('cancelled', {}), true);
+  assert.deepEqual(b.service.protocols.list(KIND), []);
+  await denied(b, 'incoming');
+  await assert.rejects(b.probe('fail', {}), /interrupted/);
+  assert.deepEqual(b.service.protocols.list(KIND), []);
+  assert.equal(b.live(), null);
+  await assert.rejects(b.probe('failAfterPut', {}), /no watch/);
+  assert.deepEqual(b.service.protocols.list(KIND), []);
+  await b.register(true);
+  assert.equal(first.current(), false);
+  assert.notEqual(b.record.id, c.received.body.id);
+  assert.equal(await b.probe('cancelled', {}), true);
+  assert.equal(await b.current(), b.roundId);
+  // The old write has committed, but its reply is still inside the worker.
+  // Deliver the next guard before allowing that write to observe cancellation.
+  await b.probe('hold', 'replace');
+  const delayed = assert.rejects(handoff(b));
+  await until(() => stored(b, b.key, c.key).version > lost.version, 'old UUID committed');
+  const stale = (await c.snapshot())[0];
+  assert.equal(stale.body.id, b.record.id);
+  await b.probe('stop', {});
+  await delayed;
+  await b.register(true);
+  assert.notEqual(stale.body.id, b.record.id);
+  const next = handoff(b);
+  await Promise.race([b.probe('queued', {}), next.then(() => assert.fail('new write bypassed old reply'))]);
+  assert.equal(stored(b, b.key, c.key).version, stale.version);
+  assert.equal(await b.probe('release', {}), 'AbortError');
+  await next;
+  b.received = await candidate(b);
+  const replacement = await candidate(c);
+  await assert.rejects(c.check(old));
+  rejectCandidate(c, OUTBOUND, replacement);
+  assert.ok(replacement.version > stale.version);
+  await assert.rejects(c.check({ node: c.channel, record: stale }));
+  assert.ok(b.live().current());
+
+  const prior = original(c);
+  assert.equal(await b.source.finish(), undefined);
+  const withdrawn = await until(() => {
+    const row = stored(b, b.key, c.key);
+    return row.version > replacement.version && row;
+  }, 'withdraw on normal return');
+  withdrawal(b, replacement.version);
   assert.deepEqual(await c.snapshot(), []);
   await until(() => !c.friends.get(replacement), 'withdrawal');
   assert.deepEqual(await c.candidates(), []);
   assert.equal(stored(b, b.key, c.key).version, withdrawn.version);
   assert.equal(stored(c, b.key, c.key).gone, 1);
+  assert.equal(await c.check(original(c)), null);
+  await assert.rejects(c.check(prior), /binding/);
   rejectCandidate(c, OUTBOUND, replacement);
 
+  const close = signRecord({ kind: 'coda/friend-close', author: b.root.author, id: c.root.author + '/' + b.roundId,
+    version: 1, body: { roundId: b.roundId } }, b.root.privateKey);
+  const held = await handoff(b, original(b));
+  assert.equal(await b.probe('cancelled', {}), false);
+  await b.probe('hold', 'close');
+  const aborted = assert.rejects(handoff(b), /aborted/i);
+  await until(() => stored(b, b.key, c.key).version > withdrawn.version, 'address committed before close');
+  await b.push({ lane: 'close', record: close });
+  await aborted;
+  assert.ok(stored(b, b.key, c.key).version > withdrawn.version);
+  assert.deepEqual(await c.snapshot(), []);
+  assert.equal(await b.probe('cancelled', {}), true);
+  await held.finish();
+  await assert.rejects(b.check(original(b)), /forbidden/);
+  await assert.rejects(handoff(b), /forbidden/);
+
+  await until(async () => await c.current() === null, 'close at C');
+  await until(() => stored(c, c.key, b.key).version > b.received.version, 'withdraw after synced close');
   const another = generateIdentity();
   const cert = signCert({ key: c.key, from: Date.now() - 1000, until: Date.now() + 60000 }, another.privateKey);
   assert.throws(() => c.friends.setCert({ root: another.author, cert }), { code: 'accord_root_conflict' });
   c.friends.clearCert();
-  await denied(c, 'incoming', false);
+  await denied(c, 'incoming');
+  await denied(c, 'outgoing');
   assert.equal((await b.read()).author, c.key);
   assert.equal(inbound(b).rootAuthor, c.root.author); // B still holds the prior certificate
   assert.deepEqual(await renew(b), { ok: true, author: b.root.author });
-  assert.deepEqual((await b.snapshot())[0].body, b.received.body);
+  assert.deepEqual(await b.snapshot(), []);
   rejectCandidate(b, INBOUND);
-  noBusiness(b);
-  noBusiness(c);
+  for (const m of [c, b]) {
+    const live = m.live();
+    await m.probe('deactivate', {});
+    assert.equal(live.current(), false);
+    assert.deepEqual(m.service.protocols.list(KIND), []);
+    noBusiness(m);
+  }
 });
 
 // Local parsing only. No business packet or preflight is sent to try the path.
@@ -349,3 +906,554 @@ test('the two friend streams cannot carry a same-root preflight', () => {
     }
   }
 });
+
+// The host checks signal identity synchronously. Only this experiment bridges one
+// worker result at a time. An invalidation is visible here only after the RPC returns.
+async function observeRound(m) {
+  const { root, peer, machine } = m.pair();
+  const snapshot = await m.probe('round', { root, peer, machine, role: m.service.packagedAccess.gatewayRole });
+  if (!snapshot) return null;
+  const relay = new AbortController();
+  const ended = m.probe('ended', {}).then(aborted => {
+    assert.equal(aborted, true);
+    relay.abort();
+  });
+  const term = { ...snapshot, signal: relay.signal };
+  m.observed = { ...term, ended };
+  m.currentTerm = (self, other, key) => self === root && other === peer && key === machine
+    && !term.signal.aborted ? term : null;
+  return m.observed;
+}
+
+async function publishMachine(m) {
+  const { service } = m;
+  const machine = new MachineRecord({ records: service.directoryRecords, self: () => service.serviceID, channel: 'stable',
+    backend: () => ({ name: m.node, platform: 'darwin', arch: 'arm64', delegationKey: m.key }),
+    facts: Promise.resolve(machineFacts({ platform: 'darwin' })), notes: () => null, conditions: () => [],
+    clock: service.clock, watch: (kind, fn) => service.kernel.watch(kind, fn) });
+  await machine.ready;
+  m.machine = machine;
+}
+
+function sendRoute(c, route, owner = c.root) {
+  const path = streamPath({ kind: records.host.name, id: c.service.serviceID }, 'route');
+  return signedPost(c, path, codec.canonical(route), owner);
+}
+
+function signedPost(c, path, body, owner = c.root, machine = c.key) {
+  const requestId = randomUUID(), method = 'POST';
+  const proof = signPersonProof({ v: 1, id: randomUUID(), subject: owner.author, audience: { machine },
+    requestId, method, path, bodyHash: sha256Body(body), iat: Date.now() - 1000, exp: Date.now() + 60000 }, owner.privateKey);
+  return fetch(c.url + path, { method, body, headers: {
+    authorization: 'Bearer owner', 'content-type': 'application/json', 'x-coda-request': requestId,
+    'x-coda-person-proof': encodeWirePayload(proof, MAX_PROOF_BYTES),
+  } });
+}
+
+async function ordinaryRecord(sender, phase) {
+  const receiver = sender.peer;
+  const social = (m, name, input) => m.probe('social', { name, input }, 'other');
+  const key = { kind: 'x', id: randomUUID() };
+  const ref = { ...key, author: sender.root.author };
+  const read = async () => (await social(receiver, 'records', { ...ref, includeAudience: true })).records;
+  const body = { from: sender.node, phase }, audience = [receiver.root.author];
+  assert.deepEqual(await read(), []);
+  const result = await social(sender, 'publish', { ...key, body, audience });
+  assert.equal(result.state, 'synced');
+  assert.equal(result.author, ref.author);
+  const visible = await until(async () => {
+    const rows = await read();
+    return rows.length && rows;
+  }, 'ordinary record via friends/social@1');
+
+  // Only after the receiving plugin sees it, compare the signed originals at both ends.
+  const { node, record } = receiver.friends.directory.get(ref);
+  assert.equal(node, receiver.channel);
+  assert.deepEqual(record, sender.friends.get(ref).record);
+  assert.equal(verifyRecord(record).ok, true);
+  const { sig, cert, ...projection } = record;
+  assert.deepEqual(cert, sender.friends.certInfo().cert);
+  assert.deepEqual(projection, { ...ref, body, audience, version: result.version });
+  assert.deepEqual(visible, [{ ...projection, local: false }]);
+
+  assert.deepEqual(await social(sender, 'retract', key), { state: 'retracted', count: 1 });
+  await until(async () => (await read()).length === 0, 'ordinary record retracted at peer');
+}
+
+test('native host needs the current verifier and a membership watch on D', async t => {
+  const term = new AbortController();
+  for (const verifier of [legacyWire, { ...codec, checkReply: undefined }, codec]) {
+    const trial = await trialReceiver(verifier, () => term.signal, verifier === codec ? {} : { watchMember: assert.fail });
+    const d = await machine(t, '3', null, generateIdentity(), { native: true, start: trial.start });
+    assert.deepEqual(await listing(d, d.root), []);
+    await refusedStreams(d, d.root, ['route', 'start-discovery']);
+  }
+});
+
+function membership(other, available = () => true) {
+  return {
+    memberCert: key => available() && key === other().key ? other().friends.certInfo().cert : null,
+    watchMember(key, changed, abort) {
+      assert.equal(key, other().key);
+      return other().friends.watchPackaged(changed, abort);
+    },
+  };
+}
+
+for (const split of [false, true]) for (const linked of ['C', 'B'])
+test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'), t => selection(t, linked, split));
+
+for (const legacy of ['C', 'B', 'CB'])
+test('legacy worker ' + legacy + ' cannot enable discovery', t => selection(t, 'C', false, legacy));
+
+async function selection(t, linked, split, legacy = '') {
+  const space = { name: 'r', members: [] };
+  let connection = new AbortController(), certified = true, forwarding;
+  const channel = new AbortController();
+  t.after(() => channel.abort());
+  const term = evidence => evidence.direction === 'outgoing' ? channel.signal : connection.signal;
+  const receiver = await trialReceiver({ ...codec }, term, {
+    rounds: { current: (...args) => c.currentTerm?.(...args) }, ...split && membership(() => d, () => certified),
+  });
+  const c = await machine(t, '1', linked === 'C' ? 'to-b' : null, generateIdentity(), {
+    start: receiver.start, space, legacy: legacy.includes('C'),
+    assemble(service) {
+      if (!split) return;
+      service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
+      service.packagedAccess['forward-discovery'] = input => forwarding = receiver.location.answerPackagedForward(service, input);
+    },
+  });
+  const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
+    rounds: { current: (...args) => b.currentTerm?.(...args) } } });
+  const b = await machine(t, '2', linked === 'B' ? 'to-c' : null, generateIdentity(), {
+    start: provider.start, legacy: legacy.includes('B'),
+    assemble(service) {
+      provider.location.startPackagedLocation(service.friends);
+      service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
+    },
+  });
+  const native = split && await trialReceiver({ ...codec }, term, membership(() => c));
+  const d = split ? await machine(t, '3', null, c.root, { native: true, start: native.start, space }) : c;
+  if (split) {
+    assert.notEqual(d.key, c.key);
+    assert.notEqual(d.id, c.id);
+    assert.deepEqual(d.peers, []);
+    assert.deepEqual(d.friends.list(), []);
+  }
+  await connect(c, b);
+  await connect(b, c);
+  b.binding = await c.read();
+  c.binding = await b.read();
+  await admit(b);
+  await admit(c);
+  await c.register();
+  await b.register();
+  await pair(d, c, 'receiver');
+  await listed(d, d.root);
+  for (const m of [c, b]) {
+    if (m.record) await listed(m, m.root, KIND);
+    else assert.deepEqual(await listing(m, m.root, KIND), []);
+    const { wire } = m.service.packagedAccess;
+    assert.equal(wire.checkGatewayAddress, codec.checkGatewayAddress);
+    assert.equal(wire.checkMutualQuery, codec.checkMutualQuery);
+    assert.equal(wire.checkMutualProof, codec.checkMutualProof);
+  }
+  if (split) {
+    const kind = c.service.protocols.types.get(KIND).plural;
+    const key = { kind, id: c.record.id };
+    const [local] = c.service.directoryRecords.directory.find(key);
+    assert.equal(local.record.author, c.id);
+    assert.deepEqual(d.service.directoryRecords.directory.find(key).map(({ node, record }) => [node, record]),
+      [[c.id, local.record]]);
+  }
+  const cross = d.crossing.openStream.bind(d.crossing);
+  const hops = t.mock.method(d.crossing, 'openStream');
+  const located = t.mock.method(d.service.packagedAccess.wire, 'checkGatewayProof');
+  const owner = t.mock.method(c.service.packagedAccess.wire, 'checkForward');
+  const accepted = t.mock.method(d.service.packagedAccess.wire, 'checkSelected');
+  const challenges = [], dial = c.friends.openStream.bind(c.friends);
+  const capture = async (peer, target, name, options, ...rest) => {
+    const [body, copy] = options.body.tee();
+    challenges.push(new Response(copy).arrayBuffer());
+    return dial(peer, target, name, { ...options, body }, ...rest);
+  };
+  const open = t.mock.method(c.friends, 'openStream', capture);
+  const verified = t.mock.method(c.service.packagedAccess.wire, 'checkMutualProof');
+  const received = t.mock.method(b.service.packagedAccess.wire, 'checkMutualQuery');
+  const machines = new Set([c, b, d]);
+  for (const m of machines) m.business.push(t.mock.method(m.service.packagedAccess.wire, 'checkHint'));
+  const route = (roundId = c.roundId) => ({ v: 1, profile: vectors.profile, r: c.root.author, p: c.friends.boundAuthor(c.channel),
+    d: d.key, c: c.key, roundId, nonce: randomBytes(16).toString('hex') });
+  const refuse = async (...args) => {
+    const answer = await sendRoute(d, ...args);
+    assert.notEqual(answer.status, 200);
+    await answer.arrayBuffer();
+  };
+  const offers = [];
+  for (const m of [c, b]) {
+    const publish = m.friends.publish.bind(m.friends);
+    t.mock.method(m.friends, 'publish', input => {
+      const result = publish(input);
+      if (input.kind === kind && input.audience.length) {
+        offers.push(m.node);
+        if (offers.length === 1) {
+          assert.equal(stored(m.peer, m.peer.key, m.key), undefined);
+          assert.equal(original(m), undefined);
+        }
+      }
+      return result;
+    });
+  }
+  const align = async (version, afterInit) => {
+    const [init, accept] = linked === 'C' ? [c, b] : [b, c];
+    const before = offers.length;
+    await round(init, accept, version, afterInit, async m => {
+      noDispatch(m);
+      await handoff(m);
+    });
+    assert.deepEqual(offers.slice(before).sort(), [c.node, b.node]);
+    for (const m of [c, b]) await candidate(m);
+  };
+  for (const m of [c, b]) {
+    await openGraph(m);
+    assert.deepEqual(await m.candidates(), []);
+    noBusiness(m);
+  }
+  if (legacy) {
+    await round(c, b);
+    for (const m of [c, b]) {
+      assert.equal((await observeRound(m)).roundId, m.roundId);
+      if (m.record) await assert.rejects(handoff(m), /forbidden/);
+      else await denied(m, 'outgoing');
+      assert.deepEqual(await m.snapshot(), []);
+    }
+    assert.deepEqual(offers, []);
+    await refuse(route());
+    assert.equal(accepted.mock.callCount(), 0);
+    assert.equal(open.mock.callCount(), 0);
+    assert.equal(received.mock.callCount(), 0);
+    assert.equal(verified.mock.callCount(), 0);
+    noBusiness(b);
+    for (const m of [c, b]) {
+      noDispatch(m);
+      m.unchanged();
+      await ordinaryRecord(m, 'legacy');
+      assert.equal(await m.current(), m.roundId);
+    }
+    return;
+  }
+  await align(1, async id => {
+    for (const m of [c, b]) {
+      assert.equal(await observeRound(m), null);
+      assert.deepEqual(await m.candidates(), []);
+    }
+    await refuse(route(id));
+    assert.equal(open.mock.callCount(), 0);
+    assert.equal(received.mock.callCount(), 0);
+    for (const m of [c, b]) noDispatch(m);
+  });
+  noBusiness(b);
+  assert.equal(c.open.mock.callCount(), 0);
+  noDispatch(c);
+  await refuse(route()); // Addresses alone, no worker terms handed off.
+  const firstC = await observeRound(c);
+  assert.equal(firstC.roundId, c.roundId);
+  await refuse(route(), generateIdentity());
+  assert.equal(open.mock.callCount(), 0);
+  const missingB = route();
+  await refuse(missingB); // B has not supplied a term yet.
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(received.mock.callCount(), 0);
+  const firstB = await observeRound(b);
+  assert.equal(firstB.roundId, firstC.roundId);
+
+  if (split) {
+    certified = false; // Neither the directory nor D's challenge can replace C's independent certificate source.
+    const before = hops.mock.callCount();
+    await refuse(route());
+    assert.equal(hops.mock.callCount(), before + 1);
+    assert.equal(open.mock.callCount(), 1);
+    certified = true;
+  }
+
+  const select = async request => {
+    const start = hops.mock.callCount(), proofs = located.mock.callCount(), prior = accepted.mock.callCount();
+    const before = open.mock.callCount(), checks = verified.mock.callCount();
+    const response = await sendRoute(d, request);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.status, 200, bytes.toString());
+    const selected = codec.decode('Selected', bytes);
+    codec.checkSelected(selected, request, Date.now());
+    assert.deepEqual(Object.keys(selected).sort(), Object.keys(vectors.selected).sort());
+    assert.deepEqual([selected.b, selected.bCert, selected.cCert], [b.key, b.friends.certInfo().cert, c.friends.certInfo().cert]);
+    assert.equal(open.mock.callCount(), before + 1);
+    assert.equal(verified.mock.callCount(), checks + 1);
+    const [proof, query, snapshot, expected] = verified.mock.calls.at(-1).arguments;
+    const [incoming, reverse, held] = received.mock.calls.at(-1).arguments;
+    assert.deepEqual(incoming, query);
+    codec.checkMutualQuery(query, reverse, held, Date.now());
+    assert.deepEqual([reverse.peer.channel, snapshot.peer.channel], [b.channel, c.channel]);
+    assert.deepEqual([proof.serviceID, proof.recordId, query.sender, query.senderRecordId],
+      [b.service.serviceID, b.record.id, c.service.serviceID, c.record.id]);
+    codec.checkMutualProof(proof, query, snapshot, { ...expected, requestHash: codec.digest(request),
+      pending: codec.digest(query) }, Date.now());
+    assert.equal(located.mock.callCount(), proofs + 1);
+    assert.equal(accepted.mock.callCount(), prior + 1);
+    const [location, challenge, heldGateway] = located.mock.calls.at(-1).arguments;
+    codec.checkGatewayProof(location, challenge, heldGateway, Date.now());
+    assert.deepEqual([challenge.sender, challenge.senderCert, location.serviceID, location.recordId, location.cert],
+      [d.id, d.cert, c.id, c.record.id, c.cert]);
+    const [packet, stream, principal] = owner.mock.calls.at(-1).arguments;
+    assert.equal(stream, 'select');
+    codec.checkForward(packet, stream, principal, Date.now());
+    assert.deepEqual([packet.request, packet.owner.dCert], [request, d.cert]);
+    assert.equal(sha256Body(codec.canonical(request)), 'sha256:' + packet.owner.requestHash);
+    assert.equal(packet.owner.requestHash, query.requestHash);
+    assert.equal(sha256Body(Buffer.from(await challenges.at(-1))), 'sha256:' + proof.requestHash);
+    assert.ok(selected.exp <= proof.exp && proof.exp <= packet.owner.exp && packet.owner.exp <= location.exp);
+    assert.equal(hops.mock.callCount(), start + (split ? 2 : 0));
+    if (split) {
+      for (const { arguments: [to, record, name, options] } of hops.mock.calls.slice(start)) {
+        assert.deepEqual([to, record, name, options.headers],
+          [{ owner: c.id }, { kind: KIND, id: c.record.id }, 'select', { 'content-type': 'application/json' }]);
+      }
+      assert.deepEqual(c.arrivals.slice(-2), Array(2).fill([streamPath(c.record, 'select'), 'backend:' + d.id, undefined, undefined]));
+    }
+    assert.deepEqual(b.arrivals.at(-1), [streamPath(b.record, 'incoming-discovery'), b.channel, undefined, undefined]);
+    assert.equal(receiver.location.pendingCount(c.friends), 0);
+    assert.throws(() => codec.checkSelected(selected, route(), Date.now()));
+  };
+  const first = route(firstC.roundId);
+  await select(first);
+  await refuse(first);
+  assert.notEqual(c.root.author, b.root.author);
+  await ordinaryRecord(c, 'selected');
+  assert.equal(open.mock.callCount(), 2);
+  const old = original(c);
+  await until(() => c.friends.directory.follows().some(row => row.node === c.channel
+    && row.ready && !row.snapshotting && row.state === 'following'), 'C following after ordinary record');
+  const watching = await heldCandidate(c, 'outgoing');
+  await b.source.cancel();
+  await until(() => stored(b, b.key, c.key).version > old.record.version, 'B cancelled');
+  withdrawal(b, old.record.version);
+  await until(() => !original(c), 'B address withdrawn');
+  await watching.rejectLate();
+  assert.equal(verifyRecord(old.record).ok, true);
+  assert.deepEqual(b.service.protocols.list(KIND), [b.record]);
+  assert.ok(b.live().current());
+  await assert.rejects(c.check(old));
+  await refuse(route());
+  for (const m of [c, b]) {
+    const bound = m.friends.list().filter(row => row.bound);
+    assert.deepEqual(bound.map(row => [row.node, row.author, row.machine]), [[m.channel, m.peer.root.author, m.peer.key]]);
+    assert.equal(await m.probe('round', m.pair()), firstC.roundId);
+    await ordinaryRecord(m, 'withdrawn');
+  }
+  assert.ok(!firstC.signal.aborted && !firstB.signal.aborted);
+  await assert.rejects(c.check(old));
+  assert.equal(open.mock.callCount(), 2);
+  await handoff(b);
+  assert.ok((await candidate(c)).version > old.record.version);
+  await assert.rejects(c.check(old));
+
+  // Hold C's received proof or B's HTTP completion without touching the one-shot discovery context.
+  const path = streamPath(b.record, 'incoming-discovery');
+  const reached = Promise.withResolvers(), release = Promise.withResolvers(), late = Promise.withResolvers();
+  if (linked === 'C') {
+    t.mock.method(c.service.packagedAccess.wire, 'decode', (type, raw) => {
+      const result = codec.decode(type, raw);
+      if (type === 'GatewayProof' && result.role === 'mutual') late.resolve(result);
+      return result;
+    });
+    open.mock.mockImplementationOnce(async (...args) => {
+      const response = await capture(...args);
+      reached.resolve({ bytes: Buffer.from(await response.clone().arrayBuffer()), signal: args[3].signal });
+      await release.promise;
+      return response;
+    });
+  } else {
+    const pause = (req, res) => {
+      if (req.method !== 'POST' || req.url !== path) return;
+      b.entry.off('request', pause);
+      const end = res.end.bind(res);
+      res.end = bytes => {
+        res.end = end;
+        if (res.statusCode !== 200) return end(bytes);
+        reached.resolve({ bytes, res });
+        return res;
+      };
+    };
+    b.entry.prependListener('request', pause);
+    t.after(() => b.entry.off('request', pause));
+  }
+  const pending = route(), response = refuse(pending);
+  const { bytes, signal, res } = await Promise.race([reached.promise, response.then(() => assert.fail('no signed reply'))]);
+  const proof = codec.decode('GatewayProof', bytes);
+  const [query] = received.mock.calls.at(-1).arguments;
+  await binding(c, 'outgoing', true, snapshot => {
+    codec.checkMutualProof(proof, query, snapshot, { profile: vectors.profile, current: true, direction: 'outgoing',
+      endpoint: c.node, root: c.root.author, key: c.key, serviceID: c.service.serviceID, recordId: c.record.id,
+      peer: snapshot.peer, peerRecordId: snapshot.candidate, round: { state: 'active', roundId: firstC.roundId },
+      requestHash: codec.digest(pending), pending: codec.digest(query) }, Date.now());
+  });
+  if (linked === 'C') assert.equal(signal.aborted, false);
+  else assert.ok(!res.destroyed && !res.writableFinished);
+  const [local, remote, here, there] = linked === 'C' ? [c, b, firstC, firstB] : [b, c, firstB, firstC];
+  // Hold the real upgrade, leaving directory and selection HTTP live.
+  const gate = local.graphGate = { reached: Promise.withResolvers(), release: Promise.withResolvers() };
+  const close = { lane: 'close', record: signRecord({ kind: 'coda/friend-close', author: local.root.author,
+    id: remote.root.author + '/' + here.roundId, version: 1, body: { roundId: here.roundId } }, local.root.privateKey) };
+  await local.push(close);
+  await here.ended;
+  if (linked === 'C') assert.ok(signal.aborted);
+  else {
+    await response;
+    await assert.rejects(open.mock.calls[2].result);
+    assert.ok(res.destroyed && !res.writableFinished);
+  }
+  assert.equal(await observeRound(local), null);
+  await gate.reached.promise;
+  assert.equal(there.signal.aborted, false);
+  assert.equal(await remote.current(), there.roundId);
+  assert.equal(await remote.fact(close.record.sig), null);
+  delete local.graphGate;
+  gate.release.resolve();
+  await there.ended;
+  assert.deepEqual(await remote.fact(close.record.sig), close);
+  assert.equal(await observeRound(remote), null);
+  await until(() => !original(c) && !original(b), 'both withdrawals after close');
+  assert.deepEqual(await Promise.all([c.source.finish(), b.source.finish()]), [undefined, undefined]);
+  await align(2);
+  const nextC = await observeRound(c), nextB = await observeRound(b);
+  assert.notEqual(nextC.roundId, firstC.roundId);
+  assert.equal(nextC.roundId, nextB.roundId);
+  assert.ok(firstC.signal.aborted && firstB.signal.aborted);
+  if (linked === 'C') {
+    assert.ok(signal.aborted);
+    release.resolve();
+    assert.deepEqual(await late.promise, proof);
+    await response;
+  } else assert.ok(res.destroyed && !res.writableFinished);
+  assert.equal(verified.mock.callCount(), 1);
+  await refuse(route(firstC.roundId));
+  assert.equal(open.mock.callCount(), 3);
+  const fresh = route(nextC.roundId);
+  await select(fresh);
+
+  assert.deepEqual(b.entered.filter(item => item.includes('/streams/')), Array(4).fill('POST ' + path));
+  assert.equal(open.mock.callCount(), 4);
+  assert.equal(c.open.mock.callCount(), 4);
+  assert.equal(b.open.mock.callCount(), 0);
+  const requests = [missingB, first, pending, fresh], nonces = new Set();
+  for (const [i, call] of open.mock.calls.entries()) {
+    const [peer, target, name, options] = call.arguments;
+    assert.deepEqual([peer.channel, peer.machine, target, name, options.headers],
+      [c.channel, b.key, { kind: KIND, id: b.record.id }, 'incoming-discovery', { 'content-type': 'application/json' }]);
+    const query = codec.decode('MutualQuery', Buffer.from(await challenges[i]));
+    assert.deepEqual(Object.keys(query).sort(), Object.keys(vectors.selection.query).sort());
+    assert.equal(query.requestHash, codec.digest(requests[i]));
+    assert.notEqual(query.nonce, requests[i].nonce);
+    assert.deepEqual([query.sender, query.senderRecordId, query.audience, query.recordId, query.roundId],
+      [c.service.serviceID, c.record.id, b.key, b.record.id, requests[i].roundId]);
+    nonces.add(query.nonce);
+  }
+  assert.equal(nonces.size, 4);
+  if (split) {
+    // Pause only after the original Selected has crossed HTTP. Reconnect before releasing it.
+    const held = Promise.withResolvers(), resume = Promise.withResolvers();
+    const stale = route(), prior = accepted.mock.callCount();
+    hops.mock.mockImplementationOnce(async (...args) => {
+      const reply = await cross(...args);
+      held.resolve({ bytes: Buffer.from(await reply.clone().arrayBuffer()), signal: args[3].signal });
+      await resume.promise;
+      return reply;
+    }, hops.mock.callCount() + 1);
+    const refused = refuse(stale);
+    const paused = await Promise.race([held.promise, refused.then(() => assert.fail('no selection to hold'))]);
+    codec.checkSelected(codec.decode('Selected', paused.bytes), stale, Date.now());
+    assert.equal(paused.signal.aborted, false);
+    c.online = false;
+    connection.abort();
+    assert.ok(paused.signal.aborted);
+    connection = new AbortController();
+    c.online = true;
+    resume.resolve();
+    await refused;
+    await refuse(stale);
+    assert.equal(accepted.mock.callCount(), prior);
+    await select(route());
+    assert.equal(d.open.mock.callCount(), 0);
+    assert.equal(native.location.pendingCount(d.friends), 0);
+
+    // A separate native locate must stop at the missing activation-bound handoff.
+    const iat = Date.now();
+    const locate = { ...vectors.locate, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
+      audience: b.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
+    locate.sig = sign(null, codec.signingBytes('Request', locate), d.root.privateKey).toString('hex');
+    const before = open.mock.callCount(), checks = verified.mock.callCount(), start = hops.mock.callCount();
+    const checked = t.mock.method(d.service.packagedAccess.wire, 'checkRequest');
+    const incomingRequest = t.mock.method(b.service.packagedAccess.wire, 'checkIncoming');
+    const answer = t.mock.method(d.service.packagedAccess.wire, 'checkReply');
+    const reply = await signedPost(d, streamPath({ kind: records.host.name, id: d.id }, 'start-discovery'), codec.canonical(locate));
+    assert.equal(reply.status, 409);
+    assert.equal((await reply.json()).error.code, 'handler_error');
+    await assert.rejects(forwarding, { code: 'unsupported', message: '当前好友登记缺少受限转交和开流能力' });
+    assert.deepEqual(hops.mock.calls.slice(start).map(call => call.arguments[2]), ['select', 'forward-discovery']);
+    assert.deepEqual(checked.mock.calls.at(-1).arguments[0], locate);
+    const [packet, name, expected] = owner.mock.calls.at(-1).arguments;
+    assert.equal(name, 'forward-discovery');
+    codec.checkForward(packet, name, expected, Date.now());
+    assert.deepEqual(packet.request, locate);
+    assert.equal(incomingRequest.mock.callCount(), 0);
+    assert.equal(answer.mock.callCount(), 0);
+    assert.deepEqual(c.arrivals.at(-1), [streamPath(c.record, name), 'backend:' + d.id, undefined, undefined]);
+    assert.equal(open.mock.callCount(), before + 1);
+    assert.equal(verified.mock.callCount(), checks + 1);
+    assert.equal(verified.mock.calls.at(-1).error, undefined);
+    const [proof, query, snapshot, evidence] = verified.mock.calls.at(-1).arguments;
+    codec.checkMutualProof(proof, query, snapshot, { ...evidence, requestHash: codec.digest(locate),
+      pending: codec.digest(query) }, Date.now());
+    assert.deepEqual(codec.decode('MutualQuery', Buffer.from(await challenges.at(-1))), query);
+    assert.equal(receiver.location.pendingCount(c.friends), 0);
+    assert.deepEqual(b.entered.filter(item => item.includes('/streams/')), Array(before + 1).fill('POST ' + path));
+  }
+  for (const m of machines) {
+    noDispatch(m);
+    m.unchanged();
+    assert.ok(!m.entered.some(path => path.endsWith('/streams/hint')));
+    assert.ok(m.arrivals.every(([, , proof, auth]) => proof === undefined && auth === undefined));
+  }
+  // A signed business Request on the very same live friend path is not a mutual challenge.
+  const iat = Date.now();
+  const value = { ...vectors.discover, r: c.root.author, p: b.root.author, d: c.key, c: c.key, b: b.key,
+    audience: generateIdentity().author, roundId: fresh.roundId, iat, exp: iat + 30000 };
+  value.sig = sign(null, codec.signingBytes('Request', value), c.root.privateKey).toString('hex');
+  const target = codec.delegationTarget(value, randomUUID());
+  const body = codec.canonical(value), host = b.service.packagedAccess;
+  const decode = t.mock.method(host.wire, 'decodeMutualQuery');
+  const source = t.mock.method(b.friends, 'delegationSource');
+  const reads = t.mock.method(host.wire, 'decodeStream');
+  const incoming = t.mock.method(host.wire, 'checkIncoming');
+  await binding(c, 'outgoing', true, async ({ peer }, signal) => {
+    codec.checkIncoming(value, 'incoming-discovery', { ...value, friend: inbound(b) }, Date.now());
+    await assert.rejects(dial(peer, { kind: KIND, id: b.record.id }, 'incoming-discovery', {
+      method: 'POST', suffix: '', search: '', headers: { 'content-type': 'application/json' },
+      body: new Response(body).body, signal,
+    }), { code: 'not_found' });
+  });
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(reads.mock.calls[0].arguments[1], Buffer.from(body));
+  assert.deepEqual(reads.mock.calls[0].result, value);
+  assert.equal(incoming.mock.callCount(), 1);
+  assert.equal(incoming.mock.calls[0].arguments[0], reads.mock.calls[0].result);
+  assert.equal(incoming.mock.calls[0].error, undefined);
+  assert.equal(decode.mock.callCount(), 0);
+  assert.equal(source.mock.callCount(), 0);
+  assert.equal(b.open.mock.callCount(), 0);
+  const entrance = t.mock.method(b.service.providers.pluginHost, 'answerStream');
+  assert.equal(await b.probe('ordinary', { ...target, body, delegateFriend: target.record.id }), 'forbidden');
+  assert.equal(entrance.mock.callCount(), 0);
+  assert.equal(await b.probe('ordinary', { ...target, body }), 'not_found');
+  assert.equal(entrance.mock.callCount(), 1);
+  for (const m of machines) noDispatch(m);
+}

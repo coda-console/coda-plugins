@@ -94,7 +94,7 @@ export function latestRecords(records) {
   return latest;
 }
 
-function foldLatest(latest, a, b) {
+function foldLatest(latest, a, b, withClaims) {
   const closed = new Set();
   for (const record of latest.values()) {
     if (record.kind !== CLOSE_KIND) continue;
@@ -105,7 +105,7 @@ function foldLatest(latest, a, b) {
   const open = [claimA, claimB].filter(one => one && one.body.roundId !== null && !closed.has(one.body.roundId));
   const result = { closed: [...closed].sort() };
   if (open.length === 2 && open[0].body.roundId === open[1].body.roundId && open[0].body.role !== open[1].body.role)
-    return { state: 'active', roundId: open[0].body.roundId, ...result };
+    return { state: 'active', roundId: open[0].body.roundId, ...result, ...withClaims ? { claims: open } : {} };
   const inits = open.filter(one => one.body.role === 'init')
     .sort((x, y) => y.version - x.version || (y.author > x.author ? 1 : -1));
   if (!inits.length) return { state: 'none', ...result };
@@ -114,9 +114,10 @@ function foldLatest(latest, a, b) {
 
 /**
  * 一对根身份的好友状态。`state` 是已验过的 claim / close 记录（任意顺序、可重复）。
+ * withClaims 仅在 active 时附上按传入根顺序排列的两条当前声明。
  * 结果 { state: "active", roundId } | { state: "pending", candidateRound: { roundId, initiator } } | { state: "none" }，都带 closed（已关轮次，升序）。
  */
-export const foldFriendPair = (state, authorA, authorB) => foldLatest(latestRecords(state), authorA, authorB);
+export const foldFriendPair = (state, authorA, authorB, withClaims) => foldLatest(latestRecords(state), authorA, authorB, withClaims);
 
 /** 记录里出现的每一对根身份的状态：[{ pair: [较小, 较大], ...foldFriendPair }]，按 pair 升序。 */
 export function foldFriendGraph(state) {

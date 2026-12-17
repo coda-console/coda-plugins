@@ -1,24 +1,35 @@
+import { isAuthor } from 'coda-view://lib/v1/accord.js';
 import { h } from './dom.mjs';
 
-// 客户端还没有原生接收端或可信的本地能力、好友轮次提示。接入后，同一访问代次返回同一份快照，
-// 换空间、换根、关轮或来源失效即作废，切回也不复用。不能从页面参数或通道状态推断。
-export const packagedNavigation = { current: () => null };
+// 整份通知只属于当前文档。重新登记或换证后三个字段可能都没变，仍给每位好友新的快照。
+export function packagedHints(value) {
+  const hints = new Map();
+  if (!Array.isArray(value)) return hints;
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).length !== 3) return new Map();
+    const { selfRoot, providerRoot, activeRoundId } = item;
+    if (!isAuthor(selfRoot) || !isAuthor(providerRoot) || selfRoot === providerRoot || selfRoot !== value[0].selfRoot
+      || typeof activeRoundId !== 'string' || !/^[0-9a-f]{32}$/.test(activeRoundId) || hints.has(providerRoot)) return new Map();
+    hints.set(providerRoot, { selfRoot, activeRoundId });
+  }
+  return hints;
+}
 
-export function packagedEntry(coda, detail, friend, active, redraw) {
+export function packagedEntry(coda, detail, friend, hints, active, redraw) {
   const providerRoot = friend.rootAuthor;
-  const snapshot = friend.identityKind === 'person' && !friend.heldOnly && packagedNavigation.current(providerRoot);
-  if (snapshot?.supported !== true || snapshot.unrestrictedOwner !== true || !snapshot.activeRoundId
-    || snapshot.providerRoot !== providerRoot || !snapshot.selfRoot || typeof coda.open !== 'function'
+  const snapshot = friend.identityKind === 'person' && !friend.heldOnly && hints.get(providerRoot);
+  if (!snapshot || typeof coda.open !== 'function'
     || !friend.connections.some(c => c.selfAuthor === snapshot.selfRoot && c.status === 'bound' && !c.conflict)) {
     detail.packaged = null;
     return null;
   }
 
   if (detail.packaged?.snapshot !== snapshot) detail.packaged = { snapshot };
+  if (detail.dir !== 'in') return null;
   const entry = detail.packaged;
-  const current = () => active() && detail.packaged === entry && packagedNavigation.current(providerRoot) === snapshot;
+  const current = () => active() && detail.packaged === entry;
   async function open(event) {
-    if (document.visibilityState !== 'visible' || !event.currentTarget.isConnected || entry.busy || !current()) return;
+    if (!event.isTrusted || document.visibilityState !== 'visible' || !event.currentTarget.isConnected || entry.busy || !current()) return;
     entry.busy = true;
     entry.failed = false;
     redraw();

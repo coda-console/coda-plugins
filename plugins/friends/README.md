@@ -289,12 +289,12 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 | 操作 | 作用 |
 | --- | --- |
 | `friends`（读） | 互认的好友（`includePending` 带上待互认与冲突的），只来自 Accord 的好友表：`{ selfAuthor, certState, friends }`，每行的 `title` 是公钥派生的展示名，不读名片记录；指向同一公钥的多条通道合并成一行，顶层 `node`、`peerNode`、`scope` 取代表通道，`channels` 列出各条通道 |
-| `records`（读） | 按 `kind`、`author`、`id`、`cursor` 读好友分享的记录，不读 `binding`、`friends/rpc-` 前缀、`friends/session-read` 与 `friends/session-read-notice` |
+| `records`（读） | 按 `kind`、`author`、`id`、`cursor` 读好友分享的记录，不读 `binding`、`friends/rpc-` 前缀、`friends/session-read`、`friends/session-read-notice` 与 `friends/packaged-address` |
 | `publish` | 发布 `{ kind, id, body, audience? }`；同作者同内容不重发，换作者重发 |
 | `retract` | 撤回一条，或省略 `id` 撤回本机在这个 `kind` 下的全部（含队列里还没发出去的） |
 | `outbox`（读） | 待发与已同步条目的状态，从不给出 `body` |
 
-- `publish`、`retract` 拒绝保留类型 `binding`、`profile`、`friends`、`friends/card`、`coda/profile`、`coda/friends`、`friends/session-read`、`friends/session-read-notice`、整个 `friends/rpc-` 前缀，以及只能由个人根直签、经 `friends/graph-sync@1` 同步的好友事实 `coda/friend-claim`、`coda/friend-close`（网关绝不代签或撤回）；`kind` 须是 Accord 的格式，`id` 至多 200 个字符、256 字节，`body` 是对象且 JSON 至多 64 KiB，`audience` 每项是 `public` 或 `ed25519:` 加 64 位十六进制，至多 500 项。
+- `publish`、`retract` 拒绝保留类型 `binding`、`profile`、`friends`、`friends/card`、`coda/profile`、`coda/friends`、`friends/session-read`、`friends/session-read-notice`、`friends/packaged-address`、整个 `friends/rpc-` 前缀，以及只能由个人根直签、经 `friends/graph-sync@1` 同步的好友事实 `coda/friend-claim`、`coda/friend-close`（网关绝不代签或撤回）；`kind` 须是 Accord 的格式，`id` 至多 200 个字符、256 字节，`body` 是对象且 JSON 至多 64 KiB，`audience` 每项是 `public` 或 `ed25519:` 加 64 位十六进制，至多 500 项。
 - 没有身份、证书过期（或发布遇到 `invalid_state`）、`kind` 被暂停、发布失败时，待发的 `body` 暂存在本机 `outbox.json`；同步成功就释放 `body`，只留去重用的 `lastAuthor`、`lastSyncedHash`、`lastSyncedAt`；撤回完成就删掉条目。证书恢复后自动补发、补撤；待撤的条目记着排队时的作者（`targetAuthor`），换了作者不会替新作者撤，没有身份时的撤回只清本机未发出的待发，不排待撤。意图先落盘再签名，签名成功立即落盘确认；`outbox.json`、`policy.json` 读不出来（不是缺失或损坏）就报错，不当空表。
 - 旧版留在 `outbox.json` 里的保留类型条目（如已下线的名片 `friends/card`、升级前入队的 `friends/rpc-*`）读表时直接丢掉，随启动或下一次冲洗落盘清理，不补发、也不挡着别的待发条目。插件不会去撤回 Accord 里历史上已发布的旧名片记录。
 - 暂停与恢复某个 `kind` 的外发：`coda self policy.setKind '{"kind":"…","paused":true}'`，`coda self policy.get` 读现状（`policy.json`）；暂停只拦发布，不拦撤回。
@@ -323,29 +323,68 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 个人好友详情的「TA 授给我」在资源筛选栏上方预留独立的「封装助手」按钮。它不参与资源计数、分组或筛选，不表示已经获权或助手可用。本机无需安装 friends、直连好友或持有授权副本。
 
-当前 Mac 客户端（`7c9f2029`）能打开视图，但没有这项导航的原生接收端和能力提示。`friends/machine@1` 的认证通道摘要也不能证明双方直签的好友轮次生效。因此 `view/packaged-navigation.mjs` 的 `packagedNavigation.current(P)` 在生产中始终返回空，仅页面测试提供本地快照。
+Mac 需求分支（`71e19628`）已接收此导航，好友页也已接入原生 `packagedNavigation` 通知。**生产宿主尚未提供完整的可信服务，入口默认隐藏**。旧宿主没有通知时同样隐藏。页面不查权、不选机，不能从在线状态、普通通道、版本、`open`、页面参数或模块消息推断支持或授权。
 
-- 启用前须对齐可信的本地提示。原生端明确支持该导航，确认来源是非受限机主的 friends 好友页，当前空间、本人根 R 与提供方根 P 的双方签名轮次有效，才可提供快照。沿用个人好友读模型，匹配同 R 的已认证互认记录，不以通道在线、客户端版本、`coda.open` 存在或页面参数推断支持。切空间、换根、关轮或来源失效立即作废并刷新入口，切回也换新快照。
+- 页面在原 `friends/machine@1` 订阅前用 `coda.on` 监听。Mac 只向已就绪、有权看该好友的普通机主文档发送整份提示，每项仅有本人根 `selfRoot`、提供方根 `providerRoot` 和生效轮次 `activeRoundId`。页面只在本页内存保留这次提示，与同本人根、已互认且无冲突的个人好友连接求交。连接可以只在同空间的另一台机器上，也可以在本机。
+- 空数组撤下入口。格式错误、本人根混杂或提供方重复时整份丢弃并清空。每次通知都替换旧提示，即使换证或重新登记后三项相同，也不沿用旧点击和打开结果。
 - 仅用户点击时，由插件 `friends` 的视图 `friends` 请求本页导航 `coda.open({ view: 'friends', args: { packagedAccess: { providerRoot: P } } })`。P 是详情中该好友的个人根公钥，不附选机、路由或执行参数。页面加载、刷新、切页和收到 `args` 或 `context` 均不触发助手请求。
 - Mac 须在原生端独立核对实际来源、当前本人、空间与生效好友关系。P 只提示界面选中谁。用可信数据展示对象，经原生界面明确确认后才可发现。导航不签名、不核权、不提交，不把候选、助手或会话数据交给页面。
 
-## 目录封装助手的收方和提供方网关（未接线）
+## 目录封装助手的收方和提供方网关（仅隔离实验）
 
-`lib/packaged-receiver.mjs` 仅实现 C 内部的 `select`、`forward-discovery` 和 `forward-use`。清单和模块没有注册记录、流或页面入口。此版本不能通过好友使用目录封装助手，不改变扫码、认领或已有授权。
+0.43.5 起，friends 独占 Accord 种类 `friends/packaged-address`。通用网关不读写、不代发或撤回，旧队列里的发布与撤回也会清理。**生产不自动发布或使用地址**。生产清单没有新增记录协议、流、页面操作或权限。
 
-C 用本机已验事实库的 `foldPair` 核当前轮次，用 `rootChannels` 初筛通道。选路优先上次成功的合格通道。签给 B 的请求只送一次，经本机 Accord 的 `friend` 流送到该 B 真实记录的 `incoming-discovery` 或 `incoming-use`。仅转送规范的内层请求，验过答复后沿原路返回。内存只记通道偏好和有效期内的 D 与请求摘要去重信息。写入可能送达后失去可信答复，结果记为未知，不重发。
+仓内的 `packaged.mjs` 只用于[隔离跨根实验](../../test/plugins/friends/packaged-cross-root.md)，不在发布文件中。它沿用 friends 启停，从协议包取 `friends/packaged-access@1` 的六条流，只将两条 incoming 声明为好友流。登记前先用本进程加载的协议包核对 `discovery/1` 所需的 `checkMutualQuery` 和 `checkMutualProof`。当前锁定的 6.76.0 提供两项校验器。历史对照 6.72.0 缺两项，隔离登记报 `unsupported`，普通好友服务仍可用。此检查不需要对端地址、互认结果、授权、提示或业务交接。每次登记由宿主派生一个新 UUID，已有本机记录时拒绝重复登记。登记失败回收本次句柄，停止时取消在途操作和候选并撤回自己的记录。旧宿主会按好友流声明开放路由，因此不向生产清单加入该声明。
 
-提供方 B 的内部处理器在 `lib/packaged-provider.mjs`。只有同空间持有机 A 的管理侧可经 `hint` 登记。A 每 30 秒主动续租，最后一项关闭时撤回。B 在内存按空间、收件根、提供根、轮次、B 和 A 隔离，最多 4096 项（含水位）。只留有效签名提示、实际 serviceID 和失效所需状态。旧包和同时间异内容拒绝，重复包不延长有效期。撤回或失效后仅留时间和摘要至签发后 60 秒，防止乱序旧租复活。重启由 A 重报，访客请求不触发登记或查账。
+生产没有启用好友发现。仅隔离清单通过 `optionalUses` 申请 `coda/packaged-access@1` 的 `accept-discovery` 试行组，供 B 经宿主受限入口转送本人发现请求。该组不能证明来历、互认、服务有效或授权。普通插件开流不能取得当次好友委托，隔离清单也未申请 `accept-use`。
 
-B 仅受理已认证的 `incoming-discovery` 和 `incoming-use`。本人签给 B 的 `locate` 经独立验签和持久消费后只回本人同轮有效提示，空集表示暂不能确认，超过 16 条拒绝。其他请求只向已登记且与本人签名受众一致的 A 发一次。委托的查询串绑定完整原请求摘要，原文不变。B 验 A 签答后原样返回。两侧在关轮或失效时丢弃晚答，可能送达的写无可信结论只报 `unknown`。
+[持有机隔离实验](../../test/plugins/friends/packaged-cross-root.md#从提供方网关到持有机)单独接通 B 登记的处理器和 A 的原生 HTTP 受理。临时授权经 A 的管理入口逐行开关，旧提示不能让已关闭的行重新可见。B 验签后原文返回的候选均为 `supported=false`。当次互认交接、提示发送、持续失效监视和证明消费仍依赖测试夹具，未完成真实双机验收。
+
+`lib/packaged-address.mjs` 仅供内部接线。先在两端部署接收校验。宿主须核实当前锚、接纳的 node/link、端点与范围、两端证书和校验能力，给出原签名行、真实来源与独立重读的当前版本。插件取本机当前轮次，再用正式 `checkGatewayAddress` 核机器直签、唯一目标和正文。空快照、gone 或撤回没有候选，失效或错版不回退。候选只返回本次 UUID、轮次和取消信号，不存地址副本。UUID 只供候选寻址，不能证明身份、互认、在线、服务仍在、好友轮次或授权。
+
+C、B 各自通过 `main.mjs` 的内部 `friendRounds()` 读取已启动的图谱。只认当前本机锚下指定好友的一次完整直连对齐，须扫到末页、拉取验签落库且待推批次均获接纳。每次取用按本机 `foldPair` 核双方直签同一未关闭轮次。启动、部分分页、`sync()` 返回、仅收到推送或旧库有记录都不足以就绪。无需助手授权、地址、双向助手认证或所有空间成员在线。图谱的服务、权限和同步内容不变。
+
+互认时，使用方 C 用内部 `friendRounds('receiver').current(R, P, b)` 复核 B 的绑定。提供方 B 用 `friendRounds('provider').current(P, R, c)` 复核本次来机 C 的绑定，缺机号或绑定不符时返回空。
+
+B 核验同身份持有机 A 的提示时，用 `friendRounds('provider-hint').current(P, R)` 读取根对轮次，传机号会被拒绝。A 的机钥不参与好友绑定选择，已对齐后读取无需 R 的机器在线。
+
+以上三种同进程读法从一次折叠取得未关轮的两份当前原件。`receiver` 是 R 签给 P，`provider` 是 P 签给 R，与邀请方向无关。同轮重签保留有效信号，交接和回执前须重读比对两份签名及信号。普通 `friendRounds()` 和未指定机号的使用方读取仍只返回轮次号和信号。工作进程到宿主的同步交接尚未接通，生产入口保持关闭。
+
+同一有效轮次内，按根对重读得到同一个轮次信号。指定机号时，同一绑定持续有效期间重读得到同一个路径信号。解绑后即使重新绑定同一台机器，旧信号也不会恢复。
+
+本机提交后只重核涉及的好友，清空声明、换轮、关轮即取消该轮操作和提示。本机收到 Accord 事件时，锚定根、证书有效标记（`active === true`）、机钥、`from` 或 `until` 任一变化都清空全部已对齐轮次并中止旧操作和提示。恢复原证书仍须重新完整对齐。此处依赖本机事件，不自行计时判定证书失效，业务收包另验机证期限。停止也会中止操作。解绑取消对应机器路径，最后一条绑定消失时丢弃该对的就绪状态。跨机传播有延迟。断连只停用当次路径，不写好友关系、助手权限或扫码授权。
+
+隔离登记在宿主核过本机唯一实记录和运行中的六流、接纳路径、机证、独占权限及两端校验能力后，用本机图谱复核路径、封禁和双签轮次。任一侧均可先发自己的登记 UUID。按机钥对串行直调本机 `coda/accord@1.publish`，换号发布高版本。宿主核验结束、登记停止、解绑或关轮时，用原作者、原目标、空正文和空受众尽力撤回。单次核验结束即失效。生产没有持续的跨进程证据和取消交接，普通请求、插件投影与页面均不能补证。
+
+`lib/packaged-receiver.mjs` 仅实现 C 内部的 `select`、`forward-discovery` 和 `forward-use`。生产入口仍为 `main.mjs`。此版本不能通过好友使用目录封装助手，不改变扫码、认领或已有授权。
+
+C 用本机已验事实库的 `foldPair` 核当前轮次，用 `rootChannels` 初筛通道。互认后只接受与宿主本次消费结果唯一匹配的路径，不按本地排序或历史结果重新选路。签给 B 的请求只送一次，经本机 Accord 的 `friend` 流送到该 B 真实记录的 `incoming-discovery` 或 `incoming-use`。仅转送规范的内层请求，验过答复后沿原路返回。内存只记有效期内的 D 与请求摘要去重信息。写入可能送达后失去可信答复，结果记为未知，不重发。
+
+仅在 `discovery/1` 下，C 的选路和转送从本次登记的图谱订阅核对本机根、机证任期、R/C/D/P/B 封禁和已核销的 node 或 link 绑定。附加的 Accord 投影可以省略，相关字段冲突或本机缺证均拒绝。签答、开流、异步返回及首次读取前会复核，沿用原轮次、绑定和宿主的失效信号。成员、连接及两端实登记由宿主持续核验。
+
+发现档的 `forward-discovery` 只收本次登记经 `evidenceFor` 交付的原生来源、本机实记录、单条认证绑定、两端节点、已消费的互认证明、取消信号和受限 `openStream`。D=C 时来源与本机须同号、同钥、同证。拒绝另附成员或对端清单、在线投影和第二个开流入口。B 的服务号与实记录号由宿主验签确认，路径只用本次消费的记录号。见[双归档复跑](../../test/plugins/friends/packaged-cross-root.md#c-按单次互认转送)。
+
+提供方 B 的内部处理器在 `lib/packaged-provider.mjs`。只有同空间持有机 A 的管理侧可经 `hint` 登记。[隔离管理实验](../../test/plugins/friends/packaged-cross-root.md#原管理提交到登记的提示处理器)中，A 的原账提交触发通知，每 30 秒主动续租，最后一项关闭时撤回。B 在内存按空间、收件根、提供根、轮次、B 和 A 隔离，最多 4096 项（含水位）。只留有效签名提示、实际 serviceID 和失效所需状态。旧包和同时间异内容拒绝，重复包不延长有效期。撤回或失效后仅留时间和摘要至签发后 60 秒，防止乱序旧租复活。重启由 A 重报，访客请求不触发登记或查账。
+
+仅发现档的 `hint` 在读完正文后按图谱已有的本机 Accord 核对 P、B 机钥、有效标记、机证起止时间及 P、B、R、A 的封禁。缺失、删除、失效或额外交接的投影与本次核验冲突均拒绝。宿主仍须交接完整机证、可信管理来源、实际登记与成员、当次信号和独立租期。处理器另验签名和已对齐的当前双签轮次。请求结束不撤销租约。生产缺少固定实例交接与持续失效监视，保持关闭。
+
+完整档 B 的内部处理器仅受理已认证的 `incoming-discovery` 和 `incoming-use`。本人签给 B 的 `locate` 经独立验签和持久消费后只回本人同轮有效提示，空集表示暂不能确认，超过 16 条拒绝。其他请求只向已登记且与本人签名受众一致的 A 发一次。委托的查询串绑定完整原请求摘要，原文不变。B 验 A 签答后原样返回。两侧在关轮或失效时丢弃晚答，可能送达的写无可信结论只报 `unknown`。
+
+[C 与 B 的隔离发现实验](../../test/plugins/friends/packaged-cross-root.md#两端网关的隔离发现实验)在登记时显式装配 `discovery/1`。双方必须运行六流。C 只受理 `select` 和 `forward-discovery`，B 只受理 `hint` 和 `incoming-discovery`。两条 use 仍关闭。B 的定位须取得宿主本次核销的互认截止，等待、签答和首次读取均受此限，提示更早到期时签答随之缩短。本人证明仍消费至原请求截止。A 与 B 同机仍须有管理来历和当前机证。每条提示只表示该 A 可供定向发现，不能推断具体哪一行仍开放。仅向本人返回 `supported=false` 的候选，混入可用项、错档提示或错档失败答复整包拒绝。实际工作进程仍缺与本次登记实例绑定的证据交接和受限开流能力，分机本人定位返回 409，生产发现保持关闭。
+
+仅在隔离的 `discovery/1` 装配中，B 向可信装配侧随登记交付本实例的 `source.list` 和 `source.lookup`。宿主按已核空间、双方根、轮次和 B 机钥列举或精确复核 A，独立核验证书、成员、期限和原租期信号。提示为深拷贝，登记失效后旧读口不再返回有效项。候选地址、普通请求和页面无法取得这些操作。见[同次登记联验](../../test/plugins/friends/packaged-cross-root.md#同次登记联验)。
+
+隔离实验中，B 和 C 的 `discovery/1` 成功正文在调用方首次读取时才交付。届时仍核本次取消信号与截止时间，B 另核本次涉及的提示及服务登记。B 接受同一持有机换证后的新提示时，即使机钥和 serviceID 不变，也立即取消关联的在途请求和未读正文，换回原证也不恢复。同证正常续租不断流，也不延长已签答复的期限。读完、取消或到期即清理。插件只能阻止本跳已知失效的待读正文，宿主取走字节后的 HTTP 发送仍缺取消交接。
+
+C 只从宿主取得 D 与 C 的当前成员和证书，按成员 ID 和机钥双向核唯一归属。D 不必装 friends 或直连 B。候选通道只供宿主挑战。两个档位都须逐次核对宿主已消费的互认与本次 Route 或含签名 Request 的摘要、两端服务与记录、通道、B、轮次和时限。宿主已完成选路时只验原 Route 对应的 Selected，否则仅用宿主限定签答。每页重新核验，不借用上一次的证明。
 
 接线前仍需满足以下条件。
 
-- D 宿主在定位前验本机机主人证与原生来历，支持未装 friends 时定向找到 C。C 从宿主取得本次真实来源、当前同空间成员与根锚、完整证书、事实同步就绪状态和本机实有记录。D 与 C 同机也一样。普通插件身份、机器自报和页面目录投影均不够。
+- D 宿主在定位前验本机机主人证与原生来历，支持未装 friends 时定向找到 C。C 从宿主取得本次真实来源、当前同空间成员与根锚、完整证书和本机实有记录。D 与 C 同机也一样。普通插件身份、机器自报和页面目录投影均不够。
 - 宿主提供仅限 `Selected` 的签答、双向认证的 node/link 端点与范围、P 对 B 的完整证书、B 记录 UUID 与所有者和双方实际流版本及能力。开流须在 crossing 发送前重核绑定，换根、关轮、失证、封禁或断线须即时取消。普通好友开流不能单独满足这些条件。
-- B 需宿主独立核准 A 管理侧来历、同空间成员与 P 认证、实际 A 记录和能力。登记的 `leaseSignal` 独立于短请求，A 断连、换锚、换钥、关闭轮次、成员或能力失效时立即中止。每次好友入站另需宿主核验的 C 证书、真实记录、端点、范围和完整好友来源。宿主为本次证据提供的 `signal` 必须在任一依赖失效时同步中止。
+- B 需宿主独立核准 A 管理侧来历、同空间成员与 P 认证、实际 A 记录和能力。登记的 `leaseSignal` 独立于短请求，A 断连、换锚、换钥、关闭轮次、成员或能力失效时立即中止。每次好友入站另需宿主核验的 C 证书、真实记录、端点、范围和完整好友来源。宿主须在同一绑定和服务代次按完整签名请求摘要一次消费互认，再由内部依赖 `evidenceFor` 交付该次来历及已消费摘要 `source.consumedRequestHash`。普通流上下文没有这项交接，单独的 `mutual`、候选或连接状态均不够。宿主为本次证据提供的 `signal` 必须在任一依赖失效时同步中止。
 - B 的内部依赖 `consumeLocate` 由受众本机按 (B, R, proofId) 持久原子消费至证明到期，仅成功返回 true。每根最多 1024 条，每机最多 65536 条，满报 limit，重启不清，时钟不可靠时拒绝。宿主 `signLocated` 仅签本次已核准的寻址答复。两者不可用时禁止接入，不以插件缓存替代。
-- `openAccept` 只能绑定当次好友入站，用现有 `delegateFriend` 将指定请求单跳委托至真实 serviceID 的 `accept-discovery` 或 `accept-use`。宿主在发送前复验，A 对同机和跨机均须核委托目标及摘要、本人签名、持久防重放、授权原行和代次，并按原授权串行裁决撤权与写入。同机也禁普通本机调用。上述依赖均为内部交接条件，尚未接入宿主。须等宿主、收方和兼容回退能力就绪并完成验收后才可注册、宣告或启用提供方。
+- `openAccept` 只能绑定当次好友入站，用现有 `delegateFriend` 将指定请求单跳委托至真实 serviceID 的 `accept-discovery` 或 `accept-use`。宿主在发送前复验，A 对同机和跨机均须核委托目标及摘要、本人签名、持久防重放、授权原行和代次，并按原授权串行裁决撤权与写入。同机也禁普通本机调用。宿主已有隔离的跨机发现受理，但缺少从 B 的已核入站到该受理的专用交接。须等宿主、收方和兼容回退能力就绪并完成验收后才可注册、宣告或启用提供方。
 - `@coda-console/protocol` 的版本以本插件的 `package.json` 和 `package-lock.json` 为准。冻结版校验器仍由内部调用方注入，生产入口尚未接通。
 
 ## 已下线的功能
@@ -356,7 +395,7 @@ B 仅受理已认证的 `incoming-discovery` 和 `incoming-use`。本人签给 B
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
 - `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话与模型授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`update-scope`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）；`model-router/policy@1` 的 `read`（好友页按型号授权时经它的 `models` 列原生模型服务的型号名，没装模型管理与路由就退为手动填写型号 ID）；`coda/plugin@1` 的 `read`（好友页挑问 `models.targets` 的电脑时看各台的好友插件版本）。
-- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
+- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`、`friends/packaged-address`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
 - 好友页读目录里的 `friends/machine@1`，Accord 的写（接受、互认、移除）在页面交互时发起；模块在 `activate` 时监听本机 Accord 记录（证书、好友表），用来刷新网关记录、写 `friends/machine@1`、证书恢复后冲洗待发队列。

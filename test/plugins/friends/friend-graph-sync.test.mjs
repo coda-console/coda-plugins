@@ -11,6 +11,9 @@ import { Duplex, duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { foldFriendPair, signingBytes } from '../../../plugins/friends/lib/friend-graph.mjs';
 import { GRAPH_SYNC, MAX_FRAME, TUNNEL_CONTEXT, createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
+import { gatewayCandidate } from '../../../plugins/friends/lib/packaged-address.mjs';
+import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
+import access from '@coda-console/protocol/vectors/friend-packaged-access-v1.json' with { type: 'json' };
 import { pointProblem } from '@coda-console/protocol/validate';
 
 const error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
@@ -488,6 +491,10 @@ test('direct friends across spaces reconcile their pair over one-hop tunnels, an
   await lapsed.sync.sync();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.deepEqual(lapsed.calls.filter(([kind]) => kind === 'tunnel'), []);
+  const close = closeOf(B, A, X);
+  const incoming = await w.ask(lapsed, fromB, line('push', { peer: null, items: [item(close)] }));
+  assert.deepEqual(incoming.result.results, ['stored']);
+  assert.ok((await lapsed.facts()).some(record => record.sig === close.sig));
 });
 
 test('authorize refuses a relayed tunnel: the host marks it with policy and gives no hops', async t => {
@@ -956,6 +963,10 @@ test('resume positions are dropped at once when the friend is unbound, the repli
   a1.setAccord({ active: true });
   const tunnelKey = `tunnel\n${B}\n${MB1}`;
   await eventually(() => a1.sync.resumeStates().has(tunnelKey), '直连好友的续扫位置');
+  a1.setAccord({ active: false });
+  assert.equal(a1.sync.resumeStates().has(tunnelKey), false, '证书失效后续扫位置还在');
+  a1.setAccord({ active: true });
+  await eventually(() => a1.sync.resumeStates().has(tunnelKey), '恢复后从头扫完第一页');
   a1.setAccord({ friends: [] });
   assert.equal(a1.sync.resumeStates().has(tunnelKey), false, '解绑后续扫位置还在');
 
@@ -1292,3 +1303,366 @@ test('partial rejection or an invalid push reply stops before the second batch',
     assert.deepEqual(sizes, outcome === 'known' ? [32, 4] : [32], outcome);
   }
 });
+
+test('提供方提示只核当下本机锚、机证任期和涉及的封禁，删除后旧投影无效', async t => {
+  const machine = machineKey('b1'), holder = machineKey('a1');
+  const { sync } = await world(t).node({ space: 'B', machine });
+  const local = { root: B, key: machine, cert: { from: 1, until: 10 } };
+  const certificate = { root: B, key: machine, active: true, ...local.cert };
+  const entry = { spec: { author: B }, status: { certificate, blocked: [{ author: C }] } };
+  const allowed = () => sync.rounds.allowsHint(local, A, holder);
+  assert.equal(allowed(), false);
+  sync.onAccord({ entry });
+  assert.equal(allowed(), true);
+  for (const patch of [{ key: holder }, { active: false }, { from: 2 }, { until: 11 }]) {
+    sync.onAccord({ entry: { ...entry, status: { blocked: [], certificate: { ...certificate, ...patch } } } });
+    assert.equal(allowed(), false);
+  }
+  sync.onAccord({ entry: { ...entry, status: { certificate, blocked: [{ author: holder }] } } });
+  assert.equal(allowed(), false);
+  sync.onAccord({ type: 'DELETED', entry });
+  assert.equal(sync.rounds.allowsHint(local, A, holder, entry), false);
+});
+
+test('提供方入站只核当前来机的唯一通道，附加投影不能补缺或覆盖', async t => {
+  const machine = machineKey('b1'), peer = machineKey('a1');
+  const { sync } = await world(t).node({ space: 'B', machine });
+  const local = { root: B, key: machine, cert: { from: 1, until: 10 } };
+  const certificate = { root: B, key: machine, active: true, ...local.cert };
+  const row = inviter(A, peer, { node: 'node:c', peerNode: 'c', scope: 'friends' });
+  const entry = { spec: { author: B }, status: { certificate, friends: [row], blocked: [] } };
+  const binding = { node: row.node, check: channel => channel.scope === row.scope };
+  const allowed = supplied => sync.rounds.allowsIncoming(local, A, peer, supplied, binding);
+  sync.onAccord({ entry });
+  assert.equal(allowed(), true);
+  for (const patch of [
+    { blocked: [{ author: peer }] }, { certificate: { ...certificate, until: 11 } },
+    { friends: [row, row] }, { friends: [{ ...row, bindingAuthor: C }] },
+    { friends: [{ ...row, scope: 'other' }] }, { friends: [] },
+  ]) {
+    const changed = { ...entry, status: { ...entry.status, ...patch } };
+    assert.equal(allowed(changed), false);
+    sync.onAccord({ entry: changed });
+    assert.equal(allowed(entry), false);
+    sync.onAccord({ entry });
+  }
+  const sender = machineKey('d1');
+  const denied = { ...entry, status: { ...entry.status, blocked: [{ author: sender }] } };
+  sync.onAccord({ entry: denied });
+  assert.equal(allowed(), true);
+  binding.sender = sender;
+  assert.equal(allowed(entry), false);
+  sync.onAccord({ entry });
+  assert.equal(allowed(denied), false);
+  assert.equal(allowed(), true);
+  sync.onAccord({ type: 'DELETED', entry });
+  assert.equal(allowed(entry), false);
+});
+
+for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
+  const w = world(t);
+  const [ma, mb] = ['a1', 'b1'].map(machineKey);
+  const base = { debounceMs: 3_600_000, active: false };
+  const a = await w.node({ ...base, space: 'A', machine: ma, root: A, friends: [link(B, mb)] });
+  const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
+  const current = () => a.sync.receiverRounds.current(A, B, mb);
+  const receiver = claim(A, B, 1, X, role);
+  const provider = claim(B, A, 1, X, role === 'init' ? 'accept' : 'init');
+  await a.push([receiver]);
+  a.setAccord({ active: true });
+  await a.sync.sync();
+  assert.equal(current(), null);
+  const bound = () => b.sync.providerRounds.current(B, A, ma);
+  const hint = () => b.sync.providerHintRounds.current(B, A);
+  b.setAccord({ active: true });
+  await b.sync.sync();
+  assert.equal(hint(), null);
+  assert.equal(bound(), null);
+  await b.push([provider]);
+  await b.sync.sync();
+  await a.sync.sync();
+  const first = current();
+  const plain = a.sync.rounds.current(A, B, mb);
+  assert.deepEqual(Object.keys(plain).sort(), ['roundId', 'signal']);
+  assert.equal(first.signal, plain.signal);
+  assert.deepEqual(first, { ...plain, closed: false, receiver, provider });
+  assert.equal(a.sync.receiverRounds.current(A, B, ma), null);
+  a.online = false;
+  const pair = b.sync.rounds.current(B, A);
+  assert.deepEqual(Object.keys(pair).sort(), ['roundId', 'signal']);
+  assert.deepEqual(b.sync.receiverRounds.current(B, A), pair);
+  assert.equal(b.sync.providerHintRounds.current(B, A, ma), null);
+  assert.equal(b.sync.providerHintRounds.current(A, B), null);
+  assert.equal(b.sync.providerRounds.current(B, A), null);
+  assert.equal(b.sync.providerRounds.current(B, A, mb), null);
+  assert.equal(b.sync.providerRounds.current(A, B, ma), null);
+  const incoming = bound();
+  assert.equal(incoming.signal, b.sync.rounds.current(B, A, ma).signal);
+  assert.notEqual(incoming.signal, pair.signal);
+  assert.deepEqual(incoming, { roundId: X, signal: incoming.signal, closed: false, receiver, provider });
+  const initial = hint();
+  assert.deepEqual(initial, { ...pair, closed: false, provider, receiver });
+  assert.equal(initial.signal, pair.signal);
+  assert.equal(initial.signal.aborted, false);
+  const renewed = signed({ ...provider, version: 2, body: { ...provider.body, endpoints: [{ root: B, machine: mb }] } });
+  await b.push([renewed, claim(B, C, 1, Y)]);
+  const local = bound();
+  assert.equal(local.signal, incoming.signal);
+  assert.deepEqual(local.provider, renewed);
+  local.provider.body.endpoints.length = 0;
+  local.receiver.sig = '';
+  assert.deepEqual(bound(), { ...incoming, provider: renewed });
+  const reread = hint();
+  assert.equal(reread.signal, initial.signal);
+  assert.deepEqual(reread.provider, renewed);
+  reread.provider.body.endpoints.length = 0;
+  reread.receiver.sig = '';
+  assert.deepEqual(hint(), { ...pair, closed: false, provider: renewed, receiver });
+  const updated = signed({ ...receiver, version: 2, body: { ...receiver.body, endpoints: [{ root: A, machine: ma }] } });
+  await a.push([updated, claim(A, C, 1, Y)]);
+  const next = current();
+  assert.equal(next.signal, first.signal);
+  assert.deepEqual(next.receiver, updated);
+  next.receiver.body.endpoints.length = 0;
+  next.provider.sig = '';
+  assert.deepEqual(current(), { ...plain, closed: false, receiver: updated, provider });
+  a.online = true;
+  await b.sync.sync();
+  assert.equal(hint().signal, initial.signal);
+  assert.equal(initial.signal.aborted, false);
+  assert.deepEqual(hint().receiver, updated);
+  assert.equal(bound().signal, incoming.signal);
+  assert.deepEqual(bound(), { ...incoming, provider: renewed, receiver: updated });
+  if (role === 'init') await a.push([closeOf(A, B, X)]);
+  else await b.push([closeOf(B, A, X)]);
+  await b.sync.sync();
+  assert.equal(initial.signal.aborted, true);
+  assert.equal(incoming.signal.aborted, true);
+  assert.equal(bound(), null);
+  assert.equal(hint(), null);
+  await a.sync.sync();
+  assert.equal(first.signal.aborted, true);
+  assert.equal(current(), null);
+});
+
+test('当前轮次只取本机锚与指定好友，提交、换根、解绑和停止同步废止旧操作', async t => {
+  const w = world(t);
+  const [ma, mb, mc] = ['a1', 'b1', 'c1'].map(machineKey);
+  const friends = [link(B, mb), link(C, mc)];
+  const base = { debounceMs: 3_600_000, active: false };
+  const a = await w.node({ ...base, space: 'A', machine: ma, root: A, friends });
+  const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
+  const c = await w.node({ ...base, space: 'C', machine: mc, root: C, friends: [link(A, ma)] });
+  const { rounds } = a.sync;
+  const hint = () => a.sync.providerHintRounds.current(A, B);
+  const current = () => {
+    const receiver = a.sync.receiverRounds.current(A, B, mb);
+    const provider = a.sync.providerRounds.current(A, B, mb);
+    if (receiver) assert.equal(provider.signal, receiver.signal);
+    else assert.equal(provider, null);
+    return receiver;
+  };
+  await a.push([claim(A, B, 1, X), claim(A, C, 1, Z)]);
+  await b.push([claim(B, A, 1, Y, 'accept')]);
+  await c.push([claim(C, A, 1, Z, 'accept')]);
+  a.setAccord({ active: true });
+  await a.sync.sync();
+  assert.equal(current(), null);
+  assert.equal(hint(), null);
+  const other = rounds.current(A, C, mc);
+  assert.equal(other.roundId, Z);
+  await b.push([claim(B, A, 2, X, 'accept')]);
+  await a.sync.sync();
+  const first = current();
+  assert.equal(first.roundId, X);
+  assert.equal(rounds.current(B, A), null);
+  assert.equal(rounds.current(A, B, mc), null);
+  const pair = hint().signal;
+  a.setAccord();
+  assert.equal(current().signal, first.signal);
+  assert.equal(rounds.current(A, B).signal, pair);
+  await a.push([closeOf(A, B, Y), claim(A, C, 2, Z)]);
+  assert.equal(current().signal, first.signal);
+  assert.equal(rounds.current(A, B).signal, pair);
+  assert.equal(first.signal.aborted, false);
+  await a.push([claim(A, B, 2)]);
+  assert.ok((await a.heads()).some(head => head.lane === 'reserve' && head.id === `${B}/${X}`));
+  assert.equal(first.signal.aborted, true);
+  assert.equal(pair.aborted, true);
+  assert.equal(current(), null);
+  assert.equal(hint(), null);
+  await a.push([claim(A, B, 3, X)]);
+  await a.sync.sync();
+  const restored = current();
+  assert.equal(restored.roundId, X);
+  assert.equal(hint().provider.version, 3);
+  assert.equal(pair.aborted, true);
+  assert.equal(first.signal.aborted, true);
+  await a.push([claim(A, B, 4, Z)]);
+  assert.equal(restored.signal.aborted, true);
+  await b.push([claim(B, A, 3, Z, 'accept')]);
+  await a.sync.sync();
+  const next = current();
+  assert.equal(next.roundId, Z);
+  const second = link(B, machineKey('b2'));
+  a.setAccord({ friends: [...friends, second] });
+  const sibling = rounds.current(A, B, second.machine).signal;
+  const shared = rounds.current(A, B).signal;
+  a.setAccord({ friends: [friends[1], second] });
+  assert.equal(next.signal.aborted, true);
+  assert.equal(current(), null);
+  assert.equal(hint().signal, shared);
+  a.setAccord({ friends: [...friends, second] });
+  assert.equal(current().signal.aborted, false);
+  assert.equal(next.signal.aborted, true);
+  assert.equal(rounds.current(A, B, second.machine).signal, sibling);
+  assert.equal(rounds.current(A, B).signal, shared);
+  assert.equal(sibling.aborted, false);
+  assert.equal(shared.aborted, false);
+  a.setAccord({ friends: [friends[1]] });
+  assert.equal(sibling.aborted, true);
+  assert.equal(shared.aborted, true);
+  assert.equal(rounds.current(A, C, mc).signal, other.signal);
+  assert.equal(other.signal.aborted, false);
+  b.online = false;
+  a.setAccord({ friends });
+  await a.sync.sync();
+  assert.equal(current(), null);
+  assert.equal(hint(), null);
+  b.online = true;
+  await a.sync.sync();
+  const old = current(), identity = rounds.signal, oldHint = hint();
+  a.setAccord({ root: D });
+  assert.equal(old.signal.aborted, true);
+  assert.equal(identity.aborted, true);
+  assert.equal(oldHint.signal.aborted, true);
+  assert.equal(other.signal.aborted, true);
+  b.online = false;
+  a.setAccord({ root: A });
+  await a.sync.sync();
+  assert.equal(current(), null);
+  assert.equal(hint(), null);
+  b.online = true;
+  await a.sync.sync();
+  const last = current();
+  assert.equal(last.roundId, Z);
+  assert.notEqual(hint().signal, oldHint.signal);
+  assert.equal(oldHint.signal.aborted, true);
+  assert.equal(old.signal.aborted, true);
+  a.sync.stop();
+  assert.equal(last.signal.aborted, true);
+  assert.equal(current(), null);
+  assert.equal(hint(), null);
+});
+
+for (const field of ['active', 'key', 'from', 'until']) {
+  test(`同根本机证书变化 ${field} 废止旧轮次和网关候选，恢复后须重新对齐`, async t => {
+    const w = world(t);
+    const { receiver, provider, addresses: { b: record } } = locations;
+    const { root, audience: key, iat } = receiver.query, { root: author, audience: machine } = provider.query;
+    t.mock.method(Date, 'now', () => iat);
+    const node = 'node:provider';
+    const base = { debounceMs: 3_600_000, active: false };
+    const c = await w.node({ ...base, space: 'C', root, machine: key, friends: [inviter(author, machine, { node })] });
+    const b = await w.node({ ...base, space: 'B', root: author, machine, friends: [link(root, key)] });
+    await c.push([access.manage.receiver]);
+    await b.push([access.manage.provider]);
+    const { from, until } = receiver.proof.cert;
+    const cert = { root, key, active: true, from, until };
+    const notify = certificate => c.sync.onAccord({ entry: { spec: { author: root }, status: { certificate, friends: c.friends } } });
+    notify(cert);
+    await c.sync.sync();
+    b.setAccord({ active: true });
+    await b.sync.sync();
+    const providerRound = b.sync.rounds.current(author, root, key);
+    const { rounds } = c.sync;
+    const evidence = { local: { root, key, cert: receiver.proof.cert }, current: true, supported: true,
+      peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.proof.cert },
+      signal: new AbortController().signal, version: record.version };
+    const read = () => gatewayCandidate({ node, record }, evidence, rounds);
+    const candidate = read();
+    assert.equal(candidate.id, provider.query.recordId);
+    const hint = () => c.sync.providerHintRounds.current(root, author);
+    const bound = () => c.sync.providerRounds.current(root, author, machine);
+    assert.equal(bound().signal, rounds.current(root, author, machine).signal);
+    const signals = [rounds.signal, rounds.current(root, author, machine).signal, rounds.current(root, author).signal, candidate.signal];
+    assert.equal(hint().signal, rounds.current(root, author).signal);
+    assert.equal(providerRound.roundId, candidate.roundId);
+    notify({ ...cert });
+    assert.ok(signals.every(signal => !signal.aborted));
+    b.online = false;
+    const changes = { active: false, key: machineKey('a2'), from: from - 1, until: until + 1 };
+    notify({ ...cert, [field]: changes[field] });
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.equal(rounds.current(root, author), null);
+    assert.equal(bound(), null);
+    assert.equal(hint(), null);
+    assert.equal(providerRound.signal.aborted, false);
+    notify(cert);
+    await c.sync.sync();
+    assert.equal(rounds.current(root, author), null);
+    assert.equal(bound(), null);
+    assert.equal(hint(), null);
+    assert.equal(rounds.current(root, author, machine), null);
+    assert.throws(read, /forbidden/);
+    b.online = true;
+    await c.sync.sync();
+    assert.equal(read().roundId, candidate.roundId);
+    assert.equal(hint().roundId, candidate.roundId);
+    assert.equal(bound().signal.aborted, false);
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.equal(evidence.signal.aborted, false);
+  });
+}
+
+test('直连首批已有双签仍须扫到末页，推送应答迟到不能跨根任期', t => latePush(t, { root: null }, { root: A }));
+test('同根本机证书恢复后才收到旧推送确认，不能沿用旧对齐', t => latePush(t, { active: false }, { active: true }));
+
+async function latePush(t, lost, restored) {
+  const w = world(t);
+  const [ma, mb] = ['a1', 'b1'].map(machineKey);
+  const base = { debounceMs: 3_600_000, active: false };
+  const a = await w.node({ ...base, space: 'A', machine: ma, root: A, friends: [link(B, mb)], maxPositionPages: 1 });
+  const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
+  const current = () => a.sync.rounds.current(A, B);
+  await a.push([claim(A, B, 1, X)]);
+  await b.push([claim(B, A, 1, X, 'accept'), ...Array.from({ length: 32 }, (_, i) => closeOf(B, A, roundOf(0x3000 + i)))]);
+  a.setAccord({ active: true });
+  await eventually(() => a.sync.resumeStates().size, '第一页已提交');
+  assert.equal(foldFriendPair(await a.facts(), A, B).state, 'active');
+  assert.equal(current(), null);
+  assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
+  assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(a.sync.providerRounds.current(A, B, mb), null);
+  const reached = Promise.withResolvers(), release = Promise.withResolvers();
+  w.setHonorSignal(false);
+  w.setGate(text => {
+    if (text.includes('"results"')) {
+      reached.resolve();
+      return release.promise;
+    }
+  });
+  const pending = a.sync.sync();
+  await reached.promise;
+  assert.equal(current(), null);
+  b.online = false;
+  a.setAccord(lost);
+  a.setAccord(restored);
+  release.resolve();
+  await pending;
+  assert.equal(current(), null);
+  assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
+  assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(a.sync.providerRounds.current(A, B, mb), null);
+  b.online = true;
+  await a.sync.sync();
+  assert.equal(current(), null);
+  await a.sync.sync();
+  const ready = current();
+  assert.equal(ready.roundId, X);
+  await b.push([closeOf(B, A, X)]);
+  await a.sync.sync();
+  await a.sync.sync(); // 关轮在第二页。
+  assert.equal(ready.signal.aborted, true);
+  assert.equal(current(), null);
+}

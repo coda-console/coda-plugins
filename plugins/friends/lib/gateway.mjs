@@ -3,10 +3,10 @@
 // 发布、撤回、证书变化引起的冲洗互不交叉。
 import { identityTitles, shortAuthor } from '@coda-console/protocol/accord';
 import { mergeFriendRows } from './friends.mjs';
-import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind, checkPublish, entryKey, holdState, keyOf, retractKey, invalid, isPending, markRejected, markSynced,
+import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind, checkPublish, entryKey, holdState, keyOf, retractKey, invalid, isPending, isPrivateKind, markRejected, markSynced,
   nextSeq, queuePublish, queueRetract, readOutbox, withState, writeOutbox } from './outbox.mjs';
 import { readPolicy, setKindPaused } from './policy.mjs';
-import { KIND_CALL, RPC_KINDS, isAuthor, isRpcKind, machineOf, senderField, signerOf } from './rpc-format.mjs';
+import { KIND_CALL, RPC_KINDS, isAuthor, machineOf, senderField, signerOf } from './rpc-format.mjs';
 import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE } from './session-read.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -174,7 +174,7 @@ export function createGateway(coda, dir) {
 
   function records({ kind, author, id, limit, cursor, includeAudience }) {
     if (kind === 'binding') throw invalid('kind「binding」是保留类型，网关不读它');
-    if (isRpcKind(kind) || SESSION_READ_KINDS.includes(kind)) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
+    if (isPrivateKind(kind)) throw invalid(`kind「${kind}」是保留类型，网关不读它`);
     if (id !== undefined) checkId(id, { query: true });
     return coda.query(ACCORD, 'records', { kind, ...(author === undefined ? {} : { author }), ...(id === undefined ? {} : { id }),
       ...(limit === undefined ? {} : { limit }), ...(cursor === undefined ? {} : { cursor }), ...(includeAudience === undefined ? {} : { includeAudience }) });
