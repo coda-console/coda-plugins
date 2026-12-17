@@ -1,9 +1,9 @@
 // Opt in with the read-only backend and protocol archives in packaged-cross-root.md.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
-import { registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +15,7 @@ import locations from '@coda-console/protocol/vectors/friend-packaged-location-v
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
 import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
-import { KIND, INBOUND, OUTBOUND, matchesPeer } from '../../../plugins/friends/lib/packaged-receiver.mjs';
+import { DISCOVERY, KIND, INBOUND, OUTBOUND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
 const archive = process.env.CODA_PACKAGED_ARCHIVE;
 const backend = path => import(join(archive, 'backend', path));
@@ -53,9 +53,9 @@ collect(fileURLToPath(fixture));
 const hook = registerHooks({ load(url, context, next) {
   const loaded = next(url, context);
   return url === fixture ? { ...loaded, source: loaded.source.toString().replace("import './processes.mjs';", '') +
-    '\nexport { trialPeer, trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams };' } : loaded;
+    '\nexport { trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams };' } : loaded;
 } });
-const { trialPeer, trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams } = await import(fixture).finally(() => hook.deregister());
+const { trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams } = await import(fixture).finally(() => hook.deregister());
 
 test('only the isolated friends manifest can request delegation for discovery', async t => {
   const ordinary = readPlugin(fileURLToPath(new URL('../../../plugins/friends/', import.meta.url)), { kind: 'builtin' });
@@ -96,9 +96,16 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
     const at = join(dir, id);
     if (id === 'friends') {
       cpSync(new URL('../../../plugins/friends/', import.meta.url), at, { recursive: true });
+      const installed = join(at, 'node_modules/@coda-console/protocol');
+      if (!trial?.locked) {
+        rmSync(installed, { recursive: true });
+        symlinkSync(protocol, installed);
+      }
       writeFileSync(join(at, 'package.json'), JSON.stringify({ ...isolated, main: 'probe.mjs' }));
       writeFileSync(join(at, 'probe.mjs'), `
         import protocol from '@coda-console/protocol/package.json' with { type: 'json' };
+        import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
+        import { DISCOVERY, supportsProfile } from './lib/packaged-receiver.mjs';
         import { gatewayCandidate } from './lib/packaged-address.mjs';
         import { friendRounds } from './main.mjs';
         import { activate as real, deactivate, start, stop } from './packaged.mjs';
@@ -157,7 +164,11 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
             if (name === 'hint') throw new Error('interrupted');
             return api.stream(kind, name, handler);
           } }));
-          probe('protocol', () => protocol.version);
+          probe('protocol', () => ({
+            url: import.meta.resolve('@coda-console/protocol/friend-packaged-access-v1'),
+            version: protocol.version, discovery: supportsProfile(wire, DISCOVERY),
+            address: typeof wire.checkGatewayAddress, query: typeof wire.checkMutualQuery, proof: typeof wire.checkMutualProof,
+          }));
           const facts = friendRounds();
           // One outstanding term per worker. Retain the actual signal across both probe calls.
           let term;
@@ -216,7 +227,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   const extensions = { role: sender => sender.tags?.includes(space.name)
     ? { role: 'backend', device: 'backend:' + sender.owner, space: 'coda-space/' + space.name } : null, friendClient: () => false,
     friend: sender => sender.entrance === 'friend' ? { device: 'node:' + sender.node, scope } : null };
-  const launch = trial?.start ?? trialPeer;
+  const launch = trial?.start ?? (await isolatedLoader({ host: { profile: locations.receiver.query.profile, wire: codec } })).start;
   const app = await launch({ root: join(dir, 'state'), serviceID: randomUUID(), plugins: { catalog }, pluginHost: { leaseMs: Infinity }, extensions,
     assemble: trial?.assemble });
   const { service } = app, { friends, providers: { pluginHost: host } } = service;
@@ -320,7 +331,9 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   m.crossing = service.crossing();
   m.dispatch = t.mock.method(service.protocolCalls, 'open');
   m.live = () => host.runningStreams('friends', KIND, names);
-  assert.deepEqual(service.accessGrants.list().grants, []);
+  const readGrants = service.accessGrants.list.bind(service.accessGrants), initial = readGrants();
+  assert.deepEqual(initial.grants, []);
+  m.unchanged = () => assert.deepEqual(readGrants(), initial);
   m.business = ['list', 'packagedStatus', 'preparePackaged'].map(name => t.mock.method(service.accessGrants, name));
   m.business.push(t.mock.method(host, 'streamRecord'));
   m.open = t.mock.method(m.crossing, 'openFriendStream');
@@ -339,7 +352,25 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   m.current = () => m.probe('round', m.pair());
   m.register = async (restart = false) => {
     if (restart) await m.probe('start', {});
-    else await m.probe('read', { kind });
+    else {
+      await m.probe('read', { kind });
+      const from = createRequire(join(dir, 'friends/packaged.mjs'));
+      const path = from.resolve('@coda-console/protocol/friend-packaged-access-v1');
+      const expected = trial?.locked ? join(dir, 'friends/node_modules/@coda-console/protocol') : protocol;
+      assert.equal(path, realpathSync(join(expected, 'friend-packaged-access-v1.mjs')));
+      m.installedWire = await import(path);
+      const { url, ...checks } = await m.probe('protocol', {});
+      assert.equal(fileURLToPath(url), path);
+      const mutual = trial?.locked ? 'undefined' : 'function';
+      assert.deepEqual(checks, { version: trial?.locked ? '6.72.0' : '6.73.0', discovery: !trial?.locked,
+        address: 'function', query: mutual, proof: mutual });
+      if (trial?.locked) {
+        assert.deepEqual(service.protocols.list(KIND), []);
+        assert.equal(m.live(), null);
+        await assert.rejects(m.probe('start', {}), /unsupported/);
+        return;
+      }
+    }
     const rows = service.protocols.list(KIND);
     assert.equal(rows.length, 1);
     [m.record] = rows;
@@ -454,9 +485,12 @@ async function withAddress(m, work, upstream) {
     return await binding(m, 'outgoing', false, ({ local, peer, record }, signal) => {
       const token = randomUUID();
       const gateways = m.service.protocols.list(KIND).map(row => ({ ...row, owner: record.owner }));
+      // The fixture knows both installations on disk. No worker state crosses this boundary.
       const supported = [m, m.peer].every(one => {
         const owner = one.friends.reservedBy(kind);
-        return owner?.active && owner.plugin === 'friends' && typeof one.service.packagedAccess.wire.checkGatewayAddress === 'function';
+        const { wire } = one.service.packagedAccess;
+        return owner?.active && owner.plugin === 'friends' && typeof wire.checkGatewayAddress === 'function'
+          && supportsProfile(wire, DISCOVERY) && supportsProfile(one.installedWire, DISCOVERY);
       });
       const input = { local, peer, gateways, current: !signal.aborted, supported };
       return work(row => {
@@ -639,10 +673,13 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   await openGraph(c);
   await openGraph(b);
   await round(c, b);
-  b.service.packagedAccess.wire = { ...wire, checkGatewayAddress: undefined };
+  b.service.packagedAccess.wire = { ...codec, checkGatewayAddress: undefined };
   await assert.rejects(handoff(c), /forbidden/);
   assert.equal(stored(c, c.key, b.key), undefined);
   b.service.packagedAccess.wire = wire;
+  await assert.rejects(handoff(c), /forbidden/);
+  assert.equal(stored(c, c.key, b.key), undefined);
+  b.service.packagedAccess.wire = codec;
   await handoff(c);
   assert.deepEqual(await c.read(), b.binding);
   assert.deepEqual(await b.read(), c.binding);
@@ -936,9 +973,8 @@ async function ordinaryRecord(sender, phase) {
 
 test('native host needs the current verifier and a membership watch on D', async t => {
   const term = new AbortController();
-  for (const old of [true, false]) {
-    const trial = await trialReceiver(old ? { ...codec, checkReply: undefined } : codec, () => term.signal,
-      old ? { watchMember: assert.fail } : {});
+  for (const verifier of [wire, { ...codec, checkReply: undefined }, codec]) {
+    const trial = await trialReceiver(verifier, () => term.signal, verifier === codec ? {} : { watchMember: assert.fail });
     const d = await machine(t, '3', null, generateIdentity(), { native: true, start: trial.start });
     assert.deepEqual(await listing(d, d.root), []);
     await refusedStreams(d, d.root, ['route', 'start-discovery']);
@@ -956,7 +992,12 @@ function membership(other, available = () => true) {
 }
 
 for (const split of [false, true]) for (const linked of ['C', 'B'])
-test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'), async t => {
+test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'), t => selection(t, linked, split));
+
+for (const locked of ['C', 'B', 'CB'])
+test('locked worker ' + locked + ' cannot enable discovery', t => selection(t, 'C', false, locked));
+
+async function selection(t, linked, split, locked = '') {
   const space = { name: 'r', members: [] };
   let connection = new AbortController(), certified = true, forwarding;
   const channel = new AbortController();
@@ -966,7 +1007,7 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
     rounds: { current: (...args) => c.currentTerm?.(...args) }, ...split && membership(() => d, () => certified),
   });
   const c = await machine(t, '1', linked === 'C' ? 'to-b' : null, generateIdentity(), {
-    start: receiver.start, space,
+    start: receiver.start, space, locked: locked.includes('C'),
     assemble(service) {
       if (!split) return;
       service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
@@ -976,7 +1017,7 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
   const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
     rounds: { current: (...args) => b.currentTerm?.(...args) } } });
   const b = await machine(t, '2', linked === 'B' ? 'to-c' : null, generateIdentity(), {
-    start: provider.start,
+    start: provider.start, locked: locked.includes('B'),
     assemble(service) {
       provider.location.startPackagedLocation(service.friends);
       service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
@@ -1000,9 +1041,13 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
   await b.register();
   await pair(d, c, 'receiver');
   await listed(d, d.root);
-  await listed(c, c.root, KIND);
-  await listed(b, b.root, KIND);
-  for (const m of [c, b]) assert.equal(await m.probe('protocol', {}), '6.72.0');
+  for (const m of [c, b]) {
+    if (m.record) await listed(m, m.root, KIND);
+    else assert.deepEqual(await listing(m, m.root, KIND), []);
+    const { wire } = m.service.packagedAccess;
+    assert.equal(wire.checkMutualQuery, codec.checkMutualQuery);
+    assert.equal(wire.checkMutualProof, codec.checkMutualProof);
+  }
   if (split) {
     const kind = c.service.protocols.types.get(KIND).plural;
     const key = { kind, id: c.record.id };
@@ -1063,6 +1108,29 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
     await openGraph(m);
     assert.deepEqual(await m.candidates(), []);
     noBusiness(m);
+  }
+  if (locked) {
+    await round(c, b);
+    for (const m of [c, b]) {
+      assert.equal((await observeRound(m)).roundId, m.roundId);
+      if (m.record) await assert.rejects(handoff(m), /forbidden/);
+      else await denied(m, 'outgoing');
+      assert.deepEqual(await m.snapshot(), []);
+    }
+    assert.deepEqual(offers, []);
+    await refuse(route());
+    assert.equal(accepted.mock.callCount(), 0);
+    assert.equal(open.mock.callCount(), 0);
+    assert.equal(received.mock.callCount(), 0);
+    assert.equal(verified.mock.callCount(), 0);
+    noBusiness(b);
+    for (const m of [c, b]) {
+      noDispatch(m);
+      m.unchanged();
+      await ordinaryRecord(m, 'locked');
+      assert.equal(await m.current(), m.roundId);
+    }
+    return;
   }
   await align(1, async id => {
     for (const m of [c, b]) {
@@ -1341,6 +1409,7 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
   }
   for (const m of machines) {
     noDispatch(m);
+    m.unchanged();
     assert.ok(!m.entered.some(path => path.endsWith('/streams/hint')));
     assert.ok(m.arrivals.every(([, , proof, auth]) => proof === undefined && auth === undefined));
   }
@@ -1377,4 +1446,4 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
   assert.equal(await b.probe('ordinary', { ...target, body }), 'not_found');
   assert.equal(entrance.mock.callCount(), 1);
   for (const m of machines) noDispatch(m);
-});
+}

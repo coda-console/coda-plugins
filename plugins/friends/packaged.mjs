@@ -5,7 +5,7 @@ import records from '@coda-console/protocol/schemas/friend-packaged-access/recor
 import * as friends from './main.mjs';
 import { createAddressPublisher } from './lib/packaged-address.mjs';
 import { createPackagedProvider } from './lib/packaged-provider.mjs';
-import { createPackagedReceiver, INBOUND, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
+import { createPackagedReceiver, DISCOVERY, INBOUND, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
 // 仅声明受限转送所需的试行组。来历、互认和持有机核账仍由宿主逐次检查。
 export function packagedManifest(base) {
@@ -22,6 +22,8 @@ function contributions(base) {
 
 // 每次登记独占六个处理器；宿主按本次随机 key 派生记录 UUID。旧实例只能撤自己的 key。
 async function register(coda, facts, { profile, evidenceFor, signSelected, signLocated, consumeLocate } = {}) {
+  // 宿主可在调用处理器前完成互认，登记时就须核本进程的校验器。
+  requireThat(supportsProfile(protocol, DISCOVERY), 'unsupported');
   const ref = { kind: KIND, key: randomUUID() };
   const end = new AbortController(), handles = [];
   let record;

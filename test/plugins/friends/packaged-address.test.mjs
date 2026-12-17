@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
-import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
+import { packagedManifest, start } from '../../../plugins/friends/packaged.mjs';
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
 import { createAddressPublisher, gatewayCandidate } from '../../../plugins/friends/lib/packaged-address.mjs';
 
@@ -44,6 +44,10 @@ test('the isolated gateway adds only discovery delegation and leaves the shipped
   assert.deepEqual(trial.uses, base.uses);
   assert.deepEqual(trial.optionalUses, { ...base.optionalUses, [records.host.name]: ['accept-discovery'] });
   assert.deepEqual(trial.contributes.friendStreams, [...base.contributes.friendStreams, ...records.friendStreams]);
+});
+
+test('the locked address-only verifier cannot start a discovery gateway', async () => {
+  await assert.rejects(start({ list: assert.fail }), { code: 'unsupported' });
 });
 
 test('only a current original yields an address, never a fallback after replacement or withdrawal', t => {

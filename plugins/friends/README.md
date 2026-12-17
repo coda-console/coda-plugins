@@ -334,7 +334,7 @@ Mac 需求分支（`71e19628`）已接收此导航，好友页也已接入原生
 
 0.43.5 起，friends 独占 Accord 种类 `friends/packaged-address`。通用网关不读写、不代发或撤回，旧队列里的发布与撤回也会清理。**生产不自动发布或使用地址**。生产清单没有新增记录协议、流、页面操作或权限。
 
-仓内的 `packaged.mjs` 只用于[隔离跨根实验](../../test/plugins/friends/packaged-cross-root.md)，不在发布文件中。它沿用 friends 启停，从协议包取 `friends/packaged-access@1` 的六条流，只将两条 incoming 声明为好友流。每次登记由宿主派生一个新 UUID，已有本机记录时拒绝重复登记。登记失败回收本次句柄，停止时取消在途操作和候选并撤回自己的记录。旧宿主会按好友流声明开放路由，因此不向生产清单加入该声明。
+仓内的 `packaged.mjs` 只用于[隔离跨根实验](../../test/plugins/friends/packaged-cross-root.md)，不在发布文件中。它沿用 friends 启停，从协议包取 `friends/packaged-access@1` 的六条流，只将两条 incoming 声明为好友流。登记前先用本进程加载的协议包核对 `discovery/1` 所需的 `checkMutualQuery` 和 `checkMutualProof`。现行锁定版缺这两项，只启动普通好友服务。此检查不需要对端地址、互认结果、授权、提示或业务交接。每次登记由宿主派生一个新 UUID，已有本机记录时拒绝重复登记。登记失败回收本次句柄，停止时取消在途操作和候选并撤回自己的记录。旧宿主会按好友流声明开放路由，因此不向生产清单加入该声明。
 
 生产没有启用好友发现。仅隔离清单通过 `optionalUses` 申请 `coda/packaged-access@1` 的 `accept-discovery` 试行组，供 B 经宿主受限入口转送本人发现请求。该组不能证明来历、互认、服务有效或授权。普通插件开流不能取得当次好友委托，隔离清单也未申请 `accept-use`。
 

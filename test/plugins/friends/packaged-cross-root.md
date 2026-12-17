@@ -4,7 +4,7 @@
 
 ## 复现
 
-当前复跑见 [C 按单次互认转送](#c-按单次互认转送)。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
+当前复跑见[工作进程登记前的互认校验](#工作进程登记前的互认校验)。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
 
 在 plugins 仓根使用 Node 24 和 zsh。根测试和 friends 分别按锁文件安装正式 npm 包 `@coda-console/protocol@6.72.0`。实验通过包导出的 `friend-packaged-access-v1`、`schemas/friend-packaged-access/records-v1.json` 和 `vectors/friend-packaged-location-v1.json` 加载校验器、记录 Schema 和定位向量。
 
@@ -15,6 +15,19 @@ npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
 node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read}.test.mjs
 node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
 ```
+
+### 工作进程登记前的互认校验
+
+用文首定向命令和[首次选路](#首次选路)的子 shell，宿主换成 `de92f534aa8a7ac1f06bd807ded8b4f3a839ca6b`，协议只取 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844`（不能用同号主线包）。跨根文件一次已覆盖两个 link 方向和三组锁定版对照，无需另跑循环。常规测试不用归档。
+
+- **基线**。插件 `8e3de0e05fbe4230627ee0df9b1ba7d1a72cbaaf`，仅扩展原同目录 probe，在 C link、D≠C 下复现。C、B 各自从安装副本的 `node_modules` 解析 6.72.0。两者都有 `checkGatewayAddress`，均无 `checkMutualQuery`、`checkMutualProof`，`supportsProfile(wire, DISCOVERY)` 均为 false。两端仍有六流实登记并发布定向地址。试行宿主用归档完成挑战、B 签答、C 验答消费和 Selected，绕过了业务处理器里的检查。
+- **修后**。每台独立复制 friends，试行副本只把本地协议目录链接到只读归档。以 `packaged.mjs` 为基准的解析实路径与工作进程 `import.meta.resolve` 一致。两端均为归档 6.73.0，三函数齐全、发现检查通过。宿主基础依赖仍按锁，试行 wire 直接加载归档，C、B 另核互认函数同一性。空图谱、无地址无授权起步，根签事实经原单跳同步。C/B link × D=C/D≠C 均验过目录原件、挑战、签答及 pending 清零，分机 D 未装 friends。只互认时无助手查权、提示或业务派发。
+- **只换 C、只换 B、双旧**。D=C、C link。旧端无实记录和运行六流，重试登记为 unsupported。两端无地址发布、无跨根发包或有效 Selected，授权账及修订未变。双签图谱、双向普通记录发布撤回正常。另保留旧宿主、缺成员监视、撤下重登、关轮及迟答对照。
+- **隔离边界**。夹具可独立检查两份磁盘安装和两宿主，按各端本机图谱交接轮次和取消，提供回环节点与成员监视。探针只作断言。生产没有这项双端安装核实，不能靠目录、profile 或远端进程状态推定支持，继续关闭。
+
+**本人定位仍为 409**。分机 D 用全新本人请求再次互认，C 已消费本次签答，`deliverForward` 缺绑定登记实例的一次证据交接和受限开流回调，报 unsupported，D 收到 handler_error。B 没收到本人正文。校验器齐全不提供 `evidenceFor`，选路通过不代表发现成功。
+
+同进程复测沿用下两节的 `without.mjs` 和 `direct.mjs`，仅去掉宿主测试夹具补填的投影。原样夹具两例在首个 locate 返回 409，按原证据交接后三例通过。独立向量沿用下文两份插件副本，测试侧观察各自 `createGraphSync` 原返回值供向量使用。发现 71、持有机登记 1、协议 5、好友 269、页面定向 32、ordinary scan 1 例通过。同进程夹具不覆盖跨进程业务交接或实体部署。
 
 ### C 按单次互认转送
 
