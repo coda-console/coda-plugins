@@ -1,0 +1,199 @@
+// 仅 C 的内部处理器。protocol 由调用方注入冻结版 friend-packaged-access-v1。
+// evidence 是宿主为本次入站核过的快照，任何依赖失效（包括关轮）须同步中止其 signal。
+// peer.openStream 必须绑定这次双向认证，在 crossing 拨号后、发送前重核，不能直接传普通插件开流函数。
+import { once } from 'node:events';
+import { rootChannels } from './session-read.mjs';
+import { isAuthor, isUuid } from './rpc-format.mjs';
+
+const KIND = 'friends/packaged-access@1';
+const PROFILE = 'root-lock-revoke-receipt-view/1';
+const INCOMING = new Map([['forward-discovery', 'incoming-discovery'], ['forward-use', 'incoming-use']]);
+const INBOUND = ['select', ...INCOMING.keys()];
+const OUTBOUND = [...INCOMING.values()];
+const JSON_HEADERS = { 'content-type': 'application/json' };
+const LIMIT = 65536;
+const failure = (code, effects = 'none') => Object.assign(new Error(code), { code, effects });
+function requireThat(ok, code = 'forbidden') {
+  if (!ok) throw failure(code);
+}
+
+function supports(record, id, machine, streams) {
+  return isUuid(id) && record?.kind === KIND && isUuid(record.id) && record.owner === id && record.machine === machine
+    && record.profile === PROFILE && record.enabled === true
+    && streams.every(name => record.streams?.[name]?.shape === 'http' && record.streams[name].subprotocol === 'friend-packaged-access/1');
+}
+
+function activeRound(facts, r, p, requested) {
+  const round = facts.foldPair(r, p);
+  requireThat(round.state === 'active' && round.roundId === requested);
+  return round.roundId;
+}
+
+// 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
+export function receiverPaths({ source, local, members, accord, peers, synced }, facts, stream, request) {
+  const { certificate, friends, blocked } = accord.status;
+  const { root: r, key: c, space } = local;
+  const sender = members.find(member => member.id === source.id);
+  requireThat(source.origin === 'native-owner' && isUuid(source.id) && sender?.key === source.key
+    && isAuthor(source.key) && sender.root === r && source.root === r && sender.space === space && source.space === space
+    && space && sender.enabled === true && sender.profile === PROFILE
+    && (source.id === local.id) === (source.key === c));
+  requireThat(synced === true && isAuthor(r) && isAuthor(c) && accord.spec.author === r
+    && certificate?.active === true && certificate.root === r && certificate.key === c);
+  requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, INBOUND)
+    && stream.id === local.record.id, 'unsupported');
+  const channels = rootChannels(friends, request.p);
+  const p = channels[0]?.author;
+  requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
+    && !blocked.some(({ author }) => [r, p, c, sender.key].includes(author)));
+  const roundId = activeRound(facts, r, p, request.roundId);
+  const expected = { r, p, roundId, d: sender.key, c, space };
+  const paths = [];
+  for (const { node, mode, linkId, scope, peerNode, machine: b, bound } of channels) {
+    if (bound !== true || !isAuthor(b) || [r, p, c, sender.key].includes(b) || blocked.some(row => row.author === b)) continue;
+    if (stream.name !== 'select' && b !== request.b) continue;
+    if (!peerNode || !scope || scope === '.' || scope === '..' || (mode === 'node' ? node !== 'node:' + peerNode
+      : mode !== 'link' || !linkId || node !== 'link:' + linkId)) continue;
+    const peer = peers.find(one => one.channel === node && one.scope === scope);
+    if (peer?.mutual !== true || peer.online !== true || peer.endpoint !== peerNode || peer.machine !== b
+      || peer.root !== p || peer.localKey !== c || peer.localRoot !== r || typeof peer.openStream !== 'function'
+      || !supports(peer.record, peer.id, b, OUTBOUND)) continue;
+    paths.push({ node, scope, peer, expected: { ...expected, b } });
+  }
+  return paths;
+}
+
+export async function readEntity({ headers, body }, signal, limit = LIMIT) {
+  requireThat(headers.get('content-type') === 'application/json' && !headers.has('content-encoding') && body, 'invalid');
+  const reader = body.getReader(), chunks = [];
+  const stop = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', stop, { once: true });
+  let size = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return Buffer.concat(chunks, size);
+      size += value.byteLength;
+      requireThat(size <= limit, 'limit');
+      if (value.byteLength) chunks.push(value);
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+// 调用方已用 decodeStream、checkForward 绑定动作和流。只重建内层 Request 的规范字节。
+export async function forward({ node, scope, peer }, name, bytes, signal) {
+  const incoming = INCOMING.get(name);
+  requireThat(incoming, 'invalid');
+  const path = [node, scope, KIND, peer.record.id].map(encodeURIComponent).join('/');
+  signal.throwIfAborted();
+  const response = await peer.openStream({ kind: 'coda/accord@1', id: 'local' }, 'friend', {
+    method: 'POST', suffix: '/' + path + '/streams/' + incoming, headers: JSON_HEADERS, body: bytes, signal,
+  });
+  requireThat(response.status === 200 || !response.ok, 'invalid');
+  const body = await readEntity(response, signal, response.ok ? 524288 : LIMIT);
+  return { status: response.status, body };
+}
+
+export function createPackagedReceiver({ protocol, facts, signSelected, now = Date.now }) {
+  const supported = typeof signSelected === 'function'
+    && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical', 'decode', 'checkReply']
+      .every(name => typeof protocol?.[name] === 'function');
+  const seen = new Map(), last = new Map();
+  function consume(owner, time) {
+    for (const [id, exp] of seen) if (exp <= time) seen.delete(id);
+    const key = owner.d + owner.requestHash;
+    requireThat(!seen.has(key), 'replay');
+    requireThat(seen.size < 65536, 'limit');
+    seen.set(key, owner.exp);
+  }
+
+  return async function receive(stream, evidence) {
+    const end = new AbortController();
+    let deadline = now() + 30000, uncertainWrite = false, sent = false;
+    const expire = () => end.abort(failure('timeout'));
+    let timer = setTimeout(expire, 30000);
+    try {
+      requireThat(supported && INBOUND.includes(stream.name), 'unsupported');
+      const signal = AbortSignal.any([stream.signal, evidence.signal, end.signal]);
+      function current() {
+        requireThat(now() < deadline, 'timeout');
+        requireThat(!signal.aborted, 'cancelled');
+      }
+      current();
+      const packet = protocol.decodeStream(stream, await readEntity(stream, signal));
+      const { request, owner } = packet, select = stream.name === 'select';
+      current();
+      const paths = receiverPaths(evidence, facts, stream, request);
+      const time = now();
+      protocol.checkCert(evidence.local.cert, evidence.local.root, evidence.local.key, time);
+      const eligible = paths.filter(({ peer, expected }) => {
+        try { protocol.checkCert(peer.cert, expected.p, expected.b, time); return true; }
+        catch { return false; }
+      });
+      requireThat(eligible.length, 'gateway_unreachable');
+      const { r, p, space, roundId } = eligible[0].expected;
+      const memo = JSON.stringify([space, r, p]);
+      const previous = last.get(memo);
+      const path = eligible.find(one => roundId === previous?.roundId && one.node === previous.node && one.scope === previous.scope
+        && one.expected.b === previous.b) ?? eligible[0];
+      const { peer, expected } = path;
+      protocol.checkForward(packet, stream.name, expected, time);
+      const cCert = evidence.local.cert, bCert = peer.cert;
+      deadline = Math.min(deadline, owner.exp, cCert.until, bCert.until);
+      clearTimeout(timer);
+      current();
+      timer = setTimeout(expire, deadline - now());
+      consume(owner, time);
+      const cancelled = once(signal, 'abort');
+      function beforeReturn() {
+        activeRound(facts, r, p, roundId);
+        current();
+      }
+      if (select) {
+        const selected = { ...request, b: expected.b, bCert, cCert, iat: time, exp: deadline };
+        const sig = await Promise.race([signSelected(selected, signal), cancelled]);
+        current();
+        const answer = { ...selected, sig };
+        protocol.checkSelected(answer, request, now());
+        beforeReturn();
+        return new Response(protocol.canonical(answer), { headers: JSON_HEADERS });
+      }
+      const bytes = Buffer.from(protocol.canonical(request));
+      current();
+      sent = true;
+      uncertainWrite = ['create', 'send', 'apply', 'view-open', 'view-close'].includes(request.command.action);
+      const response = await Promise.race([forward(path, stream.name, bytes, signal), cancelled]);
+      current();
+      const { status, body } = response;
+      let success = false;
+      if (status === 200) {
+        const reply = protocol.decode('Reply', body);
+        protocol.checkReply(reply, request, now());
+        success = !reply.result.error;
+      } else {
+        protocol.decode('Failure', body);
+        if (uncertainWrite) throw failure('unknown');
+      }
+      beforeReturn();
+      if (success) last.set(memo, { roundId, node: path.node, scope: path.scope, b: expected.b });
+      return new Response(body, { status, headers: JSON_HEADERS });
+    } catch (error) {
+      if (uncertainWrite) throw failure('unknown', 'unknown');
+      if (now() >= deadline || end.signal.aborted) throw failure('timeout');
+      if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');
+      if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'gateway_unreachable'].includes(error?.code))
+        throw failure(error.code);
+      throw failure(sent ? 'gateway_unreachable' : 'invalid');
+    } finally {
+      clearTimeout(timer);
+      end.abort();
+    }
+  };
+}
