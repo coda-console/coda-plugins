@@ -53,6 +53,45 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 
+## Layer 出借（1.27.0）
+
+隔离借用可以让 Claude Code 在 agent-layer 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `layer-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
+
+**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。目前钉的 1.1.0 没有透明标准流，所以发布后仍全部走 app-sealed。改钉含透明标准流的新版是后面单独的一步。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
+
+**选路。** 在会话打开（`session/new`、`session/load`）时决定，之后各轮不再改：
+
+| 情况 | 运行方式 |
+| --- | --- |
+| Mac 出借机，制品与特性就绪，项目机给出工作区 | Layer |
+| 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
+| 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
+| 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |
+
+运行时记录的就绪状态里没有 Layer 专用字段，所以模型目录探测时一并核对 Layer，把结论写进 `readiness.catalog.reason`：「Layer 就绪，借用经 Layer 运行」，或「Layer 未就绪（原因），借用走 app-sealed 隔离运行」。
+
+**旧会话。** 旧会话不迁移，每个会话沿用第一次运行时的方式，依据是原生历史所在的位置。Claude Code 按 cwd 在 `$CLAUDE_CONFIG_DIR/projects/<cwd>/` 下存历史：app-sealed 的 cwd 是出借机私有工作区，Layer 的 cwd 是项目机挂载根，两边的历史天然分开。不搬历史的原因有三个。一是历史里记着当时的 cwd 和环境说明，搬过去会让同一个会话前后自相矛盾。二是迁移要在两种目录布局之间做双向同步，Layer 之后不可用时还得搬回去。三是升级前后都不用写额外记录。
+
+**轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `layer-lend run`，用原生 `--resume <会话>` 接上。`layer-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
+
+**宿主路径映射。** 描述里 `requires` 为 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
+
+- `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
+- `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
+- env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
+- `SHELL` 取项目机的登录 shell。
+- 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.layer.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
+- `view.absent` 去掉托管设置、git、`security` 等路径，`/usr/bin/security` 以 ENOENT 拒绝，避免读到项目机的钥匙串。
+
+**凭据。** 这一版只带环境变量里的凭据，包括 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`，以及 `CODA_CLAUDE_OAUTH_TOKEN_FILE` 换成的 `CLAUDE_CODE_OAUTH_TOKEN`。钥匙串条目和写回留到下一步。
+
+**已知限制（agent-layer 阶段一 `a072b3d`）。** 在本机 HVF 上，用这次构建的 `layer`/`layer-lend` 跑 `test/plugins/claude/layer-e2e.test.mjs`（`LEND_E2E_RELEASE` 指向其 `dist/release`），CLI 在客体里起不来，原因有两处，都是客体缺导入：
+
+- SDK 先发的 `control_request initialize` 会让 CLI 调 `_unumf_openForSkeletonAndLocale`，报 unsupported，Layer 以 125 退出。
+- CLI 的 HTTP MCP 客户端发完第一个请求后调 `_recv`，同样 unsupported。
+
+阶段一自己的用例只发 stream-json 用户消息，也没有配 HTTP MCP，所以没有碰到这两处。Layer 补上之前，即使改钉新版，Layer 路径也跑不通。
+
 ## MCP 配置不进命令行
 
 Coda 交来的 MCP 服务（含 `coda` 服务 `env` 里的令牌 `CODA_TOKEN`）若交给 SDK 的 `mcpServers`，会被写成 `--mcp-config '<JSON>'` 放进 Claude 进程的命令行参数，同一台机器上别的用户看得见。

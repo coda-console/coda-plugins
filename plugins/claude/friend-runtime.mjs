@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
+import { layerManifest, layerUnready } from './agent/layer.mjs';
 
 const KIND = 'claude/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -166,7 +167,9 @@ async function discoverCatalog(state, stop) {
     } catch {
       catalog = { models: [], failed: true };
     }
-    return { ...catalog, credentials: session.credentials ?? 'error' };
+    // Whether a borrowed session can run in Layer, published with the catalog (isolated-runtime.mjs).
+    const layer = await layerUnready(layerManifest(), stop).catch(() => '无法核对 Layer 制品') ?? null;
+    return { ...catalog, credentials: session.credentials ?? 'error', layer };
   } finally {
     signal.removeEventListener('abort', abort);
     try { await session.close(); }
@@ -174,7 +177,7 @@ async function discoverCatalog(state, stop) {
   }
 }
 
-export async function openIsolated({ directory, layout, signal, stop, forward, idle }, state) {
+export async function openIsolated({ directory, layout, signal, stop, forward, idle, layer }, state) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -193,7 +196,7 @@ export async function openIsolated({ directory, layout, signal, stop, forward, i
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble,
+    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, layer,
       // The project machine's facts come with a provider's handshake, straight from the controller: never a server of Claude's.
       async initializeProvider(server, params) {
         const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'initialize', params });

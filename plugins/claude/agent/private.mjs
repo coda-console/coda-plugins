@@ -66,9 +66,9 @@ export async function migratePackaged(layout, cwd, id) {
 
 // CLI 2.1.333 reuses declarations from prompt_snapshot by name even if tools/list
 // supplied a new schema. Invalidate just that cache before a cold resume.
-export async function refreshTools(layout, id) {
+export async function refreshTools(layout, id, cwd = layout.cwd) {
   if (!/^[a-f0-9-]{36}$/i.test(id)) return;
-  const file = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd), id + '.jsonl');
+  const file = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(cwd), id + '.jsonl');
   const source = await open(file, 'r').catch(error => { if (error.code !== 'ENOENT') throw error; });
   if (!source) return;
   const temp = file + '.' + randomUUID();

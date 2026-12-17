@@ -3,6 +3,7 @@ import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
+import { layerManifest, layerUnready, lendProcess } from './layer.mjs';
 import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
 
@@ -19,8 +20,14 @@ signal.addEventListener('abort', abortInput, { once: true });
 let callbacks = 0;
 const layout = await prepareEntry(directory);
 process.chdir(layout.cwd);
+// Claude Code runs in Layer where the session can (session.mjs chooseLayer), with the private HOME as its own.
+const manifest = layerManifest(), home = layout.env.HOME;
+const layer = {
+  unready: unreadySignal => layerUnready(manifest, unreadySignal),
+  spawn: (launch, onRunning) => lendProcess(launch, { manifest, callback, home, onRunning }),
+};
 const native = await openIsolated({
-  directory, layout, signal, stop, idle: () => callbacks === 0,
+  directory, layout, signal, stop, layer, idle: () => callbacks === 0,
   async forward({ server, method, headers, body }, requestSignal) {
     callbacks++;
     try {

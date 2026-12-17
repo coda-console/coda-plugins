@@ -57,6 +57,9 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
     if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
+    // The schema has no place of its own for the way a borrowed session runs: the catalog's reason says it.
+    if (result?.layer !== undefined) catalog.reason = [catalog.reason,
+      result.layer ? `Layer 未就绪（${result.layer}），借用走 app-sealed 隔离运行` : 'Layer 就绪，借用经 Layer 运行'].filter(Boolean).join('；');
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     const status = { ...readiness, credentials, catalog };

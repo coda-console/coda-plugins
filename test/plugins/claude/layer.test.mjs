@@ -1,0 +1,310 @@
+// A borrowed Claude session in Layer (lend@1 transparent-stdio, README「Layer 出借」): the description of the SDK's launch, the
+// choice between Layer and app-sealed, and turns through a fake `layer-lend` that runs the locked CLI on this machine.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Writable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
+import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
+import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
+import { claudeDescriptor, layerManifest, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { resolveFrom } from '../plugin.mjs';
+
+const PROVIDER = 'coda.workspace-files';
+const TRANSPARENT = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace', 'transparent-stdio'];
+
+// Removed as the file ends: a test's `after`s run in order, so one here would come before its session is closed, while Claude
+// Code may still be writing into the directory.
+const scratches = new Set();
+process.once('exit', () => { for (const directory of scratches) rmSync(directory, { recursive: true, force: true }); });
+async function scratch() {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'claude-layer-')));
+  scratches.add(directory);
+  return directory;
+}
+
+// A release directory whose `layer-lend` reports `features` and, on `run`, logs the description it is given and runs the
+// harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home`, its cwd `root`, its TCP redirections made back into addresses.
+async function fakeRelease(t, features, root) {
+  const dir = await scratch(), log = join(dir, 'runs.jsonl');
+  const script = `#!${process.execPath}
+import { spawn } from 'node:child_process';
+import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+if (process.argv[2] === 'version') {
+  console.log(JSON.stringify({ schema: 'layer-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
+  process.exit(0);
+}
+const descriptor = JSON.parse(readFileSync(3, 'utf8'));
+const home = join(process.env.CODA_ISOLATED_DIR, 'home'), root = ${JSON.stringify(root)};
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ descriptor, callback: process.env.CODA_ISOLATED_MCP }) + '\\n');
+const host = value => Object.entries(descriptor.network?.tcp ?? {}).reduce((text, [from, to]) => text.replaceAll(from, to), value)
+  .replaceAll('/workspace/view/home', home);
+for (const name of ['.tmp', ...descriptor.home?.directories ?? []]) mkdirSync(join(home, name), { recursive: true });
+for (const [name, text] of Object.entries(descriptor.home?.files ?? {})) writeFileSync(join(home, name), host(text));
+const channel = createWriteStream(null, { fd: 4 });
+const notify = (method, params) => channel.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\\n');
+notify('readiness', { installed: true });
+const env = { HOME: home, TMPDIR: join(home, '.tmp'), PATH: '/usr/bin:/bin',
+  ...Object.fromEntries(Object.entries(descriptor.harness.env).map(([name, value]) => [name, host(value)])) };
+const child = spawn(descriptor.harness.source, descriptor.harness.argv.map(host), { cwd: root, env, stdio: ['pipe', 'pipe', 'inherit'] });
+notify('state', { phase: 'running', projectEnvironment: { aligned: true, root, shell: '/bin/bash', platform: 'linux' } });
+process.stdin.pipe(child.stdin);
+child.stdout.pipe(process.stdout);
+child.on('close', code => {
+  notify('state', { phase: 'exited', exit: { code, signal: null } });
+  channel.end(() => process.exit(code ?? 1));
+});
+`;
+  await writeFile(join(dir, 'layer-lend'), script);
+  await chmod(join(dir, 'layer-lend'), 0o755);
+  await writeFile(join(dir, 'layer'), 'layer');
+  const artifact = async name => {
+    const bytes = await readFile(join(dir, name));
+    return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  };
+  const manifest = JSON.stringify({ schema: 'layer-release@1', artifacts: [await artifact('layer-lend'), await artifact('layer')] });
+  await writeFile(join(dir, 'manifest.json'), manifest);
+  const runs = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
+  return { manifest: layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'),
+    CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(manifest).digest('hex') }), runs };
+}
+
+test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopback by name, only Claude Code\'s variables', async t => {
+  const dir = await scratch(), home = join(dir, 'claude-private', 'home');
+  await mkdir(join(dir, 'claude-tmp', 'mcp'), { recursive: true });
+  const config = join(dir, 'claude-tmp', 'mcp', 'mcp.json');
+  await writeFile(config, JSON.stringify({ mcpServers: { controller: { type: 'http', url: 'http://127.0.0.1:4100/abc', timeout: 660000 },
+    other: { type: 'http', url: 'http://127.0.0.1:4100/abc/other' } } }));
+  const command = '/sdk/claude-agent-sdk-darwin-arm64/claude';
+  const descriptor = claudeDescriptor({ command, args: ['--output-format', 'stream-json', '--resume=11111111-1111-4111-8111-111111111111',
+    '--mcp-config', config, '--debug-file', join(home, 'debug.log'), '--settings', '{"a":1}'],
+  env: { PATH: '/usr/bin', HOME: home, TMPDIR: join(dir, 'claude-tmp'), PWD: join(dir, 'claude-private', 'workspace'), USER: 'lender',
+    CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_CODE_TMPDIR: join(dir, 'claude-tmp'), CLAUDE_SECURESTORAGE_CONFIG_DIR: '/Users/lender/.claude',
+    CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://localhost:4200', CODA_TOKEN: 'secret',
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo', LANG: 'zh_CN.UTF-8' } }, home);
+  assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio']);
+  assert.equal(descriptor.harness.source, command);
+  assert.equal(descriptor.harness.jit, true);
+  assert.deepEqual(descriptor.harness.argv, ['--output-format', 'stream-json', '--resume=11111111-1111-4111-8111-111111111111',
+    '--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log', '--settings', '{"a":1}']);
+  assert.deepEqual(descriptor.harness.env, { CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', CLAUDE_CODE_TMPDIR: '/workspace/view/home/.tmp',
+    CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://loopback.layer.test:4200',
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo' });
+  assert.deepEqual(JSON.parse(descriptor.home.files['.coda-mcp.json']), { mcpServers: {
+    controller: { type: 'http', url: 'http://loopback.layer.test:4100/abc', timeout: 660000 },
+    other: { type: 'http', url: 'http://loopback.layer.test:4100/abc/other' } } });
+  assert.deepEqual(descriptor.home.directories, ['.claude']);
+  assert.deepEqual(descriptor.network, { tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } });
+  // No keychain of the project machine's: credentials come through lend@1 in a later step.
+  assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }]);
+  assert.ok(!JSON.stringify(descriptor).includes(dir));
+});
+
+test('Layer is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
+  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest), undefined);
+  // The released 1.1.0 has no transparent-stdio.
+  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借运行器与插件版本不匹配');
+  // A lender without the platform package (Linux).
+  const missing = layerManifest({}, { from: pathToFileURL(join(tmpdir(), 'nowhere.mjs')).href });
+  assert.match(await layerUnready(missing), /^出借机未安装 Layer 平台包 @coda-console\/layer-/);
+  const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
+  assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
+});
+
+test('Layer or app-sealed: the artifacts, the project machine\'s workspace, and where the session\'s history already is', async () => {
+  const facts = { root: '/home/u/repo', loginShell: '/bin/bash' };
+  async function choose({ unready, given = facts, resume, sealed, kept }) {
+    const session = Object.create(ClaudeSession.prototype);
+    Object.assign(session, { cwd: '/lender/private/workspace', borrowed: { isolated: { signal: AbortSignal.timeout(1000) },
+      layer: { unready: async () => unready } },
+    sdk: { getSessionInfo: async (id, options) => options?.dir ? sealed : kept } });
+    try { await session.chooseLayer(given, resume); }
+    catch (error) { return error.message; }
+    return { lent: !!session.lent, cwd: session.cwd };
+  }
+  assert.deepEqual(await choose({}), { lent: true, cwd: '/home/u/repo' });
+  assert.deepEqual(await choose({ unready: '出借运行器与插件版本不匹配' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ unready: '出借机未安装 Layer 平台包 @coda-console/layer-linux-x64' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ given: null }), { lent: false, cwd: '/lender/private/workspace' });
+  // A session begun app-sealed runs out there; one begun in Layer goes on where it was mounted, and only in Layer.
+  assert.deepEqual(await choose({ resume: 'id', sealed: { cwd: '/lender/private/workspace' } }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ resume: 'id', kept: { cwd: '/workspace/view/ws' } }), { lent: true, cwd: '/workspace/view/ws' });
+  assert.equal(await choose({ resume: 'id', kept: { cwd: '/home/u/repo' }, unready: '出借运行器与插件版本不匹配' }),
+    '这个会话在 Layer 里建立，Layer 未就绪：出借运行器与插件版本不匹配');
+});
+
+// One SSE answer `DONE_<n>` per main-thread request; what each was sent is kept.
+async function model(t) {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let raw = ''; for await (const chunk of request) raw += chunk;
+    if (!request.url.startsWith('/v1/messages') || request.url.includes('count_tokens')) return response.end('{}');
+    const payload = JSON.parse(raw);
+    requests.push(payload);
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const event = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+    event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+    event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'DONE_' + requests.length } });
+    event('content_block_stop', { index: 0 });
+    event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } });
+    event('message_stop', {});
+    response.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { requests, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+// The controller's loopback as Claude Code reaches it: an MCP server with no tools.
+async function controller(t) {
+  const server = createServer(async (request, response) => {
+    let raw = ''; for await (const chunk of request) raw += chunk;
+    if (request.method !== 'POST') return response.writeHead(405).end();
+    const { id, method, params } = JSON.parse(raw);
+    if (id === undefined) return response.writeHead(202).end();
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'controller', version: '1' } }
+      : method === 'tools/list' ? { tools: [] } : {};
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { type: 'http', url: `http://127.0.0.1:${server.address().port}/controller` };
+}
+
+// The isolated entry's session (isolated-entry.mjs) over the locked SDK, parking after each turn, with `release` as its Layer.
+async function lent(t, { directory, release, endpoint, server, root, stderr }) {
+  const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
+  const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(PATH|LANG|LC_\w+|USER|LOGNAME)$/.test(name)));
+  const env = { ...host, SHELL: '/bin/zsh', HOME: directory, CODA_PLUGIN_STATE: directory, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: endpoint.url, ANTHROPIC_API_KEY: 'sk-ant-api03-fake' };
+  const layout = await privateLayout(env, directory);
+  // The SDK's history helpers read the entry's environment (private.mjs prepareEntry).
+  process.env.CLAUDE_CONFIG_DIR = layout.env.CLAUDE_CONFIG_DIR;
+  const facts = { root, platform: 'linux', machineName: '构建机', loginShell: '/bin/bash' };
+  const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50,
+    borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
+      initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
+      layer: { unready: signal => layerUnready(release.manifest, signal),
+        spawn: (launch, onRunning) => lendProcess(launch, { manifest: release.manifest, callback: 'http://127.0.0.1:9/callback',
+          home: layout.env.HOME, onRunning, stderr }) } } });
+  session.client = { notify: async () => {} };
+  t.after(() => session.close());
+  return { session, layout };
+}
+const opening = { _meta: { coda: { providerMcpNames: [PROVIDER], friendMcpNames: ['workspace'] } } };
+// A later turn once the last has parked (its Claude Code ended), as between a borrower's turns.
+async function say(session, sessionId, text, later = false) {
+  for (let i = 0; later && session.phase !== 'sleeping'; i++) {
+    assert.ok(i < 1000, `会话没有在轮间休眠：${session.phase}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return session.prompt({ sessionId, prompt: [{ type: 'text', text }] });
+}
+const asked = (requests, text) => requests.filter(payload => JSON.stringify(payload.messages).includes(text));
+const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
+
+test('two turns in Layer: each a cold `layer-lend run`, the second resuming the first from the private HOME by the mounted cwd', { timeout: 180_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const release = await fakeRelease(t, TRANSPARENT, root), endpoint = await model(t), server = await controller(t);
+  const { session, layout } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet });
+  const { sessionId } = await session.open({ cwd: directory, ...opening });
+  assert.equal(session.lent, true);
+  assert.equal((await say(session, sessionId, 'hello one')).stopReason, 'end_turn');
+  assert.equal((await say(session, sessionId, 'hello two', true)).stopReason, 'end_turn');
+  const runs = await release.runs();
+  assert.equal(runs.length, 2, JSON.stringify(runs.map(run => run.descriptor.harness.argv)));
+  const [first, second] = runs.map(run => run.descriptor);
+  assert.ok(first.harness.argv.includes(`--session-id=${sessionId}`) || first.harness.argv.includes(sessionId), first.harness.argv.join(' '));
+  assert.ok(second.harness.argv.includes(`--resume=${sessionId}`), second.harness.argv.join(' '));
+  for (const descriptor of [first, second]) {
+    assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio']);
+    assert.equal(descriptor.harness.jit, true);
+    assert.equal(descriptor.harness.env.SHELL, '/bin/bash');
+    assert.equal(descriptor.harness.env.CLAUDE_CONFIG_DIR, '/workspace/view/home/.claude');
+    assert.ok(!JSON.stringify(descriptor).includes(directory), JSON.stringify(descriptor));
+  }
+  // The history is the mounted cwd's, in the private HOME; the second turn was sent the first.
+  assert.equal(session.cwd, root);
+  assert.ok((await sdkInfo(layout, sessionId, root)), '私有 HOME 里没有按挂载根记下的会话');
+  const [turn] = asked(endpoint.requests, 'hello two');
+  const said = JSON.stringify(turn.messages);
+  assert.ok(said.includes('hello one') && said.includes('DONE_'), said.slice(0, 2000));
+  // Claude Code is told the project machine's directory, not the lender's private one.
+  const system = turn.system.map(block => block.text).join('\n');
+  assert.ok(system.includes(root), system.slice(0, 3000));
+  assert.ok(!system.includes(layout.cwd) && !system.includes(directory), system.slice(0, 3000));
+});
+
+async function sdkInfo(layout, id, dir) {
+  const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
+  return sdk.getSessionInfo(id, { dir });
+}
+
+test('without transparent stdio the session runs app-sealed; a session keeps the way it began', { timeout: 240_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const endpoint = await model(t), server = await controller(t);
+  const ready = await fakeRelease(t, TRANSPARENT, root), old = await fakeRelease(t, TRANSPARENT.slice(0, -1), root);
+  let said = '';
+  const stderr = new Writable({ write(chunk, encoding, done) { said += chunk; done(); } });
+  const write = process.stderr.write;
+  process.stderr.write = text => { said += text; return true; };
+  t.after(() => { process.stderr.write = write; });
+
+  // The pinned runner has no transparent stdio: app-sealed, and why.
+  const sealed = await lent(t, { directory, release: old, endpoint, server, root, stderr });
+  const { sessionId: before } = await sealed.session.open({ cwd: directory, ...opening });
+  assert.equal(sealed.session.lent, undefined);
+  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借运行器与插件版本不匹配/);
+  assert.equal((await say(sealed.session, before, 'sealed one')).stopReason, 'end_turn');
+  await sealed.session.close();
+  assert.equal((await old.runs()).length, 0);
+
+  // Layer ready later: the app-sealed session runs out where its history is.
+  const again = await lent(t, { directory, release: ready, endpoint, server, root, stderr });
+  await again.session.open({ cwd: directory, ...opening }, before);
+  assert.equal(again.session.lent, undefined);
+  assert.equal(again.session.cwd, again.layout.cwd);
+  assert.equal((await say(again.session, before, 'sealed two')).stopReason, 'end_turn');
+  assert.ok(JSON.stringify(asked(endpoint.requests, 'sealed two')[0].messages).includes('sealed one'));
+  await again.session.close();
+  assert.equal((await ready.runs()).length, 0);
+
+  // A new session goes in Layer; reopened while Layer is not ready, it is refused rather than run app-sealed without its history.
+  const fresh = await lent(t, { directory, release: ready, endpoint, server, root, stderr });
+  const { sessionId: inLayer } = await fresh.session.open({ cwd: directory, ...opening });
+  assert.equal(fresh.session.lent, true);
+  assert.equal((await say(fresh.session, inLayer, 'layer one')).stopReason, 'end_turn');
+  await fresh.session.close();
+  const refused = await lent(t, { directory, release: old, endpoint, server, root, stderr });
+  await assert.rejects(refused.session.open({ cwd: directory, ...opening }, inLayer),
+    { message: '这个会话在 Layer 里建立，Layer 未就绪：出借运行器与插件版本不匹配' });
+});
+
+test('a launch whose MCP configuration cannot be read fails with why, and the session still closes', { timeout: 120_000 }, async t => {
+  assert.throws(() => lendProcess({ command: '/sdk/claude', args: ['--mcp-config', '/nowhere/mcp.json'], env: {} },
+    { manifest: {}, callback: 'http://127.0.0.1:9', home: '/nowhere/home' }), { code: 'ENOENT' });
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const release = await fakeRelease(t, TRANSPARENT, root), endpoint = await model(t), server = await controller(t);
+  const { session } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet });
+  const { sessionId } = await session.open({ cwd: directory, ...opening });
+  assert.equal((await say(session, sessionId, 'hello one')).stopReason, 'end_turn');
+  for (let i = 0; session.phase !== 'sleeping'; i++) {
+    assert.ok(i < 1000, `会话没有在轮间休眠：${session.phase}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  // The wake's launch reads a configuration no longer there: the input is refused with it, and no run starts.
+  rmSync(session.mcpDir, { recursive: true, force: true });
+  await assert.rejects(say(session, sessionId, 'hello two'), error => /ENOENT/.test(error.message) && /mcp\.json/.test(error.message));
+  assert.equal((await release.runs()).length, 1);
+  await Promise.race([session.close(), new Promise((_, reject) => setTimeout(() => reject(new Error('会话关闭挂住')), 10_000).unref())]);
+});
