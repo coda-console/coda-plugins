@@ -1,6 +1,6 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**隔离回环已验证 D=C 无授权选路，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 指定版](https://github.com/coda-console/coda-protocol/blob/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。未完成真实双机或完整发现。
+**隔离回环已验证 D=C 无授权选路，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 指定版](https://github.com/coda-console/coda-protocol/blob/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
 
 ## 复现
 
@@ -23,7 +23,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
   proto="$d/node_modules/@coda-console/protocol"
   mkdir -p "$proto"
-  git -C "$BACKEND" archive 2770191ac36d10e32985dea40d78e919ef6c165a backend | tar -x -C "$d"
+  git -C "$BACKEND" archive 19f4b1ad0f7b6cf6769d4c3c346595dd03e5d0bf backend | tar -x -C "$d"
   git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
   ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
@@ -50,7 +50,41 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 )
 ```
 
-### B 定位沿用本次互认截止
+### 隔离清单的发现权限（宿主 19f4b1ad）
+
+本次复跑用文首的依赖和归档准备、跨根全文件、复制临时插件及 `export`、带 `packaged-locate.mjs` 的四机 node 用例和 `ordinary scan`。仓内单独回归用 `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver}.test.mjs`，无需外仓。
+
+- **修前复现**。插件起点 `a3245d1529082ccb7877aa1fbb94a0446320dbd9`。在上述只读归档准备好后，执行下段。先加载宿主应用登记贡献点，再用原工作进程的组装方式写临时清单。普通包和隔离包都经 `readPlugin`。不给协议定义时，两者均报该流不在任何权限组。传入指定协议的 host 定义后，两者均明确要求在 uses 或 optionalUses 声明 accept-discovery。
+- **工作进程**。修后跨根 6 例通过。可加 `--test-name-pattern='only the isolated friends manifest'` 单跑许可对照。实际启动 friends 并登记六流，取网关记录的当前提供插件。仅隔离包在有定义时通过发现许可，普通包仍拒绝。隔离包的读记录、manage、route、两条 start 和 accept-use 均拒绝。C link 和 B link 的无授权互认均通过。普通扫码单独通过。
+- **四机回环**。加载钩子只在内存替换四机夹具给 B 手填权限的装配。B 沿用 `packagedManifest`，去掉夹具没有的 CLI 刷新和页面声明，工作进程探针按需启动。原 `machine` 写包并用 `readPlugin` 装载。保留原普通清单拒绝断言。夹具登记宿主协议定义，`watchHolder` 核网关记录的提供插件仍是当前实例，再以 `owned: false` 调 `plugins.permit`。未给实例直接放行。
+- **结果**。原 node 用例通过。无提示时 discover 被拒，委托数为零。有效提示下，B 经受限 `openAccept` 和 crossing 只到 A，A 收到同一份本人签名原文。A 的临时 AccessGrants 原账经机主 manage 开一行，仅回该行且 `supported=false`。实例离线或关闭后即使提示仍在也返回空集。重开换代，撤回会中止在途答复，再请求不增加委托。错目标、改文、重放等原拒绝断言保留。
+- **边界**。四机工作进程只做测试登记。原 `archivedProvider` 在同进程运行插件 provider，读 B 本机 Accord，使用临时 SQLite 和单跳同步对齐双签的本机图谱。固定实例交接、宿主轮次、管理来历、成员和连接持续监视仍用夹具，消费证明使用临时单写文件。未验证生产跨进程交接、持续监视、持久消费或实机。
+
+修前探针从插件仓根在文首子 shell 内运行，使用独立副本，不改当前分支。
+
+```sh
+mkdir "$d/before"
+git archive a3245d1529082ccb7877aa1fbb94a0446320dbd9 plugins/friends | tar -x -C "$d/before"
+(cd "$d/before" && node --input-type=module <<'JS'
+import { writeFileSync } from 'node:fs';
+import base from './plugins/friends/package.json' with { type: 'json' };
+import { contributions } from './plugins/friends/packaged.mjs';
+import { default as records } from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
+await import('../backend/test/application.mjs');
+const { readPlugin } = await import('../backend/src/components/plugins/plugin-rules.mjs');
+const { usesRefusal } = await import('../backend/src/components/plugins/plugin-extensions.mjs');
+const read = () => readPlugin('plugins/friends', { kind: 'builtin' });
+const ordinary = read(), contributes = contributions(base.contributes);
+delete contributes.records;
+writeFileSync('plugins/friends/probe.mjs', "export * from './packaged.mjs'");
+writeFileSync('plugins/friends/package.json', JSON.stringify({ ...base, main: 'probe.mjs', contributes }));
+for (const plugin of [ordinary, read()]) for (const definition of [undefined, records.host])
+  console.log(plugin.main, usesRefusal(plugin, records.host.name, { stream: 'accept-discovery' }, definition, false));
+JS
+)
+```
+
+### B 定位沿用本次互认截止（历史宿主 2770191a）
 
 文首 `packaged-locate.mjs` 只在内存调整 `2770191a` 四机测试装配。D=C，R 每次新签一份 locate。C 对这同一份含签名请求的摘要签挑战，截止比请求早 10000 毫秒，也早于两证和提示。B 经原 HTTP 入站、`incomingRequest` 和 `locateReply`，由原插件处理器调用当次 `consumeLocate`、`signLocated`。宿主独立读取原提示索引、重建整份答复并签名。测试核 HTTP 200、正式 `checkReply`、提示原件及确切截止。
 
@@ -79,7 +113,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 沿用 backend 的 `test/friend-four-machine.test.mjs` 方法。每机独立临时 SQLite、机钥、合成根证书与锚、插件进程、HTTP 入口和 crossing。用回环网络和 Unix socket 模拟状态节点的拓扑、链路、拨号、离线和接收节点签头。分别跑 C link / B node、C node / B link，link 经 joinLink 登记，使用本侧 ID 和绑定的 peerNode，node 按对端节点名和网络 scope 认定。未连真实控制面。
 
-临时目录复制本仓 friends 和锁定依赖。沿用正式清单的 `reservedAccordKinds`，去掉隔离环境没有 CLI 的资源刷新命令。隔离入口 `plugins/friends/packaged.mjs` 的 `contributions` 读取正式定义，`activate` 先启动原 `main.mjs` 再登记。插件自己通过 `coda.stream` 挂六个处理器，再以本次随机 key 调 `coda.put`，监听本机记录，停止用同一 key 调 `coda.delete`。另一插件经正式权限调用 Accord 和 social。只统计目标种类的目录行，正常好友模块仍会发布其他种类。
+临时目录复制本仓 friends 和锁定依赖。沿用正式清单的 `reservedAccordKinds`，去掉隔离环境没有 CLI 的资源刷新命令。隔离入口 `plugins/friends/packaged.mjs` 的 `packagedManifest` 沿用 `contributions` 读取正式定义，`activate` 先启动原 `main.mjs` 再登记。插件自己通过 `coda.stream` 挂六个处理器，再以本次随机 key 调 `coda.put`，监听本机记录，停止用同一 key 调 `coda.delete`。另一插件经正式权限调用 Accord 和 social。只统计目标种类的目录行，正常好友模块仍会发布其他种类。
 
 ### 兼容边界
 

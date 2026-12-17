@@ -6,7 +6,14 @@ import * as friends from './main.mjs';
 import { createPackagedProvider } from './lib/packaged-provider.mjs';
 import { createPackagedReceiver, INBOUND, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
-export function contributions(base) {
+// 仅声明受限转送所需的试行组。来历、互认和持有机核账仍由宿主逐次检查。
+export function packagedManifest(base) {
+  const kind = records.host.name;
+  return { ...base, contributes: contributions(base.contributes),
+    optionalUses: { ...base.optionalUses, [kind]: [...(base.optionalUses?.[kind] ?? []), 'accept-discovery'] } };
+}
+
+function contributions(base) {
   return { ...base, protocols: [...base.protocols, records.gateway],
     protocolImplementations: [...base.protocolImplementations, KIND],
     friendStreams: [...base.friendStreams, ...records.friendStreams] };

@@ -7,11 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
-import { contributions } from '../../../plugins/friends/packaged.mjs';
+import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
 import { KIND, PROFILE, INBOUND, OUTBOUND, matchesPeer } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
@@ -21,6 +22,7 @@ const { start } = await backend('test/application.mjs');
 const { shippedPlugins } = await backend('test/shipped-plugins.mjs');
 const { until } = await backend('test/until.mjs');
 const { readPlugin } = await backend('src/components/plugins/plugin-rules.mjs');
+const { usesRefusal } = await backend('src/components/plugins/plugin-extensions.mjs');
 const { networkDirectory, nodeCaller } = await backend('src/components/network/node.mjs');
 const { generateIdentity, signCert, signRecord, verifyRecord } = await backend('src/domain/accord.mjs');
 const { crossingAt } = await backend('src/crossing/index.mjs');
@@ -39,9 +41,27 @@ assert.equal(kind, 'friends/packaged-address');
 assert.ok(manifest.contributes.reservedAccordKinds.includes(kind));
 assert.ok(!manifest.contributes.protocolImplementations.includes(KIND));
 const uses = { 'friends/social@1': ['read', 'publish'], 'coda/accord@1': ['read', 'publish'] };
-const contributes = contributions(manifest.contributes);
-delete contributes.records; // No CLI resource refresh in the isolated host.
+const isolated = packagedManifest(manifest);
+delete isolated.contributes.records; // No CLI resource refresh in the isolated host.
 const names = Object.keys(gateway.streams);
+
+test('only the isolated friends manifest can request delegation for discovery', async t => {
+  const ordinary = readPlugin(fileURLToPath(new URL('../../../plugins/friends/', import.meta.url)), { kind: 'builtin' });
+  const b = await machine(t, '2', null);
+  await b.register();
+  const trial = b.service.plugins.current(b.record.provider);
+  const { host } = records;
+  const refusal = (plugin, need, definition) => usesRefusal(plugin, host.name, need, definition, false);
+  const discovery = { stream: 'accept-discovery' };
+  assert.match(refusal(ordinary, discovery, host), /权限组 accept-discovery/);
+  assert.match(refusal(trial, discovery), /任何权限组/);
+  assert.equal(refusal(trial, discovery, host), null);
+  for (const stream of Object.keys(host.streams)) {
+    if (stream !== discovery.stream) assert.ok(refusal(trial, { stream }, host), stream);
+  }
+  assert.ok(refusal(trial, 'read', host));
+});
+
 const operations = `
   const accord = { kind: 'coda/accord@1', id: 'local' };
   const probe = (name, fn) => coda.protocols.register('probe', name, fn);
@@ -63,7 +83,7 @@ async function machine(t, name, link, root = generateIdentity()) {
     const at = join(dir, id);
     if (id === 'friends') {
       cpSync(new URL('../../../plugins/friends/', import.meta.url), at, { recursive: true });
-      writeFileSync(join(at, 'package.json'), JSON.stringify({ ...manifest, main: 'probe.mjs', contributes }));
+      writeFileSync(join(at, 'package.json'), JSON.stringify({ ...isolated, main: 'probe.mjs' }));
       appendFileSync(join(at, 'main.mjs'), '\nexport { graphSync };');
       writeFileSync(join(at, 'probe.mjs'), `
         import { createAddressPublisher, gatewayCandidate } from './lib/packaged-address.mjs';
