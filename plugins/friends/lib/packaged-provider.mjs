@@ -247,8 +247,15 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       requireThat(!isBlocked(offer.hint.a));
       requireThat(typeof evidence.openAccept === 'function', 'unsupported');
       const { record, name, method, suffix, search } = protocol.delegationTarget(request, offer.id);
-      if (discovery)
+      if (discovery) {
         protocol.checkTarget(request, { ...expected, audience: offer.hint.a, stream: name, search }, now());
+        // 同证续租沿用目录信号，但不能延长本次委托。
+        if (offer.until < deadline) {
+          deadline = offer.until;
+          clearTimeout(timer);
+          timer = setTimeout(expire, deadline - now());
+        }
+      }
       const stop = AbortSignal.any([signal, offer.end.signal]);
       const response = await wait(stop, () => {
         requireThat(now() < offer.until, 'unconfirmed');
@@ -258,6 +265,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
           method, suffix, search, headers: JSON_HEADERS, body: bytes, signal: stop, delegateFriend: offer.id,
         });
       });
+      if (discovery) current();
       const { status, body } = await readResponse(response, stop);
       let reply;
       if (status === 200) {

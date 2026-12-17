@@ -1109,6 +1109,50 @@ test('B 同证续租不延长已签定位期限', async t => {
   assert.deepEqual(await x.locate(), [renewal]);
 });
 
+for (const stage of ['截止前', '等待', '待读', '等待计时', '待读计时']) test('B 同证续租不延长原发现期限 ' + stage, async t => {
+  const x = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  async function verify(response, value, reply) {
+    const bytes = await response.bytes();
+    assert.deepEqual(Buffer.from(bytes), Buffer.from(canonical(reply)));
+    wire.checkReply(wire.decode('Reply', bytes), value, Date.now());
+  }
+  const until = full.now + 2;
+  await x.offer(signed('Hint', { ...hint, exp: until }, keys.a));
+  const original = x.registration.source.lookup(scope, a);
+  const opened = Promise.withResolvers(), answer = Promise.withResolvers();
+  x.openAccept.mock.mockImplementationOnce((record, name, options) => {
+    opened.resolve(options.signal);
+    return answer.promise;
+  });
+  const pending = x.enter(f.discover);
+  const signal = await opened.promise;
+  const waiting = stage.startsWith('等待');
+  if (!waiting) answer.resolve(json(f.discovered));
+  const response = waiting ? null : await pending;
+  const renewal = signed('Hint', { ...hint, iat: x.tick() }, keys.a);
+  await x.offer(renewal, { ...x.management, leaseSignal: live() });
+  x.lease.abort();
+  assert.equal(signal.aborted, false);
+  if (stage === '截止前') return verify(response, f.discover, f.discovered);
+  assert.equal(x.tick(), until);
+  wire.checkReply(f.discovered, f.discover, Date.now());
+  const timed = stage.endsWith('计时');
+  if (timed) t.mock.timers.tick(2);
+  const stopped = signal.aborted;
+  if (waiting) answer.resolve(json(f.discovered));
+  await assert.rejects(waiting ? pending : response.bytes(), { code: 'timeout' });
+  assert.equal(stopped, timed);
+  assert.equal(signal.aborted, true);
+  assert.equal(original.signal.aborted, false);
+  assert.deepEqual(await x.locate(), [renewal]);
+  const value = request(f.discover);
+  const reply = signed('Reply', { ...f.discovered, requestHash: digest(value) }, keys.a);
+  x.openAccept.mock.mockImplementationOnce(() => json(reply));
+  await verify(await x.enter(value), value, reply);
+  assert.equal(x.openAccept.mock.callCount(), 2);
+});
+
 test('B 读完、取消或无人读取到签答截止均释放本次委托', async t => {
   const x = await setup(t);
   t.mock.timers.enable({ apis: ['setTimeout'] });
