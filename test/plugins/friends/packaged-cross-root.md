@@ -1,6 +1,6 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**隔离环境通过本机服务登记、候选和失效检查。双机发现仍未通过。** R 的网关 C 和 P 的网关 B 可以互取候选 UUID。两端各自能判断本端接纳，续交换也能观察到对方是否接受了这次绑定更新。但 C 签 Selected 之前，现有流不能取得 B 对当前反向接纳、实际记录和在运行服务的联合证明。B 也无法从 C 的地址推得 C 当前仍合格。没有开通产品入口。
+**隔离回环已验证 D=C 无授权选路，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 指定版](https://github.com/coda-console/coda-protocol/blob/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。未完成真实双机或完整发现。
 
 ## 复现
 
@@ -14,21 +14,25 @@ node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-
 node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
 ```
 
-仅跨根实验需要将 `BACKEND` 指向宿主 Git 仓根。只读指定提交，在临时归档内按宿主自己的锁文件安装依赖（含 protocol 6.72.0）。实验文件刻意不以 `.test.mjs` 结尾，常规测试不依赖外仓。
+跨根实验需要将 `BACKEND`、`PROTOCOL` 分别指向有下列提交的 coda、coda-protocol Git 仓根。仅在临时目录安装宿主锁定依赖，归档准备好后只读运行。未发布的 6.73.0 通过绝对路径供实验装配的宿主和发现向量使用，工作进程沿用 friends 锁定依赖。常规测试不加载这个文件。
 
 ```sh
 (
   set -eo pipefail
   d=$(mktemp -d)
-  trap 'chmod -R u+w "$d" && rm -rf "$d"' EXIT
-  git -C "$BACKEND" archive 56db786907441dbe2d5e63c176b6838a7d5c5b9b backend | tar -x -C "$d"
+  trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
+  proto="$d/node_modules/@coda-console/protocol"
+  mkdir -p "$proto"
+  git -C "$BACKEND" archive 6a8bfc14cb718d771cff072f9c805fbb64dac01f backend | tar -x -C "$d"
+  git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
-  chmod -R a-w "$d/backend"
+  ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
+  chmod -R a-w "$proto" "$d/backend"
+  (cd "$proto" && node --test test/friend-packaged-discovery.test.mjs)
   CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
+  (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline' test/access-grants.test.mjs test/friend-four-machine.test.mjs)
 )
 ```
-
-隔离实验验证两端本机轮次、候选地址和失效拒绝路径。既有单测里的成功替身不计入跨根证据，回环实验也不能替代双机验收。
 
 ## 实测边界
 
@@ -38,9 +42,9 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 ### 兼容边界
 
-- 比对协议 PR #147 的 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844` 与已安装的 6.72.0，`schemas/friend-packaged-access/records-v1.json` 字节相同。未引入未发布校验器。
+- 比对协议 PR #147 的 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844` 与已安装的 6.72.0，`schemas/friend-packaged-access/records-v1.json` 字节相同。候选用例仍用正式版，互认用例单独加载上述只读归档。
 - 用旧宿主 `d741bc974e748af61689f0b88e1bd9679e5cf780` 的 `readPlugin` 读取临时清单，确认能加载两条 incoming 声明。查该版 `transport/record-streams.mjs`，有记录时 `friendOpening` 按绑定和声明放行，`answerStream` 交给 `protocolCalls.open`，没有网关专用拦截。旧版仅核加载和路由代码，未实际发流。因此隔离入口不进入 npm 文件清单，生产仍按原清单启动。
-- 指定宿主的 `answerStream` 在通用路由前截获该种类，仅同空间 backend 的特定 select 可交宿主专用处理。插件既不解定位预检，也不实现互认或签答。
+- 指定宿主的 `answerStream` 在通用路由前截获该种类，同根 select 和跨根 incoming-discovery 挑战分别交宿主专用处理。挑战不会交给插件流处理器。
 
 ### 本机服务和轮次
 
@@ -48,7 +52,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 
 两边各自用 `friendRounds()`，不从测试传入轮次或同步标志。只在本机主动对指定根完整扫完、已验事实提交且待推获接纳后，按本机锚和对方根折叠认定。另见 `friend-graph-sync.test.mjs` 的隔离机器实验，覆盖首批已有双签但未扫完、迟到应答、不同轮、清空再恢复、换轮、换根切回、解绑、无关更新和停止。单测的宿主与处理器依赖替身不作为跨根成功证据。
 
-发布经工作进程调用 Accord。接收从宿主取原件和来源，以独立只读 SQL 查询当前版本。实验在两侧宿主装入正式 wire 与 profile。地址操作在真实 `withPackagedBinding` 回调内执行，测试模拟把快照交给工作进程和进程内的取消信号。宿主自己的监视和取消、插件登记与图谱的取消均为真实路径。没有从一端向另一端注入 UUID 或互认结果。B 在一次真实发布落库后、应答交回前提交本人签名关轮，检查在途发布与原候选信号已中止、晚答被拒和地址撤回。C 经原图谱同步获知关轮后也撤回本机发布。
+发布经工作进程调用 Accord。接收从宿主取原件和来源，以独立只读 SQL 查询当前版本。候选用例在两侧宿主装入正式 wire 与 profile。地址操作在真实 `withPackagedBinding` 回调内执行，测试模拟把快照交给工作进程和进程内的取消信号。宿主自己的监视和取消、插件登记与图谱的取消均为真实路径。没有从一端向另一端注入 UUID 或互认结果。B 在一次真实发布落库后、应答交回前提交本人签名关轮，检查在途发布与原候选信号已中止、晚答被拒和地址撤回。C 经原图谱同步获知关轮后也撤回本机发布。
 
 ### 地址与隔离
 
@@ -58,16 +62,30 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 - 同一模块重复启动、另一模块实例争用登记均被拒，原记录与运行实例不变。探针释放真实 incoming-use 句柄，缺流立即取消 B 在途检查。B 停止登记后原候选失效，旧地址自动撤回，C 观察到撤回后也拒绝晚答。注入第四条流登记失败和写入后订阅失败，核无残留记录，重登全部六流成功，旧实例仍失效，新 UUID 必须重新发布。B 移除 node 后取消旧候选并自动撤回，重新接纳和对齐不能复活旧操作。
 - 实测工作进程内停止再启登记，并在两端主动调用隔离入口的 `deactivate`，确认旧运行实例失效且记录清空。没有测试整机重启、崩溃清理或生产监视器。宿主 `PluginHost` 可拒绝已退出当前代的工作进程写记录。若遗留记录，插件拒绝抢占或删除，需宿主确认归属后清理。
 
-### 每次请求还缺什么
+### 仅候选阶段的边界
 
 1. 先让 C 接纳 B。B 对 C 的 runtime 入站为空，withPackagedBinding 在查询运行服务前拒绝，C 的 renew 被拒。再让 B 接纳 C，两向 binding GET 与接纳前深等。双方各执行一次成功续交换，此阶段 C、B 实收 binding PUT 分别 2、3 次（B 含一次被拒）。`renew: true` 走 Friends 的校验及写绑定路径，成功只回 ok 和被接纳作者，可能更新状态。它不提供只读、绑定本次请求和当前双方服务的签答。
 2. 两端分别用 nodeCaller、boundFriend(runtime)、packagedEndpoint 验本侧根和在线端点。本机快照不能拼接成互认。断开 B 后 C 仍能读旧投影，实时端点为空，GET 返回 502 且 B 收到 0 次该 GET。另根证书替换被锚拒绝，清除 C 证书后其本地门禁拒绝，B 新 GET 见裸机，旧绑定仍认 R，B 向 C 续交换仍成功，C 已因关轮撤回地址。未模拟成功迁锚。
-3. 实跑 friendStreamOf，缺 ID 不能解析，两条 incoming 填入目录所得 ID 才能组成路径。冻结向量的 GatewayQuery 可按原 select 解码，两条 incoming 均拒绝该形状。select 预检只限同根同空间，`transport/record-streams.mjs` 的兼容分支也只允许 backend 的 select 进入专门处理。incoming 只收相应本人 Request，locate 已须确定 B。用它反查互认就要在满足开流条件前先开流。两侧分别用 matchesPeer 核对，实测绑定加地址均不满足，地址也不能解作 GatewayProof。探针只用无正文的普通插件上下文直接核六个处理器拒绝，两个 use 均为 unsupported。全程 `accessGrants.list/packagedStatus/preparePackaged`、crossing 好友开流、HTTP 流投递、`protocolCalls.open` 和 `PluginHost.streamRecord` 各 0 次。
-4. `application/packaged-location.mjs` 的 `withPackagedBinding` 只核本端。`withPackagedSelection` 的同根定位证明不能证明反向接纳。`PluginHost.streamRecord` 交给 `coda.stream` 的 record、input、caller 和断流 signal 不含当次认证快照、限定签答及依赖失效通知。需在业务流前让双方各自核实对端对本次请求、受众、端点与范围、有效根和轮次的接纳及其当前持有记录、提供方和运行能力。候选寻址可沿用签名目录，现有抽象没有承载其余证据的合法往返。若继续需另审宿主证明能力，通道绑定层无需知道业务。本轮未改 GET、传输或协议。未签 Selected，未发业务请求，未测 D、A、真实设备及最终授权。以后即使证明齐全，仍须 A 逐次核本人签名、委托和原授权单行、代次、撤销及锁定状态。
+3. 缺 ID 时 friendStreamOf 拒绝，目录 ID 能组成路径。两条 incoming 均拒绝同根预检 GatewayQuery。matchesPeer 拒绝仅有绑定和地址的投影，地址不能解作 GatewayProof。只有六个插件处理器的拒绝检查直接使用普通插件上下文。原候选用例两端好友开流、HTTP 流投递、授权读取和业务派发均为零。
+
+### D=C 无授权互认
+
+每个方向另启一对隔离宿主，复用上述登记、图谱、绑定和目录。基于宿主四机测试的 D=C 装配，在临时宿主创建 MachineRecord，状态节点只列本机 backend 在线，C 绑定协议定义的本机记录，安装 route 回调，B 安装 discovery 回调。配对设备查询用测试 Bearer 映射到 phone，身份、网络拓扑、签头和平台资料均为临时环境。图谱提交仍用前述测试机主上下文。Route 单独走真实移动 HTTP 入口和人证校验，没有启动 Swift。
+
+- **C 的证据**。R 用临时根私钥签给 C 的人证，绑定请求 ID、方法、路径和规范 Route 正文摘要。C 经 requestPackagedSelection 在本机定位、签验 Owner，按 P 从认证绑定和本机目录选出 B，重核本机记录、运行服务和轮次。真实 friends.openStream 经 crossing 只向 B 的实记录发一次 incoming-discovery。
+- **B 的证据**。B 从原连接认证来机，在 answerPackagedDiscovery 内读前核反向接纳、C 的定向地址、本机唯一网关和本轮。按本侧通道、端点、scope、证书和记录验 MutualQuery 后签答。C 在原等待内验签、消费，再签 Selected。实验观察实际校验调用，按发现向量的字段集解码每次出站正文，核两端通道、服务与记录、挑战和 Route 摘要、期限及 Selected 双证和签名。重放同一 Route 不再开流。
+- **计数**。每种拓扑各 4 次挑战，依次是 B 缺轮次交接拒绝、首次成功、签答延迟后失效、新轮成功。每次 nonce 不同。只有单签、仅有地址未交接轮次、错机主、撤回后或新轮请求旧轮号都不开好友流。撤回后重发同一 UUID 也拒旧版本。两端先核临时授权账为空，不登记提示。观测期间 accessGrants 的 list、packagedStatus、preparePackaged，protocolCalls.open 和 PluginHost.streamRecord 各 0 次。跨根仅有规范挑战，没有 Owner、人证、本人业务正文、提示或业务派发。
+- **失效**。C 为 link 时在 C 收齐原 HTTP 签答、交回宿主前暂停。B 为 link 时在 B 签完、调用原 HTTP send 前暂停。观察者用当时的 C 快照独立验签。只暂阻图谱隧道升级，暂停侧向本机原图谱提交根直签 friend-close。等工作进程取消传回后，原操作信号已中止，本端 current 为空，对端工作进程仍读到旧轮次。恢复隧道，另一侧主动对齐才观察到关轮。待两份地址撤回，重新双签新轮并发布地址，再释放原答。C 可解码原字节但没有进入互认证明核验，B 的原 send 拒绝并报 AbortError。两种旧操作都无成功应答，仅新轮新请求可成功。
+
+### 最早的生产缺口
+
+宿主 packagedAccess.rounds.current 同步重读且比较 signal 对象身份。friendRounds() 位于工作进程，既有 PluginHost.contribute 异步返回，普通流上下文也不提供本机图谱任期。实验各从本机锚与绑定取 root、peer、machine，临时探针调用 facts.current(root, peer, machine)，仅在非空时保留本次真实 signal。第二次探针等待它中止，已中止则直接返回。本机实验适配器只对原三元组返回这次轮次和同一个本地信号，收到中止通知才取消。两侧独立，未从对端复制事实，没有借 graph-sync 传互认证据。
+
+从工作进程取值到宿主安装、从原信号中止到异步通知抵达都有空窗。实验按通知到达顺序断言，未证明空窗内同步拒绝，也未覆盖工作进程崩溃丢通知。生产仍缺按本机三元组同步核实当前轮次、稳定任期和即时失效的可信交接，缺失时须拒绝。没有新增产品接口、自动发布或生产装配。D 与 C 分机、A 的查权和业务转送、发现结果及页面导航未在这里验证。
 
 ## 两端网关的隔离发现实验
 
-本节独立于前面的宿主回环实验。验证插件 C 与 B 的登记处理器，**没有完成宿主互认或双机发现联验**。使用 Node 24，在本仓根执行。6.73.0 未发布，临时目录只读挂入协议 PR #147 的指定提交，Ajv 用 friends 锁定的安装。没有修改工作树的安装解析或锁文件。常规测试不加载本节脚本。
+本节独立于前面的宿主回环实验。验证插件 C 与 B 的登记处理器，**本节的替身不计入上面的宿主互认证据**。使用 Node 24，在本仓根执行。6.73.0 未发布，临时目录只读挂入协议 PR #147 的指定提交，Ajv 用 friends 锁定的安装。没有修改工作树的安装解析或锁文件。常规测试不加载本节脚本。
 
 ```sh
 (
@@ -94,5 +112,5 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 - **实际运行**。两份临时副本各自启动原 friends，仅多导出已有的 graphSync 来投递 Accord 快照和手动对齐。两侧临时 SQLite 接收根直签声明，经原单跳图谱同步，C 与 B 各用 `friendRounds()` 核本轮。只向 `packaged.mjs` 经 `coda.stream` 登记的处理器交付 Request，走来源映射、记录 ID、取消检查和原 receiver、provider。正式向量的 HintAck 摘要、定位签答、发现原文与目标逐项核对。另用新根临时签名验证同轮号隔离，用向量测试钥匙重签撤回、错档和混入可用项等反例。协议仓自己的测试另跑，不计作插件互认。
 - **模拟边界**。测试宿主模拟插件 API、真实记录所需的快照、图谱连接、时钟与失效事件。D 的原生来历、成员、机证及 C/B 的实记录与运行状态由测试宿主交接。用向量测试钥匙和本次登记 UUID 为每个操作单独签挑战及证明，实跑 `decodeMutualQuery`、`checkMutualQuery`、`checkMutualProof`。未在连接上挑战。一次交接及消费只用进程内 WeakMap 模拟，按请求对象交接，按当次 peer 核对并取走原操作摘要。限定签答 `signSelected`、`signLocated`、`consumeLocate` 去重和 A 的 `openAccept` 对端答复也由测试替代。未验证持久消费、跨机委托签名、A 的授权或撤销裁决。没有接触真实授权、助手或标注。
 - **实际出站**。D 经 C 与 D=C 各走一次选路，选路零业务开流。每组经原受限开流参数送出五次，依次为空定位、登记后定位、定向发现、下一页和撤回后定位。测试接线把原字节送进 B 登记的 incoming-discovery，逐次比对实际路径、头、正文和次数，只有两次发现委托给 A。另验同轮另一根不可见、错误证据零转送、过期或重放拒绝、已签选路不重签，以及 B 回包被替换后 C 独立拒绝。关轮、解绑、换根和重登走真实图谱或登记失效，断线与换证模拟宿主中止信号，撤回走登记的 hint。均核在途取消和晚答丢弃。
-- **C 仍缺的交接**。C 宿主须在专用入口核 D 及 Owner、绑定、候选和运行实例，挑战后原子消费并在依赖失效时中止。内部 `evidenceFor` 的 `consumed` 是这次操作的核验结果，含摘要、档位、轮次、B、通道与端点、双方 serviceID 与记录 UUID 和截止时间。若已完成 select，交接对应 `selected`，否则仅允许宿主按本次 Route 限定签答。转送须由宿主把原 `peer.openStream` 限于本次绑定并在发送前复核。缺交接拒绝，插件不发挑战或持钥。
-- **B 仍缺的交接**。`answerStream` 须在 `PluginHost.streamRecord` 交付前区分 A 的真实管理来历和 C 的好友来历，在 `withPackagedBinding` 等宿主核验内确认实际服务和本次互认的一次消费。普通 `coda.stream` 没有给 `packaged.mjs` 的 `evidenceFor` 提供这些证据、独立租约监视与同步取消，也没有给 `createPackagedProvider` 交付上述三项限定能力。测试里的摘要字段只描述可信交接结果，不能从入包或 caller 读取。宿主未接线时保持拒绝，不新增 IPC、路由或签名接口。
+- **C 插件业务流仍缺的交接**。C 宿主须在专用入口核 D 及 Owner、绑定、候选和运行实例，挑战后原子消费并在依赖失效时中止。内部 `evidenceFor` 的 `consumed` 是这次操作的核验结果，含摘要、档位、轮次、B、通道与端点、双方 serviceID 与记录 UUID 和截止时间。若已完成 select，交接对应 `selected`，否则仅允许宿主按本次 Route 限定签答。转送须由宿主把原 `peer.openStream` 限于本次绑定并在发送前复核。缺交接拒绝，插件不发挑战或持钥。
+- **B 插件业务流仍缺的交接**。`answerStream` 须在 `PluginHost.streamRecord` 交付前区分 A 的真实管理来历和 C 的好友来历，在 `withPackagedBinding` 等宿主核验内确认实际服务和本次互认的一次消费。普通 `coda.stream` 没有给 `packaged.mjs` 的 `evidenceFor` 提供这些证据、独立租约监视与同步取消，也没有给 `createPackagedProvider` 交付上述三项限定能力。测试里的摘要字段只描述可信交接结果，不能从入包或 caller 读取。宿主未接线时保持拒绝，不新增 IPC、路由或签名接口。
