@@ -17,6 +17,7 @@ import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk'
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
+import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
@@ -134,6 +135,15 @@ const MCP_TOOL_TIMEOUT_MS = 660_000;
 // again: `CODA_MCP_RETRY_BUDGET_MS` (ms) where set.
 // What a restricted session says when its servers are not up in time (friend-runtime.mjs knows it by this).
 export const UNREADY = 'Claude 的 MCP 服务未能就绪';
+// A project machine's time zone by an ICU zone name (UTC included), or none: offsets such as `GMT+5`, `+05:00` or `Etc/GMT-5`
+// are not taken, since POSIX `TZ` reads some of them the other way round.
+function zone(name) {
+  if (!name) return undefined;
+  try {
+    const { timeZone } = new Intl.DateTimeFormat('en', { timeZone: name }).resolvedOptions();
+    return timeZone === 'UTC' || Intl.supportedValuesOf('timeZone').includes(timeZone) ? timeZone : undefined;
+  } catch { return undefined; }
+}
 export const retryBudget = (env, fallback) => {
   const ms = Number.parseInt(env.CODA_MCP_RETRY_BUDGET_MS ?? '', 10);
   return ms >= 0 ? ms : fallback;
@@ -184,6 +194,7 @@ export class ClaudeSession {
     this.connection = agent({ name: 'coda-claude' })
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
         this.offered = params._meta?.coda?.friendMcpNames;
+        this.providers = params._meta?.coda?.providerMcpNames;
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
           agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
@@ -248,6 +259,16 @@ export class ClaudeSession {
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
       const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
+      // An isolated borrowed session is told where its files and commands are (the project machine), and the date there.
+      let context = '', facts;
+      if (this.borrowed?.initializeProvider) context = await projectContext(_meta?.coda?.providerMcpNames ?? this.providers, async (server, params) => {
+        const result = await this.borrowed.initializeProvider(server, params);
+        facts = result?._meta?.coda?.projectEnvironment;
+        // The date told and Claude Code's clock (`TZ`) take the same zone: one ICU names, or none (UTC).
+        if (facts) facts.timeZone = zone(facts.timeZone);
+        return result;
+      });
+      const append = [context, instructions].filter(Boolean).join('\n\n');
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
       if (this.borrowed) {
         const offered = _meta?.coda?.friendMcpNames ?? this.offered;
@@ -276,7 +297,7 @@ export class ClaudeSession {
         // Skipping every approval is a mode the user may switch to later; the SDK refuses it unless allowed at start.
         permissionMode: 'default', allowDangerouslySkipPermissions: true, settingSources: ['user', 'project', 'local'],
         // Coda's session instructions (what its clients render, what the project's plugins say) follow Claude Code's own.
-        systemPrompt: { type: 'preset', preset: 'claude_code', ...(instructions ? { append: instructions } : {}) },
+        systemPrompt: { type: 'preset', preset: 'claude_code', ...(append ? { append } : {}) },
         // Sessions reach each other through Coda's send, which the user approves and both threads show. A native peer
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
         settings: { crossSessionInbound: 'refuse' },
@@ -312,6 +333,15 @@ export class ClaudeSession {
             ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`]), permissionMode: 'dontAsk',
         });
         this.current.mode = 'dontAsk';
+        // Claude Code's own notes are of the lender: its memory folder, and the date by its clock's zone (also when the day changes).
+        if (this.borrowed.initializeProvider) {
+          this.launch.settings = { ...this.launch.settings, autoMemoryEnabled: false };
+          this.launch.env.TZ = facts?.timeZone ?? 'UTC';
+          // Claude Code names the shell of its environment notes after `SHELL`; a borrowed session has no shell tool of its own.
+          if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
+          // A recorded prompt would keep telling a resumed session the facts and date it was first opened with.
+          this.launch.systemPrompt.snapshot = false;
+        }
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
       const at = resume ? { resume } : { sessionId: this.sessionId };

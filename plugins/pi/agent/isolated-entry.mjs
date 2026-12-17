@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PI_MODE, buildConfigOptions, modelValue, parseModelValue } from './config-options.mjs';
-import { discoverTools } from './isolated-tools.mjs';
+import { discoverTools, initializeProvider } from './isolated-tools.mjs';
+import { projectContext } from './project-context.mjs';
 import { readLines } from './lines.mjs';
 import { assertPiVersion, envForPiCommand, findPi, piVersion } from './pi-command.mjs';
 import { PiRpc } from './pi-rpc.mjs';
@@ -23,7 +24,7 @@ const env = envForPiCommand({
 for (const dir of [cwd, env.HOME, env.PI_CODING_AGENT_DIR, env.TMPDIR]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 
 const emit = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-let session, servers = [], busy = false, closing = false;
+let session, providers, servers = [], busy = false, closing = false;
 
 function event(s, record) {
   const turn = s.turn;
@@ -85,7 +86,10 @@ async function open(params, load) {
   if (sp && (!['append', 'replace'].includes(sp.mode) || !Array.isArray(sp.content)
     || sp.content.some(block => block.type !== 'text' || typeof block.text !== 'string'))) throw new Error('会话指令只接受文本块');
   const systemPrompt = sp?.content.some(block => block.text) ? sp.content.map(block => block.text).join('\n\n') : '';
-  const groups = await discoverTools(callback, params._meta?.coda?.friendMcpNames ?? servers);
+  const [groups, context] = await Promise.all([
+    discoverTools(callback, params._meta?.coda?.friendMcpNames ?? servers),
+    projectContext(params._meta?.coda?.providerMcpNames ?? providers, (name, params) => initializeProvider(callback, name, params)),
+  ]);
   const names = groups.flatMap(group => group.tools.map(tool => tool.name));
   const args = ['--mode', 'rpc', load ? '--session' : '--session-id', sessionId,
     '--no-approve', '--no-context-files', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-extensions',
@@ -94,7 +98,7 @@ async function open(params, load) {
   const file = join(env.TMPDIR, randomUUID());
   const catalog = file + '.models';
   if (closing) throw new Error('会话已关闭');
-  writeFileSync(file, JSON.stringify({ groups, systemPrompt }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ groups, systemPrompt, context }), { mode: 0o600 });
   const s = { sessionId };
   s.pi = new PiRpc({
     piCommand, args, cwd, env: { ...env, PI_SESSION_TOOLS: file, PI_SESSION_CATALOG: catalog },
@@ -135,6 +139,7 @@ async function prompt(s, blocks) {
 
 async function dispatch(method, params) {
   if (method === 'initialize') {
+    providers = params._meta?.coda?.providerMcpNames;
     servers = params._meta?.coda?.friendMcpNames ?? [];
     const version = assertPiVersion(await piVersion(piCommand, { env }), piCommand);
     return { protocolVersion: 1, agentInfo: { name: 'Pi', version }, agentCapabilities: {

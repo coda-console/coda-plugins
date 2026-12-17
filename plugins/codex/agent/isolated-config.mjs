@@ -41,6 +41,7 @@ export const borrowedConfig = (catalog, sealed = false) => ({
 });
 
 export const packagedConfig = catalog => ({ ...borrowedConfig(catalog, true) });
+export const isolatedConfig = catalog => ({ ...packagedConfig(catalog), include_environment_context: false });
 
 // ModelInfo for the locked CLI. Only the model name comes from provider discovery.
 function servedModel(slug, priority) {

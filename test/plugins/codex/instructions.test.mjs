@@ -95,4 +95,5 @@ test('through the real entry: Codex gets the instructions on thread/start and th
   // Without instructions of Coda's, Codex's own are left to Codex.
   await request('session/load', { sessionId: opened.sessionId, cwd: root, mcpServers: [] });
   assert.deepEqual(threads().map(t => [t.method, 'developerInstructions' in t.params]).at(-1), ['thread/resume', false]);
+  for (const { params } of threads()) assert.equal(params.config?.include_environment_context, undefined);
 });

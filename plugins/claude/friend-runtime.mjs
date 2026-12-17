@@ -193,7 +193,14 @@ export async function openIsolated({ directory, layout, signal, stop, forward, i
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, isolated: {
+    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble,
+      // The project machine's facts come with a provider's handshake, straight from the controller: never a server of Claude's.
+      async initializeProvider(server, params) {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'initialize', params });
+        const response = await forward({ method: 'POST', server, headers: { 'content-type': 'application/json' }, body },
+          AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 5000))]));
+        if (response.status === 200) return JSON.parse(response.body).result;
+      }, isolated: {
       signal,
       settled: () => idle() && pending.size === 0 && router.idle(),
       suspend: router.suspend, resume: router.resume,

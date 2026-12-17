@@ -15,7 +15,8 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
   { skip: !existsSync(pi) && 'install Pi devDependency' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-sealed-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const mcp = await mcpFixture({ business: true, named: 'transient' });
+  const projectEnvironment = { machineName: 'xiaomi', root: '/root', platform: 'linux', osVersion: 'Debian 12', loginShell: '/bin/bash' };
+  const mcp = await mcpFixture({ business: true, named: 'transient', projectEnvironment });
   t.after(() => mcp.close());
   const env = {
     PATH: process.env.PATH, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: plugin,
@@ -36,7 +37,8 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
       return result;
     };
     try {
-      await ask('initialize', { _meta: { coda: { friendMcpNames: mcp.names } } });
+      const timeZone = projectEnvironment.timeZone = load ? 'Pacific/Pago_Pago' : 'Pacific/Kiritimati';
+      await ask('initialize', { _meta: { coda: { friendMcpNames: mcp.names, providerMcpNames: ['coda.workspace-files'] } } });
       const instructions = load ? ['new rules', 'second block'] : ['  literal rules\n'];
       const info = await ask(load ? 'session/load' : 'session/new', {
         sessionId, systemPrompt: { mode: load ? 'append' : 'replace', content: instructions.map(textBlock) },
@@ -57,7 +59,10 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
         assert.equal(result.stopReason, 'end_turn');
         const request = phase.requests[0];
         assert.deepEqual(request.tools.map(tool => tool.name).sort(), ['named_probe', ...(load ? ['tool_b', 'tool_c'] : ['tool_a', 'tool_b'])]);
-        assert.deepEqual(request.body.system.map(block => block.text), [instructions.join('\n\n')]);
+        const date = new Date().toLocaleDateString('sv-SE', { timeZone });
+        const context = `本会话的文件操作和命令都在xiaomi上执行（linux Debian 12，shell：/bin/bash），工作区：/root。\n当前日期：${date}（${timeZone}）。`;
+        assert.deepEqual(request.body.system.map(block => block.text), [[...instructions, context].join('\n\n')]);
+        assert.deepEqual(mcp.forbidden, []);
         if (load) assert.ok(request.body.messages.length > 1, 'restored transcript');
         const user = request.body.messages.at(-1);
         assert.ok(hasImage(user, mcp.images.prompt));
@@ -70,7 +75,7 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
         assert.deepEqual(mcp.calls, []);
         await turn('tool_c');
         assert.equal(mcp.calls[0].tool, 'tool_c');
-        await ask('session/load', { sessionId, _meta: { coda: { friendMcpNames: [] } } });
+        await ask('session/load', { sessionId, _meta: { coda: { friendMcpNames: [], providerMcpNames: [] } } });
         await ask('session/set_model', { sessionId, modelId: 'second/coda-sealed-responses' });
         const empty = model.begin(null);
         await ask('session/prompt', { sessionId, prompt: [textBlock('/bash hello')] });
@@ -79,7 +84,9 @@ test('isolated Pi sends literal turns, exact instructions and only current MCP t
         assert.deepEqual(tools, []);
         assert.equal(body.model, 'coda-sealed-responses');
         const system = body.input.filter(item => ['system', 'developer'].includes(item.role));
-        assert.deepEqual(system.map(item => item.content), ['Use only the tools provided in this session when needed to answer the user.']);
+        assert.deepEqual(system.map(item => item.content), [
+          `Use only the tools provided in this session when needed to answer the user.\n\n当前日期：${new Date().toISOString().slice(0, 10)}。`,
+        ]);
       } else {
         assert.ok(hasImage(output, mcp.images.large));
         assert.equal((await turn('tool_b')).is_error, true);

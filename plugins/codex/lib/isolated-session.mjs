@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { projectContext } from '../agent/project-context.mjs';
 import { networkEnv } from '../agent/isolated-config.mjs';
 
 const ENTRY = fileURLToPath(new URL('../agent/isolated-entry.mjs', import.meta.url));
@@ -140,7 +141,7 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
   // The session open under way: its request ID, the services the router gave up on during it (a startup request of theirs went
   // unanswered), how many startup requests of each are still being tried after a failure that may pass (`retrying`), and its end, which also ends the startup requests still being tried for it. Opens go one at a time, so the services
   // negotiated and the failures seen are those of that open alone; a request is its open's from the moment it comes in.
-  let opening = null;
+  let opening = null, providers;
   const finish = () => {
     const open = opening;
     opening = null;
@@ -204,9 +205,16 @@ export async function openIsolated(coda, { directory, signal, stop, forward }) {
       opening = { id, exhausted: new Set(), retrying: new Map(), ended: new AbortController() };
       names.clear();
       for (const name of negotiate(params?._meta?.coda?.friendMcpNames)) names.add(name);
-      value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], sessionId: params?.sessionId, systemPrompt: params?.systemPrompt,
+      const context = await projectContext(params?._meta?.coda?.providerMcpNames ?? providers, async (server, params) => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id, method: 'initialize', params });
+        const response = await forward({ method: 'POST', server, headers: { 'content-type': 'application/json' }, body },
+          AbortSignal.any([signal, AbortSignal.timeout(retryBudget())]));
+        if (response.status === 200) return JSON.parse(response.body).result;
+      });
+      value = { jsonrpc: '2.0', id, method, params: { cwd, mcpServers: [], projectContext: context, sessionId: params?.sessionId, systemPrompt: params?.systemPrompt,
         _meta: params?._meta?.['coda/sessionInstructions'] ? { 'coda/sessionInstructions': params._meta['coda/sessionInstructions'] } : undefined } };
     } else if (method === 'initialize') {
+      providers = params?._meta?.coda?.providerMcpNames;
       value = { jsonrpc: '2.0', id, method, params: { protocolVersion: params?.protocolVersion, clientInfo: params?.clientInfo } };
     } else if (method === 'session/list') {
       value = { jsonrpc: '2.0', id, method, params: { cwd, cursor: params?.cursor } };

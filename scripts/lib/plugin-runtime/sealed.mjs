@@ -96,7 +96,7 @@ function checkDeclarations(phase, contract, marker, meta, boundary, pi, business
     if (pi) {
       const system = request.api === 'responses' ? body.instructions
         : typeof body.system === 'string' ? body.system : body.system.map(part => part.text).join('');
-      assert.equal(system, marker, 'Pi 系统提示词未逐字替换');
+      assert.equal(system, `${marker}\n\n当前日期：${new Date().toISOString().slice(0, 10)}。`, 'Pi 系统提示词未按会话指令和日期替换');
     } else assert.ok(hasInstructions({ body, ...request }, marker), '开发者/系统消息缺少会话指令');
     const seen = new Set();
     for (const tool of tools) {
@@ -458,7 +458,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
         layer = boundary;
         await session(true);
         if (model.ok) model.pass('sealed.instructions', '模型请求的开发者/系统消息包含会话指令');
-        if (pi && model.ok) model.pass('sealed.white-label', '系统提示词逐字替换且工具以无前缀原名暴露');
+        if (pi && model.ok) model.pass('sealed.white-label', '系统提示词仅含会话指令和日期，工具以无前缀原名暴露');
       }
     } catch (error) {
       if (error.unverified) model.unverified('sealed.model', error.message);

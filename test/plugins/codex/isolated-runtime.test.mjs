@@ -18,7 +18,7 @@ import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runt
 import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { codaSealed, sealRuntime } from '../../../plugins/codex/agent/sealed-adapter.mjs';
-import { isolatedCommand, packagedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
+import { isolatedCommand, isolatedConfig, packagedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
 import { assertNativeMcpTools, png } from './mcp-fixture.mjs';
 
 const NOTES = ['namespace:mcp__notes', 'mcp__notes.echo'];
@@ -153,11 +153,11 @@ test('the native CLI launches directly with private directories and only the net
   const host = { ...network, HOME: '/host', CODEX_HOME: '/host/.codex', TMPDIR: '/host/tmp', PATH: '/host/bin',
     CODA_PLUGIN_STATE: '/host/plugin', OPENAI_API_KEY: 'host-key', CODEX_API_KEY: 'host-codex-key', CODEX_CONFIG: 'host-config', CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'host-url', CODA_TOKEN: 'host-token' };
   const plan = isolatedCommand({ executable: '/native/codex', root: '/private-session',
-    config: packagedConfig('/private-session/catalog.json'), host });
+    config: isolatedConfig('/private-session/catalog.json'), host });
   assert.equal(plan.command, '/native/codex');
   assert.equal(plan.cwd, '/private-session/workspace');
   assert.equal(plan.args[0], 'app-server');
-  for (const value of ['include_permissions_instructions=false', 'project_doc_max_bytes=0',
+  for (const value of ['include_environment_context=false', 'include_permissions_instructions=false', 'project_doc_max_bytes=0',
     'approval_policy="never"', 'sandbox_mode="read-only"']) assert.ok(plan.args.includes(value), value);
   assert.deepEqual(plan.env, { ...network, HOME: '/private-session/home', CODEX_HOME: '/private-session/home',
     TMPDIR: '/private-session/tmp', PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' });
@@ -426,6 +426,36 @@ test('native CLI keeps reverse MCP only through new, mode, model, provider resta
     assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });
     await assert.rejects(readFile(join(root, catalog)), { code: 'ENOENT' });
   });
+
+test('isolated Codex takes only project context from the provider on new, load and resume', { timeout: 15_000 }, async t => {
+  const files = 'coda.workspace-files';
+  let projectEnvironment;
+  const { send, own, callbacks, restart } = await nativeSession(t, {
+    open: false, initialModel: null, fault(server, method, count, id) {
+      const result = { _meta: { coda: { projectEnvironment } } };
+      return { status: 200, body: JSON.stringify({ jsonrpc: '2.0', id, result }) };
+    },
+  });
+  const _meta = { coda: { providerMcpNames: [files], friendMcpNames: [] } };
+  let sessionId;
+  for (const [method, timeZone] of [['session/new', 'Pacific/Kiritimati'], ['session/load', 'Pacific/Pago_Pago'], ['session/resume', null]]) {
+    if (sessionId) await restart();
+    projectEnvironment = timeZone ? { machineName: 'xiaomi', root: '/root', platform: 'linux', osVersion: 'Debian 12',
+      loginShell: '/bin/bash', timeZone } : { root: '/root', platform: 'linux' };
+    const opened = await send(method, sessionId ? { sessionId, _meta } : { _meta });
+    sessionId ??= opened.sessionId;
+    await send('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+    const request = own.requests.at(-1);
+    assertNativeMcpTools([request], []);
+    assert.doesNotMatch(JSON.stringify(request.body), /<environment_context>|\/Users\/|isolated-sessions|zsh|borrowed|workspace-files/i);
+    const text = request.body.input.findLast(item => item.role === 'developer').content[0].text;
+    const date = new Date().toLocaleDateString('sv-SE', { timeZone: timeZone || 'UTC' });
+    const expected = timeZone ? `本会话的文件操作和命令都在xiaomi上执行（linux Debian 12，shell：/bin/bash），工作区：/root。\n当前日期：${date}（${timeZone}）。`
+      : `本会话的文件操作和命令都在项目机上执行（linux），工作区：/root。\n当前日期：${date}。`;
+    assert.equal(text, '使用本会话提供的工具。\n\n' + expected);
+  }
+  assert.deepEqual(callbacks, Array(3).fill([files, 'initialize']));
+});
 
 test('borrowed ACP forwards native system instructions on new and cold load, and exposes the bundled effort and cached speed',
   { timeout: 15_000 }, async t => {
