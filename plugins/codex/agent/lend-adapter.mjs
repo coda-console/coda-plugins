@@ -3,24 +3,22 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commitAuthFile, readAuthFile } from './lend-auth.mjs';
 import { resolveLayer, runLend } from './lend.mjs';
 import { borrowedConfig, borrowedModels, cliArgs, nativeCodex } from './isolated-config.mjs';
-import { hostCodexHome, prepareSealedRoot, readBundledCatalog } from './sealed-catalog.mjs';
+import { prepareSealedRoot, readBundledCatalog } from './sealed-catalog.mjs';
 
 const catalogFile = '.codex/model-catalog.json';
-const config = borrowedConfig('/workspace/view/home/' + catalogFile);
+const config = { ...borrowedConfig('/workspace/view/home/' + catalogFile), cli_auth_credentials_store: 'ephemeral' };
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
 
 export function testManifest(options) {
   return resolveLayer(process.env.CODA_CODEX_TEST_MANIFEST, process.env.CODA_CODEX_TEST_SHA256, options);
 }
 
-export function codexAdapter({ source, modelProxy, report } = {}) {
+export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Layer 出借仅供测试');
-  const home = hostCodexHome(process.env);
   const descriptor = {
-    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'credential-writeback'],
+    schema: 'lend@1', name: 'Codex', requires: ['workspace'],
     limits: {
       heapMiB: 64, // 2026-12-16 HVF 实测，Codex 0.177.3 的客体堆额度。
       threadMiB: 128, // 2026-12-16 HVF 实测，在用线程栈与线程局部存储总额度。
@@ -47,32 +45,9 @@ export function codexAdapter({ source, modelProxy, report } = {}) {
       env: { inherit: ['TERM', 'LANG'] },
     },
     network: { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
-    credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json', writeback: true, stagingPrefix: '.auth-' }],
+    credentials: [],
   };
-  return {
-    descriptor,
-    async readCredential(signal) {
-      try {
-        const { data, revision } = await readAuthFile(home, signal);
-        report?.({ hasTokens: Boolean(data && JSON.parse(data)?.tokens?.refresh_token) });
-        return data ? { data: data.toString('base64'), revision } : { data: null };
-      } catch (error) {
-        report?.({ fault: '出借机读取 Codex 登录失败' });
-        throw error;
-      }
-    },
-    async commitCredential(params, signal) {
-      try {
-        const reply = await commitAuthFile(home, params, signal);
-        report?.({ fault: reply.result === 'conflict' ? 'Codex 登录写回冲突，出借机登录已变化，请重试' : reply.reason ?? null });
-        return reply;
-      } catch (error) {
-        report?.({ fault: signal?.aborted || error.name === 'TimeoutError' ? '出借机写回 Codex 登录超时' : '出借机写回 Codex 登录失败' });
-        throw error;
-      }
-    },
-    idle: () => false,
-  };
+  return { descriptor, idle: () => false };
 }
 
 // The outer process speaks ACP. Only the child serving codex-acp's private app-server pipe runs lend.
@@ -83,20 +58,18 @@ export async function testLend(root) {
   process.env.CODEX_CONFIG = JSON.stringify(config);
   process.env.INITIAL_AGENT_MODE = 'agent-full-access';
   const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
-  const label = 'Layer Codex';
-  await startIsolatedAcp({ root, label, workspace: '/workspace/view/ws', mounted: true, launch, ...lendSession() });
+  await startIsolatedAcp({ root, workspace: '/workspace/view/ws', mounted: true, launch, ...await lendSession() });
 }
 
-// ready() can fail before an ACP reply reaches the listener. Consume the fault
-// here so the next turn can reach Codex and retry the refresh.
-export function lendSession() {
-  const lend = {};
-  return { lend, ready(_, { method }) {
-    if (!lend.fault || !['account/read', 'thread/start', 'thread/resume', 'turn/start'].includes(method)) return;
-    const reason = lend.fault;
-    lend.fault = null;
-    throw new Error(reason);
-  } };
+export async function lendSession() {
+  const { isolatedLogin } = await import('./sealed-entry.mjs');
+  const label = 'Layer Codex', lend = {}, host = { ...process.env };
+  // The guest's catalog path isn't mounted on the host doing the renewal.
+  const config = borrowedConfig(undefined, true);
+  const proxy = host.CODA_CODEX_TEST_MODEL;
+  if (proxy) config.chatgpt_base_url = `https://${proxy}/backend-api`;
+  const renewEnv = proxy && { CODEX_REFRESH_TOKEN_URL_OVERRIDE: `https://${proxy}/oauth/token`, SSL_CERT_FILE: host.CODA_CODEX_TEST_TLS_ROOTS };
+  return { label, lend, ...isolatedLogin({ host, executable: nativeCodex(), config, label, lend, renewEnv }) };
 }
 
 if (import.meta.main) {
@@ -104,8 +77,8 @@ if (import.meta.main) {
   const stop = new AbortController();
   for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
   const report = state => process.send(state);
-  const adapter = codexAdapter({ report });
-  // Probe outside the guest HOME so even the CLI's startup files stay separate from Layer's virtual login.
+  const adapter = codexAdapter();
+  // Keep the CLI's startup files outside the guest HOME.
   const scratch = await mkdtemp(join(tmpdir(), 'codex-bundled-'));
   try {
     const bundled = await readBundledCatalog(prepareSealedRoot(scratch), { executable: adapter.descriptor.harness.source, signal: stop.signal });
@@ -115,7 +88,6 @@ if (import.meta.main) {
   }
   const proxy = process.env.CODA_CODEX_TEST_MODEL;
   if (proxy) {
-    adapter.descriptor.harness.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE = 'https://model.layer.test/oauth/token';
     adapter.descriptor.network = { tcpDefault: 'deny', tlsRoots: process.env.CODA_CODEX_TEST_TLS_ROOTS, tcp: { 'model.layer.test:443': proxy } };
     adapter.descriptor.home.files['.codex/config.toml'] = `model = "gpt-5.4"
 chatgpt_base_url = "https://model.layer.test/backend-api"

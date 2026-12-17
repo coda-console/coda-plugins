@@ -5,6 +5,7 @@
 // account's own home is given as `env` and `cwd`, and `args` add to `app-server` (scripts/codex.mjs).
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { refreshRejection, SignInAgain } from '../lib/errors.mjs';
 import { readLines } from '../agent/lines.mjs';
 
 // The plugin's own Codex CLI.
@@ -14,7 +15,12 @@ export class AppServer {
   constructor({ env = process.env, cwd, args = [], command = [process.execPath, codexCli(), 'app-server', ...args],
     timeoutMs = 15_000, onMessage = null } = {}) {
     this.pending = new Map(); this.next = 0; this.timeoutMs = timeoutMs; this.onMessage = onMessage;
-    this.child = spawn(command[0], command.slice(1), { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
+    this.child = spawn(command[0], command.slice(1), { env, cwd, stdio: ['pipe', 'pipe', onMessage ? 'ignore' : 'pipe'] });
+    // 0.177.3 can answer account/read with a null account and report the rejection only on stderr.
+    let refreshCode;
+    if (this.child.stderr) readLines(this.child.stderr).on('line', line => {
+      if (line.includes('Failed to refresh token:')) refreshCode = refreshRejection(line);
+    });
     this.child.stdin.on('error', () => {});
     readLines(this.child.stdout).on('line', line => {
       let message; try { message = JSON.parse(line); } catch { return; }
@@ -26,6 +32,11 @@ export class AppServer {
         return;
       }
       this.pending.delete(message.id); clearTimeout(waiter.timer);
+      if (waiter.method === 'account/read' && refreshCode) {
+        const rejection = new SignInAgain(undefined, { refreshCode });
+        refreshCode = undefined;
+        return waiter.reject(rejection);
+      }
       if (message.error) {
         // The line shown is cut short; what tells the kind of failure (the code, the data, the whole message) stays on the error.
         const error = new Error(oneLine(message.error.message) || 'Codex 拒绝了请求');
@@ -49,7 +60,7 @@ export class AppServer {
     const id = `coda-${process.pid}-${++this.next}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Codex 没有答复')); }, this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer });
       this.send({ id, method, params });
     });
   }

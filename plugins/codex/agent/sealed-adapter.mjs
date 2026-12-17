@@ -48,7 +48,7 @@ export const codaSealed = {
   connected(connection, child) {
     // The Layer shim supplies fd 4 state over IPC before the outer ACP handshake completes.
     if (runtime.mounted) runtime.started = new Promise(resolve => child.on('message', state => {
-      if ('fault' in state || 'hasTokens' in state) Object.assign(runtime.lend, state);
+      if ('fault' in state) runtime.lend.fault = state.fault;
       else {
         runtime.projectEnvironment(state.projectEnvironment);
         resolve();

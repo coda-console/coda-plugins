@@ -20,11 +20,11 @@ const disabledFeatures = [
 ];
 
 export const borrowedConfig = (catalog, sealed = false) => ({
-  model_catalog_json: catalog, // Resolve models locally, including on a cold ChatGPT login.
+  ...catalog && { model_catalog_json: catalog }, // Resolve models locally, including on a cold ChatGPT login.
   web_search: 'disabled', // No provider-side search outside the session's tools.
   // Only sealed has no native tools or approval flow. Layer uses ACP modes and the project mount.
   ...sealed && { approval_policy: 'never', sandbox_mode: 'read-only', include_permissions_instructions: false },
-  // Ignore project instructions and configuration discovery. Login stays in the private or virtual file.
+  // Ignore project instructions and configuration discovery. Only the host renewal process uses file storage.
   project_doc_max_bytes: 0,
   project_root_markers: [],
   cli_auth_credentials_store: 'file',
