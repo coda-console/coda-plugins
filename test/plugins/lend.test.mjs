@@ -87,12 +87,11 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   });
 });
 
-test('parked Codex requires explicit test opt-in, reads a temporary auth.json and waits for turn completion', async t => {
+test('Codex requires explicit test opt-in, reads a temporary auth.json and declines idle checks', async t => {
   t.mock.property(process, 'env', {});
   assert.throws(() => codexAdapter(), /仅供测试/);
-  const turn = method => ({ output: JSON.stringify({ method, params: { turn: { id: 't' } } }) + '\n' });
-  const f = await release(t, [ready, running, credential('codex-auth'), turn('turn/started'), quiet, idle,
-    turn('turn/completed'), quiet, idle]);
+  const f = await release(t, [ready, running, credential('codex-auth'), idle],
+    { version: { features: ['credentials', 'workspace'] } });
   const auth = '{"tokens":{"access_token":"temporary-test"}}';
   await writeFile(join(f.directory, 'auth.json'), auth, { mode: 0o600 });
   process.env.CODA_CODEX_TEST_LEND = '1';
@@ -100,18 +99,18 @@ test('parked Codex requires explicit test opt-in, reads a temporary auth.json an
   const adapter = codexAdapter({ source: '/opt/test/codex', modelProxy });
   const result = await runCodex(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }, { idle: true }]);
+  assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }]);
   const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
   for (const name of ['approval_policy', 'sandbox_mode', 'include_permissions_instructions']) delete config[name];
   delete config.features.shell_tool;
   delete config.features.view_image;
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
+    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace'],
     limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
     harness: { source: '/opt/test/codex', argv: ['app-server', ...cliArgs(config)],
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
       env: { RUST_MIN_STACK: '524288', CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
-    home: { directories: ['.codex', '.codex/sqlite', '.codex/skills'] },
+    home: { directories: ['.codex', '.codex/sqlite'] },
     view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },

@@ -101,21 +101,16 @@ async function codex(t, commands) {
     CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: f.sha256 });
   const init = { protocolVersion: 1, clientCapabilities: {} };
   const session = { cwd: '/project', mcpServers: [] };
-  async function park(app, generation) {
-    const saved = await t.waitFor(async () => {
-      const saved = JSON.parse(await readFile(join(f.directory, 'snapshots/saved.json')));
-      assert.equal(saved.generation, generation);
-      return saved;
-    }, { timeout: 10000 });
+  async function close(app) {
     await app.close();
+    assert.ok(!existsSync(join(f.directory, 'snapshots')));
     assert.ok(!existsSync(join(f.directory, 'home/.codex/plugins/.remote-plugin-install-staging')));
-    return saved;
   }
-  return { f, key, model, connect, init, session, park };
+  return { f, key, model, connect, init, session, close };
 }
 
 test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins or apps', codexOptions, async t => {
-  const { f, model, connect, init, session, park } = await codex(t, []);
+  const { f, model, connect, init, session, close } = await codex(t, []);
   // An API key alone does not exercise ChatGPT's account plugin discovery.
   const jwt = claims => 'fake.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fake';
   const access = jwt({ exp: Math.floor(Date.now() / 1000) + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'offline', chatgpt_plan_type: 'pro' } });
@@ -126,7 +121,7 @@ test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins 
   const { sessionId } = await app.ask('session/new', session);
   const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'offline' }] });
   assert.equal(reply.stopReason, 'end_turn');
-  await park(app, 1);
+  await close(app);
   const catalog = JSON.parse(await readFile(join(f.directory, 'home/.codex/model-catalog.json')));
   assert.ok(catalog.models.some(model => model.shell_type === 'unified_exec' && model.apply_patch_tool_type === 'freeform'));
   assert.ok(catalog.models.every(model => model.tool_mode === 'direct'));
@@ -134,9 +129,34 @@ test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins 
   assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + access));
 });
 
-test('Codex isolated ACP runs project tools and loads the same thread after Layer restore', codexOptions, async t => {
+test('Codex cold starts a new Layer process and resumes the conversation without snapshots', codexOptions, async t => {
+  const { f, model, connect, init, session, close } = await codex(t, []);
+  const first = connect();
+  await first.ask('initialize', init);
+  const { sessionId } = await first.ask('session/new', session);
+  const prompt = (app, text) => app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+  const marker = randomUUID();
+  assert.equal((await prompt(first, marker)).stopReason, 'end_turn');
+  await close(first);
+  const [layer] = await readdir(join(f.directory, 'layer'));
+  const record = JSON.parse(await readFile(join(f.directory, 'layer', layer, 'lend.json')));
+  assert.equal(record.exit.code, 0);
+
+  const second = connect();
+  await second.ask('initialize', init);
+  await second.ask('session/resume', { ...session, sessionId });
+  assert.equal((await prompt(second, 'continue')).stopReason, 'end_turn');
+  await close(second);
+  const layers = await readdir(join(f.directory, 'layer'));
+  assert.equal(layers.length, 2);
+  const messages = model.requests.at(-1).body.input.filter(item => item.role === 'user')
+    .flatMap(item => item.content.map(part => part.text));
+  assert.deepEqual(messages.filter(text => !text.startsWith('<environment_context>')), [marker, 'continue']);
+});
+
+test('Codex isolated ACP runs project tools and loads the same thread after a cold start', codexOptions, async t => {
   const marker = 'printf project-ok > marker.txt && cat result.txt';
-  const { f, key, model, connect, init, session, park } = await codex(t, ['cat note.txt', 'printf written > result.txt', marker]);
+  const { f, key, model, connect, init, session, close } = await codex(t, ['cat note.txt', 'printf written > result.txt', marker]);
   const first = connect();
   const hello = await first.ask('initialize', init);
   assert.deepEqual(hello.agentCapabilities._meta.coda.workspaceAccess, { mode: 'provider-mount', root: cwd });
@@ -145,17 +165,16 @@ test('Codex isolated ACP runs project tools and loads the same thread after Laye
   const [modelName] = modelId.split('[');
   await first.ask('session/set_mode', { sessionId, modeId: 'agent-full-access' });
   await first.ask('session/set_model', { sessionId, modelId });
-  async function round(app, text, generation) {
+  async function round(app, text, tokens) {
     const start = app.frames.length;
     const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
-    assert.equal(reply.usage.totalTokens, generation === 1 ? 60 : 15);
+    assert.equal(reply.usage.totalTokens, tokens);
     assert.equal(reply.stopReason, 'end_turn');
     assert.ok(app.frames.slice(start).some(frame => frame.params?.sessionId === sessionId && frame.params.update?.content?.text === 'Codex ran'));
-    const saved = await park(app, generation);
-    t.diagnostic(`${sessionId} ${text} → ${reply.stopReason}, ${reply.usage.totalTokens} tokens, snapshot ${saved.generation}`);
-    return saved;
+    await close(app);
+    t.diagnostic(`${sessionId} ${text} → ${reply.stopReason}, ${reply.usage.totalTokens} tokens`);
   }
-  const saved = await round(first, 'first round', 1);
+  await round(first, 'first round', 60);
   const results = model.requests.at(-1).body.input.filter(item => item.type === 'function_call_output');
   assert.equal(results.length, 3);
   for (const result of results) assert.match(result.output, /exited with code 0/);
@@ -172,16 +191,16 @@ test('Codex isolated ACP runs project tools and loads the same thread after Laye
   const steer = await second.ask('_session/steering', { sessionId, prompt: [{ type: 'text', text: 'idle' }] });
   assert.equal(steer.outcome, 'promptRequired');
   await second.ask('session/set_config_option', { sessionId, configId: 'model', value: modelName });
-  const resumed = await round(second, 'second round', 2);
-  assert.equal(resumed.session, saved.session);
+  await round(second, 'second round', 15);
   assert.equal(model.requests.length, 5);
   assert.ok(model.requests.every(req => req.authorization === 'Bearer ' + key));
   assert.ok(model.requests.every(req => req.body.model === modelName));
-  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
-  const entries = audit.trim().split('\n').map(JSON.parse);
-  assert.ok(entries.some(e => e.op === 'restore' && e.generation === saved.generation));
-  assert.ok(entries.some(e => e.op === 'credential-file' && e.target === 'home/.codex/auth.json' && e.result === 'fetched'));
-  assert.ok(!audit.includes(key));
+  for (const layer of await readdir(join(f.directory, 'layer'))) {
+    const audit = await readFile(join(f.directory, 'layer', layer, 'state/audit.jsonl'), 'utf8');
+    const entries = audit.trim().split('\n').map(JSON.parse);
+    assert.ok(entries.some(e => e.op === 'credential-file' && e.target === 'home/.codex/auth.json' && e.result === 'fetched'));
+    assert.ok(!audit.includes(key));
+  }
   assert.ok(!existsSync(join(f.directory, 'home/.codex/auth.json')));
   const sessions = join(f.directory, 'home/.codex/sessions');
   const file = (await readdir(sessions, { recursive: true })).find(name => name.endsWith(sessionId + '.jsonl'));
@@ -194,12 +213,12 @@ test('Codex isolated ACP runs project tools and loads the same thread after Laye
 
 test('Codex isolated ACP resumes, asks for manual approval and cancels a turn', codexOptions, async t => {
   const command = 'printf approved > approved.txt';
-  const { f, connect, init, session, park } = await codex(t, [null, command, 'printf cancelled > cancelled.txt']);
+  const { f, connect, init, session, close } = await codex(t, [null, command, 'printf cancelled > cancelled.txt']);
   const initial = connect();
   await initial.ask('initialize', init);
   const { sessionId } = await initial.ask('session/new', session);
   await initial.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'before resume' }] });
-  await park(initial, 1);
+  await close(initial);
   const app = connect();
   await app.ask('initialize', init);
   await app.ask('session/resume', { ...session, sessionId });
@@ -223,7 +242,7 @@ test('Codex isolated ACP resumes, asks for manual approval and cancels a turn', 
   const { sessions } = await app.ask('session/list', { cwd: '/project' });
   assert.ok(sessions.some(item => item.sessionId === sessionId));
   await app.ask('session/close', { sessionId });
-  await park(app, 2);
+  await close(app);
 });
 
 test('Codex isolated ACP reports an expired ChatGPT login on read-only auth.json', codexOptions, async t => {
@@ -324,21 +343,17 @@ test('Antigravity login mode fetches the virtual token without creating a guest 
   assert.ok(!existsSync(join(f.directory, token)));
 });
 
-test('real layer-lend carries app-server notification frames unchanged from a guest echo process', options, async t => {
+test('real layer-lend carries Codex app-server notification frames unchanged from a guest echo process', options, async t => {
   const f = await fixture(t);
   t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1', CODEX_HOME: f.root });
   const adapter = codexAdapter({ source: '/bin/cat' });
   adapter.descriptor.harness = { source: adapter.descriptor.harness.source };
   adapter.descriptor.network = { tcpDefault: 'deny' };
-  const observed = [], output = new PassThrough(), stderr = new PassThrough();
+  const output = new PassThrough(), stderr = new PassThrough();
   // Captured from the pinned native Codex 0.177.3 app-server with fakeResponses and a temporary auth.json.
   const input = await readFile(new URL('../fixtures/codex-offline-turn.jsonl', import.meta.url));
-  const result = await runLend({ ...adapter, onFrame(frame) {
-    adapter.onFrame(frame);
-    observed.push(adapter.idle());
-  } }, { input: Readable.from([input]), output, stderr, manifest: { path: f.path, sha256: f.sha256 },
+  const result = await runLend(adapter, { input: Readable.from([input]), output, stderr, manifest: { path: f.path, sha256: f.sha256 },
     directory: f.directory, callback: f.project.url });
   assert.equal(result.code, 0, stderr.read()?.toString());
   assert.deepEqual(output.read(), input);
-  assert.deepEqual(observed, [false, true]);
 });

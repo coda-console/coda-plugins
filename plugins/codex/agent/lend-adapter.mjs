@@ -19,7 +19,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Layer 出借仅供测试');
   const auth = loginFile();
   const descriptor = {
-    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'idle-snapshot'],
+    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace'],
     limits: {
       heapMiB: 64, // 2026-12-16 HVF 实测，Codex 0.177.3 的客体堆额度。
       threadMiB: 128, // 2026-12-16 HVF 实测，在用线程栈与线程局部存储总额度。
@@ -36,9 +36,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
       },
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
-    // With bundled skills disabled, pre-create the empty directory. Without it Layer 22e416a
-    // refuses the snapshot because of live CoreFoundation objects.
-    home: { directories: ['.codex', '.codex/sqlite', '.codex/skills'] },
+    home: { directories: ['.codex', '.codex/sqlite'] },
     view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: {
       rules: [
@@ -50,16 +48,10 @@ export function codexAdapter({ source, modelProxy } = {}) {
     network: { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
     credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json' }],
   };
-  // turn/start can be answered while the turn is still running.
-  const turns = new Set();
   return {
     descriptor,
     readCredential: signal => readFile(auth, { signal }),
-    onFrame({ method, params }) {
-      if (method === 'turn/started') turns.add(params.turn.id);
-      if (method === 'turn/completed') turns.delete(params.turn.id);
-    },
-    idle: () => turns.size === 0,
+    idle: () => false,
   };
 }
 
