@@ -343,7 +343,7 @@ for (const code of ['cancelled', 'timeout']) test('receive 等待读答复时 ' 
 });
 
 // C 的真实出站接 B 的真实入站。控制宿主认证快照、协议校验、持久消费和 A 的答复。
-function pair(t, { same = false, answer, sign, consume, deadline } = {}) {
+function pair(t, { same = false, answer, sign, consume, deadline, registration } = {}) {
   const x = receiver(t), { c } = x.request, a = same ? b : key('4');
   const lease = new AbortController(), valid = new AbortController();
   const local = { id: x.peer.id, key: b, root: p, space: 'provider', cert: x.peer.cert, record: x.peer.record };
@@ -395,7 +395,7 @@ function pair(t, { same = false, answer, sign, consume, deadline } = {}) {
     deps.profile = local.record.profile = peer.record.profile = 'discovery/1';
     inbound.deadline = deadline;
   }
-  const receive = createPackagedProvider(deps);
+  const receive = createPackagedProvider({ ...deps, registration });
   function enter(name, value, ev = inbound, options = {}) {
     if (ev === inbound) ev = { ...ev, source: { consumedRequestHash: protocol.digest(value), ...ev.source } };
     return receive({ kind, id: local.record.id, name, method: 'POST', suffix: '', search: '',
@@ -413,9 +413,35 @@ function pair(t, { same = false, answer, sign, consume, deadline } = {}) {
   const request = name => ({ ...x.action(name), audience: name === 'locate' ? b : a, proofId: randomUUID(), exp: 2000 });
   const send = value => x.send('forward-' + scope(value), value);
   const locate = async () => (await (await send(request('locate'))).json()).result.data.hints;
-  return { ...x, closeB: facts.close, protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid, openAccept,
+  return { ...x, source: receive.source, closeB: facts.close, protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid, openAccept,
     signLocated, consumeLocate, enter, hint, register, request, send, locate, tick: ms => time += ms };
 }
+
+test('B 仅向有效发现登记交接读口，按封禁过滤后至多列 16 项', async t => {
+  const registration = new AbortController();
+  assert.equal(pair(t, { registration: registration.signal }).source, undefined);
+  assert.equal(pair(t, { deadline: 2000 }).source, undefined);
+  assert.equal(pair(t, { deadline: 2000, registration: AbortSignal.abort() }).source, undefined);
+  const x = pair(t, { deadline: 2000, registration: registration.signal });
+  const scope = { profile: 'discovery/1', space: x.local.space, r, p, roundId, b };
+  x.deps.facts.allowsHint = () => true;
+  const authors = Array.from({ length: 17 }, (_, i) => 'ed25519:' + i.toString(16).padStart(64, '0'));
+  for (const a of authors) {
+    const cert = { key: a };
+    const member = { ...x.member, key: a, cert, profile: scope.profile,
+      record: { ...x.member.record, machine: a, profile: scope.profile } };
+    await x.enter('hint', { ...x.hint, a, aCert: cert, profile: scope.profile },
+      { ...x.management, members: [member], source: { ...x.management.source, key: a } });
+  }
+  assert.throws(() => x.source.list(scope, []), { code: 'limit' });
+  const rows = x.source.list(scope, [{ author: authors[0] }]);
+  assert.deepEqual(rows.map(row => row.hint.a), authors.slice(1));
+  assert.equal(x.source.lookup(scope, authors[1]).signal, rows[0].signal);
+  registration.abort();
+  assert.ok(rows.every(row => row.signal.aborted));
+  assert.deepEqual(x.source.list(scope, []), []);
+  assert.equal(x.source.lookup(scope, authors[1]), undefined);
+});
 
 test('旧校验器不能装配 discovery，未知档不能回退', async t => {
   const x = pair(t);

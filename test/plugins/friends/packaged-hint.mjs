@@ -2,15 +2,10 @@
 import { registerHooks } from 'node:module';
 
 const fixture = new URL('./packaged-discovery.mjs', import.meta.url).href;
-const providerModule = new URL('../../../plugins/friends/lib/packaged-provider.mjs', import.meta.url).href;
 registerHooks({ load(url, context, next) {
   const loaded = next(url, context);
   if (url === fixture)
     return { ...loaded, source: loaded.source.toString().split('async function setup(')[0] };
-  // 只观察本次登记的原索引，不通过本人 locate 读它。
-  if (url === providerModule)
-    return { ...loaded, source: 'export let lookup;\n' + loaded.source.toString().replace(
-      'const hints = directory(now, protocol);', 'const hints = directory(now, protocol); lookup = hints.lookup;') };
   if (!url.endsWith('/test/friend-four-machine.test.mjs')) return loaded;
 
   const source = loaded.source.toString();
@@ -19,30 +14,18 @@ registerHooks({ load(url, context, next) {
   const run = source.slice(begin, source.indexOf('  const second = add(', begin))
     .replace('a: remote, b, p, r', 'a: remote, b, c, p, r, read, accept')
     .replace("const installed = 'discovery/1';", `$&
-  const { host: pluginHost, pair: align, registerProvider } = await import('${fixture}');
+  const { gatewayHost, registerProvider } = await import('${fixture}');
   const main = await import('${new URL('../../../plugins/friends/main.mjs', import.meta.url)}');
-  const { stop } = await import('${new URL('../../../plugins/friends/packaged.mjs', import.meta.url)}');
-  const directory = await import('${providerModule}');
   accept(b, c, await read(b, c));
-  const anchor = b.service.protocols.get(ACCORD, 'local');
-  const api = pluginHost(t, p.author, b.cert.key, b.id, null, b.record.id);
-  const watch = api.watch;
-  api.watch = (kind, callback, options) => {
-    if (kind === ACCORD && options.id === 'local') callback({ type: 'ADDED', entry: anchor });
-    return watch(kind, callback, options);
-  };
   t.mock.method(Date, 'now', clock.now);
-  await main.activate(api);
-  t.after(async () => { await stop(); main.deactivate(); });
-  await api.ready;
-  await align(t, api, receiver, provider, c.cert.key, null, anchor);
+  const api = await gatewayHost(t, b, c, b.service.protocols.get(ACCORD, 'local'), receiver, provider);
   const gatewayRounds = main.friendRounds('provider-hint');
   const idle = [t.mock.method(b.service.friends, 'openStream'), t.mock.method(b.service.protocolCalls, 'open'),
     t.mock.method(b.service.providers.pluginHost, 'streamRecord')];
   if (!local) for (const name of ['list', 'packagedStatus', 'preparePackaged'])
     idle.push(t.mock.method(b.service.accessGrants, name));
-  const { send: dispatch, consumeLocate, signLocated } = await registerProvider(t, api, b.service.friends.identity.privateKey);
-  const lookup = () => directory.lookup({ r: r.author, p: p.author, roundId, b: b.cert.key, space: b.space.scope }, a.cert.key);
+  const { registration: { source }, send: dispatch, consumeLocate, signLocated } = await registerProvider(t, api, b.service.friends.identity.privateKey);
+  const lookup = () => source.lookup({ profile: installed, r: r.author, p: p.author, roundId, b: b.cert.key, space: b.space.scope }, a.cert.key);
   `)
     .replace('if (local) host.rounds = rounds;', 'if (local) host.rounds = gatewayRounds;')
     .replace('wire: codec, rounds,', 'wire: codec, rounds: gatewayRounds,')

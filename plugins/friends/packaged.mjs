@@ -66,7 +66,7 @@ async function register(coda, facts, { profile, evidenceFor, signSelected, signL
       else end.abort();
     }, { scope: 'local' }));
     requireThat(found && !end.signal.aborted, 'conflict');
-    return { dispose, addressContext(input) {
+    return { dispose, source: provider.source, addressContext(input) {
       requireThat(!end.signal.aborted && input.gateways.length === 1 && input.gateways[0].id === record.id);
       return { ...input, signal: AbortSignal.any([end.signal, input.signal]) };
     } };

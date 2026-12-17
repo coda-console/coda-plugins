@@ -11,12 +11,13 @@ import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import full from '@coda-console/protocol/vectors/friend-packaged-access-v1.json' with { type: 'json' };
 import f from '@coda-console/protocol/vectors/friend-packaged-discovery-v1.json' with { type: 'json' };
-import { activate, deactivate, friendRounds, graphSync } from '../../../plugins/friends/main.mjs';
+import * as main from '../../../plugins/friends/main.mjs';
 import { createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
 import * as client from '../../../plugins/receiver/main.mjs';
 import * as gatewayC from '../../../plugins/receiver/packaged.mjs';
 import { start, stop } from '../../../plugins/friends/packaged.mjs';
 
+const { activate, deactivate, friendRounds } = main;
 const { canonical, digest, signingBytes } = wire;
 const { r, p, b, c, roundId } = f.locate, { profile, holder } = f;
 const [hint] = f.located.result.data.hints;
@@ -58,8 +59,12 @@ export function host(t, author = p, machine = b, owner = full.target.sender, pro
       }
       return ref.kind === kind ? record : {};
     },
-    async watch(type, cb) {
-      if (type === kind) cb({ type: 'ADDED', id: record.id });
+    async watch(type, cb, options) {
+      if (type === 'coda/accord@1' && options.id === 'local') this.onAccord = cb;
+      if (type === kind) {
+        this.gatewayChanged = cb;
+        cb({ type: 'ADDED', id: record.id });
+      }
       return handle();
     },
     async stream(type, name, fn) {
@@ -87,7 +92,7 @@ export function host(t, author = p, machine = b, owner = full.target.sender, pro
   };
 }
 
-export async function pair(t, api, receiver, provider, machine, origin, anchor) {
+export async function pair(t, api, receiver, provider, machine, origin, anchor, graph = main.graphSync) {
   const p = provider.author, b = (anchor ?? accord).status.certificate.key;
   const other = origin ?? host(t, receiver.author, machine);
   const sync = origin ? client.graphSync : createGraphSync(other, { dir: other.plugin.state });
@@ -102,14 +107,14 @@ export async function pair(t, api, receiver, provider, machine, origin, anchor) 
   await other.push(author, receiver);
   api.peers.set(author, other.endpoint);
   await api.push(p, provider);
-  graphSync.onAccord({ entry: anchor ?? { ...accord, status: { ...accord.status,
+  graph.onAccord({ entry: anchor ?? { ...accord, status: { ...accord.status,
     friends: [...api.peers.keys()].map(root => link(root, root === r ? c : machine)) } } });
-  await graphSync.sync();
+  await graph.sync();
   assert.equal(friendRounds().current(p, author, machine)?.roundId, receiver.body.roundId);
 }
 
 export async function registerProvider(t, api, key) {
-  const handoff = new WeakMap(), used = new Set();
+  const used = new Set();
   const signLocated = t.mock.fn(answer => {
     assert.equal(answer.result.action, 'locate');
     return signed('Reply', answer, key).sig;
@@ -120,12 +125,17 @@ export async function registerProvider(t, api, key) {
     used.add(key);
     return true;
   });
+  return registerGateway(api, { signLocated, consumeLocate });
+}
+
+export async function registerGateway(api, { signLocated, consumeLocate }, register = start) {
+  const handoff = new WeakMap();
   const capabilities = { profile, signLocated, consumeLocate, evidenceFor(req) {
     const value = handoff.get(req);
     handoff.delete(req);
     return value;
   } };
-  await start(api, capabilities);
+  const registration = await register(api, capabilities);
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
   function delivery(name, value, evidence, ctx = {}, body = canonical(value)) {
     const req = new Request('http://local/', { method: 'POST', headers, body });
@@ -133,7 +143,24 @@ export async function registerProvider(t, api, key) {
     return () => api.handlers.get(name)(req, { record: api.record, signal: live(), ...ctx });
   }
   const send = (...args) => delivery(...args)();
-  return { capabilities, delivery, send, signLocated, consumeLocate };
+  return { registration, capabilities, delivery, send, signLocated, consumeLocate };
+}
+
+// 四机回环只通过网关原订阅送入 Accord，等第一次单跳对齐结束。
+export async function gatewayHost(t, b, c, anchor, receiver, provider) {
+  const api = host(t, provider.author, b.cert.key, b.id, null, b.record.id);
+  const open = api.openTunnel, aligned = Promise.withResolvers();
+  api.openTunnel = async input => {
+    const stream = await open(input);
+    stream.once('close', aligned.resolve);
+    return stream;
+  };
+  await activate(api);
+  t.after(async () => { await stop(); deactivate(); });
+  api.onAccord({ type: 'ADDED', entry: { ...anchor, status: { ...anchor.status, friends: [] } } });
+  await api.ready;
+  await pair(t, api, receiver, provider, c.cert.key, null, anchor, { onAccord: api.onAccord, sync: () => aligned.promise });
+  return api;
 }
 
 async function setup(t, origin, cert = f.selected.bCert) {
@@ -143,10 +170,10 @@ async function setup(t, origin, cert = f.selected.bCert) {
   const api = host(t);
   await activate(api);
   t.after(async () => { await stop(); deactivate(); });
-  graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
+  main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
   await api.ready;
   await pair(t, api, full.manage.receiver, full.manage.provider, c, origin, accord);
-  const { capabilities, delivery, send, signLocated, consumeLocate } = await registerProvider(t, api, keys.b);
+  const { registration, capabilities, delivery, send, signLocated, consumeLocate } = await registerProvider(t, api, keys.b);
   const local = { id: api.record.owner, key: b, root: p, space, cert,
     record: gateway(api.record.owner, b, api.record.id) };
   const member = { id, key: a, root: p, space, cert: hint.aCert, profile, enabled: true,
@@ -169,7 +196,7 @@ async function setup(t, origin, cert = f.selected.bCert) {
     wire.checkReply(reply, value, now);
     return reply.result.data.hints;
   }
-  return { api, capabilities, local, management, member, lease, inbound, peer, delivery, send, enter, offer, locate,
+  return { api, registration, capabilities, local, management, member, lease, inbound, peer, delivery, send, enter, offer, locate,
     signLocated, consumeLocate, openAccept, tick: () => ++now };
 }
 
@@ -182,6 +209,90 @@ async function anotherFriend(t, api) {
     signed('Claim', { ...full.manage.provider, id: other }, keys.p), machine);
   return { other, privateKey, machine };
 }
+
+const scope = { profile, space, r, p, roundId, b };
+function empty(source, expected = scope) {
+  assert.deepEqual(source.list(expected, []), []);
+  assert.equal(source.lookup(expected, a), undefined);
+}
+
+test('B 只交接本次范围的提示副本，候选与普通请求无读口', async t => {
+  const x = await setup(t);
+  const { source, addressContext } = x.registration;
+  assert.deepEqual(Object.keys(source).sort(), ['list', 'lookup']);
+  assert.equal(addressContext({ gateways: [x.api.record], signal: live() }).source, undefined);
+  assert.equal(x.api.handlers.get('hint').source, undefined);
+  await x.offer();
+  for (const key of Object.keys(scope)) empty(source, { ...scope, [key]: 'other' });
+  assert.equal(source.lookup(scope, b), undefined);
+  assert.deepEqual(source.list(scope, [{ author: a }]), []);
+  const [listed] = source.list(scope, []);
+  const found = source.lookup(scope, a);
+  assert.ok(found.signal instanceof AbortSignal && !found.signal.aborted);
+  const original = { hint, id, until: Math.min(hint.exp, x.local.cert.until), signal: found.signal };
+  for (const row of [listed, found]) {
+    assert.deepEqual(row, original);
+    row.hint.aCert.sig = '';
+    row.hint.a = b;
+    row.until = 0;
+    row.id = b;
+  }
+  assert.deepEqual(source.list(scope, []), [original]);
+  assert.deepEqual(source.lookup(scope, a), original);
+  assert.deepEqual(await x.locate(), [hint]);
+});
+
+test('B 两次并存登记各读自己的提示，失效和重建不复活旧读口', async t => {
+  const x = await setup(t);
+  const { source } = x.registration;
+  const other = await import('../../../plugins/friends/packaged.mjs?other');
+  const api = host(t);
+  const { registration: second, send } = await registerGateway(api, x.capabilities, other.start);
+  t.after(() => other.stop());
+  await x.offer();
+  empty(second.source);
+  const first = source.lookup(scope, a);
+  const next = signed('Hint', { ...hint, iat: x.tick() }, keys.a);
+  const local = { ...x.local, record: { ...x.local.record, id: api.record.id } };
+  await send('hint', next, { ...x.management, local });
+  const secondOffer = second.source.lookup(scope, a);
+  assert.deepEqual(secondOffer.hint, next);
+  assert.deepEqual(source.list(scope, []), [first]);
+  api.gatewayChanged({ type: 'DELETED', id: api.record.id });
+  assert.ok(secondOffer.signal.aborted);
+  empty(second.source);
+  assert.ok(!first.signal.aborted);
+  await stop();
+  assert.ok(first.signal.aborted);
+  const rebuilt = await start(x.api, x.capabilities);
+  empty(rebuilt.source);
+  x.local.record.id = x.api.record.id;
+  await x.offer();
+  assert.deepEqual(rebuilt.source.lookup(scope, a).hint, hint);
+  empty(source);
+});
+
+test('B 复核沿用同证租期信号，旧快照不续期，换证和撤回作废', async t => {
+  const x = await setup(t);
+  const { source } = x.registration;
+  await x.offer(signed('Hint', { ...hint, exp: full.now + 2 }, keys.a));
+  const [first] = source.list(scope, []);
+  await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a));
+  const current = source.lookup(scope, a);
+  assert.equal(current.signal, first.signal);
+  x.tick();
+  assert.equal(first.until, Date.now());
+  assert.ok(current.until > first.until && !first.signal.aborted);
+  const changed = await replaceCertificate(x);
+  assert.ok(first.signal.aborted);
+  const replacement = source.lookup(scope, a);
+  assert.deepEqual(replacement.hint, changed);
+  await x.offer(signed('Hint', { ...changed, state: 'withdraw', iat: x.tick() }, keys.a),
+    { ...x.management, members: [{ ...x.member, cert: changed.aCert }] });
+  assert.ok(replacement.signal.aborted);
+  await assert.rejects(x.offer(), /conflict/);
+  empty(source);
+});
 
 test('正式向量经登记的 B，先空、主动登记、仅本人可见、原文单跳、撤回、乱序和重放', async t => {
   const x = await setup(t);
@@ -251,6 +362,7 @@ test('登记来源、实际记录和取消依据不足，A=B 仍核证书，普�
 
 test('提示只认本机当前身份与封禁，交接投影不能补缺或冲突', async t => {
   const x = await setup(t);
+  const { graphSync } = main;
   const supplied = { ...x.management, accord };
   for (const author of [p, b, r, a]) {
     const entry = { ...accord, status: { ...accord.status, blocked: [{ author }] } };
@@ -335,8 +447,10 @@ test('按向量重签反例，拒混入可用项、错档签答和 Failure，正
 for (const cause of ['续租', '撤回', '失联', '关轮', '解绑', '换根', '停止重登', '租约到期', 'B 证书到期']) test('B 已开流后 ' + cause, async t => {
   const cert = cause === 'B 证书到期' ? signed('Cert', { ...f.selected.bCert, until: full.now + 1 }, keys.p) : f.selected.bCert;
   const x = await setup(t, null, cert);
+  const { graphSync } = main;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   await x.offer(cause === '租约到期' ? signed('Hint', { ...hint, exp: full.now + 1 }, keys.a) : hint);
+  const snapshot = x.registration.source.lookup(scope, a);
   const opened = Promise.withResolvers(), response = Promise.withResolvers();
   x.openAccept.mock.mockImplementation((record, name, options) => {
     opened.resolve(options.signal);
@@ -369,6 +483,8 @@ for (const cause of ['续租', '撤回', '失联', '关轮', '解绑', '换根',
     assert.deepEqual(await x.locate(), []);
   }
   assert.equal(signal.aborted, cause !== '续租');
+  assert.equal(snapshot.signal.aborted, cause !== '续租');
+  if (cause !== '续租') empty(x.registration.source);
   response.resolve(json(f.discovered));
   if (cause === '续租') assert.deepEqual(await (await pending).json(), f.discovered);
   else await assert.rejects(pending);
@@ -798,6 +914,7 @@ test('B 待读期间正常续租、另一人的撤回不影响本次原文和空
 
 for (const cause of ['关轮', '换根切回', '停止重登', '服务变更', '上游取消']) test('B 待读期间 ' + cause, async t => {
   const x = await setup(t);
+  const { graphSync } = main;
   await x.offer();
   const end = new AbortController();
   const located = await x.enter(f.locate, undefined, { signal: end.signal });
@@ -827,9 +944,12 @@ test('B 拉取时复核提示期限，不等定时器触发', async t => {
   await x.offer(signed('Hint', { ...hint, exp: full.now + 1 }, keys.a));
   const located = await x.enter(f.locate);
   const discovered = await x.enter(f.discover);
+  const snapshot = x.registration.source.lookup(scope, a);
   x.tick();
   await assert.rejects(located.bytes());
   await assert.rejects(discovered.bytes());
+  empty(x.registration.source);
+  assert.ok(snapshot.signal.aborted);
 });
 
 test('B 定位取本次互认和有效提示的较早截止', async t => {

@@ -23,7 +23,7 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   trap 'chmod -R u+w "$d" && rm -rf "${d:?}"' EXIT
   proto="$d/node_modules/@coda-console/protocol"
   mkdir -p "$proto"
-  git -C "$BACKEND" archive 19f4b1ad0f7b6cf6769d4c3c346595dd03e5d0bf backend | tar -x -C "$d"
+  git -C "$BACKEND" archive cd4d97e8dc6bbdc03dc5bf78630e4453258bade6 backend | tar -x -C "$d"
   git -C "$PROTOCOL" archive 880dd4aeb2bf30c8feb5ef0e0b626ecb42437844 | tar -x -C "$proto"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
   ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
@@ -35,20 +35,31 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   done
   mkdir -p "$d/plugins/friends" "$d/test/plugins/friends"
   cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
-  printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
   cp -R "$d/plugins/friends" "$d/plugins/receiver"
   cp test/plugins/friends/packaged-{discovery,holder,hint,locate}.mjs "$d/test/plugins/friends/"
   export CODA_TEST_PACKAGED_PROTOCOL="$proto"
-  (cd "$d" && node --test test/plugins/friends/packaged-discovery.mjs)
-  (cd "$d" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
-  (cd "$d/backend" && CODA_TEST_PACKAGED_PLUGINS="$d" TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-locate.mjs" --test-name-pattern='mutual discovery from a native route to the provider node' test/friend-four-machine.test.mjs)
+  (cd "$d/backend" && CODA_TEST_PACKAGED_PLUGINS="$d" TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-locate.mjs" --test-name-pattern='mutual discovery from a native route to the provider node|native start-discovery via the archived receiver' test/friend-four-machine.test.mjs)
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-hint.mjs" --test-name-pattern='holder renews provider hints' test/friend-four-machine.test.mjs)
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
+  # 仅以下独立向量和旧持有机实验需要额外导出图谱。四机用例在此之前运行。
+  printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
+  cp "$d/plugins/friends/main.mjs" "$d/plugins/receiver/"
+  (cd "$d" && node --test test/plugins/friends/packaged-discovery.mjs)
+  (cd "$d" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
   # 以下两条仅供历史实验。复现时宿主归档换回 b401e5f1778d19fea9f690f6d88bb1096d2a2245。
   # (cd "$d" && node --test --test-timeout=30000 test/plugins/friends/packaged-holder.mjs)
   # (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline|holder discovery|holder rejects|holder requires|holder drops|holder stops|holder renews provider hints|provider hint after' test/access-grants.test.mjs test/friend-four-machine.test.mjs test/packaged-ingress.test.mjs)
 )
 ```
+
+### 同次登记联验
+
+本节用文首宿主 `cd4d97e8` 和协议 `880dd4ae`，所有身份、账本、绑定和网络均为临时夹具。仓内定向检查用 `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver}.test.mjs`，不依赖外仓。
+
+- **断点**。插件起点 `dbaefb9c`。在临时四机测试的 `archivedProvider` 中删去改写 provider 的加载钩子，直接导入原模块，保留原目录读取。单跑文首 node 用例，原包只给出 receive 函数，没有 list、lookup 或模块级 readHints，首个空定位预期 200 实得 404，命令退出 1。用本次测试夹具复查旧包时，可在复制插件后、运行四机前执行 `git archive dbaefb9c3381507707a123d775e3ceafd5f21b59 plugins/friends/{main.mjs,packaged.mjs,lib} | tar -x -C "$d"`，只跑该行的 node 模式。实测旧包同样返回 404，换回当前包后空、单条、撤回后的空定位均为 200。
+- **同进程**。两个加载钩子只截取测试夹具。四机用例加载原样的 main、packaged 和 lib，通过网关已有的 Accord 订阅和临时 SQLite 单跳对齐。按工作进程登记的 UUID 和 owner 启动同进程六流，原 Request 一次交接证据。`archivedProvider` 将该次 start 返回的两个操作交给宿主，沿用当次消费和签答能力。宿主独立验签、核成员和期限，检查被篡改的读结果无法签答或委托。没有改写插件模块或宿主校验逻辑。
+- **原账**。带 `packaged-hint.mjs` 的跨机 HTTP 与 A=B 两例用原 manage 开行，原通知任务首报，推进 30 秒续报，关行撤回。重开后关轮，迟答失效。带 `packaged-locate.mjs` 的 native 用例从 D 和 D=C 发起，A 原账开行触发实际提示，宿主签空定位和单条定位，逐次用 `checkReply` 反验。定向发现原文只到 A，仅见开启行且 `supported=false`。扣住撤回时 A 已不返旧行，放行后定位为空。另一条 node 用例沿用宿主夹具由 A 测试机钥直签提示走 hint 流，核互认提前截止、错目标、重放及在途失效。两例均未直接填 B 目录。
+- **证据边界**。四机测试工作进程负责真实登记和权限，插件与宿主之间的固定实例交接在同进程用 API 替身完成。图谱对端、宿主轮次、连接、候选、管理来历及成员监视仍用原夹具，消费用临时单写文件。独立的 `packaged-cross-root.mjs` 在真实 friends 工作进程跑两种方向的无授权互认，探针只额外导出 graphSync 触发对齐。未验证跨进程交付提示、生产持续监视或实机，生产保持关闭。
 
 ### 隔离清单的发现权限（宿主 19f4b1ad）
 
@@ -319,7 +330,7 @@ export CODA_TEST_PLUGINS="$PWD" CODA_TEST_PACKAGED_PROTOCOL="$proto"
 
 ## 原管理提交到登记的提示处理器
 
-文首复现命令中带 `--import "$d/test/plugins/friends/packaged-hint.mjs"` 的一行运行本节。本节历史数据来自只读宿主 `b401e5f1` 和协议 `880dd4ae` 归档。本次用 `2770191a` 复跑了登记两例。钩子只在测试进程内改四机测试装配、取发现夹具函数、旁读插件原索引。常规测试不加载钩子。
+文首复现命令中带 `--import "$d/test/plugins/friends/packaged-hint.mjs"` 的一行运行本节。本节历史数据来自只读宿主 `b401e5f1` 和协议 `880dd4ae` 归档。本次用 `2770191a` 复跑了登记两例。钩子只在测试进程内改四机测试装配、取发现夹具函数。当前复跑通过登记结果复核原提示。常规测试不加载钩子。
 
 - **修前**。保留新测试，在文首复制插件后用 `git show 1a6c5c02dbdaf781dd13d29eda77bc0f772b6d36:plugins/friends/lib/$file.mjs > "$d/plugins/friends/lib/$file.mjs"` 分别还原临时副本的 `graph-sync`、`packaged-provider`。仅跑上述一行，模式收窄为 `holder renews provider hints .*over HTTP`，退出 1。首个 offer 已经宿主 `receiveHint` 第 504 行交付。B 回报 `invalid`，A 收到 `not_found`。在临时插件 catch 中打印原异常，确认是读取缺失的 `accord.status`，并非未到达处理器。
 - **修后**。重新复制本仓插件，跨机和 A=B 两例均通过。临时机主经原 manage HTTP 只开启原账一行。每次由原任务构造、签发，跨机走回环 HTTP 的 select 和 hint，同机在宿主内完成。两组都走原 receiveHint。交接仅有 `source`、`members`、`local`、`signal`、`leaseSignal`，按原对象一次交给实际登记的 hint，正文逐字节核对。处理器返回的原 HintAck 字节交回宿主，B 和 A 核验包含签名的完整提示摘要。

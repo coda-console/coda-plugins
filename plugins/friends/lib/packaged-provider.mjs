@@ -111,7 +111,23 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       'checkTarget', 'checkReply', 'delegationTarget'].every(name => typeof protocol?.[name] === 'function');
   const hints = directory(now, protocol);
 
-  return async function receive(stream, evidence) {
+  // 仅交给本次登记的装配侧。范围和封禁由宿主独立取得，提示仍须逐条复核。
+  if (discovery && supported && registration instanceof AbortSignal && !registration.aborted) {
+    const current = expected => !registration.aborted && expected.profile === profile;
+    const snapshot = ({ hint, id, until, end }) => ({ hint: structuredClone(hint), id, until, signal: end.signal });
+    receive.source = {
+      list(expected, blocked) {
+        return current(expected) ? hints.list(expected, blocked).map(snapshot) : [];
+      },
+      lookup(expected, a) {
+        const offer = current(expected) && hints.lookup(expected, a);
+        if (offer) return snapshot(offer);
+      },
+    };
+  }
+  return receive;
+
+  async function receive(stream, evidence) {
     const end = new AbortController();
     let signal, pending;
     let deadline = now() + 30000, uncertainWrite = false, sent = false;
@@ -251,5 +267,5 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       clearTimeout(timer);
       if (!pending) end.abort();
     }
-  };
+  }
 }
