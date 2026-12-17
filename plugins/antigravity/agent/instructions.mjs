@@ -12,9 +12,9 @@ export function sessionInstructions(systemPrompt) {
 }
 
 // Moves `params.systemPrompt` into `_meta.antigravity.systemPrompt.append`, keeping what else is there (an append already there comes first). Throws as sessionInstructions does.
-export function translateInstructions(params) {
-  if (!isObject(params) || !('systemPrompt' in params)) return;
-  const instructions = sessionInstructions(params.systemPrompt);
+export function translateInstructions(params, extra) {
+  if (!isObject(params)) return;
+  const instructions = [sessionInstructions(params.systemPrompt), extra].filter(Boolean).join('\n\n');
   delete params.systemPrompt;
   if (!instructions) return;
   const meta = isObject(params._meta) ? params._meta : {};

@@ -62,7 +62,7 @@ export async function testLend(root) {
   // codex-acp supplies a thread-level features table, replacing the CLI's -c setting.
   process.env.CODEX_CONFIG = JSON.stringify(config);
   process.env.INITIAL_AGENT_MODE = 'agent-full-access';
-  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env };
+  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
   const label = 'Layer Codex';
   function refresh() {
     throw new CodexLoginError(new SignInAgain('虚拟 auth.json 只读，无法续期 ChatGPT 登录，请在出借机更新登录后新建会话'), label);
@@ -97,18 +97,21 @@ if (import.meta.main) {
   }
   const { CODA_CODEX_TEST_MANIFEST: path, CODA_CODEX_TEST_SHA256: sha256, CODA_CODEX_TEST_MODEL: proxy } = process.env;
   if (proxy) {
-    adapter.descriptor.network = { tcpDefault: 'deny', tcp: { 'model.layer.test:8080': proxy } };
+    adapter.descriptor.network = { tcpDefault: 'deny', tlsRoots: process.env.CODA_CODEX_TEST_TLS_ROOTS, tcp: { 'model.layer.test:443': proxy } };
     adapter.descriptor.home.files['.codex/config.toml'] = `model = "gpt-5.4"
-chatgpt_base_url = "http://model.layer.test:8080/backend-api"
+chatgpt_base_url = "https://model.layer.test/backend-api"
 model_provider = "offline"
 [model_providers.offline]
 name = "Offline"
-base_url = "http://model.layer.test:8080/v1"
+base_url = "https://model.layer.test/v1"
 wire_api = "responses"
 requires_openai_auth = true
 `;
   }
   const { code, readiness } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: { path, sha256 },
+    onState({ phase, projectEnvironment }) {
+      if (phase === 'running') process.send({ projectEnvironment });
+    },
     onLog: log => console.error(log.message) });
   if (readiness?.installed === false) console.error(readiness.catalog.reason);
   process.exitCode = code ?? 1;

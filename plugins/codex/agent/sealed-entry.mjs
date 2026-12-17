@@ -26,6 +26,7 @@ import { isolatedCommand, nativeCodex, packagedConfig } from './isolated-config.
 import { checkServers } from './isolated-tools.mjs';
 import { keychainItem } from './keychain.mjs';
 import { isSessionId, SEALED_METHODS, SESSION_OPEN } from '../lib/isolated-session.mjs';
+import { projectInstructions } from './lend.mjs';
 import { readLines } from './lines.mjs';
 import { manualCodexApproval } from './manual-mode.mjs';
 import { codexOptionsAsShown } from './options.mjs';
@@ -235,8 +236,13 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
     writeFileSync(temporary, digest, { mode: 0o600 });
     renameSync(temporary, file);
   }
-  let resumedInstructions;
+  let resumedInstructions, environment;
   sealRuntime({ launch, workspace, tools, mounted, ...runtime,
+    projectEnvironment(facts) {
+      workspace = facts?.root ?? workspace;
+      waits.workspaceAccess.root = workspace;
+      environment = projectInstructions(facts);
+    },
     async beforeTurn(connection, { threadId }) {
       const pending = resumedInstructions;
       if (pending?.sessionId !== threadId) return;
@@ -359,7 +365,8 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
       }
       catch (error) { return say({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }); }
       const given = instructions || params._meta?.[INSTRUCTIONS];
-      const meta = typeof given === 'string' && given ? { [INSTRUCTIONS]: given } : {};
+      const text = [typeof given === 'string' && given, environment].filter(Boolean).join('\n\n');
+      const meta = text ? { [INSTRUCTIONS]: text } : {};
       message = { ...message, params: { cwd: workspace, mcpServers: [], sessionId: params.sessionId, _meta: meta } };
       const { agent, coda } = waits.fromCoda(message);
       for (const each of coda) say(each);

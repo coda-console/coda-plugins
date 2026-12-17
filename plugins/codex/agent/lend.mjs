@@ -14,6 +14,15 @@ const startup = {
 };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+// Old providers report only the fallback mount and its reason.
+export function projectInstructions({ aligned, root, machineName, platform, osVersion, shell } = {}) {
+  const system = [platform, osVersion].filter(Boolean).join(' ');
+  const details = [system, shell && `shell：${shell}`].filter(Boolean).join('，');
+  const workspace = aligned && root ? `，工作区：${root}` : '';
+  if (!machineName && !details && !workspace) return '';
+  return `本会话的文件操作和命令都在${machineName || '项目机'}上执行${details ? `（${details}）` : ''}${workspace}。`;
+}
+
 // The plugin pins manifest.json. The runner checks its own sibling Layer.
 async function locate({ path, sha256 }, descriptor, signal) {
   if (!path || !sha256) return { message: '出借机未配置 Layer 制品清单的路径和 SHA-256' };

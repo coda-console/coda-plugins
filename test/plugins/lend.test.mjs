@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import { readLogin } from '../../plugins/antigravity/agent/sealed-runtime.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
-import { runLend } from '../../plugins/antigravity/agent/lend.mjs';
+import { projectInstructions, runLend } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
 import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
@@ -85,6 +85,34 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
       'cloudcode-pa.googleapis.com:443': modelProxy, 'aicode.googleapis.com:443': modelProxy } },
     credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json' }],
   });
+});
+
+test('Antigravity and Codex omit missing project facts and never describe a fallback mount as the project root', () => {
+  assert.equal(projectInstructions(), '');
+  const fallback = { aligned: false, root: '/workspace/view/ws', fallbackReason: '提供方未返回 projectEnvironment' };
+  assert.equal(projectInstructions(fallback), '');
+  assert.equal(projectInstructions({ ...fallback, platform: 'linux', shell: '/bin/sh' }),
+    '本会话的文件操作和命令都在项目机上执行（linux，shell：/bin/sh）。');
+});
+
+test('Antigravity appends the running environment after existing instructions on new, load and resume', async t => {
+  const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机' };
+  const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }]);
+  const { path, sha256 } = f.launch.manifest;
+  const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 }),
+    CODA_TOOLS: JSON.stringify({ agy: source }), CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+  } });
+  const methods = ['session/new', 'session/load', 'session/resume'];
+  const params = { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'Coda' }] },
+    _meta: { antigravity: { systemPrompt: { append: 'agy' } } } };
+  entry.child.stdin.end(methods.map((method, id) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n').join(''));
+  const messages = (await entry).stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(messages.map(m => m.method), methods);
+  for (const { params } of messages) {
+    assert.equal(params.systemPrompt, undefined);
+    assert.equal(params._meta.antigravity.systemPrompt.append, 'agy\n\nCoda\n\n本会话的文件操作和命令都在构建机上执行（shell：/bin/bash），工作区：/home/u/repo。');
+  }
 });
 
 test('Codex requires explicit test opt-in, reads a temporary auth.json and declines idle checks', async t => {

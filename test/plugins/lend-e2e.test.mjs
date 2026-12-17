@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -18,12 +19,38 @@ import { fakeProject } from './antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
 const options = { skip: !release && '需要 LEND_E2E_RELEASE 指向 HVF 发布目录', timeout: 60000 };
-const cwd = '/workspace/view/ws';
 
-async function fixture(t) {
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNgZGJmYWVj5+BkgLMAAyAAW0bHO2sAAAAASUVORK5CYII=';
+const linux = { machineName: '构建机', platform: 'linux', osVersion: 'Ubuntu 24.04', loginShell: '/bin/bash', root: '/home/u/repo' };
+const sentence = '本会话的文件操作和命令都在构建机上执行（linux Ubuntu 24.04，shell：/bin/bash），工作区：/home/u/repo。';
+
+function checkInstructions(t, body, environment) {
+  const sent = JSON.stringify(body);
+  if (!environment) return assert.doesNotMatch(sent, /本会话的文件操作和命令/);
+  assert.ok(sent.includes(sentence));
+  t.diagnostic(sent.match(/本会话的文件操作和命令[^。]+。/)[0]);
+}
+
+async function fixture(t, environment) {
   const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const project = await fakeProject(t, { 'note.txt': 'before\n' });
+  const project = await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
+  if (environment) {
+    // Add the new handshake metadata without changing the shared legacy provider.
+    const url = project.url;
+    const proxy = await server(t, async (req, res) => {
+      const body = await text(req);
+      const response = await fetch(url + req.url, { method: 'POST', body });
+      let data = await response.text();
+      if (JSON.parse(body).method === 'initialize') {
+        const message = JSON.parse(data);
+        message.result._meta = { coda: { projectEnvironment: environment } };
+        data = JSON.stringify(message);
+      }
+      res.writeHead(response.status, { 'content-type': 'application/json' }).end(data);
+    });
+    project.url = 'http://' + proxy;
+  }
   const path = resolve(release, 'manifest.json');
   const sha256 = createHash('sha256').update(await readFile(path)).digest('hex');
   const directory = join(root, 'session');
@@ -63,8 +90,16 @@ async function fixture(t) {
   return { start, root, directory, path, sha256, project };
 }
 
-async function server(t, respond) {
-  const model = createServer(respond);
+async function server(t, respond, root) {
+  let model;
+  if (root) {
+    const openssl = (...args) => execFileSync('openssl', args, { cwd: root, stdio: 'pipe' });
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Test CA');
+    openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'key', '-out', 'csr', '-subj', '/CN=Server');
+    await writeFile(join(root, 'ext'), 'subjectAltName=DNS:model.layer.test');
+    openssl('x509', '-req', '-in', 'csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-extfile', 'ext', '-out', 'cert');
+    model = createHttpsServer({ key: await readFile(join(root, 'key')), cert: await readFile(join(root, 'cert')) }, respond);
+  } else model = createServer(respond);
   model.keepAliveTimeout = 30000;
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
@@ -76,12 +111,13 @@ const codexOptions = {
   ...options, skip: options.skip || process.env.CODA_CODEX_TEST_LEND !== '1' && '需要 CODA_CODEX_TEST_LEND=1',
 };
 
-async function codex(t, commands) {
+async function codex(t, commands, environment) {
   const key = 'sk-test-' + randomUUID();
-  const f = await fixture(t);
+  const f = await fixture(t, environment);
   const model = await fakeResponses(t, ['gpt-5.4'], () => {
     const cmd = commands.shift();
-    if (cmd) return { name: 'exec_command', arguments: { cmd, login: false, shell: '/bin/bash' } };
+    if (typeof cmd !== 'string') return cmd;
+    return { name: 'exec_command', arguments: { cmd, login: false, ...!environment && { shell: '/bin/bash' } } };
   }, {
     '/backend-api/codex/analytics-events/events': {},
     '/backend-api/wham/settings/user': {},
@@ -95,9 +131,10 @@ async function codex(t, commands) {
       'GET /backend-api/wham/settings/user', 'POST /backend-api/codex/analytics-events/events'];
     assert.deepEqual(paths.filter(path => !allowed.includes(path)), []);
   });
-  model.server.keepAliveTimeout = 0;
+  const proxy = await server(t, (req, res) => model.server.emit('request', req, res), f.root);
   await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
-  const connect = () => f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: new URL(model.url).host,
+  const connect = () => f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: proxy,
+    CODA_CODEX_TEST_TLS_ROOTS: join(f.root, 'ca.pem'),
     CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: f.sha256 });
   const init = { protocolVersion: 1, clientCapabilities: {} };
   const session = { cwd: '/project', mcpServers: [] };
@@ -154,9 +191,12 @@ test('Codex cold starts a new Layer process and resumes the conversation without
   assert.deepEqual(messages.filter(text => !text.startsWith('<environment_context>')), [marker, 'continue']);
 });
 
-test('Codex isolated ACP runs project tools and loads the same thread after a cold start', codexOptions, async t => {
+for (const environment of [linux, undefined]) test(`Codex isolated ACP runs project tools and loads the same thread after a cold start (${environment?.platform ?? 'legacy'})`, codexOptions, async t => {
+  const cwd = environment?.root ?? '/workspace/view/ws';
   const marker = 'printf project-ok > marker.txt && cat result.txt';
-  const { f, key, model, connect, init, session, close } = await codex(t, ['cat note.txt', 'printf written > result.txt', marker]);
+  const image = { name: 'view_image', arguments: { path: cwd + '/sample.png' } };
+  const { f, key, model, connect, init, session, close } = await codex(t,
+    ['cat note.txt', 'printf written > result.txt', marker, image], environment);
   const first = connect();
   const hello = await first.ask('initialize', init);
   assert.deepEqual(hello.agentCapabilities._meta.coda.workspaceAccess, { mode: 'provider-mount', root: cwd });
@@ -174,25 +214,33 @@ test('Codex isolated ACP runs project tools and loads the same thread after a co
     await close(app);
     t.diagnostic(`${sessionId} ${text} → ${reply.stopReason}, ${reply.usage.totalTokens} tokens`);
   }
-  await round(first, 'first round', 60);
+  await round(first, 'first round', 75);
+  checkInstructions(t, model.requests[0].body.input.filter(item => item.role === 'developer'), environment);
   const results = model.requests.at(-1).body.input.filter(item => item.type === 'function_call_output');
+  assert.equal(results.pop().output[0].image_url, 'data:image/png;base64,' + png);
   assert.equal(results.length, 3);
   for (const result of results) assert.match(result.output, /exited with code 0/);
   assert.match(results[0].output, /before/);
   assert.match(results[2].output, /written/);
   assert.equal(await readFile(join(f.project.dir, 'result.txt'), 'utf8'), 'written');
   // Only a process spawned on the project machine writes its on-disk directory, separate from the guest mount.
-  assert.ok(f.project.spawned.some(proc => proc.argv.includes(marker)));
+  assert.ok(model.requests[0].body.input.some(item => JSON.stringify(item).includes(`<cwd>${cwd}</cwd>`)));
+  const command = f.project.spawned.find(proc => proc.argv.includes(marker));
+  assert.equal(command.cwd, '');
+  if (environment) assert.equal(command.path, environment.loginShell);
   assert.equal(await readFile(join(f.project.dir, 'marker.txt'), 'utf8'), 'project-ok');
 
   const second = connect();
   assert.deepEqual(await second.ask('initialize', init), hello);
+  const listed = await second.ask('session/list', { cwd: '/project' });
+  assert.equal(listed.sessions.find(item => item.sessionId === sessionId)?.cwd, cwd);
   await second.ask('session/load', { ...session, sessionId });
   const steer = await second.ask('_session/steering', { sessionId, prompt: [{ type: 'text', text: 'idle' }] });
   assert.equal(steer.outcome, 'promptRequired');
   await second.ask('session/set_config_option', { sessionId, configId: 'model', value: modelName });
   await round(second, 'second round', 15);
-  assert.equal(model.requests.length, 5);
+  checkInstructions(t, model.requests.at(-1).body.input.filter(item => item.role === 'developer'), environment);
+  assert.equal(model.requests.length, 6);
   assert.ok(model.requests.every(req => req.authorization === 'Bearer ' + key));
   assert.ok(model.requests.every(req => req.body.model === modelName));
   for (const layer of await readdir(join(f.directory, 'layer'))) {
@@ -261,13 +309,14 @@ test('Codex isolated ACP reports an expired ChatGPT login on read-only auth.json
   assert.equal(model.requests.length, 0);
 });
 
-test('Antigravity isolated command runs project tools, parks a live connection and resumes without restart', options, async t => {
+for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, parks a live connection and resumes without restart (${environment?.platform ?? 'legacy'})`, options, async t => {
+  const cwd = environment?.root ?? '/workspace/view/ws';
   const Path = cwd + '/note.txt';
   const calls = [{ name: 'read_file', args: { Path } },
     { name: 'edit_file', args: { Path, Target: 'before', Replacement: 'after' } },
     { name: 'run_command', args: { CommandLine: 'echo project-ok', toolSummary: 'Test command', WaitMsBeforeAsync: 5000 } }];
   const bodies = [], results = [];
-  const f = await fixture(t);
+  const f = await fixture(t, environment);
   const proxy = await server(t, async (req, res) => {
     const body = JSON.parse(await text(req));
     bodies.push(body);
@@ -280,7 +329,7 @@ test('Antigravity isolated command runs project tools, parks a live connection a
     const url = new URL(req.url, 'http://fake');
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
-  });
+  }, f.root);
   const connect = await agy(f, proxy, true);
   const init = { protocolVersion: 1, clientCapabilities: {} };
   const session = { cwd: '/project', mcpServers: [] };
@@ -296,14 +345,20 @@ test('Antigravity isolated command runs project tools, parks a live connection a
   assert.match(JSON.stringify(results[0]), /before/);
   assert.equal(f.project.content('note.txt'), 'after\n');
   assert.match(JSON.stringify(results.at(-1)), /project-ok/);
-  assert.ok(f.project.spawned.some(proc => proc.argv.includes('echo project-ok')));
+  checkInstructions(t, bodies.map(body => body.systemInstruction), environment);
+  assert.ok(f.project.calls.some(call => call.op === 'read' && call.path === 'note.txt'));
+  const command = f.project.spawned.find(proc => proc.argv.includes('echo project-ok'));
+  assert.equal(command.cwd, '');
+  if (environment) assert.equal(command.path, environment.loginShell);
   await t.waitFor(() => assert.match(first.log(), /tcp-recent waived [1-9]/), { timeout: 10000 });
   await first.close();
   const saved = JSON.parse(await readFile(join(f.directory, 'snapshots/saved.json')));
   const second = connect();
   assert.deepEqual(await second.ask('initialize', init), hello);
   await second.ask('session/load', { ...session, sessionId });
+  const start = bodies.length;
   await prompt(second, 'second round');
+  checkInstructions(t, bodies.slice(start).map(body => body.systemInstruction), environment);
   await second.close();
   const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
   assert.ok(audit.includes('"op":"restore"'));
@@ -314,11 +369,11 @@ test('Antigravity isolated command runs project tools, parks a live connection a
 });
 
 async function agy(f, proxy, gemini) {
-  const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'roots.pem');
-  await writeFile(tlsRoots, '');
+  const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'ca.pem');
+  if (!gemini) await writeFile(tlsRoots, '');
   await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
   await writeFile(profile, JSON.stringify(gemini ? { settings: { modelProvider: 'gemini' },
-    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'http://model.layer.test:8080/gemini' },
+    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'https://model.layer.test:8080/gemini' },
     network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.layer.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));

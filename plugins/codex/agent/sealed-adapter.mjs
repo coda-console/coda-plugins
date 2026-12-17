@@ -45,12 +45,18 @@ function nativeStartupFailure(error, configured = {}) {
 export const codaSealed = {
   get launch() { return runtime.launch; },
   get opensSignedOut() { return runtime.opensSignedOut; },
-  connected(connection) {
+  connected(connection, child) {
+    // The Layer shim supplies fd 4 state over IPC before the outer ACP handshake completes.
+    if (runtime.mounted) runtime.started = new Promise(resolve => child.once('message', state => {
+      runtime.projectEnvironment(state.projectEnvironment);
+      resolve();
+    }));
     if (runtime.tools) connection.onRequest('item/tool/call', (params, token) => runtime.tools.call(params, token));
     if (runtime.refresh) connection.onRequest('account/chatgptAuthTokens/refresh', params => runtime.refresh(connection, params));
   },
   async request(connection, request) {
-    if (request.method !== 'initialize') await runtime.ready?.(connection, request);
+    if (request.method === 'initialize') await runtime.started;
+    else await runtime.ready?.(connection, request);
     const { method, params } = request;
     if (!runtime.mounted && (method === 'thread/start' || method === 'thread/resume'))
       return { method, params: { ...params, cwd: runtime.workspace, approvalPolicy: 'never', sandbox: 'read-only' } };
@@ -105,10 +111,10 @@ const patches = [
   } else {
     const bundledCodexPath = createRequire(import.meta.url).resolve("@openai/codex/bin/codex.js");
     codex = spawn(process.execPath, [bundledCodexPath, "app-server"], { env: spawnEnv });
-  }`, `  const { command, args, cwd, env: sealedEnv } = codaSealed.launch;
-  const codex = spawn(command, args, { cwd, env: sealedEnv });
+  }`, `  const { command, args, cwd, env: sealedEnv, stdio } = codaSealed.launch;
+  const codex = spawn(command, args, { cwd, env: sealedEnv, stdio });
   codex.on("error", () => process.exit(1));`],
-  ['  connection.listen();\n  codex.on("exit"', '  codaSealed.connected(connection);\n  connection.listen();\n  codex.on("exit"'],
+  ['  connection.listen();\n  codex.on("exit"', '  codaSealed.connected(connection, codex);\n  connection.listen();\n  codex.on("exit"'],
   ['  async sendRequest(request) {', `  async sendRequest(request) {
     request = await codaSealed.request(this.connection, request);
     if (request.method === "thread/start" || request.method === "thread/resume") {

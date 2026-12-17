@@ -120,7 +120,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 Core 按清单启动 `agent/isolated-entry.mjs`。插件校验清单与 `layer-lend`、核对协议与特性，把 agy 的启动参数、环境、路径、命令规则和虚拟凭据声明经描述符 3 交给 `layer-lend run`。运行器从同一清单校验 `layer`，完成 HVF 自检、私有目录和策略准备、启动与审计。插件原样转发 ACP 标准流。普通和封装入口的提示词转换、重试提示过滤等处理不作用于出借流。
 
-- 工作区由运行器通过 `CODA_ISOLATED_MCP` 连接项目机的 `coda.workspace-files`，挂到 `/workspace/view/ws`。运行器在初始化应答中声明 `provider-mount`，设置工作目录，项目文件操作和命令由项目机按授权执行。
+- 工作区由运行器通过 `CODA_ISOLATED_MCP` 连接项目机的 `coda.workspace-files`，优先挂到项目机真实路径，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，新建、加载和恢复会话都向 agy 追加机器、系统、shell 和对齐后的工作区路径。运行器在初始化应答中声明 `provider-mount`，设置工作目录，项目文件操作和命令由项目机按授权执行。
 - 运行器经描述符 4 发起 `credential.read` 时，插件读取出借机的 agy 登录。运行器负责将其交给客体中的只读虚拟令牌文件。描述、命令行和会话 HOME 不写入登录令牌。
 - `friend-runtime.mjs` 用同一运行器在临时目录探测模型目录，不挂项目、不存盘。插件把运行器的安装状态和凭据状态、发布状态及模型目录结果写入 `coda/agent-runtime@1`。失败短句可发布，详细诊断只留在出借机。
 
