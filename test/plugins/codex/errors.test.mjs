@@ -13,6 +13,37 @@ import { SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
 const fixture = fileURLToPath(new URL('./app-server-fixture.mjs', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
+test('startIsolatedAcp reports a pending writeback fault once, then explains -32000 with tokens as refresh failure', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-lend-'));
+  const entry = new URL('../../../plugins/codex/agent/sealed-entry.mjs', import.meta.url);
+  const server = `
+    import { createInterface } from 'node:readline';
+    process.send({});
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id == null) continue;
+      const result = method === 'account/read' ? { account: null, requiresOpenaiAuth: true } : {};
+      console.log(JSON.stringify({ id, result }));
+    }`;
+  const script = `
+    import { startIsolatedAcp } from '${entry}';
+    const launch = { command: process.execPath, args: ['--input-type=module', '-e', ${JSON.stringify(server)}],
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
+    await startIsolatedAcp({ root: process.cwd(), workspace: '/workspace/view/ws', mounted: true, launch,
+      lend: { hasTokens: true, fault: '出借机写回 Codex 登录超时' } });`;
+  const peer = new AgentProcess({ command: `exec ${quote(process.execPath)} --input-type=module -e ${quote(script)}`,
+    cwd: root, env: { HOME: root, CODEX_HOME: root } });
+  t.after(async () => { await peer.terminate(2000); peer.kill(); await rm(root, { recursive: true, force: true }); });
+  const request = (method, params) => peer.request(method, params, { timeout: 10_000 });
+  const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  assert.equal(init.error, undefined);
+  for (const message of ['出借机写回 Codex 登录超时', 'Codex 令牌刷新失败，请在出借机检查登录']) {
+    const { error } = await request('session/new', { cwd: root, mcpServers: [] });
+    assert.equal(error.code, -32603);
+    assert.equal(error.message, message);
+  }
+});
+
 test('packaged login errors keep the message and classify failed routing, transport and authentication', () => {
   const temporary = { kind: 'service_unavailable', input: 'not_accepted' };
   const auth = { kind: 'auth_required', login: 'Codex 账号' };

@@ -1,23 +1,25 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
-import { readLogin } from '../../plugins/antigravity/agent/sealed-runtime.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
+import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
 import { projectInstructions, runLend } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
-import { codexAdapter, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
+import { codexAdapter, lendSession, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const source = '/opt/test/agy', modelProxy = '127.0.0.1:8443';
-const agy = () => antigravityAdapter({ source, login: () => null });
+const agy = () => antigravityAdapter({ source, storage: { platform: 'test' } });
 const ready = { notify: 'readiness', params: { installed: true, credentials: 'ready' } };
 const running = { notify: 'state', params: { phase: 'running', session: 'test', engine: 'hardware', restored: true, pid: 123 } };
 const idle = { ask: 'idle.check', params: { quietMs: 5, pending: 0 } };
@@ -63,9 +65,9 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
     credential('agy-token'), credential('agy-token', 'v2'), credential('other'), { ask: 'future' },
     { stderr: 'local diagnostics\n' }, { echo: true }, { notify: 'state', params: exited }]);
   let reads = 0;
-  const adapter = antigravityAdapter({ source, modelProxy, login: signal => readLogin(signal, {
+  const adapter = antigravityAdapter({ source, modelProxy, storage: {
     platform: 'darwin', homeDir: f.directory, run: async () => { reads++; return { stdout: token }; },
-  }) });
+  } });
   const acp = Buffer.from(' { "jsonrpc":"2.0", "method":"测试", "id":0 }\r\n{"jsonrpc":"2.0","method":"initialized"}\n');
   const split = acp.indexOf('测') + 1;
   f.launch.input = Readable.from([acp.subarray(0, split), acp.subarray(split)]);
@@ -75,12 +77,15 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   assert.equal(diagnostics, 'local diagnostics\n');
   assert.deepEqual(f.launch.output.read(), acp);
   assert.equal(reads, 1);
-  assert.deepEqual(await f.results(), [{ data: hash(token) }, { data: null }, { data: null }, { code: -32601, message: 'Method not found' }]);
+  const [login, ...others] = await f.results();
+  assert.equal(login.data, hash(token));
+  assert.match(login.revision, /^keychain:[a-f0-9-]{36}$/);
+  assert.deepEqual(others, [{ data: null }, { data: null }, { code: -32601, message: 'Method not found' }]);
   assert.deepEqual(f.logs, [log]);
   assert.deepEqual(f.states, [running.params, exited]);
   assert.deepEqual(f.reports, [{ installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'probing' } }]);
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot'], idleSnapshot: true,
+    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot', 'credential-writeback'], idleSnapshot: true,
     harness: { source, executable: '/workspace/view/bin/agy', argv: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
       env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1',
         TMPDIR: '/workspace/view/tmp' } },
@@ -91,7 +96,7 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] } },
     network: { tcpDefault: 'direct', tcp: { 'daily-cloudcode-pa.googleapis.com:443': modelProxy,
       'cloudcode-pa.googleapis.com:443': modelProxy, 'aicode.googleapis.com:443': modelProxy } },
-    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json' }],
+    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true }],
   });
 });
 
@@ -127,7 +132,7 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
   t.mock.property(process, 'env', {});
   assert.throws(() => codexAdapter(), /仅供测试/);
   const f = await release(t, [ready, running, credential('codex-auth'), idle],
-    { version: { features: ['credentials', 'workspace'] } });
+    { version: { features: ['credentials', 'workspace', 'credential-writeback'] } });
   const auth = '{"tokens":{"access_token":"temporary-test"}}';
   await writeFile(join(f.directory, 'auth.json'), auth, { mode: 0o600 });
   process.env.CODA_CODEX_TEST_LEND = '1';
@@ -137,13 +142,15 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
   assert.deepEqual(manifest, f.launch.manifest);
   const result = await runCodex(adapter, { ...f.launch, manifest });
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ data: hash(auth) }, { idle: false }]);
+  const { revision } = await adapter.readCredential();
+  assert.ok(revision && Buffer.byteLength(revision) <= 256);
+  assert.deepEqual(await f.results(), [{ data: hash(auth), revision }, { idle: false }]);
   const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
   for (const name of ['approval_policy', 'sandbox_mode', 'include_permissions_instructions']) delete config[name];
   delete config.features.shell_tool;
   delete config.features.view_image;
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace'],
+    schema: 'lend@1', name: 'Codex', requires: ['credentials', 'workspace', 'credential-writeback'],
     limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
     harness: { source: '/opt/test/codex', argv: ['app-server', ...cliArgs(config)],
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
@@ -153,8 +160,223 @@ test('Codex requires explicit test opt-in, reads a temporary auth.json and decli
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },
     network: { tcpDefault: 'direct', tcp: { 'chatgpt.com:443': modelProxy, 'api.openai.com:443': modelProxy } },
-    credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json' }],
+    credentials: [{ id: 'codex-auth', version: 'v1', path: '/workspace/view/home/.codex/auth.json', format: 'json', writeback: true, stagingPrefix: '.auth-' }],
   });
+});
+
+const encode = text => Buffer.from(text).toString('base64');
+const agyToken = access_token => JSON.stringify({ auth_method: 'oauth', token: { access_token } });
+const agyCommit = (expectedRevision, data) => ({ id: 'agy-token', version: 'v1', operationId: 'op1', expectedRevision, data });
+
+test('credential file cleanup preserves the write error if the temporary file is already gone', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'lend-write-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const failure = new Error('write failed');
+  async function* interrupted() {
+    yield Buffer.from('partial');
+    const [temporary] = await readdir(home);
+    await rm(join(home, temporary));
+    throw failure;
+  }
+  await assert.rejects(replaceCredentialFile(join(home, 'login'), interrupted()), error => error === failure);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('Antigravity binds revisions to the original store, atomically replaces files and preserves keyring wrapping', async t => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'agy-login-'));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const dir = join(homeDir, '.gemini', 'antigravity-cli'), path = join(dir, 'antigravity-oauth-token');
+  await mkdir(dir, { recursive: true });
+  const original = agyToken('before'), next = agyToken('after');
+  await writeFile(path, original);
+  const before = await stat(path);
+  let item = null;
+  const keychain = { read: () => item, write: value => { item = value; } };
+  const adapter = antigravityAdapter({ source, storage: { platform: 'darwin', homeDir, keychain } });
+  const file = await adapter.readCredential();
+  assert.equal(file.data, encode(original));
+  assert.match(file.revision, /^file:/);
+  item = 'go-keyring-base64:' + encode(original);
+  const key = await adapter.readCredential();
+  assert.equal(key.data, file.data);
+  assert.match(key.revision, /^keychain:/);
+  const saved = await adapter.commitCredential(agyCommit(file.revision, encode(next)));
+  assert.equal(saved.result, 'committed');
+  assert.notEqual(saved.revision, file.revision);
+  assert.notEqual((await stat(path)).ino, before.ino);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal(await readFile(path, 'utf8'), next);
+  assert.equal(item, 'go-keyring-base64:' + encode(original));
+  const updated = await adapter.commitCredential(agyCommit(key.revision, encode(next)));
+  assert.equal(updated.result, 'committed');
+  assert.equal(item, 'go-keyring-base64:' + encode(next));
+  assert.deepEqual(await adapter.readCredential(), { data: encode(next), revision: updated.revision });
+  item = agyToken('local');
+  assert.deepEqual(await adapter.commitCredential(agyCommit(updated.revision, encode(original))), { result: 'conflict' });
+  assert.equal(item, agyToken('local'));
+  await writeFile(path, 'changed');
+  assert.deepEqual(await adapter.commitCredential(agyCommit(saved.revision, encode(original))), { result: 'conflict' });
+  assert.equal(await readFile(path, 'utf8'), 'changed');
+  assert.equal((await adapter.commitCredential(agyCommit(null, encode(next)))).result, 'committed');
+  assert.equal(item, next);
+});
+
+test('Antigravity rejects invalid JSON, deletion and Linux Secret Service writes', async t => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'agy-secret-'));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const adapter = antigravityAdapter({ source, storage: { platform: 'linux', homeDir,
+    run: async () => ({ stdout: agyToken('secret') }) } });
+  const { revision } = await adapter.readCredential();
+  assert.match(revision, /^secret:/);
+  for (const [data, reason] of [[encode('{'), 'Antigravity 令牌不是合法 JSON'], [null, '借用会话不删除出借机登录'],
+    [encode(agyToken('new')), 'Linux 出借尚未开放写回']]) {
+    assert.deepEqual(await adapter.commitCredential(agyCommit(revision, data)), { result: 'rejected', reason });
+  }
+});
+
+test('Antigravity reports a denied keychain and a timeout without exposing command errors', async t => {
+  const data = encode(agyToken('new'));
+  const f = await release(t, [ready, running, ...['denied', 'timeout', 'retry'].map(operationId => ({
+    ask: 'credential.commit', params: { ...agyCommit(null, data), operationId },
+  }))]);
+  const faults = [];
+  let writes = 0, item = agyToken('old');
+  const keychain = { read: () => item, write(value) {
+    if (++writes === 1) throw new Error('private');
+    if (writes === 2) return new Promise(() => {});
+    item = value;
+  } };
+  const adapter = antigravityAdapter({ source, storage: { platform: 'darwin', homeDir: f.directory, keychain },
+    report: reason => faults.push(reason) });
+  const result = await runLend(adapter, f.launch);
+  assert.equal(result.code, 0);
+  const [denied, timeout, retry] = await f.results();
+  assert.deepEqual(denied, { code: -32603, message: '凭据写回失败' });
+  assert.deepEqual(timeout, denied);
+  assert.equal(retry.result, 'committed');
+  assert.equal(item, agyToken('new'));
+  assert.match(faults[0], /钥匙串拒绝/);
+  assert.doesNotMatch(faults[0], /private/);
+  assert.equal(faults[1], '出借机写回 Antigravity 登录超时');
+  assert.equal(faults.length, 2);
+});
+
+test('Antigravity surfaces a writeback conflict on the first prompt reply only, even if agy reported success', async t => {
+  const reply = id => JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } }) + '\n';
+  const f = await release(t, [ready, running, { echo: true },
+    { ask: 'credential.commit', params: agyCommit('file:stale', encode(agyToken('next'))) },
+    { output: reply(1) + reply(2) }]);
+  const { path, sha256 } = f.launch.manifest;
+  const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 }),
+    CODA_ANTIGRAVITY_TEST_LOGIN: join(f.directory, 'login'), CODA_TOOLS: JSON.stringify({ agy: source }),
+    CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+  } });
+  entry.child.stdin.end([1, 2].map(id => JSON.stringify({ jsonrpc: '2.0', id, method: 'session/prompt' }) + '\n').join(''));
+  const [, , first, second] = (await entry).stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(await f.results(), [{ result: 'conflict' }]);
+  assert.equal(first.error.code, -32603);
+  assert.match(first.error.message, /写回冲突/);
+  assert.deepEqual(second, JSON.parse(reply(2)));
+});
+
+const commit = (expectedRevision, data) => ({ id: 'codex-auth', version: 'v1', operationId: 'op1', expectedRevision, data });
+
+async function writableCodex(t, steps = []) {
+  const f = await release(t, [ready, running, ...steps],
+    { version: { features: ['credentials', 'workspace', 'credential-writeback'] } });
+  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1', CODEX_HOME: f.directory });
+  const states = [];
+  const adapter = codexAdapter({ source: '/opt/test/codex', report: state => states.push(state) });
+  return { ...f, adapter, states, path: join(f.directory, 'auth.json') };
+}
+
+test('Codex writes only valid JSON, advances the revision and rejects deletion and stale writes', async t => {
+  const { adapter, path } = await writableCodex(t);
+  assert.deepEqual(await adapter.readCredential(), { data: null });
+  const first = await adapter.commitCredential(commit(null, encode('{}')));
+  assert.equal(first.result, 'committed');
+  const data = encode('{"generation":2}');
+  const second = await adapter.commitCredential(commit(first.revision, data));
+  assert.equal(second.result, 'committed');
+  assert.notEqual(second.revision, first.revision);
+  assert.deepEqual(await adapter.readCredential(), { data, revision: second.revision });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal((await adapter.commitCredential(commit(second.revision, encode('{')))).result, 'rejected');
+  assert.deepEqual(await adapter.commitCredential(commit(second.revision, null)),
+    { result: 'rejected', reason: '借用会话不删除出借机登录' });
+  assert.equal(await readFile(path, 'base64'), data);
+  await writeFile(path, '{"generation":3}');
+  assert.deepEqual(await adapter.commitCredential(commit(second.revision, data)), { result: 'conflict' });
+  assert.deepEqual(await readJSON(path), { generation: 3 });
+});
+
+// Signal after acquiring the real locks. Only replace the file once the test releases the writer.
+async function writer(t, directory, both) {
+  const child = spawn('/usr/bin/python3', ['-IS', '-c', `
+import fcntl, os, sys
+if len(sys.argv) > 1:
+    first = open('auth.lock', 'a')
+    fcntl.flock(first, fcntl.LOCK_EX)
+second = open('auth.json.lock', 'a')
+fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+print('locked', flush=True)
+if sys.stdin.readline():
+    with open('.auth-writer', 'w') as f:
+        f.write('{"host":true}')
+    os.replace('.auth-writer', 'auth.json')
+`, ...both ? ['both'] : []], { cwd: directory });
+  t.after(() => child.stdin.end());
+  await once(child.stdout, 'data');
+  return child;
+}
+
+test('Codex re-reads under both locks after another process replaces the original', async t => {
+  const { adapter, directory, path, states } = await writableCodex(t);
+  await writeFile(path, '{}');
+  const { revision } = await adapter.readCredential();
+  const child = await writer(t, directory, true);
+  const pending = adapter.commitCredential(commit(revision, encode('{"guest":true}')));
+  const waiting = Symbol();
+  assert.equal(await Promise.race([pending, delay(200, waiting)]), waiting);
+  child.stdin.end('replace\n');
+  assert.deepEqual(await pending, { result: 'conflict' });
+  assert.match(states.at(-1).fault, /写回冲突/);
+  const latest = await adapter.readCredential();
+  assert.notEqual(latest.revision, revision);
+  assert.equal(latest.data, encode('{"host":true}'));
+});
+
+test('Codex reports a writeback conflict once and lets the next turn refresh without an ACP error reply', async t => {
+  const { adapter, path, states } = await writableCodex(t);
+  const session = lendSession();
+  await writeFile(path, '{}');
+  const { revision } = await adapter.readCredential();
+  await writeFile(path, '{"host":true}');
+  const data = encode('{"refreshed":true}');
+  assert.equal((await adapter.commitCredential(commit(revision, data))).result, 'conflict');
+  Object.assign(session.lend, states.at(-1));
+  const start = () => session.ready(null, { method: 'turn/start' });
+  assert.throws(start, /写回冲突/);
+  assert.doesNotThrow(start);
+  const latest = await adapter.readCredential();
+  assert.equal((await adapter.commitCredential(commit(latest.revision, data))).result, 'committed');
+  assert.equal(await readFile(path, 'base64'), data);
+});
+
+test('Codex answers credential.commit with a JSON-RPC error before the runner deadline on a busy second lock', async t => {
+  const f = await writableCodex(t, [{ ask: 'credential.commit', params: commit(null, encode('{}')) }]);
+  await writer(t, f.directory, false);
+  let start;
+  const result = await runCodex({ ...f.adapter, commitCredential(...args) {
+    start = performance.now();
+    return f.adapter.commitCredential(...args);
+  } }, f.launch);
+  assert.ok(performance.now() - start < 4500);
+  assert.equal(result.code, 0);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据写回失败' }]);
+  assert.match(f.states.at(-1).fault, /写回.*超时/);
+  assert.deepEqual(await f.adapter.readCredential(), { data: null });
 });
 
 test('idle requires silence, no partial frames and no open request in either direction, even for the same id', async t => {
@@ -182,27 +404,27 @@ test('new ACP traffic invalidates a pending idle confirmation', async t => {
   assert.deepEqual(await f.results(), [{ idle: false }]);
 });
 
-test('hung callbacks time out to missing and busy, and the channel stays usable', async t => {
+test('hung callbacks time out to a read error and busy, and the channel stays usable', async t => {
   const f = await release(t, [ready, running, credential('agy-token'), idle, { ask: 'future' }]);
   const hung = () => new Promise(() => {});
   const start = performance.now();
   const result = await runLend({ ...agy(), readCredential: hung, idle: hung }, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.ok(performance.now() - start >= 4400);
-  assert.deepEqual(await f.results(), [{ data: null }, { idle: false }, { code: -32601, message: 'Method not found' }]);
+  assert.ok(performance.now() - start >= 4200);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }, { idle: false }, { code: -32601, message: 'Method not found' }]);
 });
 
-test('disabled snapshot explicitly declines storage and never grants idle, failed credential reads return null', async t => {
+test('disabled snapshot explicitly declines storage and never grants idle, failed credential reads return an RPC error', async t => {
   const f = await release(t, [ready, running, credential('agy-token'), quiet, idle]);
-  const adapter = antigravityAdapter({ source, snapshot: false, login: async () => { throw new Error('local failure'); } });
+  const adapter = antigravityAdapter({ source, snapshot: false, storage: { tokenFile: f.directory } });
   const result = await runLend(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ data: null }, { idle: false }]);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }, { idle: false }]);
   assert.equal((await f.descriptor()).idleSnapshot, false);
 });
 
 test('wrong protocol or missing feature is rejected before run', async t => {
-  for (const version of [{ protocols: ['lend@2'] }, { features: ['workspace', 'credentials'] }]) {
+  for (const version of [{ protocols: ['lend@2'] }, { features: ['workspace', 'credentials', 'idle-snapshot'] }]) {
     const f = await release(t, [], { version });
     const { readiness } = await runLend(agy(), f.launch);
     assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' },

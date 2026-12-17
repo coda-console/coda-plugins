@@ -118,10 +118,19 @@ async function within(ms, signal, work) {
 }
 
 async function answer({ method, params }, adapter, frames, signal) {
-  if (method === 'credential.read') {
-    const granted = adapter.descriptor.credentials.some(c => c.id === params.id && c.version === params.version);
-    const bytes = granted && await within(4000, signal, adapter.readCredential);
-    return { result: { data: bytes ? Buffer.from(bytes).toString('base64') : null } };
+  if (method === 'credential.read' || method === 'credential.commit') {
+    const credential = adapter.descriptor.credentials.find(c => c.id === params.id && c.version === params.version);
+    if (credential?.writeback) {
+      const read = method === 'credential.read';
+      const result = await within(read ? 3800 : 4200, signal, live =>
+        read ? adapter.readCredential(live) : adapter.commitCredential(params, live));
+      if (result) return { result };
+      return { error: { code: -32603, message: read ? '凭据读取失败' : '凭据写回失败' } };
+    }
+    if (method === 'credential.read') {
+      const bytes = credential && await within(4000, signal, adapter.readCredential);
+      return { result: { data: bytes ? Buffer.from(bytes).toString('base64') : null } };
+    }
   }
   if (method === 'idle.check') {
     return { result: { idle: await frames.idle(params, signal) } };

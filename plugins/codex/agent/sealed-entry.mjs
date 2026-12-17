@@ -287,6 +287,15 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
   const closing = new Map(), held = [];
   listen(line => {
     let message = parse(line);
+    // Core maps -32000 to “未登录” during open. Preserve the lender's actual failure.
+    if (mounted && message?.error && (opening?.id === message.id || waits.asked.get(message.id)?.prompt)) {
+      if (runtime.lend.fault) {
+        message.error = { code: -32603, message: runtime.lend.fault };
+        runtime.lend.fault = null;
+      } else if (message.error.code === -32000 && runtime.lend.hasTokens) {
+        message.error = { ...message.error, code: -32603, message: 'Codex 令牌刷新失败，请在出借机检查登录' };
+      }
+    }
     if (mounted && message?.method === 'session/request_permission') return say(message);
     // No file or terminal of the host's.
     if (message?.method && 'id' in message) return void input.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `${label} 只通过宿主交来的 MCP 工具做事` } })}\n`);
@@ -325,7 +334,9 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
   listenExit(exit => {
     if (mounted && waits.stopping && exit.code === 0) process.exit(0);
     if (waits.stopping) return;
-    const message = describeExit(exit);
+    const message = mounted ? runtime.lend.fault ?? 'Codex 出借运行器意外退出' : describeExit(exit);
+    if (mounted && (opening?.open || waits.asked.has(initializing)))
+      say({ jsonrpc: '2.0', id: opening?.id ?? initializing, error: { code: -32603, message } });
     process.stderr.write(`${message}\n`);
     for (const each of waits.fail(message)) say(each);
   }, () => { for (const each of waits.endTasks(waits.stopping ? 'cancelled' : 'failed')) say(each); });

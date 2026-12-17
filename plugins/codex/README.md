@@ -38,15 +38,19 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-在 Apple Silicon Mac 上，平台包 `@coda-console/layer-darwin-arm64` 自动提供测试出借用的 Layer，以下两个环境变量留空即可。开发时可同时设置 `CODA_CODEX_TEST_MANIFEST`（`manifest.json` 的绝对路径）和 `CODA_CODEX_TEST_SHA256`（清单文件的 SHA-256）覆盖默认制品，只填一项会报告未就绪。子进程校验清单和两个可执行文件后运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
+在 Apple Silicon Mac 上，Codex 2.10.0 默认使用支持 `credential-writeback` 的平台包 `@coda-console/layer-darwin-arm64@1.1.0`。开发时可同时设置 `CODA_CODEX_TEST_MANIFEST`（`manifest.json` 的绝对路径）和 `CODA_CODEX_TEST_SHA256`（清单文件的 SHA-256）覆盖默认制品，只填一项会报告未就绪。子进程校验清单和两个可执行文件后运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
 
 Layer 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Layer 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Layer 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 
 测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Layer 负责隔离。测试路不申请 `idle-snapshot`，不传 `idleSnapshot`，也不确认空闲。运行器让 Layer 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
 
-测试路只通过 `credential.read` 向客体提供出借机 `${CODEX_HOME:-~/.codex}/auth.json`，不接钥匙串、`codex.accountHosting` 或多账号。虚拟文件只读，Layer 拒绝写回。入口检查本次连接的 ChatGPT 令牌有效期，剩余不超过 60 秒或 app-server 请求令牌续期时明确报错。轮内由 CLI 自行续期产生的写入失败按原生错误上报。插件不会替出借机更新登录，需在出借机更新登录后新建会话。
+测试路通过 `credential.read` 和 `credential.commit` 访问出借机 `${CODEX_HOME:-~/.codex}/auth.json`，不接钥匙串、`codex.accountHosting` 或多账号。客体内的 Codex 自行刷新令牌，使用 `.auth-*` 暂存并改名写回。读回调以文件设备号、inode、纳秒级变更和修改时间、大小标识代次，审计中不含令牌或内容摘要。
 
-离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json`、本机 HTTPS 模型地址 `CODA_CODEX_TEST_MODEL` 和临时根证书 `CODA_CODEX_TEST_TLS_ROOTS`。2026-12-17 在 agent-layer `a164524` 的 HVF 上用 Codex 0.177.3 验证了假 ChatGPT 登录不请求插件、apps 和模型目录，以及无快照冷启动后的 ACP 会话恢复、用量、项目机读写与命令、手动审批和取消。
+出借机用 `/usr/bin/python3` 的 `fcntl.flock` 依次锁住 `auth.lock` 和 `auth.json.lock`，两把锁共用 3.5 秒等待预算。Node 持有锁文件描述符，在锁内重读正本。有基线且代次变化时返回冲突，无基线时允许写入。合法 JSON 经同目录 0600 临时文件同步、原子替换和父目录同步后才返回成功。借用会话不删除出借机登录。锁只保护落盘，无法串行化双方已经发出的刷新请求。
+
+登录缺失仍提示登录。令牌刷新失败、写回冲突、写回超时或运行器故障会向项目机报告原因。同一次写回故障只报告一次，下一轮允许 Codex 重读登录并重试。用 `node --test test/plugins/lend.test.mjs` 验证回调、锁竞争和超时。
+
+离线验证需在插件目录安装锁定依赖，在仓库根目录设置 `LEND_E2E_RELEASE` 为 HVF 发布目录，运行 `CODA_CODEX_TEST_LEND=1 node --test --test-name-pattern Codex test/plugins/lend-e2e.test.mjs`。用例指定临时 `CODEX_HOME`、假 `auth.json`、本机 HTTPS 模型和令牌服务地址 `CODA_CODEX_TEST_MODEL` 和临时根证书 `CODA_CODEX_TEST_TLS_ROOTS`。覆盖过期登录刷新、refresh token 轮换写回、服务拒绝刷新、持锁超时、缺少登录及运行器启动失败。2026-12-17 在 agent-layer `6ca095ab` 的 HVF 上用 Codex 0.177.3 验证了假 ChatGPT 登录不请求插件、apps 和模型目录，以及无快照冷启动后的 ACP 会话恢复、用量、项目机读写与命令、手动审批和取消。
 
 测试适配器按这次实测设置堆额度 64 MiB、线程栈与局部存储总额度 128 MiB、累计工作线程上限 256 和 `RUST_MIN_STACK=524288`。出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 

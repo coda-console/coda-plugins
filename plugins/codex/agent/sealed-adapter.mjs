@@ -47,9 +47,12 @@ export const codaSealed = {
   get opensSignedOut() { return runtime.opensSignedOut; },
   connected(connection, child) {
     // The Layer shim supplies fd 4 state over IPC before the outer ACP handshake completes.
-    if (runtime.mounted) runtime.started = new Promise(resolve => child.once('message', state => {
-      runtime.projectEnvironment(state.projectEnvironment);
-      resolve();
+    if (runtime.mounted) runtime.started = new Promise(resolve => child.on('message', state => {
+      if ('fault' in state || 'hasTokens' in state) Object.assign(runtime.lend, state);
+      else {
+        runtime.projectEnvironment(state.projectEnvironment);
+        resolve();
+      }
     }));
     if (runtime.tools) connection.onRequest('item/tool/call', (params, token) => runtime.tools.call(params, token));
     if (runtime.refresh) connection.onRequest('account/chatgptAuthTokens/refresh', params => runtime.refresh(connection, params));
