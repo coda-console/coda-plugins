@@ -1,7 +1,27 @@
-The MIT license below applies to the npm packaging and documentation only.
-The Layer binaries are distributed separately from the packaging license.
+1. Layer binaries (layer and layer-lend) - Proprietary License
 
-MIT License
+Copyright (c) 2026 coda-console
+
+coda-console grants you permission to install and run layer and layer-lend
+free of charge solely as components of official Coda plugins (such as
+@coda-console/antigravity and @coda-console/codex), provided you install
+the binaries through npm exactly as distributed.
+
+You may not reverse engineer, decompile, or disassemble the binaries except
+to the extent expressly permitted by applicable law. You may not modify the
+binaries or redistribute them separately from official Coda plugins.
+
+THE BINARIES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. THE AUTHORS AND COPYRIGHT HOLDERS SHALL NOT BE LIABLE FOR ANY LOSS
+OR DAMAGE ARISING FROM THE USE OF THE BINARIES.
+
+coda-console reserves all rights not expressly granted. Third-party
+components remain subject to their respective licenses reproduced below.
+
+2. Packaging and documentation - MIT License
+
+The following MIT License applies only to the non-binary packaging files
+and documentation, including package.json, README.md, and manifest.json.
 
 Copyright (c) 2026 coda-console
 
