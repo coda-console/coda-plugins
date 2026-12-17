@@ -2,30 +2,45 @@ import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
+// Both lending paths expose only the session's tools, never the lender's account extensions.
 const disabledFeatures = [
-  'shell_tool', 'view_image', 'code_mode', 'code_mode_only', 'js_repl', 'tool_search', 'apps', 'plugins',
+  // Direct tool calls only, without alternate interpreters or tool discovery.
+  'code_mode', 'code_mode_only', 'js_repl', 'tool_search',
+  // Do not sync the account's apps or install its remote plugins.
+  'apps', 'plugins',
+  // ACP owns turn lifetime and approval. No autonomous goals, timers, generation or web services.
   'goals', 'sleep_tool', 'current_time_reminder', 'image_generation', 'request_permissions_tool',
-  'web_search_request', 'multi_agent', 'multi_agent_v2', 'shell_snapshot', 'memories',
+  'web_search_request',
+  // Keep one agent, no shell snapshot (the project machine cannot read guest HOME), no persistent memories.
+  'multi_agent', 'multi_agent_v2', 'shell_snapshot', 'memories',
   // Send the current tool table each turn, including on Responses Lite, without retaining stale MCP declarations in history.
   'incremental_tools', 'incremental_tools_legacy', 'incremental_tools_legacy_gcp',
+  // No implicit MCP installs, CLI questions or account apps via MCP.
   'skill_mcp_dependency_install', 'default_mode_request_user_input', 'enable_mcp_apps',
 ];
 
-export const packagedConfig = catalog => ({
-  model_catalog_json: catalog,
-  web_search: 'disabled',
-  approval_policy: 'never',
-  sandbox_mode: 'read-only',
-  include_permissions_instructions: false,
+export const borrowedConfig = (catalog, sealed = false) => ({
+  model_catalog_json: catalog, // Resolve models locally, including on a cold ChatGPT login.
+  web_search: 'disabled', // No provider-side search outside the session's tools.
+  // Only sealed has no native tools or approval flow. Layer uses ACP modes and the project mount.
+  ...sealed && { approval_policy: 'never', sandbox_mode: 'read-only', include_permissions_instructions: false },
+  // Ignore project instructions and configuration discovery. Login stays in the private or virtual file.
   project_doc_max_bytes: 0,
   project_root_markers: [],
   cli_auth_credentials_store: 'file',
-  check_for_update_on_startup: false,
+  check_for_update_on_startup: false, // The plugin pins the CLI.
+  // ACP supplies the agent, instructions and interaction instead of CLI agents, skills and planning UI.
   agents: { enabled: false },
   skills: { bundled: { enabled: false }, include_instructions: false },
   tools: { update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } },
-  features: Object.fromEntries(disabledFeatures.map(name => [name, false])),
+  features: {
+    // Sealed can only use MCP. Layer needs native commands and image reads on the project machine.
+    ...sealed && { shell_tool: false, view_image: false },
+    ...Object.fromEntries(disabledFeatures.map(name => [name, false])),
+  },
 });
+
+export const packagedConfig = catalog => ({ ...borrowedConfig(catalog, true) });
 
 // ModelInfo for the locked CLI. Only the model name comes from provider discovery.
 function servedModel(slug, priority) {
@@ -61,23 +76,28 @@ function cachedSpeeds(cached) {
   return speeds;
 }
 
+// Override bundled code_mode_only models too. Only sealed strips the native shell and patch metadata.
+export function borrowedModels(bundled, sealed = false, speeds) {
+  return bundled.models.map(model => ({ ...model, ...speeds?.get(model.slug),
+    base_instructions: 'Use the available tools when needed to answer the user.', model_messages: null,
+    ...sealed && { shell_type: 'disabled', apply_patch_tool_type: null }, tool_mode: 'direct', experimental_supported_tools: [],
+    supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
+    include_skills_usage_instructions: false, include_plugin_usage_instructions: false, include_apps_usage_instructions: false }));
+}
+
 // The packaged catalog: each of the locked CLI's own models as it declares itself (`codex debug models --bundled`), its reasoning levels
 // and default included, and its speeds as this machine's account has them (`cached`, models_cache.json, cachedSpeeds), with every
 // native tool taken away and Codex's coding-agent prompt replaced, last, so that nothing cached can give any back; the model services'
 // models, unknown to the CLI, have only the metadata needed to serve them.
 export function packagedCatalog(bundled, served, cached = null) {
   const speeds = cachedSpeeds(cached);
-  const own = bundled.models.map(model => ({ ...model, ...speeds.get(model.slug),
-    base_instructions: 'Use the available tools when needed to answer the user.', model_messages: null,
-    shell_type: 'disabled', apply_patch_tool_type: null, tool_mode: 'direct', experimental_supported_tools: [],
-    supports_search_tool: false, multi_agent_version: 'disabled', node_repl_disabled: true,
-    include_skills_usage_instructions: false, include_plugin_usage_instructions: false, include_apps_usage_instructions: false }));
+  const own = borrowedModels(bundled, true, speeds);
   const slugs = new Set(own.map(model => model.slug)), after = Math.max(0, ...own.map(model => model.priority)) + 1;
   return { models: [...own, ...[...new Set(served)].filter(slug => !slugs.has(slug))
     .map((slug, index) => servedModel(slug, after + index))] };
 }
 
-const cliArgs = (config, parent = []) => Object.entries(config).flatMap(([key, value]) => {
+export const cliArgs = (config, parent = []) => Object.entries(config).flatMap(([key, value]) => {
   const path = [...parent, key];
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? cliArgs(value, path) : ['-c', path.join('.') + '=' + JSON.stringify(value)];

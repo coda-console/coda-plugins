@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.19.2",
+  "version": "1.19.5",
   "engines": {
     "coda": 61
   },
@@ -46,16 +46,16 @@
       "title": "Antigravity",
       "properties": {
         "antigravity.layerPath": {
-          "title": "出借用的 Layer 制品路径",
+          "title": "出借用的 Layer 制品清单路径",
           "type": "string",
           "default": "",
-          "description": "出借机上带 Hypervisor 授权的 agent-layer `layer` 可执行文件的绝对路径。借出的 Antigravity 会话在它的 HVF 引擎里运行；留空则出借运行时报未就绪。"
+          "description": "出借机上 agent-layer 发布目录中 manifest.json 的绝对路径。清单须同时列出 layer 和 layer-lend。原来指向 layer 的设置需要更新。"
         },
         "antigravity.layerSha256": {
-          "title": "Layer 制品的 SHA-256",
+          "title": "Layer 制品清单的 SHA-256",
           "type": "string",
           "default": "",
-          "description": "上面那个文件的 SHA-256（64 位十六进制）。摘要不符时出借运行时报未就绪，也不启动会话。"
+          "description": "manifest.json 整个文件的 SHA-256（64 位十六进制）。摘要不符时出借运行时报未就绪，也不启动会话。"
         },
         "antigravity.idleSnapshot": {
           "title": "空闲时存盘借出的会话",

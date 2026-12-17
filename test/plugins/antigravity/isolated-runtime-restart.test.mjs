@@ -37,7 +37,7 @@ test('restarting keeps the published catalog until discovery refreshes it', asyn
 });
 
 async function admission(t, { bridges, query }) {
-  // A session the direct route opens is marked under the state (agent/snapshot.mjs UNBOUND).
+  // A session the direct route opens is marked under the state.
   const state = await mkdtemp(join(tmpdir(), 'agy-admission-'));
   t.after(() => rm(state, { recursive: true, force: true }));
   const host = createMockCoda({ plugin: { id: 'antigravity', state }, records: [native, ...bridges] });

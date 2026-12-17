@@ -2,7 +2,8 @@
 import { createHash } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { UNBOUND } from './agent/snapshot.mjs';
+
+export const UNBOUND = 'unbound-grant';
 
 const KIND = 'coda/agent-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -104,7 +105,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
           if (!policy) return null;
           const { subject, isolation, ...grant } = policy, who = friendIdentity(isolation ?? peer);
           // The direct route has no participant binding that revoking the grant would find: its session is marked, before Core
-          // starts the adapter in it, never to be saved to disk (agent/snapshot.mjs UNBOUND).
+          // starts the adapter in it, never to be saved to disk.
           if (legacy && authorizationId === null) {
             const directory = scope(who, participant);
             await mkdir(directory, { recursive: true, mode: 0o700 });

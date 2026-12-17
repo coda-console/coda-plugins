@@ -1,12 +1,11 @@
-// A friend's grant revoked through Friends (agents.revoke, lib/agent-lending.mjs) takes the lent session's idle snapshot and its
-// key with it: Friends finds the session by its participant binding and asks this machine's Antigravity runtime
+// Friends finds the session by its participant binding and asks this machine's Antigravity runtime
 // (friend-runtime.mjs, as activated) to forget it (`forget-isolated`), which removes the directory Core ran the session in.
 // Friends and Antigravity each run in a test host; Friends' calls of the Antigravity runtime reach it as a local Friends caller.
 // Accord is a stand-in (this machine bound to ROOT, the friend F1 certified, its machine F1M).
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -23,7 +22,7 @@ const key = c => `ed25519:${c.repeat(64)}`;
 const ROOT = key('a'), MK = key('c'), F1 = key('1'), F1M = key('4');
 const AGY = '00000000-0000-4000-8000-010000000004';
 
-test('revoking a grant through Friends removes the lent session\'s directory, its snapshot and key with it', {
+test('revoking a grant through Friends removes the lent session\'s directory', {
   skip: !['darwin', 'linux'].includes(process.platform) && '只在出借端支持的系统上运行' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agy-revoke-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -36,7 +35,7 @@ test('revoking a grant through Friends removes the lent session\'s directory, it
   const lent = createMockCoda({ plugin: { id: 'antigravity', state: lentState, protocols: antigravity.contributes.protocols }, records: [agent] });
   const stopped = [];
   lent.coda.isolated = { stop: async input => { stopped.push(input); } };
-  await activate(lent.coda, { layerReady: async () => ({ ok: false, reason: '测试不配 Layer' }) });
+  await activate(lent.coda);
   t.after(async () => { await deactivate(); await lent.close(); });
   const [runtime] = await lent.coda.list(RUNTIME, { scope: 'local' });
 
@@ -63,22 +62,17 @@ test('revoking a grant through Friends removes the lent session\'s directory, it
   await lending.start();
 
   // F1 is granted Antigravity, and a session of its machine runs under it (the participant bound as the gateway binds it on the
-  // first connection); idle, it was saved to disk in the directory Core gives it.
+  // first connection); Core gives it a private directory.
   const { grant } = await lending.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: AGY });
   const participant = randomUUID();
   assert.equal(await store.checkAgentParticipant({ grant, target: runtime.id, participant,
     caller: { delegatedFriend: { machine: F1M, rootAuthor: F1 } }, create: true }), true);
   const scope = JSON.stringify(['friend', F1, F1M, runtime.id]);
   const directory = join(lentState, 'isolated-sessions', createHash('sha256').update(scope).digest('hex'), participant);
-  const snapshots = join(directory, 'snapshots');
-  await mkdir(snapshots, { recursive: true, mode: 0o700 });
-  await writeFile(join(snapshots, 'key'), randomBytes(32), { mode: 0o600 });
-  await writeFile(join(snapshots, 'saved.json'), JSON.stringify({ session: 's', snapshot: 'one.snap', generation: 1, initialize: {} }), { mode: 0o600 });
-  await writeFile(join(snapshots, 'one.snap'), randomBytes(64), { mode: 0o600 });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
 
   await lending.self['agents.revoke']({ grant });
   for (const deadline = Date.now() + 5000; existsSync(directory); await delay(10)) assert.ok(Date.now() < deadline, '撤权 5 秒内没有清掉会话目录');
-  assert.ok(!existsSync(join(snapshots, 'key')) && !existsSync(join(snapshots, 'one.snap')));
   assert.deepEqual(stopped, [{ runtime: runtime.id, scope, participant }]);
   assert.deepEqual(errors, []);
 });

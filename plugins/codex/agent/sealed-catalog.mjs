@@ -13,17 +13,19 @@ export function prepareSealedRoot(directory) {
   return realpathSync(directory);
 }
 
-export async function readSealedCatalog(root, { executable = nativeCodex(), host = process.env, services, signal }) {
+export async function readBundledCatalog(root, { executable, host, signal }) {
   const { command, args, cwd, env } = isolatedCommand({ executable, root, host, args: ['debug', 'models', '--bundled'] });
-  let bundled;
   try {
     const { stdout } = await run(command, args, { cwd, env, signal, maxBuffer: 64 << 20 });
-    bundled = JSON.parse(stdout);
+    return JSON.parse(stdout);
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error(`无法启动 Codex（${error.stderr?.trim().split('\n').at(-1) || error.message}）`);
   }
+}
 
+export async function readSealedCatalog(root, { executable = nativeCodex(), host = process.env, services, signal }) {
+  const bundled = await readBundledCatalog(root, { executable, host, signal });
   let cached;
   try { cached = JSON.parse(readFileSync(join(hostCodexHome(host), 'models_cache.json'), 'utf8')); } catch {}
   const served = await services.list(signal);

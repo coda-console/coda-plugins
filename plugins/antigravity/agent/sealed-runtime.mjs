@@ -129,18 +129,9 @@ export async function launchSealed(run, binary, { spawnAgent = spawn, stderr = '
   });
 }
 
-// With `run.graceMs` (agent/layer.mjs) the agent is first let end on its own as its input closes, and signalled (`run.killSignal`) only
-// if it is still running after that: its process group, or the agent alone where it is in this process's (`run.sameGroup`).
-export function killSealed(run) {
-  const { child } = run;
-  if (!child?.pid) return;
-  const kill = () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    try { process.kill(run.sameGroup ? child.pid : -child.pid, run.killSignal ?? 'SIGKILL'); } catch {}
-  };
-  if (!run.graceMs) return kill();
-  child.stdin.end();
-  setTimeout(kill, run.graceMs).unref();
+export function killSealed({ child }) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
 }
 
 export const sendFrame = (stream, message) => new Promise((resolve, reject) => {
@@ -157,8 +148,8 @@ export function sealedCapabilities(result) {
   return result;
 }
 
-// The output of `child` (the run's agent, unless one of its Layers is named).
-export async function* sealedMessages(run, maxBytes, refusal, child = run.child) {
+export async function* sealedMessages(run, maxBytes, refusal) {
+  const { child } = run;
   try {
     for await (const value of readFrames(Readable.toWeb(child.stdout), { maxBytes })) {
       if (value?.jsonrpc !== '2.0') continue;
