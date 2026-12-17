@@ -105,7 +105,7 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   const probeDirs = [];
   bind(coda);
   await activate(coda, { recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
-    assert.deepEqual(descriptor.requires, ['credentials']);
+    assert.deepEqual(descriptor.requires, ['credentials', 'credential-writeback']);
     probeDirs.push(directory);
     onReadiness({ installed: true, credentials: { state: 'ready' } });
     const child = spawn(process.execPath, [FIXTURE, 'acp'], { env: { HOME: directory } });

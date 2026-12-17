@@ -1,12 +1,11 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { UNBOUND } from '../isolated-runtime.mjs';
 import { antigravityAdapter, layerConfig } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { projectInstructions, runLend } from './lend.mjs';
-import { signIn } from './sealed-runtime.mjs';
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_ANTIGRAVITY_TEST_PROFILE: given,
   CODA_ANTIGRAVITY_TEST_LOGIN: token } = process.env;
@@ -20,33 +19,52 @@ const snapshot = manifest.snapshot && !await lstat(join(directory, UNBOUND)).cat
 });
 // Core never supplies the offline model profile or temporary login.
 const profile = given ? JSON.parse(await readFile(given, 'utf8')) : undefined;
-const login = token ? async () => signIn(await readFile(token, 'utf8')) : undefined;
-const adapter = antigravityAdapter({ snapshot, profile, login });
+const storage = token ? { tokenFile: token } : undefined;
+let fault;
+const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; } });
+// agy may finish normally after a failed refresh save. Report it on that ACP reply once.
+const pending = new Set();
+const output = new PassThrough();
+async function* replies() {
+  for await (let line of createInterface({ input: output })) {
+    const message = line.trim() && JSON.parse(line);
+    if (!message.method && pending.delete(message.id) && fault) {
+      line = JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } });
+      fault = null;
+    }
+    yield line + '\n';
+  }
+}
+Readable.from(replies(), { objectMode: false }).pipe(process.stdout, { end: false });
 // Wait for the first running state even when the client has already written the opening.
 const started = Promise.withResolvers();
 let instructions;
 async function* requests() {
   await started.promise;
-  for await (const line of createInterface({ input: process.stdin })) {
-    const message = instructions && line.trim() && JSON.parse(line);
-    if (['session/new', 'session/load', 'session/resume'].includes(message.method)) {
+  for await (let line of createInterface({ input: process.stdin })) {
+    const message = line.trim() && JSON.parse(line);
+    const opening = ['session/new', 'session/load', 'session/resume'].includes(message.method);
+    if (instructions && opening) {
       try { translateInstructions(message.params, instructions); }
       catch (error) {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }) + '\n');
         continue;
       }
-      yield JSON.stringify(message) + '\n';
-    } else yield line + '\n';
+      line = JSON.stringify(message);
+    }
+    if (opening || message.method === 'session/prompt') pending.add(message.id);
+    yield line + '\n';
   }
 }
 const { code, readiness } = await runLend(adapter, { manifest, directory, callback, signal: stop.signal,
-  input: Readable.from(requests(), { objectMode: false }),
+  output, input: Readable.from(requests(), { objectMode: false }),
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;
     instructions = projectInstructions(projectEnvironment);
     started.resolve();
   },
   onLog: log => console.error(log.message) });
+output.end();
 if (readiness?.installed === false) console.error(readiness.catalog.reason);
 process.stdin.destroy();
 process.exitCode = code ?? 1;

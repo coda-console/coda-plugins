@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { open, rename, unlink } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
+import { replaceCredentialFile } from './lend-file.mjs';
 
 // Layer audits revisions. Identify the open file and generation without a content digest.
 async function revision(file) {
@@ -52,18 +52,5 @@ export async function commitAuthFile(home, { data, expectedRevision }, signal) {
 
   const current = await readAuthFile(home, signal);
   if (expectedRevision != null && current.revision !== expectedRevision) return { result: 'conflict' };
-  const temporary = join(home, '.auth-' + randomUUID());
-  await using file = await open(temporary, 'wx', 0o600);
-  try {
-    await file.writeFile(bytes, { signal });
-    await file.sync();
-    signal?.throwIfAborted();
-    await rename(temporary, join(home, 'auth.json'));
-  } catch (error) {
-    await unlink(temporary);
-    throw error;
-  }
-  await using directory = await open(home);
-  await directory.sync();
-  return { result: 'committed', revision: await revision(file) };
+  return { result: 'committed', revision: await replaceCredentialFile(join(home, 'auth.json'), bytes, signal, revision) };
 }

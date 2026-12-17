@@ -22,45 +22,63 @@ export const retryBudget = fallback => {
   return ms > 0 ? ms : fallback;
 };
 
+export const keyringPrefix = 'go-keyring-base64:';
+
 export function signIn(text) {
-  const prefix = 'go-keyring-base64:';
   if (typeof text !== 'string') return null;
   text = text.trim();
-  if (text.startsWith(prefix)) text = Buffer.from(text.slice(prefix.length), 'base64').toString('utf8');
+  if (text.startsWith(keyringPrefix)) text = Buffer.from(text.slice(keyringPrefix.length), 'base64').toString('utf8');
   let body;
   try { body = JSON.parse(text); } catch { return null; }
   const present = value => typeof value === 'string' && value.length > 0;
   return present(body?.auth_method) && (present(body?.token?.access_token) || present(body?.token?.refresh_token)) ? text : null;
 }
 
-export async function readLogin(signal, { platform = process.platform, homeDir = homedir(), run = exec, readFile: read = readFile } = {}) {
+export function loginStores({ platform = process.platform, homeDir = homedir(), run = exec, readFile: read = readFile, tokenFile,
+  keychain, keychainPath, service = 'gemini', account = 'antigravity' } = {}) {
+  const path = tokenFile ?? join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  const file = { name: 'file', path, read: signal => read(path, { encoding: 'utf8', signal }),
+    missing: error => error.code === 'ENOENT', message: '无法读取 Antigravity 凭据文件' };
+  if (tokenFile) return [file];
+  const ask = async (command, args, signal) => (await run(command, args, { timeout: 5000, maxBuffer: MAX_BYTES, signal })).stdout.replace(/\n$/, '');
+  if (platform === 'darwin') return [{
+    name: 'keychain', service, account, keychainPath, async read(signal) {
+      if (keychain) return keychain.read(signal);
+      const raw = await ask('/usr/bin/security', ['find-generic-password', '-s', service, '-a', account, '-w', ...keychainPath ? [keychainPath] : []], signal);
+      // security prints multiline values as hex.
+      return /^[0-9a-f]+$/i.test(raw) ? Buffer.from(raw, 'hex').toString('utf8') : raw;
+    },
+    missing: error => error.code === 44, message: '无法读取 Antigravity 钥匙串',
+  }, file];
+  if (platform === 'linux') return [file, {
+    name: 'secret', read: signal => ask('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity'], signal),
+    missing: error => error.code === 'ENOENT' || error.code === 1 && !String(error.stderr ?? '').trim(),
+    message: '无法读取 Antigravity Secret Service',
+  }];
+  return [];
+}
+
+export async function readLoginRecord(stores, signal) {
   let failed;
-  const attempt = async (get, missing, message) => {
+  for (const store of stores) {
     try {
-      const credential = await get();
-      signal.throwIfAborted();
-      const token = signIn(credential);
-      if (!token) failed ??= new Error(message);
-      return token;
+      const raw = await store.read(signal);
+      signal?.throwIfAborted();
+      if (raw == null) continue;
+      const token = signIn(raw);
+      if (token) return { store, raw, token };
     } catch (error) {
-      signal.throwIfAborted();
-      if (!missing(error)) failed ??= new Error(message);
-      return null;
+      signal?.throwIfAborted();
+      if (store.missing(error)) continue;
     }
-  };
-  const file = () => attempt(() => read(join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'),
-    error => error.code === 'ENOENT', '无法读取 Antigravity 凭据文件');
-  const ask = async (command, args) => (await run(command, args, { timeout: 5000, maxBuffer: MAX_BYTES, signal })).stdout;
-  let token;
-  if (platform === 'darwin') {
-    token = await attempt(() => ask('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']),
-      error => error.code === 44, '无法读取 Antigravity 钥匙串') ?? await file();
-  } else if (platform === 'linux') {
-    token = await file() ?? await attempt(() => ask('secret-tool', ['lookup', 'service', 'gemini', 'username', 'antigravity']),
-      error => error.code === 'ENOENT' || error.code === 1 && !String(error.stderr ?? '').trim(), '无法读取 Antigravity Secret Service');
+    failed ??= new Error(store.message);
   }
-  if (!token && failed) throw failed;
-  return token ?? null;
+  if (failed) throw failed;
+  return null;
+}
+
+export async function readLogin(signal, options) {
+  return (await readLoginRecord(loginStores(options), signal))?.token ?? null;
 }
 
 export async function privateDirectory(path) {

@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough, Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
+import { antigravityAdapter } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend } from '../../plugins/codex/agent/lend.mjs';
 import { fakeResponses } from '../helpers/codex-responses.mjs';
@@ -163,6 +164,35 @@ function chatgptTokens(seconds, refresh) {
 function login(f, tokens) {
   return writeFile(join(f.root, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(), tokens }));
 }
+
+test('Antigravity saves HTTPS refreshes with both retained and rotated refresh tokens without Layer', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-refresh-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let item = JSON.stringify({ auth_method: 'consumer', token: { access_token: 'expired', refresh_token: 'old' } });
+  const keychain = { read: () => item, write: value => { item = value; } };
+  const adapter = antigravityAdapter({ source: '/opt/test/agy', storage: { platform: 'darwin', homeDir: root, keychain } });
+  const address = await server(t, async (req, res) => {
+    const body = new URLSearchParams(await text(req));
+    if (body.get('refresh_token') !== 'old') return res.writeHead(401).end();
+    res.end(JSON.stringify(req.url === '/rotate' ? { access_token: 'second', refresh_token: 'rotated' } : { access_token: 'first' }));
+  }, root);
+  for (const [operationId, access_token, refresh_token] of [['keep', 'first', 'old'], ['rotate', 'second', 'rotated']]) {
+    const { data, revision } = await adapter.readCredential();
+    const login = JSON.parse(Buffer.from(data, 'base64'));
+    const req = request('https://' + address + '/' + operationId, {
+      method: 'POST', ca: await readFile(join(root, 'ca.pem')), servername: 'model.layer.test',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    });
+    req.end(new URLSearchParams({ grant_type: 'refresh_token', refresh_token: login.token.refresh_token }).toString());
+    const [response] = await once(req, 'response');
+    assert.equal(response.statusCode, 200);
+    Object.assign(login.token, JSON.parse(await text(response)));
+    const reply = await adapter.commitCredential({ id: 'agy-token', version: 'v1', operationId,
+      expectedRevision: revision, data: Buffer.from(JSON.stringify(login)).toString('base64') });
+    assert.equal(reply.result, 'committed');
+    assert.deepEqual(JSON.parse(item), { auth_method: 'consumer', token: { access_token, refresh_token } });
+  }
+});
 
 test('Codex adapter saves a rotated refresh token from a local HTTPS service without Layer', async t => {
   const root = await mkdtemp(join(tmpdir(), 'codex-refresh-'));
