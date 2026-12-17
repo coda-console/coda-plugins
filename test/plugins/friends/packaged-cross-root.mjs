@@ -33,7 +33,11 @@ const { MachineRecord, machineFacts } = await backend('src/components/machine-st
 const { streamPath } = await backend('src/adapters/http-stream.mjs');
 const { MAX_PROOF_BYTES, encodeWirePayload, sha256Body, signPersonProof } = await backend('src/domain/action-ticket.mjs');
 const protocol = join(archive, 'node_modules/@coda-console/protocol');
+const { default: archived } = await import(join(protocol, 'package.json'), { with: { type: 'json' } });
+assert.equal(archived.name, '@coda-console/protocol');
 const codec = await import(join(protocol, 'friend-packaged-access-v1.mjs'));
+assert.equal(typeof codec.checkGatewayAddress, 'function');
+assert.equal(supportsProfile(codec, DISCOVERY), true);
 const { default: vectors } = await import(join(protocol, 'vectors/friend-packaged-discovery-v1.json'), { with: { type: 'json' } });
 const { withPackagedBinding } = await backend('src/application/packaged-location.mjs');
 const { gateway, friendStreams } = records;
@@ -166,7 +170,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
           } }));
           probe('protocol', () => ({
             url: import.meta.resolve('@coda-console/protocol/friend-packaged-access-v1'),
-            version: protocol.version, discovery: supportsProfile(wire, DISCOVERY),
+            name: protocol.name, version: protocol.version, discovery: supportsProfile(wire, DISCOVERY),
             address: typeof wire.checkGatewayAddress, query: typeof wire.checkMutualQuery, proof: typeof wire.checkMutualProof,
           }));
           const facts = friendRounds();
@@ -362,7 +366,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
       const { url, ...checks } = await m.probe('protocol', {});
       assert.equal(fileURLToPath(url), path);
       const mutual = trial?.locked ? 'undefined' : 'function';
-      assert.deepEqual(checks, { version: trial?.locked ? '6.72.0' : '6.73.0', discovery: !trial?.locked,
+      assert.deepEqual(checks, { name: archived.name, version: trial?.locked ? '6.72.0' : archived.version, discovery: !trial?.locked,
         address: 'function', query: mutual, proof: mutual });
       if (trial?.locked) {
         assert.deepEqual(service.protocols.list(KIND), []);
@@ -1045,6 +1049,7 @@ async function selection(t, linked, split, locked = '') {
     if (m.record) await listed(m, m.root, KIND);
     else assert.deepEqual(await listing(m, m.root, KIND), []);
     const { wire } = m.service.packagedAccess;
+    assert.equal(wire.checkGatewayAddress, codec.checkGatewayAddress);
     assert.equal(wire.checkMutualQuery, codec.checkMutualQuery);
     assert.equal(wire.checkMutualProof, codec.checkMutualProof);
   }
