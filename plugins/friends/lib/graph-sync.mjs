@@ -164,6 +164,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
 
   // 只记本任期已完整对齐过的生效轮次。事实仍以库为准，链路任期单独约束当次路径。
   const aligned = new Map();
+  // 本机证书任期只约束主动直连对齐和网关操作。入站仍按根和链路收取关轮等事实。
+  let certTerm = new AbortController(), certSeen = '';
   function invalidate(peer) {
     const round = aligned.get(peer);
     aligned.delete(peer);
@@ -174,12 +176,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     return pair.state === 'active' ? pair.roundId : null;
   }
   const rounds = {
-    get signal() { return rootTerm.signal; },
+    get signal() { return certTerm.signal; },
     current(root, peer, machine) {
       const round = aligned.get(peer);
       if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true
         || folded(peer) !== round.roundId) return null;
-      const signals = [rootTerm.signal, round.end.signal];
+      const signals = [certTerm.signal, round.end.signal];
       if (machine !== undefined) {
         const link = linkTerms.get(linkKey(peer, machine));
         if (!link) return null;
@@ -534,8 +536,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     const queue = resumedFirst([...links.slice(start), ...links.slice(0, start)], ([key]) => `tunnel\n${key}`);
     return Promise.all(queue.map(([key, link]) => flight(`tunnel\n${key}`, () => withTunnelSlot(async () => {
       const term = linkTerms.get(key);
-      if (!term) return;
-      const signal = AbortSignal.any([halt.signal, rootTerm.signal, term.signal]), session = await openSession(link, signal, `tunnel\n${key}`);
+      if (!term || accord.status.certificate.active !== true) return;
+      const signal = AbortSignal.any([halt.signal, certTerm.signal, term.signal]), session = await openSession(link, signal, `tunnel\n${key}`);
       try {
         await reconcile(session.ask, { key: `tunnel\n${key}`, remotePeer: selfRoot, peer: link.peerRoot, signal, valid: () => linkTerms.get(key) === term });
       } finally { await session.close(); }
@@ -582,6 +584,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     resumes.clear();
     halt.abort();
     rootTerm.abort();
+    certTerm.abort();
     aligned.clear();
     clearTimeout(debounce);
     clearInterval(interval);
@@ -595,8 +598,16 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     onAccord({ type, entry } = {}) {
       accord = type === 'DELETED' ? null : entry ?? null;
       const root = selfRootOf(accord), rootChanged = root !== selfRoot;
-      if (rootChanged) {
+      const cert = accord?.status?.certificate;
+      const identity = JSON.stringify([root, cert?.active === true, cert?.key, cert?.from, cert?.until]);
+      const certChanged = identity !== certSeen;
+      if (certChanged) {
+        certSeen = identity;
         aligned.clear();
+        certTerm.abort();
+        certTerm = new AbortController();
+      }
+      if (rootChanged) {
         rootTerm.abort();
         rootTerm = new AbortController();
         for (const term of linkTerms.values()) term.abort();
@@ -611,13 +622,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       for (const peer of aligned.keys()) if (!peers.has(peer)) invalidate(peer);
       for (const [key, term] of linkTerms) if (!links.has(key)) { term.abort(); linkTerms.delete(key); }
       for (const key of links) if (!linkTerms.has(key)) linkTerms.set(key, new AbortController());
-      for (const key of resumes.keys()) if (key.startsWith('tunnel\n') && !links.has(key.slice('tunnel\n'.length))) resumes.delete(key);
+      for (const key of resumes.keys()) if (key.startsWith('tunnel\n') && (certChanged || !links.has(key.slice('tunnel\n'.length)))) resumes.delete(key);
       if (rootChanged) {
         publish();
         syncReplicas();
       }
-      const seen = JSON.stringify([accord?.status?.certificate?.active === true, [...links].sort()]);
-      if (rootChanged || seen !== linksSeen) {
+      const seen = JSON.stringify([...links].sort());
+      if (certChanged || seen !== linksSeen) {
         linksSeen = seen;
         syncLinks();
       }

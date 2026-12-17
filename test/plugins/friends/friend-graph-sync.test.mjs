@@ -11,6 +11,9 @@ import { Duplex, duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { foldFriendPair, signingBytes } from '../../../plugins/friends/lib/friend-graph.mjs';
 import { GRAPH_SYNC, MAX_FRAME, TUNNEL_CONTEXT, createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
+import { gatewayCandidate } from '../../../plugins/friends/lib/packaged-address.mjs';
+import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
+import access from '@coda-console/protocol/vectors/friend-packaged-access-v1.json' with { type: 'json' };
 import { pointProblem } from '@coda-console/protocol/validate';
 
 const error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
@@ -488,6 +491,10 @@ test('direct friends across spaces reconcile their pair over one-hop tunnels, an
   await lapsed.sync.sync();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.deepEqual(lapsed.calls.filter(([kind]) => kind === 'tunnel'), []);
+  const close = closeOf(B, A, X);
+  const incoming = await w.ask(lapsed, fromB, line('push', { peer: null, items: [item(close)] }));
+  assert.deepEqual(incoming.result.results, ['stored']);
+  assert.ok((await lapsed.facts()).some(record => record.sig === close.sig));
 });
 
 test('authorize refuses a relayed tunnel: the host marks it with policy and gives no hops', async t => {
@@ -956,6 +963,10 @@ test('resume positions are dropped at once when the friend is unbound, the repli
   a1.setAccord({ active: true });
   const tunnelKey = `tunnel\n${B}\n${MB1}`;
   await eventually(() => a1.sync.resumeStates().has(tunnelKey), '直连好友的续扫位置');
+  a1.setAccord({ active: false });
+  assert.equal(a1.sync.resumeStates().has(tunnelKey), false, '证书失效后续扫位置还在');
+  a1.setAccord({ active: true });
+  await eventually(() => a1.sync.resumeStates().has(tunnelKey), '恢复后从头扫完第一页');
   a1.setAccord({ friends: [] });
   assert.equal(a1.sync.resumeStates().has(tunnelKey), false, '解绑后续扫位置还在');
 
@@ -1361,7 +1372,60 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   assert.equal(current(), null);
 });
 
-test('直连首批已有双签仍须扫到末页，推送应答迟到不能跨根任期', async t => {
+for (const field of ['active', 'key', 'from', 'until']) {
+  test(`同根本机证书变化 ${field} 废止旧轮次和网关候选，恢复后须重新对齐`, async t => {
+    const w = world(t);
+    const { receiver, provider, addresses: { b: record } } = locations;
+    const { root, audience: key, iat } = receiver.query, { root: author, audience: machine } = provider.query;
+    t.mock.method(Date, 'now', () => iat);
+    const node = 'node:provider';
+    const base = { debounceMs: 3_600_000, active: false };
+    const c = await w.node({ ...base, space: 'C', root, machine: key, friends: [inviter(author, machine, { node })] });
+    const b = await w.node({ ...base, space: 'B', root: author, machine, friends: [link(root, key)] });
+    await c.push([access.manage.receiver]);
+    await b.push([access.manage.provider]);
+    const { from, until } = receiver.proof.cert;
+    const cert = { root, key, active: true, from, until };
+    const notify = certificate => c.sync.onAccord({ entry: { spec: { author: root }, status: { certificate, friends: c.friends } } });
+    notify(cert);
+    await c.sync.sync();
+    b.setAccord({ active: true });
+    await b.sync.sync();
+    const providerRound = b.sync.rounds.current(author, root, key);
+    const { rounds } = c.sync;
+    const evidence = { local: { root, key, cert: receiver.proof.cert }, current: true, supported: true,
+      peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.proof.cert },
+      signal: new AbortController().signal, version: record.version };
+    const read = () => gatewayCandidate({ node, record }, evidence, rounds);
+    const candidate = read();
+    assert.equal(candidate.id, provider.query.recordId);
+    const signals = [rounds.signal, rounds.current(root, author, machine).signal, rounds.current(root, author).signal, candidate.signal];
+    assert.equal(providerRound.roundId, candidate.roundId);
+    notify({ ...cert });
+    assert.ok(signals.every(signal => !signal.aborted));
+    b.online = false;
+    const changes = { active: false, key: machineKey('a2'), from: from - 1, until: until + 1 };
+    notify({ ...cert, [field]: changes[field] });
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.equal(rounds.current(root, author), null);
+    assert.equal(providerRound.signal.aborted, false);
+    notify(cert);
+    await c.sync.sync();
+    assert.equal(rounds.current(root, author), null);
+    assert.equal(rounds.current(root, author, machine), null);
+    assert.throws(read, /forbidden/);
+    b.online = true;
+    await c.sync.sync();
+    assert.equal(read().roundId, candidate.roundId);
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.equal(evidence.signal.aborted, false);
+  });
+}
+
+test('直连首批已有双签仍须扫到末页，推送应答迟到不能跨根任期', t => latePush(t, { root: null }, { root: A }));
+test('同根本机证书恢复后才收到旧推送确认，不能沿用旧对齐', t => latePush(t, { active: false }, { active: true }));
+
+async function latePush(t, lost, restored) {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);
   const base = { debounceMs: 3_600_000, active: false };
@@ -1386,8 +1450,8 @@ test('直连首批已有双签仍须扫到末页，推送应答迟到不能跨�
   await reached.promise;
   assert.equal(current(), null);
   b.online = false;
-  a.setAccord({ root: null });
-  a.setAccord({ root: A });
+  a.setAccord(lost);
+  a.setAccord(restored);
   release.resolve();
   await pending;
   assert.equal(current(), null);
@@ -1402,4 +1466,4 @@ test('直连首批已有双签仍须扫到末页，推送应答迟到不能跨�
   await a.sync.sync(); // 关轮在第二页。
   assert.equal(ready.signal.aborted, true);
   assert.equal(current(), null);
-});
+}
