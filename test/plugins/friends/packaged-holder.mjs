@@ -119,7 +119,7 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
       if (answer.status !== 200) throw Object.assign(new Error(), JSON.parse(answer.text).error);
       return intercept(new Response(answer.raw, { headers: answer.headers }), signal);
     };
-    return send('incoming-discovery', value, { local, accord, peer, signal: delegation.signal, openAccept,
+    return send('incoming-discovery', value, { local, accord, peer, signal: delegation.signal, openAccept, deadline: value.exp,
       source: { origin: 'friend', friend: w.b.boundFriend(w.caller, { runtime: true }), consumedRequestHash: digest(value) } }, {}, raw);
   }
   async function locate() {

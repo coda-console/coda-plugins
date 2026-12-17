@@ -167,6 +167,11 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       protocol.checkCert(peer.cert, r, c, time);
       protocol.checkIncoming(request, stream.name, expected, time);
       deadline = Math.min(deadline, local.cert.until, peer.cert.until, request.exp);
+      if (discovery && request.command.action === 'locate') {
+        const { deadline: mutual } = evidence;
+        requireThat(Number.isSafeInteger(mutual));
+        deadline = Math.min(deadline, mutual);
+      }
       clearTimeout(timer);
       current();
       timer = setTimeout(expire, deadline - now());

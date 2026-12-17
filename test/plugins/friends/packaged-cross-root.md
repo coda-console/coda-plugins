@@ -37,8 +37,11 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
   printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
   cp -R "$d/plugins/friends" "$d/plugins/receiver"
-  cp test/plugins/friends/packaged-{discovery,holder,hint}.mjs "$d/test/plugins/friends/"
+  cp test/plugins/friends/packaged-{discovery,holder,hint,locate}.mjs "$d/test/plugins/friends/"
   export CODA_TEST_PACKAGED_PROTOCOL="$proto"
+  (cd "$d" && node --test test/plugins/friends/packaged-discovery.mjs)
+  (cd "$d" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
+  (cd "$d/backend" && CODA_TEST_PACKAGED_PLUGINS="$d" TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-locate.mjs" --test-name-pattern='mutual discovery from a native route to the provider node' test/friend-four-machine.test.mjs)
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-hint.mjs" --test-name-pattern='holder renews provider hints' test/friend-four-machine.test.mjs)
   (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
   # 以下两条仅供历史实验。复现时宿主归档换回 b401e5f1778d19fea9f690f6d88bb1096d2a2245。
@@ -46,6 +49,19 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   # (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline|holder discovery|holder rejects|holder requires|holder drops|holder stops|holder renews provider hints|provider hint after' test/access-grants.test.mjs test/friend-four-machine.test.mjs test/packaged-ingress.test.mjs)
 )
 ```
+
+### B 定位沿用本次互认截止
+
+文首 `packaged-locate.mjs` 只在内存调整 `2770191a` 四机测试装配。D=C，R 每次新签一份 locate。C 对这同一份含签名请求的摘要签挑战，截止比请求早 10000 毫秒，也早于两证和提示。B 经原 HTTP 入站、`incomingRequest` 和 `locateReply`，由原插件处理器调用当次 `consumeLocate`、`signLocated`。宿主独立读取原提示索引、重建整份答复并签名。测试核 HTTP 200、正式 `checkReply`、提示原件及确切截止。
+
+| 目录 | 修前插件 exp | 修前宿主 exp | 修后 Request.exp | 修后挑战与 Reply.exp |
+| --- | ---: | ---: | ---: | ---: |
+| 空 | 1797507334685 | 1797507324685 | 1797507287283 | 1797507277283 |
+| 一条 offer | 1797507345998 | 1797507335998 | 1797507287371 | 1797507277371 |
+
+修前另用 `git archive e2d8018c plugins/friends/lib` 解到空目录，将 `CODA_TEST_PACKAGED_PLUGINS` 指向该目录。只在临时加载钩子中旁读宿主 `packaged-location.mjs` 第 1143 行比较前的两份 exp。第一次空目录即 404，第二次跳过首个 `await check([])`，单条也在同一比较处拒绝，均退出 1。修后两次及撤回后的空目录均为 200。
+
+原 `archivedProvider` 在同进程交付，读取 B 本机 Accord，复用发现夹具的临时 SQLite 和单跳同步对齐同一对签名声明，供插件核轮次和 `allowsHint`。A 经原 hint 流登记和撤回。宿主侧沿用四机夹具的轮次、连接、管理来历、成员监视和文件式证明消费替身。未验证分机 D 的 Owner、生产固定实例交接、持久防重放或持续监视。常规回归只需运行文首的 `packaged-receiver.test.mjs`，无需外仓。
 
 ### 宿主 2770191a 的双签复验
 

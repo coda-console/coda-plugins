@@ -159,7 +159,7 @@ async function setup(t, origin, cert = f.selected.bCert) {
     channel: friend.channel, scope: friend.scope, endpoint: 'receiver', cert: f.selected.cCert };
   peer.record = gateway(peer.id, c, randomUUID());
   const openAccept = t.mock.fn(() => json(f.discovered));
-  const inbound = value => ({ local, accord, peer, signal: live(), openAccept,
+  const inbound = value => ({ local, accord, peer, signal: live(), openAccept, deadline: value.exp,
     source: { origin: 'friend', friend, consumedRequestHash: digest(value) } });
   const enter = (value, evidence = inbound(value), ctx) => send('incoming-discovery', value, evidence, ctx);
   const offer = (value = hint, evidence = management) => send('hint', value, evidence);
@@ -830,6 +830,22 @@ test('B 拉取时复核提示期限，不等定时器触发', async t => {
   x.tick();
   await assert.rejects(located.bytes());
   await assert.rejects(discovered.bytes());
+});
+
+test('B 定位取本次互认和有效提示的较早截止', async t => {
+  const x = await setup(t);
+  const deadline = full.now + 20000;
+  const earlier = signed('Hint', { ...hint, iat: full.now + 1, exp: deadline - 1 }, keys.a);
+  for (const offer of [null, hint, earlier]) {
+    if (offer === earlier) x.tick();
+    if (offer) await x.offer(offer);
+    const value = request(f.locate);
+    const response = await x.enter(value, { ...x.inbound(value), deadline });
+    const reply = wire.decode('Reply', await response.bytes());
+    wire.checkReply(reply, value, Date.now());
+    assert.equal(reply.exp, offer === earlier ? earlier.exp : deadline);
+    assert.deepEqual(reply.result.data.hints, offer ? [offer] : []);
+  }
 });
 
 test('B 同证续租不延长已签定位期限', async t => {

@@ -343,7 +343,7 @@ for (const code of ['cancelled', 'timeout']) test('receive 等待读答复时 ' 
 });
 
 // C 的真实出站接 B 的真实入站。控制宿主认证快照、协议校验、持久消费和 A 的答复。
-function pair(t, { same = false, answer, sign, consume } = {}) {
+function pair(t, { same = false, answer, sign, consume, deadline } = {}) {
   const x = receiver(t), { c } = x.request, a = same ? b : key('4');
   const lease = new AbortController(), valid = new AbortController();
   const local = { id: x.peer.id, key: b, root: p, space: 'provider', cert: x.peer.cert, record: x.peer.record };
@@ -391,6 +391,10 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
   let time = 1000;
   const facts = rounds(p, r);
   const deps = { protocol, facts, consumeLocate, signLocated, now: () => time };
+  if (deadline !== undefined) {
+    deps.profile = local.record.profile = peer.record.profile = 'discovery/1';
+    inbound.deadline = deadline;
+  }
   const receive = createPackagedProvider(deps);
   function enter(name, value, ev = inbound, options = {}) {
     if (ev === inbound) ev = { ...ev, source: { consumedRequestHash: protocol.digest(value), ...ev.source } };
@@ -511,6 +515,37 @@ test('locate 只消费本人给 B 的证明，重放和缺持久消费或限定�
   }
   assert.equal(x.signLocated.mock.callCount(), 1);
   assert.equal(x.openAccept.mock.callCount(), 0);
+});
+
+test('发现档定位只缩短签答和首次读取时限，原证明仍消费到请求截止', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const x = pair(t, { deadline: 1100 }), v = x.request('locate');
+  const locate = () => x.enter('incoming-discovery', v);
+  for (const deadline of [undefined, '1100', 1100.5, Infinity, 1000]) {
+    x.inbound.deadline = deadline;
+    await assert.rejects(locate(), { code: deadline === 1000 ? 'timeout' : 'forbidden' });
+  }
+  assert.equal(x.consumeLocate.mock.callCount(), 0);
+  x.inbound.deadline = 1100;
+  const response = await locate();
+  assert.deepEqual(x.consumeLocate.mock.calls[0].arguments[0], { r, audience: b, proofId: v.proofId, exp: v.exp });
+  assert.equal(x.signLocated.mock.calls[0].arguments[0].exp, 1100);
+  x.tick(100);
+  x.inbound.deadline = 1500;
+  await assert.rejects(response.bytes(), { code: 'timeout' });
+  await assert.rejects(locate(), { code: 'replay' });
+  assert.equal(x.signLocated.mock.callCount(), 1);
+});
+
+for (const stage of ['consume', 'sign']) test('发现档定位在互认截止丢弃晚答 ' + stage, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const x = pair(t, { deadline: 1100, [stage]: () => {
+    x.tick(100);
+    return stage === 'consume' ? true : 'B';
+  } });
+  await assert.rejects(x.enter('incoming-discovery', x.request('locate')), { code: 'timeout' });
+  assert.equal(x.consumeLocate.mock.callCount(), 1);
+  assert.equal(x.signLocated.mock.callCount(), Number(stage === 'sign'));
 });
 
 for (const same of [false, true]) test('C → B 分流与原文摘要、实际 serviceID、限定单跳委托，B=A ' + same, async t => {
