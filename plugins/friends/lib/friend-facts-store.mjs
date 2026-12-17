@@ -171,10 +171,10 @@ function initialize(db, served, quota) {
     },
 
     /** 一对根身份按库中 claim 与 close 折叠（不读 reserve）。 */
-    foldPair(authorA, authorB) {
+    foldPair(authorA, authorB, withClaims) {
       const rows = db.prepare("SELECT record FROM heads WHERE lane != 'reserve' AND ((author = ? AND peer = ?) OR (author = ? AND peer = ?))")
         .all(authorA, authorB, authorB, authorA);
-      return foldFriendPair(rows.map(row => JSON.parse(row.record)), authorA, authorB);
+      return foldFriendPair(rows.map(row => JSON.parse(row.record)), authorA, authorB, withClaims);
     },
 
     /** { reset: false, epoch, heads, nextCursor } | { reset: true }；cursor 为 null 从头列，nextCursor 为 null 表示列完。 */

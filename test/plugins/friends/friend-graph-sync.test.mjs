@@ -1304,6 +1304,42 @@ test('partial rejection or an invalid push reply stops before the second batch',
   }
 });
 
+for (const role of ['init', 'accept']) test(`使用方签 ${role} 时按根方向重读同轮双签，任一方关轮均失效`, async t => {
+  const w = world(t);
+  const [ma, mb] = ['a1', 'b1'].map(machineKey);
+  const base = { debounceMs: 3_600_000, active: false };
+  const a = await w.node({ ...base, space: 'A', machine: ma, root: A, friends: [link(B, mb)] });
+  const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
+  const current = () => a.sync.receiverRounds.current(A, B, mb);
+  const receiver = claim(A, B, 1, X, role);
+  const provider = claim(B, A, 1, X, role === 'init' ? 'accept' : 'init');
+  await a.push([receiver]);
+  a.setAccord({ active: true });
+  await a.sync.sync();
+  assert.equal(current(), null);
+  await b.push([provider]);
+  await a.sync.sync();
+  const first = current();
+  const plain = a.sync.rounds.current(A, B, mb);
+  assert.deepEqual(Object.keys(plain).sort(), ['roundId', 'signal']);
+  assert.equal(first.signal, plain.signal);
+  assert.deepEqual(first, { ...plain, closed: false, receiver, provider });
+  assert.equal(a.sync.receiverRounds.current(A, B, ma), null);
+  const updated = signed({ ...receiver, version: 2, body: { ...receiver.body, endpoints: [{ root: A, machine: ma }] } });
+  await a.push([updated, claim(A, C, 1, Y)]);
+  const next = current();
+  assert.equal(next.signal, first.signal);
+  assert.deepEqual(next.receiver, updated);
+  next.receiver.body.endpoints.length = 0;
+  next.provider.sig = '';
+  assert.deepEqual(current(), { ...plain, closed: false, receiver: updated, provider });
+  if (role === 'init') await a.push([closeOf(A, B, X)]);
+  else await b.push([closeOf(B, A, X)]);
+  await a.sync.sync();
+  assert.equal(first.signal.aborted, true);
+  assert.equal(current(), null);
+});
+
 test('当前轮次只取本机锚与指定好友，提交、换根、解绑和停止同步废止旧操作', async t => {
   const w = world(t);
   const [ma, mb, mc] = ['a1', 'b1', 'c1'].map(machineKey);
@@ -1313,7 +1349,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
   const c = await w.node({ ...base, space: 'C', machine: mc, root: C, friends: [link(A, ma)] });
   const { rounds } = a.sync;
-  const current = () => rounds.current(A, B, mb);
+  const current = () => a.sync.receiverRounds.current(A, B, mb);
   await a.push([claim(A, B, 1, X), claim(A, C, 1, Z)]);
   await b.push([claim(B, A, 1, Y, 'accept')]);
   await c.push([claim(C, A, 1, Z, 'accept')]);
@@ -1337,6 +1373,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   assert.equal(rounds.current(A, B).signal, pair);
   assert.equal(first.signal.aborted, false);
   await a.push([claim(A, B, 2)]);
+  assert.ok((await a.heads()).some(head => head.lane === 'reserve' && head.id === `${B}/${X}`));
   assert.equal(first.signal.aborted, true);
   assert.equal(pair.aborted, true);
   assert.equal(current(), null);
@@ -1461,6 +1498,7 @@ async function latePush(t, lost, restored) {
   await eventually(() => a.sync.resumeStates().size, '第一页已提交');
   assert.equal(foldFriendPair(await a.facts(), A, B).state, 'active');
   assert.equal(current(), null);
+  assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
   const reached = Promise.withResolvers(), release = Promise.withResolvers();
   w.setHonorSignal(false);
   w.setGate(text => {
@@ -1478,6 +1516,7 @@ async function latePush(t, lost, restored) {
   release.resolve();
   await pending;
   assert.equal(current(), null);
+  assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
   b.online = true;
   await a.sync.sync();
   assert.equal(current(), null);

@@ -55,7 +55,7 @@ let packetStore = null, settlement = null, packets = null, transit = null, graph
 const handles = [];
 
 // 仅模块内部取当前图谱的只读轮次与取消信号，不登记对外操作。
-export const friendRounds = () => graphSync?.rounds;
+export const friendRounds = role => role === 'receiver' ? graphSync?.receiverRounds : graphSync?.rounds;
 
 export async function activate(coda) {
   const dir = coda.plugin.state;
