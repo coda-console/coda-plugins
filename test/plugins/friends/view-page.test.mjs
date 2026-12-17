@@ -1946,10 +1946,15 @@ test('封装助手：本机就是通道机，无助手授权；迟到的提示�
   assert.equal(button(), undefined);
   assert.equal(incoming.textContent, 'TA 授给我0');
   for (const replacement of [[verifiedPerson], [], [{ ...verifiedPerson, selfRoot: ME2 }]]) {
+    incoming.focus();
     notifyNavigation(log, [verifiedPerson]);
+    assert.equal(document.activeElement, incoming, '提示到达不抢方向标签的焦点');
     const stale = button();
+    stale.focus();
     notifyNavigation(log, replacement);
-    if (replacement[0] !== verifiedPerson) {
+    if (replacement[0] === verifiedPerson) {
+      assert.equal(document.activeElement, button(), '同值换证后焦点跟到新按钮');
+    } else {
       assert.equal(button(), undefined);
       notifyNavigation(log, [verifiedPerson]);
     }

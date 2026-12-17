@@ -154,3 +154,35 @@ done
 4. 模拟到 A 断路只尝试一次，报 `holder_offline`。实例离线返回空，两者均不改授权文件。管理关闭后原提示仍在，重签查询已为空。签名撤回后定位为空、发现零新增委托。重开换代，重报后只见新代次。截住 A 已发出的有效签答，关闭再撤回，B 中止并丢弃晚答。合计 9 次定向尝试，除模拟断路外 A 收到 8 次 HTTP 请求。原扫码邀请仍认领到同一授权 ID。
 
 **隔离边界**。B 的当次互认消费摘要、C 运行状态和插件开流交接为测试输入。好友来源取自夹具接纳原签名绑定后的 runtime 重读，未从真实 C 连接传入。A 主动发提示、管理来历、续租及长租约监视未接入。B 的定位签答和内存去重沿用上一节。状态节点签头、网络可达性、A 对 B 的证书与在途委托来源跟踪、成员持续失效通知及文件式证明消费沿用宿主测试替身。未验证生产持久消费、自动重发提示、真实双机或 use，未操作真实授权和标注。
+
+## Mac 好友页到本机导航（独立实验）
+
+**只验到原生接纳导航。** 插件 `b794a0e9466b0bac970492b687ad72ed27171ce8`，Mac 客户端 `5628f15ee0b17227c237e4dd0c3133540163c4e5`。与上面的网关实验分开运行。未连真实双机、查授权或打开助手。该版 Mac 的 `PluginViewWindows.provide` 要求有 `packagedService` 才装配导航，`Sources` 中未找到生产赋值。缺少该来源时页面仍可读好友，入口隐藏。
+
+### 复现与替身
+
+Mac 上用 Xcode、Node 24，在插件仓根运行本次交付附件 `friends-webkit.sh`。把 `CLIENT` 设为含指定提交的本地客户端仓根，`DRIVER` 设为附件路径。脚本只读 Git 归档，在临时目录用 `npm pack --ignore-scripts` 打包，逐一比对包内 `view/index.html`、`view/app.mjs`、`view/packaged-navigation.mjs`、`lib/machine-record.mjs`，用临时 Swift 包构建 CodaCore 和独立窗口。
+
+```sh
+CLIENT="$CLIENT" bash "$DRIVER"
+# 看到 WAIT FOR CLICK 后，在 Friends Trial · temporary 点一次「封装助手」。
+CLIENT="$CLIENT" bash "$DRIVER" --click
+# 仓内已有回归，按文首安装锁定依赖后运行
+node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{friends,machine-record,view-*}.test.mjs
+```
+
+- 非持久 WKWebView 用 `PluginViewDocument.host`（mac、document）、`page`、客户端标准库和包内原页面。沿用 `PluginViewGeometry/Rig.swift` 的文件响应方式和独立世界探针。脚本操作详情和方向标签、读取 DOM，不注入页面监听或改写 `window.coda`。
+- 驱动按 `CodaUI/PluginView.swift` 转交消息，复用其 listener，未运行整个 AppModel 或 SwiftUI。原页发出 `watch {name:"friends/machine@1", machine:null, filter:null}`，原参数进 `FriendPackagedNavigation.observing`。经 `PluginViewInstances.exchange`、`PluginViewDocument.scoped`、`answered`，先回页面，再把实际 reached 实例和同一答复交给观察者。ready 接上 listen 和 loaded。变更走实例 receive、change 和 changed，原生提示经 `window.codaViewEvent` 回原页。
+- 测试提供成员、安装情况、视图描述、实例 ID、目录响应和资源空答。用包内 `machineRecord` 从临时 Accord 摘要生成记录，目录补 owner 和 id。成员外行在首答和后续变更都被过滤。借用客户端 `PackagedWorld`、`FriendGraphNode` 提供临时身份、机证、机主状态、服务登记和内存同步端，授权置空。实际签署双方声明，经 `AccordFriendGraphCoordinator.packagedHints` 核验轮次和候选。测试用当前文档实例核对有效性，模拟本机服务来源和窗口打开回调。
+
+### 观测结果
+
+| 场景 | 页面、订阅与入口 |
+| --- | --- |
+| D 本机无插件，只有同根 C 连到 P | `PluginViewAnchors.mac/described/directory` 先试 D，回退 C。文档机、订阅机、行 owner 均为 C，订阅实例等于文档实例。先无可信信息，后补齐，只有 P 的「TA 授给我」显示按钮，另一人和反方向无按钮，计数一直为 0。 |
+| D=C，服务和轮次先就绪 | watch 先到，ready 后原生通知，打开详情切入「TA 授给我」即见按钮。 |
+| watch 答复晚于删除 | 同实例 DELETED 先到，迟到的首答未恢复好友或提示。ADDED 后恢复。打开详情时删除也会收起详情并清空提示。 |
+| 登记、轮次与文档变化 | 三字段相同的重新登记替换按钮并保留焦点，旧节点脚本点击没有 open。关轮、仅一方重签、处理器停用或机主受限时隐藏。双方新签、服务恢复后重现。退出再用相同根登录，旧文档收到 MODIFIED 也未恢复入口。 |
+| D 也提供视图，仍只有 C 连到 P | 本机优先选 D，C 行可见，D 自己的记录无通道。原生只取文档机持有的行，无提示。模拟 D 离线，页面向 C 的新实例发出 `again:true`，文档仍属 D。原 listener 在 D 实例消失时关闭导航，`OpenTarget.packagedDocument` 返回 nil，按钮仍隐藏。此限制在 Mac 侧，插件未换写 owner 或自行选锚。 |
+
+无点按的五组均为 `open 0 admitted 0`。在 D 无插件组，用系统界面自动化在独立前台窗口点一次原按钮，保留 WebKit 用户激活、主帧、窗口可见性和活动文档检查。收到一次 `open`，原参数为 `{machine:null,target:{view:"friends",args:{packagedAccess:{providerRoot:P}}}}`。经 `OpenTarget.packagedProvider` 和 `navigate` 重读一次，回调一次。测试延迟空答复至机主受限，按钮未恢复。未向页面回传助手数据。仓内 Node 用例的模拟事件只作回归，不作为这次点按的证据。
