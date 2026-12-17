@@ -1,6 +1,7 @@
 // 只在 packaged-cross-root.md 的只读协议归档实验中运行。宿主交接、签答、消费和 A 受理均为替身。
 import assert from 'node:assert/strict';
 import { createPrivateKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -606,4 +607,143 @@ for (const cause of ['关轮', '解绑', '换根', '换证', '断线', '撤回',
   await rejected;
   x.sent(f.discover);
   assert.equal(x.openAccept.mock.callCount(), 1);
+});
+
+for (const value of [f.locate, f.discover]) {
+  const action = value.command.action;
+  test('B 返回 Response 后撤回再重报，拒读旧正文 ' + action, async t => {
+    const x = await setup(t);
+    await x.offer();
+    const response = await x.enter(value);
+    assert.equal(response.bodyUsed, false);
+    await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a));
+    await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a));
+    await assert.rejects(response.bytes());
+    assert.equal(x.consumeLocate.mock.callCount(), Number(value === f.locate));
+    assert.equal(x.signLocated.mock.callCount(), Number(value === f.locate));
+    assert.equal(x.openAccept.mock.callCount(), Number(value === f.discover));
+  });
+
+  test('B 返回 Response 后原租约结束，拒读旧正文 ' + action, async t => {
+    const x = await setup(t);
+    await x.offer();
+    const response = await x.enter(value);
+    x.lease.abort();
+    await assert.rejects(response.bytes());
+  });
+
+  test('C 返回 Response 后上游取消，拒读旧正文 ' + action, async t => {
+    const x = await connected(t);
+    await x.offer();
+    const end = new AbortController();
+    const response = await x.send(value, { ...x.evidence(value), signal: end.signal });
+    end.abort();
+    await assert.rejects(response.bytes());
+    x.sent(value);
+  });
+}
+
+test('B 待读期间正常续租、另一人的撤回不影响本次原文和空定位', async t => {
+  const x = await setup(t);
+  const { other } = await anotherFriend(t, x.api);
+  const empty = await x.enter(request(f.locate));
+  await x.offer();
+  await x.offer(signed('Hint', { ...hint, r: other }, keys.a));
+  const located = await x.enter(f.locate);
+  const discovered = await x.enter(f.discover);
+  await x.offer(signed('Hint', { ...hint, r: other, iat: x.tick(), state: 'withdraw' }, keys.a));
+  await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a), { ...x.management, leaseSignal: live() });
+  x.lease.abort();
+  for (const [response, reply] of [[located, f.located], [discovered, f.discovered]]) {
+    assert.equal(response.status, 200);
+    assert.deepEqual(Object.fromEntries(response.headers), headers);
+    assert.equal(await response.text(), canonical(reply));
+  }
+  assert.deepEqual((await empty.json()).result.data.hints, []);
+  assert.equal(x.consumeLocate.mock.callCount(), 2);
+  assert.equal(x.signLocated.mock.callCount(), 2);
+  assert.equal(x.openAccept.mock.callCount(), 1);
+});
+
+for (const cause of ['关轮', '换根切回', '停止重登', '服务变更', '上游取消']) test('B 待读期间 ' + cause, async t => {
+  const x = await setup(t);
+  await x.offer();
+  const end = new AbortController();
+  const located = await x.enter(f.locate, undefined, { signal: end.signal });
+  const discovered = await x.enter(f.discover, undefined, { signal: end.signal });
+  if (cause === '关轮') await x.api.push(p, signed('Claim', { author: p, kind: 'coda/friend-close',
+    id: r + '/' + roundId, version: 1, body: { roundId } }, keys.p));
+  if (cause === '换根切回') {
+    graphSync.onAccord({ type: 'DELETED' });
+    graphSync.onAccord({ entry: accord });
+  }
+  if (cause === '停止重登') {
+    await stop();
+    await start(x.api, x.capabilities);
+  }
+  if (cause === '服务变更') {
+    const id = randomUUID(), { member, management } = x;
+    await x.offer(signed('Hint', { ...hint, iat: x.tick() }, keys.a), { ...management,
+      source: { ...management.source, id }, members: [{ ...member, id, record: { ...member.record, id, owner: id } }] });
+  }
+  if (cause === '上游取消') end.abort();
+  await assert.rejects(located.bytes());
+  await assert.rejects(discovered.bytes());
+});
+
+test('B 拉取时复核提示期限，不等定时器触发', async t => {
+  const x = await setup(t);
+  await x.offer(signed('Hint', { ...hint, exp: full.now + 1 }, keys.a));
+  const located = await x.enter(f.locate);
+  const discovered = await x.enter(f.discover);
+  x.tick();
+  await assert.rejects(located.bytes());
+  await assert.rejects(discovered.bytes());
+});
+
+test('B 读完、取消或无人读取到签答截止均释放本次委托', async t => {
+  const x = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await x.offer();
+  for (const mode of ['读完', '取消', '到期']) {
+    const value = request(f.discover);
+    const reply = signed('Reply', { ...f.discovered, requestHash: digest(value), exp: full.now + 1 }, keys.a);
+    x.openAccept.mock.mockImplementation(() => json(reply));
+    const response = await x.enter(value);
+    const { signal } = x.openAccept.mock.calls.at(-1).arguments[2];
+    assert.equal(signal.aborted, false);
+    if (mode === '读完') assert.equal(await response.text(), canonical(reply));
+    if (mode === '取消') await response.body.cancel();
+    if (mode === '到期') {
+      x.tick();
+      t.mock.timers.tick(1);
+      assert.equal(response.bodyUsed, false);
+    }
+    assert.equal(signal.aborted, true);
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    if (mode === '到期') await assert.rejects(response.bytes(), { code: 'timeout' });
+  }
+});
+
+test('C 已读走 B 的原文，只按 C 已知的本地失效拒绝待读答复', async t => {
+  const x = await connected(t);
+  await x.offer();
+  const located = await x.send(f.locate);
+  const discovered = await x.send(f.discover);
+  await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a));
+  assert.equal(await located.text(), canonical(f.located));
+  await gatewayC.stop();
+  await gatewayC.start(x.apiC, x.capabilitiesC);
+  await assert.rejects(discovered.bytes());
+  x.sent(f.locate, f.discover);
+});
+
+test('C 待读空定位仍受原互认截止约束', async t => {
+  const x = await connected(t);
+  const ev = x.evidence(f.locate);
+  ev.consumed.exp = full.now + 1;
+  const response = await x.send(f.locate, ev);
+  x.tick();
+  await assert.rejects(response.bytes(), { code: 'timeout' });
+  x.sent(f.locate);
 });

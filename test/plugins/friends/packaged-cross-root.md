@@ -122,9 +122,23 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 - **C 插件业务流仍缺的交接**。C 宿主须在专用入口核 D 及 Owner、绑定、候选和运行实例，挑战后原子消费并在依赖失效时中止。内部 `evidenceFor` 的 `consumed` 是这次操作的核验结果，含摘要、档位、轮次、B、通道与端点、双方 serviceID 与记录 UUID 和截止时间。若已完成 select，交接对应 `selected`，否则仅允许宿主按本次 Route 限定签答。转送须由宿主把原 `peer.openStream` 限于本次绑定并在发送前复核。缺交接拒绝，插件不发挑战或持钥。
 - **B 插件业务流仍缺的交接**。`answerStream` 须在 `PluginHost.streamRecord` 交付前区分 A 的真实管理来历和 C 的好友来历，在 `withPackagedBinding` 等宿主核验内确认实际服务和本次互认的一次消费。普通 `coda.stream` 没有给 `packaged.mjs` 的 `evidenceFor` 提供这些证据、独立租约监视与同步取消，也没有给 `createPackagedProvider` 交付上述三项限定能力。测试里的摘要字段只描述可信交接结果，不能从入包或 caller 读取。宿主未接线时保持拒绝，不新增 IPC、路由或签名接口。
 
+### 登记处理器返回后、正文首次读取前
+
+用上节命令复现。只看最初的六例时，把最后一条命令换成 `node --test --test-name-pattern='返回 Response 后' test/plugins/friends/packaged-discovery.mjs`。对比旧实现时，在上节复制 friends 文件之后、复制 receiver 之前插入以下命令，保留当前测试。
+
+```sh
+for file in packaged-provider packaged-receiver; do
+  git show "1f3c1e7744f39564c51116b059c5b3d732730145:plugins/friends/lib/$file.mjs" > "$d/plugins/friends/lib/$file.mjs"
+done
+```
+
+先等原处理器返回，再在 B 通过 `hint` 撤回并重报或结束原租约，在 C 则取消本次上游证据，最后才读原 `Response`。旧实现的 `finally` 已结束操作，六例均能读出向量原文。修复后六例均拒读。完整插件隔离实验 43 例通过，另核有效时的原文、头、状态与次数，正常续租、无关好友、空定位、关轮、换根切回、服务变更、重登、截止与清理。
+
+**最早不可观察的位置**是本跳调用方从正文流取走唯一一块字节时。插件无法观察其后的宿主缓冲和 HTTP 完成，也没有这段期间的取消交接。实验中 C 读完 B 的原文后，只有 B 收到的撤回不会通知 C，C 仍按本次本地信号和期限处理。A 改账而通知未抵达 B 也不能视为 B 已知撤回。未重做宿主联验，生产入口保持关闭。
+
 ## 从提供方网关到持有机
 
-按文首固定归档命令运行。`packaged-cross-root.mjs` 先验证真实入站的拒绝。`packaged-holder.mjs` 导入上一节的 27 个用例和共用夹具，另跑 1 个独立的 B→A 实验。两段的临时机器彼此独立，不能合算成一次贯通的发现。
+按文首固定归档命令运行。`packaged-cross-root.mjs` 先验证真实入站的拒绝。`packaged-holder.mjs` 导入上一节的用例和共用夹具，另跑 1 个独立的 B→A 实验。两段的临时机器彼此独立，不能合算成一次贯通的发现。
 
 ### 真实入站到哪一步
 

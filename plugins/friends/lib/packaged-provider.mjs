@@ -4,7 +4,7 @@ import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
 import {
   KIND, PROFILE, DISCOVERY, gatewayStreams, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
-  currentMember, supportsProfile, matchesPeer, isWrite, readEntity, readResponse,
+  currentMember, supportsProfile, matchesPeer, isWrite, readEntity, readResponse, discoveryResponse,
 } from './packaged-receiver.mjs';
 
 const streams = ['hint', ...OUTBOUND];
@@ -111,7 +111,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
 
   return async function receive(stream, evidence) {
     const end = new AbortController();
-    let signal;
+    let signal, pending;
     let deadline = now() + 30000, uncertainWrite = false, sent = false;
     const expire = () => end.abort();
     let timer = setTimeout(expire, 30000);
@@ -171,6 +171,11 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
         requireThat(!stop.aborted, 'cancelled');
         return result;
       }
+      function deliver(body, stop, until, offers) {
+        pending = discoveryResponse(body, stop, end, now, until,
+          () => offers.every(one => hints.lookup(expected, one.hint.a)?.end === one.end));
+        return pending;
+      }
       if (request.command.action === 'locate') {
         protocol.checkTarget(request, { ...expected, audience: b }, time);
         const used = await wait(signal, () => consumeLocate({ audience: b, r, proofId: request.proofId, exp: request.exp }, signal));
@@ -188,6 +193,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
         protocol.checkReply(reply, request, now());
         current();
         requireThat(!stop.aborted && now() < answer.exp, 'cancelled');
+        if (discovery) return deliver(Buffer.from(protocol.canonical(reply)), stop, answer.exp, offers);
         return json(reply);
       }
 
@@ -208,13 +214,18 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
         });
       });
       const { status, body } = await readResponse(response, stop);
-      if (status === 200) protocol.checkReply(protocol.decode('Reply', body), request, now());
-      else {
+      let reply;
+      if (status === 200) {
+        reply = protocol.decode('Reply', body);
+        protocol.checkReply(reply, request, now());
+      } else {
         requireThat(protocol.decode('Failure', body).profile === profile, 'unsupported');
         if (uncertainWrite) throw failure('unknown');
       }
       current();
       requireThat(!stop.aborted && hints.lookup(expected, request.audience)?.end === offer.end, 'cancelled');
+      if (discovery && reply && !reply.result.error)
+        return deliver(body, stop, Math.min(deadline, reply.exp), [offer]);
       return new Response(body, { status, headers: JSON_HEADERS });
     } catch (error) {
       if (uncertainWrite) throw failure('unknown', 'unknown');
@@ -226,7 +237,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       throw failure(sent ? 'holder_offline' : 'invalid');
     } finally {
       clearTimeout(timer);
-      end.abort();
+      if (!pending) end.abort();
     }
   };
 }

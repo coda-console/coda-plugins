@@ -135,6 +135,37 @@ export async function readResponse(response, signal) {
   return { status: response.status, body };
 }
 
+// 不预取。只有调用方拉取时才交出这一块原文，之后插件无法再撤回字节。
+export function discoveryResponse(body, signal, end, now, until, valid) {
+  let timer, abort;
+  function finish() {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+    end.abort();
+  }
+  return new Response(new ReadableStream({
+    start(controller) {
+      abort = () => {
+        controller.error(failure(end.signal.aborted ? 'timeout' : 'cancelled'));
+        finish();
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => end.abort(), until - now()).unref();
+    },
+    pull(controller) {
+      try {
+        requireThat(now() < until, 'timeout');
+        requireThat(!signal.aborted && (!valid || valid()), 'cancelled');
+        controller.enqueue(body);
+        controller.close();
+      } finally {
+        finish();
+      }
+    },
+    cancel: finish,
+  }, { highWaterMark: 0 }), { headers: JSON_HEADERS });
+}
+
 export function createPackagedReceiver({ protocol, facts, profile = PROFILE, signSelected, now = Date.now }) {
   const supported = supportsProfile(protocol, profile)
     && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical', 'decode', 'checkReply']
@@ -150,7 +181,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
 
   return async function receive(stream, evidence) {
     const end = new AbortController();
-    let signal;
+    let signal, pending;
     let deadline = now() + 30000, uncertainWrite = false, sent = false;
     const expire = () => end.abort(failure('timeout'));
     let timer = setTimeout(expire, 30000);
@@ -217,14 +248,21 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       const response = await Promise.race([forward(path, stream.name, bytes, signal), cancelled]);
       current();
       const { status, body } = response;
+      let reply;
       if (status === 200) {
-        const reply = protocol.decode('Reply', body);
+        reply = protocol.decode('Reply', body);
         protocol.checkReply(reply, request, now());
       } else {
         requireThat(protocol.decode('Failure', body).profile === profile, 'unsupported');
         if (uncertainWrite) throw failure('unknown');
       }
       current();
+      if (profile === DISCOVERY && reply && !reply.result.error) {
+        const hints = reply.result.action === 'locate' ? reply.result.data.hints : [];
+        const until = Math.min(deadline, reply.exp, ...hints.map(hint => hint.exp));
+        pending = discoveryResponse(body, signal, end, now, until);
+        return pending;
+      }
       return new Response(body, { status, headers: JSON_HEADERS });
     } catch (error) {
       if (uncertainWrite) throw failure('unknown', 'unknown');
@@ -236,7 +274,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       throw failure(sent ? 'gateway_unreachable' : 'invalid');
     } finally {
       clearTimeout(timer);
-      end.abort();
+      if (!pending) end.abort();
     }
   };
 }
