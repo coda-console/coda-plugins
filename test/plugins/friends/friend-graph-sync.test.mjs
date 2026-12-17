@@ -1324,7 +1324,7 @@ test('提供方提示只核当下本机锚、机证任期和涉及的封禁，�
   assert.equal(sync.rounds.allowsHint(local, A, holder, entry), false);
 });
 
-for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
+for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);
   const base = { debounceMs: 3_600_000, active: false };
@@ -1337,10 +1337,12 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑�
   a.setAccord({ active: true });
   await a.sync.sync();
   assert.equal(current(), null);
+  const bound = () => b.sync.providerRounds.current(B, A, ma);
   const hint = () => b.sync.providerHintRounds.current(B, A);
   b.setAccord({ active: true });
   await b.sync.sync();
   assert.equal(hint(), null);
+  assert.equal(bound(), null);
   await b.push([provider]);
   await b.sync.sync();
   await a.sync.sync();
@@ -1356,12 +1358,25 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑�
   assert.deepEqual(b.sync.receiverRounds.current(B, A), pair);
   assert.equal(b.sync.providerHintRounds.current(B, A, ma), null);
   assert.equal(b.sync.providerHintRounds.current(A, B), null);
+  assert.equal(b.sync.providerRounds.current(B, A), null);
+  assert.equal(b.sync.providerRounds.current(B, A, mb), null);
+  assert.equal(b.sync.providerRounds.current(A, B, ma), null);
+  const incoming = bound();
+  assert.equal(incoming.signal, b.sync.rounds.current(B, A, ma).signal);
+  assert.notEqual(incoming.signal, pair.signal);
+  assert.deepEqual(incoming, { roundId: X, signal: incoming.signal, closed: false, receiver, provider });
   const initial = hint();
   assert.deepEqual(initial, { ...pair, closed: false, provider, receiver });
   assert.equal(initial.signal, pair.signal);
   assert.equal(initial.signal.aborted, false);
   const renewed = signed({ ...provider, version: 2, body: { ...provider.body, endpoints: [{ root: B, machine: mb }] } });
   await b.push([renewed, claim(B, C, 1, Y)]);
+  const local = bound();
+  assert.equal(local.signal, incoming.signal);
+  assert.deepEqual(local.provider, renewed);
+  local.provider.body.endpoints.length = 0;
+  local.receiver.sig = '';
+  assert.deepEqual(bound(), { ...incoming, provider: renewed });
   const reread = hint();
   assert.equal(reread.signal, initial.signal);
   assert.deepEqual(reread.provider, renewed);
@@ -1381,10 +1396,14 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑�
   assert.equal(hint().signal, initial.signal);
   assert.equal(initial.signal.aborted, false);
   assert.deepEqual(hint().receiver, updated);
+  assert.equal(bound().signal, incoming.signal);
+  assert.deepEqual(bound(), { ...incoming, provider: renewed, receiver: updated });
   if (role === 'init') await a.push([closeOf(A, B, X)]);
   else await b.push([closeOf(B, A, X)]);
   await b.sync.sync();
   assert.equal(initial.signal.aborted, true);
+  assert.equal(incoming.signal.aborted, true);
+  assert.equal(bound(), null);
   assert.equal(hint(), null);
   await a.sync.sync();
   assert.equal(first.signal.aborted, true);
@@ -1401,7 +1420,13 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   const c = await w.node({ ...base, space: 'C', machine: mc, root: C, friends: [link(A, ma)] });
   const { rounds } = a.sync;
   const hint = () => a.sync.providerHintRounds.current(A, B);
-  const current = () => a.sync.receiverRounds.current(A, B, mb);
+  const current = () => {
+    const receiver = a.sync.receiverRounds.current(A, B, mb);
+    const provider = a.sync.providerRounds.current(A, B, mb);
+    if (receiver) assert.equal(provider.signal, receiver.signal);
+    else assert.equal(provider, null);
+    return receiver;
+  };
   await a.push([claim(A, B, 1, X), claim(A, C, 1, Z)]);
   await b.push([claim(B, A, 1, Y, 'accept')]);
   await c.push([claim(C, A, 1, Z, 'accept')]);
@@ -1523,6 +1548,8 @@ for (const field of ['active', 'key', 'from', 'until']) {
     const candidate = read();
     assert.equal(candidate.id, provider.query.recordId);
     const hint = () => c.sync.providerHintRounds.current(root, author);
+    const bound = () => c.sync.providerRounds.current(root, author, machine);
+    assert.equal(bound().signal, rounds.current(root, author, machine).signal);
     const signals = [rounds.signal, rounds.current(root, author, machine).signal, rounds.current(root, author).signal, candidate.signal];
     assert.equal(hint().signal, rounds.current(root, author).signal);
     assert.equal(providerRound.roundId, candidate.roundId);
@@ -1533,11 +1560,13 @@ for (const field of ['active', 'key', 'from', 'until']) {
     notify({ ...cert, [field]: changes[field] });
     assert.ok(signals.every(signal => signal.aborted));
     assert.equal(rounds.current(root, author), null);
+    assert.equal(bound(), null);
     assert.equal(hint(), null);
     assert.equal(providerRound.signal.aborted, false);
     notify(cert);
     await c.sync.sync();
     assert.equal(rounds.current(root, author), null);
+    assert.equal(bound(), null);
     assert.equal(hint(), null);
     assert.equal(rounds.current(root, author, machine), null);
     assert.throws(read, /forbidden/);
@@ -1545,6 +1574,7 @@ for (const field of ['active', 'key', 'from', 'until']) {
     await c.sync.sync();
     assert.equal(read().roundId, candidate.roundId);
     assert.equal(hint().roundId, candidate.roundId);
+    assert.equal(bound().signal.aborted, false);
     assert.ok(signals.every(signal => signal.aborted));
     assert.equal(evidence.signal.aborted, false);
   });
@@ -1568,6 +1598,7 @@ async function latePush(t, lost, restored) {
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
   assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(a.sync.providerRounds.current(A, B, mb), null);
   const reached = Promise.withResolvers(), release = Promise.withResolvers();
   w.setHonorSignal(false);
   w.setGate(text => {
@@ -1587,6 +1618,7 @@ async function latePush(t, lost, restored) {
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
   assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(a.sync.providerRounds.current(A, B, mb), null);
   b.online = true;
   await a.sync.sync();
   assert.equal(current(), null);

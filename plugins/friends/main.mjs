@@ -57,6 +57,7 @@ const handles = [];
 // 仅模块内部取当前图谱的只读轮次与取消信号，不登记对外操作。
 export function friendRounds(role) {
   if (role === 'receiver') return graphSync?.receiverRounds;
+  if (role === 'provider') return graphSync?.providerRounds;
   if (role === 'provider-hint') return graphSync?.providerHintRounds;
   return graphSync?.rounds;
 }

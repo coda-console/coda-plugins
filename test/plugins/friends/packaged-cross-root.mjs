@@ -121,13 +121,16 @@ async function machine(t, name, link, root = generateIdentity()) {
           const facts = friendRounds();
           // One outstanding term per worker. Retain the actual signal across both probe calls.
           let term;
-          probe('round', ({ root, peer, machine, watch }) => {
-            const current = facts.current(root, peer, machine);
-            if (watch) term = current;
-            return current?.roundId ?? null;
+          probe('round', ({ root, peer, machine, role }) => {
+            if (!role) return facts.current(root, peer, machine)?.roundId ?? null;
+            const current = friendRounds(role).current(root, peer, machine);
+            if (!current) return null;
+            const { signal, ...snapshot } = current;
+            term = signal;
+            return snapshot;
           });
           probe('ended', async () => {
-            const { signal } = term;
+            const signal = term;
             if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
             return signal.aborted;
           });
@@ -654,14 +657,14 @@ test('the two friend streams cannot carry a same-root preflight', () => {
 // worker result at a time. An invalidation is visible here only after the RPC returns.
 async function observeRound(m) {
   const { root, peer, machine } = m.pair();
-  const roundId = await m.probe('round', { root, peer, machine, watch: true });
-  if (!roundId) return null;
+  const snapshot = await m.probe('round', { root, peer, machine, role: m.service.packagedAccess.gatewayRole });
+  if (!snapshot) return null;
   const relay = new AbortController();
   const ended = m.probe('ended', {}).then(aborted => {
     assert.equal(aborted, true);
     relay.abort();
   });
-  const term = { roundId, signal: relay.signal };
+  const term = { ...snapshot, signal: relay.signal };
   m.service.packagedAccess.rounds = {
     current(self, other, key) {
       return self === root && other === peer && key === machine && !term.signal.aborted ? term : null;
@@ -733,7 +736,8 @@ for (const linked of ['C', 'B']) test('native mutual selection, link on ' + link
     await answer.arrayBuffer();
   };
   const align = async (version, afterInit) => {
-    await round(c, b, version, afterInit);
+    if (linked === 'C') await round(c, b, version, afterInit);
+    else await round(b, c, version, afterInit);
     await c.publish();
     await b.publish();
     for (const m of [c, b]) await candidate(m);
