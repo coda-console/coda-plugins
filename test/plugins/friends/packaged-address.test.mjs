@@ -46,8 +46,12 @@ test('the isolated gateway adds only discovery delegation and leaves the shipped
   assert.deepEqual(trial.contributes.friendStreams, [...base.contributes.friendStreams, ...records.friendStreams]);
 });
 
-test('the locked address-only verifier cannot start a discovery gateway', async () => {
-  await assert.rejects(start({ list: assert.fail }), { code: 'unsupported' });
+test('the locked verifier admits isolated registration but an existing gateway prevents a duplicate', async () => {
+  await assert.rejects(start({ list(kind, options) {
+    assert.equal(kind, gateway.kind);
+    assert.deepEqual(options, { scope: 'local' });
+    return [gateway];
+  } }), { code: 'conflict' });
 });
 
 test('only a current original yields an address, never a fallback after replacement or withdrawal', t => {

@@ -334,7 +334,7 @@ Mac 需求分支（`71e19628`）已接收此导航，好友页也已接入原生
 
 0.43.5 起，friends 独占 Accord 种类 `friends/packaged-address`。通用网关不读写、不代发或撤回，旧队列里的发布与撤回也会清理。**生产不自动发布或使用地址**。生产清单没有新增记录协议、流、页面操作或权限。
 
-仓内的 `packaged.mjs` 只用于[隔离跨根实验](../../test/plugins/friends/packaged-cross-root.md)，不在发布文件中。它沿用 friends 启停，从协议包取 `friends/packaged-access@1` 的六条流，只将两条 incoming 声明为好友流。登记前先用本进程加载的协议包核对 `discovery/1` 所需的 `checkMutualQuery` 和 `checkMutualProof`。现行锁定版缺这两项，只启动普通好友服务。此检查不需要对端地址、互认结果、授权、提示或业务交接。每次登记由宿主派生一个新 UUID，已有本机记录时拒绝重复登记。登记失败回收本次句柄，停止时取消在途操作和候选并撤回自己的记录。旧宿主会按好友流声明开放路由，因此不向生产清单加入该声明。
+仓内的 `packaged.mjs` 只用于[隔离跨根实验](../../test/plugins/friends/packaged-cross-root.md)，不在发布文件中。它沿用 friends 启停，从协议包取 `friends/packaged-access@1` 的六条流，只将两条 incoming 声明为好友流。登记前先用本进程加载的协议包核对 `discovery/1` 所需的 `checkMutualQuery` 和 `checkMutualProof`。当前锁定的 6.76.0 提供两项校验器。历史对照 6.72.0 缺两项，隔离登记报 `unsupported`，普通好友服务仍可用。此检查不需要对端地址、互认结果、授权、提示或业务交接。每次登记由宿主派生一个新 UUID，已有本机记录时拒绝重复登记。登记失败回收本次句柄，停止时取消在途操作和候选并撤回自己的记录。旧宿主会按好友流声明开放路由，因此不向生产清单加入该声明。
 
 生产没有启用好友发现。仅隔离清单通过 `optionalUses` 申请 `coda/packaged-access@1` 的 `accept-discovery` 试行组，供 B 经宿主受限入口转送本人发现请求。该组不能证明来历、互认、服务有效或授权。普通插件开流不能取得当次好友委托，隔离清单也未申请 `accept-use`。
 
@@ -370,7 +370,7 @@ C 用本机已验事实库的 `foldPair` 核当前轮次，用 `rootChannels` �
 
 完整档 B 的内部处理器仅受理已认证的 `incoming-discovery` 和 `incoming-use`。本人签给 B 的 `locate` 经独立验签和持久消费后只回本人同轮有效提示，空集表示暂不能确认，超过 16 条拒绝。其他请求只向已登记且与本人签名受众一致的 A 发一次。委托的查询串绑定完整原请求摘要，原文不变。B 验 A 签答后原样返回。两侧在关轮或失效时丢弃晚答，可能送达的写无可信结论只报 `unknown`。
 
-[C 与 B 的隔离发现实验](../../test/plugins/friends/packaged-cross-root.md#两端网关的隔离发现实验)在登记时显式装配 `discovery/1`。双方必须运行六流。C 只受理 `select` 和 `forward-discovery`，B 只受理 `hint` 和 `incoming-discovery`。两条 use 仍关闭。B 的定位须取得宿主本次核销的互认截止，等待、签答和首次读取均受此限，提示更早到期时签答随之缩短。本人证明仍消费至原请求截止。A 与 B 同机仍须有管理来历和当前机证。每条提示只表示该 A 可供定向发现，不能推断具体哪一行仍开放。仅向本人返回 `supported=false` 的候选，混入可用项、错档提示或错档失败答复整包拒绝。生产锁定的 6.72.0 不支持本次发现契约。
+[C 与 B 的隔离发现实验](../../test/plugins/friends/packaged-cross-root.md#两端网关的隔离发现实验)在登记时显式装配 `discovery/1`。双方必须运行六流。C 只受理 `select` 和 `forward-discovery`，B 只受理 `hint` 和 `incoming-discovery`。两条 use 仍关闭。B 的定位须取得宿主本次核销的互认截止，等待、签答和首次读取均受此限，提示更早到期时签答随之缩短。本人证明仍消费至原请求截止。A 与 B 同机仍须有管理来历和当前机证。每条提示只表示该 A 可供定向发现，不能推断具体哪一行仍开放。仅向本人返回 `supported=false` 的候选，混入可用项、错档提示或错档失败答复整包拒绝。实际工作进程仍缺与本次登记实例绑定的证据交接和受限开流能力，分机本人定位返回 409，生产发现保持关闭。
 
 仅在隔离的 `discovery/1` 装配中，B 向可信装配侧随登记交付本实例的 `source.list` 和 `source.lookup`。宿主按已核空间、双方根、轮次和 B 机钥列举或精确复核 A，独立核验证书、成员、期限和原租期信号。提示为深拷贝，登记失效后旧读口不再返回有效项。候选地址、普通请求和页面无法取得这些操作。见[同次登记联验](../../test/plugins/friends/packaged-cross-root.md#同次登记联验)。
 

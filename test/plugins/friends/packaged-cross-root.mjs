@@ -1,7 +1,7 @@
-// Opt in with the read-only backend and protocol archives in packaged-cross-root.md.
+// Opt in with the read-only backend and npm installs in packaged-cross-root.md.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -35,6 +35,12 @@ const { MAX_PROOF_BYTES, encodeWirePayload, sha256Body, signPersonProof } = awai
 const protocol = join(archive, 'node_modules/@coda-console/protocol');
 const { default: archived } = await import(join(protocol, 'package.json'), { with: { type: 'json' } });
 assert.equal(archived.name, '@coda-console/protocol');
+assert.equal(archived.version, manifest.dependencies[archived.name]);
+const legacyProtocol = join(archive, 'legacy/node_modules/@coda-console/protocol');
+const { default: legacyLock } = await import(join(archive, 'legacy/package-lock.json'), { with: { type: 'json' } });
+assert.equal(legacyLock.packages['node_modules/@coda-console/protocol'].integrity,
+  'sha512-OxIPgic8mt1Ra20xwGWUAuXJN8uURfx0eAra99EQkY75RLPHeABW5GQffmLx+cIrx/Gjbyu65qTimrZftZNd3Q==');
+const legacyWire = await import(join(legacyProtocol, 'friend-packaged-access-v1.mjs'));
 const codec = await import(join(protocol, 'friend-packaged-access-v1.mjs'));
 assert.equal(typeof codec.checkGatewayAddress, 'function');
 assert.equal(supportsProfile(codec, DISCOVERY), true);
@@ -101,9 +107,9 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
     if (id === 'friends') {
       cpSync(new URL('../../../plugins/friends/', import.meta.url), at, { recursive: true });
       const installed = join(at, 'node_modules/@coda-console/protocol');
-      if (!trial?.locked) {
+      if (trial?.legacy) {
         rmSync(installed, { recursive: true });
-        symlinkSync(protocol, installed);
+        cpSync(legacyProtocol, installed, { recursive: true });
       }
       writeFileSync(join(at, 'package.json'), JSON.stringify({ ...isolated, main: 'probe.mjs' }));
       writeFileSync(join(at, 'probe.mjs'), `
@@ -360,15 +366,14 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
       await m.probe('read', { kind });
       const from = createRequire(join(dir, 'friends/packaged.mjs'));
       const path = from.resolve('@coda-console/protocol/friend-packaged-access-v1');
-      const expected = trial?.locked ? join(dir, 'friends/node_modules/@coda-console/protocol') : protocol;
-      assert.equal(path, realpathSync(join(expected, 'friend-packaged-access-v1.mjs')));
+      assert.equal(path, join(realpathSync(dir), 'friends/node_modules/@coda-console/protocol/friend-packaged-access-v1.mjs'));
       m.installedWire = await import(path);
       const { url, ...checks } = await m.probe('protocol', {});
       assert.equal(fileURLToPath(url), path);
-      const mutual = trial?.locked ? 'undefined' : 'function';
-      assert.deepEqual(checks, { name: archived.name, version: trial?.locked ? '6.72.0' : archived.version, discovery: !trial?.locked,
+      const mutual = trial?.legacy ? 'undefined' : 'function';
+      assert.deepEqual(checks, { name: archived.name, version: trial?.legacy ? '6.72.0' : archived.version, discovery: !trial?.legacy,
         address: 'function', query: mutual, proof: mutual });
-      if (trial?.locked) {
+      if (trial?.legacy) {
         assert.deepEqual(service.protocols.list(KIND), []);
         assert.equal(m.live(), null);
         await assert.rejects(m.probe('start', {}), /unsupported/);
@@ -680,7 +685,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   b.service.packagedAccess.wire = { ...codec, checkGatewayAddress: undefined };
   await assert.rejects(handoff(c), /forbidden/);
   assert.equal(stored(c, c.key, b.key), undefined);
-  b.service.packagedAccess.wire = wire;
+  b.service.packagedAccess.wire = legacyWire;
   await assert.rejects(handoff(c), /forbidden/);
   assert.equal(stored(c, c.key, b.key), undefined);
   b.service.packagedAccess.wire = codec;
@@ -977,7 +982,7 @@ async function ordinaryRecord(sender, phase) {
 
 test('native host needs the current verifier and a membership watch on D', async t => {
   const term = new AbortController();
-  for (const verifier of [wire, { ...codec, checkReply: undefined }, codec]) {
+  for (const verifier of [legacyWire, { ...codec, checkReply: undefined }, codec]) {
     const trial = await trialReceiver(verifier, () => term.signal, verifier === codec ? {} : { watchMember: assert.fail });
     const d = await machine(t, '3', null, generateIdentity(), { native: true, start: trial.start });
     assert.deepEqual(await listing(d, d.root), []);
@@ -998,10 +1003,10 @@ function membership(other, available = () => true) {
 for (const split of [false, true]) for (const linked of ['C', 'B'])
 test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'), t => selection(t, linked, split));
 
-for (const locked of ['C', 'B', 'CB'])
-test('locked worker ' + locked + ' cannot enable discovery', t => selection(t, 'C', false, locked));
+for (const legacy of ['C', 'B', 'CB'])
+test('legacy worker ' + legacy + ' cannot enable discovery', t => selection(t, 'C', false, legacy));
 
-async function selection(t, linked, split, locked = '') {
+async function selection(t, linked, split, legacy = '') {
   const space = { name: 'r', members: [] };
   let connection = new AbortController(), certified = true, forwarding;
   const channel = new AbortController();
@@ -1011,7 +1016,7 @@ async function selection(t, linked, split, locked = '') {
     rounds: { current: (...args) => c.currentTerm?.(...args) }, ...split && membership(() => d, () => certified),
   });
   const c = await machine(t, '1', linked === 'C' ? 'to-b' : null, generateIdentity(), {
-    start: receiver.start, space, locked: locked.includes('C'),
+    start: receiver.start, space, legacy: legacy.includes('C'),
     assemble(service) {
       if (!split) return;
       service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
@@ -1021,7 +1026,7 @@ async function selection(t, linked, split, locked = '') {
   const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
     rounds: { current: (...args) => b.currentTerm?.(...args) } } });
   const b = await machine(t, '2', linked === 'B' ? 'to-c' : null, generateIdentity(), {
-    start: provider.start, locked: locked.includes('B'),
+    start: provider.start, legacy: legacy.includes('B'),
     assemble(service) {
       provider.location.startPackagedLocation(service.friends);
       service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
@@ -1114,7 +1119,7 @@ async function selection(t, linked, split, locked = '') {
     assert.deepEqual(await m.candidates(), []);
     noBusiness(m);
   }
-  if (locked) {
+  if (legacy) {
     await round(c, b);
     for (const m of [c, b]) {
       assert.equal((await observeRound(m)).roundId, m.roundId);
@@ -1132,7 +1137,7 @@ async function selection(t, linked, split, locked = '') {
     for (const m of [c, b]) {
       noDispatch(m);
       m.unchanged();
-      await ordinaryRecord(m, 'locked');
+      await ordinaryRecord(m, 'legacy');
       assert.equal(await m.current(), m.roundId);
     }
     return;

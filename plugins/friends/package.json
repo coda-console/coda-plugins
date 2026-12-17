@@ -876,6 +876,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.72.0"
+    "@coda-console/protocol": "6.76.0"
   }
 }

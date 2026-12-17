@@ -1,42 +1,45 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**隔离回环已验证 D=C 和 D≠C 两向无授权选路。同进程本人定位和发现已通过，实际工作进程的定位仍在 C 交接前被拒，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 合入后指定版](https://github.com/coda-console/coda-protocol/blob/bc70e3f0506543f270439d40abe9f228c3029785/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
+**隔离回环已验证 D=C 和 D≠C 两向无授权选路。同进程本人定位和发现已通过，实际工作进程的定位仍在 C 交接前被拒，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 合入版](https://github.com/coda-console/coda-protocol/blob/c88207228a939bc8737ffec33fb20956f1bba581/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
 
 ## 复现
 
 ### 当前交付归档复跑
 
-从插件仓根用 Node 24 和 zsh 运行。将 `BACKEND`、`PROTOCOL` 设为含下列提交的本地 Git 仓根。协议从 `880dd4ae` 顺延至 `bc70e3f0`（6.76.0），正式主线 6.73.0 与旧试行包同号异内容，不能替代。仅本项联验使用外仓归档。
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含指定提交的 backend Git 仓根。当前仓根测试和 friends 分别按锁安装 npm 正式包 `@coda-console/protocol@6.76.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
 ```sh
 (
   set -eo pipefail
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
-  proto="$d/node_modules/@coda-console/protocol"
-  mkdir -p "$proto" "$d/run"
-  git -C "$BACKEND" archive ebfebda464dd1484ff752f9e09f274372b549928 backend | tar -x -C "$d"
-  git -C "$PROTOCOL" archive bc70e3f0506543f270439d40abe9f228c3029785 | tar -x -C "$proto"
-  git archive HEAD package.json package-lock.json plugins/friends test/plugins/friends | tar -x -C "$d/run"
+  mkdir "$d/run" "$d/legacy"
+  git -C "$BACKEND" archive 2ecba7ccf34995e2944baba0064fa21a16f1d856 backend | tar -x -C "$d"
+  git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
+    tar -x -C "$d/legacy" --strip-components=2
+  git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
+  cp "$d/run/package.json" "$d/run/package-lock.json" "$d/"
+  for dir in "$d" "$d/legacy" "$d/backend" "$d/run" "$d/run/plugins/friends"; do
+    (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+  done
+  chmod -R a-w "$d/node_modules" "$d/backend"
   cd "$d/run"
-  npm ci --ignore-scripts --no-audit --no-fund
-  npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
-  (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
-  ln -s "$PWD/plugins/friends/node_modules/ajv" "$d/node_modules/ajv"
-  chmod -R a-w "$proto" "$d/backend"
-  export CODA_PACKAGED_ARCHIVE="$d"
+  export CODA_PACKAGED_ARCHIVE="$d" TMPDIR=/tmp
   node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
+  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read,route-startup}.test.mjs
+  node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
+  (cd "$d/backend" && node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
 )
 ```
 
-**修前**将上面的 `HEAD` 换成 `8ad12b58ce923335d7495ef6b6d119bf763a5d65`，在测试文件名前加 `--test-name-pattern='native mutual selection, link on C, D≠C'`。首个失败在选路前的 `c.register()`（原第 365 行），实得 6.76.0，写死期望 6.73.0，退出 1。地址、互认查询和签答校验器均存在，发现能力为 true。
+**修前**。在 `fda5873e` 仅换两份依赖和锁，跨根命令加 `--test-name-pattern='locked worker C cannot'`，退出 1。C 实际加载 6.76.0，两个互认校验器均存在，发现能力为 true，原断言仍按 6.72.0 期待缺失。地址单测也已越过能力检查，进入本机登记查询。
 
-**装配边界**。插件根、friends 和宿主按原锁安装 6.72.0。试行宿主直接加载归档 wire，试行 friends 副本单独链接该归档。测试从归档 package.json 读取期望版本并核包名，核对 C/B 宿主校验器同一性、每份安装的解析实路径及工作进程探针返回的路径、包名、版本、三个校验器和发现能力。协议探针只作断言。C/B 使用实际插件工作进程、SQLite 和 HTTP，回环节点、成员监视、双端安装核实及本机轮次与取消交接由隔离夹具提供。
+**装配边界**。backend 归档自身按锁解析 6.75.0。试行宿主从 `$d/node_modules` 注入 6.76.0 的校验器，向量也取自该包。正例工作进程保留 friends 本级安装，旧端只在临时副本替换协议目录。两版都用 `npm ci` 校验锁中摘要，旧锁摘要另在测试中核对。测试独立从各副本解析校验器，与本级文件路径、工作进程探针的模块 URL、包名、版本、三个校验器和发现能力交叉核对。C/B 使用实际插件工作进程、SQLite 和 HTTP，回环节点、成员监视、双端安装核实及本机轮次与取消交接由隔离夹具提供。
 
 **修后**同一组归档下 12 项全过，未跳过，退出 0。
 
 - C、B 两个 link 方向各自的 D=C、D≠C 首次选路均返回 200 并核验 Selected。分机 D 未安装 friends。无助手授权，互认期间助手查权、提示读取、业务派发均为零。关轮、断连和迟答对照通过。
-- 仅 C 旧、仅 B 旧、双旧均用原锁 6.72.0 作旧端，有地址校验器，缺两个互认校验器，登记报 unsupported。三组均无有效选路，授权账及修订不变，普通好友记录仍能双向收发和撤回。
+- 仅 C 旧、仅 B 旧、双旧均用历史锁 6.72.0 作旧端，有地址校验器，缺两个互认校验器，登记报 unsupported。三组均无有效选路，授权账及修订不变，普通好友记录仍能双向收发和撤回。
 
 **跨进程本人定位仍被拒绝**。两个分机用例中，C 核验并消费新签答后，`deliverForward` 缺绑定登记实例的一次证据交接及受限开流回调，报 `unsupported`。D 收到 409 `handler_error`，B 未收到本人正文。此项只验证拒绝，不计作发现成功。
 
