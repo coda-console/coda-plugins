@@ -259,13 +259,13 @@ for (const outcome of ['release', 'fail']) {
 // ends is how the child ended. A line of its own on stderr, READY, says the bridge has started and its signal handlers are
 // in place (a line, so that no error that mentions being ready is taken for it). The
 // managed accounts' lock library is loaded, as it is once a lock has been taken: its exit handlers listen for signals too.
+// From the plugin's own node_modules: without it (plugins/codex not installed) this file fails here, saying how to install it,
+// rather than every bridge below ending before it is ready.
+const lockLibrary = resolveFrom('codex', 'proper-lockfile');
 const bridgeDir = mkdtempSync(join(tmpdir(), 'codex-bridge-'));
 process.on('exit', () => rmSync(bridgeDir, { recursive: true, force: true }));
 const bridgeScript = join(bridgeDir, 'bridge.mjs');
 const READY = 'codex-bridge-test: ready';
-// From the plugin's own node_modules: without it (plugins/codex not installed) this file fails here, saying how to install it,
-// rather than every bridge below ending before it is ready.
-const lockLibrary = resolveFrom('codex', 'proper-lockfile');
 writeFileSync(bridgeScript, `
 import { runAccountBridge } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/agent/accounts.mjs', import.meta.url).pathname).href)};
 import { AppServer } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/scripts/app-server.mjs', import.meta.url).pathname).href)};
