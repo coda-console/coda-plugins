@@ -4,7 +4,6 @@ import { identiconPattern, identityTitles } from '@coda-console/protocol/accord'
 import { XS_A, XS_B, titleOf as identityTitle } from '../../helpers/accord-keys.mjs';
 import { encodeInvite, parseInvite } from '../../../plugins/friends/lib/friends.mjs';
 import { KIND_SESSION_READ_NOTICE, createSessionRead } from '../../../plugins/friends/lib/session-read.mjs';
-import { packagedNavigation } from '../../../plugins/friends/view/packaged-navigation.mjs';
 import qrcode from '../../../plugins/friends/view/vendor/qrcode.mjs';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 
@@ -57,7 +56,7 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       log.watches.push({ kind, cb });
       // 目录给出的现有记录先逐条交完（ADDED），watch 才返回；`records` 是有记录的机器。
       for (const owner of records) cb({ type: 'ADDED', entry: { owner, spec: { author: AUTHOR }, status: { friends: [] } } });
-      return watch ? watch(kind) : Promise.resolve({ dispose() {} });
+      return watch ? watch(kind, log) : Promise.resolve({ dispose() {} });
     },
     async list(kind) {
       log.lists.push(kind);
@@ -1868,12 +1867,19 @@ const THREE_WAYS = {
   'borrowed.list': byMachine({ b: { targets: [{ targetId: 't9', grant: 'bg', friend: FRIEND, channel: 'n2', label: '借来的 Claude', agent: 'claude-sdk', available: true, shareQuota: false }] }, default: { targets: [] } }),
 };
 
-const verifiedPerson = { supported: true, unrestrictedOwner: true, selfRoot: AUTHOR, providerRoot: FRIEND, activeRoundId: 'round1' };
+const verifiedPerson = { selfRoot: AUTHOR, providerRoot: FRIEND, activeRoundId: 'ab'.repeat(16) };
+const notifyNavigation = (log, hints) => log.handlers.find(([type]) => type === 'packagedNavigation')[1](hints);
+const tap = button => button.fire('click', { isTrusted: true });
+const activity = log => [log.sent.length, log.calls.length, log.queries.length, log.lists.length, log.watches.length];
+const packagedRequest = [{ view: 'friends', args: { packagedAccess: { providerRoot: FRIEND } } }, undefined];
 
 test('封装助手：本机没有好友插件，只有另一台同根 Mac 有通道；只点一次本页导航，不计入授权，拒绝后可再点', async t => {
-  t.mock.method(packagedNavigation, 'current', () => verifiedPerson);
   const pending = deferred(), args = { packagedAccess: { providerRoot: OTHER } };
-  const { page, log } = await open(t, { machines: [A, B], records: ['b'], args, openView: () => log.opens.length === 1 ? pending.promise : undefined });
+  const { page, log } = await open(t, { machines: [A, B], records: [], args,
+    watch: (kind, log) => {
+      assert.equal(kind, 'friends/machine@1');
+      notifyNavigation(log, [verifiedPerson]);
+    }, openView: () => log.opens.length === 1 ? pending.promise : undefined });
   feed(log, 'b', { friends: [PERSON('n2')] });
   tiles(page)[0].click();
   await flush();
@@ -1888,85 +1894,170 @@ test('封装助手：本机没有好友插件，只有另一台同根 Mac 有通
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
   assert.deepEqual(log.opens, []);
-  const activity = () => [log.sent.length, log.calls.length, log.queries.length, log.lists.length, log.watches.length];
-  const before = activity(), button = page.button('封装助手');
-  button.click();
-  button.click();
-  page.button('封装助手').click();
-  const request = [{ view: 'friends', args: { packagedAccess: { providerRoot: FRIEND } } }, undefined];
-  assert.deepEqual(log.opens, [request]);
+  const before = activity(log), button = page.button('封装助手');
+  button.click(); // 脚本点击
+  document.visibilityState = 'hidden';
+  tap(button);
+  document.visibilityState = 'visible';
+  assert.deepEqual(log.opens, []);
+  tap(button);
+  tap(button);
+  tabIn(page, detail, '模型').click();
+  assert.equal(page.button('封装助手').getAttribute('disabled'), '');
+  tap(page.button('封装助手'));
+  assert.deepEqual(log.opens, [packagedRequest]);
   pending.reject(new Error('拒绝'));
   await flush();
   assert.match(detail.textContent, /未能打开封装助手/);
-  assert.deepEqual(log.opens, [request]);
-  page.button('封装助手').click();
+  assert.deepEqual(log.opens, [packagedRequest]);
+  tap(page.button('封装助手'));
   await flush();
   assert.doesNotMatch(detail.textContent, /未能打开封装助手/);
-  assert.deepEqual(log.opens, [request, request]);
-  assert.deepEqual(activity(), before);
+  assert.deepEqual(log.opens, [packagedRequest, packagedRequest]);
+  assert.deepEqual(activity(log), before);
 });
 
-test('封装助手：通用 open 和外来 args、context 都不能启用入口', async t => {
-  const args = { packagedAccess: verifiedPerson };
+test('封装助手：只有普通通道和通用 open，外来 args、context 和普通消息都不能启用入口', async t => {
+  const args = { packagedAccess: verifiedPerson, packagedNavigation: [verifiedPerson] };
   const { page, log, detail } = await openPerson(t, { args, openView: () => {} });
   log.handlers.find(([type]) => type === 'context')[1]({ args });
+  page.reply({ type: 'packagedNavigation', name: 'packagedNavigation', value: [verifiedPerson] }, A);
   tabIn(page, detail, 'TA 授给我').click();
   assert.doesNotMatch(detail.textContent, /封装助手/);
   assert.deepEqual(log.opens, []);
 });
 
 test('封装助手：旧端没有 open 时不显示按钮', async t => {
-  t.mock.method(packagedNavigation, 'current', () => verifiedPerson);
-  const { page, detail } = await openPerson(t);
+  const { page, log, detail } = await openPerson(t);
+  notifyNavigation(log, [verifiedPerson]);
   tabIn(page, detail, 'TA 授给我').click();
   assert.doesNotMatch(detail.textContent, /封装助手/);
 });
 
-test('封装助手：缺能力、受限、未签或关轮、非本人根、换根再切回和证书失效都挡住旧按钮', async t => {
-  let snapshot = verifiedPerson;
-  t.mock.method(packagedNavigation, 'current', () => snapshot);
+test('封装助手：本机就是通道机，无助手授权；迟到的提示只刷新按钮，同值换证和关轮后不接旧点击或晚答', async t => {
+  const pending = deferred();
+  const { page, log } = await open(t, { openView: () => pending.promise });
+  feed(log, 'a', { friends: [PERSON('n1')] });
+  tiles(page)[0].click();
+  await flush();
+  const detail = scrims(page)[0], button = () => page.button('封装助手');
+  tabIn(page, detail, 'TA 授给我').click();
+  const incoming = tabIn(page, detail, 'TA 授给我'), before = activity(log);
+  assert.equal(button(), undefined);
+  assert.equal(incoming.textContent, 'TA 授给我0');
+  for (const replacement of [[verifiedPerson], [], [{ ...verifiedPerson, selfRoot: ME2 }]]) {
+    notifyNavigation(log, [verifiedPerson]);
+    const stale = button();
+    notifyNavigation(log, replacement);
+    if (replacement[0] !== verifiedPerson) {
+      assert.equal(button(), undefined);
+      notifyNavigation(log, [verifiedPerson]);
+    }
+    assert.ok(button() && !stale.isConnected);
+    tap(stale);
+  }
+  assert.deepEqual(log.opens, []);
+  tap(button());
+  assert.deepEqual(log.opens, [packagedRequest]);
+  notifyNavigation(log, [verifiedPerson]);
+  const fresh = button();
+  assert.equal(fresh.getAttribute('disabled'), null);
+  pending.reject(new Error('旧拒绝'));
+  await flush();
+  assert.equal(button(), fresh);
+  assert.doesNotMatch(detail.textContent, /未能打开封装助手/);
+  assert.equal(tabIn(page, detail, 'TA 授给我'), incoming);
+  assert.deepEqual(activity(log), before);
+  page.dispatch('pagehide');
+  tap(fresh);
+  assert.equal(button(), undefined);
+  assert.deepEqual(log.opens, [packagedRequest]);
+});
+
+test('封装助手：关闭重开详情丢弃旧请求，重开页面不继承原生提示', async t => {
+  const pending = deferred();
+  const { page, log, detail } = await openPerson(t, { openView: () => pending.promise });
+  notifyNavigation(log, [verifiedPerson]);
+  tabIn(page, detail, 'TA 授给我').click();
+  tap(page.button('封装助手'));
+  buttonIn(page, detail, '关闭').click();
+  tiles(page)[0].click();
+  tabIn(page, detail, 'TA 授给我').click();
+  pending.reject(new Error('旧拒绝'));
+  await flush();
+  assert.doesNotMatch(detail.textContent, /未能打开封装助手/);
+  assert.equal(page.button('封装助手').getAttribute('disabled'), null);
+  const reopened = await openPerson(t, { openView: () => {} });
+  tabIn(reopened.page, reopened.detail, 'TA 授给我').click();
+  assert.doesNotMatch(reopened.detail.textContent, /封装助手/);
+});
+
+test('封装助手：只剩待撤销授权的个人详情不显示入口', async t => {
+  const { page, log } = await open(t, { machines: [B], grants: () => ({ grants: [v2Grant('g1')] }), openView: () => {} });
+  notifyNavigation(log, [verifiedPerson]);
+  tiles(page)[0].click();
+  await flush();
+  const detail = scrims(page)[0];
+  assert.match(detail.textContent, /无好友连接/);
+  tabIn(page, detail, 'TA 授给我').click();
+  assert.doesNotMatch(detail.textContent, /封装助手/);
+});
+
+test('封装助手：整份替换，非法字段、歧义、混根、错人均不保留旧提示', async t => {
   const { page, log, detail } = await openPerson(t, { openView: () => {} });
-  const incoming = () => tabIn(page, detail, 'TA 授给我').click();
-  for (const invalid of [{ supported: false }, { unrestrictedOwner: false }, { activeRoundId: null }, { selfRoot: ME2 }, { providerRoot: OTHER }]) {
-    snapshot = { ...verifiedPerson };
-    incoming();
+  tabIn(page, detail, 'TA 授给我').click();
+  const other = { ...verifiedPerson, providerRoot: OTHER };
+  for (const invalid of [null, verifiedPerson, [other], [verifiedPerson, null], [verifiedPerson, verifiedPerson],
+    [verifiedPerson, { ...verifiedPerson, activeRoundId: '1'.repeat(32) }], [verifiedPerson, { ...other, selfRoot: ME2 }],
+    [{ ...verifiedPerson, selfRoot: FRIEND }], [verifiedPerson, { selfRoot: AUTHOR, providerRoot: OTHER }],
+    ...[{ supported: true }, { unrestrictedOwner: true }, { activeRoundId: 'AB'.repeat(16) }, { activeRoundId: 'abc' },
+      { activeRoundId: [verifiedPerson.activeRoundId] }, { selfRoot: 'bad' }, { providerRoot: 'bad' }]
+      .map(fields => [verifiedPerson, { ...other, ...fields }])]) {
+    notifyNavigation(log, [verifiedPerson]);
     const old = page.button('封装助手');
-    snapshot = { ...verifiedPerson, ...invalid };
-    old.click();
-    incoming();
+    notifyNavigation(log, invalid);
+    tap(old);
     assert.doesNotMatch(detail.textContent, /封装助手/);
   }
-  snapshot = verifiedPerson;
-  incoming();
-  const stale = page.button('封装助手');
-  snapshot = { ...verifiedPerson };
-  stale.click();
+  assert.deepEqual(log.opens, []);
+});
+
+test('封装助手：本人根须与无冲突的个人通道相符，裸绑定不够', async t => {
+  const { page, log, detail } = await openPerson(t, { openView: () => {} });
+  tabIn(page, detail, 'TA 授给我').click();
+  notifyNavigation(log, [verifiedPerson]);
+  feed(log, 'b', { friends: [PERSON('n2')] }, ME2);
+  const old = page.button('封装助手');
+  feed(log, 'a', { friends: [{ ...PERSON('n1'), conflict: true }] });
+  tap(old);
+  assert.doesNotMatch(detail.textContent, /封装助手/);
+  feed(log, 'a', { friends: [PERSON('n1')] });
   feed(log, 'b', { friends: [] });
   const beforeExpiry = page.button('封装助手');
   feed(log, 'a', { friends: [{ ...PERSON('n1'), certified: false }] });
-  beforeExpiry.click();
+  tap(beforeExpiry);
   assert.doesNotMatch(detail.textContent, /封装助手/);
   assert.deepEqual(log.opens, []);
 });
 
 test('封装助手：同一节点换人，旧点击和晚到拒绝不落到新好友，关闭后不导航', async t => {
   const pending = deferred(), other = { ...verifiedPerson, providerRoot: OTHER };
-  t.mock.method(packagedNavigation, 'current', root => root === FRIEND ? verifiedPerson : other);
   const { page, log, detail } = await openPerson(t, { openView: () => pending.promise });
+  notifyNavigation(log, [verifiedPerson, other]);
   tabIn(page, detail, 'TA 授给我').click();
   feed(log, 'b', { friends: [] });
-  page.button('封装助手').click();
+  tap(page.button('封装助手'));
   const old = page.button('封装助手');
   feed(log, 'a', { friends: [{ ...PERSON('n1'), author: OTHER }] });
   pending.reject(new Error('拒绝'));
   await flush();
-  old.click();
+  tap(old);
   assert.doesNotMatch(detail.textContent, /未能打开封装助手/);
   const next = page.button('封装助手');
   assert.equal(next.getAttribute('disabled'), null);
   buttonIn(page, detail, '关闭').click();
-  next.click();
-  assert.deepEqual(log.opens, [[{ view: 'friends', args: { packagedAccess: { providerRoot: FRIEND } } }, undefined]]);
+  tap(next);
+  assert.deepEqual(log.opens, [packagedRequest]);
 });
 
 test('a person on two machines has one detail: 我授给 TA and TA 授给我 each list sessions, Agents and remote-exec machines as uniform rows with type, holder, scope, status and where the grant lives; the type filter narrows them', async t => {
