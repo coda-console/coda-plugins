@@ -17,9 +17,9 @@ function requireThat(ok, code = 'forbidden') {
   if (!ok) throw failure(code);
 }
 
-function supports(record, id, machine, streams, kind = KIND) {
+function supports(record, id, machine, streams, profile, kind = KIND) {
   return isUuid(id) && record?.kind === kind && isUuid(record.id) && record.owner === id && record.machine === machine
-    && record.profile === PROFILE && record.enabled === true
+    && record.profile === profile && record.enabled === true
     && streams.every(name => record.streams?.[name]?.shape === 'http' && record.streams[name].subprotocol === 'friend-packaged-access/1');
 }
 
@@ -30,12 +30,12 @@ function activeRound(facts, root, peer, machine, request) {
 }
 
 // B 也用同一份认证绑定、实际记录及流版本判断。开流能力只在出站侧要求。
-export function matchesPeer({ node, mode, linkId, scope, peerNode, machine, bound, author }, peer, local, streams) {
+export function matchesPeer({ node, mode, linkId, scope, peerNode, machine, bound, author }, peer, local, streams, profile = PROFILE) {
   if (bound !== true || !peerNode || !scope || scope === '.' || scope === '..' || (mode === 'node' ? node !== 'node:' + peerNode
     : mode !== 'link' || !linkId || node !== 'link:' + linkId)) return false;
   return peer?.mutual === true && peer.online === true && peer.channel === node && peer.scope === scope
     && peer.endpoint === peerNode && peer.machine === machine && peer.root === author
-    && peer.localKey === local.key && peer.localRoot === local.root && supports(peer.record, peer.id, machine, streams);
+    && peer.localKey === local.key && peer.localRoot === local.root && supports(peer.record, peer.id, machine, streams, profile);
 }
 
 export const isWrite = action => ['create', 'send', 'apply', 'view-open', 'view-close'].includes(action);
@@ -52,7 +52,7 @@ export function receiverPaths({ source, local, members, accord, peers }, facts, 
     && (source.id === local.id) === (source.key === c));
   requireThat(isAuthor(r) && isAuthor(c) && accord.spec.author === r
     && certificate?.active === true && certificate.root === r && certificate.key === c);
-  requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, INBOUND)
+  requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, INBOUND, PROFILE)
     && stream.id === local.record.id, 'unsupported');
   const channels = rootChannels(friends, request.p);
   const p = channels[0]?.author;
@@ -140,7 +140,7 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
         requireThat(!signal.aborted, 'cancelled');
       }
       current();
-      const packet = protocol.decodeStream(stream, await readEntity(stream, signal));
+      const packet = protocol.decodeStream({ ...stream, profile: PROFILE }, await readEntity(stream, signal));
       const { request, owner } = packet, select = stream.name === 'select';
       current();
       const paths = receiverPaths(evidence, facts, stream, request);
@@ -158,7 +158,7 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
         && one.expected.b === previous.b) ?? eligible[0];
       const { peer, expected } = path;
       signal = AbortSignal.any([signal, path.signal]);
-      protocol.checkForward(packet, stream.name, expected, time);
+      protocol.checkForward(packet, stream.name, { ...expected, profile: PROFILE }, time);
       const cCert = evidence.local.cert, bCert = peer.cert;
       deadline = Math.min(deadline, owner.exp, cCert.until, bCert.until);
       clearTimeout(timer);
@@ -188,7 +188,7 @@ export function createPackagedReceiver({ protocol, facts, signSelected, now = Da
         protocol.checkReply(reply, request, now());
         success = !reply.result.error;
       } else {
-        protocol.decode('Failure', body);
+        requireThat(protocol.decode('Failure', body).profile === PROFILE, 'unsupported');
         if (uncertainWrite) throw failure('unknown');
       }
       current();

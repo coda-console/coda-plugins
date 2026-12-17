@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import * as protocol from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import * as friends from './main.mjs';
-import { createPackagedProvider } from './lib/packaged-provider.mjs';
-import { createPackagedReceiver, INBOUND, KIND, requireThat } from './lib/packaged-receiver.mjs';
+import { createPackagedProvider, DISCOVERY } from './lib/packaged-provider.mjs';
+import { createPackagedReceiver, INBOUND, KIND, PROFILE, requireThat } from './lib/packaged-receiver.mjs';
 
 export function contributions(base) {
   return { ...base, protocols: [...base.protocols, records.gateway],
@@ -13,12 +13,12 @@ export function contributions(base) {
 }
 
 // 每次登记独占六个处理器；宿主按本次随机 key 派生记录 UUID。旧实例只能撤自己的 key。
-async function register(coda, facts, { evidenceFor, signSelected, signLocated, consumeLocate } = {}) {
+async function register(coda, facts, { profile, evidenceFor, signSelected, signLocated, consumeLocate } = {}) {
   const ref = { kind: KIND, key: randomUUID() };
   const end = new AbortController(), handles = [];
   let record;
   const receiver = createPackagedReceiver({ protocol, facts, signSelected });
-  const provider = createPackagedProvider({ protocol, facts, signLocated, consumeLocate });
+  const provider = createPackagedProvider({ protocol, facts, profile, signLocated, consumeLocate, registration: end.signal });
   function handler(name) {
     const inbound = INBOUND.includes(name);
     const receive = inbound ? receiver : provider;
@@ -28,8 +28,11 @@ async function register(coda, facts, { evidenceFor, signSelected, signLocated, c
       requireThat(!name.endsWith('-use'), 'unsupported');
       // 普通 ctx 没有当次宿主证据。定位、互认预检由宿主截获，不能从正文或 caller 补证。
       requireThat(ctx.signal instanceof AbortSignal && !ctx.signal.aborted && typeof evidenceFor === 'function');
+      requireThat((profile === PROFILE || (!inbound && profile === DISCOVERY))
+        && typeof protocol.checkMutualQuery === 'function', 'unsupported');
       const evidence = evidenceFor(request, ctx);
-      requireThat(evidence?.source?.origin === origin && evidence.local?.record?.id === record.id);
+      requireThat(evidence?.source?.origin === origin && evidence.local?.record?.id === record.id
+        && evidence.local.id === record.owner);
       requireThat(evidence.signal instanceof AbortSignal && !evidence.signal.aborted);
       const signal = AbortSignal.any([end.signal, ctx.signal]);
       const { method, headers, body } = request, { pathname, search } = new URL(request.url);

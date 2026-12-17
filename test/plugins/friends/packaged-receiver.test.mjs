@@ -246,6 +246,15 @@ test('receive 验签失败或已关轮时零转送', async t => {
   assert.equal(y.calls.length, 0);
 });
 
+test('完整档 C 只透传同档 Failure', async t => {
+  const body = { v: 1, profile, error: 'forbidden', effects: 'none' };
+  const x = receiver(t, { respond: () => new Response(JSON.stringify(body), { status: 403, headers }) });
+  const send = () => x.send('forward-discovery', x.action('locate'));
+  assert.deepEqual(await (await send()).json(), body);
+  body.profile = 'discovery/1';
+  await assert.rejects(send(), /unsupported/);
+});
+
 for (const [cause, controls] of [
   ['断流', { respond: () => json(new ReadableStream({ start(out) { out.error(new Error('offline')); } })) }],
   ['非 200', { respond: () => new Response(JSON.stringify({ v: 1, profile, error: 'conflict', effects: 'none' }), { status: 409, headers }) }],
@@ -328,6 +337,7 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
   const deps = { protocol, facts, consumeLocate, signLocated, now: () => time };
   const receive = createPackagedProvider(deps);
   function enter(name, value, ev = inbound, options = {}) {
+    if (ev === inbound) ev = { ...ev, source: { consumedRequestHash: protocol.digest(value), ...ev.source } };
     return receive({ kind, id: local.record.id, name, method: 'POST', suffix: '', search: '',
       headers: new Headers(headers), body: json(JSON.stringify(value)).body,
       signal: new AbortController().signal, ...options }, ev);
@@ -347,10 +357,20 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
     signLocated, consumeLocate, enter, hint, register, request, send, locate, tick: ms => time += ms };
 }
 
+test('旧校验器不能装配 discovery，未知档不能回退', async t => {
+  const x = pair(t);
+  for (const profile of ['discovery/1', 'unknown']) {
+    const receive = createPackagedProvider({ ...x.deps, profile });
+    await assert.rejects(receive({ name: 'hint' }, x.management), /unsupported/);
+  }
+});
+
 test('B 只收管理侧同空间登记，错成员、机器、记录、锚、签名或轮次均不留提示', async t => {
   for (const change of [
     x => x.management.source.origin = 'plugin', x => x.management.members = [], x => x.member.space = 'elsewhere',
     x => x.member.root = r, x => x.member.key = b, x => x.member.record.id = randomUUID(),
+    x => x.management.members.push({ ...x.member, id: randomUUID() }),
+    x => x.management.members.push({ ...x.member, key: key('7') }),
     x => x.management.leaseSignal = undefined, x => x.hint.sig = 'bad',
     x => x.hint.b = key('5'), x => x.hint.roundId = graph.rounds.y, x => x.hint.exp = 1000,
   ]) {
@@ -399,6 +419,7 @@ test('到期、断连或换根再切回都须重新登记', async t => {
 
 test('B 拒绝自报、跨人、裸机器、错轮、错受众与通道失效，零签答零转送', async t => {
   for (const change of [
+    x => x.inbound.source.consumedRequestHash = undefined, x => x.inbound.source.consumedRequestHash = 'other',
     x => x.inbound.source.origin = 'plugin', x => delete x.friend.rootAuthor, x => x.friend.bindingAuthor = key('7'),
     x => x.channel.certified = false, x => x.channel.conflict = true, x => x.inbound.peer.endpoint = 'other',
     x => x.inbound.peer.mutual = false, x => x.inbound.peer.scope = 'other', x => x.inbound.peer.cert = { until: 0 },

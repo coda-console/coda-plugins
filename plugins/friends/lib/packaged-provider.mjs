@@ -7,7 +7,9 @@ import {
   matchesPeer, isWrite, readEntity, readResponse,
 } from './packaged-receiver.mjs';
 
+export const DISCOVERY = 'discovery/1';
 const streams = ['hint', ...OUTBOUND];
+const gatewayStreams = [...INBOUND, ...streams];
 const accept = ['accept-discovery', 'accept-use'];
 const index = ({ r, p, roundId, b }, space) => JSON.stringify([space, r, p, roundId, b]);
 
@@ -79,29 +81,35 @@ function directory(now) {
   return { register, lookup, list };
 }
 
-function holder({ source, members, local, leaseSignal }, hint) {
-  const member = members.find(one => one.id === source.id);
+function holder({ source, members, local, leaseSignal }, hint, profile) {
+  const matches = members.filter(one => one.id === source.id || one.key === source.key);
+  const [member] = matches;
   requireThat(source.origin === 'holder-management' && isUuid(source.id) && isAuthor(source.key)
-    && member?.key === source.key && member.root === local.root && source.root === local.root
-    && member.space === local.space && source.space === local.space && member.enabled === true && member.profile === PROFILE
+    && matches.length === 1 && member.id === source.id && member.key === source.key
+    && member.root === local.root && source.root === local.root
+    && member.space === local.space && source.space === local.space && member.enabled === true && member.profile === profile
     && (member.id === local.id) === (member.key === local.key) && member.key === hint.a
     && ![local.root, hint.r].includes(member.key) && leaseSignal instanceof AbortSignal && !leaseSignal.aborted);
   requireThat(member.record?.id === member.id
-    && supports(member.record, member.id, member.key, accept, 'coda/packaged-access@1'), 'unsupported');
+    && supports(member.record, member.id, member.key, accept, profile, 'coda/packaged-access@1'), 'unsupported');
   return member;
 }
 
-function incoming({ source, peer, local, accord }) {
-  requireThat(source.origin === 'friend');
+function incoming({ source, peer, local, accord }, profile, requestHash) {
+  // 仅 evidenceFor 从宿主取回本次绑定已验且一次消费的 H(Request)，不接受请求头或 caller 补证。
+  requireThat(source.origin === 'friend' && source.consumedRequestHash === requestHash);
   const { friend } = source, { rootAuthor: r, machine: c } = friend;
   requireThat(isAuthor(r) && isAuthor(c) && friend.author === r && friend.bindingAuthor === r
     && peer.channel === friend.channel && peer.scope === friend.scope
-    && rootChannels(accord.status.friends, r).some(channel => channel.machine === c && matchesPeer(channel, peer, local, INBOUND)));
+    && rootChannels(accord.status.friends, r).some(channel => channel.machine === c
+      && matchesPeer(channel, peer, local, profile === DISCOVERY ? gatewayStreams : INBOUND, profile)));
   return { friend, r, c };
 }
 
-export function createPackagedProvider({ protocol, facts, consumeLocate, signLocated, now = Date.now }) {
-  const supported = typeof consumeLocate === 'function' && typeof signLocated === 'function'
+export function createPackagedProvider({ protocol, facts, profile = PROFILE, registration, consumeLocate, signLocated, now = Date.now }) {
+  const discovery = profile === DISCOVERY;
+  const supported = (profile === PROFILE || (discovery && typeof protocol?.checkMutualQuery === 'function'))
+    && typeof consumeLocate === 'function' && typeof signLocated === 'function'
     && ['decodeStream', 'decode', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming',
       'checkTarget', 'checkReply', 'delegationTarget'].every(name => typeof protocol?.[name] === 'function');
   const hints = directory(now);
@@ -113,18 +121,20 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
     const expire = () => end.abort();
     let timer = setTimeout(expire, 30000);
     try {
-      requireThat(supported && streams.includes(stream.name), 'unsupported');
+      requireThat(supported && streams.includes(stream.name) && !(discovery && stream.name === 'incoming-use'), 'unsupported');
       const { local, accord, peer, leaseSignal } = evidence;
       const { root: p, key: b, space } = local, { certificate, blocked } = accord.status;
-      requireThat(stream.kind === KIND && stream.id === local.record.id && supports(local.record, local.id, b, streams), 'unsupported');
+      requireThat(stream.kind === KIND && stream.id === local.record.id
+        && supports(local.record, local.id, b, discovery ? gatewayStreams : streams, profile), 'unsupported');
       requireThat(space && isAuthor(p) && isAuthor(b) && b !== p && accord.spec.author === p
         && certificate?.active === true && certificate.root === p && certificate.key === b);
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       signal.throwIfAborted();
       const bytes = await readEntity(stream, signal);
-      const request = protocol.decodeStream(stream, bytes), hint = stream.name === 'hint';
-      const member = hint ? holder(evidence, request) : null;
-      const { r, c, friend } = hint ? { r: request.r } : incoming(evidence);
+      const request = protocol.decodeStream({ ...stream, profile }, bytes), hint = stream.name === 'hint';
+      const member = hint ? holder(evidence, request, profile) : null;
+      const requestHash = protocol.digest(request);
+      const { r, c, friend } = hint ? { r: request.r } : incoming(evidence, profile, requestHash);
       requireThat(isAuthor(r) && r !== p && r !== b && !blocked.some(row => [p, b, r, member?.key ?? c].includes(row.author)));
       const round = activeRound(facts, p, r, c, request);
       const { roundId } = round;
@@ -137,16 +147,21 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
       }
       const json = value => new Response(protocol.canonical(value), { headers: JSON_HEADERS });
       if (hint) {
-        protocol.checkHint(request, { r, p, roundId, b, a: member.key }, time);
-        const hintHash = protocol.digest(request);
+        protocol.checkHint(request, { profile, r, p, roundId, b, a: member.key }, time);
+        if (discovery) {
+          const cert = protocol.canonical(request.aCert);
+          requireThat(member.cert && protocol.canonical(member.cert) === cert);
+          if (member.id === local.id) requireThat(protocol.canonical(local.cert) === cert);
+        }
         const until = Math.min(request.exp, local.cert.until);
         current();
         requireThat(now() < until && !leaseSignal.aborted);
-        hints.register(request, hintHash, member.id, space, AbortSignal.any([leaseSignal, round.signal]), until);
-        return json({ v: 1, profile: PROFILE, hintHash });
+        const lease = AbortSignal.any([leaseSignal, round.signal, ...(registration ? [registration] : [])]);
+        hints.register(request, requestHash, member.id, space, lease, until);
+        return json({ v: 1, profile, hintHash: requestHash });
       }
 
-      const expected = { r, p, roundId, b, c, space, friend, stream: stream.name, search: stream.search };
+      const expected = { profile, r, p, roundId, b, c, space, friend, stream: stream.name, search: stream.search };
       protocol.checkCert(peer.cert, r, c, time);
       protocol.checkIncoming(request, stream.name, expected, time);
       deadline = Math.min(deadline, local.cert.until, peer.cert.until, request.exp);
@@ -169,7 +184,7 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
         const offers = hints.list(expected, blocked);
         const stop = AbortSignal.any([signal, ...offers.map(one => one.end.signal)]);
         const answer = {
-          v: 1, profile: PROFILE, r, audience: b, generation: null, requestHash: protocol.digest(request),
+          v: 1, profile, r, audience: b, generation: null, requestHash,
           result: { action: 'locate', data: { hints: offers.map(one => one.hint) } },
           iat: now(), exp: Math.min(deadline, ...offers.map(one => one.until)),
         };
@@ -186,6 +201,8 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
       requireThat(!blocked.some(row => row.author === offer.hint.a));
       requireThat(typeof evidence.openAccept === 'function', 'unsupported');
       const { record, name, method, suffix, search } = protocol.delegationTarget(request, offer.id);
+      if (discovery)
+        protocol.checkTarget(request, { ...expected, audience: offer.hint.a, stream: name, search }, now());
       const stop = AbortSignal.any([signal, offer.end.signal]);
       const response = await wait(stop, () => {
         requireThat(now() < offer.until, 'unconfirmed');
@@ -198,7 +215,7 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
       const { status, body } = await readResponse(response, stop);
       if (status === 200) protocol.checkReply(protocol.decode('Reply', body), request, now());
       else {
-        protocol.decode('Failure', body);
+        requireThat(protocol.decode('Failure', body).profile === profile, 'unsupported');
         if (uncertainWrite) throw failure('unknown');
       }
       current();
