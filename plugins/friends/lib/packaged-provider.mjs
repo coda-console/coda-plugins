@@ -4,7 +4,7 @@ import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
 import {
   KIND, PROFILE, DISCOVERY, gatewayStreams, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
-  currentMember, supportsProfile, matchesPeer, isWrite, readEntity, readResponse, discoveryResponse,
+  currentMember, supportsProfile, matchesChannel, matchesPeer, isWrite, readEntity, readResponse, discoveryResponse,
 } from './packaged-receiver.mjs';
 
 const streams = ['hint', ...OUTBOUND];
@@ -98,15 +98,24 @@ function incoming({ source, peer, local, accord, endpoint }, profile, requestHas
   const { friend } = source, { rootAuthor: r, machine: c } = friend;
   requireThat(isAuthor(r) && isAuthor(c) && friend.author === r && friend.bindingAuthor === r
     && peer.channel === friend.channel && peer.scope === friend.scope);
-  const matches = channel => channel.machine === c && matchesPeer(channel, peer, local, gatewayStreams, profile);
   if (profile !== DISCOVERY) {
+    const matches = channel => channel.machine === c && matchesPeer(channel, peer, local, gatewayStreams, profile);
     requireThat(rootChannels(accord.status.friends, r).some(matches));
     return { friend, r, c };
   }
-  requireThat(typeof endpoint === 'string' && endpoint && peer.recordId === peer.record.id
+  // 宿主已核 C 签名挑战中的服务和网关，按本连接、登记实例和请求唯一核销。B 只持有本侧绑定。
+  requireThat(isUuid(peer.id) && isUuid(peer.recordId) && peer.machine === c
+    && typeof endpoint === 'string' && endpoint && typeof peer.endpoint === 'string' && endpoint !== peer.endpoint
     && peer.author === r && peer.rootAuthor === r && peer.bindingAuthor === r && ![local.root, local.key, r].includes(c));
-  const binding = { node: friend.channel, check: channel => matches(channel) && channel.until === peer.cert.until };
-  return { friend, r, c, binding };
+  // 附带的对端投影只能增加约束，等待和首读时也须完整一致。
+  const projected = ['mutual', 'online', 'localKey', 'localRoot', 'root', 'record'].some(key => Object.hasOwn(peer, key));
+  function check(channel) {
+    if (projected) requireThat(peer.mutual === true && peer.online === true && peer.localKey === local.key
+      && peer.localRoot === local.root && peer.root === r && peer.recordId === peer.record?.id
+      && supports(peer.record, peer.id, c, gatewayStreams, profile));
+    return matchesChannel(channel, peer, r) && channel.until === peer.cert.until;
+  }
+  return { friend, r, c, binding: { node: friend.channel, check } };
 }
 
 export function createPackagedProvider({ protocol, facts, profile = PROFILE, registration, consumeLocate, signLocated, now = Date.now }) {

@@ -4,7 +4,7 @@
 
 ## 复现
 
-当前跨根文件用下方[首次选路](#首次选路)的独立归档。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
+当前复跑见 [B 接收本次核销交接](#b-接收本次核销交接)。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
 
 在 plugins 仓根使用 Node 24 和 zsh。根测试和 friends 分别按锁文件安装正式 npm 包 `@coda-console/protocol@6.72.0`。实验通过包导出的 `friend-packaged-access-v1`、`schemas/friend-packaged-access/records-v1.json` 和 `vectors/friend-packaged-location-v1.json` 加载校验器、记录 Schema 和定位向量。
 
@@ -15,6 +15,67 @@ npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
 node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read}.test.mjs
 node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
 ```
+
+### B 接收本次核销交接
+
+插件起点 `339316bbf349cc02b8ee049cf226fd9d4db0f51c`。先跑文首定向命令。按[首次选路](#首次选路)准备临时目录，**只将宿主提交换成 `8f6bf4bf905871d62cae26175bf67f16802df0e5`**，协议仍取 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844`。工作进程选路和扫码命令不变。在同一个子 shell 退出前从仓根追加下段。新版宿主已有两端登记，勿加载历史 `packaged-locate.mjs`。
+
+```sh
+  export CODA_TEST_PACKAGED_PROTOCOL="$proto" CODA_TEST_PACKAGED_PLUGINS="$d"
+  git archive HEAD plugins/friends/{lib,main.mjs,packaged.mjs,package.json} | tar -x -C "$d"
+  # C 复制目录后需创建依赖链接并清理副本，只把归档文件设为只读。
+  find "$d/plugins" -type f -exec chmod a-w {} +
+  four() (
+    cd "$d/backend"
+    TMPDIR=/tmp node test/runner.mjs "$@" test/friend-four-machine.test.mjs
+  )
+  native='native start-discovery via the archived receiver'
+  four --test-name-pattern="$native"
+  cat > "$d/without.mjs" <<'EOF'
+import { registerHooks } from 'node:module';
+registerHooks({ load(url, context, next) {
+  const loaded = next(url, context);
+  if (!url.endsWith('/test/friend-four-machine.test.mjs')) return loaded;
+  const original = loaded.source.toString();
+  const source = original.replace(/      Object.assign\(peer, \{ mutual:.*\n *online: .*record: receiverRecord \}\);/,
+    "      assert.equal(peer.record, undefined);")
+    .replace('const original = gatewayHost', "const reads = ['list', 'lookup'].map(k => t.mock.method(provider.source, k));\n  const original = gatewayHost")
+    .replace("gatewayHost['forward-discovery'] = original;", "assert.deepEqual(reads.map(f => f.mock.callCount()), [0, 0]);\n  $&");
+  if (!source.includes('assert.equal(peer.record, undefined)') || !source.includes('reads.map(f => f.mock.callCount())'))
+    throw Error('fixture changed');
+  return { ...loaded, source };
+} });
+EOF
+  four --import "$d/without.mjs" --test-name-pattern="$native|mutual discovery from a native route to the provider node"
+  (cd "$proto" && node --test test/friend-packaged-discovery.test.mjs)
+  # 另开向量副本，只有这里额外导出 graphSync。四机 C/B 使用原模块。
+  v="$d/vectors"
+  mkdir -p "$v/plugins/friends" "$v/test/plugins/friends"
+  cp -R "$d/backend" "$v/"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$v/plugins/friends/"
+  printf '\nexport { graphSync };\n' >> "$v/plugins/friends/main.mjs"
+  cp -R "$v/plugins/friends" "$v/plugins/receiver"
+  cp test/plugins/friends/packaged-{discovery,holder}.mjs "$v/test/plugins/friends/"
+  (cd "$v" && node --test test/plugins/friends/packaged-discovery.mjs)
+  (cd "$v" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
+```
+
+**起点对照**。另开临时目录，插件归档用上述起点替换 HEAD。默认四机两例先通过。分别复现时，只跑 `four --import "$d/without.mjs" --test-name-pattern='native start-discovery .* with A=B'`。把钩子第一处替换串改为 `"      if (JSON.parse(raw).command.action !== 'locate') $&"`，第二次将 locate 改为 discover，让前置定位仍走原夹具。两次均退出 1，分别在原测试第 2674 行的空定位、第 2715 行的首次发现收到 409 handler_error。只在内存中的测试副本去掉目标动作的补值，B 收到的 peer 有 author、bindingAuthor、rootAuthor、machine、channel、scope、endpoint、cert、id 和 recordId。两次都在插件 `incoming` 读取不存在的 `peer.record.id` 时失败。即便跳过这一行，原 `matchesPeer` 还要求另一进程的实记录和在线投影。
+
+| 位置 | 已核依据与失效边界 |
+| --- | --- |
+| C、B 宿主 | 各自 `localGateway` 核本机唯一 friends 实登记、目录原件、修订、六流和两条好友流。各自重读认证绑定、机证、封禁、实际端点、定向地址和双签。B 从原连接核来机与路径，验 C 签名挑战的 sender、两端记录与反向端点、范围、证书、轮次及期限。C 验 B 签答后消费 pending。B 的 `remember` 监视连接、登记实例和快照。撤回、换证、关轮、断线、重登或到期即失效。 |
+| B 宿主交接 | `incomingRequest` 重验本人原文，在同一连接、当前快照和 H(Request) 下唯一命中并取走签答。歧义、重放或超过短截止拒绝。locate 已由 `consumeDiscovery` 提交本人证明才交插件，插件尚未确认消费或签答。discover 已按受众查提示，尚未委托，最终证明由 A 消费。 |
+| B 登记处理器 | 只认本次 Request 的一次性 `evidenceFor`。核原文摘要、本机 owner 和网关六流、来机两份身份、UUID、证书、两端端点非空且不同。本机订阅经 `allowsIncoming` 复核锚、封禁、唯一通道、范围、对端节点、机钥和任期，图谱核当前轮次。C 的实记录、服务号对应关系和 B 端点实值由上游宿主核定，B 插件没有第二份独立原件。附加六字段投影必须完整一致。沿用较短截止、登记和连接取消、轮次与提示信号，等待及首读再核。 |
+| 最终答复 | 插件执行 `checkIncoming` 和 `checkTarget`。定位只向宿主确认原消费键，宿主重建答复、逐条复验提示后限签一次。发现只按有效提示向唯一 A 交原文，宿主核目标、路径、摘要和单次委托，A 重核原账。 |
+
+**本次结果**。Node 24.21.0。用各目录的 `require.resolve('@coda-console/protocol/friend-packaged-access-v1')` 核对，仓根、friends、实际工作进程和 backend 自身解析 6.72.0。归档校验器、同进程 B 和 C 副本及向量用 6.73.0，Ajv 8.20.0。好友定向 267 例、页面 32 例、普通扫码 1 例、协议 5 例、两端向量 69 例和持有机 1 例通过。
+
+- 默认双归档仍通过 2 例。去掉 B 补值的 A=B、B→A 和独立 node 共 3 例通过。只互认时 list、lookup 均零调用。D 和 D=C 逐次验签，先定位为空，两行只开一行，定位一份提示，发现仅一条 `supported=false`。A=B 扣住已验签的旧代次答复，关行后放行仍失败。B→A 扣住撤回时 A 已返回空行集。两组撤回后再定位均为空，重开换代。独立 node 另扣住 A、B 写答，撤回、换证、断线、到期或重登记后旧答失效。
+- 四机使用临时根、原管理账、回环连接、实际工作进程登记和同进程图谱。固定实例交接、成员及持续连接监视、C 的 peers 投影与受限开流接线仍由宿主夹具提供。独立 node 的提示由测试机钥签发。额外向量使用测试签答、消费和 A 回包。
+- **真实工作进程只通过选路**。9 例通过，两个 link 方向各复跑 2 例通过。分机本人定位在 C 的 `deliverForward` 仍为 unsupported，D 收到 409 handler_error。B 未收到该请求正文，没有本人消费、签答或委托。未验证跨进程发现、实体双机或相机，生产仍关闭。
+
+### 历史归档
 
 历史实验（插件版本取 `c81f45df`）需要将 `BACKEND`、`PROTOCOL` 分别指向有下列提交的 coda、coda-protocol Git 仓根。仅在临时目录安装宿主锁定依赖，归档准备好后只读运行。未发布的 6.73.0 通过绝对路径供实验装配的宿主和发现向量使用，工作进程沿用 friends 锁定依赖。常规测试不加载这个文件。
 

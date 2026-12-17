@@ -548,6 +548,24 @@ test('locate 只消费本人给 B 的证明，重放和缺持久消费或限定�
   assert.equal(x.openAccept.mock.callCount(), 0);
 });
 
+test('B 按核销交接定位，签答等待和首读仍核绑定与取消', async t => {
+  const held = Promise.withResolvers(), resume = Promise.withResolvers();
+  const x = pair(t, { deadline: 2000, sign() { held.resolve(); return resume.promise; } });
+  const { id, recordId, cert, endpoint } = x.inbound.peer;
+  x.inbound.peer = { ...x.friend, id, recordId, cert, endpoint };
+  const locate = () => x.enter('incoming-discovery', x.request('locate'));
+  const pending = locate();
+  await Promise.race([held.promise, pending.then(() => assert.fail('未等待签答'))]);
+  x.channel.bound = false;
+  resume.resolve('B');
+  await assert.rejects(pending, /forbidden/);
+  x.channel.bound = true;
+  const response = await locate();
+  x.valid.abort();
+  await assert.rejects(response.bytes(), /cancelled/);
+  assert.equal(x.signLocated.mock.callCount(), 2);
+});
+
 test('发现档定位只缩短签答和首次读取时限，原证明仍消费到请求截止', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const x = pair(t, { deadline: 1100 }), v = x.request('locate');

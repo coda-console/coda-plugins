@@ -187,12 +187,10 @@ async function setup(t, origin, cert = f.selected.bCert) {
   const management = { local, signal: live(), leaseSignal: lease.signal, members: [member],
     source: { origin: 'holder-management', id, key: a, root: p, space } };
   const friend = full.target.friend;
-  const peer = { ...friend, id: randomUUID(), root: r, localKey: b, localRoot: p, mutual: true, online: true,
-    endpoint: 'receiver', cert: f.selected.cCert };
-  peer.record = gateway(peer.id, c, randomUUID());
-  peer.recordId = peer.record.id;
+  const peer = { ...friend, id: randomUUID(), recordId: randomUUID(), endpoint: 'receiver', cert: f.selected.cCert };
   const openAccept = t.mock.fn(() => json(f.discovered));
-  const inbound = value => ({ local, peer, roundId, endpoint: 'provider', signal: live(), openAccept, deadline: value.exp,
+  const inbound = value => ({ local, peer, roundId, endpoint: 'provider', signal: live(), deadline: value.exp,
+    openAccept: value.command.action === 'discover' ? openAccept : undefined,
     source: { origin: 'friend', friend, consumedRequestHash: digest(value) } });
   const enter = (value, evidence = inbound(value), ctx) => send('incoming-discovery', value, evidence, ctx);
   const offer = (value = hint, evidence = management) => send('hint', value, evidence);
@@ -322,7 +320,7 @@ test('正式向量经登记的 B，先空、主动登记、仅本人可见、原
   const value = request(f.locate, { r: other, c: machine }, privateKey);
   const ev = x.inbound(value);
   ev.source.friend = { ...ev.source.friend, rootAuthor: other, bindingAuthor: other, author: other, machine };
-  ev.peer = { ...ev.peer, ...ev.source.friend, root: other, record: { ...ev.peer.record, machine },
+  ev.peer = { ...ev.peer, ...ev.source.friend,
     cert: signed('Cert', { ...ev.peer.cert, key: machine }, privateKey) };
   assert.deepEqual(await x.locate(value, ev), []);
   const withdraw = signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a);
@@ -453,13 +451,13 @@ test('仅 mutual、错误摘要、来历、签名、受众、旧端、取消及�
       ev => delete ev.source.consumedRequestHash, ev => ev.source.consumedRequestHash = digest(f.route),
       ev => ev.source.origin = 'holder-management', ev => ev.source.friend.bindingAuthor = p,
       ev => ev.peer.rootAuthor = p, ev => ev.source.friend.machine = a, ev => ev.peer.endpoint = 'other', ev => delete ev.endpoint,
-      ev => ev.source.friend.scope = ev.peer.scope = 'other', ev => ev.peer.online = false,
-      ev => ev.roundId = '1'.repeat(32), ev => ev.peer.recordId = randomUUID(),
+      ev => ev.source.friend.scope = ev.peer.scope = 'other', ev => ev.endpoint = ev.peer.endpoint,
+      ev => ev.peer.machine = a, ev => delete ev.peer.id, ev => ev.peer.recordId = 'other',
+      ev => ev.roundId = '1'.repeat(32), ev => ev.peer.mutual = true,
       ev => ev.local.cert = signed('Cert', { ...ev.local.cert, from: ev.local.cert.from - 1 }, keys.p),
       ev => ev.peer.cert = signed('Cert', { ...ev.peer.cert, until: ev.peer.cert.until + 1 }, keys.r),
       ev => ev.accord = { ...accord, status: { ...accord.status, friends: [] } },
-      ev => ev.peer.mutual = false, ev => ev.peer.record.profile = full.hint.profile,
-      ev => delete ev.peer.record.streams['incoming-use'], ev => delete ev.local.record.streams.select,
+      ev => delete ev.local.record.streams.select,
       ev => delete ev.peer.cert, ev => ev.signal = AbortSignal.abort(), ev => delete ev.signal,
     ]) {
       const { openAccept, signal, ...data } = x.inbound(value);
@@ -476,6 +474,28 @@ test('仅 mutual、错误摘要、来历、签名、受众、旧端、取消及�
   }
   await assert.rejects(x.send('incoming-use', full.request, x.inbound(full.request)), /unsupported/);
   await assert.rejects(x.send('forward-discovery', f.discovering, x.inbound(f.discover)), /forbidden/);
+  assert.equal(x.signLocated.mock.callCount() + x.consumeLocate.mock.callCount() + x.openAccept.mock.callCount(), 0);
+});
+
+test('B 额外投影须完整且与核销交接一致，不能替代核销', async t => {
+  const x = await setup(t);
+  await x.offer();
+  const { id, recordId } = x.peer;
+  const projection = { mutual: true, online: true, localKey: b, localRoot: p, root: r, record: gateway(id, c, recordId) };
+  for (const value of [f.locate, f.discover]) {
+    for (const change of [
+      ...Object.keys(projection).map(key => ev => delete ev.peer[key]),
+      ev => delete ev.source.consumedRequestHash, ev => ev.peer.recordId = randomUUID(), ev => ev.peer.id = randomUUID(),
+      ev => ev.peer.online = false, ev => ev.peer.mutual = false, ev => ev.peer.root = p,
+      ev => ev.peer.localKey = a, ev => ev.peer.localRoot = r, ev => ev.peer.record.profile = full.hint.profile,
+      ev => delete ev.peer.record.streams['incoming-use'],
+    ]) {
+      const ev = x.inbound(value);
+      ev.peer = { ...ev.peer, ...structuredClone(projection) };
+      change(ev);
+      await assert.rejects(x.enter(value, ev), /forbidden/);
+    }
+  }
   assert.equal(x.signLocated.mock.callCount() + x.consumeLocate.mock.callCount() + x.openAccept.mock.callCount(), 0);
 });
 
@@ -574,7 +594,7 @@ function exchange(value, local, remote) {
   const consumed = { requestHash, profile, roundId: query.roundId, b: query.audience, channel: snapshot.peer.channel,
     scope: query.scope, endpoint: query.receiverEndpoint, sender: query.sender, serviceID: proof.serviceID,
     senderRecordId: query.senderRecordId, recordId: query.recordId, exp: proof.exp };
-  return { consumed, peer: { ...snapshot.peer, id: proof.serviceID, root: snapshot.peer.rootAuthor,
+  return { query, consumed, peer: { ...snapshot.peer, id: proof.serviceID, root: snapshot.peer.rootAuthor,
     localKey: local.key, localRoot: local.root, record: remote.record, mutual: true } };
 }
 
@@ -602,7 +622,6 @@ async function connected(t, same = false) {
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
   const local = { id: api.record.owner, key: c, root: r, space: f.selectionOwner.space, cert: f.selected.cCert,
     record: gateway(api.record.owner, c, api.record.id) };
-  Object.assign(x.peer, { id: local.id, record: local.record, recordId: local.record.id });
   const member = { id: local.id, key: c, root: r, space: local.space, cert: local.cert, profile, enabled: true };
   const sender = same ? member : { ...member, id: randomUUID(), key: f.route.d, cert: f.selectionOwner.dCert };
   const route = { ...f.route, d: sender.key };
@@ -612,30 +631,30 @@ async function connected(t, same = false) {
   async function deliver(ref, name, options) {
     const value = wire.decodeStream({ kind, name: 'incoming-discovery', method: options.method,
       suffix: '', search: '', profile }, options.body);
-    const hash = pending.get(this);
+    const query = pending.get(this);
     assert.ok(pending.delete(this));
-    assert.equal(hash, digest(value));
+    assert.equal(query.requestHash, digest(value));
     const ev = x.inbound(value);
-    ev.source.consumedRequestHash = hash;
+    ev.source.consumedRequestHash = query.requestHash;
+    ev.peer = { ...ev.peer, id: query.sender, recordId: query.senderRecordId };
+    ev.deadline = query.exp;
     return x.delivery('incoming-discovery', value, ev, { signal: options.signal }, options.body)();
   }
   const openStream = t.mock.fn(deliver);
   const mutual = t.mock.fn(exchange);
   function evidence(value) {
-    const { consumed, peer } = mutual(value, local, x.local);
+    const { query, consumed, peer } = mutual(value, local, x.local);
     peer.online = api.peers.get(p) === x.api.endpoint;
-    return { ...structuredClone({ local, peers: [peer], members: same ? [member] : [sender, member],
+    const evidence = { ...structuredClone({ local, peers: [peer], members: same ? [member] : [sender, member],
       source: { origin: 'native-owner', id: sender.id, key: sender.key, root: r, space: local.space } }),
       signal: live(), consumed };
+    pending.set(evidence.peers[0], query);
+    return evidence;
   }
   function send(value, ev = evidence(value), proof = owner(value), name = value.command ? 'forward-discovery' : 'select') {
     const req = new Request('http://local/', { method: 'POST', headers, body: canonical({ request: value, owner: proof }) });
     if (ev) {
-      if (value.command && ev.peers) {
-        const [peer] = ev.peers;
-        pending.set(peer, ev.consumed?.requestHash);
-        peer.openStream = openStream;
-      }
+      if (value.command && ev.peers) ev.peers[0].openStream = openStream;
       handoff.set(req, ev);
     }
     return api.handlers.get(name)(req, { record: api.record, signal: live(), caller: sender });
@@ -662,6 +681,7 @@ for (const same of [false, true]) test('两端登记，空定位、本人发现�
   if (!same) assert.deepEqual(selected, f.selected);
   assert.equal(x.signSelected.mock.callCount(), 1);
   x.sent();
+  assert.equal(x.consumeLocate.mock.callCount() + x.signLocated.mock.callCount() + x.openAccept.mock.callCount(), 0);
   const locate = () => request(f.locate, { d: route.d, b: selected.b });
   async function checked(value) {
     const count = x.mutual.mock.callCount(), opened = x.openStream.mock.callCount();
@@ -691,6 +711,7 @@ for (const same of [false, true]) test('两端登记，空定位、本人发现�
     x.openAccept.mock.mockImplementation(() => json(answer));
     await assert.rejects(x.send(op, x.evidence(op === discover ? value : discover)));
     assert.deepEqual(await checked(op), answer);
+    assert.deepEqual(answer.result.data.items.map(row => row.supported), [false]);
     assert.deepEqual(x.openAccept.mock.calls.at(-1).arguments[2].body, Buffer.from(canonical(op)));
     await assert.rejects(x.send(op), /replay/);
   }
