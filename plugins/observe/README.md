@@ -56,9 +56,11 @@
 ### 协议与身份
 
 - observe 定义并实现 `observe/inbox@1`，写操作 `report`（不是 `safe`）。权限组 `submit` = 读记录 + `report`，不开放给会话，也不开放给好友。生产方在清单里写 `"optionalUses": { "observe/inbox@1": ["submit"] }`，本机没装 observe 时调用照常失败（`not_found` 等），生产方自己跳过。
-- observe 激活时发布一条稳定的本机记录（`key` 为 `local`，`spec` 为空对象）。生产方用 `coda.list('observe/inbox@1', { scope: 'local' })` 找到它，再对它 `coda.call(…, 'report', 报文)`。
-- 只收 `ctx.caller.machine` 是本机（与这条记录的持有方相同）、且 `ctx.caller.plugin` 是宿主认出的插件的调用。别台转来的、会话直接发起的（没有 `plugin`）、带访客人证（`principal.owner` 不为 `true`）的、好友（`friend`、`delegatedFriend`）的、设备页面（`device`）发起的一律 `forbidden`。
-- 生产方身份就是宿主给的插件 ID。报文不收任何自称字段（顶层多一个键就是 `invalid_input`）；observe 给每条样本加系统标签 `producer`（插件 ID）与 `node`。`node` 是 observe 给本机分配的短 ID（`n1`、`n2`…），对照表在状态目录的 `nodes.json`（短 ID → 机器 ID），只增不改、不复用。生产方不能声明 `producer`、`node`、`le` 这几个标签。
+- observe 激活时发布本机收件记录（稳定键 `local`）。本机插件用 `coda.list('observe/inbox@1', { scope: 'local' })` 找到它，再调 `coda.call(…, 'report', 报文)`。系统标签 `producer` 取宿主认出的插件 ID，`node` 取本机短 ID。
+- 从 Coda API Level 85 起，原生机主客户端可通过持有机的 `/v1/calls` 调用两项资源能力。`observe/inbox@1` 的 `submit-report` 只开放 `report`，`observe/query@1` 的 `read-range` 只开放只读的 `range`。使用宿主发现的记录引用。写入回包丢失时，先以同一主体、原记录、操作和请求号查回（`lookupOnly: true`、`input: {}`）。各端独立生成唯一请求号，避免同一机主下不同调用撞号。
+- 机器设置 `observe.acceptRemote` 默认关闭。收件记录的 `spec.accepting` 随设置更新，关闭时仍保留记录。每次原生上报按持有机当前设置判定。关闭不影响本机插件上报或原生查询。
+- 原生上报要求宿主给出的 `ctx.caller.source` 为 `native`、`principal.owner` 为 `true` 且有 `principal.subject`。系统标签 `producer` 固定为 `client`，按主体与宿主核验的 `device` 分配节点短 ID，无设备 ID 的本地原生端单列。两条上报路径都要求 `caller.machine` 是记录持有机。页面、访客、好友、直接调用的会话与跨机转发一律拒收。
+- `node` 对照表存在状态目录的 `nodes.json`（短 ID `n1`、`n2`… → 机器 ID 或客户端标识），只增不改、不复用。报文不收任何自称字段（顶层多一个键就是 `invalid_input`），生产方不能声明 `producer`、`node`、`le` 这几个标签。
 
 ### 报文
 
@@ -89,7 +91,7 @@
 ```
 
 - **目录**（`catalog`）：版本号 `version`（正整数）、生效起点 `from`（毫秒），和每个指标的名称、类型（`counter`、`gauge`、`histogram`）、单位、说明、标签及其枚举值、直方图桶界（严格递增的有限数，`+Inf` 隐含）。名称是 snake_case；计数器以 `_total` 结尾，读数与直方图不以 `_total`、`_bucket`、`_count`、`_sum` 结尾；`observe_window_` 前缀留给 observe。
-- **目录绑定**：按（producer、目录版本）绑定，生效起点 `from` 随绑定一起持久化。同一版本再来时内容（规范化后的摘要，不计指标与枚举的先后）与 `from` 都必须一致，否则整份拒收（`conflict`）。新版本号必须比已有的都大，`from` 不早于这个生产方已收窗口的终点；窗口归它起点所在的那个版本管（按持久化的 `from` 判）：用新版本报 `from` 之前的窗口不收，用旧版本补报只能补到新版本的 `from` 为止，跨进去的不收。
+- **目录绑定**：本机插件按（producer、目录版本）绑定，原生客户端按（producer、node、目录版本）绑定，生效起点 `from` 随绑定一起持久化。同一版本再来时内容（规范化后的摘要，不计指标与枚举的先后）与 `from` 都必须一致，否则整份拒收（`conflict`）。新版本号必须比已有的都大，`from` 不早于这个生产方已收窗口的终点；窗口归它起点所在的那个版本管（按持久化的 `from` 判）：用新版本报 `from` 之前的窗口不收，用旧版本补报只能补到新版本的 `from` 为止，跨进去的不收。
 - **窗口** `[start, end)`：毫秒，长度不超过 1 小时，终点不晚于现在 5 分钟、不早于补报期限（24 小时），起点不早于目录的 `from`；越界整份不收（`invalid_input`）。
 - **样本**：计数器 `value` 是窗口增量（非负有限数），时间戳取窗口终点；读数 `value` 是有限数，时间戳取 `observedAt`，须在 `(start, end]`；直方图给 `buckets`（须与目录逐项相同）与 `counts`（各桶增量，比桶界多一项，末项是最高桶界以上，非负整数），observe 展开成累计的 `<名>_bucket{le=…}`，`le="+Inf"` 是窗口总数，时间戳取窗口终点。每个声明的标签都要给，值必须在枚举里。
 - **逐条拒收**：未声明的指标（`metric`）、未声明的标签键（`label_key`）、缺标签（`label_missing`）、枚举外的值（`label_value`，拒收，不归入 `other`；要归入 `other` 由生产方在报之前做）、桶界不一致（`buckets`）、非有限或为负的值（`value`）、越出窗口的 `observedAt`（`timestamp`）、同一窗口里重复的序列（`duplicate`）、形状不对（`shape`）。被拒的那条不写，其余照收，回执里逐条列出（至多 100 条）。
@@ -112,7 +114,7 @@
 | `complete` | 这个窗口是否完整（同完整性标记）；与 `state` 在执行器里同一次读出，回执 `written` 时等于引擎里的标记 |
 | `samples`、`rejected` | 收到、新收下、同值重放的条数；逐条拒收的序号、原因码（含 `conflict`、`manifest_conflict`）与说明 |
 
-调用本身失败或结果不明（超时、断线）时，用同一个窗口原样重发：已收过的样本算重放，没收过的照收。整份拒收的错误码：`forbidden`（来历不对）、`invalid_input`（报文、目录、窗口或清单不合规）、`conflict`（目录版本冲突、同一起点的窗口终点或目录版本不同、区间重叠）、`service_unavailable`（引擎不在就绪、磁盘预算暂停入库、或正在重放，带 `retryAfterMs`；这时不落账本）、`storage_error`（账本写入失败，已截回上一条完整记录，这次没收下）。
+本机插件调用失败或结果不明（超时、断线）时，用同一个窗口原样重发：已收过的样本算重放，没收过的照收。整份拒收的错误码：`forbidden`（来历不对）、`invalid_input`（报文、目录、窗口或清单不合规）、`conflict`（目录版本冲突、同一起点的窗口终点或目录版本不同、区间重叠）、`service_unavailable`（引擎不在就绪、磁盘预算暂停入库、或正在重放，带 `retryAfterMs`；这时不落账本）、`storage_error`（账本写入失败，已截回上一条完整记录，这次没收下）。
 
 ### 幂等与冲突
 
