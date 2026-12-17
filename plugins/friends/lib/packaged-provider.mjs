@@ -120,19 +120,24 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
     try {
       requireThat(supported && streams.includes(stream.name) && !(discovery && stream.name === 'incoming-use'), 'unsupported');
       const { local, accord, peer, leaseSignal } = evidence;
-      const { root: p, key: b, space } = local, { certificate, blocked } = accord.status;
+      const { root: p, key: b, space } = local;
+      const hint = stream.name === 'hint', management = discovery && hint;
       requireThat(stream.kind === KIND && stream.id === local.record.id
         && supports(local.record, local.id, b, gatewayStreams, profile), 'unsupported');
-      requireThat(space && isAuthor(p) && isAuthor(b) && b !== p && accord.spec.author === p
-        && certificate?.active === true && certificate.root === p && certificate.key === b);
+      requireThat(space && isAuthor(p) && isAuthor(b) && b !== p);
+      const { certificate, blocked } = accord?.status ?? {};
+      if (!management) requireThat(accord.spec.author === p && certificate?.active === true
+        && certificate.root === p && certificate.key === b);
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       signal.throwIfAborted();
       const bytes = await readEntity(stream, signal);
-      const request = protocol.decodeStream({ ...stream, profile }, bytes), hint = stream.name === 'hint';
+      const request = protocol.decodeStream({ ...stream, profile }, bytes);
       const member = hint ? holder(evidence, request, profile) : null;
       const requestHash = protocol.digest(request);
       const { r, c, friend } = hint ? { r: request.r } : incoming(evidence, profile, requestHash);
-      requireThat(isAuthor(r) && r !== p && r !== b && !blocked.some(row => [p, b, r, member?.key ?? c].includes(row.author)));
+      requireThat(isAuthor(r) && r !== p && r !== b);
+      if (management) requireThat(leaseSignal !== evidence.signal && facts.allowsHint(local, r, member.key, accord));
+      else requireThat(!blocked.some(row => [p, b, r, member?.key ?? c].includes(row.author)));
       const round = activeRound(facts, p, r, c, request);
       const { roundId } = round;
       signal = AbortSignal.any([signal, round.signal]);

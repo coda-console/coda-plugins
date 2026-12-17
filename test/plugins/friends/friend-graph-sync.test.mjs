@@ -1304,6 +1304,26 @@ test('partial rejection or an invalid push reply stops before the second batch',
   }
 });
 
+test('提供方提示只核当下本机锚、机证任期和涉及的封禁，删除后旧投影无效', async t => {
+  const machine = machineKey('b1'), holder = machineKey('a1');
+  const { sync } = await world(t).node({ space: 'B', machine });
+  const local = { root: B, key: machine, cert: { from: 1, until: 10 } };
+  const certificate = { root: B, key: machine, active: true, ...local.cert };
+  const entry = { spec: { author: B }, status: { certificate, blocked: [{ author: C }] } };
+  const allowed = () => sync.rounds.allowsHint(local, A, holder);
+  assert.equal(allowed(), false);
+  sync.onAccord({ entry });
+  assert.equal(allowed(), true);
+  for (const patch of [{ key: holder }, { active: false }, { from: 2 }, { until: 11 }]) {
+    sync.onAccord({ entry: { ...entry, status: { blocked: [], certificate: { ...certificate, ...patch } } } });
+    assert.equal(allowed(), false);
+  }
+  sync.onAccord({ entry: { ...entry, status: { certificate, blocked: [{ author: holder }] } } });
+  assert.equal(allowed(), false);
+  sync.onAccord({ type: 'DELETED', entry });
+  assert.equal(sync.rounds.allowsHint(local, A, holder, entry), false);
+});
+
 for (const role of ['init', 'accept']) test(`使用方签 ${role} 时指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);

@@ -37,10 +37,11 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
   cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
   printf '\nexport { graphSync };\n' >> "$d/plugins/friends/main.mjs"
   cp -R "$d/plugins/friends" "$d/plugins/receiver"
-  cp test/plugins/friends/packaged-{discovery,holder}.mjs "$d/test/plugins/friends/"
+  cp test/plugins/friends/packaged-{discovery,holder,hint}.mjs "$d/test/plugins/friends/"
   export CODA_TEST_PACKAGED_PROTOCOL="$proto"
   (cd "$d" && node --test --test-timeout=30000 test/plugins/friends/packaged-holder.mjs)
-  (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline|holder discovery|holder rejects|holder requires|holder drops|holder stops' test/access-grants.test.mjs test/friend-four-machine.test.mjs test/packaged-ingress.test.mjs)
+  (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-hint.mjs" --test-name-pattern='holder renews provider hints' test/friend-four-machine.test.mjs)
+  (cd "$d/backend" && TMPDIR=/tmp node test/runner.mjs --test-name-pattern='ordinary scan|the owner grants on A|with B offline|holder discovery|holder rejects|holder requires|holder drops|holder stops|holder renews provider hints|provider hint after' test/access-grants.test.mjs test/friend-four-machine.test.mjs test/packaged-ingress.test.mjs)
 )
 ```
 
@@ -252,3 +253,14 @@ export CODA_TEST_PLUGINS="$PWD" CODA_TEST_PACKAGED_PROTOCOL="$proto"
 - 在插件 `abac3e977b62bcaf07cd2a77efe52bbf413347e4` 上只跑第一条测试，模式收窄为 `使用方签 init`。B 已完整对齐，但只返回轮次号和信号，宿主原 `checkRound` 第 30 行报 `forbidden`。修复后两种邀请方向均从返回值的 `receiver.author` 取 R，验签及两次复核通过。
 - 第二个钩子只在内存改宿主测试夹具。用宿主临时身份签署声明，分别交给图谱测试的 B、C，走各自 SQLite 和模拟直连。把 B 的图谱实例接到同进程的 `friendRounds('provider-hint')`，替换该用例的 `alignedPair`。C 图谱节点离线时，原 HTTP 入口、`guarded` 和 `receiveHint` 接受登记、续报和撤回。各次交接前、后分别观察到 5 次双参数读取。交接时 P 本地重签或 R 重签经同步到达，信号未换，旧回执均被拒。扣住 HTTP 回执后，证书失效再恢复并重新对齐相同双签，或同步收到 R 关轮，旧回执均未完成。含反例共读取 31 次正文、交接 20 次、完成 3 次成功回执。
 - 沿用宿主夹具的临时运行登记、管理来历、连接和租约信号及处理器交接替身。未验证真实工作进程同步交接、持续失效通知或实机。本节加载钩子的历史结果仅对应 `ca1c2046`。文首跨根选路在 `b401e5f1` 上独立复测，不加载这些钩子。
+
+
+## 原管理提交到登记的提示处理器
+
+文首复现命令中带 `--import "$d/test/plugins/friends/packaged-hint.mjs"` 的一行运行本节。使用相同的只读宿主 `b401e5f1` 和协议 `880dd4ae` 归档。钩子只在测试进程内改四机测试装配、取发现夹具函数、旁读插件原索引。常规测试不加载钩子。
+
+- **修前**。保留新测试，在文首复制插件后用 `git show 1a6c5c02dbdaf781dd13d29eda77bc0f772b6d36:plugins/friends/lib/$file.mjs > "$d/plugins/friends/lib/$file.mjs"` 分别还原临时副本的 `graph-sync`、`packaged-provider`。仅跑上述一行，模式收窄为 `holder renews provider hints .*over HTTP`，退出 1。首个 offer 已经宿主 `receiveHint` 第 504 行交付。B 回报 `invalid`，A 收到 `not_found`。在临时插件 catch 中打印原异常，确认是读取缺失的 `accord.status`，并非未到达处理器。
+- **修后**。重新复制本仓插件，跨机和 A=B 两例均通过。临时机主经原 manage HTTP 只开启原账一行。每次由原任务构造、签发，跨机走回环 HTTP 的 select 和 hint，同机在宿主内完成。两组都走原 receiveHint。交接仅有 `source`、`members`、`local`、`signal`、`leaseSignal`，按原对象一次交给实际登记的 hint，正文逐字节核对。处理器返回的原 HintAck 字节交回宿主，B 和 A 核验包含签名的完整提示摘要。
+- **时序**。首报、手动推进宿主时钟 30 秒续报、关闭该行后推进 1 毫秒撤回。两次请求信号均已结束，原索引仍返回对应 offer。撤回后租期信号仍有效，索引已无可用项，再过 30 秒无续报。重开同一行，B 生成回执后在交回前提交 P 签名关轮，原信号中止、索引失效，A 拒收迟答。B 的定位消费、定位签答、好友开流、普通协议开流、插件流派发均为 0。跨机 B 的 list、packagedStatus、preparePackaged 也均为 0。A 的管理和通知任务仍自行核账。
+- **同进程边界**。沿用宿主四机夹具的临时身份、网络、机主证明、目录和运行登记。B 接纳 C 的真实签名绑定，从本机协议读取 Accord local，通过测试 watch 交给原网关订阅。复用 `pair` 在临时 SQLite 和模拟单跳上对齐管理所用的两份原声明，B 宿主读 `friendRounds('provider-hint')`。A 的管理轮次沿用夹具 alignedPair。宿主核的是测试工作进程的六流登记。相同网关 UUID 和 owner 交给同进程插件 API 替身，`registerProvider` 启动 `packaged.mjs`，按 Request 一次交接。合格 B、成员与管理来历、连接与租期监视、固定实例投递仍由夹具替代。没有补 accord、代签提示、合成成功回执或修改宿主收发校验。
+- **覆盖范围**。好友定向 259 例、扫码与封装助手页面 32 例、独立发现和持有机 51 例、协议 5 例、未加载本钩子的宿主定向 12 例均通过。原无授权跨根实验 5 例另跑通过，使用真实 friends 工作进程，只验证候选与互认。本节未跨工作进程交付提示，未验证生产监视、实机、本人跨根业务或委托。

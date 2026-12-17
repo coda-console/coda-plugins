@@ -607,8 +607,20 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     store = null;
   }
 
+  // 只核这次提示涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
+  function allowsHint({ root, key, cert }, receiver, holder, supplied) {
+    const matches = entry => {
+      const { certificate, blocked } = entry?.status ?? {};
+      return entry?.spec?.author === root && certificate?.active === true
+        && certificate.root === root && certificate.key === key
+        && certificate.from === cert.from && certificate.until === cert.until
+        && Array.isArray(blocked) && !blocked.some(row => [root, key, receiver, holder].includes(row.author));
+    };
+    return active() && selfRoot === root && matches(accord) && (supplied === undefined || matches(supplied));
+  }
+
   return {
-    rounds: roundsFor(),
+    rounds: Object.assign(roundsFor(), { allowsHint }),
     receiverRounds: roundsFor('receiver'),
     providerHintRounds: roundsFor('provider-hint'),
     onAccord({ type, entry } = {}) {

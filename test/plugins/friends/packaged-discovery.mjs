@@ -33,10 +33,13 @@ const gateway = (owner, machine, id) => ({ kind, owner, machine, id, profile, en
 const live = () => new AbortController().signal;
 const link = (author, machine) => ({ author, machine, bound: true, certified: true, mode: 'node',
   node: 'node:receiver', peerNode: 'receiver', scope: space });
-const accord = { spec: { author: p }, status: { blocked: [], friends: [link(r, c)], certificate: { root: p, key: b, active: true } } };
+const anchorOf = ({ from, until }) => ({ spec: { author: p }, status: {
+  blocked: [], friends: [link(r, c)], certificate: { root: p, key: b, active: true, from, until },
+} });
+const accord = anchorOf(f.selected.bCert);
 
 // 原图谱服务和临时 SQLite。宿主仅把单跳图谱流接到对应好友的服务。
-export function host(t, author = p, machine = b, owner = full.target.sender, protocols) {
+export function host(t, author = p, machine = b, owner = full.target.sender, protocols, gatewayId) {
   const state = mkdtempSync(join(tmpdir(), 'friends-discovery-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const handle = () => ({ dispose() {} });
@@ -50,7 +53,7 @@ export function host(t, author = p, machine = b, owner = full.target.sender, pro
     get: async () => null, list: async () => [], delete: async () => {},
     async put(ref, value) {
       if (ref.kind === kind) {
-        record = { kind, owner, id: randomUUID() };
+        record = { kind, owner, id: gatewayId ?? randomUUID() };
         if (protocols) protocols.put({ kind, id: record.id, ...value }, 'friends', ref.key);
       }
       return ref.kind === kind ? record : {};
@@ -133,7 +136,8 @@ export async function registerProvider(t, api, key) {
   return { capabilities, delivery, send, signLocated, consumeLocate };
 }
 
-async function setup(t, origin) {
+async function setup(t, origin, cert = f.selected.bCert) {
+  const accord = anchorOf(cert);
   let now = full.now;
   t.mock.method(Date, 'now', () => now);
   const api = host(t);
@@ -141,14 +145,14 @@ async function setup(t, origin) {
   t.after(async () => { await stop(); deactivate(); });
   graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
   await api.ready;
-  await pair(t, api, full.manage.receiver, full.manage.provider, c, origin);
+  await pair(t, api, full.manage.receiver, full.manage.provider, c, origin, accord);
   const { capabilities, delivery, send, signLocated, consumeLocate } = await registerProvider(t, api, keys.b);
-  const local = { id: api.record.owner, key: b, root: p, space, cert: f.selected.bCert,
+  const local = { id: api.record.owner, key: b, root: p, space, cert,
     record: gateway(api.record.owner, b, api.record.id) };
   const member = { id, key: a, root: p, space, cert: hint.aCert, profile, enabled: true,
     record: { kind: records.host.name, id, owner: id, machine: a, profile, enabled: true, streams: records.host.streams } };
   const lease = new AbortController();
-  const management = { local, accord, signal: live(), leaseSignal: lease.signal, members: [member],
+  const management = { local, signal: live(), leaseSignal: lease.signal, members: [member],
     source: { origin: 'holder-management', id, key: a, root: p, space } };
   const friend = full.target.friend;
   const peer = { id: randomUUID(), machine: c, root: r, localKey: b, localRoot: p, mutual: true, online: true,
@@ -225,8 +229,11 @@ test('登记来源、实际记录和取消依据不足，A=B 仍核证书，普�
     { ...m, members: [member, { ...member, id: randomUUID() }] },
     { ...m, members: [{ ...member, cert: local.cert }] },
     { ...m, members: [{ ...member, record: { ...member.record, profile: full.hint.profile } }] },
-    { ...m, leaseSignal: AbortSignal.abort() }, { ...m, signal: undefined },
+    { ...m, local: { ...local, cert: { ...local.cert, sig: hint.aCert.sig } } },
+    { ...m, local: { ...local, cert: signed('Cert', { ...local.cert, until: local.cert.until + 1 }, keys.p) } },
+    { ...m, leaseSignal: m.signal }, { ...m, leaseSignal: AbortSignal.abort() }, { ...m, signal: undefined },
   ]) await assert.rejects(x.offer(hint, evidence));
+  await assert.rejects(x.offer(signed('Hint', { ...hint, iat: full.now - 1, exp: full.now }, keys.a)));
   await assert.rejects(x.offer(full.hint));
   await assert.rejects(x.offer({ ...hint, sig: full.hint.sig }));
   assert.deepEqual(await x.locate(), []);
@@ -240,6 +247,38 @@ test('登记来源、实际记录和取消依据不足，A=B 仍核证书，普�
   await start(x.api);
   for (const name of x.api.handlers.keys())
     await assert.rejects(x.send(name, hint, m, { caller: m.source }), { code: name.endsWith('-use') ? 'unsupported' : 'forbidden' });
+});
+
+test('提示只认本机当前身份与封禁，交接投影不能补缺或冲突', async t => {
+  const x = await setup(t);
+  const supplied = { ...x.management, accord };
+  for (const author of [p, b, r, a]) {
+    const entry = { ...accord, status: { ...accord.status, blocked: [{ author }] } };
+    await assert.rejects(x.offer(hint, { ...supplied, accord: entry }), /forbidden/);
+    graphSync.onAccord({ entry });
+    await assert.rejects(x.offer(hint, supplied), /forbidden/);
+    graphSync.onAccord({ entry: accord });
+  }
+  assert.deepEqual(await x.locate(), []);
+  for (const patch of [{ active: false }, { key: c }, { root: r }, null]) {
+    const entry = anchorOf(x.local.cert);
+    entry.status.certificate = patch && { ...entry.status.certificate, ...patch };
+    graphSync.onAccord({ entry });
+    if (patch?.key) {
+      await graphSync.sync();
+      assert.equal(friendRounds().current(p, r).roundId, roundId);
+    }
+    await assert.rejects(x.offer(hint, supplied), /forbidden/);
+  }
+  graphSync.onAccord({ type: 'DELETED', entry: accord });
+  await assert.rejects(x.offer(hint, supplied), /forbidden/);
+  graphSync.onAccord({ entry: accord });
+  await assert.rejects(x.offer(), /forbidden/);
+  await graphSync.sync();
+  await x.offer();
+  await x.api.push(p, signed('Claim', { author: p, kind: 'coda/friend-close',
+    id: r + '/' + roundId, version: 1, body: { roundId } }, keys.p));
+  await assert.rejects(x.offer(), /forbidden/);
 });
 
 test('仅 mutual、错误摘要、来历、签名、受众、旧端、取消及混档零派发', async t => {
@@ -294,9 +333,9 @@ test('按向量重签反例，拒混入可用项、错档签答和 Failure，正
 });
 
 for (const cause of ['续租', '撤回', '失联', '关轮', '解绑', '换根', '停止重登', '租约到期', 'B 证书到期']) test('B 已开流后 ' + cause, async t => {
-  const x = await setup(t);
+  const cert = cause === 'B 证书到期' ? signed('Cert', { ...f.selected.bCert, until: full.now + 1 }, keys.p) : f.selected.bCert;
+  const x = await setup(t, null, cert);
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  if (cause === 'B 证书到期') x.local.cert = signed('Cert', { ...x.local.cert, until: full.now + 1 }, keys.p);
   await x.offer(cause === '租约到期' ? signed('Hint', { ...hint, exp: full.now + 1 }, keys.a) : hint);
   const opened = Promise.withResolvers(), response = Promise.withResolvers();
   x.openAccept.mock.mockImplementation((record, name, options) => {

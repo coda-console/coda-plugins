@@ -43,7 +43,9 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
   const { receiver, provider } = graph, { roundId } = provider.body;
   const friend = w.b.boundFriend(w.caller, { runtime: true }), c = friend.machine;
   const channel = { ...friend, node: friend.channel, mode: 'node', peerNode: w.caller.node, bound: true, certified: true };
-  const accord = { spec: { author: p }, status: { blocked: [], friends: [channel], certificate: w.b.certInfo() } };
+  const { cert, ...identity } = w.b.certInfo();
+  const certificate = { ...identity, from: cert.from, until: cert.until };
+  const accord = { spec: { author: p }, status: { blocked: [], friends: [channel], certificate } };
   // A 的图谱输入仍由夹具交接，独立折叠同一对原签名声明。
   w.rounds.set(r, { ...graph, get closed() { return foldFriendPair([receiver, provider], p, r).roundId !== roundId; } });
 
@@ -68,7 +70,7 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
     return { ...record, owner: protocols.self(), machine, profile, enabled: true,
       streams: Object.fromEntries(protocols.types.get(kind).streams) };
   }
-  const local = { id: remote, key: b, root: p, space, cert: w.b.certInfo().cert,
+  const local = { id: remote, key: b, root: p, space, cert,
     record: snapshot(directoryB, kind, api.record.id, b) };
   const peer = { id: serviceC, machine: c, root: r, localKey: b, localRoot: p, mutual: true, online: true,
     channel: friend.channel, scope: friend.scope, endpoint: w.caller.node, cert: binding.cert,
@@ -84,7 +86,7 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
     return { ...value, sig: sign(null, wire.signingBytes('Hint', value), signer.privateKey).toString('hex') };
   }
   async function publish(value) {
-    const response = await send('hint', value, { local, accord, members: [member], signal: delegation.signal,
+    const response = await send('hint', value, { local, members: [member], signal: delegation.signal,
       leaseSignal: lease.signal, source: { origin: 'holder-management', id, key: a, root: p, space } });
     assert.deepEqual(wire.decode('HintAck', await response.bytes()), { v: 1, profile, hintHash: digest(value) });
   }
