@@ -22,7 +22,7 @@ import { TURNS, leased, renewedTokens, same, signInTokens, sourceOf } from './ac
 import { borrowedError, CodexLoginError, explainCodexError, reportedCodexFailures } from './errors.mjs';
 import { INSTRUCTIONS, codaDeveloperInstructions, instructedCodexThreads, sessionInstructions, settleInstructions, stageInstructions } from './instructions.mjs';
 import { hostCodexHome, prepareSealedRoot, readSealedCatalog } from './sealed-catalog.mjs';
-import { isolatedCommand, nativeCodex, packagedConfig } from './isolated-config.mjs';
+import { isolatedCommand, isolatedConfig, nativeCodex, packagedConfig } from './isolated-config.mjs';
 import { checkServers } from './isolated-tools.mjs';
 import { keychainItem } from './keychain.mjs';
 import { isSessionId, SEALED_METHODS, SESSION_OPEN } from '../lib/isolated-session.mjs';
@@ -46,7 +46,7 @@ const withHint = instructions => [runtimeHint, instructions].filter(Boolean).joi
 export const sealedInstructions = async request =>
   withHint(await codaDeveloperInstructions({ configRead: async () => null }, request));
 
-export async function startSealed({ root: directory, createTools, label, hint }) {
+export async function startSealed({ root: directory, createTools, label, hint, isolated = false }) {
   runtimeHint = hint;
   const env = process.env, host = { ...env };
   const refuse = message => { process.stderr.write(`${label} 拒绝启动：${message}\n`); process.exit(1); };
@@ -60,7 +60,7 @@ export async function startSealed({ root: directory, createTools, label, hint })
   // Named for what it holds, so that a restart on another catalog never rewrites the one a running Codex reads.
   const catalog = join(root, `model-catalog-${sha(text).slice(0, 16)}.json`);
   if (!existsSync(catalog)) { writeFileSync(`${catalog}.${process.pid}`, text, { mode: 0o600 }); renameSync(`${catalog}.${process.pid}`, catalog); }
-  const config = packagedConfig(catalog);
+  const config = isolated ? isolatedConfig(catalog) : packagedConfig(catalog);
   // Every model is served through one provider slot: the locked CLI binds a thread to its provider ID,
   // and refuses to resume it on another. The slot is Codex's own endpoint to begin with, as Codex's own provider is, signed in
   // with Codex's login (`requires_openai_auth`); a turn on a model service's model moves the session to the slot as that service
@@ -76,7 +76,7 @@ export async function startSealed({ root: directory, createTools, label, hint })
   env.CODEX_CONFIG = JSON.stringify(providing);
   env.MODEL_PROVIDER = slot;
 
-  return startIsolatedAcp({ root, label, workspace, launch, tools: createTools(root),
+  return startIsolatedAcp({ root, label, workspace, launch, isolated, tools: createTools(root),
     models: new Set(entries.models.map(model => model.slug)),
     ...isolatedLogin({ host, executable, config, slot, label, opensSignedOut: services.services.length > 0 }) });
 }
@@ -241,7 +241,7 @@ export function isolatedLogin({ host, executable, config, slot, label, opensSign
 }
 
 // A mounted workspace has native tools and no reverse MCP services.
-export async function startIsolatedAcp({ root, label, workspace, launch, tools, mounted = false, ...runtime }) {
+export async function startIsolatedAcp({ root, label, workspace, launch, tools, isolated = false, mounted = false, ...runtime }) {
   if (tools?.close) process.on('exit', () => tools.close());
   const instructionsFile = sessionId => join(root, `developer-instructions-${sessionId}.sha256`);
   function rememberInstructions(file, digest) {
@@ -388,7 +388,7 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
       }
       catch (error) { return say({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }); }
       const given = instructions || params._meta?.[INSTRUCTIONS];
-      const text = [typeof given === 'string' && given, environment].filter(Boolean).join('\n\n');
+      const text = [typeof given === 'string' && given, isolated ? params.projectContext : environment].filter(Boolean).join('\n\n');
       const meta = text ? { [INSTRUCTIONS]: text } : {};
       message = { ...message, params: { cwd: workspace, mcpServers: [], sessionId: params.sessionId, _meta: meta } };
       const { agent, coda } = waits.fromCoda(message);

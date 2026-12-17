@@ -16,6 +16,7 @@ import { manifestProblems, platformPackages } from './lib/platform-package.mjs';
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
 export const COPIES = [
+  ['codex/agent/project-context.mjs', 'pi/agent/project-context.mjs'],
   ['antigravity/agent/lend.mjs', 'codex/agent/lend.mjs'],
   ['antigravity/agent/lend-file.mjs', 'codex/agent/lend-file.mjs'],
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],

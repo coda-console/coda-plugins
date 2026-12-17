@@ -38,7 +38,7 @@ const SLOW_LIST_MS = 80;
 // `named` makes the named service unavailable: `transient` fails its first `initialize` and its first `tools/list` once each, and
 // answers the first list that succeeds late; `outage` fails everything it is asked. `unready.refused` counts the 503s answered,
 // `unready.listed` the tool lists answered (counted before one is answered, so no one has the answer before it is counted).
-export async function mcpFixture({ packaged, named: fault, business = false, combined = false }) {
+export async function mcpFixture({ packaged, named: fault, business = false, combined = false, projectEnvironment }) {
   const calls = [], forbidden = [], unready = { refused: 0, listed: 0 }, failed = new Set();
   const images = { prompt: png(96), small: png(1), large: png(96) };
   const success = { content: [textBlock('sealed fixture success'), imageBlock(images.small), imageBlock(images.large)] };
@@ -49,6 +49,11 @@ export async function mcpFixture({ packaged, named: fault, business = false, com
   const toolName = (server, name) => server === 'workspace' && !packaged ? 'workspace__' + name : name;
   const server = await loopback(async (req, res, path) => {
     const route = path.replace(/\/$/, '');
+    if (projectEnvironment && route === '/mcp/coda.workspace-files') {
+      const { id, method } = await readJson(req);
+      if (method !== 'initialize') forbidden.push(method);
+      return json(res, { jsonrpc: '2.0', id, result: { protocolVersion: '2025-03-26', _meta: { coda: { projectEnvironment } } } });
+    }
     if (business && route === '/mcp') {
       forbidden.push(`workspace ${req.method}`);
       return res.writeHead(404).end();

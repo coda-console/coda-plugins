@@ -89,6 +89,7 @@ test('copies shared between plugins must stay identical', t => {
 
 test('constructed acceptance and floating character code must stay identical in their respective plugins', t => {
   const dir = plugin(t, {
+    'codex/agent/project-context.mjs': 'same', 'pi/agent/project-context.mjs': 'same',
     'antigravity/agent/lend.mjs': 'same', 'codex/agent/lend.mjs': 'same',
     'antigravity/agent/lend-file.mjs': 'one', 'codex/agent/lend-file.mjs': 'two',
     'desktop-pet/view/float.js': 'one', 'space-butler/view/float.js': 'two',

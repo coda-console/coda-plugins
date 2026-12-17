@@ -31,6 +31,11 @@ async function send(route, method, params, signal, id) {
   return message.result;
 }
 
+export function initializeProvider(root, name, params) {
+  const route = { url: root.replace(/\/$/, '') + '/' + name, headers: { 'content-type': 'application/json' } };
+  return send(route, 'initialize', params, AbortSignal.timeout(5000), randomUUID());
+}
+
 async function discover(url, signal) {
   const route = { url, headers: { 'content-type': 'application/json' } };
   // Only discovery is retryable. A failed tools/call may already have taken effect.
@@ -96,8 +101,8 @@ async function call(route, name, args, signal) {
 
 export default function isolatedTools(pi) {
   const file = process.env.PI_SESSION_TOOLS;
-  const { groups, systemPrompt } = JSON.parse(readFileSync(file, 'utf8'));
-  pi.on('before_agent_start', () => ({ systemPrompt: systemPrompt || baseline }));
+  const { groups, systemPrompt, context } = JSON.parse(readFileSync(file, 'utf8'));
+  pi.on('before_agent_start', () => ({ systemPrompt: [systemPrompt || baseline, context].filter(Boolean).join('\n\n') }));
   for (const { route, tools } of groups) for (const { name, description, inputSchema } of tools) {
     pi.registerTool({
       name, label: name, description: description ?? name, parameters: inputSchema,
