@@ -3,7 +3,7 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.26.6",
+  "version": "1.26.7",
   "engines": {
     "coda": 61
   },
