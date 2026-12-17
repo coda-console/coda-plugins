@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.19.5",
+  "version": "1.20.0",
   "engines": {
     "coda": 61
   },
@@ -11,6 +11,8 @@
   "activationEvents": ["onStartupFinished"],
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
+  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.0.0" },
+  "layerManifestSha256": "dc9030be5e005d6e9cd595cd8a8cc6ff5ddd0769ce23d3735aacac8658314a8a",
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
@@ -49,13 +51,13 @@
           "title": "出借用的 Layer 制品清单路径",
           "type": "string",
           "default": "",
-          "description": "出借机上 agent-layer 发布目录中 manifest.json 的绝对路径。清单须同时列出 layer 和 layer-lend。原来指向 layer 的设置需要更新。"
+          "description": "两项留空即可使用平台包自动提供的 Layer。开发时可填写 manifest.json 的绝对路径，并同时填写清单的 SHA-256。"
         },
         "antigravity.layerSha256": {
           "title": "Layer 制品清单的 SHA-256",
           "type": "string",
           "default": "",
-          "description": "manifest.json 整个文件的 SHA-256（64 位十六进制）。摘要不符时出借运行时报未就绪，也不启动会话。"
+          "description": "使用平台包时留空。开发时与清单路径一起填写，值为 manifest.json 整个文件的 SHA-256（64 位十六进制）。"
         },
         "antigravity.idleSnapshot": {
           "title": "空闲时存盘借出的会话",
@@ -174,6 +176,7 @@
     "access": "public"
   },
   "files": [
+    "npm-shrinkwrap.json",
     "agent",
     "scripts",
     "icons",

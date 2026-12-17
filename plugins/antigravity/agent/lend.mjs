@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
+import plugin from '../package.json' with { type: 'json' };
 
 const mismatch = '出借运行器与插件版本不匹配';
 const startup = {
@@ -24,17 +25,13 @@ export function projectInstructions({ aligned, root, machineName, platform, osVe
   return `本会话的文件操作和命令都在${machineName || '项目机'}上执行${details ? `（${details}）` : ''}${workspace}。`;
 }
 
-// Set from the trusted release when the platform package is pinned in both plugins.
-const MANIFEST_SHA256 = null;
-
-export function resolveLayer(path, sha256, { pin = MANIFEST_SHA256, from = import.meta.url } = {}) {
+export function resolveLayer(path, sha256, { pin = plugin.layerManifestSha256, from = import.meta.url } = {}) {
   if (path || sha256) {
     if (!path || !sha256) return { message: 'Layer 开发覆盖须同时填写制品清单路径和 SHA-256' };
     if (!isAbsolute(path) || basename(path) !== 'manifest.json') return { message: 'Layer 制品清单路径须为 manifest.json 的绝对路径' };
     return { path, sha256: sha256.toLowerCase() };
   }
   const name = `@coda-console/layer-${process.platform}-${process.arch}`;
-  if (!pin) return { message: `插件尚未钉住 ${name} 的清单 SHA-256，Layer 未就绪` };
   try {
     const pkg = createRequire(from).resolve(`${name}/package.json`);
     return { path: join(dirname(pkg), 'manifest.json'), sha256: pin };

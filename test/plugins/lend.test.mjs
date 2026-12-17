@@ -211,6 +211,32 @@ test('wrong protocol or missing feature is rejected before run', async t => {
   }
 });
 
+test('both plugins lock the same Layer release and use its manifest pin by default', async t => {
+  const name = '@coda-console/layer-darwin-arm64';
+  const f = await release(t);
+  const { from } = f.installed;
+  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1' });
+  const pins = [];
+  for (const [id, manifest] of [['antigravity', layerConfig({}, { from })], ['codex', testManifest({ from })]]) {
+    const dir = new URL(`../../plugins/${id}/`, import.meta.url);
+    const pkg = await readJSON(new URL('package.json', dir));
+    const lock = await readJSON(new URL('package-lock.json', dir));
+    assert.deepEqual(await readJSON(new URL('npm-shrinkwrap.json', dir)), lock);
+    assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
+    const version = pkg.optionalDependencies[name];
+    assert.match(version, /^\d+\.\d+\.\d+$/);
+    assert.equal(lock.packages[''].optionalDependencies[name], version);
+    const entry = lock.packages['node_modules/' + name];
+    assert.equal(entry.version, version);
+    assert.match(entry.integrity, /^sha512-/);
+    assert.equal(manifest.path, f.launch.manifest.path);
+    assert.equal(manifest.sha256, pkg.layerManifestSha256);
+    assert.match(manifest.sha256, /^[0-9a-f]{64}$/);
+    pins.push([entry, manifest.sha256]);
+  }
+  assert.deepEqual(pins[0], pins[1]);
+});
+
 test('Antigravity locates the pinned platform release from its plugin and rejects incomplete overrides', async t => {
   const f = await release(t, [ready, running]);
   const { path, sha256 } = f.launch.manifest;
@@ -218,7 +244,6 @@ test('Antigravity locates the pinned platform release from its plugin and reject
   assert.deepEqual(manifest, { path, sha256, snapshot: true });
   assert.equal((await runLend(agy(), { ...f.launch, manifest })).code, 0);
   for (const [settings, reason] of [
-    [{}, /尚未钉住.*SHA-256/],
     [{ 'antigravity.layerPath': path }, /同时填写/],
     [{ 'antigravity.layerSha256': sha256 }, /同时填写/],
     [{ 'antigravity.layerPath': path, 'antigravity.layerSha256': '0'.repeat(64) }, /清单摘要不符/],
@@ -233,7 +258,6 @@ test('Codex test overrides must be paired and take precedence over the package',
   const f = await release(t);
   const { path, sha256 } = f.launch.manifest;
   t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1' });
-  assert.match(testManifest().message, /尚未钉住/);
   process.env.CODA_CODEX_TEST_MANIFEST = path;
   assert.match(testManifest(f.installed).message, /同时填写/);
   process.env.CODA_CODEX_TEST_SHA256 = sha256.toUpperCase();

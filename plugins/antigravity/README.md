@@ -109,16 +109,16 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 agent-layer 里出借
 
-出借机使用 Apple Silicon Mac。开发时在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。
+在 Apple Silicon Mac 上，平台包 `@coda-console/layer-darwin-arm64` 自动提供出借用的 Layer。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
 
-以下两项留空时，插件从自身安装位置查找平台包 `@coda-console/layer-darwin-arm64`，使用随插件版本钉住的清单摘要。当前版本尚未钉住摘要，默认报告未就绪。开发时可同时填写两项覆盖默认制品，只填一项会报告未就绪。
+开发时可在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。同时填写以下两项可覆盖平台包，只填一项会报告未就绪。
 
 | 插件设置 | 填写内容 |
 | --- | --- |
 | `antigravity.layerPath` | 发布目录中 `manifest.json` 的绝对路径 |
 | `antigravity.layerSha256` | 从可信构建取得的清单文件 SHA-256，64 位十六进制。可用 `shasum -a 256 dist/release/manifest.json` 计算 |
 
-旧设置指向单个 `layer` 文件及其摘要，升级时须同时替换两项。未迁移或校验失败时运行时报告未就绪，不启动旧入口。更换版本时整套更换并更新清单摘要。
+旧设置若指向单个 `layer` 文件及其摘要，升级时请清空两项以使用平台包，或按上表同时替换两项。未迁移或校验失败时运行时报告未就绪，不启动旧入口。更换版本时整套更换并更新清单摘要。
 
 Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`layer-lend` 和 `layer`，再核对协议与特性，把 agy 的启动参数、环境、路径、命令规则和虚拟凭据声明经描述符 3 交给 `layer-lend run`。运行器从同一清单校验 `layer`，完成 HVF 自检、私有目录和策略准备、启动与审计。插件原样转发 ACP 标准流。普通和封装入口的提示词转换、重试提示过滤等处理不作用于出借流。
 

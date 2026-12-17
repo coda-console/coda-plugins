@@ -180,8 +180,11 @@ test('the friend stream of older borrowers starts nothing: its first request is 
   const spawned = [], probed = [];
   host.coda.spawn = (...args) => { spawned.push(args); throw new Error('出借端不该启动任何进程'); };
   const children = () => promisify(execFile)('pgrep', ['-P', String(process.pid)]).then(({ stdout }) => stdout.trim().split('\n'), () => []);
-  const before = await children();
   const id = await activate(host.coda, { probeLaunch: run => probed.push(run) });
+  // Activation can resolve agy for catalog discovery independently of the legacy stream.
+  await t.waitFor(async () => assert.equal((await host.coda.list(runtime))[0].spec.readiness.catalog.state, 'error'));
+  spawned.length = 0;
+  const before = await children();
   const ref = { kind, id }, caller = { caller: { plugin: 'friends' } };
   const url = 'http://stream/?' + new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
   const write = message => host.stream(ref, 'session', new Request(url, { method: 'POST', body: JSON.stringify(message) + '\n' }), caller);
