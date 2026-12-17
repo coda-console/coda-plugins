@@ -610,7 +610,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     store = null;
   }
 
-  // 只核本次提示或入站涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
+  // 只核本次提示或发现涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
   function allowsHint({ root, key, cert }, receiver, machine, supplied) {
     const matches = entry => {
       const { certificate, blocked } = entry?.status ?? {};
@@ -622,10 +622,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     return active() && selfRoot === root && matches(accord) && (supplied === undefined || matches(supplied));
   }
 
-  // 只核认证来机的这条绑定，不交出 Accord、好友表或可变的原行。
-  function allowsIncoming(local, receiver, machine, supplied, { node, check }) {
-    function matches({ status: { friends } }) {
-      if (!Array.isArray(friends)) return false;
+  // 只核本次认证对端的这条绑定，不交出 Accord、好友表或可变的原行。
+  function allowsIncoming(local, receiver, machine, supplied, { node, check, sender }) {
+    function matches({ status: { friends, blocked } }) {
+      if (!Array.isArray(friends) || (sender && blocked.some(row => row.author === sender))) return false;
       const channels = rootChannels(friends, receiver).filter(row => row.node === node);
       if (channels.length !== 1 || channels[0].machine !== machine) return false;
       const { author, bindingAuthor, mode, linkId, scope, peerNode, bound, until } = channels[0];

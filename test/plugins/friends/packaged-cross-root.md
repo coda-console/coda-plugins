@@ -52,6 +52,31 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 )
 ```
 
+### C 发现按本机 Accord 复核已核销路径
+
+插件起点 `cc27003e`。按文首用只读宿主 `cd4d97e8`、协议 `880dd4ae`，先跑工作进程和四机，再跑需要临时导出图谱的独立向量。只读对照宿主 `dcd2d6b3` 的 `forwardProvider`、`mutual`、`deliverForward` 及 native 测试。没有修改宿主交接。
+
+**修前断点**。两端登记只去掉 C 交接的 `accord`。宿主替身已校验挑战和回证，交接带本次消费结果。第一份 `forward-discovery` 在 `receiverPaths` 读 `accord.status` 时抛错，对外为 `invalid`，尚未开流。反向探针先留一份定位待读，再向 C 本机订阅送入 D 封禁，交接仍附旧投影。旧代码签了 1 次选路，开流从 1 增至 2，旧答仍可读。
+
+复现修前失败时，在文首临时目录完成独立向量准备后，从插件仓根单独运行下段。两条测试分别运行，均应退出 1。修后用文首全新目录复跑，不覆盖原插件。
+
+```sh
+git show cc27003e5bbe4ca0f65410e129ce719fed2f577f:plugins/friends/lib/packaged-receiver.mjs > "$d/plugins/receiver/lib/packaged-receiver.mjs"
+(cd "$d" && node --test --test-name-pattern='同轮号另一位好友' test/plugins/friends/packaged-discovery.mjs)
+(cd "$d" && node --test --test-name-pattern='C 等待及首读前封禁' test/plugins/friends/packaged-discovery.mjs)
+```
+
+**修后复跑**。仓内好友定向 265 例，页面扫码与封装助手定向 32 例。协议发现 5 例、持有机 1 例、提示续报 2 例和宿主普通扫码 1 例通过。
+
+| 环境 | 观察 |
+| --- | --- |
+| 两端隔离登记 | 发现文件 63 例通过。D 分机与 D=C 均无附加 Accord。选路一次互认、零业务开流。空定位、单条定位、发现、翻页和撤回后空定位各一次新互认、一次限定开流，核原文、摘要及正式 `checkReply`。本机封禁、解绑、错范围、证书任期或投影冲突均不能借旧投影放行。等待和首次读取前失效拒收。 |
+| 真实工作进程 | 跨根 6 例通过。C link 和 B link 两个方向均完成无助手授权互认，没有查权或业务派发。 |
+| 四机回环 | 两例通过。工作进程登记六流，固定实例交接由同进程替身完成。C、B 分别经原网关订阅读本机 Accord，临时 SQLite 和单跳图谱对端对齐同一对原签名声明。C 按 D、C 夹具身份取成员，核对宿主验过的证明和本次摘要，用原限定开流。D 和 D=C 均可发现 A 原账唯一开启行，`supported=false`，撤回后定位为空。每份合法请求只开一条业务流，旧证明、重复开流和改文仍拒绝。 |
+| 实体双机 | 未跑。 |
+
+**首个生产缺口**。宿主 `forwardReceiver` 仍拒绝固定到当前登记实例的交接，不能认证该实例回调的限定开流。仅靠 `source/local/peer/endpoint/consumed` 和信号也不能补出独立成员、对端在线与服务实记录。四机仍用测试成员、对端运行证据、宿主轮次与持续监视替身和临时消费文件。未验证跨进程完整发现、持久防重放或真实授权，生产保持关闭。
+
 ### 同次登记联验
 
 本节用文首宿主 `cd4d97e8` 和协议 `880dd4ae`，所有身份、账本、绑定和网络均为临时夹具。仓内定向检查用 `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver}.test.mjs`，不依赖外仓。

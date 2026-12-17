@@ -92,7 +92,7 @@ export function host(t, author = p, machine = b, owner = full.target.sender, pro
   };
 }
 
-export async function pair(t, api, receiver, provider, machine, origin, anchor, graph = main.graphSync) {
+export async function pair(t, api, receiver, provider, machine, origin, anchor, graph = main.graphSync, app = main) {
   const p = provider.author, b = (anchor ?? accord).status.certificate.key;
   const other = origin ?? host(t, receiver.author, machine);
   const sync = origin ? client.graphSync : createGraphSync(other, { dir: other.plugin.state });
@@ -110,7 +110,7 @@ export async function pair(t, api, receiver, provider, machine, origin, anchor, 
   graph.onAccord({ entry: anchor ?? { ...accord, status: { ...accord.status,
     friends: [...api.peers.keys()].map(root => link(root, root === r ? c : machine)) } } });
   await graph.sync();
-  assert.equal(friendRounds().current(p, author, machine)?.roundId, receiver.body.roundId);
+  assert.equal(app.friendRounds().current(p, author, machine)?.roundId, receiver.body.roundId);
 }
 
 export async function registerProvider(t, api, key) {
@@ -147,20 +147,25 @@ export async function registerGateway(api, { signLocated, consumeLocate }, regis
 }
 
 // 四机回环只通过网关原订阅送入 Accord，等第一次单跳对齐结束。
-export async function gatewayHost(t, b, c, anchor, receiver, provider) {
-  const api = host(t, provider.author, b.cert.key, b.id, null, b.record.id);
+export async function gatewayHost(t, local, peer, anchor, remoteClaim, localClaim, app = main) {
+  const api = host(t, localClaim.author, local.cert.key, local.id, null, local.record.id);
   const open = api.openTunnel, aligned = Promise.withResolvers();
   api.openTunnel = async input => {
     const stream = await open(input);
     stream.once('close', aligned.resolve);
     return stream;
   };
-  await activate(api);
-  t.after(async () => { await stop(); deactivate(); });
+  await app.activate(api);
+  t.after(async () => { await (app === main ? stop() : gatewayC.stop()); app.deactivate(); });
   api.onAccord({ type: 'ADDED', entry: { ...anchor, status: { ...anchor.status, friends: [] } } });
   await api.ready;
-  await pair(t, api, receiver, provider, c.cert.key, null, anchor, { onAccord: api.onAccord, sync: () => aligned.promise });
+  await pair(t, api, remoteClaim, localClaim, peer.cert.key, null, anchor, { onAccord: api.onAccord, sync: () => aligned.promise }, app);
   return api;
+}
+
+export async function registeredReceiver(t, c, b, anchor, [receiver, provider]) {
+  const api = await gatewayHost(t, c, b, anchor, provider, receiver, client);
+  return registerGateway(api, {}, gatewayC.start);
 }
 
 async function setup(t, origin, cert = f.selected.bCert) {
@@ -566,9 +571,11 @@ function exchange(value, local, remote) {
   const [snapshot, expected] = binding(local, remote, 'receiver', 'provider', 'outgoing', client.friendRounds());
   wire.checkMutualProof(wire.decode('GatewayProof', Buffer.from(canonical(proof))), query, snapshot,
     { ...expected, pending: digest(query), requestHash }, now);
-  return { requestHash, profile, roundId: query.roundId, b: query.audience, channel: snapshot.peer.channel,
+  const consumed = { requestHash, profile, roundId: query.roundId, b: query.audience, channel: snapshot.peer.channel,
     scope: query.scope, endpoint: query.receiverEndpoint, sender: query.sender, serviceID: proof.serviceID,
     senderRecordId: query.senderRecordId, recordId: query.recordId, exp: proof.exp };
+  return { consumed, peer: { ...snapshot.peer, id: proof.serviceID, root: snapshot.peer.rootAuthor,
+    localKey: local.key, localRoot: local.root, record: remote.record, mutual: true } };
 }
 
 async function connected(t, same = false) {
@@ -578,9 +585,10 @@ async function connected(t, same = false) {
   const x = await setup(t, api);
   await api.ready;
   api.peers.set(p, x.api.endpoint);
-  const channel = { ...link(p, b), node: 'node:provider', peerNode: 'provider' };
-  const anchor = { spec: { author: r }, status: { blocked: [], friends: [channel], certificate: { root: r, key: c, active: true } } };
-  client.graphSync.onAccord({ entry: anchor });
+  const { from, until } = f.selected.cCert;
+  const channel = { ...link(p, b), until: x.local.cert.until, node: 'node:provider', peerNode: 'provider' };
+  const anchor = { spec: { author: r }, status: { blocked: [], friends: [channel], certificate: { root: r, key: c, active: true, from, until } } };
+  api.onAccord({ entry: anchor });
   await client.graphSync.sync();
   assert.equal(client.friendRounds().current(r, p, b)?.roundId, roundId);
   const handoff = new WeakMap();
@@ -612,17 +620,18 @@ async function connected(t, same = false) {
     return x.delivery('incoming-discovery', value, ev, { signal: options.signal }, options.body)();
   }
   const openStream = t.mock.fn(deliver);
+  const mutual = t.mock.fn(exchange);
   function evidence(value) {
-    const peer = { id: x.local.id, machine: b, root: p, localKey: c, localRoot: r, mutual: true, online: true,
-      channel: channel.node, scope: space, endpoint: channel.peerNode, cert: x.local.cert, record: x.local.record };
-    return { ...structuredClone({ local, accord: anchor, peers: [peer], members: same ? [member] : [sender, member],
+    const { consumed, peer } = mutual(value, local, x.local);
+    peer.online = api.peers.get(p) === x.api.endpoint;
+    return { ...structuredClone({ local, peers: [peer], members: same ? [member] : [sender, member],
       source: { origin: 'native-owner', id: sender.id, key: sender.key, root: r, space: local.space } }),
-      signal: live(), consumed: exchange(value, local, x.local) };
+      signal: live(), consumed };
   }
   function send(value, ev = evidence(value), proof = owner(value), name = value.command ? 'forward-discovery' : 'select') {
     const req = new Request('http://local/', { method: 'POST', headers, body: canonical({ request: value, owner: proof }) });
     if (ev) {
-      if (value.command) {
+      if (value.command && ev.peers) {
         const [peer] = ev.peers;
         pending.set(peer, ev.consumed?.requestHash);
         peer.openStream = openStream;
@@ -640,7 +649,7 @@ async function connected(t, same = false) {
         suffix: '/' + path + '/streams/incoming-discovery', body: Buffer.from(canonical(value)), signal: args[2].signal }]);
     });
   }
-  return { ...x, apiC: api, capabilitiesC: capabilities, anchor, send, sent, deliver, openStream, signSelected, evidence, owner, route };
+  return { ...x, apiC: api, capabilitiesC: capabilities, anchor, mutual, send, sent, deliver, openStream, signSelected, evidence, owner, route };
 }
 
 for (const same of [false, true]) test('两端登记，空定位、本人发现、翻页和撤回 D=C ' + same, async t => {
@@ -648,18 +657,31 @@ for (const same of [false, true]) test('两端登记，空定位、本人发现�
   const { route } = x;
   const selected = await (await x.send(route)).json();
   wire.checkSelected(selected, route, full.now);
+  assert.equal(x.mutual.mock.callCount(), 1);
+  assert.equal(x.mutual.mock.calls[0].result.consumed.requestHash, digest(route));
   if (!same) assert.deepEqual(selected, f.selected);
   assert.equal(x.signSelected.mock.callCount(), 1);
   x.sent();
   const locate = () => request(f.locate, { d: route.d, b: selected.b });
+  async function checked(value) {
+    const count = x.mutual.mock.callCount(), opened = x.openStream.mock.callCount();
+    const bytes = await (await x.send(value)).bytes();
+    assert.equal(x.mutual.mock.callCount(), count + 1);
+    assert.equal(x.mutual.mock.calls.at(-1).result.consumed.requestHash, digest(value));
+    assert.equal(x.openStream.mock.callCount(), opened + 1);
+    const reply = wire.decode('Reply', bytes);
+    assert.equal(Buffer.from(bytes).toString(), canonical(reply));
+    wire.checkReply(reply, value, Date.now());
+    return reply;
+  }
   const empty = locate();
-  assert.deepEqual((await (await x.send(empty)).json()).result.data.hints, []);
+  assert.deepEqual((await checked(empty)).result.data.hints, []);
   await x.offer();
   const value = same ? locate() : f.locate;
-  const located = await (await x.send(value)).json();
+  const located = await checked(value);
   if (!same) assert.deepEqual(located, f.located);
+  assert.deepEqual(located.result.data.hints, [hint]);
   const [offer] = located.result.data.hints;
-  assert.deepEqual(offer, hint);
   const discover = same ? request(f.discover, { d: route.d, audience: offer.a }) : f.discover;
   const page = request(discover, { command: { ...discover.command, cursor: 'next' } });
   for (const op of [discover, page]) {
@@ -668,13 +690,13 @@ for (const same of [false, true]) test('两端登记，空定位、本人发现�
     const answer = signed('Reply', { ...reply, requestHash: digest(op) }, keys.a);
     x.openAccept.mock.mockImplementation(() => json(answer));
     await assert.rejects(x.send(op, x.evidence(op === discover ? value : discover)));
-    assert.equal(await (await x.send(op)).text(), canonical(answer));
+    assert.deepEqual(await checked(op), answer);
     assert.deepEqual(x.openAccept.mock.calls.at(-1).arguments[2].body, Buffer.from(canonical(op)));
     await assert.rejects(x.send(op), /replay/);
   }
   await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a));
   const after = locate();
-  assert.deepEqual((await (await x.send(after)).json()).result.data.hints, []);
+  assert.deepEqual((await checked(after)).result.data.hints, []);
   x.sent(empty, value, discover, page, after);
   assert.equal(x.openAccept.mock.callCount(), 2);
 });
@@ -692,13 +714,63 @@ test('同轮号另一位好友的提示不向 R 返回，也不能借它定向�
 test('互认后同一 B 的另一条本地通道排到首位，仍只走已核通道', async t => {
   const x = await connected(t);
   const ev = x.evidence(f.locate);
-  const { friends } = ev.accord.status;
+  const { friends } = structuredClone(x.anchor.status);
   const other = t.mock.fn();
   friends.push({ ...friends[0], mode: 'link', linkId: 'new', node: 'link:new', updatedAt: full.now });
+  x.apiC.onAccord({ entry: { ...x.anchor, status: { ...x.anchor.status, friends } } });
   ev.peers.push({ ...ev.peers[0], channel: 'link:new', openStream: other });
   assert.deepEqual((await (await x.send(f.locate, ev)).json()).result.data.hints, []);
   x.sent(f.locate);
   assert.equal(other.mock.callCount(), 0);
+});
+
+test('C 本机封禁、绑定或机证失效时旧投影不能签选路或开流，反向冲突也拒绝', async t => {
+  const x = await connected(t);
+  const { certificate, friends: [channel] } = x.anchor.status;
+  for (const patch of [
+    ...[r, c, f.route.d, p, b].map(author => ({ blocked: [{ author }] })),
+    { friends: [channel, channel] }, { friends: [] }, { certificate: null },
+    { certificate: { ...certificate, from: certificate.from + 1 } },
+    { certificate: { ...certificate, until: certificate.until - 1 } },
+    ...[{ scope: 'other' }, { peerNode: 'other' }, { node: 'link:x' }, { machine: a },
+      { bindingAuthor: r }, { until: channel.until - 1 }, { bound: false }, { conflict: true },
+    ].map(change => ({ friends: [{ ...channel, ...change }] })),
+  ]) {
+    const bad = { ...x.anchor, status: { ...x.anchor.status, ...patch } };
+    for (const value of [f.route, f.locate]) {
+      await assert.rejects(x.send(value, { ...x.evidence(value), accord: bad }), /forbidden/);
+    }
+    const inputs = [f.route, f.locate].map(value => [value, x.evidence(value)]);
+    x.apiC.onAccord({ entry: bad });
+    for (const [value, ev] of inputs) await assert.rejects(x.send(value, { ...ev, accord: x.anchor }), /forbidden/);
+    x.apiC.onAccord({ entry: x.anchor });
+    await client.graphSync.sync();
+  }
+  assert.equal(x.signSelected.mock.callCount(), 0);
+  x.sent();
+});
+
+for (const cause of ['封禁', '解绑']) test('C 等待及首读前' + cause + '，旧投影不能交付', async t => {
+  const x = await connected(t);
+  const send = value => x.send(value, { ...x.evidence(value), accord: x.anchor });
+  const selected = await send(f.route), located = await send(f.locate);
+  const opened = Promise.withResolvers(), release = Promise.withResolvers();
+  x.openStream.mock.mockImplementation(async function (...args) {
+    const response = await x.deliver.call(this, ...args);
+    opened.resolve();
+    await release.promise;
+    return response;
+  });
+  const next = request(f.locate);
+  const rejected = assert.rejects(send(next));
+  await opened.promise;
+  const patch = cause === '封禁' ? { blocked: [{ author: f.route.d }] } : { friends: [] };
+  x.apiC.onAccord({ entry: { ...x.anchor, status: { ...x.anchor.status, ...patch } } });
+  release.resolve();
+  await rejected;
+  await assert.rejects(selected.bytes());
+  await assert.rejects(located.bytes());
+  x.sent(f.locate, next);
 });
 
 test('宿主已完成 select 只验本次签答，不重签、不借选路证明', async t => {
@@ -720,7 +792,8 @@ test('C 缺本次消费、错绑定、旧端、混档、非机主或证书变更
     await assert.rejects(x.send(value, null));
     for (const change of [
       ev => delete ev.consumed, ev => ev.consumed.requestHash = digest(owner),
-      ev => ev.peers.push({ ...ev.peers[0] }), ev => ev.accord.status.friends.push({ ...ev.accord.status.friends[0] }),
+      ev => ev.peers.push({ ...ev.peers[0] }), ev => delete ev.peers, ev => delete ev.members,
+      ev => ev.peers[0].bindingAuthor = r, ev => ev.peers[0].rootAuthor = r, ev => ev.peers[0].author = r,
       ev => ev.consumed.b = a, ev => ev.consumed.roundId = '1'.repeat(32),
       ev => ev.consumed.channel = 'link:z', ev => ev.consumed.scope = 'other', ev => ev.consumed.endpoint = 'other',
       ev => ev.consumed.sender = randomUUID(), ev => ev.consumed.serviceID = randomUUID(),

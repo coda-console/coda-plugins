@@ -25,6 +25,20 @@ const trialProvider =`)
     .replace('false, trialProvider, trialReceiver', 'false, await trialGateway(plugins), trialReceiver')
     .replace('const prove = req => withPackagedBinding', 'const prove = (req, exp = req.exp) => withPackagedBinding')
     .replace('...req.exp ? { exp: req.exp } : {}', '...exp ? { exp } : {}')
+    // C 用自己的订阅和本次登记。成员取夹具的 D 和 C，互认对照刚通过宿主校验的原件。
+    .replace(/  const \{ createPackagedReceiver \} = .*\n  const receive = createPackagedReceiver.*;/, `
+  const { registeredReceiver } = await import('${fixture}');
+  const receiverPlugin = await registeredReceiver(t, c, b, c.service.protocols.get(ACCORD, 'local'), claims);`)
+    .replace('const members = (source.id === local.id ? [local] : [source, local]).map(item => ({ ...item, profile, enabled: true }));', `
+    const members = [d, c].map(at => ({ id: at.id, key: at.cert.key, cert: at.cert, root: r.author,
+      space: at.space.scope, profile, enabled: true }));
+    const { proof, query } = proofs.at(-1);
+    assert.equal(proof.requestHash, codec.digest(query));
+    assert.equal(query.requestHash, consumed.requestHash);
+    assert.equal(proof.serviceID, consumed.serviceID);`)
+    .replace(`    const response = await receive(stream, { source, local, members, peers, consumed, signal, accord: c.service.protocols.get(ACCORD, 'local') });`, `
+    assert.equal(Object.hasOwn(evidence, 'accord'), false);
+    const response = await receiverPlugin.send(stream.name, null, { ...evidence, members, peers }, { signal }, raw);`)
     // 原夹具通过加载钩子导出目录。改用本次六流登记的处理器和只读操作。
     .replace(/async function archivedProvider\([^]*?  const plugin = b.service.plugins.current/, `
 async function archivedProvider(t, codec, b, c, receiverRecord, claims) {
@@ -58,7 +72,7 @@ async function archivedProvider(t, codec, b, c, receiverRecord, claims) {
     .replace('assert.deepEqual(reply.result.data.hints, hints);', `$&
       assert.equal(reply.exp, deadline);
       console.log({ hints: hints.length, request: req.exp, deadline, reply: reply.exp, status: response.status });`);
-  if (!source.includes('await trialGateway(plugins)') || source.includes('readHints'))
+  if (!source.includes('await trialGateway(plugins)') || source.includes('readHints') || !source.includes('receiverPlugin.send('))
     throw Error('four-machine fixture did not switch to the registered gateway');
   return { ...loaded, source };
 } });

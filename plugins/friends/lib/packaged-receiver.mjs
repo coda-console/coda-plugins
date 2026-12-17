@@ -63,16 +63,33 @@ export const isWrite = action => ['create', 'send', 'apply', 'view-open', 'view-
 export { KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
 
 // 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
-export function receiverPaths({ source, local, members, accord, peers }, facts, stream, request, profile = PROFILE) {
-  const { certificate, friends, blocked } = accord.status;
+export function receiverPaths({ source, local, members, accord, peers, consumed }, facts, stream, request, profile = PROFILE) {
   const { root: r, key: c, space } = local;
   requireThat(source.origin === 'native-owner' && isUuid(source.id) && isAuthor(source.key)
     && source.root === r && source.space === space && space && r !== c && r !== source.key);
   const sender = currentMember(members, source, profile), gateway = currentMember(members, local, profile);
-  requireThat(isAuthor(r) && isAuthor(c) && accord.spec.author === r
-    && certificate?.active === true && certificate.root === r && certificate.key === c);
+  requireThat(isAuthor(r) && isAuthor(c));
   requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams, profile)
     && stream.id === local.record.id, 'unsupported');
+  if (profile === DISCOVERY) {
+    // 只查宿主已核销的那条绑定。可选投影不能代替本机订阅。
+    requireThat(consumed);
+    const { channel: node, scope, b } = consumed;
+    const bound = peers.filter(one => one.channel === node && one.scope === scope);
+    requireThat(bound.length === 1, 'gateway_unreachable');
+    const [peer] = bound, p = peer.root;
+    requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
+      && isAuthor(b) && ![r, p, c, sender.key].includes(b)
+      && peer.author === p && peer.rootAuthor === p && peer.bindingAuthor === p);
+    const binding = { node, sender: sender.key, check: channel =>
+      matchesPeer(channel, peer, local, gatewayStreams, profile) && channel.until === peer.cert.until };
+    const valid = () => facts.allowsIncoming(local, p, b, accord, binding);
+    requireThat(valid());
+    const { roundId, signal } = activeRound(facts, r, p, b, request);
+    return [{ node, scope, peer, signal, sender, gateway, valid, expected: { r, p, roundId, d: sender.key, c, space, b } }];
+  }
+  const { certificate, friends, blocked } = accord.status;
+  requireThat(accord.spec.author === r && certificate?.active === true && certificate.root === r && certificate.key === c);
   const channels = rootChannels(friends, request.p);
   const p = channels[0]?.author;
   requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
@@ -181,7 +198,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
 
   return async function receive(stream, evidence) {
     const end = new AbortController();
-    let signal, pending;
+    let signal, pending, valid;
     let deadline = now() + 30000, uncertainWrite = false, sent = false;
     const expire = () => end.abort(failure('timeout'));
     let timer = setTimeout(expire, 30000);
@@ -191,6 +208,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       function current() {
         requireThat(now() < deadline, 'timeout');
         requireThat(!signal.aborted, 'cancelled');
+        if (valid) requireThat(valid());
       }
       current();
       const packet = protocol.decodeStream({ ...stream, profile }, await readEntity(stream, signal));
@@ -208,6 +226,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       requireThat(matches.length === 1, 'gateway_unreachable');
       const [path] = matches;
       const { peer, expected } = path;
+      valid = path.valid;
       requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
       protocol.checkCert(peer.cert, expected.p, expected.b, time);
       signal = AbortSignal.any([signal, path.signal]);
@@ -239,7 +258,10 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
           && protocol.canonical(answer.bCert) === protocol.canonical(bCert)
           && protocol.canonical(answer.cCert) === protocol.canonical(cCert));
         current();
-        return new Response(protocol.canonical(answer), { headers: JSON_HEADERS });
+        const body = protocol.canonical(answer);
+        if (profile !== DISCOVERY) return new Response(body, { headers: JSON_HEADERS });
+        pending = discoveryResponse(Buffer.from(body), signal, end, now, answer.exp, valid);
+        return pending;
       }
       const bytes = Buffer.from(protocol.canonical(request));
       current();
@@ -257,10 +279,10 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
         if (uncertainWrite) throw failure('unknown');
       }
       current();
-      if (profile === DISCOVERY && reply && !reply.result.error) {
-        const hints = reply.result.action === 'locate' ? reply.result.data.hints : [];
+      if (profile === DISCOVERY && reply) {
+        const hints = !reply.result.error && reply.result.action === 'locate' ? reply.result.data.hints : [];
         const until = Math.min(deadline, reply.exp, ...hints.map(hint => hint.exp));
-        pending = discoveryResponse(body, signal, end, now, until);
+        pending = discoveryResponse(body, signal, end, now, until, valid);
         return pending;
       }
       return new Response(body, { status, headers: JSON_HEADERS });

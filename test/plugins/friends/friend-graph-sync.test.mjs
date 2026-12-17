@@ -1346,6 +1346,15 @@ test('提供方入站只核当前来机的唯一通道，附加投影不能补�
     assert.equal(allowed(entry), false);
     sync.onAccord({ entry });
   }
+  const sender = machineKey('d1');
+  const denied = { ...entry, status: { ...entry.status, blocked: [{ author: sender }] } };
+  sync.onAccord({ entry: denied });
+  assert.equal(allowed(), true);
+  binding.sender = sender;
+  assert.equal(allowed(entry), false);
+  sync.onAccord({ entry });
+  assert.equal(allowed(denied), false);
+  assert.equal(allowed(), true);
   sync.onAccord({ type: 'DELETED', entry });
   assert.equal(allowed(entry), false);
 });
