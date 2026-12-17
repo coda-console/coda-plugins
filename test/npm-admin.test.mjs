@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -18,7 +18,9 @@ const BPMN = fileURLToPath(new URL('../.coda/workflows/npm-admin.bpmn', import.m
 const NAME = '@coda-console/foo';
 const REG = ['--registry=https://registry.npmjs.org', '--@coda-console:registry=https://registry.npmjs.org'];
 const VERSION_URL = 'https://registry.npmjs.org/@coda-console%2Ffoo/1.2.3';
-const temp = () => mkdtempSync(join(tmpdir(), 'npm-admin-test-'));
+const root = mkdtempSync(join(tmpdir(), 'npm-admin-test-'));
+after(() => rmSync(root, { recursive: true, force: true }));
+const temp = () => mkdtempSync(join(root, 'case-'));
 const notFound = { status: 404 };
 const json = data => ({ status: 200, json: async () => data });
 

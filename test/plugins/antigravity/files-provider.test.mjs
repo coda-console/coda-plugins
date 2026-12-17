@@ -28,10 +28,15 @@ function frame(header, data = Buffer.alloc(0)) {
 // filesProvider's.
 async function layerSide(t, project, forward = forwardTo(project.url), options) {
   const dir = await mkdtemp('/tmp/agy-fp-');
-  const provider = await filesProvider(join(dir, 'p'), FILES_SERVER, forward, options);
-  const socket = connect(provider.path);
+  let provider, socket;
+  t.after(async () => {
+    socket?.destroy();
+    provider?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  provider = await filesProvider(join(dir, 'p'), FILES_SERVER, forward, options);
+  socket = connect(provider.path);
   await once(socket, 'connect');
-  t.after(async () => { socket.destroy(); provider.close(); await rm(dir, { recursive: true, force: true }); });
   const waiting = new Map(), answered = [];
   let buffered = Buffer.alloc(0), next = 0;
   socket.on('data', chunk => {
@@ -184,17 +189,20 @@ async function busyTurn(t, side, project) {
   for (const name of [...Array.from({ length: 10 }, (_, i) => `f${i}`), 'big.bin'])
     versions[name] = (await side.ask({ op: 'stat', path: name })).header.attr.version;
   const approval = Promise.withResolvers();
+  t.after(() => approval.resolve());
   project.hold = () => approval.promise;
   const asked = project.calls.length;
   const writes = Array.from({ length: 10 }, (_, i) =>
     side.ask({ op: 'commit', path: `f${i}`, base: versions[`f${i}`], size: 2, segments: [[0, 2]], length: 2 }, Buffer.from('hi')));
-  const big = side.ask({ id: 99, op: 'commit', path: 'big.bin', base: versions['big.bin'], size: 2 * MiB, segments: [[0, 2 * MiB]], length: 2 * MiB },
-    Buffer.alloc(MiB, 1));
+  // Only the start needs to arrive before cancellation. A full MiB here can still be queued
+  // on the socket when the first four callbacks arrive, leaving the test waiting on its own approval.
+  const big = side.ask({ id: 99, op: 'commit', path: 'big.bin', base: versions['big.bin'], size: MiB + 1, segments: [[0, MiB + 1]], length: MiB + 1 },
+    Buffer.of(1));
   await until(() => project.calls.length === asked + 4);
   return { writes, big, approval, sent: project.calls.length };
 }
 
-test('the turn\'s cancel ends its writes waiting, in flight and arriving: none reaches the project machine after it', async t => {
+test('the turn\'s cancel ends its writes waiting, in flight and arriving: none reaches the project machine after it', { timeout: 30_000 }, async t => {
   const project = await fakeProject(t, { ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`f${i}`, 'old'])), 'big.bin': '' });
   const side = await layerSide(t, project);
   const { writes, big, approval, sent } = await busyTurn(t, side, project);
@@ -217,7 +225,7 @@ test('the turn\'s cancel ends its writes waiting, in flight and arriving: none r
 
 // openRun as the Core entry drives it, agy a stand-in whose input the test reads: a session/cancel ends the turn's file operations
 // before agy is told.
-test('a session/cancel ends the turn\'s file operations before it is passed to agy', async t => {
+test('a session/cancel ends the turn\'s file operations before it is passed to agy', { timeout: 30_000 }, async t => {
   const project = await fakeProject(t, { ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`f${i}`, 'old'])), 'big.bin': '' });
   const stop = new AbortController(), told = [];
   const closed = Promise.withResolvers();
@@ -233,14 +241,20 @@ test('a session/cancel ends the turn\'s file operations before it is passed to a
     if (message.method === 'session/prompt') turn = busyTurn(t, side, project);
     done();
   } });
-  const native = await openRun({ directory: await mkdtemp('/tmp/agy-fp-run-'), stop, signal: stop.signal,
+  const directory = await mkdtemp('/tmp/agy-fp-run-');
+  let native;
+  t.after(async () => {
+    stop.abort();
+    try { await native?.done; }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  native = await openRun({ directory, stop, signal: stop.signal,
     forward: forwardTo(project.url), executable: async () => process.execPath,
     launch: async run => {
       side = await layerSide(t, project, run.forward);
       run.files = side.provider;
       Object.assign(run, { child: { stdin, stdout }, closed: closed.promise });
     } });
-  t.after(async () => { stop.abort(); await native.done; });
   const answers = new Map();
   void (async () => { for await (const message of native.output) if (!message.method) answers.get(message.id)?.resolve(message); })();
   const ask = (id, method, params) => {
