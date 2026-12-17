@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { coenabledProblems, COPIES, copyProblems, observeLockProblems, OBSERVE_LOCKS, observeVmPlatform, observeVmProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, COPIES, copyProblems, observeLockProblems, OBSERVE_LOCKS, platformPackage, platformProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
@@ -102,18 +102,18 @@ test('constructed acceptance and floating character code must stay identical in 
 });
 
 test('observe 的 VictoriaMetrics 平台子包按纯 npm 包校验：不要求 contributes，仓里三个都通过', () => {
-  assert.equal(observeVmPlatform('metrics'), undefined);
+  assert.equal(platformPackage('metrics'), undefined);
   const platforms = Object.keys(LOCK.platforms);
   for (const platform of platforms) {
-    assert.equal(observeVmPlatform(packageId(platform)), platform);
+    assert.equal(platformPackage(packageId(platform)).platform, platform);
     const dir = new URL(`../plugins/${packageId(platform)}`, import.meta.url).pathname;
-    assert.deepEqual(observeVmProblems(dir, packageId(platform)), []);
+    assert.deepEqual(platformProblems(dir, platformPackage(packageId(platform))), []);
   }
 });
 
 test('纯 npm 包自己的检查：名字、版本、os / cpu、files、contributes 或缺 README 都报', t => {
   const real = JSON.parse(readFileSync(new URL('../plugins/observe-vm-linux-x64/package.json', import.meta.url), 'utf8'));
-  const problems = (over, files = { 'README.md': '# x' }) => observeVmProblems(plugin(t, { 'package.json': JSON.stringify({ ...real, ...over }), ...files }), 'observe-vm-linux-x64', 'linux-x64');
+  const problems = (over, files = { 'README.md': '# x' }) => platformProblems(plugin(t, { 'package.json': JSON.stringify({ ...real, ...over }), ...files }), platformPackage('observe-vm-linux-x64'));
   assert.deepEqual(problems({}), []);
   assert.match(problems({ name: '@coda-console/observe-vm-linux-arm64' })[0], /name 须为 @coda-console\/observe-vm-linux-x64/);
   assert.match(problems({ os: ['darwin'] })[0], /os 须为/);
