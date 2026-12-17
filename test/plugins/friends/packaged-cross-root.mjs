@@ -1,12 +1,15 @@
-// Opt in with the two read-only archives in packaged-cross-root.md.
+// Opt in with the read-only backend archive in packaged-cross-root.md.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
+import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
+import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import { KIND, PROFILE, INBOUND, OUTBOUND, matchesPeer } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
 const archive = process.env.CODA_PACKAGED_ARCHIVE;
@@ -21,10 +24,7 @@ const { crossingAt } = await backend('src/crossing/index.mjs');
 const { mobileServer } = await backend('src/transport/mobile.mjs');
 const { friendStreamOf } = await backend('src/transport/record-streams.mjs');
 const { withPackagedBinding } = await backend('src/application/packaged-location.mjs');
-const wire = await import(join(archive, 'protocol/friend-packaged-access-v1.mjs'));
-const json = path => JSON.parse(readFileSync(join(archive, 'protocol', path)));
-const { gateway, friendStreams } = json('schemas/friend-packaged-access/records-v1.json');
-const { receiver, provider } = json('vectors/friend-packaged-location-v1.json');
+const { gateway, friendStreams } = records;
 const scope = 'coda-tailnet/isolated';
 const kind = 'friends/test-packaged-address'; // Test reservation only. No production kind or stream registration.
 const uses = { 'coda/accord@1': ['read', 'publish'] };
@@ -339,7 +339,7 @@ function rejectCandidate(m, streams, received = m.received) {
 
 test('the two friend streams cannot carry a same-root preflight', () => {
   assert.deepEqual(friendStreams, [{ kind: KIND, streams: OUTBOUND }]);
-  for (const { query } of [receiver, provider]) {
+  for (const { query } of [locations.receiver, locations.provider]) {
     const select = { kind: KIND, name: 'select', id: query.recordId, method: 'POST', suffix: '', search: '' };
     const bytes = Buffer.from(wire.canonical(query));
     assert.deepEqual(wire.decodeGatewayQuery(select, bytes), query);

@@ -4,25 +4,30 @@
 
 ## 复现
 
-在 plugins 仓根运行，Node 24，`BACKEND`、`PROTOCOL` 指向同一环境的两个 Git 仓根。只读指定提交，依赖按锁文件装在归档内。已有根测试依赖时可略过首条 npm ci。测试文件刻意不以 `.test.mjs` 结尾，普通测试不需要这两个仓。
+在 plugins 仓根使用 Node 24。根测试和 friends 分别按锁文件安装正式 npm 包 `@coda-console/protocol@6.72.0`。实验通过包导出的 `friend-packaged-access-v1`、`schemas/friend-packaged-access/records-v1.json` 和 `vectors/friend-packaged-location-v1.json` 加载校验器、记录 Schema 和定位向量。
+
+```sh
+set -e
+npm ci --ignore-scripts --no-audit --no-fund
+npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
+node --import ./test/coda-view-loader.mjs --test 'test/plugins/friends/*.test.mjs'
+```
+
+仅跨根实验需要将 `BACKEND` 指向宿主 Git 仓根。只读指定提交，在临时归档内按宿主自己的锁文件安装依赖（含 protocol 6.67.0）。实验文件刻意不以 `.test.mjs` 结尾，常规测试不依赖外仓。
 
 ```sh
 (
   set -eo pipefail
-  npm ci --ignore-scripts --no-audit --no-fund
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -rf "$d"' EXIT
   git -C "$BACKEND" archive 2730f14ab52211b1543610028add0886c40ce69f backend | tar -x -C "$d"
-  git -C "$PROTOCOL" archive --prefix=protocol/ c8f5d7de47fdb820f3be2fee03041474c854e9d6 | tar -x -C "$d"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
-  ln -s ../backend/node_modules "$d/protocol/node_modules"
-  chmod -R a-w "$d/backend" "$d/protocol"
+  chmod -R a-w "$d/backend"
   CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
-  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/gateway.test.mjs test/plugins/friends/packaged-receiver.test.mjs
 )
 ```
 
-backend 继续加载锁定的 protocol 6.67.0。单独从 protocol 归档读冻结版编解码器、记录定义和定位向量，复用 backend 的 Ajv 8.20.0。没有替换包、修改锁或安装待发布版本。此次在 plugins `cba066f0` 上联验 3 项、现有专项回归 86 项通过。既有单测里的成功替身不计入跨根证据。
+隔离实验只验证候选地址与拒绝路径。既有单测里的成功替身不计入跨根证据，回环实验也不能替代双机验收。
 
 ## 实测边界
 
