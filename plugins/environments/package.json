@@ -2,9 +2,9 @@
   "name": "@coda-console/environments",
   "id": "environments",
   "displayName": "环境管理",
-  "description": "持有本机的工作环境正本：列出、读取、起草与保存环境",
+  "description": "持有本机的工作环境正本：列出、读取、起草、保存、绑定、启停、退役环境，并给本机编排做准入",
   "icon": { "symbol": "square.stack.3d.up.fill", "color": "indigo" },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "categories": [
     "工作流程"
   ],
@@ -13,6 +13,7 @@
     "coda": 87
   },
   "main": "main.mjs",
+  "uses": { "coda/agent-runtime@1": ["runtime"] },
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -33,6 +34,6 @@
     "lib"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.73.0"
+    "@coda-console/protocol": "6.74.0"
   }
 }
