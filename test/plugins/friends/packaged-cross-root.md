@@ -61,6 +61,24 @@ node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR co
 - **原账**。带 `packaged-hint.mjs` 的跨机 HTTP 与 A=B 两例用原 manage 开行，原通知任务首报，推进 30 秒续报，关行撤回。重开后关轮，迟答失效。带 `packaged-locate.mjs` 的 native 用例从 D 和 D=C 发起，A 原账开行触发实际提示，宿主签空定位和单条定位，逐次用 `checkReply` 反验。定向发现原文只到 A，仅见开启行且 `supported=false`。扣住撤回时 A 已不返旧行，放行后定位为空。另一条 node 用例沿用宿主夹具由 A 测试机钥直签提示走 hint 流，核互认提前截止、错目标、重放及在途失效。两例均未直接填 B 目录。
 - **证据边界**。四机测试工作进程负责真实登记和权限，插件与宿主之间的固定实例交接在同进程用 API 替身完成。图谱对端、宿主轮次、连接、候选、管理来历及成员监视仍用原夹具，消费用临时单写文件。独立的 `packaged-cross-root.mjs` 在真实 friends 工作进程跑两种方向的无授权互认，探针只额外导出 graphSync 触发对齐。未验证跨进程交付提示、生产持续监视或实机，生产保持关闭。
 
+### B 入站从本机图谱核 Accord
+
+沿用上面的同次登记。宿主 `cd4d97e8`、协议 `880dd4ae`。四机夹具的 `deliver` 对好友入站断言宿主未交 `accord`，只给 hint 保留原投影。B 从网关原订阅取得本机锚、机证任期、封禁与认证来机对应的通道。插件用 `peer.endpoint` 对照本机绑定的 `peerNode`。本机 Accord 没有 B 自己的运行端点，B 端点的实值与持续有效性仍由宿主核对。
+
+**修前断点**。从 `fcd9522d` 开始，仅去掉好友入站补入的 Accord，保留订阅和图谱对齐。单跑 provider node，第一次空定位预期 200 实得 404，退出 1。临时旁读确认 `incomingRequest` 已核销互认，交接摘要等于原文摘要。`locateReply` 已独立消费本人证明，插件在原 `packaged-provider.mjs:145` 读 `accord.spec` 抛错，未调用 `signLocated` 或 `openAccept`。反向只跑「B 入站本机封禁」时，旧投影仍让本机已封禁 P 的定位通过，报 Missing expected rejection，退出 1。
+
+**复跑**。在文首归档准备和复制插件及测试后、额外导出图谱前，从插件仓根运行。修前复现用单独的临时目录，先执行 `git archive fcd9522d9cc30f74e84b1464f0c14a71611a9bf6 plugins/friends/lib | tar -x -C "$d"`，四机模式只留第一项。反向用例在文首临时导出图谱后，用 `node --test --test-name-pattern='B 入站本机封禁' test/plugins/friends/packaged-discovery.mjs` 在该临时目录单跑。修后用原样插件重新装配。
+
+```sh
+node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,friend-graph-sync}.test.mjs
+CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 --test-name-pattern='native mutual selection' test/plugins/friends/packaged-cross-root.mjs
+(cd "$d/backend" && CODA_TEST_PACKAGED_PROTOCOL="$proto" CODA_TEST_PACKAGED_PLUGINS="$d" TMPDIR=/tmp node test/runner.mjs --import "$d/test/plugins/friends/packaged-locate.mjs" --test-name-pattern='mutual discovery from a native route to the provider node|native start-discovery via the archived receiver' test/friend-four-machine.test.mjs)
+```
+
+- 仓内 102 例通过。另按文首临时导出图谱后的两条命令，发现向量 60 例、持有机 1 例通过。旧投影无法覆盖 P、B、R、C 封禁或失效通道。封禁 A 后定位过滤、发现不委托。相关封禁投影冲突拒绝签答和委托。错来机、范围、端点、任期和轮次均拒绝，解绑、关轮和封禁后不能首次读取旧答。
+- 互认两种方向各 1 例通过，助手查权和业务派发均为零。四机 2 例通过。node 用例三次定位提示数为 0、1、0，均为 200，签答截止等于互认截止。无提示的发现被拒且未委托。原账用例从 D 和 D=C 定向发现，仅返回开启的一条且 `supported=false`。关行但扣住撤回时 A 已返回空集，撤回送达后定位为空。成功答复均经正式 `checkReply` 反验。
+- 工作进程实际登记，四机业务交接在同进程。固定实例交接用一次性 Request 映射，C 的对端运行证据由夹具补齐（服务记录、在线状态、互认标记和本侧根钥），图谱对端用临时 SQLite 与单跳流。宿主轮次、连接、管理来历和成员持续监视沿用夹具，证明消费用临时单写文件。未验证生产跨进程交接、持续监视、重启后持久消费或实机，生产保持关闭。
+
 ### 隔离清单的发现权限（宿主 19f4b1ad）
 
 本次复跑用文首的依赖和归档准备、跨根全文件、复制临时插件及 `export`、带 `packaged-locate.mjs` 的四机 node 用例和 `ordinary scan`。仓内单独回归用 `node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver}.test.mjs`，无需外仓。

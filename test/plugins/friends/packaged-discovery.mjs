@@ -32,7 +32,7 @@ const request = (base, changes = {}, key = keys.r) =>
 const json = (value, status = 200) => new Response(canonical(value), { status, headers });
 const gateway = (owner, machine, id) => ({ kind, owner, machine, id, profile, enabled: true, streams: { ...records.gateway.streams } });
 const live = () => new AbortController().signal;
-const link = (author, machine) => ({ author, machine, bound: true, certified: true, mode: 'node',
+const link = (author, machine) => ({ author, machine, until: f.selected.cCert.until, bound: true, certified: true, mode: 'node',
   node: 'node:receiver', peerNode: 'receiver', scope: space });
 const anchorOf = ({ from, until }) => ({ spec: { author: p }, status: {
   blocked: [], friends: [link(r, c)], certificate: { root: p, key: b, active: true, from, until },
@@ -182,11 +182,12 @@ async function setup(t, origin, cert = f.selected.bCert) {
   const management = { local, signal: live(), leaseSignal: lease.signal, members: [member],
     source: { origin: 'holder-management', id, key: a, root: p, space } };
   const friend = full.target.friend;
-  const peer = { id: randomUUID(), machine: c, root: r, localKey: b, localRoot: p, mutual: true, online: true,
-    channel: friend.channel, scope: friend.scope, endpoint: 'receiver', cert: f.selected.cCert };
+  const peer = { ...friend, id: randomUUID(), root: r, localKey: b, localRoot: p, mutual: true, online: true,
+    endpoint: 'receiver', cert: f.selected.cCert };
   peer.record = gateway(peer.id, c, randomUUID());
+  peer.recordId = peer.record.id;
   const openAccept = t.mock.fn(() => json(f.discovered));
-  const inbound = value => ({ local, accord, peer, signal: live(), openAccept, deadline: value.exp,
+  const inbound = value => ({ local, peer, roundId, endpoint: 'provider', signal: live(), openAccept, deadline: value.exp,
     source: { origin: 'friend', friend, consumedRequestHash: digest(value) } });
   const enter = (value, evidence = inbound(value), ctx) => send('incoming-discovery', value, evidence, ctx);
   const offer = (value = hint, evidence = management) => send('hint', value, evidence);
@@ -315,9 +316,8 @@ test('正式向量经登记的 B，先空、主动登记、仅本人可见、原
   const { other, privateKey, machine } = await anotherFriend(t, x.api);
   const value = request(f.locate, { r: other, c: machine }, privateKey);
   const ev = x.inbound(value);
-  ev.accord = { ...accord, status: { ...accord.status, friends: [link(other, machine)] } };
   ev.source.friend = { ...ev.source.friend, rootAuthor: other, bindingAuthor: other, author: other, machine };
-  ev.peer = { ...ev.peer, root: other, machine, record: { ...ev.peer.record, machine },
+  ev.peer = { ...ev.peer, ...ev.source.friend, root: other, record: { ...ev.peer.record, machine },
     cert: signed('Cert', { ...ev.peer.cert, key: machine }, privateKey) };
   assert.deepEqual(await x.locate(value, ev), []);
   const withdraw = signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a);
@@ -393,6 +393,53 @@ test('提示只认本机当前身份与封禁，交接投影不能补缺或冲�
   await assert.rejects(x.offer(), /forbidden/);
 });
 
+test('B 入站本机封禁或通道失效，旧投影不能放行', async t => {
+  const x = await setup(t);
+  await x.offer();
+  for (const patch of [
+    ...[p, b, r, c].map(author => ({ blocked: [{ author }] })),
+    { friends: [{ ...link(r, c), scope: 'other' }] },
+    { friends: [] },
+  ]) {
+    main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, ...patch } } });
+    for (const value of [f.locate, f.discover])
+      await assert.rejects(x.enter(value, { ...x.inbound(value), accord }), /forbidden/);
+  }
+  assert.equal(x.signLocated.mock.callCount() + x.consumeLocate.mock.callCount() + x.openAccept.mock.callCount(), 0);
+});
+
+test('B 入站按本机封禁过滤 A，冲突投影不能签答或委托', async t => {
+  const x = await setup(t);
+  await x.offer();
+  const denied = { ...accord, status: { ...accord.status, blocked: [{ author: a }] } };
+  for (const supplied of [denied, accord]) {
+    main.graphSync.onAccord({ entry: supplied === denied ? accord : denied });
+    for (const base of [f.locate, f.discover]) {
+      const value = request(base);
+      await assert.rejects(x.enter(value, { ...x.inbound(value), accord: supplied }), /forbidden/);
+    }
+  }
+  assert.equal(x.signLocated.mock.callCount(), 0);
+  assert.deepEqual(await x.locate(), []);
+  await assert.rejects(x.enter(f.discover), /forbidden/);
+  assert.equal(x.openAccept.mock.callCount(), 0);
+});
+
+test('B 只认本侧 linkId 和已绑定的对端节点', async t => {
+  const x = await setup(t);
+  const channel = { ...link(r, c), mode: 'link', linkId: 'guest', node: 'link:guest' };
+  main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [channel] } } });
+  const ev = x.inbound(f.locate);
+  ev.source.friend = { ...ev.source.friend, channel: channel.node };
+  ev.peer = { ...ev.peer, channel: channel.node };
+  assert.deepEqual(await x.locate(f.locate, ev), []);
+  for (const patch of [{ linkId: 'other' }, { peerNode: 'other' }]) {
+    main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [{ ...channel, ...patch }] } } });
+    await assert.rejects(x.enter(f.locate, ev), /forbidden/);
+  }
+  assert.equal(x.consumeLocate.mock.callCount(), 1);
+});
+
 test('仅 mutual、错误摘要、来历、签名、受众、旧端、取消及混档零派发', async t => {
   const x = await setup(t);
   await x.offer();
@@ -400,6 +447,12 @@ test('仅 mutual、错误摘要、来历、签名、受众、旧端、取消及�
     for (const change of [
       ev => delete ev.source.consumedRequestHash, ev => ev.source.consumedRequestHash = digest(f.route),
       ev => ev.source.origin = 'holder-management', ev => ev.source.friend.bindingAuthor = p,
+      ev => ev.peer.rootAuthor = p, ev => ev.source.friend.machine = a, ev => ev.peer.endpoint = 'other', ev => delete ev.endpoint,
+      ev => ev.source.friend.scope = ev.peer.scope = 'other', ev => ev.peer.online = false,
+      ev => ev.roundId = '1'.repeat(32), ev => ev.peer.recordId = randomUUID(),
+      ev => ev.local.cert = signed('Cert', { ...ev.local.cert, from: ev.local.cert.from - 1 }, keys.p),
+      ev => ev.peer.cert = signed('Cert', { ...ev.peer.cert, until: ev.peer.cert.until + 1 }, keys.r),
+      ev => ev.accord = { ...accord, status: { ...accord.status, friends: [] } },
       ev => ev.peer.mutual = false, ev => ev.peer.record.profile = full.hint.profile,
       ev => delete ev.peer.record.streams['incoming-use'], ev => delete ev.local.record.streams.select,
       ev => delete ev.peer.cert, ev => ev.signal = AbortSignal.abort(), ev => delete ev.signal,
@@ -541,7 +594,7 @@ async function connected(t, same = false) {
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
   const local = { id: api.record.owner, key: c, root: r, space: f.selectionOwner.space, cert: f.selected.cCert,
     record: gateway(api.record.owner, c, api.record.id) };
-  Object.assign(x.peer, { id: local.id, record: local.record });
+  Object.assign(x.peer, { id: local.id, record: local.record, recordId: local.record.id });
   const member = { id: local.id, key: c, root: r, space: local.space, cert: local.cert, profile, enabled: true };
   const sender = same ? member : { ...member, id: randomUUID(), key: f.route.d, cert: f.selectionOwner.dCert };
   const route = { ...f.route, d: sender.key };
@@ -912,7 +965,7 @@ test('B 待读期间正常续租、另一人的撤回不影响本次原文和空
   assert.equal(x.openAccept.mock.callCount(), 1);
 });
 
-for (const cause of ['关轮', '换根切回', '停止重登', '服务变更', '上游取消']) test('B 待读期间 ' + cause, async t => {
+for (const cause of ['关轮', '解绑', '封禁 A', '封禁 C', '换根切回', '停止重登', '服务变更', '上游取消']) test('B 待读期间 ' + cause, async t => {
   const x = await setup(t);
   const { graphSync } = main;
   await x.offer();
@@ -921,6 +974,9 @@ for (const cause of ['关轮', '换根切回', '停止重登', '服务变更', '
   const discovered = await x.enter(f.discover, undefined, { signal: end.signal });
   if (cause === '关轮') await x.api.push(p, signed('Claim', { author: p, kind: 'coda/friend-close',
     id: r + '/' + roundId, version: 1, body: { roundId } }, keys.p));
+  if (cause === '解绑') graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
+  if (cause.startsWith('封禁')) graphSync.onAccord({ entry: { ...accord, status: { ...accord.status,
+    blocked: [{ author: cause === '封禁 A' ? a : c }] } } });
   if (cause === '换根切回') {
     graphSync.onAccord({ type: 'DELETED' });
     graphSync.onAccord({ entry: accord });

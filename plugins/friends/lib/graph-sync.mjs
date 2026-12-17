@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { FRIEND_FACTS_DB, PAGE_MAX, openFriendFactsStore } from './friend-facts-store.mjs';
 import { CLAIM_KIND, CLOSE_KIND, factOf, higher } from './friend-graph.mjs';
+import { rootChannels } from './session-read.mjs';
 
 export const GRAPH_SYNC = 'friends/graph-sync@1';
 export const SERVICE = 'graph-sync';
@@ -609,20 +610,32 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     store = null;
   }
 
-  // 只核这次提示涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
-  function allowsHint({ root, key, cert }, receiver, holder, supplied) {
+  // 只核本次提示或入站涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
+  function allowsHint({ root, key, cert }, receiver, machine, supplied) {
     const matches = entry => {
       const { certificate, blocked } = entry?.status ?? {};
       return entry?.spec?.author === root && certificate?.active === true
         && certificate.root === root && certificate.key === key
         && certificate.from === cert.from && certificate.until === cert.until
-        && Array.isArray(blocked) && !blocked.some(row => [root, key, receiver, holder].includes(row.author));
+        && Array.isArray(blocked) && !blocked.some(row => [root, key, receiver, machine].includes(row.author));
     };
     return active() && selfRoot === root && matches(accord) && (supplied === undefined || matches(supplied));
   }
 
+  // 只核认证来机的这条绑定，不交出 Accord、好友表或可变的原行。
+  function allowsIncoming(local, receiver, machine, supplied, { node, check }) {
+    function matches({ status: { friends } }) {
+      if (!Array.isArray(friends)) return false;
+      const channels = rootChannels(friends, receiver).filter(row => row.node === node);
+      if (channels.length !== 1 || channels[0].machine !== machine) return false;
+      const { author, bindingAuthor, mode, linkId, scope, peerNode, bound, until } = channels[0];
+      return (bindingAuthor ?? author) === receiver && check({ author, machine, node, mode, linkId, scope, peerNode, bound, until });
+    }
+    return allowsHint(local, receiver, machine, supplied) && matches(accord) && (supplied === undefined || matches(supplied));
+  }
+
   return {
-    rounds: Object.assign(roundsFor(), { allowsHint }),
+    rounds: Object.assign(roundsFor(), { allowsHint, allowsIncoming }),
     receiverRounds: roundsFor('receiver'),
     providerRounds: roundsFor('provider'),
     providerHintRounds: roundsFor('provider-hint'),

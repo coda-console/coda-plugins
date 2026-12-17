@@ -42,7 +42,7 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
   const p = w.owner.author, r = w.guest.author, a = w.friends.delegationKey(), b = w.b.delegationKey();
   const { receiver, provider } = graph, { roundId } = provider.body;
   const friend = w.b.boundFriend(w.caller, { runtime: true }), c = friend.machine;
-  const channel = { ...friend, node: friend.channel, mode: 'node', peerNode: w.caller.node, bound: true, certified: true };
+  const channel = { ...friend, until: binding.cert.until, node: friend.channel, mode: 'node', peerNode: w.caller.node, bound: true, certified: true };
   const { cert, ...identity } = w.b.certInfo();
   const certificate = { ...identity, from: cert.from, until: cert.until };
   const accord = { spec: { author: p }, status: { blocked: [], friends: [channel], certificate } };
@@ -72,9 +72,10 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
   }
   const local = { id: remote, key: b, root: p, space, cert,
     record: snapshot(directoryB, kind, api.record.id, b) };
-  const peer = { id: serviceC, machine: c, root: r, localKey: b, localRoot: p, mutual: true, online: true,
-    channel: friend.channel, scope: friend.scope, endpoint: w.caller.node, cert: binding.cert,
+  const peer = { ...friend, id: serviceC, root: r, localKey: b, localRoot: p, mutual: true, online: true,
+    endpoint: w.caller.node, cert: binding.cert,
     record: snapshot(directoryC, kind, directoryC.list(kind)[0].id, c) };
+  peer.recordId = peer.record.id;
   const aCert = w.friends.certInfo().cert;
   const member = { id, key: a, root: p, space, cert: aCert, profile, enabled: true,
     record: snapshot(service.protocols, records.host.name, id, a) };
@@ -119,7 +120,7 @@ test('B 登记发现处理器单跳到 A 原生受理，撤回丢晚答，重开
       if (answer.status !== 200) throw Object.assign(new Error(), JSON.parse(answer.text).error);
       return intercept(new Response(answer.raw, { headers: answer.headers }), signal);
     };
-    return send('incoming-discovery', value, { local, accord, peer, signal: delegation.signal, openAccept, deadline: value.exp,
+    return send('incoming-discovery', value, { local, peer, roundId, endpoint: 'provider', signal: delegation.signal, openAccept, deadline: value.exp,
       source: { origin: 'friend', friend: w.b.boundFriend(w.caller, { runtime: true }), consumedRequestHash: digest(value) } }, {}, raw);
   }
   async function locate() {

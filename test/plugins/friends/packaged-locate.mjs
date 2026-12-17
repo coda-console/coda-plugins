@@ -41,10 +41,12 @@ async function archivedProvider(t, codec, b, c, receiverRecord, claims) {
   const release = live.watch(() => { if (!live.current()) abort(); }, abort);
   const plugin = b.service.plugins.current`)
     .replace(/    list: .*provider\.readHints[^]*?\};/, '    ...hints };')
-    .replace('    if (!peer) graph.onAccord({ entry: accord });', '')
+    .replace(`    const accord = b.service.protocols.get(ACCORD, 'local');
+    if (!peer) graph.onAccord({ entry: accord });`, "    if (peer) assert.equal(Object.hasOwn(evidence, 'accord'), false);")
     .replace(/    const stream = \{ kind: gateway, id: b.record.id, name: peer[^]*?await calls.run[^\n]*/, `
-    const response = await calls.run(capabilities, send, peer ? 'incoming-discovery' : 'hint', null,
-      { ...evidence, accord, openAccept: capabilities?.openAccept }, { signal }, raw);`)
+    const input = peer ? { ...evidence, openAccept: capabilities.openAccept }
+      : { ...evidence, accord: b.service.protocols.get(ACCORD, 'local') };
+    const response = await calls.run(capabilities, send, peer ? 'incoming-discovery' : 'hint', null, input, { signal }, raw);`)
     .replace('graph.stop(); abort(); release();', 'abort(); release();')
     .replace('archivedProvider(plugins, codec, b, c, receiverRecord, host.rounds)', 'archivedProvider(t, codec, b, c, receiverRecord, claims)')
     .replace('const check = async hints => {\n      const req = personal();\n      await prove(req);', `

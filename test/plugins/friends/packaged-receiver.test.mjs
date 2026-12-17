@@ -393,7 +393,12 @@ function pair(t, { same = false, answer, sign, consume, deadline, registration }
   const deps = { protocol, facts, consumeLocate, signLocated, now: () => time };
   if (deadline !== undefined) {
     deps.profile = local.record.profile = peer.record.profile = 'discovery/1';
-    inbound.deadline = deadline;
+    delete inbound.accord;
+    Object.assign(inbound, { deadline, roundId, endpoint: 'b' });
+    Object.assign(peer, friend, { recordId: peer.record.id });
+    channel.until = peer.cert.until;
+    facts.allowsIncoming = (self, root, machine, supplied, binding) => self === local && root === r && machine === c
+      && supplied === undefined && binding.check(channel);
   }
   const receive = createPackagedProvider({ ...deps, registration });
   function enter(name, value, ev = inbound, options = {}) {

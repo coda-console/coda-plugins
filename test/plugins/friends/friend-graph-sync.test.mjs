@@ -1324,6 +1324,32 @@ test('提供方提示只核当下本机锚、机证任期和涉及的封禁，�
   assert.equal(sync.rounds.allowsHint(local, A, holder, entry), false);
 });
 
+test('提供方入站只核当前来机的唯一通道，附加投影不能补缺或覆盖', async t => {
+  const machine = machineKey('b1'), peer = machineKey('a1');
+  const { sync } = await world(t).node({ space: 'B', machine });
+  const local = { root: B, key: machine, cert: { from: 1, until: 10 } };
+  const certificate = { root: B, key: machine, active: true, ...local.cert };
+  const row = inviter(A, peer, { node: 'node:c', peerNode: 'c', scope: 'friends' });
+  const entry = { spec: { author: B }, status: { certificate, friends: [row], blocked: [] } };
+  const binding = { node: row.node, check: channel => channel.scope === row.scope };
+  const allowed = supplied => sync.rounds.allowsIncoming(local, A, peer, supplied, binding);
+  sync.onAccord({ entry });
+  assert.equal(allowed(), true);
+  for (const patch of [
+    { blocked: [{ author: peer }] }, { certificate: { ...certificate, until: 11 } },
+    { friends: [row, row] }, { friends: [{ ...row, bindingAuthor: C }] },
+    { friends: [{ ...row, scope: 'other' }] }, { friends: [] },
+  ]) {
+    const changed = { ...entry, status: { ...entry.status, ...patch } };
+    assert.equal(allowed(changed), false);
+    sync.onAccord({ entry: changed });
+    assert.equal(allowed(entry), false);
+    sync.onAccord({ entry });
+  }
+  sync.onAccord({ type: 'DELETED', entry });
+  assert.equal(allowed(entry), false);
+});
+
 for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);
