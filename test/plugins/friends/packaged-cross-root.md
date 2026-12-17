@@ -1,10 +1,10 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**隔离回环已验证 D=C 和 D≠C 两向无授权选路。本人定位在 C 交接前被拒，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 指定版](https://github.com/coda-console/coda-protocol/blob/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
+**隔离回环已验证 D=C 和 D≠C 两向无授权选路。同进程本人定位和发现已通过，实际工作进程的定位仍在 C 交接前被拒，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 指定版](https://github.com/coda-console/coda-protocol/blob/880dd4aeb2bf30c8feb5ef0e0b626ecb42437844/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
 
 ## 复现
 
-当前复跑见 [B 接收本次核销交接](#b-接收本次核销交接)。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
+当前复跑见 [C 按单次互认转送](#c-按单次互认转送)。历史四机和同进程实验按各节版本复跑，不要混用当前测试文件和旧宿主。
 
 在 plugins 仓根使用 Node 24 和 zsh。根测试和 friends 分别按锁文件安装正式 npm 包 `@coda-console/protocol@6.72.0`。实验通过包导出的 `friend-packaged-access-v1`、`schemas/friend-packaged-access/records-v1.json` 和 `vectors/friend-packaged-location-v1.json` 加载校验器、记录 Schema 和定位向量。
 
@@ -15,6 +15,46 @@ npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
 node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read}.test.mjs
 node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
 ```
+
+### C 按单次互认转送
+
+取插件起点 `ef7eac5b7504eb88e7e34c5b260a10082d008acc` 和本次提交分别在独立临时目录复跑。按[首次选路](#首次选路)准备，只把宿主换成 `ab1a54fb2537c114c9577dc44a68ba5131333a12`，协议仍用 `880dd4aeb2bf30c8feb5ef0e0b626ecb42437844`。宿主、协议归档只读，常规检查不用它们。按文首跑插件定向，并在同一子 shell 内执行首次选路和 ordinary scan。接着沿用[下节](#b-接收本次核销交接)脚本的 export、插件归档、four、native、without.mjs 和协议及向量命令。下节的两条 four 仅在起点跑，依次保留原夹具、只去掉 B 补值。去掉两端补值用以下命令。
+
+```sh
+cat > "$d/direct.mjs" <<'EOF'
+import { registerHooks } from 'node:module';
+registerHooks({ load(url, context, next) {
+  const loaded = next(url, context);
+  if (!url.endsWith('/test/friend-four-machine.test.mjs')) return loaded;
+  const original = loaded.source.toString();
+  const source = original
+    .replace(/    const members = \[d, c\]\.map[^]*?    \}\);/, '')
+    .replace(/    const peers = \[\{ \.\.\.peer, localKey:[^]*?openStream \}\];/, '')
+    .replace('{ source, local, members, peers, consumed, signal }', '{ ...evidence, openStream: inspect ? inspect(openStream) : openStream }')
+    .replace('const result = await send(req, at);', `$&
+    console.log('trace', action, result.status, proofs.length-count, deliveries.at(-1)?.pending, accord.callCount()-opened, used.mock.callCount()-consumed, access.accepted.mock.callCount()-accepted);`);
+  if (source.includes('const members = [d, c]') || !source.includes('...evidence, openStream: inspect') || !source.includes("console.log('trace'")) throw Error('fixture changed');
+  return { ...loaded, source };
+} });
+EOF
+four --import "$d/without.mjs" --import "$d/direct.mjs" --test-name-pattern="$native|mutual discovery from a native route to the provider node"
+```
+
+只替换内存测试副本的交接，保留原 `inspect` 拒绝拦截、屏障和所有宿主断言。起点只跑 `--test-name-pattern='native start-discovery .* with A=B'`。首次空定位即失败。单独复现 discover 时，去掉前两个 replace 和对应的 members 字符串检查，将第三个 replace 的替换串改为 `"packet.request.command.action === 'discover' ? { ...evidence, openStream: inspect ? inspect(openStream) : openStream } : $&"`，仅前置 locate 走原 C 夹具。两次均退出 1。宿主已消费 B 签答，C 在 `receiverPaths → currentMember` 对缺失的 members 调 filter 时中断。即使跳过这里也没有 peers 和 peer.record。原夹具反而漏传了 C 的 endpoint。
+
+| 每次操作 | HTTP | 互认验答 / 剩余 pending | C 业务开流 | B 本人消费 | A 受理 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 起点原样交接 locate、discover 各一次 | 409 | 1 / 0 | 0 | 0 | 0 |
+| 修后 locate | 200 | 1 / 0 | 1 | 1 | 0 |
+| 修后 discover，B→A | 200 | 1 / 0 | 1 | 0 | 1 |
+| 修后 discover，A=B | 200 | 1 / 0 | 1 | 1 | 1 |
+
+表中 B 本人消费对应 used，分机 discover 的本人证明由 A 消费。B 另按连接和请求摘要核销本次互认。起点原夹具 2 例、只去 B 补值含独立 node 3 例通过。修后两端同时去补值的两组 native 和独立 node 共 3 例通过。
+
+- **同进程交接**。D 无插件和 D=C 各走原生入口，临时身份、原管理账和回环连接。只互认时助手查权、提示 list/lookup、本人消费、业务开流及委托均为零。本人空定位成功，两行仅开一行，仅返回该行且 supported=false。逐请求重新互认。关行后 A=B 的旧签答被丢弃，B→A 在撤回提示送达前已返回空行集。撤回后重新定位为空，重开换代。保留错路径、改正文、二次开流、拨号换端点及替换原答的拒绝。向量另用屏障或模拟时钟验证关轮、封禁、撤回、断线、到期及重登后的晚答或待读失效。C 读走字节后不能自行感知 B 的撤回，仍依赖宿主持续取消。
+- **证据分工**。宿主从原生来历、持续成员关系、实登记和认证连接核双方实际端点、证书、双签轮次、地址和 B 的挑战签答。C 只有本次 source、local、peer、endpoint、consumed 和 signal。B 的 serviceID 与 recordId 只在已验签答中成对确定，C 插件可核 UUID，不能独立重证二者归属。本机节点实值和 D 成员唯一性也须宿主保证。受限函数再次核路径、原文和当前实例，只能使用一次。连接、成员、证书、地址、轮次或登记变化须中止本次交接，插件另核本机订阅与最短截止。旧 C 投影夹具不具备该交接，不能作为修后成功入口。
+- **实际工作进程**。首次选路文件 9 例通过，link 在 C、B 各复跑 2 例通过。分机本人定位仍在 `deliverForward` 因缺少固定运行实例的证据投递与受限开流回调认证报 unsupported，D 收到 409 handler_error，B 未收到本人正文。四机实验由夹具接通实例、成员及连接监视和同进程处理器，未验证跨进程发现或实体双机。
+- **版本与向量**。Node 24.21.0。分别从仓根、friends、backend、临时插件及向量副本用 `require.resolve('@coda-console/protocol/friend-packaged-access-v1')` 和包版本核对。前三者及首次选路工作进程探针为 6.72.0，注入的归档校验器、同进程登记及两端向量为 6.73.0，Ajv 8.20.0。好友定向 268、页面定向 32、ordinary scan 1、协议 5、两端向量 71、持有机 1 例通过。向量用测试签答、消费和 A 回包。
 
 ### B 接收本次核销交接
 

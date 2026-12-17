@@ -594,8 +594,7 @@ function exchange(value, local, remote) {
   const consumed = { requestHash, profile, roundId: query.roundId, b: query.audience, channel: snapshot.peer.channel,
     scope: query.scope, endpoint: query.receiverEndpoint, sender: query.sender, serviceID: proof.serviceID,
     senderRecordId: query.senderRecordId, recordId: query.recordId, exp: proof.exp };
-  return { query, consumed, peer: { ...snapshot.peer, id: proof.serviceID, root: snapshot.peer.rootAuthor,
-    localKey: local.key, localRoot: local.root, record: remote.record, mutual: true } };
+  return { query, consumed, peer: snapshot.peer, endpoint: snapshot.endpoint };
 }
 
 async function connected(t, same = false) {
@@ -643,20 +642,20 @@ async function connected(t, same = false) {
   const openStream = t.mock.fn(deliver);
   const mutual = t.mock.fn(exchange);
   function evidence(value) {
-    const { query, consumed, peer } = mutual(value, local, x.local);
-    peer.online = api.peers.get(p) === x.api.endpoint;
-    const evidence = { ...structuredClone({ local, peers: [peer], members: same ? [member] : [sender, member],
-      source: { origin: 'native-owner', id: sender.id, key: sender.key, root: r, space: local.space } }),
-      signal: live(), consumed };
-    pending.set(evidence.peers[0], query);
-    return evidence;
+    const { query, consumed, peer, endpoint } = mutual(value, local, x.local);
+    const source = { origin: 'native-owner', id: sender.id, key: sender.key, root: r, space: local.space, cert: sender.cert };
+    if (!value.command) {
+      const selected = { ...peer, id: consumed.serviceID, root: peer.rootAuthor, localKey: local.key, localRoot: local.root,
+        record: x.local.record, mutual: true, online: api.peers.get(p) === x.api.endpoint };
+      return { ...structuredClone({ local, source, peers: [selected], members: same ? [member] : [sender, member] }),
+        signal: live(), consumed };
+    }
+    pending.set(peer, query);
+    return { ...structuredClone({ source, local, peer, endpoint, consumed }), signal: live(), openStream: openStream.bind(peer) };
   }
   function send(value, ev = evidence(value), proof = owner(value), name = value.command ? 'forward-discovery' : 'select') {
     const req = new Request('http://local/', { method: 'POST', headers, body: canonical({ request: value, owner: proof }) });
-    if (ev) {
-      if (value.command && ev.peers) ev.peers[0].openStream = openStream;
-      handoff.set(req, ev);
-    }
+    if (ev) handoff.set(req, ev);
     return api.handlers.get(name)(req, { record: api.record, signal: live(), caller: sender });
   }
   function sent(...values) {
@@ -739,7 +738,7 @@ test('互认后同一 B 的另一条本地通道排到首位，仍只走已核�
   const other = t.mock.fn();
   friends.push({ ...friends[0], mode: 'link', linkId: 'new', node: 'link:new', updatedAt: full.now });
   x.apiC.onAccord({ entry: { ...x.anchor, status: { ...x.anchor.status, friends } } });
-  ev.peers.push({ ...ev.peers[0], channel: 'link:new', openStream: other });
+  await assert.rejects(x.send(f.locate, { ...x.evidence(f.locate), peers: [{ ...ev.peer, channel: 'link:new', openStream: other }] }));
   assert.deepEqual((await (await x.send(f.locate, ev)).json()).result.data.hints, []);
   x.sent(f.locate);
   assert.equal(other.mock.callCount(), 0);
@@ -813,21 +812,33 @@ test('C 缺本次消费、错绑定、旧端、混档、非机主或证书变更
     await assert.rejects(x.send(value, null));
     for (const change of [
       ev => delete ev.consumed, ev => ev.consumed.requestHash = digest(owner),
-      ev => ev.peers.push({ ...ev.peers[0] }), ev => delete ev.peers, ev => delete ev.members,
-      ev => ev.peers[0].bindingAuthor = r, ev => ev.peers[0].rootAuthor = r, ev => ev.peers[0].author = r,
+      ev => ev.local.record.enabled = false, ev => delete ev.local.record.streams.hint, ev => ev.signal = AbortSignal.abort(),
+      ev => (ev.peer ?? ev.peers[0]).bindingAuthor = r, ev => (ev.peer ?? ev.peers[0]).rootAuthor = r,
+      ev => (ev.peer ?? ev.peers[0]).author = r,
       ev => ev.consumed.b = a, ev => ev.consumed.roundId = '1'.repeat(32),
       ev => ev.consumed.channel = 'link:z', ev => ev.consumed.scope = 'other', ev => ev.consumed.endpoint = 'other',
-      ev => ev.consumed.sender = randomUUID(), ev => ev.consumed.serviceID = randomUUID(),
-      ev => ev.consumed.recordId = randomUUID(), ev => ev.consumed.senderRecordId = randomUUID(),
+      ev => ev.consumed.sender = randomUUID(), ev => ev.consumed.senderRecordId = randomUUID(),
       ev => ev.consumed.profile = full.hint.profile, ev => ev.consumed.exp = full.now,
       ev => ev.source.origin = 'plugin', ev => ev.source.root = p, ev => ev.source.space = space,
-      ev => ev.members.push({ ...ev.members[0], id: randomUUID() }),
-      ev => ev.members.push({ ...ev.members[1], key: a }),
-      ev => ev.members[0].cert = signed('Cert', { ...owner.dCert, until: owner.exp }, keys.r),
-      ev => delete ev.members[1].cert, ev => ev.local.record.enabled = false,
-      ev => delete ev.local.record.streams.hint, ev => delete ev.peers[0].record.streams['forward-use'],
-      ev => ev.peers[0].record.profile = full.hint.profile, ev => ev.peers[0].mutual = false,
-      ev => ev.peers[0].online = false, ev => ev.signal = AbortSignal.abort(),
+      ...value.command ? [
+        ev => delete ev.openStream, ev => ev.peer.openStream = assert.fail, ev => delete ev.peer,
+        ev => delete ev.endpoint, ev => ev.endpoint = ev.peer.endpoint, ev => ev.peer.endpoint = 'other',
+        ev => ev.direction = 'incoming', ev => ev.peer.scope = ev.consumed.scope = 'other',
+        ev => ev.peer.cert = signed('Cert', { ...ev.peer.cert, until: ev.peer.cert.until + 1 }, keys.p),
+        ev => ev.peer.machine = a, ev => ev.peer.cert = ev.local.cert, ev => ev.source.id = ev.local.id,
+        ev => delete ev.source.cert, ev => ev.source.cert = signed('Cert', { ...owner.dCert, until: owner.exp }, keys.r),
+        ev => ev.consumed.exp = owner.exp + 1, ev => delete ev.consumed.serviceID, ev => ev.consumed.recordId = 'local',
+        ev => ev.members = [], ev => ev.peer.mutual = true, ev => ev.peer.online = true, ev => ev.peer.record = x.local.record,
+      ] : [
+        ev => ev.consumed.serviceID = randomUUID(), ev => ev.consumed.recordId = randomUUID(),
+        ev => ev.peers.push({ ...ev.peers[0] }), ev => delete ev.peers, ev => delete ev.members,
+        ev => ev.members.push({ ...ev.members[0], id: randomUUID() }),
+        ev => ev.members.push({ ...ev.members[1], key: a }),
+        ev => ev.members[0].cert = signed('Cert', { ...owner.dCert, until: owner.exp }, keys.r),
+        ev => delete ev.members[1].cert, ev => delete ev.peers[0].record.streams['forward-use'],
+        ev => ev.peers[0].record.profile = full.hint.profile, ev => ev.peers[0].mutual = false,
+        ev => ev.peers[0].online = false,
+      ],
     ]) {
       const ev = x.evidence(value);
       change(ev);
@@ -842,6 +853,17 @@ test('C 缺本次消费、错绑定、旧端、混档、非机主或证书变更
   await assert.rejects(x.send({ ...f.discover, sig: hint.sig }));
   await assert.rejects(x.send(full.request, x.evidence(full.request), full.owner, 'forward-use'), /unsupported/);
   assert.equal(x.signSelected.mock.callCount(), 0);
+  x.sent();
+});
+
+test('D=C 的来源 ID 和机证须与本机一致，Owner 同步换证也拒绝', async t => {
+  const x = await connected(t, true);
+  const value = request(f.locate, { d: c });
+  const ev = x.evidence(value);
+  await assert.rejects(x.send(value, { ...ev, source: { ...ev.source, id: randomUUID() } }));
+  const dCert = signed('Cert', { ...ev.source.cert, until: ev.source.cert.until + 1 }, keys.r);
+  const owner = signed('Owner', { ...x.owner(value), dCert }, keys.c);
+  await assert.rejects(x.send(value, { ...ev, source: { ...ev.source, cert: dCert } }, owner));
   x.sent();
 });
 
@@ -882,7 +904,7 @@ test('C 独立拒绝错摘要、可用项、无效提示、混档应答和坏签
   x.sent(...sent);
 });
 
-for (const cause of ['关轮', '解绑', '换根', '换证', '断线', '撤回', '停止重登']) test('C 中止在途，切回不收晚答 ' + cause, async t => {
+for (const cause of ['关轮', '解绑', '换根', '换证', '断线', '撤回', '互认到期', '停止重登']) test('C 中止在途，切回不收晚答 ' + cause, async t => {
   const x = await connected(t);
   await x.offer();
   const opened = Promise.withResolvers(), response = Promise.withResolvers();
@@ -891,7 +913,12 @@ for (const cause of ['关轮', '解绑', '换根', '换证', '断线', '撤回',
     return response.promise;
   });
   const end = new AbortController();
-  const pending = x.send(f.discover, { ...x.evidence(f.discover), signal: end.signal });
+  const ev = x.evidence(f.discover);
+  if (cause === '互认到期') {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    ev.consumed.exp = full.now + 1;
+  }
+  const pending = x.send(f.discover, { ...ev, signal: end.signal });
   const rejected = assert.rejects(pending);
   const signal = await opened.promise;
   if (cause === '撤回') await x.offer(signed('Hint', { ...hint, iat: x.tick(), state: 'withdraw' }, keys.a));
@@ -905,6 +932,10 @@ for (const cause of ['关轮', '解绑', '换根', '换证', '断线', '撤回',
   if (cause === '停止重登') {
     await gatewayC.stop();
     await gatewayC.start(x.apiC, x.capabilitiesC);
+  }
+  if (cause === '互认到期') {
+    x.tick();
+    t.mock.timers.tick(1);
   }
   if (cause === '换证' || cause === '断线') end.abort();
   assert.equal(signal.aborted, true);

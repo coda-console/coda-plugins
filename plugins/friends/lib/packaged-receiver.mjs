@@ -1,6 +1,6 @@
 // 仅 C 的内部处理器。protocol 由调用方注入冻结版 friend-packaged-access-v1。
 // evidence 是宿主为本次入站核过的快照，宿主侧依赖失效须同步中止其 signal。
-// peer.openStream 必须绑定这次双向认证，在 crossing 拨号后、发送前重核，不能直接传普通插件开流函数。
+// openStream 必须绑定这次双向认证，在 crossing 拨号后、发送前重核，不能直接传普通插件开流函数。
 import { once } from 'node:events';
 import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
@@ -66,27 +66,44 @@ export function matchesPeer(channel, peer, local, streams, profile = PROFILE) {
 export const isWrite = action => ['create', 'send', 'apply', 'view-open', 'view-close'].includes(action);
 export { KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
 
+// 宿主已核同空间唯一成员、出站连接和 B 的本次签答。旧清单和额外开流能力不能混入。
+function discoveryPeer({ source, local, peer, endpoint, members, peers, consumed, direction }, direct) {
+  if (!direct) {
+    const bound = peers.filter(one => one.channel === consumed.channel && one.scope === consumed.scope);
+    requireThat(bound.length === 1, 'gateway_unreachable');
+    return bound[0];
+  }
+  requireThat((source.id === local.id) === (source.key === local.key) && members === undefined && peers === undefined
+    && (direction === undefined || direction === 'outgoing')
+    && typeof endpoint === 'string' && endpoint && typeof peer?.endpoint === 'string' && endpoint !== peer.endpoint
+    && typeof peer.scope === 'string' && peer.scope
+    && Object.keys(peer).every(k =>
+      ['author', 'bindingAuthor', 'rootAuthor', 'machine', 'channel', 'scope', 'endpoint', 'cert'].includes(k)));
+  return peer;
+}
+
 // 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
-export function receiverPaths({ source, local, members, accord, peers, consumed }, facts, stream, request, profile = PROFILE) {
+export function receiverPaths(evidence, facts, stream, request, profile = PROFILE) {
+  const { source, local, members, accord, peers, consumed } = evidence;
+  const direct = profile === DISCOVERY && stream.name === 'forward-discovery';
   const { root: r, key: c, space } = local;
   requireThat(source.origin === 'native-owner' && isUuid(source.id) && isAuthor(source.key)
     && source.root === r && source.space === space && space && r !== c && r !== source.key);
-  const sender = currentMember(members, source, profile), gateway = currentMember(members, local, profile);
+  const sender = direct ? source : currentMember(members, source, profile);
+  const gateway = direct ? (source.id === local.id ? sender : local) : currentMember(members, local, profile);
   requireThat(isAuthor(r) && isAuthor(c));
   requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams, profile)
     && stream.id === local.record.id, 'unsupported');
   if (profile === DISCOVERY) {
     // 只查宿主已核销的那条绑定。可选投影不能代替本机订阅。
     requireThat(consumed);
-    const { channel: node, scope, b } = consumed;
-    const bound = peers.filter(one => one.channel === node && one.scope === scope);
-    requireThat(bound.length === 1, 'gateway_unreachable');
-    const [peer] = bound, p = peer.root;
+    const peer = discoveryPeer(evidence, direct);
+    const { channel: node, scope, machine: b, rootAuthor: p } = peer;
     requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
       && isAuthor(b) && ![r, p, c, sender.key].includes(b)
-      && peer.author === p && peer.rootAuthor === p && peer.bindingAuthor === p);
-    const binding = { node, sender: sender.key, check: channel =>
-      matchesPeer(channel, peer, local, gatewayStreams, profile) && channel.until === peer.cert.until };
+      && peer.author === p && peer.bindingAuthor === p && (direct || peer.root === p));
+    const binding = { node, sender: sender.key, check: channel => channel.until === peer.cert.until
+      && (direct ? matchesChannel(channel, peer, p) : matchesPeer(channel, peer, local, gatewayStreams, profile)) };
     const valid = () => facts.allowsIncoming(local, p, b, accord, binding);
     requireThat(valid());
     const { roundId, signal } = activeRound(facts, r, p, b, request);
@@ -139,12 +156,12 @@ export async function readEntity({ headers, body }, signal, limit = LIMIT) {
 }
 
 // 调用方已用 decodeStream、checkForward 绑定动作和流。只重建内层 Request 的规范字节。
-export async function forward({ node, scope, peer }, name, bytes, signal) {
+export async function forward({ channel, scope, recordId }, capability, name, bytes, signal) {
   const incoming = INCOMING.get(name);
   requireThat(incoming, 'invalid');
-  const path = [node, scope, KIND, peer.record.id].map(encodeURIComponent).join('/');
+  const path = [channel, scope, KIND, recordId].map(encodeURIComponent).join('/');
   signal.throwIfAborted();
-  const response = await peer.openStream({ kind: 'coda/accord@1', id: 'local' }, 'friend', {
+  const response = await capability.openStream({ kind: 'coda/accord@1', id: 'local' }, 'friend', {
     method: 'POST', suffix: '/' + path + '/streams/' + incoming, headers: JSON_HEADERS, body: bytes, signal,
   });
   return readResponse(response, signal);
@@ -224,28 +241,36 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       // 宿主已选定并消费本次互认，只核对这条路径，不再按本地通道顺序选路。
       const { consumed } = evidence;
       requireThat(consumed && consumed.sender === evidence.local.id && consumed.senderRecordId === stream.id);
+      const direct = profile === DISCOVERY && stream.name === 'forward-discovery';
       const matches = paths.filter(({ node, scope, peer, expected }) =>
         consumed.b === expected.b && consumed.channel === node && consumed.scope === scope
-        && consumed.endpoint === peer.endpoint && consumed.serviceID === peer.id && consumed.recordId === peer.record?.id);
+        && consumed.endpoint === peer.endpoint && (direct || (consumed.serviceID === peer.id && consumed.recordId === peer.record?.id)));
       requireThat(matches.length === 1, 'gateway_unreachable');
       const [path] = matches;
       const { peer, expected } = path;
       valid = path.valid;
-      requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
+      if (direct) {
+        requireThat(isUuid(consumed.serviceID) && isUuid(consumed.recordId)
+          && consumed.exp <= Math.min(owner.exp, evidence.local.cert.until, peer.cert.until));
+      } else {
+        requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
+        requireThat(peer.mutual === true);
+      }
       protocol.checkCert(peer.cert, expected.p, expected.b, time);
       signal = AbortSignal.any([signal, path.signal]);
       protocol.checkForward(packet, stream.name, { ...expected, profile }, time);
       const cCert = evidence.local.cert, bCert = peer.cert;
       requireThat(protocol.canonical(path.sender.cert) === protocol.canonical(owner.dCert)
         && protocol.canonical(path.gateway.cert) === protocol.canonical(cCert));
-      requireThat(peer.mutual === true && consumed.requestHash === owner.requestHash
+      requireThat(consumed.requestHash === owner.requestHash
         && consumed.profile === profile && consumed.roundId === expected.roundId
         && Number.isSafeInteger(consumed.exp) && consumed.exp > time);
       deadline = Math.min(deadline, owner.exp, cCert.until, bCert.until, consumed.exp);
       clearTimeout(timer);
       current();
       timer = setTimeout(expire, deadline - now());
-      if (!select) requireThat(evidence.selected === undefined && typeof peer.openStream === 'function', 'unsupported');
+      const capability = direct ? evidence : peer;
+      if (!select) requireThat(evidence.selected === undefined && typeof capability.openStream === 'function', 'unsupported');
       consume(owner, time);
       const cancelled = once(signal, 'abort');
       if (select) {
@@ -271,7 +296,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       current();
       sent = true;
       uncertainWrite = isWrite(request.command.action);
-      const response = await Promise.race([forward(path, stream.name, bytes, signal), cancelled]);
+      const response = await Promise.race([forward(consumed, capability, stream.name, bytes, signal), cancelled]);
       current();
       const { status, body } = response;
       let reply;

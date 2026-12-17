@@ -50,7 +50,8 @@ function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
   const stream = { kind, id: local.record.id, name: 'forward-use' };
   const request = { r, p, roundId, d, c, b };
   const paths = () => receiverPaths(evidence, facts, stream, request);
-  return { facts, evidence, sender, status, friend, peer, calls, stream, request, paths, close: facts.close };
+  const consumed = { channel: peer.channel, scope: peer.scope, recordId: peer.record.id };
+  return { facts, evidence, sender, status, friend, peer, consumed, calls, stream, request, paths, close: facts.close };
 }
 
 test('单通道随 Mac 角色交换，D 无网关记录，D=C 同样要求机主来历', t => {
@@ -105,22 +106,22 @@ test('单边、错端点、冲突、裸机器、错范围或已签给其他 B �
 });
 
 test('只向真实 B 记录的两个 incoming 流 POST 原字节，无上游头、地址和 Owner', async t => {
-  const x = setup(t, { link: true }), [path] = x.paths(), bytes = Buffer.from('{"signed":"原文"}');
+  const x = setup(t, { link: true }), bytes = Buffer.from('{"signed":"原文"}');
   const { signal } = x.evidence;
   for (const scope of ['discovery', 'use']) {
-    const reply = await forward(path, 'forward-' + scope, bytes, signal);
+    const reply = await forward(x.consumed, x.peer, 'forward-' + scope, bytes, signal);
     assert.equal(reply.body.toString(), 'reply');
     assert.deepEqual(x.calls.shift(), [{ kind: 'coda/accord@1', id: 'local' }, 'friend', {
       method: 'POST', headers, body: bytes, signal,
       suffix: '/link%3Ax/coda-tailnet%2Fsite/friends%2Fpackaged-access%401/' + x.peer.record.id + '/streams/incoming-' + scope,
     }]);
   }
-  await assert.rejects(forward(path, 'share', bytes, signal), /invalid/);
+  await assert.rejects(forward(x.consumed, x.peer, 'share', bytes, signal), /invalid/);
   assert.equal(x.calls.length, 0);
 });
 
 test('按流读取时限制包装与回复字节，拒绝压缩、非 JSON 和截断', async t => {
-  const x = setup(t), [path] = x.paths(), { signal } = x.evidence;
+  const x = setup(t), { signal } = x.evidence;
   assert.equal((await readEntity(json(Buffer.alloc(65536)), signal)).length, 65536);
   await assert.rejects(readEntity(json(Buffer.alloc(65537)), signal), /limit/);
   await assert.rejects(readEntity(new Response('text'), signal), /invalid/);
@@ -128,12 +129,12 @@ test('按流读取时限制包装与回复字节，拒绝压缩、非 JSON 和�
   encoded.headers.set('content-encoding', 'gzip');
   await assert.rejects(readEntity(encoded, signal), /invalid/);
   x.peer.openStream = () => json(Buffer.alloc(524289));
-  await assert.rejects(forward(path, 'forward-use', Buffer.of(1), signal), /limit/);
+  await assert.rejects(forward(x.consumed, x.peer, 'forward-use', Buffer.of(1), signal), /limit/);
 });
 
 test('取消中断在读流，断线只发一次，已取消不再开流', async t => {
-  const x = setup(t), [path] = x.paths(), controller = new AbortController();
-  const send = () => forward(path, 'forward-use', Buffer.of(1), controller.signal);
+  const x = setup(t), controller = new AbortController();
+  const send = () => forward(x.consumed, x.peer, 'forward-use', Buffer.of(1), controller.signal);
   let opens = 0, stopped = false;
   x.peer.openStream = () => { opens++; throw new Error('offline'); };
   await assert.rejects(send(), /offline/);
@@ -202,6 +203,34 @@ function receiver(t, { respond = () => json('{"result":{}}'), checkForward, chec
   const action = name => ({ ...x.request, command: { action: name }, sig: 'original' });
   return { ...x, protocol, signSelected, upstream, send, addNewerPath, route, action };
 }
+
+test('发现转送只用本次核销的记录和受限开流，缺证或串路径不拨号，断线不重试', async t => {
+  const x = receiver(t, { respond() { throw Error('offline'); } });
+  const { local, signal } = x.evidence;
+  const { channel, scope, endpoint, cert, openStream } = x.peer;
+  const profile = 'discovery/1';
+  local.record.profile = profile;
+  const peer = { channel, scope, endpoint, cert, author: p, bindingAuthor: p, rootAuthor: p, machine: b };
+  const source = { origin: 'native-owner', id: x.sender.id, key: x.sender.key, cert: x.sender.cert, root: r, space };
+  const request = x.action('locate'), owner = { d: source.key, dCert: source.cert, requestHash: randomUUID(), exp: 2000 };
+  const consumed = { ...x.consumed, b, profile, roundId, endpoint, sender: local.id, senderRecordId: local.record.id,
+    serviceID: x.peer.id, requestHash: owner.requestHash, exp: owner.exp };
+  x.friend.until = cert.until;
+  x.facts.allowsIncoming = (self, root, machine, supplied, binding) => self === local && root === p && machine === b
+    && supplied === undefined && binding.sender === source.key && binding.node === channel && binding.check(x.friend);
+  const receive = createPackagedReceiver({ protocol: x.protocol, facts: x.facts, profile, now: () => 1000 });
+  const send = changes => receive({ ...x.stream, name: 'forward-discovery', signal, headers: new Headers(headers),
+    body: json(JSON.stringify({ request, owner })).body }, { local, source, peer, endpoint: 'c', signal, consumed, openStream, ...changes });
+  for (const change of [{ endpoint }, { consumed: { ...consumed, scope: 'other' } }, { peers: [x.peer] },
+    { openStream: undefined }, { peer: { ...peer, openStream } }, { source: { ...source, cert: local.cert } }])
+    await assert.rejects(send(change));
+  assert.equal(x.calls.length, 0);
+  await assert.rejects(send(), /gateway_unreachable/);
+  await assert.rejects(send(), /replay/);
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.calls[0][2].suffix, '/node%3Ay/coda-tailnet%2Fsite/friends%2Fpackaged-access%401/' + consumed.recordId + '/streams/incoming-discovery');
+  assert.deepEqual(x.calls[0][2].body, Buffer.from(JSON.stringify(request)));
+});
 
 test('选候选不依赖互认，完整档也不能凭候选或旧协议转送', async t => {
   const x = receiver(t);
