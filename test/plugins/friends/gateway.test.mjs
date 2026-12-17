@@ -789,14 +789,15 @@ async function direct(t, options = {}) {
   return { gw, accord, host, ref: { kind: SOCIAL, id: local.id } };
 }
 
-// ---- 好友签名网关：friends/rpc- 前缀的封口与内部签名入口 ----
+// ---- 好友签名网关：私有种类的隔离与内部签名入口 ----
 
-const RPC = ['friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer', 'friends/rpc-other'];
+const ADDRESS = 'friends/packaged-address';
+const PRIVATE = [ADDRESS, 'friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer', 'friends/rpc-other'];
 
-test('publish, a single retract and a retract of a whole kind refuse every friends/rpc- kind, and nothing reaches Accord or the queue', async t => {
+test('publish, a single retract and a retract of a whole kind refuse private kinds, and nothing reaches Accord or the queue', async t => {
   const g = await gateway(t);
   g.accord.seed('friends/rpc-call', ['c1'], { author: A });
-  for (const kind of RPC) {
+  for (const kind of PRIVATE) {
     await rejects(g.publish({ kind, id: 'c1', body: { v: 1 }, audience: [B] }));
     await rejects(g.publish({ kind, id: 'c1', body: { v: 1 } }));
     await rejects(g.retract({ kind, id: 'c1' }));
@@ -815,12 +816,13 @@ test('publish, a single retract and a retract of a whole kind refuse every frien
   await assert.rejects(g.self('policy.setKind', { kind: 'friends/rpc-call', paused: true }), error => error.code === 'invalid_input');
 });
 
-test('a flush drops queued friends/rpc- entries without signing them, including ones queued before the upgrade, and sends the rest as usual', async t => {
+test('a flush drops queued private entries without signing them, including ones queued before the upgrade, and sends the rest as usual', async t => {
   const g = await gateway(t, { certificate: EXPIRED });
   const item = (kind, id, body = { v: 1 }) => ({ kind, id, body, audience: [B] });
   const put = entry => [entry.desired === 'retract' ? retractKey(entry.targetAuthor, entry.kind, entry.id) : entryKey(entry.kind, entry.id), entry];
   const synced = markSynced(queuePublish(undefined, item('friends/rpc-grant', 'g1'), 3), A, 5);
   const seeded = Object.fromEntries([
+    put(queuePublish(undefined, item(ADDRESS, B), 1)), put(queueRetract(undefined, ADDRESS, B, A, 2)),
     put(queuePublish(undefined, item('friends/rpc-call', 'c1'), 1)), put(queueRetract(undefined, 'friends/rpc-answer', 'a1', A, 2)), put(synced),
     put({ ...queuePublish(undefined, item('x', 'ok', { n: 1 }), 4), audience: ['public'] }), put(queueRetract(undefined, 'y', 'gone', A, 5)),
   ]);
@@ -832,13 +834,17 @@ test('a flush drops queued friends/rpc- entries without signing them, including 
   assert.deepEqual(g.accord.calls.map(call => call.kind), ['x'], 'only the ordinary entry is signed');
   assert.deepEqual(Object.keys(await g.outbox()), ['p:x:ok']);
   // 冲洗不按条目去查这类记录；持有方启动时按作者查一次本机的授权记录（不带 id），不算。
-  assert.equal(g.accord.queries.some(query => query.kind.startsWith('friends/rpc-') && query.id !== undefined), false);
+  assert.equal(g.accord.queries.some(query => PRIVATE.includes(query.kind) && query.id !== undefined), false);
 
   // 只有这类条目、没有别的待发时，下一次冲洗也清掉它们。
-  const only = Object.fromEntries([put(queuePublish(undefined, item('friends/rpc-call', 'c2'), 6)), put(markSynced(queuePublish(undefined, item('friends/rpc-answer', 'a2'), 7), A, 5))]);
+  const only = Object.fromEntries([
+    put(queuePublish(undefined, item(ADDRESS, B), 6)), put(queuePublish(undefined, item('friends/rpc-call', 'c2'), 6)),
+    put(markSynced(queuePublish(undefined, item('friends/rpc-answer', 'a2'), 7), A, 5)),
+  ]);
   await writeFile(join(g.dir, 'outbox.json'), JSON.stringify({ seq: 7, entries: { ...(await g.outbox()), ...only } }));
   // 盘上还在的这类条目，outbox 操作也读不到。
-  for (const input of [{}, { kind: 'friends/rpc-call' }]) assert.deepEqual((await g.call('outbox', input)).items.filter(item => item.kind.startsWith('friends/rpc-')), []);
+  for (const input of [{}, { kind: ADDRESS }, { kind: 'friends/rpc-call' }])
+    assert.deepEqual((await g.call('outbox', input)).items.filter(item => PRIVATE.includes(item.kind)), []);
   g.accord.calls.length = 0;
   await g.accord.change({});
   await until(async () => Object.keys(await g.outbox()).every(key => !key.includes('friends/rpc-')), '只剩这类条目时也清掉');
@@ -846,10 +852,10 @@ test('a flush drops queued friends/rpc- entries without signing them, including 
   assert.deepEqual(Object.keys(await g.outbox()), ['p:x:ok']);
 });
 
-test('records refuses every friends/rpc- kind without asking Accord, while other kinds are still read', async t => {
+test('records refuses private kinds without asking Accord, while other kinds are still read', async t => {
   const g = await gateway(t);
   g.accord.seed('friends/rpc-call', ['c1'], { author: B, local: false });
-  for (const kind of RPC) {
+  for (const kind of PRIVATE) {
     await rejects(g.call('records', { kind }));
     await rejects(g.call('records', { kind, author: B, id: 'c1', limit: 1, includeAudience: true }));
   }

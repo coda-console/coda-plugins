@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.43.4",
+  "version": "0.43.5",
   "categories": [
     "Skills 与工具"
   ],
@@ -855,7 +855,8 @@
       "friends/session-read",
       "friends/session-read-notice",
       "friends/quota-packet",
-      "friends/bridge-entry"
+      "friends/bridge-entry",
+      "friends/packaged-address"
     ]
   },
   "license": "MIT",

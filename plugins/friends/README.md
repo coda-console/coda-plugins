@@ -289,12 +289,12 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 | 操作 | 作用 |
 | --- | --- |
 | `friends`（读） | 互认的好友（`includePending` 带上待互认与冲突的），只来自 Accord 的好友表：`{ selfAuthor, certState, friends }`，每行的 `title` 是公钥派生的展示名，不读名片记录；指向同一公钥的多条通道合并成一行，顶层 `node`、`peerNode`、`scope` 取代表通道，`channels` 列出各条通道 |
-| `records`（读） | 按 `kind`、`author`、`id`、`cursor` 读好友分享的记录，不读 `binding`、`friends/rpc-` 前缀、`friends/session-read` 与 `friends/session-read-notice` |
+| `records`（读） | 按 `kind`、`author`、`id`、`cursor` 读好友分享的记录，不读 `binding`、`friends/rpc-` 前缀、`friends/session-read`、`friends/session-read-notice` 与 `friends/packaged-address` |
 | `publish` | 发布 `{ kind, id, body, audience? }`；同作者同内容不重发，换作者重发 |
 | `retract` | 撤回一条，或省略 `id` 撤回本机在这个 `kind` 下的全部（含队列里还没发出去的） |
 | `outbox`（读） | 待发与已同步条目的状态，从不给出 `body` |
 
-- `publish`、`retract` 拒绝保留类型 `binding`、`profile`、`friends`、`friends/card`、`coda/profile`、`coda/friends`、`friends/session-read`、`friends/session-read-notice`、整个 `friends/rpc-` 前缀，以及只能由个人根直签、经 `friends/graph-sync@1` 同步的好友事实 `coda/friend-claim`、`coda/friend-close`（网关绝不代签或撤回）；`kind` 须是 Accord 的格式，`id` 至多 200 个字符、256 字节，`body` 是对象且 JSON 至多 64 KiB，`audience` 每项是 `public` 或 `ed25519:` 加 64 位十六进制，至多 500 项。
+- `publish`、`retract` 拒绝保留类型 `binding`、`profile`、`friends`、`friends/card`、`coda/profile`、`coda/friends`、`friends/session-read`、`friends/session-read-notice`、`friends/packaged-address`、整个 `friends/rpc-` 前缀，以及只能由个人根直签、经 `friends/graph-sync@1` 同步的好友事实 `coda/friend-claim`、`coda/friend-close`（网关绝不代签或撤回）；`kind` 须是 Accord 的格式，`id` 至多 200 个字符、256 字节，`body` 是对象且 JSON 至多 64 KiB，`audience` 每项是 `public` 或 `ed25519:` 加 64 位十六进制，至多 500 项。
 - 没有身份、证书过期（或发布遇到 `invalid_state`）、`kind` 被暂停、发布失败时，待发的 `body` 暂存在本机 `outbox.json`；同步成功就释放 `body`，只留去重用的 `lastAuthor`、`lastSyncedHash`、`lastSyncedAt`；撤回完成就删掉条目。证书恢复后自动补发、补撤；待撤的条目记着排队时的作者（`targetAuthor`），换了作者不会替新作者撤，没有身份时的撤回只清本机未发出的待发，不排待撤。意图先落盘再签名，签名成功立即落盘确认；`outbox.json`、`policy.json` 读不出来（不是缺失或损坏）就报错，不当空表。
 - 旧版留在 `outbox.json` 里的保留类型条目（如已下线的名片 `friends/card`、升级前入队的 `friends/rpc-*`）读表时直接丢掉，随启动或下一次冲洗落盘清理，不补发、也不挡着别的待发条目。插件不会去撤回 Accord 里历史上已发布的旧名片记录。
 - 暂停与恢复某个 `kind` 的外发：`coda self policy.setKind '{"kind":"…","paused":true}'`，`coda self policy.get` 读现状（`policy.json`）；暂停只拦发布，不拦撤回。
@@ -331,6 +331,12 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 ## 目录封装助手的收方和提供方网关（未接线）
 
+0.43.5 起，friends 独占 Accord 种类 `friends/packaged-address`。通用网关不读写、不代发或撤回，旧队列里的发布与撤回也会清理。**生产不自动发布或使用地址**。没有新增记录协议、流、页面操作或权限。
+
+`lib/packaged-address.mjs` 仅供内部接线。先在两端部署接收校验。宿主须核实当前锚、接纳的 node/link、端点与范围、两端证书和校验能力，给出原签名行、真实来源与独立重读的当前版本。插件用已同步的事实库核同轮，再用正式 `checkGatewayAddress` 核机器直签、唯一目标和正文。空快照、gone 或撤回没有候选，失效或错版不回退。不存地址副本。UUID 只供候选寻址，不能证明身份、互认、在线、服务仍在、好友轮次或授权。
+
+发布还须宿主核实本机唯一网关实记录及当前 friends 实现。按机钥对串行直调本机 `coda/accord@1.publish`，换号发布高版本，失效用原作者、原目标、空正文和空受众尽力撤回。宿主须在来源行变化、关轮、换根、失证、断连、停机或登记失效时中止相关在途工作。现有插件投影缺原签名和来源，宿主尚未交接这些证据与取消通知，不能从页面补入。
+
 `lib/packaged-receiver.mjs` 仅实现 C 内部的 `select`、`forward-discovery` 和 `forward-use`。清单和模块没有注册记录、流或页面入口。此版本不能通过好友使用目录封装助手，不改变扫码、认领或已有授权。
 
 C 用本机已验事实库的 `foldPair` 核当前轮次，用 `rootChannels` 初筛通道。选路优先上次成功的合格通道。签给 B 的请求只送一次，经本机 Accord 的 `friend` 流送到该 B 真实记录的 `incoming-discovery` 或 `incoming-use`。仅转送规范的内层请求，验过答复后沿原路返回。内存只记通道偏好和有效期内的 D 与请求摘要去重信息。写入可能送达后失去可信答复，结果记为未知，不重发。
@@ -356,7 +362,7 @@ B 仅受理已认证的 `incoming-discovery` 和 `incoming-use`。本人签给 B
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
 - `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（发现空间内的原生资源、读取定向目录所需的资源字段）；`coda/agent-quota@1` 的 `read` 与 `coda/resource@1` 的 `read`（出借机读本机已有的额度缓存，脱敏后答给好友，见「分享剩余额度」）；`coda/resource-grant@1` 的 `inspect`（页面读各台持有机上的会话与模型授权 `list`、签发后按授权号核对现态 `get`、按 `requestId` 查回 `lookup-request`；机主在页面里对持有机的 `issue`、`update-scope`、`revoke` 由宿主按机主直写放行，要求 `uses` 写着这个协议）；`coda/usage@1` 的 `read`（发红包时读本机用量 buckets 推算可分享的剩余美元，见 `lib/packet-budget.mjs`）、`executions`（借用侧读本机的借用执行记录，决定何时刷新额度）与 `settlement`（红包授权每轮的结算，见「红包」）。借用侧的「好友借用」资源组同样是本插件发布的 `coda/resource@1` 记录。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）；`model-router/policy@1` 的 `read`（好友页按型号授权时经它的 `models` 列原生模型服务的型号名，没装模型管理与路由就退为手动填写型号 ID）；`coda/plugin@1` 的 `read`（好友页挑问 `models.targets` 的电脑时看各台的好友插件版本）。
-- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
+- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`、`friends/session-read`、`friends/session-read-notice`、`friends/packaged-address`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。`friends/session-read` 是好友读会话的授权（本机机器钥匙直签，受众恰是一位已互认的好友，撤销是同一 ID 的空受众发布），由 `lib/session-read.mjs` 经网关的专用入口签发与撤回。`friends/session-read-notice` 是跨机会话授权的发现通知（`body.v` 为 2，见「共享会话」），只是入口提示，不是凭据；它不与 v1 授权同种类，持有机同时当网关、撤权后通知没撤回时，v1 的读取入口也认不出它。v1 的读另外显式只认 `friends/session-read` 种类、`body.v` 不是 2 的记录：历史上混在这个种类里的发现通知一律拒读。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
 - 好友页读目录里的 `friends/machine@1`，Accord 的写（接受、互认、移除）在页面交互时发起；模块在 `activate` 时监听本机 Accord 记录（证书、好友表），用来刷新网关记录、写 `friends/machine@1`、证书恢复后冲洗待发队列。

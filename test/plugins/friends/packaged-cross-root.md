@@ -10,17 +10,17 @@
 set -e
 npm ci --ignore-scripts --no-audit --no-fund
 npm ci --prefix plugins/friends --ignore-scripts --no-audit --no-fund
-node --import ./test/coda-view-loader.mjs --test 'test/plugins/friends/*.test.mjs'
+node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read}.test.mjs
 ```
 
-仅跨根实验需要将 `BACKEND` 指向宿主 Git 仓根。只读指定提交，在临时归档内按宿主自己的锁文件安装依赖（含 protocol 6.67.0）。实验文件刻意不以 `.test.mjs` 结尾，常规测试不依赖外仓。
+仅跨根实验需要将 `BACKEND` 指向宿主 Git 仓根。只读指定提交，在临时归档内按宿主自己的锁文件安装依赖（含 protocol 6.72.0）。实验文件刻意不以 `.test.mjs` 结尾，常规测试不依赖外仓。
 
 ```sh
 (
   set -eo pipefail
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -rf "$d"' EXIT
-  git -C "$BACKEND" archive 2730f14ab52211b1543610028add0886c40ce69f backend | tar -x -C "$d"
+  git -C "$BACKEND" archive 5f2723a5d00faebf20fc47febb687cb9b38ffa64 backend | tar -x -C "$d"
   (cd "$d/backend" && npm ci --ignore-scripts --no-audit --no-fund)
   chmod -R a-w "$d/backend"
   CODA_PACKAGED_ARCHIVE="$d" node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
@@ -33,13 +33,20 @@ node --import ./test/coda-view-loader.mjs --test 'test/plugins/friends/*.test.mj
 
 沿用 backend 的 `test/friend-four-machine.test.mjs` 方法。每机独立临时 SQLite、机钥、合成根证书与锚、插件进程、HTTP 入口和 crossing。用回环网络和 Unix socket 模拟状态节点的拓扑、链路、拨号、离线和接收节点签头。分别跑 C link / B node、C node / B link，link 经 joinLink 登记，使用本侧 ID 和绑定的 peerNode，node 按对端节点名和网络 scope 认定。未连真实控制面。
 
-临时 friends 清单只模拟冻结网关定义、两条 friendStreams 和**测试专用**保留种类 `friends/test-packaged-address`。用真实 coda.put 生成本机记录，coda.delete 删除。宿主仅给 profile 和编解码器用于检查。未注册任何假流服务。用新到达的 binding GET 的签头单独执行入站门禁，未把 GET 当作业务入站。测试观察者能看两库作断言，两个宿主之间没有共享 UUID、互认标记或服务快照。
+临时目录复制本仓 friends 和锁定依赖。沿用正式清单的 `reservedAccordKinds`，按需启动真实 `main.mjs`，去掉隔离环境没有 CLI 的资源刷新命令。仅测试副本追加冻结网关定义、实现声明和两条 friendStreams 声明，用探针调用真实 `coda.put` / `coda.delete` 和 Accord。没有注册网关流处理器。另一插件经正式权限调用 Accord 和 social。只统计目标种类的目录行，正常好友模块仍会发布其他种类。
 
-### 目录能给什么
+测试进程调用 friends 内部地址模块。发布经探针转到 friends 工作进程，接收读取宿主的原件和来源，以独立只读 SQL 查询当前版本。双方用合成根签署互指声明，在各自临时内存事实库验签折叠，也测 B 本地签名关轮。未通过生产 graph-sync 建轮。双端校验能力、同步就绪及证据交接由测试模拟，取消和证书到期另由单测覆盖。没有从一端向另一端注入 UUID 或互认结果。
 
-- 按 `lib/gateway.mjs` 内部直调方式由 friends 调本机 `coda/accord@1.publish`，指定机器签名、预期本机作者和唯一受众（已认证对端机器钥匙）。记录按受众区分，正文只有本机网关 UUID。其他插件直读或代发、未声明的种类用机钥签、预期作者错误均被拒。没有经过通用 social 队列。其 `outbox.mjs` 与 `gateway.records` 的排除项独立于清单，正式保留还须隔离通用读写、撤回和旧队列，不能把本试验当作已有生产声明。
-- 经 `RecordDirectoryHost.request` 实取快照，并独立等真实跟随落库。两向各见 1 条，用本地绑定机钥核作者，验签并验篡改失败。核对 SQLite 来源通道、版本和插件 records 投影。投影没有原签名和来源，签名本身也不担保正文所指记录仍由 friends 持有。两库比对确认 UUID 与发布机实际记录相同、区别于 serviceID，接收端没有该普通网关行。与 C 同 R 且同样获 B 接纳的另一台机器 X 快照与候选均为 0。
-- B 移除 node 接纳后，仍有本地签名记录，C 的新快照为 0。重新接纳可再见原版本。B 删网关并换 key 重登记得到新 UUID，重新拉取签名目录仍见旧号，直到另发高版本。空正文、空受众撤回后快照和同步后的投影为 0，发布端仍有撤回版本，接收库有 gone 行。只核验当时的磁盘残留，未测重启、长期清理或物理擦除。
+### 地址与隔离
+
+- 其他插件直读、代发、空受众撤回均被宿主拒绝。经 social 读、发布和撤回也被拒绝。网关单测另验旧 outbox 丢弃发布及撤回、普通排队项仍可发送。没有有效轮次或没有本地登记时，内部发布被拒绝。
+- 两向通过 `RecordDirectoryHost.request` 取快照并等实际跟随落库。每向各一条，机器直签不带 cert，唯一受众和记录 ID 都是目标机钥。用 `checkGatewayAddress` 核原件，拒错来源、同根另一机器、投影、篡改与被替换版本。同 R 的 X 在 B 获接纳后仍看不到给 C 的地址。仅测试观察者跨库比对 UUID 与实际记录。
+- 临时断连、移除接纳、删除登记和清证时特意保留旧目录行，验证残留风险。B 移除 node 后 C 的新快照为空，重新接纳仍可能看到原版本。换 key 重登记后，另发高版本才会替换旧号。撤回时发布端留高版本，接收端只见 gone，旧原件不能再用。没有验证重启、物理擦除或生产监视器。
+
+### 宿主最小交接
+
+1. 在宿主内按当次绑定机钥和本机机钥定位原件，独立核来源、版本、未消失、锚、证书、端点、封禁、接纳与独占。确认双方均有新校验器并先接收再发送。不能把插件 records 投影、相同 profile 或绑定 GET 当作这些证据。
+2. 发送时核本机唯一实记录的 UUID、归属与当前实现，按机器对交给同一发布实例。宿主与本地事实库共同提供同步就绪和有效轮次。证书到期、换根、关轮、断连、停止或登记变更须同步取消并尽力撤回，目录来源或版本变化须废弃旧候选及在途结果。归档宿主未提供这一整套交接，生产没有自动接线。
 
 ### 每次请求还缺什么
 
