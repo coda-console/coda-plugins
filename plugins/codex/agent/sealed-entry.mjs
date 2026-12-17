@@ -26,6 +26,7 @@ import { isolatedCommand, nativeCodex, packagedConfig } from './isolated-config.
 import { checkServers } from './isolated-tools.mjs';
 import { keychainItem } from './keychain.mjs';
 import { isSessionId, SEALED_METHODS, SESSION_OPEN } from '../lib/isolated-session.mjs';
+import { projectInstructions } from './lend.mjs';
 import { readLines } from './lines.mjs';
 import { manualCodexApproval } from './manual-mode.mjs';
 import { codexOptionsAsShown } from './options.mjs';
@@ -215,17 +216,33 @@ export async function startSealed({ root: directory, createTools, label, hint })
     return services.services.length && !TURNS.includes(method) ? state.queue : next;
   }
 
-  const tools = createTools(root);
-  if (tools.close) process.on('exit', () => tools.close());
+  return startIsolatedAcp({ root, label, workspace, launch, tools: createTools(root),
+    models: new Set(entries.models.map(model => model.slug)), ready: signIn, opensSignedOut: services.services.length > 0,
+    // Renew only for the account the app-server was signed in to.
+    async refresh(connection, params) {
+      const state = signedIn.get(connection);
+      const renewed = await renewedTokens(accounts, { account: state?.applied, accountId: state?.accountId, generation: state?.generation }, params?.previousAccountId);
+      state.generation = renewed.generation;
+      return rpcTokens(renewed.tokens);
+    } });
+}
+
+// A mounted workspace has native tools and no reverse MCP services.
+export async function startIsolatedAcp({ root, label, workspace, launch, tools, mounted = false, ...runtime }) {
+  if (tools?.close) process.on('exit', () => tools.close());
   const instructionsFile = sessionId => join(root, `developer-instructions-${sessionId}.sha256`);
   function rememberInstructions(file, digest) {
     const temporary = `${file}.${process.pid}`;
     writeFileSync(temporary, digest, { mode: 0o600 });
     renameSync(temporary, file);
   }
-  let resumedInstructions;
-  sealRuntime({ launch, workspace, tools, models: new Set(entries.models.map(model => model.slug)), ready: signIn,
-    opensSignedOut: services.services.length > 0,
+  let resumedInstructions, environment;
+  sealRuntime({ launch, workspace, tools, mounted, ...runtime,
+    projectEnvironment(facts) {
+      workspace = facts?.root ?? workspace;
+      waits.workspaceAccess.root = workspace;
+      environment = projectInstructions(facts);
+    },
     async beforeTurn(connection, { threadId }) {
       const pending = resumedInstructions;
       if (pending?.sessionId !== threadId) return;
@@ -242,16 +259,10 @@ export async function startSealed({ root: directory, createTools, label, hint })
         rememberInstructions(file, digest);
       }
       if (resumedInstructions === pending) resumedInstructions = undefined;
-    },
-    // Renewed for the account the app-server was signed in to, and only while it is still that one.
-    async refresh(connection, params) {
-      const state = signedIn.get(connection);
-      const renewed = await renewedTokens(accounts, { account: state?.applied, accountId: state?.accountId, generation: state?.generation }, params?.previousAccountId);
-      state.generation = renewed.generation;
-      return rpcTokens(renewed.tokens);
     } });
   const version = JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@openai/codex/package.json'), 'utf8')).version;
-  const waits = new CodexWaits({ agentInfo: { name: 'codex', version } });
+  const waits = new CodexWaits({ agentInfo: { name: 'codex', version },
+    workspaceAccess: mounted ? { mode: 'provider-mount', root: workspace } : undefined });
   const parse = line => { try { return JSON.parse(line); } catch { return null; } };
   const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
   const toCodex = message => {
@@ -276,7 +287,8 @@ export async function startSealed({ root: directory, createTools, label, hint })
   const closing = new Map(), held = [];
   listen(line => {
     let message = parse(line);
-    // codex-acp asks nothing of Coda here: no permission, file or terminal of the host's.
+    if (mounted && message?.method === 'session/request_permission') return say(message);
+    // No file or terminal of the host's.
     if (message?.method && 'id' in message) return void input.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `${label} 只通过宿主交来的 MCP 工具做事` } })}\n`);
     if (message && !message.method && message.id === initializing && message.result) message = { ...message, result: declared(message.result) };
     // A session that opened keeps the services and instructions it was opened with, one that did not drops them; one closed
@@ -284,11 +296,11 @@ export async function startSealed({ root: directory, createTools, label, hint })
     const answered = opening && message && !message.method && opening.id === message.id && opening;
     if (answered) opening = null;
     if (answered?.open) {
-      tools.settle?.(answered.set, !message.error);
+      tools?.settle?.(answered.set, !message.error);
       settleInstructions(!message.error);
       const sessionId = !message.error && (message.result?.sessionId ?? answered.sessionId);
       if (sessionId && opened && opened !== sessionId) {
-        tools.forget(opened);
+        tools?.forget(opened);
         opening = { id: `coda-replaced-${opened}` };
         input.write(`${JSON.stringify({ jsonrpc: '2.0', id: opening.id, method: 'session/close', params: { sessionId: opened } })}\n`);
       }
@@ -300,7 +312,10 @@ export async function startSealed({ root: directory, createTools, label, hint })
     }
     // A close answered with an error closed it too: codex-acp forgets the session whatever its close met.
     if (message && !message.method && closing.has(message.id)) {
-      if (closing.get(message.id) === opened) { (tools.release ?? tools.forget)(opened); opened = null; }
+      if (closing.get(message.id) === opened) {
+        if (tools) (tools.release ?? tools.forget)(opened);
+        opened = null;
+      }
       closing.delete(message.id);
     }
     if (message?.params?.update?.sessionUpdate === 'available_commands_update') return;
@@ -308,6 +323,7 @@ export async function startSealed({ root: directory, createTools, label, hint })
     while (!opening && held.length) fromCoda(held.shift());
   });
   listenExit(exit => {
+    if (mounted && waits.stopping && exit.code === 0) process.exit(0);
     if (waits.stopping) return;
     const message = describeExit(exit);
     process.stderr.write(`${message}\n`);
@@ -317,6 +333,7 @@ export async function startSealed({ root: directory, createTools, label, hint })
   const NAMED = new Set(['session/load', 'session/resume', 'session/close']);
   function fromCoda(line) {
     let message = parse(line);
+    if (mounted && message && !message.method && 'id' in message) return input.write(line + '\n');
     if (!message?.method) return;
     const params = message.params ?? {};
     if (!SEALED_METHODS.has(message.method)) {
@@ -342,19 +359,20 @@ export async function startSealed({ root: directory, createTools, label, hint })
       let instructions, legacy;
       const cwd = params.cwd ?? workspace;
       try {
-        checkServers(params.mcpServers, cwd);
+        if (!mounted) checkServers(params.mcpServers, cwd);
         instructions = sessionInstructions(params.systemPrompt);
-        legacy = message.method !== 'session/new' && tools.hasManifest(params.sessionId);
+        if (tools) legacy = message.method !== 'session/new' && tools.hasManifest(params.sessionId);
       }
       catch (error) { return say({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }); }
       const given = instructions || params._meta?.[INSTRUCTIONS];
-      const meta = typeof given === 'string' && given ? { [INSTRUCTIONS]: given } : {};
+      const text = [typeof given === 'string' && given, environment].filter(Boolean).join('\n\n');
+      const meta = text ? { [INSTRUCTIONS]: text } : {};
       message = { ...message, params: { cwd: workspace, mcpServers: [], sessionId: params.sessionId, _meta: meta } };
       const { agent, coda } = waits.fromCoda(message);
       for (const each of coda) say(each);
       if (!agent.length) return;
       opening = { id: message.id, sessionId: params.sessionId, open: true,
-        newSession: message.method === 'session/new', instructions: meta[INSTRUCTIONS], set: tools.stage?.(params.mcpServers, cwd, legacy) };
+        newSession: message.method === 'session/new', instructions: meta[INSTRUCTIONS], set: tools?.stage?.(params.mcpServers, cwd, legacy) };
       stageInstructions();
       for (const each of agent) input.write(`${JSON.stringify(each)}\n`);
       return;
@@ -362,13 +380,15 @@ export async function startSealed({ root: directory, createTools, label, hint })
     if (message.method === 'initialize') {
       message = { ...message, params: { protocolVersion: params.protocolVersion, clientInfo: params.clientInfo } };
       initializing = message.id;
+    } else if (mounted && message.method === '_session/steering') {
+      message = { ...message, params: { ...params, _meta: { steering: { idleBehavior: 'promptRequired' } } } };
     } else if (message.method === 'session/list') message = { ...message, params: { cwd: workspace, cursor: params.cursor } };
     else if (message.method === 'session/close') closing.set(message.id, params.sessionId);
     waits.codaRequest(message);
     toCodex(message);
   }
   readLines(process.stdin).on('line', line => { if (opening) held.push(line); else fromCoda(line); })
-    .on('close', () => { waits.stopping = true; for (const each of waits.endTasks('cancelled')) say(each); tools.close?.(); input.end(); });
+    .on('close', () => { waits.stopping = true; for (const each of waits.endTasks('cancelled')) say(each); tools?.close?.(); input.end(); });
 
   const adapter = new URL(import.meta.resolve('@agentclientprotocol/codex-acp'));
   registerHooks({ load(url, context, nextLoad) {

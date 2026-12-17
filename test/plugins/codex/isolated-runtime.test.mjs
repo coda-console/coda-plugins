@@ -142,6 +142,11 @@ test('the Core adapter rejects ACP frames larger than the runtime limit',
     assert.match(stderr, /too_large/);
   });
 
+test('sealed keeps the complete pre-Layer packaged configuration', async () => {
+  const before = JSON.parse(await readFile(new URL('../../fixtures/codex-sealed-config.json', import.meta.url)));
+  assert.deepEqual(packagedConfig('/catalog.json'), before);
+});
+
 test('the native CLI launches directly with private directories and only the network settings from the host', () => {
   const network = Object.fromEntries(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy',
     'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'].map(name => [name, 'host-' + name]));

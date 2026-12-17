@@ -24,7 +24,7 @@
 //    of substance follows it (or the prompt ends otherwise). (b) The last step of the turn in the transcript is an upstream error: the
 //    error is told unless the turn already said something on ACP (a reply text, a tool that succeeded) or the transcript could not be
 //    read. Nothing else of the relay changes.
-// (The state of 5 and 8 — the prompts, the held chunk, the retry notices, the transcript — is turns.mjs, which friend-runtime.mjs uses, too.)
+// (The state of 5 and 8 — the prompts, the held chunk, the retry notices, the transcript — is turns.mjs, also used by the packaged entry.)
 // 9. Auto answers agy's permission request for verified host MCP once; the shim still delegates to Coda's socket.
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';

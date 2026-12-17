@@ -244,10 +244,7 @@ test(`real ${plugin} packaged and isolated entries pass sealed without login or 
   }
 });
 
-// Antigravity's isolated entry lends agy in agent-layer, which the layer-* integration tests accept (CODA_TEST_AGY_LAYER): the gate
-// drives only its packaged entry through the clean room, and holds the isolated one to refusing, before any Layer, a project machine
-// that offers no provider.
-test('real antigravity packaged entry passes sealed without login or quota; its isolated entry refuses to start without a provider', { timeout: 180_000 }, async () => {
+test('real antigravity passes packaged checks and propagates layer-lend provider refusal before ACP', { timeout: 180_000 }, async () => {
   const data = await check('plugins/antigravity');
   bothPassed(data, 'antigravity', ['packaged']);
   const subject = 'antigravity (packaged business)';
@@ -259,5 +256,5 @@ test('real antigravity packaged entry passes sealed without login or quota; its 
   const isolated = data.results.filter(item => item.subject.startsWith('antigravity (isolated'));
   assert.deepEqual(isolated.map(({ subject, level, rule, status }) => ({ subject, level, rule, status })),
     [{ subject: 'antigravity (isolated)', level: 'sealed-boundary', rule: 'sealed.provider', status: 'pass' }]);
-  assert.match(isolated[0].message, /提供方.*未启动 Layer/);
+  assert.match(isolated[0].message, /清单摘要.*layer-lend.*missing files__read.*70 退出.*未启动 Layer/);
 });

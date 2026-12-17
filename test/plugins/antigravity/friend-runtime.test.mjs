@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,18 +11,14 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
-import { fileDigest, startLayer } from '../../../plugins/antigravity/agent/layer.mjs';
-import { activate, deactivate, openRun, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
-import { FILES_SERVER, fakeProject, forwardTo } from './fake-project-files.mjs';
-import { standIn } from './stand-in-launch.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
 const kind = 'antigravity/friend-runtime@1';
 const fixtureToken = JSON.stringify({ token: { refresh_token: 'fixture-only' }, auth_method: 'oauth-personal' });
+const settings = { 'antigravity.layerPath': '/test/manifest.json', 'antigravity.layerSha256': 'a'.repeat(64) };
 const runtime = 'coda/agent-runtime@1';
-const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
-const jpeg = '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A7iiiiv8AQA+XP//Z';
 
 test('Claude and Antigravity leave runtime streams to Core and resolve grants with the authenticated subject', async () => {
   for (const id of ['claude', 'antigravity']) {
@@ -31,7 +27,7 @@ test('Claude and Antigravity leave runtime streams to Core and resolve grants wi
     assert.deepEqual(contributes.friendStreams.find(one => one.kind === runtime)?.streams, ['runtime-out', 'runtime-in', 'runtime-result']);
     const { registerRuntime } = await import(new URL('isolated-runtime.mjs', path));
     const agent = id === 'claude' ? 'claude-sdk' : id;
-    // Antigravity marks the directory of a session opened by the direct route under its state (agent/snapshot.mjs UNBOUND).
+    // Antigravity marks the directory of a session opened by the direct route under its state.
     const state = await mkdtemp(join(tmpdir(), 'agy-grant-state-'));
     const host = createMockCoda({ plugin: { id, state } });
     const streams = [];
@@ -82,10 +78,20 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-test('the friend catalog keeps the CLI default and distinct levels across login changes without reopening agy', async t => {
+test('the friend catalog reuses models across login changes but rejects a tampered Layer', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
-  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const artifacts = [];
+  for (const name of ['layer', 'layer-lend']) {
+    await writeFile(join(dir, name), name);
+    artifacts.push({ name, path: name, size: name.length, sha256: hash(name) });
+  }
+  const path = join(dir, 'manifest.json');
+  const release = JSON.stringify({ schema: 'layer-release@1', artifacts });
+  await writeFile(path, release);
+  const layer = { 'antigravity.layerPath': path, 'antigravity.layerSha256': hash(release) };
+  const host = createMockCoda({ settings: layer, plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   const state = Promise.withResolvers();
   let login = null, latest;
@@ -97,14 +103,22 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
     return result;
   } };
   const probeDirs = [];
-  await activate(coda, { layerReady: async () => ({ ok: true }), recheckLogin: async () => login, probeLaunch: (run, options) => {
-    probeDirs.push(run.directory);
-    return standIn(FIXTURE, { args: ['acp'] })(run, options);
+  bind(coda);
+  await activate(coda, { recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
+    assert.deepEqual(descriptor.requires, ['credentials']);
+    probeDirs.push(directory);
+    onReadiness({ installed: true, credentials: { state: 'ready' } });
+    const child = spawn(process.execPath, [FIXTURE, 'acp'], { env: { HOME: directory } });
+    input.pipe(child.stdin);
+    child.stdout.pipe(output);
+    signal.addEventListener('abort', () => child.stdin.end());
+    await once(child, 'close');
   } });
   const deadline = new AbortController();
   const catalog = await Promise.race([state.promise,
     delay(3000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Antigravity 未发布模型目录'); }),
   ]).finally(() => deadline.abort());
+  assert.deepEqual(catalog.readiness, { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } });
   assert.equal(catalog.defaultModel, 'm');
   assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [
     ['m', ['low', 'medium', 'high']], ['xh', ['low', 'medium', 'high', 'xhigh']], ['none', []],
@@ -112,45 +126,47 @@ test('the friend catalog keeps the CLI default and distinct levels across login 
   await new Promise(resolve => setImmediate(resolve));
   // A resource change after logout is only a hint. The read-only login check decides.
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(latest.readiness.credentials.state, 'missing');
+  await t.waitFor(() => assert.equal(latest.readiness.credentials.state, 'missing'));
   login = fixtureToken;
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(latest.readiness.credentials.state, 'ready');
+  await t.waitFor(() => assert.equal(latest.readiness.credentials.state, 'ready'));
   assert.deepEqual(latest.models, catalog.models);
+  await writeFile(join(dir, 'layer'), 'LAYER');
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
+  await t.waitFor(() => assert.equal(latest.readiness.installed, false));
+  assert.equal(latest.readiness.catalog.state, 'error');
+  assert.match(latest.readiness.catalog.reason, /Layer制品摘要不符/);
   assert.equal(probeDirs.length, 1);
   assert.equal(existsSync(probeDirs[0]), false);
 });
 
 const FIXTURE = fileURLToPath(new URL('fixture.mjs', import.meta.url));
-const TURNS = fileURLToPath(new URL('friend-turn-agent.mjs', import.meta.url));
 
-test('the catalog probe reads the CLI binding from the plugin process, each time it asks', async t => {
-  t.mock.property(process, 'platform', 'darwin');
-  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
-  const previous = process.env.CODA_TOOLS;
-  delete process.env.CODA_TOOLS;
-  t.after(async () => {
-    if (previous !== undefined) process.env.CODA_TOOLS = previous;
-    await rm(dir, { recursive: true, force: true });
-  });
-  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
-  let bindings = { agy: process.execPath };
-  host.coda.spawn = (command, args) => {
-    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify(bindings) }, stdio: ['ignore', 'pipe', 'pipe'] });
+function bind(coda) {
+  coda.spawn = (command, args) => {
+    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy: process.execPath }) }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
     return child;
   };
-  t.after(async () => { await deactivate(); await host.close(); });
-  const read = Promise.withResolvers();
-  await activate(host.coda, { layerReady: async () => ({ ok: true }), probeLaunch: async (run, { executable }) => {
-    const bound = await executable(run.signal);
-    bindings = {};
-    read.resolve([bound, await executable(run.signal)]);
-    throw new Error('探测到此为止');
+}
+
+test('catalog publishes the runner refusal without local details', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const state = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
+  const host = createMockCoda({ settings, plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
+  t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
+  const published = Promise.withResolvers();
+  const coda = { ...host.coda, put: async (ref, body) => {
+    if (ref.kind === runtime && body.spec.readiness.catalog.state === 'error') published.resolve(body.spec.readiness);
+    return host.coda.put(ref, body);
+  } };
+  bind(coda);
+  const reason = 'Layer 的 HVF 不可用';
+  await activate(coda, { probeLaunch: async ({ descriptor }, { onReadiness }) => {
+    assert.equal(descriptor.harness.source, process.execPath);
+    onReadiness({ installed: false, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
   } });
-  assert.deepEqual(await read.promise, [process.execPath, null]);
+  assert.deepEqual(await published.promise, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
 });
 
 // A borrower whose Coda predates the Layer lending still opens the friend stream (acp-out/acp-in, session-v2): nothing is started
@@ -164,8 +180,11 @@ test('the friend stream of older borrowers starts nothing: its first request is 
   const spawned = [], probed = [];
   host.coda.spawn = (...args) => { spawned.push(args); throw new Error('出借端不该启动任何进程'); };
   const children = () => promisify(execFile)('pgrep', ['-P', String(process.pid)]).then(({ stdout }) => stdout.trim().split('\n'), () => []);
+  const id = await activate(host.coda, { probeLaunch: run => probed.push(run) });
+  // Activation can resolve agy for catalog discovery independently of the legacy stream.
+  await t.waitFor(async () => assert.equal((await host.coda.list(runtime))[0].spec.readiness.catalog.state, 'error'));
+  spawned.length = 0;
   const before = await children();
-  const id = await activate(host.coda, { layerReady: async () => ({ ok: false, reason: '本用例不探测目录' }), probeLaunch: run => probed.push(run) });
   const ref = { kind, id }, caller = { caller: { plugin: 'friends' } };
   const url = 'http://stream/?' + new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });
   const write = message => host.stream(ref, 'session', new Request(url, { method: 'POST', body: JSON.stringify(message) + '\n' }), caller);
@@ -183,120 +202,6 @@ test('the friend stream of older borrowers starts nothing: its first request is 
   assert.equal(existsSync(join(dir, 'friend-sessions')), false);
 });
 
-// A run as the Core isolated entry opens it, on the stand-in agy of friend-turn-agent.mjs (it answers a prompt with what it was
-// given), its project machine a fake one: `call` sends a request and returns its answer.
-async function standInRun(t) {
-  t.mock.property(process, 'platform', 'darwin');
-  const dir = await mkdtemp(join(tmpdir(), 'agy-core-run-'));
-  const project = await fakeProject(t);
-  const stop = new AbortController();
-  const native = await openRun({ directory: dir, stop, signal: stop.signal, executable: () => process.execPath, launch: standIn(TURNS),
-    forward: forwardTo(project.url) });
-  t.after(async () => { stop.abort(); await native.done; await native.output.return(); await rm(dir, { recursive: true, force: true }); });
-  return async (id, method, params) => {
-    await native.send({ jsonrpc: '2.0', id, method, params });
-    for (;;) {
-      const { value, done } = await native.output.next();
-      assert.equal(done, false);
-      if (value.id === id) return value;
-    }
-  };
-}
-const opened = { protocolVersion: 1, _meta: { coda: { friendMcpNames: [], providerMcpNames: [FILES_SERVER] } } };
-
-test('the Core isolated entry hands the text and image blocks of a prompt to agy and drops other blocks; agy is given no MCP', async t => {
-  const call = await standInRun(t);
-  const { result: { agentCapabilities } } = await call(1, 'initialize', opened);
-  assert.equal(agentCapabilities.loadSession, true);
-  const session = await call(2, 'session/new', { cwd: '/no-project', mcpServers: [] });
-  assert.deepEqual(session.result._meta.coda.friendMcpNames, []);
-  const blocks = [{ type: 'text', text: 'look' }, { type: 'image', mimeType: 'image/png', data: png },
-    { type: 'audio', mimeType: 'audio/wav', data: 'AAAA' }, { type: 'image', mimeType: 'image/jpeg', data: jpeg }];
-  const prompt = await call(3, 'session/prompt', { sessionId: session.result.sessionId, prompt: blocks });
-  assert.equal(prompt.error, undefined);
-  assert.deepEqual(prompt.result.received.prompt, [blocks[0], blocks[1], blocks[3]]);
-});
-
-test('the Core isolated entry splits the slash words of a prompt, so that agy reads none as a command', async t => {
-  const call = await standInRun(t);
-  await call(1, 'initialize', opened);
-  const { result: { sessionId } } = await call(2, 'session/new', { cwd: '/project', mcpServers: [] });
-  const text = text => ({ type: 'text', text });
-  const image = { type: 'image', mimeType: 'image/png', data: png };
-  const blocks = [text('上下文\n请看 /plan 和 /Users/foo'), image, text('/learn\t/grill-me a/b / '),
-    text('//plan'), text('a //plan /x')];
-  const { result } = await call(3, 'session/prompt', { sessionId, prompt: blocks });
-  assert.deepEqual(result.received.prompt, [
-    text('上下文\n请看 /'), text('plan 和 /'), text('Users/foo'), image, text('/'), text('learn\t/'), text('grill-me a/b / '),
-    text('//'), text('plan'), text('a //'), text('plan /'), text('x'),
-  ]);
-});
-
-// A run as the Core isolated entry opens it, through the Layer launch itself (startLayer) up to the Layer's start: in its place the
-// stand-in agy runs, in the run's private home. With the project machine's provider, the workspace is mounted. `instructions`: the
-// session's systemPrompt, given what initialize answered.
-async function layerRun(t, { catalog = false, offered = !catalog, instructions = async () => undefined } = {}) {
-  t.mock.property(process, 'platform', 'darwin');
-  const dir = await mkdtemp(join(tmpdir(), 'agy-layer-run-'));
-  const project = await fakeProject(t);
-  const stop = new AbortController();
-  const layer = { path: TURNS, sha256: await fileDigest(TURNS) };
-  const launch = (run, started) => startLayer(run, { ...started, layer, login: async () => 'fake-local-only',
-    spawnLayer: (file, args, options) => spawn(process.execPath, [TURNS], { ...options, env: { HOME: run.home } }) });
-  const native = await openRun({ directory: dir, stop, signal: stop.signal, catalog, executable: () => TURNS, launch, forward: forwardTo(project.url) });
-  t.after(async () => { stop.abort(); await native.done; await native.output.return(); await rm(dir, { recursive: true, force: true }); });
-  const call = async (id, method, params) => {
-    await native.send({ jsonrpc: '2.0', id, method, params });
-    for (;;) {
-      const { value, done } = await native.output.next();
-      assert.equal(done, false);
-      if (value.id === id) return value;
-    }
-  };
-  const { result: { agentCapabilities } } = await call(1, 'initialize', { protocolVersion: 1, _meta: { coda: { friendMcpNames: [],
-    ...offered ? { providerMcpNames: [FILES_SERVER] } : {} } } });
-  const systemPrompt = await instructions(agentCapabilities);
-  const { result: { received } } = await call(2, 'session/new', { cwd: '/project', mcpServers: [], ...systemPrompt ? { systemPrompt } : {},
-    ...catalog ? { _meta: { coda: { probe: true } } } : {} });
-  return { agentCapabilities, cwd: received.cwd, received };
-}
-
-test('a lent session with the project machine\'s workspace mounted declares it at initialize: agy\'s working directory, the mount', async t => {
-  const { agentCapabilities, cwd } = await layerRun(t);
-  assert.deepEqual(agentCapabilities._meta?.coda?.workspaceAccess, { mode: 'provider-mount', root: '/workspace/view/ws' });
-  assert.equal(cwd, agentCapabilities._meta.coda.workspaceAccess.root);
-});
-
-test('a run with no provider, so no mount (the catalog probe), declares no workspace access', async t => {
-  const { agentCapabilities, cwd } = await layerRun(t, { catalog: true });
-  assert.equal(agentCapabilities._meta?.coda?.workspaceAccess, undefined);
-  assert.notEqual(cwd, '/workspace/view/ws');
-});
-
-// The project machine as it is (CODA_TEST_CODA_BACKEND: a coda checkout's `backend` at 3cb4599 or later, its packages installed) takes
-// the declaration with its own check, as adapters/acp.mjs does, and words the borrowed session's instructions with its own builder
-// for that access (service.mjs `borrowedWorkspaceContext(cwd, { mount: access.root })`): what agy is given is the mounted version.
-const BACKEND = process.env.CODA_TEST_CODA_BACKEND;
-test('against the backend\'s own handling of the declaration: agy is told to work in the mount, not through a workspace MCP', {
-  skip: !BACKEND && 'CODA_TEST_CODA_BACKEND 未设置（coda 仓 3cb4599 起的 backend 目录，已装依赖）' }, async t => {
-  const { workspaceAccessProblem } = await import(join(BACKEND, 'src/domain/agent-protocol.mjs'));
-  const { borrowedWorkspaceContext } = await import(join(BACKEND, 'src/components/session-config/borrowed-workspace-context.mjs'));
-  const checkout = await realpath(await mkdtemp(join(tmpdir(), 'agy-backend-checkout-')));
-  t.after(() => rm(checkout, { recursive: true, force: true }));
-  await promisify(execFile)('git', ['init', '-q', '-b', 'main', checkout]);
-  const { cwd, received } = await layerRun(t, { instructions: async ({ _meta }) => {
-    const declared = _meta?.coda?.workspaceAccess;
-    assert.equal(workspaceAccessProblem(declared, true), null);
-    const text = await borrowedWorkspaceContext(checkout, { skills: [], skillsDirs: [], mount: declared.root });
-    return { mode: 'append', content: [{ type: 'text', text }] };
-  } });
-  const told = received._meta.antigravity.systemPrompt.append;
-  assert.ok(told.includes(`你的工作目录是 ${JSON.stringify(cwd)}，它挂载了项目机上的工作副本 ${JSON.stringify(checkout)}`), told);
-  assert.ok(told.includes(`例如写到 ${JSON.stringify(cwd + '/tmp/sketch.html')} 的草图，引用 ${JSON.stringify(join(checkout, 'tmp/sketch.html'))}`), told);
-  assert.doesNotMatch(told, /通过 workspace MCP/);
-});
-
-// A home with the CLI's token file as the lender's own (never the friend session's private home).
 async function loginHome(t, token) {
   const home = await mkdtemp(join(tmpdir(), 'agy-login-'));
   t.after(() => rm(home, { recursive: true, force: true }));

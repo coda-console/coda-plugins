@@ -1,6 +1,4 @@
-// The final upstream error and retry notices of `agy acp`, as one state machine for everything that relays agy's ACP: the entry (entry.mjs, the
-// local session) and the friend runtime (friend-runtime.mjs: the Core isolated entry and the borrowed-friend stream). It is what entry.mjs says at
-// 5, 8(a) and 8(b) of its head comment, on the messages that come out of agy:
+// The ordinary and packaged entries share handling of upstream errors and retry notices.
 //   - a one-line retry notice ("⚠ API error (attempt N): ...", retry.mjs) is not passed on;
 //   - a one-line final error notice (failure.mjs) of a session with a prompt under way is held back; what comes of substance after it lets it
 //     through, first and in order; the answer `end_turn` that follows drops it and becomes the error of the turn; any other answer lets it through
