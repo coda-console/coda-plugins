@@ -1,7 +1,7 @@
 // Opt in with the read-only backend archive in packaged-cross-root.md.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +11,6 @@ import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
-import { openFriendFactsStore } from '../../../plugins/friends/lib/friend-facts-store.mjs';
-import { createAddressPublisher, gatewayCandidate } from '../../../plugins/friends/lib/packaged-address.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
 import { KIND, PROFILE, INBOUND, OUTBOUND, matchesPeer } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
@@ -64,13 +62,53 @@ async function machine(t, name, link, root = generateIdentity()) {
     if (id === 'friends') {
       cpSync(new URL('../../../plugins/friends/', import.meta.url), at, { recursive: true });
       writeFileSync(join(at, 'package.json'), JSON.stringify({ ...manifest, main: 'probe.mjs', contributes }));
+      appendFileSync(join(at, 'main.mjs'), '\nexport { graphSync };');
       writeFileSync(join(at, 'probe.mjs'), `
-        import { activate as real } from './main.mjs';
+        import { createAddressPublisher, gatewayCandidate } from './lib/packaged-address.mjs';
+        import { activate as real, friendRounds, graphSync } from './main.mjs';
         export { deactivate } from './main.mjs';
         export async function activate(coda) {
-          await real(coda);
+          let native;
+          await real({ ...coda, serve(name, handler) {
+            if (name === 'graph-sync') native = handler;
+            return coda.serve(name, handler);
+          } });
           ${operations}
           ${registration}
+          const facts = friendRounds();
+          let publisher, candidate;
+          const context = input => ({ ...input, signal: new AbortController().signal });
+          const push = async ({ root, item }) => {
+            const body = JSON.stringify({ v: 1, id: 'owner', op: 'push', input: { peer: null, items: [item] } });
+            return (await native(new Request('http://local/v1', { method: 'POST', body }),
+              { caller: { principal: { owner: true, subject: root } } })).json();
+          };
+          probe('native', push);
+          probe('sync', async ({ root, peer }) => {
+            await graphSync.sync();
+            return facts.current(root, peer)?.roundId ?? null;
+          });
+          // 在一次真实发布落库后、工作进程收到结果前插入本人关轮。
+          let close;
+          const transport = { async call(ref, op, input, options) {
+            const result = await coda.call(ref, op, input, options);
+            if (close && input.audience.length) {
+              const reply = await push(close);
+              if (reply.result.results[0] !== 'stored' || !options.signal.aborted) throw new Error('close missed');
+            }
+            return result;
+          } };
+          probe('address', input => {
+            publisher ??= createAddressPublisher(transport, facts, input.local.key, input.peer.machine);
+            close = input.close;
+            return publisher.publish(context(input));
+          });
+          probe('withdraw', () => publisher.withdraw());
+          probe('cancelled', () => candidate.signal.aborted);
+          probe('candidate', ({ row, input }) => {
+            candidate = gatewayCandidate(row, context(input), facts);
+            return candidate && { id: candidate.id, roundId: candidate.roundId };
+          });
         }`);
     } else {
       mkdirSync(at);
@@ -119,6 +157,27 @@ async function machine(t, name, link, root = generateIdentity()) {
     res.on('close', () => out.destroy());
     req.pipe(out);
   });
+  // Relay the existing single-hop graph-sync upgrade, as in backend/test/friend-tunnel-world.
+  node.on('upgrade', (req, socket) => {
+    socket.on('error', () => socket.destroy());
+    const [, ip, path] = /\/dial\/([^/]+)(\/.*)$/.exec(req.url);
+    const peer = m.peers.find(p => p.ip === ip);
+    if (!peer?.online) return socket.destroy();
+    const sender = { node: m.node, ...peer.link ? { link: peer.link } : { entrance: 'friend' } };
+    const { authorization, host, ...headers } = req.headers;
+    const out = request({ hostname: '127.0.0.1', port: peer.port, path, headers: { ...headers, ...peer.sign(sender) } });
+    out.on('upgrade', (res, remote, head) => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ' + res.headers.upgrade + '\r\n\r\n');
+      socket.write(head);
+      remote.on('error', () => remote.destroy());
+      remote.on('close', () => socket.destroy());
+      socket.on('close', () => remote.destroy());
+      socket.pipe(remote).pipe(socket);
+    });
+    out.on('response', res => { res.resume(); socket.destroy(); });
+    out.on('error', () => socket.destroy());
+    out.end();
+  });
   await new Promise(resolve => node.listen(join(net, 'control.sock'), resolve));
   t.after(async () => {
     service.recordDirectoryHost.stop();
@@ -143,20 +202,17 @@ async function machine(t, name, link, root = generateIdentity()) {
   for (const id of ['friends', 'other']) service.plugins.install(id);
   host.listening(service.serviceID);
   m.probe = (method, input, plugin = 'friends') => host.contribute(plugin, 'probe', method, input);
-  m.facts = openFriendFactsStore(':memory:', { servedRoots: [root.author] });
-  t.after(() => m.facts.close());
+  m.check = (row, input) => m.probe('candidate', { row, input });
+  m.sync = () => m.probe('sync', { root: root.author, peer: m.peer.root.author });
+  m.push = async item => {
+    const reply = await m.probe('native', { root: root.author, item });
+    assert.deepEqual(reply.result.results, ['stored']);
+  };
   m.register = async () => { m.record = await m.probe('put', 'first'); };
   return m;
 }
 
 async function connect(m, peer) {
-  m.publisher = createAddressPublisher({
-    call(ref, method, input) {
-      assert.deepEqual(ref, { kind: 'coda/accord@1', id: 'local' });
-      assert.equal(method, 'publish');
-      return m.probe(method, input);
-    },
-  }, m.facts, m.key, peer.key);
   m.peer = peer;
   m.peers.push(peer);
   m.channel = m.link ? 'link:' + m.link : 'node:' + peer.node;
@@ -167,20 +223,20 @@ async function connect(m, peer) {
   m.candidates = async () => (await m.probe('read', { kind, author: m.friends.boundMachine(m.channel), includeAudience: true })).records;
 }
 
-// Exercise the real fact verifier and fold. No assumption that a binding implies a round.
-function round(c, b) {
+async function round(c, b) {
   const roundId = randomBytes(16).toString('hex');
-  const items = [c, b].map(m => ({ lane: 'claim', record: signRecord({
-    author: m.root.author, kind: 'coda/friend-claim', id: m.peer.root.author, version: 1,
-    body: { roundId, role: m === c ? 'init' : 'accept' },
-  }, m.root.privateKey) }));
   for (const m of [c, b]) {
-    m.roundId = roundId;
-    assert.deepEqual(m.facts.push({ servedRoot: m.root.author, items, source: 'replica' }).results, ['stored', 'stored']);
+    await m.push({ lane: 'claim', record: signRecord({
+      author: m.root.author, kind: 'coda/friend-claim', id: m.peer.root.author, version: 1,
+      body: { roundId, role: m === c ? 'init' : 'accept' },
+    }, m.root.privateKey) });
+    if (m === c) assert.equal(await c.sync(), null);
   }
+  for (const m of [c, b]) assert.equal(await m.sync(), roundId);
+  return roundId;
 }
 
-// Test-only adapter: no production host hands these facts, capability checks or cancellation to friends.
+// Only host evidence and capability handoff are simulated.
 async function evidence(m) {
   const { friends, service, channel } = m;
   const local = { ...friends.certInfo(), id: service.serviceID };
@@ -190,7 +246,7 @@ async function evidence(m) {
   const head = stored(m, peer.machine, local.key);
   const current = online && friends.adminRoot() === local.root
     && friends.reservedBy(kind)?.plugin === 'friends' && service.plugins.current('friends').protocolImplementations.some(row => row.kind === KIND);
-  return { local, peer, gateways, current, supported: true, synced: true, roundId: m.roundId, signal: new AbortController().signal,
+  return { local, peer, gateways, current, supported: true,
     version: head?.source === channel && !head.gone ? head.version : undefined };
 }
 
@@ -263,10 +319,10 @@ async function candidate(m) {
   assert.equal(row.version, signed.version);
   const context = await evidence(m), raw = original(m);
   assert.deepEqual(raw.record, signed);
-  assert.equal(gatewayCandidate(raw, context, m.facts), id);
-  assert.throws(() => gatewayCandidate({ ...raw, node: 'node:wrong' }, context, m.facts));
-  assert.throws(() => gatewayCandidate({ ...raw, record: projection[0] }, context, m.facts));
-  assert.throws(() => gatewayCandidate({ ...raw, record: { ...signed, body: { id: randomUUID() } } }, context, m.facts));
+  assert.deepEqual(await m.check(raw, context), { id, roundId: m.roundId });
+  await assert.rejects(m.check({ ...raw, node: 'node:wrong' }, context));
+  await assert.rejects(m.check({ ...raw, record: projection[0] }, context));
+  await assert.rejects(m.check({ ...raw, record: { ...signed, body: { id: randomUUID() } } }, context));
   const path = [m.channel, scope, KIND].map(encodeURIComponent).join('/');
   for (const name of OUTBOUND) {
     const parse = value => friendStreamOf({ url: 'http://local/' + path + '/' + value + '/streams/' + name });
@@ -308,13 +364,13 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   for (const [name, args] of [['records', { kind }], ['publish', { kind, id: input.id, body: input.body }], ['retract', { kind }]]) {
     await assert.rejects(c.probe('social', { name, input: args }, 'other'), /保留类型/);
   }
-  await assert.rejects(c.publisher.publish(await evidence(c)));
+  await assert.rejects(c.probe('address', await evidence(c)));
   assert.deepEqual(await b.snapshot(), []);
-  round(c, b);
-  await c.publisher.publish(await evidence(c));
+  c.roundId = b.roundId = await round(c, b);
+  await c.probe('address', await evidence(c));
   assert.deepEqual(await c.read(), b.binding);
   assert.deepEqual(await b.read(), c.binding);
-  await b.publisher.publish(await evidence(b));
+  await b.probe('address', await evidence(b));
   for (const m of [c, b]) {
     assert.deepEqual(await renew(m), { ok: true, author: m.root.author });
     assert.equal(inbound(m).rootAuthor, m.peer.root.author);
@@ -344,7 +400,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     const wrong = await evidence({ ...b, channel: 'node:' + x.node });
     assert.equal(wrong.peer.machine, x.key);
     wrong.version = stored(b, c.key, b.key).version;
-    assert.throws(() => gatewayCandidate({ ...original(b), node: wrong.peer.channel }, wrong, b.facts), /binding/);
+    await assert.rejects(b.check({ ...original(b), node: wrong.peer.channel }, wrong), /binding/);
     noBusiness(x);
     await c.read(); // subsequent checks at B concern C, not X
   }
@@ -352,8 +408,8 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   b.online = false;
   assert.equal(await c.friends.packagedEndpoint(c.channel), null);
   const offline = await evidence(c);
-  assert.throws(() => gatewayCandidate(original(c), offline, c.facts));
-  await assert.rejects(c.publisher.publish(offline));
+  await assert.rejects(c.check(original(c), offline));
+  await assert.rejects(c.probe('address', offline));
   const before = b.entered.filter(path => path === 'GET /v1/accord/binding').length;
   await assert.rejects(c.read(), { status: 502 });
   assert.equal(b.entered.filter(path => path === 'GET /v1/accord/binding').length, before);
@@ -364,7 +420,8 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   if (!b.link) {
     // Removing a node hides an existing signed address, without changing the GET.
     await b.friends.remove(b.channel);
-    assert.equal(stored(b, b.key, c.key).version, c.received.version);
+    await until(() => stored(b, b.key, c.key).version > c.received.version, 'withdraw after unbind');
+    assert.equal(await b.probe('cancelled', {}), true);
     assert.equal(inbound(b), null);
     assert.deepEqual(await c.read(), b.binding);
     await assert.rejects(renew(c), { code: 'forbidden' });
@@ -372,29 +429,34 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     await denied(b, 'incoming', false);
     rejectCandidate(c, OUTBOUND);
     await admit(c);
-    assert.deepEqual(await candidate(c), c.received);
+    assert.deepEqual(await c.snapshot(), []);
+    assert.equal(await b.sync(), b.roundId);
+    assert.equal(await b.probe('cancelled', {}), true);
+    await b.probe('address', await evidence(b));
+    c.received = await candidate(c);
+    b.received = await candidate(b);
   }
 
   const old = original(c);
   await b.probe('drop', 'first');
   assert.equal(b.service.protocols.get(KIND, c.received.body.id), null);
   await denied(b, 'incoming', false);
-  await assert.rejects(b.publisher.publish(await evidence(b)), { code: 'forbidden' });
+  await assert.rejects(b.probe('address', await evidence(b)), /forbidden/);
   b.record = await b.probe('put', 'second');
   assert.notEqual(b.record.id, c.received.body.id);
   assert.deepEqual(await c.candidates(), [c.received]);
   assert.deepEqual((await c.snapshot())[0].body, c.received.body);
   rejectCandidate(c, OUTBOUND);
-  await b.publisher.publish(await evidence(b));
+  await b.probe('address', await evidence(b));
   const replacement = await candidate(c);
   const latest = await evidence(c);
-  assert.throws(() => gatewayCandidate(old, latest, c.facts));
+  await assert.rejects(c.check(old, latest));
   rejectCandidate(c, OUTBOUND, replacement);
   assert.ok(replacement.version > c.received.version);
   await denied(b, 'incoming', true);
 
   const prior = original(c);
-  const withdrawn = await b.publisher.withdraw();
+  const withdrawn = await b.probe('withdraw', {});
   assert.ok(withdrawn.version > replacement.version);
   assert.deepEqual(await c.snapshot(), []);
   await until(() => !c.friends.get(replacement), 'withdrawal');
@@ -402,27 +464,34 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   assert.equal(stored(b, b.key, c.key).version, withdrawn.version);
   assert.equal(stored(c, b.key, c.key).gone, 1);
   const gone = await evidence(c);
-  assert.equal(gatewayCandidate(original(c), gone, c.facts), null);
-  assert.throws(() => gatewayCandidate(prior, gone, c.facts), /binding/);
+  assert.equal(await c.check(original(c), gone), null);
+  await assert.rejects(c.check(prior, gone), /binding/);
   rejectCandidate(c, OUTBOUND, replacement);
 
   const close = signRecord({ kind: 'coda/friend-close', author: b.root.author, id: c.root.author + '/' + b.roundId,
     version: 1, body: { roundId: b.roundId } }, b.root.privateKey);
-  assert.deepEqual(b.facts.push({ servedRoot: b.root.author, items: [{ lane: 'close', record: close }], source: 'author' }).results, ['stored']);
+  assert.equal(await b.probe('cancelled', {}), false);
+  const closing = { ...await evidence(b), close: { root: b.root.author, item: { lane: 'close', record: close } } };
+  await assert.rejects(b.probe('address', closing), /aborted/i);
+  assert.ok(stored(b, b.key, c.key).version > withdrawn.version);
+  assert.deepEqual(await c.snapshot(), []);
+  assert.equal(await b.probe('cancelled', {}), true);
   const closed = await evidence(b);
-  assert.throws(() => gatewayCandidate(original(b), closed, b.facts), { code: 'forbidden' });
-  await assert.rejects(b.publisher.publish(closed), { code: 'forbidden' });
+  await assert.rejects(b.check(original(b), closed), /forbidden/);
+  await assert.rejects(b.probe('address', closed), /forbidden/);
 
+  assert.equal(await c.sync(), null);
+  await until(() => stored(c, c.key, b.key).version > b.received.version, 'withdraw after synced close');
   const another = generateIdentity();
   const cert = signCert({ key: c.key, from: Date.now() - 1000, until: Date.now() + 60000 }, another.privateKey);
   assert.throws(() => c.friends.setCert({ root: another.author, cert }), { code: 'accord_root_conflict' });
   c.friends.clearCert();
   await denied(c, 'incoming', false);
-  await assert.rejects(c.publisher.publish(await evidence(c)));
+  await assert.rejects(c.probe('address', await evidence(c)));
   assert.equal((await b.read()).author, c.key);
   assert.equal(inbound(b).rootAuthor, c.root.author); // B still holds the prior certificate
   assert.deepEqual(await renew(b), { ok: true, author: b.root.author });
-  assert.deepEqual((await b.snapshot())[0].body, b.received.body);
+  assert.deepEqual(await b.snapshot(), []);
   rejectCandidate(b, INBOUND);
   noBusiness(b);
   noBusiness(c);

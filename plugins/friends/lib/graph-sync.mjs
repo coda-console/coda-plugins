@@ -149,7 +149,7 @@ const parse = text => { try { return JSON.parse(text); } catch { return null; } 
  * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
  * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
- * 给 { onAccord, start, stop, sync }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
+ * 给 { onAccord, start, stop, sync, rounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
 export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000, replicaTimeoutMs = 15_000, maxPositionPages = 1024, maxResumePeers = 256 } = {}) {
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
@@ -161,6 +161,33 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   const tunnelQueue = [];
   const active = () => started && !stopped && store !== null;
   const linkKey = (peerRoot, machine) => `${peerRoot}\n${machine}`;
+
+  // 只记本任期已完整对齐过的生效轮次。事实仍以库为准，链路任期单独约束当次路径。
+  const aligned = new Map();
+  function invalidate(peer) {
+    const round = aligned.get(peer);
+    aligned.delete(peer);
+    round?.end.abort();
+  }
+  function folded(peer) {
+    const pair = store.foldPair(selfRoot, peer);
+    return pair.state === 'active' ? pair.roundId : null;
+  }
+  const rounds = {
+    get signal() { return rootTerm.signal; },
+    current(root, peer, machine) {
+      const round = aligned.get(peer);
+      if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true
+        || folded(peer) !== round.roundId) return null;
+      const signals = [rootTerm.signal, round.end.signal];
+      if (machine !== undefined) {
+        const link = linkTerms.get(linkKey(peer, machine));
+        if (!link) return null;
+        signals.push(link.signal);
+      }
+      return { roundId: round.roundId, signal: AbortSignal.any(signals) };
+    },
+  };
 
   function malformed(key) {
     resumes.delete(key);
@@ -195,6 +222,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       touched.add(items[i].record.author);
       touched.add(factOf(items[i].record).peer);
     });
+    for (const other of touched) {
+      const round = aligned.get(other);
+      if (round && folded(other) !== round.roundId) invalidate(other);
+    }
     if (touched.size) kick(touched);
     return result;
   }
@@ -419,7 +450,14 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         }
         if (cursor === null || pending.length >= MAX_BUFFERED_PUSH) {
           resumes.delete(key);
-          return pushKeys(pending);
+          // 只认直连末页。推送成功前不能用，晚到的确认也不能给其间换上的新轮次放行。
+          const roundId = peer !== null && cursor === null && !aligned.has(peer) && folded(peer);
+          await pushKeys(pending);
+          if (roundId) {
+            live();
+            if (!aligned.has(peer) && folded(peer) === roundId) aligned.set(peer, { roundId, end: new AbortController() });
+          }
+          return;
         }
         if (++pages >= maxPositionPages) {
           if (!alive()) return void resumes.delete(key);
@@ -544,6 +582,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     resumes.clear();
     halt.abort();
     rootTerm.abort();
+    aligned.clear();
     clearTimeout(debounce);
     clearInterval(interval);
     for (const handle of handles.splice(0)) handle?.dispose?.();
@@ -552,10 +591,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   }
 
   return {
+    rounds,
     onAccord({ type, entry } = {}) {
       accord = type === 'DELETED' ? null : entry ?? null;
       const root = selfRootOf(accord), rootChanged = root !== selfRoot;
       if (rootChanged) {
+        aligned.clear();
         rootTerm.abort();
         rootTerm = new AbortController();
         for (const term of linkTerms.values()) term.abort();
@@ -564,7 +605,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         store?.setServedRoots(root === null ? [] : [root]);
         resumes.clear();
       }
-      const links = new Set(boundLinks(accord, selfRoot).map(link => linkKey(link.peerRoot, link.machine)));
+      const bound = boundLinks(accord, selfRoot);
+      const links = new Set(bound.map(link => linkKey(link.peerRoot, link.machine)));
+      const peers = new Set(bound.map(link => link.peerRoot));
+      for (const peer of aligned.keys()) if (!peers.has(peer)) invalidate(peer);
       for (const [key, term] of linkTerms) if (!links.has(key)) { term.abort(); linkTerms.delete(key); }
       for (const key of links) if (!linkTerms.has(key)) linkTerms.set(key, new AbortController());
       for (const key of resumes.keys()) if (key.startsWith('tunnel\n') && !links.has(key.slice('tunnel\n'.length))) resumes.delete(key);

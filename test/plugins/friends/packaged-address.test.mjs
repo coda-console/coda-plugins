@@ -9,15 +9,16 @@ const { receiver, provider, addresses: { b, replacement, withdrawal } } = locati
 const { root, audience: key, receiver: id, recordId } = receiver.query;
 const { root: author, audience: machine } = provider.query;
 const roundId = 'a'.repeat(32);
-const facts = { foldPair: () => ({ state: 'active', roundId }) };
+// 这里只隔离地址校验器。真实双端对齐和轮次失效见 packaged-cross-root.mjs。
+const facts = { current: () => ({ roundId, signal: new AbortController().signal }) };
 const gateway = { kind: 'friends/packaged-access@1', provider: 'friends', owner: id, id: recordId };
 const node = 'node:provider';
 function setup(t) {
   t.mock.method(Date, 'now', () => receiver.query.iat);
   const end = new AbortController();
-  const evidence = { local: { root, key, id, cert: receiver.proof.cert }, current: true, synced: true, supported: true,
+  const evidence = { local: { root, key, id, cert: receiver.proof.cert }, current: true, supported: true,
     peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.proof.cert },
-    roundId, signal: end.signal, version: b.version, gateways: [gateway] };
+    signal: end.signal, version: b.version, gateways: [gateway] };
   const calls = [];
   const coda = { async call(ref, name, input) {
     assert.deepEqual(ref, { kind: 'coda/accord@1', id: 'local' });
@@ -32,24 +33,28 @@ test('only a current original yields an address, never a fallback after replacem
   assert.ok(!manifest.contributes.protocolImplementations.includes(gateway.kind));
   const { evidence, end } = setup(t);
   const read = record => gatewayCandidate({ node, record }, evidence, facts);
-  assert.equal(read(b), provider.query.recordId);
+  const candidate = read(b);
+  assert.equal(candidate.id, provider.query.recordId);
+  assert.equal(candidate.roundId, roundId);
   for (const patch of [{ cert: provider.proof.cert }, { kind: 'friends/test-packaged-address' }, { audience: ['public'] },
     { audience: [key, root] }, { body: { id: replacement.body.id } }, { id: root }]) assert.throws(() => read({ ...b, ...patch }));
   evidence.version = replacement.version;
   assert.throws(() => read(b), /binding/);
-  assert.equal(read(replacement), replacement.body.id);
+  assert.equal(read(replacement).id, replacement.body.id);
   evidence.version = withdrawal.version;
   assert.equal(read(withdrawal), null);
   assert.throws(() => read(replacement), /binding/);
   assert.equal(gatewayCandidate(null, evidence, facts), null);
   assert.equal(gatewayCandidate({ gone: true, node, record: b }, evidence, facts), null);
   end.abort();
+  assert.equal(candidate.signal.aborted, true);
   assert.throws(() => read(withdrawal), { name: 'AbortError' });
 });
 
 test('binding, capability, current certificates and round are independent of the signed address', async t => {
   const { evidence, publisher, calls } = setup(t);
-  for (const patch of [{ current: false }, { supported: undefined }, { synced: false }, { roundId: 'b'.repeat(32) },
+  assert.throws(() => gatewayCandidate({ node, record: b }, evidence, { current: () => null }), /forbidden/);
+  for (const patch of [{ current: false }, { supported: undefined },
     { local: { ...evidence.local, root: author } }, { peer: { ...evidence.peer, bindingAuthor: key } }]) {
     const context = { ...evidence, ...patch };
     assert.throws(() => gatewayCandidate({ node, record: b }, context, facts));

@@ -108,6 +108,7 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
 
   return async function receive(stream, evidence) {
     const end = new AbortController();
+    let signal;
     let deadline = now() + 30000, uncertainWrite = false, sent = false;
     const expire = () => end.abort();
     let timer = setTimeout(expire, 30000);
@@ -116,20 +117,21 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
       const { local, accord, peer, leaseSignal } = evidence;
       const { root: p, key: b, space } = local, { certificate, blocked } = accord.status;
       requireThat(stream.kind === KIND && stream.id === local.record.id && supports(local.record, local.id, b, streams), 'unsupported');
-      requireThat(evidence.synced === true && space && isAuthor(p) && isAuthor(b) && b !== p && accord.spec.author === p
+      requireThat(space && isAuthor(p) && isAuthor(b) && b !== p && accord.spec.author === p
         && certificate?.active === true && certificate.root === p && certificate.key === b);
-      const signal = AbortSignal.any([stream.signal, evidence.signal, end.signal]);
+      signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       signal.throwIfAborted();
       const bytes = await readEntity(stream, signal);
       const request = protocol.decodeStream(stream, bytes), hint = stream.name === 'hint';
       const member = hint ? holder(evidence, request) : null;
       const { r, c, friend } = hint ? { r: request.r } : incoming(evidence);
       requireThat(isAuthor(r) && r !== p && r !== b && !blocked.some(row => [p, b, r, member?.key ?? c].includes(row.author)));
-      const roundId = activeRound(facts, r, p, request.roundId);
+      const round = activeRound(facts, p, r, c, request);
+      const { roundId } = round;
+      signal = AbortSignal.any([signal, round.signal]);
       const time = now();
       protocol.checkCert(local.cert, p, b, time);
       function current() {
-        activeRound(facts, r, p, roundId);
         requireThat(now() < deadline, 'timeout');
         requireThat(!signal.aborted, 'cancelled');
       }
@@ -140,7 +142,7 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
         const until = Math.min(request.exp, local.cert.until);
         current();
         requireThat(now() < until && !leaseSignal.aborted);
-        hints.register(request, hintHash, member.id, space, leaseSignal, until);
+        hints.register(request, hintHash, member.id, space, AbortSignal.any([leaseSignal, round.signal]), until);
         return json({ v: 1, profile: PROFILE, hintHash });
       }
 
@@ -206,6 +208,7 @@ export function createPackagedProvider({ protocol, facts, consumeLocate, signLoc
       if (uncertainWrite) throw failure('unknown', 'unknown');
       if (end.signal.aborted || now() >= deadline) throw failure('timeout');
       if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');
+      if (signal?.aborted) throw failure('forbidden');
       if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'conflict', 'unconfirmed', 'cancelled', 'holder_offline'].includes(error?.code))
         throw failure(error.code);
       throw failure(sent ? 'holder_offline' : 'invalid');

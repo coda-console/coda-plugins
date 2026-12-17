@@ -2,22 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { createPackagedProvider } from '../../../plugins/friends/lib/packaged-provider.mjs';
-import { openFriendFactsStore } from '../../../plugins/friends/lib/friend-facts-store.mjs';
 import { createPackagedReceiver, forward, readEntity, receiverPaths } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 import graph from './fixtures/friend-graph-v1.json' with { type: 'json' };
 
-const { authors: { A: r, B: p }, rounds: { x: roundId }, records } = graph;
+const { authors: { A: r, B: p }, rounds: { x: roundId } } = graph;
 const kind = 'friends/packaged-access@1', profile = 'root-lock-revoke-receipt-view/1';
 const key = digit => 'ed25519:' + digit.repeat(64);
 const b = key('3'), space = 'coda-space/' + randomUUID();
 const headers = { 'content-type': 'application/json' };
 const json = bytes => new Response(bytes, { headers });
 
+// 这里只隔离处理器的依赖，图谱提交、对齐与取消由 friend-graph-sync 和 packaged-cross-root 联验。
+function rounds(root, other) {
+  const end = new AbortController();
+  return {
+    signal: new AbortController().signal,
+    current: (self, peer) => self === root && peer === other && !end.signal.aborted ? { roundId, signal: end.signal } : null,
+    close: () => end.abort(),
+  };
+}
+
 function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
-  const facts = openFriendFactsStore(':memory:', { servedRoots: [r] });
-  t.after(() => facts.close());
-  const push = (lane, record) => facts.push({ servedRoot: r, source: 'replica', items: [{ lane, record }] });
-  for (const claim of [records.a, records.b]) push('claim', claim);
+  const facts = rounds(r, p);
   const record = (owner, machine, names) => ({
     owner, machine, kind, id: randomUUID(), enabled: true, profile,
     streams: Object.fromEntries(names.map(name => [name, { shape: 'http', subprotocol: 'friend-packaged-access/1' }])),
@@ -37,13 +43,13 @@ function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
   peer.record = record(peer.id, b, ['incoming-discovery', 'incoming-use']);
   const status = { friends: [friend], blocked: [], certificate: { root: r, key: c, active: true } };
   const evidence = {
-    source: { ...sender, origin: 'native-owner' }, members: [sender], local, peers: [peer], synced: true,
+    source: { ...sender, origin: 'native-owner' }, members: [sender], local, peers: [peer],
     accord: { spec: { author: r }, status }, signal: new AbortController().signal,
   };
   const stream = { kind, id: local.record.id, name: 'forward-use' };
   const request = { r, p, roundId, d, c, b };
   const paths = () => receiverPaths(evidence, facts, stream, request);
-  return { facts, evidence, sender, status, friend, peer, calls, stream, request, paths, close: () => push('close', records.d) };
+  return { facts, evidence, sender, status, friend, peer, calls, stream, request, paths, close: facts.close };
 }
 
 test('单通道随 Mac 角色交换，D 无网关记录，D=C 同样要求机主来历', t => {
@@ -72,7 +78,7 @@ test('错来源、未就绪、错轮、拉黑、禁用或旧 C 均拒绝', t => 
     x => x.friend.bound = false, x => x.friend.certified = false, x => x.friend.conflict = true,
     x => x.evidence.members = [], x => x.sender.space = 'other', x => x.sender.root = p,
     x => x.sender.key = b, x => x.sender.enabled = false, x => x.sender.profile = 'old',
-    x => x.status.certificate.active = false, x => x.evidence.synced = false,
+    x => x.status.certificate.active = false, x => x.close(),
     x => x.request.roundId = graph.rounds.y, x => x.request.p = r,
     x => x.status.blocked.push({ author: p }), x => x.evidence.local.record.enabled = false,
     x => x.stream.id = 'local', x => x.stream.name = 'incoming-use',
@@ -153,7 +159,7 @@ test('缺冻结校验器或签答能力没有回退入口', async t => {
   assert.equal(x.calls.length, 0);
 });
 
-// 只控制协议校验的成败。事实折叠、选路、去重、开流和取消都经过 receive。
+// 只控制协议校验的成败。选路、去重、开流和取消都经过 receive。
 function receiver(t, { respond = () => json('{"result":{}}'), checkForward, checkReply } = {}) {
   const x = setup(t);
   const { c, d } = x.request;
@@ -283,7 +289,7 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
     } } };
   const channel = { ...x.friend, author: r, machine: c, node: 'node:c', peerNode: 'c' };
   const status = { certificate: { key: b, root: p, active: true }, friends: [channel], blocked: [] };
-  const base = { local, synced: true, accord: { spec: { author: p }, status }, signal: valid.signal };
+  const base = { local, accord: { spec: { author: p }, status }, signal: valid.signal };
   const management = { ...base, members: [member], source: { id, key: a, root: p, space: local.space, origin: 'holder-management' },
     leaseSignal: lease.signal };
   const peer = { ...x.peer, id: x.evidence.local.id, machine: c, root: r, localKey: b, localRoot: p, endpoint: 'c',
@@ -318,10 +324,7 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
   const consumeLocate = t.mock.fn(consume ?? (proof => !seen.has(proof.proofId) && !!seen.add(proof.proofId)));
   const signLocated = t.mock.fn(sign ?? (() => 'B'));
   let time = 1000;
-  const facts = openFriendFactsStore(':memory:', { servedRoots: [p] });
-  t.after(() => facts.close());
-  const push = (lane, record) => facts.push({ servedRoot: p, source: 'replica', items: [{ lane, record }] });
-  for (const claim of [records.a, records.b]) push('claim', claim);
+  const facts = rounds(p, r);
   const deps = { protocol, facts, consumeLocate, signLocated, now: () => time };
   const receive = createPackagedProvider(deps);
   function enter(name, value, ev = inbound, options = {}) {
@@ -340,7 +343,7 @@ function pair(t, { same = false, answer, sign, consume } = {}) {
   const request = name => ({ ...x.action(name), audience: name === 'locate' ? b : a, proofId: randomUUID(), exp: 2000 });
   const send = value => x.send('forward-' + scope(value), value);
   const locate = async () => (await (await send(request('locate'))).json()).result.data.hints;
-  return { ...x, closeB: () => push('close', records.d), protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid, openAccept,
+  return { ...x, closeB: facts.close, protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid, openAccept,
     signLocated, consumeLocate, enter, hint, register, request, send, locate, tick: ms => time += ms };
 }
 
@@ -348,7 +351,7 @@ test('B 只收管理侧同空间登记，错成员、机器、记录、锚、签
   for (const change of [
     x => x.management.source.origin = 'plugin', x => x.management.members = [], x => x.member.space = 'elsewhere',
     x => x.member.root = r, x => x.member.key = b, x => x.member.record.id = randomUUID(),
-    x => x.management.leaseSignal = undefined, x => x.management.synced = false, x => x.hint.sig = 'bad',
+    x => x.management.leaseSignal = undefined, x => x.hint.sig = 'bad',
     x => x.hint.b = key('5'), x => x.hint.roundId = graph.rounds.y, x => x.hint.exp = 1000,
   ]) {
     const x = pair(t);
@@ -399,7 +402,7 @@ test('B 拒绝自报、跨人、裸机器、错轮、错受众与通道失效，
     x => x.inbound.source.origin = 'plugin', x => delete x.friend.rootAuthor, x => x.friend.bindingAuthor = key('7'),
     x => x.channel.certified = false, x => x.channel.conflict = true, x => x.inbound.peer.endpoint = 'other',
     x => x.inbound.peer.mutual = false, x => x.inbound.peer.scope = 'other', x => x.inbound.peer.cert = { until: 0 },
-    x => x.status.blocked.push({ author: r }), x => x.local.root = key('7'), x => x.inbound.synced = false,
+    x => x.status.blocked.push({ author: r }), x => x.local.root = key('7'), x => x.closeB(),
     (_, v) => v.r = graph.authors.C, (_, v) => v.b = key('6'), (_, v) => v.roundId = graph.rounds.y,
     (_, v) => v.audience = key('6'), (_, v) => v.sig = 'other',
   ]) {
@@ -479,13 +482,14 @@ for (const side of ['C', 'B']) for (const action of ['locate', 'list', 'apply'])
   });
 }
 
-for (const cause of ['withdraw', 'lease', 'valid', 'upstream']) test('在途撤回或失效立即中止委托 ' + cause, async t => {
+for (const cause of ['withdraw', 'lease', 'valid', 'upstream', 'close', 'closeB']) test('在途撤回或失效立即中止委托 ' + cause, async t => {
   const started = Promise.withResolvers();
   const x = pair(t, { answer(record, name, { signal }) { started.resolve(signal); return new Promise(() => {}); } });
   await x.register();
   const pending = x.send(x.request('apply'));
   const signal = await started.promise;
   if (cause === 'withdraw') await x.register({ state: 'withdraw', iat: 1000 });
+  else if (cause === 'close' || cause === 'closeB') x[cause]();
   else x[cause].abort();
   assert.equal(signal.aborted, true);
   await assert.rejects(pending, { code: 'unknown', effects: 'unknown' });
