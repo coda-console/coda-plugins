@@ -13,7 +13,7 @@ const MiB = 2 ** 20;
 const STATUS_MAX_BYTES = 256 * 1024;
 const budgetBytes = settings => (settings['observe.storageBudgetMB'] ?? DEFAULTS.maxBytes / MiB) * MiB;
 
-// 本机的 observe：托管引擎，按磁盘预算决定能不能入库，经 observe/inbox@1 的 report 收本机插件的上报，落账本后写进引擎。
+// 本机的 observe：托管引擎，按磁盘预算决定能不能入库，经 observe/inbox@1 的 report 收本机插件和原生机主客户端的上报，落账本后写进引擎。
 // 经 observe/query@1 查询（range、top-growth、status），看板读同一组操作。生产方辅助库在 producer/，observe 自己的健康指标用它经进程内传输上报（lib/self-metrics.mjs）。
 // binary 只供测试与开发入口显式指定引擎路径；正式激活不传，按平台子包定位。
 export class Observe {
@@ -30,18 +30,26 @@ export class Observe {
       dir: join(stateDir, 'journal'), clock, engine: this.engine, gate: () => this.gate(),
       writer: new VmWriter(),
     });
-    this.inbox = new Inbox({ journal: this.journal, clock });
+    this.inbox = new Inbox({ journal: this.journal, stateDir, clock });
     this.query = new Query({ access: () => this.engine.access(), clock });
     this.metrics = new SelfMetrics(this, { clock, fetch });
   }
   async start() {
-    let updated = false;
-    this.subscription = this.coda.settings.onChange(settings => {
+    // 以当前设置准入。发现记录串行更新，避免旧的 put 后完成而覆盖新状态。
+    const publish = accepting => this.coda.put({ kind: INBOX, key: 'local' }, { spec: { accepting } });
+    let updated = false, publishing;
+    const configure = settings => {
       updated = true;
-      this.budget.configure({ maxBytes: budgetBytes(settings) });
-    });
+      const accepting = settings['observe.acceptRemote'] === true;
+      if (publishing && accepting !== this.inbox.accepting) {
+        publishing = publishing.then(() => publish(accepting)).catch(error => console.error(`observe：发布接收状态失败：${error.message}`));
+      }
+      this.inbox.accepting = accepting;
+      return this.budget.configure({ maxBytes: budgetBytes(settings) });
+    };
+    this.subscription = this.coda.settings.onChange(configure);
     const settings = await this.coda.settings.get();
-    if (!updated) await this.budget.configure({ maxBytes: budgetBytes(settings) });
+    if (!updated) await configure(settings);
     this.budget.start();
     // 账本先读回，再起引擎：引擎第一次就绪的通知要交给读回之后的账本判断要不要重放。
     await this.journal.open();
@@ -64,7 +72,8 @@ export class Observe {
     // 本机的查询记录：看板与 Agent 工具用 list({ scope: 'local' }) 找到它再查询。
     await this.coda.put({ kind: QUERY, key: 'local' }, { spec: { name: '观测' } });
     // 本机的收件记录：生产方用 list({ scope: 'local' }) 找到它再调 report。它的持有方就是本机，ctx.caller.machine 与之比对。
-    const entry = await this.coda.put({ kind: INBOX, key: 'local' }, { spec: {} });
+    publishing = publish(this.inbox.accepting);
+    const entry = await publishing;
     this.inbox.local = { machine: entry.owner, node: await nodeId(this.stateDir, entry.owner) };
     this.metrics.start();
   }
@@ -117,11 +126,11 @@ export class Observe {
     const gate = this.gate();
     const head = { ...this.status(), ingest: gate.ok ? { ok: true } : { ok: false, reason: gate.reason }, journal: this.journal.status(), health: this.health(), catalog: [], truncated: false };
     let room = STATUS_MAX_BYTES - Buffer.byteLength(JSON.stringify(head));
-    for (const [producer, versions] of this.journal.catalogs) {
+    for (const versions of this.journal.catalogs.values()) {
       const latest = [...versions.values()].sort((a, b) => b.version - a.version)[0];
       for (const m of latest.metrics) {
         const labels = Object.fromEntries(Object.entries(m.labels ?? {}).map(([key, values]) => [key, values.length]));
-        const entry = { producer, version: latest.version, name: m.name, type: m.type, unit: m.unit, labels };
+        const entry = { producer: latest.producer, version: latest.version, name: m.name, type: m.type, unit: m.unit, labels };
         room -= Buffer.byteLength(JSON.stringify(entry)) + 1;
         if (room < 0) return { ...head, truncated: true };
         head.catalog.push(entry);

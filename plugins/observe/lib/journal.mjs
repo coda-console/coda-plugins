@@ -58,6 +58,8 @@ export const seriesKey = metric => JSON.stringify(Object.entries(metric).sort(([
 export const sampleKey = line => JSON.stringify([seriesKey(line.metric), line.timestamps[0]]);
 const windowKey = ({ node, producer, start }) => JSON.stringify([node, producer, start]);
 const streamKey = ({ node, producer }) => JSON.stringify([node, producer]);
+// 本机插件沿用原目录键。原生端共用 producer=client，目录事件另记节点，以免不同端互相绑定版本。
+const catalogKey = ({ producer, node }) => node ? streamKey({ producer, node }) : producer;
 const marker = (w, value) => ({ metric: { __name__: COMPLETE, producer: w.producer, node: w.node }, values: [value], timestamps: [w.end] });
 
 // [[紧凑键, 值]] → Float64Array：前一半是升序的键，后一半是对应的值。
@@ -108,7 +110,7 @@ export class Journal {
   constructor({ dir, engine, writer, gate, clock = realClock, retainMs = RETAIN_MS, backfillMs = BACKFILL_MS, tickMs = TICK_MS, open = openFile }) {
     Object.assign(this, { dir, engine, writer, gate, clock, retainMs, backfillMs, tickMs, openFile: open });
     this.file = join(dir, 'journal.jsonl');
-    this.catalogs = new Map(); // producer → Map(version → { version, from, hash, metrics })
+    this.catalogs = new Map(); // catalogKey → Map(version → 目录)
     this.windows = new Map(); // windowKey → 窗口
     this.streams = new Map(); // streamKey → Set(窗口)
     this.ids = new Map(); // 样本引用的序列键 → 序列 ID（全局驻留；压缩时只留活窗口还引用的，重新编号）
@@ -254,10 +256,11 @@ export class Journal {
   // 窗口清单的 [[序列键, 时间戳, 值]]，没有清单是 null（核对与排查用）。
   manifestOf(w) { return this.#run(() => this.#manifestOf(w)); }
 
-  #bind({ producer, version, from, hash, metrics }) {
-    let versions = this.catalogs.get(producer);
-    if (!versions) this.catalogs.set(producer, versions = new Map());
-    versions.set(version, { version, from, hash, metrics });
+  #bind({ producer, node, version, from, hash, metrics }) {
+    const key = catalogKey({ producer, node });
+    let versions = this.catalogs.get(key);
+    if (!versions) this.catalogs.set(key, versions = new Map());
+    versions.set(version, { producer, node, version, from, hash, metrics });
   }
 
   // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead；at 是它在文件里的起点。
@@ -329,10 +332,10 @@ export class Journal {
     return manifest !== null && this.#matched(w, manifest);
   }
 
-  // 目录按 (producer, version) 绑定：同版本的内容（摘要）与生效起点 from 都必须一致；窗口归它起点所在的版本管
+  // 目录按 (catalogKey, version) 绑定：同版本的内容（摘要）与生效起点 from 都必须一致；窗口归它起点所在的版本管
   // （按已绑定的 from），不许跨进下一版本的生效范围；新版本号要比已有的都大，from 不早于这个生产方已收窗口的终点。返回要不要新绑定。
-  #checkCatalog(producer, { version, from, hash }, start, end) {
-    const versions = this.catalogs.get(producer) ?? new Map();
+  #checkCatalog(owner, { version, from, hash }, start, end) {
+    const versions = this.catalogs.get(catalogKey(owner)) ?? new Map();
     const bound = versions.get(version);
     if (bound && (bound.hash !== hash || bound.from !== from))
       throw new ObserveError('conflict', `目录版本 ${version} 已绑定了别的内容或生效起点（from ${bound.from}），改目录要换新版本号`, { reason: 'catalog_conflict' });
@@ -340,7 +343,7 @@ export class Journal {
       const top = Math.max(0, ...versions.keys());
       if (version < top) throw new ObserveError('conflict', `目录版本只能递增：已有版本 ${top}，不收新的版本 ${version}`, { reason: 'catalog_conflict' });
       let latest = -Infinity;
-      for (const w of this.windows.values()) if (w.producer === producer) latest = Math.max(latest, w.end);
+      for (const w of this.windows.values()) if (w.producer === owner.producer && (!owner.node || w.node === owner.node)) latest = Math.max(latest, w.end);
       if (from < latest) throw new ObserveError('conflict', `新目录版本 ${version} 的生效起点 ${from} 早于已收窗口的终点 ${latest}`, { reason: 'catalog_conflict' });
     }
     for (const other of versions.values()) {
@@ -354,9 +357,10 @@ export class Journal {
   // 样本逐条按样本键判：同键同值是重放，同键异值是冲突（只拒这一条，保留先收的值），新键收下。
   // samples：[{ index, lines }]，一条样本展开的导入行；rejected：校验拒收的条数；manifest：[[序列键, 时间戳, 值]]，没带为 null。
   // 要写账本时须能写引擎（就绪、预算放行）且不在重放，否则整份不收、不落账本。
-  accept({ producer, node, catalog, start, end, samples, rejected, manifest }) {
+  accept({ producer, node, catalogNode, catalog, start, end, samples, rejected, manifest }) {
     return this.#run(async () => {
-      const bind = this.#checkCatalog(producer, catalog, start, end);
+      const owner = { producer, node: catalogNode };
+      const bind = this.#checkCatalog(owner, catalog, start, end);
       const key = windowKey({ node, producer, start });
       let w = this.windows.get(key);
       if (w) {
@@ -394,7 +398,7 @@ export class Journal {
         }
         const entries = adopt ? this.#encode({ end }, manifest, series => this.ids.get(series) ?? fresh.get(series)) : null;
         const events = [];
-        if (bind) events.push({ t: 'catalog', producer, version: catalog.version, from: catalog.from, hash: catalog.hash, metrics: catalog.metrics });
+        if (bind) events.push({ t: 'catalog', ...owner, version: catalog.version, from: catalog.from, hash: catalog.hash, metrics: catalog.metrics });
         for (const [key, id] of fresh) events.push({ t: 'series', id, key });
         if (!w || reject) events.push({ t: 'window', producer, node, start, end, version: catalog.version, rejected: reject || (w?.rejected ?? false), released: w ? w.lines === null : false });
         if (adopt) events.push({ t: 'manifest', producer, node, start, manifest: entries });
@@ -481,7 +485,7 @@ export class Journal {
     try {
       await push(FORMAT);
       for (const [id, old] of kept.entries()) await push({ t: 'series', id, key: this.keys[old] });
-      for (const [producer, versions] of this.catalogs) for (const c of versions.values()) await push({ t: 'catalog', producer, ...c });
+      for (const versions of this.catalogs.values()) for (const c of versions.values()) await push({ t: 'catalog', ...c });
       for (const w of this.windows.values()) {
         const { producer, node, start, end, version, rejected } = w;
         const size = { meta: await push({ t: 'window', producer, node, start, end, version, rejected, released: !w.lines }), manifestAt: null, manifest: 0, index: 0, payload: 0 };
