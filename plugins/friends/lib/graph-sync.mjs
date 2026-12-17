@@ -181,13 +181,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       const round = aligned.get(peer);
       if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true
         || folded(peer) !== round.roundId) return null;
-      const signals = [certTerm.signal, round.end.signal];
-      if (machine !== undefined) {
-        const link = linkTerms.get(linkKey(peer, machine));
-        if (!link) return null;
-        signals.push(link.signal);
-      }
-      return { roundId: round.roundId, signal: AbortSignal.any(signals) };
+      if (machine === undefined) return { roundId: round.roundId, signal: round.signal };
+      const link = linkTerms.get(linkKey(peer, machine));
+      if (!link) return null;
+      // 宿主复核时比较信号身份。按链路任期弱引用，解绑后同机重绑也会取得新信号。
+      if (!round.byLink.has(link)) round.byLink.set(link, AbortSignal.any([round.signal, link.signal]));
+      return { roundId: round.roundId, signal: round.byLink.get(link) };
     },
   };
 
@@ -457,7 +456,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
           await pushKeys(pending);
           if (roundId) {
             live();
-            if (!aligned.has(peer) && folded(peer) === roundId) aligned.set(peer, { roundId, end: new AbortController() });
+            if (!aligned.has(peer) && folded(peer) === roundId) {
+              const end = new AbortController();
+              aligned.set(peer, { roundId, end, signal: AbortSignal.any([certTerm.signal, end.signal]), byLink: new WeakMap() });
+            }
           }
           return;
         }
