@@ -12,6 +12,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
+import { layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
+import { resolveFrom } from '../plugin.mjs';
 import { fakeProject } from '../antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
@@ -24,7 +27,9 @@ async function listen(t, handle) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-test('Claude Code in Layer: two cold runs, the second resumed, told the project machine\'s directory', { skip: !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录', timeout: 300_000 }, async t => {
+const skip = !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录';
+
+async function fixture(t) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), 'claude-layer-e2e-')));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const requests = [];
@@ -48,6 +53,7 @@ test('Claude Code in Layer: two cold runs, the second resumed, told the project 
   const facts = { root, platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' };
   const callback = await listen(t, async (request, response) => {
     const body = await text(request);
+    if (request.method !== 'POST') return response.writeHead(405).end();
     const { id, method, params } = JSON.parse(body);
     if (request.url !== '/') {
       const upstream = await fetch(project.url + request.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
@@ -64,11 +70,48 @@ test('Claude Code in Layer: two cold runs, the second resumed, told the project 
 
   const manifest = resolve(release, 'manifest.json'), home = join(scratch, 'home'), directory = join(scratch, 'session');
   await mkdir(join(home, '.claude'), { recursive: true });
+  const layer = {
+    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
+  };
+  return { scratch, home, directory, model, callback, layer, requests };
+}
+
+// Run the CLI directly over transparent stdio, so SDK initialization and HTTP MCP are not prerequisites for testing login.
+test('Claude Code in Layer gets the lender OAuth token through guest security', { skip, timeout: 150_000 }, async t => {
+  const { home, directory, model, callback, layer, requests } = await fixture(t);
+  const layout = await privateLayout({ HOME: home }, directory);
+  const command = resolveFrom('claude', '@anthropic-ai/claude-agent-sdk-darwin-arm64/claude');
+  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-4-6'];
+  const env = { ...layout.env, USER: 'lender', SHELL: '/bin/bash', ANTHROPIC_BASE_URL: model,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
+  const child = lendProcess({ command, args, env }, { manifest: layerManifest(layer), callback, home: layout.env.HOME,
+    async security(args) {
+      assert.equal(args[0], 'find-generic-password');
+      return JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-original', refreshToken: 'synthetic-refresh',
+        expiresAt: Date.now() + 3600000, scopes: ['user:inference', 'user:profile'], subscriptionType: 'pro', rateLimitTier: 'default_claude_ai' } });
+    } });
+  t.after(() => child.kill());
+  const exited = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => { if (JSON.parse(line).type === 'result') child.stdin.end(); });
+  child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' }, parent_tool_use_id: null, session_id: '' }) + '\n');
+  assert.equal((await exited)[0], 0);
+  assert.equal(requests.find(r => r.payload.stream)?.headers.authorization, 'Bearer synthetic-original');
+  const runs = join(directory, 'claude-private', 'layer');
+  const [run] = await readdir(runs);
+  const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
+  const security = audit.trim().split('\n').map(JSON.parse).filter(e => e.target === '/usr/bin/security');
+  assert.ok(security.some(e => e.result === 'local'));
+  assert.ok(security.some(e => e.result === 'exit-0'));
+});
+
+test('Claude Code in Layer: two cold runs, the second resumed, told the project machine\'s directory', { skip, timeout: 300_000 }, async t => {
+  const { scratch, home, directory, model, callback, layer, requests } = await fixture(t);
   const plugin = resolve('plugins/claude');
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
     CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback,
-    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
+    ...layer,
     ANTHROPIC_BASE_URL: model, ANTHROPIC_API_KEY: 'sk-ant-api03-synthetic', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
   } });
   let stderr = '';

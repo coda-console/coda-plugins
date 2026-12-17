@@ -63,7 +63,8 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 | 情况 | 运行方式 |
 | --- | --- |
-| Mac 出借机，制品与特性就绪，项目机给出工作区 | Layer |
+| Bedrock、Vertex、Foundry 依赖出借机的云服务凭据文件 | app-sealed，`readiness.catalog.reason` 写明服务商和原因 |
+| 其他登录方式，Mac 出借机制品与特性就绪，项目机给出工作区 | Layer |
 | 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
 | 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
 | 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |
@@ -74,23 +75,22 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 **轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `layer-lend run`，用原生 `--resume <会话>` 接上。`layer-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 
-**宿主路径映射。** 描述里 `requires` 为 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
+**宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 取项目机的登录 shell。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.layer.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
-- `view.absent` 去掉托管设置、git、`security` 等路径，`/usr/bin/security` 以 ENOENT 拒绝，避免读到项目机的钥匙串。
+- `view.absent` 去掉托管设置和 git 等路径。客体不能访问项目机的钥匙串。
 
-**凭据。** 这一版只带环境变量里的凭据，包括 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`，以及 `CODA_CLAUDE_OAUTH_TOKEN_FILE` 换成的 `CLAUDE_CODE_OAUTH_TOKEN`。钥匙串条目和写回留到下一步。
+**凭据。** `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN` 由 `harness.env` 传入，客体不声明凭据文件，拒绝执行 `/usr/bin/security`。`CODA_CLAUDE_OAUTH_TOKEN_FILE` 仍在出借机展开成 OAuth token，优先于云服务商设置。模型目录继续由出借机 SDK 探测，没有登录时 `readiness.credentials.state` 为 `missing`。
 
-**已知限制（agent-layer 阶段一 `a072b3d`）。** 在本机 HVF 上，用这次构建的 `layer`/`layer-lend` 跑 `test/plugins/claude/layer-e2e.test.mjs`（`LEND_E2E_RELEASE` 指向其 `dist/release`），CLI 在客体里起不来，原因有两处，都是客体缺导入：
+原生登录还要求 `credentials` 和 `credential-writeback`。客体的 `USER` 固定为 `claude`，`/usr/bin/security` 由 Layer 的 `provider` 处理。凭据服务名为 `Claude Code-credentials-` 加客体 `CLAUDE_CONFIG_DIR` 的 SHA-256 前八位。CLI 回退写入的 `$CLAUDE_CONFIG_DIR/.credentials.json` 与该钥匙串条目共用一份虚拟凭据。
 
-- SDK 先发的 `control_request initialize` 会让 CLI 调 `_unumf_openForSkeletonAndLocale`，报 unsupported，Layer 以 125 退出。
-- CLI 的 HTTP MCP 客户端发完第一个请求后调 `_recv`，同样 unsupported。
+出借机沿用 app-sealed 的 `CLAUDE_SECURESTORAGE_CONFIG_DIR`（未指定时用原配置目录），按该目录和出借机的 `USER` 用 `/usr/bin/security` 读取钥匙串。条目不存在时才读该目录里的 `.credentials.json`。刷新和回退写入都先重读正本，来源或内容变了就返回冲突。核对通过后用 `security -i` 的 `add-generic-password -U` 更新原条目，文件来源则原子替换原文件。客体请求删除一律拒绝并记日志。写回命令超过 `security -i` 的 4096 字节限制时拒绝写回，避免凭据进入进程参数。
 
-阶段一自己的用例只发 stream-json 用户消息，也没有配 HTTP MCP，所以没有碰到这两处。Layer 补上之前，即使改钉新版，Layer 路径也跑不通。
+**端到端验证。** 在 Apple Silicon Mac 上用 agent-layer `1611d7d` 的 `make release` 产物，将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/layer-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 
 ## MCP 配置不进命令行
 

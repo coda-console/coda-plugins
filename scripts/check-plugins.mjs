@@ -21,6 +21,7 @@ export const COPIES = [
   ['antigravity/agent/lend.mjs', 'codex/agent/lend.mjs'],
   ['antigravity/agent/lend.mjs', 'claude/agent/lend.mjs'],
   ['antigravity/agent/lend-file.mjs', 'codex/agent/lend-file.mjs'],
+  ['antigravity/agent/lend-file.mjs', 'claude/agent/lend-file.mjs'],
   ['desktop-pet/view/float.js', 'space-butler/view/float.js'],
   ['composer/scripts/details.mjs', 'review/scripts/details.mjs'],
   ['composer/scripts/constructed-acceptance.mjs', 'review/scripts/constructed-acceptance.mjs'],

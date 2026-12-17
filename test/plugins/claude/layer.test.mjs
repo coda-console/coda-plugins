@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
+import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
 import { claudeDescriptor, layerManifest, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
@@ -101,9 +103,95 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
     other: { type: 'http', url: 'http://loopback.layer.test:4100/abc/other' } } });
   assert.deepEqual(descriptor.home.directories, ['.claude']);
   assert.deepEqual(descriptor.network, { tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } });
-  // No keychain of the project machine's: credentials come through lend@1 in a later step.
+  assert.equal(descriptor.credentials, undefined);
   assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }]);
   assert.ok(!JSON.stringify(descriptor).includes(dir));
+});
+
+test('only native login grants security and the fallback file, under the guest identity', async () => {
+  const home = await scratch(), env = { HOME: home, USER: 'lender', CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: '/storage' };
+  const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home);
+  const descriptor = describe(env);
+  assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback']);
+  assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'provider' }]);
+  assert.ok(!descriptor.view.absent.includes('/usr/bin/security'));
+  assert.deepEqual(descriptor.credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
+    path: '/workspace/view/home/.claude/.credentials.json', keychainService: 'Claude Code-credentials-a77a4a5f',
+    keychainAccount: descriptor.harness.env.USER }]);
+  assert.ok(descriptor.harness.env.USER);
+  assert.doesNotMatch(JSON.stringify(descriptor), /lender|storage/);
+  const file = join(home, 'token');
+  await writeFile(file, 'sk-ant-oat01-synthetic', { mode: 0o600 });
+  const token = await sdkEnvironment({ ...env, CODA_CLAUDE_OAUTH_TOKEN_FILE: file, CLAUDE_CODE_USE_VERTEX: '1' });
+  for (const [name, source] of [['ANTHROPIC_AUTH_TOKEN', { ...env, ANTHROPIC_AUTH_TOKEN: 'synthetic' }], ['CLAUDE_CODE_OAUTH_TOKEN', token]]) {
+    const launch = describe(source);
+    assert.equal(launch.credentials, undefined);
+    assert.equal(launch.harness.env[name], source[name]);
+    assert.equal(launch.exec.rules[0].action, 'refuse');
+  }
+});
+
+const encoded = value => Buffer.from(value).toString('base64');
+
+test('native login reads and refreshes the lender keychain with an opaque revision, never deletes', async () => {
+  const directory = await scratch();
+  for (const [override, suffix] of [[undefined, '-01d0ea69'], ['/storage', '-3718024f'], ['', '']]) {
+    const layout = await privateLayout({ CLAUDE_CONFIG_DIR: '/config', CLAUDE_SECURESTORAGE_CONFIG_DIR: override }, directory);
+    const service = 'Claude Code-credentials' + suffix;
+    let value = '{"login":1}', writes = 0, log = '';
+    const auth = lendAuth({ ...layout.env, USER: 'lender' }, { write: text => { log += text; } }, async (args, signal, input) => {
+      if (!input) {
+        assert.deepEqual(args, ['find-generic-password', '-a', 'lender', '-w', '-s', service]);
+        return value;
+      }
+      assert.deepEqual(args, ['-i']);
+      assert.equal(input, 'add-generic-password -U -a "lender" -s "' + service + '" -X "' + Buffer.from('{"login":2}').toString('hex') + '"\n');
+      writes++;
+      value = '{"login":2}';
+    });
+    const first = await auth.readCredential();
+    assert.equal(first.data, encoded(value));
+    const saved = await auth.commitCredential({ expectedRevision: first.revision, data: encoded('{"login":2}') });
+    assert.equal(saved.result, 'committed');
+    assert.notEqual(saved.revision, first.revision);
+    assert.deepEqual(await auth.readCredential(), { data: encoded('{"login":2}'), revision: saved.revision });
+    value = '{"login":3}';
+    assert.equal((await auth.commitCredential({ expectedRevision: saved.revision, data: first.data })).result, 'conflict');
+    const latest = await auth.readCredential();
+    assert.equal((await auth.commitCredential({ expectedRevision: latest.revision, data: null })).result, 'rejected');
+    assert.match(log, /不删除/);
+    assert.equal(value, '{"login":3}');
+    assert.equal(writes, 1);
+  }
+});
+
+test('a fallback file commit updates only the original file and refuses deletion or a changed login source', async () => {
+  const storage = await scratch(), file = join(storage, '.credentials.json');
+  let item;
+  const auth = lendAuth({ CLAUDE_SECURESTORAGE_CONFIG_DIR: storage, USER: 'lender' }, quiet, async () => {
+    if (item) return item;
+    throw Object.assign(new Error('not found'), { code: 44 });
+  });
+  assert.deepEqual(await auth.readCredential(), { data: null });
+  await writeFile(file, '{"login":1}');
+  const first = await auth.readCredential();
+  assert.equal(first.data, encoded('{"login":1}'));
+  const saved = await auth.commitCredential({ expectedRevision: first.revision, data: encoded('{"login":2}') });
+  assert.equal(saved.result, 'committed');
+  assert.equal((await auth.commitCredential({ expectedRevision: saved.revision, data: null })).result, 'rejected');
+  item = '{"login":2}';
+  assert.equal((await auth.commitCredential({ expectedRevision: saved.revision, data: first.data })).result, 'conflict');
+  assert.equal(await readFile(file, 'utf8'), '{"login":2}');
+});
+
+test('cloud credentials keep borrowing app-sealed unless a setup token overrides them', async t => {
+  const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
+  for (const name of ['Bedrock', 'Vertex', 'Foundry']) {
+    const env = { ['CLAUDE_CODE_USE_' + name.toUpperCase()]: '1' };
+    assert.match(await layerUnready(manifest, undefined, env), new RegExp(name + '.*凭据文件'));
+    assert.equal(await layerUnready(manifest, undefined, { ...env, CODA_CLAUDE_OAUTH_TOKEN_FILE: '/setup' }), undefined);
+  }
 });
 
 test('Layer is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {

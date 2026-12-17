@@ -91,7 +91,7 @@ test('constructed acceptance and floating character code must stay identical in 
   const dir = plugin(t, {
     'codex/agent/project-context.mjs': 'same', 'pi/agent/project-context.mjs': 'same', 'claude/agent/project-context.mjs': 'same',
     'antigravity/agent/lend.mjs': 'same', 'codex/agent/lend.mjs': 'same', 'claude/agent/lend.mjs': 'same',
-    'antigravity/agent/lend-file.mjs': 'one', 'codex/agent/lend-file.mjs': 'two',
+    'antigravity/agent/lend-file.mjs': 'one', 'codex/agent/lend-file.mjs': 'two', 'claude/agent/lend-file.mjs': 'three',
     'desktop-pet/view/float.js': 'one', 'space-butler/view/float.js': 'two',
     'composer/scripts/details.mjs': '', 'review/scripts/details.mjs': '',
     'composer/scripts/constructed-acceptance.mjs': 'one',
@@ -100,6 +100,7 @@ test('constructed acceptance and floating character code must stay identical in 
   // 副本在 plugins/ 之外（examples/）的那条不在这个临时目录里。
   assert.deepEqual(copyProblems(dir, COPIES.filter(([, copy]) => !copy.startsWith('../'))), [
     'plugins/antigravity/agent/lend-file.mjs 与 plugins/codex/agent/lend-file.mjs 须逐字相同，改一份要同步另一份',
+    'plugins/antigravity/agent/lend-file.mjs 与 plugins/claude/agent/lend-file.mjs 须逐字相同，改一份要同步另一份',
     'plugins/desktop-pet/view/float.js 与 plugins/space-butler/view/float.js 须逐字相同，改一份要同步另一份',
     'plugins/composer/scripts/constructed-acceptance.mjs 与 plugins/review/scripts/constructed-acceptance.mjs 须逐字相同，改一份要同步另一份',
   ]);

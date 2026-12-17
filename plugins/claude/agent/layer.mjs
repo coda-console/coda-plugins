@@ -4,10 +4,13 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { keychainService, lendAuth } from './lend-auth.mjs';
 import { locate, resolveLayer, runLend } from './lend.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
+const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
+const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
 const LOOPBACK = 'loopback.layer.test';
@@ -15,20 +18,28 @@ const LOOPBACK = 'loopback.layer.test';
 // stays out of the guest.
 const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ|SHELL)$/;
 // Measured on HVF with Claude Code 2.1.333 (agent-layer lend/tests/claude-transparent.test.mjs): no managed settings, no git,
-// and no keychain of the project machine's. Credentials come through lend@1 in a later step.
+// and no keychain of the project machine's.
 const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp.json',
   '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-settings.json',
   '/Library/Managed Preferences/com.anthropic.claudecode.plist', '/Library/Managed Preferences/unknown/com.anthropic.claudecode.plist',
   '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
-  '/bin', '/bin/git', '/bin/security', '/bin/sh', '/etc', '/lib', '/sbin', '/usr/bin/git', '/usr/bin/security', '/var'];
+  '/bin', '/bin/git', '/bin/security', '/bin/sh', '/etc', '/lib', '/sbin', '/usr/bin/git', '/var'];
 
 export function layerManifest(env = process.env, options) {
   return resolveLayer(env.CODA_CLAUDE_TEST_LAYER_MANIFEST, env.CODA_CLAUDE_TEST_LAYER_SHA256, options);
 }
 
-// The pinned artifacts, checked without running a session: why Layer is not ready, or nothing.
-export async function layerUnready(manifest, signal) {
-  const { message } = await locate(manifest, { schema: 'lend@1', requires: REQUIRES }, signal);
+function nativeLogin(env) {
+  return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
+}
+
+// Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
+export async function layerUnready(manifest, signal, env = process.env) {
+  if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined) {
+    const cloud = ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
+    if (cloud) return `${cloud} 依赖出借机的云服务凭据文件`;
+  }
+  const { message } = await locate(manifest, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal);
   return message;
 }
 
@@ -62,12 +73,16 @@ export function claudeDescriptor({ command, args, env }, home) {
     else if (name !== 'SHELL' && value.startsWith('/')) { if (guest(value)) vars[name] = guest(value); }
     else vars[name] = url(value);
   }
+  const native = nativeLogin(env);
+  if (native) vars.USER = 'claude';
   return {
-    schema: 'lend@1', name: 'Claude Code', requires: REQUIRES,
+    schema: 'lend@1', name: 'Claude Code', requires: native ? WITH_LOGIN : REQUIRES,
+    ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
+      path: vars.CLAUDE_CONFIG_DIR + '/.credentials.json', keychainService: keychainService(vars.CLAUDE_CONFIG_DIR), keychainAccount: vars.USER }] },
     harness: { source: command, jit: true, argv, env: vars },
     home: { directories: ['.claude'], ...Object.keys(files).length && { files } },
-    view: { absent: ABSENT },
-    exec: { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }] },
+    view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
+    exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }] },
     network: { tcp },
     limits: { heapMiB: 64, threadMiB: 112 },
   };
@@ -76,9 +91,10 @@ export function claudeDescriptor({ command, args, env }, home) {
 // `spawnClaudeCodeProcess` through `layer-lend run`. Its private directory holds the session's HOME (`<directory>/home`), so
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
 // workspace was mounted, the guest's cwd.
-export function lendProcess(launch, { manifest, callback, home, onRunning, stderr = process.stderr }) {
+export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const adapter = { descriptor: claudeDescriptor(launch, home), idle: () => false };
+  const descriptor = claudeDescriptor(launch, home);
+  const adapter = { descriptor, idle: () => false, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController();
   child.kill = () => {

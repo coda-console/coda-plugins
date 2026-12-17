@@ -16,7 +16,10 @@ const bridge = { kind: BRIDGE, id: randomUUID(), owner: TEST_OWNER, plugin: 'fri
 const grant = { id: randomUUID(), from: 1, to: 10, limit: 3 };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-test('a Messages service alone cannot make borrowed Claude credentials ready', async t => {
+for (const [title, env] of [
+  ['a Messages service alone cannot make borrowed Claude credentials ready', {}],
+  ['the catalog reports why a cloud login runs app-sealed', { CLAUDE_CODE_USE_BEDROCK: '1' }],
+]) test(title, async t => {
   const state = await mkdtemp(join(tmpdir(), 'claude-credentials-'));
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
   const sdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
@@ -29,7 +32,7 @@ test('a Messages service alone cannot make borrowed Claude credentials ready', a
     await host.close();
     await rm(state, { recursive: true, force: true });
   });
-  t.mock.property(process, 'env', { HOME: state,
+  t.mock.property(process, 'env', { HOME: state, ...env,
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': ['messages'] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ messages: { api: 'anthropic-messages', url: 'https://messages.invalid' } }),
   });
@@ -43,6 +46,7 @@ test('a Messages service alone cannot make borrowed Claude credentials ready', a
   const { readiness } = await published.promise;
   assert.equal(readiness.credentials.state, 'missing');
   assert.equal(readiness.catalog.state, 'ready');
+  if (env.CLAUDE_CODE_USE_BEDROCK) assert.match(readiness.catalog.reason, /Bedrock.*凭据文件.*app-sealed/);
   assert.equal(fetch.mock.callCount(), 0);
 });
 
