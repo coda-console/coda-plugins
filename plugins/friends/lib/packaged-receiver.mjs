@@ -2,15 +2,13 @@
 // evidence 是宿主为本次入站核过的快照，宿主侧依赖失效须同步中止其 signal。
 // 发现的封套由宿主原样中转，插件不接手正文，也不转送业务请求。
 import { once } from 'node:events';
-import { rootChannels } from './session-read.mjs';
+import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import { isAuthor, isUuid } from './rpc-format.mjs';
 
 const KIND = 'friends/packaged-access@1';
 export const DISCOVERY = 'discovery/1';
-const PROFILE = 'root-lock-revoke-receipt-view/1';
-const INBOUND = ['select', 'forward-discovery', 'forward-use'];
-const OUTBOUND = ['incoming-discovery', 'incoming-use'];
-export const gatewayStreams = [...INBOUND, 'hint', ...OUTBOUND];
+// 网关记录按冻结定义恒有六条流，处理器只受理其中的 select、hint 与 incoming-discovery。
+export const gatewayStreams = Object.keys(records.gateway.streams);
 const JSON_HEADERS = { 'content-type': 'application/json' };
 const LIMIT = 65536;
 const failure = (code, effects = 'none') => Object.assign(new Error(code), { code, effects });
@@ -19,22 +17,22 @@ function requireThat(ok, code = 'forbidden') {
 }
 
 export function supportsProfile(protocol, profile) {
-  return (profile === PROFILE || profile === DISCOVERY)
+  return profile === DISCOVERY
     && typeof protocol?.checkMutualQuery === 'function' && typeof protocol.checkMutualProof === 'function';
 }
 
-function supports(record, id, machine, streams, profile, kind = KIND) {
+function supports(record, id, machine, streams, kind = KIND) {
   return isUuid(id) && record?.kind === kind && isUuid(record.id) && record.owner === id && record.machine === machine
-    && record.profile === profile && record.enabled === true
+    && record.profile === DISCOVERY && record.enabled === true
     && (kind !== KIND || Object.keys(record.streams ?? {}).length === gatewayStreams.length)
     && streams.every(name => record.streams?.[name]?.shape === 'http' && record.streams[name].subprotocol === 'friend-packaged-access/1');
 }
 
-function currentMember(members, { id, key, root, space }, profile) {
+function currentMember(members, { id, key, root, space }) {
   const matches = members.filter(one => one.id === id || one.key === key);
   const [member] = matches;
   requireThat(matches.length === 1 && member.id === id && member.key === key && member.root === root
-    && member.space === space && member.enabled === true && member.profile === profile);
+    && member.space === space && member.enabled === true && member.profile === DISCOVERY);
   return member;
 }
 
@@ -57,12 +55,12 @@ function matchesBinding(channel, peer, local) {
     && peer.localKey === local.key && peer.localRoot === local.root;
 }
 
-export function matchesPeer(channel, peer, local, streams, profile = PROFILE) {
+export function matchesPeer(channel, peer, local, streams) {
   return peer?.mutual === true && matchesBinding(channel, peer, local)
-    && supports(peer.record, peer.id, channel.machine, streams, profile);
+    && supports(peer.record, peer.id, channel.machine, streams);
 }
 
-export { KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
+export { KIND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
 
 // 只查宿主已核销的那条绑定。
 function discoveryPeer({ peers, consumed }) {
@@ -72,50 +70,29 @@ function discoveryPeer({ peers, consumed }) {
 }
 
 // 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
-export function receiverPaths(evidence, facts, stream, request, profile = PROFILE) {
-  const { source, local, members, accord, peers, consumed } = evidence;
+export function receiverPaths(evidence, facts, stream, request) {
+  const { source, local, members, accord, consumed } = evidence;
   const { root: r, key: c, space } = local;
   requireThat(source.origin === 'native-owner' && isUuid(source.id) && isAuthor(source.key)
     && source.root === r && source.space === space && space && r !== c && r !== source.key);
-  const sender = currentMember(members, source, profile);
-  const gateway = currentMember(members, local, profile);
+  const sender = currentMember(members, source);
+  const gateway = currentMember(members, local);
   requireThat(isAuthor(r) && isAuthor(c));
-  requireThat(stream.name === 'select' && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams, profile)
+  requireThat(stream.name === 'select' && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams)
     && stream.id === local.record.id, 'unsupported');
-  if (profile === DISCOVERY) {
-    // 可选投影不能代替本机订阅。
-    requireThat(consumed);
-    const peer = discoveryPeer(evidence);
-    const { channel: node, scope, machine: b, rootAuthor: p } = peer;
-    requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
-      && isAuthor(b) && ![r, p, c, sender.key].includes(b)
-      && peer.author === p && peer.bindingAuthor === p && peer.root === p);
-    const binding = { node, sender: sender.key,
-      check: channel => channel.until === peer.cert.until && matchesPeer(channel, peer, local, gatewayStreams, profile) };
-    const valid = () => facts.allowsIncoming(local, p, b, accord, binding);
-    requireThat(valid());
-    const { roundId, signal } = activeRound(facts, r, p, b, request);
-    return [{ node, scope, peer, signal, sender, gateway, valid, expected: { r, p, roundId, d: sender.key, c, space, b } }];
-  }
-  const { certificate, friends, blocked } = accord.status;
-  requireThat(accord.spec.author === r && certificate?.active === true && certificate.root === r && certificate.key === c);
-  const channels = rootChannels(friends, request.p);
-  const p = channels[0]?.author;
+  // 可选投影不能代替本机订阅。
+  requireThat(consumed);
+  const peer = discoveryPeer(evidence);
+  const { channel: node, scope, machine: b, rootAuthor: p } = peer;
   requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
-    && !blocked.some(({ author }) => [r, p, c, sender.key].includes(author)));
-  const paths = [];
-  for (const channel of channels) {
-    const { node, scope, machine: b } = channel;
-    if (!isAuthor(b) || [r, p, c, sender.key].includes(b) || blocked.some(row => row.author === b)) continue;
-    const bound = peers.filter(one => one.channel === node && one.scope === scope);
-    if (bound.length !== 1) continue;
-    const [peer] = bound;
-    // 这里只选候选。宿主挑战前没有互认证明或业务开流能力。
-    if (!matchesBinding(channel, peer, local)) continue;
-    const { roundId, signal } = activeRound(facts, r, p, b, request);
-    paths.push({ node, scope, peer, signal, sender, gateway, expected: { r, p, roundId, d: sender.key, c, space, b } });
-  }
-  return paths;
+    && isAuthor(b) && ![r, p, c, sender.key].includes(b)
+    && peer.author === p && peer.bindingAuthor === p && peer.root === p);
+  const binding = { node, sender: sender.key,
+    check: channel => channel.until === peer.cert.until && matchesPeer(channel, peer, local, gatewayStreams) };
+  const valid = () => facts.allowsIncoming(local, p, b, accord, binding);
+  requireThat(valid());
+  const { roundId, signal } = activeRound(facts, r, p, b, request);
+  return [{ node, scope, peer, signal, sender, gateway, valid, expected: { r, p, roundId, d: sender.key, c, space, b } }];
 }
 
 export async function readEntity({ headers, body }, signal, limit = LIMIT) {
@@ -173,7 +150,7 @@ export function discoveryResponse(body, signal, end, now, until, valid) {
   }, { highWaterMark: 0 }), { headers: JSON_HEADERS });
 }
 
-export function createPackagedReceiver({ protocol, facts, profile = PROFILE, signSelected, now = Date.now }) {
+export function createPackagedReceiver({ protocol, facts, profile, signSelected, now = Date.now }) {
   const supported = supportsProfile(protocol, profile)
     && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical'].every(name => typeof protocol?.[name] === 'function');
   const seen = new Map();
@@ -204,7 +181,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       const packet = protocol.decodeStream({ ...stream, profile }, await readEntity(stream, signal));
       const { request, owner } = packet;
       current();
-      const paths = receiverPaths(evidence, facts, stream, request, profile);
+      const paths = receiverPaths(evidence, facts, stream, request);
       const time = now();
       protocol.checkCert(evidence.local.cert, evidence.local.root, evidence.local.key, time);
       // 宿主已选定并消费本次互认，只核对这条路径，不再按本地通道顺序选路。
@@ -217,7 +194,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       const [path] = matches;
       const { peer, expected } = path;
       valid = path.valid;
-      requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
+      requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams), 'gateway_unreachable');
       requireThat(peer.mutual === true);
       protocol.checkCert(peer.cert, expected.p, expected.b, time);
       signal = AbortSignal.any([signal, path.signal]);
@@ -247,9 +224,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
         && protocol.canonical(answer.bCert) === protocol.canonical(bCert)
         && protocol.canonical(answer.cCert) === protocol.canonical(cCert));
       current();
-      const body = protocol.canonical(answer);
-      if (profile !== DISCOVERY) return new Response(body, { headers: JSON_HEADERS });
-      pending = discoveryResponse(Buffer.from(body), signal, end, now, answer.exp, valid);
+      pending = discoveryResponse(Buffer.from(protocol.canonical(answer)), signal, end, now, answer.exp, valid);
       return pending;
     } catch (error) {
       if (now() >= deadline || end.signal.aborted) throw failure('timeout');

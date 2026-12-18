@@ -1,15 +1,14 @@
-// 仅 B 内部使用：hint 登记与租约目录，以及本人 locate 的定位签答。宿主证据、限定签答和持久消费均未接线。
-// 发现的封套由宿主原样中转给持有机，插件不转送业务请求。
+// 仅 B 内部使用：hint 登记与租约目录，以及本人 locate 封套的定位签答。
+// 宿主先截获封套、核认证通道与 checkArrival 并持久消费证明，再交给本次登记的处理器；签答能力只对本次请求有效。
+// discover 由宿主按提示转送给持有机，插件不接手。use 未接。
 import { once } from 'node:events';
-import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
 import {
-  KIND, PROFILE, DISCOVERY, gatewayStreams, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
-  currentMember, supportsProfile, matchesChannel, matchesPeer, readEntity, discoveryResponse,
+  KIND, DISCOVERY, gatewayStreams, JSON_HEADERS, failure, requireThat, supports, activeRound,
+  currentMember, supportsProfile, matchesChannel, readEntity, discoveryResponse,
 } from './packaged-receiver.mjs';
 
-const streams = ['hint', ...OUTBOUND];
-const accept = ['accept-discovery', 'accept-use'];
+const streams = ['hint', 'incoming-discovery'];
 const index = ({ r, p, roundId, b }, space) => JSON.stringify([space, r, p, roundId, b]);
 
 // 水位与有效定位分开。即使撤回先到，也要挡住尚可能有效的旧包。
@@ -44,9 +43,9 @@ function directory(now, protocol) {
       size--;
     }, hint.iat + 60000 - now()).unref();
 
-    // 发现档同钥换证也须作废旧租，同证续租才沿用原信号。
+    // 同钥换证也须作废旧租，同证续租才沿用原信号。
     if (row.offer && (hint.state === 'withdraw' || row.offer.id !== id || row.offer.until <= now()
-      || (hint.profile === DISCOVERY && protocol.canonical(row.offer.hint.aCert) !== protocol.canonical(hint.aCert))))
+      || protocol.canonical(row.offer.hint.aCert) !== protocol.canonical(hint.aCert)))
       row.offer.stop();
     if (hint.state === 'withdraw') return;
     const end = row.offer?.end ?? new AbortController();
@@ -82,53 +81,39 @@ function directory(now, protocol) {
   return { register, lookup, list };
 }
 
-function holder({ source, members, local, leaseSignal }, hint, profile) {
-  const member = currentMember(members, source, profile);
+function holder({ source, members, local, leaseSignal }, hint) {
+  const member = currentMember(members, source);
   requireThat(source.origin === 'holder-management' && isUuid(source.id) && isAuthor(source.key)
     && source.root === local.root && source.space === local.space
     && (member.id === local.id) === (member.key === local.key) && member.key === hint.a
     && ![local.root, hint.r].includes(member.key) && leaseSignal instanceof AbortSignal && !leaseSignal.aborted);
   requireThat(member.record?.id === member.id
-    && supports(member.record, member.id, member.key, accept, profile, 'coda/packaged-access@1'), 'unsupported');
+    && supports(member.record, member.id, member.key, ['accept-discovery'], 'coda/packaged-access@1'), 'unsupported');
   return member;
 }
 
-function incoming({ source, peer, local, accord, endpoint }, profile, requestHash) {
-  // 仅 evidenceFor 从宿主取回本次绑定已验且一次消费的 H(Request)，不接受请求头或 caller 补证。
-  requireThat(source.origin === 'friend' && source.consumedRequestHash === requestHash);
-  const { friend } = source, { rootAuthor: r, machine: c } = friend;
+// 只认宿主为本次入站核过并已持久消费的这份证明，不接受请求头、caller 或正文补证。
+function incoming({ source, peer, local, endpoint }, request) {
+  const { friend, consumed } = source;
+  requireThat(source.origin === 'friend' && consumed?.audience === local.key && consumed.r === request.r
+    && consumed.proofId === request.proofId && consumed.exp === request.exp && Number.isSafeInteger(consumed.consumedAt));
+  const { rootAuthor: r, machine: c } = friend;
   requireThat(isAuthor(r) && isAuthor(c) && friend.author === r && friend.bindingAuthor === r
-    && peer.channel === friend.channel && peer.scope === friend.scope);
-  if (profile !== DISCOVERY) {
-    const matches = channel => channel.machine === c && matchesPeer(channel, peer, local, gatewayStreams, profile);
-    requireThat(rootChannels(accord.status.friends, r).some(matches));
-    return { friend, r, c };
-  }
-  // 宿主已核 C 签名挑战中的服务和网关，按本连接、登记实例和请求唯一核销。B 只持有本侧绑定。
-  requireThat(isUuid(peer.id) && isUuid(peer.recordId) && peer.machine === c
-    && typeof endpoint === 'string' && endpoint && typeof peer.endpoint === 'string' && endpoint !== peer.endpoint
-    && peer.author === r && peer.rootAuthor === r && peer.bindingAuthor === r && ![local.root, local.key, r].includes(c));
-  // 附带的对端投影只能增加约束，等待和首读时也须完整一致。
-  const projected = ['mutual', 'online', 'localKey', 'localRoot', 'root', 'record'].some(key => Object.hasOwn(peer, key));
-  function check(channel) {
-    if (projected) requireThat(peer.mutual === true && peer.online === true && peer.localKey === local.key
-      && peer.localRoot === local.root && peer.root === r && peer.recordId === peer.record?.id
-      && supports(peer.record, peer.id, c, gatewayStreams, profile));
-    return matchesChannel(channel, peer, r) && channel.until === peer.cert.until;
-  }
+    && peer.channel === friend.channel && peer.scope === friend.scope && peer.machine === c
+    && peer.author === r && peer.rootAuthor === r && peer.bindingAuthor === r && ![local.root, local.key, r].includes(c)
+    && typeof endpoint === 'string' && endpoint && typeof peer.endpoint === 'string' && endpoint !== peer.endpoint);
+  const check = channel => matchesChannel(channel, peer, r) && channel.until === peer.cert.until;
   return { friend, r, c, binding: { node: friend.channel, check } };
 }
 
-export function createPackagedProvider({ protocol, facts, profile = PROFILE, registration, consumeLocate, signLocated, now = Date.now }) {
-  const discovery = profile === DISCOVERY;
+export function createPackagedProvider({ protocol, facts, profile, registration, now = Date.now }) {
   const supported = supportsProfile(protocol, profile)
-    && typeof consumeLocate === 'function' && typeof signLocated === 'function'
-    && ['decodeStream', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming', 'checkTarget', 'checkReply']
+    && ['decodeStream', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkArrival', 'checkReply']
       .every(name => typeof protocol?.[name] === 'function');
   const hints = directory(now, protocol);
 
   // 仅交给本次登记的装配侧。范围和封禁由宿主独立取得，提示仍须逐条复核。
-  if (discovery && supported && registration instanceof AbortSignal && !registration.aborted) {
+  if (supported && registration instanceof AbortSignal && !registration.aborted) {
     const current = expected => !registration.aborted && expected.profile === profile;
     const snapshot = ({ hint, id, until, end }) => ({ hint: structuredClone(hint), id, until, signal: end.signal });
     receive.source = {
@@ -150,26 +135,24 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
     const expire = () => end.abort();
     let timer = setTimeout(expire, 30000);
     try {
-      requireThat(supported && streams.includes(stream.name) && !(discovery && stream.name === 'incoming-use'), 'unsupported');
-      const { local, accord, peer, leaseSignal } = evidence;
+      requireThat(supported && streams.includes(stream.name), 'unsupported');
+      // 交接附带的 Accord 投影只能增加约束，不能补缺。
+      const { local, peer, accord, leaseSignal } = evidence;
       const { root: p, key: b, space } = local;
-      const hint = stream.name === 'hint', management = discovery && hint;
+      const hint = stream.name === 'hint';
       requireThat(stream.kind === KIND && stream.id === local.record.id
-        && supports(local.record, local.id, b, gatewayStreams, profile), 'unsupported');
+        && supports(local.record, local.id, b, gatewayStreams), 'unsupported');
       requireThat(space && isAuthor(p) && isAuthor(b) && b !== p);
-      const { certificate, blocked } = accord?.status ?? {};
-      if (!discovery) requireThat(accord.spec.author === p && certificate?.active === true
-        && certificate.root === p && certificate.key === b);
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       signal.throwIfAborted();
-      const bytes = await readEntity(stream, signal);
-      const request = protocol.decodeStream({ ...stream, profile }, bytes);
-      const member = hint ? holder(evidence, request, profile) : null;
-      const requestHash = protocol.digest(request);
-      const { r, c, friend, binding } = hint ? { r: request.r } : incoming(evidence, profile, requestHash);
+      const packet = protocol.decodeStream({ ...stream, profile }, await readEntity(stream, signal));
+      // 封套按顶层 owner 识别。裸 Request 是旧报文。
+      requireThat(hint || Object.hasOwn(packet, 'owner'), 'unsupported');
+      const request = hint ? packet : packet.request;
+      const member = hint ? holder(evidence, request) : null;
+      const { r, c, friend, binding } = hint ? { r: request.r } : incoming(evidence, request);
       requireThat(isAuthor(r) && r !== p && r !== b);
-      if (management) requireThat(leaseSignal !== evidence.signal && facts.allowsHint(local, r, member.key, accord));
-      else if (!discovery) requireThat(!blocked.some(row => [p, b, r, member?.key ?? c].includes(row.author)));
+      if (hint) requireThat(leaseSignal !== evidence.signal && facts.allowsHint(local, r, member.key, accord));
       const round = activeRound(facts, p, r, c, request);
       const { roundId } = round;
       if (binding) requireThat(evidence.roundId === roundId);
@@ -184,72 +167,48 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
       const json = value => new Response(protocol.canonical(value), { headers: JSON_HEADERS });
       if (hint) {
         protocol.checkHint(request, { profile, r, p, roundId, b, a: member.key }, time);
-        if (discovery) {
-          const cert = protocol.canonical(request.aCert);
-          requireThat(member.cert && protocol.canonical(member.cert) === cert);
-          if (member.id === local.id) requireThat(protocol.canonical(local.cert) === cert);
-        }
+        const cert = protocol.canonical(request.aCert);
+        requireThat(member.cert && protocol.canonical(member.cert) === cert);
+        if (member.id === local.id) requireThat(protocol.canonical(local.cert) === cert);
         const until = Math.min(request.exp, local.cert.until);
         current();
         requireThat(now() < until && !leaseSignal.aborted);
         const lease = AbortSignal.any([leaseSignal, round.signal, ...(registration ? [registration] : [])]);
+        const requestHash = protocol.digest(request);
         hints.register(request, requestHash, member.id, space, lease, until);
         return json({ v: 1, profile, hintHash: requestHash });
       }
-      // 只留本人 locate。发现与 use 不经插件转送。
+      // 只有 locate 止于 B。discover 由宿主按提示转送。
       requireThat(request.command.action === 'locate', 'unsupported');
-      const expected = { profile, r, p, roundId, b, c, space, friend, stream: stream.name, search: stream.search };
       protocol.checkCert(peer.cert, r, c, time);
-      protocol.checkIncoming(request, stream.name, expected, time);
-      deadline = Math.min(deadline, local.cert.until, peer.cert.until, request.exp);
-      if (discovery) {
-        const { deadline: mutual } = evidence;
-        requireThat(Number.isSafeInteger(mutual));
-        deadline = Math.min(deadline, mutual);
-      }
+      protocol.checkArrival(packet, { stream: stream.name, friend, p, roundId, audience: b, now: time });
+      requireThat(typeof evidence.signLocated === 'function' && Number.isSafeInteger(evidence.deadline), 'unsupported');
+      deadline = Math.min(deadline, local.cert.until, peer.cert.until, request.exp, packet.owner.exp, evidence.deadline);
       clearTimeout(timer);
       current();
       timer = setTimeout(expire, deadline - now());
-      async function wait(stop, start) {
-        current();
-        requireThat(!stop.aborted, 'cancelled');
-        const cancelled = once(stop, 'abort');
-        const result = await Promise.race([start(), cancelled]);
-        requireThat(!stop.aborted, 'cancelled');
-        return result;
-      }
-      function isBlocked(a) {
-        const supplied = blocked?.some(row => row.author === a);
-        if (!binding) return supplied;
-        const denied = !facts.allowsHint(local, r, a);
-        requireThat(accord === undefined || denied === supplied);
-        return denied;
-      }
-      function deliver(body, stop, until, offers) {
-        pending = discoveryResponse(body, stop, end, now, until, () => {
-          current();
-          return offers.every(one => !isBlocked(one.hint.a) && hints.lookup(expected, one.hint.a)?.end === one.end);
-        });
-        return pending;
-      }
-      protocol.checkTarget(request, { ...expected, audience: b }, time);
-      const used = await wait(signal, () => consumeLocate({ audience: b, r, proofId: request.proofId, exp: request.exp }, signal));
-      requireThat(used === true, 'replay');
-      current();
+      const expected = { profile, r, p, roundId, b, space };
+      const isBlocked = a => !facts.allowsHint(local, r, a, accord);
       const offers = hints.list(expected, isBlocked);
       const stop = AbortSignal.any([signal, ...offers.map(one => one.end.signal)]);
       const answer = {
-        v: 1, profile, r, audience: b, generation: null, requestHash,
+        v: 1, profile, r, audience: b, generation: null, requestHash: protocol.digest(request),
         result: { action: 'locate', data: { hints: offers.map(one => one.hint) } },
         iat: now(), exp: Math.min(deadline, ...offers.map(one => one.until)),
       };
-      const sig = await wait(stop, () => signLocated(answer, stop));
+      current();
+      requireThat(!stop.aborted, 'cancelled');
+      const sig = await Promise.race([evidence.signLocated(answer, stop), once(stop, 'abort')]);
+      requireThat(!stop.aborted, 'cancelled');
       const reply = { ...answer, sig };
       protocol.checkReply(reply, request, now());
       current();
-      requireThat(!stop.aborted && now() < answer.exp, 'cancelled');
-      if (discovery) return deliver(Buffer.from(protocol.canonical(reply)), stop, answer.exp, offers);
-      return json(reply);
+      requireThat(now() < answer.exp, 'cancelled');
+      pending = discoveryResponse(Buffer.from(protocol.canonical(reply)), stop, end, now, answer.exp, () => {
+        current();
+        return offers.every(one => !isBlocked(one.hint.a) && hints.lookup(expected, one.hint.a)?.end === one.end);
+      });
+      return pending;
     } catch (error) {
       if (end.signal.aborted || now() >= deadline) throw failure('timeout');
       if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');

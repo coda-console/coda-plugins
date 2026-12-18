@@ -15,7 +15,7 @@ import locations from '@coda-console/protocol/vectors/friend-packaged-location-v
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
 import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
-import { DISCOVERY, KIND, INBOUND, OUTBOUND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
+import { DISCOVERY, KIND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
 const archive = process.env.CODA_PACKAGED_ARCHIVE;
 const backend = path => import(join(archive, 'backend', path));
@@ -55,6 +55,7 @@ const uses = { 'friends/social@1': ['read', 'publish'], 'coda/accord@1': ['read'
 const isolated = packagedManifest(manifest);
 delete isolated.contributes.records; // No CLI resource refresh in the isolated host.
 const names = Object.keys(gateway.streams);
+const INBOUND = ['select', 'forward-discovery', 'forward-use'], OUTBOUND = ['incoming-discovery', 'incoming-use'];
 
 // Collect the archived cases without launching their runner watchdog. Export test fixtures only.
 const fixture = import.meta.resolve(join(archive, 'backend/test/friend-four-machine.test.mjs'));
@@ -232,7 +233,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   const extensions = { role: sender => sender.tags?.includes(space.name)
     ? { role: 'backend', device: 'backend:' + sender.owner, space: 'coda-space/' + space.name } : null, friendClient: () => false,
     friend: sender => sender.entrance === 'friend' ? { device: 'node:' + sender.node, scope } : null };
-  const launch = trial?.start ?? (await isolatedLoader({ host: { profile: locations.receiver.query.profile, wire: codec } })).start;
+  const launch = trial?.start ?? (await isolatedLoader({ host: { profile: DISCOVERY, wire: codec } })).start;
   const app = await launch({ root: join(dir, 'state'), serviceID: randomUUID(), plugins: { catalog }, pluginHost: { leaseMs: Infinity }, extensions,
     assemble: trial?.assemble });
   const { service } = app, { friends, providers: { pluginHost: host } } = service;
@@ -694,7 +695,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     assert.equal(await m.friends.packagedEndpoint(m.channel), m.node);
     m.received = await candidate(m);
     assert.deepEqual(await m.probe('guards', {}), {
-      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'unsupported', 'forward-discovery': 'unsupported',
+      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'forbidden', 'forward-discovery': 'unsupported',
       'incoming-use': 'unsupported', 'forward-use': 'unsupported',
     });
     rejectCandidate(m, m === c ? OUTBOUND : INBOUND);
@@ -1027,7 +1028,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   const b = await machine(t, '2', linked === 'B' ? 'to-c' : null, generateIdentity(), {
     start: provider.start, space: providerSpace, legacy: legacy.includes('B'),
     assemble(service) {
-      provider.location.startPackagedLocation(service.friends);
+      provider.location.startPackagedLocation(service.friends, service.actionContexts);
       service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
     },
   });
@@ -1238,6 +1239,22 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     Object.assign(b.service.packagedAccess, membership(() => a));
     await pair(a, b, 'provider');
     await listed(a, b.root);
+    await until(async () => {
+      await b.service.recordDirectoryHost.follow();
+      return b.service.protocolCalls.mirror.resolve({ kind: records.host.name, id: a.id }).owner === a.id;
+    }, 'holder record on B');
+    // B's hint directory lives in its worker process. Hand B's host one offer A really signed for this round.
+    const lease = new AbortController();
+    t.after(() => lease.abort());
+    const offer = () => {
+      const iat = Date.now();
+      const hint = { v: 1, profile: DISCOVERY, r: d.root.author, p: b.root.author, roundId: c.roundId, b: b.key, a: a.key,
+        aCert: a.cert, state: 'offer', iat, exp: iat + 60000 };
+      hint.sig = sign(null, codec.signingBytes('Hint', hint), a.friends.identity.privateKey).toString('hex');
+      return { hint, id: a.id, until: Math.min(hint.exp, b.friends.certInfo().cert.until), signal: lease.signal };
+    };
+    provider.location.offers(() => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
+      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined }));
     const start = streamPath({ kind: records.host.name, id: d.id }, 'start-discovery');
     const make = () => {
       const iat = Date.now();
@@ -1247,6 +1264,8 @@ async function selection(t, linked, split, legacy = '', discover = false) {
       return request;
     };
     const send = request => signedPost(d, start, codec.canonical(request));
+    // B checks the offer that selects A before it opens anything.
+    const offerChecks = b.business.pop();
     const request = make(), response = await send(request);
     const bytes = Buffer.from(await response.arrayBuffer());
     assert.equal(response.status, 200, bytes.toString());
@@ -1264,10 +1283,11 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(decoded.length, 1);
     assert.deepEqual(Buffer.from(decoded[0].arguments[1]), forwarded);
     assert.equal(verified.mock.callCount(), 1); // Only select needed mutual.
+    assert.equal(offerChecks.mock.callCount(), 1);
     for (const m of [b, c]) noDispatch(m);
 
     // Exercise A directly over the same authenticated transport, even past C's replay cache.
-    const { record, name, search } = codec.delegationTarget(request, a.id);
+    const { record, name, search } = codec.acceptAddress(request, a.id);
     const accept = (value, sender = b) => sender.crossing.openStream({ owner: a.id }, record, name,
       { method: 'POST', suffix: '', search, headers: { 'content-type': 'application/json' },
         body: new Response(codec.canonical(value)).body, signal: new AbortController().signal });
@@ -1464,7 +1484,8 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(d.open.mock.callCount(), 0);
     assert.equal(native.location.pendingCount(d.friends), 0);
 
-    // B verifies locate but does not yet serve it over the relay.
+    // B ends locate itself: checkArrival, then its proof is spent before any disclosure. This build has no handoff
+    // to the worker in another process, so B stops there and nothing reaches A or the worker.
     const iat = Date.now();
     const locate = { ...vectors.locate, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
       audience: b.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
@@ -1472,18 +1493,23 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     const before = open.mock.callCount(), checks = verified.mock.callCount(), start = hops.mock.callCount();
     const checked = t.mock.method(d.service.packagedAccess.wire, 'checkRequest');
     const incomingRequest = t.mock.method(b.service.packagedAccess.wire, 'checkIncoming');
+    const arrival = t.mock.method(b.service.packagedAccess.wire, 'checkArrival');
+    const spent = t.mock.method(b.service.actionContexts, 'consumeDiscovery');
     const answer = t.mock.method(d.service.packagedAccess.wire, 'checkReply');
     const reply = await signedPost(d, streamPath({ kind: records.host.name, id: d.id }, 'start-discovery'), codec.canonical(locate));
-    assert.equal(reply.status, 501);
-    assert.deepEqual(codec.decode('Failure', Buffer.from(await reply.arrayBuffer())),
-      { v: 1, profile: DISCOVERY, error: 'unsupported', effects: 'none' });
+    assert.notEqual(reply.status, 200);
+    assert.equal(arrival.mock.callCount(), 1);
+    assert.ifError(arrival.mock.calls[0].error);
+    assert.deepEqual(spent.mock.calls.map(call => [call.arguments[0].proofId, call.arguments[0].audience]), [[locate.proofId, b.key]]);
+    arrival.mock.restore();
+    spent.mock.restore();
     assert.deepEqual(hops.mock.calls.slice(start).map(call => call.arguments[2]), ['select', 'forward-discovery']);
     assert.deepEqual(checked.mock.calls.at(-1).arguments[0], locate);
     const [packet, name, expected] = owner.mock.calls.at(-1).arguments;
     assert.equal(name, 'forward-discovery');
     codec.checkForward(packet, name, expected, Date.now());
     assert.deepEqual(packet.request, locate);
-    assert.equal(incomingRequest.mock.callCount(), 1);
+    assert.equal(incomingRequest.mock.callCount(), 0);
     incomingRequest.mock.restore();
     assert.equal(answer.mock.callCount(), 0);
     assert.deepEqual(c.arrivals.at(-1), [streamPath(c.record, name), 'backend:' + d.id, undefined, undefined]);
@@ -1504,7 +1530,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   const value = { ...vectors.discover, r: c.root.author, p: b.root.author, d: c.key, c: c.key, b: b.key,
     audience: generateIdentity().author, roundId: fresh.roundId, iat, exp: iat + 30000 };
   value.sig = sign(null, codec.signingBytes('Request', value), c.root.privateKey).toString('hex');
-  const target = codec.delegationTarget(value, randomUUID());
+  const target = codec.acceptAddress(value, randomUUID());
   const body = codec.canonical(value), host = b.service.packagedAccess;
   const decode = t.mock.method(host.wire, 'decodeMutualQuery');
   const source = t.mock.method(b.friends, 'delegationSource');
