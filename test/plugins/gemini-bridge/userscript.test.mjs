@@ -35,6 +35,10 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     dispatchEvent(event) { page.inputs.push(event); },
   });
   const temp = element(english ? 'Turn off temporary chat' : '关闭临时对话');
+  const model = element('', {
+    getAttribute: key => key === 'aria-label' ? (english ? 'Selected model: ' : '已选模型：') + page.model : null,
+    click() { assert.fail('不得代选模型'); },
+  });
   const unrelated = element('Cancel', { click() { assert.fail('不能取消无关操作'); } });
   const body = element('', {
     matches: selector => selector.includes('.markdown'),
@@ -62,7 +66,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     click() { page.stops++; page.generating = false; },
   });
   const page = {
-    events, sent, editor, inputs: [], stops: 0, hasReply: false,
+    events, sent, editor, inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
     nextNode() { this.newNode = { ...reply }; },
     reply(text, done = true) {
@@ -88,9 +92,13 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   const document = {
     body: { append(el) { page.button = el; } },
     createElement(tag) {
-      if (tag === 'br') return { nodeValue: null };
+      if (tag === 'br') return { localName: 'br', nodeValue: null };
       if (tag === 'span') return { style: {} };
-      if (tag === 'p') return { append(node) { this.textContent = node.nodeValue ?? ''; } };
+      if (tag === 'p') return { localName: 'p', append(node) {
+        this.firstChild = node;
+        this.childNodes = [node];
+        this.textContent = node.nodeValue ?? '';
+      } };
       assert.equal(tag, 'button');
       return { style: {}, addEventListener(name, cb) { if (name === 'click') page.click = cb; } };
     },
@@ -100,8 +108,9 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
         append(node) { this.childNodes.push(node); },
       };
     },
-    createTextNode(nodeValue) { return { nodeValue }; },
+    createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
+      if (selector.startsWith('button[aria-label],')) return page.modelButtons;
       if (selector.startsWith('rich-textarea')) return [editor];
       if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
       if (selector.startsWith('model-response') && (page.hasReply || reuse))
@@ -185,6 +194,52 @@ test('编辑器改写了连续换行时不发送，也不尝试再次写入', as
   await p.until(() => p.events.some(e => e.behaviour === 'error'));
   assert.equal(p.inputs.length, 1);
   assert.deepEqual(p.sent, []);
+  assert.match(p.button.textContent, /文字或换行/);
+});
+
+test('模型选择不明确时不连接，不依赖按钮可见的简称', () => {
+  for (const count of [0, 2]) {
+    const p = page();
+    p.modelButtons = Array(count).fill(p.modelButtons[0]);
+    p.connect();
+    assert.match(p.button.textContent, /无法确认网页模型档位/);
+    assert.deepEqual(p.events, []);
+  }
+});
+
+test('首轮聚焦后档位变化、写入后选择器消失均拒发，保留已有输入', async () => {
+  for (const onFocus of [true, false]) {
+    const p = page();
+    if (onFocus) p.editor.focus = () => { p.model = 'Neon 低'; };
+    else p.editor.dispatchEvent = () => { p.modelButtons = []; };
+    ask(p);
+    await p.until(() => p.events.some(e => e.behaviour === 'error'));
+    assert.match(p.button.textContent, onFocus ? /档位已改变/ : /无法确认网页模型档位/);
+    assert.equal(p.editor.innerText, onFocus ? '' : '<workspace_spec.txt>\ntest tools\n</workspace_spec.txt>\n\ncall lookup');
+    assert.deepEqual(p.sent, []);
+    assert.ok(!p.events.some(e => e.behaviour === 'ack' && e.id === 4));
+  }
+});
+
+test('工具回传前变档或换页后重置为自动，不写入、不发送、不代选', async () => {
+  for (const fresh of [false, true]) {
+    const p = page();
+    ask(p);
+    await p.until(() => p.sent.length === 1);
+    p.reply(marker);
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+    if (fresh) p.enqueue('new_chat', 5);
+    else p.model = '自动';
+    p.enqueue('prompt', 6, { text: 'tool result' });
+    p.enqueue('start_completion', 7);
+    await p.until(() => p.events.some(e => e.behaviour === 'error'));
+    assert.equal(p.model, '自动');
+    assert.match(p.button.textContent, /档位已改变/);
+    assert.equal(p.button.textContent.includes('点击新建对话后'), fresh);
+    assert.equal(p.inputs.length, 1);
+    assert.equal(p.sent.length, 1);
+    assert.ok(!p.events.some(e => e.behaviour === 'ack' && e.id === 7));
+  }
 });
 
 test('聚焦时恢复的草稿不会被覆盖或发送', async () => {
@@ -311,6 +366,7 @@ test('操作栏先出现时等待正文稳定，不能把首段当成最终回�
 test('取消先于停止命令到达，迟到增量或完成帧的 409 不断连，下一轮只发送新内容', async () => {
   for (const event of ['message_stream', 'message_completed']) {
     const p = page({ conflict: { event, id: 4 } });
+    p.model = '自动';
     ask(p);
     await p.until(() => p.sent.length === 1);
     p.reply('旧内容\n未完', event === 'message_completed');
