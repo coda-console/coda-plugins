@@ -461,6 +461,75 @@ test('机主指定三种模型和三档强度，选定并复核后才写入发�
   }
 });
 
+// 真实页面把图标名也放在 innerText 中。窄屏展开时移除入口，就地换掉原菜单内容。
+function effortMenu({ inline, fault, icons = true }) {
+  const p = page();
+  p.model = 'Neon';
+  const [model] = p.modelButtons;
+  const entry = (attrs, ...parts) => ({
+    ...model, getAttribute: key => attrs[key] ?? null,
+    innerText: parts.join('\n'),
+    childNodes: parts.map(text => ({
+      ...model, nodeType: 1, childNodes: [{ nodeType: 3, nodeValue: text }],
+      closest: sel => sel.includes('aria-hidden') && ['keyboard_arrow_right', 'check_small'].includes(text) ? {} : null,
+    })),
+  });
+  function fill(menu, items) {
+    menu.querySelectorAll = () => items;
+    for (const item of items) item.closest = sel => sel === '[role="menu"]' ? menu : null;
+    return menu;
+  }
+  model.id = 'model';
+  model.click = () => {
+    const menu = entry({ 'aria-labelledby': model.id });
+    const trigger = entry({ role: 'menuitem', 'aria-haspopup': 'menu' }, '思考等级', '低',
+      ...(icons ? ['keyboard_arrow_right'] : []), ...(fault === 'suffix' ? ['其他'] : []));
+    trigger.id = 'effort';
+    trigger.focus = () => {};
+    trigger.dispatchEvent = event => {
+      assert.equal(event.key, 'ArrowRight');
+      const levels = ['低', '中', '高'].map((value, i) => {
+        const checked = i === (fault === 'stale' ? 1 : 0);
+        const item = entry({ role: 'menuitemradio', 'aria-checked': String(checked) },
+          ...(icons && checked ? ['check_small'] : []), value, ['快速、高效', '深度适中', '超级详尽'][i]);
+        item.click = () => { p.chosen = value; p.model = 'Neon ' + value; p.menus = []; };
+        return item;
+      });
+      if (!inline) p.menus.push(fill(entry({ 'aria-labelledby': trigger.id }), levels));
+      else {
+        trigger.isConnected = false;
+        p.menus = [fill(fault === 'swapped' ? { ...menu } : menu, levels)];
+      }
+    };
+    p.menus = [fill(menu, [trigger])];
+  };
+  p.enqueue('prompt', 1, { text: 'read' });
+  p.enqueue('start_completion', 2, { webTarget: { model: 'gemini-web-neon', effort: 'high' } });
+  p.connect();
+  return p;
+}
+
+for (const [name, options] of [
+  ['桌面子菜单含装饰图标', { inline: false }],
+  ['窄屏原菜单换页', { inline: true, icons: false }],
+  ['窄屏原菜单换页且含装饰图标', { inline: true }],
+]) test(name + '时从 Neon 低选到高并仅发送一次', async () => {
+  const p = effortMenu(options);
+  await p.until(() => p.sent.length || p.events.some(e => e.behaviour === 'error'));
+  assert.equal(p.chosen, '高');
+  assert.deepEqual(p.sent, ['read']);
+});
+
+test('窄屏菜单被替换、原等级不符或含额外可见文字时，不选档也不写入', async () => {
+  for (const fault of ['swapped', 'stale', 'suffix']) {
+    const p = effortMenu({ inline: true, fault });
+    await p.until(() => p.events.some(e => e.behaviour === 'error'));
+    assert.equal(p.chosen, undefined);
+    assert.equal(p.inputs.length, 0);
+    assert.deepEqual(p.sent, []);
+  }
+});
+
 test('原入口首答后退回自动，只有同页匹配的工具结果可恢复连接时的档位', async () => {
   for (const after of ['自动', 'Carbon 高']) {
     const p = withMenus(page());
