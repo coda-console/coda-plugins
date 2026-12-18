@@ -23,6 +23,8 @@ if (start < 0 || end <= start || turn <= end || finish <= turn || listen <= fini
 // 单轮替换上游的多轮思考、宽松标记解析和自动追问，保留原有会话和 OpenAI 输出。
 // 在上游延迟发送的等待点之后再次确认客户端没有取消。
 const managed = source.slice(end, turn)
+  // 脚本已从网页恢复代码围栏，保留参数或正文里的字面量「···」。
+  .replaceAll('createDotFenceTransformer()', '({ push: text => text, flush: () => "" })')
   // 模型和强度只随当前请求交给网页，不拼入正文，也不启用上游的多次生成。
   .replace('const abortState = { aborted: false };', `
     const webTarget = model === "gemini-web" ? undefined : { model, effort: reasoning_effort };
@@ -60,6 +62,7 @@ const managed = source.slice(end, turn)
     releaseBridgeLock();`)
   .replace('console.error("[CHAT] Execution error:", err.message);', 'ghostSession = null;');
 const factory = compileFunction(source.slice(0, start).replace('let nextActionId = 1;', 'let nextActionId = Date.now();')
+  .replace('[CODE_FENCE_RULE]', '["Use Markdown for ordinary answers, including fenced code blocks."]')
   .replace('if (hasTools) formatRules.push(TOOL_PROTOCOL_RULE);', '')
   .replace('outbox.push({ behaviour:', 'turns.command(command, id); outbox.push({ behaviour:') +
   '\napp.use("/bridge/message", (req, res, next) => turns.accept(req, res, next, tab()));\n' +
@@ -91,8 +94,9 @@ const server = createServer((req, res) => {
     if (origin && origin !== 'https://gemini.google.com' && !/^(chrome|moz)-extension:\/\//.test(origin)) return reject();
     if (req.method === 'GET' && url.startsWith('/bridge/poll?')) {
       const params = new URLSearchParams(url.slice(url.indexOf('?') + 1));
-      // 旧脚本会忽略指定档位，不能让它领取任务。
-      if (params.get('coda') !== '1' || params.get('models') !== '1' || !params.get('tab') || params.get('top') !== '1' ||
+      // 旧脚本可能忽略档位或折叠工具参数中的空格，不能让它领取任务。
+      if (params.get('coda') !== '1' || params.get('models') !== '1' || params.get('reply') !== '1' ||
+          !params.get('tab') || params.get('top') !== '1' ||
           !params.get('href')?.startsWith('https://gemini.google.com/')) return reject();
       if (bridge.busy()) params.delete('claim');
       req.url = '/bridge/poll?' + params;

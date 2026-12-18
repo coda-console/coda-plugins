@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
+import { invalidRequest } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -64,6 +65,11 @@ async function upstream(port, prefix, signal, body, session) {
     req.end(body);
   });
   if (reply.statusCode !== 200) {
+    // 只透出已知的固定提示，不把上游报错或参数原文交给客户端。
+    if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
+      const detail = await readJSON(reply).catch(() => null);
+      if (detail?.error?.message === invalidRequest) throw failure(422, invalidRequest);
+    }
     reply.destroy();
     throw failure(reply.statusCode >= 400 ? reply.statusCode : 502, '网页桥请求失败 (HTTP ' + reply.statusCode + ')');
   }
@@ -90,6 +96,7 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }) {
         return res.end(buffered + 'data: [DONE]\n\n');
       }
       const frame = JSON.parse(data);
+      if (frame?.error?.message === invalidRequest) throw failure(422, invalidRequest);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
       if (frame.choices.length > 1 || (choice && finished)) throw failure(502, '网页桥返回了多余的回复');

@@ -55,11 +55,12 @@ test('只有本轮独立 JSON 可以请求工具，多调用生成不同 ID，�
   assert.deepEqual(await turn('42', 'lookup', true), { cleanText: '42', toolCalls: [] });
 });
 
-test('拒绝说明、旧格式、旧轮编号、引用、示例和半截请求都保留为普通正文', async () => {
+test('拒绝说明、旧格式、旧轮编号、引用和示例都保留为普通正文', async () => {
   for (const build of [
     () => '没有权限执行 lookup', () => '{"slot":"sample"}', () => marker,
     () => order('stale'), id => '示例：' + order(id), id => order(id) + '\n只是示例',
-    id => '~~~json\n' + order(id) + '\n~~~', id => order(id).slice(0, -1),
+    id => '~~~json\n' + order(id) + '\n~~~', id => '> ' + order(id),
+    id => order(id === '12345678' ? '87654321' : '12345678').slice(0, -1),
     id => JSON.stringify({ pi_request: id, calls: [operation], example: true }),
   ]) {
     let text;
@@ -68,6 +69,65 @@ test('拒绝说明、旧格式、旧轮编号、引用、示例和半截请求�
   }
   assert.deepEqual(await turn(order('test'), ''), { cleanText: order('test'), toolCalls: [] });
   assert.deepEqual(await turn('纯文本【END_RESPONSE】'), { cleanText: '纯文本', toolCalls: [] });
+});
+
+test('网页折叠反斜杠后，三项工具的引号、路径、连续空格和换行仍逐字一致', async () => {
+  const args = { pattern: '查找  "甲|乙"', nested: ['C:\\temp\\new', '\\n', '第一行\n第二行', '😀'] };
+  // Markdown 反斜杠转义。用固定字面量模拟网页回答，不在桥里修补或二次解码。
+  const rendered = s => s.replace(/\\(["\\])/g, '$1');
+  const json = String.raw`{"pattern":"查找  \u0022甲|乙\u0022","nested":["C:\u005ctemp\u005cnew","\u005cn","第一行\u000a第二行","😀"]}`;
+  assert.notEqual(rendered(JSON.stringify(args)), JSON.stringify(args));
+  const result = await turn(id => rendered(order(id, [
+    { name: 'find', arguments: null }, operation, operation,
+  ]).replace('"arguments":null', '"arguments":' + json)));
+  assert.equal(result.cleanText, '');
+  assert.deepEqual(result.toolCalls.map(c => JSON.parse(c.function.arguments)), [args, operation.arguments, operation.arguments]);
+  assert.equal(new Set(result.toolCalls.map(c => c.id)).size, 3);
+});
+
+test('本轮损坏请求整批失败，不回显命令、不发出部分正文，也不重发', async () => {
+  for (const corrupt of [
+    text => text.replace('sample', 'bad "quotes"'),
+    text => text.replace('sample', 'bad\\temp'), // 仍是合法 JSON，但可能是路径变成了制表符
+    text => text.slice(0, -1),
+    text => text.replace(',"calls":', ', "calls":broken'),
+    text => text.replace(/,"calls":.*/, '}'),
+    text => text.replace('"slot":', '"slot":"other","slot":'),
+    text => text.replace('"calls":', '"calls":[],"calls":'),
+    text => text.replace(/\[.*\]/, '[]'),
+    text => text.replace(/\[.*\]/, 'null'),
+  ]) {
+    let sent = 0, plan;
+    await assert.rejects(runTurn(async ({ promptText, onCleanDelta, maxRetries }) => {
+      sent++;
+      assert.equal(maxRetries, 0);
+      plan = promptText;
+      const id = promptText.match(/"pi_request":"([a-f0-9]{8})"/)[1];
+      const text = corrupt(order(id, [operation, operation, operation]));
+      for (const char of text) onCleanDelta(char);
+      return text;
+    }, { schema: 'lookup', messages: prompt.messages, abortState: {}, emitContent() { assert.fail('正文泄漏'); } }),
+    { message: '网页工具请求格式无效，本批工具未执行。' });
+    assert.equal(sent, 1);
+    assert.match(plan, /\\u0022/);
+    assert.match(plan, /\\u005c/i);
+  }
+});
+
+test('流中本轮请求损坏时只提示未执行，不透传其他错误原文', async t => {
+  const reason = '网页工具请求格式无效，本批工具未执行。';
+  let message = reason;
+  const app = await setup(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + 'data: ' + JSON.stringify({ error: { message } }) + '\n\n' + done);
+  });
+  const ask = async () => (await app.chat({ ...prompt, tools })).text();
+  const failure = await ask();
+  assert.ok(failure.includes(reason));
+  assert.doesNotMatch(failure, /\[DONE\]|tool_calls/);
+  message += 'private detail';
+  assert.doesNotMatch(await ask(), /private detail|本批工具未执行/);
+  assert.equal(app.calls.filter(c => c.body).length, 2);
 });
 
 test('工具请求不能指定本机调用 ID、夹带多余字段或传字符串代替参数对象', async () => {
@@ -106,6 +166,7 @@ test('SSE 与 JSON 均拒绝未声明的调用、错误参数和重复 ID，Pi �
     calls = [call, { ...call, id: change ? 'other' : call.id, function: { ...call.function, ...change } }];
     const text = await (await app.chat({ ...prompt, tools })).text();
     assert.match(text, /bridge_error/);
+    assert.match(text, /本批工具未执行/);
     assert.doesNotMatch(text, /call_original|\[DONE\]/);
     assert.equal((await app.chat({ ...prompt, tools, stream: false })).status, 502);
   }
