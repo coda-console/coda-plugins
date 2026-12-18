@@ -1234,6 +1234,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   if (discover) {
     const holderWire = { ...codec };
     const relay = t.mock.method(holderWire, 'checkRelay');
+    const reads = t.mock.method(holderWire, 'decodeStream');
     const round = { ...firstB, signal: new AbortController().signal };
     const discovery = { ...membership(() => b), current: assert.fail };
     const holder = await isolatedLoader({ host: { profile: DISCOVERY, wire: holderWire }, discovery,
@@ -1261,7 +1262,12 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     const [packet, context] = relay.mock.calls[0].arguments;
     assert.equal(context.sender, b.key);
     assert.deepEqual(packet, owner.mock.calls.at(-1).arguments[0]);
-    assert.deepEqual(Buffer.from(await challenges.at(-1)), Buffer.from(codec.canonical(packet)));
+    const forwarded = Buffer.from(await challenges.at(-1));
+    assert.deepEqual(forwarded, Buffer.from(codec.canonical(packet)));
+    // B relays C's bytes untouched: A decodes exactly what C sent.
+    const decoded = reads.mock.calls.filter(call => call.result === packet);
+    assert.equal(decoded.length, 1);
+    assert.deepEqual(Buffer.from(decoded[0].arguments[1]), forwarded);
     assert.equal(verified.mock.callCount(), 1); // Only select needed mutual.
     for (const m of [b, c]) noDispatch(m);
 
