@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.6
+// @version      0.2.7
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -238,10 +238,30 @@
     return menus[0];
   }
 
+  // innerText 还包含 aria-hidden 图标的字体名（如 keyboard_arrow_right）。
+  // 只忽略不可见的内容，保留完整选项名和说明，避免按前缀误选。
+  function menuLabel(el) {
+    const name = el.getAttribute('aria-label')?.trim();
+    if (name) return name.replace(/\s+/g, ' ');
+    const parts = [];
+    function collect(node) {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3 && visible(node)) parts.push(child.nodeValue);
+        else if (child.nodeType === 1) collect(child);
+      }
+    }
+    collect(el);
+    return parts.join(' ').trim().replace(/\s+/g, ' ');
+  }
+
+  function menuItems(menu) {
+    return all(menu, '[role="menuitemradio"], [role="menuitem"], [role="menuitemcheckbox"]')
+      .filter(el => el.closest('[role="menu"]') === menu);
+  }
+
   function menuItem(menu, pattern) {
     if (!menu) return;
-    const items = all(menu, '[role="menuitemradio"], [role="menuitem"], [role="menuitemcheckbox"]')
-      .filter(el => el.closest('[role="menu"]') === menu && pattern.test(label(el).replace(/\s+/g, ' ')));
+    const items = menuItems(menu).filter(el => pattern.test(menuLabel(el)));
     if (items.length > 1 || (items.length && !enabled(items[0]))) throw Error('网页模型选项不明确或不可用，未发送');
     return items[0];
   }
@@ -305,13 +325,27 @@
       const trigger = open(current);
       const previous = current.split(' ')[1] || '低';
       const submenu = await item(trigger, new RegExp('^思考等级 *' + previous + '$'), current);
-      if (check()?.model !== current || !submenu.isConnected) throw Error(failure);
+      const root = linkedMenu(trigger);
+      if (check()?.model !== current || !root || !submenu.isConnected || submenu.closest('[role="menu"]') !== root)
+        throw Error(failure);
       submenu.focus();
       if (!linkedMenu(submenu)) submenu.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true, cancelable: true,
       }));
       const choices = { 低: /^低(?: *快速、高效)?$/, 中: /^中(?: *深度适中)?$/, 高: /^高(?: *超级详尽)?$/ };
-      const option = await item(submenu, choices[level], current);
+      const option = await wait(next => {
+        if (next?.model !== current || next.el !== trigger || linkedMenu(trigger) !== root) throw Error(failure);
+        if (submenu.isConnected) return menuItem(linkedMenu(submenu), choices[level]);
+        // 窄屏会移除“思考等级”入口并在原菜单内显示强度。只认同一个菜单和已核实的原档位。
+        if (submenu.getAttribute('aria-haspopup') !== 'menu') throw Error(failure);
+        const target = menuItem(root, choices[level]);
+        if (!target) return;
+        const checked = menuItems(root).filter(el => el.getAttribute('aria-checked') === 'true');
+        if (checked.length !== 1 || checked[0].getAttribute('role') !== 'menuitemradio' ||
+            !choices[previous].test(menuLabel(checked[0])) || target.getAttribute('role') !== 'menuitemradio' ||
+            target.getAttribute('aria-checked') !== 'false') throw Error(failure);
+        return target;
+      });
       if (check()?.model !== current || !option.isConnected) throw Error(failure);
       option.click();
     }
