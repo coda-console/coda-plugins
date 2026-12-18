@@ -1,4 +1,4 @@
-// lend@1. Both independently published plugins carry this file (scripts/check-plugins.mjs).
+// lend@1. All three independently published plugins carry this file (scripts/check-plugins.mjs).
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
@@ -17,12 +17,15 @@ const startup = {
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // Old providers report only the fallback mount and its reason.
-export function projectInstructions({ aligned, root, machineName, platform, osVersion, shell } = {}) {
+export function projectInstructions({ aligned, root, machineName, platform, osVersion, shell, fileScope } = {}) {
   const system = [platform, osVersion].filter(Boolean).join(' ');
   const details = [system, shell && `shell：${shell}`].filter(Boolean).join('，');
-  const workspace = aligned && root ? `，工作区：${root}` : '';
-  if (!machineName && !details && !workspace) return '';
-  return `本会话的文件操作和命令都在${machineName || '项目机'}上执行${details ? `（${details}）` : ''}${workspace}。`;
+  if (!machineName && !details && !root && !fileScope) return '';
+  const whole = fileScope === 'project-root';
+  const workspace = root && (aligned || whole) ? `，工作区：${root}` : '';
+  const scope = whole ? '原生文件工具可访问项目机上的任意路径。'
+    : '原生文件工具只能访问工作区。读取工作区外的文件请用 cat、head 等命令。';
+  return `命令在${machineName || '项目机'}上执行${details ? `（${details}）` : ''}${workspace}。${scope}`;
 }
 
 export function resolveLayer(path, sha256, { pin = plugin.layerManifestSha256, from = import.meta.url } = {}) {
@@ -65,7 +68,7 @@ export async function verifyLayer({ path, sha256, message }) {
   return { binary };
 }
 
-export async function locate(manifest, descriptor, signal) {
+export async function locate(manifest, descriptor, signal, requestProjectRoot = false) {
   const { binary, message } = await verifyLayer(manifest);
   if (message) return { message };
   let version;
@@ -75,6 +78,7 @@ export async function locate(manifest, descriptor, signal) {
   } catch { return { message: '无法查询出借运行器版本' }; }
   if (version?.schema !== 'layer-lend-version@1' || !Array.isArray(version.protocols) || !version.protocols.includes(descriptor.schema)
     || !Array.isArray(version.features) || descriptor.requires.some(feature => !version.features.includes(feature))) return { message: mismatch };
+  if (requestProjectRoot && version.features.includes('project-root')) return { binary, projectRoot: true };
   return { binary };
 }
 
@@ -148,7 +152,7 @@ export async function runLend(adapter, { manifest, directory, callback, input = 
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message } = await locate(manifest, adapter.descriptor, signal);
+  const { binary, message, projectRoot } = await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
     report({ installed: false, message });
@@ -181,7 +185,10 @@ export async function runLend(adapter, { manifest, directory, callback, input = 
       onState?.(rpc.params);
     } else if (rpc.method === 'log') onLog?.(rpc.params);
   });
-  description.end(JSON.stringify(adapter.descriptor));
+  const { descriptor } = adapter;
+  description.end(JSON.stringify(projectRoot
+    ? { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true }
+    : descriptor));
   const detach = frames.observe(input, 0);
   frames.observe(child.stdout, 1);
   input.pipe(child.stdin);

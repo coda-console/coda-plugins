@@ -1,21 +1,21 @@
 {
-  "url": "https://github.com/coda-console/coda-plugins/releases/download/layer-darwin-arm64-20e9cec/layer-darwin-arm64.tar",
-  "bytes": 17438720,
-  "sha256": "6902c7157b01ce107b1a5a850f7920ab623e1f2415cc553c880a6f31fd7453b8",
+  "url": "https://github.com/coda-console/coda-plugins/releases/download/layer-darwin-arm64-22a6bb6/layer-darwin-arm64.tar",
+  "bytes": 17479680,
+  "sha256": "715345f7d1a89a2c20b34ea353576fe2be39471c929221b7272eb1f3915ecb9a",
   "files": {
     "layer": {
-      "bytes": 10852976,
-      "sha256": "a61fe5c4e4fe1d922d8423b9f60d59e760a6d3428c1ca5d6a04d217652352bea",
+      "bytes": 10885840,
+      "sha256": "522830fdde08ce28b7302757a62cd1e262a78b83b9f9544ef77036e5b645ddb6",
       "mode": "0755"
     },
     "layer-lend": {
-      "bytes": 6579552,
-      "sha256": "7d24a0dfe30a2b49ddedfb0acb21b7e9c139a57610ba5a85de5697dee37e0210",
+      "bytes": 6579632,
+      "sha256": "78a29bc75f48e5da935ed16574d6a8e31183f4bf54a1104472a4b2f95bc7d8fc",
       "mode": "0755"
     },
     "manifest.json": {
       "bytes": 2084,
-      "sha256": "66fa726bc0eea3bcf82296520b0f80dc293e9d7680bc10b189682411fd892d73",
+      "sha256": "5a44614a72d85e45eca7a77b713c51f1c716754c2696f419ba96fbb56cded9a8",
       "mode": "0644"
     }
   }
