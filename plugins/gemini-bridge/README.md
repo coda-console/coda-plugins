@@ -5,16 +5,17 @@
 ## 首次安装
 
 1. 在运行 Pi 的机器上，从 Coda 安装 npm 插件 `@coda-console/gemini-bridge`。安装会准备依赖并从 GitHub 下载固定版本的网关，无需另装命令行工具。打开「设置 › 插件 › Gemini Bridge › 启用并托管网页桥」。
-2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.4](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.4/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，仅向本机 127.0.0.1 发送桥接消息。
-3. 本人打开 [Gemini](https://gemini.google.com/app) 并登录，核对账号和模型。安装后先刷新页面，再打开**空白临时对话**，点击右下角「连接 Coda」。看到 **Bridge active** 后保持该页打开，刷新 Coda 资源页核对状态。不要在同一页手动发送其他消息。首次使用前，请确认该用途符合[服务条款](https://policies.google.com/terms)及[网站自动访问指令](https://gemini.google.com/robots.txt)。网页自动化可能受限制。
+2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.5](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.5/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，仅向本机 127.0.0.1 发送桥接消息。
+3. 本人打开 [Gemini](https://gemini.google.com/app) 并登录，核对账号和模型。安装后先刷新页面，再打开**空白临时对话**，先选好网页模型和强度，再点击右下角「连接 Coda」。看到 **Bridge active** 后保持该页打开，刷新 Coda 资源页核对状态。不要在同一页手动发送其他消息。首次使用前，请确认该用途符合[服务条款](https://policies.google.com/terms)及[网站自动访问指令](https://gemini.google.com/robots.txt)。网页自动化可能受限制。
 4. 在「设置 › 插件 › Pi › Provider」新增一行，名称填 `web`，来源选 Gemini Bridge。地址和 Key 留空，关闭推理和图片输入，清空图片模型。点击「检查可用模型」，再让 Pi 重新读取模型。
 5. 新开 Pi 会话，选择 `web/gemini-web`。先用不含敏感数据的目录和只读权限测试。可以让 Pi 读取指定文件中的测试短句，再请它复述结果，核对 Coda 的工具调用、回传和网页回复。
 
-## 升级到 0.2.4
+## 升级到 0.2.5
 
-- 从 0.2.3 升级时，修复在托管网关生效，原有 0.2.3 浏览器脚本仍可使用。网关重启后，请本人在空白临时对话核对模型并重新连接。
+- **托管模式需要本人同步更新浏览器脚本。** 升级 npm 插件后，按首次安装第 2、3 步更新 Coda Gemini Bridge，确认版本是 0.2.5。浏览器不会随插件自动更新。请停用旧版和临时测试脚本，只保留一个正式脚本，刷新后重新连接。
+- 连接时，脚本会记下当前标签页的模型档位，包括强度。每轮写入前和发送前都会核对。若网页把档位切回「自动」、按钮消失或无法确定当前选择，脚本会停下并提示原因。它不会替你切换模型。要换档位，请先断开，再在空白临时对话选好模型并连接。
+- 连续回传多行代码时，脚本会按段落核对换行、空行和缩进。若文字、段落结构或输入框发生意外变化，脚本会保留输入框现状并停止发送。若脚本刚点过「新建对话」，失败提示会标明这一点。请先检查未发送的内容，避免重复提交。
 - 托管网关按网页实际收发的文本累计长度，达到 10 万个 UTF-16 码元后，在下一次独立提问时新建临时对话。同一标签、会话和历史下，连续返回匹配的工具结果会留在原对话。取消、切换会话或历史不匹配时不沿用这段上下文。新建临时对话仍可能让网页模型回到「自动」。
-- **从 0.2.1 或 0.2.2 升级托管模式**时，请同步更新浏览器里的 Coda Gemini Bridge 脚本。只升级 npm 插件会保留浏览器里的旧版。按首次安装第 2、3 步确认脚本版本为 0.2.4，刷新后重新连接。网页脚本继续以纯文本写入，无需更改浏览器安全设置。新开临时对话可能把 Neon 等模型重置为「自动」。脚本会在右下角提示核对模型，不代你选择档位。
 - **从 0.2.0 升级托管模式**需要换脚本。在旧页面断开连接，在脚本管理器停用旧版 Gemini Web Bridge for Local Gateway，再按上面的第 2、3 步安装并启用 Coda 脚本。旧脚本不能向新托管网关领取任务。不要同时启用两个脚本。无需修改 Google 账号或浏览器语言。
 - **外置模式**保留旧配置，继续使用与外置网关匹配的[上游脚本](https://raw.githubusercontent.com/ChuTM/gemini-bridge/5b7acfd1de44d0e9719c67a3b89f3835803f414a/public/gemini-bridge.userscript.user.js)。外置模式的发送、重试及停止行为由上游版本决定。
 - 右下角按钮显示错误时，先核对页面、模型、网关端口和上次发送结果。脚本遇到已有草稿或附件会停止，保留未发内容。请自行处理草稿，打开空白临时对话后重新连接。页面重载或切换账号后需本人重新连接。资源页显示已连接只代表近期收到轮询。

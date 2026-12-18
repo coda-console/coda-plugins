@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.4
+// @version      0.2.5
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -34,6 +34,27 @@
     const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
     const candidates = all(document, buttons).filter(el => enabled(el) && pattern.test(label(el)));
     return candidates.find(el => area?.contains(el)) || (candidates.length === 1 ? candidates[0] : undefined);
+  }
+
+  // 可见按钮文字可能只有 Neon。完整的无障碍标签还能区分同一模型的不同强度。
+  function selectedModel(input) {
+    const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
+    const choices = [];
+    for (const el of all(document, 'button[aria-label], [role="button"][aria-label]')) {
+      if (el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]')) continue;
+      const match = el.getAttribute('aria-label')?.trim().match(
+        /^(?:已[选選](?:[择擇])?的?模型|selected model|model selected|current model)\s*[:：]\s*(.+)$/i);
+      if (match) choices.push({ el, model: match[1].replace(/\s+/g, ' ').trim() });
+    }
+    const local = choices.filter(({ el }) => area?.contains(el));
+    const matches = local.length ? local : choices;
+    return matches.length === 1 ? matches[0].model : undefined;
+  }
+
+  function checkModel(s, input) {
+    const model = selectedModel(input);
+    if (!model) throw Error('无法确认网页模型档位，未发送，请核对后重新连接');
+    if (model !== s.model) throw Error('网页模型档位已改变，未发送，请核对后重新连接');
   }
 
   function temporary() {
@@ -90,17 +111,20 @@
     return { text, done };
   }
 
+  function hasAttachment() {
+    return all(document, 'button[aria-label]').some(el => /^(remove (file|attachment|“)|移除“|移除附件)/i.test(label(el)));
+  }
+
   function ensureEmpty(input) {
-    if (!input || input.innerText.trim() ||
-        all(document, 'button[aria-label]').some(el => /^(remove (file|attachment|“)|移除“|移除附件)/i.test(label(el))))
+    if (!input || input.textContent || input.innerText.trim() || hasAttachment())
       throw Error('请先清空草稿或附件');
   }
 
-  function write(input, text) {
+  function write(s, input, text) {
     ensureEmpty(input);
     input.focus();
-    // Quill 把根层换行符也包成段落。沿用空编辑器的段落结构，每行只建一个段落。
-    const paragraphs = input.matches('.ql-editor') && input.firstElementChild?.localName === 'p';
+    // 上一轮发送后 Quill 的根节点可能暂时为空。按逻辑行写段落，不依赖空白占位。
+    const paragraphs = input.matches('.ql-editor');
     const content = paragraphs ? document.createDocumentFragment() : document.createElement('span');
     if (paragraphs) {
       for (const line of text.split('\n')) {
@@ -116,12 +140,22 @@
     // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
     if (editor() !== input) throw Error('输入框已切换');
     ensureEmpty(input);
+    checkModel(s, input);
     input.replaceChildren(content);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-    // innerText 会在段落间插入额外换行，按编辑器的逻辑行读回。
-    return () => paragraphs
-      ? [...input.childNodes].map(p => p.textContent).join('\n')
-      : input.innerText;
+    // 输入事件可能重建 Quill 段落。只把独占空段的 br 当占位，不能用
+    // textContent 忽略段内换行或嵌入对象，也不能用 innerText 猜段落间距。
+    return () => {
+      if (!paragraphs) return input.innerText;
+      const lines = [];
+      for (const p of input.childNodes) {
+        if (p.localName !== 'p') throw Error('输入框段落结构已变化，未发送');
+        if (p.childNodes.length === 1 && p.firstChild.localName === 'br') lines.push('');
+        else if ([...p.childNodes].every(node => node.nodeType === 3)) lines.push(p.textContent);
+        else throw Error('输入框段落含额外换行或非文本内容，未发送');
+      }
+      return lines.join('\n');
+    };
   }
 
   function request(method, path, data) {
@@ -190,17 +224,20 @@
   async function fresh(s) {
     ensureEmpty(editor());
     if (composerButton(stopLabel)) throw Error('网页正在生成');
+    checkModel(s, editor());
     if (temporary() && blank()) return;
     if (!s.used) throw Error('请先打开空白临时对话');
     const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
     const next = find(newChat);
     if (!next) throw Error('请手动新建临时对话');
     show('Bridge active · 新对话可能重置为「自动」，请核对模型 · 点击断开', true);
+    s.opening = true;
     next.click();
     const ready = await waitFor(s, () => blank() && editor() && (find(temporaryOn) || temporary()), '请确认离开上个临时对话');
     if (ready !== true) ready.click();
     await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
     ensureEmpty(editor());
+    checkModel(s, editor());
   }
 
   async function monitor(s, turn) {
@@ -248,15 +285,21 @@
   async function start(s, turn, text) {
     const input = editor();
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
+    checkModel(s, input);
     const plain = text.replace(/\r\n?/g, '\n');
-    const readBack = write(input, plain);
+    const readBack = write(s, input, plain);
     const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
-    if (!live(s) || s.turn !== turn || !temporary() || editor() !== input || readBack() !== plain)
-      throw Error('输入框内容不匹配，未发送');
+    if (!live(s) || s.turn !== turn) return;
+    if (!temporary()) throw Error('已离开临时对话，未发送');
+    if (editor() !== input) throw Error('输入框已切换，未发送');
+    checkModel(s, input);
+    if (hasAttachment()) throw Error('输入框出现附件，未发送');
+    if (readBack() !== plain) throw Error('输入框文字或换行已变化，未发送');
     turn.before = snapshot();
     turn.path = location.pathname;
     turn.sent = true;
     s.used = true;
+    s.opening = false;
     send.click();
     await post(s, 'ack', { id: turn.id });
     await monitor(s, turn);
@@ -305,7 +348,7 @@
   function fail(s, action, error) {
     const message = error.message;
     post(s, 'error', { id: action.id, command: action.command, message: 'Coda browser action failed' }).catch(() => {});
-    disconnect(s, '桥接失败：' + message);
+    disconnect(s, (s.opening ? '点击新建对话后桥接失败：' : '桥接失败：') + message);
   }
 
   async function poll(s) {
@@ -334,7 +377,9 @@
     if (session) return disconnect(session, '已断开');
     if (!account() || !temporary() || !blank() || !editor() || editor().innerText.trim())
       return show('请先打开空白临时对话 · 点击连接');
-    const s = session = { account: account(), id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '' };
+    const model = selectedModel(editor());
+    if (!model) return show('无法确认网页模型档位，请核对后再连接');
+    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '' };
     show('连接中…');
     poll(s).catch(error => disconnect(s, error.message));
   });
