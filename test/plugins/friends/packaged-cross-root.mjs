@@ -1679,8 +1679,9 @@ test('production loader and shipped workers: closed by default, one row enabled 
   const rootPath = join(a.service.root, randomUUID());
   mkdirSync(rootPath);
   const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
-  a.service.options.save('catalog:' + projectId + ':kit', { current: { model: 'model' }, models: [{ id: 'model' }],
-    efforts: [{ id: 'high' }], options: [{ id: 'fast', type: 'boolean' }] });
+  const kitCatalog = { current: { model: 'model' }, models: [{ id: 'model' }], efforts: [{ id: 'high' }],
+    options: [{ id: 'fast', type: 'boolean' }] };
+  a.service.options.save('catalog:' + projectId + ':kit', kitCatalog);
   a.service.agentResources.sync();
   const json = async response => {
     const text = await response.text();
@@ -1920,6 +1921,22 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.notEqual((await send({ ...request('locate'), sig: '0'.repeat(128) })).status, 200);
   // The use profile stays closed on every entrance.
   for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
+
+  // The locked model gone from the agent's catalog for a while: the row stays enabled and the ledger as it was, the hint is
+  // withdrawn meanwhile, and it is offered again as the model is back, nothing else happening.
+  {
+    const revision = ledger.revision, withdrawn = handoffs.withdraw;
+    a.service.options.save('catalog:' + projectId + ':kit', { ...kitCatalog, current: { model: 'other' }, models: [{ id: 'other' }] });
+    a.service.agentResources.sync();
+    await until(() => handoffs.withdraw > withdrawn, 'hint withdrawn while the model is gone');
+    assert.deepEqual(await located(), []);
+    const offered = handoffs.offer;
+    a.service.options.save('catalog:' + projectId + ':kit', kitCatalog);
+    a.service.agentResources.sync();
+    await until(() => handoffs.offer > offered, 'hint offered again with the model back');
+    assert.equal((await located()).length, 1);
+    assert.equal(ledger.revision, revision);
+  }
 
   // Closing the row withdraws the hint at B; nothing is located or discovered any more.
   const withdrawn = handoffs.withdraw;
