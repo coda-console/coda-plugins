@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.7
+// @version      0.2.8
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -311,7 +311,8 @@
       const trigger = open(current);
       const choices = {
         Hydrogen: /^(?:日常帮助 *)?4 Hydrogen(?: *日常帮助)?$/,
-        Neon: /^(?:更深入的分析 *)?4 Neon(?: *更深入的分析)?$/,
+        // 首答后回到自动时，菜单里的 Neon 有时不带版本号。仍然匹配完整选项。
+        Neon: /^(?:更深入的分析 Neon|(?:更深入的分析 *)?4 Neon(?: *更深入的分析)?)$/,
         Carbon: /^(?:代码和复杂工作 *)?4 Carbon(?: *代码和复杂工作)?$/,
       };
       const option = await item(trigger, choices[family], current);
