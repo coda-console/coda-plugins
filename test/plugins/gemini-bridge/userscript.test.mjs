@@ -14,7 +14,7 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, reuse = false } = {}) {
+function page({ english = false, reject, reuse = false, quill = false } = {}) {
   let now = 0;
   const timers = [], commands = [], events = [], sent = [];
   const element = (name, extra = {}) => ({
@@ -23,7 +23,17 @@ function page({ english = false, reject, reuse = false } = {}) {
     querySelectorAll: () => [], querySelector: () => null,
     matches: () => false, ...extra,
   });
-  const editor = element('', { focus() {} });
+  const editor = element('', {
+    matches: selector => quill && selector === '.ql-editor',
+    firstElementChild: quill ? { localName: 'p' } : null,
+    focus() {},
+    replaceChildren(content) {
+      this.childNodes = content.childNodes ?? [content];
+      this.innerText = quill ? this.childNodes.map(p => p.textContent).join('\n\n')
+        : content.style.whiteSpace === 'pre-wrap' ? content.textContent : content.textContent.replace(/\s+/g, ' ');
+    },
+    dispatchEvent(event) { page.inputs.push(event); },
+  });
   const temp = element(english ? 'Turn off temporary chat' : '关闭临时对话');
   const unrelated = element('Cancel', { click() { assert.fail('不能取消无关操作'); } });
   const body = element('', { matches: selector => selector.includes('.markdown') });
@@ -33,7 +43,7 @@ function page({ english = false, reject, reuse = false } = {}) {
   });
   const send = element(english ? 'Send message' : '发送消息', {
     click() {
-      sent.push(editor.innerText);
+      sent.push(quill ? editor.childNodes.map(p => p.textContent).join('\n') : editor.innerText);
       editor.innerText = '';
       page.generating = true;
       page.done = false;
@@ -44,7 +54,7 @@ function page({ english = false, reject, reuse = false } = {}) {
     click() { page.stops++; page.generating = false; },
   });
   const page = {
-    events, sent, editor, stops: 0, hasReply: false,
+    events, sent, editor, inputs: [], stops: 0, hasReply: false,
     clock: () => now,
     nextNode() { this.newNode = { ...reply }; },
     reply(text, done = true) {
@@ -69,7 +79,20 @@ function page({ english = false, reject, reuse = false } = {}) {
   };
   const document = {
     body: { append(el) { page.button = el; } },
-    createElement() { return { style: {}, addEventListener(name, cb) { if (name === 'click') page.click = cb; } }; },
+    createElement(tag) {
+      if (tag === 'br') return { nodeValue: null };
+      if (tag === 'span') return { style: {} };
+      if (tag === 'p') return { append(node) { this.textContent = node.nodeValue ?? ''; } };
+      assert.equal(tag, 'button');
+      return { style: {}, addEventListener(name, cb) { if (name === 'click') page.click = cb; } };
+    },
+    createDocumentFragment() {
+      return {
+        childNodes: [],
+        append(node) { this.childNodes.push(node); },
+      };
+    },
+    createTextNode(nodeValue) { return { nodeValue }; },
     querySelectorAll(selector) {
       if (selector.startsWith('rich-textarea')) return [editor];
       if (selector.startsWith('button,')) return [temp, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
@@ -77,17 +100,16 @@ function page({ english = false, reject, reuse = false } = {}) {
         return page.newNode ? [reply, page.newNode] : [reply];
       return [];
     },
-    execCommand(command, _, value) {
-      assert.equal(command, 'insertHTML');
-      assert.doesNotMatch(value.replaceAll('<br>', ''), /[<>]/);
-      editor.innerText += value.replaceAll('<br>', '\n').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
-      return true;
+    execCommand(command) {
+      if (command === 'insertHTML') throw new TypeError("This document requires 'TrustedHTML' assignment.");
+      assert.fail('意外的编辑命令 ' + command);
     },
   };
   const window = { addEventListener() {} };
   window.top = window;
   runInNewContext(source, {
     document, window, crypto, URLSearchParams, getComputedStyle: () => ({}),
+    InputEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     location: new URL('https://gemini.google.com/u/2/app?hl=en'),
     Date: { now: () => now },
     setTimeout: (resolve, delay) => timers.push({ resolve, at: now + delay }),
@@ -118,6 +140,52 @@ function ask(p) {
   p.enqueue('start_completion', 4);
   p.connect();
 }
+
+test('Trusted Types 限制下以纯文本写入，保留空行和字面标签，只通知编辑器一次', async () => {
+  const p = page();
+  const text = '\r\n  中文😀  \n\n\n<img src=x onerror="alert(1)"> &amp; <br>\r结束\n';
+  p.enqueue('prompt', 1, { text });
+  p.enqueue('start_completion', 2);
+  p.enqueue('start_completion', 2);
+  p.connect();
+  await p.until(() => p.sent.length > 0);
+  assert.deepEqual(p.sent, [text.replace(/\r\n?/g, '\n')]);
+  assert.equal(p.inputs.length, 1);
+  assert.deepEqual({ ...p.inputs[0] }, { type: 'input', bubbles: true, inputType: 'insertText', data: p.sent[0] });
+});
+
+test('Quill 沿用段落结构，首尾和中间空行各占一段', async () => {
+  const p = page({ quill: true });
+  const text = '\n\n中文 <br> &amp;\n\n\n结束\n';
+  p.enqueue('prompt', 1, { text });
+  p.enqueue('start_completion', 2);
+  p.connect();
+  await p.until(() => p.sent.length > 0);
+  assert.deepEqual(p.sent, [text]);
+  assert.equal(p.editor.childNodes.length, text.split('\n').length);
+});
+
+test('编辑器改写了连续换行时不发送，也不尝试再次写入', async () => {
+  const p = page();
+  p.editor.dispatchEvent = function(event) {
+    p.inputs.push(event);
+    this.innerText = this.innerText.replace('\n\n', '\n');
+  };
+  ask(p);
+  await p.until(() => p.events.some(e => e.behaviour === 'error'));
+  assert.equal(p.inputs.length, 1);
+  assert.deepEqual(p.sent, []);
+});
+
+test('聚焦时恢复的草稿不会被覆盖或发送', async () => {
+  const p = page();
+  p.editor.focus = () => { p.editor.innerText = 'existing'; };
+  ask(p);
+  await p.until(() => p.events.some(e => e.behaviour === 'error'));
+  assert.equal(p.editor.innerText, 'existing');
+  assert.deepEqual(p.inputs, []);
+  assert.deepEqual(p.sent, []);
+});
 
 test('中文单次写入，复用空节点，单行工具在无关 Cancel 存在时完成，续轮只发送新内容', async () => {
   const p = page({ reuse: true });
