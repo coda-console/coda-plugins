@@ -4,9 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
 import { loadSource } from './source.mjs';
+import * as session from './session.mjs';
 import { runTurn, Turns } from './turn.mjs';
 
-const source = await loadSource(process.env.CODA_PLUGIN_STATE);
+const source = session.adapt(await loadSource(process.env.CODA_PLUGIN_STATE));
 const port = 3182;
 const host = '127.0.0.1';
 const prefix = '/' + randomUUID();
@@ -30,6 +31,7 @@ const managed = source.slice(end, turn)
       messages: req.body.messages, abortState, emitContent
     });
     if (abortState.aborted) return;
+    if (ghostSession) ghostSession.pendingCalls = session.pendingCalls(req.body.messages, toolCalls);
   ` + source.slice(finish, listen)
   .replace('releaseBridgeLock();', `
     outbox = outbox.filter(action => action.command === "stop_response");
@@ -43,11 +45,11 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
   '\napp.use("/bridge/message", (req, res, next) => turns.accept(req, res, next, tab()));\n' +
   managed +
   '\nreturn {app, connected: () => Boolean(tab()), busy: () => isBusy};',
-  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn']);
+  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session']);
 const bridge = factory(createRequire(import.meta.url),
   { env: {}, hrtime: process.hrtime, stdout: { write: noop } },
   { log: noop, warn: noop, error: noop },
-  async () => { throw new Error('网页桥仅支持文本'); }, new Turns(), runTurn);
+  async () => { throw new Error('网页桥仅支持文本'); }, new Turns(), runTurn, session);
 
 // 只允许上游用户脚本的两个入口和本机状态。模型入口的随机前缀只通过进程管道交给插件。
 const server = createServer((req, res) => {
