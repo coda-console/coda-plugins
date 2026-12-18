@@ -451,13 +451,14 @@ async function openGraph(m) {
   assert.deepEqual((await m.scan()).heads, []);
 }
 
-async function round(init, accept, version = 1, afterInit, ready) {
+async function round(init, accept, { version = 1, afterInit, ready, provider } = {}) {
   const roundId = randomBytes(16).toString('hex');
   const claims = {};
   for (const m of [init, accept]) {
     const record = signRecord({
       author: m.root.author, kind: 'coda/friend-claim', id: m.peer.root.author, version,
-      body: { roundId, role: m === init ? 'init' : 'accept' },
+      body: { roundId, role: m === init ? 'init' : 'accept',
+        ...m === provider && { endpoints: [{ root: m.root.author, machine: m.key }] } },
     }, m.root.privateKey);
     const role = m.service.packagedAccess.gatewayRole;
     if (role) claims[role] = record;
@@ -1117,10 +1118,10 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   const align = async (version, afterInit) => {
     const [init, accept] = linked === 'C' ? [c, b] : [b, c];
     const before = offers.length;
-    await round(init, accept, version, afterInit, async m => {
+    await round(init, accept, { version, afterInit, async ready(m) {
       noDispatch(m);
       await handoff(m);
-    });
+    } });
     assert.deepEqual(offers.slice(before).sort(), [c.node, b.node]);
     for (const m of [c, b]) await candidate(m);
   };
@@ -1582,15 +1583,16 @@ const holderPlugins = {
   reader: { manifest: { contributes: { packagedAgents: [{ id: 'ask', displayName: '阅读助手', description: '只读', agents: ['kit'], grants: [] }] } } },
 };
 
-for (const split of [true, false])
-test('production loader and shipped workers: closed by default, one row enabled on A is located and discovered'
-  + (split ? ', A≠B, D≠C' : ', A=B, D=C'), async t => {
+for (const [split, listed] of [[true, true], [false, true], [true, false]])
+test('production loader and shipped workers: ' + (listed
+  ? 'closed by default, one row enabled on A is located and discovered' + (split ? ', A≠B, D≠C' : ', A=B, D=C')
+  : 'without signed endpoints an enabled row leaves locate empty and A opens no stream'), async t => {
   const rSpace = { name: 'r', members: [] }, pSpace = { name: 'p', members: [] };
   const c = await machine(t, '1', 'to-b', generateIdentity(), { start: production, space: rSpace });
   const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
   const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
   const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
-  // Another machine of P with a gateway of its own, bound to no machine of R: hints reach it as they reach every gateway of P.
+  // Another machine of P with a gateway of its own, neither bound to R nor named by P.
   const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
   const r = c.root, p = b.root, hostKind = records.host.name;
   for (const m of new Set([a, b, c, d])) {
@@ -1618,7 +1620,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
       && x.service.directoryRecords.named(hosts, a.id).length);
   }
   for (const m of [c, b]) await openGraph(m);
-  await round(c, b);
+  await round(c, b, { provider: listed ? b : null });
   const hosts = new Set([a, b, c]).values().map(m => m.service.packagedAccess);
   // A has no channel to R: its round is the folded fact B replicated to it, re-verified by A's host.
   const facts = await until(() => {
@@ -1676,18 +1678,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
     } finally { handoffs.open--; }
   };
   t.after(() => { gatewayHost.deliverHint = deliverHint; });
-  // What X's worker answers to A's hints its host hands over: [state, status, Failure error or null].
-  const handedAtX = [];
-  if (split) {
-    const otherHost = x.service.packagedAccess, own = otherHost.deliverHint;
-    otherHost.deliverHint = async (registration, raw, ...rest) => {
-      const result = await own(registration, raw, ...rest);
-      handedAtX.push([codec.decode('Hint', raw).state, result.status,
-        result.status === 200 ? null : codec.decode('Failure', result.bytes).error]);
-      return result;
-    };
-    t.after(() => { otherHost.deliverHint = own; });
-  }
+  const handedAtX = x && t.mock.method(x.service.packagedAccess, 'deliverHint');
   const located = async (value = request('locate')) => {
     const before = accepted(), started = handoffs.started;
     let { status, bytes } = await send(value);
@@ -1740,6 +1731,17 @@ test('production loader and shipped workers: closed by default, one row enabled 
     assert.equal(ledger.revision, revision);
     activity.reopen();
   }
+  if (!listed) {
+    assert.equal(facts.provider.body.endpoints, undefined);
+    const outgoing = t.mock.method(a.crossing, 'openStream');
+    assert.ok((await json(await manage(true))).generation);
+    assert.deepEqual(await located(), []);
+    assert.notEqual((await send(request('discover'))).status, 200);
+    assert.equal(outgoing.mock.callCount(), 0);
+    assert.deepEqual([handoffs.started, handedAtX.mock.callCount(), accepted()], [0, 0, 0]);
+    return;
+  }
+  assert.deepEqual(facts.provider.body.endpoints, [{ root: p.author, machine: b.key }]);
   // The first handoff of the hint takes its time at B's host: the worker lists the hint before the host has its lease. The
   // locate waits for the handoff to be done, then is strict.
   const pluginHostB = b.service.providers.pluginHost, streamRecord = pluginHostB.streamRecord;
@@ -1776,14 +1778,9 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.equal(accepted(), before + 1);
   let discovered = 1;
 
-  // X is handed A's hint (the pilot hands hints to every gateway of the space) but is bound to no machine of R and aligned
-  // with none: its worker refuses to keep it, and X answers nothing for R. A locate and a discover naming X as B are refused
-  // before anything of them reaches X: no request read there, no proof spent there, nothing signed there, nothing asked of
-  // A's ledger.
+  // X is online in P's directory but outside the signed list. Neither the hint nor a request naming X reaches it.
   if (split) {
-    await until(() => handedAtX.length, 'the hint handed to X');
-    assert.deepEqual(handedAtX[0], ['offer', 403, 'forbidden']);
-    assert.ok(handedAtX.every(([, status]) => status !== 200), 'never kept at X');
+    assert.equal(handedAtX.mock.callCount(), 0);
     const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery');
     const signing = t.mock.method(x.service.packagedAccess, 'deliverLocate');
     const entered = x.entered.length, asked = accepted();
@@ -2069,6 +2066,10 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.deepEqual(await located(), []);
   assert.notEqual((await send(request('discover'))).status, 200);
   assert.equal(accepted(), before + discovered);
+  if (split) {
+    assert.equal(handedAtX.mock.callCount(), 0);
+    assert.deepEqual(x.entered.filter(line => line.endsWith('/streams/hint')), []);
+  }
 });
 
 // A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
