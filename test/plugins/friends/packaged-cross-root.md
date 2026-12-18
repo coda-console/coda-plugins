@@ -6,7 +6,7 @@
 
 ### 当前交付归档复跑
 
-从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `58ab74479`（生产发现试点第一段与评审修复）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `05f9c2a6e`（生产发现试点第一段与两轮评审修复）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
 ```sh
 (
@@ -14,7 +14,7 @@
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
   mkdir "$d/run" "$d/legacy"
-  git -C "$BACKEND" archive 58ab744792204ca9930502d6b286b16bc0650000 backend | tar -x -C "$d"
+  git -C "$BACKEND" archive 05f9c2a6ec6ad5cf50b27565cdf32fa5e2e5914e backend | tar -x -C "$d"
   git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
     tar -x -C "$d/legacy" --strip-components=2
   git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
@@ -53,10 +53,10 @@
 
 **结果**。Node 24.21.0，按上述命令一次跑完，退出 0，各段均无失败和跳过。
 
-- **独立进程跨根**。全文件 15 例全过，其中正式 loader 两例：D≠C、A≠B 与 D=C、A=B 各一。两种拓扑都先验证默认关闭：没有启用行时 locate 回签名的空集，没有提示的 discover 不到 A（A 的 `acceptDiscovery` 零调用）。A 的机主用 R 签的请求开不了；用 P 签、带 A 自己图谱里的双签事实开一行后，D 经 C、B 定位到 A 的那条提示，locate 前后 A 零调用。discover 回该行的授权 ID、代次与展示名，A 恰好受理 1 次。A≠B 时持续续租下 B 的维护关闸：续租前后 `busyCount`、`drainCount` 为 0，`activityEpoch`、`lastActiveAt` 不动；关闸后再来一次续租，`waitDrained` 与 `stillClear` 仍是 `{ ok: true }`。杀掉 A 的插件宿主进程（不改任何记录），下一代清掉上一代留下的网关记录、重新登记，D 再次定位到同一条提示，A 原账修订不变。同一 locate、discover 重放均被拒，不再到 A。D 入口拒绝别的根签的人证和篡改签名的请求。四台的 `start-use` 都不存在。关闭这一行后提示撤回，locate 回空集，discover 不再到 A。其余 13 例同上一批。
-- **宿主四机（本批 backend 候选）**。8 例全过，同上一批。宿主来源改由宿主对象字段注入，A=B 时持有机自己的提示经 `deliverLocal` 交登记。
+- **独立进程跨根**。全文件 15 例全过，其中正式 loader 两例：D≠C、A≠B 与 D=C、A=B 各一。两种拓扑都先验证默认关闭：没有启用行时 locate 回签名的空集，没有提示的 discover 不到 A（A 的 `acceptDiscovery` 零调用）。A 的机主用 R 签的请求开不了；用 P 签、带 A 自己图谱里的双签事实开一行后，D 经 C、B 定位到 A 的那条提示，locate 前后 A 零调用。discover 回该行的授权 ID、代次与展示名，A 恰好受理 1 次。A≠B 时持续续租下 B 的维护关闸：续租前后 `busyCount`、`drainCount` 为 0，`activityEpoch`、`lastActiveAt` 不动；关闸后再来一次续租，`waitDrained` 与 `stillClear` 仍是 `{ ok: true }`。冷切排空：A 关闸时 manage 开行被拒，原账修订不变，重开后照常开行；A≠B 时让 B 签答 locate 停在插件复读处再关 B 的闸，`waitDrained` 300 毫秒内回 `drain_timeout`（`drainCount` 1），关闸后新到的 locate 在消费证明前被拒，放行后原 locate 写完 200、带 1 条提示，随后 `waitDrained` 与 `stillClear` 才是 `{ ok: true }`。杀掉 A 的插件宿主进程（不改任何记录），下一代清掉上一代留下的网关记录、重新登记，D 再次定位到同一条提示，A 原账修订不变。同一 locate、discover 重放均被拒，不再到 A。D 入口拒绝别的根签的人证和篡改签名的请求。四台的 `start-use` 都不存在。关闭这一行后提示撤回，locate 回空集，discover 不再到 A。其余 13 例同上一批。
+- **宿主四机（本批 backend 候选）**。8 例全过。宿主来源改由宿主对象字段注入，A=B 时持有机自己的提示经 `deliverLocal` 交登记。新增两处：A≠B 时 A 的持有记录同 ID 重建、版本已变而通知未到，B 的 locate 与 discover 均被拒，A 零业务；同根选路途中 D 另出示一张续签证书，在途的 select 被拒。
 - **持有机入口**。packaged-ingress 定向 11 例全过。
-- **两端向量**。packaged-discovery 23 例全过。夹具先撤下 activate 按宿主证据做的登记，再换成本夹具交证据的登记。
+- **两端向量**。packaged-discovery 24 例全过。夹具先撤下 activate 按宿主证据做的登记，再换成本夹具交证据的登记。新增轮次交接的绑定代次：解绑再绑换代，新绑的另一台不改原代次。
 - **其余**。好友定向 245 例、页面扫码与封装助手定向 32 例、ordinary scan 1 例全过。仅 C 旧、仅 B 旧、双旧三组仍用历史锁 6.72.0，登记报 unsupported。
 
 ### 宿主 c723e537 归档复跑（历史，第 4 刀）
