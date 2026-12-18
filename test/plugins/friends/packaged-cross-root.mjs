@@ -1696,6 +1696,44 @@ test('production loader and shipped workers: closed by default, one row enabled 
     [[grant.id, opened.generation, '阅读助手']]);
   assert.equal(accepted(), before + 1);
 
+  // Renewals and the handoffs that hold hints take no ticket of the maintenance gate: with a hint held and renewed, B stays
+  // idle, closes for a switch, drains and is still clear after another renewal came in while closed.
+  if (split) {
+    const { activity } = b.service, renewals = () => b.entered.filter(line => line.endsWith('/streams/hint')).length;
+    // Startup recovery is the harness's to finish here: what the backend before left was nothing.
+    if (!activity.snapshot().recovered) activity.markRecovered();
+    const before = activity.snapshot(), seen = renewals();
+    await until(() => renewals() > seen, 'a renewal at B');
+    const after = activity.snapshot();
+    console.log('B activity across a renewal', JSON.stringify({ before, after }));
+    assert.deepEqual([after.busyCount, after.drainCount, after.activityEpoch, after.lastActiveAt],
+      [0, 0, before.activityEpoch, before.lastActiveAt]);
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: after.activityEpoch });
+    assert.equal(gate.ok, true);
+    const closedAt = renewals();
+    await until(() => renewals() > closedAt, 'a renewal at B while closed');
+    const drained = await activity.waitDrained({ timeoutMs: 1000, clock: b.service.clock });
+    const clear = activity.stillClear(gate.epoch);
+    console.log('B gate closed across a renewal', JSON.stringify({ gate, drained, clear, snapshot: activity.snapshot() }));
+    assert.deepEqual([drained, clear], [{ ok: true }, { ok: true }]);
+    activity.reopen();
+  }
+
+  // An abnormal exit of A's plugin host leaves its gateway record behind; nothing of the ledger or any record is changed.
+  // The next generation clears that record and registers anew, the round comes back, and A offers the enabled row again.
+  const revision = ledger.revision, { pluginHost } = a.service.views;
+  const exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
+  pluginHost.child.kill('SIGKILL');
+  await exited;
+  await a.probe('read', { kind });
+  await until(async () => {
+    const value = request('locate'), { status, bytes } = await send(value);
+    return status === 200 && codec.decode('Reply', bytes).result.data.hints.length === 1;
+  }, 'hint again after A restarted');
+  assert.equal((await located()).length, 1);
+  assert.equal(ledger.revision, revision);
+  assert.equal(a.service.protocols.list(KIND).length, 1);
+
   // Each proof once, wherever it is final: a replay is refused before B or A spend anything else.
   const locate = request('locate');
   assert.equal((await located(locate)).length, 1);

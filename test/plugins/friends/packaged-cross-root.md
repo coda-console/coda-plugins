@@ -6,7 +6,7 @@
 
 ### 当前交付归档复跑
 
-从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `4cdc0dd85`（生产发现试点第一段：生产接缝，默认关闭）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `58ab74479`（生产发现试点第一段与评审修复）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
 ```sh
 (
@@ -14,7 +14,7 @@
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
   mkdir "$d/run" "$d/legacy"
-  git -C "$BACKEND" archive 4cdc0dd85c6324a05c5ad46a79129b0795f64136 backend | tar -x -C "$d"
+  git -C "$BACKEND" archive 58ab744792204ca9930502d6b286b16bc0650000 backend | tar -x -C "$d"
   git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
     tar -x -C "$d/legacy" --strip-components=2
   git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
@@ -25,7 +25,7 @@
   chmod -R a-w "$d/node_modules" "$d/backend"
   cd "$d/run"
   export CODA_PACKAGED_ARCHIVE="$d" TMPDIR=/tmp
-  node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
+  node --test --test-timeout=180000 test/plugins/friends/packaged-cross-root.mjs
   node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read,route-startup}.test.mjs
   node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
   (cd "$d/backend" && node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
