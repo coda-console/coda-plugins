@@ -283,6 +283,7 @@ export class RouterServer {
 
   async dispatch(req, res) {
     const url = req.url ?? '/', query = url.indexOf('?'), pathname = query < 0 ? url : url.slice(0, query);
+    if (pathname.startsWith('/webchat/') && this.webChat) return this.webChat.serve(req, res, readBody, this.limits.body);
     const source = SOURCE_PATH.exec(pathname);
     if (source && this.serveSource) { await this.source(req, res, source[1], (source[2] ?? '').replace(/^\/v1(?=\/|$)/, ''), url.slice(pathname.length)); return; }
     const service = SERVICES.find(one => pathname === one.base || pathname.startsWith(`${one.base}/`));

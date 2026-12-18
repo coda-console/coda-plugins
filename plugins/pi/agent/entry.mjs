@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { readLines } from './lines.mjs';
 import { PiRpc, piProcesses } from './pi-rpc.mjs';
 import { resolvePiLaunch, piVersion, assertPiVersion } from './pi-command.mjs';
-import { PI_MODE, buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue } from './config-options.mjs';
+import { webChatService } from './providers.mjs';
+import { WEB_CHAT, WEB_MODEL, PI_MODE, buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue } from './config-options.mjs';
 import { readSessionDefaults, writeSessionDefaults } from './session-defaults.mjs';
 import { classifyPiFailure, isPiAuthError, getBase64DecodedSize } from './errors.mjs';
 import { handleCompactionEvent } from './compaction.mjs';
@@ -175,6 +176,12 @@ async function ensurePiRunning(session) {
             session.currentModelValue = refreshed?.model ? modelValue(refreshed.model) : null;
             session.currentThinkingLevel = refreshed?.thinkingLevel ?? null;
           } catch {}
+          if (session.chosenModelValue === WEB_MODEL) {
+            // A failed restore must never send the next prompt to Pi's fallback.
+            // Keep RPC available for an explicit switch, but keep the selected ID pinned.
+            if (session.pi) session.pi.ready = true;
+            throw Object.assign(new Error('本机网页 Chat 暂不可用，请检查 Gemini Bridge 后重新选择模型'), { code: -32603 });
+          }
           session.chosenModelValue = session.currentModelValue;
           if (session.pi) session.pi.ready = true;
           const configOptions = buildConfigOptions(session);
@@ -236,7 +243,7 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
   await getPiVersion();
   const args = ['--mode', 'rpc', '--session-id', session.sessionId, ...extraArgs];
   // The providers set in Coda (`pi.providers`), registered by an extension that lists their models as Pi starts.
-  if (Object.keys(settings['pi.providers'] ?? {}).length) args.push('--extension', join(pluginPath, 'agent', 'providers.mjs'));
+  if (webChatService() || Object.keys(settings['pi.providers'] ?? {}).length) args.push('--extension', join(pluginPath, 'agent', 'providers.mjs'));
   if (Object.keys(mcpServers).length) {
     args.push('--extension', join(pluginPath, 'agent', 'coda-mcp.mjs'));
   }
@@ -280,6 +287,8 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
     const state = await pi.send('get_state', {}, { timeout: 15000 });
     if (state.model) {
       session.currentModelValue = modelValue(state.model);
+      // A remembered Pi provider must not silently become the default for a new Coda session.
+      if (session.sessionIsNew && session.currentModelValue === WEB_MODEL) session.currentModelValue = null;
     }
     session.currentThinkingLevel = state.thinkingLevel ?? null;
     // A session Pi brings back without a name (the ones made before titles, or named by
@@ -287,7 +296,7 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
     // keeps it, whoever gave it.
     if (session.titleState === null) session.titleState = state.sessionName ? 'done' : 'pending';
     if (session.sessionIsNew && !session.defaultModelValue && !session.defaultThinkingLevel
-        && (state.model || state.thinkingLevel)) {
+        && (!state.model || modelValue(state.model) !== WEB_MODEL) && (state.model || state.thinkingLevel)) {
       session.defaultModelValue = session.currentModelValue;
       session.defaultThinkingLevel = session.currentThinkingLevel;
       session.sessionIsNew = false;
@@ -314,6 +323,7 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
   if (!session.currentModelValue) {
     let fallbackSucceeded = false;
     for (const m of session.models) {
+      if (m.provider === WEB_CHAT) continue;
       try {
         const res = await pi.send('set_model', { provider: m.provider, modelId: m.id }, { timeout: 15000 });
         if (res) {
@@ -336,7 +346,7 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
     } catch (e) {
       log('get_state refresh failed:', e.message);
     }
-    if (!session.currentModelValue) {
+    if (!session.currentModelValue || session.currentModelValue === WEB_MODEL) {
       throw Object.assign(new Error('Pi 没有可用的默认模型。'), { code: -32603 });
     }
   }
@@ -490,6 +500,15 @@ function handlePiEvent(session, record) {
       });
       break;
     }
+    case 'auto_retry_start': {
+      if (turn.webChat) {
+        // Guard late transport failures too. set_auto_retry would overwrite global Pi settings.
+        turn.webError = '本机网页 Chat 请求中断，已停止重试。请检查 Gemini Bridge 的网页连接。';
+        const pi = session.pi;
+        pi.send('abort_retry', {}, { timeout: 1000 }).catch(() => pi.kill());
+      }
+      break;
+    }
     case 'auto_retry_end': {
       if (record.success === false && record.finalError) {
         turn.finalRetryError = record.finalError;
@@ -543,13 +562,16 @@ function finishTurn(session, targetTurn) {
   else if (turn.lastStopReason === 'max_tokens') stopReason = 'max_tokens';
 
   // Check for error
-  if (turn.lastStopReason === 'error' && !turn.cancelled) {
+  if (turn.webError && !turn.cancelled) {
+    turn.lastStopReason = 'error';
+    turn.reject({ code: -32603, message: turn.webError });
+  } else if (turn.lastStopReason === 'error' && !turn.cancelled) {
     const errorText = turn.finalRetryError || turn.errorMessage || 'Pi 返回了错误，但没有附带错误信息';
     const canTag = ['started', 'queued'].includes(turn.disposition) &&
       !turn.settledAborted &&
       !turn.cancelled &&
       turn.lastWillRetry === false;
-    const failure = canTag ? classifyPiFailure(errorText) : null;
+    const failure = canTag && !turn.webChat ? classifyPiFailure(errorText) : null;
     const err = {
       code: -32603,
       message: errorText,
@@ -996,6 +1018,12 @@ const methods = {
       // The one fixed mode (config-options.mjs): nothing to change in Pi.
       if (value !== PI_MODE) throw Object.assign(new Error(`不支持的工作模式：${value}`), { code: -32602 });
     } else if (configId === 'model') {
+      if (session.turn && [value, session.currentModelValue, session.chosenModelValue].includes(WEB_MODEL)) {
+        throw Object.assign(new Error('请在当前轮结束后切换本机网页模型'), { code: -32602 });
+      }
+      if (value === WEB_MODEL && (!webChatService() || !session.models.some(m => modelValue(m) === WEB_MODEL))) {
+        throw Object.assign(new Error('当前会话没有可用的本机网页 Chat'), { code: -32602 });
+      }
       if (isDefaultSentinel(value)) {
         if (session.defaultModelValue) {
           try {
@@ -1104,7 +1132,11 @@ const methods = {
         steered: null,
       };
       session.turn = turn;
-      if (!session.firstPromptBlocks) session.firstPromptBlocks = params.prompt ?? null;
+      // Do not retain a webpage prompt for later naming, including after a failed
+      // turn followed by an explicit switch to a different provider.
+      if (session.chosenModelValue === WEB_MODEL || session.currentModelValue === WEB_MODEL) {
+        if (session.titleState === 'pending') session.titleState = 'done';
+      } else if (!session.firstPromptBlocks) session.firstPromptBlocks = params.prompt ?? null;
 
       (async () => {
         try {
@@ -1114,8 +1146,19 @@ const methods = {
           const { message: messageText, images } = await mapAcpPrompt(params.prompt, session.sessionId);
           if (session.turn !== turn || turn.cancelled || turn.settled) return;
 
-          turn.preparing = false;
           const pi = session.pi;
+          // Pi can resume with a different model after a restart. Never send even the first
+          // prompt to a fallback or use the webpage implicitly.
+          if (session.chosenModelValue === WEB_MODEL || session.currentModelValue === WEB_MODEL) {
+            const state = await pi.send('get_state', {}, { timeout: 10000 });
+            if (session.turn !== turn || turn.cancelled || turn.settled) return;
+            if (session.pi !== pi || !webChatService() || session.chosenModelValue !== WEB_MODEL ||
+                !state?.model || modelValue(state.model) !== WEB_MODEL) {
+              throw Object.assign(new Error('本机网页 Chat 选择已失效，请检查 Gemini Bridge 后重新选择模型'), { code: -32603 });
+            }
+            turn.webChat = true;
+          }
+          turn.preparing = false;
           const piPrompt = { message: messageText };
           if (images.length) piPrompt.images = images;
 

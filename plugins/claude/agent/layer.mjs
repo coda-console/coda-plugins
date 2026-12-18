@@ -1,9 +1,15 @@
 // Claude Code in Layer (lend@1 `transparent-stdio`, README「Layer 出借」): only the CLI the SDK starts runs in the guest, one
 // `layer-lend run` per query. The SDK, the ACP adapter, the login source and the model catalog stay on the lender.
+import { execFile } from 'node:child_process';
+import { createHash, hash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative } from 'node:path';
+import { createReadStream, readFileSync } from 'node:fs';
+import { open, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { promisify } from 'node:util';
+import plugin from '../package.json' with { type: 'json' };
+import { claudeBinary } from '../scripts/sign-in.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
 import { locate, resolveLayer, runLend } from './lend.mjs';
 
@@ -33,6 +39,72 @@ function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
 }
 
+async function cliDigest(path, state) {
+  const { size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+  const key = JSON.stringify([path, String(size), String(mtimeNs), String(ctimeNs)]);
+  const cache = state && join(state, 'claude-cli-sha256.json');
+  if (cache) {
+    const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
+    if (saved?.key === key && saved.sha256) return saved.sha256;
+  }
+  const digest = createHash('sha256');
+  for await (const chunk of createReadStream(path)) digest.update(chunk);
+  const sha256 = digest.digest('hex');
+  if (cache) await writeFile(cache, JSON.stringify({ key, sha256 })).catch(() => {});
+  return sha256;
+}
+
+// Read the same dyld_cache_header.uuid as Layer without loading the cache or running imports.
+async function importKey(layer, cli, signal) {
+  const { stdout } = await promisify(execFile)('/usr/sbin/sysctl', ['-n', 'kern.osversion'], { env: {}, timeout: 1000, signal });
+  const file = await open('/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e');
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(16), 0, 16, 88);
+    if (stdout.trim() && bytesRead === 16) return JSON.stringify([layer, cli, stdout.trim(), buffer.toString('hex')]);
+  } finally { await file.close(); }
+}
+
+async function localImports(directory, layer, cli, sha256, state, signal) {
+  const key = state && await importKey(layer.sha256, sha256, signal).catch(() => null);
+  const cache = key && join(state, 'claude-layer-imports.json');
+  const uncovered = n => `Layer 在出借机未覆盖本版 Claude 的 ${n} 个导入`;
+  if (cache) {
+    const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
+    if (saved?.key === key) {
+      if (saved.uncovered === 0) return;
+      if (saved.uncovered > 0) return uncovered(saved.uncovered);
+    }
+  }
+
+  const { stdout, code, killed } = await promisify(execFile)(join(directory, layer.path), ['imports', cli],
+    { env: {}, signal, timeout: 5000, killSignal: 'SIGKILL' }).then(({ stdout }) => ({ stdout, code: 0 }), error => error);
+  if (killed) return '出借机执行 layer imports 超时';
+  if (!Number.isInteger(code)) return `出借机无法执行 layer imports（${code ?? '进程中断'}）`;
+  let report;
+  try { report = JSON.parse(stdout); } catch {
+    return code ? `出借机执行 layer imports 失败（${code}），制品可能不支持该子命令` : '出借机 layer imports 输出不是有效 JSON';
+  }
+  if (report?.schema !== 'layer-imports@2') return '出借机 layer imports 报告格式不受支持';
+  if (code === 2) return `出借机 layer imports 出错（2）：${report.error || '未知错误'}`;
+  if (report.sha256 !== sha256) return '出借机 layer imports 报告与 Claude CLI 摘要不符';
+  const { status, counts, arch, dyldCache } = report;
+  const count = counts?.uncovered;
+  const covered = code === 0 && status === 'covered' && count === 0;
+  const gap = code === 1 && status === 'uncovered' && count > 0;
+  if (!covered && !gap) {
+    if (code) return `出借机 layer imports 退出码为 ${code}`;
+    if (count > 0) return uncovered(count);
+    if (status !== 'covered') return `出借机 layer imports 未能确认导入覆盖（status=${status ?? '缺失'}）`;
+    return '出借机 layer imports 报告字段缺失或无效（counts.uncovered）';
+  }
+  const complete = arch && dyldCache?.osBuild && dyldCache.uuid
+    && ['cache', 'errno', 'guard', 'layer'].every(k => Number.isInteger(counts[k]));
+  if (!complete) return '出借机 layer imports 报告字段缺失或无效';
+  // Share only conclusive results across catalog and session processes. Retry transient failures.
+  if (cache) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});
+  return count ? uncovered(count) : undefined;
+}
+
 // Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
 export async function layerUnready(manifest, signal, env = process.env) {
   if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined) {
@@ -40,7 +112,24 @@ export async function layerUnready(manifest, signal, env = process.env) {
     if (cloud) return `${cloud} 依赖出借机的云服务凭据文件`;
   }
   const { message } = await locate(manifest, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal);
-  return message;
+  if (message) return message;
+  // locate verifies the artifacts but does not return the manifest. Check the bytes used for the gate against the same pin.
+  const bytes = await readFile(manifest.path).catch(() => null);
+  if (!bytes || hash('sha256', bytes) !== manifest.sha256) return '出借运行器制品清单摘要不符';
+  const { importCoverage, artifacts } = JSON.parse(bytes);
+  if (!importCoverage) return 'Layer 制品清单缺少 importCoverage，无法核对 Claude 导入';
+  if (importCoverage.schema !== 'layer-imports@2') return 'Layer 制品的导入报告格式不受支持';
+  let cli, sha256;
+  try {
+    cli = claudeBinary();
+    sha256 = await cliDigest(cli, env.CODA_PLUGIN_STATE);
+  } catch { return '无法核对 Claude CLI 二进制摘要'; }
+  const app = importCoverage.apps?.claude;
+  if (app?.sha256 !== sha256) return `Layer 制品未登记本版 Claude（SDK ${plugin.dependencies['@anthropic-ai/claude-agent-sdk']}，SHA-256 ${sha256.slice(0, 12)}）`;
+  if (app.status === 'unchecked') return 'Layer 构建时未核对本版 Claude 的导入（unchecked）';
+  if (app.counts?.uncovered > 0) return `Layer 未覆盖本版 Claude 的 ${app.counts.uncovered} 个导入`;
+  if (app.status !== 'covered' || app.counts?.uncovered !== 0) return 'Layer 未能确认本版 Claude 的导入覆盖';
+  return localImports(dirname(manifest.path), artifacts.find(a => a?.name === 'layer'), cli, sha256, env.CODA_PLUGIN_STATE, signal);
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.

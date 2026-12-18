@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.9.0",
+  "version": "0.10.0",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -17,11 +17,23 @@
   "contributes": {
     "capabilities": ["save-policy", "list-sources", "save-source"],
     "instructions": "用 workflow_run：list-sources 查持有机与来源；save-source 预填来源配置，用户在卡上核对并填 API Key（勿在对话索要）；save-policy 的 groups 是完整 JSON 文本（非增量），base 可选（null=还没有策略）。",
+    "configuration": {
+      "title": "本机网页模型",
+      "properties": {
+        "model-router.webChat": {
+          "type": "string",
+          "format": "coda-model-provider",
+          "title": "本机 Gemini 网页来源",
+          "description": "留空关闭。仅支持选择本机 Gemini Bridge。开启后机主可在普通 Pi 会话中使用 gemini-web。请求和工具结果会发送到本人连接的 Gemini 网页，断开时不会改用其他来源。"
+        }
+      }
+    },
     "modelProviders": [
       { "id": "openai", "title": "模型路由 · OpenAI Chat", "api": "openai-completions", "scope": "local" },
       { "id": "responses", "title": "模型路由 · OpenAI Responses", "api": "openai-responses", "scope": "local" },
       { "id": "anthropic", "title": "模型路由 · Anthropic", "api": "anthropic-messages", "scope": "local" },
-      { "id": "gemini", "title": "模型路由 · Gemini", "api": "gemini-generate", "scope": "local" }
+      { "id": "gemini", "title": "模型路由 · Gemini", "api": "gemini-generate", "scope": "local" },
+      { "id": "webchat", "title": "模型路由 · 本机网页 Chat", "api": "openai-completions", "scope": "local", "ownerOnly": true }
     ],
     "protocols": [
       {

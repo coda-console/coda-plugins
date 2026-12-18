@@ -4,6 +4,7 @@
 // the plugin's state and used while its address cannot be reached.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { WEB_CHAT } from './config-options.mjs';
 
 const log = (...args) => process.stderr.write(`[pi-agent] ${args.join(' ')}\n`);
 const parse = text => { try { return JSON.parse(text || '{}'); } catch { return {}; } };
@@ -57,6 +58,8 @@ export async function listModels(row, key, fetcher = fetch) {
 // Where a row's provider is: the model service another plugin provides that it chooses (`source`, Coda's
 // CODA_MODEL_PROVIDERS: its address, API and the file of its key), else its own address and key. Null when it has neither.
 export function endpointOf(name, row, env = process.env, typedKey) {
+  // Also applies to isolated-providers and the non-session catalog probe.
+  if (row?.source === WEB_CHAT) return null;
   if (row?.source) {
     const provided = parse(env.CODA_MODEL_PROVIDERS)[row.source];
     if (!provided?.url) return null;
@@ -64,6 +67,11 @@ export function endpointOf(name, row, env = process.env, typedKey) {
   }
   if (!row?.url) return null;
   return { url: row.url, api: row.api, key: typedKey ?? keyOf(parse(env.CODA_PLUGIN_SECRETS)['pi.providers']?.[name]?.key) };
+}
+
+export function webChatService(env = process.env) {
+  const service = parse(env.CODA_MODEL_PROVIDERS)?.[WEB_CHAT];
+  if (service?.api === 'openai-completions' && /^http:\/\/127\.0\.0\.1:\d+\/resources\/openai-completions\/[a-f0-9-]{36}\/webchat\/[a-f0-9-]{36}\/v1$/.test(service.url)) return service;
 }
 
 export default async function codaProviders(pi) {
@@ -82,6 +90,18 @@ export default async function codaProviders(pi) {
     pi.registerProvider(name, { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models });
     return name;
   }));
+  // Only the ordinary owner session receives this binding. Append it after configured
+  // providers, without caching its catalog or consulting an older provider's cached rows.
+  const service = webChatService();
+  if (service) {
+    try {
+      const models = (await listModels({ ...service, reasoning: false, vision: false }, undefined,
+        (url, init) => fetch(url, { ...init, redirect: 'error' }))).filter(m => m.id === 'gemini-web');
+      if (models.length === 1) pi.registerProvider(WEB_CHAT, {
+        name: '模型路由 · 本机网页 Chat', baseUrl: service.url, apiKey: 'none', api: service.api, models,
+      });
+    } catch { log('本机网页 Chat 未就绪，请检查 Gemini Bridge 后重新读取模型'); }
+  }
   if (cacheFile && listed.some(Boolean)) {
     try { mkdirSync(state, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch (e) { log(`没能记下列出的模型：${e.message}`); }
   }

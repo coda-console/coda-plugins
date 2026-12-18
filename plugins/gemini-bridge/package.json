@@ -1,7 +1,7 @@
 {
   "name": "@coda-console/gemini-bridge",
   "id": "gemini-bridge",
-  "version": "0.2.2",
+  "version": "0.2.5",
   "displayName": "Gemini Bridge",
   "description": "在本机准备并托管 Gemini 网页桥，为 Pi 提供纯文本 OpenAI Chat，也可连接已有的本机网页桥。",
   "icon": {
@@ -86,6 +86,7 @@
     "access": "public"
   },
   "dependencies": {
+    "ajv": "8.20.0",
     "express": "5.3.0"
   }
 }

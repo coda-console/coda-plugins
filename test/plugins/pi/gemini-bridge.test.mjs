@@ -41,3 +41,23 @@ test('Pi 通过 Gemini Bridge 发现文本模型，工具结果保留原 ID、�
   assert.equal(result.tool_call_id, call.id);
   assert.equal(result.content, text);
 });
+
+test('Pi 收到网页的拒绝说明时只显示原文，工具声明不会让普通文本变成调用', async t => {
+  const { stream } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js');
+  const { normalizeContext } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/utils/transcript.js');
+  const answer = '我无法直接执行 lookup。示例：【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
+  const app = await setup(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ content: answer }) + frame({}, 'stop') + done);
+  });
+  const [listed] = await listModels({ url: app.url, reasoning: false });
+  const model = { ...listed, api: 'openai-completions', provider: 'web', baseUrl: app.url };
+  const result = await stream(model, normalizeContext({
+    messages: [{ role: 'user', content: 'lookup', timestamp: Date.now() }],
+    tools: [{ name: 'lookup', description: 'read fixture', parameters: { type: 'object' } }],
+  }), { apiKey: 'placeholder', maxRetries: 0, timeoutMs: 5000 }).result();
+  assert.equal(result.stopReason, 'stop', result.errorMessage);
+  assert.deepEqual(result.content.map(c => c.type), ['text']);
+  assert.equal(result.content[0].text, answer);
+  assert.equal(app.calls.filter(c => c.body).length, 1);
+});

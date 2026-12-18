@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
+import { toolContract } from './scripts/tools.mjs';
 
 const MODEL = 'gemini-web';
 const MAX = 16 * 1024 * 1024;
@@ -40,7 +41,7 @@ function chatBody(input) {
       messages.push({ role: msg.role, content }, { ...msg, content: null });
     } else messages.push(msg);
   }
-  return JSON.stringify({ model: MODEL, messages, tools: input.tools, tool_choice: input.tool_choice,
+  return JSON.stringify({ model: MODEL, messages, tools: input.tool_choice === 'none' ? [] : input.tools, tool_choice: input.tool_choice,
     stream: input.stream !== false });
 }
 
@@ -64,18 +65,13 @@ async function upstream(port, prefix, signal, body, session) {
   return reply;
 }
 
-// 网页可能只返回工具结束原因。不能让 Pi 在没有调用的情况下进入工具循环。
-function checkCalls(tools, hasCalls, finish) {
-  if ((hasCalls && !tools?.length) || (finish === 'tool_calls' && !hasCalls))
-    throw failure(502, '网页桥返回了未声明或空的工具调用');
-}
-
 // 上游每个 data 行是一帧。200 也会在流中报错，且正常结束必须有 finish_reason 和 [DONE]。
-async function forwardStream(reply, res, signal, tools) {
+async function forwardStream(reply, res, signal, { collect, checkCalls }) {
   if (!reply.headers['content-type']?.startsWith('text/event-stream'))
     throw failure(502, '网页桥未返回事件流');
   reply.setEncoding('utf8');
-  let rest = '', finished = false, hasCalls = false;
+  let rest = '', finished = false, buffered = '';
+  const calls = [];
   for await (const chunk of reply) {
     const lines = (rest + chunk).split('\n');
     rest = lines.pop();
@@ -85,14 +81,23 @@ async function forwardStream(reply, res, signal, tools) {
       const data = line.slice(5).trim();
       if (data === '[DONE]') {
         if (!finished) throw failure(502, '网页桥未完成生成');
-        return res.end('data: [DONE]\n\n');
+        if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        return res.end(buffered + 'data: [DONE]\n\n');
       }
       const frame = JSON.parse(data);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
-      if (choice?.delta?.tool_calls?.length) hasCalls = true;
-      checkCalls(tools, hasCalls, choice?.finish_reason);
-      if (choice?.finish_reason) finished = true;
+      if (frame.choices.length > 1 || (choice && finished)) throw failure(502, '网页桥返回了多余的回复');
+      if (choice?.delta?.tool_calls != null) collect(calls, choice.delta.tool_calls);
+      if (choice?.finish_reason) {
+        checkCalls(calls, choice.finish_reason);
+        finished = true;
+      }
+      if (calls.length) {
+        buffered += 'data: ' + data + '\n\n';
+        if (buffered.length > MAX) throw failure(502, '网页桥工具调用过大');
+        continue;
+      }
       if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       if (!res.write('data: ' + data + '\n\n')) await once(res, 'drain', { signal });
     }
@@ -111,11 +116,12 @@ export function handler(base, port, gateway) {
     const controller = new AbortController();
     res.on('close', () => controller.abort());
     try {
-      let input, body;
+      let input, body, contract;
       if (chat) {
         try { input = await readJSON(req); }
         catch (error) { throw error.status ? error : failure(400, '无法解析 Chat 请求'); }
         body = chatBody(input);
+        contract = toolContract(input);
       }
       const prefix = gateway ? gateway.prefix : '';
       if (prefix === undefined) throw failure(503, '托管网页桥未就绪，请检查资源页和 3182 端口');
@@ -128,12 +134,13 @@ export function handler(base, port, gateway) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
       const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
-      if (input.stream !== false) await forwardStream(reply, res, signal, input.tools);
+      if (input.stream !== false) await forwardStream(reply, res, signal, contract);
       else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
         const choice = result.choices[0];
-        checkCalls(input.tools, choice.message.tool_calls?.length, choice.finish_reason);
+        if (result.choices.length !== 1) throw failure(502, '网页桥返回了多余的回复');
+        contract.checkCalls(choice.message.tool_calls ?? [], choice.finish_reason);
         json(res, 200, result);
       }
     } catch (error) {
