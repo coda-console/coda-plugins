@@ -45,12 +45,12 @@ function chatBody(input) {
 }
 
 // 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
-async function upstream(port, signal, body, session) {
+async function upstream(port, prefix, signal, body, session) {
   const headers = {};
   if (body) headers['content-type'] = 'application/json';
   if (session) headers['x-session-id'] = session;
   const req = request({ host: '127.0.0.1', port, signal, agent: false, headers,
-    method: body ? 'POST' : 'GET', path: body ? '/v1/chat/completions' : '/v1/models' });
+    method: body ? 'POST' : 'GET', path: prefix + (body ? '/v1/chat/completions' : '/v1/models') });
   // 收到响应头以后仍可取消。此时 ClientRequest 也会收到 error，监听保留到请求结束。
   const reply = await new Promise((resolve, reject) => {
     req.once('response', resolve);
@@ -91,7 +91,7 @@ async function forwardStream(reply, res, signal) {
   throw failure(502, '网页桥响应中断');
 }
 
-export function handler(base, port) {
+export function handler(base, port, gateway) {
   let busy = false;
   return async (req, res) => {
     const list = req.method === 'GET' && req.url === base + '/models';
@@ -108,14 +108,17 @@ export function handler(base, port) {
         catch (error) { throw error.status ? error : failure(400, '无法解析 Chat 请求'); }
         body = chatBody(input);
       }
+      const prefix = gateway ? gateway.prefix : '';
+      if (prefix === undefined) throw failure(503, '托管网页桥未就绪，请检查资源页和 3182 端口');
       const check = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-      const models = await readJSON(await upstream(port, check));
+      const models = await readJSON(await upstream(port, prefix, check));
       const model = models?.data?.find(m => m?.id === MODEL && m.owned_by === 'google-web-bridge');
       if (!model) throw failure(502, '该端口未提供 Gemini 网页桥模型');
       if (list) return json(res, 200, { object: 'list', data: [{ ...model, input_modalities: ['text'] }] });
 
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
-      const reply = await upstream(port, signal, body, req.headers['x-session-id']);
+      if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
+      const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
       if (input.stream !== false) await forwardStream(reply, res, signal);
       else {
         const result = await readJSON(reply);
