@@ -253,12 +253,6 @@ export class ClaudeSession {
       const dir = this.layout?.cwd ?? await realpath(cwd);
       if (!(await stat(dir)).isDirectory()) throw failure('cwd 不是目录', -32602);
       if (resume && this.packaged) await migratePackaged(this.layout, cwd, resume);
-      if (resume && this.layout) await refreshTools(this.layout, resume);
-      if (resume && !await this.sdk.getSessionInfo(resume, { dir })) throw failure('原生 Claude 会话不存在', -32002);
-      const environment = await this.environment(this.env);
-      if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
-      this.sessionId = resume ?? randomUUID(); this.cwd = dir;
-      const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
       // An isolated borrowed session is told where its files and commands are (the project machine), and the date there.
       let context = '', facts;
       if (this.borrowed?.initializeProvider) context = await projectContext(_meta?.coda?.providerMcpNames ?? this.providers, async (server, params) => {
@@ -268,6 +262,15 @@ export class ClaudeSession {
         if (facts) facts.timeZone = zone(facts.timeZone);
         return result;
       });
+      // Where Claude Code keeps the session's history: the guest's cwd in Layer (layer.mjs), else the private workspace.
+      this.cwd = dir;
+      if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
+      if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
+      if (resume && !await this.sdk.getSessionInfo(resume, { dir: this.cwd })) throw failure('原生 Claude 会话不存在', -32002);
+      const environment = await this.environment(this.env);
+      if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
+      this.sessionId = resume ?? randomUUID();
+      const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
       const append = [context, instructions].filter(Boolean).join('\n\n');
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
       if (this.borrowed) {
@@ -371,6 +374,19 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
+  // README「Layer 出借」: Layer when the lender's artifacts can run Claude Code there and the project machine gave its workspace,
+  // else app-sealed. A session keeps the way it was first run, as where its history is says: one begun app-sealed runs out
+  // there, one begun in Layer goes on only in Layer.
+  async chooseLayer(facts, resume) {
+    const sealed = resume && await this.sdk.getSessionInfo(resume, { dir: this.cwd });
+    const kept = resume && !sealed && await this.sdk.getSessionInfo(resume);
+    const unready = sealed ? '会话建立于 app-sealed 隔离运行' : !facts?.root ? '项目机没有给出工作区'
+      : await this.borrowed.layer.unready(this.borrowed.isolated.signal);
+    if (unready && kept) throw failure(`这个会话在 Layer 里建立，Layer 未就绪：${unready}`);
+    if (unready) return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${unready}\n`);
+    this.lent = true;
+    this.cwd = kept?.cwd ?? facts.root;
+  }
   // The SDK would put `mcpServers` in Claude's command line, where the servers' environment (Coda's token) shows to every user of
   // the machine. They go in a file only this user reads, by path, which stays until the session ends (`dropMcpConfig`).
   mcpConfig(config) {
@@ -404,6 +420,11 @@ export class ClaudeSession {
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
+        if (this.lent) {
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; });
+          this.nativeExit = new Promise(resolve => child.once('exit', resolve));
+          return child;
+        }
         const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
         child.stderr.on('data', this.launch.stderr);
         // SDK close drains stdin and ends the transport before the native process necessarily exits.

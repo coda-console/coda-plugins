@@ -65,7 +65,7 @@ export async function verifyLayer({ path, sha256, message }) {
   return { binary };
 }
 
-async function locate(manifest, descriptor, signal) {
+export async function locate(manifest, descriptor, signal) {
   const { binary, message } = await verifyLayer(manifest);
   if (message) return { message };
   let version;
