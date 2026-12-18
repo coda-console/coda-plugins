@@ -1,7 +1,7 @@
 {
   "name": "@coda-console/gemini-bridge",
   "id": "gemini-bridge",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "displayName": "Gemini Bridge",
   "description": "在本机准备并托管 Gemini 网页桥，为 Pi 提供纯文本 OpenAI Chat，也可连接已有的本机网页桥。",
   "icon": {
@@ -23,6 +23,13 @@
         "title": "Gemini Bridge",
         "api": "openai-completions",
         "scope": "local"
+      },
+      {
+        "id": "webchat",
+        "title": "Gemini Bridge · 机主网页选档",
+        "api": "openai-completions",
+        "scope": "local",
+        "ownerOnly": true
       }
     ],
     "configuration": {
@@ -68,7 +75,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 30
+    "coda": 78
   },
   "license": "MIT",
   "repository": {

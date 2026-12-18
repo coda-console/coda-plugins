@@ -4,7 +4,7 @@
 // the plugin's state and used while its address cannot be reached.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { WEB_CHAT } from './config-options.mjs';
+import { WEB_CHAT, WEB_IDS } from './config-options.mjs';
 
 const log = (...args) => process.stderr.write(`[pi-agent] ${args.join(' ')}\n`);
 const parse = text => { try { return JSON.parse(text || '{}'); } catch { return {}; } };
@@ -59,7 +59,7 @@ export async function listModels(row, key, fetcher = fetch) {
 // CODA_MODEL_PROVIDERS: its address, API and the file of its key), else its own address and key. Null when it has neither.
 export function endpointOf(name, row, env = process.env, typedKey) {
   // Also applies to isolated-providers and the non-session catalog probe.
-  if (row?.source === WEB_CHAT) return null;
+  if (row?.source === WEB_CHAT || row?.source === 'models/l-gemini-bridge-webchat-08b892335d') return null;
   if (row?.source) {
     const provided = parse(env.CODA_MODEL_PROVIDERS)[row.source];
     if (!provided?.url) return null;
@@ -96,8 +96,14 @@ export default async function codaProviders(pi) {
   if (service) {
     try {
       const models = (await listModels({ ...service, reasoning: false, vision: false }, undefined,
-        (url, init) => fetch(url, { ...init, redirect: 'error' }))).filter(m => m.id === 'gemini-web');
-      if (models.length === 1) pi.registerProvider(WEB_CHAT, {
+        (url, init) => fetch(url, { ...init, redirect: 'error' }))).filter(m => WEB_IDS.includes(m.id));
+      for (const model of models) {
+        if (model.id === 'gemini-web') continue;
+        model.reasoning = true;
+        model.thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null };
+        model.compat = { thinkingFormat: 'openai', supportsReasoningEffort: true };
+      }
+      if (models.some(m => m.id === 'gemini-web') && new Set(models.map(m => m.id)).size === models.length) pi.registerProvider(WEB_CHAT, {
         name: '模型路由 · 本机网页 Chat', baseUrl: service.url, apiKey: 'none', api: service.api, models,
       });
     } catch { log('本机网页 Chat 未就绪，请检查 Gemini Bridge 后重新读取模型'); }

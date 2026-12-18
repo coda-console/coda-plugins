@@ -6,13 +6,17 @@
 // guest catalogs, defaults and invitations. Never expose this provider under a Pi row alias.
 export const WEB_CHAT = 'models/l-model-router-webchat-f4f7b58ffa';
 export const WEB_MODEL = WEB_CHAT + '/gemini-web';
+export const WEB_IDS = ['gemini-web', 'gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
+export const isWebModel = value => typeof value === 'string' && value.startsWith(WEB_CHAT + '/');
+const webLevels = { low: '低', medium: '中', high: '高' };
+export const WEB_LEVELS = Object.keys(webLevels);
 
 export function modelValue(model) {
   return `${model.provider}/${model.id}`;
 }
 
 export function parseModelValue(value) {
-  if (value === WEB_MODEL) return { provider: WEB_CHAT, modelId: 'gemini-web' };
+  if (isWebModel(value)) return { provider: WEB_CHAT, modelId: value.slice(WEB_CHAT.length + 1) };
   const slash = value.indexOf('/');
   if (slash < 0) return { provider: value, modelId: value };
   return { provider: value.slice(0, slash), modelId: value.slice(slash + 1) };
@@ -53,14 +57,19 @@ export function buildConfigOptions(session) {
     });
   }
   // Thinking level select (only if model supports reasoning)
-  if (session.thinkingLevels.length > 1 || (session.thinkingLevels.length === 1 && session.thinkingLevels[0] !== 'off')) {
+  const web = isWebModel(session.currentModelValue);
+  const levels = web ? WEB_LEVELS.filter(id => session.thinkingLevels.includes(id)) : session.thinkingLevels;
+  // A stale RPC result must not invent a slider position or an extra strength.
+  const showLevels = web ? session.currentModelValue !== WEB_MODEL && levels.includes(session.currentThinkingLevel)
+    : levels.length > 1 || (levels.length === 1 && levels[0] !== 'off');
+  if (showLevels) {
     // The stored thinking level belongs to the baseline model; another model has its own default.
     const onBaselineModel = !session.defaultModelValue || session.currentModelValue === session.defaultModelValue;
     const options = [
-      ...(session.defaultThinkingLevel && onBaselineModel ? [{ ...DEFAULT_OPTION }] : []),
-      ...session.thinkingLevels.map(level => ({
+      ...(!web && session.defaultThinkingLevel && onBaselineModel ? [{ ...DEFAULT_OPTION }] : []),
+      ...levels.map(level => ({
         value: level,
-        name: level,
+        name: web ? webLevels[level] : level,
       })),
     ];
     const current = session.currentThinkingLevel ?? 'medium';

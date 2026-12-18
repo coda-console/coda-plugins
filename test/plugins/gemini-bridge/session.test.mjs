@@ -16,7 +16,7 @@ const fixture = `
   };
   return {
     state: ghostSession,
-    reuse(messages, clientSessionId = null, sameTab = true) {
+    reuse(messages, clientSessionId = null, sameTab = true, body = {}) {
       const needsRefresh = ghostSession.needsRefresh;
       return !needsRefresh && sameTab;
     },
@@ -87,6 +87,11 @@ test('只接受原会话、标签、历史和完整调用组，不能跨取消�
   chat.state.needsRefresh = true;
   const valid = results(history, calls);
   assert.equal(chat.reuse(valid), true);
+  assert.equal(chat.reuse(valid, null, true, { codaOwner: true }), false);
+  chat.state.codaOwner = true;
+  assert.equal(chat.reuse(valid), false);
+  assert.equal(chat.reuse(valid, null, true, { codaOwner: true }), true);
+  chat.state.codaOwner = false;
   assert.equal(chat.reuse(valid, 'another'), false);
   assert.equal(chat.reuse(valid, null, false), false);
   for (const invalid of [

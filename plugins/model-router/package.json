@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.10.0",
+  "version": "0.10.1",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -24,7 +24,7 @@
           "type": "string",
           "format": "coda-model-provider",
           "title": "本机 Gemini 网页来源",
-          "description": "留空关闭。仅支持选择本机 Gemini Bridge。开启后机主可在普通 Pi 会话中使用 gemini-web。请求和工具结果会发送到本人连接的 Gemini 网页，断开时不会改用其他来源。"
+          "description": "留空关闭。选择本机 Gemini Bridge。托管模式下机主可在普通 Pi 选择网页模型和推理强度。请求和工具结果会发送到本人连接的 Gemini 网页，断开时不会改用其他来源。"
         }
       }
     },

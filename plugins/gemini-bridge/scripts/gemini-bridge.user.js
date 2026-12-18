@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.5
+// @version      0.2.6
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -37,24 +37,26 @@
   }
 
   // 可见按钮文字可能只有 Neon。完整的无障碍标签还能区分同一模型的不同强度。
-  function selectedModel(input) {
+  function modelButton(input) {
     const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
     const choices = [];
     for (const el of all(document, 'button[aria-label], [role="button"][aria-label]')) {
       if (el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]')) continue;
       const match = el.getAttribute('aria-label')?.trim().match(
         /^(?:已[选選](?:[择擇])?的?模型|selected model|model selected|current model)\s*[:：]\s*(.+)$/i);
-      if (match) choices.push({ el, model: match[1].replace(/\s+/g, ' ').trim() });
+      if (match) choices.push({ el, model: match[1].replace(/\s+/g, ' ').trim().replace(/^(Hydrogen|Neon|Carbon) 低$/, '$1') });
     }
     const local = choices.filter(({ el }) => area?.contains(el));
     const matches = local.length ? local : choices;
-    return matches.length === 1 ? matches[0].model : undefined;
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
-  function checkModel(s, input) {
+  const selectedModel = input => modelButton(input)?.model;
+
+  function checkModel(expected, input) {
     const model = selectedModel(input);
     if (!model) throw Error('无法确认网页模型档位，未发送，请核对后重新连接');
-    if (model !== s.model) throw Error('网页模型档位已改变，未发送，请核对后重新连接');
+    if (model !== expected) throw Error('网页模型档位已改变，未发送，请核对后重新连接');
   }
 
   function temporary() {
@@ -120,7 +122,7 @@
       throw Error('请先清空草稿或附件');
   }
 
-  function write(s, input, text) {
+  function write(expected, input, text) {
     ensureEmpty(input);
     input.focus();
     // 上一轮发送后 Quill 的根节点可能暂时为空。按逻辑行写段落，不依赖空白占位。
@@ -140,7 +142,7 @@
     // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
     if (editor() !== input) throw Error('输入框已切换');
     ensureEmpty(input);
-    checkModel(s, input);
+    checkModel(expected, input);
     input.replaceChildren(content);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     // 输入事件可能重建 Quill 段落。只把独占空段的 br 当占位，不能用
@@ -200,6 +202,7 @@
   function stop(s) {
     if (s.turn?.sent && s.account === account()) composerButton(stopLabel)?.click();
     s.turn = null;
+    s.completedPath = null;
     s.spec = '';
     s.prompt = '';
   }
@@ -221,10 +224,110 @@
     throw Error(error);
   }
 
-  async function fresh(s) {
-    ensureEmpty(editor());
+  // 只在模型按钮关联的菜单中选档。页面可能把子菜单渲染在独立的浮层中。
+  function linkedMenu(trigger) {
+    const menus = all(document, '[role="menu"]').filter(menu => {
+      if (menu.closest('nav, aside, user-query, model-response, message-content, [contenteditable="true"]')) return false;
+      const controls = trigger.getAttribute('aria-controls');
+      if (controls) return controls === menu.id;
+      const by = menu.getAttribute('aria-labelledby');
+      if (by) return by === trigger.id;
+      return menu.getAttribute('aria-label') === label(trigger);
+    });
+    if (menus.length > 1) throw Error('网页模型菜单不唯一，未发送');
+    return menus[0];
+  }
+
+  function menuItem(menu, pattern) {
+    if (!menu) return;
+    const items = all(menu, '[role="menuitemradio"], [role="menuitem"], [role="menuitemcheckbox"]')
+      .filter(el => el.closest('[role="menu"]') === menu && pattern.test(label(el).replace(/\s+/g, ' ')));
+    if (items.length > 1 || (items.length && !enabled(items[0]))) throw Error('网页模型选项不明确或不可用，未发送');
+    return items[0];
+  }
+
+  const families = new Map([
+    ['gemini-web-hydrogen', 'Hydrogen'],
+    ['gemini-web-neon', 'Neon'],
+    ['gemini-web-carbon', 'Carbon'],
+  ]);
+  const levels = new Map([['low', ''], ['medium', ' 中'], ['high', ' 高']]);
+  const knownModel = model => /^(Hydrogen|Neon|Carbon)( [中高])?$/.test(model);
+
+  function targetModel(target) {
+    if (target === undefined) return;
+    const family = families.get(target?.model);
+    if (!family || !levels.has(target.effort)) throw Error('不支持的网页模型或推理强度，未发送');
+    return family + levels.get(target.effort);
+  }
+
+  // 只操作明确关联的菜单，不按序号选档。低强度在主按钮上只显示模型名。
+  async function selectModel(s, turn, current, expected) {
+    const [family, level = '低'] = expected.split(' ');
+    const path = location.pathname;
+    const failure = '无法确认网页模型和强度，未发送，请核对后重新连接';
+    const check = () => {
+      if (!live(s) || s.turn !== turn || location.pathname !== path ||
+          !temporary() || composerButton(stopLabel)) throw Error(failure);
+      const input = editor();
+      ensureEmpty(input);
+      return modelButton(input);
+    };
+    const wait = find => waitFor(s, () => find(check()), failure, turn);
+    const item = (trigger, pattern, model) => wait(current => {
+      if (current?.model !== model || !trigger.isConnected) throw Error(failure);
+      return menuItem(linkedMenu(trigger), pattern);
+    });
+    const open = model => {
+      const current = check();
+      if (current?.model !== model || !enabled(current.el) || all(document, '[role="menu"]').length)
+        throw Error(failure);
+      current.el.click();
+      return current.el;
+    };
+    if (!knownModel(expected) || (current !== '自动' && !knownModel(current))) throw Error(failure);
+    const familyOf = value => value?.split(' ')[0];
+    if (familyOf(current) !== family) {
+      const trigger = open(current);
+      const choices = {
+        Hydrogen: /^(?:日常帮助 *)?4 Hydrogen(?: *日常帮助)?$/,
+        Neon: /^(?:更深入的分析 *)?4 Neon(?: *更深入的分析)?$/,
+        Carbon: /^(?:代码和复杂工作 *)?4 Carbon(?: *代码和复杂工作)?$/,
+      };
+      const option = await item(trigger, choices[family], current);
+      if (check()?.model !== current || !option.isConnected) throw Error(failure);
+      option.click();
+      current = await wait(next => next && familyOf(next.model) === family &&
+        !all(document, '[role="menu"]').length && next.model);
+    }
+    if (current !== expected) {
+      if (!knownModel(current)) throw Error(failure);
+      const trigger = open(current);
+      const previous = current.split(' ')[1] || '低';
+      const submenu = await item(trigger, new RegExp('^思考等级 *' + previous + '$'), current);
+      if (check()?.model !== current || !submenu.isConnected) throw Error(failure);
+      submenu.focus();
+      if (!linkedMenu(submenu)) submenu.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true, cancelable: true,
+      }));
+      const choices = { 低: /^低(?: *快速、高效)?$/, 中: /^中(?: *深度适中)?$/, 高: /^高(?: *超级详尽)?$/ };
+      const option = await item(submenu, choices[level], current);
+      if (check()?.model !== current || !option.isConnected) throw Error(failure);
+      option.click();
+    }
+    await wait(next => next?.model === expected && !all(document, '[role="menu"]').length);
+  }
+
+  async function fresh(s, target) {
+    const check = () => {
+      const input = editor();
+      ensureEmpty(input);
+      if (!target) return checkModel(s.model, input);
+      const model = selectedModel(input);
+      if (model !== '自动' && !knownModel(model)) throw Error('无法确认网页模型档位，未发送');
+    };
+    check();
     if (composerButton(stopLabel)) throw Error('网页正在生成');
-    checkModel(s, editor());
     if (temporary() && blank()) return;
     if (!s.used) throw Error('请先打开空白临时对话');
     const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
@@ -236,8 +339,7 @@
     const ready = await waitFor(s, () => blank() && editor() && (find(temporaryOn) || temporary()), '请确认离开上个临时对话');
     if (ready !== true) ready.click();
     await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
-    ensureEmpty(editor());
-    checkModel(s, editor());
+    check();
   }
 
   async function monitor(s, turn) {
@@ -273,6 +375,8 @@
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
+          s.completedPath = turn.path;
+          s.completedModel = turn.target || s.model;
           s.turn = null;
           return;
         }
@@ -283,16 +387,28 @@
   }
 
   async function start(s, turn, text) {
-    const input = editor();
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
-    checkModel(s, input);
+    const path = location.pathname;
+    const expected = turn.target || s.model;
+    const current = selectedModel(editor());
+    if (turn.toolContinuation && (s.completedPath !== path || s.completedModel !== expected))
+      throw Error('工具回传的网页对话或目标档位已改变，未发送');
+    // 工具续轮只纠正网页重置为自动。手动选到其他模型时保留现场。
+    if (current !== expected && (turn.toolContinuation ? current === '自动' : turn.target)) {
+      await selectModel(s, turn, current, expected);
+      if (!live(s) || s.turn !== turn) return;
+    }
+    if (location.pathname !== path || !temporary() || composerButton(stopLabel))
+      throw Error('对话页面已切换，未发送');
+    const input = editor();
+    checkModel(expected, input);
     const plain = text.replace(/\r\n?/g, '\n');
-    const readBack = write(s, input, plain);
+    const readBack = write(expected, input, plain);
     const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
     if (!live(s) || s.turn !== turn) return;
-    if (!temporary()) throw Error('已离开临时对话，未发送');
+    if (!temporary() || location.pathname !== path) throw Error('已离开临时对话，未发送');
     if (editor() !== input) throw Error('输入框已切换，未发送');
-    checkModel(s, input);
+    checkModel(expected, input);
     if (hasAttachment()) throw Error('输入框出现附件，未发送');
     if (readBack() !== plain) throw Error('输入框文字或换行已变化，未发送');
     turn.before = snapshot();
@@ -316,8 +432,9 @@
     if (s.turn) throw Error('上一轮尚未结束');
     switch (name) {
       case 'new_chat':
+        s.completedPath = null;
         s.spec = s.prompt = '';
-        await fresh(s);
+        await fresh(s, targetModel(action.webTarget));
         break;
       case 'add_file':
         // 纯文本桥的 workspace_spec 由网关合成。作为上下文内联，无需访问本机文件。
@@ -333,7 +450,7 @@
         if (!s.prompt) throw Error('缺少指令');
         const text = s.spec ? '<workspace_spec.txt>\n' + s.spec + '\n</workspace_spec.txt>\n\n' + s.prompt : s.prompt;
         s.spec = s.prompt = '';
-        const turn = s.turn = { id, sent: false };
+        const turn = s.turn = { id, sent: false, target: targetModel(action.webTarget), toolContinuation: action.toolContinuation === true };
         // 继续收取 stop_response，避免等待完成期间阻塞取消。
         start(s, turn, text).catch(error => {
           if (live(s) && s.turn === turn) fail(s, action, error);
@@ -354,7 +471,7 @@
   async function poll(s) {
     let claim = true;
     while (live(s)) {
-      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', claim: claim ? '1' : '0' });
+      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', models: '1', claim: claim ? '1' : '0' });
       const batch = await request('GET', 'poll?' + params);
       if (!live(s)) break;
       if (batch.replaced) return disconnect(s, '另一标签已连接');

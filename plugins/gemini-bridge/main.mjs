@@ -9,9 +9,9 @@ let pending = Promise.resolve();
 
 async function close() {
   if (!current) return;
-  const { service, server, gateway } = current;
+  const { services, server, gateway } = current;
   current = undefined;
-  service.dispose();
+  for (const service of services) service.dispose();
   server.close();
   server.closeAllConnections();
   await gateway?.stop();
@@ -28,14 +28,19 @@ async function configure(coda, settings) {
 
   const base = '/' + randomUUID() + '/v1';
   const gateway = managed ? supervise(coda) : null;
-  const server = createServer(handler(base, port, gateway));
+  // 两个随机入口共用同一把忙锁，不能从直连 URL 推导机主入口。
+  const ownerBase = managed ? '/webchat/' + randomUUID() + '/v1' : null;
+  const server = createServer(handler(base, port, gateway, ownerBase));
+  const services = [];
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    const url = 'http://127.0.0.1:' + server.address().port + base;
-    const service = coda.modelServices.registerLocal('openai', { url });
-    current = { service, server, port, gateway };
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    services.push(coda.modelServices.registerLocal('openai', { url: origin + base }));
+    if (ownerBase) services.push(coda.modelServices.registerLocal('webchat', { url: origin + ownerBase }));
+    current = { services, server, port, gateway };
   } catch (error) {
+    for (const service of services) service.dispose();
     server.close();
     await gateway?.stop();
     throw error;

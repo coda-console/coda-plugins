@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { json } from 'node:stream/consumers';
+import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -8,7 +10,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { RouterServer } from '../../../plugins/model-router/lib/router.mjs';
-import { WebChat, BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
+import { WebChat, BRIDGE, OWNER_BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
 import { WEB_CHAT, WEB_MODEL, parseModelValue, modelValue } from '../../../plugins/pi/agent/config-options.mjs';
 import { catalog } from '../../../plugins/pi/agent/isolated-providers.mjs';
 import codaProviders from '../../../plugins/pi/agent/providers.mjs';
@@ -83,21 +85,7 @@ test('Pi Chat → 机主路由 → Gemini Bridge 只读工具原 ID 往返和文
     forward.on('error', () => res.destroy());
     req.pipe(forward);
   });
-  const router = new RouterServer({});
-  const port = await router.listen();
-  let route;
-  router.webChat = new WebChat({
-    spawn(exe, args) {
-      const child = spawn(exe, args, { env: { CODA_MODEL_PROVIDERS: JSON.stringify({ [BRIDGE]: bridge }) } });
-      child.exited = once(child, 'exit').then(([code]) => ({ code }));
-      return child;
-    },
-    modelServices: { registerLocal(id, entry) { route = entry.url; return { dispose() {} }; } },
-  }, port);
-  t.after(async () => { router.webChat.dispose(); await router.close(); });
-  router.webChat.configure({ 'model-router.webChat': BRIDGE });
-  const service = await exposed(t, new URL(route).pathname, (req, res) => router.dispatch(req, res));
-  env(t, { [WEB_CHAT]: service }, {});
+  await routed(t, bridge);
   let model;
   await codaProviders({ registerProvider(provider, { api, baseUrl, models }) { model = { ...models[0], api, baseUrl, provider }; } });
   assert.equal(modelValue(model), WEB_MODEL);
@@ -118,4 +106,100 @@ test('Pi Chat → 机主路由 → Gemini Bridge 只读工具原 ID 往返和文
   const chats = app.calls.filter(r => r.body);
   assert.equal(chats.length, 2);
   assert.equal(chats[1].body.messages.at(-1).tool_call_id, 'call_1');
+});
+
+async function routed(t, bridge, ownerBridge) {
+  const router = new RouterServer({});
+  const port = await router.listen();
+  let route;
+  router.webChat = new WebChat({
+    spawn(exe, args) {
+      const child = spawn(exe, args, { env: { CODA_MODEL_PROVIDERS: JSON.stringify({ [BRIDGE]: bridge, [OWNER_BRIDGE]: ownerBridge }) } });
+      child.exited = once(child, 'exit').then(([code]) => ({ code }));
+      return child;
+    },
+    modelServices: { registerLocal(id, entry) { route = entry.url; return { dispose() {} }; } },
+  }, port);
+  t.after(async () => { router.webChat.dispose(); await router.close(); });
+  router.webChat.configure({ 'model-router.webChat': BRIDGE });
+  const service = await exposed(t, new URL(route).pathname, (req, res) => router.dispatch(req, res));
+  env(t, { [WEB_CHAT]: service, [OWNER_BRIDGE]: ownerBridge }, { alias: { source: OWNER_BRIDGE } });
+  return service.url;
+}
+
+test('托管网页的三个模型在机主路由下传递三档推理强度，同批两项工具按原 ID 回传', async t => {
+  const ai = '../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/';
+  const { stream } = await import(ai + 'api/openai-completions.js');
+  const { normalizeContext } = await import(ai + 'utils/transcript.js');
+  const { getSupportedThinkingLevels } = await import(ai + 'models.js');
+  const chats = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.url === '/test/v1/models')
+      return res.end(JSON.stringify({ data: [{ id: 'gemini-web', owned_by: 'google-web-bridge' }] }));
+    if (req.url !== '/test/v1/chat/completions') return res.writeHead(404).end();
+    const body = await json(req);
+    chats.push(body);
+    const final = body.messages.at(-1).role === 'tool';
+    const calls = ['patch', 'context'].map((key, index) => ({
+      index, id: 'call_' + key, type: 'function', function: { name: 'read', arguments: JSON.stringify({ key }) },
+    }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + frame(final ? { content: '完成' } : { tool_calls: calls }) +
+      frame({}, final ? 'stop' : 'tool_calls') + done);
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const base = '/' + randomUUID() + '/v1';
+  const ownerBase = '/webchat/' + randomUUID() + '/v1';
+  const dispatch = handler(base, upstream.address().port, { prefix: '/test' }, ownerBase);
+  const direct = await exposed(t, base, dispatch);
+  const owner = await exposed(t, ownerBase, dispatch);
+  const directList = await (await fetch(direct.url + '/models')).json();
+  assert.equal(directList.data[0].web_models, undefined);
+  const denied = await fetch(direct.url + '/chat/completions', { method: 'POST', body: JSON.stringify({
+    codaOwner: true, model: 'gemini-web-neon', reasoning_effort: 'high', messages: [{ role: 'user', content: 'invalid' }],
+  }) });
+  assert.equal(denied.status, 400);
+  const url = await routed(t, direct, owner);
+  let listed;
+  await codaProviders({ registerProvider(provider, { api, baseUrl, models }) {
+    listed = models.map(m => ({ ...m, provider, api, baseUrl }));
+  } });
+  assert.deepEqual(listed.map(m => m.id), ['gemini-web', 'gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon']);
+  assert.equal(listed[0].reasoning, false);
+  assert.deepEqual((await catalog()).models, []);
+  const levels = ['low', 'medium', 'high'];
+  const tools = [{ name: 'read', description: 'read fixture', parameters: { type: 'object', properties: { key: { type: 'string' } } } }];
+  for (const [i, model] of listed.slice(1).entries()) {
+    assert.deepEqual(parseModelValue(modelValue(model)), { provider: WEB_CHAT, modelId: model.id });
+    assert.deepEqual(getSupportedThinkingLevels(model), levels);
+    const messages = [{ role: 'user', content: 'read both', timestamp: Date.now() }];
+    const ask = () => stream(model, normalizeContext({ messages, tools }), {
+      apiKey: 'none', maxRetries: 0, timeoutMs: 5000, reasoningEffort: levels[i],
+    }).result();
+    const first = await ask();
+    assert.equal(first.stopReason, 'toolUse', first.errorMessage);
+    const calls = first.content.filter(c => c.type === 'toolCall');
+    assert.deepEqual(calls.map(c => c.id), ['call_patch', 'call_context']);
+    messages.push(first, ...calls.map(c => ({
+      role: 'toolResult', toolCallId: c.id, toolName: 'read',
+      content: [{ type: 'text', text: c.arguments.key + '\n  a\n\nb' }], isError: false, timestamp: Date.now(),
+    })));
+    const last = await ask();
+    assert.equal(last.stopReason, 'stop', last.errorMessage);
+    assert.equal(last.content[0].text, '完成');
+    assert.deepEqual(chats.at(-1).messages.slice(-2).map(m => m.tool_call_id), ['call_patch', 'call_context']);
+    for (const chat of chats.slice(-2)) {
+      assert.equal(chat.codaOwner, true);
+      assert.equal(chat.model, model.id);
+      assert.equal(chat.reasoning_effort, levels[i]);
+    }
+  }
+  for (const effort of [undefined, 'off', 'max']) {
+    const reply = await fetch(url + '/chat/completions', { method: 'POST',
+      body: JSON.stringify({ model: listed[1].id, reasoning_effort: effort, messages: [{ role: 'user', content: 'invalid' }] }) });
+    assert.equal(reply.status, 400);
+  }
+  assert.equal(chats.length, 6);
 });

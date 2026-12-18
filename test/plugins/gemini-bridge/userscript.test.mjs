@@ -18,7 +18,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   let now = 0;
   const timers = [], commands = [], events = [], sent = [];
   const element = (name, extra = {}) => ({
-    childNodes: [], innerText: '', closest: () => null, getClientRects: () => [1],
+    isConnected: true, childNodes: [], innerText: '', closest: () => null, getClientRects: () => [1],
     getAttribute: key => key === 'aria-label' ? name : null,
     querySelectorAll: () => [], querySelector: () => null,
     matches: () => false, ...extra,
@@ -110,6 +110,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     },
     createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
+      if (selector === '[role="menu"]') return page.menus ?? [];
       if (selector.startsWith('button[aria-label],')) return page.modelButtons;
       if (selector.startsWith('rich-textarea')) return [editor];
       if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
@@ -126,6 +127,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   window.top = window;
   runInNewContext(source, {
     document, window, crypto, URLSearchParams, getComputedStyle: () => ({}),
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     InputEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     location: new URL('https://gemini.google.com/u/2/app?hl=en'),
     Date: { now: () => now },
@@ -137,6 +139,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       assert.equal(options.redirect, 'error');
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
+        assert.equal(url.searchParams.get('models'), '1');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
         if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
       } else {
@@ -221,7 +224,7 @@ test('首轮聚焦后档位变化、写入后选择器消失均拒发，保留�
   }
 });
 
-test('工具回传前变档或换页后重置为自动，不写入、不发送、不代选', async () => {
+test('没有已核验的工具接续标记或已换页时，原入口不代选', async () => {
   for (const fresh of [false, true]) {
     const p = page();
     ask(p);
@@ -405,4 +408,95 @@ test('网页将引用渲染成裸 JSON 时仍保留引用边界', async () => {
   const text = p.events.find(e => e.behaviour === 'message_completed').finalText;
   assert.ok(text.includes(marker));
   assert.throws(() => JSON.parse(text));
+});
+
+// 菜单与思考等级子菜单分别挂在页面浮层上，只通过无障碍名称关联。
+function withMenus(p, { duplicate, draft, wrong, cancel } = {}) {
+  const [trigger] = p.modelButtons;
+  const selections = p.selections = [];
+  const menu = (parent, items) => {
+    const root = { ...trigger, getAttribute: key => key === 'aria-label' ? parent.getAttribute(key) : null,
+      querySelectorAll: () => items };
+    for (const item of items) item.closest = sel => sel === '[role="menu"]' ? root : null;
+    return root;
+  };
+  const option = (name, apply) => ({ ...trigger, getAttribute: key => key === 'aria-label' ? name : null,
+    focus() {}, click() { selections.push(name); p.menus = []; apply(); } });
+  trigger.click = () => {
+    const choices = ['Hydrogen', 'Neon', 'Carbon'].map(name => option('4 ' + name, () => { p.model = name; }));
+    if (duplicate) choices.push(choices[1]);
+    const [family, level = '低'] = p.model.split(' ');
+    if (family !== '自动') {
+      const submenu = option('思考等级 ' + level, () => assert.fail());
+      submenu.dispatchEvent = event => {
+        assert.equal(event.key, 'ArrowRight');
+        p.menus.push(menu(submenu, ['低', '中', '高'].map(value => option(value, () => {
+          p.model = wrong ? '自动' : family + (value === '低' ? '' : ' ' + value);
+        }))));
+      };
+      choices.push(submenu);
+    }
+    p.menus = cancel ? [] : [menu(trigger, choices)];
+    if (draft) p.editor.innerText = '本人草稿  ';
+    if (cancel) p.enqueue('stop_response', 10);
+  };
+  return p;
+}
+
+test('机主指定三种模型和三档强度，选定并复核后才写入发送', async () => {
+  for (const family of ['Hydrogen', 'Neon', 'Carbon']) {
+    for (const [effort, suffix] of [['low', ''], ['medium', ' 中'], ['high', ' 高']]) {
+      const p = withMenus(page());
+      p.model = '自动';
+      const webTarget = { model: 'gemini-web-' + family.toLowerCase(), effort };
+      p.enqueue('new_chat', 1, { webTarget });
+      p.enqueue('prompt', 2, { text: 'read' });
+      p.enqueue('start_completion', 3, { webTarget });
+      p.connect();
+      await p.until(() => p.sent.length);
+      assert.equal(p.model, family + suffix);
+      assert.deepEqual(p.sent, ['read']);
+      assert.equal(p.inputs.length, 1);
+    }
+  }
+});
+
+test('原入口首答后退回自动，只有同页匹配的工具结果可恢复连接时的档位', async () => {
+  for (const after of ['自动', 'Carbon 高']) {
+    const p = withMenus(page());
+    ask(p);
+    await p.until(() => p.sent.length);
+    p.reply(marker);
+    p.model = after;
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+    p.enqueue('prompt', 5, { text: 'patch\n  a\n\ncontext' });
+    p.enqueue('start_completion', 6, { toolContinuation: true });
+    await p.until(() => p.sent.length === 2 || p.events.some(e => e.behaviour === 'error'));
+    if (after === '自动') {
+      assert.deepEqual(p.selections, ['4 Neon', '高']);
+      assert.equal(p.model, 'Neon 高');
+      assert.equal(p.sent[1], 'patch\n  a\n\ncontext');
+      p.reply('最终答复');
+      await p.until(() => p.events.some(e => e.behaviour === 'message_completed' && e.finalText === '最终答复'));
+    } else {
+      assert.deepEqual(p.selections, []);
+      assert.equal(p.inputs.length, 1);
+    }
+  }
+});
+
+test('菜单歧义、出现草稿、选档未生效、取消或目标非法时不写入、不点击发送', async () => {
+  for (const fault of ['duplicate', 'draft', 'wrong', 'cancel', 'invalid']) {
+    const p = withMenus(page(), { [fault]: true });
+    p.model = '自动';
+    p.enqueue('prompt', 1, { text: 'read' });
+    p.enqueue('start_completion', 2, { webTarget: { model: 'gemini-web-neon', effort: fault === 'invalid' ? 'max' : 'high' } });
+    p.connect();
+    await p.until(() => fault === 'cancel' ? p.clock() >= 8000 : p.events.some(e => e.behaviour === 'error'));
+    assert.equal(p.editor.innerText, fault === 'draft' ? '本人草稿  ' : '');
+    assert.equal(p.inputs.length, 0);
+    assert.deepEqual(p.sent, []);
+    if (fault !== 'wrong') assert.deepEqual(p.selections, []);
+    else assert.deepEqual(p.selections, ['4 Neon', '高']);
+  }
 });

@@ -23,15 +23,35 @@ if (start < 0 || end <= start || turn <= end || finish <= turn || listen <= fini
 // 单轮替换上游的多轮思考、宽松标记解析和自动追问，保留原有会话和 OpenAI 输出。
 // 在上游延迟发送的等待点之后再次确认客户端没有取消。
 const managed = source.slice(end, turn)
+  // 模型和强度只随当前请求交给网页，不拼入正文，也不启用上游的多次生成。
+  .replace('const abortState = { aborted: false };', `
+    const webTarget = model === "gemini-web" ? undefined : { model, effort: reasoning_effort };
+    const abortState = { aborted: false, webTarget, toolContinuation: false };
+  `)
+  .replace('if (!isEphemeral && shouldOpenGhostChat) {', `
+    if (isContinuation && ghostSession?.pendingCalls &&
+        (ghostSession.webTarget?.model !== webTarget?.model || ghostSession.webTarget?.effort !== webTarget?.effort))
+      throw Error("网页工具续轮档位不匹配");
+    abortState.toolContinuation = Boolean(req.body.codaOwner && isContinuation && ghostSession?.pendingCalls);
+    if (!isEphemeral && shouldOpenGhostChat) {
+  `)
+  .replaceAll('performAction("new_chat")', 'performAction("new_chat", { webTarget: abortState.webTarget })')
   .replace('await performAction("prompt",', 'if (abortState.aborted) throw Error("Cancelled"); await performAction("prompt",')
-  .replace('performAction("start_completion",', 'if (abortState.aborted) return onTurnError(); performAction("start_completion",') + `
+  // 只有通过标签、历史和完整工具 ID 校验的续轮才保留上一轮 pendingCalls。
+  // 新建对话会重建 ghostSession。不要从网页文本推断是否需要接续工具。
+  .replace('performAction("start_completion", {},',
+    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, toolContinuation: abortState.toolContinuation },') + `
     const fullReasoningAccumulated = "";
     const { toolCalls, cleanText } = await runTurn(runSingleGeminiTurn, {
       prompt, files, schema: formatToolsSchema(req.body.tools), isContinuation,
       messages: req.body.messages, abortState, emitContent
     });
     if (abortState.aborted) return;
-    if (ghostSession) ghostSession.pendingCalls = session.pendingCalls(req.body.messages, toolCalls);
+    if (ghostSession) {
+      ghostSession.pendingCalls = session.pendingCalls(req.body.messages, toolCalls);
+      ghostSession.webTarget = webTarget;
+      ghostSession.codaOwner = req.body.codaOwner === true;
+    }
   ` + source.slice(finish, listen)
   .replace('releaseBridgeLock();', `
     outbox = outbox.filter(action => action.command === "stop_response");
@@ -71,7 +91,8 @@ const server = createServer((req, res) => {
     if (origin && origin !== 'https://gemini.google.com' && !/^(chrome|moz)-extension:\/\//.test(origin)) return reject();
     if (req.method === 'GET' && url.startsWith('/bridge/poll?')) {
       const params = new URLSearchParams(url.slice(url.indexOf('?') + 1));
-      if (params.get('coda') !== '1' || !params.get('tab') || params.get('top') !== '1' ||
+      // 旧脚本会忽略指定档位，不能让它领取任务。
+      if (params.get('coda') !== '1' || params.get('models') !== '1' || !params.get('tab') || params.get('top') !== '1' ||
           !params.get('href')?.startsWith('https://gemini.google.com/')) return reject();
       if (bridge.busy()) params.delete('claim');
       req.url = '/bridge/poll?' + params;

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
+import manifest from '../../../plugins/gemini-bridge/package.json' with { type: 'json' };
 import { activate, deactivate } from '../../../plugins/gemini-bridge/main.mjs';
 import { prepare, revision } from '../../../plugins/gemini-bridge/scripts/source.mjs';
 
@@ -30,7 +31,8 @@ function fakeChild() {
 test('托管模式优先，异常退出后恢复，切回外置或停用后不再重启', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const children = [];
-  let change, url;
+  let change;
+  const urls = new Map();
   const settings = { 'gemini-bridge.managed': true, 'gemini-bridge.enabled': true };
   const coda = {
     spawn(command, args) {
@@ -41,14 +43,21 @@ test('托管模式优先，异常退出后恢复，切回外置或停用后不�
       return child;
     },
     settings: { get: async () => settings, onChange(cb) { change = cb; return { dispose() {} }; } },
-    modelServices: { registerLocal(_, data) { url = data.url; return { dispose() { url = null; } }; } },
+    modelServices: { registerLocal(id, data) { urls.set(id, data.url); return { dispose() { urls.delete(id); } }; } },
   };
   t.after(deactivate);
   await activate(coda);
   assert.equal(children.length, 1);
-  const managed = url;
+  const managed = urls.get('openai');
+  const owner = urls.get('webchat');
+  assert.equal(manifest.contributes.modelProviders.find(p => p.id === 'webchat').ownerOnly, true);
+  assert.equal(manifest.contributes.modelProviders.find(p => p.id === 'webchat').scope, 'local');
+  assert.equal(manifest.contributes.modelProviders.find(p => p.id === 'openai').ownerOnly, undefined);
+  assert.equal(new URL(owner).origin, new URL(managed).origin);
+  assert.match(new URL(owner).pathname, /^\/webchat\/[a-f0-9-]{36}\/v1$/);
+  assert.notEqual(owner.split('/').at(-2), managed.split('/').at(-2));
   // 尚未收到本轮的就绪信号时，不直接连端口上可能存在的其他服务。
-  assert.equal((await fetch(url + '/models')).status, 503);
+  for (const url of urls.values()) assert.equal((await fetch(url + '/models')).status, 503);
   children[0].stdout.write('/' + randomUUID() + '\n');
   await change(settings);
   assert.equal(children.length, 1);
@@ -56,12 +65,14 @@ test('托管模式优先，异常退出后恢复，切回外置或停用后不�
   await children[0].exited;
   t.mock.timers.tick(1000);
   assert.equal(children.length, 2);
-  assert.equal(url, managed);
+  assert.equal(urls.get('openai'), managed);
+  assert.equal(urls.get('webchat'), owner);
   await change({ 'gemini-bridge.enabled': true });
-  assert.notEqual(url, managed);
+  assert.notEqual(urls.get('openai'), managed);
+  assert.equal(urls.has('webchat'), false);
   assert.ok(children[1].stdout.writableEnded);
   await change({});
-  assert.equal(url, null);
+  assert.equal(urls.size, 0);
   t.mock.timers.tick(60_000);
   assert.equal(children.length, 2);
 });
