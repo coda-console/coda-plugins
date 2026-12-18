@@ -3,22 +3,27 @@
 // each a cold `layer-lend run`, the second resuming the first. No real model, keychain or ~/.claude.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { text } from 'node:stream/consumers';
-import { layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { runLend } from '../../../plugins/claude/agent/lend.mjs';
+import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
+import { GUEST_HOME, claudeDescriptor, layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
 import { resolveFrom } from '../plugin.mjs';
 import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
 const root = '/private/tmp/claude-lend-repo';
+const mainModel = 'claude-sonnet-4-6';
 
 async function listen(t, handle) {
   const server = createServer(handle);
@@ -29,25 +34,38 @@ async function listen(t, handle) {
 
 const skip = !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录';
 
-async function fixture(t) {
+async function fixture(t, subscriptionType) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), 'claude-layer-e2e-')));
   t.after(() => rm(scratch, { recursive: true, force: true }));
-  const requests = [];
-  const model = await listen(t, async (request, response) => {
+  const requests = [], replies = [];
+  async function handle(request, response) {
     const body = await text(request);
+    const json = data => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    if (request.url.startsWith('/api/claude_code/settings')) return json({ uuid: 'synthetic', checksum: 'synthetic', settings: { disableAllHooks: true } });
+    if (request.url.startsWith('/api/claude_code/policy_limits')) return json({ restrictions: {}, compliance_taints: [] });
+    if (request.url.startsWith('/api/oauth/profile')) return json({ account: { uuid: '11111111-1111-4111-8111-111111111111', email: 'test@example.com' },
+      organization: { uuid: '22222222-2222-4222-8222-222222222222', name: 'Synthetic', organization_type: 'claude_' + subscriptionType } });
     if (!request.url.startsWith('/v1/messages') || request.url.includes('count_tokens')) return response.end('{}');
     const payload = JSON.parse(body);
-    requests.push({ payload, headers: request.headers });
+    // Title generation uses a different model and must not consume scripted tool calls.
+    const tool = payload.model === mainModel && replies.shift();
+    requests.push({ payload, headers: request.headers, content: project.content('note.txt') });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
-    event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
-    event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'DONE_' + requests.length } });
+    event('message_start', { message: { id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+    if (tool) {
+      event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: tool.id, name: tool.name, input: {} } });
+      event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) } });
+    } else {
+      event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+      event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'DONE_' + requests.length } });
+    }
     event('content_block_stop', { index: 0 });
-    event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } });
+    event('message_delta', { delta: { stop_reason: tool ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } });
     event('message_stop', {});
     response.end();
-  });
+  }
+  const model = subscriptionType ? undefined : await listen(t, handle);
   // The controller (Core's callback root, no tools here) and the project machine's files with its facts.
   const project = await fakeProject(t, { 'README.md': 'synthetic\n', 'src/index.js': 'export default 1\n' });
   const facts = { root, platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' };
@@ -73,15 +91,144 @@ async function fixture(t) {
   const layer = {
     CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
   };
-  return { scratch, home, directory, model, callback, layer, requests, project };
+  return { scratch, home, directory, model, callback, layer, requests, project, handle, replies };
 }
 
 async function firstAudit(directory) {
   const runs = join(directory, 'claude-private', 'layer');
   const [run] = await readdir(runs);
   const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
-  return audit.trim().split('\n').map(JSON.parse);
+  // At SDK initialization the guest can still be appending another event.
+  return audit.split('\n').slice(0, -1).map(JSON.parse);
 }
+
+// Keep the first-party API origin (a custom ANTHROPIC_BASE_URL skips managed settings).
+// Use the plugin's descriptor and credential adapter, overriding network policy only in the test.
+async function sdkFixture(t, subscriptionType, tools = []) {
+  const { query } = await import(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk'));
+  const f = await fixture(t, subscriptionType);
+  const layout = await privateLayout({ HOME: f.home }, f.directory);
+  const host = 'api.anthropic.com';
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=' + host, '-addext', 'subjectAltName=DNS:' + host, '-keyout', 'key', '-out', 'ca.pem'],
+    { cwd: f.scratch, stdio: 'pipe' });
+  const tlsRoots = join(f.scratch, 'ca.pem');
+  const cert = await readFile(tlsRoots, 'utf8');
+  const server = createHttpsServer({ key: await readFile(join(f.scratch, 'key')), cert }, f.handle);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const tcp = { [host + ':443']: '127.0.0.1:' + server.address().port };
+  // Avoid the detached telemetry uploader while keeping settings, policy and profile requests enabled.
+  const env = { ...layout.env, USER: 'lender', SHELL: '/bin/bash', DISABLE_TELEMETRY: '1',
+    DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
+
+  async function turn(content, resume) {
+    const input = new PassThrough(), output = new PassThrough(), stop = new AbortController();
+    const child = Object.assign(new EventEmitter(), { stdin: input, stdout: output, kill: () => stop.abort(), exitCode: null, signalCode: null });
+    let exited;
+    function spawnClaudeCodeProcess(launch) {
+      const descriptor = claudeDescriptor(launch, env.HOME);
+      descriptor.network = { tcp, tlsRoots, tcpDefault: 'deny' };
+      descriptor.home.files = { 'ca.pem': cert };
+      descriptor.harness.env.NODE_EXTRA_CA_CERTS = GUEST_HOME + '/ca.pem';
+      exited = runLend({ descriptor, idle: () => false, ...lendAuth(env, process.stderr, syntheticLogin(subscriptionType)) }, {
+        manifest: layerManifest(f.layer), directory: dirname(env.HOME), callback: f.callback,
+        input, output, signal: stop.signal, onLog: log => t.diagnostic(log.message),
+      }).then(({ code, signal }) => {
+        output.end();
+        child.exitCode = code;
+        child.emit('exit', code, signal);
+      });
+      return child;
+    }
+    const prompt = new PassThrough({ objectMode: true });
+    const q = query({ prompt, options: { env, cwd: layout.cwd, model: mainModel, resume,
+      tools, allowedTools: tools, permissionMode: 'dontAsk', settingSources: [], spawnClaudeCodeProcess,
+      extraArgs: { 'strict-mcp-config': null, 'disable-slash-commands': null } } });
+    let result, startup;
+    try {
+      await q.initializationResult();
+      if (!resume) startup = await firstAudit(f.directory);
+      prompt.end({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: resume ?? '' });
+      for await (const msg of q) if (msg.type === 'result') result = msg;
+    } finally {
+      q.close();
+      await exited;
+    }
+    assert.equal(child.exitCode, 0);
+    assert.equal(result?.subtype, 'success', JSON.stringify(result));
+    return { id: result.session_id, startup };
+  }
+  return { ...f, turn, config: env.CLAUDE_CONFIG_DIR };
+}
+
+function syntheticLogin(subscriptionType) {
+  return async args => {
+    assert.equal(args[0], 'find-generic-password');
+    return JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-original', refreshToken: 'synthetic-refresh',
+      expiresAt: Date.now() + 3600000, scopes: ['user:inference', 'user:profile'], subscriptionType, rateLimitTier: 'default_claude_ai' } });
+  };
+}
+
+test('Claude Code in Layer: remote settings before SDK prompt', { skip, timeout: 300_000 }, async t => {
+  const { turn, requests } = await sdkFixture(t, 'team');
+  const { id, startup } = await turn('first prompt');
+  const ops = startup.filter(e => e.target === '.claude/remote-settings.json' && e.result === 'allow').map(e => e.op);
+  let previous = -1;
+  for (const op of ['home-pwrite', 'home-truncate', 'home-fdatasync']) {
+    previous = ops.indexOf(op, previous + 1);
+    assert.ok(previous >= 0, '覆盖缺失：握手时 remote-settings.json 操作 ' + ops.join(' '));
+  }
+  assert.equal((await turn('second prompt', id)).id, id);
+  const rounds = requests.filter(r => r.payload.model === mainModel);
+  assert.equal(rounds.length, 2);
+  for (const { headers } of rounds) assert.equal(headers.authorization, 'Bearer synthetic-original');
+  assert.match(JSON.stringify(rounds[1].payload.messages), /first prompt.*DONE_\d+.*second prompt/);
+});
+
+// Pro keeps this regression independent of the team settings cache on older HVF releases.
+test('Claude Code in Layer: built-in Write/Edit commit before fsync returns and resume after a cold start', { skip, timeout: 300_000 }, async t => {
+  const { turn, requests, replies, project, directory, config } = await sdkFixture(t, 'pro', ['Write', 'Edit']);
+  const file_path = root + '/note.txt';
+  replies.push({ id: 'write', name: 'Write', input: { file_path, content: 'before\n' } },
+    { id: 'edit', name: 'Edit', input: { file_path, old_string: 'before', new_string: 'after' } });
+  const { id } = await turn('create and edit');
+  const audit = await firstAudit(directory);
+  const replacements = project.calls.filter(c => c.op === 'rename' && c.to === 'note.txt');
+  assert.equal(replacements.length, 2);
+  for (const { from } of replacements) {
+    const ops = audit.filter(e => e.target === from && e.result === 'allow').map(e => e.op);
+    assert.match(ops.join(' '), /mount-write .*mount-commit mount-fsync .*mount-close/);
+  }
+  // Observe the project at each tool result, before the next model response can change it.
+  const rounds = requests.filter(r => r.payload.model === mainModel);
+  assert.deepEqual(rounds.slice(1).map(r => r.content), ['before\n', 'after\n']);
+  assert.equal(project.content('note.txt'), 'after\n');
+
+  // Reject the same staged file on close too, if Layer retries the failed sync.
+  project.hold = (op, { path }) => {
+    if (op === 'commit' && path.startsWith('fail.txt.tmp.')) throw refusal('EIO');
+  };
+  replies.push({ id: 'fail', name: 'Write', input: { file_path: root + '/fail.txt', content: 'oops' } });
+  assert.equal((await turn('write with failure', id)).id, id);
+  assert.ok(project.calls.some(c => c.op === 'commit' && c.path.startsWith('fail.txt.tmp.')));
+  assert.equal(project.content('fail.txt'), undefined);
+  assert.equal(project.content('note.txt'), 'after\n');
+  const resumed = requests.filter(r => r.payload.model === mainModel)[rounds.length];
+  assert.match(JSON.stringify(resumed.payload.messages), /create and edit.*"tool_use_id":"write".*"tool_use_id":"edit".*write with failure/);
+
+  const history = join(config, 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl');
+  const rows = (await readFile(history, 'utf8')).trim().split('\n').map(JSON.parse).filter(r => ['assistant', 'user'].includes(r.type));
+  assert.ok(rows.every(r => r.sessionId === id));
+  const blocks = rows.flatMap(r => r.message.content);
+  assert.deepEqual(blocks.filter(b => typeof b === 'string'), ['create and edit', 'write with failure']);
+  assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => [b.id, b.name]), [['write', 'Write'], ['edit', 'Edit'], ['fail', 'Write']]);
+  const results = blocks.filter(b => b.type === 'tool_result');
+  assert.deepEqual(results.map(b => [b.tool_use_id, !!b.is_error]), [['write', false], ['edit', false], ['fail', true]]);
+  assert.match(results[2].content, /EIO: .*fsync/);
+  assert.match(blocks.at(-1).text, /^DONE_\d+$/);
+});
 
 // Run the CLI directly over transparent stdio, so SDK initialization and HTTP MCP are not prerequisites for testing login.
 test('Claude Code in Layer gets the lender OAuth token through guest security', { skip, timeout: 150_000 }, async t => {
@@ -92,11 +239,7 @@ test('Claude Code in Layer gets the lender OAuth token through guest security', 
   const env = { ...layout.env, USER: 'lender', SHELL: '/bin/bash', ANTHROPIC_BASE_URL: model,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
   const child = lendProcess({ command, args, env }, { manifest: layerManifest(layer), callback, home: layout.env.HOME,
-    async security(args) {
-      assert.equal(args[0], 'find-generic-password');
-      return JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-original', refreshToken: 'synthetic-refresh',
-        expiresAt: Date.now() + 3600000, scopes: ['user:inference', 'user:profile'], subscriptionType: 'pro', rateLimitTier: 'default_claude_ai' } });
-    } });
+    security: syntheticLogin('pro') });
   t.after(() => child.kill());
   const exited = once(child, 'exit');
   const lines = createInterface({ input: child.stdout });
