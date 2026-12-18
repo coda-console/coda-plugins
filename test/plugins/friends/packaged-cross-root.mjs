@@ -1485,7 +1485,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(native.location.pendingCount(d.friends), 0);
 
     // B ends locate itself: checkArrival, then its proof is spent before any disclosure. This build has no handoff
-    // to the worker in another process, so B stops there and nothing reaches A or the worker.
+    // to the worker in another process, so B answers unsupported there and nothing reaches A or the worker.
     const iat = Date.now();
     const locate = { ...vectors.locate, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
       audience: b.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
@@ -1497,7 +1497,9 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     const spent = t.mock.method(b.service.actionContexts, 'consumeDiscovery');
     const answer = t.mock.method(d.service.packagedAccess.wire, 'checkReply');
     const reply = await signedPost(d, streamPath({ kind: records.host.name, id: d.id }, 'start-discovery'), codec.canonical(locate));
-    assert.notEqual(reply.status, 200);
+    assert.equal(reply.status, 501);
+    assert.deepEqual(codec.decode('Failure', Buffer.from(await reply.arrayBuffer())),
+      { v: 1, profile: DISCOVERY, error: 'unsupported', effects: 'none' });
     assert.equal(arrival.mock.callCount(), 1);
     assert.ifError(arrival.mock.calls[0].error);
     assert.deepEqual(spent.mock.calls.map(call => [call.arguments[0].proofId, call.arguments[0].audience]), [[locate.proofId, b.key]]);
