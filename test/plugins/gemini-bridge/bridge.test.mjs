@@ -52,7 +52,8 @@ async function setup(t, respond, enabled = true) {
 }
 
 test('默认关闭，本机启用后 Pi 只发现文本模型，关闭撤销地址', async t => {
-  assert.equal(manifest.private, true);
+  assert.equal(manifest.publishConfig.access, 'public');
+  assert.notEqual(manifest.private, true);
   assert.equal(manifest.contributes.configuration.properties['gemini-bridge.enabled'].default, false);
   assert.equal(manifest.contributes.modelProviders[0].scope, 'local');
   const app = await setup(t, null, false);
