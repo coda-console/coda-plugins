@@ -10,7 +10,7 @@ export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTIN
   return { ...manifest, snapshot: settings['antigravity.idleSnapshot'] !== false };
 }
 
-export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, profile } = {}) {
+export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, requestProjectRoot = false, profile } = {}) {
   const { executable, argv, env, view, exec } = policy;
   const descriptor = {
     schema: 'lend@1', name: 'Antigravity', requires: ['credentials', ...catalog ? [] : ['workspace', 'idle-snapshot'], 'credential-writeback'],
@@ -26,5 +26,5 @@ export function antigravityAdapter({ source = agyTool(), storage, report, modelP
     credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true }],
   };
   // agy answers session/prompt only at the end of the turn, tracked by lend.mjs.
-  return { descriptor, ...lendAuth(storage, report), idle: () => !catalog && snapshot };
+  return { descriptor, requestProjectRoot: !catalog && requestProjectRoot, ...lendAuth(storage, report), idle: () => !catalog && snapshot };
 }

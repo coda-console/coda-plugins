@@ -21,7 +21,8 @@ const snapshot = manifest.snapshot && !await lstat(join(directory, UNBOUND)).cat
 const profile = given ? JSON.parse(await readFile(given, 'utf8')) : undefined;
 const storage = token ? { tokenFile: token } : undefined;
 let fault;
-const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; } });
+const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; },
+  requestProjectRoot: !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Set();
 const output = new PassThrough();

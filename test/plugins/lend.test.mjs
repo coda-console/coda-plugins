@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
-import { projectInstructions, runLend } from '../../plugins/antigravity/agent/lend.mjs';
+import { runLend } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
 import { codexAdapter, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
@@ -34,6 +34,7 @@ async function release(t, steps = [], options = {}) {
   await writeFile(join(directory, 'package.json'), JSON.stringify({ name, type: 'module' }));
   const binary = join(directory, 'layer-lend'), path = join(directory, 'manifest.json');
   const file = '#!' + process.execPath + '\nwriteFileSync(new URL("started", import.meta.url), "yes");\n'
+    + (options.versionError ? 'if (process.argv[2] === "version") process.exit(1);\n' : '')
     + await readFile(new URL('../fixtures/fake-layer-lend.mjs', import.meta.url));
   const layer = '#!/bin/sh\n: > "${0%/*}/started"\nexit 0\n';
   await writeFile(binary, file, { mode: 0o700 });
@@ -98,31 +99,80 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   });
 });
 
-test('Antigravity and Codex omit missing project facts and never describe a fallback mount as the project root', () => {
-  assert.equal(projectInstructions(), '');
-  const fallback = { aligned: false, root: '/workspace/view/ws', fallbackReason: '提供方未返回 projectEnvironment' };
-  assert.equal(projectInstructions(fallback), '');
-  assert.equal(projectInstructions({ ...fallback, platform: 'linux', shell: '/bin/sh' }),
-    '本会话的文件操作和命令都在项目机上执行（linux，shell：/bin/sh）。');
+const workspaceHint = '原生文件工具只能访问工作区。读取工作区外的文件请用 cat、head 等命令。';
+const wholeHint = '原生文件工具可访问项目机上的任意路径。';
+const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback', 'project-root'] } };
+
+test('project instructions omit absent environments and describe the actual file scope', async () => {
+  for (const plugin of ['antigravity', 'claude', 'codex']) {
+    const { projectInstructions } = await import(`../../plugins/${plugin}/agent/lend.mjs`);
+    assert.equal(projectInstructions(), '');
+    const project = { aligned: true, root: '/repo' };
+    assert.equal(projectInstructions(project), '命令在项目机上执行，工作区：/repo。' + workspaceHint);
+    assert.equal(projectInstructions({ ...project, fileScope: 'project-root' }), '命令在项目机上执行，工作区：/repo。' + wholeHint);
+    const fallback = { aligned: false, root: '/workspace/view/ws' };
+    assert.equal(projectInstructions(fallback), '命令在项目机上执行。' + workspaceHint);
+    assert.equal(projectInstructions({ ...fallback, fileScope: 'unknown', platform: 'linux', shell: '/bin/sh' }),
+      '命令在项目机上执行（linux，shell：/bin/sh）。' + workspaceHint);
+  }
 });
 
-test('Antigravity appends the running environment after existing instructions on new, load and resume', async t => {
-  const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机' };
-  const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }]);
+function isolated(f, env = {}) {
   const { path, sha256 } = f.launch.manifest;
-  const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
+  return promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 }),
-    CODA_TOOLS: JSON.stringify({ agy: source }), CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+    CODA_TOOLS: JSON.stringify({ agy: source }), CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback, ...env,
   } });
+}
+
+for (const [name, options, reason = '出借运行器与插件版本不匹配'] of [
+  ['failed version query', { versionError: true }, '无法查询出借运行器版本'],
+  ['other protocol', { version: { ...supported.version, protocols: ['lend@2'] } }],
+  ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }],
+  ['invalid features', { version: { features: 'project-root' } }],
+  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }],
+]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
+  const f = await release(t, [running], options);
+  await assert.rejects(isolated(f), { code: 1, stderr: reason + '\n' });
+  await assert.rejects(f.descriptor(), { code: 'ENOENT' });
+});
+
+for (const [name, options, env] of [
+  ['old runner', {}],
+  ['packaged', supported, { CODA_AGENT_POLICY: 'packaged' }],
+  ['sealed', supported, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
+  ['offline profile', supported, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
+]) test(`Antigravity keeps the original descriptor for ${name}`, async t => {
+  const f = await release(t, [running], options);
+  await isolated(f, env);
+  assert.deepEqual(await f.descriptor(), agy().descriptor);
+});
+
+test('Antigravity catalog never asks for project files', async t => {
+  const f = await release(t, [running], supported);
+  const adapter = antigravityAdapter({ source, catalog: true, requestProjectRoot: true });
+  assert.equal((await runLend(adapter, f.launch)).code, 0);
+  const descriptor = await f.descriptor();
+  assert.deepEqual(descriptor.requires, ['credentials', 'credential-writeback']);
+  assert.ok(!('projectRoot' in descriptor));
+});
+
+for (const fileScope of ['project-root', undefined]) test(`Antigravity requests project-root but tells new, load and resume the actual scope (${fileScope ?? 'workspace'})`, async t => {
+  const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机', fileScope };
+  const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }], supported);
+  const entry = isolated(f);
   const methods = ['session/new', 'session/load', 'session/resume'];
   const params = { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'Coda' }] },
     _meta: { antigravity: { systemPrompt: { append: 'agy' } } } };
   entry.child.stdin.end(methods.map((method, id) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n').join(''));
   const messages = (await entry).stdout.trim().split('\n').map(JSON.parse);
+  const { descriptor } = agy();
+  assert.deepEqual(await f.descriptor(), { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true });
   assert.deepEqual(messages.map(m => m.method), methods);
   for (const { params } of messages) {
     assert.equal(params.systemPrompt, undefined);
-    assert.equal(params._meta.antigravity.systemPrompt.append, 'agy\n\nCoda\n\n本会话的文件操作和命令都在构建机上执行（shell：/bin/bash），工作区：/home/u/repo。');
+    assert.equal(params._meta.antigravity.systemPrompt.append,
+      'agy\n\nCoda\n\n命令在构建机上执行（shell：/bin/bash），工作区：/home/u/repo。' + (fileScope ? wholeHint : workspaceHint));
   }
 });
 

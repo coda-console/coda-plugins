@@ -31,13 +31,13 @@ const options = { skip: !release && '需要 LEND_E2E_RELEASE 指向 HVF 发布�
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNgZGJmYWVj5+BkgLMAAyAAW0bHO2sAAAAASUVORK5CYII=';
 const linux = { machineName: '构建机', platform: 'linux', osVersion: 'Ubuntu 24.04', loginShell: '/bin/bash', root: '/home/u/repo' };
-const sentence = '本会话的文件操作和命令都在构建机上执行（linux Ubuntu 24.04，shell：/bin/bash），工作区：/home/u/repo。';
+const sentence = '命令在构建机上执行（linux Ubuntu 24.04，shell：/bin/bash），工作区：/home/u/repo。';
 
 function checkInstructions(t, body, environment) {
   const sent = JSON.stringify(body);
-  if (!environment) return assert.doesNotMatch(sent, /本会话的文件操作和命令/);
-  assert.ok(sent.includes(sentence));
-  t.diagnostic(sent.match(/本会话的文件操作和命令[^。]+。/)[0]);
+  assert.ok(sent.includes(environment ? sentence : '命令在项目机上执行。'));
+  assert.match(sent, /原生文件工具只能访问工作区/);
+  t.diagnostic(sent.match(/命令在[^。]+。/)[0]);
 }
 
 async function fixture(t, environment) {
