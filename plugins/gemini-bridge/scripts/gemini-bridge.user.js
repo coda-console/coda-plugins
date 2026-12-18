@@ -1,0 +1,309 @@
+// ==UserScript==
+// @name         Coda Gemini Bridge
+// @namespace    https://github.com/coda-console/coda-plugins
+// @version      0.2.1
+// @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
+// @license      MIT
+// @match        https://gemini.google.com/*
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  if (window.top !== window || location.origin !== 'https://gemini.google.com') return;
+
+  const account = () => location.pathname.match(/^\/(?:u\/\d+\/)?app(?:\/|$)/)?.[0].replace(/\/$/, '');
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const visible = el => el.getClientRects().length && !el.closest('[hidden],[aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden';
+  const all = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
+  const label = el => el.getAttribute('aria-label')?.trim() || el.innerText?.trim() || '';
+  const enabled = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  const editor = () => all(document, 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]').at(-1);
+  const buttons = 'button, [role="button"], a[aria-label], a[data-test-id="new-chat-button"]';
+  const sendLabel = /^(?:send message|发送消息|傳送訊息|送出訊息)$/i;
+  const stopLabel = /^(?:stop(?: generating| response| generation| responding)?|cancel response|停止(?:生成|回答|回复|回覆|回應|生成回答)?|取消生成)$/i;
+  const temporaryOn = /^(?:turn on temporary chat|开启临时对话|開啟臨時對話|开启临时聊天|開啟臨時聊天)$/i;
+  const temporaryOff = /^(?:turn off temporary chat|关闭临时对话|關閉臨時對話|关闭临时聊天|關閉臨時聊天)$/i;
+  const newChat = /^(?:new chat|new conversation|发起新对话|發起新對話|新建对话|新增對話)$/i;
+
+  function composerButton(pattern) {
+    const input = editor();
+    const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
+    const candidates = all(document, buttons).filter(el => enabled(el) && pattern.test(label(el)));
+    return candidates.find(el => area?.contains(el)) || (candidates.length === 1 ? candidates[0] : undefined);
+  }
+
+  function temporary() {
+    if (all(document, buttons).some(el => temporaryOff.test(label(el)))) return true;
+    // 发送后切换按钮会变成顶部的临时对话标题。
+    return all(document, 'header, [role="banner"], h1, h2, [class*="temp-chat"], [class*="temporary"], [data-test-id*="temporary"], .conversation-title, .top-bar-actions, mat-toolbar, [class*="top-bar"] span, [class*="title"]')
+      .some(el => !el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]') &&
+        /^(temporary chat|临时对话|臨時對話|临时聊天|臨時聊天)$/i.test(el.innerText?.trim()));
+  }
+
+  function replies() {
+    const nodes = all(document, 'model-response, [data-test-id="model-response"], [data-message-author-role="assistant"], [role="group"][aria-label="Gemini"], [role="group"][aria-label^="Gemini (turn "]');
+    return nodes.length ? nodes : all(document, 'message-content, .model-response-text, .markdown')
+      .filter(el => !el.closest('user-query, [contenteditable="true"], nav, aside'));
+  }
+
+  function readReply(node) {
+    const body = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
+      .find(el => el.innerText?.trim()) || node;
+    // 仅取可见正文，去掉操作栏和思考面板。保留单行工具标记、段落和代码换行。
+    if (body.matches('message-content, .markdown, .model-response-text') &&
+        !body.querySelector('button, [role="toolbar"], model-thoughts')) return body.innerText.trim();
+    const pieces = [];
+    function walk(el) {
+      if (el.nodeType === 3) { pieces.push(el.nodeValue); return; }
+      if (!visible(el) || el.matches('button, [role="button"], [role="toolbar"], model-thoughts, script, style, svg, mat-icon, message-actions, [data-test-id*="thought"]')) return;
+      for (const child of el.childNodes) if (child.nodeType === 1 || child.nodeType === 3) walk(child);
+      if (el.matches('br, p, pre, li, div, tr, h1, h2, h3') && pieces.at(-1) !== '\n') pieces.push('\n');
+    }
+    walk(body);
+    return pieces.join('').trim();
+  }
+
+  function snapshot() {
+    return new Map(replies().map(node => [node, readReply(node)]));
+  }
+
+  function blank() {
+    return !all(document, 'user-query').length && !replies().some(node => readReply(node));
+  }
+
+  function response(before) {
+    const node = replies().at(-1);
+    if (!node) return;
+    const text = readReply(node);
+    // 新节点可以合法地给出与上轮完全相同的答案。复用旧节点则必须观察到变化。
+    if (!text || before.get(node) === text) return;
+    const area = node.closest('model-response, .conversation-container, [data-test-id="model-response"]') || node;
+    const done = all(area, 'message-actions, [role="toolbar"], button')
+      .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
+    return { text, done };
+  }
+
+  function ensureEmpty(input) {
+    if (!input || input.innerText.trim() ||
+        all(document, 'button[aria-label]').some(el => /^(remove (file|attachment|“)|移除“|移除附件)/i.test(label(el))))
+      throw Error('请先清空草稿或附件');
+  }
+
+  function write(input, text) {
+    ensureEmpty(input);
+    input.focus();
+    // Chromium 的 insertText 会为连续换行多生成空段。只允许脚本自己构造的换行标签。
+    const html = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+      .replace(/\r\n?|\n/g, '<br>');
+    if (!document.execCommand('insertHTML', false, html)) throw Error('无法写入输入框');
+  }
+
+  function request(method, path, data) {
+    return new Promise((resolve, reject) => {
+      const url = 'http://127.0.0.1:3182/bridge/' + path;
+      const fail = () => reject(Error('本机网页桥未响应'));
+      GM_xmlhttpRequest({
+        method, url, anonymous: true, redirect: 'error', timeout: 5000,
+        headers: data ? { 'Content-Type': 'application/json' } : {},
+        data: data && JSON.stringify(data),
+        onerror: fail, ontimeout: fail, onabort: fail,
+        onload(r) {
+          if (r.finalUrl && r.finalUrl !== url) return fail();
+          if (r.status === 204) return resolve({});
+          if (method === 'GET' && r.status === 200) {
+            try { return resolve(JSON.parse(r.responseText)); } catch { return fail(); }
+          }
+          reject(Error('网页桥 HTTP ' + r.status));
+        },
+      });
+    });
+  }
+
+  let session;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.style.cssText = 'position:fixed;right:14px;bottom:12px;z-index:2147483647;padding:6px 14px;border-radius:18px;border:1px solid #809590;font:13px system-ui;color:white;cursor:pointer';
+  function show(text, active = false) {
+    button.textContent = text;
+    button.style.background = active ? '#12604e' : '#30343a';
+  }
+  function post(s, behaviour, fields = {}) {
+    return request('POST', 'message', { behaviour, ...fields, tabId: s.id, href: location.origin + s.account });
+  }
+  function live(s) { return s === session && s.account === account(); }
+  function stop(s) {
+    if (s.turn?.sent && s.account === account()) composerButton(stopLabel)?.click();
+    s.turn = null;
+    s.spec = '';
+    s.prompt = '';
+  }
+  function disconnect(s, reason) {
+    if (session !== s) return;
+    session = null;
+    stop(s);
+    show(reason + ' · 点击连接');
+    post(s, 'disconnect').catch(() => {});
+  }
+
+  async function waitFor(s, find, error, turn = null) {
+    for (let i = 0; i < 75; i++) {
+      if (!live(s) || (turn && s.turn !== turn)) throw Error('本轮已取消');
+      const result = find();
+      if (result) return result;
+      await sleep(100);
+    }
+    throw Error(error);
+  }
+
+  async function fresh(s) {
+    ensureEmpty(editor());
+    if (composerButton(stopLabel)) throw Error('网页正在生成');
+    if (temporary() && blank()) return;
+    if (!s.used) throw Error('请先打开空白临时对话');
+    const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
+    const next = find(newChat);
+    if (!next) throw Error('请手动新建临时对话');
+    next.click();
+    const ready = await waitFor(s, () => blank() && editor() && (find(temporaryOn) || temporary()), '请确认离开上个临时对话');
+    if (ready !== true) ready.click();
+    await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
+    ensureEmpty(editor());
+  }
+
+  async function monitor(s, turn) {
+    let last = '', emitted = '', changedAt = Date.now(), sawStop = false;
+    while (live(s) && s.turn === turn) {
+      if (location.pathname !== turn.path) {
+        // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
+        if (turn.path.replace(/\/$/, '') !== s.account || !temporary()) throw Error('对话页面已切换');
+        turn.path = location.pathname;
+      }
+      const current = response(turn.before);
+      const generating = !!composerButton(stopLabel);
+      sawStop ||= generating;
+      if (current) {
+        const { text, done } = current;
+        if (text !== last) {
+          changedAt = Date.now();
+          last = text;
+        }
+        const stable = Date.now() - changedAt;
+        const terminated = /【(?:END_RESPONSE|\/TOOL_CALL)】$/.test(text);
+        const complete = !generating && stable >= (terminated && done ? 450 : done || sawStop ? 1500 : 3000);
+        // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
+        const prefix = complete ? text : text.slice(0, text.lastIndexOf('\n') + 1);
+        if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
+        if (prefix.length > emitted.length) {
+          await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
+          emitted = prefix;
+        }
+        if (complete && live(s) && s.turn === turn) {
+          await post(s, 'message_completed', { id: turn.id, finalText: text });
+          if (s.turn === turn) s.turn = null;
+          return;
+        }
+      }
+      if (Date.now() - changedAt > 120000) throw Error('未检测到本轮回复进展');
+      await sleep(150);
+    }
+  }
+
+  async function start(s, turn, text) {
+    const input = editor();
+    if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
+    write(input, text);
+    const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
+    const normalized = value => value.replace(/\s+/g, ' ').trim();
+    if (!live(s) || s.turn !== turn || !temporary() || editor() !== input || normalized(input.innerText) !== normalized(text))
+      throw Error('输入框内容不匹配，未发送');
+    turn.before = snapshot();
+    turn.path = location.pathname;
+    turn.sent = true;
+    s.used = true;
+    send.click();
+    await post(s, 'ack', { id: turn.id });
+    await monitor(s, turn);
+  }
+
+  async function command(s, action) {
+    const { command: name, id } = action;
+    if (!Number.isSafeInteger(id) || id <= s.lastId) return;
+    s.lastId = id;
+    if (name === 'stop_response') {
+      stop(s);
+      return;
+    }
+    if (s.turn) throw Error('上一轮尚未结束');
+    switch (name) {
+      case 'new_chat':
+        s.spec = s.prompt = '';
+        await fresh(s);
+        break;
+      case 'add_file':
+        // 纯文本桥的 workspace_spec 由网关合成。作为上下文内联，无需访问本机文件。
+        if (action.fileName !== 'workspace_spec.txt' || action.isBase64 || action.mimeType !== 'text/plain' ||
+            typeof action.content !== 'string' || s.spec) throw Error('仅接受文本上下文');
+        s.spec = action.content;
+        break;
+      case 'prompt':
+        if (typeof action.text !== 'string' || !action.text || s.prompt) throw Error('指令为空或重复');
+        s.prompt = action.text;
+        break;
+      case 'start_completion': {
+        if (!s.prompt) throw Error('缺少指令');
+        const text = s.spec ? '<workspace_spec.txt>\n' + s.spec + '\n</workspace_spec.txt>\n\n' + s.prompt : s.prompt;
+        s.spec = s.prompt = '';
+        const turn = s.turn = { id, sent: false };
+        // 继续收取 stop_response，避免等待完成期间阻塞取消。
+        start(s, turn, text).catch(error => {
+          if (live(s) && s.turn === turn) fail(s, action, error);
+        });
+        return;
+      }
+      default: throw Error('不支持该网页操作');
+    }
+    if (live(s)) await post(s, 'ack', { id });
+  }
+
+  function fail(s, action, error) {
+    const message = error.message;
+    post(s, 'error', { id: action.id, command: action.command, message: 'Coda browser action failed' }).catch(() => {});
+    disconnect(s, '桥接失败：' + message);
+  }
+
+  async function poll(s) {
+    let claim = true;
+    while (live(s)) {
+      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', claim: claim ? '1' : '0' });
+      const batch = await request('GET', 'poll?' + params);
+      if (!live(s)) break;
+      if (batch.replaced) return disconnect(s, '另一标签已连接');
+      if (claim) show('Bridge active · 点击断开', true);
+      claim = false;
+      for (const action of batch.commands || []) {
+        if (!live(s)) break;
+        try { await command(s, action); }
+        catch (error) { fail(s, action, error); return; }
+      }
+      await sleep(300);
+    }
+    disconnect(s, '账号或页面已更改');
+  }
+
+  show('连接 Coda · Use this tab as bridge');
+  document.body.append(button);
+  button.addEventListener('click', event => {
+    if (!event.isTrusted) return;
+    if (session) return disconnect(session, '已断开');
+    if (!account() || !temporary() || !blank() || !editor() || editor().innerText.trim())
+      return show('请先打开空白临时对话 · 点击连接');
+    const s = session = { account: account(), id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '' };
+    show('连接中…');
+    poll(s).catch(error => disconnect(s, error.message));
+  });
+  window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
+})();
