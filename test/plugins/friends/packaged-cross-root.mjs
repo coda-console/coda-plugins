@@ -1589,6 +1589,8 @@ test('production loader and shipped workers: closed by default, one row enabled 
   const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
   const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
   const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
+  // Another machine of P with a gateway of its own, bound to no machine of R: hints reach it as they reach every gateway of P.
+  const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
   const r = c.root, p = b.root, hostKind = records.host.name;
   for (const m of new Set([a, b, c, d])) {
     assert.equal(m.service.packagedAccess.profile, DISCOVERY);
@@ -1600,7 +1602,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
   c.binding = await b.read();
   await admit(b);
   await admit(c);
-  for (const m of new Set([a, b, c])) await m.register();
+  for (const m of new Set([a, b, c, ...x ? [x] : []])) await m.register();
   if (split) {
     const hosts = b.service.protocols.types.get(hostKind).plural, gateways = b.service.protocols.types.get(KIND).plural;
     const replicated = (one, other, records) => until(async () => {
@@ -1611,6 +1613,8 @@ test('production loader and shipped workers: closed by default, one row enabled 
     await replicated(d, c, () => d.service.directoryRecords.named(gateways, c.record.id).length);
     await replicated(a, b, () => a.service.directoryRecords.named(gateways, b.record.id).length
       && b.service.directoryRecords.named(hosts, a.id).length);
+    await replicated(a, x, () => a.service.directoryRecords.named(gateways, x.record.id).length
+      && x.service.directoryRecords.named(hosts, a.id).length);
   }
   for (const m of [c, b]) await openGraph(m);
   await round(c, b);
@@ -1655,6 +1659,18 @@ test('production loader and shipped workers: closed by default, one row enabled 
     } finally { handoffs.open--; }
   };
   t.after(() => { gatewayHost.deliverHint = deliverHint; });
+  // What X's worker answers to A's hints its host hands over: [state, status, Failure error or null].
+  const handedAtX = [];
+  if (split) {
+    const otherHost = x.service.packagedAccess, own = otherHost.deliverHint;
+    otherHost.deliverHint = async (registration, raw, ...rest) => {
+      const result = await own(registration, raw, ...rest);
+      handedAtX.push([codec.decode('Hint', raw).state, result.status,
+        result.status === 200 ? null : codec.decode('Failure', result.bytes).error]);
+      return result;
+    };
+    t.after(() => { otherHost.deliverHint = own; });
+  }
   const located = async (value = request('locate')) => {
     const before = accepted(), started = handoffs.started;
     let { status, bytes } = await send(value);
@@ -1742,6 +1758,25 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.equal(accepted(), before + 1);
   let discovered = 1;
 
+  // X is handed A's hint (the pilot hands hints to every gateway of the space) but is bound to no machine of R and aligned
+  // with none: its worker refuses to keep it, and X answers nothing for R. A locate and a discover naming X as B are refused
+  // before anything of them reaches X: no request read there, no proof spent there, nothing signed there, nothing asked of
+  // A's ledger.
+  if (split) {
+    await until(() => handedAtX.length, 'the hint handed to X');
+    assert.deepEqual(handedAtX[0], ['offer', 403, 'forbidden']);
+    assert.ok(handedAtX.every(([, status]) => status !== 200), 'never kept at X');
+    const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery');
+    const signing = t.mock.method(x.service.packagedAccess, 'deliverLocate');
+    const entered = x.entered.length, asked = accepted();
+    assert.notEqual((await send(request('locate', { b: x.key, audience: x.key }))).status, 200, 'locate');
+    assert.notEqual((await send(request('discover', { b: x.key }))).status, 200, 'discover');
+    assert.deepEqual(x.entered.slice(entered).filter(line => line.includes('/streams/')), []);
+    assert.deepEqual([spent.mock.callCount(), signing.mock.callCount(), accepted()], [0, 0, asked]);
+    spent.mock.restore();
+    signing.mock.restore();
+  }
+
   // A hands B the same signed hint once more, as a rescan of its rounds may: B's worker only acknowledges it, B's host keeps
   // the lease it took first, and a locate and a discover right after both still find the hint.
   // `toB`: the route A sends its hints to B by, as A's own sending of the first one took it.
@@ -1749,7 +1784,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
   if (split) {
     const open = a.crossing.openStream, repeated = Promise.withResolvers();
     const opening = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
-      if (name !== 'hint') return open.call(a.crossing, to, record, name, options);
+      if (name !== 'hint' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
       opening.mock.restore();
       toB = { to, record, options };
       const bytes = Buffer.from(await new Response(options.body).arrayBuffer());
@@ -1945,4 +1980,42 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.deepEqual(await located(), []);
   assert.notEqual((await send(request('discover'))).status, 200);
   assert.equal(accepted(), before + discovered);
+});
+
+// A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
+// to that owner; the ledger is not written and no hint goes anywhere.
+test('production loader: a holder without friends refuses to enable a row, saying why, nothing written or offered', async t => {
+  const a = await machine(t, '4', null, generateIdentity(), { native: true, start: production, space: { name: 'p', members: [] },
+    extra: holderPlugins });
+  const p = a.root, r = generateIdentity(), hostKind = records.host.name;
+  assert.equal(a.service.plugins.installedRows().has('friends'), false);
+  const rootPath = join(a.service.root, randomUUID());
+  mkdirSync(rootPath);
+  const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
+  a.service.options.save('catalog:' + projectId + ':kit', { current: { model: 'model' }, models: [{ id: 'model' }],
+    efforts: [{ id: 'high' }], options: [{ id: 'fast', type: 'boolean' }] });
+  a.service.agentResources.sync();
+  const json = async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const invite = await json(await signedPost(a, '/v1/access/invites', JSON.stringify({ projectId, agentRef: agentRef(a.service, 'kit'),
+    packaged: 'reader/ask', model: 'model', effort: 'high', options: { fast: true } }), p));
+  const { grant } = await json(await signedPost(a, '/v1/access/claim', JSON.stringify({ token: invite.token }), r));
+  const roundId = randomBytes(16).toString('hex');
+  const claim = (who, peer, role) => signRecord({ kind: 'coda/friend-claim', author: who.author, id: peer.author, version: 1,
+    body: { role, roundId } }, who.privateKey);
+  const ledger = a.service.accessGrants, revision = ledger.revision;
+  const handed = t.mock.method(a.service.packagedAccess, 'deliverHint'), opened = t.mock.method(a.crossing, 'openStream');
+  const response = await signedPost(a, streamPath({ kind: hostKind, id: a.id }, 'manage'), codec.canonical({ v: 1, profile: DISCOVERY,
+    grantId: grant.id, expectedRevision: revision, enabled: true, receiver: claim(r, p, 'init'), provider: claim(p, r, 'accept') }), p);
+  const text = await response.text();
+  assert.equal(response.status, 403, text);
+  const { error } = JSON.parse(text);
+  assert.deepEqual([error.code, error.message, error.effects], ['forbidden', '本机未安装 friends，暂时无法开启好友封装授权', 'none']);
+  assert.equal(ledger.revision, revision);
+  assert.equal(ledger.list().grants.find(row => row.id === grant.id)?.friendAccess ?? null, null);
+  assert.equal(handed.mock.callCount(), 0);
+  assert.equal(opened.mock.calls.filter(call => call.arguments[2] === 'hint').length, 0);
 });
