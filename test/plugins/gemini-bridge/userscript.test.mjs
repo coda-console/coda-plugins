@@ -42,7 +42,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   const unrelated = element('Cancel', { click() { assert.fail('不能取消无关操作'); } });
   const body = element('', {
     matches: selector => selector.includes('.markdown'),
-    querySelector: selector => quoted && selector.includes('blockquote') ? {} : null,
+    querySelector: selector => quoted && selector.includes('blockquote') ? {} : body.tree?.querySelector(selector) ?? null,
   });
   const next = element('新建对话', { click() {
     page.hasReply = false;
@@ -70,7 +70,8 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     clock: () => now,
     nextNode() { this.newNode = { ...reply }; },
     reply(text, done = true, children = []) {
-      body.childNodes = children;
+      body.tree = tag('div', ...children);
+      body.childNodes = body.tree.childNodes;
       body.innerText = text;
       this.done = done;
       this.generating = !done;
@@ -416,13 +417,18 @@ test('网页将引用渲染成裸 JSON 时仍保留引用边界', async () => {
 function tag(localName, ...items) {
   const attrs = items[0]?.constructor === Object && !items[0].localName ? items.shift() : {};
   const childNodes = items.map(node => typeof node === 'string' ? { nodeType: 3, nodeValue: node } : node);
+  childNodes.forEach((node, i) => { node.nextSibling = childNodes[i + 1] ?? null; });
   return {
     localName, nodeType: 1, childNodes, children: childNodes.filter(n => n.nodeType === 1),
+    innerText: childNodes.map(n => n.nodeValue ?? n.innerText).join(''),
     getClientRects: () => attrs.hidden ? [] : [1], closest: () => null,
     getAttribute: name => attrs[name] ?? null,
-    matches: selector => selector.split(',').some(s => s.trim() === localName),
-    querySelector: name => childNodes.find(n => n.localName === name) ?? null,
-    querySelectorAll: name => childNodes.filter(n => n.localName === name),
+    matches: selector => selector.split(',').some(s =>
+      s.trim() === localName || attrs.role && s.trim() === '[role="' + attrs.role + '"]'),
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+    querySelectorAll(selector) {
+      return this.children.flatMap(n => [...(n.matches(selector) ? [n] : []), ...n.querySelectorAll(selector)]);
+    },
   };
 }
 
@@ -459,6 +465,48 @@ test('网页已有单独的序号不重复添加，代码保留所有可见行',
     tag('code-block', tag('pre', { hidden: true }, '隐藏示例'),
       tag('pre', tag('code', '  first\n'), tag('code', '    second'))));
   assert.equal(text, '10. 甲\n15. 乙\n\n    补充\n\n```\n  first\n    second\n```');
+});
+
+test('代码框的语言栏不进入正文，同名段落、缩进和代码内的语言名保留', async () => {
+  const code = 'Plaintext\n  a  \n\n\tb\n';
+  const text = await renderedReply(tag('h2', '示例'), tag('p', 'Plaintext'),
+    tag('div', tag('div', tag('span', 'Plaintext'), tag('button', { 'aria-label': '下载代码' }),
+      tag('button', { 'aria-label': '复制代码' })), '\n  ', tag('pre', { 'aria-label': 'Plaintext' }, tag('code', code))),
+    tag('div', tag('header', tag('span', 'C++'), tag('div', tag('span', { role: 'button', title: 'Copy code' }))),
+      tag('div', tag('pre', tag('code', { class: 'language-c++' }, '    x();')))), tag('p', 'C++'));
+  assert.equal(text, ['## 示例', 'Plaintext', '```\n' + code + '```', '```c++\n    x();\n```', 'C++'].join('\n\n'));
+});
+
+test('分开的标签和按钮须与代码区名称吻合，代码框内没有 pre 时保留代码原文', async () => {
+  const frame = name => tag('div', tag('span', 'Plaintext'), tag('div', tag('button', '复制代码')),
+    tag('pre', { 'aria-label': name }, '  a'));
+  assert.equal(await renderedReply(frame('Plaintext')), '```\n  a\n```');
+  assert.equal(await renderedReply(frame('另一段')), 'Plaintext\n\n```\n  a\n```');
+  const header = tag('div', tag('mat-icon', 'code'), tag('span', 'Plaintext'), tag('button', '下载代码'));
+  assert.equal(await renderedReply(tag('code-block', header, tag('code', '  Plaintext\n'))), '```\n  Plaintext\n```');
+});
+
+test('按钮附近的正文、无代码框的标签和普通回答操作都不按语言栏过滤', async () => {
+  const copy = () => tag('button', { 'aria-label': '复制代码' });
+  const pre = () => tag('pre', '  line');
+  for (const node of [
+    tag('div', tag('div', 'Plaintext'), tag('div', copy()), pre()),
+    tag('div', tag('div', 'Plaintext', tag('button', { 'aria-label': '复制回答' })), pre()),
+    tag('div', tag('div', tag('p', 'Plaintext'), copy()), pre()),
+    tag('div', tag('div', 'Plaintext\n这一行也是正文', copy()), pre()),
+    tag('div', tag('div', 'Plaintext', tag('span', '和补充内容'), copy()), pre()),
+    tag('div', tag('div', 'Plaintext', copy()), tag('div', tag('p', '说明'), pre())),
+    tag('div', tag('div', 'Plaintext', copy()), '说明', pre()),
+    tag('div', tag('div', 'Plaintext', copy()), tag('pre', { hidden: true }, '隐藏')),
+    tag('div', tag('div', 'Plaintext', copy())),
+  ]) assert.ok((await renderedReply(node)).startsWith('Plaintext'));
+});
+
+test('有语言栏的工具请求示例仍是代码，不能剥成裸工具请求', async () => {
+  const text = await renderedReply(tag('div', tag('div', 'JSON', tag('button', 'Download code')),
+    tag('pre', tag('code', { class: 'language-json' }, marker))));
+  assert.equal(text, '```json\n' + marker + '\n```');
+  assert.throws(() => JSON.parse(text));
 });
 
 test('保留纯文本参数的空格，列表、引用、代码和格式化片段不能变成裸工具请求', async () => {

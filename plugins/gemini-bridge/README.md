@@ -5,15 +5,15 @@
 ## 首次安装
 
 1. 在运行 Pi 的机器上，从 Coda 安装 npm 插件 `@coda-console/gemini-bridge`。安装会准备依赖并从 GitHub 下载固定版本的网关，无需另装命令行工具。打开「设置 › 插件 › Gemini Bridge › 启用并托管网页桥」。
-2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.9](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.9/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，仅向本机 127.0.0.1 发送桥接消息。
+2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.10](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.10/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，仅向本机 127.0.0.1 发送桥接消息。
 3. 本人打开 [Gemini](https://gemini.google.com/app) 并登录，核对账号和模型。安装后先刷新页面，再打开**空白临时对话**，若沿用直连，请先选好网页模型和强度。点击右下角「连接 Coda」。看到 **Bridge active** 后保持该页打开，刷新 Coda 资源页核对状态。不要在同一页手动发送其他消息。首次使用前，请确认该用途符合[服务条款](https://policies.google.com/terms)及[网站自动访问指令](https://gemini.google.com/robots.txt)。网页自动化可能受限制。
 4. 要在 Coda 里选档，按下文设置本机网页路由，跳过直连配置。需要直连时，在「设置 › 插件 › Pi › Provider」新增一行，名称填 `web`，来源选 Gemini Bridge。地址和 Key 留空，关闭推理和图片输入，清空图片模型。点击「检查可用模型」，再让 Pi 重新读取模型。
 5. 新开 Pi 会话，选择 `web/gemini-web`。先用不含敏感数据的目录和只读权限测试。可以让 Pi 读取指定文件中的测试短句，再请它复述结果，核对 Coda 的工具调用、回传和网页回复。
 
-## 升级到 0.2.9
+## 升级到 0.2.10
 
-- **托管模式需要本人同步更新浏览器脚本。** 升级 npm 插件后，按首次安装第 2、3 步更新 Coda Gemini Bridge，确认版本是 0.2.9。浏览器不会随插件自动更新，旧脚本无法领取新版托管任务。请停用旧版和临时测试脚本，只保留一个正式脚本，刷新后重新连接。
-- 普通回复保留标题、段落、嵌套列表、行内代码和代码块。复制按钮和思考面板不进入正文。
+- **托管模式需要同步更新浏览器脚本。** 升级 npm 插件后，按首次安装第 2、3 步更新 Coda Gemini Bridge，确认版本是 0.2.10。0.2.9 脚本仍能连接，但没有这次排版修复。请停用旧版和临时测试脚本，只保留一个正式脚本，刷新后由本人重新连接。
+- 普通回复保留标题、段落、嵌套列表、行内代码和代码块。紧邻代码框、带复制或下载代码按钮的语言栏不再单独显示为一段。正文和代码里的同名文字（如 `Plaintext`）、代码缩进照常保留。操作按钮和思考面板不进入正文。
 - 托管网关要求网页用 JSON 的 Unicode 转义传递工具参数中的特殊字符，包括双引号 `\u0022`、反斜杠 `\u005c`、换行 `\u000a` 和制表符 `\u0009`。用户无需手动转义。整批请求通过校验后才交给 Pi。
 - 能确认是本轮的请求若有损坏、重复字段或不安全的转义，网页桥会提示本批工具未执行，不猜补参数或自动重发。带说明的示例、引用、代码块和旧轮请求按正文展示。先前已执行的工具不会撤销。
 - 在模型路由 0.10.1 或更高版本的「本机 Gemini 网页来源」选择 Gemini Bridge。普通 Pi 1.6.6 插件重新读取模型后，在「下一轮设置」里选 **模型路由 · Gemini 4 Hydrogen、Neon 或 Carbon**，再选低、中或高推理强度。无需在网页预先选好强度。脚本会在写入和发送前分别核对模型与强度。

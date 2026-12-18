@@ -11,7 +11,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_SHELL });
   t.after(() => browser.close());
-  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: quill ? 352 : 1200, height: 740 } });
   const url = 'https://gemini.google.com/app';
   const text = '\n中文\n\n\n  <img src=x onerror="alert(1)"> &amp; <br> 😀  \n结束\n';
   const patch = 'diff --git a/lib.js b/lib.js\n@@ -1 +1,2 @@\n-  old();\n+    next();  \n+\tcheck();\n';
@@ -72,9 +72,21 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         reply.append(tag('model-thoughts', tag('message-content', '思考区示例')));
         body.append(tag('p', order));
       } else if (state.sent.length === 2) body.append(tag('blockquote', tag('p', order)));
-      else body.append(tag('h2', '结果'), tag('p', '第一段'), tag('p', '第二段'),
-        tag('ol', tag('li', '甲', tag('ul', tag('li', '子项'))), tag('li', '乙')),
-        tag('pre', tag('code', '  a\n\n    b')), tag('button', '复制'));
+      else {
+        const narrow = innerWidth < 500;
+        const copy = tag('button', '复制'), download = tag('button', '下载');
+        copy.setAttribute('aria-label', '复制代码');
+        download.setAttribute('aria-label', '下载代码');
+        download.hidden = narrow;
+        const label = tag('span', 'Plaintext'), actions = tag('div', download, copy);
+        const pre = tag('pre', tag('code', '  a\n\n    b\nPlaintext'));
+        pre.setAttribute('aria-label', 'Plaintext');
+        const frame = narrow ? tag('div', label, actions, tag('div', pre))
+          : tag('div', tag('div', label, actions), '\n', pre);
+        body.append(tag('h2', '结果'), tag('p', '第一段'), tag('p', 'Plaintext'),
+          tag('ol', tag('li', '甲', tag('ul', tag('li', '子项'))), tag('li', '乙')),
+          frame, tag('p', '第二段'), tag('button', '复制'));
+      }
       reply.append(body, document.createElement('message-actions'));
       document.body.append(reply);
     });
@@ -107,7 +119,8 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
   await page.locator('body[data-sent="4"], body[data-error]').waitFor({ timeout: 15000 });
   assert.deepEqual(await page.evaluate(() => window.fixture), {
     sent: inputs.slice(0, 3), violations: [], errors: [8], sends: [2, 4, 6],
-    replies: [order, '> ' + order, '## 结果\n\n第一段\n\n第二段\n\n1. 甲\n\n   - 子项\n2. 乙\n\n```\n  a\n\n    b\n```'],
+    replies: [order, '> ' + order,
+      '## 结果\n\n第一段\n\nPlaintext\n\n1. 甲\n\n   - 子项\n2. 乙\n\n```\n  a\n\n    b\nPlaintext\n```\n\n第二段'],
   });
   assert.equal(await page.locator('[contenteditable]').textContent(), inputs[3]);
   if (quill) {
