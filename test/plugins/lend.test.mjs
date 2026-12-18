@@ -378,12 +378,14 @@ test('wrong protocol or missing feature is rejected before run', async t => {
   }
 });
 
-test('both plugins lock the same Layer release and use its manifest pin by default', async t => {
+test('each plugin locks its Layer release and uses its manifest pin by default', async t => {
   const name = '@coda-console/layer-darwin-arm64';
   const f = await release(t);
   const { from } = f.installed;
   t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1' });
-  const pins = [];
+  const platform = new URL('../../plugins/layer-darwin-arm64/', import.meta.url);
+  const current = await readJSON(new URL('package.json', platform));
+  const staged = await readJSON(new URL('release.json', platform));
   for (const [id, manifest] of [['antigravity', layerConfig({}, { from })], ['codex', testManifest({ from })]]) {
     const dir = new URL(`../../plugins/${id}/`, import.meta.url);
     const pkg = await readJSON(new URL('package.json', dir));
@@ -399,9 +401,8 @@ test('both plugins lock the same Layer release and use its manifest pin by defau
     assert.equal(manifest.path, f.launch.manifest.path);
     assert.equal(manifest.sha256, pkg.layerManifestSha256);
     assert.match(manifest.sha256, /^[0-9a-f]{64}$/);
-    pins.push([entry, manifest.sha256]);
+    if (version === current.version) assert.equal(manifest.sha256, staged.files['manifest.json'].sha256);
   }
-  assert.deepEqual(pins[0], pins[1]);
 });
 
 test('Antigravity locates the pinned platform release from its plugin and rejects incomplete overrides', async t => {

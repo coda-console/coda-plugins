@@ -109,7 +109,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 agent-layer 里出借
 
-在 Apple Silicon Mac 上，Antigravity 1.21.0 默认使用平台包 `@coda-console/layer-darwin-arm64@1.1.0`，支持令牌写回。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
+在 Apple Silicon Mac 上，Antigravity 1.22.1 默认使用平台包 `@coda-console/layer-darwin-arm64@1.4.0`，支持令牌写回和整机视图（`project-root`）。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
 
 开发时可在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。同时填写以下两项可覆盖平台包，只填一项会报告未就绪。
 
