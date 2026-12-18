@@ -2030,6 +2030,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
     holding.mock.restore();
     off();
     const [found] = await located();
+    assert.ok(found, 'a hint of A is still located through B');
     assert.equal(codec.digest(found), codec.digest(current), 'the offer made after stays at B');
   }
 
