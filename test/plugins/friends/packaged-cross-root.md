@@ -6,7 +6,7 @@
 
 ### 当前交付归档复跑
 
-从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `791db099`（第 4 刀）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `a7ad5684`（第 4 刀，含评审修复）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
 ```sh
 (
@@ -14,7 +14,7 @@
   d=$(mktemp -d)
   trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
   mkdir "$d/run" "$d/legacy"
-  git -C "$BACKEND" archive 791db0997ff5c027fa6364e0ed86019a4412272a backend | tar -x -C "$d"
+  git -C "$BACKEND" archive a7ad56845cc6892d57035f279ad395caa2f83853 backend | tar -x -C "$d"
   git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
     tar -x -C "$d/legacy" --strip-components=2
   git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
@@ -49,15 +49,15 @@
 )
 ```
 
-**装配边界**。仓根、friends 和归档 backend 都按锁从 npm 解析 6.78.0。C、B 使用实际插件工作进程、SQLite 和 HTTP。A 是原生持有机，没有 friends 工作进程。回环节点、成员监视、双端安装核实以及本机轮次与取消交接由隔离夹具提供。宿主四机里 B 的提示目录与 locate 交接由夹具直连本批 friends 的同进程登记实例。独立进程跨根里 B 的处理器在另一进程，宿主拿不到它的提示目录：夹具按 A 真签的一条提示供 B 定向 discover，locate 在 B 用 `checkArrival` 核过并消费证明后停在未接通的交接上。
+**装配边界**。仓根、friends 和归档 backend 都按锁从 npm 解析 6.78.0。C、B 使用实际插件工作进程、SQLite 和 HTTP。A 是原生持有机，没有 friends 工作进程。回环节点、成员监视、双端安装核实以及本机轮次与取消交接由隔离夹具提供。宿主四机里 B 的提示目录与 locate 交接由夹具直连本批 friends 的同进程登记实例。独立进程跨根里 B 的处理器在另一进程，宿主拿不到它的提示目录：夹具按 A 真签的一条提示供 B 定向 discover，locate 在 B 用 `checkArrival` 核过并消费证明后停在未接通的交接上，D 收到 B 的 `unsupported` Failure。
 
 **结果**。Node 24.21.0，按上述命令一次跑完，退出 0，各段均无失败和跳过。
 
-- **独立进程跨根**。全文件 13 例全过。D 发起的 discover 封套经 C、B 宿主原样中转到 A，返回 200；B 开流前核过 A 的提示 1 次，A 解码的正是 C 发出的字节，`checkRelay` 拒绝路径照旧。locate 封套到 B 后 `checkArrival` 通过、证明按 (audience=b, proofId) 消费 1 次，不进 `checkIncoming`，A 与工作进程零业务。同一已认证好友通道上投 R 直签的裸 Request，B 在 `checkIncoming` 前回 `not_found`。登记的六流中 `select`、`hint`、`incoming-discovery` 无宿主证据报 `forbidden`，其余三条报 `unsupported`。发布清单与隔离清单都拿不到持有机 `coda/packaged-access@1` 的任何流。
-- **宿主四机（本批 backend 候选）**。8 例全过：两向互认选路、D 的 route、封套分机（D≠C、B≠A）与 B=A（含 D=C）各 1 例、提示登记与原账续租 3 例。两种拓扑都跑通「原账开启 → A 登记提示 → B 签回 locate → D 独立发 discover → A 查原账」，断言 C→B、B→A 是原封套字节，locate 对 A 零业务开流，无提示、错受众或错轮次的 discover 零开流。另覆盖签答前撤回、开流前与读回包时租约失效、写完前失效，同进程、并发与跨连接重放在披露或开流前被拒，以及篡改 locate 答复被拒。
-- **持有机入口**。packaged-ingress 定向 11 例全过，结论同上一批：旧委托头、委托路径、裸请求、混合头与带流来历的封套均在 `checkRelay`、持久消费与查账前报 `not_found`。
+- **独立进程跨根**。全文件 13 例全过。D 发起的 discover 封套经 C、B 宿主原样中转到 A，返回 200；B 开流前核过 A 的提示 1 次，A 解码的正是 C 发出的字节，`checkRelay` 拒绝路径照旧。locate 封套到 B 后 `checkArrival` 通过、证明按 (audience=b, proofId) 消费 1 次，不进 `checkIncoming`，D 收到 501 与 `unsupported` Failure，A 与工作进程零业务。同一已认证好友通道上投 R 直签的裸 Request，B 在 `checkIncoming` 前回 `not_found`。登记的六流中 `select`、`hint`、`incoming-discovery` 无宿主证据报 `forbidden`，其余三条报 `unsupported`。发布清单与隔离清单都拿不到持有机 `coda/packaged-access@1` 的任何流。
+- **宿主四机（本批 backend 候选）**。8 例全过：两向互认选路、D 的 route、封套分机（D≠C、B≠A）与 B=A（含 D=C）各 1 例、提示登记与原账续租 3 例。两种拓扑都跑通「原账开启 → A 登记提示 → B 签回 locate → D 独立发 discover → A 查原账」，断言 C→B、B→A 是原封套字节，locate 对 A 零业务开流，无提示、错受众或错轮次的 discover 零开流。另覆盖签答前撤回、开流前与读回包时租约失效、写完前失效，同进程、并发与跨连接重放在披露或开流前被拒、篡改 locate 答复被拒，以及有效提示达 17 条时（插件列举或宿主复核）D 收到 B 的 `limit` Failure。
+- **持有机入口**。packaged-ingress 定向 11 例全过，夹具全为 discovery/1，结论同上一批：旧委托头、委托路径、裸请求、混合头与带流来历的封套均在 `checkRelay`、持久消费与查账前报 `not_found`。
 - **两端向量**。packaged-discovery 23 例全过：在上一批之外新增 B 用真实协议终结 locate 封套并签答（空集与有效提示），以及错受众、错轮次、篡改请求或 Owner、证书不符、未消费、缺签答能力时零签答。
-- **其余**。好友定向 244 例、页面扫码与封装助手定向 32 例、ordinary scan 1 例全过。仅 C 旧、仅 B 旧、双旧三组仍用历史锁 6.72.0，登记报 unsupported。
+- **其余**。好友定向 245 例（含 locate 签答交接同步撤回提示的回归）、页面扫码与封装助手定向 32 例、ordinary scan 1 例全过。仅 C 旧、仅 B 旧、双旧三组仍用历史锁 6.72.0，登记报 unsupported。
 
 ### 宿主 bb31f88f 归档复跑（历史，第 3 刀）
 
