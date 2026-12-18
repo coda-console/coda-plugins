@@ -1,12 +1,67 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**隔离回环已验证 D=C 和 D≠C 两向无授权选路。同进程本人定位和发现已通过，实际工作进程的定位仍在 C 交接前被拒，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 合入版](https://github.com/coda-console/coda-protocol/blob/c88207228a939bc8737ffec33fb20956f1bba581/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未完成真实双机或跨工作进程的完整发现。
+**隔离回环已验证 D=C 和 D≠C 两向无授权选路。按合并后的宿主（coda#3483），实际工作进程的本人发现经 C、B 原样中转到 A，A 自行验签并返回 200。封套定位仍回 unsupported，生产仍关闭。** 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 合入版](https://github.com/coda-console/coda-protocol/blob/c88207228a939bc8737ffec33fb20956f1bba581/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未验证实体双机。
 
 ## 复现
 
 ### 当前交付归档复跑
 
-从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含指定提交的 backend Git 仓根。当前仓根测试和 friends 分别按锁安装 npm 正式包 `@coda-console/protocol@6.76.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含 coda 合并提交 `fe8cee4d`（coda#3483）的 backend Git 仓根。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.77.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+
+```sh
+(
+  set -eo pipefail
+  d=$(mktemp -d)
+  trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
+  mkdir "$d/run" "$d/legacy"
+  git -C "$BACKEND" archive fe8cee4d5c6f3b5cc066412f6e342b673eb8584c backend | tar -x -C "$d"
+  git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
+    tar -x -C "$d/legacy" --strip-components=2
+  git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
+  cp "$d/run/package.json" "$d/run/package-lock.json" "$d/"
+  for dir in "$d" "$d/legacy" "$d/backend" "$d/run" "$d/run/plugins/friends"; do
+    (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+  done
+  chmod -R a-w "$d/node_modules" "$d/backend"
+  cd "$d/run"
+  export CODA_PACKAGED_ARCHIVE="$d" TMPDIR=/tmp
+  node --test --test-timeout=30000 test/plugins/friends/packaged-cross-root.mjs
+  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read,route-startup}.test.mjs
+  node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
+  (cd "$d/backend" && node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
+  # 合并后宿主自带的四机用例加载本次 friends 原样模块。
+  mkdir -p "$d/plugins/friends"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
+  (cd "$d/backend" && CODA_TEST_PACKAGED_PROTOCOL="$d/node_modules/@coda-console/protocol" CODA_TEST_PACKAGED_PLUGINS="$d" \
+    node test/runner.mjs --test-name-pattern='native start-discovery relays the original Forward|mutual discovery from a native route to the provider|discovery route from native D' test/friend-four-machine.test.mjs)
+  # 另开向量副本，只有这里额外导出 graphSync。
+  v="$d/vectors"
+  mkdir -p "$v/plugins/friends" "$v/test/plugins/friends"
+  cp -R "$d/backend" "$v/"
+  chmod -R u+w "$v"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$v/plugins/friends/"
+  printf '\nexport { graphSync };\n' >> "$v/plugins/friends/main.mjs"
+  cp -R "$v/plugins/friends" "$v/plugins/receiver"
+  cp test/plugins/friends/packaged-{discovery,holder}.mjs "$v/test/plugins/friends/"
+  (cd "$v" && node --test test/plugins/friends/packaged-discovery.mjs)
+  (cd "$v" && node --test --test-timeout=30000 --test-name-pattern='B 登记发现处理器' test/plugins/friends/packaged-holder.mjs)
+)
+```
+
+**装配边界**。仓根、friends 和归档 backend 都按锁从 npm 解析 6.77.0，摘要为 `sha512-zCLvUZ8Q…KP03Q==`。试行宿主从 `$d/node_modules` 注入同版校验器，向量也取自该包。正例工作进程保留 friends 本级安装，旧端只在临时副本中替换协议目录。测试独立从各副本解析校验器，并与本级文件路径、工作进程探针的模块 URL、包名、版本、三个校验器和发现能力交叉核对。C、B 使用实际插件工作进程、SQLite 和 HTTP。A 是原生持有机，没有 friends 工作进程。回环节点、成员监视、双端安装核实以及本机轮次与取消交接由隔离夹具提供。
+
+**结果**。Node 24.21.0，跨根全文件 13 例全过，未跳过，退出 0。
+
+- **独立进程发现**。D 发起 R 直签的 discover。C 宿主把原始 Forward 封套交给 B 的 `incoming-discovery`，B 原样中转给 A 的 `accept-discovery`，返回 200。D 用 `checkReply` 验过签答，结果为空页 `{ items: [], cursor: null }`。A 的 `checkRelay` 只调用一次，sender 为 B，封套与 C 宿主 `checkForward` 所见一致。A `decodeStream` 收到的原始字节与 C→B 捕获的字节逐字节相等（实测 1851 字节）。互认只在 select 用了一次。B、C 都没有业务派发。
+- **持有机拒绝**。经同一条认证通道直接把原封套重投 A，报 `replay`。改 Owner 签名的任一位、换成 C 的 dCert、把 d 换成 C 机钥，都返回 `not_found`，A 的 `checkRelay` 分别报 signature、certificate、binding。同空间另一台 P 成员冒充转发者时返回 `not_found`，`checkRelay` 报 binding。A 封禁 D 后，新请求虽通过 `checkRelay`，仍在持有机核本机封禁时被拒，返回 409。解禁后恢复 200。关轮后同样返回 409。
+- **封套定位**。B 核过 `checkIncoming` 后回 501，Failure 为 `{ error: 'unsupported', effects: 'none' }`，不消费互认，C 没有新增 `checkMutualProof`。
+- **其余**。仅 C 旧、仅 B 旧、双旧三组仍用历史锁 6.72.0，登记报 unsupported。合并后宿主四机 5 例，两端向量 71 例，持有机 1 例，ordinary scan 1 例。好友定向 273 例，页面扫码与封装助手定向 32 例，均通过。
+
+### 宿主 2ecba7cc 归档复跑（历史）
+
+以下为 coda#3483 合入前的复跑记录。插件 `a443bf09f2bff9714f32f1981a4d3f34d4cee62c`、宿主 `2ecba7cc`、协议 6.76.0。旧宿主仍走 `deliverForward`，与当前测试的封套断言不兼容，复跑时插件也须用该提交。
+
+从插件仓根用 Node 24 和 zsh 运行（命令已把插件钉在 `a443bf09`）。`BACKEND` 指向含指定提交的 backend Git 仓根。当时仓根测试和 friends 分别按锁安装 npm 正式包 `@coda-console/protocol@6.76.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
 ```sh
 (
@@ -17,7 +72,7 @@
   git -C "$BACKEND" archive 2ecba7ccf34995e2944baba0064fa21a16f1d856 backend | tar -x -C "$d"
   git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
     tar -x -C "$d/legacy" --strip-components=2
-  git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
+  git archive a443bf09f2bff9714f32f1981a4d3f34d4cee62c package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
   cp "$d/run/package.json" "$d/run/package-lock.json" "$d/"
   for dir in "$d" "$d/legacy" "$d/backend" "$d/run" "$d/run/plugins/friends"; do
     (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
