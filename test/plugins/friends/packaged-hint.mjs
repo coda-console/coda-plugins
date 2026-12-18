@@ -24,7 +24,7 @@ registerHooks({ load(url, context, next) {
     t.mock.method(b.service.providers.pluginHost, 'streamRecord')];
   if (!local) for (const name of ['list', 'packagedStatus', 'preparePackaged'])
     idle.push(t.mock.method(b.service.accessGrants, name));
-  const { registration: { source }, send: dispatch, consumeLocate, signLocated } = await registerProvider(t, api, b.service.friends.identity.privateKey);
+  const { registration: { source }, send: dispatch, signLocated } = await registerProvider(t, api, b.service.friends.identity.privateKey);
   const lookup = () => source.lookup({ profile: installed, r: r.author, p: p.author, roundId, b: b.cert.key, space: b.space.scope }, a.cert.key);
   `)
     .replace('if (local) host.rounds = rounds;', 'if (local) host.rounds = gatewayRounds;')
@@ -77,7 +77,6 @@ registerHooks({ load(url, context, next) {
   assert.equal(lookup(), undefined);
   for (const method of idle) assert.equal(method.mock.callCount(), 0);
   assert.equal(signLocated.mock.callCount(), 0);
-  assert.equal(consumeLocate.mock.callCount(), 0);
   assert.deepEqual(a.asked.filter(path => /\\/streams\\/(select|hint)$/.test(path)).map(path => path.split('/').at(-1)),
     local ? [] : hints.flatMap(() => ['select', 'hint']));
 });` };
