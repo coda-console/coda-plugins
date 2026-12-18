@@ -198,7 +198,9 @@ export function createPackagedProvider({ protocol, facts, profile, registration,
       };
       current();
       requireThat(!stop.aborted, 'cancelled');
-      const sig = await Promise.race([evidence.signLocated(answer, stop), once(stop, 'abort')]);
+      // 先挂取消再交签答：交接本身可能同步撤回提示，abort 只发一次。
+      const cancelled = once(stop, 'abort');
+      const sig = await Promise.race([evidence.signLocated(answer, stop), cancelled]);
       requireThat(!stop.aborted, 'cancelled');
       const reply = { ...answer, sig };
       protocol.checkReply(reply, request, now());

@@ -456,6 +456,14 @@ test('签答时关轮或提示撤回，丢弃晚答', async t => {
   assert.equal(x.signLocated.mock.callCount() + y.signLocated.mock.callCount(), 2);
 });
 
+// 签答交接在调用当下同步撤回提示、再永不返回：处理器仍须按取消结束，不能挂住。
+test('签答交接同步撤回提示且不返回时报 cancelled', { timeout: 2000 }, async t => {
+  const x = pair(t, { sign() { x.lease.abort(); return new Promise(() => {}); } });
+  await x.register();
+  await assert.rejects(x.send(x.request('locate')), { code: 'cancelled' });
+  assert.equal(x.signLocated.mock.callCount(), 1);
+});
+
 test('B 同一轮超过 16 条有效提示报 limit，不截断签答', async t => {
   const x = pair(t);
   for (let i = 0; i < 17; i++) {
