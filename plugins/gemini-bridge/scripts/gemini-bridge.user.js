@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.1
+// @version      0.2.2
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -96,10 +96,29 @@
   function write(input, text) {
     ensureEmpty(input);
     input.focus();
-    // Chromium 的 insertText 会为连续换行多生成空段。只允许脚本自己构造的换行标签。
-    const html = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-      .replace(/\r\n?|\n/g, '<br>');
-    if (!document.execCommand('insertHTML', false, html)) throw Error('无法写入输入框');
+    // Quill 把根层换行符也包成段落。沿用空编辑器的段落结构，每行只建一个段落。
+    const paragraphs = input.matches('.ql-editor') && input.firstElementChild?.localName === 'p';
+    const content = paragraphs ? document.createDocumentFragment() : document.createElement('span');
+    if (paragraphs) {
+      for (const line of text.split('\n')) {
+        const p = document.createElement('p');
+        p.append(line ? document.createTextNode(line) : document.createElement('br'));
+        content.append(p);
+      }
+    } else {
+      // 只保留本次文本的缩进和换行，避免普通编辑器按页面样式折叠空格。
+      content.style.whiteSpace = 'pre-wrap';
+      content.textContent = text;
+    }
+    // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
+    if (editor() !== input) throw Error('输入框已切换');
+    ensureEmpty(input);
+    input.replaceChildren(content);
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    // innerText 会在段落间插入额外换行，按编辑器的逻辑行读回。
+    return () => paragraphs
+      ? [...input.childNodes].map(p => p.textContent).join('\n')
+      : input.innerText;
   }
 
   function request(method, path, data) {
@@ -215,10 +234,10 @@
   async function start(s, turn, text) {
     const input = editor();
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
-    write(input, text);
+    const plain = text.replace(/\r\n?/g, '\n');
+    const readBack = write(input, plain);
     const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
-    const normalized = value => value.replace(/\s+/g, ' ').trim();
-    if (!live(s) || s.turn !== turn || !temporary() || editor() !== input || normalized(input.innerText) !== normalized(text))
+    if (!live(s) || s.turn !== turn || !temporary() || editor() !== input || readBack() !== plain)
       throw Error('输入框内容不匹配，未发送');
     turn.before = snapshot();
     turn.path = location.pathname;
