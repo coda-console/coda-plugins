@@ -341,12 +341,15 @@ test('without new flags, default publishing and --dry-run behave as before for e
   // dry-run 检查全部包，真正发布只检查待发的平台包。
   const dry = fakeNpm({ pack, view: E404 });
   await main(['--dry-run'], { run: dry.run });
-  assert.deepEqual(dry.calls.filter(({ args }) => args[0] === 'pack').map(({ args, options }) => [args, options.cwd]), all.map(({ dir }) => [['pack', '--dry-run', '--ignore-scripts', '--json', ...REG], dir]));
+  const packed = dry.calls.filter(({ args }) => args[0] === 'pack');
+  for (const { args } of packed) assert.deepEqual(args, ['pack', '--dry-run', '--ignore-scripts', '--json', ...REG]);
+  const dirs = packed.map(({ options }) => options.cwd);
+  assert.deepEqual(dirs.toSorted(), all.map(({ dir }) => dir));
 
   const missing = fakeNpm({ view: E404, pack, publish: { status: 0, stdout: '', stderr: '' } });
   await main([], { run: missing.run });
   assert.deepEqual(missing.calls.filter(({ args }) => args[0] === 'view').map(({ args }) => args[1]), all.map(spec));
-  assert.deepEqual(missing.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd), all.map(({ dir }) => dir));
+  assert.deepEqual(missing.calls.filter(({ args }) => args[0] === 'publish').map(({ options }) => options.cwd), dirs);
 
   const present = fakeNpm({ view: { status: 0, stdout: '"x"' } });
   await main([], { run: present.run });
@@ -439,6 +442,35 @@ function planFile(t, entries) {
   return file;
 }
 const bareVm = files => ({ view: files, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles().filter(file => file.path !== BINARY) }]) } });
+
+test('同批发布时，计划、打包检查和发布都把可选依赖 Layer 排在 Antigravity 前面', async t => {
+  t.mock.method(console, 'log', () => {});
+  const [agent, layer] = packages().filter(({ manifest }) => ['@coda-console/antigravity', LAYER.name].includes(manifest.name));
+  const plan = planFile(t, [agent.manifest, layer.manifest]);
+  assert.deepEqual(pending([agent, layer], fakeNpm({ view: E404 }).run).map(p => p.name), [LAYER.name, agent.manifest.name]);
+  for (const verb of ['pack', 'publish']) {
+    const npm = fakeNpm({ pack: (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: platformFiles(cwd) }]) }) });
+    await main(verb === 'pack' ? ['--dry-run', '--plan', plan] : ['--plan', plan], { run: npm.run });
+    assert.deepEqual(npm.calls.filter(({ args }) => args[0] === verb).map(({ options }) => options.cwd), [layer.dir, agent.dir]);
+  }
+});
+
+test('无依赖的包按目录顺序发布，不受包名、计划顺序或批次外依赖影响', async t => {
+  const a = { dir: '/plugins/a', manifest: { name: 'z', version: '1.0.0', dependencies: { c: '*' } } };
+  const b = { dir: '/plugins/b', manifest: { name: 'a', version: '1.0.0' } };
+  const c = { dir: '/plugins/c', manifest: { name: 'c', version: '1.0.0' } };
+  const npm = fakeNpm({});
+  await main(['--plan', planFile(t, [b.manifest, a.manifest])], { list: () => [a, b, c], run: npm.run });
+  assert.deepEqual(npm.calls.map(({ options }) => options.cwd), [a.dir, b.dir]);
+});
+
+test('dependencies 与 peerDependencies 成环时，在发布任何包前报错', async t => {
+  const a = { manifest: { name: 'a', version: '1.0.0', dependencies: { b: '*' } } };
+  const b = { manifest: { name: 'b', version: '1.0.0', peerDependencies: { a: '*' } } };
+  const list = () => [pkg, a, b];
+  const plan = planFile(t, list().map(entry => entry.manifest));
+  await assert.rejects(main(['--plan', plan], { list, run: () => assert.fail() }), /循环依赖.*a、b/);
+});
 
 test('不带 --plan 单独 dry-run 一个已发布版本的 VM 子包：照常检查本地打包内容，缺二进制必须失败', async t => {
   t.mock.method(console, 'log', () => {});

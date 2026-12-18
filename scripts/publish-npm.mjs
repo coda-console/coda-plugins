@@ -221,9 +221,35 @@ export async function deprecate({ name, version, message }, run = spawnSync, sle
   throw new Error(`${name}@${version} 废弃核验失败：预期 ${JSON.stringify(text)}，${problem}`);
 }
 
+// 每次取目录顺序中第一个已无同批依赖的包。
+function publishOrder(list) {
+  const remaining = new Set(list.map(({ manifest }) => manifest.name));
+  const queue = list.map(entry => {
+    const { dependencies, optionalDependencies, peerDependencies } = entry.manifest;
+    return { entry, deps: Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies }) };
+  });
+  const ordered = [];
+  while (queue.length) {
+    const index = queue.findIndex(({ deps }) => !deps.some(name => remaining.has(name)));
+    if (index < 0) throw new Error(`待发布包存在循环依赖，无法继续排序：${[...remaining].join('、')}`);
+    const [{ entry }] = queue.splice(index, 1);
+    remaining.delete(entry.manifest.name);
+    ordered.push(entry);
+  }
+  return ordered;
+}
+
+function unpublished(list, run, logSkipped) {
+  return list.filter(({ manifest: { name, version } }) => {
+    if (!published(`${name}@${version}`, run)) return true;
+    if (logSkipped) console.log(`${name}@${version} 已发布，跳过`);
+    return false;
+  });
+}
+
 // The packages whose current version npm does not have yet: what a plain run would publish.
 export function pending(list, run = spawnSync) {
-  return list.filter(entry => !isPrivate(entry)).filter(({ manifest }) => !published(`${manifest.name}@${manifest.version}`, run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
+  return publishOrder(unpublished(list.filter(entry => !isPrivate(entry)), run)).map(({ manifest }) => ({ name: manifest.name, version: manifest.version }));
 }
 
 // What `npm pack` would put in the archive; platform packages carry a staged binary that git does not.
@@ -259,16 +285,18 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
     return deprecate({ name: values.package, version: values.version, message: values.message }, run, sleep, fetch, list);
   }
   if (values.version !== undefined || values.message !== undefined) throw new Error('--version、--message 只用于 --deprecate');
-  for (const { dir, manifest } of selectPackages(list(), values.package)) {
+  let batch = selectPackages(list(), values.package);
+  if (plan) batch = batch.filter(({ manifest }) => plan.has(`${manifest.name}@${manifest.version}`));
+  else if (!values.bootstrap && !values['dry-run']) batch = unpublished(batch, run, true);
+  if (!values.bootstrap || values['dry-run']) batch = publishOrder(batch);
+  for (const { dir, manifest } of batch) {
     const { name, version } = manifest;
-    if (plan && !plan.has(`${name}@${version}`)) continue;
     if (values['dry-run']) {
       const archive = inspect({ dir, manifest }, run);
       console.log(`${name}@${version}（${archive.files.length} 个文件）`);
       continue;
     }
     if (!values.bootstrap) {
-      if (!plan && published(`${name}@${version}`, run)) { console.log(`${name}@${version} 已发布，跳过`); continue; }
       if (platformOf(name)) inspect({ dir, manifest }, run); // 二进制子包：没放进二进制就不能发
       publish(`${name}@${version}`, dir, run);
       continue;
