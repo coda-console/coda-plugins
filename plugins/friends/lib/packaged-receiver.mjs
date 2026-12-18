@@ -150,6 +150,20 @@ export function discoveryResponse(body, signal, end, now, until, valid) {
   }, { highWaterMark: 0 }), { headers: JSON_HEADERS });
 }
 
+// 先给一行（正文加换行），之后不再写，`signal` 结束才收尾；对方取消即结束。
+export function heldResponse(line, signal) {
+  let stop;
+  return new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.concat([line, Buffer.from('\n')]));
+      stop = () => { try { controller.close(); } catch { /* 已结束 */ } };
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+    },
+    cancel() { signal.removeEventListener('abort', stop); },
+  }), { headers: JSON_HEADERS });
+}
+
 export function createPackagedReceiver({ protocol, facts, profile, signSelected, now = Date.now }) {
   const supported = supportsProfile(protocol, profile)
     && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical'].every(name => typeof protocol?.[name] === 'function');

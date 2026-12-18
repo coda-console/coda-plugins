@@ -6,14 +6,15 @@ import { createServer, request } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
-import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
 import { DISCOVERY, KIND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
@@ -50,9 +51,9 @@ const { gateway, friendStreams } = records;
 const scope = 'coda-tailnet/isolated';
 assert.equal(kind, 'friends/packaged-address');
 assert.ok(manifest.contributes.reservedAccordKinds.includes(kind));
-assert.ok(!manifest.contributes.protocolImplementations.includes(KIND));
+assert.ok(manifest.contributes.protocolImplementations.includes(KIND));
 const uses = { 'friends/social@1': ['read', 'publish'], 'coda/accord@1': ['read', 'publish'] };
-const isolated = packagedManifest(manifest);
+const isolated = structuredClone(manifest);
 delete isolated.contributes.records; // No CLI resource refresh in the isolated host.
 const names = Object.keys(gateway.streams);
 const INBOUND = ['select', 'forward-discovery', 'forward-use'], OUTBOUND = ['incoming-discovery', 'incoming-use'];
@@ -114,8 +115,10 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
         import { DISCOVERY, supportsProfile } from './lib/packaged-receiver.mjs';
         import { gatewayCandidate } from './lib/packaged-address.mjs';
         import { friendRounds } from './main.mjs';
-        import { activate as real, deactivate, start, stop } from './packaged.mjs';
+        import { activate as friends, deactivate } from './main.mjs';
+        import { current, start, stop } from './packaged.mjs';
         export { deactivate };
+        const real = async api => { await friends(api); return current(); };
         export async function activate(coda) {
           let last, hold, release, queued, late;
           const sources = new Map();
@@ -227,6 +230,13 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
       writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', main: 'main.mjs', uses }));
       writeFileSync(join(at, 'main.mjs'), 'export function activate(coda) {' + operations + social + '}');
     }
+    catalog.set(id, { ...readPlugin(at, { kind: 'builtin' }), startup: false });
+  }
+  for (const [id, { manifest, files = {} }] of Object.entries(trial?.extra ?? {})) {
+    const at = join(dir, id);
+    mkdirSync(at);
+    writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', ...manifest }));
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(at, file), text);
     catalog.set(id, { ...readPlugin(at, { kind: 'builtin' }), startup: false });
   }
   const space = trial?.space ?? { name, members: [] };
@@ -349,7 +359,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   m.cert = signCert({ key: m.key, from: Date.now() - 1000, until: Date.now() + 3600000 }, m.root.privateKey);
   friends.setCert({ root: m.root.author, cert: m.cert, establishAnchor: true });
   if (trial) await publishMachine(m);
-  for (const id of plugins) service.plugins.install(id);
+  for (const id of [...plugins, ...Object.keys(trial?.extra ?? {})]) service.plugins.install(id);
   assert.equal(service.plugins.installedRows().has('friends'), !trial?.native);
   host.listening(service.serviceID);
   m.probe = (method, input, plugin = 'friends') => host.contribute(plugin, 'probe', method, input);
@@ -1168,10 +1178,11 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   assert.equal(firstB.roundId, firstC.roundId);
 
   if (split) {
-    certified = false; // Neither the directory nor D's challenge can replace C's independent certificate source.
+    // D's first contact needs only C's own proof. C still refuses Owner without its own source for D's certificate.
+    certified = false;
     const before = hops.mock.callCount();
     await refuse(route());
-    assert.equal(hops.mock.callCount(), before + 1);
+    assert.equal(hops.mock.callCount(), before + 2);
     assert.equal(open.mock.callCount(), 1);
     certified = true;
   }
@@ -1253,8 +1264,8 @@ async function selection(t, linked, split, legacy = '', discover = false) {
       hint.sig = sign(null, codec.signingBytes('Hint', hint), a.friends.identity.privateKey).toString('hex');
       return { hint, id: a.id, until: Math.min(hint.exp, b.friends.certInfo().cert.until), signal: lease.signal };
     };
-    provider.location.offers(() => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
-      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined }));
+    b.service.packagedAccess.locateSource = () => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
+      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined });
     const start = streamPath({ kind: records.host.name, id: d.id }, 'start-discovery');
     const make = () => {
       const iat = Date.now();
@@ -1559,3 +1570,541 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   assert.equal(entrance.mock.callCount(), 1);
   for (const m of machines) noDispatch(m);
 }
+
+// The production loader on every machine and the shipped friends worker on C, B and A: no stand-in for any host source.
+// Only identities, the state node and the holder's packaged agent are fixtures.
+const { start: production } = await backend('test/application.mjs');
+const { agentRef } = await backend('test/agent-ref.mjs');
+const holderPlugins = {
+  runtime: { manifest: { engines: { coda: 48 }, contributes: { agents: [{ id: 'kit', displayName: 'Kit', command: 'exit 1',
+    icon: { light: 'icon.pdf' }, packaged: true, modes: { manual: 'default', auto: null, full: 'auto', default: 'manual' } }] } },
+  files: { 'icon.pdf': '%PDF-1.4\n%%EOF\n' } },
+  reader: { manifest: { contributes: { packagedAgents: [{ id: 'ask', displayName: '阅读助手', description: '只读', agents: ['kit'], grants: [] }] } } },
+};
+
+for (const split of [true, false])
+test('production loader and shipped workers: closed by default, one row enabled on A is located and discovered'
+  + (split ? ', A≠B, D≠C' : ', A=B, D=C'), async t => {
+  const rSpace = { name: 'r', members: [] }, pSpace = { name: 'p', members: [] };
+  const c = await machine(t, '1', 'to-b', generateIdentity(), { start: production, space: rSpace });
+  const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
+  const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
+  const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
+  // Another machine of P with a gateway of its own, bound to no machine of R: hints reach it as they reach every gateway of P.
+  const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
+  const r = c.root, p = b.root, hostKind = records.host.name;
+  for (const m of new Set([a, b, c, d])) {
+    assert.equal(m.service.packagedAccess.profile, DISCOVERY);
+    assert.equal(typeof m.service.packagedAccess.continuous, 'function');
+  }
+  await connect(c, b);
+  await connect(b, c);
+  b.binding = await c.read();
+  c.binding = await b.read();
+  await admit(b);
+  await admit(c);
+  for (const m of new Set([a, b, c, ...x ? [x] : []])) await m.register();
+  if (split) {
+    const hosts = b.service.protocols.types.get(hostKind).plural, gateways = b.service.protocols.types.get(KIND).plural;
+    const replicated = (one, other, records) => until(async () => {
+      for (const m of [one, other]) await m.service.recordDirectoryHost.follow();
+      return one.service.callKernelHost.delegationKeyOf(other.id) === other.key && other.service.callKernelHost.delegationKeyOf(one.id) === one.key
+        && records();
+    }, 'space replicated');
+    await replicated(d, c, () => d.service.directoryRecords.named(gateways, c.record.id).length);
+    await replicated(a, b, () => a.service.directoryRecords.named(gateways, b.record.id).length
+      && b.service.directoryRecords.named(hosts, a.id).length);
+    await replicated(a, x, () => a.service.directoryRecords.named(gateways, x.record.id).length
+      && x.service.directoryRecords.named(hosts, a.id).length);
+  }
+  for (const m of [c, b]) await openGraph(m);
+  await round(c, b);
+  const hosts = new Set([a, b, c]).values().map(m => m.service.packagedAccess);
+  // A has no channel to R: its round is the folded fact B replicated to it, re-verified by A's host.
+  const facts = await until(() => {
+    const round = a.service.packagedAccess.rounds.current(p.author, r.author);
+    return round?.roundId === c.roundId && round;
+  }, 'round at A');
+  assert.equal(facts.roundId, c.roundId);
+  // Each host takes its worker's rounds as a feed of its own, a snapshot at a time: wait for each to have this one.
+  for (const host of hosts) {
+    const [self, peer] = host === c.service.packagedAccess ? [r.author, p.author] : [p.author, r.author];
+    await until(() => host.rounds.current(self, peer)?.roundId === c.roundId, 'the round at each host');
+  }
+  // Each gateway publishes its address to the other through its own registration.
+  for (const m of [c, b]) await until(async () => (await m.candidates()).length === 1, 'address at ' + m.node);
+
+  const nonce = () => randomBytes(16).toString('hex');
+  const startPath = streamPath({ kind: hostKind, id: d.id }, 'start-discovery');
+  const request = (action, changes = {}) => {
+    const iat = Date.now();
+    const value = { ...vectors[action], r: r.author, p: p.author, roundId: c.roundId, d: d.key, c: c.key, b: b.key,
+      audience: action === 'locate' ? b.key : a.key, requestId: randomUUID(), proofId: nonce(), iat, exp: iat + 30000, ...changes };
+    value.sig = sign(null, codec.signingBytes('Request', value), r.privateKey).toString('hex');
+    return value;
+  };
+  const send = async (value, owner = r) => {
+    const response = await signedPost(d, startPath, codec.canonical(value), owner);
+    return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  // Every discover that reaches A, over HTTP or handed over locally when A=B, is answered by A's ledger.
+  const acceptDiscovery = a.service.accessGrants.acceptDiscovery;
+  const acceptances = t.mock.method(a.service.accessGrants, 'acceptDiscovery');
+  const accepted = () => acceptances.mock.callCount();
+  // Each hint B's host hands to its worker, told as it is done: the explicit events the strict checks wait for. While one is
+  // under way the worker may list a hint whose lease the host has not read yet (the first line of its answer), and B then
+  // refuses to sign: a legal transient of the handoff, and the only failure a strict locate takes again.
+  // `handing` tells what runs within a handoff which hint it carries, so an injection below acts on its own handoff only;
+  // `handed` keeps what B's host made of each hint, by its digest (a status, or 'failed').
+  const gatewayHost = b.service.packagedAccess, deliverHint = gatewayHost.deliverHint;
+  const handoffs = { offer: 0, withdraw: 0, started: 0, open: 0, last: null }, handing = new AsyncLocalStorage(), handed = new Map();
+  gatewayHost.deliverHint = async (registration, raw, ...rest) => {
+    const hint = codec.decode('Hint', raw), digest = codec.digest(hint);
+    handoffs.started++;
+    handoffs.open++;
+    try {
+      const result = await handing.run({ digest, state: hint.state }, () => deliverHint(registration, raw, ...rest));
+      handed.set(digest, result.status);
+      if (result.status === 200) {
+        handoffs[hint.state]++;
+        handoffs.last = hint;
+      }
+      return result;
+    } catch (error) {
+      handed.set(digest, 'failed');
+      throw error;
+    } finally { handoffs.open--; }
+  };
+  t.after(() => { gatewayHost.deliverHint = deliverHint; });
+  // What X's worker answers to A's hints its host hands over: [state, status, Failure error or null].
+  const handedAtX = [];
+  if (split) {
+    const otherHost = x.service.packagedAccess, own = otherHost.deliverHint;
+    otherHost.deliverHint = async (registration, raw, ...rest) => {
+      const result = await own(registration, raw, ...rest);
+      handedAtX.push([codec.decode('Hint', raw).state, result.status,
+        result.status === 200 ? null : codec.decode('Failure', result.bytes).error]);
+      return result;
+    };
+    t.after(() => { otherHost.deliverHint = own; });
+  }
+  const located = async (value = request('locate')) => {
+    const before = accepted(), started = handoffs.started;
+    let { status, bytes } = await send(value);
+    if (status !== 200 && (handoffs.started !== started || handoffs.open)) {
+      await until(() => !handoffs.open, 'hint handoffs at B done');
+      ({ status, bytes } = await send(value = request('locate')));
+    }
+    assert.equal(status, 200, bytes.toString());
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, value, Date.now());
+    assert.equal(accepted(), before, 'locate opens nothing toward A');
+    return reply.result.data.hints;
+  };
+
+  // Closed by default: no enabled row, no hint, and a discover without a hint opens nothing toward A.
+  assert.deepEqual(await located(), []);
+  const blind = await send(request('discover'));
+  assert.notEqual(blind.status, 200);
+  assert.equal(accepted(), 0);
+
+  // One row of A's own ledger, enabled through A's original management path with the facts A holds.
+  const rootPath = join(a.service.root, randomUUID());
+  mkdirSync(rootPath);
+  const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
+  const kitCatalog = { current: { model: 'model' }, models: [{ id: 'model' }], efforts: [{ id: 'high' }],
+    options: [{ id: 'fast', type: 'boolean' }] };
+  a.service.options.save('catalog:' + projectId + ':kit', kitCatalog);
+  a.service.agentResources.sync();
+  const json = async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const invite = await json(await signedPost(a, '/v1/access/invites', JSON.stringify({ projectId, agentRef: agentRef(a.service, 'kit'),
+    packaged: 'reader/ask', model: 'model', effort: 'high', options: { fast: true } }), p));
+  const { grant } = await json(await signedPost(a, '/v1/access/claim', JSON.stringify({ token: invite.token }), r));
+  const ledger = a.service.accessGrants, managePath = streamPath({ kind: hostKind, id: a.id }, 'manage');
+  const manage = (enabled, owner = p) => signedPost(a, managePath, codec.canonical({ v: 1, profile: DISCOVERY, grantId: grant.id,
+    expectedRevision: ledger.revision, enabled, ...enabled && { receiver: facts.receiver, provider: facts.provider } }), owner);
+  assert.notEqual((await manage(true, r)).status, 200);
+  assert.deepEqual(await located(), []);
+  // A ledger write is substantive work: with A closed for a switch it is refused, nothing written.
+  {
+    const { activity } = a.service;
+    if (!activity.snapshot().recovered) activity.markRecovered();
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: activity.snapshot().activityEpoch });
+    assert.equal(gate.ok, true);
+    const revision = ledger.revision, closed = await manage(true);
+    assert.notEqual(closed.status, 200);
+    assert.equal(ledger.revision, revision);
+    activity.reopen();
+  }
+  // The first handoff of the hint takes its time at B's host: the worker lists the hint before the host has its lease. The
+  // locate waits for the handoff to be done, then is strict.
+  const pluginHostB = b.service.providers.pluginHost, streamRecord = pluginHostB.streamRecord;
+  const widened = [];
+  const slowed = t.mock.method(pluginHostB, 'streamRecord', async (...args) => {
+    const response = await streamRecord.apply(pluginHostB, args);
+    const carried = handing.getStore();
+    if (!widened.length && carried?.state === 'offer' && args[2] === 'hint' && args[3].method === 'POST') {
+      widened.push(carried.digest);
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    return response;
+  });
+  const offered = handoffs.offer;
+  const opened = await json(await manage(true));
+  assert.ok(opened.generation);
+  await until(() => handoffs.offer > offered, 'hint handed over at B');
+  slowed.mock.restore();
+  const hints = await located();
+  assert.deepEqual(widened, [codec.digest(hints[0])], 'the handoff widened is that of the hint located');
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].a, a.key);
+  codec.checkHint(hints[0], { profile: DISCOVERY, r: r.author, p: p.author, roundId: c.roundId, b: b.key, a: a.key }, Date.now());
+
+  const discover = request('discover');
+  const before = accepted();
+  const found = await send(discover);
+  assert.equal(found.status, 200, found.bytes.toString());
+  const reply = codec.decode('Reply', found.bytes);
+  codec.checkReply(reply, discover, Date.now());
+  assert.equal(reply.audience, a.key);
+  assert.deepEqual(reply.result.data.items.map(item => [item.grantId, item.generation, item.name]),
+    [[grant.id, opened.generation, '阅读助手']]);
+  assert.equal(accepted(), before + 1);
+  let discovered = 1;
+
+  // X is handed A's hint (the pilot hands hints to every gateway of the space) but is bound to no machine of R and aligned
+  // with none: its worker refuses to keep it, and X answers nothing for R. A locate and a discover naming X as B are refused
+  // before anything of them reaches X: no request read there, no proof spent there, nothing signed there, nothing asked of
+  // A's ledger.
+  if (split) {
+    await until(() => handedAtX.length, 'the hint handed to X');
+    assert.deepEqual(handedAtX[0], ['offer', 403, 'forbidden']);
+    assert.ok(handedAtX.every(([, status]) => status !== 200), 'never kept at X');
+    const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery');
+    const signing = t.mock.method(x.service.packagedAccess, 'deliverLocate');
+    const entered = x.entered.length, asked = accepted();
+    assert.notEqual((await send(request('locate', { b: x.key, audience: x.key }))).status, 200, 'locate');
+    assert.notEqual((await send(request('discover', { b: x.key }))).status, 200, 'discover');
+    assert.deepEqual(x.entered.slice(entered).filter(line => line.includes('/streams/')), []);
+    assert.deepEqual([spent.mock.callCount(), signing.mock.callCount(), accepted()], [0, 0, asked]);
+    spent.mock.restore();
+    signing.mock.restore();
+  }
+
+  // A hands B the same signed hint once more, as a rescan of its rounds may: B's worker only acknowledges it, B's host keeps
+  // the lease it took first, and a locate and a discover right after both still find the hint.
+  // `toB`: the route A sends its hints to B by, as A's own sending of the first one took it.
+  let toB;
+  if (split) {
+    const open = a.crossing.openStream, repeated = Promise.withResolvers();
+    const opening = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
+      if (name !== 'hint' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
+      opening.mock.restore();
+      toB = { to, record, options };
+      const bytes = Buffer.from(await new Response(options.body).arrayBuffer());
+      const body = () => Readable.toWeb(Readable.from([bytes]));
+      const response = await open.call(a.crossing, to, record, name, { ...options, body: body() });
+      // The repeat is an exchange of its own, ended here once its acknowledgement is read.
+      const own = new AbortController();
+      (async () => {
+        const again = await open.call(a.crossing, to, record, name, { ...options, body: body(), signal: own.signal });
+        const reader = again.body.getReader();
+        let text = '';
+        while (!text.includes('\n')) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          text += Buffer.from(value).toString();
+        }
+        return { status: again.status, text, hint: codec.decode('Hint', bytes) };
+      })().finally(() => own.abort()).then(repeated.resolve, repeated.reject);
+      return response;
+    });
+    const again = await until(() => repeated.promise, 'the same hint handed over twice');
+    assert.equal(again.status, 200, again.text);
+    assert.equal(codec.decode('HintAck', Buffer.from(again.text.trim())).hintHash, codec.digest(again.hint));
+    const [found] = await located();
+    assert.equal(codec.digest(found), codec.digest(again.hint));
+    const discoverAgain = request('discover'), answered = await send(discoverAgain);
+    assert.equal(answered.status, 200, answered.bytes.toString());
+    codec.checkReply(codec.decode('Reply', answered.bytes), discoverAgain, Date.now());
+    assert.equal(accepted(), before + ++discovered);
+  }
+
+  // A renewal under the same certificate goes on with the lease: a locate B has signed and writes back only after a renewal
+  // came, and a discover A answers only after one, both still finish; each still within its hint's own deadline.
+  if (split) {
+    // The renewal A sends every 30 seconds, sent at the moment the test needs it: the hint B holds, signed again by A's machine
+    // under a later iat, over A's own exchange with B's gateway. B takes it as any renewal under the same certificate.
+    // The hint B lists now, and a renewal of it signed at the moment it is sent; `send` hands it to B as A's exchange does.
+    const held = async () => (await located())[0];
+    const renewalOf = base => {
+      const { sig, ...value } = base, iat = Date.now();
+      Object.assign(value, { iat, exp: iat + 60_000 });
+      value.sig = sign(null, codec.signingBytes('Hint', value), a.service.friends.identity.privateKey).toString('hex');
+      return value;
+    };
+    const handTo = async value => {
+      const own = new AbortController();
+      try {
+        return await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
+          body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(value))])) }).then(answer => answer.status, () => 'failed');
+      } finally { own.abort(); }
+    };
+    const renew = async base => {
+      const value = renewalOf(base), digest = codec.digest(value);
+      assert.equal(await handTo(value), 200);
+      await until(() => handed.has(digest), 'the renewal handed over at B');
+      assert.equal(handed.get(digest), 200);
+      return value;
+    };
+    const renewedTo = async value => assert.equal(codec.digest(await held()), codec.digest(value));
+
+    let base = await held(), next;
+    const deliverLocate = gatewayHost.deliverLocate;
+    gatewayHost.deliverLocate = async (...args) => {
+      gatewayHost.deliverLocate = deliverLocate;
+      const result = await deliverLocate(...args);
+      next = await renew(base);
+      return result;
+    };
+    const late = request('locate'), { status, bytes } = await send(late);
+    assert.equal(status, 200, bytes.toString());
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, late, Date.now());
+    assert.equal(reply.result.data.hints.length, 1);
+    assert.notEqual(codec.digest(reply.result.data.hints[0]), codec.digest(next), 'the hint it read before the renewal');
+    assert.ok(reply.exp <= reply.result.data.hints[0].exp, 'no later than the hint it carries');
+    await renewedTo(next);
+
+    base = await held();
+    acceptances.mock.mockImplementationOnce(async (...args) => {
+      next = await renew(base);
+      return acceptDiscovery.apply(a.service.accessGrants, args);
+    }, accepted());
+    const across = request('discover'), answered = await send(across);
+    assert.equal(answered.status, 200, answered.bytes.toString());
+    codec.checkReply(codec.decode('Reply', answered.bytes), across, Date.now());
+    assert.equal(accepted(), before + ++discovered);
+    await renewedTo(next);
+
+    // A renewal cut off at B after B's worker took it and before B's host read its answer: the hint the worker now lists
+    // stands on the lease first taken, and a locate and a discover right after find it and use it.
+    // Only the handoff carrying this renewal is cut; any other (A's own renewals go on meanwhile) passes untouched.
+    next = renewalOf(await held());
+    const target = codec.digest(next), cuts = [];
+    const pluginHost = b.service.providers.pluginHost, stream = pluginHost.streamRecord;
+    const cutting = t.mock.method(pluginHost, 'streamRecord', async (...args) => {
+      const response = await stream.apply(pluginHost, args);
+      if (handing.getStore()?.digest !== target || args[2] !== 'hint' || args[3].method !== 'POST') return response;
+      cuts.push(target);
+      await response.body?.cancel();
+      throw new DOMException('cut off', 'AbortError');
+    });
+    assert.notEqual(await handTo(next), 200);
+    await until(() => handed.has(target), 'the cut handoff ended');
+    cutting.mock.restore();
+    assert.deepEqual([cuts.length, handed.get(target)], [1, 'failed'], 'this renewal, and only it, was cut after the worker took it');
+    await renewedTo(next);
+    const afterCut = request('discover'), discovered2 = await send(afterCut);
+    assert.equal(discovered2.status, 200, discovered2.bytes.toString());
+    codec.checkReply(codec.decode('Reply', discovered2.bytes), afterCut, Date.now());
+    assert.equal(accepted(), before + ++discovered);
+  }
+
+  // Renewals and the handoffs that hold hints take no ticket of the maintenance gate: with a hint held and renewed, B stays
+  // idle, closes for a switch, drains and is still clear after another renewal came in while closed.
+  if (split) {
+    const { activity } = b.service, renewals = () => b.entered.filter(line => line.endsWith('/streams/hint')).length;
+    // Startup recovery is the harness's to finish here: what the backend before left was nothing.
+    if (!activity.snapshot().recovered) activity.markRecovered();
+    const before = activity.snapshot(), seen = renewals();
+    await until(() => renewals() > seen, 'a renewal at B');
+    const after = activity.snapshot();
+    console.log('B activity across a renewal', JSON.stringify({ before, after }));
+    assert.deepEqual([after.busyCount, after.drainCount, after.activityEpoch, after.lastActiveAt],
+      [0, 0, before.activityEpoch, before.lastActiveAt]);
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: after.activityEpoch });
+    assert.equal(gate.ok, true);
+    const closedAt = renewals();
+    await until(() => renewals() > closedAt, 'a renewal at B while closed');
+    const drained = await activity.waitDrained({ timeoutMs: 1000, clock: b.service.clock });
+    const clear = activity.stillClear(gate.epoch);
+    console.log('B gate closed across a renewal', JSON.stringify({ gate, drained, clear, snapshot: activity.snapshot() }));
+    assert.deepEqual([drained, clear], [{ ok: true }, { ok: true }]);
+    activity.reopen();
+  }
+
+  // A locate B is still signing holds B's drain: a switch closed meanwhile waits until its answer is written. A new exchange
+  // while B is closed is refused before its proof is spent there.
+  if (split) {
+    const { activity, packagedAccess: gatewayHost, actionContexts } = b.service, source = gatewayHost.locateSource;
+    const reached = Promise.withResolvers(), held = Promise.withResolvers();
+    let reads = 0;
+    gatewayHost.locateSource = (...args) => {
+      const live = source(...args);
+      return { ...live, async list(...more) {
+        if (++reads === 1) {
+          reached.resolve();
+          await held.promise;
+        }
+        return live.list(...more);
+      } };
+    };
+    const consumed = t.mock.method(actionContexts, 'consumeDiscovery');
+    const pending = send(request('locate'));
+    await reached.promise;
+    assert.equal(consumed.mock.callCount(), 1);
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: activity.snapshot().activityEpoch });
+    assert.equal(gate.ok, true);
+    const waiting = await activity.waitDrained({ timeoutMs: 300, clock: b.service.clock });
+    console.log('B drain while a locate is signed', JSON.stringify(waiting));
+    assert.equal(waiting.ok, false);
+    assert.notEqual((await send(request('locate'))).status, 200);
+    assert.equal(consumed.mock.callCount(), 1, 'refused before its proof was spent');
+    held.resolve();
+    const answered = await pending;
+    assert.equal(answered.status, 200, answered.bytes.toString());
+    assert.equal(codec.decode('Reply', answered.bytes).result.data.hints.length, 1);
+    assert.deepEqual(await activity.waitDrained({ timeoutMs: 5000, clock: b.service.clock }), { ok: true });
+    assert.deepEqual(activity.stillClear(gate.epoch), { ok: true });
+    activity.reopen();
+    gatewayHost.locateSource = source;
+    consumed.mock.restore();
+    assert.equal((await located()).length, 1);
+  }
+
+  // An abnormal exit of A's plugin host leaves its gateway record behind; nothing of the ledger or any record is changed.
+  // The next generation clears that record and registers anew, the round comes back, and A offers the enabled row again.
+  const revision = ledger.revision, { pluginHost } = a.service.views, withdrawnBefore = handoffs.withdraw;
+  const exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
+  pluginHost.child.kill('SIGKILL');
+  await exited;
+  if (split) {
+    // A's rounds end with its worker (its backend, certificate and holder record all stay): A withdraws its hint at B at
+    // once, as any withdrawal, before the worker is back; nothing is located through B meanwhile.
+    await until(() => handoffs.withdraw > withdrawnBefore, "the hint withdrawn at B as A's worker stopped");
+    assert.deepEqual([handoffs.last.state, handoffs.last.a, handoffs.last.roundId], ['withdraw', a.key, c.roundId]);
+    assert.deepEqual(await located(), []);
+  }
+  await a.probe('read', { kind });
+  await until(async () => {
+    const value = request('locate'), { status, bytes } = await send(value);
+    return status === 200 && codec.decode('Reply', bytes).result.data.hints.length === 1;
+  }, 'hint again after A restarted');
+  assert.equal((await located()).length, 1);
+  assert.equal(ledger.revision, revision);
+  assert.equal(a.service.protocols.list(KIND).length, 1);
+
+  // A's worker stops once more, and the withdrawal for the term that ended is held at its challenge until B has taken the
+  // offer A makes once its worker is back. Let go then, it must not take that offer away: the hint stays, located through B.
+  if (split) {
+    const holderHost = a.service.packagedAccess, open = a.crossing.openStream;
+    const challenged = Promise.withResolvers(), release = Promise.withResolvers();
+    let ended = false, farewell;
+    const off = holderHost.rounds.watch(() => { if (!holderHost.rounds.current(p.author, r.author)) ended = true; });
+    const holding = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
+      // The first challenge to B once A's round ended here is the withdrawal's: no offer is made without a round.
+      if (farewell || !ended || name !== 'select' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
+      farewell = (async () => {
+        challenged.resolve();
+        await release.promise;
+        return open.call(a.crossing, to, record, name, options);
+      })();
+      return farewell;
+    });
+    const { pluginHost } = a.service.views, exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
+    pluginHost.child.kill('SIGKILL');
+    await exited;
+    await challenged.promise;
+    const offered = handoffs.offer;
+    await a.probe('read', { kind });
+    await until(() => handoffs.offer > offered, "the offer once A's worker is back");
+    const current = handoffs.last;
+    release.resolve();
+    await farewell.then(() => {}, () => {});
+    await until(() => !handoffs.open, 'whatever the withdrawal brought to B done');
+    holding.mock.restore();
+    off();
+    const [found] = await located();
+    assert.ok(found, 'a hint of A is still located through B');
+    assert.equal(codec.digest(found), codec.digest(current), 'the offer made after stays at B');
+  }
+
+  // Each proof once, wherever it is final: a replay is refused before B or A spend anything else.
+  const locate = request('locate');
+  assert.equal((await located(locate)).length, 1);
+  assert.notEqual((await send(locate)).status, 200);
+  assert.notEqual((await send(discover)).status, 200);
+  assert.equal(accepted(), before + discovered);
+  // Another root on D's entrance, or a request R did not sign, is refused at D.
+  assert.notEqual((await send(request('locate'), generateIdentity())).status, 200);
+  assert.notEqual((await send({ ...request('locate'), sig: '0'.repeat(128) })).status, 200);
+  // The use profile stays closed on every entrance.
+  for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
+
+  // The locked model gone from the agent's catalog for a while: the row stays enabled and the ledger as it was, the hint is
+  // withdrawn meanwhile, and it is offered again as the model is back, nothing else happening.
+  {
+    const revision = ledger.revision, withdrawn = handoffs.withdraw;
+    a.service.options.save('catalog:' + projectId + ':kit', { ...kitCatalog, current: { model: 'other' }, models: [{ id: 'other' }] });
+    a.service.agentResources.sync();
+    await until(() => handoffs.withdraw > withdrawn, 'hint withdrawn while the model is gone');
+    assert.deepEqual(await located(), []);
+    const offered = handoffs.offer;
+    a.service.options.save('catalog:' + projectId + ':kit', kitCatalog);
+    a.service.agentResources.sync();
+    await until(() => handoffs.offer > offered, 'hint offered again with the model back');
+    assert.equal((await located()).length, 1);
+    assert.equal(ledger.revision, revision);
+  }
+
+  // Closing the row withdraws the hint at B; nothing is located or discovered any more.
+  const withdrawn = handoffs.withdraw;
+  await json(await manage(false));
+  await until(() => handoffs.withdraw > withdrawn, 'withdrawal handed over at B');
+  assert.deepEqual(await located(), []);
+  assert.notEqual((await send(request('discover'))).status, 200);
+  assert.equal(accepted(), before + discovered);
+});
+
+// A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
+// to that owner; the ledger is not written and no hint goes anywhere.
+test('production loader: a holder without friends refuses to enable a row, saying why, nothing written or offered', async t => {
+  const a = await machine(t, '4', null, generateIdentity(), { native: true, start: production, space: { name: 'p', members: [] },
+    extra: holderPlugins });
+  const p = a.root, r = generateIdentity(), hostKind = records.host.name;
+  assert.equal(a.service.plugins.installedRows().has('friends'), false);
+  const rootPath = join(a.service.root, randomUUID());
+  mkdirSync(rootPath);
+  const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
+  a.service.options.save('catalog:' + projectId + ':kit', { current: { model: 'model' }, models: [{ id: 'model' }],
+    efforts: [{ id: 'high' }], options: [{ id: 'fast', type: 'boolean' }] });
+  a.service.agentResources.sync();
+  const json = async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const invite = await json(await signedPost(a, '/v1/access/invites', JSON.stringify({ projectId, agentRef: agentRef(a.service, 'kit'),
+    packaged: 'reader/ask', model: 'model', effort: 'high', options: { fast: true } }), p));
+  const { grant } = await json(await signedPost(a, '/v1/access/claim', JSON.stringify({ token: invite.token }), r));
+  const roundId = randomBytes(16).toString('hex');
+  const claim = (who, peer, role) => signRecord({ kind: 'coda/friend-claim', author: who.author, id: peer.author, version: 1,
+    body: { role, roundId } }, who.privateKey);
+  const ledger = a.service.accessGrants, revision = ledger.revision;
+  const handed = t.mock.method(a.service.packagedAccess, 'deliverHint'), opened = t.mock.method(a.crossing, 'openStream');
+  const response = await signedPost(a, streamPath({ kind: hostKind, id: a.id }, 'manage'), codec.canonical({ v: 1, profile: DISCOVERY,
+    grantId: grant.id, expectedRevision: revision, enabled: true, receiver: claim(r, p, 'init'), provider: claim(p, r, 'accept') }), p);
+  const text = await response.text();
+  assert.equal(response.status, 403, text);
+  const { error } = JSON.parse(text);
+  assert.deepEqual([error.code, error.message, error.effects], ['forbidden', '本机未安装 friends，暂时无法开启好友封装授权', 'none']);
+  assert.equal(ledger.revision, revision);
+  assert.equal(ledger.list().grants.find(row => row.id === grant.id)?.friendAccess ?? null, null);
+  assert.equal(handed.mock.callCount(), 0);
+  assert.equal(opened.mock.calls.filter(call => call.arguments[2] === 'hint').length, 0);
+});

@@ -122,7 +122,9 @@ export async function registerProvider(t, api, key) {
   return { ...await registerGateway(api), signLocated };
 }
 
-export async function registerGateway(api, register = start) {
+// activate 已按宿主证据登记过一次，这里换成本夹具交证据的登记。
+export async function registerGateway(api, register = start, release = stop) {
+  await release();
   const handoff = new WeakMap();
   const capabilities = { evidenceFor(req) {
     const value = handoff.get(req);
@@ -159,7 +161,7 @@ export async function gatewayHost(t, local, peer, anchor, remoteClaim, localClai
 
 export async function registeredReceiver(t, c, b, anchor, [receiver, provider]) {
   const api = await gatewayHost(t, c, b, anchor, provider, receiver, client);
-  return registerGateway(api, gatewayC.start);
+  return registerGateway(api, gatewayC.start, gatewayC.stop);
 }
 
 async function setup(t, origin, cert = f.selected.bCert) {
@@ -239,7 +241,7 @@ test('B 两次并存登记各读自己的提示，失效和重建不复活旧读
   const { source } = x.registration;
   const other = await import('../../../plugins/friends/packaged.mjs?other');
   const api = host(t);
-  const { registration: second, send } = await registerGateway(api, other.start);
+  const { registration: second, send } = await registerGateway(api, other.start, other.stop);
   t.after(() => other.stop());
   await x.offer();
   empty(second.source);
@@ -459,6 +461,7 @@ async function connected(t, same = false) {
     handoff.delete(req);
     return value;
   } };
+  await gatewayC.stop();
   await gatewayC.start(api, capabilities);
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
   const local = { id: api.record.owner, key: c, root: r, space: f.selectionOwner.space, cert: f.selected.cCert,
@@ -694,4 +697,90 @@ test('B 读口按提示期限复核，不等定时器触发', async t => {
   x.tick();
   empty(x.registration.source);
   assert.ok(snapshot.signal.aborted);
+});
+
+test('轮次交接带对方各台机器的绑定代次：解绑再绑换代，新绑的另一台不改原代次', async t => {
+  await setup(t);
+  const rounds = friendRounds(), told = t.mock.fn();
+  t.after(rounds.watch(told));
+  const bind = friends => main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends } } });
+  const links = () => {
+    const { pairs } = rounds.pairs();
+    assert.equal(pairs.length, 1);
+    return Object.fromEntries(pairs[0].links.map(({ machine, generation }) => [machine, generation]));
+  };
+  const first = links()[c];
+  assert.ok(Number.isSafeInteger(first));
+  bind([]);
+  assert.deepEqual(links(), {});
+  bind([link(r, c)]);
+  const again = links()[c];
+  assert.ok(again > first);
+  bind([link(r, c), link(r, a)]);
+  assert.equal(links()[c], again);
+  assert.ok(links()[a] > again);
+  assert.ok(told.mock.callCount() >= 3);
+});
+
+test('轮次交接按整份快照分帧送：配额内的大图谱每行都在宿主行上限内，接齐后与快照一致', async t => {
+  const { api } = await setup(t);
+  const rounds = friendRounds(), real = rounds.pairs;
+  // 400 对、每份声明 8 个端点量级的声明（各约 1.8 KB），另附绑定代次。
+  const pairs = Array.from({ length: 400 }, (_, i) => ({ claims: [{ pad: 'm'.repeat(1800), i }, { pad: 't'.repeat(1800), i }],
+    aligned: true, links: [{ machine: c, generation: i + 1 }] }));
+  rounds.pairs = () => ({ root: p, pairs });
+  t.after(() => { rounds.pairs = real; });
+  await registerGateway(api, register => start(register, { evidenceFor: () => ({ op: 'rounds' }) }));
+  const end = new AbortController();
+  t.after(() => end.abort());
+  const response = await api.handlers.get('select')(new Request('http://local/'), { record: api.record, signal: end.signal });
+  const reader = response.body.getReader();
+  let text = '';
+  // 读到 end 行为止；头一行若不是 begin，就只读这一行。
+  while (!text.includes('{"snapshot":"end"}\n') && !(text.includes('\n') && !text.startsWith('{"snapshot":"begin"')))
+    text += Buffer.from((await reader.read()).value).toString();
+  const lines = text.split('\n').slice(0, -1);
+  assert.ok(Buffer.byteLength(JSON.stringify({ root: p, pairs })) > 1 << 20, '整份写成一行会超过上限');
+  assert.ok(lines.every(line => Buffer.byteLength(line) <= 1 << 20));
+  const frames = lines.map(line => JSON.parse(line));
+  assert.deepEqual(frames[0], { snapshot: 'begin', root: p });
+  assert.deepEqual(frames.at(-1), { snapshot: 'end' });
+  assert.deepEqual(frames.slice(1, -1).map(frame => frame.pair), pairs);
+});
+
+// 宿主交来的 hint 的答复：先一行说租期，再一行回执。
+const told = text => text.split('\n').slice(0, 2);
+const ackOf = value => canonical({ v: 1, profile, hintHash: digest(value) });
+
+test('宿主交来的同一份提示：首次接纳新租期才说 held，重复的只回执即结束，原 offer 照列', async t => {
+  const x = await setup(t), evidence = { ...x.management, held: true };
+  const first = await x.send('hint', hint, evidence);
+  assert.equal(first.status, 200);
+  const reader = first.body.getReader();
+  assert.deepEqual(told(Buffer.from((await reader.read()).value).toString()), ['{"lease":"held"}', ackOf(hint)]);
+  const again = await x.send('hint', hint, evidence);
+  assert.equal(again.status, 200);
+  assert.equal(await again.text(), '{"lease":"none"}\n' + ackOf(hint) + '\n', '只回执，随即结束');
+  assert.deepEqual(x.hints(), [hint]);
+  reader.cancel();
+});
+
+test('宿主交来的同证续租沿用原租期：原交接不因续租结束，续租只说 renewed，撤回才结束原交接', async t => {
+  const x = await setup(t), evidence = { ...x.management, held: true };
+  const first = await x.send('hint', hint, evidence);
+  const reader = first.body.getReader();
+  await reader.read();
+  let ended = false;
+  const closing = reader.read().then(({ done }) => { ended = done; });
+  const renewed = signed('Hint', { ...hint, iat: x.tick() }, keys.a);
+  const again = await x.send('hint', renewed, evidence);
+  const renewal = await again.text();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ended, false, '续租不结束原交接');
+  assert.deepEqual(told(renewal), ['{"lease":"renewed"}', ackOf(renewed)]);
+  assert.deepEqual(x.hints(), [renewed]);
+  await x.send('hint', signed('Hint', { ...hint, state: 'withdraw', iat: x.tick() }, keys.a), evidence);
+  await closing;
+  assert.equal(ended, true, '撤回结束原交接');
+  empty(x.registration.source);
 });

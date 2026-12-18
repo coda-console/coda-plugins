@@ -194,7 +194,8 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] },
     { kind: 'coda/agent-runtime-gateway@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] },
     { kind: 'coda/agent-runtime@1', streams: ['runtime-out', 'runtime-in', 'runtime-result'] },
-    { kind: BRIDGE, streams: [...streams, 'runtime-out', 'runtime-in', 'session-v2', 'quota-summary', 'packet-claim', 'packet-budget'] }]);
+    { kind: BRIDGE, streams: [...streams, 'runtime-out', 'runtime-in', 'session-v2', 'quota-summary', 'packet-claim', 'packet-budget'] },
+    { kind: 'friends/packaged-access@1', streams: ['incoming-discovery', 'incoming-use'] }]);
   assert.deepEqual(definition.streams['quota-summary'].input.required, ['grant']);
   assert.equal(definition.streams['quota-summary'].shape, 'read');
   assert.deepEqual(manifest.uses['coda/agent-quota@1'], ['read']);
@@ -203,7 +204,7 @@ test('the bridge protocol is valid, exposes its friend streams and only reads co
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read']);
   assert.equal(manifest.contributes.agentWorkspaceDriver, undefined);
-  assert.equal(manifest.engines.coda, 80);
+  assert.equal(manifest.engines.coda, 88);
 });
 
 // 好友桥入口：不论有没有 Agent 授权，启动就以机器钥匙公开发 { v: 1, holder, bridge }，互认好友据此找到本机的桥（领红包）；
