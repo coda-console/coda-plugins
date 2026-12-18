@@ -41,8 +41,9 @@ function hostEvidence(coda, ctx) {
   return Object.hasOwn(hostOps, op) ? { op, ...evidence } : undefined;
 }
 
-// 登记的 key 以本进程号起头：上一代进程退出时没撤下的（异常退出，或退出中撤不下），下一代按来源认出并清掉。
-const GENERATION = process.pid + '/';
+// 登记的 key 以本进程启动时随机取的代次起头（同一进程里各模块实例共用）：上一代进程退出时没撤下的（异常退出，或
+// 退出中撤不下），下一代按来源认出并清掉。
+const GENERATION = (globalThis[Symbol.for('coda.friends.packaged.generation')] ??= randomUUID()) + '/';
 
 // 本插件自己的本机记录：本进程的还在登记即冲突，别的进程留下的先撤掉。
 async function clearLeftovers(coda) {

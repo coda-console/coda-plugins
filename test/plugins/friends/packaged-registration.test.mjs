@@ -1,4 +1,4 @@
-// 网关登记与上一代进程留下的本机记录：只认本插件自己的，按进程号分出这一代与上一代。
+// 网关登记与上一代进程留下的本机记录：只认本插件自己的，按每次进程启动随机取的代次分出这一代与上一代。
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -6,6 +6,8 @@ import records from '@coda-console/protocol/schemas/friend-packaged-access/recor
 import { start, stop } from '../../../plugins/friends/packaged.mjs';
 
 const KIND = records.gateway.name;
+// This process's generation: the prefix of the first key it registers under.
+let generation;
 
 // 宿主的本机记录：key 由插件给，UUID 由宿主派生；delete 后不再列出。
 function host() {
@@ -38,14 +40,25 @@ function host() {
 test('a record the previous process left (exited abnormally, or could not withdraw it as it exited) is cleared before registering anew', async t => {
   const { coda, rows, deleted } = host();
   t.after(stop);
-  const left = `${process.pid + 1}/${randomUUID()}`;
+  const left = `${randomUUID()}/${randomUUID()}`;
   rows.set(left, { kind: KIND, key: left, id: randomUUID(), plugin: 'friends', local: true });
   await start(coda);
   assert.deepEqual(deleted, [left]);
   const [row] = rows.values();
   assert.equal(rows.size, 1);
-  assert.ok(row.key.startsWith(process.pid + '/'));
+  generation = row.key.slice(0, row.key.indexOf('/') + 1);
+  assert.notEqual(generation, left.slice(0, left.indexOf('/') + 1));
   assert.notEqual(row.key, left);
+});
+
+test('an earlier process that had this process\'s PID left its record under that PID: it is cleared, not taken for this process', async t => {
+  const { coda, rows, deleted } = host();
+  t.after(stop);
+  const left = `${process.pid}/${randomUUID()}`;
+  rows.set(left, { kind: KIND, key: left, id: randomUUID(), plugin: 'friends', local: true });
+  await start(coda);
+  assert.deepEqual(deleted, [left]);
+  assert.equal(rows.size, 1);
 });
 
 test('after a normal exit that withdrew its record, the next registration takes a new key and nothing is cleared', async t => {
@@ -64,7 +77,7 @@ test('after a normal exit that withdrew its record, the next registration takes 
 
 test('a registration this process still has, or a record that is not this plugin\'s own, is a conflict and nothing is cleared', async t => {
   t.after(stop);
-  for (const row of [{ key: `${process.pid}/${randomUUID()}`, plugin: 'friends' }, { plugin: 'friends' }, { key: 'x', plugin: 'other' }]) {
+  for (const row of [{ key: `${generation}${randomUUID()}`, plugin: 'friends' }, { plugin: 'friends' }, { key: 'x', plugin: 'other' }]) {
     const { coda, rows, deleted } = host();
     rows.set('held', { kind: KIND, id: randomUUID(), local: true, ...row });
     await assert.rejects(start(coda), { code: 'conflict' });

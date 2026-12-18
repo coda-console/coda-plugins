@@ -1674,6 +1674,17 @@ test('production loader and shipped workers: closed by default, one row enabled 
     expectedRevision: ledger.revision, enabled, ...enabled && { receiver: facts.receiver, provider: facts.provider } }), owner);
   assert.notEqual((await manage(true, r)).status, 200);
   assert.deepEqual(await located(), []);
+  // A ledger write is substantive work: with A closed for a switch it is refused, nothing written.
+  {
+    const { activity } = a.service;
+    if (!activity.snapshot().recovered) activity.markRecovered();
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: activity.snapshot().activityEpoch });
+    assert.equal(gate.ok, true);
+    const revision = ledger.revision, closed = await manage(true);
+    assert.notEqual(closed.status, 200);
+    assert.equal(ledger.revision, revision);
+    activity.reopen();
+  }
   const opened = await json(await manage(true));
   assert.ok(opened.generation);
 
@@ -1717,6 +1728,45 @@ test('production loader and shipped workers: closed by default, one row enabled 
     console.log('B gate closed across a renewal', JSON.stringify({ gate, drained, clear, snapshot: activity.snapshot() }));
     assert.deepEqual([drained, clear], [{ ok: true }, { ok: true }]);
     activity.reopen();
+  }
+
+  // A locate B is still signing holds B's drain: a switch closed meanwhile waits until its answer is written. A new exchange
+  // while B is closed is refused before its proof is spent there.
+  if (split) {
+    const { activity, packagedAccess: gatewayHost, actionContexts } = b.service, source = gatewayHost.locateSource;
+    const reached = Promise.withResolvers(), held = Promise.withResolvers();
+    let reads = 0;
+    gatewayHost.locateSource = (...args) => {
+      const live = source(...args);
+      return { ...live, async list(...more) {
+        if (++reads === 1) {
+          reached.resolve();
+          await held.promise;
+        }
+        return live.list(...more);
+      } };
+    };
+    const consumed = t.mock.method(actionContexts, 'consumeDiscovery');
+    const pending = send(request('locate'));
+    await reached.promise;
+    assert.equal(consumed.mock.callCount(), 1);
+    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: activity.snapshot().activityEpoch });
+    assert.equal(gate.ok, true);
+    const waiting = await activity.waitDrained({ timeoutMs: 300, clock: b.service.clock });
+    console.log('B drain while a locate is signed', JSON.stringify(waiting));
+    assert.equal(waiting.ok, false);
+    assert.notEqual((await send(request('locate'))).status, 200);
+    assert.equal(consumed.mock.callCount(), 1, 'refused before its proof was spent');
+    held.resolve();
+    const answered = await pending;
+    assert.equal(answered.status, 200, answered.bytes.toString());
+    assert.equal(codec.decode('Reply', answered.bytes).result.data.hints.length, 1);
+    assert.deepEqual(await activity.waitDrained({ timeoutMs: 5000, clock: b.service.clock }), { ok: true });
+    assert.deepEqual(activity.stillClear(gate.epoch), { ok: true });
+    activity.reopen();
+    gatewayHost.locateSource = source;
+    consumed.mock.restore();
+    assert.equal((await located()).length, 1);
   }
 
   // An abnormal exit of A's plugin host leaves its gateway record behind; nothing of the ledger or any record is changed.

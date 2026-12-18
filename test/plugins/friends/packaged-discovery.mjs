@@ -698,3 +698,26 @@ test('B 读口按提示期限复核，不等定时器触发', async t => {
   empty(x.registration.source);
   assert.ok(snapshot.signal.aborted);
 });
+
+test('轮次交接带对方各台机器的绑定代次：解绑再绑换代，新绑的另一台不改原代次', async t => {
+  await setup(t);
+  const rounds = friendRounds(), told = t.mock.fn();
+  t.after(rounds.watch(told));
+  const bind = friends => main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends } } });
+  const links = () => {
+    const { pairs } = rounds.pairs();
+    assert.equal(pairs.length, 1);
+    return Object.fromEntries(pairs[0].links.map(({ machine, generation }) => [machine, generation]));
+  };
+  const first = links()[c];
+  assert.ok(Number.isSafeInteger(first));
+  bind([]);
+  assert.deepEqual(links(), {});
+  bind([link(r, c)]);
+  const again = links()[c];
+  assert.ok(again > first);
+  bind([link(r, c), link(r, a)]);
+  assert.equal(links()[c], again);
+  assert.ok(links()[a] > again);
+  assert.ok(told.mock.callCount() >= 3);
+});
