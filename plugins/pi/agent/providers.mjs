@@ -4,7 +4,7 @@
 // the plugin's state and used while its address cannot be reached.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { WEB_CHAT, WEB_IDS } from './config-options.mjs';
+import { WEB_CHAT } from './config-options.mjs';
 
 const log = (...args) => process.stderr.write(`[pi-agent] ${args.join(' ')}\n`);
 const parse = text => { try { return JSON.parse(text || '{}'); } catch { return {}; } };
@@ -90,24 +90,6 @@ export default async function codaProviders(pi) {
     pi.registerProvider(name, { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models });
     return name;
   }));
-  // Only the ordinary owner session receives this binding. Append it after configured
-  // providers, without caching its catalog or consulting an older provider's cached rows.
-  const service = webChatService();
-  if (service) {
-    try {
-      const models = (await listModels({ ...service, reasoning: false, vision: false }, undefined,
-        (url, init) => fetch(url, { ...init, redirect: 'error' }))).filter(m => WEB_IDS.includes(m.id));
-      for (const model of models) {
-        if (model.id === 'gemini-web') continue;
-        model.reasoning = true;
-        model.thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null };
-        model.compat = { thinkingFormat: 'openai', supportsReasoningEffort: true };
-      }
-      if (models.some(m => m.id === 'gemini-web') && new Set(models.map(m => m.id)).size === models.length) pi.registerProvider(WEB_CHAT, {
-        name: '模型路由 · 本机网页 Chat', baseUrl: service.url, apiKey: 'none', api: service.api, models,
-      });
-    } catch { log('本机网页 Chat 未就绪，请检查 Gemini Bridge 后重新读取模型'); }
-  }
   if (cacheFile && listed.some(Boolean)) {
     try { mkdirSync(state, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch (e) { log(`没能记下列出的模型：${e.message}`); }
   }

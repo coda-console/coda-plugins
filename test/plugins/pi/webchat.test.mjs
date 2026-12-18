@@ -4,17 +4,24 @@ import { json } from 'node:stream/consumers';
 import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { RouterServer } from '../../../plugins/model-router/lib/router.mjs';
 import { WebChat, BRIDGE, OWNER_BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
 import { WEB_CHAT, WEB_MODEL, parseModelValue, modelValue } from '../../../plugins/pi/agent/config-options.mjs';
 import { catalog } from '../../../plugins/pi/agent/isolated-providers.mjs';
-import codaProviders from '../../../plugins/pi/agent/providers.mjs';
+import configuredProviders from '../../../plugins/pi/agent/providers.mjs';
+import webChatProvider from '../../../plugins/pi/agent/webchat-provider.mjs';
 import { setup, frame, done } from '../gemini-bridge/fixture.mjs';
+
+async function codaProviders(pi) {
+  await configuredProviders(pi);
+  await webChatProvider(pi);
+}
 
 // 两个宿主资源入口都在随机回环。只去掉宿主加在本机 URL 前的资源前缀，不另起真实网页或网关。
 async function exposed(t, base, dispatch) {
@@ -62,6 +69,7 @@ test('本机服务保留完整前缀，不当作别名、不进隔离目录或�
   assert.equal(entries.at(-1)[0], WEB_CHAT);
   assert.equal(entries.find(([name]) => name === '模型路由')[1].api, 'openai-responses');
   assert.equal(entries.find(([name]) => name === '哈基米')[1].api, 'openai-completions');
+  assert.equal(entries.find(([name]) => name === '哈基米')[1].streamSimple, undefined);
   assert.equal((await catalog()).defaultModel, '模型路由/default');
 });
 
@@ -127,9 +135,63 @@ async function routed(t, bridge, ownerBridge) {
   return service.url;
 }
 
+test('独立安装的 Pi 可加载不带 node_modules 的网页扩展，列出机主模型', async t => {
+  const root = join(import.meta.dirname, '../../../plugins/pi');
+  const dir = mkdtempSync(join(tmpdir(), 'pi-web-standalone-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of ['webchat-provider.mjs', 'providers.mjs', 'config-options.mjs'])
+    copyFileSync(join(root, 'agent', file), join(dir, file));
+  const requests = [];
+  const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', (req, res) => {
+    requests.push(req.method);
+    res.end(JSON.stringify({ data: [{ id: 'gemini-web' }, { id: 'gemini-web-neon' }] }));
+  });
+  const { stdout, stderr } = await promisify(execFile)(process.execPath, [
+    join(root, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'),
+    '--offline', '--no-session', '--no-extensions', '--no-mcp',
+    '-e', join(dir, 'webchat-provider.mjs'), '--list-models', 'gemini-web-neon',
+  ], {
+    cwd: dir, timeout: 30000,
+    env: { HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi'), PI_OFFLINE: '1', PI_TELEMETRY: '0',
+      CODA_MODEL_PROVIDERS: JSON.stringify({ [WEB_CHAT]: service }) },
+  });
+  assert.deepEqual(requests, ['GET'], stderr);
+  assert.ok(stdout.split('\n').some(line => {
+    const [provider, model] = line.trim().split(/\s+/);
+    return provider === WEB_CHAT && model === 'gemini-web-neon';
+  }), stderr || stdout);
+});
+
+test('机主网页请求遇到断连、流中错误或超限，只发一次且 Pi 不会自动续发', async t => {
+  const { normalizeContext, isRetryableAssistantError, isContextOverflow } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/index.js');
+  let posts = 0;
+  const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }] }));
+    await json(req);
+    posts++;
+    if (posts === 1) return res.destroy();
+    if (posts === 3) return res.writeHead(413, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ error: { message: 'context_length_exceeded' } }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + 'data: {"error":{"message":"503 service unavailable"}}\n\n');
+  });
+  env(t, { [WEB_CHAT]: service }, {});
+  let web;
+  await codaProviders({ registerProvider(provider, row) { web = row; } });
+  const model = { ...web.models[0], provider: WEB_CHAT, api: web.api, baseUrl: web.baseUrl };
+  const context = normalizeContext({ messages: [{ role: 'user', content: 'once', timestamp: Date.now() }] });
+  for (const expected of [1, 2, 3]) {
+    const last = await web.streamSimple(model, context, { apiKey: 'none', maxRetries: 2, timeoutMs: 5000 }).result();
+    assert.equal(posts, expected);
+    assert.equal(last.stopReason, 'error');
+    assert.equal(isRetryableAssistantError(last), false, last.errorMessage);
+    assert.equal(isContextOverflow(last, model.contextWindow), false, last.errorMessage);
+    if (expected === 3) assert.match(last.errorMessage, /输入过长/);
+  }
+});
+
 test('托管网页的三个模型在机主路由下传递三档推理强度，同批两项工具按原 ID 回传', async t => {
   const ai = '../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/';
-  const { stream } = await import(ai + 'api/openai-completions.js');
   const { normalizeContext } = await import(ai + 'utils/transcript.js');
   const { getSupportedThinkingLevels } = await import(ai + 'models.js');
   const chats = [];
@@ -162,8 +224,9 @@ test('托管网页的三个模型在机主路由下传递三档推理强度，�
   }) });
   assert.equal(denied.status, 400);
   const url = await routed(t, direct, owner);
-  let listed;
-  await codaProviders({ registerProvider(provider, { api, baseUrl, models }) {
+  let listed, stream;
+  await codaProviders({ registerProvider(provider, { api, baseUrl, models, streamSimple }) {
+    stream = streamSimple;
     listed = models.map(m => ({ ...m, provider, api, baseUrl }));
   } });
   assert.deepEqual(listed.map(m => m.id), ['gemini-web', 'gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon']);
@@ -176,7 +239,7 @@ test('托管网页的三个模型在机主路由下传递三档推理强度，�
     assert.deepEqual(getSupportedThinkingLevels(model), levels);
     const messages = [{ role: 'user', content: 'read both', timestamp: Date.now() }];
     const ask = () => stream(model, normalizeContext({ messages, tools }), {
-      apiKey: 'none', maxRetries: 0, timeoutMs: 5000, reasoningEffort: levels[i],
+      apiKey: 'none', maxRetries: 2, timeoutMs: 5000, reasoning: levels[i],
     }).result();
     const first = await ask();
     assert.equal(first.stopReason, 'toolUse', first.errorMessage);

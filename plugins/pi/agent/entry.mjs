@@ -243,7 +243,8 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
   await getPiVersion();
   const args = ['--mode', 'rpc', '--session-id', session.sessionId, ...extraArgs];
   // The providers set in Coda (`pi.providers`), registered by an extension that lists their models as Pi starts.
-  if (webChatService() || Object.keys(settings['pi.providers'] ?? {}).length) args.push('--extension', join(pluginPath, 'agent', 'providers.mjs'));
+  if (Object.keys(settings['pi.providers'] ?? {}).length) args.push('--extension', join(pluginPath, 'agent', 'providers.mjs'));
+  if (webChatService()) args.push('--extension', join(pluginPath, 'agent', 'webchat-provider.mjs'));
   if (Object.keys(mcpServers).length) {
     args.push('--extension', join(pluginPath, 'agent', 'coda-mcp.mjs'));
   }
@@ -1018,7 +1019,9 @@ const methods = {
       // The one fixed mode (config-options.mjs): nothing to change in Pi.
       if (value !== PI_MODE) throw Object.assign(new Error(`不支持的工作模式：${value}`), { code: -32602 });
     } else if (configId === 'model') {
-      if (session.turn && [value, session.currentModelValue, session.chosenModelValue].some(isWebModel)) {
+      // After a failed restore, only the pinned selection still identifies the web model.
+      const switchingWeb = [value, session.currentModelValue, session.chosenModelValue].some(isWebModel);
+      if (session.turn && switchingWeb) {
         throw Object.assign(new Error('请在当前轮结束后切换本机网页模型'), { code: -32602 });
       }
       if (isWebModel(value) && (!webChatService() || !WEB_IDS.includes(parseModelValue(value).modelId) ||
@@ -1046,7 +1049,7 @@ const methods = {
       }
       const { provider, modelId } = parseModelValue(value);
       await session.pi.send('set_model', { provider, modelId }, { timeout: 15000 });
-      if (isWebModel(value) || isWebModel(session.currentModelValue)) session.chosenThinkingLevel = null;
+      if (switchingWeb) session.chosenThinkingLevel = null;
       session.chosenModelValue = value;
       session.currentModelValue = value;
       // The RPC may clamp unsupported levels. Only display the actual selection.
