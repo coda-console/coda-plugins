@@ -1,6 +1,6 @@
 {
   "name": "@coda-console/layer-darwin-arm64",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Layer 的 macOS Apple Silicon 签名二进制与发布清单",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

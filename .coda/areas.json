@@ -6,6 +6,7 @@
   "composer 插件": ["plugins/composer/"],
   "cursor 插件": ["plugins/cursor/"],
   "feishu 插件": ["plugins/feishu/"],
+  "gemini-bridge 插件": ["plugins/gemini-bridge/"],
   "git 插件": ["plugins/git/"],
   "grok 插件": ["plugins/grok/"],
   "grok-bot 插件": ["plugins/grok-bot/"],

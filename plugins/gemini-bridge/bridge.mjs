@@ -1,0 +1,150 @@
+import { once } from 'node:events';
+import { request } from 'node:http';
+
+const MODEL = 'gemini-web';
+const MAX = 16 * 1024 * 1024;
+
+function json(res, status, value) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store',
+    ...(status >= 400 ? { 'x-should-retry': 'false' } : {}) });
+  res.end(JSON.stringify(value));
+}
+
+function failure(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+async function readJSON(stream) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX) throw failure(413, '网页桥消息过大');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+// 只转发 Chat 用到的字段。网页桥只在正文为空时才读取 assistant.tool_calls。
+function chatBody(input) {
+  if (input?.model !== MODEL || !Array.isArray(input.messages) || !input.messages.length)
+    throw failure(400, '需要 gemini-web 和非空 messages');
+  const messages = [];
+  for (const msg of input.messages) {
+    const content = msg?.content;
+    if (!msg || msg.images || msg.audio || msg.files || !(typeof content === 'string' ||
+        (content == null && msg.role === 'assistant' && msg.tool_calls?.length) ||
+        (Array.isArray(content) && content.every(p => p?.type === 'text' && typeof p.text === 'string'))))
+      throw failure(400, 'Gemini Bridge 仅支持文本消息和工具调用');
+    if (msg.role === 'assistant' && content?.length && msg.tool_calls?.length) {
+      messages.push({ role: msg.role, content }, { ...msg, content: null });
+    } else messages.push(msg);
+  }
+  return JSON.stringify({ model: MODEL, messages, tools: input.tools, tool_choice: input.tool_choice,
+    stream: input.stream !== false });
+}
+
+// 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
+async function upstream(port, prefix, signal, body, session) {
+  const headers = {};
+  if (body) headers['content-type'] = 'application/json';
+  if (session) headers['x-session-id'] = session;
+  const req = request({ host: '127.0.0.1', port, signal, agent: false, headers,
+    method: body ? 'POST' : 'GET', path: prefix + (body ? '/v1/chat/completions' : '/v1/models') });
+  // 收到响应头以后仍可取消。此时 ClientRequest 也会收到 error，监听保留到请求结束。
+  const reply = await new Promise((resolve, reject) => {
+    req.once('response', resolve);
+    req.on('error', reject);
+    req.end(body);
+  });
+  if (reply.statusCode !== 200) {
+    reply.destroy();
+    throw failure(reply.statusCode >= 400 ? reply.statusCode : 502, '网页桥请求失败 (HTTP ' + reply.statusCode + ')');
+  }
+  return reply;
+}
+
+// 网页可能只返回工具结束原因。不能让 Pi 在没有调用的情况下进入工具循环。
+function checkCalls(tools, hasCalls, finish) {
+  if ((hasCalls && !tools?.length) || (finish === 'tool_calls' && !hasCalls))
+    throw failure(502, '网页桥返回了未声明或空的工具调用');
+}
+
+// 上游每个 data 行是一帧。200 也会在流中报错，且正常结束必须有 finish_reason 和 [DONE]。
+async function forwardStream(reply, res, signal, tools) {
+  if (!reply.headers['content-type']?.startsWith('text/event-stream'))
+    throw failure(502, '网页桥未返回事件流');
+  reply.setEncoding('utf8');
+  let rest = '', finished = false, hasCalls = false;
+  for await (const chunk of reply) {
+    const lines = (rest + chunk).split('\n');
+    rest = lines.pop();
+    if (rest.length > MAX) throw failure(502, '网页桥事件过大');
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') {
+        if (!finished) throw failure(502, '网页桥未完成生成');
+        return res.end('data: [DONE]\n\n');
+      }
+      const frame = JSON.parse(data);
+      if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
+      const choice = frame.choices[0];
+      if (choice?.delta?.tool_calls?.length) hasCalls = true;
+      checkCalls(tools, hasCalls, choice?.finish_reason);
+      if (choice?.finish_reason) finished = true;
+      if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      if (!res.write('data: ' + data + '\n\n')) await once(res, 'drain', { signal });
+    }
+  }
+  throw failure(502, '网页桥响应中断');
+}
+
+export function handler(base, port, gateway) {
+  let busy = false;
+  return async (req, res) => {
+    const list = req.method === 'GET' && req.url === base + '/models';
+    const chat = req.method === 'POST' && req.url === base + '/chat/completions';
+    if (!list && !chat) return json(res, 404, { error: { message: '未知接口' } });
+    if (chat && busy) return json(res, 409, { error: { message: '网页桥忙，请等待上一轮结束' } });
+    if (chat) busy = true;
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    try {
+      let input, body;
+      if (chat) {
+        try { input = await readJSON(req); }
+        catch (error) { throw error.status ? error : failure(400, '无法解析 Chat 请求'); }
+        body = chatBody(input);
+      }
+      const prefix = gateway ? gateway.prefix : '';
+      if (prefix === undefined) throw failure(503, '托管网页桥未就绪，请检查资源页和 3182 端口');
+      const check = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+      const models = await readJSON(await upstream(port, prefix, check));
+      const model = models?.data?.find(m => m?.id === MODEL && m.owned_by === 'google-web-bridge');
+      if (!model) throw failure(502, '该端口未提供 Gemini 网页桥模型');
+      if (list) return json(res, 200, { object: 'list', data: [{ ...model, input_modalities: ['text'] }] });
+
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
+      if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
+      const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
+      if (input.stream !== false) await forwardStream(reply, res, signal, input.tools);
+      else {
+        const result = await readJSON(reply);
+        if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
+        const choice = result.choices[0];
+        checkCalls(input.tools, choice.message.tool_calls?.length, choice.finish_reason);
+        json(res, 200, result);
+      }
+    } catch (error) {
+      if (res.destroyed) return;
+      const message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
+      const value = { error: { type: 'bridge_error', message } };
+      if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
+      else json(res, error.status ?? 502, value);
+    } finally {
+      controller.abort();
+      if (chat) busy = false;
+    }
+  };
+}
