@@ -6,6 +6,7 @@ import { createServer, request } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import test from 'node:test';
@@ -1653,15 +1654,25 @@ test('production loader and shipped workers: closed by default, one row enabled 
   // Each hint B's host hands to its worker, told as it is done: the explicit events the strict checks wait for. While one is
   // under way the worker may list a hint whose lease the host has not read yet (the first line of its answer), and B then
   // refuses to sign: a legal transient of the handoff, and the only failure a strict locate takes again.
+  // `handing` tells what runs within a handoff which hint it carries, so an injection below acts on its own handoff only;
+  // `handed` keeps what B's host made of each hint, by its digest (a status, or 'failed').
   const gatewayHost = b.service.packagedAccess, deliverHint = gatewayHost.deliverHint;
-  const handoffs = { offer: 0, withdraw: 0, started: 0, open: 0 };
+  const handoffs = { offer: 0, withdraw: 0, started: 0, open: 0, last: null }, handing = new AsyncLocalStorage(), handed = new Map();
   gatewayHost.deliverHint = async (registration, raw, ...rest) => {
+    const hint = codec.decode('Hint', raw), digest = codec.digest(hint);
     handoffs.started++;
     handoffs.open++;
     try {
-      const result = await deliverHint(registration, raw, ...rest);
-      if (result.status === 200) handoffs[codec.decode('Hint', raw).state]++;
+      const result = await handing.run({ digest, state: hint.state }, () => deliverHint(registration, raw, ...rest));
+      handed.set(digest, result.status);
+      if (result.status === 200) {
+        handoffs[hint.state]++;
+        handoffs.last = hint;
+      }
       return result;
+    } catch (error) {
+      handed.set(digest, 'failed');
+      throw error;
     } finally { handoffs.open--; }
   };
   t.after(() => { gatewayHost.deliverHint = deliverHint; });
@@ -1732,12 +1743,12 @@ test('production loader and shipped workers: closed by default, one row enabled 
   // The first handoff of the hint takes its time at B's host: the worker lists the hint before the host has its lease. The
   // locate waits for the handoff to be done, then is strict.
   const pluginHostB = b.service.providers.pluginHost, streamRecord = pluginHostB.streamRecord;
-  let widened = false;
+  const widened = [];
   const slowed = t.mock.method(pluginHostB, 'streamRecord', async (...args) => {
     const response = await streamRecord.apply(pluginHostB, args);
-    if (args[2] === 'hint' && args[3].method === 'POST') {
-      slowed.mock.restore();
-      widened = true;
+    const carried = handing.getStore();
+    if (!widened.length && carried?.state === 'offer' && args[2] === 'hint' && args[3].method === 'POST') {
+      widened.push(carried.digest);
       await new Promise(resolve => setTimeout(resolve, 300));
     }
     return response;
@@ -1746,8 +1757,9 @@ test('production loader and shipped workers: closed by default, one row enabled 
   const opened = await json(await manage(true));
   assert.ok(opened.generation);
   await until(() => handoffs.offer > offered, 'hint handed over at B');
-  assert.ok(widened);
+  slowed.mock.restore();
   const hints = await located();
+  assert.deepEqual(widened, [codec.digest(hints[0])], 'the handoff widened is that of the hint located');
   assert.equal(hints.length, 1);
   assert.equal(hints[0].a, a.key);
   codec.checkHint(hints[0], { profile: DISCOVERY, r: r.author, p: p.author, roundId: c.roundId, b: b.key, a: a.key }, Date.now());
@@ -1827,30 +1839,36 @@ test('production loader and shipped workers: closed by default, one row enabled 
   if (split) {
     // The renewal A sends every 30 seconds, sent at the moment the test needs it: the hint B holds, signed again by A's machine
     // under a later iat, over A's own exchange with B's gateway. B takes it as any renewal under the same certificate.
-    const renewal = async () => {
-      const [held] = await located();
-      const { sig, ...value } = held, iat = Date.now();
+    // The hint B lists now, and a renewal of it signed at the moment it is sent; `send` hands it to B as A's exchange does.
+    const held = async () => (await located())[0];
+    const renewalOf = base => {
+      const { sig, ...value } = base, iat = Date.now();
       Object.assign(value, { iat, exp: iat + 60_000 });
       value.sig = sign(null, codec.signingBytes('Hint', value), a.service.friends.identity.privateKey).toString('hex');
       return value;
     };
-    const renew = async value => {
-      const own = new AbortController(), renewals = handoffs.offer;
+    const handTo = async value => {
+      const own = new AbortController();
       try {
-        const answer = await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
-          body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(value))])) });
-        assert.equal(answer.status, 200);
-        await until(() => handoffs.offer > renewals, 'the renewal handed over at B');
+        return await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
+          body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(value))])) }).then(answer => answer.status, () => 'failed');
       } finally { own.abort(); }
     };
-    const renewedTo = async value => assert.equal(codec.digest((await located())[0]), codec.digest(value));
+    const renew = async base => {
+      const value = renewalOf(base), digest = codec.digest(value);
+      assert.equal(await handTo(value), 200);
+      await until(() => handed.has(digest), 'the renewal handed over at B');
+      assert.equal(handed.get(digest), 200);
+      return value;
+    };
+    const renewedTo = async value => assert.equal(codec.digest(await held()), codec.digest(value));
 
-    let next = await renewal();
+    let base = await held(), next;
     const deliverLocate = gatewayHost.deliverLocate;
     gatewayHost.deliverLocate = async (...args) => {
       gatewayHost.deliverLocate = deliverLocate;
       const result = await deliverLocate(...args);
-      await renew(next);
+      next = await renew(base);
       return result;
     };
     const late = request('locate'), { status, bytes } = await send(late);
@@ -1862,9 +1880,9 @@ test('production loader and shipped workers: closed by default, one row enabled 
     assert.ok(reply.exp <= reply.result.data.hints[0].exp, 'no later than the hint it carries');
     await renewedTo(next);
 
-    next = await renewal();
+    base = await held();
     acceptances.mock.mockImplementationOnce(async (...args) => {
-      await renew(next);
+      next = await renew(base);
       return acceptDiscovery.apply(a.service.accessGrants, args);
     }, accepted());
     const across = request('discover'), answered = await send(across);
@@ -1875,23 +1893,21 @@ test('production loader and shipped workers: closed by default, one row enabled 
 
     // A renewal cut off at B after B's worker took it and before B's host read its answer: the hint the worker now lists
     // stands on the lease first taken, and a locate and a discover right after find it and use it.
-    next = await renewal();
+    // Only the handoff carrying this renewal is cut; any other (A's own renewals go on meanwhile) passes untouched.
+    next = renewalOf(await held());
+    const target = codec.digest(next), cuts = [];
     const pluginHost = b.service.providers.pluginHost, stream = pluginHost.streamRecord;
     const cutting = t.mock.method(pluginHost, 'streamRecord', async (...args) => {
       const response = await stream.apply(pluginHost, args);
-      if (args[2] === 'hint' && args[3].method === 'POST') {
-        cutting.mock.restore();
-        await response.body?.cancel();
-        throw new DOMException('cut off', 'AbortError');
-      }
-      return response;
+      if (handing.getStore()?.digest !== target || args[2] !== 'hint' || args[3].method !== 'POST') return response;
+      cuts.push(target);
+      await response.body?.cancel();
+      throw new DOMException('cut off', 'AbortError');
     });
-    const own = new AbortController();
-    const cut = await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
-      body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(next))])) }).then(answer => answer.status, () => 'failed');
-    own.abort();
-    assert.notEqual(cut, 200);
-    await until(() => !handoffs.open, 'the cut handoff ended');
+    assert.notEqual(await handTo(next), 200);
+    await until(() => handed.has(target), 'the cut handoff ended');
+    cutting.mock.restore();
+    assert.deepEqual([cuts.length, handed.get(target)], [1, 'failed'], 'this renewal, and only it, was cut after the worker took it');
     await renewedTo(next);
     const afterCut = request('discover'), discovered2 = await send(afterCut);
     assert.equal(discovered2.status, 200, discovered2.bytes.toString());
@@ -1971,6 +1987,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
     // A's rounds end with its worker (its backend, certificate and holder record all stay): A withdraws its hint at B at
     // once, as any withdrawal, before the worker is back; nothing is located through B meanwhile.
     await until(() => handoffs.withdraw > withdrawnBefore, "the hint withdrawn at B as A's worker stopped");
+    assert.deepEqual([handoffs.last.state, handoffs.last.a, handoffs.last.roundId], ['withdraw', a.key, c.roundId]);
     assert.deepEqual(await located(), []);
   }
   await a.probe('read', { kind });
@@ -1981,6 +1998,40 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.equal((await located()).length, 1);
   assert.equal(ledger.revision, revision);
   assert.equal(a.service.protocols.list(KIND).length, 1);
+
+  // A's worker stops once more, and the withdrawal for the term that ended is held at its challenge until B has taken the
+  // offer A makes once its worker is back. Let go then, it must not take that offer away: the hint stays, located through B.
+  if (split) {
+    const holderHost = a.service.packagedAccess, open = a.crossing.openStream;
+    const challenged = Promise.withResolvers(), release = Promise.withResolvers();
+    let ended = false, farewell;
+    const off = holderHost.rounds.watch(() => { if (!holderHost.rounds.current(p.author, r.author)) ended = true; });
+    const holding = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
+      // The first challenge to B once A's round ended here is the withdrawal's: no offer is made without a round.
+      if (farewell || !ended || name !== 'select' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
+      farewell = (async () => {
+        challenged.resolve();
+        await release.promise;
+        return open.call(a.crossing, to, record, name, options);
+      })();
+      return farewell;
+    });
+    const { pluginHost } = a.service.views, exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
+    pluginHost.child.kill('SIGKILL');
+    await exited;
+    await challenged.promise;
+    const offered = handoffs.offer;
+    await a.probe('read', { kind });
+    await until(() => handoffs.offer > offered, "the offer once A's worker is back");
+    const current = handoffs.last;
+    release.resolve();
+    await farewell.then(() => {}, () => {});
+    await until(() => !handoffs.open, 'whatever the withdrawal brought to B done');
+    holding.mock.restore();
+    off();
+    const [found] = await located();
+    assert.equal(codec.digest(found), codec.digest(current), 'the offer made after stays at B');
+  }
 
   // Each proof once, wherever it is final: a replay is refused before B or A spend anything else.
   const locate = request('locate');
