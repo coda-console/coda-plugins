@@ -37,7 +37,7 @@ export const snapshot = (generation, editor, spec) => ({ version: { generation, 
 // `reject` 是一个错误时 ready 以它失败；`gate` 给了 ready 就先等它。
 export function fakeModelServices(leaves = []) {
   const state = { leaves, listeners: new Set(), handles: [], listCalls: 0, gate: null, fail: false, provided: [], refuse: null, reject: null };
-  const apis = { openai: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages', gemini: 'gemini-generate' };
+  const apis = { webchat: 'openai-completions', openai: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages', gemini: 'gemini-generate' };
   const api = {
     // 拉取开始时的叶子表，拉的途中变了也不改：像真实的慢查询那样可能过时。
     async listPhysical() { state.listCalls++; if (state.fail) throw new Error('listPhysical 失败'); const listed = structuredClone(state.leaves); await state.gate; return listed; },
