@@ -12,47 +12,86 @@ const marker = '【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
 const operation = { name: 'lookup', arguments: { slot: 'sample' } };
 const order = (id, calls = [operation]) => JSON.stringify({ pi_request: id, calls });
 
-async function turn(reply, schema = 'lookup', followup = false) {
-  let emitted = '', count = 0;
+async function send(messages, schema, reply) {
+  let emitted = '', count = 0, input;
   const result = await runTurn(async ({ promptText, files, maxRetries, onCleanDelta }) => {
     count++;
     assert.equal(maxRetries, 0);
+    input = promptText;
+    assert.deepEqual(files, []);
     const id = promptText.match(/"pi_request":"([a-f0-9]{8})"/)?.[1];
     if (schema) {
       assert.ok(id);
-      assert.match(promptText, /Pi will execute/);
-      assert.match(promptText, /lookup/);
-      assert.doesNotMatch(promptText, /workspace_spec|full access|never claim/i);
-      assert.deepEqual(files, []);
-      if (followup) {
-        assert.match(promptText, /TOOL_RESULT \(call_original\)/);
-        assert.match(promptText, /Pi has returned/);
-      } else {
-        assert.match(promptText, /查一下/);
-        assert.doesNotMatch(promptText, /call_original/);
-      }
+      assert.ok(promptText.includes(schema));
+      assert.match(promptText, /answer directly by default/i);
+      assert.match(promptText, /at least one call/i);
+      assert.match(promptText, /never return an empty calls array/i);
     } else assert.equal(id, undefined);
+    assert.doesNotMatch(promptText, /workspace_spec|full access|never claim|work order|PI CATALOG|Pi has returned|Markdown for ordinary/i);
     const text = typeof reply === 'function' ? reply(id) : reply;
     for (const char of text) onCleanDelta(char);
     return text;
-  }, {
-    prompt: followup ? '[TOOL_RESULT (call_original)]:\n42' : 'request',
-    files: followup ? [] : [{ fileName: 'workspace_spec.txt' }],
-    schema, isContinuation: followup,
-    messages: followup ? [{ role: 'tool', tool_call_id: call.id, content: '42' }] : prompt.messages,
-    abortState: {}, emitContent: chunk => { emitted += chunk; },
-  });
+  }, { messages, schema, abortState: {}, emitContent: chunk => { emitted += chunk; } });
   assert.equal(count, 1);
   assert.equal(result.cleanText, emitted);
+  return { input, result };
+}
+
+async function turn(reply, schema = 'lookup') {
+  const { input, result } = await send(prompt.messages, schema, reply);
+  assert.match(input, /查一下/);
+  assert.doesNotMatch(input, /call_original/);
   return result;
 }
+
+test('无工具时单条用户消息原样送出，不附加说明或包装文件', async () => {
+  const content = '  原文  "双引号" \\path\n\n    保留缩进和尾空格  ';
+  const { input, result } = await send([{ role: 'user', content }], '', '普通答复');
+  assert.equal(input, content);
+  assert.deepEqual(result, { cleanText: '普通答复', toolCalls: [] });
+});
+
+test('单条用户消息没有正文时，不单独发送工具声明', async () => {
+  for (const schema of ['', 'lookup']) {
+    const messages = [{ role: 'user', content: [{ type: 'text', text: ' \n ' }] }];
+    await assert.rejects(runTurn(() => assert.fail('空消息不应发送'), { messages, schema }), /正文为空/);
+  }
+});
+
+test('有无工具都保留系统指令、历史角色、调用和结果，普通追问用原文直接作答', async () => {
+  const messages = [
+    { role: 'system', content: '系统原文\n  "甲" \\beta' },
+    { role: 'developer', content: '开发者原文' },
+    { role: 'user', content: '第一问' },
+    { role: 'assistant', content: null, tool_calls: [call] },
+    { role: 'tool', tool_call_id: call.id, content: '结果\n  "值"' },
+    { role: 'assistant', content: '原答' },
+    { role: 'user', content: [{ type: 'text', text: '普通追问\n' }, { type: 'text', text: '  "引号" \\x' }] },
+  ];
+  const expected = [
+    '[SYSTEM]:\n系统原文\n  "甲" \\beta', '[DEVELOPER]:\n开发者原文', '[USER]:\n第一问',
+    '[ASSISTANT]:\n', '[TOOL_CALLS]:\n' + JSON.stringify([{ id: call.id, ...call.function }]),
+    '[TOOL_RESULT (call_original)]:\n结果\n  "值"', '[ASSISTANT]:\n原答', '[USER]:\n普通追问\n  "引号" \\x',
+  ].join('\n\n');
+  const reply = '## 标题\n\n- 第一项\n  - 子项\n\n```text\n  Plaintext\n```';
+  for (const schema of ['', 'lookup']) {
+    const { input, result } = await send(messages, schema, reply);
+    if (schema) assert.ok(input.endsWith(expected));
+    else assert.equal(input, expected);
+    assert.deepEqual(result, { cleanText: reply, toolCalls: [] });
+  }
+});
 
 test('只有本轮独立 JSON 可以请求工具，多调用生成不同 ID，续轮传入原 ID', async () => {
   const { toolCalls, cleanText } = await turn(id => order(id, [operation, operation]));
   assert.equal(cleanText, '');
   assert.deepEqual(toolCalls.map(c => c.function), [call.function, call.function]);
   assert.notEqual(toolCalls[0].id, toolCalls[1].id);
-  assert.deepEqual(await turn('42', 'lookup', true), { cleanText: '42', toolCalls: [] });
+  const results = toolCalls.map(({ id }, i) => ({ role: 'tool', tool_call_id: id, content: '值' + i + '\n  "a" \\b' }));
+  const { input, result } = await send(results, 'lookup', '42');
+  assert.ok(input.endsWith(results.map(m => '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n')));
+  assert.doesNotMatch(input, /查一下/);
+  assert.deepEqual(result, { cleanText: '42', toolCalls: [] });
 });
 
 test('拒绝说明、旧格式、旧轮编号、引用和示例都保留为普通正文', async () => {
