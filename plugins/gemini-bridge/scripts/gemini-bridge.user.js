@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.10
+// @version      0.2.11
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -86,6 +86,7 @@
 
   // Gemini 有时把语言栏和 pre 并排放在普通容器中。只认紧邻代码区的单个标签和代码操作。
   const codeAction = /^(?:(?:copy|download) code|(?:复制|下载)代码|(?:複製|下載)(?:程式碼|代碼))$/i;
+  const isCodeAction = el => codeAction.test(label(el)) || codeAction.test(el.getAttribute('title')?.trim());
   const substantive = node => node.nodeType === 3 ? !!node.nodeValue.trim() : node.nodeType === 1 && visible(node);
   function codeHeader(el, inCodeBlock) {
     if (!el.nextSibling || !el.matches('div, header, span')) return false;
@@ -98,7 +99,7 @@
         return !/[\r\n]/.test(caption);
       }
       if (node.matches('button, [role="button"]')) {
-        action ||= codeAction.test(label(node)) || codeAction.test(node.getAttribute('title')?.trim());
+        action ||= isCodeAction(node);
         return true;
       }
       return node.matches('mat-icon, svg') || node.matches('div, span') && [...node.childNodes].every(part);
@@ -210,7 +211,8 @@
     const area = node.closest('model-response, .conversation-container, [data-test-id="model-response"]') || node;
     const done = all(area, 'message-actions, [role="toolbar"], button')
       .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
-    return { text, done, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') };
+    const codeControls = all(node, 'button, [role="button"]').some(isCodeAction);
+    return { text, done, codeControls, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') };
   }
 
   function hasAttachment() {
@@ -478,7 +480,7 @@
   }
 
   async function monitor(s, turn) {
-    let last = '', emitted = '', changedAt = Date.now(), sawStop = false;
+    let last = '', emitted = '', changedAt = Date.now(), sawStop = false, sawCodeControls = false;
     while (live(s) && s.turn === turn) {
       if (location.pathname !== turn.path) {
         // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
@@ -490,15 +492,18 @@
       sawStop ||= generating;
       if (current) {
         const { text, done } = current;
-        if (text !== last) {
+        // 语言栏和后文可能先于代码区出现。首次看到代码操作时重新计时，重绘时按钮短暂消失也继续等。
+        if (text !== last || (current.codeControls && !sawCodeControls)) {
           changedAt = Date.now();
           last = text;
         }
+        sawCodeControls ||= current.codeControls;
         const stable = Date.now() - changedAt;
-        const terminated = /【END_RESPONSE】$/.test(text);
-        const complete = !generating && stable >= (terminated && done ? 450 : done || sawStop ? 1500 : 3000);
+        const fastEnd = !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
+        const complete = !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
-        const prefix = complete ? text : current.hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
+        const hold = sawCodeControls || current.hold;
+        const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
         if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });

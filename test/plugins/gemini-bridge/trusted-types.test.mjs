@@ -15,7 +15,8 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
   const url = 'https://gemini.google.com/app';
   const text = '\n中文\n\n\n  <img src=x onerror="alert(1)"> &amp; <br> 😀  \n结束\n';
   const patch = 'diff --git a/lib.js b/lib.js\n@@ -1 +1,2 @@\n-  old();\n+    next();  \n+\tcheck();\n';
-  const inputs = [text, 'tool_call_1\n' + patch.repeat(250), 'tool_call_2\n' + text, '保留未发送的内容'];
+  const inputs = [text, 'tool_call_1\n' + patch.repeat(250), 'tool_call_2\n' + text,
+    '先有语言栏和后文，后有代码区', '最终没有代码区', '保留未发送的内容'];
   const order = String.raw`{"pi_request":"b40ae338","calls":[{"name":"lookup","arguments":{"slot":"查  \u0022甲\u0022 C:\u005ctmp"}},{"name":"read","arguments":{}}]}`;
   const script = new URL('../../../plugins/gemini-bridge/scripts/gemini-bridge.user.js', import.meta.url);
   await page.route('**/*', route => {
@@ -48,7 +49,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
           return p;
         }));
       }
-      if (state.sent.length === 3) document.querySelector('#model').setAttribute('aria-label', '已选模型：自动');
+      if (state.sent.length === values.length - 1) document.querySelector('#model').setAttribute('aria-label', '已选模型：自动');
       document.querySelector('#send').disabled = false;
     });
     document.addEventListener('click', e => {
@@ -81,8 +82,10 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         const label = tag('span', 'Plaintext'), actions = tag('div', download, copy);
         const pre = tag('pre', tag('code', '  a\n\n    b\nPlaintext'));
         pre.setAttribute('aria-label', 'Plaintext');
-        const frame = narrow ? tag('div', label, actions, tag('div', pre))
-          : tag('div', tag('div', label, actions), '\n', pre);
+        const frame = narrow ? tag('div', label, actions) : tag('div', tag('div', label, actions), '\n');
+        const showCode = () => frame.append(narrow ? tag('div', pre) : pre);
+        if (state.sent.length === 3) showCode();
+        if (state.sent.length === 4) setTimeout(showCode, 520);
         body.append(tag('h2', '结果'), tag('p', '第一段'), tag('p', 'Plaintext'),
           tag('ol', tag('li', '甲', tag('ul', tag('li', '子项'))), tag('li', '乙')),
           frame, tag('p', '第二段'), tag('button', '复制'));
@@ -91,7 +94,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
       document.body.append(reply);
     });
     // 只有网关收到上一轮完成回执后才下发下一条命令。
-    let pending = true;
+    let pending = true, stream = '';
     window.GM_xmlhttpRequest = ({ method, data, onload }) => {
       if (method === 'GET') {
         const i = state.sent.length;
@@ -101,8 +104,11 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         pending = false;
         return onload({ status: 200, responseText: JSON.stringify({ commands }) });
       }
-      const { behaviour, id, finalText } = JSON.parse(data);
+      const { behaviour, id, finalText, delta } = JSON.parse(data);
+      if (behaviour === 'message_stream') stream += delta;
       if (behaviour === 'message_completed') {
+        if (stream !== finalText) state.violations.push('stream mismatch');
+        stream = '';
         state.replies.push(finalText);
         pending = true;
       }
@@ -116,13 +122,14 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
   }, { values: inputs, order });
   await page.goto(url);
   await page.getByRole('button', { name: /连接 Coda/ }).click();
-  await page.locator('body[data-sent="4"], body[data-error]').waitFor({ timeout: 15000 });
+  await page.locator('body[data-sent="6"], body[data-error]').waitFor({ timeout: 20000 });
+  const intro = '## 结果\n\n第一段\n\nPlaintext\n\n1. 甲\n\n   - 子项\n2. 乙\n\n';
+  const withCode = intro + '```\n  a\n\n    b\nPlaintext\n```\n\n第二段';
   assert.deepEqual(await page.evaluate(() => window.fixture), {
-    sent: inputs.slice(0, 3), violations: [], errors: [8], sends: [2, 4, 6],
-    replies: [order, '> ' + order,
-      '## 结果\n\n第一段\n\nPlaintext\n\n1. 甲\n\n   - 子项\n2. 乙\n\n```\n  a\n\n    b\nPlaintext\n```\n\n第二段'],
+    sent: inputs.slice(0, -1), violations: [], errors: [12], sends: [2, 4, 6, 8, 10],
+    replies: [order, '> ' + order, withCode, withCode, intro + 'Plaintext\n\n第二段'],
   });
-  assert.equal(await page.locator('[contenteditable]').textContent(), inputs[3]);
+  assert.equal(await page.locator('[contenteditable]').textContent(), inputs.at(-1));
   if (quill) {
     // 段内多出换行时 textContent 不变，不能仅凭它允许发送。
     await page.reload();
