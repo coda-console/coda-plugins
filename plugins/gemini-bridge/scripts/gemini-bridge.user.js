@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.9
+// @version      0.2.10
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -84,12 +84,48 @@
     return fence + pad + text + pad + fence;
   }
 
+  // Gemini 有时把语言栏和 pre 并排放在普通容器中。只认紧邻代码区的单个标签和代码操作。
+  const codeAction = /^(?:(?:copy|download) code|(?:复制|下载)代码|(?:複製|下載)(?:程式碼|代碼))$/i;
+  const substantive = node => node.nodeType === 3 ? !!node.nodeValue.trim() : node.nodeType === 1 && visible(node);
+  function codeHeader(el, inCodeBlock) {
+    if (!el.nextSibling || !el.matches('div, header, span')) return false;
+    let caption = '', action = false;
+    function part(node) {
+      if (!substantive(node)) return true;
+      if (node.nodeType === 3) {
+        if (caption) return false;
+        caption = node.nodeValue.trim();
+        return !/[\r\n]/.test(caption);
+      }
+      if (node.matches('button, [role="button"]')) {
+        action ||= codeAction.test(label(node)) || codeAction.test(node.getAttribute('title')?.trim());
+        return true;
+      }
+      return node.matches('mat-icon, svg') || node.matches('div, span') && [...node.childNodes].every(part);
+    }
+    if (![...el.childNodes].every(part) || !caption) return false;
+    // 标签和按钮分开时，额外要求代码区明确标有同名标签。
+    const grouped = action;
+    let block = el.nextSibling;
+    while (block && (grouped ? !substantive(block) : part(block))) block = block.nextSibling;
+    if (!action) return false;
+    // 窄屏的代码区可能多包一层。不能跨过任何正文。
+    while (block?.nodeType === 1 && block.matches('div, section')) {
+      const children = [...block.childNodes].filter(substantive);
+      if (children.length !== 1) return false;
+      [block] = children;
+    }
+    return block?.nodeType === 1 && (block.matches('pre, code-block') || inCodeBlock && block.localName === 'code') &&
+      (grouped || block.getAttribute('aria-label')?.trim() === caption);
+  }
+
   // 只读可见 DOM。innerText 会折叠参数空格、丢掉列表标记和代码边界。
   function readReply(node) {
     const parts = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
       .filter(el => !el.closest(ignored) && el.innerText?.trim());
     // 不单独取带说明的多个正文片段中的某一个作为工具请求。
     const body = parts.length && parts.every(el => el === parts[0] || parts[0].contains(el)) ? parts[0] : node;
+    const hasCodeFrame = !!body.querySelector('pre, code-block');
     let formatted = false;
 
     function list(el) {
@@ -108,6 +144,8 @@
 
     function content(root, raw = false, marker) {
       const blocks = [];
+      const inCodeBlock = root.localName === 'code-block';
+      const checkHeader = hasCodeFrame && (!raw || inCodeBlock);
       let line = '';
       function flush() {
         if (line.trim()) blocks.push(line.trim());
@@ -118,6 +156,7 @@
         if (el.nodeType !== 1 || el.matches(ignored) || !visible(el)) continue;
         const tag = el.localName;
         if (tag === 'br') { line += raw ? '\n' : '  \n'; continue; }
+        if (checkHeader && codeHeader(el, inCodeBlock)) continue;
         if (raw) { line += content(el, true); continue; }
         if (!el.matches('p, div, span, message-content')) formatted = true;
         let block;
