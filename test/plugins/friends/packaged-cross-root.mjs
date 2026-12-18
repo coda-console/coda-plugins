@@ -1620,10 +1620,16 @@ test('production loader and shipped workers: closed by default, one row enabled 
   await round(c, b);
   const hosts = new Set([a, b, c]).values().map(m => m.service.packagedAccess);
   // A has no channel to R: its round is the folded fact B replicated to it, re-verified by A's host.
-  const facts = await until(() => a.service.packagedAccess.rounds.current(p.author, r.author), 'round at A');
+  const facts = await until(() => {
+    const round = a.service.packagedAccess.rounds.current(p.author, r.author);
+    return round?.roundId === c.roundId && round;
+  }, 'round at A');
   assert.equal(facts.roundId, c.roundId);
-  for (const host of hosts) assert.equal(host.rounds.current(host === c.service.packagedAccess ? r.author : p.author,
-    host === c.service.packagedAccess ? p.author : r.author)?.roundId, c.roundId);
+  // Each host takes its worker's rounds as a feed of its own, a snapshot at a time: wait for each to have this one.
+  for (const host of hosts) {
+    const [self, peer] = host === c.service.packagedAccess ? [r.author, p.author] : [p.author, r.author];
+    await until(() => host.rounds.current(self, peer)?.roundId === c.roundId, 'the round at each host');
+  }
   // Each gateway publishes its address to the other through its own registration.
   for (const m of [c, b]) await until(async () => (await m.candidates()).length === 1, 'address at ' + m.node);
 
@@ -1866,6 +1872,31 @@ test('production loader and shipped workers: closed by default, one row enabled 
     codec.checkReply(codec.decode('Reply', answered.bytes), across, Date.now());
     assert.equal(accepted(), before + ++discovered);
     await renewedTo(next);
+
+    // A renewal cut off at B after B's worker took it and before B's host read its answer: the hint the worker now lists
+    // stands on the lease first taken, and a locate and a discover right after find it and use it.
+    next = await renewal();
+    const pluginHost = b.service.providers.pluginHost, stream = pluginHost.streamRecord;
+    const cutting = t.mock.method(pluginHost, 'streamRecord', async (...args) => {
+      const response = await stream.apply(pluginHost, args);
+      if (args[2] === 'hint' && args[3].method === 'POST') {
+        cutting.mock.restore();
+        await response.body?.cancel();
+        throw new DOMException('cut off', 'AbortError');
+      }
+      return response;
+    });
+    const own = new AbortController();
+    const cut = await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
+      body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(next))])) }).then(answer => answer.status, () => 'failed');
+    own.abort();
+    assert.notEqual(cut, 200);
+    await until(() => !handoffs.open, 'the cut handoff ended');
+    await renewedTo(next);
+    const afterCut = request('discover'), discovered2 = await send(afterCut);
+    assert.equal(discovered2.status, 200, discovered2.bytes.toString());
+    codec.checkReply(codec.decode('Reply', discovered2.bytes), afterCut, Date.now());
+    assert.equal(accepted(), before + ++discovered);
   }
 
   // Renewals and the handoffs that hold hints take no ticket of the maintenance gate: with a hint held and renewed, B stays
@@ -1932,10 +1963,16 @@ test('production loader and shipped workers: closed by default, one row enabled 
 
   // An abnormal exit of A's plugin host leaves its gateway record behind; nothing of the ledger or any record is changed.
   // The next generation clears that record and registers anew, the round comes back, and A offers the enabled row again.
-  const revision = ledger.revision, { pluginHost } = a.service.views;
+  const revision = ledger.revision, { pluginHost } = a.service.views, withdrawnBefore = handoffs.withdraw;
   const exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
   pluginHost.child.kill('SIGKILL');
   await exited;
+  if (split) {
+    // A's rounds end with its worker (its backend, certificate and holder record all stay): A withdraws its hint at B at
+    // once, as any withdrawal, before the worker is back; nothing is located through B meanwhile.
+    await until(() => handoffs.withdraw > withdrawnBefore, "the hint withdrawn at B as A's worker stopped");
+    assert.deepEqual(await located(), []);
+  }
   await a.probe('read', { kind });
   await until(async () => {
     const value = request('locate'), { status, bytes } = await send(value);
