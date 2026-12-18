@@ -462,9 +462,10 @@ test('机主指定三种模型和三档强度，选定并复核后才写入发�
 });
 
 // 真实页面把图标名也放在 innerText 中。窄屏展开时移除入口，就地换掉原菜单内容。
-function effortMenu({ inline, fault, icons = true }) {
+function effortMenu({ inline, fault, icons = true, families = [], initial = 'Neon', target = 'neon' }) {
   const p = page();
-  p.model = 'Neon';
+  p.model = initial;
+  p.modelClicks = [];
   const [model] = p.modelButtons;
   const entry = (attrs, ...parts) => ({
     ...model, getAttribute: key => attrs[key] ?? null,
@@ -482,6 +483,16 @@ function effortMenu({ inline, fault, icons = true }) {
   model.id = 'model';
   model.click = () => {
     const menu = entry({ 'aria-labelledby': model.id });
+    if (p.model === '自动') {
+      const items = families.map(label => {
+        const item = entry({ role: 'menuitemradio', 'aria-checked': 'false' }, label);
+        item.click = () => { p.modelClicks.push(label); p.model = 'Neon'; p.menus = []; };
+        return item;
+      });
+      p.menus = [fill(menu, [entry({ role: 'menuitemradio', 'aria-checked': 'true' },
+        'check_small', '自动', '根据需求调整回答'), ...items])];
+      return;
+    }
     const trigger = entry({ role: 'menuitem', 'aria-haspopup': 'menu' }, '思考等级', '低',
       ...(icons ? ['keyboard_arrow_right'] : []), ...(fault === 'suffix' ? ['其他'] : []));
     trigger.id = 'effort';
@@ -504,7 +515,7 @@ function effortMenu({ inline, fault, icons = true }) {
     p.menus = [fill(menu, [trigger])];
   };
   p.enqueue('prompt', 1, { text: 'read' });
-  p.enqueue('start_completion', 2, { webTarget: { model: 'gemini-web-neon', effort: 'high' } });
+  p.enqueue('start_completion', 2, { webTarget: { model: 'gemini-web-' + target, effort: 'high' } });
   p.connect();
   return p;
 }
@@ -525,6 +536,42 @@ test('窄屏菜单被替换、原等级不符或含额外可见文字时，不�
     const p = effortMenu({ inline: true, fault });
     await p.until(() => p.events.some(e => e.behaviour === 'error'));
     assert.equal(p.chosen, undefined);
+    assert.equal(p.inputs.length, 0);
+    assert.deepEqual(p.sent, []);
+  }
+});
+
+const fieldNeon = '更深入的分析 Neon';
+const numberedNeon = '更深入的分析 4 Neon';
+
+for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '首答后退回自动，按明确的 Neon 标签恢复高档并同页回传', async () => {
+  for (const label of [fieldNeon, numberedNeon]) {
+    const p = effortMenu({ inline, families: ['日常帮助 Helium', label, '代码和复杂工作 Carbon'] });
+    await p.until(() => p.sent.length === 1);
+    assert.equal(p.model, 'Neon 高');
+    p.reply(marker);
+    p.model = '自动';
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+    p.enqueue('prompt', 3, { text: '只读结果' });
+    p.enqueue('start_completion', 4, { webTarget: { model: 'gemini-web-neon', effort: 'high' }, toolContinuation: true });
+    await p.until(() => p.sent.length === 2 || p.events.some(e => e.behaviour === 'error'));
+    assert.deepEqual(p.modelClicks, [label]);
+    assert.equal(p.model, 'Neon 高');
+    assert.deepEqual(p.sent, ['read', '只读结果']);
+    p.reply('最终短码');
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed' && e.finalText === '最终短码'));
+  }
+});
+
+test('同菜单有两种 Neon、相似型号或只有 Helium 时不猜选，也不写入', async () => {
+  for (const [target, families] of [
+    ['neon', [fieldNeon, numberedNeon]],
+    ['neon', ['更深入的分析 Neon Pro', '更深入的分析 5 Neon', '其他 Neon']],
+    ['hydrogen', ['日常帮助 Helium', '日常帮助 4 Helium']],
+  ]) {
+    const p = effortMenu({ inline: true, initial: '自动', families, target });
+    await p.until(() => p.events.some(e => e.behaviour === 'error'));
+    assert.deepEqual(p.modelClicks, []);
     assert.equal(p.inputs.length, 0);
     assert.deepEqual(p.sent, []);
   }
