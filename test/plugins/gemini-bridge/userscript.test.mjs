@@ -69,7 +69,8 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     events, sent, editor, inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
     nextNode() { this.newNode = { ...reply }; },
-    reply(text, done = true) {
+    reply(text, done = true, children = []) {
+      body.childNodes = children;
       body.innerText = text;
       this.done = done;
       this.generating = !done;
@@ -140,6 +141,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
         assert.equal(url.searchParams.get('models'), '1');
+        assert.equal(url.searchParams.get('reply'), '1');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
         if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
       } else {
@@ -408,6 +410,67 @@ test('网页将引用渲染成裸 JSON 时仍保留引用边界', async () => {
   const text = p.events.find(e => e.behaviour === 'message_completed').finalText;
   assert.ok(text.includes(marker));
   assert.throws(() => JSON.parse(text));
+});
+
+// 只构造渲染后的节点。列表序号来自 ol/li，不能靠 innerText 还原。
+function tag(localName, ...items) {
+  const attrs = items[0]?.constructor === Object && !items[0].localName ? items.shift() : {};
+  const childNodes = items.map(node => typeof node === 'string' ? { nodeType: 3, nodeValue: node } : node);
+  return {
+    localName, nodeType: 1, childNodes, children: childNodes.filter(n => n.nodeType === 1),
+    getClientRects: () => attrs.hidden ? [] : [1], closest: () => null,
+    getAttribute: name => attrs[name] ?? null,
+    matches: selector => selector.split(',').some(s => s.trim() === localName),
+    querySelector: name => childNodes.find(n => n.localName === name) ?? null,
+    querySelectorAll: name => childNodes.filter(n => n.localName === name),
+  };
+}
+
+async function renderedReply(...nodes) {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length > 0);
+  p.reply('网页平铺文字', true, nodes);
+  await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+  const result = p.events.find(e => e.behaviour === 'message_completed').finalText;
+  assert.equal(p.events.map(e => e.delta).join(''), result);
+  return result;
+}
+
+test('网页正文保留标题、段落、嵌套列表、断行和代码，过滤操作栏与思考区', async () => {
+  const text = await renderedReply(
+    tag('model-thoughts', '私有思考'), tag('h2', '四态'), tag('p', '第一段'), tag('p', '第二段'),
+    tag('ol', tag('li', tag('p', '前台'), tag('ul', tag('li', '开始'), tag('li', '结束'))),
+      tag('li', '后台 ', tag('code', 'a`b'))),
+    tag('h3', '规则'), tag('p', '1.'), tag('p', '消息结束'), tag('p', '2.'), tag('p', '任务结束'),
+    tag('p', '第一行', tag('br'), '第二行'),
+    tag('code-block', tag('button', '复制'), tag('pre', tag('code', { class: 'language-js' }, '  a();\n```\n\n    b();'))),
+    tag('p', { hidden: true }, '不可见'), tag('message-actions', '分享'));
+  assert.equal(text, [
+    '## 四态', '第一段', '第二段', '1. 前台\n\n   - 开始\n   - 结束\n2. 后台 ``a`b``',
+    '### 规则', '1. 消息结束', '2. 任务结束', '第一行  \n第二行', '````js\n  a();\n```\n\n    b();\n````',
+  ].join('\n\n'));
+});
+
+test('网页已有单独的序号不重复添加，代码保留所有可见行', async () => {
+  const text = await renderedReply(
+    tag('ol', { start: '10' }, tag('li', tag('div', '10.'), tag('div', '甲')),
+      tag('li', { value: '15' }, tag('p', '乙'), tag('p', '补充'))),
+    tag('code-block', tag('pre', { hidden: true }, '隐藏示例'),
+      tag('pre', tag('code', '  first\n'), tag('code', '    second'))));
+  assert.equal(text, '10. 甲\n15. 乙\n\n    补充\n\n```\n  first\n    second\n```');
+});
+
+test('保留纯文本参数的空格，列表、引用、代码和格式化片段不能变成裸工具请求', async () => {
+  const request = marker.replace('sample', 'a  b');
+  assert.equal(await renderedReply(tag('p', request), tag('button', '复制')), request);
+  for (const node of [tag('pre', tag('code', request)), tag('blockquote', tag('p', request)),
+    tag('ol', tag('li', request)), tag('code', request),
+    tag('p', request.split('a  b')[0], tag('strong', 'a  b'), request.split('a  b')[1])]) {
+    const shown = await renderedReply(node);
+    assert.ok(shown.includes('pi_request'));
+    assert.throws(() => JSON.parse(shown));
+  }
 });
 
 // 菜单与思考等级子菜单分别挂在页面浮层上，只通过无障碍名称关联。

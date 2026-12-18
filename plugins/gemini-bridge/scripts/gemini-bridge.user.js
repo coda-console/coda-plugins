@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.8
+// @version      0.2.9
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -67,30 +67,91 @@
         /^(temporary chat|临时对话|臨時對話|临时聊天|臨時聊天)$/i.test(el.innerText?.trim()));
   }
 
+  const ignored = 'button, [role="button"], [role="toolbar"], model-thoughts, script, style, svg, mat-icon, message-actions, [data-test-id*="thought"]';
+
   function replies() {
     const nodes = all(document, 'model-response, [data-test-id="model-response"], [data-message-author-role="assistant"], [role="group"][aria-label="Gemini"], [role="group"][aria-label^="Gemini (turn "]');
     return nodes.length ? nodes : all(document, 'message-content, .model-response-text, .markdown')
-      .filter(el => !el.closest('user-query, [contenteditable="true"], nav, aside'));
+      .filter(el => !el.closest('user-query, [contenteditable="true"], nav, aside, ' + ignored));
   }
 
+  function codeText(text, block, language = '') {
+    let size = block ? 3 : 1;
+    for (const ticks of text.matchAll(/`+/g)) size = Math.max(size, ticks[0].length + 1);
+    const fence = '`'.repeat(size);
+    if (block) return fence + language + '\n' + text + (text.endsWith('\n') ? '' : '\n') + fence;
+    const pad = /^[` ]|[` ]$/.test(text) ? ' ' : '';
+    return fence + pad + text + pad + fence;
+  }
+
+  // 只读可见 DOM。innerText 会折叠参数空格、丢掉列表标记和代码边界。
   function readReply(node) {
-    const body = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
-      .find(el => el.innerText?.trim()) || node;
-    // 网页渲染后代码块的围栏消失，不能把其中的示例误认为工具请求。
-    const asText = text => text.startsWith('{') && body.querySelector('pre, code, code-block, blockquote')
-      ? '```\n' + text + '\n```' : text;
-    // 仅取可见正文，去掉操作栏和思考面板。保留 JSON 请求、段落和代码换行。
-    if (body.matches('message-content, .markdown, .model-response-text') &&
-        !body.querySelector('button, [role="toolbar"], model-thoughts')) return asText(body.innerText.trim());
-    const pieces = [];
-    function walk(el) {
-      if (el.nodeType === 3) { pieces.push(el.nodeValue); return; }
-      if (!visible(el) || el.matches('button, [role="button"], [role="toolbar"], model-thoughts, script, style, svg, mat-icon, message-actions, [data-test-id*="thought"]')) return;
-      for (const child of el.childNodes) if (child.nodeType === 1 || child.nodeType === 3) walk(child);
-      if (el.matches('br, p, pre, li, div, tr, h1, h2, h3') && pieces.at(-1) !== '\n') pieces.push('\n');
+    const parts = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
+      .filter(el => !el.closest(ignored) && el.innerText?.trim());
+    // 不单独取带说明的多个正文片段中的某一个作为工具请求。
+    const body = parts.length && parts.every(el => el === parts[0] || parts[0].contains(el)) ? parts[0] : node;
+    let formatted = false;
+
+    function list(el) {
+      const items = [];
+      let n = Number(el.getAttribute('start') ?? 1);
+      for (const li of el.children) {
+        if (li.localName !== 'li' || !visible(li)) continue;
+        n = Number(li.getAttribute('value') ?? n);
+        const marker = el.localName === 'ol' ? n++ + '.' : '-';
+        const indent = ' '.repeat(marker.length + 1);
+        const item = content(li, false, marker).trim();
+        items.push(marker + ' ' + item.replace(/\n(?=[^\n])/g, '\n' + indent));
+      }
+      return items.join('\n');
     }
-    walk(body);
-    return asText(pieces.join('').trim());
+
+    function content(root, raw = false, marker) {
+      const blocks = [];
+      let line = '';
+      function flush() {
+        if (line.trim()) blocks.push(line.trim());
+        line = '';
+      }
+      for (const el of root.childNodes) {
+        if (el.nodeType === 3) { line += el.nodeValue; continue; }
+        if (el.nodeType !== 1 || el.matches(ignored) || !visible(el)) continue;
+        const tag = el.localName;
+        if (tag === 'br') { line += raw ? '\n' : '  \n'; continue; }
+        if (raw) { line += content(el, true); continue; }
+        if (!el.matches('p, div, span, message-content')) formatted = true;
+        let block;
+        if (tag === 'ul' || tag === 'ol') block = list(el);
+        else if (tag === 'pre' || tag === 'code-block') {
+          const pre = all(el, 'pre')[0] || el;
+          const code = all(pre, 'code')[0] || pre;
+          const language = code.getAttribute('class')?.match(/(?:^|\s)language-([\w#+.-]+)(?=\s|$)/)?.[1];
+          block = codeText(content(pre, true), true, language);
+        } else if (tag === 'code') line += codeText(content(el, true), false);
+        else if (/^h[1-6]$/.test(tag)) block = '#'.repeat(Number(tag[1])) + ' ' + content(el).trim();
+        else if (tag === 'blockquote') block = content(el).trim().replace(/^/gm, '> ');
+        else if (el.matches('p, div, message-content, section, article, tr, li')) block = content(el).trim();
+        else {
+          const mark = el.matches('strong, b') ? '**' : el.matches('em, i') ? '*' : '';
+          line += mark + content(el) + mark;
+        }
+        if (block) {
+          flush();
+          if (!blocks.length && block === marker) continue;
+          // 有的编号和正文分别占一个段落。只合并相邻正文块，不处理代码中的数字。
+          if (el.matches('p, div') && /^\d{1,9}\.$/.test(blocks.at(-1))) blocks[blocks.length - 1] += ' ' + block;
+          else blocks.push(block);
+        }
+      }
+      if (!blocks.length) return line;
+      flush();
+      return blocks.join('\n\n');
+    }
+    const text = (body.childNodes.length ? content(body) : body.innerText).trim();
+    // 格式化过的片段即使拼起来正好是合法 JSON，也不能当成裸请求。
+    const example = 'pre, code, code-block, blockquote, q, li';
+    return text.startsWith('{') && (formatted || body.closest(example) || body.querySelector(example))
+      ? codeText(text, true) : text;
   }
 
   function snapshot() {
@@ -110,7 +171,7 @@
     const area = node.closest('model-response, .conversation-container, [data-test-id="model-response"]') || node;
     const done = all(area, 'message-actions, [role="toolbar"], button')
       .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
-    return { text, done };
+    return { text, done, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') };
   }
 
   function hasAttachment() {
@@ -398,7 +459,7 @@
         const terminated = /【END_RESPONSE】$/.test(text);
         const complete = !generating && stable >= (terminated && done ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
-        const prefix = complete ? text : text.slice(0, text.lastIndexOf('\n') + 1);
+        const prefix = complete ? text : current.hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
         if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
@@ -506,7 +567,7 @@
   async function poll(s) {
     let claim = true;
     while (live(s)) {
-      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', models: '1', claim: claim ? '1' : '0' });
+      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', models: '1', reply: '1', claim: claim ? '1' : '0' });
       const batch = await request('GET', 'poll?' + params);
       if (!live(s)) break;
       if (batch.replaced) return disconnect(s, '另一标签已连接');

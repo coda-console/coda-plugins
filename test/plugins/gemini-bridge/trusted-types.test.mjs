@@ -16,6 +16,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
   const text = '\n中文\n\n\n  <img src=x onerror="alert(1)"> &amp; <br> 😀  \n结束\n';
   const patch = 'diff --git a/lib.js b/lib.js\n@@ -1 +1,2 @@\n-  old();\n+    next();  \n+\tcheck();\n';
   const inputs = [text, 'tool_call_1\n' + patch.repeat(250), 'tool_call_2\n' + text, '保留未发送的内容'];
+  const order = String.raw`{"pi_request":"b40ae338","calls":[{"name":"lookup","arguments":{"slot":"查  \u0022甲\u0022 C:\u005ctmp"}},{"name":"read","arguments":{}}]}`;
   const script = new URL('../../../plugins/gemini-bridge/scripts/gemini-bridge.user.js', import.meta.url);
   await page.route('**/*', route => {
     const request = route.request().url();
@@ -31,8 +32,8 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         <script src="/app.js"></script>`,
     });
   });
-  await page.addInitScript(values => {
-    const state = window.fixture = { sent: [], violations: [], errors: [], sends: [] };
+  await page.addInitScript(({ values, order }) => {
+    const state = window.fixture = { sent: [], violations: [], errors: [], sends: [], replies: [] };
     document.addEventListener('securitypolicyviolation', e => state.violations.push(e.violatedDirective));
     document.addEventListener('input', event => {
       // 上次发送清空了根节点，Quill 在 input 后重新按逻辑行包装段落。
@@ -62,7 +63,18 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
       e.target.disabled = true;
       const reply = document.createElement('model-response');
       const body = document.createElement('message-content');
-      body.textContent = '回复 ' + state.sent.length + '【END_RESPONSE】';
+      const tag = (name, ...children) => {
+        const el = document.createElement(name);
+        el.append(...children);
+        return el;
+      };
+      if (state.sent.length === 1) {
+        reply.append(tag('model-thoughts', tag('message-content', '思考区示例')));
+        body.append(tag('p', order));
+      } else if (state.sent.length === 2) body.append(tag('blockquote', tag('p', order)));
+      else body.append(tag('h2', '结果'), tag('p', '第一段'), tag('p', '第二段'),
+        tag('ol', tag('li', '甲', tag('ul', tag('li', '子项'))), tag('li', '乙')),
+        tag('pre', tag('code', '  a\n\n    b')), tag('button', '复制'));
       reply.append(body, document.createElement('message-actions'));
       document.body.append(reply);
     });
@@ -77,8 +89,11 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         pending = false;
         return onload({ status: 200, responseText: JSON.stringify({ commands }) });
       }
-      const { behaviour, id } = JSON.parse(data);
-      if (behaviour === 'message_completed') pending = true;
+      const { behaviour, id, finalText } = JSON.parse(data);
+      if (behaviour === 'message_completed') {
+        state.replies.push(finalText);
+        pending = true;
+      }
       if (behaviour === 'ack' && id % 2 === 0) state.sends.push(id);
       if (behaviour === 'error') {
         state.errors.push(id);
@@ -86,12 +101,13 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
       }
       onload({ status: 204 });
     };
-  }, inputs);
+  }, { values: inputs, order });
   await page.goto(url);
   await page.getByRole('button', { name: /连接 Coda/ }).click();
   await page.locator('body[data-sent="4"], body[data-error]').waitFor({ timeout: 15000 });
   assert.deepEqual(await page.evaluate(() => window.fixture), {
     sent: inputs.slice(0, 3), violations: [], errors: [8], sends: [2, 4, 6],
+    replies: [order, '> ' + order, '## 结果\n\n第一段\n\n第二段\n\n1. 甲\n\n   - 子项\n2. 乙\n\n```\n  a\n\n    b\n```'],
   });
   assert.equal(await page.locator('[contenteditable]').textContent(), inputs[3]);
   if (quill) {
@@ -103,7 +119,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
     await page.getByRole('button', { name: /连接 Coda/ }).click();
     await page.locator('body[data-sent], body[data-error]').waitFor({ timeout: 5000 });
     assert.deepEqual(await page.evaluate(() => window.fixture), {
-      sent: [], violations: [], errors: [2], sends: [],
+      sent: [], violations: [], errors: [2], sends: [], replies: [],
     });
   }
 });

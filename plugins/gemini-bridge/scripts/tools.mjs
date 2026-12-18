@@ -1,6 +1,7 @@
 import Ajv from 'ajv';
 
 function invalid(status, message) {
+  if (status === 502) message += '，本批工具未执行。';
   throw Object.assign(new Error(message), { status });
 }
 
