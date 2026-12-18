@@ -23,6 +23,8 @@
 //   execution-grant 与 forget；lineage 防环。
 // - 模型分享：列收到的通知和可分享的原生模型服务（lib/model-targets.mjs，`models.targets`）；授权正本在持有机，签发、改范围、撤销由好友页直调持有机，
 //   发现、接收与网关入站全由宿主原生处理。
+// - 目录封装助手的好友网关 friends/packaged-access@1（packaged.mjs）：启动最后登记，宿主截获全部来路并逐次交证据；
+//   默认不暴露任何候选，持有机机主在原授权上逐条启用后才可被发现。登记失败不影响上面各项。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
@@ -43,6 +45,7 @@ import { sandboxHint } from './lib/rpc-format.mjs';
 import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 import { createTransitRuntimes } from './lib/transit-runtime.mjs';
+import { start as startPackaged, stop as stopPackaged } from './packaged.mjs';
 
 // `*.lookup`：只读查回带 requestId 的写操作结果（lib/request-log.mjs），不看重试窗口。
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'grants.lookup', 'ledger.list'];
@@ -177,9 +180,13 @@ export async function activate(coda) {
   lendingRecord = createLendingRecord(coda, { dir, grants: store && (async () => [...await store.listAgentGrants(), ...packetStore.agentRows()]), borrowed: agentGateway.borrowed });
   lendingRecord.start().catch(() => {});
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
+  try { await startPackaged(coda); }
+  catch (e) { console.error(`好友封装助手网关登记失败：${e?.message ?? e}`); }
 }
 
+// 其余同步收起；给出的是撤下封装助手网关登记（删记录）的那一步。
 export function deactivate() {
+  const packaged = stopPackaged().catch(e => console.error(`好友封装助手网关没能撤下：${e?.message ?? e}`));
   graphSync?.stop();
   graphSync = null;
   transit?.stop();
@@ -206,4 +213,5 @@ export function deactivate() {
   machineRecord?.stop();
   machineRecord = null;
   for (const handle of handles.splice(0)) handle?.dispose?.();
+  return packaged;
 }

@@ -171,6 +171,35 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     const round = aligned.get(peer);
     aligned.delete(peer);
     round?.end.abort();
+    toldPairs();
+  }
+  // 封装助手登记转给宿主的当前生效事实：事实库里本机根的每一对生效轮次，附双方当前声明（本机根在前），由宿主重新验签折叠。
+  // 持有机未必直连对方，这里不要求本任期对齐；aligned 只告诉宿主本机处理器何时肯受理，网关自己的处理器仍按对齐的轮次核。
+  // 任一对增减、换轮、换声明或对齐变化时通知。
+  const pairWatchers = new Set();
+  function toldPairs() {
+    for (const changed of [...pairWatchers]) changed();
+  }
+  function pairs() {
+    const root = selfRoot, out = [];
+    if (!active() || root === null || accord?.status?.certificate?.active !== true) return { root, pairs: out };
+    const peers = new Set();
+    for (let cursor = null, page; !page || cursor !== null; cursor = page.nextCursor) {
+      page = store.scan({ servedRoot: root, peer: null, cursor, limit: PAGE_MAX });
+      if (page.reset) return { root, pairs: out };
+      for (const head of page.heads) if (head.lane === 'claim' && head.author === root) peers.add(head.id);
+    }
+    for (const peer of peers) {
+      const pair = store.foldPair(root, peer, true);
+      const round = aligned.get(peer);
+      if (pair.state === 'active' && pair.claims) out.push({ claims: pair.claims,
+        aligned: round?.roundId === pair.roundId && !round.signal.aborted });
+    }
+    return { root, pairs: out };
+  }
+  function watchPairs(changed) {
+    pairWatchers.add(changed);
+    return () => pairWatchers.delete(changed);
   }
   function folded(peer) {
     const pair = store.foldPair(selfRoot, peer);
@@ -242,7 +271,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       const round = aligned.get(other);
       if (round && folded(other) !== round.roundId) invalidate(other);
     }
-    if (touched.size) kick(touched);
+    if (touched.size) {
+      toldPairs();
+      kick(touched);
+    }
     return result;
   }
 
@@ -474,6 +506,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
             if (!aligned.has(peer) && folded(peer) === roundId) {
               const end = new AbortController();
               aligned.set(peer, { roundId, end, signal: AbortSignal.any([certTerm.signal, end.signal]), byLink: new WeakMap() });
+              toldPairs();
             }
           }
           return;
@@ -603,6 +636,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     rootTerm.abort();
     certTerm.abort();
     aligned.clear();
+    toldPairs();
     clearTimeout(debounce);
     clearInterval(interval);
     for (const handle of handles.splice(0)) handle?.dispose?.();
@@ -635,7 +669,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   }
 
   return {
-    rounds: Object.assign(roundsFor(), { allowsHint, allowsIncoming }),
+    rounds: Object.assign(roundsFor(), { allowsHint, allowsIncoming, pairs, watch: watchPairs }),
     receiverRounds: roundsFor('receiver'),
     providerRounds: roundsFor('provider'),
     providerHintRounds: roundsFor('provider-hint'),
@@ -676,6 +710,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         linksSeen = seen;
         syncLinks();
       }
+      toldPairs();
     },
     // 事实库与各个登记全部就绪才算启动、才发布记录；中途出错全部收起、撤回上次的记录再抛出。没有状态目录也撤回上次的记录。
     async start() {

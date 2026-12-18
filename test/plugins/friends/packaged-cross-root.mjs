@@ -13,7 +13,6 @@ import * as wire from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
-import { packagedManifest } from '../../../plugins/friends/packaged.mjs';
 import { KIND_PACKAGED_ADDRESS as kind } from '../../../plugins/friends/lib/outbox.mjs';
 import { DISCOVERY, KIND, matchesPeer, supportsProfile } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 
@@ -50,9 +49,9 @@ const { gateway, friendStreams } = records;
 const scope = 'coda-tailnet/isolated';
 assert.equal(kind, 'friends/packaged-address');
 assert.ok(manifest.contributes.reservedAccordKinds.includes(kind));
-assert.ok(!manifest.contributes.protocolImplementations.includes(KIND));
+assert.ok(manifest.contributes.protocolImplementations.includes(KIND));
 const uses = { 'friends/social@1': ['read', 'publish'], 'coda/accord@1': ['read', 'publish'] };
-const isolated = packagedManifest(manifest);
+const isolated = structuredClone(manifest);
 delete isolated.contributes.records; // No CLI resource refresh in the isolated host.
 const names = Object.keys(gateway.streams);
 const INBOUND = ['select', 'forward-discovery', 'forward-use'], OUTBOUND = ['incoming-discovery', 'incoming-use'];
@@ -114,8 +113,10 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
         import { DISCOVERY, supportsProfile } from './lib/packaged-receiver.mjs';
         import { gatewayCandidate } from './lib/packaged-address.mjs';
         import { friendRounds } from './main.mjs';
-        import { activate as real, deactivate, start, stop } from './packaged.mjs';
+        import { activate as friends, deactivate } from './main.mjs';
+        import { current, start, stop } from './packaged.mjs';
         export { deactivate };
+        const real = async api => { await friends(api); return current(); };
         export async function activate(coda) {
           let last, hold, release, queued, late;
           const sources = new Map();
@@ -227,6 +228,13 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
       writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', main: 'main.mjs', uses }));
       writeFileSync(join(at, 'main.mjs'), 'export function activate(coda) {' + operations + social + '}');
     }
+    catalog.set(id, { ...readPlugin(at, { kind: 'builtin' }), startup: false });
+  }
+  for (const [id, { manifest, files = {} }] of Object.entries(trial?.extra ?? {})) {
+    const at = join(dir, id);
+    mkdirSync(at);
+    writeFileSync(join(at, 'package.json'), JSON.stringify({ name: id, version: '1.0.0', ...manifest }));
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(at, file), text);
     catalog.set(id, { ...readPlugin(at, { kind: 'builtin' }), startup: false });
   }
   const space = trial?.space ?? { name, members: [] };
@@ -349,7 +357,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   m.cert = signCert({ key: m.key, from: Date.now() - 1000, until: Date.now() + 3600000 }, m.root.privateKey);
   friends.setCert({ root: m.root.author, cert: m.cert, establishAnchor: true });
   if (trial) await publishMachine(m);
-  for (const id of plugins) service.plugins.install(id);
+  for (const id of [...plugins, ...Object.keys(trial?.extra ?? {})]) service.plugins.install(id);
   assert.equal(service.plugins.installedRows().has('friends'), !trial?.native);
   host.listening(service.serviceID);
   m.probe = (method, input, plugin = 'friends') => host.contribute(plugin, 'probe', method, input);
@@ -1168,10 +1176,11 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   assert.equal(firstB.roundId, firstC.roundId);
 
   if (split) {
-    certified = false; // Neither the directory nor D's challenge can replace C's independent certificate source.
+    // D's first contact needs only C's own proof. C still refuses Owner without its own source for D's certificate.
+    certified = false;
     const before = hops.mock.callCount();
     await refuse(route());
-    assert.equal(hops.mock.callCount(), before + 1);
+    assert.equal(hops.mock.callCount(), before + 2);
     assert.equal(open.mock.callCount(), 1);
     certified = true;
   }
@@ -1253,8 +1262,8 @@ async function selection(t, linked, split, legacy = '', discover = false) {
       hint.sig = sign(null, codec.signingBytes('Hint', hint), a.friends.identity.privateKey).toString('hex');
       return { hint, id: a.id, until: Math.min(hint.exp, b.friends.certInfo().cert.until), signal: lease.signal };
     };
-    provider.location.offers(() => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
-      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined }));
+    b.service.packagedAccess.locateSource = () => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
+      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined });
     const start = streamPath({ kind: records.host.name, id: d.id }, 'start-discovery');
     const make = () => {
       const iat = Date.now();
@@ -1559,3 +1568,149 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   assert.equal(entrance.mock.callCount(), 1);
   for (const m of machines) noDispatch(m);
 }
+
+// The production loader on every machine and the shipped friends worker on C, B and A: no stand-in for any host source.
+// Only identities, the state node and the holder's packaged agent are fixtures.
+const { start: production } = await backend('test/application.mjs');
+const { agentRef } = await backend('test/agent-ref.mjs');
+const holderPlugins = {
+  runtime: { manifest: { engines: { coda: 48 }, contributes: { agents: [{ id: 'kit', displayName: 'Kit', command: 'exit 1',
+    icon: { light: 'icon.pdf' }, packaged: true, modes: { manual: 'default', auto: null, full: 'auto', default: 'manual' } }] } },
+  files: { 'icon.pdf': '%PDF-1.4\n%%EOF\n' } },
+  reader: { manifest: { contributes: { packagedAgents: [{ id: 'ask', displayName: '阅读助手', description: '只读', agents: ['kit'], grants: [] }] } } },
+};
+
+for (const split of [true, false])
+test('production loader and shipped workers: closed by default, one row enabled on A is located and discovered'
+  + (split ? ', A≠B, D≠C' : ', A=B, D=C'), async t => {
+  const rSpace = { name: 'r', members: [] }, pSpace = { name: 'p', members: [] };
+  const c = await machine(t, '1', 'to-b', generateIdentity(), { start: production, space: rSpace });
+  const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
+  const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
+  const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
+  const r = c.root, p = b.root, hostKind = records.host.name;
+  for (const m of new Set([a, b, c, d])) {
+    assert.equal(m.service.packagedAccess.profile, DISCOVERY);
+    assert.equal(typeof m.service.packagedAccess.continuous, 'function');
+  }
+  await connect(c, b);
+  await connect(b, c);
+  b.binding = await c.read();
+  c.binding = await b.read();
+  await admit(b);
+  await admit(c);
+  for (const m of new Set([a, b, c])) await m.register();
+  if (split) {
+    const hosts = b.service.protocols.types.get(hostKind).plural, gateways = b.service.protocols.types.get(KIND).plural;
+    const replicated = (one, other, records) => until(async () => {
+      for (const m of [one, other]) await m.service.recordDirectoryHost.follow();
+      return one.service.callKernelHost.delegationKeyOf(other.id) === other.key && other.service.callKernelHost.delegationKeyOf(one.id) === one.key
+        && records();
+    }, 'space replicated');
+    await replicated(d, c, () => d.service.directoryRecords.named(gateways, c.record.id).length);
+    await replicated(a, b, () => a.service.directoryRecords.named(gateways, b.record.id).length
+      && b.service.directoryRecords.named(hosts, a.id).length);
+  }
+  for (const m of [c, b]) await openGraph(m);
+  await round(c, b);
+  const hosts = new Set([a, b, c]).values().map(m => m.service.packagedAccess);
+  // A has no channel to R: its round is the folded fact B replicated to it, re-verified by A's host.
+  const facts = await until(() => a.service.packagedAccess.rounds.current(p.author, r.author), 'round at A');
+  assert.equal(facts.roundId, c.roundId);
+  for (const host of hosts) assert.equal(host.rounds.current(host === c.service.packagedAccess ? r.author : p.author,
+    host === c.service.packagedAccess ? p.author : r.author)?.roundId, c.roundId);
+  // Each gateway publishes its address to the other through its own registration.
+  for (const m of [c, b]) await until(async () => (await m.candidates()).length === 1, 'address at ' + m.node);
+
+  const nonce = () => randomBytes(16).toString('hex');
+  const startPath = streamPath({ kind: hostKind, id: d.id }, 'start-discovery');
+  const request = (action, changes = {}) => {
+    const iat = Date.now();
+    const value = { ...vectors[action], r: r.author, p: p.author, roundId: c.roundId, d: d.key, c: c.key, b: b.key,
+      audience: action === 'locate' ? b.key : a.key, requestId: randomUUID(), proofId: nonce(), iat, exp: iat + 30000, ...changes };
+    value.sig = sign(null, codec.signingBytes('Request', value), r.privateKey).toString('hex');
+    return value;
+  };
+  const send = async (value, owner = r) => {
+    const response = await signedPost(d, startPath, codec.canonical(value), owner);
+    return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  // Every discover that reaches A, over HTTP or handed over locally when A=B, is answered by A's ledger.
+  const acceptances = t.mock.method(a.service.accessGrants, 'acceptDiscovery');
+  const accepted = () => acceptances.mock.callCount();
+  const located = async (value = request('locate')) => {
+    const before = accepted();
+    const { status, bytes } = await send(value);
+    assert.equal(status, 200, bytes.toString());
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, value, Date.now());
+    assert.equal(accepted(), before, 'locate opens nothing toward A');
+    return reply.result.data.hints;
+  };
+
+  // Closed by default: no enabled row, no hint, and a discover without a hint opens nothing toward A.
+  assert.deepEqual(await located(), []);
+  const blind = await send(request('discover'));
+  assert.notEqual(blind.status, 200);
+  assert.equal(accepted(), 0);
+
+  // One row of A's own ledger, enabled through A's original management path with the facts A holds.
+  const rootPath = join(a.service.root, randomUUID());
+  mkdirSync(rootPath);
+  const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
+  a.service.options.save('catalog:' + projectId + ':kit', { current: { model: 'model' }, models: [{ id: 'model' }],
+    efforts: [{ id: 'high' }], options: [{ id: 'fast', type: 'boolean' }] });
+  a.service.agentResources.sync();
+  const json = async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const invite = await json(await signedPost(a, '/v1/access/invites', JSON.stringify({ projectId, agentRef: agentRef(a.service, 'kit'),
+    packaged: 'reader/ask', model: 'model', effort: 'high', options: { fast: true } }), p));
+  const { grant } = await json(await signedPost(a, '/v1/access/claim', JSON.stringify({ token: invite.token }), r));
+  const ledger = a.service.accessGrants, managePath = streamPath({ kind: hostKind, id: a.id }, 'manage');
+  const manage = (enabled, owner = p) => signedPost(a, managePath, codec.canonical({ v: 1, profile: DISCOVERY, grantId: grant.id,
+    expectedRevision: ledger.revision, enabled, ...enabled && { receiver: facts.receiver, provider: facts.provider } }), owner);
+  assert.notEqual((await manage(true, r)).status, 200);
+  assert.deepEqual(await located(), []);
+  const opened = await json(await manage(true));
+  assert.ok(opened.generation);
+
+  const hints = await until(async () => {
+    const found = await located();
+    return found.length && found;
+  }, 'hint located through B');
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].a, a.key);
+  codec.checkHint(hints[0], { profile: DISCOVERY, r: r.author, p: p.author, roundId: c.roundId, b: b.key, a: a.key }, Date.now());
+
+  const discover = request('discover');
+  const before = accepted();
+  const found = await send(discover);
+  assert.equal(found.status, 200, found.bytes.toString());
+  const reply = codec.decode('Reply', found.bytes);
+  codec.checkReply(reply, discover, Date.now());
+  assert.equal(reply.audience, a.key);
+  assert.deepEqual(reply.result.data.items.map(item => [item.grantId, item.generation, item.name]),
+    [[grant.id, opened.generation, '阅读助手']]);
+  assert.equal(accepted(), before + 1);
+
+  // Each proof once, wherever it is final: a replay is refused before B or A spend anything else.
+  const locate = request('locate');
+  assert.equal((await located(locate)).length, 1);
+  assert.notEqual((await send(locate)).status, 200);
+  assert.notEqual((await send(discover)).status, 200);
+  assert.equal(accepted(), before + 1);
+  // Another root on D's entrance, or a request R did not sign, is refused at D.
+  assert.notEqual((await send(request('locate'), generateIdentity())).status, 200);
+  assert.notEqual((await send({ ...request('locate'), sig: '0'.repeat(128) })).status, 200);
+  // The use profile stays closed on every entrance.
+  for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
+
+  // Closing the row withdraws the hint at B; nothing is located or discovered any more.
+  await json(await manage(false));
+  await until(async () => !(await located()).length, 'hint withdrawn');
+  assert.notEqual((await send(request('discover'))).status, 200);
+  assert.equal(accepted(), before + 1);
+});

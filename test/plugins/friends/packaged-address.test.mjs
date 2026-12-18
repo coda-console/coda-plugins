@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import locations from '@coda-console/protocol/vectors/friend-packaged-location-v1.json' with { type: 'json' };
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
-import { packagedManifest, start } from '../../../plugins/friends/packaged.mjs';
+import { start } from '../../../plugins/friends/packaged.mjs';
 import manifest from '../../../plugins/friends/package.json' with { type: 'json' };
 import { createAddressPublisher, gatewayCandidate } from '../../../plugins/friends/lib/packaged-address.mjs';
 
@@ -34,16 +34,14 @@ function setup(t) {
   return { end, evidence, calls, coda, publisher: createAddressPublisher(coda, facts, key, machine) };
 }
 
-test('the isolated gateway adds only its record and friend streams, no holder stream, and leaves the shipped manifest intact', () => {
-  const base = structuredClone(manifest);
-  const trial = packagedManifest(manifest);
-  assert.deepEqual(manifest, base);
-  assert.equal(base.main, 'main.mjs');
-  assert.ok(!base.files.includes('packaged.mjs'));
-  assert.ok(!base.uses[records.host.name] && !base.optionalUses[records.host.name]);
-  assert.deepEqual(trial.uses, base.uses);
-  assert.deepEqual(trial.optionalUses, base.optionalUses);
-  assert.deepEqual(trial.contributes.friendStreams, [...base.contributes.friendStreams, ...records.friendStreams]);
+test('the shipped manifest adds only the gateway record and its two incoming friend streams, no holder stream, for hosts of Level 88', () => {
+  assert.equal(manifest.main, 'main.mjs');
+  assert.ok(manifest.files.includes('packaged.mjs'));
+  assert.equal(manifest.engines.coda, 88);
+  assert.ok(!manifest.uses[records.host.name] && !manifest.optionalUses[records.host.name]);
+  assert.deepEqual(manifest.contributes.protocols.find(one => one.name === gateway.kind), records.gateway);
+  assert.ok(manifest.contributes.protocolImplementations.includes(gateway.kind));
+  assert.deepEqual(manifest.contributes.friendStreams.filter(one => one.kind === gateway.kind), records.friendStreams);
 });
 
 test('the locked verifier admits isolated registration but an existing gateway prevents a duplicate', async () => {
@@ -56,7 +54,6 @@ test('the locked verifier admits isolated registration but an existing gateway p
 
 test('only a current original yields an address, never a fallback after replacement or withdrawal', t => {
   assert.ok(manifest.contributes.reservedAccordKinds.includes(b.kind));
-  assert.ok(!manifest.contributes.protocolImplementations.includes(gateway.kind));
   const { evidence, end } = setup(t);
   const read = record => gatewayCandidate({ node, record }, evidence, facts);
   const candidate = read(b);

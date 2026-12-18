@@ -122,7 +122,9 @@ export async function registerProvider(t, api, key) {
   return { ...await registerGateway(api), signLocated };
 }
 
-export async function registerGateway(api, register = start) {
+// activate 已按宿主证据登记过一次，这里换成本夹具交证据的登记。
+export async function registerGateway(api, register = start, release = stop) {
+  await release();
   const handoff = new WeakMap();
   const capabilities = { evidenceFor(req) {
     const value = handoff.get(req);
@@ -159,7 +161,7 @@ export async function gatewayHost(t, local, peer, anchor, remoteClaim, localClai
 
 export async function registeredReceiver(t, c, b, anchor, [receiver, provider]) {
   const api = await gatewayHost(t, c, b, anchor, provider, receiver, client);
-  return registerGateway(api, gatewayC.start);
+  return registerGateway(api, gatewayC.start, gatewayC.stop);
 }
 
 async function setup(t, origin, cert = f.selected.bCert) {
@@ -239,7 +241,7 @@ test('B 两次并存登记各读自己的提示，失效和重建不复活旧读
   const { source } = x.registration;
   const other = await import('../../../plugins/friends/packaged.mjs?other');
   const api = host(t);
-  const { registration: second, send } = await registerGateway(api, other.start);
+  const { registration: second, send } = await registerGateway(api, other.start, other.stop);
   t.after(() => other.stop());
   await x.offer();
   empty(second.source);
@@ -459,6 +461,7 @@ async function connected(t, same = false) {
     handoff.delete(req);
     return value;
   } };
+  await gatewayC.stop();
   await gatewayC.start(api, capabilities);
   assert.deepEqual([...api.handlers.keys()], Object.keys(records.gateway.streams));
   const local = { id: api.record.owner, key: c, root: r, space: f.selectionOwner.space, cert: f.selected.cCert,
