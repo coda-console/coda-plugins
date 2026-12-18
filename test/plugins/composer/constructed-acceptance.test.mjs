@@ -39,11 +39,20 @@ function fixture(t) {
     mkdirSync(scripts, { recursive: true });
     writeFileSync(join(scripts, 'acceptance-human-' + platform + '.mjs'), cli);
   }
-  const before = process.env;
-  process.env = { ...before, CODA_PLUGIN_STATE: state, LOG: log, STUB: '{}' };
+  // Node 24.23+ 的子进程默认继承原生环境，整体替换 process.env 不会传给 CLI。
+  const keys = ['CODA_PLUGIN_STATE', 'LOG', 'STUB', 'CODA_ACCEPTANCE_CLIENT_DIR', 'CODA_ACCEPTANCE_BACKEND_DIR',
+    'CODA_ACCEPTANCE_MODEL_ENV_FILE', 'PATH', 'OWNER'];
+  const before = keys.map(key => [key, process.env[key]]);
+  t.after(() => {
+    for (const [key, value] of before) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  Object.assign(process.env, { CODA_PLUGIN_STATE: state, LOG: log, STUB: '{}' });
   delete process.env.CODA_ACCEPTANCE_CLIENT_DIR;
   delete process.env.CODA_ACCEPTANCE_BACKEND_DIR;
-  t.after(() => { process.env = before; rmSync(root, { recursive: true, force: true }); });
   const mac = { platform: 'mac', itemId: 'm', slug: 'demo', targetLabel: '工作室', deviceGroup: 'device:studio', name: '演示',
     build: { artifact: '/input/with space' }, guidePlan: { landing: '看到会话', action: '点击发送' } };
   const ios = { ...mac, platform: 'ios', itemId: 'i', targetLabel: '测试手机', deviceGroup: 'phone', udid: 'device-1', lanHost: '10.0.0.1' };
