@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { scriptURL } from '../../../plugins/gemini-bridge/scripts/status.mjs';
 
 const source = await readFile(new URL('../../../plugins/gemini-bridge/scripts/gemini-bridge.user.js', import.meta.url), 'utf8');
-const marker = '【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
+const marker = '{"pi_request":"db387ec0","calls":[{"name":"lookup","arguments":{"slot":"sample"}}]}';
 
 test('托管安装链接锁定到随包发布的脚本，外置配置保留旧版', () => {
   const url = scriptURL({ 'gemini-bridge.managed': true, 'gemini-bridge.enabled': true });
@@ -14,7 +14,7 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, reuse = false, quill = false } = {}) {
+function page({ english = false, reject, conflict, quoted = false, reuse = false, quill = false } = {}) {
   let now = 0;
   const timers = [], commands = [], events = [], sent = [];
   const element = (name, extra = {}) => ({
@@ -36,7 +36,15 @@ function page({ english = false, reject, reuse = false, quill = false } = {}) {
   });
   const temp = element(english ? 'Turn off temporary chat' : '关闭临时对话');
   const unrelated = element('Cancel', { click() { assert.fail('不能取消无关操作'); } });
-  const body = element('', { matches: selector => selector.includes('.markdown') });
+  const body = element('', {
+    matches: selector => selector.includes('.markdown'),
+    querySelector: selector => quoted && selector.includes('blockquote') ? {} : null,
+  });
+  const next = element('新建对话', { click() {
+    page.hasReply = false;
+    body.innerText = '';
+    page.model = '自动';
+  } });
   const actions = element('Response actions');
   const reply = element('', {
     querySelectorAll: selector => selector.includes('.markdown') ? [body] : page.done ? [actions] : [],
@@ -95,7 +103,7 @@ function page({ english = false, reject, reuse = false, quill = false } = {}) {
     createTextNode(nodeValue) { return { nodeValue }; },
     querySelectorAll(selector) {
       if (selector.startsWith('rich-textarea')) return [editor];
-      if (selector.startsWith('button,')) return [temp, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
+      if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
       if (selector.startsWith('model-response') && (page.hasReply || reuse))
         return page.newNode ? [reply, page.newNode] : [reply];
       return [];
@@ -125,6 +133,8 @@ function page({ english = false, reject, reuse = false, quill = false } = {}) {
       } else {
         const event = JSON.parse(options.data);
         events.push(event);
+        if (event.id === 4 && event.behaviour === conflict?.event)
+          return options.onload({ status: 409, responseText: JSON.stringify({ cancelledId: conflict.id }) });
         if (event.behaviour === reject) return options.onload({ status: 403 });
       }
       options.onload({ status: 204 });
@@ -296,4 +306,47 @@ test('操作栏先出现时等待正文稳定，不能把首段当成最终回�
   p.reply('开头和结尾');
   await p.until(() => p.events.some(e => e.finalText));
   assert.equal(p.events.at(-1).finalText, '开头和结尾');
+});
+
+test('取消先于停止命令到达，迟到增量或完成帧的 409 不断连，下一轮只发送新内容', async () => {
+  for (const event of ['message_stream', 'message_completed']) {
+    const p = page({ conflict: { event, id: 4 } });
+    ask(p);
+    await p.until(() => p.sent.length === 1);
+    p.reply('旧内容\n未完', event === 'message_completed');
+    await p.until(() => p.events.some(e => e.behaviour === event));
+    p.enqueue('stop_response', 5);
+    p.enqueue('new_chat', 6);
+    p.enqueue('prompt', 7, { text: '恢复' });
+    p.enqueue('start_completion', 8);
+    await p.until(() => p.sent.length === 2);
+    assert.equal(p.model, '自动');
+    assert.match(p.button.textContent, /Bridge active.*自动.*核对模型/);
+    assert.equal(p.stops, event === 'message_stream' ? 1 : 0);
+    p.reply('新回复');
+    await p.until(() => p.events.some(e => e.id === 8 && e.finalText === '新回复'));
+    assert.deepEqual(p.events.filter(e => e.id === 8 && e.delta).map(e => e.delta), ['新回复']);
+    assert.equal(p.sent[1], '恢复');
+    assert.ok(!p.events.some(e => ['error', 'disconnect'].includes(e.behaviour)));
+  }
+});
+
+test('其他轮次的 409 不能作为本轮取消确认', async () => {
+  const p = page({ conflict: { event: 'message_stream', id: 3 } });
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('reply');
+  await p.until(() => p.button.textContent.includes('HTTP 409'));
+  assert.ok(p.events.some(e => e.behaviour === 'disconnect'));
+});
+
+test('网页将引用渲染成裸 JSON 时仍保留引用边界', async () => {
+  const p = page({ quoted: true });
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply(marker);
+  await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+  const text = p.events.find(e => e.behaviour === 'message_completed').finalText;
+  assert.ok(text.includes(marker));
+  assert.throws(() => JSON.parse(text));
 });

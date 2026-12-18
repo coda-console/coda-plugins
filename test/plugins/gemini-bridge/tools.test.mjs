@@ -1,0 +1,152 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { runTurn, Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { prompt, frame, done, setup } from './fixture.mjs';
+
+const tools = [{ type: 'function', function: { name: 'lookup', parameters: {
+  type: 'object', properties: { slot: { const: 'sample' } }, required: ['slot'], additionalProperties: false,
+} } }];
+const call = { id: 'call_original', type: 'function', function: { name: 'lookup', arguments: '{"slot":"sample"}' } };
+const marker = '【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
+
+const operation = { name: 'lookup', arguments: { slot: 'sample' } };
+const order = (id, calls = [operation]) => JSON.stringify({ pi_request: id, calls });
+
+async function turn(reply, schema = 'lookup', followup = false) {
+  let emitted = '', count = 0;
+  const result = await runTurn(async ({ promptText, files, maxRetries, onCleanDelta }) => {
+    count++;
+    assert.equal(maxRetries, 0);
+    const id = promptText.match(/"pi_request":"([a-f0-9]{8})"/)?.[1];
+    if (schema) {
+      assert.ok(id);
+      assert.match(promptText, /Pi will execute/);
+      assert.match(promptText, /lookup/);
+      assert.doesNotMatch(promptText, /workspace_spec|full access|never claim/i);
+      assert.deepEqual(files, []);
+      if (followup) {
+        assert.match(promptText, /TOOL_RESULT \(call_original\)/);
+        assert.match(promptText, /Pi has returned/);
+      } else {
+        assert.match(promptText, /查一下/);
+        assert.doesNotMatch(promptText, /call_original/);
+      }
+    } else assert.equal(id, undefined);
+    const text = typeof reply === 'function' ? reply(id) : reply;
+    for (const char of text) onCleanDelta(char);
+    return text;
+  }, {
+    prompt: followup ? '[TOOL_RESULT (call_original)]:\n42' : 'request',
+    files: followup ? [] : [{ fileName: 'workspace_spec.txt' }],
+    schema, isContinuation: followup,
+    messages: followup ? [{ role: 'tool', tool_call_id: call.id, content: '42' }] : prompt.messages,
+    abortState: {}, emitContent: chunk => { emitted += chunk; },
+  });
+  assert.equal(count, 1);
+  assert.equal(result.cleanText, emitted);
+  return result;
+}
+
+test('只有本轮独立 JSON 可以请求工具，多调用生成不同 ID，续轮传入原 ID', async () => {
+  const { toolCalls, cleanText } = await turn(id => order(id, [operation, operation]));
+  assert.equal(cleanText, '');
+  assert.deepEqual(toolCalls.map(c => c.function), [call.function, call.function]);
+  assert.notEqual(toolCalls[0].id, toolCalls[1].id);
+  assert.deepEqual(await turn('42', 'lookup', true), { cleanText: '42', toolCalls: [] });
+});
+
+test('拒绝说明、旧格式、旧轮编号、引用、示例和半截请求都保留为普通正文', async () => {
+  for (const build of [
+    () => '没有权限执行 lookup', () => '{"slot":"sample"}', () => marker,
+    () => order('stale'), id => '示例：' + order(id), id => order(id) + '\n只是示例',
+    id => '~~~json\n' + order(id) + '\n~~~', id => order(id).slice(0, -1),
+    id => JSON.stringify({ pi_request: id, calls: [operation], example: true }),
+  ]) {
+    let text;
+    const result = await turn(id => (text = build(id)));
+    assert.deepEqual(result, { cleanText: text, toolCalls: [] });
+  }
+  assert.deepEqual(await turn(order('test'), ''), { cleanText: order('test'), toolCalls: [] });
+  assert.deepEqual(await turn('纯文本【END_RESPONSE】'), { cleanText: '纯文本', toolCalls: [] });
+});
+
+test('工具请求不能指定本机调用 ID、夹带多余字段或传字符串代替参数对象', async () => {
+  for (const invalid of [{ ...operation, id: 'forged' }, { ...operation, arguments: '{}' }, { ...operation, arguments: [] }]) {
+    await assert.rejects(turn(id => order(id, [operation, invalid])), /格式无效/);
+  }
+});
+
+test('声明、调用历史与结果 ID 不匹配时在发请求前拒绝', async t => {
+  const app = await setup(t);
+  const history = { role: 'assistant', content: null, tool_calls: [call] };
+  const result = { role: 'tool', tool_call_id: call.id, content: 'ok' };
+  for (const tail of [[result], [history], [history, { ...result, tool_call_id: 'other' }],
+    [history, result, result], [history, result, history, result]]) {
+    const messages = [...prompt.messages, ...tail];
+    assert.equal((await app.chat({ ...prompt, tools, messages })).status, 400);
+  }
+  for (const invalid of [[...tools, ...tools], [{ type: 'function', function: { name: 'a', parameters: { type: 'invalid' } } }]]) {
+    assert.equal((await app.chat({ ...prompt, tools: invalid })).status, 400);
+  }
+  assert.equal(app.calls.length, 0);
+});
+
+test('SSE 与 JSON 均拒绝未声明的调用、错误参数和重复 ID，Pi 不会收到半组工具', async t => {
+  let calls;
+  const app = await setup(t, (res, body) => {
+    if (!body.stream) return res.end(JSON.stringify({ choices: [
+      { message: { tool_calls: calls }, finish_reason: 'tool_calls' },
+    ] }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + frame({ tool_calls: calls.map((c, index) => ({ index, ...c })) }) +
+      frame({}, 'tool_calls') + done);
+  });
+  for (const change of [{ name: 'unknown' }, { arguments: '[]' }, { arguments: '{' }, { arguments: '{}' },
+    { arguments: '{"slot":1}' }, { arguments: '{"slot":"sample","extra":true}' }, null]) {
+    calls = [call, { ...call, id: change ? 'other' : call.id, function: { ...call.function, ...change } }];
+    const text = await (await app.chat({ ...prompt, tools })).text();
+    assert.match(text, /bridge_error/);
+    assert.doesNotMatch(text, /call_original|\[DONE\]/);
+    assert.equal((await app.chat({ ...prompt, tools, stream: false })).status, 502);
+  }
+});
+
+test('跨帧参数校验后保留原 ID，取消声明或残缺结束不能发出调用', async t => {
+  let suffix = done;
+  const app = await setup(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) +
+      frame({ tool_calls: [{ index: 0, ...call, function: { name: 'lookup', arguments: '{"slot":' } }] }) +
+      frame({ tool_calls: [{ index: 0, function: { arguments: '"sample"}' } }] }) + frame({}, 'tool_calls') + suffix);
+  });
+  const ask = async choice => (await app.chat({ ...prompt, tools, tool_choice: choice })).text();
+  assert.match(await ask('auto'), /call_original/);
+  assert.doesNotMatch(await ask('none'), /call_original/);
+  suffix = '';
+  assert.doesNotMatch(await ask('auto'), /call_original/);
+});
+
+test('停止后只给对应轮次明确的取消回执，旧事件不能进入下一轮', () => {
+  const turns = new Turns();
+  const post = (id, behaviour, tabId = 'a') => {
+    const body = { id, behaviour, command: 'start_completion', tabId, href: 'https://gemini.google.com/app' };
+    const res = { sendStatus: status => status, status(status) { return { json: value => [status, value] }; } };
+    let accepted = false;
+    const result = turns.accept({ body }, res, () => { accepted = true; }, { id: 'a' });
+    return accepted ? 204 : result;
+  };
+  turns.command('start_completion', 40);
+  assert.equal(post(40, 'message_stream'), 204);
+  turns.command('stop_response', 41);
+  assert.deepEqual(post(40, 'message_stream'), [409, { cancelledId: 40 }]);
+  turns.release();
+  turns.command('start_completion', 44);
+  for (const behaviour of ['message_stream', 'message_completed', 'error']) {
+    assert.equal(post(40, behaviour, 'other'), 403);
+    assert.deepEqual(post(40, behaviour), [409, { cancelledId: 40 }]);
+    assert.equal(post(43, behaviour), 409);
+    assert.equal(post(44, behaviour), 204);
+  }
+  turns.release();
+  assert.equal(post(44, 'message_completed'), 409);
+});
