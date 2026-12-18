@@ -59,15 +59,20 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 **前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.2.2` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
 
-**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。目录探测和隔离会话共用插件状态目录里的摘要缓存，文件变化后重新计算。当前钉住的 1.2.2 缺少这份报告，新会话走 app-sealed。
+**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。当前钉住的 1.2.2 缺少这份报告，新会话走 app-sealed。
+
+清单只反映构建机的结果。通过清单核对后，出借机再用同一制品的 `layer imports <本机 Claude CLI>` 核对本机运行时授权，限时 5 秒。命令须退出 0，输出完整的 `layer-imports@2` JSON 报告，`sha256` 与本机 CLI 一致、`status` 为 `covered` 且 `counts.uncovered` 为 0。
+
+目录探测和隔离会话共用插件状态目录里的 CLI 摘要和本机核对结果。CLI 文件变化后重新计算摘要。Layer 或 CLI 的 SHA-256、系统构建号（`kern.osversion`）、dyld 缓存 UUID 中任一项变化，都重新核对。只缓存明确的覆盖和未覆盖结果，取不到缓存键时直接核对。会话打开后各轮消息不重复执行命令。
 
 **选路。** 在会话打开（`session/new`、`session/load`）时决定，之后各轮不再改：
 
 | 情况 | 运行方式 |
 | --- | --- |
 | Bedrock、Vertex、Foundry 依赖出借机的云服务凭据文件 | app-sealed，`readiness.catalog.reason` 写明服务商和原因 |
-| 其他登录方式，Mac 出借机制品与特性就绪且导入覆盖通过，项目机给出工作区 | Layer |
+| 其他登录方式，Mac 出借机制品与特性就绪且清单和出借机本机核对均通过，项目机给出工作区 | Layer |
 | 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 写明原因，有缺口时列出未覆盖数量 |
+| 出借机的 `layer imports` 不可用、超时、非零退出、输出无效、摘要不符或未覆盖 | app-sealed，`readiness.catalog.reason` 写明本机核对失败的原因，如退出码、命令报告的错误或未覆盖数量 |
 | 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
 | 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
 | 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |

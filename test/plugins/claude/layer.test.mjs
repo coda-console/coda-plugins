@@ -1,14 +1,16 @@
 // A borrowed Claude session in Layer (lend@1 transparent-stdio, README「Layer 出借」): the description of the SDK's launch, the
 // choice between Layer and app-sealed, and turns through a fake `layer-lend` that runs the locked CLI on this machine.
+import childProcess from 'node:child_process';
+import { promisify } from 'node:util';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
 import fs, { rmSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import files, { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
@@ -39,7 +41,7 @@ const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
 
 // A release directory whose `layer-lend` reports `features` and, on `run`, logs the description it is given and runs the
 // harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home`, its cwd `root`, its TCP redirections made back into addresses.
-async function fakeRelease(t, features, root, app = covered) {
+async function fakeRelease(t, features, root, app = covered, probe = {}) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
   const binary = join(dir, 'claude');
   await writeFile(binary, cli);
@@ -82,17 +84,30 @@ child.on('close', code => {
 `;
   await writeFile(join(dir, 'layer-lend'), script);
   await chmod(join(dir, 'layer-lend'), 0o755);
-  await writeFile(join(dir, 'layer'), 'layer');
+  await writeFile(join(dir, 'layer'), `#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs';
+import { hash } from 'node:crypto';
+const [,, command, path] = process.argv;
+if (command !== 'imports') process.exit(64);
+appendFileSync(path + '.probes', 'x');
+const report = { schema: 'layer-imports@2', sha256: hash('sha256', readFileSync(path)), status: 'covered', arch: 'arm64',
+  counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 0 }, dyldCache: { osBuild: '26B131', uuid: 'test' },
+  ...${JSON.stringify(probe.report ?? {})} };
+${probe.script ?? 'console.log(JSON.stringify(report));'}
+process.exitCode = ${probe.code ?? 0};
+`, { mode: 0o755 });
   const artifact = async name => {
     const bytes = await readFile(join(dir, name));
     return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
   };
-  const importCoverage = app ? { schema: 'layer-imports@2', apps: { claude: app, agy: covered } } : undefined;
-  const manifest = JSON.stringify({ schema: 'layer-release@1', importCoverage, artifacts: [await artifact('layer-lend'), await artifact('layer')] });
-  await writeFile(join(dir, 'manifest.json'), manifest);
+  const pin = async claude => {
+    const importCoverage = claude ? { schema: 'layer-imports@2', apps: { claude, agy: covered } } : undefined;
+    const manifest = JSON.stringify({ schema: 'layer-release@1', importCoverage, artifacts: [await artifact('layer-lend'), await artifact('layer')] });
+    await writeFile(join(dir, 'manifest.json'), manifest);
+    return layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'), CODA_CLAUDE_TEST_LAYER_SHA256: hash('sha256', manifest) });
+  };
   const runs = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { binary, manifest: layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'),
-    CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(manifest).digest('hex') }), runs };
+  return { binary, manifest: await pin(app), pin, runs };
 }
 
 test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopback by name, only Claude Code\'s variables', async t => {
@@ -223,14 +238,26 @@ test('Layer is ready only with the pinned artifacts and a runner that speaks tra
   assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
 });
 
-for (const [name, app, reason] of [
+for (const [name, app, reason, probe] of [
   ['covered', covered, undefined],
   ['unregistered', { ...covered, sha256: '0'.repeat(64) }, /未登记本版 Claude.*SDK .*SHA-256/],
   ['unchecked', { sha256, status: 'unchecked' }, /未核对.*unchecked/],
   ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖.*7 个导入/],
   ['legacy manifest', null, /缺少 importCoverage/],
+  ['local uncovered', covered, /出借机未覆盖.*3 个导入/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 3 } } }],
+  ['local error', covered, /出错.*2.*no ICU/, { code: 2, report: { status: 'error', counts: null, error: 'no ICU' } }],
+  ['timeout', covered, /imports 超时/, { script: 'setInterval(() => {}, 1000)' }],
+  ['non-JSON', covered, /不是有效 JSON/, { script: "console.log('oops')" }],
+  ['wrong digest', covered, /CLI 摘要不符/, { report: { sha256: '0'.repeat(64) } }],
+  ['wrong schema', covered, /imports 报告格式/, { report: { schema: 'layer-imports@1' } }],
+  ['missing subcommand', covered, /不支持该子命令/, { code: 64, script: "console.error('unknown command: imports')" }],
+  ['nonzero covered', covered, /退出码.*1/, { code: 1 }],
+  ['wrong status', covered, /status=unchecked/, { report: { status: 'unchecked' } }],
+  ['missing counts', covered, /报告字段缺失/, { report: { counts: null } }],
+  ['missing cache identity', covered, /报告字段缺失/, { report: { dyldCache: null } }],
+  ['covered with gaps', covered, /出借机未覆盖.*2 个导入/, { report: { counts: { uncovered: 2 } } }],
 ]) test(`Claude import coverage: ${name} determines the session route and catalog reason`, async t => {
-  const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app);
+  const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app, probe);
   const state = await scratch();
   t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state,
     CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest.path, CODA_CLAUDE_TEST_LAYER_SHA256: manifest.sha256 });
@@ -254,6 +281,38 @@ for (const [name, app, reason] of [
   if (reason) assert.match(unready, reason);
   else assert.equal(unready, undefined);
   assert.equal(catalog, reason ? `Layer 未就绪（${unready}），借用走 app-sealed 隔离运行` : 'Layer 就绪，借用经 Layer 运行');
+});
+
+test('local imports cache follows the OS build, dyld UUID and both executable digests', async t => {
+  const { binary, manifest, pin } = await fakeRelease(t, TRANSPARENT, '/');
+  const env = { CODA_PLUGIN_STATE: await scratch() };
+  let build = '26B131';
+  const exec = promisify(childProcess.execFile);
+  const commands = t.mock.property(childProcess, 'execFile', Object.assign(childProcess.execFile.bind(null), {
+    [promisify.custom]: (file, args, options) => args.includes('kern.osversion') ? { stdout: build } : exec(file, args, options),
+  }));
+  const header = join(env.CODA_PLUGIN_STATE, 'dyld');
+  await writeFile(header, Buffer.alloc(104, 1));
+  const open = files.open;
+  const cache = t.mock.method(files, 'open', path => open(path.endsWith('dyld_shared_cache_arm64e') ? header : path));
+  syncBuiltinESMExports();
+  t.after(() => { commands.mock.restore(); cache.mock.restore(); syncBuiltinESMExports(); });
+  const check = async (release, calls) => {
+    assert.equal(await layerUnready(release, undefined, env), undefined);
+    assert.equal((await readFile(binary + '.probes')).length, calls);
+  };
+  await check(manifest, 1);
+  await check(manifest, 1);
+  build = '26B132';
+  await check(manifest, 2);
+  await writeFile(header, Buffer.alloc(104, 2));
+  await check(manifest, 3);
+  await files.appendFile(join(dirname(binary), 'layer'), '// new build');
+  await check(await pin(covered), 4);
+  await writeFile(binary, 'new CLI');
+  const next = await pin({ ...covered, sha256: hash('sha256', 'new CLI') });
+  await check(next, 5);
+  await check(next, 5);
 });
 
 test('Claude reads the CLI once until the SDK replaces its binary', async t => {
