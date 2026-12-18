@@ -15,7 +15,7 @@ import { text } from 'node:stream/consumers';
 import { layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
 import { resolveFrom } from '../plugin.mjs';
-import { fakeProject } from '../antigravity/fake-project-files.mjs';
+import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
 const root = '/private/tmp/claude-lend-repo';
@@ -49,7 +49,7 @@ async function fixture(t) {
     response.end();
   });
   // The controller (Core's callback root, no tools here) and the project machine's files with its facts.
-  const project = await fakeProject(t, { 'README.md': 'synthetic\n' });
+  const project = await fakeProject(t, { 'README.md': 'synthetic\n', 'src/index.js': 'export default 1\n' });
   const facts = { root, platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' };
   const callback = await listen(t, async (request, response) => {
     const body = await text(request);
@@ -73,7 +73,14 @@ async function fixture(t) {
   const layer = {
     CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
   };
-  return { scratch, home, directory, model, callback, layer, requests };
+  return { scratch, home, directory, model, callback, layer, requests, project };
+}
+
+async function firstAudit(directory) {
+  const runs = join(directory, 'claude-private', 'layer');
+  const [run] = await readdir(runs);
+  const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
+  return audit.trim().split('\n').map(JSON.parse);
 }
 
 // Run the CLI directly over transparent stdio, so SDK initialization and HTTP MCP are not prerequisites for testing login.
@@ -97,16 +104,18 @@ test('Claude Code in Layer gets the lender OAuth token through guest security', 
   child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' }, parent_tool_use_id: null, session_id: '' }) + '\n');
   assert.equal((await exited)[0], 0);
   assert.equal(requests.find(r => r.payload.stream)?.headers.authorization, 'Bearer synthetic-original');
-  const runs = join(directory, 'claude-private', 'layer');
-  const [run] = await readdir(runs);
-  const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
-  const security = audit.trim().split('\n').map(JSON.parse).filter(e => e.target === '/usr/bin/security');
+  const security = (await firstAudit(directory)).filter(e => e.target === '/usr/bin/security');
   assert.ok(security.some(e => e.result === 'local'));
   assert.ok(security.some(e => e.result === 'exit-0'));
 });
 
-test('Claude Code in Layer: two cold runs, the second resumed, told the project machine\'s directory', { skip, timeout: 300_000 }, async t => {
-  const { scratch, home, directory, model, callback, layer, requests } = await fixture(t);
+test('Claude Code in Layer: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
+  const { scratch, home, directory, model, callback, layer, requests, project } = await fixture(t);
+  // Before the first turn, denying stat on the mount root makes Claude retry with _openat$NOCANCEL (O_NOCTTY).
+  let cold = true;
+  project.hold = (op, { path }) => {
+    if (cold && op === 'stat' && path === '') throw refusal('EACCES');
+  };
   const plugin = resolve('plugins/claude');
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
@@ -148,8 +157,14 @@ test('Claude Code in Layer: two cold runs, the second resumed, told the project 
 
   await ask('initialize', { protocolVersion: 1, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
   const { sessionId } = await ask('session/new', { cwd: '/project', _meta: { coda: { friendMcpNames: ['workspace'] } } });
+  assert.ok(sessionId);
+  cold = false;
   assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello one' }] })).stopReason, 'end_turn');
+  assert.ok(requests.some(({ payload }) => payload.stream && JSON.stringify(payload.messages).includes('hello one')));
   await until(1);
+  const denied = (await firstAudit(directory)).filter(e => e.target === '' && e.result === 'e13');
+  assert.ok(denied.some(e => e.op === 'mount-stat'));
+  assert.ok(denied.some(e => e.op === 'mount-open'));
   assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello two' }] })).stopReason, 'end_turn');
   await until(2);
   child.stdin.end();
