@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { ModelRouter } from '../../../plugins/model-router/lib/plugin.mjs';
-import { BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
+import { BRIDGE, OWNER_BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
 import { createHarness, manifest, upstream, json, waitFor } from './harness.mjs';
 
 const base = () => '/resources/openai-completions/' + randomUUID() + '/' + randomUUID() + '/v1';
@@ -33,7 +33,7 @@ async function fixture(t) {
   await router.start();
   const handles = h.services.state.handles;
   const configure = source => change({ 'model-router.webChat': source });
-  const bind = url => { services[BRIDGE] = { api: 'openai-completions', url }; };
+  const bind = (url, id = BRIDGE) => { services[id] = { api: 'openai-completions', url }; };
   return { ...h, handles, configure, bind, router };
 }
 
@@ -117,4 +117,34 @@ test('每轮只发一次，断开给出指引，重启换址、流中取消和�
   assert.equal(first.requests.length, 1);
   assert.equal(next.requests.length, 4);
   assert.equal(decoy.requests.length, 0);
+});
+
+test('直连不能声明选档能力，指定模型或机主来源不可退回直连', async t => {
+  const h = await fixture(t);
+  const name = 'gemini-web-neon';
+  const list = { data: [{ id: model, owned_by: 'google-web-bridge', web_models: [name, 'unknown'] }] };
+  const direct = await upstream(json(200, list));
+  const owner = await upstream(json(200, list));
+  t.after(() => { direct.close(); owner.close(); });
+  h.bind(direct.url + base());
+  h.configure(BRIDGE);
+  const address = () => h.handles.at(-1).url;
+  const models = async () => (await (await fetch(address() + '/models')).json()).data.map(m => m.id);
+  const chat = () => fetch(address() + '/chat/completions', { method: 'POST',
+    body: JSON.stringify({ model: name, reasoning_effort: 'high', messages: [{ role: 'user', content: 'read' }] }) });
+  assert.deepEqual(await models(), [model]);
+  assert.equal((await chat()).status, 400);
+  h.configure(OWNER_BRIDGE);
+  assert.equal((await fetch(address() + '/models')).status, 503);
+  for (const failed of [await chat(), await send(address(), '机主入口未就绪')]) {
+    assert.equal(failed.status, 422);
+    assert.equal(failed.headers.get('x-should-retry'), 'false');
+  }
+  assert.equal(direct.requests.length, 1);
+  h.bind(owner.url + base().replace(/(\/[^/]+\/v1)$/, '/webchat$1'), OWNER_BRIDGE);
+  assert.deepEqual(await models(), [model, name]);
+  h.configure(BRIDGE);
+  assert.deepEqual(await models(), [model, name]);
+  assert.equal(direct.requests.length, 1);
+  assert.equal(owner.requests.length, 2);
 });

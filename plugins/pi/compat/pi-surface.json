@@ -365,6 +365,7 @@
         "name": "registerProvider",
         "sources": [
           "agent/providers.mjs",
+          "agent/webchat-provider.mjs",
           "agent/isolated-providers.mjs"
         ],
         "signature": "registerProvider(name: string, config: ProviderConfig): void"
@@ -851,7 +852,8 @@
         "models.[].maxTokens": "number"
       },
       "sources": [
-        "agent/providers.mjs"
+        "agent/providers.mjs",
+        "agent/webchat-provider.mjs"
       ],
       "inputObject": true
     },

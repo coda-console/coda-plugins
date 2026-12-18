@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 export function adapt(source) {
   const edits = [
     ['cumulativeChars: prompt.length + contextFileContent.length,', 'cumulativeChars: 0,'],
-    ['!needsRefresh &&', 'session.canReuse(ghostSession, messages, clientSessionId) &&'],
+    ['!needsRefresh &&', 'session.canReuse(ghostSession, messages, clientSessionId, body.codaOwner) &&'],
     ['recordSessionChars((promptText || "").length + fullCleanText.length);',
       'recordSessionChars(session.exchangeLength(promptText, files, finalText || fullCleanText));'],
   ];
@@ -43,7 +43,8 @@ export function pendingCalls(messages, calls) {
 }
 
 // 仍须通过上游的标签、强制换页、轮次与严格前缀检查。超限标记一直保留到下一次独立提问。
-export function canReuse(session, messages, clientSessionId) {
+export function canReuse(session, messages, clientSessionId, owner) {
+  if ((session.codaOwner === true) !== (owner === true)) return false;
   const pending = session.pendingCalls;
   if (!pending) return !session.needsRefresh && messages.at(-1)?.role !== 'tool';
   if (session.clientSessionId !== clientSessionId) return false;

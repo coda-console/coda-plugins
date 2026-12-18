@@ -20,7 +20,7 @@ const pluginPath = join(dirname(fileURLToPath(import.meta.url)), "../../../plugi
 // FAKE_TITLE_BLOCK_MS makes that child hang so shutdown can be tested during naming.
 // set_session_name is answered and confirmed with the session_info_changed a real Pi emits.
 const FAKE_PI = `#!${process.execPath}
-import { appendFileSync, openSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, openSync, writeSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline";
 if (process.argv.includes("--version")) { console.log(${JSON.stringify(MIN_PI_VERSION)}); process.exit(0); }
@@ -50,13 +50,32 @@ const data = {
   get_available_thinking_levels: { levels: ["off"] },
   get_commands: { commands: [] },
 };
-const web = { provider: process.env.WEB_PROVIDER, id: "gemini-web" };
+const web = { provider: process.env.WEB_PROVIDER, id: process.env.WEB_MODEL_ID || "gemini-web" };
 const initial = data.get_state.model;
 if (web.provider) data.get_available_models.models.push(web);
 createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
+  const restarts = process.env.WEB_RESTART_LOG;
+  if (restarts) {
+    if (command.type === "set_model" && command.provider === web.provider && existsSync(restarts)) {
+      out({ type: "response", id: command.id, command: command.type, success: false, error: "web unavailable" });
+      return;
+    }
+    if (command.type === "set_thinking_level") appendFileSync(restarts, command.level + "\\n");
+    if (command.type === "prompt") {
+      appendFileSync(restarts, data.get_state.model.id + "\\n");
+      process.exit(1);
+    }
+  }
   if (web.provider && command.type === "set_model") {
     data.get_state.model = command.provider === web.provider ? web : initial;
+    const named = data.get_state.model === web && web.id !== "gemini-web";
+    data.get_state.thinkingLevel = named ? "low" : "off";
+    data.get_available_thinking_levels.levels = named ? ["low", "medium", "high"] : ["off"];
+  }
+  if (web.provider && command.type === "set_thinking_level") {
+    // 模拟 Pi 接受了设置，但实际强度没有生效。
+    if (command.level !== "medium") data.get_state.thinkingLevel = command.level;
   }
   if (web.provider && command.type === "abort_retry") {
     out({ type: "response", id: command.id, command: command.type, success: true, data: {} });
@@ -230,14 +249,15 @@ test("closing stdin during naming reaps the title child and lets the agent exit"
   assert.equal(await waitForExit(titlePid), true, "the title child was reaped");
 });
 
-test("网页模型仅允许机主显式选择，失败中止重试，实际选模漂移时连续拒发且不另发标题请求", async t => {
+async function webSession(t, model, extraEnv = {}) {
   const dir = await mkdtemp(join(tmpdir(), "pi-web-model-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const prompts = join(dir, "prompts"), titles = join(dir, "titles");
   const uuid = "00000000-0000-4000-8000-000000000001";
   const url = "http://127.0.0.1:12345/resources/openai-completions/" + uuid + "/webchat/" + uuid + "/v1";
   const { agent, messages, until, request } = await runAgent(dir, {
-    WEB_PROVIDER: WEB_CHAT, WEB_PROMPTS: prompts, FAKE_TITLE_PID_FILE: titles,
+    WEB_PROVIDER: WEB_CHAT, WEB_MODEL_ID: model.split("/").at(-1), WEB_PROMPTS: prompts, FAKE_TITLE_PID_FILE: titles,
+    ...extraEnv,
     CODA_MODEL_PROVIDERS: JSON.stringify({ [WEB_CHAT]: { api: "openai-completions", url } }),
   });
   t.after(() => agent.kill("SIGKILL"));
@@ -252,7 +272,40 @@ test("网页模型仅允许机主显式选择，失败中止重试，实际选�
   assert.equal(configOptions.find(c => c.id === "model").currentValue, "p/m");
   const choose = value => call("session/set_config_option", { sessionId, configId: "model", value });
   const prompt = () => call("session/prompt", { sessionId, prompt: [{ type: "text", text: "合成请求" }] });
-  assert.ok((await choose(WEB_MODEL)).result);
+  const effort = value => call("session/set_config_option", { sessionId, configId: "thinking", value });
+  return { choose, effort, prompt, prompts, titles };
+}
+
+test("网页模型恢复失败后显式改选普通模型，重启不再套用网页强度", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-restore-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const log = join(dir, "restarts");
+  const model = WEB_MODEL + "-neon";
+  const { choose, effort, prompt } = await webSession(t, model, { WEB_RESTART_LOG: log });
+  assert.ok((await choose(model)).result);
+  assert.ok((await effort("high")).result);
+  assert.ok((await prompt()).error);
+  assert.match((await prompt()).error.message, /网页 Chat 暂不可用/);
+  assert.ok((await choose("p/m")).result);
+  assert.ok((await prompt()).error);
+  assert.ok((await prompt()).error);
+  assert.equal(await readFile(log, "utf8"), "high\ngemini-web-neon\nm\nm\n");
+});
+
+for (const model of [WEB_MODEL, WEB_MODEL + "-neon"]) test(model + " 仅允许机主显式选择，失败中止重试，选模漂移时拒发且不另发标题请求", async t => {
+  const { choose, effort, prompt, prompts, titles } = await webSession(t, model);
+  const chosen = (await choose(model)).result;
+  assert.ok(chosen);
+  if (model !== WEB_MODEL) {
+    const levels = chosen.configOptions.find(c => c.id === "thinking");
+    assert.deepEqual(levels.options.map(o => o.value), ["low", "medium", "high"]);
+    assert.ok((await effort("max")).error);
+    assert.deepEqual(levels.options.map(o => o.name), ["低", "中", "高"]);
+    assert.match((await effort("medium")).error.message, /未生效/);
+    assert.match((await prompt()).error.message, /选择已失效/);
+    assert.equal(await exists(prompts), false);
+    assert.ok((await effort("high")).result);
+  }
   assert.match((await prompt()).error.message, /停止重试/);
   for (let i = 0; i < 2; i++) assert.match((await prompt()).error.message, /选择已失效/);
   assert.equal(await readFile(prompts, "utf8"), WEB_CHAT + "\n");

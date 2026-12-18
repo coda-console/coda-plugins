@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue, DEFAULT_OPTION, PI_MODE } from "../../../plugins/pi/agent/config-options.mjs";
+import { buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue, DEFAULT_OPTION, PI_MODE, WEB_MODEL } from "../../../plugins/pi/agent/config-options.mjs";
 
 const session = (overrides = {}) => ({
   models: [{ provider: "anthropic", id: "claude-x", name: "Claude X" }],
@@ -106,4 +106,18 @@ test("a model that can turn thinking off lists off with the other levels and off
   const two = buildConfigOptions(session({ thinkingLevels: ["off", "high"], currentThinkingLevel: "off" })).find(o => o.id === "thinking");
   assert.deepEqual(two.options.map(o => o.value), ["default", "off", "high"]);
   assert.equal(buildConfigOptions(session({ thinkingLevels: ["off"], currentThinkingLevel: "off" })).find(o => o.id === "thinking"), undefined);
+});
+
+test("网页推理强度使用实际三档和中文标签，不为未知值补默认档", () => {
+  const options = (currentThinkingLevel, currentModelValue = WEB_MODEL + "-neon") =>
+    buildConfigOptions(session({ currentModelValue, currentThinkingLevel,
+      thinkingLevels: ["off", "minimal", "low", "medium", "high", "max"] })).find(o => o.id === "thinking");
+  const slider = options("medium");
+  assert.equal(slider.category, "thought_level");
+  assert.equal(slider.currentValue, "medium");
+  assert.deepEqual(slider.options, [
+    { value: "low", name: "低" }, { value: "medium", name: "中" }, { value: "high", name: "高" },
+  ]);
+  for (const current of [null, "off", "max"]) assert.equal(options(current), undefined);
+  assert.equal(options("high", WEB_MODEL), undefined);
 });

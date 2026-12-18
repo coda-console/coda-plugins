@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 
 const MODEL = 'gemini-web';
+const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
 const MAX = 16 * 1024 * 1024;
 
 function json(res, status, value) {
@@ -27,9 +28,12 @@ async function readJSON(stream) {
 }
 
 // 只转发 Chat 用到的字段。网页桥只在正文为空时才读取 assistant.tool_calls。
-function chatBody(input) {
-  if (input?.model !== MODEL || !Array.isArray(input.messages) || !input.messages.length)
+function chatBody(input, owner) {
+  const named = owner && managedModels.includes(input?.model);
+  if ((!named && input?.model !== MODEL) || !Array.isArray(input.messages) || !input.messages.length)
     throw failure(400, '需要 gemini-web 和非空 messages');
+  if (named && !['low', 'medium', 'high'].includes(input.reasoning_effort))
+    throw failure(400, '请为 Gemini 网页模型选择低、中或高推理强度');
   const messages = [];
   for (const msg of input.messages) {
     const content = msg?.content;
@@ -41,7 +45,8 @@ function chatBody(input) {
       messages.push({ role: msg.role, content }, { ...msg, content: null });
     } else messages.push(msg);
   }
-  return JSON.stringify({ model: MODEL, messages, tools: input.tool_choice === 'none' ? [] : input.tools, tool_choice: input.tool_choice,
+  return JSON.stringify({ model: input.model, codaOwner: owner || undefined, reasoning_effort: named ? input.reasoning_effort : undefined,
+    messages, tools: input.tool_choice === 'none' ? [] : input.tools, tool_choice: input.tool_choice,
     stream: input.stream !== false });
 }
 
@@ -105,11 +110,14 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }) {
   throw failure(502, '网页桥响应中断');
 }
 
-export function handler(base, port, gateway) {
+export function handler(base, port, gateway, ownerBase) {
   let busy = false;
   return async (req, res) => {
-    const list = req.method === 'GET' && req.url === base + '/models';
-    const chat = req.method === 'POST' && req.url === base + '/chat/completions';
+    // 权限取自宿主登记的独立入口，绝不信任 Chat 传入的标志或请求头。
+    const owner = Boolean(gateway && ownerBase && req.url.startsWith(ownerBase + '/'));
+    const path = owner ? ownerBase : base;
+    const list = req.method === 'GET' && req.url === path + '/models';
+    const chat = req.method === 'POST' && req.url === path + '/chat/completions';
     if (!list && !chat) return json(res, 404, { error: { message: '未知接口' } });
     if (chat && busy) return json(res, 409, { error: { message: '网页桥忙，请等待上一轮结束' } });
     if (chat) busy = true;
@@ -120,7 +128,7 @@ export function handler(base, port, gateway) {
       if (chat) {
         try { input = await readJSON(req); }
         catch (error) { throw error.status ? error : failure(400, '无法解析 Chat 请求'); }
-        body = chatBody(input);
+        body = chatBody(input, owner);
         contract = toolContract(input);
       }
       const prefix = gateway ? gateway.prefix : '';
@@ -129,7 +137,11 @@ export function handler(base, port, gateway) {
       const models = await readJSON(await upstream(port, prefix, check));
       const model = models?.data?.find(m => m?.id === MODEL && m.owned_by === 'google-web-bridge');
       if (!model) throw failure(502, '该端口未提供 Gemini 网页桥模型');
-      if (list) return json(res, 200, { object: 'list', data: [{ ...model, input_modalities: ['text'] }] });
+      // 直连 Provider 仍只发布原 ID。具名档位由本机机主路由显式展开。
+      if (list) return json(res, 200, { object: 'list', data: [{
+        ...model, input_modalities: ['text'],
+        web_models: owner ? managedModels : undefined,
+      }] });
 
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
