@@ -1,0 +1,47 @@
+{
+  "name": "@coda-console/gemini-bridge",
+  "private": true,
+  "id": "gemini-bridge",
+  "version": "0.1.0",
+  "displayName": "Gemini Bridge",
+  "description": "通过本机独立运行的 Gemini 网页桥为 Pi 提供纯文本 OpenAI Chat 模型。默认关闭。",
+  "icon": { "symbol": "bubble.left.and.bubble.right", "color": "blue" },
+  "categories": ["模型与账号"],
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "modelProviders": [
+      { "id": "openai", "title": "Gemini Bridge", "api": "openai-completions", "scope": "local" }
+    ],
+    "configuration": {
+      "title": "Gemini Bridge",
+      "properties": {
+        "gemini-bridge.enabled": {
+          "title": "启用本机模型服务",
+          "type": "boolean",
+          "default": false,
+          "order": 1,
+          "description": "将选择此来源的会话内容和工具结果经本机网页桥发送到 Gemini。请先单独启动网页桥并核对网页账号和额度。"
+        },
+        "gemini-bridge.port": {
+          "title": "网页桥端口",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 3182,
+          "order": 2,
+          "description": "仅连接 127.0.0.1 上的 Gemini 网页桥。"
+        }
+      }
+    }
+  },
+  "engines": { "node": ">=24", "coda": 30 },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/gemini-bridge"
+  },
+  "files": ["main.mjs", "bridge.mjs"]
+}

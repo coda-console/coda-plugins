@@ -20,6 +20,7 @@ plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加
 plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按 Tag 路由账号），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
+plugins/gemini-bridge/   Gemini Bridge：把用户独立运行的本机 Gemini 网页桥接入 Pi，提供纯文本 OpenAI Chat 模型服务，默认关闭
 plugins/magpie/          Magpie：把本机的 Magpie 网关作为模型服务提供给 Pi 等插件，安装时装好 Magpie 并让网关常驻
 plugins/model-router/    模型管理与路由：管理空间里各机的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组把物理服务与来源路由并在故障时切换，也可固定直连某条来源做评测，Agent 可预填来源配置、由用户在确认卡上核对并填 API Key 后保存（list-sources、save-source），策略在各机之间无中心同步
 plugins/network-log/     网络记录：默认关闭，按需开启建连等待与定时探测采集；关闭后仍可查看历史
@@ -63,6 +64,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 
 | 插件 | npm 依赖 | 运行机上另要 |
 | --- | --- | --- |
+| `gemini-bridge` | 无（仅从 Git 安装，不发布到 npm） | 独立运行的 [Gemini 网页桥](https://github.com/ChuTM/gemini-bridge) |
 | `codex` | `@agentclientprotocol/codex-acp` 1.12.0、`@openai/codex` 0.169.0；`overrides` 让 codex-acp 用同一个 `@openai/codex`；`proper-lockfile` 4.1.2（多账号的凭据锁） | — |
 | `claude` | `@agentclientprotocol/sdk` 1.4.0、`@anthropic-ai/claude-agent-sdk` 0.3.312（平台二进制是 SDK 自己的可选依赖） | — |
 | `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |
