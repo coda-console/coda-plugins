@@ -53,7 +53,7 @@
 
 **结果**。Node 24.21.0，按上述命令一次跑完，退出 0，各段均无失败和跳过。
 
-- **独立进程跨根**。全文件 15 例全过，其中正式 loader 两例：D≠C、A≠B 与 D=C、A=B 各一。两种拓扑都先验证默认关闭：没有启用行时 locate 回签名的空集，没有提示的 discover 不到 A（A 的 `acceptDiscovery` 零调用）。A 的机主用 R 签的请求开不了；用 P 签、带 A 自己图谱里的双签事实开一行后，D 经 C、B 定位到 A 的那条提示，locate 前后 A 零调用。discover 回该行的授权 ID、代次与展示名，A 恰好受理 1 次。同一 locate、discover 重放均被拒，不再到 A。D 入口拒绝别的根签的人证和篡改签名的请求。四台的 `start-use` 都不存在。关闭这一行后提示撤回，locate 回空集，discover 不再到 A。其余 13 例同上一批，隔离装配的结论不变（隔离清单改为发布清单，gatewayRole 去掉后网关两种角色都答，首次接触不读成员证书）。
+- **独立进程跨根**。全文件 15 例全过，其中正式 loader 两例：D≠C、A≠B 与 D=C、A=B 各一。两种拓扑都先验证默认关闭：没有启用行时 locate 回签名的空集，没有提示的 discover 不到 A（A 的 `acceptDiscovery` 零调用）。A 的机主用 R 签的请求开不了；用 P 签、带 A 自己图谱里的双签事实开一行后，D 经 C、B 定位到 A 的那条提示，locate 前后 A 零调用。discover 回该行的授权 ID、代次与展示名，A 恰好受理 1 次。A≠B 时持续续租下 B 的维护关闸：续租前后 `busyCount`、`drainCount` 为 0，`activityEpoch`、`lastActiveAt` 不动；关闸后再来一次续租，`waitDrained` 与 `stillClear` 仍是 `{ ok: true }`。杀掉 A 的插件宿主进程（不改任何记录），下一代清掉上一代留下的网关记录、重新登记，D 再次定位到同一条提示，A 原账修订不变。同一 locate、discover 重放均被拒，不再到 A。D 入口拒绝别的根签的人证和篡改签名的请求。四台的 `start-use` 都不存在。关闭这一行后提示撤回，locate 回空集，discover 不再到 A。其余 13 例同上一批。
 - **宿主四机（本批 backend 候选）**。8 例全过，同上一批。宿主来源改由宿主对象字段注入，A=B 时持有机自己的提示经 `deliverLocal` 交登记。
 - **持有机入口**。packaged-ingress 定向 11 例全过。
 - **两端向量**。packaged-discovery 23 例全过。夹具先撤下 activate 按宿主证据做的登记，再换成本夹具交证据的登记。
