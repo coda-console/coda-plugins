@@ -1,6 +1,7 @@
 // 模块的接线：策略同步、本地路由器、向 Coda 登记四个本机逻辑模型服务（三种透传加 Gemini 翻译）、协议 model-router/policy@1 的三个操作与跨机来源管理流 source-ops（及 self 的 source-list、source-get、source-save）与 model-router/models@1 的 names，
 // 空间里全部机器的 Sources（标准 3 接口的当路由叶子，与物理服务合表）、以及本机 Sources（model-router/source@1 记录与它的 models、receipt、recent-receipts 操作、固定直连流 direct、管理服务 source-admin、
 // 打开了「作为空间模型服务提供」的经 coda.modelServices.provide 登记、经路由器的 /sources/<id> 入口转发）。
+import { WebChat } from './webchat.mjs';
 import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds, fetchModels } from './models.mjs';
 import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
@@ -65,7 +66,7 @@ export class ModelRouter {
       this.disposables.push(await coda.stream(POLICY, 'source-ops', serveSourceOps(this.sources, this.log)));
       await this.sync.start();
       await this.sources.start();
-      this.disposables.push(await coda.serve('source-admin', sourceAdmin(this.sources, this.log)));
+      this.disposables.push(await coda.serve('source-admin', sourceAdmin(this.sources, this.log, () => this.server.webChat?.status() ?? 'off')));
       const port = await this.server.listen();
       this.sources.provideAll(`http://127.0.0.1:${port}`);
       // 先订阅再首次拉取：拉的途中的变化进合并逻辑，不会丢。
@@ -87,6 +88,9 @@ export class ModelRouter {
         this.log(`本机逻辑模型服务 ${id}：${handle.name}（监听 127.0.0.1:${port}${base}）`);
       }
       await coda.put({ kind: MODELS, key: 'local' }, { spec: { version: 1 } });
+      this.server.webChat = new WebChat(coda, port);
+      this.disposables.push(this.server.webChat);
+      await this.server.webChat.start();
       this.metadata.begin();
       this.scheduleMachines();
     } catch (error) { await this.stop(); throw error; }

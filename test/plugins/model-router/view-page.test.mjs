@@ -600,12 +600,13 @@ const SECRET = 'sk-live-0123456789';
 
 // 假的 fetch：记录每个发往 coda-view://service/source-admin 的请求；`entries` 是各持有机（owner）的 GET /sources 回答，`replies` 按 `METHOD /路径` 覆盖回答（函数收 body、owner，回 [状态, JSON] 或 JSON）。
 function fakeAdmin(t, { entries = {}, replies = {} } = {}) {
-  const calls = [], saved = globalThis.fetch;
+  const calls = [], health = [], saved = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const parsed = new URL(url), owner = parsed.searchParams.get('coda-machine'), body = init.body === undefined ? undefined : JSON.parse(init.body);
     const path = parsed.pathname.replace('/source-admin', ''), key = `${init.method} ${path}`;
-    calls.push({ url, owner, path, method: init.method, body, headers: init.headers });
+    (path === '/webchat' ? health : calls).push({ url, owner, path, method: init.method, body, headers: init.headers });
     const standard = {
+      'GET /webchat': () => ({ state: 'off' }),
       'GET /sources': () => ({ sources: entries[owner] ?? [] }),
       'POST /sources': () => { const { apiKeyAction, apiKey, ...config } = body; return { recordId: leafId(90), ...config, keySet: apiKeyAction === 'set', configRevision: 2 }; },
       'POST /sources/delete': () => ({ id: body.target.id, recordId: leafId(90), deleted: true }),
@@ -616,7 +617,7 @@ function fakeAdmin(t, { entries = {}, replies = {} } = {}) {
     return { ok: status < 400, status, json: async () => data };
   };
   t.after(() => { globalThis.fetch = saved; });
-  return { calls, last: () => calls.at(-1), posts: () => calls.filter(call => call.method === 'POST') };
+  return { calls, health, last: () => calls.at(-1), posts: () => calls.filter(call => call.method === 'POST') };
 }
 const tabsOf = v => v.page.all(n => n.attrs?.role === 'tab');
 const cards = v => v.page.all(n => n.attrs?.class?.startsWith('card source'));
@@ -634,7 +635,7 @@ test('双页签：默认停在「路由组」，页签带数量；切到「来�
   const v = await open(t, [node('x', 'Mac', { local: true, sources: SOURCES }), Y]);
   assert.deepEqual(tabsOf(v).map(tab => [tab.textContent, tab.attrs['aria-selected']]), [['路由组1', 'true'], ['来源6', 'false']]);
   assert.ok(v.text().includes('逻辑模型组') && !v.text().includes('全空间来源'));
-  assert.deepEqual(admin.calls, [], '没打开「来源」之前不碰 source-admin');
+  assert.deepEqual(admin.calls, [], '没打开「来源」之前不读来源表');
   await v.type(v.labelled('组名')[0], 'typed');
   await v.click(tabsOf(v)[1]);
   assert.ok(v.text().includes('全空间来源') && !v.text().includes('逻辑模型组'));
@@ -6248,7 +6249,7 @@ test('停在「路由组」时 Mac 消失、rig 还在：首次进「来源」�
   const v = await open(t, [node('x', 'Mac', { local: true, sources: SOURCES }), Y]);
   v.log.feed({ type: 'DELETED', id: 'rec-x', entry: entryOf(X) });
   await flush();
-  assert.deepEqual(admin.calls, [], '没打开「来源」之前不碰 source-admin');
+  assert.deepEqual(admin.calls, [], '没打开「来源」之前不读来源表');
   await v.click(tabsOf(v)[1]);
   assert.deepEqual(v.labelled('目标持有机')[0].children.map(option => [option.attrs.value, option.textContent, option.attrs.selected]), [['owner-y', 'rig', '']]);
   assert.deepEqual(admin.calls.map(call => [call.method, call.path, call.owner]), [['GET', '/sources', 'owner-y']]);
@@ -7545,4 +7546,18 @@ test('目录仍是第 1 版，编辑已从原机读到第 2 版：旧版成功�
   assert.equal(keyBox.value, SECRET);
   assert.equal(v.buttons('保存')[0].attrs.disabled, undefined);
   assert.deepEqual(v.admin.posts().map(call => call.body), [{ target: { id: 's1', expectedRevision: 1 } }]);
+});
+
+test('网页 Chat 状态只读本机，断开提示重新连接，手动刷新后显示可用模型', async t => {
+  let state = 'disconnected';
+  const admin = fakeAdmin(t, { replies: { 'GET /webchat': () => ({ state }) } });
+  const v = await open(t, [X, Y]);
+  assert.match(v.text(), /Gemini Bridge · gemini-web/);
+  assert.match(v.text(), /连接 Coda/);
+  state = 'ready';
+  await v.click(v.buttons('刷新状态')[0]);
+  assert.match(v.text(), /网页已连接/);
+  assert.doesNotMatch(v.text(), /连接 Coda/);
+  assert.deepEqual(admin.health.map(r => [r.method, r.owner]), [['GET', null], ['GET', null]]);
+  assert.equal(admin.posts().length, 0);
 });

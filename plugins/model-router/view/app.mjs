@@ -410,6 +410,31 @@ function discard() {
 
 // ——— 画面 ———
 const parts = { tabs: h('nav', { class: 'tabs', role: 'tablist' }), groups: h('div', { class: 'tabpage groups' }), top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), reload: h('span'), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }), body: h('div', { class: 'body' }) };
+// 只向本机索取枚举状态，不跟随锚点切换，不写进策略或节点摘要。
+const webChat = h('div');
+const webStates = {
+  invalid: ['来源不匹配', '在模型路由的插件设置中选择本机 Gemini Bridge，或留空关闭。'],
+  unavailable: ['服务未就绪', '检查本机 Gemini Bridge 插件是否已启用，启动后刷新状态。'],
+  disconnected: ['网页未连接', '打开空白 Gemini 临时对话，点击「连接 Coda」并保持页面打开。'],
+  ready: ['网页已连接', '在本机普通 Pi 会话中选择「模型路由 · gemini-web」。'],
+  busy: ['正在生成', '请等待上一轮结束。'],
+  unknown: ['网页状态未知', '请在本机 Gemini 临时对话中确认连接状态。'],
+};
+async function refreshWebChat() {
+  let state;
+  try {
+    const response = await fetch('coda-view://service/source-admin/webchat', { method: 'GET' });
+    if (!response.ok) return fill(webChat);
+    state = (await response.json()).state;
+  } catch { return fill(webChat); }
+  if (!Object.hasOwn(webStates, state)) return fill(webChat);
+  const [label, help] = webStates[state];
+  fill(webChat, h('section', {},
+    h('h2', {}, '本机网页 Chat', act('刷新状态', refreshWebChat)),
+    h('div', { class: 'card' },
+      h('h3', {}, state === 'invalid' ? '未绑定' : 'Gemini Bridge · gemini-web', tag(label, state === 'ready' ? 'on' : 'warn')),
+      h('p', {}, help), h('p', { class: 'secondary small' }, '仅本机机主可用。不会切换到其他来源。'))));
+}
 const sourcesTab = createSources({ nodes, sources, refresh: () => refresh().then(drawAll) });
 let tab = 'groups';   // 默认停在「路由组」
 
@@ -421,6 +446,7 @@ function drawTabs() {
 }
 function showTab(id) {
   tab = id;
+  if (tab === 'groups') refreshWebChat();
   fill(parts.body, tab === 'groups' ? parts.groups : sourcesTab.node);
   sourcesTab.activate(tab === 'sources');
   drawTabs();
@@ -616,8 +642,8 @@ function drawDiag() {
 
 // ——— 启动 ———
 try { coda.header({ text: '模型路由' })?.catch?.(() => {}); } catch {}
-fill(parts.groups, parts.top, parts.editor, parts.leaves, parts.diag);
+fill(parts.groups, webChat, parts.top, parts.editor, parts.leaves, parts.diag);
 fill(parts.body, parts.groups);
 root.replaceChildren(h('div', { class: 'page' }, parts.tabs, parts.body));
 // 第一次 watch 给完（现有的记录都到了）才画第一屏。
-Promise.resolve(coda.watch(POLICY, onChange)).catch(error => { loadError = message(error); }).then(() => { ready = true; drawAll(); return connect(); }).then(() => drawAll());
+Promise.resolve(coda.watch(POLICY, onChange)).catch(error => { loadError = message(error); }).then(() => { ready = true; refreshWebChat(); drawAll(); return connect(); }).then(() => drawAll());

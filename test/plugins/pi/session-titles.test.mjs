@@ -10,6 +10,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { WEB_CHAT, WEB_MODEL } from "../../../plugins/pi/agent/config-options.mjs";
 import { MIN_PI_VERSION } from "../../../plugins/pi/agent/pi-command.mjs";
 
 const pluginPath = join(dirname(fileURLToPath(import.meta.url)), "../../../plugins/pi");
@@ -49,8 +50,21 @@ const data = {
   get_available_thinking_levels: { levels: ["off"] },
   get_commands: { commands: [] },
 };
+const web = { provider: process.env.WEB_PROVIDER, id: "gemini-web" };
+const initial = data.get_state.model;
+if (web.provider) data.get_available_models.models.push(web);
 createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
+  if (web.provider && command.type === "set_model") {
+    data.get_state.model = command.provider === web.provider ? web : initial;
+  }
+  if (web.provider && command.type === "abort_retry") {
+    out({ type: "response", id: command.id, command: command.type, success: true, data: {} });
+    out({ type: "auto_retry_end", success: false, finalError: "Retry cancelled" });
+    out({ type: "agent_settled", aborted: false });
+    data.get_state.model = initial;
+    return;
+  }
   if (command.type === "set_session_name") {
     out({ type: "response", id: command.id, command: command.type, success: true, data: {} });
     out({ type: "session_info_changed", name: command.name });
@@ -58,6 +72,14 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   out({ type: "response", id: command.id, command: command.type, success: true, data: command.type === "prompt" ? { disposition: "started" } : data[command.type] ?? {} });
   if (command.type !== "prompt") return;
+  if (web.provider) {
+    appendFileSync(process.env.WEB_PROMPTS, data.get_state.model.provider + "\\n");
+    if (data.get_state.model === web) {
+      out({ type: "agent_end", willRetry: true, messages: [] });
+      out({ type: "auto_retry_start", delayMs: 2000, attempt: 1 });
+      return;
+    }
+  }
   out({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "已经安排好了。" } });
   out({ type: "agent_end", willRetry: false, messages: [{ role: "assistant", stopReason: "stop" }] });
   out({ type: "agent_settled", aborted: false });
@@ -206,4 +228,36 @@ test("closing stdin during naming reaps the title child and lets the agent exit"
   assert.doesNotMatch(stderr, /TypeError/);
   assert.ok(Date.now() - started >= 450, "stdin close gave the title child a TERM grace");
   assert.equal(await waitForExit(titlePid), true, "the title child was reaped");
+});
+
+test("网页模型仅允许机主显式选择，失败中止重试，实际选模漂移时连续拒发且不另发标题请求", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-model-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const prompts = join(dir, "prompts"), titles = join(dir, "titles");
+  const uuid = "00000000-0000-4000-8000-000000000001";
+  const url = "http://127.0.0.1:12345/resources/openai-completions/" + uuid + "/webchat/" + uuid + "/v1";
+  const { agent, messages, until, request } = await runAgent(dir, {
+    WEB_PROVIDER: WEB_CHAT, WEB_PROMPTS: prompts, FAKE_TITLE_PID_FILE: titles,
+    CODA_MODEL_PROVIDERS: JSON.stringify({ [WEB_CHAT]: { api: "openai-completions", url } }),
+  });
+  t.after(() => agent.kill("SIGKILL"));
+  let id = 0;
+  const call = async (method, params) => {
+    request(++id, method, params);
+    await until(() => messages.some(m => m.id === id));
+    return messages.find(m => m.id === id);
+  };
+  await call("initialize", { protocolVersion: 1 });
+  const { sessionId, configOptions } = (await call("session/new", { cwd: dir, mcpServers: [] })).result;
+  assert.equal(configOptions.find(c => c.id === "model").currentValue, "p/m");
+  const choose = value => call("session/set_config_option", { sessionId, configId: "model", value });
+  const prompt = () => call("session/prompt", { sessionId, prompt: [{ type: "text", text: "合成请求" }] });
+  assert.ok((await choose(WEB_MODEL)).result);
+  assert.match((await prompt()).error.message, /停止重试/);
+  for (let i = 0; i < 2; i++) assert.match((await prompt()).error.message, /选择已失效/);
+  assert.equal(await readFile(prompts, "utf8"), WEB_CHAT + "\n");
+  assert.equal(await exists(titles), false);
+  assert.ok((await choose("default")).result);
+  assert.equal((await prompt()).result.stopReason, "end_turn");
+  assert.equal(await readFile(prompts, "utf8"), WEB_CHAT + "\np\n");
 });
