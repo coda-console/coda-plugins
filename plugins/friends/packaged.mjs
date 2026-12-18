@@ -115,11 +115,14 @@ async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(co
             off?.();
             try { controller.close(); } catch { /* 已结束 */ }
           };
+          // 每次整份快照分帧送：begin 一行、每对一行、end 一行，单行都在宿主的行上限内；宿主接齐 end 才整份替换。
           const send = () => {
-            const line = JSON.stringify(facts.pairs());
-            if (line === last || signal.aborted) return;
-            last = line;
-            controller.enqueue(Buffer.from(line + '\n'));
+            const { root, pairs } = facts.pairs();
+            const text = [{ snapshot: 'begin', root }, ...pairs.map(pair => ({ pair })), { snapshot: 'end' }]
+              .map(frame => JSON.stringify(frame) + '\n').join('');
+            if (text === last || signal.aborted) return;
+            last = text;
+            controller.enqueue(Buffer.from(text));
           };
           off = facts.watch(send);
           send();

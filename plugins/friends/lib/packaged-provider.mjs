@@ -10,6 +10,10 @@ import {
 } from './packaged-receiver.mjs';
 
 const streams = ['hint', 'incoming-discovery'];
+// 宿主交来的 hint 的答复（Coda 后端 application/packaged-host.mjs deliverHint）先一行说租期，再一行回执：held 是新开一段租期，
+// 本次交接持到它结束；renewed 是同证续租，沿用原租期；none 只是回执（重复包、撤回）。
+const RENEWED = Symbol('renewed');
+const leaseLine = said => Buffer.from(JSON.stringify({ lease: said }) + '\n');
 const index = ({ r, p, roundId, b }, space) => JSON.stringify([space, r, p, roundId, b]);
 
 // 水位与有效定位分开。即使撤回先到，也要挡住尚可能有效的旧包。
@@ -17,7 +21,8 @@ function directory(now, protocol) {
   const groups = new Map();
   let size = 0;
 
-  // 给出这一次登记自己的结束信号：被续租取代、撤回或失效时结束。撤回与重复包没有租期。
+  // 新的一段租期给出它的结束信号（撤回、换证、换持有机、过期或首次交接的租期结束时才结束）；同证续租只回 RENEWED，
+  // 沿用原租期与原信号，不新开、不结束任何交接；撤回与重复包没有租期（null）。
   function register(hint, hash, id, space, leaseSignal, until) {
     const key = index(hint, space), a = hint.a;
     const rows = groups.get(key) ?? new Map();
@@ -50,22 +55,24 @@ function directory(now, protocol) {
       || protocol.canonical(row.offer.hint.aCert) !== protocol.canonical(hint.aCert)))
       row.offer.stop();
     if (hint.state === 'withdraw') return null;
-    const end = row.offer?.end ?? new AbortController(), own = new AbortController();
-    row.offer?.detach();
-    const timer = setTimeout(stop, until - now()).unref();
-    function detach() {
-      clearTimeout(timer);
-      leaseSignal.removeEventListener('abort', stop);
-      own.abort();
+    if (row.offer) {
+      const { lease, stop } = row.offer;
+      clearTimeout(lease.timer);
+      lease.timer = setTimeout(stop, until - now()).unref();
+      row.offer = { ...row.offer, hint, until };
+      return RENEWED;
     }
+    const end = new AbortController(), lease = {};
     function stop() {
-      detach();
-      delete row.offer;
+      clearTimeout(lease.timer);
+      leaseSignal.removeEventListener('abort', stop);
+      if (row.offer?.end === end) delete row.offer;
       end.abort();
     }
-    row.offer = { hint, id, until, end, stop, detach };
+    lease.timer = setTimeout(stop, until - now()).unref();
+    row.offer = { hint, id, until, end, stop, lease };
     leaseSignal.addEventListener('abort', stop, { once: true });
-    return own.signal;
+    return end.signal;
   }
 
   function lookup(expected, a) {
@@ -181,7 +188,10 @@ export function createPackagedProvider({ protocol, facts, profile, registration,
         const requestHash = protocol.digest(request);
         const held = hints.register(request, requestHash, member.id, space, lease, until);
         const ack = { v: 1, profile, hintHash: requestHash };
-        return evidence.held ? heldResponse(Buffer.from(protocol.canonical(ack)), held ?? AbortSignal.abort()) : json(ack);
+        if (!evidence.held) return json(ack);
+        const line = Buffer.from(protocol.canonical(ack));
+        const said = held === RENEWED ? 'renewed' : held ? 'held' : 'none';
+        return heldResponse(Buffer.concat([leaseLine(said), line]), said === 'held' ? held : AbortSignal.abort());
       }
       // 只有 locate 止于 B。discover 由宿主按提示转送。
       requireThat(request.command.action === 'locate', 'unsupported');
