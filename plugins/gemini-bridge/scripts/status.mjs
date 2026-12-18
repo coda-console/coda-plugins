@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import { get } from 'node:http';
 import { revision } from './source.mjs';
+import manifest from '../package.json' with { type: 'json' };
+
+export function scriptURL(settings) {
+  if (settings['gemini-bridge.enabled'] === true && settings['gemini-bridge.managed'] !== true)
+    return 'https://raw.githubusercontent.com/ChuTM/gemini-bridge/' + revision + '/public/gemini-bridge.userscript.user.js';
+  return 'https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@' + manifest.version + '/scripts/gemini-bridge.user.js';
+}
 
 function health(port) {
   return new Promise((resolve, reject) => {
@@ -34,14 +41,15 @@ export async function status(settings, query = health) {
   catch { return name + '网关未响应，请检查插件准备状态和端口 ' + port; }
   if (typeof state?.connected !== 'boolean' || typeof state.busy !== 'boolean' ||
       (managed && state.codaManaged !== true)) return '端口 ' + port + ' 的服务不匹配，请检查端口占用';
-  if (!state.connected) return name + '网关运行中，请在 Gemini 临时聊天页点击连接按钮';
+  if (!state.connected) return name + '网关运行中，' + (managed ? '请启用配套 Coda 脚本，在空白临时聊天页点击连接' : '请在 Gemini 临时聊天页点击连接按钮');
   return name + '网页已连接' + (state.busy ? '，正在生成' : '，空闲');
 }
 
 if (import.meta.main) {
-  const value = await status(JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}'));
+  const settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}');
+  const value = await status(settings);
   const buttons = [
-    { label: '安装用户脚本', url: 'https://raw.githubusercontent.com/ChuTM/gemini-bridge/' + revision + '/public/gemini-bridge.userscript.user.js' },
+    { label: '安装用户脚本', url: scriptURL(settings) },
     { label: '打开 Gemini', url: 'https://gemini.google.com/app' },
     { label: '接入说明', url: 'https://github.com/coda-console/coda-plugins/tree/main/plugins/gemini-bridge#首次安装' },
   ];

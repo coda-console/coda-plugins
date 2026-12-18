@@ -94,6 +94,21 @@ test('SSE 工具帧分块，续轮保留正文、调用和对应结果，不传�
   }
 });
 
+test('无调用帧的工具结束原因和未提供工具时的意外调用均失败', async t => {
+  const app = await setup(t, (res, body) => {
+    const message = body.tools ? {} : { tool_calls: [{ id: 'unexpected' }] };
+    if (!body.stream) return res.end(JSON.stringify({ choices: [{ message, finish_reason: 'tool_calls' }] }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + frame(message) + frame({}, 'tool_calls') + done);
+  });
+  for (const tools of [undefined, [{ type: 'function', function: { name: 'lookup' } }]]) {
+    const text = await (await app.chat({ ...prompt, tools })).text();
+    assert.match(text, /未声明或空的工具调用/);
+    assert.doesNotMatch(text, /unexpected|\[DONE\]/);
+    assert.equal((await app.chat({ ...prompt, tools, stream: false })).status, 502);
+  }
+});
+
 test('拒绝图片和其他模型，普通 JSON 回复也可用', async t => {
   const reply = { choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] };
   const app = await setup(t, res => res.end(JSON.stringify(reply)));

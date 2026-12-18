@@ -64,7 +64,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 
 | 插件 | npm 依赖 | 运行机上另要 |
 | --- | --- | --- |
-| `gemini-bridge` | `express` 5.3.0 | 本人授权的 Gemini 浏览器标签页和[上游用户脚本](https://github.com/ChuTM/gemini-bridge)，外置模式自备网关 |
+| `gemini-bridge` | `express` 5.3.0 | 本人授权的 Gemini 临时对话和[配套用户脚本](plugins/gemini-bridge/README.md#首次安装)，外置模式自备网关与上游脚本 |
 | `codex` | `@agentclientprotocol/codex-acp` 1.12.0、`@openai/codex` 0.169.0；`overrides` 让 codex-acp 用同一个 `@openai/codex`；`proper-lockfile` 4.1.2（多账号的凭据锁） | — |
 | `claude` | `@agentclientprotocol/sdk` 1.4.0、`@anthropic-ai/claude-agent-sdk` 0.3.312（平台二进制是 SDK 自己的可选依赖） | — |
 | `kimi` | 无 | Kimi CLI 2.1.1 及以上（缺失或更旧时设置动作装入口核对过的 2.1.1，更新的不动；资源页上可从 Coda 安装、登录） |

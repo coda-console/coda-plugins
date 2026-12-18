@@ -64,12 +64,18 @@ async function upstream(port, prefix, signal, body, session) {
   return reply;
 }
 
+// 网页可能只返回工具结束原因。不能让 Pi 在没有调用的情况下进入工具循环。
+function checkCalls(tools, hasCalls, finish) {
+  if ((hasCalls && !tools?.length) || (finish === 'tool_calls' && !hasCalls))
+    throw failure(502, '网页桥返回了未声明或空的工具调用');
+}
+
 // 上游每个 data 行是一帧。200 也会在流中报错，且正常结束必须有 finish_reason 和 [DONE]。
-async function forwardStream(reply, res, signal) {
+async function forwardStream(reply, res, signal, tools) {
   if (!reply.headers['content-type']?.startsWith('text/event-stream'))
     throw failure(502, '网页桥未返回事件流');
   reply.setEncoding('utf8');
-  let rest = '', finished = false;
+  let rest = '', finished = false, hasCalls = false;
   for await (const chunk of reply) {
     const lines = (rest + chunk).split('\n');
     rest = lines.pop();
@@ -83,7 +89,10 @@ async function forwardStream(reply, res, signal) {
       }
       const frame = JSON.parse(data);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
-      if (frame.choices[0]?.finish_reason) finished = true;
+      const choice = frame.choices[0];
+      if (choice?.delta?.tool_calls?.length) hasCalls = true;
+      checkCalls(tools, hasCalls, choice?.finish_reason);
+      if (choice?.finish_reason) finished = true;
       if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       if (!res.write('data: ' + data + '\n\n')) await once(res, 'drain', { signal });
     }
@@ -119,10 +128,12 @@ export function handler(base, port, gateway) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
       const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
-      if (input.stream !== false) await forwardStream(reply, res, signal);
+      if (input.stream !== false) await forwardStream(reply, res, signal, input.tools);
       else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
+        const choice = result.choices[0];
+        checkCalls(input.tools, choice.message.tool_calls?.length, choice.finish_reason);
         json(res, 200, result);
       }
     } catch (error) {
