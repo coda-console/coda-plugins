@@ -10,8 +10,8 @@
   "categories": [
     "Agent"
   ],
-  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.2.0" },
-  "layerManifestSha256": "331add39d40f15f16680ce234f67f32e1fff54208f21496bc7c0c61e7b2cc408",
+  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.2.1" },
+  "layerManifestSha256": "959af6dee6906d9c1ab6c4ab932630a2244ecd6c9c749044e8545cd3ea867a92",
   "dependencies": {
     "@agentclientprotocol/sdk": "2.6.0",
     "@anthropic-ai/claude-agent-sdk": "0.3.333"
