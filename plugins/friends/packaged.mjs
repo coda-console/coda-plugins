@@ -7,7 +7,7 @@ import { createAddressPublisher } from './lib/packaged-address.mjs';
 import { createPackagedProvider } from './lib/packaged-provider.mjs';
 import { createPackagedReceiver, DISCOVERY, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
-// 只追加网关记录与好友流。发现的封套由宿主原样中转，插件不申请持有机的流。
+// 只追加网关记录与好友流。discover 封套由宿主按提示原样转送，插件不申请持有机的流。
 export function packagedManifest(base) {
   return { ...base, contributes: contributions(base.contributes) };
 }
@@ -18,26 +18,26 @@ function contributions(base) {
     friendStreams: [...base.friendStreams, ...records.friendStreams] };
 }
 
+// 只受理这三条流。转送流与 use 未接；incoming-discovery 只收宿主截获并核过的 locate 封套。
+const origins = { select: 'native-owner', hint: 'holder-management', 'incoming-discovery': 'friend' };
+
 // 每次登记独占六个处理器；宿主按本次随机 key 派生记录 UUID。旧实例只能撤自己的 key。
-async function register(coda, facts, { profile, evidenceFor, signSelected, signLocated, consumeLocate } = {}) {
+async function register(coda, facts, { evidenceFor, signSelected } = {}) {
   // 宿主可在调用处理器前完成互认，登记时就须核本进程的校验器。
   requireThat(supportsProfile(protocol, DISCOVERY), 'unsupported');
   const ref = { kind: KIND, key: randomUUID() };
   const end = new AbortController(), handles = [];
   let record;
-  const receiver = createPackagedReceiver({ protocol, facts, profile, signSelected });
-  const provider = createPackagedProvider({ protocol, facts, profile, signLocated, consumeLocate, registration: end.signal });
+  const receiver = createPackagedReceiver({ protocol, facts, profile: DISCOVERY, signSelected });
+  const provider = createPackagedProvider({ protocol, facts, profile: DISCOVERY, registration: end.signal });
   function handler(name) {
-    const select = name === 'select';
-    const receive = select ? receiver : provider;
-    const origin = select ? 'native-owner' : 'holder-management';
+    const receive = name === 'select' ? receiver : provider;
+    const origin = origins[name];
     return async (request, ctx) => {
       requireThat(record && !end.signal.aborted && ctx.record?.kind === KIND && ctx.record.id === record.id);
-      // 只受理 select 与 hint。裸请求、转送和 use 都是旧报文，发现的封套由宿主中转。
-      requireThat(select || name === 'hint', 'unsupported');
-      // 普通 ctx 没有当次宿主证据。定位、互认预检由宿主截获，不能从正文或 caller 补证。
+      requireThat(origin, 'unsupported');
+      // 普通 ctx 没有当次宿主证据。定位、互认预检与本人证明消费由宿主截获，不能从正文或 caller 补证。
       requireThat(ctx.signal instanceof AbortSignal && !ctx.signal.aborted && typeof evidenceFor === 'function');
-      requireThat(supportsProfile(protocol, profile), 'unsupported');
       const evidence = evidenceFor(request, ctx);
       requireThat(evidence?.source?.origin === origin && evidence.local?.record?.id === record.id
         && evidence.local.id === record.owner);
@@ -85,7 +85,7 @@ async function register(coda, facts, { profile, evidenceFor, signSelected, signL
   }
 }
 
-// 仅供隔离入口在模块内装配。当前宿主没有交接当次证据与限定能力。
+// 仅供隔离入口在模块内装配。生产宿主没有交接当次证据与限定能力。
 let registration;
 export async function start(coda, capabilities) {
   requireThat(!registration, 'conflict');

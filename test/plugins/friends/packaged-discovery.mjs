@@ -1,5 +1,5 @@
 // 只在 packaged-cross-root.md 的只读协议归档实验中运行。宿主交接和签答均为替身。
-// 发现的封套由宿主原样中转，经登记的处理器只受理 select 与 hint。
+// 经登记的处理器只受理 select、hint 与宿主已截获并消费证明的 locate 封套；discover 由宿主按提示转送。
 import assert from 'node:assert/strict';
 import { createPrivateKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -113,24 +113,18 @@ export async function pair(t, api, receiver, provider, machine, origin, anchor, 
   assert.equal(app.friendRounds().current(p, author, machine)?.roundId, receiver.body.roundId);
 }
 
+// 签答能力只随单次 locate 的证据交给处理器，不在登记时给出。
 export async function registerProvider(t, api, key) {
-  const used = new Set();
   const signLocated = t.mock.fn(answer => {
     assert.equal(answer.result.action, 'locate');
     return signed('Reply', answer, key).sig;
   });
-  const consumeLocate = t.mock.fn(({ audience, r, proofId }) => {
-    const key = audience + r + proofId;
-    if (used.has(key)) return false;
-    used.add(key);
-    return true;
-  });
-  return registerGateway(api, { signLocated, consumeLocate });
+  return { ...await registerGateway(api), signLocated };
 }
 
-export async function registerGateway(api, { signLocated, consumeLocate }, register = start) {
+export async function registerGateway(api, register = start) {
   const handoff = new WeakMap();
-  const capabilities = { profile, signLocated, consumeLocate, evidenceFor(req) {
+  const capabilities = { evidenceFor(req) {
     const value = handoff.get(req);
     handoff.delete(req);
     return value;
@@ -143,7 +137,7 @@ export async function registerGateway(api, { signLocated, consumeLocate }, regis
     return () => api.handlers.get(name)(req, { record: api.record, signal: live(), ...ctx });
   }
   const send = (...args) => delivery(...args)();
-  return { registration, capabilities, delivery, send, signLocated, consumeLocate };
+  return { registration, capabilities, delivery, send };
 }
 
 // 四机回环只通过网关原订阅送入 Accord，等第一次单跳对齐结束。
@@ -165,7 +159,7 @@ export async function gatewayHost(t, local, peer, anchor, remoteClaim, localClai
 
 export async function registeredReceiver(t, c, b, anchor, [receiver, provider]) {
   const api = await gatewayHost(t, c, b, anchor, provider, receiver, client);
-  return registerGateway(api, {}, gatewayC.start);
+  return registerGateway(api, gatewayC.start);
 }
 
 async function setup(t, origin, cert = f.selected.bCert) {
@@ -178,7 +172,7 @@ async function setup(t, origin, cert = f.selected.bCert) {
   main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
   await api.ready;
   await pair(t, api, full.manage.receiver, full.manage.provider, c, origin, accord);
-  const { registration, capabilities, delivery, send, signLocated, consumeLocate } = await registerProvider(t, api, keys.b);
+  const { registration, capabilities, delivery, send, signLocated } = await registerProvider(t, api, keys.b);
   const local = { id: api.record.owner, key: b, root: p, space, cert,
     record: gateway(api.record.owner, b, api.record.id) };
   const member = { id, key: a, root: p, space, cert: hint.aCert, profile, enabled: true,
@@ -187,14 +181,15 @@ async function setup(t, origin, cert = f.selected.bCert) {
   const management = { local, signal: live(), leaseSignal: lease.signal, members: [member],
     source: { origin: 'holder-management', id, key: a, root: p, space } };
   const friend = full.target.friend;
-  const peer = { ...friend, id: randomUUID(), recordId: randomUUID(), endpoint: 'receiver', cert: f.selected.cCert };
-  // 退役单跳交给 B 的入站证据，只用于验证入口拒绝。
-  const inbound = value => ({ local, peer, roundId, endpoint: 'provider', signal: live(), deadline: value.exp,
-    source: { origin: 'friend', friend, consumedRequestHash: digest(value) } });
+  const peer = { ...friend, endpoint: 'receiver', cert: f.selected.cCert };
+  // 宿主核过通道与 checkArrival、已消费本人证明后交给 B 的入站证据。
+  const inbound = ({ request: value = {} }, changes = {}) => ({ local, peer, roundId, endpoint: 'provider', signal: live(),
+    deadline: value.exp, signLocated, ...changes, source: { origin: 'friend', friend,
+      consumed: { audience: b, r: value.r, proofId: value.proofId, exp: value.exp, consumedAt: now } } });
   const offer = (value = hint, evidence = management) => send('hint', value, evidence);
   const hints = () => registration.source.list(scope, []).map(row => row.hint);
   return { api, registration, capabilities, local, management, member, lease, inbound, peer, delivery, send, offer, hints,
-    signLocated, consumeLocate, tick: () => ++now };
+    signLocated, tick: () => ++now };
 }
 
 async function anotherFriend(t, api) {
@@ -244,7 +239,7 @@ test('B 两次并存登记各读自己的提示，失效和重建不复活旧读
   const { source } = x.registration;
   const other = await import('../../../plugins/friends/packaged.mjs?other');
   const api = host(t);
-  const { registration: second, send } = await registerGateway(api, x.capabilities, other.start);
+  const { registration: second, send } = await registerGateway(api, other.start);
   t.after(() => other.stop());
   await x.offer();
   empty(second.source);
@@ -291,16 +286,57 @@ test('B 复核沿用同证租期信号，旧快照不续期，换证和撤回作
   empty(source);
 });
 
-test('隔离入口拒绝旧报文：裸 locate、裸 discover、转送与 use 都不消费、不签答', async t => {
+const arrival = { request: f.locate, owner: f.locateOwner };
+
+test('B 以 checkArrival 终结 locate 封套，用本次限定签答回有效提示', async t => {
+  const x = await setup(t);
+  const none = await (await x.send('incoming-discovery', arrival, x.inbound(arrival))).json();
+  wire.checkReply(none, f.locate, full.now);
+  assert.deepEqual(none.result.data.hints, []);
+  await x.offer();
+  const reply = await (await x.send('incoming-discovery', arrival, x.inbound(arrival))).json();
+  wire.checkReply(reply, f.locate, full.now);
+  assert.deepEqual(reply.result.data.hints, [hint]);
+  assert.equal(x.signLocated.mock.callCount(), 2);
+});
+
+test('隔离入口拒绝旧报文与非 locate 封套：裸请求、discover、转送与 use 都不签答', async t => {
   const x = await setup(t);
   await x.offer();
   for (const value of [f.locate, f.discover, request(f.locate), request(f.discover)])
-    await assert.rejects(x.send('incoming-discovery', value, x.inbound(value)), { code: 'unsupported' });
-  await assert.rejects(x.send('incoming-use', full.request, x.inbound(full.request)), { code: 'unsupported' });
+    await assert.rejects(x.send('incoming-discovery', value, x.inbound({ request: value })), { code: 'unsupported' });
+  const discover = { request: f.discover, owner: f.discoverOwner };
+  await assert.rejects(x.send('incoming-discovery', discover, x.inbound(discover)), { code: 'unsupported' });
+  await assert.rejects(x.send('incoming-use', full.request, x.inbound({ request: full.request })), { code: 'unsupported' });
   for (const name of ['forward-discovery', 'forward-use'])
-    await assert.rejects(x.send(name, f.discovering, x.inbound(f.discover)), { code: 'unsupported' });
-  assert.equal(x.consumeLocate.mock.callCount() + x.signLocated.mock.callCount(), 0);
+    await assert.rejects(x.send(name, arrival, x.inbound(arrival)), { code: 'unsupported' });
+  assert.equal(x.signLocated.mock.callCount(), 0);
   assert.deepEqual(x.hints(), [hint]);
+});
+
+test('locate 封套错受众、篡改、未消费或证据不符均在签答前拒绝', async t => {
+  const x = await setup(t);
+  await x.offer();
+  const owner = (value, changes = {}) => signed('Owner', { ...f.locateOwner, ...changes, requestHash: digest(value) }, keys.d);
+  const tampered = request(f.locate, { audience: a });
+  const cases = [
+    [{ request: tampered, owner: owner(tampered) }],
+    [{ request: { ...f.locate, roundId: '0'.repeat(32) }, owner: f.locateOwner }],
+    [{ request: f.locate, owner: { ...f.locateOwner, sig: f.discoverOwner.sig } }],
+    [{ request: f.locate, owner: owner(f.locate, { dCert: f.selected.cCert }) }],
+    [arrival, ev => ev.source.consumed = undefined],
+    [arrival, ev => ev.source.consumed.proofId = f.discover.proofId],
+    [arrival, ev => ev.source.consumed.audience = a],
+    [arrival, ev => ev.roundId = '0'.repeat(32)],
+    [arrival, ev => ev.signLocated = undefined],
+    [arrival, ev => ev.source.friend = { ...ev.source.friend, machine: a }],
+  ];
+  for (const [value, change] of cases) {
+    const ev = x.inbound(value);
+    change?.(ev);
+    await assert.rejects(x.send('incoming-discovery', value, ev), String(change ?? JSON.stringify(value).slice(0, 80)));
+  }
+  assert.equal(x.signLocated.mock.callCount(), 0);
 });
 
 test('登记来源、实际记录和取消依据不足，A=B 仍核证书，普通上下文不能补证', async t => {
@@ -331,7 +367,7 @@ test('登记来源、实际记录和取消依据不足，A=B 仍核证书，普�
   await stop();
   await start(x.api);
   for (const name of x.api.handlers.keys())
-    await assert.rejects(x.send(name, hint, m, { caller: m.source }), { code: ['select', 'hint'].includes(name) ? 'forbidden' : 'unsupported' });
+    await assert.rejects(x.send(name, hint, m, { caller: m.source }), { code: ['select', 'hint', 'incoming-discovery'].includes(name) ? 'forbidden' : 'unsupported' });
 });
 
 test('提示只认本机当前身份与封禁，交接投影不能补缺或冲突', async t => {
@@ -418,7 +454,7 @@ async function connected(t, same = false) {
   assert.equal(client.friendRounds().current(r, p, b)?.roundId, roundId);
   const handoff = new WeakMap();
   const signSelected = t.mock.fn(answer => signed('Selected', answer, keys.c).sig);
-  const capabilities = { profile, signSelected, evidenceFor(req) {
+  const capabilities = { signSelected, evidenceFor(req) {
     const value = handoff.get(req);
     handoff.delete(req);
     return value;
@@ -469,7 +505,7 @@ for (const same of [false, true]) test('两端登记，C 只签本次选路，�
     const value = request(base, { d: route.d, ...base === f.locate ? { b: selected.b } : {} });
     await assert.rejects(x.send(value), { code: 'unsupported' });
   }
-  assert.equal(x.consumeLocate.mock.callCount() + x.signLocated.mock.callCount(), 0);
+  assert.equal(x.signLocated.mock.callCount(), 0);
   assert.equal(x.signSelected.mock.callCount(), 1);
   x.sent();
 });
