@@ -57,9 +57,9 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 隔离借用可以让 Claude Code 在 agent-layer 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `layer-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
 
-**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.2.2` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
+**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.3.0` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
 
-**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。当前钉住的 1.2.2 缺少这份报告，新会话走 app-sealed。
+**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 1.3.0 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。
 
 清单只反映构建机的结果。通过清单核对后，出借机再用同一制品的 `layer imports <本机 Claude CLI>` 核对本机运行时授权，限时 5 秒。命令须退出 0，输出完整的 `layer-imports@2` JSON 报告，`sha256` 与本机 CLI 一致、`status` 为 `covered` 且 `counts.uncovered` 为 0。
 
