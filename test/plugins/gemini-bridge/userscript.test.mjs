@@ -51,7 +51,12 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   } });
   const actions = element('Response actions');
   const reply = element('', {
-    querySelectorAll: selector => selector.includes('.markdown') ? [body] : page.done ? [actions] : [],
+    querySelector: selector => body.tree?.querySelector(selector) ?? null,
+    querySelectorAll(selector) {
+      if (selector.includes('.markdown')) return [body];
+      const children = body.tree?.querySelectorAll(selector) ?? [];
+      return page.done ? [...children, actions] : children;
+    },
   });
   const send = element(english ? 'Send message' : '发送消息', {
     click() {
@@ -507,6 +512,102 @@ test('有语言栏的工具请求示例仍是代码，不能剥成裸工具请�
     tag('pre', tag('code', { class: 'language-json' }, marker))));
   assert.equal(text, '```json\n' + marker + '\n```');
   assert.throws(() => JSON.parse(text));
+});
+
+for (const narrow of [false, true]) test((narrow ? '窄屏' : '桌面') + '语言栏和结束标志先出现，等待代码后只补发未输出的部分', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('开头\n\nPlaintext', false);
+  const deltas = () => p.events.filter(e => e.delta).map(e => e.delta);
+  await p.until(() => deltas().length > 0);
+  const render = (...code) => {
+    const title = tag('span', 'Plaintext');
+    const control = narrow ? tag('span', { role: 'button', title: 'Copy code' })
+      : tag('button', { 'aria-label': '下载代码' });
+    const frame = narrow ? tag('div', title, tag('div', control), ...code)
+      : tag('div', tag('div', title, control), ...code);
+    p.reply('合成回复', true, [tag('p', '开头'), tag('p', 'Plaintext'), frame, tag('p', '结尾【END_RESPONSE】')]);
+  };
+  render();
+  const start = p.clock();
+  await p.until(() => p.clock() >= start + 850);
+  assert.deepEqual(deltas(), ['开头\n\n']);
+  assert.ok(!p.events.some(e => e.finalText));
+  render(tag('pre', { 'aria-label': 'Plaintext' }, tag('code', '  Plaintext\n\n    x')));
+  await p.until(() => p.events.some(e => e.finalText));
+  const expected = '开头\n\nPlaintext\n\n```\n  Plaintext\n\n    x\n```\n\n结尾【END_RESPONSE】';
+  assert.equal(deltas().join(''), expected);
+  assert.deepEqual(p.events.filter(e => e.finalText).map(e => e.finalText), [expected]);
+  assert.equal(p.sent.length, 1);
+});
+
+test('复制代码控件在重绘时消失，最终没有代码框则保留同名正文，下一轮恢复普通流式输出', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  for (const controls of [[tag('button', 'Copy code')], []]) {
+    p.reply('重绘', false, [tag('div', 'Plaintext', ...controls), tag('p', '正文')]);
+    const start = p.clock();
+    await p.until(() => p.clock() >= start + 550);
+    assert.ok(!p.events.some(e => e.delta || e.finalText));
+  }
+  p.reply('Plaintext\n\n正文');
+  await p.until(() => p.events.some(e => e.finalText));
+  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['Plaintext\n\n正文']);
+  p.enqueue('prompt', 5, { text: '下一轮' });
+  p.enqueue('start_completion', 6);
+  await p.until(() => p.sent.length === 2);
+  p.nextNode();
+  p.reply('普通回复', false, [tag('p', 'Plaintext'), tag('button', '复制回答'),
+    tag('button', { hidden: true }, '复制代码'), tag('p', '继续')]);
+  await p.until(() => p.events.some(e => e.id === 6 && e.delta === 'Plaintext\n\n'));
+});
+
+test('正文未变但代码操作刚出现，不能把控件出现前的时间计入稳定期', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('Plaintext', false);
+  const start = p.clock();
+  await p.until(() => p.clock() >= start + 1200);
+  const bar = tag('div', 'Plaintext', tag('button', '复制代码'));
+  p.reply('Plaintext', true, [bar]);
+  await p.until(() => p.clock() >= start + 2000);
+  assert.ok(!p.events.some(e => e.delta || e.finalText));
+  p.reply('已有代码', true, [bar, tag('pre', '  Plaintext')]);
+  await p.until(() => p.events.some(e => e.finalText));
+  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['```\n  Plaintext\n```']);
+});
+
+test('等待代码区期间取消，迟到的代码和暂存的后文都不能发出', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  const bar = tag('div', 'Plaintext', tag('button', '复制代码'));
+  p.reply('代码未就绪', false, [bar, tag('p', '后文')]);
+  const start = p.clock();
+  await p.until(() => p.clock() >= start + 700);
+  p.enqueue('stop_response', 5);
+  await p.until(() => p.stops === 1);
+  p.reply('迟到的回复', true, [bar, tag('pre', '迟到的代码'), tag('p', '后文')]);
+  p.enqueue('prompt', 6, { text: '恢复' });
+  await p.until(() => p.events.some(e => e.id === 6));
+  assert.ok(!p.events.some(e => e.delta || e.finalText));
+  assert.equal(p.sent.length, 1);
+});
+
+test('代码区未加载时，已输出的正文被改写仍立即停止', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('原文\n后续', false);
+  await p.until(() => p.events.some(e => e.delta === '原文\n'));
+  p.reply('改写', false, [tag('p', '改写'), tag('div', 'JS', tag('button', '复制代码'))]);
+  await p.until(() => p.button.textContent.includes('已输出的内容被网页改写'));
+  assert.ok(!p.events.some(e => e.finalText));
+  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['原文\n']);
+  assert.equal(p.sent.length, 1);
 });
 
 test('保留纯文本参数的空格，列表、引用、代码和格式化片段不能变成裸工具请求', async () => {
