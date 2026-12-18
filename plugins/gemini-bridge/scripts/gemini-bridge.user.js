@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.2
+// @version      0.2.3
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -53,9 +53,12 @@
   function readReply(node) {
     const body = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
       .find(el => el.innerText?.trim()) || node;
-    // 仅取可见正文，去掉操作栏和思考面板。保留单行工具标记、段落和代码换行。
+    // 网页渲染后代码块的围栏消失，不能把其中的示例误认为工具请求。
+    const asText = text => text.startsWith('{') && body.querySelector('pre, code, code-block, blockquote')
+      ? '```\n' + text + '\n```' : text;
+    // 仅取可见正文，去掉操作栏和思考面板。保留 JSON 请求、段落和代码换行。
     if (body.matches('message-content, .markdown, .model-response-text') &&
-        !body.querySelector('button, [role="toolbar"], model-thoughts')) return body.innerText.trim();
+        !body.querySelector('button, [role="toolbar"], model-thoughts')) return asText(body.innerText.trim());
     const pieces = [];
     function walk(el) {
       if (el.nodeType === 3) { pieces.push(el.nodeValue); return; }
@@ -64,7 +67,7 @@
       if (el.matches('br, p, pre, li, div, tr, h1, h2, h3') && pieces.at(-1) !== '\n') pieces.push('\n');
     }
     walk(body);
-    return pieces.join('').trim();
+    return asText(pieces.join('').trim());
   }
 
   function snapshot() {
@@ -133,6 +136,12 @@
         onload(r) {
           if (r.finalUrl && r.finalUrl !== url) return fail();
           if (r.status === 204) return resolve({});
+          // 取消与末帧上报可能交错。仅接受托管网关对这次上报的明确取消回执。
+          if (r.status === 409 && ['message_stream', 'message_completed'].includes(data?.behaviour)) {
+            try {
+              if (JSON.parse(r.responseText).cancelledId === data.id) return resolve({ cancelled: true });
+            } catch {}
+          }
           if (method === 'GET' && r.status === 200) {
             try { return resolve(JSON.parse(r.responseText)); } catch { return fail(); }
           }
@@ -186,6 +195,7 @@
     const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
     const next = find(newChat);
     if (!next) throw Error('请手动新建临时对话');
+    show('Bridge active · 新对话可能重置为「自动」，请核对模型 · 点击断开', true);
     next.click();
     const ready = await waitFor(s, () => blank() && editor() && (find(temporaryOn) || temporary()), '请确认离开上个临时对话');
     if (ready !== true) ready.click();
@@ -211,18 +221,22 @@
           last = text;
         }
         const stable = Date.now() - changedAt;
-        const terminated = /【(?:END_RESPONSE|\/TOOL_CALL)】$/.test(text);
+        const terminated = /【END_RESPONSE】$/.test(text);
         const complete = !generating && stable >= (terminated && done ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
         const prefix = complete ? text : text.slice(0, text.lastIndexOf('\n') + 1);
         if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
         if (prefix.length > emitted.length) {
-          await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
+          const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
+          if (!live(s) || s.turn !== turn) return;
+          if (reply.cancelled) return stop(s);
           emitted = prefix;
         }
         if (complete && live(s) && s.turn === turn) {
-          await post(s, 'message_completed', { id: turn.id, finalText: text });
-          if (s.turn === turn) s.turn = null;
+          const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
+          if (!live(s) || s.turn !== turn) return;
+          if (reply.cancelled) return stop(s);
+          s.turn = null;
           return;
         }
       }
