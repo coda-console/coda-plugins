@@ -29,7 +29,7 @@ async function readJson(request) {
 const message = error => String(error?.message ?? error).slice(0, 200);
 const ROUTES = { '/sources': ['GET', 'POST'], '/sources/delete': ['POST'], '/sources/models': ['POST'], '/sources/test': ['POST'] };
 
-export function sourceAdmin(service, log = () => {}) {
+export function sourceAdmin(service, log = () => {}, webStatus) {
   // 上游没回答或回答不合规是 502；配置不合规则（TypeError）照旧是 400。
   const upstream = work => work.catch(error => { throw error instanceof TypeError ? error : Object.assign(new Error(`拉不到型号列表：${message(error)}`), { status: 502 }); });
   const missing = id => fail(404, `没有这个 Source：${id}`);
@@ -65,6 +65,10 @@ export function sourceAdmin(service, log = () => {}) {
     const client = typeof caller?.device === 'string' && caller.device.length > 0 && caller.role === 'client';
     if (caller?.local !== true && !client) return fail(403, '管理入口仅供本机与已配对的客户端调用');
     const path = new URL(request.url).pathname, methods = ROUTES[path];
+    if (path === '/webchat' && webStatus && request.method === 'GET') {
+      if (caller.local !== true || caller.plugin || caller.friend) return fail(403, '仅本机可查看');
+      return respond(200, { state: await webStatus() });
+    }
     if (!methods) return fail(404, '未知管理路径');
     if (!methods.includes(request.method)) return fail(405, `需要 ${methods.join(' 或 ')}`, { allow: methods.join(', ') });
     try {

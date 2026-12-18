@@ -2,11 +2,17 @@
 // `_meta.coda.default` choice (docs/agent-protocol.md 设置): Coda strips it from the visible list and
 // switches back to it when the user picks「Pi 默认」, meaning "leave it to Pi's own default".
 
+// Keep the complete local service prefix. Coda uses it to remove owner-only choices from
+// guest catalogs, defaults and invitations. Never expose this provider under a Pi row alias.
+export const WEB_CHAT = 'models/l-model-router-webchat-f4f7b58ffa';
+export const WEB_MODEL = WEB_CHAT + '/gemini-web';
+
 export function modelValue(model) {
   return `${model.provider}/${model.id}`;
 }
 
 export function parseModelValue(value) {
+  if (value === WEB_MODEL) return { provider: WEB_CHAT, modelId: 'gemini-web' };
   const slash = value.indexOf('/');
   if (slash < 0) return { provider: value, modelId: value };
   return { provider: value.slice(0, slash), modelId: value.slice(slash + 1) };

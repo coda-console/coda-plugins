@@ -10,6 +10,12 @@
         ]
       },
       {
+        "name": "abort_retry",
+        "sources": [
+          "agent/entry.mjs"
+        ]
+      },
+      {
         "name": "clear_queue",
         "sources": [
           "agent/entry.mjs"
@@ -318,6 +324,12 @@
         "sources": [
           "agent/entry.mjs",
           "agent/isolated-entry.mjs"
+        ]
+      },
+      {
+        "name": "auto_retry_start",
+        "sources": [
+          "agent/entry.mjs"
         ]
       },
       {
