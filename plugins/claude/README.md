@@ -59,12 +59,15 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 **前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.2.2` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
 
+**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。目录探测和隔离会话共用插件状态目录里的摘要缓存，文件变化后重新计算。当前钉住的 1.2.2 缺少这份报告，新会话走 app-sealed。
+
 **选路。** 在会话打开（`session/new`、`session/load`）时决定，之后各轮不再改：
 
 | 情况 | 运行方式 |
 | --- | --- |
 | Bedrock、Vertex、Foundry 依赖出借机的云服务凭据文件 | app-sealed，`readiness.catalog.reason` 写明服务商和原因 |
-| 其他登录方式，Mac 出借机制品与特性就绪，项目机给出工作区 | Layer |
+| 其他登录方式，Mac 出借机制品与特性就绪且导入覆盖通过，项目机给出工作区 | Layer |
+| 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 写明原因，有缺口时列出未覆盖数量 |
 | 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
 | 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
 | 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |
@@ -90,7 +93,7 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 出借机沿用 app-sealed 的 `CLAUDE_SECURESTORAGE_CONFIG_DIR`（未指定时用原配置目录），按该目录和出借机的 `USER` 用 `/usr/bin/security` 读取钥匙串。条目不存在时才读该目录里的 `.credentials.json`。刷新和回退写入都先重读正本，来源或内容变了就返回冲突。核对通过后用 `security -i` 的 `add-generic-password -U` 更新原条目，文件来源则原子替换原文件。客体请求删除一律拒绝并记日志。写回命令超过 `security -i` 的 4096 字节限制时拒绝写回，避免凭据进入进程参数。
 
-**端到端验证。** 在 Apple Silicon Mac 上用 agent-layer `1611d7d` 的 `make release` 产物，将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/layer-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
+**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 agent-layer `make release` 产物，将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/layer-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 
 ## MCP 配置不进命令行
 

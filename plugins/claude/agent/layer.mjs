@@ -1,9 +1,13 @@
 // Claude Code in Layer (lend@1 `transparent-stdio`, README「Layer 出借」): only the CLI the SDK starts runs in the guest, one
 // `layer-lend run` per query. The SDK, the ACP adapter, the login source and the model catalog stay on the lender.
+import { createHash, hash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative } from 'node:path';
+import { createReadStream, readFileSync } from 'node:fs';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
+import plugin from '../package.json' with { type: 'json' };
+import { claudeBinary } from '../scripts/sign-in.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
 import { locate, resolveLayer, runLend } from './lend.mjs';
 
@@ -33,6 +37,23 @@ function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
 }
 
+// Catalog discovery and isolated sessions run in separate processes. Share only the digest, never a release's verdict.
+async function cliDigest(state) {
+  const path = claudeBinary();
+  const { size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+  const key = JSON.stringify([path, String(size), String(mtimeNs), String(ctimeNs)]);
+  const cache = state && join(state, 'claude-cli-sha256.json');
+  if (cache) {
+    const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
+    if (saved?.key === key) return saved.sha256;
+  }
+  const digest = createHash('sha256');
+  for await (const chunk of createReadStream(path)) digest.update(chunk);
+  const sha256 = digest.digest('hex');
+  if (cache) await writeFile(cache, JSON.stringify({ key, sha256 })).catch(() => {});
+  return sha256;
+}
+
 // Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
 export async function layerUnready(manifest, signal, env = process.env) {
   if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined) {
@@ -40,7 +61,20 @@ export async function layerUnready(manifest, signal, env = process.env) {
     if (cloud) return `${cloud} 依赖出借机的云服务凭据文件`;
   }
   const { message } = await locate(manifest, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal);
-  return message;
+  if (message) return message;
+  // locate verifies the artifacts but does not return the manifest. Check the bytes used for the gate against the same pin.
+  const bytes = await readFile(manifest.path).catch(() => null);
+  if (!bytes || hash('sha256', bytes) !== manifest.sha256) return '出借运行器制品清单摘要不符';
+  const { importCoverage } = JSON.parse(bytes);
+  if (!importCoverage) return 'Layer 制品清单缺少 importCoverage，无法核对 Claude 导入';
+  if (importCoverage.schema !== 'layer-imports@2') return 'Layer 制品的导入报告格式不受支持';
+  const sha256 = await cliDigest(env.CODA_PLUGIN_STATE).catch(() => null);
+  if (!sha256) return '无法核对 Claude CLI 二进制摘要';
+  const app = importCoverage.apps?.claude;
+  if (app?.sha256 !== sha256) return `Layer 制品未登记本版 Claude（SDK ${plugin.dependencies['@anthropic-ai/claude-agent-sdk']}，SHA-256 ${sha256.slice(0, 12)}）`;
+  if (app.status === 'unchecked') return 'Layer 构建时未核对本版 Claude 的导入（unchecked）';
+  if (app.counts?.uncovered > 0) return `Layer 未覆盖本版 Claude 的 ${app.counts.uncovered} 个导入`;
+  if (app.status !== 'covered' || app.counts?.uncovered !== 0) return 'Layer 未能确认本版 Claude 的导入覆盖';
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.

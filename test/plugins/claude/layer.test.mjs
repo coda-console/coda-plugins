@@ -2,10 +2,11 @@
 // choice between Layer and app-sealed, and turns through a fake `layer-lend` that runs the locked CLI on this machine.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { createHash, hash, randomUUID } from 'node:crypto';
+import fs, { rmSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -15,6 +16,8 @@ import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
 import { claudeDescriptor, layerManifest, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs';
+import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
 const PROVIDER = 'coda.workspace-files';
@@ -30,10 +33,24 @@ async function scratch() {
   return directory;
 }
 
+const cli = 'synthetic Claude CLI', sha256 = hash('sha256', cli);
+const covered = { sha256, status: 'covered', counts: { uncovered: 0 } };
+const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
+
 // A release directory whose `layer-lend` reports `features` and, on `run`, logs the description it is given and runs the
 // harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home`, its cwd `root`, its TCP redirections made back into addresses.
-async function fakeRelease(t, features, root) {
+async function fakeRelease(t, features, root, app = covered) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
+  const binary = join(dir, 'claude');
+  await writeFile(binary, cli);
+  // Redirect only the readiness probe. Turn tests still launch the locked SDK's CLI.
+  const hooks = registerHooks({ resolve(id, context, next) {
+    if (id === '@anthropic-ai/claude-agent-sdk' && (context.parentURL.endsWith('/scripts/sign-in.mjs') || context.parentURL.endsWith('/friend-runtime.mjs')))
+      return { shortCircuit: true, url: fixtureSdk };
+    if (context.parentURL === fixtureSdk && id.startsWith('@anthropic-ai/claude-agent-sdk-')) return { shortCircuit: true, url: pathToFileURL(binary).href };
+    return next(id, context);
+  } });
+  t.after(() => hooks.deregister());
   const script = `#!${process.execPath}
 import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -70,10 +87,11 @@ child.on('close', code => {
     const bytes = await readFile(join(dir, name));
     return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
   };
-  const manifest = JSON.stringify({ schema: 'layer-release@1', artifacts: [await artifact('layer-lend'), await artifact('layer')] });
+  const importCoverage = app ? { schema: 'layer-imports@2', apps: { claude: app, agy: covered } } : undefined;
+  const manifest = JSON.stringify({ schema: 'layer-release@1', importCoverage, artifacts: [await artifact('layer-lend'), await artifact('layer')] });
   await writeFile(join(dir, 'manifest.json'), manifest);
   const runs = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { manifest: layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'),
+  return { binary, manifest: layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'),
     CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(manifest).digest('hex') }), runs };
 }
 
@@ -195,7 +213,7 @@ test('cloud credentials keep borrowing app-sealed unless a setup token overrides
 });
 
 test('Layer is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
-  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest), undefined);
+  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
   // The released 1.1.0 has no transparent-stdio.
   assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借运行器与插件版本不匹配');
   // A lender without the platform package (Linux).
@@ -203,6 +221,52 @@ test('Layer is ready only with the pinned artifacts and a runner that speaks tra
   assert.match(await layerUnready(missing), /^出借机未安装 Layer 平台包 @coda-console\/layer-/);
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
   assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
+});
+
+for (const [name, app, reason] of [
+  ['covered', covered, undefined],
+  ['unregistered', { ...covered, sha256: '0'.repeat(64) }, /未登记本版 Claude.*SDK .*SHA-256/],
+  ['unchecked', { sha256, status: 'unchecked' }, /未核对.*unchecked/],
+  ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖.*7 个导入/],
+  ['legacy manifest', null, /缺少 importCoverage/],
+]) test(`Claude import coverage: ${name} determines the session route and catalog reason`, async t => {
+  const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app);
+  const state = await scratch();
+  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state,
+    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest.path, CODA_CLAUDE_TEST_LAYER_SHA256: manifest.sha256 });
+  const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
+  const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
+  t.after(async () => { await deactivate(); await host.close(); });
+  const published = Promise.withResolvers();
+  await activate({ ...host.coda, async put(ref, body) {
+    const result = await host.coda.put(ref, body);
+    const catalog = body.spec.readiness?.catalog;
+    if (catalog && catalog.state !== 'probing') published.resolve(catalog.reason);
+    return result;
+  } });
+
+  const catalog = await published.promise;
+  const session = Object.create(ClaudeSession.prototype);
+  const unready = await layerUnready(manifest);
+  session.borrowed = { isolated: {}, layer: { unready: async () => unready } };
+  await session.chooseLayer({ root: '/repo' });
+  assert.equal(!!session.lent, !reason);
+  if (reason) assert.match(unready, reason);
+  else assert.equal(unready, undefined);
+  assert.equal(catalog, reason ? `Layer 未就绪（${unready}），借用走 app-sealed 隔离运行` : 'Layer 就绪，借用经 Layer 运行');
+});
+
+test('Claude reads the CLI once until the SDK replaces its binary', async t => {
+  const { binary, manifest } = await fakeRelease(t, TRANSPARENT, '/');
+  const env = { CODA_PLUGIN_STATE: await scratch() };
+  const reads = t.mock.method(fs, 'createReadStream');
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+  assert.equal(await layerUnready(manifest, undefined, env), undefined);
+  assert.equal(await layerUnready(manifest, undefined, env), undefined);
+  assert.equal(reads.mock.callCount(), 1);
+  await writeFile(binary, 'replacement');
+  assert.match(await layerUnready(manifest, undefined, env), /未登记/);
 });
 
 test('Layer or app-sealed: the artifacts, the project machine\'s workspace, and where the session\'s history already is', async () => {
@@ -279,7 +343,7 @@ async function lent(t, { directory, release, endpoint, server, root, stderr }) {
   const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50,
     borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
-      layer: { unready: signal => layerUnready(release.manifest, signal),
+      layer: { unready: signal => layerUnready(release.manifest, signal, env),
         spawn: (launch, onRunning) => lendProcess(launch, { manifest: release.manifest, callback: 'http://127.0.0.1:9/callback',
           home: layout.env.HOME, onRunning, stderr }) } } });
   session.client = { notify: async () => {} };
