@@ -1,10 +1,11 @@
-// 仅 B 内部使用。宿主证据、限定签答、持久消费和当次单跳委托均未接线。
+// 仅 B 内部使用：hint 登记与租约目录，以及本人 locate 的定位签答。宿主证据、限定签答和持久消费均未接线。
+// 发现的封套由宿主原样中转给持有机，插件不转送业务请求。
 import { once } from 'node:events';
 import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
 import {
   KIND, PROFILE, DISCOVERY, gatewayStreams, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound,
-  currentMember, supportsProfile, matchesChannel, matchesPeer, isWrite, readEntity, readResponse, discoveryResponse,
+  currentMember, supportsProfile, matchesChannel, matchesPeer, readEntity, discoveryResponse,
 } from './packaged-receiver.mjs';
 
 const streams = ['hint', ...OUTBOUND];
@@ -43,7 +44,7 @@ function directory(now, protocol) {
       size--;
     }, hint.iat + 60000 - now()).unref();
 
-    // 发现档同钥换证也须中止旧委托，同证续租才沿用原信号。
+    // 发现档同钥换证也须作废旧租，同证续租才沿用原信号。
     if (row.offer && (hint.state === 'withdraw' || row.offer.id !== id || row.offer.until <= now()
       || (hint.profile === DISCOVERY && protocol.canonical(row.offer.hint.aCert) !== protocol.canonical(hint.aCert))))
       row.offer.stop();
@@ -122,8 +123,8 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
   const discovery = profile === DISCOVERY;
   const supported = supportsProfile(protocol, profile)
     && typeof consumeLocate === 'function' && typeof signLocated === 'function'
-    && ['decodeStream', 'decode', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming',
-      'checkTarget', 'checkReply', 'delegationTarget'].every(name => typeof protocol?.[name] === 'function');
+    && ['decodeStream', 'canonical', 'digest', 'checkCert', 'checkHint', 'checkIncoming', 'checkTarget', 'checkReply']
+      .every(name => typeof protocol?.[name] === 'function');
   const hints = directory(now, protocol);
 
   // 仅交给本次登记的装配侧。范围和封禁由宿主独立取得，提示仍须逐条复核。
@@ -145,7 +146,7 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
   async function receive(stream, evidence) {
     const end = new AbortController();
     let signal, pending;
-    let deadline = now() + 30000, uncertainWrite = false, sent = false;
+    let deadline = now() + 30000;
     const expire = () => end.abort();
     let timer = setTimeout(expire, 30000);
     try {
@@ -195,7 +196,8 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
         hints.register(request, requestHash, member.id, space, lease, until);
         return json({ v: 1, profile, hintHash: requestHash });
       }
-
+      // 只留本人 locate。发现与 use 不经插件转送。
+      requireThat(request.command.action === 'locate', 'unsupported');
       const expected = { profile, r, p, roundId, b, c, space, friend, stream: stream.name, search: stream.search };
       protocol.checkCert(peer.cert, r, c, time);
       protocol.checkIncoming(request, stream.name, expected, time);
@@ -230,73 +232,31 @@ export function createPackagedProvider({ protocol, facts, profile = PROFILE, reg
         });
         return pending;
       }
-      if (request.command.action === 'locate') {
-        protocol.checkTarget(request, { ...expected, audience: b }, time);
-        const used = await wait(signal, () => consumeLocate({ audience: b, r, proofId: request.proofId, exp: request.exp }, signal));
-        requireThat(used === true, 'replay');
-        current();
-        const offers = hints.list(expected, isBlocked);
-        const stop = AbortSignal.any([signal, ...offers.map(one => one.end.signal)]);
-        const answer = {
-          v: 1, profile, r, audience: b, generation: null, requestHash,
-          result: { action: 'locate', data: { hints: offers.map(one => one.hint) } },
-          iat: now(), exp: Math.min(deadline, ...offers.map(one => one.until)),
-        };
-        const sig = await wait(stop, () => signLocated(answer, stop));
-        const reply = { ...answer, sig };
-        protocol.checkReply(reply, request, now());
-        current();
-        requireThat(!stop.aborted && now() < answer.exp, 'cancelled');
-        if (discovery) return deliver(Buffer.from(protocol.canonical(reply)), stop, answer.exp, offers);
-        return json(reply);
-      }
-
-      const offer = hints.lookup(expected, request.audience);
-      requireThat(offer, 'unconfirmed');
-      requireThat(!isBlocked(offer.hint.a));
-      requireThat(typeof evidence.openAccept === 'function', 'unsupported');
-      const { record, name, method, suffix, search } = protocol.delegationTarget(request, offer.id);
-      if (discovery) {
-        protocol.checkTarget(request, { ...expected, audience: offer.hint.a, stream: name, search }, now());
-        // 同证续租沿用目录信号，但不能延长本次委托。
-        if (offer.until < deadline) {
-          deadline = offer.until;
-          clearTimeout(timer);
-          timer = setTimeout(expire, deadline - now());
-        }
-      }
-      const stop = AbortSignal.any([signal, offer.end.signal]);
-      const response = await wait(stop, () => {
-        requireThat(now() < offer.until, 'unconfirmed');
-        sent = true;
-        uncertainWrite = isWrite(request.command.action);
-        return evidence.openAccept(record, name, {
-          method, suffix, search, headers: JSON_HEADERS, body: bytes, signal: stop, delegateFriend: offer.id,
-        });
-      });
-      if (discovery) current();
-      const { status, body } = await readResponse(response, stop);
-      let reply;
-      if (status === 200) {
-        reply = protocol.decode('Reply', body);
-        protocol.checkReply(reply, request, now());
-      } else {
-        requireThat(protocol.decode('Failure', body).profile === profile, 'unsupported');
-        if (uncertainWrite) throw failure('unknown');
-      }
+      protocol.checkTarget(request, { ...expected, audience: b }, time);
+      const used = await wait(signal, () => consumeLocate({ audience: b, r, proofId: request.proofId, exp: request.exp }, signal));
+      requireThat(used === true, 'replay');
       current();
-      requireThat(!stop.aborted && hints.lookup(expected, request.audience)?.end === offer.end, 'cancelled');
-      if (discovery && reply && !reply.result.error)
-        return deliver(body, stop, Math.min(deadline, reply.exp), [offer]);
-      return new Response(body, { status, headers: JSON_HEADERS });
+      const offers = hints.list(expected, isBlocked);
+      const stop = AbortSignal.any([signal, ...offers.map(one => one.end.signal)]);
+      const answer = {
+        v: 1, profile, r, audience: b, generation: null, requestHash,
+        result: { action: 'locate', data: { hints: offers.map(one => one.hint) } },
+        iat: now(), exp: Math.min(deadline, ...offers.map(one => one.until)),
+      };
+      const sig = await wait(stop, () => signLocated(answer, stop));
+      const reply = { ...answer, sig };
+      protocol.checkReply(reply, request, now());
+      current();
+      requireThat(!stop.aborted && now() < answer.exp, 'cancelled');
+      if (discovery) return deliver(Buffer.from(protocol.canonical(reply)), stop, answer.exp, offers);
+      return json(reply);
     } catch (error) {
-      if (uncertainWrite) throw failure('unknown', 'unknown');
       if (end.signal.aborted || now() >= deadline) throw failure('timeout');
       if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');
       if (signal?.aborted) throw failure('forbidden');
-      if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'conflict', 'unconfirmed', 'cancelled', 'holder_offline'].includes(error?.code))
+      if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'conflict', 'cancelled'].includes(error?.code))
         throw failure(error.code);
-      throw failure(sent ? 'holder_offline' : 'invalid');
+      throw failure('invalid');
     } finally {
       clearTimeout(timer);
       if (!pending) end.abort();

@@ -5,13 +5,11 @@ import records from '@coda-console/protocol/schemas/friend-packaged-access/recor
 import * as friends from './main.mjs';
 import { createAddressPublisher } from './lib/packaged-address.mjs';
 import { createPackagedProvider } from './lib/packaged-provider.mjs';
-import { createPackagedReceiver, DISCOVERY, INBOUND, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
+import { createPackagedReceiver, DISCOVERY, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
-// 仅声明受限转送所需的试行组。来历、互认和持有机核账仍由宿主逐次检查。
+// 只追加网关记录与好友流。发现的封套由宿主原样中转，插件不申请持有机的流。
 export function packagedManifest(base) {
-  const kind = records.host.name;
-  return { ...base, contributes: contributions(base.contributes),
-    optionalUses: { ...base.optionalUses, [kind]: [...(base.optionalUses?.[kind] ?? []), 'accept-discovery'] } };
+  return { ...base, contributes: contributions(base.contributes) };
 }
 
 function contributions(base) {
@@ -30,12 +28,13 @@ async function register(coda, facts, { profile, evidenceFor, signSelected, signL
   const receiver = createPackagedReceiver({ protocol, facts, profile, signSelected });
   const provider = createPackagedProvider({ protocol, facts, profile, signLocated, consumeLocate, registration: end.signal });
   function handler(name) {
-    const inbound = INBOUND.includes(name);
-    const receive = inbound ? receiver : provider;
-    const origin = inbound ? 'native-owner' : name === 'hint' ? 'holder-management' : 'friend';
+    const select = name === 'select';
+    const receive = select ? receiver : provider;
+    const origin = select ? 'native-owner' : 'holder-management';
     return async (request, ctx) => {
       requireThat(record && !end.signal.aborted && ctx.record?.kind === KIND && ctx.record.id === record.id);
-      requireThat(!name.endsWith('-use'), 'unsupported');
+      // 只受理 select 与 hint。裸请求、转送和 use 都是旧报文，发现的封套由宿主中转。
+      requireThat(select || name === 'hint', 'unsupported');
       // 普通 ctx 没有当次宿主证据。定位、互认预检由宿主截获，不能从正文或 caller 补证。
       requireThat(ctx.signal instanceof AbortSignal && !ctx.signal.aborted && typeof evidenceFor === 'function');
       requireThat(supportsProfile(protocol, profile), 'unsupported');

@@ -34,7 +34,7 @@ function setup(t) {
   return { end, evidence, calls, coda, publisher: createAddressPublisher(coda, facts, key, machine) };
 }
 
-test('the isolated gateway adds only discovery delegation and leaves the shipped manifest intact', () => {
+test('the isolated gateway adds only its record and friend streams, no holder stream, and leaves the shipped manifest intact', () => {
   const base = structuredClone(manifest);
   const trial = packagedManifest(manifest);
   assert.deepEqual(manifest, base);
@@ -42,7 +42,7 @@ test('the isolated gateway adds only discovery delegation and leaves the shipped
   assert.ok(!base.files.includes('packaged.mjs'));
   assert.ok(!base.uses[records.host.name] && !base.optionalUses[records.host.name]);
   assert.deepEqual(trial.uses, base.uses);
-  assert.deepEqual(trial.optionalUses, { ...base.optionalUses, [records.host.name]: ['accept-discovery'] });
+  assert.deepEqual(trial.optionalUses, base.optionalUses);
   assert.deepEqual(trial.contributes.friendStreams, [...base.contributes.friendStreams, ...records.friendStreams]);
 });
 

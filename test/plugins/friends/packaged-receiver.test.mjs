@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { createPackagedProvider } from '../../../plugins/friends/lib/packaged-provider.mjs';
-import { createPackagedReceiver, forward, gatewayStreams, readEntity, receiverPaths } from '../../../plugins/friends/lib/packaged-receiver.mjs';
+import { createPackagedReceiver, gatewayStreams, readEntity, receiverPaths } from '../../../plugins/friends/lib/packaged-receiver.mjs';
 import graph from './fixtures/friend-graph-v1.json' with { type: 'json' };
 
 const { authors: { A: r, B: p }, rounds: { x: roundId } } = graph;
@@ -47,7 +47,7 @@ function setup(t, { c = key('1'), d = key('2'), link = false } = {}) {
     members: d === c ? [sender] : [sender, { ...sender, id: local.id, key: c }], local, peers: [peer],
     accord: { spec: { author: r }, status }, signal: new AbortController().signal,
   };
-  const stream = { kind, id: local.record.id, name: 'forward-use' };
+  const stream = { kind, id: local.record.id, name: 'select' };
   const request = { r, p, roundId, d, c, b };
   const paths = () => receiverPaths(evidence, facts, stream, request);
   const consumed = { channel: peer.channel, scope: peer.scope, recordId: peer.record.id };
@@ -84,6 +84,7 @@ test('错来源、未就绪、错轮、拉黑、禁用或旧 C 均拒绝', t => 
     x => x.request.roundId = graph.rounds.y, x => x.request.p = r,
     x => x.status.blocked.push({ author: p }), x => x.evidence.local.record.enabled = false,
     x => x.stream.id = 'local', x => x.stream.name = 'incoming-use',
+    x => x.stream.name = 'forward-discovery', x => x.stream.name = 'forward-use',
   ]) {
     const x = setup(t);
     change(x);
@@ -92,11 +93,11 @@ test('错来源、未就绪、错轮、拉黑、禁用或旧 C 均拒绝', t => 
   }
 });
 
-test('单边、错端点、冲突、裸机器、错范围或已签给其他 B 均无路径', t => {
+test('单边、错端点、冲突、裸机器或错范围均无路径', t => {
   for (const change of [
     x => x.peer.endpoint = 'z', x => x.friend.node = 'node:z',
     x => x.peer.scope = space, x => x.peer.localRoot = p, x => x.peer.machine = key('5'),
-    x => x.peer.online = false, x => x.status.blocked.push({ author: b }), x => x.request.b = key('4'),
+    x => x.peer.online = false, x => x.status.blocked.push({ author: b }),
   ]) {
     const x = setup(t);
     change(x);
@@ -105,22 +106,7 @@ test('单边、错端点、冲突、裸机器、错范围或已签给其他 B �
   }
 });
 
-test('只向真实 B 记录的两个 incoming 流 POST 原字节，无上游头、地址和 Owner', async t => {
-  const x = setup(t, { link: true }), bytes = Buffer.from('{"signed":"原文"}');
-  const { signal } = x.evidence;
-  for (const scope of ['discovery', 'use']) {
-    const reply = await forward(x.consumed, x.peer, 'forward-' + scope, bytes, signal);
-    assert.equal(reply.body.toString(), 'reply');
-    assert.deepEqual(x.calls.shift(), [{ kind: 'coda/accord@1', id: 'local' }, 'friend', {
-      method: 'POST', headers, body: bytes, signal,
-      suffix: '/link%3Ax/coda-tailnet%2Fsite/friends%2Fpackaged-access%401/' + x.peer.record.id + '/streams/incoming-' + scope,
-    }]);
-  }
-  await assert.rejects(forward(x.consumed, x.peer, 'share', bytes, signal), /invalid/);
-  assert.equal(x.calls.length, 0);
-});
-
-test('按流读取时限制包装与回复字节，拒绝压缩、非 JSON 和截断', async t => {
+test('按流读取时限制包装字节，拒绝压缩、非 JSON 和截断', async t => {
   const x = setup(t), { signal } = x.evidence;
   assert.equal((await readEntity(json(Buffer.alloc(65536)), signal)).length, 65536);
   await assert.rejects(readEntity(json(Buffer.alloc(65537)), signal), /limit/);
@@ -128,29 +114,6 @@ test('按流读取时限制包装与回复字节，拒绝压缩、非 JSON 和�
   const encoded = json('x');
   encoded.headers.set('content-encoding', 'gzip');
   await assert.rejects(readEntity(encoded, signal), /invalid/);
-  x.peer.openStream = () => json(Buffer.alloc(524289));
-  await assert.rejects(forward(x.consumed, x.peer, 'forward-use', Buffer.of(1), signal), /limit/);
-});
-
-test('取消中断在读流，断线只发一次，已取消不再开流', async t => {
-  const x = setup(t), controller = new AbortController();
-  const send = () => forward(x.consumed, x.peer, 'forward-use', Buffer.of(1), controller.signal);
-  let opens = 0, stopped = false;
-  x.peer.openStream = () => { opens++; throw new Error('offline'); };
-  await assert.rejects(send(), /offline/);
-  assert.equal(opens, 1);
-  const reading = Promise.withResolvers();
-  x.peer.openStream = () => {
-    opens++;
-    return json(new ReadableStream({ pull() { reading.resolve(); }, cancel() { stopped = true; } }));
-  };
-  const pending = send();
-  await reading.promise;
-  controller.abort();
-  await assert.rejects(pending, { name: 'AbortError' });
-  assert.equal(stopped, true);
-  await assert.rejects(send(), { name: 'AbortError' });
-  assert.equal(opens, 2);
 });
 
 test('缺冻结校验器或签答能力没有回退入口', async t => {
@@ -159,22 +122,18 @@ test('缺冻结校验器或签答能力没有回退入口', async t => {
   assert.equal(x.calls.length, 0);
 });
 
-// 只控制协议校验的成败。选路、去重、开流和取消都经过 receive。
-function receiver(t, { respond = () => json('{"result":{}}'), checkForward, checkReply } = {}) {
+// 只控制协议校验的成败。选路、去重和取消都经过 receive。
+function receiver(t, { checkForward } = {}) {
   const x = setup(t);
   const { c, d } = x.request;
   x.evidence.local.cert = { key: c, until: 60000 };
   x.sender.cert = { key: d, until: 60000 };
   x.evidence.members[1].cert = x.evidence.local.cert;
   x.peer.cert = { key: b, until: 60000 };
-  x.peer.openStream = (...args) => {
-    x.calls.push(args);
-    return respond();
-  };
   const decode = (_, bytes) => JSON.parse(bytes);
   const protocol = {
-    checkMutualQuery() {}, checkMutualProof() {}, decodeStream: decode, decode, canonical: JSON.stringify, checkCert() {}, checkSelected() {},
-    checkForward: t.mock.fn(checkForward), checkReply: t.mock.fn(checkReply),
+    checkMutualQuery() {}, checkMutualProof() {}, decodeStream: t.mock.fn(decode), canonical: JSON.stringify, checkCert() {}, checkSelected() {},
+    checkForward: t.mock.fn(checkForward),
   };
   const signSelected = t.mock.fn(() => 'signed');
   const receive = createPackagedReceiver({ protocol, facts: x.facts, signSelected, now: () => 1000 });
@@ -204,47 +163,37 @@ function receiver(t, { respond = () => json('{"result":{}}'), checkForward, chec
   return { ...x, protocol, signSelected, upstream, send, addNewerPath, route, action };
 }
 
-test('发现转送只用本次核销的记录和受限开流，缺证或串路径不拨号，断线不重试', async t => {
-  const x = receiver(t, { respond() { throw Error('offline'); } });
-  const { local, signal } = x.evidence;
-  const { channel, scope, endpoint, cert, openStream } = x.peer;
-  const profile = 'discovery/1';
-  local.record.profile = profile;
-  const peer = { channel, scope, endpoint, cert, author: p, bindingAuthor: p, rootAuthor: p, machine: b };
-  const source = { origin: 'native-owner', id: x.sender.id, key: x.sender.key, cert: x.sender.cert, root: r, space };
-  const request = x.action('locate'), owner = { d: source.key, dCert: source.cert, requestHash: randomUUID(), exp: 2000 };
-  const consumed = { ...x.consumed, b, profile, roundId, endpoint, sender: local.id, senderRecordId: local.record.id,
-    serviceID: x.peer.id, requestHash: owner.requestHash, exp: owner.exp };
-  x.friend.until = cert.until;
-  x.facts.allowsIncoming = (self, root, machine, supplied, binding) => self === local && root === p && machine === b
-    && supplied === undefined && binding.sender === source.key && binding.node === channel && binding.check(x.friend);
-  const receive = createPackagedReceiver({ protocol: x.protocol, facts: x.facts, profile, now: () => 1000 });
-  const send = changes => receive({ ...x.stream, name: 'forward-discovery', signal, headers: new Headers(headers),
-    body: json(JSON.stringify({ request, owner })).body }, { local, source, peer, endpoint: 'c', signal, consumed, openStream, ...changes });
-  for (const change of [{ endpoint }, { consumed: { ...consumed, scope: 'other' } }, { peers: [x.peer] },
-    { openStream: undefined }, { peer: { ...peer, openStream } }, { source: { ...source, cert: local.cert } }])
-    await assert.rejects(send(change));
-  assert.equal(x.calls.length, 0);
-  await assert.rejects(send(), /gateway_unreachable/);
-  await assert.rejects(send(), /replay/);
-  assert.equal(x.calls.length, 1);
-  assert.equal(x.calls[0][2].suffix, '/node%3Ay/coda-tailnet%2Fsite/friends%2Fpackaged-access%401/' + consumed.recordId + '/streams/incoming-discovery');
-  assert.deepEqual(x.calls[0][2].body, Buffer.from(JSON.stringify(request)));
+test('转送流是旧报文：两档都在读正文前拒绝，不签答也不开流', async t => {
+  for (const discovery of [false, true]) {
+    const x = receiver(t);
+    const deps = { protocol: x.protocol, facts: x.facts, signSelected: x.signSelected, now: () => 1000,
+      ...discovery && { profile: 'discovery/1' } };
+    if (discovery) x.evidence.local.record.profile = 'discovery/1';
+    const receive = createPackagedReceiver(deps);
+    for (const [name, action] of [['forward-discovery', 'discover'], ['forward-discovery', 'locate'], ['forward-use', 'apply']]) {
+      const owner = { d: x.sender.key, dCert: x.sender.cert, requestHash: randomUUID(), exp: 2000 };
+      await assert.rejects(receive({ ...x.stream, name, signal: x.upstream.signal, headers: new Headers(headers),
+        body: json(JSON.stringify({ owner, request: x.action(action) })).body }, x.evidence), { code: 'unsupported' });
+    }
+    assert.equal(x.protocol.decodeStream.mock.callCount(), 0);
+    assert.equal(x.signSelected.mock.callCount(), 0);
+    assert.equal(x.calls.length, 0);
+  }
 });
 
-test('选候选不依赖互认，完整档也不能凭候选或旧协议转送', async t => {
+test('选候选不依赖互认，未互认的 B 不签答', async t => {
   const x = receiver(t);
   const record = x.peer.record;
   delete x.peer.record;
   x.peer.mutual = false;
   assert.equal(x.paths().length, 1);
   x.peer.record = record;
-  await assert.rejects(x.send('forward-discovery', x.action('locate')), /forbidden/);
+  await assert.rejects(x.send('select', x.route), /forbidden/);
   x.peer.mutual = true;
   delete x.protocol.checkMutualProof;
   const receive = createPackagedReceiver({ ...x, profile });
   await assert.rejects(receive(x.stream, x.evidence), /unsupported/);
-  assert.equal(x.calls.length, 0);
+  assert.equal(x.signSelected.mock.callCount(), 0);
 });
 
 test('旧 B、实际记录定位或归属不符均不放行', async t => {
@@ -254,36 +203,25 @@ test('旧 B、实际记录定位或归属不符均不放行', async t => {
   ]) {
     const x = receiver(t);
     change(x);
-    await assert.rejects(x.send('forward-discovery', x.action('locate')), /gateway_unreachable/);
-    assert.equal(x.calls.length, 0);
+    await assert.rejects(x.send('select', x.route), /gateway_unreachable/);
+    assert.equal(x.signSelected.mock.callCount(), 0);
   }
 });
 
-test('receive select 只签答，本次宿主已核的 B 优先于本地排序和上次路径', async t => {
+test('receive select 只签答，本次宿主已核的 B 优先于本地排序和上次路径，同一 Owner 不签第二次', async t => {
   const x = receiver(t);
   const newer = x.addNewerPath(key('4'));
-  const select = async (route, peer) => (await x.send('select', route, undefined, peer)).json();
+  const select = async (route, peer, hash) => (await x.send('select', route, hash, peer)).json();
   const first = await select(x.route);
   assert.equal(first.b, b);
   assert.deepEqual(first, { ...x.signSelected.mock.calls[0].arguments[0], sig: 'signed' });
-  assert.equal(x.calls.length, 0);
-
-  await x.send('forward-discovery', x.action('locate'));
   const next = await select({ ...x.route, nonce: '2'.repeat(32) }, newer);
   assert.equal(next.b, key('4'));
-  assert.equal(x.signSelected.mock.callCount(), 2);
-  assert.equal(x.calls.length, 1);
-  assert.ok(x.calls[0][2].suffix.endsWith('/' + x.peer.record.id + '/streams/incoming-discovery'));
-});
-
-test('同一 B 有两条通道，本次只发给宿主已核的非首项，不沿用上一条', async t => {
-  const x = receiver(t);
-  const newer = x.addNewerPath(b);
-  await x.send('forward-discovery', x.action('locate'), undefined, newer);
-  await x.send('forward-discovery', x.action('discover'));
-  x.friend.updatedAt = 20;
-  await x.send('forward-discovery', x.action('discover'), undefined, newer);
-  assert.deepEqual(x.calls.map(([, , opts]) => opts.suffix.split('/')[1]), ['node%3Az', 'node%3Ay', 'node%3Az']);
+  const hash = randomUUID();
+  await select({ ...x.route, nonce: '3'.repeat(32) }, undefined, hash);
+  await assert.rejects(x.send('select', { ...x.route, nonce: '3'.repeat(32) }, hash), { code: 'replay' });
+  assert.equal(x.signSelected.mock.callCount(), 3);
+  assert.equal(x.calls.length, 0);
 });
 
 test('同一 B 的已核通道失效、重复或矛盾时不改投另一条', async t => {
@@ -296,83 +234,25 @@ test('同一 B 的已核通道失效、重复或矛盾时不改投另一条', as
     const x = receiver(t);
     x.addNewerPath(b);
     change(x);
-    await assert.rejects(x.send('forward-discovery', x.action('locate')));
-    assert.equal(x.calls.length, 0);
+    await assert.rejects(x.send('select', x.route));
+    assert.equal(x.signSelected.mock.callCount(), 0);
   }
 });
 
-test('receive 按流只送内层请求，验回后原样返回，重放同一 Owner 不再开流', async t => {
-  const x = receiver(t);
-  for (const [scope, action] of [['discovery', 'discover'], ['use', 'send']]) {
-    const request = x.action(action), hash = randomUUID();
-    const send = () => x.send('forward-' + scope, request, hash);
-    const response = await send();
-    assert.equal(await response.text(), '{"result":{}}');
-    assert.deepEqual(x.protocol.checkReply.mock.calls.at(-1).arguments[1], request);
-    const [record, stream, options] = x.calls.at(-1);
-    assert.deepEqual(record, { kind: 'coda/accord@1', id: 'local' });
-    assert.equal(stream, 'friend');
-    assert.equal(options.suffix, '/node%3Ay/coda-tailnet%2Fsite/friends%2Fpackaged-access%401/' + x.peer.record.id + '/streams/incoming-' + scope);
-    assert.deepEqual(options.body, Buffer.from(JSON.stringify(request)));
-    await assert.rejects(send(), { code: 'replay' });
-  }
-  assert.equal(x.calls.length, 2);
-  assert.equal(x.signSelected.mock.callCount(), 0);
-});
-
-test('receive 验签失败或已关轮时零转送', async t => {
+test('receive 验签失败或已关轮时不签答', async t => {
   const x = receiver(t, { checkForward() { throw new Error('signature'); } });
-  await assert.rejects(x.send('forward-use', x.action('apply')), { code: 'invalid' });
+  await assert.rejects(x.send('select', x.route), { code: 'invalid' });
   assert.equal(x.protocol.checkForward.mock.callCount(), 1);
-  assert.equal(x.calls.length, 0);
+  assert.equal(x.signSelected.mock.callCount(), 0);
 
   const y = receiver(t);
   y.close();
-  await assert.rejects(y.send('forward-discovery', y.action('locate')), { code: 'forbidden' });
-  assert.equal(y.calls.length, 0);
+  await assert.rejects(y.send('select', y.route), { code: 'forbidden' });
+  assert.equal(y.signSelected.mock.callCount(), 0);
 });
 
-test('完整档 C 只透传同档 Failure', async t => {
-  const body = { v: 1, profile, error: 'forbidden', effects: 'none' };
-  const x = receiver(t, { respond: () => new Response(JSON.stringify(body), { status: 403, headers }) });
-  const send = () => x.send('forward-discovery', x.action('locate'));
-  assert.deepEqual(await (await send()).json(), body);
-  body.profile = 'discovery/1';
-  await assert.rejects(send(), /unsupported/);
-});
-
-for (const [cause, controls] of [
-  ['断流', { respond: () => json(new ReadableStream({ start(out) { out.error(new Error('offline')); } })) }],
-  ['非 200', { respond: () => new Response(JSON.stringify({ v: 1, profile, error: 'conflict', effects: 'none' }), { status: 409, headers }) }],
-  ['验回失败', { checkReply() { throw new Error('signature'); } }],
-]) test('receive 写入后遇到' + cause + '，结果为 unknown，有其他通道也不重做', async t => {
-  const x = receiver(t, controls);
-  const newer = x.addNewerPath(b);
-  await assert.rejects(x.send('forward-use', x.action('apply'), undefined, newer), { code: 'unknown', effects: 'unknown' });
-  assert.equal(x.calls.length, 1);
-  assert.ok(x.calls[0][2].suffix.startsWith('/node%3Az/'));
-});
-
-for (const code of ['cancelled', 'timeout']) test('receive 等待读答复时 ' + code + ' 中止下游', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const reading = Promise.withResolvers();
-  const x = receiver(t, { respond: () => json(new ReadableStream({
-    pull() { reading.resolve(); },
-  }, { highWaterMark: 0 })) });
-  const pending = x.send('forward-use', x.action('list'));
-  await reading.promise;
-  const { signal } = x.calls[0][2];
-  t.mock.timers.tick(999);
-  assert.equal(signal.aborted, false);
-  if (code === 'cancelled') x.upstream.abort();
-  else t.mock.timers.tick(1);
-  assert.equal(signal.aborted, true);
-  await assert.rejects(pending, { code, effects: 'none' });
-  assert.equal(x.calls.length, 1);
-});
-
-// C 的真实出站接 B 的真实入站。控制宿主认证快照、协议校验、持久消费和 A 的答复。
-function pair(t, { same = false, answer, sign, consume, deadline, registration } = {}) {
+// B 的真实入站，取 C 侧夹具的绑定与证书。控制宿主认证快照、协议校验与持久消费。
+function pair(t, { same = false, sign, consume, deadline, registration } = {}) {
   const x = receiver(t), { c } = x.request, a = same ? b : key('4');
   const lease = new AbortController(), valid = new AbortController();
   const local = { id: x.peer.id, key: b, root: p, space: 'provider', cert: x.peer.cert, record: x.peer.record };
@@ -389,11 +269,10 @@ function pair(t, { same = false, answer, sign, consume, deadline, registration }
   const peer = { ...x.peer, id: x.evidence.local.id, machine: c, root: r, localKey: b, localRoot: p, endpoint: 'c',
     channel: channel.node, cert: x.evidence.local.cert, record: x.evidence.local.record };
   const friend = { author: r, bindingAuthor: r, rootAuthor: r, machine: c, channel: channel.node, scope: channel.scope };
-  const openAccept = t.mock.fn(answer ?? (() => json('{"result":{"from":"A"}}')));
-  const inbound = { ...base, peer, source: { origin: 'friend', friend }, openAccept };
+  const inbound = { ...base, peer, source: { origin: 'friend', friend } };
   const compare = (value, expected, fields) => fields.forEach(field => assert.equal(value[field], expected[field]));
   const protocol = {
-    ...x.protocol, digest: JSON.stringify,
+    ...x.protocol, digest: JSON.stringify, checkReply: t.mock.fn(),
     checkCert(cert, root, machine, now) { assert.ok(cert.key === machine && cert.until > now); },
     checkHint(value, expected, now) {
       compare(value, expected, ['r', 'p', 'roundId', 'b', 'a']);
@@ -409,10 +288,6 @@ function pair(t, { same = false, answer, sign, consume, deadline, registration }
       assert.equal(expected.search, '');
       assert.equal(value.audience, expected.audience);
     }),
-    delegationTarget: t.mock.fn((value, holderId) => ({
-      record: { kind: 'coda/packaged-access@1', id: holderId }, name: 'accept-' + scope(value),
-      method: 'POST', suffix: '', search: '?requestHash=' + JSON.stringify(value), subject: ['internal'],
-    })),
   };
   const seen = new Set();
   const consumeLocate = t.mock.fn(consume ?? (proof => !seen.has(proof.proofId) && !!seen.add(proof.proofId)));
@@ -436,18 +311,13 @@ function pair(t, { same = false, answer, sign, consume, deadline, registration }
       headers: new Headers(headers), body: json(JSON.stringify(value)).body,
       signal: new AbortController().signal, ...options }, ev);
   }
-  x.peer.openStream = (record, name, options) => {
-    x.calls.push([record, name, options]);
-    const incoming = options.suffix.split('/').at(-1);
-    return enter(incoming, JSON.parse(options.body), inbound, { signal: options.signal });
-  };
   const hint = { r, p, roundId, b, a, iat: 900, exp: 5000, sig: 'A', state: 'offer' };
   const register = (changes = {}) => enter('hint', { ...hint, ...changes }, management);
   const scope = value => ['discover', 'locate'].includes(value.command.action) ? 'discovery' : 'use';
   const request = name => ({ ...x.action(name), audience: name === 'locate' ? b : a, proofId: randomUUID(), exp: 2000 });
-  const send = value => x.send('forward-' + scope(value), value);
+  const send = value => enter('incoming-' + scope(value), value);
   const locate = async () => (await (await send(request('locate'))).json()).result.data.hints;
-  return { ...x, source: receive.source, closeB: facts.close, protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid, openAccept,
+  return { ...x, source: receive.source, closeB: facts.close, protocol, deps, member, status, local, inbound, management, channel, friend, lease, valid,
     signLocated, consumeLocate, enter, hint, register, request, send, locate, tick: ms => time += ms };
 }
 
@@ -499,7 +369,6 @@ test('B 只收管理侧同空间登记，错成员、机器、记录、锚、签
     change(x);
     await assert.rejects(x.register(), String(change));
     assert.deepEqual(await x.locate(), []);
-    assert.equal(x.openAccept.mock.callCount(), 0);
   }
 });
 
@@ -516,8 +385,6 @@ test('B 续租、同包幂等、同时间冲突、撤回乱序和先撤后到，
     y.tick(2);
     await assert.rejects(y.register(), /conflict/);
     assert.deepEqual(await y.locate(), []);
-    await assert.rejects(y.send(y.request('discover')), /unconfirmed/);
-    assert.equal(y.openAccept.mock.callCount(), 0);
     await y.register({ iat: 1002 });
     assert.equal((await y.locate()).length, 1);
   }
@@ -533,12 +400,10 @@ test('到期、断连或换根再切回都须重新登记', async t => {
     await x.register({ exp: 1100 });
     invalidate(x);
     assert.deepEqual(await x.locate(), []);
-    await assert.rejects(x.send(x.request('list')), /unconfirmed/);
-    assert.equal(x.openAccept.mock.callCount(), 0);
   }
 });
 
-test('B 拒绝自报、跨人、裸机器、错轮、错受众与通道失效，零签答零转送', async t => {
+test('B 拒绝自报、跨人、裸机器、错轮、错受众与通道失效，零消费零签答', async t => {
   for (const change of [
     x => x.inbound.source.consumedRequestHash = undefined, x => x.inbound.source.consumedRequestHash = 'other',
     x => x.inbound.source.origin = 'plugin', x => delete x.friend.rootAuthor, x => x.friend.bindingAuthor = key('7'),
@@ -555,7 +420,7 @@ test('B 拒绝自报、跨人、裸机器、错轮、错受众与通道失效，
       change(x, v);
       await assert.rejects(x.enter('incoming-discovery', v), String(change));
     }
-    assert.equal(x.signLocated.mock.callCount() + x.consumeLocate.mock.callCount() + x.openAccept.mock.callCount(), 0);
+    assert.equal(x.signLocated.mock.callCount() + x.consumeLocate.mock.callCount(), 0);
   }
 });
 
@@ -574,7 +439,6 @@ test('locate 只消费本人给 B 的证明，重放和缺持久消费或限定�
     await assert.rejects(receive({ name: 'incoming-discovery' }, x.inbound), /unsupported/);
   }
   assert.equal(x.signLocated.mock.callCount(), 1);
-  assert.equal(x.openAccept.mock.callCount(), 0);
 });
 
 test('B 按核销交接定位，签答等待和首读仍核绑定与取消', async t => {
@@ -626,66 +490,25 @@ for (const stage of ['consume', 'sign']) test('发现档定位在互认截止丢
   assert.equal(x.signLocated.mock.callCount(), Number(stage === 'sign'));
 });
 
-for (const same of [false, true]) test('C → B 分流与原文摘要、实际 serviceID、限定单跳委托，B=A ' + same, async t => {
-  const x = pair(t, { same });
-  await x.register();
-  for (const [action, scope] of [['discover', 'discovery'], ['apply', 'use']]) {
-    const value = x.request(action);
-    assert.equal(await (await x.send(value)).text(), '{"result":{"from":"A"}}');
-    assert.ok(x.calls.at(-1)[2].suffix.endsWith('/streams/incoming-' + scope));
-    assert.deepEqual(x.protocol.delegationTarget.mock.calls.at(-1).arguments, [value, x.member.id]);
-    const [record, name, options] = x.openAccept.mock.calls.at(-1).arguments;
-    assert.deepEqual(record, { kind: 'coda/packaged-access@1', id: x.member.id });
-    assert.equal(name, 'accept-' + scope);
-    assert.deepEqual(options, { method: 'POST', suffix: '', search: '?requestHash=' + JSON.stringify(value),
-      delegateFriend: x.member.id, headers, body: Buffer.from(JSON.stringify(value)), signal: options.signal });
+for (const deadline of [undefined, 2000]) test('B 不转送发现与 use，旧报文在消费和签答前拒绝 ' + (deadline ? '发现档' : '完整档'), async t => {
+  const x = pair(t, { deadline });
+  // 即使已有该 A 的有效提示。
+  if (!deadline) await x.register();
+  for (const action of ['discover', 'list', 'apply']) {
+    if (deadline && action !== 'discover') continue;
+    await assert.rejects(x.send(x.request(action)), { code: 'unsupported' });
   }
-  delete x.inbound.openAccept;
-  await assert.rejects(x.send(x.request('list')), /unsupported/);
-  assert.equal(x.openAccept.mock.callCount(), 2);
-  assert.equal(x.signLocated.mock.callCount(), 0);
+  assert.equal(x.consumeLocate.mock.callCount() + x.signLocated.mock.callCount() + x.protocol.checkReply.mock.callCount(), 0);
 });
 
-test('持有机离线只开一次，写入无可信结果仅报 unknown', async t => {
-  for (const action of ['list', 'send']) {
-    const x = pair(t, { answer() { throw new Error('offline'); } });
-    await x.register();
-    await assert.rejects(x.send(x.request(action)), { code: action === 'list' ? 'holder_offline' : 'unknown' });
-    assert.equal(x.calls.length, 1);
-    assert.equal(x.openAccept.mock.callCount(), 1);
-  }
-});
-
-for (const side of ['C', 'B']) for (const action of ['locate', 'list', 'apply']) {
-  test(side + ' 签答或已开流后关轮，丢弃晚答且不重做 ' + action, async t => {
-    const x = pair(t, {
-      sign() { close(); return 'B'; },
-      answer() { close(); return json('{"result":{"from":"late"}}'); },
-    });
-    const close = side === 'C' ? x.close : x.closeB;
-    await x.register();
-    await assert.rejects(x.send(x.request(action)), action === 'apply' ? { code: 'unknown', effects: 'unknown' } : /forbidden/);
-    assert.equal(x.calls.length, 1);
-    if (side === 'C') await assert.rejects(x.send(x.request(action)), /forbidden/);
-    else await assert.rejects(x.enter(action === 'locate' ? 'incoming-discovery' : 'incoming-use', x.request(action)), /forbidden/);
-    assert.equal(x.calls.length, 1);
-    assert.equal(x.openAccept.mock.callCount(), action === 'locate' ? 0 : 1);
-  });
-}
-
-for (const cause of ['withdraw', 'lease', 'valid', 'upstream', 'close', 'closeB']) test('在途撤回或失效立即中止委托 ' + cause, async t => {
-  const started = Promise.withResolvers();
-  const x = pair(t, { answer(record, name, { signal }) { started.resolve(signal); return new Promise(() => {}); } });
+test('签答时关轮，丢弃晚答且同一证明不重做 locate', async t => {
+  const x = pair(t, { sign() { x.closeB(); return 'B'; } });
   await x.register();
-  const pending = x.send(x.request('apply'));
-  const signal = await started.promise;
-  if (cause === 'withdraw') await x.register({ state: 'withdraw', iat: 1000 });
-  else if (cause === 'close' || cause === 'closeB') x[cause]();
-  else x[cause].abort();
-  assert.equal(signal.aborted, true);
-  await assert.rejects(pending, { code: 'unknown', effects: 'unknown' });
-  assert.equal(x.calls.length, 1);
-  assert.equal(x.openAccept.mock.callCount(), 1);
+  const v = x.request('locate');
+  await assert.rejects(x.send(v), /forbidden/);
+  await assert.rejects(x.send(v), /forbidden/);
+  assert.equal(x.consumeLocate.mock.callCount(), 1);
+  assert.equal(x.signLocated.mock.callCount(), 1);
 });
 
 test('B 同一轮超过 16 条有效提示报 limit，不截断签答', async t => {
@@ -699,29 +522,4 @@ test('B 同一轮超过 16 条有效提示报 limit，不截断签答', async t 
   }
   await assert.rejects(x.locate(), /limit/);
   assert.equal(x.signLocated.mock.callCount(), 0);
-});
-
-test('同机钥正常续租不打断在途委托，B 超时中断下游', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const started = Promise.withResolvers();
-  const x = pair(t, { answer(record, name, { signal }) { started.resolve(signal); return new Promise(() => {}); } });
-  await x.register();
-  const pending = x.enter('incoming-use', x.request('list'));
-  const signal = await started.promise;
-  await x.register({ iat: 1000, exp: 6000 });
-  assert.equal(signal.aborted, false);
-  t.mock.timers.tick(1000);
-  assert.equal(signal.aborted, true);
-  await assert.rejects(pending, /timeout/);
-});
-
-test('B 校验 A 晚答和字节上限，写结果不明不得代签', async t => {
-  for (const answer of [() => json(Buffer.alloc(524289)), () => json('{"result":{}}')]) {
-    const x = pair(t, { answer });
-    await x.register();
-    x.protocol.checkReply.mock.mockImplementation(() => { throw new Error('signature'); });
-    await assert.rejects(x.enter('incoming-use', x.request('apply')), { code: 'unknown', effects: 'unknown' });
-    assert.equal(x.openAccept.mock.callCount(), 1);
-    assert.equal(x.signLocated.mock.callCount(), 0);
-  }
 });
