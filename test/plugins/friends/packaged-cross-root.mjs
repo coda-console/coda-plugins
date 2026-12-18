@@ -451,14 +451,14 @@ async function openGraph(m) {
   assert.deepEqual((await m.scan()).heads, []);
 }
 
-async function round(init, accept, { version = 1, afterInit, ready, provider } = {}) {
+async function round(init, accept, { version = 1, afterInit, ready, provider, endpoints } = {}) {
   const roundId = randomBytes(16).toString('hex');
   const claims = {};
   for (const m of [init, accept]) {
     const record = signRecord({
       author: m.root.author, kind: 'coda/friend-claim', id: m.peer.root.author, version,
       body: { roundId, role: m === init ? 'init' : 'accept',
-        ...m === provider && { endpoints: [{ root: m.root.author, machine: m.key }] } },
+        ...m === provider && endpoints && { endpoints } },
     }, m.root.privateKey);
     const role = m.service.packagedAccess.gatewayRole;
     if (role) claims[role] = record;
@@ -1583,16 +1583,18 @@ const holderPlugins = {
   reader: { manifest: { contributes: { packagedAgents: [{ id: 'ask', displayName: '阅读助手', description: '只读', agents: ['kit'], grants: [] }] } } },
 };
 
-for (const [split, listed] of [[true, true], [false, true], [true, false]])
-test('production loader and shipped workers: ' + (listed
-  ? 'closed by default, one row enabled on A is located and discovered' + (split ? ', A≠B, D≠C' : ', A=B, D=C')
-  : 'without signed endpoints an enabled row leaves locate empty and A opens no stream'), async t => {
+for (const [scenario, split, listed, includeX] of [
+  ['closed by default, one row enabled on A is located and discovered, A≠B, D≠C', true, true],
+  ['closed by default, one row enabled on A is located and discovered, A=B, D=C', false, true],
+  ['without signed endpoints an enabled row leaves locate empty and A opens no stream', true, false],
+  ['a listed gateway without a binding to R refuses the hint and cannot serve discovery', true, true, true],
+]) test('production loader and shipped workers: ' + scenario, async t => {
   const rSpace = { name: 'r', members: [] }, pSpace = { name: 'p', members: [] };
   const c = await machine(t, '1', 'to-b', generateIdentity(), { start: production, space: rSpace });
   const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
   const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
   const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
-  // Another machine of P with a gateway of its own, neither bound to R nor named by P.
+  // Another machine of P with a gateway of its own, never bound to R, even when named by P.
   const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
   const r = c.root, p = b.root, hostKind = records.host.name;
   for (const m of new Set([a, b, c, d])) {
@@ -1620,8 +1622,9 @@ test('production loader and shipped workers: ' + (listed
       && x.service.directoryRecords.named(hosts, a.id).length);
   }
   for (const m of [c, b]) await openGraph(m);
-  await round(c, b, { provider: listed ? b : null });
-  const hosts = new Set([a, b, c]).values().map(m => m.service.packagedAccess);
+  const endpoints = listed ? (includeX ? [b.key, x.key] : [b.key]).sort().map(machine => ({ root: p.author, machine })) : undefined;
+  await round(c, b, { provider: b, endpoints });
+  const hosts = new Set([a, b, c, ...includeX ? [x] : []]).values().map(m => m.service.packagedAccess);
   // A has no channel to R: its round is the folded fact B replicated to it, re-verified by A's host.
   const facts = await until(() => {
     const round = a.service.packagedAccess.rounds.current(p.author, r.author);
@@ -1741,7 +1744,7 @@ test('production loader and shipped workers: ' + (listed
     assert.deepEqual([handoffs.started, handedAtX.mock.callCount(), accepted()], [0, 0, 0]);
     return;
   }
-  assert.deepEqual(facts.provider.body.endpoints, [{ root: p.author, machine: b.key }]);
+  assert.deepEqual(facts.provider.body.endpoints, endpoints);
   // The first handoff of the hint takes its time at B's host: the worker lists the hint before the host has its lease. The
   // locate waits for the handoff to be done, then is strict.
   const pluginHostB = b.service.providers.pluginHost, streamRecord = pluginHostB.streamRecord;
@@ -1778,9 +1781,20 @@ test('production loader and shipped workers: ' + (listed
   assert.equal(accepted(), before + 1);
   let discovered = 1;
 
-  // X is online in P's directory but outside the signed list. Neither the hint nor a request naming X reaches it.
+  // Listing X lets A send to it, but X still needs its own binding to R to keep the hint.
   if (split) {
-    assert.equal(handedAtX.mock.callCount(), 0);
+    if (includeX) {
+      const call = await until(() => handedAtX.mock.calls[0], 'A hands the offer to X');
+      const [registration, raw, { local }] = call.arguments;
+      const hint = codec.decode('Hint', raw);
+      assert.deepEqual([hint.state, hint.a, hint.b], ['offer', a.key, x.key]);
+      const result = await call.result;
+      assert.equal(result.status, 403);
+      assert.equal(codec.decode('Failure', result.bytes).error, 'forbidden');
+      const source = x.service.packagedAccess.locateSource(registration, local.record);
+      const expected = { profile: DISCOVERY, r: r.author, p: p.author, roundId: c.roundId, b: x.key, space: local.space };
+      assert.deepEqual(await source.list(expected, [], t.signal), []);
+    } else assert.equal(handedAtX.mock.callCount(), 0);
     const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery');
     const signing = t.mock.method(x.service.packagedAccess, 'deliverLocate');
     const entered = x.entered.length, asked = accepted();
@@ -1790,6 +1804,7 @@ test('production loader and shipped workers: ' + (listed
     assert.deepEqual([spent.mock.callCount(), signing.mock.callCount(), accepted()], [0, 0, asked]);
     spent.mock.restore();
     signing.mock.restore();
+    if (includeX) return;
   }
 
   // A hands B the same signed hint once more, as a rescan of its rounds may: B's worker only acknowledges it, B's host keeps
