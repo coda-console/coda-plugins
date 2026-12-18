@@ -1,6 +1,6 @@
-// 仅 C 的内部处理器。protocol 由调用方注入冻结版 friend-packaged-access-v1。
+// 仅 C 的内部处理器，只签 select。protocol 由调用方注入冻结版 friend-packaged-access-v1。
 // evidence 是宿主为本次入站核过的快照，宿主侧依赖失效须同步中止其 signal。
-// openStream 必须绑定这次双向认证，在 crossing 拨号后、发送前重核，不能直接传普通插件开流函数。
+// 发现的封套由宿主原样中转，插件不接手正文，也不转送业务请求。
 import { once } from 'node:events';
 import { rootChannels } from './session-read.mjs';
 import { isAuthor, isUuid } from './rpc-format.mjs';
@@ -8,9 +8,8 @@ import { isAuthor, isUuid } from './rpc-format.mjs';
 const KIND = 'friends/packaged-access@1';
 export const DISCOVERY = 'discovery/1';
 const PROFILE = 'root-lock-revoke-receipt-view/1';
-const INCOMING = new Map([['forward-discovery', 'incoming-discovery'], ['forward-use', 'incoming-use']]);
-const INBOUND = ['select', ...INCOMING.keys()];
-const OUTBOUND = [...INCOMING.values()];
+const INBOUND = ['select', 'forward-discovery', 'forward-use'];
+const OUTBOUND = ['incoming-discovery', 'incoming-use'];
 export const gatewayStreams = [...INBOUND, 'hint', ...OUTBOUND];
 const JSON_HEADERS = { 'content-type': 'application/json' };
 const LIMIT = 65536;
@@ -63,47 +62,36 @@ export function matchesPeer(channel, peer, local, streams, profile = PROFILE) {
     && supports(peer.record, peer.id, channel.machine, streams, profile);
 }
 
-export const isWrite = action => ['create', 'send', 'apply', 'view-open', 'view-close'].includes(action);
 export { KIND, PROFILE, INBOUND, OUTBOUND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
 
-// 宿主已核同空间唯一成员、出站连接和 B 的本次签答。旧清单和额外开流能力不能混入。
-function discoveryPeer({ source, local, peer, endpoint, members, peers, consumed, direction }, direct) {
-  if (!direct) {
-    const bound = peers.filter(one => one.channel === consumed.channel && one.scope === consumed.scope);
-    requireThat(bound.length === 1, 'gateway_unreachable');
-    return bound[0];
-  }
-  requireThat((source.id === local.id) === (source.key === local.key) && members === undefined && peers === undefined
-    && (direction === undefined || direction === 'outgoing')
-    && typeof endpoint === 'string' && endpoint && typeof peer?.endpoint === 'string' && endpoint !== peer.endpoint
-    && typeof peer.scope === 'string' && peer.scope
-    && Object.keys(peer).every(k =>
-      ['author', 'bindingAuthor', 'rootAuthor', 'machine', 'channel', 'scope', 'endpoint', 'cert'].includes(k)));
-  return peer;
+// 只查宿主已核销的那条绑定。
+function discoveryPeer({ peers, consumed }) {
+  const bound = peers.filter(one => one.channel === consumed.channel && one.scope === consumed.scope);
+  requireThat(bound.length === 1, 'gateway_unreachable');
+  return bound[0];
 }
 
 // 只以 p 和已签的 b 作检索条件。expected 的各项来自当前成员、锚、已验事实库和认证绑定。
 export function receiverPaths(evidence, facts, stream, request, profile = PROFILE) {
   const { source, local, members, accord, peers, consumed } = evidence;
-  const direct = profile === DISCOVERY && stream.name === 'forward-discovery';
   const { root: r, key: c, space } = local;
   requireThat(source.origin === 'native-owner' && isUuid(source.id) && isAuthor(source.key)
     && source.root === r && source.space === space && space && r !== c && r !== source.key);
-  const sender = direct ? source : currentMember(members, source, profile);
-  const gateway = direct ? (source.id === local.id ? sender : local) : currentMember(members, local, profile);
+  const sender = currentMember(members, source, profile);
+  const gateway = currentMember(members, local, profile);
   requireThat(isAuthor(r) && isAuthor(c));
-  requireThat(INBOUND.includes(stream.name) && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams, profile)
+  requireThat(stream.name === 'select' && stream.kind === KIND && supports(local.record, local.id, c, gatewayStreams, profile)
     && stream.id === local.record.id, 'unsupported');
   if (profile === DISCOVERY) {
-    // 只查宿主已核销的那条绑定。可选投影不能代替本机订阅。
+    // 可选投影不能代替本机订阅。
     requireThat(consumed);
-    const peer = discoveryPeer(evidence, direct);
+    const peer = discoveryPeer(evidence);
     const { channel: node, scope, machine: b, rootAuthor: p } = peer;
     requireThat(isAuthor(p) && ![r, c, sender.key].includes(p)
       && isAuthor(b) && ![r, p, c, sender.key].includes(b)
-      && peer.author === p && peer.bindingAuthor === p && (direct || peer.root === p));
-    const binding = { node, sender: sender.key, check: channel => channel.until === peer.cert.until
-      && (direct ? matchesChannel(channel, peer, p) : matchesPeer(channel, peer, local, gatewayStreams, profile)) };
+      && peer.author === p && peer.bindingAuthor === p && peer.root === p);
+    const binding = { node, sender: sender.key,
+      check: channel => channel.until === peer.cert.until && matchesPeer(channel, peer, local, gatewayStreams, profile) };
     const valid = () => facts.allowsIncoming(local, p, b, accord, binding);
     requireThat(valid());
     const { roundId, signal } = activeRound(facts, r, p, b, request);
@@ -119,7 +107,6 @@ export function receiverPaths(evidence, facts, stream, request, profile = PROFIL
   for (const channel of channels) {
     const { node, scope, machine: b } = channel;
     if (!isAuthor(b) || [r, p, c, sender.key].includes(b) || blocked.some(row => row.author === b)) continue;
-    if (stream.name !== 'select' && b !== request.b) continue;
     const bound = peers.filter(one => one.channel === node && one.scope === scope);
     if (bound.length !== 1) continue;
     const [peer] = bound;
@@ -155,24 +142,6 @@ export async function readEntity({ headers, body }, signal, limit = LIMIT) {
   }
 }
 
-// 调用方已用 decodeStream、checkForward 绑定动作和流。只重建内层 Request 的规范字节。
-export async function forward({ channel, scope, recordId }, capability, name, bytes, signal) {
-  const incoming = INCOMING.get(name);
-  requireThat(incoming, 'invalid');
-  const path = [channel, scope, KIND, recordId].map(encodeURIComponent).join('/');
-  signal.throwIfAborted();
-  const response = await capability.openStream({ kind: 'coda/accord@1', id: 'local' }, 'friend', {
-    method: 'POST', suffix: '/' + path + '/streams/' + incoming, headers: JSON_HEADERS, body: bytes, signal,
-  });
-  return readResponse(response, signal);
-}
-
-export async function readResponse(response, signal) {
-  requireThat(response.status === 200 || !response.ok, 'invalid');
-  const body = await readEntity(response, signal, response.ok ? 524288 : LIMIT);
-  return { status: response.status, body };
-}
-
 // 不预取。只有调用方拉取时才交出这一块原文，之后插件无法再撤回字节。
 export function discoveryResponse(body, signal, end, now, until, valid) {
   let timer, abort;
@@ -206,8 +175,7 @@ export function discoveryResponse(body, signal, end, now, until, valid) {
 
 export function createPackagedReceiver({ protocol, facts, profile = PROFILE, signSelected, now = Date.now }) {
   const supported = supportsProfile(protocol, profile)
-    && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical', 'decode', 'checkReply']
-      .every(name => typeof protocol?.[name] === 'function');
+    && ['decodeStream', 'checkCert', 'checkForward', 'checkSelected', 'canonical'].every(name => typeof protocol?.[name] === 'function');
   const seen = new Map();
   function consume(owner, time) {
     for (const [id, exp] of seen) if (exp <= time) seen.delete(id);
@@ -220,11 +188,12 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
   return async function receive(stream, evidence) {
     const end = new AbortController();
     let signal, pending, valid;
-    let deadline = now() + 30000, uncertainWrite = false, sent = false;
+    let deadline = now() + 30000;
     const expire = () => end.abort(failure('timeout'));
     let timer = setTimeout(expire, 30000);
     try {
-      requireThat(supported && INBOUND.includes(stream.name) && !(profile === DISCOVERY && stream.name === 'forward-use'), 'unsupported');
+      // 转送流的正文是旧报文：封套由宿主中转，use 未接。
+      requireThat(supported && stream.name === 'select', 'unsupported');
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       function current() {
         requireThat(now() < deadline, 'timeout');
@@ -233,7 +202,7 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       }
       current();
       const packet = protocol.decodeStream({ ...stream, profile }, await readEntity(stream, signal));
-      const { request, owner } = packet, select = stream.name === 'select';
+      const { request, owner } = packet;
       current();
       const paths = receiverPaths(evidence, facts, stream, request, profile);
       const time = now();
@@ -241,21 +210,15 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       // 宿主已选定并消费本次互认，只核对这条路径，不再按本地通道顺序选路。
       const { consumed } = evidence;
       requireThat(consumed && consumed.sender === evidence.local.id && consumed.senderRecordId === stream.id);
-      const direct = profile === DISCOVERY && stream.name === 'forward-discovery';
       const matches = paths.filter(({ node, scope, peer, expected }) =>
         consumed.b === expected.b && consumed.channel === node && consumed.scope === scope
-        && consumed.endpoint === peer.endpoint && (direct || (consumed.serviceID === peer.id && consumed.recordId === peer.record?.id)));
+        && consumed.endpoint === peer.endpoint && consumed.serviceID === peer.id && consumed.recordId === peer.record?.id);
       requireThat(matches.length === 1, 'gateway_unreachable');
       const [path] = matches;
       const { peer, expected } = path;
       valid = path.valid;
-      if (direct) {
-        requireThat(isUuid(consumed.serviceID) && isUuid(consumed.recordId)
-          && consumed.exp <= Math.min(owner.exp, evidence.local.cert.until, peer.cert.until));
-      } else {
-        requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
-        requireThat(peer.mutual === true);
-      }
+      requireThat(supports(peer.record, peer.id, expected.b, gatewayStreams, profile), 'gateway_unreachable');
+      requireThat(peer.mutual === true);
       protocol.checkCert(peer.cert, expected.p, expected.b, time);
       signal = AbortSignal.any([signal, path.signal]);
       protocol.checkForward(packet, stream.name, { ...expected, profile }, time);
@@ -269,60 +232,32 @@ export function createPackagedReceiver({ protocol, facts, profile = PROFILE, sig
       clearTimeout(timer);
       current();
       timer = setTimeout(expire, deadline - now());
-      const capability = direct ? evidence : peer;
-      if (!select) requireThat(evidence.selected === undefined && typeof capability.openStream === 'function', 'unsupported');
       consume(owner, time);
       const cancelled = once(signal, 'abort');
-      if (select) {
-        let answer = evidence.selected;
-        if (answer === undefined) {
-          requireThat(typeof signSelected === 'function', 'unsupported');
-          const selected = { ...request, b: expected.b, bCert, cCert, iat: time, exp: deadline };
-          const sig = await Promise.race([signSelected(selected, signal), cancelled]);
-          answer = { ...selected, sig };
-        }
-        current();
-        protocol.checkSelected(answer, request, now());
-        requireThat(answer.b === expected.b && answer.iat >= owner.iat && answer.exp <= deadline
-          && protocol.canonical(answer.bCert) === protocol.canonical(bCert)
-          && protocol.canonical(answer.cCert) === protocol.canonical(cCert));
-        current();
-        const body = protocol.canonical(answer);
-        if (profile !== DISCOVERY) return new Response(body, { headers: JSON_HEADERS });
-        pending = discoveryResponse(Buffer.from(body), signal, end, now, answer.exp, valid);
-        return pending;
-      }
-      const bytes = Buffer.from(protocol.canonical(request));
-      current();
-      sent = true;
-      uncertainWrite = isWrite(request.command.action);
-      const response = await Promise.race([forward(consumed, capability, stream.name, bytes, signal), cancelled]);
-      current();
-      const { status, body } = response;
-      let reply;
-      if (status === 200) {
-        reply = protocol.decode('Reply', body);
-        protocol.checkReply(reply, request, now());
-      } else {
-        requireThat(protocol.decode('Failure', body).profile === profile, 'unsupported');
-        if (uncertainWrite) throw failure('unknown');
+      let answer = evidence.selected;
+      if (answer === undefined) {
+        requireThat(typeof signSelected === 'function', 'unsupported');
+        const selected = { ...request, b: expected.b, bCert, cCert, iat: time, exp: deadline };
+        const sig = await Promise.race([signSelected(selected, signal), cancelled]);
+        answer = { ...selected, sig };
       }
       current();
-      if (profile === DISCOVERY && reply) {
-        const hints = !reply.result.error && reply.result.action === 'locate' ? reply.result.data.hints : [];
-        const until = Math.min(deadline, reply.exp, ...hints.map(hint => hint.exp));
-        pending = discoveryResponse(body, signal, end, now, until, valid);
-        return pending;
-      }
-      return new Response(body, { status, headers: JSON_HEADERS });
+      protocol.checkSelected(answer, request, now());
+      requireThat(answer.b === expected.b && answer.iat >= owner.iat && answer.exp <= deadline
+        && protocol.canonical(answer.bCert) === protocol.canonical(bCert)
+        && protocol.canonical(answer.cCert) === protocol.canonical(cCert));
+      current();
+      const body = protocol.canonical(answer);
+      if (profile !== DISCOVERY) return new Response(body, { headers: JSON_HEADERS });
+      pending = discoveryResponse(Buffer.from(body), signal, end, now, answer.exp, valid);
+      return pending;
     } catch (error) {
-      if (uncertainWrite) throw failure('unknown', 'unknown');
       if (now() >= deadline || end.signal.aborted) throw failure('timeout');
       if (stream.signal?.aborted || evidence?.signal?.aborted) throw failure('cancelled');
       if (signal?.aborted) throw failure('forbidden');
       if (['limit', 'replay', 'unsupported', 'invalid', 'forbidden', 'gateway_unreachable', 'holder_offline', 'unconfirmed'].includes(error?.code))
         throw failure(error.code);
-      throw failure(sent ? 'gateway_unreachable' : 'invalid');
+      throw failure('invalid');
     } finally {
       clearTimeout(timer);
       if (!pending) end.abort();

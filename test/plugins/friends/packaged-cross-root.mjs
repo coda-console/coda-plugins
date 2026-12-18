@@ -67,20 +67,15 @@ const hook = registerHooks({ load(url, context, next) {
 } });
 const { trialReceiver, isolatedLoader, pair, listed, listing, refusedStreams } = await import(fixture).finally(() => hook.deregister());
 
-test('only the isolated friends manifest can request delegation for discovery', async t => {
+test('neither the shipped nor the isolated friends manifest can open a holder stream', async t => {
   const ordinary = readPlugin(fileURLToPath(new URL('../../../plugins/friends/', import.meta.url)), { kind: 'builtin' });
   const b = await machine(t, '2', null);
   await b.register();
   const trial = b.service.plugins.current(b.record.provider);
   const { host } = records;
   const refusal = (plugin, need, definition) => usesRefusal(plugin, host.name, need, definition, false);
-  const discovery = { stream: 'accept-discovery' };
-  assert.match(refusal(ordinary, discovery, host), /权限组 accept-discovery/);
-  assert.match(refusal(trial, discovery), /任何权限组/);
-  assert.equal(refusal(trial, discovery, host), null);
-  for (const stream of Object.keys(host.streams)) {
-    if (stream !== discovery.stream) assert.ok(refusal(trial, { stream }, host), stream);
-  }
+  assert.match(refusal(ordinary, { stream: 'accept-discovery' }, host), /权限组 accept-discovery/);
+  for (const stream of Object.keys(host.streams)) assert.ok(refusal(trial, { stream }, host), stream);
   assert.ok(refusal(trial, 'read', host));
 });
 
@@ -699,7 +694,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     assert.equal(await m.friends.packagedEndpoint(m.channel), m.node);
     m.received = await candidate(m);
     assert.deepEqual(await m.probe('guards', {}), {
-      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'forbidden', 'forward-discovery': 'forbidden',
+      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'unsupported', 'forward-discovery': 'unsupported',
       'incoming-use': 'unsupported', 'forward-use': 'unsupported',
     });
     rejectCandidate(m, m === c ? OUTBOUND : INBOUND);
@@ -1504,7 +1499,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.ok(!m.entered.some(path => path.endsWith('/streams/hint')));
     assert.ok(m.arrivals.every(([, , proof, auth]) => proof === undefined && auth === undefined));
   }
-  // A signed business Request on the very same live friend path is not a mutual challenge.
+  // A signed bare Request on the very same live friend path is neither a mutual challenge nor a Forward: refused before any check.
   const iat = Date.now();
   const value = { ...vectors.discover, r: c.root.author, p: b.root.author, d: c.key, c: c.key, b: b.key,
     audience: generateIdentity().author, roundId: fresh.roundId, iat, exp: iat + 30000 };
@@ -1525,9 +1520,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   assert.equal(reads.mock.callCount(), 1);
   assert.deepEqual(reads.mock.calls[0].arguments[1], Buffer.from(body));
   assert.deepEqual(reads.mock.calls[0].result, value);
-  assert.equal(incoming.mock.callCount(), 1);
-  assert.equal(incoming.mock.calls[0].arguments[0], reads.mock.calls[0].result);
-  assert.equal(incoming.mock.calls[0].error, undefined);
+  assert.equal(incoming.mock.callCount(), 0);
   assert.equal(decode.mock.callCount(), 0);
   assert.equal(source.mock.callCount(), 0);
   assert.equal(b.open.mock.callCount(), 0);
