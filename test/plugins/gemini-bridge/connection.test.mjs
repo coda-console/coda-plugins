@@ -77,3 +77,53 @@ test('新进程、过期和在途失联都不能凭旧轮询取得下一条命�
   assert.deepEqual(get({ coda: '1' }), {});
   assert.deepEqual(get(), { replaced: true });
 });
+
+for (const command of ['new_chat', 'start_completion']) test(command + ' 仅原页面当前未确认指令能回报选档失败', () => {
+  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app' };
+  const turns = new Turns();
+  const pending = new Map();
+  const code = 'selection_failed_before_send';
+  const rejected = [];
+  const start = id => {
+    turns.command(command, id, tab);
+    pending.set(id, { reject: error => rejected.push(turns.errorFrame(error)) });
+  };
+  const post = (patch, page = tab) => {
+    const body = { behaviour: 'error', command, id: 10, code, message: 'private',
+      tabId: tab.id, href: tab.href, ...patch };
+    const res = { sendStatus: status => status, status: status => ({ json: () => status }) };
+    return turns.accept({ body }, res, () => {
+      if (body.behaviour === 'ack') pending.delete(body.id);
+      if (body.behaviour === 'error') assert.equal(body.message, 'Coda browser action failed');
+    }, page, pending);
+  };
+  start(9);
+  start(10);
+  assert.equal(post({ tabId: randomUUID() }), 403);
+  assert.equal(post({ href: 'https://gemini.google.com/u/1/app' }), 403);
+  assert.equal(post({}, { ...tab }), 409);
+  assert.equal(post({ command: 'prompt' }), 409);
+  assert.equal(post({ command: command === 'new_chat' ? 'start_completion' : 'new_chat' }), 409);
+  assert.equal(post({ id: 9 }), 409);
+  assert.deepEqual(rejected, []);
+  assert.equal(post({}), 204);
+  assert.deepEqual([...pending.keys()], [9]);
+  assert.equal(post({}), 409);
+  assert.deepEqual(rejected, [{ type: 'bridge_error', message: '网页选档失败', code }]);
+  assert.equal(turns.errorFrame(Error('网页选档失败')).code, undefined);
+  start(11);
+  post({ id: 11, behaviour: 'ack' });
+  assert.equal(post({ id: 11 }), 409);
+  for (const behaviour of ['message_stream', 'message_completed']) {
+    start(12);
+    const result = post({ id: 12, behaviour });
+    if (command === 'new_chat') assert.equal(result, 409);
+    else assert.equal(post({ id: 12 }), 409);
+  }
+  start(12);
+  turns.command('stop_response', 13);
+  assert.equal(post({ id: 12 }), 409);
+  start(14);
+  post({ id: 14, code: undefined, message: command + ': ' + code });
+  assert.equal(rejected.length, 1);
+});

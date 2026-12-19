@@ -66,6 +66,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
       ghostSession.codaOwner = req.body.codaOwner === true;
     }
   ` + source.slice(finish, listen)
+  .replaceAll('error: { message: err.message, type: "bridge_error" }', 'error: turns.errorFrame(err)')
   .replace('releaseBridgeLock();', `
     outbox = outbox.filter(action => action.command === "stop_response");
     turns.release();
@@ -73,7 +74,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
     releaseBridgeLock();`)
   .replace('console.error("[CHAT] Execution error:", err.message);', 'ghostSession = null;');
 const factory = compileFunction(source.slice(0, start).replace('let nextActionId = 1;', 'let nextActionId = Date.now();')
-  .replace('outbox.push({ behaviour:', 'turns.command(command, id); outbox.push({ behaviour:') +
+  .replace('outbox.push({ behaviour:', 'turns.command(command, id, tab()); outbox.push({ behaviour:') +
   `
   app.use("/bridge/message", (req, res, next) => turns.accept(req, res, () => {
     if (req.body.behaviour === "disconnect") {
@@ -82,7 +83,7 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
       outbox = [];
     }
     next();
-  }, tab()));
+  }, tab(), pendingActions));
   // 读取请求体期间标签可能已离开。不能把上一页的请求交给新接入的页或排队。
   app.use("/v1/chat/completions", (req, res, next) => {
     if (!req.codaPage || req.codaPage !== tab()) return res.sendStatus(503);

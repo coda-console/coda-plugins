@@ -1,30 +1,53 @@
 import { randomUUID } from 'node:crypto';
 import { messageText } from './session.mjs';
 
+export const selectionCode = 'selection_failed_before_send';
+const selectionError = Error('网页选档失败');
+
 // 网关同时只允许一个网页轮次。取消后立即封住该轮的写入，即使网页还没轮询到停止命令。
 export class Turns {
   #current;
   #cancelled;
+  #selecting;
 
-  command(command, id) {
-    if (command === 'start_completion') this.#current = id;
-    if (command === 'stop_response' && this.#current) {
-      this.#cancelled = this.#current;
-      this.release();
-    }
+  command(command, id, tab) {
+    // 新建对话也会核对档位，只有开始生成才允许写入回复。
+    this.#selecting = command === 'new_chat' || command === 'start_completion' ? { command, id, tab } : undefined;
+    if (command === 'stop_response' && this.#current) this.#cancelled = this.#current;
+    this.#current = command === 'start_completion' ? id : undefined;
   }
 
-  release() { this.#current = undefined; }
+  release() {
+    this.#current = undefined;
+    this.#selecting = undefined;
+  }
 
-  accept(req, res, next, tab) {
+  errorFrame(error) {
+    return { type: 'bridge_error', message: error.message, code: error === selectionError ? selectionCode : undefined };
+  }
+
+  accept(req, res, next, tab, pendingActions) {
     const data = req.body;
     if (!tab || data?.tabId !== tab.id || typeof data.href !== 'string' ||
         !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
+    // 上游会给 pending 错误加前缀，ack 后则改走事件。仅在原指令仍待确认时直接拒绝它。
+    if (data.behaviour === 'error' && data.code === selectionCode) {
+      const selecting = this.#selecting;
+      if (selecting?.tab !== tab || selecting.command !== data.command || selecting.id !== data.id)
+        return res.sendStatus(409);
+      const action = pendingActions.get(data.id);
+      if (!action) return res.sendStatus(409);
+      pendingActions.delete(data.id);
+      action.reject(selectionError);
+      return res.sendStatus(204);
+    }
     if (['message_stream', 'message_completed'].includes(data.behaviour) ||
         (data.behaviour === 'error' && data.command === 'start_completion')) {
       if (this.#cancelled && data.id === this.#cancelled) return res.status(409).json({ cancelledId: data.id });
       if (!this.#current || data.id !== this.#current) return res.sendStatus(409);
+      this.#selecting = undefined;
     }
+    if (data.behaviour === 'error') data.message = 'Coda browser action failed';
     next();
   }
 }

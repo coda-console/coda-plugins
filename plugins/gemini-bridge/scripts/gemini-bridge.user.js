@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.13
+// @version      0.2.14
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -60,10 +60,12 @@
 
   const selectedModel = input => modelButton(input)?.model;
 
+  class SelectionError extends Error {}
+
   function checkModel(expected, input) {
     const model = selectedModel(input);
-    if (!model) throw Error('无法确认网页模型档位，未发送，请核对后重新连接');
-    if (model !== expected) throw Error('网页模型档位已改变，未发送，请核对后重新连接');
+    if (!model) throw new SelectionError('无法确认网页模型档位');
+    if (model !== expected) throw new SelectionError('网页模型档位已改变');
   }
 
   function temporary() {
@@ -403,7 +405,7 @@
   function authorized(s) {
     return s.account === account() && (!s.auto || (s.grant === grant() && s.identity === identity()));
   }
-  function live(s) { return s === session && authorized(s); }
+  function live(s) { return s === session && !s.failing && authorized(s); }
   function stop(s) {
     if (s.turn?.sent && s.turn.path === location.pathname && authorized(s) && temporary() &&
         (!s.turn.query || s.turn.query === lastQuery())) {
@@ -433,7 +435,7 @@
       if (result) return result;
       await sleep(100);
     }
-    throw Error(error);
+    throw error instanceof Error ? error : Error(error);
   }
 
   // 只在模型按钮关联的菜单中选档。页面可能把子菜单渲染在独立的浮层中。
@@ -446,7 +448,7 @@
       if (by) return by === trigger.id;
       return menu.getAttribute('aria-label') === label(trigger);
     });
-    if (menus.length > 1) throw Error('网页模型菜单不唯一，未发送');
+    if (menus.length > 1) throw new SelectionError('网页模型菜单不唯一');
     return menus[0];
   }
 
@@ -474,7 +476,7 @@
   function menuItem(menu, pattern) {
     if (!menu) return;
     const items = menuItems(menu).filter(el => pattern.test(menuLabel(el)));
-    if (items.length > 1 || (items.length && !enabled(items[0]))) throw Error('网页模型选项不明确或不可用，未发送');
+    if (items.length > 1 || (items.length && !enabled(items[0]))) throw new SelectionError('网页模型选项不明确或不可用');
     return items[0];
   }
 
@@ -497,69 +499,69 @@
   async function selectModel(s, turn, current, expected) {
     const [family, level = '低'] = expected.split(' ');
     const path = location.pathname;
-    const failure = '无法确认网页模型和强度，未发送，请核对后重新连接';
+    const failure = new SelectionError('无法确认网页模型和强度');
     const check = () => {
       if (!live(s) || s.turn !== turn || location.pathname !== path ||
-          !temporary() || composerButton(stopLabel)) throw Error(failure);
+          !temporary() || composerButton(stopLabel)) throw Error('对话页面已切换或正在生成');
       const input = editor();
       ensureEmpty(input);
       return modelButton(input);
     };
     const wait = find => waitFor(s, () => find(check()), failure, turn);
     const item = (trigger, pattern, model) => wait(current => {
-      if (current?.model !== model || !trigger.isConnected) throw Error(failure);
+      if (current?.model !== model || !trigger.isConnected) throw failure;
       return menuItem(linkedMenu(trigger), pattern);
     });
     const open = model => {
       const current = check();
       if (current?.model !== model || !enabled(current.el) || all(document, '[role="menu"]').length)
-        throw Error(failure);
+        throw failure;
       current.el.click();
       return current.el;
     };
-    if (!knownModel(expected) || (current !== '自动' && !knownModel(current))) throw Error(failure);
+    if (!knownModel(expected) || (current !== '自动' && !knownModel(current))) throw failure;
     const familyOf = value => value?.split(' ')[0];
     if (familyOf(current) !== family) {
       const trigger = open(current);
       const choices = {
         Hydrogen: /^(?:日常帮助 *)?4 Hydrogen(?: *日常帮助)?$/,
-        // 首答后回到自动时，菜单里的 Neon 有时不带版本号。仍然匹配完整选项。
+        // 只接受已核实的完整无版本标签。
         Neon: /^(?:更深入的分析 Neon|(?:更深入的分析 *)?4 Neon(?: *更深入的分析)?)$/,
-        Carbon: /^(?:代码和复杂工作 *)?4 Carbon(?: *代码和复杂工作)?$/,
+        Carbon: /^(?:代码和复杂工作 Carbon|代码和复杂工作 *4 Carbon|4 Carbon(?: *代码和复杂工作)?)$/,
       };
       const option = await item(trigger, choices[family], current);
-      if (check()?.model !== current || !option.isConnected) throw Error(failure);
+      if (check()?.model !== current || !option.isConnected) throw failure;
       option.click();
       current = await wait(next => next && familyOf(next.model) === family &&
         !all(document, '[role="menu"]').length && next.model);
     }
     if (current !== expected) {
-      if (!knownModel(current)) throw Error(failure);
+      if (!knownModel(current)) throw failure;
       const trigger = open(current);
       const previous = current.split(' ')[1] || '低';
       const submenu = await item(trigger, new RegExp('^思考等级 *' + previous + '$'), current);
       const root = linkedMenu(trigger);
       if (check()?.model !== current || !root || !submenu.isConnected || submenu.closest('[role="menu"]') !== root)
-        throw Error(failure);
+        throw failure;
       submenu.focus();
       if (!linkedMenu(submenu)) submenu.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true, cancelable: true,
       }));
       const choices = { 低: /^低(?: *快速、高效)?$/, 中: /^中(?: *深度适中)?$/, 高: /^高(?: *超级详尽)?$/ };
       const option = await wait(next => {
-        if (next?.model !== current || next.el !== trigger || linkedMenu(trigger) !== root) throw Error(failure);
+        if (next?.model !== current || next.el !== trigger || linkedMenu(trigger) !== root) throw failure;
         if (submenu.isConnected) return menuItem(linkedMenu(submenu), choices[level]);
         // 窄屏会移除“思考等级”入口并在原菜单内显示强度。只认同一个菜单和已核实的原档位。
-        if (submenu.getAttribute('aria-haspopup') !== 'menu') throw Error(failure);
+        if (submenu.getAttribute('aria-haspopup') !== 'menu') throw failure;
         const target = menuItem(root, choices[level]);
         if (!target) return;
         const checked = menuItems(root).filter(el => el.getAttribute('aria-checked') === 'true');
         if (checked.length !== 1 || checked[0].getAttribute('role') !== 'menuitemradio' ||
             !choices[previous].test(menuLabel(checked[0])) || target.getAttribute('role') !== 'menuitemradio' ||
-            target.getAttribute('aria-checked') !== 'false') throw Error(failure);
+            target.getAttribute('aria-checked') !== 'false') throw failure;
         return target;
       });
-      if (check()?.model !== current || !option.isConnected) throw Error(failure);
+      if (check()?.model !== current || !option.isConnected) throw failure;
       option.click();
     }
     await wait(next => next?.model === expected && !all(document, '[role="menu"]').length);
@@ -571,10 +573,10 @@
       ensureEmpty(input);
       if (!target) return checkModel(s.model, input);
       const model = selectedModel(input);
-      if (model !== '自动' && !knownModel(model)) throw Error('无法确认网页模型档位，未发送');
+      if (model !== '自动' && !knownModel(model)) throw new SelectionError('无法确认网页模型档位');
     };
-    check();
     if (composerButton(stopLabel)) throw Error('网页正在生成');
+    check();
     if (temporary() && blank()) return;
     if (!s.used) throw Error('请先打开空白临时对话');
     const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
@@ -729,9 +731,20 @@
     if (live(s)) await post(s, 'ack', { id });
   }
 
-  function fail(s, action, error) {
-    const message = error.message;
-    post(s, 'error', { id: action.id, command: action.command, message: 'Coda browser action failed' }).catch(() => {});
+  async function fail(s, action, error) {
+    const selection = error instanceof SelectionError && live(s) && (
+      (action.command === 'new_chat' && !s.turn && s.lastId === action.id) ||
+      (action.command === 'start_completion' && s.turn?.id === action.id && !s.turn.sent));
+    // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
+    s.failing = true;
+    const reported = await post(s, 'error', { id: action.id, command: action.command,
+      message: 'Coda browser action failed', code: selection ? 'selection_failed_before_send' : undefined,
+    }).catch(() => null);
+    let message = error.message;
+    if (selection && reported && authorized(s)) {
+      s.working = false;
+      message += '，本次网页消息未发送，请核对档位后重新连接';
+    }
     disconnect(s, (s.opening ? '点击新建对话后桥接失败：' : '桥接失败：') + message);
   }
 
@@ -756,6 +769,7 @@
         }
         if (s.auto && batch.reconnect === true) throw Object.assign(Error('网关已重启'), { offline: true });
       } catch (error) {
+        if (s.failing) return;
         // 只重试空闲连接。任何命令、回执或网页生成一经开始，结果不明就停下。
         if (!error.offline || !s.grant || !live(s) || s.working) throw error;
         checkIdle(s);
@@ -782,7 +796,7 @@
       }
       await sleep(300);
     }
-    disconnect(s, '账号、页面或授权已更改');
+    if (!s.failing) disconnect(s, '账号、页面或授权已更改');
   }
 
   function connect(auto, enroll = false) {

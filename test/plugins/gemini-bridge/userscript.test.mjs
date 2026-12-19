@@ -194,10 +194,12 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
         assert.equal(url.searchParams.get('models'), '1');
         assert.equal(url.searchParams.get('reply'), '1');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
+        if (page.holdPoll) return page.holdPoll(options);
         if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
       } else {
         const event = JSON.parse(options.data);
         events.push(event);
+        if (event.behaviour === 'error' && page.holdError) return page.holdError(options);
         if (event.id === 4 && event.behaviour === conflict?.event)
           return options.onload({ status: 409, responseText: JSON.stringify({ cancelledId: conflict.id }) });
         if (event.behaviour === reject) return options.onload({ status: 403 });
@@ -442,6 +444,8 @@ test('没有已核验的工具接续标记或已换页时，原入口不代选',
     assert.equal(p.model, '自动');
     assert.match(p.button.textContent, /档位已改变/);
     assert.equal(p.button.textContent.includes('点击新建对话后'), fresh);
+    assert.equal(p.events.at(-2).command, fresh ? 'new_chat' : 'start_completion');
+    assert.equal(p.events.at(-2).code, 'selection_failed_before_send');
     assert.equal(p.inputs.length, 1);
     assert.equal(p.sent.length, 1);
     assert.ok(!p.events.some(e => e.behaviour === 'ack' && e.id === 7));
@@ -511,6 +515,9 @@ test('网关拒绝正文时在网页显示 HTTP 错误，不报告成功', async
   await p.until(() => p.sent.length > 0);
   p.reply('answer');
   await p.until(() => p.button.textContent.includes('403'));
+  assert.equal(p.events.at(-2).code, undefined);
+  assert.match(p.button.textContent, /本轮结果未确认/);
+  assert.doesNotMatch(p.button.textContent, /本次网页消息未发送/);
   assert.ok(!p.events.some(e => e.behaviour === 'message_completed'));
 });
 
@@ -893,7 +900,12 @@ function effortMenu({ inline, fault, icons = true, families = [], initial = 'Neo
     if (p.model === '自动') {
       const items = families.map(label => {
         const item = entry({ role: 'menuitemradio', 'aria-checked': 'false' }, label);
-        item.click = () => { p.modelClicks.push(label); p.model = 'Neon'; p.menus = []; };
+        item.disabled = fault === 'disabled';
+        item.click = () => {
+          p.modelClicks.push(label);
+          p.model = fault === 'family' ? 'Neon' : label.match(/Hydrogen|Neon|Carbon/)?.[0];
+          p.menus = [];
+        };
         return item;
       });
       p.menus = [fill(menu, [entry({ role: 'menuitemradio', 'aria-checked': 'true' },
@@ -910,7 +922,11 @@ function effortMenu({ inline, fault, icons = true, families = [], initial = 'Neo
         const checked = i === (fault === 'stale' ? 1 : 0);
         const item = entry({ role: 'menuitemradio', 'aria-checked': String(checked) },
           ...(icons && checked ? ['check_small'] : []), value, ['快速、高效', '深度适中', '超级详尽'][i]);
-        item.click = () => { p.chosen = value; p.model = 'Neon ' + value; p.menus = []; };
+        item.click = () => {
+          p.chosen = value;
+          if (fault !== 'level') p.model += ' ' + value;
+          p.menus = [];
+        };
         return item;
       });
       if (!inline) p.menus.push(fill(entry({ 'aria-labelledby': trigger.id }), levels));
@@ -950,6 +966,136 @@ test('窄屏菜单被替换、原等级不符或含额外可见文字时，不�
 
 const fieldNeon = '更深入的分析 Neon';
 const numberedNeon = '更深入的分析 4 Neon';
+const fieldCarbon = '代码和复杂工作 Carbon';
+const numberedCarbon = '代码和复杂工作 4 Carbon';
+const carbonHigh = { model: 'gemini-web-carbon', effort: 'high' };
+
+test('新建对话核对指定或原档位失败时，只回报本次消息未发送', async () => {
+  for (const named of [true, false]) {
+    const p = page();
+    if (named) p.model = '氦';
+    p.connect();
+    if (!named) p.model = 'Neon 低';
+    p.enqueue('new_chat', 1, named ? { webTarget: carbonHigh } : {});
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.deepEqual(p.events.map(e => e.behaviour), ['error', 'disconnect']);
+    const [error] = p.events;
+    assert.equal(error.command, 'new_chat');
+    assert.equal(error.id, 1);
+    assert.equal(error.code, 'selection_failed_before_send');
+    assert.equal(error.message, 'Coda browser action failed');
+    assert.match(p.button.textContent, /本次网页消息未发送，请核对档位后重新连接/);
+    assert.doesNotMatch(p.button.textContent, /未确认|额度/);
+    assert.deepEqual(p.inputs, []);
+    assert.deepEqual(p.sent, []);
+  }
+});
+
+test('新建对话时页面异常、正在生成或选档回执不明，保留结果未确认提示', async () => {
+  for (const fault of ['exception', 'busy', 'receipt']) {
+    const p = page({ reject: fault === 'receipt' ? 'error' : undefined });
+    p.connect();
+    if (fault === 'exception') p.modelButtons[0].getAttribute = () => { throw Error('无法确认网页模型档位'); };
+    if (fault === 'busy') p.generating = true;
+    p.model = '氦';
+    p.enqueue('new_chat', 1, { webTarget: carbonHigh });
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.equal(p.events[0].code, fault === 'receipt' ? 'selection_failed_before_send' : undefined);
+    assert.match(p.button.textContent, /本轮结果未确认/);
+    assert.doesNotMatch(p.button.textContent, /本次网页消息未发送/);
+    assert.deepEqual(p.sent, []);
+  }
+});
+
+for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '完整 Carbon 标签从自动选高，工具续轮在同页重新选高', async () => {
+  for (const label of [fieldCarbon, numberedCarbon, '4 Carbon', '4 Carbon 代码和复杂工作']) {
+    const p = effortMenu({ inline, initial: '自动', target: 'carbon', families: ['日常帮助 新 氦', fieldNeon, label] });
+    await p.until(() => p.sent.length === 1);
+    assert.equal(p.model, 'Carbon 高');
+    p.reply(marker);
+    p.model = '自动';
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+    p.enqueue('prompt', 3, { text: '工具结果' });
+    p.enqueue('start_completion', 4, { webTarget: carbonHigh, toolContinuation: true });
+    await p.until(() => p.sent.length === 2);
+    assert.deepEqual(p.modelClicks, [label, label]);
+    assert.equal(p.model, 'Carbon 高');
+    assert.deepEqual(p.sent, ['read', '工具结果']);
+    p.reply('最终回复');
+    await p.until(() => p.events.some(e => e.behaviour === 'message_completed' && e.finalText === '最终回复'));
+  }
+});
+
+test('Carbon 禁用、回读型号或强度不符、工具续轮手动改档均停在发送前', async () => {
+  for (const fault of ['disabled', 'family', 'level', 'manual']) {
+    const p = effortMenu({ inline: true, initial: '自动', families: [fieldCarbon], target: 'carbon', fault });
+    if (fault === 'manual') {
+      await p.until(() => p.sent.length === 1);
+      p.reply(marker);
+      await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+      p.model = 'Neon 高';
+      p.enqueue('prompt', 3, { text: '工具结果' });
+      p.enqueue('start_completion', 4, { webTarget: carbonHigh, toolContinuation: true });
+    }
+    await p.until(() => p.events.some(e => e.behaviour === 'disconnect'));
+    assert.equal(p.events.at(-2).code, 'selection_failed_before_send');
+    assert.match(p.button.textContent, /本次网页消息未发送，请核对档位后重新连接/);
+    assert.doesNotMatch(p.button.textContent, /未确认|工具未执行/);
+    assert.deepEqual(p.modelClicks, fault === 'disabled' ? [] : [fieldCarbon]);
+    assert.deepEqual(p.sent, fault === 'manual' ? ['read'] : []);
+    assert.equal(p.inputs.length, p.sent.length);
+  }
+});
+
+test('选档超时回执未返回时，在途轮询失败也不能抢先断开', async () => {
+  const p = effortMenu({ inline: false, initial: '自动', target: 'carbon' });
+  let poll, receipt;
+  p.holdPoll = options => { poll = options; };
+  p.holdError = options => { receipt = options; };
+  await p.until(() => receipt);
+  poll.onerror();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.events.at(-1).code, 'selection_failed_before_send');
+  receipt.onload({ status: 204 });
+  await p.until(() => p.events.at(-1).behaviour === 'disconnect');
+  assert.match(p.button.textContent, /本次网页消息未发送/);
+});
+
+test('页面抛出同名错误时不当作选档回读失败，也不传递页面文字', async () => {
+  const p = page();
+  p.model = '自动';
+  p.modelButtons[0].click = () => { throw Error('无法确认网页模型和强度'); };
+  p.enqueue('prompt', 1, { text: 'read' });
+  p.enqueue('start_completion', 2, { webTarget: carbonHigh });
+  p.connect();
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  assert.equal(p.events.at(-2).code, undefined);
+  assert.equal(p.events.at(-2).message, 'Coda browser action failed');
+  assert.match(p.button.textContent, /本轮结果未确认/);
+  assert.doesNotMatch(p.button.textContent, /本次网页消息未发送/);
+});
+
+test('选档错误先等回执再断开，回执被取消时不提示确认未发送', async () => {
+  for (const status of [204, 409]) {
+    const p = page();
+    let receipt;
+    p.holdError = options => { receipt = options; };
+    p.editor.focus = () => { p.model = 'Neon 低'; };
+    ask(p);
+    await p.until(() => receipt);
+    await p.until(() => p.clock() >= 300);
+    const error = p.events.at(-1);
+    assert.equal(error.behaviour, 'error');
+    assert.equal(error.command, 'start_completion');
+    assert.equal(error.id, 4);
+    assert.equal(error.code, 'selection_failed_before_send');
+    assert.equal(error.message, 'Coda browser action failed');
+    receipt.onload({ status, responseText: '{"cancelledId":4}' });
+    await p.until(() => p.events.at(-1).behaviour === 'disconnect');
+    assert.equal(p.button.textContent.includes('本次网页消息未发送'), status === 204);
+    assert.equal(p.button.textContent.includes('本轮结果未确认'), status !== 204);
+  }
+});
 
 for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '首答后退回自动，按明确的 Neon 标签恢复高档并同页回传', async () => {
   for (const label of [fieldNeon, numberedNeon]) {
@@ -970,14 +1116,18 @@ for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '首�
   }
 });
 
-test('同菜单有两种 Neon、相似型号或只有 Helium 时不猜选，也不写入', async () => {
+test('同菜单有两种标签、相似型号或只有氦时不猜选，也不写入', async () => {
   for (const [target, families] of [
     ['neon', [fieldNeon, numberedNeon]],
     ['neon', ['更深入的分析 Neon Pro', '更深入的分析 5 Neon', '其他 Neon']],
-    ['hydrogen', ['日常帮助 Helium', '日常帮助 4 Helium']],
+    ['carbon', [fieldCarbon, numberedCarbon]],
+    ['carbon', ['代码和复杂工作 4 Carbon 代码和复杂工作']],
+    ['carbon', ['Carbon', '其他 Carbon', '代码和复杂工作 5 Carbon', '代码和复杂工作 Carbon Pro', '代码和复杂工作Carbon']],
+    ['hydrogen', ['日常帮助 新 氦', '日常帮助 Helium', '日常帮助 4 Helium']],
   ]) {
     const p = effortMenu({ inline: true, initial: '自动', families, target });
     await p.until(() => p.events.some(e => e.behaviour === 'error'));
+    assert.equal(p.events.at(-2).code, 'selection_failed_before_send');
     assert.deepEqual(p.modelClicks, []);
     assert.equal(p.inputs.length, 0);
     assert.deepEqual(p.sent, []);
@@ -1019,6 +1169,8 @@ test('菜单歧义、出现草稿、选档未生效、取消或目标非法时�
     assert.equal(p.editor.innerText, fault === 'draft' ? '本人草稿  ' : '');
     assert.equal(p.inputs.length, 0);
     assert.deepEqual(p.sent, []);
+    if (fault === 'cancel') assert.ok(!p.events.some(e => e.behaviour === 'error'));
+    if (fault === 'draft') assert.equal(p.events.at(-2).code, undefined);
     if (fault !== 'wrong') assert.deepEqual(p.selections, []);
     else assert.deepEqual(p.selections, ['4 Neon', '高']);
   }
