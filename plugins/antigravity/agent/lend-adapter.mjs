@@ -23,7 +23,7 @@ export function antigravityAdapter({ source = agyTool(), storage, report, modelP
     },
     view,
     network: profile?.network ?? { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
-    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true }],
+    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true, stagingPrefix: 'antigravity-oauth-token.tmp-' }],
   };
   // agy answers session/prompt only at the end of the turn, tracked by lend.mjs.
   return { descriptor, requestProjectRoot: !catalog && requestProjectRoot, ...lendAuth(storage, report), idle: () => !catalog && snapshot };
