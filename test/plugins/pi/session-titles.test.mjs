@@ -256,7 +256,18 @@ test("closing stdin during naming reaps the title child and lets the agent exit"
 
 async function webSession(t, model, extraEnv = {}, load) {
   const dir = load?.dir ?? await mkdtemp(join(tmpdir(), "pi-web-model-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  // Cold loads share a directory. Let every ACP process reap its Pi and any
+  // pending title writer before removing that directory, exactly once.
+  const agents = load?.agents ?? [];
+  if (!load) t.after(async () => {
+    await Promise.all(agents.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = once(child, "exit");
+      child.stdin.end();
+      await exited;
+    }));
+    await rm(dir, { recursive: true, force: true });
+  });
   const prompts = join(dir, "prompts"), titles = join(dir, "titles");
   const uuid = "00000000-0000-4000-8000-000000000001";
   const url = "http://127.0.0.1:12345/resources/openai-completions/" + uuid + "/webchat/" + (load?.binding ?? uuid) + "/v1";
@@ -265,7 +276,7 @@ async function webSession(t, model, extraEnv = {}, load) {
     ...extraEnv,
     CODA_MODEL_PROVIDERS: JSON.stringify({ [WEB_CHAT]: { api: "openai-completions", url } }),
   });
-  t.after(() => agent.kill("SIGKILL"));
+  agents.push(agent);
   let id = 0;
   const call = async (method, params) => {
     request(++id, method, params);
@@ -279,7 +290,7 @@ async function webSession(t, model, extraEnv = {}, load) {
   const choose = value => call("session/set_config_option", { sessionId, configId: "model", value });
   const prompt = () => call("session/prompt", { sessionId, prompt: [{ type: "text", text: "合成请求" }] });
   const effort = value => call("session/set_config_option", { sessionId, configId: "thinking", value });
-  return { choose, effort, prompt, prompts, titles, dir, sessionId, agent, options: result.configOptions };
+  return { choose, effort, prompt, prompts, titles, dir, sessionId, agent, agents, options: result.configOptions };
 }
 
 test("网页模型恢复失败后显式改选普通模型，重启不再套用网页强度", async t => {
