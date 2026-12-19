@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 // Model value encoding and the config options Coda shows for a session. Each select carries a
 // `_meta.coda.default` choice (docs/agent-protocol.md 设置): Coda strips it from the visible list and
 // switches back to it when the user picks「Pi 默认」, meaning "leave it to Pi's own default".
@@ -10,6 +12,12 @@ export const WEB_IDS = ['gemini-web', 'gemini-web-hydrogen', 'gemini-web-neon', 
 export const isWebModel = value => typeof value === 'string' && value.startsWith(WEB_CHAT + '/');
 const webLevels = { low: '低', medium: '中', high: '高' };
 export const WEB_LEVELS = Object.keys(webLevels);
+
+export function webChoiceDigest(sessionId, url, model, level) {
+  return createHash('sha256').update(JSON.stringify([
+    sessionId, new URL(url).pathname, model, model === WEB_MODEL ? null : level,
+  ])).digest('hex');
+}
 
 export function modelValue(model) {
   return `${model.provider}/${model.id}`;

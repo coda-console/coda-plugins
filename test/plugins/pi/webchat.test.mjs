@@ -7,12 +7,12 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer, request as httpRequest } from 'node:http';
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { RouterServer } from '../../../plugins/model-router/lib/router.mjs';
 import { WebChat, BRIDGE, OWNER_BRIDGE } from '../../../plugins/model-router/lib/webchat.mjs';
-import { WEB_CHAT, WEB_MODEL, parseModelValue, modelValue } from '../../../plugins/pi/agent/config-options.mjs';
+import { webChoiceDigest, WEB_CHAT, WEB_MODEL, parseModelValue, modelValue } from '../../../plugins/pi/agent/config-options.mjs';
 import { catalog } from '../../../plugins/pi/agent/isolated-providers.mjs';
 import configuredProviders from '../../../plugins/pi/agent/providers.mjs';
 import webChatProvider from '../../../plugins/pi/agent/webchat-provider.mjs';
@@ -145,7 +145,7 @@ test('独立安装的 Pi 可加载不带 node_modules 的网页扩展，列出�
   const root = join(import.meta.dirname, '../../../plugins/pi');
   const dir = mkdtempSync(join(tmpdir(), 'pi-web-standalone-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const file of ['webchat-provider.mjs', 'providers.mjs', 'config-options.mjs'])
+  for (const file of ['webchat-provider.mjs', 'webchat-read-thread.mjs', 'providers.mjs', 'config-options.mjs'])
     copyFileSync(join(root, 'agent', file), join(dir, file));
   const requests = [];
   const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', (req, res) => {
@@ -349,4 +349,200 @@ test('托管网页的三个模型在机主路由下传递三档推理强度，�
     assert.equal(reply.status, 400);
   }
   assert.equal(chats.length, 6);
+});
+
+const read = 'mcp__coda__read_thread';
+const textBlock = text => ({ type: 'text', text });
+
+test('离线 Pi 内嵌扩展从本轮 Coda MCP 回传完整文本，多轮工具与追问复用相同前缀', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-web-mcp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(import.meta.dirname, '../../../plugins/pi');
+  const agent = join(dir, 'agent');
+  mkdirSync(agent);
+  for (const file of ['webchat-provider.mjs', 'webchat-read-thread.mjs', 'providers.mjs', 'config-options.mjs', 'coda-mcp.mjs'])
+    copyFileSync(join(root, 'agent', file), join(agent, file));
+  const id = randomUUID();
+  const middle = randomUUID();
+  const sample = '甲'.repeat(11918) + 'a'.repeat(3700) + middle + 'b'.repeat(15617);
+  assert.equal(sample.length, 31271);
+  assert.equal(Buffer.byteLength(sample), 55107);
+  const texts = [sample, 'x'.repeat(20480), 'y'.repeat(20481), '头'.repeat(4000) + '😀'.repeat(4000) + '尾'.repeat(4000)];
+  const posts = [], executed = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === '/mcp') {
+      if (req.method !== 'POST') return res.writeHead(405).end();
+      const { id, method, params } = await json(req);
+      if (id === undefined) return res.writeHead(202).end();
+      let result;
+      if (method === 'initialize') result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
+      if (method === 'tools/list') result = { tools: [{ name: 'read_thread', inputSchema: { type: 'object', properties: { index: { type: 'integer' } } } }] };
+      if (method === 'tools/call') {
+        executed.push(params.arguments.index);
+        result = { content: [textBlock(texts[params.arguments.index])] };
+      }
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }] }));
+    posts.push(await json(req));
+    const batch = posts.length === 1 ? [0, 1] : posts.length === 2 ? [2, 3] : [];
+    const calls = batch.map((i, index) => ({ index, id: 'call_' + i, type: 'function', function: { name: read, arguments: JSON.stringify({ index: i }) } }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + frame(batch.length ? { tool_calls: calls } : { content: 'ok' }) +
+      frame({}, batch.length ? 'tool_calls' : 'stop') + done);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const service = { api: 'openai-completions', url: base + '/resources/openai-completions/' + randomUUID() + '/webchat/' + randomUUID() + '/v1' };
+  mkdirSync(join(dir, 'webchat'));
+  writeFileSync(join(dir, 'webchat', id), webChoiceDigest(id, service.url, WEB_MODEL));
+  const config = join(dir, 'fixture.json');
+  writeFileSync(config, JSON.stringify({ coda: { url: base + '/mcp', exposure: 'direct' } }));
+  const child = spawn(process.execPath, [
+    join(root, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'),
+    '--offline', '--session-id', id, '--mode', 'rpc', '--provider', WEB_CHAT, '--model', 'gemini-web',
+    '-e', join(agent, 'webchat-provider.mjs'), '-e', join(agent, 'coda-mcp.mjs'),
+  ], { cwd: dir, env: {
+    HOME: dir, TMPDIR: dir, PI_CODING_AGENT_DIR: join(dir, 'pi'), PI_OFFLINE: '1', PI_TELEMETRY: '0',
+    CODA_PLUGIN_STATE: dir, CODA_PLUGIN_PATH: dir, PI_CODA_WEB_SESSION: id, PI_CODA_WEB_MCP: randomUUID(),
+    PI_CODA_MCP_FILE: config, CODA_MODEL_PROVIDERS: JSON.stringify({ [WEB_CHAT]: service }),
+  } });
+  t.after(() => child.kill());
+  const prompt = message => child.stdin.write(JSON.stringify({ type: 'prompt', message }) + '\n');
+  let errors = '', turns = 0;
+  child.stderr.on('data', chunk => { errors += chunk; });
+  prompt('first');
+  const { createInterface } = await import('node:readline');
+  for await (const line of createInterface({ input: child.stdout })) {
+    const event = JSON.parse(line);
+    if (event.type === 'response' && !event.success) assert.fail(event.error);
+    if (event.type !== 'agent_end') continue;
+    const last = event.messages.at(-1);
+    assert.equal(last.stopReason, 'stop', last.errorMessage + errors);
+    if (++turns === 2) break;
+    prompt('followup');
+  }
+  assert.equal(turns, 2, errors);
+  assert.equal(posts.length, 4);
+  assert.deepEqual(executed.sort(), [0, 1, 2, 3]);
+  assert.deepEqual(posts[2].messages.filter(m => m.role === 'tool').map(m => m.content), texts);
+  assert.deepEqual(posts[3].messages.slice(0, -2), posts[2].messages);
+});
+
+test('网页只接受本轮授权、来源、调用和结果均一致的 read_thread，拒发时零追加请求', async t => {
+  const { limitMcpContent } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-mcp/dist/output-limit.js');
+  const { normalizeContext, isRetryableAssistantError, isContextOverflow } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/index.js');
+  const posts = [];
+  const call = { index: 0, id: 'call_fixture', type: 'function', function: { name: read, arguments: '{"index":1}' } };
+  const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }, { id: 'gemini-web-neon' }] }));
+    const body = await json(req);
+    posts.push(body);
+    const first = body.messages.at(-1).role === 'user';
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(frame({ role: 'assistant' }) + frame(first ? { tool_calls: [call] } : { content: 'ok' }) +
+      frame({}, first ? 'tool_calls' : 'stop') + done);
+  });
+  const state = env(t, { [WEB_CHAT]: service }, {});
+  const sessionId = randomUUID(), tag = randomUUID();
+  Object.assign(process.env, { CODA_PLUGIN_PATH: state, PI_CODA_WEB_SESSION: sessionId, PI_CODA_WEB_MCP: tag });
+  mkdirSync(join(state, 'webchat'));
+  const receipt = join(state, 'webchat', sessionId);
+  const choice = webChoiceDigest(sessionId, service.url, WEB_MODEL + '-neon', 'medium');
+  const tools = [{ name: read, description: 'fixture', parameters: { type: 'object', properties: { index: { type: 'integer' } } } }];
+  async function run(change, text = '中'.repeat(11000)) {
+    writeFileSync(receipt, choice);
+    const handlers = {};
+    const server = { name: 'coda', extensionPath: join(state, 'agent/coda-mcp.mjs'), config: { description: tag, exposure: 'direct' } };
+    const tool = { name: read, sourceInfo: { source: 'builtin', path: 'builtin:mcp' }, exposure: 'direct', namespace: { name: 'mcp__coda', description: tag } };
+    let web;
+    await webChatProvider({
+      on(type, handler) { handlers[type] = handler; },
+      registerProvider(_, row) { web = row; },
+      getMcpServers: () => [server], getAllTools: () => [tool], getActiveTools: () => [read],
+    });
+    const model = { ...web.models[1], provider: WEB_CHAT, api: service.api, baseUrl: service.url };
+    const ctx = { sessionManager: { getSessionId: () => sessionId }, model, thinkingLevel: 'medium' };
+    const options = { sessionId, apiKey: 'none', reasoning: 'medium', maxRetries: 2 };
+    const messages = [{ role: 'user', content: 'fixture', timestamp: Date.now() }];
+    const ask = () => web.streamSimple(model, normalizeContext({ tools, messages }), options).result();
+    const first = await ask();
+    assert.equal(first.stopReason, 'toolUse', first.errorMessage);
+    const count = posts.length;
+    const raw = [textBlock(text)];
+    const { content, fullOutputPath } = await limitMcpContent(raw, () => '/never/open.txt');
+    const details = { server: 'coda', tool: 'read_thread', fullOutputPath };
+    const event = { toolName: read, toolCallId: call.id, input: { index: 1 } };
+    const result = { content, details, structuredContent: { content: raw }, isError: false };
+    const message = { role: 'toolResult', toolName: read, toolCallId: call.id, content, details, isError: false, timestamp: Date.now() };
+    messages.push(first, message);
+    const fixture = { ctx, tool, server, model, options, handlers, event, result, message, first, messages };
+    change?.(fixture);
+    handlers.tool_call(event, ctx);
+    handlers.tool_result({ ...event, ...result }, ctx);
+    fixture.after?.();
+    handlers.tool_execution_end({ ...event, result, isError: result.isError }, ctx);
+    const answer = await ask();
+    if (change) {
+      assert.equal(answer.stopReason, 'error', change.name);
+      assert.match(answer.errorMessage, /已执行.*未发送/, change.name);
+      assert.equal(isRetryableAssistantError(answer), false);
+      assert.equal(isContextOverflow(answer, model.contextWindow), false);
+      assert.equal(posts.length, count, change.name);
+    } else {
+      assert.equal(answer.stopReason, 'stop', answer.errorMessage);
+      assert.equal(posts.at(-1).messages.at(-1).content, text);
+      assert.ok(message.content[0].text.includes('chars truncated'));
+      assert.equal(posts.length, count + 1);
+    }
+  }
+
+  for (const size of [31999, 32000, 32001]) {
+    const text = 'a'.repeat(10239) + '😀' + '文'.repeat(size - 20482) + '😀' + 'b'.repeat(10238) + '\n';
+    assert.equal(text.length, size);
+    await run(null, text);
+  }
+  for (const change of [
+    function oldSession(f) { f.ctx.sessionManager.getSessionId = randomUUID; },
+    function otherSession(f) { f.options.sessionId = randomUUID(); },
+    function otherModel(f) { f.model.id = 'gemini-web'; },
+    function otherProvider(f) { f.model.provider = 'alias'; },
+    function otherApi(f) { f.model.api = 'openai-responses'; },
+    function otherRoute(f) { f.model.baseUrl += '/other'; },
+    function otherLevel(f) { f.options.reasoning = 'high'; },
+    function revoked() { rmSync(receipt); },
+    function reselected() { rmSync(receipt); writeFileSync(receipt, choice); },
+    function switched(f) { f.handlers.model_select(); },
+    function stale(f) { f.after = () => f.handlers.session_shutdown(); },
+    function denied(f) { f.tool.exposure = 'hidden'; },
+    function staleHistory(f) { f.messages[0].content = 'different'; },
+    function staleProvider(f) { f.first.provider = 'alias'; },
+    function lateRevocation(f) { f.options.onPayload = () => { rmSync(receipt); }; },
+    function sameName(f) { f.tool.sourceInfo.path = 'other'; },
+    function localOverride(f) { delete f.tool.namespace.description; },
+    function otherRegistration(f) { f.server.extensionPath = '/other/coda-mcp.mjs'; },
+    function otherServer(f) { f.result.details.server = 'other'; },
+    function nested(f) { f.event.parentToolCallId = 'nested'; },
+    function wrongId(f) { f.event.toolCallId = 'forged'; },
+    function wrongArgs(f) { f.event.input.index++; },
+    function forgedCall(f) { f.first.content.find(c => c.type === 'toolCall').arguments.index++; },
+    function forgedResult(f) { f.message.toolCallId = 'forged'; },
+    function duplicate(f) { f.messages.push(f.message); },
+    function wrongTool(f) { f.event.toolName = 'mcp__other__read_thread'; },
+    function duplicateEvent(f) { f.handlers.tool_call(f.event, f.ctx); },
+    function noExecution(f) { f.handlers.tool_call = () => {}; },
+    function failed(f) { f.result.isError = true; },
+    function rawFailure(f) { f.result.structuredContent.isError = true; },
+    function missing(f) { delete f.result.structuredContent; },
+    function image(f) { f.result.structuredContent.content.push({ type: 'image' }); },
+    function forgedMarker(f) { f.result.content[0].text = f.result.content[0].text.replace('chars', 'bytes'); },
+    function wrongTail(f) { f.result.structuredContent.content[0].text = '中'.repeat(10999) + '伪'; },
+    function wrongPath(f) { f.result.details.fullOutputPath = '/other'; },
+    function redacted(f) { f.after = () => { f.message.content = [textBlock('hidden')]; }; },
+    function changedMiddle(f) { f.after = () => { f.result.structuredContent.content[0].text = '中'.repeat(5500) + '伪' + '中'.repeat(5499); }; },
+    function tamperedWire(f) { f.options.onPayload = body => { body.messages.at(-1).content += '!'; }; },
+  ]) await run(change);
+  await run(function tooLarge() {}, 'a'.repeat(16 * 1024 * 1024 + 1));
 });

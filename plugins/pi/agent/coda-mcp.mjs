@@ -99,6 +99,9 @@ export default async function codaMcp(pi) {
 
   for (const [name, config] of Object.entries(servers)) {
     try {
+      // Pi gives mcp.json precedence over registrations. Only our direct server
+      // carries this process's tag into the executing tool's namespace.
+      if (name === 'coda' && process.env.PI_CODA_WEB_MCP) config.description = process.env.PI_CODA_WEB_MCP;
       pi.registerMcpServer(name, config);
     } catch (e) {
       // Pi validates each registration. One invalid or duplicate server must not block the rest.
