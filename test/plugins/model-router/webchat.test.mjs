@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -17,12 +17,11 @@ const send = (url, text, signal, id = model) => fetch(url + '/chat/completions',
   body: JSON.stringify({ model: id, messages: [{ role: 'user', content: text }], stream: true }),
 });
 
-async function fixture(t) {
-  const state = mkdtempSync(join(tmpdir(), 'webchat-'));
-  const h = createHarness({ state });
+async function fixture(t, state = mkdtempSync(join(tmpdir(), 'webchat-')), selection, machine) {
+  const h = createHarness({ state, machine });
   let change;
   const services = {};
-  h.coda.settings = { get: async () => ({}), onChange(fn) { change = fn; return { dispose() { change = null; } }; } };
+  h.coda.settings = { get: async () => ({ 'model-router.webChat': selection }), onChange(fn) { change = fn; return { dispose() { change = null; } }; } };
   h.coda.spawn = (exe, args) => {
     const child = spawn(exe, args, { env: { CODA_MODEL_PROVIDERS: JSON.stringify(services) } });
     child.exited = once(child, 'exit').then(([code]) => ({ code }));
@@ -34,7 +33,7 @@ async function fixture(t) {
   const handles = h.services.state.handles;
   const configure = source => change({ 'model-router.webChat': source });
   const bind = (url, id = BRIDGE) => { services[id] = { api: 'openai-completions', url }; };
-  return { ...h, handles, configure, bind, router };
+  return { ...h, state, handles, configure, bind, router };
 }
 
 test('本机 Chat 默认关闭，只有指定绑定生效，机主入口不进入空间和策略，关闭后地址失效', async t => {
@@ -147,4 +146,88 @@ test('直连不能声明选档能力，指定模型或机主来源不可退回�
   assert.deepEqual(await models(), [model, name]);
   assert.equal(direct.requests.length, 1);
   assert.equal(owner.requests.length, 2);
+});
+
+test('重载同一绑定保留旧资源路径，重新解析上游，撤销后不可复用', async t => {
+  const first = await fixture(t, undefined, BRIDGE);
+  const path = new URL(first.handles.at(-1).url).pathname;
+  await first.router.stop();
+  const next = await fixture(t, first.state, BRIDGE);
+  const upstreamChat = await upstream(json(200, { ok: true }));
+  t.after(() => upstreamChat.close());
+  next.bind(upstreamChat.url + base());
+  const old = new URL(next.handles.at(-1).url).origin + path;
+  assert.equal((await send(old, 'once')).status, 200);
+  assert.equal((await send(new URL(old).origin + '/webchat/' + randomUUID() + '/v1', 'unknown')).status, 404);
+  next.configure('');
+  next.configure(BRIDGE);
+  assert.equal((await send(old, 'revoked')).status, 404);
+  assert.equal(upstreamChat.requests.length, 1);
+});
+
+for (const change of ['关闭', '换来源', '换机器', '损坏']) test('停机后' + change + '再恢复原设置，旧入口不访问上游', async t => {
+  const first = await fixture(t, undefined, BRIDGE);
+  const path = new URL(first.handles.at(-1).url).pathname;
+  await first.router.stop();
+  if (change === '损坏') writeFileSync(join(first.state, 'webchat-binding'), 'broken');
+  const selection = change === '关闭' ? '' : change === '换来源' ? OWNER_BRIDGE : BRIDGE;
+  const next = await fixture(t, first.state, selection, change === '换机器' ? 'machine-bbbb' : undefined);
+  await next.router.stop();
+  const last = await fixture(t, first.state, BRIDGE);
+  const target = await upstream(json(200, {}));
+  t.after(() => target.close());
+  last.bind(target.url + base());
+  const current = new URL(last.handles.at(-1).url);
+  assert.notEqual(current.pathname, path);
+  assert.equal((await send(current.origin + path, 'expired')).status, 404);
+  assert.equal(target.requests.length, 0);
+});
+
+test('新实例撤销时，旧实例解析中的请求不能穿过新绑定，迟到的 dispose 不撤销新入口', async t => {
+  const first = await fixture(t, undefined, BRIDGE);
+  const next = await fixture(t, first.state, BRIDGE);
+  const target = await upstream(json(200, {}));
+  t.after(() => target.close());
+  first.bind(target.url + base());
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const launch = first.coda.spawn;
+  first.coda.spawn = async (...args) => {
+    started.resolve();
+    await resume.promise;
+    return launch(...args);
+  };
+  const pending = send(first.handles.at(-1).url, 'paused');
+  await started.promise;
+  next.configure('');
+  next.configure(BRIDGE);
+  resume.resolve();
+  assert.equal((await pending).status, 404);
+  await first.router.stop();
+  const last = await fixture(t, next.state, BRIDGE);
+  assert.equal(new URL(last.handles.at(-1).url).pathname, new URL(next.handles.at(-1).url).pathname);
+  assert.equal(target.requests.length, 0);
+});
+
+test('保留上游 413，解绑取消在途流且重新绑定不重发', async t => {
+  const h = await fixture(t, undefined, BRIDGE);
+  let closed = false;
+  const target = await upstream((req, res, sent) => {
+    if (JSON.parse(sent.body).messages[0].content === 'large') return res.writeHead(413).end();
+    res.on('close', () => { closed = true; });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: partial\n\n');
+  });
+  t.after(() => target.close());
+  h.bind(target.url + base());
+  const { url } = h.handles.at(-1);
+  const failed = await send(url, 'large');
+  assert.equal(failed.status, 413);
+  assert.equal(failed.headers.get('x-should-retry'), 'false');
+  const reader = (await send(url, 'partial')).body.getReader();
+  assert.equal((await reader.read()).done, false);
+  h.configure('');
+  h.configure(BRIDGE);
+  await assert.rejects(reader.read());
+  await waitFor(() => closed, '解绑取消流');
+  assert.equal(target.requests.length, 2);
 });

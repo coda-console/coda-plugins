@@ -53,6 +53,11 @@ const data = {
 const web = { provider: process.env.WEB_PROVIDER, id: process.env.WEB_MODEL_ID || "gemini-web" };
 const initial = data.get_state.model;
 if (web.provider) data.get_available_models.models.push(web);
+if (process.env.WEB_LEVEL) {
+  data.get_state.model = web;
+  data.get_state.thinkingLevel = process.env.WEB_LEVEL;
+  data.get_available_thinking_levels.levels = ["low", "medium", "high"];
+}
 createInterface({ input: process.stdin }).on("line", line => {
   const command = JSON.parse(line);
   const restarts = process.env.WEB_RESTART_LOG;
@@ -249,12 +254,12 @@ test("closing stdin during naming reaps the title child and lets the agent exit"
   assert.equal(await waitForExit(titlePid), true, "the title child was reaped");
 });
 
-async function webSession(t, model, extraEnv = {}) {
-  const dir = await mkdtemp(join(tmpdir(), "pi-web-model-"));
+async function webSession(t, model, extraEnv = {}, load) {
+  const dir = load?.dir ?? await mkdtemp(join(tmpdir(), "pi-web-model-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const prompts = join(dir, "prompts"), titles = join(dir, "titles");
   const uuid = "00000000-0000-4000-8000-000000000001";
-  const url = "http://127.0.0.1:12345/resources/openai-completions/" + uuid + "/webchat/" + uuid + "/v1";
+  const url = "http://127.0.0.1:12345/resources/openai-completions/" + uuid + "/webchat/" + (load?.binding ?? uuid) + "/v1";
   const { agent, messages, until, request } = await runAgent(dir, {
     WEB_PROVIDER: WEB_CHAT, WEB_MODEL_ID: model.split("/").at(-1), WEB_PROMPTS: prompts, FAKE_TITLE_PID_FILE: titles,
     ...extraEnv,
@@ -268,12 +273,13 @@ async function webSession(t, model, extraEnv = {}) {
     return messages.find(m => m.id === id);
   };
   await call("initialize", { protocolVersion: 1 });
-  const { sessionId, configOptions } = (await call("session/new", { cwd: dir, mcpServers: [] })).result;
-  assert.equal(configOptions.find(c => c.id === "model").currentValue, "p/m");
+  const result = (await call(load ? "session/load" : "session/new", { cwd: dir, mcpServers: [], sessionId: load?.sessionId })).result;
+  const sessionId = load?.sessionId ?? result.sessionId;
+  if (!load && !extraEnv.WEB_LEVEL) assert.equal(result.configOptions.find(c => c.id === "model").currentValue, "p/m");
   const choose = value => call("session/set_config_option", { sessionId, configId: "model", value });
   const prompt = () => call("session/prompt", { sessionId, prompt: [{ type: "text", text: "合成请求" }] });
   const effort = value => call("session/set_config_option", { sessionId, configId: "thinking", value });
-  return { choose, effort, prompt, prompts, titles };
+  return { choose, effort, prompt, prompts, titles, dir, sessionId, agent, options: result.configOptions };
 }
 
 test("网页模型恢复失败后显式改选普通模型，重启不再套用网页强度", async t => {
@@ -313,4 +319,96 @@ for (const model of [WEB_MODEL, WEB_MODEL + "-neon"]) test(model + " 仅允许�
   assert.ok((await choose("default")).result);
   assert.equal((await prompt()).result.stopReason, "end_turn");
   assert.equal(await readFile(prompts, "utf8"), WEB_CHAT + "\np\n");
+});
+
+test("冷加载 Neon 高同值跳过设置，仍可发送一次", async t => {
+  const model = WEB_MODEL + "-neon";
+  const session = await webSession(t, model);
+  assert.ok((await session.choose(model)).result);
+  assert.ok((await session.effort("high")).result);
+  session.agent.stdin.end();
+  await once(session.agent, "exit");
+  const loaded = await webSession(t, model, { WEB_LEVEL: "high" }, session);
+  assert.deepEqual(await configure(loaded, model, "high"), []);
+  assert.equal(loaded.options.find(c => c.id === "thinking").currentValue, "high");
+  assert.match((await loaded.prompt()).error.message, /停止重试/);
+  assert.equal(await readFile(session.prompts, "utf8"), WEB_CHAT + "\n");
+});
+
+test("冷加载拒绝改绑、档位或模型漂移、跨会话和损坏指纹，显式改选普通模型后清除记录", async t => {
+  const model = WEB_MODEL + "-neon";
+  const session = await webSession(t, model);
+  assert.ok((await session.choose(model)).result);
+  assert.ok((await session.effort("high")).result);
+  const file = join(session.dir, "state", "webchat", session.sessionId);
+  const saved = await readFile(file, "utf8");
+  assert.match(saved, /^[0-9a-f]{64}$/);
+  await writeFile(join(session.dir, "state", "webchat", "another"), saved);
+  for (const [id, level, override] of [
+    [model, "high", { binding: "00000000-0000-4000-8000-000000000002" }],
+    [model, "high", { sessionId: "another" }],
+    [model, "low"], [WEB_MODEL + "-carbon", "high"], [model, ""],
+  ]) {
+    const loaded = await webSession(t, id, { WEB_LEVEL: level }, { ...session, ...override });
+    if (level === "high" && id === model) assert.deepEqual(await configure(loaded, model, "high"), []);
+    else await assert.rejects(configure(loaded, model, "high"), /先切换/);
+    assert.match((await loaded.prompt()).error.message, /重新选择模型/);
+    assert.equal(await readFile(file, "utf8"), saved);
+    loaded.agent.stdin.end();
+    await once(loaded.agent, "exit");
+  }
+  await writeFile(file, "invalid");
+  assert.match((await session.prompt()).error.message, /重新选择模型/);
+  assert.match((await session.choose(model)).error.message, /先切换/);
+  const damaged = await webSession(t, model, { WEB_LEVEL: "high" }, session);
+  assert.deepEqual(await configure(damaged, model, "high"), []);
+  assert.match((await damaged.prompt()).error.message, /重新选择模型/);
+  assert.match((await damaged.choose(model)).error.message, /先切换/);
+  assert.equal(await readFile(file, "utf8"), "invalid");
+  const fallback = await webSession(t, model, {}, session);
+  assert.match((await fallback.prompt()).error.message, /重新选择模型/);
+  assert.equal(await exists(session.prompts), false);
+  assert.deepEqual(await configure(fallback, "p/m"), ["model"]);
+  assert.equal(await exists(file), false);
+  const ordinary = await webSession(t, model, {}, session);
+  assert.equal((await ordinary.prompt()).result.stopReason, "end_turn");
+  assert.equal(await readFile(session.prompts, "utf8"), "p\n");
+  assert.deepEqual(await configure(fallback, model, "high"), ["model", "thinking"]);
+  assert.match((await fallback.prompt()).error.message, /停止重试/);
+  assert.equal(await readFile(session.prompts, "utf8"), "p\n" + WEB_CHAT + "\n");
+});
+
+// Like the host, compare the model first, then use the returned options for effort.
+async function configure(session, model, level) {
+  const sent = [];
+  for (const [id, value, set] of [["model", model, session.choose], ["thinking", level, session.effort]]) {
+    if (!value) continue;
+    const option = session.options.find(c => c.id === id);
+    if (option.currentValue === value) continue;
+    sent.push(id);
+    const response = await set(value);
+    if (response.error) throw new Error(response.error.message);
+    session.options = response.result.configOptions;
+  }
+  return sent;
+}
+
+for (const legacy of [false, true]) test((legacy ? "升级前无指纹旧会话" : "新会话") + "宿主比较后下发同值 Neon 高，未选择时不发送", async t => {
+  const model = WEB_MODEL + "-neon";
+  const initial = await webSession(t, model, { WEB_LEVEL: "high" });
+  if (legacy) {
+    initial.agent.stdin.end();
+    await once(initial.agent, "exit");
+  }
+  const session = legacy ? await webSession(t, model, { WEB_LEVEL: "high" }, initial) : initial;
+  assert.match((await session.prompt()).error.message, /重新选择模型/);
+  assert.equal(await exists(session.prompts), false);
+  const option = session.options.find(c => c.id === "model");
+  assert.equal(option.currentValue, option.options.find(o => o._meta?.coda?.default).value);
+  assert.equal(session.options.some(c => c.id === "thinking"), false);
+  assert.match((await session.effort("high")).error.message, /先选择模型/);
+  assert.deepEqual(await configure(session, model, "high"), ["model", "thinking"]);
+  assert.equal(session.options.find(c => c.id === "thinking").currentValue, "high");
+  assert.match((await session.prompt()).error.message, /自动重连只恢复连接/);
+  assert.equal(await readFile(session.prompts, "utf8"), WEB_CHAT + "\n");
 });

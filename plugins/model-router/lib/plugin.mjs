@@ -88,8 +88,7 @@ export class ModelRouter {
         this.log(`本机逻辑模型服务 ${id}：${handle.name}（监听 127.0.0.1:${port}${base}）`);
       }
       await coda.put({ kind: MODELS, key: 'local' }, { spec: { version: 1 } });
-      this.server.webChat = new WebChat(coda, port);
-      this.disposables.push(this.server.webChat);
+      this.server.webChat = new WebChat(coda, port, this.localMachine());
       await this.server.webChat.start();
       this.metadata.begin();
       this.scheduleMachines();
@@ -149,10 +148,15 @@ export class ModelRouter {
       try {
         const before = this.offlineMachines();
         this.machineRecords = new Map((await this.coda.list(MACHINE)).map(record => [record.id, record]));
+        this.server.webChat?.updateMachine(this.localMachine());
         if (this.offlineMachines() !== before) { this.merge(); this.metadata.sync(); this.revise(); }
       } catch (error) { this.log(`重读机器记录失败：${message(error)}`); }
       if (!this.stopped) this.scheduleMachines();
     }, this.machineRefreshMs);
+  }
+
+  localMachine() {
+    return [...this.machineRecords.values()].find(record => record.local);
   }
 
   offlineMachines() {
@@ -162,6 +166,7 @@ export class ModelRouter {
   // 机器上线或下线：Source 叶子与状态随之变。
   machineChanged({ type, id, entry }) {
     if (type === 'DELETED') this.machineRecords.delete(id); else this.machineRecords.set(id, entry);
+    this.server.webChat?.updateMachine(this.localMachine());
     this.merge();
     this.metadata.sync();
     this.revise();
@@ -253,6 +258,7 @@ export class ModelRouter {
     this.stopped = true;
     this.timers.clear(this.retry); this.retry = null;
     this.timers.clear(this.machineTimer); this.machineTimer = null;
+    this.server?.webChat?.dispose();
     this.metadata?.stop();
     for (const { handle } of this.handles.values()) handle.dispose();
     this.handles.clear();

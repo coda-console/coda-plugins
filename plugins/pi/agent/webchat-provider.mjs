@@ -17,7 +17,7 @@ function streamSimple(model, context, options) {
         if (overflow || isRetryableAssistantError(event.error)) {
           const errorMessage = overflow
             ? '本机网页 Chat 输入过长，未自动压缩或重发。请缩短输入或减少工具返回的内容。'
-            : '本机网页 Chat 请求中断，未自动重发。请检查 Gemini Bridge 的网页连接。';
+            : '本机网页 Chat 请求中断，未自动重发。自动重连只恢复连接，结果不明时请勿重发消息或工具调用。';
           yield { ...event, error: { ...event.error, errorMessage } };
           return;
         }
