@@ -76,6 +76,7 @@
 
 做法同 Antigravity：每条差异按 `gaps.json` 的 `rules` 取第一条命中的规则归一个 G，归不到的让体检失败；`uncovered` 只有 G10（离线档两侧是同一个 CLI 二进制）。
 
+- G5 由 `gaps.json` 的 `results` 定：看 `mcp.list-call` 里 `mcp__coda__status` 的实际调用结果（借用侧经回环转发器，本地经后端的 stdio 垫片），报告的 `results` 记两侧各自录到的结果。两侧都录到不是错误的结果才算覆盖，这条结果里的差异先归 G5；任一侧转发失败或没有结果，G5 记「未完成」（`incomplete`），体检失败，不会报「无差异」。
 - 工具声明与工具顺序归 G3，资源类工具的声明与 `mcp.resources` 的结果归 G4；环境说明里延迟加载的工具清单归 G3，`OS Version`（客体内核版本）归 G8。
 - 系统提示里插件和后端为借用会话加的说明、借用会话因为封口少掉的 Skill 指引、auto memory 和 git 署名提醒归 G6。
 - 工具结果按探测归它在目录里覆盖的那个 G（文件归 G1、G2、G7，命令归 G1、G8，终端归 G9，跨轮归 G11）。目录里不覆盖任何 G 的 `command.long-output`、`command.nonzero-exit` 归 G3：它们的差异是 `Bash` 与主控 `bash` 的结果形态与截断方式不同。
@@ -94,3 +95,7 @@ CODA_TEST_CONSISTENCY_OUT=<输出目录> node --test test/plugins/claude/consist
 ## 更新基线
 
 同 Antigravity：棘轮只许「待修」比基线少，按探测、位置、缺失侧和两侧取值整体比。取值里有本机的内容（内核版本、用户组、`/etc/hosts` 等），换一台机器先在那台机器上重生成基线。修掉一些差异后，或审过确实要接受新的差异时，用输出目录里的 `report.json`、`report.md` 替换 `baseline/` 下的同名文件，随改动一起评审。
+
+报告只把本次运行自己建的临时目录（`claude-consistency-<tmp>` 等整条路径）写成 `<TMPDIR>/…`。Claude Code 后台任务的输出固定在 `/tmp/claude-<uid>/…`（本地入口不传 `TMPDIR`），它原样留在报告里：`TMPDIR=/tmp` 时也不会被当成本次的临时目录换掉，棘轮不误报。
+
+改名、删除探测的路径单引号括起，每轮发出前核对都在本次运行自己的目录里，见 [Antigravity 的说明](../../antigravity/consistency/README.md#改名与删除)。

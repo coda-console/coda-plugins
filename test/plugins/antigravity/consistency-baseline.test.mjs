@@ -2,14 +2,27 @@
 // made and held to with, without HVF: every gap G1–G11 has an entry whose status is that of the differences attributed to it, an
 // uncovered one says why, and the ratchet lets only fewer 「待修」 by.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { annotate, attribute, baselineHolds, GAPS, ratchet, settle } from '../consistency.mjs';
+import { annotate, attribute, baselineHolds, GAPS, movesConfined, ratchet, settle } from '../consistency.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL(`./consistency/${name}`, import.meta.url)));
 
 test('基线报告对 G1–G11 各有条目，状态取自归给它的差异，未覆盖的写明原因，Markdown 与 JSON 同出', () => {
   baselineHolds(new URL('./consistency/', import.meta.url));
+});
+
+test('改名、删除探测：路径引号括起、只动本次运行目录里的夹具；越出本次运行目录时拒绝执行', async () => {
+  await movesConfined(new URL('./consistency/', import.meta.url));
+});
+
+test('tty 探测只报设备种类，不报本次分到的伪终端编号：编号不同输出相同，not a tty 与退出码照旧', () => {
+  const { CommandLine } = read('mapping.json').probes['terminal.tty'].steps[0].args;
+  const tty = fake => spawnSync('/bin/sh', ['-c', `tty() { ${fake}; }; ${CommandLine}`], { encoding: 'utf8' });
+  assert.deepEqual(['echo /dev/ttys000', 'echo /dev/ttys017', 'echo "not a tty"; return 1'].map(fake => tty(fake)).map(({ stdout, status }) => [stdout, status]),
+    [['/dev/ttys\n', 0], ['/dev/ttys\n', 0], ['not a tty\n', 1]]);
+  assert.doesNotMatch(readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), /\/dev\/tty[a-z]*\d/);
 });
 
 test('棘轮：按探测、位置、缺失侧与两侧取值整体比，待修只许比基线少', () => {

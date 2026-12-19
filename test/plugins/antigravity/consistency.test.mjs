@@ -57,7 +57,7 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
         () => ({ protocolVersion: 1, clientCapabilities: kit.clientCapabilities() }),
         (method, extra) => ({ cwd: machine.checkout, mcpServers: [machine.localCoda], ...extra }), async () => kit.native, undefined,
         (connection, sessionId) => connection.ask('session/set_mode', { sessionId, modeId: 'full' }));
-      return { vars: { root: machine.checkout, home: scratch }, ephemeral: [...ephemeral, session.sessionId], turn: session.turn,
+      return { vars: { root: machine.checkout, home: scratch }, roots: [scratch], ephemeral: [...ephemeral, session.sessionId], turn: session.turn,
         async close() { await session.connection().close(); endLoop(scratch); } };
     },
   };
@@ -88,7 +88,7 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
         const connection = session.connection(), { code } = await connection.close();
         assert.equal(code, 0, connection.log());
       };
-      return { vars: { root: machine.checkout, home: scratch },
+      return { vars: { root: machine.checkout, home: scratch }, roots: [scratch, lender],
         ephemeral: [...ephemeral, basename(lender).slice('agy-consistency-lender-'.length), session.sessionId],
         // A failed turn (as a session/load refused) ends the entry non-zero: close still ends it and the loop, and the turn's error stands.
         ...settle({ async turn(name, { probe, index }) {

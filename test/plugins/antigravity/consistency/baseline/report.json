@@ -22643,7 +22643,7 @@
         "local": 6,
         "borrowed": 6
       },
-      "local": "/dev/ttys000\r",
+      "local": "/dev/ttys\r",
       "borrowed": "not a tty",
       "class": "fix",
       "repeats": 27,

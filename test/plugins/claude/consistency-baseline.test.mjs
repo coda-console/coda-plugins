@@ -4,12 +4,55 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { attribute, baselineHolds } from '../consistency.mjs';
+import { annotate, attribute, baselineHolds, called, movesConfined, ratchet, redact } from '../consistency.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL(`./consistency/${name}`, import.meta.url)));
 
 test('基线报告对 G1–G11 各有条目，状态取自归给它的差异，未覆盖的写明原因，Markdown 与 JSON 同出', () => {
   baselineHolds(new URL('./consistency/', import.meta.url));
+});
+
+test('改名、删除探测：路径引号括起、只动本次运行目录里的夹具；越出本次运行目录时拒绝执行', async () => {
+  await movesConfined(new URL('./consistency/', import.meta.url));
+});
+
+test('脱敏只换本次运行自己的临时根：系统临时目录里 Claude 后台任务的固定路径不动，换一个 TMPDIR 同一份报告照样过棘轮', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8');
+  assert.match(committed, /"local": "[^"]*\/private\/tmp\/claude-\d+\/<tmp>\/<tmp>\/tasks\//);
+  for (const tmp of ['/private/tmp', '/private/var/folders/ab/cd_ef/T']) {
+    const written = redact(committed.replaceAll('<TMPDIR>', tmp), [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`]);
+    assert.deepEqual(ratchet(JSON.parse(committed), JSON.parse(written)), [], tmp);
+    assert.equal(written, committed, tmp);
+  }
+});
+
+test('G5 取自 mcp__coda__status 的实际调用结果：借用侧转发失败或缺结果时是未完成，结果里的差异归 G5，不报无差异', () => {
+  const report = read('baseline/report.json'), gaps = read('gaps.json');
+  // A side's mcp.list-call: the request carrying the status call's result as its last message, or none.
+  const recording = status => ({ exchanges: status ? [{ kind: 'turn', script: 'mcp.list-call', step: 2,
+    view: { messages: [{ role: 'user', parts: [{ type: 'text', text: 'coda-step:mcp.list-call' }] }, { role: 'user', parts: [{ type: 'result', name: 'mcp__coda__status', ...status }] }] } }] : [] });
+  const ok = { content: [{ type: 'text', text: '{"now":"<time>Z","children":[]}' }], isError: false };
+  const failed = { content: 'MCP error -32000: Connection closed', isError: true };
+  const item = (path, local, borrowed) => ({ probe: 'mcp.list-call', category: 'mcp', request: 'mcp.list-call#2', path, local, borrowed, repeats: 1, class: 'fix' });
+  const forwarded = [item('/messages/1/parts/0/content', ok.content, failed.content), item('/messages/1/parts/0/isError', false, true)];
+  const run = (local, borrowed, extra = []) => {
+    const results = called({ local: recording(local), borrowed: recording(borrowed) }, gaps.results);
+    const attributed = attribute({ ...report, results, differences: [...report.differences, ...extra] }, gaps);
+    const row = gap => attributed.coverage.find(row => row.gap === gap);
+    return { results, g5: row('G5'), g3: row('G3').fix, gaps: attributed.differences.slice(report.differences.length).map(item => item.gap),
+      md: annotate(attributed, '', gaps.notes).markdown };
+  };
+  const baseline = report.coverage.find(row => row.gap === 'G5');
+  assert.deepEqual(run(ok, ok).g5, baseline);
+  assert.deepEqual(run(ok, ok).results.G5.borrowed, { result: 'ok', request: 'mcp.list-call#2', at: '/messages/1' });
+  // The borrowed side's forwarder fails: the differences in its result are G5's, not G3's, and G5 is not done.
+  const broken = run(ok, failed, forwarded);
+  assert.equal(broken.results.G5.borrowed.result, 'error');
+  assert.deepEqual([broken.gaps, broken.g5.status, broken.g5.fix, broken.g3], [['G5', 'G5'], 'incomplete', 2, run(ok, ok).g3]);
+  assert.match(broken.md, /^\| G5 \| 未完成 \|/m);
+  // No result on the borrowed side, or the same failure on both (no difference at all): never 「无差异」.
+  assert.deepEqual([run(ok, null).results.G5.borrowed, run(ok, null).g5.status], [{ result: 'missing' }, 'incomplete']);
+  assert.equal(run(failed, failed).g5.status, 'incomplete');
 });
 
 test('映射：跨轮探测是两轮，存盘恢复标为不适用并写明原因，用到的工具都是录到的工具声明里的', () => {

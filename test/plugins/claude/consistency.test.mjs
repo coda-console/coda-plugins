@@ -111,7 +111,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
         (connection, sessionId) => connection.ask('session/set_mode', { sessionId, modeId: contributes.agents[0].modes.full }));
       let turns = 0;
       ephemeral.push(session.sessionId);
-      return warmed({ vars: { root: machine.checkout, home: scratch }, ephemeral, ports: [gate.port],
+      return warmed({ vars: { root: machine.checkout, home: scratch }, roots: [scratch], ephemeral, ports: [gate.port],
         async turn(name) { await session.turn(name); await gate.titled(++turns); },
         async close() {
           await session.connection().close();
@@ -156,7 +156,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
         assert.equal(code, 0, connection.log());
       };
       ephemeral.push(basename(lender).slice(LENDER.length), session.sessionId);
-      return warmed({ vars: { root: machine.checkout, home: scratch }, ephemeral,
+      return warmed({ vars: { root: machine.checkout, home: scratch }, roots: [scratch, lender], ephemeral,
         ...settle({ async turn(name) {
           await session.turn(name);
           for (let i = 0; await ended() < turns; i++) {

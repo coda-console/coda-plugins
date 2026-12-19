@@ -4,12 +4,12 @@
 // and what both sides of every agent are run with: the tools loaded, a project machine, an ACP session opened as the backend opens
 // one, the sandbox of the local side, and the run of both sides twice, compared, reported and held to the baseline.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { createInterface } from 'node:readline';
 import { backendProject } from './lend-backend.mjs';
 
@@ -54,16 +54,37 @@ function matcher(match) {
     && (!either || either.test(text(item.local)) || either.test(text(item.borrowed))) && (!match.only || ONLY[match.only](item.local, item.borrowed));
 }
 
+// What each side got back from the tool call a gap is shown by (gaps.json `results`: { G<n>: { probe, tool } }), as the report's
+// `results`: per side `ok` (a result that is no error) or `error`, with the request carrying it as the report names requests
+// (`request`) and the message it is in (`at`); or `missing`, none recorded.
+export function called(runs, results) {
+  const got = ({ exchanges }, { probe, tool }) => {
+    for (const { kind, script, step, view } of exchanges) {
+      if (kind !== 'turn' || script?.split('/')[0] !== probe) continue;
+      const part = view.messages.at(-1)?.parts?.find(part => part.type === 'result' && part.name === tool);
+      if (part) return { result: part.isError ? 'error' : 'ok', request: `${script}#${step}`, at: `/messages/${view.messages.length - 1}` };
+    }
+    return { result: 'missing' };
+  };
+  return Object.fromEntries(Object.entries(results).map(([gap, spec]) => [gap, { ...spec, local: got(runs.local, spec), borrowed: got(runs.borrowed, spec) }]));
+}
+
 // The report with each difference's gap (`gap`, the first of `rules` — `[{ gap, match }]` — it matches) and the coverage table made
 // of those: a gap that no probe ran, or that `uncovered` names (a gap the probes that ran cannot show, as a scenario the offline run
 // has not), is `uncovered`; else `differs` with differences of its own, `same` without; `fix` and `boundary` count its own only.
+// A gap `results` names is shown by a tool call's result (the report's `results`, as `called` finds them): the differences in that
+// result are its own before any rule, and unless both sides got a result that is no error it is `incomplete`, never `same`.
 // A difference no rule takes, or one taken for an uncovered gap, throws: no difference is left out of the table.
-export function attribute(report, { rules, uncovered = [] }) {
+export function attribute(report, { rules, uncovered = [], results = {} }) {
   const tests = rules.map(rule => {
     if (!GAPS.includes(rule.gap)) throw new Error(`归属规则的 gap 须是 G1–G11：${rule.gap}`);
     return { gap: rule.gap, test: matcher(rule.match) };
   });
-  const differences = report.differences.map(item => ({ ...item, gap: tests.find(rule => rule.test(item))?.gap ?? null }));
+  const shown = item => Object.keys(results).find(gap => ['local', 'borrowed'].some(side => {
+    const { request, at } = report.results?.[gap]?.[side] ?? {};
+    return request === item.request && (item.path === at || item.path.startsWith(at + '/'));
+  }));
+  const differences = report.differences.map(item => ({ ...item, gap: shown(item) ?? tests.find(rule => rule.test(item))?.gap ?? null }));
   const lost = differences.filter(item => !item.gap);
   if (lost.length) throw new Error(`${lost.length} 条差异归不到任何 G，例如：${lost.slice(0, 5).map(item => `${item.probe} ${item.path}`).join('；')}`);
   const coverage = report.coverage.map(row => {
@@ -73,7 +94,8 @@ export function attribute(report, { rules, uncovered = [] }) {
       if (own.length) throw new Error(`${row.gap} 未覆盖，却有 ${own.length} 条差异归给它`);
       return { ...row, covered: [], status: 'uncovered', fix: 0, boundary: 0 };
     }
-    return { ...row, status: own.length ? 'differs' : 'same', fix, boundary };
+    const done = !results[row.gap] || ['local', 'borrowed'].every(side => report.results?.[row.gap]?.[side]?.result === 'ok');
+    return { ...row, status: !done ? 'incomplete' : own.length ? 'differs' : 'same', fix, boundary };
   });
   return { ...report, coverage, differences };
 }
@@ -83,7 +105,7 @@ export function attribute(report, { rules, uncovered = [] }) {
 export function annotate(report, md, notes) {
   const lacking = report.coverage.filter(row => row.status === 'uncovered' && !notes[row.gap]).map(row => row.gap);
   if (lacking.length) throw new Error(`未覆盖却没有说明：${lacking.join('、')}`);
-  const STATUS = { same: '无差异', differs: '观察到差异', uncovered: '未覆盖' };
+  const STATUS = { same: '无差异', differs: '观察到差异', uncovered: '未覆盖', incomplete: '未完成' };
   const lines = ['', '## G1–G11 说明（插件侧）', '', '| 差距 | 观察 | 说明 |', '| --- | --- | --- |',
     ...report.coverage.map(row => `| ${row.gap} | ${STATUS[row.status]}${row.status === 'differs' ? `（待修 ${row.fix}，边界 ${row.boundary}）` : ''} | ${(notes[row.gap] ?? '—').replace(/\|/g, '\\|').replace(/\n/g, ' ')} |`)];
   return { report: { ...report, gapNotes: Object.fromEntries(GAPS.filter(gap => notes[gap]).map(gap => [gap, notes[gap]])) }, markdown: md + lines.join('\n') + '\n' };
@@ -120,11 +142,82 @@ export function settle({ turn, end, cleanup }) {
   };
 }
 
-// A report as committed (JSON or Markdown text): this machine's temporary directory, host name and user name written as
-// `<TMPDIR>`, `<hostname>`, `<user>`. The ratchet compares the report of a run redacted the same way.
-export function redact(text) {
-  const user = userInfo().username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replaceAll(realpathSync(tmpdir()), '<TMPDIR>').replaceAll(hostname(), '<hostname>').replace(new RegExp(`\\b${user}\\b`, 'g'), '<user>');
+// A report as committed (JSON or Markdown text): this run's own temporary directories (`roots`, as the report writes them) as
+// `<TMPDIR>/<name>` where a whole path is one of them or in one (another path in the system's temporary directory, as Claude Code's
+// own /tmp/claude-<uid>, stays as it is), host name and user name as `<hostname>`, `<user>`. The ratchet compares the report of a
+// run redacted the same way.
+export function redact(text, roots) {
+  const literal = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const root of new Set(roots)) text = text.replace(new RegExp(`(?<![\\w.~/-])${literal(root)}(?![\\w.-])`, 'g'), `<TMPDIR>/${basename(root)}`);
+  return text.replaceAll(hostname(), '<hostname>').replace(new RegExp(`\\b${literal(userInfo().username)}\\b`, 'g'), '<user>');
+}
+
+// The probes that move or remove files: every path their commands name must be in a directory this run made for itself, else they
+// could move or remove a file of anything else.
+const MOVES = ['file.workspace-rename', 'file.workspace-delete'];
+
+// One step of such a probe as the recorder sends it (a call, or calls made at once): its command `mv` or `rm`, `--` and each path
+// single-quoted (one argument whatever it holds), each path absolute, without `.` or `..`, its directory (real path) within one of
+// `roots`. Throws, saying which, else.
+export function confined(step, roots) {
+  for (const { args } of [step].flat(Infinity)) {
+    const command = args.command ?? args.CommandLine;
+    if (command === undefined) continue;
+    const operands = command.match(/^(?:mv|rm) --((?: '[^']*')+)$/)?.[1];
+    assert.ok(operands, `改名、删除探测的命令须是 mv 或 rm、-- 和单引号括起的路径：${command}`);
+    for (const [, path] of operands.matchAll(/'([^']*)'/g)) {
+      let dir = null;
+      try { dir = realpathSync(dirname(path)); } catch {}
+      assert.ok(isAbsolute(path) && normalize(path) === path && roots.some(root => dir === root || dir?.startsWith(root + '/')),
+        `${path} 不在本次运行的目录（${roots.join('、')}）里，拒绝执行`);
+    }
+  }
+}
+
+// `side` whose sessions check each turn of a probe that moves or removes files before it is run: its steps as `fill(vars)` gives
+// the recorder's script for the session's `vars`, confined to the session's `roots` (the directories its run made for itself).
+export const guarded = (side, fill) => ({ ...side, async open(options) {
+  const session = await side.open(options), steps = fill(session.vars);
+  return { ...session, async turn(name, info) {
+    if (MOVES.includes(info.probe)) confined(steps[name], session.roots);
+    return session.turn(name, info);
+  } };
+} });
+
+// The rename and delete probes of an agent's mapping (`assets`: mapping.json), run as a side runs them, each command in a shell:
+// in a run's directory with a space in its path, beside a file named as its first word, they move and remove only the fixtures;
+// with the checkout outside the run's directories they are refused before they run, and nothing is touched.
+export async function movesConfined(assets) {
+  const { probes } = JSON.parse(readFileSync(new URL('mapping.json', assets)));
+  const SUBJECT = { 'file.workspace-rename': '${root}/consistency/rename.txt', 'file.workspace-delete': '${root}/consistency/delete.txt' };
+  const fill = vars => Object.fromEntries(MOVES.map(id => [id, JSON.parse(JSON.stringify(probes[id].steps).replaceAll('${subject}', SUBJECT[id])
+    .replace(/\$\{(\w+)\}/g, (_, name) => vars[name]))]));
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'consistency-moves-')));
+  try {
+    const decoy = join(base, 'build'), scratch = join(base, 'build cache'), outside = join(base, 'outside');
+    await writeFile(decoy, 'not the probe\'s\n');
+    for (const root of [join(scratch, 'checkout'), join(outside, 'checkout')]) {
+      await mkdir(join(root, 'consistency'), { recursive: true });
+      for (const name of ['rename.txt', 'delete.txt']) await writeFile(join(root, 'consistency', name), name);
+    }
+    const ran = [];
+    const side = root => ({ open: async () => ({ vars: { root }, roots: [scratch], async turn(name) {
+      ran.push(name);
+      for (const { args } of fill({ root })[name].flat(Infinity)) if (args.command ?? args.CommandLine) spawnSync('/bin/sh', ['-c', args.command ?? args.CommandLine]);
+    } }) });
+    const run = async root => {
+      const session = await guarded(side(root), fill).open({});
+      for (const probe of MOVES) await session.turn(probe, { probe, index: 0, turns: 1 });
+    };
+    const left = root => ['rename.txt', 'renamed.txt', 'delete.txt'].map(name => existsSync(join(root, 'consistency', name)));
+    await run(join(scratch, 'checkout'));
+    assert.deepEqual([ran, left(join(scratch, 'checkout'))], [MOVES, [false, true, false]]);
+    assert.equal(readFileSync(decoy, 'utf8'), 'not the probe\'s\n');
+    await assert.rejects(run(join(outside, 'checkout')), /不在本次运行的目录.*拒绝执行/);
+    assert.deepEqual([ran, left(join(outside, 'checkout'))], [MOVES, [true, false, true]]);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 }
 
 // What a run uses: agent-layer's lend/consistency (CODA_TEST_AGENT_LAYER), and the backend's own code (CODA_TEST_CODA_BACKEND) for
@@ -132,12 +225,12 @@ export function redact(text) {
 export async function toolkit() {
   const from = path => import(join(process.env.CODA_TEST_AGENT_LAYER, 'lend/consistency', path));
   const backend = path => import(join(process.env.CODA_TEST_CODA_BACKEND, 'src', path));
-  const [{ record, writeFixtures }, { compare, loadBoundaries }, { builtinRules, loadRules }, { builtinCatalog, plan }, { trigger }, { markdown },
+  const [{ record, writeFixtures }, { compare, loadBoundaries }, { builtinRules, loadRules, normalize }, { builtinCatalog, plan, script }, { trigger }, { markdown },
     { sessionInstructions }, { borrowedWorkspaceContext }, { clientCapabilities, instructionsBlock, systemPrompt, takesInstructions }] = await Promise.all([
     from('run.mjs'), from('compare.mjs'), from('normalize.mjs'), from('plan.mjs'), from('recorder.mjs'), from('report.mjs'),
     backend('components/session-config/client-instructions.mjs'), backend('components/session-config/borrowed-workspace-context.mjs'),
     backend('domain/agent-protocol.mjs')]);
-  return { record, writeFixtures, compare, loadBoundaries, builtinRules, loadRules, builtinCatalog, plan, trigger, markdown,
+  return { record, writeFixtures, compare, loadBoundaries, builtinRules, loadRules, normalize, builtinCatalog, plan, script, trigger, markdown,
     borrowedWorkspaceContext, clientCapabilities, instructionsBlock, systemPrompt, takesInstructions, native: sessionInstructions('') };
 }
 
@@ -264,9 +357,12 @@ export async function check(t, kit, { assets, local, lent, meta, normalize = [] 
   const asset = name => JSON.parse(readFileSync(new URL(name, assets)));
   const catalog = kit.builtinCatalog(), rules = kit.loadRules(kit.builtinRules(), ...normalize.map(asset)), probes = kit.plan(catalog, asset('mapping.json'));
   const timing = {};
+  // Each run with the directories its side's session made for itself (`roots`), its turns that move or remove files checked to
+  // stay in them.
   const timed = async (name, side) => {
-    const start = Date.now();
-    try { return await kit.record(side, probes); } finally { timing[name] = Date.now() - start; }
+    const start = Date.now(), roots = [];
+    const opening = { ...side, async open(options) { const session = await side.open(options); roots.push(...session.roots); return session; } };
+    try { return { ...await kit.record(guarded(opening, vars => kit.script(probes, vars)), probes), roots }; } finally { timing[name] = Date.now() - start; }
   };
   const runs = { local: await timed('local', local), localAgain: await timed('local again', local),
     borrowed: await timed('lent', lent), borrowedAgain: await timed('lent again', lent) };
@@ -285,14 +381,18 @@ export async function check(t, kit, { assets, local, lent, meta, normalize = [] 
     boundaries: kit.loadBoundaries(asset('boundaries.json')), meta: { local: local.name, borrowed: lent.name, ...meta } });
   assert.deepEqual(compared.coverage.map(row => row.gap), GAPS);
   assert.deepEqual(compared.probes.filter(row => row.status === 'incomplete').map(row => row.id), []);
-  // Each difference under the gap it shows, the coverage table of those (gaps.json), the same in JSON and Markdown.
-  const gaps = asset('gaps.json'), attributed = attribute(compared, gaps);
+  // Each difference under the gap it shows, the coverage table of those (gaps.json), the same in JSON and Markdown; a gap shown by
+  // a tool call's result as both sides got it.
+  const gaps = asset('gaps.json'), attributed = attribute(gaps.results ? { ...compared, results: called(runs, gaps.results) } : compared, gaps);
   const { report, markdown: md } = annotate(attributed, kit.markdown(attributed), gaps.notes);
-  const written = redact(JSON.stringify(report, null, 2) + '\n');
+  // The runs' own temporary directories as the report writes them, each normalized as its run is.
+  const roots = Object.values(runs).flatMap(run => run.roots.map(root => kit.normalize(root, rules, run)));
+  const written = redact(JSON.stringify(report, null, 2) + '\n', roots);
   if (out) {
     await writeFile(join(out, 'report.json'), written);
-    await writeFile(join(out, 'report.md'), redact(md));
+    await writeFile(join(out, 'report.md'), redact(md, roots));
   }
+  assert.deepEqual(report.coverage.filter(row => row.status === 'incomplete').map(row => row.gap), [], '有差距没录到两侧成功的调用结果（未完成）');
   t.diagnostic(JSON.stringify({ timing, totals: report.totals, coverage: report.coverage.map(row => `${row.gap}:${row.status}`) }));
   // 「待修」 only fewer than the baseline's, never more (baseline/report.json).
   assert.deepEqual(ratchet(asset('baseline/report.json'), JSON.parse(written)), [], '待修比基线多：修好后重跑或审过后更新基线');

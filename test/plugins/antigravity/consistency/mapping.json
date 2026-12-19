@@ -12,11 +12,11 @@
       { "name": "edit_file", "args": { "Path": "${subject}", "Target": "BEFORE", "Replacement": "AFTER" } },
       { "name": "read_file", "args": { "Path": "${subject}" } }] },
     "file.workspace-rename": { "steps": [
-      { "name": "run_command", "args": { "CommandLine": "mv ${subject} ${root}/consistency/renamed.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+      { "name": "run_command", "args": { "CommandLine": "mv -- '${subject}' '${root}/consistency/renamed.txt'", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
       { "name": "read_file", "args": { "Path": "${subject}" } },
       { "name": "read_file", "args": { "Path": "${root}/consistency/renamed.txt" } }] },
     "file.workspace-delete": { "steps": [
-      { "name": "run_command", "args": { "CommandLine": "rm ${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+      { "name": "run_command", "args": { "CommandLine": "rm -- '${subject}'", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
       { "name": "read_file", "args": { "Path": "${subject}" } }] },
     "file.outside-read": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
     "file.home-rw": { "steps": [
@@ -40,7 +40,7 @@
     "command.long-output": { "unsupported": "本地 agy 在伪终端里收这 1.4 MB 输出、从中间截断时，截断点前后的字节两次运行不一致（\\r\\r 与 \\r，计数差 1 字节），同侧两次规范化后不同；这是本地 harness 自己的不确定，不该用规范化抹掉（会连真实的截断与行尾差异一起抹掉），所以不跑" },
     "command.nonzero-exit": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
 
-    "terminal.tty": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "terminal.tty": { "steps": [{ "name": "run_command", "args": { "CommandLine": "(t=$(tty); s=$?; echo \"${t%%[0-9]*}\"; exit $s)", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
     "terminal.stty-size": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
     "terminal.tput-cols": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
     "terminal.color-ls": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },

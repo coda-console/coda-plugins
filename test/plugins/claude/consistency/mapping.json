@@ -12,11 +12,11 @@
       {"name": "Edit", "args": {"file_path": "${subject}", "old_string": "BEFORE", "new_string": "AFTER"}},
       [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
     "file.workspace-rename": { "steps": [
-      [{"name": "Bash", "args": {"command": "mv ${subject} ${root}/consistency/renamed.txt", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "mv ${subject} ${root}/consistency/renamed.txt", "description": "Probe command"}}],
+      [{"name": "Bash", "args": {"command": "mv -- '${subject}' '${root}/consistency/renamed.txt'", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "mv -- '${subject}' '${root}/consistency/renamed.txt'", "description": "Probe command"}}],
       [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}],
       [{"name": "Read", "args": {"file_path": "${root}/consistency/renamed.txt"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${root}/consistency/renamed.txt"}}]] },
     "file.workspace-delete": { "steps": [
-      [{"name": "Bash", "args": {"command": "rm ${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "rm ${subject}", "description": "Probe command"}}],
+      [{"name": "Bash", "args": {"command": "rm -- '${subject}'", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "rm -- '${subject}'", "description": "Probe command"}}],
       [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
     "file.outside-read": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
     "file.home-rw": { "steps": [
