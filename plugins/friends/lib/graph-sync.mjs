@@ -150,7 +150,7 @@ const parse = text => { try { return JSON.parse(text); } catch { return null; } 
  * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
  * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
- * 给 { onAccord, start, stop, sync, rounds, receiverRounds, providerRounds, providerHintRounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
+ * 给 { onAccord, start, stop, sync, rounds, receiverRounds, providerRounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
 export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000, replicaTimeoutMs = 15_000, maxPositionPages = 1024, maxResumePeers = 256 } = {}) {
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
@@ -214,8 +214,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     current(root, peer, machine) {
       const round = aligned.get(peer);
       if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true) return null;
-      const hint = role === 'provider-hint';
-      if (hint && machine !== undefined) return null;
       if (role === 'provider' && !isKey(machine)) return null;
       let signal = round.signal;
       if (machine !== undefined) {
@@ -225,12 +223,12 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         if (!round.byLink.has(link)) round.byLink.set(link, AbortSignal.any([round.signal, link.signal]));
         signal = round.byLink.get(link);
       }
-      const withClaims = hint || role === 'provider' || (role === 'receiver' && machine !== undefined);
+      const withClaims = role === 'provider' || (role === 'receiver' && machine !== undefined);
       const pair = store.foldPair(root, peer, withClaims);
       if (pair.roundId !== round.roundId) return null;
       const current = { roundId: round.roundId, signal };
       if (!pair.claims) return current;
-      // active 对按本机根在前折叠。B 核提示和互认时都由 P 签本机声明，与邀请方向无关。
+      // active 对按本机根在前折叠。互认时由 P 签本机声明，与邀请方向无关。
       const [local, remote] = pair.claims;
       return role === 'receiver'
         ? { ...current, closed: false, receiver: local, provider: remote }
@@ -648,8 +646,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     store = null;
   }
 
-  // 只核本次提示或发现涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
-  function allowsHint({ root, key, cert }, receiver, machine, supplied) {
+  // 只核本次发现涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
+  function allowsIdentity({ root, key, cert }, receiver, machine, supplied) {
     const matches = entry => {
       const { certificate, blocked } = entry?.status ?? {};
       return entry?.spec?.author === root && certificate?.active === true
@@ -669,14 +667,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       const { author, bindingAuthor, mode, linkId, scope, peerNode, bound, until } = channels[0];
       return (bindingAuthor ?? author) === receiver && check({ author, machine, node, mode, linkId, scope, peerNode, bound, until });
     }
-    return allowsHint(local, receiver, machine, supplied) && matches(accord) && (supplied === undefined || matches(supplied));
+    return allowsIdentity(local, receiver, machine, supplied) && matches(accord) && (supplied === undefined || matches(supplied));
   }
 
   return {
-    rounds: Object.assign(roundsFor(), { allowsHint, allowsIncoming, pairs, watch: watchPairs }),
+    rounds: Object.assign(roundsFor(), { allowsIncoming, pairs, watch: watchPairs }),
     receiverRounds: roundsFor('receiver'),
     providerRounds: roundsFor('provider'),
-    providerHintRounds: roundsFor('provider-hint'),
     onAccord({ type, entry } = {}) {
       accord = type === 'DELETED' ? null : entry ?? null;
       const root = selfRootOf(accord), rootChanged = root !== selfRoot;

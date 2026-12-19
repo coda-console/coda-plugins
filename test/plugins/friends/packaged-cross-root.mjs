@@ -170,7 +170,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
           probe('start', async () => { registration = await start(api); return {}; });
           probe('failAfterPut', () => start({ ...api, watch() { throw new Error('no watch'); } }));
           probe('fail', () => start({ ...api, stream(kind, name, handler) {
-            if (name === 'hint') throw new Error('interrupted');
+            if (name === 'incoming-discovery') throw new Error('interrupted');
             return api.stream(kind, name, handler);
           } }));
           probe('protocol', () => ({
@@ -203,7 +203,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
           });
           probe('queued', () => queued.promise);
           probe('release', () => { hold = null; release.resolve(); return late; });
-          probe('cancelled', () => candidate.signal.aborted);
+          probe('cancelled', () => candidate.ended);
           probe('expired', token => {
             sources.get(token).abort();
             sources.delete(token);
@@ -222,6 +222,14 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
               return result;
             }
             candidate = gatewayCandidate(row, registration.addressContext(evidence), facts);
+            // Listen, as a host using the candidate does. On Node 24 a composite signal nobody listens to holds its
+            // sources weakly and is read only lazily: once the round's own signal is aborted and collected, reading it
+            // finds nothing aborted.
+            if (candidate) {
+              const held = candidate;
+              held.ended = held.signal.aborted;
+              held.signal.addEventListener('abort', () => { held.ended = true; }, { once: true });
+            }
             return candidate && { id: candidate.id, roundId: candidate.roundId };
           });
         }`);
@@ -705,7 +713,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
     assert.equal(await m.friends.packagedEndpoint(m.channel), m.node);
     m.received = await candidate(m);
     assert.deepEqual(await m.probe('guards', {}), {
-      select: 'forbidden', hint: 'forbidden', 'incoming-discovery': 'forbidden', 'forward-discovery': 'unsupported',
+      select: 'forbidden', 'incoming-discovery': 'unsupported', 'forward-discovery': 'unsupported',
       'incoming-use': 'unsupported', 'forward-use': 'unsupported',
     });
     rejectCandidate(m, m === c ? OUTBOUND : INBOUND);
@@ -1012,7 +1020,7 @@ test('native mutual selection, link on ' + linked + (split ? ', D≠C' : ', D=C'
 for (const legacy of ['C', 'B', 'CB'])
 test('legacy worker ' + legacy + ' cannot enable discovery', t => selection(t, 'C', false, legacy));
 
-test('independent workers relay discover to A: 200, end-to-end verification and refusals', t =>
+test('independent workers relay discover to A as the original bytes: A alone judges it, end to end, and refuses the rest', t =>
   selection(t, 'C', true, '', true));
 
 async function selection(t, linked, split, legacy = '', discover = false) {
@@ -1091,7 +1099,8 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   const verified = t.mock.method(c.service.packagedAccess.wire, 'checkMutualProof');
   const received = t.mock.method(b.service.packagedAccess.wire, 'checkMutualQuery');
   const machines = new Set([c, b, d]);
-  for (const m of machines) m.business.push(t.mock.method(m.service.packagedAccess.wire, 'checkHint'));
+  // Only a gateway gathering holders' answers checks a Located.
+  for (const m of machines) m.business.push(t.mock.method(m.service.packagedAccess.wire, 'checkLocated'));
   const route = (roundId = c.roundId) => ({ v: 1, profile: vectors.profile, r: c.root.author, p: c.friends.boundAuthor(c.channel),
     d: d.key, c: c.key, roundId, nonce: randomBytes(16).toString('hex') });
   const refuse = async (...args) => {
@@ -1246,26 +1255,18 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     const discovery = { ...membership(() => b), current: assert.fail };
     const holder = await isolatedLoader({ host: { profile: DISCOVERY, wire: holderWire }, discovery,
       currentRound: (p, r) => p === b.root.author && r === d.root.author && round });
-    const a = await machine(t, '4', null, b.root, { native: true, start: holder.start, space: providerSpace });
+    // A runs friends, as the pilot requires: B relays only to a member with a holder record and a friends gateway.
+    const a = await machine(t, '4', null, b.root, { start: holder.start, space: providerSpace });
     Object.assign(b.service.packagedAccess, membership(() => a));
+    await a.register();
     await pair(a, b, 'provider');
     await listed(a, b.root);
     await until(async () => {
       await b.service.recordDirectoryHost.follow();
-      return b.service.protocolCalls.mirror.resolve({ kind: records.host.name, id: a.id }).owner === a.id;
-    }, 'holder record on B');
-    // B's hint directory lives in its worker process. Hand B's host one offer A really signed for this round.
-    const lease = new AbortController();
-    t.after(() => lease.abort());
-    const offer = () => {
-      const iat = Date.now();
-      const hint = { v: 1, profile: DISCOVERY, r: d.root.author, p: b.root.author, roundId: c.roundId, b: b.key, a: a.key,
-        aCert: a.cert, state: 'offer', iat, exp: iat + 60000 };
-      hint.sig = sign(null, codec.signingBytes('Hint', hint), a.friends.identity.privateKey).toString('hex');
-      return { hint, id: a.id, until: Math.min(hint.exp, b.friends.certInfo().cert.until), signal: lease.signal };
-    };
-    b.service.packagedAccess.locateSource = () => ({ list: () => [], lookup: ({ r, p, roundId, b: gateway }, audience) =>
-      r === d.root.author && p === b.root.author && roundId === c.roundId && gateway === b.key && audience === a.key ? offer() : undefined });
+      return b.service.protocolCalls.mirror.resolve({ kind: records.host.name, id: a.id }).owner === a.id
+        && b.service.directoryRecords.named(b.service.protocols.types.get(KIND).plural, a.record.id).length;
+    }, 'holder and its gateway on B');
+    const spent = t.mock.method(a.service.actionContexts, 'consumeDiscovery');
     const start = streamPath({ kind: records.host.name, id: d.id }, 'start-discovery');
     const make = () => {
       const iat = Date.now();
@@ -1275,15 +1276,14 @@ async function selection(t, linked, split, legacy = '', discover = false) {
       return request;
     };
     const send = request => signedPost(d, start, codec.canonical(request));
-    // B checks the offer that selects A before it opens anything.
-    const offerChecks = b.business.pop();
+    // A judges the discover B relays to it as A's directory record names it: nothing open for R, so nothing signed, and
+    // D hears only unconfirmed.
     const request = make(), response = await send(request);
     const bytes = Buffer.from(await response.arrayBuffer());
-    assert.equal(response.status, 200, bytes.toString());
-    const reply = codec.decode('Reply', bytes);
-    codec.checkReply(reply, request, Date.now());
-    assert.deepEqual(reply.result.data, { items: [], cursor: null });
+    assert.equal(response.status, 409, bytes.toString());
+    assert.deepEqual(codec.decode('Failure', bytes), { v: 1, profile: DISCOVERY, error: 'unconfirmed', effects: 'none' });
     assert.equal(relay.mock.callCount(), 1);
+    assert.deepEqual(spent.mock.calls.map(call => [call.arguments[0].proofId, call.arguments[0].audience]), [[request.proofId, a.key]]);
     const [packet, context] = relay.mock.calls[0].arguments;
     assert.equal(context.sender, b.key);
     assert.deepEqual(packet, owner.mock.calls.at(-1).arguments[0]);
@@ -1294,7 +1294,6 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(decoded.length, 1);
     assert.deepEqual(Buffer.from(decoded[0].arguments[1]), forwarded);
     assert.equal(verified.mock.callCount(), 1); // Only select needed mutual.
-    assert.equal(offerChecks.mock.callCount(), 1);
     for (const m of [b, c]) noDispatch(m);
 
     // Exercise A directly over the same authenticated transport, even past C's replay cache.
@@ -1319,22 +1318,22 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(relay.mock.calls.at(-1).arguments[1].sender, other.key);
     assert.equal(relay.mock.calls.at(-1).error.message, 'binding');
     Object.assign(discovery, membership(() => b));
-    const refusedAtHolder = async () => {
-      const before = relay.mock.callCount();
+    // From D all of these read alike, unconfirmed; only A tells them apart: a blocked person or a closed round is refused
+    // before its proof is spent, a request with nothing open for it after.
+    const judged = async spends => {
+      const before = relay.mock.callCount(), consumed = spent.mock.callCount();
       const response = await send(make());
-      await response.arrayBuffer();
-      assert.notEqual(response.status, 200);
+      assert.deepEqual([response.status, (await response.json()).error], [409, 'unconfirmed']);
       assert.equal(relay.mock.callCount(), before + 1);
       assert.equal(relay.mock.calls.at(-1).error, undefined);
+      assert.equal(spent.mock.callCount(), consumed + spends);
     };
     a.friends.block(d.key);
-    await refusedAtHolder();
+    await judged(0);
     a.friends.unblock(d.key);
-    const restored = await send(make());
-    assert.equal(restored.status, 200);
-    await restored.arrayBuffer();
+    await judged(1);
     round.closed = true;
-    await refusedAtHolder();
+    await judged(0);
     return;
   }
   await ordinaryRecord(c, 'selected');
@@ -1495,11 +1494,12 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assert.equal(d.open.mock.callCount(), 0);
     assert.equal(native.location.pendingCount(d.friends), 0);
 
-    // B ends locate itself: checkArrival, then its proof is spent before any disclosure. This build has no handoff
-    // to the worker in another process, so B answers unsupported there and nothing reaches A or the worker.
+    // A locate is R's question to P: B checks its arrival and passes it on unchanged to each holder of its space it can
+    // ask, spending no proof of its own and signing nothing. This space has none, so B gathers nothing; the worker and
+    // the ledger take no part.
     const iat = Date.now();
     const locate = { ...vectors.locate, r: d.root.author, p: b.root.author, d: d.key, c: c.key, b: b.key,
-      audience: b.key, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
+      audience: b.root.author, roundId: c.roundId, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000 };
     locate.sig = sign(null, codec.signingBytes('Request', locate), d.root.privateKey).toString('hex');
     const before = open.mock.callCount(), checks = verified.mock.callCount(), start = hops.mock.callCount();
     const checked = t.mock.method(d.service.packagedAccess.wire, 'checkRequest');
@@ -1507,13 +1507,17 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     const arrival = t.mock.method(b.service.packagedAccess.wire, 'checkArrival');
     const spent = t.mock.method(b.service.actionContexts, 'consumeDiscovery');
     const answer = t.mock.method(d.service.packagedAccess.wire, 'checkReply');
+    const gathering = t.mock.method(d.service.packagedAccess.wire, 'checkGathered');
     const reply = await signedPost(d, streamPath({ kind: records.host.name, id: d.id }, 'start-discovery'), codec.canonical(locate));
-    assert.equal(reply.status, 501);
-    assert.deepEqual(codec.decode('Failure', Buffer.from(await reply.arrayBuffer())),
-      { v: 1, profile: DISCOVERY, error: 'unsupported', effects: 'none' });
+    assert.equal(reply.status, 200);
+    const gathered = codec.decode('Gathered', Buffer.from(await reply.arrayBuffer()));
+    assert.deepEqual(gathered, { v: 1, profile: DISCOVERY, located: [] });
+    codec.checkGathered(gathered, locate, Date.now());
+    assert.equal(gathering.mock.callCount(), 1);
+    assert.ifError(gathering.mock.calls[0].error);
     assert.equal(arrival.mock.callCount(), 1);
     assert.ifError(arrival.mock.calls[0].error);
-    assert.deepEqual(spent.mock.calls.map(call => [call.arguments[0].proofId, call.arguments[0].audience]), [[locate.proofId, b.key]]);
+    assert.deepEqual(spent.mock.calls, []);
     arrival.mock.restore();
     spent.mock.restore();
     assert.deepEqual(hops.mock.calls.slice(start).map(call => call.arguments[2]), ['select', 'forward-discovery']);
@@ -1535,7 +1539,6 @@ async function selection(t, linked, split, legacy = '', discover = false) {
   for (const m of machines) {
     noDispatch(m);
     m.unchanged();
-    assert.ok(!m.entered.some(path => path.endsWith('/streams/hint')));
     assert.ok(m.arrivals.every(([, , proof, auth]) => proof === undefined && auth === undefined));
   }
   // A signed bare Request on the very same live friend path is neither a mutual challenge nor a Forward: refused before any check.
@@ -1590,7 +1593,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
   const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
   const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
   const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
-  // Another machine of P with a gateway of its own, bound to no machine of R: hints reach it as they reach every gateway of P.
+  // A second holder of P with a gateway of its own, bound to no machine of R and with nothing open for R.
   const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
   const r = c.root, p = b.root, hostKind = records.host.name;
   for (const m of new Set([a, b, c, d])) {
@@ -1616,6 +1619,8 @@ test('production loader and shipped workers: closed by default, one row enabled 
       && b.service.directoryRecords.named(hosts, a.id).length);
     await replicated(a, x, () => a.service.directoryRecords.named(gateways, x.record.id).length
       && x.service.directoryRecords.named(hosts, a.id).length);
+    await replicated(b, x, () => b.service.directoryRecords.named(gateways, x.record.id).length
+      && b.service.directoryRecords.named(hosts, x.id).length);
   }
   for (const m of [c, b]) await openGraph(m);
   await round(c, b);
@@ -1636,10 +1641,11 @@ test('production loader and shipped workers: closed by default, one row enabled 
 
   const nonce = () => randomBytes(16).toString('hex');
   const startPath = streamPath({ kind: hostKind, id: d.id }, 'start-discovery');
+  // A locate is R's question to P; a discover names the one holder it asks.
   const request = (action, changes = {}) => {
     const iat = Date.now();
     const value = { ...vectors[action], r: r.author, p: p.author, roundId: c.roundId, d: d.key, c: c.key, b: b.key,
-      audience: action === 'locate' ? b.key : a.key, requestId: randomUUID(), proofId: nonce(), iat, exp: iat + 30000, ...changes };
+      audience: action === 'locate' ? p.author : a.key, requestId: randomUUID(), proofId: nonce(), iat, exp: iat + 30000, ...changes };
     value.sig = sign(null, codec.signingBytes('Request', value), r.privateKey).toString('hex');
     return value;
   };
@@ -1647,66 +1653,34 @@ test('production loader and shipped workers: closed by default, one row enabled 
     const response = await signedPost(d, startPath, codec.canonical(value), owner);
     return { status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
   };
-  // Every discover that reaches A, over HTTP or handed over locally when A=B, is answered by A's ledger.
+  // Every locate and discover that reaches A, over HTTP or handed over locally when A=B, is answered by A's ledger.
   const acceptDiscovery = a.service.accessGrants.acceptDiscovery;
   const acceptances = t.mock.method(a.service.accessGrants, 'acceptDiscovery');
   const accepted = () => acceptances.mock.callCount();
-  // Each hint B's host hands to its worker, told as it is done: the explicit events the strict checks wait for. While one is
-  // under way the worker may list a hint whose lease the host has not read yet (the first line of its answer), and B then
-  // refuses to sign: a legal transient of the handoff, and the only failure a strict locate takes again.
-  // `handing` tells what runs within a handoff which hint it carries, so an injection below acts on its own handoff only;
-  // `handed` keeps what B's host made of each hint, by its digest (a status, or 'failed').
-  const gatewayHost = b.service.packagedAccess, deliverHint = gatewayHost.deliverHint;
-  const handoffs = { offer: 0, withdraw: 0, started: 0, open: 0, last: null }, handing = new AsyncLocalStorage(), handed = new Map();
-  gatewayHost.deliverHint = async (registration, raw, ...rest) => {
-    const hint = codec.decode('Hint', raw), digest = codec.digest(hint);
-    handoffs.started++;
-    handoffs.open++;
-    try {
-      const result = await handing.run({ digest, state: hint.state }, () => deliverHint(registration, raw, ...rest));
-      handed.set(digest, result.status);
-      if (result.status === 200) {
-        handoffs[hint.state]++;
-        handoffs.last = hint;
-      }
-      return result;
-    } catch (error) {
-      handed.set(digest, 'failed');
-      throw error;
-    } finally { handoffs.open--; }
-  };
-  t.after(() => { gatewayHost.deliverHint = deliverHint; });
-  // What X's worker answers to A's hints its host hands over: [state, status, Failure error or null].
-  const handedAtX = [];
-  if (split) {
-    const otherHost = x.service.packagedAccess, own = otherHost.deliverHint;
-    otherHost.deliverHint = async (registration, raw, ...rest) => {
-      const result = await own(registration, raw, ...rest);
-      handedAtX.push([codec.decode('Hint', raw).state, result.status,
-        result.status === 200 ? null : codec.decode('Failure', result.bytes).error]);
-      return result;
-    };
-    t.after(() => { otherHost.deliverHint = own; });
-  }
+  // A only answers: it opens nothing toward any machine, for a hint, a renewal, a withdrawal or anything else.
+  const fromA = [t.mock.method(a.crossing, 'openStream'), t.mock.method(a.friends, 'openStream')];
+  const askedX = () => x ? x.entered.filter(line => line.includes('/streams/accept-discovery?requestHash=')).length : 0;
   const located = async (value = request('locate')) => {
-    const before = accepted(), started = handoffs.started;
-    let { status, bytes } = await send(value);
-    if (status !== 200 && (handoffs.started !== started || handoffs.open)) {
-      await until(() => !handoffs.open, 'hint handoffs at B done');
-      ({ status, bytes } = await send(value = request('locate')));
-    }
+    const before = accepted(), atX = askedX();
+    const { status, bytes } = await send(value);
     assert.equal(status, 200, bytes.toString());
-    const reply = codec.decode('Reply', bytes);
-    codec.checkReply(reply, value, Date.now());
-    assert.equal(accepted(), before, 'locate opens nothing toward A');
-    return reply.result.data.hints;
+    const gathered = codec.decode('Gathered', bytes);
+    codec.checkGathered(gathered, value, Date.now());
+    // Each holder of P's space B can ask is asked, the one without anything for R too.
+    assert.equal(accepted(), before + 1, 'A judged the locate');
+    if (split) assert.equal(askedX(), atX + 1, 'X judged the locate');
+    return gathered.located;
+  };
+  const unconfirmed = { v: 1, profile: DISCOVERY, error: 'unconfirmed', effects: 'none' };
+  const blind = async () => {
+    const before = accepted(), { status, bytes } = await send(request('discover'));
+    assert.deepEqual([status, codec.decode('Failure', bytes)], [409, unconfirmed]);
+    assert.equal(accepted(), before + 1, 'A judged the discover');
   };
 
-  // Closed by default: no enabled row, no hint, and a discover without a hint opens nothing toward A.
+  // Closed by default: no enabled row, nothing located, and a discover is judged by A and told unconfirmed.
   assert.deepEqual(await located(), []);
-  const blind = await send(request('discover'));
-  assert.notEqual(blind.status, 200);
-  assert.equal(accepted(), 0);
+  await blind();
 
   // One row of A's own ledger, enabled through A's original management path with the facts A holds.
   const rootPath = join(a.service.root, randomUUID());
@@ -1740,29 +1714,12 @@ test('production loader and shipped workers: closed by default, one row enabled 
     assert.equal(ledger.revision, revision);
     activity.reopen();
   }
-  // The first handoff of the hint takes its time at B's host: the worker lists the hint before the host has its lease. The
-  // locate waits for the handoff to be done, then is strict.
-  const pluginHostB = b.service.providers.pluginHost, streamRecord = pluginHostB.streamRecord;
-  const widened = [];
-  const slowed = t.mock.method(pluginHostB, 'streamRecord', async (...args) => {
-    const response = await streamRecord.apply(pluginHostB, args);
-    const carried = handing.getStore();
-    if (!widened.length && carried?.state === 'offer' && args[2] === 'hint' && args[3].method === 'POST') {
-      widened.push(carried.digest);
-      await new Promise(resolve => setTimeout(resolve, 300));
-    }
-    return response;
-  });
-  const offered = handoffs.offer;
   const opened = await json(await manage(true));
   assert.ok(opened.generation);
-  await until(() => handoffs.offer > offered, 'hint handed over at B');
-  slowed.mock.restore();
-  const hints = await located();
-  assert.deepEqual(widened, [codec.digest(hints[0])], 'the handoff widened is that of the hint located');
-  assert.equal(hints.length, 1);
-  assert.equal(hints[0].a, a.key);
-  codec.checkHint(hints[0], { profile: DISCOVERY, r: r.author, p: p.author, roundId: c.roundId, b: b.key, a: a.key }, Date.now());
+  // Located at once, from A's own answer: nothing was registered anywhere for it.
+  const answers = await located();
+  assert.equal(answers.length, 1);
+  assert.deepEqual([answers[0].a, answers[0].aCert], [a.key, a.cert]);
 
   const discover = request('discover');
   const before = accepted();
@@ -1774,306 +1731,109 @@ test('production loader and shipped workers: closed by default, one row enabled 
   assert.deepEqual(reply.result.data.items.map(item => [item.grantId, item.generation, item.name]),
     [[grant.id, opened.generation, '阅读助手']]);
   assert.equal(accepted(), before + 1);
-  let discovered = 1;
 
-  // X is handed A's hint (the pilot hands hints to every gateway of the space) but is bound to no machine of R and aligned
-  // with none: its worker refuses to keep it, and X answers nothing for R. A locate and a discover naming X as B are refused
-  // before anything of them reaches X: no request read there, no proof spent there, nothing signed there, nothing asked of
-  // A's ledger.
+  // X, a second holder of P with nothing for R, is asked every locate and appears in none: nothing of it reaches D. A discover
+  // naming X is unconfirmed, as for any holder that signs nothing. A locate and a discover naming X as B are refused before
+  // anything of them reaches X.
   if (split) {
-    await until(() => handedAtX.length, 'the hint handed to X');
-    assert.deepEqual(handedAtX[0], ['offer', 403, 'forbidden']);
-    assert.ok(handedAtX.every(([, status]) => status !== 200), 'never kept at X');
-    const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery');
-    const signing = t.mock.method(x.service.packagedAccess, 'deliverLocate');
-    const entered = x.entered.length, asked = accepted();
-    assert.notEqual((await send(request('locate', { b: x.key, audience: x.key }))).status, 200, 'locate');
+    const spent = t.mock.method(x.service.actionContexts, 'consumeDiscovery'), atX = askedX();
+    const named = await send(request('discover', { audience: x.key }));
+    assert.deepEqual([named.status, codec.decode('Failure', named.bytes)], [409, unconfirmed]);
+    assert.equal(askedX(), atX + 1);
+    assert.ok(!named.bytes.includes(x.key.slice(8)));
+    const entered = x.entered.length, asked = accepted(), counted = spent.mock.callCount();
+    assert.notEqual((await send(request('locate', { b: x.key }))).status, 200, 'locate');
     assert.notEqual((await send(request('discover', { b: x.key }))).status, 200, 'discover');
     assert.deepEqual(x.entered.slice(entered).filter(line => line.includes('/streams/')), []);
-    assert.deepEqual([spent.mock.callCount(), signing.mock.callCount(), accepted()], [0, 0, asked]);
+    assert.deepEqual([spent.mock.callCount(), accepted()], [counted, asked]);
     spent.mock.restore();
-    signing.mock.restore();
   }
 
-  // A hands B the same signed hint once more, as a rescan of its rounds may: B's worker only acknowledges it, B's host keeps
-  // the lease it took first, and a locate and a discover right after both still find the hint.
-  // `toB`: the route A sends its hints to B by, as A's own sending of the first one took it.
-  let toB;
-  if (split) {
-    const open = a.crossing.openStream, repeated = Promise.withResolvers();
-    const opening = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
-      if (name !== 'hint' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
-      opening.mock.restore();
-      toB = { to, record, options };
-      const bytes = Buffer.from(await new Response(options.body).arrayBuffer());
-      const body = () => Readable.toWeb(Readable.from([bytes]));
-      const response = await open.call(a.crossing, to, record, name, { ...options, body: body() });
-      // The repeat is an exchange of its own, ended here once its acknowledgement is read.
-      const own = new AbortController();
-      (async () => {
-        const again = await open.call(a.crossing, to, record, name, { ...options, body: body(), signal: own.signal });
-        const reader = again.body.getReader();
-        let text = '';
-        while (!text.includes('\n')) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          text += Buffer.from(value).toString();
-        }
-        return { status: again.status, text, hint: codec.decode('Hint', bytes) };
-      })().finally(() => own.abort()).then(repeated.resolve, repeated.reject);
-      return response;
-    });
-    const again = await until(() => repeated.promise, 'the same hint handed over twice');
-    assert.equal(again.status, 200, again.text);
-    assert.equal(codec.decode('HintAck', Buffer.from(again.text.trim())).hintHash, codec.digest(again.hint));
-    const [found] = await located();
-    assert.equal(codec.digest(found), codec.digest(again.hint));
-    const discoverAgain = request('discover'), answered = await send(discoverAgain);
-    assert.equal(answered.status, 200, answered.bytes.toString());
-    codec.checkReply(codec.decode('Reply', answered.bytes), discoverAgain, Date.now());
-    assert.equal(accepted(), before + ++discovered);
-  }
-
-  // A renewal under the same certificate goes on with the lease: a locate B has signed and writes back only after a renewal
-  // came, and a discover A answers only after one, both still finish; each still within its hint's own deadline.
-  if (split) {
-    // The renewal A sends every 30 seconds, sent at the moment the test needs it: the hint B holds, signed again by A's machine
-    // under a later iat, over A's own exchange with B's gateway. B takes it as any renewal under the same certificate.
-    // The hint B lists now, and a renewal of it signed at the moment it is sent; `send` hands it to B as A's exchange does.
-    const held = async () => (await located())[0];
-    const renewalOf = base => {
-      const { sig, ...value } = base, iat = Date.now();
-      Object.assign(value, { iat, exp: iat + 60_000 });
-      value.sig = sign(null, codec.signingBytes('Hint', value), a.service.friends.identity.privateKey).toString('hex');
-      return value;
-    };
-    const handTo = async value => {
-      const own = new AbortController();
-      try {
-        return await a.crossing.openStream(toB.to, toB.record, 'hint', { ...toB.options, signal: own.signal,
-          body: Readable.toWeb(Readable.from([Buffer.from(codec.canonical(value))])) }).then(answer => answer.status, () => 'failed');
-      } finally { own.abort(); }
-    };
-    const renew = async base => {
-      const value = renewalOf(base), digest = codec.digest(value);
-      assert.equal(await handTo(value), 200);
-      await until(() => handed.has(digest), 'the renewal handed over at B');
-      assert.equal(handed.get(digest), 200);
-      return value;
-    };
-    const renewedTo = async value => assert.equal(codec.digest(await held()), codec.digest(value));
-
-    let base = await held(), next;
-    const deliverLocate = gatewayHost.deliverLocate;
-    gatewayHost.deliverLocate = async (...args) => {
-      gatewayHost.deliverLocate = deliverLocate;
-      const result = await deliverLocate(...args);
-      next = await renew(base);
-      return result;
-    };
-    const late = request('locate'), { status, bytes } = await send(late);
-    assert.equal(status, 200, bytes.toString());
-    const reply = codec.decode('Reply', bytes);
-    codec.checkReply(reply, late, Date.now());
-    assert.equal(reply.result.data.hints.length, 1);
-    assert.notEqual(codec.digest(reply.result.data.hints[0]), codec.digest(next), 'the hint it read before the renewal');
-    assert.ok(reply.exp <= reply.result.data.hints[0].exp, 'no later than the hint it carries');
-    await renewedTo(next);
-
-    base = await held();
+  // A locate B is still relaying holds B's drain: a switch closed meanwhile waits until its answer is written. A new exchange
+  // while B is closed is refused before anything of it is relayed.
+  {
+    const { activity } = b.service;
+    if (!activity.snapshot().recovered) activity.markRecovered();
+    const reached = Promise.withResolvers(), held = Promise.withResolvers();
     acceptances.mock.mockImplementationOnce(async (...args) => {
-      next = await renew(base);
+      reached.resolve();
+      await held.promise;
       return acceptDiscovery.apply(a.service.accessGrants, args);
     }, accepted());
-    const across = request('discover'), answered = await send(across);
-    assert.equal(answered.status, 200, answered.bytes.toString());
-    codec.checkReply(codec.decode('Reply', answered.bytes), across, Date.now());
-    assert.equal(accepted(), before + ++discovered);
-    await renewedTo(next);
-
-    // A renewal cut off at B after B's worker took it and before B's host read its answer: the hint the worker now lists
-    // stands on the lease first taken, and a locate and a discover right after find it and use it.
-    // Only the handoff carrying this renewal is cut; any other (A's own renewals go on meanwhile) passes untouched.
-    next = renewalOf(await held());
-    const target = codec.digest(next), cuts = [];
-    const pluginHost = b.service.providers.pluginHost, stream = pluginHost.streamRecord;
-    const cutting = t.mock.method(pluginHost, 'streamRecord', async (...args) => {
-      const response = await stream.apply(pluginHost, args);
-      if (handing.getStore()?.digest !== target || args[2] !== 'hint' || args[3].method !== 'POST') return response;
-      cuts.push(target);
-      await response.body?.cancel();
-      throw new DOMException('cut off', 'AbortError');
-    });
-    assert.notEqual(await handTo(next), 200);
-    await until(() => handed.has(target), 'the cut handoff ended');
-    cutting.mock.restore();
-    assert.deepEqual([cuts.length, handed.get(target)], [1, 'failed'], 'this renewal, and only it, was cut after the worker took it');
-    await renewedTo(next);
-    const afterCut = request('discover'), discovered2 = await send(afterCut);
-    assert.equal(discovered2.status, 200, discovered2.bytes.toString());
-    codec.checkReply(codec.decode('Reply', discovered2.bytes), afterCut, Date.now());
-    assert.equal(accepted(), before + ++discovered);
-  }
-
-  // Renewals and the handoffs that hold hints take no ticket of the maintenance gate: with a hint held and renewed, B stays
-  // idle, closes for a switch, drains and is still clear after another renewal came in while closed.
-  if (split) {
-    const { activity } = b.service, renewals = () => b.entered.filter(line => line.endsWith('/streams/hint')).length;
-    // Startup recovery is the harness's to finish here: what the backend before left was nothing.
-    if (!activity.snapshot().recovered) activity.markRecovered();
-    const before = activity.snapshot(), seen = renewals();
-    await until(() => renewals() > seen, 'a renewal at B');
-    const after = activity.snapshot();
-    console.log('B activity across a renewal', JSON.stringify({ before, after }));
-    assert.deepEqual([after.busyCount, after.drainCount, after.activityEpoch, after.lastActiveAt],
-      [0, 0, before.activityEpoch, before.lastActiveAt]);
-    const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: after.activityEpoch });
-    assert.equal(gate.ok, true);
-    const closedAt = renewals();
-    await until(() => renewals() > closedAt, 'a renewal at B while closed');
-    const drained = await activity.waitDrained({ timeoutMs: 1000, clock: b.service.clock });
-    const clear = activity.stillClear(gate.epoch);
-    console.log('B gate closed across a renewal', JSON.stringify({ gate, drained, clear, snapshot: activity.snapshot() }));
-    assert.deepEqual([drained, clear], [{ ok: true }, { ok: true }]);
-    activity.reopen();
-  }
-
-  // A locate B is still signing holds B's drain: a switch closed meanwhile waits until its answer is written. A new exchange
-  // while B is closed is refused before its proof is spent there.
-  if (split) {
-    const { activity, packagedAccess: gatewayHost, actionContexts } = b.service, source = gatewayHost.locateSource;
-    const reached = Promise.withResolvers(), held = Promise.withResolvers();
-    let reads = 0;
-    gatewayHost.locateSource = (...args) => {
-      const live = source(...args);
-      return { ...live, async list(...more) {
-        if (++reads === 1) {
-          reached.resolve();
-          await held.promise;
-        }
-        return live.list(...more);
-      } };
-    };
-    const consumed = t.mock.method(actionContexts, 'consumeDiscovery');
     const pending = send(request('locate'));
     await reached.promise;
-    assert.equal(consumed.mock.callCount(), 1);
     const gate = activity.tryGateOrdinary({ idleMs: 0, expectedEpoch: activity.snapshot().activityEpoch });
     assert.equal(gate.ok, true);
     const waiting = await activity.waitDrained({ timeoutMs: 300, clock: b.service.clock });
-    console.log('B drain while a locate is signed', JSON.stringify(waiting));
+    console.log('B drain while a locate is relayed', JSON.stringify(waiting));
     assert.equal(waiting.ok, false);
+    const asked = accepted();
     assert.notEqual((await send(request('locate'))).status, 200);
-    assert.equal(consumed.mock.callCount(), 1, 'refused before its proof was spent');
+    assert.equal(accepted(), asked, 'refused before anything was relayed');
     held.resolve();
     const answered = await pending;
     assert.equal(answered.status, 200, answered.bytes.toString());
-    assert.equal(codec.decode('Reply', answered.bytes).result.data.hints.length, 1);
+    assert.equal(codec.decode('Gathered', answered.bytes).located.length, 1);
     assert.deepEqual(await activity.waitDrained({ timeoutMs: 5000, clock: b.service.clock }), { ok: true });
     assert.deepEqual(activity.stillClear(gate.epoch), { ok: true });
     activity.reopen();
-    gatewayHost.locateSource = source;
-    consumed.mock.restore();
     assert.equal((await located()).length, 1);
   }
 
   // An abnormal exit of A's plugin host leaves its gateway record behind; nothing of the ledger or any record is changed.
-  // The next generation clears that record and registers anew, the round comes back, and A offers the enabled row again.
-  const revision = ledger.revision, { pluginHost } = a.service.views, withdrawnBefore = handoffs.withdraw;
+  // A's rounds end with its worker: nothing of A is located meanwhile. The next generation clears that record and registers
+  // anew, the round comes back, and A answers for the enabled row again, nothing having been offered anywhere.
+  const revision = ledger.revision, { pluginHost } = a.service.views;
   const exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
   pluginHost.child.kill('SIGKILL');
   await exited;
-  if (split) {
-    // A's rounds end with its worker (its backend, certificate and holder record all stay): A withdraws its hint at B at
-    // once, as any withdrawal, before the worker is back; nothing is located through B meanwhile.
-    await until(() => handoffs.withdraw > withdrawnBefore, "the hint withdrawn at B as A's worker stopped");
-    assert.deepEqual([handoffs.last.state, handoffs.last.a, handoffs.last.roundId], ['withdraw', a.key, c.roundId]);
-    assert.deepEqual(await located(), []);
-  }
+  if (split) await until(async () => (await located()).length === 0, "nothing located while A's worker is down");
   await a.probe('read', { kind });
   await until(async () => {
     const value = request('locate'), { status, bytes } = await send(value);
-    return status === 200 && codec.decode('Reply', bytes).result.data.hints.length === 1;
-  }, 'hint again after A restarted');
+    return status === 200 && codec.decode('Gathered', bytes).located.length === 1;
+  }, 'located again after A restarted');
   assert.equal((await located()).length, 1);
   assert.equal(ledger.revision, revision);
   assert.equal(a.service.protocols.list(KIND).length, 1);
 
-  // A's worker stops once more, and the withdrawal for the term that ended is held at its challenge until B has taken the
-  // offer A makes once its worker is back. Let go then, it must not take that offer away: the hint stays, located through B.
-  if (split) {
-    const holderHost = a.service.packagedAccess, open = a.crossing.openStream;
-    const challenged = Promise.withResolvers(), release = Promise.withResolvers();
-    let ended = false, farewell;
-    const off = holderHost.rounds.watch(() => { if (!holderHost.rounds.current(p.author, r.author)) ended = true; });
-    const holding = t.mock.method(a.crossing, 'openStream', async (to, record, name, options) => {
-      // The first challenge to B once A's round ended here is the withdrawal's: no offer is made without a round.
-      if (farewell || !ended || name !== 'select' || record.id !== b.record.id) return open.call(a.crossing, to, record, name, options);
-      farewell = (async () => {
-        challenged.resolve();
-        await release.promise;
-        return open.call(a.crossing, to, record, name, options);
-      })();
-      return farewell;
-    });
-    const { pluginHost } = a.service.views, exited = new Promise(resolve => pluginHost.child.once('exit', resolve));
-    pluginHost.child.kill('SIGKILL');
-    await exited;
-    await challenged.promise;
-    const offered = handoffs.offer;
-    await a.probe('read', { kind });
-    await until(() => handoffs.offer > offered, "the offer once A's worker is back");
-    const current = handoffs.last;
-    release.resolve();
-    await farewell.then(() => {}, () => {});
-    await until(() => !handoffs.open, 'whatever the withdrawal brought to B done');
-    holding.mock.restore();
-    off();
-    const [found] = await located();
-    assert.ok(found, 'a hint of A is still located through B');
-    assert.equal(codec.digest(found), codec.digest(current), 'the offer made after stays at B');
-  }
-
-  // Each proof once, wherever it is final: a replay is refused before B or A spend anything else.
+  // Each proof once: a replay is refused before A is asked again.
   const locate = request('locate');
   assert.equal((await located(locate)).length, 1);
+  const judged = accepted();
   assert.notEqual((await send(locate)).status, 200);
   assert.notEqual((await send(discover)).status, 200);
-  assert.equal(accepted(), before + discovered);
+  assert.equal(accepted(), judged);
   // Another root on D's entrance, or a request R did not sign, is refused at D.
   assert.notEqual((await send(request('locate'), generateIdentity())).status, 200);
   assert.notEqual((await send({ ...request('locate'), sig: '0'.repeat(128) })).status, 200);
   // The use profile stays closed on every entrance.
   for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
 
-  // The locked model gone from the agent's catalog for a while: the row stays enabled and the ledger as it was, the hint is
-  // withdrawn meanwhile, and it is offered again as the model is back, nothing else happening.
+  // The locked model gone from the agent's catalog for a while: the row stays enabled and the ledger as it was, A answers
+  // nothing for it meanwhile, and answers again as the model is back, nothing else happening.
   {
-    const revision = ledger.revision, withdrawn = handoffs.withdraw;
+    const revision = ledger.revision;
     a.service.options.save('catalog:' + projectId + ':kit', { ...kitCatalog, current: { model: 'other' }, models: [{ id: 'other' }] });
     a.service.agentResources.sync();
-    await until(() => handoffs.withdraw > withdrawn, 'hint withdrawn while the model is gone');
     assert.deepEqual(await located(), []);
-    const offered = handoffs.offer;
+    await blind();
     a.service.options.save('catalog:' + projectId + ':kit', kitCatalog);
     a.service.agentResources.sync();
-    await until(() => handoffs.offer > offered, 'hint offered again with the model back');
     assert.equal((await located()).length, 1);
     assert.equal(ledger.revision, revision);
   }
 
-  // Closing the row withdraws the hint at B; nothing is located or discovered any more.
-  const withdrawn = handoffs.withdraw;
+  // Closing the row: nothing is located, a discover is unconfirmed.
   await json(await manage(false));
-  await until(() => handoffs.withdraw > withdrawn, 'withdrawal handed over at B');
   assert.deepEqual(await located(), []);
-  assert.notEqual((await send(request('discover'))).status, 200);
-  assert.equal(accepted(), before + discovered);
+  await blind();
+  for (const opening of fromA) assert.equal(opening.mock.callCount(), 0, 'A opened a stream');
 });
 
 // A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
-// to that owner; the ledger is not written and no hint goes anywhere.
-test('production loader: a holder without friends refuses to enable a row, saying why, nothing written or offered', async t => {
+// to that owner; the ledger is not written and nothing goes anywhere.
+test('production loader: a holder without friends refuses to enable a row, saying why, nothing written or sent', async t => {
   const a = await machine(t, '4', null, generateIdentity(), { native: true, start: production, space: { name: 'p', members: [] },
     extra: holderPlugins });
   const p = a.root, r = generateIdentity(), hostKind = records.host.name;
@@ -2096,7 +1856,7 @@ test('production loader: a holder without friends refuses to enable a row, sayin
   const claim = (who, peer, role) => signRecord({ kind: 'coda/friend-claim', author: who.author, id: peer.author, version: 1,
     body: { role, roundId } }, who.privateKey);
   const ledger = a.service.accessGrants, revision = ledger.revision;
-  const handed = t.mock.method(a.service.packagedAccess, 'deliverHint'), opened = t.mock.method(a.crossing, 'openStream');
+  const opened = t.mock.method(a.crossing, 'openStream');
   const response = await signedPost(a, streamPath({ kind: hostKind, id: a.id }, 'manage'), codec.canonical({ v: 1, profile: DISCOVERY,
     grantId: grant.id, expectedRevision: revision, enabled: true, receiver: claim(r, p, 'init'), provider: claim(p, r, 'accept') }), p);
   const text = await response.text();
@@ -2105,6 +1865,5 @@ test('production loader: a holder without friends refuses to enable a row, sayin
   assert.deepEqual([error.code, error.message, error.effects], ['forbidden', '本机未安装 friends，暂时无法开启好友封装授权', 'none']);
   assert.equal(ledger.revision, revision);
   assert.equal(ledger.list().grants.find(row => row.id === grant.id)?.friendAccess ?? null, null);
-  assert.equal(handed.mock.callCount(), 0);
-  assert.equal(opened.mock.calls.filter(call => call.arguments[2] === 'hint').length, 0);
+  assert.equal(opened.mock.callCount(), 0);
 });

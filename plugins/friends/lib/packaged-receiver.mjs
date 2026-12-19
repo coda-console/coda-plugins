@@ -6,8 +6,8 @@ import records from '@coda-console/protocol/schemas/friend-packaged-access/recor
 import { isAuthor, isUuid } from './rpc-format.mjs';
 
 const KIND = 'friends/packaged-access@1';
-export const DISCOVERY = 'discovery/1';
-// 网关记录按冻结定义恒有六条流，处理器只受理其中的 select、hint 与 incoming-discovery。
+export const DISCOVERY = 'discovery/2';
+// 网关记录按冻结定义恒有五条流，处理器只受理其中的 select。
 export const gatewayStreams = Object.keys(records.gateway.streams);
 const JSON_HEADERS = { 'content-type': 'application/json' };
 const LIMIT = 65536;
@@ -60,7 +60,7 @@ export function matchesPeer(channel, peer, local, streams) {
     && supports(peer.record, peer.id, channel.machine, streams);
 }
 
-export { KIND, JSON_HEADERS, failure, requireThat, supports, activeRound, currentMember };
+export { KIND, JSON_HEADERS, requireThat, activeRound };
 
 // 只查宿主已核销的那条绑定。
 function discoveryPeer({ peers, consumed }) {
@@ -120,7 +120,7 @@ export async function readEntity({ headers, body }, signal, limit = LIMIT) {
 }
 
 // 不预取。只有调用方拉取时才交出这一块原文，之后插件无法再撤回字节。
-export function discoveryResponse(body, signal, end, now, until, valid) {
+function discoveryResponse(body, signal, end, now, until, valid) {
   let timer, abort;
   function finish() {
     clearTimeout(timer);

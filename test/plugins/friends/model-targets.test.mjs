@@ -9,12 +9,12 @@ const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', A = '3b8e1c52-1f0a-4f6e-9
 const C = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f', D = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
 const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages';
 
-test('清单：没有 friends/model-share@1 协议、实现与好友流，没有保留种类 friends/model-use-notice，不读 model-router/source@1；宿主须 Level 88', () => {
+test('清单：没有 friends/model-share@1 协议、实现与好友流，没有保留种类 friends/model-use-notice，不读 model-router/source@1；宿主须 Level 89', () => {
   const text = JSON.stringify(manifest);
   assert.ok(!text.includes('friends/model-share@1'));
   assert.ok(!text.includes('friends/model-use-notice'));
   assert.ok(!text.includes('model-router/source@1'));
-  assert.equal(manifest.engines.coda, 88);
+  assert.equal(manifest.engines.coda, 89);
 });
 
 test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic 三种接口，持有机记为 holder，不带地址与 Key', async () => {

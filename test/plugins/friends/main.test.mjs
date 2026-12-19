@@ -51,8 +51,8 @@ test('activate registers the policy and sharing handlers, the gateway operations
   assert.deepEqual(h.streams.sort(), [...six('friends/agent-bridge@1'), 'friends/agent-bridge@1/runtime-in', 'friends/agent-bridge@1/runtime-out', 'friends/agent-bridge@1/mcp-local',
     'friends/agent-bridge@1/session-v2', 'friends/agent-bridge@1/quota-summary', 'friends/agent-bridge@1/packet-claim', 'friends/agent-bridge@1/packet-budget',
     'friends/session-share@1/read', 'friends/session-share@1/share', 'remote-exec/machine@1/pull', 'remote-exec/machine@1/push',
-    // 封装助手网关最后登记六条流（这里的替身宿主不给记录 UUID，登记随即收回）。
-    ...['select', 'forward-discovery', 'forward-use', 'hint', 'incoming-discovery', 'incoming-use'].map(name => `friends/packaged-access@1/${name}`)].sort());
+    // 封装助手网关最后登记五条流（这里的替身宿主不给记录 UUID，登记随即收回）。
+    ...['select', 'forward-discovery', 'forward-use', 'incoming-discovery', 'incoming-use'].map(name => `friends/packaged-access@1/${name}`)].sort());
   assert.deepEqual([...h.views.keys()], ['friends']);
 });
 
@@ -182,7 +182,7 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
     'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff',
     'policy.get', 'policy.setKind', 'proxies.list', 'service graph-sync', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce',
     'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch',
-    ...['forward-discovery', 'forward-use', 'hint', 'incoming-discovery', 'incoming-use', 'select'].map(name => `stream friends/packaged-access@1/${name}`)].sort());
+    ...['forward-discovery', 'forward-use', 'incoming-discovery', 'incoming-use', 'select'].map(name => `stream friends/packaged-access@1/${name}`)].sort());
   deactivate();
 });
 

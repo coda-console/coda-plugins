@@ -9,12 +9,13 @@ import { createAddressPublisher, gatewayCandidate } from '../../../plugins/frien
 
 const { receiver, provider, addresses: { b, replacement, withdrawal } } = locations;
 const { root, audience: key, receiver: id, recordId } = receiver.query;
-const { root: author, audience: machine } = provider.query;
+// B is the gateway that sends the same-root challenge to A (sameRoot.provider): its key and certificate are the query's sender's.
+const { root: author, senderCert: { key: machine } } = provider.query;
 const roundId = 'a'.repeat(32);
 // 这里只隔离地址校验器。真实双端对齐和轮次失效见 packaged-cross-root.mjs。
 const facts = {
   allowsIncoming: (_, root, target, supplied, { check }) => root === author && target === machine && supplied === undefined
-    && check({ node, mode: 'node', peerNode: 'provider', scope: locations.channel.scope, machine, bound: true, author, until: provider.proof.cert.until }),
+    && check({ node, mode: 'node', peerNode: 'provider', scope: locations.channel.scope, machine, bound: true, author, until: provider.query.senderCert.until }),
   current: () => ({ roundId, signal: new AbortController().signal }),
 };
 const gateway = { kind: 'friends/packaged-access@1', provider: 'friends', owner: id, id: recordId };
@@ -23,7 +24,7 @@ function setup(t) {
   t.mock.method(Date, 'now', () => receiver.query.iat);
   const end = new AbortController();
   const evidence = { local: { root, key, id, cert: receiver.proof.cert }, current: true, supported: true,
-    peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, endpoint: 'provider', scope: locations.channel.scope, cert: provider.proof.cert },
+    peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, endpoint: 'provider', scope: locations.channel.scope, cert: provider.query.senderCert },
     signal: end.signal, version: b.version, gateways: [gateway] };
   const calls = [];
   const coda = { async call(ref, name, input) {
@@ -34,10 +35,10 @@ function setup(t) {
   return { end, evidence, calls, coda, publisher: createAddressPublisher(coda, facts, key, machine) };
 }
 
-test('the shipped manifest adds only the gateway record and its two incoming friend streams, no holder stream, for hosts of Level 88', () => {
+test('the shipped manifest adds only the gateway record and its two incoming friend streams, no holder stream, for hosts of Level 89', () => {
   assert.equal(manifest.main, 'main.mjs');
   assert.ok(manifest.files.includes('packaged.mjs'));
-  assert.equal(manifest.engines.coda, 88);
+  assert.equal(manifest.engines.coda, 89);
   assert.ok(!manifest.uses[records.host.name] && !manifest.optionalUses[records.host.name]);
   assert.deepEqual(manifest.contributes.protocols.find(one => one.name === gateway.kind), records.gateway);
   assert.ok(manifest.contributes.protocolImplementations.includes(gateway.kind));
@@ -57,9 +58,9 @@ test('only a current original yields an address, never a fallback after replacem
   const { evidence, end } = setup(t);
   const read = record => gatewayCandidate({ node, record }, evidence, facts);
   const candidate = read(b);
-  assert.equal(candidate.id, provider.query.recordId);
+  assert.equal(candidate.id, b.body.id);
   assert.equal(candidate.roundId, roundId);
-  for (const patch of [{ cert: provider.proof.cert }, { kind: 'friends/test-packaged-address' }, { audience: ['public'] },
+  for (const patch of [{ cert: provider.query.senderCert }, { kind: 'friends/test-packaged-address' }, { audience: ['public'] },
     { audience: [key, root] }, { body: { id: replacement.body.id } }, { id: root }]) assert.throws(() => read({ ...b, ...patch }));
   evidence.version = replacement.version;
   assert.throws(() => read(b), /binding/);

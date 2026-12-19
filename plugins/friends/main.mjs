@@ -61,7 +61,6 @@ const handles = [];
 export function friendRounds(role) {
   if (role === 'receiver') return graphSync?.receiverRounds;
   if (role === 'provider') return graphSync?.providerRounds;
-  if (role === 'provider-hint') return graphSync?.providerHintRounds;
   return graphSync?.rounds;
 }
 
