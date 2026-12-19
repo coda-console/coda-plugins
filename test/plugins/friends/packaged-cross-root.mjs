@@ -203,7 +203,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
           });
           probe('queued', () => queued.promise);
           probe('release', () => { hold = null; release.resolve(); return late; });
-          probe('cancelled', () => candidate.signal.aborted);
+          probe('cancelled', () => candidate.ended);
           probe('expired', token => {
             sources.get(token).abort();
             sources.delete(token);
@@ -222,6 +222,14 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
               return result;
             }
             candidate = gatewayCandidate(row, registration.addressContext(evidence), facts);
+            // Listen, as a host using the candidate does. On Node 24 a composite signal nobody listens to holds its
+            // sources weakly and is read only lazily: once the round's own signal is aborted and collected, reading it
+            // finds nothing aborted.
+            if (candidate) {
+              const held = candidate;
+              held.ended = held.signal.aborted;
+              held.signal.addEventListener('abort', () => { held.ended = true; }, { once: true });
+            }
             return candidate && { id: candidate.id, roundId: candidate.roundId };
           });
         }`);
