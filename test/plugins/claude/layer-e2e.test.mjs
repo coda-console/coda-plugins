@@ -1,12 +1,12 @@
 // The Claude plugin's isolated entry with Claude Code in Layer on HVF (README「Layer 出借」): a build of agent-layer with
-// transparent stdio (`LEND_E2E_RELEASE`, its dist/release), a fake project machine, a local model and a synthetic key. Two turns,
+// transparent stdio (`LEND_E2E_RELEASE`, its dist/release), a fake or real project machine, a local model and a synthetic key. Two turns,
 // each a cold `layer-lend run`, the second resuming the first. No real model, keychain or ~/.claude.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, hash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -24,6 +24,8 @@ import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 const release = process.env.LEND_E2E_RELEASE;
 const root = '/private/tmp/claude-lend-repo';
 const mainModel = 'claude-sonnet-4-6';
+const bash = 'mcp__controller__workspace__bash';
+const offersBash = payload => payload.tools?.some(tool => tool.name === bash);
 
 async function listen(t, handle) {
   const server = createServer(handle);
@@ -34,7 +36,7 @@ async function listen(t, handle) {
 
 const skip = !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录';
 
-async function fixture(t, subscriptionType) {
+async function modelFixture(t, subscriptionType, project) {
   const scratch = await realpath(await mkdtemp(join(tmpdir(), 'claude-layer-e2e-')));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const requests = [], replies = [];
@@ -47,9 +49,9 @@ async function fixture(t, subscriptionType) {
       organization: { uuid: '22222222-2222-4222-8222-222222222222', name: 'Synthetic', organization_type: 'claude_' + subscriptionType } });
     if (!request.url.startsWith('/v1/messages') || request.url.includes('count_tokens')) return response.end('{}');
     const payload = JSON.parse(body);
-    // Title generation uses a different model and must not consume scripted tool calls.
-    const tool = payload.model === mainModel && replies.shift();
-    requests.push({ payload, headers: request.headers, content: project.content('note.txt') });
+    // The isolated entry uses Claude's default model. Identify its main requests by the controller tool, never a title request.
+    const tool = (payload.model === mainModel || offersBash(payload)) && replies.shift();
+    requests.push({ payload, headers: request.headers, content: project?.content('note.txt') });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     event('message_start', { message: { id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
@@ -66,6 +68,15 @@ async function fixture(t, subscriptionType) {
     response.end();
   }
   const model = subscriptionType ? undefined : await listen(t, handle);
+  const manifest = resolve(release, 'manifest.json'), home = join(scratch, 'home'), directory = join(scratch, 'session');
+  await mkdir(join(home, '.claude'), { recursive: true });
+  const layer = {
+    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
+  };
+  return { scratch, home, directory, model, layer, requests, handle, replies };
+}
+
+async function fixture(t, subscriptionType) {
   // The controller (Core's callback root, no tools here) and the project machine's files with its facts.
   const project = await fakeProject(t, { 'README.md': 'synthetic\n', 'src/index.js': 'export default 1\n' });
   const facts = { root, platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' };
@@ -86,12 +97,7 @@ async function fixture(t, subscriptionType) {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   });
 
-  const manifest = resolve(release, 'manifest.json'), home = join(scratch, 'home'), directory = join(scratch, 'session');
-  await mkdir(join(home, '.claude'), { recursive: true });
-  const layer = {
-    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
-  };
-  return { scratch, home, directory, model, callback, layer, requests, project, handle, replies };
+  return { ...await modelFixture(t, subscriptionType, project), project, callback };
 }
 
 async function firstAudit(directory) {
@@ -252,13 +258,7 @@ test('Claude Code in Layer gets the lender OAuth token through guest security', 
   assert.ok(security.some(e => e.result === 'exit-0'));
 });
 
-test('Claude Code in Layer: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
-  const { scratch, home, directory, model, callback, layer, requests, project } = await fixture(t);
-  // Before the first turn, denying stat on the mount root makes Claude retry with _openat$NOCANCEL (O_NOCTTY).
-  let cold = true;
-  project.hold = (op, { path }) => {
-    if (cold && op === 'stat' && path === '') throw refusal('EACCES');
-  };
+function isolated(t, { scratch, home, directory, callback, layer, model }) {
   const plugin = resolve('plugins/claude');
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
@@ -298,6 +298,19 @@ test('Claude Code in Layer: two cold runs, resume after a denied workspace stat 
     }
   };
 
+  return { ask, until, ended, get stderr() { return stderr; }, async close() { child.stdin.end(); await closed; } };
+}
+
+test('Claude Code in Layer: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
+  const f = await fixture(t);
+  const { scratch, directory, requests, project } = f;
+  // Before the first turn, denying stat on the mount root makes Claude retry with _openat$NOCANCEL (O_NOCTTY).
+  let cold = true;
+  project.hold = (op, { path }) => {
+    if (cold && op === 'stat' && path === '') throw refusal('EACCES');
+  };
+  const session = isolated(t, f);
+  const { ask, until, ended } = session;
   await ask('initialize', { protocolVersion: 1, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
   const { sessionId } = await ask('session/new', { cwd: '/project', _meta: { coda: { friendMcpNames: ['workspace'] } } });
   assert.ok(sessionId);
@@ -310,8 +323,8 @@ test('Claude Code in Layer: two cold runs, resume after a denied workspace stat 
   assert.ok(denied.some(e => e.op === 'mount-open'));
   assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello two' }] })).stopReason, 'end_turn');
   await until(2);
-  child.stdin.end();
-  await closed;
+  await session.close();
+  const { stderr } = session;
 
   assert.doesNotMatch(stderr, /app-sealed/);
   const records = await ended();
@@ -330,3 +343,117 @@ test('Claude Code in Layer: two cold runs, resume after a denied workspace stat 
   t.diagnostic(JSON.stringify({ runs: records.map(record => record.outcome ?? record.exit ?? Object.keys(record)),
     system: system.match(/Primary working directory:[^\n]*/)?.[0], models: requests.length }));
 });
+
+// CODA_TEST_CODA_BACKEND points to a Coda backend/ with its dependencies installed.
+async function backendProject(t, scratch, git) {
+  const backend = process.env.CODA_TEST_CODA_BACKEND;
+  assert.ok(backend, '需要 CODA_TEST_CODA_BACKEND 指向当前 Coda 的 backend 目录');
+  const load = path => import(resolve(backend, 'src', path));
+  const { isolatedCallback, isolatedHandshake } = await load('components/session-config/isolated-adapter.mjs');
+  const { openRemoteMcp } = await load('components/session-config/remote-mcp.mjs');
+  const { WorkspaceCommands } = await load('components/session-config/workspace-commands.mjs');
+  const { ProcessStart } = await load('adapters/process-start.mjs');
+  const { ProcessWatch } = await load('adapters/process-watch.mjs');
+  const { Clock } = await load('adapters/clock.mjs');
+
+  const checkout = join(scratch, 'checkout');
+  await mkdir(checkout);
+  await writeFile(join(checkout, 'marker.txt'), 'first line\nCONTROLLER_SEARCH_42\n');
+  const env = { HOME: scratch, PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1' };
+  if (git) {
+    execFileSync('git', ['init', '-q'], { cwd: checkout, env });
+    execFileSync('git', ['add', 'marker.txt'], { cwd: checkout, env });
+    execFileSync('git', ['commit', '-qm', 'marker'], { cwd: checkout, env: { ...env,
+      GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' } });
+  }
+
+  const liveness = new ProcessWatch({ every: 100 });
+  const manager = new WorkspaceCommands({ stateDir: join(scratch, 'commands'), packageRoot: backend,
+    start: new ProcessStart({}), clock: new Clock(), liveness });
+  const modes = ['full'];
+  const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: 'full',
+    parent: modes, policy: modes, grant: modes, supported: modes, allows: () => true };
+  const bridge = await openRemoteMcp({ binding: { mode: 'remote-mcp' }, participant: 'p', connectionGeneration: 'g',
+    checkout, env, current: () => state, commands: { manager, threadId: 't1', origin: () => null } });
+  t.after(async () => { bridge.close(); await manager.stopForThread('t1', 'test over'); manager.close(); liveness.close(); });
+  let turn;
+  const callback = await listen(t, async (request, response) => {
+    const server = request.url.slice(1) || undefined;
+    const body = await text(request);
+    const answer = await isolatedCallback({ method: request.method, server, body }, bridge, t.signal,
+      () => !!turn, undefined, () => ({ gen: 1, turn }));
+    response.writeHead(answer.status, answer.headers).end(answer.body);
+  });
+  const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
+  return { checkout, callback, handshake, setTurn(id) { turn = id; } };
+}
+
+// Layer hashes spawn targets and records the errno in bytes for spawn-reject.
+// With native tools sealed Claude 2.1.333 probes /bin/sh, but never respawns itself as rg.
+async function checkRuns(t, { directory, model }, checkout) {
+  const layer = join(directory, 'claude-private', 'layer');
+  const runs = (await readdir(layer)).sort();
+  assert.equal(runs.length, 2);
+  const endpoint = hash('sha256', 'loopback.layer.test:' + new URL(model).port);
+  for (const [index, run] of runs.entries()) {
+    const dir = join(layer, run);
+    const record = JSON.parse(await readFile(join(dir, 'lend.json'), 'utf8'));
+    const events = (await readFile(join(dir, 'state', 'audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    const first = events.find(e => e.op === 'tcp-connect' && e.target === endpoint);
+    assert.ok(first, '未连接本地模型');
+    const spawns = events.filter(e => e.op.includes('spawn'));
+    const sh = hash('sha256', '/bin/sh');
+    assert.deepEqual(spawns.map(e => [e.op, e.target, e.result, e.bytes, e.sha256]), [
+      ['absent-spawn', sh, 'missing', undefined, undefined],
+      ['spawn-reject', sh, 'flags=0x400c actions=[open,dup,dup,chdir] cwdChanged=false', 2, undefined],
+    ]);
+    const rejected = spawns[1];
+    assert.ok(rejected.seq < first.seq);
+    t.diagnostic(`${index ? 'resume' : 'cold'} startup /bin/sh ${rejected.result} errno=${rejected.bytes}, runtime spawns=0, exit=${record.exit.code}`);
+    assert.deepEqual(events.filter(e => e.result === 'fault' || e.result === 'exit-125'), []);
+    assert.equal(record.harness.sha256, 'f6e6e83714cb7d73c65e2235e1df6a008f44e4668b3cfecc1dea9631c8159d12');
+    assert.equal(record.projectEnvironment.root, checkout);
+    assert.equal(record.exit.code, 0);
+    assert.equal(record.verify.status, 'success');
+    assert.equal(record.verify.result, 'exit-0');
+  }
+}
+
+for (const git of [true, false]) {
+  test(`Claude Code in Layer: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {
+    const f = await modelFixture(t);
+    const project = await backendProject(t, f.scratch, git);
+    const session = isolated(t, { ...f, callback: project.callback });
+    const { ask, until } = session;
+    await ask('initialize', project.handshake('initialize', { protocolVersion: 1 }));
+    const { sessionId } = await ask('session/new', project.handshake('session/new', {}));
+    assert.ok(sessionId);
+    async function prompt(id, text, command, expected) {
+      const start = f.requests.length;
+      project.setTurn(id);
+      f.replies.push({ id, name: bash, input: { command } });
+      const response = await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+      project.setTurn(null);
+      assert.equal(response.stopReason, 'end_turn', session.stderr);
+      const rounds = f.requests.slice(start).map(r => r.payload).filter(offersBash);
+      assert.equal(rounds.length, 2);
+      const [request, answer] = rounds;
+      for (const round of rounds) assert.ok(!round.tools.some(tool => ['Bash', 'Grep'].includes(tool.name)));
+      const result = answer.messages.at(-1).content.find(b => b.type === 'tool_result' && b.tool_use_id === id);
+      assert.ok(result && !result.is_error, JSON.stringify(answer.messages.at(-1)));
+      const { exitCode, output } = JSON.parse(result.content[0].text);
+      assert.equal(exitCode, 0);
+      assert.equal(output, expected);
+      return request.messages;
+    }
+    await prompt('cwd', 'Remember secret_743 and check cwd', 'pwd -P', project.checkout + '\n');
+    await until(1);
+    const history = await prompt('search', 'Recall the password and search',
+      '/usr/bin/grep -n CONTROLLER_SEARCH marker.txt', '2:CONTROLLER_SEARCH_42\n');
+    assert.match(JSON.stringify(history), /secret_743.*"tool_use_id":"cwd".*DONE_\d+.*Recall the password and search/);
+    await until(2);
+    await session.close();
+    await checkRuns(t, f, project.checkout);
+  });
+}
