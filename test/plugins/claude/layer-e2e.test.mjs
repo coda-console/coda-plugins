@@ -6,8 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, hash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -18,6 +17,7 @@ import { runLend } from '../../../plugins/claude/agent/lend.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { GUEST_HOME, claudeDescriptor, layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
+import { backendProject, listen } from '../lend-backend.mjs';
 import { resolveFrom } from '../plugin.mjs';
 import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 
@@ -26,13 +26,6 @@ const root = '/private/tmp/claude-lend-repo';
 const mainModel = 'claude-sonnet-4-6';
 const bash = 'mcp__controller__workspace__bash';
 const offersBash = payload => payload.tools?.some(tool => tool.name === bash);
-
-async function listen(t, handle) {
-  const server = createServer(handle);
-  await new Promise(done => server.listen(0, '127.0.0.1', done));
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  return `http://127.0.0.1:${server.address().port}`;
-}
 
 const skip = !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录';
 
@@ -344,51 +337,6 @@ test('Claude Code in Layer: two cold runs, resume after a denied workspace stat 
     system: system.match(/Primary working directory:[^\n]*/)?.[0], models: requests.length }));
 });
 
-// CODA_TEST_CODA_BACKEND points to a Coda backend/ with its dependencies installed.
-async function backendProject(t, scratch, git) {
-  const backend = process.env.CODA_TEST_CODA_BACKEND;
-  assert.ok(backend, '需要 CODA_TEST_CODA_BACKEND 指向当前 Coda 的 backend 目录');
-  const load = path => import(resolve(backend, 'src', path));
-  const { isolatedCallback, isolatedHandshake } = await load('components/session-config/isolated-adapter.mjs');
-  const { openRemoteMcp } = await load('components/session-config/remote-mcp.mjs');
-  const { WorkspaceCommands } = await load('components/session-config/workspace-commands.mjs');
-  const { ProcessStart } = await load('adapters/process-start.mjs');
-  const { ProcessWatch } = await load('adapters/process-watch.mjs');
-  const { Clock } = await load('adapters/clock.mjs');
-
-  const checkout = join(scratch, 'checkout');
-  await mkdir(checkout);
-  await writeFile(join(checkout, 'marker.txt'), 'first line\nCONTROLLER_SEARCH_42\n');
-  const env = { HOME: scratch, PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1' };
-  if (git) {
-    execFileSync('git', ['init', '-q'], { cwd: checkout, env });
-    execFileSync('git', ['add', 'marker.txt'], { cwd: checkout, env });
-    execFileSync('git', ['commit', '-qm', 'marker'], { cwd: checkout, env: { ...env,
-      GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
-      GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' } });
-  }
-
-  const liveness = new ProcessWatch({ every: 100 });
-  const manager = new WorkspaceCommands({ stateDir: join(scratch, 'commands'), packageRoot: backend,
-    start: new ProcessStart({}), clock: new Clock(), liveness });
-  const modes = ['full'];
-  const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: 'full',
-    parent: modes, policy: modes, grant: modes, supported: modes, allows: () => true };
-  const bridge = await openRemoteMcp({ binding: { mode: 'remote-mcp' }, participant: 'p', connectionGeneration: 'g',
-    checkout, env, current: () => state, commands: { manager, threadId: 't1', origin: () => null } });
-  t.after(async () => { bridge.close(); await manager.stopForThread('t1', 'test over'); manager.close(); liveness.close(); });
-  let turn;
-  const callback = await listen(t, async (request, response) => {
-    const server = request.url.slice(1) || undefined;
-    const body = await text(request);
-    const answer = await isolatedCallback({ method: request.method, server, body }, bridge, t.signal,
-      () => !!turn, undefined, () => ({ gen: 1, turn }));
-    response.writeHead(answer.status, answer.headers).end(answer.body);
-  });
-  const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
-  return { checkout, callback, handshake, setTurn(id) { turn = id; } };
-}
-
 // Layer hashes spawn targets and records the errno in bytes for spawn-reject.
 // With native tools sealed Claude 2.1.333 probes /bin/sh, but never respawns itself as rg.
 async function checkRuns(t, { directory, model }, checkout) {
@@ -423,7 +371,7 @@ async function checkRuns(t, { directory, model }, checkout) {
 for (const git of [true, false]) {
   test(`Claude Code in Layer: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {
     const f = await modelFixture(t);
-    const project = await backendProject(t, f.scratch, git);
+    const project = await backendProject(t, f.scratch, { git });
     const session = isolated(t, { ...f, callback: project.callback });
     const { ask, until } = session;
     await ask('initialize', project.handshake('initialize', { protocolVersion: 1 }));
@@ -457,3 +405,23 @@ for (const git of [true, false]) {
     await checkRuns(t, f, project.checkout);
   });
 }
+
+test('Claude Code in Layer calls the project Coda agents tool', { skip, timeout: 300_000 }, async t => {
+  const f = await modelFixture(t);
+  const project = await backendProject(t, f.scratch, { coda: true });
+  const session = isolated(t, { ...f, callback: project.callback });
+  await session.ask('initialize', project.handshake('initialize', { protocolVersion: 1 }));
+  const { sessionId } = await session.ask('session/new', project.handshake('session/new', {}));
+  const tool = { id: 'agents', name: 'mcp__coda__agents', input: {} };
+  f.replies.push(tool);
+  project.setTurn(tool.id);
+  const reply = await session.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'List agents' }] });
+  assert.equal(reply.stopReason, 'end_turn', session.stderr);
+  const [request, answer] = f.requests.map(r => r.payload).filter(offersBash);
+  assert.ok(request.tools.some(t => t.name === tool.name), JSON.stringify(request.tools.map(t => t.name)));
+  const result = answer.messages.at(-1).content.find(b => b.type === 'tool_result' && b.tool_use_id === tool.id);
+  assert.ok(result && !result.is_error, JSON.stringify(answer.messages.at(-1)));
+  t.diagnostic(JSON.stringify(answer.messages.at(-2)) + ' ' + result.content[0].text.slice(-145));
+  assert.equal(JSON.parse(result.content[0].text).projects.find(p => p.current).id, project.projectId);
+  await session.close();
+});

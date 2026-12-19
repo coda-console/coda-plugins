@@ -84,12 +84,11 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   assert.deepEqual(f.states, [running.params, exited]);
   assert.deepEqual(f.reports, [{ installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'probing' } }]);
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot', 'credential-writeback'], idleSnapshot: true,
+    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot', 'mcp-forward', 'credential-writeback'], idleSnapshot: true,
     harness: { source, executable: '/workspace/view/bin/agy', argv: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
       env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1',
         TMPDIR: '/workspace/view/tmp' } },
-    home: { directories: ['.gemini/config', '.gemini/antigravity-cli'], files: { '.gemini/antigravity-cli/settings.json': '{"disableTelemetry":true}' },
-      remove: ['.gemini/config/mcp_config.json'] },
+    home: { directories: ['.gemini/config', '.gemini/antigravity-cli'], files: { '.gemini/antigravity-cli/settings.json': '{"disableTelemetry":true}' } },
     view: { directories: ['home/go', 'third_party', 'third_party/go', 'third_party/go/gc'], absent: policy.view.absent },
     exec: { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'EAGAIN' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] } },
@@ -99,9 +98,33 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   });
 });
 
+test('Antigravity replaces MCP configuration per generation and rejects stale confirmations', async t => {
+  const state = (generation, mcpServers) => ({ notify: 'state', params: { ...running.params, generation, mcpServers } });
+  const confirm = (generation, session = 'test') => ({ ask: 'mcp.ready', params: { session, generation } });
+  const f = await release(t, [
+    state(1, [{ name: 'old', url: 'http://old' }]), confirm(1),
+    state(2, []), confirm(1), confirm(2, 'other'), confirm(2),
+  ]);
+  const config = join(f.directory, 'home/.gemini/config');
+  await mkdir(config, { recursive: true });
+  assert.equal((await runLend(agy(), f.launch)).code, 0);
+  const stale = { code: -32603, message: 'MCP 配置代次不符' };
+  assert.deepEqual(await f.results(), [{}, stale, stale, {}]);
+  assert.deepEqual(await readJSON(join(config, 'mcp_config.json')), { mcpServers: {} });
+});
+
+test('Antigravity fails mcp.ready if the guest configuration cannot be written', async t => {
+  const params = { session: 'test', generation: 1 };
+  const f = await release(t, [{ notify: 'state', params: { ...running.params, ...params, mcpServers: [] } },
+    { ask: 'mcp.ready', params }]);
+  await mkdir(join(f.directory, 'home/.gemini/config/mcp_config.json'), { recursive: true });
+  assert.equal((await runLend(agy(), f.launch)).code, 0);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: 'MCP 配置写入失败' }]);
+});
+
 const workspaceHint = '原生文件工具只能访问工作区。读取工作区外的文件请用 cat、head 等命令。';
 const wholeHint = '原生文件工具可访问项目机上的任意路径。';
-const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback', 'project-root'] } };
+const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback', 'project-root'] } };
 
 test('project instructions omit absent environments and describe the actual file scope', async () => {
   for (const plugin of ['antigravity', 'claude', 'codex']) {
@@ -130,6 +153,7 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   ['other protocol', { version: { ...supported.version, protocols: ['lend@2'] } }],
   ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }],
   ['invalid features', { version: { features: 'project-root' } }],
+  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }],
   ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }],
 ]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
   const f = await release(t, [running], options);
