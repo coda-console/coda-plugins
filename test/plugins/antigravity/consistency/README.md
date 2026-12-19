@@ -4,7 +4,7 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| [`mapping.json`](mapping.json) | 探测 → agy 工具调用的映射表（`consistency-mapping@1`），工具名与参数取自录到的 agy 1.5.21 工具声明 |
+| [`mapping.json`](mapping.json) | 探测 → agy 工具调用的映射表（`consistency-mapping@1`），最初按录到的 agy 1.5.21 工具声明填写工具名与参数 |
 | [`boundaries.json`](boundaries.json) | 边界清单（`consistency-boundaries@1`），每条对应提案第一节一条边界 |
 | [`gaps.json`](gaps.json) | G1–G11 的覆盖状态怎么定：`rules` 把每条差异归到它体现的那个 G，`uncovered` 列出离线档看不到的 G，`notes` 是各 G 的说明（写进报告的 `gapNotes` 和 Markdown 末节） |
 | [`baseline/`](baseline) | 基线报告 `report.json`、`report.md`，棘轮按它判定 |
@@ -45,12 +45,14 @@
 ## 运行
 
 ```sh
-LEND_E2E_RELEASE=<Layer 发布目录> CODA_TEST_AGENT_LAYER=<agent-layer 检出> \
-CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> CODA_TEST_AGY=<agy 1.5.x> \
+LEND_E2E_RELEASE=<Layer b67a928 或更新的正式包目录> CODA_TEST_AGENT_LAYER=<agent-layer 检出> \
+CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> CODA_TEST_AGY=<agy 1.6.1 可执行文件路径> \
 CODA_TEST_CONSISTENCY_OUT=<输出目录> node --test test/plugins/antigravity/consistency.test.mjs
 ```
 
-缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_AGENT_LAYER`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。agy 1.6.x 在 Layer 下有已知兼容问题，基线用 1.5.21。
+当前基线用 agy 1.6.1 和 Layer b67a928 录制，版本以 [`baseline/report.md`](baseline/report.md) 开头的元数据为准。更换 agy 版本时要[重录基线](#更新基线)，否则棘轮会拦下版本变化带来的新增「待修」。
+
+缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_AGENT_LAYER`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。
 
 ## G1–G11 的状态
 
