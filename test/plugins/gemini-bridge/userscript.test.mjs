@@ -178,7 +178,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       assert.equal(url.origin, 'http://127.0.0.1:3182');
       assert.equal(options.anonymous, true);
       assert.equal(options.redirect, 'error');
-      if (url.pathname === '/bridge/poll') assert.equal(url.searchParams.get('context'), '1');
+      if (url.pathname === '/bridge/poll') assert.equal(url.searchParams.get('context'), '2');
       if (auto && options.method === 'GET') {
         const reply = body => options.onload({ status: 200, responseText: JSON.stringify(body) });
         auto.requests.push(options.url);
@@ -409,8 +409,7 @@ test('在途失联、换号或有草稿立即停止，不重新生成，不能�
 
 function ask(p) {
   p.enqueue('new_chat', 1);
-  p.enqueue('add_file', 2, { fileName: 'workspace_spec.txt', content: 'test tools', mimeType: 'text/plain' });
-  p.enqueue('prompt', 3, { text: 'call lookup' });
+  p.enqueue('prompt', 3, { text: 'test tools\n\ncall lookup' });
   p.enqueue('start_completion', 4);
   p.connect();
 }
@@ -600,7 +599,7 @@ test('首轮聚焦后档位变化、写入后选择器消失均拒发，保留�
     ask(p);
     await p.until(() => p.events.some(e => e.behaviour === 'error'));
     assert.match(p.button.textContent, onFocus ? /档位已改变/ : /无法确认网页模型档位/);
-    assert.equal(p.editor.innerText, onFocus ? '' : '<workspace_spec.txt>\ntest tools\n</workspace_spec.txt>\n\ncall lookup');
+    assert.equal(p.editor.innerText, onFocus ? '' : 'test tools\n\ncall lookup');
     assert.deepEqual(p.sent, []);
     assert.ok(!p.events.some(e => e.behaviour === 'ack' && e.id === 4));
   }
@@ -643,7 +642,7 @@ test('中文单次写入，复用空节点，单行工具在无关 Cancel 存在
   const p = page({ reuse: true });
   ask(p);
   await p.until(() => p.sent.length > 0);
-  assert.deepEqual(p.sent, ['<workspace_spec.txt>\ntest tools\n</workspace_spec.txt>\n\ncall lookup']);
+  assert.deepEqual(p.sent, ['test tools\n\ncall lookup']);
   p.reply(marker);
   const completed = () => p.events.filter(e => e.behaviour === 'message_completed');
   await p.until(() => completed().length === 1);
@@ -1386,4 +1385,22 @@ test('手动连接也要求能核对当前账号', () => {
   p.connect();
   assert.match(p.button.textContent, /无法确认当前 Google 账号/);
   assert.deepEqual(p.events, []);
+});
+
+test('不接受外来文件指令、错配或缺失的长文本计划', async () => {
+  for (const action of [
+    { command: 'add_file', fileName: 'workspace_spec.txt', content: '外来', mimeType: 'text/plain' },
+    { command: 'text_plan', plan: 'https://example.invalid/file' },
+    { command: 'text_plan', plan: crypto.randomUUID() },
+    { command: 'prompt', text: '缺少附件' },
+  ]) {
+    const p = page();
+    p.enqueue(action.command, 1, action);
+    p.enqueue('start_completion', 2, { plan: crypto.randomUUID() });
+    p.connect();
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.deepEqual(p.inputs, []);
+    assert.deepEqual(p.sent, []);
+    assert.ok(!p.events.some(event => event.behaviour === 'text_plan'));
+  }
 });

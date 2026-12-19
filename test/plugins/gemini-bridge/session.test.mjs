@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compileFunction } from 'node:vm';
 import * as session from '../../../plugins/gemini-bridge/scripts/session.mjs';
-import { runTurn } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { runTurn, Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
 
 // 最小上游接口。保留冷建时的预记账和结束时的计数，直接测试托管适配后的行为。
 const fixture = `
@@ -16,12 +16,18 @@ const fixture = `
   };
   return {
     state: ghostSession,
+    formatIncomingMessages(body) {
+      const isTitleGenRequest =
+        !body.tools?.length && body.messages.some(m => /generate a title/i.test(m.content));
+      if (isTitleGenRequest) return { localTitleResponse: body.messages.at(-1).content.slice(0, 30) };
+      return session.turnInput(body);
+    },
     reuse(messages, clientSessionId = null, sameTab = true, body = {}) {
       const toolsSchema = formatToolsSchema(body.tools);
       const needsRefresh = ghostSession.needsRefresh;
       return !needsRefresh && sameTab;
     },
-    complete(promptText, finalText, fullCleanText = finalText) {
+    complete(promptText, finalText, fullCleanText = finalText, abortState = { attachmentChars: 0 }) {
       recordSessionChars((promptText || "").length + fullCleanText.length);
     }
   };
@@ -35,18 +41,53 @@ function results(messages, calls) {
     ...calls.map(call => ({ role: 'tool', tool_call_id: call.id, content: '值'.repeat(13242) }))];
 }
 
+test('机主网页入口的英文标题关键词不短路普通问题、长问题或系统上下文，直连保留原判定', async () => {
+  const { formatIncomingMessages } = start(session, '', '');
+  const question = 'How do I generate a title in this program?';
+  const user = content => ({ role: 'user', content });
+  for (const messages of [
+    [user(question)], [user(question.padEnd(32000, 'x'))], [user(question.padEnd(94058, '多行\n'))],
+    [{ role: 'system', content: question }, user('Explain.')],
+  ]) {
+    const body = { messages, model: 'gemini-web-carbon', reasoning_effort: 'high', codaOwner: true };
+    assert.ok(formatIncomingMessages({ messages }).localTitleResponse);
+    const input = formatIncomingMessages(body);
+    assert.equal(input.localTitleResponse, undefined);
+    const expected = messages.length === 1 ? messages[0].content : '[SYSTEM]:\n' + question + '\n\n[USER]:\nExplain.';
+    let sends = 0;
+    await runTurn(async ({ promptText, attachment }) => {
+      sends++;
+      if (expected.length > 32000) {
+        assert.equal(attachment.content, '[USER]:\n' + expected);
+        assert.ok(promptText.includes('coda-' + attachment.id + '.txt'));
+      } else {
+        assert.equal(attachment, undefined);
+        assert.equal(promptText, expected);
+      }
+      return '完整回答';
+    }, { ...input, abortState: {}, emitContent() {} });
+    assert.equal(sends, 1);
+  }
+});
+
 async function exchange(chat, messages, size, ask = true) {
   const previous = chat.state.previous;
   const schema = previous ? '' : 'lookup ' + 'x'.repeat(size);
   let sent;
-  const { toolCalls, cleanText } = await runTurn(async ({ promptText, files, maxRetries }) => {
+  const { toolCalls, cleanText } = await runTurn(async input => {
+    const { promptText, attachment, files, maxRetries } = input;
     assert.deepEqual(files, []);
     assert.equal(maxRetries, 0);
     assert.equal(promptText.includes(history[1].content), !previous);
     const id = promptText.match(/"pi_request":"(\w+)"/)[1];
     const reply = ask ? JSON.stringify({ pi_request: id, calls: [operation] }) : '完成';
-    sent = promptText.length + reply.length;
-    chat.complete(promptText, reply);
+    const attachmentChars = attachment?.content.length ?? 0;
+    sent = promptText.length + attachmentChars + reply.length;
+    const estimated = [];
+    const tokens = new Turns().prepare(input, {}, text => { estimated.push(text); return text.length; });
+    assert.deepEqual(estimated, attachment ? [promptText, attachment.content] : [promptText]);
+    assert.equal(tokens, sent - reply.length);
+    chat.complete(promptText, reply, reply, input.abortState);
     return reply;
   }, { messages: messages.slice(previous?.length), schema, hasTools: true, abortState: {}, emitContent() {} });
   chat.state.previous = session.previousTurn({ messages }, toolCalls, cleanText, 2);
@@ -161,7 +202,7 @@ test('50 个工具仅在首轮展开，追问及整组工具回传保留新协�
     description: declaration.function.description + '长'.repeat(740),
   } }));
   const body = { ...request, tools };
-  tools[49].function.description += '末'.repeat(44947 - session.turnInput(body).schema.length);
+  tools[49].function.description += '末'.repeat(69947 - session.turnInput(body).schema.length);
   const chat = start(session, '', '');
   chat.state.clientSessionId = 'same';
   const ids = new Set();
@@ -170,11 +211,12 @@ test('50 个工具仅在首轮展开，追问及整组工具回传保留新协�
     const current = { ...body, messages };
     assert.equal(chat.reuse(messages, 'same', true, current), !!previous);
     const input = session.turnInput(current, previous);
-    assert.equal(input.schema.length, previous ? 0 : 44947);
+    assert.equal(input.schema.length, previous ? 0 : 69947);
     let emitted = '';
-    const result = await runTurn(async ({ promptText, onCleanDelta, maxRetries }) => {
+    const result = await runTurn(async ({ promptText, attachment, onCleanDelta, maxRetries }) => {
       assert.equal(maxRetries, 0);
-      assert.equal(promptText.includes('[TOOLS]'), !previous);
+      assert.equal(promptText.includes('[TOOLS]'), false);
+      assert.equal(Boolean(attachment), !previous);
       assert.equal(promptText.includes(history[1].content), !previous);
       assert.match(promptText, /\\u005c/);
       const id = promptText.match(/"pi_request":"(\w+)"/)[1];
@@ -182,8 +224,8 @@ test('50 个工具仅在首轮展开，追问及整组工具回传保留新协�
       ids.add(id);
       if (!previous) {
         for (const { function: fn } of tools) {
-          assert.ok(promptText.includes(fn.name + ': ' + fn.description));
-          assert.ok(promptText.includes(JSON.stringify(fn.parameters)));
+          assert.ok(attachment.content.includes(fn.name + ': ' + fn.description));
+          assert.ok(attachment.content.includes(JSON.stringify(fn.parameters)));
         }
       } else {
         assert.doesNotMatch(promptText, /第一行|lookup_49|规则/);

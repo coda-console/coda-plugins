@@ -25,7 +25,7 @@ test('重启保留本机安装标识，显式关闭托管后作废，损坏时�
 function fixture() {
   const site = randomUUID(), epoch = randomUUID(), tab = randomUUID();
   const params = { tab, top: '1', href: 'https://gemini.google.com/u/2/app',
-    coda: '2', models: '1', reply: '1', context: '1', claim: '1', epoch };
+    coda: '2', models: '1', reply: '1', context: '2', claim: '1', epoch };
   const bridge = {
     commands: [], tab() { return this.page; }, busy() { return !!this.processing; },
     touch(page, claim) {
@@ -124,7 +124,7 @@ test('仅开始前或收到本轮明确未发送回执时确认工具结果未�
 
 test('新进程、过期和在途失联都不能凭旧轮询取得下一条命令，手动连接也必须显式登记', () => {
   const { bridge, get } = fixture();
-  for (const patch of [{ context: '' }, { context: '0' }, { top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' },
+  for (const patch of [{ context: '' }, { context: '0' }, { context: '1' }, { top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' },
     { href: 'https://gemini.google.com/app/old' }, { href: 'https://example.test/app' }])
     assert.equal(get(patch), undefined);
   bridge.commands.push({ id: 1 });

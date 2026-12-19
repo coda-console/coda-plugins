@@ -4,10 +4,12 @@ import { messageText, toolRejection } from './session.mjs';
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
 export const mismatchCode = 'input_mismatch_before_send';
+export const attachmentCode = 'attachment_failed_before_send';
 const failures = new Map([
   [toolRejection.code, Error('工具回传页面已改变')],
   [selectionCode, Error('网页选档失败')],
   [truncatedCode, Error('网页输入被截断')],
+  [attachmentCode, Error('网页附件或输入核验失败')],
   [mismatchCode, Error('网页输入不一致')],
 ]);
 
@@ -17,6 +19,23 @@ export class Turns {
   #cancelled;
   #beforeSend;
   #started = false;
+  #plan;
+
+  prepare({ attachment, promptText, abortState }, tab, estimateTokens) {
+    abortState.attachmentChars = attachment?.content.length ?? 0;
+    if (attachment) {
+      abortState.plan = attachment.id;
+      this.#plan = { attachment, promptText, abortState, tab, stage: 'claim' };
+    }
+    return estimateTokens(promptText) + (attachment ? estimateTokens(attachment.content) : 0);
+  }
+
+  // 上游只接收正文、空 files。长轮的正文也只随本轮附件一起领取。
+  take(actions) {
+    if (!this.#plan) return actions;
+    return actions.map(action => action.command === 'prompt'
+      ? { command: 'text_plan', id: action.id, plan: this.#plan.attachment.id } : action);
+  }
 
   command(command, id, tab) {
     // 新建对话也会核对档位，只有开始生成才允许写入回复。
@@ -27,6 +46,7 @@ export class Turns {
   }
 
   release() {
+    this.#plan = undefined;
     this.#started = false;
     this.completedId = undefined;
     this.#current = undefined;
@@ -47,10 +67,22 @@ export class Turns {
     const data = req.body;
     if (!tab || data?.tabId !== tab.id || typeof data.href !== 'string' ||
         !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
+    if (data.behaviour === 'ack' && this.#beforeSend?.id === data.id) this.#beforeSend = undefined;
+    if (data.behaviour === 'text_plan') {
+      const plan = this.#plan;
+      if (!plan || plan.tab !== tab || plan.abortState.aborted || data.plan !== plan.attachment.id ||
+          this.#beforeSend?.command !== 'start_completion' || this.#beforeSend.tab !== tab ||
+          data.id !== this.#current || !pendingActions.has(data.id) ||
+          !plan.stage || plan.stage !== data.stage) return res.sendStatus(409);
+      plan.stage = { claim: 'paste', paste: 'write', write: 'send' }[data.stage];
+      const payload = data.stage === 'claim' ? { text: plan.promptText, content: plan.attachment.content } : {};
+      return res.status(200).json({ id: data.id, plan: data.plan, stage: data.stage, ...payload });
+    }
     // 上游会给 pending 错误加前缀，ack 后则改走事件。仅在原指令仍待确认时直接拒绝它。
     if (data.behaviour === 'error' && failures.has(data.code)) {
       const current = this.#beforeSend;
-      if (current?.tab !== tab || current.command !== data.command || current.id !== data.id ||
+      if ((data.code === attachmentCode && (!this.#plan || this.#plan.tab !== tab || this.#plan.abortState.aborted)) ||
+          current?.tab !== tab || current.command !== data.command || current.id !== data.id ||
           (data.code !== selectionCode && current.command !== 'start_completion'))
         return res.sendStatus(409);
       const action = pendingActions.get(data.id);
@@ -77,32 +109,46 @@ export class Turns {
 const end = '【END_RESPONSE】';
 export const invalidRequest = '网页工具请求格式无效，本批工具未执行。';
 
-// 网页只有一个文本框。保留消息原文，只给多角色上下文和结构化的调用记录加边界。
-function inputText(messages, schema, id) {
-  if (messages.length === 1 && messages[0].role === 'user') {
-    const text = messageText(messages[0].content);
-    if (!text.trim()) throw Error('网页请求正文为空');
-    if (!id) return text;
-  }
-  const parts = [];
-  if (id) {
-    parts.push([
-      'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
-      '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
-      // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
-      String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
-      ...(schema ? ['[TOOLS]:', schema] : []),
-    ].join('\n'));
-  }
-  for (const { role, content, tool_call_id, tool_calls } of messages) {
+// 先按原结构组装，按 LF 规范化后的实际 UTF-16 长度选路。角色边界只来自消息数组。
+function planInput(messages, schema, id) {
+  const single = messages.length === 1 && messages[0].role === 'user';
+  if (single && !messageText(messages[0].content).trim()) throw Error('网页请求正文为空');
+  const protocol = id ? [
+    'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
+    '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
+    // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
+    String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
+  ].join('\n') : '';
+  const normalize = text => text.replace(/\r\n?/g, '\n');
+  const declaration = id && schema ? '[TOOLS]:\n' + normalize(schema) : '';
+  const records = messages.map(({ role, content, tool_call_id, tool_calls }) => {
     const label = role === 'tool' ? 'TOOL_RESULT (' + tool_call_id + ')' : role.toUpperCase();
-    parts.push('[' + label + ']:\n' + messageText(content));
+    let text = (single && !id ? '' : '[' + label + ']:\n') + messageText(content);
     if (tool_calls?.length) {
       const calls = tool_calls.map(({ id, function: fn }) => ({ id, name: fn.name, arguments: fn.arguments }));
-      parts.push('[TOOL_CALLS]:\n' + JSON.stringify(calls));
+      text += '\n\n[TOOL_CALLS]:\n' + JSON.stringify(calls);
     }
-  }
-  return parts.join('\n\n');
+    return normalize(text);
+  });
+  const join = (...parts) => parts.filter(Boolean).join('\n\n');
+  const promptText = join([protocol, declaration].filter(Boolean).join('\n'), records.join('\n\n'));
+  if (promptText.length <= 32000) return { promptText };
+
+  const key = randomUUID();
+  const file = 'coda-' + key + '.txt';
+  const tools = messages.at(-1).role === 'tool';
+  const split = tools ? messages.findLastIndex(message => message.role !== 'tool') + 1 : messages.length - 1;
+  const context = join(declaration, records.slice(0, split).join('\n\n'));
+  const current = records.slice(split).join('\n\n');
+  const inline = join('Read ' + file + ' for context. The current input follows here.', protocol, current);
+  if (context && inline.length <= 32000)
+    return { promptText: inline, attachment: { id: key, content: context } };
+
+  const where = tools ? 'the complete current tool results' : 'the current input';
+  return {
+    promptText: join('Read ' + file + ' and respond to ' + where + ' at the end of that file.', protocol),
+    attachment: { id: key, content: join(context, single && !id ? '[USER]:\n' + current : current) },
+  };
 }
 
 const exactKeys = (item, a, b) => item && Object.hasOwn(item, a) && Object.hasOwn(item, b) && Object.keys(item).length === 2;
@@ -145,9 +191,9 @@ function requests(text, id) {
 
 export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent }) {
   const id = hasTools && randomUUID().slice(0, 8);
-  const promptText = inputText(messages, schema, id);
+  const plan = planInput(messages, schema, id);
   let emitted = '', pending = '';
-  const final = await run({ promptText, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
+  const final = await run({ ...plan, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
     onCleanDelta(delta) {
       pending += delta;
       // 可能是结构化请求时等完整回复。普通回复仍实时发送，保留可能被分块的尾标记。

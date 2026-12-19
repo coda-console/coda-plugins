@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { invalidRequest, mismatchCode, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, invalidRequest, mismatchCode, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -58,6 +58,10 @@ function checkBeforeSend(error) {
   if (code === toolRejection.code) throw toolRejection;
   if (code === selectionCode)
     throw failure(422, '无法确认网页模型和强度，本次网页消息未发送，请核对档位后重新连接。');
+  if (code === attachmentCode || code === 'tool_' + attachmentCode)
+    throw Object.assign(failure(422, '网页附件或输入核验失败，本次网页消息未发送。' +
+      (code.startsWith('tool_') ? '工具已执行，结果未发送，请勿重复执行。' : '') +
+      '文件可能已上传给 Google，请勿手动发送残留内容，核对记录后另开空白临时对话重新连接。'), { code: attachmentCode });
   const truncated = code === truncatedCode || code === 'tool_' + truncatedCode;
   if (!truncated && code !== mismatchCode && code !== 'tool_' + mismatchCode) return;
   const reason = truncated ? '网页输入被截断' : '输入框文字或换行不一致';
@@ -191,10 +195,10 @@ export function handler(base, port, gateway, ownerBase) {
       if (rejected) error = failure(422, toolRejection.message);
       let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
       if (gateway && submitted && (!error.status || error.status >= 500))
-        message += '。本轮结果未确认，自动重连只恢复连接，请勿重复发送或执行工具。';
+        message += '。本轮结果未确认，自动重连只恢复连接，请勿重复发送或执行工具。长文本文件可能已上传给 Google，请勿手动发送残留内容。';
       const value = { error: { type: 'bridge_error', message } };
-      // 机主路由仅透传成功响应的事件流。网页离线时网关可能在首帧前就拒绝工具结果。
-      if (!res.headersSent && rejected && input.stream !== false)
+      // 机主路由仅透传成功响应的事件流。网页离线时网关可能在首帧前就拒绝工具结果或附件。
+      if (!res.headersSent && (rejected || error.code === attachmentCode) && input.stream !== false)
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
       else json(res, error.status ?? 502, value);

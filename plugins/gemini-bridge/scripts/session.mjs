@@ -3,12 +3,14 @@ import { createHash } from 'node:crypto';
 // 上游的冷建、续轮判定和完成回执分布在不同代码段。在网关切分源码之前统一适配。
 export function adapt(source) {
   const edits = [
+    // 机主网页入口不发后台标题请求，正文和系统指令里的标题关键词都属于实际输入。
+    ['const isTitleGenRequest =', 'const isTitleGenRequest = body.codaOwner !== true &&'],
     // 上游合成的附件不会发送，只需保留工具开关，避免重新格式化整份声明。
     ['const toolsSchema = formatToolsSchema(body.tools);', 'const toolsSchema = session.hasTools(body);'],
     ['cumulativeChars: prompt.length + contextFileContent.length,', 'cumulativeChars: 0,'],
     ['!needsRefresh &&', 'session.canReuse(ghostSession, messages, clientSessionId, body) &&'],
     ['recordSessionChars((promptText || "").length + fullCleanText.length);',
-      'recordSessionChars(session.exchangeLength(promptText, finalText || fullCleanText));'],
+      'recordSessionChars(session.exchangeLength(promptText, finalText || fullCleanText) + abortState.attachmentChars);'],
   ];
   for (const [before, after] of edits) {
     if (!source.includes(before) || source.indexOf(before) !== source.lastIndexOf(before))
@@ -18,7 +20,7 @@ export function adapt(source) {
   return source;
 }
 
-// 托管网关不再附带合成文件。输入换行按用户脚本的方式计数。
+// 附件在组装时已统一换行。输入换行按用户脚本的方式计数。
 export function exchangeLength(prompt, reply) {
   return prompt.replace(/\r\n?/g, '\n').length + reply.length;
 }

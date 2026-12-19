@@ -7,6 +7,8 @@ import { done, frame, prompt } from './fixture.mjs';
 
 for (const [code, fixed] of [
   ['tool_context_before_send', '工具已执行，结果未发送，请勿重复执行'],
+  ['attachment_failed_before_send', '网页附件或输入核验失败'],
+  ['tool_attachment_failed_before_send', '网页附件或输入核验失败'],
   ['selection_failed_before_send', '本次网页消息未发送，请核对档位后重新连接'],
   ['input_truncated_before_send', '网页输入被截断'],
   ['input_mismatch_before_send', '输入框文字或换行不一致'],
@@ -37,7 +39,7 @@ for (const [code, fixed] of [
     const api = await listen(handler('/v1', port, managed ? { prefix: '/managed' } : undefined));
     for (stream of [true, false]) {
       for (const mode of ['known', 'text', 'unknown', ...(stream ? ['late'] : []),
-        ...(context ? ['ordinary', 'offline'] : [])]) {
+        ...(context ? ['ordinary', 'offline'] : code.includes('attachment_') ? ['offline'] : [])]) {
         offline = mode === 'offline';
         partial = mode === 'late' ? frame({ content: '正文' }) : '';
         error = { type: 'bridge_error', code: mode === 'text' ? undefined : mode === 'unknown' ? code + '2' : code,
@@ -50,6 +52,10 @@ for (const [code, fixed] of [
         assert.equal(calls, ++requests);
         if (managed && (mode === 'known' || offline)) {
           assert.ok(text.includes(fixed));
+          if (code.includes('attachment_')) {
+            assert.match(text, /本次网页消息未发送.*文件可能已上传.*请勿手动发送残留内容/);
+            assert.equal(text.includes('工具已执行，结果未发送，请勿重复执行'), code.startsWith('tool_'));
+          }
           if (code.includes('input_')) {
             assert.match(text, /本次网页消息未发送.*请勿手动发送残留内容.*空白临时对话/);
             assert.equal(text.includes('缩短输入或减少上下文'), code.includes('truncated'));

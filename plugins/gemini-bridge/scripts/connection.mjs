@@ -30,7 +30,7 @@ export function poll(bridge, params, site, epoch) {
   const auto = params.get('coda') === '2', claim = params.get('claim') === '1';
   if (!uuid.test(id) || !/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app$/.test(href) ||
       params.get('top') !== '1' || params.get('models') !== '1' || params.get('reply') !== '1' ||
-      params.get('context') !== '1' ||
+      params.get('context') !== '2' ||
       !['0', '1'].includes(params.get('claim')) || (!auto && params.get('coda') !== '1')) return;
   if (auto && (!site || !epoch || params.get('epoch') !== epoch)) return { reconnect: true };
   const page = bridge.tab();

@@ -48,10 +48,10 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
   .replace('await performAction("prompt",', 'if (abortState.aborted) throw Error("Cancelled"); await performAction("prompt",')
   // 只采用上游的会话判定。忽略其改写的 prompt 和合成附件，续轮按已核对的前缀截取原消息。
   .replace('performAction("start_completion", {},',
-    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, previousId: abortState.previousId, toolContinuation: abortState.toolContinuation, returningTools: abortState.returningTools },') + `
+    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, previousId: abortState.previousId, toolContinuation: abortState.toolContinuation, returningTools: abortState.returningTools, plan: abortState.plan },') + `
     const fullReasoningAccumulated = "";
     const { toolCalls, cleanText } = await runTurn(input => {
-      inputTokens = estimateTokens(input.promptText);
+      inputTokens = turns.prepare(input, tab(), estimateTokens);
       return runSingleGeminiTurn(input);
     }, { ...input, abortState, emitContent });
     if (abortState.aborted) return;
@@ -90,7 +90,7 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
   ` +
   managed +
   `
-  return { app, tab, busy: () => isBusy, take: () => outbox.splice(0),
+  return { app, tab, busy: () => isBusy, take: () => turns.take(outbox.splice(0)),
     touch(page, claim) {
       if (page !== activeTab) {
         activeTab = page;
