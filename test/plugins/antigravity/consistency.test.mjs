@@ -19,7 +19,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -106,7 +106,7 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
     },
   };
 
-  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent,
+  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent, machine: { host: hostname(), user: userInfo().username },
     meta: { agy: version, layer: JSON.parse(await readFile(manifest)).version,
       '模型提供方': 'Gemini API Key 模式（两侧同为 modelProvider: gemini）；账号模式（cloudcode）离线比不了，未覆盖' } });
 });

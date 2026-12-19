@@ -88,7 +88,7 @@
   
   - Replies render as GitHub-flavored Markdown: headings, lists, tables, links, inline code and fenced code blocks with syntax highlighting. When comparing options or listing several attributes per item, use a table rather than space-aligned text.
   - A ```mermaid code block renders as a diagram (
-  …（共 7277 字符，全文见 JSON 报告）
+  …（共 7037 字符，全文见 JSON 报告）
   ````
 
 ### `declare.first-turn`
@@ -113,8 +113,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -197,7 +197,7 @@
   
   - Replies render as GitHub-flavored Markdown: headings, lists, tables, links, inline code and fenced code blocks with syntax highlighting. When comparing options or listing several attributes per item, use a table rather than space-aligned text.
   - A ```mermaid code block renders as a diagram (
-  …（共 7277 字符，全文见 JSON 报告）
+  …（共 7037 字符，全文见 JSON 报告）
   ````
 
 - **待修** `/messages/0/parts/0/text`，请求 `declare.first-turn#0`，本地第 5 行 / 借用第 36 行，重复 73 次
@@ -236,8 +236,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -334,8 +334,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -432,8 +432,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -530,8 +530,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -628,8 +628,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -726,8 +726,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -861,8 +861,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1044,8 +1044,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1173,8 +1173,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1271,8 +1271,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1383,8 +1383,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1548,8 +1548,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1660,8 +1660,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1772,8 +1772,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1884,8 +1884,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -1996,8 +1996,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2112,8 +2112,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2240,8 +2240,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2354,8 +2354,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2480,8 +2480,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2606,8 +2606,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2718,8 +2718,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2836,8 +2836,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -2962,8 +2962,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -3060,8 +3060,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：
@@ -3158,8 +3158,8 @@
 
   ```
   - agy-customizations (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md): Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers.
-  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Sta
-  …（共 3161 字符，全文见 JSON 报告）
+  - antigravity-guide (<TMPDIR>/agy-consistency-<tmp>/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md): Guide and live docs workflow for Google Antigravity (AGY, `agy` CLI, App, IDE, extensions, Python SDK). Activate for questions on Antigravity features, models, sign-in, plans, Google Workspace, Gemini for business (Team Standard and Team Premium), pay-as-you-go (PAYG), pricing, billing, quotas, AI credits, upgrades, r
+  …（共 2873 字符，全文见 JSON 报告）
   ```
 
   借用：

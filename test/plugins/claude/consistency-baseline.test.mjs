@@ -16,14 +16,40 @@ test('改名、删除探测：路径引号括起、只动本次运行目录里�
   await movesConfined(new URL('./consistency/', import.meta.url));
 });
 
+// A machine's identity as a run's entry gives it to redact: fixed, so these hold under any account on any host.
+const MACHINE = { host: 'mac-7.local', user: 'tester' };
+
 test('脱敏只换本次运行自己的临时根：系统临时目录里 Claude 后台任务的固定路径不动，换一个 TMPDIR 同一份报告照样过棘轮', () => {
   const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8');
   assert.match(committed, /"local": "[^"]*\/private\/tmp\/claude-\d+\/<tmp>\/<tmp>\/tasks\//);
   for (const tmp of ['/private/tmp', '/private/var/folders/ab/cd_ef/T']) {
-    const written = redact(committed.replaceAll('<TMPDIR>', tmp), [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`]);
-    assert.deepEqual(ratchet(JSON.parse(committed), JSON.parse(written)), [], tmp);
-    assert.equal(written, committed, tmp);
+    const raw = JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', MACHINE.host).replaceAll('<user>', MACHINE.user));
+    const written = redact(raw, [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`], MACHINE);
+    assert.deepEqual(ratchet(JSON.parse(committed), written), [], tmp);
+    assert.equal(JSON.stringify(written, null, 2) + '\n', committed, tmp);
   }
+});
+
+test('脱敏只换差异取值里作为完整名字出现的机器身份：键名、报告自己的字段、含同样片段的词与路径不动，新的待修照样拦下', () => {
+  const machine = { host: 'mac.local', user: 'fix' }, roots = ['/tmp/run-ab'];
+  const item = (local, borrowed) => ({ probe: 'fix.probe', request: 'fix.probe#0', path: '/tools/fix', local, borrowed, class: 'fix', gap: 'G3' });
+  const report = { meta: { local: 'fix on mac.local' }, coverage: [{ gap: 'G3', status: 'differs', fix: 2 }], differences: [
+    item({ fix: 'fix', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(fix) gid=20', '/Users/fix/x', '/Users/fixture/x', 'the fix.']),
+    item('Darwin mac.local 27.2.0 imac.local mac.localdomain mac.local.', '/tmp/run-ab /tmp/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n/tmp/run-ab'),
+    // A tool result that is JSON text (the controller's bash): its escapes `\n`, `\t` are no letters of a name.
+    item('mac.local', [{ type: 'text', text: JSON.stringify({ output: '\nmac.local\n\tfix\n/tmp/run-ab/x\nnmac.local' }) }]),
+    // An escaped newline before each name, and a backslash itself (`\\` in JSON) and then `n`, which is no escape.
+    item(JSON.stringify({ output: '\nmac.local\nfix\n/tmp/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix\\n/tmp/run-ab/x' })),
+  ] };
+  const redacted = redact(report, roots, machine);
+  assert.deepEqual(redacted, { ...report, differences: [
+    item({ fix: '<user>', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(<user>) gid=20', '/Users/<user>/x', '/Users/fixture/x', 'the <user>.']),
+    item('Darwin <hostname> 27.2.0 imac.local mac.localdomain <hostname>.', '<TMPDIR>/run-ab <TMPDIR>/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n<TMPDIR>/run-ab'),
+    item('<hostname>', [{ type: 'text', text: JSON.stringify({ output: '\n<hostname>\n\t<user>\n<TMPDIR>/run-ab/x\nnmac.local' }) }]),
+    item(JSON.stringify({ output: '\n<hostname>\n<user>\n<TMPDIR>/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix\\n/tmp/run-ab/x' })),
+  ] });
+  // A 「待修」 the baseline does not have stays one when the user's name is the class it has.
+  assert.deepEqual(ratchet({ differences: [] }, redacted).map(entry => entry.now), [1, 1, 1, 1]);
 });
 
 test('G5 取自 mcp__coda__status 的实际调用结果：借用侧转发失败或缺结果时是未完成，结果里的差异归 G5，不报无差异', () => {

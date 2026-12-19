@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import { homedir, hostname, tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { createInterface } from 'node:readline';
 import { backendProject } from './lend-backend.mjs';
@@ -142,14 +142,24 @@ export function settle({ turn, end, cleanup }) {
   };
 }
 
-// A report as committed (JSON or Markdown text): this run's own temporary directories (`roots`, as the report writes them) as
-// `<TMPDIR>/<name>` where a whole path is one of them or in one (another path in the system's temporary directory, as Claude Code's
-// own /tmp/claude-<uid>, stays as it is), host name and user name as `<hostname>`, `<user>`. The ratchet compares the report of a
-// run redacted the same way.
-export function redact(text, roots) {
+// A report as committed: in the values it quotes from the recordings (each difference's `local` and `borrowed`; their strings, not
+// their keys) this run's own temporary directories (`roots`, as the report writes them) as `<TMPDIR>/<name>` where a whole path is
+// one of them or in one (another path in the system's temporary directory, as Claude Code's own /tmp/claude-<uid>, stays as it is),
+// and the machine's identity (`machine`: `host`, `user`, as the caller gives them) as `<hostname>`, `<user>` where each is a whole
+// name, not part of a longer word, name or path segment; an escape (`\n`, `\r`, `\t`: an odd run of backslashes before the letter)
+// of a JSON text a tool result holds as a string, as the controller's do, is no part of one, a backslash itself (`\\`) and its
+// letter are. The report's own fields (class, gap, probe, path…) stay as they are. The ratchet compares the report of a run
+// redacted the same way.
+export function redact(report, roots, { host, user }) {
   const literal = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  for (const root of new Set(roots)) text = text.replace(new RegExp(`(?<![\\w.~/-])${literal(root)}(?![\\w.-])`, 'g'), `<TMPDIR>/${basename(root)}`);
-  return text.replaceAll(hostname(), '<hostname>').replace(new RegExp(`\\b${literal(userInfo().username)}\\b`, 'g'), '<user>');
+  const after = chars => `(?:(?<![${chars}])|(?<=(?<!\\\\)(?:\\\\\\\\)*\\\\[nrt]))`;
+  const whole = name => new RegExp(`${after('\\w.-')}${literal(name)}(?![\\w-]|\\.\\w)`, 'g');
+  const rules = [...[...new Set(roots)].map(root => [new RegExp(`${after('\\w.~/-')}${literal(root)}(?![\\w.-])`, 'g'), `<TMPDIR>/${basename(root)}`]),
+    [whole(host), '<hostname>'], [whole(user), '<user>']];
+  const strings = value => typeof value === 'string' ? rules.reduce((text, [pattern, to]) => text.replace(pattern, to), value)
+    : Array.isArray(value) ? value.map(strings)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, strings(item)])) : value;
+  return { ...report, differences: report.differences.map(item => ({ ...item, local: strings(item.local), borrowed: strings(item.borrowed) })) };
 }
 
 // The probes that move or remove files: every path their commands name must be in a directory this run made for itself, else they
@@ -352,8 +362,8 @@ export function endLoop(scratch) {
 // names in `normalize` of its own normalization tables, added to the built-in one): each side run twice and normalized the same,
 // the report of the two with each difference under the gap it shows and the agent's notes (the same in JSON and Markdown), held to
 // the committed baseline by the ratchet. CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report (with this
-// machine's temporary directory, host and user redacted, as the baseline is).
-export async function check(t, kit, { assets, local, lent, meta, normalize = [] }) {
+// run's temporary directories and the `machine` it ran on — `host`, `user` — redacted, as the baseline is).
+export async function check(t, kit, { assets, local, lent, meta, machine, normalize = [] }) {
   const asset = name => JSON.parse(readFileSync(new URL(name, assets)));
   const catalog = kit.builtinCatalog(), rules = kit.loadRules(kit.builtinRules(), ...normalize.map(asset)), probes = kit.plan(catalog, asset('mapping.json'));
   const timing = {};
@@ -384,18 +394,19 @@ export async function check(t, kit, { assets, local, lent, meta, normalize = [] 
   // Each difference under the gap it shows, the coverage table of those (gaps.json), the same in JSON and Markdown; a gap shown by
   // a tool call's result as both sides got it.
   const gaps = asset('gaps.json'), attributed = attribute(gaps.results ? { ...compared, results: called(runs, gaps.results) } : compared, gaps);
-  const { report, markdown: md } = annotate(attributed, kit.markdown(attributed), gaps.notes);
-  // The runs' own temporary directories as the report writes them, each normalized as its run is.
+  // The runs' own temporary directories as the report writes them, each normalized as its run is; the Markdown made of the redacted
+  // report.
   const roots = Object.values(runs).flatMap(run => run.roots.map(root => kit.normalize(root, rules, run)));
-  const written = redact(JSON.stringify(report, null, 2) + '\n', roots);
+  const redacted = redact(attributed, roots, machine);
+  const { report, markdown: md } = annotate(redacted, kit.markdown(redacted), gaps.notes);
   if (out) {
-    await writeFile(join(out, 'report.json'), written);
-    await writeFile(join(out, 'report.md'), redact(md, roots));
+    await writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+    await writeFile(join(out, 'report.md'), md);
   }
   assert.deepEqual(report.coverage.filter(row => row.status === 'incomplete').map(row => row.gap), [], '有差距没录到两侧成功的调用结果（未完成）');
   t.diagnostic(JSON.stringify({ timing, totals: report.totals, coverage: report.coverage.map(row => `${row.gap}:${row.status}`) }));
   // 「待修」 only fewer than the baseline's, never more (baseline/report.json).
-  assert.deepEqual(ratchet(asset('baseline/report.json'), JSON.parse(written)), [], '待修比基线多：修好后重跑或审过后更新基线');
+  assert.deepEqual(ratchet(asset('baseline/report.json'), report), [], '待修比基线多：修好后重跑或审过后更新基线');
 }
 
 // The committed baseline of an agent's check (`assets` as `check` takes them) holds: every gap G1–G11 has an entry whose status is
