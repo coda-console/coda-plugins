@@ -94,7 +94,8 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] } },
     network: { tcpDefault: 'direct', tcp: { 'daily-cloudcode-pa.googleapis.com:443': modelProxy,
       'cloudcode-pa.googleapis.com:443': modelProxy, 'aicode.googleapis.com:443': modelProxy } },
-    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true }],
+    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true,
+      stagingPrefix: 'antigravity-oauth-token.tmp-' }],
   });
 });
 

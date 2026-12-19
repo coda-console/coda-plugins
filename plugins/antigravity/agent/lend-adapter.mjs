@@ -24,7 +24,7 @@ export function antigravityAdapter({ source = agyTool(), storage, report, modelP
     },
     view,
     network: profile?.network ?? { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
-    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true }],
+    credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true, stagingPrefix: 'antigravity-oauth-token.tmp-' }],
   };
   function writeMcp(directory, servers, signal) {
     const mcpServers = Object.fromEntries(servers.map(({ name, url }) => [name, { url }]));

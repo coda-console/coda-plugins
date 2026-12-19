@@ -109,7 +109,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 agent-layer 里出借
 
-在 Apple Silicon Mac 上，Antigravity 1.22.3 默认使用平台包 `@coda-console/layer-darwin-arm64@1.4.2`，支持令牌写回和整机视图（`project-root`）。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
+在 Apple Silicon Mac 上，Antigravity 1.22.5 默认使用平台包 `@coda-console/layer-darwin-arm64@1.4.2`，支持令牌写回和整机视图（`project-root`）。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
 
 开发时可在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。同时填写以下两项可覆盖平台包，只填一项会报告未就绪。
 
@@ -124,7 +124,7 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`layer
 
 - 工作区由运行器通过 `CODA_ISOLATED_MCP` 连接项目机的 `coda.workspace-files`，优先挂到项目机真实路径，无法对齐时回退到 `/workspace/view/ws`。普通借用仅在 `layer-lend version --json` 声明支持 `lend@1` 和 `project-root` 时请求整机范围。兼容但不支持整机范围的版本沿用原描述。版本查询失败、协议不匹配或缺少必需特性时拒绝启动。封装、净室和模型目录探测不请求整机范围。新建、加载和恢复会话时按运行器实际回报的范围提示 agy。整机模式下原生文件工具可访问项目机上的任意路径，工作区模式下用命令读取工作区外的文件。运行器在初始化应答中声明 `provider-mount`，设置工作目录，项目文件操作和命令由项目机按授权执行。
 - 借用会话要求运行器支持 `mcp-forward`。插件先转交 `initialize`，每次启动或恢复时按 `running.mcpServers` 覆盖私有 HOME 的 `.gemini/config/mcp_config.json`，只写本代服务的名称和 HTTP 地址。工作区仍由挂载和命令提供方处理。插件经描述符 4 核对 `mcp.ready` 的会话与代次，写入成功才确认，写入失败或代次不符会拒绝本次打开。
-- 运行器经描述符 4 发起 `credential.read` 时，插件读取出借机的 agy 登录。虚拟令牌文件要求运行器支持 `credential-writeback`。agy 原地写入后，Layer 在最后一次关闭时经 `credential.commit` 提交。插件按读取时绑定的来源重读并比较代次，再更新原钥匙串项（保留原包装）或原子替换文件。钥匙串更新与 agy 一样通过 `/usr/bin/security -i` 的标准输入执行，完整命令超过 4096 字节时拒绝写回。agy 不加锁，比较与写入之间仍可能有并发更新。Secret Service 写回和删除登录会被拒绝。冲突、超时或钥匙串拒绝等失败只向项目机报告一次，下一轮可继续。审计代次仅含来源和随机代号。描述、命令行和会话 HOME 不写入登录令牌。
+- 运行器经描述符 4 发起 `credential.read` 时，插件读取出借机的 agy 登录。虚拟令牌文件要求运行器支持 `credential-writeback`。agy 原地写入后，Layer 在最后一次关闭时经 `credential.commit` 提交。agy 续期时先在同一目录写临时文件再改名覆盖令牌，插件为此声明暂存前缀 `antigravity-oauth-token.tmp-`（1.22.4 起），Layer 把这类改名也转为 `credential.commit`，续期后的登录可以写回出借机；此前改名会被 Layer 以 `EXDEV` 拒绝，新令牌存不回去。插件按读取时绑定的来源重读并比较代次，再更新原钥匙串项（保留原包装）或原子替换文件。钥匙串更新与 agy 一样通过 `/usr/bin/security -i` 的标准输入执行，完整命令超过 4096 字节时拒绝写回。agy 不加锁，比较与写入之间仍可能有并发更新。Secret Service 写回和删除登录会被拒绝。冲突、超时或钥匙串拒绝等失败只向项目机报告一次，下一轮可继续。审计代次仅含来源和随机代号。描述、命令行和会话 HOME 不写入登录令牌。
 - `friend-runtime.mjs` 用同一运行器在临时目录探测模型目录，不挂项目、不存盘。复用探测结果前重新校验清单和两个可执行文件。插件把运行器的安装状态和凭据状态、发布状态及模型目录结果写入 `coda/agent-runtime@1`。失败短句可发布，详细诊断只留在出借机。
 
 ### 空闲存盘与恢复
