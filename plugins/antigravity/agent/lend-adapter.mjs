@@ -7,8 +7,8 @@ import { lendAuth } from './lend-auth.mjs';
 
 const endpoints = ['daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.googleapis.com:443', 'aicode.googleapis.com:443'];
 
-export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}'), options) {
-  const manifest = resolveLayer(settings['antigravity.layerPath'], settings['antigravity.layerSha256'], options);
+export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')) {
+  const manifest = resolveLayer();
   return { ...manifest, snapshot: settings['antigravity.idleSnapshot'] !== false };
 }
 

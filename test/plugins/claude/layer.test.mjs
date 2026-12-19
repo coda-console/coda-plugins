@@ -104,7 +104,7 @@ process.exitCode = ${probe.code ?? 0};
     const importCoverage = claude ? { schema: 'layer-imports@2', apps: { claude, agy: covered } } : undefined;
     const manifest = JSON.stringify({ schema: 'layer-release@1', importCoverage, artifacts: [await artifact('layer-lend'), await artifact('layer')] });
     await writeFile(join(dir, 'manifest.json'), manifest);
-    return layerManifest({ CODA_CLAUDE_TEST_LAYER_MANIFEST: join(dir, 'manifest.json'), CODA_CLAUDE_TEST_LAYER_SHA256: hash('sha256', manifest) });
+    return { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifest) };
   };
   const runs = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
   return { binary, manifest: await pin(app), pin, runs };
@@ -230,37 +230,37 @@ test('cloud credentials keep borrowing app-sealed unless a setup token overrides
 test('Layer is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
   assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
   // The released 1.1.0 has no transparent-stdio.
-  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借运行器与插件版本不匹配');
+  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Layer 缺少 transparent-stdio');
   // A lender without the platform package (Linux).
-  const missing = layerManifest({}, { from: pathToFileURL(join(tmpdir(), 'nowhere.mjs')).href });
-  assert.match(await layerUnready(missing), /^出借机未安装 Layer 平台包 @coda-console\/layer-/);
+  const missing = layerManifest({ from: pathToFileURL(join(tmpdir(), 'nowhere.mjs')).href });
+  assert.match(await layerUnready(missing), /缺少 Layer 制品|平台不符/);
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
   assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
 });
 
 for (const [name, app, reason, probe] of [
   ['covered', covered, undefined],
-  ['unregistered', { ...covered, sha256: '0'.repeat(64) }, /未登记本版 Claude.*SDK .*SHA-256/],
-  ['unchecked', { sha256, status: 'unchecked' }, /未核对.*unchecked/],
-  ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖.*7 个导入/],
-  ['legacy manifest', null, /缺少 importCoverage/],
-  ['local uncovered', covered, /出借机未覆盖.*3 个导入/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 3 } } }],
-  ['local error', covered, /出错.*2.*no ICU/, { code: 2, report: { status: 'error', counts: null, error: 'no ICU' } }],
-  ['timeout', covered, /imports 超时/, { script: 'setInterval(() => {}, 1000)' }],
-  ['non-JSON', covered, /不是有效 JSON/, { script: "console.log('oops')" }],
-  ['wrong digest', covered, /CLI 摘要不符/, { report: { sha256: '0'.repeat(64) } }],
-  ['wrong schema', covered, /imports 报告格式/, { report: { schema: 'layer-imports@1' } }],
-  ['missing subcommand', covered, /不支持该子命令/, { code: 64, script: "console.error('unknown command: imports')" }],
-  ['nonzero covered', covered, /退出码.*1/, { code: 1 }],
-  ['wrong status', covered, /status=unchecked/, { report: { status: 'unchecked' } }],
-  ['missing counts', covered, /报告字段缺失/, { report: { counts: null } }],
-  ['missing cache identity', covered, /报告字段缺失/, { report: { dyldCache: null } }],
-  ['covered with gaps', covered, /出借机未覆盖.*2 个导入/, { report: { counts: { uncovered: 2 } } }],
+  ['unregistered', { ...covered, sha256: '0'.repeat(64) }, /未登记本版 Claude/],
+  ['unchecked', { sha256, status: 'unchecked' }, /未核对/],
+  ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖/],
+  ['legacy manifest', null, /未核对/],
+  ['local uncovered', covered, /未覆盖/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 3 } } }],
+  ['local error', covered, /核对 Claude 导入失败/, { code: 2, report: { status: 'error', counts: null, error: 'no ICU' } }],
+  ['timeout', covered, /核对 Claude 导入失败/, { script: 'setInterval(() => {}, 1000)' }],
+  ['non-JSON', covered, /核对 Claude 导入失败/, { script: "console.log('oops')" }],
+  ['wrong digest', covered, /核对 Claude 导入失败/, { report: { sha256: '0'.repeat(64) } }],
+  ['wrong schema', covered, /核对 Claude 导入失败/, { report: { schema: 'layer-imports@1' } }],
+  ['missing subcommand', covered, /核对 Claude 导入失败/, { code: 64, script: "console.error('unknown command: imports')" }],
+  ['nonzero covered', covered, /核对 Claude 导入失败/, { code: 1 }],
+  ['wrong status', covered, /核对 Claude 导入失败/, { report: { status: 'unchecked' } }],
+  ['missing counts', covered, /核对 Claude 导入失败/, { report: { counts: null } }],
+  ['missing cache identity', covered, /核对 Claude 导入失败/, { report: { dyldCache: null } }],
+  ['covered with gaps', covered, /核对 Claude 导入失败/, { report: { counts: { uncovered: 2 } } }],
+  ['build error', { sha256, status: 'error' }, /核对 Claude 导入失败/],
 ]) test(`Claude import coverage: ${name} determines the session route and catalog reason`, async t => {
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app, probe);
   const state = await scratch();
-  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state,
-    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest.path, CODA_CLAUDE_TEST_LAYER_SHA256: manifest.sha256 });
+  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
   t.after(async () => { await deactivate(); await host.close(); });
@@ -270,7 +270,7 @@ for (const [name, app, reason, probe] of [
     const catalog = body.spec.readiness?.catalog;
     if (catalog && catalog.state !== 'probing') published.resolve(catalog.reason);
     return result;
-  } });
+  } }, { resolve: () => manifest });
 
   const catalog = await published.promise;
   const session = Object.create(ClaudeSession.prototype);
@@ -340,14 +340,14 @@ test('Layer or app-sealed: the artifacts, the project machine\'s workspace, and 
     return { lent: !!session.lent, cwd: session.cwd };
   }
   assert.deepEqual(await choose({}), { lent: true, cwd: '/home/u/repo' });
-  assert.deepEqual(await choose({ unready: '出借运行器与插件版本不匹配' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ unready: '出借端 Layer 缺少 transparent-stdio' }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ unready: '出借机未安装 Layer 平台包 @coda-console/layer-linux-x64' }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ given: null }), { lent: false, cwd: '/lender/private/workspace' });
   // A session begun app-sealed runs out there; one begun in Layer goes on where it was mounted, and only in Layer.
   assert.deepEqual(await choose({ resume: 'id', sealed: { cwd: '/lender/private/workspace' } }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ resume: 'id', kept: { cwd: '/workspace/view/ws' } }), { lent: true, cwd: '/workspace/view/ws' });
-  assert.equal(await choose({ resume: 'id', kept: { cwd: '/home/u/repo' }, unready: '出借运行器与插件版本不匹配' }),
-    '这个会话在 Layer 里建立，Layer 未就绪：出借运行器与插件版本不匹配');
+  assert.equal(await choose({ resume: 'id', kept: { cwd: '/home/u/repo' }, unready: '出借端 Layer 缺少 transparent-stdio' }),
+    '这个会话在 Layer 里建立，Layer 未就绪：出借端 Layer 缺少 transparent-stdio');
 });
 
 // One SSE answer `DONE_<n>` per main-thread request; what each was sent is kept.
@@ -474,7 +474,7 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   const sealed = await lent(t, { directory, release: old, endpoint, server, root, stderr });
   const { sessionId: before } = await sealed.session.open({ cwd: directory, ...opening });
   assert.equal(sealed.session.lent, undefined);
-  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借运行器与插件版本不匹配/);
+  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借端 Layer 缺少 transparent-stdio/);
   assert.equal((await say(sealed.session, before, 'sealed one')).stopReason, 'end_turn');
   await sealed.session.close();
   assert.equal((await old.runs()).length, 0);
@@ -497,7 +497,7 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   await fresh.session.close();
   const refused = await lent(t, { directory, release: old, endpoint, server, root, stderr });
   await assert.rejects(refused.session.open({ cwd: directory, ...opening }, inLayer),
-    { message: '这个会话在 Layer 里建立，Layer 未就绪：出借运行器与插件版本不匹配' });
+    { message: '这个会话在 Layer 里建立，Layer 未就绪：出借端 Layer 缺少 transparent-stdio' });
 });
 
 test('a launch whose MCP configuration cannot be read fails with why, and the session still closes', { timeout: 120_000 }, async t => {

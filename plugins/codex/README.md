@@ -38,7 +38,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-在 Apple Silicon Mac 上，Codex 2.11.0 默认使用平台包 `@coda-console/layer-darwin-arm64@1.1.0`。开发时可同时设置 `CODA_CODEX_TEST_MANIFEST`（`manifest.json` 的绝对路径）和 `CODA_CODEX_TEST_SHA256`（清单文件的 SHA-256）覆盖默认制品，只填一项会报告未就绪。子进程校验清单和两个可执行文件后运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
+Codex 正式包不依赖 Layer 平台包。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。子进程校验清单和两个可执行文件后运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
 
 Layer 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Layer 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Layer 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 

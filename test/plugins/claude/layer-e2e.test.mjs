@@ -1,6 +1,7 @@
 // The Claude plugin's isolated entry with Claude Code in Layer on HVF (README「Layer 出借」): a build of agent-layer with
 // transparent stdio (`LEND_E2E_RELEASE`, its dist/release), a fake or real project machine, a local model and a synthetic key. Two turns,
 // each a cold `layer-lend run`, the second resuming the first. No real model, keychain or ~/.claude.
+import { layerFixture } from '../../helpers/layer-fixture.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -15,7 +16,7 @@ import { PassThrough } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { runLend } from '../../../plugins/claude/agent/lend.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
-import { GUEST_HOME, claudeDescriptor, layerManifest, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { GUEST_HOME, claudeDescriptor, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
 import { backendProject, listen } from '../lend-backend.mjs';
 import { resolveFrom } from '../plugin.mjs';
@@ -64,7 +65,7 @@ async function modelFixture(t, subscriptionType, project) {
   const manifest = resolve(release, 'manifest.json'), home = join(scratch, 'home'), directory = join(scratch, 'session');
   await mkdir(join(home, '.claude'), { recursive: true });
   const layer = {
-    CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
+    path: manifest, sha256: createHash('sha256').update(await readFile(manifest)).digest('hex'),
   };
   return { scratch, home, directory, model, layer, requests, handle, replies };
 }
@@ -132,7 +133,7 @@ async function sdkFixture(t, subscriptionType, tools = []) {
       descriptor.home.files = { 'ca.pem': cert };
       descriptor.harness.env.NODE_EXTRA_CA_CERTS = GUEST_HOME + '/ca.pem';
       exited = runLend({ descriptor, idle: () => false, ...lendAuth(env, process.stderr, syntheticLogin(subscriptionType)) }, {
-        manifest: layerManifest(f.layer), directory: dirname(env.HOME), callback: f.callback,
+        manifest: f.layer, directory: dirname(env.HOME), callback: f.callback,
         input, output, signal: stop.signal, onLog: log => t.diagnostic(log.message),
       }).then(({ code, signal }) => {
         output.end();
@@ -237,7 +238,7 @@ test('Claude Code in Layer gets the lender OAuth token through guest security', 
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-4-6'];
   const env = { ...layout.env, USER: 'lender', SHELL: '/bin/bash', ANTHROPIC_BASE_URL: model,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
-  const child = lendProcess({ command, args, env }, { manifest: layerManifest(layer), callback, home: layout.env.HOME,
+  const child = lendProcess({ command, args, env }, { manifest: layer, callback, home: layout.env.HOME,
     security: syntheticLogin('pro') });
   t.after(() => child.kill());
   const exited = once(child, 'exit');
@@ -256,7 +257,7 @@ function isolated(t, { scratch, home, directory, callback, layer, model }) {
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
     CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback,
-    ...layer,
+    ...layerFixture(layer.path, layer.sha256),
     ANTHROPIC_BASE_URL: model, ANTHROPIC_API_KEY: 'sk-ant-api03-synthetic', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
   } });
   let stderr = '';

@@ -16,6 +16,7 @@
 // report of the two is held to the committed baseline (consistency/baseline) by the ratchet (../consistency.mjs `check`).
 // CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report. Skipped, saying what is missing, without HVF, the Layer
 // release, CODA_TEST_AGENT_LAYER, the backend or the plugin's installed SDK CLI.
+import { layerFixture } from '../../helpers/layer-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -131,7 +132,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
       const directory = join(lender, 'session');
       const env = { PATH: '/usr/bin:/bin', HOME: lender, CLAUDE_CONFIG_DIR: join(lender, '.claude'), CODA_NODE: process.execPath,
         CODA_PLUGIN_PATH: PLUGIN, CODA_PLUGIN_STATE: join(lender, 'plugin-state'), CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: machine.callback,
-        CODA_CLAUDE_TEST_LAYER_MANIFEST: manifest, CODA_CLAUDE_TEST_LAYER_SHA256: sha256, ...modelEnv(model) };
+        ...layerFixture(manifest, sha256), ...modelEnv(model) };
       // Each run of the runner leaves its record once it has ended: a turn is over once its own run is, so the next one is a cold
       // start resuming the session, as after Coda's idle borrowed session sleeps (README「Layer 出借」). Only the latest runs' records
       // are kept, so the runs seen ended are counted as they are seen.

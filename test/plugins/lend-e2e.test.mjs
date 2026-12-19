@@ -1,3 +1,5 @@
+import { resolveLayer } from '../../plugins/antigravity/agent/lend.mjs';
+import { layerFixture } from '../helpers/layer-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -153,7 +155,7 @@ async function codex(t, commands, environment, refresh) {
   await writeFile(join(f.root, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: key }));
   const connect = (env = {}) => f.start('codex', { CODEX_HOME: f.root, CODA_PLUGIN_STATE: join(f.root, 'state'), ...env, CODA_CODEX_TEST_LEND: '1', CODA_CODEX_TEST_MODEL: proxy,
     CODA_CODEX_TEST_TLS_ROOTS: join(f.root, 'ca.pem'),
-    CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: f.sha256 });
+    ...layerFixture(f.path, f.sha256) });
   const init = { protocolVersion: 1, clientCapabilities: {} };
   const session = { cwd: '/project', mcpServers: [] };
   async function close(app) {
@@ -374,7 +376,7 @@ test('Codex reports no managed selection without falling back to the host API ke
 test('Codex reports Layer preflight failures to the project', codexOptions, async t => {
   const { f, init } = await codex(t, []);
   const app = f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1',
-    CODA_CODEX_TEST_MANIFEST: f.path, CODA_CODEX_TEST_SHA256: '0'.repeat(64) });
+    ...layerFixture(f.path, '0'.repeat(64)) });
   app.send({ id: 1, method: 'initialize', params: init });
   const { error } = await app.until(frame => frame.id === 1);
   assert.equal(error.code, -32603);
@@ -644,7 +646,7 @@ async function agy(f, proxy, gemini) {
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
-    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': f.path, 'antigravity.layerSha256': f.sha256 }),
+    ...resolveLayer().path === f.path ? {} : layerFixture(f.path, f.sha256),
     CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login });
 }
 

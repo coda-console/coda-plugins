@@ -57,7 +57,7 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 隔离借用可以让 Claude Code 在 agent-layer 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `layer-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
 
-**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.4.1` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。测试可以用 `CODA_CLAUDE_TEST_LAYER_MANIFEST`（`manifest.json` 的绝对路径）加 `CODA_CLAUDE_TEST_LAYER_SHA256` 覆盖平台包，两项须同时给出。
+**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.4.1` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
 **导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 1.4.1 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。
 
@@ -71,8 +71,8 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 | --- | --- |
 | Bedrock、Vertex、Foundry 依赖出借机的云服务凭据文件 | app-sealed，`readiness.catalog.reason` 写明服务商和原因 |
 | 其他登录方式，Mac 出借机制品与特性就绪且清单和出借机本机核对均通过，项目机给出工作区 | Layer |
-| 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 写明原因，有缺口时列出未覆盖数量 |
-| 出借机的 `layer imports` 不可用、超时、非零退出、输出无效、摘要不符或未覆盖 | app-sealed，`readiness.catalog.reason` 写明本机核对失败的原因，如退出码、命令报告的错误或未覆盖数量 |
+| 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 区分未登记、未检查和导入未覆盖 |
+| 出借机的 `layer imports` 不可用、超时、非零退出、输出无效、摘要不符或未覆盖 | app-sealed，`readiness.catalog.reason` 区分检查失败和导入未覆盖，不包含原始报告、路径或摘要 |
 | 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
 | 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
 | 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |

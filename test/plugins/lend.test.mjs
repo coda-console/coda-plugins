@@ -1,3 +1,4 @@
+import { layerFixture } from '../helpers/layer-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -10,9 +11,9 @@ import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
-import { runLend } from '../../plugins/antigravity/agent/lend.mjs';
+import { compatibility, locate, reasons, runLend } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
-import { codexAdapter, testManifest } from '../../plugins/codex/agent/lend-adapter.mjs';
+import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -50,8 +51,7 @@ async function release(t, steps = [], options = {}) {
   const launch = { manifest: { path, sha256: hash(manifest) }, directory, callback: 'test-callback',
     input: Readable.from([]), output, stderr, onLog: log => logs.push(log),
     onState: state => states.push(state), onReadiness: status => reports.push(status) };
-  const installed = { from: join(root, 'agent/lend.mjs'), pin: launch.manifest.sha256 };
-  return { launch, binary, directory, logs, states, reports, installed,
+  return { launch, binary, directory, logs, states, reports, from: join(root, 'agent/lend.mjs'),
     descriptor: () => readJSON(join(directory, 'received.json')),
     results: () => readJSON(join(directory, 'results.json')) };
 }
@@ -144,7 +144,7 @@ test('project instructions omit absent environments and describe the actual file
 function isolated(f, env = {}) {
   const { path, sha256 } = f.launch.manifest;
   return promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
-    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 }),
+    ...layerFixture(path, sha256),
     CODA_TOOLS: JSON.stringify({ agy: source }), CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback, ...env,
   } });
 }
@@ -152,13 +152,16 @@ function isolated(f, env = {}) {
 for (const [name, options, reason = '出借运行器与插件版本不匹配'] of [
   ['failed version query', { versionError: true }, '无法查询出借运行器版本'],
   ['other protocol', { version: { ...supported.version, protocols: ['lend@2'] } }],
-  ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }],
-  ['invalid features', { version: { features: 'project-root' } }],
-  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }],
-  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }],
+  ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }, '无法查询出借运行器版本'],
+  ['invalid features', { version: { features: 'project-root' } }, '无法查询出借运行器版本'],
+  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }, '出借端 Layer 缺少 mcp-forward'],
+  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }, '出借端 Layer 缺少 mcp-forward、credential-writeback'],
 ]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
   const f = await release(t, [running], options);
-  await assert.rejects(isolated(f), { code: 1, stderr: reason + '\n' });
+  const entry = isolated(f);
+  entry.child.stdin.write('{"jsonrpc":"2.0","id":0,"method":"initialize"}\n');
+  const error = { code: -32603, message: reason };
+  await assert.rejects(entry, { code: 1, stderr: reason + '\n', stdout: JSON.stringify({ jsonrpc: '2.0', id: 0, error }) + '\n' });
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
 });
 
@@ -169,7 +172,9 @@ for (const [name, options, env] of [
   ['offline profile', supported, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
 ]) test(`Antigravity keeps the original descriptor for ${name}`, async t => {
   const f = await release(t, [running], options);
-  await isolated(f, env);
+  const entry = isolated(f, env);
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await entry;
   assert.deepEqual(await f.descriptor(), agy().descriptor);
 });
 
@@ -189,8 +194,9 @@ for (const fileScope of ['project-root', undefined]) test(`Antigravity requests 
   const methods = ['session/new', 'session/load', 'session/resume'];
   const params = { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'Coda' }] },
     _meta: { antigravity: { systemPrompt: { append: 'agy' } } } };
+  entry.child.stdin.write('{"jsonrpc":"2.0","id":"init","method":"initialize"}\n');
   entry.child.stdin.end(methods.map((method, id) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n').join(''));
-  const messages = (await entry).stdout.trim().split('\n').map(JSON.parse);
+  const [, ...messages] = (await entry).stdout.trim().split('\n').map(JSON.parse);
   const { descriptor } = agy();
   const requested = await f.descriptor();
   assert.ok(requested.requires.includes('project-root'));
@@ -210,9 +216,7 @@ test('Codex requires explicit test opt-in, uses ephemeral auth without file cred
   process.env.CODA_CODEX_TEST_LEND = '1';
   process.env.CODEX_HOME = f.directory;
   const adapter = codexAdapter({ source: '/opt/test/codex', modelProxy });
-  const manifest = testManifest(f.installed);
-  assert.deepEqual(manifest, f.launch.manifest);
-  const result = await runCodex(adapter, { ...f.launch, manifest });
+  const result = await runCodex(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
   assert.deepEqual(await f.results(), [{ idle: false }]);
   const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
@@ -339,7 +343,7 @@ test('Antigravity surfaces a writeback conflict on the first prompt reply only, 
     { output: reply(1) + reply(2) }]);
   const { path, sha256 } = f.launch.manifest;
   const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
-    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256 }),
+    ...layerFixture(path, sha256),
     CODA_ANTIGRAVITY_TEST_LOGIN: join(f.directory, 'login'), CODA_TOOLS: JSON.stringify({ agy: source }),
     CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
   } });
@@ -400,25 +404,36 @@ test('wrong protocol or missing feature is rejected before run', async t => {
     const f = await release(t, [], { version });
     const { readiness } = await runLend(agy(), f.launch);
     assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' },
-      catalog: { state: 'error', reason: '出借运行器与插件版本不匹配' } });
+      catalog: { state: 'error', reason: version.protocols ? '出借运行器与插件版本不匹配' : '出借端 Layer 缺少 mcp-forward、credential-writeback' } });
     await assert.rejects(f.descriptor(), { code: 'ENOENT' });
   }
 });
 
-test('each plugin locks its Layer release and uses its manifest pin by default', async t => {
+test('Antigravity and Claude pin Layer, Codex ships without it', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  t.mock.property(process, 'arch', 'arm64');
   const name = '@coda-console/layer-darwin-arm64';
   const f = await release(t);
-  const { from } = f.installed;
-  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1' });
+  const { from } = f;
   const platform = new URL('../../plugins/layer-darwin-arm64/', import.meta.url);
   const current = await readJSON(new URL('package.json', platform));
   const staged = await readJSON(new URL('release.json', platform));
-  for (const [id, manifest] of [['antigravity', layerConfig({}, { from })], ['codex', testManifest({ from })]]) {
+  for (const id of ['antigravity', 'claude', 'codex']) {
+    const { resolveLayer } = await import(`../../plugins/${id}/agent/lend.mjs`);
+    const manifest = resolveLayer({ from });
     const dir = new URL(`../../plugins/${id}/`, import.meta.url);
     const pkg = await readJSON(new URL('package.json', dir));
     const lock = await readJSON(new URL('package-lock.json', dir));
-    assert.deepEqual(await readJSON(new URL('npm-shrinkwrap.json', dir)), lock);
-    assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
+    if (id !== 'claude') {
+      assert.deepEqual(await readJSON(new URL('npm-shrinkwrap.json', dir)), lock);
+      assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
+    }
+    if (id === 'codex') {
+      assert.equal(pkg.optionalDependencies?.[name], undefined);
+      assert.equal(lock.packages['node_modules/' + name], undefined);
+      assert.equal(pkg.layerManifestSha256, undefined);
+      continue;
+    }
     const version = pkg.optionalDependencies[name];
     assert.match(version, /^\d+\.\d+\.\d+$/);
     assert.equal(lock.packages[''].optionalDependencies[name], version);
@@ -432,47 +447,54 @@ test('each plugin locks its Layer release and uses its manifest pin by default',
   }
 });
 
-test('Antigravity locates the pinned platform release from its plugin and rejects incomplete overrides', async t => {
-  const f = await release(t, [ready, running]);
-  const { path, sha256 } = f.launch.manifest;
-  const manifest = layerConfig({}, f.installed);
-  assert.deepEqual(manifest, { path, sha256, snapshot: true });
-  assert.equal((await runLend(agy(), { ...f.launch, manifest })).code, 0);
-  for (const [settings, reason] of [
-    [{ 'antigravity.layerPath': path }, /同时填写/],
-    [{ 'antigravity.layerSha256': sha256 }, /同时填写/],
-    [{ 'antigravity.layerPath': path, 'antigravity.layerSha256': '0'.repeat(64) }, /清单摘要不符/],
-  ]) {
-    const { readiness } = await runLend(agy(), { ...f.launch, manifest: layerConfig(settings) });
-    assert.equal(readiness.installed, false);
-    assert.match(readiness.catalog.reason, reason);
+test('all public Layer compatibility reasons pass the backend safeReason filter', () => {
+  for (const code of Object.keys(reasons)) {
+    const result = compatibility(code, '6ca095a', agy().descriptor.requires);
+    assert.equal(result.supported, false);
+    assert.equal(result.code, code);
+    assert.match(result.message, /^[\p{L}\p{N} ，。！？、：,.!?()（）_-]{1,200}$/u);
+    assert.doesNotMatch(result.message, /undefined|bearer|token|secret|password|api.?key|[a-z0-9_-]{24}/i);
   }
 });
 
-test('Codex test overrides must be paired and take precedence over the package', async t => {
+test('a platform mismatch prevents execution even with a matching digest', async t => {
   const f = await release(t);
-  const { path, sha256 } = f.launch.manifest;
-  t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1' });
-  process.env.CODA_CODEX_TEST_MANIFEST = path;
-  assert.match(testManifest(f.installed).message, /同时填写/);
-  process.env.CODA_CODEX_TEST_SHA256 = sha256.toUpperCase();
-  assert.deepEqual(testManifest(), { path, sha256 });
-  delete process.env.CODA_CODEX_TEST_MANIFEST;
-  assert.match(testManifest(f.installed).message, /同时填写/);
+  const { path } = f.launch.manifest;
+  const bytes = JSON.stringify({ ...await readJSON(path), platform: 'other/arm64' });
+  await writeFile(path, bytes);
+  const result = await locate({ path, sha256: hash(bytes) }, agy().descriptor);
+  assert.equal(result.code, 'platform-mismatch');
+  await assert.rejects(readFile(join(f.directory, 'started')), { code: 'ENOENT' });
+});
+
+test('feature refusal uses only plugin requirements and short versions', async t => {
+  const f = await release(t, [], { version: { version: '/private/user', features: ['credentials', 'credential-writeback'] } });
+  const result = await locate(f.launch.manifest, agy().descriptor);
+  assert.deepEqual(result, { supported: false, code: 'feature-missing', version: '', missing: ['workspace', 'idle-snapshot', 'mcp-forward'],
+    message: '出借端 Layer 缺少 workspace、idle-snapshot、mcp-forward' });
+});
+
+for (const method of ['initialize', 'session/new', 'session/load', 'session/resume']) test(`Antigravity forwards the first ${method} unchanged and keeps the next frame`, async t => {
+  const f = await release(t, [ready, running, { echo: true }]);
+  const entry = isolated(f);
+  const raw = `  { "jsonrpc":"2.0", "id":"测试", "method":"${method}" }\n{"method":"initialized"}\n`;
+  entry.child.stdin.write(raw.slice(0, 7));
+  entry.child.stdin.end(raw.slice(7));
+  assert.equal((await entry).stdout, raw);
 });
 
 test('tampering with any release file prevents even the runner version query', async t => {
   for (const [name, before, after, reason] of [
     ['manifest.json', 'layer-release@1', 'layer-release@2', /清单摘要不符/],
     ['layer-lend', '"yes"', '"YES"', /运行器制品摘要不符/],
-    ['layer', 'exit 0', 'exit 1', /Layer制品摘要不符/],
+    ['layer', 'exit 0', 'exit 1', /Layer 制品摘要不符/],
   ]) {
     const f = await release(t);
     const target = join(f.directory, name);
     // Preserve file length and keep the executable probes runnable.
     const original = await readFile(target, 'utf8');
     await writeFile(target, original.replace(before, after));
-    const { readiness } = await runLend(agy(), { ...f.launch, manifest: layerConfig({}, f.installed) });
+    const { readiness } = await runLend(agy(), f.launch);
     assert.equal(readiness.installed, false);
     assert.match(readiness.catalog.reason, reason);
     await assert.rejects(readFile(join(f.directory, 'started')), { code: 'ENOENT' });
@@ -482,14 +504,14 @@ test('tampering with any release file prevents even the runner version query', a
 test('missing runner is not ready', async t => {
   const f = await release(t);
   await rm(f.binary);
-  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /缺少出借运行器/);
+  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /缺少 Layer 制品/);
 });
 
 test('a runner in another release would use an unpinned sibling manifest', async t => {
   const f = await release(t), other = await release(t);
   await rm(f.binary);
   await symlink(other.binary, f.binary);
-  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /不在同一目录/);
+  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /清单无效/);
 });
 
 test('unknown failure reason keeps message public and detail local, overriding exit code', async t => {
@@ -521,18 +543,13 @@ test('cancellation sends stop over fd 4', async t => {
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
 });
 
-test('Antigravity rejects a single binary pin and declines idle storage on the legacy direct route', async t => {
+test('Antigravity declines idle storage on the legacy direct route', async t => {
   const f = await release(t, [ready, running]);
-  const { path, sha256 } = f.launch.manifest;
-  const settings = { 'antigravity.layerPath': path, 'antigravity.layerSha256': sha256.toUpperCase() };
-  assert.deepEqual(layerConfig(settings), { path, sha256, snapshot: true });
-  assert.match(layerConfig({ ...settings, 'antigravity.layerPath': '/old/layer' }).message, /manifest.json/);
-  assert.equal(layerConfig({ ...settings, 'antigravity.idleSnapshot': false }).snapshot, false);
+  assert.equal(layerConfig({ 'antigravity.idleSnapshot': false }).snapshot, false);
   await writeFile(join(f.directory, 'unbound-grant'), '');
-  await promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
-    CODA_PLUGIN_SETTINGS: JSON.stringify(settings), CODA_TOOLS: JSON.stringify({ agy: source }),
-    CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
-  } });
+  const entry = isolated(f);
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await entry;
   const descriptor = await f.descriptor();
   assert.ok(descriptor.requires.includes('idle-snapshot'));
   assert.equal(descriptor.idleSnapshot, false);

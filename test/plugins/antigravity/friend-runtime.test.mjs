@@ -12,12 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
+import { layerFixture } from '../../helpers/layer-fixture.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
 const kind = 'antigravity/friend-runtime@1';
 const fixtureToken = JSON.stringify({ token: { refresh_token: 'fixture-only' }, auth_method: 'oauth-personal' });
-const settings = { 'antigravity.layerPath': '/test/manifest.json', 'antigravity.layerSha256': 'a'.repeat(64) };
 const runtime = 'coda/agent-runtime@1';
 
 test('Claude and Antigravity leave runtime streams to Core and resolve grants with the authenticated subject', async () => {
@@ -78,20 +78,61 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
+async function release(dir, old = false) {
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const features = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace'];
+  if (!old) features.push('mcp-forward');
+  const version = { schema: 'layer-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
+  const binary = old && process.env.CODA_TEST_OLD_LAYER_LEND
+    ? await readFile(process.env.CODA_TEST_OLD_LAYER_LEND)
+    : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
+  const artifacts = [];
+  for (const [name, data] of [['layer', 'layer'], ['layer-lend', binary]]) {
+    await writeFile(join(dir, name), data, { mode: 0o700 });
+    artifacts.push({ name, path: name, size: data.length, sha256: hash(data) });
+  }
+  const path = join(dir, 'manifest.json');
+  const bytes = JSON.stringify({ schema: 'layer-release@1', artifacts });
+  await writeFile(path, bytes);
+  return { path, sha256: hash(bytes) };
+}
+
+test('Layer 6ca095a fails discovery and answers the first ACP request exactly once', async t => {
+  t.mock.property(process, 'platform', 'darwin');
+  const state = await mkdtemp(join(tmpdir(), 'agy-old-layer-'));
+  const layer = await release(state, true);
+  const host = createMockCoda({ plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
+  t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
+  bind(host.coda);
+  const probeLaunch = t.mock.fn();
+  await activate(host.coda, { resolve: () => layer, probeLaunch });
+  const message = `出借端 Layer 缺少 mcp-forward（Layer 6ca095a，Antigravity ${manifest.version}）`;
+  await t.waitFor(async () => {
+    const { readiness } = (await host.coda.list(runtime))[0].spec;
+    assert.equal(readiness.installed, false);
+    assert.deepEqual(readiness.catalog, { state: 'error', reason: message });
+  });
+  assert.equal(probeLaunch.mock.callCount(), 0);
+  for (const method of ['initialize', 'session/new', 'session/load', 'session/resume']) {
+    const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
+      ...layerFixture(layer.path, layer.sha256), CODA_ISOLATED_DIR: state, CODA_ISOLATED_MCP: 'unused',
+      CODA_TOOLS: JSON.stringify({ agy: process.execPath }),
+    } });
+    const id = 'first';
+    entry.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method }) + '\n');
+    await assert.rejects(entry, error => {
+      assert.equal(error.code, 1);
+      assert.deepEqual(JSON.parse(error.stdout), { jsonrpc: '2.0', id, error: { code: -32603, message } });
+      return true;
+    });
+  }
+});
+
 test('the friend catalog reuses models across login changes but rejects a tampered Layer', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
-  const hash = data => createHash('sha256').update(data).digest('hex');
-  const artifacts = [];
-  for (const name of ['layer', 'layer-lend']) {
-    await writeFile(join(dir, name), name);
-    artifacts.push({ name, path: name, size: name.length, sha256: hash(name) });
-  }
-  const path = join(dir, 'manifest.json');
-  const release = JSON.stringify({ schema: 'layer-release@1', artifacts });
-  await writeFile(path, release);
-  const layer = { 'antigravity.layerPath': path, 'antigravity.layerSha256': hash(release) };
-  const host = createMockCoda({ settings: layer, plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
+  const layer = await release(dir);
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   const state = Promise.withResolvers();
   let login = null, latest;
@@ -103,8 +144,10 @@ test('the friend catalog reuses models across login changes but rejects a tamper
     return result;
   } };
   const probeDirs = [];
-  bind(coda);
-  await activate(coda, { recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
+  const source = join(dir, 'agy');
+  await writeFile(source, 'agy');
+  bind(coda, source);
+  await activate(coda, { resolve: () => layer, recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
     assert.deepEqual(descriptor.requires, ['credentials', 'credential-writeback']);
     probeDirs.push(directory);
     onReadiness({ installed: true, credentials: { state: 'ready' } });
@@ -131,29 +174,34 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
   await t.waitFor(() => assert.equal(latest.readiness.credentials.state, 'ready'));
   assert.deepEqual(latest.models, catalog.models);
-  await writeFile(join(dir, 'layer'), 'LAYER');
+  assert.equal(probeDirs.length, 1);
+  await writeFile(source, 'updated agy');
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
+  await t.waitFor(() => assert.equal(probeDirs.length, 2));
+  await writeFile(join(dir, 'layer'), 'LAYER');
+  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
   await t.waitFor(() => assert.equal(latest.readiness.installed, false));
   assert.equal(latest.readiness.catalog.state, 'error');
-  assert.match(latest.readiness.catalog.reason, /Layer制品摘要不符/);
-  assert.equal(probeDirs.length, 1);
+  assert.match(latest.readiness.catalog.reason, /Layer 制品摘要不符/);
+  assert.equal(probeDirs.length, 2);
   assert.equal(existsSync(probeDirs[0]), false);
 });
 
 const FIXTURE = fileURLToPath(new URL('fixture.mjs', import.meta.url));
 
-function bind(coda) {
+function bind(coda, agy = process.execPath) {
   coda.spawn = (command, args) => {
-    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy: process.execPath }) }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { env: { CODA_TOOLS: JSON.stringify({ agy }) }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
     return child;
   };
 }
 
-test('catalog publishes the runner refusal without local details', async t => {
+for (const [installed, reason] of [[false, 'Layer 的 HVF 不可用'], [true, '出借机 Antigravity 模型目录探测失败']])
+test(`catalog refuses a failed probe without local details: ${reason}`, async t => {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
-  const host = createMockCoda({ settings, plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
+  const host = createMockCoda({ plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
   const published = Promise.withResolvers();
   const coda = { ...host.coda, put: async (ref, body) => {
@@ -161,10 +209,10 @@ test('catalog publishes the runner refusal without local details', async t => {
     return host.coda.put(ref, body);
   } };
   bind(coda);
-  const reason = 'Layer 的 HVF 不可用';
-  await activate(coda, { probeLaunch: async ({ descriptor }, { onReadiness }) => {
+  const layer = await release(state);
+  await activate(coda, { resolve: () => layer, probeLaunch: async ({ descriptor }, { onReadiness }) => {
     assert.equal(descriptor.harness.source, process.execPath);
-    onReadiness({ installed: false, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
+    onReadiness({ installed, credentials: { state: 'error' }, catalog: installed ? { state: 'probing' } : { state: 'error', reason } });
   } });
   assert.deepEqual(await published.promise, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
 });

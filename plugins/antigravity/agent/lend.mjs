@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -28,58 +28,91 @@ export function projectInstructions({ aligned, root, machineName, platform, osVe
   return `命令在${machineName || '项目机'}上执行${details ? `（${details}）` : ''}${workspace}。${scope}`;
 }
 
-export function resolveLayer(path, sha256, { pin = plugin.layerManifestSha256, from = import.meta.url } = {}) {
-  if (path || sha256) {
-    if (!path || !sha256) return { message: 'Layer 开发覆盖须同时填写制品清单路径和 SHA-256' };
-    if (!isAbsolute(path) || basename(path) !== 'manifest.json') return { message: 'Layer 制品清单路径须为 manifest.json 的绝对路径' };
-    return { path, sha256: sha256.toLowerCase() };
-  }
-  const name = `@coda-console/layer-${process.platform}-${process.arch}`;
-  try {
-    const pkg = createRequire(from).resolve(`${name}/package.json`);
-    return { path: join(dirname(pkg), 'manifest.json'), sha256: pin };
-  } catch { return { message: `出借机未安装 Layer 平台包 ${name}` }; }
+export const reasons = Object.freeze({
+  'artifact-missing': '出借机缺少 Layer 制品',
+  'manifest-invalid': '出借运行器制品清单无效',
+  'manifest-digest-mismatch': '出借运行器制品清单摘要不符',
+  'runner-digest-mismatch': '出借运行器制品摘要不符',
+  'layer-digest-mismatch': 'Layer 制品摘要不符',
+  'platform-mismatch': 'Layer 制品与出借机平台不符',
+  'version-unreadable': '无法查询出借运行器版本',
+  'protocol-mismatch': mismatch,
+  'feature-missing': '出借端 Layer 缺少',
+  unregistered: 'Layer 制品未登记本版 Claude',
+  unchecked: 'Layer 构建时未核对本版 Claude 的导入',
+  uncovered: 'Layer 未覆盖本版 Claude 的全部导入',
+  'check-failed': '出借机核对 Claude 导入失败',
+});
+
+export function compatibility(code, version = '', missing = []) {
+  const supported = code === 'supported' || code === 'covered';
+  const result = { supported, code, missing, version };
+  if (supported) return result;
+  // Only the plugin's own requirements can supply feature names.
+  const features = code === 'feature-missing' ? ' ' + missing.join('、') : '';
+  const versions = version ? `（Layer ${version}，${plugin.displayName} ${plugin.version}）` : '';
+  return { ...result, message: reasons[code] + features + versions };
 }
 
-// Recheck both files even when reusing the catalog, without executing either.
-export async function verifyLayer({ path, sha256, message }) {
-  if (message) return { message };
+export function resolveLayer({ from = import.meta.url } = {}) {
+  const name = `@coda-console/layer-${process.platform}-${process.arch}`;
+  if (!plugin.optionalDependencies?.[name]) return compatibility('platform-mismatch');
+  try {
+    const pkg = createRequire(from).resolve(`${name}/package.json`);
+    return { path: join(dirname(pkg), 'manifest.json'), sha256: plugin.layerManifestSha256 };
+  } catch { return compatibility('artifact-missing'); }
+}
+
+async function verifyLayer(release) {
+  if (release.message) return release;
+  const { path, sha256 } = release;
   const bytes = await readFile(path).catch(() => null);
-  if (!bytes) return { message: '出借机缺少出借运行器制品清单' };
-  if (digest(bytes) !== sha256) return { message: '出借运行器制品清单摘要不符' };
+  if (!bytes) return compatibility('artifact-missing');
+  if (digest(bytes) !== sha256) return compatibility('manifest-digest-mismatch');
   let manifest;
   try { manifest = JSON.parse(bytes); } catch {}
-  const invalid = { message: '出借运行器制品清单无效' };
+  const invalid = compatibility('manifest-invalid');
   if (manifest?.schema !== 'layer-release@1' || !Array.isArray(manifest.artifacts) || basename(path) !== 'manifest.json') return invalid;
-  const directory = await realpath(dirname(path));
-  let binary;
-  for (const [name, label] of [['layer-lend', '出借运行器'], ['layer', 'Layer']]) {
+  const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+  if (manifest.platform && manifest.platform !== `${process.platform}/${arch}`) return compatibility('platform-mismatch');
+  const directory = await realpath(dirname(path)).catch(() => null);
+  if (!directory) return compatibility('artifact-missing');
+  let binary, runnerDigest;
+  for (const name of ['layer-lend', 'layer']) {
     const entries = manifest.artifacts.filter(a => a?.name === name);
     const [entry] = entries;
     if (entries.length !== 1 || typeof entry.path !== 'string' || basename(entry.path) !== entry.path) return invalid;
     const target = await realpath(join(directory, entry.path)).catch(() => null);
-    if (!target) return { message: `出借机缺少${label}` };
-    if (dirname(target) !== directory) return { message: `${label}与制品清单不在同一目录` };
+    if (!target) return compatibility('artifact-missing');
+    if (dirname(target) !== directory) return invalid;
     const file = await readFile(target).catch(() => null);
-    if (!file) return { message: `出借机缺少${label}` };
-    if (file.length !== entry.size || digest(file) !== entry.sha256) return { message: `${label}制品摘要不符` };
-    if (name === 'layer-lend') binary = target;
+    if (!file) return compatibility('artifact-missing');
+    if (file.length !== entry.size || digest(file) !== entry.sha256)
+      return compatibility(name === 'layer-lend' ? 'runner-digest-mismatch' : 'layer-digest-mismatch');
+    if (name === 'layer-lend') {
+      binary = target;
+      runnerDigest = entry.sha256;
+    }
   }
-  return { binary };
+  return { binary, runnerDigest, manifest };
 }
 
-export async function locate(manifest, descriptor, signal, requestProjectRoot = false) {
-  const { binary, message } = await verifyLayer(manifest);
-  if (message) return { message };
+export async function locate(release, descriptor, signal, requestProjectRoot = false) {
+  const verified = await verifyLayer(release);
+  if (verified.message) return verified;
   let version;
   try {
-    const { stdout } = await promisify(execFile)(binary, ['version', '--json'], { env: {}, timeout: 15_000, signal });
+    const { stdout } = await promisify(execFile)(verified.binary, ['version', '--json'], { env: {}, timeout: 15_000, signal });
     version = JSON.parse(stdout);
-  } catch { return { message: '无法查询出借运行器版本' }; }
-  if (version?.schema !== 'layer-lend-version@1' || !Array.isArray(version.protocols) || !version.protocols.includes(descriptor.schema)
-    || !Array.isArray(version.features) || descriptor.requires.some(feature => !version.features.includes(feature))) return { message: mismatch };
-  if (requestProjectRoot && version.features.includes('project-root')) return { binary, projectRoot: true };
-  return { binary };
+  } catch { return compatibility('version-unreadable'); }
+  if (version?.schema !== 'layer-lend-version@1' || !Array.isArray(version.protocols) || !Array.isArray(version.features))
+    return compatibility('version-unreadable');
+  const short = typeof version.version === 'string' && /^(?:[a-f0-9]{7,12}|\d{1,4}\.\d{1,4}\.\d{1,4})$/.test(version.version)
+    ? version.version : '';
+  if (!version.protocols.includes(descriptor.schema)) return compatibility('protocol-mismatch', short);
+  const missing = descriptor.requires.filter(feature => !version.features.includes(feature));
+  if (missing.length) return compatibility('feature-missing', short, missing);
+  return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root') };
 }
 
 // Observe both directions without re-encoding ACP. Request ids are scoped to the sender.
@@ -151,7 +184,7 @@ async function answer({ method, params }, adapter, frames, signal, directory, st
 }
 
 // Catalog discovery and publication remain with the plugin. Only message is public, never detail or stderr.
-export async function runLend(adapter, { manifest, directory, callback, input = process.stdin, output = process.stdout,
+export async function runLend(adapter, { manifest, located, directory, callback, input = process.stdin, output = process.stdout,
   stderr = process.stderr, signal, onReadiness, onState, onLog }) {
   let readiness, current, running = false;
   function report({ installed, credentials = 'error', message, detail }) {
@@ -160,11 +193,11 @@ export async function runLend(adapter, { manifest, directory, callback, input = 
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message, projectRoot } = await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
+  const { binary, message, projectRoot } = located ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
     report({ installed: false, message });
-    return { readiness };
+    return { readiness, preflight: true };
   }
   const env = { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback };
   const child = spawn(binary, ['run'], { env, stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'] });

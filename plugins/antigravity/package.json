@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.22.7",
+  "version": "1.22.8",
   "engines": {
     "coda": 61
   },
@@ -47,18 +47,6 @@
     "configuration": {
       "title": "Antigravity",
       "properties": {
-        "antigravity.layerPath": {
-          "title": "出借用的 Layer 制品清单路径",
-          "type": "string",
-          "default": "",
-          "description": "两项留空即可使用平台包自动提供的 Layer。开发时可填写 manifest.json 的绝对路径，并同时填写清单的 SHA-256。"
-        },
-        "antigravity.layerSha256": {
-          "title": "Layer 制品清单的 SHA-256",
-          "type": "string",
-          "default": "",
-          "description": "使用平台包时留空。开发时与清单路径一起填写，值为 manifest.json 整个文件的 SHA-256（64 位十六进制）。"
-        },
         "antigravity.idleSnapshot": {
           "title": "空闲时存盘借出的会话",
           "type": "boolean",

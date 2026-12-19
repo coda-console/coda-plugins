@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { findPi } from '../../../plugins/pi/agent/pi-command.mjs';
 import { AgentProcess, clientCapabilities, Exited, schemas } from '../../../test/helpers/agent.mjs';
+import { layerFixture } from '../../../test/helpers/layer-fixture.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
 import { imageBlock, mcpFixture, named, original, revised, textBlock } from './sealed-mcp.mjs';
@@ -511,11 +512,16 @@ async function checkProviderRequired(context, agent, boundary) {
       CODA_ANTIGRAVITY_TEST_LOGIN: join(area, 'no-login'),
     });
     async function refused(pin, code, reason) {
-      env.CODA_PLUGIN_SETTINGS = JSON.stringify({ ...context.settings, 'antigravity.layerPath': manifest, 'antigravity.layerSha256': pin });
+      Object.assign(env, layerFixture(manifest, pin));
       const proc = new AgentProcess({ command: agent.isolated.command, ...workspace, start: context.processes.spawn.bind(context.processes) });
       try {
-        await assert.rejects(proc.request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities() }, { timeout: TIMEOUT }),
-          error => error instanceof Exited && error.exit.code === code && proc.lastWords() === reason);
+        const reply = proc.request('initialize', { protocolVersion: 1, clientCapabilities: clientCapabilities() }, { timeout: TIMEOUT });
+        if (code === 1) assert.deepEqual((await reply).error, { code: -32603, message: reason });
+        else {
+          await assert.rejects(reply, Exited);
+          assert.equal(proc.lastWords(), reason, proc.stderr);
+          assert.equal(proc.exit.code, code);
+        }
         return proc.stderr;
       } finally {
         await proc.closeInput(3000);
