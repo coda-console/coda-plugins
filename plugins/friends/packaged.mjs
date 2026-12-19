@@ -1,43 +1,22 @@
-// 好友封装助手网关（discovery/1）的登记与处理器。正式入口 main.mjs 在好友功能启动后登记，登记失败不影响其余功能。
-// 本包要求 engines.coda 88：宿主截获六条网关流的全部来路，只把自己核过的请求连同证据交给本次登记，
-// 证据只认宿主说的 caller（ctx.caller.packaged），不从正文、请求头或别的 caller 补证。use 未接，默认不暴露任何候选。
+// 好友封装助手网关（discovery/2）的登记与处理器。正式入口 main.mjs 在好友功能启动后登记，登记失败不影响其余功能。
+// 本包要求 engines.coda 89：宿主截获五条网关流的全部来路，发现封套由宿主原样转给持有机，不经本插件；交给本次登记的只有
+// 选路的 select，以及宿主自己的两项交接（轮次快照、地址发布）。证据只认宿主说的 caller（ctx.caller.packaged），
+// 不从正文、请求头或别的 caller 补证。use 未接。
 import { randomUUID } from 'node:crypto';
 import * as protocol from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };
 import * as friends from './main.mjs';
 import { createAddressPublisher } from './lib/packaged-address.mjs';
-import { createPackagedProvider } from './lib/packaged-provider.mjs';
 import { createPackagedReceiver, DISCOVERY, heldResponse, JSON_HEADERS, KIND, requireThat, supportsProfile } from './lib/packaged-receiver.mjs';
 
-// 只受理这三条流。转送流与 use 未接；incoming-discovery 只收宿主截获并核过的 locate 封套。
-const origins = { select: 'native-owner', hint: 'holder-management', 'incoming-discovery': 'friend' };
-// 宿主自己的交接（Coda 后端 application/packaged-host.mjs）：各占一条流的一种方法。
-const hostOps = { offers: ['hint', 'GET'], rounds: ['select', 'GET'], address: ['select', 'POST'] };
-const FAILURES = ['gateway_unreachable', 'holder_offline', 'unconfirmed', 'unsupported', 'forbidden', 'limit', 'invalid',
-  'timeout', 'cancelled', 'unknown', 'conflict', 'not_found'];
-const STATUS = { invalid: 400, forbidden: 403, not_found: 404, conflict: 409, limit: 429, unsupported: 501, timeout: 504 };
+// 宿主自己的交接（Coda 后端 application/packaged-host.mjs）：各占 select 的一种方法。
+const hostOps = { rounds: ['select', 'GET'], address: ['select', 'POST'] };
 
-const json = value => new Response(JSON.stringify(value), { headers: JSON_HEADERS });
-
-// 宿主为本次请求说的证据。hint 的租期是这次交接本身（ctx.signal），处理只到回执为止；locate 的签答问回宿主，只此一次。
-function hostEvidence(coda, ctx) {
+// 宿主为本次请求说的证据。
+function hostEvidence(ctx) {
   const given = ctx.caller?.packaged;
   if (!given || typeof given !== 'object') return undefined;
   const { op, ...evidence } = structuredClone(given);
-  if (op === 'hint') return { ...evidence, signal: AbortSignal.any([ctx.signal]), leaseSignal: ctx.signal, held: true };
-  if (op === 'locate') {
-    let asked = false;
-    return { ...evidence, signal: ctx.signal, async signLocated(answer, signal) {
-      requireThat(!asked);
-      asked = true;
-      const { record } = evidence.local;
-      const response = await coda.openStream({ kind: KIND, id: record.id }, 'incoming-discovery', { method: 'POST',
-        headers: { 'content-type': 'application/json' }, body: protocol.canonical(answer), signal, delegateFriend: record.owner });
-      requireThat(response.status === 200);
-      const { sig } = await response.json();
-      return sig;
-    } };
-  }
   return Object.hasOwn(hostOps, op) ? { op, ...evidence } : undefined;
 }
 
@@ -53,8 +32,8 @@ async function clearLeftovers(coda) {
   }
 }
 
-// 每次登记独占六个处理器；宿主按本次随机 key 派生记录 UUID。旧实例只能撤自己的 key。
-async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(coda, ctx), signSelected } = {}) {
+// 每次登记独占五个处理器；宿主按本次随机 key 派生记录 UUID。旧实例只能撤自己的 key。
+async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(ctx), signSelected } = {}) {
   // 宿主可在调用处理器前完成互认，登记时就须核本进程的校验器。
   requireThat(supportsProfile(protocol, DISCOVERY), 'unsupported');
   await clearLeftovers(coda);
@@ -62,13 +41,10 @@ async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(co
   const end = new AbortController(), handles = [];
   let record;
   const receiver = createPackagedReceiver({ protocol, facts, profile: DISCOVERY, signSelected });
-  const provider = createPackagedProvider({ protocol, facts, profile: DISCOVERY, registration: end.signal });
   function handler(name) {
-    const receive = name === 'select' ? receiver : provider;
-    const origin = origins[name];
     return async (request, ctx) => {
       requireThat(record && !end.signal.aborted && ctx.record?.kind === KIND && ctx.record.id === record.id);
-      requireThat(origin, 'unsupported');
+      requireThat(name === 'select', 'unsupported');
       // 普通 ctx 没有当次宿主证据。定位、互认预检与本人证明消费由宿主截获，不能从正文或 caller 补证。
       requireThat(ctx.signal instanceof AbortSignal && !ctx.signal.aborted && typeof evidenceFor === 'function');
       const evidence = evidenceFor(request, ctx);
@@ -76,37 +52,17 @@ async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(co
         requireThat(hostOps[evidence.op][0] === name && hostOps[evidence.op][1] === request.method, 'unsupported');
         return answerHost(evidence, AbortSignal.any([end.signal, ctx.signal]));
       }
-      requireThat(evidence?.source?.origin === origin && evidence.local?.record?.id === record.id
+      requireThat(evidence?.source?.origin === 'native-owner' && evidence.local?.record?.id === record.id
         && evidence.local.id === record.owner);
       requireThat(evidence.signal instanceof AbortSignal && !evidence.signal.aborted);
       const signal = AbortSignal.any([end.signal, ctx.signal]);
       const { method, headers, body } = request, { pathname, search } = new URL(request.url);
       requireThat(pathname === '/', 'invalid');
-      const stream = { kind: KIND, id: record.id, name, method, headers, body, suffix: '', search, signal };
-      if (!evidence.held) return receive(stream, evidence);
-      // 宿主交来的 hint：拒绝也按协议的 Failure 答，由宿主原样转回 A。
-      try { return await receive(stream, evidence); }
-      catch (error) {
-        const code = FAILURES.includes(error?.code) ? error.code : 'invalid';
-        return new Response(protocol.canonical({ v: 1, profile: DISCOVERY, error: code, effects: 'none' }),
-          { status: STATUS[code] ?? 409, headers: JSON_HEADERS });
-      }
+      return receiver({ kind: KIND, id: record.id, name, method, headers, body, suffix: '', search, signal }, evidence);
     };
   }
-  // 提示只给按宿主所核范围列出或精确取回的深拷贝；地址发布持续到宿主结束这次交接。
+  // 地址发布持续到宿主结束这次交接。
   async function answerHost({ op, ...evidence }, signal) {
-    if (op === 'offers') {
-      requireThat(provider.source, 'unsupported');
-      const { expected, blocked, a } = evidence;
-      try {
-        const offers = a === undefined ? provider.source.list(expected, (blocked ?? []).map(author => ({ author })))
-          : [provider.source.lookup(expected, a)].filter(Boolean);
-        return json({ offers: offers.map(({ hint, id, until }) => ({ hint, id, until })) });
-      } catch (error) {
-        if (error?.code === 'limit') return json({ limit: true });
-        throw error;
-      }
-    }
     if (op === 'rounds') {
       let last, off;
       return new Response(new ReadableStream({
@@ -165,7 +121,7 @@ async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(co
       else end.abort();
     }, { scope: 'local' }));
     requireThat(found && !end.signal.aborted, 'conflict');
-    return { dispose, source: provider.source, addressContext };
+    return { dispose, addressContext };
   } catch (error) {
     await dispose();
     throw error;
@@ -173,7 +129,7 @@ async function register(coda, facts, { evidenceFor = (_, ctx) => hostEvidence(co
 }
 
 let registration;
-// 测试可另给证据来源与签答能力（capabilities），正式入口只用宿主的。
+// 测试可另给证据来源与选路签答（capabilities），正式入口只用宿主的。
 export async function start(coda, capabilities) {
   requireThat(!registration, 'conflict');
   registration = register(coda, friends.friendRounds(), capabilities);
