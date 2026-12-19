@@ -11,8 +11,8 @@
   "activationEvents": ["onStartupFinished"],
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
-  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.4.2" },
-  "layerManifestSha256": "dbaf4a424226577c7069abfc370a4bd97634ac202b30e40661279acf67adb305",
+  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.4.3" },
+  "layerManifestSha256": "5955afd387c30dc94cfa5aa71fd69c17e7997bfe7b80667f465a023c3e37ef7c",
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
