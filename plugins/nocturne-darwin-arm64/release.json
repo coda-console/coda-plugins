@@ -1,21 +1,21 @@
 {
-  "url": "https://github.com/coda-console/coda-plugins/releases/download/nocturne-darwin-arm64-c550e9c/nocturne-darwin-arm64.tar",
+  "url": "https://github.com/coda-console/coda-plugins/releases/download/nocturne-darwin-arm64-c550e9c-2/nocturne-darwin-arm64.tar",
   "bytes": 19722240,
-  "sha256": "241f3eb2d84337c0b67e5764a2763424d69250169304f38582a11243018e7a17",
+  "sha256": "0cc0667a1b5923915ddc6ae5484d9bb44b4fcea22204dc71b65901e5a196c6aa",
   "files": {
     "nocturne": {
       "bytes": 12741872,
-      "sha256": "d9b9c797378b385d08768d85ef54a542ee77f071e5a6bad9c781af00e5a039a2",
+      "sha256": "f4594ff73476246d4b0fd9b02e1aed1647b4f51517dee92153a8ebdeea957cb6",
       "mode": "0755"
     },
     "nocturne-lend": {
       "bytes": 6969504,
-      "sha256": "b539677c2f7539345b079c72c9a1708a9584dc257e4ba51a373db9ef9289e85b",
+      "sha256": "8ae9c2336a435a0fd64c013935a7a550dc24d1c91dd5099f57304a9077d18f98",
       "mode": "0755"
     },
     "manifest.json": {
-      "bytes": 1810,
-      "sha256": "b6fa289f53e31972d40bcbf43981113d772dcf1291918e7b20411a879cb99c7c",
+      "bytes": 3307,
+      "sha256": "eddbafd5d4467af4adfa56a5356abcb941e9e79f6e5e19b09a26780263c7581a",
       "mode": "0644"
     }
   }

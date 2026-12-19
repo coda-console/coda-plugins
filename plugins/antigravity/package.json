@@ -12,7 +12,7 @@
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
   "optionalDependencies": { "@coda-console/nocturne-darwin-arm64": "2.0.0" },
-  "layerManifestSha256": "b6fa289f53e31972d40bcbf43981113d772dcf1291918e7b20411a879cb99c7c",
+  "layerManifestSha256": "eddbafd5d4467af4adfa56a5356abcb941e9e79f6e5e19b09a26780263c7581a",
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {
