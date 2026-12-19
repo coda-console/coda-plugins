@@ -41,7 +41,7 @@ export async function status(settings, query = health) {
   catch { return name + '网关未响应，请检查插件准备状态和端口 ' + port; }
   if (typeof state?.connected !== 'boolean' || typeof state.busy !== 'boolean' ||
       (managed && state.codaManaged !== true)) return '端口 ' + port + ' 的服务不匹配，请检查端口占用';
-  if (!state.connected) return name + '网关运行中，' + (managed ? '请启用配套 Coda 脚本，在空白临时聊天页点击连接' : '请在 Gemini 临时聊天页点击连接按钮');
+  if (!state.connected) return name + '网关运行中，' + (managed ? '请在空白临时聊天页点击连接，或为当前账号开启自动连接' : '请在 Gemini 临时聊天页点击连接按钮');
   return name + '网页已连接' + (state.busy ? '，正在生成' : '，空闲');
 }
 

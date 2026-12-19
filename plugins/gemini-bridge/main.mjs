@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { supervise } from './supervise.mjs';
 import { handler } from './bridge.mjs';
+import { forgetInstallation } from './scripts/connection.mjs';
 
 let subscription, current;
 let pending = Promise.resolve();
@@ -23,6 +24,8 @@ async function configure(coda, settings) {
   const enabled = managed || settings['gemini-bridge.enabled'] === true;
   if (enabled && current?.port === port && Boolean(current.gateway) === managed) return;
   await close();
+  // 插件换代也会调用 deactivate，只有明确关闭托管的设置才撤掉配对。
+  if (!managed && coda.plugin?.state) await forgetInstallation(coda.plugin.state);
   if (!enabled) return;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('网页桥端口无效');
 

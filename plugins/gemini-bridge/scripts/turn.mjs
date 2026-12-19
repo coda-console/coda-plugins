@@ -19,7 +19,7 @@ export class Turns {
   accept(req, res, next, tab) {
     const data = req.body;
     if (!tab || data?.tabId !== tab.id || typeof data.href !== 'string' ||
-        !data.href.startsWith('https://gemini.google.com/')) return res.sendStatus(403);
+        !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
     if (['message_stream', 'message_completed'].includes(data.behaviour) ||
         (data.behaviour === 'error' && data.command === 'start_completion')) {
       if (this.#cancelled && data.id === this.#cancelled) return res.status(409).json({ cancelledId: data.id });

@@ -7554,6 +7554,7 @@ test('网页 Chat 状态只读本机，断开提示重新连接，手动刷新�
   const v = await open(t, [X, Y]);
   assert.match(v.text(), /Gemini Bridge · gemini-web/);
   assert.match(v.text(), /连接 Coda/);
+  assert.match(v.text(), /自动重连只恢复连接，结果不明时请勿重发/);
   state = 'ready';
   await v.click(v.buttons('刷新状态')[0]);
   assert.match(v.text(), /网页已连接/);

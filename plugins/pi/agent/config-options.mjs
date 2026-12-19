@@ -33,10 +33,14 @@ export const MODE_OPTION = { id: 'mode', name: '工作模式', type: 'select', c
 
 export function buildConfigOptions(session) {
   const opts = [{ ...MODE_OPTION, options: MODE_OPTION.options.map(o => ({ ...o })) }];
+  // The host only submits a choice when it differs from currentValue. Neither
+  // an unconfirmed web default nor Pi's ordinary fallback is a user selection.
+  const web = isWebModel(session.currentModelValue);
+  const unselected = session.webPending === 'unselected' || (session.webPending === 'invalid' && !web);
   // Model select
   if (session.models.length > 0 && session.currentModelValue) {
     const options = [
-      ...(session.defaultModelValue ? [{ ...DEFAULT_OPTION }] : []),
+      ...(unselected || session.defaultModelValue ? [{ ...DEFAULT_OPTION }] : []),
       ...session.models.map(m => ({
         value: modelValue(m),
         name: m.name || m.id,
@@ -52,17 +56,16 @@ export function buildConfigOptions(session) {
       name: '模型',
       type: 'select',
       category: 'model',
-      currentValue: session.currentModelValue,
+      currentValue: unselected ? DEFAULT_OPTION.value : session.currentModelValue,
       options,
     });
   }
   // Thinking level select (only if model supports reasoning)
-  const web = isWebModel(session.currentModelValue);
   const levels = web ? WEB_LEVELS.filter(id => session.thinkingLevels.includes(id)) : session.thinkingLevels;
   // A stale RPC result must not invent a slider position or an extra strength.
   const showLevels = web ? session.currentModelValue !== WEB_MODEL && levels.includes(session.currentThinkingLevel)
     : levels.length > 1 || (levels.length === 1 && levels[0] !== 'off');
-  if (showLevels) {
+  if (!unselected && showLevels) {
     // The stored thinking level belongs to the baseline model; another model has its own default.
     const onBaselineModel = !session.defaultModelValue || session.currentModelValue === session.defaultModelValue;
     const options = [

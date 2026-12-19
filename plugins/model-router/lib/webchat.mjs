@@ -1,5 +1,7 @@
 // 独立的机主服务。没有策略、叶子或备用地址，不能经来源管理或空间直连转发。
-import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
@@ -9,7 +11,7 @@ export const BRIDGE = 'models/l-gemini-bridge-openai-b2a96cc89c';
 export const OWNER_BRIDGE = 'models/l-gemini-bridge-webchat-08b892335d';
 const MODEL = 'gemini-web';
 const namedModels = new Map(['Hydrogen', 'Neon', 'Carbon'].map(name => [MODEL + '-' + name.toLowerCase(), name]));
-const reconnect = '请在本机打开空白 Gemini 临时对话，点击「连接 Coda」并保持页面打开。';
+const reconnect = '自动重连只恢复连接，结果不明时请勿重发消息或工具调用。请在本机打开空白 Gemini 临时对话，点击「连接 Coda」并保持页面打开。';
 
 // 共享模块没有会话环境。每个请求由宿主给新进程注入当下的服务，只取指定入口，绝不传回整个环境。
 if (import.meta.main) {
@@ -73,7 +75,9 @@ function answer(res, status, value) {
 }
 
 export class WebChat {
-  constructor(coda, port) {
+  constructor(coda, port, machine) {
+    this.file = coda.plugin?.state && join(coda.plugin.state, 'webchat-binding');
+    this.machine = machine;
     this.coda = coda;
     this.port = port;
     this.state = 'off';
@@ -86,23 +90,62 @@ export class WebChat {
     if (!changed) this.configure(settings);
   }
 
+  updateMachine(machine) {
+    if (this.machine?.id === machine?.id && this.machine?.owner === machine?.owner) return;
+    this.machine = machine;
+    if (this.binding) this.configure({ 'model-router.webChat': this.binding.selection });
+  }
+
+  // 只有同一机主、同一来源的完整记录能恢复随机路径。端口和 Bridge 地址不落盘。
+  saved() {
+    try { return readFileSync(this.file, 'utf8'); } catch { return null; }
+  }
+
   configure(settings) {
+    if (this.disposed) return;
     const selection = settings['model-router.webChat'];
-    if (this.binding && this.binding.selection === selection) return;
-    this.binding?.stop.abort();
-    this.binding?.handle.dispose();
-    this.binding = null;
+    const { id, owner } = this.machine ?? {};
+    const valid = selection === BRIDGE || selection === OWNER_BRIDGE;
+    const saved = this.file && this.saved();
+    let token = randomUUID(), record;
+    if (this.file && valid && id && owner) {
+      const encode = value => value + ':' + createHash('sha256').update(JSON.stringify([id, owner, selection, value])).digest('hex');
+      const previous = saved?.slice(0, 36);
+      if (/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(previous) &&
+          saved === encode(previous)) token = previous;
+      record = encode(token);
+    }
+    if (this.binding && this.binding.selection === selection && this.binding.record === record) return;
+    this.release();
     this.state = selection ? 'invalid' : 'off';
-    if (selection !== BRIDGE && selection !== OWNER_BRIDGE) return;
-    const base = '/webchat/' + randomUUID() + '/v1';
+    if (this.file && !record) {
+      try { rmSync(this.file, { force: true }); }
+      catch (error) { if (error.code !== 'ENOTDIR') throw error; }
+    }
+    if (!valid) return;
+    if (record && record !== saved) {
+      mkdirSync(this.coda.plugin.state, { recursive: true });
+      const tmp = this.file + '.' + randomUUID();
+      writeFileSync(tmp, record, { mode: 0o600 });
+      renameSync(tmp, this.file);
+    }
+    const base = '/webchat/' + token + '/v1';
     const handle = this.coda.modelServices.registerLocal('webchat', { url: 'http://127.0.0.1:' + this.port + base });
-    this.binding = { selection, base, handle, stop: new AbortController() };
+    this.binding = { selection, base, handle, record, stop: new AbortController() };
     this.state = 'bound';
   }
 
+  release() {
+    const binding = this.binding;
+    this.binding = null;
+    binding?.stop.abort();
+    binding?.handle.dispose();
+  }
+
   dispose() {
+    this.disposed = true;
     this.listener?.dispose();
-    this.configure({});
+    this.release();
   }
 
   async status() {
@@ -144,6 +187,8 @@ export class WebChat {
         } catch (e) { return answer(res, e.tooLarge ? 413 : 400, '请检查 Chat 请求格式或大小'); }
       }
       const address = await resolveBridge(this.coda, AbortSignal.any([signal, AbortSignal.timeout(4000)]), binding.selection);
+      signal.throwIfAborted();
+      if (binding.record && this.saved() !== binding.record) return answer(res, 404, '本机入口已失效');
       if (!address) return answer(res, 503, '本机 Gemini Bridge 未就绪，请检查插件和来源设置');
       // 旧版或外置 Bridge 只接受原入口。具名请求绝不交给直连。
       const owner = address.includes('/webchat/');
