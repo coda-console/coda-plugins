@@ -13,7 +13,7 @@
 
 - [`../consistency.test.mjs`](../consistency.test.mjs)：离线档。两侧都走插件的真实入口，各跑两次，断言同侧两次规范化后无差异、报告覆盖 G1–G11、没有未跑完的探测，最后过棘轮。
 - [`../consistency-baseline.test.mjs`](../consistency-baseline.test.mjs)：不需要 HVF，检查基线的完整性和棘轮本身。
-- 共用部分（缺什么就跳过、补充说明、棘轮）在 [`test/plugins/consistency.mjs`](../../consistency.mjs)，Claude 的体检照同样位置放 `test/plugins/claude/consistency/`。
+- 共用部分（缺什么就跳过、两侧的会话与项目机、跑两次加比对、归属、补充说明、棘轮、基线完整性）在 [`test/plugins/consistency.mjs`](../../consistency.mjs)，与 Claude 的体检（[`test/plugins/claude/consistency/`](../../claude/consistency/README.md)）共用。
 
 ## 两侧怎么跑
 

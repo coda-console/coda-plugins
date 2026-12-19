@@ -1,0 +1,62 @@
+{
+  "schema": "consistency-normalize@1",
+  "rules": [
+    {
+      "id": "claude-project-date",
+      "reason": "Claude 插件给借用会话写的项目机说明（agent/project-context.mjs）末尾是「当前日期：<当天日期>（<时区>）。」，日期随运行那天变，同一份基线换一天就成了新值。只抹这一行「当前日期：」后的日期，时区名、这一行本身和其他地方的日期照常比较：这一行只在借用侧有，抹掉日期后它仍是一条待修（G6）。",
+      "scope": [
+        "/system/*"
+      ],
+      "pattern": "(?<=当前日期：)\\d{4}-\\d{2}-\\d{2}",
+      "replace": "<date>",
+      "examples": [
+        [
+          {
+            "system": [
+              "工作区：/private/tmp/x/checkout。\n当前日期：2026-12-19（Asia/Shanghai）。\n"
+            ]
+          },
+          {
+            "system": [
+              "工作区：/private/tmp/x/checkout。\n当前日期：<date>（Asia/Shanghai）。\n"
+            ]
+          }
+        ],
+        [
+          {
+            "system": [
+              "Today's date is 2026-12-19."
+            ],
+            "messages": [
+              {
+                "parts": [
+                  {
+                    "text": "当前日期：2026-12-19"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "system": [
+              "Today's date is 2026-12-19."
+            ],
+            "messages": [
+              {
+                "parts": [
+                  {
+                    "text": "当前日期：2026-12-19"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  ],
+  "keep": [
+    "当前日期",
+    "Today's date is 2026-12-19."
+  ]
+}

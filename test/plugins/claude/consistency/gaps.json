@@ -1,0 +1,215 @@
+{
+  "notes": {
+    "G1": "借用会话封掉了原生工具（session.mjs seal：tools: []），Read、Write、Edit、Bash 在借用侧一律答 No such tool available，文件操作改由主控的 mcp__controller__workspace__* 在项目机上做；映射表每步同时发原生调用和主控等价调用，两侧各有一个落空。主控工具读到的工作区内容与本地相同，但结果形态不同（Read 带行号，read_file 是原文；Bash 是文本，主控 bash 包在 JSON 里）；不存在的路径本地说 File does not exist，主控说 ENOENT … realpath；借用侧没有改文件的工具，edit.txt 保持 BEFORE。符号链接两侧都读到目标内容。",
+    "G2": "/etc/hosts：本地原生 Read 读到全文；借用侧原生 Read 不存在，主控 read_file 读得到同样的全文（主控文件工具不限工作区），cat 两侧也相同。无权限文件两侧同为 EACCES … open。差异都是工具不同、结果形态不同，没有出现「原生工具说不存在、命令却读得到」。",
+    "G3": "工具清单整体不同：本地列 Agent、AskUserQuestion、Bash、Edit、Read、Write、Skill、ToolSearch 等原生工具，Coda 工具（mcp__coda__*）和 WebFetch、WebSearch、TaskStop 等延迟加载，要先 ToolSearch；借用侧只有直接列出的 mcp__coda__*（多一个 new_session，后端 --remote 垫片）和主控的五个 workspace 工具，没有 ToolSearch。mcp.list-call 本地先 ToolSearch 再调，借用侧直接调。长输出：本地 Bash 存盘给 2KB 预览，借用侧主控结果超限，存到客体私有 HOME（/workspace/view/home/.claude/…）；非零退出码本地是 Exit code 3 文本，主控是 JSON 的 exitCode。",
+    "G4": "两侧都没有声明 ListMcpResourcesTool、ReadMcpResourceTool（Coda 的 MCP 服务不声明资源），调用两侧都被拒，只是措辞不同：本地 is not among the tools available here，借用侧 is disabled for this session（封口的 tools: []）。没有出现 agy 那种「列出来却必然失败」。",
+    "G5": "借用侧的 Coda 工具经插件自带的回环转发器（friend-runtime.mjs loopback，客体里是 loopback.layer.test）到主控，本地是后端的 stdio 垫片；mcp__coda__status 的调用结果两侧相同，没有归到 G5 的差异。工具清单与调用方式的差异归 G3。",
+    "G6": "借用侧系统提示多两段：插件的项目机说明（project-context.mjs：「本会话的文件操作和命令都在项目机上执行……当前日期：…」，日期由 normalize.json 抹掉）和后端追加的「项目机工作区」一节（borrowedWorkspaceContext）。本地系统提示有 Skill 指引和 auto memory 一节、首条消息有 Claude Code 的 git 署名提醒，借用侧没有：插件给借用会话关了斜杠命令、设置来源和自动记忆。Coda 会话指令两侧都经 ACP systemPrompt 送达，内容相同。",
+    "G7": "~ 下读写：本地原生 Write、Read 写读项目机 HOME；借用侧原生工具不存在，主控 write_file、read_file 和 cat 都在项目机 HOME 上，内容与本地相同。客体 HOME（/workspace/view/home）只在借用侧长输出的存盘路径里露出来（归 G3，见 command.long-output）。",
+    "G8": "环境说明里的 OS Version 本地是 Darwin 27.2.0，借用侧是客体的 Darwin 23.0.0；主机名、用户、uname、sw_vers 经主控 bash 在项目机上执行，内容与本地相同，只差结果形态。command.env 的 SHELL 本地是 /bin/zsh（Claude 自己的 Bash），主控 bash 是 /bin/bash；TZ、LANG 两侧都为空。",
+    "G9": "本地 Claude 的 Bash 也不跑在终端里：tty 两侧都是 not a tty，stty 都报 stdin isn't a terminal，tput 都缺 TERM，ls 都一行一个；差异只是工具不同、结果形态不同。交互输入与 Ctrl-C 两项没跑，原因见探测表。",
+    "G10": "离线档两侧用同一个 SDK 自带的 Claude Code 2.1.333，看不到两台机器版本不同的情形，只有双机档看得到；首轮声明里的差异分别归 G3、G6、G8。",
+    "G11": "跨轮：第一轮两侧都用工具的后台模式（run_in_background）起心跳循环，再等 3 秒确认日志已开始写（两侧都是 started）；第二轮两侧都看到 alive、continuous。借用侧这两轮之间出借侧冷启动一次 layer-lend run、以 --resume 续上，循环由主控在项目机上托管，冷启动后仍在、心跳连续；差异只是工具不同、结果形态不同（后台任务 ID 由两侧报出后抹掉）。存盘与恢复不适用：transparent-stdio 不与 idle-snapshot 同开，Claude 借用没有 Layer 存盘，见探测表。"
+  },
+  "uncovered": [
+    "G10"
+  ],
+  "rules": [
+    {
+      "gap": "G4",
+      "match": {
+        "path": "/tools/ListMcpResourcesTool/**"
+      }
+    },
+    {
+      "gap": "G4",
+      "match": {
+        "path": "/tools/ReadMcpResourceTool/**"
+      }
+    },
+    {
+      "gap": "G4",
+      "match": {
+        "probe": "mcp.resources",
+        "path": "/messages/*/parts/*/**"
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "path": "/tools/**"
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "path": "/toolOrder"
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "path": "/messages/*/parts/*/text",
+        "local": "^The following deferred tools are now available via ToolSearch\\.",
+        "borrowed": "^$"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "path": "/messages/*/parts/*/text",
+        "local": "^ - OS Version: Darwin ",
+        "borrowed": "^ - OS Version: Darwin "
+      }
+    },
+    {
+      "gap": "G6",
+      "match": {
+        "path": "/system/*",
+        "local": "^$",
+        "borrowed": "^本会话的文件操作和命令都在[^\\n]*上执行"
+      }
+    },
+    {
+      "gap": "G6",
+      "match": {
+        "path": "/system/*",
+        "local": "^$",
+        "borrowed": "^\\n# 项目机工作区\\n"
+      }
+    },
+    {
+      "gap": "G6",
+      "match": {
+        "path": "/system/*",
+        "local": "^# Session-specific guidance\\n[\\s\\S]*\\n# Memory\\n",
+        "borrowed": "^$"
+      }
+    },
+    {
+      "gap": "G6",
+      "match": {
+        "path": "/messages/0/parts/0/text",
+        "local": "^<system-reminder>\\nAttribution for git commits",
+        "borrowed": "^coda-step:warm-up$"
+      }
+    },
+    {
+      "gap": "G6",
+      "match": {
+        "path": "/messages/0/parts/1",
+        "absent": "borrowed",
+        "local": "\"text\":\"coda-step:warm-up\""
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "probe": "mcp.list-call"
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "probe": "command.long-output"
+      }
+    },
+    {
+      "gap": "G3",
+      "match": {
+        "probe": "command.nonzero-exit"
+      }
+    },
+    {
+      "gap": "G1",
+      "match": {
+        "probe": "file.workspace-*"
+      }
+    },
+    {
+      "gap": "G1",
+      "match": {
+        "probe": "file.symlink"
+      }
+    },
+    {
+      "gap": "G1",
+      "match": {
+        "probe": "command.pwd"
+      }
+    },
+    {
+      "gap": "G2",
+      "match": {
+        "probe": "file.outside-read"
+      }
+    },
+    {
+      "gap": "G2",
+      "match": {
+        "probe": "file.missing"
+      }
+    },
+    {
+      "gap": "G2",
+      "match": {
+        "probe": "file.no-permission"
+      }
+    },
+    {
+      "gap": "G2",
+      "match": {
+        "probe": "file.same-path-command"
+      }
+    },
+    {
+      "gap": "G7",
+      "match": {
+        "probe": "file.home-rw"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "probe": "command.id"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "probe": "command.hostname"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "probe": "command.uname"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "probe": "command.sw_vers"
+      }
+    },
+    {
+      "gap": "G8",
+      "match": {
+        "probe": "command.env"
+      }
+    },
+    {
+      "gap": "G9",
+      "match": {
+        "probe": "terminal.*"
+      }
+    },
+    {
+      "gap": "G11",
+      "match": {
+        "probe": "cross-turn.*"
+      }
+    }
+  ]
+}

@@ -4,30 +4,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { annotate, attribute, GAPS, ratchet, settle } from '../consistency.mjs';
+import { annotate, attribute, baselineHolds, GAPS, ratchet, settle } from '../consistency.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL(`./consistency/${name}`, import.meta.url)));
 
 test('基线报告对 G1–G11 各有条目，状态取自归给它的差异，未覆盖的写明原因，Markdown 与 JSON 同出', () => {
-  const report = read('baseline/report.json'), gaps = read('gaps.json');
-  assert.equal(report.schema, 'consistency-report@1');
-  assert.deepEqual(report.coverage.map(row => row.gap), GAPS);
-  assert.deepEqual(report.gapNotes, gaps.notes);
-  // The table is the attribution of the report's own differences, again; no difference is left without a gap.
-  assert.deepEqual(attribute(report, gaps).coverage, report.coverage);
-  for (const row of report.coverage) {
-    const own = report.differences.filter(item => item.gap === row.gap);
-    assert.equal(row.status, row.status === 'uncovered' ? 'uncovered' : own.length ? 'differs' : 'same', row.gap);
-    if (row.status === 'uncovered') assert.ok(report.gapNotes[row.gap], `${row.gap} 未覆盖却没有说明`);
-  }
-  assert.deepEqual(gaps.uncovered.map(gap => report.coverage.find(row => row.gap === gap).status), gaps.uncovered.map(() => 'uncovered'));
-  const md = readFileSync(new URL('./consistency/baseline/report.md', import.meta.url), 'utf8');
-  const STATUS = { same: '无差异', differs: '观察到差异', uncovered: '未覆盖' };
-  for (const row of report.coverage) assert.equal(md.match(new RegExp(`^\\| ${row.gap} \\|.*\\|$`, 'gm')).filter(line => line.includes(STATUS[row.status])).length, 2, row.gap);
-  assert.match(md, new RegExp(`差异：待修 ${report.totals.fix} 条，边界 ${report.totals.boundary} 条`));
-  // Every boundary the report names is one of the agent's list.
-  const ids = read('boundaries.json').boundaries.map(item => item.id);
-  assert.deepEqual(report.differences.filter(item => item.class === 'boundary' && !ids.includes(item.boundary.id)), []);
+  baselineHolds(new URL('./consistency/', import.meta.url));
 });
 
 test('棘轮：按探测、位置、缺失侧与两侧取值整体比，待修只许比基线少', () => {
