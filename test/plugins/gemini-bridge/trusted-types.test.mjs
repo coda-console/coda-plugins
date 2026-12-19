@@ -97,7 +97,9 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
           frame, tag('p', '第二段'), tag('button', '复制'));
       }
       reply.append(body, document.createElement('message-actions'));
-      document.body.append(document.createElement('user-query'), reply);
+      const query = document.createElement('user-query');
+      query.textContent = state.sent.at(-1);
+      document.body.append(query, reply);
     });
     // 只有网关收到上一轮完成回执后才下发下一条命令。
     let pending = true, stream = '';
