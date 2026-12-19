@@ -22,8 +22,7 @@ const profile = given ? JSON.parse(await readFile(given, 'utf8')) : undefined;
 const storage = token ? { tokenFile: token } : undefined;
 let fault;
 const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; },
-  // 整机视图会把 /dev/ptmx 转给项目机，导致 agy 无权创建 PTY，run_command 失败。待 Layer 保留 /dev 后恢复。
-  requestProjectRoot: false });
+  requestProjectRoot: !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Set();
 const output = new PassThrough();
