@@ -74,7 +74,6 @@ test('本机服务保留完整前缀，不当作别名、不进隔离目录或�
 });
 
 test('Pi Chat → 机主路由 → Gemini Bridge 只读工具原 ID 往返和文本', async t => {
-  const { stream } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js');
   const { normalizeContext } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/utils/transcript.js');
   const app = await setup(t, (res, body) => {
     const last = body.messages.at(-1);
@@ -94,14 +93,18 @@ test('Pi Chat → 机主路由 → Gemini Bridge 只读工具原 ID 往返和文
     req.pipe(forward);
   });
   await routed(t, bridge);
-  let model;
-  await codaProviders({ registerProvider(provider, { api, baseUrl, models }) { model = { ...models[0], api, baseUrl, provider }; } });
+  let model, stream;
+  await codaProviders({ registerProvider(provider, { api, baseUrl, models, streamSimple }) {
+    model = { ...models[0], api, baseUrl, provider };
+    stream = streamSimple;
+  } });
   assert.equal(modelValue(model), WEB_MODEL);
   assert.equal(model.reasoning, false);
   assert.deepEqual(model.input, ['text']);
   const messages = [{ role: 'user', content: 'lookup', timestamp: Date.now() }];
   const tools = [{ name: 'lookup', description: 'read fixture', parameters: { type: 'object', properties: { key: { type: 'string' } } } }];
-  const ask = () => stream(model, normalizeContext({ messages, tools }), { apiKey: 'none', maxRetries: 0, timeoutMs: 5000 }).result();
+  const sessionId = randomUUID();
+  const ask = () => stream(model, normalizeContext({ messages, tools }), { apiKey: 'none', sessionId, timeoutMs: 5000 }).result();
   const first = await ask();
   assert.equal(first.stopReason, 'toolUse', first.errorMessage);
   const calls = first.content.filter(block => block.type === 'toolCall');
@@ -113,6 +116,9 @@ test('Pi Chat → 机主路由 → Gemini Bridge 只读工具原 ID 往返和文
   assert.equal(next.content[0].text, text);
   const chats = app.calls.filter(r => r.body);
   assert.equal(chats.length, 2);
+  assert.match(chats[0].headers['x-session-id'], /^[a-f0-9]{64}$/);
+  assert.equal(chats[1].headers['x-session-id'], chats[0].headers['x-session-id']);
+  assert.ok(!JSON.stringify(chats).includes(sessionId));
   assert.equal(chats[1].body.messages.at(-1).tool_call_id, 'call_1');
 });
 
@@ -162,6 +168,79 @@ test('独立安装的 Pi 可加载不带 node_modules 的网页扩展，列出�
   }), stderr || stdout);
 });
 
+test('网页 SDK 只给注册来源发送匿名会话头，覆盖大小写别名，缺失或异常时清除', async t => {
+  const { normalizeContext, uuidv7 } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/index.js');
+  const calls = [];
+  const reply = frame({ role: 'assistant', content: 'ok' }) + frame({}, 'stop') + done;
+  const serve = async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }] }));
+    calls.push({ headers: req.headers, body: await json(req) });
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).end(reply);
+  };
+  const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', serve);
+  const other = await exposed(t, '/webchat/' + randomUUID() + '/v1', serve);
+  env(t, { [WEB_CHAT]: service }, {});
+  process.env.OPENAI_CUSTOM_HEADERS = 'X-SESSION-ID: stale';
+  let web;
+  await webChatProvider({ registerProvider(provider, row) { web = row; } });
+  const model = { ...web.models[0], provider: WEB_CHAT, api: web.api, baseUrl: web.baseUrl,
+    headers: Object.freeze({ 'X-Session-Id': 'model', 'x-model': 'keep' }),
+    compat: { sendSessionAffinityHeaders: true, promptCacheKeyMode: 'enabled' } };
+  const headers = Object.freeze({ 'x-session-id': 'fake', 'X-SeSsIoN-Id': 'alias', 'x-option': 'keep' });
+  const context = normalizeContext({ messages: [{ role: 'user', content: 'same', timestamp: Date.now() }] });
+  async function ask(sessionId, patch = {}) {
+    const options = Object.freeze({ sessionId, headers, apiKey: 'none', timeoutMs: 5000 });
+    const result = await web.streamSimple(Object.freeze({ ...model, ...patch }), context, options).result();
+    assert.equal(result.stopReason, 'stop', result.errorMessage);
+    const call = calls.at(-1);
+    assert.equal(call.headers['x-model'], 'keep');
+    assert.equal(call.headers['x-option'], 'keep');
+    assert.equal(call.headers['x-session-affinity'], undefined);
+    assert.equal(call.body.prompt_cache_key, undefined);
+    return call.headers['x-session-id'];
+  }
+  const id = uuidv7();
+  const first = await ask(id);
+  const second = await ask(uuidv7());
+  assert.match(first, /^[a-f0-9]{64}$/);
+  assert.match(second, /^[a-f0-9]{64}$/);
+  assert.notEqual(first, second);
+  assert.deepEqual(calls[0].body, calls[1].body);
+  assert.equal(await ask(id), first);
+  assert.ok(!JSON.stringify(calls).includes(id));
+  for (const invalid of [undefined, null, 42, [id], '', ' ', 'a'.repeat(36), id + '\n', '/tmp/' + id])
+    assert.equal(await ask(invalid), undefined);
+  for (const patch of [{ provider: 'alias' }, { id: 'extra' }, { api: 'openai-responses' }, { baseUrl: other.url }])
+    assert.equal(await ask(id, patch), undefined);
+
+  // Intercept the non-loopback request before any network access.
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ headers: Object.fromEntries(new Headers(init.headers)), body: JSON.parse(init.body) });
+    return new Response(reply, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  assert.equal(await ask(id, { baseUrl: 'https://example.invalid/v1' }), undefined);
+});
+
+test('本机网页 SDK 不把会话头带到重定向目标', async t => {
+  let posts = 0, redirected = 0;
+  const other = await exposed(t, '/v1', (req, res) => { redirected++; res.writeHead(400).end(); });
+  const service = await exposed(t, '/webchat/' + randomUUID() + '/v1', (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }] }));
+    posts++;
+    res.writeHead(307, { location: other.url + '/chat/completions' }).end();
+  });
+  env(t, { [WEB_CHAT]: service }, {});
+  process.env.OPENAI_BASE_URL = other.url;
+  let web;
+  await webChatProvider({ registerProvider(provider, row) { web = row; } });
+  const model = { ...web.models[0], provider: WEB_CHAT, api: web.api, baseUrl: web.baseUrl };
+  const result = await web.streamSimple(model, { messages: [{ role: 'user', content: 'test', timestamp: Date.now() }] },
+    { sessionId: randomUUID(), apiKey: 'none', timeoutMs: 5000 }).result();
+  assert.equal(result.stopReason, 'error');
+  assert.equal(posts, 1);
+  assert.equal(redirected, 0);
+});
+
 test('机主网页请求遇到断连、流中错误或超限，只发一次且 Pi 不会自动续发', async t => {
   const { normalizeContext, isRetryableAssistantError, isContextOverflow } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/index.js');
   let posts = 0;
@@ -181,13 +260,18 @@ test('机主网页请求遇到断连、流中错误或超限，只发一次且 P
   const model = { ...web.models[0], provider: WEB_CHAT, api: web.api, baseUrl: web.baseUrl };
   const context = normalizeContext({ messages: [{ role: 'user', content: 'once', timestamp: Date.now() }] });
   for (const expected of [1, 2, 3]) {
-    const last = await web.streamSimple(model, context, { apiKey: 'none', maxRetries: 2, timeoutMs: 5000 }).result();
+    const last = await web.streamSimple(model, context, { apiKey: 'none', sessionId: randomUUID(), maxRetries: 2, timeoutMs: 5000 }).result();
     assert.equal(posts, expected);
     assert.equal(last.stopReason, 'error');
     assert.equal(isRetryableAssistantError(last), false, last.errorMessage);
     assert.equal(isContextOverflow(last, model.contextWindow), false, last.errorMessage);
     if (expected === 3) assert.match(last.errorMessage, /输入过长/);
   }
+  const cancelled = await web.streamSimple(model, context, {
+    apiKey: 'none', sessionId: randomUUID(), signal: AbortSignal.abort(),
+  }).result();
+  assert.equal(cancelled.stopReason, 'aborted');
+  assert.equal(posts, 3);
 });
 
 test('托管网页的三个模型在机主路由下传递三档推理强度，同批两项工具按原 ID 回传', async t => {
