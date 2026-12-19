@@ -142,7 +142,7 @@ test('the Core adapter rejects ACP frames larger than the runtime limit',
     assert.match(stderr, /too_large/);
   });
 
-test('sealed keeps the complete pre-Layer packaged configuration', async () => {
+test('sealed keeps the complete pre-Nocturne packaged configuration', async () => {
   const before = JSON.parse(await readFile(new URL('../../fixtures/codex-sealed-config.json', import.meta.url)));
   assert.deepEqual(packagedConfig('/catalog.json'), before);
 });

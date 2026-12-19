@@ -29,7 +29,7 @@ test('revoking a grant through Friends removes the lent session\'s directory', {
   const lentState = join(dir, 'antigravity'), friendsState = join(dir, 'friends');
   await Promise.all([mkdir(lentState), mkdir(friendsState)]);
 
-  // The lending machine's Antigravity plugin, its Layer not configured (no catalog probe runs); Core's stop of a session is recorded.
+  // The lending machine's Antigravity plugin, its Nocturne not configured (no catalog probe runs); Core's stop of a session is recorded.
   const agent = { kind: AGENT, id: AGY, owner: TEST_OWNER, plugin: 'coda',
     spec: { agent: 'antigravity', title: 'Antigravity', plugin: 'antigravity', models: [], defaultModel: '' } };
   const lent = createMockCoda({ plugin: { id: 'antigravity', state: lentState, protocols: antigravity.contributes.protocols }, records: [agent] });
