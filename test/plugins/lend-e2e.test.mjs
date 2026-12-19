@@ -24,6 +24,7 @@ import { CodexRemote } from '../../plugins/codex/lib/remote.mjs';
 import { codexAdapter, lendSession } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend } from '../../plugins/codex/agent/lend.mjs';
 import { fakeResponses } from '../helpers/codex-responses.mjs';
+import { backendProject } from './lend-backend.mjs';
 import { fakeProject } from './antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
@@ -40,10 +41,10 @@ function checkInstructions(t, body, environment) {
   t.diagnostic(sent.match(/命令在[^。]+。/)[0]);
 }
 
-async function fixture(t, environment) {
+async function fixture(t, environment, coda = false) {
   const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const project = await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
+  const project = coda ? await backendProject(t, root, { coda }) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
   if (environment) {
     // Add the new handshake metadata without changing the shared legacy provider.
     const url = project.url;
@@ -68,7 +69,7 @@ async function fixture(t, environment) {
     const { contributes } = JSON.parse(readFileSync(join(pluginPath, 'package.json')));
     const child = spawn('/bin/sh', ['-c', contributes.agents[0].isolated.command], {
       env: { CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginPath, HOME: root,
-        CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: project.url, ...env },
+        CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: project.callback ?? project.url, ...env },
     });
     let stderr = '';
     child.stderr.on('data', chunk => stderr += chunk);
@@ -537,14 +538,8 @@ test('Codex reports a rejected token refresh without masking it as missing login
   assert.match(error.message, /服务端拒绝刷新.*refresh_token_expired.*出借机重新登录/);
 });
 
-for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, parks a live connection and resumes without restart (${environment?.platform ?? 'legacy'})`, options, async t => {
-  const cwd = environment?.root ?? '/workspace/view/ws';
-  const Path = cwd + '/note.txt';
-  const calls = [{ name: 'read_file', args: { Path } },
-    { name: 'edit_file', args: { Path, Target: 'before', Replacement: 'after' } },
-    { name: 'run_command', args: { CommandLine: 'echo project-ok', toolSummary: 'Test command', WaitMsBeforeAsync: 5000 } }];
+async function gemini(t, f, calls) {
   const bodies = [], results = [];
-  const f = await fixture(t, environment);
   const proxy = await server(t, async (req, res) => {
     const body = JSON.parse(await text(req));
     bodies.push(body);
@@ -558,7 +553,50 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
   }, f.root);
-  const connect = await agy(f, proxy, true);
+  return { connect: await agy(f, proxy, true), bodies, results };
+}
+
+test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
+  const f = await fixture(t, undefined, true);
+  const { project } = f;
+  const calls = [];
+  const { connect, bodies, results } = await gemini(t, f, calls);
+  const app = connect();
+  await app.ask('initialize', project.handshake('initialize', { protocolVersion: 1, clientCapabilities: {} }));
+  const { sessionId } = await app.ask('session/new', project.handshake('session/new', {}));
+  async function prompt(turn) {
+    const call = { name: 'call_mcp_tool', args: { ServerName: 'coda', ToolName: 'agents', Arguments: {} } };
+    calls.push(call);
+    project.setTurn(turn);
+    const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'List agents ' + turn }] });
+    project.setTurn(null);
+    assert.equal(reply.stopReason, 'end_turn', app.log());
+    assert.equal(results.length, 1, app.log());
+    const { output } = results.shift();
+    t.diagnostic(JSON.stringify({ functionCall: call }) + ' ' + output.slice(-145));
+    assert.ok(output.includes(project.projectId), output);
+  }
+  await prompt('first');
+  assert.ok(bodies.some(body => body.tools?.some(tool => tool.functionDeclarations?.some(fn => fn.name === 'call_mcp_tool'))));
+  assert.deepEqual(JSON.parse(await readFile(join(f.directory, 'home/.gemini/config/mcp_config.json'))),
+    { mcpServers: { coda: { url: 'http://mcp.lend.layer.test/coda' } } });
+  const snapshot = join(f.directory, 'snapshots/saved.json');
+  await t.waitFor(() => assert.ok(existsSync(snapshot), app.log()), { timeout: 10000 });
+  const saved = JSON.parse(await readFile(snapshot));
+  await prompt('second');
+  await app.close();
+  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  assert.ok(audit.includes('"op":"restore"'));
+});
+
+for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, parks a live connection and resumes without restart (${environment?.platform ?? 'legacy'})`, options, async t => {
+  const cwd = environment?.root ?? '/workspace/view/ws';
+  const Path = cwd + '/note.txt';
+  const calls = [{ name: 'read_file', args: { Path } },
+    { name: 'edit_file', args: { Path, Target: 'before', Replacement: 'after' } },
+    { name: 'run_command', args: { CommandLine: 'echo project-ok', toolSummary: 'Test command', WaitMsBeforeAsync: 5000 } }];
+  const f = await fixture(t, environment);
+  const { connect, bodies, results } = await gemini(t, f, calls);
   const init = { protocolVersion: 1, clientCapabilities: {} };
   const session = { cwd: '/project', mcpServers: [] };
   const first = connect();

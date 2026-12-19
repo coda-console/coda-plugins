@@ -121,7 +121,15 @@ async function within(ms, signal, work) {
   try { return await Promise.race([work(live), cancelled]); } catch { return null; }
 }
 
-async function answer({ method, params }, adapter, frames, signal) {
+async function answer({ method, params }, adapter, frames, signal, directory, state) {
+  if (method === 'mcp.ready' && adapter.writeMcp) {
+    if (state?.phase !== 'running' || params.session !== state.session || params.generation !== state.generation)
+      return { error: { code: -32603, message: 'MCP 配置代次不符' } };
+    try {
+      await adapter.writeMcp(directory, state.mcpServers, signal);
+      return { result: {} };
+    } catch { return { error: { code: -32603, message: 'MCP 配置写入失败' } }; }
+  }
   if (method === 'credential.read' || method === 'credential.commit') {
     const credential = adapter.descriptor.credentials.find(c => c.id === params.id && c.version === params.version);
     if (credential?.writeback) {
@@ -145,7 +153,7 @@ async function answer({ method, params }, adapter, frames, signal) {
 // Catalog discovery and publication remain with the plugin. Only message is public, never detail or stderr.
 export async function runLend(adapter, { manifest, directory, callback, input = process.stdin, output = process.stdout,
   stderr = process.stderr, signal, onReadiness, onState, onLog }) {
-  let readiness, running = false;
+  let readiness, current, running = false;
   function report({ installed, credentials = 'error', message, detail }) {
     if (detail) onLog?.({ level: 'error', message: detail });
     readiness = { installed, published: true, credentials: { state: credentials },
@@ -177,12 +185,13 @@ export async function runLend(adapter, { manifest, directory, callback, input = 
   lines.on('line', async line => {
     const rpc = JSON.parse(line);
     if (rpc.id != null && !requests.signal.aborted) {
-      const reply = await answer(rpc, adapter, frames, requests.signal);
+      const reply = await answer(rpc, adapter, frames, requests.signal, directory, current);
       if (channel.writable) channel.write(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, ...reply }) + '\n');
     } else if (rpc.method === 'readiness') report(rpc.params);
     else if (rpc.method === 'state') {
-      if (rpc.params.phase === 'running') running = true;
-      onState?.(rpc.params);
+      current = rpc.params;
+      if (current.phase === 'running') running = true;
+      onState?.(current);
     } else if (rpc.method === 'log') onLog?.(rpc.params);
   });
   const { descriptor } = adapter;
