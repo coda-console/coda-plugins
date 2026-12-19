@@ -1764,16 +1764,24 @@ test('production loader and shipped workers: closed by default, one row enabled 
       store.run(`INSERT INTO participants(id, thread_id, agent, agent_ref, settings_json, created_at, binding_json) VALUES (?, ?, 'kit', ?, '{}', ?, '{}')`,
         threadId, threadId, agentRef(a.service, 'kit'), at);
     });
-    // What R reads of the session: R's own words and the agent's final answers, nothing of the tools.
+    // What R reads of the session: R's own words and the agent's final answers, nothing of the tools. An answer counts once
+    // the turn it is of has ended (`turn`), and only as the answer channel.
     const spoken = [];
-    const say = (kind, text, data = {}) => {
-      store.run(`INSERT INTO items(id, thread_id, kind, text, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        randomUUID(), threadId, kind, text, JSON.stringify(data), Date.now(), Date.now());
+    const say = (kind, text, data = {}, turn = null) => {
+      store.run(`INSERT INTO items(id, thread_id, turn_id, kind, text, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        randomUUID(), threadId, turn, kind, text, JSON.stringify(data), Date.now(), Date.now());
       if (kind !== 'tool') spoken.push({ role: kind === 'user_message' ? 'user' : 'assistant', text });
     };
-    say('user_message', '这一段讲什么');
-    say('tool', '读文件', { kind: 'read', status: 'completed' });
-    say('agent_message', '讲的是开端');
+    const answered = (question, reply) => {
+      say('user_message', question);
+      const turn = randomUUID();
+      store.run(`INSERT INTO turns(id, thread_id, participant_id, state, settings_json, created_at) VALUES (?, ?, ?, 'running', '{}', ?)`,
+        turn, threadId, threadId, Date.now());
+      say('tool', '读文件', { kind: 'read', status: 'completed' }, turn);
+      say('agent_message', reply, { channel: 'answer' }, turn);
+      store.run(`UPDATE turns SET state = 'ended', stop_reason = 'end_turn', ended_at = ? WHERE id = ?`, Date.now(), turn);
+    };
+    answered('这一段讲什么', '讲的是开端');
     assert.deepEqual(await use({ action: 'list', cursor: null }),
       { action: 'list', data: { cursor: null, threads: [{ threadId, title: '第一章' }] } });
     const page = await use({ action: 'open', threadId });
@@ -1782,8 +1790,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
     assert.deepEqual(page.data.views, []);
     const idle = await use({ action: 'refresh', threadId, cursor: page.data.cursor, waitMs: 0 });
     assert.deepEqual(idle.data.messages, []);
-    say('user_message', '下一段呢');
-    say('agent_message', '讲转折');
+    answered('下一段呢', '讲转折');
     const next = await use({ action: 'refresh', threadId, cursor: idle.data.cursor, waitMs: 0 });
     assert.deepEqual(next.data.messages, spoken.slice(-2));
     // Writes are refused after every check, signed, and nothing is written; a sidebar action too until ③.
