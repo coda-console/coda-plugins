@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
-import { invalidRequest } from './scripts/turn.mjs';
+import { invalidRequest, selectionCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -51,6 +51,11 @@ function chatBody(input, owner) {
     stream: input.stream !== false });
 }
 
+function checkSelection(error) {
+  if (error?.type === 'bridge_error' && error.code === selectionCode)
+    throw failure(422, '无法确认网页模型和强度，本次网页消息未发送，请核对档位后重新连接。');
+}
+
 // 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
 async function upstream(port, prefix, signal, body, session) {
   const headers = {};
@@ -68,6 +73,7 @@ async function upstream(port, prefix, signal, body, session) {
     // 只透出已知的固定提示，不把上游报错或参数原文交给客户端。
     if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
       const detail = await readJSON(reply).catch(() => null);
+      checkSelection(detail?.error);
       if (detail?.error?.message === invalidRequest) throw failure(422, invalidRequest);
     }
     reply.destroy();
@@ -77,12 +83,13 @@ async function upstream(port, prefix, signal, body, session) {
 }
 
 // 上游每个 data 行是一帧。200 也会在流中报错，且正常结束必须有 finish_reason 和 [DONE]。
-async function forwardStream(reply, res, signal, { collect, checkCalls }) {
+async function forwardStream(reply, res, signal, { collect, checkCalls }, managed) {
   if (!reply.headers['content-type']?.startsWith('text/event-stream'))
     throw failure(502, '网页桥未返回事件流');
   reply.setEncoding('utf8');
   let rest = '', finished = false, buffered = '';
   const calls = [];
+  let beforeContent = managed;
   for await (const chunk of reply) {
     const lines = (rest + chunk).split('\n');
     rest = lines.pop();
@@ -96,10 +103,14 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }) {
         return res.end(buffered + 'data: [DONE]\n\n');
       }
       const frame = JSON.parse(data);
+      if (beforeContent) checkSelection(frame?.error);
       if (frame?.error?.message === invalidRequest) throw failure(422, invalidRequest);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
       if (frame.choices.length > 1 || (choice && finished)) throw failure(502, '网页桥返回了多余的回复');
+      // 上游在网页取指令前就发出空的 assistant 首帧。
+      if (choice?.delta?.role !== 'assistant' || choice.delta.content !== '' || choice.finish_reason ||
+          Object.keys(choice.delta).length !== 2) beforeContent = false;
       if (choice?.delta?.tool_calls != null) collect(calls, choice.delta.tool_calls);
       if (choice?.finish_reason) {
         checkCalls(calls, choice.finish_reason);
@@ -155,7 +166,7 @@ export function handler(base, port, gateway, ownerBase) {
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
       submitted = true;
       const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
-      if (input.stream !== false) await forwardStream(reply, res, signal, contract);
+      if (input.stream !== false) await forwardStream(reply, res, signal, contract, Boolean(prefix));
       else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
