@@ -16,13 +16,15 @@ const noop = () => {};
 const start = source.indexOf('// CORS support');
 const end = source.indexOf('app.get("/bridge/poll"');
 const listen = source.lastIndexOf('app.listen(');
+const usage = source.indexOf('const textFilesTokens = files', end);
+const open = source.indexOf('if (!isEphemeral && shouldOpenGhostChat) {', usage);
 const turn = source.indexOf('let finalRawResponse = "";', end);
 const finish = source.indexOf('const hasToolCalls = toolCalls.length', turn);
-if (start < 0 || end <= start || turn <= end || finish <= turn || listen <= finish)
+if (start < 0 || end <= start || usage <= end || open <= usage || turn <= open || finish <= turn || listen <= finish)
   throw new Error('网页桥版本不匹配');
 // 单轮替换上游的多轮思考、宽松标记解析和自动追问，保留原有会话和 OpenAI 输出。
-// 在上游延迟发送的等待点之后再次确认客户端没有取消。
-const managed = source.slice(end, turn)
+// 跳过上游对合成附件的计数，按实际发往网页的消息计数。
+const managed = (source.slice(end, usage) + source.slice(open, turn))
   // 脚本已从网页恢复代码围栏，保留参数或正文里的字面量「···」。
   .replaceAll('createDotFenceTransformer()', '({ push: text => text, flush: () => "" })')
   // 模型和强度只随当前请求交给网页，不拼入正文，也不启用上游的多次生成。
@@ -31,26 +33,30 @@ const managed = source.slice(end, turn)
     const abortState = { aborted: false, webTarget, toolContinuation: false };
   `)
   .replace('if (!isEphemeral && shouldOpenGhostChat) {', `
-    if (isContinuation && ghostSession?.pendingCalls &&
+    const previous = isContinuation ? ghostSession.previous : null;
+    const returningTools = previous?.ids.length > 0;
+    if (returningTools &&
         (ghostSession.webTarget?.model !== webTarget?.model || ghostSession.webTarget?.effort !== webTarget?.effort))
       throw Error("网页工具续轮档位不匹配");
-    abortState.toolContinuation = Boolean(req.body.codaOwner && isContinuation && ghostSession?.pendingCalls);
+    abortState.toolContinuation = Boolean(req.body.codaOwner && returningTools);
     if (!isEphemeral && shouldOpenGhostChat) {
   `)
   .replaceAll('performAction("new_chat")', 'performAction("new_chat", { webTarget: abortState.webTarget })')
   .replace('await performAction("prompt",', 'if (abortState.aborted) throw Error("Cancelled"); await performAction("prompt",')
-  // 只有通过标签、历史和完整工具 ID 校验的续轮才保留上一轮 pendingCalls。
-  // 新建对话会重建 ghostSession。不要从网页文本推断是否需要接续工具。
+  // 只采用上游的会话判定。忽略其改写的 prompt 和合成附件，续轮按已核对的前缀截取原消息。
   .replace('performAction("start_completion", {},',
     'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, toolContinuation: abortState.toolContinuation },') + `
     const fullReasoningAccumulated = "";
-    const { toolCalls, cleanText } = await runTurn(runSingleGeminiTurn, {
-      prompt, files, schema: formatToolsSchema(req.body.tools), isContinuation,
-      messages: req.body.messages, abortState, emitContent
+    const { toolCalls, cleanText } = await runTurn(input => {
+      inputTokens = estimateTokens(input.promptText);
+      return runSingleGeminiTurn(input);
+    }, {
+      messages: previous ? req.body.messages.slice(previous.length) : req.body.messages,
+      schema: formatToolsSchema(req.body.tools), abortState, emitContent
     });
     if (abortState.aborted) return;
     if (ghostSession) {
-      ghostSession.pendingCalls = session.pendingCalls(req.body.messages, toolCalls);
+      ghostSession.previous = session.previousTurn(req.body.messages, toolCalls, cleanText);
       ghostSession.webTarget = webTarget;
       ghostSession.codaOwner = req.body.codaOwner === true;
     }
@@ -62,8 +68,6 @@ const managed = source.slice(end, turn)
     releaseBridgeLock();`)
   .replace('console.error("[CHAT] Execution error:", err.message);', 'ghostSession = null;');
 const factory = compileFunction(source.slice(0, start).replace('let nextActionId = 1;', 'let nextActionId = Date.now();')
-  .replace('[CODE_FENCE_RULE]', '["Use Markdown for ordinary answers, including fenced code blocks."]')
-  .replace('if (hasTools) formatRules.push(TOOL_PROTOCOL_RULE);', '')
   .replace('outbox.push({ behaviour:', 'turns.command(command, id); outbox.push({ behaviour:') +
   '\napp.use("/bridge/message", (req, res, next) => turns.accept(req, res, next, tab()));\n' +
   managed +
