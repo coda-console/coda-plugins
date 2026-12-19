@@ -109,7 +109,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 agent-layer 里出借
 
-在 Apple Silicon Mac 上，Antigravity 1.22.6 默认使用平台包 `@coda-console/layer-darwin-arm64@1.4.4`，支持令牌写回、整机视图（`project-root`）和借用会话所需的 MCP 转发（`mcp-forward`）。Layer 1.4.4 修复了借用期间出借机续期 OAuth 令牌时误报「未登录」的问题。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
+在 Apple Silicon Mac 上，Antigravity 1.22.7 默认改用平台包 `@coda-console/layer-darwin-arm64@1.4.5`。出借机的 agy 从 1.5.21 升到 1.6.x 后，借用会话仍可正常工作。Layer 支持令牌写回、整机视图（`project-root`）和借用会话所需的 MCP 转发（`mcp-forward`）。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
 
 开发时可在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。开发制品也须支持 `mcp-forward` 才能出借会话。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。同时填写以下两项可覆盖平台包，只填一项会报告未就绪。
 
