@@ -37,14 +37,14 @@ async function* replies() {
   }
 }
 Readable.from(replies(), { objectMode: false }).pipe(process.stdout, { end: false });
-// Wait for the first running state even when the client has already written the opening.
+// mcp-forward reads initialize before starting Layer. Only opening frames need the running state.
 const started = Promise.withResolvers();
 let instructions;
 async function* requests() {
-  await started.promise;
   for await (let line of createInterface({ input: process.stdin })) {
     const message = line.trim() && JSON.parse(line);
     const opening = ['session/new', 'session/load', 'session/resume'].includes(message.method);
+    if (opening) await started.promise;
     if (instructions && opening) {
       try { translateInstructions(message.params, instructions); }
       catch (error) {
