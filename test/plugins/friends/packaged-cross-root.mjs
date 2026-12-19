@@ -362,7 +362,8 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   const readGrants = service.accessGrants.list.bind(service.accessGrants), initial = readGrants();
   assert.deepEqual(initial.grants, []);
   m.unchanged = () => assert.deepEqual(readGrants(), initial);
-  m.business = ['list', 'packagedStatus', 'preparePackaged'].map(name => t.mock.method(service.accessGrants, name));
+  // The one-time approval of a packaged transaction went with cleanup step 1 (coda#3501): nothing of it is left to watch.
+  m.business = ['list', 'packagedStatus'].map(name => t.mock.method(service.accessGrants, name));
   m.business.push(t.mock.method(host, 'streamRecord'));
   m.open = t.mock.method(m.crossing, 'openFriendStream');
   friends.networkScope = () => scope;
