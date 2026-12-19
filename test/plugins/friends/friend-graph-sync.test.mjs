@@ -264,6 +264,12 @@ for (const supported of [true, false]) test('direct write with graph-intake ' + 
   assert.equal(call.mock.callCount(), 0);
 });
 
+// The holder's read of a pair: no machine, the current round as the rounds feed gives it, both claims with it.
+function heldPair(sync, root, peer) {
+  const plain = sync.rounds.current(root, peer), pair = sync.rounds.pairs().pairs.find(one => one.claims[1].author === peer);
+  return plain && pair ? { ...plain, closed: false, provider: pair.claims[0], receiver: pair.claims[1] } : null;
+}
+
 test('graph-sync returns 404 for /pair', async t => {
   const node = await world(t).node({ space: 'S', machine: machineKey('a1'), root: A });
   const response = await node.request(unsignedEnvelope('scan', { expectedRoot: A, peer: B, cursor: null, limit: 32 }), { path: '/pair' });
@@ -1304,24 +1310,26 @@ test('partial rejection or an invalid push reply stops before the second batch',
   }
 });
 
-test('提供方提示只核当下本机锚、机证任期和涉及的封禁，删除后旧投影无效', async t => {
-  const machine = machineKey('b1'), holder = machineKey('a1');
+test('提供方入站只核当下本机锚、机证任期和涉及的封禁，删除后旧投影无效', async t => {
+  const machine = machineKey('b1'), peer = machineKey('a1');
   const { sync } = await world(t).node({ space: 'B', machine });
   const local = { root: B, key: machine, cert: { from: 1, until: 10 } };
   const certificate = { root: B, key: machine, active: true, ...local.cert };
-  const entry = { spec: { author: B }, status: { certificate, blocked: [{ author: C }] } };
-  const allowed = () => sync.rounds.allowsHint(local, A, holder);
+  const row = inviter(A, peer, { node: 'node:c', peerNode: 'c', scope: 'friends' });
+  const entry = { spec: { author: B }, status: { certificate, friends: [row], blocked: [{ author: C }] } };
+  const binding = { node: row.node, check: () => true };
+  const allowed = supplied => sync.rounds.allowsIncoming(local, A, peer, supplied, binding);
   assert.equal(allowed(), false);
   sync.onAccord({ entry });
   assert.equal(allowed(), true);
-  for (const patch of [{ key: holder }, { active: false }, { from: 2 }, { until: 11 }]) {
-    sync.onAccord({ entry: { ...entry, status: { blocked: [], certificate: { ...certificate, ...patch } } } });
+  for (const patch of [{ key: peer }, { active: false }, { from: 2 }, { until: 11 }]) {
+    sync.onAccord({ entry: { ...entry, status: { friends: [row], blocked: [], certificate: { ...certificate, ...patch } } } });
     assert.equal(allowed(), false);
   }
-  sync.onAccord({ entry: { ...entry, status: { certificate, blocked: [{ author: holder }] } } });
+  sync.onAccord({ entry: { ...entry, status: { certificate, friends: [row], blocked: [{ author: peer }] } } });
   assert.equal(allowed(), false);
   sync.onAccord({ type: 'DELETED', entry });
-  assert.equal(sync.rounds.allowsHint(local, A, holder, entry), false);
+  assert.equal(allowed(entry), false);
 });
 
 test('提供方入站只核当前来机的唯一通道，附加投影不能补缺或覆盖', async t => {
@@ -1359,7 +1367,7 @@ test('提供方入站只核当前来机的唯一通道，附加投影不能补�
   assert.equal(allowed(entry), false);
 });
 
-for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指定绑定和提供方提示均按根方向重读同轮双签，任一方关轮均失效`, async t => {
+for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指定绑定和持有机读到的轮次均按根方向重读同轮双签，任一方关轮均失效`, async t => {
   const w = world(t);
   const [ma, mb] = ['a1', 'b1'].map(machineKey);
   const base = { debounceMs: 3_600_000, active: false };
@@ -1373,7 +1381,7 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指�
   await a.sync.sync();
   assert.equal(current(), null);
   const bound = () => b.sync.providerRounds.current(B, A, ma);
-  const hint = () => b.sync.providerHintRounds.current(B, A);
+  const hint = () => heldPair(b.sync, B, A);
   b.setAccord({ active: true });
   await b.sync.sync();
   assert.equal(hint(), null);
@@ -1391,8 +1399,6 @@ for (const role of ['init', 'accept']) test(`使用方签 ${role} 时两端指�
   const pair = b.sync.rounds.current(B, A);
   assert.deepEqual(Object.keys(pair).sort(), ['roundId', 'signal']);
   assert.deepEqual(b.sync.receiverRounds.current(B, A), pair);
-  assert.equal(b.sync.providerHintRounds.current(B, A, ma), null);
-  assert.equal(b.sync.providerHintRounds.current(A, B), null);
   assert.equal(b.sync.providerRounds.current(B, A), null);
   assert.equal(b.sync.providerRounds.current(B, A, mb), null);
   assert.equal(b.sync.providerRounds.current(A, B, ma), null);
@@ -1454,7 +1460,7 @@ test('当前轮次只取本机锚与指定好友，提交、换根、解绑和�
   const b = await w.node({ ...base, space: 'B', machine: mb, root: B, friends: [link(A, ma)] });
   const c = await w.node({ ...base, space: 'C', machine: mc, root: C, friends: [link(A, ma)] });
   const { rounds } = a.sync;
-  const hint = () => a.sync.providerHintRounds.current(A, B);
+  const hint = () => heldPair(a.sync, A, B);
   const current = () => {
     const receiver = a.sync.receiverRounds.current(A, B, mb);
     const provider = a.sync.providerRounds.current(A, B, mb);
@@ -1559,7 +1565,7 @@ for (const field of ['active', 'key', 'from', 'until']) {
   test(`同根本机证书变化 ${field} 废止旧轮次和网关候选，恢复后须重新对齐`, async t => {
     const w = world(t);
     const { receiver, provider, addresses: { b: record } } = locations;
-    const { root, audience: key, iat } = receiver.query, { root: author, audience: machine } = provider.query;
+    const { root, audience: key, iat } = receiver.query, { root: author, senderCert: { key: machine } } = provider.query;
     t.mock.method(Date, 'now', () => iat);
     const node = 'node:provider';
     const base = { debounceMs: 3_600_000, active: false };
@@ -1577,12 +1583,12 @@ for (const field of ['active', 'key', 'from', 'until']) {
     const providerRound = b.sync.rounds.current(author, root, key);
     const { rounds } = c.sync;
     const evidence = { local: { root, key, cert: receiver.proof.cert }, current: true, supported: true,
-      peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.proof.cert },
+      peer: { author, rootAuthor: author, bindingAuthor: author, machine, channel: node, scope: locations.channel.scope, cert: provider.query.senderCert },
       signal: new AbortController().signal, version: record.version };
     const read = () => gatewayCandidate({ node, record }, evidence, rounds);
     const candidate = read();
-    assert.equal(candidate.id, provider.query.recordId);
-    const hint = () => c.sync.providerHintRounds.current(root, author);
+    assert.equal(candidate.id, record.body.id);
+    const hint = () => heldPair(c.sync, root, author);
     const bound = () => c.sync.providerRounds.current(root, author, machine);
     assert.equal(bound().signal, rounds.current(root, author, machine).signal);
     const signals = [rounds.signal, rounds.current(root, author, machine).signal, rounds.current(root, author).signal, candidate.signal];
@@ -1632,7 +1638,7 @@ async function latePush(t, lost, restored) {
   assert.equal(foldFriendPair(await a.facts(), A, B).state, 'active');
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
-  assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(heldPair(a.sync, A, B), null);
   assert.equal(a.sync.providerRounds.current(A, B, mb), null);
   const reached = Promise.withResolvers(), release = Promise.withResolvers();
   w.setHonorSignal(false);
@@ -1652,7 +1658,7 @@ async function latePush(t, lost, restored) {
   await pending;
   assert.equal(current(), null);
   assert.equal(a.sync.receiverRounds.current(A, B, mb), null);
-  assert.equal(a.sync.providerHintRounds.current(A, B), null);
+  assert.equal(heldPair(a.sync, A, B), null);
   assert.equal(a.sync.providerRounds.current(A, B, mb), null);
   b.online = true;
   await a.sync.sync();
