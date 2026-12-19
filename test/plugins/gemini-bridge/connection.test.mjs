@@ -186,7 +186,9 @@ for (const [command, code, message] of [
     assert.equal(post({ id: 15 }), 204);
   }
   start(11);
-  post({ id: 11, behaviour: 'ack' });
+  turns.take([{ command, id: 11 }]);
+  turns.accept({ body: { id: 11, behaviour: 'ack', tabId: tab.id, href: tab.href } },
+    { sendStatus: assert.fail }, () => pending.delete(11), tab, pending);
   assert.equal(post({ id: 11 }), 409);
   for (const behaviour of ['message_stream', 'message_completed']) {
     start(12);
@@ -202,30 +204,70 @@ for (const [command, code, message] of [
   assert.equal(rejected.length, 1);
 });
 
-test('网页答复失败只认已确认开始的当前轮，封住迟到回复并清除网页错误原文', () => {
+for (const reason of [undefined, 'status', 'notice']) test('网页答复失败只认已领取并确认的原页当前轮 · ' + (reason ?? '旧脚本'), () => {
   const turns = new Turns();
-  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app' };
-  const post = patch => {
-    const body = { behaviour: 'error', command: 'start_completion', code: 'response_failed',
-      tabId: tab.id, href: tab.href, id: 2, message: 'private', ...patch };
-    return turns.accept({ body }, { sendStatus: code => code }, () => {}, tab) ?? body.message;
+  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app', registration: {} };
+  const pending = new Map([[2, {}]]);
+  const abortState = { aborted: false };
+  turns.prepare({ promptText: '合成', abortState }, tab, text => text.length);
+  const post = (patch, page = tab) => {
+    const body = { tabId: tab.id, href: tab.href, id: 2, ...patch };
+    let accepted = false;
+    const result = turns.accept({ body }, { sendStatus: code => code, status: code => ({ json: () => code }) }, () => {
+      if (body.behaviour === 'ack') pending.delete(body.id);
+      accepted = true;
+    }, page, pending);
+    return accepted ? 204 : result;
   };
+  const ack = { behaviour: 'ack' };
+  const failure = { behaviour: 'error', command: 'start_completion', code: 'response_failed',
+    message: 'Coda browser action failed', ...(reason && { reason }) };
   turns.command('start_completion', 2, tab);
-  assert.equal(post(), 409);
-  post({ behaviour: 'ack' });
-  assert.equal(post({ id: 1 }), 409);
-  assert.equal(post({ tabId: randomUUID() }), 403);
+  assert.equal(post(ack), 409);
+  turns.take([{ command: 'start_completion', id: 2 }]);
+  assert.equal(post(failure), 409);
+  assert.equal(post(ack, { ...tab }), 409);
+  assert.equal(post({ ...ack, extra: true }), 409);
+  assert.equal(post({ ...failure, behaviour: 'ack' }), 409);
+  assert.equal(post(ack), 204);
+  assert.equal(post(ack), 409);
+  assert.equal(post({ ...failure, tabId: randomUUID() }), 403);
+  assert.equal(post(failure, { ...tab }), 409);
+  const registration = tab.registration;
+  tab.registration = {};
+  assert.equal(post(failure), 409);
+  tab.registration = registration;
+  abortState.aborted = true;
+  assert.equal(post(failure), 409);
+  abortState.aborted = false;
+  for (const patch of [{ id: 1 }, { command: 'prompt' }, { reason: 'other' }, { reason: null },
+    { returningTools: true }, { message: 'private' }, { extra: 'private' }])
+    assert.equal(post({ ...failure, ...patch }), 409);
   assert.equal(turns.errorFrame(Error('private'), true).code, undefined);
-  assert.equal(post(), 'Coda browser action failed');
+  assert.equal(post({ behaviour: 'message_stream', delta: '开头' }), 204);
+  assert.equal(post(failure), 204);
+  assert.equal(post(failure), 409);
   assert.equal(post({ behaviour: 'message_completed' }), 409);
   assert.equal(turns.completedId, undefined);
   for (const tool of [true, false]) {
     const frame = turns.errorFrame(Error('private'), tool);
     assert.equal(frame.code, 'response_failed');
-    assert.match(frame.message, /未获得可靠答复/);
+    assert.equal(frame.reason, reason);
+    assert.match(frame.message, reason === 'notice' ? /只返回英文错误提示/ : reason === 'status' ? /持续标记回答失败/ : /网页报告失败/);
     assert.equal(frame.message.includes('工具已执行'), tool);
     assert.doesNotMatch(frame.message, /private|未发送|额度/);
   }
   turns.release();
   assert.equal(turns.errorFrame(Error('private'), false).code, undefined);
+  turns.command('start_completion', 3, tab);
+  turns.take([{ command: 'start_completion', id: 3 }]);
+  pending.set(3, {});
+  assert.equal(post({ behaviour: 'message_stream', id: 3, delta: '伪造' }), 204);
+  assert.equal(post({ ...failure, id: 3 }), 409);
+  turns.command('start_completion', 4, tab);
+  turns.take([{ command: 'start_completion', id: 4 }]);
+  pending.set(4, {});
+  assert.equal(post({ ...ack, id: 4 }), 204);
+  turns.command('stop_response', 5, tab);
+  assert.equal(post({ ...failure, id: 4 }), 409);
 });

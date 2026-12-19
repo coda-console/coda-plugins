@@ -47,6 +47,35 @@ function fixture({ fault, notice, request }) {
     const text = q.querySelector('p');
     text.textContent = state.sent.at(-1);
     article.append(pair);
+    if (fault.startsWith('短暂') || fault === '回传持续失败') {
+      const body = document.createElement('div');
+      body.dataset.modelResponseTurnId = 't' + state.sent.length;
+      a.firstElementChild.replaceWith(body);
+      body.textContent = previous ? '回答【END_RESPONSE】' : request;
+      if (fault.startsWith('短暂') || state.sent.length === 2) {
+        const stop = document.createElement('button');
+        stop.type = 'button';
+        stop.ariaLabel = '停止生成';
+        document.querySelector('form').append(stop);
+        a.dataset.turnStatus = previous ? 'error' : 'failed';
+        body.innerHTML = '<p>private</p><p>错误【END_RESPONSE】</p>';
+        if (fault === '回传持续失败') return;
+        setTimeout(() => {
+          if (fault === '短暂换号') body.dataset.modelResponseTurnId = 'other';
+          if (fault === '短暂换根') body.replaceWith(body.cloneNode(true));
+          if (fault === '短暂换页') history.pushState(null, '', '/u/2/app/other');
+          if (fault !== '短暂恢复') return;
+          a.dataset.turnStatus = 'generating';
+          if (!previous) body.textContent = request;
+          else body.innerHTML = '<p>开头</p><div><div>JSON<button aria-label="Copy code"></button></div>' +
+            '<pre><code class="language-json">{"k":1}</code></pre></div><p>结尾【END_RESPONSE】</p>';
+          setTimeout(() => {
+            a.dataset.turnStatus = 'settled';
+            stop.remove();
+          }, 400);
+        }, 650);
+      }
+    }
     if (fault.startsWith('外壳')) {
       pair.id = 'exchange-' + state.sent.length;
       const inner = document.createElement('div');
@@ -338,14 +367,19 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素新版同
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_SHELL });
   t.after(() => browser.close());
   const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width, height: 740 } });
-  await page.route('**/*', route => route.request().url() === url
-    ? route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }) : route.abort());
+  const extra = [];
+  await page.route('**/*', route => {
+    if (route.request().url() === url && route.request().isNavigationRequest())
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+    extra.push(route.request().resourceType());
+    return route.abort();
+  });
   const preserved = ['说明操作栏多字', '说明正文后缀', '说明改字', '说明嵌套', '说明多段', '说明多正文', '说明无编号', '说明错栏', '说明错序'];
-  const second = ['外壳替换前轮', '外壳待号改前轮', '旧问新答', '覆盖前轮', '改写前答', '换页'];
-  const success = ['说明独立', '外壳原位补号', '外壳内层先挂', '说明生成中补号', '外壳正常', '外壳分步挂载', '外壳空过渡', '外壳轮间过渡', '说明正文同名', '说明代码', '说明引用',
+  const second = ['回传持续失败', '外壳替换前轮', '外壳待号改前轮', '旧问新答', '覆盖前轮', '改写前答', '换页'];
+  const success = ['短暂恢复', '说明独立', '外壳原位补号', '外壳内层先挂', '说明生成中补号', '外壳正常', '外壳分步挂载', '外壳空过渡', '外壳轮间过渡', '说明正文同名', '说明代码', '说明引用',
     '说明晚挂载', '说明迟到正文', ...preserved, '网页空行', '正常', '段落空行', '显式换行', '正文后挂载', '工具示例', '隐藏正文标记', '正文和控件', '提示引用'];
   const after = ['说明回执换正文', '外壳回执换外层', '外壳回执换内层', '说明回执改写', '回执加正文', '回执换问', '换号', '断线'];
-  for (const fault of [...success, '说明错误', '说明晚挂载错误', '说明正文字段换号', '已有空壳', '外壳缺编号', '外壳无关属性',
+  for (const fault of [...success, '短暂换号', '短暂换根', '短暂换页', '说明错误', '说明晚挂载错误', '说明正文字段换号', '已有空壳', '外壳缺编号', '外壳无关属性',
     '外壳待号换文章', '外壳待号换内层', '外壳待号换问', '外壳待号换行', '外壳待号换答', '外壳待号改答',
     '外壳待号切页', '外壳待号换账号', '外壳待号多子', '外壳待号重号', '外壳待号空白', '外壳失号', '外壳改号',
     '外壳多层', '外壳多子', '外壳多标记', '外壳重复编号', '外壳夹杂',
@@ -385,12 +419,28 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素新版同
     if (fault === '说明引用') assert.equal(first, '> ' + notice);
     if (fault === '说明代码') assert.equal(first, '`' + notice + '`');
     if (preserved.includes(fault)) assert.ok(first.includes(request) && first.includes(notice), fault);
+    if (fault.startsWith('短暂') || fault === '回传持续失败') {
+      assert.deepEqual(extra, []);
+      assert.doesNotMatch(JSON.stringify(events), /private|错误/);
+      if (fault === '短暂恢复') {
+        assert.equal(first, request);
+        assert.deepEqual(events.filter(e => e.finalText && e.id > 2).map(e => e.finalText),
+          Array(2).fill('开头\n\n```json\n{"k":1}\n```\n\n结尾【END_RESPONSE】'));
+      } else if (fault === '回传持续失败') {
+        assert.equal(events.at(-2).reason, 'status');
+        assert.ok(await page.getByText(/持续标记回答失败.*工具已执行，请勿重复执行/).count());
+      } else {
+        assert.equal(events.at(-2).code, undefined);
+        assert.ok(await page.getByText(/结果未确认/).count());
+      }
+    }
     if (fault === '正文和控件') assert.equal(first, '{"a":1}');
     if (fault === '隐藏正文标记') assert.equal(first, '```\n{"a":1}\n```');
     if (fault === '工具示例') assert.equal(first, '举例\n\n{"a":1}');
     if (fault === '提示引用') assert.match(first, /^> I encountered/);
     if (['明确失败', '独立提示', '中性包裹', '说明错误', '说明晚挂载错误'].includes(fault)) {
       assert.equal(events.at(-2).code, 'response_failed');
+      assert.equal(events.at(-2).reason, fault === '明确失败' ? 'status' : 'notice');
       assert.doesNotMatch(JSON.stringify(events), /private|encountered/);
     }
   }
