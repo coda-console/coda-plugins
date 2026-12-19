@@ -43,10 +43,10 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
-      - name: Stage signed Layer binaries
+      - name: Stage signed Nocturne binaries
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
-        run: node scripts/stage-layer.mjs --pending "$PENDING"
+        run: node scripts/stage-nocturne.mjs --pending "$PENDING"
       - name: Inspect npm archives
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
@@ -70,10 +70,10 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
-      - name: Stage signed Layer binaries
+      - name: Stage signed Nocturne binaries
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
-        run: node scripts/stage-layer.mjs --pending "$PENDING"
+        run: node scripts/stage-nocturne.mjs --pending "$PENDING"
       - name: Publish planned versions using OIDC
         env:
           PENDING: ${{ needs.plan.outputs.pending }}

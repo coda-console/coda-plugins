@@ -24,7 +24,7 @@
       [{"name": "Read", "args": {"file_path": "${home}/consistency-home.txt"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${home}/consistency-home.txt"}}],
       [{"name": "Bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}]] },
     "file.symlink": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
-    "file.pseudo-zero": {"unsupported": "macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Layer 出借"},
+    "file.pseudo-zero": {"unsupported": "macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Nocturne 出借"},
     "file.missing": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
     "file.no-permission": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
     "file.same-path-command": { "steps": [
@@ -53,6 +53,6 @@
     "mcp.resources": { "steps": [
       {"name": "ListMcpResourcesTool", "args": {"server": "coda"}},
       {"name": "ReadMcpResourceTool", "args": {"server": "coda", "uri": "coda://consistency/probe"}}] },
-    "persist.snapshot-restore": {"unsupported": "Claude 借用走 transparent-stdio，Layer 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 layer-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动）"}
+    "persist.snapshot-restore": {"unsupported": "Claude 借用走 transparent-stdio，Nocturne 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 nocturne-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动）"}
   }
 }

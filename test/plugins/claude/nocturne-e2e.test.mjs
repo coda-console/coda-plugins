@@ -1,7 +1,7 @@
-// The Claude plugin's isolated entry with Claude Code in Layer on HVF (README「Layer 出借」): a build of agent-layer with
+// The Claude plugin's isolated entry with Claude Code in Nocturne on HVF (README「Nocturne 出借」): a build of nocturne with
 // transparent stdio (`LEND_E2E_RELEASE`, its dist/release), a fake or real project machine, a local model and a synthetic key. Two turns,
-// each a cold `layer-lend run`, the second resuming the first. No real model, keychain or ~/.claude.
-import { layerFixture } from '../../helpers/layer-fixture.mjs';
+// each a cold `nocturne-lend run`, the second resuming the first. No real model, keychain or ~/.claude.
+import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -95,7 +95,7 @@ async function fixture(t, subscriptionType) {
 }
 
 async function firstAudit(directory) {
-  const runs = join(directory, 'claude-private', 'layer');
+  const runs = join(directory, 'claude-private', 'nocturne');
   const [run] = await readdir(runs);
   const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
   // At SDK initialization the guest can still be appending another event.
@@ -171,7 +171,7 @@ function syntheticLogin(subscriptionType) {
   };
 }
 
-test('Claude Code in Layer: remote settings before SDK prompt', { skip, timeout: 300_000 }, async t => {
+test('Claude Code in Nocturne: remote settings before SDK prompt', { skip, timeout: 300_000 }, async t => {
   const { turn, requests } = await sdkFixture(t, 'team');
   const { id, startup } = await turn('first prompt');
   const ops = startup.filter(e => e.target === '.claude/remote-settings.json' && e.result === 'allow').map(e => e.op);
@@ -188,7 +188,7 @@ test('Claude Code in Layer: remote settings before SDK prompt', { skip, timeout:
 });
 
 // Pro keeps this regression independent of the team settings cache on older HVF releases.
-test('Claude Code in Layer: built-in Write/Edit commit before fsync returns and resume after a cold start', { skip, timeout: 300_000 }, async t => {
+test('Claude Code in Nocturne: built-in Write/Edit commit before fsync returns and resume after a cold start', { skip, timeout: 300_000 }, async t => {
   const { turn, requests, replies, project, directory, config } = await sdkFixture(t, 'pro', ['Write', 'Edit']);
   const file_path = root + '/note.txt';
   replies.push({ id: 'write', name: 'Write', input: { file_path, content: 'before\n' } },
@@ -206,7 +206,7 @@ test('Claude Code in Layer: built-in Write/Edit commit before fsync returns and 
   assert.deepEqual(rounds.slice(1).map(r => r.content), ['before\n', 'after\n']);
   assert.equal(project.content('note.txt'), 'after\n');
 
-  // Reject the same staged file on close too, if Layer retries the failed sync.
+  // Reject the same staged file on close too, if Nocturne retries the failed sync.
   project.hold = (op, { path }) => {
     if (op === 'commit' && path.startsWith('fail.txt.tmp.')) throw refusal('EIO');
   };
@@ -231,7 +231,7 @@ test('Claude Code in Layer: built-in Write/Edit commit before fsync returns and 
 });
 
 // Run the CLI directly over transparent stdio, so SDK initialization and HTTP MCP are not prerequisites for testing login.
-test('Claude Code in Layer gets the lender OAuth token through guest security', { skip, timeout: 150_000 }, async t => {
+test('Claude Code in Nocturne gets the lender OAuth token through guest security', { skip, timeout: 150_000 }, async t => {
   const { home, directory, model, callback, layer, requests } = await fixture(t);
   const layout = await privateLayout({ HOME: home }, directory);
   const command = resolveFrom('claude', '@anthropic-ai/claude-agent-sdk-darwin-arm64/claude');
@@ -282,8 +282,10 @@ function isolated(t, { scratch, home, directory, callback, layer, model, run }) 
   }
   // Each run of the runner leaves its record once it has ended.
   const ended = async () => {
-    const runs = await readdir(join(directory, 'claude-private', 'layer')).catch(() => []);
-    const records = await Promise.all(runs.map(run => readFile(join(directory, 'claude-private', 'layer', run, 'lend.json'), 'utf8').catch(() => null)));
+    // Only a record not written yet is waited for; any other read failure fails the test.
+    const absent = error => { if (error.code === 'ENOENT') return null; throw error; };
+    const runs = await readdir(join(directory, 'claude-private', 'nocturne')).catch(error => absent(error) ?? []);
+    const records = await Promise.all(runs.map(run => readFile(join(directory, 'claude-private', 'nocturne', run, 'lend.json'), 'utf8').catch(absent)));
     return records.filter(Boolean).map(record => JSON.parse(record));
   };
   const until = async count => {
@@ -296,7 +298,7 @@ function isolated(t, { scratch, home, directory, callback, layer, model, run }) 
   return { ask, until, ended, get stderr() { return stderr; }, async close() { child.stdin.end(); await closed; } };
 }
 
-test('Claude Code in Layer: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
+test('Claude Code in Nocturne: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
   const f = await fixture(t);
   const { scratch, directory, requests, project } = f;
   // Before the first turn, denying stat on the mount root makes Claude retry with _openat$NOCANCEL (O_NOCTTY).
@@ -339,13 +341,13 @@ test('Claude Code in Layer: two cold runs, resume after a denied workspace stat 
     system: system.match(/Primary working directory:[^\n]*/)?.[0], models: requests.length }));
 });
 
-// Layer hashes spawn targets and records the errno in bytes for spawn-reject.
+// Nocturne hashes spawn targets and records the errno in bytes for spawn-reject.
 // With native tools sealed Claude 2.1.333 probes /bin/sh, but never respawns itself as rg.
 async function checkRuns(t, { directory, model }, checkout) {
-  const layer = join(directory, 'claude-private', 'layer');
+  const layer = join(directory, 'claude-private', 'nocturne');
   const runs = (await readdir(layer)).sort();
   assert.equal(runs.length, 2);
-  const endpoint = hash('sha256', 'loopback.layer.test:' + new URL(model).port);
+  const endpoint = hash('sha256', 'loopback.nocturne.test:' + new URL(model).port);
   for (const [index, run] of runs.entries()) {
     const dir = join(layer, run);
     const record = JSON.parse(await readFile(join(dir, 'lend.json'), 'utf8'));
@@ -385,7 +387,7 @@ for (const rtt of latencies) test(`Claude lend latency RTT ${rtt} ms`, {
 });
 
 for (const git of [true, false]) {
-  test(`Claude Code in Layer: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {
+  test(`Claude Code in Nocturne: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {
     const f = await modelFixture(t);
     const project = await backendProject(t, f.scratch, { git });
     const session = isolated(t, { ...f, callback: project.callback });
@@ -422,7 +424,7 @@ for (const git of [true, false]) {
   });
 }
 
-test('Claude Code in Layer calls the project Coda agents tool', { skip, timeout: 300_000 }, async t => {
+test('Claude Code in Nocturne calls the project Coda agents tool', { skip, timeout: 300_000 }, async t => {
   const f = await modelFixture(t);
   const project = await backendProject(t, f.scratch, { coda: true });
   const session = isolated(t, { ...f, callback: project.callback });

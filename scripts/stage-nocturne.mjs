@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node scripts/stage-layer.mjs [--pending <publish-npm.mjs --emit-plan 的输出>]
+// node scripts/stage-nocturne.mjs [--pending <publish-npm.mjs --emit-plan 的输出>]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
@@ -20,9 +20,9 @@ export async function stage({ dir = DIR, release = RELEASE, fetch = globalThis.f
   const response = await fetch(release.url);
   if (!response.ok) throw new Error(`下载 ${release.url} 失败：${response.status}`);
   const input = Buffer.from(await response.arrayBuffer());
-  verify('Layer 归档', input, release);
+  verify('Nocturne 归档', input, release);
   const members = execFileSync('tar', ['-tf', '-'], { input, encoding: 'utf8' }).trimEnd().split('\n');
-  if (members.sort().join('\n') !== [...LAYER.assets].sort().join('\n')) throw new Error(`Layer 归档成员不符：${members.join('、')}`);
+  if (members.sort().join('\n') !== [...LAYER.assets].sort().join('\n')) throw new Error(`Nocturne 归档成员不符：${members.join('、')}`);
 
   const temp = mkdtempSync(join(dir, '.stage-'));
   try {
@@ -42,5 +42,5 @@ export async function stage({ dir = DIR, release = RELEASE, fetch = globalThis.f
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: { pending: { type: 'string' } } });
   if (values.pending === undefined || JSON.parse(values.pending).some(({ name }) => name === LAYER.name)) await stage();
-  else console.log('没有待发的 Layer 子包，不下载');
+  else console.log('没有待发的 Nocturne 子包，不下载');
 }

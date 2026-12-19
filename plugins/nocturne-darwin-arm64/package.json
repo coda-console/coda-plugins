@@ -1,0 +1,17 @@
+{
+  "name": "@coda-console/nocturne-darwin-arm64",
+  "version": "2.0.0",
+  "description": "Nocturne 的 macOS Apple Silicon 签名二进制与发布清单",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/nocturne-darwin-arm64"
+  },
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "files": ["nocturne", "nocturne-lend", "manifest.json", "LICENSE", "README.md"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

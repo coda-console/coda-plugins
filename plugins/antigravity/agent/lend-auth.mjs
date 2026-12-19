@@ -20,7 +20,7 @@ async function writeKeychain(command, signal) {
   if (stderr.includes('add-generic-password: returned')) throw new Error('Antigravity 钥匙串拒绝更新');
 }
 
-// Layer audits the revision. Keep only the latest digest per store, entirely local.
+// Nocturne audits the revision. Keep only the latest digest per store, entirely local.
 function revision(store, raw) {
   const digest = createHash('sha256').update(raw).digest('hex');
   if (store.digest !== digest) {

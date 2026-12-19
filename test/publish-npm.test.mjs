@@ -398,13 +398,13 @@ test('真正发布 VictoriaMetrics 子包前也核对包内容：没放二进制
   assert.deepEqual(staged.verbs(), ['view', 'pack', 'publish']);
 });
 
-test('Layer 在发布前拒绝缺文件、夹带源码、大小或权限不符的包', async () => {
+test('Nocturne 在发布前拒绝缺文件、夹带源码、大小或权限不符的包', async () => {
   const list = () => packages().filter(({ manifest }) => manifest.name === LAYER.name);
   const fails = (files, problem) => assert.rejects(main([], { list, run: packing(files) }), problem);
-  await fails(layerFiles().filter(file => file.path !== 'layer-lend'), /包内缺少 layer-lend/);
+  await fails(layerFiles().filter(file => file.path !== 'nocturne-lend'), /包内缺少 nocturne-lend/);
   await fails([...layerFiles(), { path: 'main.go' }], /包内有多余文件 main.go/);
   await fails(layerFiles().map(file => ({ ...file, size: 0 })), /manifest.json 大小不符/);
-  await fails(layerFiles().map(file => ({ ...file, mode: 0o644 })), /layer 权限不符/);
+  await fails(layerFiles().map(file => ({ ...file, mode: 0o644 })), /nocturne 权限不符/);
 });
 
 const STAGE = new URL('../scripts/stage-observe-vm.mjs', import.meta.url).pathname;
@@ -443,7 +443,7 @@ function planFile(t, entries) {
 }
 const bareVm = files => ({ view: files, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles().filter(file => file.path !== BINARY) }]) } });
 
-test('同批发布时，计划、打包检查和发布都把可选依赖 Layer 排在 Antigravity 前面', async t => {
+test('同批发布时，计划、打包检查和发布都把可选依赖 Nocturne 排在 Antigravity 前面', async t => {
   t.mock.method(console, 'log', () => {});
   const [agent, layer] = packages().filter(({ manifest }) => ['@coda-console/antigravity', LAYER.name].includes(manifest.name));
   const plan = planFile(t, [agent.manifest, layer.manifest]);
@@ -531,7 +531,7 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   for (const name of ['archives', 'publish']) {
     assert.match(job(name), /needs: (plan|\[plan, check, archives\])/);
     assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-observe-vm\.mjs --pending "\$PENDING"/);
-    assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-layer\.mjs --pending "\$PENDING"/);
+    assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-nocturne\.mjs --pending "\$PENDING"/);
   }
   assert.equal([...yml.matchAll(/stage-observe-vm\.mjs(?! --pending)/g)].length, 0);
   // 归档检查与真正发布都带 --plan <文件>：执行时不再自己查 registry。

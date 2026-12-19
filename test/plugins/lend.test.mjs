@@ -1,4 +1,4 @@
-import { layerFixture } from '../helpers/layer-fixture.mjs';
+import { layerFixture } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -29,20 +29,20 @@ const readJSON = async path => JSON.parse(await readFile(path));
 async function release(t, steps = [], options = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lend-')));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const name = `@coda-console/layer-${process.platform}-${process.arch}`;
+  const name = `@coda-console/nocturne-${process.platform}-${process.arch}`;
   const directory = join(root, 'node_modules', name);
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'package.json'), JSON.stringify({ name, type: 'module' }));
-  const binary = join(directory, 'layer-lend'), path = join(directory, 'manifest.json');
+  const binary = join(directory, 'nocturne-lend'), path = join(directory, 'manifest.json');
   const file = '#!' + process.execPath + '\nwriteFileSync(new URL("started", import.meta.url), "yes");\n'
     + (options.versionError ? 'if (process.argv[2] === "version") process.exit(1);\n' : '')
-    + await readFile(new URL('../fixtures/fake-layer-lend.mjs', import.meta.url));
+    + await readFile(new URL('../fixtures/fake-nocturne-lend.mjs', import.meta.url));
   const layer = '#!/bin/sh\n: > "${0%/*}/started"\nexit 0\n';
   await writeFile(binary, file, { mode: 0o700 });
-  await writeFile(join(directory, 'layer'), layer, { mode: 0o700 });
-  const manifest = JSON.stringify({ schema: 'layer-release@1', artifacts: [
-    { name: 'layer', path: 'layer', size: layer.length, sha256: hash(layer) },
-    { name: 'layer-lend', path: 'layer-lend', size: Buffer.byteLength(file), sha256: hash(file) },
+  await writeFile(join(directory, 'nocturne'), layer, { mode: 0o700 });
+  const manifest = JSON.stringify({ schema: 'nocturne-release@1', artifacts: [
+    { name: 'nocturne', path: 'nocturne', size: layer.length, sha256: hash(layer) },
+    { name: 'nocturne-lend', path: 'nocturne-lend', size: Buffer.byteLength(file), sha256: hash(file) },
   ] });
   await writeFile(path, manifest);
   await writeFile(join(directory, 'plan.json'), JSON.stringify({ directory, steps, ...options }));
@@ -152,10 +152,10 @@ function isolated(f, env = {}) {
 for (const [name, options, reason = '出借运行器与插件版本不匹配'] of [
   ['failed version query', { versionError: true }, '无法查询出借运行器版本'],
   ['other protocol', { version: { ...supported.version, protocols: ['lend@2'] } }],
-  ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }, '无法查询出借运行器版本'],
+  ['wrong schema', { version: { ...supported.version, schema: 'nocturne-lend-version@2' } }, '无法查询出借运行器版本'],
   ['invalid features', { version: { features: 'project-root' } }, '无法查询出借运行器版本'],
-  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }, '出借端 Layer 缺少 mcp-forward'],
-  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }, '出借端 Layer 缺少 mcp-forward、credential-writeback'],
+  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }, '出借端 Nocturne 缺少 mcp-forward'],
+  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }, '出借端 Nocturne 缺少 mcp-forward、credential-writeback'],
 ]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
   const f = await release(t, [running], options);
   const entry = isolated(f);
@@ -404,18 +404,18 @@ test('wrong protocol or missing feature is rejected before run', async t => {
     const f = await release(t, [], { version });
     const { readiness } = await runLend(agy(), f.launch);
     assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' },
-      catalog: { state: 'error', reason: version.protocols ? '出借运行器与插件版本不匹配' : '出借端 Layer 缺少 mcp-forward、credential-writeback' } });
+      catalog: { state: 'error', reason: version.protocols ? '出借运行器与插件版本不匹配' : '出借端 Nocturne 缺少 mcp-forward、credential-writeback' } });
     await assert.rejects(f.descriptor(), { code: 'ENOENT' });
   }
 });
 
-test('Antigravity and Claude pin Layer, Codex ships without it', async t => {
+test('Antigravity and Claude pin Nocturne, Codex ships without it', async t => {
   t.mock.property(process, 'platform', 'darwin');
   t.mock.property(process, 'arch', 'arm64');
-  const name = '@coda-console/layer-darwin-arm64';
+  const name = '@coda-console/nocturne-darwin-arm64';
   const f = await release(t);
   const { from } = f;
-  const platform = new URL('../../plugins/layer-darwin-arm64/', import.meta.url);
+  const platform = new URL('../../plugins/nocturne-darwin-arm64/', import.meta.url);
   const current = await readJSON(new URL('package.json', platform));
   const staged = await readJSON(new URL('release.json', platform));
   for (const id of ['antigravity', 'claude', 'codex']) {
@@ -447,7 +447,7 @@ test('Antigravity and Claude pin Layer, Codex ships without it', async t => {
   }
 });
 
-test('all public Layer compatibility reasons pass the backend safeReason filter', () => {
+test('all public Nocturne compatibility reasons pass the backend safeReason filter', () => {
   for (const code of Object.keys(reasons)) {
     const result = compatibility(code, '6ca095a', agy().descriptor.requires);
     assert.equal(result.supported, false);
@@ -471,7 +471,7 @@ test('feature refusal uses only plugin requirements and short versions', async t
   const f = await release(t, [], { version: { version: '/private/user', features: ['credentials', 'credential-writeback'] } });
   const result = await locate(f.launch.manifest, agy().descriptor);
   assert.deepEqual(result, { supported: false, code: 'feature-missing', version: '', missing: ['workspace', 'idle-snapshot', 'mcp-forward'],
-    message: '出借端 Layer 缺少 workspace、idle-snapshot、mcp-forward' });
+    message: '出借端 Nocturne 缺少 workspace、idle-snapshot、mcp-forward' });
 });
 
 for (const method of ['initialize', 'session/new', 'session/load', 'session/resume']) test(`Antigravity forwards the first ${method} unchanged and keeps the next frame`, async t => {
@@ -485,9 +485,9 @@ for (const method of ['initialize', 'session/new', 'session/load', 'session/resu
 
 test('tampering with any release file prevents even the runner version query', async t => {
   for (const [name, before, after, reason] of [
-    ['manifest.json', 'layer-release@1', 'layer-release@2', /清单摘要不符/],
-    ['layer-lend', '"yes"', '"YES"', /运行器制品摘要不符/],
-    ['layer', 'exit 0', 'exit 1', /Layer 制品摘要不符/],
+    ['manifest.json', 'nocturne-release@1', 'nocturne-release@2', /清单摘要不符/],
+    ['nocturne-lend', '"yes"', '"YES"', /运行器制品摘要不符/],
+    ['nocturne', 'exit 0', 'exit 1', /Nocturne 制品摘要不符/],
   ]) {
     const f = await release(t);
     const target = join(f.directory, name);
@@ -504,7 +504,7 @@ test('tampering with any release file prevents even the runner version query', a
 test('missing runner is not ready', async t => {
   const f = await release(t);
   await rm(f.binary);
-  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /缺少 Layer 制品/);
+  assert.match((await runLend(agy(), f.launch)).readiness.catalog.reason, /缺少 Nocturne 制品/);
 });
 
 test('a runner in another release would use an unpinned sibling manifest', async t => {

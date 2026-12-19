@@ -12,7 +12,7 @@ const config = { ...borrowedConfig('/workspace/view/home/' + catalogFile), cli_a
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
 
 export function codexAdapter({ source, modelProxy } = {}) {
-  if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Layer 出借仅供测试');
+  if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Nocturne 出借仅供测试');
   const descriptor = {
     schema: 'lend@1', name: 'Codex', requires: ['workspace'],
     limits: {
@@ -27,7 +27,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
         RUST_MIN_STACK: '524288', // 2026-12-16 HVF 实测，Rust 工作线程栈设为 512 KiB。
         CODEX_HOME: '/workspace/view/home/.codex',
         CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', // 2026-12-16 HVF 实测，私有 HOME 内可写。
-        TMPDIR: '/workspace/view/home/.tmp', // 2026-12-16 HVF 实测，Layer 提供的可写临时目录。
+        TMPDIR: '/workspace/view/home/.tmp', // 2026-12-16 HVF 实测，Nocturne 提供的可写临时目录。
       },
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
@@ -59,7 +59,7 @@ export async function testLend(root) {
 
 export async function lendSession() {
   const { isolatedLogin } = await import('./sealed-entry.mjs');
-  const label = 'Layer Codex', lend = {}, host = { ...process.env };
+  const label = 'Nocturne Codex', lend = {}, host = { ...process.env };
   // The guest's catalog path isn't mounted on the host doing the renewal.
   const config = borrowedConfig(undefined, true);
   const proxy = host.CODA_CODEX_TEST_MODEL;
@@ -84,13 +84,13 @@ if (import.meta.main) {
   }
   const proxy = process.env.CODA_CODEX_TEST_MODEL;
   if (proxy) {
-    adapter.descriptor.network = { tcpDefault: 'deny', tlsRoots: process.env.CODA_CODEX_TEST_TLS_ROOTS, tcp: { 'model.layer.test:443': proxy } };
+    adapter.descriptor.network = { tcpDefault: 'deny', tlsRoots: process.env.CODA_CODEX_TEST_TLS_ROOTS, tcp: { 'model.nocturne.test:443': proxy } };
     adapter.descriptor.home.files['.codex/config.toml'] = `model = "gpt-5.4"
-chatgpt_base_url = "https://model.layer.test/backend-api"
+chatgpt_base_url = "https://model.nocturne.test/backend-api"
 model_provider = "offline"
 [model_providers.offline]
 name = "Offline"
-base_url = "https://model.layer.test/v1"
+base_url = "https://model.nocturne.test/v1"
 wire_api = "responses"
 requires_openai_auth = true
 `;
@@ -101,7 +101,7 @@ requires_openai_auth = true
     },
     onLog: log => console.error(log.message) });
   if (readiness?.installed === false) report({ fault: readiness.catalog.reason });
-  else if (signal || code) report({ fault: code === 125 ? 'Layer 会话失败' : `Codex 出借运行器异常退出（${signal ?? code}）` });
+  else if (signal || code) report({ fault: code === 125 ? 'Nocturne 会话失败' : `Codex 出借运行器异常退出（${signal ?? code}）` });
   process.exitCode = code ?? 1;
   process.stdin.destroy();
 }

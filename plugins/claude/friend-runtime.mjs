@@ -167,8 +167,8 @@ async function discoverCatalog(state, stop, manifest) {
     } catch {
       catalog = { models: [], failed: true };
     }
-    // Whether a borrowed session can run in Layer, published with the catalog (isolated-runtime.mjs).
-    const layer = await layerUnready(manifest, stop, session.env).catch(() => '无法核对 Layer 制品') ?? null;
+    // Whether a borrowed session can run in Nocturne, published with the catalog (isolated-runtime.mjs).
+    const layer = await layerUnready(manifest, stop, session.env).catch(() => '无法核对 Nocturne 制品') ?? null;
     return { ...catalog, credentials: session.credentials ?? 'error', layer };
   } finally {
     signal.removeEventListener('abort', abort);

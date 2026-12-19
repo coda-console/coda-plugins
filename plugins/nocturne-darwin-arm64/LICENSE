@@ -1,8 +1,8 @@
-1. Layer binaries (layer and layer-lend) - Proprietary License
+1. Nocturne binaries (nocturne and nocturne-lend) - Proprietary License
 
 Copyright (c) 2026 coda-console
 
-coda-console grants you permission to install and run layer and layer-lend
+coda-console grants you permission to install and run nocturne and nocturne-lend
 free of charge solely as components of official Coda plugins (such as
 @coda-console/antigravity and @coda-console/codex), provided you install
 the binaries through npm exactly as distributed.

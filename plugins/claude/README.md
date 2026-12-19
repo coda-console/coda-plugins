@@ -53,35 +53,35 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 
-## Layer 出借（1.27.0）
+## Nocturne 出借（1.27.0）
 
-隔离借用可以让 Claude Code 在 agent-layer 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `layer-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
+隔离借用可以让 Claude Code 在 Nocturne 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `nocturne-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
 
-**前提。** 出借机须是装有平台包 `@coda-console/layer-darwin-arm64@1.4.1` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`layer-lend` 和 `layer`。`layer-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
+**前提。** 出借机须是装有平台包 `@coda-console/nocturne-darwin-arm64@2.0.0` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`nocturne-lend` 和 `nocturne`。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
-**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `layer-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 1.4.1 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。
+**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `nocturne-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 2.0.0 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。
 
-清单只反映构建机的结果。通过清单核对后，出借机再用同一制品的 `layer imports <本机 Claude CLI>` 核对本机运行时授权，限时 5 秒。命令须退出 0，输出完整的 `layer-imports@2` JSON 报告，`sha256` 与本机 CLI 一致、`status` 为 `covered` 且 `counts.uncovered` 为 0。
+清单只反映构建机的结果。通过清单核对后，出借机再用同一制品的 `nocturne imports <本机 Claude CLI>` 核对本机运行时授权，限时 5 秒。命令须退出 0，输出完整的 `nocturne-imports@2` JSON 报告，`sha256` 与本机 CLI 一致、`status` 为 `covered` 且 `counts.uncovered` 为 0。
 
-目录探测和隔离会话共用插件状态目录里的 CLI 摘要和本机核对结果。CLI 文件变化后重新计算摘要。Layer 或 CLI 的 SHA-256、系统构建号（`kern.osversion`）、dyld 缓存 UUID 中任一项变化，都重新核对。只缓存明确的覆盖和未覆盖结果，取不到缓存键时直接核对。会话打开后各轮消息不重复执行命令。
+目录探测和隔离会话共用插件状态目录里的 CLI 摘要和本机核对结果。CLI 文件变化后重新计算摘要。Nocturne 或 CLI 的 SHA-256、系统构建号（`kern.osversion`）、dyld 缓存 UUID 中任一项变化，都重新核对。只缓存明确的覆盖和未覆盖结果，取不到缓存键时直接核对。会话打开后各轮消息不重复执行命令。
 
 **选路。** 在会话打开（`session/new`、`session/load`）时决定，之后各轮不再改：
 
 | 情况 | 运行方式 |
 | --- | --- |
 | Bedrock、Vertex、Foundry 依赖出借机的云服务凭据文件 | app-sealed，`readiness.catalog.reason` 写明服务商和原因 |
-| 其他登录方式，Mac 出借机制品与特性就绪且清单和出借机本机核对均通过，项目机给出工作区 | Layer |
+| 其他登录方式，Mac 出借机制品与特性就绪且清单和出借机本机核对均通过，项目机给出工作区 | Nocturne |
 | 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 区分未登记、未检查和导入未覆盖 |
 | 出借机的 `layer imports` 不可用、超时、非零退出、输出无效、摘要不符或未覆盖 | app-sealed，`readiness.catalog.reason` 区分检查失败和导入未覆盖，不包含原始报告、路径或摘要 |
 | 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
-| 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Layer 是否就绪无关 |
-| 恢复的会话原生历史在 Layer 挂载根下，但 Layer 未就绪 | 拒绝打开：「这个会话在 Layer 里建立，Layer 未就绪：原因」 |
+| 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Nocturne 是否就绪无关 |
+| 恢复的会话原生历史在 Nocturne 挂载根下，但 Nocturne 未就绪 | 拒绝打开：「这个会话在 Nocturne 里建立，Nocturne 未就绪：原因」 |
 
-运行时记录的就绪状态里没有 Layer 专用字段，所以模型目录探测时一并核对 Layer，把结论写进 `readiness.catalog.reason`：「Layer 就绪，借用经 Layer 运行」，或「Layer 未就绪（原因），借用走 app-sealed 隔离运行」。
+运行时记录的就绪状态里没有 Nocturne 专用字段，所以模型目录探测时一并核对 Nocturne，把结论写进 `readiness.catalog.reason`：「Nocturne 就绪，借用经 Nocturne 运行」，或「Nocturne 未就绪（原因），借用走 app-sealed 隔离运行」。
 
-**旧会话。** 旧会话不迁移，每个会话沿用第一次运行时的方式，依据是原生历史所在的位置。Claude Code 按 cwd 在 `$CLAUDE_CONFIG_DIR/projects/<cwd>/` 下存历史：app-sealed 的 cwd 是出借机私有工作区，Layer 的 cwd 是项目机挂载根，两边的历史天然分开。不搬历史的原因有三个。一是历史里记着当时的 cwd 和环境说明，搬过去会让同一个会话前后自相矛盾。二是迁移要在两种目录布局之间做双向同步，Layer 之后不可用时还得搬回去。三是升级前后都不用写额外记录。
+**旧会话。** 旧会话不迁移，每个会话沿用第一次运行时的方式，依据是原生历史所在的位置。Claude Code 按 cwd 在 `$CLAUDE_CONFIG_DIR/projects/<cwd>/` 下存历史：app-sealed 的 cwd 是出借机私有工作区，Nocturne 的 cwd 是项目机挂载根，两边的历史天然分开。不搬历史的原因有三个。一是历史里记着当时的 cwd 和环境说明，搬过去会让同一个会话前后自相矛盾。二是迁移要在两种目录布局之间做双向同步，Nocturne 之后不可用时还得搬回去。三是升级前后都不用写额外记录。
 
-**轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `layer-lend run`，用原生 `--resume <会话>` 接上。`layer-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
+**轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 
 **宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
@@ -89,16 +89,16 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 取项目机的登录 shell。
-- 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.layer.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
+- 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
 - `view.absent` 去掉托管设置和 git 等路径。客体不能访问项目机的钥匙串。
 
 **凭据。** `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN` 由 `harness.env` 传入，客体不声明凭据文件，拒绝执行 `/usr/bin/security`。`CODA_CLAUDE_OAUTH_TOKEN_FILE` 仍在出借机展开成 OAuth token，优先于云服务商设置。模型目录继续由出借机 SDK 探测，没有登录时 `readiness.credentials.state` 为 `missing`。
 
-原生登录还要求 `credentials` 和 `credential-writeback`。客体的 `USER` 固定为 `claude`，`/usr/bin/security` 由 Layer 的 `provider` 处理。凭据服务名为 `Claude Code-credentials-` 加客体 `CLAUDE_CONFIG_DIR` 的 SHA-256 前八位。CLI 回退写入的 `$CLAUDE_CONFIG_DIR/.credentials.json` 与该钥匙串条目共用一份虚拟凭据。
+原生登录还要求 `credentials` 和 `credential-writeback`。客体的 `USER` 固定为 `claude`，`/usr/bin/security` 由 Nocturne 的 `provider` 处理。凭据服务名为 `Claude Code-credentials-` 加客体 `CLAUDE_CONFIG_DIR` 的 SHA-256 前八位。CLI 回退写入的 `$CLAUDE_CONFIG_DIR/.credentials.json` 与该钥匙串条目共用一份虚拟凭据。
 
 出借机沿用 app-sealed 的 `CLAUDE_SECURESTORAGE_CONFIG_DIR`（未指定时用原配置目录），按该目录和出借机的 `USER` 用 `/usr/bin/security` 读取钥匙串。条目不存在时才读该目录里的 `.credentials.json`。刷新和回退写入都先重读正本，来源或内容变了就返回冲突。核对通过后用 `security -i` 的 `add-generic-password -U` 更新原条目，文件来源则原子替换原文件。客体请求删除一律拒绝并记日志。写回命令超过 `security -i` 的 4096 字节限制时拒绝写回，避免凭据进入进程参数。
 
-**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 agent-layer `make release` 产物，将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/layer-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
+**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 
 ## MCP 配置不进命令行
 

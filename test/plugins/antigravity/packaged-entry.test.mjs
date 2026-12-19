@@ -138,7 +138,7 @@ test('initialize and cold catalog collection run without MCP in private homes an
   assert.deepEqual(f.host(), []);
 });
 
-// Only the Layer's lent session works in a mount: the packaged entry declares no workspace access, named provider or not.
+// Only Nocturne's lent session works in a mount: the packaged entry declares no workspace access, named provider or not.
 test('the packaged entry\'s initialize declares no workspace access', async t => {
   const { result } = await fixture(t).start().ask('initialize', { ...hello, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
   assert.equal(result.agentCapabilities._meta?.coda?.workspaceAccess, undefined);

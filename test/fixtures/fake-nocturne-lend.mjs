@@ -10,7 +10,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 const plan = JSON.parse(readFileSync(new URL('plan.json', import.meta.url)));
 if (process.argv[2] === 'version') {
   assert.deepEqual(process.argv.slice(2), ['version', '--json']);
-  console.log(JSON.stringify({ schema: 'layer-lend-version@1', version: 'test', commit: '0'.repeat(40),
+  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', version: 'test', commit: '0'.repeat(40),
     protocols: ['lend@1'], features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'], ...plan.version }));
   process.exit(0);
 }

@@ -20,7 +20,7 @@ signal.addEventListener('abort', abortInput, { once: true });
 let callbacks = 0;
 const layout = await prepareEntry(directory);
 process.chdir(layout.cwd);
-// Claude Code runs in Layer where the session can (session.mjs chooseLayer), with the private HOME as its own.
+// Claude Code runs in Nocturne where the session can (session.mjs chooseLayer), with the private HOME as its own.
 const manifest = layerManifest(), home = layout.env.HOME;
 const layer = {
   unready: unreadySignal => layerUnready(manifest, unreadySignal),

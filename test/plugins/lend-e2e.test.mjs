@@ -1,5 +1,5 @@
 import { resolveLayer } from '../../plugins/antigravity/agent/lend.mjs';
-import { layerFixture } from '../helpers/layer-fixture.mjs';
+import { layerFixture } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -109,7 +109,7 @@ async function server(t, respond, root) {
     const openssl = (...args) => execFileSync('openssl', args, { cwd: root, stdio: 'pipe' });
     openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Test CA');
     openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'key', '-out', 'csr', '-subj', '/CN=Server');
-    await writeFile(join(root, 'ext'), 'subjectAltName=DNS:model.layer.test,IP:127.0.0.1');
+    await writeFile(join(root, 'ext'), 'subjectAltName=DNS:model.nocturne.test,IP:127.0.0.1');
     openssl('x509', '-req', '-in', 'csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-extfile', 'ext', '-out', 'cert');
     model = createHttpsServer({ key: await readFile(join(root, 'key')), cert: await readFile(join(root, 'cert')) }, respond);
   } else model = createServer(respond);
@@ -178,7 +178,7 @@ function login(f, tokens) {
   return writeFile(join(f.root, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(), tokens }));
 }
 
-test('Antigravity saves HTTPS refreshes with both retained and rotated refresh tokens without Layer', async t => {
+test('Antigravity saves HTTPS refreshes with both retained and rotated refresh tokens without Nocturne', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agy-refresh-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   let item = JSON.stringify({ auth_method: 'consumer', token: { access_token: 'expired', refresh_token: 'old' } });
@@ -193,7 +193,7 @@ test('Antigravity saves HTTPS refreshes with both retained and rotated refresh t
     const { data, revision } = await adapter.readCredential();
     const login = JSON.parse(Buffer.from(data, 'base64'));
     const req = request('https://' + address + '/' + operationId, {
-      method: 'POST', ca: await readFile(join(root, 'ca.pem')), servername: 'model.layer.test',
+      method: 'POST', ca: await readFile(join(root, 'ca.pem')), servername: 'model.nocturne.test',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
     });
     req.end(new URLSearchParams({ grant_type: 'refresh_token', refresh_token: login.token.refresh_token }).toString());
@@ -267,7 +267,7 @@ async function borrowed(t, mode, rejection) {
   return { root, sent, ready, open, rotated, model, refresh: () => session.refresh(connection, { previousAccountId: 'offline' }) };
 }
 
-test('Codex Layer renews the active managed account over HTTPS and switches on the next turn', { timeout: 15000 }, async t => {
+test('Codex Nocturne renews the active managed account over HTTPS and switches on the next turn', { timeout: 15000 }, async t => {
   const { root, open, sent, model, rotated } = await borrowed(t, 'local');
   const first = chatgptTokens(3600, 'holder-only'), other = chatgptTokens(3600, 'other-only', 'other');
   const state = paths().state, accounts = [];
@@ -295,7 +295,7 @@ test('Codex Layer renews the active managed account over HTTPS and switches on t
   await assert.rejects(turn(), /未选定|已删除/);
 });
 
-test('Codex Layer signs in and renews through the remote centre without local credentials', { timeout: 15000 }, async t => {
+test('Codex Nocturne signs in and renews through the remote centre without local credentials', { timeout: 15000 }, async t => {
   const { root, open, sent, ready, model, refresh } = await borrowed(t, 'remote');
   const calls = [], replies = [], access = [];
   let offline = false, rejected = false;
@@ -335,7 +335,7 @@ test('Codex Layer signs in and renews through the remote centre without local cr
   assert.doesNotMatch(replies.at(-1), /PRIVATE/);
 });
 
-test('Codex Layer distinguishes no selection and a permanent refresh rejection', async t => {
+test('Codex Nocturne distinguishes no selection and a permanent refresh rejection', async t => {
   const { root, ready } = await borrowed(t, 'host', 'refresh_token_reused');
   await login({ root }, chatgptTokens(-3600, 'spent'));
   await assert.rejects(ready('account/read'), /服务端拒绝刷新.*refresh_token_reused.*出借机重新登录/);
@@ -343,12 +343,12 @@ test('Codex Layer distinguishes no selection and a permanent refresh rejection',
   await assert.rejects(ready('turn/start'), /未选定/);
 });
 
-test('Codex Layer keeps a generic authentication error and its details', () => {
+test('Codex Nocturne keeps a generic authentication error and its details', () => {
   const error = { code: -32000, message: 'Authentication required', data: { details: 'original reason' } };
   assert.deepEqual(borrowedError(error), { ...error, code: -32603, message: '出借的 Codex 认证失败：Authentication required' });
 });
 
-test('Codex refreshes an expired login over HTTPS and signs Layer in with only the new access token', codexOptions, async t => {
+test('Codex refreshes an expired login over HTTPS and signs Nocturne in with only the new access token', codexOptions, async t => {
   const rotated = chatgptTokens(3600, 'rotated');
   const { f, model, connect, init, session, close } = await codex(t, [], undefined, rotated);
   await login(f, chatgptTokens(-3600, 'old'));
@@ -374,7 +374,7 @@ test('Codex reports no managed selection without falling back to the host API ke
   assert.doesNotMatch(error.message, /未登录|重新登录/);
 });
 
-test('Codex reports Layer preflight failures to the project', codexOptions, async t => {
+test('Codex reports Nocturne preflight failures to the project', codexOptions, async t => {
   const { f, init } = await codex(t, []);
   const app = f.start('codex', { CODEX_HOME: f.root, CODA_CODEX_TEST_LEND: '1',
     ...layerFixture(f.path, '0'.repeat(64)) });
@@ -402,7 +402,7 @@ test('Codex isolated ACP uses the local catalog without syncing ChatGPT plugins 
   assert.ok(model.seen.some(req => req.path === '/v1/responses' && req.authorization === 'Bearer ' + tokens.access_token));
 });
 
-test('Codex cold starts a new Layer process and resumes the conversation without snapshots', codexOptions, async t => {
+test('Codex cold starts a new Nocturne process and resumes the conversation without snapshots', codexOptions, async t => {
   const { f, model, connect, init, session, close } = await codex(t, []);
   const first = connect();
   await first.ask('initialize', init);
@@ -411,8 +411,8 @@ test('Codex cold starts a new Layer process and resumes the conversation without
   const marker = randomUUID();
   assert.equal((await prompt(first, marker)).stopReason, 'end_turn');
   await close(first);
-  const [layer] = await readdir(join(f.directory, 'layer'));
-  const record = JSON.parse(await readFile(join(f.directory, 'layer', layer, 'lend.json')));
+  const [layer] = await readdir(join(f.directory, 'nocturne'));
+  const record = JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')));
   assert.equal(record.exit.code, 0);
 
   const second = connect();
@@ -420,7 +420,7 @@ test('Codex cold starts a new Layer process and resumes the conversation without
   await second.ask('session/resume', { ...session, sessionId });
   assert.equal((await prompt(second, 'continue')).stopReason, 'end_turn');
   await close(second);
-  const layers = await readdir(join(f.directory, 'layer'));
+  const layers = await readdir(join(f.directory, 'nocturne'));
   assert.equal(layers.length, 2);
   const messages = model.requests.at(-1).body.input.filter(item => item.role === 'user')
     .flatMap(item => item.content.map(part => part.text));
@@ -479,8 +479,8 @@ for (const environment of [linux, undefined]) test(`Codex isolated ACP runs proj
   assert.equal(model.requests.length, 6);
   assert.ok(model.requests.every(req => req.authorization === 'Bearer ' + key));
   assert.ok(model.requests.every(req => req.body.model === modelName));
-  for (const layer of await readdir(join(f.directory, 'layer'))) {
-    const audit = await readFile(join(f.directory, 'layer', layer, 'state/audit.jsonl'), 'utf8');
+  for (const layer of await readdir(join(f.directory, 'nocturne'))) {
+    const audit = await readFile(join(f.directory, 'nocturne', layer, 'state/audit.jsonl'), 'utf8');
     const entries = audit.trim().split('\n').map(JSON.parse);
     assert.ok(!entries.some(e => e.op === 'credential-file'));
     assert.ok(!audit.includes(key));
@@ -597,13 +597,13 @@ test('Antigravity calls the project Coda agents tool before and after idle resto
   await prompt('first');
   assert.ok(bodies.some(body => body.tools?.some(tool => tool.functionDeclarations?.some(fn => fn.name === 'call_mcp_tool'))));
   assert.deepEqual(JSON.parse(await readFile(join(f.directory, 'home/.gemini/config/mcp_config.json'))),
-    { mcpServers: { coda: { url: 'http://mcp.lend.layer.test/coda' } } });
+    { mcpServers: { coda: { url: 'http://mcp.lend.nocturne.test/coda' } } });
   const snapshot = join(f.directory, 'snapshots/saved.json');
   await t.waitFor(() => assert.ok(existsSync(snapshot), app.log()), { timeout: 10000 });
   const saved = JSON.parse(await readFile(snapshot));
   await prompt('second');
   await app.close();
-  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
   assert.ok(audit.includes('"op":"restore"'));
 });
 
@@ -644,7 +644,7 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   await prompt(second, 'second round');
   checkInstructions(t, bodies.slice(start).map(body => body.systemInstruction), environment);
   await second.close();
-  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
   assert.ok(audit.includes('"op":"restore"'));
   const transcript = await readFile(join(f.directory, 'home/.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs/transcript.jsonl'), 'utf8');
   assert.match(transcript, /second round/);
@@ -657,8 +657,8 @@ async function agy(f, proxy, gemini) {
   if (!gemini) await writeFile(tlsRoots, '');
   await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
   await writeFile(profile, JSON.stringify(gemini ? { settings: { modelProvider: 'gemini' },
-    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'https://model.layer.test:8080/gemini' },
-    network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.layer.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
+    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'https://model.nocturne.test:8080/gemini' },
+    network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.nocturne.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
@@ -675,14 +675,14 @@ test('Antigravity login mode fetches the virtual token without creating a guest 
   app.send({ id: 2, method: 'session/new', params: { cwd: '/project', mcpServers: [] } });
   await app.until(frame => frame.id === 2);
   await app.close();
-  const [name] = await readdir(join(f.directory, 'layer'));
-  const audit = await readFile(join(f.directory, 'layer', name, 'state/audit.jsonl'), 'utf8');
+  const [name] = await readdir(join(f.directory, 'nocturne'));
+  const audit = await readFile(join(f.directory, 'nocturne', name, 'state/audit.jsonl'), 'utf8');
   const token = 'home/.gemini/antigravity-cli/antigravity-oauth-token';
   assert.ok(audit.trim().split('\n').map(JSON.parse).some(e => e.op === 'credential-file' && e.target === token && e.result === 'fetched'));
   assert.ok(!existsSync(join(f.directory, token)));
 });
 
-test('real layer-lend carries Codex app-server notification frames unchanged from a guest echo process', options, async t => {
+test('real nocturne-lend carries Codex app-server notification frames unchanged from a guest echo process', options, async t => {
   const f = await fixture(t);
   t.mock.property(process, 'env', { CODA_CODEX_TEST_LEND: '1', CODEX_HOME: f.root });
   const adapter = codexAdapter({ source: '/bin/cat' });

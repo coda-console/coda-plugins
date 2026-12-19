@@ -1,5 +1,5 @@
-// Claude Code in Layer (lend@1 `transparent-stdio`, README「Layer 出借」): only the CLI the SDK starts runs in the guest, one
-// `layer-lend run` per query. The SDK, the ACP adapter, the login source and the model catalog stay on the lender.
+// Claude Code in Nocturne (lend@1 `transparent-stdio`, README「Nocturne 出借」): only the CLI the SDK starts runs in the guest, one
+// `nocturne-lend run` per query. The SDK, the ACP adapter, the login source and the model catalog stay on the lender.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -18,11 +18,11 @@ const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
-const LOOPBACK = 'loopback.layer.test';
+const LOOPBACK = 'loopback.nocturne.test';
 // Claude Code's own variables. The rest of the lender's environment (its locale too: the template's is the one run on HVF)
 // stays out of the guest.
 const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ|SHELL)$/;
-// Measured on HVF with Claude Code 2.1.333 (agent-layer lend/tests/claude-transparent.test.mjs): no managed settings, no git,
+// Measured on HVF with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git,
 // and no keychain of the project machine's.
 const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp.json',
   '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-settings.json',
@@ -51,7 +51,7 @@ async function cliDigest(path, state) {
   return sha256;
 }
 
-// Read the same dyld_cache_header.uuid as Layer without loading the cache or running imports.
+// Read the same dyld_cache_header.uuid as Nocturne without loading the cache or running imports.
 async function importKey(layer, cli, signal) {
   const { stdout } = await promisify(execFile)('/usr/sbin/sysctl', ['-n', 'kern.osversion'], { env: {}, timeout: 1000, signal });
   const file = await open('/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e');
@@ -63,7 +63,7 @@ async function importKey(layer, cli, signal) {
 
 async function localImports(directory, layer, cli, sha256, state, signal) {
   const key = state && await importKey(layer.sha256, sha256, signal).catch(() => null);
-  const cache = key && join(state, 'claude-layer-imports.json');
+  const cache = key && join(state, 'claude-nocturne-imports.json');
   if (cache) {
     const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
     if (saved?.key === key) {
@@ -77,14 +77,14 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
   if (killed || (code !== 0 && code !== 1)) return 'check-failed';
   let report;
   try { report = JSON.parse(stdout); } catch { return 'check-failed'; }
-  if (report?.schema !== 'layer-imports@2' || report.sha256 !== sha256) return 'check-failed';
+  if (report?.schema !== 'nocturne-imports@2' || report.sha256 !== sha256) return 'check-failed';
   const { status, counts, arch, dyldCache } = report;
   const count = counts?.uncovered;
   const covered = code === 0 && status === 'covered' && count === 0;
   const gap = code === 1 && status === 'uncovered' && Number.isInteger(count) && count > 0;
   if (!covered && !gap) return 'check-failed';
   const complete = arch && dyldCache?.osBuild && dyldCache.uuid
-    && ['cache', 'errno', 'guard', 'layer'].every(k => Number.isInteger(counts[k]));
+    && ['cache', 'errno', 'guard', 'nocturne'].every(k => Number.isInteger(counts[k]));
   if (!complete) return 'check-failed';
   // Share only conclusive results across catalog and session processes. Retry transient failures.
   if (cache) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});
@@ -105,7 +105,7 @@ export async function layerUnready(manifest, signal, env = process.env) {
 
 async function importStatus(directory, { importCoverage, artifacts }, state, signal) {
   if (!importCoverage) return 'unchecked';
-  if (importCoverage.schema !== 'layer-imports@2') return 'check-failed';
+  if (importCoverage.schema !== 'nocturne-imports@2') return 'check-failed';
   let cli, sha256;
   try {
     cli = claudeBinary();
@@ -116,7 +116,7 @@ async function importStatus(directory, { importCoverage, artifacts }, state, sig
   if (app.status === 'unchecked') return 'unchecked';
   if (app.status === 'uncovered' && app.counts?.uncovered > 0) return 'uncovered';
   if (app.status !== 'covered' || app.counts?.uncovered !== 0) return 'check-failed';
-  return localImports(directory, artifacts.find(a => a?.name === 'layer'), cli, sha256, state, signal);
+  return localImports(directory, artifacts.find(a => a?.name === 'nocturne'), cli, sha256, state, signal);
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
@@ -164,7 +164,7 @@ export function claudeDescriptor({ command, args, env }, home) {
   };
 }
 
-// `spawnClaudeCodeProcess` through `layer-lend run`. Its private directory holds the session's HOME (`<directory>/home`), so
+// `spawnClaudeCodeProcess` through `nocturne-lend run`. Its private directory holds the session's HOME (`<directory>/home`), so
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
 // workspace was mounted, the guest's cwd.
 export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr }) {
@@ -180,7 +180,7 @@ export function lendProcess(launch, { manifest, callback, home, onRunning, secur
   };
   runLend(adapter, { manifest, directory: dirname(home), callback, input: child.stdin, output: child.stdout, stderr, signal: stop.signal,
     onState({ phase, projectEnvironment }) { if (phase === 'running') onRunning?.(projectEnvironment); },
-    onLog: log => stderr.write(`layer-lend: ${log.message}\n`) })
+    onLog: log => stderr.write(`nocturne-lend: ${log.message}\n`) })
     .then(({ code, signal, readiness }) => {
       child.stdout.end();
       if (readiness?.installed === false) child.emit('error', new Error(readiness.catalog.reason));

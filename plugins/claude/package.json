@@ -3,15 +3,15 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.27.7",
+  "version": "1.27.8",
   "engines": {
     "coda": 61
   },
   "categories": [
     "Agent"
   ],
-  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.4.1" },
-  "layerManifestSha256": "752c12db66566481ecf778e0fd50da1cf94ad74e700a8cc7b2fad243f5034629",
+  "optionalDependencies": { "@coda-console/nocturne-darwin-arm64": "2.0.0" },
+  "layerManifestSha256": "eddbafd5d4467af4adfa56a5356abcb941e9e79f6e5e19b09a26780263c7581a",
   "dependencies": {
     "@agentclientprotocol/sdk": "2.6.0",
     "@anthropic-ai/claude-agent-sdk": "0.3.333"

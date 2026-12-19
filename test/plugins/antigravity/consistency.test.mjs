@@ -1,10 +1,10 @@
-// The consistency check of transparent lending (coda-env docs/proposals/transparent-lending.md 3.1; agent-layer
+// The consistency check of transparent lending (coda-env docs/proposals/transparent-lending.md 3.1; nocturne
 // lend/consistency/README.md) for Antigravity, offline: both sides run through this plugin's own entries, so what the plugin
 // itself makes differ shows in the report.
 // - Locally: the ordinary entry (`contributes.agents[0].command`, which starts `agy acp`), as Coda runs it on this machine, in a
 //   checkout of its own with a temporary HOME, the session's Coda MCP server the backend's stdio shim, mode `full` (the entry answers
 //   agy's permission requests), in `sandbox-exec` with no keychain, no real ~/.gemini and no network but loopback.
-// - Lent: the isolated entry (`isolated.command`) and lend-adapter.mjs starting `layer-lend` from LEND_E2E_RELEASE, the project
+// - Lent: the isolated entry (`isolated.command`) and lend-adapter.mjs starting `nocturne-lend` from LEND_E2E_RELEASE, the project
 //   machine the backend's own callbacks (CODA_TEST_CODA_BACKEND, lend-backend.mjs) over the same kind of checkout, the endpoints
 //   given the guest by CODA_ANTIGRAVITY_TEST_PROFILE.
 // Both in Gemini API key mode (`modelProvider: "gemini"`, a placeholder GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL) at the check's
@@ -12,10 +12,10 @@
 // `systemPrompt` to an agent that declares it, else the first prompt). Each side runs twice and must normalize the same; the report
 // of the two is held to the committed baseline (consistency/baseline) by the ratchet. CODA_TEST_CONSISTENCY_OUT: a directory for the
 // recordings and the report (the report with this machine's temporary directory, host and user redacted, as the baseline is).
-// Skipped, saying what is missing, without HVF, the Layer release, CODA_TEST_AGENT_LAYER, the backend or agy (CODA_TEST_AGY, else
+// Skipped, saying what is missing, without HVF, the Nocturne release, CODA_TEST_NOCTURNE, the backend or agy (CODA_TEST_AGY, else
 // ~/.local/bin/agy).
 import { resolveLayer } from '../../../plugins/antigravity/agent/lend.mjs';
-import { layerFixture } from '../../helpers/layer-fixture.mjs';
+import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -31,12 +31,12 @@ const AGY = process.env.CODA_TEST_AGY ?? join(homedir(), '.local/bin/agy');
 const lacking = missing(AGY);
 const PLUGIN = resolve('plugins/antigravity');
 const { contributes } = JSON.parse(readFileSync(join(PLUGIN, 'package.json')));
-const MODEL = 'model.layer.test:8080';
+const MODEL = 'model.nocturne.test:8080';
 const PREFIX = 'agy-consistency-';
-// As agent-layer's lend/tests/consistency.test.mjs runs agy natively.
+// As nocturne's lend/tests/consistency.test.mjs runs agy natively.
 const SANDBOX = sandbox(['.gemini']);
 
-test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两侧各跑两次，报告受基线棘轮约束', { skip: lacking.length ? `缺 ${lacking.join('、')}` : false, timeout: 3_600_000 }, async t => {
+test('一致性体检：Antigravity 本机运行与经 nocturne-lend 借用，两侧各跑两次，报告受基线棘轮约束', { skip: lacking.length ? `缺 ${lacking.join('、')}` : false, timeout: 3_600_000 }, async t => {
   const release = process.env.LEND_E2E_RELEASE;
   const kit = await toolkit();
   const tools = JSON.stringify({ agy: AGY });
@@ -65,7 +65,7 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
   };
 
   const lent = {
-    name: `agy ${version} 经 layer-lend 借用（插件隔离入口，后端源码当项目机）`,
+    name: `agy ${version} 经 nocturne-lend 借用（插件隔离入口，后端源码当项目机）`,
     async open({ model, fixtures }) {
       const { scratch, machine, ephemeral } = await project(fixtures);
       const lender = await realpath(await mkdtemp(join(tmpdir(), 'agy-consistency-lender-')));
@@ -95,12 +95,12 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
         // A failed turn (as a session/load refused) ends the entry non-zero: close still ends it and the loop, and the turn's error stands.
         ...settle({ async turn(name, { probe, index }) {
           // Between the two turns of persist.snapshot-restore, as Coda does with an idle borrowed session: the project machine
-          // drops the connection after about 5 s, Layer parks the whole agy (idle-snapshot), the next turn connects again and
+          // drops the connection after about 5 s, Nocturne parks the whole agy (idle-snapshot), the next turn connects again and
           // loads the session.
           if (probe === 'persist.snapshot-restore' && index === 1) {
             await sleep(6000);
             await disconnect();
-            assert.ok(existsSync(join(lender, 'session/snapshots/saved.json')), 'Layer 没有为这次断链存盘');
+            assert.ok(existsSync(join(lender, 'session/snapshots/saved.json')), 'Nocturne 没有为这次断链存盘');
             await session.reopen();
           }
           await session.turn(name);

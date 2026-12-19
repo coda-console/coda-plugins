@@ -244,7 +244,7 @@ test(`real ${plugin} packaged and isolated entries pass sealed without login or 
   }
 });
 
-test('real antigravity passes packaged checks and propagates layer-lend provider refusal before ACP', { timeout: 180_000 }, async () => {
+test('real antigravity passes packaged checks and propagates nocturne-lend provider refusal before ACP', { timeout: 180_000 }, async () => {
   const data = await check('plugins/antigravity');
   bothPassed(data, 'antigravity', ['packaged']);
   const subject = 'antigravity (packaged business)';
@@ -256,5 +256,5 @@ test('real antigravity passes packaged checks and propagates layer-lend provider
   const isolated = data.results.filter(item => item.subject.startsWith('antigravity (isolated'));
   assert.deepEqual(isolated.map(({ subject, level, rule, status }) => ({ subject, level, rule, status })),
     [{ subject: 'antigravity (isolated)', level: 'sealed-boundary', rule: 'sealed.provider', status: 'pass' }]);
-  assert.match(isolated[0].message, /清单摘要.*layer-lend.*missing files__read.*70 退出.*未启动 Layer/);
+  assert.match(isolated[0].message, /清单摘要.*nocturne-lend.*missing files__read.*70 退出.*未启动 Nocturne/);
 });

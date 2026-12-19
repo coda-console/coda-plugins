@@ -31,7 +31,7 @@ export function lendAuth(env, stderr, run = security) {
   const account = /^[a-zA-Z0-9._-]+$/.test(user) ? user : 'claude-code-user';
   const path = join((storage || join(env.HOME, '.claude')).normalize(), '.credentials.json');
 
-  // Recheck both the source and its contents on commit. Only the opaque revision goes into Layer's audit.
+  // Recheck both the source and its contents on commit. Only the opaque revision goes into Nocturne's audit.
   let previous, revision;
   function remember(source, bytes) {
     const fingerprint = source + ':' + digest(bytes);

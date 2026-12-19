@@ -38,15 +38,15 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-Codex 正式包不依赖 Layer 平台包。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。子进程校验清单和两个可执行文件后运行 `layer-lend`，把 codex-acp 的私有协议交给 Layer 内的原生 `codex app-server`。
+Codex 正式包不依赖 Nocturne 平台包。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。子进程校验清单和两个可执行文件后运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
-Layer 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Layer 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Layer 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
+Nocturne 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Nocturne 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Nocturne 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 
-测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Layer 负责隔离。测试路不申请 `idle-snapshot`，不传 `idleSnapshot`，也不确认空闲。运行器让 Layer 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
+测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Nocturne 负责隔离。测试路不申请 `idle-snapshot`，不传 `idleSnapshot`，也不确认空闲。运行器让 Nocturne 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
 
-Layer 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置使用本机多账号、托管中心本机或托管消费者的所选账号。未启用多账号和托管时，沿用本机 Codex 登录（文件、钥匙串或 API key）。读账号、开始或恢复线程、开始新一轮时重新检查选择。切换在下一轮生效，进行中的刷新仍绑定原账号。账号已删除或不可用时报告原因，托管消费者不会回退到本机登录。
+Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置使用本机多账号、托管中心本机或托管消费者的所选账号。未启用多账号和托管时，沿用本机 Codex 登录（文件、钥匙串或 API key）。读账号、开始或恢复线程、开始新一轮时重新检查选择。切换在下一轮生效，进行中的刷新仍绑定原账号。账号已删除或不可用时报告原因，托管消费者不会回退到本机登录。
 
-宿主的 codex-acp 通过私有 JSON-RPC 管道调用 `account/login/start`。ChatGPT 登录用 `chatgptAuthTokens` 交付短期访问令牌，API key 登录用 `apiKey`。客体 app-server 的认证存储为 `ephemeral`，HOME 中没有 `auth.json`，Layer 只要求 `workspace`。客体请求刷新时，由持有登录的本机账号管理器或托管中心续期并更新正本，refresh token 留在持有端。
+宿主的 codex-acp 通过私有 JSON-RPC 管道调用 `account/login/start`。ChatGPT 登录用 `chatgptAuthTokens` 交付短期访问令牌，API key 登录用 `apiKey`。客体 app-server 的认证存储为 `ephemeral`，HOME 中没有 `auth.json`，Nocturne 只要求 `workspace`。客体请求刷新时，由持有登录的本机账号管理器或托管中心续期并更新正本，refresh token 留在持有端。
 
 未选账号、托管机不可达或拒绝请求时显示具体原因。服务端明确拒绝刷新时显示 `refresh_token_reused`、`refresh_token_expired` 或 `refresh_token_invalidated` 等分类并提示在出借机重新登录。通用 `-32000` 显示「出借的 Codex 认证失败」并保留原始信息。
 
