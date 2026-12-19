@@ -26,7 +26,7 @@ import { CodexRemote } from '../../plugins/codex/lib/remote.mjs';
 import { codexAdapter, lendSession } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend } from '../../plugins/codex/agent/lend.mjs';
 import { fakeResponses } from '../helpers/codex-responses.mjs';
-import { backendProject } from './lend-backend.mjs';
+import { backendProject, latencies, markerCommand } from './lend-backend.mjs';
 import { fakeProject } from './antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
@@ -43,10 +43,10 @@ function checkInstructions(t, body, environment) {
   t.diagnostic(sent.match(/命令在[^。]+。/)[0]);
 }
 
-async function fixture(t, environment, coda = false) {
+async function fixture(t, environment, backend) {
   const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const project = coda ? await backendProject(t, root, { coda }) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
+  const project = backend ? await backendProject(t, root, backend) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
   if (environment) {
     // Add the new handshake metadata without changing the shared legacy provider.
     const url = project.url;
@@ -77,6 +77,7 @@ async function fixture(t, environment, coda = false) {
     child.stderr.on('data', chunk => stderr += chunk);
     const closed = once(child, 'close');
     t.after(async () => { child.kill(); await closed; });
+    if (project.run) return project.run(child, 'OFFLINE', () => stderr, closed);
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     const frames = [];
     async function until(matches) {
@@ -558,8 +559,23 @@ async function gemini(t, f, calls) {
   return { connect: await agy(f, proxy, true), bodies, results };
 }
 
+for (const rtt of latencies) test(`Antigravity lend latency RTT ${rtt} ms`, {
+  skip: options.skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND'
+    || !process.env.CODA_TEST_AGY && '需要 CODA_TEST_AGY',
+  todo: rtt === 1000 && '串行文件回调，session/new 用时 36.4 s，session/prompt 未在 lend-e2e 的 60 s 总预算内完成',
+  timeout: rtt === 3000 ? 300_000 : options.timeout,
+}, async t => {
+  const f = await fixture(t, undefined, { rtt });
+  const { connect, results } = await gemini(t, f, [
+    { name: 'run_command', args: { CommandLine: markerCommand, toolSummary: 'Read marker', WaitMsBeforeAsync: 5000 } },
+  ]);
+  await connect();
+  assert.equal(results.length, 1);
+  assert.match(JSON.stringify(results[0]), /CONTROLLER_SEARCH_42/);
+});
+
 test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
-  const f = await fixture(t, undefined, true);
+  const f = await fixture(t, undefined, { coda: true });
   const { project } = f;
   const calls = [];
   const { connect, bodies, results } = await gemini(t, f, calls);
