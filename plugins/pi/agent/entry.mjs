@@ -57,6 +57,7 @@ class SessionState {
     this.currentModelValue = null;
     this.currentThinkingLevel = null;
     this.chosenModelValue = null;
+    this.webPending = null;
     this.chosenThinkingLevel = null;
     this.defaultModelValue = null;
     this.defaultThinkingLevel = null;
@@ -69,6 +70,48 @@ class SessionState {
     this.compactionId = null;
   this.usageInFlight = false;
   }
+}
+
+// A missing receipt is normal for ordinary sessions. A stale or damaged one must
+// also block a prompt if Pi has already fallen back to a different provider.
+const needsWebCheck = session => session.webPending || isWebModel(session.chosenModelValue) || isWebModel(session.currentModelValue);
+const webFile = session => join(pluginState, 'webchat', session.sessionId);
+function readWebChoice(session) {
+  if (!process.env.CODA_PLUGIN_STATE) return null;
+  try { return readFileSync(webFile(session), 'utf8'); }
+  catch (error) { return error.code === 'ENOENT' ? null : ''; }
+}
+
+function webFingerprint(session) {
+  const service = webChatService();
+  const model = session.currentModelValue;
+  const level = session.currentThinkingLevel;
+  if (!service || !isWebModel(model) || !WEB_IDS.includes(parseModelValue(model).modelId) ||
+      !session.models.some(m => m.provider === WEB_CHAT && modelValue(m) === model) ||
+      (model !== WEB_MODEL && (!WEB_LEVELS.includes(level) || !session.thinkingLevels.includes(level)))) return null;
+  return createHash('sha256').update(JSON.stringify([
+    session.sessionId, new URL(service.url).pathname, model, model === WEB_MODEL ? null : level,
+  ])).digest('hex');
+}
+
+function saveWebChoice(session, value) {
+  if (!process.env.CODA_PLUGIN_STATE) throw new Error('缺少机主插件状态，请重新选择模型');
+  if (value === null) fs.rmSync(webFile(session), { force: true });
+  else {
+    mkdirSync(join(pluginState, 'webchat'), { recursive: true, mode: 0o700 });
+    writeFileSync(webFile(session), value, { mode: 0o600 });
+  }
+  if (value !== '') session.webPending = null;
+  else session.webPending ??= 'setting';
+}
+
+function restoreWebChoice(session) {
+  const saved = readWebChoice(session);
+  if (saved && saved === webFingerprint(session)) {
+    session.chosenModelValue = session.currentModelValue;
+    if (session.currentModelValue !== WEB_MODEL) session.chosenThinkingLevel = session.currentThinkingLevel;
+  } else if (saved !== null) session.webPending = 'invalid';
+  else if (isWebModel(session.currentModelValue)) session.webPending = 'unselected';
 }
 
 // Resolve the device Pi once at startup. An explicit pi.commandPath wins; otherwise discovery
@@ -288,8 +331,11 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
     const state = await pi.send('get_state', {}, { timeout: 15000 });
     if (state.model) {
       session.currentModelValue = modelValue(state.model);
-      // A remembered Pi provider must not silently become the default for a new Coda session.
-      if (session.sessionIsNew && isWebModel(session.currentModelValue)) session.currentModelValue = null;
+      // Keep Pi's actual model for verification without advertising it as a choice.
+      if (session.sessionIsNew && isWebModel(session.currentModelValue)) {
+        session.webPending = 'unselected';
+        session.sessionIsNew = false;
+      }
     }
     session.currentThinkingLevel = state.thinkingLevel ?? null;
     // A session Pi brings back without a name (the ones made before titles, or named by
@@ -366,7 +412,6 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
     log('get_commands failed:', e.message);
   }
 
-  buildConfigOptions(session);
   notifyAvailableCommands(session);
   pi.ready = true;
   } catch (err) {
@@ -504,7 +549,7 @@ function handlePiEvent(session, record) {
     case 'auto_retry_start': {
       if (turn.webChat) {
         // Guard late transport failures too. set_auto_retry would overwrite global Pi settings.
-        turn.webError = '本机网页 Chat 请求中断，已停止重试。请检查 Gemini Bridge 的网页连接。';
+        turn.webError = '本机网页 Chat 请求中断，已停止重试。自动重连只恢复连接，结果不明时请勿重发消息或工具调用。';
         const pi = session.pi;
         pi.send('abort_retry', {}, { timeout: 1000 }).catch(() => pi.kill());
       }
@@ -956,7 +1001,7 @@ const methods = {
 
       sessions.set(sessionId, session);
 
-      return { sessionId, configOptions: session.configOptions };
+      return { sessionId, configOptions: buildConfigOptions(session) };
     } finally {
       loadingSessions.delete(sessionId);
     }
@@ -1001,10 +1046,11 @@ const methods = {
         throw Object.assign(new Error(e.message), { code: e.code ?? -32603 });
       }
 
+      restoreWebChoice(session);
       sessions.set(sessionId, session);
 
       setImmediate(() => reportUsage(session));
-      return { configOptions: session.configOptions };
+      return { configOptions: buildConfigOptions(session) };
     } finally {
       loadingSessions.delete(sessionId);
     }
@@ -1015,12 +1061,18 @@ const methods = {
     await ensurePiRunning(session);
     const { configId, value } = params;
 
+    // A host replay after drift must not overwrite an invalid receipt.
+    if (session.webPending === 'invalid' && ((configId === 'model' && isWebModel(value)) ||
+        (configId === 'thinking' && isWebModel(session.currentModelValue)))) {
+      throw Object.assign(new Error('网页模型选择已失效，请先切换到普通模型，再重新选择网页模型'), { code: -32602 });
+    }
+
     if (configId === 'mode') {
       // The one fixed mode (config-options.mjs): nothing to change in Pi.
       if (value !== PI_MODE) throw Object.assign(new Error(`不支持的工作模式：${value}`), { code: -32602 });
     } else if (configId === 'model') {
       // After a failed restore, only the pinned selection still identifies the web model.
-      const switchingWeb = [value, session.currentModelValue, session.chosenModelValue].some(isWebModel);
+      const switchingWeb = isWebModel(value) || needsWebCheck(session);
       if (session.turn && switchingWeb) {
         throw Object.assign(new Error('请在当前轮结束后切换本机网页模型'), { code: -32602 });
       }
@@ -1028,6 +1080,7 @@ const methods = {
           !session.models.some(m => m.provider === WEB_CHAT && modelValue(m) === value))) {
         throw Object.assign(new Error('当前会话没有可用的本机网页 Chat'), { code: -32602 });
       }
+      if (switchingWeb && (!isDefaultSentinel(value) || session.defaultModelValue)) saveWebChoice(session, '');
       if (isDefaultSentinel(value)) {
         if (session.defaultModelValue) {
           try {
@@ -1045,6 +1098,7 @@ const methods = {
         }
         if (isWebModel(session.chosenModelValue)) session.chosenThinkingLevel = null;
         session.chosenModelValue = null;
+        if (switchingWeb && session.defaultModelValue && !isWebModel(session.currentModelValue)) saveWebChoice(session, null);
         return { configOptions: buildConfigOptions(session) };
       }
       const { provider, modelId } = parseModelValue(value);
@@ -1057,14 +1111,18 @@ const methods = {
         session.thinkingLevels = [];
         session.currentThinkingLevel = null;
         await resyncSessionState(session);
-        if (session.currentModelValue !== value || (value !== WEB_MODEL &&
-            (!WEB_LEVELS.includes(session.currentThinkingLevel) || !session.thinkingLevels.includes(session.currentThinkingLevel))))
+        const fingerprint = webFingerprint(session);
+        if (session.currentModelValue !== value || !fingerprint)
           throw Object.assign(new Error('未能确认网页模型或推理强度，请重新选择'), { code: -32603 });
         if (value !== WEB_MODEL) session.chosenThinkingLevel = session.currentThinkingLevel;
+        saveWebChoice(session, fingerprint);
       } else {
         try { await resyncSessionState(session); } catch {}
+        if (switchingWeb && session.currentModelValue === value) saveWebChoice(session, null);
       }
     } else if (configId === 'thinking') {
+      if (session.webPending === 'unselected')
+        throw Object.assign(new Error('请先选择模型，再设置推理强度'), { code: -32602 });
       if (isWebModel(session.currentModelValue) && (session.turn || (!isDefaultSentinel(value) &&
           (session.currentModelValue === WEB_MODEL || !WEB_LEVELS.includes(value)))))
         throw Object.assign(new Error('请在轮次结束后选择网页模型支持的推理强度'), { code: -32602 });
@@ -1086,12 +1144,15 @@ const methods = {
         // Off the baseline model, Pi's default for that model is already running: nothing to change.
         return { configOptions: buildConfigOptions(session) };
       }
+      if (isWebModel(session.currentModelValue)) saveWebChoice(session, '');
       await session.pi.send('set_thinking_level', { level: value }, { timeout: 10000 });
       session.chosenThinkingLevel = value;
       if (isWebModel(session.currentModelValue)) {
         await resyncSessionState(session);
-        if (session.currentModelValue !== session.chosenModelValue || session.currentThinkingLevel !== value)
+        const fingerprint = webFingerprint(session);
+        if (!fingerprint || session.currentModelValue !== session.chosenModelValue || session.currentThinkingLevel !== value)
           throw Object.assign(new Error('网页模型或推理强度设置未生效，请重新选择'), { code: -32603 });
+        saveWebChoice(session, fingerprint);
       } else session.currentThinkingLevel = value;
     } else {
       throw Object.assign(new Error(`Unknown configId: ${configId}`), { code: -32602 });
@@ -1151,7 +1212,7 @@ const methods = {
       session.turn = turn;
       // Do not retain a webpage prompt for later naming, including after a failed
       // turn followed by an explicit switch to a different provider.
-      if (isWebModel(session.chosenModelValue) || isWebModel(session.currentModelValue)) {
+      if (needsWebCheck(session)) {
         if (session.titleState === 'pending') session.titleState = 'done';
       } else if (!session.firstPromptBlocks) session.firstPromptBlocks = params.prompt ?? null;
 
@@ -1166,14 +1227,18 @@ const methods = {
           const pi = session.pi;
           // Pi can resume with a different model after a restart. Never send even the first
           // prompt to a fallback or use the webpage implicitly.
-          if (isWebModel(session.chosenModelValue) || isWebModel(session.currentModelValue)) {
+          if (needsWebCheck(session)) {
             const state = await pi.send('get_state', {}, { timeout: 10000 });
             if (session.turn !== turn || turn.cancelled || turn.settled) return;
-            if (session.pi !== pi || !webChatService() || !isWebModel(session.chosenModelValue) ||
+            const fingerprint = webFingerprint(session);
+            if (session.pi !== pi || session.webPending || !fingerprint || readWebChoice(session) !== fingerprint ||
+                session.currentModelValue !== session.chosenModelValue ||
                 state?.model?.provider !== WEB_CHAT || modelValue(state.model) !== session.chosenModelValue ||
                 (session.chosenModelValue !== WEB_MODEL && (!WEB_LEVELS.includes(state.thinkingLevel) ||
-                  state.thinkingLevel !== (session.chosenThinkingLevel ?? session.currentThinkingLevel)))) {
-              throw Object.assign(new Error('本机网页 Chat 选择已失效，请检查 Gemini Bridge 后重新选择模型'), { code: -32603 });
+                  state.thinkingLevel !== session.chosenThinkingLevel))) {
+              session.webPending ??= 'invalid';
+              const hint = session.webPending === 'invalid' ? '请先切换到普通模型，再重新选择模型' : '请检查 Gemini Bridge 后重新选择模型';
+              throw Object.assign(new Error('本机网页 Chat 选择已失效，' + hint), { code: -32603 });
             }
             turn.webChat = true;
           }

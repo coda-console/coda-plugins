@@ -14,7 +14,7 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, conflict, quoted = false, reuse = false, quill = false } = {}) {
+function page({ english = false, reject, conflict, quoted = false, reuse = false, quill = false, auto } = {}) {
   let now = 0;
   const timers = [], commands = [], events = [], sent = [];
   const element = (name, extra = {}) => ({
@@ -29,10 +29,19 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     focus() {},
     replaceChildren(content) {
       this.childNodes = content.childNodes ?? [content];
-      this.innerText = quill ? this.childNodes.map(p => p.textContent).join('\n\n')
+      this.rendered = quill ? this.childNodes.map(p => p.textContent).join('\n\n')
         : content.style.whiteSpace === 'pre-wrap' ? content.textContent : content.textContent.replace(/\s+/g, ' ');
     },
     dispatchEvent(event) { page.inputs.push(event); },
+  });
+  // 模拟直接输入或清空时浏览器对编辑器子节点的同步更新。
+  Object.defineProperty(editor, 'innerText', {
+    configurable: true,
+    get() { return this.rendered ?? ''; },
+    set(value) {
+      this.rendered = value;
+      this.childNodes = value ? [{ nodeType: 3, nodeValue: value }] : [];
+    },
   });
   const temp = element(english ? 'Turn off temporary chat' : '关闭临时对话');
   const model = element('', {
@@ -60,6 +69,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   });
   const send = element(english ? 'Send message' : '发送消息', {
     click() {
+      page.sentNodeCount = editor.childNodes.length;
       sent.push(quill ? editor.childNodes.map(p => p.textContent).join('\n') : editor.innerText);
       editor.innerText = '';
       page.generating = true;
@@ -70,6 +80,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   const stop = element(english ? 'Stop response' : '停止生成', {
     click() { page.stops++; page.generating = false; },
   });
+  const profile = element('', { getAttribute: () => auto.profile });
   const page = {
     events, sent, editor, inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
@@ -82,13 +93,15 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       this.generating = !done;
     },
     enqueue(command, id, fields = {}) { commands.push({ command, id, ...fields }); },
-    connect(trusted = true) { this.click({ isTrusted: trusted }); },
+    connect(trusted = true) { this.button.click({ isTrusted: trusted }); },
+    toggle(trusted = true) { this.autoButton.click({ isTrusted: trusted }); },
     async until(condition) {
       for (let i = 0; i < 125; i++) {
         await new Promise(resolve => setImmediate(resolve));
         if (condition()) return;
         timers.sort((a, b) => a.at - b.at);
         const timer = timers.shift();
+        if (!timer && auto) { await new Promise(resolve => setTimeout(resolve, 1)); continue; }
         if (!timer) break;
         now = timer.at;
         timer.resolve();
@@ -97,7 +110,11 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     },
   };
   const document = {
-    body: { append(el) { page.button = el; } },
+    body: { append(el) {
+      if (!page.button) page.button = el; else page.autoButton = el;
+    } },
+    addEventListener() {},
+    querySelector: () => page.hasReply || auto?.conversation || null,
     createElement(tag) {
       if (tag === 'br') return { localName: 'br', nodeValue: null };
       if (tag === 'span') return { style: {} };
@@ -107,7 +124,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
         this.textContent = node.nodeValue ?? '';
       } };
       assert.equal(tag, 'button');
-      return { style: {}, addEventListener(name, cb) { if (name === 'click') page.click = cb; } };
+      return { style: {}, addEventListener(name, cb) { if (name === 'click') this.click = cb; } };
     },
     createDocumentFragment() {
       return {
@@ -117,10 +134,11 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     },
     createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
+      if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? [profile];
       if (selector === '[role="menu"]') return page.menus ?? [];
       if (selector.startsWith('button[aria-label],')) return page.modelButtons;
       if (selector.startsWith('rich-textarea')) return [editor];
-      if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.innerText ? [send] : [])];
+      if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.childNodes.length ? [send] : [])];
       if (selector.startsWith('model-response') && (page.hasReply || reuse))
         return page.newNode ? [reply, page.newNode] : [reply];
       return [];
@@ -132,8 +150,17 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   };
   const window = { addEventListener() {} };
   window.top = window;
+  if (auto?.draft) editor.innerText = auto.draft;
+  if (auto?.attachment) editor.closest = selector => selector.startsWith('input-area') ? {
+    contains: () => false, querySelector: () => element('attachment'),
+  } : null;
   runInNewContext(source, {
-    document, window, crypto, URLSearchParams, getComputedStyle: () => ({}),
+    document, window, crypto, TextEncoder, navigator: {}, URLSearchParams, getComputedStyle: () => ({}),
+    ...(auto && {
+      GM_getValue: () => auto.saved,
+      GM_setValue(_key, value) { auto.saved = value; },
+      GM_addValueChangeListener(_key, listener) { page.change = listener; },
+    }),
     KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     InputEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     location: new URL('https://gemini.google.com/u/2/app?hl=en'),
@@ -144,6 +171,24 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       assert.equal(url.origin, 'http://127.0.0.1:3182');
       assert.equal(options.anonymous, true);
       assert.equal(options.redirect, 'error');
+      if (auto && options.method === 'GET') {
+        const reply = body => options.onload({ status: 200, responseText: JSON.stringify(body) });
+        auto.requests.push(options.url);
+        if (auto.offline) return options.onerror();
+        if (url.pathname === '/health') {
+          assert.equal(options.headers['X-Coda-Bridge'], '2');
+          if (auto.onProbe) auto.onProbe();
+          return reply({ codaManaged: true, connected: false, busy: false, auto: { site: auto.site, epoch: auto.epoch } });
+        }
+        assert.equal(url.searchParams.get('coda'), '2');
+        if (url.searchParams.get('epoch') !== auto.epoch) return reply({ reconnect: true });
+        if (url.searchParams.get('claim') === '1') {
+          auto.claims.push(url.searchParams.get('tab'));
+          auto.onClaim?.();
+          return reply(auto.claim ?? { connected: true, site: auto.site });
+        }
+        return reply({ commands: commands.splice(0), site: auto.site });
+      }
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
         assert.equal(url.searchParams.get('models'), '1');
@@ -162,6 +207,156 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   });
   return page;
 }
+
+function pairing() {
+  return { saved: '', profile: 'Google Account: Test (owner@example.test)',
+    site: crypto.randomUUID(), epoch: crypto.randomUUID(), requests: [], claims: [] };
+}
+
+async function enroll(auto) {
+  const p = page({ auto });
+  p.toggle(false);
+  assert.deepEqual(auto.requests, []);
+  p.toggle();
+  await p.until(() => p.button.textContent.includes('Bridge active'));
+  assert.match(auto.saved, /^[a-f0-9-]{36}\.[a-f0-9]{64}$/);
+  assert.ok(auto.requests.every(url => !url.includes('owner') && !url.includes('example.test')));
+  return p;
+}
+
+test('明确开启才连接，空闲短断线不取旧命令，网关换代后重新登记，主动断开后不自动连接', async () => {
+  const auto = pairing();
+  const p = await enroll(auto);
+  auto.offline = true;
+  await p.until(() => p.button.textContent.includes('等待本机网关'));
+  auto.offline = false;
+  await p.until(() => auto.claims.length === 2);
+  assert.equal(auto.claims[1], auto.claims[0]);
+  auto.epoch = crypto.randomUUID();
+  await p.until(() => auto.claims.length === 3);
+  assert.notEqual(auto.claims[2], auto.claims[0]);
+  assert.deepEqual(p.inputs, []);
+  assert.deepEqual(p.events, []);
+  p.connect();
+  assert.equal(auto.saved, '');
+  assert.deepEqual(p.events.map(e => e.behaviour), ['disconnect']);
+  auto.requests.length = 0;
+  page({ auto });
+  assert.deepEqual(auto.requests, []);
+});
+
+test('账号和安装均须匹配，已有对话、草稿、附件和账号不明的页面不探测网关', async () => {
+  const paired = pairing();
+  await enroll(paired);
+  for (const patch of [{ conversation: true }, { draft: ' ' }, { attachment: true }, { accounts: [] },
+    { profile: 'owner@example.test' }, { profile: 'Google 账号：a@example.test b@example.test' }]) {
+    const auto = { ...paired, ...patch, requests: [] };
+    const p = page({ auto });
+    Object.defineProperty(p.editor, 'innerText', { get: () => assert.fail('不得读取草稿') });
+    await p.until(() => p.clock() > 2000);
+    assert.deepEqual(auto.requests, []);
+    assert.deepEqual(p.inputs, []);
+  }
+  for (const patch of [{ site: crypto.randomUUID() }, { profile: 'Google 账号：另一人 (other@example.test)' }]) {
+    const auto = { ...paired, ...patch, claims: [] };
+    const p = page({ auto });
+    await p.until(() => p.button.textContent.includes('不匹配'));
+    assert.deepEqual(auto.claims, []);
+    assert.equal(auto.saved, paired.saved);
+  }
+});
+
+test('同账号的新空白页自动连接，跨标签撤销和等待期间取消均不能重新开启', async () => {
+  const auto = pairing();
+  const p = await enroll(auto);
+  const q = page({ auto });
+  await q.until(() => auto.claims.length === 2);
+  const old = auto.saved;
+  p.toggle();
+  q.change('coda-auto-v1', old, auto.saved, true);
+  assert.match(q.button.textContent, /授权已更改/);
+  assert.equal(auto.saved, '');
+  assert.equal(q.events[0].behaviour, 'disconnect');
+  const r = page({ auto });
+  auto.onProbe = () => r.connect();
+  r.toggle();
+  await r.until(() => r.button.textContent.includes('已断开'));
+  assert.equal(auto.saved, '');
+  assert.equal(auto.claims.length, 2);
+});
+
+test('重连响应夹带命令、归属变化或上一轮不明，均拒绝写入且不重试', async () => {
+  for (const claim of [{ connected: true, commands: [{ command: 'prompt', id: 1, text: '不要发送' }] },
+    { connected: true, site: crypto.randomUUID() }, { interrupted: true }, { replaced: true }]) {
+    const auto = pairing();
+    auto.claim = { site: auto.site, ...claim };
+    const p = page({ auto });
+    p.toggle();
+    await p.until(() => p.button.textContent.includes('点击连接'));
+    assert.equal(auto.claims.length, 1);
+    assert.deepEqual(p.inputs, []);
+    assert.deepEqual(p.sent, []);
+  }
+});
+
+test('本人在登记尚未返回时关闭，登记完成后立即释放，迟到的回执不激活自动连接', async () => {
+  const auto = pairing();
+  const p = page({ auto });
+  let released;
+  auto.onClaim = () => { p.connect(); released = p.events.length; };
+  p.toggle();
+  await p.until(() => p.events.length > 0);
+  assert.equal(released, 0);
+  assert.equal(auto.saved, '');
+  assert.deepEqual(p.events.map(e => e.behaviour), ['disconnect']);
+  assert.match(p.button.textContent, /已断开/);
+});
+
+test('回答后原页可以恢复，网址相同但回答节点已换时不再登记或发送工具结果', async () => {
+  const auto = pairing();
+  const p = await enroll(auto);
+  p.enqueue('prompt', 1, { text: '合成请求' });
+  p.enqueue('start_completion', 2);
+  await p.until(() => p.sent.length === 1);
+  p.reply('合成回答');
+  await p.until(() => p.events.at(-1)?.behaviour === 'message_completed');
+  auto.epoch = crypto.randomUUID();
+  await p.until(() => auto.claims.length === 2);
+  assert.deepEqual(p.sent, ['合成请求']);
+  auto.offline = true;
+  await p.until(() => p.button.textContent.includes('等待本机网关'));
+  p.nextNode();
+  auto.offline = false;
+  p.enqueue('prompt', 1, { text: '另一对话不得收到这段' });
+  p.enqueue('start_completion', 2, { toolContinuation: true });
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  assert.equal(auto.claims.length, 2);
+  assert.deepEqual(p.sent, ['合成请求']);
+});
+
+test('在途失联、换号或有草稿立即停止，不重新生成，不能点击其他账号的停止按钮', async () => {
+  for (const condition of ['掉线', '换号', '草稿']) {
+    const auto = pairing();
+    const p = await enroll(auto);
+    if (condition === '草稿') {
+      p.editor.innerText = '留在原处';
+      await p.until(() => p.button.textContent.includes('草稿'));
+      assert.equal(p.editor.innerText, '留在原处');
+      assert.equal(p.sent.length, 0);
+    } else {
+      p.enqueue('prompt', 1, { text: '合成请求' });
+      p.enqueue('start_completion', 2);
+      await p.until(() => p.sent.length === 1);
+      if (condition === '换号') auto.profile = 'Google Account: Other (other@example.test)';
+      else auto.offline = true;
+      await p.until(() => p.button.textContent.includes('本轮结果未确认'));
+      assert.equal(p.stops, condition === '换号' ? 0 : 1);
+      assert.equal(p.sent.length, 1);
+    }
+    assert.equal(auto.claims.length, 1);
+    assert.equal(p.events.at(-1).behaviour, 'disconnect');
+  }
+});
 
 function ask(p) {
   p.enqueue('new_chat', 1);
@@ -192,7 +387,7 @@ test('Quill 沿用段落结构，首尾和中间空行各占一段', async () =>
   p.connect();
   await p.until(() => p.sent.length > 0);
   assert.deepEqual(p.sent, [text]);
-  assert.equal(p.editor.childNodes.length, text.split('\n').length);
+  assert.equal(p.sentNodeCount, text.split('\n').length);
 });
 
 test('编辑器改写了连续换行时不发送，也不尝试再次写入', async () => {

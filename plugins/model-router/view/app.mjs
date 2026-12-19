@@ -415,7 +415,7 @@ const webChat = h('div');
 const webStates = {
   invalid: ['来源不匹配', '在模型路由的插件设置中选择本机 Gemini Bridge，或留空关闭。'],
   unavailable: ['服务未就绪', '检查本机 Gemini Bridge 插件是否已启用，启动后刷新状态。'],
-  disconnected: ['网页未连接', '打开空白 Gemini 临时对话，点击「连接 Coda」并保持页面打开。'],
+  disconnected: ['网页未连接', '打开空白 Gemini 临时对话，点击「连接 Coda」并保持页面打开。自动重连只恢复连接，结果不明时请勿重发消息或工具调用。'],
   ready: ['网页已连接', '在本机普通 Pi 会话中选择「模型路由 · gemini-web」。'],
   busy: ['正在生成', '请等待上一轮结束。'],
   unknown: ['网页状态未知', '请在本机 Gemini 临时对话中确认连接状态。'],
