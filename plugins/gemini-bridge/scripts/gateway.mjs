@@ -43,6 +43,8 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
     if (returningTools &&
         (ghostSession.webTarget?.model !== webTarget?.model || ghostSession.webTarget?.effort !== webTarget?.effort))
       throw Error("网页工具续轮档位不匹配");
+    // 直连也可能回传已核对的工具结果，但不因此取得机主选档权限。
+    abortState.returningTools = returningTools;
     abortState.toolContinuation = Boolean(req.body.codaOwner && returningTools);
     if (!isEphemeral && shouldOpenGhostChat) {
   `)
@@ -50,7 +52,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
   .replace('await performAction("prompt",', 'if (abortState.aborted) throw Error("Cancelled"); await performAction("prompt",')
   // 只采用上游的会话判定。忽略其改写的 prompt 和合成附件，续轮按已核对的前缀截取原消息。
   .replace('performAction("start_completion", {},',
-    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, toolContinuation: abortState.toolContinuation },') + `
+    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, toolContinuation: abortState.toolContinuation, returningTools: abortState.returningTools },') + `
     const fullReasoningAccumulated = "";
     const { toolCalls, cleanText } = await runTurn(input => {
       inputTokens = estimateTokens(input.promptText);
@@ -66,7 +68,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
       ghostSession.codaOwner = req.body.codaOwner === true;
     }
   ` + source.slice(finish, listen)
-  .replaceAll('error: { message: err.message, type: "bridge_error" }', 'error: turns.errorFrame(err)')
+  .replaceAll('error: { message: err.message, type: "bridge_error" }', 'error: turns.errorFrame(err, abortState.returningTools)')
   .replace('releaseBridgeLock();', `
     outbox = outbox.filter(action => action.command === "stop_response");
     turns.release();

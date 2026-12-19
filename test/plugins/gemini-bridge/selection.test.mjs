@@ -5,7 +5,13 @@ import { test } from 'node:test';
 import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
 import { done, frame, prompt } from './fixture.mjs';
 
-test('仅托管的发送前选档错误在 SSE 和非流式中显示固定提示，正文之后、外置和同名文本保持保守', async t => {
+for (const [code, fixed] of [
+  ['selection_failed_before_send', '本次网页消息未发送，请核对档位后重新连接'],
+  ['input_truncated_before_send', '网页输入被截断'],
+  ['input_mismatch_before_send', '输入框文字或换行不一致'],
+  ['tool_input_truncated_before_send', '网页输入被截断'],
+  ['tool_input_mismatch_before_send', '输入框文字或换行不一致'],
+]) test(code + ' 仅托管的发送前错误在 SSE 和非流式中显示固定提示，正文之后、外置和同名文本保持保守', async t => {
   async function listen(serve) {
     const server = createServer(serve).listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -21,13 +27,11 @@ test('仅托管的发送前选档错误在 SSE 和非流式中显示固定提示
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(frame({ role: 'assistant', content: '' }) + partial + 'data: ' + body + '\n\n' + done);
   });
-  const code = 'selection_failed_before_send';
-  const fixed = '本次网页消息未发送，请核对档位后重新连接';
   let requests = 0;
   for (const managed of [true, false]) {
     const api = await listen(handler('/v1', port, managed ? { prefix: '/managed' } : undefined));
     for (stream of [true, false]) {
-      for (const mode of ['selection', 'text', 'unknown', ...(stream ? ['late'] : [])]) {
+      for (const mode of ['known', 'text', 'unknown', ...(stream ? ['late'] : [])]) {
         partial = mode === 'late' ? frame({ content: '正文' }) : '';
         error = { type: 'bridge_error', code: mode === 'text' ? undefined : mode === 'unknown' ? code + '2' : code,
           message: 'private start_completion: ' + code + fixed };
@@ -35,10 +39,15 @@ test('仅托管的发送前选档错误在 SSE 和非流式中显示固定提示
           method: 'POST', body: JSON.stringify({ ...prompt, stream }),
         });
         const text = await reply.text();
-        assert.doesNotMatch(text, /private|selection_failed|\[DONE\]/);
+        assert.doesNotMatch(text, /private|_before_send|\[DONE\]/);
         assert.equal(calls, ++requests);
-        if (managed && mode === 'selection') {
+        if (managed && mode === 'known') {
           assert.ok(text.includes(fixed));
+          if (code.includes('input_')) {
+            assert.match(text, /本次网页消息未发送.*请勿手动发送残留内容.*空白临时对话/);
+            assert.equal(text.includes('缩短输入或减少上下文'), code.includes('truncated'));
+            assert.equal(text.includes('工具已执行，结果未送达网页，请勿重复执行'), code.startsWith('tool_'));
+          }
           assert.doesNotMatch(text, /额度|未确认|工具未执行/);
           assert.equal(reply.status, stream ? 200 : 422);
           if (!stream) assert.equal(reply.headers.get('x-should-retry'), 'false');

@@ -26,9 +26,10 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   const editor = element('', {
     matches: selector => quill && selector === '.ql-editor',
     firstElementChild: quill ? { localName: 'p' } : null,
+    contains(node) { return node === this; },
     focus() {},
     replaceChildren(content) {
-      this.childNodes = content.childNodes ?? [content];
+      this.childNodes = quill ? content.childNodes : [content];
       this.rendered = quill ? this.childNodes.map(p => p.textContent).join('\n\n')
         : content.style.whiteSpace === 'pre-wrap' ? content.textContent : content.textContent.replace(/\s+/g, ' ');
     },
@@ -113,12 +114,15 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     body: { append(el) {
       if (!page.button) page.button = el; else page.autoButton = el;
     } },
-    addEventListener() {},
+    addEventListener(name, cb) {
+      if (name === 'beforeinput') page.edit = () => cb({ isTrusted: true, target: editor });
+    },
     querySelector: () => page.hasReply || auto?.conversation || null,
     createElement(tag) {
       if (tag === 'br') return { localName: 'br', nodeValue: null };
-      if (tag === 'span') return { style: {} };
-      if (tag === 'p') return { localName: 'p', append(node) {
+      if (tag === 'span') return { ...element(''), localName: 'span', style: {},
+        get childNodes() { return [{ nodeType: 3, nodeValue: this.textContent }]; } };
+      if (tag === 'p') return { ...element(''), localName: 'p', append(node) {
         this.firstChild = node;
         this.childNodes = [node];
         this.textContent = node.nodeValue ?? '';
@@ -134,10 +138,10 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     },
     createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
-      if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? [profile];
+      if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? (auto ? [profile] : []);
       if (selector === '[role="menu"]') return page.menus ?? [];
       if (selector.startsWith('button[aria-label],')) return page.modelButtons;
-      if (selector.startsWith('rich-textarea')) return [editor];
+      if (selector.startsWith('rich-textarea')) return [page.editor];
       if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.childNodes.length ? [send] : [])];
       if (selector.startsWith('model-response') && (page.hasReply || reuse))
         return page.newNode ? [reply, page.newNode] : [reply];
@@ -403,6 +407,136 @@ test('编辑器改写了连续换行时不发送，也不尝试再次写入', as
   assert.equal(p.inputs.length, 1);
   assert.deepEqual(p.sent, []);
   assert.match(p.button.textContent, /文字或换行/);
+});
+
+const sample = '  甲😀\t\n\n  https://example.test/?a=1&b=2\n{"path":"C:\\\\tmp","arg":"  x"}  \n';
+
+function submit(p, text) {
+  p.enqueue('prompt', 1, { text });
+  p.enqueue('start_completion', 2);
+  p.connect();
+}
+
+test('发送已可用，普通编辑器先显示空段再异步提交，普通和 Quill 均可完整发送长文本', async () => {
+  for (const quill of [false, true]) {
+    const p = page({ quill });
+    const text = sample + '长'.repeat(94058 - sample.length);
+    if (!quill) p.editor.dispatchEvent = function(event) {
+      p.inputs.push(event);
+      this.childNodes = [tag('p', tag('br'))];
+      this.rendered = '\n';
+      queueMicrotask(() => { this.innerText = text; });
+    };
+    submit(p, text);
+    await p.until(() => p.sent.length);
+    assert.deepEqual(p.sent, [text]);
+    assert.equal(p.inputs.length, 1);
+  }
+});
+
+test('首轮和同页工具回传先完整后截断，残留短前缀不重写、不发送，只报告固定码', async () => {
+  for (const tool of [false, true]) {
+    const p = page();
+    const text = sample + '长'.repeat(94058 - sample.length);
+    if (tool) {
+      submit(p, '调用工具');
+      await p.until(() => p.sent.length);
+      p.reply(marker);
+      await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+      p.enqueue('prompt', 3, { text });
+      p.enqueue('start_completion', 4, { toolContinuation: true });
+    } else submit(p, text);
+    await p.until(() => p.inputs.at(-1)?.data === text);
+    const at = p.clock();
+    await p.until(() => p.clock() >= at + 200);
+    const prefix = text.slice(0, tool ? 73 : 32000);
+    p.editor.innerText = prefix;
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.deepEqual(p.sent, tool ? ['调用工具'] : []);
+    assert.equal(p.inputs.length, tool ? 2 : 1);
+    assert.equal(p.editor.innerText, prefix);
+    const error = p.events.at(-2);
+    assert.equal(error.code, 'input_truncated_before_send');
+    assert.deepEqual(Object.keys(error).sort(), ['behaviour', 'code', 'command', 'href', 'id', 'message', 'tabId']);
+    assert.equal(error.message, 'Coda browser action failed');
+    assert.match(p.button.textContent, /截断.*本次网页消息未发送.*勿手动发送残留内容.*缩短输入或减少上下文/);
+    assert.doesNotMatch(p.button.textContent, /未确认|工具未执行/);
+    assert.equal(p.button.textContent.includes('工具已执行，结果未送达网页，请勿重复执行'), tool);
+  }
+});
+
+test('真实差异即使随后恢复也不能放行，空占位超时和嵌入同样拒发', async () => {
+  for (const change of [
+    el => { el.innerText = sample.slice(0, 7); },
+    el => { el.innerText = sample.replace('  ', ' '); },
+    el => { el.innerText = sample.replace('\n\n', '\n'); },
+    el => { el.innerText = sample.replace('b=2', 'b=3'); },
+    el => { el.innerText = sample.replace('  x', '  y'); },
+    el => el.childNodes.push(tag('img')),
+    el => { el.innerText = ''; },
+  ]) {
+    const p = page();
+    p.editor.dispatchEvent = function(event) {
+      p.inputs.push(event);
+      change(this);
+      if (this.childNodes.length) queueMicrotask(() => { this.innerText = sample; });
+    };
+    submit(p, sample);
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.equal(p.events.at(-2).code, 'input_mismatch_before_send');
+    assert.equal(p.inputs.length, 1);
+    assert.deepEqual(p.sent, []);
+    assert.match(p.button.textContent, /文字或换行.*本次网页消息未发送/);
+  }
+});
+
+test('Quill 不能把空 p、段内换行或嵌入当作原来的空行和文字', async () => {
+  for (const change of [
+    nodes => { nodes[1].childNodes = []; },
+    nodes => { nodes[0].childNodes.push(tag('img')); },
+    nodes => { nodes[0].textContent = 'a\n'; nodes.splice(1, 1); },
+  ]) {
+    const p = page({ quill: true });
+    p.editor.dispatchEvent = function(event) {
+      p.inputs.push(event);
+      change(this.childNodes);
+    };
+    submit(p, 'a\n\nb');
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.equal(p.events.at(-2).code, 'input_mismatch_before_send');
+    assert.deepEqual(p.sent, []);
+    assert.equal(p.inputs.length, 1);
+  }
+});
+
+test('稳定期间取消、手动编辑、换框、换页、换档或新增附件都阻止发送', async () => {
+  for (const change of [
+    p => p.enqueue('stop_response', 3),
+    p => p.edit(),
+    p => { p.editor = { ...p.editor }; },
+    p => { p.hasReply = true; },
+    p => { p.model = '自动'; },
+    p => { p.editor.closest = () => ({ contains: () => false, querySelector: () => ({}) }); },
+  ]) {
+    const p = page();
+    submit(p, sample);
+    await p.until(() => p.inputs.length);
+    change(p);
+    await p.until(() => p.clock() >= 900 || p.events.at(-1)?.behaviour === 'disconnect');
+    assert.equal(p.inputs.length, 1);
+    assert.deepEqual(p.sent, []);
+    assert.ok(!p.events.some(e => e.code?.startsWith('input_')));
+  }
+});
+
+test('回读异常上报丢失时仍按结果未确认断开', async () => {
+  const p = page({ reject: 'error' });
+  p.editor.dispatchEvent = () => { p.editor.innerText = '不同'; };
+  submit(p, sample);
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  assert.match(p.button.textContent, /本轮结果未确认/);
+  assert.doesNotMatch(p.button.textContent, /本次网页消息未发送/);
+  assert.deepEqual(p.sent, []);
 });
 
 test('模型选择不明确时不连接，不依赖按钮可见的简称', () => {
