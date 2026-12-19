@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
 import { loadSource } from './source.mjs';
+import { installation, poll } from './connection.mjs';
 import * as session from './session.mjs';
 import { runTurn, Turns } from './turn.mjs';
 
@@ -11,10 +12,12 @@ const source = session.adapt(await loadSource(process.env.CODA_PLUGIN_STATE));
 const port = 3182;
 const host = '127.0.0.1';
 const prefix = '/' + randomUUID();
+const site = await installation(process.env.CODA_PLUGIN_STATE);
+const epoch = site && randomUUID();
 const noop = () => {};
 // 保留上游 Express 路由，替换其通配 CORS 与对外监听。禁止计数 API、远程附件和正文日志。
 const start = source.indexOf('// CORS support');
-const end = source.indexOf('app.get("/bridge/poll"');
+const end = source.indexOf('app.post("/bridge/message"');
 const listen = source.lastIndexOf('app.listen(');
 const usage = source.indexOf('const textFilesTokens = files', end);
 const open = source.indexOf('if (!isEphemeral && shouldOpenGhostChat) {', usage);
@@ -35,6 +38,8 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
   .replace('if (!isEphemeral && shouldOpenGhostChat) {', `
     const previous = isContinuation ? ghostSession.previous : null;
     const returningTools = previous?.ids.length > 0;
+    if (req.body.messages.at(-1)?.role === "tool" && !returningTools)
+      throw Error("工具续轮的网页连接已失效，未重发");
     if (returningTools &&
         (ghostSession.webTarget?.model !== webTarget?.model || ghostSession.webTarget?.effort !== webTarget?.effort))
       throw Error("网页工具续轮档位不匹配");
@@ -69,9 +74,34 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
   .replace('console.error("[CHAT] Execution error:", err.message);', 'ghostSession = null;');
 const factory = compileFunction(source.slice(0, start).replace('let nextActionId = 1;', 'let nextActionId = Date.now();')
   .replace('outbox.push({ behaviour:', 'turns.command(command, id); outbox.push({ behaviour:') +
-  '\napp.use("/bridge/message", (req, res, next) => turns.accept(req, res, next, tab()));\n' +
+  `
+  app.use("/bridge/message", (req, res, next) => turns.accept(req, res, () => {
+    if (req.body.behaviour === "disconnect") {
+      for (const action of pendingActions.values()) action.reject(Error("网页连接已断开"));
+      pendingActions.clear();
+      outbox = [];
+    }
+    next();
+  }, tab()));
+  // 读取请求体期间标签可能已离开。不能把上一页的请求交给新接入的页或排队。
+  app.use("/v1/chat/completions", (req, res, next) => {
+    if (!req.codaPage || req.codaPage !== tab()) return res.sendStatus(503);
+    if (isBusy) return res.sendStatus(409);
+    next();
+  });
+  ` +
   managed +
-  '\nreturn {app, connected: () => Boolean(tab()), busy: () => isBusy};',
+  `
+  return { app, tab, busy: () => isBusy, take: () => outbox.splice(0),
+    touch(page) {
+      if (page !== activeTab) {
+        activeTab = page;
+        ghostSession = null;
+        outbox = [];
+      }
+      page.lastPoll = Date.now();
+    }
+  };`,
   ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session']);
 const bridge = factory(createRequire(import.meta.url),
   { env: {}, hrtime: process.hrtime, stdout: { write: noop } },
@@ -83,27 +113,29 @@ const server = createServer((req, res) => {
   const reject = () => res.writeHead(404).end();
   if (req.headers.host !== host + ':' + port) return reject();
   const url = req.url;
+  const origin = req.headers.origin;
+  if (origin && origin !== 'https://gemini.google.com' && !/^(chrome|moz)-extension:\/\//.test(origin)) return reject();
   if (req.method === 'GET' && url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return res.end(JSON.stringify({ codaManaged: true, connected: bridge.connected(), busy: bridge.busy() }));
+    const auto = epoch && req.headers['x-coda-bridge'] === '2' ? { site, epoch } : undefined;
+    return res.end(JSON.stringify({ codaManaged: true, connected: Boolean(bridge.tab()), busy: bridge.busy(), auto }));
   }
   if (url === prefix + '/v1/models' && req.method === 'GET' ||
       url === prefix + '/v1/chat/completions' && req.method === 'POST') {
     if (req.headers.origin) return reject();
-    if (req.method === 'POST' && !bridge.connected()) return res.writeHead(503).end();
+    req.codaPage = bridge.tab();
+    if (req.method === 'POST' && !req.codaPage) return res.writeHead(503).end();
     if (req.method === 'POST' && bridge.busy()) return res.writeHead(409).end();
     req.url = url.slice(prefix.length);
   } else {
-    const origin = req.headers.origin;
-    if (origin && origin !== 'https://gemini.google.com' && !/^(chrome|moz)-extension:\/\//.test(origin)) return reject();
     if (req.method === 'GET' && url.startsWith('/bridge/poll?')) {
       const params = new URLSearchParams(url.slice(url.indexOf('?') + 1));
-      // 旧脚本可能忽略档位或折叠工具参数中的空格，不能让它领取任务。
-      if (params.get('coda') !== '1' || params.get('models') !== '1' || params.get('reply') !== '1' ||
-          !params.get('tab') || params.get('top') !== '1' ||
-          !params.get('href')?.startsWith('https://gemini.google.com/')) return reject();
-      if (bridge.busy()) params.delete('claim');
-      req.url = '/bridge/poll?' + params;
+      const batch = poll(bridge, params, site, epoch);
+      if (!batch) return reject();
+      res.setHeader('cache-control', 'no-store');
+      if (!Object.keys(batch).length) return res.writeHead(204).end();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(batch));
     } else if (req.method !== 'POST' || url !== '/bridge/message' ||
         !req.headers['content-type']?.startsWith('application/json')) return reject();
   }

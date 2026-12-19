@@ -130,6 +130,7 @@ export function handler(base, port, gateway, ownerBase) {
     if (chat) busy = true;
     const controller = new AbortController();
     res.on('close', () => controller.abort());
+    let submitted = false;
     try {
       let input, body, contract;
       if (chat) {
@@ -152,6 +153,7 @@ export function handler(base, port, gateway, ownerBase) {
 
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
+      submitted = true;
       const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
       if (input.stream !== false) await forwardStream(reply, res, signal, contract);
       else {
@@ -164,7 +166,9 @@ export function handler(base, port, gateway, ownerBase) {
       }
     } catch (error) {
       if (res.destroyed) return;
-      const message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
+      let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
+      if (gateway && submitted && (!error.status || error.status >= 500))
+        message += '。本轮结果未确认，自动重连只恢复连接，请勿重复发送或执行工具。';
       const value = { error: { type: 'bridge_error', message } };
       if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
       else json(res, error.status ?? 502, value);

@@ -1,12 +1,15 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.12
-// @description  将本人开启的 Gemini 临时对话连接到本机 Coda。仅处理文本。
+// @version      0.2.13
+// @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
 // @noframes
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @connect      127.0.0.1
 // @run-at       document-idle
 // ==/UserScript==
@@ -19,9 +22,13 @@
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el.getClientRects().length && !el.closest('[hidden],[aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden';
   const all = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
-  const label = el => el.getAttribute('aria-label')?.trim() || el.innerText?.trim() || '';
+  const label = el => el.closest('[contenteditable="true"]') ? '' :
+    el.getAttribute('aria-label')?.trim() || el.innerText?.trim() || '';
   const enabled = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-  const editor = () => all(document, 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]').at(-1);
+  function editor() {
+    const inputs = all(document, 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]');
+    if (inputs.length === 1) return inputs[0];
+  }
   const buttons = 'button, [role="button"], a[aria-label], a[data-test-id="new-chat-button"]';
   const sendLabel = /^(?:send message|发送消息|傳送訊息|送出訊息)$/i;
   const stopLabel = /^(?:stop(?: generating| response| generation| responding)?|cancel response|停止(?:生成|回答|回复|回覆|回應|生成回答)?|取消生成)$/i;
@@ -60,7 +67,9 @@
   }
 
   function temporary() {
-    if (all(document, buttons).some(el => temporaryOff.test(label(el)))) return true;
+    const controls = all(document, buttons).filter(el => !el.closest('user-query, model-response, message-content'));
+    if (controls.some(el => temporaryOn.test(label(el)))) return false;
+    if (controls.some(el => temporaryOff.test(label(el)))) return true;
     // 发送后切换按钮会变成顶部的临时对话标题。
     return all(document, 'header, [role="banner"], h1, h2, [class*="temp-chat"], [class*="temporary"], [data-test-id*="temporary"], .conversation-title, .top-bar-actions, mat-toolbar, [class*="top-bar"] span, [class*="title"]')
       .some(el => !el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]') &&
@@ -216,15 +225,26 @@
   }
 
   function hasAttachment() {
-    return all(document, 'button[aria-label]').some(el => /^(remove (file|attachment|“)|移除“|移除附件)/i.test(label(el)));
+    const area = editor()?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
+    if (area?.querySelector?.('file-preview, upload-preview, attachment-chip, uploaded-file, [data-test-id="file-preview"], [data-test-id="attachment-preview"], [data-test-id="uploaded-file"]') ||
+        [...(area?.querySelectorAll?.('input[type=file]') ?? [])].some(el => el.files?.length)) return true;
+    return all(document, 'button[aria-label], [role="button"][aria-label]').some(el =>
+      /^(remove (file|attachment|image|“)|移除[“「]|移除附件|移除文件|移除檔案|移除图片|移除圖片)/i.test(el.getAttribute('aria-label')?.trim()));
+  }
+
+  // 只看空编辑器的结构，不取草稿内容。空格、附件和不认识的节点都不当作占位符。
+  function empty(input) {
+    if (!input || hasAttachment()) return false;
+    let nodes = input.childNodes;
+    if (nodes.length === 1 && nodes[0].localName === 'p') nodes = nodes[0].childNodes;
+    return !nodes.length || (nodes.length === 1 && nodes[0].localName === 'br');
   }
 
   function ensureEmpty(input) {
-    if (!input || input.textContent || input.innerText.trim() || hasAttachment())
-      throw Error('请先清空草稿或附件');
+    if (!empty(input)) throw Error('请先检查草稿或附件，未发送');
   }
 
-  function write(expected, input, text) {
+  function write(s, expected, input, text) {
     ensureEmpty(input);
     input.focus();
     // 上一轮发送后 Quill 的根节点可能暂时为空。按逻辑行写段落，不依赖空白占位。
@@ -244,6 +264,7 @@
     // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
     if (editor() !== input) throw Error('输入框已切换');
     ensureEmpty(input);
+    if (!live(s) || !samePage(s)) throw Error('账号或页面已更改，未发送');
     checkModel(expected, input);
     input.replaceChildren(content);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
@@ -264,15 +285,17 @@
 
   function request(method, path, data) {
     return new Promise((resolve, reject) => {
-      const url = 'http://127.0.0.1:3182/bridge/' + path;
-      const fail = () => reject(Error('本机网页桥未响应'));
+      const probe = path === 'health';
+      const url = 'http://127.0.0.1:3182/' + (probe ? path : 'bridge/' + path);
+      const fail = () => reject(Object.assign(Error('本机网页桥未响应'), { offline: true }));
       GM_xmlhttpRequest({
         method, url, anonymous: true, redirect: 'error', timeout: 5000,
-        headers: data ? { 'Content-Type': 'application/json' } : {},
+        headers: probe ? { 'X-Coda-Bridge': '2' } : data ? { 'Content-Type': 'application/json' } : {},
         data: data && JSON.stringify(data),
         onerror: fail, ontimeout: fail, onabort: fail,
         onload(r) {
-          if (r.finalUrl && r.finalUrl !== url) return fail();
+          if (r.finalUrl && r.finalUrl !== url) return reject(Error('本机网页桥地址不匹配'));
+          if (r.status === 0) return fail();
           if (r.status === 204) return resolve({});
           // 取消与末帧上报可能交错。仅接受托管网关对这次上报的明确取消回执。
           if (r.status === 409 && ['message_stream', 'message_completed'].includes(data?.behaviour)) {
@@ -281,12 +304,89 @@
             } catch {}
           }
           if (method === 'GET' && r.status === 200) {
-            try { return resolve(JSON.parse(r.responseText)); } catch { return fail(); }
+            try { return resolve(JSON.parse(r.responseText)); } catch { return reject(Error('网页桥响应不匹配')); }
           }
           reject(Error('网页桥 HTTP ' + r.status));
         },
       });
     });
+  }
+
+  // 账号序号会复用。只认 Google 账号控件上明确且唯一的账号，不读 Cookie、存储或聊天内容。
+  function identity() {
+    const links = all(document, 'a[href^="https://accounts.google.com/SignOutOptions"][aria-label], [data-test-id="google-account-button"][aria-label]')
+      .filter(el => !el.closest('user-query, model-response, message-content, [contenteditable="true"], .markdown'));
+    if (links.length !== 1) return;
+    const label = links[0].getAttribute('aria-label').trim();
+    if (!/^(?:Google Account|Google\s*(?:账号|帐号|账户|帳戶|帳號))\s*[:：]/i.test(label)) return;
+    const emails = label.match(/[^\s()<>,，（）:：@]+@[^\s()<>,，（）:：@]+/g);
+    if (emails?.length === 1) return emails[0].toLowerCase();
+  }
+
+  // 开关在脚本管理器的私有存储里。账号只在当前页比对，既不存原文也不发给网关。
+  const grantKey = 'coda-auto-v1';
+  const canPair = typeof GM_getValue === 'function' && typeof GM_setValue === 'function' &&
+    typeof GM_addValueChangeListener === 'function';
+  function grant() {
+    if (!canPair) return '';
+    try { return GM_getValue(grantKey, ''); } catch { return null; }
+  }
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+  async function fingerprint(s, site, salt) {
+    const bytes = new TextEncoder().encode(JSON.stringify([salt, site, s.account, s.identity]));
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    return salt + '.' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // 新文档没有原对话的归属证据，即使它是同账号的临时对话也不能接管。
+  function noConversation() {
+    return account() && location.pathname.replace(/\/$/, '') === account() &&
+      !document.querySelector('user-query, model-response, [data-message-author-role], [data-test-id="model-response"]') &&
+      !replies().length;
+  }
+  function emptyPage() {
+    return noConversation() && empty(editor()) && temporary() && !composerButton(stopLabel) && selectedModel(editor());
+  }
+  const lastQuery = () => all(document, 'user-query').at(-1);
+  const pageAnchor = () => ({ path: location.pathname, last: replies().at(-1), query: lastQuery() });
+  function samePage(s) {
+    if (!s.auto) return true;
+    if (!s.used) return noConversation();
+    return !!s.page?.last && s.page.path === location.pathname && s.page.last === replies().at(-1) &&
+      s.page.query === lastQuery();
+  }
+  function checkIdle(s) {
+    if (!live(s) || !samePage(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()))
+      throw Error('账号、临时页或连接授权已改变');
+    ensureEmpty(editor());
+  }
+
+  async function handshake(s) {
+    checkIdle(s);
+    const health = await request('GET', 'health');
+    const { site, epoch } = health.auto ?? {};
+    if (health.codaManaged !== true || !uuid.test(site) || !uuid.test(epoch))
+      throw Error('请检查本机托管网关版本');
+    const salt = s.enroll ? crypto.randomUUID() : s.grant.split('.')[0];
+    if (!uuid.test(salt)) throw Error('请重新开启自动连接');
+    const digest = await fingerprint(s, site, salt);
+    checkIdle(s);
+    if (s.enroll) {
+      // 只有本人点击专用按钮、账号与空白临时页经异步检查后仍未改变才落盘。
+      if (health.connected !== false || health.busy !== false) throw Error('请先检查已有连接');
+      if (grant() !== '' || !emptyPage()) throw Error('授权或页面已改变');
+      GM_setValue(grantKey, digest);
+      s.grant = digest;
+      s.enroll = false;
+      updateSwitch();
+    }
+    if (s.grant !== digest || !live(s)) throw Error('账号或本机托管授权不匹配');
+    s.site = site;
+    if (s.epoch && s.epoch !== epoch) {
+      s.id = crypto.randomUUID();
+      s.lastId = 0;
+    }
+    s.epoch = epoch;
   }
 
   let session;
@@ -300,9 +400,17 @@
   function post(s, behaviour, fields = {}) {
     return request('POST', 'message', { behaviour, ...fields, tabId: s.id, href: location.origin + s.account });
   }
-  function live(s) { return s === session && s.account === account(); }
+  function authorized(s) {
+    return s.account === account() && (!s.auto || (s.grant === grant() && s.identity === identity()));
+  }
+  function live(s) { return s === session && authorized(s); }
   function stop(s) {
-    if (s.turn?.sent && s.account === account()) composerButton(stopLabel)?.click();
+    if (s.turn?.sent && s.turn.path === location.pathname && authorized(s) && temporary() &&
+        (!s.turn.query || s.turn.query === lastQuery())) {
+      composerButton(stopLabel)?.click();
+      if (s.auto && session === s) s.page = pageAnchor();
+    }
+    s.working = false;
     s.turn = null;
     s.completedPath = null;
     s.spec = '';
@@ -311,9 +419,11 @@
   function disconnect(s, reason) {
     if (session !== s) return;
     session = null;
+    if (s.working) reason += ' · 本轮结果未确认，未自动重发';
     stop(s);
     show(reason + ' · 点击连接');
-    post(s, 'disconnect').catch(() => {});
+    if (s.polled && !s.claiming) post(s, 'disconnect').catch(() => {});
+    s.release?.();
   }
 
   async function waitFor(s, find, error, turn = null) {
@@ -477,14 +587,25 @@
     if (ready !== true) ready.click();
     await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
     check();
+    if (s.auto) {
+      s.used = false;
+      s.page = null;
+    }
   }
 
   async function monitor(s, turn) {
     let last = '', emitted = '', changedAt = Date.now(), sawStop = false, sawCodeControls = false;
     while (live(s) && s.turn === turn) {
+      if (s.auto) {
+        const query = lastQuery();
+        if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
+        if (query !== turn.previousQuery) turn.query = query;
+        if (hasAttachment()) throw Error('检测到附件');
+      }
       if (location.pathname !== turn.path) {
         // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-        if (turn.path.replace(/\/$/, '') !== s.account || !temporary()) throw Error('对话页面已切换');
+        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || (s.auto && !turn.query))
+          throw Error('对话页面已切换');
         turn.path = location.pathname;
       }
       const current = response(turn.before);
@@ -512,11 +633,14 @@
           emitted = prefix;
         }
         if (complete && live(s) && s.turn === turn) {
+          // 回执等待期间即使网址没变，也不能把后来替换的对话记成已用的页。
+          if (s.auto) s.page = pageAnchor();
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
           s.completedPath = turn.path;
           s.completedModel = turn.target || s.model;
+          s.working = false;
           s.turn = null;
           return;
         }
@@ -543,15 +667,16 @@
     const input = editor();
     checkModel(expected, input);
     const plain = text.replace(/\r\n?/g, '\n');
-    const readBack = write(expected, input, plain);
+    const readBack = write(s, expected, input, plain);
     const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
     if (!live(s) || s.turn !== turn) return;
-    if (!temporary() || location.pathname !== path) throw Error('已离开临时对话，未发送');
+    if (!temporary() || location.pathname !== path || !samePage(s)) throw Error('已离开临时对话，未发送');
     if (editor() !== input) throw Error('输入框已切换，未发送');
     checkModel(expected, input);
     if (hasAttachment()) throw Error('输入框出现附件，未发送');
     if (readBack() !== plain) throw Error('输入框文字或换行已变化，未发送');
     turn.before = snapshot();
+    if (s.auto) turn.previousQuery = lastQuery();
     turn.path = location.pathname;
     turn.sent = true;
     s.used = true;
@@ -570,6 +695,8 @@
       return;
     }
     if (s.turn) throw Error('上一轮尚未结束');
+    if (s.auto) checkIdle(s);
+    s.working = true;
     switch (name) {
       case 'new_chat':
         s.completedPath = null;
@@ -609,14 +736,45 @@
   }
 
   async function poll(s) {
-    let claim = true;
+    let claim = true, delay = 1000;
     while (live(s)) {
-      const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account, coda: '1', models: '1', reply: '1', claim: claim ? '1' : '0' });
-      const batch = await request('GET', 'poll?' + params);
+      if (s.auto && !s.turn) checkIdle(s);
+      let batch;
+      try {
+        if (s.auto && claim) await handshake(s);
+        if (!live(s)) break;
+        const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account,
+          coda: s.auto ? '2' : '1', models: '1', reply: '1', claim: claim ? '1' : '0' });
+        if (s.auto) params.set('epoch', s.epoch);
+        s.polled = true;
+        s.claiming = claim;
+        try { batch = await request('GET', 'poll?' + params); }
+        finally {
+          s.claiming = false;
+          // 登记在网关生效前点了断开，等该请求结束再释放，避免留下没有轮询者的连接。
+          if (claim && session !== s) post(s, 'disconnect').catch(() => {});
+        }
+        if (s.auto && batch.reconnect === true) throw Object.assign(Error('网关已重启'), { offline: true });
+      } catch (error) {
+        // 只重试空闲连接。任何命令、回执或网页生成一经开始，结果不明就停下。
+        if (!error.offline || !s.grant || !live(s) || s.working) throw error;
+        checkIdle(s);
+        show('等待本机网关 · 点击断开');
+        claim = true;
+        await sleep(delay);
+        delay = Math.min(delay * 2, 15000);
+        continue;
+      }
       if (!live(s)) break;
       if (batch.replaced) return disconnect(s, '另一标签已连接');
+      if (batch.interrupted) return disconnect(s, '上轮结果未确认，未自动重发');
+      if (s.auto && !s.turn) checkIdle(s);
+      if (s.auto && (claim || batch.commands) && batch.site !== s.site) throw Error('本机托管授权不匹配');
+      if (s.auto && claim && (batch.connected !== true || batch.commands))
+        throw Error('未确认本机网关连接');
       if (claim) show('Bridge active · 点击断开', true);
       claim = false;
+      delay = 1000;
       for (const action of batch.commands || []) {
         if (!live(s)) break;
         try { await command(s, action); }
@@ -624,21 +782,89 @@
       }
       await sleep(300);
     }
-    disconnect(s, '账号或页面已更改');
+    disconnect(s, '账号、页面或授权已更改');
+  }
+
+  function connect(auto, enroll = false) {
+    if (session) return;
+    if (!account() || !temporary() || !empty(editor()) || (auto ? !emptyPage() : !blank()))
+      return show('请先打开空白临时对话 · 点击连接');
+    const model = selectedModel(editor());
+    if (!model) return show('无法确认网页模型档位，请核对后再连接');
+    const profile = auto && identity();
+    if (auto && !profile) return show('无法确认当前 Google 账号');
+    const saved = auto && grant();
+    if (auto && (typeof saved !== 'string' || (enroll ? saved !== '' : !saved))) return show('请核对自动连接授权');
+    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '',
+      auto, enroll, identity: profile, grant: saved };
+    show('连接中…');
+    const failed = error => disconnect(s, error.message);
+    // 网关重启时也为原标签保留优先权。不同浏览器间的互斥由网关裁定。
+    if (auto && navigator.locks) {
+      navigator.locks.request('coda-gemini-bridge', { ifAvailable: true }, lock => {
+        if (!lock) return disconnect(s, '另一标签已连接');
+        if (session !== s) return;
+        return new Promise(resolve => {
+          s.release = resolve;
+          poll(s).catch(failed);
+        });
+      }).catch(failed);
+    } else poll(s).catch(failed);
+  }
+
+  const autoButton = canPair && document.createElement('button');
+  function updateSwitch() {
+    if (canPair) autoButton.textContent = grant() ? '关闭自动连接' : '为本账号开启自动连接';
+  }
+  function revoke() {
+    if (session) disconnect(session, '已断开');
+    if (canPair) {
+      try { GM_setValue(grantKey, ''); }
+      catch { return show('未能关闭自动连接，请停用脚本'); }
+      updateSwitch();
+      if (grant() !== '') show('未能关闭自动连接，请停用脚本');
+    }
+  }
+  // Gemini 可能在用户脚本启动后才挂载编辑器或进入临时对话。仅在已授权时等候。
+  let waiting = false;
+  function watchPage() {
+    if (waiting || session || !grant()) return;
+    if (emptyPage() && identity()) return connect(true);
+    waiting = true;
+    setTimeout(() => { waiting = false; watchPage(); }, 1500);
   }
 
   show('连接 Coda · Use this tab as bridge');
   document.body.append(button);
   button.addEventListener('click', event => {
     if (!event.isTrusted) return;
-    if (session) return disconnect(session, '已断开');
-    if (!account() || !temporary() || !blank() || !editor() || editor().innerText.trim())
-      return show('请先打开空白临时对话 · 点击连接');
-    const model = selectedModel(editor());
-    if (!model) return show('无法确认网页模型档位，请核对后再连接');
-    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '' };
-    show('连接中…');
-    poll(s).catch(error => disconnect(s, error.message));
+    if (session) return revoke();
+    connect(Boolean(grant()));
   });
+  if (canPair) {
+    autoButton.type = 'button';
+    autoButton.style.cssText = button.style.cssText + ';bottom:52px;background:#30343a';
+    updateSwitch();
+    document.body.append(autoButton);
+    autoButton.addEventListener('click', event => {
+      if (!event.isTrusted) return;
+      if (grant()) return revoke();
+      if (grant() !== '') return show('请检查脚本管理器的存储权限');
+      if (session) return show('请先断开手动连接，再开启自动连接');
+      connect(true, true);
+    });
+    GM_addValueChangeListener(grantKey, (_key, _old, value, remote) => {
+      if (!remote) return;
+      if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改');
+      updateSwitch();
+    });
+    for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
+      document.addEventListener(name, event => {
+        if (event.isTrusted && session?.auto && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
+      }, true);
+    }
+    window.addEventListener('pageshow', event => { if (event.persisted) watchPage(); });
+    watchPage();
+  }
   window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
 })();

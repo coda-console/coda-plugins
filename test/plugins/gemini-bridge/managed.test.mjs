@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import manifest from '../../../plugins/gemini-bridge/package.json' with { type: 'json' };
 import { activate, deactivate } from '../../../plugins/gemini-bridge/main.mjs';
+import { installation } from '../../../plugins/gemini-bridge/scripts/connection.mjs';
 import { prepare, revision } from '../../../plugins/gemini-bridge/scripts/source.mjs';
 
 test('安装仅下载固定提交，不接受跳转或校验失败的网页桥', async t => {
@@ -27,6 +28,26 @@ function fakeChild() {
     kill() { this.stdout.end(); this.stderr.end(); exit.resolve({ code: 1 }); },
   };
 }
+
+test('托管插件换代不撤销自动连接，关闭托管再启用需要重新配对', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'managed-binding-'));
+  let change;
+  const on = { 'gemini-bridge.managed': true };
+  const coda = {
+    plugin: { state }, spawn: fakeChild,
+    settings: { get: async () => on, onChange(cb) { change = cb; return { dispose() {} }; } },
+    modelServices: { registerLocal() { return { dispose() {} }; } },
+  };
+  t.after(async () => { await deactivate(); await rm(state, { recursive: true, force: true }); });
+  await activate(coda);
+  const first = await installation(state);
+  await deactivate();
+  await activate(coda);
+  assert.equal(await installation(state), first);
+  await change({ 'gemini-bridge.managed': false });
+  await change(on);
+  assert.notEqual(await installation(state), first);
+});
 
 test('托管模式优先，异常退出后恢复，切回外置或停用后不再重启', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
