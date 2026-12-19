@@ -1,10 +1,65 @@
 # 封装助手首次跨根选路联验（coda-env#162）
 
-**按本批 backend 候选（生产发现试点第一段），正式 loader 与发布清单的 friends 工作进程在 D≠C、A≠B 和 D=C、A=B 两种拓扑上都跑通了 discovery/1：默认无启用行时 locate 为空集、无提示的 discover 不向 A 开流；A 的机主经原账逐条启用一行后，D 定位到该提示并经 C、B 发现到 A 的候选，locate 对 A 零开流。生产已接缝、默认关闭、逐条启用，use 仍关闭。** 隔离回环另验证了 D=C 和 D≠C 两向无授权选路、locate 封套止于 B、discover 的提示门禁和各跳拒绝路径。 按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和 [协议 PR #147 合入版](https://github.com/coda-console/coda-protocol/blob/c88207228a939bc8737ffec33fb20956f1bba581/docs/friend-packaged-access-v1.md)，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。另在四机回环中用同进程交接验证了 B 到 A 的本人发现。未验证实体双机。
+**按本批候选（backend `9151e52ab`、plugins `7ac740df`，协议 6.79.0 的 `discovery/2`），正式 loader 与发布清单的 friends 工作进程在 D≠C、A≠B 和 D=C、A=B 两种拓扑上都跑通了按需发现：没有启用行时 locate 回空的 Gathered，discover 由 A 判为 `unconfirmed`；A 的机主经原账逐条启用一行后，locate 回 A 签的 Located，discover 回 A 签的列表。提示层已删除：启用、关闭、撤权不向任何网关发东西，A 全程不主动开流。生产已接缝、默认关闭、逐条启用，use 仍关闭。** 隔离回环另验证了 D=C 和 D≠C 两向无授权选路、locate 封套经 B 原样交给候选持有机、discover 由 A 裁决和各跳拒绝路径。按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和协议 6.79.0 的正本，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。未验证实体双机。
 
 ## 复现
 
 ### 当前交付归档复跑
+
+从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含本批 backend 候选提交 `9151e52ab`（删除提示层、改为按需发现）的 backend Git 仓根。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.79.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
+
+```sh
+(
+  set -eo pipefail
+  d=$(mktemp -d)
+  trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
+  mkdir "$d/run" "$d/legacy"
+  git -C "$BACKEND" archive 9151e52abd09bc8eafe5f0c6858b25ce58f19201 backend | tar -x -C "$d"
+  git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
+    tar -x -C "$d/legacy" --strip-components=2
+  git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
+  cp "$d/run/package.json" "$d/run/package-lock.json" "$d/"
+  for dir in "$d" "$d/legacy" "$d/backend" "$d/run" "$d/run/plugins/friends"; do
+    (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+  done
+  chmod -R a-w "$d/node_modules" "$d/backend"
+  cd "$d/run"
+  export CODA_PACKAGED_ARCHIVE="$d" TMPDIR=/tmp
+  node --test --test-timeout=280000 test/plugins/friends/packaged-cross-root.mjs
+  node --import ./test/coda-view-loader.mjs --test test/plugins/friends/{packaged-address,packaged-receiver,gateway,outbox,main,friends,friend-graph,friend-graph-sync,session-read,route-startup}.test.mjs
+  node --import ./test/coda-view-loader.mjs --test --test-name-pattern='scan|QR code|封装助手' test/plugins/friends/view-page.test.mjs
+  (cd "$d/backend" && node test/runner.mjs --test-name-pattern='ordinary scan' test/access-grants.test.mjs)
+  # 宿主自带的四机用例加载本次 friends 原样模块。
+  mkdir -p "$d/plugins/friends"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$d/plugins/friends/"
+  (cd "$d/backend" && CODA_TEST_PACKAGED_PROTOCOL="$d/node_modules/@coda-console/protocol" CODA_TEST_PACKAGED_PLUGINS="$d" \
+    node test/runner.mjs --test-name-pattern='native start-discovery relays the original Forward|mutual discovery from a native route to the provider|discovery route from native D|holder management sends no discovery traffic' test/friend-four-machine.test.mjs)
+  (cd "$d/backend" && CODA_TEST_PACKAGED_PROTOCOL="$d/node_modules/@coda-console/protocol" \
+    node test/runner.mjs --test-name-pattern='holder|a delegation, a bare request' test/packaged-ingress.test.mjs)
+  # 另开向量副本，只有这里额外导出 graphSync。
+  v="$d/vectors"
+  mkdir -p "$v/plugins/friends" "$v/test/plugins/friends"
+  cp -R "$d/backend" "$v/"
+  chmod -R u+w "$v"
+  cp -R plugins/friends/{lib,main.mjs,packaged.mjs,package.json} "$v/plugins/friends/"
+  printf '\nexport { graphSync };\n' >> "$v/plugins/friends/main.mjs"
+  cp -R "$v/plugins/friends" "$v/plugins/receiver"
+  cp test/plugins/friends/packaged-discovery.mjs "$v/test/plugins/friends/"
+  (cd "$v" && node --test test/plugins/friends/packaged-discovery.mjs)
+)
+```
+
+**装配边界**。仓根、friends 和归档 backend 都按锁从 npm 解析 6.79.0。正式 loader 两例在四台（D≠C、A≠B，另有 P 的第二台持有机 X）与两台（D=C、A=B）上都用归档 backend 的正式 loader，C、B、A、X 跑发布清单的 friends 工作进程，宿主的成员证书、持续来历、好友轮次、目录读取和持有机核账全用生产来源，没有替身。夹具只有合成身份、状态层节点和 A 上的封装 Agent 插件。其余各例仍是隔离装配，用来锁住单跳拒绝路径。
+
+**结果**。Node 24.21.0，按上述命令一次跑完，退出 0，各段均无失败和跳过。
+
+- **独立进程跨根**。全文件 16 例全过。正式 loader 两种拓扑：默认关闭时 locate 回空的 Gathered、discover 由 A 判为 `unconfirmed`（A 都受理了一次）；A 的机主用 R 签的请求开不了，用 P 签、带 A 自己图谱里的双签事实开一行后，locate 当场回 A 签的 Located（机钥与证书即 A 的），discover 回该行的授权 ID、代次与展示名。A≠B 时 X 没有任何行：每次 locate 都问到 X（X 的 accept-discovery 各进一次），X 从不出现在 Gathered 里；指名 X 的 discover 回 `unconfirmed`，正文里没有 X 的机钥；以 X 为 B 的 locate、discover 在到达 X 之前被拒，X 不消费证明。冷切排空：A 关闸时 manage 开行被拒、原账不变；B 转送中的 locate 停在 A 时关 B 的闸，`waitDrained` 300 毫秒内未排空，新的 locate 在转送任何东西之前被拒，放行后原 locate 写完 200、带 1 份 Located，随后 `waitDrained` 与 `stillClear` 才是 `{ ok: true }`。杀掉 A 的插件宿主进程（不改任何记录），A≠B 时恢复前 locate 已不返回 A；下一代清掉上一代留下的网关记录、重新登记后，A 照常签 Located，原账修订不变。锁定模型暂时从目录消失时 A 不签、discover 为 `unconfirmed`，模型恢复后不经其他事件照常签。同一 locate、discover 重放均被拒，不再到 A。D 入口拒绝别的根签的人证和篡改签名的请求。关闭这一行后 locate 回空、discover 为 `unconfirmed`。整例 A 的 `crossing.openStream` 与好友 `openStream` 均为 0 次。不装 friends 的持有机：机主开行回 403 与「本机未安装 friends，暂时无法开启好友封装授权」，原账不写、零开流。独立工作进程那例：D 的 discover 封套经 C、B 原样到 A，A 解码的正是 C 发出的字节，按本机机钥消费后无行可签，D 收到 409 `unconfirmed`；封禁 D、关轮时 A 在消费前拒绝，无行时在消费后拒绝，对 D 都是 `unconfirmed`。隔离环境的 locate 到 B 后 `checkArrival` 通过、B 不消费证明，本空间没有候选持有机，D 收到空的 Gathered。登记的五流中只有 `select` 进处理逻辑（无证据报 `forbidden`），其余四条报 `unsupported`。地址候选的取消由探针监听信号判断：Node 24 下未被监听的组合信号只惰性读源，轮次信号被回收后会一直读到未取消。
+- **宿主四机（本批 backend 候选）**。定向 7 例全过。B=A 与 A≠B 两种拓扑的按需发现：locate 与 discover 都以原封套到 A，A 按本机机钥消费、只对开着的行签答，B 不消费；B 首次遇到 A 时以 provider 角色向 A 的 `select` 互认一次，此后不再；同一 R 的第二个 locate 在第一个等 A 时回 `limit`，A 收不到；重放只得到空的 Gathered 或 `unconfirmed`；封禁 D、断流、写回前封 D、登记换代、篡改 Gathered 均按原边界处理。持有机管理计数两例：启用、关闭、撤权、换证、目录变化、关轮以及把时钟推过数小时，A、B 的跨机开流、好友开流、工作进程交接、证明消费均为 0，由封装模块排下的定时器为 0。
+- **持有机入口**。packaged-ingress 定向 12 例全过，含新增的 A 只对开着的行签 Located。
+- **两端向量**。packaged-discovery 14 例全过，含 B 的登记不接手任何发现：locate、discover 封套与退役样本在四条非 select 流上一律 `unsupported`，在 select 上即使带入站证据也 `forbidden`。
+- **其余**。好友定向 231 例、页面扫码与封装助手定向 32 例、ordinary scan 1 例全过。仅 C 旧、仅 B 旧、双旧三组仍用历史锁 6.72.0，登记报 unsupported。
+
+### 宿主 52714793 归档复跑（历史，生产发现试点第一段 discovery/1）
 
 从插件仓根用 Node 24 和 zsh 运行。`BACKEND` 指向含**本批 backend 候选**提交 `52714793f`（生产发现试点第一段与三轮评审修复）的 backend Git 仓根（合并时会变成 squash 提交）。仓根测试、friends 和归档 backend 各自按锁安装 npm 正式包 `@coda-console/protocol@6.78.0`。只取插件起点的两个清单文件在独立目录安装历史对照 6.72.0，不运行旧插件代码。
 
