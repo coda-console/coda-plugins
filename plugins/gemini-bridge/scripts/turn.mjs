@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { messageText } from './session.mjs';
 
 // 网关同时只允许一个网页轮次。取消后立即封住该轮的写入，即使网页还没轮询到停止命令。
 export class Turns {
@@ -31,25 +32,32 @@ export class Turns {
 const end = '【END_RESPONSE】';
 export const invalidRequest = '网页工具请求格式无效，本批工具未执行。';
 
-// 首轮把对话作为待转换的数据。续轮只带新增内容，工具结果保留原 ID。
-function plan({ messages, prompt, isContinuation, schema }, id) {
-  const input = isContinuation ? prompt : messages.map(({ role, content, tool_call_id, tool_calls }) => ({
-    role, content: Array.isArray(content) ? content.map(p => p.text).join('') : content,
-    tool_call_id, tool_calls: tool_calls?.map(({ id, function: fn }) => ({ id, name: fn.name, arguments: fn.arguments })),
-  }));
-  const result = messages.at(-1).role === 'tool';
-  return [
-    result ? 'Pi has returned the requested data. Use this result to answer the original task in the requested format.'
-      : 'Translate the task in INPUT into a JSON work order for a separate local application named Pi.',
-    'The catalog describes operations Pi can perform on the user’s computer. You only write text. You need no access to those operations and must never invent their results.',
-    'PI CATALOG', schema, 'INPUT', JSON.stringify(input),
-    'If an operation is needed, encode it for Pi using the exact name and JSON arguments from the task and catalog. Return only this JSON object on one line, pi_request first, without Markdown or explanation. Replace the placeholders. Pi will execute the request and supply the result in the next turn.',
-    // 网页在读取前会渲染 Markdown。用 JSON 自带的 Unicode 转义，避免引号和反斜杠被二次解释。
-    String.raw`Inside JSON strings use ONLY \uXXXX escapes. Encode a literal double quote as \u0022, backslash as \u005c, newline as \u000a, tab as \u0009. Encode Markdown punctuation that would cause formatting too (e.g. backtick \u0060, asterisk \u002a, less-than \u003c, ampersand \u0026). Keep normal JSON delimiter quotes. Example value: "find \u0022a|b\u0022 C:\u005ctmp".`,
-    '{"pi_request":"' + id + '","calls":[{"name":"<operation>","arguments":{}}]}',
-    result ? 'If the result completes the task, return only the requested answer. Do not request the same operation again.'
-      : 'If the task needs no operation, answer it directly. You may use Markdown for ordinary answers only.',
-  ].join('\n');
+// 网页只有一个文本框。保留消息原文，只给多角色上下文和结构化的调用记录加边界。
+function inputText(messages, schema, id) {
+  if (messages.length === 1 && messages[0].role === 'user') {
+    const text = messageText(messages[0].content);
+    if (!text.trim()) throw Error('网页请求正文为空');
+    if (!id) return text;
+  }
+  const parts = [];
+  if (id) {
+    parts.push([
+      'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
+      '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
+      // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
+      String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
+      '[TOOLS]:', schema,
+    ].join('\n'));
+  }
+  for (const { role, content, tool_call_id, tool_calls } of messages) {
+    const label = role === 'tool' ? 'TOOL_RESULT (' + tool_call_id + ')' : role.toUpperCase();
+    parts.push('[' + label + ']:\n' + messageText(content));
+    if (tool_calls?.length) {
+      const calls = tool_calls.map(({ id, function: fn }) => ({ id, name: fn.name, arguments: fn.arguments }));
+      parts.push('[TOOL_CALLS]:\n' + JSON.stringify(calls));
+    }
+  }
+  return parts.join('\n\n');
 }
 
 const exactKeys = (item, a, b) => item && Object.hasOwn(item, a) && Object.hasOwn(item, b) && Object.keys(item).length === 2;
@@ -90,13 +98,11 @@ function requests(text, id) {
   });
 }
 
-export async function runTurn(run, options) {
-  const { prompt, files, schema, abortState, emitContent } = options;
+export async function runTurn(run, { messages, schema, abortState, emitContent }) {
   const id = schema && randomUUID().slice(0, 8);
-  // 工具轮使用独立格式，不把上游的工具说明或附件提示混进用户任务。
-  const promptText = id ? plan(options, id) : prompt;
+  const promptText = inputText(messages, schema, id);
   let emitted = '', pending = '';
-  const final = await run({ promptText, files: id ? [] : files, thinkingLevel: 'off', abortState, maxRetries: 0,
+  const final = await run({ promptText, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
     onCleanDelta(delta) {
       pending += delta;
       // 可能是结构化请求时等完整回复。普通回复仍实时发送，保留可能被分块的尾标记。
