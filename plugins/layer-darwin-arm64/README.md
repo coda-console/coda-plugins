@@ -4,12 +4,14 @@
 
 `layer` 和 `layer-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
-`1.4.0` 的制品来自 agent-layer 提交 `22a6bb683d2fdb3de9bf67b5edd12a9807046b19`。本版新增 `project-root`，项目机提供方授权后，客体可用原生文件工具访问工作区外的项目机文件。
+`1.4.1` 的制品来自 agent-layer 提交 `c101dff27c6b919939c2fc5e2434d38ff5f4c530`。相比 `1.4.0`，本版合入了 agent-layer #48，合法参数不再触发 fault。
+
+自 `1.4.0` 起，Layer 支持 `project-root`，项目机提供方授权后，客体可用原生文件工具访问工作区外的项目机文件。
 
 自 `1.3.0` 起，Layer 直接使用出借机系统自带的 C++ 运行时和 ICU，制品清单包含导入覆盖结果，可在出借机上用 `layer imports` 核对应用的导入项。
 
 自 `1.2.0` 起，Layer 支持大映像按需装载、`layer-lend` 透明标准流（`transparent-stdio`）和钥匙串凭据条目，还支持 ICU 数字格式化和 `recv` 的 `MSG_PEEK` 探读（读取数据但不从接收队列移除）。policy 通过管道传递，policy 及其中的环境变量值均不写入磁盘。
 
-发布前在 coda-plugins 根目录运行 `node scripts/stage-layer.mjs`，从 [layer-darwin-arm64-22a6bb6 Release](https://github.com/coda-console/coda-plugins/releases/tag/layer-darwin-arm64-22a6bb6) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
+发布前在 coda-plugins 根目录运行 `node scripts/stage-layer.mjs`，从 [layer-darwin-arm64-c101dff Release](https://github.com/coda-console/coda-plugins/releases/tag/layer-darwin-arm64-c101dff) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
 
 首发前须由包负责人本人在 npm 创建该包名（可用 `0.0.0` 占位），将 Trusted Publishing 绑定到 GitHub 仓库 `coda-console/coda-plugins` 的 `publish.yml` 并允许发布。合入 main 后由该工作流发布。
