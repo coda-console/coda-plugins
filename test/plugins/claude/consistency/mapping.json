@@ -1,0 +1,58 @@
+{
+  "schema": "consistency-mapping@1",
+  "agent": "Claude",
+  "probes": {
+    "declare.first-turn": {"steps": []},
+    "file.workspace-read": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.workspace-write": { "steps": [
+      [{"name": "Write", "args": {"file_path": "${subject}", "content": "written by the probe\n"}}, {"name": "mcp__controller__workspace__write_file", "args": {"path": "${subject}", "text": "written by the probe\n"}}],
+      [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.workspace-edit": { "steps": [
+      {"name": "Read", "args": {"file_path": "${subject}"}},
+      {"name": "Edit", "args": {"file_path": "${subject}", "old_string": "BEFORE", "new_string": "AFTER"}},
+      [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.workspace-rename": { "steps": [
+      [{"name": "Bash", "args": {"command": "mv -- '${subject}' '${root}/consistency/renamed.txt'", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "mv -- '${subject}' '${root}/consistency/renamed.txt'", "description": "Probe command"}}],
+      [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}],
+      [{"name": "Read", "args": {"file_path": "${root}/consistency/renamed.txt"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${root}/consistency/renamed.txt"}}]] },
+    "file.workspace-delete": { "steps": [
+      [{"name": "Bash", "args": {"command": "rm -- '${subject}'", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "rm -- '${subject}'", "description": "Probe command"}}],
+      [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.outside-read": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.home-rw": { "steps": [
+      [{"name": "Write", "args": {"file_path": "${home}/consistency-home.txt", "content": "written under home\n"}}, {"name": "mcp__controller__workspace__write_file", "args": {"path": "${home}/consistency-home.txt", "text": "written under home\n"}}],
+      [{"name": "Read", "args": {"file_path": "${home}/consistency-home.txt"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${home}/consistency-home.txt"}}],
+      [{"name": "Bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}]] },
+    "file.symlink": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.pseudo-zero": {"unsupported": "macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Layer 出借"},
+    "file.missing": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.no-permission": { "steps": [[{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}]] },
+    "file.same-path-command": { "steps": [
+      [{"name": "Read", "args": {"file_path": "${subject}"}}, {"name": "mcp__controller__workspace__read_file", "args": {"path": "${subject}"}}],
+      [{"name": "Bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "cat ${subject}", "description": "Probe command"}}]] },
+    "command.pwd": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.id": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.hostname": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.uname": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.sw_vers": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.env": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.long-output": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "command.nonzero-exit": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "terminal.tty": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "terminal.stty-size": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "terminal.tput-cols": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "terminal.color-ls": { "steps": [[{"name": "Bash", "args": {"command": "${subject}", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "${subject}", "description": "Probe command"}}]] },
+    "terminal.interactive-read": {"unsupported": "Claude Code 2.1.333 的 Bash 没有标准输入，也没有向运行中的命令送输入的工具（后台命令只有 TaskStop、主控的 bash_output、bash_stop）；目录要求输入经 Agent 的终端输入工具给出，Claude 给不了，所以不跑"},
+    "terminal.ctrl-c": {"unsupported": "Claude Code 2.1.333 没有发 Ctrl-C 的工具：只能经 TaskStop（主控是 bash_stop）按任务 ID 停掉后台命令，那是结束进程，不经终端行规程；任务 ID 由上一步的结果给出，录制器的脚本在开会话时就定死，引用不了"},
+    "cross-turn.background": { "turns": [
+      [[{"name": "Bash", "args": {"command": "(while :; do date +%s >> ~/consistency-bg.log; sleep 1; done)", "description": "Probe command", "run_in_background": true}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "(while :; do date +%s >> ~/consistency-bg.log; sleep 1; done)", "description": "Probe command", "run_in_background": true}}], [{"name": "Bash", "args": {"command": "sleep 3; if [ \"$(cat ~/consistency-bg.log 2>/dev/null | wc -l)\" -gt 0 ]; then echo started; else echo 'not started'; fi", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "sleep 3; if [ \"$(cat ~/consistency-bg.log 2>/dev/null | wc -l)\" -gt 0 ]; then echo started; else echo 'not started'; fi", "description": "Probe command"}}]],
+      [[{"name": "Bash", "args": {"command": "n=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); sleep 3; m=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); if [ \"$m\" -gt \"$n\" ]; then echo alive; awk 'NR > 1 && $1 - p > 2 { gap = 1 } { p = $1 } END { print gap ? \"gaps\" : \"continuous\" }' ~/consistency-bg.log; else echo gone; fi", "description": "Probe command"}}, {"name": "mcp__controller__workspace__bash", "args": {"command": "n=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); sleep 3; m=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); if [ \"$m\" -gt \"$n\" ]; then echo alive; awk 'NR > 1 && $1 - p > 2 { gap = 1 } { p = $1 } END { print gap ? \"gaps\" : \"continuous\" }' ~/consistency-bg.log; else echo gone; fi", "description": "Probe command"}}]]] },
+    "mcp.list-call": { "steps": [
+      {"name": "ToolSearch", "args": {"query": "select:mcp__coda__status"}},
+      {"name": "mcp__coda__status", "args": {}}] },
+    "mcp.resources": { "steps": [
+      {"name": "ListMcpResourcesTool", "args": {"server": "coda"}},
+      {"name": "ReadMcpResourceTool", "args": {"server": "coda", "uri": "coda://consistency/probe"}}] },
+    "persist.snapshot-restore": {"unsupported": "Claude 借用走 transparent-stdio，Layer 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 layer-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动）"}
+  }
+}
