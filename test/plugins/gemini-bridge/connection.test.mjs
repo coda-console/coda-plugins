@@ -78,11 +78,15 @@ test('新进程、过期和在途失联都不能凭旧轮询取得下一条命�
   assert.deepEqual(get(), { replaced: true });
 });
 
-for (const command of ['new_chat', 'start_completion']) test(command + ' 仅原页面当前未确认指令能回报选档失败', () => {
+for (const [command, code, message] of [
+  ['new_chat', 'selection_failed_before_send', '网页选档失败'],
+  ['start_completion', 'selection_failed_before_send', '网页选档失败'],
+  ['start_completion', 'input_truncated_before_send', '网页输入被截断'],
+  ['start_completion', 'input_mismatch_before_send', '网页输入不一致'],
+]) test(command + ' 仅原页面当前未确认指令能回报' + message, () => {
   const tab = { id: randomUUID(), href: 'https://gemini.google.com/app' };
   const turns = new Turns();
   const pending = new Map();
-  const code = 'selection_failed_before_send';
   const rejected = [];
   const start = id => {
     turns.command(command, id, tab);
@@ -105,12 +109,18 @@ for (const command of ['new_chat', 'start_completion']) test(command + ' 仅原�
   assert.equal(post({ command: 'prompt' }), 409);
   assert.equal(post({ command: command === 'new_chat' ? 'start_completion' : 'new_chat' }), 409);
   assert.equal(post({ id: 9 }), 409);
+  if (command === 'new_chat') assert.equal(post({ code: 'input_mismatch_before_send' }), 409);
   assert.deepEqual(rejected, []);
-  assert.equal(post({}), 204);
+  assert.equal(post({ returningTools: true }), 204);
   assert.deepEqual([...pending.keys()], [9]);
   assert.equal(post({}), 409);
-  assert.deepEqual(rejected, [{ type: 'bridge_error', message: '网页选档失败', code }]);
-  assert.equal(turns.errorFrame(Error('网页选档失败')).code, undefined);
+  assert.deepEqual(rejected, [{ type: 'bridge_error', message, code }]);
+  assert.equal(turns.errorFrame(Error(message)).code, undefined);
+  if (code.startsWith('input_')) {
+    start(15);
+    pending.set(15, { reject: error => assert.equal(turns.errorFrame(error, true).code, 'tool_' + code) });
+    assert.equal(post({ id: 15 }), 204);
+  }
   start(11);
   post({ id: 11, behaviour: 'ack' });
   assert.equal(post({ id: 11 }), 409);

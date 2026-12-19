@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.14
+// @version      0.2.15
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -235,22 +235,68 @@
   }
 
   // 只看空编辑器的结构，不取草稿内容。空格、附件和不认识的节点都不当作占位符。
-  function empty(input) {
-    if (!input || hasAttachment()) return false;
+  function placeholder(input) {
     let nodes = input.childNodes;
     if (nodes.length === 1 && nodes[0].localName === 'p') nodes = nodes[0].childNodes;
     return !nodes.length || (nodes.length === 1 && nodes[0].localName === 'br');
+  }
+
+  function empty(input) {
+    return input && !hasAttachment() && placeholder(input);
   }
 
   function ensureEmpty(input) {
     if (!empty(input)) throw Error('请先检查草稿或附件，未发送');
   }
 
-  function write(s, expected, input, text) {
+  class InputError extends Error {
+    constructor(truncated = false) {
+      super(truncated ? '网页输入被截断' : '输入框文字或换行不一致');
+      this.truncated = truncated;
+    }
+  }
+
+  // Lexical 把原始换行保存在文本节点里，自动链接与文字并列。只读链接文字，不用 href。
+  function lexicalText(input) {
+    const p = input.firstChild;
+    if (input.childNodes.length !== 1 || p.localName !== 'p' || !p.isContentEditable || !visible(p))
+      throw new InputError();
+    for (const part of p.childNodes) {
+      if (part.nodeType !== 1 || !part.matches('span[data-lexical-text], a') ||
+          !part.isContentEditable || !visible(part) ||
+          part.childNodes.length !== 1 || part.firstChild.nodeType !== 3) throw new InputError();
+    }
+    const text = p.textContent;
+    if (text !== input.innerText) throw new InputError();
+    return text;
+  }
+
+  // innerText 会折叠空格并略过隐藏内容。独立读取文本节点和显式换行，再与显示结果逐字比较。
+  function plainText(input) {
+    function part(node) {
+      if (node.nodeType === 3) return node.nodeValue;
+      if (node.localName === 'br' && visible(node)) return '\n';
+      throw new InputError();
+    }
+    const first = input.childNodes[0].localName;
+    const blocks = first === 'div' || first === 'p';
+    const text = [...input.childNodes].map(node => {
+      if (!blocks && node.localName !== 'span') return part(node);
+      // 只认同类行块，混合结构不能靠浏览器渲染的段间距猜换行。
+      if ((blocks && node.localName !== first) || node.contentEditable === 'false' || !visible(node))
+        throw new InputError();
+      return [...node.childNodes].map(part).join('');
+    }).join(blocks ? '\n' : '');
+    if (text !== input.innerText) throw new InputError();
+    return text;
+  }
+
+  function write(input, text, check) {
     ensureEmpty(input);
     input.focus();
     // 上一轮发送后 Quill 的根节点可能暂时为空。按逻辑行写段落，不依赖空白占位。
     const paragraphs = input.matches('.ql-editor');
+    const lexical = input.matches('[data-lexical-editor]');
     const content = paragraphs ? document.createDocumentFragment() : document.createElement('span');
     if (paragraphs) {
       for (const line of text.split('\n')) {
@@ -264,25 +310,64 @@
       content.textContent = text;
     }
     // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
-    if (editor() !== input) throw Error('输入框已切换');
+    check();
     ensureEmpty(input);
-    if (!live(s) || !samePage(s)) throw Error('账号或页面已更改，未发送');
-    checkModel(expected, input);
     input.replaceChildren(content);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-    // 输入事件可能重建 Quill 段落。只把独占空段的 br 当占位，不能用
-    // textContent 忽略段内换行或嵌入对象，也不能用 innerText 猜段落间距。
     return () => {
-      if (!paragraphs) return input.innerText;
+      if (input.matches('.ql-editor') !== paragraphs || input.matches('[data-lexical-editor]') !== lexical)
+        throw new InputError();
+      if (!paragraphs) {
+        // 普通编辑器提交前可能只剩空占位。
+        if (placeholder(input)) return undefined;
+        return lexical ? lexicalText(input) : plainText(input);
+      }
+      // Quill 只把独占空段的 br 当占位，空段不能靠猜补。
       const lines = [];
       for (const p of input.childNodes) {
-        if (p.localName !== 'p') throw Error('输入框段落结构已变化，未发送');
+        if (p.localName !== 'p' || !visible(p) || p.contentEditable === 'false') throw new InputError();
         if (p.childNodes.length === 1 && p.firstChild.localName === 'br') lines.push('');
-        else if ([...p.childNodes].every(node => node.nodeType === 3)) lines.push(p.textContent);
-        else throw Error('输入框段落含额外换行或非文本内容，未发送');
+        else {
+          const line = p.textContent;
+          if (!line || line.includes('\n') || ![...p.childNodes].every(node => node.nodeType === 3))
+            throw new InputError();
+          lines.push(line);
+        }
       }
       return lines.join('\n');
     };
+  }
+
+  // 只等最初的空占位。见过真实差异后即使恢复也不发送，短前缀只再观察以确认截断。
+  async function readyToSend(check, readBack, plain) {
+    const settleMs = 400, start = Date.now();
+    let prefix, seenText = false, stableSince;
+    for (let i = 0; i < 75; i++) {
+      check();
+      const send = composerButton(sendLabel);
+      const value = readBack();
+      const now = Date.now();
+      if (prefix !== undefined) {
+        if (value !== prefix) throw new InputError();
+        if (now - stableSince >= settleMs) throw new InputError(true);
+      } else if (value === plain) {
+        seenText = true;
+        if (!send) stableSince = undefined;
+        else {
+          stableSince ??= now;
+          if (now - stableSince >= settleMs) return send;
+        }
+      } else if (value && plain.startsWith(value)) {
+        prefix = value;
+        stableSince = now;
+      } else if (value !== undefined || seenText || now - start >= settleMs) {
+        throw new InputError();
+      }
+      // 同步占位后先核对微任务提交，再按轮询节奏复核。
+      if (i === 0) await Promise.resolve();
+      else await sleep(100);
+    }
+    throw Error('找不到稳定的发送按钮');
   }
 
   function request(method, path, data) {
@@ -403,7 +488,7 @@
     return request('POST', 'message', { behaviour, ...fields, tabId: s.id, href: location.origin + s.account });
   }
   function authorized(s) {
-    return s.account === account() && (!s.auto || (s.grant === grant() && s.identity === identity()));
+    return s.account === account() && (!s.auto || s.grant === grant()) && s.identity === identity();
   }
   function live(s) { return s === session && !s.failing && authorized(s); }
   function stop(s) {
@@ -654,7 +739,8 @@
 
   async function start(s, turn, text) {
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
-    const path = location.pathname;
+    const page = pageAnchor();
+    const { path } = page;
     const expected = turn.target || s.model;
     const current = selectedModel(editor());
     if (turn.toolContinuation && (s.completedPath !== path || s.completedModel !== expected))
@@ -664,20 +750,23 @@
       await selectModel(s, turn, current, expected);
       if (!live(s) || s.turn !== turn) return;
     }
-    if (location.pathname !== path || !temporary() || composerButton(stopLabel))
-      throw Error('对话页面已切换，未发送');
     const input = editor();
-    checkModel(expected, input);
+    const check = () => {
+      if (!live(s) || s.turn !== turn) throw Error('本轮已取消');
+      if (!temporary() || location.pathname !== path || !samePage(s) || composerButton(stopLabel) ||
+          page.query !== lastQuery() || page.last !== replies().at(-1)) throw Error('对话页面已切换');
+      if (editor() !== input) throw Error('输入框已切换');
+      checkModel(expected, input);
+      if (hasAttachment()) throw Error('输入框出现附件');
+    };
+    check();
     const plain = text.replace(/\r\n?/g, '\n');
-    const readBack = write(s, expected, input, plain);
-    const send = await waitFor(s, () => composerButton(sendLabel), '找不到发送按钮', turn);
-    if (!live(s) || s.turn !== turn) return;
-    if (!temporary() || location.pathname !== path || !samePage(s)) throw Error('已离开临时对话，未发送');
-    if (editor() !== input) throw Error('输入框已切换，未发送');
-    checkModel(expected, input);
-    if (hasAttachment()) throw Error('输入框出现附件，未发送');
-    if (readBack() !== plain) throw Error('输入框文字或换行已变化，未发送');
+    const readBack = write(input, plain, check);
+    const send = await readyToSend(check, readBack, plain);
+    check();
     turn.before = snapshot();
+    if (composerButton(sendLabel) !== send) throw Error('发送按钮已变化');
+    if (readBack() !== plain) throw new InputError();
     if (s.auto) turn.previousQuery = lastQuery();
     turn.path = location.pathname;
     turn.sent = true;
@@ -732,18 +821,27 @@
   }
 
   async function fail(s, action, error) {
-    const selection = error instanceof SelectionError && live(s) && (
-      (action.command === 'new_chat' && !s.turn && s.lastId === action.id) ||
-      (action.command === 'start_completion' && s.turn?.id === action.id && !s.turn.sent));
+    const beforeStart = action.command === 'start_completion' && s.turn?.id === action.id && !s.turn.sent;
+    const input = error instanceof InputError && beforeStart && live(s);
+    const selection = error instanceof SelectionError && live(s) &&
+      (beforeStart || (action.command === 'new_chat' && !s.turn && s.lastId === action.id));
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
     const reported = await post(s, 'error', { id: action.id, command: action.command,
-      message: 'Coda browser action failed', code: selection ? 'selection_failed_before_send' : undefined,
+      message: 'Coda browser action failed', code: selection ? 'selection_failed_before_send' :
+        input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
     }).catch(() => null);
     let message = error.message;
-    if (selection && reported && authorized(s)) {
+    if ((selection || input) && reported && authorized(s)) {
       s.working = false;
-      message += '，本次网页消息未发送，请核对档位后重新连接';
+      message += '，本次网页消息未发送';
+      if (selection) message += '，请核对档位后重新连接';
+      else {
+        if (action.returningTools === true || action.toolContinuation === true)
+          message += '。工具已执行，结果未送达网页，请勿重复执行';
+        message += '。请勿手动发送残留内容，核对记录后另开空白临时对话重新连接';
+        if (error.truncated) message += '。请缩短输入或减少上下文';
+      }
     }
     disconnect(s, (s.opening ? '点击新建对话后桥接失败：' : '桥接失败：') + message);
   }
@@ -805,7 +903,7 @@
       return show('请先打开空白临时对话 · 点击连接');
     const model = selectedModel(editor());
     if (!model) return show('无法确认网页模型档位，请核对后再连接');
-    const profile = auto && identity();
+    const profile = identity();
     if (auto && !profile) return show('无法确认当前 Google 账号');
     const saved = auto && grant();
     if (auto && (typeof saved !== 'string' || (enroll ? saved !== '' : !saved))) return show('请核对自动连接授权');
@@ -872,13 +970,13 @@
       if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改');
       updateSwitch();
     });
-    for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
-      document.addEventListener(name, event => {
-        if (event.isTrusted && session?.auto && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
-      }, true);
-    }
     window.addEventListener('pageshow', event => { if (event.persisted) watchPage(); });
     watchPage();
+  }
+  for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
+    document.addEventListener(name, event => {
+      if (event.isTrusted && session && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
+    }, true);
   }
   window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
 })();

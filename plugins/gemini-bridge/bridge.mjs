@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
-import { invalidRequest, selectionCode } from './scripts/turn.mjs';
+import { invalidRequest, mismatchCode, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -51,9 +51,17 @@ function chatBody(input, owner) {
     stream: input.stream !== false });
 }
 
-function checkSelection(error) {
-  if (error?.type === 'bridge_error' && error.code === selectionCode)
+function checkBeforeSend(error) {
+  if (error?.type !== 'bridge_error') return;
+  const { code } = error;
+  if (code === selectionCode)
     throw failure(422, '无法确认网页模型和强度，本次网页消息未发送，请核对档位后重新连接。');
+  const truncated = code === truncatedCode || code === 'tool_' + truncatedCode;
+  if (!truncated && code !== mismatchCode && code !== 'tool_' + mismatchCode) return;
+  const reason = truncated ? '网页输入被截断' : '输入框文字或换行不一致';
+  const tool = code.startsWith('tool_') ? '工具已执行，结果未送达网页，请勿重复执行。' : '';
+  throw failure(422, reason + '，本次网页消息未发送。' + tool +
+    '请勿手动发送残留内容，核对记录后另开空白临时对话重新连接。' + (truncated ? '请缩短输入或减少上下文。' : ''));
 }
 
 // 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
@@ -73,7 +81,7 @@ async function upstream(port, prefix, signal, body, session) {
     // 只透出已知的固定提示，不把上游报错或参数原文交给客户端。
     if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
       const detail = await readJSON(reply).catch(() => null);
-      checkSelection(detail?.error);
+      checkBeforeSend(detail?.error);
       if (detail?.error?.message === invalidRequest) throw failure(422, invalidRequest);
     }
     reply.destroy();
@@ -103,7 +111,7 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
         return res.end(buffered + 'data: [DONE]\n\n');
       }
       const frame = JSON.parse(data);
-      if (beforeContent) checkSelection(frame?.error);
+      if (beforeContent) checkBeforeSend(frame?.error);
       if (frame?.error?.message === invalidRequest) throw failure(422, invalidRequest);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
