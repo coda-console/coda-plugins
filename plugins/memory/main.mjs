@@ -3,7 +3,7 @@
 // 业务都在 lib/service.mjs（只管本机持有的记忆本），不碰文件系统。
 //
 // 门禁：公开工具的第一步（在任何读盘、发现、转发之前）要求调用来自本机（caller.machine 是本机）、直接父是会话（coda/thread@1）、
-//   没有代调的插件、且宿主验签的调用人是本机机主（caller.principal.owner === true）。访客、没有人证、插件页面、别台直接调这条记录，
+//   没有代调的插件。宿主先按权限父链核验机主和工具上限。插件页面、别台直接调这条记录，
 //   一律 forbidden（effects: none），不透露任何名字存不存在。
 // 发现：别台的本插件各有一条节点记录；按名操作时问遍每台（私有流 peer 的 probe），加上本机，恰好一台持有就用它：本机的直接读写，
 //   别台的经私有流转给它。多台持有报 name_conflict（在要放弃的机器把名字加进 memory.disabledNames 即收敛）；有机器问不到时，
@@ -108,7 +108,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
   }
   async function gate(ctx) {
     const caller = ctx?.caller, parent = caller?.parent;
-    if (!caller || caller.plugin || caller.principal?.owner !== true || parent?.kind !== THREAD || typeof parent.id !== 'string' || !parent.id
+    if (!caller || caller.plugin || parent?.kind !== THREAD || typeof parent.id !== 'string' || !parent.id
       || typeof caller.machine !== 'string' || !caller.machine) throw forbidden();
     const id = await localId();
     if (!id) throw error('service_unavailable', '暂时无法确认本机机器身份，请稍后重试');

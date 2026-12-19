@@ -93,12 +93,11 @@ test('发布封闭的节点记录（只有机器名与就绪状态），登记�
   }
 });
 
-test('机主门禁：访客、无人证、插件代调、别台直接调用、非会话父级一律 forbidden，在任何读盘、工作区查询与转发之前，且不透露名字存不存在', async t => {
+test('本机会话门禁：插件代调、别台直接调用、非会话父级一律 forbidden，在任何读盘、工作区查询与转发之前，且不透露名字存不存在', async t => {
   const [a, b] = await space(t, ['甲', '乙']);
   await a.call('create', { name: 'book' });
   const before = snapshot(a.state), queried = a.host.coda.query.mock.callCount(), opened = a.host.coda.openStream.mock.callCount();
-  const callers = [null, {}, { ...a.caller, principal: undefined }, { ...a.caller, principal: { ...principal, owner: false, grant: 'g', project: 'p' } },
-    { ...a.caller, principal: { subject: principal.subject } }, { ...a.caller, plugin: 'other' }, { ...a.caller, plugin: 'memory' }, { ...a.caller, machine: b.id },
+  const callers = [null, {}, { ...a.caller, plugin: 'other' }, { ...a.caller, plugin: 'memory' }, { ...a.caller, machine: b.id },
     { ...a.caller, machine: undefined }, { ...a.caller, machine: '' }, { ...a.caller, parent: undefined }, { ...a.caller, parent: { kind: 'coda/workflow@1', id: '流程' } },
     { ...a.caller, parent: { kind: THREAD, id: '' } }, { device: 'phone', principal }];
   for (const caller of callers) {
@@ -120,7 +119,7 @@ test('机器监听还没给出本机 ID 时只为通过初核的调用现查本�
     node.host.coda.watch = async (kind, ...rest) => kind === MACHINE ? { dispose() {} } : watch(kind, ...rest);
   } });
   const list = t.mock.method(a.host.coda, 'list');
-  for (const caller of [{ ...a.caller, principal: undefined }, { ...a.caller, machine: '' }]) {
+  for (const caller of [{ ...a.caller, parent: undefined }, { ...a.caller, machine: '' }]) {
     await assert.rejects(a.call('wake', {}, caller), { code: 'forbidden', effects: 'none' });
   }
   assert.equal(list.mock.callCount(), 0);
@@ -131,7 +130,7 @@ test('机器监听还没给出本机 ID 时只为通过初核的调用现查本�
   await assert.rejects(a.call('wake'), unavailable);
   await assert.rejects(a.call('wake', {}, { ...a.caller, machine: 'm2' }), { code: 'forbidden', effects: 'none' });
   assert.equal(a.host.coda.query.mock.callCount(), 0);
-  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
+  assert.deepEqual(await a.call('wake', {}, { ...a.caller, principal: undefined }), { awake: true, declared: false, books: [], text: '' });
   assert.deepEqual(list.mock.calls[2].arguments, [MACHINE, { scope: 'local' }]);
   assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
   assert.equal(list.mock.callCount(), 3);
@@ -196,9 +195,9 @@ test('名字与参数不合规一律 invalid_argument；自由名不存在报 bo
 
 test('wake 省略 name：没有声明是 declared 为 false 的空操作；声明一本直接唤醒；声明多本按总预算稳定均分，放不下的列为延后', async t => {
   const [a] = await space(t);
-  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
+  assert.deepEqual(await a.call('wake', {}, { ...a.caller, principal: undefined }), { awake: true, declared: false, books: [], text: '' });
   a.workspaces.set(session.id, { state: 'preparing' });
-  assert.deepEqual(await a.call('wake'), { awake: true, declared: false, books: [], text: '' });
+  assert.deepEqual(await a.call('wake', {}, { ...a.caller, principal: undefined }), { awake: true, declared: false, books: [], text: '' });
   // 单仓声明一本：还没有时给出建本的提示；建了以后直接唤醒那一本。
   declare(a.repo, 'solo-notes');
   a.workspace(a.repo);
