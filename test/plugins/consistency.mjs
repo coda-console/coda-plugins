@@ -142,17 +142,24 @@ export function settle({ turn, end, cleanup }) {
   };
 }
 
+// The probes whose output is the machine's identity (agent-layer's catalog ids): hostname, uname, id (the account) and the
+// environment (USER, LOGNAME, HOME). Only the results of their tool calls (a difference in a message part's `content`; not the
+// tools they declare, nor the system prompt) have a value that is a bare account or host name.
+export const IDENTITY_PROBES = ['command.hostname', 'command.uname', 'command.id', 'command.env'];
+const identityOutput = item => IDENTITY_PROBES.includes(item.probe) && /^\/messages\/\d+\/parts\/\d+\/content(?:\/|$)/.test(item.path);
+
 // A report as committed: in the values it quotes from the recordings (each difference's `local` and `borrowed`; their strings, not
 // their keys) this run's own temporary directories (`roots`, as the report writes them) as `<TMPDIR>/<name>` where a whole path is
 // one of them or in one (another path in the system's temporary directory, as Claude Code's own /tmp/claude-<uid>, stays as it is),
-// and the machine's identity (`machine`: `host`, `user`, `home`, as the caller gives them) only where it stands as one — an
-// account or host name may be an ordinary word (root, user, fix, rig), which stays as it is anywhere else: `home` (the whole path
-// value) as `<home>`; `user` as `<user>` in `/Users/<user>`, `/home/<user>`, `<user>@…`, `USER=`, `LOGNAME=`, `uid=<n>(<user>)`;
-// `host` as `<hostname>` where it is the whole name (one with a dot), and its first label in `<label>.local`, `@<label>`, the node
-// name of a uname line (`Linux|Darwin <label> <n>.<n>…` at the start of a line or a JSON string value), and a value that is that
-// label as a whole: a string, or a string value of a JSON text (after `:`, `[` or `,`, not a key), with blanks, line ends or their
-// escapes around it; and a string value that is the user name as a whole (a quoted assignment, `USER="<user>"`, `LOGNAME='<user>'`
-// or `USER=\"<user>\"`, keeps its quotes). A name is no part of a longer word, name or path segment; an
+// and the machine's identity (`machine`: `host`, `user`, `home`, as the caller gives them) where it stands as one — an account or
+// host name may be an ordinary word (root, user, fix, rig) or a tool's parameter (agent), which stays as it is anywhere else.
+// In every difference, only what its shape shows to be the identity: `home` (the whole path value) as `<home>`; `user` as `<user>`
+// in `/Users/<user>`, `/home/<user>`, `<user>@…`, `USER=`, `LOGNAME=` (a quoted assignment, `USER="<user>"`, `LOGNAME='<user>'` or
+// `USER=\"<user>\"`, keeps its quotes), `uid=<n>(<user>)`; `host` as `<hostname>` where it is the whole name (one with a dot), and its
+// first label in `<label>.local` and `@<label>`. In the tool results of IDENTITY_PROBES only, besides: the node name of a uname line
+// (`Linux|Darwin <label> <n>.<n>…` at the start of a line or a JSON string value), a string that is the label or the user name as a
+// whole, and a string value of a JSON text (after `:`, `[` or `,`, not a key; as the controller's tool result holds the output) that
+// is the label as a whole, with blanks, line ends or their escapes around it. A name is no part of a longer word, name or path segment; an
 // escape (`\n`, `\r`, `\t`: an odd run of backslashes before the letter) of a JSON text a tool result holds as a string, as the
 // controller's do, is no part of one, a backslash itself (`\\`) and its letter are. The report's own fields (class, gap, probe,
 // path…) stay as they are. The ratchet compares the report of a run redacted the same way.
@@ -162,18 +169,23 @@ export function redact(report, roots, { host, user, home }) {
   const end = '(?![\\w-]|\\.\\w)', label = host.split('.')[0], even = '(?<!\\\\)(?:\\\\\\\\)*';
   const blank = `(?:\\s|${even}\\\\[nrt])*`, open = '[:[,]\\s*"';
   const path = value => new RegExp(`${after('\\w.~/-')}${literal(value)}(?![\\w.-])`, 'g');
-  const rules = [...[...new Set(roots)].map(root => [path(root), `<TMPDIR>/${basename(root)}`]), [path(home), '<home>'],
+  const whole = (name, quoted) => new RegExp(`(?<=^${blank})${literal(name)}(?=${blank}$)`
+    + (quoted ? `|(?<=${open}${blank})${literal(name)}(?=${blank}"(?!\\s*:))` : ''), 'g');
+  const global = [...[...new Set(roots)].map(root => [path(root), `<TMPDIR>/${basename(root)}`]), [path(home), '<home>'],
     ...host === label ? [] : [[new RegExp(`${after('\\w.-')}${literal(host)}${end}`, 'g'), '<hostname>']],
-    [new RegExp(`${after('\\w.-')}${literal(label)}\\.local${end}|(?<=@)${literal(label)}${end}`
-      + `|(?<=(?:^|[\\r\\n]|${even}\\\\[nr]|${open})(?:Linux|Darwin) )${literal(label)}(?= \\d+\\.\\d)`
-      + `|(?<=^${blank})${literal(label)}(?=${blank}$)|(?<=${open}${blank})${literal(label)}(?=${blank}"(?!\\s*:))`, 'g'), '<hostname>'],
+    [new RegExp(`${after('\\w.-')}${literal(label)}\\.local${end}|(?<=@)${literal(label)}${end}`, 'g'), '<hostname>'],
     [new RegExp(`(?<=/(?:Users|home)/|(?:USER|LOGNAME)=|uid=\\d+\\()${literal(user)}${end}|(?<=(?:USER|LOGNAME)=(\\\\?"|'))${literal(user)}(?=\\1)`
       + `|${after('\\w.-')}${literal(user)}(?=@)`, 'g'), '<user>']];
-  const strings = value => value === user ? '<user>'
-    : typeof value === 'string' ? rules.reduce((text, [pattern, to]) => text.replace(pattern, to), value)
-    : Array.isArray(value) ? value.map(strings)
-    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, strings(item)])) : value;
-  return { ...report, differences: report.differences.map(item => ({ ...item, local: strings(item.local), borrowed: strings(item.borrowed) })) };
+  const identity = [...global,
+    [new RegExp(`(?<=(?:^|[\\r\\n]|${even}\\\\[nr]|${open})(?:Linux|Darwin) )${literal(label)}(?= \\d+\\.\\d)`, 'g'), '<hostname>'],
+    [whole(label, true), '<hostname>'], [whole(user, false), '<user>']];
+  const strings = rules => value => typeof value === 'string' ? rules.reduce((text, [pattern, to]) => text.replace(pattern, to), value)
+    : Array.isArray(value) ? value.map(strings(rules))
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, strings(rules)(item)])) : value;
+  return { ...report, differences: report.differences.map(item => {
+    const own = strings(identityOutput(item) ? identity : global);
+    return { ...item, local: own(item.local), borrowed: own(item.borrowed) };
+  }) };
 }
 
 // The probes that move or remove files: every path their commands name must be in a directory this run made for itself, else they
