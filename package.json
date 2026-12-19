@@ -20,6 +20,8 @@
     "@coda-console/protocol": "6.78.0",
     "@jsquash/webp": "1.5.0",
     "feelin": "8.2.0",
+    "fflate": "0.8.4",
+    "read-excel-file": "9.3.26",
     "typescript": "6.0.3"
   }
 }
