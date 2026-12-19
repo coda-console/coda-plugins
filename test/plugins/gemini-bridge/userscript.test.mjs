@@ -56,6 +56,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   });
   const next = element('新建对话', { click() {
     page.hasReply = false;
+    page.query = null;
     body.innerText = '';
     page.model = '自动';
   } });
@@ -76,14 +77,15 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       page.generating = true;
       page.done = false;
       page.hasReply = true;
+      page.query = element('');
     },
   });
   const stop = element(english ? 'Stop response' : '停止生成', {
     click() { page.stops++; page.generating = false; },
   });
-  const profile = element('', { getAttribute: () => auto.profile });
+  const profile = element('', { getAttribute: () => auto ? auto.profile : page.profile });
   const page = {
-    events, sent, editor, inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
+    events, sent, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
     nextNode() { this.newNode = { ...reply }; },
     reply(text, done = true, children = []) {
@@ -138,7 +140,8 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     },
     createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
-      if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? (auto ? [profile] : []);
+      if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? [profile];
+      if (selector === 'user-query') return page.query ? [page.query] : [];
       if (selector === '[role="menu"]') return page.menus ?? [];
       if (selector.startsWith('button[aria-label],')) return page.modelButtons;
       if (selector.startsWith('rich-textarea')) return [page.editor];
@@ -175,6 +178,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       assert.equal(url.origin, 'http://127.0.0.1:3182');
       assert.equal(options.anonymous, true);
       assert.equal(options.redirect, 'error');
+      if (url.pathname === '/bridge/poll') assert.equal(url.searchParams.get('context'), '1');
       if (auto && options.method === 'GET') {
         const reply = body => options.onload({ status: 200, responseText: JSON.stringify(body) });
         auto.requests.push(options.url);
@@ -318,6 +322,45 @@ test('本人在登记尚未返回时关闭，登记完成后立即释放，迟�
   assert.match(p.button.textContent, /已断开/);
 });
 
+test('完成后空闲短断线，同页重登后仅凭原完成编号发送一次工具结果', async () => {
+  for (const state of ['原轮', '错号', '发送后掉线']) {
+    const auto = pairing();
+    const p = await enroll(auto);
+    p.enqueue('prompt', 1, { text: '合成请求' });
+    p.enqueue('start_completion', 2);
+    await p.until(() => p.sent.length === 1);
+    p.reply(marker);
+    await p.until(() => p.events.at(-1)?.behaviour === 'message_completed');
+    auto.offline = true;
+    await p.until(() => p.button.textContent.includes('等待本机网关'));
+    auto.offline = false;
+    await p.until(() => auto.claims.length === 2);
+    assert.equal(auto.claims[1], auto.claims[0]);
+    assert.deepEqual(p.sent, ['合成请求']);
+    p.enqueue('prompt', 3, { text: '合成工具结果' });
+    p.enqueue('start_completion', 4, { previousId: state === '错号' ? 1 : 2, returningTools: true });
+    if (state === '发送后掉线') {
+      await p.until(() => p.sent.length === 2);
+      auto.offline = true;
+      await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+      assert.equal(auto.claims.length, 2);
+      assert.match(p.button.textContent, /结果未确认/);
+      assert.doesNotMatch(p.button.textContent, /结果未发送/);
+      assert.deepEqual(p.sent, ['合成请求', '合成工具结果']);
+    } else if (state === '原轮') {
+      await p.until(() => p.sent.length === 2);
+      p.reply('完成');
+      await p.until(() => p.events.at(-1)?.finalText === '完成');
+      assert.deepEqual(p.sent, ['合成请求', '合成工具结果']);
+    } else {
+      await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+      assert.equal(p.events.at(-2).code, 'tool_context_before_send');
+      assert.match(p.button.textContent, /工具已执行，结果未发送，请勿重复执行/);
+      assert.deepEqual(p.sent, ['合成请求']);
+    }
+  }
+});
+
 test('回答后原页可以恢复，网址相同但回答节点已换时不再登记或发送工具结果', async () => {
   const auto = pairing();
   const p = await enroll(auto);
@@ -444,7 +487,7 @@ test('首轮和同页工具回传先完整后截断，残留短前缀不重写�
       p.reply(marker);
       await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
       p.enqueue('prompt', 3, { text });
-      p.enqueue('start_completion', 4, { toolContinuation: true });
+      p.enqueue('start_completion', 4, { previousId: 2, toolContinuation: true });
     } else submit(p, text);
     await p.until(() => p.inputs.at(-1)?.data === text);
     const at = p.clock();
@@ -573,7 +616,7 @@ test('没有已核验的工具接续标记或已换页时，原入口不代选',
     if (fresh) p.enqueue('new_chat', 5);
     else p.model = '自动';
     p.enqueue('prompt', 6, { text: 'tool result' });
-    p.enqueue('start_completion', 7);
+    p.enqueue('start_completion', 7, fresh ? {} : { previousId: 4 });
     await p.until(() => p.events.some(e => e.behaviour === 'error'));
     assert.equal(p.model, '自动');
     assert.match(p.button.textContent, /档位已改变/);
@@ -605,7 +648,7 @@ test('中文单次写入，复用空节点，单行工具在无关 Cancel 存在
   const completed = () => p.events.filter(e => e.behaviour === 'message_completed');
   await p.until(() => completed().length === 1);
   p.enqueue('prompt', 5, { text: 'result 42' });
-  p.enqueue('start_completion', 6);
+  p.enqueue('start_completion', 6, { previousId: 4 });
   await p.until(() => p.sent.length === 2);
   p.reply('42');
   await p.until(() => completed().length === 2);
@@ -687,7 +730,7 @@ test('新节点的相同工具调用按新轮次交付，连续空行和字面�
   p.connect();
   for (const id of [1, 3]) {
     p.enqueue('prompt', id, { text });
-    p.enqueue('start_completion', id + 1);
+    p.enqueue('start_completion', id + 1, id === 3 ? { previousId: 2 } : {});
     await p.until(() => p.sent.length === (id + 1) / 2);
     if (id === 3) p.nextNode();
     p.reply(marker);
@@ -892,7 +935,7 @@ test('复制代码控件在重绘时消失，最终没有代码框则保留同�
   await p.until(() => p.events.some(e => e.finalText));
   assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['Plaintext\n\n正文']);
   p.enqueue('prompt', 5, { text: '下一轮' });
-  p.enqueue('start_completion', 6);
+  p.enqueue('start_completion', 6, { previousId: 4 });
   await p.until(() => p.sent.length === 2);
   p.nextNode();
   p.reply('普通回复', false, [tag('p', 'Plaintext'), tag('button', '复制回答'),
@@ -1150,7 +1193,7 @@ for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '完�
     p.model = '自动';
     await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
     p.enqueue('prompt', 3, { text: '工具结果' });
-    p.enqueue('start_completion', 4, { webTarget: carbonHigh, toolContinuation: true });
+    p.enqueue('start_completion', 4, { previousId: 2, webTarget: carbonHigh, toolContinuation: true });
     await p.until(() => p.sent.length === 2);
     assert.deepEqual(p.modelClicks, [label, label]);
     assert.equal(p.model, 'Carbon 高');
@@ -1169,7 +1212,7 @@ test('Carbon 禁用、回读型号或强度不符、工具续轮手动改档均�
       await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
       p.model = 'Neon 高';
       p.enqueue('prompt', 3, { text: '工具结果' });
-      p.enqueue('start_completion', 4, { webTarget: carbonHigh, toolContinuation: true });
+      p.enqueue('start_completion', 4, { previousId: 2, webTarget: carbonHigh, toolContinuation: true });
     }
     await p.until(() => p.events.some(e => e.behaviour === 'disconnect'));
     assert.equal(p.events.at(-2).code, 'selection_failed_before_send');
@@ -1240,7 +1283,7 @@ for (const inline of [false, true]) test((inline ? '窄屏' : '桌面') + '首�
     p.model = '自动';
     await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
     p.enqueue('prompt', 3, { text: '只读结果' });
-    p.enqueue('start_completion', 4, { webTarget: { model: 'gemini-web-neon', effort: 'high' }, toolContinuation: true });
+    p.enqueue('start_completion', 4, { previousId: 2, webTarget: { model: 'gemini-web-neon', effort: 'high' }, toolContinuation: true });
     await p.until(() => p.sent.length === 2 || p.events.some(e => e.behaviour === 'error'));
     assert.deepEqual(p.modelClicks, [label]);
     assert.equal(p.model, 'Neon 高');
@@ -1277,7 +1320,7 @@ test('原入口首答后退回自动，只有同页匹配的工具结果可恢�
     p.model = after;
     await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
     p.enqueue('prompt', 5, { text: 'patch\n  a\n\ncontext' });
-    p.enqueue('start_completion', 6, { toolContinuation: true });
+    p.enqueue('start_completion', 6, { previousId: 4, toolContinuation: true });
     await p.until(() => p.sent.length === 2 || p.events.some(e => e.behaviour === 'error'));
     if (after === '自动') {
       assert.deepEqual(p.selections, ['4 Neon', '高']);
@@ -1308,4 +1351,39 @@ test('菜单歧义、出现草稿、选档未生效、取消或目标非法时�
     if (fault !== 'wrong') assert.deepEqual(p.selections, []);
     else assert.deepEqual(p.selections, ['4 Neon', '高']);
   }
+});
+
+test('手动和自动均拒绝原网址换对话、账号变化、缺失或旧的完成编号', async () => {
+  for (const automatic of [false, true]) {
+    for (const change of ['回答节点', '提问节点', '原地改答', '原地改问', '换号', '缺失', '旧轮']) {
+      const auto = automatic && pairing();
+      const p = auto ? await enroll(auto) : page();
+      if (!auto) p.connect();
+      p.enqueue('prompt', 1, { text: '第一轮' });
+      p.enqueue('start_completion', 2);
+      await p.until(() => p.sent.length);
+      p.reply(marker);
+      await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
+      if (change === '回答节点') p.nextNode();
+      if (change === '提问节点') p.query = { ...p.query };
+      if (change === '原地改答') p.reply('其他回复');
+      if (change === '原地改问') p.query.innerText = '其他提问';
+      if (change === '换号') (auto || p).profile = 'Google Account: Other (other@example.test)';
+      p.enqueue('prompt', 3, { text: '不可转送' });
+      p.enqueue('start_completion', 4, {
+        previousId: change === '旧轮' ? 1 : change === '缺失' ? undefined : 2, returningTools: true,
+      });
+      await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+      assert.deepEqual(p.sent, ['第一轮']);
+      assert.equal(p.inputs.length, 1);
+    }
+  }
+});
+
+test('手动连接也要求能核对当前账号', () => {
+  const p = page();
+  p.profile = 'Google';
+  p.connect();
+  assert.match(p.button.textContent, /无法确认当前 Google 账号/);
+  assert.deepEqual(p.events, []);
 });

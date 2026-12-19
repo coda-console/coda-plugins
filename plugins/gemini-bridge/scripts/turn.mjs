@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { messageText } from './session.mjs';
+import { messageText, toolRejection } from './session.mjs';
 
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
 export const mismatchCode = 'input_mismatch_before_send';
 const failures = new Map([
+  [toolRejection.code, Error('工具回传页面已改变')],
   [selectionCode, Error('网页选档失败')],
   [truncatedCode, Error('网页输入被截断')],
   [mismatchCode, Error('网页输入不一致')],
@@ -15,25 +16,31 @@ export class Turns {
   #current;
   #cancelled;
   #beforeSend;
+  #started = false;
 
   command(command, id, tab) {
     // 新建对话也会核对档位，只有开始生成才允许写入回复。
     this.#beforeSend = command === 'new_chat' || command === 'start_completion' ? { command, id, tab } : undefined;
     if (command === 'stop_response' && this.#current) this.#cancelled = this.#current;
     this.#current = command === 'start_completion' ? id : undefined;
+    if (this.#current) this.#started = true;
   }
 
   release() {
+    this.#started = false;
+    this.completedId = undefined;
     this.#current = undefined;
     this.#beforeSend = undefined;
   }
 
   errorFrame(error, returningTools) {
+    // 发出开始指令后，即使断线、取消或还没有正文，也不能推断网页尚未发送。
+    if (returningTools && (!this.#started || error === failures.get(toolRejection.code))) return toolRejection;
     for (const [code, failure] of failures) {
-      if (error === failure) return { type: 'bridge_error', message: failure.message,
+      if (code !== toolRejection.code && error === failure) return { type: 'bridge_error', message: failure.message,
         code: returningTools && code !== selectionCode ? 'tool_' + code : code };
     }
-    return { type: 'bridge_error', message: error.message };
+    return { type: 'bridge_error', message: error.message === invalidRequest ? invalidRequest : '网页桥生成失败' };
   }
 
   accept(req, res, next, tab, pendingActions) {
@@ -57,6 +64,10 @@ export class Turns {
       if (this.#cancelled && data.id === this.#cancelled) return res.status(409).json({ cancelledId: data.id });
       if (!this.#current || data.id !== this.#current) return res.sendStatus(409);
       this.#beforeSend = undefined;
+      if (data.behaviour === 'message_completed') {
+        this.completedId = data.id;
+        this.#current = undefined;
+      }
     }
     if (data.behaviour === 'error') data.message = 'Coda browser action failed';
     next();
@@ -80,7 +91,7 @@ function inputText(messages, schema, id) {
       '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
       // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
       String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
-      '[TOOLS]:', schema,
+      ...(schema ? ['[TOOLS]:', schema] : []),
     ].join('\n'));
   }
   for (const { role, content, tool_call_id, tool_calls } of messages) {
@@ -132,8 +143,8 @@ function requests(text, id) {
   });
 }
 
-export async function runTurn(run, { messages, schema, abortState, emitContent }) {
-  const id = schema && randomUUID().slice(0, 8);
+export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent }) {
+  const id = hasTools && randomUUID().slice(0, 8);
   const promptText = inputText(messages, schema, id);
   let emitted = '', pending = '';
   const final = await run({ promptText, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,

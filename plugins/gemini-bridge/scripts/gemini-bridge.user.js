@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.15
+// @version      0.2.16
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，仅处理文本。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -435,12 +435,15 @@
     return noConversation() && empty(editor()) && temporary() && !composerButton(stopLabel) && selectedModel(editor());
   }
   const lastQuery = () => all(document, 'user-query').at(-1);
-  const pageAnchor = () => ({ path: location.pathname, last: replies().at(-1), query: lastQuery() });
+  function pageAnchor() {
+    const last = replies().at(-1);
+    const query = lastQuery();
+    return { path: location.pathname, last, query, question: query?.innerText, text: last && readReply(last) };
+  }
   function samePage(s) {
-    if (!s.auto) return true;
-    if (!s.used) return noConversation();
+    if (!s.used) return s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank();
     return !!s.page?.last && s.page.path === location.pathname && s.page.last === replies().at(-1) &&
-      s.page.query === lastQuery();
+      s.page.query === lastQuery() && s.page.question === s.page.query?.innerText && readReply(s.page.last) === s.page.text;
   }
   function checkIdle(s) {
     if (!live(s) || !samePage(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()))
@@ -472,6 +475,7 @@
     if (s.epoch && s.epoch !== epoch) {
       s.id = crypto.randomUUID();
       s.lastId = 0;
+      s.completedId = null;
     }
     s.epoch = epoch;
   }
@@ -495,11 +499,11 @@
     if (s.turn?.sent && s.turn.path === location.pathname && authorized(s) && temporary() &&
         (!s.turn.query || s.turn.query === lastQuery())) {
       composerButton(stopLabel)?.click();
-      if (s.auto && session === s) s.page = pageAnchor();
+      if (session === s) s.page = pageAnchor();
     }
     s.working = false;
     s.turn = null;
-    s.completedPath = null;
+    s.completedId = null;
     s.spec = '';
     s.prompt = '';
   }
@@ -586,7 +590,7 @@
     const path = location.pathname;
     const failure = new SelectionError('无法确认网页模型和强度');
     const check = () => {
-      if (!live(s) || s.turn !== turn || location.pathname !== path ||
+      if (!live(s) || s.turn !== turn || !samePage(s) || location.pathname !== path ||
           !temporary() || composerButton(stopLabel)) throw Error('对话页面已切换或正在生成');
       const input = editor();
       ensureEmpty(input);
@@ -674,24 +678,20 @@
     if (ready !== true) ready.click();
     await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
     check();
-    if (s.auto) {
-      s.used = false;
-      s.page = null;
-    }
+    s.used = false;
+    s.page = null;
   }
 
   async function monitor(s, turn) {
     let last = '', emitted = '', changedAt = Date.now(), sawStop = false, sawCodeControls = false;
     while (live(s) && s.turn === turn) {
-      if (s.auto) {
-        const query = lastQuery();
-        if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
-        if (query !== turn.previousQuery) turn.query = query;
-        if (hasAttachment()) throw Error('检测到附件');
-      }
+      const query = lastQuery();
+      if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
+      if (query !== turn.previousQuery) turn.query = query;
+      if (hasAttachment()) throw Error('检测到附件');
       if (location.pathname !== turn.path) {
         // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || (s.auto && !turn.query))
+        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || !turn.query)
           throw Error('对话页面已切换');
         turn.path = location.pathname;
       }
@@ -713,6 +713,8 @@
         const hold = sawCodeControls || current.hold;
         const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
         if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
+        // 在等待最后一段流回执前固定节点，不能把等待期间换入的对话认作原页。
+        if (complete) s.page = pageAnchor();
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
           if (!live(s) || s.turn !== turn) return;
@@ -720,12 +722,11 @@
           emitted = prefix;
         }
         if (complete && live(s) && s.turn === turn) {
-          // 回执等待期间即使网址没变，也不能把后来替换的对话记成已用的页。
-          if (s.auto) s.page = pageAnchor();
+          if (!samePage(s)) throw Error('临时对话已切换');
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
-          s.completedPath = turn.path;
+          s.completedId = turn.query && turn.id;
           s.completedModel = turn.target || s.model;
           s.working = false;
           s.turn = null;
@@ -743,10 +744,11 @@
     const { path } = page;
     const expected = turn.target || s.model;
     const current = selectedModel(editor());
-    if (turn.toolContinuation && (s.completedPath !== path || s.completedModel !== expected))
-      throw Error('工具回传的网页对话或目标档位已改变，未发送');
-    // 工具续轮只纠正网页重置为自动。手动选到其他模型时保留现场。
-    if (current !== expected && (turn.toolContinuation ? current === '自动' : turn.target)) {
+    if (!samePage(s) || (s.used ? !s.completedId || s.completedId !== turn.previousId || s.completedModel !== expected
+      : turn.previousId != null || turn.returningTools || turn.toolContinuation))
+      throw Error('续轮的网页对话或目标档位已改变，未发送');
+    // 原页仅允许机主在网页退回自动时恢复原档位，手动换到其他档位则停止。
+    if (current !== expected && (s.used ? current === '自动' && (turn.toolContinuation || turn.target) : turn.target)) {
       await selectModel(s, turn, current, expected);
       if (!live(s) || s.turn !== turn) return;
     }
@@ -767,12 +769,13 @@
     turn.before = snapshot();
     if (composerButton(sendLabel) !== send) throw Error('发送按钮已变化');
     if (readBack() !== plain) throw new InputError();
-    if (s.auto) turn.previousQuery = lastQuery();
+    turn.previousQuery = lastQuery();
     turn.path = location.pathname;
     turn.sent = true;
     s.used = true;
     s.opening = false;
     send.click();
+    if (lastQuery() !== turn.previousQuery) turn.query = lastQuery();
     await post(s, 'ack', { id: turn.id });
     await monitor(s, turn);
   }
@@ -787,10 +790,11 @@
     }
     if (s.turn) throw Error('上一轮尚未结束');
     if (s.auto) checkIdle(s);
+    else if (!samePage(s)) throw Error('临时对话已切换');
     s.working = true;
     switch (name) {
       case 'new_chat':
-        s.completedPath = null;
+        s.completedId = null;
         s.spec = s.prompt = '';
         await fresh(s, targetModel(action.webTarget));
         break;
@@ -808,7 +812,8 @@
         if (!s.prompt) throw Error('缺少指令');
         const text = s.spec ? '<workspace_spec.txt>\n' + s.spec + '\n</workspace_spec.txt>\n\n' + s.prompt : s.prompt;
         s.spec = s.prompt = '';
-        const turn = s.turn = { id, sent: false, target: targetModel(action.webTarget), toolContinuation: action.toolContinuation === true };
+        const turn = s.turn = { id, sent: false, target: targetModel(action.webTarget),
+          previousId: action.previousId, returningTools: action.returningTools, toolContinuation: action.toolContinuation === true };
         // 继续收取 stop_response，避免等待完成期间阻塞取消。
         start(s, turn, text).catch(error => {
           if (live(s) && s.turn === turn) fail(s, action, error);
@@ -825,14 +830,19 @@
     const input = error instanceof InputError && beforeStart && live(s);
     const selection = error instanceof SelectionError && live(s) &&
       (beforeStart || (action.command === 'new_chat' && !s.turn && s.lastId === action.id));
+    const context = action.returningTools && !selection && !input && live(s) &&
+      (beforeStart || (action.command === 'start_completion' && !s.turn && s.lastId === action.id));
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
     const reported = await post(s, 'error', { id: action.id, command: action.command,
-      message: 'Coda browser action failed', code: selection ? 'selection_failed_before_send' :
+      message: 'Coda browser action failed', code: context ? 'tool_context_before_send' : selection ? 'selection_failed_before_send' :
         input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
     }).catch(() => null);
     let message = error.message;
-    if ((selection || input) && reported && authorized(s)) {
+    if (context && reported && authorized(s)) {
+      s.working = false;
+      message = '工具已执行，结果未发送，请勿重复执行';
+    } else if ((selection || input) && reported && authorized(s)) {
       s.working = false;
       message += '，本次网页消息未发送';
       if (selection) message += '，请核对档位后重新连接';
@@ -855,7 +865,7 @@
         if (s.auto && claim) await handshake(s);
         if (!live(s)) break;
         const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account,
-          coda: s.auto ? '2' : '1', models: '1', reply: '1', claim: claim ? '1' : '0' });
+          coda: s.auto ? '2' : '1', models: '1', reply: '1', context: '1', claim: claim ? '1' : '0' });
         if (s.auto) params.set('epoch', s.epoch);
         s.polled = true;
         s.claiming = claim;
@@ -880,7 +890,7 @@
       if (!live(s)) break;
       if (batch.replaced) return disconnect(s, '另一标签已连接');
       if (batch.interrupted) return disconnect(s, '上轮结果未确认，未自动重发');
-      if (s.auto && !s.turn) checkIdle(s);
+      if (s.auto && !s.turn && !batch.commands?.length) checkIdle(s);
       if (s.auto && (claim || batch.commands) && batch.site !== s.site) throw Error('本机托管授权不匹配');
       if (s.auto && claim && (batch.connected !== true || batch.commands))
         throw Error('未确认本机网关连接');
@@ -904,7 +914,7 @@
     const model = selectedModel(editor());
     if (!model) return show('无法确认网页模型档位，请核对后再连接');
     const profile = identity();
-    if (auto && !profile) return show('无法确认当前 Google 账号');
+    if (!profile) return show('无法确认当前 Google 账号');
     const saved = auto && grant();
     if (auto && (typeof saved !== 'string' || (enroll ? saved !== '' : !saved))) return show('请核对自动连接授权');
     const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '',

@@ -6,6 +6,7 @@ import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
 import { done, frame, prompt } from './fixture.mjs';
 
 for (const [code, fixed] of [
+  ['tool_context_before_send', '工具已执行，结果未发送，请勿重复执行'],
   ['selection_failed_before_send', '本次网页消息未发送，请核对档位后重新连接'],
   ['input_truncated_before_send', '网页输入被截断'],
   ['input_mismatch_before_send', '输入框文字或换行不一致'],
@@ -18,12 +19,16 @@ for (const [code, fixed] of [
     t.after(() => server.close());
     return server.address().port;
   }
-  let calls = 0, stream, partial, error;
+  const context = code === 'tool_context_before_send';
+  const call = { type: 'function', id: 'call_1', function: { name: 'read', arguments: '{}' } };
+  const results = [...prompt.messages, { role: 'assistant', content: null, tool_calls: [call] },
+    { role: 'tool', content: '合成结果', tool_call_id: call.id }];
+  let calls = 0, stream, partial, error, offline;
   const port = await listen((req, res) => {
     if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: prompt.model, owned_by: 'google-web-bridge' }] }));
     calls++;
     const body = JSON.stringify({ error });
-    if (!stream) return res.writeHead(502, { 'content-type': 'application/json' }).end(body);
+    if (!stream || offline) return res.writeHead(502, { 'content-type': 'application/json' }).end(body);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(frame({ role: 'assistant', content: '' }) + partial + 'data: ' + body + '\n\n' + done);
   });
@@ -31,17 +36,19 @@ for (const [code, fixed] of [
   for (const managed of [true, false]) {
     const api = await listen(handler('/v1', port, managed ? { prefix: '/managed' } : undefined));
     for (stream of [true, false]) {
-      for (const mode of ['known', 'text', 'unknown', ...(stream ? ['late'] : [])]) {
+      for (const mode of ['known', 'text', 'unknown', ...(stream ? ['late'] : []),
+        ...(context ? ['ordinary', 'offline'] : [])]) {
+        offline = mode === 'offline';
         partial = mode === 'late' ? frame({ content: '正文' }) : '';
         error = { type: 'bridge_error', code: mode === 'text' ? undefined : mode === 'unknown' ? code + '2' : code,
           message: 'private start_completion: ' + code + fixed };
         const reply = await fetch('http://127.0.0.1:' + api + '/v1/chat/completions', {
-          method: 'POST', body: JSON.stringify({ ...prompt, stream }),
+          method: 'POST', body: JSON.stringify({ ...prompt, stream, messages: context && mode !== 'ordinary' ? results : prompt.messages }),
         });
         const text = await reply.text();
         assert.doesNotMatch(text, /private|_before_send|\[DONE\]/);
         assert.equal(calls, ++requests);
-        if (managed && mode === 'known') {
+        if (managed && (mode === 'known' || offline)) {
           assert.ok(text.includes(fixed));
           if (code.includes('input_')) {
             assert.match(text, /本次网页消息未发送.*请勿手动发送残留内容.*空白临时对话/);
@@ -52,7 +59,7 @@ for (const [code, fixed] of [
           assert.equal(reply.status, stream ? 200 : 422);
           if (!stream) assert.equal(reply.headers.get('x-should-retry'), 'false');
         } else {
-          assert.doesNotMatch(text, /本次网页消息未发送/);
+          assert.doesNotMatch(text, /本次网页消息未发送|工具已执行，结果未发送/);
           if (managed) assert.match(text, /本轮结果未确认/);
         }
       }

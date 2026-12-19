@@ -30,13 +30,16 @@ export function poll(bridge, params, site, epoch) {
   const auto = params.get('coda') === '2', claim = params.get('claim') === '1';
   if (!uuid.test(id) || !/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app$/.test(href) ||
       params.get('top') !== '1' || params.get('models') !== '1' || params.get('reply') !== '1' ||
+      params.get('context') !== '1' ||
       !['0', '1'].includes(params.get('claim')) || (!auto && params.get('coda') !== '1')) return;
   if (auto && (!site || !epoch || params.get('epoch') !== epoch)) return { reconnect: true };
   const page = bridge.tab();
   if (page && (page.id !== id || page.href !== href || page.auto !== auto)) return { replaced: true };
   if (!page && !claim) return auto ? { reconnect: true } : { replaced: true };
   if (claim && bridge.busy()) return auto ? { interrupted: true } : { replaced: true };
-  bridge.touch(page ?? { id, href, auto });
+  // 同一自动连接的短暂离线不改变页面身份。过期或手动重新登记必须重建。
+  const resume = page && auto && page.site === site && page.epoch === epoch;
+  bridge.touch(!claim || resume ? page : { id, href, auto, site, epoch }, claim);
   if (auto && claim) return { connected: true, site };
   const commands = bridge.take();
   return commands.length ? { commands, ...(auto && { site }) } : {};

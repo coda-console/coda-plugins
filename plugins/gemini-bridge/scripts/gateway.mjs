@@ -37,35 +37,26 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
   `)
   .replace('if (!isEphemeral && shouldOpenGhostChat) {', `
     const previous = isContinuation ? ghostSession.previous : null;
-    const returningTools = previous?.ids.length > 0;
-    if (req.body.messages.at(-1)?.role === "tool" && !returningTools)
-      throw Error("工具续轮的网页连接已失效，未重发");
-    if (returningTools &&
-        (ghostSession.webTarget?.model !== webTarget?.model || ghostSession.webTarget?.effort !== webTarget?.effort))
-      throw Error("网页工具续轮档位不匹配");
+    abortState.returningTools = session.isToolReturn(messages);
+    const input = session.turnInput(req.body, previous);
+    abortState.previousId = previous?.id;
     // 直连也可能回传已核对的工具结果，但不因此取得机主选档权限。
-    abortState.returningTools = returningTools;
-    abortState.toolContinuation = Boolean(req.body.codaOwner && returningTools);
+    abortState.toolContinuation = Boolean(req.body.codaOwner && abortState.returningTools);
     if (!isEphemeral && shouldOpenGhostChat) {
   `)
   .replaceAll('performAction("new_chat")', 'performAction("new_chat", { webTarget: abortState.webTarget })')
   .replace('await performAction("prompt",', 'if (abortState.aborted) throw Error("Cancelled"); await performAction("prompt",')
   // 只采用上游的会话判定。忽略其改写的 prompt 和合成附件，续轮按已核对的前缀截取原消息。
   .replace('performAction("start_completion", {},',
-    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, toolContinuation: abortState.toolContinuation, returningTools: abortState.returningTools },') + `
+    'if (abortState.aborted) return onTurnError(); performAction("start_completion", { webTarget: abortState.webTarget, previousId: abortState.previousId, toolContinuation: abortState.toolContinuation, returningTools: abortState.returningTools },') + `
     const fullReasoningAccumulated = "";
     const { toolCalls, cleanText } = await runTurn(input => {
       inputTokens = estimateTokens(input.promptText);
       return runSingleGeminiTurn(input);
-    }, {
-      messages: previous ? req.body.messages.slice(previous.length) : req.body.messages,
-      schema: formatToolsSchema(req.body.tools), abortState, emitContent
-    });
+    }, { ...input, abortState, emitContent });
     if (abortState.aborted) return;
     if (ghostSession) {
-      ghostSession.previous = session.previousTurn(req.body.messages, toolCalls, cleanText);
-      ghostSession.webTarget = webTarget;
-      ghostSession.codaOwner = req.body.codaOwner === true;
+      ghostSession.previous = session.previousTurn(req.body, toolCalls, cleanText, turns.completedId);
     }
   ` + source.slice(finish, listen)
   .replaceAll('error: { message: err.message, type: "bridge_error" }', 'error: turns.errorFrame(err, abortState.returningTools)')
@@ -88,7 +79,11 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
   }, tab(), pendingActions));
   // 读取请求体期间标签可能已离开。不能把上一页的请求交给新接入的页或排队。
   app.use("/v1/chat/completions", (req, res, next) => {
-    if (!req.codaPage || req.codaPage !== tab()) return res.sendStatus(503);
+    if (!req.codaRegistration || req.codaRegistration !== tab()?.registration) {
+      if (session.isToolReturn(req.body.messages))
+        return res.status(502).json({ error: session.toolRejection });
+      return res.sendStatus(503);
+    }
     if (isBusy) return res.sendStatus(409);
     next();
   });
@@ -96,10 +91,14 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
   managed +
   `
   return { app, tab, busy: () => isBusy, take: () => outbox.splice(0),
-    touch(page) {
+    touch(page, claim) {
       if (page !== activeTab) {
         activeTab = page;
         ghostSession = null;
+      }
+      // 重登前已开始读取的请求和未领取的命令不能跨登记送达。
+      if (claim) {
+        page.registration = {};
         outbox = [];
       }
       page.lastPoll = Date.now();
@@ -126,8 +125,7 @@ const server = createServer((req, res) => {
   if (url === prefix + '/v1/models' && req.method === 'GET' ||
       url === prefix + '/v1/chat/completions' && req.method === 'POST') {
     if (req.headers.origin) return reject();
-    req.codaPage = bridge.tab();
-    if (req.method === 'POST' && !req.codaPage) return res.writeHead(503).end();
+    req.codaRegistration = bridge.tab()?.registration;
     if (req.method === 'POST' && bridge.busy()) return res.writeHead(409).end();
     req.url = url.slice(prefix.length);
   } else {
