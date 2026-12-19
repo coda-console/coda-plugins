@@ -25,7 +25,7 @@ test('重启保留本机安装标识，显式关闭托管后作废，损坏时�
 function fixture() {
   const site = randomUUID(), epoch = randomUUID(), tab = randomUUID();
   const params = { tab, top: '1', href: 'https://gemini.google.com/u/2/app',
-    coda: '2', models: '1', reply: '1', context: '2', claim: '1', epoch };
+    coda: '2', models: '1', reply: '2', context: '2', claim: '1', epoch };
   const bridge = {
     commands: [], tab() { return this.page; }, busy() { return !!this.processing; },
     touch(page, claim) {
@@ -124,7 +124,7 @@ test('仅开始前或收到本轮明确未发送回执时确认工具结果未�
 
 test('新进程、过期和在途失联都不能凭旧轮询取得下一条命令，手动连接也必须显式登记', () => {
   const { bridge, get } = fixture();
-  for (const patch of [{ context: '' }, { context: '0' }, { context: '1' }, { top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' },
+  for (const patch of [{ context: '' }, { context: '0' }, { context: '1' }, { top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' }, { reply: '1' },
     { href: 'https://gemini.google.com/app/old' }, { href: 'https://example.test/app' }])
     assert.equal(get(patch), undefined);
   bridge.commands.push({ id: 1 });
@@ -200,4 +200,32 @@ for (const [command, code, message] of [
   start(14);
   post({ id: 14, code: undefined, message: command + ': ' + code });
   assert.equal(rejected.length, 1);
+});
+
+test('网页答复失败只认已确认开始的当前轮，封住迟到回复并清除网页错误原文', () => {
+  const turns = new Turns();
+  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app' };
+  const post = patch => {
+    const body = { behaviour: 'error', command: 'start_completion', code: 'response_failed',
+      tabId: tab.id, href: tab.href, id: 2, message: 'private', ...patch };
+    return turns.accept({ body }, { sendStatus: code => code }, () => {}, tab) ?? body.message;
+  };
+  turns.command('start_completion', 2, tab);
+  assert.equal(post(), 409);
+  post({ behaviour: 'ack' });
+  assert.equal(post({ id: 1 }), 409);
+  assert.equal(post({ tabId: randomUUID() }), 403);
+  assert.equal(turns.errorFrame(Error('private'), true).code, undefined);
+  assert.equal(post(), 'Coda browser action failed');
+  assert.equal(post({ behaviour: 'message_completed' }), 409);
+  assert.equal(turns.completedId, undefined);
+  for (const tool of [true, false]) {
+    const frame = turns.errorFrame(Error('private'), tool);
+    assert.equal(frame.code, 'response_failed');
+    assert.match(frame.message, /未获得可靠答复/);
+    assert.equal(frame.message.includes('工具已执行'), tool);
+    assert.doesNotMatch(frame.message, /private|未发送|额度/);
+  }
+  turns.release();
+  assert.equal(turns.errorFrame(Error('private'), false).code, undefined);
 });

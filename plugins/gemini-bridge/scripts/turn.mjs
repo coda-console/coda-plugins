@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { messageText, toolRejection } from './session.mjs';
 
+export const responseCode = 'response_failed';
+export const responseMessage = tools => '网页报告失败，未获得可靠答复。' + (tools ? '工具已执行，请勿重复执行。' : '');
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
 export const mismatchCode = 'input_mismatch_before_send';
@@ -19,6 +21,7 @@ export class Turns {
   #cancelled;
   #beforeSend;
   #started = false;
+  #failed = false;
   #plan;
 
   prepare({ attachment, promptText, abortState }, tab, estimateTokens) {
@@ -48,12 +51,14 @@ export class Turns {
   release() {
     this.#plan = undefined;
     this.#started = false;
+    this.#failed = false;
     this.completedId = undefined;
     this.#current = undefined;
     this.#beforeSend = undefined;
   }
 
   errorFrame(error, returningTools) {
+    if (this.#failed) return { type: 'bridge_error', code: responseCode, message: responseMessage(returningTools) };
     // 发出开始指令后，即使断线、取消或还没有正文，也不能推断网页尚未发送。
     if (returningTools && (!this.#started || error === failures.get(toolRejection.code))) return toolRejection;
     for (const [code, failure] of failures) {
@@ -95,6 +100,11 @@ export class Turns {
         (data.behaviour === 'error' && data.command === 'start_completion')) {
       if (this.#cancelled && data.id === this.#cancelled) return res.status(409).json({ cancelledId: data.id });
       if (!this.#current || data.id !== this.#current) return res.sendStatus(409);
+      if (data.behaviour === 'error' && data.code === responseCode) {
+        if (this.#beforeSend) return res.sendStatus(409);
+        this.#failed = true;
+        this.#current = undefined;
+      }
       this.#beforeSend = undefined;
       if (data.behaviour === 'message_completed') {
         this.completedId = data.id;
@@ -131,7 +141,10 @@ function planInput(messages, schema, id) {
     return normalize(text);
   });
   const join = (...parts) => parts.filter(Boolean).join('\n\n');
-  const promptText = join([protocol, declaration].filter(Boolean).join('\n'), records.join('\n\n'));
+  const input = records.join('\n\n');
+  // 增量结果或追问的尾部空白可能被网页裁掉。只调整已有规则的位置，保留原文和总长度。
+  const trailing = protocol && !declaration && ['tool', 'user'].includes(messages.at(-1).role) && /\s$/.test(input);
+  const promptText = trailing ? join(input, protocol) : join([protocol, declaration].filter(Boolean).join('\n'), input);
   if (promptText.length <= 32000) return { promptText };
 
   const key = randomUUID();
@@ -140,13 +153,15 @@ function planInput(messages, schema, id) {
   const split = tools ? messages.findLastIndex(message => message.role !== 'tool') + 1 : messages.length - 1;
   const context = join(declaration, records.slice(0, split).join('\n\n'));
   const current = records.slice(split).join('\n\n');
-  const inline = join('Read ' + file + ' for context. The current input follows here.', protocol, current);
+  const transport = declaration ?
+    ' Pi provides the tools declared in this file and can return results in this chat for calls made with this pi_request.' : '';
+  const inline = join('Read ' + file + ' for context.' + transport + ' The current input follows here.', protocol, current);
   if (context && inline.length <= 32000)
     return { promptText: inline, attachment: { id: key, content: context } };
 
   const where = tools ? 'the complete current tool results' : 'the current input';
   return {
-    promptText: join('Read ' + file + ' and respond to ' + where + ' at the end of that file.', protocol),
+    promptText: join('Read ' + file + ' and respond to ' + where + ' at the end of that file.' + transport, protocol),
     attachment: { id: key, content: join(context, single && !id ? '[USER]:\n' + current : current) },
   };
 }
