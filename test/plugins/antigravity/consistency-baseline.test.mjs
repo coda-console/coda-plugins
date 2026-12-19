@@ -28,6 +28,17 @@ test('脱敏只在身份上下文里换账号与短主机名：账号、主机�
   }
 });
 
+test('脱敏：账号、主机名与工具参数名或常见词同名时，整份基线还原成这个身份再脱敏，原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  for (const [host, user] of [['agent.local', 'agent'], ['rig', 'root'], ['rig.local', 'user'], ['box.local', 'fix'], ['agent', 'tester']]) {
+    const machine = { host, user, home: user === 'root' ? '/root' : `/Users/${user}` };
+    const raw = JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', host).replaceAll('<user>', user));
+    const written = redact(raw, [`${tmp}/agy-consistency-<tmp>`, `${tmp}/agy-consistency-lender-<tmp>`], machine);
+    assert.deepEqual(ratchet(JSON.parse(committed), written), [], JSON.stringify(machine));
+    assert.equal(JSON.stringify(written, null, 2) + '\n', committed, JSON.stringify(machine));
+  }
+});
+
 test('脱敏：主机名不带点（Linux 出借机常见，如 rig）时，hostname 与 uname 探测的基线回放脱敏后原样回到基线，不添待修', () => {
   const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
   const machine = { host: 'rig', user: 'tester', home: '/Users/tester' }, probes = ['command.hostname', 'command.uname'];

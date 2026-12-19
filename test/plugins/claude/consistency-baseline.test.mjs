@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { annotate, attribute, baselineHolds, called, movesConfined, ratchet, redact } from '../consistency.mjs';
+import { annotate, attribute, baselineHolds, called, IDENTITY_PROBES, movesConfined, ratchet, redact } from '../consistency.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL(`./consistency/${name}`, import.meta.url)));
 
@@ -42,6 +42,20 @@ test('脱敏只在身份上下文里换账号与短主机名：账号、主机�
   }
 });
 
+// Host and account names that are also words of the recordings: `agent` a parameter of the tools declared (schema.required), `root`,
+// `user`, `fix` words of their descriptions and results, `rig`, `box` ordinary words.
+const MACHINES = [['agent.local', 'agent'], ['rig', 'root'], ['rig.local', 'user'], ['box.local', 'fix'], ['agent', 'tester']]
+  .map(([host, user]) => ({ host, user, home: user === 'root' ? '/root' : `/Users/${user}` }));
+
+test('脱敏：账号、主机名与工具参数名或常见词同名时，整份基线还原成这个身份再脱敏，原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  for (const machine of MACHINES) {
+    const written = redact(restored(committed, tmp, machine), [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`], machine);
+    assert.deepEqual(ratchet(JSON.parse(committed), written), [], JSON.stringify(machine));
+    assert.equal(JSON.stringify(written, null, 2) + '\n', committed, JSON.stringify(machine));
+  }
+});
+
 test('脱敏：主机名不带点（Linux 出借机常见，如 rig）时，hostname 与 uname 探测的基线回放脱敏后原样回到基线，不添待修', () => {
   const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
   const machine = { host: 'rig', user: 'tester', home: '/Users/tester' }, probes = ['command.hostname', 'command.uname'];
@@ -52,9 +66,11 @@ test('脱敏：主机名不带点（Linux 出借机常见，如 rig）时，host
 });
 
 test('脱敏：普通句子里与账号、短主机名同名的词保持原文，HOME、/Users 与 /home 下的账号段、账号@主机、USER= 与 uid 里的账号照换', () => {
-  const item = (local, borrowed) => ({ probe: 'p', request: 'p#0', path: '/system/0', local, borrowed, class: 'fix' });
-  const values = (machine, local, borrowed) => {
-    const [redacted] = redact({ differences: [item(local, borrowed)] }, [], machine).differences;
+  const item = (local, borrowed, probe, path) => ({ probe, request: `${probe}#0`, path, local, borrowed, class: 'fix' });
+  // In the tool result of a probe whose output is the machine's identity (the whole value, the node name of uname as well), unless
+  // another place is given.
+  const values = (machine, local, borrowed, probe = 'command.hostname', path = '/messages/77/parts/1/content') => {
+    const [redacted] = redact({ differences: [item(local, borrowed, probe, path)] }, [], machine).differences;
     return [redacted.local, redacted.borrowed];
   };
   const root = { host: 'rig.local', user: 'root', home: '/root' };
@@ -68,6 +84,15 @@ test('脱敏：普通句子里与账号、短主机名同名的词保持原文�
     ['the rig is up', 'rig\\\\n', JSON.stringify({ output: 'the rig\n' }), 'Linux rig', 'Darwin rigs 27.2.0']),
     [['<hostname>\r', ' <hostname>\n', JSON.stringify({ output: '<hostname>\n' }), 'Linux <hostname> 6.8.0 x86_64', 'Darwin <hostname> 27.2.0'],
       ['the rig is up', 'rig\\\\n', JSON.stringify({ output: 'the rig\n' }), 'Linux rig', 'Darwin rigs 27.2.0']]);
+  // Anywhere else — another probe, or the tools an identity probe declares — a value that is only the name stays: a tool's parameter,
+  // an enum value, a word, a uname line quoted; what its shape shows to be the identity is still replaced.
+  assert.ok(!IDENTITY_PROBES.includes('file.workspace-read'));
+  const agent = { host: 'agent.local', user: 'agent', home: '/Users/agent' }, required = ['requestId', 'agent', 'prompt'];
+  const declared = { schema: { required, properties: { agent: { enum: ['agent', 'session'] } } } };
+  assert.deepEqual(values(agent, declared, ['agent', ' agent\n', JSON.stringify({ output: 'agent\n' })], 'command.hostname', '/tools/mcp__coda__spawn'),
+    [declared, ['agent', ' agent\n', JSON.stringify({ output: 'agent\n' })]]);
+  assert.deepEqual(values(rig, 'Linux rig 6.8.0 x86_64', ['rig', 'tester', 'rig.local', '@rig', '/Users/tester/x'], 'file.workspace-read'),
+    ['Linux rig 6.8.0 x86_64', ['rig', 'tester', '<hostname>', '@<hostname>', '<home>/x']]);
   // Not a uname line, a quoted word of prose, a key of a JSON text: the same word stays.
   assert.deepEqual(values(rig, 'The Linux rig is ready to use.', ['Use the "rig" to lift the load.', JSON.stringify({ rig: 'available' })]),
     ['The Linux rig is ready to use.', ['Use the "rig" to lift the load.', JSON.stringify({ rig: 'available' })]]);
@@ -83,11 +108,29 @@ test('脱敏：普通句子里与账号、短主机名同名的词保持原文�
     ['{"role":"user","text":"the user said"}', ['/home/<user>/x', '/Users/<user>', '<user>@host', '/home/username']]);
 });
 
+test('脱敏：身份探测一侧缺整个片段或整条消息时，其中调用结果的输出照样换成 <hostname>，其余字段只按全局规则', () => {
+  const machine = { host: 'rig', user: 'tester', home: '/Users/tester' };
+  // The output as the results of Claude's own Bash and of the controller's bash (a JSON text) hold it; a text part beside them.
+  const results = output => [{ type: 'result', name: 'Bash', content: output, isError: false },
+    { type: 'result', name: 'mcp__controller__workspace__bash', content: [{ type: 'text', text: JSON.stringify({ output }) }], isError: false }];
+  const message = output => ({ role: 'user', parts: [{ type: 'text', text: 'rig' }, ...results(output)] });
+  const item = (path, local) => ({ probe: 'command.hostname', request: 'command.hostname#0', path, local, borrowed: null, absent: 'borrowed', class: 'fix' });
+  const report = output => ({ differences: [item('/messages/0/parts/1', results(output)[0]), item('/messages/0/parts/2', results(output)[1]),
+    item('/messages/0', message(output))] });
+  assert.deepEqual(redact(report('rig\n'), [], machine), report('<hostname>\n'));
+  // A tool one side declares, whose schema's default has the shape of a result: no message, so it stays as it is.
+  const declared = { probe: 'command.hostname', request: 'command.hostname#0', path: '/tools/probe_tool', absent: 'borrowed', class: 'fix', borrowed: null,
+    local: { description: 'A probe tool.', schema: { type: 'object', properties: { last: { type: 'object', default: { type: 'result', content: 'rig' } } } } } };
+  const tools = { differences: [declared] }, written = redact(tools, [], machine);
+  assert.deepEqual(written, tools);
+  assert.deepEqual(ratchet(tools, written), []);
+});
+
 test('脱敏只换差异取值里作为完整名字出现的机器身份：键名、报告自己的字段、含同样片段的词与路径不动，新的待修照样拦下', () => {
   const machine = { host: 'mac.local', user: 'fix', home: '/Users/fix' }, roots = ['/tmp/run-ab'];
-  const item = (local, borrowed) => ({ probe: 'fix.probe', request: 'fix.probe#0', path: '/tools/fix', local, borrowed, class: 'fix', gap: 'G3' });
+  const item = (local, borrowed, probe = 'fix.probe', path = '/tools/fix') => ({ probe, request: `${probe}#0`, path, local, borrowed, class: 'fix', gap: 'G3' });
   const report = { meta: { local: 'fix on mac.local' }, coverage: [{ gap: 'G3', status: 'differs', fix: 2 }], differences: [
-    item({ fix: 'fix', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(fix) gid=20', '/Users/fix/x', '/Users/fixture/x', 'the fix.', '/home/fix/x']),
+    item({ fix: 'fix', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(fix) gid=20', '/Users/fix/x', '/Users/fixture/x', 'the fix.', '/home/fix/x'], 'command.id', '/messages/73/parts/1/content'),
     item('Darwin mac.local 27.2.0 imac.local mac.localdomain mac.local.', '/tmp/run-ab /tmp/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n/tmp/run-ab'),
     // A tool result that is JSON text (the controller's bash): its escapes `\n`, `\t` are no letters of a name.
     item('mac.local', [{ type: 'text', text: JSON.stringify({ output: '\nmac.local\n\tfix@mac.local\n/tmp/run-ab/x\nnmac.local' }) }]),
@@ -96,7 +139,7 @@ test('脱敏只换差异取值里作为完整名字出现的机器身份：键�
   ] };
   const redacted = redact(report, roots, machine);
   assert.deepEqual(redacted, { ...report, differences: [
-    item({ fix: '<user>', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(<user>) gid=20', '<home>/x', '/Users/fixture/x', 'the fix.', '/home/<user>/x']),
+    item({ fix: '<user>', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(<user>) gid=20', '<home>/x', '/Users/fixture/x', 'the fix.', '/home/<user>/x'], 'command.id', '/messages/73/parts/1/content'),
     item('Darwin <hostname> 27.2.0 imac.local mac.localdomain <hostname>.', '<TMPDIR>/run-ab <TMPDIR>/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n<TMPDIR>/run-ab'),
     item('<hostname>', [{ type: 'text', text: JSON.stringify({ output: '\n<hostname>\n\t<user>@<hostname>\n<TMPDIR>/run-ab/x\nnmac.local' }) }]),
     item(JSON.stringify({ output: '\n<hostname>\n<user>@x\n<TMPDIR>/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix@x\\n/tmp/run-ab/x' })),
