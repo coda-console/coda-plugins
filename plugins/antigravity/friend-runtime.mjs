@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { addAbortListener } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -5,9 +7,10 @@ import { PassThrough, Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { readFrames } from '@coda-console/protocol/frames';
+import plugin from './package.json' with { type: 'json' };
 import { registerRuntime } from './isolated-runtime.mjs';
-import { antigravityAdapter, layerConfig } from './agent/lend-adapter.mjs';
-import { runLend, verifyLayer } from './agent/lend.mjs';
+import { antigravityAdapter } from './agent/lend-adapter.mjs';
+import { locate, resolveLayer, runLend } from './agent/lend.mjs';
 import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { readLogin as readCredential, rpc, supported } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
@@ -24,7 +27,7 @@ let dispose;
 // The friend stream (`session`) is what borrowers whose Coda predates that still open: no agy, Layer or anything else is started
 // for it; the first request it is written is answered with the error OUTDATED and the stream ends. `probeLaunch` starts the
 // catalog probe's agy, in agent-layer as lent sessions run.
-export async function activate(coda, { probeLaunch = runLend, recheckLogin = readCredential } = {}) {
+export async function activate(coda, { probeLaunch = runLend, recheckLogin = readCredential, resolve = resolveLayer } = {}) {
   const links = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const root = await realpath(coda.plugin.state);
@@ -72,18 +75,24 @@ export async function activate(coda, { probeLaunch = runLend, recheckLogin = rea
   const runtime = supported(process.platform) && await registerRuntime(coda, {
     agent: 'antigravity', title: 'Antigravity',
     async discoverCatalog(signal, previous) {
-      const manifest = layerConfig(await coda.settings.get());
-      if (manifest.message) return { models: [], failed: true, installed: false, reason: manifest.message };
-      if (previous?.layer === manifest.sha256 && previous.path === manifest.path) {
-        const { message } = await verifyLayer(manifest);
-        if (message) return { models: [], failed: true, installed: false, reason: message };
+      const manifest = resolve();
+      const { descriptor } = antigravityAdapter();
+      const check = await locate(manifest, descriptor, signal);
+      const failed = reason => ({ models: [], failed: true, installed: false, reason });
+      if (!check.supported) return failed(check.message);
+      const source = await boundAgy(coda, signal);
+      if (!source) return failed('出借机没有可用的 Antigravity');
+      const harness = createHash('sha256');
+      try {
+        for await (const chunk of createReadStream(source, { signal })) harness.update(chunk);
+      } catch { return failed('无法核对出借机的 Antigravity'); }
+      const key = JSON.stringify([manifest.sha256, check.runnerDigest, harness.digest('hex'), plugin.version, descriptor.requires]);
+      if (previous?.key === key) {
         const credentials = await recheckLogin(signal).then(token => token ? 'ready' : 'missing', () => 'error');
         return { ...previous, credentials };
       }
-      const source = await boundAgy(coda, signal);
-      if (!source) return { models: [], failed: true, installed: false, reason: '出借机没有可用的 Antigravity' };
-      const result = await discoverCatalog(root, source, manifest, probeLaunch, signal);
-      return { ...result, layer: manifest.sha256, path: manifest.path };
+      const result = await discoverCatalog(root, source, check, probeLaunch, signal);
+      return { ...result, key };
     },
   });
   dispose = () => {
@@ -102,14 +111,14 @@ export function deactivate() {
   return close?.();
 }
 
-async function discoverCatalog(root, source, manifest, launch, cancellation) {
+async function discoverCatalog(root, source, located, launch, cancellation) {
   const stop = new AbortController();
   const signal = AbortSignal.any([cancellation, stop.signal, AbortSignal.timeout(LIMITS.collect)]);
   const directory = await mkdtemp(join(root, 'catalog-probe-'));
   const input = new PassThrough(), output = new PassThrough();
   const frames = readFrames(Readable.toWeb(output), { maxBytes: MAX_BYTES });
   let status, agentCapabilities, callId = 0;
-  const done = launch(antigravityAdapter({ source, catalog: true }), { directory, manifest, input, output, signal,
+  const done = launch(antigravityAdapter({ source, catalog: true }), { directory, located, input, output, signal,
     onReadiness: value => { status = value; }, onLog: log => console.error(log.message) }).finally(() => output.end());
   try {
     async function call(method, params) {
@@ -134,8 +143,8 @@ async function discoverCatalog(root, source, manifest, launch, cancellation) {
     });
     return { models, defaultModel: model.currentValue, agentCapabilities, credentials: status.credentials.state, installed: true };
   } catch {
-    return { models: [], failed: true, agentCapabilities, installed: status?.installed ?? false,
-      credentials: status?.credentials.state, reason: status?.catalog.reason };
+    return { models: [], failed: true, agentCapabilities, installed: false,
+      credentials: status?.credentials.state, reason: status?.catalog.reason ?? '出借机 Antigravity 模型目录探测失败' };
   } finally {
     stop.abort();
     await frames.return();

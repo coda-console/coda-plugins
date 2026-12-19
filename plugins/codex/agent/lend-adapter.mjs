@@ -11,10 +11,6 @@ const catalogFile = '.codex/model-catalog.json';
 const config = { ...borrowedConfig('/workspace/view/home/' + catalogFile), cli_auth_credentials_store: 'ephemeral' };
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
 
-export function testManifest(options) {
-  return resolveLayer(process.env.CODA_CODEX_TEST_MANIFEST, process.env.CODA_CODEX_TEST_SHA256, options);
-}
-
 export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Layer 出借仅供测试');
   const descriptor = {
@@ -99,7 +95,7 @@ wire_api = "responses"
 requires_openai_auth = true
 `;
   }
-  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: testManifest(),
+  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: resolveLayer(),
     onState({ phase, projectEnvironment }) {
       if (phase === 'running') process.send({ projectEnvironment });
     },

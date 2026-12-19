@@ -109,16 +109,9 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 agent-layer 里出借
 
-在 Apple Silicon Mac 上，Antigravity 1.22.7 默认改用平台包 `@coda-console/layer-darwin-arm64@1.4.5`。出借机的 agy 从 1.5.21 升到 1.6.x 后，借用会话仍可正常工作。Layer 支持令牌写回、整机视图（`project-root`）和借用会话所需的 MCP 转发（`mcp-forward`）。以下两项留空即可。插件按随版本钉住的 SHA-256 校验清单。
+在 Apple Silicon Mac 上，Antigravity 1.22.8 只用插件钉住的平台包 `@coda-console/layer-darwin-arm64@1.4.5`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型。制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
 
-开发时可在 agent-layer 仓运行 `make release`，保留 `dist/release/` 里的 `layer`、`layer-lend`、`manifest.json`。开发制品也须支持 `mcp-forward` 才能出借会话。本地构建使用 ad hoc 签名，只有 `layer` 需要 Hypervisor 授权。同时填写以下两项可覆盖平台包，只填一项会报告未就绪。
-
-| 插件设置 | 填写内容 |
-| --- | --- |
-| `antigravity.layerPath` | 发布目录中 `manifest.json` 的绝对路径 |
-| `antigravity.layerSha256` | 从可信构建取得的清单文件 SHA-256，64 位十六进制。可用 `shasum -a 256 dist/release/manifest.json` 计算 |
-
-旧设置若指向单个 `layer` 文件及其摘要，升级时请清空两项以使用平台包，或按上表同时替换两项。未迁移或校验失败时运行时报告未就绪，不启动旧入口。更换版本时整套更换并更新清单摘要。
+兼容预检失败时，目录发布 `installed: false`，在 `readiness.catalog.reason` 写明原因。隔离入口收到首个初始化或打开会话的请求后预检，失败时用原请求 ID 返回同一原因和 ACP 错误码 `-32603`。
 
 Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`layer-lend` 和 `layer`，再核对协议与特性，把 agy 的启动参数、环境、路径、命令规则和虚拟凭据声明经描述符 3 交给 `layer-lend run`。运行器从同一清单校验 `layer`，完成 HVF 自检、私有目录和策略准备、启动与审计。插件转发 ACP 标准流，在会话打开或提示应答中报告登录写回失败。普通和封装入口的提示词转换、重试提示过滤等处理不作用于出借流。
 
@@ -133,7 +126,7 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`layer
 
 关闭设置或旧版直连会话缺少可撤权的参与者绑定时，插件声明 `idleSnapshot: false`，运行器清理旧快照，既不恢复也不存盘。快照可能包含 agy 内存中的登录信息。密钥和快照都保存在出借机的私有会话目录里，不防能读取同一用户文件的进程。撤权时插件请求 Core 停止会话，再删除整个目录。
 
-在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为上述发布目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。运行器内部用例见 agent-layer 的 `lend/tests/`。
+在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。设置 `CODA_TEST_OLD_LAYER_LEND` 为从 agent-layer 提交 `6ca095a` 用 `go build -ldflags "-X main.version=6ca095a" ./cmd/layer-lend` 构建的运行器绝对路径，运行 `node --test test/plugins/antigravity/friend-runtime.test.mjs` 可复现旧版拒绝。运行器内部用例见 agent-layer 的 `lend/tests/`。
 
 ## 已知限制
 

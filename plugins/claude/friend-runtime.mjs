@@ -32,7 +32,7 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
-export async function activate(coda) {
+export async function activate(coda, { resolve = layerManifest } = {}) {
   const sessions = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
@@ -129,7 +129,7 @@ export async function activate(coda) {
   const isolated = await registerRuntime(coda, {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
-    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
+    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal, resolve()),
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };
   return runtime;
@@ -149,7 +149,7 @@ function modelCatalog(session) {
   return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
 }
 
-async function discoverCatalog(state, stop) {
+async function discoverCatalog(state, stop, manifest) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   const signal = AbortSignal.any([stop, AbortSignal.timeout(15_000)]);
   signal.throwIfAborted();
@@ -168,7 +168,7 @@ async function discoverCatalog(state, stop) {
       catalog = { models: [], failed: true };
     }
     // Whether a borrowed session can run in Layer, published with the catalog (isolated-runtime.mjs).
-    const layer = await layerUnready(layerManifest(), stop, session.env).catch(() => '无法核对 Layer 制品') ?? null;
+    const layer = await layerUnready(manifest, stop, session.env).catch(() => '无法核对 Layer 制品') ?? null;
     return { ...catalog, credentials: session.credentials ?? 'error', layer };
   } finally {
     signal.removeEventListener('abort', abort);
