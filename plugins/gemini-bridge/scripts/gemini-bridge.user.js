@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.15
-// @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，仅处理文本。
+// @version      0.2.16
+// @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*
 // @noframes
@@ -226,12 +226,86 @@
     return { text, done, codeControls, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') };
   }
 
-  function hasAttachment() {
-    const area = editor()?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
+  const composer = input => input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
+  const uploadNotice = '长文本会在发送消息前上传给 Google，可能消耗附件额度';
+  const tileSelector = '[data-test-id="attachment-tile"]';
+  function hasAttachment(own) {
+    const area = composer(editor());
     if (area?.querySelector?.('file-preview, upload-preview, attachment-chip, uploaded-file, [data-test-id="file-preview"], [data-test-id="attachment-preview"], [data-test-id="uploaded-file"]') ||
+        [...(area?.querySelectorAll?.(tileSelector) ?? [])].some(tile => tile !== own?.tile) ||
         [...(area?.querySelectorAll?.('input[type=file]') ?? [])].some(el => el.files?.length)) return true;
     return all(document, 'button[aria-label], [role="button"][aria-label]').some(el =>
+      el !== own?.remove && !el.closest('user-query, model-response, message-content, [data-message-author-role]') &&
       /^(remove (file|attachment|image|“)|移除[“「]|移除附件|移除文件|移除檔案|移除图片|移除圖片)/i.test(el.getAttribute('aria-label')?.trim()));
+  }
+
+  async function confirmPlan(s, turn, stage) {
+    const { id, plan } = turn;
+    const reply = await post(s, 'text_plan', { id, plan, stage });
+    if (reply.id !== id || reply.plan !== plan || reply.stage !== stage || !live(s) || s.turn !== turn)
+      throw Error('本轮附件指令已失效');
+    return reply;
+  }
+
+  // 只认编辑区里的完整移除标签。上传中发送按钮也可能已亮，不能用它判断文件就绪。
+  function uploaded(own) {
+    const { area, name } = own;
+    if (own.changed) throw Error('附件状态变化');
+    const tile = area.querySelector('ul > li > div' + tileSelector);
+    if (area.querySelector('[role="alert"], [aria-invalid="true"], [data-test-id*="error"], [data-status="failed"]'))
+      throw Error('附件上传失败');
+    if (!tile && !own.tile && !hasAttachment()) return false;
+    const remove = tile?.querySelector('button[type="button"][aria-label="移除“' + name + '”"]');
+    if (!remove || !visible(tile) || !visible(remove) || !enabled(remove) ||
+        (own.tile && (own.tile !== tile || own.remove !== remove)) ||
+        /失败|出错|重试|failed|error|retry/i.test(tile.innerText)) throw Error('附件归属不明');
+    own.tile = tile;
+    own.remove = remove;
+    if (hasAttachment(own)) throw Error('检测到其他附件');
+    return !area.querySelector('[role="progressbar"], [aria-busy="true"]') &&
+      all(tile, 'div > span').some(el => el.innerText === 'TXT');
+  }
+
+  async function upload(s, turn, input, check) {
+    const { text, content } = await confirmPlan(s, turn, 'claim');
+    const name = 'coda-' + turn.plan + '.txt';
+    if (typeof text !== 'string' || !text.includes(name) || text.length > 32000 ||
+        typeof content !== 'string' || !content) throw Error('无效的附件计划');
+    const file = new File([content], name, { type: 'text/plain' });
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const expected = new TextEncoder().encode(content);
+    if (bytes.length !== expected.length || !bytes.every((byte, i) => byte === expected[i]) ||
+        await file.text() !== content) throw Error('附件文字不一致');
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    const event = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true, composed: true });
+    await confirmPlan(s, turn, 'paste');
+    check();
+    ensureEmpty(input);
+    const own = turn.own = { area: composer(input), name };
+    // 轮询间隔内也要固定最先出现的节点，不能接受同名替换或一度消失的就绪标记。
+    turn.watch = new MutationObserver(() => {
+      try {
+        check();
+        if (!own.ready && (!placeholder(input) || (!uploaded(own) && own.stable !== undefined))) own.changed = true;
+      } catch { own.changed = true; }
+    });
+    turn.watch.observe(own.area, { childList: true, subtree: true, attributes: true, characterData: true });
+    if (event.clipboardData?.files.length !== 1 || input.dispatchEvent(event) || !event.defaultPrevented)
+      throw Error('网页未接收附件');
+    await waitFor(s, () => {
+      check();
+      if (!placeholder(input)) throw Error('出现草稿');
+      if (!uploaded(own)) {
+        if (own.stable !== undefined) throw Error('附件状态变化');
+        return false;
+      }
+      own.stable ??= Date.now();
+      return Date.now() - own.stable >= 400;
+    }, '附件未就绪', turn);
+    own.ready = true;
+    await confirmPlan(s, turn, 'write');
+    return text;
   }
 
   // 只看空编辑器的结构，不取草稿内容。空格、附件和不认识的节点都不当作占位符。
@@ -292,7 +366,8 @@
   }
 
   function write(input, text, check) {
-    ensureEmpty(input);
+    check();
+    if (!placeholder(input)) throw Error('请先检查草稿，未发送');
     input.focus();
     // 上一轮发送后 Quill 的根节点可能暂时为空。按逻辑行写段落，不依赖空白占位。
     const paragraphs = input.matches('.ql-editor');
@@ -311,7 +386,7 @@
     }
     // 聚焦可能恢复草稿或切换编辑器，写入前再次核对。
     check();
-    ensureEmpty(input);
+    if (!placeholder(input)) throw Error('请先检查草稿，未发送');
     input.replaceChildren(content);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     return () => {
@@ -390,7 +465,7 @@
               if (JSON.parse(r.responseText).cancelledId === data.id) return resolve({ cancelled: true });
             } catch {}
           }
-          if (method === 'GET' && r.status === 200) {
+          if ((method === 'GET' || data?.behaviour === 'text_plan') && r.status === 200) {
             try { return resolve(JSON.parse(r.responseText)); } catch { return reject(Error('网页桥响应不匹配')); }
           }
           reject(Error('网页桥 HTTP ' + r.status));
@@ -435,12 +510,15 @@
     return noConversation() && empty(editor()) && temporary() && !composerButton(stopLabel) && selectedModel(editor());
   }
   const lastQuery = () => all(document, 'user-query').at(-1);
-  const pageAnchor = () => ({ path: location.pathname, last: replies().at(-1), query: lastQuery() });
+  function pageAnchor() {
+    const last = replies().at(-1);
+    const query = lastQuery();
+    return { path: location.pathname, last, query, question: query?.innerText, text: last && readReply(last) };
+  }
   function samePage(s) {
-    if (!s.auto) return true;
-    if (!s.used) return noConversation();
+    if (!s.used) return s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank();
     return !!s.page?.last && s.page.path === location.pathname && s.page.last === replies().at(-1) &&
-      s.page.query === lastQuery();
+      s.page.query === lastQuery() && s.page.question === s.page.query?.innerText && readReply(s.page.last) === s.page.text;
   }
   function checkIdle(s) {
     if (!live(s) || !samePage(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()))
@@ -472,6 +550,7 @@
     if (s.epoch && s.epoch !== epoch) {
       s.id = crypto.randomUUID();
       s.lastId = 0;
+      s.completedId = null;
     }
     s.epoch = epoch;
   }
@@ -492,21 +571,23 @@
   }
   function live(s) { return s === session && !s.failing && authorized(s); }
   function stop(s) {
+    s.turn?.watch?.disconnect();
     if (s.turn?.sent && s.turn.path === location.pathname && authorized(s) && temporary() &&
-        (!s.turn.query || s.turn.query === lastQuery())) {
+        (!s.turn.query || s.turn.query === lastQuery()) && !hasAttachment(s.turn.own)) {
       composerButton(stopLabel)?.click();
-      if (s.auto && session === s) s.page = pageAnchor();
+      if (session === s) s.page = pageAnchor();
     }
     s.working = false;
     s.turn = null;
-    s.completedPath = null;
-    s.spec = '';
+    s.completedId = null;
+    s.plan = undefined;
     s.prompt = '';
   }
   function disconnect(s, reason) {
     if (session !== s) return;
     session = null;
     if (s.working) reason += ' · 本轮结果未确认，未自动重发';
+    if (s.turn?.uploading) reason += ' · 文件可能已上传给 Google，请勿手动发送残留内容或重复执行工具';
     stop(s);
     show(reason + ' · 点击连接');
     if (s.polled && !s.claiming) post(s, 'disconnect').catch(() => {});
@@ -586,7 +667,7 @@
     const path = location.pathname;
     const failure = new SelectionError('无法确认网页模型和强度');
     const check = () => {
-      if (!live(s) || s.turn !== turn || location.pathname !== path ||
+      if (!live(s) || s.turn !== turn || !samePage(s) || location.pathname !== path ||
           !temporary() || composerButton(stopLabel)) throw Error('对话页面已切换或正在生成');
       const input = editor();
       ensureEmpty(input);
@@ -674,24 +755,22 @@
     if (ready !== true) ready.click();
     await waitFor(s, () => temporary() && blank() && editor(), '请打开空白临时对话');
     check();
-    if (s.auto) {
-      s.used = false;
-      s.page = null;
-    }
+    s.used = false;
+    s.page = null;
   }
 
   async function monitor(s, turn) {
     let last = '', emitted = '', changedAt = Date.now(), sawStop = false, sawCodeControls = false;
     while (live(s) && s.turn === turn) {
-      if (s.auto) {
-        const query = lastQuery();
-        if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
-        if (query !== turn.previousQuery) turn.query = query;
-        if (hasAttachment()) throw Error('检测到附件');
-      }
+      const query = lastQuery();
+      if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
+      if (query !== turn.previousQuery) turn.query = query;
+      if (turn.own && !turn.own.area.contains(turn.own.tile)) turn.own = undefined;
+      if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
+        throw Error('检测到附件');
       if (location.pathname !== turn.path) {
         // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || (s.auto && !turn.query))
+        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || !turn.query)
           throw Error('对话页面已切换');
         turn.path = location.pathname;
       }
@@ -708,11 +787,13 @@
         sawCodeControls ||= current.codeControls;
         const stable = Date.now() - changedAt;
         const fastEnd = !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
-        const complete = !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
+        const complete = !turn.own && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
         const hold = sawCodeControls || current.hold;
         const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
         if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
+        // 在等待最后一段流回执前固定节点，不能把等待期间换入的对话认作原页。
+        if (complete) s.page = pageAnchor();
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
           if (!live(s) || s.turn !== turn) return;
@@ -720,12 +801,11 @@
           emitted = prefix;
         }
         if (complete && live(s) && s.turn === turn) {
-          // 回执等待期间即使网址没变，也不能把后来替换的对话记成已用的页。
-          if (s.auto) s.page = pageAnchor();
+          if (!samePage(s)) throw Error('临时对话已切换');
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
-          s.completedPath = turn.path;
+          s.completedId = turn.query && turn.id;
           s.completedModel = turn.target || s.model;
           s.working = false;
           s.turn = null;
@@ -741,12 +821,16 @@
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
     const page = pageAnchor();
     const { path } = page;
+    const href = location.href;
+    const original = editor();
+    const area = composer(original);
     const expected = turn.target || s.model;
-    const current = selectedModel(editor());
-    if (turn.toolContinuation && (s.completedPath !== path || s.completedModel !== expected))
-      throw Error('工具回传的网页对话或目标档位已改变，未发送');
-    // 工具续轮只纠正网页重置为自动。手动选到其他模型时保留现场。
-    if (current !== expected && (turn.toolContinuation ? current === '自动' : turn.target)) {
+    const current = selectedModel(original);
+    if (!samePage(s) || (s.used ? !s.completedId || s.completedId !== turn.previousId || s.completedModel !== expected
+      : turn.previousId != null || turn.returningTools || turn.toolContinuation))
+      throw Error('续轮的网页对话或目标档位已改变，未发送');
+    // 原页仅允许机主在网页退回自动时恢复原档位，手动换到其他档位则停止。
+    if (current !== expected && (s.used ? current === '自动' && (turn.toolContinuation || turn.target) : turn.target)) {
       await selectModel(s, turn, current, expected);
       if (!live(s) || s.turn !== turn) return;
     }
@@ -757,22 +841,34 @@
           page.query !== lastQuery() || page.last !== replies().at(-1)) throw Error('对话页面已切换');
       if (editor() !== input) throw Error('输入框已切换');
       checkModel(expected, input);
-      if (hasAttachment()) throw Error('输入框出现附件');
+      if (turn.plan && (!area || composer(input) !== area || original !== input || location.href !== href))
+        throw Error('附件页面已改变');
+      if (!turn.own && hasAttachment()) throw Error('输入框出现附件');
+      if (turn.own?.ready && !uploaded(turn.own)) throw Error('附件状态变化');
     };
-    check();
+    if (turn.plan) {
+      check();
+      ensureEmpty(input);
+      turn.uploading = true;
+      text = await upload(s, turn, input, check);
+    }
     const plain = text.replace(/\r\n?/g, '\n');
     const readBack = write(input, plain, check);
     const send = await readyToSend(check, readBack, plain);
+    if (turn.plan) await confirmPlan(s, turn, 'send');
     check();
     turn.before = snapshot();
-    if (composerButton(sendLabel) !== send) throw Error('发送按钮已变化');
+    if (composerButton(sendLabel) !== send || (turn.plan && !area.contains(send))) throw Error('发送按钮已变化');
     if (readBack() !== plain) throw new InputError();
-    if (s.auto) turn.previousQuery = lastQuery();
+    turn.previousQuery = lastQuery();
     turn.path = location.pathname;
+    turn.watch?.disconnect();
+    turn.sentAt = Date.now();
     turn.sent = true;
     s.used = true;
     s.opening = false;
     send.click();
+    if (lastQuery() !== turn.previousQuery) turn.query = lastQuery();
     await post(s, 'ack', { id: turn.id });
     await monitor(s, turn);
   }
@@ -782,33 +878,36 @@
     if (!Number.isSafeInteger(id) || id <= s.lastId) return;
     s.lastId = id;
     if (name === 'stop_response') {
+      if (s.turn?.plan) return disconnect(s, '本轮已取消');
       stop(s);
       return;
     }
     if (s.turn) throw Error('上一轮尚未结束');
     if (s.auto) checkIdle(s);
+    else if (!samePage(s)) throw Error('临时对话已切换');
     s.working = true;
     switch (name) {
       case 'new_chat':
-        s.completedPath = null;
-        s.spec = s.prompt = '';
+        s.completedId = null;
+        s.plan = undefined;
+        s.prompt = '';
         await fresh(s, targetModel(action.webTarget));
         break;
-      case 'add_file':
-        // 纯文本桥的 workspace_spec 由网关合成。作为上下文内联，无需访问本机文件。
-        if (action.fileName !== 'workspace_spec.txt' || action.isBase64 || action.mimeType !== 'text/plain' ||
-            typeof action.content !== 'string' || s.spec) throw Error('仅接受文本上下文');
-        s.spec = action.content;
+      case 'text_plan':
+        if (s.prompt || s.plan || typeof action.plan !== 'string' || !uuid.test(action.plan)) throw Error('无效的附件计划');
+        s.plan = action.plan;
         break;
       case 'prompt':
-        if (typeof action.text !== 'string' || !action.text || s.prompt) throw Error('指令为空或重复');
+        if (typeof action.text !== 'string' || !action.text || s.prompt || s.plan) throw Error('指令为空或重复');
         s.prompt = action.text;
         break;
       case 'start_completion': {
-        if (!s.prompt) throw Error('缺少指令');
-        const text = s.spec ? '<workspace_spec.txt>\n' + s.spec + '\n</workspace_spec.txt>\n\n' + s.prompt : s.prompt;
-        s.spec = s.prompt = '';
-        const turn = s.turn = { id, sent: false, target: targetModel(action.webTarget), toolContinuation: action.toolContinuation === true };
+        if ((!s.prompt && !s.plan) || s.plan !== action.plan) throw Error('缺少本轮指令');
+        const text = s.prompt;
+        const turn = s.turn = { id, plan: s.plan, sent: false, target: targetModel(action.webTarget),
+          previousId: action.previousId, returningTools: action.returningTools, toolContinuation: action.toolContinuation === true };
+        s.plan = undefined;
+        s.prompt = '';
         // 继续收取 stop_response，避免等待完成期间阻塞取消。
         start(s, turn, text).catch(error => {
           if (live(s) && s.turn === turn) fail(s, action, error);
@@ -822,17 +921,28 @@
 
   async function fail(s, action, error) {
     const beforeStart = action.command === 'start_completion' && s.turn?.id === action.id && !s.turn.sent;
+    const attachment = beforeStart && s.turn.uploading && live(s);
     const input = error instanceof InputError && beforeStart && live(s);
     const selection = error instanceof SelectionError && live(s) &&
       (beforeStart || (action.command === 'new_chat' && !s.turn && s.lastId === action.id));
+    const context = action.returningTools && !selection && !input && live(s) &&
+      (beforeStart || (action.command === 'start_completion' && !s.turn && s.lastId === action.id));
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
     const reported = await post(s, 'error', { id: action.id, command: action.command,
-      message: 'Coda browser action failed', code: selection ? 'selection_failed_before_send' :
+      message: 'Coda browser action failed', code: attachment ? 'attachment_failed_before_send' :
+        context ? 'tool_context_before_send' : selection ? 'selection_failed_before_send' :
         input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
     }).catch(() => null);
-    let message = error.message;
-    if ((selection || input) && reported && authorized(s)) {
+    let message = s.turn?.uploading ? '附件轮次中断' : error.message;
+    if (attachment && reported && authorized(s)) {
+      s.working = false;
+      message = '网页附件或输入核验失败，本次网页消息未发送。';
+      if (action.returningTools) message += '工具已执行，结果未发送，请勿重复执行。';
+    } else if (context && reported && authorized(s)) {
+      s.working = false;
+      message = '工具已执行，结果未发送，请勿重复执行';
+    } else if ((selection || input) && reported && authorized(s)) {
       s.working = false;
       message += '，本次网页消息未发送';
       if (selection) message += '，请核对档位后重新连接';
@@ -855,7 +965,7 @@
         if (s.auto && claim) await handshake(s);
         if (!live(s)) break;
         const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account,
-          coda: s.auto ? '2' : '1', models: '1', reply: '1', claim: claim ? '1' : '0' });
+          coda: s.auto ? '2' : '1', models: '1', reply: '1', context: '2', claim: claim ? '1' : '0' });
         if (s.auto) params.set('epoch', s.epoch);
         s.polled = true;
         s.claiming = claim;
@@ -880,11 +990,11 @@
       if (!live(s)) break;
       if (batch.replaced) return disconnect(s, '另一标签已连接');
       if (batch.interrupted) return disconnect(s, '上轮结果未确认，未自动重发');
-      if (s.auto && !s.turn) checkIdle(s);
+      if (s.auto && !s.turn && !batch.commands?.length) checkIdle(s);
       if (s.auto && (claim || batch.commands) && batch.site !== s.site) throw Error('本机托管授权不匹配');
       if (s.auto && claim && (batch.connected !== true || batch.commands))
         throw Error('未确认本机网关连接');
-      if (claim) show('Bridge active · 点击断开', true);
+      if (claim) show('Bridge active · ' + uploadNotice + ' · 点击断开', true);
       claim = false;
       delay = 1000;
       for (const action of batch.commands || []) {
@@ -904,10 +1014,10 @@
     const model = selectedModel(editor());
     if (!model) return show('无法确认网页模型档位，请核对后再连接');
     const profile = identity();
-    if (auto && !profile) return show('无法确认当前 Google 账号');
+    if (!profile) return show('无法确认当前 Google 账号');
     const saved = auto && grant();
     if (auto && (typeof saved !== 'string' || (enroll ? saved !== '' : !saved))) return show('请核对自动连接授权');
-    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, spec: '', prompt: '',
+    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, prompt: '',
       auto, enroll, identity: profile, grant: saved };
     show('连接中…');
     const failed = error => disconnect(s, error.message);
@@ -946,7 +1056,7 @@
     setTimeout(() => { waiting = false; watchPage(); }, 1500);
   }
 
-  show('连接 Coda · Use this tab as bridge');
+  show('连接 Coda · ' + uploadNotice);
   document.body.append(button);
   button.addEventListener('click', event => {
     if (!event.isTrusted) return;
