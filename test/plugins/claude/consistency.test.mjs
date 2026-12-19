@@ -22,7 +22,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { hostname, tmpdir, userInfo } from 'node:os';
+import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -170,7 +170,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
     },
   };
 
-  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent, normalize: ['normalize.json'], machine: { host: hostname(), user: userInfo().username },
+  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent, normalize: ['normalize.json'], machine: { host: hostname(), user: userInfo().username, home: homedir() },
     meta: { claude: version, sdk: dependencies['@anthropic-ai/claude-agent-sdk'], layer: JSON.parse(await readFile(manifest)).version,
       '模型端点': 'ANTHROPIC_BASE_URL 指向录制器，两侧同为合成 API key；自定义 ANTHROPIC_BASE_URL 时 Claude Code 跳过托管设置（managed settings），这条路径未覆盖' } });
 });

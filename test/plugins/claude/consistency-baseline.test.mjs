@@ -17,36 +17,89 @@ test('改名、删除探测：路径引号括起、只动本次运行目录里�
 });
 
 // A machine's identity as a run's entry gives it to redact: fixed, so these hold under any account on any host.
-const MACHINE = { host: 'mac-7.local', user: 'tester' };
+const MACHINE = { host: 'mac-7.local', user: 'tester', home: '/Users/tester' };
 
 test('脱敏只换本次运行自己的临时根：系统临时目录里 Claude 后台任务的固定路径不动，换一个 TMPDIR 同一份报告照样过棘轮', () => {
   const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8');
   assert.match(committed, /"local": "[^"]*\/private\/tmp\/claude-\d+\/<tmp>\/<tmp>\/tasks\//);
   for (const tmp of ['/private/tmp', '/private/var/folders/ab/cd_ef/T']) {
-    const raw = JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', MACHINE.host).replaceAll('<user>', MACHINE.user));
-    const written = redact(raw, [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`], MACHINE);
+    const written = redact(restored(committed, tmp, MACHINE), [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`], MACHINE);
     assert.deepEqual(ratchet(JSON.parse(committed), written), [], tmp);
     assert.equal(JSON.stringify(written, null, 2) + '\n', committed, tmp);
   }
 });
 
+// The committed baseline as a run on `machine` writes it before redaction, under `tmp`: each placeholder its value there.
+const restored = (committed, tmp, machine) => JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', machine.host).replaceAll('<user>', machine.user));
+
+test('脱敏只在身份上下文里换账号与短主机名：账号、主机是常见英文词时，还原成这个身份的基线脱敏后原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  for (const user of ['root', 'user', 'fix', 'tester']) {
+    const machine = { host: 'rig.local', user, home: user === 'root' ? '/root' : `/Users/${user}` };
+    const written = redact(restored(committed, tmp, machine), [`${tmp}/claude-consistency-<tmp>`, `${tmp}/claude-consistency-lender-<tmp>`], machine);
+    assert.deepEqual(ratchet(JSON.parse(committed), written), [], user);
+    assert.equal(JSON.stringify(written, null, 2) + '\n', committed, user);
+  }
+});
+
+test('脱敏：主机名不带点（Linux 出借机常见，如 rig）时，hostname 与 uname 探测的基线回放脱敏后原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  const machine = { host: 'rig', user: 'tester', home: '/Users/tester' }, probes = ['command.hostname', 'command.uname'];
+  const only = report => ({ ...report, differences: report.differences.filter(item => probes.includes(item.probe)) });
+  const written = redact(only(restored(committed, tmp, machine)), [`${tmp}/claude-consistency-<tmp>`], machine);
+  assert.deepEqual(ratchet(only(JSON.parse(committed)), written), []);
+  assert.deepEqual(written, only(JSON.parse(committed)));
+});
+
+test('脱敏：普通句子里与账号、短主机名同名的词保持原文，HOME、/Users 与 /home 下的账号段、账号@主机、USER= 与 uid 里的账号照换', () => {
+  const item = (local, borrowed) => ({ probe: 'p', request: 'p#0', path: '/system/0', local, borrowed, class: 'fix' });
+  const values = (machine, local, borrowed) => {
+    const [redacted] = redact({ differences: [item(local, borrowed)] }, [], machine).differences;
+    return [redacted.local, redacted.borrowed];
+  };
+  const root = { host: 'rig.local', user: 'root', home: '/root' };
+  assert.deepEqual(values(root, 'an independent root session on the rig', ['/root/x', 'root@rig', 'root@rig.local:/root', 'root', 'rig']),
+    ['an independent root session on the rig', ['<home>/x', '<user>@<hostname>', '<user>@<hostname>:<home>', '<user>', '<hostname>']]);
+  assert.deepEqual(values(root, 'USER=root\nLOGNAME=root uid=0(root) gid=0(root)', 'Darwin rig.local 27.2.0 rig.localdomain /x/root /rootfs'),
+    ['USER=<user>\nLOGNAME=<user> uid=0(<user>) gid=0(root)', 'Darwin <hostname> 27.2.0 rig.localdomain /x/root /rootfs']);
+  // A host name without a dot: the whole value, with blanks, line ends or their escapes around it, and the node name uname gives.
+  const rig = { host: 'rig', user: 'tester', home: '/Users/tester' };
+  assert.deepEqual(values(rig, ['rig\r', ' rig\n', JSON.stringify({ output: 'rig\n' }), 'Linux rig 6.8.0 x86_64', 'Darwin rig 27.2.0'],
+    ['the rig is up', 'rig\\\\n', JSON.stringify({ output: 'the rig\n' }), 'Linux rig', 'Darwin rigs 27.2.0']),
+    [['<hostname>\r', ' <hostname>\n', JSON.stringify({ output: '<hostname>\n' }), 'Linux <hostname> 6.8.0 x86_64', 'Darwin <hostname> 27.2.0'],
+      ['the rig is up', 'rig\\\\n', JSON.stringify({ output: 'the rig\n' }), 'Linux rig', 'Darwin rigs 27.2.0']]);
+  // Not a uname line, a quoted word of prose, a key of a JSON text: the same word stays.
+  assert.deepEqual(values(rig, 'The Linux rig is ready to use.', ['Use the "rig" to lift the load.', JSON.stringify({ rig: 'available' })]),
+    ['The Linux rig is ready to use.', ['Use the "rig" to lift the load.', JSON.stringify({ rig: 'available' })]]);
+  // Quoted assignments, the quotes kept, as a shell prints them and as a JSON text holds them; a value the name only begins stays.
+  assert.deepEqual(values(rig, 'USER="tester" LOGNAME=\'tester\'', [JSON.stringify({ output: 'USER="tester"\n' }), 'USER="testers"']),
+    ['USER="<user>" LOGNAME=\'<user>\'', [JSON.stringify({ output: 'USER="<user>"\n' }), 'USER="testers"']]);
+  assert.deepEqual(values(rig, 'USER="tester backup"', "LOGNAME='tester/backup'"), ['USER="tester backup"', "LOGNAME='tester/backup'"]);
+  const fix = { host: 'rig', user: 'fix', home: '/Users/fix' };
+  assert.deepEqual(values(fix, 'errors to fix, then fix it', ['/Users/fix/x', '/home/fix', 'fix@host', 'rig.local', 'see @rig', 'the rig is up']),
+    ['errors to fix, then fix it', ['<home>/x', '/home/<user>', '<user>@host', '<hostname>', 'see @<hostname>', 'the rig is up']]);
+  const user = { host: 'rig.local', user: 'user', home: '/var/empty' };
+  assert.deepEqual(values(user, '{"role":"user","text":"the user said"}', ['/home/user/x', '/Users/user', 'user@host', '/home/username']),
+    ['{"role":"user","text":"the user said"}', ['/home/<user>/x', '/Users/<user>', '<user>@host', '/home/username']]);
+});
+
 test('脱敏只换差异取值里作为完整名字出现的机器身份：键名、报告自己的字段、含同样片段的词与路径不动，新的待修照样拦下', () => {
-  const machine = { host: 'mac.local', user: 'fix' }, roots = ['/tmp/run-ab'];
+  const machine = { host: 'mac.local', user: 'fix', home: '/Users/fix' }, roots = ['/tmp/run-ab'];
   const item = (local, borrowed) => ({ probe: 'fix.probe', request: 'fix.probe#0', path: '/tools/fix', local, borrowed, class: 'fix', gap: 'G3' });
   const report = { meta: { local: 'fix on mac.local' }, coverage: [{ gap: 'G3', status: 'differs', fix: 2 }], differences: [
-    item({ fix: 'fix', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(fix) gid=20', '/Users/fix/x', '/Users/fixture/x', 'the fix.']),
+    item({ fix: 'fix', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(fix) gid=20', '/Users/fix/x', '/Users/fixture/x', 'the fix.', '/home/fix/x']),
     item('Darwin mac.local 27.2.0 imac.local mac.localdomain mac.local.', '/tmp/run-ab /tmp/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n/tmp/run-ab'),
     // A tool result that is JSON text (the controller's bash): its escapes `\n`, `\t` are no letters of a name.
-    item('mac.local', [{ type: 'text', text: JSON.stringify({ output: '\nmac.local\n\tfix\n/tmp/run-ab/x\nnmac.local' }) }]),
+    item('mac.local', [{ type: 'text', text: JSON.stringify({ output: '\nmac.local\n\tfix@mac.local\n/tmp/run-ab/x\nnmac.local' }) }]),
     // An escaped newline before each name, and a backslash itself (`\\` in JSON) and then `n`, which is no escape.
-    item(JSON.stringify({ output: '\nmac.local\nfix\n/tmp/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix\\n/tmp/run-ab/x' })),
+    item(JSON.stringify({ output: '\nmac.local\nfix@x\n/tmp/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix@x\\n/tmp/run-ab/x' })),
   ] };
   const redacted = redact(report, roots, machine);
   assert.deepEqual(redacted, { ...report, differences: [
-    item({ fix: '<user>', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(<user>) gid=20', '/Users/<user>/x', '/Users/fixture/x', 'the <user>.']),
+    item({ fix: '<user>', prefix: 'prefix fixture fix-up fix.js fix_2 refix' }, ['uid=501(<user>) gid=20', '<home>/x', '/Users/fixture/x', 'the fix.', '/home/<user>/x']),
     item('Darwin <hostname> 27.2.0 imac.local mac.localdomain <hostname>.', '<TMPDIR>/run-ab <TMPDIR>/run-ab/checkout /tmp/run-abc /x/tmp/run-ab /tmp/run-ab.d\n<TMPDIR>/run-ab'),
-    item('<hostname>', [{ type: 'text', text: JSON.stringify({ output: '\n<hostname>\n\t<user>\n<TMPDIR>/run-ab/x\nnmac.local' }) }]),
-    item(JSON.stringify({ output: '\n<hostname>\n<user>\n<TMPDIR>/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix\\n/tmp/run-ab/x' })),
+    item('<hostname>', [{ type: 'text', text: JSON.stringify({ output: '\n<hostname>\n\t<user>@<hostname>\n<TMPDIR>/run-ab/x\nnmac.local' }) }]),
+    item(JSON.stringify({ output: '\n<hostname>\n<user>@x\n<TMPDIR>/run-ab/x' }), JSON.stringify({ output: '\\nmac.local\\nfix@x\\n/tmp/run-ab/x' })),
   ] });
   // A 「待修」 the baseline does not have stays one when the user's name is the class it has.
   assert.deepEqual(ratchet({ differences: [] }, redacted).map(entry => entry.now), [1, 1, 1, 1]);

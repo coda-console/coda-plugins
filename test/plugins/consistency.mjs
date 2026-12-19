@@ -145,18 +145,32 @@ export function settle({ turn, end, cleanup }) {
 // A report as committed: in the values it quotes from the recordings (each difference's `local` and `borrowed`; their strings, not
 // their keys) this run's own temporary directories (`roots`, as the report writes them) as `<TMPDIR>/<name>` where a whole path is
 // one of them or in one (another path in the system's temporary directory, as Claude Code's own /tmp/claude-<uid>, stays as it is),
-// and the machine's identity (`machine`: `host`, `user`, as the caller gives them) as `<hostname>`, `<user>` where each is a whole
-// name, not part of a longer word, name or path segment; an escape (`\n`, `\r`, `\t`: an odd run of backslashes before the letter)
-// of a JSON text a tool result holds as a string, as the controller's do, is no part of one, a backslash itself (`\\`) and its
-// letter are. The report's own fields (class, gap, probe, path…) stay as they are. The ratchet compares the report of a run
-// redacted the same way.
-export function redact(report, roots, { host, user }) {
+// and the machine's identity (`machine`: `host`, `user`, `home`, as the caller gives them) only where it stands as one — an
+// account or host name may be an ordinary word (root, user, fix, rig), which stays as it is anywhere else: `home` (the whole path
+// value) as `<home>`; `user` as `<user>` in `/Users/<user>`, `/home/<user>`, `<user>@…`, `USER=`, `LOGNAME=`, `uid=<n>(<user>)`;
+// `host` as `<hostname>` where it is the whole name (one with a dot), and its first label in `<label>.local`, `@<label>`, the node
+// name of a uname line (`Linux|Darwin <label> <n>.<n>…` at the start of a line or a JSON string value), and a value that is that
+// label as a whole: a string, or a string value of a JSON text (after `:`, `[` or `,`, not a key), with blanks, line ends or their
+// escapes around it; and a string value that is the user name as a whole (a quoted assignment, `USER="<user>"`, `LOGNAME='<user>'`
+// or `USER=\"<user>\"`, keeps its quotes). A name is no part of a longer word, name or path segment; an
+// escape (`\n`, `\r`, `\t`: an odd run of backslashes before the letter) of a JSON text a tool result holds as a string, as the
+// controller's do, is no part of one, a backslash itself (`\\`) and its letter are. The report's own fields (class, gap, probe,
+// path…) stay as they are. The ratchet compares the report of a run redacted the same way.
+export function redact(report, roots, { host, user, home }) {
   const literal = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const after = chars => `(?:(?<![${chars}])|(?<=(?<!\\\\)(?:\\\\\\\\)*\\\\[nrt]))`;
-  const whole = name => new RegExp(`${after('\\w.-')}${literal(name)}(?![\\w-]|\\.\\w)`, 'g');
-  const rules = [...[...new Set(roots)].map(root => [new RegExp(`${after('\\w.~/-')}${literal(root)}(?![\\w.-])`, 'g'), `<TMPDIR>/${basename(root)}`]),
-    [whole(host), '<hostname>'], [whole(user), '<user>']];
-  const strings = value => typeof value === 'string' ? rules.reduce((text, [pattern, to]) => text.replace(pattern, to), value)
+  const end = '(?![\\w-]|\\.\\w)', label = host.split('.')[0], even = '(?<!\\\\)(?:\\\\\\\\)*';
+  const blank = `(?:\\s|${even}\\\\[nrt])*`, open = '[:[,]\\s*"';
+  const path = value => new RegExp(`${after('\\w.~/-')}${literal(value)}(?![\\w.-])`, 'g');
+  const rules = [...[...new Set(roots)].map(root => [path(root), `<TMPDIR>/${basename(root)}`]), [path(home), '<home>'],
+    ...host === label ? [] : [[new RegExp(`${after('\\w.-')}${literal(host)}${end}`, 'g'), '<hostname>']],
+    [new RegExp(`${after('\\w.-')}${literal(label)}\\.local${end}|(?<=@)${literal(label)}${end}`
+      + `|(?<=(?:^|[\\r\\n]|${even}\\\\[nr]|${open})(?:Linux|Darwin) )${literal(label)}(?= \\d+\\.\\d)`
+      + `|(?<=^${blank})${literal(label)}(?=${blank}$)|(?<=${open}${blank})${literal(label)}(?=${blank}"(?!\\s*:))`, 'g'), '<hostname>'],
+    [new RegExp(`(?<=/(?:Users|home)/|(?:USER|LOGNAME)=|uid=\\d+\\()${literal(user)}${end}|(?<=(?:USER|LOGNAME)=(\\\\?"|'))${literal(user)}(?=\\1)`
+      + `|${after('\\w.-')}${literal(user)}(?=@)`, 'g'), '<user>']];
+  const strings = value => value === user ? '<user>'
+    : typeof value === 'string' ? rules.reduce((text, [pattern, to]) => text.replace(pattern, to), value)
     : Array.isArray(value) ? value.map(strings)
     : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, strings(item)])) : value;
   return { ...report, differences: report.differences.map(item => ({ ...item, local: strings(item.local), borrowed: strings(item.borrowed) })) };
@@ -362,7 +376,7 @@ export function endLoop(scratch) {
 // names in `normalize` of its own normalization tables, added to the built-in one): each side run twice and normalized the same,
 // the report of the two with each difference under the gap it shows and the agent's notes (the same in JSON and Markdown), held to
 // the committed baseline by the ratchet. CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report (with this
-// run's temporary directories and the `machine` it ran on — `host`, `user` — redacted, as the baseline is).
+// run's temporary directories and the `machine` it ran on — `host`, `user`, `home` — redacted, as the baseline is).
 export async function check(t, kit, { assets, local, lent, meta, machine, normalize = [] }) {
   const asset = name => JSON.parse(readFileSync(new URL(name, assets)));
   const catalog = kit.builtinCatalog(), rules = kit.loadRules(kit.builtinRules(), ...normalize.map(asset)), probes = kit.plan(catalog, asset('mapping.json'));

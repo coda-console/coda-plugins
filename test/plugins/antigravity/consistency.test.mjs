@@ -106,7 +106,7 @@ test('一致性体检：Antigravity 本机运行与经 layer-lend 借用，两�
     },
   };
 
-  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent, machine: { host: hostname(), user: userInfo().username },
+  await check(t, kit, { assets: new URL('./consistency/', import.meta.url), local, lent, machine: { host: hostname(), user: userInfo().username, home: homedir() },
     meta: { agy: version, layer: JSON.parse(await readFile(manifest)).version,
       '模型提供方': 'Gemini API Key 模式（两侧同为 modelProvider: gemini）；账号模式（cloudcode）离线比不了，未覆盖' } });
 });

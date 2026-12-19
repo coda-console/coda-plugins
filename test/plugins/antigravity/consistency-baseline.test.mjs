@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { annotate, attribute, baselineHolds, GAPS, movesConfined, ratchet, settle } from '../consistency.mjs';
+import { annotate, attribute, baselineHolds, GAPS, movesConfined, ratchet, redact, settle } from '../consistency.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL(`./consistency/${name}`, import.meta.url)));
 
@@ -15,6 +15,27 @@ test('基线报告对 G1–G11 各有条目，状态取自归给它的差异，�
 
 test('改名、删除探测：路径引号括起、只动本次运行目录里的夹具；越出本次运行目录时拒绝执行', async () => {
   await movesConfined(new URL('./consistency/', import.meta.url));
+});
+
+test('脱敏只在身份上下文里换账号与短主机名：账号、主机是常见英文词时，还原成这个身份的基线脱敏后原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  for (const user of ['root', 'user', 'fix', 'tester']) {
+    const machine = { host: 'rig.local', user, home: user === 'root' ? '/root' : `/Users/${user}` };
+    const raw = JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', machine.host).replaceAll('<user>', user));
+    const written = redact(raw, [`${tmp}/agy-consistency-<tmp>`, `${tmp}/agy-consistency-lender-<tmp>`], machine);
+    assert.deepEqual(ratchet(JSON.parse(committed), written), [], user);
+    assert.equal(JSON.stringify(written, null, 2) + '\n', committed, user);
+  }
+});
+
+test('脱敏：主机名不带点（Linux 出借机常见，如 rig）时，hostname 与 uname 探测的基线回放脱敏后原样回到基线，不添待修', () => {
+  const committed = readFileSync(new URL('./consistency/baseline/report.json', import.meta.url), 'utf8'), tmp = '/private/tmp';
+  const machine = { host: 'rig', user: 'tester', home: '/Users/tester' }, probes = ['command.hostname', 'command.uname'];
+  const only = report => ({ ...report, differences: report.differences.filter(item => probes.includes(item.probe)) });
+  const raw = JSON.parse(committed.replaceAll('<TMPDIR>', tmp).replaceAll('<hostname>', machine.host).replaceAll('<user>', machine.user));
+  const written = redact(only(raw), [`${tmp}/agy-consistency-<tmp>`], machine);
+  assert.deepEqual(ratchet(only(JSON.parse(committed)), written), []);
+  assert.deepEqual(written, only(JSON.parse(committed)));
 });
 
 test('tty 探测只报设备种类，不报本次分到的伪终端编号：编号不同输出相同，not a tty 与退出码照旧', () => {
