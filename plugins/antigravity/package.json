@@ -3,7 +3,7 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.22.2",
+  "version": "1.22.3",
   "engines": {
     "coda": 61
   },
@@ -11,8 +11,8 @@
   "activationEvents": ["onStartupFinished"],
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
-  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.4.0" },
-  "layerManifestSha256": "5a44614a72d85e45eca7a77b713c51f1c716754c2696f419ba96fbb56cded9a8",
+  "optionalDependencies": { "@coda-console/layer-darwin-arm64": "1.4.2" },
+  "layerManifestSha256": "dbaf4a424226577c7069abfc370a4bd97634ac202b30e40661279acf67adb305",
   "dependencies": { "@coda-console/protocol": "6.42.0" },
   "categories": ["Agent"],
   "contributes": {

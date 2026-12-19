@@ -131,7 +131,7 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   ['wrong schema', { version: { ...supported.version, schema: 'layer-lend-version@2' } }],
   ['invalid features', { version: { features: 'project-root' } }],
   ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }],
-]) test(`Antigravity refuses to start for ${name}`, async t => {
+]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
   const f = await release(t, [running], options);
   await assert.rejects(isolated(f), { code: 1, stderr: reason + '\n' });
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
@@ -157,8 +157,8 @@ test('Antigravity catalog never asks for project files', async t => {
   assert.ok(!('projectRoot' in descriptor));
 });
 
-test('Antigravity keeps new, load and resume in workspace mode even when Layer advertises project-root', async t => {
-  const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机' };
+for (const fileScope of ['project-root', undefined]) test(`Antigravity requests project-root but tells new, load and resume the actual scope (${fileScope ?? 'workspace'})`, async t => {
+  const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机', fileScope };
   const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }], supported);
   const entry = isolated(f);
   const methods = ['session/new', 'session/load', 'session/resume'];
@@ -166,14 +166,15 @@ test('Antigravity keeps new, load and resume in workspace mode even when Layer a
     _meta: { antigravity: { systemPrompt: { append: 'agy' } } } };
   entry.child.stdin.end(methods.map((method, id) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n').join(''));
   const messages = (await entry).stdout.trim().split('\n').map(JSON.parse);
-  const descriptor = await f.descriptor();
-  assert.ok(!('projectRoot' in descriptor));
-  assert.ok(!descriptor.requires.includes('project-root'));
+  const { descriptor } = agy();
+  const requested = await f.descriptor();
+  assert.ok(requested.requires.includes('project-root'));
+  assert.deepEqual(requested, { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true });
   assert.deepEqual(messages.map(m => m.method), methods);
   for (const { params } of messages) {
     assert.equal(params.systemPrompt, undefined);
     assert.equal(params._meta.antigravity.systemPrompt.append,
-      'agy\n\nCoda\n\n命令在构建机上执行（shell：/bin/bash），工作区：/home/u/repo。' + workspaceHint);
+      'agy\n\nCoda\n\n命令在构建机上执行（shell：/bin/bash），工作区：/home/u/repo。' + (fileScope ? wholeHint : workspaceHint));
   }
 });
 
