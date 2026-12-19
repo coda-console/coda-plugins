@@ -14,12 +14,12 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, conflict, quoted = false, reuse = false, quill = false, auto } = {}) {
+function page({ english = false, reject, conflict, reuse = false, quill = false, auto } = {}) {
   let now = 0;
   const timers = [], commands = [], events = [], sent = [];
   const element = (name, extra = {}) => ({
     isConnected: true, childNodes: [], innerText: '', closest: () => null, getClientRects: () => [1],
-    getAttribute: key => key === 'aria-label' ? name : null,
+    hasAttribute: () => false, getAttribute: key => key === 'aria-label' ? name : null,
     querySelectorAll: () => [], querySelector: () => null,
     matches: () => false, ...extra,
   });
@@ -50,25 +50,28 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     click() { assert.fail('不得代选模型'); },
   });
   const unrelated = element('Cancel', { click() { assert.fail('不能取消无关操作'); } });
-  const body = element('', {
-    matches: selector => selector.includes('.markdown'),
-    querySelector: selector => quoted && selector.includes('blockquote') ? {} : body.tree?.querySelector(selector) ?? null,
-  });
+  const parent = element('');
+  const history = [];
   const next = element('新建对话', { click() {
+    history.length = 0;
     page.hasReply = false;
     page.query = null;
-    body.innerText = '';
+    reply = newReply();
     page.model = '自动';
   } });
   const actions = element('Response actions');
-  const reply = element('', {
-    querySelector: selector => body.tree?.querySelector(selector) ?? null,
-    querySelectorAll(selector) {
-      if (selector.includes('.markdown')) return [body];
-      const children = body.tree?.querySelectorAll(selector) ?? [];
-      return page.done ? [...children, actions] : children;
-    },
-  });
+  function newReply() {
+    return element('', {
+      parentElement: parent, matches: selector => selector.includes('model-response'),
+      getAttribute(key) { return key === 'data-turn-status' ? this.status ?? null : null; },
+      querySelector(selector) { return this.tree?.querySelector(selector) ?? null; },
+      querySelectorAll(selector) {
+        const children = this.tree?.querySelectorAll(selector) ?? [];
+        return page.done ? [...children, actions] : children;
+      },
+    });
+  }
+  let reply = newReply();
   const send = element(english ? 'Send message' : '发送消息', {
     click() {
       page.sentNodeCount = editor.childNodes.length;
@@ -76,8 +79,16 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       editor.innerText = '';
       page.generating = true;
       page.done = false;
+      if (page.hasReply) {
+        history.push(page.query, reply);
+        reply = newReply();
+      }
       page.hasReply = true;
-      page.query = element('');
+      page.query = element('', { parentElement: parent, innerText: sent.at(-1),
+        matches: selector => selector.split(', ').includes('user-query') });
+      Object.defineProperty(page.query, 'childNodes', {
+        get() { return [{ nodeType: 3, nodeValue: this.innerText }]; },
+      });
     },
   });
   const stop = element(english ? 'Stop response' : '停止生成', {
@@ -87,11 +98,12 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
   const page = {
     events, sent, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
-    nextNode() { this.newNode = { ...reply }; },
+    set status(value) { reply.status = value; },
+    nextNode() { reply = newReply(); },
     reply(text, done = true, children = []) {
-      body.tree = tag('div', ...children);
-      body.childNodes = body.tree.childNodes;
-      body.innerText = text;
+      reply.tree = tag('div', ...children);
+      reply.childNodes = reply.tree.childNodes;
+      reply.innerText = text;
       this.done = done;
       this.generating = !done;
     },
@@ -119,7 +131,6 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     addEventListener(name, cb) {
       if (name === 'beforeinput') page.edit = () => cb({ isTrusted: true, target: editor });
     },
-    querySelector: () => page.hasReply || auto?.conversation || null,
     createElement(tag) {
       if (tag === 'br') return { localName: 'br', nodeValue: null };
       if (tag === 'span') return { ...element(''), localName: 'span', style: {},
@@ -141,13 +152,13 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
     createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
     querySelectorAll(selector) {
       if (selector.startsWith('a[href^="https://accounts.google.com')) return auto?.accounts ?? [profile];
-      if (selector === 'user-query') return page.query ? [page.query] : [];
+      if (selector.startsWith('user-query') && auto?.conversation) return [reply];
+      if (selector.startsWith('user-query')) return [...history, ...(page.query ? [page.query] : []),
+        ...(page.hasReply || reuse ? [reply] : [])];
       if (selector === '[role="menu"]') return page.menus ?? [];
       if (selector.startsWith('button[aria-label],')) return page.modelButtons;
       if (selector.startsWith('rich-textarea')) return [page.editor];
       if (selector.startsWith('button,')) return [temp, next, unrelated, ...(page.generating ? [stop] : editor.childNodes.length ? [send] : [])];
-      if (selector.startsWith('model-response') && (page.hasReply || reuse))
-        return page.newNode ? [reply, page.newNode] : [reply];
       return [];
     },
     execCommand(command) {
@@ -200,7 +211,7 @@ function page({ english = false, reject, conflict, quoted = false, reuse = false
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
         assert.equal(url.searchParams.get('models'), '1');
-        assert.equal(url.searchParams.get('reply'), '1');
+        assert.equal(url.searchParams.get('reply'), '2');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
         if (page.holdPoll) return page.holdPoll(options);
         if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
@@ -731,7 +742,6 @@ test('新节点的相同工具调用按新轮次交付，连续空行和字面�
     p.enqueue('prompt', id, { text });
     p.enqueue('start_completion', id + 1, id === 3 ? { previousId: 2 } : {});
     await p.until(() => p.sent.length === (id + 1) / 2);
-    if (id === 3) p.nextNode();
     p.reply(marker);
     await p.until(() => p.events.some(e => e.id === id + 1 && e.finalText === marker));
   }
@@ -786,12 +796,7 @@ test('其他轮次的 409 不能作为本轮取消确认', async () => {
 });
 
 test('网页将引用渲染成裸 JSON 时仍保留引用边界', async () => {
-  const p = page({ quoted: true });
-  ask(p);
-  await p.until(() => p.sent.length === 1);
-  p.reply(marker);
-  await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
-  const text = p.events.find(e => e.behaviour === 'message_completed').finalText;
+  const text = await renderedReply(tag('q', marker));
   assert.ok(text.includes(marker));
   assert.throws(() => JSON.parse(text));
 });
@@ -936,7 +941,6 @@ test('复制代码控件在重绘时消失，最终没有代码框则保留同�
   p.enqueue('prompt', 5, { text: '下一轮' });
   p.enqueue('start_completion', 6, { previousId: 4 });
   await p.until(() => p.sent.length === 2);
-  p.nextNode();
   p.reply('普通回复', false, [tag('p', 'Plaintext'), tag('button', '复制回答'),
     tag('button', { hidden: true }, '复制代码'), tag('p', '继续')]);
   await p.until(() => p.events.some(e => e.id === 6 && e.delta === 'Plaintext\n\n'));
@@ -1403,4 +1407,71 @@ test('不接受外来文件指令、错配或缺失的长文本计划', async ()
     assert.deepEqual(p.sent, []);
     assert.ok(!p.events.some(event => event.behaviour === 'text_plan'));
   }
+});
+
+const failureText = 'I encountered an error doing what you asked. Could you try again?';
+
+test('完整独立失败提示或本轮明确失败状态只回固定错误，不完成、不重发', async () => {
+  for (const status of [null, 'settled', 'failed', 'error']) {
+    const p = page();
+    ask(p);
+    await p.until(() => p.sent.length);
+    if (status) {
+      p.reply(marker);
+      await p.until(() => p.events.some(e => e.finalText));
+      p.enqueue('prompt', 5, { text: '工具结果' });
+      p.enqueue('start_completion', 6, { previousId: 4, returningTools: true });
+      await p.until(() => p.sent.length === 2);
+    }
+    p.status = status;
+    p.reply(!status || status === 'settled' ? failureText : 'private error details');
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    const frames = p.events.filter(e => e.id === (status ? 6 : 4));
+    assert.deepEqual(frames.map(e => e.behaviour), ['ack', 'error']);
+    assert.equal(frames[1].code, 'response_failed');
+    assert.doesNotMatch(JSON.stringify(frames) + p.button.textContent, /private|encountered|未发送|额度/);
+    assert.match(p.button.textContent, /未获得可靠答复/);
+    assert.equal(p.button.textContent.includes('工具已执行'), !!status);
+    assert.equal(p.sent.length, status ? 2 : 1);
+  }
+});
+
+test('完整提示仍在生成时不提前失败，有后文、格式或例句保持正文一致', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length);
+  p.status = 'streaming';
+  for (const prefix of [failureText.slice(0, 24), failureText]) {
+    p.reply(prefix);
+    const start = p.clock();
+    await p.until(() => p.clock() >= start + 3500);
+    assert.ok(p.events.every(e => e.behaviour === 'ack'));
+  }
+  p.status = 'settled';
+  const full = failureText + '\n\n正常解释';
+  p.reply(full);
+  await p.until(() => p.events.some(e => e.finalText === full));
+  assert.equal(p.events.map(e => e.delta).join(''), full);
+  assert.equal(p.sent.length, 1);
+  for (const [node, expected] of [
+    [tag('q', failureText), failureText],
+    [tag('p', '比如 ' + failureText), '比如 ' + failureText],
+    [tag('blockquote', failureText), '> ' + failureText],
+    [tag('code', failureText), '`' + failureText + '`'],
+    [tag('ul', tag('li', failureText)), '- ' + failureText],
+    [tag('p', failureText.slice(0, -1)), failureText.slice(0, -1)],
+  ]) assert.equal(await renderedReply(node), expected);
+});
+
+test('网页将已输出段落改写成完整失败提示，仍报告正文改写', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length);
+  p.reply('开头\n后文', false);
+  await p.until(() => p.events.some(e => e.delta));
+  p.reply(failureText);
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  assert.match(p.button.textContent, /已输出的内容被网页改写/);
+  assert.equal(p.events.at(-2).code, undefined);
+  assert.equal(p.sent.length, 1);
 });

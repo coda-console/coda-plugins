@@ -19,7 +19,9 @@ function fixture({ inputs, fault }) {
     editor.replaceChildren();
     const reply = document.createElement('model-response');
     reply.append('完成【END_RESPONSE】', document.createElement('message-actions'));
-    document.body.append(document.createElement('user-query'), reply);
+    const query = document.createElement('user-query');
+    query.textContent = state.sent.at(-1);
+    document.body.append(query, reply);
   });
   editor.addEventListener('input', event => {
     state.writes++;

@@ -1,12 +1,12 @@
 {
   "name": "@coda-console/antigravity",
-  "version": "1.22.6",
+  "version": "1.22.7",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@coda-console/antigravity",
-      "version": "1.22.6",
+      "version": "1.22.7",
       "license": "MIT",
       "dependencies": {
         "@coda-console/protocol": "6.42.0"
@@ -15,7 +15,7 @@
         "coda": 61
       },
       "optionalDependencies": {
-        "@coda-console/layer-darwin-arm64": "1.4.4"
+        "@coda-console/layer-darwin-arm64": "1.4.5"
       }
     },
     "node_modules/@0dep/piso": {
@@ -31,9 +31,9 @@
       }
     },
     "node_modules/@coda-console/layer-darwin-arm64": {
-      "version": "1.4.4",
-      "resolved": "https://registry.npmjs.org/@coda-console/layer-darwin-arm64/-/layer-darwin-arm64-1.4.4.tgz",
-      "integrity": "sha512-gTvVYXL1EZnmGRYYgKbus0gKtQ5uTBNR2eiOb15P3A+tJP3ZfdaDGolKqKYlymeN2rwXE1VBvwniPLopEotv6Q==",
+      "version": "1.4.5",
+      "resolved": "https://registry.npmjs.org/@coda-console/layer-darwin-arm64/-/layer-darwin-arm64-1.4.5.tgz",
+      "integrity": "sha512-o94m087i13SX1ExxKhX1mbzljkVwn9DkUb30Cuz2ZHNtY8FAA+afmw2+PDirBWZNjGfSM11u31lvQZtqBAMH5Q==",
       "cpu": [
         "arm64"
       ],

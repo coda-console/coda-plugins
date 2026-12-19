@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { attachmentCode, invalidRequest, mismatchCode, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -52,9 +52,13 @@ function chatBody(input, owner, managed) {
     stream: input.stream !== false });
 }
 
-function checkBeforeSend(error) {
+const responseFailure = Error('网页答复失败');
+
+function checkGatewayError(error, beforeContent = true) {
   if (error?.type !== 'bridge_error') return;
   const { code } = error;
+  if (code === responseCode) throw responseFailure;
+  if (!beforeContent) return;
   if (code === toolRejection.code) throw toolRejection;
   if (code === selectionCode)
     throw failure(422, '无法确认网页模型和强度，本次网页消息未发送，请核对档位后重新连接。');
@@ -87,7 +91,7 @@ async function upstream(port, prefix, signal, body, session) {
     // 只透出已知的固定提示，不把上游报错或参数原文交给客户端。
     if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
       const detail = await readJSON(reply).catch(() => null);
-      checkBeforeSend(detail?.error);
+      checkGatewayError(detail?.error);
       if (detail?.error?.message === invalidRequest) throw failure(422, invalidRequest);
     }
     reply.destroy();
@@ -117,9 +121,9 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
         return res.end(buffered + 'data: [DONE]\n\n');
       }
       const frame = JSON.parse(data);
-      if (beforeContent) checkBeforeSend(frame?.error);
+      if (managed) checkGatewayError(frame?.error, beforeContent);
       if (frame?.error?.message === invalidRequest) throw failure(422, invalidRequest);
-      if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, '网页桥生成失败，请检查网页连接及额度');
+      if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, managed ? '网页桥生成失败' : '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
       if (frame.choices.length > 1 || (choice && finished)) throw failure(502, '网页桥返回了多余的回复');
       // 上游在网页取指令前就发出空的 assistant 首帧。
@@ -191,14 +195,19 @@ export function handler(base, port, gateway, ownerBase) {
       }
     } catch (error) {
       if (res.destroyed) return;
+      const failed = error === responseFailure;
+      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages)));
       const rejected = error === toolRejection && isToolReturn(input.messages);
       if (rejected) error = failure(422, toolRejection.message);
       let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
-      if (gateway && submitted && (!error.status || error.status >= 500))
-        message += '。本轮结果未确认，自动重连只恢复连接，请勿重复发送或执行工具。长文本文件可能已上传给 Google，请勿手动发送残留内容。';
+      if (gateway && submitted && (!error.status || error.status >= 500)) {
+        message += '。未获得可靠答复，本轮结果未确认。';
+        if (isToolReturn(input.messages)) message += '工具已执行。';
+        message += '自动重连只恢复连接，请勿重复发送或执行工具。长文本文件可能已上传给 Google，请勿手动发送残留内容。';
+      }
       const value = { error: { type: 'bridge_error', message } };
       // 机主路由仅透传成功响应的事件流。网页离线时网关可能在首帧前就拒绝工具结果或附件。
-      if (!res.headersSent && (rejected || error.code === attachmentCode) && input.stream !== false)
+      if (!res.headersSent && (failed || rejected || error.code === attachmentCode) && input.stream !== false)
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
       else json(res, error.status ?? 502, value);

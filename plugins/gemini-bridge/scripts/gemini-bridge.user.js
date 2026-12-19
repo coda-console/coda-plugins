@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.16
+// @version      0.2.17
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -22,14 +22,24 @@
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => el.getClientRects().length && !el.closest('[hidden],[aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden';
   const all = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
-  const label = el => el.closest('[contenteditable="true"]') ? '' :
+  const editable = '[contenteditable="true"]';
+  const label = el => el.closest(editable) || el.querySelector(editable) ? '' :
     el.getAttribute('aria-label')?.trim() || el.innerText?.trim() || '';
   const enabled = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  const questions = 'user-query, [data-test-id="user-query"]';
+  const answers = 'model-response, [data-test-id="model-response"], [data-message-author-role="assistant"], [role="group"][aria-label="Gemini"], [role="group"][aria-label^="Gemini (turn "]';
+  const messages = questions + ', ' + answers + ', [data-message-author-role]';
+  const bodies = 'message-content, .model-response-text, .markdown';
+  const inMessage = messages + ', ' + bodies;
+  const outside = el => !el.closest(inMessage + ', ' + editable);
+
   function editor() {
     const inputs = all(document, 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]');
-    if (inputs.length === 1) return inputs[0];
+    const composers = inputs.filter(el => !el.closest(inMessage));
+    if (composers.length === 1) return composers[0];
   }
   const buttons = 'button, [role="button"], a[aria-label], a[data-test-id="new-chat-button"]';
+  const controls = () => all(document, buttons).filter(outside);
   const sendLabel = /^(?:send message|发送消息|傳送訊息|送出訊息)$/i;
   const stopLabel = /^(?:stop(?: generating| response| generation| responding)?|cancel response|停止(?:生成|回答|回复|回覆|回應|生成回答)?|取消生成)$/i;
   const temporaryOn = /^(?:turn on temporary chat|开启临时对话|開啟臨時對話|开启临时聊天|開啟臨時聊天)$/i;
@@ -39,7 +49,7 @@
   function composerButton(pattern) {
     const input = editor();
     const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
-    const candidates = all(document, buttons).filter(el => enabled(el) && pattern.test(label(el)));
+    const candidates = controls().filter(el => enabled(el) && pattern.test(label(el)));
     return candidates.find(el => area?.contains(el)) || (candidates.length === 1 ? candidates[0] : undefined);
   }
 
@@ -48,7 +58,7 @@
     const area = input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
     const choices = [];
     for (const el of all(document, 'button[aria-label], [role="button"][aria-label]')) {
-      if (el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]')) continue;
+      if (el.closest('nav, aside, bard-sidenav') || !outside(el)) continue;
       const match = el.getAttribute('aria-label')?.trim().match(
         /^(?:已[选選](?:[择擇])?的?模型|selected model|model selected|current model)\s*[:：]\s*(.+)$/i);
       if (match) choices.push({ el, model: match[1].replace(/\s+/g, ' ').trim().replace(/^(Hydrogen|Neon|Carbon) 低$/, '$1') });
@@ -69,21 +79,21 @@
   }
 
   function temporary() {
-    const controls = all(document, buttons).filter(el => !el.closest('user-query, model-response, message-content'));
-    if (controls.some(el => temporaryOn.test(label(el)))) return false;
-    if (controls.some(el => temporaryOff.test(label(el)))) return true;
+    const toggles = controls();
+    if (toggles.some(el => temporaryOn.test(label(el)))) return false;
+    if (toggles.some(el => temporaryOff.test(label(el)))) return true;
     // 发送后切换按钮会变成顶部的临时对话标题。
     return all(document, 'header, [role="banner"], h1, h2, [class*="temp-chat"], [class*="temporary"], [data-test-id*="temporary"], .conversation-title, .top-bar-actions, mat-toolbar, [class*="top-bar"] span, [class*="title"]')
-      .some(el => !el.closest('nav, aside, bard-sidenav, user-query, model-response, message-content, [contenteditable="true"]') &&
+      .some(el => !el.closest('nav, aside, bard-sidenav') && outside(el) && !el.querySelector(editable) &&
         /^(temporary chat|临时对话|臨時對話|临时聊天|臨時聊天)$/i.test(el.innerText?.trim()));
   }
 
   const ignored = 'button, [role="button"], [role="toolbar"], model-thoughts, script, style, svg, mat-icon, message-actions, [data-test-id*="thought"]';
 
-  function replies() {
-    const nodes = all(document, 'model-response, [data-test-id="model-response"], [data-message-author-role="assistant"], [role="group"][aria-label="Gemini"], [role="group"][aria-label^="Gemini (turn "]');
-    return nodes.length ? nodes : all(document, 'message-content, .model-response-text, .markdown')
-      .filter(el => !el.closest('user-query, [contenteditable="true"], nav, aside, ' + ignored));
+  // 同一次查询保留文档顺序。裸正文只在没有回答外壳的旧页面上作为回答。
+  function conversation() {
+    return [...document.querySelectorAll(inMessage)].filter(node => node.matches(messages) ||
+      (visible(node) && !node.parentElement.closest(inMessage + ', [contenteditable="true"], nav, aside, ' + ignored)));
   }
 
   function codeText(text, block, language = '') {
@@ -131,14 +141,28 @@
       (grouped || block.getAttribute('aria-label')?.trim() === caption);
   }
 
+  const hasDirectText = el => [...el.childNodes].some(node => node.nodeType === 3 && substantive(node));
+
+  // 仅排除已完成回答中紧随操作栏的独立界面说明。正文里同样的句子仍属于回答。
+  const responseBody = 'div[data-model-response-turn-id]';
+  function responseNotice(node) {
+    if (node.localName !== 'section' ||
+        !node.matches('[data-test-id="model-response"][aria-label="Gemini"][data-turn-status="settled"]') ||
+        node.children.length !== 3 || hasDirectText(node)) return;
+    const [body, bar, note] = node.children;
+    if (body.matches(responseBody) && visible(body) &&
+        bar.matches('div[role="toolbar"][data-testid="chat-response-action-bar"][aria-label="回答操作"]') &&
+        visible(bar) && !extraText(bar, []) &&
+        note.localName === 'p' && visible(note) && note.childNodes.length === 1 &&
+        note.firstChild.nodeType === 3 && note.firstChild.nodeValue === 'Gemini 是一款 AI 工具，其回答未必正确无误。') return note;
+  }
+
   // 只读可见 DOM。innerText 会折叠参数空格、丢掉列表标记和代码边界。
-  function readReply(node) {
-    const parts = all(node, 'message-content, .model-response-text, .markdown, [data-test-id="response-text"]')
-      .filter(el => !el.closest(ignored) && el.innerText?.trim());
-    // 不单独取带说明的多个正文片段中的某一个作为工具请求。
-    const body = parts.length && parts.every(el => el === parts[0] || parts[0].contains(el)) ? parts[0] : node;
+  // 回答外壳中的说明和后文也参与提取与续轮核验，不能只取其中的 Markdown。
+  function readReply(body) {
+    const notice = responseNotice(body);
     const hasCodeFrame = !!body.querySelector('pre, code-block');
-    let formatted = false;
+    let formatted = false, unmarkedSection = false;
 
     function list(el) {
       const items = [];
@@ -165,12 +189,15 @@
       }
       for (const el of root.childNodes) {
         if (el.nodeType === 3) { line += el.nodeValue; continue; }
-        if (el.nodeType !== 1 || el.matches(ignored) || !visible(el)) continue;
+        if (el.nodeType !== 1 || el === notice || el.matches(ignored) || !visible(el)) continue;
         const tag = el.localName;
         if (tag === 'br') { line += raw ? '\n' : '  \n'; continue; }
         if (checkHeader && codeHeader(el, inCodeBlock)) continue;
         if (raw) { line += content(el, true); continue; }
-        if (!el.matches('p, div, span, message-content')) formatted = true;
+        if (el.matches('section, article')) {
+          unmarkedSection ||= !all(el, bodies + ', [data-test-id="response-text"]')
+            .some(part => !part.closest(ignored) && part.innerText.trim());
+        } else if (!el.matches('p, div, span, message-content')) formatted = true;
         let block;
         if (tag === 'ul' || tag === 'ol') block = list(el);
         else if (tag === 'pre' || tag === 'code-block') {
@@ -199,31 +226,40 @@
       return blocks.join('\n\n');
     }
     const text = (body.childNodes.length ? content(body) : body.innerText).trim();
-    // 格式化过的片段即使拼起来正好是合法 JSON，也不能当成裸请求。
+    // 中性分区不改变独立失败提示的含义。工具请求仍要求整条都是未经格式化的正文。
     const example = 'pre, code, code-block, blockquote, q, li';
-    return text.startsWith('{') && (formatted || body.closest(example) || body.querySelector(example))
-      ? codeText(text, true) : text;
-  }
-
-  function snapshot() {
-    return new Map(replies().map(node => [node, readReply(node)]));
+    const styled = formatted || body.closest(example);
+    if (text.startsWith('{') && (styled || unmarkedSection)) return { text: codeText(text, true) };
+    return { text, failed: !styled && text === failureText };
   }
 
   function blank() {
-    return !all(document, 'user-query').length && !replies().some(node => readReply(node));
+    if (document.querySelectorAll(latest).length) return false;
+    const nodes = conversation();
+    // 旧页面会预先挂载一个空回答占位。
+    return !nodes.length || (nodes.length === 1 && nodes[0].matches('model-response') &&
+      !nodes[0].matches(questions) && !nodes[0].childNodes.length && !nodes[0].textContent);
   }
 
-  function response(before) {
-    const node = replies().at(-1);
+  class VerificationError extends Error {}
+  class ResponseError extends VerificationError {
+    constructor() { super('网页报告失败，未获得可靠答复'); }
+  }
+  const failureText = 'I encountered an error doing what you asked. Could you try again?';
+
+  function response(node) {
     if (!node) return;
-    const text = readReply(node);
-    // 新节点可以合法地给出与上轮完全相同的答案。复用旧节点则必须观察到变化。
-    if (!text || before.get(node) === text) return;
-    const area = node.closest('model-response, .conversation-container, [data-test-id="model-response"]') || node;
-    const done = all(area, 'message-actions, [role="toolbar"], button')
+    const status = node.getAttribute('data-turn-status');
+    if (status === 'failed' || status === 'error') throw new ResponseError();
+    if (!visible(node)) return;
+    const { text, failed } = readReply(node);
+    if (!text) return;
+    const done = all(node, 'message-actions, [role="toolbar"], button')
       .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
     const codeControls = all(node, 'button, [role="button"]').some(isCodeAction);
-    return { text, done, codeControls, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') };
+    return { text, done: done || status === 'settled', pending: status !== null && status !== 'settled',
+      failed, codeControls, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') ||
+        (node.localName === 'section' && node.firstElementChild?.matches(responseBody) && node.lastElementChild.localName === 'p') };
   }
 
   const composer = input => input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
@@ -235,7 +271,7 @@
         [...(area?.querySelectorAll?.(tileSelector) ?? [])].some(tile => tile !== own?.tile) ||
         [...(area?.querySelectorAll?.('input[type=file]') ?? [])].some(el => el.files?.length)) return true;
     return all(document, 'button[aria-label], [role="button"][aria-label]').some(el =>
-      el !== own?.remove && !el.closest('user-query, model-response, message-content, [data-message-author-role]') &&
+      el !== own?.remove && outside(el) &&
       /^(remove (file|attachment|image|“)|移除[“「]|移除附件|移除文件|移除檔案|移除图片|移除圖片)/i.test(el.getAttribute('aria-label')?.trim()));
   }
 
@@ -449,7 +485,7 @@
     return new Promise((resolve, reject) => {
       const probe = path === 'health';
       const url = 'http://127.0.0.1:3182/' + (probe ? path : 'bridge/' + path);
-      const fail = () => reject(Object.assign(Error('本机网页桥未响应'), { offline: true }));
+      const fail = () => reject(Object.assign(new VerificationError('本机网页桥未响应'), { offline: true }));
       GM_xmlhttpRequest({
         method, url, anonymous: true, redirect: 'error', timeout: 5000,
         headers: probe ? { 'X-Coda-Bridge': '2' } : data ? { 'Content-Type': 'application/json' } : {},
@@ -468,7 +504,8 @@
           if ((method === 'GET' || data?.behaviour === 'text_plan') && r.status === 200) {
             try { return resolve(JSON.parse(r.responseText)); } catch { return reject(Error('网页桥响应不匹配')); }
           }
-          reject(Error('网页桥 HTTP ' + r.status));
+          reject(new VerificationError(r.status === 403 ? '网页桥 HTTP 403' :
+            r.status === 409 ? '网页桥 HTTP 409' : '网页桥回执异常'));
         },
       });
     });
@@ -477,7 +514,7 @@
   // 账号序号会复用。只认 Google 账号控件上明确且唯一的账号，不读 Cookie、存储或聊天内容。
   function identity() {
     const links = all(document, 'a[href^="https://accounts.google.com/SignOutOptions"][aria-label], [data-test-id="google-account-button"][aria-label]')
-      .filter(el => !el.closest('user-query, model-response, message-content, [contenteditable="true"], .markdown'));
+      .filter(outside);
     if (links.length !== 1) return;
     const label = links[0].getAttribute('aria-label').trim();
     if (!/^(?:Google Account|Google\s*(?:账号|帐号|账户|帳戶|帳號))\s*[:：]/i.test(label)) return;
@@ -503,22 +540,226 @@
   // 新文档没有原对话的归属证据，即使它是同账号的临时对话也不能接管。
   function noConversation() {
     return account() && location.pathname.replace(/\/$/, '') === account() &&
-      !document.querySelector('user-query, model-response, [data-message-author-role], [data-test-id="model-response"]') &&
-      !replies().length;
+      !document.querySelectorAll(latest).length && !conversation().length;
   }
   function emptyPage() {
     return noConversation() && empty(editor()) && temporary() && !composerButton(stopLabel) && selectedModel(editor());
   }
-  const lastQuery = () => all(document, 'user-query').at(-1);
-  function pageAnchor() {
-    const last = replies().at(-1);
-    const query = lastQuery();
-    return { path: location.pathname, last, query, question: query?.innerText, text: last && readReply(last) };
+  const latest = '[data-testid="latest-turn-exchange"]';
+  const queryControls = ignored + ', ' + tileSelector + ', [data-testid="user-turn-actions"]';
+
+  // 已知附件和操作栏可独立挂载。正文外的可见文字不能悄悄丢弃。
+  function extraText(root, parts) {
+    return [...root.childNodes].some(node => !parts.includes(node) && substantive(node) &&
+      (node.nodeType === 3 || (!node.matches(queryControls) && extraText(node, parts))));
   }
+
+  // 气泡或题文分批挂载时，正文之外只认空容器、本轮文件和已知操作。
+  function questionShell(pair, query, bubble, body, view) {
+    if ((!pair.numberedQuery && query.getAttribute('aria-label') !== '你') ||
+        query.querySelectorAll('[data-testid="user-turn-actions"]').length > 1)
+      return false;
+    pair.shell ??= new Map();
+    function known(root) {
+      if (hasDirectText(root)) return false;
+      for (const el of root.children) {
+        if (el === body) continue;
+        pair.shell.set(el, root);
+        if (el.matches('button, [role="button"]')) {
+          if (el.querySelector('button, [role="button"], input, a')) return false;
+          if (el !== view && !(root === bubble && el.ariaLabel === '展开') &&
+              !(root.dataset.testid === 'user-turn-actions' && ['复制提示', '修改提示'].includes(el.ariaLabel))) return false;
+          continue;
+        }
+        if (el.localName !== 'div') return false;
+        if (el !== bubble && el.getAttributeNames().some(name =>
+            name !== 'class' && !(name === 'data-testid' && el.dataset.testid === 'user-turn-actions'))) return false;
+        if (!known(el)) return false;
+      }
+      return true;
+    }
+    return known(query);
+  }
+
+  // 按原始文本节点和显式换行还原，独占一段的 br 仅为空行占位。
+  function questionState(body, pair) {
+    const paragraphs = all(body, ':scope > p');
+    function line(root) {
+      return [...root.childNodes].map(node => {
+        if (node.nodeType === 3) return node.nodeValue;
+        if (node.nodeType !== 1 || !visible(node) || node.matches(queryControls)) return '';
+        return node.localName === 'br' ? '\n' : line(node);
+      }).join('');
+    }
+    if (pair.lines?.some(({ node, child, value }, i) =>
+        node !== paragraphs[i] || node.firstChild !== child || node.textContent !== value)) return;
+    if (!paragraphs.length && body.matches('user-query')) {
+      const text = line(body);
+      return text === pair.question ? 'ready' : text === '' ? 'waiting' : undefined;
+    }
+    if (extraText(body, paragraphs)) return;
+    if (!paragraphs.length) return 'waiting';
+    const modern = body.matches('[data-testid="user-prompt-content"]');
+    const lines = paragraphs.map(p => p.childNodes.length === 1 && p.firstChild.localName === 'br' ? '' : line(p));
+    // 单个 NBSP 只能占原文对应的空行。分批挂载必须逐段核对整行，不能按字符串前缀放行。
+    const expected = modern ? pair.question.split('\n') : [];
+    const segmented = paragraphs.length <= expected.length && paragraphs.length === body.children.length &&
+      paragraphs.every((p, i) => p.dir === 'ltr' && (lines[i] === expected[i] ||
+        (expected[i] === '' && p.childNodes.length === 1 && p.firstChild.nodeType === 3 && p.firstChild.nodeValue === '\u00a0')));
+    const complete = segmented ? lines.length === expected.length : lines.join('\n') === pair.question;
+    if (!complete || (pair.lines && !pair.questionReady)) {
+      if (!segmented || paragraphs.some(p => p.childNodes.length !== 1 ||
+          (p.firstChild.nodeType !== 3 && p.firstChild.localName !== 'br'))) return;
+    }
+    if (modern && pair.lines?.length !== paragraphs.length)
+      pair.lines = paragraphs.map(node => ({ node, child: node.firstChild, value: node.textContent }));
+    return complete ? 'ready' : 'waiting';
+  }
+
+  // 最新轮可直接挂问答，也可在带 id 的外层下仅包一层 div。先出现的空壳也要固定。
+  function matchExchange(pair, exchange, query, reply) {
+    if (!exchange || (pair.exchange && pair.exchange !== exchange)) return false;
+    // 嵌套问答可先于外层编号出现。已有编号和旧版直挂容器的身份仍须保持不变。
+    if ((pair.exchangeId || pair.parent === exchange) && pair.exchangeId !== exchange.id) return false;
+    const article = exchange.closest('article');
+    if (!article || (pair.article && pair.article !== article) ||
+        (exchange.id && document.querySelectorAll('#' + CSS.escape(exchange.id)).length !== 1)) return false;
+    if (hasDirectText(exchange) || (!query && exchange.localName !== 'div')) return false;
+    let parent;
+    if (exchange.firstElementChild?.localName === 'div') {
+      parent = exchange.firstElementChild;
+      if (exchange.localName !== 'div' || /\s/.test(exchange.id) || exchange.children.length !== 1 ||
+          parent.getAttributeNames().some(name => name !== 'class') || hasDirectText(parent)) return false;
+    } else if (query) parent = exchange;
+    else if (exchange.children.length) return false;
+    if (pair.parent && pair.parent !== parent) return false;
+    if (parent && (parent.children[0] !== query || parent.children[1] !== reply || parent.children.length > 2)) return false;
+    Object.assign(pair, { exchange, exchangeId: exchange.id, parent, article });
+    return true;
+  }
+
+  const exchangeIssue = '问答外层或编号不符';
+  const replyIssue = '回答节点或编号不符';
+  const queryIssue = '问题节点不符';
+  const fileIssue = '问题附件不符';
+
+  // 只接受同一容器中按顺序出现的一问一答。新一轮开始后，上一轮不再带 latest 标记。
+  function pairConflict(pair, query, reply, current) {
+    if (!query || (pair.query && query !== pair.query) ||
+        !query.matches(questions) || query.matches(answers) || !visible(query) ||
+        query.matches(editable) || query.querySelector(editable)) return queryIssue;
+    const parent = query.parentElement;
+    if (!outside(parent) || parent.closest('nav, aside, ' + ignored)) return exchangeIssue;
+    const author = 'data-message-author-role';
+    if (/^Gemini(?: \(turn .+\))?$/i.test(query.getAttribute('aria-label')?.trim()) ||
+        (query.hasAttribute(author) && query.getAttribute(author) !== 'user')) return queryIssue;
+    if (pair.reply && reply !== pair.reply) return replyIssue;
+    if (reply && (/^(?:你|您|You)$/i.test(reply.getAttribute('aria-label')?.trim()) ||
+        (reply.hasAttribute(author) && reply.getAttribute(author) !== 'assistant') ||
+        !reply.matches(answers + ', ' + bodies) || reply.matches(questions) ||
+        reply.parentElement !== parent || reply.matches(editable) || reply.querySelector(editable))) return replyIssue;
+    const article = parent.closest('article');
+    let bubble, view, answer, answerId, body = query;
+    if (query.matches('section[data-test-id="user-query"]')) {
+      if (reply && !reply.matches('section[data-test-id="model-response"]')) return replyIssue;
+      // 轮次由已核验的历史决定。允许补上本轮标签，已有轮次不能消失或改变。
+      const suffix = '（第 ' + pair.number + ' 轮）';
+      const q = query.getAttribute('aria-label'), a = reply?.getAttribute('aria-label');
+      if (q === '你' + suffix) pair.numberedQuery = true;
+      else if (pair.numberedQuery || (q && !/^(?:你|您|You)$/i.test(q))) return '问答角色或轮次不符';
+      if (a === 'Gemini' + suffix || a === 'Gemini (turn ' + pair.number + ')') pair.numberedReply = true;
+      else if (pair.numberedReply || (a && a !== 'Gemini')) return '问答角色或轮次不符';
+      const exchanges = current ? document.querySelectorAll(latest) : [pair.exchange];
+      if (exchanges.length !== 1 || !matchExchange(pair, exchanges[0], query, reply)) return exchangeIssue;
+      if (reply) {
+        const roots = reply.querySelectorAll(responseBody);
+        [answer] = roots;
+        answerId = answer?.dataset.modelResponseTurnId;
+        if (roots.length > 1 || (answer && answer.parentElement !== reply) ||
+            (pair.answer && pair.answer !== answer) || (pair.answerId && pair.answerId !== answerId) ||
+            (answerId && document.querySelectorAll('[data-model-response-turn-id="' + CSS.escape(answerId) + '"]').length !== 1))
+          return replyIssue;
+        if (answer && !answerId && (reply.dataset.turnStatus !== 'generating' || reply.children.length !== 1 ||
+            hasDirectText(reply) || answer.childNodes.length)) return replyIssue;
+      }
+      const views = query.querySelectorAll('button[aria-label^="查看文件“"], [role="button"][aria-label^="查看文件“"]');
+      [view] = views;
+      if (views.length > 1 || (pair.view && pair.view !== view) ||
+          (view && (!pair.fileName || view.getAttribute('aria-label') !== '查看文件“' + pair.fileName + '”'))) return fileIssue;
+      const bubbles = query.querySelectorAll('[data-testid="user-prompt-bubble"]');
+      const parts = [...query.querySelectorAll('[data-testid="user-prompt-content"]')];
+      [bubble] = bubbles;
+      [body] = parts;
+      if (pair.shell) {
+        for (const [node, owner] of pair.shell) if (node.parentElement !== owner || !query.contains(node)) return queryIssue;
+      }
+      if (bubbles.length > 1 || parts.length > 1 || extraText(query, parts) ||
+          (body && (!bubble?.contains(body) || !visible(body) || body.closest(queryControls)))) return queryIssue;
+    } else if (pair.exchange || !query.matches('user-query') || (current && document.querySelectorAll(latest).length)) return exchangeIssue;
+    if (pair.query && (parent !== pair.parent || article !== pair.article || (pair.bubble && bubble !== pair.bubble) ||
+        (pair.body && body !== pair.body))) return queryIssue;
+    const state = body ? questionState(body, pair) : 'waiting';
+    const questionReady = state === 'ready';
+    if (!state || (pair.questionReady && !questionReady)) return '问题文字或分段不符';
+    const mounting = state === 'waiting' && (pair.lines || (!bubble && !body && query.childNodes.length));
+    if (pair.shell || mounting) {
+      const name = pair.fileName;
+      if (query.querySelector('file-preview, ' + tileSelector) ||
+          (view && !['', 'TXT', name, 'TXT' + name, name + 'TXT', view.ariaLabel].includes(view.textContent.trim()))) return fileIssue;
+      if (!questionShell(pair, query, bubble, body, view)) return '问题控件不符';
+    }
+    if (pair.text !== undefined) {
+      if (answer !== pair.answer || !visible(reply) || pair.status !== reply.getAttribute('data-turn-status') ||
+          readReply(reply).text !== pair.text) return replyIssue;
+      return;
+    }
+    // 已核实题文也不能跳过嵌套外层的编号。等待期间先完成的回答同样要防改写。
+    const ready = questionReady && (!pair.exchange || parent === pair.exchange || !!pair.exchangeId);
+    if (reply && (pair.pendingText || (!ready && reply.getAttribute('data-turn-status') === 'settled'))) {
+      const text = readReply(reply).text;
+      if (pair.pendingText && (reply.getAttribute('data-turn-status') !== 'settled' || text !== pair.pendingText)) return replyIssue;
+      pair.pendingText = text;
+    }
+    Object.assign(pair, { query, parent, article, bubble, view, body, reply, questionReady, ready, answer, answerId });
+  }
+
+  function matchesHistory(history, nodes, idle) {
+    return history.every((pair, i) => !pairConflict(pair, nodes[i * 2], nodes[i * 2 + 1], idle && i === history.length - 1));
+  }
+
+  // 返回固定的冲突分类。没有冲突时仍要等 pair.ready，不能交回未核实的回答。
+  function observePair(turn) {
+    const nodes = conversation();
+    const offset = turn.history.length * 2;
+    if (!matchesHistory(turn.history, nodes, false)) return '前轮问答已变化';
+    if (nodes.length > offset + 2) return exchangeIssue;
+    const query = nodes[offset], reply = nodes[offset + 1];
+    const previous = turn.history.at(-1);
+    if (!query || query === turn.placeholder) {
+      if (turn.pair.query || reply) return queryIssue;
+      const exchanges = document.querySelectorAll(latest);
+      if (exchanges.length > 1) return exchangeIssue;
+      // 旧轮可能先撤去标记，再挂新轮，期间不能把旧回答交给本轮。
+      if (!exchanges.length || exchanges[0] === previous?.exchange) return turn.pair.exchange ? exchangeIssue : undefined;
+      if (!matchExchange(turn.pair, exchanges[0])) return exchangeIssue;
+    } else {
+      const issue = pairConflict(turn.pair, query, reply, true);
+      if (issue) return issue;
+    }
+    if (previous && (turn.pair.article !== previous.article ||
+        (turn.pair.exchange && turn.pair.exchange === previous.exchange))) return exchangeIssue;
+  }
+
+  function pageAnchor(turn, text) {
+    const status = turn.pair.reply.getAttribute('data-turn-status');
+    return { href: location.href, history: [...turn.history, { ...turn.pair, text, status }] };
+  }
+
   function samePage(s) {
     if (!s.used) return s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank();
-    return !!s.page?.last && s.page.path === location.pathname && s.page.last === replies().at(-1) &&
-      s.page.query === lastQuery() && s.page.question === s.page.query?.innerText && readReply(s.page.last) === s.page.text;
+    if (!s.page || s.page.href !== location.href) return false;
+    const nodes = conversation();
+    return nodes.length === s.page.history.length * 2 && matchesHistory(s.page.history, nodes, true);
   }
   function checkIdle(s) {
     if (!live(s) || !samePage(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()))
@@ -572,10 +813,10 @@
   function live(s) { return s === session && !s.failing && authorized(s); }
   function stop(s) {
     s.turn?.watch?.disconnect();
-    if (s.turn?.sent && s.turn.path === location.pathname && authorized(s) && temporary() &&
-        (!s.turn.query || s.turn.query === lastQuery()) && !hasAttachment(s.turn.own)) {
+    if (s.turn?.sent && s.turn.href === location.href && authorized(s) && temporary() &&
+        !observePair(s.turn) && s.turn.pair.ready && !hasAttachment(s.turn.own)) {
       composerButton(stopLabel)?.click();
-      if (session === s) s.page = pageAnchor();
+      if (session === s && s.turn.pair.reply) s.page = pageAnchor(s.turn, readReply(s.turn.pair.reply).text);
     }
     s.working = false;
     s.turn = null;
@@ -607,7 +848,7 @@
   // 只在模型按钮关联的菜单中选档。页面可能把子菜单渲染在独立的浮层中。
   function linkedMenu(trigger) {
     const menus = all(document, '[role="menu"]').filter(menu => {
-      if (menu.closest('nav, aside, user-query, model-response, message-content, [contenteditable="true"]')) return false;
+      if (!outside(menu) || menu.closest('nav, aside')) return false;
       const controls = trigger.getAttribute('aria-controls');
       if (controls) return controls === menu.id;
       const by = menu.getAttribute('aria-labelledby');
@@ -636,7 +877,7 @@
 
   function menuItems(menu) {
     return all(menu, '[role="menuitemradio"], [role="menuitem"], [role="menuitemcheckbox"]')
-      .filter(el => el.closest('[role="menu"]') === menu);
+      .filter(el => outside(el) && el.closest('[role="menu"]') === menu);
   }
 
   function menuItem(menu, pattern) {
@@ -745,7 +986,7 @@
     check();
     if (temporary() && blank()) return;
     if (!s.used) throw Error('请先打开空白临时对话');
-    const find = pattern => all(document, buttons).find(el => enabled(el) && pattern.test(label(el)));
+    const find = pattern => controls().find(el => enabled(el) && pattern.test(label(el)));
     const next = find(newChat);
     if (!next) throw Error('请手动新建临时对话');
     show('Bridge active · 新对话可能重置为「自动」，请核对模型 · 点击断开', true);
@@ -759,41 +1000,50 @@
     s.page = null;
   }
 
+  // 点击后立即核验，不能等发送回执返回后才发现空壳期间的切页。
+  function observeTurn(s, turn) {
+    if (!authorized(s) || !temporary()) return '临时页或账号核验失败';
+    const waiting = turn.pair.exchange && !turn.pair.ready;
+    const issue = observePair(turn);
+    if (issue || location.href === turn.href) return issue;
+    // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
+    if (waiting || turn.history.length || turn.path.replace(/\/$/, '') !== s.account || !turn.pair.ready ||
+        !location.pathname.startsWith(s.account + '/') || !/^\/[^/]+$/.test(location.pathname.slice(s.account.length)))
+      return '临时页地址已变化';
+    turn.href = location.href;
+    turn.path = location.pathname;
+  }
+
   async function monitor(s, turn) {
-    let last = '', emitted = '', changedAt = Date.now(), sawStop = false, sawCodeControls = false;
+    let last = '', emitted = '', changedAt = Date.now(), pending = false, sawStop = false, sawCodeControls = false;
     while (live(s) && s.turn === turn) {
-      const query = lastQuery();
-      if (!temporary() || (turn.query && turn.query !== query)) throw Error('临时对话已切换');
-      if (query !== turn.previousQuery) turn.query = query;
+      const issue = observeTurn(s, turn);
+      if (issue) throw new VerificationError(issue);
       if (turn.own && !turn.own.area.contains(turn.own.tile)) turn.own = undefined;
       if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
-        throw Error('检测到附件');
-      if (location.pathname !== turn.path) {
-        // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-        if (turn.path.replace(/\/$/, '') !== s.account || !temporary() || !turn.query)
-          throw Error('对话页面已切换');
-        turn.path = location.pathname;
-      }
-      const current = response(turn.before);
+        throw new VerificationError('附件残留或状态变化');
+      const current = turn.pair.ready && (!turn.pair.answer || turn.pair.answerId) && response(turn.pair.reply);
       const generating = !!composerButton(stopLabel);
       sawStop ||= generating;
       if (current) {
         const { text, done } = current;
-        // 语言栏和后文可能先于代码区出现。首次看到代码操作时重新计时，重绘时按钮短暂消失也继续等。
-        if (text !== last || (current.codeControls && !sawCodeControls)) {
+        // 生成状态切换或代码操作首次出现时重新计时，等迟到的正文、操作栏和说明挂载。
+        if (text !== last || current.pending !== pending || (current.codeControls && !sawCodeControls)) {
+          pending = current.pending;
           changedAt = Date.now();
           last = text;
         }
         sawCodeControls ||= current.codeControls;
         const stable = Date.now() - changedAt;
         const fastEnd = !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
-        const complete = !turn.own && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
+        const complete = !turn.own && !current.pending && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
         const hold = sawCodeControls || current.hold;
         const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
-        if (!text.startsWith(emitted)) throw Error('已输出的内容被网页改写');
+        if (!text.startsWith(emitted)) throw new VerificationError('已输出的内容被网页改写');
         // 在等待最后一段流回执前固定节点，不能把等待期间换入的对话认作原页。
-        if (complete) s.page = pageAnchor();
+        if (complete && current.failed) throw new ResponseError();
+        if (complete) s.page = pageAnchor(turn, text);
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
           if (!live(s) || s.turn !== turn) return;
@@ -801,26 +1051,26 @@
           emitted = prefix;
         }
         if (complete && live(s) && s.turn === turn) {
-          if (!samePage(s)) throw Error('临时对话已切换');
+          if (!temporary() || !samePage(s)) throw new VerificationError('完成回执前页面核验失败');
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
-          s.completedId = turn.query && turn.id;
+          if (!temporary() || !samePage(s)) throw new VerificationError('完成回执后页面核验失败');
+          s.completedId = turn.id;
           s.completedModel = turn.target || s.model;
           s.working = false;
           s.turn = null;
           return;
         }
       }
-      if (Date.now() - changedAt > 120000) throw Error('未检测到本轮回复进展');
+      if (Date.now() - changedAt > 120000) throw new VerificationError('未检测到本轮回复进展');
       await sleep(150);
     }
   }
 
   async function start(s, turn, text) {
     if (!temporary() || composerButton(stopLabel)) throw Error('请确认临时对话空闲');
-    const page = pageAnchor();
-    const { path } = page;
+    const placeholder = !s.used && conversation()[0];
     const href = location.href;
     const original = editor();
     const area = composer(original);
@@ -837,11 +1087,11 @@
     const input = editor();
     const check = () => {
       if (!live(s) || s.turn !== turn) throw Error('本轮已取消');
-      if (!temporary() || location.pathname !== path || !samePage(s) || composerButton(stopLabel) ||
-          page.query !== lastQuery() || page.last !== replies().at(-1)) throw Error('对话页面已切换');
+      if (!temporary() || location.href !== href || !samePage(s) || composerButton(stopLabel) ||
+          (!s.used && placeholder !== conversation()[0])) throw Error('对话页面已切换');
       if (editor() !== input) throw Error('输入框已切换');
       checkModel(expected, input);
-      if (turn.plan && (!area || composer(input) !== area || original !== input || location.href !== href))
+      if (turn.plan && (!area || composer(input) !== area || original !== input))
         throw Error('附件页面已改变');
       if (!turn.own && hasAttachment()) throw Error('输入框出现附件');
       if (turn.own?.ready && !uploaded(turn.own)) throw Error('附件状态变化');
@@ -857,10 +1107,12 @@
     const send = await readyToSend(check, readBack, plain);
     if (turn.plan) await confirmPlan(s, turn, 'send');
     check();
-    turn.before = snapshot();
     if (composerButton(sendLabel) !== send || (turn.plan && !area.contains(send))) throw Error('发送按钮已变化');
     if (readBack() !== plain) throw new InputError();
-    turn.previousQuery = lastQuery();
+    turn.history = s.page?.history ?? [];
+    turn.placeholder = placeholder;
+    turn.pair = { question: plain, fileName: turn.own?.name, number: turn.history.length + 1 };
+    turn.href = href;
     turn.path = location.pathname;
     turn.watch?.disconnect();
     turn.sentAt = Date.now();
@@ -868,8 +1120,9 @@
     s.used = true;
     s.opening = false;
     send.click();
-    if (lastQuery() !== turn.previousQuery) turn.query = lastQuery();
+    const issue = observeTurn(s, turn);
     await post(s, 'ack', { id: turn.id });
+    if (issue) throw new VerificationError(issue);
     await monitor(s, turn);
   }
 
@@ -919,8 +1172,14 @@
     if (live(s)) await post(s, 'ack', { id });
   }
 
+  function localFailure(s, error) {
+    if (s.turn?.sent) return error instanceof VerificationError ? error.message : '发送后核验异常';
+    return s.turn?.uploading ? '附件轮次中断' : error.message;
+  }
+
   async function fail(s, action, error) {
     const beforeStart = action.command === 'start_completion' && s.turn?.id === action.id && !s.turn.sent;
+    const failed = error instanceof ResponseError && s.turn?.sent;
     const attachment = beforeStart && s.turn.uploading && live(s);
     const input = error instanceof InputError && beforeStart && live(s);
     const selection = error instanceof SelectionError && live(s) &&
@@ -930,12 +1189,14 @@
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
     const reported = await post(s, 'error', { id: action.id, command: action.command,
-      message: 'Coda browser action failed', code: attachment ? 'attachment_failed_before_send' :
+      message: 'Coda browser action failed', code: failed ? 'response_failed' : attachment ? 'attachment_failed_before_send' :
         context ? 'tool_context_before_send' : selection ? 'selection_failed_before_send' :
         input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
     }).catch(() => null);
-    let message = s.turn?.uploading ? '附件轮次中断' : error.message;
-    if (attachment && reported && authorized(s)) {
+    let message = localFailure(s, error);
+    if (failed) {
+      if (action.returningTools) message += '。工具已执行，请勿重复执行';
+    } else if (attachment && reported && authorized(s)) {
       s.working = false;
       message = '网页附件或输入核验失败，本次网页消息未发送。';
       if (action.returningTools) message += '工具已执行，结果未发送，请勿重复执行。';
@@ -965,7 +1226,7 @@
         if (s.auto && claim) await handshake(s);
         if (!live(s)) break;
         const params = new URLSearchParams({ tab: s.id, top: '1', href: location.origin + s.account,
-          coda: s.auto ? '2' : '1', models: '1', reply: '1', context: '2', claim: claim ? '1' : '0' });
+          coda: s.auto ? '2' : '1', models: '1', reply: '2', context: '2', claim: claim ? '1' : '0' });
         if (s.auto) params.set('epoch', s.epoch);
         s.polled = true;
         s.claiming = claim;
@@ -1020,7 +1281,7 @@
     const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, prompt: '',
       auto, enroll, identity: profile, grant: saved };
     show('连接中…');
-    const failed = error => disconnect(s, error.message);
+    const failed = error => disconnect(s, localFailure(s, error));
     // 网关重启时也为原标签保留优先权。不同浏览器间的互斥由网关裁定。
     if (auto && navigator.locks) {
       navigator.locks.request('coda-gemini-bridge', { ifAvailable: true }, lock => {
