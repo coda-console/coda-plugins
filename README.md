@@ -514,7 +514,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 
 ```sh
 npm login
-node scripts/publish-npm.mjs --dry-run   # 检查所有包实际会打入哪些文件，不发布（先执行 node scripts/stage-observe-vm.mjs 和 node scripts/stage-layer.mjs 暂存平台制品）
+node scripts/publish-npm.mjs --dry-run   # 检查所有包实际会打入哪些文件，不发布（先执行 node scripts/stage-observe-vm.mjs 和 node scripts/stage-nocturne.mjs 暂存平台制品）
 node scripts/publish-npm.mjs --bootstrap
 gh workflow run publish.yml --repo coda-console/coda-plugins --ref main
 ```

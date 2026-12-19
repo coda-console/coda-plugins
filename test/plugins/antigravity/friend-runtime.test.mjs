@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
-import { layerFixture } from '../../helpers/layer-fixture.mjs';
+import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -82,22 +82,22 @@ async function release(dir, old = false) {
   const hash = data => createHash('sha256').update(data).digest('hex');
   const features = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace'];
   if (!old) features.push('mcp-forward');
-  const version = { schema: 'layer-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
-  const binary = old && process.env.CODA_TEST_OLD_LAYER_LEND
-    ? await readFile(process.env.CODA_TEST_OLD_LAYER_LEND)
+  const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
+  const binary = old && process.env.CODA_TEST_OLD_NOCTURNE_LEND
+    ? await readFile(process.env.CODA_TEST_OLD_NOCTURNE_LEND)
     : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
   const artifacts = [];
-  for (const [name, data] of [['layer', 'layer'], ['layer-lend', binary]]) {
+  for (const [name, data] of [['nocturne', 'nocturne'], ['nocturne-lend', binary]]) {
     await writeFile(join(dir, name), data, { mode: 0o700 });
     artifacts.push({ name, path: name, size: data.length, sha256: hash(data) });
   }
   const path = join(dir, 'manifest.json');
-  const bytes = JSON.stringify({ schema: 'layer-release@1', artifacts });
+  const bytes = JSON.stringify({ schema: 'nocturne-release@1', artifacts });
   await writeFile(path, bytes);
   return { path, sha256: hash(bytes) };
 }
 
-test('Layer 6ca095a fails discovery and answers the first ACP request exactly once', async t => {
+test('Nocturne 6ca095a fails discovery and answers the first ACP request exactly once', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-old-layer-'));
   const layer = await release(state, true);
@@ -106,7 +106,7 @@ test('Layer 6ca095a fails discovery and answers the first ACP request exactly on
   bind(host.coda);
   const probeLaunch = t.mock.fn();
   await activate(host.coda, { resolve: () => layer, probeLaunch });
-  const message = `出借端 Layer 缺少 mcp-forward（Layer 6ca095a，Antigravity ${manifest.version}）`;
+  const message = `出借端 Nocturne 缺少 mcp-forward（Nocturne 6ca095a，Antigravity ${manifest.version}）`;
   await t.waitFor(async () => {
     const { readiness } = (await host.coda.list(runtime))[0].spec;
     assert.equal(readiness.installed, false);
@@ -128,7 +128,7 @@ test('Layer 6ca095a fails discovery and answers the first ACP request exactly on
   }
 });
 
-test('the friend catalog reuses models across login changes but rejects a tampered Layer', async t => {
+test('the friend catalog reuses models across login changes but rejects a tampered Nocturne', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
   const layer = await release(dir);
@@ -178,11 +178,11 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   await writeFile(source, 'updated agy');
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
   await t.waitFor(() => assert.equal(probeDirs.length, 2));
-  await writeFile(join(dir, 'layer'), 'LAYER');
+  await writeFile(join(dir, 'nocturne'), 'NOCTURNE');
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
   await t.waitFor(() => assert.equal(latest.readiness.installed, false));
   assert.equal(latest.readiness.catalog.state, 'error');
-  assert.match(latest.readiness.catalog.reason, /Layer 制品摘要不符/);
+  assert.match(latest.readiness.catalog.reason, /Nocturne 制品摘要不符/);
   assert.equal(probeDirs.length, 2);
   assert.equal(existsSync(probeDirs[0]), false);
 });
@@ -197,7 +197,7 @@ function bind(coda, agy = process.execPath) {
   };
 }
 
-for (const [installed, reason] of [[false, 'Layer 的 HVF 不可用'], [true, '出借机 Antigravity 模型目录探测失败']])
+for (const [installed, reason] of [[false, 'Nocturne 的 HVF 不可用'], [true, '出借机 Antigravity 模型目录探测失败']])
 test(`catalog refuses a failed probe without local details: ${reason}`, async t => {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
@@ -217,8 +217,8 @@ test(`catalog refuses a failed probe without local details: ${reason}`, async t 
   assert.deepEqual(await published.promise, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
 });
 
-// A borrower whose Coda predates the Layer lending still opens the friend stream (acp-out/acp-in, session-v2): nothing is started
-// for it at the lender, no agy, no Layer, no process of any kind, and nothing is kept; its first request is answered that the
+// A borrower whose Coda predates the Nocturne lending still opens the friend stream (acp-out/acp-in, session-v2): nothing is started
+// for it at the lender, no agy, no Nocturne, no process of any kind, and nothing is kept; its first request is answered that the
 // borrower is to update, and the stream ends.
 test('the friend stream of older borrowers starts nothing: its first request is answered that the borrower must update, and the stream ends', async t => {
   t.mock.property(process, 'platform', 'darwin');

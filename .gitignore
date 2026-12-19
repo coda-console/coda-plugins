@@ -1,6 +1,6 @@
 node_modules/
 plugins/observe-vm-*/bin/
 plugins/observe-vm-*/LICENSE
-plugins/layer-darwin-arm64/layer
-plugins/layer-darwin-arm64/layer-lend
-plugins/layer-darwin-arm64/manifest.json
+plugins/nocturne-darwin-arm64/nocturne
+plugins/nocturne-darwin-arm64/nocturne-lend
+plugins/nocturne-darwin-arm64/manifest.json

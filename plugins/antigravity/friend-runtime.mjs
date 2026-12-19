@@ -19,14 +19,14 @@ const KIND = 'antigravity/friend-runtime@1';
 const RESOLVE_AGY = fileURLToPath(new URL('./scripts/resolve-agy.mjs', import.meta.url));
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const MAX_BYTES = 1024 * 1024;
-// What a borrower whose Coda predates the Layer lending is answered on the friend stream (`session`).
-export const OUTDATED = 'Antigravity 出借已改为在 agent-layer 中运行，请借用方把 Coda 更新到支持 Layer 出借的版本';
+// What a borrower whose Coda predates the Nocturne Nocturne lending is answered on the friend stream (`session`).
+export const OUTDATED = 'Antigravity 出借已改为在 Nocturne 中运行，请借用方把 Coda 更新到支持 Nocturne 出借的版本';
 let dispose;
 
-// A lent agy runs only in agent-layer, through Core's isolated runtime (`coda/agent-runtime@1`, agent/isolated-entry.mjs).
-// The friend stream (`session`) is what borrowers whose Coda predates that still open: no agy, Layer or anything else is started
+// A lent agy runs only in nocturne, through Core's isolated runtime (`coda/agent-runtime@1`, agent/isolated-entry.mjs).
+// The friend stream (`session`) is what borrowers whose Coda predates that still open: no agy, Nocturne or anything else is started
 // for it; the first request it is written is answered with the error OUTDATED and the stream ends. `probeLaunch` starts the
-// catalog probe's agy, in agent-layer as lent sessions run.
+// catalog probe's agy, in nocturne as lent sessions run.
 export async function activate(coda, { probeLaunch = runLend, recheckLogin = readCredential, resolve = resolveLayer } = {}) {
   const links = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });

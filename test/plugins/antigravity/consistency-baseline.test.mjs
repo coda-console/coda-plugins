@@ -115,7 +115,7 @@ test('归属：资源类工具的声明或调用结果一侧不同，归 G4，G4
 });
 
 test('收尾：一轮失败（如 session/load 被拒）后入口非零退出，收尾照样跑完，抛出的是这一轮自己的错误', async () => {
-  // As agent-layer's record() runs a side: its turns, then close() in a finally.
+  // As nocturne's record() runs a side: its turns, then close() in a finally.
   const record = async side => { try { await side.turn('persist.snapshot-restore/2', { probe: 'persist.snapshot-restore', index: 1 }); } finally { await side.close(); } };
   const refused = new Error('session/load: {"code":-32603,"message":"load refused"}');
   const exit = () => assert.equal(1, 0, '入口以非零退出码结束');

@@ -262,7 +262,7 @@ export class ClaudeSession {
         if (facts) facts.timeZone = zone(facts.timeZone);
         return result;
       });
-      // Where Claude Code keeps the session's history: the guest's cwd in Layer (layer.mjs), else the private workspace.
+      // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
       if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
@@ -374,15 +374,15 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
-  // README「Layer 出借」: Layer when the lender's artifacts can run Claude Code there and the project machine gave its workspace,
+  // README「Nocturne 出借」: Nocturne when the lender's artifacts can run Claude Code there and the project machine gave its workspace,
   // else app-sealed. A session keeps the way it was first run, as where its history is says: one begun app-sealed runs out
-  // there, one begun in Layer goes on only in Layer.
+  // there, one begun in Nocturne goes on only in Nocturne.
   async chooseLayer(facts, resume) {
     const sealed = resume && await this.sdk.getSessionInfo(resume, { dir: this.cwd });
     const kept = resume && !sealed && await this.sdk.getSessionInfo(resume);
     const unready = sealed ? '会话建立于 app-sealed 隔离运行' : !facts?.root ? '项目机没有给出工作区'
       : await this.borrowed.layer.unready(this.borrowed.isolated.signal);
-    if (unready && kept) throw failure(`这个会话在 Layer 里建立，Layer 未就绪：${unready}`);
+    if (unready && kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${unready}`);
     if (unready) return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${unready}\n`);
     this.lent = true;
     this.cwd = kept?.cwd ?? facts.root;

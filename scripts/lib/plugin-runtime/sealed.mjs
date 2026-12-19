@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { findPi } from '../../../plugins/pi/agent/pi-command.mjs';
 import { AgentProcess, clientCapabilities, Exited, schemas } from '../../../test/helpers/agent.mjs';
-import { layerFixture } from '../../../test/helpers/layer-fixture.mjs';
+import { layerFixture } from '../../../test/helpers/nocturne-fixture.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
 import { imageBlock, mcpFixture, named, original, revised, textBlock } from './sealed-mcp.mjs';
@@ -499,9 +499,9 @@ async function checkProviderRequired(context, agent, boundary) {
       writeFileSync(join(area, name), content, { mode: 0o755 });
       return { name, path: name, size: Buffer.byteLength(content), sha256: digest(content) };
     }
-    const layer = artifact('layer', '#!/bin/sh\n: > "${0%/*}/layer-started"\n');
-    const fixture = new URL('../../../test/fixtures/fake-layer-lend.mjs', import.meta.url);
-    const runner = artifact('layer-lend', `#!${process.execPath}\n${readFileSync(fixture, 'utf8')}`);
+    const layer = artifact('nocturne', '#!/bin/sh\n: > "${0%/*}/nocturne-started"\n');
+    const fixture = new URL('../../../test/fixtures/fake-nocturne-lend.mjs', import.meta.url);
+    const runner = artifact('nocturne-lend', `#!${process.execPath}\n${readFileSync(fixture, 'utf8')}`);
     const message = '出借运行器内部错误', detail = 'missing files__read';
     writeFileSync(join(area, 'plan.json'), JSON.stringify({ directory, exit: 70, steps: [
       { notify: 'readiness', params: { installed: false, reason: 'internal', message, detail } },
@@ -531,7 +531,7 @@ async function checkProviderRequired(context, agent, boundary) {
       }
     }
     function pin(artifact) {
-      const release = JSON.stringify({ schema: 'layer-release@1', artifacts: [layer, artifact] });
+      const release = JSON.stringify({ schema: 'nocturne-release@1', artifacts: [layer, artifact] });
       writeFileSync(manifest, release);
       return digest(release);
     }
@@ -540,14 +540,14 @@ async function checkProviderRequired(context, agent, boundary) {
     await refused(wrong, 1, '出借运行器制品清单摘要不符');
     await refused(badRunner, 1, '出借运行器制品摘要不符');
     const received = join(area, 'received.json');
-    assert.ok(!existsSync(received), '摘要不符时仍启动了 layer-lend');
+    assert.ok(!existsSync(received), '摘要不符时仍启动了 nocturne-lend');
     const stderr = await refused(pin(runner), 70, message);
     const descriptor = JSON.parse(readFileSync(received, 'utf8'));
     assert.equal(descriptor.schema, 'lend@1');
-    assert.ok(descriptor.requires.includes('workspace'), '未向 layer-lend 请求工作区提供方');
+    assert.ok(descriptor.requires.includes('workspace'), '未向 nocturne-lend 请求工作区提供方');
     assert.ok(stderr.split('\n').includes(detail), '未记录运行器给出的提供方拒绝原因');
-    assert.ok(!existsSync(join(area, 'layer-started')), '插件直接启动了 Layer');
-    boundary.pass('sealed.provider', `清单摘要校验通过，layer-lend 报告提供方缺失（${detail}），入口以 70 退出，未启动 Layer`);
+    assert.ok(!existsSync(join(area, 'nocturne-started')), '插件直接启动了 Nocturne');
+    boundary.pass('sealed.provider', `清单摘要校验通过，nocturne-lend 报告提供方缺失（${detail}），入口以 70 退出，未启动 Nocturne`);
   } finally { rmSync(area, { recursive: true, force: true }); }
 }
 

@@ -1,4 +1,4 @@
-// The consistency check of transparent lending (coda-env docs/proposals/transparent-lending.md 3.1; agent-layer
+// The consistency check of transparent lending (coda-env docs/proposals/transparent-lending.md 3.1; nocturne
 // lend/consistency/README.md) for Claude, offline: both sides run through this plugin's own entries, so what the plugin itself makes
 // differ shows in the report.
 // - Locally: the ordinary entry (`contributes.agents[0].command`, agent/entry.mjs), which starts the SDK's own Claude Code CLI on
@@ -7,16 +7,16 @@
 //   loopback. Its model requests pass a forwarder that holds each turn until the title the session works out after it in the
 //   background (titles.mjs) has been answered, as the lent session answers a turn only then: else that request races the next turn.
 // - Lent: the isolated entry (`isolated.command`), whose session starts the CLI through the SDK's `spawnClaudeCodeProcess` as one
-//   cold `layer-lend run` per turn (layer.mjs `claudeDescriptor`, `transparent-stdio`), the next turn resuming with `--resume`; the
-//   Layer release from LEND_E2E_RELEASE, the project machine the backend's own callbacks (CODA_TEST_CODA_BACKEND, lend-backend.mjs)
+//   cold `nocturne-lend run` per turn (layer.mjs `claudeDescriptor`, `transparent-stdio`), the next turn resuming with `--resume`; the
+//   Nocturne release from LEND_E2E_RELEASE, the project machine the backend's own callbacks (CODA_TEST_CODA_BACKEND, lend-backend.mjs)
 //   over the same kind of checkout.
 // Both with a synthetic API key and ANTHROPIC_BASE_URL at the check's recorder (the lent side's loopback address is the guest's
-// `loopback.layer.test`, as layer.mjs maps it); Coda's session instructions made by the backend's own code for each side and given
+// `loopback.nocturne.test`, as layer.mjs maps it); Coda's session instructions made by the backend's own code for each side and given
 // as the backend gives them (ACP `systemPrompt`, which both entries declare). Each side runs twice and must normalize the same; the
 // report of the two is held to the committed baseline (consistency/baseline) by the ratchet (../consistency.mjs `check`).
-// CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report. Skipped, saying what is missing, without HVF, the Layer
-// release, CODA_TEST_AGENT_LAYER, the backend or the plugin's installed SDK CLI.
-import { layerFixture } from '../../helpers/layer-fixture.mjs';
+// CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report. Skipped, saying what is missing, without HVF, the Nocturne
+// release, CODA_TEST_NOCTURNE, the backend or the plugin's installed SDK CLI.
+import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -83,14 +83,14 @@ const tasks = async (checkout, sessionId) => (await readdir(join('/tmp', `claude
 const commands = async scratch => (await readdir(join(scratch, 'commands'), { recursive: true }).catch(() => []))
   .map(path => basename(path)).filter(name => /^cmd_[0-9a-f]{16}$/.test(name));
 
-// Claude Code sends its environment notes as a message of their own after the session's first prompt, where agent-layer's recorder
+// Claude Code sends its environment notes as a message of their own after the session's first prompt, where nocturne's recorder
 // does not look for a script's trigger (the last message's text): a first turn of no probe takes them, on either side alike.
 async function warmed(session) {
   try { await session.turn('warm-up', {}); } catch (error) { await session.close(); throw error; }
   return session;
 }
 
-test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各跑两次，报告受基线棘轮约束', { skip: lacking.length ? `缺 ${lacking.join('、')}` : false, timeout: 3_600_000 }, async t => {
+test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧各跑两次，报告受基线棘轮约束', { skip: lacking.length ? `缺 ${lacking.join('、')}` : false, timeout: 3_600_000 }, async t => {
   const release = process.env.LEND_E2E_RELEASE;
   const kit = await toolkit();
   const version = execFileSync(CLI, ['--version'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: tmpdir() } }).split(' ')[0];
@@ -123,7 +123,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
   };
 
   const lent = {
-    name: `Claude Code ${version} 经 layer-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）`,
+    name: `Claude Code ${version} 经 nocturne-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）`,
     async open({ model, fixtures }) {
       const { scratch, machine, ephemeral } = await project(fixtures);
       ephemeral.unshift(encoded(machine.checkout));
@@ -134,7 +134,7 @@ test('一致性体检：Claude 本机运行与经 layer-lend 借用，两侧各�
         CODA_PLUGIN_PATH: PLUGIN, CODA_PLUGIN_STATE: join(lender, 'plugin-state'), CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: machine.callback,
         ...layerFixture(manifest, sha256), ...modelEnv(model) };
       // Each run of the runner leaves its record once it has ended: a turn is over once its own run is, so the next one is a cold
-      // start resuming the session, as after Coda's idle borrowed session sleeps (README「Layer 出借」). Only the latest runs' records
+      // start resuming the session, as after Coda's idle borrowed session sleeps (README「Nocturne 出借」). Only the latest runs' records
       // are kept, so the runs seen ended are counted as they are seen.
       const runs = join(directory, 'claude-private/layer'), done = new Set();
       const ended = async () => {

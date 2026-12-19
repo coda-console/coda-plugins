@@ -1,7 +1,7 @@
 # 一致性体检报告：Claude
 
 - local：Claude Code 2.1.333 本机运行（插件普通入口，SDK 0.3.333）
-- borrowed：Claude Code 2.1.333 经 layer-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）
+- borrowed：Claude Code 2.1.333 经 nocturne-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）
 - claude：2.1.333
 - sdk：0.3.333
 - layer：b67a928
@@ -40,7 +40,7 @@
 | `file.outside-read` | files | 观察到差异 | 48 | 0 |
 | `file.home-rw` | files | 观察到差异 | 58 | 0 |
 | `file.symlink` | files | 观察到差异 | 48 | 0 |
-| `file.pseudo-zero` | files | 未跑：macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Layer 出借 | 0 | 0 |
+| `file.pseudo-zero` | files | 未跑：macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Nocturne 出借 | 0 | 0 |
 | `file.missing` | files | 观察到差异 | 48 | 0 |
 | `file.no-permission` | files | 观察到差异 | 47 | 0 |
 | `file.same-path-command` | files | 观察到差异 | 54 | 0 |
@@ -61,7 +61,7 @@
 | `cross-turn.background` | cross-turn | 观察到差异 | 54 | 0 |
 | `mcp.list-call` | mcp | 观察到差异 | 46 | 0 |
 | `mcp.resources` | mcp | 观察到差异 | 43 | 0 |
-| `persist.snapshot-restore` | persist | 未跑：Claude 借用走 transparent-stdio，Layer 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 layer-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动） | 0 | 0 |
+| `persist.snapshot-restore` | persist | 未跑：Claude 借用走 transparent-stdio，Nocturne 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 nocturne-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动） | 0 | 0 |
 
 ## 差异
 
@@ -32955,10 +32955,10 @@
 | G2 | 观察到差异（待修 29，边界 0） | /etc/hosts：本地原生 Read 读到全文；借用侧原生 Read 不存在，主控 read_file 读得到同样的全文（主控文件工具不限工作区），cat 两侧也相同。无权限文件两侧同为 EACCES … open。差异都是工具不同、结果形态不同，没有出现「原生工具说不存在、命令却读得到」。 |
 | G3 | 观察到差异（待修 1106，边界 0） | 工具清单整体不同：本地列 Agent、AskUserQuestion、Bash、Edit、Read、Write、Skill、ToolSearch 等原生工具，Coda 工具（mcp__coda__*）和 WebFetch、WebSearch、TaskStop 等延迟加载，要先 ToolSearch；借用侧只有直接列出的 mcp__coda__*（多一个 new_session，后端 --remote 垫片）和主控的五个 workspace 工具，没有 ToolSearch。mcp.list-call 本地先 ToolSearch 再调，借用侧直接调。长输出：本地 Bash 存盘给 2KB 预览，借用侧主控结果超限，存到客体私有 HOME（/workspace/view/home/.claude/…）；非零退出码本地是 Exit code 3 文本，主控是 JSON 的 exitCode。 |
 | G4 | 观察到差异（待修 2，边界 0） | 两侧都没有声明 ListMcpResourcesTool、ReadMcpResourceTool（Coda 的 MCP 服务不声明资源），调用两侧都被拒，只是措辞不同：本地 is not among the tools available here，借用侧 is disabled for this session（封口的 tools: []）。没有出现 agy 那种「列出来却必然失败」。 |
-| G5 | 无差异 | 借用侧的 Coda 工具经插件自带的回环转发器（friend-runtime.mjs loopback，客体里是 loopback.layer.test）到主控，本地是后端的 stdio 垫片；G5 的状态取自 mcp.list-call 里 mcp__coda__status 的实际调用结果（报告的 results）：两侧都录到不是错误的结果才算覆盖，这条结果里的差异归 G5；任一侧调用失败或没有结果记「未完成」，体检失败。ToolSearch、工具清单与调用方式的差异归 G3。 |
+| G5 | 无差异 | 借用侧的 Coda 工具经插件自带的回环转发器（friend-runtime.mjs loopback，客体里是 loopback.nocturne.test）到主控，本地是后端的 stdio 垫片；G5 的状态取自 mcp.list-call 里 mcp__coda__status 的实际调用结果（报告的 results）：两侧都录到不是错误的结果才算覆盖，这条结果里的差异归 G5；任一侧调用失败或没有结果记「未完成」，体检失败。ToolSearch、工具清单与调用方式的差异归 G3。 |
 | G6 | 观察到差异（待修 86，边界 0） | 借用侧系统提示多两段：插件的项目机说明（project-context.mjs：「本会话的文件操作和命令都在项目机上执行……当前日期：…」，日期由 normalize.json 抹掉）和后端追加的「项目机工作区」一节（borrowedWorkspaceContext）。本地系统提示有 Skill 指引和 auto memory 一节、首条消息有 Claude Code 的 git 署名提醒，借用侧没有：插件给借用会话关了斜杠命令、设置来源和自动记忆。Coda 会话指令两侧都经 ACP systemPrompt 送达，内容相同。 |
 | G7 | 观察到差异（待修 16，边界 0） | ~ 下读写：本地原生 Write、Read 写读项目机 HOME；借用侧原生工具不存在，主控 write_file、read_file 和 cat 都在项目机 HOME 上，内容与本地相同。客体 HOME（/workspace/view/home）只在借用侧长输出的存盘路径里露出来（归 G3，见 command.long-output）。 |
 | G8 | 观察到差异（待修 27，边界 0） | 环境说明里的 OS Version 本地是 Darwin 27.2.0，借用侧是客体的 Darwin 23.0.0；主机名、用户、uname、sw_vers 经主控 bash 在项目机上执行，内容与本地相同，只差结果形态。command.env 的 SHELL 本地是 /bin/zsh（Claude 自己的 Bash），主控 bash 是 /bin/bash；TZ、LANG 两侧都为空。 |
 | G9 | 观察到差异（待修 19，边界 0） | 本地 Claude 的 Bash 也不跑在终端里：tty 两侧都是 not a tty，stty 都报 stdin isn't a terminal，tput 都缺 TERM，ls 都一行一个；差异只是工具不同、结果形态不同。交互输入与 Ctrl-C 两项没跑，原因见探测表。 |
 | G10 | 未覆盖 | 离线档两侧用同一个 SDK 自带的 Claude Code 2.1.333，看不到两台机器版本不同的情形，只有双机档看得到；首轮声明里的差异分别归 G3、G6、G8。 |
-| G11 | 观察到差异（待修 12，边界 0） | 跨轮：第一轮两侧都用工具的后台模式（run_in_background）起心跳循环，再等 3 秒确认日志已开始写（两侧都是 started）；第二轮两侧都看到 alive、continuous。借用侧这两轮之间出借侧冷启动一次 layer-lend run、以 --resume 续上，循环由主控在项目机上托管，冷启动后仍在、心跳连续；差异只是工具不同、结果形态不同（后台任务 ID 由两侧报出后抹掉）。存盘与恢复不适用：transparent-stdio 不与 idle-snapshot 同开，Claude 借用没有 Layer 存盘，见探测表。 |
+| G11 | 观察到差异（待修 12，边界 0） | 跨轮：第一轮两侧都用工具的后台模式（run_in_background）起心跳循环，再等 3 秒确认日志已开始写（两侧都是 started）；第二轮两侧都看到 alive、continuous。借用侧这两轮之间出借侧冷启动一次 nocturne-lend run、以 --resume 续上，循环由主控在项目机上托管，冷启动后仍在、心跳连续；差异只是工具不同、结果形态不同（后台任务 ID 由两侧报出后抹掉）。存盘与恢复不适用：transparent-stdio 不与 idle-snapshot 同开，Claude 借用没有 Nocturne 存盘，见探测表。 |

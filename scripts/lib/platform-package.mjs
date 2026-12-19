@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { BINARY, LOCK, osCpu, packageId, packageName } from './observe-vm.mjs';
 
 export const LAYER = {
-  id: 'layer-darwin-arm64', name: '@coda-console/layer-darwin-arm64', platform: 'darwin-arm64',
-  license: 'SEE LICENSE IN LICENSE', assets: ['layer', 'layer-lend', 'manifest.json'], stage: 'stage-layer.mjs',
+  id: 'nocturne-darwin-arm64', name: '@coda-console/nocturne-darwin-arm64', platform: 'darwin-arm64',
+  license: 'SEE LICENSE IN LICENSE', assets: ['nocturne', 'nocturne-lend', 'manifest.json'], stage: 'stage-nocturne.mjs',
 };
 export const RELEASE = JSON.parse(readFileSync(new URL(`../../plugins/${LAYER.id}/release.json`, import.meta.url), 'utf8'));
 export const platformPackages = [LAYER, ...Object.keys(LOCK.platforms).map(platform => ({

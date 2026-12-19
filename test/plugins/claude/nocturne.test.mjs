@@ -1,5 +1,5 @@
-// A borrowed Claude session in Layer (lend@1 transparent-stdio, README「Layer 出借」): the description of the SDK's launch, the
-// choice between Layer and app-sealed, and turns through a fake `layer-lend` that runs the locked CLI on this machine.
+// A borrowed Claude session in Nocturne (lend@1 transparent-stdio, README「Nocturne 出借」): the description of the SDK's launch, the
+// choice between Nocturne and app-sealed, and turns through a fake `nocturne-lend` that runs the locked CLI on this machine.
 import childProcess from 'node:child_process';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
@@ -39,7 +39,7 @@ const cli = 'synthetic Claude CLI', sha256 = hash('sha256', cli);
 const covered = { sha256, status: 'covered', counts: { uncovered: 0 } };
 const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
 
-// A release directory whose `layer-lend` reports `features` and, on `run`, logs the description it is given and runs the
+// A release directory whose `nocturne-lend` reports `features` and, on `run`, logs the description it is given and runs the
 // harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home`, its cwd `root`, its TCP redirections made back into addresses.
 async function fakeRelease(t, features, root, app = covered, probe = {}) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
@@ -58,7 +58,7 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 if (process.argv[2] === 'version') {
-  console.log(JSON.stringify({ schema: 'layer-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
+  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
   process.exit(0);
 }
 const descriptor = JSON.parse(readFileSync(3, 'utf8'));
@@ -82,15 +82,15 @@ child.on('close', code => {
   channel.end(() => process.exit(code ?? 1));
 });
 `;
-  await writeFile(join(dir, 'layer-lend'), script);
-  await chmod(join(dir, 'layer-lend'), 0o755);
-  await writeFile(join(dir, 'layer'), `#!${process.execPath}
+  await writeFile(join(dir, 'nocturne-lend'), script);
+  await chmod(join(dir, 'nocturne-lend'), 0o755);
+  await writeFile(join(dir, 'nocturne'), `#!${process.execPath}
 import { appendFileSync, readFileSync } from 'node:fs';
 import { hash } from 'node:crypto';
 const [,, command, path] = process.argv;
 if (command !== 'imports') process.exit(64);
 appendFileSync(path + '.probes', 'x');
-const report = { schema: 'layer-imports@2', sha256: hash('sha256', readFileSync(path)), status: 'covered', arch: 'arm64',
+const report = { schema: 'nocturne-imports@2', sha256: hash('sha256', readFileSync(path)), status: 'covered', arch: 'arm64',
   counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 0 }, dyldCache: { osBuild: '26B131', uuid: 'test' },
   ...${JSON.stringify(probe.report ?? {})} };
 ${probe.script ?? 'console.log(JSON.stringify(report));'}
@@ -101,8 +101,8 @@ process.exitCode = ${probe.code ?? 0};
     return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
   };
   const pin = async claude => {
-    const importCoverage = claude ? { schema: 'layer-imports@2', apps: { claude, agy: covered } } : undefined;
-    const manifest = JSON.stringify({ schema: 'layer-release@1', importCoverage, artifacts: [await artifact('layer-lend'), await artifact('layer')] });
+    const importCoverage = claude ? { schema: 'nocturne-imports@2', apps: { claude, agy: covered } } : undefined;
+    const manifest = JSON.stringify({ schema: 'nocturne-release@1', importCoverage, artifacts: [await artifact('nocturne-lend'), await artifact('nocturne')] });
     await writeFile(join(dir, 'manifest.json'), manifest);
     return { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifest) };
   };
@@ -129,13 +129,13 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   assert.deepEqual(descriptor.harness.argv, ['--output-format', 'stream-json', '--resume=11111111-1111-4111-8111-111111111111',
     '--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log', '--settings', '{"a":1}']);
   assert.deepEqual(descriptor.harness.env, { CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', CLAUDE_CODE_TMPDIR: '/workspace/view/home/.tmp',
-    CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://loopback.layer.test:4200',
+    CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://loopback.nocturne.test:4200',
     ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo' });
   assert.deepEqual(JSON.parse(descriptor.home.files['.coda-mcp.json']), { mcpServers: {
-    controller: { type: 'http', url: 'http://loopback.layer.test:4100/abc', timeout: 660000 },
-    other: { type: 'http', url: 'http://loopback.layer.test:4100/abc/other' } } });
+    controller: { type: 'http', url: 'http://loopback.nocturne.test:4100/abc', timeout: 660000 },
+    other: { type: 'http', url: 'http://loopback.nocturne.test:4100/abc/other' } } });
   assert.deepEqual(descriptor.home.directories, ['.claude']);
-  assert.deepEqual(descriptor.network, { tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } });
+  assert.deepEqual(descriptor.network, { tcp: { 'loopback.nocturne.test:4100': '127.0.0.1:4100', 'loopback.nocturne.test:4200': '127.0.0.1:4200' } });
   assert.equal(descriptor.credentials, undefined);
   assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }]);
   assert.ok(!JSON.stringify(descriptor).includes(dir));
@@ -227,13 +227,13 @@ test('cloud credentials keep borrowing app-sealed unless a setup token overrides
   }
 });
 
-test('Layer is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
+test('Nocturne is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
   assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
   // The released 1.1.0 has no transparent-stdio.
-  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Layer 缺少 transparent-stdio');
+  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Nocturne 缺少 transparent-stdio');
   // A lender without the platform package (Linux).
   const missing = layerManifest({ from: pathToFileURL(join(tmpdir(), 'nowhere.mjs')).href });
-  assert.match(await layerUnready(missing), /缺少 Layer 制品|平台不符/);
+  assert.match(await layerUnready(missing), /缺少 Nocturne 制品|平台不符/);
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
   assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
 });
@@ -249,7 +249,7 @@ for (const [name, app, reason, probe] of [
   ['timeout', covered, /核对 Claude 导入失败/, { script: 'setInterval(() => {}, 1000)' }],
   ['non-JSON', covered, /核对 Claude 导入失败/, { script: "console.log('oops')" }],
   ['wrong digest', covered, /核对 Claude 导入失败/, { report: { sha256: '0'.repeat(64) } }],
-  ['wrong schema', covered, /核对 Claude 导入失败/, { report: { schema: 'layer-imports@1' } }],
+  ['wrong schema', covered, /核对 Claude 导入失败/, { report: { schema: 'nocturne-imports@1' } }],
   ['missing subcommand', covered, /核对 Claude 导入失败/, { code: 64, script: "console.error('unknown command: imports')" }],
   ['nonzero covered', covered, /核对 Claude 导入失败/, { code: 1 }],
   ['wrong status', covered, /核对 Claude 导入失败/, { report: { status: 'unchecked' } }],
@@ -280,7 +280,7 @@ for (const [name, app, reason, probe] of [
   assert.equal(!!session.lent, !reason);
   if (reason) assert.match(unready, reason);
   else assert.equal(unready, undefined);
-  assert.equal(catalog, reason ? `Layer 未就绪（${unready}），借用走 app-sealed 隔离运行` : 'Layer 就绪，借用经 Layer 运行');
+  assert.equal(catalog, reason ? `Nocturne 未就绪（${unready}），借用走 app-sealed 隔离运行` : 'Nocturne 就绪，借用经 Nocturne 运行');
 });
 
 test('local imports cache follows the OS build, dyld UUID and both executable digests', async t => {
@@ -307,7 +307,7 @@ test('local imports cache follows the OS build, dyld UUID and both executable di
   await check(manifest, 2);
   await writeFile(header, Buffer.alloc(104, 2));
   await check(manifest, 3);
-  await files.appendFile(join(dirname(binary), 'layer'), '// new build');
+  await files.appendFile(join(dirname(binary), 'nocturne'), '// new build');
   await check(await pin(covered), 4);
   await writeFile(binary, 'new CLI');
   const next = await pin({ ...covered, sha256: hash('sha256', 'new CLI') });
@@ -328,7 +328,7 @@ test('Claude reads the CLI once until the SDK replaces its binary', async t => {
   assert.match(await layerUnready(manifest, undefined, env), /未登记/);
 });
 
-test('Layer or app-sealed: the artifacts, the project machine\'s workspace, and where the session\'s history already is', async () => {
+test('Nocturne or app-sealed: the artifacts, the project machine\'s workspace, and where the session\'s history already is', async () => {
   const facts = { root: '/home/u/repo', loginShell: '/bin/bash' };
   async function choose({ unready, given = facts, resume, sealed, kept }) {
     const session = Object.create(ClaudeSession.prototype);
@@ -340,14 +340,14 @@ test('Layer or app-sealed: the artifacts, the project machine\'s workspace, and 
     return { lent: !!session.lent, cwd: session.cwd };
   }
   assert.deepEqual(await choose({}), { lent: true, cwd: '/home/u/repo' });
-  assert.deepEqual(await choose({ unready: '出借端 Layer 缺少 transparent-stdio' }), { lent: false, cwd: '/lender/private/workspace' });
-  assert.deepEqual(await choose({ unready: '出借机未安装 Layer 平台包 @coda-console/layer-linux-x64' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ unready: '出借端 Nocturne 缺少 transparent-stdio' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.deepEqual(await choose({ unready: '出借机未安装 Nocturne 平台包 @coda-console/nocturne-linux-x64' }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ given: null }), { lent: false, cwd: '/lender/private/workspace' });
-  // A session begun app-sealed runs out there; one begun in Layer goes on where it was mounted, and only in Layer.
+  // A session begun app-sealed runs out there; one begun in Nocturne goes on where it was mounted, and only in Nocturne.
   assert.deepEqual(await choose({ resume: 'id', sealed: { cwd: '/lender/private/workspace' } }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ resume: 'id', kept: { cwd: '/workspace/view/ws' } }), { lent: true, cwd: '/workspace/view/ws' });
-  assert.equal(await choose({ resume: 'id', kept: { cwd: '/home/u/repo' }, unready: '出借端 Layer 缺少 transparent-stdio' }),
-    '这个会话在 Layer 里建立，Layer 未就绪：出借端 Layer 缺少 transparent-stdio');
+  assert.equal(await choose({ resume: 'id', kept: { cwd: '/home/u/repo' }, unready: '出借端 Nocturne 缺少 transparent-stdio' }),
+    '这个会话在 Nocturne 里建立，Nocturne 未就绪：出借端 Nocturne 缺少 transparent-stdio');
 });
 
 // One SSE answer `DONE_<n>` per main-thread request; what each was sent is kept.
@@ -389,7 +389,7 @@ async function controller(t) {
   return { type: 'http', url: `http://127.0.0.1:${server.address().port}/controller` };
 }
 
-// The isolated entry's session (isolated-entry.mjs) over the locked SDK, parking after each turn, with `release` as its Layer.
+// The isolated entry's session (isolated-entry.mjs) over the locked SDK, parking after each turn, with `release` as its Nocturne.
 async function lent(t, { directory, release, endpoint, server, root, stderr }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(PATH|LANG|LC_\w+|USER|LOGNAME)$/.test(name)));
@@ -421,7 +421,7 @@ async function say(session, sessionId, text, later = false) {
 const asked = (requests, text) => requests.filter(payload => JSON.stringify(payload.messages).includes(text));
 const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
 
-test('two turns in Layer: each a cold `layer-lend run`, the second resuming the first from the private HOME by the mounted cwd', { timeout: 180_000 }, async t => {
+test('two turns in Nocturne: each a cold `nocturne-lend run`, the second resuming the first from the private HOME by the mounted cwd', { timeout: 180_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
   const release = await fakeRelease(t, TRANSPARENT, root), endpoint = await model(t), server = await controller(t);
@@ -474,12 +474,12 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   const sealed = await lent(t, { directory, release: old, endpoint, server, root, stderr });
   const { sessionId: before } = await sealed.session.open({ cwd: directory, ...opening });
   assert.equal(sealed.session.lent, undefined);
-  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借端 Layer 缺少 transparent-stdio/);
+  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借端 Nocturne 缺少 transparent-stdio/);
   assert.equal((await say(sealed.session, before, 'sealed one')).stopReason, 'end_turn');
   await sealed.session.close();
   assert.equal((await old.runs()).length, 0);
 
-  // Layer ready later: the app-sealed session runs out where its history is.
+  // Nocturne ready later: the app-sealed session runs out where its history is.
   const again = await lent(t, { directory, release: ready, endpoint, server, root, stderr });
   await again.session.open({ cwd: directory, ...opening }, before);
   assert.equal(again.session.lent, undefined);
@@ -489,7 +489,7 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   await again.session.close();
   assert.equal((await ready.runs()).length, 0);
 
-  // A new session goes in Layer; reopened while Layer is not ready, it is refused rather than run app-sealed without its history.
+  // A new session goes in Nocturne; reopened while Nocturne is not ready, it is refused rather than run app-sealed without its history.
   const fresh = await lent(t, { directory, release: ready, endpoint, server, root, stderr });
   const { sessionId: inLayer } = await fresh.session.open({ cwd: directory, ...opening });
   assert.equal(fresh.session.lent, true);
@@ -497,7 +497,7 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   await fresh.session.close();
   const refused = await lent(t, { directory, release: old, endpoint, server, root, stderr });
   await assert.rejects(refused.session.open({ cwd: directory, ...opening }, inLayer),
-    { message: '这个会话在 Layer 里建立，Layer 未就绪：出借端 Layer 缺少 transparent-stdio' });
+    { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：出借端 Nocturne 缺少 transparent-stdio' });
 });
 
 test('a launch whose MCP configuration cannot be read fails with why, and the session still closes', { timeout: 120_000 }, async t => {

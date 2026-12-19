@@ -1,6 +1,6 @@
 # Antigravity 一致性体检（插件侧）
 
-透明借用提案（coda-env `docs/proposals/transparent-lending.md` 3.1）的体检，Antigravity 这一份。录制器、探测目录、规范化、比对与报告在 agent-layer 的 `lend/consistency/`（见那里的 README），这里只放应用知识：
+透明借用提案（coda-env `docs/proposals/transparent-lending.md` 3.1）的体检，Antigravity 这一份。录制器、探测目录、规范化、比对与报告在 nocturne 的 `lend/consistency/`（见那里的 README），这里只放应用知识：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -19,13 +19,13 @@
 
 | | 本地 | 借用 |
 | --- | --- | --- |
-| 入口 | `contributes.agents[0].command`（普通入口，起 `agy acp`） | `isolated.command`（隔离入口，`lend-adapter.mjs` 起 `layer-lend`） |
+| 入口 | `contributes.agents[0].command`（普通入口，起 `agy acp`） | `isolated.command`（隔离入口，`lend-adapter.mjs` 起 `nocturne-lend`） |
 | 模型 | Gemini API Key 模式：临时 HOME 的 `settings.json` 设 `modelProvider: "gemini"`，占位 `GEMINI_API_KEY`，`GOOGLE_GEMINI_BASE_URL` 指向录制器 | 同样的设置经 `CODA_ANTIGRAVITY_TEST_PROFILE` 进客体，模型主机经 `network.tcp` 映射到录制器 |
 | 项目机 | 本机：`<tmp>/agy-consistency-XXXXXX` 当 HOME，其下 `checkout` | 后端源码（`CODA_TEST_CODA_BACKEND`，`lend-backend.mjs`）以同样形态的目录当项目机，命令的 HOME 也是它 |
 | Coda MCP | 后端测试宿主给这个会话的 stdio 垫片，经 `session/new` 的 `mcpServers` | 同一宿主的远程桥，经 `mcp-forward` 和插件的 `writeMcp` |
 | 会话指令 | 后端自己的代码生成，按后端的规则送：Agent 声明了 `systemPrompt` 就放 `session/new`，否则放首条消息 | 同左；借用会话的指令由后端另加「项目机工作区」一节（`borrowedWorkspaceContext`） |
 | 授权 | 模式 `full`（插件代答 agy 的权限请求） | agy 带 `--dangerously-skip-permissions`（`layer-policy.json`） |
-| 隔离 | `sandbox-exec`：挡钥匙串、真实 `~/.gemini`、回环以外的网络 | Layer 客体：`tcpDefault: deny`，占位登录文件，不碰钥匙串 |
+| 隔离 | `sandbox-exec`：挡钥匙串、真实 `~/.gemini`、回环以外的网络 | Nocturne 客体：`tcpDefault: deny`，占位登录文件，不碰钥匙串 |
 
 ## 边界清单为什么是空的
 
@@ -45,18 +45,18 @@
 ## 运行
 
 ```sh
-LEND_E2E_RELEASE=<Layer b67a928 或更新的正式包目录> CODA_TEST_AGENT_LAYER=<agent-layer 检出> \
+LEND_E2E_RELEASE=<Nocturne b67a928 或更新的正式包目录> CODA_TEST_NOCTURNE=<nocturne 检出> \
 CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> CODA_TEST_AGY=<agy 1.6.1 可执行文件路径> \
 CODA_TEST_CONSISTENCY_OUT=<输出目录> node --test test/plugins/antigravity/consistency.test.mjs
 ```
 
-当前基线用 agy 1.6.1 和 Layer b67a928 录制，版本以 [`baseline/report.md`](baseline/report.md) 开头的元数据为准。更换 agy 版本时要[重录基线](#更新基线)，否则棘轮会拦下版本变化带来的新增「待修」。
+当前基线用 agy 1.6.1 和 Nocturne b67a928 录制，版本以 [`baseline/report.md`](baseline/report.md) 开头的元数据为准。更换 agy 版本时要[重录基线](#更新基线)，否则棘轮会拦下版本变化带来的新增「待修」。
 
-缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_AGENT_LAYER`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。
+缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_NOCTURNE`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。
 
 ## G1–G11 的状态
 
-agent-layer 的覆盖表按探测归 G：一个探测覆盖几个 G，它的差异就算进每个 G，于是首轮声明里的工具表差异也会让 G10「观察到差异」。插件侧重新定状态，仍用那三种（`same` 无差异、`differs` 观察到差异、`uncovered` 未覆盖）：
+nocturne 的覆盖表按探测归 G：一个探测覆盖几个 G，它的差异就算进每个 G，于是首轮声明里的工具表差异也会让 G10「观察到差异」。插件侧重新定状态，仍用那三种（`same` 无差异、`differs` 观察到差异、`uncovered` 未覆盖）：
 
 - 每条差异按 `gaps.json` 的 `rules` 依次匹配，取第一条，在报告里记为 `gap`。规则键：`probe`（`*` 通配）、`path`（路径模式）、`absent`、`local`、`borrowed`、`either`（正则）、`only`（`line-endings` 只差行尾的 `\r`，`time-zone` 只差时刻的时区后缀）。归不到任何 G 的差异让体检失败，要补规则。
 - 一个 G 没有探测跑过，或列在 `uncovered` 里（离线档跑不出它的情形：G5 只有 Claude 有，G10 要两台机器的版本不同），就是未覆盖，这时不许有差异归给它；其余有差异归给它就是观察到差异，没有就是无差异。`gaps.json` 的 `results` 可以指定某个 G 由哪个探测里哪个工具的实际调用结果来证明（Claude 的 G5 用它，Antigravity 没有）：两侧都录到不是错误的结果才算覆盖，这条结果里的差异先归给这个 G；任一侧失败或没有结果记「未完成」（`incomplete`），体检失败。JSON 的 `coverage` 和 Markdown 的两张表都用这一份状态。

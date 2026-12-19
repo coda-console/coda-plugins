@@ -22,7 +22,7 @@ const disabledFeatures = [
 export const borrowedConfig = (catalog, sealed = false) => ({
   ...catalog && { model_catalog_json: catalog }, // Resolve models locally, including on a cold ChatGPT login.
   web_search: 'disabled', // No provider-side search outside the session's tools.
-  // Only sealed has no native tools or approval flow. Layer uses ACP modes and the project mount.
+  // Only sealed has no native tools or approval flow. Nocturne uses ACP modes and the project mount.
   ...sealed && { approval_policy: 'never', sandbox_mode: 'read-only', include_permissions_instructions: false },
   // Ignore project instructions and configuration discovery. Only the host renewal process uses file storage.
   project_doc_max_bytes: 0,
@@ -34,7 +34,7 @@ export const borrowedConfig = (catalog, sealed = false) => ({
   skills: { bundled: { enabled: false }, include_instructions: false },
   tools: { update_plan: { enabled: false }, experimental_request_user_input: { enabled: false } },
   features: {
-    // Sealed can only use MCP. Layer needs native commands and image reads on the project machine.
+    // Sealed can only use MCP. Nocturne needs native commands and image reads on the project machine.
     ...sealed && { shell_tool: false, view_image: false },
     ...Object.fromEntries(disabledFeatures.map(name => [name, false])),
   },

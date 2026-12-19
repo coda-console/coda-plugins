@@ -29,18 +29,18 @@ export function projectInstructions({ aligned, root, machineName, platform, osVe
 }
 
 export const reasons = Object.freeze({
-  'artifact-missing': '出借机缺少 Layer 制品',
+  'artifact-missing': '出借机缺少 Nocturne 制品',
   'manifest-invalid': '出借运行器制品清单无效',
   'manifest-digest-mismatch': '出借运行器制品清单摘要不符',
   'runner-digest-mismatch': '出借运行器制品摘要不符',
-  'layer-digest-mismatch': 'Layer 制品摘要不符',
-  'platform-mismatch': 'Layer 制品与出借机平台不符',
+  'nocturne-digest-mismatch': 'Nocturne 制品摘要不符',
+  'platform-mismatch': 'Nocturne 制品与出借机平台不符',
   'version-unreadable': '无法查询出借运行器版本',
   'protocol-mismatch': mismatch,
-  'feature-missing': '出借端 Layer 缺少',
-  unregistered: 'Layer 制品未登记本版 Claude',
-  unchecked: 'Layer 构建时未核对本版 Claude 的导入',
-  uncovered: 'Layer 未覆盖本版 Claude 的全部导入',
+  'feature-missing': '出借端 Nocturne 缺少',
+  unregistered: 'Nocturne 制品未登记本版 Claude',
+  unchecked: 'Nocturne 构建时未核对本版 Claude 的导入',
+  uncovered: 'Nocturne 未覆盖本版 Claude 的全部导入',
   'check-failed': '出借机核对 Claude 导入失败',
 });
 
@@ -50,12 +50,12 @@ export function compatibility(code, version = '', missing = []) {
   if (supported) return result;
   // Only the plugin's own requirements can supply feature names.
   const features = code === 'feature-missing' ? ' ' + missing.join('、') : '';
-  const versions = version ? `（Layer ${version}，${plugin.displayName} ${plugin.version}）` : '';
+  const versions = version ? `（Nocturne ${version}，${plugin.displayName} ${plugin.version}）` : '';
   return { ...result, message: reasons[code] + features + versions };
 }
 
 export function resolveLayer({ from = import.meta.url } = {}) {
-  const name = `@coda-console/layer-${process.platform}-${process.arch}`;
+  const name = `@coda-console/nocturne-${process.platform}-${process.arch}`;
   if (!plugin.optionalDependencies?.[name]) return compatibility('platform-mismatch');
   try {
     const pkg = createRequire(from).resolve(`${name}/package.json`);
@@ -72,13 +72,13 @@ async function verifyLayer(release) {
   let manifest;
   try { manifest = JSON.parse(bytes); } catch {}
   const invalid = compatibility('manifest-invalid');
-  if (manifest?.schema !== 'layer-release@1' || !Array.isArray(manifest.artifacts) || basename(path) !== 'manifest.json') return invalid;
+  if (manifest?.schema !== 'nocturne-release@1' || !Array.isArray(manifest.artifacts) || basename(path) !== 'manifest.json') return invalid;
   const arch = process.arch === 'x64' ? 'amd64' : process.arch;
   if (manifest.platform && manifest.platform !== `${process.platform}/${arch}`) return compatibility('platform-mismatch');
   const directory = await realpath(dirname(path)).catch(() => null);
   if (!directory) return compatibility('artifact-missing');
   let binary, runnerDigest;
-  for (const name of ['layer-lend', 'layer']) {
+  for (const name of ['nocturne-lend', 'nocturne']) {
     const entries = manifest.artifacts.filter(a => a?.name === name);
     const [entry] = entries;
     if (entries.length !== 1 || typeof entry.path !== 'string' || basename(entry.path) !== entry.path) return invalid;
@@ -88,8 +88,8 @@ async function verifyLayer(release) {
     const file = await readFile(target).catch(() => null);
     if (!file) return compatibility('artifact-missing');
     if (file.length !== entry.size || digest(file) !== entry.sha256)
-      return compatibility(name === 'layer-lend' ? 'runner-digest-mismatch' : 'layer-digest-mismatch');
-    if (name === 'layer-lend') {
+      return compatibility(name === 'nocturne-lend' ? 'runner-digest-mismatch' : 'nocturne-digest-mismatch');
+    if (name === 'nocturne-lend') {
       binary = target;
       runnerDigest = entry.sha256;
     }
@@ -105,7 +105,7 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
     const { stdout } = await promisify(execFile)(verified.binary, ['version', '--json'], { env: {}, timeout: 15_000, signal });
     version = JSON.parse(stdout);
   } catch { return compatibility('version-unreadable'); }
-  if (version?.schema !== 'layer-lend-version@1' || !Array.isArray(version.protocols) || !Array.isArray(version.features))
+  if (version?.schema !== 'nocturne-lend-version@1' || !Array.isArray(version.protocols) || !Array.isArray(version.features))
     return compatibility('version-unreadable');
   const short = typeof version.version === 'string' && /^(?:[a-f0-9]{7,12}|\d{1,4}\.\d{1,4}\.\d{1,4})$/.test(version.version)
     ? version.version : '';

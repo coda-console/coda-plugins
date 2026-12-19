@@ -1,6 +1,6 @@
 # Claude 一致性体检（插件侧）
 
-透明借用提案（coda-env `docs/proposals/transparent-lending.md` 3.1）的体检，Claude SDK 这一份，结构同 [Antigravity 的](../../antigravity/consistency/README.md)。录制器、探测目录、规范化、比对与报告在 agent-layer 的 `lend/consistency/`，这里只放应用知识：
+透明借用提案（coda-env `docs/proposals/transparent-lending.md` 3.1）的体检，Claude SDK 这一份，结构同 [Antigravity 的](../../antigravity/consistency/README.md)。录制器、探测目录、规范化、比对与报告在 nocturne 的 `lend/consistency/`，这里只放应用知识：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -20,21 +20,21 @@
 
 | | 本地 | 借用 |
 | --- | --- | --- |
-| 入口 | `contributes.agents[0].command`（普通入口 `agent/entry.mjs`，SDK 在本机起它自带的 CLI） | `isolated.command`（隔离入口，会话用 SDK 的 `spawnClaudeCodeProcess` 起 `layer-lend run`，`layer.mjs` 的 `claudeDescriptor()`，`transparent-stdio`） |
-| 轮次 | 一个 CLI 进程跑到底 | 每轮一次冷启动的 `layer-lend run`，第二轮起以 `--resume` 续上；每轮等这次运行结束（`lend.json` 落盘）再发下一轮 |
-| 模型 | `ANTHROPIC_BASE_URL` 指向录制器（经一个原样转发的回环转发器，见下），合成 `ANTHROPIC_API_KEY` | 同一个录制器；`layer.mjs` 把回环地址改写成 `loopback.layer.test`，由 `network.tcp` 指回，这是插件现有行为 |
+| 入口 | `contributes.agents[0].command`（普通入口 `agent/entry.mjs`，SDK 在本机起它自带的 CLI） | `isolated.command`（隔离入口，会话用 SDK 的 `spawnClaudeCodeProcess` 起 `nocturne-lend run`，`layer.mjs` 的 `claudeDescriptor()`，`transparent-stdio`） |
+| 轮次 | 一个 CLI 进程跑到底 | 每轮一次冷启动的 `nocturne-lend run`，第二轮起以 `--resume` 续上；每轮等这次运行结束（`lend.json` 落盘）再发下一轮 |
+| 模型 | `ANTHROPIC_BASE_URL` 指向录制器（经一个原样转发的回环转发器，见下），合成 `ANTHROPIC_API_KEY` | 同一个录制器；`layer.mjs` 把回环地址改写成 `loopback.nocturne.test`，由 `network.tcp` 指回，这是插件现有行为 |
 | 凭据与配置 | 临时 HOME、临时 `CLAUDE_CONFIG_DIR` | 出借方临时 HOME 与 `CLAUDE_CONFIG_DIR`，会话私有 HOME 在 `CODA_ISOLATED_DIR` 下 |
 | 项目机 | 本机：`<tmp>/claude-consistency-XXXXXX` 当 HOME，其下 `checkout` | 后端源码（`CODA_TEST_CODA_BACKEND`，`lend-backend.mjs`）以同样形态的目录当项目机，命令的 HOME 也是它 |
 | Coda MCP | 后端测试宿主给这个会话的 stdio 垫片，经 `session/new` 的 `mcpServers` | 同一宿主的远程桥，经插件自带的回环转发器 |
 | 会话指令 | 后端自己的代码生成；两个入口都声明了 `systemPrompt`，所以都放在 `session/new` 的 `systemPrompt` | 同左；后端另加「项目机工作区」一节（`borrowedWorkspaceContext`） |
 | 授权 | 模式 `bypassPermissions`（Coda 的 `full`） | 插件固定的 `dontAsk`，只放行主控与 Coda 的工具 |
-| 隔离 | `sandbox-exec`：挡钥匙串、真实 `~/.claude` 与 `~/.claude.json`、回环以外的网络 | Layer 客体；API key 模式不读钥匙串（`/usr/bin/security` 被拒） |
+| 隔离 | `sandbox-exec`：挡钥匙串、真实 `~/.claude` 与 `~/.claude.json`、回环以外的网络 | Nocturne 客体；API key 模式不读钥匙串（`/usr/bin/security` 被拒） |
 
 **未覆盖的路径：托管设置。** 自定义 `ANTHROPIC_BASE_URL` 时 Claude Code 跳过托管设置（managed settings），两侧都走不到这条路径，报告 `meta` 里也写明了。
 
 两侧都比本来的会话多做了三件事，两侧做法相同：
 
-- **先跑一轮预热。** Claude Code 把环境说明作为一条单独的消息放在会话首个提示之后，agent-layer 的录制器只在最后一条消息里找脚本的触发词，首轮因此认不出 `declare.first-turn`。所以每侧先发一轮 `coda-step:warm-up`（不属于任何探测，录制器答 OK），之后的探测都是正常的一轮。
+- **先跑一轮预热。** Claude Code 把环境说明作为一条单独的消息放在会话首个提示之后，nocturne 的录制器只在最后一条消息里找脚本的触发词，首轮因此认不出 `declare.first-turn`。所以每侧先发一轮 `coda-step:warm-up`（不属于任何探测，录制器答 OK），之后的探测都是正常的一轮。
 - **本地每轮等标题请求答完。** 本地会话在每轮结束后在后台求一次标题（`titles.mjs`），这个请求和下一轮赛跑，同侧两次运行就对不齐；借用会话由插件自己等标题定下再答这一轮。所以本地的模型请求经一个原样转发的回环转发器，每轮等到这一轮的标题请求答完再发下一轮。转发器的端口报给 `ports`。
 - **报出存盘的工具结果名和后台任务 ID。** 输出过长时 Claude Code 把它存到配置目录下 `tool-results/` 里一个随机名字的文件，并把路径告诉模型；后台命令也各有随机 ID（Claude Code 的在它临时目录的 `tasks/` 下，主控的是项目机命令状态目录下的 `cmd_<16 位十六进制>`）。这些每次都不同，两侧收尾时列出来，当作 `ephemeral` 报出，由内置的 `run-ephemeral` 规则抹掉。Claude Code 按 cwd 存这些文件（还有历史和记忆）时，把 checkout 的路径改写成一段（`-private-var-folders-…-claude-consistency-XXXXXX-checkout`），里面带着本次运行的临时目录；两侧也把自己这一段报出，排在随机后缀之前，换一个临时目录跑，路径不变。
 
@@ -51,7 +51,7 @@
 - `file.pseudo-zero`：macOS 没有 st_size 为 0 却读得出内容的伪文件。
 - `terminal.interactive-read`：Claude Code 的 Bash 没有标准输入，也没有向运行中命令送输入的工具。
 - `terminal.ctrl-c`：没有发 Ctrl-C 的工具；`TaskStop`、主控 `bash_stop` 按任务 ID 结束后台命令，ID 来自上一步的结果，录制器脚本在开会话时就定死，引用不了。
-- `persist.snapshot-restore`：Claude 借用走 `transparent-stdio`，Layer 不为它存盘（不能与 `idle-snapshot` 同开），每轮冷启动、以 `--resume` 续上，没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 `cross-turn.background` 看，它在目录里要求两轮，映射表也是两轮，借用侧这两轮就是两次冷启动。
+- `persist.snapshot-restore`：Claude 借用走 `transparent-stdio`，Nocturne 不为它存盘（不能与 `idle-snapshot` 同开），每轮冷启动、以 `--resume` 续上，没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 `cross-turn.background` 看，它在目录里要求两轮，映射表也是两轮，借用侧这两轮就是两次冷启动。
 
 ## 规范化
 
@@ -85,12 +85,12 @@
 ## 运行
 
 ```sh
-LEND_E2E_RELEASE=<Layer 发布目录> CODA_TEST_AGENT_LAYER=<agent-layer 检出> \
+LEND_E2E_RELEASE=<Nocturne 发布目录> CODA_TEST_NOCTURNE=<nocturne 检出> \
 CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> \
 CODA_TEST_CONSISTENCY_OUT=<输出目录> node --test test/plugins/claude/consistency.test.mjs
 ```
 
-先在 `plugins/claude` 里装好依赖（`npm ci`，或 `node scripts/install-plugins.mjs`）。缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_AGENT_LAYER`、`CODA_TEST_CODA_BACKEND` 或插件自带的 SDK CLI（`plugins/claude/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`）时整例跳过，并写明缺什么。Layer 发布的 `importCoverage` 须登记这一版 CLI 的摘要，否则借用会话走 app-sealed，不是这里要比的路径。
+先在 `plugins/claude` 里装好依赖（`npm ci`，或 `node scripts/install-plugins.mjs`）。缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_NOCTURNE`、`CODA_TEST_CODA_BACKEND` 或插件自带的 SDK CLI（`plugins/claude/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`）时整例跳过，并写明缺什么。Nocturne 发布的 `importCoverage` 须登记这一版 CLI 的摘要，否则借用会话走 app-sealed，不是这里要比的路径。
 
 ## 更新基线
 

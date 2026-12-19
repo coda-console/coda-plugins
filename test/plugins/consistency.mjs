@@ -1,4 +1,4 @@
-// The plugin side of the consistency check (agent-layer lend/consistency/README.md「插件侧接入」), shared by every agent's check:
+// The plugin side of the consistency check (nocturne lend/consistency/README.md「插件侧接入」), shared by every agent's check:
 // what a run needs and the skip reason naming what is missing, each difference attributed to the gap (G1–G11) it shows and each
 // gap's status from those, the agent's notes on the gaps, and the ratchet holding a new report's 「待修」 to the committed baseline's;
 // and what both sides of every agent are run with: the tools loaded, a project machine, an ACP session opened as the backend opens
@@ -15,13 +15,13 @@ import { backendProject } from './lend-backend.mjs';
 
 export const GAPS = Array.from({ length: 11 }, (_, i) => `G${i + 1}`);
 
-// What a run of the check lacks here, as the other lend E2E tests skip: Apple Silicon (HVF), the Layer release, the agent-layer
+// What a run of the check lacks here, as the other lend E2E tests skip: Apple Silicon (HVF), the Nocturne release, the nocturne
 // checkout, the backend sources, the agent's own program.
 export function missing(program) {
   return [
     (process.platform !== 'darwin' || process.arch !== 'arm64') && 'Apple Silicon（HVF）',
-    !process.env.LEND_E2E_RELEASE && 'LEND_E2E_RELEASE（Layer 发布目录）',
-    !process.env.CODA_TEST_AGENT_LAYER && 'CODA_TEST_AGENT_LAYER（agent-layer 检出的根目录）',
+    !process.env.LEND_E2E_RELEASE && 'LEND_E2E_RELEASE（Nocturne 发布目录）',
+    !process.env.CODA_TEST_NOCTURNE && 'CODA_TEST_NOCTURNE（nocturne 检出的根目录）',
     !process.env.CODA_TEST_CODA_BACKEND && 'CODA_TEST_CODA_BACKEND（Coda 的 backend 目录）',
     !existsSync(program) && program,
   ].filter(Boolean);
@@ -127,7 +127,7 @@ export function ratchet(baseline, report) {
   return [...count(report)].filter(([key, now]) => now > (before.get(key) ?? 0)).map(([key, now]) => ({ key, baseline: before.get(key) ?? 0, now }));
 }
 
-// A side's session as agent-layer's `record()` runs it, `turn` and `close` (in its `finally`): `close()` runs `end()` (which may
+// A side's session as nocturne's `record()` runs it, `turn` and `close` (in its `finally`): `close()` runs `end()` (which may
 // check how the side ended, as its exit code) and then `cleanup()`, whatever `end()` did; after a turn that failed, what `end()`
 // throws is dropped, so the error `record()` reports is the turn's own, not one its failure caused.
 export function settle({ turn, end, cleanup }) {
@@ -142,7 +142,7 @@ export function settle({ turn, end, cleanup }) {
   };
 }
 
-// The probes whose output is the machine's identity (agent-layer's catalog ids): hostname, uname, id (the account) and the
+// The probes whose output is the machine's identity (nocturne's catalog ids): hostname, uname, id (the account) and the
 // environment (USER, LOGNAME, HOME). Only the results of their tool calls (the `content` of a message part of type `result`; not
 // the tools they declare, nor the system prompt) have a value that is a bare account or host name.
 export const IDENTITY_PROBES = ['command.hostname', 'command.uname', 'command.id', 'command.env'];
@@ -263,10 +263,10 @@ export async function movesConfined(assets) {
   }
 }
 
-// What a run uses: agent-layer's lend/consistency (CODA_TEST_AGENT_LAYER), and the backend's own code (CODA_TEST_CODA_BACKEND) for
+// What a run uses: nocturne's lend/consistency (CODA_TEST_NOCTURNE), and the backend's own code (CODA_TEST_CODA_BACKEND) for
 // Coda's session instructions and how it gives them. `native` is the instructions of a session on this machine.
 export async function toolkit() {
-  const from = path => import(join(process.env.CODA_TEST_AGENT_LAYER, 'lend/consistency', path));
+  const from = path => import(join(process.env.CODA_TEST_NOCTURNE, 'lend/consistency', path));
   const backend = path => import(join(process.env.CODA_TEST_CODA_BACKEND, 'src', path));
   const [{ record, writeFixtures }, { compare, loadBoundaries }, { builtinRules, loadRules, normalize }, { builtinCatalog, plan, script }, { trigger }, { markdown },
     { sessionInstructions }, { borrowedWorkspaceContext }, { clientCapabilities, instructionsBlock, systemPrompt, takesInstructions }] = await Promise.all([

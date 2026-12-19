@@ -46,7 +46,7 @@ export const codaSealed = {
   get launch() { return runtime.launch; },
   get opensSignedOut() { return runtime.opensSignedOut; },
   connected(connection, child) {
-    // The Layer shim supplies fd 4 state over IPC before the outer ACP handshake completes.
+    // The Nocturne shim supplies fd 4 state over IPC before the outer ACP handshake completes.
     if (runtime.mounted) runtime.started = new Promise(resolve => child.on('message', state => {
       if ('fault' in state) runtime.lend.fault = state.fault;
       else {
@@ -65,7 +65,7 @@ export const codaSealed = {
       return { method, params: { ...params, cwd: runtime.workspace, approvalPolicy: 'never', sandbox: 'read-only' } };
     if (method === 'turn/start') {
       await runtime.beforeTurn(connection, params);
-      // In Layer, keep the selected approval policy but never start a second OS sandbox.
+      // In Nocturne, keep the selected approval policy but never start a second OS sandbox.
       if (runtime.mounted) return { method, params: { ...params, sandboxPolicy: { type: 'dangerFullAccess' } } };
       return { method, params: { ...params, approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly' } } };
     }
