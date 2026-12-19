@@ -18,7 +18,7 @@ import { runLend } from '../../../plugins/claude/agent/lend.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { GUEST_HOME, claudeDescriptor, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
-import { backendProject, listen } from '../lend-backend.mjs';
+import { backendProject, latencies, markerCommand, listen } from '../lend-backend.mjs';
 import { resolveFrom } from '../plugin.mjs';
 import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 
@@ -252,7 +252,7 @@ test('Claude Code in Layer gets the lender OAuth token through guest security', 
   assert.ok(security.some(e => e.result === 'exit-0'));
 });
 
-function isolated(t, { scratch, home, directory, callback, layer, model }) {
+function isolated(t, { scratch, home, directory, callback, layer, model, run }) {
   const plugin = resolve('plugins/claude');
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
@@ -264,6 +264,7 @@ function isolated(t, { scratch, home, directory, callback, layer, model }) {
   child.stderr.on('data', chunk => { stderr += chunk; });
   const closed = once(child, 'close');
   t.after(async () => { child.kill(); await closed; });
+  if (run) return run(child, 'DONE_2', () => stderr, closed);
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let next = 0;
   async function ask(method, params) {
@@ -368,6 +369,20 @@ async function checkRuns(t, { directory, model }, checkout) {
     assert.equal(record.verify.result, 'exit-0');
   }
 }
+
+for (const rtt of latencies) test(`Claude lend latency RTT ${rtt} ms`, {
+  skip: skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND', timeout: 300_000,
+}, async t => {
+  const f = await modelFixture(t);
+  const project = await backendProject(t, f.scratch, { rtt });
+  f.replies.push({ id: 'marker', name: bash, input: { command: markerCommand } });
+  await isolated(t, { ...f, ...project });
+  const rounds = f.requests.map(r => r.payload).filter(offersBash);
+  assert.equal(rounds.length, 2);
+  const result = rounds[1].messages.at(-1).content.find(b => b.tool_use_id === 'marker');
+  assert.ok(result && !result.is_error);
+  assert.match(result.content[0].text, /CONTROLLER_SEARCH_42/);
+});
 
 for (const git of [true, false]) {
   test(`Claude Code in Layer: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {

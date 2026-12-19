@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
+import { tcpProxy } from '../helpers/tcp-proxy.mjs';
 
 export async function listen(t, handle) {
   const server = createServer(handle);
@@ -14,7 +16,7 @@ export async function listen(t, handle) {
 }
 
 // CODA_TEST_CODA_BACKEND points to a Coda backend/ with its dependencies installed.
-export async function backendProject(t, scratch, { git, coda } = {}) {
+export async function backendProject(t, scratch, { git, coda, rtt } = {}) {
   const backend = process.env.CODA_TEST_CODA_BACKEND;
   assert.ok(backend, '需要 CODA_TEST_CODA_BACKEND 指向当前 Coda 的 backend 目录');
   const load = path => import(resolve(backend, 'src', path));
@@ -70,6 +72,7 @@ export async function backendProject(t, scratch, { git, coda } = {}) {
   const bridge = await openRemoteMcp({ binding: { mode: 'remote-mcp' }, participant: 'p', connectionGeneration: 'g',
     checkout, env, hostCoda, current: () => state, commands: { manager, threadId: 't1', origin: () => null } });
   t.after(async () => { bridge.close(); await manager.stopForThread('t1', 'test over'); manager.close(); liveness.close(); });
+  if (rtt !== undefined) return latencyProject(t, load, bridge, checkout, rtt);
   let turn;
   const callback = await listen(t, async (request, response) => {
     const server = request.url.slice(1) || undefined;
@@ -80,4 +83,133 @@ export async function backendProject(t, scratch, { git, coda } = {}) {
   });
   const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
   return { checkout, projectId: project?.id, localCoda, callback, handshake, setTurn(id) { turn = id; } };
+}
+
+export const latencies = [0, 1000, ...process.env.LEND_E2E_LATENCY === '3000' ? [3000] : []];
+export const markerCommand = 'echo ran >> executions.txt && cat marker.txt';
+
+// A single isolated child stays alive on the lender. Both MCP callbacks and ACP use
+// runtime-out/in. Core owns the two ledgers, the reconnect decision and cursor replay.
+async function latencyProject(t, load, bridge, checkout, rtt) {
+  const { openRuntime } = await load('components/session-config/remote-runtime.mjs');
+  const { RuntimeExecutions, executionKey, executionHash } = await load('components/session-config/runtime-executions.mjs');
+  const { openEntrance, callbackId } = await load('adapters/isolated-mcp-entrance.mjs');
+  const { Clock } = await load('adapters/clock.mjs');
+  const { generateIdentity } = await load('domain/accord.mjs');
+  const { ProductStore } = await load('storage/product-store.mjs');
+  const provider = randomUUID(), participant = randomUUID(), executionId = randomUUID();
+  const key = executionKey(provider, executionId);
+  const grant = { id: 'fixture', from: 0, to: Number.MAX_SAFE_INTEGER, limit: 1 };
+  function ledger() {
+    const store = new ProductStore(':memory:'), identity = generateIdentity();
+    t.after(() => store.close());
+    return new RuntimeExecutions({ store, now: Date.now, identity: () => identity, grant: async () => grant });
+  }
+  const lender = ledger(), borrower = ledger();
+  let child, connection, running = false, cutAt, attached;
+  const sent = [], received = [];
+  const line = value => JSON.stringify(value) + '\n';
+  const entrance = await openEntrance({
+    ask({ params: { callback, request } }) { connection.push({ mcp: callback, request }); },
+    drop(n) { connection.push({ mcpCancel: n }); },
+  });
+  t.after(() => entrance.close());
+  const endpoint = await listen(t, async (request, response) => {
+    if (request.method === 'GET') {
+      connection = { participant, push: frame => response.write(line(frame)) };
+      connection.push({ ready: true, capabilities: { executionResume: 1 }, ledger: lender.ledger() });
+      return;
+    }
+    const body = await text(request);
+    const frame = body.trim() && JSON.parse(body);
+    if (frame.execution) {
+      assert.equal(frame.acp.id, executionId);
+      const binding = { executionId, participantId: participant, turnId: frame.execution.turnId, promptHash: executionHash(frame.acp) };
+      const { receipt } = lender.acceptInput(provider, binding, '["backend","project"]', grant);
+      lender.attachTo(key, connection, 0);
+      running = true;
+      child.stdin.write(line(frame.acp));
+      return response.end(line({ accepted: receipt }));
+    }
+    if (frame.attach) {
+      const answer = await lender.attach({ id: provider }, { machine: 'project' }, connection, frame, t.signal);
+      assert.equal(answer.state, 'attached');
+      attached = frame.attach.appliedSeq;
+      lender.attachTo(key, connection, answer.lenderAckedSeq);
+      lender.flush(provider, executionId);
+      return response.end(line({ attach: { executionId, state: answer.state, lenderAckedSeq: answer.lenderAckedSeq, committedSeq: answer.committedSeq } }));
+    }
+    if (frame.ack) lender.acknowledge(provider, executionId, frame.ack.seq);
+    if (frame.mcpResult) entrance.answer({ id: callbackId(frame.mcpResult), result: frame.result });
+    if (frame.acp) child.stdin.write(line(frame.acp));
+    response.writeHead(204).end();
+  });
+  const proxy = await tcpProxy(t, endpoint, { upstream: rtt / 2, downstream: rtt / 2,
+    bytesPerSecond: rtt === 3000 ? 64 * 1024 : Infinity });
+
+  async function run(entry, expected, log, closed) {
+    child = entry;
+    const start = performance.now();
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', data => {
+      const acp = JSON.parse(data);
+      if (!running) return connection.push({ acp });
+      const end = acp.id === executionId && !acp.method;
+      sent.push(acp);
+      lender.append(provider, executionId, { acp }, end ? { state: acp.error ? 'failed' : 'completed' } : null);
+      // Drop the stream with the first answer chunk committed but still undelivered.
+      if (!cutAt && acp.params?.update?.sessionUpdate === 'agent_message_chunk') {
+        cutAt = sent.length;
+        proxy.cut();
+      }
+      lender.flush(provider, executionId);
+      if (end) running = false;
+    });
+    const link = await openRuntime({
+      binding: { provider: { kind: 'direct', machine: 'lender' }, target: provider },
+      participant, signal: t.signal, clock: new Clock(), executions: borrower, turnId: randomUUID,
+      authorize() {}, report() {}, openMcp: async () => bridge,
+      calls: { open(_, stream, { method, headers, body, signal, search }) {
+        return fetch(proxy.url + '/' + stream + search, { method, headers, body, signal, duplex: 'half' });
+      } },
+    });
+    t.after(() => link.close());
+    let pending;
+    link.start({
+      onEntry({ message }) {
+        if (link.executionStep) {
+          received.push(message);
+          link.executionStep.commit();
+        }
+        if (!message.method && message.id === pending.id) pending.resolve(message);
+      },
+      onClose(error) { pending?.reject(error ?? new Error('runtime closed')); },
+    });
+    lines.on('close', () => pending?.reject(new Error(log() || 'entry exited')));
+    async function ask(method, params, id = randomUUID()) {
+      pending = { ...Promise.withResolvers(), id };
+      link.send({ jsonrpc: '2.0', id, method, params });
+      const answer = await pending.promise;
+      t.diagnostic(`${method} +${Math.round(performance.now() - start)} ms`);
+      assert.ok(answer.result, JSON.stringify(answer.error) + log().slice(-2000));
+      return answer.result;
+    }
+    await ask('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const { sessionId } = await ask('session/new', {});
+    assert.ok(sessionId);
+    const reply = await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Run the command' }] }, executionId);
+    assert.equal(reply.stopReason, 'end_turn');
+    assert.ok(attached > 0 && attached < cutAt, JSON.stringify({ attached, cutAt }));
+    assert.deepEqual(received, sent);
+    assert.equal((await borrower.query(provider, executionId)).state, 'completed');
+    assert.equal(borrower.borrowed(provider, executionId).terminalSeq, sent.length);
+    const updates = received.map(frame => frame.params?.update).filter(update => update?.sessionUpdate === 'agent_message_chunk');
+    assert.equal(updates.map(update => update.content.text).join(''), expected);
+    assert.equal(await readFile(join(checkout, 'executions.txt'), 'utf8'), 'ran\n');
+    t.diagnostic(`cut at ${cutAt}, attached after ${attached}, ${sent.length} frames, completed`);
+    child.stdin.end();
+    assert.equal((await closed)[0], 0, log());
+    assert.doesNotMatch(log(), /app-sealed/);
+  }
+  return { callback: entrance.url, run };
 }
