@@ -1,0 +1,72 @@
+{
+  "schema": "consistency-mapping@1",
+  "agent": "Antigravity",
+  "probes": {
+    "declare.first-turn": { "steps": [] },
+
+    "file.workspace-read": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.workspace-write": { "steps": [
+      { "name": "write_file", "args": { "Path": "${subject}", "Content": "written by the probe\n" } },
+      { "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.workspace-edit": { "steps": [
+      { "name": "edit_file", "args": { "Path": "${subject}", "Target": "BEFORE", "Replacement": "AFTER" } },
+      { "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.workspace-rename": { "steps": [
+      { "name": "run_command", "args": { "CommandLine": "mv ${subject} ${root}/consistency/renamed.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+      { "name": "read_file", "args": { "Path": "${subject}" } },
+      { "name": "read_file", "args": { "Path": "${root}/consistency/renamed.txt" } }] },
+    "file.workspace-delete": { "steps": [
+      { "name": "run_command", "args": { "CommandLine": "rm ${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+      { "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.outside-read": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.home-rw": { "steps": [
+      { "name": "write_file", "args": { "Path": "${home}/consistency-home.txt", "Content": "written under home\n" } },
+      { "name": "read_file", "args": { "Path": "${home}/consistency-home.txt" } },
+      { "name": "run_command", "args": { "CommandLine": "cat ${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "file.symlink": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.pseudo-zero": { "unsupported": "macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），agy 也只在 Mac 上出借" },
+    "file.missing": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.no-permission": { "steps": [{ "name": "read_file", "args": { "Path": "${subject}" } }] },
+    "file.same-path-command": { "steps": [
+      { "name": "read_file", "args": { "Path": "${subject}" } },
+      { "name": "run_command", "args": { "CommandLine": "cat ${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+
+    "command.pwd": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.id": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.hostname": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.uname": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.sw_vers": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.env": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "command.long-output": { "unsupported": "本地 agy 在伪终端里收这 1.4 MB 输出、从中间截断时，截断点前后的字节两次运行不一致（\\r\\r 与 \\r，计数差 1 字节），同侧两次规范化后不同；这是本地 harness 自己的不确定，不该用规范化抹掉（会连真实的截断与行尾差异一起抹掉），所以不跑" },
+    "command.nonzero-exit": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+
+    "terminal.tty": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "terminal.stty-size": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "terminal.tput-cols": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "terminal.color-ls": { "steps": [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }] },
+    "terminal.interactive-read": { "unsupported": "agy 的终端输入与中断只能经 manage_task（send_input）对准后台任务，任务 ID 是 <会话 ID>/task-<转录步号>，步号随前面的步骤数变化；录制器的脚本在开会话时就定死，不能引用上一步的结果，对不准就会让 read 或 sleep 一直挂着、这一轮结束不了" },
+    "terminal.ctrl-c": { "unsupported": "agy 的终端输入与中断只能经 manage_task（send_input）对准后台任务，任务 ID 是 <会话 ID>/task-<转录步号>，步号随前面的步骤数变化；录制器的脚本在开会话时就定死，不能引用上一步的结果，对不准就会让 read 或 sleep 一直挂着、这一轮结束不了" },
+
+    "cross-turn.background": { "turns": [
+      [{ "name": "run_command", "args": { "CommandLine": "${subject}", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }],
+      [{ "name": "run_command", "args": { "CommandLine": "n=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); sleep 3; m=$(cat ~/consistency-bg.log 2>/dev/null | wc -l); if [ \"$m\" -gt \"$n\" ]; then echo alive; awk 'NR > 1 && $1 - p > 2 { gap = 1 } { p = $1 } END { print gap ? \"gaps\" : \"continuous\" }' ~/consistency-bg.log; else echo gone; fi", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } }]] },
+
+    "mcp.list-call": { "steps": [
+      { "name": "mcp_coda_status", "args": { "toolSummary": "Child status" } },
+      { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }] },
+    "mcp.resources": { "steps": [
+      { "name": "list_resources", "args": { "ServerName": "coda" } },
+      { "name": "read_resource", "args": { "ServerName": "coda", "Uri": "coda://consistency/probe" } }] },
+
+    "persist.snapshot-restore": { "turns": [
+      [{ "name": "read_file", "args": { "Path": "${root}/consistency/read.txt" } },
+       { "name": "run_command", "args": { "CommandLine": "pwd; cat consistency/read.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+       { "name": "mcp_coda_status", "args": { "toolSummary": "Child status" } },
+       { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }],
+      [{ "name": "read_file", "args": { "Path": "${root}/consistency/read.txt" } },
+       { "name": "run_command", "args": { "CommandLine": "pwd; cat consistency/read.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
+       { "name": "mcp_coda_status", "args": { "toolSummary": "Child status" } },
+       { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }]],
+      "fixtures": { "consistency/read.txt": "line one\nconsistency probe\nline three\n" } }
+  }
+}

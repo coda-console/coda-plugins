@@ -37,7 +37,7 @@ export async function backendProject(t, scratch, { git, coda } = {}) {
       GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' } });
   }
 
-  let hostCoda, project;
+  let hostCoda, localCoda, project;
   if (coda) {
     // The backend's own test host, SQLite store and MCP shim. Keep the Unix socket path short on macOS.
     const { start } = await import(resolve(backend, 'test/application.mjs'));
@@ -55,7 +55,10 @@ export async function backendProject(t, scratch, { git, coda } = {}) {
     const { thread } = service.first({ requestId: randomUUID(), projectId: project.id, agent: 'kimi',
       checkout: { kind: 'original' }, text: 'controlled-hold' });
     await t.waitFor(() => assert.ok(service.runs.has(thread.id)));
-    hostCoda = service.sessionConfig.mcpServers(store.thread(thread.id))({ remote: true }).find(server => server.name === 'coda');
+    const servers = service.sessionConfig.mcpServers(store.thread(thread.id));
+    hostCoda = servers({ remote: true }).find(server => server.name === 'coda');
+    // The same session's server as an agent run on this machine is given it (session/new `mcpServers`).
+    localCoda = servers().find(server => server.name === 'coda');
   }
 
   const liveness = new ProcessWatch({ every: 100 });
@@ -76,5 +79,5 @@ export async function backendProject(t, scratch, { git, coda } = {}) {
     response.writeHead(answer.status, answer.headers).end(answer.body);
   });
   const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
-  return { checkout, projectId: project?.id, callback, handshake, setTurn(id) { turn = id; } };
+  return { checkout, projectId: project?.id, localCoda, callback, handshake, setTurn(id) { turn = id; } };
 }
