@@ -7,7 +7,7 @@
     "symbol": "brain",
     "color": "purple"
   },
-  "version": "1.0.1",
+  "version": "1.1.0",
   "coda": {
     "channels": [
       "stable",
@@ -948,7 +948,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 71
+    "coda": 90
   },
   "license": "MIT",
   "repository": {

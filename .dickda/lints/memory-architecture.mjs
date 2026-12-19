@@ -1,4 +1,4 @@
-// memory 插件（1.0 具名记忆本，协议 memory/engine@2，Level 71）的架构规则：R1–R6，加上 R7（各模块的导出签名锁定）。唯一规则源。
+// memory 插件（1.0 具名记忆本，协议 memory/engine@2，Level 90）的架构规则：R1–R6，加上 R7（各模块的导出签名锁定）。唯一规则源。
 //
 //   node .dickda/lints/memory-architecture.mjs              有问题逐行打印，退出码 1（dickda lint 就是这么跑的）
 //   node .dickda/lints/memory-architecture.mjs --self-test  规则自检：往插件的临时副本里逐条种入违规，每条都必须被对应的规则抓到
@@ -37,7 +37,7 @@ const FS_ALLOWED = new Set(['lib/store.mjs', 'lib/queue.mjs', 'lib/declarations.
 // 脚本只许 import 这些插件模块：开场脚本不加载引擎，认领脚本只经 service.mjs 的 claim 写。
 const SCRIPT_IMPORTS = { 'scripts/instructions.mjs': ['lib/declarations.mjs'], 'scripts/claim.mjs': ['lib/service.mjs', 'lib/definitions.mjs'] };
 // R5：清单里写死的部分（其余数字与 definitions.mjs 比）。
-const PROTOCOL = 'memory/engine@2', STREAM = 'peer', LEVEL = 71, MIN_VERSION = [1, 0, 0], TOOL_BYTES_MAX = 12288;
+const PROTOCOL = 'memory/engine@2', STREAM = 'peer', LEVEL = 90, MIN_VERSION = [1, 0, 0], TOOL_BYTES_MAX = 12288;
 const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'], [PROTOCOL]: [STREAM] };
 const FILES = ['main.mjs', 'lib', 'scripts', 'skills', 'README.md'];
 const SETTINGS = ['memory.wakeLines', 'memory.disabledNames'];
@@ -425,7 +425,7 @@ const SEEDS = [
   ['R5', '公开记录的 spec 不封闭', manifestEdit((manifest, protocol) => { delete protocol.spec.additionalProperties; })],
   ['R5', '公开记录的 status 带上条数', manifestEdit((manifest, protocol) => { protocol.status.properties.total = { type: 'integer' }; })],
   ['R5', '协议退回 @1', manifestEdit((manifest, protocol) => { protocol.name = 'memory/engine@1'; manifest.contributes.protocolImplementations = ['memory/engine@1']; })],
-  ['R5', 'engines.coda 不是 71', manifestEdit(manifest => { manifest.engines.coda = 70; })],
+  ['R5', 'engines.coda 不是 90', manifestEdit(manifest => { manifest.engines.coda = 89; })],
   ['R5', 'input 里的旧 project 参数', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.project = { type: 'string' }; })],
   ['R5', 'name 没有规范名的 pattern', manifestEdit((manifest, protocol) => { delete protocol.operations.note.input.properties.name.pattern; })],
   ['R5', 'result 不封闭', manifestEdit((manifest, protocol) => { protocol.operations.list.result.additionalProperties = true; })],
