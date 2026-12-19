@@ -84,7 +84,7 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
   const gap = code === 1 && status === 'uncovered' && Number.isInteger(count) && count > 0;
   if (!covered && !gap) return 'check-failed';
   const complete = arch && dyldCache?.osBuild && dyldCache.uuid
-    && ['cache', 'errno', 'guard', 'layer'].every(k => Number.isInteger(counts[k]));
+    && ['cache', 'errno', 'guard', 'nocturne'].every(k => Number.isInteger(counts[k]));
   if (!complete) return 'check-failed';
   // Share only conclusive results across catalog and session processes. Retry transient failures.
   if (cache) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});

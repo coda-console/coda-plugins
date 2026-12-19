@@ -95,7 +95,7 @@ async function fixture(t, subscriptionType) {
 }
 
 async function firstAudit(directory) {
-  const runs = join(directory, 'claude-private', 'layer');
+  const runs = join(directory, 'claude-private', 'nocturne');
   const [run] = await readdir(runs);
   const audit = await readFile(join(runs, run, 'state', 'audit.jsonl'), 'utf8');
   // At SDK initialization the guest can still be appending another event.
@@ -282,8 +282,10 @@ function isolated(t, { scratch, home, directory, callback, layer, model, run }) 
   }
   // Each run of the runner leaves its record once it has ended.
   const ended = async () => {
-    const runs = await readdir(join(directory, 'claude-private', 'layer')).catch(() => []);
-    const records = await Promise.all(runs.map(run => readFile(join(directory, 'claude-private', 'layer', run, 'lend.json'), 'utf8').catch(() => null)));
+    // Only a record not written yet is waited for; any other read failure fails the test.
+    const absent = error => { if (error.code === 'ENOENT') return null; throw error; };
+    const runs = await readdir(join(directory, 'claude-private', 'nocturne')).catch(error => absent(error) ?? []);
+    const records = await Promise.all(runs.map(run => readFile(join(directory, 'claude-private', 'nocturne', run, 'lend.json'), 'utf8').catch(absent)));
     return records.filter(Boolean).map(record => JSON.parse(record));
   };
   const until = async count => {
@@ -342,7 +344,7 @@ test('Claude Code in Nocturne: two cold runs, resume after a denied workspace st
 // Nocturne hashes spawn targets and records the errno in bytes for spawn-reject.
 // With native tools sealed Claude 2.1.333 probes /bin/sh, but never respawns itself as rg.
 async function checkRuns(t, { directory, model }, checkout) {
-  const layer = join(directory, 'claude-private', 'layer');
+  const layer = join(directory, 'claude-private', 'nocturne');
   const runs = (await readdir(layer)).sort();
   assert.equal(runs.length, 2);
   const endpoint = hash('sha256', 'loopback.nocturne.test:' + new URL(model).port);

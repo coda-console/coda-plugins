@@ -78,14 +78,14 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-async function release(dir, old = false) {
+// `runner`: 'current' answers the current version schema with every feature; 'no-forward' the current schema
+// without mcp-forward; a Buffer is a real runner binary.
+async function release(dir, runner = 'current') {
   const hash = data => createHash('sha256').update(data).digest('hex');
   const features = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace'];
-  if (!old) features.push('mcp-forward');
+  if (runner === 'current') features.push('mcp-forward');
   const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
-  const binary = old && process.env.CODA_TEST_OLD_NOCTURNE_LEND
-    ? await readFile(process.env.CODA_TEST_OLD_NOCTURNE_LEND)
-    : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
+  const binary = Buffer.isBuffer(runner) ? runner : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
   const artifacts = [];
   for (const [name, data] of [['nocturne', 'nocturne'], ['nocturne-lend', binary]]) {
     await writeFile(join(dir, name), data, { mode: 0o700 });
@@ -97,16 +97,15 @@ async function release(dir, old = false) {
   return { path, sha256: hash(bytes) };
 }
 
-test('Nocturne 6ca095a fails discovery and answers the first ACP request exactly once', async t => {
+async function refused(t, runner, message) {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-old-layer-'));
-  const layer = await release(state, true);
+  const layer = await release(state, runner);
   const host = createMockCoda({ plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
   bind(host.coda);
   const probeLaunch = t.mock.fn();
   await activate(host.coda, { resolve: () => layer, probeLaunch });
-  const message = `出借端 Nocturne 缺少 mcp-forward（Nocturne 6ca095a，Antigravity ${manifest.version}）`;
   await t.waitFor(async () => {
     const { readiness } = (await host.coda.list(runtime))[0].spec;
     assert.equal(readiness.installed, false);
@@ -126,7 +125,14 @@ test('Nocturne 6ca095a fails discovery and answers the first ACP request exactly
       return true;
     });
   }
-});
+}
+
+test('a runner without mcp-forward fails discovery and answers the first ACP request exactly once', t =>
+  refused(t, 'no-forward', `出借端 Nocturne 缺少 mcp-forward（Nocturne 6ca095a，Antigravity ${manifest.version}）`));
+
+// The real 6ca095a runner (README) still speaks layer-lend-version@1, which the current schema check refuses.
+test('the real 6ca095a runner is refused for its old version schema', { skip: !process.env.CODA_TEST_OLD_NOCTURNE_LEND && 'CODA_TEST_OLD_NOCTURNE_LEND 未设置' }, async t =>
+  refused(t, await readFile(process.env.CODA_TEST_OLD_NOCTURNE_LEND), '无法查询出借运行器版本'));
 
 test('the friend catalog reuses models across login changes but rejects a tampered Nocturne', async t => {
   t.mock.property(process, 'platform', 'darwin');

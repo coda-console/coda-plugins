@@ -33,7 +33,7 @@
     "node_modules/@coda-console/nocturne-darwin-arm64": {
       "version": "2.0.0",
       "resolved": "https://registry.npmjs.org/@coda-console/nocturne-darwin-arm64/-/nocturne-darwin-arm64-2.0.0.tgz",
-      "integrity": "sha512-o94m087i13SX1ExxKhX1mbzljkVwn9DkUb30Cuz2ZHNtY8FAA+afmw2+PDirBWZNjGfSM11u31lvQZtqBAMH5Q==",
+      "integrity": "sha512-B2MsS8gg8ZMwhg8pGeucgAbymiP5RV6K1wZ5K9CZghVUEhpLijLyS9V5oLTo205+NbqH2jKFmMmPovSN2Znt/g==",
       "cpu": [
         "arm64"
       ],

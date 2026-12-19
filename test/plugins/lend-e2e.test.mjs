@@ -411,8 +411,8 @@ test('Codex cold starts a new Nocturne process and resumes the conversation with
   const marker = randomUUID();
   assert.equal((await prompt(first, marker)).stopReason, 'end_turn');
   await close(first);
-  const [layer] = await readdir(join(f.directory, 'layer'));
-  const record = JSON.parse(await readFile(join(f.directory, 'layer', layer, 'lend.json')));
+  const [layer] = await readdir(join(f.directory, 'nocturne'));
+  const record = JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')));
   assert.equal(record.exit.code, 0);
 
   const second = connect();
@@ -420,7 +420,7 @@ test('Codex cold starts a new Nocturne process and resumes the conversation with
   await second.ask('session/resume', { ...session, sessionId });
   assert.equal((await prompt(second, 'continue')).stopReason, 'end_turn');
   await close(second);
-  const layers = await readdir(join(f.directory, 'layer'));
+  const layers = await readdir(join(f.directory, 'nocturne'));
   assert.equal(layers.length, 2);
   const messages = model.requests.at(-1).body.input.filter(item => item.role === 'user')
     .flatMap(item => item.content.map(part => part.text));
@@ -479,8 +479,8 @@ for (const environment of [linux, undefined]) test(`Codex isolated ACP runs proj
   assert.equal(model.requests.length, 6);
   assert.ok(model.requests.every(req => req.authorization === 'Bearer ' + key));
   assert.ok(model.requests.every(req => req.body.model === modelName));
-  for (const layer of await readdir(join(f.directory, 'layer'))) {
-    const audit = await readFile(join(f.directory, 'layer', layer, 'state/audit.jsonl'), 'utf8');
+  for (const layer of await readdir(join(f.directory, 'nocturne'))) {
+    const audit = await readFile(join(f.directory, 'nocturne', layer, 'state/audit.jsonl'), 'utf8');
     const entries = audit.trim().split('\n').map(JSON.parse);
     assert.ok(!entries.some(e => e.op === 'credential-file'));
     assert.ok(!audit.includes(key));
@@ -603,7 +603,7 @@ test('Antigravity calls the project Coda agents tool before and after idle resto
   const saved = JSON.parse(await readFile(snapshot));
   await prompt('second');
   await app.close();
-  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
   assert.ok(audit.includes('"op":"restore"'));
 });
 
@@ -644,7 +644,7 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   await prompt(second, 'second round');
   checkInstructions(t, bodies.slice(start).map(body => body.systemInstruction), environment);
   await second.close();
-  const audit = await readFile(join(f.directory, 'layer', saved.session, 'state/audit.jsonl'), 'utf8');
+  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
   assert.ok(audit.includes('"op":"restore"'));
   const transcript = await readFile(join(f.directory, 'home/.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs/transcript.jsonl'), 'utf8');
   assert.match(transcript, /second round/);
@@ -675,8 +675,8 @@ test('Antigravity login mode fetches the virtual token without creating a guest 
   app.send({ id: 2, method: 'session/new', params: { cwd: '/project', mcpServers: [] } });
   await app.until(frame => frame.id === 2);
   await app.close();
-  const [name] = await readdir(join(f.directory, 'layer'));
-  const audit = await readFile(join(f.directory, 'layer', name, 'state/audit.jsonl'), 'utf8');
+  const [name] = await readdir(join(f.directory, 'nocturne'));
+  const audit = await readFile(join(f.directory, 'nocturne', name, 'state/audit.jsonl'), 'utf8');
   const token = 'home/.gemini/antigravity-cli/antigravity-oauth-token';
   assert.ok(audit.trim().split('\n').map(JSON.parse).some(e => e.op === 'credential-file' && e.target === token && e.result === 'fetched'));
   assert.ok(!existsSync(join(f.directory, token)));

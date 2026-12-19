@@ -91,7 +91,7 @@ const [,, command, path] = process.argv;
 if (command !== 'imports') process.exit(64);
 appendFileSync(path + '.probes', 'x');
 const report = { schema: 'nocturne-imports@2', sha256: hash('sha256', readFileSync(path)), status: 'covered', arch: 'arm64',
-  counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 0 }, dyldCache: { osBuild: '26B131', uuid: 'test' },
+  counts: { cache: 1, errno: 0, guard: 0, nocturne: 1, uncovered: 0 }, dyldCache: { osBuild: '26B131', uuid: 'test' },
   ...${JSON.stringify(probe.report ?? {})} };
 ${probe.script ?? 'console.log(JSON.stringify(report));'}
 process.exitCode = ${probe.code ?? 0};
@@ -244,7 +244,7 @@ for (const [name, app, reason, probe] of [
   ['unchecked', { sha256, status: 'unchecked' }, /未核对/],
   ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖/],
   ['legacy manifest', null, /未核对/],
-  ['local uncovered', covered, /未覆盖/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, layer: 1, uncovered: 3 } } }],
+  ['local uncovered', covered, /未覆盖/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, nocturne: 1, uncovered: 3 } } }],
   ['local error', covered, /核对 Claude 导入失败/, { code: 2, report: { status: 'error', counts: null, error: 'no ICU' } }],
   ['timeout', covered, /核对 Claude 导入失败/, { script: 'setInterval(() => {}, 1000)' }],
   ['non-JSON', covered, /核对 Claude 导入失败/, { script: "console.log('oops')" }],
