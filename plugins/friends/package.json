@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.45.1",
+  "version": "0.45.2",
   "categories": [
     "Skills 与工具"
   ],
@@ -934,6 +934,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.79.0"
+    "@coda-console/protocol": "6.81.0"
   }
 }
