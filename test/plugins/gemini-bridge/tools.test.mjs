@@ -179,7 +179,8 @@ test('声明、调用历史与结果 ID 不匹配时在发请求前拒绝', asyn
   const app = await setup(t);
   const history = { role: 'assistant', content: null, tool_calls: [call] };
   const result = { role: 'tool', tool_call_id: call.id, content: 'ok' };
-  for (const tail of [[result], [history], [history, { ...result, tool_call_id: 'other' }],
+  for (const tail of [[result], [history], [history, { ...result, tool_call_id: undefined }],
+    [{ ...history, tool_calls: [{ ...call, id: undefined }] }, result], [history, { ...result, tool_call_id: 'other' }],
     [history, result, result], [history, result, history, result]]) {
     const messages = [...prompt.messages, ...tail];
     assert.equal((await app.chat({ ...prompt, tools, messages })).status, 400);
@@ -245,8 +246,11 @@ test('停止后只给对应轮次明确的取消回执，旧事件不能进入�
     assert.equal(post(40, behaviour, 'other'), 403);
     assert.deepEqual(post(40, behaviour), [409, { cancelledId: 40 }]);
     assert.equal(post(43, behaviour), 409);
-    assert.equal(post(44, behaviour), 204);
+    assert.equal(post(44, behaviour), behaviour === 'error' ? 409 : 204);
   }
+  assert.equal(turns.completedId, 44);
+  assert.equal(post(44, 'message_completed'), 409);
   turns.release();
+  assert.equal(turns.completedId, undefined);
   assert.equal(post(44, 'message_completed'), 409);
 });

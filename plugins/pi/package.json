@@ -3,7 +3,7 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "把本机的 Pi coding agent 接进 Coda",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "categories": [
     "Agent"
   ],

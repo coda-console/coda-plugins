@@ -19,7 +19,7 @@ function fixture({ inputs, fault }) {
     editor.replaceChildren();
     const reply = document.createElement('model-response');
     reply.append('完成【END_RESPONSE】', document.createElement('message-actions'));
-    document.body.append(reply);
+    document.body.append(document.createElement('user-query'), reply);
   });
   editor.addEventListener('input', event => {
     state.writes++;
@@ -67,7 +67,7 @@ function fixture({ inputs, fault }) {
       const i = state.sent.length;
       const commands = pending && i < inputs.length ? [
         { command: 'prompt', id: i * 2 + 1, text: inputs[i] },
-        { command: 'start_completion', id: i * 2 + 2, toolContinuation: i > 0 },
+        { command: 'start_completion', id: i * 2 + 2, previousId: i ? 2 * i : undefined, toolContinuation: i > 0 },
       ] : [];
       pending = false;
       return onload({ status: 200, responseText: JSON.stringify({ commands }) });
@@ -89,7 +89,7 @@ test('Chromium · Lexical 首轮和同页工具回传逐字核对单段文本、
   const url = 'https://gemini.google.com/app';
   await page.route('**/*', route => route.request().url() === url ? route.fulfill({
     contentType: 'text/html; charset=utf-8',
-    body: `<button aria-label="关闭临时对话"></button>
+    body: `<button data-test-id="google-account-button" aria-label="Google Account: Test (owner@example.test)">Test</button><button aria-label="关闭临时对话"></button>
       <form><rich-textarea><div data-lexical-editor="true" contenteditable="true" style="white-space:pre-wrap"><p><br></p></div></rich-textarea>
       <button type="button" aria-label="已选模型：Carbon 高"></button>
       <button type="button" id="send" aria-label="发送消息"></button></form>`,

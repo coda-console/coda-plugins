@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { forgetInstallation, installation, poll } from '../../../plugins/gemini-bridge/scripts/connection.mjs';
+import { canReuse, previousTurn, turnInput, toolRejection } from '../../../plugins/gemini-bridge/scripts/session.mjs';
 import { Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
 
 test('重启保留本机安装标识，显式关闭托管后作废，损坏时不能默认为已配对', async t => {
@@ -24,10 +25,15 @@ test('重启保留本机安装标识，显式关闭托管后作废，损坏时�
 function fixture() {
   const site = randomUUID(), epoch = randomUUID(), tab = randomUUID();
   const params = { tab, top: '1', href: 'https://gemini.google.com/u/2/app',
-    coda: '2', models: '1', reply: '1', claim: '1', epoch };
+    coda: '2', models: '1', reply: '1', context: '2', claim: '1', epoch };
   const bridge = {
     commands: [], tab() { return this.page; }, busy() { return !!this.processing; },
-    touch(page) { this.page = page; }, take() { return this.commands.splice(0); },
+    touch(page, claim) {
+      if (page !== this.page) this.session = null;
+      if (claim) this.commands = [];
+      this.page = page;
+    },
+    take() { return this.commands.splice(0); },
   };
   const get = patch => poll(bridge, new URLSearchParams({ ...params, ...patch }), site, epoch);
   return { bridge, site, get, params };
@@ -44,9 +50,11 @@ test('同一时刻只允许一个页面，旧手动脚本、不同账号、未�
     assert.deepEqual(get(patch), { replaced: true });
     assert.equal(bridge.tab(), original);
   }
-  assert.deepEqual(get(), { connected: true, site });
   assert.deepEqual(get({ claim: '0' }), { commands: [{ id: 1 }], site });
   assert.deepEqual(get({ claim: '0' }), {});
+  assert.equal(bridge.tab(), original);
+  assert.deepEqual(get(), { connected: true, site });
+  assert.equal(bridge.tab(), original);
   const accept = (tabId, href) => {
     let status = 0;
     new Turns().accept({ body: { behaviour: 'disconnect', tabId, href } },
@@ -58,9 +66,65 @@ test('同一时刻只允许一个页面，旧手动脚本、不同账号、未�
   assert.equal(accept(params.tab, params.href), 204);
 });
 
+test('原标签空闲重登只保留已完成的调用组，不领旧命令，过期、断开或换代后拒绝回传', () => {
+  const body = { model: 'gemini-web', messages: [{ role: 'user', content: '查两个值' }],
+    tools: [{ type: 'function', function: { name: 'read' } }] };
+  const calls = ['a', 'b'].map(id => ({ id, type: 'function', function: { name: 'read', arguments: '{}' } }));
+  const results = calls.map(call => ({ role: 'tool', tool_call_id: call.id, content: '结果' }));
+  const messages = [...body.messages, { role: 'assistant', content: null, tool_calls: calls }, ...results];
+  for (const change of ['短断线', '过期', '手动断开', '换代', '换安装']) {
+    const { bridge, get, params, site } = fixture();
+    if (change === '手动断开') params.coda = '1';
+    get();
+    const page = bridge.tab();
+    bridge.session = { clientSessionId: null, previous: previousTurn(body, calls, '', 42) };
+    bridge.commands.push({ command: 'prompt', text: '旧指令' });
+    if (change === '过期' || change === '手动断开') bridge.page = null;
+    if (change === '换代') params.epoch = randomUUID();
+    const currentSite = change === '换安装' ? randomUUID() : site;
+    const claim = poll(bridge, new URLSearchParams(params), currentSite, params.epoch);
+    assert.deepEqual(claim, params.coda === '1' ? {} : { connected: true, site: currentSite });
+    assert.deepEqual(poll(bridge, new URLSearchParams({ ...params, claim: '0' }), currentSite, params.epoch), {});
+    const reuse = bridge.session && canReuse(bridge.session, messages, null, body);
+    const input = () => turnInput({ ...body, messages }, reuse && bridge.session.previous);
+    if (change === '短断线') {
+      assert.equal(bridge.tab(), page);
+      assert.ok(reuse);
+      assert.deepEqual(input(), { messages: results, hasTools: true, schema: '' });
+    } else {
+      assert.notEqual(bridge.tab(), page);
+      assert.equal(bridge.session, null);
+      assert.throws(input, /未重发/);
+    }
+  }
+});
+
+test('仅开始前或收到本轮明确未发送回执时确认工具结果未发，不能从断线或取消推断', () => {
+  const turns = new Turns();
+  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app' };
+  const error = Error('private');
+  assert.equal(turns.errorFrame(error, true), toolRejection);
+  assert.equal(turns.errorFrame(error, false).code, undefined);
+  turns.command('prompt', 1, tab);
+  assert.equal(turns.errorFrame(error, true), toolRejection);
+  turns.command('start_completion', 2, tab);
+  assert.equal(turns.errorFrame(error, true).code, undefined);
+  const body = { behaviour: 'error', command: 'start_completion', code: toolRejection.code,
+    tabId: tab.id, href: tab.href, id: 2 };
+  const res = { sendStatus: code => code };
+  const pending = new Map([[2, { reject: e => {
+    assert.equal(turns.errorFrame(e, true), toolRejection);
+    assert.equal(turns.errorFrame(e, false).code, undefined);
+  } }]]);
+  assert.equal(turns.accept({ body }, res, assert.fail, tab, new Map()), 409);
+  assert.equal(turns.accept({ body }, res, assert.fail, tab, pending), 204);
+  turns.command('stop_response', 3, tab);
+  assert.equal(turns.errorFrame(error, true).code, undefined);
+});
+
 test('新进程、过期和在途失联都不能凭旧轮询取得下一条命令，手动连接也必须显式登记', () => {
   const { bridge, get } = fixture();
-  for (const patch of [{ top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' },
+  for (const patch of [{ context: '' }, { context: '0' }, { context: '1' }, { top: '0' }, { tab: '' }, { claim: '' }, { models: '0' }, { reply: '0' },
     { href: 'https://gemini.google.com/app/old' }, { href: 'https://example.test/app' }])
     assert.equal(get(patch), undefined);
   bridge.commands.push({ id: 1 });

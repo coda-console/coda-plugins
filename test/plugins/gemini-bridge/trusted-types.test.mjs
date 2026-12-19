@@ -26,7 +26,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
       headers: { 'Content-Security-Policy': "default-src 'none'; script-src 'self'; require-trusted-types-for 'script'; trusted-types 'none'" },
-      body: `<button aria-label="关闭临时对话">临时对话</button>
+      body: `<button data-test-id="google-account-button" aria-label="Google Account: Test (owner@example.test)">Test</button><button aria-label="关闭临时对话">临时对话</button>
         <form><rich-textarea><div class="${quill ? 'ql-editor' : ''}" contenteditable="true"><p><br></p></div></rich-textarea>
         <button type="button" aria-label="已选模型：Neon 高" id="model">Neon</button>
         <button type="button" aria-label="发送消息" id="send" disabled>发送</button></form>
@@ -97,7 +97,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
           frame, tag('p', '第二段'), tag('button', '复制'));
       }
       reply.append(body, document.createElement('message-actions'));
-      document.body.append(reply);
+      document.body.append(document.createElement('user-query'), reply);
     });
     // 只有网关收到上一轮完成回执后才下发下一条命令。
     let pending = true, stream = '';
@@ -105,7 +105,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
       if (method === 'GET') {
         const i = state.sent.length;
         const commands = pending && i < values.length
-          ? [{ command: 'prompt', id: 2 * i + 1, text: values[i] }, { command: 'start_completion', id: 2 * i + 2 }]
+          ? [{ command: 'prompt', id: 2 * i + 1, text: values[i] }, { command: 'start_completion', id: 2 * i + 2, previousId: i ? 2 * i : undefined }]
           : [];
         pending = false;
         return onload({ status: 200, responseText: JSON.stringify({ commands }) });
@@ -162,7 +162,7 @@ test('Chromium · 普通编辑器同时核对原文与显示文字，Quill 拒�
   const script = new URL('../../../plugins/gemini-bridge/scripts/gemini-bridge.user.js', import.meta.url);
   await page.route('**/*', route => route.request().url() === url ? route.fulfill({
     contentType: 'text/html; charset=utf-8',
-    body: `<button aria-label="关闭临时对话"></button>
+    body: `<button data-test-id="google-account-button" aria-label="Google Account: Test (owner@example.test)">Test</button><button aria-label="关闭临时对话"></button>
       <rich-textarea><div contenteditable="true" style="white-space:pre-wrap"></div></rich-textarea>
       <button aria-label="已选模型：Carbon 高"></button>
       <button aria-label="发送消息" id="send"></button>`,
