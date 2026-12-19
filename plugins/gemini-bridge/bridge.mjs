@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -52,12 +52,22 @@ function chatBody(input, owner, managed) {
     stream: input.stream !== false });
 }
 
-const responseFailure = Error('网页答复失败');
+class ResponseFailure extends Error {
+  constructor(reason) {
+    super('网页答复失败');
+    this.reason = reason;
+  }
+}
 
 function checkGatewayError(error, beforeContent = true) {
   if (error?.type !== 'bridge_error') return;
   const { code } = error;
-  if (code === responseCode) throw responseFailure;
+  if (code === responseCode) {
+    if (validResponseReason(error.reason) && typeof error.message === 'string' &&
+        Object.keys(error).length === (error.reason === undefined ? 3 : 4))
+      throw new ResponseFailure(error.reason);
+    return;
+  }
   if (!beforeContent) return;
   if (code === toolRejection.code) throw toolRejection;
   if (code === selectionCode)
@@ -195,8 +205,8 @@ export function handler(base, port, gateway, ownerBase) {
       }
     } catch (error) {
       if (res.destroyed) return;
-      const failed = error === responseFailure;
-      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages)));
+      const failed = error instanceof ResponseFailure;
+      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason));
       const rejected = error === toolRejection && isToolReturn(input.messages);
       if (rejected) error = failure(422, toolRejection.message);
       let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
