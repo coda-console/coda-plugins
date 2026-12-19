@@ -1042,7 +1042,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assemble(service) {
       if (!split) return;
       service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
-      service.packagedAccess['forward-discovery'] = input => receiver.location.answerPackagedForward(service, input);
+      service.packagedAccess['forward-discovery'] = input => receiver.location.answerPackagedForward(service, input, 'forward-discovery');
     },
   });
   const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
@@ -1052,7 +1052,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     start: provider.start, space: providerSpace, legacy: legacy.includes('B'),
     assemble(service) {
       provider.location.startPackagedLocation(service.friends, service.actionContexts);
-      service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
+      service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input, undefined, 'incoming-discovery');
     },
   });
   const native = split && await trialReceiver({ ...codec }, term, membership(() => c));
