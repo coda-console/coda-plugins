@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { messageText, toolRejection } from './session.mjs';
 
 export const responseCode = 'response_failed';
-export const responseMessage = tools => '网页报告失败，未获得可靠答复。' + (tools ? '工具已执行，请勿重复执行。' : '');
+export const validResponseReason = reason => reason === undefined || reason === 'status' || reason === 'notice';
+export function responseMessage(tools, reason) {
+  const cause = reason === 'status' ? '网页持续标记回答失败' : reason === 'notice' ? '网页只返回英文错误提示' : '网页报告失败';
+  return cause + '，未获得可靠答复。' + (tools ? '工具已执行，请勿重复执行。' : '');
+}
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
 export const mismatchCode = 'input_mismatch_before_send';
@@ -21,10 +25,13 @@ export class Turns {
   #cancelled;
   #beforeSend;
   #started = false;
-  #failed = false;
+  #confirmed;
+  #failed;
+  #abortState;
   #plan;
 
   prepare({ attachment, promptText, abortState }, tab, estimateTokens) {
+    this.#abortState = abortState;
     abortState.attachmentChars = attachment?.content.length ?? 0;
     if (attachment) {
       abortState.plan = attachment.id;
@@ -35,6 +42,8 @@ export class Turns {
 
   // 上游只接收正文、空 files。长轮的正文也只随本轮附件一起领取。
   take(actions) {
+    if (this.#beforeSend && this.#current && actions.some(a => a.command === 'start_completion' && a.id === this.#current))
+      this.#beforeSend.taken = true;
     if (!this.#plan) return actions;
     return actions.map(action => action.command === 'prompt'
       ? { command: 'text_plan', id: action.id, plan: this.#plan.attachment.id } : action);
@@ -44,21 +53,28 @@ export class Turns {
     // 新建对话也会核对档位，只有开始生成才允许写入回复。
     this.#beforeSend = command === 'new_chat' || command === 'start_completion' ? { command, id, tab } : undefined;
     if (command === 'stop_response' && this.#current) this.#cancelled = this.#current;
+    this.#confirmed = undefined;
     this.#current = command === 'start_completion' ? id : undefined;
-    if (this.#current) this.#started = true;
+    if (this.#current) {
+      this.#started = true;
+      this.#beforeSend.registration = tab?.registration;
+    }
   }
 
   release() {
     this.#plan = undefined;
     this.#started = false;
-    this.#failed = false;
+    this.#failed = undefined;
+    this.#confirmed = undefined;
+    this.#abortState = undefined;
     this.completedId = undefined;
     this.#current = undefined;
     this.#beforeSend = undefined;
   }
 
   errorFrame(error, returningTools) {
-    if (this.#failed) return { type: 'bridge_error', code: responseCode, message: responseMessage(returningTools) };
+    if (this.#failed) return { type: 'bridge_error', code: responseCode,
+      reason: this.#failed.reason, message: responseMessage(returningTools, this.#failed.reason) };
     // 发出开始指令后，即使断线、取消或还没有正文，也不能推断网页尚未发送。
     if (returningTools && (!this.#started || error === failures.get(toolRejection.code))) return toolRejection;
     for (const [code, failure] of failures) {
@@ -72,6 +88,19 @@ export class Turns {
     const data = req.body;
     if (!tab || data?.tabId !== tab.id || typeof data.href !== 'string' ||
         !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
+    if (data.code === responseCode || Object.hasOwn(data, 'reason')) {
+      if (data.behaviour !== 'error' || data.command !== 'start_completion' || data.code !== responseCode ||
+          !validResponseReason(data.reason) || data.message !== 'Coda browser action failed' ||
+          Object.keys(data).length !== (data.reason === undefined ? 7 : 8)) return res.sendStatus(409);
+    }
+    // 仅领取过的开始指令可由原登记页确认。流片段不能代替发送回执。
+    if (data.behaviour === 'ack' && this.#current && data.id === this.#current) {
+      const start = this.#beforeSend;
+      if (!start?.taken || start.tab !== tab || start.registration !== tab.registration ||
+          !pendingActions.has(data.id) || this.#abortState?.aborted || this.#plan?.stage ||
+          Object.keys(data).length !== 4) return res.sendStatus(409);
+      this.#confirmed = start;
+    }
     if (data.behaviour === 'ack' && this.#beforeSend?.id === data.id) this.#beforeSend = undefined;
     if (data.behaviour === 'text_plan') {
       const plan = this.#plan;
@@ -101,10 +130,11 @@ export class Turns {
       if (this.#cancelled && data.id === this.#cancelled) return res.status(409).json({ cancelledId: data.id });
       if (!this.#current || data.id !== this.#current) return res.sendStatus(409);
       if (data.behaviour === 'error' && data.code === responseCode) {
-        if (this.#beforeSend) return res.sendStatus(409);
-        this.#failed = true;
-        this.#current = undefined;
+        if (this.#confirmed?.tab !== tab || this.#confirmed.registration !== tab.registration ||
+            this.#abortState?.aborted || pendingActions.has(data.id)) return res.sendStatus(409);
+        this.#failed = { reason: data.reason };
       }
+      if (data.behaviour === 'error') this.#current = undefined;
       this.#beforeSend = undefined;
       if (data.behaviour === 'message_completed') {
         this.completedId = data.id;

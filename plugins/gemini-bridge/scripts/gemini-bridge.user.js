@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.17
+// @version      0.2.18
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -243,17 +243,18 @@
 
   class VerificationError extends Error {}
   class ResponseError extends VerificationError {
-    constructor() { super('网页报告失败，未获得可靠答复'); }
+    constructor(reason) {
+      super((reason === 'status' ? '网页持续标记回答失败' : '网页只返回英文错误提示') + '，未获得可靠答复');
+      this.reason = reason;
+    }
   }
   const failureText = 'I encountered an error doing what you asked. Could you try again?';
 
   function response(node) {
-    if (!node) return;
+    if (!node || !visible(node)) return;
     const status = node.getAttribute('data-turn-status');
-    if (status === 'failed' || status === 'error') throw new ResponseError();
-    if (!visible(node)) return;
     const { text, failed } = readReply(node);
-    if (!text) return;
+    if (status === 'failed' || status === 'error') return { text, statusFailed: true };
     const done = all(node, 'message-actions, [role="toolbar"], button')
       .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
     const codeControls = all(node, 'button, [role="button"]').some(isCodeAction);
@@ -827,7 +828,10 @@
   function disconnect(s, reason) {
     if (session !== s) return;
     session = null;
-    if (s.working) reason += ' · 本轮结果未确认，未自动重发';
+    if (s.working) {
+      reason += ' · 本轮结果未确认，未自动重发';
+      if (s.turn?.sent && s.turn.returningTools) reason += ' · 工具已执行，请勿重复执行';
+    }
     if (s.turn?.uploading) reason += ' · 文件可能已上传给 Google，请勿手动发送残留内容或重复执行工具';
     stop(s);
     show(reason + ' · 点击连接');
@@ -1007,7 +1011,7 @@
     const issue = observePair(turn);
     if (issue || location.href === turn.href) return issue;
     // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-    if (waiting || turn.history.length || turn.path.replace(/\/$/, '') !== s.account || !turn.pair.ready ||
+    if (turn.sawFailure || waiting || turn.history.length || turn.path.replace(/\/$/, '') !== s.account || !turn.pair.ready ||
         !location.pathname.startsWith(s.account + '/') || !/^\/[^/]+$/.test(location.pathname.slice(s.account.length)))
       return '临时页地址已变化';
     turn.href = location.href;
@@ -1016,6 +1020,7 @@
 
   async function monitor(s, turn) {
     let last = '', emitted = '', changedAt = Date.now(), pending = false, sawStop = false, sawCodeControls = false;
+    let failedAt, failedText, notice = false;
     while (live(s) && s.turn === turn) {
       const issue = observeTurn(s, turn);
       if (issue) throw new VerificationError(issue);
@@ -1025,24 +1030,35 @@
       const current = turn.pair.ready && (!turn.pair.answer || turn.pair.answerId) && response(turn.pair.reply);
       const generating = !!composerButton(stopLabel);
       sawStop ||= generating;
-      if (current) {
+      if (current && !current.text.startsWith(emitted)) throw new VerificationError('已输出的内容被网页改写');
+      // 失败期间不发送任何片段。只按连续失败计时，错误文字变化和停止按钮都不能延期。
+      if (current?.statusFailed || current?.failed) turn.sawFailure = true;
+      if (current?.statusFailed) {
+        failedAt ??= Date.now();
+        failedText = current.text;
+        if (Date.now() - failedAt >= 1500) throw new ResponseError('status');
+      } else if (current?.text) {
         const { text, done } = current;
-        // 生成状态切换或代码操作首次出现时重新计时，等迟到的正文、操作栏和说明挂载。
-        if (text !== last || current.pending !== pending || (current.codeControls && !sawCodeControls)) {
+        // 恢复后即使正文完全相同，也要重新等待稳定。
+        if (failedAt !== undefined || text !== last || current.pending !== pending ||
+            current.failed !== notice || (current.codeControls && !sawCodeControls)) {
+          failedAt = undefined;
+          notice = current.failed;
           pending = current.pending;
           changedAt = Date.now();
           last = text;
         }
         sawCodeControls ||= current.codeControls;
         const stable = Date.now() - changedAt;
-        const fastEnd = !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
+        // 状态可能先于错误正文清除。同文仍需等完整稳定窗口，不能提前流出。
+        const lingering = text === failedText;
+        const fastEnd = !lingering && !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
         const complete = !turn.own && !current.pending && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
         // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
-        const hold = sawCodeControls || current.hold;
+        const hold = lingering || sawCodeControls || current.hold;
         const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
-        if (!text.startsWith(emitted)) throw new VerificationError('已输出的内容被网页改写');
+        if (notice && (complete || stable >= 5000)) throw new ResponseError('notice');
         // 在等待最后一段流回执前固定节点，不能把等待期间换入的对话认作原页。
-        if (complete && current.failed) throw new ResponseError();
         if (complete) s.page = pageAnchor(turn, text);
         if (prefix.length > emitted.length) {
           const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
@@ -1062,6 +1078,9 @@
           s.turn = null;
           return;
         }
+      } else {
+        failedAt = undefined;
+        last = '';
       }
       if (Date.now() - changedAt > 120000) throw new VerificationError('未检测到本轮回复进展');
       await sleep(150);
@@ -1189,13 +1208,17 @@
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
     const reported = await post(s, 'error', { id: action.id, command: action.command,
+      reason: failed ? error.reason : undefined,
       message: 'Coda browser action failed', code: failed ? 'response_failed' : attachment ? 'attachment_failed_before_send' :
         context ? 'tool_context_before_send' : selection ? 'selection_failed_before_send' :
         input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
     }).catch(() => null);
     let message = localFailure(s, error);
     if (failed) {
-      if (action.returningTools) message += '。工具已执行，请勿重复执行';
+      if (reported && authorized(s)) {
+        s.working = false;
+        if (action.returningTools) message += '。工具已执行，请勿重复执行';
+      } else message = '网页失败回执未确认';
     } else if (attachment && reported && authorized(s)) {
       s.working = false;
       message = '网页附件或输入核验失败，本次网页消息未发送。';

@@ -7,7 +7,7 @@ import { readLines } from './lines.mjs';
 import { PiRpc, piProcesses } from './pi-rpc.mjs';
 import { resolvePiLaunch, piVersion, assertPiVersion } from './pi-command.mjs';
 import { webChatService } from './providers.mjs';
-import { WEB_CHAT, WEB_MODEL, WEB_IDS, WEB_LEVELS, isWebModel, PI_MODE, buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue } from './config-options.mjs';
+import { webChoiceDigest, WEB_CHAT, WEB_MODEL, WEB_IDS, WEB_LEVELS, isWebModel, PI_MODE, buildConfigOptions, isDefaultSentinel, modelValue, parseModelValue } from './config-options.mjs';
 import { readSessionDefaults, writeSessionDefaults } from './session-defaults.mjs';
 import { classifyPiFailure, isPiAuthError, getBase64DecodedSize } from './errors.mjs';
 import { handleCompactionEvent } from './compaction.mjs';
@@ -89,9 +89,7 @@ function webFingerprint(session) {
   if (!service || !isWebModel(model) || !WEB_IDS.includes(parseModelValue(model).modelId) ||
       !session.models.some(m => m.provider === WEB_CHAT && modelValue(m) === model) ||
       (model !== WEB_MODEL && (!WEB_LEVELS.includes(level) || !session.thinkingLevels.includes(level)))) return null;
-  return createHash('sha256').update(JSON.stringify([
-    session.sessionId, new URL(service.url).pathname, model, model === WEB_MODEL ? null : level,
-  ])).digest('hex');
+  return webChoiceDigest(session.sessionId, service.url, model, level);
 }
 
 function saveWebChoice(session, value) {
@@ -303,6 +301,11 @@ async function spawnPi(session, systemPromptFile, extraArgs = [], mcpServers = {
   const env = envForPi(process.env, piCommand, codaNode);
   // Only the path crosses the process boundary; server arguments and secrets stay in the 0600 file.
   if (session.mcpConfigFile) env.PI_CODA_MCP_FILE = session.mcpConfigFile;
+
+  if (webChatService() && mcpServers.coda) {
+    env.PI_CODA_WEB_SESSION = session.sessionId;
+    env.PI_CODA_WEB_MCP = randomUUID();
+  }
 
   const pi = new PiRpc({
     piCommand,

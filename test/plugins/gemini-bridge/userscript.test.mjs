@@ -1429,6 +1429,10 @@ test('完整独立失败提示或本轮明确失败状态只回固定错误，�
     const frames = p.events.filter(e => e.id === (status ? 6 : 4));
     assert.deepEqual(frames.map(e => e.behaviour), ['ack', 'error']);
     assert.equal(frames[1].code, 'response_failed');
+    const notice = !status || status === 'settled';
+    assert.equal(frames[1].reason, notice ? 'notice' : 'status');
+    assert.match(p.button.textContent, notice ? /只返回英文错误提示/ : /持续标记回答失败/);
+    assert.doesNotMatch(p.button.textContent, /结果未确认/);
     assert.doesNotMatch(JSON.stringify(frames) + p.button.textContent, /private|encountered|未发送|额度/);
     assert.match(p.button.textContent, /未获得可靠答复/);
     assert.equal(p.button.textContent.includes('工具已执行'), !!status);
@@ -1474,4 +1478,77 @@ test('网页将已输出段落改写成完整失败提示，仍报告正文改�
   assert.match(p.button.textContent, /已输出的内容被网页改写/);
   assert.equal(p.events.at(-2).code, undefined);
   assert.equal(p.sent.length, 1);
+});
+
+test('旧结构短暂失败暂停多段流，停止按钮仍在时恢复，原回答重新稳定后才完成', async () => {
+  for (const status of ['failed', 'error']) {
+    const p = page();
+    ask(p);
+    await p.until(() => p.sent.length);
+    const final = '首段\n尾段';
+    p.reply(final);
+    await p.until(() => p.events.some(e => e.delta));
+    const start = p.clock();
+    await p.until(() => p.clock() >= start + 900);
+    p.status = status;
+    p.reply('首段\nprivate\n错误【END_RESPONSE】', false);
+    const at = p.clock();
+    await p.until(() => p.clock() >= at + 650);
+    p.status = null;
+    const cleared = p.clock();
+    await p.until(() => p.clock() >= cleared + 350);
+    p.reply(final, false);
+    const recovered = p.clock();
+    await p.until(() => p.clock() >= recovered + 300);
+    p.reply(final);
+    await p.until(() => p.clock() >= recovered + 950);
+    assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['首段\n']);
+    assert.ok(!p.events.some(e => e.finalText));
+    p.reply(final + '补充');
+    await p.until(() => p.events.some(e => e.finalText));
+    assert.equal(p.events.map(e => e.delta).join(''), final + '补充');
+    assert.equal(p.events.at(-1).finalText, final + '补充');
+    assert.equal(p.sent.length, 1);
+    assert.equal(p.stops, 0);
+  }
+});
+
+test('停止按钮一直可见，持续失败、空回答和独立提示均有上限，错误文字不外传', async () => {
+  for (const status of ['failed', 'error', 'streaming']) {
+    const p = page();
+    ask(p);
+    await p.until(() => p.sent.length);
+    p.status = status;
+    p.reply(status === 'streaming' ? failureText : status === 'error' ? '' : 'private\n错误', false);
+    const start = p.clock();
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.ok(p.clock() - start >= 1500 && p.clock() - start < 5500);
+    assert.equal(p.events.at(-2).reason, status === 'streaming' ? 'notice' : 'status');
+    assert.doesNotMatch(JSON.stringify(p.events) + p.button.textContent, /private|encountered|delta|finalText/);
+    assert.equal(p.sent.length, 1);
+  }
+});
+
+test('失败等待期间换答、改问或改写已输出段落仍立即停止，不能确认为网页失败', async () => {
+  for (const change of ['换答', '改问', '改写']) {
+    const p = page();
+    ask(p);
+    await p.until(() => p.sent.length);
+    p.reply('开头\n后文', false);
+    await p.until(() => p.events.some(e => e.delta));
+    p.status = 'failed';
+    const start = p.clock();
+    await p.until(() => p.clock() >= start + 350);
+    if (change === '换答') p.nextNode();
+    if (change === '改问') p.query.innerText = 'private';
+    if (change === '改写') p.reply('private\n错误');
+    await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+    assert.ok(p.clock() - start < 1500);
+    assert.match(p.button.textContent, /结果未确认/);
+    if (change === '改写') assert.match(p.button.textContent, /已输出的内容被网页改写/);
+    assert.equal(p.events.at(-2).code, undefined);
+    assert.equal(p.events.map(e => e.delta).join(''), '开头\n');
+    assert.ok(!p.events.some(e => e.finalText));
+    assert.equal(p.sent.length, 1);
+  }
 });

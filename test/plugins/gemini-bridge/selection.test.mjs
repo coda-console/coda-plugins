@@ -5,8 +5,10 @@ import { test } from 'node:test';
 import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
 import { done, frame, prompt } from './fixture.mjs';
 
-for (const [code, fixed] of [
-  ['response_failed', '未获得可靠答复'],
+for (const [code, fixed, reason] of [
+  ['response_failed', '网页报告失败，未获得可靠答复'],
+  ['response_failed', '网页持续标记回答失败', 'status'],
+  ['response_failed', '网页只返回英文错误提示', 'notice'],
   ['tool_context_before_send', '工具已执行，结果未发送，请勿重复执行'],
   ['attachment_failed_before_send', '网页附件或输入核验失败'],
   ['tool_attachment_failed_before_send', '网页附件或输入核验失败'],
@@ -15,7 +17,7 @@ for (const [code, fixed] of [
   ['input_mismatch_before_send', '输入框文字或换行不一致'],
   ['tool_input_truncated_before_send', '网页输入被截断'],
   ['tool_input_mismatch_before_send', '输入框文字或换行不一致'],
-]) test(code + ' 仅托管的已知错误在 SSE 和非流式中显示固定提示，外置和同名文本保持保守', async t => {
+]) test((reason ?? code) + ' 仅托管的已知错误在 SSE 和非流式中显示固定提示，外置和同名文本保持保守', async t => {
   async function listen(serve) {
     const server = createServer(serve).listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -41,10 +43,11 @@ for (const [code, fixed] of [
     const api = await listen(handler('/v1', port, managed ? { prefix: '/managed' } : undefined));
     for (stream of [true, false]) {
       for (const mode of ['known', 'text', 'unknown', ...(stream ? ['late'] : []),
-        ...(failed ? ['tools', 'offline'] : context ? ['ordinary', 'offline'] : code.includes('attachment_') ? ['offline'] : [])]) {
+        ...(failed ? ['tools', 'offline', 'extra', 'badReason'] : context ? ['ordinary', 'offline'] : code.includes('attachment_') ? ['offline'] : [])]) {
         offline = mode === 'offline';
         partial = mode === 'late' ? frame({ content: '正文' }) : '';
-        error = { type: 'bridge_error', code: mode === 'text' ? undefined : mode === 'unknown' ? code + '2' : code,
+        error = { type: 'bridge_error', reason: mode === 'badReason' ? 'private' : reason,
+          ...(mode === 'extra' && { extra: 'private' }), code: mode === 'text' ? undefined : mode === 'unknown' ? code + '2' : code,
           message: 'private start_completion: ' + code + fixed };
         const reply = await fetch('http://127.0.0.1:' + api + '/v1/chat/completions', {
           method: 'POST', body: JSON.stringify({ ...prompt, stream, messages: (context && mode !== 'ordinary') || mode === 'tools' ? results : prompt.messages }),
@@ -74,7 +77,7 @@ for (const [code, fixed] of [
           assert.doesNotMatch(text, /本次网页消息未发送|工具已执行，结果未发送/);
           if (managed) {
             assert.match(text, /未获得可靠答复.*本轮结果未确认.*请勿重复发送或执行工具/);
-            assert.doesNotMatch(text, /额度|网页报告失败|未送达/);
+            assert.doesNotMatch(text, /额度|网页报告失败|持续标记回答失败|只返回英文错误提示|未送达/);
             assert.equal(text.includes('工具已执行'), context && mode !== 'ordinary');
           }
         }
