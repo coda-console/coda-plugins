@@ -5,7 +5,7 @@
     "borrowed": "Claude Code 2.1.333 经 layer-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）",
     "claude": "2.1.333",
     "sdk": "0.3.333",
-    "layer": "3ef99fe",
+    "layer": "b67a928",
     "模型端点": "ANTHROPIC_BASE_URL 指向录制器，两侧同为合成 API key；自定义 ANTHROPIC_BASE_URL 时 Claude Code 跳过托管设置（managed settings），这条路径未覆盖"
   },
   "agent": "Claude",
@@ -29,7 +29,7 @@
     }
   },
   "totals": {
-    "fix": 1320,
+    "fix": 1362,
     "boundary": 0
   },
   "coverage": [
@@ -58,7 +58,7 @@
         "command.pwd"
       ],
       "status": "differs",
-      "fix": 49,
+      "fix": 65,
       "boundary": 0
     },
     {
@@ -78,7 +78,7 @@
         "file.same-path-command"
       ],
       "status": "differs",
-      "fix": 19,
+      "fix": 29,
       "boundary": 0
     },
     {
@@ -93,7 +93,7 @@
         "mcp.list-call"
       ],
       "status": "differs",
-      "fix": 1104,
+      "fix": 1106,
       "boundary": 0
     },
     {
@@ -155,7 +155,7 @@
         "command.env"
       ],
       "status": "differs",
-      "fix": 12,
+      "fix": 16,
       "boundary": 0
     },
     {
@@ -178,7 +178,7 @@
         "command.env"
       ],
       "status": "differs",
-      "fix": 21,
+      "fix": 27,
       "boundary": 0
     },
     {
@@ -199,7 +199,7 @@
         "terminal.color-ls"
       ],
       "status": "differs",
-      "fix": 15,
+      "fix": 19,
       "boundary": 0
     },
     {
@@ -251,7 +251,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -261,7 +261,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 50,
+      "fix": 52,
       "boundary": 0
     },
     {
@@ -271,7 +271,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 51,
+      "fix": 53,
       "boundary": 0
     },
     {
@@ -281,7 +281,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 54,
+      "fix": 58,
       "boundary": 0
     },
     {
@@ -291,7 +291,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 50,
+      "fix": 52,
       "boundary": 0
     },
     {
@@ -301,7 +301,7 @@
         "G2"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -311,7 +311,7 @@
         "G7"
       ],
       "status": "differs",
-      "fix": 54,
+      "fix": 58,
       "boundary": 0
     },
     {
@@ -321,7 +321,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -343,7 +343,7 @@
         "G2"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -353,7 +353,7 @@
         "G2"
       ],
       "status": "differs",
-      "fix": 45,
+      "fix": 47,
       "boundary": 0
     },
     {
@@ -365,7 +365,7 @@
         "G7"
       ],
       "status": "differs",
-      "fix": 50,
+      "fix": 54,
       "boundary": 0
     },
     {
@@ -375,7 +375,7 @@
         "G1"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -385,7 +385,7 @@
         "G8"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -395,7 +395,7 @@
         "G8"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -405,7 +405,7 @@
         "G8"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -434,7 +434,7 @@
       "category": "commands",
       "gaps": [],
       "status": "differs",
-      "fix": 47,
+      "fix": 49,
       "boundary": 0
     },
     {
@@ -472,7 +472,7 @@
         "G9"
       ],
       "status": "differs",
-      "fix": 47,
+      "fix": 49,
       "boundary": 0
     },
     {
@@ -482,7 +482,7 @@
         "G9"
       ],
       "status": "differs",
-      "fix": 46,
+      "fix": 48,
       "boundary": 0
     },
     {
@@ -5844,6 +5844,17 @@
       "probe": "file.workspace-read",
       "category": "files",
       "request": "file.workspace-read#1",
+      "path": "/messages/7/parts/0/call",
+      "local": 2,
+      "borrowed": 1,
+      "class": "fix",
+      "repeats": 65,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-read",
+      "category": "files",
+      "request": "file.workspace-read#1",
       "path": "/messages/7/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -5858,6 +5869,17 @@
       "path": "/messages/7/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 65,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-read",
+      "category": "files",
+      "request": "file.workspace-read#1",
+      "path": "/messages/7/parts/1/call",
+      "local": 1,
+      "borrowed": 2,
       "class": "fix",
       "repeats": 65,
       "gap": "G1"
@@ -7681,6 +7703,17 @@
       "probe": "file.workspace-write",
       "category": "files",
       "request": "file.workspace-write#2",
+      "path": "/messages/13/parts/0/call",
+      "local": 6,
+      "borrowed": 5,
+      "class": "fix",
+      "repeats": 62,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-write",
+      "category": "files",
+      "request": "file.workspace-write#2",
       "path": "/messages/13/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -7695,6 +7728,17 @@
       "path": "/messages/13/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 62,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-write",
+      "category": "files",
+      "request": "file.workspace-write#2",
+      "path": "/messages/13/parts/1/call",
+      "local": 5,
+      "borrowed": 6,
       "class": "fix",
       "repeats": 62,
       "gap": "G1"
@@ -9529,6 +9573,17 @@
       "probe": "file.workspace-edit",
       "category": "files",
       "request": "file.workspace-edit#3",
+      "path": "/messages/21/parts/0/call",
+      "local": 10,
+      "borrowed": 9,
+      "class": "fix",
+      "repeats": 58,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-edit",
+      "category": "files",
+      "request": "file.workspace-edit#3",
       "path": "/messages/21/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -9543,6 +9598,17 @@
       "path": "/messages/21/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 58,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-edit",
+      "category": "files",
+      "request": "file.workspace-edit#3",
+      "path": "/messages/21/parts/1/call",
+      "local": 9,
+      "borrowed": 10,
       "class": "fix",
       "repeats": 58,
       "gap": "G1"
@@ -11366,6 +11432,17 @@
       "probe": "file.workspace-rename",
       "category": "files",
       "request": "file.workspace-rename#2",
+      "path": "/messages/27/parts/0/call",
+      "local": 14,
+      "borrowed": 13,
+      "class": "fix",
+      "repeats": 55,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-rename",
+      "category": "files",
+      "request": "file.workspace-rename#2",
       "path": "/messages/27/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -11380,6 +11457,17 @@
       "path": "/messages/27/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 55,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-rename",
+      "category": "files",
+      "request": "file.workspace-rename#2",
+      "path": "/messages/27/parts/1/call",
+      "local": 13,
+      "borrowed": 14,
       "class": "fix",
       "repeats": 55,
       "gap": "G1"
@@ -11410,6 +11498,17 @@
       "probe": "file.workspace-rename",
       "category": "files",
       "request": "file.workspace-rename#3",
+      "path": "/messages/29/parts/0/call",
+      "local": 16,
+      "borrowed": 15,
+      "class": "fix",
+      "repeats": 54,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-rename",
+      "category": "files",
+      "request": "file.workspace-rename#3",
       "path": "/messages/29/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -11424,6 +11523,17 @@
       "path": "/messages/29/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 54,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-rename",
+      "category": "files",
+      "request": "file.workspace-rename#3",
+      "path": "/messages/29/parts/1/call",
+      "local": 15,
+      "borrowed": 16,
       "class": "fix",
       "repeats": 54,
       "gap": "G1"
@@ -13247,6 +13357,17 @@
       "probe": "file.workspace-delete",
       "category": "files",
       "request": "file.workspace-delete#2",
+      "path": "/messages/35/parts/0/call",
+      "local": 20,
+      "borrowed": 19,
+      "class": "fix",
+      "repeats": 51,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-delete",
+      "category": "files",
+      "request": "file.workspace-delete#2",
       "path": "/messages/35/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -13261,6 +13382,17 @@
       "path": "/messages/35/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 51,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.workspace-delete",
+      "category": "files",
+      "request": "file.workspace-delete#2",
+      "path": "/messages/35/parts/1/call",
+      "local": 19,
+      "borrowed": 20,
       "class": "fix",
       "repeats": 51,
       "gap": "G1"
@@ -15030,6 +15162,17 @@
       "probe": "file.outside-read",
       "category": "files",
       "request": "file.outside-read#1",
+      "path": "/messages/39/parts/0/call",
+      "local": 22,
+      "borrowed": 21,
+      "class": "fix",
+      "repeats": 49,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.outside-read",
+      "category": "files",
+      "request": "file.outside-read#1",
       "path": "/messages/39/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -15044,6 +15187,17 @@
       "path": "/messages/39/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 49,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.outside-read",
+      "category": "files",
+      "request": "file.outside-read#1",
+      "path": "/messages/39/parts/1/call",
+      "local": 21,
+      "borrowed": 22,
       "class": "fix",
       "repeats": 49,
       "gap": "G2"
@@ -16867,6 +17021,17 @@
       "probe": "file.home-rw",
       "category": "files",
       "request": "file.home-rw#2",
+      "path": "/messages/45/parts/0/call",
+      "local": 26,
+      "borrowed": 25,
+      "class": "fix",
+      "repeats": 46,
+      "gap": "G7"
+    },
+    {
+      "probe": "file.home-rw",
+      "category": "files",
+      "request": "file.home-rw#2",
       "path": "/messages/45/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -16881,6 +17046,17 @@
       "path": "/messages/45/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 46,
+      "gap": "G7"
+    },
+    {
+      "probe": "file.home-rw",
+      "category": "files",
+      "request": "file.home-rw#2",
+      "path": "/messages/45/parts/1/call",
+      "local": 25,
+      "borrowed": 26,
       "class": "fix",
       "repeats": 46,
       "gap": "G7"
@@ -16916,6 +17092,17 @@
       "probe": "file.home-rw",
       "category": "files",
       "request": "file.home-rw#3",
+      "path": "/messages/47/parts/0/call",
+      "local": 28,
+      "borrowed": 27,
+      "class": "fix",
+      "repeats": 45,
+      "gap": "G7"
+    },
+    {
+      "probe": "file.home-rw",
+      "category": "files",
+      "request": "file.home-rw#3",
       "path": "/messages/47/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -16930,6 +17117,17 @@
       "path": "/messages/47/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 45,
+      "gap": "G7"
+    },
+    {
+      "probe": "file.home-rw",
+      "category": "files",
+      "request": "file.home-rw#3",
+      "path": "/messages/47/parts/1/call",
+      "local": 27,
+      "borrowed": 28,
       "class": "fix",
       "repeats": 45,
       "gap": "G7"
@@ -18704,6 +18902,17 @@
       "probe": "file.symlink",
       "category": "files",
       "request": "file.symlink#1",
+      "path": "/messages/51/parts/0/call",
+      "local": 30,
+      "borrowed": 29,
+      "class": "fix",
+      "repeats": 43,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.symlink",
+      "category": "files",
+      "request": "file.symlink#1",
       "path": "/messages/51/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -18718,6 +18927,17 @@
       "path": "/messages/51/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 43,
+      "gap": "G1"
+    },
+    {
+      "probe": "file.symlink",
+      "category": "files",
+      "request": "file.symlink#1",
+      "path": "/messages/51/parts/1/call",
+      "local": 29,
+      "borrowed": 30,
       "class": "fix",
       "repeats": 43,
       "gap": "G1"
@@ -20492,6 +20712,17 @@
       "probe": "file.missing",
       "category": "files",
       "request": "file.missing#1",
+      "path": "/messages/55/parts/0/call",
+      "local": 32,
+      "borrowed": 31,
+      "class": "fix",
+      "repeats": 41,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.missing",
+      "category": "files",
+      "request": "file.missing#1",
       "path": "/messages/55/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -20506,6 +20737,17 @@
       "path": "/messages/55/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 41,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.missing",
+      "category": "files",
+      "request": "file.missing#1",
+      "path": "/messages/55/parts/1/call",
+      "local": 31,
+      "borrowed": 32,
       "class": "fix",
       "repeats": 41,
       "gap": "G2"
@@ -22275,6 +22517,17 @@
       "probe": "file.no-permission",
       "category": "files",
       "request": "file.no-permission#1",
+      "path": "/messages/59/parts/0/call",
+      "local": 34,
+      "borrowed": 33,
+      "class": "fix",
+      "repeats": 39,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.no-permission",
+      "category": "files",
+      "request": "file.no-permission#1",
       "path": "/messages/59/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -22289,6 +22542,17 @@
       "path": "/messages/59/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 39,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.no-permission",
+      "category": "files",
+      "request": "file.no-permission#1",
+      "path": "/messages/59/parts/1/call",
+      "local": 33,
+      "borrowed": 34,
       "class": "fix",
       "repeats": 39,
       "gap": "G2"
@@ -24047,6 +24311,17 @@
       "probe": "file.same-path-command",
       "category": "files",
       "request": "file.same-path-command#1",
+      "path": "/messages/63/parts/0/call",
+      "local": 36,
+      "borrowed": 35,
+      "class": "fix",
+      "repeats": 37,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.same-path-command",
+      "category": "files",
+      "request": "file.same-path-command#1",
       "path": "/messages/63/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__read_file</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -24061,6 +24336,17 @@
       "path": "/messages/63/parts/1/name",
       "local": "Read",
       "borrowed": "mcp__controller__workspace__read_file",
+      "class": "fix",
+      "repeats": 37,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.same-path-command",
+      "category": "files",
+      "request": "file.same-path-command#1",
+      "path": "/messages/63/parts/1/call",
+      "local": 35,
+      "borrowed": 36,
       "class": "fix",
       "repeats": 37,
       "gap": "G2"
@@ -24096,6 +24382,17 @@
       "probe": "file.same-path-command",
       "category": "files",
       "request": "file.same-path-command#2",
+      "path": "/messages/65/parts/0/call",
+      "local": 38,
+      "borrowed": 37,
+      "class": "fix",
+      "repeats": 36,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.same-path-command",
+      "category": "files",
+      "request": "file.same-path-command#2",
       "path": "/messages/65/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -24110,6 +24407,17 @@
       "path": "/messages/65/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 36,
+      "gap": "G2"
+    },
+    {
+      "probe": "file.same-path-command",
+      "category": "files",
+      "request": "file.same-path-command#2",
+      "path": "/messages/65/parts/1/call",
+      "local": 37,
+      "borrowed": 38,
       "class": "fix",
       "repeats": 36,
       "gap": "G2"
@@ -25884,6 +26192,17 @@
       "probe": "command.pwd",
       "category": "commands",
       "request": "command.pwd#1",
+      "path": "/messages/69/parts/0/call",
+      "local": 40,
+      "borrowed": 39,
+      "class": "fix",
+      "repeats": 34,
+      "gap": "G1"
+    },
+    {
+      "probe": "command.pwd",
+      "category": "commands",
+      "request": "command.pwd#1",
       "path": "/messages/69/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -25898,6 +26217,17 @@
       "path": "/messages/69/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 34,
+      "gap": "G1"
+    },
+    {
+      "probe": "command.pwd",
+      "category": "commands",
+      "request": "command.pwd#1",
+      "path": "/messages/69/parts/1/call",
+      "local": 39,
+      "borrowed": 40,
       "class": "fix",
       "repeats": 34,
       "gap": "G1"
@@ -27672,6 +28002,17 @@
       "probe": "command.id",
       "category": "commands",
       "request": "command.id#1",
+      "path": "/messages/73/parts/0/call",
+      "local": 42,
+      "borrowed": 41,
+      "class": "fix",
+      "repeats": 32,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.id",
+      "category": "commands",
+      "request": "command.id#1",
       "path": "/messages/73/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -27686,6 +28027,17 @@
       "path": "/messages/73/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 32,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.id",
+      "category": "commands",
+      "request": "command.id#1",
+      "path": "/messages/73/parts/1/call",
+      "local": 41,
+      "borrowed": 42,
       "class": "fix",
       "repeats": 32,
       "gap": "G8"
@@ -29460,6 +29812,17 @@
       "probe": "command.hostname",
       "category": "commands",
       "request": "command.hostname#1",
+      "path": "/messages/77/parts/0/call",
+      "local": 44,
+      "borrowed": 43,
+      "class": "fix",
+      "repeats": 30,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.hostname",
+      "category": "commands",
+      "request": "command.hostname#1",
       "path": "/messages/77/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -29474,6 +29837,17 @@
       "path": "/messages/77/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 30,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.hostname",
+      "category": "commands",
+      "request": "command.hostname#1",
+      "path": "/messages/77/parts/1/call",
+      "local": 43,
+      "borrowed": 44,
       "class": "fix",
       "repeats": 30,
       "gap": "G8"
@@ -31248,6 +31622,17 @@
       "probe": "command.uname",
       "category": "commands",
       "request": "command.uname#1",
+      "path": "/messages/81/parts/0/call",
+      "local": 46,
+      "borrowed": 45,
+      "class": "fix",
+      "repeats": 28,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.uname",
+      "category": "commands",
+      "request": "command.uname#1",
       "path": "/messages/81/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -31262,6 +31647,17 @@
       "path": "/messages/81/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 28,
+      "gap": "G8"
+    },
+    {
+      "probe": "command.uname",
+      "category": "commands",
+      "request": "command.uname#1",
+      "path": "/messages/81/parts/1/call",
+      "local": 45,
+      "borrowed": 46,
       "class": "fix",
       "repeats": 28,
       "gap": "G8"
@@ -36620,6 +37016,17 @@
       "probe": "command.long-output",
       "category": "commands",
       "request": "command.long-output#1",
+      "path": "/messages/93/parts/0/call",
+      "local": 52,
+      "borrowed": 51,
+      "class": "fix",
+      "repeats": 22,
+      "gap": "G3"
+    },
+    {
+      "probe": "command.long-output",
+      "category": "commands",
+      "request": "command.long-output#1",
       "path": "/messages/93/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -36634,6 +37041,17 @@
       "path": "/messages/93/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 22,
+      "gap": "G3"
+    },
+    {
+      "probe": "command.long-output",
+      "category": "commands",
+      "request": "command.long-output#1",
+      "path": "/messages/93/parts/1/call",
+      "local": 51,
+      "borrowed": 52,
       "class": "fix",
       "repeats": 22,
       "gap": "G3"
@@ -43765,6 +44183,17 @@
       "probe": "terminal.tput-cols",
       "category": "terminal",
       "request": "terminal.tput-cols#1",
+      "path": "/messages/109/parts/0/call",
+      "local": 60,
+      "borrowed": 59,
+      "class": "fix",
+      "repeats": 14,
+      "gap": "G9"
+    },
+    {
+      "probe": "terminal.tput-cols",
+      "category": "terminal",
+      "request": "terminal.tput-cols#1",
       "path": "/messages/109/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -43779,6 +44208,17 @@
       "path": "/messages/109/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 14,
+      "gap": "G9"
+    },
+    {
+      "probe": "terminal.tput-cols",
+      "category": "terminal",
+      "request": "terminal.tput-cols#1",
+      "path": "/messages/109/parts/1/call",
+      "local": 59,
+      "borrowed": 60,
       "class": "fix",
       "repeats": 14,
       "gap": "G9"
@@ -45564,6 +46004,17 @@
       "probe": "terminal.color-ls",
       "category": "terminal",
       "request": "terminal.color-ls#1",
+      "path": "/messages/113/parts/0/call",
+      "local": 62,
+      "borrowed": 61,
+      "class": "fix",
+      "repeats": 12,
+      "gap": "G9"
+    },
+    {
+      "probe": "terminal.color-ls",
+      "category": "terminal",
+      "request": "terminal.color-ls#1",
       "path": "/messages/113/parts/0/content",
       "local": "<tool_use_error>Error: No such tool available: mcp__controller__workspace__bash</tool_use_error>",
       "borrowed": "<tool_use_error>Error: No such tool available: Bash. Bash is disabled for this session, in subagents as well as here.</tool_use_error>",
@@ -45578,6 +46029,17 @@
       "path": "/messages/113/parts/1/name",
       "local": "Bash",
       "borrowed": "mcp__controller__workspace__bash",
+      "class": "fix",
+      "repeats": 12,
+      "gap": "G9"
+    },
+    {
+      "probe": "terminal.color-ls",
+      "category": "terminal",
+      "request": "terminal.color-ls#1",
+      "path": "/messages/113/parts/1/call",
+      "local": 61,
+      "borrowed": 62,
       "class": "fix",
       "repeats": 12,
       "gap": "G9"

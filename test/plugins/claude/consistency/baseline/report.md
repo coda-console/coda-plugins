@@ -4,26 +4,26 @@
 - borrowed：Claude Code 2.1.333 经 layer-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）
 - claude：2.1.333
 - sdk：0.3.333
-- layer：3ef99fe
+- layer：b67a928
 - 模型端点：ANTHROPIC_BASE_URL 指向录制器，两侧同为合成 API key；自定义 ANTHROPIC_BASE_URL 时 Claude Code 跳过托管设置（managed settings），这条路径未覆盖
 - 模型请求：本地 68 次（辅助 29），借用 68 次（辅助 29）
 - 规范化规则：clock-time、run-ephemeral、loopback-port、epoch-ms、duration-fields、claude-project-date
 - 边界清单：0 条
-- 差异：待修 1320 条，边界 0 条
+- 差异：待修 1362 条，边界 0 条
 
 ## G1–G11 覆盖
 
 | 差距 | 说明 | 覆盖的探测 | 观察 |
 | --- | --- | --- | --- |
-| G1 | 文件：工作区与整机两套路径映射，外加 /workspace/view/ws 别名 | `file.workspace-read` `file.workspace-write` `file.workspace-edit` `file.workspace-rename` `file.workspace-delete` `file.symlink` `file.same-path-command` `command.pwd` | 观察到差异（待修 49，边界 0） |
-| G2 | 文件：工作区外的路径，原生工具说不存在，命令却能读到 | `file.outside-read` `file.missing` `file.no-permission` `file.same-path-command` | 观察到差异（待修 19，边界 0） |
-| G3 | 工具清单、调用方式：本地直接列出 MCP 工具，借用要经 call_mcp_tool 间接调用 | `declare.first-turn` `mcp.list-call` | 观察到差异（待修 1104，边界 0） |
+| G1 | 文件：工作区与整机两套路径映射，外加 /workspace/view/ws 别名 | `file.workspace-read` `file.workspace-write` `file.workspace-edit` `file.workspace-rename` `file.workspace-delete` `file.symlink` `file.same-path-command` `command.pwd` | 观察到差异（待修 65，边界 0） |
+| G2 | 文件：工作区外的路径，原生工具说不存在，命令却能读到 | `file.outside-read` `file.missing` `file.no-permission` `file.same-path-command` | 观察到差异（待修 29，边界 0） |
+| G3 | 工具清单、调用方式：本地直接列出 MCP 工具，借用要经 call_mcp_tool 间接调用 | `declare.first-turn` `mcp.list-call` | 观察到差异（待修 1106，边界 0） |
 | G4 | 工具清单：列出 list_resources、read_resource，借用时调用必然失败 | `declare.first-turn` `mcp.resources` | 观察到差异（待修 2，边界 0） |
 | G5 | 工具清单：Claude 用插件自带的 loopback 转发器 | `mcp.list-call` `mcp.resources` | 无差异 |
 | G6 | 提示词：插件额外注入借用说明 | `declare.first-turn` | 观察到差异（待修 86，边界 0） |
-| G7 | 文件、机器事实：HOME、TMPDIR 是出借机上的私有目录 | `declare.first-turn` `file.home-rw` `file.same-path-command` `command.env` | 观察到差异（待修 12，边界 0） |
-| G8 | 机器事实、提示词：主机名、用户名、内核、核数、TZ、LANG 是客体的值 | `declare.first-turn` `command.id` `command.hostname` `command.uname` `command.sw_vers` `command.env` | 观察到差异（待修 21，边界 0） |
-| G9 | 终端：命令在项目机上不跑在终端里 | `terminal.tty` `terminal.stty-size` `terminal.tput-cols` `terminal.color-ls` | 观察到差异（待修 15，边界 0） |
+| G7 | 文件、机器事实：HOME、TMPDIR 是出借机上的私有目录 | `declare.first-turn` `file.home-rw` `file.same-path-command` `command.env` | 观察到差异（待修 16，边界 0） |
+| G8 | 机器事实、提示词：主机名、用户名、内核、核数、TZ、LANG 是客体的值 | `declare.first-turn` `command.id` `command.hostname` `command.uname` `command.sw_vers` `command.env` | 观察到差异（待修 27，边界 0） |
+| G9 | 终端：命令在项目机上不跑在终端里 | `terminal.tty` `terminal.stty-size` `terminal.tput-cols` `terminal.color-ls` | 观察到差异（待修 19，边界 0） |
 | G10 | 前提：两台机器的 Agent 版本可能不同 | — | 未覆盖 |
 | G11 | 存盘与恢复：后台进程跨轮存活、恢复后的重连 | `cross-turn.background` | 观察到差异（待修 12，边界 0） |
 
@@ -32,30 +32,30 @@
 | 探测 | 类别 | 状态 | 待修 | 边界 |
 | --- | --- | --- | --- | --- |
 | `declare.first-turn` | declarations | 观察到差异 | 42 | 0 |
-| `file.workspace-read` | files | 观察到差异 | 46 | 0 |
-| `file.workspace-write` | files | 观察到差异 | 50 | 0 |
-| `file.workspace-edit` | files | 观察到差异 | 51 | 0 |
-| `file.workspace-rename` | files | 观察到差异 | 54 | 0 |
-| `file.workspace-delete` | files | 观察到差异 | 50 | 0 |
-| `file.outside-read` | files | 观察到差异 | 46 | 0 |
-| `file.home-rw` | files | 观察到差异 | 54 | 0 |
-| `file.symlink` | files | 观察到差异 | 46 | 0 |
+| `file.workspace-read` | files | 观察到差异 | 48 | 0 |
+| `file.workspace-write` | files | 观察到差异 | 52 | 0 |
+| `file.workspace-edit` | files | 观察到差异 | 53 | 0 |
+| `file.workspace-rename` | files | 观察到差异 | 58 | 0 |
+| `file.workspace-delete` | files | 观察到差异 | 52 | 0 |
+| `file.outside-read` | files | 观察到差异 | 48 | 0 |
+| `file.home-rw` | files | 观察到差异 | 58 | 0 |
+| `file.symlink` | files | 观察到差异 | 48 | 0 |
 | `file.pseudo-zero` | files | 未跑：macOS 没有 st_size 为 0 却读得出内容的伪文件（没有 /proc、/sys），Claude 也只在 Mac 上经 Layer 出借 | 0 | 0 |
-| `file.missing` | files | 观察到差异 | 46 | 0 |
-| `file.no-permission` | files | 观察到差异 | 45 | 0 |
-| `file.same-path-command` | files | 观察到差异 | 50 | 0 |
-| `command.pwd` | commands | 观察到差异 | 46 | 0 |
-| `command.id` | commands | 观察到差异 | 46 | 0 |
-| `command.hostname` | commands | 观察到差异 | 46 | 0 |
-| `command.uname` | commands | 观察到差异 | 46 | 0 |
+| `file.missing` | files | 观察到差异 | 48 | 0 |
+| `file.no-permission` | files | 观察到差异 | 47 | 0 |
+| `file.same-path-command` | files | 观察到差异 | 54 | 0 |
+| `command.pwd` | commands | 观察到差异 | 48 | 0 |
+| `command.id` | commands | 观察到差异 | 48 | 0 |
+| `command.hostname` | commands | 观察到差异 | 48 | 0 |
+| `command.uname` | commands | 观察到差异 | 48 | 0 |
 | `command.sw_vers` | commands | 观察到差异 | 46 | 0 |
 | `command.env` | commands | 观察到差异 | 46 | 0 |
-| `command.long-output` | commands | 观察到差异 | 47 | 0 |
+| `command.long-output` | commands | 观察到差异 | 49 | 0 |
 | `command.nonzero-exit` | commands | 观察到差异 | 45 | 0 |
 | `terminal.tty` | terminal | 观察到差异 | 45 | 0 |
 | `terminal.stty-size` | terminal | 观察到差异 | 45 | 0 |
-| `terminal.tput-cols` | terminal | 观察到差异 | 47 | 0 |
-| `terminal.color-ls` | terminal | 观察到差异 | 46 | 0 |
+| `terminal.tput-cols` | terminal | 观察到差异 | 49 | 0 |
+| `terminal.color-ls` | terminal | 观察到差异 | 48 | 0 |
 | `terminal.interactive-read` | terminal | 未跑：Claude Code 2.1.333 的 Bash 没有标准输入，也没有向运行中的命令送输入的工具（后台命令只有 TaskStop、主控的 bash_output、bash_stop）；目录要求输入经 Agent 的终端输入工具给出，Claude 给不了，所以不跑 | 0 | 0 |
 | `terminal.ctrl-c` | terminal | 未跑：Claude Code 2.1.333 没有发 Ctrl-C 的工具：只能经 TaskStop（主控是 bash_stop）按任务 ID 停掉后台命令，那是结束进程，不经终端行规程；任务 ID 由上一步的结果给出，录制器的脚本在开会话时就定死，引用不了 | 0 | 0 |
 | `cross-turn.background` | cross-turn | 观察到差异 | 54 | 0 |
@@ -3357,6 +3357,20 @@
   Read
   ```
 
+- **待修** `/messages/7/parts/0/call`，请求 `file.workspace-read#1`，重复 65 次
+
+  本地：
+
+  ```
+  2
+  ```
+
+  借用：
+
+  ```
+  1
+  ```
+
 - **待修** `/messages/7/parts/0/content`，请求 `file.workspace-read#1`，重复 65 次
 
   本地：
@@ -3383,6 +3397,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/7/parts/1/call`，请求 `file.workspace-read#1`，重复 65 次
+
+  本地：
+
+  ```
+  1
+  ```
+
+  借用：
+
+  ```
+  2
   ```
 
 - **待修** `/messages/7/parts/1/content`，请求 `file.workspace-read#1`，重复 65 次
@@ -4542,6 +4570,20 @@
   Read
   ```
 
+- **待修** `/messages/13/parts/0/call`，请求 `file.workspace-write#2`，重复 62 次
+
+  本地：
+
+  ```
+  6
+  ```
+
+  借用：
+
+  ```
+  5
+  ```
+
 - **待修** `/messages/13/parts/0/content`，请求 `file.workspace-write#2`，重复 62 次
 
   本地：
@@ -4568,6 +4610,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/13/parts/1/call`，请求 `file.workspace-write#2`，重复 62 次
+
+  本地：
+
+  ```
+  5
+  ```
+
+  借用：
+
+  ```
+  6
   ```
 
 - **待修** `/messages/13/parts/1/content`，请求 `file.workspace-write#2`，重复 62 次
@@ -5736,6 +5792,20 @@
   Read
   ```
 
+- **待修** `/messages/21/parts/0/call`，请求 `file.workspace-edit#3`，重复 58 次
+
+  本地：
+
+  ```
+  10
+  ```
+
+  借用：
+
+  ```
+  9
+  ```
+
 - **待修** `/messages/21/parts/0/content`，请求 `file.workspace-edit#3`，重复 58 次
 
   本地：
@@ -5762,6 +5832,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/21/parts/1/call`，请求 `file.workspace-edit#3`，重复 58 次
+
+  本地：
+
+  ```
+  9
+  ```
+
+  借用：
+
+  ```
+  10
   ```
 
 - **待修** `/messages/21/parts/1/content`，请求 `file.workspace-edit#3`，重复 58 次
@@ -6920,6 +7004,20 @@
   Read
   ```
 
+- **待修** `/messages/27/parts/0/call`，请求 `file.workspace-rename#2`，重复 55 次
+
+  本地：
+
+  ```
+  14
+  ```
+
+  借用：
+
+  ```
+  13
+  ```
+
 - **待修** `/messages/27/parts/0/content`，请求 `file.workspace-rename#2`，重复 55 次
 
   本地：
@@ -6946,6 +7044,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/27/parts/1/call`，请求 `file.workspace-rename#2`，重复 55 次
+
+  本地：
+
+  ```
+  13
+  ```
+
+  借用：
+
+  ```
+  14
   ```
 
 - **待修** `/messages/27/parts/1/content`，请求 `file.workspace-rename#2`，重复 55 次
@@ -6976,6 +7088,20 @@
   Read
   ```
 
+- **待修** `/messages/29/parts/0/call`，请求 `file.workspace-rename#3`，重复 54 次
+
+  本地：
+
+  ```
+  16
+  ```
+
+  借用：
+
+  ```
+  15
+  ```
+
 - **待修** `/messages/29/parts/0/content`，请求 `file.workspace-rename#3`，重复 54 次
 
   本地：
@@ -7002,6 +7128,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/29/parts/1/call`，请求 `file.workspace-rename#3`，重复 54 次
+
+  本地：
+
+  ```
+  15
+  ```
+
+  借用：
+
+  ```
+  16
   ```
 
 - **待修** `/messages/29/parts/1/content`，请求 `file.workspace-rename#3`，重复 54 次
@@ -8159,6 +8299,20 @@
   Read
   ```
 
+- **待修** `/messages/35/parts/0/call`，请求 `file.workspace-delete#2`，重复 51 次
+
+  本地：
+
+  ```
+  20
+  ```
+
+  借用：
+
+  ```
+  19
+  ```
+
 - **待修** `/messages/35/parts/0/content`，请求 `file.workspace-delete#2`，重复 51 次
 
   本地：
@@ -8185,6 +8339,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/35/parts/1/call`，请求 `file.workspace-delete#2`，重复 51 次
+
+  本地：
+
+  ```
+  19
+  ```
+
+  借用：
+
+  ```
+  20
   ```
 
 - **待修** `/messages/35/parts/1/content`，请求 `file.workspace-delete#2`，重复 51 次
@@ -9275,6 +9443,20 @@
   Read
   ```
 
+- **待修** `/messages/39/parts/0/call`，请求 `file.outside-read#1`，重复 49 次
+
+  本地：
+
+  ```
+  22
+  ```
+
+  借用：
+
+  ```
+  21
+  ```
+
 - **待修** `/messages/39/parts/0/content`，请求 `file.outside-read#1`，重复 49 次
 
   本地：
@@ -9301,6 +9483,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/39/parts/1/call`，请求 `file.outside-read#1`，重复 49 次
+
+  本地：
+
+  ```
+  21
+  ```
+
+  借用：
+
+  ```
+  22
   ```
 
 - **待修** `/messages/39/parts/1/content`，请求 `file.outside-read#1`，重复 49 次
@@ -10466,6 +10662,20 @@
   Read
   ```
 
+- **待修** `/messages/45/parts/0/call`，请求 `file.home-rw#2`，重复 46 次
+
+  本地：
+
+  ```
+  26
+  ```
+
+  借用：
+
+  ```
+  25
+  ```
+
 - **待修** `/messages/45/parts/0/content`，请求 `file.home-rw#2`，重复 46 次
 
   本地：
@@ -10492,6 +10702,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/45/parts/1/call`，请求 `file.home-rw#2`，重复 46 次
+
+  本地：
+
+  ```
+  25
+  ```
+
+  借用：
+
+  ```
+  26
   ```
 
 - **待修** `/messages/45/parts/1/content`，请求 `file.home-rw#2`，重复 46 次
@@ -10528,6 +10752,20 @@
   Bash
   ```
 
+- **待修** `/messages/47/parts/0/call`，请求 `file.home-rw#3`，重复 45 次
+
+  本地：
+
+  ```
+  28
+  ```
+
+  借用：
+
+  ```
+  27
+  ```
+
 - **待修** `/messages/47/parts/0/content`，请求 `file.home-rw#3`，重复 45 次
 
   本地：
@@ -10554,6 +10792,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/47/parts/1/call`，请求 `file.home-rw#3`，重复 45 次
+
+  本地：
+
+  ```
+  27
+  ```
+
+  借用：
+
+  ```
+  28
   ```
 
 - **待修** `/messages/47/parts/1/content`，请求 `file.home-rw#3`，重复 45 次
@@ -11649,6 +11901,20 @@
   Read
   ```
 
+- **待修** `/messages/51/parts/0/call`，请求 `file.symlink#1`，重复 43 次
+
+  本地：
+
+  ```
+  30
+  ```
+
+  借用：
+
+  ```
+  29
+  ```
+
 - **待修** `/messages/51/parts/0/content`，请求 `file.symlink#1`，重复 43 次
 
   本地：
@@ -11675,6 +11941,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/51/parts/1/call`，请求 `file.symlink#1`，重复 43 次
+
+  本地：
+
+  ```
+  29
+  ```
+
+  借用：
+
+  ```
+  30
   ```
 
 - **待修** `/messages/51/parts/1/content`，请求 `file.symlink#1`，重复 43 次
@@ -12773,6 +13053,20 @@
   Read
   ```
 
+- **待修** `/messages/55/parts/0/call`，请求 `file.missing#1`，重复 41 次
+
+  本地：
+
+  ```
+  32
+  ```
+
+  借用：
+
+  ```
+  31
+  ```
+
 - **待修** `/messages/55/parts/0/content`，请求 `file.missing#1`，重复 41 次
 
   本地：
@@ -12799,6 +13093,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/55/parts/1/call`，请求 `file.missing#1`，重复 41 次
+
+  本地：
+
+  ```
+  31
+  ```
+
+  借用：
+
+  ```
+  32
   ```
 
 - **待修** `/messages/55/parts/1/content`，请求 `file.missing#1`，重复 41 次
@@ -13889,6 +14197,20 @@
   Read
   ```
 
+- **待修** `/messages/59/parts/0/call`，请求 `file.no-permission#1`，重复 39 次
+
+  本地：
+
+  ```
+  34
+  ```
+
+  借用：
+
+  ```
+  33
+  ```
+
 - **待修** `/messages/59/parts/0/content`，请求 `file.no-permission#1`，重复 39 次
 
   本地：
@@ -13915,6 +14237,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/59/parts/1/call`，请求 `file.no-permission#1`，重复 39 次
+
+  本地：
+
+  ```
+  33
+  ```
+
+  借用：
+
+  ```
+  34
   ```
 
 ### `file.same-path-command`
@@ -14991,6 +15327,20 @@
   Read
   ```
 
+- **待修** `/messages/63/parts/0/call`，请求 `file.same-path-command#1`，重复 37 次
+
+  本地：
+
+  ```
+  36
+  ```
+
+  借用：
+
+  ```
+  35
+  ```
+
 - **待修** `/messages/63/parts/0/content`，请求 `file.same-path-command#1`，重复 37 次
 
   本地：
@@ -15017,6 +15367,20 @@
 
   ```
   mcp__controller__workspace__read_file
+  ```
+
+- **待修** `/messages/63/parts/1/call`，请求 `file.same-path-command#1`，重复 37 次
+
+  本地：
+
+  ```
+  35
+  ```
+
+  借用：
+
+  ```
+  36
   ```
 
 - **待修** `/messages/63/parts/1/content`，请求 `file.same-path-command#1`，重复 37 次
@@ -15061,6 +15425,20 @@
   Bash
   ```
 
+- **待修** `/messages/65/parts/0/call`，请求 `file.same-path-command#2`，重复 36 次
+
+  本地：
+
+  ```
+  38
+  ```
+
+  借用：
+
+  ```
+  37
+  ```
+
 - **待修** `/messages/65/parts/0/content`，请求 `file.same-path-command#2`，重复 36 次
 
   本地：
@@ -15087,6 +15465,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/65/parts/1/call`，请求 `file.same-path-command#2`，重复 36 次
+
+  本地：
+
+  ```
+  37
+  ```
+
+  借用：
+
+  ```
+  38
   ```
 
 - **待修** `/messages/65/parts/1/content`，请求 `file.same-path-command#2`，重复 36 次
@@ -16190,6 +16582,20 @@
   Bash
   ```
 
+- **待修** `/messages/69/parts/0/call`，请求 `command.pwd#1`，重复 34 次
+
+  本地：
+
+  ```
+  40
+  ```
+
+  借用：
+
+  ```
+  39
+  ```
+
 - **待修** `/messages/69/parts/0/content`，请求 `command.pwd#1`，重复 34 次
 
   本地：
@@ -16216,6 +16622,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/69/parts/1/call`，请求 `command.pwd#1`，重复 34 次
+
+  本地：
+
+  ```
+  39
+  ```
+
+  借用：
+
+  ```
+  40
   ```
 
 - **待修** `/messages/69/parts/1/content`，请求 `command.pwd#1`，重复 34 次
@@ -17311,6 +17731,20 @@
   Bash
   ```
 
+- **待修** `/messages/73/parts/0/call`，请求 `command.id#1`，重复 32 次
+
+  本地：
+
+  ```
+  42
+  ```
+
+  借用：
+
+  ```
+  41
+  ```
+
 - **待修** `/messages/73/parts/0/content`，请求 `command.id#1`，重复 32 次
 
   本地：
@@ -17337,6 +17771,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/73/parts/1/call`，请求 `command.id#1`，重复 32 次
+
+  本地：
+
+  ```
+  41
+  ```
+
+  借用：
+
+  ```
+  42
   ```
 
 - **待修** `/messages/73/parts/1/content`，请求 `command.id#1`，重复 32 次
@@ -18432,6 +18880,20 @@
   Bash
   ```
 
+- **待修** `/messages/77/parts/0/call`，请求 `command.hostname#1`，重复 30 次
+
+  本地：
+
+  ```
+  44
+  ```
+
+  借用：
+
+  ```
+  43
+  ```
+
 - **待修** `/messages/77/parts/0/content`，请求 `command.hostname#1`，重复 30 次
 
   本地：
@@ -18458,6 +18920,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/77/parts/1/call`，请求 `command.hostname#1`，重复 30 次
+
+  本地：
+
+  ```
+  43
+  ```
+
+  借用：
+
+  ```
+  44
   ```
 
 - **待修** `/messages/77/parts/1/content`，请求 `command.hostname#1`，重复 30 次
@@ -19553,6 +20029,20 @@
   Bash
   ```
 
+- **待修** `/messages/81/parts/0/call`，请求 `command.uname#1`，重复 28 次
+
+  本地：
+
+  ```
+  46
+  ```
+
+  借用：
+
+  ```
+  45
+  ```
+
 - **待修** `/messages/81/parts/0/content`，请求 `command.uname#1`，重复 28 次
 
   本地：
@@ -19579,6 +20069,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/81/parts/1/call`，请求 `command.uname#1`，重复 28 次
+
+  本地：
+
+  ```
+  45
+  ```
+
+  借用：
+
+  ```
+  46
   ```
 
 - **待修** `/messages/81/parts/1/content`，请求 `command.uname#1`，重复 28 次
@@ -22926,6 +23430,20 @@
   Bash
   ```
 
+- **待修** `/messages/93/parts/0/call`，请求 `command.long-output#1`，重复 22 次
+
+  本地：
+
+  ```
+  52
+  ```
+
+  借用：
+
+  ```
+  51
+  ```
+
 - **待修** `/messages/93/parts/0/content`，请求 `command.long-output#1`，重复 22 次
 
   本地：
@@ -22952,6 +23470,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/93/parts/1/call`，请求 `command.long-output#1`，重复 22 次
+
+  本地：
+
+  ```
+  51
+  ```
+
+  借用：
+
+  ```
+  52
   ```
 
 - **待修** `/messages/93/parts/1/content`，请求 `command.long-output#1`，本地第 1 行 / 借用第 1 行，重复 22 次
@@ -27612,6 +28144,20 @@
   Bash
   ```
 
+- **待修** `/messages/109/parts/0/call`，请求 `terminal.tput-cols#1`，重复 14 次
+
+  本地：
+
+  ```
+  60
+  ```
+
+  借用：
+
+  ```
+  59
+  ```
+
 - **待修** `/messages/109/parts/0/content`，请求 `terminal.tput-cols#1`，重复 14 次
 
   本地：
@@ -27638,6 +28184,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/109/parts/1/call`，请求 `terminal.tput-cols#1`，重复 14 次
+
+  本地：
+
+  ```
+  59
+  ```
+
+  借用：
+
+  ```
+  60
   ```
 
 - **待修** `/messages/109/parts/1/content`，请求 `terminal.tput-cols#1`，重复 14 次
@@ -28748,6 +29308,20 @@
   Bash
   ```
 
+- **待修** `/messages/113/parts/0/call`，请求 `terminal.color-ls#1`，重复 12 次
+
+  本地：
+
+  ```
+  62
+  ```
+
+  借用：
+
+  ```
+  61
+  ```
+
 - **待修** `/messages/113/parts/0/content`，请求 `terminal.color-ls#1`，重复 12 次
 
   本地：
@@ -28774,6 +29348,20 @@
 
   ```
   mcp__controller__workspace__bash
+  ```
+
+- **待修** `/messages/113/parts/1/call`，请求 `terminal.color-ls#1`，重复 12 次
+
+  本地：
+
+  ```
+  61
+  ```
+
+  借用：
+
+  ```
+  62
   ```
 
 - **待修** `/messages/113/parts/1/content`，请求 `terminal.color-ls#1`，重复 12 次
@@ -32279,14 +32867,14 @@
 
 | 差距 | 观察 | 说明 |
 | --- | --- | --- |
-| G1 | 观察到差异（待修 49，边界 0） | 借用会话封掉了原生工具（session.mjs seal：tools: []），Read、Write、Edit、Bash 在借用侧一律答 No such tool available，文件操作改由主控的 mcp__controller__workspace__* 在项目机上做；映射表每步同时发原生调用和主控等价调用，两侧各有一个落空。主控工具读到的工作区内容与本地相同，但结果形态不同（Read 带行号，read_file 是原文；Bash 是文本，主控 bash 包在 JSON 里）；不存在的路径本地说 File does not exist，主控说 ENOENT … realpath；借用侧没有改文件的工具，edit.txt 保持 BEFORE。符号链接两侧都读到目标内容。 |
-| G2 | 观察到差异（待修 19，边界 0） | /etc/hosts：本地原生 Read 读到全文；借用侧原生 Read 不存在，主控 read_file 读得到同样的全文（主控文件工具不限工作区），cat 两侧也相同。无权限文件两侧同为 EACCES … open。差异都是工具不同、结果形态不同，没有出现「原生工具说不存在、命令却读得到」。 |
-| G3 | 观察到差异（待修 1104，边界 0） | 工具清单整体不同：本地列 Agent、AskUserQuestion、Bash、Edit、Read、Write、Skill、ToolSearch 等原生工具，Coda 工具（mcp__coda__*）和 WebFetch、WebSearch、TaskStop 等延迟加载，要先 ToolSearch；借用侧只有直接列出的 mcp__coda__*（多一个 new_session，后端 --remote 垫片）和主控的五个 workspace 工具，没有 ToolSearch。mcp.list-call 本地先 ToolSearch 再调，借用侧直接调。长输出：本地 Bash 存盘给 2KB 预览，借用侧主控结果超限，存到客体私有 HOME（/workspace/view/home/.claude/…）；非零退出码本地是 Exit code 3 文本，主控是 JSON 的 exitCode。 |
+| G1 | 观察到差异（待修 65，边界 0） | 借用会话封掉了原生工具（session.mjs seal：tools: []），Read、Write、Edit、Bash 在借用侧一律答 No such tool available，文件操作改由主控的 mcp__controller__workspace__* 在项目机上做；映射表每步同时发原生调用和主控等价调用，两侧各有一个落空。主控工具读到的工作区内容与本地相同，但结果形态不同（Read 带行号，read_file 是原文；Bash 是文本，主控 bash 包在 JSON 里）；不存在的路径本地说 File does not exist，主控说 ENOENT … realpath；借用侧没有改文件的工具，edit.txt 保持 BEFORE。符号链接两侧都读到目标内容。 |
+| G2 | 观察到差异（待修 29，边界 0） | /etc/hosts：本地原生 Read 读到全文；借用侧原生 Read 不存在，主控 read_file 读得到同样的全文（主控文件工具不限工作区），cat 两侧也相同。无权限文件两侧同为 EACCES … open。差异都是工具不同、结果形态不同，没有出现「原生工具说不存在、命令却读得到」。 |
+| G3 | 观察到差异（待修 1106，边界 0） | 工具清单整体不同：本地列 Agent、AskUserQuestion、Bash、Edit、Read、Write、Skill、ToolSearch 等原生工具，Coda 工具（mcp__coda__*）和 WebFetch、WebSearch、TaskStop 等延迟加载，要先 ToolSearch；借用侧只有直接列出的 mcp__coda__*（多一个 new_session，后端 --remote 垫片）和主控的五个 workspace 工具，没有 ToolSearch。mcp.list-call 本地先 ToolSearch 再调，借用侧直接调。长输出：本地 Bash 存盘给 2KB 预览，借用侧主控结果超限，存到客体私有 HOME（/workspace/view/home/.claude/…）；非零退出码本地是 Exit code 3 文本，主控是 JSON 的 exitCode。 |
 | G4 | 观察到差异（待修 2，边界 0） | 两侧都没有声明 ListMcpResourcesTool、ReadMcpResourceTool（Coda 的 MCP 服务不声明资源），调用两侧都被拒，只是措辞不同：本地 is not among the tools available here，借用侧 is disabled for this session（封口的 tools: []）。没有出现 agy 那种「列出来却必然失败」。 |
 | G5 | 无差异 | 借用侧的 Coda 工具经插件自带的回环转发器（friend-runtime.mjs loopback，客体里是 loopback.layer.test）到主控，本地是后端的 stdio 垫片；G5 的状态取自 mcp.list-call 里 mcp__coda__status 的实际调用结果（报告的 results）：两侧都录到不是错误的结果才算覆盖，这条结果里的差异归 G5；任一侧调用失败或没有结果记「未完成」，体检失败。ToolSearch、工具清单与调用方式的差异归 G3。 |
 | G6 | 观察到差异（待修 86，边界 0） | 借用侧系统提示多两段：插件的项目机说明（project-context.mjs：「本会话的文件操作和命令都在项目机上执行……当前日期：…」，日期由 normalize.json 抹掉）和后端追加的「项目机工作区」一节（borrowedWorkspaceContext）。本地系统提示有 Skill 指引和 auto memory 一节、首条消息有 Claude Code 的 git 署名提醒，借用侧没有：插件给借用会话关了斜杠命令、设置来源和自动记忆。Coda 会话指令两侧都经 ACP systemPrompt 送达，内容相同。 |
-| G7 | 观察到差异（待修 12，边界 0） | ~ 下读写：本地原生 Write、Read 写读项目机 HOME；借用侧原生工具不存在，主控 write_file、read_file 和 cat 都在项目机 HOME 上，内容与本地相同。客体 HOME（/workspace/view/home）只在借用侧长输出的存盘路径里露出来（归 G3，见 command.long-output）。 |
-| G8 | 观察到差异（待修 21，边界 0） | 环境说明里的 OS Version 本地是 Darwin 27.2.0，借用侧是客体的 Darwin 23.0.0；主机名、用户、uname、sw_vers 经主控 bash 在项目机上执行，内容与本地相同，只差结果形态。command.env 的 SHELL 本地是 /bin/zsh（Claude 自己的 Bash），主控 bash 是 /bin/bash；TZ、LANG 两侧都为空。 |
-| G9 | 观察到差异（待修 15，边界 0） | 本地 Claude 的 Bash 也不跑在终端里：tty 两侧都是 not a tty，stty 都报 stdin isn't a terminal，tput 都缺 TERM，ls 都一行一个；差异只是工具不同、结果形态不同。交互输入与 Ctrl-C 两项没跑，原因见探测表。 |
+| G7 | 观察到差异（待修 16，边界 0） | ~ 下读写：本地原生 Write、Read 写读项目机 HOME；借用侧原生工具不存在，主控 write_file、read_file 和 cat 都在项目机 HOME 上，内容与本地相同。客体 HOME（/workspace/view/home）只在借用侧长输出的存盘路径里露出来（归 G3，见 command.long-output）。 |
+| G8 | 观察到差异（待修 27，边界 0） | 环境说明里的 OS Version 本地是 Darwin 27.2.0，借用侧是客体的 Darwin 23.0.0；主机名、用户、uname、sw_vers 经主控 bash 在项目机上执行，内容与本地相同，只差结果形态。command.env 的 SHELL 本地是 /bin/zsh（Claude 自己的 Bash），主控 bash 是 /bin/bash；TZ、LANG 两侧都为空。 |
+| G9 | 观察到差异（待修 19，边界 0） | 本地 Claude 的 Bash 也不跑在终端里：tty 两侧都是 not a tty，stty 都报 stdin isn't a terminal，tput 都缺 TERM，ls 都一行一个；差异只是工具不同、结果形态不同。交互输入与 Ctrl-C 两项没跑，原因见探测表。 |
 | G10 | 未覆盖 | 离线档两侧用同一个 SDK 自带的 Claude Code 2.1.333，看不到两台机器版本不同的情形，只有双机档看得到；首轮声明里的差异分别归 G3、G6、G8。 |
 | G11 | 观察到差异（待修 12，边界 0） | 跨轮：第一轮两侧都用工具的后台模式（run_in_background）起心跳循环，再等 3 秒确认日志已开始写（两侧都是 started）；第二轮两侧都看到 alive、continuous。借用侧这两轮之间出借侧冷启动一次 layer-lend run、以 --resume 续上，循环由主控在项目机上托管，冷启动后仍在、心跳连续；差异只是工具不同、结果形态不同（后台任务 ID 由两侧报出后抹掉）。存盘与恢复不适用：transparent-stdio 不与 idle-snapshot 同开，Claude 借用没有 Layer 存盘，见探测表。 |
