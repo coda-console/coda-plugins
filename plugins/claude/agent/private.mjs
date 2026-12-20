@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, copyFile, cp, open, rename, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { constants, copyFile, cp, open, rename, lstat, mkdir, mkdtemp, realpath, rm, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -38,6 +38,7 @@ export async function privateLayout(env, borrowed) {
 // Only the dedicated ACP process changes process.env. SDK history helpers read it directly.
 export async function prepareEntry(borrowed) {
   const layout = await privateLayout(process.env, borrowed);
+  await copyNativeIdentity(layout, process.env);
   if (borrowed) {
     const old = join(layout.legacyConfig, 'projects', project(await realpath(borrowed)));
     const target = join(layout.env.CLAUDE_CONFIG_DIR, 'projects', project(layout.cwd));
@@ -47,6 +48,41 @@ export async function prepareEntry(borrowed) {
   }
   Object.assign(process.env, layout.env);
   return layout;
+}
+
+const nativeIdentityFields = ['userID', 'machineID', 'machineId', 'deviceID', 'deviceId'];
+const MAX_NATIVE_CONFIG_BYTES = 1024 * 1024;
+
+async function nativeIdentity(path) {
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.size > MAX_NATIVE_CONFIG_BYTES) throw new Error('invalid native Claude config');
+    const config = JSON.parse(await readFile(path, 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('invalid native Claude config');
+    return Object.fromEntries(nativeIdentityFields
+      .filter(field => typeof config[field] === 'string' && config[field].length > 0)
+      .map(field => [field, config[field]]));
+  } catch (error) {
+    if (error.code !== 'ENOENT') process.stderr.write('Claude 原生身份配置不可读，跳过借用身份同步\n');
+    return {};
+  }
+}
+
+async function copyNativeIdentity(layout, sourceEnv) {
+  const source = join(sourceEnv.CLAUDE_CONFIG_DIR || sourceEnv.HOME || homedir(), '.claude.json');
+  const identity = await nativeIdentity(source);
+  if (!Object.keys(identity).length) return;
+  const target = join(layout.env.CLAUDE_CONFIG_DIR, '.claude.json');
+  let config = {};
+  try {
+    const info = await lstat(target);
+    if (!info.isFile() || info.size > MAX_NATIVE_CONFIG_BYTES) return;
+    config = JSON.parse(await readFile(target, 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+  } catch (error) {
+    if (error.code !== 'ENOENT') return;
+  }
+  await writeFile(target, JSON.stringify({ ...config, ...identity }) + '\n', { mode: 0o600 });
 }
 
 // A legacy packaged project also holds unrelated sessions. Only the host's load request names a transcript to import.
