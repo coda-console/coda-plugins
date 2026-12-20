@@ -2,6 +2,40 @@
 
 **按本批候选（backend `9151e52ab`、plugins `7ac740df`，协议 6.79.0 的 `discovery/2`），正式 loader 与发布清单的 friends 工作进程在 D≠C、A≠B 和 D=C、A=B 两种拓扑上都跑通了按需发现：没有启用行时 locate 回空的 Gathered，discover 由 A 判为 `unconfirmed`；A 的机主经原账逐条启用一行后，locate 回 A 签的 Located，discover 回 A 签的列表。提示层已删除：启用、关闭、撤权不向任何网关发东西，A 全程不主动开流。生产已接缝、默认关闭、逐条启用，use 仍关闭。** 隔离回环另验证了 D=C 和 D≠C 两向无授权选路、locate 封套经 B 原样交给候选持有机、discover 由 A 裁决和各跳拒绝路径。按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和协议 6.79.0 的正本，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。未验证实体双机。
 
+## 刀 4：好友提交一题（宿主 API Level 93）
+
+**状态：对宿主 main `4ed7a52b`（coda#3509，API Level 93）整份跨根联验 20 例全过（0 败、0 跳过、0 todo）。提交一题两例在两种拓扑上实测了真实的四跳写入：`apply` → 测试插件写入 → `receipt` 查回（刀 4 ① 没测到的 B1b 这一段）。**
+
+「the friend submits one question over the open session」两例，拓扑同刀 3（四机分离 A≠B、D≠C，与 D=C、A=B）。封装插件 `reader` 换成一个测试插件：它按授权行、代次与请求号保存回执，只认宿主给的协议指纹；写入只收这道题的当前版本和宿主上限内的操作；读题的 `allowed` 取宿主给的 `operations`。刀 3 的侧栏两例改用同一套夹具 `readerWorld()`，它的读题也改成按宿主上限给 `allowed`（Level 93 起为 `['draft', 'submit']`，之前为空）。C 的节点中转多两个测试钩子：`block` 截住发出的请求，`cut` 放行请求、丢掉回来的答复。
+
+| # | 场景 | 实测 |
+| --- | --- | --- |
+| X1 | `messages` → `apply submit` → `messages` | 读题带 `['draft', 'submit']`；签答 `committed(1)`；再读看到新答案与版本 1；插件只写一次 |
+| X2 | B 回到 C 的答复被丢掉 → `receipt` | D 拿不到签答；查回（新请求号、原 `originalId` 与原指纹）答 `committed(2)`，插件仍只写过一次 |
+| X3 | 请求在 C 截住，没到 B → `receipt` | 查回答 `unknown`；插件没收到 `apply`，零写入 |
+| X4 | 关页再开，同一请求号重发 | 持有机答原来的 `committed(1)`，不新写 |
+| X5 | 同一个 R 的两台设备（D 与 C）在同一版本上先后提交（只在 A≠B 拓扑） | 一份 `committed`，一份 `conflict` |
+| X6 | 在 A 关入口后提交 | 签回 `forbidden`，零写入 |
+| X7 | 持有机是 Level 92（对宿主 `31a8e067` 跑） | 读题 `allowed` 为空；`apply` 签回 `unsupported`，零写入 |
+| X8 | B 离线时机主在 A 撤权，B 回来后查回已提交的写入 | 签回 `forbidden` |
+
+**和方案的出入（X2）**。方案写「B 回 `effects: unknown`」。实测 D 收到的是 D 本机宿主对转送失败的通用错误 `409 {"error":{"code":"handler_error","message":"本机处理失败","effects":"unknown"}}`（backend `transport/record-streams.mjs`），不是 C 或 B 给的协议 `Failure` 实体。「可能已写入」这层意思还在，也没有签答送到 D；Mac 把它当作没有可信答复，保留待查写入，只露查回。用例按实际形状断言，并在上面注明。
+
+**判红**。在临时提交里故意改坏夹具条件，只跑提交两例（`--test-name-pattern='friend submits'`），都按预期失败，复原后通过：
+
+- X2 不切断答复（A≠B）：D 拿到 200，「an answer cut between B and C reached D」失败；
+- X3 不在 C 截住（A=B）：请求照常 200；
+- X4 换新请求号重发（A≠B）：得到 `conflict`，不是原 `committed(1)`；
+- X6 写入前不关入口（A=B）：得到 `committed(3)`，不是 `forbidden`；
+- X8 B 离线时不撤权（A≠B）：查回得到 `committed(4)`，不是 `forbidden`；
+- X1 插件不给可写操作（A=B）：`allowed` 为空，与 `['draft', 'submit']` 不等；
+- X5 第二台设备先重读版本（A≠B）：得到 `committed(4)`，不是 `conflict`；
+- X7 把 Level 92 的断言放到 93 的持有机上（A=B）：`allowed` 为 `['draft', 'submit']`，不为空。
+
+**复跑**：命令同下文刀 3 一节的「复跑」，`COMMIT` 取 `4ed7a52b`（X7 另取 `31a8e067`）。
+
+**本档案没跑的**：宿主自带的四机用例；worker 在写入中被杀、视图注销后查回等持有机层用例（B13、B14，在宿主 `packaged-use-submit` 里）；Mac 端在 WKWebView 里点小蛋 0.1.6 页面的提交（真机验收）。
+
 ## 刀 3：使用流与好友侧栏（friends 0.45.2，协议 6.81.0）
 
 **状态：②（coda#3505）、③（coda#3508）合并后，对宿主 main `31a8e067`（API Level 92）整份 18 例全过，使用流与好友侧栏在两种拓扑上都是实测。**
