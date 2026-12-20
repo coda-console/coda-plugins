@@ -43,10 +43,10 @@ function checkInstructions(t, body, environment) {
   t.diagnostic(sent.match(/命令在[^。]+。/)[0]);
 }
 
-async function fixture(t, environment, backend) {
+export async function fixture(t, environment, backend) {
   const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const project = backend ? await backendProject(t, root, backend) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
+  const project = backend?.claude ? await claudeProject(t) : backend ? await backendProject(t, root, backend) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
   if (environment) {
     // Add the new handshake metadata without changing the shared legacy provider.
     const url = project.url;
@@ -90,7 +90,8 @@ async function fixture(t, environment, backend) {
       }
     }
     let next = 0;
-    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message,
+      ...(project.handshake ? { params: project.handshake(message.method, message.params) } : {}) }) + '\n');
     async function ask(method, params) {
       const id = ++next;
       send({ id, method, params });
@@ -103,7 +104,7 @@ async function fixture(t, environment, backend) {
   return { start, root, directory, path, sha256, project };
 }
 
-async function server(t, respond, root) {
+export async function server(t, respond, root) {
   let model;
   if (root) {
     const openssl = (...args) => execFileSync('openssl', args, { cwd: root, stdio: 'pipe' });
@@ -118,6 +119,27 @@ async function server(t, respond, root) {
   await once(model, 'listening');
   t.after(() => { model.closeAllConnections(); model.close(); });
   return '127.0.0.1:' + model.address().port;
+}
+
+async function claudeProject(t) {
+  const project = await fakeProject(t, { 'README.md': 'synthetic\n', 'src/index.js': 'export default 1\n' });
+  const callback = await server(t, async (request, response) => {
+    const body = await text(request);
+    if (request.method !== 'POST') return response.writeHead(405).end();
+    const { id, method, params } = JSON.parse(body);
+    if (request.url !== '/') {
+      const upstream = await fetch(project.url + request.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      const answer = await upstream.json().catch(() => null);
+      if (method === 'initialize' && answer?.result)
+        answer.result._meta = { coda: { projectEnvironment: { root: '/private/tmp/claude-lend-repo', platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' } } };
+      return answer ? response.writeHead(upstream.status, { 'content-type': 'application/json' }).end(JSON.stringify(answer)) : response.writeHead(upstream.status).end();
+    }
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'controller', version: '1' } }
+      : method === 'tools/list' ? { tools: [] } : {};
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  project.callback = 'http://' + callback;
+  return project;
 }
 
 const codexOptions = {
@@ -541,14 +563,14 @@ test('Codex reports a rejected token refresh without masking it as missing login
   assert.match(error.message, /服务端拒绝刷新.*refresh_token_expired.*出借机重新登录/);
 });
 
-async function gemini(t, f, calls) {
+async function gemini(t, f, calls, options = {}) {
   const bodies = [], results = [];
   const proxy = await server(t, async (req, res) => {
     const body = JSON.parse(await text(req));
     bodies.push(body);
     const parts = body.contents?.at(-1)?.parts ?? [];
     results.push(...parts.filter(p => p.functionResponse).map(p => p.functionResponse.response));
-    const call = body.tools?.some(tool => tool.functionDeclarations?.length) && calls.shift();
+    const call = calls.length && calls.shift();
     const reply = call ? { functionCall: call } : { text: 'OFFLINE' };
     const answer = { candidates: [{ content: { role: 'model', parts: [reply] }, finishReason: 'STOP', index: 0 }],
       usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }, modelVersion: 'fake' };
@@ -556,22 +578,57 @@ async function gemini(t, f, calls) {
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
   }, f.root);
-  return { connect: await agy(f, proxy, true), bodies, results };
+  return { connect: await agy(f, proxy, true, options), bodies, results };
 }
 
-for (const rtt of latencies) test(`Antigravity lend latency RTT ${rtt} ms`, {
+for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravity lend latency ${whole ? 'whole' : 'workspace'} RTT ${rtt} ms`, {
   skip: options.skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND'
     || !process.env.CODA_TEST_AGY && '需要 CODA_TEST_AGY',
-  todo: rtt === 1000 && '串行文件回调，session/new 用时 36.4 s，session/prompt 未在 lend-e2e 的 60 s 总预算内完成',
+  todo: rtt === 1000 && process.env.LEND_E2E_BACKEND_GROUP === 'after'
+    && '修复后实测整机 60.1 s 在 session/new 前超时、检出 60.1 s 在 session/new 37.5 s 后未完成，保留高延迟关卡；旧基线 36.4 s',
   timeout: rtt === 3000 ? 300_000 : options.timeout,
 }, async t => {
-  const f = await fixture(t, undefined, { rtt });
-  const { connect, results } = await gemini(t, f, [
+  const f = await fixture(t, undefined, { rtt, whole });
+  const parentGit = join(f.project.checkout, '..', '.git');
+  const stat = path => ({ name: 'call_mcp_tool', args: { ServerName: 'coda.workspace-files', ToolName: 'files__stat', Arguments: { path } } });
+  const calls = [
+    ...!whole ? [stat(join(f.root, 'outside.txt'))] : [],
+    stat(join(f.project.checkout, '.hg')),
+    stat(parentGit),
     { name: 'run_command', args: { CommandLine: markerCommand, toolSummary: 'Read marker', WaitMsBeforeAsync: 5000 } },
-  ]);
+  ];
+  const { connect, bodies, results } = await gemini(t, f, calls, { requestProjectRoot: whole });
   await connect();
-  assert.equal(results.length, 1);
-  assert.match(JSON.stringify(results[0]), /CONTROLLER_SEARCH_42/);
+  const observed = JSON.stringify({ bodies, results });
+  assert.match(observed, new RegExp(f.project.marker));
+  if (process.env.LEND_E2E_BACKEND_GROUP === 'after' && f.project.metrics.fixture !== 'legacy') {
+    const reads = f.project.metrics.openingFileCalls;
+    const parsed = call => {
+      const outer = JSON.parse(call.result.body);
+      const content = outer.result?.content?.[0]?.text;
+      return content ? JSON.parse(content) : outer.result;
+    };
+    const config = reads.find(call => call.name === 'files__read' && call.path.endsWith('.codeium.yaml'));
+    assert.ok(config, 'agy 打开期间没有读取 .codeium.yaml');
+    assert.match(Buffer.from(parsed(config).data, 'base64').toString(), new RegExp(f.project.configMarker));
+    const git = reads.find(call => call.path.endsWith('.git') || call.path.endsWith('.git/HEAD'));
+    const parentGit = reads.find(call => (call.path.endsWith('/.git') || call.path.endsWith('/.git/HEAD'))
+      && !call.path.includes('/checkout/.git'));
+    const hg = reads.find(call => call.path.endsWith('.hg'));
+    assert.ok(hg, 'agy 打开期间没有探测项目内 .hg');
+    if (whole) {
+      assert.ok(git, 'agy 打开期间没有探测 .git');
+      assert.notEqual(parsed(git).error, 'EACCES');
+    }
+    else if (parentGit) assert.equal(parsed(parentGit).error, 'EACCES');
+    assert.equal(parsed(hg).error, 'ENOENT');
+    const executed = f.project.metrics.preparation?.executed;
+    assert.deepEqual(executed, { write: 0, process: 0, approval: 0 });
+  }
+  const records = await Promise.all((await readdir(join(f.directory, 'nocturne'))).map(async layer =>
+    JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')))));
+  const scopes = records.map(record => record.projectEnvironment?.fileScope).filter(Boolean);
+  assert.equal(whole ? scopes.includes('project-root') : scopes.length === 0, true);
 });
 
 test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
@@ -652,7 +709,7 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server[ _-]restart|turn_aborted|服务重启/i);
 });
 
-async function agy(f, proxy, gemini) {
+async function agy(f, proxy, gemini, { requestProjectRoot = false } = {}) {
   const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'ca.pem');
   if (!gemini) await writeFile(tlsRoots, '');
   await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
@@ -663,7 +720,8 @@ async function agy(f, proxy, gemini) {
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
     ...resolveLayer().path === f.path ? {} : layerFixture(f.path, f.sha256),
-    CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login });
+    CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login,
+    ...requestProjectRoot && { CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: '1' } });
 }
 
 test('Antigravity login mode fetches the virtual token without creating a guest file', options, async t => {

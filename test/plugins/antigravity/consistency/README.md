@@ -44,6 +44,8 @@
 
 ## 运行
 
+资源长会话体检与 Claude 共用 `../../lend-resource-probes.mjs`，由 `test/plugins/lend-resource.test.mjs` 串行驱动。它跨 301 轮累计执行 301 次命令，轮间等待并恢复空闲快照，检查资源错误、峰值余量、`nocturne verify`，并只报告非 shell 规则命中的 `remote-spawn`。设置 `LEND_E2E_OLD_RELEASE` 可运行旧制品的回归失败检查。
+
 ```sh
 LEND_E2E_RELEASE=<Nocturne b67a928 或更新的正式包目录> CODA_TEST_NOCTURNE=<nocturne 检出> \
 CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> CODA_TEST_AGY=<agy 1.6.1 可执行文件路径> \

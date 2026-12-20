@@ -8,7 +8,7 @@ import { translateInstructions } from './instructions.mjs';
 import { projectInstructions, runLend } from './lend.mjs';
 
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_ANTIGRAVITY_TEST_PROFILE: given,
-  CODA_ANTIGRAVITY_TEST_LOGIN: token } = process.env;
+  CODA_ANTIGRAVITY_TEST_LOGIN: token, CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: testProjectRoot } = process.env;
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
 const stop = new AbortController();
 for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => stop.abort());
@@ -41,7 +41,7 @@ const profile = given ? JSON.parse(await readFile(given, 'utf8')) : undefined;
 const storage = token ? { tokenFile: token } : undefined;
 let fault;
 const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; },
-  requestProjectRoot: !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
+  requestProjectRoot: testProjectRoot === '1' || !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Set();
 const output = new PassThrough();
