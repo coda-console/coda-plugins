@@ -86,8 +86,7 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   assert.deepEqual(await f.descriptor(), {
     schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot', 'mcp-forward', 'credential-writeback'], idleSnapshot: true,
     harness: { source, executable: '/workspace/view/bin/agy', argv: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
-      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1',
-        TMPDIR: '/workspace/view/tmp' } },
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1' } },
     home: { directories: ['.gemini/config', '.gemini/antigravity-cli'], files: { '.gemini/antigravity-cli/settings.json': '{"disableTelemetry":true}' } },
     view: { directories: ['home/go', 'third_party', 'third_party/go', 'third_party/go/gc'], absent: policy.view.absent },
     exec: { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'EAGAIN' },

@@ -109,7 +109,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 ### 在 Nocturne 里出借
 
-在 Apple Silicon Mac 上，Antigravity 1.22.9 只用插件钉住的平台包 `@coda-console/nocturne-darwin-arm64@2.0.0`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型。制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
+在 Apple Silicon Mac 上，Antigravity 1.22.10 只用插件钉住的平台包 `@coda-console/nocturne-darwin-arm64@2.0.0`。客体的 `HOME` 和 `TMPDIR` 沿用 Nocturne 的默认值，临时文件写入私有 HOME 下的 `.tmp`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型。制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
 
 兼容预检失败时，目录发布 `installed: false`，在 `readiness.catalog.reason` 写明原因。隔离入口收到首个初始化或打开会话的请求后预检，失败时用原请求 ID 返回同一原因和 ACP 错误码 `-32603`。
 
