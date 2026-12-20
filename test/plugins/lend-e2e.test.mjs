@@ -541,7 +541,7 @@ test('Codex reports a rejected token refresh without masking it as missing login
   assert.match(error.message, /服务端拒绝刷新.*refresh_token_expired.*出借机重新登录/);
 });
 
-async function gemini(t, f, calls) {
+async function gemini(t, f, calls, options = {}) {
   const bodies = [], results = [];
   const proxy = await server(t, async (req, res) => {
     const body = JSON.parse(await text(req));
@@ -556,22 +556,25 @@ async function gemini(t, f, calls) {
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
   }, f.root);
-  return { connect: await agy(f, proxy, true), bodies, results };
+  return { connect: await agy(f, proxy, true, options), bodies, results };
 }
 
-for (const rtt of latencies) test(`Antigravity lend latency RTT ${rtt} ms`, {
+for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravity lend latency ${whole ? 'whole' : 'workspace'} RTT ${rtt} ms`, {
   skip: options.skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND'
     || !process.env.CODA_TEST_AGY && '需要 CODA_TEST_AGY',
   todo: rtt === 1000 && '串行文件回调，session/new 用时 36.4 s，session/prompt 未在 lend-e2e 的 60 s 总预算内完成',
   timeout: rtt === 3000 ? 300_000 : options.timeout,
 }, async t => {
-  const f = await fixture(t, undefined, { rtt });
+  const f = await fixture(t, undefined, { rtt, whole });
   const { connect, results } = await gemini(t, f, [
     { name: 'run_command', args: { CommandLine: markerCommand, toolSummary: 'Read marker', WaitMsBeforeAsync: 5000 } },
-  ]);
+  ], { requestProjectRoot: whole });
   await connect();
   assert.equal(results.length, 1);
   assert.match(JSON.stringify(results[0]), /CONTROLLER_SEARCH_42/);
+  const [layer] = await readdir(join(f.directory, 'nocturne'));
+  const record = JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')));
+  assert.equal(record.projectEnvironment?.fileScope, whole ? 'project-root' : undefined);
 });
 
 test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
@@ -652,7 +655,7 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server[ _-]restart|turn_aborted|服务重启/i);
 });
 
-async function agy(f, proxy, gemini) {
+async function agy(f, proxy, gemini, { requestProjectRoot = false } = {}) {
   const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'ca.pem');
   if (!gemini) await writeFile(tlsRoots, '');
   await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
@@ -663,7 +666,8 @@ async function agy(f, proxy, gemini) {
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
     ...resolveLayer().path === f.path ? {} : layerFixture(f.path, f.sha256),
-    CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login });
+    CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login,
+    ...requestProjectRoot && { CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: '1' } });
 }
 
 test('Antigravity login mode fetches the virtual token without creating a guest file', options, async t => {

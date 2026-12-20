@@ -16,12 +16,13 @@ export async function listen(t, handle) {
 }
 
 // CODA_TEST_CODA_BACKEND points to a Coda backend/ with its dependencies installed.
-export async function backendProject(t, scratch, { git, coda, rtt } = {}) {
+export async function backendProject(t, scratch, { git, coda, rtt, whole = false } = {}) {
   const backend = process.env.CODA_TEST_CODA_BACKEND;
   assert.ok(backend, '需要 CODA_TEST_CODA_BACKEND 指向当前 Coda 的 backend 目录');
   const load = path => import(resolve(backend, 'src', path));
   const { isolatedCallback, isolatedHandshake } = await load('components/session-config/isolated-adapter.mjs');
   const { openRemoteMcp } = await load('components/session-config/remote-mcp.mjs');
+  const { grantAllows } = await load('components/session-config/isolated-grants.mjs');
   const { WorkspaceCommands } = await load('components/session-config/workspace-commands.mjs');
   const { ProcessStart } = await load('adapters/process-start.mjs');
   const { ProcessWatch } = await load('adapters/process-watch.mjs');
@@ -66,13 +67,20 @@ export async function backendProject(t, scratch, { git, coda, rtt } = {}) {
   const liveness = new ProcessWatch({ every: 100 });
   const manager = new WorkspaceCommands({ stateDir: join(scratch, 'commands'), packageRoot: backend,
     start: new ProcessStart({}), clock: new Clock(), liveness });
-  const modes = ['full'];
+  const modes = ['safe', 'manual', 'auto', 'full'];
+  const targetRecord = { id: randomUUID(), owner: 'lender', remoteMcp: true, body: { agent: 'antigravity' } };
+  const target = targetRecord.id;
+  const sameSpace = whole || coda;
+  const binding = { version: 1, mode: 'remote-mcp', agent: 'antigravity', target,
+    provider: sameSpace ? { kind: 'space', machine: 'lender' } : { kind: 'gateway', gateway: randomUUID(), machine: 'lender' },
+    ...sameSpace ? {} : { runtime: { id: target } } };
   const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: 'full',
-    parent: modes, policy: modes, grant: modes, supported: modes, allows: () => true };
-  const bridge = await openRemoteMcp({ binding: { mode: 'remote-mcp' }, participant: 'p', connectionGeneration: 'g',
+    parent: modes, policy: modes, grant: modes, supported: modes,
+    targetRecord, allows: grantAllows({ tools: new Map(), servers: new Map() }, () => null, () => null) };
+  const bridge = await openRemoteMcp({ binding, participant: 'p', connectionGeneration: 'g',
     checkout, env, hostCoda, current: () => state, commands: { manager, threadId: 't1', origin: () => null } });
   t.after(async () => { bridge.close(); await manager.stopForThread('t1', 'test over'); manager.close(); liveness.close(); });
-  if (rtt !== undefined) return latencyProject(t, load, bridge, checkout, rtt);
+  if (rtt !== undefined) return latencyProject(t, load, bridge, checkout, rtt, sameSpace, target);
   let turn;
   const callback = await listen(t, async (request, response) => {
     const server = request.url.slice(1) || undefined;
@@ -85,19 +93,19 @@ export async function backendProject(t, scratch, { git, coda, rtt } = {}) {
   return { checkout, projectId: project?.id, localCoda, callback, handshake, setTurn(id) { turn = id; } };
 }
 
-export const latencies = [0, 1000, ...process.env.LEND_E2E_LATENCY === '3000' ? [3000] : []];
+export const latencies = [0, 400, 1000, ...process.env.LEND_E2E_LATENCY === '3000' ? [3000] : []];
 export const markerCommand = 'echo ran >> executions.txt && cat marker.txt';
 
 // A single isolated child stays alive on the lender. Both MCP callbacks and ACP use
 // runtime-out/in. Core owns the two ledgers, the reconnect decision and cursor replay.
-async function latencyProject(t, load, bridge, checkout, rtt) {
+async function latencyProject(t, load, bridge, checkout, rtt, sameSpace, provider) {
   const { openRuntime } = await load('components/session-config/remote-runtime.mjs');
   const { RuntimeExecutions, executionKey, executionHash } = await load('components/session-config/runtime-executions.mjs');
   const { openEntrance, callbackId } = await load('adapters/isolated-mcp-entrance.mjs');
   const { Clock } = await load('adapters/clock.mjs');
   const { generateIdentity } = await load('domain/accord.mjs');
   const { ProductStore } = await load('storage/product-store.mjs');
-  const provider = randomUUID(), participant = randomUUID(), executionId = randomUUID();
+  const participant = randomUUID(), executionId = randomUUID();
   const key = executionKey(provider, executionId);
   const grant = { id: 'fixture', from: 0, to: Number.MAX_SAFE_INTEGER, limit: 1 };
   function ledger() {
@@ -166,9 +174,10 @@ async function latencyProject(t, load, bridge, checkout, rtt) {
       if (end) running = false;
     });
     const link = await openRuntime({
-      binding: { provider: { kind: 'direct', machine: 'lender' }, target: provider },
+      binding: sameSpace ? { provider: { kind: 'direct', machine: 'lender' }, target: provider }
+        : { provider: { kind: 'gateway', gateway: randomUUID(), machine: 'lender' }, target: provider, runtime: { id: provider } },
       participant, signal: t.signal, clock: new Clock(), executions: borrower, turnId: randomUUID,
-      authorize() {}, report() {}, openMcp: async () => bridge,
+      authorize() {}, toolActive: () => running, report() {}, openMcp: async () => bridge,
       calls: { open(_, stream, { method, headers, body, signal, search }) {
         return fetch(proxy.url + '/' + stream + search, { method, headers, body, signal, duplex: 'half' });
       } },
