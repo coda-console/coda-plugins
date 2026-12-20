@@ -82,13 +82,13 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
   catch (e) { return [`plugins/nocturne/package.json：${e.message}`]; }
   try { artifacts = JSON.parse(readFileSync(join(dir, 'artifacts.json'), 'utf8')); }
   catch (e) { return [`plugins/nocturne/artifacts.json：${e.message}`]; }
-  const expectedPackage = '@coda-console/nocturne-darwin-arm64', expectedVersion = '2.0.1';
+  const expectedPackage = '@coda-console/nocturne-darwin-arm64', expectedVersion = '2.0.2';
   const item = artifacts.schema === 'nocturne-artifacts@1' && artifacts.platforms?.['darwin/arm64'];
   if (!item || item.package !== expectedPackage || item.version !== expectedVersion
     || item.manifestSha256 !== RELEASE.files?.['manifest.json']?.sha256)
     problems.push('plugins/nocturne/artifacts.json：与平台包 release.json 不一致');
   if (manifest.optionalDependencies?.[expectedPackage] !== expectedVersion)
-    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.1');
+    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.2');
   if (JSON.stringify(Object.keys(manifest.optionalDependencies ?? {}).sort()) !== JSON.stringify([expectedPackage]))
     problems.push('plugins/nocturne/package.json：optionalDependencies 只能是 Nocturne darwin/arm64 平台包');
   if (manifest.engines?.coda >= 94) problems.push('plugins/nocturne/package.json：engines.coda 不得要求 94');

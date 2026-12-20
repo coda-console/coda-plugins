@@ -1,6 +1,6 @@
 {
   "name": "@coda-console/nocturne-darwin-arm64",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Nocturne 的 macOS Apple Silicon 签名二进制与发布清单",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
