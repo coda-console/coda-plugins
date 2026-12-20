@@ -3,7 +3,7 @@
   "id": "nocturne",
   "displayName": "Nocturne",
   "description": "Agent 隔离出借的运行器",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "engines": { "coda": 6 },
   "categories": ["开发工具"],
   "contributes": {
