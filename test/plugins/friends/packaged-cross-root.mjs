@@ -27,6 +27,8 @@ const { API_LEVEL, usesRefusal } = await backend('src/components/plugins/plugin-
 // The use stream (cut 3 ②) and the friend sidebar (③, API Level 92) in the archived backend: without them use stays closed.
 const useHost = existsSync(join(archive, 'backend/src/application/packaged-use.mjs'));
 const sidebarHost = useHost && API_LEVEL >= 92;
+// The friend's writes and lookups (cut 4 ①, API Level 93): the holder takes apply and receipt.
+const submitHost = useHost && API_LEVEL >= 93;
 const FULL = 'root-lock-revoke-receipt-view/1';
 const { networkDirectory, nodeCaller } = await backend('src/components/network/node.mjs');
 const { generateIdentity, signCert, signRecord, verifyRecord } = await backend('src/domain/accord.mjs');
@@ -301,9 +303,15 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
     const sender = forward ? { node: m.node, owner: m.id, tags: [space.name] }
       : { node: m.node, ...peer.link ? { link: peer.link } : { entrance: 'friend' } };
     const { authorization, host, ...headers } = req.headers;
+    // Tests may hold a request back before it goes out (`block`), or let it through and drop what comes back (`cut`).
+    if (m.block?.(req.url)) { req.resume(); return res.destroy(); }
+    const cut = m.cut?.(req.url);
     const out = request({ hostname: '127.0.0.1', port: peer.port, method: req.method,
       path: forward ? forward[2] : req.url.slice(prefix.length + peer.ip.length),
-      headers: { ...headers, ...peer.sign(sender) } }, answer => { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); });
+      headers: { ...headers, ...peer.sign(sender) } }, answer => {
+      if (cut) { answer.resume(); answer.on('end', () => res.destroy()); return; }
+      res.writeHead(answer.statusCode, answer.headers); answer.pipe(res);
+    });
     out.on('error', () => res.destroy());
     res.on('close', () => out.destroy());
     req.pipe(out);
@@ -1933,24 +1941,27 @@ import { appendFileSync } from 'node:fs';
 export function activate(coda) {
   const log = name => appendFileSync(coda.plugin.state + '/' + name, 'x');
   coda.views.register('side', { open() { log('side-opened'); } });
-  coda.views.register('restricted', { open() { log('restricted-opened'); }, transact(input) {
+  coda.views.register('restricted', { open() { log('restricted-opened'); }, transact(input, scope) {
     if (input.action !== 'messages') return { error: 'unsupported' };
     log('reads');
-    return { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题', allowed: [] }] } };
+    return { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题', allowed: scope.operations.slice() }] } };
   } });
 }`;
-const QUESTION = { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题', allowed: [] }] } };
+// The question as the host bounds it: from Level 93 both operations, none before.
+const QUESTION = { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题',
+  allowed: submitHost ? ['draft', 'submit'] : [] }] } };
 
-for (const split of [true, false])
-test('production loader: the friend sidebar over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C'),
-  { skip: !sidebarHost && 'the archived host has no friend sidebar (API Level 92)' }, async t => {
+// A holder A whose packaged agent's plugin `reader` (its module `module`) is bound to a branch of a repository on A and runs in its
+// registered baseline worker, one row of R's enabled through A's management path, R's session under it, and R's use requests sent at D
+// (or C) and carried over C and B as they are. `w.generation` is the row's entry as last enabled.
+async function readerWorld(t, split, module) {
   const { a, b, c, d, r, p, hostKind, facts } = await holders(t, split, { runtime: holderPlugins.runtime });
   const repo = await repository(t);
   await repo.commit({
     'reader/package.json': pluginManifest('reader', { packagedAgents: holderPlugins.reader.manifest.contributes.packagedAgents,
       views: [{ id: 'side', title: '标注', entry: 'view/index.html', in: ['side'] }, { id: 'restricted', title: '我的标注', entry: 'restricted/index.html' }] },
     { main: 'main.mjs' }),
-    'reader/main.mjs': READER, 'reader/view/index.html': '<p>side</p>\n', 'reader/restricted/index.html': PAGE_HTML,
+    'reader/main.mjs': module, 'reader/view/index.html': '<p>side</p>\n', 'reader/restricted/index.html': PAGE_HTML,
     'reader/restricted/app.js': PAGE_JS, 'reader/restricted/app.css': PAGE_CSS, 'reader/restricted/unused.js': UNUSED,
   });
   await a.service.plugins.install('reader', { source: { kind: 'local', root: realpathSync(repo.dir), path: 'reader', ref: 'refs/heads/main' } });
@@ -1973,27 +1984,27 @@ test('production loader: the friend sidebar over the open session' + (split ? ',
   const ledger = a.service.accessGrants, managePath = streamPath({ kind: hostKind, id: a.id }, 'manage');
   const manage = enabled => signedPost(a, managePath, codec.canonical({ v: 1, profile: DISCOVERY, grantId: grant.id,
     expectedRevision: ledger.revision, enabled, ...enabled && { receiver: facts.receiver, provider: facts.provider } }), p);
-  let { generation } = await json(await manage(true));
+  const w = { generation: (await json(await manage(true))).generation };
   const { threadId, answered } = personSession(a, { projectId, rootPath, person: r });
   answered('这一段讲什么', '讲的是开端');
 
   // Use requests R signs for A, sent at D's entrance and carried over C and B as they are.
-  const usePath = streamPath({ kind: hostKind, id: d.id }, 'start-use');
-  const post = async command => {
+  // `from`: the device R sends it at (D, or C as a second device of R's); `requestId`: one taken again, for what the holder does with it.
+  const post = async (command, { from = d, requestId = randomUUID() } = {}) => {
     const iat = Date.now();
-    const value = { ...vectors.discover, profile: FULL, r: r.author, p: p.author, roundId: c.roundId, d: d.key, c: c.key, b: b.key,
-      audience: a.key, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000,
-      command: { grantId: grant.id, generation, body: {}, ...command } };
+    const value = { ...vectors.discover, profile: FULL, r: r.author, p: p.author, roundId: c.roundId, d: from.key, c: c.key, b: b.key,
+      audience: a.key, requestId, proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000,
+      command: { grantId: grant.id, generation: w.generation, body: {}, ...command } };
     value.sig = sign(null, codec.signingBytes('Request', value), r.privateKey).toString('hex');
-    const response = await signedPost(d, usePath, codec.canonical(value), r);
+    const response = await signedPost(from, streamPath({ kind: hostKind, id: from.id }, 'start-use'), codec.canonical(value), r);
     return { value, status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
   };
-  const use = async command => {
-    const { value, status, bytes } = await post(command);
+  const use = async (command, options) => {
+    const { value, status, bytes } = await post(command, options);
     assert.equal(status, 200, bytes.toString());
     const reply = codec.decode('Reply', bytes);
     codec.checkReply(reply, value, Date.now());
-    assert.deepEqual([reply.profile, reply.audience, reply.generation], [FULL, a.key, generation]);
+    assert.deepEqual([reply.profile, reply.audience, reply.generation], [FULL, a.key, w.generation]);
     return reply.result;
   };
   const state = a.service.plugins.stateDir('reader');
@@ -2003,6 +2014,15 @@ test('production loader: the friend sidebar over the open session' + (split ? ',
   const at = instanceId => ({ threadId, viewId: 'restricted', instanceId });
   const scan = view => signedPost(a, `/v1/plugins/reader/views/${view}/instances`, JSON.stringify({ context: { session: threadId } }), r);
 
+  return Object.assign(w, { a, b, c, d, r, p, hostKind, facts, grant, ledger, manage, json, threadId, answered, post, use, state, count,
+    pluginHost, friendPages, at, scan });
+}
+
+for (const split of [true, false])
+test('production loader: the friend sidebar over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C'),
+  { skip: !sidebarHost && 'the archived host has no friend sidebar (API Level 92)' }, async t => {
+  const w = await readerWorld(t, split, READER);
+  const { a, r, grant, ledger, manage, json, threadId, post, use, count, pluginHost, friendPages, at, scan } = w;
   // Case 1: beside the session the friend is offered the one view that takes transactions; the guests' side panel is no friend's page.
   assert.deepEqual((await use({ action: 'open', threadId })).data.views, [{ viewId: 'restricted', title: '我的标注' }]);
   assert.deepEqual(await use({ action: 'view-open', threadId, viewId: 'side' }), { error: 'not_found' });
@@ -2039,7 +2059,7 @@ test('production loader: the friend sidebar over the open session' + (split ? ',
   worker.readPackaged = async (...args) => {
     worker.readPackaged = readPackaged;
     const value = await readPackaged.apply(worker, args);
-    ledger.closeFriendAccess(grant.id, ledger.revision, generation);
+    ledger.closeFriendAccess(grant.id, ledger.revision, w.generation);
     return value;
   };
   const cut = await post({ action: 'messages', ...at(midway), cursor: null });
@@ -2047,7 +2067,7 @@ test('production loader: the friend sidebar over the open session' + (split ? ',
   assert.deepEqual(codec.decode('Failure', cut.bytes), { v: 1, profile: FULL, error: 'unconfirmed', effects: 'none' });
   assert.deepEqual(friendPages(), []);
   assert.equal(count('reads'), 2);
-  ({ generation } = await json(await manage(true)));
+  w.generation = (await json(await manage(true))).generation;
   assert.deepEqual(await use({ action: 'messages', ...at(midway), cursor: null }), { error: 'not_found' });
 
   // The owner closing the entry through management: the friend's next read is refused, signed, and the page is gone.
@@ -2057,6 +2077,127 @@ test('production loader: the friend sidebar over the open session' + (split ? ',
   assert.deepEqual(friendPages(), []);
   assert.deepEqual(await use({ action: 'messages', ...at(last), cursor: null }), { error: 'forbidden' });
   assert.equal(count('restricted-opened'), 0);
+});
+
+// The friend submits one question over the open session (cut 4, API Level 93): the write goes over the same four hops as the read, the
+// holder queues it against revocation and hands it to the plugin's `transact`, and a lookup reads what was written. The plugin keeps one
+// question: what it wrote is keyed by the grant row, its generation and the request, with the host's fingerprint; a write takes the
+// question's current version alone and an operation within the host's bound. Before Level 93 the holder signs a write `unsupported`.
+const SUBMITTER = `
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+export function activate(coda) {
+  const at = name => coda.plugin.state + '/' + name;
+  const load = () => existsSync(at('store.json')) ? JSON.parse(readFileSync(at('store.json'), 'utf8')) : { version: 0, answer: null, receipts: {} };
+  const save = store => { writeFileSync(at('store.tmp'), JSON.stringify(store)); renameSync(at('store.tmp'), at('store.json')); };
+  coda.views.register('restricted', { transact(input, scope) {
+    const store = load();
+    if (input.action === 'messages') return { action: 'messages', data: { cursor: 'next',
+      items: [{ objectId: 'q1', version: store.version, text: store.answer ?? '第一题', allowed: scope.operations.slice() }] } };
+    if (input.action === 'receipt') {
+      const kept = store.receipts[[scope.grant, scope.generation, input.originalId].join('/')];
+      return kept && kept.fingerprint === input.fingerprint ? { action: 'receipt', data: { state: 'committed', version: kept.version } }
+        : { action: 'receipt', data: { state: 'unknown' } };
+    }
+    if (input.action !== 'apply') return { error: 'unsupported' };
+    appendFileSync(at('applies'), 'x');
+    const key = [scope.grant, scope.generation, scope.requestId].join('/'), kept = store.receipts[key];
+    if (kept) return kept.fingerprint === scope.fingerprint ? { action: 'apply', data: { state: 'committed', version: kept.version } } : { error: 'conflict' };
+    if (input.objectId !== 'q1' || input.version !== store.version || !scope.operations.includes(input.operation)) return { error: 'conflict' };
+    store.version += 1;
+    store.answer = input.body.text;
+    store.receipts[key] = { fingerprint: scope.fingerprint, version: store.version };
+    save(store);
+    appendFileSync(at('writes'), 'x');
+    return { action: 'apply', data: { state: 'committed', version: store.version } };
+  } });
+}`;
+const committedWrite = version => ({ action: 'apply', data: { state: 'committed', version } });
+const foundWrite = version => ({ action: 'receipt', data: { state: 'committed', version } });
+const unknownWrite = { action: 'receipt', data: { state: 'unknown' } };
+
+for (const split of [true, false])
+test('production loader: the friend submits one question over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C'),
+  { skip: !sidebarHost && 'the archived host has no friend sidebar (API Level 92)' }, async t => {
+  const w = await readerWorld(t, split, SUBMITTER);
+  const { a, b, c, d, threadId, post, use, count, at, manage, json } = w;
+  const opened = async (from = d) => (await use({ action: 'view-open', threadId, viewId: 'restricted' }, { from })).data.instanceId;
+  const read = async (instanceId, from = d) => (await use({ action: 'messages', ...at(instanceId), cursor: null }, { from })).data.items[0];
+  const write = ({ instanceId, version, text = '是', operation = 'submit' }) => ({ action: 'apply', ...at(instanceId), operation, objectId: 'q1', version, body: { text } });
+  const lookup = original => ({ action: 'receipt', originalId: original.requestId, fingerprint: codec.fingerprint(original) });
+  let page = await opened();
+
+  if (!submitHost) {
+    // X7: a holder before Level 93 offers nothing to write and signs a write unsupported; nothing is written.
+    assert.deepEqual(await read(page), { objectId: 'q1', version: 0, text: '第一题', allowed: [] });
+    assert.deepEqual(await use(write({ instanceId: page, version: 0 })), { error: 'unsupported' });
+    assert.equal(count('writes'), 0);
+    return;
+  }
+
+  // X1: messages → apply → messages. The holder's bound reaches the page, the write goes in once, the version moves on.
+  assert.deepEqual(await read(page), { objectId: 'q1', version: 0, text: '第一题', allowed: ['draft', 'submit'] });
+  const first = await post(write({ instanceId: page, version: 0 }));
+  assert.equal(first.status, 200, first.bytes.toString());
+  const firstReply = codec.decode('Reply', first.bytes);
+  codec.checkReply(firstReply, first.value, Date.now());
+  assert.deepEqual(firstReply.result, committedWrite(1));
+  assert.deepEqual(await read(page), { objectId: 'q1', version: 1, text: '是', allowed: ['draft', 'submit'] });
+  assert.equal(count('writes'), 1);
+
+  // X2: the holder's answer lost between B and C: no answer reaches D; a lookup under a new request ID finds the one write.
+  c.cut = url => url.includes('/streams/incoming-use');
+  const lost = await post(write({ instanceId: page, version: 1, text: '否' }));
+  c.cut = null;
+  assert.notEqual(lost.status, 200, 'an answer cut between B and C reached D');
+  // No signed answer reaches D, and what D's host says of it is that it may have had effects. As things stand that is D's own host failing
+  // the relay (`handler_error`, effects unknown, transport/record-streams.mjs), not a protocol Failure from C or B: the Mac reads either as
+  // no trustworthy answer, keeps the write and only looks it up.
+  assert.deepEqual(JSON.parse(lost.bytes), { error: { code: 'handler_error', message: '本机处理失败', effects: 'unknown' } },
+    `a write that may have reached A is not none: ${lost.status} ${lost.bytes}`);
+  assert.equal(count('writes'), 2);
+  assert.deepEqual(await use(lookup(lost.value)), foundWrite(2));
+  assert.equal(count('writes'), 2);
+
+  // X3: a write held back at C never reaches B: a lookup says unknown, and nothing was written.
+  const applies = count('applies');
+  c.block = url => url.includes('/streams/incoming-use');
+  const held = await post(write({ instanceId: page, version: 2, text: '截住' }));
+  c.block = null;
+  assert.notEqual(held.status, 200);
+  assert.deepEqual(await use(lookup(held.value)), unknownWrite);
+  assert.deepEqual([count('applies'), count('writes')], [applies, 2]);
+
+  // X4: the same request ID again from a page opened anew: the holder answers the original commit, and writes nothing new.
+  await use({ action: 'view-close', ...at(page) });
+  page = await opened();
+  assert.deepEqual(await use(write({ instanceId: page, version: 0 }), { requestId: first.value.requestId }), committedWrite(1));
+  assert.equal(count('writes'), 2);
+
+  // X5: two devices of R's on the same version, one after the other: one committed, one conflict.
+  if (split) {
+    const other = await opened(c);
+    const version = (await read(page)).version;
+    assert.deepEqual(await use(write({ instanceId: page, version, text: 'D' })), committedWrite(version + 1));
+    assert.deepEqual(await use(write({ instanceId: other, version, text: 'C' }), { from: c }), { error: 'conflict' });
+    assert.equal(count('writes'), 3);
+  }
+
+  // X6: the entry closed at A before the write: refused, signed, and nothing written.
+  const written = count('writes'), version = (await read(page)).version;
+  await json(await manage(false));
+  assert.deepEqual(await use(write({ instanceId: page, version, text: '撤权后' })), { error: 'forbidden' });
+  assert.equal(count('writes'), written);
+
+  // X8: with B offline, the owner revokes at A; once B is back, a lookup of a committed write is refused, signed.
+  w.generation = (await json(await manage(true))).generation;
+  page = await opened();
+  const kept = await post(write({ instanceId: page, version, text: '撤权前' }));
+  assert.deepEqual(codec.decode('Reply', kept.bytes).result, committedWrite(version + 1));
+  b.online = false;
+  await json(await manage(false));
+  b.online = true;
+  assert.deepEqual(await use(lookup(kept.value)), { error: 'forbidden' });
+  assert.equal(count('writes'), written + 1);
 });
 
 // A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
