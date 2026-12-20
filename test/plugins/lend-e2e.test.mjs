@@ -43,10 +43,10 @@ function checkInstructions(t, body, environment) {
   t.diagnostic(sent.match(/命令在[^。]+。/)[0]);
 }
 
-async function fixture(t, environment, backend) {
+export async function fixture(t, environment, backend) {
   const root = await mkdtemp(join(tmpdir(), 'lend-e2e-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const project = backend ? await backendProject(t, root, backend) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
+  const project = backend?.claude ? await claudeProject(t) : backend ? await backendProject(t, root, backend) : await fakeProject(t, { 'note.txt': 'before\n', 'sample.png': Buffer.from(png, 'base64') });
   if (environment) {
     // Add the new handshake metadata without changing the shared legacy provider.
     const url = project.url;
@@ -90,7 +90,8 @@ async function fixture(t, environment, backend) {
       }
     }
     let next = 0;
-    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+    const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message,
+      ...(project.handshake ? { params: project.handshake(message.method, message.params) } : {}) }) + '\n');
     async function ask(method, params) {
       const id = ++next;
       send({ id, method, params });
@@ -103,7 +104,7 @@ async function fixture(t, environment, backend) {
   return { start, root, directory, path, sha256, project };
 }
 
-async function server(t, respond, root) {
+export async function server(t, respond, root) {
   let model;
   if (root) {
     const openssl = (...args) => execFileSync('openssl', args, { cwd: root, stdio: 'pipe' });
@@ -118,6 +119,27 @@ async function server(t, respond, root) {
   await once(model, 'listening');
   t.after(() => { model.closeAllConnections(); model.close(); });
   return '127.0.0.1:' + model.address().port;
+}
+
+async function claudeProject(t) {
+  const project = await fakeProject(t, { 'README.md': 'synthetic\n', 'src/index.js': 'export default 1\n' });
+  const callback = await server(t, async (request, response) => {
+    const body = await text(request);
+    if (request.method !== 'POST') return response.writeHead(405).end();
+    const { id, method, params } = JSON.parse(body);
+    if (request.url !== '/') {
+      const upstream = await fetch(project.url + request.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      const answer = await upstream.json().catch(() => null);
+      if (method === 'initialize' && answer?.result)
+        answer.result._meta = { coda: { projectEnvironment: { root: '/private/tmp/claude-lend-repo', platform: 'darwin', machineName: '构建机', loginShell: '/bin/bash' } } };
+      return answer ? response.writeHead(upstream.status, { 'content-type': 'application/json' }).end(JSON.stringify(answer)) : response.writeHead(upstream.status).end();
+    }
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'controller', version: '1' } }
+      : method === 'tools/list' ? { tools: [] } : {};
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  project.callback = 'http://' + callback;
+  return project;
 }
 
 const codexOptions = {

@@ -87,6 +87,13 @@ export async function backendProject(t, scratch, { git, coda, rtt, whole = false
     const body = await text(request);
     const answer = await isolatedCallback({ method: request.method, server, body }, bridge, t.signal,
       () => !!turn, undefined, () => ({ gen: 1, turn }));
+    if (server === 'coda.workspace-files' && request.method === 'POST' && body) {
+      const message = JSON.parse(body), result = answer.body && JSON.parse(answer.body);
+      if (message.method === 'initialize' && result?.result) {
+        result.result._meta = { coda: { projectEnvironment: { aligned: true, root: checkout, machineName: '项目机', platform: 'darwin', osVersion: 'macOS', loginShell: '/bin/bash' } } };
+        answer.body = JSON.stringify(result);
+      }
+    }
     response.writeHead(answer.status, answer.headers).end(answer.body);
   });
   const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
