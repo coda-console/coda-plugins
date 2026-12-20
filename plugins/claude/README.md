@@ -2,6 +2,8 @@
 
 Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」显示会话报告的额度，可从 Coda 登录。
 
+借用 Claude 时，私有 `CLAUDE_CONFIG_DIR` 下的 `.claude.json` 只同步出借机原生配置中的非凭据身份标识，其他私有配置保持不变。
+
 **审批模式**：按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。

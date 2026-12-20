@@ -1,5 +1,6 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 // Both lending paths expose only the session's tools, never the lender's account extensions.
@@ -42,6 +43,21 @@ export const borrowedConfig = (catalog, sealed = false) => ({
 
 export const packagedConfig = catalog => ({ ...borrowedConfig(catalog, true) });
 export const isolatedConfig = catalog => ({ ...packagedConfig(catalog), include_environment_context: false });
+
+const installationIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const MAX_INSTALLATION_ID_BYTES = 4096;
+export function copyNativeInstallationId(root, host = process.env) {
+  const source = join(host.CODEX_HOME || join(host.HOME || homedir(), '.codex'), 'installation_id');
+  try {
+    const info = lstatSync(source);
+    if (!info.isFile() || info.size > MAX_INSTALLATION_ID_BYTES) throw new Error('invalid native Codex installation id');
+    const id = readFileSync(source, 'utf8').trim();
+    if (!installationIdPattern.test(id)) throw new Error('invalid native Codex installation id');
+    writeFileSync(join(root, 'home', 'installation_id'), id + '\n', { mode: 0o644 });
+  } catch (error) {
+    if (error.code !== 'ENOENT') process.stderr.write('Codex 原生安装标识不可读，跳过借用身份同步\n');
+  }
+}
 
 // ModelInfo for the locked CLI. Only the model name comes from provider discovery.
 function servedModel(slug, priority) {

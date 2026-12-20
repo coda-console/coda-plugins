@@ -1,5 +1,7 @@
 # Antigravity
 
+借用和封装会话会从运行机原生 HOME 只读 `.gemini/antigravity-cli/installation_id`。文件必须是普通文件且内容为规范 UUID，符合时以 `0600` 写入私有 HOME 的同一路径。缺失、无效或不安全的源文件会安静跳过，私有 HOME 已有的有效值会在原生值有效时覆盖，原生值无效时保留。
+
 把 [Google Antigravity](https://antigravity.google/cli) 的 Agent 接进 Coda。清单经一个薄转发入口（`agent/entry.mjs`）启动运行机上的 `agy acp`（Antigravity CLI 的 ACP 服务），
 用的是 Coda 经 `CODA_TOOLS` 交来的 `agy` 路径（见「安装」）。每个会话一个进程。
 

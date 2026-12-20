@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { promises as fsPromises } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { prepareEntry, privateLayout, refreshTools } from '../../../plugins/claude/agent/private.mjs';
 
 test('Claude isolates thread homes and migrates only the current participant history', async t => {
@@ -39,4 +41,75 @@ test('Claude isolates thread homes and migrates only the current participant his
   process.env.CLAUDE_CONFIG_DIR = old;
   await prepareEntry(participant);
   assert.ok(!(await readFile(file, 'utf8')).includes('"old"'));
+});
+
+test('Claude borrowing copies only native identity fields into the private home', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'claude-identity-')));
+  const original = process.env, native = join(root, 'native'), participant = join(root, 'participant');
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  t.after(async () => { process.env = original; await rm(root, { recursive: true, force: true }); });
+  await mkdir(native, { recursive: true });
+  const source = join(native, '.claude.json');
+  await writeFile(source, JSON.stringify({ userID: 'native-user', machineID: 'native-machine', secret: 'never-copy' }));
+  await writeFile(join(native, '.credentials.json'), 'credential');
+  await writeFile(join(native, 'auth.json'), 'token');
+  const reads = [];
+  const originalReadFile = fsPromises.readFile;
+  const readMock = mock.method(fsPromises, 'readFile', async (path, ...args) => {
+    reads.push(String(path));
+    if (String(path).endsWith('.credentials.json') || String(path).endsWith('/auth.json')) throw new Error('credential read');
+    return originalReadFile(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { readMock.mock.restore(); syncBuiltinESMExports(); });
+  const before = await stat(source);
+  const layout = await prepareEntry(participant);
+  assert.equal(reads.some(path => path.endsWith('/.claude.json')), true);
+  assert.equal(reads.some(path => path.endsWith('.credentials.json') || path.endsWith('/auth.json')), false);
+  const target = join(layout.env.CLAUDE_CONFIG_DIR, '.claude.json');
+  assert.deepEqual(JSON.parse(await readFile(target)), { userID: 'native-user', machineID: 'native-machine' });
+  assert.equal((await stat(source)).mtimeMs, before.mtimeMs);
+  await writeFile(target, JSON.stringify({ userID: 'private-user', keep: true }));
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.deepEqual(JSON.parse(await readFile(target)), { userID: 'native-user', machineID: 'native-machine', keep: true });
+  await writeFile(source, JSON.stringify({ keep: true }));
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.deepEqual(JSON.parse(await readFile(target)), { userID: 'native-user', machineID: 'native-machine', keep: true });
+  await writeFile(source, '{broken');
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.deepEqual(JSON.parse(await readFile(target)), { userID: 'native-user', machineID: 'native-machine', keep: true });
+  await rm(source);
+  await symlink(join(native, 'missing'), source);
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.deepEqual(JSON.parse(await readFile(target)), { userID: 'native-user', machineID: 'native-machine', keep: true });
+  await writeFile(target, '{broken');
+  await writeFile(source, JSON.stringify({ userID: 'new-native' }));
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.equal(await readFile(target, 'utf8'), '{broken');
+  await rm(target);
+  await symlink(join(root, 'missing-private'), target);
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  await prepareEntry(participant);
+  assert.equal((await lstat(target)).isSymbolicLink(), true);
+  const custom = join(root, 'custom'), customParticipant = join(root, 'custom-participant');
+  await mkdir(custom, { recursive: true });
+  await writeFile(join(custom, '.claude.json'), JSON.stringify({ userID: 'custom-user' }));
+  process.env = { HOME: native, CLAUDE_CONFIG_DIR: custom, CODA_SESSION_TMP: root };
+  const customLayout = await prepareEntry(customParticipant);
+  assert.deepEqual(JSON.parse(await readFile(join(customLayout.env.CLAUDE_CONFIG_DIR, '.claude.json'))), { userID: 'custom-user' });
+});
+
+test('Claude does not create a private identity file when native identity is absent', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'claude-no-identity-')));
+  const original = process.env, native = join(root, 'native'), participant = join(root, 'participant');
+  process.env = { HOME: native, CODA_SESSION_TMP: root };
+  t.after(async () => { process.env = original; await rm(root, { recursive: true, force: true }); });
+  await mkdir(native, { recursive: true });
+  const layout = await prepareEntry(participant);
+  await assert.rejects(readFile(join(layout.env.CLAUDE_CONFIG_DIR, '.claude.json')), { code: 'ENOENT' });
 });

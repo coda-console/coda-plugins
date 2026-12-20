@@ -22,7 +22,7 @@ import { TURNS, leased, renewedTokens, same, signInTokens, sourceOf } from './ac
 import { borrowedError, CodexLoginError, explainCodexError, reportedCodexFailures } from './errors.mjs';
 import { INSTRUCTIONS, codaDeveloperInstructions, instructedCodexThreads, sessionInstructions, settleInstructions, stageInstructions } from './instructions.mjs';
 import { hostCodexHome, prepareSealedRoot, readSealedCatalog } from './sealed-catalog.mjs';
-import { isolatedCommand, isolatedConfig, nativeCodex, packagedConfig } from './isolated-config.mjs';
+import { copyNativeInstallationId, isolatedCommand, isolatedConfig, nativeCodex, packagedConfig } from './isolated-config.mjs';
 import { checkServers } from './isolated-tools.mjs';
 import { keychainItem } from './keychain.mjs';
 import { isSessionId, SEALED_METHODS, SESSION_OPEN } from '../lib/isolated-session.mjs';
@@ -53,6 +53,7 @@ export async function startSealed({ root: directory, createTools, label, hint, i
   let executable;
   try { executable = nativeCodex(); } catch (error) { refuse(error.message); }
   const root = prepareSealedRoot(directory), workspace = join(root, 'workspace');
+  copyNativeInstallationId(root, host);
   let entries;
   try { entries = await readSealedCatalog(root, { executable, host, services }); }
   catch (error) { refuse(error.message); }

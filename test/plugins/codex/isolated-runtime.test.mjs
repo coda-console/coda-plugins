@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { syncBuiltinESMExports } from 'node:module';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { assertModelTools, captureEvidence, fakeResponses } from '../../helpers/codex-responses.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -18,7 +20,7 @@ import { registerIsolated, KIND } from '../../../plugins/codex/lib/isolated-runt
 import { FRAME_BYTES, openIsolated } from '../../../plugins/codex/lib/isolated-session.mjs';
 import { reverseTools } from '../../../plugins/codex/agent/isolated-tools.mjs';
 import { codaSealed, sealRuntime } from '../../../plugins/codex/agent/sealed-adapter.mjs';
-import { isolatedCommand, isolatedConfig, packagedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
+import { copyNativeInstallationId, isolatedCommand, isolatedConfig, packagedConfig, nativeCodex } from '../../../plugins/codex/agent/isolated-config.mjs';
 import { assertNativeMcpTools, png } from './mcp-fixture.mjs';
 
 const NOTES = ['namespace:mcp__notes', 'mcp__notes.echo'];
@@ -209,6 +211,62 @@ test('nativeCodex resolves the locked macOS and Linux packages to their native e
     }), bin);
   }
   assert.throws(() => nativeCodex('linux', 'ia32'), /不支持此平台：linux-ia32/);
+});
+
+test('isolated Codex copies the native installation id without reading auth files', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coda-codex-installation-'));
+  const native = join(root, 'native'), guest = join(root, 'guest'), second = join(root, 'second'), missing = join(root, 'missing-guest');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(guest, 'home'), { recursive: true });
+  await mkdir(join(second, 'home'), { recursive: true });
+  await mkdir(join(missing, 'home'), { recursive: true });
+  await mkdir(native, { recursive: true });
+  const source = join(native, 'installation_id');
+  await writeFile(source, '123e4567-e89b-12d3-a456-426614174000\n');
+  await writeFile(join(native, 'auth.json'), '{broken');
+  const reads = [];
+  const originalReadFileSync = fs.readFileSync;
+  const readMock = mock.method(fs, 'readFileSync', (path, ...args) => {
+    reads.push(String(path));
+    if (String(path).endsWith('/auth.json') || String(path).endsWith('.credentials.json')) throw new Error('credential read');
+    return originalReadFileSync(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { readMock.mock.restore(); syncBuiltinESMExports(); });
+  const before = await stat(source);
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(reads.some(path => path.endsWith('/installation_id')), true);
+  assert.equal(reads.some(path => path.endsWith('/auth.json') || path.endsWith('.credentials.json')), false);
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), '123e4567-e89b-12d3-a456-426614174000\n');
+  assert.equal((await stat(source)).mtimeMs, before.mtimeMs);
+  assert.equal(await readFile(source, 'utf8'), '123e4567-e89b-12d3-a456-426614174000\n');
+  copyNativeInstallationId(second, { CODEX_HOME: native });
+  assert.equal(await readFile(join(second, 'home', 'installation_id'), 'utf8'), '123e4567-e89b-12d3-a456-426614174000\n');
+  assert.notEqual(join(guest, 'home'), join(second, 'home'));
+  await writeFile(join(guest, 'home', 'installation_id'), 'private-id\n');
+  copyNativeInstallationId(guest, { CODEX_HOME: join(root, 'missing') });
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), 'private-id\n');
+  await assert.rejects(readFile(join(missing, 'home', 'installation_id'), 'utf8'), { code: 'ENOENT' });
+  await rm(source);
+  await mkdir(source);
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), 'private-id\n');
+  await rm(source, { recursive: true });
+  await symlink(join(native, 'missing'), source);
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), 'private-id\n');
+  await rm(source);
+  await writeFile(source, 'x'.repeat(4097));
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), 'private-id\n');
+  await rm(source);
+  await writeFile(source, 'malformed');
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(await readFile(join(guest, 'home', 'installation_id'), 'utf8'), 'private-id\n');
+  await rm(source);
+  assert.equal((await lstat(join(native, 'auth.json'))).isFile(), true);
+  copyNativeInstallationId(guest, { CODEX_HOME: native });
+  assert.equal(await readFile(join(native, 'auth.json'), 'utf8'), '{broken');
 });
 
 // `fault(server, method, count, id)`: a response to give instead of the project machine's (`count`: how many times that method has been

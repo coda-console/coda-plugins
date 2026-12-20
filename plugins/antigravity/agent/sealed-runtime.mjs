@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { Turns } from './turns.mjs';
+import { readInstallationId } from './installation-id.mjs';
 
 const exec = promisify(execFile);
 const MAX_BYTES = 1024 * 1024;
@@ -104,7 +105,7 @@ export async function cleanFiles({ cwd, mcpFile, tokenFile, scratch }) {
     .concat([cwd, scratch].filter(Boolean).map(path => rm(path, { recursive: true, force: true }))));
 }
 
-export async function prepare(run, { kind, token, mcpServers = {} }) {
+export async function prepare(run, { kind, token, mcpServers = {}, homeDir, installationIdRead }) {
   const { directory, home, config, data, cwd, mcpFile, tokenFile } = Object.assign(run, await layout(run.directory));
   await cleanFiles(run);
   await privateDirectory(cwd);
@@ -119,6 +120,16 @@ export async function prepare(run, { kind, token, mcpServers = {} }) {
     await writeFile(staged, content, { mode: 0o600, flag: 'wx' });
     await rename(staged, target);
   };
+  const installationId = await readInstallationId(homeDir, installationIdRead);
+  const installationTarget = join(data, 'installation_id');
+  if (installationId) {
+    try {
+      const info = await lstat(installationTarget);
+      if (info.isFile() && !info.isSymbolicLink()) await install(installationTarget, installationId);
+    } catch (error) {
+      if (error.code === 'ENOENT') await install(installationTarget, installationId);
+    }
+  }
   await install(join(agent, 'agent.md'), ['---', `name: ${preset}`, `description: ${description}`,
     'mainAgent: true', 'subagent: false', 'inheritCustomizations: false', 'inheritMcp: true', 'tools: []', '---', prompt].join('\n'));
   await install(mcpFile, JSON.stringify({ mcpServers }));
