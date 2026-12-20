@@ -584,8 +584,8 @@ async function gemini(t, f, calls, options = {}) {
 for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravity lend latency ${whole ? 'whole' : 'workspace'} RTT ${rtt} ms`, {
   skip: options.skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND'
     || !process.env.CODA_TEST_AGY && '需要 CODA_TEST_AGY',
-  todo: rtt === 1000 && process.env.LEND_E2E_BACKEND_GROUP === 'after'
-    && '修复后实测整机 60.1 s 在 session/new 前超时、检出 60.1 s 在 session/new 37.5 s 后未完成，保留高延迟关卡；旧基线 36.4 s',
+  todo: whole && rtt === 1000 && process.env.LEND_E2E_BACKEND_GROUP === 'after'
+    && '修复后实测整机 60.1 s 在 session/new 前超时，剩余耗时在 Agent 初始化和控制协议上；检出档已实测 31.3 s 完成，保留整机高延迟关卡；旧基线 >60 s',
   timeout: rtt === 3000 ? 300_000 : options.timeout,
 }, async t => {
   const f = await fixture(t, undefined, { rtt, whole });
