@@ -4,7 +4,7 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
-`2.0.0` 的制品来自 nocturne 提交 `c550e9cc8bb9882fc1c5bed8e61bf703266733be`。这是 Agent Layer 更名为 Nocturne 后的首个版本：二进制改名为 `nocturne`、`nocturne-lend`，发布清单 schema 为 `nocturne-release@1`，与 1.x 不兼容。
+`2.0.1` 的制品来自 nocturne 提交 `000abc6e8bb9620f0d8cff93b6effcd5c13e6e7f`。它沿用 Agent Layer 更名为 Nocturne 后的命名：二进制为 `nocturne`、`nocturne-lend`，发布清单 schema 为 `nocturne-release@1`，与 1.x 不兼容。
 
 本版在 agy `1.5.21` 和 `1.6.1` 下均通过验收。
 
@@ -20,6 +20,6 @@
 
 自 `1.2.0` 起，Nocturne 支持大映像按需装载、`nocturne-lend` 透明标准流（`transparent-stdio`）和钥匙串凭据条目，还支持 ICU 数字格式化和 `recv` 的 `MSG_PEEK` 探读（读取数据但不从接收队列移除）。policy 通过管道传递，policy 及其中的环境变量值均不写入磁盘。
 
-发布前在 coda-plugins 根目录运行 `node scripts/stage-nocturne.mjs`，从 [nocturne-darwin-arm64-c550e9c-2 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-darwin-arm64-c550e9c-2) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
+发布前在 coda-plugins 根目录运行 `node scripts/stage-nocturne.mjs`，从 [nocturne-darwin-arm64-000abc6 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-darwin-arm64-000abc6) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
 
 首发前须由包负责人本人在 npm 创建该包名（可用 `0.0.0` 占位），将 Trusted Publishing 绑定到 GitHub 仓库 `coda-console/coda-plugins` 的 `publish.yml` 并允许发布。合入 main 后由该工作流发布。
