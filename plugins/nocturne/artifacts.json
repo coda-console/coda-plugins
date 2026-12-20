@@ -1,0 +1,10 @@
+{
+  "schema": "nocturne-artifacts@1",
+  "platforms": {
+    "darwin/arm64": {
+      "package": "@coda-console/nocturne-darwin-arm64",
+      "version": "2.0.1",
+      "manifestSha256": "f2e0e428e31212d6faef27907c2ab6c8dd36e0a57e396567a285c72cd4591c90"
+    }
+  }
+}

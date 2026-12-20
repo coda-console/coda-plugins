@@ -1,0 +1,26 @@
+{
+  "name": "@coda-console/nocturne",
+  "id": "nocturne",
+  "displayName": "Nocturne",
+  "description": "Agent 隔离出借的运行器",
+  "version": "1.0.0",
+  "engines": { "coda": 6 },
+  "categories": ["开发工具"],
+  "contributes": {
+    "protocolImplementations": ["coda/resource@1"],
+    "records": [
+      { "kind": "coda/resource@1", "command": "scripts/resource.mjs" }
+    ]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/nocturne"
+  },
+  "publishConfig": { "access": "public" },
+  "optionalDependencies": {
+    "@coda-console/nocturne-darwin-arm64": "2.0.1"
+  },
+  "files": ["artifacts.json", "scripts"]
+}
