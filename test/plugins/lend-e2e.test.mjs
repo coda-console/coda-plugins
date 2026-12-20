@@ -578,7 +578,7 @@ async function gemini(t, f, calls, options = {}) {
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
   }, f.root);
-  return { connect: await agy(f, proxy, true, options), bodies, results };
+  return { connect: await agy(f, proxy, true, options), proxy, bodies, results };
 }
 
 for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravity lend latency ${whole ? 'whole' : 'workspace'} RTT ${rtt} ms`, {
@@ -736,11 +736,42 @@ async function agy(f, proxy, gemini, { requestProjectRoot = false } = {}) {
     network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.nocturne.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
-  return () => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
+  return (overrides = {}) => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
     ...resolveLayer().path === f.path ? {} : layerFixture(f.path, f.sha256),
     CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login,
-    ...requestProjectRoot && { CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: '1' } });
+    ...requestProjectRoot && { CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: '1' }, ...overrides });
 }
+
+test('Antigravity borrowed sessions preserve the native installation id in isolated homes', options, async t => {
+  const f = await fixture(t);
+  const id = 'ABCDEF12-3456-4789-abcd-ABCDEF123456';
+  const nativeId = join(f.root, '.gemini/antigravity-cli/installation_id');
+  await mkdir(join(f.root, '.gemini/antigravity-cli'), { recursive: true });
+  await writeFile(nativeId, id, { mode: 0o600 });
+  await writeFile(join(f.root, '.gemini/antigravity-cli/antigravity-oauth-token'), 'synthetic-token', { mode: 0o600 });
+  await writeFile(join(f.root, 'credentials.json'), '{}', { mode: 0o600 });
+  const model = await gemini(t, f, []);
+  const connect = await agy(f, model.proxy, true);
+  const first = connect({ CODA_ISOLATED_DIR: join(f.root, 'session-a'), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+  const second = connect({ CODA_ISOLATED_DIR: join(f.root, 'session-b'), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+  const init = { protocolVersion: 1, clientCapabilities: {} };
+  const session = { cwd: '/project', mcpServers: [] };
+  for (const app of [first, second]) {
+    await app.ask('initialize', init);
+    const { sessionId } = await app.ask('session/new', session);
+    const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'offline' }] });
+    assert.equal(reply.stopReason, 'end_turn', app.log());
+  }
+  const firstId = join(f.root, 'session-a/home/.gemini/antigravity-cli/installation_id');
+  const secondId = join(f.root, 'session-b/home/.gemini/antigravity-cli/installation_id');
+  assert.equal(await readFile(firstId, 'utf8'), id);
+  assert.equal(await readFile(secondId, 'utf8'), id);
+  await writeFile(firstId, 'changed-in-one-session');
+  assert.equal(await readFile(secondId, 'utf8'), id);
+  await first.close();
+  await second.close();
+  t.diagnostic('agy 1.6.1, loopback fake model, request-side installation identity not observed');
+});
 
 test('Antigravity login mode fetches the virtual token without creating a guest file', options, async t => {
   const f = await fixture(t);

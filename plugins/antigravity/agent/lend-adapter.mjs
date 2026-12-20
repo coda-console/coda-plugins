@@ -4,6 +4,7 @@ import { resolveLayer } from './lend.mjs';
 import policy from './layer-policy.json' with { type: 'json' };
 import { agyTool } from '../scripts/agy.mjs';
 import { lendAuth } from './lend-auth.mjs';
+import { installationIdRelativePath, readInstallationIdSync } from './installation-id.mjs';
 
 const endpoints = ['daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.googleapis.com:443', 'aicode.googleapis.com:443'];
 
@@ -12,15 +13,17 @@ export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTIN
   return { ...manifest, snapshot: settings['antigravity.idleSnapshot'] !== false };
 }
 
-export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, requestProjectRoot = false, profile } = {}) {
+export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, requestProjectRoot = false, profile, homeDir, installationIdRead } = {}) {
   const { executable, argv, env, view, exec } = policy;
+  const installationId = readInstallationIdSync(homeDir ?? storage?.homeDir, installationIdRead);
   const descriptor = {
     schema: 'lend@1', name: 'Antigravity', requires: ['credentials', ...catalog ? [] : ['workspace', 'idle-snapshot', 'mcp-forward'], 'credential-writeback'],
     ...!catalog && { idleSnapshot: snapshot, exec },
     harness: { source, executable, argv, env: { ...env, ...profile?.env } },
     home: {
       directories: ['.gemini/config', '.gemini/antigravity-cli'],
-      files: { '.gemini/antigravity-cli/settings.json': JSON.stringify({ disableTelemetry: true, ...profile?.settings }) },
+      files: { '.gemini/antigravity-cli/settings.json': JSON.stringify({ disableTelemetry: true, ...profile?.settings }),
+        ...(installationId && { [installationIdRelativePath]: installationId }) },
     },
     view,
     network: profile?.network ?? { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
