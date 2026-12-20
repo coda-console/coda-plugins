@@ -1,7 +1,7 @@
 // Opt in with the read-only backend and npm installs in packaged-cross-root.md.
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -1590,14 +1590,46 @@ const holderPlugins = {
   reader: { manifest: { contributes: { packagedAgents: [{ id: 'ask', displayName: '阅读助手', description: '只读', agents: ['kit'], grants: [] }] } } },
 };
 
-for (const split of [true, false])
-test('production loader and shipped workers: closed by default, one row enabled on A is located and discovered'
-  + (split ? ', A≠B, D≠C' : ', A=B, D=C'), async t => {
+// A session of the person's under the row on A: in the original directory, of the packaged agent, its items as A's store keeps them.
+// What the friend reads of it is the person's words and the agent's final answers, nothing of the tools; an answer counts once the
+// turn it is of has ended (`turn`), and only as the answer channel.
+function personSession(a, { projectId, rootPath, person }) {
+  const { store } = a.service, at = Date.now(), threadId = randomUUID();
+  const original = store.one("SELECT id FROM checkouts WHERE project_id = ? AND kind = 'original'", projectId)?.id ?? randomUUID();
+  store.run(`INSERT OR IGNORE INTO checkouts(id, project_id, kind, path, state, created_at) VALUES (?, ?, 'original', ?, 'ready', ?)`,
+    original, projectId, rootPath, at);
+  store.tx(() => {
+    store.run(`INSERT INTO threads(id, project_id, checkout_id, participant_id, title, creation_source, person, packaged, created_at, updated_at)
+      VALUES (?, ?, ?, ?, '第一章', 'user', ?, 'reader/ask', ?, ?)`, threadId, projectId, original, threadId, person.author, at, at);
+    store.run(`INSERT INTO participants(id, thread_id, agent, agent_ref, settings_json, created_at, binding_json) VALUES (?, ?, 'kit', ?, '{}', ?, '{}')`,
+      threadId, threadId, agentRef(a.service, 'kit'), at);
+  });
+  const spoken = [];
+  const say = (kind, text, data = {}, turn = null) => {
+    store.run(`INSERT INTO items(id, thread_id, turn_id, kind, text, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      randomUUID(), threadId, turn, kind, text, JSON.stringify(data), Date.now(), Date.now());
+    if (kind !== 'tool') spoken.push({ role: kind === 'user_message' ? 'user' : 'assistant', text });
+  };
+  const answered = (question, reply) => {
+    say('user_message', question);
+    const turn = randomUUID();
+    store.run(`INSERT INTO turns(id, thread_id, participant_id, state, settings_json, created_at) VALUES (?, ?, ?, 'running', '{}', ?)`,
+      turn, threadId, threadId, Date.now());
+    say('tool', '读文件', { kind: 'read', status: 'completed' }, turn);
+    say('agent_message', reply, { channel: 'answer' }, turn);
+    store.run(`UPDATE turns SET state = 'ended', stop_reason = 'end_turn', ended_at = ? WHERE id = ?`, Date.now(), turn);
+  };
+  return { threadId, spoken, answered, store };
+}
+
+// The production loader on C, B (and D, A apart from them, with X: a second holder of P with a gateway of its own, bound to no machine of
+// R and with nothing open for R), the gateways bound to each other, registered, the space replicated and the round aligned on every host.
+async function holders(t, split, extra) {
   const rSpace = { name: 'r', members: [] }, pSpace = { name: 'p', members: [] };
   const c = await machine(t, '1', 'to-b', generateIdentity(), { start: production, space: rSpace });
-  const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra: holderPlugins } });
+  const b = await machine(t, '2', null, generateIdentity(), { start: production, space: pSpace, ...!split && { extra } });
   const d = split ? await machine(t, '3', null, c.root, { native: true, start: production, space: rSpace }) : c;
-  const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra: holderPlugins }) : b;
+  const a = split ? await machine(t, '4', null, b.root, { start: production, space: pSpace, extra }) : b;
   // A second holder of P with a gateway of its own, bound to no machine of R and with nothing open for R.
   const x = split ? await machine(t, '5', null, b.root, { start: production, space: pSpace }) : null;
   const r = c.root, p = b.root, hostKind = records.host.name;
@@ -1644,6 +1676,13 @@ test('production loader and shipped workers: closed by default, one row enabled 
   // Each gateway publishes its address to the other through its own registration.
   for (const m of [c, b]) await until(async () => (await m.candidates()).length === 1, 'address at ' + m.node);
 
+  return { a, b, c, d, x, r, p, hostKind, facts };
+}
+
+for (const split of [true, false])
+test('production loader and shipped workers: closed by default, one row enabled on A is located and discovered'
+  + (split ? ', A≠B, D≠C' : ', A=B, D=C'), async t => {
+  const { a, b, c, d, x, r, p, hostKind, facts } = await holders(t, split, holderPlugins);
   const nonce = () => randomBytes(16).toString('hex');
   const startPath = streamPath({ kind: hostKind, id: d.id }, 'start-discovery');
   // A locate is R's question to P; a discover names the one holder it asks.
@@ -1754,33 +1793,7 @@ test('production loader and shipped workers: closed by default, one row enabled 
   };
   let reading;
   if (useHost) {
-    const { store } = a.service, at = Date.now(), threadId = randomUUID();
-    const original = store.one("SELECT id FROM checkouts WHERE project_id = ? AND kind = 'original'", projectId)?.id ?? randomUUID();
-    store.run(`INSERT OR IGNORE INTO checkouts(id, project_id, kind, path, state, created_at) VALUES (?, ?, 'original', ?, 'ready', ?)`,
-      original, projectId, rootPath, at);
-    store.tx(() => {
-      store.run(`INSERT INTO threads(id, project_id, checkout_id, participant_id, title, creation_source, person, packaged, created_at, updated_at)
-        VALUES (?, ?, ?, ?, '第一章', 'user', ?, 'reader/ask', ?, ?)`, threadId, projectId, original, threadId, r.author, at, at);
-      store.run(`INSERT INTO participants(id, thread_id, agent, agent_ref, settings_json, created_at, binding_json) VALUES (?, ?, 'kit', ?, '{}', ?, '{}')`,
-        threadId, threadId, agentRef(a.service, 'kit'), at);
-    });
-    // What R reads of the session: R's own words and the agent's final answers, nothing of the tools. An answer counts once
-    // the turn it is of has ended (`turn`), and only as the answer channel.
-    const spoken = [];
-    const say = (kind, text, data = {}, turn = null) => {
-      store.run(`INSERT INTO items(id, thread_id, turn_id, kind, text, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        randomUUID(), threadId, turn, kind, text, JSON.stringify(data), Date.now(), Date.now());
-      if (kind !== 'tool') spoken.push({ role: kind === 'user_message' ? 'user' : 'assistant', text });
-    };
-    const answered = (question, reply) => {
-      say('user_message', question);
-      const turn = randomUUID();
-      store.run(`INSERT INTO turns(id, thread_id, participant_id, state, settings_json, created_at) VALUES (?, ?, ?, 'running', '{}', ?)`,
-        turn, threadId, threadId, Date.now());
-      say('tool', '读文件', { kind: 'read', status: 'completed' }, turn);
-      say('agent_message', reply, { channel: 'answer' }, turn);
-      store.run(`UPDATE turns SET state = 'ended', stop_reason = 'end_turn', ended_at = ? WHERE id = ?`, Date.now(), turn);
-    };
+    const { threadId, spoken, answered, store } = personSession(a, { projectId, rootPath, person: r });
     answered('这一段讲什么', '讲的是开端');
     assert.deepEqual(await use({ action: 'list', cursor: null }),
       { action: 'list', data: { cursor: null, threads: [{ threadId, title: '第一章' }] } });
@@ -1907,17 +1920,144 @@ test('production loader and shipped workers: closed by default, one row enabled 
   for (const opening of fromA) assert.equal(opening.mock.callCount(), 0, 'A opened a stream');
 });
 
-// The friend sidebar over the same session (③, API Level 92). To fill in and run once ③ is merged, on a holder plugin that
-// registers a view with transact beside an ordinary side view (case 1), with the production loader in both topologies:
-// - open lists only the transact view; a scan guest of the same session still sees only the side view;
-// - view-open gives a new instance and the assets of exactly that view's published entry, asset returns each by its digest,
-//   messages returns R's one task with every `allowed` empty, view-close cleans the instance and a later asset is refused;
-// - closing the row while view-open, asset or messages awaits signs nothing and leaves no usable instance;
-// - an end whose protocol is 6.79 (C or B) is refused before use, which the Mac shows as unconfirmed or needing an upgrade.
-for (const split of [true, false]) {
-  test.todo('production loader: the friend sidebar over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C')
-    + (sidebarHost ? '' : ' (needs ③)'));
-}
+// The friend's sidebar over the open session (③, API Level 92). The packaged agent's own plugin is bound to a branch of a repository on
+// A and runs in its registered baseline worker: a side panel for guests (`side`, shown beside a session) and the friend's view
+// (`restricted`, shown nowhere by the manifest) registered with `transact`. The friend reaches it over the same four hops as the session;
+// the person scanned in on A sees the side panel alone.
+const { manifest: pluginManifest, repository } = await backend('test/plugin-repository.mjs');
+const sha = text => createHash('sha256').update(text).digest('hex');
+const PAGE_CSS = 'p { color: red; }\n', PAGE_JS = `import 'coda-view://view/${sha(PAGE_CSS)}';\n`;
+const PAGE_HTML = `<script type="module" src="coda-view://view/${sha(PAGE_JS)}"></script>\n`, UNUSED = 'export const unused = 1;\n';
+const READER = `
+import { appendFileSync } from 'node:fs';
+export function activate(coda) {
+  const log = name => appendFileSync(coda.plugin.state + '/' + name, 'x');
+  coda.views.register('side', { open() { log('side-opened'); } });
+  coda.views.register('restricted', { open() { log('restricted-opened'); }, transact(input) {
+    if (input.action !== 'messages') return { error: 'unsupported' };
+    log('reads');
+    return { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题', allowed: [] }] } };
+  } });
+}`;
+const QUESTION = { action: 'messages', data: { cursor: 'next', items: [{ objectId: 'q1', version: 1, text: '第一题', allowed: [] }] } };
+
+for (const split of [true, false])
+test('production loader: the friend sidebar over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C'),
+  { skip: !sidebarHost && 'the archived host has no friend sidebar (API Level 92)' }, async t => {
+  const { a, b, c, d, r, p, hostKind, facts } = await holders(t, split, { runtime: holderPlugins.runtime });
+  const repo = await repository(t);
+  await repo.commit({
+    'reader/package.json': pluginManifest('reader', { packagedAgents: holderPlugins.reader.manifest.contributes.packagedAgents,
+      views: [{ id: 'side', title: '标注', entry: 'view/index.html', in: ['side'] }, { id: 'restricted', title: '我的标注', entry: 'restricted/index.html' }] },
+    { main: 'main.mjs' }),
+    'reader/main.mjs': READER, 'reader/view/index.html': '<p>side</p>\n', 'reader/restricted/index.html': PAGE_HTML,
+    'reader/restricted/app.js': PAGE_JS, 'reader/restricted/app.css': PAGE_CSS, 'reader/restricted/unused.js': UNUSED,
+  });
+  await a.service.plugins.install('reader', { source: { kind: 'local', root: realpathSync(repo.dir), path: 'reader', ref: 'refs/heads/main' } });
+
+  // One row, enabled through A's management path, and the person's session under it.
+  const rootPath = join(a.service.root, randomUUID());
+  mkdirSync(rootPath);
+  const { id: projectId } = a.service.store.createProject({ name: 'reading', rootPath });
+  a.service.options.save('catalog:' + projectId + ':kit', { current: { model: 'model' }, models: [{ id: 'model' }], efforts: [{ id: 'high' }],
+    options: [{ id: 'fast', type: 'boolean' }] });
+  a.service.agentResources.sync();
+  const json = async response => {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const invite = await json(await signedPost(a, '/v1/access/invites', JSON.stringify({ projectId, agentRef: agentRef(a.service, 'kit'),
+    packaged: 'reader/ask', model: 'model', effort: 'high', options: { fast: true } }), p));
+  const { grant } = await json(await signedPost(a, '/v1/access/claim', JSON.stringify({ token: invite.token }), r));
+  const ledger = a.service.accessGrants, managePath = streamPath({ kind: hostKind, id: a.id }, 'manage');
+  const manage = enabled => signedPost(a, managePath, codec.canonical({ v: 1, profile: DISCOVERY, grantId: grant.id,
+    expectedRevision: ledger.revision, enabled, ...enabled && { receiver: facts.receiver, provider: facts.provider } }), p);
+  let { generation } = await json(await manage(true));
+  const { threadId, answered } = personSession(a, { projectId, rootPath, person: r });
+  answered('这一段讲什么', '讲的是开端');
+
+  // Use requests R signs for A, sent at D's entrance and carried over C and B as they are.
+  const usePath = streamPath({ kind: hostKind, id: d.id }, 'start-use');
+  const post = async command => {
+    const iat = Date.now();
+    const value = { ...vectors.discover, profile: FULL, r: r.author, p: p.author, roundId: c.roundId, d: d.key, c: c.key, b: b.key,
+      audience: a.key, requestId: randomUUID(), proofId: randomBytes(16).toString('hex'), iat, exp: iat + 30000,
+      command: { grantId: grant.id, generation, body: {}, ...command } };
+    value.sig = sign(null, codec.signingBytes('Request', value), r.privateKey).toString('hex');
+    const response = await signedPost(d, usePath, codec.canonical(value), r);
+    return { value, status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  const use = async command => {
+    const { value, status, bytes } = await post(command);
+    assert.equal(status, 200, bytes.toString());
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, value, Date.now());
+    assert.deepEqual([reply.profile, reply.audience, reply.generation], [FULL, a.key, generation]);
+    return reply.result;
+  };
+  const state = a.service.plugins.stateDir('reader');
+  const count = name => existsSync(join(state, name)) ? readFileSync(join(state, name)).length : 0;
+  const { pluginHost } = a.service.views;
+  const friendPages = () => [...pluginHost.instances.values()].filter(page => page.guest?.packagedView);
+  const at = instanceId => ({ threadId, viewId: 'restricted', instanceId });
+  const scan = view => signedPost(a, `/v1/plugins/reader/views/${view}/instances`, JSON.stringify({ context: { session: threadId } }), r);
+
+  // Case 1: beside the session the friend is offered the one view that takes transactions; the guests' side panel is no friend's page.
+  assert.deepEqual((await use({ action: 'open', threadId })).data.views, [{ viewId: 'restricted', title: '我的标注' }]);
+  assert.deepEqual(await use({ action: 'view-open', threadId, viewId: 'side' }), { error: 'not_found' });
+  // The same person scanned in on A is shown the side panel alone: the friend's view cannot be opened as a guest's.
+  const scanned = await json(await scan('side'));
+  assert.equal((await scan('restricted')).status, 403);
+
+  // view-open → asset → messages → view-close: the entry and what it references by content, nothing else of the directory; the task with
+  // nothing allowed; the page gone with view-close.
+  const { instanceId, assets } = (await use({ action: 'view-open', threadId, viewId: 'restricted' })).data;
+  assert.deepEqual(assets, [{ assetId: sha(PAGE_HTML), mime: 'text/html' }, { assetId: sha(PAGE_JS), mime: 'text/javascript' },
+    { assetId: sha(PAGE_CSS), mime: 'text/css' }]);
+  for (const [text, { assetId }] of [[PAGE_HTML, assets[0]], [PAGE_JS, assets[1]], [PAGE_CSS, assets[2]]]) {
+    assert.equal(Buffer.from((await use({ action: 'asset', ...at(instanceId), assetId })).data.bytes, 'base64url').toString(), text);
+  }
+  assert.deepEqual(await use({ action: 'asset', ...at(instanceId), assetId: sha(UNUSED) }), { error: 'not_found' });
+  // The friend's page is no page of the guest's: the ordinary instance routes refuse it, whoever holds its ID.
+  const [page] = friendPages();
+  assert.equal(friendPages().length, 1);
+  assert.equal((await signedPost(a, `/v1/plugins/reader/instances/${page.id}/messages`, JSON.stringify({ message: 'hi' }), r)).status, 403);
+  assert.deepEqual(await use({ action: 'messages', ...at(instanceId), cursor: null }), QUESTION);
+  assert.deepEqual(await use({ action: 'view-close', ...at(instanceId) }), { action: 'view-close', data: {} });
+  assert.deepEqual(friendPages(), []);
+  for (const command of [{ action: 'messages', ...at(instanceId), cursor: null }, { action: 'asset', ...at(instanceId), assetId: assets[0].assetId }]) {
+    assert.deepEqual(await use(command), { error: 'not_found' }, command.action);
+  }
+  // The plugin never opened the friend's page; it read the task once; the guest's side panel was opened, and stays.
+  assert.deepEqual([count('restricted-opened'), count('reads'), count('side-opened')], [0, 1, 1]);
+  assert.ok([...pluginHost.instances.values()].some(each => each.id === (scanned.instance?.id ?? scanned.instance) && !each.closed), 'scanned side panel');
+
+  // The entry closed while the task is read: no answer is delivered, nor is the page left; entered again, the old page does not come back.
+  const midway = (await use({ action: 'view-open', threadId, viewId: 'restricted' })).data.instanceId;
+  const worker = a.service.views.workers.baseline('reader').host, readPackaged = worker.readPackaged;
+  worker.readPackaged = async (...args) => {
+    worker.readPackaged = readPackaged;
+    const value = await readPackaged.apply(worker, args);
+    ledger.closeFriendAccess(grant.id, ledger.revision, generation);
+    return value;
+  };
+  const cut = await post({ action: 'messages', ...at(midway), cursor: null });
+  assert.notEqual(cut.status, 200, 'an answer read under a closed entry was delivered');
+  assert.deepEqual(codec.decode('Failure', cut.bytes), { v: 1, profile: FULL, error: 'unconfirmed', effects: 'none' });
+  assert.deepEqual(friendPages(), []);
+  assert.equal(count('reads'), 2);
+  ({ generation } = await json(await manage(true)));
+  assert.deepEqual(await use({ action: 'messages', ...at(midway), cursor: null }), { error: 'not_found' });
+
+  // The owner closing the entry through management: the friend's next read is refused, signed, and the page is gone.
+  const last = (await use({ action: 'view-open', threadId, viewId: 'restricted' })).data.instanceId;
+  assert.deepEqual(await use({ action: 'messages', ...at(last), cursor: null }), QUESTION);
+  await json(await manage(false));
+  assert.deepEqual(friendPages(), []);
+  assert.deepEqual(await use({ action: 'messages', ...at(last), cursor: null }), { error: 'forbidden' });
+  assert.equal(count('restricted-opened'), 0);
+});
 
 // A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
 // to that owner; the ledger is not written and nothing goes anywhere.
