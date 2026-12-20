@@ -1,12 +1,12 @@
 {
   "name": "@coda-console/antigravity",
-  "version": "1.22.12",
+  "version": "1.22.13",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@coda-console/antigravity",
-      "version": "1.22.12",
+      "version": "1.22.13",
       "license": "MIT",
       "dependencies": {
         "@coda-console/protocol": "6.42.0"
@@ -15,7 +15,7 @@
         "coda": 61
       },
       "optionalDependencies": {
-        "@coda-console/nocturne-darwin-arm64": "2.0.1"
+        "@coda-console/nocturne-darwin-arm64": "2.0.2"
       }
     },
     "node_modules/@0dep/piso": {
@@ -31,9 +31,9 @@
       }
     },
     "node_modules/@coda-console/nocturne-darwin-arm64": {
-      "version": "2.0.1",
-      "resolved": "https://registry.npmjs.org/@coda-console/nocturne-darwin-arm64/-/nocturne-darwin-arm64-2.0.1.tgz",
-      "integrity": "sha512-6kz0EtRB6tS7/ORFgMK8WoSBRzKZ+OkwqSUZqrpfxyZcV7fOXm9hZFez19HUD954s0NZQ48naj3KMN5NHPZAOg==",
+      "version": "2.0.2",
+      "resolved": "https://registry.npmjs.org/@coda-console/nocturne-darwin-arm64/-/nocturne-darwin-arm64-2.0.2.tgz",
+      "integrity": "sha512-sSCFzoWKbHEGEGtpvCxdiUYNfrl14K/swcK0EsvYvGnbdXS4/SR6iN+1aU5/3rdYIcGJAuNKlQvV8ImFgkQ0Sw==",
       "cpu": [
         "arm64"
       ],

@@ -110,7 +110,7 @@ async function refused(t, runner, message) {
     const { readiness } = (await host.coda.list(runtime))[0].spec;
     assert.equal(readiness.installed, false);
     assert.deepEqual(readiness.catalog, { state: 'error', reason: message });
-  });
+  }, { timeout: 5000 });
   assert.equal(probeLaunch.mock.callCount(), 0);
   for (const method of ['initialize', 'session/new', 'session/load', 'session/resume']) {
     const entry = promisify(execFile)(process.execPath, ['plugins/antigravity/agent/isolated-entry.mjs'], { env: {
