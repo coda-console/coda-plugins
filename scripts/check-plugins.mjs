@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
 import { LOCK, osCpu, packageName } from './lib/observe-vm.mjs';
-import { manifestProblems, platformPackages } from './lib/platform-package.mjs';
+import { RELEASE, manifestProblems, platformPackages } from './lib/platform-package.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
@@ -72,6 +72,29 @@ export function platformProblems(dir, pkg) {
   catch (e) { return [`plugins/${id}/package.json：${e.message}`]; }
   const problems = manifestProblems(pkg, manifest).map(problem => `plugins/${id}/package.json：${problem}`);
   if (!existsSync(join(dir, 'README.md'))) problems.push(`plugins/${id}/README.md：缺少说明文件`);
+  return problems;
+}
+
+export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
+  const problems = [];
+  let manifest, artifacts;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); }
+  catch (e) { return [`plugins/nocturne/package.json：${e.message}`]; }
+  try { artifacts = JSON.parse(readFileSync(join(dir, 'artifacts.json'), 'utf8')); }
+  catch (e) { return [`plugins/nocturne/artifacts.json：${e.message}`]; }
+  const expectedPackage = '@coda-console/nocturne-darwin-arm64', expectedVersion = '2.0.1';
+  const item = artifacts.schema === 'nocturne-artifacts@1' && artifacts.platforms?.['darwin/arm64'];
+  if (!item || item.package !== expectedPackage || item.version !== expectedVersion
+    || item.manifestSha256 !== RELEASE.files?.['manifest.json']?.sha256)
+    problems.push('plugins/nocturne/artifacts.json：与平台包 release.json 不一致');
+  if (manifest.optionalDependencies?.[expectedPackage] !== expectedVersion)
+    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.1');
+  if (JSON.stringify(Object.keys(manifest.optionalDependencies ?? {}).sort()) !== JSON.stringify([expectedPackage]))
+    problems.push('plugins/nocturne/package.json：optionalDependencies 只能是 Nocturne darwin/arm64 平台包');
+  if (manifest.engines?.coda >= 94) problems.push('plugins/nocturne/package.json：engines.coda 不得要求 94');
+  if (manifest.main !== undefined || manifest.dependencies !== undefined || manifest.contributes?.commands
+    || manifest.contributes?.configuration || manifest.contributes?.protocols || manifest.contributes?.resolve
+    || manifest.contributes?.friendCapabilities) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
   return problems;
 }
 
@@ -140,6 +163,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   for (const id of ids) {
     const pkg = platformPackage(id), dir = join(PLUGINS, id);
     problems.push(...pkg ? platformProblems(dir, pkg) : await pluginProblems(dir, id));
+    if (id === 'nocturne') problems.push(...nocturneProblems(dir));
   }
   problems.push(...observeLockProblems(join(PLUGINS, 'observe')), ...copyProblems(), ...coenabledProblems());
   for (const problem of problems) console.error(problem);

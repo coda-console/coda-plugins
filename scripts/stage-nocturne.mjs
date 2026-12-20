@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { LAYER, RELEASE } from './lib/platform-package.mjs';
+import { generate } from './generate-nocturne-artifacts.mjs';
 
 const DIR = fileURLToPath(new URL(`../plugins/${LAYER.id}`, import.meta.url));
 
@@ -17,6 +18,7 @@ function verify(name, data, { bytes, sha256 }) {
 }
 
 export async function stage({ dir = DIR, release = RELEASE, fetch = globalThis.fetch } = {}) {
+  if (dir === DIR) generate();
   const response = await fetch(release.url);
   if (!response.ok) throw new Error(`下载 ${release.url} 失败：${response.status}`);
   const input = Buffer.from(await response.arrayBuffer());
