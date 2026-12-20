@@ -570,7 +570,7 @@ async function gemini(t, f, calls, options = {}) {
     bodies.push(body);
     const parts = body.contents?.at(-1)?.parts ?? [];
     results.push(...parts.filter(p => p.functionResponse).map(p => p.functionResponse.response));
-    const call = body.tools?.some(tool => tool.functionDeclarations?.length) && calls.shift();
+    const call = calls.length && calls.shift();
     const reply = call ? { functionCall: call } : { text: 'OFFLINE' };
     const answer = { candidates: [{ content: { role: 'model', parts: [reply] }, finishReason: 'STOP', index: 0 }],
       usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }, modelVersion: 'fake' };
@@ -584,19 +584,51 @@ async function gemini(t, f, calls, options = {}) {
 for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravity lend latency ${whole ? 'whole' : 'workspace'} RTT ${rtt} ms`, {
   skip: options.skip || !process.env.CODA_TEST_CODA_BACKEND && '需要 CODA_TEST_CODA_BACKEND'
     || !process.env.CODA_TEST_AGY && '需要 CODA_TEST_AGY',
-  todo: rtt === 1000 && '串行文件回调，session/new 用时 36.4 s，session/prompt 未在 lend-e2e 的 60 s 总预算内完成',
+  todo: rtt === 1000 && process.env.LEND_E2E_BACKEND_GROUP === 'after'
+    && '修复后实测整机 60.1 s 在 session/new 前超时、检出 60.1 s 在 session/new 37.5 s 后未完成，保留高延迟关卡；旧基线 36.4 s',
   timeout: rtt === 3000 ? 300_000 : options.timeout,
 }, async t => {
   const f = await fixture(t, undefined, { rtt, whole });
-  const { connect, results } = await gemini(t, f, [
+  const parentGit = join(f.project.checkout, '..', '.git');
+  const stat = path => ({ name: 'call_mcp_tool', args: { ServerName: 'coda.workspace-files', ToolName: 'files__stat', Arguments: { path } } });
+  const calls = [
+    ...!whole ? [stat(join(f.root, 'outside.txt'))] : [],
+    stat(join(f.project.checkout, '.hg')),
+    stat(parentGit),
     { name: 'run_command', args: { CommandLine: markerCommand, toolSummary: 'Read marker', WaitMsBeforeAsync: 5000 } },
-  ], { requestProjectRoot: whole });
+  ];
+  const { connect, bodies, results } = await gemini(t, f, calls, { requestProjectRoot: whole });
   await connect();
-  assert.equal(results.length, 1);
-  assert.match(JSON.stringify(results[0]), /CONTROLLER_SEARCH_42/);
-  const [layer] = await readdir(join(f.directory, 'nocturne'));
-  const record = JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')));
-  assert.equal(record.projectEnvironment?.fileScope, whole ? 'project-root' : undefined);
+  const observed = JSON.stringify({ bodies, results });
+  assert.match(observed, new RegExp(f.project.marker));
+  if (process.env.LEND_E2E_BACKEND_GROUP === 'after' && f.project.metrics.fixture !== 'legacy') {
+    const reads = f.project.metrics.openingFileCalls;
+    const parsed = call => {
+      const outer = JSON.parse(call.result.body);
+      const content = outer.result?.content?.[0]?.text;
+      return content ? JSON.parse(content) : outer.result;
+    };
+    const config = reads.find(call => call.name === 'files__read' && call.path.endsWith('.codeium.yaml'));
+    assert.ok(config, 'agy 打开期间没有读取 .codeium.yaml');
+    assert.match(Buffer.from(parsed(config).data, 'base64').toString(), new RegExp(f.project.configMarker));
+    const git = reads.find(call => call.path.endsWith('.git') || call.path.endsWith('.git/HEAD'));
+    const parentGit = reads.find(call => (call.path.endsWith('/.git') || call.path.endsWith('/.git/HEAD'))
+      && !call.path.includes('/checkout/.git'));
+    const hg = reads.find(call => call.path.endsWith('.hg'));
+    assert.ok(hg, 'agy 打开期间没有探测项目内 .hg');
+    if (whole) {
+      assert.ok(git, 'agy 打开期间没有探测 .git');
+      assert.notEqual(parsed(git).error, 'EACCES');
+    }
+    else if (parentGit) assert.equal(parsed(parentGit).error, 'EACCES');
+    assert.equal(parsed(hg).error, 'ENOENT');
+    const executed = f.project.metrics.preparation?.executed;
+    assert.deepEqual(executed, { write: 0, process: 0, approval: 0 });
+  }
+  const records = await Promise.all((await readdir(join(f.directory, 'nocturne'))).map(async layer =>
+    JSON.parse(await readFile(join(f.directory, 'nocturne', layer, 'lend.json')))));
+  const scopes = records.map(record => record.projectEnvironment?.fileScope).filter(Boolean);
+  assert.equal(whole ? scopes.includes('project-root') : scopes.length === 0, true);
 });
 
 test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
