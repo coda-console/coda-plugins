@@ -4,9 +4,9 @@
 
 ## 刀 3：使用流与好友侧栏（friends 0.45.2，协议 6.81.0）
 
-**状态：使用流用例在正式 loader 两例里，对宿主 main 与 ② 的候选 `7869fe85c` 全过；正式结果待 ②③ 合并后按合并提交补跑。好友侧栏（③）的四个动作仍是 todo。**
+**状态：②（coda#3505）、③（coda#3508）合并后，对宿主 main `31a8e067`（API Level 92）整份 18 例全过，使用流与好友侧栏在两种拓扑上都是实测。**
 
-用例都在 `packaged-cross-root.mjs` 的正式 loader 两例里，拓扑为四机分离（A≠B、D≠C，另有 P 的第二台持有机 X）与 D=C、A=B，C、B、A 跑发布清单的 friends 工作进程。
+使用流在正式 loader 两例里，好友侧栏另有两例，拓扑都是四机分离（A≠B、D≠C，另有 P 的第二台持有机 X）与 D=C、A=B，C、B、A 跑发布清单的 friends 工作进程。
 
 - **归档宿主有使用流**（有 `backend/src/application/packaged-use.mjs`，即刀 3 ②）：
   - A 的原目录里放一个本人会话：一条本人输入，加一个已结束的回合，回合里有一条工具和一条 `channel: 'answer'` 的助手回答。只有已结束回合里的最终回答才给好友，写法同宿主四机用例。
@@ -16,8 +16,12 @@
   - `create`、`send` 和 ③ 之前的 `view-open` 都由 A 签回 `unsupported`，会话里不多一条。
   - 机主关闭这一行后，好友对已开会话的下一次 `refresh` 由 A 签回 `forbidden`。这就是 Mac 每 5 秒刷新时看到的「半途关入口」。
 - **归档宿主没有使用流**：D 的 `start-use` 不回 200，各入口都没有使用档，与此前一致。
-- **好友侧栏（③，API Level 92）**：两种拓扑各一个 `test.todo`，待补的步骤写在用例上方：用例 1（同插件的 `side` 与 `transact` 视图）、`view-open` → `asset` → `messages` → `view-close`、读题期间关入口、6.79 端混装。
-- **新旧混装**：C 或 B 是 6.72/6.79 旧端时，「legacy worker … cannot enable discovery」三例证明发现就会失败，到不了使用。Mac 收到不签名的失败显示「不可确认」，收到签名的 `unsupported` 或本机 404 显示「需升级」（coda-client `FriendPackagedChecks.swift`）。
+- **好友侧栏（③，API Level 92，「the friend sidebar over the open session」两例）**：封装所属插件 `reader` 绑定 A 上一个仓库的分支，跑在登记的基线 worker 里；模块登记扫码侧栏 `side`（`in: side`）和带 `transact` 的好友视图 `restricted`。好友的请求与会话一样经 D→C→B→A 四跳。
+  - 用例 1：好友 `open` 只给 `restricted`；好友对 `side` 的 `view-open` 签回 `not_found`。同一个人在 A 上扫码进来，经普通实例路由能开 `side`，开 `restricted` 回 403。
+  - `view-open` → `asset` → `messages` → `view-close`：资产恰是入口 HTML 和它按内容引用的 JS、CSS，同目录未被引用的文件签回 `not_found`；三份字节都与摘要相符。普通实例路由拿着好友实例 ID 也被拒（403）。`messages` 给那一题，`allowed` 为空。`view-close` 后实例消失，再读题或读资产都签回 `not_found`。插件的 `open` 从没为好友页调用过，`transact` 只读过一次，扫码访客的 `side` 页照常在。
+  - 读题期间关入口：在宿主的 `readPackaged` 返回后、签答前由账本关掉这一行（同管理入口的写法）。D 收到不签名的 `unconfirmed`，不交付已读到的题；实例被清掉；重新开入口后，旧实例 ID 签回 `not_found`。
+  - 机主经管理入口关入口：实例立即清掉，好友对旧实例的下一次读题签回 `forbidden`。
+- **新旧混装**：C 或 B 跑 6.72 旧协议时，「legacy worker … cannot enable discovery」三例证明发现就会失败，到不了使用。6.79/6.80 与 6.81 线上格式相同，本档案没有单独装 6.79 的网关。宿主没有侧栏（Level 92 之前）时，使用流一例里 `view-open` 签回 `unsupported`，侧栏两例跳过。Mac 收到不签名的失败显示「不可确认」，收到签名的 `unsupported` 或本机 404 显示「需升级」（coda-client `FriendPackagedChecks.swift`）。
 
 **夹具跟进**。宿主清理第一步（coda#3501）删了 `accessGrants.preparePackaged`，本档案不再观察它；此前对 main 归档跑，15 例在建机时就失败。② 把转送与入站处理按流名泛化，隔离装配改为显式传 `forward-discovery`、`incoming-discovery`；main 上多传的参数不起作用。
 
@@ -47,11 +51,16 @@
 
 ### 结果
 
-Node 24.21.0，plugins 为本批提交，各按上面的命令跑。
+Node 24.21.0，按上面的命令跑。
 
-- **宿主 main `7eb9fe110`（还没有使用流）**：18 例中 16 过、0 败、2 todo（侧栏），退出 0。正式 loader 两例走「没有使用流」分支，D 的 `start-use` 被拒。
-- **② 的候选 `7869fe85c`（未合并）**：18 例中 16 过、0 败、2 todo（侧栏），退出 0。两种拓扑的正式 loader 都走通了上面整段使用流。此前在 `9ec589d45` 上「independent workers relay discover to A…」一例失败，原因是 ② 的隔离装配私有模块链里漏了 `packaged-use.mjs`，② 已在 `7869fe85c` 修好，本档案的观察点不变。② 第一轮返工后只给已结束回合里的最终回答，本档案据此把助手回答放进回合。
-- **待办**：②③ 合并后，按合并提交正式跑；把侧栏两个 todo 补成实测；宿主自带的四机用例（加载本批 friends 原样模块）一并重跑。
+- **宿主 main `31a8e067`（② coda#3505 → `88da5a17`，③ coda#3508，API Level 92）**，plugins 本批提交：18 例 18 过、0 败、0 todo，退出 0。使用流两例、侧栏两例都走到了宿主的真实使用入口。
+- **断言能判红**：故意改坏夹具条件、只跑侧栏两例（`--test-name-pattern='friend sidebar'`），都按预期失败，复原后通过。
+  - 读题期间不关入口（A≠B）：D 拿到 200，「an answer read under a closed entry was delivered」失败。
+  - 入口页不引用脚本（A=B）：资产清单只剩 HTML，与三项不等。
+  - `side` 不写 `in: side`（A≠B）：扫码开 `side` 回 403（「这不是你的会话或草稿旁的视图」）。
+  - 插件对好友读题给出 `allowed: ['submit']`（A=B）：宿主签回 `unavailable`，与那一题不等。
+- 早先未合并时的结果：宿主 `7eb9fe110`（没有使用流）16 过 2 todo；② 候选 `7869fe85c` 16 过 2 todo。
+- **本档案没跑的**：宿主自带的四机用例（加载本批 friends 原样模块）；装 6.79 协议的网关；worker 重启、插件换版本、关轮让好友实例失效，以及 60 秒租期（这几项由宿主的 `packaged-use-side`、`packaged-production` 用例覆盖）；Mac 上 WKWebView 渲染受限页（真机验收）。
 
 ## 复现
 
