@@ -183,7 +183,7 @@ export function createPackagedReceiver({ protocol, facts, profile, signSelected,
     const expire = () => end.abort(failure('timeout'));
     let timer = setTimeout(expire, 30000);
     try {
-      // 转送流的正文是旧报文：封套由宿主中转，use 未接。
+      // 发现与使用的转送封套都由宿主截获中转，不交给本处理器。
       requireThat(supported && stream.name === 'select', 'unsupported');
       signal = AbortSignal.any([stream.signal, evidence.signal, facts.signal, end.signal]);
       function current() {

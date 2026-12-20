@@ -1,7 +1,7 @@
 // Opt in with the read-only backend and npm installs in packaged-cross-root.md.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID, sign } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -23,7 +23,11 @@ const backend = path => import(join(archive, 'backend', path));
 const { shippedPlugins } = await backend('test/shipped-plugins.mjs');
 const { until } = await backend('test/until.mjs');
 const { readPlugin } = await backend('src/components/plugins/plugin-rules.mjs');
-const { usesRefusal } = await backend('src/components/plugins/plugin-extensions.mjs');
+const { API_LEVEL, usesRefusal } = await backend('src/components/plugins/plugin-extensions.mjs');
+// The use stream (cut 3 ②) and the friend sidebar (③, API Level 92) in the archived backend: without them use stays closed.
+const useHost = existsSync(join(archive, 'backend/src/application/packaged-use.mjs'));
+const sidebarHost = useHost && API_LEVEL >= 92;
+const FULL = 'root-lock-revoke-receipt-view/1';
 const { networkDirectory, nodeCaller } = await backend('src/components/network/node.mjs');
 const { generateIdentity, signCert, signRecord, verifyRecord } = await backend('src/domain/accord.mjs');
 const { OPENING_HEADER, decodeAndVerifyOpeningTicket } = await backend('src/domain/friend-tunnel.mjs');
@@ -358,7 +362,8 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
   const readGrants = service.accessGrants.list.bind(service.accessGrants), initial = readGrants();
   assert.deepEqual(initial.grants, []);
   m.unchanged = () => assert.deepEqual(readGrants(), initial);
-  m.business = ['list', 'packagedStatus', 'preparePackaged'].map(name => t.mock.method(service.accessGrants, name));
+  // The one-time approval of a packaged transaction went with cleanup step 1 (coda#3501): nothing of it is left to watch.
+  m.business = ['list', 'packagedStatus'].map(name => t.mock.method(service.accessGrants, name));
   m.business.push(t.mock.method(host, 'streamRecord'));
   m.open = t.mock.method(m.crossing, 'openFriendStream');
   friends.networkScope = () => scope;
@@ -1037,7 +1042,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     assemble(service) {
       if (!split) return;
       service.packagedAccess.select = input => receiver.location.withPackagedSelection(service, input);
-      service.packagedAccess['forward-discovery'] = input => receiver.location.answerPackagedForward(service, input);
+      service.packagedAccess['forward-discovery'] = input => receiver.location.answerPackagedForward(service, input, 'forward-discovery');
     },
   });
   const provider = await isolatedLoader({ host: { profile: vectors.profile, wire: { ...codec }, gatewayRole: 'provider',
@@ -1047,7 +1052,7 @@ async function selection(t, linked, split, legacy = '', discover = false) {
     start: provider.start, space: providerSpace, legacy: legacy.includes('B'),
     assemble(service) {
       provider.location.startPackagedLocation(service.friends, service.actionContexts);
-      service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input);
+      service.packagedAccess.discovery = input => provider.location.answerPackagedDiscovery(service, input, undefined, 'incoming-discovery');
     },
   });
   const native = split && await trialReceiver({ ...codec }, term, membership(() => c));
@@ -1732,6 +1737,75 @@ test('production loader and shipped workers: closed by default, one row enabled 
     [[grant.id, opened.generation, '阅读助手']]);
   assert.equal(accepted(), before + 1);
 
+  // Use: the full profile over the same hops to the holder whose Located D holds, D=C and A=B as for four machines apart. A
+  // answers from R's own sessions under this one row, signs every answer, refusals too; C and B hand it back as it came.
+  const usePath = streamPath({ kind: hostKind, id: d.id }, 'start-use');
+  const usage = command => request('discover', { profile: FULL,
+    command: { grantId: grant.id, generation: opened.generation, body: {}, ...command } });
+  const use = async (command, status = 200) => {
+    const value = usage(command), response = await signedPost(d, usePath, codec.canonical(value), r);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(response.status, status, bytes.toString());
+    if (status !== 200) return codec.decode('Failure', bytes);
+    const reply = codec.decode('Reply', bytes);
+    codec.checkReply(reply, value, Date.now());
+    assert.deepEqual([reply.profile, reply.audience, reply.generation], [FULL, a.key, opened.generation]);
+    return reply.result;
+  };
+  let reading;
+  if (useHost) {
+    const { store } = a.service, at = Date.now(), threadId = randomUUID();
+    const original = store.one("SELECT id FROM checkouts WHERE project_id = ? AND kind = 'original'", projectId)?.id ?? randomUUID();
+    store.run(`INSERT OR IGNORE INTO checkouts(id, project_id, kind, path, state, created_at) VALUES (?, ?, 'original', ?, 'ready', ?)`,
+      original, projectId, rootPath, at);
+    store.tx(() => {
+      store.run(`INSERT INTO threads(id, project_id, checkout_id, participant_id, title, creation_source, person, packaged, created_at, updated_at)
+        VALUES (?, ?, ?, ?, '第一章', 'user', ?, 'reader/ask', ?, ?)`, threadId, projectId, original, threadId, r.author, at, at);
+      store.run(`INSERT INTO participants(id, thread_id, agent, agent_ref, settings_json, created_at, binding_json) VALUES (?, ?, 'kit', ?, '{}', ?, '{}')`,
+        threadId, threadId, agentRef(a.service, 'kit'), at);
+    });
+    // What R reads of the session: R's own words and the agent's final answers, nothing of the tools. An answer counts once
+    // the turn it is of has ended (`turn`), and only as the answer channel.
+    const spoken = [];
+    const say = (kind, text, data = {}, turn = null) => {
+      store.run(`INSERT INTO items(id, thread_id, turn_id, kind, text, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        randomUUID(), threadId, turn, kind, text, JSON.stringify(data), Date.now(), Date.now());
+      if (kind !== 'tool') spoken.push({ role: kind === 'user_message' ? 'user' : 'assistant', text });
+    };
+    const answered = (question, reply) => {
+      say('user_message', question);
+      const turn = randomUUID();
+      store.run(`INSERT INTO turns(id, thread_id, participant_id, state, settings_json, created_at) VALUES (?, ?, ?, 'running', '{}', ?)`,
+        turn, threadId, threadId, Date.now());
+      say('tool', '读文件', { kind: 'read', status: 'completed' }, turn);
+      say('agent_message', reply, { channel: 'answer' }, turn);
+      store.run(`UPDATE turns SET state = 'ended', stop_reason = 'end_turn', ended_at = ? WHERE id = ?`, Date.now(), turn);
+    };
+    answered('这一段讲什么', '讲的是开端');
+    assert.deepEqual(await use({ action: 'list', cursor: null }),
+      { action: 'list', data: { cursor: null, threads: [{ threadId, title: '第一章' }] } });
+    const page = await use({ action: 'open', threadId });
+    assert.deepEqual(page.data.messages, spoken);
+    // The holder plugins here register no view with transact: no friend sidebar to offer, before ③ or after.
+    assert.deepEqual(page.data.views, []);
+    const idle = await use({ action: 'refresh', threadId, cursor: page.data.cursor, waitMs: 0 });
+    assert.deepEqual(idle.data.messages, []);
+    answered('下一段呢', '讲转折');
+    const next = await use({ action: 'refresh', threadId, cursor: idle.data.cursor, waitMs: 0 });
+    assert.deepEqual(next.data.messages, spoken.slice(-2));
+    // Writes are refused after every check, signed, and nothing is written; a sidebar action too until ③.
+    for (const command of [{ action: 'create', body: { text: '新会话' } }, { action: 'send', threadId, body: { text: '续一句' } },
+      ...sidebarHost ? [] : [{ action: 'view-open', threadId, viewId: 'restricted' }]]) {
+      assert.deepEqual(await use(command), { error: 'unsupported' }, command.action);
+    }
+    assert.deepEqual(store.all('SELECT text FROM items WHERE thread_id = ? AND kind = ?', threadId, 'user_message').map(row => row.text),
+      ['这一段讲什么', '下一段呢']);
+    reading = { threadId, cursor: next.data.cursor };
+  } else {
+    // A host before the use stream: every entrance refuses use, as it did.
+    assert.notEqual((await signedPost(d, usePath, codec.canonical(usage({ action: 'list', cursor: null })), r)).status, 200);
+  }
+
   // X, a second holder of P with nothing for R, is asked every locate and appears in none: nothing of it reaches D. A discover
   // naming X is unconfirmed, as for any holder that signs nothing. A locate and a discover naming X as B are refused before
   // anything of them reaches X.
@@ -1807,8 +1881,8 @@ test('production loader and shipped workers: closed by default, one row enabled 
   // Another root on D's entrance, or a request R did not sign, is refused at D.
   assert.notEqual((await send(request('locate'), generateIdentity())).status, 200);
   assert.notEqual((await send({ ...request('locate'), sig: '0'.repeat(128) })).status, 200);
-  // The use profile stays closed on every entrance.
-  for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
+  // Before the use stream the use profile stays closed on every entrance.
+  if (!useHost) for (const m of new Set([a, b, c, d])) assert.equal(typeof m.service.packagedAccess['start-use'], 'undefined');
 
   // The locked model gone from the agent's catalog for a while: the row stays enabled and the ledger as it was, A answers
   // nothing for it meanwhile, and answers again as the model is back, nothing else happening.
@@ -1824,12 +1898,26 @@ test('production loader and shipped workers: closed by default, one row enabled 
     assert.equal(ledger.revision, revision);
   }
 
-  // Closing the row: nothing is located, a discover is unconfirmed.
+  // Closing the row: nothing is located, a discover is unconfirmed, and the friend's next refresh of the open session is refused,
+  // signed, by A: the Mac masks what it showed.
   await json(await manage(false));
   assert.deepEqual(await located(), []);
   await blind();
+  if (useHost) assert.deepEqual(await use({ action: 'refresh', ...reading, waitMs: 0 }), { error: 'forbidden' });
   for (const opening of fromA) assert.equal(opening.mock.callCount(), 0, 'A opened a stream');
 });
+
+// The friend sidebar over the same session (③, API Level 92). To fill in and run once ③ is merged, on a holder plugin that
+// registers a view with transact beside an ordinary side view (case 1), with the production loader in both topologies:
+// - open lists only the transact view; a scan guest of the same session still sees only the side view;
+// - view-open gives a new instance and the assets of exactly that view's published entry, asset returns each by its digest,
+//   messages returns R's one task with every `allowed` empty, view-close cleans the instance and a later asset is refused;
+// - closing the row while view-open, asset or messages awaits signs nothing and leaves no usable instance;
+// - an end whose protocol is 6.79 (C or B) is refused before use, which the Mac shows as unconfirmed or needing an upgrade.
+for (const split of [true, false]) {
+  test.todo('production loader: the friend sidebar over the open session' + (split ? ', A≠B, D≠C' : ', A=B, D=C')
+    + (sidebarHost ? '' : ' (needs ③)'));
+}
 
 // A holder with no friends installed (the pilot requires it on A): its owner's enabling of a row is refused, told why, only
 // to that owner; the ledger is not written and nothing goes anywhere.

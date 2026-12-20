@@ -1,7 +1,8 @@
 // 好友封装助手网关（discovery/2）的登记与处理器。正式入口 main.mjs 在好友功能启动后登记，登记失败不影响其余功能。
 // 本包要求 engines.coda 89：宿主截获五条网关流的全部来路，发现封套由宿主原样转给持有机，不经本插件；交给本次登记的只有
 // 选路的 select，以及宿主自己的两项交接（轮次快照、地址发布）。证据只认宿主说的 caller（ctx.caller.packaged），
-// 不从正文、请求头或别的 caller 补证。use 未接。
+// 不从正文、请求头或别的 caller 补证。使用封套（forward-use、incoming-use）同发现封套一样由宿主截获、原样转给持有机，
+// 本插件不受理。
 import { randomUUID } from 'node:crypto';
 import * as protocol from '@coda-console/protocol/friend-packaged-access-v1';
 import records from '@coda-console/protocol/schemas/friend-packaged-access/records-v1.json' with { type: 'json' };

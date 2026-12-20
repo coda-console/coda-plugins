@@ -2,6 +2,57 @@
 
 **按本批候选（backend `9151e52ab`、plugins `7ac740df`，协议 6.79.0 的 `discovery/2`），正式 loader 与发布清单的 friends 工作进程在 D≠C、A≠B 和 D=C、A=B 两种拓扑上都跑通了按需发现：没有启用行时 locate 回空的 Gathered，discover 由 A 判为 `unconfirmed`；A 的机主经原账逐条启用一行后，locate 回 A 签的 Located，discover 回 A 签的列表。提示层已删除：启用、关闭、撤权不向任何网关发东西，A 全程不主动开流。生产已接缝、默认关闭、逐条启用，use 仍关闭。** 隔离回环另验证了 D=C 和 D≠C 两向无授权选路、locate 封套经 B 原样交给候选持有机、discover 由 A 裁决和各跳拒绝路径。按 [coda-env#162](https://github.com/coda-console/coda-env/pull/162) 和协议 6.79.0 的正本，R 的 C 和 P 的 B 分别从本机 friends 工作进程取得已对齐轮次。B 为本次挑战签 GatewayProof，C 核验消费后为本次 Route 签 Selected。它只证明本次选路，不能推出有任何可见助手。未验证实体双机。
 
+## 刀 3：使用流与好友侧栏（friends 0.45.2，协议 6.81.0）
+
+**状态：使用流用例在正式 loader 两例里，对宿主 main 与 ② 的候选 `7869fe85c` 全过；正式结果待 ②③ 合并后按合并提交补跑。好友侧栏（③）的四个动作仍是 todo。**
+
+用例都在 `packaged-cross-root.mjs` 的正式 loader 两例里，拓扑为四机分离（A≠B、D≠C，另有 P 的第二台持有机 X）与 D=C、A=B，C、B、A 跑发布清单的 friends 工作进程。
+
+- **归档宿主有使用流**（有 `backend/src/application/packaged-use.mjs`，即刀 3 ②）：
+  - A 的原目录里放一个本人会话：一条本人输入，加一个已结束的回合，回合里有一条工具和一条 `channel: 'answer'` 的助手回答。只有已结束回合里的最终回答才给好友，写法同宿主四机用例。
+  - D 对 Located 过的 A 发完整档 `list`、`open` 和两次 `refresh`（`waitMs: 0`），逐个核 A 的签名、受众与代次。
+  - 投影只含本人输入与助手回答；`views` 为空，因为夹具插件没有登记带 `transact` 的视图。
+  - 两次 `refresh` 之间再追加一问一答（同样落在已结束的回合里），第二次只拿到这两条。
+  - `create`、`send` 和 ③ 之前的 `view-open` 都由 A 签回 `unsupported`，会话里不多一条。
+  - 机主关闭这一行后，好友对已开会话的下一次 `refresh` 由 A 签回 `forbidden`。这就是 Mac 每 5 秒刷新时看到的「半途关入口」。
+- **归档宿主没有使用流**：D 的 `start-use` 不回 200，各入口都没有使用档，与此前一致。
+- **好友侧栏（③，API Level 92）**：两种拓扑各一个 `test.todo`，待补的步骤写在用例上方：用例 1（同插件的 `side` 与 `transact` 视图）、`view-open` → `asset` → `messages` → `view-close`、读题期间关入口、6.79 端混装。
+- **新旧混装**：C 或 B 是 6.72/6.79 旧端时，「legacy worker … cannot enable discovery」三例证明发现就会失败，到不了使用。Mac 收到不签名的失败显示「不可确认」，收到签名的 `unsupported` 或本机 404 显示「需升级」（coda-client `FriendPackagedChecks.swift`）。
+
+**夹具跟进**。宿主清理第一步（coda#3501）删了 `accessGrants.preparePackaged`，本档案不再观察它；此前对 main 归档跑，15 例在建机时就失败。② 把转送与入站处理按流名泛化，隔离装配改为显式传 `forward-discovery`、`incoming-discovery`；main 上多传的参数不起作用。
+
+### 复跑
+
+从插件仓根用 Node 24 和 zsh 运行，`BACKEND` 是 backend Git 仓根，`COMMIT` 是要验的宿主提交。安装方式同下文「当前交付归档复跑」，这里只跑跨根文件。
+
+```sh
+(
+  set -eo pipefail
+  d=$(mktemp -d)
+  trap 'chmod -R u+w "$d" && rm -r -- "${d:?}"' EXIT
+  mkdir "$d/run" "$d/legacy"
+  git -C "$BACKEND" archive "$COMMIT" backend | tar -x -C "$d"
+  git archive fda5873e2ee205003dc23585b6d49b0474459072 plugins/friends/package.json plugins/friends/package-lock.json |
+    tar -x -C "$d/legacy" --strip-components=2
+  git archive HEAD package.json package-lock.json plugins/friends test | tar -x -C "$d/run"
+  cp "$d/run/package.json" "$d/run/package-lock.json" "$d/"
+  for dir in "$d" "$d/legacy" "$d/backend" "$d/run" "$d/run/plugins/friends"; do
+    (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+  done
+  chmod -R a-w "$d/node_modules" "$d/backend"
+  cd "$d/run"
+  CODA_PACKAGED_ARCHIVE="$d" TMPDIR=/tmp node --test --test-timeout=280000 test/plugins/friends/packaged-cross-root.mjs
+)
+```
+
+### 结果
+
+Node 24.21.0，plugins 为本批提交，各按上面的命令跑。
+
+- **宿主 main `7eb9fe110`（还没有使用流）**：18 例中 16 过、0 败、2 todo（侧栏），退出 0。正式 loader 两例走「没有使用流」分支，D 的 `start-use` 被拒。
+- **② 的候选 `7869fe85c`（未合并）**：18 例中 16 过、0 败、2 todo（侧栏），退出 0。两种拓扑的正式 loader 都走通了上面整段使用流。此前在 `9ec589d45` 上「independent workers relay discover to A…」一例失败，原因是 ② 的隔离装配私有模块链里漏了 `packaged-use.mjs`，② 已在 `7869fe85c` 修好，本档案的观察点不变。② 第一轮返工后只给已结束回合里的最终回答，本档案据此把助手回答放进回合。
+- **待办**：②③ 合并后，按合并提交正式跑；把侧栏两个 todo 补成实测；宿主自带的四机用例（加载本批 friends 原样模块）一并重跑。
+
 ## 复现
 
 ### 当前交付归档复跑
