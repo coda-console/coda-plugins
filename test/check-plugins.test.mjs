@@ -7,8 +7,9 @@ import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { coenabledProblems, COPIES, copyProblems, nocturneProblems, observeLockProblems, OBSERVE_LOCKS, platformPackage, platformProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
-import { archiveProblems, NOCTURNE_RELEASES } from '../scripts/lib/platform-package.mjs';
+import { archiveProblems, NOCTURNE_PACKAGES, NOCTURNE_RELEASES } from '../scripts/lib/platform-package.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
+import { generate } from '../plugins/nocturne/scripts/generate-artifacts.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
 
@@ -183,6 +184,12 @@ test('Nocturne Linux x64 纯 npm 包核对平台、成员大小、权限与多�
   assert.deepEqual(archiveProblems(pkg, manifest, [...files, { path: 'release.json' }]), ['包内有多余文件 release.json']);
 });
 
+test('Nocturne 两份锁逐字节一致，制品索引可由平台发布清单重建', () => {
+  const dir = pluginDir('nocturne');
+  assert.deepEqual(readFileSync(join(dir, 'package-lock.json')), readFileSync(join(dir, 'npm-shrinkwrap.json')));
+  generate({ write: (path, content) => assert.equal(content, readFileSync(path, 'utf8')) });
+});
+
 test('Nocturne 模块须随启动维护双协议，平台包精确钉版且与发布清单一致', t => {
   assert.deepEqual(nocturneProblems(), []);
   const check = (edit, file = 'package.json') => {
@@ -205,15 +212,23 @@ test('Nocturne 模块须随启动维护双协议，平台包精确钉版且与�
   for (const field of ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities'])
     assert.match(check(m => m.contributes[field] = []), /不允许/);
   assert.match(check(m => m.dependencies = {}), /不允许/);
-  const name = '@coda-console/nocturne-darwin-arm64';
-  assert.match(check(m => m.optionalDependencies[name] = '^2.0.2'), /未精确/);
   assert.match(check(m => m.optionalDependencies.extra = '1.0.0'), /只能是/);
-  assert.match(check(a => a.platforms['darwin/arm64'].manifestSha256 = '0'.repeat(64), 'artifacts.json'), /release.json/);
+  assert.match(check(a => a.platforms.extra = {}, 'artifacts.json'), /release.json/);
+  for (const { name, platform } of NOCTURNE_PACKAGES) {
+    assert.match(check(m => delete m.optionalDependencies[name]), /未精确/);
+    assert.match(check(m => m.optionalDependencies[name] = '^2.0.0'), /未精确/);
+    const key = platform.replace('-', '/');
+    for (const field of ['package', 'version', 'manifestSha256'])
+      assert.match(check(a => a.platforms[key][field] = 'invalid', 'artifacts.json'), /release.json/);
+    for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
+      assert.match(check(l => delete l.packages[`node_modules/${name}`], file), /平台条目/);
+      for (const field of ['version', 'resolved', 'integrity', 'optional', 'os', 'cpu'])
+        assert.ok(check(l => delete l.packages[`node_modules/${name}`][field], file).includes(file), field);
+    }
+  }
   for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
     assert.match(check(l => l.version = '1.0.2', file), /根条目/);
     assert.match(check(l => l.packages[''].version = '1.0.2', file), /根条目/);
     assert.match(check(l => delete l.packages[''].optionalDependencies, file), /根条目/);
-    for (const field of ['version', 'resolved', 'integrity', 'optional', 'os', 'cpu'])
-      assert.ok(check(l => delete l.packages[`node_modules/${name}`][field], file).includes(file), field);
   }
 });

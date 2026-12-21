@@ -8,10 +8,11 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
 import { LOCK, osCpu, packageName } from './lib/observe-vm.mjs';
-import { RELEASE, manifestProblems, platformPackages } from './lib/platform-package.mjs';
+import { NOCTURNE_PACKAGES, NOCTURNE_RELEASES, manifestProblems, platformPackages } from './lib/platform-package.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
@@ -75,6 +76,11 @@ export function platformProblems(dir, pkg) {
   return problems;
 }
 
+const NOCTURNE_INTEGRITY = {
+  'nocturne-darwin-arm64': 'sha512-sSCFzoWKbHEGEGtpvCxdiUYNfrl14K/swcK0EsvYvGnbdXS4/SR6iN+1aU5/3rdYIcGJAuNKlQvV8ImFgkQ0Sw==',
+  'nocturne-linux-x64': 'sha512-6CS9LxtKYCkat2Y07nhkCFBVoT2PrGvl4gMo0HKOAmtSecHhqt3cFq2pWnjZ0i9TjN13gMAgwe+ViAApoMNYdQ==',
+};
+
 export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
   const problems = [];
   let manifest, artifacts;
@@ -82,15 +88,18 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
   catch (e) { return [`plugins/nocturne/package.json：${e.message}`]; }
   try { artifacts = JSON.parse(readFileSync(join(dir, 'artifacts.json'), 'utf8')); }
   catch (e) { return [`plugins/nocturne/artifacts.json：${e.message}`]; }
-  const expectedPackage = '@coda-console/nocturne-darwin-arm64', expectedVersion = '2.0.2';
-  const item = artifacts.schema === 'nocturne-artifacts@1' && artifacts.platforms?.['darwin/arm64'];
-  if (!item || item.package !== expectedPackage || item.version !== expectedVersion
-    || item.manifestSha256 !== RELEASE.files?.['manifest.json']?.sha256)
+  const dependencies = {}, platforms = {};
+  for (const { id, name, platform } of NOCTURNE_PACKAGES) {
+    const { version } = JSON.parse(readFileSync(join(PLUGINS, id, 'package.json'), 'utf8'));
+    dependencies[name] = version;
+    platforms[platform.replace('-', '/')] = {
+      package: name, version, manifestSha256: NOCTURNE_RELEASES[id].files['manifest.json'].sha256,
+    };
+  }
+  if (artifacts.schema !== 'nocturne-artifacts@1' || !isDeepStrictEqual(artifacts.platforms, platforms))
     problems.push('plugins/nocturne/artifacts.json：与平台包 release.json 不一致');
-  if (manifest.optionalDependencies?.[expectedPackage] !== expectedVersion)
-    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.2');
-  if (JSON.stringify(Object.keys(manifest.optionalDependencies ?? {}).sort()) !== JSON.stringify([expectedPackage]))
-    problems.push('plugins/nocturne/package.json：optionalDependencies 只能是 Nocturne darwin/arm64 平台包');
+  if (!isDeepStrictEqual(manifest.optionalDependencies, dependencies))
+    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉版，只能是全部 Nocturne 平台包及其当前版本');
   if (manifest.main !== 'main.mjs' || !manifest.activationEvents?.includes('onStartupFinished'))
     problems.push('plugins/nocturne/package.json：须在启动时激活 main.mjs');
   if (!(manifest.engines?.coda >= 96)) problems.push('plugins/nocturne/package.json：engines.coda 须至少为 96');
@@ -108,15 +117,19 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
     let lock;
     try { lock = JSON.parse(readFileSync(join(dir, file), 'utf8')); }
     catch (e) { problems.push(`${tag}：${e.message}`); continue; }
-    const root = lock.packages?.[''], entry = lock.packages?.[`node_modules/${expectedPackage}`];
+    const root = lock.packages?.[''];
     if (lock.name !== manifest.name || root?.name !== manifest.name || lock.version !== manifest.version || root?.version !== manifest.version
-      || JSON.stringify(root?.optionalDependencies) !== JSON.stringify(manifest.optionalDependencies))
+      || !isDeepStrictEqual(root?.optionalDependencies, dependencies))
       problems.push(`${tag}：根条目的 name、version、optionalDependencies 须与 package.json 一致`);
-    if (entry?.version !== expectedVersion || entry.resolved !== `https://registry.npmjs.org/${expectedPackage}/-/nocturne-darwin-arm64-${expectedVersion}.tgz`
-      || entry.integrity !== 'sha512-sSCFzoWKbHEGEGtpvCxdiUYNfrl14K/swcK0EsvYvGnbdXS4/SR6iN+1aU5/3rdYIcGJAuNKlQvV8ImFgkQ0Sw=='
-      || entry.optional !== true || JSON.stringify(entry.os) !== '["darwin"]' || JSON.stringify(entry.cpu) !== '["arm64"]'
-      || Object.keys(lock.packages).length !== 2)
-      problems.push(`${tag}：平台条目须与 registry 的 ${expectedPackage}@${expectedVersion} 一致`);
+    if (Object.keys(lock.packages ?? {}).length !== NOCTURNE_PACKAGES.length + 1)
+      problems.push(`${tag}：只允许根条目与全部 Nocturne 平台包`);
+    for (const { id, name, platform } of NOCTURNE_PACKAGES) {
+      const entry = lock.packages?.[`node_modules/${name}`], version = dependencies[name], [os, cpu] = osCpu(platform);
+      if (entry?.version !== version || entry.resolved !== `https://registry.npmjs.org/${name}/-/${id}-${version}.tgz`
+        || entry.integrity !== NOCTURNE_INTEGRITY[id] || entry.optional !== true
+        || !isDeepStrictEqual(entry.os, [os]) || !isDeepStrictEqual(entry.cpu, [cpu]))
+        problems.push(`${tag}：平台条目须与 registry 的 ${name}@${version} 一致`);
+    }
   }
   return problems;
 }

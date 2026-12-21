@@ -9,6 +9,13 @@ function line(value) {
   return String(value ?? '').replace(/[\0\r\n]/g, ' ').trim().slice(0, 80) || '未知';
 }
 
+const setupLabels = {
+  'dedicated-uid': '专用用户 UID', 'cgroup-v2-delegation': 'cgroup v2 委派',
+  'apparmor-profile': 'AppArmor 配置', fuse: 'FUSE 文件系统',
+  'service-unit': '服务单元', hidepid: '进程隐藏 hidepid（可选）',
+};
+const setupStates = { present: '已就绪', missing: '缺失', conflict: '冲突' };
+
 export function resourceSpec({ artifact, version, features = [], harnesses }, status) {
   const values = [];
   if (artifact) {
@@ -28,8 +35,15 @@ export function resourceSpec({ artifact, version, features = [], harnesses }, st
     values.push({ label: '制品核验', value: '已通过' }, { label: 'harness 登记', value: line(harnessRegistration(harnesses)) });
   }
   values.push({ label: '沙箱状态', value: status.message ?? '已就绪' });
-  return {
-    type: 'nocturne', title: 'Nocturne',
-    resources: [{ name: 'Nocturne', values, buttons: [{ label: '重新检查', action: 'recheck' }] }],
-  };
+  const buttons = [{ label: '重新检查', action: 'recheck' }];
+  const resources = [{ name: 'Nocturne', values, buttons }];
+  if (status.setupRequirements || status.state === 'needs-setup') {
+    const rows = (status.setupRequirements ?? []).map(({ item, state }) => ({
+      label: setupLabels[item], value: setupStates[state],
+    }));
+    if (status.state === 'needs-setup')
+      rows.push({ value: '请本机管理员执行 sudo nocturne-lend init 后重新检查' });
+    resources.push({ name: '系统初始化', values: rows, buttons });
+  }
+  return { type: 'nocturne', title: 'Nocturne', resources };
 }
