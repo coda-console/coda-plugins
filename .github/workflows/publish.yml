@@ -43,7 +43,7 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
-      - name: Stage signed Nocturne binaries
+      - name: Stage Nocturne binaries
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-nocturne.mjs --pending "$PENDING"
@@ -70,7 +70,7 @@ jobs:
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-observe-vm.mjs --pending "$PENDING"
-      - name: Stage signed Nocturne binaries
+      - name: Stage Nocturne binaries
         env:
           PENDING: ${{ needs.plan.outputs.pending }}
         run: node scripts/stage-nocturne.mjs --pending "$PENDING"

@@ -4,3 +4,6 @@ plugins/observe-vm-*/LICENSE
 plugins/nocturne-darwin-arm64/nocturne
 plugins/nocturne-darwin-arm64/nocturne-lend
 plugins/nocturne-darwin-arm64/manifest.json
+plugins/nocturne-linux-x64/nocturne
+plugins/nocturne-linux-x64/nocturne-lend
+plugins/nocturne-linux-x64/manifest.json
