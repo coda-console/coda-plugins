@@ -42,12 +42,15 @@ function host(state, manifest = MANIFEST) {
     async put({ kind, key }, { spec, status }) {
       puts.push(kind);
       const before = records.get(`${kind}\0${key}`);
-      const entry = { owner: MACHINE, location: MACHINE, id: id(kind, key), plugin: 'environments', key, local: true,
+      const entry = { owner: MACHINE, location: '书房 Mac', id: id(kind, key), plugin: 'environments', key, local: true,
         spec: structuredClone(spec), status: structuredClone(status ?? before?.status ?? {}), version: `1:${++sequence}` };
       records.set(`${kind}\0${key}`, entry);
       return structuredClone(entry);
     },
-    async get({ kind, id: wanted }) {
+    async get(ref) {
+      const { kind, id: wanted, ...rest } = ref ?? {};
+      if (typeof wanted !== 'string' || !wanted || Object.keys(rest).length)
+        throw coda.error('invalid_input', 'get 须为 { kind, id }');
       const readable = manifest.contributes.protocolImplementations.includes(kind)
         || (manifest.uses?.[kind] ?? []).some(group => DEFINITIONS.get(kind)?.permissions[group]?.read === true);
       if (!readable) throw Object.assign(new Error(`插件没有读 ${kind} 的权限`), { code: 'forbidden' });
@@ -541,6 +544,16 @@ test('admit deny：retired、disabled、setup-incomplete、not-permitted、inval
   assert.deepEqual(await admit(broken.record.id), { decision: 'deny', reason: 'invalid' });
 });
 
+test('普通机名下首投按服务 ID 准入，显示名不能充当持有机', async t => {
+  const h = await started(t);
+  const { record } = await h.manager('save', { requestId: 'create', expectedRevision: null, spec: free });
+  const { owner, location } = await h.coda.get(record);
+  assert.notEqual(location, owner);
+  const first = machine => h.environment(record.id, 'admit', admitInput({ entry: 'first' }), { machine });
+  assert.equal((await first(MACHINE)).decision, 'allow');
+  await assert.rejects(first(location), { code: 'forbidden' });
+});
+
 test('admit 只认本机编排：原生机主、页面、插件、会话来历带插件、别台转来的都被拒', async t => {
   const h = await started(t);
   const created = await h.manager('save', { requestId: 'r1', expectedRevision: null, spec: preset });
@@ -551,6 +564,28 @@ test('admit 只认本机编排：原生机主、页面、插件、会话来历�
   const withParent = await h.environment(created.record.id, 'admit', admitInput(), { machine: MACHINE, parent: { kind: 'thread', id: 't1' } });
   assert.equal(withParent.decision, 'allow');
 });
+
+for (const [field, spec, entry] of [
+  ['requires.isolation', { ...free, requires: { isolation: 'app-sealed' } }, 'first'],
+  ['requires.isolation', { ...free, requires: { isolation: 'app-sealed' } }, 'continue'],
+  ['harness.minimumIsolation', { ...free, harness: { minimumIsolation: 'app-sealed' } }, 'first'],
+]) {
+  test(`自由型环境 ${field} ${entry}：只读本机运行时，跨机同 ID 拒绝`, async t => {
+    const h = await started(t);
+    const { record } = await h.manager('save', { requestId: 'create', expectedRevision: null, spec });
+    const { id } = await h.coda.put({ kind: RUNTIME, key: 'local' }, { spec: { agent: 'codex', capabilities: { isolation: 'app-sealed' } } });
+    const admit = holder => h.environment(record.id, 'admit', admitInput({
+      entry, participant: { agentRef: AGENT, runtime: { kind: RUNTIME, holder, id } },
+    }), CODA);
+    assert.equal((await admit(MACHINE)).decision, 'allow');
+    const get = h.coda.get;
+    h.coda.get = ref => {
+      assert.notEqual(ref.kind, RUNTIME, '持有机不符时不得读取本机同 ID 运行时');
+      return get(ref);
+    };
+    assert.deepEqual(await admit(OTHER), { decision: 'deny', reason: 'not-permitted' });
+  });
+}
 
 test('admit 读参与者的运行时记录走宿主按清单的核权：清单声明了 coda/agent-runtime@1 的读取组，缺了就读不到', async t => {
   assert.deepEqual(MANIFEST.uses, { 'coda/agent-runtime@1': ['runtime'] });

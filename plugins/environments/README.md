@@ -37,6 +37,8 @@
 - `{decision:"deny", reason}`，按序判：`retired`、`disabled`（记录状态）；`invalid`（过不了 `workEnvironmentV2RecordProblem`，或超出合成上限）；`not-permitted`（点名的席位不存在，或给无预设环境点了席位）；`setup-incomplete`（环境的配置缺口，或这个席位没绑执行）；`not-permitted`（参与者不是席位绑定的 Agent，或不满足下限：环境与席位的 `requires` 合并取高、隔离再与 `harness.minimumIsolation` 取高，席位 `agent.implementations` 限定实现；这两项按 `participant.runtime` 的 `coda/agent-runtime@1` 记录的 `capabilities` 与 `agent` 核对，没有运行时记录就不满足。读运行时记录用清单 `uses` 里声明的 `coda/agent-runtime@1` 的 `runtime` 组，这是该协议唯一带读取的权限组）。
 - `{decision:"allow", revision, effective}`。预设环境没点席位时用 `defaultPresetId`。`effective` 从已校验的记录派生：文件来源、插件（私有插件只留批准上限里锁相同的）、能力（插件授权只留批准上限里的；记录槽位派生的操作授权记下全部来源槽位，任一来源在批准上限里就留）、`harness`、合并后的 `requires`、`preferredAgents`、设置（非敏感设置加设置槽位的本机取值）、角色（环境角色后接席位角色）、指令，预设会话另带执行绑定 `binding`。席位给了 `tools` 时再收紧：只留列出的插件及其设置与授权，给了 `tools.slots` 就只留至少有一个来源槽位既被列出、又在批准上限里的操作授权。槽位声明、`local`、密文都不进快照。
 
+准入用锚点的 `owner` 核对后端服务 ID，`location` 仅供显示。需要核验运行时时，先确认 `participant.runtime.holder` 是本机，再用 `{kind, id}` 读取记录。
+
 主体由宿主填写；本机记录只给机主，现在没有可拒的主体。插件不在、超时按暂不可用处理是宿主的事，插件只回 `allow` 或 `deny`。
 
 修订号是记录信封的版本（`<sequence>:<version>`）。配置缺口：未绑定的记录或设置槽位、未绑定执行的席位；有缺口时 `status.setup` 为 `incomplete`。席位摘要里，环境有缺口或该席位没绑执行为 `setup-incomplete`，环境不在 `active` 为 `unavailable`。
