@@ -5,6 +5,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { UNBOUND } from '../isolated-runtime.mjs';
 import { antigravityAdapter, layerConfig } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
+import { Turns } from './turns.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
@@ -49,21 +50,63 @@ const binding = await readBinding(bindingFile) ?? (restoring(request.method) ? n
 const located = await selectLayer(candidates, adapter.descriptor, stop.signal, { binding, requestProjectRoot: adapter.requestProjectRoot });
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Map();
-function track({ method, id }) {
+function track({ method, id, params }) {
   if (opening.includes(method) || method === 'session/prompt') pending.set(id, method);
+  if (method === 'session/prompt') flush.push(...turns.begin(id, params?.sessionId));
 }
+// Upstream error notices are told as the turn's error, as the other entries do. The guest's transcript is out of reach, so only the notice counts.
+const turns = new Turns();
+const flush = []; // what a new prompt lets go of is passed on before the next message from agy
+let runtime;
 const output = new PassThrough();
+const OBJECT = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Sanitized runtime facts of the guest, for the project machine to read next to the answer; never longer than 1 KiB, and never in the way of it.
+async function diagnose() {
+  const { runnerVersion, engine, generation, restored } = runtime.info();
+  const network = await runtime.sampleNetworkStats();
+  const build = network => ({ v: 1, substrate: 'nocturne', ...(engine && { engine }), ...(runnerVersion && { runnerVersion }),
+    ...(generation !== undefined && { generation }), ...(restored !== undefined && { restored }), ...(network && { network }) });
+  return [build(network), build()].find(diagnostics => Buffer.byteLength(JSON.stringify(diagnostics)) <= 1024);
+}
+
+function attach(message, diagnostics) {
+  const field = message.error ? 'error' : 'result';
+  const value = message[field];
+  const meta = field === 'error' ? value.data ?? undefined : value;
+  if (!OBJECT(value) || (meta !== undefined && !OBJECT(meta))) return;
+  const coda = { ...meta?._meta?.coda, runtimeDiagnostics: diagnostics };
+  const _meta = { ...meta?._meta, coda };
+  message[field] = field === 'error' ? { ...value, data: { ...value.data, _meta } } : { ...value, _meta };
+}
+
+// What the runner said before it exited is still to be screened, so Turns is only let go once everything buffered has been read.
 async function* replies() {
+  try { yield* screening(); } finally { turns.clear(); }
+}
+async function* screening() {
   for await (let line of createInterface({ input: output })) {
     const message = line.trim() && JSON.parse(line);
-    if (!message.method && opening.includes(pending.get(message.id)) && message.result && !fault) {
+    const kind = message.method ? undefined : pending.get(message.id);
+    yield* flush.splice(0).map(held => JSON.stringify(held) + '\n');
+    const screened = turns.screen(message);
+    for (const held of screened.before) yield JSON.stringify(held) + '\n';
+    if (!screened.keep) continue;
+    if (!message.method && opening.includes(kind) && message.result && !fault) {
       try { await replaceCredentialFile(bindingFile, JSON.stringify(located.identity), stop.signal); }
       catch { fault = '无法保存会话沙箱绑定'; }
     }
+    let reply = message;
     if (!message.method && pending.delete(message.id) && fault) {
-      line = JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } });
+      reply = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } };
       fault = null;
     }
+    if (kind === 'session/prompt' && runtime) {
+      const diagnostics = await diagnose();
+      if (diagnostics) attach(reply, diagnostics);
+    }
+    // Turns may have changed the answer of a prompt; every other line goes on as it came.
+    if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
     yield line + '\n';
   }
 }
@@ -99,6 +142,7 @@ async function* requests() {
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
   output, input: Readable.from(requests(), { objectMode: false }),
+  onRuntime: handle => { runtime = handle; },
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;
     instructions = projectInstructions(projectEnvironment);

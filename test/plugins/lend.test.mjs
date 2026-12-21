@@ -348,7 +348,8 @@ test('Antigravity surfaces a writeback conflict on the first prompt reply only, 
   assert.deepEqual(await f.results(), [{ result: 'conflict' }]);
   assert.equal(first.error.code, -32603);
   assert.match(first.error.message, /写回冲突/);
-  assert.deepEqual(second, JSON.parse(reply(2)));
+  assert.deepEqual(second, { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
+    _meta: { coda: { runtimeDiagnostics: { v: 1, substrate: 'nocturne', engine: 'hardware', runnerVersion: 'test', restored: true } } } } });
 });
 
 test('idle requires silence, no partial frames and no open request in either direction, even for the same id', async t => {
@@ -628,4 +629,105 @@ test('Antigravity declines idle storage on the legacy direct route', async t => 
   const descriptor = await f.descriptor();
   assert.ok(descriptor.requires.includes('idle-snapshot'));
   assert.equal(descriptor.idleSnapshot, false);
+});
+
+// The borrowed entry: upstream error notices are the turn's error, and a sanitized runtime summary rides on the final answer of each prompt.
+const NETWORK = 'There was a network issue connecting to the server, please try again.';
+const features = ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'];
+const netStats = { scope: 'generation', tcpLimit: 0, dialTimeout: 1, dialFailed: 2, tcpReadError: 3, tcpWriteError: 4, tcpRestoreReset: 5, dnsNameLimit: 1_000_000,
+  rxBytesBucket: '1MiB-16MiB', txBytesBucket: '<64KiB' };
+const generation = { ...running.params, generation: 3 };
+const identity = { v: 1, substrate: 'nocturne', engine: 'hardware', runnerVersion: 'test', generation: 3, restored: true };
+const update = (text, sessionId = 's1') => JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId,
+  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }) + '\n';
+const finish = (reply, id = 1) => JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n';
+
+// Plays one prompt of session `s1` against a runner that says `output` after the prompt arrived, then `serve`s network.stats.
+async function prompted(t, { output, serve, stats = true, state = generation, ids = [1] }) {
+  const f = await release(t, [ready, { notify: 'state', params: state }, { consume: true }, { output },
+    ...(serve ? [{ serve }] : [])], { version: { features: stats ? [...features, 'net-stats'] : features } });
+  const entry = isolated(f);
+  // The first frame is read apart from the rest; a prompt behind an initialize is what a real session sends.
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":0,"method":"initialize"}\n'
+    + ids.map(id => JSON.stringify({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: 's1' } }) + '\n').join(''));
+  const { stdout, stderr } = await entry;
+  return { messages: stdout.trim().split('\n').map(JSON.parse), stderr };
+}
+
+for (const text of [`⚠ ${NETWORK}`, `\n⚠ ${NETWORK}\n`, NETWORK]) test(`Antigravity borrowed turn ends in a plain error for ${JSON.stringify(text)}`, async t => {
+  const { messages, stderr } = await prompted(t, { output: update(text) + finish({ result: { stopReason: 'end_turn' } }), serve: { result: { network: netStats } } });
+  assert.equal(messages.length, 1);
+  const [{ error, result }] = messages;
+  assert.equal(result, undefined);
+  assert.deepEqual([error.code, error.message], [-32603, NETWORK]);
+  assert.deepEqual(error.data, { _meta: { coda: { runtimeDiagnostics: { ...identity, network: netStats } } } });
+  assert.match(stderr, /network issue/);
+});
+
+test('Antigravity borrowed turn does not mistake text quoting the network sentence for an error, and the answer carries the summary', async t => {
+  const quoting = `The log says "${NETWORK}"`;
+  const { messages } = await prompted(t, { output: update(quoting) + update(`⚠ ${NETWORK}\nthen more`) + update('done')
+    + finish({ result: { stopReason: 'end_turn', other: 1, _meta: { keep: true, coda: { kept: 2 } } } }), serve: { result: { network: netStats } } });
+  assert.equal(messages.length, 4, 'every update before the answer stays before it');
+  assert.deepEqual(messages.slice(0, 3).map(m => m.params.update.content.text), [quoting, `⚠ ${NETWORK}\nthen more`, 'done']);
+  assert.deepEqual(messages[3], { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn', other: 1,
+    _meta: { keep: true, coda: { kept: 2, runtimeDiagnostics: { ...identity, network: netStats } } } } });
+});
+
+test('Antigravity borrowed native error keeps its fields next to the summary', async t => {
+  const { messages } = await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data: { keep: 1, _meta: { coda: { failure: { kind: 'x' } }, other: 2 } } } }),
+    serve: { result: { network: netStats } } });
+  assert.deepEqual(messages, [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'boom',
+    data: { keep: 1, _meta: { other: 2, coda: { failure: { kind: 'x' }, runtimeDiagnostics: { ...identity, network: netStats } } } } } }]);
+});
+
+test('Antigravity borrowed summary omits network for a runner without net-stats but keeps version and generation', async t => {
+  const { messages } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false });
+  assert.deepEqual(messages, [{ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn', _meta: { coda: { runtimeDiagnostics: identity } } } }]);
+  const { messages: software } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false,
+    state: { ...running.params, engine: 'software', restored: false, generation: 0 } });
+  assert.deepEqual(software[0].result._meta.coda.runtimeDiagnostics, { ...identity, engine: 'software', restored: false, generation: 0 });
+});
+
+test('Antigravity borrowed turn answers quietly when network.stats times out or fails', async t => {
+  const answer = finish({ result: { stopReason: 'end_turn' } });
+  for (const serve of [{ hang: true }, { error: { code: -32601, message: 'Method not found' } }, { result: {} }]) {
+    const started = performance.now();
+    const { messages } = await prompted(t, { output: answer, serve });
+    assert.deepEqual(messages[0].result, { stopReason: 'end_turn', _meta: { coda: { runtimeDiagnostics: identity } } }, JSON.stringify(serve));
+    if (serve.hang) assert.ok(performance.now() - started >= 200);
+  }
+});
+
+test('Antigravity borrowed summary keeps only whitelisted network fields and refuses unexpected values', async t => {
+  const run = async network => (await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), serve: { result: { network } } }))
+    .messages[0].result._meta.coda.runtimeDiagnostics;
+  assert.deepEqual(await run({ ...netStats, host: '10.0.0.1', extra: { a: 1 } }), { ...identity, network: netStats });
+  for (const bad of [{ ...netStats, scope: 'process' }, { ...netStats, dialFailed: 1_000_001 }, { ...netStats, dialFailed: -1 }, { ...netStats, tcpLimit: 1.5 },
+    { ...netStats, tcpLimit: '1' }, { ...netStats, rxBytesBucket: '10.0.0.1' }, { ...netStats, txBytesBucket: undefined }, 'x', null])
+    assert.deepEqual(await run(bad), identity, JSON.stringify(bad));
+});
+
+test('Antigravity borrowed summary drops generation metadata that is out of range', async t => {
+  const { messages } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false,
+    state: { ...running.params, engine: 'vm', restored: 'yes', generation: 1_000_001 } });
+  assert.deepEqual(messages[0].result._meta.coda.runtimeDiagnostics, { v: 1, substrate: 'nocturne', runnerVersion: 'test' });
+});
+
+test('Antigravity borrowed summary also reaches an error whose data is null, and leaves data that is not an object alone', async t => {
+  const diagnostics = { ...identity, network: netStats };
+  const run = async data => (await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data } }), serve: { result: { network: netStats } } })).messages[0].error;
+  assert.deepEqual(await run(null), { code: -32000, message: 'boom', data: { _meta: { coda: { runtimeDiagnostics: diagnostics } } } });
+  for (const data of ['text', [1], 7]) assert.deepEqual(await run(data), { code: -32000, message: 'boom', data });
+});
+
+test('Antigravity borrowed turn still screens what the runner said before exiting while the summary was being sampled', async t => {
+  // The first answer waits for network.stats; the runner exits right after reading that request, with the second turn's notice and answer already buffered.
+  const answer = finish({ result: { stopReason: 'end_turn' } });
+  const second = update(`⚠ ${NETWORK}`) + finish({ result: { stopReason: 'end_turn' } }, 2);
+  const { messages } = await prompted(t, { ids: [1, 2], output: answer + second, serve: { hang: true } });
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].id, 1);
+  assert.equal(messages[0].result.stopReason, 'end_turn');
+  assert.deepEqual([messages[1].id, messages[1].result, messages[1].error.code, messages[1].error.message], [2, undefined, -32603, NETWORK]);
 });

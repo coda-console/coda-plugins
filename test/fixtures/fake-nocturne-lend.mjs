@@ -32,6 +32,14 @@ for (const action of plan.steps) {
   if (action.output) process.stdout.write(action.output);
   if (action.stderr) process.stderr.write(action.stderr);
   if (action.echo) process.stdout.write(await text(process.stdin));
+  if (action.consume) await text(process.stdin);
+  // The plugin asks network.stats on this channel; `serve` answers it with `result` or `error`, or reads it and stays silent (`hang`).
+  if (action.serve) {
+    const request = JSON.parse((await replies.next()).value);
+    assert.equal(typeof request.id, 'number');
+    assert.deepEqual({ ...request, id: 0 }, { jsonrpc: '2.0', id: 0, method: 'network.stats', params: {} });
+    if (!action.serve.hang) send({ id: request.id, ...action.serve });
+  }
   if (action.stop) {
     assert.deepEqual(JSON.parse((await replies.next()).value), { jsonrpc: '2.0', method: 'stop' });
     break;

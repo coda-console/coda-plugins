@@ -30,12 +30,18 @@ export const META_UPDATES = new Set(['usage_update', 'available_commands_update'
 // Whether the text `terminalErrorNotice` told is a server error by its own head: a 4xx whose text quotes a "(code 503):" is not.
 export const serverNotice = text => /^[A-Z][A-Z0-9_]* \(code 5\d\d\):/.test(text);
 
+// agy tells a dropped upstream connection, which has no status code, as this one sentence; it is an ordinary failure, not a service one:
+// retrying it only keeps the session waking up to the same words.
+const NETWORK = /^(?:⚠\s*)?(There was a network issue connecting to the server, please try again\.)$/;
+
 export function terminalErrorNotice(message) {
   const update = message?.params?.update;
   if (message?.method !== 'session/update' || update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text') return null;
   const text = update.content.text;
   if (typeof text !== 'string') return null;
   const line = text.trim();
+  const network = NETWORK.exec(line);
+  if (network) return network[1];
   if (line.startsWith('⚠ ') && QUOTA.test(line.slice(2))) return line.slice(2);
   return TERMINAL.exec(line)?.[1] ?? null;
 }
