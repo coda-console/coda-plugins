@@ -4,12 +4,14 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.1.0` 的制品来自 nocturne 提交 `073d0c9`。`providerFS` 以 `O(1)` 时间查询文件打开历史，`providercache` 修复了重新列出目录或目录消失时缓存未正确失效的问题。本版包含 AppArmor 路径白名单对 `@` 字符的修复，未引入任何 Darwin 运行时文件。
+
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-fe2ca63 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-fe2ca63) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-073d0c9 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-073d0c9) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.0.1"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.1.0"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
