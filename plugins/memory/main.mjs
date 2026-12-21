@@ -9,7 +9,7 @@
 //   别台的经私有流转给它。多台持有报 name_conflict（在要放弃的机器把名字加进 memory.disabledNames 即收敛）；有机器问不到时，
 //   没找到持有机就报 discovery_incomplete（上次知道的持有机问不到则报 holder_offline），不在本机另建；写请求发出后断线，
 //   holder_offline 的 effects 是 unknown。新建只在本机：create 显式建空本；工作区 .coda/memory.json 声明过的名字，
-//   全空间确认没有持有机后，第一次 note 就地建出。forget 只在持有机本机用。
+//   全空间确认没有持有机后，第一次 note 就地建出（note 带 existing 时不建，报 book_not_found）。forget 只在持有机本机用。
 //   空间没有中心，插件不做跨机锁或选主：同机并发由记忆本锁串行，跨机新建前问遍每台；两台恰在同一窗口各建一本时，
 //   之后按 name_conflict 停写、由机主用 memory.disabledNames 收敛，不丢数据。
 // 持有端：私有流只收空间里装了本插件的机器（它们的节点记录本机看得到）上本插件后端的请求，不收好友、客户端与别的插件，
@@ -279,7 +279,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (input.name === undefined) throw invalid('create 须给 name');
       return create(input, settings);
     }
-    const { name: given, ...rest } = input;
+    const { name: given, existing, ...rest } = input;
     let declared;
     const declaredNames = async () => (declared ??= await declarations(parent)).names;
     let name = given;
@@ -309,6 +309,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (!known || operation !== 'note') {
         throw error('book_not_found', `没有名为 ${name} 的记忆本：先用 memory_engine_list 查已有的名字，或用 memory_engine_create 新建`);
       }
+      if (existing) throw error('book_not_found', `记忆本 ${name} 还没有：这次只追加到已有的本（existing），没有新建；请机主先建好它`);
     } else if (!holder.local && operation === 'forget') {
       throw error('forbidden', `forget 只能在持有机本机使用：记忆本 ${name} 在 ${holder.name}`);
     }

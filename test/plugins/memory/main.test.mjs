@@ -276,6 +276,19 @@ test('name 的省略与新建：单本声明可省略；多本或无声明要 na
   assert.equal((await a.call('recall', { pattern: '单本' })).name, 'two');
 });
 
+test('note 带 existing 只追加到已有的本：声明了但还没有的本报 book_not_found、什么都不建，空本照常追加', async t => {
+  const [a] = await space(t);
+  declare(a.repo, 'guest-notes');
+  a.workspace(a.repo);
+  for (const input of [{ name: 'guest-notes', text: '缺本', existing: true }, { text: '缺本', existing: true }])
+    await assert.rejects(a.call('note', input), { code: 'book_not_found', effects: 'none', message: /guest-notes 还没有.*没有新建/ });
+  assert.deepEqual(readdirSync(a.state), []);
+  assert.equal((await a.call('create', { name: 'guest-notes' })).total, 0);
+  assert.equal((await a.call('note', { name: 'guest-notes', text: '空本', existing: true })).id, 0);
+  assert.equal((await a.call('note', { text: '省略 name', existing: true })).id, 1);
+  await assert.rejects(a.call('note', { name: 'guest-notes', text: 'x', existing: 'yes' }), { code: 'invalid_input' });
+});
+
 test('别台持有：按名发现并转发 wake、note、nap、recall、zoom，写进持有机的同一本；forget 只能在持有机本机；list 汇总各台', async t => {
   const [a, b] = await space(t, ['甲', '乙']);
   await a.call('create', { name: 'shared-notes' });

@@ -190,9 +190,9 @@ coda resources list memory-1engine-22
 
 ## 场景 8 · 访客隔离
 
-让受限访客在 `R` 的会话里调用 `memory_engine_list` 与 `memory_engine_wake`（`name` 为 `memory-verify`，再换一个不存在的名字）。
+让持有 `R` 普通授权的受限访客在 `R` 的会话里调用 `memory_engine_list`，再对一个 `R` 没有声明、但空间里存在的名字和一个不存在的名字各调 `memory_engine_wake`。
 
-预期：全部 `forbidden`、`effects: none`，两个名字的消息逐字相同（不透露名字存不存在）；`M` 的 `shasum` 不变。拿不到访客时本场景记为未验证。
+预期：全部 `forbidden`、`effects: none`，两个名字的消息逐字相同（不透露名字存不存在）；`M` 的 `shasum` 不变。访客对 `memory-verify` 的 `wake` 由宿主判定：不含访客使用权的宿主同样 `forbidden`，含的宿主放行。拿不到访客时本场景记为未验证。
 
 ## 场景 9 · 跨机按名读写与冲突收敛
 

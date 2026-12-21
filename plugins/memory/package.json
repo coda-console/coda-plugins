@@ -2,12 +2,12 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "具名的长期研究记忆：零依赖的 OptMem 引擎，每本记忆按名字存在持有它的那台机器的插件状态目录里（只追加的定宽日志加摘要树），唤醒时近处原文、远处摘要，落在行数预算内；装上即全空间生效，仓内 .coda/memory.json 声明了名字的工作区开场才带上记忆说明，空间里任意机器的机主会话都能按名读写，访客一律拒绝",
+  "description": "具名的长期研究记忆：零依赖的 OptMem 引擎，每本记忆按名字存在持有它的那台机器的插件状态目录里（只追加的定宽日志加摘要树），唤醒时近处原文、远处摘要，落在行数预算内；装上即全空间生效，仓内 .coda/memory.json 声明了名字的工作区开场才带上记忆说明，空间里任意机器的机主会话都能按名读写，访客能否使用由宿主判定",
   "icon": {
     "symbol": "brain",
     "color": "purple"
   },
-  "version": "1.1.0",
+  "version": "1.1.1",
   "coda": {
     "channels": [
       "stable",
@@ -521,6 +521,10 @@
                   "type": "string",
                   "minLength": 1,
                   "description": "一行记忆的正文。"
+                },
+                "existing": {
+                  "type": "boolean",
+                  "description": "为 true 时只追加到已有的本：本还没有就报 book_not_found，不新建。宿主对访客的 note 自动带上。"
                 }
               },
               "required": [
