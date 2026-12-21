@@ -27,7 +27,7 @@ function shaped(protocol, operation, value) {
   return value;
 }
 
-// 替身宿主：记录按「种类 + key」存，ID 由它们派生，修订号是 `1:<写入次数>`。
+// 替身宿主：记录按「种类 + key」存，ID 由它们派生，修订号是 `<创建序号>:<该条版本>`。
 // 读别的种类像宿主一样按清单核权：自己实现的种类直接读，其余须在 uses 里写了该协议一个带读取的权限组。
 function host(state, manifest = MANIFEST) {
   const records = new Map(), handlers = new Map(), puts = [];
@@ -42,8 +42,9 @@ function host(state, manifest = MANIFEST) {
     async put({ kind, key }, { spec, status }) {
       puts.push(kind);
       const before = records.get(`${kind}\0${key}`);
-      const entry = { owner: MACHINE, location: MACHINE, id: id(kind, key), plugin: 'environments', key, local: true,
-        spec: structuredClone(spec), status: structuredClone(status ?? before?.status ?? {}), version: `1:${++sequence}` };
+      const [created, version] = before ? before.version.split(':') : [++sequence, 0];
+      const entry = { owner: MACHINE, location: '书房 Mac', id: id(kind, key), plugin: 'environments', key, local: true,
+        spec: structuredClone(spec), status: structuredClone(status ?? before?.status ?? {}), version: `${created}:${Number(version) + 1}` };
       records.set(`${kind}\0${key}`, entry);
       return structuredClone(entry);
     },
@@ -65,8 +66,8 @@ function host(state, manifest = MANIFEST) {
     return (handler.run ?? handler)(input, context(kind, recordId, input, caller));
   };
   // 换代后宿主把上一代没做完的调用交给 resume。
-  const resume = (kind, recordId, operation, input) => {
-    const ctx = context(kind, recordId, input);
+  const resume = (kind, recordId, operation, input, caller = CODA) => {
+    const ctx = context(kind, recordId, input, caller);
     return handlers.get(`${kind}/${operation}`).resume({ id: ctx.id, record: ctx.record, op: operation, input, progress: null, canceled: false }, ctx);
   };
   return { coda, records, handlers, puts, call, resume };
@@ -110,9 +111,9 @@ test('启动时按固定 key 建一条锚点，重复启动不建第二条，挂
   const anchors = [...h.records.values()].filter(entry => entry.id === h.anchor);
   assert.equal(anchors.length, 1);
   assert.deepEqual([...h.records.keys()], [`${MANAGER}\0local`]);
-  assert.deepEqual([...h.handlers.keys()].sort(), [...['list', 'draft', 'save'].map(name => `${MANAGER}/${name}`),
+  assert.deepEqual([...h.handlers.keys()].sort(), [...['list', 'draft', 'save', 'migrate'].map(name => `${MANAGER}/${name}`),
     ...['get', 'draft', 'save', 'bind', 'configure', 'retire', 'admit'].map(name => `${ENV}/${name}`)].sort());
-  for (const [kind, names] of [[MANAGER, ['draft', 'save']], [ENV, ['draft', 'save', 'bind', 'configure', 'retire']]]) {
+  for (const [kind, names] of [[MANAGER, ['draft', 'save', 'migrate']], [ENV, ['draft', 'save', 'bind', 'configure', 'retire']]]) {
     for (const name of names) assert.deepEqual(Object.keys(h.handlers.get(`${kind}/${name}`)).sort(), ['resume', 'run']);
   }
   assert.equal(typeof h.handlers.get(`${ENV}/admit`), 'function');
@@ -133,13 +134,6 @@ test('锚点 save 新建、@2 save 修改都成功，结果是管理态', async 
   assert.equal(saved.spec.name, '改过的名字');
   assert.notEqual(saved.revision, created.revision);
   assert.deepEqual(saved.record, created.record);
-
-  // 迁移约定：带 legacy 的取 env:<旧 ID> 或 project:<目录 ID>。
-  await h.manager('save', { requestId: 'r3', expectedRevision: null, spec: { ...free, legacy: { environmentId: '11111111-1111-4111-8111-111111111111' } } });
-  await h.manager('save', { requestId: 'r4', expectedRevision: null, spec: { ...free, fileSource: { kind: 'directory', project: 'p1' }, legacy: { project: 'p1' } } });
-  assert.ok(h.records.has(`${ENV}\0env:11111111-1111-4111-8111-111111111111`));
-  assert.ok(h.records.has(`${ENV}\0project:p1`));
-  await assert.rejects(h.manager('save', { requestId: 'r5', expectedRevision: null, spec: { ...free, legacy: { project: 'p1' } } }), { code: 'conflict' });
 });
 
 test('起草不改记录，草稿按 draftId 加 digest 保存；摘要不符被拒', async t => {
@@ -541,6 +535,16 @@ test('admit deny：retired、disabled、setup-incomplete、not-permitted、inval
   assert.deepEqual(await admit(broken.record.id), { decision: 'deny', reason: 'invalid' });
 });
 
+test('普通机名下首投按服务 ID 准入，显示名不能充当持有机', async t => {
+  const h = await started(t);
+  const { record } = await h.manager('save', { requestId: 'create', expectedRevision: null, spec: free });
+  const { owner, location } = await h.coda.get(record);
+  assert.notEqual(location, owner);
+  const first = machine => h.environment(record.id, 'admit', admitInput({ entry: 'first' }), { machine });
+  assert.equal((await first(MACHINE)).decision, 'allow');
+  await assert.rejects(first(location), { code: 'forbidden' });
+});
+
 test('admit 只认本机编排：原生机主、页面、插件、会话来历带插件、别台转来的都被拒', async t => {
   const h = await started(t);
   const created = await h.manager('save', { requestId: 'r1', expectedRevision: null, spec: preset });
@@ -611,4 +615,178 @@ test('合成后超限：席位角色接上环境角色超长、设置并入槽�
   const seated = await h.manager('save', { requestId: 'r3', expectedRevision: null, spec: preset });
   Object.assign(h.records.get(`${ENV}\0${(await h.coda.get(seated.record)).key}`).spec, { role: long, presets: wordy.presets });
   assert.deepEqual(await h.environment(seated.record.id, 'admit', admitInput(), CODA), { decision: 'deny', reason: 'invalid' });
+});
+
+for (const tools of [{}, { plugins: [], slots: [] }, { plugins: ['review'] }, { slots: ['repo'] }]) {
+  test('席位只保留点名工具 ' + JSON.stringify(tools), async t => {
+    const h = await started(t);
+    const spec = { ...preset, capabilities: slotted.capabilities, slots: [slotted.slots[0]],
+      presets: [{ ...preset.presets[0], tools }] };
+    const { record, revision } = await h.manager('save', { requestId: 'save', expectedRevision: null, spec });
+    await h.environment(record.id, 'bind', { requestId: 'bind', expectedRevision: revision, slots: [{ slot: 'repo', record: { recordId: REPO } }] });
+    const { effective } = await h.environment(record.id, 'admit', admitInput(), CODA);
+    assert.deepEqual(effective.plugins ?? [], tools.plugins?.length ? preset.plugins : []);
+    assert.deepEqual(effective.capabilities.allowedOperations, tools.slots?.length
+      ? ['read', 'comment'].map(operation => ({ protocol: 'github/repo@1', operation, recordId: REPO })) : []);
+  });
+}
+
+const migration = { requestId: 'm1', environmentId: REPO, revision: '2:1',
+  spec: { name: '迁移', allowedCapabilities: ['coda'], minimumIsolation: 'app-sealed' }, status: { state: 'active' } };
+const migrated = h => h.records.get(ENV + '\0env:' + REPO);
+
+test('迁移串行幂等，两次写入，基准记第一次写入后的修订', async t => {
+  const h = await started(t);
+  const run = () => h.manager('migrate', migration, CODA);
+  const [a, b] = await Promise.all([run(), run()]);
+  assert.deepEqual(a, b);
+  assert.deepEqual(migrated(h).spec.legacy, { environmentId: REPO, base: { legacy: '2:1', migrated: '2:1' } });
+  assert.equal(a.revision, '2:2');
+  assert.deepEqual(await h.resumed.manager('migrate', migration), a);
+});
+
+test('旧修订乱序到达不能覆盖已完成的迁移', async t => {
+  const h = await started(t);
+  const a = await h.manager('migrate', { ...migration, revision: '2:2', requestId: 'new' }, CODA);
+  await assert.rejects(h.manager('migrate', migration, CODA), { code: 'revision_conflict' });
+  assert.equal(migrated(h).version, a.revision);
+});
+
+for (const step of [1, 2]) test('迁移第 ' + step + ' 步写后断连，重启补完或重放', async t => {
+  const h = await started(t);
+  const put = h.coda.put;
+  let count = 0;
+  h.coda.put = async (...args) => {
+    const saved = await put(...args);
+    if (args[0].kind === ENV && ++count === step) throw new Error('断连');
+    return saved;
+  };
+  await assert.rejects(h.manager('migrate', migration, CODA), /断连/);
+  assert.equal(!!migrated(h).spec.legacy.base, step === 2);
+  deactivate();
+  await activate(h.coda);
+  const result = await h.resumed.manager('migrate', migration);
+  assert.equal(result.revision, migrated(h).version);
+  assert.equal(migrated(h).spec.legacy.base.migrated, '2:1');
+  assert.equal(count, 2);
+  assert.deepEqual(await h.manager('migrate', migration, CODA), result);
+  assert.equal(count, 2);
+});
+
+test('迁移后编辑再重放不覆盖，普通保存保留来源', async t => {
+  const h = await started(t);
+  const a = await h.manager('migrate', migration, CODA);
+  const legacy = migrated(h).spec.legacy;
+  const draft = await h.environment(a.record.id, 'draft', { requestId: 'draft', base: a.revision, spec: free });
+  const { draftId, digest } = draft;
+  const saved = await h.environment(a.record.id, 'save', { requestId: 'edit', expectedRevision: a.revision, draftId, digest });
+  assert.deepEqual(saved.spec.legacy, legacy);
+  assert.deepEqual(await h.manager('migrate', migration, CODA), a);
+  assert.equal(migrated(h).version, saved.revision);
+  assert.equal(migrated(h).spec.name, free.name);
+});
+
+test('migrate 首次与续做都只认本机编排', async t => {
+  const h = await started(t);
+  for (const caller of [{ machine: MACHINE, source: 'page' }, { ...OWNER, machine: MACHINE },
+    { machine: MACHINE, plugin: 'environments' }, { machine: MACHINE, source: 'agent', parent: { kind: 'thread', id: 't' } },
+    { machine: OTHER }, null]) {
+    await assert.rejects(h.manager('migrate', migration, caller), { code: 'forbidden' });
+    await assert.rejects(h.resume(MANAGER, h.anchor, 'migrate', migration, caller), { code: 'forbidden' });
+  }
+  assert.equal(migrated(h), undefined);
+});
+
+test('普通 draft、save 不能提供来源，直接编辑与续做都保留原基准', async t => {
+  const h = await started(t);
+  const { record, revision } = await h.manager('migrate', migration, CODA);
+  const original = migrated(h).spec.legacy;
+  for (const legacy of [original, { environmentId: OTHER }, { project: 'p1' }, null]) {
+    const input = { requestId: 'forge', spec: { ...free, legacy } };
+    await assert.rejects(h.manager('draft', input), { code: 'invalid_input' });
+    await assert.rejects(h.manager('save', { ...input, expectedRevision: null }), { code: 'invalid_input' });
+    await assert.rejects(h.environment(record.id, 'draft', { ...input, base: revision }), { code: 'invalid_input' });
+    await assert.rejects(h.environment(record.id, 'save', { ...input, expectedRevision: revision }), { code: 'invalid_input' });
+  }
+  const input = { requestId: 'edit', expectedRevision: revision, spec: free };
+  const saved = await h.environment(record.id, 'save', input);
+  assert.deepEqual(saved.spec.legacy, original);
+  assert.deepEqual(await h.resumed.environment(record.id, 'save', input), saved);
+});
+
+test('来源先改时宿主拒绝切换，首写不可见，按新修订补完；恢复后不再迁移', async t => {
+  const h = await started(t), put = h.coda.put;
+  let current = '2:2';
+  h.coda.put = async (at, value) => {
+    const base = value.spec.legacy?.base;
+    if (base && base.legacy !== current) throw h.coda.error('revision_conflict', '来源已变');
+    if (base) assert.equal(base.migrated, migrated(h).version);
+    return put(at, value);
+  };
+  await assert.rejects(h.manager('migrate', migration, CODA), { code: 'revision_conflict' });
+  for (const projection of ['use', 'manage']) {
+    assert.deepEqual(await h.manager('list', { projection }), { environments: [] });
+    await assert.rejects(h.environment(migrated(h).id, 'get', { projection }), { code: 'not_found' });
+  }
+  const next = { ...migration, requestId: 'm2', revision: current, spec: { ...migration.spec, name: '最新' } };
+  const result = await h.manager('migrate', next, CODA);
+  assert.equal(migrated(h).spec.name, '最新');
+  current = '2:3';
+  await assert.rejects(h.manager('migrate', { ...next, revision: current, requestId: 'm3' }, CODA), { code: 'revision_conflict' });
+  assert.equal(migrated(h).version, result.revision);
+});
+
+test('只在 migrate 允许迁入退役态；新导入初态 disabled，续做保持初态', async t => {
+  const h = await started(t);
+  const input = { requestId: 'import', expectedRevision: null, spec: free, state: 'disabled' };
+  const saved = await h.manager('save', input);
+  assert.equal(saved.status.state, 'disabled');
+  assert.deepEqual(await h.resumed.manager('save', input), saved);
+  await assert.rejects(h.manager('save', { ...input, requestId: 'x', state: 'retired' }), { code: 'invalid_input' });
+  const { record, revision } = await h.manager('migrate', { ...migration, status: { state: 'retired' } }, CODA);
+  assert.equal(migrated(h).status.state, 'retired');
+  await assert.rejects(h.environment(record.id, 'configure', { requestId: 'on', state: 'active', expectedRevision: revision }), { code: 'invalid_state' });
+});
+
+test('自由与席位环境使用态只带旧 ID，管理态保留完整迁移来源', async t => {
+  const h = await started(t);
+  for (const environmentId of [REPO, OTHER]) {
+    const spec = environmentId === REPO ? migration.spec : { ...migration.spec, selectionMode: 'preset',
+      presets: [{ presetId: 'a', title: '席位', binding: { agentRef: AGENT } }], defaultPresetId: 'a' };
+    const { record } = await h.manager('migrate', { ...migration, requestId: environmentId, environmentId, spec }, CODA);
+    const use = await h.environment(record.id, 'get', { projection: 'use' });
+    const list = await h.manager('list', { projection: 'use' });
+    assert.deepEqual(use.legacy, { environmentId });
+    assert.deepEqual(list.environments.find(row => row.record.id === record.id).legacy, use.legacy);
+    assert.equal(use.spec?.legacy, undefined);
+    if (environmentId === OTHER) assert.equal(use.spec, undefined);
+    assert.equal((await h.environment(record.id, 'get', { projection: 'manage' })).spec.legacy.base.legacy, migration.revision);
+  }
+});
+
+test('目标键已被普通环境占用时拒绝迁移，不改变该记录', async t => {
+  const h = await started(t);
+  const original = await h.coda.put({ kind: ENV, key: 'env:' + REPO }, { spec: free, status: { state: 'active' } });
+  await assert.rejects(h.manager('migrate', migration, CODA), { code: 'conflict' });
+  assert.deepEqual(migrated(h), original);
+});
+
+test('真实 Git 向量迁入后，默认席位使用原绑定、设置和授权，不携带候选', async t => {
+  const h = await started(t);
+  const { default: vectors } = await import('@coda-console/protocol/vectors/work-environment-blueprint.json', { with: { type: 'json' } });
+  const { spec } = vectors.record;
+  const { record, revision } = await h.manager('migrate', { ...migration, ...vectors.record }, CODA);
+  const managed = await h.environment(record.id, 'get', { projection: 'manage' });
+  assert.equal(managed.status.sync, undefined);
+  assert.deepEqual(managed.spec.local.approved.grants, vectors.record.status.sync.approved.grants);
+  const runtime = await h.coda.put({ kind: RUNTIME, key: 'rt' }, { spec: { agent: 'codex',
+    capabilities: { isolation: 'app-sealed', mcpReload: 'dynamic', modalities: { imageInput: true } } } });
+  const participant = { agentRef: spec.presets[0].binding.agentRef, runtime: { kind: RUNTIME, holder: MACHINE, id: runtime.id } };
+  const answer = await h.environment(record.id, 'admit', admitInput({ participant }), CODA);
+  assert.equal(answer.decision, 'allow');
+  assert.equal(answer.revision, revision);
+  assert.deepEqual(answer.effective.binding, spec.presets[0].binding);
+  assert.deepEqual(answer.effective.settings, { notes: spec.plugins[0].settings });
+  assert.deepEqual(answer.effective.capabilities.allowedOperations, spec.allowedOperations);
+  assert.deepEqual(answer.effective.plugins.map(p => p.plugin), ['notes']);
 });
