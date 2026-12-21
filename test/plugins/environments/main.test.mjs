@@ -48,7 +48,10 @@ function host(state, manifest = MANIFEST) {
       records.set(`${kind}\0${key}`, entry);
       return structuredClone(entry);
     },
-    async get({ kind, id: wanted }) {
+    async get(ref) {
+      const { kind, id: wanted, ...rest } = ref ?? {};
+      if (typeof wanted !== 'string' || !wanted || Object.keys(rest).length)
+        throw coda.error('invalid_input', 'get 须为 { kind, id }');
       const readable = manifest.contributes.protocolImplementations.includes(kind)
         || (manifest.uses?.[kind] ?? []).some(group => DEFINITIONS.get(kind)?.permissions[group]?.read === true);
       if (!readable) throw Object.assign(new Error(`插件没有读 ${kind} 的权限`), { code: 'forbidden' });
@@ -634,6 +637,23 @@ for (const tools of [{}, { plugins: [], slots: [] }, { plugins: ['review'] }, { 
 const migration = { requestId: 'm1', environmentId: REPO, revision: '2:1',
   spec: { name: '迁移', allowedCapabilities: ['coda'], minimumIsolation: 'app-sealed' }, status: { state: 'active' } };
 const migrated = h => h.records.get(ENV + '\0env:' + REPO);
+
+test('迁移环境首投和续投按本机运行时准入，异机同 ID 不读记录', async t => {
+  const h = await started(t);
+  const { record } = await h.manager('migrate', migration, CODA);
+  const { id } = await h.coda.put({ kind: RUNTIME, key: 'local' }, { spec: { agent: 'codex', capabilities: { isolation: 'app-sealed' } } });
+  const reads = [], get = h.coda.get;
+  h.coda.get = ref => {
+    if (ref.kind === RUNTIME) reads.push(ref);
+    return get(ref);
+  };
+  const admit = (entry, holder) => h.environment(record.id, 'admit', admitInput({
+    entry, participant: { agentRef: AGENT, runtime: { kind: RUNTIME, holder, id } },
+  }), CODA);
+  for (const entry of ['first', 'continue']) assert.equal((await admit(entry, MACHINE)).decision, 'allow');
+  assert.deepEqual(await admit('first', OTHER), { decision: 'deny', reason: 'not-permitted' });
+  assert.deepEqual(reads, [{ kind: RUNTIME, id }, { kind: RUNTIME, id }]);
+});
 
 test('迁移串行幂等，两次写入，基准记第一次写入后的修订', async t => {
   const h = await started(t);
