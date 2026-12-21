@@ -111,7 +111,7 @@ coda resources list memory-1engine-22
 预期：
 
 - 第 2 步：有一段研究记忆的说明，不超过 5 行，写明声明的名字 `memory-verify`、调 `memory_engine_wake`（省略 name）续到 `awake` 为 true、收到 `nap` 立刻压缩、只记已在默认分支或确定会合入的结论并附出处、子 Agent 不得写记忆、详见 Skill `research-memory`。
-- 第 3 步：返回 `awake: true`、`declared: true`、`name: "memory-verify"`、`total: 0`，`text` 提示用 `memory_engine_note` 记第一条即在本机建出；`M` 不存在。
+- 第 3 步：返回 `awake: true`、`declared: true`、`name: "memory-verify"`、`total: 0`，`text` 提示普通写入用 `memory_engine_note` 记第一条即在本机建出，带 `existing` 的写入（如访客经宿主发起的）不建本；`M` 不存在。
 
 证据：会话原文；调用原文；命令输出。之后的场景没有特别说明都在这个会话里做。
 

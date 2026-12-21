@@ -202,7 +202,7 @@ test('wake 省略 name：没有声明是 declared 为 false 的空操作；声�
   declare(a.repo, 'solo-notes');
   a.workspace(a.repo);
   assert.deepEqual(await a.call('wake'), { awake: true, declared: true, name: 'solo-notes', total: 0,
-    text: '记忆本 solo-notes 已在工作区声明，空间里还没有：用 memory_engine_note 记下第一条即在本机建出它。' });
+    text: '记忆本 solo-notes 已在工作区声明，空间里还没有：普通写入用 memory_engine_note 记下第一条即在本机建出它；带 existing 的写入（如访客经宿主发起的）不建本，要机主先在本机建好。' });
   await a.call('note', { text: '单本省略 name 也能记' });
   const solo = await a.call('wake');
   assert.equal(solo.declared, true);
