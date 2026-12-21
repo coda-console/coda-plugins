@@ -46,7 +46,7 @@ test('the patches apply to the locked codex-acp, and fail loudly once it changes
   assert.match(bundle, /      _meta: \{\n        steering: \{\n          supported: true\n        \},/);
 });
 
-test('through the real entry: Codex gets the instructions on thread/start and thread/resume, and an idle steer starts nothing', async t => {
+test('through the real entry: Codex gets instructions and usage attribution, and an idle steer starts nothing', async t => {
   const root = mkdtempSync(join(tmpdir(), 'coda-codex-instructions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   // The fixture's first turn in a state directory dies; here it has died already.
@@ -81,6 +81,9 @@ test('through the real entry: Codex gets the instructions on thread/start and th
   assert.deepEqual(threads().map(t => [t.method, t.params.developerInstructions]), [['thread/start', '# Coda client\n\nReplies are shown in Coda.']]);
   assert.equal((await request('session/prompt', { sessionId: opened.sessionId, prompt: [{ type: 'text', text: 'hi' }] })).result.stopReason, 'end_turn');
   assert.equal(turns(), 1);
+  const starts = read('threads.ndjson').filter(t => t.method === 'thread/start');
+  assert.deepEqual(starts.map(t => t.params.threadSource), ['user', 'thread_title']);
+  assert.deepEqual(read('prompts.ndjson').map(p => p.turnTrigger), ['composer', undefined], 'only the session prompt is a composer turn');
   // The turn has ended: the steer is not taken, and no turn is started for it.
   const steered = await request('_session/steering', { sessionId: opened.sessionId, prompt: [{ type: 'text', text: '先别改测试' }], _meta: { steering: { idleBehavior: 'promptRequired' } } });
   assert.deepEqual(steered.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
@@ -92,6 +95,7 @@ test('through the real entry: Codex gets the instructions on thread/start and th
   writeFileSync(join(root, 'developer_instructions.txt'), 'Own instructions.');
   await request('session/load', { sessionId: opened.sessionId, cwd: root, mcpServers: [], systemPrompt: systemPrompt('newer') });
   assert.deepEqual(threads().map(t => [t.method, t.params.developerInstructions]).at(-1), ['thread/resume', 'Own instructions.\n\nnewer']);
+  assert.equal('threadSource' in threads().at(-1).params, false, 'resume keeps the original thread source');
   // Without instructions of Coda's, Codex's own are left to Codex.
   await request('session/load', { sessionId: opened.sessionId, cwd: root, mcpServers: [] });
   assert.deepEqual(threads().map(t => [t.method, 'developerInstructions' in t.params]).at(-1), ['thread/resume', false]);
