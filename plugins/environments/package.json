@@ -4,13 +4,13 @@
   "displayName": "环境管理",
   "description": "持有本机的工作环境正本：列出、读取、起草、保存、绑定、启停、退役环境，并给本机编排做准入",
   "icon": { "symbol": "square.stack.3d.up.fill", "color": "indigo" },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "categories": [
     "工作流程"
   ],
   "type": "module",
   "engines": {
-    "coda": 87
+    "coda": 97
   },
   "main": "main.mjs",
   "uses": { "coda/agent-runtime@1": ["runtime"] },
@@ -34,6 +34,6 @@
     "lib"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.74.0"
+    "@coda-console/protocol": "6.87.0"
   }
 }
