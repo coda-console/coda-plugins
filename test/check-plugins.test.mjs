@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
-import { coenabledProblems, COPIES, copyProblems, observeLockProblems, OBSERVE_LOCKS, platformPackage, platformProblems, pluginProblems } from '../scripts/check-plugins.mjs';
+import { coenabledProblems, COPIES, copyProblems, nocturneProblems, observeLockProblems, OBSERVE_LOCKS, platformPackage, platformProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
@@ -163,4 +163,39 @@ test('observe 的两份锁：钉得不精确、条目的任何一项不符或两
   // 只改了其中一份的摘要（格式仍合法）：两份不一致。
   const other = 'sha512-' + 'A'.repeat(86) + '==';
   assert.match(problems({ only: 'npm-shrinkwrap.json', lock: l => { l.packages[key].integrity = other; } }).join('\n'), /在 package-lock\.json 与 npm-shrinkwrap\.json 里不一致/);
+});
+
+test('Nocturne 模块须随启动维护双协议，平台包精确钉版且与发布清单一致', t => {
+  assert.deepEqual(nocturneProblems(), []);
+  const check = (edit, file = 'package.json') => {
+    const files = {};
+    for (const name of ['package.json', 'artifacts.json', 'package-lock.json', 'npm-shrinkwrap.json']) {
+      const body = JSON.parse(readFileSync(join(pluginDir('nocturne'), name)));
+      if (name === file) edit(body);
+      files[name] = JSON.stringify(body);
+    }
+    return nocturneProblems(plugin(t, files)).join('\n');
+  };
+  assert.equal(check(() => {}), '');
+  assert.match(check(m => delete m.main), /main.mjs/);
+  assert.match(check(m => delete m.activationEvents), /启动/);
+  assert.match(check(m => m.engines.coda = 95), /96/);
+  for (const kind of ['coda/resource@1', 'coda/agent-sandbox@1'])
+    assert.ok(check(m => m.contributes.protocolImplementations = [kind]).includes('缺少 coda/'));
+  for (const file of ['main.mjs', 'npm-shrinkwrap.json'])
+    assert.ok(check(m => m.files = m.files.filter(name => name !== file)).includes(file));
+  for (const field of ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities'])
+    assert.match(check(m => m.contributes[field] = []), /不允许/);
+  assert.match(check(m => m.dependencies = {}), /不允许/);
+  const name = '@coda-console/nocturne-darwin-arm64';
+  assert.match(check(m => m.optionalDependencies[name] = '^2.0.2'), /未精确/);
+  assert.match(check(m => m.optionalDependencies.extra = '1.0.0'), /只能是/);
+  assert.match(check(a => a.platforms['darwin/arm64'].manifestSha256 = '0'.repeat(64), 'artifacts.json'), /release.json/);
+  for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
+    assert.match(check(l => l.version = '1.0.2', file), /根条目/);
+    assert.match(check(l => l.packages[''].version = '1.0.2', file), /根条目/);
+    assert.match(check(l => delete l.packages[''].optionalDependencies, file), /根条目/);
+    for (const field of ['version', 'resolved', 'integrity', 'optional', 'os', 'cpu'])
+      assert.ok(check(l => delete l.packages[`node_modules/${name}`][field], file).includes(file), field);
+  }
 });
