@@ -8,7 +8,7 @@ const handles = [];
 
 export async function activate(coda) {
   const anchor = await coda.put({ kind: MANAGER, key: 'local' }, { spec: {} });
-  const { anchor: collection, environment } = createEnvironments(coda, { store: openStore(coda.plugin.state), holder: anchor.location });
+  const { anchor: collection, environment } = createEnvironments(coda, { store: openStore(coda.plugin.state), holder: anchor.owner });
   for (const [operation, handler] of Object.entries(collection)) handles.push(coda.handle(MANAGER, operation, handler));
   for (const [operation, handler] of Object.entries(environment)) handles.push(coda.handle(ENVIRONMENT, operation, handler));
 }

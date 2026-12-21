@@ -366,7 +366,9 @@ export function createEnvironments(coda, { store, holder }) {
       if (binding && binding.agentRef !== participant.agentRef) return deny('not-permitted');
       const need = merged(spec.requires, seat?.requires, { isolation: spec.harness?.minimumIsolation }), implementations = seat?.agent?.implementations;
       if (implementations || !meets(need)) {
-        const runtime = participant.runtime && await coda.get(participant.runtime);
+        if (participant.runtime?.holder !== holder) return deny('not-permitted');
+        const { kind, id } = participant.runtime;
+        const runtime = await coda.get({ kind, id });
         if ((implementations && !implementations.includes(runtime?.spec.agent)) || !meets(need, runtime?.spec.capabilities)) return deny('not-permitted');
       }
       return { decision: 'allow', revision: version, effective: effective(spec, seat, binding) };
