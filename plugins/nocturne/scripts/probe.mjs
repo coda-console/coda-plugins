@@ -68,7 +68,8 @@ async function checkSetup(runner) {
         && ['missing', 'conflict', 'present'].includes(state));
       seen.add(item);
     }
-    const blocker = setupRequirements.find(({ item, state }) => setupReasons.get(item) && state !== 'present');
+    const blocker = setupRequirements.find(({ item, state }) => setupReasons.get(item) && state === 'conflict')
+      ?? setupRequirements.find(({ item, state }) => setupReasons.get(item) && state === 'missing');
     if (!blocker) return { needsSetup: false, setupRequirements };
     return {
       needsSetup: true, setupRequirements,
