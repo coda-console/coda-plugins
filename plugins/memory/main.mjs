@@ -9,9 +9,9 @@
 //   别台的经私有流转给它。多台持有报 name_conflict（在要放弃的机器把名字加进 memory.disabledNames 即收敛）；有机器问不到时，
 //   没找到持有机就报 discovery_incomplete（上次知道的持有机问不到则报 holder_offline），不在本机另建；写请求发出后断线，
 //   holder_offline 的 effects 是 unknown。新建只在本机：create 显式建空本；工作区 .coda/memory.json 声明过的名字，
-//   全空间确认没有持有机后，第一次 note 就地建出。forget 只在持有机本机用。
+//   全空间确认没有持有机后，第一次 note 就地建出。note 带 existing 时只认本机已有的本：不问别台、不转发、不建，没有就报 book_not_found。forget 只在持有机本机用。
 //   空间没有中心，插件不做跨机锁或选主：同机并发由记忆本锁串行，跨机新建前问遍每台；两台恰在同一窗口各建一本时，
-//   之后按 name_conflict 停写、由机主用 memory.disabledNames 收敛，不丢数据。
+//   之后按 name_conflict 停写、由机主用 memory.disabledNames 收敛，不丢数据。带 existing 的 note 例外：只写本机那一份，不发现、不查冲突。
 // 持有端：私有流只收空间里装了本插件的机器（它们的节点记录本机看得到）上本插件后端的请求，不收好友、客户端与别的插件，
 //   只开在本插件 key 为 local 的记录上；请求体里自称的任何身份都不信。本机 memory.disabledNames 里的名字对别台一律不存在。
 import { hostname } from 'node:os';
@@ -279,7 +279,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (input.name === undefined) throw invalid('create 须给 name');
       return create(input, settings);
     }
-    const { name: given, ...rest } = input;
+    const { name: given, existing, ...rest } = input;
     let declared;
     const declaredNames = async () => (declared ??= await declarations(parent)).names;
     let name = given;
@@ -296,6 +296,12 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
     // 省略 name 的 wake 另说明它来自工作区声明（连同没生效的声明文件）。
     const tagged = result => operation !== 'wake' || given !== undefined ? result
       : { ...result, declared: true, ...declared.problems.length && { problems: declared.problems } };
+    // 带 existing 的 note 只认本机已有的本：不问别台、不转发、不建本。
+    if (existing) {
+      const mine = settings.disabledNames.includes(name) ? null : await service.count(contextOf(name, settings)).catch(failure => { throw rethrow(failure); });
+      if (mine === null) throw error('book_not_found', `记忆本 ${name} 本机还没有：这次只追加到本机已有的本（existing），没有新建；请机主先在本机建好它`);
+      return service.note({ ...contextOf(name, settings), create: false }, rest).catch(failure => { throw rethrow(failure); });
+    }
     const holder = await locate(name, settings, false);
     if (!holder) {
       if (settings.disabledNames.includes(name)) throw disabledHere(name);
@@ -304,7 +310,7 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
         if (rest.part > 1 || rest.snapshot !== undefined || rest.digest !== undefined) {
           throw error('book_not_found', `记忆本 ${name} 在续页期间已不可用：请不带 part、snapshot、digest 重新 wake`);
         }
-        return tagged({ awake: true, name, total: 0, text: `记忆本 ${name} 已在工作区声明，空间里还没有：用 memory_engine_note 记下第一条即在本机建出它。` });
+        return tagged({ awake: true, name, total: 0, text: `记忆本 ${name} 已在工作区声明，空间里还没有：普通写入用 memory_engine_note 记下第一条即在本机建出它；带 existing 的写入（如访客经宿主发起的）不建本，要机主先在本机建好。` });
       }
       if (!known || operation !== 'note') {
         throw error('book_not_found', `没有名为 ${name} 的记忆本：先用 memory_engine_list 查已有的名字，或用 memory_engine_create 新建`);

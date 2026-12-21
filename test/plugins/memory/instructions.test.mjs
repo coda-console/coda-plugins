@@ -95,6 +95,8 @@ test('单本与多本开场仅在机主身份被拒时跳过记忆，跨机 forg
     const text = formatInstructions(names);
     assert.match(text, /仅当.*forbidden 且提示「只接受本机机主会话的调用」.*跳过本轮研究记忆.*不重试.*不换方式读取.*继续正常任务/);
     assert.match(text, /其他错误按提示处理或转告用户.*forget 只能在持有机本机使用.*service_unavailable/);
+    assert.match(text, /访客能否使用以宿主答复为准，访客事件派生的会话不可用/);
+    assert.match(text, /其他 forbidden 按提示改用列出的本名或放弃这一步，不原样重试/);
     assert.match(text, /blocked.*nap.*重调/);
   }
 });
@@ -186,7 +188,8 @@ test('SKILL.md 红线：子 Agent 不写记忆，只在开场要求或用户指�
   assert.match(text, /用户指定/);
   assert.match(text, /不建无主的本/);
   assert.match(text, /写入时机[^\n]*默认分支[^\n]*更正/);
-  assert.match(text, /访客会话一律被拒/);
+  assert.match(text, /访客会话能否使用以宿主答复为准/);
+  assert.match(text, /访客事件派生的会话不能调用/);
 });
 
 test('SKILL.md 与开场指令不含旧引擎与 0.5 兼容路径的残留字样', () => {

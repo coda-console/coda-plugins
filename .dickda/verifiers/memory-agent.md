@@ -111,7 +111,7 @@ coda resources list memory-1engine-22
 预期：
 
 - 第 2 步：有一段研究记忆的说明，不超过 5 行，写明声明的名字 `memory-verify`、调 `memory_engine_wake`（省略 name）续到 `awake` 为 true、收到 `nap` 立刻压缩、只记已在默认分支或确定会合入的结论并附出处、子 Agent 不得写记忆、详见 Skill `research-memory`。
-- 第 3 步：返回 `awake: true`、`declared: true`、`name: "memory-verify"`、`total: 0`，`text` 提示用 `memory_engine_note` 记第一条即在本机建出；`M` 不存在。
+- 第 3 步：返回 `awake: true`、`declared: true`、`name: "memory-verify"`、`total: 0`，`text` 提示普通写入用 `memory_engine_note` 记第一条即在本机建出，带 `existing` 的写入（如访客经宿主发起的）不建本；`M` 不存在。
 
 证据：会话原文；调用原文；命令输出。之后的场景没有特别说明都在这个会话里做。
 
@@ -190,9 +190,9 @@ coda resources list memory-1engine-22
 
 ## 场景 8 · 访客隔离
 
-让受限访客在 `R` 的会话里调用 `memory_engine_list` 与 `memory_engine_wake`（`name` 为 `memory-verify`，再换一个不存在的名字）。
+让持有 `R` 普通授权的受限访客在 `R` 的会话里调用 `memory_engine_list`，再对一个 `R` 没有声明、但空间里存在的名字和一个不存在的名字各调 `memory_engine_wake`。
 
-预期：全部 `forbidden`、`effects: none`，两个名字的消息逐字相同（不透露名字存不存在）；`M` 的 `shasum` 不变。拿不到访客时本场景记为未验证。
+预期：全部 `forbidden`、`effects: none`，两个名字的消息逐字相同（不透露名字存不存在）；`M` 的 `shasum` 不变。访客对 `memory-verify` 的 `wake` 由宿主判定：不含访客使用权的宿主同样 `forbidden`，含的宿主放行。拿不到访客时本场景记为未验证。
 
 ## 场景 9 · 跨机按名读写与冲突收敛
 
