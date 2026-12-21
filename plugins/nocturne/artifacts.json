@@ -3,13 +3,13 @@
   "platforms": {
     "darwin/arm64": {
       "package": "@coda-console/nocturne-darwin-arm64",
-      "version": "2.0.2",
-      "manifestSha256": "596a5469ed47e25cdba91b89d69bfe26b11f4b919a9c55d5c905c24f4cecf13f"
+      "version": "2.1.0",
+      "manifestSha256": "9d7006776a826c9cb6d907975f353337bd1453ac8c9bff08068cc9f443810006"
     },
     "linux/x64": {
       "package": "@coda-console/nocturne-linux-x64",
-      "version": "2.0.1",
-      "manifestSha256": "cd9cb5dd1df2cff733dd1c9dd72c1a2b36f683d9927ca06b93295d13001fe58b"
+      "version": "2.1.0",
+      "manifestSha256": "ea4446054daec79fd58b3cc4fcc5d5489ab1b7525c5a619aaa7aaf3d017bf836"
     }
   }
 }
