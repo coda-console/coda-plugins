@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { contributionProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { coenabledProblems, COPIES, copyProblems, nocturneProblems, observeLockProblems, OBSERVE_LOCKS, platformPackage, platformProblems, pluginProblems } from '../scripts/check-plugins.mjs';
 import { LOCK, packageId } from '../scripts/lib/observe-vm.mjs';
+import { archiveProblems, NOCTURNE_RELEASES } from '../scripts/lib/platform-package.mjs';
 import { pluginDir } from './plugins/plugin.mjs';
 
 const manifest = { name: '@coda-console/demo', id: 'demo', displayName: 'Demo', description: 'demo', version: '0.1.0', contributes: { protocolImplementations: ['coda/group@1'] } };
@@ -163,6 +164,23 @@ test('observe 的两份锁：钉得不精确、条目的任何一项不符或两
   // 只改了其中一份的摘要（格式仍合法）：两份不一致。
   const other = 'sha512-' + 'A'.repeat(86) + '==';
   assert.match(problems({ only: 'npm-shrinkwrap.json', lock: l => { l.packages[key].integrity = other; } }).join('\n'), /在 package-lock\.json 与 npm-shrinkwrap\.json 里不一致/);
+});
+
+test('Nocturne Linux x64 纯 npm 包核对平台、成员大小、权限与多余文件', () => {
+  const pkg = platformPackage('nocturne-linux-x64'), dir = pluginDir(pkg.id);
+  assert.equal(pkg.platform, 'linux-x64');
+  assert.deepEqual(platformProblems(dir, pkg), []);
+  const manifest = JSON.parse(readFileSync(join(dir, 'package.json')));
+  const files = [
+    ...Object.entries(NOCTURNE_RELEASES[pkg.id].files).map(([path, { bytes, mode }]) => ({ path, size: bytes, mode: Number.parseInt(mode, 8) })),
+    { path: 'package.json' }, { path: 'README.md' }, { path: 'LICENSE' },
+  ];
+  assert.deepEqual(archiveProblems(pkg, manifest, files), []);
+  for (const file of files.filter(file => pkg.assets.includes(file.path))) {
+    const changed = files.map(item => item === file ? { ...item, size: 0, mode: 0 } : item);
+    assert.deepEqual(archiveProblems(pkg, manifest, changed), [`${file.path} 大小不符`, `${file.path} 权限不符`]);
+  }
+  assert.deepEqual(archiveProblems(pkg, manifest, [...files, { path: 'release.json' }]), ['包内有多余文件 release.json']);
 });
 
 test('Nocturne 模块须随启动维护双协议，平台包精确钉版且与发布清单一致', t => {

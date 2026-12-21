@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { bootstrap, deprecate, main, packages, pending, publish, published, selectPackages } from '../scripts/publish-npm.mjs';
-import { LAYER, RELEASE } from '../scripts/lib/platform-package.mjs';
+import { LAYER, NOCTURNE_PACKAGES, NOCTURNE_RELEASES } from '../scripts/lib/platform-package.mjs';
 import { BINARY, expectedFiles, packageName } from '../scripts/lib/observe-vm.mjs';
 
 test('only a missing npm version is eligible for publication; registry failures stop it', () => {
@@ -52,11 +52,14 @@ const trustText = (over = {}) => Object.entries({
 
 // observe's VictoriaMetrics platform packages: what `npm pack --json` lists, and the real manifest of one.
 const vmFiles = (over = {}) => expectedFiles().map(path => ({ path, mode: path === BINARY ? 0o755 : 0o644, ...over[path] }));
-const layerFiles = () => [
-  ...Object.entries(RELEASE.files).map(([path, { mode, bytes }]) => ({ path, mode: Number.parseInt(mode, 8), size: bytes })),
+const layerFiles = (pkg = LAYER) => [
+  ...Object.entries(NOCTURNE_RELEASES[pkg.id].files).map(([path, { mode, bytes }]) => ({ path, mode: Number.parseInt(mode, 8), size: bytes })),
   { path: 'README.md' }, { path: 'LICENSE' }, { path: 'package.json' },
 ];
-const platformFiles = cwd => cwd.endsWith(LAYER.id) ? layerFiles() : cwd.includes('/observe-vm-') ? vmFiles() : [];
+const platformFiles = cwd => {
+  const pkg = NOCTURNE_PACKAGES.find(pkg => pkg.id === basename(cwd));
+  return pkg ? layerFiles(pkg) : cwd.includes('/observe-vm-') ? vmFiles() : [];
+};
 const vmPackage = (platform = 'linux-x64') => {
   const dir = new URL(`../plugins/observe-vm-${platform}`, import.meta.url).pathname;
   return { dir, manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) };
@@ -398,6 +401,17 @@ test('真正发布 VictoriaMetrics 子包前也核对包内容：没放二进制
   assert.deepEqual(staged.verbs(), ['view', 'pack', 'publish']);
 });
 
+test('两个 Nocturne 平台包都能被发现并按各自的 release.json 干跑打包', async () => {
+  const names = packages().map(({ manifest }) => manifest.name);
+  for (const id of ['nocturne-darwin-arm64', 'nocturne-linux-x64']) {
+    const name = `@coda-console/${id}`;
+    assert.ok(names.includes(name));
+    const files = platformFiles(`/plugins/${id}`);
+    await main(['--dry-run', '--package', name], { run: packing(files) });
+    await assert.rejects(main(['--dry-run', '--package', name], { run: packing([]) }), /包内缺少 nocturne/);
+  }
+});
+
 test('Nocturne 在发布前拒绝缺文件、夹带源码、大小或权限不符的包', async () => {
   const list = () => packages().filter(({ manifest }) => manifest.name === LAYER.name);
   const fails = (files, problem) => assert.rejects(main([], { list, run: packing(files) }), problem);
@@ -531,7 +545,7 @@ test('publish.yml：archives 与 publish 用同一份 plan 的待发清单暂存
   for (const name of ['archives', 'publish']) {
     assert.match(job(name), /needs: (plan|\[plan, check, archives\])/);
     assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-observe-vm\.mjs --pending "\$PENDING"/);
-    assert.match(job(name), /PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-nocturne\.mjs --pending "\$PENDING"/);
+    assert.match(job(name), /name: Stage Nocturne binaries\n\s+env:\n\s+PENDING: \$\{\{ needs\.plan\.outputs\.pending \}\}\n\s+run: node scripts\/stage-nocturne\.mjs --pending "\$PENDING"/);
   }
   assert.equal([...yml.matchAll(/stage-observe-vm\.mjs(?! --pending)/g)].length, 0);
   // 归档检查与真正发布都带 --plan <文件>：执行时不再自己查 registry。
