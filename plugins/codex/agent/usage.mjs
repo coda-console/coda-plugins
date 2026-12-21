@@ -102,6 +102,13 @@ export const usage = {
 };
 
 const patches = [
+  // ChatGPT groups usage by thread source and turn trigger. ACP has no trigger information here, so default its
+  // sessions and prompts to manual chat. Codex creates and tags its native subagents internally (subagent).
+  // Leave resumed threads intact and keep the adapter's own title request separate from composer input.
+  ['const response = await this.codexClient.threadStart({', '$&\n      threadSource: "user",', 1],
+  ['const response = await dependencies.codexClient.threadFork({', '$&\n    threadSource: "user",', 1],
+  ['return await this.codexClient.runTurn({', '$&\n      turnTrigger: "composer",', 1],
+  ['const { thread: epThread } = await this.client.threadStart({', '$&\n      threadSource: "thread_title",', 1],
   // Every notification of the session's threads, as the thread says it: the session's own, and each subagent's with its own thread ID.
   ['      this.discover(session, event);\n      session.current.dispatch(event);', '      codaUsage.notice(subscription.rootSessionId, event);\n      this.discover(session, event);\n      session.current.dispatch(event);', 1],
   ['        if (eventThreadId !== childSessionId) return;\n        this.discover(session, childEvent);', '        if (eventThreadId !== childSessionId) return;\n        codaUsage.notice(session.current.rootSessionId, childEvent);\n        this.discover(session, childEvent);', 1],

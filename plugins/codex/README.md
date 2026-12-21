@@ -124,6 +124,8 @@ Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置
 
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）：codex-acp 向 Codex 派发模型请求时，补丁把当时实际派发的型号绑在会话上；这一轮是服务里的模型时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（发给服务的裸模型 ID）。地址不是这个形状、Codex 自己的模型、以及没有派发模型请求的 prompt（如切换模型后执行 `/status`）都不带；每个 prompt 开始时清掉上一轮的绑定。`/review`、`/goal` 这类由 codex-acp 另行派发轮次的命令，在注入服务上运行时的轮次目前不带 `service`、`asked`，用量退回按执行配置的模型 ID 记，数不会错也不会丢，只是暂时归不到服务那一行。不报 `served`。
 
+**ChatGPT 用量归类**（`agent/usage.mjs`）按手动聊天处理新建和分支会话（`threadSource=user`），普通输入默认用 `turnTrigger=composer`。当前入口无法区分手动输入和走同一入口的自动任务，这些任务也会采用默认值。原生子 Agent 的 `subagent` 标记由 Codex 自己设置，自动标题单独标为 `thread_title`。恢复会话保留原来源，旧会话缺失的来源和历史用量不会回填。
+
 **每轮的用量**（`agent/usage.mjs`）：codex-acp 的回执原本只带 Codex 最近一次模型响应的用量（`last`），一轮调用模型多次时只剩最后一笔，实测少算约 14 倍（长轮可少 200 倍以上）。补丁改为取这一轮内各线程累计量（`total`）的增量，三种回执（正常、命令、取消）都一样：
 - 每个线程各记它上次见到的累计量，增量是这次累计减上次；线程第一次出现时基准是 `total − last`，所以恢复后的第一轮不含线程历史。Codex 在线程恢复时会重放一条当前累计量（属于上一次运行的轮次，本进程没见过它的 `turn/started`），这种通知只更新基准、不计数。
 - 累计量变小（Codex 在上下文用满时重设计数）时按那一笔响应自己的 `last` 算，不出负数。

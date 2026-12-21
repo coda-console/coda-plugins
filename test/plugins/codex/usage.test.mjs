@@ -164,3 +164,14 @@ test('the patch applies to the locked codex-acp as the entry applies it, on the 
   assert.throws(() => countedCodexUsage(bundle.replace('        if (eventThreadId !== childSessionId) return;\n        this.discover(session, childEvent);', '        this.discover(session, childEvent);')), /no longer matches/);
   assert.throws(() => countedCodexUsage(bundle.replace('usage: this.buildPromptUsage(sessionState.lastTokenUsage),\n          _meta', 'usage: null,\n          _meta')), /no longer matches/);
 });
+
+test('usage attribution targets ACP sessions, forks and prompts, leaving native Codex subagents to Codex', () => {
+  const source = servedCodexModels(bundle);
+  const patched = countedCodexUsage(source);
+  assert.match(patched, /dependencies\.codexClient\.threadFork\(\{\s+threadSource: "user",/);
+  assert.equal(patched.match(/threadSource: "user"/g)?.length, 2, 'only session/new and session/fork');
+  assert.equal(patched.match(/turnTrigger: "composer"/g)?.length, 1, 'only sendPrompt');
+  for (const call of ['this.codexClient.threadStart({', 'dependencies.codexClient.threadFork({', 'this.client.threadStart({', 'this.codexClient.runTurn({']) {
+    assert.throws(() => countedCodexUsage(source.replace(call, 'changed({')), /no longer matches/);
+  }
+});
