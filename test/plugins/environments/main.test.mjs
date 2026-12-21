@@ -559,6 +559,28 @@ test('admit 只认本机编排：原生机主、页面、插件、会话来历�
   assert.equal(withParent.decision, 'allow');
 });
 
+for (const [field, spec, entry] of [
+  ['requires.isolation', { ...free, requires: { isolation: 'app-sealed' } }, 'first'],
+  ['requires.isolation', { ...free, requires: { isolation: 'app-sealed' } }, 'continue'],
+  ['harness.minimumIsolation', { ...free, harness: { minimumIsolation: 'app-sealed' } }, 'first'],
+]) {
+  test(`自由型环境 ${field} ${entry}：只读本机运行时，跨机同 ID 拒绝`, async t => {
+    const h = await started(t);
+    const { record } = await h.manager('save', { requestId: 'create', expectedRevision: null, spec });
+    const { id } = await h.coda.put({ kind: RUNTIME, key: 'local' }, { spec: { agent: 'codex', capabilities: { isolation: 'app-sealed' } } });
+    const admit = holder => h.environment(record.id, 'admit', admitInput({
+      entry, participant: { agentRef: AGENT, runtime: { kind: RUNTIME, holder, id } },
+    }), CODA);
+    assert.equal((await admit(MACHINE)).decision, 'allow');
+    const get = h.coda.get;
+    h.coda.get = ref => {
+      assert.notEqual(ref.kind, RUNTIME, '持有机不符时不得读取本机同 ID 运行时');
+      return get(ref);
+    };
+    assert.deepEqual(await admit(OTHER), { decision: 'deny', reason: 'not-permitted' });
+  });
+}
+
 test('admit 读参与者的运行时记录走宿主按清单的核权：清单声明了 coda/agent-runtime@1 的读取组，缺了就读不到', async t => {
   assert.deepEqual(MANIFEST.uses, { 'coda/agent-runtime@1': ['runtime'] });
   const spec = { ...free, requires: { isolation: 'os-sandbox' } };
