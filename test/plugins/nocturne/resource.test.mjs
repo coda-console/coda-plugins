@@ -31,7 +31,7 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   const temp = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const name = platform === linux ? '@coda-console/nocturne-linux-x64' : pkg;
-  const packageVersion = platform === linux ? '2.0.0' : '2.0.2';
+  const packageVersion = platform === linux ? '2.0.1' : '2.0.2';
   const checkFile = join(temp, 'init.json');
   write(checkFile, init);
   const root = join(temp, 'plugin'), dir = join(root, 'node_modules', name), log = join(temp, 'calls');
@@ -111,7 +111,7 @@ test('Linux 默认不放行，兼容 files，特性过滤去重后最多 64 个'
   assert.equal((await f.resource()).spec.resources[0].values.at(-2).value, '未知');
 });
 
-test('Linux 缺项优先于默认未放行，复检保留放行位和可选项', async t => {
+test('Linux 初始化冲突优先于默认未放行，复检保留放行位和可选项', async t => {
   const setupRequirements = [
     optional, { item: 'dedicated-uid', state: 'missing' }, { item: 'cgroup-v2-delegation', state: 'conflict' },
     ...['apparmor-profile', 'fuse', 'service-unit'].map(item => ({ item, state: 'present' })),
@@ -121,8 +121,8 @@ test('Linux 缺项优先于默认未放行，复检保留放行位和可选项',
   const { id, status } = await f.sandbox();
   assert.equal(status.enabled, false);
   assert.equal(status.state, 'needs-setup');
-  assert.equal(status.reasonCode, 'identity-unavailable');
-  assert.match(status.message, /缺少/);
+  assert.equal(status.reasonCode, 'limits-unavailable');
+  assert.match(status.message, /冲突/);
   assert.deepEqual(status.setupRequirements, setupRequirements);
   const [main, card] = (await f.resource()).spec.resources;
   assert.equal(main.name, 'Nocturne');
@@ -147,7 +147,25 @@ test('Linux 缺项优先于默认未放行，复检保留放行位和可选项',
   assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nnocturne-lend init --check --json\n'.repeat(3));
 });
 
-test('Linux 已放行仍报告冲突，优先用合法原因码，否则按首个阻塞项映射', async t => {
+test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t => {
+  const missing = { item: 'dedicated-uid', state: 'missing' };
+  const hidepid = { item: 'hidepid', state: 'conflict' };
+  const f = fixture(t, { platform: linux, init: initCheck([missing, { item: 'apparmor-profile', state: 'conflict' }]) });
+  await f.start();
+  const { status } = await f.sandbox();
+  assert.equal(status.message, '本机系统初始化配置冲突');
+  assert.equal(status.reasonCode, 'sandbox-unavailable');
+
+  write(f.checkFile, initCheck([hidepid, missing]));
+  const result = await f.call(sandbox);
+  assert.equal(result.message, '本机缺少系统初始化配置');
+  assert.equal(result.reasonCode, 'identity-unavailable');
+
+  write(f.checkFile, initCheck([hidepid]));
+  assert.equal((await f.call(sandbox)).reasonCode, 'not-enabled');
+});
+
+test('Linux 已放行仍报告冲突，优先用合法原因码，否则按阻塞项映射', async t => {
   const f = fixture(t, { platform: linux });
   await f.start();
   const { id } = await f.sandbox();
