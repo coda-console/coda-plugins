@@ -47,7 +47,7 @@ Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP �
 
 出借插件启动后用本机的 Claude 登录读取可用模型、默认模型和各模型支持的推理强度，退出探测进程后发布目录。借用者可以选择该模型支持的档位或保留「模型默认」。探测不发送提示词。启动时读不到目录会在首次授权时重试。支持就绪状态的宿主上，凭据或模型目录未就绪时，首次在 30 秒后复查。就绪状态不变时，复查间隔逐次翻倍，最长 10 分钟。就绪状态改变或授权触发探测时，间隔重置为 30 秒。两者都就绪后停止主动探测。Claude 没有可靠的登录变化通知，此后若登出，借用入口会在打开会话时拒绝请求。状态和目录没变化时不重复发布。
 
-Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Friends 0.27.6。升级后，旧版的隔离运行时并发上限设置不再生效。
+Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。好友网关同时需要支持 Core 选路的 Friends 0.27.6。升级后，旧版的隔离运行时并发上限设置不再生效。
 
 1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。休眠也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话被唤醒后不再重新生成。
 
@@ -55,11 +55,11 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 
 隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 
-## Nocturne 出借（1.27.0）
+## Nocturne 出借
 
 隔离借用可以让 Claude Code 在 Nocturne 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `nocturne-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
 
-**前提。** 出借机须是装有平台包 `@coda-console/nocturne-darwin-arm64@2.0.2` 的 Apple Silicon Mac，插件按 `package.json` 的 `layerManifestSha256` 核对制品清单、`nocturne-lend` 和 `nocturne`。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
+**前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。插件只使用已放行、就绪且通过核验的外部制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
 **导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `nocturne-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 2.0.0 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。
 
@@ -75,13 +75,14 @@ Claude 1.23.4 需要 Core 61。好友网关同时需要支持 Core 选路的 Fri
 | 其他登录方式，Mac 出借机制品与特性就绪且清单和出借机本机核对均通过，项目机给出工作区 | Nocturne |
 | 缺少导入报告、本版未登记、构建时未核对（`unchecked`）或有未覆盖导入 | app-sealed，`readiness.catalog.reason` 区分未登记、未检查和导入未覆盖 |
 | 出借机的 `layer imports` 不可用、超时、非零退出、输出无效、摘要不符或未覆盖 | app-sealed，`readiness.catalog.reason` 区分检查失败和导入未覆盖，不包含原始报告、路径或摘要 |
-| 没有平台包（如 Linux）、清单摘要不符、运行器不支持 `transparent-stdio`，或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
+| 缺提供方、平台不支持、缺包、未放行（包括首次待初始化），或项目机没给工作区 | app-sealed，出借机日志写「Claude 借用走 app-sealed 隔离运行：原因」 |
+| 已放行的制品损坏、安全检查失败、协议或特性不兼容、变为待初始化或不可用 | 拒绝打开，目录标记不可用 |
 | 恢复的会话在 app-sealed 私有工作区下有原生历史 | app-sealed，与 Nocturne 是否就绪无关 |
 | 恢复的会话原生历史在 Nocturne 挂载根下，但 Nocturne 未就绪 | 拒绝打开：「这个会话在 Nocturne 里建立，Nocturne 未就绪：原因」 |
 
-运行时记录的就绪状态里没有 Nocturne 专用字段，所以模型目录探测时一并核对 Nocturne，把结论写进 `readiness.catalog.reason`：「Nocturne 就绪，借用经 Nocturne 运行」，或「Nocturne 未就绪（原因），借用走 app-sealed 隔离运行」。
+Core 调用 `sandbox-catalog` 时，插件将外部沙箱投影为 `os-sandbox`，内置 MCP 投影为 `app-sealed`。阻断时发布 `installed: false` 和脱敏原因。
 
-**旧会话。** 旧会话不迁移，每个会话沿用第一次运行时的方式，依据是原生历史所在的位置。Claude Code 按 cwd 在 `$CLAUDE_CONFIG_DIR/projects/<cwd>/` 下存历史：app-sealed 的 cwd 是出借机私有工作区，Nocturne 的 cwd 是项目机挂载根，两边的历史天然分开。不搬历史的原因有三个。一是历史里记着当时的 cwd 和环境说明，搬过去会让同一个会话前后自相矛盾。二是迁移要在两种目录布局之间做双向同步，Nocturne 之后不可用时还得搬回去。三是升级前后都不用写额外记录。
+**旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名，升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区继续走 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
 
 **轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 

@@ -10,7 +10,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { text } from 'node:stream/consumers';
 import { layerFixture } from '../helpers/nocturne-fixture.mjs';
-import { resolveLayer } from '../../plugins/antigravity/agent/lend.mjs';
 import { fixture, server } from './lend-e2e.test.mjs';
 
 export const RESOURCE_LIMITS = Object.freeze({ descriptors: 256, children: 256, threads: 256, heapMiB: 512, mappings: 65536 });
@@ -61,7 +60,7 @@ function startAgent(f, agent, model, pluginPath, manifest, sha256, callback) {
   if (agent === 'antigravity') {
     const profile = join(f.root, 'profile.json'), login = join(f.root, 'token');
     return f.start(agent, { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
-      ...resolveLayer().path === manifest ? {} : layerFixture(manifest, sha256),
+      ...layerFixture(manifest, sha256),
       CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login, CODA_ISOLATED_MCP: callback });
   }
   return f.start(agent, { ...layerFixture(manifest, sha256), ANTHROPIC_API_KEY: 'sk-ant-resource-' + randomUUID(), ANTHROPIC_BASE_URL: model,

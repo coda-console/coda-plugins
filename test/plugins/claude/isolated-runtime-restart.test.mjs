@@ -1,3 +1,4 @@
+import { mcp, probe } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -43,7 +44,8 @@ for (const [title, env] of [
     if (ref.kind === KIND && body.spec.readiness.catalog.state !== 'probing') published.resolve(body.spec);
     return result;
   } });
-  const { readiness } = await published.promise;
+  await published.promise;
+  const { readiness } = await probe(host, [mcp]);
   assert.equal(readiness.credentials.state, 'missing');
   assert.equal(readiness.catalog.state, 'ready');
   if (env.CLAUDE_CODE_USE_BEDROCK) assert.match(readiness.catalog.reason, /Bedrock.*凭据文件.*app-sealed/);

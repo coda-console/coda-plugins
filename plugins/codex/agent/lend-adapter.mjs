@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveLayer, runLend } from './lend.mjs';
+import { runLend } from './lend.mjs';
 import { borrowedConfig, borrowedModels, cliArgs, nativeCodex } from './isolated-config.mjs';
 import { prepareSealedRoot, readBundledCatalog } from './sealed-catalog.mjs';
 
@@ -47,13 +47,13 @@ export function codexAdapter({ source, modelProxy } = {}) {
 }
 
 // The outer process speaks ACP. Only the child serving codex-acp's private app-server pipe runs lend.
-export async function testLend(root) {
+export async function testLend(root, binary) {
   const { startIsolatedAcp } = await import('./sealed-entry.mjs');
   for (const name of ['CODEX_PATH', 'DEFAULT_AUTH_REQUEST', 'ACP_DEBUG', 'APP_SERVER_LOGS', 'MODEL_PROVIDER']) delete process.env[name];
   // codex-acp supplies a thread-level features table, replacing the CLI's -c setting.
   process.env.CODEX_CONFIG = JSON.stringify(config);
   process.env.INITIAL_AGENT_MODE = 'agent-full-access';
-  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url)], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
+  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url), binary], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
   await startIsolatedAcp({ root, workspace: '/workspace/view/ws', mounted: true, launch, ...await lendSession() });
 }
 
@@ -95,7 +95,7 @@ wire_api = "responses"
 requires_openai_auth = true
 `;
   }
-  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, manifest: resolveLayer(),
+  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, located: { binary: process.argv[2] },
     onState({ phase, projectEnvironment }) {
       if (phase === 'running') process.send({ projectEnvironment });
     },

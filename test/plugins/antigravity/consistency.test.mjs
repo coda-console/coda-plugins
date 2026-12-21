@@ -14,7 +14,6 @@
 // recordings and the report (the report with this machine's temporary directory, host and user redacted, as the baseline is).
 // Skipped, saying what is missing, without HVF, the Nocturne release, CODA_TEST_NOCTURNE, the backend or agy (CODA_TEST_AGY, else
 // ~/.local/bin/agy).
-import { resolveLayer } from '../../../plugins/antigravity/agent/lend.mjs';
 import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -78,7 +77,7 @@ test('一致性体检：Antigravity 本机运行与经 nocturne-lend 借用，�
         network: { tcpDefault: 'deny', tlsRoots: roots, tcp: { [MODEL]: `127.0.0.1:${model.port}` } } }));
       const env = { CODA_NODE: process.execPath, CODA_PLUGIN_PATH: PLUGIN, HOME: lender, CODA_ISOLATED_DIR: join(lender, 'session'),
         CODA_ISOLATED_MCP: machine.callback, CODA_TOOLS: tools,
-        ...resolveLayer().path === manifest ? {} : layerFixture(manifest, sha256),
+        ...layerFixture(manifest, sha256),
         CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login };
       let turns = 0;
       const session = await converse(kit, () => acp(spawn('/bin/sh', ['-c', contributes.agents[0].isolated.command], { env, detached: true })),

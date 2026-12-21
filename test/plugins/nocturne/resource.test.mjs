@@ -1,63 +1,204 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pluginDir } from '../plugin.mjs';
-import { resourceRecords } from '../../helpers/resources.mjs';
-import { harnessRegistration } from '../../../plugins/nocturne/scripts/resource-lib.mjs';
+import sandbox from '@coda-console/protocol/schemas/protocol/v1/agent-sandbox.json' with { type: 'json' };
+import resource from '@coda-console/protocol/schemas/protocol/v1/resource.json' with { type: 'json' };
+import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 
-function fixture(t, { artifact = true, harnesses } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  cpSync(pluginDir('nocturne'), dir, { recursive: true });
-  if (!artifact) {
-    writeFileSync(join(dir, 'artifacts.json'), JSON.stringify({ schema: 'nocturne-artifacts@1', platforms: {} }));
-    return dir;
-  }
-  const packageName = `@coda-console/nocturne-${process.platform}-${process.arch}`;
-  const packageRoot = join(dir, 'node_modules', ...packageName.split('/'));
-  mkdirSync(packageRoot, { recursive: true });
-  const manifest = { harnesses };
-  writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: packageName, version: '2.0.1' }));
-  writeFileSync(join(packageRoot, 'manifest.json'), JSON.stringify(manifest));
-  const version = { schema: 'nocturne-lend-version@1', version: '2.0.1', protocols: ['lend@1'], features: [
-    'credentials', 'credential-writeback', 'idle-snapshot', 'workspace', 'transparent-stdio', 'project-root', 'mcp-forward'
-  ] };
-  writeFileSync(join(packageRoot, 'nocturne-lend'), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ ...version, ...(harnesses === undefined ? {} : { harnesses }) })}'\n`, { mode: 0o755 });
-  const manifestSha256 = createHash('sha256').update(readFileSync(join(packageRoot, 'manifest.json'))).digest('hex');
-  writeFileSync(join(dir, 'artifacts.json'), JSON.stringify({ schema: 'nocturne-artifacts@1', platforms: {
-    [`${process.platform}/${process.arch}`]: { package: packageName, version: '2.0.1', manifestSha256 }
-  }}));
-  return dir;
+const darwin = 'darwin/arm64', pkg = '@coda-console/nocturne-darwin-arm64';
+const digest = data => createHash('sha256').update(data).digest('hex');
+const write = (file, value) => writeFileSync(file, JSON.stringify(value));
+const act = { action: 'recheck', args: {} };
+
+// 在不同 CI 机器上都走一遍正式开放平台和未开放平台的启动默认值。
+async function load(platform) {
+  const { platform: os, arch } = process;
+  const set = (platform, arch) => Object.defineProperties(process, { platform: { value: platform }, arch: { value: arch } });
+  try {
+    set(...platform.split('/'));
+    return await import(`../../../plugins/nocturne/main.mjs?platform=${platform}`);
+  } finally { set(os, arch); }
 }
 
-test('Nocturne resource reports unknown when harness registration is absent', () => {
-  assert.equal(harnessRegistration(undefined), '未知');
-  assert.equal(harnessRegistration({}), '未知');
+function fixture(t, { platform = darwin, version, command, release, unsupported = false } = {}) {
+  const temp = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, 'plugin'), dir = join(root, 'node_modules', pkg), log = join(temp, 'calls');
+  mkdirSync(dir, { recursive: true });
+  write(join(root, 'package.json'), { name: '@coda-console/nocturne' });
+  write(join(dir, 'package.json'), { name: pkg, version: '2.0.2' });
+  const output = { schema: 'nocturne-lend-version@1', version: '911e471', protocols: ['lend@1'], features: ['workspace'], ...version };
+  const files = ['nocturne-lend', 'nocturne'].map(name => {
+    const body = name === 'nocturne' ? 'exit 1' : command ?? `printf '%s\\n' '${JSON.stringify(output)}'`;
+    const data = `#!/bin/sh\necho "${name} $*" >> "${log}"\n${body}\n`;
+    writeFileSync(join(dir, name), data, { mode: 0o755 });
+    return { name, path: name, size: Buffer.byteLength(data), sha256: digest(data) };
+  });
+  const manifest = { schema: 'nocturne-release@1', artifacts: files, harnesses: { antigravity: true, claude: false } };
+  release?.(manifest);
+  write(join(dir, 'manifest.json'), manifest);
+  const item = { package: pkg, version: '2.0.2', manifestSha256: digest(readFileSync(join(dir, 'manifest.json'))) };
+  write(join(root, 'artifacts.json'), { schema: 'nocturne-artifacts@1', platforms: unsupported ? {} : { [platform]: item } });
+  const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource] });
+  t.after(() => host.close());
+  const get = async kind => {
+    const entries = await host.coda.list(kind);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].key, 'nocturne');
+    return entries[0];
+  };
+  return {
+    host, root, dir, log, temp, item,
+    start: async () => (await load(platform)).activate(host.coda),
+    sandbox: () => get(sandbox.name), resource: () => get(resource.name),
+    async call(protocol, input, caller) {
+      const { id } = await get(protocol.name);
+      return host.call({ kind: protocol.name, id }, protocol === sandbox ? 'recheck' : 'act', input, { caller });
+    },
+  };
+}
+
+test('首次激活在 darwin/arm64 默认放行，按双协议写入沙箱与资源', async t => {
+  const f = fixture(t);
+  await f.start();
+  const { spec, status } = await f.sandbox();
+  assert.deepEqual(spec, {
+    implementation: 'nocturne', interface: 'lend@1', isolation: 'vm', workspace: 'native-fs', platform: darwin,
+    features: ['workspace'], artifact: { ...f.item, manifest: `node_modules/${pkg}/manifest.json` },
+  });
+  assert.deepEqual(status, { enabled: true, state: 'ready', checkedAt: new Date(status.checkedAt).toISOString() });
+  assert.deepEqual((await f.resource()).spec, {
+    type: 'nocturne', title: 'Nocturne', resources: [{
+      name: 'Nocturne', buttons: [{ label: '重新检查', action: 'recheck' }],
+      values: [
+        { label: '平台包版本', value: '2.0.2' }, { label: '运行器版本', value: '911e471' },
+        { label: '协议', value: 'lend@1' }, { label: '特性', value: 'workspace' },
+        { label: '制品核验', value: '已通过' }, { label: 'harness 登记', value: 'antigravity：已登记、claude：未登记' },
+        { label: '沙箱状态', value: '已就绪' },
+      ],
+    }],
+  });
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
 });
 
-test('Nocturne resource renders harness registration read from the release data', () => {
-  assert.equal(harnessRegistration({ antigravity: true, claude: false }), 'antigravity：已登记、claude：未登记');
+test('Linux 默认不放行，兼容 files，特性过滤去重后最多 64 个', async t => {
+  const names = Array.from({ length: 65 }, (_, i) => 'feature-' + i);
+  const f = fixture(t, {
+    platform: 'linux/x64', version: { features: ['Bad', '', 'a'.repeat(65), 3, 'feature-0', ...names] },
+    release(m) { m.files = m.artifacts; delete m.artifacts; delete m.harnesses; },
+  });
+  await f.start();
+  const { spec, status } = await f.sandbox();
+  assert.equal(status.enabled, false);
+  assert.equal(status.reasonCode, 'not-enabled');
+  assert.equal(spec.isolation, 'process-sandbox');
+  assert.deepEqual(spec.features, names.slice(0, 64));
+  assert.equal((await f.resource()).spec.resources[0].values.at(-2).value, '未知');
 });
 
-test('Nocturne resource with an artifact conforms to the resource protocol', async t => {
-  const [record] = await resourceRecords(fixture(t, { harnesses: { antigravity: true, claude: false } }));
-  assert.deepEqual(record.spec.resources[0].values.map(({ label, value }) => [label, value]), [
-    ['平台包版本', '2.0.1'], ['运行器版本', '2.0.1'], ['协议', 'lend@1'],
-    ['特性', 'credentials、credential-writeback、idle-snapshot、workspace、transparent-stdio'],
-    [undefined, 'project-root、mcp-forward'], ['制品核验', '已通过'],
-    ['harness 登记', 'antigravity：已登记、claude：未登记']
-  ]);
+test('两种重新检查都读取并保留已有放行位，同步更新资源页', async t => {
+  const f = fixture(t);
+  await f.start();
+  const { id } = await f.sandbox();
+  for (const protocol of [sandbox, resource]) {
+    for (const enabled of [false, true]) {
+      f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = enabled; });
+      const result = protocol === sandbox ? await f.call(sandbox) : await f.call(resource, act, { machine: TEST_OWNER });
+      const { status } = await f.sandbox();
+      assert.deepEqual(result, protocol === sandbox ? status : {});
+      assert.deepEqual(status, {
+        enabled, checkedAt: status.checkedAt, state: enabled ? 'ready' : 'unavailable',
+        ...(!enabled && { reasonCode: 'not-enabled', message: '本机尚未放行' }),
+      });
+      assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, enabled ? '已就绪' : '本机尚未放行');
+    }
+  }
+  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 5);
 });
 
-test('Nocturne resource reports when this platform has no artifact', async t => {
-  const [record] = await resourceRecords(fixture(t, { artifact: false }));
-  assert.deepEqual(record.spec.resources, [{ name: 'Nocturne', values: [{ value: '本平台没有 Nocturne 制品' }], buttons: [] }]);
+test('资源操作拒绝其他目标、非法动作和非本机调用', async t => {
+  const f = fixture(t);
+  await f.start();
+  await assert.rejects(f.host.call({ kind: resource.name, id: 'other' }, 'act', act), /无效/);
+  await assert.rejects(f.call(resource, { ...act, action: 'other' }), /无效/);
+  for (const caller of [{ local: false }, { device: 'other' }, { machine: 'other' }])
+    await assert.rejects(f.call(resource, act, caller), /本机/);
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
 });
 
-test('Nocturne resource leaves harness registration unknown when release data cannot provide it', async t => {
-  const [record] = await resourceRecords(fixture(t));
-  assert.equal(record.spec.resources[0].values.at(-1).value, '未知');
+test('并发操作等上轮两条记录写完才重新探测', async t => {
+  const f = fixture(t);
+  await f.start();
+  const { put } = f.host.coda, writes = [];
+  f.host.coda.put = async (ref, value) => {
+    writes.push(ref.kind);
+    if (writes.length === 1) {
+      // 第一次写沙箱期间撤走制品，第二次刷新须看到新状态。
+      renameSync(join(f.dir, 'nocturne'), join(f.temp, 'removed'));
+    }
+    return put(ref, value);
+  };
+  const [first, second] = await Promise.all([f.call(sandbox), f.call(resource, act)]);
+  assert.equal(first.state, 'ready');
+  assert.deepEqual(second, {});
+  assert.deepEqual(writes, [sandbox.name, resource.name, sandbox.name, resource.name]);
+  assert.equal((await f.sandbox()).status.reasonCode, 'artifact-invalid');
+  assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, 'Nocturne 制品校验失败');
+  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 2);
+});
+
+function escape(f, path) {
+  const outside = join(f.temp, 'plugin-outside');
+  renameSync(path, outside);
+  symlinkSync(outside, path);
+}
+
+for (const [label, options, change, reason = 'artifact-invalid'] of [
+  ['平台未支持', { unsupported: true }, null, 'platform-unsupported'],
+  ['未安装平台包', {}, f => rmSync(f.dir, { recursive: true }), 'artifact-missing'],
+  ['包版本不符', {}, f => write(join(f.dir, 'package.json'), { version: '2.0.1' })],
+  ['清单摘要不符', {}, f => writeFileSync(join(f.dir, 'manifest.json'), ' ', { flag: 'a' })],
+  ['清单 schema 不符', { release: m => m.schema = 'other' }],
+  ['同时提供两份列表', { release: m => m.files = m.artifacts }],
+  ['额外文件未通过核验', { release: m => m.artifacts.push({ name: 'extra', size: 1, sha256: '0'.repeat(64) }) }],
+  ['文件重名', { release: m => m.artifacts.push(m.artifacts[0]) }],
+  ['缺少 nocturne', { release: m => m.artifacts.pop() }],
+  ['文件大小不符', { release: m => m.artifacts[0].size++ }],
+  ['运行器摘要不符', { release: m => m.artifacts[0].sha256 = '0'.repeat(64) }],
+  ['最后一件二进制摘要不符', { release: m => m.artifacts[1].sha256 = '0'.repeat(64) }],
+  ['平台包越界', {}, f => escape(f, f.dir)],
+  ['清单越界', {}, f => escape(f, join(f.dir, 'manifest.json'))],
+  ['二进制越界', {}, f => escape(f, join(f.dir, 'nocturne-lend'))],
+  ['平台包被提升到父目录', {}, f => renameSync(join(f.root, 'node_modules'), join(f.temp, 'node_modules'))],
+]) test(`${label}：省略制品且不执行二进制`, async t => {
+  const f = fixture(t, options);
+  change?.(f);
+  await f.start();
+  const { spec, status } = await f.sandbox();
+  assert.equal(status.state, 'unavailable');
+  assert.equal(status.reasonCode, reason);
+  assert.equal(status.enabled, true);
+  assert.ok(!('artifact' in spec));
+  assert.equal(existsSync(f.log), false);
+  assert.equal((await f.resource()).spec.resources[0].values[0].value, status.message);
+});
+
+for (const [label, options, reason = 'probe-failed'] of [
+  ['协议不匹配', { version: { protocols: ['lend@2'] } }, 'protocol-mismatch'],
+  ['运行器失败', { command: 'echo private-detail >&2; exit 1' }],
+  ['输出无效', { command: 'echo private-detail' }],
+  ['特性字段无效', { version: { features: null } }],
+  ['版本 schema 无效', { version: { schema: 'other' } }],
+]) test(`${label}：保留已核验的制品，失败消息不含运行器输出`, async t => {
+  const f = fixture(t, options);
+  await f.start();
+  const { spec, status } = await f.sandbox();
+  assert.equal(status.state, 'unavailable');
+  assert.equal(status.reasonCode, reason);
+  assert.doesNotMatch(status.message, /private-detail|\n/);
+  assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
 });

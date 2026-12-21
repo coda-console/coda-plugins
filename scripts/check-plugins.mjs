@@ -91,10 +91,33 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
     problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.2');
   if (JSON.stringify(Object.keys(manifest.optionalDependencies ?? {}).sort()) !== JSON.stringify([expectedPackage]))
     problems.push('plugins/nocturne/package.json：optionalDependencies 只能是 Nocturne darwin/arm64 平台包');
-  if (manifest.engines?.coda >= 94) problems.push('plugins/nocturne/package.json：engines.coda 不得要求 94');
-  if (manifest.main !== undefined || manifest.dependencies !== undefined || manifest.contributes?.commands
-    || manifest.contributes?.configuration || manifest.contributes?.protocols || manifest.contributes?.resolve
-    || manifest.contributes?.friendCapabilities) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
+  if (manifest.main !== 'main.mjs' || !manifest.activationEvents?.includes('onStartupFinished'))
+    problems.push('plugins/nocturne/package.json：须在启动时激活 main.mjs');
+  if (!(manifest.engines?.coda >= 96)) problems.push('plugins/nocturne/package.json：engines.coda 须至少为 96');
+  for (const kind of ['coda/resource@1', 'coda/agent-sandbox@1']) {
+    if (!manifest.contributes?.protocolImplementations?.includes(kind)) problems.push(`plugins/nocturne/package.json：缺少 ${kind}`);
+  }
+  for (const file of ['artifacts.json', 'main.mjs', 'npm-shrinkwrap.json', 'scripts']) {
+    if (!manifest.files?.includes(file)) problems.push(`plugins/nocturne/package.json：files 须含 ${file}`);
+  }
+  if (manifest.dependencies !== undefined || ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities']
+    .some(field => manifest.contributes?.[field] !== undefined)) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
+
+  for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
+    const tag = `plugins/nocturne/${file}`;
+    let lock;
+    try { lock = JSON.parse(readFileSync(join(dir, file), 'utf8')); }
+    catch (e) { problems.push(`${tag}：${e.message}`); continue; }
+    const root = lock.packages?.[''], entry = lock.packages?.[`node_modules/${expectedPackage}`];
+    if (lock.name !== manifest.name || root?.name !== manifest.name || lock.version !== manifest.version || root?.version !== manifest.version
+      || JSON.stringify(root?.optionalDependencies) !== JSON.stringify(manifest.optionalDependencies))
+      problems.push(`${tag}：根条目的 name、version、optionalDependencies 须与 package.json 一致`);
+    if (entry?.version !== expectedVersion || entry.resolved !== `https://registry.npmjs.org/${expectedPackage}/-/nocturne-darwin-arm64-${expectedVersion}.tgz`
+      || entry.integrity !== 'sha512-sSCFzoWKbHEGEGtpvCxdiUYNfrl14K/swcK0EsvYvGnbdXS4/SR6iN+1aU5/3rdYIcGJAuNKlQvV8ImFgkQ0Sw=='
+      || entry.optional !== true || JSON.stringify(entry.os) !== '["darwin"]' || JSON.stringify(entry.cpu) !== '["arm64"]'
+      || Object.keys(lock.packages).length !== 2)
+      problems.push(`${tag}：平台条目须与 registry 的 ${expectedPackage}@${expectedVersion} 一致`);
+  }
   return problems;
 }
 

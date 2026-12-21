@@ -27,6 +27,6 @@ test('T0 出借资源体检：旧制品必须在长会话探测失败', { ...opt
 });
 
 test('T0 出借资源体检：旧制品 Claude 必须拒绝 app-sealed 回退', { ...options, skip: commonMissing || !existsSync(claude) || !process.env.LEND_E2E_OLD_RELEASE ? '需要旧制品、HVF、nocturne、backend 与 Claude CLI' : false }, async t => {
-  await assert.rejects(runResourceProbe(t, { agent: 'claude', release: process.env.LEND_E2E_OLD_RELEASE }), /未在 Nocturne 客体中运行|app-sealed/i);
+  await assert.rejects(runResourceProbe(t, { agent: 'claude', release: process.env.LEND_E2E_OLD_RELEASE }), /未在 Nocturne 客体中运行|app-sealed|出借端 Nocturne 缺少 transparent-stdio/i);
 });
 

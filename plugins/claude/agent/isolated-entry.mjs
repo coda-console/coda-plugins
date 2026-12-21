@@ -3,10 +3,12 @@ import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
-import { layerManifest, layerUnready, lendProcess } from './layer.mjs';
+import { takeCandidates } from './lend.mjs';
+import { layerUnready, lendProcess } from './layer.mjs';
 import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
 
+const candidates = takeCandidates();
 try { agentPolicy(process.env, true); }
 catch (error) { process.stderr.write(`${error.message}\n`); process.exit(1); }
 
@@ -21,10 +23,10 @@ let callbacks = 0;
 const layout = await prepareEntry(directory);
 process.chdir(layout.cwd);
 // Claude Code runs in Nocturne where the session can (session.mjs chooseLayer), with the private HOME as its own.
-const manifest = layerManifest(), home = layout.env.HOME;
+const home = layout.env.HOME;
 const layer = {
-  unready: unreadySignal => layerUnready(manifest, unreadySignal),
-  spawn: (launch, onRunning) => lendProcess(launch, { manifest, callback, home, onRunning }),
+  unready: (signal, binding) => layerUnready(candidates, signal, process.env, binding),
+  spawn: (launch, onRunning, manifest) => lendProcess(launch, { manifest, callback, home, onRunning }),
 };
 const native = await openIsolated({
   directory, layout, signal, stop, layer, idle: () => callbacks === 0,

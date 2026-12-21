@@ -1,0 +1,32 @@
+{
+  "name": "@coda-console/nocturne",
+  "version": "1.1.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "@coda-console/nocturne",
+      "version": "1.1.0",
+      "license": "MIT",
+      "engines": {
+        "coda": 96
+      },
+      "optionalDependencies": {
+        "@coda-console/nocturne-darwin-arm64": "2.0.2"
+      }
+    },
+    "node_modules/@coda-console/nocturne-darwin-arm64": {
+      "version": "2.0.2",
+      "resolved": "https://registry.npmjs.org/@coda-console/nocturne-darwin-arm64/-/nocturne-darwin-arm64-2.0.2.tgz",
+      "integrity": "sha512-sSCFzoWKbHEGEGtpvCxdiUYNfrl14K/swcK0EsvYvGnbdXS4/SR6iN+1aU5/3rdYIcGJAuNKlQvV8ImFgkQ0Sw==",
+      "cpu": [
+        "arm64"
+      ],
+      "license": "SEE LICENSE IN LICENSE",
+      "optional": true,
+      "os": [
+        "darwin"
+      ]
+    }
+  }
+}

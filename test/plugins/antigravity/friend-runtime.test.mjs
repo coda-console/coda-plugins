@@ -6,13 +6,12 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
-import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
+import { candidate, layerFixture, probe } from '../../helpers/nocturne-fixture.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -105,7 +104,8 @@ async function refused(t, runner, message) {
   t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
   bind(host.coda);
   const probeLaunch = t.mock.fn();
-  await activate(host.coda, { resolve: () => layer, probeLaunch });
+  await activate(host.coda, { probeLaunch });
+  await probe(host, [candidate(layer)]);
   await t.waitFor(async () => {
     const { readiness } = (await host.coda.list(runtime))[0].spec;
     assert.equal(readiness.installed, false);
@@ -140,20 +140,14 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   const layer = await release(dir);
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
-  const state = Promise.withResolvers();
-  let login = null, latest;
-  const coda = { ...host.coda, async put(ref, body) {
-    const result = await host.coda.put(ref, body);
-    if (ref.kind !== runtime || !body.spec.models.length) return result;
-    latest = body.spec;
-    state.resolve(latest);
-    return result;
-  } };
+  let login = null;
+  const { coda } = host;
+  const latest = async () => (await coda.list(runtime))[0].spec;
   const probeDirs = [];
   const source = join(dir, 'agy');
   await writeFile(source, 'agy');
   bind(coda, source);
-  await activate(coda, { resolve: () => layer, recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
+  await activate(coda, { recheckLogin: async () => login, probeLaunch: async ({ descriptor }, { directory, input, output, signal, onReadiness }) => {
     assert.deepEqual(descriptor.requires, ['credentials', 'credential-writeback']);
     probeDirs.push(directory);
     onReadiness({ installed: true, credentials: { state: 'ready' } });
@@ -163,10 +157,8 @@ test('the friend catalog reuses models across login changes but rejects a tamper
     signal.addEventListener('abort', () => child.stdin.end());
     await once(child, 'close');
   } });
-  const deadline = new AbortController();
-  const catalog = await Promise.race([state.promise,
-    delay(3000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Antigravity 未发布模型目录'); }),
-  ]).finally(() => deadline.abort());
+  const catalog = await probe(host, [candidate(layer)]);
+  assert.equal(existsSync(probeDirs[0]), false);
   assert.deepEqual(catalog.readiness, { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } });
   assert.equal(catalog.defaultModel, 'm');
   assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [
@@ -175,21 +167,30 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   await new Promise(resolve => setImmediate(resolve));
   // A resource change after logout is only a hint. The read-only login check decides.
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
-  await t.waitFor(() => assert.equal(latest.readiness.credentials.state, 'missing'));
+  await t.waitFor(async () => assert.equal((await latest()).readiness.credentials.state, 'missing'));
   login = fixtureToken;
   await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
-  await t.waitFor(() => assert.equal(latest.readiness.credentials.state, 'ready'));
-  assert.deepEqual(latest.models, catalog.models);
+  await t.waitFor(async () => assert.equal((await latest()).readiness.credentials.state, 'ready'));
+  assert.deepEqual((await latest()).models, catalog.models);
   assert.equal(probeDirs.length, 1);
   await writeFile(source, 'updated agy');
-  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [] } });
-  await t.waitFor(() => assert.equal(probeDirs.length, 2));
-  await writeFile(join(dir, 'nocturne'), 'NOCTURNE');
-  await coda.put({ kind: 'coda/resource@1', key: 'account' }, { spec: { type: 'account', resources: [{}] } });
-  await t.waitFor(() => assert.equal(latest.readiness.installed, false));
-  assert.equal(latest.readiness.catalog.state, 'error');
-  assert.match(latest.readiness.catalog.reason, /Nocturne 制品摘要不符/);
+  await probe(host, [candidate(layer)]);
   assert.equal(probeDirs.length, 2);
+  await writeFile(join(dir, 'nocturne'), 'NOCTURNE');
+  const invalid = await probe(host, [candidate(layer)]);
+  assert.equal(invalid.readiness.installed, false);
+  assert.equal(invalid.readiness.catalog.state, 'error');
+  assert.match(invalid.readiness.catalog.reason, /Nocturne 制品摘要不符/);
+  assert.deepEqual(invalid.models, []);
+  assert.equal(probeDirs.length, 2);
+  const missing = await probe(host, []);
+  assert.equal(missing.readiness.installed, false);
+  assert.match(missing.readiness.catalog.reason, /未安装/);
+  assert.equal(missing.capabilities.isolation, 'os-sandbox');
+  const disabled = { ...candidate(layer), status: { enabled: false, state: 'ready' } };
+  assert.match((await probe(host, [disabled])).readiness.catalog.reason, /未放行/);
+  disabled.status.state = 'needs-setup';
+  assert.match((await probe(host, [disabled])).readiness.catalog.reason, /待初始化/);
   assert.equal(existsSync(probeDirs[0]), false);
 });
 
@@ -209,18 +210,15 @@ test(`catalog refuses a failed probe without local details: ${reason}`, async t 
   const state = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));
   const host = createMockCoda({ plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
-  const published = Promise.withResolvers();
-  const coda = { ...host.coda, put: async (ref, body) => {
-    if (ref.kind === runtime && body.spec.readiness.catalog.state === 'error') published.resolve(body.spec.readiness);
-    return host.coda.put(ref, body);
-  } };
+  const { coda } = host;
   bind(coda);
   const layer = await release(state);
-  await activate(coda, { resolve: () => layer, probeLaunch: async ({ descriptor }, { onReadiness }) => {
+  await activate(coda, { probeLaunch: async ({ descriptor }, { onReadiness }) => {
     assert.equal(descriptor.harness.source, process.execPath);
     onReadiness({ installed, credentials: { state: 'error' }, catalog: installed ? { state: 'probing' } : { state: 'error', reason } });
   } });
-  assert.deepEqual(await published.promise, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
+  const { readiness } = await probe(host, [candidate(layer)]);
+  assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
 });
 
 // A borrower whose Coda predates the Nocturne lending still opens the friend stream (acp-out/acp-in, session-v2): nothing is started
@@ -235,9 +233,7 @@ test('the friend stream of older borrowers starts nothing: its first request is 
   host.coda.spawn = (...args) => { spawned.push(args); throw new Error('出借端不该启动任何进程'); };
   const children = () => promisify(execFile)('pgrep', ['-P', String(process.pid)]).then(({ stdout }) => stdout.trim().split('\n'), () => []);
   const id = await activate(host.coda, { probeLaunch: run => probed.push(run) });
-  // Activation can resolve agy for catalog discovery independently of the legacy stream.
-  await t.waitFor(async () => assert.equal((await host.coda.list(runtime))[0].spec.readiness.catalog.state, 'error'));
-  spawned.length = 0;
+  assert.equal((await probe(host, [])).readiness.catalog.state, 'error');
   const before = await children();
   const ref = { kind, id }, caller = { caller: { plugin: 'friends' } };
   const url = 'http://stream/?' + new URLSearchParams({ connection: randomUUID(), grant: randomUUID(), participant: randomUUID(), bridge: randomUUID() });

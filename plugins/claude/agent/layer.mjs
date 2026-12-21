@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
-import { compatibility, locate, runLend } from './lend.mjs';
+import { compatibility, probeFile, selectLayer, runLend } from './lend.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
@@ -29,8 +29,6 @@ const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp
   '/Library/Managed Preferences/com.anthropic.claudecode.plist', '/Library/Managed Preferences/unknown/com.anthropic.claudecode.plist',
   '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
   '/bin', '/bin/git', '/bin/security', '/bin/sh', '/etc', '/lib', '/sbin', '/usr/bin/git', '/var'];
-
-export { resolveLayer as layerManifest } from './lend.mjs';
 
 function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
@@ -72,7 +70,7 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
     }
   }
 
-  const { stdout, code, killed } = await promisify(execFile)(join(directory, layer.path), ['imports', cli],
+  const { stdout, code, killed } = await probeFile(join(directory, layer.path), ['imports', cli],
     { env: {}, signal, timeout: 5000, killSignal: 'SIGKILL' }).then(({ stdout }) => ({ stdout, code: 0 }), error => error);
   if (killed || (code !== 0 && code !== 1)) return 'check-failed';
   let report;
@@ -92,18 +90,23 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
 }
 
 // Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
-export async function layerUnready(manifest, signal, env = process.env) {
-  if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined) {
-    const cloud = ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
-    if (cloud) return `${cloud} 依赖出借机的云服务凭据文件`;
-  }
-  const check = await locate(manifest, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal);
-  if (!check.supported) return check.message;
-  const status = await importStatus(dirname(manifest.path), check.manifest, env.CODA_PLUGIN_STATE, signal);
-  return compatibility(status, check.version).message;
+export async function layerUnready(candidates, signal, env = process.env, binding) {
+  const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined &&
+    ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
+  const selected = await selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
+    binding,
+    async check(result, release) {
+      if (cloud) return result;
+      const status = await importStatus(dirname(release.path), result.manifest, env.CODA_PLUGIN_STATE, signal);
+      return status === 'covered' ? result : { ...compatibility(status, result.version), fallback: true };
+    },
+  });
+  if (cloud && (selected.supported || selected.fallback))
+    return { code: 'cloud-login', fallback: !binding, message: `${cloud} 依赖出借机的云服务凭据文件` };
+  return selected;
 }
 
-async function importStatus(directory, { importCoverage, artifacts }, state, signal) {
+async function importStatus(directory, { importCoverage, artifacts, files }, state, signal) {
   if (!importCoverage) return 'unchecked';
   if (importCoverage.schema !== 'nocturne-imports@2') return 'check-failed';
   let cli, sha256;
@@ -116,7 +119,7 @@ async function importStatus(directory, { importCoverage, artifacts }, state, sig
   if (app.status === 'unchecked') return 'unchecked';
   if (app.status === 'uncovered' && app.counts?.uncovered > 0) return 'uncovered';
   if (app.status !== 'covered' || app.counts?.uncovered !== 0) return 'check-failed';
-  return localImports(directory, artifacts.find(a => a?.name === 'nocturne'), cli, sha256, state, signal);
+  return localImports(directory, (files ?? artifacts).find(a => a?.name === 'nocturne'), cli, sha256, state, signal);
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.

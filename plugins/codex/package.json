@@ -3,14 +3,14 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.11.7",
+  "version": "2.12.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
     "onStartupFinished"
   ],
   "engines": {
-    "coda": 61
+    "coda": 96
   },
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
