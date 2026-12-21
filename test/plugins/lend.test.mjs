@@ -1,9 +1,10 @@
-import { layerFixture } from '../helpers/nocturne-fixture.mjs';
+import { candidate, layerFixture, mcp } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -11,7 +12,7 @@ import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
-import { compatibility, locate, reasons, runLend } from '../../plugins/antigravity/agent/lend.mjs';
+import { compatibility, locate, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
 import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
@@ -27,12 +28,8 @@ const credential = (id, version = 'v1') => ({ ask: 'credential.read', params: { 
 const readJSON = async path => JSON.parse(await readFile(path));
 
 async function release(t, steps = [], options = {}) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'lend-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const name = `@coda-console/nocturne-${process.platform}-${process.arch}`;
-  const directory = join(root, 'node_modules', name);
-  await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, 'package.json'), JSON.stringify({ name, type: 'module' }));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lend-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
   const binary = join(directory, 'nocturne-lend'), path = join(directory, 'manifest.json');
   const file = '#!' + process.execPath + '\nwriteFileSync(new URL("started", import.meta.url), "yes");\n'
     + (options.versionError ? 'if (process.argv[2] === "version") process.exit(1);\n' : '')
@@ -51,7 +48,7 @@ async function release(t, steps = [], options = {}) {
   const launch = { manifest: { path, sha256: hash(manifest) }, directory, callback: 'test-callback',
     input: Readable.from([]), output, stderr, onLog: log => logs.push(log),
     onState: state => states.push(state), onReadiness: status => reports.push(status) };
-  return { launch, binary, directory, logs, states, reports, from: join(root, 'agent/lend.mjs'),
+  return { launch, binary, directory, logs, states, reports,
     descriptor: () => readJSON(join(directory, 'received.json')),
     results: () => readJSON(join(directory, 'results.json')) };
 }
@@ -408,18 +405,11 @@ test('wrong protocol or missing feature is rejected before run', async t => {
   }
 });
 
-test('Antigravity and Claude pin Nocturne, Codex ships without it', async t => {
-  t.mock.property(process, 'platform', 'darwin');
-  t.mock.property(process, 'arch', 'arm64');
+test('only Nocturne ships the platform package', async () => {
   const name = '@coda-console/nocturne-darwin-arm64';
-  const f = await release(t);
-  const { from } = f;
-  const platform = new URL('../../plugins/nocturne-darwin-arm64/', import.meta.url);
-  const current = await readJSON(new URL('package.json', platform));
-  const staged = await readJSON(new URL('release.json', platform));
+  const provider = await readJSON(new URL('../../plugins/nocturne/package.json', import.meta.url));
+  assert.equal(provider.optionalDependencies[name], '2.0.2');
   for (const id of ['antigravity', 'claude', 'codex']) {
-    const { resolveLayer } = await import(`../../plugins/${id}/agent/lend.mjs`);
-    const manifest = resolveLayer({ from });
     const dir = new URL(`../../plugins/${id}/`, import.meta.url);
     const pkg = await readJSON(new URL('package.json', dir));
     const lock = await readJSON(new URL('package-lock.json', dir));
@@ -427,22 +417,44 @@ test('Antigravity and Claude pin Nocturne, Codex ships without it', async t => {
       assert.deepEqual(await readJSON(new URL('npm-shrinkwrap.json', dir)), lock);
       assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
     }
-    if (id === 'codex') {
-      assert.equal(pkg.optionalDependencies?.[name], undefined);
-      assert.equal(lock.packages['node_modules/' + name], undefined);
-      assert.equal(pkg.layerManifestSha256, undefined);
-      continue;
-    }
-    const version = pkg.optionalDependencies[name];
-    assert.match(version, /^\d+\.\d+\.\d+$/);
-    assert.equal(lock.packages[''].optionalDependencies[name], version);
-    const entry = lock.packages['node_modules/' + name];
-    assert.equal(entry.version, version);
-    assert.match(entry.integrity, /^sha512-/);
-    assert.equal(manifest.path, f.launch.manifest.path);
-    assert.equal(manifest.sha256, pkg.layerManifestSha256);
-    assert.match(manifest.sha256, /^[0-9a-f]{64}$/);
-    if (version === current.version) assert.equal(manifest.sha256, staged.files['manifest.json'].sha256);
+    assert.equal(pkg.engines.coda, 96);
+    assert.equal(lock.version, pkg.version);
+    assert.equal(pkg.layerManifestSha256, undefined);
+    assert.ok(!JSON.stringify([pkg, lock]).includes(name));
+  }
+});
+
+test('Core snapshots are consumed once, ordered by stable identity and constrained by bindings', async t => {
+  const f = await release(t);
+  const env = layerFixture(f.launch.manifest.path, f.launch.manifest.sha256);
+  const candidates = takeCandidates(env);
+  assert.deepEqual(env, {});
+  const other = { ...candidate(f.launch.manifest), provider: 'another' };
+  const select = (items, binding) => selectLayer(items, agy().descriptor, undefined, { binding });
+  const first = await select([...candidates, other]);
+  assert.equal(first.identity.provider, 'nocturne');
+  assert.deepEqual((await select([other, ...candidates.reverse()])).identity, first.identity);
+  assert.equal((await select([other], first.identity)).code, 'binding-mismatch');
+  const upgraded = candidate((await release(t)).launch.manifest);
+  assert.ok((await select([upgraded], first.identity)).supported);
+});
+
+test('missing and unapproved snapshots allow fallback, enabled security failures never do', async () => {
+  const select = (...items) => selectLayer([mcp, ...items], agy().descriptor);
+  assert.equal((await select()).code, 'provider-missing');
+  for (const [enabled, state, reasonCode, failureCode, code, fallback] of [
+    [true, 'unavailable', 'artifact-missing', 'artifact-missing', 'artifact-missing', true],
+    [true, 'unavailable', 'artifact-invalid', 'artifact-missing', 'artifact-invalid', false],
+    [true, 'ready', undefined, 'artifact-invalid', 'artifact-invalid', false],
+    [false, 'unavailable', 'not-enabled', undefined, 'not-enabled', true],
+    [false, 'needs-setup', undefined, undefined, 'needs-setup', true],
+    [true, 'needs-setup', 'identity-unavailable', 'artifact-missing', 'needs-setup', false],
+    [true, 'unavailable', 'seccomp-unavailable', 'artifact-missing', 'unavailable', false],
+  ]) {
+    const result = await select({ provider: 'nocturne', spec: { implementation: 'nocturne', interface: 'lend@1',
+      isolation: 'process-sandbox', workspace: 'native-fs' }, verified: false, failureCode, status: { enabled, state, reasonCode } });
+    assert.equal(result.code, code);
+    assert.equal(result.fallback, fallback);
   }
 });
 
@@ -453,6 +465,30 @@ test('all public Nocturne compatibility reasons pass the backend safeReason filt
     assert.equal(result.code, code);
     assert.match(result.message, /^[\p{L}\p{N} ，。！？、：,.!?()（）_-]{1,200}$/u);
     assert.doesNotMatch(result.message, /undefined|bearer|token|secret|password|api.?key|[a-z0-9_-]{24}/i);
+  }
+});
+
+test('Core files manifests accept binaries within subdirectories and Node or Go architecture', async t => {
+  const f = await release(t);
+  const { path } = f.launch.manifest;
+  const { artifacts } = await readJSON(path);
+  const bin = join(f.directory, 'bin');
+  await mkdir(bin);
+  const binaries = {};
+  for (const entry of artifacts) {
+    const target = join(bin, entry.name);
+    await rename(join(f.directory, entry.path), target);
+    binaries[entry.name] = target;
+    entry.path = 'bin/' + entry.name;
+  }
+  await rename(join(f.directory, 'plan.json'), join(bin, 'plan.json'));
+  t.mock.property(process, 'arch', 'x64');
+  for (const arch of ['amd64', 'x64']) {
+    const bytes = JSON.stringify({ schema: 'nocturne-release@1', files: artifacts, platform: process.platform + '/' + arch });
+    await writeFile(path, bytes);
+    const item = candidate({ path, sha256: hash(bytes) });
+    item.resolved.binaries = binaries;
+    assert.equal((await selectLayer([item], agy().descriptor)).binary, binaries['nocturne-lend']);
   }
 });
 
@@ -480,6 +516,46 @@ for (const method of ['initialize', 'session/new', 'session/load', 'session/resu
   entry.child.stdin.write(raw.slice(0, 7));
   entry.child.stdin.end(raw.slice(7));
   assert.equal((await entry).stdout, raw);
+});
+
+test('Antigravity checks the binding again on cold load after initialize', async t => {
+  const init = '{"jsonrpc":"2.0","id":1,"result":{}}\n';
+  const f = await release(t, [running, { output: init }, { echo: true }]);
+  const entry = isolated(f);
+  entry.child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await once(entry.child.stdout, 'data');
+  await writeFile(join(f.directory, 'sandbox.json'), JSON.stringify({ provider: 'other', implementation: 'nocturne' }));
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":2,"method":"session/load"}\n{"jsonrpc":"2.0","id":3,"method":"session/resume"}\n');
+  const replies = (await entry).stdout.trim().split('\n').map(JSON.parse).filter(frame => frame.id !== 1);
+  assert.deepEqual(replies.map(frame => frame.id), [2, 3]);
+  for (const frame of replies) assert.match(frame.error.message, /绑定.*不匹配/);
+});
+
+test('Antigravity binds a legacy load after success and accepts a provider upgrade', async t => {
+  const reply = '{"jsonrpc":"2.0","id":1,"result":{}}\n';
+  const f = await release(t, [running, { output: reply }]);
+  for (const versionRoot of ['old', 'new']) {
+    const item = candidate(f.launch.manifest);
+    item.resolved.versionRoot = versionRoot;
+    const entry = isolated(f, { CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp, item]) });
+    entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"session/load"}\n');
+    assert.equal((await entry).stdout, reply);
+    assert.deepEqual(await readJSON(join(f.directory, 'sandbox.json')), { provider: 'nocturne', implementation: 'nocturne' });
+  }
+});
+
+test('Codex test entry refuses missing verified external candidates over ACP', async t => {
+  const f = await release(t);
+  const entry = promisify(execFile)(process.execPath, ['plugins/codex/agent/core-isolated-entry.mjs'], { env: {
+    CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: 'unused', CODA_CODEX_TEST_LEND: '1',
+    CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp]),
+  } });
+  entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await assert.rejects(entry, error => {
+    assert.equal(error.code, 1);
+    assert.match(JSON.parse(error.stdout).error.message, /未安装/);
+    return true;
+  });
 });
 
 test('tampering with any release file prevents even the runner version query', async t => {

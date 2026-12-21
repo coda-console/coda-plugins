@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { createMockCoda, TEST_OWNER } from '../helpers/mock-coda.mjs';
+import { probe } from '../helpers/nocturne-fixture.mjs';
 import { registerRuntime as registerClaudeRuntime } from '../../plugins/claude/isolated-runtime.mjs';
 
 const kind = 'coda/agent-runtime@1';
@@ -87,6 +88,13 @@ for (const plugin of ['claude', 'antigravity']) {
     const participant = randomUUID(), connection = randomUUID();
     const [entry] = await host.coda.list(kind);
     assert.equal(entry.spec.isolated, true);
+    if (plugin === 'antigravity') {
+      const { capabilities, readiness } = await probe(host, []);
+      assert.equal(capabilities.isolation, 'os-sandbox');
+      assert.equal(readiness.installed, false);
+      assert.equal(readiness.catalog.state, 'error');
+      assert.match(readiness.catalog.reason, /未安装/);
+    }
     const ref = { kind, id: entry.id };
     const forget = caller => host.call(ref, 'forget', { participant }, { caller });
     const command = manifest.contributes.agents[0].isolated.command;
@@ -250,16 +258,11 @@ for (const [plugin, agent] of [['claude', 'claude-sdk'], ['antigravity', 'antigr
     const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin, agent } };
     const host = createMockCoda({ plugin: { id: plugin }, records: [native], protocols: [protocol] });
     const refused = legacySchema(host.coda);
-    const put = host.coda.put, catalog = Promise.withResolvers();
-    host.coda.put = async (ref, value) => {
-      const written = await put(ref, value);
-      if (value.spec.defaultModel === 'm') catalog.resolve();
-      return written;
-    };
     const dispose = await registerRuntime(host.coda, { agent, title: plugin,
       discoverCatalog: async () => ({ models: [{ id: 'm', title: 'M' }], defaultModel: 'm', efforts: [] }) });
     t.after(async () => { await dispose(); await host.close(); });
-    await catalog.promise;
+    if (plugin === 'antigravity') await probe(host, [{ provider: 'nocturne', spec: { interface: 'lend@1' } }]);
+    else await t.waitFor(async () => assert.equal((await host.coda.list(kind))[0].spec.defaultModel, 'm'));
     const [entry] = await host.coda.list(kind, { scope: 'local' });
     assert.equal(entry.spec.nativeAgent, native.id);
     assert.equal(entry.spec.defaultModel, 'm', '模型目录更新同样走降级发布');

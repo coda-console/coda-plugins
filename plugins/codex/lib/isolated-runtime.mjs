@@ -1,3 +1,4 @@
+import { hasMcp, sandboxCatalog } from '../agent/lend.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -81,6 +82,18 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     }
   }
 
+  // SDK discovery can finish before or after Core's sandbox contribution.
+  let latest = readiness, blocked, writes = Promise.resolve();
+  function update() {
+    const write = () => {
+      const catalog = { ...latest.catalog };
+      if (blocked) Object.assign(catalog, { state: 'error', reason: blocked });
+      return publish(spec, { ...latest, installed: latest.installed && !blocked, catalog });
+    };
+    writes = writes.then(write, write);
+    return writes;
+  }
+
   let retryMs = CATALOG_RETRY_MS, lastReadiness;
   async function refresh(result, failed = false) {
     const fresh = !!result?.models?.length;
@@ -92,10 +105,15 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     const snapshot = JSON.stringify(status);
     if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
     lastReadiness = snapshot;
-    await publish(spec, status);
+    latest = status;
+    await update();
     return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
+  const disposeCatalog = sandboxCatalog(coda, id, async candidates => {
+    blocked = hasMcp(candidates) ? null : '内置 MCP 沙箱不可用';
+    await update();
+  });
   const revocation = await coda.put({ kind: REVOCATION, key: 'local' }, { spec: {} });
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const denied = () => fail('forbidden', '隔离 Codex 调用方无权接入');
@@ -226,7 +244,7 @@ export async function registerIsolated(coda, { platform = process.platform, disc
     catalogStop.abort();
     clearTimeout(timer);
     for (const handle of [forget, revoke, admission]) handle.dispose();
-    await discovery;
+    await Promise.all([discovery, disposeCatalog()]);
   }
   return Object.assign(stop, { refresh: changed });
 }

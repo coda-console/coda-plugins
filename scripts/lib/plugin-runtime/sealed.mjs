@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { findPi } from '../../../plugins/pi/agent/pi-command.mjs';
 import { AgentProcess, clientCapabilities, Exited, schemas } from '../../../test/helpers/agent.mjs';
-import { layerFixture } from '../../../test/helpers/nocturne-fixture.mjs';
+import { layerFixture, mcp as builtinMcp } from '../../../test/helpers/nocturne-fixture.mjs';
 import { bindTools } from './environment.mjs';
 import { trapProxy } from './sealed-http.mjs';
 import { imageBlock, mcpFixture, named, original, revised, textBlock } from './sealed-mcp.mjs';
@@ -256,6 +256,7 @@ async function checkEntry(context, agent, packaged, boundary, model, outage = fa
     mkdirSync(directory, { mode: 0o700 });
     if (packaged) Object.assign(env, { CODA_AGENT_POLICY: 'packaged', CODA_THREAD_ID: randomUUID(), CODA_SESSION_TMP: directory });
     else Object.assign(env, { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: mcp.url });
+    if (!packaged && (claude || agent.id === 'codex')) env.CODA_AGENT_SANDBOX_CANDIDATES = JSON.stringify([builtinMcp]);
     let command = packaged ? agent.command : agent.isolated.command;
     if (claude) Object.assign(env, { ANTHROPIC_API_KEY: 'sk-ant-sealed-fixture', ANTHROPIC_BASE_URL: models.url + '/model/sealed-messages',
       ANTHROPIC_MODEL: 'coda-sealed-messages', ANTHROPIC_DEFAULT_OPUS_MODEL: 'coda-sealed-messages',
@@ -543,11 +544,12 @@ async function checkProviderRequired(context, agent, boundary) {
     assert.ok(!existsSync(received), '摘要不符时仍启动了 nocturne-lend');
     const stderr = await refused(pin(runner), 70, message);
     const descriptor = JSON.parse(readFileSync(received, 'utf8'));
+    assert.equal(descriptor.harness.env.CODA_AGENT_SANDBOX_CANDIDATES, undefined);
     assert.equal(descriptor.schema, 'lend@1');
     assert.ok(descriptor.requires.includes('workspace'), '未向 nocturne-lend 请求工作区提供方');
     assert.ok(stderr.split('\n').includes(detail), '未记录运行器给出的提供方拒绝原因');
     assert.ok(!existsSync(join(area, 'nocturne-started')), '插件直接启动了 Nocturne');
-    boundary.pass('sealed.provider', `清单摘要校验通过，nocturne-lend 报告提供方缺失（${detail}），入口以 70 退出，未启动 Nocturne`);
+    boundary.pass('sealed.provider', `清单摘要校验通过，客体环境无候选快照，nocturne-lend 报告提供方缺失（${detail}），入口以 70 退出，未启动 Nocturne`);
   } finally { rmSync(area, { recursive: true, force: true }); }
 }
 

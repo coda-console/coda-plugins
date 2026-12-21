@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
+import { nocturne, readBinding } from './lend.mjs';
+import { replaceCredentialFile } from './lend-file.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
@@ -366,6 +368,10 @@ export class ClaudeSession {
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
+      if (this.lent) {
+        try { await replaceCredentialFile(this.bindingPath(this.sessionId), JSON.stringify(this.layer.identity), this.borrowed.isolated.signal); }
+        catch { throw failure('无法保存会话沙箱绑定'); }
+      }
       this.phase = 'running';
       return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options(),
         ...(this.borrowed ? { _meta: { coda: { friendMcpNames: this.borrowed.names } } } : {}) };
@@ -374,16 +380,21 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
-  // README「Nocturne 出借」: Nocturne when the lender's artifacts can run Claude Code there and the project machine gave its workspace,
-  // else app-sealed. A session keeps the way it was first run, as where its history is says: one begun app-sealed runs out
-  // there, one begun in Nocturne goes on only in Nocturne.
+  bindingPath(id) {
+    return join(this.borrowed.directory, 'sandbox-' + id + '.json');
+  }
   async chooseLayer(facts, resume) {
-    const sealed = resume && await this.sdk.getSessionInfo(resume, { dir: this.cwd });
-    const kept = resume && !sealed && await this.sdk.getSessionInfo(resume);
-    const unready = sealed ? '会话建立于 app-sealed 隔离运行' : !facts?.root ? '项目机没有给出工作区'
-      : await this.borrowed.layer.unready(this.borrowed.isolated.signal);
-    if (unready && kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${unready}`);
-    if (unready) return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${unready}\n`);
+    const binding = resume && await readBinding(this.bindingPath(resume));
+    if (resume && !binding && await this.sdk.getSessionInfo(resume, { dir: this.cwd })) return;
+    const kept = resume && await this.sdk.getSessionInfo(resume);
+    const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined));
+    const result = selected.supported && !facts?.root ? { fallback: true, message: '项目机没有给出工作区' } : selected;
+    if (!result.supported) {
+      if (binding || kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}`);
+      if (!result.fallback) throw failure(result.message);
+      return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${result.message}\n`);
+    }
+    this.layer = result;
     this.lent = true;
     this.cwd = kept?.cwd ?? facts.root;
   }
@@ -421,7 +432,7 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; });
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, this.layer.release);
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }

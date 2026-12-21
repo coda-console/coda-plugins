@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { replaceCredentialFile } from './lend-file.mjs';
-import { resolveLayer } from './lend.mjs';
 import policy from './layer-policy.json' with { type: 'json' };
 import { agyTool } from '../scripts/agy.mjs';
 import { lendAuth } from './lend-auth.mjs';
@@ -9,8 +8,7 @@ import { installationIdRelativePath, readInstallationIdSync } from './installati
 const endpoints = ['daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.googleapis.com:443', 'aicode.googleapis.com:443'];
 
 export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')) {
-  const manifest = resolveLayer();
-  return { ...manifest, snapshot: settings['antigravity.idleSnapshot'] !== false };
+  return { snapshot: settings['antigravity.idleSnapshot'] !== false };
 }
 
 export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, requestProjectRoot = false, profile, homeDir, installationIdRead } = {}) {

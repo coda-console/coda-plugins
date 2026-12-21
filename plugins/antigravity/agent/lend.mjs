@@ -2,8 +2,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -29,6 +28,12 @@ export function projectInstructions({ aligned, root, machineName, platform, osVe
 }
 
 export const reasons = Object.freeze({
+  'provider-missing': '出借机未安装 Nocturne 沙箱提供方',
+  'artifact-invalid': 'Nocturne 制品校验失败',
+  'not-enabled': '出借机尚未放行 Nocturne',
+  'needs-setup': '出借机 Nocturne 待初始化',
+  unavailable: '出借机 Nocturne 不可用或安全检查失败',
+  'binding-mismatch': '会话绑定的沙箱提供方不匹配',
   'artifact-missing': '出借机缺少 Nocturne 制品',
   'manifest-invalid': '出借运行器制品清单无效',
   'manifest-digest-mismatch': '出借运行器制品清单摘要不符',
@@ -54,17 +59,92 @@ export function compatibility(code, version = '', missing = []) {
   return { ...result, message: reasons[code] + features + versions };
 }
 
-export function resolveLayer({ from = import.meta.url } = {}) {
-  const name = `@coda-console/nocturne-${process.platform}-${process.arch}`;
-  if (!plugin.optionalDependencies?.[name]) return compatibility('platform-mismatch');
+export function takeCandidates(env = process.env) {
+  const raw = env.CODA_AGENT_SANDBOX_CANDIDATES;
+  delete env.CODA_AGENT_SANDBOX_CANDIDATES;
+  if (raw === undefined) return [];
   try {
-    const pkg = createRequire(from).resolve(`${name}/package.json`);
-    return { path: join(dirname(pkg), 'manifest.json'), sha256: plugin.layerManifestSha256 };
-  } catch { return compatibility('artifact-missing'); }
+    const candidates = JSON.parse(raw);
+    if (Array.isArray(candidates)) return candidates;
+  } catch {}
+  throw new Error('沙箱候选快照无效');
+}
+
+export function hasMcp(candidates) {
+  return candidates.some(({ provider, spec, status, verified }) => provider === 'coda' && spec.interface === 'mcp-builtin'
+    && spec.implementation === 'mcp' && verified === true && status.enabled === true && status.state === 'ready');
+}
+
+// The host holds the snapshot lease until this particular contribution settles.
+export function sandboxCatalog(coda, id, probe) {
+  const kind = 'coda/agent-runtime@1';
+  let queue = Promise.resolve();
+  const handle = coda.protocols.register(kind, 'sandbox-catalog', async ({ record, candidates }) => {
+    if (record.kind !== kind || record.id !== id) return;
+    const run = () => probe(candidates);
+    queue = queue.then(run, run);
+    await queue;
+  });
+  return () => { handle.dispose(); return queue; };
+}
+
+export const nocturne = { provider: 'nocturne', implementation: 'nocturne' };
+
+// Only absence means a pre-binding session. Unreadable or malformed bindings must never match.
+export async function readBinding(path) {
+  try {
+    const { provider, implementation } = JSON.parse(await readFile(path, 'utf8'));
+    return { provider, implementation };
+  } catch (error) {
+    if (error.code !== 'ENOENT') return {};
+  }
+}
+
+export function matches(binding, identity) {
+  return binding.provider === identity.provider && binding.implementation === identity.implementation;
+}
+
+function refusal({ spec, status, verified, failureCode, resolved }) {
+  const { enabled, state, reasonCode } = status;
+  const fail = (code, fallback = false) => ({ ...compatibility(code), fallback });
+  if (enabled === false) return fail(state === 'needs-setup' ? state : 'not-enabled', true);
+  if (enabled !== true) return fail('unavailable');
+  if (reasonCode === 'artifact-invalid' || failureCode === 'artifact-invalid') return fail('artifact-invalid');
+  if (state === 'needs-setup') return fail(state);
+  if (reasonCode === 'platform-unsupported') return fail('platform-mismatch', true);
+  if (reasonCode === 'artifact-missing') return fail('artifact-missing', true);
+  if (reasonCode === 'protocol-mismatch' || spec.interface !== 'lend@1' || spec.workspace !== 'native-fs'
+    || !['vm', 'process-sandbox'].includes(spec.isolation)) return fail('protocol-mismatch');
+  if (reasonCode || state !== 'ready') return fail('unavailable');
+  if (failureCode === 'platform-unsupported') return fail('platform-mismatch', true);
+  if (failureCode === 'artifact-missing') return fail(failureCode, true);
+  if (verified !== true || !resolved?.manifestPath || !resolved.manifestSha256 || !resolved.binaries?.['nocturne-lend'] || !resolved.binaries.nocturne) return fail('artifact-invalid');
+}
+
+export async function selectLayer(candidates, descriptor, signal, { binding, requestProjectRoot, check } = {}) {
+  // An initialize frame may precede a legacy load. Prefer the original implementation.
+  const key = c => JSON.stringify([c.provider === nocturne.provider && c.spec.implementation === nocturne.implementation ? 0 : 1,
+    c.provider, c.spec.implementation, c.id]);
+  const external = candidates.filter(c => c.provider !== 'coda').sort((a, b) => key(a).localeCompare(key(b), 'en'));
+  let failure;
+  for (const candidate of external) {
+    const identity = { provider: candidate.provider, implementation: candidate.spec.implementation };
+    if (binding && !matches(binding, identity)) continue;
+    let result = refusal(candidate);
+    if (!result) {
+      const { manifestPath: path, manifestSha256: sha256, binaries } = candidate.resolved;
+      const release = { path, sha256, binaries };
+      result = await locate(release, descriptor, signal, requestProjectRoot);
+      if (result.supported && check) result = await check(result, release);
+      if (result.supported) return { ...result, identity, release };
+    }
+    if (!failure || failure.fallback && !result.fallback) failure = result;
+  }
+  if (!failure) return { ...compatibility(binding ? 'binding-mismatch' : 'provider-missing'), fallback: !binding };
+  return { ...failure, fallback: !binding && !!failure.fallback };
 }
 
 async function verifyLayer(release) {
-  if (release.message) return release;
   const { path, sha256 } = release;
   const bytes = await readFile(path).catch(() => null);
   if (!bytes) return compatibility('artifact-missing');
@@ -72,19 +152,20 @@ async function verifyLayer(release) {
   let manifest;
   try { manifest = JSON.parse(bytes); } catch {}
   const invalid = compatibility('manifest-invalid');
-  if (manifest?.schema !== 'nocturne-release@1' || !Array.isArray(manifest.artifacts) || basename(path) !== 'manifest.json') return invalid;
+  const files = manifest?.files ?? manifest?.artifacts;
+  if (manifest?.schema !== 'nocturne-release@1' || !Array.isArray(files) || ('files' in manifest && 'artifacts' in manifest)) return invalid;
   const arch = process.arch === 'x64' ? 'amd64' : process.arch;
-  if (manifest.platform && manifest.platform !== `${process.platform}/${arch}`) return compatibility('platform-mismatch');
+  if (manifest.platform && manifest.platform !== process.platform + '/' + process.arch && manifest.platform !== `${process.platform}/${arch}`) return compatibility('platform-mismatch');
   const directory = await realpath(dirname(path)).catch(() => null);
   if (!directory) return compatibility('artifact-missing');
   let binary, runnerDigest;
   for (const name of ['nocturne-lend', 'nocturne']) {
-    const entries = manifest.artifacts.filter(a => a?.name === name);
+    const entries = files.filter(a => a?.name === name);
     const [entry] = entries;
-    if (entries.length !== 1 || typeof entry.path !== 'string' || basename(entry.path) !== entry.path) return invalid;
+    if (entries.length !== 1 || typeof entry.path !== 'string' || entry.path.startsWith('/') || entry.path.split('/').includes('..')) return invalid;
     const target = await realpath(join(directory, entry.path)).catch(() => null);
     if (!target) return compatibility('artifact-missing');
-    if (dirname(target) !== directory) return invalid;
+    if (!target.startsWith(directory + sep) || release.binaries && target !== release.binaries[name]) return invalid;
     const file = await readFile(target).catch(() => null);
     if (!file) return compatibility('artifact-missing');
     if (file.length !== entry.size || digest(file) !== entry.sha256)
@@ -97,12 +178,20 @@ async function verifyLayer(release) {
   return { binary, runnerDigest, manifest };
 }
 
+// execFile can reject on abort before the child has closed its pipes.
+export async function probeFile(file, args, options) {
+  const run = promisify(execFile)(file, args, options);
+  const closed = new Promise(resolve => run.child.once('close', resolve));
+  try { return await run; }
+  finally { await closed; }
+}
+
 export async function locate(release, descriptor, signal, requestProjectRoot = false) {
   const verified = await verifyLayer(release);
   if (verified.message) return verified;
   let version;
   try {
-    const { stdout } = await promisify(execFile)(verified.binary, ['version', '--json'], { env: {}, timeout: 15_000, signal });
+    const { stdout } = await probeFile(verified.binary, ['version', '--json'], { env: {}, timeout: 15_000, killSignal: 'SIGKILL', signal });
     version = JSON.parse(stdout);
   } catch { return compatibility('version-unreadable'); }
   if (version?.schema !== 'nocturne-lend-version@1' || !Array.isArray(version.protocols) || !Array.isArray(version.features))

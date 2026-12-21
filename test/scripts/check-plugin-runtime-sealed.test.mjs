@@ -256,5 +256,5 @@ test('real antigravity passes packaged checks and propagates nocturne-lend provi
   const isolated = data.results.filter(item => item.subject.startsWith('antigravity (isolated'));
   assert.deepEqual(isolated.map(({ subject, level, rule, status }) => ({ subject, level, rule, status })),
     [{ subject: 'antigravity (isolated)', level: 'sealed-boundary', rule: 'sealed.provider', status: 'pass' }]);
-  assert.match(isolated[0].message, /清单摘要.*nocturne-lend.*missing files__read.*70 退出.*未启动 Nocturne/);
+  assert.match(isolated[0].message, /清单摘要.*客体环境无候选快照.*nocturne-lend.*missing files__read.*70 退出.*未启动 Nocturne/);
 });

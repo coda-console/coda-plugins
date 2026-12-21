@@ -5,8 +5,10 @@ import { PassThrough, Readable } from 'node:stream';
 import { UNBOUND } from '../isolated-runtime.mjs';
 import { antigravityAdapter, layerConfig } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
-import { projectInstructions, runLend } from './lend.mjs';
+import { replaceCredentialFile } from './lend-file.mjs';
+import { compatibility, matches, nocturne, projectInstructions, readBinding, runLend, selectLayer, takeCandidates } from './lend.mjs';
 
+const candidates = takeCandidates();
 const { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback, CODA_ANTIGRAVITY_TEST_PROFILE: given,
   CODA_ANTIGRAVITY_TEST_LOGIN: token, CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: testProjectRoot } = process.env;
 if (!directory || !callback) throw new Error('缺少 Core 隔离运行时环境');
@@ -32,8 +34,7 @@ const first = await firstFrame();
 if (!first) process.exit(0);
 const request = JSON.parse(first);
 const opening = ['session/new', 'session/load', 'session/resume'];
-const manifest = layerConfig();
-const snapshot = manifest.snapshot && !await lstat(join(directory, UNBOUND)).catch(error => {
+const snapshot = layerConfig().snapshot && !await lstat(join(directory, UNBOUND)).catch(error => {
   if (error.code !== 'ENOENT') throw error;
 });
 // Core never supplies the offline model profile or temporary login.
@@ -42,12 +43,23 @@ const storage = token ? { tokenFile: token } : undefined;
 let fault;
 const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; },
   requestProjectRoot: testProjectRoot === '1' || !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
+const bindingFile = join(directory, 'sandbox.json');
+const restoring = method => method === 'session/load' || method === 'session/resume';
+const binding = await readBinding(bindingFile) ?? (restoring(request.method) ? nocturne : undefined);
+const located = await selectLayer(candidates, adapter.descriptor, stop.signal, { binding, requestProjectRoot: adapter.requestProjectRoot });
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
-const pending = new Set();
+const pending = new Map();
+function track({ method, id }) {
+  if (opening.includes(method) || method === 'session/prompt') pending.set(id, method);
+}
 const output = new PassThrough();
 async function* replies() {
   for await (let line of createInterface({ input: output })) {
     const message = line.trim() && JSON.parse(line);
+    if (!message.method && opening.includes(pending.get(message.id)) && message.result && !fault) {
+      try { await replaceCredentialFile(bindingFile, JSON.stringify(located.identity), stop.signal); }
+      catch { fault = '无法保存会话沙箱绑定'; }
+    }
     if (!message.method && pending.delete(message.id) && fault) {
       line = JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } });
       fault = null;
@@ -60,12 +72,19 @@ Readable.from(replies(), { objectMode: false }).pipe(process.stdout, { end: fals
 const started = Promise.withResolvers();
 let instructions;
 async function* requests() {
-  if (opening.includes(request.method) || request.method === 'session/prompt') pending.add(request.id);
+  track(request);
   yield first;
   for await (let line of createInterface({ input: process.stdin })) {
     const message = line.trim() && JSON.parse(line);
     const opens = opening.includes(message.method);
-    if (opens) await started.promise;
+    if (opens) {
+      await started.promise;
+      if (restoring(message.method) && !matches(await readBinding(bindingFile) ?? nocturne, located.identity)) {
+        const error = { code: -32603, message: compatibility('binding-mismatch').message };
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error }) + '\n');
+        continue;
+      }
+    }
     if (instructions && opens) {
       try { translateInstructions(message.params, instructions); }
       catch (error) {
@@ -74,11 +93,11 @@ async function* requests() {
       }
       line = JSON.stringify(message);
     }
-    if (opens || message.method === 'session/prompt') pending.add(message.id);
+    track(message);
     yield line + '\n';
   }
 }
-const { code, readiness, preflight } = await runLend(adapter, { manifest, directory, callback, signal: stop.signal,
+const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
   output, input: Readable.from(requests(), { objectMode: false }),
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;

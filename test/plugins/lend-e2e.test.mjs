@@ -1,4 +1,3 @@
-import { resolveLayer } from '../../plugins/antigravity/agent/lend.mjs';
 import { layerFixture } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -737,7 +736,7 @@ async function agy(f, proxy, gemini, { requestProjectRoot = false } = {}) {
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return (overrides = {}) => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),
-    ...resolveLayer().path === f.path ? {} : layerFixture(f.path, f.sha256),
+    ...layerFixture(f.path, f.sha256),
     CODA_ANTIGRAVITY_TEST_PROFILE: profile, CODA_ANTIGRAVITY_TEST_LOGIN: login,
     ...requestProjectRoot && { CODA_ANTIGRAVITY_TEST_PROJECT_ROOT: '1' }, ...overrides });
 }

@@ -443,9 +443,9 @@ function planFile(t, entries) {
 }
 const bareVm = files => ({ view: files, pack: { status: 0, stdout: JSON.stringify([{ files: vmFiles().filter(file => file.path !== BINARY) }]) } });
 
-test('同批发布时，计划、打包检查和发布都把可选依赖 Nocturne 排在 Antigravity 前面', async t => {
+test('同批发布时，计划、打包检查和发布都把可选依赖平台包排在 Nocturne 前面', async t => {
   t.mock.method(console, 'log', () => {});
-  const [agent, layer] = packages().filter(({ manifest }) => ['@coda-console/antigravity', LAYER.name].includes(manifest.name));
+  const [agent, layer] = packages().filter(({ manifest }) => ['@coda-console/nocturne', LAYER.name].includes(manifest.name));
   const plan = planFile(t, [agent.manifest, layer.manifest]);
   assert.deepEqual(pending([agent, layer], fakeNpm({ view: E404 }).run).map(p => p.name), [LAYER.name, agent.manifest.name]);
   for (const verb of ['pack', 'publish']) {

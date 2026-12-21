@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
 import { setTimeout as wait } from 'node:timers/promises';
 
+assert.equal(process.env.CODA_AGENT_SANDBOX_CANDIDATES, undefined);
 const plan = JSON.parse(readFileSync(new URL('plan.json', import.meta.url)));
 if (process.argv[2] === 'version') {
   assert.deepEqual(process.argv.slice(2), ['version', '--json']);
