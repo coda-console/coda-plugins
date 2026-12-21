@@ -2,7 +2,7 @@
 
 持有本机的工作环境正本：`coda/work-environment@2` 与锚点 `coda/environment-manager@1` 的实现者。两种种类由 Coda 宿主定义并登记为本机种类，宿主只认 npm 包 `@coda-console/environments` 这一个实现者。设计见 coda-env 的 `docs/proposals/environment-record-holder-and-admission.md`。
 
-这一版交付集合与读写操作、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
+0.3.0 需要宿主 API Level 97，支持从 @1 单向迁移、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
 
 ## 锚点
 
@@ -12,9 +12,14 @@
 | --- | --- |
 | `list` | 列出本机环境：引用、修订、名称、图标、状态、配置是否齐全、文件来源。`fileSource` 过滤：`none` 只留无目录环境；`directory`、`composition` 按种类，给了 `project` 再按目录。`use` 下预设环境另给席位摘要，不合记录校验的环境不列。 |
 | `draft` | 起草一条新环境，不建记录，回 `draftId`、`digest` 与相对空环境的对比摘要。 |
-| `save` | 新建一条环境：`expectedRevision` 为 `null`，给完整 `spec`，或给 `draftId` 加 `digest` 采用一份新建草稿。结果同 `get(manage)`。 |
+| `save` | 新建一条环境，初始 `state` 默认 active，导入给 disabled。`expectedRevision` 为 `null`，给完整 `spec`，或给 `draftId` 加 `digest` 采用一份新建草稿。结果同 `get(manage)`。 |
+| `migrate` | 仅本机编排可续做写，按来源 ID 和修订逐条提交 `{requestId,environmentId,revision,spec,status}`，返回 `{record,revision}`。 |
 
-新记录的 key：迁移来的按来源取 `env:<旧环境 ID>`（`legacy.environmentId`）或 `project:<目录 ID>`（`legacy.project`）；本机新建的取 `env:` 加由 `requestId` 派生的 UUID。同 key 的记录已在时拒绝（`conflict`）。
+本机新建的 key 取 `env:` 加由 `requestId` 派生的 UUID。同 key 的记录已在时拒绝（`conflict`）。
+
+迁移按 `env:<旧环境 ID>` 先写不带基准的定义，再写 `legacy.base`，记录来源修订和首写修订。首写不出现在列表，不能使用或编辑。宿主在写入事务中核对来源，补基准时冻结旧定义。中断后重读，按相同来源补基准，来源抢先变化则按宿主核准的新定义重新准备。已生效的记录不再覆盖，重放返回原切换修订。
+
+普通起草与保存必须省略 `legacy`，已有来源由插件保留。使用态列表与单读仅在顶层带 `legacy.environmentId`。本人确认恢复由宿主推进旧修订，宿主过滤已失效的记录。插件保留原基准，拒绝按新修订再迁。开关关闭不解冻旧定义。
 
 ## 单条环境
 
@@ -32,10 +37,10 @@
 
 ## 准入 `admit`
 
-只接受本机宿主自己的调用（`caller` 只有本机的 `machine`，可带 `parent`、`principal`）；页面、原生客户端、插件、别台转来的调用都是 `forbidden`。每次现读记录、现算，不缓存、不写记录。输入 `{requestId, entry, session, participant, principal, preset?}`，结果二选一：
+用锚点的 `owner`（稳定的后端服务 ID）核对来机，`location` 仅供显示。准入与迁移只接受本机宿主自己的调用（`caller` 只有本机的 `machine`，可带 `parent`、`principal`）；页面、原生客户端、插件、别台转来的调用都是 `forbidden`。每次现读记录、现算，不缓存、不写记录。输入 `{requestId, entry, session, participant, principal, preset?}`，结果二选一：
 
 - `{decision:"deny", reason}`，按序判：`retired`、`disabled`（记录状态）；`invalid`（过不了 `workEnvironmentV2RecordProblem`，或超出合成上限）；`not-permitted`（点名的席位不存在，或给无预设环境点了席位）；`setup-incomplete`（环境的配置缺口，或这个席位没绑执行）；`not-permitted`（参与者不是席位绑定的 Agent，或不满足下限：环境与席位的 `requires` 合并取高、隔离再与 `harness.minimumIsolation` 取高，席位 `agent.implementations` 限定实现；这两项按 `participant.runtime` 的 `coda/agent-runtime@1` 记录的 `capabilities` 与 `agent` 核对，没有运行时记录就不满足。读运行时记录用清单 `uses` 里声明的 `coda/agent-runtime@1` 的 `runtime` 组，这是该协议唯一带读取的权限组）。
-- `{decision:"allow", revision, effective}`。预设环境没点席位时用 `defaultPresetId`。`effective` 从已校验的记录派生：文件来源、插件（私有插件只留批准上限里锁相同的）、能力（插件授权只留批准上限里的；记录槽位派生的操作授权记下全部来源槽位，任一来源在批准上限里就留）、`harness`、合并后的 `requires`、`preferredAgents`、设置（非敏感设置加设置槽位的本机取值）、角色（环境角色后接席位角色）、指令，预设会话另带执行绑定 `binding`。席位给了 `tools` 时再收紧：只留列出的插件及其设置与授权，给了 `tools.slots` 就只留至少有一个来源槽位既被列出、又在批准上限里的操作授权。槽位声明、`local`、密文都不进快照。
+- `{decision:"allow", revision, effective}`。预设环境没点席位时用 `defaultPresetId`。`effective` 从已校验的记录派生：文件来源、插件（私有插件只留批准上限里锁相同的）、能力（插件授权只留批准上限里的；记录槽位派生的操作授权记下全部来源槽位，任一来源在批准上限里就留）、`harness`、合并后的 `requires`、`preferredAgents`、设置（非敏感设置加设置槽位的本机取值）、角色（环境角色后接席位角色）、指令，预设会话另带执行绑定 `binding`。席位给了 `tools` 时再收紧：只留列出的插件及其设置与授权，只留至少有一个来源槽位既被列出、又在批准上限里的操作授权。省略的一类按空集合处理，手写授权不保留，`tools: {}` 不给工具。槽位声明、`local`、密文都不进快照。
 
 准入用锚点的 `owner` 核对后端服务 ID，`location` 仅供显示。需要核验运行时时，先确认 `participant.runtime.holder` 是本机，再用 `{kind, id}` 读取记录。
 

@@ -1,13 +1,17 @@
-// 环境正本的集合与读写操作：锚点 coda/environment-manager@1 的 list、draft、save（新建），coda/work-environment@2 的 get、draft、save（修改）、
+// 环境正本的集合与读写操作：锚点 coda/environment-manager@1 的 list、draft、save（新建）、migrate，coda/work-environment@2 的 get、draft、save（修改）、
 // bind、configure、retire 与只限本机编排调的准入 admit。
-// 修订号用记录信封的 version（`<sequence>:<version>`）。写操作只认宿主标注的原生机主调用。同一调用号的重放与查回由宿主的
+// 修订号用记录信封的 version（`<sequence>:<version>`）。迁移只认本机编排，管理写只认原生机主。同一调用号的重放与查回由宿主的
 // 可续做调用返回原结果，插件不另记请求；进程在调用中途换代时，`resume` 读当前记录，按要写入定义的摘要和修订判断写入是否已生效。
 // 插件只判业务冲突：修改按 expectedRevision 防覆盖，采用草稿还要核对草稿的基准修订。草稿正文只在插件自有存储，不改记录。
 // 记录只放密文键名声明：写入前先按协议 schema 核对 spec 形状，再一律过 workEnvironmentV2RecordProblem，密文槽位的键写进普通设置、密文槽位被绑定都被拒。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { workEnvironmentV2RecordProblem } from '@coda-console/protocol/client/work-environment.mjs';
-import { WORK_ENVIRONMENT_V2_PROTOCOL } from '@coda-console/protocol/protocol';
+import {
+  effectiveEnvironment, environmentApproval, environmentSizeProblem, mergedRequirements, migrateEnvironment,
+  operationKey, slotOperations, ISOLATION, RELOAD,
+} from '@coda-console/protocol/client/environment-definition.mjs';
+import { ENVIRONMENT_MANAGER_PROTOCOL, WORK_ENVIRONMENT_V2_PROTOCOL } from '@coda-console/protocol/protocol';
 import { explain, newAjv } from '@coda-console/protocol/validate';
 
 export const ENVIRONMENT = 'coda/work-environment@2';
@@ -22,23 +26,10 @@ const sha256 = text => createHash('sha256').update(text).digest('hex');
 const digestOf = spec => `sha256:${sha256(canonical(spec))}`;
 const uuidOf = hex => `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 
-// 新记录的 key（设计第六节第 1 小节）：迁移来的按来源取 `env:<旧环境 ID>` 或 `project:<目录 ID>`；
-// 本机新建的取 `env:` 加由 requestId 派生的 UUID，续做时也能找回同一条。
-function keyOf(spec, requestId) {
-  if (spec.legacy?.environmentId) return `env:${spec.legacy.environmentId}`;
-  if (spec.legacy?.project) return `project:${spec.legacy.project}`;
-  return `env:${uuidOf(sha256(`new\0${requestId}`))}`;
-}
-
-// 批准上限：save 即本人确认，整份替换为这份定义所需的私有插件锁、插件授权与记录槽位操作。
-function approved({ plugins = [], capabilities = {}, slots = [] }) {
-  const grants = (capabilities.grants ?? []).map(({ plugin, protocol, operation }) => ({ plugin, protocol, operation }));
-  return {
-    plugins: plugins.filter(item => item.scope === 'private').map(({ plugin, source }) => ({ plugin, source })),
-    grants: [...new Map(grants.map(grant => [canonical(grant), grant])).values()],
-    slots: slots.filter(slot => slot.kind).flatMap(({ id, kind, operations }) => operations.map(operation => ({ slot: id, protocol: kind, operation }))),
-  };
-}
+const migrationShape = newAjv().compile(ENVIRONMENT_MANAGER_PROTOCOL.operations.migrate.input);
+const keyOf = requestId => `env:${uuidOf(sha256(`new\0${requestId}`))}`;
+const pending = ({ spec }) => spec.legacy?.environmentId && !spec.legacy.base;
+const sourceOf = ({ legacy }) => legacy?.environmentId ? { legacy: { environmentId: legacy.environmentId } } : {};
 
 // 密文槽位：是否已设由宿主现查后填写，插件只列槽位，`set` 先占位为 false；值从不经过这里。
 const secrets = ({ slots = [] }) => slots.filter(slot => slot.field).map(slot => ({ slot: slot.id, set: false }));
@@ -61,48 +52,6 @@ const changes = (before, after) => [...new Set([...Object.keys(before), ...Objec
 const optional = (name, value) => value === undefined ? {} : { [name]: value };
 const listed = (name, items) => items.length ? { [name]: items } : {};
 
-// 记录槽位按本机绑定派生的 allowedOperations，键是授权的规范串，值是派生它的全部槽位（几个槽位可绑同一条记录）。
-function derived(slots = [], bindings = []) {
-  const from = new Map();
-  for (const slot of slots.filter(item => item.kind)) {
-    const record = bindings.find(item => item.slot === slot.id)?.record;
-    for (const operation of record ? slot.operations : []) {
-      const key = canonical({ protocol: slot.kind, operation, recordId: record.recordId });
-      from.set(key, [...from.get(key) ?? [], slot.id]);
-    }
-  }
-  return from;
-}
-
-// 有效定义里合成出来的两段：席位角色接在环境角色之后，设置槽位的本机取值并进各插件设置。
-const roleOf = (spec, seat) => [spec.role, seat?.role].filter(Boolean).join('\n\n') || undefined;
-function settingsOf(spec) {
-  const values = structuredClone(spec.settings ?? {});
-  for (const { slot: id, value } of spec.local?.slots ?? []) {
-    const slot = spec.slots.find(candidate => candidate.id === id);
-    if (value !== undefined) (values[slot.plugin] ??= {})[slot.setting] = value;
-  }
-  return values;
-}
-// 合成后仍须合协议的上限（角色正文的长度、每个插件的设置键数），否则 admit 给不出合协议的有效定义。长度按码位数，同 schema。
-const ROLE = WORK_ENVIRONMENT_V2_PROTOCOL.spec.$defs.text.maxLength, KEYS = WORK_ENVIRONMENT_V2_PROTOCOL.spec.properties.settings.additionalProperties.maxProperties;
-function oversize(spec) {
-  if ((spec.presets ?? []).some(seat => [...roleOf(spec, seat) ?? ''].length > ROLE)) return `席位角色接上环境角色后超过 ${ROLE} 字`;
-  const plugin = Object.entries(settingsOf(spec)).find(([, values]) => Object.keys(values).length > KEYS)?.[0];
-  return plugin ? `插件 ${plugin} 的设置并入槽位取值后超过 ${KEYS} 项` : null;
-}
-
-// 对 Agent 的下限：环境与席位的 requires 取高，隔离再与 harness.minimumIsolation 取高（协议 spec.requires 的合并规则）。
-const ISOLATION = ['app-sealed', 'os-sandbox'], RELOAD = ['session-locked', 'cold-reload', 'dynamic'];
-const higher = (order, ...values) => values.filter(Boolean).sort((a, b) => order.indexOf(b) - order.indexOf(a))[0];
-function merged(...all) {
-  const flag = pick => all.some(item => pick(item ?? {}) === true) || undefined;
-  const imageInput = flag(item => item.modalities?.imageInput), imageToolResult = flag(item => item.modalities?.imageToolResult);
-  const value = { ...optional('isolation', higher(ISOLATION, ...all.map(item => item?.isolation))), ...optional('mcpReload', higher(RELOAD, ...all.map(item => item?.mcpReload))),
-    ...optional('systemPrompt', flag(item => item.systemPrompt)),
-    ...(imageInput || imageToolResult ? { modalities: { ...optional('imageInput', imageInput), ...optional('imageToolResult', imageToolResult) } } : {}) };
-  return Object.keys(value).length ? value : undefined;
-}
 // 运行时声明的能力是否满足下限；没有能力声明就只满足空下限。
 const meets = (need = {}, has = { modalities: {} }) => ISOLATION.indexOf(has.isolation) >= ISOLATION.indexOf(need.isolation)
   && RELOAD.indexOf(has.mcpReload) >= RELOAD.indexOf(need.mcpReload) && (!need.systemPrompt || has.systemPrompt === true)
@@ -135,18 +84,18 @@ export function createEnvironments(coda, { store, holder }) {
   function use(entry) {
     const problem = problemOf(entry.spec, entry.status);
     if (problem) throw fail('invalid_state', `环境记录不合规：${problem}`);
-    const { spec } = entry, base = { projection: 'use', record: record(entry), revision: entry.version };
+    const { spec } = entry, base = { projection: 'use', ...sourceOf(spec), record: record(entry), revision: entry.version };
     if (spec.selectionMode === 'preset') {
       return { ...base, name: spec.name, ...optional('icon', spec.icon), state: entry.status.state, setup: setupOf(spec),
         selectionMode: 'preset', presets: choices(entry), defaultPresetId: spec.defaultPresetId };
     }
-    const { local, ...shared } = spec;
+    const { local, legacy, ...shared } = spec;
     return { ...base, state: entry.status.state, setup: setupOf(spec), spec: shared };
   }
 
   async function current(id) {
     const entry = await coda.get({ kind: ENVIRONMENT, id });
-    if (!entry?.local) throw fail('not_found', '本机没有这条环境');
+    if (!entry?.local || pending(entry)) throw fail('not_found', '本机没有这条环境');
     return entry;
   }
   // 要改的环境：退役是终态，之后的写操作一律拒绝，记录留着。
@@ -188,10 +137,10 @@ export function createEnvironments(coda, { store, holder }) {
       if (item.record && (item.record.holder ?? holder) !== holder) throw fail('invalid_input', '记录槽位只能绑定本机持有的记录');
       if ((slot.kind ? item.record : item.value) === null) bindings.delete(item.slot); else bindings.set(item.slot, item);
     }
-    const before = derived(spec.slots, bound), after = derived(spec.slots, [...bindings.values()]);
+    const before = slotOperations(spec.slots, bound), after = slotOperations(spec.slots, [...bindings.values()]);
     const { allowedOperations = [], ...capabilities } = spec.capabilities ?? {};
-    const written = allowedOperations.filter(item => !before.has(canonical(item)));
-    if (written.some(item => after.has(canonical(item)))) throw fail('invalid_input', '记录槽位派生的授权与手写授权重合');
+    const written = allowedOperations.filter(item => !before.has(operationKey(item)));
+    if (written.some(item => after.has(operationKey(item)))) throw fail('invalid_input', '记录槽位派生的授权与手写授权重合');
     const allowed = [...written, ...[...after.keys()].map(key => JSON.parse(key))];
     // 第一次物化时补出完整的能力段：mode 必填，记录没写就取 explicit（按本段与 plugins 生效，即省略能力段时的含义）。
     return { ...spec, ...(spec.capabilities || allowed.length ? { capabilities: { mode: 'explicit', ...capabilities, ...listed('allowedOperations', allowed) } } : {}),
@@ -201,38 +150,45 @@ export function createEnvironments(coda, { store, holder }) {
   // 只认本机宿主自己的调用：调用方只有本机的 machine（可带会话来历与主体），页面、原生、插件、别台转来的都不是。
   const orchestrated = caller => caller?.machine === holder && Object.keys(caller).every(name => ['machine', 'parent', 'principal'].includes(name));
 
-  // 有效定义快照：从已校验的记录派生，只取批准上限内的私有插件锁与插件授权，预设会话再按席位的工具子集收紧。
-  // 设置槽位的本机取值并进设置；槽位声明与 local 不进快照，密文值本来就不在记录里。
-  function effective(spec, seat, binding) {
-    const { plugins = [], capabilities, local = {} } = spec;
-    const approved = local.approved ?? { plugins: [], grants: [], slots: [] }, tools = seat?.tools ?? {};
-    const usable = plugin => !tools.plugins || tools.plugins.includes(plugin);
-    const kept = plugins.filter(item => usable(item.plugin) && (item.scope !== 'private'
-      || approved.plugins.some(lock => lock.plugin === item.plugin && equal(lock.source, item.source))));
-    const ids = new Set(kept.map(item => item.plugin)), values = settingsOf(spec);
-    // 槽位派生的授权：任一来源槽位既在席位的工具子集里、又在批准上限内就留下；手写的只在席位没限定槽位时留下。
-    const from = derived(spec.slots, local.slots);
-    const operation = item => from.get(canonical(item))?.some(slot => (!tools.slots || tools.slots.includes(slot))
-      && approved.slots.some(grant => grant.slot === slot && grant.protocol === item.protocol && grant.operation === item.operation)) ?? !tools.slots;
-    const granted = item => ids.has(item.plugin) && approved.grants.some(grant => grant.plugin === item.plugin && grant.protocol === item.protocol && grant.operation === item.operation);
-    return {
-      ...optional('fileSource', spec.fileSource), ...listed('plugins', kept),
-      ...(capabilities ? { capabilities: { ...capabilities,
-        ...(capabilities.allowedOperations ? { allowedOperations: capabilities.allowedOperations.filter(operation) } : {}),
-        ...(capabilities.grants ? { grants: capabilities.grants.filter(granted) } : {}) } } : {}),
-      ...optional('harness', spec.harness), ...optional('requires', merged(spec.requires, seat?.requires)),
-      ...optional('preferredAgents', spec.preferredAgents),
-      ...(Object.keys(values).some(id => ids.has(id)) ? { settings: Object.fromEntries(Object.entries(values).filter(([id]) => ids.has(id))) } : {}),
-      ...optional('role', roleOf(spec, seat)),
-      ...optional('instructions', spec.instructions), ...optional('binding', binding),
-    };
+  // 后端在每次 put 的 checkWrite 中复核当前 @1。只有补基准的写入能冻结来源。
+  // 调用中断后按固定键重读，不依赖进程内进度，已切换的记录永不覆盖。
+  async function migrate(input, { caller }) {
+    if (!orchestrated(caller)) throw fail('forbidden', '迁移只由本机编排调用');
+    if (!migrationShape(input)) throw fail('invalid_input', explain(migrationShape.errors, 'migrate'));
+    return serial(async () => {
+      const { environmentId, revision } = input;
+      const at = { kind: ENVIRONMENT, key: `env:${environmentId}` };
+      let entry = (await locals()).find(item => item.key === at.key);
+      if (entry && entry.spec.legacy?.environmentId !== environmentId) throw fail('conflict', '迁移目标已被占用');
+      const base = entry?.spec.legacy.base;
+      if (base) {
+        if (base.legacy !== revision) throw fail('revision_conflict', '来源修订与已完成的迁移不符');
+        // 本机记录每次变更只推进一次版本。即使之后已编辑，仍回最初切换的修订。
+        const [sequence, version] = base.migrated.split(':');
+        return { record: record(entry), revision: `${sequence}:${BigInt(version) + 1n}` };
+      }
+
+      let next;
+      try { next = migrateEnvironment(input, { holder }); }
+      catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        throw fail('invalid_input', error.message);
+      }
+      const { spec } = next, status = { ...next.status, setup: setupOf(spec) };
+      // 两步之间 @1 抢先修改时，只有尚未生效的首写允许按新来源重新准备。
+      if (!entry || !equal(entry.spec, spec) || !equal(entry.status, status)) entry = await coda.put(at, { spec, status });
+      const legacy = { environmentId, base: { legacy: revision, migrated: entry.version } };
+      const saved = await coda.put(at, { spec: { ...spec, legacy }, status });
+      return { record: record(saved), revision: saved.version };
+    });
   }
 
   // 本人保存的定义：先按协议 schema 核对形状，再把批准上限换成它所需的集合，过记录校验。
   function checked(spec, status) {
+    if (spec && Object.hasOwn(spec, 'legacy')) throw fail('invalid_input', '迁移来源只能由迁移写入');
     if (!shape(spec)) throw fail('invalid_input', explain(shape.errors, 'spec'));
-    const next = { ...spec, local: { ...spec.local, approved: approved(spec) } };
-    const problem = problemOf(next, status) || oversize(next);
+    const next = { ...spec, local: { ...spec.local, approved: environmentApproval(spec) } };
+    const problem = problemOf(next, status) || environmentSizeProblem(next);
     if (problem) throw fail('invalid_input', problem);
     return next;
   }
@@ -275,12 +231,13 @@ export function createEnvironments(coda, { store, holder }) {
   }
 
   const anchor = {
+    migrate: { run: migrate, resume: (call, ctx) => migrate(call.input, ctx) },
     async list({ projection, fileSource }) {
-      const entries = (await locals()).filter(entry => !fileSource
+      const entries = (await locals()).filter(entry => !pending(entry)).filter(entry => !fileSource
         || (fileSource.kind === 'none' ? !entry.spec.fileSource
           : entry.spec.fileSource?.kind === fileSource.kind && (fileSource.project === undefined || entry.spec.fileSource.project === fileSource.project)));
       return { environments: entries.filter(entry => projection === 'manage' || !problemOf(entry.spec, entry.status)).map(entry => ({
-        record: record(entry), revision: entry.version, name: entry.spec.name, ...optional('icon', entry.spec.icon),
+        record: record(entry), revision: entry.version, ...sourceOf(entry.spec), name: entry.spec.name, ...optional('icon', entry.spec.icon),
         state: entry.status.state, setup: setupOf(entry.spec), ...optional('fileSource', entry.spec.fileSource),
         ...(projection === 'use' && entry.spec.selectionMode === 'preset' ? { presets: choices(entry) } : {}),
       })) };
@@ -290,17 +247,18 @@ export function createEnvironments(coda, { store, holder }) {
       return stash(ctx.id, ctx.record.id, next, changes({}, next));
     }, stashed),
     save: write(async (input, ctx) => {
-      const status = { state: 'active' }, state = await store.read();
+      if (input.state !== undefined && !['active', 'disabled'].includes(input.state)) throw fail('invalid_input', '新建环境初态只能是 active 或 disabled');
+      const status = { state: input.state ?? 'active' }, state = await store.read();
       const spec = checked(input.spec ?? adopt(state, ctx.record.id, input, undefined), status);
-      const at = { kind: ENVIRONMENT, key: keyOf(spec, input.requestId) };
+      const at = { kind: ENVIRONMENT, key: keyOf(input.requestId) };
       if ((await locals()).some(entry => entry.key === at.key)) throw fail('conflict', '这条环境已经存在');
       const entry = await coda.put(at, { spec, status: { ...status, setup: setupOf(spec) } });
       if (input.draftId) { delete state.drafts[input.draftId]; await store.write(); }
       return manage(entry);
     }, async ({ input }) => {
-      // 摘要相同的定义带着本次请求该落的 key（迁移来源也在定义里），就是这次写下的那条。
-      const digest = intended(input, { state: 'active' });
-      const entry = (await locals()).find(one => digestOf(one.spec) === digest && one.key === keyOf(one.spec, input.requestId));
+      // 摘要相同的定义带着本次请求该落的 key，就是这次写下的那条。
+      const state = input.state ?? 'active', digest = intended(input, { state });
+      const entry = (await locals()).find(one => one.status.state === state && digestOf(one.spec) === digest && one.key === keyOf(input.requestId));
       if (!entry) throw fail('invalid_state', '新建没有生效，请重新保存');
       return manage(entry);
     }),
@@ -315,26 +273,29 @@ export function createEnvironments(coda, { store, holder }) {
       const entry = await live(ctx.record.id);
       if (entry.version !== base) throw fail('revision_conflict', '环境已被改过，请基于最新修订起草');
       const next = checked(spec, entry.status);
-      return stash(ctx.id, entry.id, next, changes(entry.spec, next), base);
+      const { legacy, ...before } = entry.spec;
+      return stash(ctx.id, entry.id, next, changes(before, next), base);
     }, stashed),
     save: write(async (input, ctx) => {
       const entry = await live(ctx.record.id), state = await store.read();
       if (entry.version !== input.expectedRevision) throw fail('revision_conflict', '环境已被改过，请重读后再保存');
-      const spec = checked(input.spec ?? adopt(state, entry.id, input, entry.version), entry.status);
+      const next = checked(input.spec ?? adopt(state, entry.id, input, entry.version), entry.status);
+      const spec = { ...next, ...optional('legacy', entry.spec.legacy) };
       const saved = await coda.put({ kind: ENVIRONMENT, key: entry.key }, { spec, status: { ...entry.status, setup: setupOf(spec) } });
       if (input.draftId) { delete state.drafts[input.draftId]; await store.write(); }
       return manage(saved);
     }, async ({ record: ref, input }) => {
       // 现在的定义就是要写的那份，即已生效（内容没变的写入不改修订）；修订还是 expectedRevision 就是没写；都不是说不清。
       const entry = await current(ref.id);
-      if (digestOf(entry.spec) === intended(input, entry.status)) return manage(entry);
+      const { legacy, ...editable } = entry.spec;
+      if (digestOf(editable) === intended(input, entry.status)) return manage(entry);
       if (entry.version === input.expectedRevision) throw fail('invalid_state', '保存没有生效，请重新保存');
       throw coda.error('conflict', '环境已被改成别的内容，这次保存是否生效说不清，请重读后再改', { effects: 'unknown' });
     }),
     bind: write(async (input, ctx) => {
       const entry = await live(ctx.record.id);
       expecting(entry, input.expectedRevision);
-      const spec = rebound(entry.spec, input), problem = problemOf(spec, entry.status) || oversize(spec);
+      const spec = rebound(entry.spec, input), problem = problemOf(spec, entry.status) || environmentSizeProblem(spec);
       if (problem) throw fail('invalid_input', problem);
       const saved = await coda.put({ kind: ENVIRONMENT, key: entry.key }, { spec, status: { ...entry.status, setup: setupOf(spec) } });
       return { revision: saved.version };
@@ -357,21 +318,21 @@ export function createEnvironments(coda, { store, holder }) {
       if (!orchestrated(ctx.caller)) throw fail('forbidden', '准入只由本机编排调用');
       const { spec, status, version } = await current(ctx.record.id), deny = reason => ({ decision: 'deny', reason });
       if (status.state !== 'active') return deny(status.state);
-      if (problemOf(spec, status) || oversize(spec)) return deny('invalid');
+      if (problemOf(spec, status) || environmentSizeProblem(spec)) return deny('invalid');
       const presetId = spec.selectionMode === 'preset' ? input.preset ?? spec.defaultPresetId : input.preset;
       const seat = presetId === undefined ? undefined : spec.presets?.find(preset => preset.presetId === presetId);
       if (presetId !== undefined && !seat) return deny('not-permitted');
       if (gaps(spec).some(gap => gap.kind !== 'preset' || gap.id === presetId)) return deny('setup-incomplete');
       const binding = seat && spec.local.presets.find(item => item.presetId === presetId).binding, { participant } = input;
       if (binding && binding.agentRef !== participant.agentRef) return deny('not-permitted');
-      const need = merged(spec.requires, seat?.requires, { isolation: spec.harness?.minimumIsolation }), implementations = seat?.agent?.implementations;
+      const need = mergedRequirements(spec.requires, seat?.requires, { isolation: spec.harness?.minimumIsolation }), implementations = seat?.agent?.implementations;
       if (implementations || !meets(need)) {
         if (participant.runtime?.holder !== holder) return deny('not-permitted');
         const { kind, id } = participant.runtime;
         const runtime = await coda.get({ kind, id });
         if ((implementations && !implementations.includes(runtime?.spec.agent)) || !meets(need, runtime?.spec.capabilities)) return deny('not-permitted');
       }
-      return { decision: 'allow', revision: version, effective: effective(spec, seat, binding) };
+      return { decision: 'allow', revision: version, effective: effectiveEnvironment(spec, presetId) };
     },
   };
 
