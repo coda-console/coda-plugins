@@ -8,7 +8,7 @@ export async function activate(coda) {
   let queue = Promise.resolve(), owner;
   async function publish() {
     const result = await probe(coda.plugin.path, platform);
-    const { artifact, version, features = [], reasonCode, message } = result;
+    const { artifact, version, features = [], needsSetup, setupRequirements, reasonCode, message } = result;
     const spec = {
       implementation: key, interface: 'lend@1', workspace: 'native-fs', platform, features,
       isolation: ['process-sandbox', 'vm'].includes(version?.isolation) ? version.isolation
@@ -20,7 +20,8 @@ export async function activate(coda) {
     const previous = records.find(entry => entry.plugin === coda.plugin.id && entry.key === key)?.status.enabled;
     const enabled = typeof previous === 'boolean' ? previous : platform === 'darwin/arm64';
     const status = { state: 'unavailable', enabled, checkedAt: new Date().toISOString() };
-    if (reasonCode) Object.assign(status, { reasonCode, message });
+    if (setupRequirements) status.setupRequirements = setupRequirements;
+    if (reasonCode) Object.assign(status, { state: needsSetup ? 'needs-setup' : 'unavailable', reasonCode, message });
     else if (!enabled) Object.assign(status, { reasonCode: 'not-enabled', message: '本机尚未放行' });
     else status.state = 'ready';
 

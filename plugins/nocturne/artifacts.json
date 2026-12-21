@@ -5,6 +5,11 @@
       "package": "@coda-console/nocturne-darwin-arm64",
       "version": "2.0.2",
       "manifestSha256": "596a5469ed47e25cdba91b89d69bfe26b11f4b919a9c55d5c905c24f4cecf13f"
+    },
+    "linux/x64": {
+      "package": "@coda-console/nocturne-linux-x64",
+      "version": "2.0.0",
+      "manifestSha256": "64fd6e8c4c28ad659fbb08b96241e0d0056d16ed70305f757283c8b65b728dc7"
     }
   }
 }

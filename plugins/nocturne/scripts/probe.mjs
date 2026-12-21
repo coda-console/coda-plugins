@@ -44,6 +44,44 @@ async function verify(root, item, packageJson) {
   };
 }
 
+const setupReasons = new Map([
+  ['dedicated-uid', 'identity-unavailable'], ['cgroup-v2-delegation', 'limits-unavailable'],
+  ['apparmor-profile', 'sandbox-unavailable'], ['fuse', 'fuse-unavailable'],
+  ['service-unit', 'sandbox-unavailable'], ['hidepid', null],
+]);
+const allowedReasons = new Set([
+  'landlock-unavailable', 'seccomp-unavailable', 'pidfd-unavailable', 'identity-unavailable',
+  'limits-unavailable', 'fuse-unavailable', 'sandbox-unavailable', 'userns-unavailable', 'view-unavailable',
+  'probe-failed', 'artifact-missing', 'artifact-invalid', 'protocol-mismatch', 'platform-unsupported',
+]);
+
+async function checkSetup(runner) {
+  try {
+    const { stdout } = await run(runner, ['init', '--check', '--json'], { timeout: 20_000 });
+    const { schema, setupRequirements, reasonCode } = JSON.parse(stdout);
+    check(schema === 'nocturne-lend-init-check@1' && Array.isArray(setupRequirements)
+      && setupRequirements.length > 0 && setupRequirements.length <= 16);
+    const seen = new Set();
+    for (const entry of setupRequirements) {
+      const { item, state } = entry;
+      check(Object.keys(entry).length === 2 && setupReasons.has(item) && !seen.has(item)
+        && ['missing', 'conflict', 'present'].includes(state));
+      seen.add(item);
+    }
+    const blocker = setupRequirements.find(({ item, state }) => setupReasons.get(item) && state !== 'present');
+    if (!blocker) return { needsSetup: false, setupRequirements };
+    return {
+      needsSetup: true, setupRequirements,
+      reasonCode: allowedReasons.has(reasonCode) ? reasonCode : setupReasons.get(blocker.item),
+      message: blocker.state === 'conflict' ? '本机系统初始化配置冲突' : '本机缺少系统初始化配置',
+    };
+  } catch (error) {
+    return error.code === 66
+      ? { reasonCode: 'platform-unsupported', message: '本平台不支持 Nocturne 系统初始化' }
+      : { reasonCode: 'probe-failed', message: 'Nocturne 系统初始化预检失败' };
+  }
+}
+
 export async function probe(pluginRoot, platform) {
   let verified;
   try {
@@ -71,6 +109,7 @@ export async function probe(pluginRoot, platform) {
     const result = { artifact, version, features, harnesses: version.harnesses ?? version.harness ?? harnesses };
     if (!version.protocols.includes('lend@1'))
       return { ...result, reasonCode: 'protocol-mismatch', message: 'Nocturne 运行器不支持 lend@1' };
+    if (platform.startsWith('linux/')) Object.assign(result, await checkSetup(runner));
     return result;
   } catch {
     return { artifact, harnesses, reasonCode: 'probe-failed', message: 'Nocturne 运行器探测失败' };

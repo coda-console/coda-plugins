@@ -459,13 +459,16 @@ const bareVm = files => ({ view: files, pack: { status: 0, stdout: JSON.stringif
 
 test('同批发布时，计划、打包检查和发布都把可选依赖平台包排在 Nocturne 前面', async t => {
   t.mock.method(console, 'log', () => {});
-  const [agent, layer] = packages().filter(({ manifest }) => ['@coda-console/nocturne', LAYER.name].includes(manifest.name));
-  const plan = planFile(t, [agent.manifest, layer.manifest]);
-  assert.deepEqual(pending([agent, layer], fakeNpm({ view: E404 }).run).map(p => p.name), [LAYER.name, agent.manifest.name]);
+  const [agent, ...layers] = packages().filter(({ manifest }) =>
+    manifest.name === '@coda-console/nocturne' || NOCTURNE_PACKAGES.some(pkg => pkg.name === manifest.name));
+  const batch = [agent, ...layers];
+  const plan = planFile(t, batch.map(pkg => pkg.manifest));
+  assert.deepEqual(pending(batch, fakeNpm({ view: E404 }).run).map(p => p.name),
+    [...NOCTURNE_PACKAGES.map(pkg => pkg.name), agent.manifest.name]);
   for (const verb of ['pack', 'publish']) {
     const npm = fakeNpm({ pack: (_args, { cwd }) => ({ status: 0, stdout: JSON.stringify([{ files: platformFiles(cwd) }]) }) });
     await main(verb === 'pack' ? ['--dry-run', '--plan', plan] : ['--plan', plan], { run: npm.run });
-    assert.deepEqual(npm.calls.filter(({ args }) => args[0] === verb).map(({ options }) => options.cwd), [layer.dir, agent.dir]);
+    assert.deepEqual(npm.calls.filter(({ args }) => args[0] === verb).map(({ options }) => options.cwd), [...layers.map(pkg => pkg.dir), agent.dir]);
   }
 });
 
