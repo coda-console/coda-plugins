@@ -10,7 +10,7 @@
   ],
   "type": "module",
   "engines": {
-    "coda": 96
+    "coda": 97
   },
   "main": "main.mjs",
   "uses": { "coda/agent-runtime@1": ["runtime"] },

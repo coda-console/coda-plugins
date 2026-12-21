@@ -2,7 +2,7 @@
 
 持有本机的工作环境正本：`coda/work-environment@2` 与锚点 `coda/environment-manager@1` 的实现者。两种种类由 Coda 宿主定义并登记为本机种类，宿主只认 npm 包 `@coda-console/environments` 这一个实现者。设计见 coda-env 的 `docs/proposals/environment-record-holder-and-admission.md`。
 
-0.3.0 需要宿主 API Level 96，支持从 @1 单向迁移、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
+0.3.0 需要宿主 API Level 97，支持从 @1 单向迁移、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
 
 ## 锚点
 
