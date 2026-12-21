@@ -524,7 +524,7 @@
                 },
                 "existing": {
                   "type": "boolean",
-                  "description": "为 true 时只追加到已有的本：本还没有就报 book_not_found，不新建。宿主对访客的 note 自动带上。"
+                  "description": "为 true 时只追加到本机已有的本：不问别台、不转发，本机没有就报 book_not_found，不新建。宿主对访客的 note 自动带上。"
                 }
               },
               "required": [

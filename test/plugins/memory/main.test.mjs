@@ -281,12 +281,31 @@ test('note 带 existing 只追加到已有的本：声明了但还没有的本�
   declare(a.repo, 'guest-notes');
   a.workspace(a.repo);
   for (const input of [{ name: 'guest-notes', text: '缺本', existing: true }, { text: '缺本', existing: true }])
-    await assert.rejects(a.call('note', input), { code: 'book_not_found', effects: 'none', message: /guest-notes 还没有.*没有新建/ });
+    await assert.rejects(a.call('note', input), { code: 'book_not_found', effects: 'none', message: /guest-notes 本机还没有.*没有新建/ });
   assert.deepEqual(readdirSync(a.state), []);
   assert.equal((await a.call('create', { name: 'guest-notes' })).total, 0);
   assert.equal((await a.call('note', { name: 'guest-notes', text: '空本', existing: true })).id, 0);
   assert.equal((await a.call('note', { text: '省略 name', existing: true })).id, 1);
   await assert.rejects(a.call('note', { name: 'guest-notes', text: 'x', existing: 'yes' }), { code: 'invalid_input' });
+});
+
+test('note 带 existing 只认本机：别台的探查被拒时缺本报 book_not_found、不建本，本机已有照常追加，别台持有的本也不转发', async t => {
+  const [a, b] = await space(t, ['甲', '乙']);
+  await b.call('create', { name: 'on-b' });
+  declare(a.repo, 'guest-notes');
+  a.workspace(a.repo);
+  // 访客的跨机探查被宿主拒绝：对插件而言乙问不到。
+  b.cut = () => true;
+  for (const input of [{ name: 'guest-notes', text: '缺本', existing: true }, { text: '缺本', existing: true }])
+    await assert.rejects(a.call('note', input), { code: 'book_not_found', effects: 'none', message: /guest-notes 本机还没有.*没有新建/ });
+  assert.deepEqual(readdirSync(a.state), []);
+  b.cut = null;
+  await assert.rejects(a.call('note', { name: 'on-b', text: '不转去乙', existing: true }), { code: 'book_not_found', message: /on-b 本机还没有/ });
+  assert.equal((await b.call('recall', { name: 'on-b', pattern: '不转去乙' })).matches, 0);
+  b.cut = () => true;
+  await service.create({ name: 'guest-notes', stateDir: a.state, settings: { wakeLines: 96 } });
+  assert.equal((await a.call('note', { text: '本机已有', existing: true })).id, 0);
+  assert.equal((await a.call('note', { name: 'guest-notes', text: '再记一条', existing: true })).id, 1);
 });
 
 test('别台持有：按名发现并转发 wake、note、nap、recall、zoom，写进持有机的同一本；forget 只能在持有机本机；list 汇总各台', async t => {
