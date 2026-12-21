@@ -39,7 +39,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-Codex 正式包不依赖 Nocturne 平台包。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。子进程校验清单和两个可执行文件后运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
+Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
 Nocturne 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Nocturne 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Nocturne 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 
@@ -55,7 +55,7 @@ Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置
 
 测试适配器按这次实测设置堆额度 64 MiB、线程栈与局部存储总额度 128 MiB、累计工作线程上限 256 和 `RUST_MIN_STACK=524288`。出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 
-宿主下限以 `package.json` 的 `engines.coda` 为准（当前 61）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
+宿主下限以 `package.json` 的 `engines.coda` 为准（当前 96）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
 
 - **模型发现**：插件激活时先发布借用运行时，重启时保留已发布的目录。随后在后台临时目录运行 `agent/catalog-probe.mjs`，通过同一目录加载逻辑读取内置模型和速度档，可向已配置服务查询模型。探测无需登录、不开线程、不写模型服务缓存，结束后清理临时目录。成功时回填可见模型、默认模型和推理档位。
 - **项目机环境**：仅 `app-sealed` 借用入口关闭 Codex 的 `include_environment_context`。进程和线程仍在私有工作区运行。新建、加载和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，追加到开发者指令。缺失字段省略，当前日期按项目机时区计算，无时区时使用 UTC 日期且不标时区。该服务不加入模型工具表。

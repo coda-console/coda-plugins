@@ -7,7 +7,7 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
-import { layerManifest, layerUnready } from './agent/layer.mjs';
+import { layerUnready } from './agent/layer.mjs';
 
 const KIND = 'claude/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -32,7 +32,7 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
-export async function activate(coda, { resolve = layerManifest } = {}) {
+export async function activate(coda) {
   const sessions = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
@@ -129,7 +129,8 @@ export async function activate(coda, { resolve = layerManifest } = {}) {
   const isolated = await registerRuntime(coda, {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
-    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal, resolve()),
+    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
+    probeLayer: (candidates, signal) => layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state }),
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };
   return runtime;
@@ -149,7 +150,7 @@ function modelCatalog(session) {
   return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
 }
 
-async function discoverCatalog(state, stop, manifest) {
+async function discoverCatalog(state, stop) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   const signal = AbortSignal.any([stop, AbortSignal.timeout(15_000)]);
   signal.throwIfAborted();
@@ -167,9 +168,7 @@ async function discoverCatalog(state, stop, manifest) {
     } catch {
       catalog = { models: [], failed: true };
     }
-    // Whether a borrowed session can run in Nocturne, published with the catalog (isolated-runtime.mjs).
-    const layer = await layerUnready(manifest, stop, session.env).catch(() => '无法核对 Nocturne 制品') ?? null;
-    return { ...catalog, credentials: session.credentials ?? 'error', layer };
+    return { ...catalog, credentials: session.credentials ?? 'error' };
   } finally {
     signal.removeEventListener('abort', abort);
     try { await session.close(); }

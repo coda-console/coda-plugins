@@ -2,12 +2,16 @@
 import { readFileSync } from 'node:fs';
 import { BINARY, LOCK, osCpu, packageId, packageName } from './observe-vm.mjs';
 
-export const LAYER = {
-  id: 'nocturne-darwin-arm64', name: '@coda-console/nocturne-darwin-arm64', platform: 'darwin-arm64',
+export const NOCTURNE_PACKAGES = ['darwin-arm64', 'linux-x64'].map(platform => ({
+  id: `nocturne-${platform}`, name: `@coda-console/nocturne-${platform}`, platform,
   license: 'SEE LICENSE IN LICENSE', assets: ['nocturne', 'nocturne-lend', 'manifest.json'], stage: 'stage-nocturne.mjs',
-};
-export const RELEASE = JSON.parse(readFileSync(new URL(`../../plugins/${LAYER.id}/release.json`, import.meta.url), 'utf8'));
-export const platformPackages = [LAYER, ...Object.keys(LOCK.platforms).map(platform => ({
+}));
+export const NOCTURNE_RELEASES = Object.fromEntries(NOCTURNE_PACKAGES.map(({ id }) => [
+  id, JSON.parse(readFileSync(new URL(`../../plugins/${id}/release.json`, import.meta.url), 'utf8')),
+]));
+export const [LAYER] = NOCTURNE_PACKAGES;
+export const RELEASE = NOCTURNE_RELEASES[LAYER.id];
+export const platformPackages = [...NOCTURNE_PACKAGES, ...Object.keys(LOCK.platforms).map(platform => ({
   id: packageId(platform), name: packageName(platform), platform,
   license: 'Apache-2.0', assets: [BINARY], stage: 'stage-observe-vm.mjs',
 }))];
@@ -33,9 +37,10 @@ export function archiveProblems(pkg, manifest, files) {
   const expected = [...pkg.assets, 'LICENSE', 'README.md', 'package.json'];
   for (const path of expected) if (!paths.includes(path)) problems.push(`包内缺少 ${path}${pkg.assets.includes(path) ? `（先运行 scripts/${pkg.stage}）` : ''}`);
   for (const path of paths) if (!expected.includes(path)) problems.push(`包内有多余文件 ${path}`);
+  const release = NOCTURNE_RELEASES[pkg.id];
   for (const { path, mode, size } of files) {
-    if (pkg === LAYER && pkg.assets.includes(path)) {
-      const entry = RELEASE.files[path];
+    if (release && pkg.assets.includes(path)) {
+      const entry = release.files[path];
       if (size !== entry.bytes) problems.push(`${path} 大小不符`);
       if (mode !== Number.parseInt(entry.mode, 8)) problems.push(`${path} 权限不符`);
     }

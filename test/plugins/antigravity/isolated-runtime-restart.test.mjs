@@ -12,7 +12,6 @@ const agent = 'antigravity', rootAuthor = 'certified-root', machine = 'entry-mac
 const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'antigravity', agent } };
 const bridge = { kind: BRIDGE, id: randomUUID(), owner: TEST_OWNER, plugin: 'friends', spec: {} };
 const grant = { id: randomUUID(), from: 1, to: 10, limit: 3 };
-const settle = () => new Promise(resolve => setImmediate(resolve));
 
 test('restarting keeps the published catalog until discovery refreshes it', async t => {
   const host = createMockCoda({ plugin: { id: 'antigravity' }, records: [native] });
@@ -30,7 +29,7 @@ test('restarting keeps the published catalog until discovery refreshes it', asyn
   assert.equal(puts[0].title, 'Antigravity');
   assert.equal(puts[0].platform, process.platform);
   assert.equal(puts[0].nativeAgent, native.id);
-  await settle();
+  await host.contribute(KIND, 'sandbox-catalog', { record: { kind: KIND, id: (await host.coda.list(KIND))[0].id }, candidates: [] });
   const [published] = await host.coda.list(KIND);
   assert.deepEqual(published.spec.models, [fresh]);
   assert.equal(published.spec.defaultModel, fresh.id);
@@ -77,4 +76,34 @@ test('temporary bridge errors propagate; only an explicit null or another subjec
   assert.equal(await f.admit(), null);
   answer = { ...grant, subject: { kind: 'rootAuthor', key: rootAuthor } };
   assert.ok(await f.admit());
+});
+
+test('sandbox contributions wait for their own probe and removal blocks grants', async t => {
+  const host = createMockCoda({ plugin: { id: 'antigravity' }, records: [native] });
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const order = [];
+  const dispose = await registerRuntime(host.coda, { agent, title: 'Antigravity',
+    async discoverCatalog(signal, previous, candidates) {
+      order.push(candidates.length);
+      if (candidates.length) {
+        started.resolve();
+        await finish.promise;
+        return { models: [{ id: 'm' }], defaultModel: 'm', installed: true };
+      }
+      return { models: [], failed: true, installed: false };
+    },
+  });
+  t.after(async () => { await dispose(); await host.close(); });
+  const record = { kind: KIND, id: (await host.coda.list(KIND))[0].id };
+  const probe = candidates => host.contribute(KIND, 'sandbox-catalog', { record, candidates });
+  const first = probe([{}]).then(() => order.push('first'));
+  await started.promise;
+  const next = probe([]).then(() => order.push('next'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, [1]);
+  finish.resolve();
+  await Promise.all([first, next]);
+  assert.deepEqual(order, [1, 'first', 0, 'next']);
+  assert.throws(() => host.contribute(KIND, 'execution-grant', { record, caller: { machine }, principal: ['backend', machine] }),
+    { code: 'service_unavailable' });
 });

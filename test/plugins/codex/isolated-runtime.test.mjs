@@ -1,3 +1,4 @@
+import { mcp, probe } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -91,6 +92,15 @@ async function fixture(t, { records = [native, bridge], ...options } = {}) {
     'forget-isolated', { runtime: ref.id, participant, peer: identity }, { caller });
   return { coda, mock, ref, record, participant, connection, admit, revoke };
 }
+
+test('sandbox catalog requires builtin MCP and never promotes the production route', async t => {
+  const { mock } = await fixture(t);
+  const external = { ...mcp, provider: 'nocturne', spec: { interface: 'lend@1', isolation: 'vm' } };
+  assert.equal((await probe(mock, [external])).readiness.installed, false);
+  const spec = await probe(mock, [external, mcp]);
+  assert.equal(spec.readiness.installed, true);
+  assert.equal(spec.capabilities.isolation, 'app-sealed');
+});
 
 test('Darwin and Linux publish the native runtime and revocation record', async t => {
   for (const platform of ['darwin', 'linux']) {

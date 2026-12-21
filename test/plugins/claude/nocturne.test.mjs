@@ -1,5 +1,6 @@
 // A borrowed Claude session in Nocturne (lend@1 transparent-stdio, README「Nocturne 出借」): the description of the SDK's launch, the
 // choice between Nocturne and app-sealed, and turns through a fake `nocturne-lend` that runs the locked CLI on this machine.
+import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fixture.mjs';
 import childProcess from 'node:child_process';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
@@ -17,11 +18,12 @@ import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
-import { claudeDescriptor, layerManifest, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
+const layerMessage = async (manifest, signal, env) => (await layerUnready([candidate(manifest)], signal, env)).message;
 const PROVIDER = 'coda.workspace-files';
 const TRANSPARENT = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace', 'transparent-stdio'];
 
@@ -222,20 +224,42 @@ test('cloud credentials keep borrowing app-sealed unless a setup token overrides
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
   for (const name of ['Bedrock', 'Vertex', 'Foundry']) {
     const env = { ['CLAUDE_CODE_USE_' + name.toUpperCase()]: '1' };
-    assert.match(await layerUnready(manifest, undefined, env), new RegExp(name + '.*凭据文件'));
-    assert.equal(await layerUnready(manifest, undefined, { ...env, CODA_CLAUDE_OAUTH_TOKEN_FILE: '/setup' }), undefined);
+    assert.match(await layerMessage(manifest, undefined, env), new RegExp(name + '.*凭据文件'));
+    assert.equal(await layerMessage(manifest, undefined, { ...env, CODA_CLAUDE_OAUTH_TOKEN_FILE: '/setup' }), undefined);
   }
 });
 
 test('Nocturne is ready only with the pinned artifacts and a runner that speaks transparent stdio', async t => {
-  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
+  assert.equal(await layerMessage((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
   // The released 1.1.0 has no transparent-stdio.
-  assert.equal(await layerUnready((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Nocturne 缺少 transparent-stdio');
-  // A lender without the platform package (Linux).
-  const missing = layerManifest({ from: pathToFileURL(join(tmpdir(), 'nowhere.mjs')).href });
-  assert.match(await layerUnready(missing), /缺少 Nocturne 制品|平台不符/);
+  assert.equal(await layerMessage((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Nocturne 缺少 transparent-stdio');
+  assert.equal((await layerUnready([mcp])).code, 'provider-missing');
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
-  assert.equal(await layerUnready({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
+  assert.equal(await layerMessage({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
+});
+
+test('enabled sandbox failures block Claude catalog and new sessions without exposing provider messages', async t => {
+  const state = await scratch();
+  const host = createMockCoda({ plugin: { id: 'claude', state } });
+  t.after(async () => { await deactivate(); await host.close(); });
+  await activate(host.coda);
+  for (const [status, failureCode] of [
+    [{ state: 'ready' }, 'artifact-invalid'],
+    [{ state: 'needs-setup' }, 'artifact-missing'],
+    [{ state: 'unavailable', reasonCode: 'identity-unavailable' }, 'artifact-missing'],
+  ]) {
+    const item = { provider: 'nocturne', verified: false, failureCode,
+      spec: { implementation: 'nocturne', workspace: 'native-fs', isolation: 'vm', interface: 'lend@1' },
+      status: { ...status, enabled: true, message: '/private/secret' } };
+    const candidates = [mcp, item];
+    const { readiness } = await sandboxProbe(host, candidates);
+    assert.equal(readiness.installed, false);
+    assert.equal(readiness.catalog.state, 'error');
+    assert.doesNotMatch(readiness.catalog.reason, /private|secret|app-sealed/);
+    const session = Object.create(ClaudeSession.prototype);
+    session.borrowed = { isolated: {}, layer: { unready: () => layerUnready(candidates, undefined, {}) } };
+    await assert.rejects(session.chooseLayer({ root: '/repo' }), { message: readiness.catalog.reason });
+  }
 });
 
 for (const [name, app, reason, probe] of [
@@ -264,18 +288,14 @@ for (const [name, app, reason, probe] of [
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
   t.after(async () => { await deactivate(); await host.close(); });
-  const published = Promise.withResolvers();
-  await activate({ ...host.coda, async put(ref, body) {
-    const result = await host.coda.put(ref, body);
-    const catalog = body.spec.readiness?.catalog;
-    if (catalog && catalog.state !== 'probing') published.resolve(catalog.reason);
-    return result;
-  } }, { resolve: () => manifest });
-
-  const catalog = await published.promise;
+  await activate(host.coda);
+  const { readiness, capabilities } = await sandboxProbe(host, [mcp, candidate(manifest)]);
+  assert.equal(capabilities.isolation, reason ? 'app-sealed' : 'os-sandbox');
+  const catalog = readiness.catalog.reason;
   const session = Object.create(ClaudeSession.prototype);
-  const unready = await layerUnready(manifest);
-  session.borrowed = { isolated: {}, layer: { unready: async () => unready } };
+  const result = await layerUnready([candidate(manifest)]);
+  const unready = result.message;
+  session.borrowed = { isolated: {}, layer: { unready: async () => result } };
   await session.chooseLayer({ root: '/repo' });
   assert.equal(!!session.lent, !reason);
   if (reason) assert.match(unready, reason);
@@ -298,7 +318,7 @@ test('local imports cache follows the OS build, dyld UUID and both executable di
   syncBuiltinESMExports();
   t.after(() => { commands.mock.restore(); cache.mock.restore(); syncBuiltinESMExports(); });
   const check = async (release, calls) => {
-    assert.equal(await layerUnready(release, undefined, env), undefined);
+    assert.equal(await layerMessage(release, undefined, env), undefined);
     assert.equal((await readFile(binary + '.probes')).length, calls);
   };
   await check(manifest, 1);
@@ -321,27 +341,28 @@ test('Claude reads the CLI once until the SDK replaces its binary', async t => {
   const reads = t.mock.method(fs, 'createReadStream');
   syncBuiltinESMExports();
   t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
-  assert.equal(await layerUnready(manifest, undefined, env), undefined);
-  assert.equal(await layerUnready(manifest, undefined, env), undefined);
+  assert.equal(await layerMessage(manifest, undefined, env), undefined);
+  assert.equal(await layerMessage(manifest, undefined, env), undefined);
   assert.equal(reads.mock.callCount(), 1);
   await writeFile(binary, 'replacement');
-  assert.match(await layerUnready(manifest, undefined, env), /未登记/);
+  assert.match(await layerMessage(manifest, undefined, env), /未登记/);
 });
 
 test('Nocturne or app-sealed: the artifacts, the project machine\'s workspace, and where the session\'s history already is', async () => {
+  const directory = await scratch();
   const facts = { root: '/home/u/repo', loginShell: '/bin/bash' };
-  async function choose({ unready, given = facts, resume, sealed, kept }) {
+  async function choose({ unready, fallback = false, given = facts, resume, sealed, kept }) {
     const session = Object.create(ClaudeSession.prototype);
-    Object.assign(session, { cwd: '/lender/private/workspace', borrowed: { isolated: { signal: AbortSignal.timeout(1000) },
-      layer: { unready: async () => unready } },
+    Object.assign(session, { cwd: '/lender/private/workspace', borrowed: { directory, isolated: { signal: AbortSignal.timeout(1000) },
+      layer: { unready: async () => unready ? { message: unready, fallback } : { supported: true } } },
     sdk: { getSessionInfo: async (id, options) => options?.dir ? sealed : kept } });
     try { await session.chooseLayer(given, resume); }
     catch (error) { return error.message; }
     return { lent: !!session.lent, cwd: session.cwd };
   }
   assert.deepEqual(await choose({}), { lent: true, cwd: '/home/u/repo' });
-  assert.deepEqual(await choose({ unready: '出借端 Nocturne 缺少 transparent-stdio' }), { lent: false, cwd: '/lender/private/workspace' });
-  assert.deepEqual(await choose({ unready: '出借机未安装 Nocturne 平台包 @coda-console/nocturne-linux-x64' }), { lent: false, cwd: '/lender/private/workspace' });
+  assert.equal(await choose({ unready: '出借端 Nocturne 缺少 transparent-stdio' }), '出借端 Nocturne 缺少 transparent-stdio');
+  assert.deepEqual(await choose({ unready: '缺少 Nocturne 制品', fallback: true }), { lent: false, cwd: '/lender/private/workspace' });
   assert.deepEqual(await choose({ given: null }), { lent: false, cwd: '/lender/private/workspace' });
   // A session begun app-sealed runs out there; one begun in Nocturne goes on where it was mounted, and only in Nocturne.
   assert.deepEqual(await choose({ resume: 'id', sealed: { cwd: '/lender/private/workspace' } }), { lent: false, cwd: '/lender/private/workspace' });
@@ -402,7 +423,7 @@ async function lent(t, { directory, release, endpoint, server, root, stderr }) {
   const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50,
     borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
-      layer: { unready: signal => layerUnready(release.manifest, signal, env),
+      layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp], signal, env, binding),
         spawn: (launch, onRunning) => lendProcess(launch, { manifest: release.manifest, callback: 'http://127.0.0.1:9/callback',
           home: layout.env.HOME, onRunning, stderr }) } } });
   session.client = { notify: async () => {} };
@@ -459,7 +480,7 @@ async function sdkInfo(layout, id, dir) {
   return sdk.getSessionInfo(id, { dir });
 }
 
-test('without transparent stdio the session runs app-sealed; a session keeps the way it began', { timeout: 240_000 }, async t => {
+test('without a provider the session runs app-sealed; a session keeps the way it began', { timeout: 240_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
   const endpoint = await model(t), server = await controller(t);
@@ -470,11 +491,11 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   process.stderr.write = text => { said += text; return true; };
   t.after(() => { process.stderr.write = write; });
 
-  // The pinned runner has no transparent stdio: app-sealed, and why.
-  const sealed = await lent(t, { directory, release: old, endpoint, server, root, stderr });
+  // No external provider: app-sealed.
+  const sealed = await lent(t, { directory, endpoint, server, root, stderr });
   const { sessionId: before } = await sealed.session.open({ cwd: directory, ...opening });
   assert.equal(sealed.session.lent, undefined);
-  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借端 Nocturne 缺少 transparent-stdio/);
+  assert.match(said, /Claude 借用走 app-sealed 隔离运行：出借机未安装 Nocturne/);
   assert.equal((await say(sealed.session, before, 'sealed one')).stopReason, 'end_turn');
   await sealed.session.close();
   assert.equal((await old.runs()).length, 0);
@@ -493,8 +514,15 @@ test('without transparent stdio the session runs app-sealed; a session keeps the
   const fresh = await lent(t, { directory, release: ready, endpoint, server, root, stderr });
   const { sessionId: inLayer } = await fresh.session.open({ cwd: directory, ...opening });
   assert.equal(fresh.session.lent, true);
+  assert.deepEqual(JSON.parse(await readFile(join(directory, 'sandbox-' + inLayer + '.json'))),
+    { provider: 'nocturne', implementation: 'nocturne' });
   assert.equal((await say(fresh.session, inLayer, 'layer one')).stopReason, 'end_turn');
   await fresh.session.close();
+  const upgraded = await fakeRelease(t, TRANSPARENT, root);
+  const resumed = await lent(t, { directory, release: upgraded, endpoint, server, root, stderr });
+  await resumed.session.open({ cwd: directory, ...opening }, inLayer);
+  assert.equal(resumed.session.lent, true);
+  await resumed.session.close();
   const refused = await lent(t, { directory, release: old, endpoint, server, root, stderr });
   await assert.rejects(refused.session.open({ cwd: directory, ...opening }, inLayer),
     { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：出借端 Nocturne 缺少 transparent-stdio' });

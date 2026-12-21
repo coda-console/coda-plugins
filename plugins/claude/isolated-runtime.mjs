@@ -1,4 +1,4 @@
-// Kept in both independently published Agent packages.
+import { hasMcp, sandboxCatalog } from './agent/lend.mjs';
 import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE
 const CATALOG_RETRY_MS = 30_000;
 const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 
-export async function registerRuntime(coda, { agent, title, discoverCatalog, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
@@ -52,26 +52,48 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     }
   }
 
+  // SDK discovery can finish before or after Core's sandbox contribution.
+  let latest = readiness, blocked, route, writes = Promise.resolve();
+  function update() {
+    const write = () => {
+      const catalog = { ...latest.catalog };
+      if (route) catalog.reason = [catalog.reason, route].filter(Boolean).join('。');
+      if (blocked) Object.assign(catalog, { state: 'error', reason: blocked });
+      return publish(spec, { ...latest, installed: latest.installed && !blocked, catalog });
+    };
+    writes = writes.then(write, write);
+    return writes;
+  }
+
   let retryMs = CATALOG_RETRY_MS, lastReadiness;
   async function refresh(result, failed = false) {
     const fresh = !!result?.models?.length;
     const catalog = { state: failed ? 'error' : fresh ? 'ready' : 'empty' };
     if (!fresh && spec.models.length) catalog.reason = '沿用上次发布的模型目录';
-    // The schema has no place of its own for the way a borrowed session runs: the catalog's reason says it.
-    if (result?.layer !== undefined) catalog.reason = [catalog.reason,
-      result.layer ? `Nocturne 未就绪（${result.layer}），借用走 app-sealed 隔离运行` : 'Nocturne 就绪，借用经 Nocturne 运行'].filter(Boolean).join('。');
     const credentials = { state: result?.credentials ?? 'error' };
     if (fresh) spec = { ...spec, models: result.models, defaultModel: result.defaultModel, efforts: result.efforts ?? [] };
     const status = { ...readiness, credentials, catalog };
     const snapshot = JSON.stringify(status);
     if (snapshot !== lastReadiness) retryMs = CATALOG_RETRY_MS;
     lastReadiness = snapshot;
-    await publish(spec, status);
+    latest = status;
+    await update();
     return credentials.state === 'ready' && catalog.state === 'ready';
   }
   const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
   const { signal } = catalogStop;
+  const disposeCatalog = sandboxCatalog(coda, id, async candidates => {
+    if (signal.aborted) return;
+    const layer = await probeLayer(candidates, signal).catch(() => ({ message: '无法核对 Nocturne 制品' }));
+    if (signal.aborted) return;
+    const fallback = layer.fallback && hasMcp(candidates);
+    capabilities.isolation = layer.supported ? 'os-sandbox' : 'app-sealed';
+    blocked = layer.supported || fallback ? null : layer.message;
+    route = layer.supported ? 'Nocturne 就绪，借用经 Nocturne 运行'
+      : `Nocturne 未就绪（${layer.message}），借用走 app-sealed 隔离运行`;
+    await update();
+  });
   let discovery, timer, nextGrantProbeAt = 0;
   function probeCatalog(fromGrant = false) {
     if (!native || !discoverCatalog || signal.aborted || discovery) return;
@@ -180,6 +202,6 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rem
     forget.dispose();
     revoke.dispose();
     admission.dispose();
-    return discovery;
+    return Promise.all([discovery, disposeCatalog()]);
   };
 }

@@ -8,10 +8,12 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
+import { newer } from './check-versions.mjs';
 import { LOCK, osCpu, packageName } from './lib/observe-vm.mjs';
-import { RELEASE, manifestProblems, platformPackages } from './lib/platform-package.mjs';
+import { NOCTURNE_PACKAGES, NOCTURNE_RELEASES, manifestProblems, platformPackages } from './lib/platform-package.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
@@ -82,19 +84,61 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
   catch (e) { return [`plugins/nocturne/package.json：${e.message}`]; }
   try { artifacts = JSON.parse(readFileSync(join(dir, 'artifacts.json'), 'utf8')); }
   catch (e) { return [`plugins/nocturne/artifacts.json：${e.message}`]; }
-  const expectedPackage = '@coda-console/nocturne-darwin-arm64', expectedVersion = '2.0.2';
-  const item = artifacts.schema === 'nocturne-artifacts@1' && artifacts.platforms?.['darwin/arm64'];
-  if (!item || item.package !== expectedPackage || item.version !== expectedVersion
-    || item.manifestSha256 !== RELEASE.files?.['manifest.json']?.sha256)
-    problems.push('plugins/nocturne/artifacts.json：与平台包 release.json 不一致');
-  if (manifest.optionalDependencies?.[expectedPackage] !== expectedVersion)
-    problems.push('plugins/nocturne/package.json：optionalDependencies 未精确钉 Nocturne 平台包 2.0.2');
-  if (JSON.stringify(Object.keys(manifest.optionalDependencies ?? {}).sort()) !== JSON.stringify([expectedPackage]))
-    problems.push('plugins/nocturne/package.json：optionalDependencies 只能是 Nocturne darwin/arm64 平台包');
-  if (manifest.engines?.coda >= 94) problems.push('plugins/nocturne/package.json：engines.coda 不得要求 94');
-  if (manifest.main !== undefined || manifest.dependencies !== undefined || manifest.contributes?.commands
-    || manifest.contributes?.configuration || manifest.contributes?.protocols || manifest.contributes?.resolve
-    || manifest.contributes?.friendCapabilities) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
+  const dependencies = manifest.optionalDependencies ?? {}, platforms = artifacts.platforms ?? {};
+  if (Object.keys(dependencies).length !== NOCTURNE_PACKAGES.length)
+    problems.push('plugins/nocturne/package.json：optionalDependencies 只能是全部 Nocturne 平台包');
+  if (artifacts.schema !== 'nocturne-artifacts@1' || Object.keys(platforms).length !== NOCTURNE_PACKAGES.length)
+    problems.push('plugins/nocturne/artifacts.json：schema 或平台集合不符');
+  for (const { id, name, platform } of NOCTURNE_PACKAGES) {
+    const version = dependencies[name], item = platforms[platform.replace('-', '/')];
+    // 平台包先发布，主包再改钉。只有同版时仓内 release.json 才对应主包的制品。
+    const current = JSON.parse(readFileSync(join(PLUGINS, id, 'package.json'), 'utf8')).version;
+    if (typeof version !== 'string' || !/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version))
+      problems.push(`plugins/nocturne/package.json：optionalDependencies 未精确钉版，${name} 须为 x.y.z`);
+    else if (newer(version, current))
+      problems.push(`plugins/nocturne/package.json：${name}@${version} 高于平台包当前版本 ${current}`);
+    if (item?.package !== name || item.version !== version || typeof item.manifestSha256 !== 'string'
+      || !/^[0-9a-f]{64}$/.test(item.manifestSha256)
+      || (version === current && item.manifestSha256 !== NOCTURNE_RELEASES[id].files['manifest.json'].sha256))
+      problems.push(`plugins/nocturne/artifacts.json：${name} 与主包钉版或制品摘要不符`);
+  }
+  if (manifest.main !== 'main.mjs' || !manifest.activationEvents?.includes('onStartupFinished'))
+    problems.push('plugins/nocturne/package.json：须在启动时激活 main.mjs');
+  if (!(manifest.engines?.coda >= 96)) problems.push('plugins/nocturne/package.json：engines.coda 须至少为 96');
+  for (const kind of ['coda/resource@1', 'coda/agent-sandbox@1']) {
+    if (!manifest.contributes?.protocolImplementations?.includes(kind)) problems.push(`plugins/nocturne/package.json：缺少 ${kind}`);
+  }
+  for (const file of ['artifacts.json', 'main.mjs', 'npm-shrinkwrap.json', 'scripts']) {
+    if (!manifest.files?.includes(file)) problems.push(`plugins/nocturne/package.json：files 须含 ${file}`);
+  }
+  if (manifest.dependencies !== undefined || ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities']
+    .some(field => manifest.contributes?.[field] !== undefined)) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
+
+  let packageLock;
+  for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {
+    const tag = `plugins/nocturne/${file}`;
+    let lock;
+    try {
+      const bytes = readFileSync(join(dir, file));
+      if (file === 'package-lock.json') packageLock = bytes;
+      else if (packageLock && !packageLock.equals(bytes))
+        problems.push('plugins/nocturne：package-lock.json 与 npm-shrinkwrap.json 须逐字节一致');
+      lock = JSON.parse(bytes);
+    } catch (e) { problems.push(`${tag}：${e.message}`); continue; }
+    const root = lock.packages?.[''];
+    if (lock.name !== manifest.name || root?.name !== manifest.name || lock.version !== manifest.version || root?.version !== manifest.version
+      || !isDeepStrictEqual(root?.optionalDependencies, dependencies))
+      problems.push(`${tag}：根条目的 name、version、optionalDependencies 须与 package.json 一致`);
+    if (Object.keys(lock.packages ?? {}).length !== NOCTURNE_PACKAGES.length + 1)
+      problems.push(`${tag}：只允许根条目与全部 Nocturne 平台包`);
+    for (const { id, name, platform } of NOCTURNE_PACKAGES) {
+      const entry = lock.packages?.[`node_modules/${name}`], version = dependencies[name], [os, cpu] = osCpu(platform);
+      if (!entry || entry.version !== version || entry.resolved !== `https://registry.npmjs.org/${name}/-/${id}-${version}.tgz`
+        || typeof entry.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(entry.integrity) || entry.optional !== true
+        || !isDeepStrictEqual(entry.os, [os]) || !isDeepStrictEqual(entry.cpu, [cpu]))
+        problems.push(`${tag}：平台条目须与 registry 的 ${name}@${version} 一致`);
+    }
+  }
   return problems;
 }
 

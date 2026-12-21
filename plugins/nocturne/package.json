@@ -3,14 +3,13 @@
   "id": "nocturne",
   "displayName": "Nocturne",
   "description": "Agent 隔离出借的运行器",
-  "version": "1.0.2",
-  "engines": { "coda": 6 },
+  "version": "1.2.0",
+  "engines": { "coda": 96 },
   "categories": ["开发工具"],
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
   "contributes": {
-    "protocolImplementations": ["coda/resource@1"],
-    "records": [
-      { "kind": "coda/resource@1", "command": "scripts/resource.mjs" }
-    ]
+    "protocolImplementations": ["coda/resource@1", "coda/agent-sandbox@1"]
   },
   "license": "MIT",
   "repository": {
@@ -20,7 +19,8 @@
   },
   "publishConfig": { "access": "public" },
   "optionalDependencies": {
-    "@coda-console/nocturne-darwin-arm64": "2.0.2"
+    "@coda-console/nocturne-darwin-arm64": "2.0.2",
+    "@coda-console/nocturne-linux-x64": "2.0.0"
   },
-  "files": ["artifacts.json", "scripts"]
+  "files": ["artifacts.json", "main.mjs", "npm-shrinkwrap.json", "scripts"]
 }
