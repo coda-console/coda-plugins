@@ -6,6 +6,7 @@ import { INBOX, Inbox } from './lib/inbox.mjs';
 import { Journal, ObserveError } from './lib/journal.mjs';
 import { StateLock } from './lib/lock.mjs';
 import { nodeId } from './lib/nodes.mjs';
+import { Outage } from './lib/outage.mjs';
 import { QUERY, Query } from './lib/query.mjs';
 import { resultOf, SelfMetrics } from './lib/self-metrics.mjs';
 import { VmWriter } from './lib/vm.mjs';
@@ -35,7 +36,13 @@ export class Observe {
     this.inbox = new Inbox({ journal: this.journal, stateDir, clock, blocked: () => this.blocked()?.reason ?? null });
     this.query = new Query({ access: () => this.engine.access(), unverified: () => this.journal.unverified(), clock });
     this.metrics = new SelfMetrics(this, { clock, fetch });
+    this.outage = new Outage({
+      clock, publish: problem => this.publishQuery(problem),
+      read: () => { const { state, reason } = this.blocked() ?? this.engine.status(); return { since: this.engine.downSince, state, reason }; },
+    });
   }
+  // 本机的查询记录：看板与 Agent 工具用 list({ scope: 'local' }) 找到它再查询。引擎长时间不可用时另带 problem 与 since（lib/outage.mjs）。
+  publishQuery(problem = {}) { return this.coda.put({ kind: QUERY, key: 'local' }, { spec: { name: '观测', ...problem } }); }
   async start() {
     // 以当前设置准入。发现记录串行更新，避免旧的 put 后完成而覆盖新状态。
     const publish = accepting => this.coda.put({ kind: INBOX, key: 'local' }, { spec: { accepting } });
@@ -66,12 +73,12 @@ export class Observe {
       this.coda.handle(QUERY, 'top-growth', guarded((input, ctx) => this.query.topGrowth(input, ctx))),
       this.coda.handle(QUERY, 'status', guarded(() => this.report())),
     ];
-    // 本机的查询记录：看板与 Agent 工具用 list({ scope: 'local' }) 找到它再查询。
-    await this.coda.put({ kind: QUERY, key: 'local' }, { spec: { name: '观测' } });
+    await this.publishQuery();
     // 本机的收件记录：生产方用 list({ scope: 'local' }) 找到它再调 report。它的持有方就是本机，ctx.caller.machine 与之比对。
     publishing = publish(this.inbox.accepting);
     const { owner } = await publishing;
     if (this.stopping) return;
+    this.outage.start();
     // 状态目录一次只归一个进程（lib/lock.mjs）。空着就当场打开；上一个进程还占着就在后台等，激活不被拖住，等到之前不收上报。
     // 哪种拿法打开失败都一样收拾：记下原因给状态查询，关掉已打开的，放锁让下一个实例接手。
     const failed = async error => {
@@ -90,7 +97,7 @@ export class Observe {
     await this.journal.open();
     const node = await nodeId(this.stateDir, owner);
     if (this.stopping) return;
-    this.restarts = this.engine.onRestart(event => this.journal.onEngineRestart(event));
+    this.restarts = this.engine.onRestart(event => { this.outage.check(); return this.journal.onEngineRestart(event); });
     this.journal.start();
     // 不等引擎就绪：激活不被拖住，进度看 status()。
     this.engine.start();
@@ -100,7 +107,9 @@ export class Observe {
   stop() { return this.stopping ??= this.#stop(); }
   async #stop() {
     this.subscription?.dispose();
+    const quiet = this.outage.stop();
     for (const handler of this.handlers ?? []) handler.dispose();
+    await quiet;
     if (this.lock.held) await this.opening?.catch(() => {});
     return this.#close();
   }

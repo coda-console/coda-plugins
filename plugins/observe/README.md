@@ -11,7 +11,7 @@
 - observe 在 `optionalDependencies` 里把三个子包精确钉成 `1.0.0`（不带 `^`、`~`），并带两份内容相同的锁（`scripts/install-plugins.mjs` 以 `package-lock.json` 的存在来发现要安装的插件；两份同在时 `npm ci` 优先读 `npm-shrinkwrap.json`；发到 npm 的包里只带 shrinkwrap。两份可能分别在不同路径上生效，所以要求逐项一致），都锁住三个子包的 `version`、`resolved`、`integrity`、`optional`、`os`、`cpu`。`node scripts/check-plugins.mjs` 核对这两份锁与清单的钉版本一致、两份彼此一致；联网的 `test/plugins/observe/engine-install.test.mjs`（设 `CODA_TEST_NETWORK=1` 才跑，不进 CI）再核对 integrity 与 registry 一致，并按锁在临时目录 `npm ci` 后确认引擎能被定位、`-version` 与锁定表一致。改了钉版本或升了 observe 的版本号，要在干净目录里用 `npm install --package-lock-only --ignore-scripts` 重新生成 `package-lock.json`，再 `npm shrinkwrap` 得到 `npm-shrinkwrap.json`（它会把 package-lock 改名，所以先留一份当 package-lock）。
 - **发布状态**：`"private": true` 的首发门槛已撤（子包已发到 npm，observe 已接上它们），`scripts/publish-npm.mjs` 现在把 observe 当普通包处理，包内文件含 `npm-shrinkwrap.json`。**下一步**：合入 main 后，按根 README「首次接入」的步骤对 `@coda-console/observe` 做占位（bootstrap）与可信发布配置，再发布；在那之前 npm 上还没有这个包。
 - 正式激活只按平台子包定位。测试与开发入口可在构造 `Observe`（`{ binary }`）或调用 `locateEngine`（`{ override }`）时显式给出二进制路径；插件不读环境变量，也没有对应的设置。仓库的真实引擎测试在测试代码里读 `CODA_OBSERVE_VM_BINARY`，不设时用 `node scripts/stage-observe-vm.mjs` 放进子包的那份。
-- 本版钉住上游 v1.158.0（与仓库 `scripts/observe-vm-lock.json` 一致）。起引擎前先运行 `<二进制> -version` 读出完整发布版本（含 `-rc.1` 这类后缀，不在发布标签上的构建另带提交数），与钉住的版本完全一致才放行，否则不打开数据目录，状态为「版本不符」；5 秒内没结束（终止探测进程）或读不出版本算「引擎不可用」。
+- 本版钉住上游 v1.158.0（与仓库 `scripts/observe-vm-lock.json` 一致）。起引擎前先运行 `<二进制> -version` 读出完整发布版本（含 `-rc.1` 这类后缀，不在发布标签上的构建另带提交数），与钉住的版本完全一致才放行，否则不打开数据目录，状态为「版本不符」；读不出版本算「引擎不可用」。这两种都不重试。5 秒内没结束多半是整机太忙：终止探测进程，进「等待重启」，按 1、2、4…最多 60 秒退避后把启动前的检查整个重做；连续 8 次仍超时就改为每 5 分钟试一次，一直试下去（0.8.3 起，之前停在「引擎不可用」）。
 
 ## 引擎怎么跑
 
@@ -25,6 +25,7 @@
 - 数据目录是状态目录下的 `vm/data`，引擎参数：`-retentionPeriod=30d`、`-storage.minFreeDiskSpaceBytes=1GiB`、`-dedup.minScrapeInterval=1ms`。
 - 就绪后每 15 秒带凭据探活一次。连续 3 次失败（单次 5 秒超时）视为挂住，强制结束。
 - 意外退出、启动失败或挂住之后按 1、2、4…最多 60 秒退避重启；连续 8 次仍起不来就停在「重启失败」，不再重试。稳定运行 5 分钟后重新计数。
+- **长时间不可用的提醒**（`lib/outage.mjs`，0.8.3 起）：引擎连续 3 分钟没有就绪（不论哪种状态，含等状态目录），就在本机的 `observe/query@1` 记录里写上 `problem`（状态与原因）和 `since`（开始时间），资源列表与看板都能看到，并记一条日志；就绪后清掉。每 15 秒看一次，内容没变不重写。这两个字段和日志里不带完整路径与引擎端口，完整原因看 `status`。磁盘预算暂停时引擎是就绪的，不算在内。没有系统通知。
 - 换版本：`vm/engine.json` 记着上次写数据目录的引擎版本（二进制实际报的版本）。版本相同照常打开；不同版本只放行核对过磁盘格式的组合（目前一个都没有），否则不起引擎、显示「版本不符」，数据原样保留。数据目录有数据却没有版本记录的同样不打开。
 
 | 状态 | 含义 |
@@ -32,9 +33,9 @@
 | `starting` | 正在起引擎或等鉴权就绪，或在等上一个 observe 进程放开状态目录（见 `reason`） |
 | `ready` | 引擎就绪，可以写 |
 | `paused` | 引擎就绪，但磁盘预算触顶，暂停入库 |
-| `backoff` | 引擎刚退出或被判挂住，等待重启 |
+| `backoff` | 引擎刚退出或被判挂住，等待重启；或启动前的 `-version` 超时，等着再查 |
 | `failed` | 连续重启达上限，启动流程出错，或等到状态目录后打开账本失败 |
-| `unavailable` | 没有可用的引擎二进制 |
+| `unavailable` | 没有可用的引擎二进制，或读不出它的版本 |
 | `incompatible` | 二进制版本与钉住的不符，或数据目录由别的引擎版本写入 |
 | `stopped` | 未启动或已停用 |
 
@@ -331,7 +332,7 @@ observe 用同一个辅助库上报自己，生产方身份固定为 `observe`�
 
 ### 看板
 
-`contributes.views` 的 `page`（单独一页）与 `side`（会话旁）指向同一个 `view/index.html`，只用 `window.coda.list` 与 `window.coda.query` 走 `observe/query@1`：状态卡（含暂停原因、没核对过的窗口数与最近一条原因）、涨幅排行、可选指标的预置图（纯 SVG：`value` 连成线，`gap` 画浅色竖条，`undefined` 画空心圆，缺口不当 0）、自由表达式输入框。模块在激活时按清单的 `contributes.views` 逐个调 `coda.views.register` 登记这两个视图（宿主只认登记过的处理者，页面不靠处理者下发数据，处理者的 `open` 为空），停用时释放。页面里没有引擎的地址与凭据；单列布局，手机宽度（约 360pt）下可用。
+`contributes.views` 的 `page`（单独一页）与 `side`（会话旁）指向同一个 `view/index.html`，只用 `window.coda.list` 与 `window.coda.query` 走 `observe/query@1`：状态卡（含暂停原因、引擎长时间不可用的起点、没核对过的窗口数与最近一条原因）、涨幅排行、可选指标的预置图（纯 SVG：`value` 连成线，`gap` 画浅色竖条，`undefined` 画空心圆，缺口不当 0）、自由表达式输入框。模块在激活时按清单的 `contributes.views` 逐个调 `coda.views.register` 登记这两个视图（宿主只认登记过的处理者，页面不靠处理者下发数据，处理者的 `open` 为空），停用时释放。页面里没有引擎的地址与凭据；单列布局，手机宽度（约 360pt）下可用。
 
 ## 状态目录
 

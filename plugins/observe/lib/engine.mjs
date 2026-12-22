@@ -19,6 +19,8 @@ const USER = 'observe';
 const PORT_ATTEMPTS = 5, STARTUP_MS = 30_000, POLL_MS = 250, PROBE_MS = 5_000, VERSION_MS = 5_000;
 const HEALTH_MS = 15_000, HEALTH_FAILURES = 3;
 const BACKOFF_MS = 1_000, BACKOFF_MAX_MS = 60_000, RESTARTS = 8, STABLE_MS = 5 * 60_000;
+// -version 连续超时这么多次之后不再加密重试，改成固定的低频，一直试下去。
+const PROBE_RETRIES = 8, PROBE_SLOW_MS = 5 * 60_000;
 const TAIL_LINES = 20, LINE_CHARS = 300;
 const EXITS = ['clean', 'unknown', 'abnormal'];
 const worse = (a, b) => EXITS[Math.max(EXITS.indexOf(a), EXITS.indexOf(b))];
@@ -66,13 +68,15 @@ export class Engine {
     this.authDir = join(stateDir, 'auth');
     this.generation = 0;
     this.failures = 0;
+    this.timeouts = 0; // -version 连续超时的次数
+    this.downSince = null; // 这次不可用的起点，就绪时为 null
     this.proc = null;
     this.running = new Set(); // 起过、还没退出的引擎进程（含已强杀、还没收到退出的）
     this.listeners = new Set();
     this.#set('stopped');
   }
 
-  // 状态：stopped、starting、ready、backoff（等待重启）、failed（重启达上限或启动流程出错）、
+  // 状态：stopped、starting、ready、backoff（等待重启，或 -version 超时后等着再查）、failed（重启达上限或启动流程出错）、
   // unavailable（没有可用的引擎二进制）、incompatible（数据目录由别的引擎版本写入）。
   status() { return { ...this.current, generation: this.generation, version: this.version }; }
 
@@ -90,7 +94,7 @@ export class Engine {
     return { dispose: () => this.listeners.delete(listener) };
   }
 
-  // 单飞：重复调用拿同一个 Promise。停用之后不再启动。
+  // 单飞：重复调用拿同一个 Promise。停用之后不再启动。-version 超时由定时器自己再走一遍，booting 换成最近那次。
   start() { return this.booting ??= this.#boot(); }
 
   // 停掉引擎，等在走的启动流程和起过的进程都结束才返回：之后没有谁再写数据目录与凭据目录。
@@ -120,6 +124,7 @@ export class Engine {
 
   #set(state, reason = null, extra = {}) {
     this.current = { state, reason, since: this.clock.now(), ...extra };
+    this.downSince = state === 'ready' ? null : this.downSince ?? this.current.since;
   }
 
   #stale(generation) { return this.disposed || generation !== this.generation; }
@@ -130,8 +135,10 @@ export class Engine {
       if (this.disposed) return;
       if (!found.path) return this.#set('unavailable', found.reason);
       this.binary = found.path;
-      const { version: actual, reason } = await this.#binaryVersion();
+      const { version: actual, reason, timeout } = await this.#binaryVersion();
       if (this.disposed) return;
+      if (timeout) return this.#retryBoot(reason);
+      this.timeouts = 0;
       if (!actual) return this.#set('unavailable', reason);
       if (actual !== this.version) return this.#set('incompatible', `引擎二进制是 ${actual}，本版 observe 钉住的是 ${this.version}，不打开数据目录`);
       const problem = await this.#checkVersion(actual);
@@ -145,11 +152,20 @@ export class Engine {
     await (this.launching = this.#launch());
   }
 
+  // -version 超时多半是整机太忙，不说明二进制有问题：退避后把启动前的检查整个重做，不永久停下。
+  #retryBoot(reason) {
+    const attempt = ++this.timeouts;
+    const delay = attempt < PROBE_RETRIES ? Math.min(BACKOFF_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS) : PROBE_SLOW_MS;
+    this.#set('backoff', reason, { attempt, retryAt: this.clock.now() + delay });
+    this.timer = this.clock.setTimeout(() => { if (!this.disposed) this.booting = this.#boot(); }, delay);
+  }
+
   // 二进制 -version 报的完整发布版本：`victoria-metrics-…-tags-v<版本>-<距标签的提交数>-g<提交>`，
-  // 如 1.158.0、1.158.0-rc.1；不在标签上的构建记成 `<版本>+<提交数>`。回答 `{ version }` 或 `{ reason }`，限时结束。
+  // 如 1.158.0、1.158.0-rc.1；不在标签上的构建记成 `<版本>+<提交数>`。回答 `{ version }` 或 `{ reason }`（超时另带 `timeout: true`），限时结束。
   async #binaryVersion() {
     const child = await this.spawn(this.binary, ['-version'], {});
     this.probing = child;
+    if (this.disposed) child.kill('SIGKILL'); // 起它的时候已经停用：stop() 那时还没有它可杀
     const proc = this.#adopt(0, child, null, null);
     let timer;
     const deadline = new Promise(resolve => { timer = this.clock.setTimeout(() => resolve('timeout'), VERSION_MS); });
@@ -161,7 +177,7 @@ export class Engine {
       child.kill('SIGKILL');
       child.stdout.destroy();
       child.stderr.destroy();
-      return { reason: `${this.binary} -version ${VERSION_MS / 1000} 秒内没有结束，已终止` };
+      return { timeout: true, reason: `${this.binary} -version ${VERSION_MS / 1000} 秒内没有结束，已终止` };
     }
     const match = result?.code === 0 && proc.tail.join('\n').match(/-tags-v(\S+)-(\d+)-g[0-9a-f]+/);
     if (!match) return { reason: `运行 ${this.binary} -version 读不出引擎版本` };
