@@ -93,6 +93,9 @@ if (command === 'version') {
       .filter(call => !command || call.command === command) };
 }
 const enabled = runner => [mcp, candidate(runner.manifest)];
+// A session about to be opened on the layer `unready` chooses.
+const opening = (directory, unready) => new ClaudeSession({ sdk: { getSessionInfo: async () => undefined }, env: { ...KEY },
+  borrowed: { directory, isolated: { suspend() {} }, layer: { ...linux, unready } } });
 const disabled = runner => [mcp, { ...candidate(runner.manifest), status: { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' } }];
 
 // The CLI beside the SDK, for the checks that never run it.
@@ -156,25 +159,44 @@ test('the Linux grants: Anthropic\'s own API, the https address set, or the loop
   assert.throws(() => tcp('http://127.0.0.1.example'), /只支持 https 或本机回环/);
 });
 
-test('a machine not let lend, or a login the sandbox does not take, may run app-sealed; a bound session never', async t => {
+test('a login the sandbox does not take may run app-sealed, any other want only where not let lend; a bound session never', async t => {
   await fakeCli(t);
   const runner = await fakeRunner();
   const unready = (candidates, env, binding) => layerUnready(candidates, undefined, env, binding, linux);
-  for (const [candidates, env, code, message] of [
+  const plain = { ...KEY, ANTHROPIC_BASE_URL: 'http://example.com/v1' }, invalid = { ...KEY, ANTHROPIC_BASE_URL: 'models' };
+  const unsupported = enabled(runner).map(each => each === mcp ? each
+    : { ...each, status: { enabled: true, state: 'unavailable', reasonCode: 'platform-unsupported' } });
+  for (const [candidates, env, code, message, fallback = true] of [
     [[mcp], KEY, 'provider-missing', /未安装/],
     [disabled(runner), KEY, 'not-enabled', /尚未放行/],
+    [disabled(runner), plain, 'plain-endpoint', /https/],
+    [disabled(runner), invalid, 'plain-endpoint', /https/],
     [enabled(runner), {}, 'native-login', /原生登录/],
     [enabled(runner), { ...KEY, CLAUDE_CODE_USE_BEDROCK: '1' }, 'cloud-login', /Bedrock/],
     [enabled(runner), { ...KEY, CLAUDE_CODE_USE_VERTEX: 'true' }, 'cloud-login', /Vertex/],
     [enabled(runner), { CLAUDE_CODE_USE_FOUNDRY: '1' }, 'cloud-login', /Foundry/],
-    [enabled(runner), { ...KEY, ANTHROPIC_BASE_URL: 'http://models.example' }, 'plain-endpoint', /https/],
+    [enabled(runner), plain, 'plain-endpoint', /https/, false],
+    [enabled(runner), invalid, 'plain-endpoint', /https/, false],
+    [unsupported, KEY, 'platform-mismatch', /平台不符/, false],
+    // One not let lend, though preferred, does not speak for one that is.
+    [[...disabled(runner), { ...unsupported[1], provider: 'another' }], KEY, 'platform-mismatch', /平台不符/, false],
   ]) {
     const free = await unready(candidates, env), bound = await unready(candidates, env, nocturne);
-    assert.deepEqual([!!free.supported, free.code, free.fallback], [false, code, true]);
+    assert.deepEqual([!!free.supported, free.code, free.fallback], [false, code, fallback], code);
     assert.match(free.message, message);
     assert.deepEqual([!!bound.supported, bound.fallback], [false, false], code);
   }
   assert.deepEqual(await runner.calls(), []);
+  // A new session is refused with it, never run app-sealed.
+  for (const [candidates, env, reason] of [[enabled(runner), plain, 'plain-endpoint'], [unsupported, KEY, 'platform-mismatch']]) {
+    const directory = await scratch(), session = opening(directory, () => unready(candidates, env));
+    await assert.rejects(session.open({ cwd: directory }), { code: -32603, data: { reason } });
+    assert.equal(session.lent, undefined);
+  }
+  // Without a platform package (arm64) it may.
+  onLinux(t, 'arm64');
+  const arm = await layerUnready(unsupported, undefined, KEY);
+  assert.deepEqual([arm.code, arm.fallback], ['platform-mismatch', true]);
   // A setup token overrides the cloud and the address both (auth.mjs).
   const token = await unready(enabled(runner), { CODA_CLAUDE_OAUTH_TOKEN_FILE: '/setup', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_BASE_URL: 'http://models.example' });
   assert.equal(token.supported, true);
@@ -203,7 +225,7 @@ for (const [name, options, code, message, unlisted = true] of [
   ['engine-changed', { check: refusedAt('startable', 'engine-changed', ' 会话由另一版引擎建立 '), code: 69 }, 'engine-changed', '会话由另一版引擎建立', false],
   ['userns-unavailable', { check: refusedAt('ready', 'userns-unavailable', '本机不许 Nocturne 建立命名空间'), code: 69 }, 'userns-unavailable', '本机不许 Nocturne 建立命名空间'],
   ['a refused description', { check: refusedAt('supported', 'descriptor-invalid', '插件给出的适配器描述无效'), code: 65 }, 'descriptor-invalid', '插件给出的适配器描述无效'],
-  ['a code without a message', { check: refusedAt('ready', 'busy') }, 'busy', UNAVAILABLE],
+  ['a code without a message', { check: refusedAt('ready', 'busy') }, 'busy', 'Nocturne 预检拒绝（busy）'],
   ['a code or a message out of shape', { check: refusedAt('ready', 'Not A Code', '原因\nprivate-detail') }, 'unavailable', UNAVAILABLE],
   ['a refusal without a reason', { check: { ...PASSED, ready: { ok: false } }, code: 69 }, 'unavailable', UNAVAILABLE],
   ['a level not plainly true', { check: { ...PASSED, ready: { ok: 'false' } } }, 'unavailable', UNAVAILABLE],
@@ -226,6 +248,22 @@ for (const [name, options, code, message, unlisted = true] of [
   const session = Object.create(ClaudeSession.prototype);
   session.borrowed = { directory, isolated: {}, layer: { ...linux, unready: async () => refused } };
   await assert.rejects(session.chooseLayer({ root: '/repo' }), { message: refused.message });
+});
+
+for (const [name, said, message] of [
+  ['with its message', '会话由另一版引擎建立', '会话由另一版引擎建立'],
+  ['without one', undefined, 'Nocturne 预检拒绝（engine-changed）'],
+]) test(`a cold resume refused as engine-changed, ${name}, says the code and keeps the binding`, async t => {
+  await fakeCli(t);
+  const runner = await fakeRunner({ check: refusedAt('startable', 'engine-changed', said), code: 69 });
+  const directory = await scratch(), id = randomUUID(), file = bindingPath(directory, id);
+  await writeFile(file, JSON.stringify(nocturne));
+  const session = opening(directory, (signal, binding) => layerUnready(enabled(runner), signal, KEY, binding, { ...linux, directory }));
+  const error = await session.open({ cwd: directory }, id).then(assert.fail, error => error);
+  assert.deepEqual([error.code, error.data], [-32603, { reason: 'engine-changed' }]);
+  assert.ok(error.message.endsWith(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${message}`), error.message);
+  assert.doesNotMatch(error.message, /private-detail/);
+  assert.equal(await readFile(file, 'utf8'), JSON.stringify(nocturne));
 });
 
 test('damaged artifacts and a project machine without a workspace refuse the session too', async t => {

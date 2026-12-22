@@ -107,16 +107,17 @@ Core 调用 `sandbox-catalog` 时，插件将外部沙箱投影为 `os-sandbox`�
 
 1.29.0 起，Linux x64 出借机放行 Nocturne 后，借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入覆盖、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
 
-**选路。** 没有绑定的会话按下表决定。已在沙箱里建立的会话不会改走 app-sealed，沙箱或登录方式不满足时直接拒绝。
+**选路。** 没有绑定的会话按下表决定。已在沙箱里建立的会话不会改走 app-sealed，沙箱或登录方式不满足时直接拒绝。出借机放行后，只有原生登录和云服务登录这两种登录方式不支持时还退回 app-sealed，其余失败一律拒绝。
 
 | 情况 | 运行方式 |
 | --- | --- |
 | 未安装或未放行 Nocturne | app-sealed |
-| 云服务登录、原生登录，或 `ANTHROPIC_BASE_URL` 是非回环的 `http` 地址 | app-sealed，原因写入 `readiness.catalog.reason` |
+| 云服务登录或原生登录 | app-sealed，原因写入 `readiness.catalog.reason` |
+| 显式凭据，`ANTHROPIC_BASE_URL` 是非回环的 `http` 地址或无法解析，出借机未放行 | app-sealed，原因写入 `readiness.catalog.reason` |
 | 已放行，`nocturne-lend check` 通过，项目机给出工作区 | 原生沙箱，目录的 `capabilities.isolation` 为 `os-sandbox` |
-| 已放行，但制品缺失或损坏、缺少特性、预检未通过或超时（30 秒）、名额已占用，或项目机没给工作区 | 拒绝打开，不退回 app-sealed |
+| 已放行，但平台预检不支持、制品缺失或损坏、缺少特性、模型地址如上一行不受支持、预检未通过或超时（30 秒）、名额已占用，或项目机没给工作区 | 拒绝打开，不退回 app-sealed |
 
-目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝码取自报告的 `readiness.reason`（小写字母、数字和连字符，最长 64 个字符，如 `busy`、`engine-changed`；缺失或不合格时为 `unavailable`）。公开说明取自 `readiness.message`，要求是不含换行和 NUL 的非空字符串，否则用通用说明。`readiness.detail` 和 stderr 不对外展示。
+目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝码取自报告的 `readiness.reason`（小写字母、数字和连字符，最长 64 个字符，如 `busy`、`engine-changed`；缺失或不合格时为 `unavailable`）。公开说明取自 `readiness.message`，要求是不含换行和 NUL 的非空字符串，否则用插件对该码的说明；插件没收录的码说明为 `Nocturne 预检拒绝（<码>）`。打开会话被拒时，ACP 错误的 `data.reason` 带上拒绝码。`readiness.detail` 和 stderr 不对外展示。
 
 **描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`，`harness.sha256` 是本机 CLI 的摘要。只支持显式凭据：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
 

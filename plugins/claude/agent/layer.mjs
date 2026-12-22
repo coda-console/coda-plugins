@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
-import { compatibility, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
+import { compatibility, matches, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
 import { lendCommand, linuxNative } from './linux.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
@@ -119,9 +119,13 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
   // As sdkEnvironment has it.
   if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE !== undefined)
     env = Object.fromEntries(Object.entries(env).filter(([name]) => !authOverrides.includes(name)));
+  const enabled = candidates.filter(({ provider, spec, status }) => provider !== 'coda' && status?.enabled === true
+    && (!binding || matches(binding, { provider, implementation: spec.implementation })));
   const unsupported = unsupportedLogin(env);
-  if (unsupported) return { ...unsupported, fallback: !binding };
-  const selected = await selectLayer(candidates, { schema: 'lend@1', requires: LINUX_REQUIRES }, signal, {
+  // Once let lend, only a login the sandbox does not take may still run app-sealed.
+  if (unsupported) return { ...unsupported, fallback: !binding && !(enabled.length && unsupported.code === 'plain-endpoint') };
+  // One not let lend does not speak for those that are.
+  const selected = await selectLayer(enabled.length ? enabled : candidates, { schema: 'lend@1', requires: LINUX_REQUIRES }, signal, {
     binding,
     async check(result) {
       let refusedAs = 'unavailable', message;
@@ -137,15 +141,14 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
         if (typeof reason === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason)) refusedAs = reason;
         if (typeof said === 'string' && !/[\0\r\n]/.test(said)) message = said.trim();
       } catch {}
-      // `compatibility` has words for its own codes only, not the runner's.
-      const refused = compatibility(Object.hasOwn(reasons, refusedAs) ? refusedAs : 'unavailable', result.version);
-      return { ...refused, code: refusedAs, message: message || refused.message, fallback: false };
+      // `compatibility` has words for its own codes only, not the runner's: one of those is named.
+      const known = Object.hasOwn(reasons, refusedAs);
+      const refused = compatibility(known ? refusedAs : 'unavailable', result.version);
+      return { ...refused, code: refusedAs, message: message || (known ? refused.message : `Nocturne 预检拒绝（${refusedAs}）`), fallback: false };
     },
   });
-  // selectLayer (the Mac's too) lets a session fall back where an enabled provider's artifacts are missing.
-  const missing = selected.fallback && candidates.some(({ provider, status, failureCode }) =>
-    provider !== 'coda' && status.enabled === true && (status.reasonCode || failureCode) === 'artifact-missing');
-  return missing ? { ...compatibility('artifact-missing'), fallback: false } : selected;
+  // selectLayer (the Mac's too) lets a session fall back where an enabled provider's platform or artifacts are wanting.
+  return selected.fallback && enabled.length ? { ...selected, fallback: false } : selected;
 }
 
 // Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.

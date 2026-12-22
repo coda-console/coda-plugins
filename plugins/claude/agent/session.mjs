@@ -80,7 +80,7 @@ const takenIn = m => m.user_message_uuids ?? (m.user_message_uuid ? [m.user_mess
 // has begun. What Claude says can be either's (receive).
 const conversing = m => !m.parent_tool_use_id && m.type === 'user'
   && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')));
-const failure = (message, code = -32603) => new RequestError(code, message);
+const failure = (message, code = -32603, data) => new RequestError(code, message, data);
 // A request for a session not running, with why (what ended it, `endReason`).
 const notRunning = reason => failure(`Claude 会话未在运行${reason ? `：${reason}` : ''}`, -32001);
 // An input refused before it went into the native session: nothing ran it, so Coda may send it again (docs/agent-protocol.md
@@ -405,8 +405,9 @@ export class ClaudeSession {
     const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined));
     const result = selected.supported && !facts?.root ? { fallback: !linux, message: '项目机没有给出工作区' } : selected;
     if (!result.supported) {
-      if (binding || kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}`);
-      if (!result.fallback) throw failure(result.message);
+      const data = typeof result.code === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(result.code) ? { reason: result.code } : undefined;
+      if (binding || kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}`, undefined, data);
+      if (!result.fallback) throw failure(result.message, undefined, data);
       return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${result.message}\n`);
     }
     this.layer = result;
