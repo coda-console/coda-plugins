@@ -4,15 +4,18 @@ import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fi
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import files, { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { registerHooks } from 'node:module';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { nocturne } from '../../../plugins/claude/agent/lend.mjs';
 import { SandboxHistory, bindingPath } from '../../../plugins/claude/agent/linux.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
@@ -22,6 +25,7 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
 const linux = { linux: true };
+const SETTING = { 'claude.lendIsolation': 'nocturne' };
 const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
@@ -36,8 +40,9 @@ async function scratch() {
 }
 const onLinux = (t, arch = 'x64') => { t.mock.property(process, 'platform', 'linux'); t.mock.property(process, 'arch', arch); };
 
-// `check`: the report `check` prints (a string: as it is; null: it hangs) and `code`, its status; `forget`: that one's status.
-async function fakeRunner({ features = FEATURES, root = '/', check = PASSED, code = 0, forget = 0 } = {}) {
+// `check`: the report `check` prints (a string: as it is; null: it hangs) and `code`, its status; `forget`: that one's status; `run`: what
+// `run` does instead of the harness.
+async function fakeRunner({ features = FEATURES, root = '/', check = PASSED, code = 0, forget = 0, run = '' } = {}) {
   const dir = await scratch(), log = join(dir, 'calls.jsonl'), store = join(dir, 'store');
   await mkdir(store);
   await writeFile(join(dir, 'nocturne'), 'nocturne', { mode: 0o755 });
@@ -65,6 +70,8 @@ if (command === 'version') {
   if (operation === 'put') writeFileSync(file, readFileSync(0));
   else if (existsSync(file)) process.stdout.write(readFileSync(file));
   else process.exitCode = 2;
+} else if (${!!run}) {
+${run}
 } else {
   const root = ${JSON.stringify(root)}, local = value => value.replaceAll('/workspace/view/home', home);
   for (const name of ['.tmp', ...descriptor.home.directories]) mkdirSync(join(home, name), { recursive: true });
@@ -94,7 +101,7 @@ if (command === 'version') {
 }
 const enabled = runner => [mcp, candidate(runner.manifest)];
 // A session about to be opened on the layer `unready` chooses.
-const opening = (directory, unready) => new ClaudeSession({ sdk: { getSessionInfo: async () => undefined }, env: { ...KEY },
+const opening = (directory, unready) => new ClaudeSession({ sdk: { getSessionInfo: async () => undefined }, env: { ...KEY }, isolation: 'nocturne',
   borrowed: { directory, isolated: { suspend() {} }, layer: { ...linux, unready } } });
 const disabled = runner => [mcp, { ...candidate(runner.manifest), status: { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' } }];
 
@@ -159,49 +166,66 @@ test('the Linux grants: Anthropic\'s own API, the https address set, or the loop
   assert.throws(() => tcp('http://127.0.0.1.example'), /只支持 https 或本机回环/);
 });
 
-test('a login the sandbox does not take may run app-sealed, any other want only where not let lend; a bound session never', async t => {
+test('whatever the sandbox lacks or does not take refuses the session, new or bound, and nothing falls back', async t => {
   await fakeCli(t);
   const runner = await fakeRunner();
   const unready = (candidates, env, binding) => layerUnready(candidates, undefined, env, binding, linux);
   const plain = { ...KEY, ANTHROPIC_BASE_URL: 'http://example.com/v1' }, invalid = { ...KEY, ANTHROPIC_BASE_URL: 'models' };
-  const unsupported = enabled(runner).map(each => each === mcp ? each
-    : { ...each, status: { enabled: true, state: 'unavailable', reasonCode: 'platform-unsupported' } });
-  for (const [candidates, env, code, message, fallback = true] of [
-    [[mcp], KEY, 'provider-missing', /未安装/],
+  const [, ready] = enabled(runner);
+  const unsupported = { ...ready, status: { enabled: true, state: 'unavailable', reasonCode: 'platform-unsupported' } };
+  for (const [candidates, env, code, message, bound = code] of [
+    [[mcp], KEY, 'provider-missing', /未安装/, 'binding-mismatch'],
+    // Another provider's sandbox is not Nocturne's.
+    [[mcp, { ...ready, provider: 'another' }], KEY, 'provider-missing', /未安装/, 'binding-mismatch'],
+    // A Nocturne plugin that still has a switch of its own (1.5.0), left off.
     [disabled(runner), KEY, 'not-enabled', /尚未放行/],
-    [disabled(runner), plain, 'plain-endpoint', /https/],
-    [disabled(runner), invalid, 'plain-endpoint', /https/],
-    [enabled(runner), {}, 'native-login', /原生登录/],
+    [[mcp, { ...ready, status: { enabled: true, state: 'needs-setup' } }], KEY, 'needs-setup', /待初始化/],
+    [[mcp, unsupported], KEY, 'platform-mismatch', /平台不符/],
+    [enabled(runner), plain, 'plain-endpoint', /https/],
+    [enabled(runner), invalid, 'plain-endpoint', /https/],
     [enabled(runner), { ...KEY, CLAUDE_CODE_USE_BEDROCK: '1' }, 'cloud-login', /Bedrock/],
     [enabled(runner), { ...KEY, CLAUDE_CODE_USE_VERTEX: 'true' }, 'cloud-login', /Vertex/],
     [enabled(runner), { CLAUDE_CODE_USE_FOUNDRY: '1' }, 'cloud-login', /Foundry/],
-    [enabled(runner), plain, 'plain-endpoint', /https/, false],
-    [enabled(runner), invalid, 'plain-endpoint', /https/, false],
-    [unsupported, KEY, 'platform-mismatch', /平台不符/, false],
-    // One not let lend, though preferred, does not speak for one that is.
-    [[...disabled(runner), { ...unsupported[1], provider: 'another' }], KEY, 'platform-mismatch', /平台不符/, false],
+    [enabled(runner), { CLAUDE_CODE_CUSTOM_OAUTH_URL: 'https://login.example' }, 'custom-oauth-url', /自定义 OAuth 刷新地址/],
   ]) {
-    const free = await unready(candidates, env), bound = await unready(candidates, env, nocturne);
-    assert.deepEqual([!!free.supported, free.code, free.fallback], [false, code, fallback], code);
-    assert.match(free.message, message);
-    assert.deepEqual([!!bound.supported, bound.fallback], [false, false], code);
-  }
-  assert.deepEqual(await runner.calls(), []);
-  // A new session is refused with it, never run app-sealed.
-  for (const [candidates, env, reason] of [[enabled(runner), plain, 'plain-endpoint'], [unsupported, KEY, 'platform-mismatch']]) {
+    for (const [binding, expected] of [[undefined, code], [nocturne, bound]]) {
+      const refused = await unready(candidates, env, binding);
+      assert.deepEqual([refused.supported, refused.code, refused.fallback], [false, expected, false], code);
+      if (!binding) assert.match(refused.message, message);
+    }
     const directory = await scratch(), session = opening(directory, () => unready(candidates, env));
-    await assert.rejects(session.open({ cwd: directory }), { code: -32603, data: { reason } });
+    await assert.rejects(session.open({ cwd: directory }), { code: -32603, data: { reason: code } });
     assert.equal(session.lent, undefined);
   }
-  // Without a platform package (arm64) it may.
-  onLinux(t, 'arm64');
-  const arm = await layerUnready(unsupported, undefined, KEY);
-  assert.deepEqual([arm.code, arm.fallback], ['platform-mismatch', true]);
+  assert.deepEqual(await runner.calls(), []);
   // A setup token overrides the cloud and the address both (auth.mjs).
   const token = await unready(enabled(runner), { CODA_CLAUDE_OAUTH_TOKEN_FILE: '/setup', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_BASE_URL: 'http://models.example' });
   assert.equal(token.supported, true);
   const [{ descriptor }] = await runner.calls('check');
   assert.deepEqual(descriptor.network.tcp, { 'api.anthropic.com:443': 'api.anthropic.com:443' });
+});
+
+test('a native login on Linux: the file alone, its refresh address, and a runner that takes it', async t => {
+  await fakeCli(t);
+  const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, '/home', linux);
+  const same = (...targets) => Object.fromEntries(targets.map(target => [target, target]));
+  const { requires, credentials, network } = describe({});
+  assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'credentials', 'credential-writeback']);
+  assert.deepEqual(credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
+    path: '/workspace/view/home/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }]);
+  assert.deepEqual(network.tcp, same('api.anthropic.com:443', 'platform.claude.com:443'));
+  assert.deepEqual(describe({ ANTHROPIC_BASE_URL: 'https://models.example' }).network.tcp, same('models.example:443', 'platform.claude.com:443'));
+  assert.equal(describe(KEY).credentials, undefined);
+
+  const runner = await fakeRunner();
+  assert.equal((await layerUnready(enabled(runner), undefined, {}, undefined, linux)).supported, true);
+  assert.deepEqual((await runner.calls('check'))[0].descriptor.credentials, credentials);
+  const old = await fakeRunner({ features: ['workspace', 'transparent-stdio', 'linux-native'] });
+  const refused = await layerUnready(enabled(old), undefined, {}, undefined, linux);
+  assert.deepEqual([refused.code, refused.fallback], ['feature-missing', false]);
+  assert.match(refused.message, /原生登录需要 Nocturne 运行器 2\.4\.0.*升级.*当前 2\.3\.0/);
+  // An explicit token still runs on it.
+  assert.equal((await layerUnready(enabled(old), undefined, KEY, undefined, linux)).supported, true);
 });
 
 test('the check takes the CLI\'s digest on descriptor 3, the session\'s directory only for a session', async t => {
@@ -235,7 +259,7 @@ for (const [name, options, code, message, unlisted = true] of [
   ['no answer in time', { check: null }, 'unavailable', UNAVAILABLE],
   ['a status against its report', { code: 70 }, 'unavailable', UNAVAILABLE, false],
   ['a runner without linux-native', { features: FEATURES.slice(0, -1) }, 'feature-missing', /linux-native/],
-]) test(`once let lend, ${name} refuses the session and never falls back`, async t => {
+]) test(`${name} refuses the session and never falls back`, async t => {
   await fakeCli(t);
   const runner = await fakeRunner(options), directory = await scratch(), candidates = enabled(runner);
   const unready = where => layerUnready(candidates, undefined, KEY, undefined, { ...linux, checkTimeoutMs: options.check === null ? 1000 : undefined, ...where });
@@ -246,8 +270,9 @@ for (const [name, options, code, message, unlisted = true] of [
   // What is this session's or this round's alone does not take the machine off the catalog.
   assert.equal(!!(await unready()).supported, !unlisted);
   const session = Object.create(ClaudeSession.prototype);
+  session.isolation = 'nocturne';
   session.borrowed = { directory, isolated: {}, layer: { ...linux, unready: async () => refused } };
-  await assert.rejects(session.chooseLayer({ root: '/repo' }), { message: refused.message });
+  await assert.rejects(session.chooseLayer({ root: '/repo' }), { message: refused.message, data: { reason: code } });
 });
 
 for (const [name, said, message] of [
@@ -272,49 +297,48 @@ test('damaged artifacts and a project machine without a workspace refuse the ses
   const damaged = await layerUnready([mcp, candidate({ ...runner.manifest, sha256: '0'.repeat(64) })], undefined, KEY, undefined, linux);
   assert.deepEqual([damaged.code, damaged.fallback], ['manifest-digest-mismatch', false]);
   const session = Object.create(ClaudeSession.prototype);
+  session.isolation = 'nocturne';
   session.borrowed = { directory, isolated: {}, layer: { ...linux, unready: () => layerUnready(enabled(runner), undefined, KEY, undefined, { ...linux, directory }) } };
-  await assert.rejects(session.chooseLayer({}), { message: '项目机没有给出工作区' });
+  await assert.rejects(session.chooseLayer({}), { message: '项目机没有给出工作区', data: { reason: 'workspace-missing' } });
   assert.equal(session.lent, undefined);
 });
 
-test('once let lend, missing artifacts refuse the session, whichever way Core says so; not let lend, they do not', async () => {
+test('missing artifacts refuse the session, whichever way Core says so', async () => {
   const runner = await fakeRunner(), ready = candidate(runner.manifest);
   const reported = { ...ready, status: { enabled: true, state: 'unavailable', reasonCode: 'artifact-missing' } };
   const unresolved = { ...ready, verified: false, failureCode: 'artifact-missing', resolved: undefined };
-  const unready = (candidates, binding) => layerUnready(candidates, undefined, KEY, binding, linux);
   for (const missing of [reported, unresolved]) {
     for (const binding of [undefined, nocturne]) {
-      const refused = await unready([mcp, missing], binding);
+      const refused = await layerUnready([mcp, missing], undefined, KEY, binding, linux);
       assert.deepEqual([refused.supported, refused.code, refused.fallback], [false, 'artifact-missing', false]);
-    }
-    const off = await unready([mcp, { ...missing, status: { ...missing.status, enabled: false } }]);
-    assert.deepEqual([off.code, off.fallback], ['not-enabled', true]);
-    // Another provider, not let lend, does not speak for it.
-    const other = { ...ready, provider: 'another', status: { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' } };
-    for (const candidates of [[mcp, missing, other], [mcp, { ...missing, provider: 'another' }, ...disabled(runner)]]) {
-      const refused = await unready(candidates);
-      assert.deepEqual([refused.code, refused.fallback], ['artifact-missing', false]);
     }
   }
 });
 
-for (const [name, options, candidates, isolation, installed, reason] of [
-  ['ready', {}, enabled, 'os-sandbox', true, 'Nocturne 就绪，借用经 Nocturne 运行'],
-  ['not let lend', {}, disabled, 'app-sealed', true, 'Nocturne 未就绪（出借机尚未放行 Nocturne），借用走 app-sealed 隔离运行'],
-  ['let lend but unready', { check: refusedAt('ready', 'limits-unavailable', '设不了会话的硬限额'), code: 69 }, enabled, 'app-sealed', false, '设不了会话的硬限额'],
+for (const [name, options, candidates, settings, isolation, state, reason] of [
+  ['ready', {}, enabled, SETTING, 'os-sandbox', 'ready', 'Nocturne 就绪，借用经 Nocturne 运行'],
+  ['a Nocturne plugin still switched off', {}, disabled, SETTING, 'os-sandbox', 'error', '出借机尚未放行 Nocturne'],
+  ['unready', { check: refusedAt('ready', 'limits-unavailable', '设不了会话的硬限额'), code: 69 }, enabled, SETTING, 'os-sandbox', 'error', '设不了会话的硬限额'],
+  ['a reason too long', { check: refusedAt('ready', 'limits-unavailable', '长'.repeat(300)), code: 69 }, enabled, SETTING, 'os-sandbox', 'error', '长'.repeat(200)],
+  ['the built-in MCP, whatever Nocturne is', { check: null }, enabled, {}, 'app-sealed', 'ready', undefined],
+  ['the built-in MCP, a setting unknown', { check: null }, enabled, { 'claude.lendIsolation': 'other' }, 'app-sealed', 'ready', undefined],
 ]) test(`the Linux catalog says what the lender does: ${name}`, async t => {
   await fakeCli(t);
   onLinux(t);
-  const state = await scratch(), runner = await fakeRunner(options);
-  t.mock.property(process, 'env', { HOME: state, ...KEY });
+  const directory = await scratch(), runner = await fakeRunner(options);
+  t.mock.property(process, 'env', { HOME: directory, ...KEY });
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
-  const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
+  const host = createMockCoda({ plugin: { id: 'claude', state: directory }, records: [native], settings });
   t.after(async () => { await deactivate(); await host.close(); });
   await activate(host.coda);
-  const { capabilities, readiness } = await sandboxProbe(host, candidates(runner));
-  assert.equal(capabilities.isolation, isolation);
-  assert.equal(readiness.installed, installed);
-  assert.equal(readiness.catalog.reason, reason);
+  await sandboxProbe(host, candidates(runner));
+  // The models are found meanwhile.
+  await t.waitFor(async () => {
+    const { capabilities, readiness } = (await host.coda.list('coda/agent-runtime@1'))[0].spec;
+    assert.equal(capabilities.isolation, isolation);
+    assert.deepEqual([readiness.installed, readiness.catalog.state, readiness.catalog.reason], [state === 'ready', state, reason]);
+  }, { timeout: 10_000 });
+  if (isolation === 'app-sealed') assert.deepEqual(await runner.calls(), []);
 });
 
 // The plugin on a lender, a Linux one once the test says so, and `make`: a borrower's session directory there, with `forget`, as Core has it forgotten.
@@ -417,6 +441,260 @@ test('a history kept by the runner: stale tools go once, a missing one is skippe
   await assert.rejects(new SandboxHistory({ runner: '/nowhere', directory }).refreshTools(id, cwd), { code: 'ENOENT' });
 });
 
+// A lender's file login: `other` is what else Claude Code keeps in the file.
+const other = { mcpOAuth: { server: { accessToken: 'mcp-secret' } }, organizationUuid: 'org' };
+const token = accessToken => ({ claudeAiOauth: { accessToken, refreshToken: 'refresh-' + accessToken } });
+const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64');
+async function login({ linked } = {}) {
+  const storage = await scratch(), file = join(storage, '.credentials.json');
+  const directory = linked ? await scratch() : storage, target = join(directory, linked ? 'kept.json' : '.credentials.json');
+  const write = value => writeFile(target, typeof value === 'string' ? value : JSON.stringify(value));
+  await write({ ...other, ...token('one') });
+  if (linked) await symlink(target, file);
+  let said = '';
+  const auth = () => lendAuth({ CLAUDE_SECURESTORAGE_CONFIG_DIR: storage }, { write: text => { said += text; } },
+    () => assert.fail('Linux has no /usr/bin/security'));
+  return { file, target, lock: join(directory, '.storage-write.lock'), directory, write, auth, said: () => said,
+    read: async () => JSON.parse(await readFile(target, 'utf8')) };
+}
+
+test('a Linux guest is given the Claude login alone, and what it writes back leaves the rest of the lender\'s file', async t => {
+  onLinux(t);
+  for (const linked of [false, true]) {
+    const f = await login({ linked }), auth = f.auth();
+    const first = await auth.readCredential();
+    assert.equal(first.data, encoded(token('one')));
+    // The lender's own changes beside the login are neither a conflict nor lost.
+    await f.write({ ...other, added: 1, ...token('one') });
+    assert.deepEqual(await auth.readCredential(), first);
+    const saved = await auth.commitCredential({ expectedRevision: first.revision, data: encoded({ ...token('two'), mcpOAuth: 'guest' }) });
+    assert.equal(saved.result, 'committed');
+    assert.notEqual(saved.revision, first.revision);
+    assert.deepEqual(await f.read(), { ...other, added: 1, ...token('two') });
+    assert.deepEqual(await auth.readCredential(), { data: encoded(token('two')), revision: saved.revision });
+    assert.equal((await stat(f.target)).mode & 0o777, 0o600);
+    assert.equal((await lstat(f.file)).isSymbolicLink(), linked);
+    // Neither the lock nor a temporary file is left.
+    assert.deepEqual(await readdir(f.directory), [linked ? 'kept.json' : '.credentials.json']);
+  }
+});
+
+test('a Linux login that is absent, not one, or damaged', async t => {
+  onLinux(t);
+  const f = await login(), auth = f.auth();
+  for (const value of [other, { claudeAiOauth: {} }, { claudeAiOauth: null }, { claudeAiOauth: ['x'] }]) {
+    await f.write(value);
+    assert.deepEqual(await auth.readCredential(), { data: null });
+  }
+  for (const text of ['sk-ant-secret', '[]', 'null']) {
+    await f.write(text);
+    await assert.rejects(auth.readCredential(), error => /凭据文件无效/.test(error.message) && !error.message.includes('sk-ant'));
+  }
+  await rm(f.target);
+  assert.deepEqual(await auth.readCredential(), { data: null });
+});
+
+test('a Linux write-back is refused for a deletion, a login that is none or gone, and conflicts with one changed', async t => {
+  onLinux(t);
+  const f = await login(), one = f.auth(), two = f.auth();
+  const [first, second] = [await one.readCredential(), await two.readCredential()];
+  const commit = (auth, { revision }, data) => auth.commitCredential({ expectedRevision: revision, data });
+  assert.equal((await commit(one, first, null)).result, 'rejected');
+  assert.match(f.said(), /不删除/);
+  for (const data of [encoded(other), encoded([]), encoded({ claudeAiOauth: {} }), Buffer.from('oops').toString('base64')])
+    assert.deepEqual(await commit(one, first, data), { result: 'rejected', reason: 'Claude 登录凭据格式无效' });
+  assert.deepEqual(await f.read(), { ...other, ...token('one') });
+  // Two sessions refresh at once: one is written, the other told so.
+  const results = await Promise.all([commit(one, first, encoded(token('a'))), commit(two, second, encoded(token('b')))]);
+  assert.deepEqual(results.map(({ result }) => result).sort(), ['committed', 'conflict']);
+  assert.deepEqual(await f.read(), { ...other, ...token(results[0].result === 'committed' ? 'a' : 'b') });
+  const gone = { result: 'rejected', reason: '出借机 Claude 登录已退出' };
+  const latest = await one.readCredential();
+  await f.write(other);
+  assert.deepEqual(await commit(one, latest, encoded(token('c'))), gone);
+  assert.deepEqual(await f.read(), other);
+  await rm(f.target);
+  assert.deepEqual(await commit(one, latest, encoded(token('c'))), gone);
+  assert.deepEqual(await readdir(f.directory), []);
+});
+
+test('a Linux write-back waits for Claude Code\'s own lock, compares under it, and takes over one left for 15 s', async t => {
+  onLinux(t);
+  const f = await login(), auth = f.auth(), first = await auth.readCredential();
+  const commit = signal => auth.commitCredential({ expectedRevision: first.revision, data: encoded(token('two')) }, signal);
+  await mkdir(f.lock);
+  await assert.rejects(commit(AbortSignal.timeout(150)));
+  assert.ok((await stat(f.lock)).isDirectory(), 'the lock of another is left');
+  // What its holder wrote meanwhile is seen.
+  const waiting = commit();
+  await delay(100);
+  await f.write({ ...other, ...token('host') });
+  await rm(f.lock, { recursive: true });
+  assert.deepEqual(await waiting, { result: 'conflict' });
+  await f.write({ ...other, ...token('one') });
+  const { revision } = await auth.readCredential();
+  await mkdir(f.lock);
+  const old = new Date(Date.now() - 16_000);
+  await utimes(f.lock, old, old);
+  assert.equal((await auth.commitCredential({ expectedRevision: revision, data: encoded(token('two')) })).result, 'committed');
+  await assert.rejects(stat(f.lock), { code: 'ENOENT' });
+});
+
+for (const at of ['stat', 'readdir']) test(`of two that find one lock abandoned, only one commits at a time, the other held at its ${at}`, async t => {
+  onLinux(t);
+  const f = await login(), auths = [f.auth(), f.auth()];
+  const firsts = await Promise.all(auths.map(auth => auth.readCredential()));
+  await mkdir(f.lock);
+  await writeFile(join(f.lock, 'holder-old'), '');
+  const old = new Date(Date.now() - 16_000);
+  for (const path of [join(f.lock, 'holder-old'), f.lock]) await utimes(path, old, old);
+  if (at === 'readdir') await rm(join(f.lock, 'holder-old')).then(() => utimes(f.lock, old, old));
+  // Both have seen it abandoned before either goes on, and the second goes on only with the first in the middle of its commit.
+  const seen = Promise.withResolvers(), committing = Promise.withResolvers();
+  let looked = 0, inside = 0, most = 0, commits = 0;
+  const look = files[at], rename = files.rename;
+  const mocks = [t.mock.method(files, at, async (path, ...rest) => {
+    const result = await look(path, ...rest);
+    if (path !== f.lock || ++looked > 2) return result;
+    if (looked === 2) { seen.resolve(); await committing.promise; } else await seen.promise;
+    return result;
+  }), t.mock.method(files, 'rename', async (from, to) => {
+    if (to !== f.target) return rename(from, to);
+    commits++;
+    most = Math.max(most, ++inside);
+    committing.resolve();
+    await delay(200);
+    await rename(from, to);
+    inside--;
+  })];
+  syncBuiltinESMExports();
+  t.after(() => { for (const { mock } of mocks) mock.restore(); syncBuiltinESMExports(); });
+  const results = await Promise.all(auths.map((auth, i) =>
+    auth.commitCredential({ expectedRevision: firsts[i].revision, data: encoded(token('new' + i)) })));
+  assert.deepEqual([commits, most], [1, 1]);
+  assert.deepEqual(results.map(({ result }) => result).sort(), ['committed', 'conflict']);
+  assert.deepEqual(await f.read(), { ...other, ...token('new' + results.findIndex(({ result }) => result === 'committed')) });
+  assert.deepEqual(await readdir(f.directory), ['.credentials.json']);
+});
+
+test('a lock abandoned by its age alone, its holder there, is waited for; one taken over meanwhile is not its former holder\'s to release', async t => {
+  onLinux(t);
+  const f = await login(), auth = f.auth(), { revision } = await auth.readCredential();
+  const commit = signal => auth.commitCredential({ expectedRevision: revision, data: encoded(token('two')) }, signal);
+  const theirs = join(f.lock, 'holder-theirs'), old = new Date(Date.now() - 16_000);
+  await mkdir(f.lock);
+  await writeFile(theirs, '');
+  await utimes(f.lock, old, old);
+  await assert.rejects(commit(AbortSignal.timeout(150)));
+  assert.deepEqual(await readdir(f.directory), ['.credentials.json', '.storage-write.lock']);
+  assert.deepEqual(await readdir(f.lock), ['holder-theirs']);
+
+  await rm(f.lock, { recursive: true });
+  const { rename } = files;
+  const taken = t.mock.method(files, 'rename', async (from, to) => {
+    await rename(from, to);
+    if (to !== f.target) return;
+    const [mine] = await readdir(f.lock);
+    await rm(join(f.lock, mine));
+    await writeFile(theirs, '');
+  });
+  syncBuiltinESMExports();
+  t.after(() => { taken.mock.restore(); syncBuiltinESMExports(); });
+  assert.equal((await commit()).result, 'committed');
+  assert.deepEqual(await readdir(f.lock), ['holder-theirs']);
+});
+
+for (const [name, operation, abandoned, result] of [
+  ['the look after its holder is written fails', 'readdir', false, 'EIO'],
+  ['its staging directory cannot be removed', 'rm', false, 'committed'],
+  ['it was taken over and its staging directory cannot be removed', 'rm', true, 'committed'],
+]) test(`a lock is released though ${name}`, async t => {
+  onLinux(t);
+  const f = await login(), auth = f.auth(), old = new Date(Date.now() - 16_000);
+  const commit = async accessToken => auth.commitCredential({ expectedRevision: (await auth.readCredential()).revision, data: encoded(token(accessToken)) });
+  if (abandoned) await mkdir(f.lock).then(() => utimes(f.lock, old, old));
+  const original = files[operation];
+  let failed = 0;
+  const failing = t.mock.method(files, operation, async (path, ...rest) => {
+    if (!path.startsWith(f.lock)) return original(path, ...rest);
+    failed++;
+    throw Object.assign(new Error('injected'), { code: 'EIO' });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { failing.mock.restore(); syncBuiltinESMExports(); });
+  assert.equal(await commit('two').then(({ result }) => result, error => error.code), result);
+  assert.equal(failed, 1);
+  failing.mock.restore();
+  syncBuiltinESMExports();
+  await assert.rejects(stat(f.lock), { code: 'ENOENT' });
+  assert.equal((await commit('three')).result, 'committed');
+});
+
+// A run that, its input ended, takes `ms` to write a refreshed login back and says what came of it; one told to stop says so.
+const refreshing = ms => `
+  const { Socket } = await import('node:net');
+  const { createInterface } = await import('node:readline');
+  const channel = new Socket({ fd: 4 }), send = message => channel.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+  let revision;
+  createInterface({ input: channel }).on('line', line => {
+    const { id, method, result, error } = JSON.parse(line);
+    if (method === 'stop') { console.log('stopped'); process.exit(0); }
+    if (id === 1) { revision = result.revision; send({ method: 'state', params: { phase: 'running' } }); }
+    if (id === 2) { console.log(error ? 'failed' : result.result); process.exit(0); }
+  });
+  send({ method: 'readiness', params: { installed: true } });
+  send({ id: 1, method: 'credential.read', params: { id: 'login', version: 'v1' } });
+  process.stdin.resume().on('end', () => setTimeout(() => send({ id: 2, method: 'credential.commit', params: { id: 'login', version: 'v1',
+    expectedRevision: revision, data: ${JSON.stringify(encoded(token('refreshed')))} } }), ${ms}));`;
+
+test('a native login refreshed as its run is told to end is written back within 3 s; killed, or told again, it stops at once', { timeout: 60_000 }, async t => {
+  onLinux(t);
+  // The window passes only as the test says, however loaded the machine.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = await login(), home = await scratch();
+  const started = async ms => {
+    const runner = await fakeRunner({ run: refreshing(ms) }), running = Promise.withResolvers();
+    const child = lendProcess({ command: '/sdk/claude', args: [], env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: f.directory } },
+      { ...linux, manifest: runner.manifest, directory: home, home, callback: 'http://127.0.0.1:9', onRunning: running.resolve });
+    let said = '';
+    child.stdout.on('data', chunk => { said += chunk; });
+    const exited = once(child, 'exit');
+    await running.promise;
+    return { child, said: () => said, async ended() { await exited; return said.trim(); } };
+  };
+  const quick = await started(500);
+  assert.equal(quick.child.kill('SIGTERM'), true);
+  assert.equal(quick.child.killed, true);
+  assert.equal(await quick.ended(), 'committed');
+  assert.deepEqual(await f.read(), { ...other, ...token('refreshed') });
+
+  const [slow, killed, twice] = await Promise.all([started(60_000), started(60_000), started(60_000)]);
+  killed.child.kill('SIGKILL');
+  twice.child.kill();
+  twice.child.kill();
+  assert.deepEqual(await Promise.all([killed.ended(), twice.ended()]), ['stopped', 'stopped']);
+  slow.child.kill();
+  t.mock.timers.tick(2999);
+  await once(AbortSignal.timeout(200), 'abort');
+  assert.equal(slow.said(), '');
+  t.mock.timers.tick(1);
+  assert.equal(await slow.ended(), 'stopped');
+});
+
+test('the isolated entry takes the setting it is started with, and says why Nocturne refuses', { timeout: 60_000 }, async t => {
+  const entry = fileURLToPath(new URL('../../../plugins/claude/agent/isolated-entry.mjs', import.meta.url)), home = await scratch();
+  const child = spawn(process.execPath, [entry], { stdio: ['pipe', 'pipe', 'inherit'], env: { PATH: '/usr/bin:/bin', HOME: home, ...KEY,
+    CODA_PLUGIN_STATE: home, CODA_ISOLATED_DIR: join(home, 'session'), CODA_ISOLATED_MCP: 'http://127.0.0.1:9',
+    CODA_PLUGIN_SETTINGS: JSON.stringify(SETTING), CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp]) } });
+  t.after(() => child.kill());
+  let said = '';
+  child.stdout.on('data', chunk => { said += chunk; });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/project', mcpServers: [] } }) + '\n');
+  await t.waitFor(() => assert.ok(said.includes('\n')), { timeout: 30_000 });
+  const { id, error } = JSON.parse(said.split('\n')[0]);
+  assert.deepEqual([id, error], [1, { code: -32603, message: '出借机未安装 Nocturne 沙箱提供方', data: { reason: 'provider-missing' } }]);
+});
+
 test('what the lender keeps of a session changes only once it is written', async () => {
   const directory = await scratch(), id = randomUUID(), file = bindingPath(directory, id);
   const history = new SandboxHistory({ runner: '/nowhere', directory: join(directory, 'absent'), metadata: { ...nocturne } });
@@ -476,7 +754,7 @@ async function borrowing(t, { directory, runner, server, url, budget }) {
   const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
   const start = given => {
     const titles = [];
-    const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }),
+    const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne',
       borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
         initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given } } } }),
         layer: { ...linux, unready: (signal, binding) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory }),

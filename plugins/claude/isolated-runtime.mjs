@@ -1,4 +1,5 @@
-import { hasMcp, sandboxCatalog } from './agent/lend.mjs';
+import { sandboxCatalog } from './agent/lend.mjs';
+import { lendIsolation } from './agent/policy.mjs';
 import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,8 +10,10 @@ const unlimited = { from: 0, to: Number.MAX_SAFE_INTEGER, limit: Number.MAX_SAFE
 // Core also asks for the grant while a connection is active.
 const CATALOG_RETRY_MS = 30_000;
 const MAX_CATALOG_RETRY_MS = 10 * 60_000;
+const MAX_REASON = 200;
 
-export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+// `offered` is told each sandbox snapshot of Core's, `probeLayer` whether a session can run in one of them.
+export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, offered = () => {}, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
@@ -53,13 +56,14 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
   }
 
   // SDK discovery can finish before or after Core's sandbox contribution.
-  let latest = readiness, blocked, route, writes = Promise.resolve();
+  let latest = readiness, sandbox, writes = Promise.resolve();
   function update() {
     const write = () => {
-      const catalog = { ...latest.catalog };
-      if (route) catalog.reason = [catalog.reason, route].filter(Boolean).join('。');
-      if (blocked) Object.assign(catalog, { state: 'error', reason: blocked });
-      return publish(spec, { ...latest, installed: latest.installed && !blocked, catalog });
+      const catalog = { ...latest.catalog }, refused = sandbox && !sandbox.probing && !sandbox.supported;
+      if (sandbox?.probing) catalog.state = 'probing';
+      else if (sandbox?.supported) catalog.reason = [catalog.reason, 'Nocturne 就绪，借用经 Nocturne 运行'].filter(Boolean).join('。');
+      else if (refused) Object.assign(catalog, { state: 'error', reason: [...sandbox.message].slice(0, MAX_REASON).join('') });
+      return publish(spec, { ...latest, installed: latest.installed && !refused, catalog });
     };
     writes = writes.then(write, write);
     return writes;
@@ -80,20 +84,45 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
     await update();
     return credentials.state === 'ready' && catalog.state === 'ready';
   }
-  const { id, owner } = await publish(spec);
   const catalogStop = new AbortController();
   const { signal } = catalogStop;
-  const disposeCatalog = sandboxCatalog(coda, id, async candidates => {
-    if (signal.aborted) return;
-    const layer = await probeLayer(candidates, signal).catch(() => ({ message: '无法核对 Nocturne 制品' }));
-    if (signal.aborted) return;
-    const fallback = layer.fallback && hasMcp(candidates);
-    capabilities.isolation = layer.supported ? 'os-sandbox' : 'app-sealed';
-    blocked = layer.supported || fallback ? null : layer.message;
-    route = layer.supported ? 'Nocturne 就绪，借用经 Nocturne 运行'
-      : `Nocturne 未就绪（${layer.message}），借用走 app-sealed 隔离运行`;
-    await update();
-  });
+  // How the machine lends (`claude.lendIsolation`) as last told. `turn` ends with it, and with it whatever a probe begun
+  // before still answers.
+  let id, owner, isolation, turn = new AbortController(), withdraw, drained;
+  // Core probes the plugin again with its present candidates as the handler is registered.
+  function offer() {
+    const sandboxed = isolation === 'nocturne', live = AbortSignal.any([signal, turn.signal]);
+    drained = Promise.all([drained, withdraw?.()]);
+    withdraw = sandboxCatalog(coda, id, async candidates => {
+      if (live.aborted) return;
+      offered(candidates);
+      if (!sandboxed) return;
+      const layer = await probeLayer(candidates, live).catch(() => ({ message: '无法核对 Nocturne 制品' }));
+      if (live.aborted) return;
+      sandbox = layer;
+      await update();
+    });
+  }
+  async function follow(settings) {
+    const chosen = lendIsolation(settings);
+    if (chosen === isolation) return;
+    isolation = chosen;
+    turn.abort();
+    const mine = turn = new AbortController(), sandboxed = chosen === 'nocturne';
+    capabilities.isolation = sandboxed ? 'os-sandbox' : 'app-sealed';
+    sandbox = sandboxed ? { probing: true } : undefined;
+    // The first publication says it.
+    if (!id) return;
+    try { await update(); }
+    finally { if (turn === mine && !signal.aborted) offer(); }
+  }
+  const subscription = coda.settings.onChange(settings => follow(settings).catch(() => console.error('Claude 出借隔离方式发布失败')));
+  const settings = await coda.settings.get();
+  // A change told meanwhile is the later one.
+  if (!isolation) await follow(settings);
+  ({ id, owner } = await publish(spec));
+  offer();
+  await update();
   let discovery, timer, nextGrantProbeAt = 0;
   function probeCatalog(fromGrant = false) {
     if (!native || !discoverCatalog || signal.aborted || discovery) return;
@@ -198,10 +227,11 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
   probeCatalog();
   return () => {
     catalogStop.abort();
+    subscription.dispose();
     clearTimeout(timer);
     forget.dispose();
     revoke.dispose();
     admission.dispose();
-    return Promise.all([discovery, disposeCatalog()]);
+    return Promise.all([discovery, drained, withdraw()]);
   };
 }

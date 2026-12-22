@@ -28,7 +28,7 @@ import { chosenServices, listedModels, serviceReference, serviceSettings } from 
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
 import { permissionRequest, safetyReturn } from './permissions.mjs';
-import { agentPolicy } from './policy.mjs';
+import { agentPolicy, givenIsolation } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
 import { elicitationForm, questionForm } from './questions.mjs';
 import { ClaudeWaits } from './waits.mjs';
@@ -81,6 +81,7 @@ const takenIn = m => m.user_message_uuids ?? (m.user_message_uuid ? [m.user_mess
 const conversing = m => !m.parent_tool_use_id && m.type === 'user'
   && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')));
 const failure = (message, code = -32603, data) => new RequestError(code, message, data);
+const mismatch = (began, now) => failure(`这个会话在「${began}」中建立，当前出借隔离方式为「${now}」，请在出借机切回「${began}」后恢复`, undefined, { reason: 'isolation-mismatch' });
 // A request for a session not running, with why (what ended it, `endReason`).
 const notRunning = reason => failure(`Claude 会话未在运行${reason ? `：${reason}` : ''}`, -32001);
 // An input refused before it went into the native session: nothing ran it, so Coda may send it again (docs/agent-protocol.md
@@ -157,9 +158,9 @@ export const retryBudget = (env, fallback) => {
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
   // told of the main thread's cache, and of its wakeups' times, is read by. `titleWaitMs`: how long a borrowed session's answer waits
-  // for its title (titles.mjs settleTitle).
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout, titleWaitMs = TITLE_WAIT_MS }) {
-    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded, titleWaitMs });
+  // for its title (titles.mjs settleTitle). `isolation`: how this machine lends (policy.mjs lendIsolation).
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout, titleWaitMs = TITLE_WAIT_MS, isolation = givenIsolation(env) }) {
+    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded, titleWaitMs, isolation });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
@@ -396,19 +397,23 @@ export class ClaudeSession {
   hasHistory(id) {
     return this.sandbox ? this.sandbox.exists(id, this.cwd) : this.sdk.getSessionInfo(id, { dir: this.cwd });
   }
+  // By this machine's setting alone: neither way stands in for the other, and a session goes on only the way it began.
   async chooseLayer(facts, resume) {
     const { linux } = this.borrowed.layer, file = resume && bindingPath(this.borrowed.directory, resume);
     const binding = resume && await readBinding(file);
-    if (resume && !binding && await this.sdk.getSessionInfo(resume, { dir: this.cwd })) return;
+    const sealed = resume && !binding && await this.sdk.getSessionInfo(resume, { dir: this.cwd });
     // A history in the Linux sandbox is not readable here: the binding alone says where the session began.
-    const kept = resume && !(linux && binding) && await this.sdk.getSessionInfo(resume);
+    const kept = resume && !sealed && !(linux && binding) && await this.sdk.getSessionInfo(resume);
+    if (this.isolation !== 'nocturne') {
+      if (binding || kept) throw mismatch('Nocturne 系统沙箱', '内置 MCP');
+      return;
+    }
+    if (sealed) throw mismatch('内置 MCP', 'Nocturne 系统沙箱');
     const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined));
-    const result = selected.supported && !facts?.root ? { fallback: !linux, message: '项目机没有给出工作区' } : selected;
+    const result = selected.supported && !facts?.root ? { code: 'workspace-missing', message: '项目机没有给出工作区' } : selected;
     if (!result.supported) {
       const data = typeof result.code === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(result.code) ? { reason: result.code } : undefined;
-      if (binding || kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}`, undefined, data);
-      if (!result.fallback) throw failure(result.message, undefined, data);
-      return process.stderr.write(`Claude 借用走 app-sealed 隔离运行：${result.message}\n`);
+      throw failure(binding || kept ? `这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}` : result.message, undefined, data);
     }
     this.layer = result;
     this.lent = true;

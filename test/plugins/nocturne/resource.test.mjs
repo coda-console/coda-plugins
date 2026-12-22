@@ -4,7 +4,6 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import sandbox from '@coda-console/protocol/schemas/protocol/v1/agent-sandbox.json' with { type: 'json' };
 import resource from '@coda-console/protocol/schemas/protocol/v1/resource.json' with { type: 'json' };
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -16,10 +15,11 @@ const act = { action: 'recheck', args: {} };
 
 const initCheck = (setupRequirements, reasonCode) => ({ schema: 'nocturne-lend-init-check@1', setupRequirements, reasonCode });
 const optional = { item: 'hidepid', state: 'missing' };
-const enable = value => ({ 'nocturne.linuxEnabled': value });
 const complete = initCheck([{ item: 'dedicated-uid', state: 'present' }, optional]);
 
-// 在不同 CI 机器上都走一遍正式开放平台和未开放平台的启动默认值。
+const selfcheck = hvf => ({ schema: 'nocturne-selfcheck@1', engines: { hvf } });
+
+// 在不同 CI 机器上都走一遍 darwin 与 linux 两条探测路径。
 async function load(platform) {
   const { platform: os, arch } = process;
   const set = (platform, arch) => Object.defineProperties(process, { platform: { value: platform }, arch: { value: arch } });
@@ -29,7 +29,7 @@ async function load(platform) {
   } finally { set(os, arch); }
 }
 
-function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false, settings } = {}) {
+function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false, engine = selfcheck({ available: true }), engineCommand } = {}) {
   const temp = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const name = platform === linux ? '@coda-console/nocturne-linux-x64' : pkg;
@@ -43,7 +43,7 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   write(join(dir, 'package.json'), { name, version: packageVersion });
   const output = { schema: 'nocturne-lend-version@1', version: '911e471', protocols: ['lend@1'], features: ['workspace'], ...version };
   const files = ['nocturne-lend', 'nocturne'].map(name => {
-    const body = name === 'nocturne' ? 'exit 1' : command ?? `case "$*" in
+    const body = name === 'nocturne' ? engineCommand ?? `[ "$*" = "selfcheck --json" ] && printf '%s\\n' '${JSON.stringify(engine)}'` : command ?? `case "$*" in
       "init --check --json") ${initCommand ?? `cat "${checkFile}"`} ;;
       "version --json") printf '%s\\n' '${JSON.stringify(output)}' ;;
       *) exit 1 ;;
@@ -62,7 +62,7 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   chmodSync(join(protectedRoot, 'manifest.json'), 0o644);
   const item = { package: name, version: packageVersion, manifestSha256: digest(readFileSync(join(dir, 'manifest.json'))) };
   write(join(root, 'artifacts.json'), { schema: 'nocturne-artifacts@1', platforms: unsupported ? {} : { [platform]: item } });
-  const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource], settings });
+  const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource] });
   t.after(() => host.close());
   const get = async kind => {
     const entries = await host.coda.list(kind);
@@ -74,7 +74,6 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
     host, root, dir, log, temp, item, checkFile, protectedRoot,
     start: async () => {
       const plugin = await load(platform);
-      t.after(() => plugin.deactivate());
       await plugin.activate(host.coda, { protectedRoot });
     },
     sandbox: () => get(sandbox.name), resource: () => get(resource.name),
@@ -85,7 +84,7 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   };
 }
 
-test('首次激活在 darwin/arm64 默认放行，按双协议写入沙箱与资源', async t => {
+test('darwin/arm64 引擎自检通过即就绪，按双协议写入沙箱与资源', async t => {
   const f = fixture(t);
   await f.start();
   const { spec, status } = await f.sandbox();
@@ -105,10 +104,10 @@ test('首次激活在 darwin/arm64 默认放行，按双协议写入沙箱与资
       ],
     }],
   });
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nnocturne selfcheck --json\n');
 });
 
-test('Linux 默认不放行，兼容 files，特性过滤去重后最多 64 个', async t => {
+test('Linux 预检通过直接就绪，兼容 files，特性过滤去重后最多 64 个', async t => {
   const names = Array.from({ length: 65 }, (_, i) => 'feature-' + i);
   const f = fixture(t, {
     platform: 'linux/x64', version: { features: ['Bad', '', 'a'.repeat(65), 3, 'feature-0', ...names] },
@@ -116,22 +115,22 @@ test('Linux 默认不放行，兼容 files，特性过滤去重后最多 64 个'
   });
   await f.start();
   const { spec, status } = await f.sandbox();
-  assert.equal(status.enabled, false);
-  assert.equal(status.reasonCode, 'not-enabled');
+  assert.equal(status.enabled, true);
+  assert.equal(status.state, 'ready');
   assert.equal(spec.isolation, 'process-sandbox');
   assert.deepEqual(spec.features, names.slice(0, 64));
   assert.equal((await f.resource()).spec.resources[0].values.at(-2).value, '未知');
 });
 
-test('Linux 初始化冲突优先于默认未放行，复检保持设置值和可选项', async t => {
+test('Linux 初始化冲突报 needs-setup，处理后复检即就绪', async t => {
   const setupRequirements = [
     optional, { item: 'dedicated-uid', state: 'missing' }, { item: 'cgroup-v2-delegation', state: 'conflict' },
     ...['apparmor-profile', 'fuse', 'service-unit'].map(item => ({ item, state: 'present' })),
   ];
-  const f = fixture(t, { platform: linux, init: initCheck(setupRequirements, 'not-enabled') });
+  const f = fixture(t, { platform: linux, init: initCheck(setupRequirements, 'unknown') });
   await f.start();
   const { status } = await f.sandbox();
-  assert.equal(status.enabled, false);
+  assert.equal(status.enabled, true);
   assert.equal(status.state, 'needs-setup');
   assert.equal(status.reasonCode, 'limits-unavailable');
   assert.match(status.message, /冲突/);
@@ -145,19 +144,13 @@ test('Linux 初始化冲突优先于默认未放行，复检保持设置值和�
   assert.match(card.values.at(-1).value, /本机管理员.*sudo nocturne-lend init.*重新检查/);
 
   write(f.checkFile, complete);
-  for (const enabled of [false, true]) {
-    await f.host.setSettings(enable(enabled));
-    await f.host.settled();
-    const result = await f.call(sandbox);
-    assert.deepEqual(result, (await f.sandbox()).status);
-    assert.deepEqual(result, {
-      enabled, checkedAt: result.checkedAt, state: enabled ? 'ready' : 'unavailable',
-      setupRequirements: complete.setupRequirements,
-      ...(!enabled && { reasonCode: 'not-enabled', message: '本机尚未放行' }),
-    });
-    assert.equal((await f.resource()).spec.resources[1].values.length, 2);
-  }
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n'.repeat(5));
+  const result = await f.call(sandbox);
+  assert.deepEqual(result, (await f.sandbox()).status);
+  assert.deepEqual(result, {
+    enabled: true, state: 'ready', checkedAt: result.checkedAt, setupRequirements: complete.setupRequirements,
+  });
+  assert.equal((await f.resource()).spec.resources[1].values.length, 2);
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n'.repeat(2));
 });
 
 test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t => {
@@ -175,11 +168,11 @@ test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t =
   assert.equal(result.reasonCode, 'identity-unavailable');
 
   write(f.checkFile, initCheck([hidepid]));
-  assert.equal((await f.call(sandbox)).reasonCode, 'not-enabled');
+  assert.equal((await f.call(sandbox)).state, 'ready');
 });
 
-test('Linux 已放行仍报告冲突，优先用合法原因码，否则按阻塞项映射', async t => {
-  const f = fixture(t, { platform: linux, settings: enable(true) });
+test('Linux 冲突优先用合法原因码，否则按阻塞项映射', async t => {
+  const f = fixture(t, { platform: linux });
   await f.start();
   for (const [item, expected, reason = 'unknown'] of [
     ['fuse', 'userns-unavailable', 'userns-unavailable'], ['fuse', 'fuse-unavailable'],
@@ -206,11 +199,11 @@ for (const [label, options, expected = 'probe-failed'] of [
   ['未知项', { init: initCheck([{ ...optional, item: 'other' }]) }],
   ['未知状态', { init: initCheck([{ ...optional, state: 'other' }]) }],
   ['额外属性', { init: initCheck([{ ...optional, detail: 'private-detail' }]) }],
-]) test(`Linux 预检${label}：硬失败优先于未放行`, async t => {
+]) test(`Linux 预检${label}：报硬失败`, async t => {
   const f = fixture(t, { platform: linux, ...options });
   await f.start();
   const { status } = await f.sandbox();
-  assert.equal(status.enabled, false);
+  assert.equal(status.enabled, true);
   assert.equal(status.state, 'unavailable');
   assert.equal(status.reasonCode, expected);
   assert.doesNotMatch(status.message, /private-detail/);
@@ -218,91 +211,36 @@ for (const [label, options, expected = 'probe-failed'] of [
   assert.equal((await f.resource()).spec.resources.length, 1);
 });
 
-test('Linux 放行只由本机设置决定，随改随刷新，不沿用记录里的旧放行位', async t => {
-  const f = fixture(t, { platform: linux });
+for (const [reason, message] of [
+  ['not-built', 'Nocturne 制品不含所需引擎'], ['hypervisor-unsupported', '本机不支持 Hypervisor'],
+  ['entitlement-missing', 'Nocturne 制品缺少 Hypervisor 授权'], ['hypervisor-unavailable', 'Nocturne 的 HVF 不可用'],
+  ['private-detail', 'Nocturne 的 HVF 不可用'],
+]) test(`darwin HVF 不可用（${reason}）：报 sandbox-unavailable 与固定短文`, async t => {
+  const f = fixture(t, { engine: selfcheck({ available: false, reason, detail: 'private-detail' }) });
   await f.start();
-  const { id, status: { enabled, reasonCode } } = await f.sandbox();
-  assert.deepEqual({ enabled, reasonCode }, { enabled: false, reasonCode: 'not-enabled' });
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n');
-  for (const value of [true, false, 'true']) {
-    await f.host.setSettings(enable(value));
-    await f.host.settled();
-    const { status } = await f.sandbox();
-    const expected = value === true ? { enabled: true, state: 'ready' } : { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' };
-    assert.deepEqual({ enabled: status.enabled, state: status.state, ...(status.reasonCode && { reasonCode: status.reasonCode }) }, expected);
-    f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = value !== true; });
-    assert.equal((await f.call(sandbox)).enabled, value === true);
-  }
+  const { status } = await f.sandbox();
+  assert.deepEqual(status, {
+    enabled: true, state: 'unavailable', reasonCode: 'sandbox-unavailable', message, checkedAt: status.checkedAt,
+  });
+  assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, message);
 });
 
-test('激活期间改动设置排在首轮之后生效，停用或再次激活后旧订阅不再触发', async t => {
-  const f = fixture(t, { platform: linux });
-  const { put } = f.host.coda;
-  let changing;
-  f.host.coda.put = async (ref, value) => {
-    changing ??= f.host.setSettings(enable(true));
-    return put(ref, value);
-  };
+for (const [label, options, reason = 'probe-failed'] of [
+  ['被 SIGKILL 强杀', { engineCommand: 'kill -9 $$' }, 'artifact-invalid'],
+  ['退出 137', { engineCommand: 'exit 137' }, 'artifact-invalid'],
+  ['退出非零', { engineCommand: 'echo private-detail >&2; exit 1' }],
+  ['输出非 JSON', { engineCommand: 'echo private-detail' }],
+  ['报告为 null', { engine: null }],
+  ['schema 不符', { engine: { ...selfcheck({ available: true }), schema: 'other' } }],
+  ['缺少 hvf', { engine: selfcheck() }],
+  ['available 不是布尔值', { engine: selfcheck({ available: 'true' }) }],
+]) test(`darwin 引擎自检${label}：${reason}，保留已核验的制品`, async t => {
+  const f = fixture(t, options);
   await f.start();
-  await changing;
-  await f.host.settled();
-  assert.equal((await f.sandbox()).status.state, 'ready');
-
-  const calls = readFileSync(f.log, 'utf8');
-  await fixture(t, { platform: linux }).start();
-  await f.host.setSettings(enable(false));
-  await f.host.settled();
-  assert.equal(readFileSync(f.log, 'utf8'), calls);
-
-  const g = fixture(t, { platform: linux });
-  await g.start();
-  (await load(linux)).deactivate();
-  await g.host.setSettings(enable(true));
-  await g.host.settled();
-  assert.equal((await g.sandbox()).status.enabled, false);
-});
-
-// 预检程序旁有 .hold 文件时一直挂起。
-const held = { platform: linux, initCommand: 'while [ -e "$0.hold" ]; do sleep 0.02; done; cat "${0%/*}/../init.json"' };
-const probing = async (f, count) => {
-  while (!existsSync(f.log) || readFileSync(f.log, 'utf8').split('init --check').length <= count) await sleep(10);
-};
-
-test('探测挂起期间改动设置，立即按最近结果更新两条记录，探测完成后仍以最新设置为准', async t => {
-  const f = fixture(t, { ...held, settings: enable(true) }), hold = join(f.protectedRoot, 'nocturne-lend.hold');
-  await f.start();
-  const { checkedAt } = (await f.sandbox()).status;
-  writeFileSync(hold, '');
-  const pending = f.call(sandbox);
-  await probing(f, 2);
-  for (const enabled of [false, true, false]) {
-    await f.host.setSettings(enable(enabled));
-    const { status } = await f.sandbox();
-    assert.deepEqual([status.enabled, status.state, status.checkedAt], [enabled, enabled ? 'ready' : 'unavailable', checkedAt]);
-    assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, enabled ? '已就绪' : '本机尚未放行');
-  }
-  assert.equal(readFileSync(f.log, 'utf8').split('init --check').length, 3);
-  rmSync(hold);
-  assert.equal((await pending).enabled, false);
-  await f.host.settled();
-  assert.equal((await f.sandbox()).status.reasonCode, 'not-enabled');
-});
-
-test('首次探测挂起期间改动设置，首次写回即用最新值', async t => {
-  const f = fixture(t, held), hold = join(f.protectedRoot, 'nocturne-lend.hold'), { put } = f.host.coda, written = [];
-  f.host.coda.put = async (ref, value) => {
-    if (ref.kind === sandbox.name) written.push(value.status.enabled);
-    return put(ref, value);
-  };
-  writeFileSync(hold, '');
-  const started = f.start();
-  await probing(f, 1);
-  await f.host.setSettings(enable(true));
-  assert.deepEqual(written, []);
-  rmSync(hold);
-  await started;
-  await f.host.settled();
-  assert.deepEqual(written, [true, true]);
+  const { spec, status } = await f.sandbox();
+  assert.deepEqual([status.enabled, status.state, status.reasonCode], [true, 'unavailable', reason]);
+  assert.doesNotMatch(status.message, /private-detail|\n/);
+  assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
 });
 
 const swap = path => { renameSync(path, path + '.real'); symlinkSync(path + '.real', path); };
@@ -325,39 +263,28 @@ for (const [label, change, [state, reasonCode, message]] of [
   ['nocturne 不可执行', inside('nocturne', path => chmodSync(path, 0o644)), unsafe],
   ...['nocturne', 'nocturne-lend'].map(name => [`${name} 大小被改`, inside(name, path => writeFileSync(path, '\n', { flag: 'a' })), corrupt]),
   ['nocturne-lend 等长篡改', inside('nocturne-lend', path => writeFileSync(path, readFileSync(path, 'utf8').replace('exit 1', 'exit 0'))), corrupt],
-]) test(`Linux 受保护目录${label}：不执行其中程序，放行与否状态一致`, async t => {
+]) test(`Linux 受保护目录${label}：不执行其中程序`, async t => {
   const f = fixture(t, { platform: linux });
   change(f);
   await f.start();
-  for (const enabled of [false, true]) {
-    await f.host.setSettings(enable(enabled));
-    await f.host.settled();
-    const { spec, status } = await f.sandbox();
-    assert.deepEqual([status.enabled, status.state, status.reasonCode], [enabled, state, reasonCode]);
-    assert.match(status.message, message);
-    assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
-  }
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n'.repeat(3));
+  const { spec, status } = await f.sandbox();
+  assert.deepEqual([status.enabled, status.state, status.reasonCode], [true, state, reasonCode]);
+  assert.match(status.message, message);
+  assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
 });
 
-test('两种重新检查都读取并保留已有放行位，同步更新资源页', async t => {
+test('两种重新检查都重新探测并同步更新资源页', async t => {
   const f = fixture(t);
   await f.start();
-  const { id } = await f.sandbox();
   for (const protocol of [sandbox, resource]) {
-    for (const enabled of [false, true]) {
-      f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = enabled; });
-      const result = protocol === sandbox ? await f.call(sandbox) : await f.call(resource, act, { machine: TEST_OWNER });
-      const { status } = await f.sandbox();
-      assert.deepEqual(result, protocol === sandbox ? status : {});
-      assert.deepEqual(status, {
-        enabled, checkedAt: status.checkedAt, state: enabled ? 'ready' : 'unavailable',
-        ...(!enabled && { reasonCode: 'not-enabled', message: '本机尚未放行' }),
-      });
-      assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, enabled ? '已就绪' : '本机尚未放行');
-    }
+    const result = protocol === sandbox ? await f.call(sandbox) : await f.call(resource, act, { machine: TEST_OWNER });
+    const { status } = await f.sandbox();
+    assert.deepEqual(result, protocol === sandbox ? status : {});
+    assert.deepEqual(status, { enabled: true, state: 'ready', checkedAt: status.checkedAt });
+    assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, '已就绪');
   }
-  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 5);
+  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 6);
 });
 
 test('资源操作拒绝其他目标、非法动作和非本机调用', async t => {
@@ -367,7 +294,7 @@ test('资源操作拒绝其他目标、非法动作和非本机调用', async t 
   await assert.rejects(f.call(resource, { ...act, action: 'other' }), /无效/);
   for (const caller of [{ local: false }, { device: 'other' }, { machine: 'other' }])
     await assert.rejects(f.call(resource, act, caller), /本机/);
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nnocturne selfcheck --json\n');
 });
 
 test('并发操作等上轮两条记录写完才重新探测', async t => {
@@ -388,7 +315,7 @@ test('并发操作等上轮两条记录写完才重新探测', async t => {
   assert.deepEqual(writes, [sandbox.name, resource.name, sandbox.name, resource.name]);
   assert.equal((await f.sandbox()).status.reasonCode, 'artifact-invalid');
   assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, 'Nocturne 制品校验失败');
-  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 2);
+  assert.equal(readFileSync(f.log, 'utf8').trim().split('\n').length, 4);
 });
 
 function escape(f, path) {
