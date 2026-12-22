@@ -57,6 +57,22 @@ test('with the plugin\'s state directory, a service that cannot list now lists a
   assert.deepEqual(await listedModels([service], state), []);
 });
 
+test('a model has the window its service reports, a positive integer, and keeps it as last listed', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'coda-claude-window-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const service = { ref: 'space/s-magpie', title: 'Magpie', url: 'http://127.0.0.1:1' };
+  const data = [{ id: 'reported', context_length: 131072 }, { id: 'unsaid' }, ...[0, -1, 1.5, '200000', null].map(context_length => ({ id: `bad ${context_length}`, context_length }))];
+  const windows = models => models.map(model => model.contextWindow);
+  const expected = [131072, ...Array(6).fill(undefined)];
+  const listed = await serviceModels(service, async () => Response.json({ data }), state);
+  assert.deepEqual(windows(listed), expected);
+  assert.deepEqual(listed.map(model => 'contextWindow' in model), [true, ...Array(6).fill(false)]);
+  assert.deepEqual(windows(await listedModels([service], state)), expected);
+  // A list kept before services reported windows.
+  await writeFile(join(state, 'service-models', 'space.s-magpie.json'), JSON.stringify([{ id: 'reported' }]));
+  assert.deepEqual(windows(await listedModels([service], state)), [undefined]);
+});
+
 test('a session on a service\'s model runs Claude Code with the service as its API and that model for every role, none of the machine\'s credentials with it', () => {
   const cleared = { ANTHROPIC_API_KEY: '', ANTHROPIC_CUSTOM_HEADERS: '', CLAUDE_CODE_OAUTH_TOKEN: '', CLAUDE_CODE_OAUTH_REFRESH_TOKEN: '', CLAUDE_CODE_OAUTH_SCOPES: '',
     CLAUDE_CODE_USE_BEDROCK: '', CLAUDE_CODE_USE_VERTEX: '', CLAUDE_CODE_USE_FOUNDRY: '' };

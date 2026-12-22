@@ -123,7 +123,7 @@ test('agents given whole by a file are read as OpenCode reads a file reference, 
   assert.deepEqual(Object.keys(JSON.parse(whole[/^\{env:([^}]+)\}$/.exec(whole.OPENCODE_CONFIG_CONTENT)[1]]).agents), ids);
   // It goes on to the native plugin as any other config does.
   const piped = JSON.parse(shellEnvironment(modeEnvironment({ OPENCODE_CONFIG_CONTENT: `{"agents":{file:${file}}}` }, root), '/tmp/events.sock', root).OPENCODE_CONFIG_CONTENT);
-  assert.deepEqual([Object.keys(piped.agents), piped.plugins.length], [ids, 1]);
+  assert.deepEqual([Object.keys(piped.agents), piped.plugins.length], [ids, 2]);
 });
 
 test('an agents file that OpenCode could not read as an object is refused, not passed on', t => {
@@ -147,7 +147,7 @@ test('they come with the model services\' providers and the native plugin, none 
   const config = JSON.parse(result.OPENCODE_CONFIG_CONTENT);
   assert.deepEqual(Object.keys(config.provider), ['coda-magpie.openai']);
   assert.equal(config.plugins[0], 'user-plugin');
-  assert.equal(config.plugins[1].options.socket, '/tmp/events.sock');
+  assert.equal(config.plugins.at(-1).options.socket, '/tmp/events.sock');
   assert.deepEqual(Object.keys(config.agents), ['mine', ...ids]);
 });
 

@@ -1,6 +1,6 @@
 # OpenCode
 
-OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪后台命令。
+OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停止后台命令。
 
 清单的 `modes` 登记 Coda 的四档权限：`safe` 是 `["coda-safe"]`，`manual` 是 `coda-manual`，`auto` 是 `coda-auto`，`full` 是 `coda-full`，`default` 是 `auto`；选了 Agent 的「OpenCode 默认」（`unset`）就沿用运行机的默认模式与配置。需要 OpenCode 2.1.4 及以上（核对过 2.1.4 与 2.4.3）。
 
@@ -29,6 +29,18 @@ OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪后台
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）以 OpenCode 确认过的当前模型为准，不看 Coda 发过什么设置请求：入口从 OpenCode 的答复里读各会话 `model` 选项的当前值——`session/new`、`session/load`、`session/set_config_option` 答复里的 `configOptions`，以及它自己发的 `config_option_update`；所以会话一打开就选在服务的模型上（Coda 不再发设置请求）也认得，设置被拒绝时保持原来的。`session/prompt` 发出时就定下这一轮的身份，结算用定下的，不用结算时刻的。选的是所选模型服务里的模型（值是 `<provider ID>/<模型 ID>`）时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（去掉 provider 前缀的裸模型 ID）；地址不是这个形状，或选的是 OpenCode 自己的模型，两者都不带。OpenCode 的回执没有上游实际型号，不报 `served`。Coda 对真实会话不发 `session/close`、`session/delete`（只对只读的探测会话发，先 delete 再 close），会话随进程结束；入口收到这两个请求时也清掉该会话的记录。
 
 模型服务的上下文与输出上限由 `agent/providers.mjs` 的 `serviceProvider` 从 `/models` 读：上下文依次取 `context_length`、`context_window`、`max_model_len`、`max_input_tokens`（不读 `meta.n_ctx_train`：训练窗口不是实际服务窗口），输出依次取 `max_output_tokens`、`max_completion_tokens`、`max_tokens`、`max_output_length`，只认正的安全整数，前一个缺失或无效就看下一个。都没有时上下文取 128000、输出取 16384（不超过上下文的一半）；不用 32768 之类的小兜底，因为 OpenCode 在上下文不小于 32000 时固定保留 16000 token，会让自动整理几乎每轮触发。上限在 OpenCode 进程启动时写入，已运行的进程需重启后才生效。
+
+## 后台命令
+
+OpenCode 的 ACP 不报后台命令的生命周期，由随进程加载的原生插件 `runtime/server.mjs` 经私有 socket 转给入口，`agent/shells.mjs` 据此登记和结束后台任务。
+
+- 结案：命令已退出，且结果在用户正在进行的那一轮里送达模型（子会话里则是它正在进行的那次执行），送达时立即结案，不等这一轮结束。依据是结果入队与送达在同一次 `session.execution` 内；只看有没有未答复的 prompt 会误判，因为旧的 ACP 应答可能晚到。
+- 会话空闲时由结果唤醒的执行，任务保持 `handling` 到那次执行结束，免得 Coda 在两轮之间收掉进程。
+- 用户取消这一轮时结果还没送达，按命令自己的结果立即结案；OpenCode 到下一条用户消息才把它交给模型。
+- 停止：`_coda/wait/stop` 里 `shell:` 开头的任务由入口核对（属于这个会话、已登记、还在运行）后交给 OpenCode 停止，输出文件保留。OpenCode 会把「Cancelled」当作结果交给模型，可能因此唤醒会话，这是它的行为。5 秒内没有确认就回错误，可以再点。
+- 停止靠 `runtime-stop/server.mjs`：单独一个 Effect 写法的插件，在工具钩子里取 OpenCode 的内部服务 `@opencode/Job`（非公开接口，核对过 2.4.3）。取不到或它加载失败时，后台命令报为不可停止，跟踪与其他功能不受影响。OpenCode 升级后用 `OPENCODE_TEST_BINARY=<opencode 路径> node --test test/plugins/opencode/shells-native.test.mjs` 核对它还在不在。
+- 已知限制：停止后仍不退出的后代进程（忽略 SIGTERM，或自己换了进程组）不补杀。
+- 上下文压缩默认带上还在跑的后台命令：入口在 `OPENCODE_FLAGS` 里加 `compaction_jobs`。不写进内联配置的 `experimental`，是因为 OpenCode 只取最后一份带 `experimental` 的配置，整块生效、不按项合并，内联一写，用户配置文件里的其他实验项就全部失效。已经在 `OPENCODE_CONFIG_CONTENT` 的 `experimental.compaction_jobs` 或 `OPENCODE_FLAGS` 里设过（开或关）就不动。只在配置文件里写的 `false` 会被盖过，要关掉请设 `OPENCODE_FLAGS=-compaction_jobs`。
 
 ## OpenCode CLI
 

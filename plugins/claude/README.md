@@ -300,3 +300,10 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 - 用 Claude 自己的模型时不带 `service`，分项里 SDK 给了 `canonicalModel` 的报 `served`，只有 SDK 的键的仍是未分层的 `model` 标签。
 
 「模型服务」设置的行为见仓库根 README 的「模型服务」。
+
+### 模型服务的上下文窗口
+
+Claude Code 对不认识的模型按 100 万窗口算。服务列出的型号带 `context_length`（正整数）时，跑它的那个查询在进程环境里设 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，自动压缩与界面上的窗口随之按它算；没报或不合法的型号不设。这个值只在插件内部用，不报给 Coda。
+- 换模型服务上的模型或换回 Claude 自己的模型都另起查询，不带上一个模型的值。服务模型上报给界面的窗口取本次请求的那个模型：resume 过来的历史用量里还有别的模型。
+- 用户自己设的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 为准，优先级：`settings.json` 的 `env` ＞ 进程环境 ＞ 服务报的值。
+- 型号名被 Claude Code 认作 Claude 模型的（如 `claude-haiku-…`、`anthropic/claude-…`），它按自带的表算，不看这个变量（SDK 0.3.354 实测）。
