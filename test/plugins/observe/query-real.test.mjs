@@ -115,6 +115,7 @@ test('native owner report reaches real VM and native range reads it after recept
     plugin: { state: stateDir(t) }, spawn,
     settings: { get: async () => ({ 'observe.acceptRemote': true }), onChange(fn) { change = fn; return { dispose() {} }; } },
     handle(kind, op, fn) { handlers.set(op, fn); return { dispose() {} }; },
+    delete: async () => {},
     async put(ref, { spec }) {
       if (ref.kind === 'observe/inbox@1') published.push(spec.accepting);
       return { owner: 'machine-real' };

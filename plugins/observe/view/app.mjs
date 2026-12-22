@@ -106,6 +106,7 @@ function statusCard() {
   return h('section', { class: 'card' },
     h('div', { class: 'line' }, h('h2', {}, '状态'), h('span', { class: `badge ${tone}` }, text)),
     s.reason ? h('p', { class: `note ${tone}` }, s.reason) : null,
+    s.outage ? h('p', { class: 'note bad' }, `从 ${new Date(s.outage.since).toLocaleString('zh-CN', { hour12: false })} 起一直不可用，已 ${Math.floor((Date.now() - Date.parse(s.outage.since)) / 60_000)} 分钟`) : null,
     !s.ingest.ok && s.state === 'ready' ? h('p', { class: 'note warn' }, s.ingest.reason) : null,
     journal.failing ? h('p', { class: 'note warn' }, `${journal.failing.windows} 个窗口没核对成，会再试，查询里当不完整剔除。最近一条：${journal.failing.reason}`) : null,
     h('dl', { class: 'kv' },

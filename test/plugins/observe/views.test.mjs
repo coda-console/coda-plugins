@@ -15,6 +15,7 @@ function fakeCoda(t, { failPut = false } = {}) {
     plugin: { state: stateDir(t) }, spawn: fakeSpawn().spawn,
     settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
     handle: () => ({ dispose() {} }),
+    delete: async () => {},
     put: async () => { if (failPut) throw new Error('put 失败'); return { owner: 'machine-a', id: 'r1' }; },
     error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
     views: {

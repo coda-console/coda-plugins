@@ -33,7 +33,7 @@ test('the manifest defines observe/inbox@1 with a submit group that is not open 
   assert.equal(inbox.friendCapabilities, undefined);
   assert.deepEqual(inbox.resourceCapabilities, { 'submit-report': { title: '上报观测窗口', operations: ['report'] } });
   assert.deepEqual(MANIFEST.contributes.protocols[1].resourceCapabilities, { 'read-range': { title: '查询时间范围内的观测数据', operations: ['range'] } });
-  assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1', 'observe/query@1']);
+  assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1', 'observe/query@1', 'observe/outage@1']);
 });
 
 test('a window is journaled, written with producer and node labels, read back, and the completeness marker goes last on its own', async t => {

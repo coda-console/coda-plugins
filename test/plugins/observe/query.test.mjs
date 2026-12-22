@@ -268,6 +268,7 @@ test('Observe wires status, range and top-growth to the protocol, publishes the 
     plugin: { state: dir }, spawn: fake.spawn,
     settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
     handle: (kind, operation, fn) => { handlers.set(`${kind} ${operation}`, fn); return { dispose() {} }; },
+    delete: async () => {},
     put: async (ref, body) => { records.push([ref, body]); return { owner: 'machine-a', id: 'r1' }; },
     error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
   };
@@ -304,7 +305,7 @@ test('status lists a summary of every producer catalog (no enum values) and the 
 // 不带引擎和预算的 Observe：只测 status 的拼装。
 function statusOf(journal) {
   const observe = Object.create(Observe.prototype);
-  Object.assign(observe, { journal, status: () => ({ state: 'paused', reason: '已暂停入库：测试', since: 1, engine: { state: 'ready', version: '1.158.0' }, budget: { paused: true, reason: '状态目录触顶' } }), gate: () => ({ ok: false, reason: '已暂停入库：测试' }), health: () => ({}) });
+  Object.assign(observe, { journal, outage: { current: null }, status: () => ({ state: 'paused', reason: '已暂停入库：测试', since: 1, engine: { state: 'ready', version: '1.158.0' }, budget: { paused: true, reason: '状态目录触顶' } }), gate: () => ({ ok: false, reason: '已暂停入库：测试' }), health: () => ({}) });
   return observe.report();
 }
 
