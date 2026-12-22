@@ -4,6 +4,9 @@
 // notification delivered within the user's own turn needs no such wait: that turn keeps the process.
 // The native events are not documented, so under a version where they go by other names its background commands would go
 // untold; a command whose events do not come is reported failed on its own (below). Nothing is said of OpenCode's version.
+// While a foreground command runs, the end of what it has printed is said as the content of its call (shell-output.mjs).
+import { ShellOutputs } from './shell-output.mjs';
+
 const record = x => x && typeof x === 'object' && !Array.isArray(x);
 const id = x => typeof x === 'string' && x.length > 0 && x.length <= 180;
 const shellId = x => id(x) && /^sh_[A-Za-z0-9]+$/.test(x);
@@ -11,14 +14,32 @@ const cut = (x, n) => typeof x === 'string' ? x.slice(0, n) : undefined;
 
 export class OpenCodeShells {
   // `isChild(sessionId)`: a native child session, whose execution its own wait (children.mjs) reports.
-  // `stop(source, shellId)`: a promise of whether OpenCode confirmed it.
-  constructor({ owns, isChild, say, interrupt, stop }) {
+  // `rootOf(sessionId)`: the root session of a child. `callId(sessionId, id)`: a tool call as ACP names it.
+  // `stop(source, shellId)`: a promise of whether OpenCode confirmed it. `clock`, `read`: for ShellOutputs.
+  constructor({ owns, isChild, rootOf, callId, say, interrupt, stop, clock, read }) {
     this.owns = owns; this.isChild = isChild; this.say = say; this.interrupt = interrupt; this.stop = stop;
+    this.rootOf = rootOf; this.callId = callId;
     // The execution each session is in, as each observer (source) has seen it start: source → session → identity.
     this.executions = new WeakMap();
-    this.shells = new Map(); this.inbox = new Map(); this.prompts = new Map(); this.calls = new Set();
+    this.shells = new Map(); this.inbox = new Map(); this.prompts = new Map();
+    // The shell calls ACP has told of and not ended, each with whether output of it was said as it ran. A command whose call is not
+    // among them has nothing said.
+    this.calls = new Map();
+    this.outputs = new ShellOutputs((id, text) => {
+      const { session, toolCallId } = this.shells.get(id), call = JSON.stringify([session, toolCallId]);
+      if (!this.calls.has(call)) return;
+      this.calls.set(call, true);
+      this.say({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: session,
+        update: { sessionUpdate: 'tool_call_update', toolCallId, content: [{ type: 'content', content: { type: 'text', text } }] } } });
+    }, { clock, read });
   }
+  // Commands no longer shown as they run.
+  quiet(which) { for (const shell of this.shells.values()) if (which(shell)) this.outputs.stop(shell); }
   fromCoda(message) {
+    const { sessionId } = message.params ?? {};
+    if (message.method === 'session/cancel') this.quiet(shell => shell.session === sessionId);
+    // A closed root's children go on running in OpenCode, but nobody sees them.
+    if (message.method === 'session/close') this.quiet(shell => shell.session === sessionId || this.rootOf(shell.session) === sessionId);
     if (message.method === 'session/prompt' && 'id' in message)
       this.prompts.set(message.id, message.params?.sessionId);
     if (message.method === 'session/cancel' && ![...this.prompts.values()].includes(message.params?.sessionId)
@@ -51,6 +72,8 @@ export class OpenCodeShells {
     });
     return true;
   }
+  // What OpenCode says, as said to Coda. The end of a call carries its own content in 2.4.3; one that carried none would leave
+  // what was said as it ran standing, so that is taken back for `rawOutput` to be shown.
   fromAgent(message) {
     if ('id' in message && !message.method) {
       const session = this.prompts.get(message.id);
@@ -59,20 +82,25 @@ export class OpenCodeShells {
     }
     const u = message.method === 'session/update' ? message.params?.update : null;
     const call = JSON.stringify([message.params?.sessionId, u?.toolCallId]);
-    if (u?.sessionUpdate === 'tool_call' && ['shell', 'bash'].includes(u.name)) this.calls.add(call);
+    if (u?.sessionUpdate === 'tool_call' && ['shell', 'bash'].includes(u.name)) this.calls.set(call, false);
     const meta = u?.rawOutput?.metadata;
     const isShell = this.calls.has(call);
-    if (['completed', 'failed'].includes(u?.status)) this.calls.delete(call);
+    if (['completed', 'failed'].includes(u?.status)) {
+      this.quiet(shell => shell.session === message.params.sessionId && shell.toolCallId === u.toolCallId);
+      if (this.calls.get(call) && u.content === undefined) message = { ...message, params: { ...message.params, update: { ...u, content: [] } } };
+      this.calls.delete(call);
+    }
     if (u?.sessionUpdate !== 'tool_call_update' || meta?.status !== 'running' || !shellId(meta.shellID)
-      || !isShell || !this.owns(message.params.sessionId)) return;
+      || !isShell || !this.owns(message.params.sessionId)) return message;
     const shell = this.shells.get(meta.shellID);
-    if (shell?.registered) return;
+    if (shell?.registered) return message;
     // Native plugin activation may be refused by the machine's OpenCode policy. The ACP result still proves that a
     // background shell was launched; show the missing observation instead of silently declaring it completed.
     const failed = { id: meta.shellID, session: message.params.sessionId, registered: true, ended: true };
     this.shells.set(failed.id, failed);
     this.report(failed, { kind: 'task', state: 'waiting', title: '后台命令', toolCallId: u.toolCallId, stoppable: false });
     this.report(failed, { state: 'failed', detail: 'OpenCode 未建立后台命令事件连接，命令结果未确认' });
+    return message;
   }
   report(shell, fields) {
     this.say({ jsonrpc: '2.0', method: '_coda/wait', params: {
@@ -91,13 +119,17 @@ export class OpenCodeShells {
     if (event.type === 'shell.created') {
       const info = d.info;
       if (!record(info) || !shellId(info.id) || !this.owns(info.metadata?.sessionID) || this.shells.has(info.id)) return;
-      this.shells.set(info.id, { id: info.id, session: info.metadata.sessionID, source,
-        command: cut(info.command, 4000), outputFile: cut(info.file, 4000), status: 'running' });
+      const { sessionID: session, callID } = info.metadata;
+      const shell = { id: info.id, session, source, command: cut(info.command, 4000), outputFile: cut(info.file, 4000), status: 'running',
+        toolCallId: id(callID) ? this.callId(session, callID) : undefined };
+      this.shells.set(shell.id, shell);
+      if (shell.outputFile && shell.toolCallId) this.outputs.watch(shell);
       return;
     }
     if (event.type === 'shell.exited') {
       const shell = this.shells.get(d.id);
       if (!shell || shell.source !== source || shell.ended || !['exited', 'timeout', 'killed'].includes(d.status)) return;
+      this.outputs.stop(shell);
       shell.status = d.status; shell.exit = d.exit;
       // The notifier also records the exit/signal; an exited shell is not necessarily a successful command.
       shell.result = d.status === 'killed' ? 'cancelled' : d.status === 'exited' && d.exit === 0 ? 'done' : 'failed';
@@ -152,6 +184,8 @@ export class OpenCodeShells {
     if (!shell || shell.source !== source || shell.session !== message.sessionId || !this.owns(shell.session)
       || !id(message.toolCallId)) return false;
     if (shell.registered) return true;
+    // In the background: its task has the output file.
+    this.outputs.stop(shell);
     shell.registered = true; shell.stoppable = message.stoppable === true;
     this.report(shell, { kind: 'task', state: 'waiting', title: cut(shell.command, 500) || '后台命令',
       detail: shell.command, outputFile: shell.outputFile, toolCallId: message.toolCallId, stoppable: shell.stoppable });
@@ -168,6 +202,7 @@ export class OpenCodeShells {
   }
   disconnected(source) {
     for (const [key, shell] of this.shells) if (shell.source === source) {
+      this.outputs.stop(shell);
       if (shell.registered && !shell.ended)
         this.report(shell, { state: 'failed', detail: 'OpenCode 后台命令事件连接已断开，结果未确认' });
       if (shell.notification) this.inbox.delete(shell.notification);

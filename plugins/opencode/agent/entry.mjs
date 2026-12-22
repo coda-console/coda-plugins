@@ -2,7 +2,7 @@
 // its ACP passed on a message at a time both ways, but for its models, which it groups by provider (groups.mjs), and a
 // model service's long wait, which ends the turn instead (retries.mjs), the category of its failures (errors.mjs), native
 // child sessions (children.mjs), Coda's four permission modes as agents with their compact names (modes.mjs, mode-config.mjs,
-// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs) with their stop (runtime-stop/server.mjs).
+// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs), the output of a running command among them (shell-output.mjs), with their stop (runtime-stop/server.mjs).
 // It ends as OpenCode ends, once what it said has reached Coda; when OpenCode ends on its own (not as Coda's input closing or a
 // signal to this process stops it) with a non-zero exit code, a signal or a prompt unanswered, the log and the prompts still
 // waiting say how (exit.mjs).
@@ -37,8 +37,9 @@ const parse = line => { try { const value = JSON.parse(line); return value && ty
 const prompts = new Set();
 const say = message => { if ('id' in message && !('method' in message)) prompts.delete(message.id); process.stdout.write(`${JSON.stringify(message)}\n`); }, tell = message => cli.stdin.write(`${JSON.stringify(message)}\n`);
 const children = new OpenCodeChildren(), requested = new RequestedModels(services), sessions = new ModeSessions();
+const callId = (sessionId, id) => children.children.has(sessionId) ? `${sessionId}:${id}` : id;
 const shells = new OpenCodeShells({ owns: id => children.roots.has(id) || children.children.has(id),
-  isChild: id => children.children.has(id), say, interrupt: (source, sessionId) => channel.interrupt(source, sessionId),
+  isChild: id => children.children.has(id), rootOf: id => children.children.get(id)?.root, callId, say, interrupt: (source, sessionId) => channel.interrupt(source, sessionId),
   stop: (source, shellId) => channel.stop(source, shellId) });
 const channel = await shellChannel({
   event(event, source) {
@@ -54,8 +55,7 @@ const channel = await shellChannel({
     }
     shells.event(event, source);
   },
-  register: (message, source) => shells.register({ ...message, toolCallId: children.children.has(message.sessionId)
-    ? `${message.sessionId}:${message.toolCallId}` : message.toolCallId }, source),
+  register: (message, source) => shells.register({ ...message, toolCallId: callId(message.sessionId, message.toolCallId) }, source),
   disconnected: source => shells.disconnected(source),
 });
 const cli = spawn(opencode, ['acp'], {
@@ -89,9 +89,7 @@ readLines(cli.stdout).on('line', line => {
   // Modes are tracked after `children` has given a native child's permission request to the child, so that it is the
   // child's own mode, not its root's, that decides whether "always allow" is offered.
   if (message) for (const reported of children.fromAgent(requested.fromAgent(foldThoughtIntoOutput(classifyOpenCodeError(retries.fromAgent(message)))))) {
-    const next = sessions.fromAgent(reported);
-    shells.fromAgent(next);
-    say(opencodeDisplayNames(groupedModels(next, names)));
+    say(opencodeDisplayNames(groupedModels(shells.fromAgent(sessions.fromAgent(reported)), names)));
   }
 });
 let ended = false;

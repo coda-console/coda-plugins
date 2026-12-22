@@ -20,6 +20,7 @@
 // to steers.ndjson, the answers to its requests to answers.ndjson. One that names `compaction` compacts the thread as the locked
 // Codex does (a `contextCompaction` item, started and completed), with the deprecated `thread/compacted` too before it
 // (`legacy-first`), after it (`legacy-last`), or alone (`legacy-only`); `compaction-failed` starts it and ends the turn failed.
+// One that names `printing command` runs a command that prints two lines, a piece each, and completes.
 // One that names `command-approval` asks to approve a command (`item/commandExecution/requestApproval`) and completes once it is answered.
 import { existsSync, readFileSync, writeFileSync, appendFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
@@ -221,6 +222,12 @@ process.stdin.on('data', chunk => {
     if (input.includes('What is the Coda check word?')) {
       const word = /reply with exactly (\S+) and nothing else/.exec(instructions)?.[1] ?? '不知道';
       send({ method: 'item/agentMessage/delta', params: { threadId: thread.id, turnId: turn.id, itemId: 'answer', delta: word } });
+    }
+    if (input.includes('printing command') && !message.params.outputSchema) {
+      const at = { threadId: thread.id, turnId: turn.id };
+      send({ method: 'item/started', params: { ...at, item: command } });
+      for (const data of ['第一行\n', '第二行\n']) send({ method: 'item/commandExecution/outputDelta', params: { ...at, itemId: command.id, delta: data } });
+      send({ method: 'item/completed', params: { ...at, item: { ...command, status: 'completed', aggregatedOutput: '第一行\n第二行\n', exitCode: 0 } } });
     }
     if (input.includes('background')) {
       terminals = [{ itemId: command.id, processId: command.processId, command: command.command }];
