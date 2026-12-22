@@ -19,9 +19,12 @@
 // 4. 已回执 written 的样本，之后任何强杀重启都还查得到。做法：样本按引擎健康运行时长保留，每次重新就绪全量重放。
 // 发标记前先把「准备发布，值为 v」记进账本（intent）：写入结果不确定时按记下的值续写；intent 或已发布的值是 1 时，
 // 窗口就算完整，之后的冲突只拒那一条，不再改成 0（引擎同一毫秒留最大值，降不下来）。
+// 账本里也可能有收件时判不到的冲突：新旧宿主交接时两个写者重叠，后一个不知道窗口已收过，又追加了一遍。读回时（#apply）窗口到过
+// written 的（published 不是 null），以先写入并核对过的为准：同键异值忽略后来的并记日志，清单与已发布的标记也留先前的，新键照常并入。
 import { mkdir, open as openFile, readFile, rename, rm, stat, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { realClock } from './clock.mjs';
+import { sampleText } from './vm.mjs';
 
 // 引擎先把样本在内存里攒约 1 秒，再每 -inmemoryDataFlushInterval（默认 5 秒，engine.mjs 不改它）落盘一次；
 // 非正常退出丢的是最后这几秒。保留 60 秒健康运行时长，覆盖这段并留足余量。
@@ -60,6 +63,8 @@ const windowKey = ({ node, producer, start }) => JSON.stringify([node, producer,
 const streamKey = ({ node, producer }) => JSON.stringify([node, producer]);
 // 本机插件沿用原目录键。原生端共用 producer=client，目录事件另记节点，以免不同端互相绑定版本。
 const catalogKey = ({ producer, node }) => node ? streamKey({ producer, node }) : producer;
+// 日志里的窗口：生产方/节点与起止。
+const windowText = ({ producer, node, start, end }) => `${producer}/${node} ${new Date(start).toISOString()} – ${new Date(end).toISOString()}`;
 const marker = (w, value) => ({ metric: { __name__: COMPLETE, producer: w.producer, node: w.node }, values: [value], timestamps: [w.end] });
 
 // [[紧凑键, 值]] → Float64Array：前一半是升序的键，后一半是对应的值。
@@ -211,9 +216,10 @@ export class Journal {
     return key === undefined ? undefined : this.#value(w, key);
   }
 
-  // 新样本并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。
+  // 样本（键不重复）并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。每个键只留一份，原有的键取新给的值。
   #index(w, pairs) {
-    for (let i = 0; i < w.n; i++) pairs.push([this.arena[w.off + i], this.arena[w.off + w.n + i]]);
+    const given = new Set(w.n ? pairs.map(([key]) => key) : []);
+    for (let i = 0; i < w.n; i++) if (!given.has(this.arena[w.off + i])) pairs.push([this.arena[w.off + i], this.arena[w.off + w.n + i]]);
     const merged = pack(pairs);
     this.garbage += 2 * w.n;
     w.n = 0;
@@ -282,7 +288,7 @@ export class Journal {
         // 「已释放」显式记在窗口元数据（released）里，压缩写出、读回照用：已释放的不进重放名单，不算保留中。
         // off、n：索引区里的那一段；manifest：常驻的清单（[[序列键, 时间戳, 值]]），manifestAt、manifestBytes：清单在账本里的位置，没有清单为 null。
         w = { lines: event.released ? null : new Map(), state: 'accepted', published: null, intent: null, verifiedGen: null, markedGen: null, writtenAt: this.healthy,
-          off: 0, n: 0, manifest: null, manifestAt: null, manifestBytes: 0, payloadBytes: 0, indexBytes: 0, stateBytes: 0 };
+          off: 0, n: 0, manifest: null, manifestAt: null, manifestBytes: 0, payloadBytes: 0, indexBytes: 0, stateBytes: 0, failure: null };
         this.windows.set(key, w);
         let stream = this.streams.get(streamKey(event));
         if (!stream) this.streams.set(streamKey(event), stream = new Set());
@@ -293,21 +299,29 @@ export class Journal {
     }
     if (!w) return void (this.dead += size);
     if (event.t === 'manifest') {
+      if (w.published !== null && w.manifestAt !== null) return void (this.dead += size);
+      this.dead += w.manifestBytes;
       Object.assign(w, { manifest: this.#decode(w, event.manifest), manifestAt: at, manifestBytes: size });
     } else if (event.t === 'lines') {
       w.lines ??= new Map();
-      this.#index(w, event.lines.map(line => {
-        const key = this.#key(w, seriesKey(line.metric), line.timestamps[0]);
+      const taken = new Map();
+      for (const line of event.lines) {
+        const { metric, values: [value], timestamps: [ts] } = line, key = this.#key(w, seriesKey(metric), ts), kept = this.#value(w, key);
+        if (w.published !== null && kept !== undefined && kept !== value) {
+          console.error(`observe：账本里窗口 ${windowText(w)} 核对过之后又来了不同的值，忽略后来的：${sampleText(metric, ts)} 保留 ${kept}、忽略 ${value}`);
+          continue;
+        }
         w.lines.set(key, line);
-        return [key, line.values[0]];
-      }));
+        taken.set(key, value);
+      }
+      this.#index(w, [...taken]);
       w.payloadBytes += size;
     } else if (event.t === 'index') {
       this.#index(w, event.values.map(([id, offset, value]) => [id * SPAN + offset, value]));
       w.indexBytes += size;
     } else if (event.t === 'state') {
       this.dead += w.stateBytes;
-      Object.assign(w, { state: event.state, published: event.published, intent: event.intent ?? null, stateBytes: size });
+      Object.assign(w, { state: event.state, published: event.published ?? w.published, intent: event.intent ?? null, stateBytes: size });
       // 标记发布并核对完，清单就不再常驻，之后要用时按 manifestAt 从账本读回。
       if (event.state === 'written') w.manifest = null;
     } else this.dead += size;
@@ -539,14 +553,19 @@ export class Journal {
   // 里面的可能已经丢了，要等重放）；已释放的窗口早已落盘。
   writeNow(w) {
     return this.#run(async () => {
-      if (w.state !== 'written') await this.#advance(w).catch(error => this.#failed(error));
+      if (w.state !== 'written') await this.#advance(w).catch(error => this.#failed(w, '窗口写入引擎失败，留在账本里待重写', error));
       // 算完整性可能要读盘：引擎是否就绪、是哪一代，在这最后一次等待之后才取。
       const complete = await this.#complete(w), target = this.#target();
       return { written: w.state === 'written' && target !== null && (!w.lines || w.markedGen === target.generation), complete };
     });
   }
 
-  #failed(error) { console.error(`observe：窗口写入引擎失败，留在账本里待重写：${error.message}`); }
+  // 写入、补写或重放失败记日志，带上窗口。每 5 秒会再试一次：同一窗口接着以同样的原因失败就不再记，原因变了、或写成过之后又失败才记。
+  #failed(w, what, error) {
+    if (w.failure === error.message) return;
+    w.failure = error.message;
+    console.error(`observe：${what}（${windowText(w)}）：${error.message}`);
+  }
 
   #setState(w, changes) {
     const next = { state: w.state, published: w.published, intent: w.intent, ...changes };
@@ -588,6 +607,7 @@ export class Journal {
       await this.#setState(w, { state: 'written', published: value, intent: null });
     }
     w.writtenAt = this.healthy;
+    w.failure = null;
     return true;
   }
 
@@ -615,7 +635,7 @@ export class Journal {
       for (const w of [...run.todo]) {
         if (this.replaying !== run || !this.gate().ok) return;
         const ok = await this.#run(() => this.replaying === run && this.#advance(w, true)).then(done => done, error => {
-          console.error(`observe：重放窗口失败，保留待下次重放：${error.message}`);
+          this.#failed(w, '重放窗口失败，保留待下次重放', error);
           return false;
         });
         if (ok) { run.todo.delete(w); this.health.replayed++; } else run.failed++;
@@ -638,7 +658,7 @@ export class Journal {
       const pending = [...this.windows.values()].filter(w => w.state !== 'written').sort((a, b) => a.start - b.start);
       for (const w of pending) {
         if (this.replaying || !this.gate().ok) break;
-        if (!await this.#run(() => this.#advance(w)).catch(error => { this.#failed(error); return false; })) break;
+        if (!await this.#run(() => this.#advance(w)).catch(error => { this.#failed(w, '窗口写入引擎失败，留在账本里待重写', error); return false; })) break;
       }
     } finally { this.draining = false; }
   }

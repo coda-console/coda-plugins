@@ -19,6 +19,8 @@ export function lineProblem(line) {
 }
 
 const seriesKey = metric => JSON.stringify(Object.entries(metric).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+// 日志里的样本键：name{标签="值"}@时间戳。
+export const sampleText = ({ __name__, ...labels }, ts) => `${__name__}{${Object.entries(labels).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(',')}}@${ts}`;
 const seconds = ms => (ms / 1000).toFixed(3);
 const same = (a, b) => a === b || Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(a), Math.abs(b));
 
@@ -51,6 +53,7 @@ export class VmWriter {
     await this.#request(access, '/internal/force_flush', { method: 'POST' });
     const match = `{producer=${JSON.stringify(producer)},node=${JSON.stringify(node)}}`;
     const exported = await this.#request(access, `/api/v1/export?match[]=${encodeURIComponent(match)}&start=${seconds(start + 1)}&end=${seconds(end)}`);
+    const got = new Map(); // 读回的值，只用来在对不上时说明是哪一条
     let found = 0;
     for (const text of exported.split('\n')) {
       if (!text.trim()) continue;
@@ -58,9 +61,19 @@ export class VmWriter {
       const key = seriesKey(metric);
       timestamps.forEach((ts, i) => {
         const want = expected.get(`${key}@${ts}`);
-        if (want !== undefined && same(want, values[i])) found++;
+        if (want === undefined) return;
+        got.set(`${key}@${ts}`, values[i]);
+        if (same(want, values[i])) found++;
       });
     }
-    if (found !== expected.size) throw new Error(`读回核对不符：写入 ${expected.size} 条，查回对上 ${found} 条`);
+    if (found === expected.size) return;
+    let detail = '';
+    for (const { metric, values: [want], timestamps: [ts] } of lines) {
+      const value = got.get(`${seriesKey(metric)}@${ts}`);
+      if (value !== undefined && same(want, value)) continue;
+      detail = `，第一个对不上的是 ${sampleText(metric, ts)}：写入 ${want}、${value === undefined ? '没有读回' : `读回 ${value}`}`;
+      break;
+    }
+    throw new Error(`读回核对不符：写入 ${expected.size} 条，查回对上 ${found} 条${detail}`);
   }
 }

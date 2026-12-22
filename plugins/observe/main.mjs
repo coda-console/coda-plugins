@@ -123,8 +123,11 @@ export class Observe {
   // （名称、类型、单位、标签键与各标签的枚举个数，不含枚举值）。不含引擎的地址与凭据。
   // 整份序列化后不超过 STATUS_MAX_BYTES：状态、预算、暂停原因这些固定部分始终保留，目录摘要放不下的部分截掉并标 truncated。
   report() {
-    const gate = this.gate();
-    const head = { ...this.status(), ingest: gate.ok ? { ok: true } : { ok: false, reason: gate.reason }, journal: this.journal.status(), health: this.health(), catalog: [], truncated: false };
+    const gate = this.gate(), journal = this.journal.status();
+    // 账本没重放完之前不收新样本（Journal.accept），闸门放行也算没开。
+    const ingest = !gate.ok ? { ok: false, reason: gate.reason }
+      : journal.replaying ? { ok: false, reason: `正在把账本重放进引擎，还剩 ${journal.replaying.left} 个窗口，重放完才收新样本` } : { ok: true };
+    const head = { ...this.status(), ingest, journal, health: this.health(), catalog: [], truncated: false };
     let room = STATUS_MAX_BYTES - Buffer.byteLength(JSON.stringify(head));
     for (const versions of this.journal.catalogs.values()) {
       const latest = [...versions.values()].sort((a, b) => b.version - a.version)[0];
