@@ -27,7 +27,7 @@ import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
-import { permissionRequest } from './permissions.mjs';
+import { permissionRequest, safetyReturn } from './permissions.mjs';
 import { agentPolicy } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
 import { elicitationForm, questionForm } from './questions.mjs';
@@ -102,6 +102,8 @@ const CHUNKS = new Set(['agent_message_chunk', 'agent_thought_chunk']);
 const SAYING = new Set([...CHUNKS, 'tool_call', 'tool_call_update', 'plan']);
 // How many messages sent into a prompt (steer) may be waiting to be taken at once.
 const STEERING_LIMIT = 32;
+// How many calls in a row the safety check may send back to Claude before the user is asked (permission).
+const RETURNS_LIMIT = 3;
 // The message types handled whatever their subtype (receive); a system message is handled by its subtype.
 const WHOLE = new Set(['assistant', 'user', 'stream_event', 'result', 'rate_limit_event']);
 
@@ -180,6 +182,8 @@ export class ClaudeSession {
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
     this.waits = new ClaudeWaits({ say: (params, sessionId = this.sessionId) => this.notify('_coda/wait', { sessionId, ...params }),
       going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId), now });
+    // By session (a subagent's its own), the calls in a row sent back to Claude (permission): until one of its own succeeds, or, the main thread's, its new turn.
+    this.returned = new Map();
     // What is told of the main thread's cache (compaction.mjs); while a compaction Coda asked for goes, its input and answer; and
     // what the native turn going said of compacting (its boundary, its failure, its command's output), the compaction's once
     // that turn's result names its input.
@@ -886,6 +890,10 @@ export class ClaudeSession {
     // A subagent's request is in its session.
     const sessionId = this.waits.childSession(context.agentID) ?? this.sessionId;
     if (sessionId === this.sessionId) this.waits.claim();
+    // What its safety check holds while every approval is skipped goes back to Claude; the user is asked once it does not get past.
+    const returned = this.returned.get(sessionId) ?? 0;
+    const back = this.current.mode === 'bypassPermissions' && !this.packaged && toolName !== 'AskUserQuestion' && returned < RETURNS_LIMIT ? safetyReturn(context) : null;
+    if (back) { this.returned.set(sessionId, returned + 1); return Promise.resolve(back); }
     return toolName === 'AskUserQuestion'
       ? this.ask('elicitation/create', questionForm({ sessionId, toolCallId: context.toolUseID, input }), signal, { behavior: 'deny', message: '问答已失效' })
       : this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied);
@@ -1004,7 +1012,7 @@ export class ClaudeSession {
     switch (m.subtype) {
       case 'init': {
         if (m.session_id !== this.sessionId) return;
-        this.turning = true;
+        this.turning = true; this.returned.delete(this.sessionId);
         this.turnError = null; this.turnLimits = null;
         this.terminal = m.terminal_slash_commands ?? [];
         this.unrecognized.tools(m.tools ?? []);
@@ -1190,6 +1198,7 @@ export class ClaudeSession {
         if (!Object.hasOwn(USER_BLOCKS, block.type)) this.unrecognized.report('output', `block:${block.type}`, true);
         continue;
       }
+      if (!block.is_error) this.returned.delete(parent ?? this.sessionId);
       const content = this.tools.finish(block.tool_use_id, m.tool_use_result, block.is_error);
       if (!content) continue;
       const said = text(block.content);

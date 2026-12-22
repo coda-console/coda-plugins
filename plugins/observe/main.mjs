@@ -4,6 +4,7 @@ import { Budget, DEFAULTS } from './lib/budget.mjs';
 import { Engine, locateEngine } from './lib/engine.mjs';
 import { INBOX, Inbox } from './lib/inbox.mjs';
 import { Journal, ObserveError } from './lib/journal.mjs';
+import { StateLock } from './lib/lock.mjs';
 import { nodeId } from './lib/nodes.mjs';
 import { QUERY, Query } from './lib/query.mjs';
 import { resultOf, SelfMetrics } from './lib/self-metrics.mjs';
@@ -20,6 +21,7 @@ export class Observe {
   constructor(coda, { stateDir = coda.plugin.state, binary = null, clock, fetch } = {}) {
     this.coda = coda;
     this.stateDir = stateDir;
+    this.lock = new StateLock({ dir: stateDir, clock });
     this.budget = new Budget({ dir: stateDir, clock });
     this.engine = new Engine({
       stateDir, clock,
@@ -30,8 +32,8 @@ export class Observe {
       dir: join(stateDir, 'journal'), clock, engine: this.engine, gate: () => this.gate(),
       writer: new VmWriter(),
     });
-    this.inbox = new Inbox({ journal: this.journal, stateDir, clock });
-    this.query = new Query({ access: () => this.engine.access(), clock });
+    this.inbox = new Inbox({ journal: this.journal, stateDir, clock, blocked: () => this.blocked()?.reason ?? null });
+    this.query = new Query({ access: () => this.engine.access(), unverified: () => this.journal.unverified(), clock });
     this.metrics = new SelfMetrics(this, { clock, fetch });
   }
   async start() {
@@ -50,13 +52,8 @@ export class Observe {
     this.subscription = this.coda.settings.onChange(configure);
     const settings = await this.coda.settings.get();
     if (!updated) await configure(settings);
+    if (this.stopping) return;
     this.budget.start();
-    // 账本先读回，再起引擎：引擎第一次就绪的通知要交给读回之后的账本判断要不要重放。
-    await this.journal.open();
-    this.restarts = this.engine.onRestart(event => this.journal.onEngineRestart(event));
-    this.journal.start();
-    // 不等引擎就绪：激活不被拖住，进度看 status()。
-    this.engine.start();
     const guarded = fn => async (input, ctx) => {
       try { return await fn(input, ctx); }
       catch (error) {
@@ -73,19 +70,57 @@ export class Observe {
     await this.coda.put({ kind: QUERY, key: 'local' }, { spec: { name: '观测' } });
     // 本机的收件记录：生产方用 list({ scope: 'local' }) 找到它再调 report。它的持有方就是本机，ctx.caller.machine 与之比对。
     publishing = publish(this.inbox.accepting);
-    const entry = await publishing;
-    this.inbox.local = { machine: entry.owner, node: await nodeId(this.stateDir, entry.owner) };
+    const { owner } = await publishing;
+    if (this.stopping) return;
+    // 状态目录一次只归一个进程（lib/lock.mjs）。空着就当场打开；上一个进程还占着就在后台等，激活不被拖住，等到之前不收上报。
+    // 哪种拿法打开失败都一样收拾：记下原因给状态查询，关掉已打开的，放锁让下一个实例接手。
+    const failed = async error => {
+      this.failure = { state: 'failed', reason: `打开状态目录失败：${error.message}`, since: this.engine.clock.now() };
+      console.error(`observe：${this.failure.reason}`);
+      await this.#close();
+      throw error;
+    };
+    if (this.lock.tryAcquire()) return this.opening = this.#open(owner).catch(failed);
+    this.opening = this.lock.acquire().then(held => held && this.#open(owner)).catch(failed);
+    this.opening.catch(() => {}); // 激活早已返回，原因在状态与日志里
+  }
+  // 拿到状态目录之后才做的：读回账本、起引擎、认本机。
+  async #open(owner) {
+    // 账本先读回，再起引擎：引擎第一次就绪的通知要交给读回之后的账本判断要不要重放。
+    await this.journal.open();
+    const node = await nodeId(this.stateDir, owner);
+    if (this.stopping) return;
+    this.restarts = this.engine.onRestart(event => this.journal.onEngineRestart(event));
+    this.journal.start();
+    // 不等引擎就绪：激活不被拖住，进度看 status()。
+    this.engine.start();
+    this.inbox.local = { machine: owner, node };
     this.metrics.start();
   }
-  async stop() {
-    this.metrics.stop();
+  stop() { return this.stopping ??= this.#stop(); }
+  async #stop() {
     this.subscription?.dispose();
     for (const handler of this.handlers ?? []) handler.dispose();
-    this.restarts?.dispose();
-    this.budget.stop();
-    await this.journal.stop();
-    return this.engine.stop();
+    if (this.lock.held) await this.opening?.catch(() => {});
+    return this.#close();
   }
+  // 先停接新任务与定时器，等在跑的重放、补写、压缩与引擎都结束，再关账本，最后放锁：放锁之后这个进程不再碰状态目录。
+  async #close() {
+    this.metrics.stop();
+    this.budget.stop();
+    // 没拿到锁或已放掉：不等了就完。引擎的 stop 会清凭据目录，那是占着锁的进程在用的，不能调。
+    if (!this.lock.held) return this.lock.release();
+    try {
+      this.restarts?.dispose();
+      this.inbox.local = null;
+      await this.journal.halt();
+      await this.inbox.allocating.catch(() => {});
+      await this.engine.stop();
+      await this.journal.stop();
+    } finally { this.lock.release(); }
+  }
+  // 账本还没打开的原因：在等上一个进程放开状态目录，或打开失败。没有是 null。
+  blocked() { return this.failure ?? this.lock?.waiting ?? null; }
   // report 的入口：收件之外按结果计数（收下、重放、拒收，见 resultOf），宿主调用与 observe 自己的上报都走这里。
   async ingest(input, caller) {
     try {
@@ -99,6 +134,8 @@ export class Observe {
   }
   // 能不能写引擎：引擎就绪且预算放行。不能时给出原因（reasonCode 进健康计数）。
   gate() {
+    const blocked = this.blocked();
+    if (blocked) return { ok: false, reasonCode: 'unavailable', reason: blocked.reason };
     const engine = this.engine.status();
     if (engine.state !== 'ready') return { ok: false, reasonCode: 'engine', reason: `引擎不在就绪状态（${engine.state}${engine.reason ? '：' + engine.reason : ''}），暂不收新窗口` };
     if (!this.budget.canIngest()) {
@@ -112,9 +149,10 @@ export class Observe {
     const { reject, ...counts } = this.journal.health;
     return { ...counts, rejected: { ...counts.rejected }, journal: this.journal.status() };
   }
-  // 引擎就绪而预算触顶或统计失败时对外是 paused（暂停入库），其余照引擎的状态。
+  // 账本还没打开时报它的原因；引擎就绪而预算触顶或统计失败时对外是 paused（暂停入库），其余照引擎的状态。
   status() {
-    const engine = this.engine.status(), budget = this.budget.status();
+    const engine = this.engine.status(), budget = this.budget.status(), blocked = this.blocked();
+    if (blocked) return { ...blocked, engine, budget };
     const paused = engine.state === 'ready' && (budget.paused || budget.error !== null);
     return { state: paused ? 'paused' : engine.state, reason: paused ? budget.error?.reason ?? budget.reason : engine.reason,
       since: paused ? budget.error?.since ?? budget.since : engine.since, engine, budget };
@@ -123,8 +161,11 @@ export class Observe {
   // （名称、类型、单位、标签键与各标签的枚举个数，不含枚举值）。不含引擎的地址与凭据。
   // 整份序列化后不超过 STATUS_MAX_BYTES：状态、预算、暂停原因这些固定部分始终保留，目录摘要放不下的部分截掉并标 truncated。
   report() {
-    const gate = this.gate();
-    const head = { ...this.status(), ingest: gate.ok ? { ok: true } : { ok: false, reason: gate.reason }, journal: this.journal.status(), health: this.health(), catalog: [], truncated: false };
+    const gate = this.gate(), journal = this.journal.status();
+    // 首轮重放没完之前不收新样本（Journal.accept），闸门放行也算没开。ok 只说能不能收：试过而没核对成的窗口不影响它，见 journal.pending、failing。
+    const ingest = !gate.ok ? { ok: false, reason: gate.reason }
+      : journal.replaying ? { ok: false, reason: `正在把账本重放进引擎，还剩 ${journal.replaying.left} 个窗口没试过，都试过一遍才收新样本` } : { ok: true };
+    const head = { ...this.status(), ingest, journal, health: this.health(), catalog: [], truncated: false };
     let room = STATUS_MAX_BYTES - Buffer.byteLength(JSON.stringify(head));
     for (const versions of this.journal.catalogs.values()) {
       const latest = [...versions.values()].sort((a, b) => b.version - a.version)[0];
@@ -157,11 +198,12 @@ export async function activate(coda) {
   await deactivate();
   views = viewIds().map(id => coda.views.register(id, { open() {} }));
   observe = new Observe(coda);
-  try { await observe.start(); } catch (error) { releaseViews(); throw error; }
+  // 起不来就整个停掉：放开视图与状态目录。
+  try { await observe.start(); } catch (error) { await deactivate().catch(() => {}); throw error; }
 }
-export function deactivate() {
+export async function deactivate() {
   releaseViews();
   const current = observe;
   observe = null;
-  return current?.stop();
+  await current?.stop();
 }

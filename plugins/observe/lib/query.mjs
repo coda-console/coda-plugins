@@ -46,9 +46,9 @@ async function readLimited(response, maxBytes) {
 }
 
 export class Query {
-  // access()：引擎就绪时 { url, headers }，否则 null。
-  constructor({ access, clock = realClock, fetch = globalThis.fetch, limits = LIMITS }) {
-    Object.assign(this, { access, clock, fetch, limits });
+  // access()：引擎就绪时 { url, headers }，否则 null。unverified()：账本里待核对的窗口 [{ producer, node, end }]。
+  constructor({ access, unverified = () => [], clock = realClock, fetch = globalThis.fetch, limits = LIMITS }) {
+    Object.assign(this, { access, unverified, clock, fetch, limits });
     this.running = 0;
   }
 
@@ -115,12 +115,14 @@ export class Query {
     return { filters: { ...filters, ...system }, system };
   }
 
+  // 待核对的窗口一律当不完整：引擎里可能留着它以前的标记 1，样本却没核对成。名单在读引擎之前取：读的途中才核对成的，这次仍不算。
   async #export(access, selectors, start, end, signal) {
+    const unverified = this.unverified();
     const params = new URLSearchParams();
     for (const match of selectors) params.append('match[]', match);
     params.set('start', seconds(start + 1));
     params.set('end', seconds(end));
-    return readExport(await this.#vm(access, '/api/v1/export', { signal, params }), this.limits.maxExportSamples);
+    return readExport(await this.#vm(access, '/api/v1/export', { signal, params }), this.limits.maxExportSamples, unverified);
   }
 
   #finish(result) {

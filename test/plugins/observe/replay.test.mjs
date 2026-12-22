@@ -88,7 +88,9 @@ for (const stuck of ['replay fails', 'budget pauses']) {
     first.engine.down();
     if (stuck === 'replay fails') first.vm.fail = 500; else first.budget.ok = false;
     await first.engine.ready('abnormal');
-    assert.deepEqual(first.journal.status().replaying, { left: 1, failed: stuck === 'replay fails' ? 1 : 0 });
+    // 试过没成的转给补写；预算没放行的不算试过，仍在首轮里。
+    assert.deepEqual(first.journal.status().replaying, stuck === 'replay fails' ? null : { left: 1, failed: 0 });
+    assert.equal(first.journal.status().pending, 1);
     await first.close();
     first.vm.fail = null;
     // 下一代：引擎报的是正常退出，照样先重放，重放完才收新窗口。
@@ -141,21 +143,20 @@ async function restartMidAppend(t, drop) {
   return r;
 }
 
-test('a window still being appended when the restart notice arrives is in that replay: while it fails on the new engine, new windows are still refused', async t => {
+test('a window still being appended when the restart notice arrives is in that replay: when it fails on the new engine it waits for its retry, and new windows are taken', async t => {
   const { vm, inbox, journal, at, pass } = await restartMidAppend(t, true);
-  // 本轮名单等在途的追加落定后才取，含这个新窗口；它核对不过，重放没收尾，写入资格不重开。
-  assert.deepEqual(journal.status().replaying, { left: 1, failed: 1 });
+  // 本轮名单等在途的追加落定后才取，含这个新窗口；它核对不过，留给补写。
+  assert.equal(journal.status().replaying, null);
   assert.equal(journal.status().pending, 1);
   assert.deepEqual(values(vm), [1]);
   assert.deepEqual(vm.find(COMPLETE).map(s => s.ts), [at(1)]);
-  await assert.rejects(inbox.report(report(at(3), { value: 4 }), caller()), error => error.code === 'service_unavailable' && error.reason === 'replaying');
+  assert.equal((await inbox.report(report(at(3), { value: 4 }), caller())).state, 'written');
   vm.drop = null;
   await pass(5_000);
   assert.equal(journal.status().replaying, null);
   assert.equal(journal.status().pending, 0);
-  assert.deepEqual(values(vm), [1, 2]);
-  assert.deepEqual(vm.find(COMPLETE).map(s => [s.ts, s.value]).sort(), [[at(1), 1], [at(2), 1]]);
-  assert.equal((await inbox.report(report(at(3), { value: 4 }), caller())).state, 'written');
+  assert.deepEqual(values(vm), [1, 2, 4]);
+  assert.deepEqual(vm.find(COMPLETE).map(s => [s.ts, s.value]).sort(), [[at(1), 1], [at(2), 1], [at(4), 1]]);
 });
 
 test('a restart notice that arrives in the middle of an append replays the window being appended and writes it', async t => {
@@ -187,7 +188,7 @@ test('once marker 1 may have gone out, a later conflict cannot turn the publishe
 
 test('samples verified by an earlier engine generation are verified again before a catch-up write sends the marker', async t => {
   const faults = [];
-  const { vm, engine, inbox, journal, at } = await setup(t, { open: faultyOpen(faults) });
+  const { vm, engine, inbox, journal, at, pass } = await setup(t, { open: faultyOpen(faults) });
   await engine.ready('clean');
   // 窗口 A：样本写进去了，标记被丢，停在 verified（第 1 代核对的）。
   vm.drop = line => line.metric.__name__ === COMPLETE;
@@ -208,7 +209,7 @@ test('samples verified by an earlier engine generation are verified again before
   assert.deepEqual(vm.find(COMPLETE).filter(s => s.ts === at(1)), []);
   assert.equal([...journal.windows.values()].find(w => w.start === at(0)).state, 'verified');
   vm.drop = null;
-  await journal.tick();
+  await pass(20_000);
   assert.deepEqual(vm.find(COMPLETE).filter(s => s.ts === at(1)).map(s => s.value), [1]);
   assert.deepEqual(values(vm), [3]);
 });
@@ -289,7 +290,7 @@ test('an engine restart reported as clean within a generation is replayed all th
   assert.equal(journal.health.replayed, 1);
 });
 
-test('a replay that fails keeps the records and ingestion paused, then finishes on a later tick', async t => {
+test('a window whose replay fails keeps its samples past the retention while the others are released, and is written on a later try', async t => {
   const { vm, engine, inbox, journal, at, pass } = await setup(t);
   await engine.ready('clean');
   await inbox.report(report(at(0), { value: 1 }), caller());
@@ -297,14 +298,12 @@ test('a replay that fails keeps the records and ingestion paused, then finishes 
   engine.down();
   vm.drop = line => line.timestamps[0] === at(2) && line.metric.__name__ === 'requests_total';
   await engine.ready('abnormal');
-  assert.deepEqual(journal.status().replaying, { left: 1, failed: 1 });
-  for (let i = 0; i < 5; i++) await pass(60_000);
-  assert.equal(journal.status().retained, 2);
-  assert.equal(journal.status().healthyMs, 0);
-  await assert.rejects(inbox.report(report(at(3)), caller()), code('service_unavailable'));
-  vm.drop = null;
-  await pass(5_000);
   assert.equal(journal.status().replaying, null);
+  for (let i = 0; i < 5; i++) await pass(60_000);
+  assert.deepEqual([journal.status().retained, journal.status().pending], [1, 1]);
+  vm.drop = null;
+  for (let i = 0; i < 5; i++) await pass(60_000);
+  assert.equal(journal.status().pending, 0);
   assert.deepEqual(values(vm), [1, 2]);
   assert.equal((await inbox.report(report(at(3), { value: 4 }), caller())).state, 'written');
 });

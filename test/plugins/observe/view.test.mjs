@@ -14,7 +14,7 @@ const status = (over = {}) => ({
   state: 'ready', reason: null, since: NOW - 5 * MIN,
   engine: { state: 'ready', version: '1.158.0', generation: 1 },
   budget: { paused: false, usedBytes: 120 * 2 ** 20, freeBytes: 2 ** 40, limits: { maxBytes: 2048 * 2 ** 20 } },
-  journal: { windows: 12, retained: 4, pending: 1, replaying: null },
+  journal: { windows: 12, retained: 4, pending: 1, failing: null, replaying: null },
   ingest: { ok: true }, health: {},
   catalog: [
     { producer: 'producer-a', version: 1, name: 'latency_seconds', type: 'histogram', unit: 'seconds', labels: {} },
@@ -74,7 +74,7 @@ test('reads only through list and query with the machine, shows the status card,
   assert.match(text, /运行中/);
   assert.match(text, /1\.158\.0/);
   assert.match(text, /已用 120 MB \/ 2048 MB/);
-  assert.match(text, /12 个窗口，1 个待写/);
+  assert.match(text, /12 个窗口，1 个没核对过/);
   assert.match(text, /涨幅排行/);
   assert.match(text, /\+200%（2 → 6）/);
   assert.match(text, /基线为 0/);
@@ -106,6 +106,13 @@ test('the status card shows why ingest is paused', async t => {
   assert.match(page.text(), /状态目录 1900 MB，达到预算的高水位/);
   const blocked = await open(t, { handlers: { status: () => status({ ingest: { ok: false, reason: '已暂停入库：磁盘剩余不足' } }) } });
   assert.match(blocked.page.text(), /磁盘剩余不足/);
+  // 没核对成的窗口不影响入库，但写明个数与最近一条原因。
+  const failing = await open(t, { handlers: { status: () => status({ journal: { windows: 12, retained: 4, pending: 3, failing: { windows: 2, reason: 'producer-a/n1：读回核对不符' }, replaying: null } }) } });
+  assert.match(failing.page.text(), /12 个窗口，3 个没核对过/);
+  assert.match(failing.page.text(), /2 个窗口没核对成.*最近一条：producer-a\/n1：读回核对不符/);
+  // 在等上一个进程停手：照原因显示。
+  const waiting = await open(t, { handlers: { status: () => status({ state: 'starting', reason: '等上一个 observe 进程停手' }) } });
+  assert.match(waiting.page.text(), /启动.*等上一个 observe 进程停手/);
 });
 
 test('picking a counter and a group label asks for the window count preset by that label', async t => {

@@ -1,7 +1,8 @@
 // observe 的持久账本与重放：上报的样本先判幂等与冲突、落盘（fsync）之后才回执「已接收」，写进引擎并读回核对后记「已写入」。
 // 每个窗口的进度显式记在账本里（STATES）：已接收（样本待写）→ 样本已核对 → 标记待写 → 已写（标记已核对）。
 // 引擎写入成功不等于落盘（内存缓冲按 -inmemoryDataFlushInterval 落盘），所以样本再按引擎健康运行时长保留一段；
-// 每一代模块打开账本时、以及引擎每次重新就绪时，先暂停新入库，把保留着的全部重放一遍，成功后才恢复入库并从这一刻重新计保留期。
+// 每一代模块打开账本时、以及引擎每次重新就绪时，先暂停新入库，把保留着的每个都重放一遍（首轮），都试过就恢复入库；没成的单独搁置，
+// 由定时补写隔开重试，不挡别的窗口。各窗口从自己核对成功那一刻重新计保留期。
 // 释放样本之后，各样本键的值仍按墙钟保留到补报期限，期限内的重报照样判幂等或冲突，过期的窗口不再收。
 // 宿主内存里的索引是紧凑的：样本引用的序列键全局驻留成整数 ID（同一序列各窗口共用一份，压缩时回收活窗口不再引用的），每个窗口的
 // 样本键值是共用索引区里的一段（升序的紧凑键加对应的值，Float64Array），二分查找，判幂等与冲突都按精确的键比，不用哈希。
@@ -10,18 +11,26 @@
 // 追加、重放、补写、改状态、淘汰与压缩都在同一个串行执行器里（#run），一次只有一件在改账本与窗口状态。
 //
 // 不变量（随机交错测试 test/plugins/observe/interleave.test.mjs 逐步核对）：
-// 1. 引擎里某窗口的标记为 1 ⇒ 该窗口清单里的每个样本都在引擎里，值等于账本里先到的那个值。
-//    做法：标记只在本代引擎核对过样本之后发；核对绑定引擎代次（样本 verifiedGen、标记 markedGen），一次写入只打到任务开头取定的那个引擎进程，
-//    途中换代就作废；冲突按先到者胜，已存的值不改。
-// 2. 回执为 written 时，回执里的 complete 等于引擎里的标记。做法：written 与 complete 在执行器里同一次读出。
-// 3. 故障停止后，每个已接收的窗口经有限次补写或重放都到 written。做法：没到 written 的都在补写或重放名单里，
-//    失败只留在原地等下次，不会被跳过；重放名单清空才收尾。
-// 4. 已回执 written 的样本，之后任何强杀重启都还查得到。做法：样本按引擎健康运行时长保留，每次重新就绪全量重放。
+// 「核对过」（#confirmed）：样本已释放（早已落盘），或进度是 written 且标记是在当前这代引擎核对的（markedGen）。其余都是待核对，不看账本里
+// 记的 written：那是以前某代引擎的结论。待核对的必定留着 lines（没到 written 的不会是 null，见 #apply），重试资格由账本内容推出，不另存。
+// 1. 引擎里某窗口的标记为 1，且这个窗口核对过 ⇒ 该窗口清单里的每个样本都在引擎里，值等于账本里留下的那个值。
+//    待核对的窗口，引擎里可能留着旧的 1 而样本不对，1 又降不下来：查询按 unverified() 把它们当不完整排除（query.mjs）。
+//    做法：标记只在本代引擎核对过样本之后发，样本没核对成就不发新标记；核对绑定引擎代次（样本 verifiedGen、标记 markedGen），一次写入只打到任务开头取定的那个引擎进程，
+//    途中换代就作废；收件时的冲突按先到者胜，已存的值不改；只有读回重叠的追加时取较大的。
+// 2. 回执为 written 时，窗口核对过，回执里的 complete 等于引擎里的标记。做法：两者在执行器里同一次读出，待核对的只回 accepted。
+// 3. 故障停止后，每个已接收的窗口经有限次补写或重放都到 written。做法：待核对的都在补写名单里，失败只推迟它自己的下一次（至多 RETRY_MAX_MS），
+//    每轮先试失败次数少的，坏的多也轮得到每一个。永远核对不过的（引擎丢精度、超过引擎保留期）一直报在状态里，不挡别的。
+// 4. 已回执 written 的样本，之后任何强杀重启都还查得到，或者窗口待核对、样本仍在账本里等重试。做法：样本从核对成功起按引擎健康运行时长保留，
+//    每次重新就绪全量重放；待核对的不释放、不淘汰。
 // 发标记前先把「准备发布，值为 v」记进账本（intent）：写入结果不确定时按记下的值续写；intent 或已发布的值是 1 时，
 // 窗口就算完整，之后的冲突只拒那一条，不再改成 0（引擎同一毫秒留最大值，降不下来）。
+// 账本里也可能有收件时判不到的冲突：新旧宿主交接时两个写者重叠，后一个不知道窗口已收过，又追加了一遍。读回时（#apply）同键异值
+// 一律取较大的值并记日志，不论谁先谁后、核对过没有：引擎里留下的就是最大的那个。标记同理，可能已按 1 发出的不退回。
+// 清单有几份时：标记 1 只对发布它的写者的清单成立，所以标记可能已按 1 发出的，留样本齐全的那份（有几份就取先到的）；没发过 1 的用最后一份重算。
 import { mkdir, open as openFile, readFile, rename, rm, stat, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { realClock } from './clock.mjs';
+import { sampleText } from './vm.mjs';
 
 // 引擎先把样本在内存里攒约 1 秒，再每 -inmemoryDataFlushInterval（默认 5 秒，engine.mjs 不改它）落盘一次；
 // 非正常退出丢的是最后这几秒。保留 60 秒健康运行时长，覆盖这段并留足余量。
@@ -33,6 +42,10 @@ export const COMPLETE = 'observe_window_complete';
 // written 标记也已写进引擎并核对。只有 written 才回执「已写入」。
 export const STATES = ['accepted', 'verified', 'marking', 'written'];
 const TICK_MS = 5_000;
+// 核对失败的窗口隔多久再试：从 RETRY_MS 起每次翻倍，封顶 RETRY_MAX_MS。
+const RETRY_MS = 5_000, RETRY_MAX_MS = 5 * 60_000;
+// 一轮补写里失败满这么多个就收手，剩下的留到下一轮：一次失败可能要等到引擎请求超时。
+const ROUND_FAILURES = 10;
 // 已淘汰的字节超过账本的一半，或超过这个数，就压缩。
 const DEAD_MAX = 4 * 2 ** 20;
 // 账本的第一行：格式版本。没有它的是旧格式（样本键是截短的哈希），读不回精确的索引。
@@ -60,6 +73,8 @@ const windowKey = ({ node, producer, start }) => JSON.stringify([node, producer,
 const streamKey = ({ node, producer }) => JSON.stringify([node, producer]);
 // 本机插件沿用原目录键。原生端共用 producer=client，目录事件另记节点，以免不同端互相绑定版本。
 const catalogKey = ({ producer, node }) => node ? streamKey({ producer, node }) : producer;
+// 日志里的窗口：生产方/节点与起止。
+const windowText = ({ producer, node, start, end }) => `${producer}/${node} ${new Date(start).toISOString()} – ${new Date(end).toISOString()}`;
 const marker = (w, value) => ({ metric: { __name__: COMPLETE, producer: w.producer, node: w.node }, values: [value], timestamps: [w.end] });
 
 // [[紧凑键, 值]] → Float64Array：前一半是升序的键，后一半是对应的值。
@@ -121,9 +136,11 @@ export class Journal {
     this.used = 0;
     this.garbage = 0;
     this.healthy = 0; // 本代模块里引擎健康运行（就绪且不在重放）的累计毫秒
-    this.replaying = null; // 重放中：{ todo: Set(本轮要重放的窗口), failed }
+    this.replaying = null; // 首轮重放中：{ todo: Set(还没试过的窗口), failed: 试过没成的个数 }
+    this.jobs = new Set(); // 在跑的定时任务与重放，停用时等它们结束
     this.bytes = 0; // 账本里已确认的字节数（最后一条完整记录的边界）
     this.dead = 0; // 其中已淘汰、压缩时会去掉的字节数
+    this.replaced = new Map(); // 只在读回时用：窗口 → 被后来的取代的各份清单 [起点, 字节数]
     this.serial = Promise.resolve();
     this.health = newHealth();
   }
@@ -161,9 +178,10 @@ export class Journal {
       this.#apply(event, raw.length, offset);
       offset = next;
     }
+    this.#settleManifests(buffer);
     this.bytes = end;
     if (!end) await this.#append([FORMAT]);
-    this.replaying = { todo: this.#retained(), failed: 0 };
+    this.replaying = { todo: new Set(this.unverified()), failed: 0 };
   }
 
   start() {
@@ -172,22 +190,44 @@ export class Journal {
     loop();
   }
 
-  async stop() {
+  // 停手：不再接新任务，等在跑的重放、补写、压缩和已排进执行器的都结束。之后不再碰引擎，也不再改账本。
+  async halt() {
     this.stopped = true;
     this.clock.clearTimeout(this.timer);
-    await this.#run(() => this.fd?.close());
+    for (let serial; serial !== this.serial || this.jobs.size;) {
+      serial = this.serial;
+      await Promise.all([...this.jobs, serial]);
+    }
+  }
+  async stop() {
+    await this.halt();
+    await this.fd?.close();
     this.fd = null;
   }
+  // 登记一件跑在执行器外面的多步任务（它自己会一次次排进执行器）。
+  #job(promise) {
+    const job = promise.catch(() => {}).then(() => { this.jobs.delete(job); });
+    this.jobs.add(job);
+    return promise;
+  }
 
+  // 核对过：样本已释放，或已写且标记是在这一代引擎核对的。
+  #confirmed(w, generation) { return !w.lines || (w.state === 'written' && w.markedGen === generation); }
+  // 待核对的窗口。
+  unverified() {
+    const { generation } = this.engine.status();
+    return [...this.windows.values()].filter(w => !this.#confirmed(w, generation));
+  }
+
+  // pending：待核对的窗口数。failing：其中试过、没核对成的个数与最近一条原因，没有是 null。
   status() {
-    const all = [...this.windows.values()];
-    return { windows: all.length, retained: all.filter(w => w.lines).length, pending: all.filter(w => w.state !== 'written').length,
+    const all = [...this.windows.values()], unverified = this.unverified(), failing = unverified.filter(w => w.failure);
+    const last = failing.reduce((a, b) => (a && a.failure.at >= b.failure.at ? a : b), null);
+    return { windows: all.length, retained: all.filter(w => w.lines).length, pending: unverified.length,
+      failing: last && { windows: failing.length, reason: `${windowText(last)}：${last.failure.reason}` },
       replaying: this.replaying ? { left: this.replaying.todo.size, failed: this.replaying.failed } : null,
       healthyMs: this.healthy, bytes: this.bytes, deadBytes: this.dead };
   }
-
-  // 要重放的：还留着样本的，和还没到 written 的。
-  #retained() { return new Set([...this.windows.values()].filter(w => w.lines || w.state !== 'written')); }
 
   #name(text) {
     const known = this.names.get(text);
@@ -211,10 +251,13 @@ export class Journal {
     return key === undefined ? undefined : this.#value(w, key);
   }
 
-  // 新样本并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。
+  // 样本并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。每个键只留一份，值取较大的。
   #index(w, pairs) {
-    for (let i = 0; i < w.n; i++) pairs.push([this.arena[w.off + i], this.arena[w.off + w.n + i]]);
-    const merged = pack(pairs);
+    const values = new Map();
+    const take = (key, value) => { if (!(values.get(key) >= value)) values.set(key, value); };
+    for (let i = 0; i < w.n; i++) take(this.arena[w.off + i], this.arena[w.off + w.n + i]);
+    for (const [key, value] of pairs) take(key, value);
+    const merged = pack([...values]);
     this.garbage += 2 * w.n;
     w.n = 0;
     if (this.used + merged.length > this.arena.length) this.#repack(merged.length);
@@ -263,6 +306,22 @@ export class Journal {
     versions.set(version, { producer, node, version, from, hash, metrics });
   }
 
+  // 账本读完、标记的结论都知道了，再给有几份清单的窗口定留哪份。进度事件不带写者，清单到的时候还不知道谁会发标记 1，所以不能当时就定；
+  // 发 1 的写者先把样本记进了账本，它那份必定样本齐全。
+  #settleManifests(buffer) {
+    for (const [w, older] of this.replaced) {
+      if (!this.#sent(w)) continue;
+      const kept = [...older, [w.manifestAt, w.manifestBytes]].find(([at, bytes]) => {
+        const manifest = this.#decode(w, JSON.parse(buffer.toString('utf8', at, at + bytes)).manifest);
+        return manifest.length > 0 && manifest.every(([series, ts]) => this.valueOf(w, series, ts) !== undefined);
+      });
+      if (!kept || kept[0] === w.manifestAt) continue;
+      this.dead += w.manifestBytes - kept[1];
+      Object.assign(w, { manifest: null, manifestAt: kept[0], manifestBytes: kept[1] });
+    }
+    this.replaced.clear();
+  }
+
   // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead；at 是它在文件里的起点。
   #apply(event, size, at) {
     if (event.t === 'journal') return;
@@ -279,10 +338,10 @@ export class Journal {
       else {
         // 没有进度记录的窗口（不该有）按最保守的 accepted 处理：样本与标记都重写。
         // lines：保留期内的样本（紧凑键 → 整行；没有样本、标记仍待写或待重放的窗口是空表），已释放为 null（只留索引区里的键值）。
-        // 「已释放」显式记在窗口元数据（released）里，压缩写出、读回照用：已释放的不进重放名单，不算保留中。
+        // 「已释放」显式记在窗口元数据（released）里，压缩写出、读回照用：已释放的不进重放名单，不算保留中。failure：{ reason, at, count, retryAt }，核对成了清掉。
         // off、n：索引区里的那一段；manifest：常驻的清单（[[序列键, 时间戳, 值]]），manifestAt、manifestBytes：清单在账本里的位置，没有清单为 null。
         w = { lines: event.released ? null : new Map(), state: 'accepted', published: null, intent: null, verifiedGen: null, markedGen: null, writtenAt: this.healthy,
-          off: 0, n: 0, manifest: null, manifestAt: null, manifestBytes: 0, payloadBytes: 0, indexBytes: 0, stateBytes: 0 };
+          off: 0, n: 0, manifest: null, manifestAt: null, manifestBytes: 0, payloadBytes: 0, indexBytes: 0, stateBytes: 0, failure: null };
         this.windows.set(key, w);
         let stream = this.streams.get(streamKey(event));
         if (!stream) this.streams.set(streamKey(event), stream = new Set());
@@ -293,21 +352,35 @@ export class Journal {
     }
     if (!w) return void (this.dead += size);
     if (event.t === 'manifest') {
+      // 重叠的写者又带来一份：先用后来的，先前的记下位置，读完整份账本再定（#settleManifests）。
+      if (w.manifestAt !== null) {
+        this.dead += w.manifestBytes;
+        this.replaced.set(w, [...this.replaced.get(w) ?? [], [w.manifestAt, w.manifestBytes]]);
+      }
       Object.assign(w, { manifest: this.#decode(w, event.manifest), manifestAt: at, manifestBytes: size });
     } else if (event.t === 'lines') {
       w.lines ??= new Map();
-      this.#index(w, event.lines.map(line => {
-        const key = this.#key(w, seriesKey(line.metric), line.timestamps[0]);
+      const taken = new Map();
+      for (const line of event.lines) {
+        const { metric, values: [value], timestamps: [ts] } = line, key = this.#key(w, seriesKey(metric), ts), had = taken.get(key) ?? this.#value(w, key);
+        if (had !== undefined && had !== value)
+          console.error(`observe：账本里窗口 ${windowText(w)} 的同一样本有两个值，取较大的：${sampleText(metric, ts)} 保留 ${Math.max(had, value)}、丢掉 ${Math.min(had, value)}`);
+        if (had > value) continue;
         w.lines.set(key, line);
-        return [key, line.values[0]];
-      }));
+        taken.set(key, value);
+      }
+      this.#index(w, [...taken]);
       w.payloadBytes += size;
     } else if (event.t === 'index') {
       this.#index(w, event.values.map(([id, offset, value]) => [id * SPAN + offset, value]));
       w.indexBytes += size;
     } else if (event.t === 'state') {
       this.dead += w.stateBytes;
-      Object.assign(w, { state: event.state, published: event.published, intent: event.intent ?? null, stateBytes: size });
+      // 重叠的写者不知道标记 1 已发布或准备发布过：不让它的进度把 1 抹掉（intent 到 written 才清）。
+      const published = w.published === 1 ? 1 : event.published, intent = w.intent === 1 && event.state !== 'written' ? 1 : event.intent ?? null;
+      Object.assign(w, { state: event.state, published, intent, stateBytes: size });
+      // 已释放的窗口又要写（补收清单、拒收）：重新算保留中，新标记也要过了保留期才算落盘。
+      if (event.state !== 'written') w.lines ??= new Map();
       // 标记发布并核对完，清单就不再常驻，之后要用时按 manifestAt 从账本读回。
       if (event.state === 'written') w.manifest = null;
     } else this.dead += size;
@@ -359,6 +432,7 @@ export class Journal {
   // 要写账本时须能写引擎（就绪、预算放行）且不在重放，否则整份不收、不落账本。
   accept({ producer, node, catalogNode, catalog, start, end, samples, rejected, manifest }) {
     return this.#run(async () => {
+      if (this.stopped) throw new ObserveError('service_unavailable', 'observe 正在停用，稍后再报', { retryAfterMs: 10_000, reason: 'unavailable' });
       const owner = { producer, node: catalogNode };
       const bind = this.#checkCatalog(owner, catalog, start, end);
       const key = windowKey({ node, producer, start });
@@ -387,7 +461,7 @@ export class Journal {
       const adopt = manifest !== null && !hasManifest;
       const meta = !w || reject || adopt;
       if (meta || added.length) {
-        const gate = this.replaying ? { ok: false, reason: '正在把账本重放进引擎，重放完才收新样本', reasonCode: 'replaying' } : this.gate();
+        const gate = this.replaying ? { ok: false, reason: '正在把账本重放进引擎，全部试过一遍才收新样本', reasonCode: 'replaying' } : this.gate();
         if (!gate.ok) throw new ObserveError('service_unavailable', gate.reason, { retryAfterMs: 10_000, reason: gate.reasonCode ?? 'unavailable' });
         // 样本里头一回出现的序列先在账本里登记 ID（series），和用到它的事件同一次追加、排在前面；落盘之后才进内存的驻留表。
         // 清单不登记：清单项的序列有 ID 就记 ID，没有就记序列键。
@@ -535,18 +609,22 @@ export class Journal {
   }
 
   // 新收的样本当场试写一次，回执要的 written 与 complete 在同一个执行器任务里读出。写不进就留在账本里，由定时补写。
-  // written：到了 written，引擎此刻就绪，且还在保留期里的窗口的标记是在这一代引擎核对过的（引擎停了或刚重启时，
-  // 里面的可能已经丢了，要等重放）；已释放的窗口早已落盘。
+  // written：引擎此刻就绪，且窗口在这一代引擎核对过（引擎停了或刚重启时，里面的可能已经丢了，要等重放）。待核对的趁重报再试一次，不等退避。
   writeNow(w) {
     return this.#run(async () => {
-      if (w.state !== 'written') await this.#advance(w).catch(error => this.#failed(error));
+      await this.#attempt(w);
       // 算完整性可能要读盘：引擎是否就绪、是哪一代，在这最后一次等待之后才取。
       const complete = await this.#complete(w), target = this.#target();
-      return { written: w.state === 'written' && target !== null && (!w.lines || w.markedGen === target.generation), complete };
+      return { written: target !== null && this.#confirmed(w, target.generation), complete };
     });
   }
 
-  #failed(error) { console.error(`observe：窗口写入引擎失败，留在账本里待重写：${error.message}`); }
+  // 核对失败：记下原因与下一次重试的时刻，写日志带上窗口。同一窗口接着以同样的原因失败就不再记日志，原因变了、或写成过之后又失败才记。
+  #failed(w, reason) {
+    const at = this.clock.now(), count = (w.failure?.count ?? 0) + 1;
+    if (w.failure?.reason !== reason) console.error(`observe：窗口没写成或没核对过，留在账本里待重试（${windowText(w)}）：${reason}`);
+    w.failure = { reason, at, count, retryAt: at + Math.min(RETRY_MS * 2 ** (count - 1), RETRY_MAX_MS) };
+  }
 
   #setState(w, changes) {
     const next = { state: w.state, published: w.published, intent: w.intent, ...changes };
@@ -559,19 +637,33 @@ export class Journal {
     const status = this.engine.status(), access = this.engine.access();
     return status.state === 'ready' && access ? { access, generation: status.generation } : null;
   }
-  #still(target) {
+  #current(target) {
     const status = this.engine.status();
-    if (status.state !== 'ready' || status.generation !== target.generation) throw new Error('引擎在写入途中重启了，这次的核对作废');
+    return status.state === 'ready' && status.generation === target.generation;
+  }
+  #still(target) { if (!this.#current(target)) throw new Error('引擎在写入途中重启了，这次的核对作废'); }
+
+  // 在执行器里试一个窗口：done 核对过了；failed 试过、没成，已记下原因；skipped 没试成（停用、正在重放、预算不放行、引擎没就绪或途中换代），不算试过。
+  async #attempt(w, replay = false) {
+    if (this.stopped || (!replay && this.replaying) || !this.gate().ok) return 'skipped';
+    const target = this.#target();
+    if (!target) return 'skipped';
+    if (this.#confirmed(w, target.generation)) return 'done';
+    try { await this.#advance(w, target); }
+    catch (error) {
+      if (!this.#current(target) || !this.gate().ok) return 'skipped';
+      this.#failed(w, error.message);
+      return 'failed';
+    }
+    w.failure = null;
+    return 'done';
   }
 
-  // 在执行器里把一个窗口往前推到 written，做到了回答 true。先在这里重新查资格：补写不和重放抢，要预算放行、引擎就绪。
+  // 把一个待核对的窗口往前推到 written，做不到就抛错。
   // 样本：没在本代引擎核对过（accepted，或核对时的代次不是现在这代），就写留着的样本、刷新并逐项读回核对（→ verified，记下代次）。
-  // 标记：先把「准备发布，值为 v」记进账本，再单独写、单独核对（→ written，记下发布的值）。rewrite：重放，已写过的也重写一遍。
-  async #advance(w, rewrite = false) {
-    if ((!rewrite && this.replaying) || !this.gate().ok) return false;
-    const target = this.#target();
-    if (!target) return false;
-    if (rewrite || w.state === 'accepted' || w.verifiedGen !== target.generation) {
+  // 标记：先把「准备发布，值为 v」记进账本，再单独写、单独核对（→ written，记下发布的值）。以前的代次写过的也重写一遍。
+  async #advance(w, target) {
+    if (w.state === 'accepted' || w.verifiedGen !== target.generation) {
       if (w.lines?.size) {
         await this.writer.write([...w.lines.values()], w, target.access);
         this.#still(target);
@@ -579,28 +671,26 @@ export class Journal {
       if (w.state === 'accepted') await this.#setState(w, { state: 'verified' });
       w.verifiedGen = target.generation;
     }
-    if (rewrite || w.state !== 'written') {
-      const value = await this.#complete(w) ? 1 : 0;
-      await this.#setState(w, { intent: value });
-      await this.writer.write([marker(w, value)], w, target.access);
-      this.#still(target);
-      w.markedGen = target.generation;
-      await this.#setState(w, { state: 'written', published: value, intent: null });
-    }
+    const value = await this.#complete(w) ? 1 : 0;
+    await this.#setState(w, { intent: value });
+    await this.writer.write([marker(w, value)], w, target.access);
+    this.#still(target);
+    await this.#setState(w, { state: 'written', published: value, intent: null });
+    w.markedGen = target.generation;
     w.writtenAt = this.healthy;
-    return true;
   }
 
   // 引擎每次就绪（含本代第一次）：在通知里当场关掉普通写入资格（新上报与普通补写），再在执行器里取本轮名单（#replay），
-  // 全部重放一遍。队列里已经排着的普通任务执行时见资格已关就让出，等本代重放成功、资格重开后再补写。
+  // 全部重放一遍。队列里已经排着的普通任务执行时见资格已关就让出，等首轮试完、资格重开后再补写。
   // 通知到达时正在追加的窗口还没进内存：名单排在它后面取，等它落定，所以也在名单里。
   onEngineRestart() {
     this.last = { ...this.engine.status(), at: this.clock.now() };
-    this.replaying = { todo: this.#retained(), failed: 0, settling: true };
-    return this.#replay();
+    this.replaying = { todo: new Set(this.unverified()), failed: 0, settling: true };
+    return this.#job(this.#replay());
   }
 
-  // 逐个窗口排进执行器重写；每个窗口自己核对完才改成 written，收尾只清掉重放标志，不替没核对过的窗口改状态。
+  // 首轮：逐个窗口排进执行器重写，每个试一次，成不成都从名单里去掉；没试成（skipped）的留着，下一次定时检查接着试。
+  // 名单空了就重开入库，没成的仍是待核对，转给补写。每个窗口自己核对完才改成 written，收尾只清掉重放标志。
   async #replay() {
     const run = this.replaying;
     if (!run || run.running) return;
@@ -608,19 +698,16 @@ export class Journal {
     try {
       // 本轮名单在执行器里重取：已经开始的追加都落定了，在途的窗口也进名单。
       if (run.settling) {
-        run.todo = await this.#run(() => this.#retained());
+        run.todo = await this.#run(() => new Set(this.unverified()));
         run.settling = false;
       }
-      run.failed = 0;
       for (const w of [...run.todo]) {
-        if (this.replaying !== run || !this.gate().ok) return;
-        const ok = await this.#run(() => this.replaying === run && this.#advance(w, true)).then(done => done, error => {
-          console.error(`observe：重放窗口失败，保留待下次重放：${error.message}`);
-          return false;
-        });
-        if (ok) { run.todo.delete(w); this.health.replayed++; } else run.failed++;
+        const result = await this.#run(() => (this.replaying === run ? this.#attempt(w, true) : 'skipped'));
+        if (result === 'skipped') return;
+        run.todo.delete(w);
+        if (result === 'done') this.health.replayed++; else run.failed++;
       }
-      // 全部重放成功：重开写入资格，接着补写让出的；各窗口的保留期已在核对时从这一刻重新算。
+      // 都试过了：重开写入资格，接着补写让出的。
       const reopened = await this.#run(() => {
         if (this.replaying !== run || run.todo.size) return false;
         this.replaying = null;
@@ -631,33 +718,40 @@ export class Journal {
     } finally { run.running = false; }
   }
 
+  // 补写一轮：到了重试时刻的待核对窗口各试一次，失败次数少的在前（没试过的最先）。坏的跳过、接着试后面的，失败满 ROUND_FAILURES 个就收手。
+  // 每个窗口单独排进执行器，新上报插得进来。
   async #drain() {
     if (this.draining || this.replaying) return;
     this.draining = true;
     try {
-      const pending = [...this.windows.values()].filter(w => w.state !== 'written').sort((a, b) => a.start - b.start);
-      for (const w of pending) {
-        if (this.replaying || !this.gate().ok) break;
-        if (!await this.#run(() => this.#advance(w)).catch(error => { this.#failed(error); return false; })) break;
+      const now = this.clock.now(), tries = w => w.failure?.count ?? 0;
+      const due = this.unverified().filter(w => !(w.failure?.retryAt > now)).sort((a, b) => tries(a) - tries(b) || a.start - b.start);
+      let failed = 0;
+      for (const w of due) {
+        const result = await this.#run(() => this.#attempt(w));
+        if (result === 'skipped' || (result === 'failed' && ++failed >= ROUND_FAILURES)) break;
       }
     } finally { this.draining = false; }
   }
 
   // 定时：累计引擎健康运行时长（同一代引擎前后两次都就绪、且不在重放，才计这一段），补写、续重放、淘汰，
   // 已淘汰的字节够多就压缩。淘汰与压缩不看磁盘预算，暂停入库时照样回收。
-  async tick() {
+  tick() { return this.stopped ? undefined : this.#job(this.#tick()); }
+  async #tick() {
     const status = this.engine.status(), now = this.clock.now(), last = this.last;
     if (!this.replaying && status.state === 'ready' && last?.state === 'ready' && last.generation === status.generation) this.healthy += now - last.at;
     this.last = { ...status, at: now };
     if (this.replaying) await this.#replay(); else await this.#drain();
     await this.#run(async () => {
+      if (this.stopped) return;
+      const { generation } = this.engine.status();
       for (const w of [...this.windows.values()]) {
-        if (w.lines && w.state === 'written' && !this.replaying && this.healthy - w.writtenAt >= this.retainMs) {
+        if (w.lines && this.#confirmed(w, generation) && !this.replaying && this.healthy - w.writtenAt >= this.retainMs) {
           w.lines = null;
           this.dead += w.payloadBytes;
           w.payloadBytes = 0;
         }
-        if (!w.lines && w.state === 'written' && w.end < now - this.backfillMs) this.#forget(w);
+        if (!w.lines && w.end < now - this.backfillMs) this.#forget(w);
       }
       if (this.garbage > this.used / 2 && this.arena.length > ARENA_MIN) this.#repack(0);
       if (this.dead > this.bytes / 2 || this.dead > DEAD_MAX) {

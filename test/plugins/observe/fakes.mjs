@@ -15,6 +15,16 @@ export function stateDir(t) {
   return dir;
 }
 
+// 假的宿主句柄：起进程走 fake（fakeSpawn），协议的处理者记在 handlers 里。
+export const fakeCoda = (dir, fake, handlers = new Map()) => ({
+  plugin: { state: dir }, spawn: fake.spawn, handlers,
+  settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
+  handle: (kind, operation, fn) => { handlers.set(`${kind} ${operation}`, fn); return { dispose: () => handlers.delete(`${kind} ${operation}`) }; },
+  put: async () => ({ owner: 'machine-a', id: 'r1' }),
+  error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
+  views: { register: () => ({ dispose() {} }) },
+});
+
 // 定时器只在 advance 时触发，按到期先后。
 export function fakeClock(start = 1_000_000) {
   let now = start, seq = 0;

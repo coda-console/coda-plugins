@@ -24,6 +24,7 @@ export async function fakeVm(t) {
     exports: [], // 收到的 export 参数
     fail: null, // 导入回这个状态码
     drop: null, // (line) => true 的行被静默跳过
+    round: null, // (line) => 引擎实际存下的值（模拟丢精度）
     hold: null, // 导入前等这个 Promise
     persist() { for (const [key, sample] of vm.memory) keep(vm.disk, key, sample); vm.memory.clear(); },
     kill() { vm.memory.clear(); vm.alive = false; },
@@ -62,7 +63,7 @@ export async function fakeVm(t) {
         try { line = JSON.parse(text); } catch { continue; }
         batch.push(line.metric.__name__);
         if (vm.drop?.(line)) continue;
-        keep(vm.memory, `${seriesKey(line.metric)}@${line.timestamps[0]}`, { metric: line.metric, value: line.values[0], ts: line.timestamps[0] });
+        keep(vm.memory, `${seriesKey(line.metric)}@${line.timestamps[0]}`, { metric: line.metric, value: vm.round ? vm.round(line) : line.values[0], ts: line.timestamps[0] });
       }
       res.writeHead(204);
       return res.end();

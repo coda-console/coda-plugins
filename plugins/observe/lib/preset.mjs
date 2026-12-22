@@ -1,6 +1,6 @@
 // 预置查询与涨幅排行的计算：只吃从引擎导出的原始逐窗样本和完整性标记，不经 PromQL。
 // 计数器与直方图桶是窗口区间值，时间戳是窗口终点；一个点 t 管终点落在 (t − 步长, t] 里的窗口。
-// 一个窗口完整与否只看 observe_window_complete 标记（producer、node、窗口终点）：标记为 1 才参与，为 0 或没有标记的一律不参与。
+// 一个窗口完整与否看 observe_window_complete 标记（producer、node、窗口终点）：标记为 1 才参与，为 0、没有标记或账本说还没核对过的一律不参与。
 import { COMPLETE, ObserveError } from './journal.mjs';
 
 export const REASONS = {
@@ -16,8 +16,8 @@ const windowKey = (producer, node, ts) => `${producer}\u0000${node}\u0000${ts}`;
 const sorted = object => Object.fromEntries(Object.entries(object).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 // 导出的 JSON Lines → { samples: [{ name, labels, ts, value }], markers: Map(窗口键 → { producer, node, ts, complete }) }。
-// 样本超过 maxSamples 就报 too_large，不截断。
-export function readExport(text, maxSamples) {
+// 样本超过 maxSamples 就报 too_large，不截断。unverified（[{ producer, node, end }]）里的窗口，标记是 1 也算不完整。
+export function readExport(text, maxSamples, unverified = []) {
   const samples = [], markers = new Map();
   let count = 0;
   for (const line of text.split('\n')) {
@@ -33,6 +33,10 @@ export function readExport(text, maxSamples) {
       const key = windowKey(labels.producer, labels.node, ts), old = markers.get(key);
       markers.set(key, { producer: labels.producer, node: labels.node, ts, complete: value === 1 || old?.complete === true });
     });
+  }
+  for (const { producer, node, end } of unverified) {
+    const marker = markers.get(windowKey(producer, node, end));
+    if (marker) marker.complete = false;
   }
   return { samples, markers };
 }
