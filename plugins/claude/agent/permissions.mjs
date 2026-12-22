@@ -7,6 +7,10 @@ import { toolCallFields } from './tools.mjs';
 
 const deny = { behavior: 'deny', message: '用户未批准此操作' };
 
+// What a session of Coda's own HOME offers to remember of an approval stays with that session: no settings file, directory or mode.
+const SESSION_RULES = new Set(['addRules', 'replaceRules', 'removeRules']), SESSION_SCOPES = new Set(['session', 'cliArg']);
+export const sessionSuggestions = suggestions => suggestions?.filter(change => SESSION_RULES.has(change.type) && SESSION_SCOPES.has(change.destination));
+
 export function permissionRequest({ sessionId, toolName, input, context = {} }) {
   // Identical suggestions would be two options that do the same thing.
   const suggestions = [...new Map((context.suggestions ?? []).map(change => [JSON.stringify(change), change])).values()];

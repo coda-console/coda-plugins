@@ -11,10 +11,11 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { nocturne, readBinding } from './lend.mjs';
+import { GUEST_HOME } from './layer.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { SandboxHistory, bindingPath } from './linux.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
@@ -27,7 +28,7 @@ import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
-import { permissionRequest, safetyReturn } from './permissions.mjs';
+import { permissionRequest, safetyReturn, sessionSuggestions } from './permissions.mjs';
 import { agentPolicy, givenIsolation } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
 import { elicitationForm, questionForm } from './questions.mjs';
@@ -93,9 +94,8 @@ const refused = error => {
   return new RequestError(error.code ?? -32603, error.message, { _meta: { coda: { failure } } });
 };
 const denied = { behavior: 'deny', message: 'Coda 没有在请求结束前给出审批' };
+const planned = { behavior: 'deny', message: '当前审批模式不允许这个操作' };
 const sealed = { behavior: 'deny', message: '封装会话只能使用宿主传入的 MCP 工具' };
-// What a packaged session offers to remember of an approval stays with that session: no settings file, directory or mode of Coda's.
-const SESSION_RULES = new Set(['addRules', 'replaceRules', 'removeRules']), SESSION_SCOPES = new Set(['session', 'cliArg']);
 // A child session's output that comes before its task, kept until the task names that session: all of it, since what streamed
 // counts as said, a message's streamed pieces as one.
 const CHUNKS = new Set(['agent_message_chunk', 'agent_thought_chunk']);
@@ -135,6 +135,20 @@ function seal(launch) {
   Object.assign(launch, { tools: [], settingSources: [], extraArgs: { ...launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null } });
   delete launch.additionalDirectories;
 }
+// What Claude Code has of its own in Nocturne: its files are the project machine's mounted there, its commands run on that machine
+// (layer.mjs). Claude Code has `Glob` and `Grep` only where they are named.
+const NATIVE_TOOLS = ['Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'Bash', 'TaskStop', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'ToolSearch'];
+// Those that change nothing, allowed whatever the mode.
+const READING_TOOLS = ['Read', 'Glob', 'Grep', 'TaskStop', 'ToolSearch'];
+// Those that change the project or start a command on its machine: none in a plan or `dontAsk`, but for the plan's own file.
+const CHANGING_TOOLS = new Set(['Bash', 'Edit', 'Write', 'NotebookEdit']), PLANS = GUEST_HOME + '/.claude/plans/';
+// Those that ask the user themselves.
+const ASKING_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
+// The modes of a session in Nocturne, and Claude Code's own mode in each. The project machine asks about every write and command
+// (`coda.workspace-files`), so Claude Code does not ask as well.
+const LENT_MODES = { default: 'bypassPermissions', bypassPermissions: 'bypassPermissions', plan: 'plan', dontAsk: 'dontAsk' };
+// A mount's root as Coda takes it (docs/agent-protocol.md): a canonical absolute path, not `/`.
+const canonical = path => typeof path === 'string' && /^(\/[^/\0\r\n]+)+$/.test(path) && posix.normalize(path) === path;
 // Claude Code ends a tool call on an HTTP MCP server after 60 seconds unless the server says otherwise; remote-exec may run 600.
 const MCP_TOOL_TIMEOUT_MS = 660_000;
 // How long a restricted session's MCP servers, or the loopback's startup requests to the controller, are waited for and tried
@@ -200,12 +214,13 @@ export class ClaudeSession {
   }
   connect(stream) {
     this.connection = agent({ name: 'coda-claude' })
-      .onRequest('initialize', params => params ?? {}, ({ params }) => {
+      .onRequest('initialize', params => params ?? {}, async ({ params }) => {
         this.offered = params._meta?.coda?.friendMcpNames;
         this.providers = params._meta?.coda?.providerMcpNames;
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
+        const workspaceAccess = await this.workspaceAccess();
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {} } } },
+          agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {}, ...(workspaceAccess && { workspaceAccess }) } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -243,7 +258,37 @@ export class ClaudeSession {
     for (const update of this.early.get(sessionId) ?? []) this.notify('session/update', { sessionId, update });
     this.early.delete(sessionId);
   }
-  options() { return configOptions(this.models, this.current); }
+  options() { return configOptions(this.models, this.current, this.lent ? MODES.filter(({ id }) => Object.hasOwn(LENT_MODES, id)) : MODES); }
+  // Claude Code's own mode for the one chosen in Coda.
+  nativeMode(mode = this.current.mode) { return this.lent ? LENT_MODES[mode] : mode; }
+  // The mode a plan was made from is the one its approval goes back to (permission).
+  setMode(mode) {
+    if (mode === 'plan' && this.current.mode !== 'plan') this.beforePlan = this.current.mode;
+    this.current.mode = mode;
+  }
+
+  // What Claude is told of the project machine, and that machine's facts, by its provider's handshake (project-context.mjs).
+  async project(providers) {
+    let facts;
+    const context = await projectContext(providers, async (server, params) => {
+      const result = await this.borrowed.initializeProvider(server, params);
+      facts = result?._meta?.coda?.projectEnvironment;
+      // The date told and Claude Code's clock (`TZ`) take the same zone: one ICU names, or none (UTC).
+      if (facts) facts.timeZone = zone(facts.timeZone);
+      return result;
+    });
+    return { context, facts };
+  }
+  // Told Coda as the connection opens: in Nocturne Claude works in the project mounted there with its own tools. The handshake made
+  // for it is the session's too (open).
+  async workspaceAccess() {
+    if (this.isolation !== 'nocturne' || !this.borrowed?.layer || !this.borrowed.initializeProvider || !this.providers?.includes('coda.workspace-files')) return;
+    const project = await this.project(this.providers);
+    if (!project.facts) return;
+    this.met = project;
+    const { root } = project.facts;
+    if (canonical(root) && (await this.borrowed.layer.unready(this.borrowed.isolated.signal)).supported) return { mode: 'provider-mount', root };
+  }
 
   mcpServersForBorrowing() {
     const { server, names } = this.borrowed;
@@ -263,13 +308,10 @@ export class ClaudeSession {
       if (resume && this.packaged) await migratePackaged(this.layout, cwd, resume);
       // An isolated borrowed session is told where its files and commands are (the project machine), and the date there.
       let context = '', facts;
-      if (this.borrowed?.initializeProvider) context = await projectContext(_meta?.coda?.providerMcpNames ?? this.providers, async (server, params) => {
-        const result = await this.borrowed.initializeProvider(server, params);
-        facts = result?._meta?.coda?.projectEnvironment;
-        // The date told and Claude Code's clock (`TZ`) take the same zone: one ICU names, or none (UTC).
-        if (facts) facts.timeZone = zone(facts.timeZone);
-        return result;
-      });
+      if (this.borrowed?.initializeProvider) {
+        const providers = _meta?.coda?.providerMcpNames ?? this.providers;
+        ({ context, facts } = this.met && providers.includes('coda.workspace-files') ? this.met : await this.project(providers));
+      }
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
@@ -289,8 +331,9 @@ export class ClaudeSession {
         this.borrowed.noWorkspace = Array.isArray(offered) && !offered.includes('workspace');
         this.borrowed.names = Array.isArray(offered) ? offered.filter(name => typeof name === 'string'
           && /^[a-zA-Z0-9_-]{1,64}$/.test(name) && !['controller', 'workspace'].includes(name)).slice(0, 32) : [];
-        this.borrowed.root = !!this.borrowed.server && !this.borrowed.noWorkspace;
-        if (this.borrowed.probeRoot && !Array.isArray(offered) && !_meta?.coda?.probe) {
+        // In Nocturne Claude's own tools take the place of the controller's.
+        this.borrowed.root = !this.lent && !!this.borrowed.server && !this.borrowed.noWorkspace;
+        if (!this.lent && this.borrowed.probeRoot && !Array.isArray(offered) && !_meta?.coda?.probe) {
           const timeout = AbortSignal.timeout(retryBudget(this.env, 10_000));
           const signal = this.borrowed.isolated?.signal;
           try { this.borrowed.root = await workspaceOffered(this.borrowed.server.url, signal ? AbortSignal.any([signal, timeout]) : timeout); }
@@ -340,19 +383,21 @@ export class ClaudeSession {
       if (this.packaged) seal(this.launch);
       if (this.borrowed) {
         seal(this.launch);
+        if (!this.lent) this.current.mode = 'dontAsk';
         Object.assign(this.launch, {
-          allowDangerouslySkipPermissions: false,
+          allowDangerouslySkipPermissions: !!this.lent,
+          ...(this.lent && { tools: NATIVE_TOOLS, hooks: { ...this.launch.hooks, PreToolUse: [{ hooks: [async input => this.beforeTool(input)] }] } }),
           ...(!this.borrowed.server && { persistSession: false }),
-          allowedTools: Object.keys(servers).flatMap(name => name === 'controller'
-            ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`]), permissionMode: 'dontAsk',
+          allowedTools: [...(this.lent ? READING_TOOLS : []), ...Object.keys(servers).flatMap(name => name === 'controller'
+            ? [...CONTROLLER_TOOLS, `${CONTROLLER_PREFIX}*`] : [`mcp__${name}__*`])], permissionMode: this.nativeMode(),
         });
-        this.current.mode = 'dontAsk';
         // Claude Code's own notes are of the lender: its memory folder, and the date by its clock's zone (also when the day changes).
         if (this.borrowed.initializeProvider) {
           this.launch.settings = { ...this.launch.settings, autoMemoryEnabled: false };
           this.launch.env.TZ = facts?.timeZone ?? 'UTC';
-          // Claude Code names the shell of its environment notes after `SHELL`; a borrowed session has no shell tool of its own.
-          if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
+          // Claude Code names the shell of its environment notes after `SHELL`; in Nocturne it is the guest's own (layer.mjs).
+          if (this.lent) this.launch.env.SHELL = '/bin/bash';
+          else if (facts?.loginShell) this.launch.env.SHELL = facts.loginShell;
           // A recorded prompt would keep telling a resumed session the facts and date it was first opened with.
           this.launch.systemPrompt.snapshot = false;
         }
@@ -453,7 +498,7 @@ export class ClaudeSession {
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.freshProfileDir = this.borrowed && newProfileDirectory(this.layout.env.CLAUDE_CONFIG_DIR);
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, env, settings,
-      ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}),
+      ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.nativeMode(), model: entry ? entry.model : this.current.model } : {}),
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
@@ -608,6 +653,7 @@ export class ClaudeSession {
           const { model, effort, ultracode } = this.current;
           await this.query.setModel(model);
           await this.query.applyFlagSettings({ effortLevel: effort, ...(ultracode !== null && { ultracode }) });
+          if (this.lent) await this.query.setPermissionMode(this.nativeMode());
         } while (setting !== this.setting);
         signal.throwIfAborted();
         this.phase = 'running';
@@ -695,9 +741,9 @@ export class ClaudeSession {
     const live = this.phase === 'running', query = live ? this.query : null;
     if (!live && !(this.pendingInputs && ['sleeping', 'parking', 'waking'].includes(this.phase))) throw notRunning(this.endReason);
     if (configId === 'mode') {
-      if (this.borrowed && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
-      if (!MODES.some(mode => mode.id === value)) throw failure('审批模式不可用', -32602);
-      await query?.setPermissionMode(value); this.current.mode = value;
+      if (this.borrowed && !this.lent && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
+      if (!(this.lent ? Object.hasOwn(LENT_MODES, value) : MODES.some(mode => mode.id === value))) throw failure('审批模式不可用', -32602);
+      await query?.setPermissionMode(this.nativeMode(value)); this.setMode(value);
     } else if (configId === 'model') {
       if (!this.models.some(model => model.id === value)) throw failure('模型不可用', -32602);
       // Between Claude's own models the query switches; to or from a service's, the next turn runs in another one, and
@@ -884,16 +930,23 @@ export class ClaudeSession {
     return {};
   }
 
+  // In Nocturne, before each tool: Claude Code runs a command it takes for read-only without asking (`permission`), in a plan too. Its
+  // own mode is looked at as well: a plan it has just begun may not be told yet (system).
+  beforeTool({ tool_name: name, tool_input: input, permission_mode }) {
+    const mode = [this.current.mode, permission_mode].find(mode => mode === 'plan' || mode === 'dontAsk');
+    if (!mode || !CHANGING_TOOLS.has(name)) return {};
+    if (mode === 'plan' && ['Edit', 'Write'].includes(name) && posix.normalize(input.file_path).startsWith(PLANS)) return {};
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: planned.message } };
+  }
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
-    if (this.borrowed) {
-      const allowed = this.borrowed.root && toolName.startsWith(CONTROLLER_PREFIX) || this.borrowed.names?.some(name => toolName.startsWith(`mcp__${name}__`));
+    const named = this.borrowed?.names?.some(name => toolName.startsWith(`mcp__${name}__`));
+    if (this.borrowed && !(this.lent && NATIVE_TOOLS.includes(toolName))) {
+      const allowed = named || this.borrowed.root && toolName.startsWith(CONTROLLER_PREFIX);
       return Promise.resolve(allowed ? { behavior: 'allow', updatedInput: input } : denied);
     }
-    if (this.packaged) {
-      if (!this.prefixes.some(prefix => toolName.startsWith(prefix))) return Promise.resolve(sealed);
-      context = { ...context, suggestions: context.suggestions?.filter(change => SESSION_RULES.has(change.type) && SESSION_SCOPES.has(change.destination)) };
-    }
+    if (this.packaged && !this.prefixes.some(prefix => toolName.startsWith(prefix))) return Promise.resolve(sealed);
+    if (this.packaged || this.lent) context = { ...context, suggestions: sessionSuggestions(context.suggestions) };
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
     if (!this.compacting || !context.agentID) this.begin();
     // A subagent's request is in its session.
@@ -901,11 +954,26 @@ export class ClaudeSession {
     if (sessionId === this.sessionId) this.waits.claim();
     // What its safety check holds while every approval is skipped goes back to Claude; the user is asked once it does not get past.
     const returned = this.returned.get(sessionId) ?? 0;
-    const back = this.current.mode === 'bypassPermissions' && !this.packaged && toolName !== 'AskUserQuestion' && returned < RETURNS_LIMIT ? safetyReturn(context) : null;
-    if (back) { this.returned.set(sessionId, returned + 1); return Promise.resolve(back); }
+    const skipping = this.nativeMode() === 'bypassPermissions', held = skipping && !this.packaged && toolName !== 'AskUserQuestion' ? safetyReturn(context) : null;
+    if (held && returned < RETURNS_LIMIT) { this.returned.set(sessionId, returned + 1); return Promise.resolve(held); }
+    // In Nocturne the project machine asks about what its files and commands need, by its own mode, which is not known here: what the
+    // safety check still holds is asked here, since that machine may be skipping approvals.
+    if (this.lent && !ASKING_TOOLS.has(toolName) && !held)
+      return Promise.resolve(skipping ? { behavior: 'allow', updatedInput: input } : planned);
+    if (this.lent && toolName === 'ExitPlanMode') return this.leavePlan(this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied));
     return toolName === 'AskUserQuestion'
       ? this.ask('elicitation/create', questionForm({ sessionId, toolCallId: context.toolUseID, input }), signal, { behavior: 'deny', message: '问答已失效' })
       : this.ask('session/request_permission', permissionRequest({ sessionId, toolName, input, context }), signal, denied);
+  }
+  // Claude Code would leave a plan it was started in for its own `default`, which asks about every tool.
+  async leavePlan(asked) {
+    const answer = await asked;
+    if (answer.behavior !== 'allow') return answer;
+    if (this.current.mode === 'plan') {
+      this.setMode(this.beforePlan ?? 'default');
+      this.update(this.sessionId, { sessionUpdate: 'config_option_update', configOptions: this.options() });
+    }
+    return { ...answer, updatedPermissions: [{ type: 'setMode', mode: this.nativeMode(), destination: 'session' }] };
   }
   elicitation(request, { signal }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve({ action: 'cancel' });
@@ -1049,8 +1117,9 @@ export class ClaudeSession {
       }
       case 'commands_changed': this.commands = m.commands ?? []; return this.announceCommands();
       case 'status': case 'compact_boundary': {
-        if (!this.pendingInputs && m.permissionMode && m.permissionMode !== this.current.mode) {
-          this.current.mode = m.permissionMode;
+        // In Nocturne Claude Code's own mode is not the one chosen (LENT_MODES): only a plan it begins by itself is told.
+        if ((this.lent ? m.permissionMode === 'plan' : !this.pendingInputs && m.permissionMode) && m.permissionMode !== this.current.mode) {
+          this.setMode(m.permissionMode);
           this.update(this.sessionId, { sessionUpdate: 'config_option_update', configOptions: this.options() });
         }
         if (m.status === 'compacting' && !this.compaction?.active) this.compaction = { id: m.uuid ?? randomUUID(), active: true };

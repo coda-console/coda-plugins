@@ -15,7 +15,7 @@ import { lendCommand, linuxNative } from './linux.mjs';
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
 const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
-const LINUX_REQUIRES = [...REQUIRES, 'linux-native'];
+const LINUX_REQUIRES = [...REQUIRES, 'linux-native', 'linux-exec'];
 const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writeback'];
 // Where Claude Code refreshes a native login.
 const OAUTH_REFRESH = 'platform.claude.com:443';
@@ -23,6 +23,20 @@ const OAUTH_REFRESH = 'platform.claude.com:443';
 const STOP_GRACE_MS = 3000;
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
+// Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked
+// about on the project machine nor told of that machine's environment.
+const SHELL = '/bin/bash';
+// The one shell whose starts go to the project machine (lend@1 `exec`, which runs that machine's login shell for it), with these
+// alone of the guest's environment.
+const FORWARDED = { path: '/bin/zsh', action: 'provider' }, FORWARDED_ENV = { inherit: ['TERM', 'LANG'] };
+// Claude Code ends each command with `&& pwd -P >| <its own temporary file>`, a path of the guest's that the project machine does not
+// have: the command would fail for it. This prefix, run in the guest, takes exactly that off and has the project machine's shell run
+// the rest: one start a command. That shell is started by its bare name, found at /bin/zsh on the guest's PATH: the runner puts the
+// project machine's login shell in place of a bare name alone, never of an absolute path. Claude Code puts the command after the
+// prefix as one argument, and splits the prefix at its last ` -`: none may follow the first `-c`.
+const SHELL_PREFIX = `/bin/sh -c 's=$1; case "\${s##*" && pwd "}" in *P*" >| ${GUEST_HOME}/"*-cwd) s=\${s%" && pwd "*};; esac; exec zsh "-c" "$s"' sh`;
+// A file where Claude Code keeps its shell snapshots: it then takes none, which each command would read on the project machine.
+const NO_SNAPSHOTS = { '.claude/shell-snapshots': '' };
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
 const LOOPBACK = 'loopback.nocturne.test';
 // On Linux the name is only the key of the runner's grant: the guest dials the literal 127.0.0.1.
@@ -30,14 +44,14 @@ const LINUX_LOOPBACK = 'loopback.layer.test';
 const LOOPBACK_URL = /^(https?):\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?(?=[/?#]|$)/i;
 // Claude Code's own variables. The rest of the lender's environment (its locale too: the template's is the one run on HVF)
 // stays out of the guest.
-const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ|SHELL)$/;
+const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ)$/;
 // Measured on HVF with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git,
 // and no keychain of the project machine's.
 const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp.json',
   '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-settings.json',
   '/Library/Managed Preferences/com.anthropic.claudecode.plist', '/Library/Managed Preferences/unknown/com.anthropic.claudecode.plist',
   '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
-  '/bin', '/bin/git', '/bin/security', '/bin/sh', '/etc', '/lib', '/sbin', '/usr/bin/git', '/var'];
+  '/bin/git', '/bin/security', '/etc', '/lib', '/sbin', '/usr/bin/git', '/var'];
 
 function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
@@ -145,9 +159,11 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       return { ...refused, code: refusedAs, message: message || (known ? refused.message : `Nocturne 预检拒绝（${refusedAs}）`) };
     },
   });
+  const upgrade = (wants, version) => ({ ...selected, message: `${wants}需要 Nocturne 运行器 ${version} 或更新版本，请升级本机 Nocturne${selected.version ? `（当前 ${selected.version}）` : ''}` });
+  if (selected.missing?.includes('linux-exec')) return upgrade('Linux 原生命令转发', '2.5.0');
   // The runners before 2.4.0 take explicit tokens alone.
   if (selected.missing?.some(feature => feature.startsWith('credential')))
-    return { ...selected, message: `Linux 原生登录需要 Nocturne 运行器 2.4.0 或更新版本，请升级本机 Nocturne${selected.version && `（当前 ${selected.version}）`}` };
+    return upgrade('Linux 原生登录', '2.4.0');
   return selected;
 }
 
@@ -181,7 +197,7 @@ async function macUnready(candidates, signal, env, binding) {
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
 // `sha256` is the CLI's, as `layerUnready` checked it.
 export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256 } = {}) {
-  const tcp = {}, files = {};
+  const tcp = {}, files = { ...NO_SNAPSHOTS };
   const guest = path => {
     const rest = relative(home, path);
     if (!rest) return GUEST_HOME;
@@ -206,11 +222,12 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     // The lender's native credential store is not the guest's.
     if (!OWN.test(name) || typeof value !== 'string' || name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR') continue;
     if (name === 'CLAUDE_CODE_TMPDIR') vars[name] = GUEST_HOME + '/.tmp';
-    // SHELL is the project machine's. Another lender path means nothing in the guest.
-    else if (name !== 'SHELL' && value.startsWith('/')) { if (guest(value)) vars[name] = guest(value); }
+    // Another lender path means nothing in the guest.
+    else if (value.startsWith('/')) { if (guest(value)) vars[name] = guest(value); }
     else vars[name] = url(value);
   }
-  const guestHome = { directories: ['.claude'], ...Object.keys(files).length && { files } };
+  Object.assign(vars, { SHELL, CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1', CLAUDE_CODE_SHELL_PREFIX: SHELL_PREFIX });
+  const guestHome = { directories: ['.claude'], files };
   const native = nativeLogin(env);
   if (linux) {
     const targets = modelTargets(env);
@@ -222,6 +239,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
         path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
       home: guestHome,
+      exec: { rules: [FORWARDED], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
     };
@@ -234,7 +252,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     harness: { source: command, sha256, jit: true, argv, env: vars },
     home: guestHome,
     view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
-    exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }] },
+    exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: FORWARDED_ENV },
     network: { tcp },
     limits: { heapMiB: 64, threadMiB: 112 },
   };

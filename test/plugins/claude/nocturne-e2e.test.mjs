@@ -25,7 +25,7 @@ import { fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 const release = process.env.LEND_E2E_RELEASE;
 const root = '/private/tmp/claude-lend-repo';
 const mainModel = 'claude-sonnet-4-6';
-const bash = 'mcp__controller__workspace__bash';
+const bash = 'Bash';
 const offersBash = payload => payload.tools?.some(tool => tool.name === bash);
 
 const skip = !release && '需要 LEND_E2E_RELEASE 指向含透明标准流的 HVF 发布目录';
@@ -43,7 +43,7 @@ async function modelFixture(t, subscriptionType, project) {
       organization: { uuid: '22222222-2222-4222-8222-222222222222', name: 'Synthetic', organization_type: 'claude_' + subscriptionType } });
     if (!request.url.startsWith('/v1/messages') || request.url.includes('count_tokens')) return response.end('{}');
     const payload = JSON.parse(body);
-    // The isolated entry uses Claude's default model. Identify its main requests by the controller tool, never a title request.
+    // The isolated entry uses Claude's default model. Identify its main requests by the Bash tool, never a title request.
     const tool = (payload.model === mainModel || offersBash(payload)) && replies.shift();
     requests.push({ payload, headers: request.headers, content: project?.content('note.txt') });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -341,12 +341,11 @@ test('Claude Code in Nocturne: two cold runs, resume after a denied workspace st
     system: system.match(/Primary working directory:[^\n]*/)?.[0], models: requests.length }));
 });
 
-// Nocturne hashes spawn targets and records the errno in bytes for spawn-reject.
-// With native tools sealed Claude 2.1.333 probes /bin/sh, but never respawns itself as rg.
 async function checkRuns(t, { directory, model }, checkout) {
   const layer = join(directory, 'claude-private', 'nocturne');
   const runs = (await readdir(layer)).sort();
   assert.equal(runs.length, 2);
+  // Nocturne hashes connection targets.
   const endpoint = hash('sha256', 'loopback.nocturne.test:' + new URL(model).port);
   for (const [index, run] of runs.entries()) {
     const dir = join(layer, run);
@@ -354,15 +353,7 @@ async function checkRuns(t, { directory, model }, checkout) {
     const events = (await readFile(join(dir, 'state', 'audit.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
     const first = events.find(e => e.op === 'tcp-connect' && e.target === endpoint);
     assert.ok(first, '未连接本地模型');
-    const spawns = events.filter(e => e.op.includes('spawn'));
-    const sh = hash('sha256', '/bin/sh');
-    assert.deepEqual(spawns.map(e => [e.op, e.target, e.result, e.bytes, e.sha256]), [
-      ['absent-spawn', sh, 'missing', undefined, undefined],
-      ['spawn-reject', sh, 'flags=0x400c actions=[open,dup,dup,chdir] cwdChanged=false', 2, undefined],
-    ]);
-    const rejected = spawns[1];
-    assert.ok(rejected.seq < first.seq);
-    t.diagnostic(`${index ? 'resume' : 'cold'} startup /bin/sh ${rejected.result} errno=${rejected.bytes}, runtime spawns=0, exit=${record.exit.code}`);
+    t.diagnostic(`${index ? 'resume' : 'cold'} exit=${record.exit.code}`);
     assert.deepEqual(events.filter(e => e.result === 'fault' || e.result === 'exit-125'), []);
     assert.equal(record.harness.sha256, 'f6e6e83714cb7d73c65e2235e1df6a008f44e4668b3cfecc1dea9631c8159d12');
     assert.equal(record.projectEnvironment.root, checkout);
@@ -383,7 +374,7 @@ for (const rtt of latencies) test(`Claude lend latency RTT ${rtt} ms`, {
   assert.equal(rounds.length, 2);
   const result = rounds[1].messages.at(-1).content.find(b => b.tool_use_id === 'marker');
   assert.ok(result && !result.is_error);
-  assert.match(result.content[0].text, /CONTROLLER_SEARCH_42/);
+  assert.match([result.content].flat().map(part => part.text ?? part).join(''), /CONTROLLER_SEARCH_42/);
 });
 
 for (const git of [true, false]) {
@@ -405,18 +396,16 @@ for (const git of [true, false]) {
       const rounds = f.requests.slice(start).map(r => r.payload).filter(offersBash);
       assert.equal(rounds.length, 2);
       const [request, answer] = rounds;
-      for (const round of rounds) assert.ok(!round.tools.some(tool => ['Bash', 'Grep'].includes(tool.name)));
+      for (const round of rounds) assert.ok(!round.tools.some(tool => tool.name.startsWith('mcp__controller__')));
       const result = answer.messages.at(-1).content.find(b => b.type === 'tool_result' && b.tool_use_id === id);
       assert.ok(result && !result.is_error, JSON.stringify(answer.messages.at(-1)));
-      const { exitCode, output } = JSON.parse(result.content[0].text);
-      assert.equal(exitCode, 0);
-      assert.equal(output, expected);
+      assert.equal([result.content].flat().map(part => part.text ?? part).join(''), expected);
       return request.messages;
     }
-    await prompt('cwd', 'Remember secret_743 and check cwd', 'pwd -P', project.checkout + '\n');
+    await prompt('cwd', 'Remember secret_743 and check cwd', 'pwd -P', project.checkout);
     await until(1);
     const history = await prompt('search', 'Recall the password and search',
-      '/usr/bin/grep -n CONTROLLER_SEARCH marker.txt', '2:CONTROLLER_SEARCH_42\n');
+      '/usr/bin/grep -n CONTROLLER_SEARCH marker.txt', '2:CONTROLLER_SEARCH_42');
     assert.match(JSON.stringify(history), /secret_743.*"tool_use_id":"cwd".*DONE_\d+.*Recall the password and search/);
     await until(2);
     await session.close();

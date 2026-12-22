@@ -8,13 +8,13 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、解析不准的命令），`bypassPermissions` 也跳不过它。普通会话在这一档遇到它时不弹卡：拒绝这次调用，把 Claude Code 给的原因交回 Claude 改写后重试。只按请求里的 `decisionReasonType`（`safetyCheck`、`subcommandResults`）认，不看原因文字；你自己设的 `ask` 规则（`rule` 或带 `matchedAskRule`）、缺类型或原因的请求照常弹卡。同一会话（子 Agent 各算各的）连续退回 3 次仍没过，下一次弹卡问你；它自己有调用成功，或主会话开始新一轮（只清主会话的），就重新计数。其他审批模式照常弹卡，插件从不替你放行。
 
-好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
+好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。出借隔离方式为内置 MCP 时，文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。隔离方式为 Nocturne 时，Claude 用自己的原生工具，见「[Nocturne 出借](#nocturne-出借)」。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
 ## 隔离运行时（1.26.3）
 
 封装按线程、借用按参与者保留独立的空工作目录、HOME、SDK 配置与历史。只有原生登录存储沿用本机设置。冷恢复沿用私有历史，刷新历史快照中的工具声明。旧借用历史按原工作目录迁入，清理会话时一并删除。普通本机编码会话仍使用项目目录和本机 HOME。
 
-协商名单没有 `workspace` 时仅连接具名服务。旧桥没有传名单时探测根服务的全部工具页。明确未授权或没有工作区工具时省略根服务，发现失败则拒绝打开。没有任何服务时仍禁用原生工具。入口保持 `dontAsk`，只允许注册服务的工具。
+协商名单没有 `workspace` 时仅连接具名服务。旧桥没有传名单时探测根服务的全部工具页。明确未授权或没有工作区工具时省略根服务，发现失败则拒绝打开。没有任何服务时仍禁用原生工具。入口保持 `dontAsk`，只允许注册服务的工具。本段只适用于内置 MCP，Nocturne 会话从不连接根服务。
 
 运行时分别报告借用凭据和本次目录探测状态，缓存兜底会标明原因。借用只认本机 Claude SDK 接受的原生登录。单独配置的 Messages 服务即使能列出模型，也不能让借用凭据就绪。两个入口均支持系统提示、图片输入和图片工具结果，回环测试中小图和超过 16 KiB 的 PNG 均内联，没有额外元工具。
 
@@ -53,7 +53,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。休眠也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话被唤醒后不再重新生成。
 
-1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（借用会话没有 Bash 工具），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
+1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
 
 隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
 
@@ -78,6 +78,41 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。新会话只使用 `nocturne` 提供方已放行、就绪且通过核验的制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
+**原生工具（1.32.0 起）。** Claude 在 Nocturne 里用自己的工具读写项目、执行命令，不再挂主控的 `controller` 服务，MCP 只剩协商名单里的具名服务。开放的工具共 12 个：`Read`、`Edit`、`Write`、`NotebookEdit`、`Glob`、`Grep`、`Bash`、`TaskStop`、`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`ToolSearch`。其余原生工具（联网、定时、子 Agent、Skill 等）都不开放，不读设置文件、不带自动记忆。没有具名服务时，会话不等待任何 MCP 服务。
+
+- `initialize` 带 `coda.workspace-files` 且 Nocturne 可用时，提前完成一次项目机握手，并在 `agentCapabilities._meta.coda.workspaceAccess` 里报 `{ mode: 'provider-mount', root }`。`root` 须是规范的绝对路径。开会话时复用这次握手的结果，不再请求一次。目录探测和内置 MCP 不报。
+- 主控工具时期建立的 Nocturne 会话可以直接恢复：历史里记录的旧工具声明会先清掉，之后用原生工具。
+
+**命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，以裸名 `zsh` 启动时，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
+
+- 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。
+- 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <客体临时文件>`，项目机上没有这个路径。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
+- 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
+- 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
+
+**审批。** 审批分两层，各管各的。
+
+项目机侧是常规审批的唯一门禁。`coda.workspace-files` 按项目机自己的档位执行，出借机不知道也改不了这个档位：
+
+| 项目机档位 | 写文件 | 执行命令 |
+| --- | --- | --- |
+| `safe`（只读） | 拒绝（`EROFS`） | 拒绝（`EACCES`） |
+| `manual`（默认） | 弹卡，可选择本会话放行工作区写入 | 逐条弹卡 |
+| `full` | 直接执行 | 直接执行 |
+
+出借侧的会话有四档，运行中可以切换，其他档位不可用：
+
+| 会话模式 | Claude Code 内部模式 | 行为 |
+| --- | --- | --- |
+| `default`、`bypassPermissions` | `bypassPermissions` | 不弹常规审批卡，交给项目机决定 |
+| `plan` | `plan` | 直接拒绝 Bash 和写文件，只允许写计划文件 |
+| `dontAsk` | `dontAsk` | 直接拒绝 Bash 和写文件 |
+
+- 前两档遇到 Claude Code 自带的安全检查，先把原因退回 Claude 改写，规则同普通会话。连续退回 3 次仍没过，第 4 次由出借侧弹卡确认，因为项目机可能正处于 `full`。批准后仍按项目机的档位执行。
+- `plan` 和 `dontAsk` 的拦截由 `PreToolUse` 钩子完成。Claude Code 自己判定为只读的命令不会请求许可，只靠 `canUseTool` 拦不住。
+- `AskUserQuestion` 和 `ExitPlanMode` 照常询问。Claude 自己进入计划模式（`EnterPlanMode`）时，会话模式同步为 `plan`；计划获批后，出借侧回到进入计划前的模式。
+- 卡片上只留本会话范围的规则建议，不展示写设置文件、增删目录、切换模式的建议。
+
 **导入检查（仅 Mac）。** 能不能跑本版 Claude 只问引擎：出借机用已核验的 `nocturne` 执行 `imports <SDK 平台包里的 claude>`，限时 5 秒，不执行 Claude，不看清单里的登记。按报告的 `schema`（`nocturne-imports@2`）、`sha256`（须等于本机算出的 CLI 摘要）、退出码、`status` 和 `counts.uncovered` 判定，其他字段忽略（带 `dyldCache` 的旧报告和带 `runtime` 的新报告都接受）：
 
 | 引擎的回答 | 结论 |
@@ -90,7 +125,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 预检过的摘要写进启动描述的 `harness.sha256`，启动的就是 SDK 自己会启动的那个文件，运行器启动前按真实文件重核，预检之后被替换会拒绝启动。
 
-现有 Mac 引擎装载不了当前 SDK 的 Claude（可执行的 `__TEXT.1` 段），因此仍拒绝。
+现有 Mac 引擎装载不了当前 SDK 的 Claude（可执行的 `__TEXT.1` 段），因此仍拒绝，不会自动回落。要继续出借，请把「出借隔离方式」改回内置 MCP（`app-sealed`）。
 
 **准入。** 在会话打开（`session/new`、`session/load`）时检查，之后各轮不再查。下列情况都拒绝打开，ACP 错误为 `-32603`，`data.reason` 带原因码：
 
@@ -114,9 +149,9 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
-- `SHELL` 取项目机的登录 shell。
+- `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
-- `view.absent` 去掉托管设置和 git 等路径。客体不能访问项目机的钥匙串。
+- `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell）。客体不能访问项目机的钥匙串。
 
 **凭据。** `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN` 由 `harness.env` 传入，客体不声明凭据文件，拒绝执行 `/usr/bin/security`。`CODA_CLAUDE_OAUTH_TOKEN_FILE` 仍在出借机展开成 OAuth token，优先于云服务商设置。模型目录继续由出借机 SDK 探测，没有登录时 `readiness.credentials.state` 为 `missing`。
 
@@ -136,7 +171,9 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝码取自报告的 `readiness.reason`（小写字母、数字和连字符，最长 64 个字符，如 `busy`、`engine-changed`；缺失或不合格时为 `unavailable`）。公开说明取自 `readiness.message`，要求是不含换行和 NUL 的非空字符串，否则用插件对该码的说明；插件没收录的码说明为 `Nocturne 预检拒绝（<码>）`。打开会话被拒时，ACP 错误的 `data.reason` 带上拒绝码。`readiness.detail` 和 stderr 不对外展示。
 
-**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`，`harness.sha256` 是本机 CLI 的摘要。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
+**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`，`harness.sha256` 是本机 CLI 的摘要。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
+
+`linux-exec`（1.32.0 起）用来把 shell 转发到项目机，需要 Nocturne 运行器 2.5.0。旧运行器会拒绝打开并提示升级，命令不会改在出借机上执行。
 
 **原生登录（1.30.0 起）。** 没有显式凭据时使用出借机的 Claude 登录，`requires` 再加 `credentials` 和 `credential-writeback`，需要 Nocturne 运行器 2.4.0。旧运行器会拒绝打开，并提示升级。
 
