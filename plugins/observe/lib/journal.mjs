@@ -10,17 +10,17 @@
 // 追加、重放、补写、改状态、淘汰与压缩都在同一个串行执行器里（#run），一次只有一件在改账本与窗口状态。
 //
 // 不变量（随机交错测试 test/plugins/observe/interleave.test.mjs 逐步核对）：
-// 1. 引擎里某窗口的标记为 1 ⇒ 该窗口清单里的每个样本都在引擎里，值等于账本里先到的那个值。
+// 1. 引擎里某窗口的标记为 1 ⇒ 该窗口清单里的每个样本都在引擎里，值等于账本里留下的那个值。
 //    做法：标记只在本代引擎核对过样本之后发；核对绑定引擎代次（样本 verifiedGen、标记 markedGen），一次写入只打到任务开头取定的那个引擎进程，
-//    途中换代就作废；冲突按先到者胜，已存的值不改。
+//    途中换代就作废；收件时的冲突按先到者胜，已存的值不改；只有读回重叠的追加时取较大的。
 // 2. 回执为 written 时，回执里的 complete 等于引擎里的标记。做法：written 与 complete 在执行器里同一次读出。
 // 3. 故障停止后，每个已接收的窗口经有限次补写或重放都到 written。做法：没到 written 的都在补写或重放名单里，
 //    失败只留在原地等下次，不会被跳过；重放名单清空才收尾。
 // 4. 已回执 written 的样本，之后任何强杀重启都还查得到。做法：样本按引擎健康运行时长保留，每次重新就绪全量重放。
 // 发标记前先把「准备发布，值为 v」记进账本（intent）：写入结果不确定时按记下的值续写；intent 或已发布的值是 1 时，
 // 窗口就算完整，之后的冲突只拒那一条，不再改成 0（引擎同一毫秒留最大值，降不下来）。
-// 账本里也可能有收件时判不到的冲突：新旧宿主交接时两个写者重叠，后一个不知道窗口已收过，又追加了一遍。读回时（#apply）窗口到过
-// written 的（published 不是 null），以先写入并核对过的为准：同键异值忽略后来的并记日志，清单与已发布的标记也留先前的，新键照常并入。
+// 账本里也可能有收件时判不到的冲突：新旧宿主交接时两个写者重叠，后一个不知道窗口已收过，又追加了一遍。读回时（#apply）同键异值
+// 一律取较大的值并记日志，不论谁先谁后、核对过没有：引擎里留下的就是最大的那个。标记同理，可能已按 1 发出的不退回；清单留先到的，同收件时一样。
 import { mkdir, open as openFile, readFile, rename, rm, stat, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { realClock } from './clock.mjs';
@@ -216,11 +216,13 @@ export class Journal {
     return key === undefined ? undefined : this.#value(w, key);
   }
 
-  // 样本（键不重复）并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。每个键只留一份，原有的键取新给的值。
+  // 样本并进窗口的索引：连同原有的排成一段新的有序区，追加在索引区末尾，旧的那段算空洞。每个键只留一份，值取较大的。
   #index(w, pairs) {
-    const given = new Set(w.n ? pairs.map(([key]) => key) : []);
-    for (let i = 0; i < w.n; i++) if (!given.has(this.arena[w.off + i])) pairs.push([this.arena[w.off + i], this.arena[w.off + w.n + i]]);
-    const merged = pack(pairs);
+    const values = new Map();
+    const take = (key, value) => { if (!(values.get(key) >= value)) values.set(key, value); };
+    for (let i = 0; i < w.n; i++) take(this.arena[w.off + i], this.arena[w.off + w.n + i]);
+    for (const [key, value] of pairs) take(key, value);
+    const merged = pack([...values]);
     this.garbage += 2 * w.n;
     w.n = 0;
     if (this.used + merged.length > this.arena.length) this.#repack(merged.length);
@@ -299,18 +301,16 @@ export class Journal {
     }
     if (!w) return void (this.dead += size);
     if (event.t === 'manifest') {
-      if (w.published !== null && w.manifestAt !== null) return void (this.dead += size);
-      this.dead += w.manifestBytes;
+      if (w.manifestAt !== null) return void (this.dead += size);
       Object.assign(w, { manifest: this.#decode(w, event.manifest), manifestAt: at, manifestBytes: size });
     } else if (event.t === 'lines') {
       w.lines ??= new Map();
       const taken = new Map();
       for (const line of event.lines) {
-        const { metric, values: [value], timestamps: [ts] } = line, key = this.#key(w, seriesKey(metric), ts), kept = this.#value(w, key);
-        if (w.published !== null && kept !== undefined && kept !== value) {
-          console.error(`observe：账本里窗口 ${windowText(w)} 核对过之后又来了不同的值，忽略后来的：${sampleText(metric, ts)} 保留 ${kept}、忽略 ${value}`);
-          continue;
-        }
+        const { metric, values: [value], timestamps: [ts] } = line, key = this.#key(w, seriesKey(metric), ts), had = taken.get(key) ?? this.#value(w, key);
+        if (had !== undefined && had !== value)
+          console.error(`observe：账本里窗口 ${windowText(w)} 的同一样本有两个值，取较大的：${sampleText(metric, ts)} 保留 ${Math.max(had, value)}、丢掉 ${Math.min(had, value)}`);
+        if (had > value) continue;
         w.lines.set(key, line);
         taken.set(key, value);
       }
@@ -321,7 +321,9 @@ export class Journal {
       w.indexBytes += size;
     } else if (event.t === 'state') {
       this.dead += w.stateBytes;
-      Object.assign(w, { state: event.state, published: event.published ?? w.published, intent: event.intent ?? null, stateBytes: size });
+      // 重叠的写者不知道标记 1 已发布或准备发布过：不让它的进度把 1 抹掉（intent 到 written 才清）。
+      const published = w.published === 1 ? 1 : event.published, intent = w.intent === 1 && event.state !== 'written' ? 1 : event.intent ?? null;
+      Object.assign(w, { state: event.state, published, intent, stateBytes: size });
       // 标记发布并核对完，清单就不再常驻，之后要用时按 manifestAt 从账本读回。
       if (event.state === 'written') w.manifest = null;
     } else this.dead += size;
