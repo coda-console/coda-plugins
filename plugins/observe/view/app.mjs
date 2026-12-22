@@ -107,10 +107,11 @@ function statusCard() {
     h('div', { class: 'line' }, h('h2', {}, '状态'), h('span', { class: `badge ${tone}` }, text)),
     s.reason ? h('p', { class: `note ${tone}` }, s.reason) : null,
     !s.ingest.ok && s.state === 'ready' ? h('p', { class: 'note warn' }, s.ingest.reason) : null,
+    journal.failing ? h('p', { class: 'note warn' }, `${journal.failing.windows} 个窗口没核对成，会再试，查询里当不完整剔除。最近一条：${journal.failing.reason}`) : null,
     h('dl', { class: 'kv' },
       h('dt', {}, '引擎'), h('dd', {}, `${engine.state}${engine.version ? ` · v${engine.version}` : ''}`),
       h('dt', {}, '磁盘预算'), h('dd', {}, budget.usedBytes === undefined ? '还没统计' : `已用 ${mib(budget.usedBytes)} / ${mib(budget.limits.maxBytes)}`),
-      h('dt', {}, '账本'), h('dd', {}, `${journal.windows} 个窗口，${journal.pending} 个待写${journal.replaying ? `，重放中剩 ${journal.replaying.left}` : ''}`)));
+      h('dt', {}, '账本'), h('dd', {}, `${journal.windows} 个窗口，${journal.pending} 个没核对过${journal.replaying ? `，重放中剩 ${journal.replaying.left}` : ''}`)));
 }
 
 function growthRow(item, tone) {

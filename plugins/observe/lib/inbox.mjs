@@ -121,8 +121,9 @@ export function parseManifest(manifest, { catalog, window: { start, end } }, who
 
 export class Inbox {
   // journal：账本（journal.mjs）。local：{ machine, node }，本机记录发布、短 ID 分配之后才有。
-  constructor({ journal, stateDir, clock = realClock }) {
-    Object.assign(this, { journal, stateDir, clock });
+  // blocked()：账本还打不开时的原因（等上一个进程停手等），没有是 null。
+  constructor({ journal, stateDir, clock = realClock, blocked = () => null }) {
+    Object.assign(this, { journal, stateDir, clock, blocked });
     this.accepting = false;
     this.allocating = Promise.resolve();
     this.local = null;
@@ -130,7 +131,7 @@ export class Inbox {
 
   // 宿主核验原生机主和设备，本机插件仍按插件 ID 认。客户端并发首次上报时串行分配节点，避免覆盖 nodes.json。
   async identify(caller) {
-    if (!this.local) throw new ObserveError('service_unavailable', 'observe 还没认出本机，稍后再报', { retryAfterMs: 5_000 });
+    if (!this.local) throw new ObserveError('service_unavailable', this.blocked() ?? 'observe 还没认出本机，稍后再报', { retryAfterMs: 5_000 });
     if (caller?.friend || caller?.delegatedFriend) throw new ObserveError('forbidden', '好友不能向 observe 上报');
     if (caller?.principal && caller.principal.owner !== true) throw new ObserveError('forbidden', '访客引起的调用不能向 observe 上报');
     if (caller?.machine !== this.local.machine) throw new ObserveError('forbidden', 'observe 只收本机的上报');

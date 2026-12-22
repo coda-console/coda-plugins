@@ -67,6 +67,7 @@ export class Engine {
     this.generation = 0;
     this.failures = 0;
     this.proc = null;
+    this.running = new Set(); // 起过、还没退出的引擎进程（含已强杀、还没收到退出的）
     this.listeners = new Set();
     this.#set('stopped');
   }
@@ -92,16 +93,20 @@ export class Engine {
   // 单飞：重复调用拿同一个 Promise。停用之后不再启动。
   start() { return this.booting ??= this.#boot(); }
 
+  // 停掉引擎，等在走的启动流程和起过的进程都结束才返回：之后没有谁再写数据目录与凭据目录。
   async stop() {
     this.disposed = true;
     this.clock.clearTimeout(this.timer);
+    this.probing?.kill('SIGKILL');
     const { proc } = this;
     this.proc = null;
     this.#set('stopped');
+    proc?.child.kill('SIGTERM');
+    const result = await proc?.exited;
+    await Promise.all([this.booting, this.launching]);
+    await Promise.all([...this.running].map(p => p.exited));
     let kind = this.pending;
     if (proc) {
-      proc.child.kill('SIGTERM');
-      const result = await proc.exited;
       // 读不到退出结果（宿主先中断了进程句柄再停用模块）就什么都不记，下一代判 unknown。
       kind = result && worse(kind ?? 'clean', result.code === 0 && !result.signal ? 'clean' : 'abnormal');
     }
@@ -137,18 +142,20 @@ export class Engine {
       await rm(this.lastExit, { force: true });
       this.pending = recorded === 'clean' || recorded === 'abnormal' ? recorded : 'unknown';
     } catch (error) { return this.disposed || this.#set('failed', `引擎启动流程出错：${error.message}`); }
-    await this.#launch();
+    await (this.launching = this.#launch());
   }
 
   // 二进制 -version 报的完整发布版本：`victoria-metrics-…-tags-v<版本>-<距标签的提交数>-g<提交>`，
   // 如 1.158.0、1.158.0-rc.1；不在标签上的构建记成 `<版本>+<提交数>`。回答 `{ version }` 或 `{ reason }`，限时结束。
   async #binaryVersion() {
     const child = await this.spawn(this.binary, ['-version'], {});
+    this.probing = child;
     const proc = this.#adopt(0, child, null, null);
     let timer;
     const deadline = new Promise(resolve => { timer = this.clock.setTimeout(() => resolve('timeout'), VERSION_MS); });
     const result = await Promise.race([proc.exited, deadline]);
     this.clock.clearTimeout(timer);
+    this.probing = null;
     if (result === 'timeout') {
       // 到点就报，不等它的退出通知或输出关闭：尽力强杀，不再读它的输出。
       child.kill('SIGKILL');
@@ -205,6 +212,7 @@ export class Engine {
   }
 
   async #launch() {
+    if (this.disposed) return;
     const generation = ++this.generation;
     this.#set('starting');
     try {
@@ -216,8 +224,11 @@ export class Engine {
         let child;
         try { child = await this.spawn(this.binary, this.#args(port, file), { cwd: this.dir }); }
         catch (error) { return this.#ended(generation, 'abnormal', `引擎起不来：${error.message}`); }
+        const proc = this.#adopt(generation, child, port, authorization);
+        this.running.add(proc);
+        proc.exited.then(() => this.running.delete(proc));
         if (this.#stale(generation)) return void child.kill('SIGKILL');
-        const proc = this.proc = this.#adopt(generation, child, port, authorization);
+        this.proc = proc;
         const outcome = await this.#waitReady(proc);
         if (outcome === 'stale') return;
         if (outcome === 'ready') return this.#ready(proc);
@@ -333,6 +344,6 @@ export class Engine {
     if (++this.failures > RESTARTS) return this.#set('failed', `${reason}；已连续重启 ${RESTARTS} 次，不再重试`);
     const delay = Math.min(BACKOFF_MS * 2 ** (this.failures - 1), BACKOFF_MAX_MS);
     this.#set('backoff', reason, { attempt: this.failures, retryAt: this.clock.now() + delay });
-    this.timer = this.clock.setTimeout(() => { if (!this.#stale(generation)) this.#launch(); }, delay);
+    this.timer = this.clock.setTimeout(() => { if (!this.#stale(generation)) this.launching = this.#launch(); }, delay);
   }
 }
