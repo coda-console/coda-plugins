@@ -1329,6 +1329,35 @@ test('the window told on a service\'s model is that model\'s, whatever the histo
   assert.equal(c.updates().findLast(u => u.sessionUpdate === 'usage_update').size, 131072);
 });
 
+test('a service that counts a response only at its end has that count told, turn after turn; Claude\'s own models keep the start\'s', async t => {
+  const service = await modelService(t);
+  const c = await setup(t, { env: service.env });
+  await c.open();
+  const none = { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 };
+  let asked;
+  const turn = async (start, end, parent) => {
+    const pending = c.prompt('manual'); await until(() => ![undefined, asked].includes(queries.get(c.sessionId).inputId));
+    const query = queries.get(c.sessionId), id = crypto.randomUUID(), of = parent ? { parent_tool_use_id: parent } : {};
+    const stream = event => query.emit({ type: 'stream_event', ...of, event });
+    stream({ type: 'message_start', message: { id, model: 'any', usage: start } });
+    query.emit({ type: 'assistant', ...of, message: { id, usage: start, content: [] } });
+    stream({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: end });
+    query.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuid: query.inputId,
+      modelUsage: { 'fake/alpha': { contextWindow: 1000000 }, 'other-model': { contextWindow: 200000 } } });
+    await pending; asked = query.inputId;
+    const { used, size, _meta } = c.updates().findLast(u => u.sessionUpdate === 'usage_update');
+    return [used, size, _meta?.coda?.contextTokens];
+  };
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+  assert.deepEqual(await turn(none, { output_tokens: 2 }), [0, 0, undefined], 'none said, none told');
+  assert.deepEqual(await turn(none, { input_tokens: 700000 }, 'child-tool'), [0, 0, undefined], 'a subagent\'s is not the session\'s');
+  assert.deepEqual(await turn(none, { input_tokens: 32445, cache_read_input_tokens: 768, output_tokens: 2 }), [33213, 1000000, 33213]);
+  assert.deepEqual(await turn(none, { input_tokens: 230, cache_read_input_tokens: 33024, output_tokens: 2 }), [33254, 1000000, 33254]);
+  assert.deepEqual(await turn({ input_tokens: 4 }, { input_tokens: 57 }), [57, 1000000, 57], 'the start\'s was a guess');
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'other-model' });
+  assert.equal((await turn({ input_tokens: 100 }, { input_tokens: 900 }))[0], 100);
+});
+
 test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says neither', async t => {
   const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
   for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', {}]]) {
