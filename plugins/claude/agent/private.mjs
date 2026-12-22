@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 // The pinned SDK indexes JSONL transcripts by canonical cwd (including its long-path suffix).
-function project(dir) {
+export function project(dir) {
   const slug = dir.replace(/[^a-zA-Z0-9]/g, '-');
   if (slug.length <= 200) return slug;
   let hash = 0;
@@ -100,6 +100,15 @@ export async function migratePackaged(layout, cwd, id) {
   await copyFile(source, target, constants.COPYFILE_EXCL);
 }
 
+// A transcript's line, without the tools a prompt_snapshot recorded.
+export function withoutTools(line) {
+  if (!line.includes('"prompt_snapshot"')) return line;
+  const row = JSON.parse(line);
+  if (row.attachment?.type !== 'prompt_snapshot' || !row.attachment.tools?.length) return line;
+  row.attachment.tools = [];
+  return JSON.stringify(row);
+}
+
 // CLI 2.1.333 reuses declarations from prompt_snapshot by name even if tools/list
 // supplied a new schema. Invalidate just that cache before a cold resume.
 export async function refreshTools(layout, id, cwd = layout.cwd) {
@@ -112,16 +121,10 @@ export async function refreshTools(layout, id, cwd = layout.cwd) {
     const output = await open(temp, 'wx', 0o600);
     let changed = false;
     try {
-      for await (let line of source.readLines()) {
-        if (line.includes('"prompt_snapshot"')) {
-          const row = JSON.parse(line);
-          if (row.attachment?.type === 'prompt_snapshot' && row.attachment.tools?.length) {
-            row.attachment.tools = [];
-            line = JSON.stringify(row);
-            changed = true;
-          }
-        }
-        await output.writeFile(line + '\n');
+      for await (const line of source.readLines()) {
+        const fresh = withoutTools(line);
+        changed ||= fresh !== line;
+        await output.writeFile(fresh + '\n');
       }
     } finally { await output.close(); }
     if (changed) await rename(temp, file);

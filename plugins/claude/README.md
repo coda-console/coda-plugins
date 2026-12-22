@@ -101,6 +101,37 @@ Core 调用 `sandbox-catalog` 时，插件将外部沙箱投影为 `os-sandbox`�
 
 出借机沿用 app-sealed 的 `CLAUDE_SECURESTORAGE_CONFIG_DIR`（未指定时用原配置目录），按该目录和出借机的 `USER` 用 `/usr/bin/security` 读取钥匙串。条目不存在时才读该目录里的 `.credentials.json`。刷新和回退写入都先重读正本，来源或内容变了就返回冲突。核对通过后用 `security -i` 的 `add-generic-password -U` 更新原条目，文件来源则原子替换原文件。客体请求删除一律拒绝并记日志。写回命令超过 `security -i` 的 4096 字节限制时拒绝写回，避免凭据进入进程参数。
 
+### Linux 原生沙箱
+
+1.29.0 起，Linux x64 出借机放行 Nocturne 后，借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入覆盖、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
+
+**选路。** 没有绑定的会话按下表决定。已在沙箱里建立的会话不会改走 app-sealed，沙箱或登录方式不满足时直接拒绝。
+
+| 情况 | 运行方式 |
+| --- | --- |
+| 未安装或未放行 Nocturne | app-sealed |
+| 云服务登录、原生登录，或 `ANTHROPIC_BASE_URL` 是非回环的 `http` 地址 | app-sealed，原因写入 `readiness.catalog.reason` |
+| 已放行，`nocturne-lend check` 通过，项目机给出工作区 | 原生沙箱，目录的 `capabilities.isolation` 为 `os-sandbox` |
+| 已放行，但制品缺失或损坏、缺少特性、预检未通过或超时（30 秒）、名额已占用，或项目机没给工作区 | 拒绝打开，不退回 app-sealed |
+
+目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝原因取自报告的 `readiness.catalog.reason`，报告没有给出时用通用说明。
+
+**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`，`harness.sha256` 是本机 CLI 的摘要。只支持显式凭据：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
+
+网络默认拒绝，只放行下列目标：
+
+- 没有设置 `ANTHROPIC_BASE_URL` 时，放行 `api.anthropic.com:443`。
+- 设置了 `https` 地址时，只放行该主机和端口。
+- 出借机回环上的 MCP 和模型服务，`localhost`（不分大小写）和 `127.0.0.1` 在 URL 里都写作 `127.0.0.1:<端口>`，授权键写作 `loopback.layer.test:<端口>`。
+
+**会话历史。** 私有 HOME 归 `nocturne-lend` 的执行身份所有，插件不能直接读写。`run`、`check`、`home` 和 `forget` 都用会话目录作为 `CODA_ISOLATED_DIR`。
+
+- `sandbox-<会话>.json` 除绑定外还记录 `cwd`、`hasHistory`（首轮成功后写入）和 `title`。标题只存在这里，不写进原生历史。
+- 首次启动 `nocturne-lend run` 前先写入绑定，启动中途失败也保留，删除会话时据此清理私有 HOME。
+- 恢复会话前，用 `home get` 读取历史，清掉过期的工具快照后用 `home put` 写回。
+- 删除会话时先调用 `nocturne-lend forget`，再删本地目录。清理失败时保留目录，供下次重试。找不到运行器时只删本地目录。
+- `.claude.json` 的身份标识不会同步进沙箱。
+
 **端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 
 ## MCP 配置不进命令行

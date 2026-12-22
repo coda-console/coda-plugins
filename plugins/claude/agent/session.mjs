@@ -16,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { nocturne, readBinding } from './lend.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
+import { SandboxHistory, bindingPath } from './linux.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
@@ -267,11 +268,14 @@ export class ClaudeSession {
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
-      if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
-      if (resume && !await this.sdk.getSessionInfo(resume, { dir: this.cwd })) throw failure('原生 Claude 会话不存在', -32002);
+      if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
+      else if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
+      if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
       const environment = await this.environment(this.env);
-      if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID();
+      // The Linux runner may make the session's HOME in a first run that fails: `forget` finds it by the binding alone.
+      if (this.sandbox) await this.bind();
+      if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
       const append = [context, instructions].filter(Boolean).join('\n\n');
       // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
@@ -368,10 +372,7 @@ export class ClaudeSession {
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
-      if (this.lent) {
-        try { await replaceCredentialFile(this.bindingPath(this.sessionId), JSON.stringify(this.layer.identity), this.borrowed.isolated.signal); }
-        catch { throw failure('无法保存会话沙箱绑定'); }
-      }
+      if (this.lent) await this.bind();
       this.phase = 'running';
       return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options(),
         ...(this.borrowed ? { _meta: { coda: { friendMcpNames: this.borrowed.names } } } : {}) };
@@ -380,15 +381,25 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
-  bindingPath(id) {
-    return join(this.borrowed.directory, 'sandbox-' + id + '.json');
+  async bind() {
+    const { identity } = this.layer;
+    try {
+      if (this.sandbox) await this.sandbox.save(this.sessionId, { ...identity, cwd: this.cwd });
+      else await replaceCredentialFile(bindingPath(this.borrowed.directory, this.sessionId), JSON.stringify(identity), this.borrowed.isolated.signal);
+    } catch { throw failure('无法保存会话沙箱绑定'); }
+  }
+  // Whether there is a native history to resume.
+  hasHistory(id) {
+    return this.sandbox ? this.sandbox.exists(id, this.cwd) : this.sdk.getSessionInfo(id, { dir: this.cwd });
   }
   async chooseLayer(facts, resume) {
-    const binding = resume && await readBinding(this.bindingPath(resume));
+    const { linux } = this.borrowed.layer, file = resume && bindingPath(this.borrowed.directory, resume);
+    const binding = resume && await readBinding(file);
     if (resume && !binding && await this.sdk.getSessionInfo(resume, { dir: this.cwd })) return;
-    const kept = resume && await this.sdk.getSessionInfo(resume);
+    // A history in the Linux sandbox is not readable here: the binding alone says where the session began.
+    const kept = resume && !(linux && binding) && await this.sdk.getSessionInfo(resume);
     const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined));
-    const result = selected.supported && !facts?.root ? { fallback: true, message: '项目机没有给出工作区' } : selected;
+    const result = selected.supported && !facts?.root ? { fallback: !linux, message: '项目机没有给出工作区' } : selected;
     if (!result.supported) {
       if (binding || kept) throw failure(`这个会话在 Nocturne 里建立，Nocturne 未就绪：${result.message}`);
       if (!result.fallback) throw failure(result.message);
@@ -396,7 +407,9 @@ export class ClaudeSession {
     }
     this.layer = result;
     this.lent = true;
-    this.cwd = kept?.cwd ?? facts.root;
+    const metadata = linux && binding ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+    if (linux) this.sandbox = new SandboxHistory({ runner: result.binary, directory: this.borrowed.directory, signal: this.borrowed.isolated.signal, metadata });
+    this.cwd = kept?.cwd ?? metadata?.cwd ?? facts.root;
   }
   // The SDK would put `mcpServers` in Claude's command line, where the servers' environment (Coda's token) shows to every user of
   // the machine. They go in a file only this user reads, by path, which stays until the session ends (`dropMcpConfig`).
@@ -432,7 +445,7 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, this.layer.release);
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, this.layer.release, this.layer.sha256);
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
@@ -568,7 +581,7 @@ export class ClaudeSession {
         this.phase = 'waking';
         const wake = this.wake = new AbortController();
         const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
-        const resume = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
+        const resume = await this.hasHistory(this.sessionId);
         signal.throwIfAborted();
         await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
         await this.initialized();
@@ -1005,7 +1018,7 @@ export class ClaudeSession {
         if (this.title) this.title.query = this.query;
         else {
           const sessionId = this.sessionId;
-          this.title = new SessionTitle({ sdk: this.sdk, query: this.query, cwd: this.cwd, sessionId, alive: () => ['starting', 'running'].includes(this.phase),
+          this.title = new SessionTitle({ sdk: this.sandbox ?? this.sdk, query: this.query, cwd: this.cwd, sessionId, alive: () => ['starting', 'running'].includes(this.phase),
             publish: title => this.update(sessionId, { sessionUpdate: 'session_info_update', title }) });
           this.title.append(this.titleContext ?? ''); this.titleContext = '';
           void this.title.refresh();
@@ -1255,6 +1268,7 @@ export class ClaudeSession {
       for (const prompt of this.prompts.values()) prompt.reject(unsent);
       this.prompts.clear(); this.usage.drop();
     }
+    if (!failed && !cancelled) this.sandbox?.recorded(this.sessionId);
     const titled = this.title?.refresh(!failed && !cancelled);
     // A borrowed session holds the prompt just answered (runIsolatedInput), the next input and its rest (advanceIsolated) until
     // the title settles, bounded.
@@ -1292,7 +1306,7 @@ export class ClaudeSession {
     this.borrowed.isolated.suspend();
     for (const input of this.pendingInputs.splice(0)) input.reject(refused(notRunning()));
     for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
-    await Promise.all([this.transition, this.retireIsolatedQuery()]);
+    await Promise.all([this.transition, this.retireIsolatedQuery(), this.sandbox?.saving.catch(() => {})]);
     this.end(null);
     this.dropMcpConfig();
     await this.layout?.cleanup?.();

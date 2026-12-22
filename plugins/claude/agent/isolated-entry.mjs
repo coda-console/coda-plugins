@@ -5,6 +5,7 @@ import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
 import { takeCandidates } from './lend.mjs';
 import { layerUnready, lendProcess } from './layer.mjs';
+import { linuxNative } from './linux.mjs';
 import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
 
@@ -25,8 +26,9 @@ process.chdir(layout.cwd);
 // Claude Code runs in Nocturne where the session can (session.mjs chooseLayer), with the private HOME as its own.
 const home = layout.env.HOME;
 const layer = {
-  unready: (signal, binding) => layerUnready(candidates, signal, process.env, binding),
-  spawn: (launch, onRunning, manifest) => lendProcess(launch, { manifest, callback, home, onRunning }),
+  linux: linuxNative(),
+  unready: (signal, binding) => layerUnready(candidates, signal, process.env, binding, { directory }),
+  spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { manifest, callback, home, onRunning, directory, sha256 }),
 };
 const native = await openIsolated({
   directory, layout, signal, stop, layer, idle: () => callbacks === 0,
