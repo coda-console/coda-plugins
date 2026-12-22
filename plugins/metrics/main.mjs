@@ -2,16 +2,20 @@
 // 打开 <状态目录>/metrics.sqlite，登记 metrics/series@1 的 6 个操作，由调度器采样本机持有的 metrics/source@1，并发布本机唯一的一条 metrics/series@1 发现记录。
 // 保留期只在首次建库时取设置里的值并持久化进库，此后设置变化只热更新采样周期与容量上限，绝不改保留期（缩短要经 preview-retention 预览、带令牌 apply-retention）。
 // storage 的按来源统计合并调度器的当前状态：已发现但还没写入、或首轮就失败的来源也列出，失败原因进 lastError。
-// 发现记录的发布有界：启动就绪、每轮维护（60 秒）、来源数或序列数变化、有效来源集合变化、apply-retention 与 purge-source 完成后各一次；
-// 10 秒一次的采样本身不发布。发布全部合并成单飞：进行中时来的请求并进紧接着的一次。
-// 预览重算或发布失败时不回滚已提交的数据改动：previewDirty（refreshError 或 publishError 非空，即刷新或发布还欠着）保持为真，每轮维护的刷新会自动重试；
-// apply-retention、purge-source 的结果里带 previewSynced 与脱敏后的 previewError，让调用方知道目录里的预览还没跟上。
+// 发现记录有界发布：10 秒一次的采样本身不发布。每分钟维护都刷新预览缓存；发现记录只在启动就绪、来源数/序列数/有效来源集合变化
+// （shape() 变化）、apply-retention 与 purge-source 完成后立即发布，或常规维护 tick 距上次成功发布满 5 分钟且记录内容（spec、status、labels）确有变化时发布。
+// 发布全部合并成单飞：进行中时来的请求并进紧接着的一次。
+// 预览重算或发布失败时不回滚已提交的数据改动：previewDirty（刷新或发布还欠着）保持为真，直到后续刷新成功并发布成功才清掉；
+// 只有 apply-retention、purge-source 在刷新失败时不发布过期预览，启动、shape() 变化与常规 tick 仍按当前记录内容是否有差异决定是否发布，
+// 超预算期间内容不再变时不会重复发布；两个写操作的结果里带 previewSynced 与脱敏后的 previewError，让调用方知道目录里的预览还没跟上。
 import { hostname } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { Scheduler } from './lib/scheduler.mjs';
 import { MetricsError, openStore } from './lib/store.mjs';
 
 const SERIES = 'metrics/series@1', MACHINE = 'coda/machine@1', KEY = 'local', NAME = '观测存储';
 const MB = 1024 * 1024, DEFAULT_INTERVAL_SECONDS = 10;
+const PREVIEW_PUBLISH_EVERY_MS = 5 * 60_000;
 const report = what => error => console.error(`观测存储：${what}：${error?.message ?? error}`);
 // 给调用方看的失败摘要：只留信息本身，去掉绝对路径，至多 200 字。
 const brief = (what, error) => `${what}：${String(error?.message ?? error).replace(/(?<![\w.])(?:\/[\w.@~-]+)+/g, '<路径>')}`.slice(0, 200);
@@ -20,8 +24,9 @@ let current = null;
 
 export async function activate(coda) {
   let store = null, scheduler = null, stopped = false, ready = false, notified = false, signature = null, loop = null, pending = false;
-  let refreshError = null, publishError = null;
+  let refreshError = null, publishError = null, previewDirty = false, lastPublishedAt = null, lastPublished = null;
   let machine = { id: null, name: null };
+  const now = () => Date.now();
   const disposables = [];
   const own = disposable => { if (stopped) disposable.dispose(); else disposables.push(disposable); return disposable; };
   current = { stop() {
@@ -34,6 +39,8 @@ export async function activate(coda) {
 
   // —— 发现记录 ——
   const item = () => ({ key: KEY, spec: store.record({ name: NAME, machineName: (machine.name ?? hostname()).slice(0, 128), activeSourceIds: scheduler.activeIds() }), status: store.status });
+  const view = entry => ({ spec: entry.spec ?? null, status: entry.status ?? null, labels: entry.labels ?? null });
+  const unchanged = entry => lastPublished !== null && isDeepStrictEqual(view(entry), lastPublished);
   const publish = () => {
     pending = true;
     return loop ??= (async () => {
@@ -41,26 +48,59 @@ export async function activate(coda) {
       try {
         while (pending && !stopped) {
           pending = false;
-          try { await coda.replace(SERIES, [item()]); publishError = null; } catch (error) { publishError = brief('发布发现记录失败', error); report('发布发现记录失败，下一轮再试')(error); }
+          const entry = item();
+          try {
+            await coda.replace(SERIES, [entry]);
+            publishError = null;
+            previewDirty = refreshError !== null;
+            lastPublished = view(entry);
+            lastPublishedAt = now();
+          } catch (error) {
+            publishError = brief('发布发现记录失败', error);
+            previewDirty = true;
+            report('发布发现记录失败，下一轮再试')(error);
+          }
         }
       } finally { loop = null; }
     })();
   };
+  // 记录内容与上次成功发布的一致就不重复 replace；首次发布总要发。
+  const publishIfChanged = () => { if (lastPublished === null || !unchanged(item())) return publish(); };
   // 来源数、序列数与当前有效来源的集合：变了就要重算预览并发布。
   const shape = () => { const { sources, series } = store.q('SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM series WHERE active = 1) AS series').get(); return `${sources}/${series}/${JSON.stringify(scheduler.activeIds().sort())}`; };
-  // 重算预览缓存再发布；publishStale 为假时，缓存没能更新（超预算跳过或重算失败）就不发布，免得把过期的预览当成刚清掉数据后的结果发出去。
-  const refresh = (publishStale = true) => {
-    if (stopped) return;
+  // 重算预览缓存；刷新失败或跳过时记下 previewDirty，留给后续刷新与发布重试。
+  const refreshPreviews = () => {
+    if (stopped) return false;
     let synced = true;
     try {
       const result = store.refreshPreviews(scheduler.activeIds());
       refreshError = result.refreshed ? null : '预览没有刷新：超出容量预算，暂停写入';
       synced = result.refreshed;
-    } catch (error) { synced = false; refreshError = brief('刷新预览失败', error); report('刷新预览失败，下一轮再试')(error); }
+    } catch (error) {
+      synced = false;
+      refreshError = brief('刷新预览失败', error);
+      report('刷新预览失败，下一轮再试')(error);
+    }
+    if (!synced) previewDirty = true;
     signature = shape();
-    return synced || publishStale ? publish() : undefined;
+    return synced;
   };
-  const notify = reason => (reason === 'tick' || shape() !== signature ? refresh() : undefined);
+  const refreshAndPublish = () => {
+    const synced = refreshPreviews();
+    if (stopped) return;
+    return (synced ? publish : publishIfChanged)();
+  };
+  // 常规维护 tick：预览缓存每分钟都刷新；只有 shape 变化、刷新/发布还欠着（previewDirty），或满 5 分钟且记录内容确有变化时才发布。
+  // 刷新跳过或抛错时仍按当前记录内容比较，状态与来源集合变化照常发布，但内容没变就不重复 replace。
+  const tick = () => {
+    if (stopped) return;
+    const shapeChanged = shape() !== signature;
+    const synced = refreshPreviews();
+    if (shapeChanged) return synced ? publish() : publishIfChanged();
+    if (previewDirty) return publishIfChanged();
+    if (lastPublishedAt !== null && now() - lastPublishedAt >= PREVIEW_PUBLISH_EVERY_MS && !unchanged(item())) publish();
+  };
+  const notify = reason => reason === 'tick' ? tick() : shape() !== signature ? refreshAndPublish() : undefined;
 
   // —— 设置 ——
   const applySettings = settings => {
@@ -82,12 +122,12 @@ export async function activate(coda) {
   };
   // 数据已改：立刻刷新预览与发现记录，免得清掉的数据还留在目录预览里；刷新或发布失败不让已经提交的操作报错，结果里如实说明。
   const changed = async result => {
-    await refresh(false);
+    if (refreshPreviews()) await publish();
     const previewError = refreshError ?? publishError;
     return { ...result, previewSynced: previewError === null, previewError };
   };
 
-  store = openStore({ stateDir: coda.plugin.state, now: () => Date.now() });
+  store = openStore({ stateDir: coda.plugin.state, now });
   scheduler = new Scheduler({ coda, store, self: () => machine.id, intervalMs: DEFAULT_INTERVAL_SECONDS * 1000, notify });
   own(coda.settings.onChange(settings => { notified = true; if (!stopped) applySettings(settings); }));
   const settings = await coda.settings.get();
@@ -122,7 +162,7 @@ export async function activate(coda) {
   ready = true;
   await scheduler.start();
   if (stopped) return;
-  await (signature === null ? refresh() : loop);
+  await (signature === null ? refreshAndPublish() : loop);
 }
 
 export function deactivate() {

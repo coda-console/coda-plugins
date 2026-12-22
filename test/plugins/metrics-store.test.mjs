@@ -308,6 +308,45 @@ test('capacity: new series past maxSeries are refused and recorded; past maxByte
   assert.deepEqual([final.overBudget, final.bytes, tiny.store.status.overBudget], [true, fileBytes(tiny.store.path), true]);
 });
 
+test('status.updatedAt advances only when a status field actually changes, not on quiet maintenance ticks', t => {
+  const ctx = setup(t);
+  ctx.store.ingest(MAC, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  const record = () => ctx.store.record({ name: '观测存储', machineName: 'Mac Studio' });
+  // 未超预算的多次维护：状态零变化，updatedAt 不推进，构造出的发现记录内容也不变。
+  ctx.clock.t = T0 + MIN;
+  const initial = [ctx.store.status, record()];
+  for (let i = 1; i <= 3; i++) {
+    ctx.clock.t = T0 + (i + 1) * MIN;
+    ctx.store.maintain();
+    assert.deepEqual([ctx.store.status, record()], initial);
+  }
+  // lastError 真正变化才推进时间；同样的值再写不推进。
+  ctx.clock.t = T0 + 5 * MIN;
+  ctx.store.setStatus({ lastError: 'max_series：超限' });
+  assert.equal(ctx.store.status.updatedAt, T0 + 5 * MIN);
+  const withError = ctx.store.status;
+  ctx.clock.t = T0 + 6 * MIN;
+  ctx.store.maintain();
+  ctx.store.setStatus({ lastError: 'max_series：超限' });
+  assert.deepEqual(ctx.store.status, withError);
+  // 进入 overBudget 推进时间；之后状态不再变时维护不推进。
+  ctx.clock.t = T0 + 7 * MIN;
+  ctx.store.configure({ maxBytes: 4096 });
+  assert.equal(ctx.store.maintain().budget.overBudget, true);
+  assert.deepEqual([ctx.store.status.overBudget, ctx.store.status.updatedAt], [true, T0 + 7 * MIN]);
+  ctx.clock.t = T0 + 8 * MIN;
+  ctx.store.maintain();
+  const steady = ctx.store.status;
+  ctx.clock.t = T0 + 9 * MIN;
+  ctx.store.maintain();
+  assert.deepEqual(ctx.store.status, steady);
+  // 退出 overBudget 也推进时间。
+  ctx.store.configure({ maxBytes: 64 * 1024 * 1024 });
+  ctx.clock.t = T0 + 10 * MIN;
+  assert.equal(ctx.store.maintain().budget.overBudget, false);
+  assert.deepEqual([ctx.store.status.overBudget, ctx.store.status.updatedAt], [false, T0 + 10 * MIN]);
+});
+
 test('range picks raw, 1m or 15m from the window and maxPoints, reports gaps and coverage, gives P95 only at raw precision, and bounds queries', t => {
   const ctx = setup(t);
   const SLOW = { ...MAC, intervalSeconds: 60 };
