@@ -5,10 +5,10 @@
 - `coda/agent-sandbox@1` 记录隔离方式、工作区、特性、制品位置和就绪状态。首次在 `darwin/arm64` 默认放行，其他平台默认不放行。已有的 `status.enabled` 在启动和重新检查时都会保留。
 - `coda/resource@1` 在资源页显示沙箱状态、平台包和运行器版本、协议、特性、制品核验和 harness 登记情况。点击「重新检查」和调用沙箱的 `recheck` 都会依次重新探测并刷新两条记录。
 
-`1.3.0` 按平台安装精确锁定的可选依赖。
+`1.4.0` 按平台安装精确锁定的可选依赖。
 
-- `@coda-console/nocturne-darwin-arm64@2.1.0` 内嵌固定版本的纯 `arm64` 客体运行时，不再依赖宿主 `dyld_shared_cache` 在不同 macOS 版本之间的兼容性。
-- `@coda-console/nocturne-linux-x64@2.1.0` 与 macOS 平台包同步到 `nocturne@073d0c9`。
+- `@coda-console/nocturne-darwin-arm64@2.2.0` 内嵌固定版本的纯 `arm64` 客体运行时，不再依赖宿主 `dyld_shared_cache` 在不同 macOS 版本之间的兼容性。
+- `@coda-console/nocturne-linux-x64@2.2.0` 与 macOS 平台包同步到 `nocturne@875bc65`，新增代次级脱敏 `net-stats`、`-control-readonly` 只读采样控制套接字与统一 fd 4 写调度器。
 
 每次探测先确认平台包与清单在插件版本根内，校验包版本、清单 SHA-256 和清单内每个文件的位置、大小及 SHA-256，再调用 `nocturne-lend version --json`。只有探测通过、支持 `lend@1` 且本机放行时才就绪。平台不支持、缺包或核验失败时，不执行运行器，沙箱记录省略制品位置，资源页显示原因。
 
