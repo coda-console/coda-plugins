@@ -1,15 +1,15 @@
 // 环境正本的集合与读写操作：锚点 coda/environment-manager@1 的 list、draft、save（新建）、migrate，coda/work-environment@2 的 get、draft、save（修改）、
 // bind、configure、retire 与只限本机编排调的准入 admit。
-// 修订号用记录信封的 version（`<sequence>:<version>`）。迁移只认本机编排，管理写只认原生机主。同一调用号的重放与查回由宿主的
+// 修订号用记录信封的 version（`<sequence>:<version>`）。migrate 只认本机编排，管理写只认原生机主。同一调用号的重放与查回由宿主的
 // 可续做调用返回原结果，插件不另记请求；进程在调用中途换代时，`resume` 读当前记录，按要写入定义的摘要和修订判断写入是否已生效。
 // 插件只判业务冲突：修改按 expectedRevision 防覆盖，采用草稿还要核对草稿的基准修订。草稿正文只在插件自有存储，不改记录。
-// migrate 的另一种输入登记一个目录：按固定键写一条目录型环境，只记名称与文件来源。机主改它由宿主的写入核对拒绝，插件不另判。
+// migrate 登记一个目录：按固定键写一条目录型环境，只记名称与文件来源。机主改它由宿主的写入核对拒绝，插件不另判。
 // 记录只放密文键名声明：写入前先按协议 schema 核对 spec 形状，再一律过 workEnvironmentV2RecordProblem，密文槽位的键写进普通设置、密文槽位被绑定都被拒。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { workEnvironmentV2RecordProblem } from '@coda-console/protocol/client/work-environment.mjs';
 import {
-  effectiveEnvironment, environmentApproval, environmentSizeProblem, mergedRequirements, migrateEnvironment,
+  effectiveEnvironment, environmentApproval, environmentSizeProblem, mergedRequirements,
   operationKey, slotOperations, ISOLATION, RELOAD,
 } from '@coda-console/protocol/client/environment-definition.mjs';
 import { ENVIRONMENT_MANAGER_PROTOCOL, WORK_ENVIRONMENT_V2_PROTOCOL } from '@coda-console/protocol/protocol';
@@ -29,7 +29,6 @@ const uuidOf = hex => `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16
 
 const migrationShape = newAjv().compile(ENVIRONMENT_MANAGER_PROTOCOL.operations.migrate.input);
 const keyOf = requestId => `env:${uuidOf(sha256(`new\0${requestId}`))}`;
-const pending = ({ spec }) => spec.legacy?.environmentId && !spec.legacy.base;
 const sourceOf = ({ legacy }) => legacy?.environmentId ? { legacy: { environmentId: legacy.environmentId } } : {};
 
 // 密文槽位：是否已设由宿主现查后填写，插件只列槽位，`set` 先占位为 false；值从不经过这里。
@@ -96,7 +95,7 @@ export function createEnvironments(coda, { store, holder }) {
 
   async function current(id) {
     const entry = await coda.get({ kind: ENVIRONMENT, id });
-    if (!entry?.local || pending(entry)) throw fail('not_found', '本机没有这条环境');
+    if (!entry?.local) throw fail('not_found', '本机没有这条环境');
     return entry;
   }
   // 要改的环境：退役是终态，之后的写操作一律拒绝，记录留着。
@@ -163,43 +162,17 @@ export function createEnvironments(coda, { store, holder }) {
     return { record: record(entry), revision: entry.version };
   }
 
-  // 后端在每次 put 的 checkWrite 中复核当前 @1。只有补基准的写入能冻结来源。
-  // 调用中断后按固定键重读，不依赖进程内进度，已切换的记录永不覆盖。
   async function migrate(input, { caller }) {
     if (!orchestrated(caller)) throw fail('forbidden', '迁移只由本机编排调用');
     if (!migrationShape(input)) throw fail('invalid_input', explain(migrationShape.errors, 'migrate'));
-    if (input.project) return serial(() => register(input.project));
-    return serial(async () => {
-      const { environmentId, revision } = input;
-      const at = { kind: ENVIRONMENT, key: `env:${environmentId}` };
-      let entry = (await locals()).find(item => item.key === at.key);
-      if (entry && entry.spec.legacy?.environmentId !== environmentId) throw fail('conflict', '迁移目标已被占用');
-      const base = entry?.spec.legacy.base;
-      if (base) {
-        if (base.legacy !== revision) throw fail('revision_conflict', '来源修订与已完成的迁移不符');
-        // 本机记录每次变更只推进一次版本。即使之后已编辑，仍回最初切换的修订。
-        const [sequence, version] = base.migrated.split(':');
-        return { record: record(entry), revision: `${sequence}:${BigInt(version) + 1n}` };
-      }
-
-      let next;
-      try { next = migrateEnvironment(input, { holder }); }
-      catch (error) {
-        if (!(error instanceof TypeError)) throw error;
-        throw fail('invalid_input', error.message);
-      }
-      const { spec } = next, status = { ...next.status, setup: setupOf(spec) };
-      // 两步之间 @1 抢先修改时，只有尚未生效的首写允许按新来源重新准备。
-      if (!entry || !equal(entry.spec, spec) || !equal(entry.status, status)) entry = await coda.put(at, { spec, status });
-      const legacy = { environmentId, base: { legacy: revision, migrated: entry.version } };
-      const saved = await coda.put(at, { spec: { ...spec, legacy }, status });
-      return { record: record(saved), revision: saved.version };
-    });
+    // 协议 schema 还收旧版环境的输入，这里明确拒绝。
+    if (!input.project) throw fail('invalid_input', 'migrate 只登记目录，不再迁移旧版环境');
+    return serial(() => register(input.project));
   }
 
   // 本人保存的定义：先按协议 schema 核对形状，再把批准上限换成它所需的集合，过记录校验。
   function checked(spec, status) {
-    if (spec && Object.hasOwn(spec, 'legacy')) throw fail('invalid_input', '迁移来源只能由迁移写入');
+    if (spec && Object.hasOwn(spec, 'legacy')) throw fail('invalid_input', '迁移来源不可写入');
     if (!shape(spec)) throw fail('invalid_input', explain(shape.errors, 'spec'));
     const next = { ...spec, local: { ...spec.local, approved: environmentApproval(spec) } };
     const problem = problemOf(next, status) || environmentSizeProblem(next);
@@ -247,7 +220,7 @@ export function createEnvironments(coda, { store, holder }) {
   const anchor = {
     migrate: { run: migrate, resume: (call, ctx) => migrate(call.input, ctx) },
     async list({ projection, fileSource }) {
-      const entries = (await locals()).filter(entry => !pending(entry)).filter(entry => !fileSource
+      const entries = (await locals()).filter(entry => !fileSource
         || (fileSource.kind === 'none' ? !entry.spec.fileSource
           : entry.spec.fileSource?.kind === fileSource.kind && (fileSource.project === undefined || entry.spec.fileSource.project === fileSource.project)));
       return { environments: entries.filter(entry => projection === 'manage' || !problemOf(entry.spec, entry.status)).map(entry => ({
