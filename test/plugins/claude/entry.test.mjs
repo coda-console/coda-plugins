@@ -903,6 +903,79 @@ test('approvals offer allow once, each suggested rule by its whole sentence, and
   await until(() => c.out.some(m => m.method === '$/cancel_request' && m.params.requestId === pending.id));
 });
 
+const choose = (c, value) => c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'mode', value });
+// What Claude Code still asks while every approval is skipped: its own safety check, told by the reason's type.
+const held = (id, more = {}) => ({ signal: new AbortController().signal, toolUseID: id, suggestions: [], suppressAlwaysAllowRule: true,
+  decisionReasonType: 'safetyCheck', decisionReason: 'Dangerous rm operation on possibly-empty variable path: $S/*', ...more });
+// Decided without the user, or else put to them: a round trip later it is still open.
+const decided = (c, asking) => Promise.race([asking, c.request('_test/written').then(() => ({ behavior: 'put to the user' }))]);
+
+test('with every approval skipped, what Claude Code\'s safety check holds goes back to Claude with its reason, and the user is not asked', async t => {
+  const c = await setup(t); await c.open();
+  assert.equal((await choose(c, 'bypassPermissions')).error, undefined);
+  const { canUseTool } = c.query.options;
+  for (const decisionReasonType of ['safetyCheck', 'subcommandResults']) {
+    const answer = await decided(c, canUseTool('Bash', { command: 'rm -rf $S/*' }, held(decisionReasonType, { decisionReasonType })));
+    assert.equal(answer.behavior, 'deny');
+    assert.ok(answer.message.includes('Dangerous rm operation on possibly-empty variable path: $S/*'), answer.message);
+    assert.equal(answer.interrupt, undefined, 'Claude goes on');
+  }
+  assert.equal(c.out.some(m => m.method === 'session/request_permission'), false);
+});
+
+test('anything but that check, and that check in any other mode, is still put to the user', async t => {
+  const c = await setup(t); await c.open();
+  const put = async (toolName, context) => {
+    const asking = c.query.options.canUseTool(toolName, { command: 'rm -rf $S/*' }, context);
+    const request = await c.asked('session/request_permission');
+    c.answer(request.id, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    assert.equal((await asking).behavior, 'allow');
+  };
+  for (const mode of ['default', 'plan', 'auto']) {
+    assert.equal((await choose(c, mode)).error, undefined);
+    await put('Bash', held(mode));
+  }
+  assert.equal((await choose(c, 'bypassPermissions')).error, undefined);
+  for (const [id, more] of Object.entries({
+    'the user\'s own ask rule': { decisionReasonType: 'rule' },
+    'an ask rule under the check\'s reason': { matchedAskRule: { source: 'userSettings', toolName: 'Bash', ruleContent: 'rm:*' } },
+    'a hook': { decisionReasonType: 'hook' }, 'no type': { decisionReasonType: undefined }, 'no reason': { decisionReason: undefined },
+  })) await put('Bash', held(id, more));
+});
+
+test('the fourth call in a row the check holds is put to the user; a call that succeeds, or the main thread\'s new turn, starts its own count again', async t => {
+  const c = await setup(t); await c.open();
+  assert.equal((await choose(c, 'bypassPermissions')).error, undefined);
+  let calls = 0;
+  const call = more => c.query.options.canUseTool('Bash', { command: 'rm -rf $S/*' }, held(`rm-${++calls}`, more));
+  const returned = async (times, more) => { for (let i = 0; i < times; i++) assert.equal((await decided(c, call(more))).behavior, 'deny'); };
+  const put = async (optionId, more) => {
+    const asking = call(more);
+    c.answer((await c.asked('session/request_permission')).id, { outcome: { outcome: 'selected', optionId } });
+    return (await asking).behavior;
+  };
+  const asks = () => c.out.filter(m => m.method === 'session/request_permission').length;
+  const ran = is_error => c.emit({ type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: `ran-${calls}`, is_error, content: 'x' }] } });
+  await returned(3);
+  await ran(true);
+  assert.equal(await put('deny'), 'deny');
+  assert.equal(await put('allow-once'), 'allow', 'refused by the user, still in a row');
+  // A subagent's are counted apart.
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查环境', is_backgrounded: true }));
+  await returned(3, { agentID: 'agent-1' });
+  assert.equal(asks(), 2);
+  await ran(false);
+  await returned(3);
+  assert.equal(asks(), 2);
+  await c.prompt('hello');
+  await returned(3);
+  assert.equal(asks(), 2);
+  assert.equal(await put('deny', { agentID: 'agent-1' }), 'deny', 'the main thread\'s results and new turn are not the subagent\'s');
+  await c.emit({ type: 'user', parent_tool_use_id: 'agent-call', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-ran', content: 'x' }] } });
+  await returned(3, { agentID: 'agent-1' });
+  assert.equal(asks(), 3);
+});
+
 test('Claude\'s questions are a plain form: a choice per question, one of them the answer written beside it', async t => {
   const c = await setup(t); await c.open();
   const input = { questions: [{ question: '选一个', header: '方式', options: [{ label: 'A', description: '第一种' }, { label: 'B' }], multiSelect: false },

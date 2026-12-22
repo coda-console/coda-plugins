@@ -25,6 +25,18 @@ export function permissionRequest({ sessionId, toolName, input, context = {} }) 
   return { params, answer };
 }
 
+// While every approval is skipped (`bypassPermissions`), Claude Code still asks about a call its own safety check holds: an rm that
+// may remove too much, a command it cannot read well enough to rule that out. The answer then, instead of asking the user: the
+// call refused, with why, for Claude to write it safely; null for anything else, which is the user's to answer. Only the
+// request's fields tell (`decisionReasonType`, which the SDK passes without typing it), never its sentence: a compound
+// command's check comes as `subcommandResults`, and a rule the user set to be asked as `rule` or with `matchedAskRule`.
+const CHECKS = new Set(['safetyCheck', 'subcommandResults']);
+export function safetyReturn({ decisionReasonType, decisionReason, matchedAskRule }) {
+  if (!CHECKS.has(decisionReasonType) || matchedAskRule || typeof decisionReason !== 'string' || !decisionReason.trim()) return null;
+  return { behavior: 'deny', message: `Claude Code 的安全检查拦下了这次调用，没有执行。当前模式跳过审批，所以没有询问用户，请你改写后重试。\n原因：${decisionReason}\n`
+    + '先确认要删除的目标无误，再按原因里的建议改写，例如用 "${VAR:?}" 或写出完整路径；命令太复杂无法检查时，把删除拆成单独一条简单的命令。不要换用别的删除方式绕过检查。' };
+}
+
 // Two suggestions for the same tool are different grants; the name says what each allows, and where it is kept.
 const scopes = { session: '本会话', cliArg: '本进程', localSettings: '本项目 · 本机', projectSettings: '本项目 · 共享', userSettings: '所有项目' };
 const verbs = { allow: '允许', deny: '拒绝', ask: '每次询问' };
