@@ -6,7 +6,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { COMPLETE, RETAIN_MS, seriesKey } from '../../../plugins/observe/lib/journal.mjs';
 import { Observe } from '../../../plugins/observe/main.mjs';
-import { caller, fakeEngine, fakeVm, LOCAL, MINUTE, report, rig } from './fake-vm.mjs';
+import { caller, fakeEngine, fakeVm, LOCAL, manifestOf, MINUTE, report, rig } from './fake-vm.mjs';
 import { fakeClock, stateDir } from './fakes.mjs';
 
 const ROUTES = Array.from({ length: 32 }, (_, i) => `r${String(i).padStart(2, '0')}`);
@@ -34,13 +34,13 @@ function logs(t) {
 const STEPS = [['accepted', null, null], ['verified', null, null], ['verified', null, 1], ['written', 1, null]];
 
 // 一套账本目录，窗口 at(0) 已写入并核对过（steps 小于 4 时账本只记到第几步，标记还没发的引擎里也没有）；
-// append 照另一个写者的样子把 [[route, 值]] 追加进同一窗口，它自己也走了 steps 步。
-async function overlapped(t, { first = FIRST, released = false, steps = STEPS.length } = {}) {
+// append 照另一个写者的样子把 [[route, 值]] 追加进同一窗口，它自己也走了 steps 步。needs：清单里另外要求、却没有样本的 route。
+async function overlapped(t, { first = FIRST, needs = [], released = false, steps = STEPS.length } = {}) {
   const dir = stateDir(t), clock = fakeClock(), vm = await fakeVm(t), engine = fakeEngine(vm);
   const T0 = clock.now() - 10 * MINUTE, at = n => T0 + n * MINUTE, options = { dir, clock, vm, engine };
   let r = await rig(t, options);
   await engine.ready('clean');
-  assert.equal((await r.inbox.report(body(at(0), first), caller())).state, 'written');
+  assert.equal((await r.inbox.report({ ...body(at(0), first), manifest: manifestOf([...first, ...needs.map(route => hit(route, 0))]) }, caller())).state, 'written');
   await r.close();
   if (released) {
     // 过了保留期并压缩过：账本里只剩键值（index），不再有整行样本。
@@ -61,15 +61,17 @@ async function overlapped(t, { first = FIRST, released = false, steps = STEPS.le
   }
   return { dir, clock, vm, engine, at, options, open: () => rig(t, options) };
 }
-function append(dir, start, values, steps = 1) {
+// again：先前那个写者接着写，不再带窗口元数据与清单。from：从第几步的进度记起。
+function append(dir, start, values, steps = 1, { needs = [], again = false, from = 0 } = {}) {
   const who = { producer: 'producer-a', node: LOCAL.node, start }, end = start + MINUTE;
   const known = new Map(events(dir).filter(e => e.t === 'series').map(e => [e.key, e.id]));
   const lines = values.map(([route, value]) => ({ metric: metricOf(route), values: [value], timestamps: [end] }));
+  const wanted = [...lines.map(l => [seriesKey(l.metric), l.values[0]]), ...needs.map(route => [seriesKey(metricOf(route)), 0])];
   const fresh = lines.map(l => seriesKey(l.metric)).filter(key => !known.has(key)).map((key, i) => ({ t: 'series', id: known.size + i, key }));
   for (const { id, key } of fresh) known.set(key, id);
-  const out = [...fresh, { t: 'window', ...who, end, version: 1, rejected: false, released: false },
-    { t: 'manifest', ...who, manifest: lines.map(l => [known.get(seriesKey(l.metric)), 0, l.values[0]]) },
-    { t: 'lines', ...who, lines }, ...STEPS.slice(0, steps).map(([state, published, intent]) => ({ t: 'state', ...who, state, published, intent }))];
+  const out = [...fresh, ...again ? [] : [{ t: 'window', ...who, end, version: 1, rejected: false, released: false },
+    { t: 'manifest', ...who, manifest: wanted.map(([key, value]) => [known.get(key) ?? key, 0, value]) }],
+    ...lines.length ? [{ t: 'lines', ...who, lines }] : [], ...STEPS.slice(from, steps).map(([state, published, intent]) => ({ t: 'state', ...who, state, published, intent }))];
   appendFileSync(file(dir), out.map(e => JSON.stringify(e) + '\n').join(''));
 }
 // 后批：31 条，少 r31，r00 的值成了 0。
@@ -195,6 +197,45 @@ for (const { name, first = 4, second = 1, value, engine: stored, kept } of [
     assert.equal(logged.length, 1, logged.join('\n'));
     assert.ok(logged[0].includes(`保留 ${kept}、丢掉 ${3 + value - kept}`), logged[0]);
     assert.equal((await inbox.report(body(at(1), FIRST), caller())).state, 'written');
+  });
+}
+
+// 两个写者的清单不同：标记 1 只对发布它的那个写者的清单成立，留下的清单须是样本齐全的那份。each：重叠的各段依次追加；marker：最终的标记。
+const some = (from, to) => FIRST.slice(from, to), pairs = list => list.map(({ labels, value }) => [labels.route, value]);
+for (const { name, released, first, needs, steps, each, marker } of [
+  { name: 'the first is incomplete (marker 0), the second is complete and sends marker 1', first: some(0, 20), needs: ['r31'], marker: 1,
+    each: add => add(pairs(some(0, 25)), 4) },
+  { name: 'the same with the samples of the first already released', released: true, first: some(0, 20), needs: ['r31'], marker: 1,
+    each: add => add(pairs(some(0, 25)), 4) },
+  { name: 'the first sent marker 1, the second is incomplete', first: some(0, 20), marker: 1,
+    each: add => add(pairs(some(0, 25)), 1, { needs: ['r31'] }) },
+  { name: 'the second, incomplete, comes in between the samples and the marker 1 of the first', first: some(0, 20), steps: 2, marker: 1,
+    each: add => { add(pairs(some(0, 25)), 1, { needs: ['r31'] }); add([], 4, { again: true, from: 2 }); } },
+  { name: 'the first fills its gap and sends marker 1 after an incomplete second', first: some(0, 20), needs: ['r31'], marker: 1,
+    each: add => { add(pairs(some(0, 25)), 1, { needs: ['r30'] }); add([['r31', 0]], 4, { again: true }); } },
+  { name: 'the second is cut off right after its manifest and nobody sent marker 1', first: some(0, 20), steps: 2, marker: 0,
+    each: add => add([], 0, { needs: ['r31'] }) },
+]) {
+  test(`marker 1 is only kept next to a manifest whose samples are all in the engine: ${name}`, async t => {
+    const out = logs(t), { dir, vm, engine, at, clock, open } = await overlapped(t, { first, needs, released, steps });
+    each((...args) => append(dir, at(0), ...args));
+    const metric = { __name__: COMPLETE, producer: 'producer-a', node: LOCAL.node };
+    if (marker) vm.disk.set(`${seriesKey(metric)}@${at(1)}`, { metric, value: 1, ts: at(1) });
+    appendFileSync(file(dir), JUNK);
+    const compacted = await open(), before = await shape(compacted.journal);
+    clock.advance(5_000);
+    await compacted.journal.tick();
+    assert.equal(compacted.journal.status().deadBytes, 0);
+    await compacted.close();
+    const { journal } = await open();
+    assert.deepEqual(await shape(journal), before);
+    await engine.ready('clean');
+    assert.equal(journal.status().replaying, null, out.at(-1));
+    assert.equal(only(journal).published, marker);
+    assert.equal(Math.max(...vm.find(COMPLETE).map(s => s.value)), marker);
+    if (!marker) return;
+    const stored = new Set(vm.samples().map(s => `${seriesKey(s.metric)}@${s.ts}`));
+    assert.deepEqual((await journal.manifestOf(only(journal))).filter(([key, ts]) => !stored.has(`${key}@${ts}`)), [], '标记 1 旁边的清单里有引擎没有的样本');
   });
 }
 

@@ -20,7 +20,8 @@
 // 发标记前先把「准备发布，值为 v」记进账本（intent）：写入结果不确定时按记下的值续写；intent 或已发布的值是 1 时，
 // 窗口就算完整，之后的冲突只拒那一条，不再改成 0（引擎同一毫秒留最大值，降不下来）。
 // 账本里也可能有收件时判不到的冲突：新旧宿主交接时两个写者重叠，后一个不知道窗口已收过，又追加了一遍。读回时（#apply）同键异值
-// 一律取较大的值并记日志，不论谁先谁后、核对过没有：引擎里留下的就是最大的那个。标记同理，可能已按 1 发出的不退回；清单留先到的，同收件时一样。
+// 一律取较大的值并记日志，不论谁先谁后、核对过没有：引擎里留下的就是最大的那个。标记同理，可能已按 1 发出的不退回。
+// 清单有几份时：标记 1 只对发布它的写者的清单成立，所以标记可能已按 1 发出的，留样本齐全的那份（有几份就取先到的）；没发过 1 的用最后一份重算。
 import { mkdir, open as openFile, readFile, rename, rm, stat, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { realClock } from './clock.mjs';
@@ -129,6 +130,7 @@ export class Journal {
     this.replaying = null; // 重放中：{ todo: Set(本轮要重放的窗口), failed }
     this.bytes = 0; // 账本里已确认的字节数（最后一条完整记录的边界）
     this.dead = 0; // 其中已淘汰、压缩时会去掉的字节数
+    this.replaced = new Map(); // 只在读回时用：窗口 → 被后来的取代的各份清单 [起点, 字节数]
     this.serial = Promise.resolve();
     this.health = newHealth();
   }
@@ -166,6 +168,7 @@ export class Journal {
       this.#apply(event, raw.length, offset);
       offset = next;
     }
+    this.#settleManifests(buffer);
     this.bytes = end;
     if (!end) await this.#append([FORMAT]);
     this.replaying = { todo: this.#retained(), failed: 0 };
@@ -271,6 +274,22 @@ export class Journal {
     versions.set(version, { producer, node, version, from, hash, metrics });
   }
 
+  // 账本读完、标记的结论都知道了，再给有几份清单的窗口定留哪份。进度事件不带写者，清单到的时候还不知道谁会发标记 1，所以不能当时就定；
+  // 发 1 的写者先把样本记进了账本，它那份必定样本齐全。
+  #settleManifests(buffer) {
+    for (const [w, older] of this.replaced) {
+      if (!this.#sent(w)) continue;
+      const kept = [...older, [w.manifestAt, w.manifestBytes]].find(([at, bytes]) => {
+        const manifest = this.#decode(w, JSON.parse(buffer.toString('utf8', at, at + bytes)).manifest);
+        return manifest.length > 0 && manifest.every(([series, ts]) => this.valueOf(w, series, ts) !== undefined);
+      });
+      if (!kept || kept[0] === w.manifestAt) continue;
+      this.dead += w.manifestBytes - kept[1];
+      Object.assign(w, { manifest: null, manifestAt: kept[0], manifestBytes: kept[1] });
+    }
+    this.replaced.clear();
+  }
+
   // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead；at 是它在文件里的起点。
   #apply(event, size, at) {
     if (event.t === 'journal') return;
@@ -301,7 +320,11 @@ export class Journal {
     }
     if (!w) return void (this.dead += size);
     if (event.t === 'manifest') {
-      if (w.manifestAt !== null) return void (this.dead += size);
+      // 重叠的写者又带来一份：先用后来的，先前的记下位置，读完整份账本再定（#settleManifests）。
+      if (w.manifestAt !== null) {
+        this.dead += w.manifestBytes;
+        this.replaced.set(w, [...this.replaced.get(w) ?? [], [w.manifestAt, w.manifestBytes]]);
+      }
       Object.assign(w, { manifest: this.#decode(w, event.manifest), manifestAt: at, manifestBytes: size });
     } else if (event.t === 'lines') {
       w.lines ??= new Map();
