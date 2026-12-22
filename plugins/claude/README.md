@@ -78,7 +78,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。新会话只使用 `nocturne` 提供方已放行、就绪且通过核验的制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
-**原生工具（1.31.0 起）。** Claude 在 Nocturne 里用自己的工具读写项目、执行命令，不再挂主控的 `controller` 服务，MCP 只剩协商名单里的具名服务。开放的工具共 12 个：`Read`、`Edit`、`Write`、`NotebookEdit`、`Glob`、`Grep`、`Bash`、`TaskStop`、`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`ToolSearch`。其余原生工具（联网、定时、子 Agent、Skill 等）都不开放，不读设置文件、不带自动记忆。没有具名服务时，会话不等待任何 MCP 服务。
+**原生工具（1.32.0 起）。** Claude 在 Nocturne 里用自己的工具读写项目、执行命令，不再挂主控的 `controller` 服务，MCP 只剩协商名单里的具名服务。开放的工具共 12 个：`Read`、`Edit`、`Write`、`NotebookEdit`、`Glob`、`Grep`、`Bash`、`TaskStop`、`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`ToolSearch`。其余原生工具（联网、定时、子 Agent、Skill 等）都不开放，不读设置文件、不带自动记忆。没有具名服务时，会话不等待任何 MCP 服务。
 
 - `initialize` 带 `coda.workspace-files` 且 Nocturne 可用时，提前完成一次项目机握手，并在 `agentCapabilities._meta.coda.workspaceAccess` 里报 `{ mode: 'provider-mount', root }`。`root` 须是规范的绝对路径。开会话时复用这次握手的结果，不再请求一次。目录探测和内置 MCP 不报。
 - 主控工具时期建立的 Nocturne 会话可以直接恢复：历史里记录的旧工具声明会先清掉，之后用原生工具。
@@ -113,11 +113,19 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `AskUserQuestion` 和 `ExitPlanMode` 照常询问。Claude 自己进入计划模式（`EnterPlanMode`）时，会话模式同步为 `plan`；计划获批后，出借侧回到进入计划前的模式。
 - 卡片上只留本会话范围的规则建议，不展示写设置文件、增删目录、切换模式的建议。
 
-**导入覆盖（1.27.3 起）。** 出借机按 SDK 平台包中 `claude` 的 SHA-256 核对制品清单。只有 `importCoverage.schema` 为 `nocturne-imports@2`、`apps.claude.sha256` 与本机一致、`status` 为 `covered` 且 `counts.uncovered` 为 0，才算通过。平台包 2.0.0 的清单已确认 Claude Code 2.1.333 的导入全部覆盖。现行 `@coda-console/nocturne-darwin-arm64@2.2.0` 只登记了 2.1.333，且未核对；本插件带的是 2.1.354，所以 Mac 出借机目前会以 `unregistered` 拒绝打开 Nocturne 会话，不会自动回落。要继续出借，请把「出借隔离方式」改回内置 MCP（`app-sealed`）。
+**导入检查（仅 Mac）。** 能不能跑本版 Claude 只问引擎：出借机用已核验的 `nocturne` 执行 `imports <SDK 平台包里的 claude>`，限时 5 秒，不执行 Claude，不看清单里的登记。按报告的 `schema`（`nocturne-imports@2`）、`sha256`（须等于本机算出的 CLI 摘要）、退出码、`status` 和 `counts.uncovered` 判定，其他字段忽略（带 `dyldCache` 的旧报告和带 `runtime` 的新报告都接受）：
 
-清单只反映构建机的结果。通过清单核对后，出借机再用同一制品的 `nocturne imports <本机 Claude CLI>` 核对本机运行时授权，限时 5 秒。命令须退出 0，输出完整的 `nocturne-imports@2` JSON 报告，`sha256` 与本机 CLI 一致、`status` 为 `covered` 且 `counts.uncovered` 为 0。
+| 引擎的回答 | 结论 |
+| --- | --- |
+| 退出码 0、`covered`、没有缺口 | 可用 |
+| 退出码 1、`uncovered`、有缺口；或退出码 2、`error`（装载被拒） | `unsupported`：Nocturne 不支持本版 Claude。插件日志记缺口数（报告列了函数名就附上）或引擎给出的原因 |
+| 超时、进程被杀、报告不是合法 JSON、摘要不符，以及其余情况 | `check-failed`：预检失败，下次再查 |
 
-目录探测和隔离会话共用插件状态目录里的 CLI 摘要和本机核对结果。CLI 文件变化后重新计算摘要。Nocturne 或 CLI 的 SHA-256、系统构建号（`kern.osversion`）、dyld 缓存 UUID 中任一项变化，都重新核对。只缓存明确的覆盖和未覆盖结果，取不到缓存键时直接核对。会话打开后各轮消息不重复执行命令。
+目录探测和隔离会话共用插件状态目录里的缓存，键是引擎和 CLI 两个 SHA-256。只缓存带 `runtime` 的报告里的可用和缺函数：这种引擎的运行时固定在制品里。旧引擎（报告带 `dyldCache`）的结论随系统更新而变，每次重查。装载被拒在报告里与引擎检查时出错分不开，也每次重查。CLI 文件变化后重新计算摘要。会话打开后各轮消息不重复检查。
+
+预检过的摘要写进启动描述的 `harness.sha256`，启动的就是 SDK 自己会启动的那个文件，运行器启动前按真实文件重核，预检之后被替换会拒绝启动。
+
+现有 Mac 引擎装载不了当前 SDK 的 Claude（可执行的 `__TEXT.1` 段），因此仍拒绝，不会自动回落。要继续出借，请把「出借隔离方式」改回内置 MCP（`app-sealed`）。
 
 **准入。** 在会话打开（`session/new`、`session/load`）时检查，之后各轮不再查。下列情况都拒绝打开，ACP 错误为 `-32603`，`data.reason` 带原因码：
 
@@ -127,7 +135,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 | 未安装提供方 | `provider-missing` |
 | 未放行（仍带放行开关的旧版 Nocturne 插件）、待初始化 | `not-enabled`、`needs-setup` |
 | 平台不支持、缺制品、制品损坏、协议或特性不兼容 | `platform-mismatch`、`artifact-missing`、`artifact-invalid`、`protocol-mismatch`、`feature-missing` 等 |
-| 本版 Claude 未登记、构建时未核对、有未覆盖导入，或本机核对失败（仅 Mac） | `unregistered`、`unchecked`、`uncovered`、`check-failed` |
+| 引擎跑不了本版 Claude，或预检失败（仅 Mac） | `unsupported`、`check-failed` |
 | 项目机没给工作区 | `workspace-missing` |
 
 恢复 Nocturne 会话时也做同样的检查，说明前加「这个会话在 Nocturne 里建立，Nocturne 未就绪：」。原因不包含原始报告、路径或摘要。
@@ -153,7 +161,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 ### Linux 原生沙箱
 
-1.29.0 起，Linux x64 出借机上，Nocturne 借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入覆盖、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
+1.29.0 起，Linux x64 出借机上，Nocturne 借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入检查、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
 
 **准入。** 除上文的情况外，Linux 上还会拒绝：
 
@@ -165,7 +173,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`，`harness.sha256` 是本机 CLI 的摘要。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
 
-`linux-exec`（1.31.0 起）用来把 shell 转发到项目机，需要 Nocturne 运行器 2.5.0。旧运行器会拒绝打开并提示升级，命令不会改在出借机上执行。
+`linux-exec`（1.32.0 起）用来把 shell 转发到项目机，需要 Nocturne 运行器 2.5.0。旧运行器会拒绝打开并提示升级，命令不会改在出借机上执行。
 
 **原生登录（1.30.0 起）。** 没有显式凭据时使用出借机的 Claude 登录，`requires` 再加 `credentials` 和 `credential-writeback`，需要 Nocturne 运行器 2.4.0。旧运行器会拒绝打开，并提示升级。
 

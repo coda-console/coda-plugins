@@ -365,6 +365,23 @@ test('idle requires silence, no partial frames and no open request in either dir
   assert.deepEqual(await f.results(), [false, false, false, false, false, true].map(idle => ({ idle })));
 });
 
+test('a run without idle snapshots pipes bytes unread and never says idle', async t => {
+  const bytes = Buffer.from([0xff, 0xfe, 0x7b, 0x00, 0xe6, 0xb5, 0x80]);
+  for (const descriptor of [{ requires: ['workspace'] }, { requires: ['workspace', 'idle-snapshot'], idleSnapshot: false }]) {
+    const f = await release(t, [ready, running, quiet, idle, { notify: 'log', params: { level: 'info', message: 'send' } },
+      { echo: true }, quiet, idle]);
+    const input = new PassThrough();
+    const result = await runLend({ descriptor: { schema: 'lend@1', name: 'test', ...descriptor }, idle: () => true },
+      { ...f.launch, input, onLog: () => {
+        input.write(bytes.subarray(0, 6));
+        setImmediate(() => input.end(bytes.subarray(6)));
+      } });
+    assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
+    assert.deepEqual(f.launch.output.read(), bytes);
+    assert.deepEqual(await f.results(), [{ idle: false }, { idle: false }]);
+  }
+});
+
 test('new ACP traffic invalidates a pending idle confirmation', async t => {
   const f = await release(t, [ready, running, quiet, idle]);
   const input = new PassThrough();

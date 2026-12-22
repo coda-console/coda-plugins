@@ -1,13 +1,12 @@
 // A borrowed Claude session in Nocturne (lend@1 transparent-stdio, README「Nocturne 出借」): the description of the SDK's launch, the
 // choice between Nocturne and app-sealed, and turns through a fake `nocturne-lend` that runs the locked CLI on this machine.
 import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fixture.mjs';
-import childProcess from 'node:child_process';
-import { promisify } from 'node:util';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs, { rmSync } from 'node:fs';
-import files, { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, realpath, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -19,6 +18,7 @@ import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { privateLayout } from '../../../plugins/claude/agent/private.mjs';
+import { claudeBinary } from '../../../plugins/claude/scripts/sign-in.mjs';
 import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
 import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -45,28 +45,33 @@ async function scratch() {
 }
 
 const cli = 'synthetic Claude CLI', sha256 = hash('sha256', cli);
-const covered = { sha256, status: 'covered', counts: { uncovered: 0 } };
+const counts = uncovered => ({ errno: 0, guard: 0, nocturne: 1, runtime: 1, uncovered });
+// What `nocturne imports` answers where it lacks functions, and where it refuses to load the image.
+const lacking = { code: 1, report: { status: 'uncovered', counts: counts(2), uncovered: { '/usr/lib/libSystem.B.dylib': ['_one', '_two'] } } };
+const refusing = { code: 2, report: { status: 'error', arch: '', counts: null, error: 'executable __TEXT.1' } };
 const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
 
 // A release directory whose `nocturne-lend` reports `features` and, on `run`, logs the description it is given and runs the
-// harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home` (said to the SDK by its guest path), its cwd `root`, its TCP
-// redirections made back into addresses. With `project` (fake-project-files.mjs), the shell its `exec.rules` forward, found by its
-// bare name first on the PATH, is started there through `files__spawn`, as that machine's login shell; every other one runs here.
-async function fakeRelease(t, features, root, app = covered, probe = {}, project) {
+// harness here, where it is of the pinned digest: the guest's HOME is `$CODA_ISOLATED_DIR/home` (said to the SDK by its guest path),
+// its cwd `root`, its TCP redirections made back into addresses. `probe`: what its `nocturne imports` answers. `locked` leaves the CLI
+// the locked SDK's. With `project` (fake-project-files.mjs), the shell its `exec.rules` forward, found by its bare name first on the
+// PATH, is started there through `files__spawn`, as that machine's login shell; every other one runs here.
+async function fakeRelease(t, features, root, { locked, coverage, project, ...probe } = {}) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
   const binary = join(dir, 'claude');
   await writeFile(binary, cli);
   // Redirect only the readiness probe. Turn tests still launch the locked SDK's CLI.
-  const hooks = registerHooks({ resolve(id, context, next) {
+  const hooks = !locked && registerHooks({ resolve(id, context, next) {
     if (id === '@anthropic-ai/claude-agent-sdk' && (context.parentURL.endsWith('/scripts/sign-in.mjs') || context.parentURL.endsWith('/friend-runtime.mjs')))
       return { shortCircuit: true, url: fixtureSdk };
     if (context.parentURL === fixtureSdk && id.startsWith('@anthropic-ai/claude-agent-sdk-')) return { shortCircuit: true, url: pathToFileURL(binary).href };
     return next(id, context);
   } });
-  t.after(() => hooks.deregister());
+  if (hooks) t.after(() => hooks.deregister());
   const script = `#!${process.execPath}
 import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { hash } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 if (process.argv[2] === 'version') {
@@ -82,6 +87,12 @@ for (const name of ['.tmp', ...descriptor.home?.directories ?? []]) mkdirSync(jo
 for (const [name, text] of Object.entries(descriptor.home?.files ?? {})) writeFileSync(join(home, name), host(text));
 const channel = createWriteStream(null, { fd: 4 });
 const notify = (method, params) => channel.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\\n');
+const { source, sha256 } = descriptor.harness;
+if (sha256 && hash('sha256', readFileSync(source)) !== sha256) {
+  notify('readiness', { installed: false, message: '出借机的 Claude Code 与插件钉住的摘要不符' });
+  channel.end(() => process.exit(69));
+  await new Promise(() => {});
+}
 notify('readiness', { installed: true });
 const PATH = ${JSON.stringify(project ? `${join(dir, 'project')}:/usr/bin:/bin` : '/usr/bin:/bin')};
 // Claude Code's shell is a login one, whose /etc/profile here (none in the guest) sets a PATH of its own.
@@ -118,29 +129,29 @@ const call = async (op, args) => {
 `, { mode: 0o755 });
   }
   await writeFile(join(dir, 'nocturne'), `#!${process.execPath}
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { hash } from 'node:crypto';
 const [,, command, path] = process.argv;
 if (command !== 'imports') process.exit(64);
-appendFileSync(path + '.probes', 'x');
-const report = { schema: 'nocturne-imports@2', sha256: hash('sha256', readFileSync(path)), status: 'covered', arch: 'arm64',
-  counts: { cache: 1, errno: 0, guard: 0, nocturne: 1, uncovered: 0 }, dyldCache: { osBuild: '26B131', uuid: 'test' },
+appendFileSync(${JSON.stringify(join(dir, 'probes'))}, 'x');
+const report = { runtime: { schema: 'guest-runtime@1', archiveSHA256: 'test' }, schema: 'nocturne-imports@2',
+  sha256: hash('sha256', readFileSync(path)), arch: 'arm64', counts: ${JSON.stringify(counts(0))}, status: 'covered',
   ...${JSON.stringify(probe.report ?? {})} };
 ${probe.script ?? 'console.log(JSON.stringify(report));'}
-process.exitCode = ${probe.code ?? 0};
+process.exitCode ??= ${probe.code ?? 0};
 `, { mode: 0o755 });
   const artifact = async name => {
     const bytes = await readFile(join(dir, name));
     return { name, path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
   };
-  const pin = async claude => {
-    const importCoverage = claude ? { schema: 'nocturne-imports@2', apps: { claude, agy: covered } } : undefined;
+  const pin = async importCoverage => {
     const manifest = JSON.stringify({ schema: 'nocturne-release@1', importCoverage, artifacts: [await artifact('nocturne-lend'), await artifact('nocturne')] });
     await writeFile(join(dir, 'manifest.json'), manifest);
     return { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifest) };
   };
   const runs = async () => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { binary, manifest: await pin(app), pin, runs };
+  const probes = async () => (await readFile(join(dir, 'probes'), 'utf8').catch(() => '')).length;
+  return { dir, binary, manifest: await pin(coverage), pin, runs, probes };
 }
 
 test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopback by name, only Claude Code\'s variables', async t => {
@@ -302,30 +313,34 @@ test('enabled sandbox failures block Claude catalog and new sessions without exp
   }
 });
 
-for (const [name, app, reason, probe] of [
-  ['covered', covered, undefined],
-  ['unregistered', { ...covered, sha256: '0'.repeat(64) }, /未登记本版 Claude/],
-  ['unchecked', { sha256, status: 'unchecked' }, /未核对/],
-  ['uncovered', { sha256, status: 'uncovered', counts: { uncovered: 7 } }, /未覆盖/],
-  ['legacy manifest', null, /未核对/],
-  ['local uncovered', covered, /未覆盖/, { code: 1, report: { status: 'uncovered', counts: { cache: 1, errno: 0, guard: 0, nocturne: 1, uncovered: 3 } } }],
-  ['local error', covered, /核对 Claude 导入失败/, { code: 2, report: { status: 'error', counts: null, error: 'no ICU' } }],
-  ['timeout', covered, /核对 Claude 导入失败/, { script: 'setInterval(() => {}, 1000)' }],
-  ['non-JSON', covered, /核对 Claude 导入失败/, { script: "console.log('oops')" }],
-  ['wrong digest', covered, /核对 Claude 导入失败/, { report: { sha256: '0'.repeat(64) } }],
-  ['wrong schema', covered, /核对 Claude 导入失败/, { report: { schema: 'nocturne-imports@1' } }],
-  ['missing subcommand', covered, /核对 Claude 导入失败/, { code: 64, script: "console.error('unknown command: imports')" }],
-  ['nonzero covered', covered, /核对 Claude 导入失败/, { code: 1 }],
-  ['wrong status', covered, /核对 Claude 导入失败/, { report: { status: 'unchecked' } }],
-  ['missing counts', covered, /核对 Claude 导入失败/, { report: { counts: null } }],
-  ['missing cache identity', covered, /核对 Claude 导入失败/, { report: { dyldCache: null } }],
-  ['covered with gaps', covered, /核对 Claude 导入失败/, { report: { counts: { uncovered: 2 } } }],
-  ['build error', { sha256, status: 'error' }, /核对 Claude 导入失败/],
-]) test(`Claude import coverage: ${name} determines the session route and catalog reason`, async t => {
+const unsupported = /^Nocturne 不支持本版 Claude$/, unchecked = /^出借机预检 Claude 失败，可重试$/;
+const older = 'delete report.runtime; report.dyldCache = { osBuild: "26B131", uuid: "test" }; console.log(JSON.stringify(report));';
+// A registration an older release's manifest carries: of another build, never checked.
+const registered = { schema: 'nocturne-imports@2', apps: { claude: { sha256: '0'.repeat(64), status: 'unchecked' } } };
+for (const [name, reason, probe, logged] of [
+  ['a report naming its runtime, a manifest registering nothing', undefined],
+  ['a report naming the dyld cache', undefined, { script: older }],
+  ['a manifest registering another build', undefined, { coverage: registered }],
+  ['missing functions', unsupported, lacking, /缺少本版 Claude 用到的 2 个函数：.*_two/],
+  ['an image refused at load', unsupported, refusing, /装载不了本版 Claude：executable __TEXT\.1/],
+  ['an error of no file read', unchecked, { code: 2, report: { ...refusing.report, sha256: '' } }],
+  ['timeout', unchecked, { script: 'setInterval(() => {}, 1000)' }],
+  ['killed', unchecked, { script: "process.kill(process.pid, 'SIGKILL');" }],
+  ['non-JSON', unchecked, { script: "console.log('oops')" }],
+  ['wrong digest', unchecked, { report: { sha256: '0'.repeat(64) } }],
+  ['wrong schema', unchecked, { report: { schema: 'nocturne-imports@1' } }],
+  ['missing subcommand', unchecked, { code: 64, script: "console.error('unknown command: imports')" }],
+  ['nonzero covered', unchecked, { code: 1 }],
+  ['wrong status', unchecked, { report: { status: 'unchecked' } }],
+  ['missing counts', unchecked, { report: { counts: null } }],
+  ['covered with gaps', unchecked, { report: { counts: counts(2) } }],
+]) test(`Claude's admission to Nocturne: ${name} determines the session route and catalog reason`, async t => {
   onMac(t);
-  const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app, probe);
+  const release = await fakeRelease(t, TRANSPARENT, '/', probe), { manifest } = release;
   const state = await scratch();
   t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
+  let said = '';
+  t.mock.method(process.stderr, 'write', text => { said += text; return true; });
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native], settings: SETTING });
   t.after(async () => { await deactivate(); await host.close(); });
@@ -342,39 +357,77 @@ for (const [name, app, reason, probe] of [
     await assert.rejects(session.chooseLayer({ root: '/repo' }), { message: result.message, data: { reason: result.code } });
   } else await session.chooseLayer({ root: '/repo' });
   assert.equal(!!session.lent, !reason);
+  assert.equal(session.layer?.sha256, reason ? undefined : sha256);
   assert.equal(readiness.catalog.reason, reason ? result.message : 'Nocturne 就绪，借用经 Nocturne 运行');
+  if (logged) assert.match(said, logged);
+  else assert.doesNotMatch(said, /本版 Claude/);
 });
 
-test('local imports cache follows the OS build, dyld UUID and both executable digests', async t => {
-  const { binary, manifest, pin } = await fakeRelease(t, TRANSPARENT, '/');
-  const env = { CODA_PLUGIN_STATE: await scratch() };
-  let build = '26B131';
-  const exec = promisify(childProcess.execFile);
-  const commands = t.mock.property(childProcess, 'execFile', Object.assign(childProcess.execFile.bind(null), {
-    [promisify.custom]: (file, args, options) => args.includes('kern.osversion') ? { stdout: build } : exec(file, args, options),
-  }));
-  const header = join(env.CODA_PLUGIN_STATE, 'dyld');
-  await writeFile(header, Buffer.alloc(104, 1));
-  const open = files.open;
-  const cache = t.mock.method(files, 'open', path => open(path.endsWith('dyld_shared_cache_arm64e') ? header : path));
-  syncBuiltinESMExports();
-  t.after(() => { commands.mock.restore(); cache.mock.restore(); syncBuiltinESMExports(); });
-  const check = async (release, calls) => {
-    assert.equal(await layerMessage(release, undefined, env), undefined);
-    assert.equal((await readFile(binary + '.probes')).length, calls);
+test('the default app-sealed lending never asks an engine that cannot run Claude', async t => {
+  onMac(t);
+  const release = await fakeRelease(t, TRANSPARENT, '/', lacking);
+  const state = await scratch();
+  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
+  const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
+  const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
+  t.after(async () => { await deactivate(); await host.close(); });
+  await activate(host.coda);
+  const { readiness, capabilities } = await sandboxProbe(host, [mcp, candidate(release.manifest)]);
+  assert.equal(capabilities.isolation, 'app-sealed');
+  assert.equal(readiness.installed, true);
+  assert.equal(await release.probes(), 0);
+});
+
+test('the imports conclusion is cached by the engine\'s and the CLI\'s digests alone', async t => {
+  const release = await fakeRelease(t, TRANSPARENT, '/');
+  const env = { CODA_PLUGIN_STATE: await scratch() }, cache = join(env.CODA_PLUGIN_STATE, 'claude-nocturne-imports.json');
+  // As the earlier releases keyed it, the OS build and the dyld cache among the rest.
+  await writeFile(cache, JSON.stringify({ key: JSON.stringify(['engine', sha256, '26B131', 'uuid']), uncovered: 3 }));
+  let { manifest } = release;
+  const check = async probes => {
+    assert.equal(await layerMessage(manifest, undefined, env), undefined);
+    assert.equal(await release.probes(), probes);
   };
-  await check(manifest, 1);
-  await check(manifest, 1);
-  build = '26B132';
-  await check(manifest, 2);
-  await writeFile(header, Buffer.alloc(104, 2));
-  await check(manifest, 3);
-  await files.appendFile(join(dirname(binary), 'nocturne'), '// new build');
-  await check(await pin(covered), 4);
-  await writeFile(binary, 'new CLI');
-  const next = await pin({ ...covered, sha256: hash('sha256', 'new CLI') });
-  await check(next, 5);
-  await check(next, 5);
+  await check(1);
+  await check(1);
+  await utimes(release.binary, new Date(), new Date(Date.now() + 1000));
+  await check(1);
+  await appendFile(join(release.dir, 'nocturne'), '// new build');
+  manifest = await release.pin();
+  await check(2);
+  await writeFile(release.binary, 'new CLI');
+  await check(3);
+  await check(3);
+  const engine = hash('sha256', await readFile(join(release.dir, 'nocturne')));
+  assert.equal(JSON.parse(await readFile(cache, 'utf8')).key, JSON.stringify([engine, hash('sha256', 'new CLI')]));
+});
+
+test('a gap is cached; a refusal to load and a failed check are asked again', async t => {
+  t.mock.method(process.stderr, 'write', () => true);
+  for (const [probe, asked] of [[lacking, 1], [refusing, 2], [{ script: "console.log('oops')" }, 2]]) {
+    const release = await fakeRelease(t, TRANSPARENT, '/', probe);
+    const env = { CODA_PLUGIN_STATE: await scratch() };
+    assert.equal(await layerMessage(release.manifest, undefined, env), await layerMessage(release.manifest, undefined, env));
+    assert.equal(await release.probes(), asked);
+  }
+});
+
+test('an older engine\'s conclusion moves with the system, so it is asked again each time', async t => {
+  let said = '';
+  t.mock.method(process.stderr, 'write', text => { said += text; return true; });
+  // It lacks functions the first time it is asked, naming none, and nothing once the system is updated.
+  const script = `if (!existsSync(path + '.asked')) {
+    writeFileSync(path + '.asked', '');
+    Object.assign(report, { status: 'uncovered', counts: ${JSON.stringify(counts(2))} });
+    process.exitCode = 1;
+  }
+  ${older}`;
+  const release = await fakeRelease(t, TRANSPARENT, '/', { script });
+  const env = { CODA_PLUGIN_STATE: await scratch() };
+  assert.match(await layerMessage(release.manifest, undefined, env), unsupported);
+  assert.equal(await layerMessage(release.manifest, undefined, env), undefined);
+  assert.equal(await release.probes(), 2);
+  assert.equal(said, 'Nocturne 缺少本版 Claude 用到的 2 个函数\n');
 });
 
 test('Claude reads the CLI once until the SDK replaces its binary', async t => {
@@ -387,7 +440,21 @@ test('Claude reads the CLI once until the SDK replaces its binary', async t => {
   assert.equal(await layerMessage(manifest, undefined, env), undefined);
   assert.equal(reads.mock.callCount(), 1);
   await writeFile(binary, 'replacement');
-  assert.match(await layerMessage(manifest, undefined, env), /未登记/);
+  assert.equal(await layerMessage(manifest, undefined, env), undefined);
+  assert.equal(reads.mock.callCount(), 2);
+});
+
+test('a CLI replaced after its preflight is refused at the launch', async t => {
+  onMac(t);
+  const release = await fakeRelease(t, TRANSPARENT, await scratch());
+  const selected = await layerUnready([candidate(release.manifest)], undefined, {}, undefined, mac);
+  await writeFile(release.binary, 'replaced');
+  const child = lendProcess({ command: release.binary, args: [], env: { ANTHROPIC_API_KEY: 'sk-ant-fake' } },
+    { manifest: selected.release, callback: 'http://127.0.0.1:9/callback', home: join(await scratch(), 'home'), stderr: quiet,
+      sha256: selected.sha256, ...mac });
+  await assert.rejects(once(child, 'exit'), { message: '出借机的 Claude Code 与插件钉住的摘要不符' });
+  const [{ descriptor }] = await release.runs();
+  assert.equal(descriptor.harness.sha256, sha256);
 });
 
 test('the setting alone chooses between Nocturne and the built-in MCP; a session goes on only the way it began', async () => {
@@ -495,8 +562,8 @@ async function lent(t, { directory, release, endpoint, server, root, stderr, iso
     borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
       layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp], signal, env, binding, mac),
-        spawn: (launch, onRunning) => lendProcess(launch, { manifest: release.manifest, callback: 'http://127.0.0.1:9/callback',
-          home: layout.env.HOME, onRunning, stderr, ...mac }) } } });
+        spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { manifest, callback: 'http://127.0.0.1:9/callback',
+          home: layout.env.HOME, onRunning, stderr, sha256, ...mac }) } } });
   session.client = { notify: async () => {} };
   t.after(() => session.close());
   return { session, layout };
@@ -516,7 +583,7 @@ const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
 test('two turns in Nocturne: each a cold `nocturne-lend run`, the second resuming the first from the private HOME by the mounted cwd', { timeout: 180_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
-  const release = await fakeRelease(t, TRANSPARENT, root), endpoint = await model(t), server = await controller(t);
+  const release = await fakeRelease(t, TRANSPARENT, root, { locked: true }), endpoint = await model(t), server = await controller(t);
   const { session, layout } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet });
   const { sessionId } = await session.open({ cwd: directory, ...opening });
   assert.equal(session.lent, true);
@@ -528,7 +595,11 @@ test('two turns in Nocturne: each a cold `nocturne-lend run`, the second resumin
   const [first, second] = runs.map(run => run.descriptor);
   assert.ok(first.harness.argv.includes(`--session-id=${sessionId}`) || first.harness.argv.includes(sessionId), first.harness.argv.join(' '));
   assert.ok(second.harness.argv.includes(`--resume=${sessionId}`), second.harness.argv.join(' '));
+  // The SDK starts the very file that was preflighted, pinned by its digest.
+  const preflighted = createHash('sha256').update(await readFile(claudeBinary())).digest('hex');
   for (const descriptor of [first, second]) {
+    assert.equal(descriptor.harness.source, claudeBinary());
+    assert.equal(descriptor.harness.sha256, preflighted);
     assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio']);
     assert.equal(descriptor.harness.jit, true);
     assert.equal(descriptor.harness.env.SHELL, '/bin/bash');
@@ -556,7 +627,9 @@ test('a session through the built-in MCP and one in Nocturne each go on only und
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
   const endpoint = await model(t), server = await controller(t);
-  const ready = await fakeRelease(t, TRANSPARENT, root), old = await fakeRelease(t, TRANSPARENT.slice(0, -1), root);
+  const locked = { locked: true };
+  const ready = await fakeRelease(t, TRANSPARENT, root, locked), old = await fakeRelease(t, TRANSPARENT.slice(0, -1), root, locked);
+  const unable = await fakeRelease(t, TRANSPARENT, root, { ...locked, ...lacking });
   let said = '';
   const stderr = new Writable({ write(chunk, encoding, done) { said += chunk; done(); } });
   const write = process.stderr.write;
@@ -594,7 +667,7 @@ test('a session through the built-in MCP and one in Nocturne each go on only und
   await refused('app-sealed', ready, inLayer, { code: -32603, data: { reason: 'isolation-mismatch' } });
   assert.deepEqual(JSON.parse(await readFile(binding)), bound);
   // The refusal left its history: another release of the same provider goes on with it.
-  const resumed = await at('nocturne', await fakeRelease(t, TRANSPARENT, root));
+  const resumed = await at('nocturne', await fakeRelease(t, TRANSPARENT, root, locked));
   await resumed.session.open({ cwd: directory, ...opening }, inLayer);
   assert.equal(resumed.session.lent, true);
   await resumed.session.close();
@@ -602,6 +675,11 @@ test('a session through the built-in MCP and one in Nocturne each go on only und
     { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：出借端 Nocturne 缺少 transparent-stdio', data: { reason: 'feature-missing' } });
   // A new one is refused as well.
   await refused('nocturne', old, undefined, { data: { reason: 'feature-missing' } });
+  // So is one its engine cannot run, for a new session and one begun there.
+  await refused('nocturne', unable, undefined, { message: 'Nocturne 不支持本版 Claude', data: { reason: 'unsupported' } });
+  await refused('nocturne', unable, inLayer,
+    { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：Nocturne 不支持本版 Claude', data: { reason: 'unsupported' } });
+  assert.deepEqual(JSON.parse(await readFile(binding)), bound);
   await refused('nocturne', undefined, undefined, { data: { reason: 'provider-missing' } });
 });
 
@@ -610,7 +688,7 @@ test('a launch whose MCP configuration cannot be read fails with why, and the se
     { manifest: {}, callback: 'http://127.0.0.1:9', home: '/nowhere/home' }), { code: 'ENOENT' });
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
-  const release = await fakeRelease(t, TRANSPARENT, root), endpoint = await model(t), server = await controller(t);
+  const release = await fakeRelease(t, TRANSPARENT, root, { locked: true }), endpoint = await model(t), server = await controller(t);
   const { session } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet });
   const { sessionId } = await session.open({ cwd: directory, ...opening });
   assert.equal((await say(session, sessionId, 'hello one')).stopReason, 'end_turn');
@@ -629,7 +707,7 @@ const results = requests => requests.findLast(payload => payload.tools?.length).
 // A session whose Claude calls each of `calls` (model), its commands on a project machine; the cards it asks of Coda, and its modes as told.
 async function working(t, calls) {
   const project = await fakeProject(t), root = await realpath(project.dir), directory = await scratch();
-  const endpoint = await model(t, calls), release = await fakeRelease(t, TRANSPARENT, root, covered, {}, project);
+  const endpoint = await model(t, calls), release = await fakeRelease(t, TRANSPARENT, root, { locked: true, project });
   const { session, layout } = await lent(t, { directory, release, endpoint, server: await controller(t), root, stderr: quiet });
   const modes = [], cards = [];
   session.client = {
@@ -699,7 +777,7 @@ test('a read-only project machine (`safe`) refuses commands and writes, and Clau
   assert.equal(command[0], true);
   assert.match(command[1], /EACCES/);
   assert.equal(write[0], true);
-  assert.deepEqual(await files.readdir(root), []);
+  assert.deepEqual(await readdir(root), []);
   assert.deepEqual(project.spawned, []);
   assert.deepEqual(cards, []);
 });
@@ -720,7 +798,7 @@ test('plan mode in Nocturne: one Claude begins is told, runs no command and writ
   for (const i of [1, 2]) assert.match(said[i][1], /当前审批模式不允许这个操作/);
   assert.equal(said[5][1], 'ran');
   assert.equal(project.spawned.length, 1);
-  assert.deepEqual(await files.readdir(root), []);
+  assert.deepEqual(await readdir(root), []);
   // Nor in a turn started in `dontAsk`.
   await parked(t, session);
   await session.configure('mode', 'dontAsk');
@@ -732,7 +810,7 @@ test('plan mode in Nocturne: one Claude begins is told, runs no command and writ
 test('a session begun with the controller\'s tools goes on in Nocturne with Claude Code\'s own', { timeout: 120_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo');
   await mkdir(root);
-  const endpoint = await model(t), release = await fakeRelease(t, TRANSPARENT, root), at = { directory, release, endpoint, server: await controller(t), root, stderr: quiet };
+  const endpoint = await model(t), release = await fakeRelease(t, TRANSPARENT, root, { locked: true }), at = { directory, release, endpoint, server: await controller(t), root, stderr: quiet };
   const first = await lent(t, at);
   const { sessionId } = await first.session.open({ cwd: directory, ...opening });
   assert.equal((await say(first.session, sessionId, 'hello one')).stopReason, 'end_turn');
@@ -743,7 +821,7 @@ test('a session begun with the controller\'s tools goes on in Nocturne with Clau
   const rows = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse), last = rows.findLast(row => row.type === 'assistant');
   const timestamp = new Date().toISOString(), called = { ...last, timestamp, uuid: randomUUID(), parentUuid: rows.findLast(row => row.uuid).uuid, message: { ...last.message, id: 'msg_old', content: [{ type: 'tool_use', id: 'old_call', name: old, input: { command: 'pwd' } }] } };
   const answered = { ...rows.find(row => row.type === 'user'), timestamp, uuid: randomUUID(), parentUuid: called.uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old_call', content: 'old answer' }] } };
-  await files.appendFile(file, [{ attachment: { type: 'prompt_snapshot', tools: [{ name: old }] } }, called, answered].map(row => JSON.stringify(row) + '\n').join(''));
+  await appendFile(file, [{ attachment: { type: 'prompt_snapshot', tools: [{ name: old }] } }, called, answered].map(row => JSON.stringify(row) + '\n').join(''));
 
   const { session } = await lent(t, at);
   await session.open({ cwd: directory, ...opening }, sessionId);

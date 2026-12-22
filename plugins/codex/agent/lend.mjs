@@ -43,20 +43,16 @@ export const reasons = Object.freeze({
   'version-unreadable': '无法查询出借运行器版本',
   'protocol-mismatch': mismatch,
   'feature-missing': '出借端 Nocturne 缺少',
-  unregistered: 'Nocturne 制品未登记本版 Claude',
-  unchecked: 'Nocturne 构建时未核对本版 Claude 的导入',
-  uncovered: 'Nocturne 未覆盖本版 Claude 的全部导入',
-  'check-failed': '出借机核对 Claude 导入失败',
 });
 
-export function compatibility(code, version = '', missing = []) {
+export function compatibility(code, version = '', missing = [], reason = reasons[code]) {
   const supported = code === 'supported' || code === 'covered';
   const result = { supported, code, missing, version };
   if (supported) return result;
   // Only the plugin's own requirements can supply feature names.
   const features = code === 'feature-missing' ? ' ' + missing.join('、') : '';
   const versions = version ? `（Nocturne ${version}，${plugin.displayName} ${plugin.version}）` : '';
-  return { ...result, message: reasons[code] + features + versions };
+  return { ...result, message: reason + features + versions };
 }
 
 export function takeCandidates(env = process.env) {
@@ -242,7 +238,6 @@ function activity(adapter) {
           if (frame.method) pending[side].add(frame.id);
           else pending[1 - side].delete(frame.id);
         }
-        if (side === 1) adapter.onFrame?.(frame);
       }
     }
     stream.on('data', data);
@@ -288,7 +283,7 @@ async function answer({ method, params }, adapter, frames, signal, directory, st
     }
   }
   if (method === 'idle.check') {
-    return { result: { idle: await frames.idle(params, signal) } };
+    return { result: { idle: !!await frames?.idle(params, signal) } };
   }
   return { error: { code: -32601, message: 'Method not found' } };
 }
@@ -317,7 +312,9 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   // A preflight refusal can close any of these pipes before the write completes.
   child.on('error', () => report({ installed: false, message: '出借运行器启动失败' }));
   for (const stream of [child.stdin, description, channel]) stream.on('error', () => {});
-  const frames = activity(adapter);
+  const { descriptor } = adapter;
+  // Only a run that may be snapshotted asks whether it is idle; any other's stdio is piped unread.
+  const frames = descriptor.requires.includes('idle-snapshot') && descriptor.idleSnapshot !== false ? activity(adapter) : null;
   const requests = new AbortController();
   const stop = () => {
     requests.abort();
@@ -356,12 +353,11 @@ export async function runLend(adapter, { manifest, located, directory, callback,
         catch { done(null); }
       }),
   });
-  const { descriptor } = adapter;
   description.end(JSON.stringify(projectRoot
     ? { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true }
     : descriptor));
-  const detach = frames.observe(input, 0);
-  frames.observe(child.stdout, 1);
+  const detach = frames?.observe(input, 0);
+  frames?.observe(child.stdout, 1);
   input.pipe(child.stdin);
   child.stdout.pipe(output, { end: false });
   child.stderr.pipe(stderr, { end: false });
@@ -369,7 +365,7 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   requests.abort();
   signal?.removeEventListener('abort', stop);
   input.unpipe(child.stdin);
-  detach();
+  detach?.();
   if (!running && readiness?.installed !== false && exit.code !== 0)
     report({ installed: false, message: startup[exit.code] ?? '出借运行器启动失败' });
   return { ...exit, readiness };
