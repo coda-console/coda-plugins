@@ -1,21 +1,21 @@
 {
-  "url": "https://github.com/coda-console/coda-plugins/releases/download/nocturne-linux-amd64-875bc65/nocturne-linux-amd64.tar",
-  "bytes": 21657600,
-  "sha256": "919de965e2c11f103ab89c036f3cafdecd6562bab0ab617b87d852a759c9134a",
+  "url": "https://github.com/coda-console/coda-plugins/releases/download/nocturne-linux-amd64-651e436/nocturne-linux-amd64.tar",
+  "bytes": 21831680,
+  "sha256": "6d428f411e449e6d1877c3308184a955f21d5ad813f581fbb00ea0caf42cceb4",
   "files": {
     "nocturne": {
       "bytes": 13996194,
-      "sha256": "3c01cb8096816adb92a37fe49c3d2936269feb201fd15892f171ae79b7af7e1a",
+      "sha256": "301f2e2797c408a73a4f75063f5f27bce5afe8216f838a526836484316619f05",
       "mode": "0755"
     },
     "nocturne-lend": {
-      "bytes": 7655586,
-      "sha256": "ab981095afaa7879916eaa791c960292cdf79d955d5a977c5766daa4c0fba108",
+      "bytes": 7827618,
+      "sha256": "0d5b14b9ef6940ddc1a24f61413ae80723a700c723646d1ec8cfc5724f6dd8a4",
       "mode": "0755"
     },
     "manifest.json": {
-      "bytes": 599,
-      "sha256": "23f00d3cae6008f4e46b0753143435ea4c03013f2f623565471f452ab3609734",
+      "bytes": 597,
+      "sha256": "8ebfaba99ad84eb9b180b69cb3afe811e778ce2a5ec25b78d4137e8537132b0e",
       "mode": "0644"
     }
   }
