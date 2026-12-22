@@ -13,6 +13,7 @@ import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
@@ -22,6 +23,7 @@ import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/cl
 import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
+import { FILES_SERVER, fakeProject, refusal } from '../antigravity/fake-project-files.mjs';
 
 // The Mac lender's way, whatever runs the tests: linux-native.test.mjs has the Linux one.
 const mac = { linux: false };
@@ -29,6 +31,7 @@ const SETTING = { 'claude.lendIsolation': 'nocturne' };
 const onMac = t => t.mock.property(process, 'platform', 'darwin');
 const layerMessage = async (manifest, signal, env) => (await layerUnready([candidate(manifest)], signal, env, undefined, mac)).message;
 const PROVIDER = 'coda.workspace-files';
+const FORWARDED = { path: '/bin/zsh', action: 'provider' };
 const TRANSPARENT = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace', 'transparent-stdio'];
 
 // Removed as the file ends: a test's `after`s run in order, so one here would come before its session is closed, while Claude
@@ -46,8 +49,10 @@ const covered = { sha256, status: 'covered', counts: { uncovered: 0 } };
 const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
 
 // A release directory whose `nocturne-lend` reports `features` and, on `run`, logs the description it is given and runs the
-// harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home`, its cwd `root`, its TCP redirections made back into addresses.
-async function fakeRelease(t, features, root, app = covered, probe = {}) {
+// harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home` (said to the SDK by its guest path), its cwd `root`, its TCP
+// redirections made back into addresses. With `project` (fake-project-files.mjs), each shell its `exec.rules` forward is started
+// there through `files__spawn`, as that machine's login shell; every other one runs here.
+async function fakeRelease(t, features, root, app = covered, probe = {}, project) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
   const binary = join(dir, 'claude');
   await writeFile(binary, cli);
@@ -62,7 +67,8 @@ async function fakeRelease(t, features, root, app = covered, probe = {}) {
   const script = `#!${process.execPath}
 import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { createInterface } from 'node:readline';
 if (process.argv[2] === 'version') {
   console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
   process.exit(0);
@@ -77,12 +83,14 @@ for (const [name, text] of Object.entries(descriptor.home?.files ?? {})) writeFi
 const channel = createWriteStream(null, { fd: 4 });
 const notify = (method, params) => channel.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\\n');
 notify('readiness', { installed: true });
+const forwarded = ${!!project} ? descriptor.exec.rules.filter(rule => rule.action === 'provider' && rule.path.startsWith('/bin/')) : [];
+const routed = value => forwarded.reduce((text, { path }) => text.replaceAll(path, join(${JSON.stringify(dir)}, 'project', basename(path))), host(value));
 const env = { HOME: home, TMPDIR: join(home, '.tmp'), PATH: '/usr/bin:/bin',
-  ...Object.fromEntries(Object.entries(descriptor.harness.env).map(([name, value]) => [name, host(value)])) };
+  ...Object.fromEntries(Object.entries(descriptor.harness.env).map(([name, value]) => [name, routed(value)])) };
 const child = spawn(descriptor.harness.source, descriptor.harness.argv.map(host), { cwd: root, env, stdio: ['pipe', 'pipe', 'inherit'] });
 notify('state', { phase: 'running', projectEnvironment: { aligned: true, root, shell: '/bin/bash', platform: 'linux' } });
-process.stdin.pipe(child.stdin);
-child.stdout.pipe(process.stdout);
+createInterface({ input: process.stdin }).on('line', line => child.stdin.write(line.replaceAll('/workspace/view/home', home) + '\\n')).on('close', () => child.stdin.end());
+createInterface({ input: child.stdout }).on('line', line => process.stdout.write(line.replaceAll(home, '/workspace/view/home') + '\\n'));
 child.on('close', code => {
   notify('state', { phase: 'exited', exit: { code, signal: null } });
   channel.end(() => process.exit(code ?? 1));
@@ -90,6 +98,24 @@ child.on('close', code => {
 `;
   await writeFile(join(dir, 'nocturne-lend'), script);
   await chmod(join(dir, 'nocturne-lend'), 0o755);
+  if (project) {
+    await mkdir(join(dir, 'project'));
+    for (const shell of ['zsh', 'bash', 'sh']) await writeFile(join(dir, 'project', shell), `#!${process.execPath}
+const call = async (op, args) => {
+  const response = await fetch(${JSON.stringify(`${project.url}/${FILES_SERVER}`)}, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'files__' + op, arguments: args } }) });
+  return JSON.parse((await response.json()).result.content[0].text);
+};
+(async () => {
+  const { error, process: id } = await call('spawn', { path: '/bin/bash', argv: ['/bin/bash', ...process.argv.slice(2)], cwd: '', env: {}, stdout: 'pipe', stderr: 'pipe' });
+  if (error) { console.error(error); process.exit(126); }
+  await Promise.all(['stdout', 'stderr'].map(async stream => {
+    for (let said; !(said = await call('output', { process: id, stream, length: 65536 })).eof;) process[stream].write(Buffer.from(said.data, 'base64'));
+  }));
+  process.exit((await call('wait', { process: id })).exit ?? 1);
+})();
+`, { mode: 0o755 });
+  }
   await writeFile(join(dir, 'nocturne'), `#!${process.execPath}
 import { appendFileSync, readFileSync } from 'node:fs';
 import { hash } from 'node:crypto';
@@ -134,16 +160,20 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   assert.equal(descriptor.harness.jit, true);
   assert.deepEqual(descriptor.harness.argv, ['--output-format', 'stream-json', '--resume=11111111-1111-4111-8111-111111111111',
     '--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log', '--settings', '{"a":1}']);
-  assert.deepEqual(descriptor.harness.env, { CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', CLAUDE_CODE_TMPDIR: '/workspace/view/home/.tmp',
+  const { CLAUDE_CODE_SHELL_PREFIX: prefix, ...guestEnv } = descriptor.harness.env;
+  assert.match(prefix, /^\/bin\/sh -c '/);
+  assert.deepEqual(guestEnv, { CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', CLAUDE_CODE_TMPDIR: '/workspace/view/home/.tmp',
     CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://loopback.nocturne.test:4200',
-    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo' });
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1' });
   assert.deepEqual(JSON.parse(descriptor.home.files['.coda-mcp.json']), { mcpServers: {
     controller: { type: 'http', url: 'http://loopback.nocturne.test:4100/abc', timeout: 660000 },
     other: { type: 'http', url: 'http://loopback.nocturne.test:4100/abc/other' } } });
   assert.deepEqual(descriptor.home.directories, ['.claude']);
   assert.deepEqual(descriptor.network, { tcp: { 'loopback.nocturne.test:4100': '127.0.0.1:4100', 'loopback.nocturne.test:4200': '127.0.0.1:4200' } });
   assert.equal(descriptor.credentials, undefined);
-  assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }]);
+  assert.equal(descriptor.home.files['.claude/shell-snapshots'], '');
+  assert.deepEqual(descriptor.exec, { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: { inherit: ['TERM', 'LANG'] } });
+  for (const path of ['/bin', '/bin/sh', '/bin/bash', '/bin/zsh']) assert.ok(!descriptor.view.absent.includes(path));
   assert.ok(!JSON.stringify(descriptor).includes(dir));
 });
 
@@ -153,7 +183,7 @@ test('only native login grants security and the fallback file, under the guest i
   const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home, mac);
   const descriptor = describe(env);
   assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback']);
-  assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'provider' }]);
+  assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'provider' }, FORWARDED]);
   assert.ok(!descriptor.view.absent.includes('/usr/bin/security'));
   assert.deepEqual(descriptor.credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
     path: '/workspace/view/home/.claude/.credentials.json', keychainService: 'Claude Code-credentials-a77a4a5f',
@@ -404,8 +434,8 @@ test('a session\'s way of lending is the plugin\'s setting as its process was gi
   for (const text of [undefined, '', '{}', 'oops', '{"claude.lendIsolation":"vm"}']) assert.equal(isolation(text), 'app-sealed', text);
 });
 
-// One SSE answer `DONE_<n>` per main-thread request; what each was sent is kept.
-async function model(t) {
+// One SSE answer `DONE_<n>` per main-thread request, or the next of `calls` (a tool's name and input, or what makes them of the request); what each was sent is kept.
+async function model(t, calls = []) {
   const requests = [];
   const server = createServer(async (request, response) => {
     let raw = ''; for await (const chunk of request) raw += chunk;
@@ -415,10 +445,16 @@ async function model(t) {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
-    event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
-    event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'DONE_' + requests.length } });
+    const next = payload.tools?.some(tool => tool.name === 'Bash') && calls.shift(), call = typeof next === 'function' ? next(payload) : next;
+    if (call) {
+      event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'call_' + requests.length, name: call[0], input: {} } });
+      event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call[1]) } });
+    } else {
+      event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+      event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'DONE_' + requests.length } });
+    }
     event('content_block_stop', { index: 0 });
-    event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } });
+    event('message_delta', { delta: { stop_reason: call ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } });
     event('message_stop', {});
     response.end();
   });
@@ -464,14 +500,14 @@ async function lent(t, { directory, release, endpoint, server, root, stderr, iso
   return { session, layout };
 }
 const opening = { _meta: { coda: { providerMcpNames: [PROVIDER], friendMcpNames: ['workspace'] } } };
-// A later turn once the last has parked (its Claude Code ended), as between a borrower's turns.
-async function say(session, sessionId, text, later = false) {
-  for (let i = 0; later && session.phase !== 'sleeping'; i++) {
+// Once the last turn has parked (its Claude Code ended), as between a borrower's turns.
+async function parked(t, session) {
+  for (let i = 0; session.phase !== 'sleeping'; i++) {
     assert.ok(i < 1000, `会话没有在轮间休眠：${session.phase}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await delay(20, undefined, { signal: t.signal });
   }
-  return session.prompt({ sessionId, prompt: [{ type: 'text', text }] });
 }
+const say = (session, sessionId, text) => session.prompt({ sessionId, prompt: [{ type: 'text', text }] });
 const asked = (requests, text) => requests.filter(payload => JSON.stringify(payload.messages).includes(text));
 const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
 
@@ -483,7 +519,8 @@ test('two turns in Nocturne: each a cold `nocturne-lend run`, the second resumin
   const { sessionId } = await session.open({ cwd: directory, ...opening });
   assert.equal(session.lent, true);
   assert.equal((await say(session, sessionId, 'hello one')).stopReason, 'end_turn');
-  assert.equal((await say(session, sessionId, 'hello two', true)).stopReason, 'end_turn');
+  await parked(t, session);
+  assert.equal((await say(session, sessionId, 'hello two')).stopReason, 'end_turn');
   const runs = await release.runs();
   assert.equal(runs.length, 2, JSON.stringify(runs.map(run => run.descriptor.harness.argv)));
   const [first, second] = runs.map(run => run.descriptor);
@@ -575,13 +612,145 @@ test('a launch whose MCP configuration cannot be read fails with why, and the se
   const { session } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet });
   const { sessionId } = await session.open({ cwd: directory, ...opening });
   assert.equal((await say(session, sessionId, 'hello one')).stopReason, 'end_turn');
-  for (let i = 0; session.phase !== 'sleeping'; i++) {
-    assert.ok(i < 1000, `会话没有在轮间休眠：${session.phase}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
+  await parked(t, session);
   // The wake's launch reads a configuration no longer there: the input is refused with it, and no run starts.
   rmSync(session.mcpDir, { recursive: true, force: true });
   await assert.rejects(say(session, sessionId, 'hello two'), error => /ENOENT/.test(error.message) && /mcp\.json/.test(error.message));
   assert.equal((await release.runs()).length, 1);
   await Promise.race([session.close(), new Promise((_, reject) => setTimeout(() => reject(new Error('会话关闭挂住')), 10_000).unref())]);
+});
+
+// What Claude is given back for each tool it called, in order.
+const results = requests => requests.findLast(payload => payload.tools?.length).messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+  .filter(block => block.type === 'tool_result').map(block => [block.is_error === true, [block.content].flat().map(part => part.text ?? part).join('')]);
+
+// A session whose Claude calls each of `calls` (model), its commands on a project machine; the cards it asks of Coda, and its modes as told.
+async function working(t, calls) {
+  const project = await fakeProject(t), root = await realpath(project.dir), directory = await scratch();
+  const endpoint = await model(t, calls), release = await fakeRelease(t, TRANSPARENT, root, covered, {}, project);
+  const { session, layout } = await lent(t, { directory, release, endpoint, server: await controller(t), root, stderr: quiet });
+  const modes = [], cards = [];
+  session.client = {
+    notify: async (method, { update }) => { if (update?.sessionUpdate === 'config_option_update') modes.push(update.configOptions[0].currentValue); },
+    request: async (method, params) => { cards.push(params); return { outcome: { outcome: 'selected', optionId: 'allow-once' } }; },
+  };
+  const { sessionId } = await session.open({ cwd: directory, ...opening });
+  return { project, root, layout, session, modes, cards, results: () => results(endpoint.requests), turn: async text => {
+    assert.equal((await say(session, sessionId, text)).stopReason, 'end_turn');
+  } };
+}
+const bash = command => ['Bash', { command, description: 'x' }];
+
+test('Claude Code\'s own Bash in Nocturne: each command one start on the project machine, whole, without the guest\'s cwd file or a snapshot', { timeout: 120_000 }, async t => {
+  const commands = ['printf %s "$BASH_EXECUTION_STRING"', 'exit 0', 'printf out; exit 7', `printf '%s|' "a  b" 'c"d' "e'f" '$x'`, 'printf one\nprintf two', "printf 'b\\na\\n' | sort",
+    "cat <<'EOF'\n$HOME && pwd -P\nEOF", 'pwd'];
+  const { project, root, layout, cards, turn, results } = await working(t, commands.map(bash));
+  await turn('go');
+  const [[, script], ...said] = results();
+  assert.match(script, /eval /);
+  assert.doesNotMatch(script, /pwd|-cwd|\/bin\/sh -c/);
+  assert.deepEqual(said.map(([, text]) => text), ['(Bash completed with no output)', 'Exit code 7\nout', 'a  b|c"d|e\'f|$x|', 'onetwo', 'a\nb', '$HOME && pwd -P', root]);
+  assert.deepEqual(said.map(([failed]) => failed), [false, true, false, false, false, false, false]);
+  assert.equal(await readFile(join(layout.env.CLAUDE_CONFIG_DIR, 'shell-snapshots'), 'utf8'), '');
+  // What Claude Code starts by itself stays in the guest.
+  assert.equal(project.spawned.length, commands.length);
+  assert.deepEqual(cards, []);
+});
+
+test('a project machine that asks (`manual`) is asked once a command, the first of a cold start too; one declined fails', { timeout: 120_000 }, async t => {
+  const { project, session, cards, turn, results } = await working(t, [bash('printf one'), null, bash('printf two')]);
+  const asked = [];
+  let approved = true;
+  project.hold = async (op, { argv }) => {
+    if (op !== 'spawn') return;
+    asked.push(argv);
+    if (!approved) throw refusal('EACCES');
+  };
+  await turn('first');
+  assert.deepEqual(results(), [[false, 'one']]);
+  assert.equal(asked.length, 1, JSON.stringify(asked));
+  approved = false;
+  await parked(t, session);
+  await turn('second');
+  assert.equal(asked.length, 2, JSON.stringify(asked));
+  for (const [i, [shell, flag, script, ...rest]] of asked.entries()) {
+    assert.deepEqual([shell, flag, rest], ['/bin/bash', '-c', []]);
+    assert.ok(script.includes(['printf one', 'printf two'][i]), script);
+    assert.doesNotMatch(script, /pwd|-cwd|\/bin\/sh -c/);
+  }
+  const [failed, text] = results().at(-1);
+  assert.equal(failed, true);
+  assert.match(text, /EACCES/);
+  assert.equal(project.spawned.length, 1);
+  assert.deepEqual(cards, []);
+});
+
+test('a read-only project machine (`safe`) refuses commands and writes, and Claude is not asked about them', { timeout: 120_000 }, async t => {
+  let file;
+  const { project, root, cards, turn, results } = await working(t, [bash('printf ran'), () => ['Write', { file_path: file, content: 'a' }]]);
+  file = join(root, 'a.txt');
+  project.setMode('safe');
+  // The mount here is a plain directory: one that takes no writes stands for its EROFS.
+  await chmod(root, 0o555);
+  await turn('go');
+  const [command, write] = results();
+  assert.equal(command[0], true);
+  assert.match(command[1], /EACCES/);
+  assert.equal(write[0], true);
+  assert.deepEqual(await files.readdir(root), []);
+  assert.deepEqual(project.spawned, []);
+  assert.deepEqual(cards, []);
+});
+
+test('plan mode in Nocturne: one Claude begins is told, runs no command and writes only its plan, and its approval goes back to the mode before', { timeout: 120_000 }, async t => {
+  let file;
+  const { project, root, session, modes, cards, turn, results } = await working(t, [['EnterPlanMode', {}], () => ['Write', { file_path: file, content: 'a' }], bash('printf ran'),
+    payload => ['Write', { file_path: /[^"\s]+\/\.claude\/plans\/[\w-]+\.md/.exec(JSON.stringify(payload))[0], content: 'the whole plan' }], ['ExitPlanMode', {}], bash('printf ran'),
+    null, bash('printf ran')]);
+  file = join(root, 'a.txt');
+  await turn('go');
+  assert.deepEqual(modes.filter((mode, i) => mode !== modes[i - 1]), ['default', 'plan', 'default']);
+  assert.equal(cards.length, 1);
+  assert.match(JSON.stringify(cards[0].toolCall), /the whole plan/);
+  assert.deepEqual(cards[0].options.map(option => option.kind), ['allow_once', 'reject_once']);
+  const said = results();
+  assert.deepEqual(said.map(([failed]) => failed), [false, true, true, false, false, false]);
+  for (const i of [1, 2]) assert.match(said[i][1], /当前审批模式不允许这个操作/);
+  assert.equal(said[5][1], 'ran');
+  assert.equal(project.spawned.length, 1);
+  assert.deepEqual(await files.readdir(root), []);
+  // Nor in a turn started in `dontAsk`.
+  await parked(t, session);
+  await session.configure('mode', 'dontAsk');
+  await turn('again');
+  assert.equal(results().at(-1)[0], true);
+  assert.equal(project.spawned.length, 1);
+});
+
+test('a session begun with the controller\'s tools goes on in Nocturne with Claude Code\'s own', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const endpoint = await model(t), release = await fakeRelease(t, TRANSPARENT, root), at = { directory, release, endpoint, server: await controller(t), root, stderr: quiet };
+  const first = await lent(t, at);
+  const { sessionId } = await first.session.open({ cwd: directory, ...opening });
+  assert.equal((await say(first.session, sessionId, 'hello one')).stopReason, 'end_turn');
+  await first.session.close();
+  // The history as an earlier version left it: the tools it recorded, and a call of one.
+  const old = 'mcp__controller__workspace__bash';
+  const file = join(first.layout.env.CLAUDE_CONFIG_DIR, 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'), sessionId + '.jsonl');
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse), last = rows.findLast(row => row.type === 'assistant');
+  const timestamp = new Date().toISOString(), called = { ...last, timestamp, uuid: randomUUID(), parentUuid: rows.findLast(row => row.uuid).uuid, message: { ...last.message, id: 'msg_old', content: [{ type: 'tool_use', id: 'old_call', name: old, input: { command: 'pwd' } }] } };
+  const answered = { ...rows.find(row => row.type === 'user'), timestamp, uuid: randomUUID(), parentUuid: called.uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old_call', content: 'old answer' }] } };
+  await files.appendFile(file, [{ attachment: { type: 'prompt_snapshot', tools: [{ name: old }] } }, called, answered].map(row => JSON.stringify(row) + '\n').join(''));
+
+  const { session } = await lent(t, at);
+  await session.open({ cwd: directory, ...opening }, sessionId);
+  const snapshots = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse).filter(row => row.attachment?.type === 'prompt_snapshot');
+  assert.ok(!JSON.stringify(snapshots).includes(old));
+  assert.equal((await say(session, sessionId, 'hello two')).stopReason, 'end_turn');
+  const turn = asked(endpoint.requests, 'hello two').find(payload => payload.tools?.length), names = turn.tools.map(tool => tool.name);
+  for (const name of ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash']) assert.ok(names.includes(name), names.join());
+  assert.ok(!names.some(name => name.startsWith('mcp__controller__')), names.join());
+  const said = JSON.stringify(turn.messages);
+  for (const text of ['hello one', 'old answer']) assert.ok(said.includes(text), text);
 });

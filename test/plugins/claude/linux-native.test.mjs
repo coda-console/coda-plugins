@@ -26,7 +26,7 @@ import { resolveFrom } from '../plugin.mjs';
 
 const linux = { linux: true };
 const SETTING = { 'claude.lendIsolation': 'nocturne' };
-const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native'];
+const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
@@ -126,11 +126,13 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
     env: { ...KEY, ANTHROPIC_BASE_URL: 'http://localhost:4200/v1', CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_SECURESTORAGE_CONFIG_DIR: '/home/lender/.claude',
       CODA_TOKEN: 'secret', PATH: '/usr/bin', SHELL: '/bin/bash', TZ: 'Asia/Tokyo' } };
   const sha256 = 'a'.repeat(64), expected = {
-    schema: 'lend@1', name: 'Claude Code', requires: ['workspace', 'transparent-stdio', 'linux-native'],
+    schema: 'lend@1', name: 'Claude Code', requires: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec'],
     harness: { source: '/sdk/claude', sha256, jit: true, argv: ['--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log'],
       env: { ...KEY, ANTHROPIC_BASE_URL: 'http://127.0.0.1:4200/v1', CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', SHELL: '/bin/bash', TZ: 'Asia/Tokyo',
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } },
-    home: { directories: ['.claude'], files: { '.coda-mcp.json': JSON.stringify({ mcpServers: {
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
+        CLAUDE_CODE_SHELL_PREFIX: claudeDescriptor(launch, home, { linux: false }).harness.env.CLAUDE_CODE_SHELL_PREFIX } },
+    exec: { rules: [{ path: '/bin/zsh', action: 'provider' }], env: { inherit: ['TERM', 'LANG'] } },
+    home: { directories: ['.claude'], files: { '.claude/shell-snapshots': '', '.coda-mcp.json': JSON.stringify({ mcpServers: {
       controller: { type: 'http', url: 'http://127.0.0.1:4100/abc' }, other: { type: 'http', url: 'http://127.0.0.1:4100/abc/other' } } }) } },
     network: { tcpDefault: 'deny', tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } },
     limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
@@ -210,7 +212,7 @@ test('a native login on Linux: the file alone, its refresh address, and a runner
   const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, '/home', linux);
   const same = (...targets) => Object.fromEntries(targets.map(target => [target, target]));
   const { requires, credentials, network } = describe({});
-  assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'credentials', 'credential-writeback']);
+  assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'credentials', 'credential-writeback']);
   assert.deepEqual(credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
     path: '/workspace/view/home/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }]);
   assert.deepEqual(network.tcp, same('api.anthropic.com:443', 'platform.claude.com:443'));
@@ -220,12 +222,23 @@ test('a native login on Linux: the file alone, its refresh address, and a runner
   const runner = await fakeRunner();
   assert.equal((await layerUnready(enabled(runner), undefined, {}, undefined, linux)).supported, true);
   assert.deepEqual((await runner.calls('check'))[0].descriptor.credentials, credentials);
-  const old = await fakeRunner({ features: ['workspace', 'transparent-stdio', 'linux-native'] });
+  const old = await fakeRunner({ features: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec'] });
   const refused = await layerUnready(enabled(old), undefined, {}, undefined, linux);
   assert.deepEqual([refused.code, refused.fallback], ['feature-missing', false]);
   assert.match(refused.message, /原生登录需要 Nocturne 运行器 2\.4\.0.*升级.*当前 2\.3\.0/);
   // An explicit token still runs on it.
   assert.equal((await layerUnready(enabled(old), undefined, KEY, undefined, linux)).supported, true);
+});
+
+test('a runner that does not forward commands on Linux is to be upgraded, whichever the login', async t => {
+  await fakeCli(t);
+  const runner = await fakeRunner({ features: FEATURES.filter(feature => feature !== 'linux-exec') });
+  for (const env of [KEY, {}]) {
+    const refused = await layerUnready(enabled(runner), undefined, env, undefined, linux);
+    assert.deepEqual([refused.supported, refused.code, refused.fallback], [false, 'feature-missing', false]);
+    assert.equal(refused.message, 'Linux 原生命令转发需要 Nocturne 运行器 2.5.0 或更新版本，请升级本机 Nocturne（当前 2.3.0）');
+  }
+  assert.deepEqual(await runner.calls(), []);
 });
 
 test('the check takes the CLI\'s digest on descriptor 3, the session\'s directory only for a session', async t => {
@@ -258,7 +271,7 @@ for (const [name, options, code, message, unlisted = true] of [
   ['another schema', { check: { ...PASSED, schema: 'nocturne-lend-check@2' } }, 'unavailable', UNAVAILABLE],
   ['no answer in time', { check: null }, 'unavailable', UNAVAILABLE],
   ['a status against its report', { code: 70 }, 'unavailable', UNAVAILABLE, false],
-  ['a runner without linux-native', { features: FEATURES.slice(0, -1) }, 'feature-missing', /linux-native/],
+  ['a runner without linux-native', { features: FEATURES.filter(feature => feature !== 'linux-native') }, 'feature-missing', /linux-native/],
 ]) test(`${name} refuses the session and never falls back`, async t => {
   await fakeCli(t);
   const runner = await fakeRunner(options), directory = await scratch(), candidates = enabled(runner);
@@ -746,7 +759,7 @@ async function controller(t, broken) {
 }
 
 // Sessions borrowed in `directory`, through the CLI of the SDK itself: `start` one the project machine gives the workspace `given`.
-async function borrowing(t, { directory, runner, server, url, budget }) {
+async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'] }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const env = { PATH: process.env.PATH, HOME: directory, CODA_PLUGIN_STATE: directory, DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: url, CODA_MCP_RETRY_BUDGET_MS: budget, ...KEY };
   const layout = await privateLayout(env, directory);
@@ -762,7 +775,7 @@ async function borrowing(t, { directory, runner, server, url, budget }) {
             home: layout.env.HOME, directory, sha256, onRunning, stderr: quiet }) } } });
     session.client = { notify: async (method, { update }) => { if (update?.sessionUpdate === 'session_info_update') titles.push(update.title); } };
     t.after(() => session.close());
-    const open = resume => session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: ['workspace'] } } }, resume);
+    const open = resume => session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: names } } }, resume);
     const say = async text => {
       const answer = await session.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text }] });
       while (session.phase !== 'sleeping') await delay(20, undefined, { signal: t.signal });
@@ -777,8 +790,8 @@ test('a session whose first run failed after the runner made its HOME is still t
   const root = await scratch(), runner = await fakeRunner({ root });
   const { host, make } = await lender(t), { directory, forget } = await make();
   await sandboxProbe(host, enabled(runner));
-  const { start } = await borrowing(t, { directory, runner, server: await controller(t, true), url: 'http://127.0.0.1:9', budget: '500' });
-  await assert.rejects(start(root).open(), /controller/);
+  const { start } = await borrowing(t, { directory, runner, server: await controller(t, true), url: 'http://127.0.0.1:9', budget: '500', names: ['workspace', 'coda'] });
+  await assert.rejects(start(root).open(), /coda/);
   assert.equal((await runner.calls('run')).length, 1);
   assert.ok((await stat(runner.home(directory))).isDirectory());
   onLinux(t);
