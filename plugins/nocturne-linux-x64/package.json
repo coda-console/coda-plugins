@@ -1,6 +1,6 @@
 {
   "name": "@coda-console/nocturne-linux-x64",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Nocturne 的 Linux x86_64 原生沙箱二进制与发布清单",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
