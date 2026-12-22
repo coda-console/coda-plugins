@@ -246,7 +246,7 @@ test('the sample period is max(global, source) and follows a changed global peri
   assert.deepEqual([w.count('mac'), w.count('slowpoke')], [3, 3]);
 });
 
-test('sampling does not republish the discovery record; start, the minute tick, a changed series set, purge-source and apply-retention do, at once and within the bound', async t => {
+test('sampling does not republish the discovery record; start, a changed series set, purge-source and apply-retention do, while a quiet minute tick does not', async t => {
   const w = world(t, { records: [machine, mine('mac')] });
   await w.start();
   // 启动就绪一次；第一批写入带来新来源与新序列，再一次。
@@ -256,8 +256,9 @@ test('sampling does not republish the discovery record; start, the minute tick, 
   await advance(50 * SEC, 10 * SEC);
   assert.ok(w.count('mac') >= 5);
   assert.equal(w.replaces.length, 2);
+  // 60 秒维护 tick 刷新预览缓存但不发布发现记录：距上次发布未满 5 分钟。
   await advance(10 * SEC, 10 * SEC);
-  assert.equal(w.replaces.length, 3);
+  assert.equal(w.replaces.length, 2);
   const record = await w.record();
   assert.deepEqual([record.name, record.machineName, record.sourceCount, record.seriesCount], ['观测存储', 'Mac Studio', 1, 1]);
   assert.ok(previewBytes(record.previews) <= PREVIEW_MAX_BYTES);
@@ -265,17 +266,104 @@ test('sampling does not republish the discovery record; start, the minute tick, 
 
   await advance(5 * SEC);
   await w.shorten({ rawRetentionHours: 1, m1RetentionHours: 24, m15RetentionDays: 7 });
-  assert.equal(w.replaces.length, 4);
+  assert.equal(w.replaces.length, 3);
   // 清除后立刻不再残留在目录预览里，不用等下一个周期。
   await w.call('purge-source', { sourceId: 'mac', beforeAt: Date.now() });
-  assert.equal(w.replaces.length, 5);
+  assert.equal(w.replaces.length, 4);
   assert.deepEqual(w.replaces.at(-1)[0].spec.previews.items, []);
   assert.equal(w.replaces.at(-1)[0].spec.seriesCount, 0);
   assert.equal((await w.record()).seriesCount, 0);
   // 之后的采样让序列重新出现：集合变了，再发布一次。
   await advance(10 * SEC, 10 * SEC);
-  assert.equal(w.replaces.length, 6);
+  assert.equal(w.replaces.length, 5);
   assert.equal((await w.record()).seriesCount, 1);
+});
+
+test('a quiet minute tick refreshes previews without publishing; periodic publishing is throttled to 5 minutes, and explicit changes publish at once', async t => {
+  const w = world(t, { records: [machine, mine('mac')], behaviors: { mac: async () => ({ samples: [gauge('cpu', 50, { overview: true })] }) } });
+  await w.start();
+  assert.equal(w.replaces.length, 1);
+  await advance(1);
+  assert.equal(w.replaces.length, 2);
+  // 60 秒安静维护 tick：不新增 replace。
+  await advance(60 * SEC, SEC);
+  assert.equal(w.replaces.length, 2);
+  // 推进满 5 分钟：最多在节流点因内容确有差异新增 1 次发布。
+  await advance(5 * MIN, SEC);
+  assert.equal(w.replaces.length, 3);
+  // apply-retention 与 purge-source 完成后立即发布，不等节流。
+  const applied = await w.call('apply-retention', { rawRetentionHours: 5 });
+  assert.equal(applied.previewSynced, true);
+  assert.equal(w.replaces.length, 4);
+  const purged = await w.call('purge-source', { sourceId: 'mac', beforeAt: Date.now() });
+  assert.equal(purged.previewSynced, true);
+  assert.equal(w.replaces.length, 5);
+});
+
+test('a failed discovery publish stays dirty and is retried on the very next 60-second tick without waiting for the 5-minute throttle', async t => {
+  mock.method(console, 'error', () => {});
+  let send = true;
+  const w = world(t, { records: [machine, mine('mac')], behaviors: { mac: async () => ({ samples: send ? [gauge('cpu', 50)] : [] }) } });
+  await w.start();
+  await advance(1);
+  send = false;
+  assert.equal(w.replaces.length, 2);
+  w.replaceFails = 'EIO: 磁盘满了';
+  const applied = await w.call('apply-retention', { rawRetentionHours: 5 });
+  assert.equal(applied.previewSynced, false);
+  assert.match(applied.previewError, /^发布发现记录失败：EIO/);
+  assert.equal(w.replaces.length, 3);
+  w.replaceFails = null;
+  // 未到下一轮维护 tick 前不补发。
+  await advance(30 * SEC, SEC);
+  assert.equal(w.replaces.length, 3);
+  // 下一个 60 秒维护 tick 立即补发，不等 5 分钟节流。
+  await advance(31 * SEC, SEC);
+  assert.equal(w.replaces.length, 4);
+});
+
+test('a changed active source set publishes the discovery record at once, without waiting for the 5-minute throttle', async t => {
+  const w = world(t, { records: [machine, mine('mac'), mine('nas')] });
+  await w.start();
+  await advance(1);
+  const published = w.replaces.length;
+  w.hidden.add('nas');
+  await advance(60 * SEC, 10 * SEC);
+  assert.equal(w.replaces.length, published + 1);
+  assert.deepEqual((await w.record()).previews.items.map(item => item.sourceId), ['mac']);
+});
+
+test('when a preview refresh is skipped for being over budget, status and source-set changes still publish at once, quiet over-budget ticks do not republish, and restoring budget publishes the refreshed preview', async t => {
+  // 容量压到 2KB，让维护轮把文件核定成超预算（真实设置以 MB 计，这里用分数触发跳过刷新）。
+  const w = world(t, { records: [machine, mine('mac'), mine('nas')], settings: { 'metrics.maxStorageMB': 2048 / (1024 * 1024) } });
+  await w.start();
+  await advance(1);
+  assert.deepEqual((await w.record()).previews.items.map(item => item.sourceId).sort(), ['mac', 'nas']);
+  const published = w.replaces.length;
+  const status = async () => (await w.host.coda.list(SERIES, { scope: 'local' }))[0]?.status;
+  // 60 秒维护核定超预算：预览刷新被跳过，但状态变成 overBudget: true，仍基于当前 item 立即发布，不等 5 分钟。
+  await advance(60 * SEC, SEC);
+  assert.equal((await status()).overBudget, true);
+  assert.equal(w.replaces.length, published + 1);
+  // 下一轮维护把 lastError 从“裁剪了 …”变成“已无可删的历史”，这是真实状态变化，仍立即发布一次。
+  await advance(MIN, SEC);
+  assert.equal(w.replaces.length, published + 2);
+  // 此后连续无变化的超预算 tick：跳过刷新、内容也没变，不重复用同一份内容 replace。
+  await advance(3 * MIN, SEC);
+  assert.equal(w.replaces.length, published + 2);
+  // 超预算期间来源集合变化，仍立即发布当前 item。
+  w.hidden.add('nas');
+  await advance(MIN, SEC);
+  assert.equal(w.replaces.length, published + 3);
+  assert.deepEqual((await w.record()).previews.items.map(item => item.sourceId), ['mac']);
+  // 恢复预算后下一次维护刷新成功，立即发布刷新后的预览，而不是等 5 分钟节流。
+  await w.host.setSettings({ 'metrics.maxStorageMB': 128 });
+  await advance(MIN, SEC);
+  assert.equal((await status()).overBudget, false);
+  assert.equal(w.replaces.length, published + 4);
+  const recovered = await w.record();
+  assert.deepEqual(recovered.previews.items.map(item => item.sourceId), ['mac']);
+  assert.ok(recovered.previews.items[0].values.every(value => value === null));
 });
 
 test('apply-retention and purge-source keep the committed change when publishing fails, say so with a sanitized error, and the next maintenance retries', async t => {

@@ -13,6 +13,8 @@
 
 序列的全局 ID（`seriesId`）由来源 ID 与来源内序列 ID 各自 `encodeURIComponent` 后用 `/` 连接，可逆。
 
+发现记录里的微曲线预览按 5 分钟节流发布：内容无变化时不重发，避免每次采样或每分钟维护都刷新记录；趋势下钻仍经 `range` 读库里的实时数据，不受节流影响。来源数、序列数或有效来源集合变化，以及 `apply-retention`、`purge-source` 完成后，发现记录仍立即发布。`previewSynced: false` 表示预览刷新或发布还欠着，由每分钟的维护自动重试。
+
 ## 采集插件怎样接入 `metrics/source@1`
 
 在清单里用 `optionalProtocolImplementations` 声明实现 `metrics/source@1`，并为每个被观测对象发布一条记录：
@@ -37,7 +39,7 @@
 - `apply-retention`：一个事务里记下新策略（重启仍生效）、把未汇总的数据汇总进粗粒度桶、删除过期行。任何一档比现行策略短都必须带上策略一致、未过期的 `previewToken`，按预览的 `asOf` 截断，同一枚令牌重发不会多删；令牌缺失、失效或策略不符时报 `preview_required`，须重新预览；
 - `purge-source`：清除一个来源在固定截止时刻 `beforeAt` 之前的数据，跨截止的桶整桶保留，重发做同一件事。
 
-两个写操作的结果里 `previewSynced: false` 表示数据改动已经提交、预览与发现记录尚未刷新，会由每分钟的维护自动重试。
+两个写操作的结果里 `previewSynced: false` 表示数据改动已经提交、预览或发现记录尚未同步，会由每分钟的维护自动重试（预览刷新失败时不发布过期结果）。
 
 ### 统计与 P95 口径
 
