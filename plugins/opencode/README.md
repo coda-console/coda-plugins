@@ -1,6 +1,6 @@
 # OpenCode
 
-OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停止后台命令。
+OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停止后台命令，前台命令边跑边显示输出。
 
 清单的 `modes` 登记 Coda 的四档权限：`safe` 是 `["coda-safe"]`，`manual` 是 `coda-manual`，`auto` 是 `coda-auto`，`full` 是 `coda-full`，`default` 是 `auto`；选了 Agent 的「OpenCode 默认」（`unset`）就沿用运行机的默认模式与配置。需要 OpenCode 2.1.4 及以上（核对过 2.1.4 与 2.4.3）。
 
@@ -41,6 +41,17 @@ OpenCode 的 ACP 不报后台命令的生命周期，由随进程加载的原生
 - 停止靠 `runtime-stop/server.mjs`：单独一个 Effect 写法的插件，在工具钩子里取 OpenCode 的内部服务 `@opencode/Job`（非公开接口，核对过 2.4.3）。取不到或它加载失败时，后台命令报为不可停止，跟踪与其他功能不受影响。OpenCode 升级后用 `OPENCODE_TEST_BINARY=<opencode 路径> node --test test/plugins/opencode/shells-native.test.mjs` 核对它还在不在。
 - 已知限制：停止后仍不退出的后代进程（忽略 SIGTERM，或自己换了进程组）不补杀。
 - 上下文压缩默认带上还在跑的后台命令：入口在 `OPENCODE_FLAGS` 里加 `compaction_jobs`。不写进内联配置的 `experimental`，是因为 OpenCode 只取最后一份带 `experimental` 的配置，整块生效、不按项合并，内联一写，用户配置文件里的其他实验项就全部失效。已经在 `OPENCODE_CONFIG_CONTENT` 的 `experimental.compaction_jobs` 或 `OPENCODE_FLAGS` 里设过（开或关）就不动。只在配置文件里写的 `false` 会被盖过，要关掉请设 `OPENCODE_FLAGS=-compaction_jobs`。
+
+## 前台命令边跑边出
+
+OpenCode 的 ACP 在前台命令结束前不发输出。入口借原生事件 `shell.created`（同一个插件、同一条 socket）里的 `info.file` 读它边跑边写的输出文件，按 `metadata` 的 `sessionID`、`callID` 对上工具调用（子会话里是 `<子会话 ID>:<调用 ID>`），由 `agent/shell-output.mjs` 读、`agent/shells.mjs` 接入。这些事件不在公开文档里，核对过 OpenCode 2.4.3。
+
+- 命令跑满约 1 秒才开始读，之后约每秒看一次，文件变了才读，只读末尾约 16 KiB；1 秒内跑完的不读。
+- 发的是 `tool_call_update` 的 `content` 里一个文本块，内容是到此刻为止的末尾一段，整段替换上一次的，约每秒至多一次。末尾至多 16 KiB（含提示），超过时从行首截起，最前面加一行「…（前面的输出跑完后可看）」。规则在 `agent/output-tail.mjs`，与 Codex 插件的同名文件逐字相同（插件之间不共享代码），改时两份一起改。
+- 命令退出、工具调用结束、转入后台（含前台命令超时后被 OpenCode 移到后台）、这一轮取消、会话关闭（根会话关闭连同它的子会话）或原生插件断开，就停止读，不再发。
+- 结束以 OpenCode 最终一帧为准：2.4.3 完成、失败、取消、转后台都自带 `content`，原样转发；万一没带而之前发过运行中的输出，补 `content: []`，界面回到 `rawOutput`。
+- 事件没有、缺 `file` 或 `callID`、ACP 没报过这个调用，或文件读不到时，运行中不显示输出，结束时照常显示结果，不报错，也不影响命令。
+- 只改给 Coda 看的帧，不影响交给模型的内容。OpenCode 升级后同样用上面的 `shells-native.test.mjs` 核对。
 
 ## OpenCode CLI
 

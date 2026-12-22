@@ -3,7 +3,7 @@
   "id": "opencode",
   "displayName": "OpenCode",
   "description": "用 OpenCode 跑会话",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "engines": {
     "coda": 38
   },

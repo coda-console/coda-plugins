@@ -25,10 +25,11 @@ export default { id: 'test.enqueued', async setup(ctx) {
 } };
 `;
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
-for (const scenario of ['success', 'nonzero', 'timeout', 'fast', 'cancel-handling', 'plugins-file', 'plugins-file-env', 'config-env', 'joined', 'stop', 'stop-unavailable'])
-test(`real OpenCode: background shell ${scenario}, including native notification handling`,
+for (const scenario of ['success', 'nonzero', 'timeout', 'fast', 'cancel-handling', 'plugins-file', 'plugins-file-env', 'config-env', 'joined', 'stop', 'stop-unavailable', 'foreground'])
+test(scenario === 'foreground' ? 'real OpenCode: a foreground command is shown as it runs, then by its own result'
+  : `real OpenCode: background shell ${scenario}, including native notification handling`,
   { skip: !binary, timeout: 30_000 }, async t => {
-    const root = mkdtempSync(join(tmpdir(), 'coda-oc-shell-test-')), release = join(root, 'release'), pidFile = join(root, 'pid');
+    const root = mkdtempSync(join(tmpdir(), 'coda-oc-shell-test-')), release = join(root, 'release'), step = join(root, 'step'), pidFile = join(root, 'pid');
     const enqueued = join(root, 'enqueued'), observer = join(root, 'observer');
     const messages = [], watchers = new Set();
     let turns = 0, requests = [];
@@ -53,7 +54,8 @@ test(`real OpenCode: background shell ${scenario}, including native notification
       const tool = primary && (turns === 1 || foreground);
       res.setHeader('content-type', 'text/event-stream');
       const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_bg', type: 'function',
-        function: { name: 'shell', arguments: JSON.stringify(foreground ? {
+        function: { name: 'shell', arguments: JSON.stringify(scenario === 'foreground' ? {
+          command: `echo 第一行; while ! test -f ${quote(step)}; do sleep 0.05; done; echo 第二行; while ! test -f ${quote(release)}; do sleep 0.05; done; echo 第三行` } : foreground ? {
           // Ends the user's turn's tool only once the background result is waiting in the inbox of that same turn.
           command: `touch ${quote(release)}; while ! test -f ${quote(enqueued)}; do sleep 0.05; done` } : { background: true,
           ...(scenario === 'timeout' ? { timeout: 1000 } : {}),
@@ -97,8 +99,8 @@ test(`real OpenCode: background shell ${scenario}, including native notification
     t.after(() => { if (process.env.OPENCODE_TEST_DEBUG) console.error(nativeLogs.join('').split('\n').filter(l => /plugin|error|coda/i.test(l)).join('\n')); });
     t.after(async () => { await agent.terminate(1000); agent.kill(); server.closeAllConnections();
       await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); });
-    const request = async (method, params) => {
-      const r = await agent.request(method, params, { timeout: 10_000 }); assert.equal(r.error, undefined, JSON.stringify(r) + agent.stderr); return r.result;
+    const request = async (method, params, timeout = 10_000) => {
+      const r = await agent.request(method, params, { timeout }); assert.equal(r.error, undefined, JSON.stringify(r) + agent.stderr); return r.result;
     };
     const waits = () => messages.filter(m => m.method === '_coda/wait' && m.params.kind !== 'subagent');
     const until = predicate => new Promise((resolve, reject) => {
@@ -109,6 +111,19 @@ test(`real OpenCode: background shell ${scenario}, including native notification
     });
     await request('initialize', { protocolVersion: 1, clientCapabilities: { _meta: { coda: { waits: {} } } } });
     const session = await request('session/new', { cwd: root, mcpServers: [] });
+    if (scenario === 'foreground') {
+      const updates = () => messages.map(m => m.params?.update).filter(u => u?.toolCallId === 'call_bg');
+      const shown = text => until(() => updates().some(u => !u.status && u.content?.[0].content.text === text));
+      const answered = request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Run the shell fixture.' }] }, 25_000);
+      answered.catch(() => {}); // Reported below, unless what comes before it failed.
+      await shown('第一行\n'); writeFileSync(step, '');
+      await shown('第一行\n第二行\n'); writeFileSync(release, '');
+      await answered;
+      const last = updates().at(-1);
+      assert.deepEqual([last.status, last.content], ['completed', [{ type: 'content', content: { type: 'text', text: '第一行\n第二行\n第三行\n' } }]]);
+      assert.deepEqual(waits(), []);
+      return;
+    }
     await request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Run the shell fixture in the background.' }] });
     assert.equal(waits()[0]?.params.state, 'waiting', JSON.stringify({ messages, stderr: agent.stderr }));
     assert.equal(waits()[0].params.toolCallId, 'call_bg');
