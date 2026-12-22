@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
-import { compatibility, probeFile, selectLayer, runLend } from './lend.mjs';
+import { compatibility, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
 import { lendCommand, linuxNative } from './linux.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
@@ -124,7 +124,7 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
   const selected = await selectLayer(candidates, { schema: 'lend@1', requires: LINUX_REQUIRES }, signal, {
     binding,
     async check(result) {
-      let reason;
+      let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
         const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
@@ -133,10 +133,13 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
           && (!directory || startable?.ok === true && code === 0))
           return { ...result, sha256 };
-        reason = readiness?.catalog?.reason;
+        const { reason, message: said } = readiness ?? {};
+        if (typeof reason === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason)) refusedAs = reason;
+        if (typeof said === 'string' && !/[\0\r\n]/.test(said)) message = said.trim();
       } catch {}
-      const refused = compatibility('unavailable', result.version);
-      return { ...refused, message: reason ?? refused.message, fallback: false };
+      // `compatibility` has words for its own codes only, not the runner's.
+      const refused = compatibility(Object.hasOwn(reasons, refusedAs) ? refusedAs : 'unavailable', result.version);
+      return { ...refused, code: refusedAs, message: message || refused.message, fallback: false };
     },
   });
   // selectLayer (the Mac's too) lets a session fall back where an enabled provider's artifacts are missing.

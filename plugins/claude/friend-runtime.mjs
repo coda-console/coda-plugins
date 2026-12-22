@@ -33,7 +33,8 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
-export async function activate(coda) {
+// `systemRunner`: forgetSandbox's, for tests.
+export async function activate(coda, { systemRunner } = {}) {
   const sessions = new Map();
   // Core's last sandbox snapshot.
   let sandboxes = [];
@@ -110,7 +111,7 @@ export async function activate(coda) {
       if (error.code !== 'ENOENT') throw error;
     });
     if (!exists) return;
-    if (linuxNative()) await forgetSandbox(directory, sandboxes).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
+    if (linuxNative()) await forgetSandbox(directory, sandboxes, systemRunner).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
     // Forget pre-upgrade SDK history first. The private layout is entirely inside directory.
     const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
     child.stdout.resume();

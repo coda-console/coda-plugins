@@ -4,7 +4,7 @@ import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fi
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -25,7 +25,7 @@ const linux = { linux: true };
 const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
-const refusedAt = (level, reason) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, catalog: { state: 'error', reason } } });
+const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
 
 const scratches = [];
 after(() => Promise.all(scratches.map(path => rm(path, { recursive: true, force: true }))));
@@ -197,25 +197,30 @@ test('the check takes the CLI\'s digest on descriptor 3, the session\'s director
   assert.equal(calls[0].descriptor.harness.sha256, hash('sha256', cli));
 });
 
-for (const [name, options, message, unlisted = true] of [
-  ['busy', { check: refusedAt('startable', '本机唯一的会话名额已被占用'), code: 69 }, '本机唯一的会话名额已被占用', false],
-  ['userns-unavailable', { check: refusedAt('ready', '本机不许 Nocturne 建立命名空间'), code: 69 }, '本机不许 Nocturne 建立命名空间'],
-  ['a refused description', { check: refusedAt('supported', '插件给出的适配器描述无效'), code: 65 }, '插件给出的适配器描述无效'],
-  ['a refusal without a reason', { check: { ...PASSED, ready: { ok: false } }, code: 69 }, /不可用或安全检查失败/],
-  ['a level not plainly true', { check: { ...PASSED, ready: { ok: 'false' } } }, /不可用或安全检查失败/],
-  ['a session\'s level not plainly true', { check: { ...PASSED, startable: { ok: 1 } } }, /不可用或安全检查失败/, false],
-  ['no JSON', { check: 'oops' }, /不可用或安全检查失败/],
-  ['another schema', { check: { ...PASSED, schema: 'nocturne-lend-check@2' } }, /不可用或安全检查失败/],
-  ['no answer in time', { check: null }, /不可用或安全检查失败/],
-  ['a status against its report', { code: 70 }, /不可用或安全检查失败/, false],
-  ['a runner without linux-native', { features: FEATURES.slice(0, -1) }, /linux-native/],
+const UNAVAILABLE = /不可用或安全检查失败/;
+for (const [name, options, code, message, unlisted = true] of [
+  ['busy', { check: refusedAt('startable', 'busy', '本机唯一的会话名额已被占用'), code: 69 }, 'busy', '本机唯一的会话名额已被占用', false],
+  ['engine-changed', { check: refusedAt('startable', 'engine-changed', ' 会话由另一版引擎建立 '), code: 69 }, 'engine-changed', '会话由另一版引擎建立', false],
+  ['userns-unavailable', { check: refusedAt('ready', 'userns-unavailable', '本机不许 Nocturne 建立命名空间'), code: 69 }, 'userns-unavailable', '本机不许 Nocturne 建立命名空间'],
+  ['a refused description', { check: refusedAt('supported', 'descriptor-invalid', '插件给出的适配器描述无效'), code: 65 }, 'descriptor-invalid', '插件给出的适配器描述无效'],
+  ['a code without a message', { check: refusedAt('ready', 'busy') }, 'busy', UNAVAILABLE],
+  ['a code or a message out of shape', { check: refusedAt('ready', 'Not A Code', '原因\nprivate-detail') }, 'unavailable', UNAVAILABLE],
+  ['a refusal without a reason', { check: { ...PASSED, ready: { ok: false } }, code: 69 }, 'unavailable', UNAVAILABLE],
+  ['a level not plainly true', { check: { ...PASSED, ready: { ok: 'false' } } }, 'unavailable', UNAVAILABLE],
+  ['a session\'s level not plainly true', { check: { ...PASSED, startable: { ok: 1 } } }, 'unavailable', UNAVAILABLE, false],
+  ['no JSON', { check: 'oops' }, 'unavailable', UNAVAILABLE],
+  ['another schema', { check: { ...PASSED, schema: 'nocturne-lend-check@2' } }, 'unavailable', UNAVAILABLE],
+  ['no answer in time', { check: null }, 'unavailable', UNAVAILABLE],
+  ['a status against its report', { code: 70 }, 'unavailable', UNAVAILABLE, false],
+  ['a runner without linux-native', { features: FEATURES.slice(0, -1) }, 'feature-missing', /linux-native/],
 ]) test(`once let lend, ${name} refuses the session and never falls back`, async t => {
   await fakeCli(t);
   const runner = await fakeRunner(options), directory = await scratch(), candidates = enabled(runner);
   const unready = where => layerUnready(candidates, undefined, KEY, undefined, { ...linux, checkTimeoutMs: options.check === null ? 1000 : undefined, ...where });
   const refused = await unready({ directory });
-  assert.deepEqual([!!refused.supported, refused.fallback], [false, false]);
+  assert.deepEqual([!!refused.supported, refused.code, refused.fallback], [false, code, false]);
   if (message instanceof RegExp) assert.match(refused.message, message); else assert.equal(refused.message, message);
+  assert.doesNotMatch(JSON.stringify(refused), /private-detail/);
   // What is this session's or this round's alone does not take the machine off the catalog.
   assert.equal(!!(await unready()).supported, !unlisted);
   const session = Object.create(ClaudeSession.prototype);
@@ -258,7 +263,7 @@ test('once let lend, missing artifacts refuse the session, whichever way Core sa
 for (const [name, options, candidates, isolation, installed, reason] of [
   ['ready', {}, enabled, 'os-sandbox', true, 'Nocturne 就绪，借用经 Nocturne 运行'],
   ['not let lend', {}, disabled, 'app-sealed', true, 'Nocturne 未就绪（出借机尚未放行 Nocturne），借用走 app-sealed 隔离运行'],
-  ['let lend but unready', { check: refusedAt('ready', '设不了会话的硬限额'), code: 69 }, enabled, 'app-sealed', false, '设不了会话的硬限额'],
+  ['let lend but unready', { check: refusedAt('ready', 'limits-unavailable', '设不了会话的硬限额'), code: 69 }, enabled, 'app-sealed', false, '设不了会话的硬限额'],
 ]) test(`the Linux catalog says what the lender does: ${name}`, async t => {
   await fakeCli(t);
   onLinux(t);
@@ -275,14 +280,14 @@ for (const [name, options, candidates, isolation, installed, reason] of [
 });
 
 // The plugin on a lender, a Linux one once the test says so, and `make`: a borrower's session directory there, with `forget`, as Core has it forgotten.
-async function lender(t) {
+async function lender(t, options) {
   await fakeCli(t);
   const state = await scratch();
   const host = createMockCoda({ plugin: { id: 'claude', state } });
   t.after(async () => { await deactivate(); await host.close(); });
   host.coda.isolated = { async stop() {} };
   host.coda.spawn = () => ({ stdout: { resume() {} }, stderr: { resume() {} }, exited: Promise.resolve({ code: 0 }) });
-  await activate(host.coda);
+  await activate(host.coda, options);
   const kind = 'coda/agent-runtime@1', [{ id }] = await host.coda.list(kind);
   const machine = 'ed25519:' + '1'.repeat(64);
   const make = async () => {
@@ -323,6 +328,28 @@ test('forgetting a session has the runner forget it first; one it cannot forget 
   await sealed.forget();
   await assert.rejects(stat(sealed.directory), { code: 'ENOENT' });
   assert.deepEqual((await runner.calls('forget')).map(call => call.session), [session.directory]);
+});
+
+test('with no runner to forget it, a bound session is kept until one is back', async t => {
+  onLinux(t);
+  t.mock.property(process, 'env', { ...KEY });
+  // The system's runner is absent too, whatever this machine has installed.
+  const lending = await lender(t, { systemRunner: join(await scratch(), 'nocturne-lend') }), runner = await fakeRunner();
+  const session = await lending.make(), binding = bindingPath(session.directory, randomUUID());
+  await writeFile(binding, JSON.stringify(nocturne));
+  await mkdir(runner.home(session.directory), { recursive: true });
+  await sandboxProbe(lending.host, enabled(runner));
+  await chmod(runner.binary, 0o644);
+  await assert.rejects(session.forget(), { code: 'service_unavailable' });
+  assert.equal(await readFile(binding, 'utf8'), JSON.stringify(nocturne));
+  assert.ok((await stat(runner.home(session.directory))).isDirectory());
+  const sealed = await lending.make();
+  await sealed.forget();
+  await assert.rejects(stat(sealed.directory), { code: 'ENOENT' });
+  await chmod(runner.binary, 0o755);
+  await session.forget();
+  await assert.rejects(stat(session.directory), { code: 'ENOENT' });
+  await assert.rejects(stat(runner.home(session.directory)), { code: 'ENOENT' });
 });
 
 test('a history kept by the runner: stale tools go once, a missing one is skipped, any other failure says so', async () => {

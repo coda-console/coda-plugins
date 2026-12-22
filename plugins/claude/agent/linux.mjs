@@ -76,17 +76,17 @@ const executable = path => access(path, constants.X_OK).then(() => true, () => f
 
 // What the runner's UID keeps of the sessions bound in `directory`, each by the runner of its own binding among Core's last
 // `candidates`, else the system's.
-export async function forgetSandbox(directory, candidates) {
+export async function forgetSandbox(directory, candidates, systemRunner = SYSTEM_RUNNER) {
   const runners = new Set();
   for (const name of await readdir(directory)) {
     if (!/^sandbox-.+\.json$/.test(name)) continue;
     const binding = await readBinding(join(directory, name));
     const runner = candidates.find(({ provider, spec, verified }) => verified === true
       && matches(binding, { provider, implementation: spec.implementation }))?.resolved?.binaries?.['nocturne-lend'];
-    runners.add(runner && await executable(runner) ? runner : SYSTEM_RUNNER);
+    runners.add(runner && await executable(runner) ? runner : systemRunner);
   }
+  // With no runner to start this throws: the bindings stay for another try.
   for (const runner of runners) {
-    if (!await executable(runner)) continue;
     const { code } = await lendCommand(runner, ['forget'], { directory });
     if (code !== 0) throw new Error('nocturne-lend forget: ' + code);
   }
