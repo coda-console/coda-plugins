@@ -3,25 +3,13 @@
   "id": "nocturne",
   "displayName": "Nocturne",
   "description": "Agent 隔离出借的运行器",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "engines": { "coda": 96 },
   "categories": ["开发工具"],
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "contributes": {
-    "protocolImplementations": ["coda/resource@1", "coda/agent-sandbox@1"],
-    "configuration": {
-      "title": "Nocturne",
-      "properties": {
-        "nocturne.linuxEnabled": {
-          "title": "允许本台 Linux 用 Nocturne 承接出借会话",
-          "type": "boolean",
-          "default": false,
-          "order": 0,
-          "description": "只对 Linux 生效，默认关闭。打开后，本台机器允许经已安装至 /usr/lib/coda/nocturne 并完成系统初始化的 Nocturne 原生沙箱承接出借会话；放行后若预检或制品异常，会直接拒绝借用，不回退到应用层隔离。关闭后恢复未放行。修改后立即重新检查。"
-        }
-      }
-    }
+    "protocolImplementations": ["coda/resource@1", "coda/agent-sandbox@1"]
   },
   "license": "MIT",
   "repository": {
@@ -32,7 +20,7 @@
   "publishConfig": { "access": "public" },
   "optionalDependencies": {
     "@coda-console/nocturne-darwin-arm64": "2.2.0",
-    "@coda-console/nocturne-linux-x64": "2.3.0"
+    "@coda-console/nocturne-linux-x64": "2.4.0"
   },
   "files": ["artifacts.json", "main.mjs", "npm-shrinkwrap.json", "scripts"]
 }

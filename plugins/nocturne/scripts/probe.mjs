@@ -39,7 +39,7 @@ async function verify(root, item, packageJson) {
   }
   check(verified.has('nocturne') && verified.has('nocturne-lend') && verified.get('nocturne') !== verified.get('nocturne-lend'));
   return {
-    runner: verified.get('nocturne-lend'), harnesses: release.harnesses,
+    layer: verified.get('nocturne'), runner: verified.get('nocturne-lend'), harnesses: release.harnesses,
     binaries: files.filter(({ name }) => name === 'nocturne' || name === 'nocturne-lend'),
     artifact: { manifest, version: item.version, manifestSha256: item.manifestSha256, package: item.package },
   };
@@ -55,6 +55,30 @@ const allowedReasons = new Set([
   'limits-unavailable', 'fuse-unavailable', 'sandbox-unavailable', 'userns-unavailable', 'view-unavailable',
   'probe-failed', 'artifact-missing', 'artifact-invalid', 'protocol-mismatch', 'platform-unsupported',
 ]);
+
+const hvfReasons = new Map([
+  ['not-built', 'Nocturne 制品不含所需引擎'], ['hypervisor-unsupported', '本机不支持 Hypervisor'],
+  ['entitlement-missing', 'Nocturne 制品缺少 Hypervisor 授权'], ['hypervisor-unavailable', 'Nocturne 的 HVF 不可用'],
+]);
+
+// 版本查询不碰引擎，macOS 上能否起客体由包内 nocturne 自检回答，判定口径同 nocturne-lend 出借前的自检。
+async function checkEngine(layer) {
+  const failed = { reasonCode: 'probe-failed', message: 'Nocturne 引擎自检失败' };
+  try {
+    const { stdout } = await run(layer, ['selfcheck', '--json'], { env: {}, timeout: 15_000 });
+    const report = JSON.parse(stdout);
+    const hvf = report.schema === 'nocturne-selfcheck@1' ? report.engines?.hvf : undefined;
+    if (hvf?.available === true) return {};
+    if (hvf?.available === false)
+      return { reasonCode: 'sandbox-unavailable', message: hvfReasons.get(hvf.reason) ?? 'Nocturne 的 HVF 不可用' };
+    return failed;
+  } catch (error) {
+    // 系统在运行前就杀掉未签名或签名损坏的程序。
+    return error.signal === 'SIGKILL' || error.code === 137
+      ? { reasonCode: 'artifact-invalid', message: 'Nocturne 制品未签名或签名已损坏' }
+      : failed;
+  }
+}
 
 async function checkSetup(runner) {
   try {
@@ -128,7 +152,7 @@ export async function probe(pluginRoot, platform, { protectedRoot = '/usr/lib/co
     return { reasonCode: 'artifact-invalid', message: 'Nocturne 制品校验失败' };
   }
 
-  const { runner, binaries, artifact, harnesses } = verified;
+  const { layer, runner, binaries, artifact, harnesses } = verified;
   try {
     const { stdout } = await run(runner, ['version', '--json'], { timeout: 20_000 });
     const version = JSON.parse(stdout);
@@ -139,6 +163,7 @@ export async function probe(pluginRoot, platform, { protectedRoot = '/usr/lib/co
     if (!version.protocols.includes('lend@1'))
       return { ...result, reasonCode: 'protocol-mismatch', message: 'Nocturne 运行器不支持 lend@1' };
     if (platform.startsWith('linux/')) Object.assign(result, await checkProtected(protectedRoot, artifact, binaries));
+    if (platform.startsWith('darwin/')) Object.assign(result, await checkEngine(layer));
     return result;
   } catch {
     return { artifact, harnesses, reasonCode: 'probe-failed', message: 'Nocturne 运行器探测失败' };
