@@ -9,16 +9,22 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
+import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
 import { compatibility, probeFile, selectLayer, runLend } from './lend.mjs';
+import { lendCommand, linuxNative } from './linux.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
 const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
+const LINUX_REQUIRES = [...REQUIRES, 'linux-native'];
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
 const LOOPBACK = 'loopback.nocturne.test';
+// On Linux the name is only the key of the runner's grant: the guest dials the literal 127.0.0.1.
+const LINUX_LOOPBACK = 'loopback.layer.test';
+const LOOPBACK_URL = /^(https?):\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?(?=[/?#]|$)/;
 // Claude Code's own variables. The rest of the lender's environment (its locale too: the template's is the one run on HVF)
 // stays out of the guest.
 const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ|SHELL)$/;
@@ -32,6 +38,16 @@ const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp
 
 function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
+}
+
+const cloudLogin = env => ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
+
+// The model endpoint a Linux guest is granted beside loopback; null for an address that is neither loopback nor https.
+function modelTargets({ ANTHROPIC_BASE_URL: base }) {
+  if (!base) return ['api.anthropic.com:443'];
+  if (LOOPBACK_URL.test(base)) return [];
+  const url = URL.parse(base);
+  return url?.protocol === 'https:' ? [`${url.hostname}:${url.port || 443}`] : null;
 }
 
 async function cliDigest(path, state) {
@@ -89,10 +105,45 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
   return status;
 }
 
+// What the Linux sandbox does not take yet, and may run app-sealed instead.
+function unsupportedLogin(env) {
+  const cloud = cloudLogin(env);
+  if (cloud) return { code: 'cloud-login', message: `${cloud} 依赖出借机的云服务凭据文件` };
+  if (nativeLogin(env)) return { code: 'native-login', message: 'Linux 原生沙箱暂不支持 Claude 原生登录，须在出借机配置显式令牌' };
+  if (!modelTargets(env)) return { code: 'plain-endpoint', message: 'Linux 原生沙箱的模型地址只支持 https 或本机回环' };
+}
+
+// Once this machine is let lend through Nocturne, whatever `nocturne-lend check` finds wanting is refused, never run app-sealed.
+// `directory`: the session's, whose own start is checked too; none for the catalog.
+async function linuxUnready(candidates, signal, env, binding, { directory, checkTimeoutMs }) {
+  // As sdkEnvironment has it.
+  if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE !== undefined)
+    env = Object.fromEntries(Object.entries(env).filter(([name]) => !authOverrides.includes(name)));
+  const unsupported = unsupportedLogin(env);
+  if (unsupported) return { ...unsupported, fallback: !binding };
+  return selectLayer(candidates, { schema: 'lend@1', requires: LINUX_REQUIRES }, signal, {
+    binding,
+    async check(result) {
+      let reason;
+      try {
+        const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
+        const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
+        const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
+        const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
+        if (schema === 'nocturne-lend-check@1' && supported?.ok && ready?.ok && (!directory || startable?.ok && code === 0))
+          return { ...result, sha256 };
+        reason = readiness?.catalog?.reason;
+      } catch {}
+      const refused = compatibility('unavailable', result.version);
+      return { ...refused, message: reason ?? refused.message, fallback: false };
+    },
+  });
+}
+
 // Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
-export async function layerUnready(candidates, signal, env = process.env, binding) {
-  const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined &&
-    ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
+export async function layerUnready(candidates, signal, env = process.env, binding, { linux = linuxNative(), ...options } = {}) {
+  if (linux) return linuxUnready(candidates, signal, env, binding, options);
+  const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined && cloudLogin(env);
   const selected = await selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
     binding,
     async check(result, release) {
@@ -123,16 +174,17 @@ async function importStatus(directory, { importCoverage, artifacts, files }, sta
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-export function claudeDescriptor({ command, args, env }, home) {
+// On Linux `sha256` is the CLI's (`layerUnready`'s).
+export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256 } = {}) {
   const tcp = {}, files = {};
   const guest = path => {
     const rest = relative(home, path);
     if (!rest) return GUEST_HOME;
     if (!rest.startsWith('..') && !isAbsolute(rest)) return GUEST_HOME + '/' + rest;
   };
-  const url = value => value.replace(/^(https?):\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?(?=[/?#]|$)/, (_, scheme, port = scheme === 'https' ? '443' : '80') => {
-    tcp[`${LOOPBACK}:${port}`] = `127.0.0.1:${port}`;
-    return `${scheme}://${LOOPBACK}:${port}`;
+  const url = value => value.replace(LOOPBACK_URL, (_, scheme, port = scheme === 'https' ? '443' : '80') => {
+    tcp[`${linux ? LINUX_LOOPBACK : LOOPBACK}:${port}`] = `127.0.0.1:${port}`;
+    return `${scheme}://${linux ? '127.0.0.1' : LOOPBACK}:${port}`;
   });
   const argv = [];
   for (let i = 0; i < args.length; i++) {
@@ -152,6 +204,19 @@ export function claudeDescriptor({ command, args, env }, home) {
     else if (name !== 'SHELL' && value.startsWith('/')) { if (guest(value)) vars[name] = guest(value); }
     else vars[name] = url(value);
   }
+  const guestHome = { directories: ['.claude'], ...Object.keys(files).length && { files } };
+  if (linux) {
+    const targets = modelTargets(env);
+    if (!targets) throw new Error(unsupportedLogin(env).message);
+    for (const target of targets) tcp[target] = target;
+    return {
+      schema: 'lend@1', name: 'Claude Code', requires: LINUX_REQUIRES,
+      harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
+      home: guestHome,
+      network: { tcpDefault: 'deny', tcp },
+      limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
+    };
+  }
   const native = nativeLogin(env);
   if (native) vars.USER = 'claude';
   return {
@@ -159,7 +224,7 @@ export function claudeDescriptor({ command, args, env }, home) {
     ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
       path: vars.CLAUDE_CONFIG_DIR + '/.credentials.json', keychainService: keychainService(vars.CLAUDE_CONFIG_DIR), keychainAccount: vars.USER }] },
     harness: { source: command, jit: true, argv, env: vars },
-    home: { directories: ['.claude'], ...Object.keys(files).length && { files } },
+    home: guestHome,
     view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
     exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }] },
     network: { tcp },
@@ -169,10 +234,11 @@ export function claudeDescriptor({ command, args, env }, home) {
 
 // `spawnClaudeCodeProcess` through `nocturne-lend run`. Its private directory holds the session's HOME (`<directory>/home`), so
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
-// workspace was mounted, the guest's cwd.
-export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr }) {
+// workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME itself, by the session's own `directory`, which its
+// `home` and `forget` name too (linux.mjs).
+export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256 }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const descriptor = claudeDescriptor(launch, home);
+  const descriptor = claudeDescriptor(launch, home, { linux, sha256 });
   const adapter = { descriptor, idle: () => false, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController();
@@ -181,7 +247,7 @@ export function lendProcess(launch, { manifest, callback, home, onRunning, secur
     stop.abort();
     return true;
   };
-  runLend(adapter, { manifest, directory: dirname(home), callback, input: child.stdin, output: child.stdout, stderr, signal: stop.signal,
+  runLend(adapter, { manifest, directory: linux ? directory : dirname(home), callback, input: child.stdin, output: child.stdout, stderr, signal: stop.signal,
     onState({ phase, projectEnvironment }) { if (phase === 'running') onRunning?.(projectEnvironment); },
     onLog: log => stderr.write(`nocturne-lend: ${log.message}\n`) })
     .then(({ code, signal, readiness }) => {
