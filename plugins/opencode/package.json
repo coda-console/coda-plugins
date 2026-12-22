@@ -3,7 +3,7 @@
   "id": "opencode",
   "displayName": "OpenCode",
   "description": "用 OpenCode 跑会话",
-  "version": "2.9.0",
+  "version": "2.10.0",
   "engines": {
     "coda": 38
   },
@@ -79,7 +79,8 @@
     "agent",
     "scripts",
     "icons",
-    "runtime"
+    "runtime",
+    "runtime-stop"
   ],
   "dependencies": {
     "jsonc-parser": "3.3.1"

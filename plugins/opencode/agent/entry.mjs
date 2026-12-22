@@ -2,7 +2,7 @@
 // its ACP passed on a message at a time both ways, but for its models, which it groups by provider (groups.mjs), and a
 // model service's long wait, which ends the turn instead (retries.mjs), the category of its failures (errors.mjs), native
 // child sessions (children.mjs), Coda's four permission modes as agents with their compact names (modes.mjs, mode-config.mjs,
-// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs).
+// display.mjs; a strict mode is not offered "always allow", mode-sessions.mjs), the thinking a turn's usage counts in its output and the model service it ran on (usage.mjs), and native background shell lifecycle facts supplied by the per-process observer (shells.mjs, runtime/server.mjs) with their stop (runtime-stop/server.mjs).
 // It ends as OpenCode ends, once what it said has reached Coda; when OpenCode ends on its own (not as Coda's input closing or a
 // signal to this process stops it) with a non-zero exit code, a signal or a prompt unanswered, the log and the prompts still
 // waiting say how (exit.mjs).
@@ -17,7 +17,7 @@ import { OpenCodeChildren } from './children.mjs';
 import { OpenCodeShells } from './shells.mjs';
 import { RequestedModels, foldThoughtIntoOutput } from './usage.mjs';
 import { describeExit, endedError } from './exit.mjs';
-import { shellChannel, shellEnvironment } from './shell-channel.mjs';
+import { compactionJobsEnvironment, shellChannel, shellEnvironment } from './shell-channel.mjs';
 import { modeEnvironment } from './mode-config.mjs';
 import { opencodeDisplayNames } from './display.mjs';
 import { ModeSessions } from './mode-sessions.mjs';
@@ -37,8 +37,9 @@ const parse = line => { try { const value = JSON.parse(line); return value && ty
 const prompts = new Set();
 const say = message => { if ('id' in message && !('method' in message)) prompts.delete(message.id); process.stdout.write(`${JSON.stringify(message)}\n`); }, tell = message => cli.stdin.write(`${JSON.stringify(message)}\n`);
 const children = new OpenCodeChildren(), requested = new RequestedModels(services), sessions = new ModeSessions();
-const shells = new OpenCodeShells({ owns: id => children.roots.has(id) || children.children.has(id), say,
-  interrupt: (source, sessionId) => channel.interrupt(source, sessionId) });
+const shells = new OpenCodeShells({ owns: id => children.roots.has(id) || children.children.has(id),
+  isChild: id => children.children.has(id), say, interrupt: (source, sessionId) => channel.interrupt(source, sessionId),
+  stop: (source, shellId) => channel.stop(source, shellId) });
 const channel = await shellChannel({
   event(event, source) {
     // The native event feed can beat ACP's child_created to the socket. Register the same native child first, then
@@ -58,7 +59,7 @@ const channel = await shellChannel({
   disconnected: source => shells.disconnected(source),
 });
 const cli = spawn(opencode, ['acp'], {
-  env: shellEnvironment(modeEnvironment(await providerEnvironment(process.env, fetch, services)), channel.socket), stdio: ['pipe', 'pipe', 'pipe'],
+  env: shellEnvironment(compactionJobsEnvironment(modeEnvironment(await providerEnvironment(process.env, fetch, services))), channel.socket), stdio: ['pipe', 'pipe', 'pipe'],
 });
 let stderr = '';
 cli.stderr.on('data', chunk => { process.stderr.write(chunk); stderr = (stderr + chunk).slice(-2048); });
@@ -76,6 +77,7 @@ readLines(process.stdin).on('line', line => {
   if (message.method === 'session/prompt' && 'id' in message) prompts.add(message.id);
   requested.fromCoda(message);
   sessions.fromCoda(message);
+  if (shells.stopFromCoda(message)) return;
   const next = children.fromCoda(message);
   if (next.coda) { say(next.coda); return; }
   retries.toAgent(next.agent);
