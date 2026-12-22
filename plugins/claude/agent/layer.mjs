@@ -1,13 +1,11 @@
 // Claude Code in Nocturne (lend@1 `transparent-stdio`, README「Nocturne 出借」): only the CLI the SDK starts runs in the guest, one
 // `nocturne-lend run` per query. The SDK, the ACP adapter, the login source and the model catalog stay on the lender.
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createReadStream, readFileSync } from 'node:fs';
-import { open, readFile, stat, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
@@ -70,45 +68,44 @@ async function cliDigest(path, state) {
   return sha256;
 }
 
-// Read the same dyld_cache_header.uuid as Nocturne without loading the cache or running imports.
-async function importKey(layer, cli, signal) {
-  const { stdout } = await promisify(execFile)('/usr/sbin/sysctl', ['-n', 'kern.osversion'], { env: {}, timeout: 1000, signal });
-  const file = await open('/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e');
-  try {
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(16), 0, 16, 88);
-    if (stdout.trim() && bytesRead === 16) return JSON.stringify([layer, cli, stdout.trim(), buffer.toString('hex')]);
-  } finally { await file.close(); }
-}
-
-async function localImports(directory, layer, cli, sha256, state, signal) {
-  const key = state && await importKey(layer.sha256, sha256, signal).catch(() => null);
-  const cache = key && join(state, 'claude-nocturne-imports.json');
+// Whether the engine can run this CLI. An engine that brings its own runtime (`runtime` in its report) concludes by the two
+// digests alone; an older one reads the system's, so what it says moves with the system's updates.
+async function importStatus(engine, engineSha256, cli, sha256, state, signal) {
+  const key = JSON.stringify([engineSha256, sha256]);
+  const cache = state && join(state, 'claude-nocturne-imports.json');
   if (cache) {
     const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
     if (saved?.key === key) {
       if (saved.uncovered === 0) return 'covered';
-      if (saved.uncovered > 0) return 'uncovered';
+      if (saved.uncovered > 0) return 'unsupported';
     }
   }
 
-  const { stdout, code, killed } = await probeFile(join(directory, layer.path), ['imports', cli],
-    { env: {}, signal, timeout: 5000, killSignal: 'SIGKILL' }).then(({ stdout }) => ({ stdout, code: 0 }), error => error);
-  if (killed || (code !== 0 && code !== 1)) return 'check-failed';
+  const { stdout, code } = await probeFile(engine, ['imports', cli], { env: {}, signal, timeout: 5000, killSignal: 'SIGKILL' })
+    .then(({ stdout }) => ({ stdout, code: 0 }), error => error);
   let report;
   try { report = JSON.parse(stdout); } catch { return 'check-failed'; }
   if (report?.schema !== 'nocturne-imports@2' || report.sha256 !== sha256) return 'check-failed';
-  const { status, counts, arch, dyldCache } = report;
+  const { status, counts, uncovered, error } = report;
   const count = counts?.uncovered;
+  // An image the engine refuses to load. Not cached: its report cannot be told from the engine failing to check it.
+  if (code === 2 && status === 'error' && error) {
+    process.stderr.write(`Nocturne 装载不了本版 Claude：${error}\n`);
+    return 'unsupported';
+  }
   const covered = code === 0 && status === 'covered' && count === 0;
-  const gap = code === 1 && status === 'uncovered' && Number.isInteger(count) && count > 0;
+  const gap = code === 1 && status === 'uncovered' && count > 0;
   if (!covered && !gap) return 'check-failed';
-  const complete = arch && dyldCache?.osBuild && dyldCache.uuid
-    && ['cache', 'errno', 'guard', 'nocturne'].every(k => Number.isInteger(counts[k]));
-  if (!complete) return 'check-failed';
+  if (gap) process.stderr.write(`Nocturne 缺少本版 Claude 用到的 ${count} 个函数${uncovered ? '：' + JSON.stringify(uncovered) : ''}\n`);
   // Share only conclusive results across catalog and session processes. Retry transient failures.
-  if (cache) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});
-  return status;
+  if (cache && report.runtime) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});
+  return covered ? 'covered' : 'unsupported';
 }
+
+const REFUSALS = {
+  unsupported: 'Nocturne 不支持本版 Claude',
+  'check-failed': '出借机预检 Claude 失败，可重试',
+};
 
 const cloudRefusal = cloud => cloud && { code: 'cloud-login', message: `${cloud} 依赖出借机的云服务凭据文件，Nocturne 沙箱不支持` };
 
@@ -168,30 +165,21 @@ async function macUnready(candidates, signal, env, binding) {
   return cloud || selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
     binding,
     async check(result, release) {
-      const status = await importStatus(dirname(release.path), result.manifest, env.CODA_PLUGIN_STATE, signal);
-      return status === 'covered' ? result : compatibility(status, result.version);
+      let status = 'check-failed', sha256;
+      try {
+        const cli = claudeBinary();
+        sha256 = await cliDigest(cli, env.CODA_PLUGIN_STATE);
+        const { files, artifacts } = result.manifest, engine = (files ?? artifacts).find(a => a?.name === 'nocturne');
+        status = await importStatus(release.binaries.nocturne, engine.sha256, cli, sha256, env.CODA_PLUGIN_STATE, signal);
+      } catch {}
+      if (status === 'covered') return { ...result, sha256 };
+      return compatibility(status, result.version, [], REFUSALS[status]);
     },
   });
 }
 
-async function importStatus(directory, { importCoverage, artifacts, files }, state, signal) {
-  if (!importCoverage) return 'unchecked';
-  if (importCoverage.schema !== 'nocturne-imports@2') return 'check-failed';
-  let cli, sha256;
-  try {
-    cli = claudeBinary();
-    sha256 = await cliDigest(cli, state);
-  } catch { return 'check-failed'; }
-  const app = importCoverage.apps?.claude;
-  if (app?.sha256 !== sha256) return 'unregistered';
-  if (app.status === 'unchecked') return 'unchecked';
-  if (app.status === 'uncovered' && app.counts?.uncovered > 0) return 'uncovered';
-  if (app.status !== 'covered' || app.counts?.uncovered !== 0) return 'check-failed';
-  return localImports(directory, (files ?? artifacts).find(a => a?.name === 'nocturne'), cli, sha256, state, signal);
-}
-
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-// On Linux `sha256` is the CLI's (`layerUnready`'s).
+// `sha256` is the CLI's, as `layerUnready` checked it.
 export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256 } = {}) {
   const tcp = {}, files = {};
   const guest = path => {
@@ -243,7 +231,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     schema: 'lend@1', name: 'Claude Code', requires: native ? WITH_LOGIN : REQUIRES,
     ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
       path: vars.CLAUDE_CONFIG_DIR + '/.credentials.json', keychainService: keychainService(vars.CLAUDE_CONFIG_DIR), keychainAccount: vars.USER }] },
-    harness: { source: command, jit: true, argv, env: vars },
+    harness: { source: command, sha256, jit: true, argv, env: vars },
     home: guestHome,
     view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
     exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }] },
