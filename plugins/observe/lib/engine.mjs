@@ -26,7 +26,7 @@ const EXITS = ['clean', 'unknown', 'abnormal'];
 const worse = (a, b) => EXITS[Math.max(EXITS.indexOf(a), EXITS.indexOf(b))];
 
 // 一个原因的两种说法：reason 是完整的，只在 status 里给；summary 能写进共享的记录与日志，路径只留最后一段，不带系统与引擎的原话
-// （里面可能有路径与端口），只带错误码。在知道路径的地方分开写，不事后从文字里挖。
+// （里面可能有路径与端口）和从二进制输出、磁盘记录里读来的版本，只带错误码。在知道路径的地方分开写，不事后从文字里挖。
 const withPath = (path, say) => ({ reason: say(path), summary: say(basename(path)) });
 export const withError = (what, error) => ({ reason: `${what}：${error.message}`, summary: error.code ? `${what}（${error.code}）` : what });
 
@@ -134,7 +134,7 @@ export class Engine {
     await rm(this.authDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  // reason 是一句话，或 `{ reason, summary }`（见 withPath）；只有一句话时它本身就能公开。
+  // reason 是一句话，或 `{ reason, summary }`（见 withPath）；只有一句话时它本身就能公开，不能拼进读来的内容。
   #set(state, why = null, extra = {}) {
     const { reason, summary = reason } = typeof why === 'string' ? { reason: why } : why ?? { reason: null };
     this.summary = summary;
@@ -155,7 +155,8 @@ export class Engine {
       if (timeout) return this.#retryBoot(why);
       this.timeouts = 0;
       if (!actual) return this.#set('unavailable', why);
-      if (actual !== this.version) return this.#set('incompatible', `引擎二进制是 ${actual}，本版 observe 钉住的是 ${this.version}，不打开数据目录`);
+      if (actual !== this.version) return this.#set('incompatible', { reason: `引擎二进制是 ${actual}，本版 observe 钉住的是 ${this.version}，不打开数据目录`,
+        summary: `引擎二进制不是本版 observe 钉住的 ${this.version}，不打开数据目录` });
       const problem = await this.#checkVersion(actual);
       if (this.disposed) return;
       if (problem) return this.#set('incompatible', problem);
@@ -213,7 +214,8 @@ export class Engine {
     }
     if (recorded === actual) return null;
     if (recorded !== undefined && !this.upgrades.has(`${recorded}>${actual}`))
-      return `数据目录由引擎 ${recorded} 写入，当前引擎是 ${actual}，两者的磁盘格式没有核对过，不打开`;
+      return { reason: `数据目录由引擎 ${recorded} 写入，当前引擎是 ${actual}，两者的磁盘格式没有核对过，不打开`,
+        summary: '数据目录由另一个引擎版本写入，磁盘格式没有核对过，不打开' };
     await mkdir(this.dir, { recursive: true });
     await writeFile(this.marker + '.tmp', JSON.stringify({ version: actual }));
     await rename(this.marker + '.tmp', this.marker);

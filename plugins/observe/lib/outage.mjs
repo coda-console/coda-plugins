@@ -1,4 +1,4 @@
-// 引擎长时间不可用时，写一条 observe/outage@1 记录（资源列表里看得到）并记一条日志；恢复或停用时删掉。看板经 status 读同一份内容。
+// 引擎长时间不可用时，写一条 observe/outage@1 记录（资源列表里看得到）并记一条日志；恢复或停用时删掉。看板经 status 读的是 current：只看引擎现状，与记录写没写成无关。
 // 单独一个种类：查询记录的形状不变，还没更新的机器照样收得到它。
 // 每 15 秒看一次，内容变了才写；写失败下一轮再写。磁盘预算暂停不算：那时引擎是就绪的，状态里另有原因。
 import { realClock } from './clock.mjs';
@@ -19,9 +19,18 @@ export class Outage {
   constructor({ read, publish, clock = realClock }) {
     Object.assign(this, { read, publish, clock });
     this.published = undefined; // 记录里现有的 `{ problem, since }`，null 是没有记录，undefined 是还不知道（上一代可能留下一条）
+    this.announced = null; // 日志里报过的那次的 since，null 是没有报过或已报恢复
+    this.last = null; // 上次算出的故障，再次起引擎的那几秒沿用它的原因
   }
-  // 眼下该显示的 `{ problem, since }`，没有是 null。
-  get current() { return this.published ?? null; }
+  // 按引擎现状算出的 `{ problem, since }`，没有长时间不可用是 null。
+  get current() {
+    const { since: from, state, summary } = this.read();
+    if (from === null || this.clock.now() - from < OUTAGE_MS) return this.last = null;
+    const since = localTime(from);
+    // 正在再次起引擎的那几秒没有原因，留着同一次故障的上一条，免得反复改写。
+    if (state === 'starting' && !summary && this.last?.since === since) return this.last;
+    return this.last = { problem: [STATE[state] ?? '引擎还没就绪', summary].filter(Boolean).join('：').slice(0, 300), since };
+  }
   start() {
     this.check();
     this.#schedule();
@@ -46,11 +55,13 @@ export class Outage {
     do {
       this.again = false;
       if (this.stopped) return;
-      const next = this.#next(), last = this.published;
+      const next = this.current, last = this.published, since = next?.since ?? null;
+      if (since !== this.announced) {
+        console.error(next ? `observe：引擎从 ${since} 起一直不可用：${next.problem}` : 'observe：引擎已恢复');
+        this.announced = since;
+      }
       if (last !== undefined && next?.problem === last?.problem && next?.since === last?.since) continue;
       if (!await this.#write(next)) return;
-      if (next && next.since !== last?.since) console.error(`observe：引擎从 ${next.since} 起一直不可用：${next.problem}`);
-      if (!next && last) console.error('observe：引擎已恢复');
     } while (this.again);
   }
   // 结果不明的失败也可能写成了，所以失败后当作不知道记录里是什么，下一轮（或停用时）再写一遍。
@@ -63,12 +74,5 @@ export class Outage {
     }
     this.published = outage;
     return true;
-  }
-  #next() {
-    const { since, state, summary } = this.read();
-    if (since === null || this.clock.now() - since < OUTAGE_MS) return null;
-    // 正在再次起引擎的那几秒没有原因，留着上一条，免得反复改写。
-    if (state === 'starting' && !summary && this.published) return this.published;
-    return { problem: [STATE[state] ?? '引擎还没就绪', summary].filter(Boolean).join('：').slice(0, 300), since: localTime(since) };
   }
 }

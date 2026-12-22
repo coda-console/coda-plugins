@@ -1,10 +1,11 @@
 // 引擎长时间不可用时发布 observe/outage@1 记录，写上原因与开始时间，恢复或停用后删掉；经真实的 Observe 模块与假引擎走一遍。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { newAjv } from '@coda-console/protocol/validate';
 import { localTime, Outage, OUTAGE_MS, OUTAGE_POLL_MS } from '../../../plugins/observe/lib/outage.mjs';
-import { locateEngine } from '../../../plugins/observe/lib/engine.mjs';
+import { ENGINE_VERSION, locateEngine } from '../../../plugins/observe/lib/engine.mjs';
 import { Observe } from '../../../plugins/observe/main.mjs';
 import { fakeClock, fakeCoda, fakeSpawn, stateDir, until } from './fakes.mjs';
 
@@ -15,12 +16,12 @@ function rig(t, { binary = process.execPath, fake = fakeSpawn({ versionHangs: tr
   const logs = t.mock.method(console, 'error', () => {}).mock, specs = [], queries = [], hold = {}, clock = fakeClock(), dir = stateDir(t);
   const coda = { ...fakeCoda(dir, fake),
     put: async (ref, { spec }) => {
-      if (ref.kind === 'observe/outage@1') { specs.push(spec); await hold.put; } else if (ref.kind === 'observe/query@1') queries.push(spec);
+      if (ref.kind === 'observe/outage@1') { specs.push(spec); if (hold.reject) throw new Error('断了'); await hold.put; } else if (ref.kind === 'observe/query@1') queries.push(spec);
       return { owner: 'machine-a', id: 'r1' };
     },
-    delete: async ref => { assert.deepEqual(ref, { kind: 'observe/outage@1', key: 'local' }); specs.push(null); } };
+    delete: async ref => { assert.deepEqual(ref, { kind: 'observe/outage@1', key: 'local' }); specs.push(null); await hold.delete; } };
   const observe = new Observe(coda, { clock, binary });
-  t.after(async () => { await observe.stop(); for (const child of fake.children) child.exit(0); });
+  t.after(async () => { hold.release?.(); await observe.stop(); for (const child of fake.children) child.exit(0); });
   const lines = () => logs.calls.map(c => c.arguments[0]).filter(line => /一直不可用|已恢复/.test(line));
   return { observe, clock, specs, queries, hold, fake, lines };
 }
@@ -69,6 +70,41 @@ test('a missing binary is reported with its reason, without the path even when i
   await until(() => lines().length === 1, clock);
   assert.doesNotMatch(lines().join(), /Private App|some where/);
   assert.match(observe.status().reason, /\/Private App\/some where\/victoria-metrics/);
+});
+
+test('status tells the engine as it is, whether or not the record could be written or deleted', async t => {
+  const { observe, clock, specs, hold, lines } = rig(t, { fake: fakeSpawn({ versionHangs: 9 }) });
+  await observe.start();
+  hold.reject = true;
+  await until(() => specs.length > 2, clock, 1000); // 写了不止一次，都没写成
+  assert.match(observe.report().outage?.problem ?? '', /^引擎等待重启：/);
+  assert.equal(lines().length, 1);
+  hold.reject = false;
+  hold.delete = new Promise(resolve => { hold.release = resolve; });
+  await until(() => observe.engine.status().state === 'ready' && specs.at(-1) === null, clock, 1000, 2000);
+  assert.equal(observe.report().outage, null); // 删除还没返回
+  hold.release();
+  await until(() => lines().length === 2, clock);
+});
+
+test('a version read from the disk or the binary stays out of the record and the log', async t => {
+  const cases = [
+    { recorded: '/Private App/state/vm', problem: '引擎版本不符：数据目录由另一个引擎版本写入，磁盘格式没有核对过，不打开' },
+    { version: '/Private/build', problem: `引擎版本不符：引擎二进制不是本版 observe 钉住的 ${ENGINE_VERSION}，不打开数据目录` },
+  ];
+  for (const { recorded, version, problem } of cases) await t.test(problem, async t => {
+    const { observe, clock, specs, lines } = rig(t, { fake: fakeSpawn({ version }) });
+    if (recorded) {
+      mkdirSync(dirname(observe.engine.marker), { recursive: true });
+      writeFileSync(observe.engine.marker, JSON.stringify({ version: recorded }));
+    }
+    await observe.start();
+    await until(() => specs.length > 1, clock, 5000);
+    assert.equal(specs[1].problem, problem);
+    await until(() => lines().length === 1, clock);
+    assert.doesNotMatch(lines().join(), /Private/);
+    assert.ok(observe.status().reason.includes(recorded ?? version), observe.status().reason);
+  });
 });
 
 test('stop deletes the record, and nothing is written after it', async t => {
