@@ -1,5 +1,6 @@
-// What a session on a model service sends the service, by the real Claude Code (the plugin's locked SDK) against a local
-// server: the service's token alone, none of the machine's credentials, wherever the machine keeps them.
+// What a session on a model service sends the service and the window it runs with, by the real Claude Code (the plugin's
+// locked SDK) against a local server: the service's token alone, none of the machine's credentials, wherever the machine
+// keeps them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -22,7 +23,7 @@ async function anthropic(t) {
     const payload = body ? JSON.parse(body) : null;
     asked.push({ path: request.url, authorization: request.headers.authorization, apiKey: request.headers['x-api-key'], secret: request.headers['x-secret'],
       billing: payload?.system?.find(block => block.text?.startsWith('x-anthropic-billing-header:'))?.text });
-    if (request.url.startsWith('/service/models')) return response.end(JSON.stringify({ data: [{ id: 'fake/alpha' }] }));
+    if (request.url.startsWith('/service/models')) return response.end(JSON.stringify({ data: [{ id: 'fake/alpha', context_length: 131072 }] }));
     if (!/^\/\w+\/v1\/messages/.test(request.url) || request.url.includes('count_tokens')) return response.end('{}');
     const { model } = JSON.parse(body);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -40,17 +41,14 @@ async function anthropic(t) {
   return { asked, at: `http://127.0.0.1:${server.address().port}` };
 }
 
-test('the real Claude Code identifies as Coda and sends the service only its own credentials', { timeout: 120_000 }, async t => {
+// A session opened on the service at `at`, its model chosen, on a machine with these settings and, over its own, this environment.
+async function onService(t, at, settings, env) {
   const root = await mkdtemp(join(tmpdir(), 'coda-claude-service-auth-'));
   const config = join(root, 'config'), cwd = join(root, 'cwd');
   await mkdir(config); await mkdir(cwd);
-  // The machine's settings: a key of its own, and a helper that gives another.
-  await writeFile(join(config, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'sk-ant-api03-settings' }, apiKeyHelper: 'echo sk-ant-api03-helper' }));
-  const { asked, at } = await anthropic(t);
+  await writeFile(join(config, 'settings.json'), JSON.stringify(settings));
   const session = new ClaudeSession({ sdk, env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
-    CLAUDE_CODE_ENTRYPOINT: 'sdk-ts',
-    // The machine's environment: its own way to the API, with a key, an OAuth token and a header of its own.
-    ANTHROPIC_BASE_URL: `${at}/native`, ANTHROPIC_API_KEY: 'sk-ant-api03-process', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-process', ANTHROPIC_CUSTOM_HEADERS: 'X-Secret: process',
+    ...env,
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': ['magpie/anthropic'] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ 'magpie/anthropic': { plugin: 'magpie', title: 'Magpie · Anthropic', api: 'anthropic-messages', url: `${at}/service` } }) } });
   t.after(() => session.close());
@@ -58,6 +56,16 @@ test('the real Claude Code identifies as Coda and sends the service only its own
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   await session.open({ cwd, mcpServers: [] });
   await session.configure('model', 'magpie/anthropic/fake/alpha');
+  return session;
+}
+
+test('the real Claude Code identifies as Coda and sends the service only its own credentials', { timeout: 120_000 }, async t => {
+  const { asked, at } = await anthropic(t);
+  // The machine's settings: a key of its own, and a helper that gives another.
+  const session = await onService(t, at, { env: { ANTHROPIC_API_KEY: 'sk-ant-api03-settings' }, apiKeyHelper: 'echo sk-ant-api03-helper' }, {
+    CLAUDE_CODE_ENTRYPOINT: 'sdk-ts',
+    // The machine's environment: its own way to the API, with a key, an OAuth token and a header of its own.
+    ANTHROPIC_BASE_URL: `${at}/native`, ANTHROPIC_API_KEY: 'sk-ant-api03-process', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-process', ANTHROPIC_CUSTOM_HEADERS: 'X-Secret: process' });
   const { usage, ...ended } = await session.prompt({ prompt: [{ type: 'text', text: 'hi' }] });
   assert.deepEqual(ended, { stopReason: 'end_turn' });
   // The SDK names the service's model (a name Claude Code was asked for, which it may call canonical): no model that ran, and one model
@@ -69,5 +77,17 @@ test('the real Claude Code identifies as Coda and sends the service only its own
   for (const request of sent) {
     assert.deepEqual([request.authorization, request.apiKey, request.secret], ['Bearer none', undefined, undefined], request.path);
     assert.match(request.billing ?? '', /\bcc_entrypoint=coda(?:;|\s|$)/);
+  }
+});
+
+test('the real Claude Code runs with the window the service reports, under one the user set in the environment, under one in their settings', { timeout: 120_000 }, async t => {
+  const { at } = await anthropic(t);
+  const set = value => value ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: value } : {};
+  for (const [inSettings, inEnvironment, window] of [[undefined, undefined, 131072], [undefined, '64000', 64000], ['96000', undefined, 96000], ['96000', '64000', 96000]]) {
+    const session = await onService(t, at, { env: set(inSettings) }, set(inEnvironment));
+    let size;
+    session.notify = (method, params) => { if (params.update?.sessionUpdate === 'usage_update') size = params.update.size; };
+    await session.prompt({ prompt: [{ type: 'text', text: 'hi' }] });
+    assert.equal(size, window, `settings ${inSettings}, environment ${inEnvironment}`);
   }
 });

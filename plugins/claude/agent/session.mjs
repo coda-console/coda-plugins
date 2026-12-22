@@ -437,6 +437,9 @@ export class ClaudeSession {
     const settings = { ...this.launch.settings, ...(this.current.effort ? { effortLevel: this.current.effort } : {}),
       ...(this.current.ultracode === true ? { ultracode: true } : {}),
       ...(entry ? serviceSettings(service, entry.model) : {}) };
+    // The window of a service's model, which Claude Code would else take to be 1M. In the environment, not the flag settings:
+    // one the user set there, or in the `env` of their settings, stands over it.
+    const env = entry?.contextWindow ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(entry.contextWindow), ...this.launch.env } : this.launch.env;
     // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
     const reference = service && serviceReference(service.url);
     this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
@@ -444,7 +447,7 @@ export class ClaudeSession {
     // A compaction in the query moved off ends with it.
     this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.freshProfileDir = this.borrowed && newProfileDirectory(this.layout.env.CLAUDE_CONFIG_DIR);
-    this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
+    this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, env, settings,
       ...(['running', 'waking'].includes(this.phase) ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}),
       ...(this.pendingInputs && { spawnClaudeCodeProcess: ({ command, args, cwd, env }) => {
         signal.throwIfAborted();
@@ -1217,7 +1220,9 @@ export class ClaudeSession {
     // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
     this.turnModels = new Set();
-    const windows = Object.values(m.modelUsage ?? {});
+    // modelUsage holds the models of the whole history, a resumed query's earlier ones too, each window worked out anew by this
+    // query (Claude's own at 1M on a service's): on a service's model the window is that of the model asked.
+    const windows = this.serviceModel ? [m.modelUsage?.[this.served(this.serviceModel).model]] : Object.values(m.modelUsage ?? {});
     const ids = takenIn(m);
     if (this.pendingInputs && ids.some(id => this.prompts.has(id))) this.matchedResult = true;
     // The compaction Coda asked for (compact) is the turn that names its input. Any other is the session's own, whose cache runs
@@ -1231,7 +1236,7 @@ export class ClaudeSession {
     // The result's usage sums every request in the turn. The window holds only the last main-thread request, or what
     // compaction left. With no measurement, report no usable window; lifecycle metadata is still told.
     this.update(this.sessionId, { sessionUpdate: 'usage_update', used: this.cacheUse.context ?? 0,
-      size: this.cacheUse.context === null ? 0 : Math.max(0, ...windows.map(w => w.contextWindow ?? 0)), cost: { amount: m.total_cost_usd ?? 0, currency: 'USD' },
+      size: this.cacheUse.context === null ? 0 : Math.max(0, ...windows.map(w => w?.contextWindow ?? 0)), cost: { amount: m.total_cost_usd ?? 0, currency: 'USD' },
       ...(Object.keys(told).length ? { _meta: { coda: told } } : {}) });
     this.turning = false;
     // The compaction's: Coda is answered, and nothing is taken up.
