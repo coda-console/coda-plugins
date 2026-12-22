@@ -14,8 +14,8 @@ import { resolveFrom } from '../plugin.mjs';
 const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
 
 // An Anthropic API under `/service` (the model service) and `/native` (where the machine's own Claude goes): it lists one model
-// and answers every message with a word, noting what each request carried.
-async function anthropic(t) {
+// and answers every message with a word, counted as `usage` says at its start and its end, noting what each request carried.
+async function anthropic(t, usage = [{ input_tokens: 1, output_tokens: 1 }, { output_tokens: 1 }]) {
   const asked = [];
   const server = createServer(async (request, response) => {
     let body = '';
@@ -28,11 +28,11 @@ async function anthropic(t) {
     const { model } = JSON.parse(body);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+    event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: usage[0] } });
     event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
     event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'pong' } });
     event('content_block_stop', { index: 0 });
-    event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } });
+    event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: usage[1] });
     event('message_stop', {});
     response.end();
   });
@@ -90,4 +90,13 @@ test('the real Claude Code runs with the window the service reports, under one t
     await session.prompt({ prompt: [{ type: 'text', text: 'hi' }] });
     assert.equal(size, window, `settings ${inSettings}, environment ${inEnvironment}`);
   }
+});
+
+test('the real Claude Code on a service that counts a response only at its end: each turn tells that count and the window', { timeout: 120_000 }, async t => {
+  const { at } = await anthropic(t, [{ input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 },
+    { input_tokens: 230, cache_read_input_tokens: 33024, cache_creation_input_tokens: 0, output_tokens: 2 }]);
+  const session = await onService(t, at, {}, {}), told = [];
+  session.notify = (method, params) => { const u = params.update; if (u?.sessionUpdate === 'usage_update') told.push([u.used, u.size]); };
+  for (const said of ['hi', 'again']) await session.prompt({ prompt: [{ type: 'text', text: said }] });
+  assert.deepEqual(told, [[33254, 131072], [33254, 131072]]);
 });

@@ -305,5 +305,6 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 
 Claude Code 对不认识的模型按 100 万窗口算。服务列出的型号带 `context_length`（正整数）时，跑它的那个查询在进程环境里设 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，自动压缩与界面上的窗口随之按它算；没报或不合法的型号不设。这个值只在插件内部用，不报给 Coda。
 - 换模型服务上的模型或换回 Claude 自己的模型都另起查询，不带上一个模型的值。服务模型上报给界面的窗口取本次请求的那个模型：resume 过来的历史用量里还有别的模型。
+- 服务模型的本轮用量以回答结束时（`message_delta`）报的为准：有的服务开头（`message_start`）只报 0 或估数，结束才给真实数字。两处都没有时不报窗口，界面不显示「上下文」。Claude 自己的模型仍取开头那份。
 - 用户自己设的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 为准，优先级：`settings.json` 的 `env` ＞ 进程环境 ＞ 服务报的值。
 - 型号名被 Claude Code 认作 Claude 模型的（如 `claude-haiku-…`、`anthropic/claude-…`），它按自带的表算，不看这个变量（SDK 0.3.354 实测）。
