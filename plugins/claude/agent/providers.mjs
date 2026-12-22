@@ -37,7 +37,7 @@ export function chosenServices(env = process.env) {
 
 // The models a service lists, asked as an Anthropic client asks (Coda's「检查可用模型」), or as it last listed them when
 // it cannot be asked now (last-listed.mjs): `<服务>/<模型>`, named by the model, in the service's group. They have no
-// effort to choose.
+// effort to choose. `contextWindow`: the window the service says the model has (`context_length`), for this plugin only.
 export async function serviceModels({ ref, title, url, key }, fetcher = fetch, state) {
   const listed = await lastListed(ref, async () => {
     const at = `${url.replace(/\/+$/, '')}/models?limit=1000`;
@@ -48,7 +48,8 @@ export async function serviceModels({ ref, title, url, key }, fetcher = fetch, s
     if (!Array.isArray(body?.data)) throw new Error(`${at} 的回答不是模型列表`);
     return body.data.filter(model => typeof model?.id === 'string' && model.id);
   }, state, log);
-  return listed.map(model => ({ id: `${ref}/${model.id}`, name: model.id, efforts: [], model: model.id, service: ref, group: title }));
+  return listed.map(({ id, context_length: window }) => ({ id: `${ref}/${id}`, name: id, efforts: [], model: id, service: ref, group: title,
+    ...(Number.isInteger(window) && window > 0 && { contextWindow: window }) }));
 }
 
 // The flag settings Claude Code runs a service's model with (above the machine's and the project's settings, its environment
