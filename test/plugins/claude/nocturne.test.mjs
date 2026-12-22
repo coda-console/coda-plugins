@@ -11,7 +11,7 @@ import files, { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'nod
 import { createServer } from 'node:http';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -50,8 +50,8 @@ const fixtureSdk = new URL('./fixture-sdk.mjs', import.meta.url).href;
 
 // A release directory whose `nocturne-lend` reports `features` and, on `run`, logs the description it is given and runs the
 // harness here: the guest's HOME is `$CODA_ISOLATED_DIR/home` (said to the SDK by its guest path), its cwd `root`, its TCP
-// redirections made back into addresses. With `project` (fake-project-files.mjs), each shell its `exec.rules` forward is started
-// there through `files__spawn`, as that machine's login shell; every other one runs here.
+// redirections made back into addresses. With `project` (fake-project-files.mjs), the shell its `exec.rules` forward, found by its
+// bare name first on the PATH, is started there through `files__spawn`, as that machine's login shell; every other one runs here.
 async function fakeRelease(t, features, root, app = covered, probe = {}, project) {
   const dir = await scratch(), log = join(dir, 'runs.jsonl');
   const binary = join(dir, 'claude');
@@ -67,7 +67,7 @@ async function fakeRelease(t, features, root, app = covered, probe = {}, project
   const script = `#!${process.execPath}
 import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 if (process.argv[2] === 'version') {
   console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
@@ -83,10 +83,11 @@ for (const [name, text] of Object.entries(descriptor.home?.files ?? {})) writeFi
 const channel = createWriteStream(null, { fd: 4 });
 const notify = (method, params) => channel.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\\n');
 notify('readiness', { installed: true });
-const forwarded = ${!!project} ? descriptor.exec.rules.filter(rule => rule.action === 'provider' && rule.path.startsWith('/bin/')) : [];
-const routed = value => forwarded.reduce((text, { path }) => text.replaceAll(path, join(${JSON.stringify(dir)}, 'project', basename(path))), host(value));
-const env = { HOME: home, TMPDIR: join(home, '.tmp'), PATH: '/usr/bin:/bin',
-  ...Object.fromEntries(Object.entries(descriptor.harness.env).map(([name, value]) => [name, routed(value)])) };
+const PATH = ${JSON.stringify(project ? `${join(dir, 'project')}:/usr/bin:/bin` : '/usr/bin:/bin')};
+// Claude Code's shell is a login one, whose /etc/profile here (none in the guest) sets a PATH of its own.
+writeFileSync(join(home, '.bash_profile'), \`PATH='\${PATH}'\\n\`);
+const env = { HOME: home, TMPDIR: join(home, '.tmp'), PATH,
+  ...Object.fromEntries(Object.entries(descriptor.harness.env).map(([name, value]) => [name, host(value)])) };
 const child = spawn(descriptor.harness.source, descriptor.harness.argv.map(host), { cwd: root, env, stdio: ['pipe', 'pipe', 'inherit'] });
 notify('state', { phase: 'running', projectEnvironment: { aligned: true, root, shell: '/bin/bash', platform: 'linux' } });
 createInterface({ input: process.stdin }).on('line', line => child.stdin.write(line.replaceAll('/workspace/view/home', home) + '\\n')).on('close', () => child.stdin.end());
@@ -100,7 +101,7 @@ child.on('close', code => {
   await chmod(join(dir, 'nocturne-lend'), 0o755);
   if (project) {
     await mkdir(join(dir, 'project'));
-    for (const shell of ['zsh', 'bash', 'sh']) await writeFile(join(dir, 'project', shell), `#!${process.execPath}
+    await writeFile(join(dir, 'project', basename(FORWARDED.path)), `#!${process.execPath}
 const call = async (op, args) => {
   const response = await fetch(${JSON.stringify(`${project.url}/${FILES_SERVER}`)}, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'files__' + op, arguments: args } }) });
@@ -161,7 +162,8 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   assert.deepEqual(descriptor.harness.argv, ['--output-format', 'stream-json', '--resume=11111111-1111-4111-8111-111111111111',
     '--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log', '--settings', '{"a":1}']);
   const { CLAUDE_CODE_SHELL_PREFIX: prefix, ...guestEnv } = descriptor.harness.env;
-  assert.match(prefix, /^\/bin\/sh -c '/);
+  assert.match(prefix, /^\/bin\/sh -c '.*; exec zsh "-c" "\$s"' sh$/);
+  assert.ok(!prefix.slice(prefix.indexOf(' -c') + 3).includes(' -'));
   assert.deepEqual(guestEnv, { CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', CLAUDE_CODE_TMPDIR: '/workspace/view/home/.tmp',
     CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://loopback.nocturne.test:4200',
     ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1' });

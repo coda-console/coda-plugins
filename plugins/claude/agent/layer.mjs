@@ -30,13 +30,13 @@ const MCP_CONFIG = '.coda-mcp.json';
 const SHELL = '/bin/bash';
 // The one shell whose starts go to the project machine (lend@1 `exec`, which runs that machine's login shell for it), with these
 // alone of the guest's environment.
-const PROJECT_SHELL = '/bin/zsh';
-const FORWARDED = { path: PROJECT_SHELL, action: 'provider' }, FORWARDED_ENV = { inherit: ['TERM', 'LANG'] };
+const FORWARDED = { path: '/bin/zsh', action: 'provider' }, FORWARDED_ENV = { inherit: ['TERM', 'LANG'] };
 // Claude Code ends each command with `&& pwd -P >| <its own temporary file>`, a path of the guest's that the project machine does not
 // have: the command would fail for it. This prefix, run in the guest, takes exactly that off and has the project machine's shell run
-// the rest: one start a command. Claude Code puts the command after it as one argument, and splits it at its last ` -`: none may
-// follow the first `-c`.
-const SHELL_PREFIX = `/bin/sh -c 's=$1; case "\${s##*" && pwd "}" in *P*" >| ${GUEST_HOME}/"*-cwd) s=\${s%" && pwd "*};; esac; exec ${PROJECT_SHELL} "-c" "$s"' sh`;
+// the rest: one start a command. That shell is started by its bare name, found at /bin/zsh on the guest's PATH: the runner puts the
+// project machine's login shell in place of a bare name alone, never of an absolute path. Claude Code puts the command after the
+// prefix as one argument, and splits the prefix at its last ` -`: none may follow the first `-c`.
+const SHELL_PREFIX = `/bin/sh -c 's=$1; case "\${s##*" && pwd "}" in *P*" >| ${GUEST_HOME}/"*-cwd) s=\${s%" && pwd "*};; esac; exec zsh "-c" "$s"' sh`;
 // A file where Claude Code keeps its shell snapshots: it then takes none, which each command would read on the project machine.
 const NO_SNAPSHOTS = { '.claude/shell-snapshots': '' };
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.

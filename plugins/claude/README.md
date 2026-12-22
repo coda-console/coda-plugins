@@ -83,10 +83,10 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `initialize` 带 `coda.workspace-files` 且 Nocturne 可用时，提前完成一次项目机握手，并在 `agentCapabilities._meta.coda.workspaceAccess` 里报 `{ mode: 'provider-mount', root }`。`root` 须是规范的绝对路径。开会话时复用这次握手的结果，不再请求一次。目录探测和内置 MCP 不报。
 - 主控工具时期建立的 Nocturne 会话可以直接恢复：历史里记录的旧工具声明会先清掉，之后用原生工具。
 
-**命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
+**命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，以裸名 `zsh` 启动时，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
 
 - 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。
-- 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <客体临时文件>`，项目机上没有这个路径。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再用 `/bin/zsh -c` 转发其余内容，命令原文和退出码不变。
+- 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <客体临时文件>`，项目机上没有这个路径。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
 

@@ -236,7 +236,7 @@ const quote = text => `'${text.replaceAll("'", `'"'"'`)}'`;
 // `shell`: what the project machine runs for the one forwarded.
 function forwarded(command, shell) {
   const at = prefix.lastIndexOf(' -');
-  return `${quote(prefix.slice(0, at))} ${prefix.slice(at + 1).replace('/bin/zsh', shell)} ${quote(command)}`;
+  return `${quote(prefix.slice(0, at))} ${prefix.slice(at + 1).replace('exec zsh', `exec ${shell}`)} ${quote(command)}`;
 }
 const run = script => {
   const { status, stdout, stderr } = spawnSync('/bin/bash', ['-c', script], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, input: '' });
@@ -247,7 +247,7 @@ test('the shell prefix takes the guest\'s cwd file off and has the project machi
   const tail = '/workspace/view/home/.tmp/claude-1a2b-cwd';
   assert.equal(prefix.lastIndexOf(' -'), prefix.indexOf(' -c '));
   assert.equal(guestShell, '/bin/bash');
-  assert.match(prefix, /; exec \/bin\/zsh "-c" "\$s"' sh$/);
+  assert.match(prefix, /; exec zsh "-c" "\$s"' sh$/);
   for (const shell of ['/bin/bash', '/bin/zsh', '/bin/sh'].filter(shell => existsSync(shell))) {
     for (const [command, status, output] of [
       ['exit 0', 0, ''], ['printf out; exit 7', 7, 'out'], [`printf '%s|' "a  b" 'c"d' "e'f" '$x' '\\n'`, 0, 'a  b|c"d|e\'f|$x|\\n|'],
