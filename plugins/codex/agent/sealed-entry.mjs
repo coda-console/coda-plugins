@@ -275,7 +275,7 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
       if (resumedInstructions === pending) resumedInstructions = undefined;
     } });
   const version = JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@openai/codex/package.json'), 'utf8')).version;
-  const waits = new CodexWaits({ agentInfo: { name: 'codex', version },
+  const waits = new CodexWaits({ agentInfo: { name: 'codex', version }, say: message => say(message),
     workspaceAccess: mounted ? { mode: 'provider-mount', root: workspace } : undefined });
   const parse = line => { try { return JSON.parse(line); } catch { return null; } };
   const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
@@ -317,13 +317,14 @@ export async function startIsolatedAcp({ root, label, workspace, launch, tools, 
     // stops its services.
     const answered = opening && message && !message.method && opening.id === message.id && opening;
     if (answered) opening = null;
+    if (answered?.replaced) waits.outputs.clear(answered.replaced);
     if (answered?.open) {
       tools?.settle?.(answered.set, !message.error);
       settleInstructions(!message.error);
       const sessionId = !message.error && (message.result?.sessionId ?? answered.sessionId);
       if (sessionId && opened && opened !== sessionId) {
         tools?.forget(opened);
-        opening = { id: `coda-replaced-${opened}` };
+        opening = { id: `coda-replaced-${opened}`, replaced: opened };
         input.write(`${JSON.stringify({ jsonrpc: '2.0', id: opening.id, method: 'session/close', params: { sessionId: opened } })}\n`);
       }
       if (sessionId) {

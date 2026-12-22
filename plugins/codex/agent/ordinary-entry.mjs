@@ -64,7 +64,7 @@ if (!env.CODEX_PATH && usesAccountBridge(env) && env.CODA_PLUGIN_STATE) {
 }
 
 const version = codexVersion();
-const waits = new CodexWaits({ agentInfo: version ? { name: 'codex', version } : null }), parse = line => { try { return JSON.parse(line); } catch { return null; } };
+const waits = new CodexWaits({ agentInfo: version ? { name: 'codex', version } : null, say: message => say(message) }), parse = line => { try { return JSON.parse(line); } catch { return null; } };
 const reviews = new CodexReviews(), questions = new CodexQuestions(), unrecognized = new CodexUnrecognized();
 const say = message => { for (const each of waits.toCoda(message)) process.stdout.write(`${JSON.stringify(each)}\n`); };
 const toCodex = message => {

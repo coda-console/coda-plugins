@@ -4,21 +4,27 @@
 // Coda: every session it names to Coda is `X`, and each run of it a wait of its own. Coda's session instructions are checked
 // here and handed to the patched codex-acp in the request's `_meta` (instructions.mjs). Codex has no turn of its own to wait
 // for a command in the background: it is awaited inside Coda's turn, let go (`awaited: false`) as the turn ends normally or
-// when it is told outside one, and ended as its session is closed or the process is gone, whichever came first.
+// when it is told outside one, and ended as its session is closed or the process is gone, whichever came first. What a command
+// prints as it runs, which codex-acp tells a piece at a time in `_meta`, is said to Coda as the content of its call (output-tail.mjs).
 import { INSTRUCTIONS, sessionInstructions } from './instructions.mjs';
 import { sleepTitle } from './sleep.mjs';
 import { endedError } from './process-exit.mjs';
+import { OutputTails } from './output-tail.mjs';
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const string = value => typeof value === 'string' && value.length > 0;
 const base = id => id.replace(/:generation:\d+$/, '');
 const SUBAGENT_END = { completed: 'done', failed: 'failed', cancelled: 'cancelled', disconnected: 'failed' };
 const TASK_END = { completed: 'done', failed: 'failed', stopped: 'cancelled' };
+const CALL_END = new Set(['completed', 'failed', 'cancelled']);
 const AIR = { version: 1, capabilities: ['nativeSubagentSessions', 'asyncTasks'] };
 
 export class CodexWaits {
-  // `agentInfo`: the Codex it runs, said in place of codex-acp's own name and version.
-  constructor({ agentInfo = null, workspaceAccess } = {}) {
+  // `agentInfo`: the Codex it runs, said in place of codex-acp's own name and version; `say`: how what it says of its own accord,
+  // the output of a running command, reaches Coda; `clock`: the timers that output is paced by.
+  constructor({ agentInfo = null, workspaceAccess, say = () => {}, clock } = {}) {
+    this.outputs = new OutputTails((sessionId, toolCallId, text) => say({ jsonrpc: '2.0', method: 'session/update', params: { sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId, content: [{ type: 'content', content: { type: 'text', text } }] } } }), { clock });
     this.workspaceAccess = workspaceAccess;
     // The root session; Coda's requests whose answers are read here, by id; the waits said, by id.
     this.root = null; this.asked = new Map(); this.waits = new Map(); this.sleeps = new Map(); this.agentInfo = agentInfo;
@@ -40,8 +46,9 @@ export class CodexWaits {
     else if (message.method === 'session/cancel') for (const prompt of this.prompts.values()) if (prompt.sessionId === base(sessionId)) prompt.cancelled = true;
   }
   // The commands still open, those of the session `sessionId` (all without it; the root's session also takes those of the
-  // subagent sessions below it), said ended as `state` and no longer kept.
+  // subagent sessions below it), said ended as `state` and no longer kept; nor is the output of any command there.
   endTasks(state, sessionId) {
+    this.outputs.clear(sessionId === this.root ? undefined : sessionId);
     const said = [];
     for (const [waitId, task] of this.waits) if (task.asyncTaskId && (!sessionId || sessionId === this.root || sessionId === task.sessionId)) {
       this.waits.delete(waitId);
@@ -180,14 +187,35 @@ export class CodexWaits {
         this.waits.delete(u.asyncTaskId);
         return said({ waitId: u.asyncTaskId, state: this.stopping ? 'cancelled' : TASK_END[u.state] });
       case 'async_task_progress': return [];
+      case 'tool_call':
+        this.outputs.start(sessionId, u.toolCallId);
+        if (CALL_END.has(u.status)) this.outputs.end(sessionId, u.toolCallId);
+        return [message];
       case 'tool_call_update': {
+        const update = this.output(sessionId, u);
+        if (!update) return [];
         // That a call's command went to the background is told by its wait.
-        if (!record(u._meta?.jetbrains?.air?.asyncTasks)) return [message];
-        const { asyncTasks, ...air } = u._meta.jetbrains.air;
-        return [{ ...message, params: { ...message.params, update: { ...u, _meta: { ...u._meta, jetbrains: { ...u._meta.jetbrains, air } } } } }];
+        if (record(update._meta?.jetbrains?.air?.asyncTasks)) {
+          const { asyncTasks, ...air } = update._meta.jetbrains.air;
+          update._meta = { ...update._meta, jetbrains: { ...update._meta.jetbrains, air } };
+        }
+        return [{ ...message, params: { ...message.params, update } }];
       }
     }
     return [message];
+  }
+  // An update of a call without the piece of output it carries, which joins what the call has printed; null when it said nothing
+  // else. The call's end takes back the content that output stood in, for its full output (`rawOutput`) to be shown: also when
+  // this process does not know of any said, as the session may have been closed and loaded since.
+  output(sessionId, { _meta, ...update }) {
+    const { terminal_output_delta: delta, ...meta } = _meta ?? {}, { toolCallId } = update;
+    if (_meta && (!delta || Object.keys(meta).length)) update._meta = meta;
+    if (CALL_END.has(update.status)) {
+      const said = this.outputs.end(sessionId, toolCallId);
+      return update.content === undefined && (said || string(update.rawOutput?.formatted_output)) ? { ...update, content: [] } : update;
+    }
+    if (delta && !this.stopping) this.outputs.append(sessionId, toolCallId, delta.data);
+    return delta && Object.keys(update).length === 2 ? null : update;
   }
   finishSleeps(sessionId, state) {
     const pending = this.sleeps.get(sessionId) ?? [];
