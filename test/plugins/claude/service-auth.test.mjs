@@ -42,7 +42,6 @@ async function anthropic(t) {
 
 test('the real Claude Code identifies as Coda and sends the service only its own credentials', { timeout: 120_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'coda-claude-service-auth-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
   const config = join(root, 'config'), cwd = join(root, 'cwd');
   await mkdir(config); await mkdir(cwd);
   // The machine's settings: a key of its own, and a helper that gives another.
@@ -55,6 +54,8 @@ test('the real Claude Code identifies as Coda and sends the service only its own
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': ['magpie/anthropic'] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ 'magpie/anthropic': { plugin: 'magpie', title: 'Magpie · Anthropic', api: 'anthropic-messages', url: `${at}/service` } }) } });
   t.after(() => session.close());
+  // Hooks run in this order, and one that throws drops the rest: Claude Code goes first, and may still write for a moment.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   await session.open({ cwd, mcpServers: [] });
   await session.configure('model', 'magpie/anthropic/fake/alpha');
   const { usage, ...ended } = await session.prompt({ prompt: [{ type: 'text', text: 'hi' }] });

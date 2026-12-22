@@ -23,7 +23,10 @@ import { activate, deactivate } from '../../../plugins/claude/friend-runtime.mjs
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { resolveFrom } from '../plugin.mjs';
 
-const layerMessage = async (manifest, signal, env) => (await layerUnready([candidate(manifest)], signal, env)).message;
+// The Mac lender's way, whatever runs the tests: linux-native.test.mjs has the Linux one.
+const mac = { linux: false };
+const onMac = t => t.mock.property(process, 'platform', 'darwin');
+const layerMessage = async (manifest, signal, env) => (await layerUnready([candidate(manifest)], signal, env, undefined, mac)).message;
 const PROVIDER = 'coda.workspace-files';
 const TRANSPARENT = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace', 'transparent-stdio'];
 
@@ -124,7 +127,7 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   env: { PATH: '/usr/bin', HOME: home, TMPDIR: join(dir, 'claude-tmp'), PWD: join(dir, 'claude-private', 'workspace'), USER: 'lender',
     CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_CODE_TMPDIR: join(dir, 'claude-tmp'), CLAUDE_SECURESTORAGE_CONFIG_DIR: '/Users/lender/.claude',
     CLAUDE_CODE_ENTRYPOINT: 'coda', ANTHROPIC_API_KEY: 'sk-ant-fake', ANTHROPIC_BASE_URL: 'http://localhost:4200', CODA_TOKEN: 'secret',
-    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo', LANG: 'zh_CN.UTF-8' } }, home);
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false', SHELL: '/bin/bash', TZ: 'Asia/Tokyo', LANG: 'zh_CN.UTF-8' } }, home, mac);
   assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio']);
   assert.equal(descriptor.harness.source, command);
   assert.equal(descriptor.harness.jit, true);
@@ -146,7 +149,7 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
 test('only native login grants security and the fallback file, under the guest identity', async () => {
   const home = await scratch(), env = { HOME: home, USER: 'lender', CLAUDE_CONFIG_DIR: join(home, '.claude'),
     CLAUDE_SECURESTORAGE_CONFIG_DIR: '/storage' };
-  const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home);
+  const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home, mac);
   const descriptor = describe(env);
   assert.deepEqual(descriptor.requires, ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback']);
   assert.deepEqual(descriptor.exec.rules, [{ path: '/usr/bin/security', action: 'provider' }]);
@@ -233,12 +236,13 @@ test('Nocturne is ready only with the pinned artifacts and a runner that speaks 
   assert.equal(await layerMessage((await fakeRelease(t, TRANSPARENT, '/')).manifest, undefined, {}), undefined);
   // The released 1.1.0 has no transparent-stdio.
   assert.equal(await layerMessage((await fakeRelease(t, TRANSPARENT.slice(0, -1), '/')).manifest), '出借端 Nocturne 缺少 transparent-stdio');
-  assert.equal((await layerUnready([mcp])).code, 'provider-missing');
+  assert.equal((await layerUnready([mcp], undefined, {}, undefined, mac)).code, 'provider-missing');
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/');
   assert.equal(await layerMessage({ ...manifest, sha256: '0'.repeat(64) }), '出借运行器制品清单摘要不符');
 });
 
 test('enabled sandbox failures block Claude catalog and new sessions without exposing provider messages', async t => {
+  onMac(t);
   const state = await scratch();
   const host = createMockCoda({ plugin: { id: 'claude', state } });
   t.after(async () => { await deactivate(); await host.close(); });
@@ -282,6 +286,7 @@ for (const [name, app, reason, probe] of [
   ['covered with gaps', covered, /核对 Claude 导入失败/, { report: { counts: { uncovered: 2 } } }],
   ['build error', { sha256, status: 'error' }, /核对 Claude 导入失败/],
 ]) test(`Claude import coverage: ${name} determines the session route and catalog reason`, async t => {
+  onMac(t);
   const { manifest } = await fakeRelease(t, TRANSPARENT, '/', app, probe);
   const state = await scratch();
   t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
@@ -423,9 +428,9 @@ async function lent(t, { directory, release, endpoint, server, root, stderr }) {
   const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50,
     borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
-      layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp], signal, env, binding),
+      layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp], signal, env, binding, mac),
         spawn: (launch, onRunning) => lendProcess(launch, { manifest: release.manifest, callback: 'http://127.0.0.1:9/callback',
-          home: layout.env.HOME, onRunning, stderr }) } } });
+          home: layout.env.HOME, onRunning, stderr, ...mac }) } } });
   session.client = { notify: async () => {} };
   t.after(() => session.close());
   return { session, layout };

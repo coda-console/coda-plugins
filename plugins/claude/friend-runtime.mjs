@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { layerUnready } from './agent/layer.mjs';
+import { forgetSandbox, linuxNative } from './agent/linux.mjs';
 
 const KIND = 'claude/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -32,8 +33,11 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
-export async function activate(coda) {
+// `systemRunner`: forgetSandbox's, for tests.
+export async function activate(coda, { systemRunner } = {}) {
   const sessions = new Map();
+  // Core's last sandbox snapshot.
+  let sandboxes = [];
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
   const installed = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
@@ -107,6 +111,7 @@ export async function activate(coda) {
       if (error.code !== 'ENOENT') throw error;
     });
     if (!exists) return;
+    if (linuxNative()) await forgetSandbox(directory, sandboxes, systemRunner).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
     // Forget pre-upgrade SDK history first. The private layout is entirely inside directory.
     const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
     child.stdout.resume();
@@ -130,7 +135,10 @@ export async function activate(coda) {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
     discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
-    probeLayer: (candidates, signal) => layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state }),
+    probeLayer(candidates, signal) {
+      sandboxes = candidates;
+      return layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state });
+    },
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };
   return runtime;

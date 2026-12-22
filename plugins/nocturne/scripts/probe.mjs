@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -40,6 +40,7 @@ async function verify(root, item, packageJson) {
   check(verified.has('nocturne') && verified.has('nocturne-lend') && verified.get('nocturne') !== verified.get('nocturne-lend'));
   return {
     runner: verified.get('nocturne-lend'), harnesses: release.harnesses,
+    binaries: files.filter(({ name }) => name === 'nocturne' || name === 'nocturne-lend'),
     artifact: { manifest, version: item.version, manifestSha256: item.manifestSha256, package: item.package },
   };
 }
@@ -83,7 +84,34 @@ async function checkSetup(runner) {
   }
 }
 
-export async function probe(pluginRoot, platform) {
+// 系统服务只运行受保护目录里的制品，预检也只执行那一份：先确认它与插件已核验的清单一致。
+// root 属主不在这里判断，由 nocturne-lend init --check 自己核验。
+async function checkProtected(root, { manifestSha256 }, binaries) {
+  const invalid = message => ({ needsSetup: false, reasonCode: 'artifact-invalid', message });
+  const pending = message => ({ needsSetup: true, reasonCode: 'sandbox-unavailable', message });
+  try {
+    for (const name of ['', 'manifest.json', 'nocturne', 'nocturne-lend']) {
+      const stat = await lstat(join(root, name));
+      if (!(name ? stat.isFile() : stat.isDirectory()) || stat.mode & 0o022
+        || (name.startsWith('nocturne') && !(stat.mode & 0o111)))
+        return invalid('受保护目录 /usr/lib/coda/nocturne 制品权限或类型无效');
+    }
+    if (digest(await readFile(join(root, 'manifest.json'))) !== manifestSha256)
+      return pending('受保护目录 /usr/lib/coda/nocturne 的制品版本与当前插件不一致，请更新并重新执行 init');
+    for (const { name, size, sha256 } of binaries) {
+      const data = await readFile(join(root, name));
+      if (data.length !== size || digest(data) !== sha256)
+        return invalid('受保护目录 /usr/lib/coda/nocturne 制品校验失败');
+    }
+  } catch (error) {
+    return ['ENOENT', 'ENOTDIR'].includes(error.code)
+      ? pending('本机尚未在 /usr/lib/coda/nocturne 安装受保护 Nocturne 制品')
+      : invalid('受保护目录 /usr/lib/coda/nocturne 制品权限或类型无效');
+  }
+  return checkSetup(join(root, 'nocturne-lend'));
+}
+
+export async function probe(pluginRoot, platform, { protectedRoot = '/usr/lib/coda/nocturne' } = {}) {
   let verified;
   try {
     const root = await realpath(pluginRoot);
@@ -100,7 +128,7 @@ export async function probe(pluginRoot, platform) {
     return { reasonCode: 'artifact-invalid', message: 'Nocturne 制品校验失败' };
   }
 
-  const { runner, artifact, harnesses } = verified;
+  const { runner, binaries, artifact, harnesses } = verified;
   try {
     const { stdout } = await run(runner, ['version', '--json'], { timeout: 20_000 });
     const version = JSON.parse(stdout);
@@ -110,7 +138,7 @@ export async function probe(pluginRoot, platform) {
     const result = { artifact, version, features, harnesses: version.harnesses ?? version.harness ?? harnesses };
     if (!version.protocols.includes('lend@1'))
       return { ...result, reasonCode: 'protocol-mismatch', message: 'Nocturne 运行器不支持 lend@1' };
-    if (platform.startsWith('linux/')) Object.assign(result, await checkSetup(runner));
+    if (platform.startsWith('linux/')) Object.assign(result, await checkProtected(protectedRoot, artifact, binaries));
     return result;
   } catch {
     return { artifact, harnesses, reasonCode: 'probe-failed', message: 'Nocturne 运行器探测失败' };
