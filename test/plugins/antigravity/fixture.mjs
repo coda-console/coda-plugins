@@ -12,7 +12,9 @@
 // model set anew goes back to its default level), and a set is answered with them as they now are. A `session/prompt` is answered
 // `end_turn` (or its params' `stopReason`) with the model and thinking level it ran under (`config`), after it has appended the steps of
 // FAKE_AGY_TURN ({file, steps, files, updates, error}) to the transcript file, and written the JSON of `files` (path -> value); an item of `updates` with a
-// `method` is sent as that message of its own (a request to the client, say), and `error` answers the prompt with that JSON-RPC error. `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
+// `method` is sent as that message of its own (a request to the client, say), and `error` answers the prompt with that JSON-RPC error. A list of
+// turns is one for each prompt in order, the last for those after it; `result` is added to the answer, `hold` has the prompt wait for `session/cancel` and
+// answer then (`cancelled`, unless `result` or `error` says otherwise), `exit` has agy end with that code instead of answering. FAKE_AGY_PROMPTS is a file that gains each prompt as it was sent. `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
 // line on the standard error), a line `models` in FAKE_AGY_LOG_MODELS each time; FAKE_AGY_MODELS_FAIL has it fail.
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -70,6 +72,8 @@ const models = new Map();
 const thoughts = new Map();
 const asking = new Map();
 const refusing = new Set();
+const held = new Map(); // session -> the answer of the prompt that waits for session/cancel
+let prompted = 0;
 if (process.env.FAKE_AGY_EXIT_DELAY) process.on('SIGTERM', () => {});
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const announce = (sessionId, modeId) => { modes.set(sessionId, modeId); send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: modeId } } }); };
@@ -91,6 +95,7 @@ const sessionResult = (m, sessionId) => {
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
   if (!m.method && asking.has(m.id)) { send({ id: asking.get(m.id), result: { answered: m.result } }); asking.delete(m.id); return; }
+  if (m.method === 'session/cancel' && held.has(m.params.sessionId)) { send(held.get(m.params.sessionId)); held.delete(m.params.sessionId); }
   if (!('id' in m)) return;
   const sessionId = m.params?.sessionId;
   if (m.method === 'initialize') {
@@ -127,10 +132,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ id: m.id, result: { configOptions: configOptions(sessionId) } });
   }
   else if (m.method === 'session/prompt') {
-    let error;
-    if (process.env.FAKE_AGY_TURN) { const { file, steps = [], files = {}, updates = [], ...turn } = JSON.parse(process.env.FAKE_AGY_TURN); error = turn.error; for (const update of updates) send(update.method ? update : { method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } }
+    let error, result;
+    if (process.env.FAKE_AGY_PROMPTS) appendFileSync(process.env.FAKE_AGY_PROMPTS, `${line}\n`);
+    if (process.env.FAKE_AGY_TURN) { const turns = [JSON.parse(process.env.FAKE_AGY_TURN)].flat(); const { file, steps = [], files = {}, updates = [], ...turn } = turns[Math.min(prompted++, turns.length - 1)]; ({ error, result } = turn); for (const update of updates) send(update.method ? update : { method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } if (turn.hold) { held.set(sessionId, { id: m.id, ...(error ? { error } : { result: { stopReason: 'cancelled', ...result } }) }); return; } if (turn.exit !== undefined) { process.stdout.write('', () => process.exit(turn.exit)); return; } }
     const { model, thought } = current(sessionId);
-    send({ id: m.id, ...(error ? { error } : { result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn', config: { model, thought_level: thought } } }) });
+    send({ id: m.id, ...(error ? { error } : { result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn', config: { model, thought_level: thought }, ...result } }) });
   }
   else if (m.method === 'session/close') { note('close'); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/refuse') { refusing.add(sessionId); send({ id: m.id, result: {} }); }

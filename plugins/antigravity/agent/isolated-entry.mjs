@@ -51,11 +51,14 @@ const located = await selectLayer(candidates, adapter.descriptor, stop.signal, {
 // agy may finish normally after a failed refresh save. Report it on that ACP reply once.
 const pending = new Map();
 function track({ method, id, params }) {
+  turns.heard({ method, id, params });
   if (opening.includes(method) || method === 'session/prompt') pending.set(id, method);
   if (method === 'session/prompt') flush.push(...turns.begin(id, params?.sessionId));
 }
-// Upstream error notices are told as the turn's error, as the other entries do. The guest's transcript is out of reach, so only the notice counts.
-const turns = new Turns();
+// Upstream error notices are told as the turn's error, and a turn that stops at a colon is gone on with, as the ordinary entry does. The guest's
+// transcript is out of reach, so only what ACP says counts.
+const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
+const turns = new Turns({ input: () => !fault && input.writable ? input : null });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
 let runtime;
 const output = new PassThrough();
@@ -84,14 +87,18 @@ function attach(message, diagnostics) {
 async function* replies() {
   try { yield* screening(); } finally { turns.clear(); }
 }
+async function* lines() {
+  yield* createInterface({ input: output });
+  yield* turns.settle().map(message => JSON.stringify(message));
+}
 async function* screening() {
-  for await (let line of createInterface({ input: output })) {
+  for await (let line of lines()) {
     const message = line.trim() && JSON.parse(line);
-    const kind = message.method ? undefined : pending.get(message.id);
     yield* flush.splice(0).map(held => JSON.stringify(held) + '\n');
     const screened = turns.screen(message);
     for (const held of screened.before) yield JSON.stringify(held) + '\n';
     if (!screened.keep) continue;
+    const kind = message.method ? undefined : pending.get(message.id); // by Coda's id, which Turns puts back
     if (!message.method && opening.includes(kind) && message.result && !fault) {
       try { await replaceCredentialFile(bindingFile, JSON.stringify(located.identity), stop.signal); }
       catch { fault = '无法保存会话沙箱绑定'; }
@@ -141,8 +148,8 @@ async function* requests() {
   }
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
-  output, input: Readable.from(requests(), { objectMode: false }),
-  onRuntime: handle => { runtime = handle; },
+  output, input,
+  onRuntime: handle => { runtime = handle; Readable.from(requests(), { objectMode: false }).pipe(input); },
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;
     instructions = projectInstructions(projectEnvironment);
