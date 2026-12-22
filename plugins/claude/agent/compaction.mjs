@@ -9,19 +9,24 @@ export class CacheUse {
     this.now = now;
     // The last request of the main thread, that of the last turn's, and the last compaction.
     this.cache = null; this.context = null; this.lastRequest = null; this.turn = null; this.compactedAt = null;
+    // What the last request's response has said of its input so far.
+    this.input = {};
   }
   // A main-thread request: its cache is kept from now.
-  requested() { this.lastRequest = this.now(); }
+  requested() { this.lastRequest = this.now(); this.input = {}; }
   // A main-thread response's usage: the context it carried, and how long what it wrote to the cache lasts. One that wrote
   // nothing says nothing of that; one that wrote any for five minutes has that much gone in five.
   used(usage) {
     if (!usage) return;
-    const context = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+    for (const field of ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) this.input[field] = usage[field] ?? this.input[field] ?? 0;
+    const context = Object.values(this.input).reduce((sum, tokens) => sum + tokens);
     if (context) this.context = context;
     const written = usage.cache_creation ?? {};
     if (written.ephemeral_5m_input_tokens) this.cache = 'PT5M';
     else if (written.ephemeral_1h_input_tokens) this.cache = 'PT1H';
   }
+  // A service's response ended, with the counts it corrects: what it has not said by now is not known, nor what an earlier one said.
+  answered(usage) { this.context = null; this.used(usage ?? {}); }
   // Another query of the session (another model, another service): what its cache is is not known until it answers.
   restarted() { this.cache = null; }
   // The session compacted, by Claude Code, by /compact or as asked: its context is what the summary left.

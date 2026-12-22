@@ -1171,7 +1171,7 @@ export class ClaudeSession {
       block.sent += said.length; this.chunk(sessionId, block.type, apiId, said);
     } else if (event.type === 'message_delta' && !parent && this.serviceModel) {
       // A service may count only once it has answered: the response's start, which its complete form repeats, then says none or a guess.
-      this.cacheUse.used(event.usage);
+      this.cacheUse.answered(event.usage);
     }
   }
   assistant(m, parent) {

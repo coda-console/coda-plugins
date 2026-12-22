@@ -1354,6 +1354,10 @@ test('a service that counts a response only at its end has that count told, turn
   assert.deepEqual(await turn(none, { input_tokens: 32445, cache_read_input_tokens: 768, output_tokens: 2 }), [33213, 1000000, 33213]);
   assert.deepEqual(await turn(none, { input_tokens: 230, cache_read_input_tokens: 33024, output_tokens: 2 }), [33254, 1000000, 33254]);
   assert.deepEqual(await turn({ input_tokens: 4 }, { input_tokens: 57 }), [57, 1000000, 57], 'the start\'s was a guess');
+  assert.deepEqual(await turn({ input_tokens: 200, cache_read_input_tokens: 160000 }, { input_tokens: 230, cache_read_input_tokens: null, output_tokens: 2 }),
+    [160230, 1000000, 160230], 'the end corrects only what it says');
+  assert.deepEqual(await turn({ input_tokens: 100 }, { output_tokens: 2 }), [100, 1000000, 100], 'the start\'s holds where the end says none');
+  assert.deepEqual(await turn(none, { output_tokens: 2 }), [0, 0, undefined], 'an earlier turn\'s is not this one\'s');
   await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'other-model' });
   assert.equal((await turn({ input_tokens: 100 }, { input_tokens: 900 }))[0], 100);
 });
