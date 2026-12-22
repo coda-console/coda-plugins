@@ -201,7 +201,28 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
   if (!version.protocols.includes(descriptor.schema)) return compatibility('protocol-mismatch', short);
   const missing = descriptor.requires.filter(feature => !version.features.includes(feature));
   if (missing.length) return compatibility('feature-missing', short, missing);
-  return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root') };
+  return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root'),
+    runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats') };
+}
+
+// Runtime diagnostics are sanitized here and nowhere else: only values that fit these shapes ever leave the lend.
+const VERSION = /^[0-9A-Za-z._+-]{1,40}$/;
+const versionLabel = ({ version, commit }) => [version, typeof commit === 'string' ? commit.slice(0, 12) : commit]
+  .find(value => typeof value === 'string' && VERSION.test(value));
+const COUNTERS = ['tcpLimit', 'dialTimeout', 'dialFailed', 'tcpReadError', 'tcpWriteError', 'tcpRestoreReset', 'dnsNameLimit'];
+const BUCKETS = ['0', '<64KiB', '64KiB-1MiB', '1MiB-16MiB', '16MiB-128MiB', '>=128MiB'];
+const counter = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000;
+
+// Null unless every field of the generation's network counters is as expected.
+function networkStats(network) {
+  if (network?.scope !== 'generation' || !COUNTERS.every(key => counter(network[key]))
+    || !['rxBytesBucket', 'txBytesBucket'].every(key => BUCKETS.includes(network[key]))) return null;
+  return Object.fromEntries(['scope', ...COUNTERS, 'rxBytesBucket', 'txBytesBucket'].map(key => [key, network[key]]));
+}
+
+function generationMeta({ engine, generation, restored }) {
+  return { engine: ['hardware', 'software'].includes(engine) ? engine : undefined,
+    generation: counter(generation) ? generation : undefined, restored: typeof restored === 'boolean' ? restored : undefined };
 }
 
 // Observe both directions without re-encoding ACP. Request ids are scoped to the sender.
@@ -274,15 +295,16 @@ async function answer({ method, params }, adapter, frames, signal, directory, st
 
 // Catalog discovery and publication remain with the plugin. Only message is public, never detail or stderr.
 export async function runLend(adapter, { manifest, located, directory, callback, input = process.stdin, output = process.stdout,
-  stderr = process.stderr, signal, onReadiness, onState, onLog }) {
-  let readiness, current, running = false;
+  stderr = process.stderr, signal, onReadiness, onState, onLog, onRuntime }) {
+  let readiness, current, running = false, generation = {}, sampleId = 0;
+  const samples = new Map();
   function report({ installed, credentials = 'error', message, detail }) {
     if (detail) onLog?.({ level: 'error', message: detail });
     readiness = { installed, published: true, credentials: { state: credentials },
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message, projectRoot } = located ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
+  const { binary, message, projectRoot, runnerVersion, supportsNetStats } = located ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
     report({ installed: false, message });
@@ -306,15 +328,33 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   lines.on('error', () => requests.abort());
   lines.on('line', async line => {
     const rpc = JSON.parse(line);
-    if (rpc.id != null && !requests.signal.aborted) {
+    if (rpc.id != null && !rpc.method) samples.get(rpc.id)?.(rpc.error ? null : networkStats(rpc.result?.network));
+    else if (rpc.id != null && !requests.signal.aborted) {
       const reply = await answer(rpc, adapter, frames, requests.signal, directory, current);
       if (channel.writable) channel.write(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, ...reply }) + '\n');
     } else if (rpc.method === 'readiness') report(rpc.params);
     else if (rpc.method === 'state') {
       current = rpc.params;
-      if (current.phase === 'running') running = true;
+      if (current.phase === 'running') {
+        running = true;
+        generation = generationMeta(current);
+      }
       onState?.(current);
     } else if (rpc.method === 'log') onLog?.(rpc.params);
+  });
+  // The only question the plugin asks the runner. Anything but a clean, quick answer is null: it must never hold up a reply.
+  onRuntime?.({
+    info: () => ({ ...(runnerVersion && { runnerVersion }), ...generation }),
+    sampleNetworkStats: () => !supportsNetStats || current?.phase !== 'running' || !channel.writable || requests.signal.aborted
+      ? Promise.resolve(null)
+      : new Promise(resolve => {
+        const id = ++sampleId;
+        const done = value => { clearTimeout(timer); samples.delete(id); resolve(value); };
+        const timer = setTimeout(done, 200, null);
+        samples.set(id, done);
+        try { channel.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'network.stats', params: {} }) + '\n', error => error && done(null)); }
+        catch { done(null); }
+      }),
   });
   const { descriptor } = adapter;
   description.end(JSON.stringify(projectRoot

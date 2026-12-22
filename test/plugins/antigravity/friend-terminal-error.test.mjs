@@ -39,3 +39,27 @@ test('Turns: a notice when no prompt of the session runs is passed on; the answe
   given.clear();
   assert.equal(closed, 0);
 });
+
+test('Turns: the network sentence of a running prompt becomes a plain -32603 of the turn, not a service failure', () => {
+  const NETWORK = 'There was a network issue connecting to the server, please try again.';
+  for (const text of [NETWORK, `⚠ ${NETWORK}`, `\n⚠ ${NETWORK}\n`]) {
+    const warned = [];
+    const turns = new Turns({ warn: (kind, line) => warned.push([kind, line]) });
+    turns.begin(1, 's');
+    const message = { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: chunk(text) } };
+    assert.deepEqual(turns.screen(message), { before: [], keep: false });
+    const answer = { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } };
+    assert.deepEqual(turns.screen(answer), { before: [], keep: true });
+    assert.equal(answer.result, undefined);
+    assert.deepEqual(answer.error, { code: -32603, message: NETWORK });
+    assert.deepEqual(warned, [['held', NETWORK]]);
+  }
+  // A longer reply that merely contains the sentence is the answer and is let through.
+  const turns = new Turns({ warn() {} });
+  turns.begin(1, 's');
+  const quoting = { jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: chunk(`It said "${NETWORK}"`) } };
+  assert.deepEqual(turns.screen(quoting), { before: [], keep: true });
+  const answer = { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } };
+  turns.screen(answer);
+  assert.equal(answer.error, undefined);
+});

@@ -160,3 +160,34 @@ test('a turn that does not end with end_turn lets the chunk through: cancelled a
   assert.deepEqual([failed.error.code, failed.error.message], [-32000, 'boom']);
   assert.deepEqual(broken.seen(), []);
 });
+
+const NETWORK = 'There was a network issue connecting to the server, please try again.';
+
+test('the network sentence without a status code is told from a message that is exactly that sentence, with or without the warning sign', () => {
+  const message = text => ({ method: 'session/update', params: { sessionId: 's', update: chunk(text) } });
+  for (const text of [NETWORK, `⚠ ${NETWORK}`, `\n⚠ ${NETWORK}\n`, `⚠${NETWORK}`]) assert.equal(terminalErrorNotice(message(text)), NETWORK, JSON.stringify(text));
+  for (const text of [`${NETWORK} Retrying.`, `⚠ ${NETWORK}\nmore`, `before\n⚠ ${NETWORK}`, `He wrote: ${NETWORK}`, `"${NETWORK}"`, `⚠ ${NETWORK.slice(0, -1)}`,
+    `⚠ ⚠ ${NETWORK}`, NETWORK.toUpperCase()]) assert.equal(terminalErrorNotice(message(text)), null, JSON.stringify(text));
+  const failed = failedError(NETWORK, { server: serverNotice(NETWORK) });
+  assert.deepEqual(failed, { code: -32603, message: NETWORK }, 'an ordinary failure: no service_unavailable, so nothing waits and retries');
+});
+
+test('the network sentence after a completed tool is a plain error at once; the earlier text and the tool stay', async t => {
+  const { prompt, seen, p } = await turn(t, [chunk('Looking.'), tool('tool_call', 'in_progress'), tool('tool_call_update', 'completed'), notice(NETWORK)]);
+  const { result, error } = await prompt();
+  assert.equal(result, undefined);
+  assert.deepEqual([error.code, error.message, error.data], [-32603, NETWORK, undefined]);
+  assert.deepEqual(seen(), ['text:Looking.', 'tool_call:in_progress', 'tool_call_update:completed']);
+  await stderr(p, /network issue/);
+});
+
+test('the network sentence quoted in a longer answer, or followed by more, is the answer', async t => {
+  for (const text of [`The upstream said "${NETWORK}"`, `⚠ ${NETWORK}\nsecond line`]) {
+    const { prompt, seen } = await turn(t, [chunk(text)]);
+    assert.equal((await prompt()).result.stopReason, 'end_turn', JSON.stringify(text));
+    assert.deepEqual(seen(), [`text:${text}`]);
+  }
+  const later = await turn(t, [chunk(`⚠ ${NETWORK}`), chunk('The answer.')]);
+  assert.equal((await later.prompt()).result.stopReason, 'end_turn');
+  assert.deepEqual(later.seen(), [`text:⚠ ${NETWORK}`, 'text:The answer.']);
+});
