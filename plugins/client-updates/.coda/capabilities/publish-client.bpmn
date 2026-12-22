@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:coda="https://coda.pub/schema/bpmn/1.0" id="publish-client-definitions" targetNamespace="https://coda.pub/plugins/client-updates">
+  <process id="publish-client" name="发布 Mac 预览版" isExecutable="true">
+    <extensionElements>
+      <coda:input name="key" required="true" description="本机构建缓存键" />
+      <coda:input name="version" required="true" description="版本号" />
+      <coda:input name="build" required="true" description="原始构建号" />
+      <coda:input name="commit" required="true" description="构建提交" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-check" sourceRef="start" targetRef="check" />
+    <serviceTask id="check" name="核对发布权限" coda:action="check-setting">
+      <extensionElements><coda:param name="plugin" value="client-updates" /></extensionElements>
+    </serviceTask>
+    <sequenceFlow id="to-checked" sourceRef="check" targetRef="checked" />
+    <exclusiveGateway id="checked" default="deny" />
+    <sequenceFlow id="deny" sourceRef="checked" targetRef="refused" />
+    <endEvent id="refused" name="发布权限检查未通过，原因见流程状态" coda:status="发布被拒：{{check.reason}}"><errorEventDefinition /></endEvent>
+    <sequenceFlow id="allow" sourceRef="checked" targetRef="publish">
+      <conditionExpression xsi:type="tFormalExpression">=check.result = "current"</conditionExpression>
+    </sequenceFlow>
+    <scriptTask id="publish" name="核对签名并发布" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
+      <extensionElements>
+        <coda:env name="PAYLOAD" value="={ key: inputs.key, version: inputs.version, build: inputs.build, commit: inputs.commit }" />
+        <coda:output name="sequence" />
+        <coda:output name="sha256" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/step.mjs" publish</script>
+    </scriptTask>
+    <sequenceFlow id="published" sourceRef="publish" targetRef="end" />
+    <endEvent id="end"><extensionElements>
+      <coda:output name="sequence" value="=publish.sequence" />
+      <coda:output name="sha256" value="=publish.sha256" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>
