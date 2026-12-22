@@ -111,8 +111,12 @@ export function nocturneProblems(dir = join(PLUGINS, 'nocturne')) {
   for (const file of ['artifacts.json', 'main.mjs', 'npm-shrinkwrap.json', 'scripts']) {
     if (!manifest.files?.includes(file)) problems.push(`plugins/nocturne/package.json：files 须含 ${file}`);
   }
-  if (manifest.dependencies !== undefined || ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities']
+  if (manifest.dependencies !== undefined || ['records', 'commands', 'protocols', 'resolve', 'friendCapabilities']
     .some(field => manifest.contributes?.[field] !== undefined)) problems.push('plugins/nocturne/package.json：带有不允许的插件能力');
+  // 设置只有 Linux 本机放行一项，须默认关闭。
+  const settings = manifest.contributes?.configuration?.properties ?? {}, linuxEnabled = settings['nocturne.linuxEnabled'];
+  if (Object.keys(settings).length !== 1 || linuxEnabled?.type !== 'boolean' || linuxEnabled.default !== false)
+    problems.push('plugins/nocturne/package.json：设置只能是默认关闭的布尔项 nocturne.linuxEnabled');
 
   let packageLock;
   for (const file of ['package-lock.json', 'npm-shrinkwrap.json']) {

@@ -258,8 +258,12 @@ test('Nocturne 模块须随启动维护双协议，平台包精确钉版且与�
     assert.ok(check(m => m.contributes.protocolImplementations = [kind]).includes('缺少 coda/'));
   for (const file of ['main.mjs', 'npm-shrinkwrap.json'])
     assert.ok(check(m => m.files = m.files.filter(name => name !== file)).includes(file));
-  for (const field of ['records', 'commands', 'configuration', 'protocols', 'resolve', 'friendCapabilities'])
+  for (const field of ['records', 'commands', 'protocols', 'resolve', 'friendCapabilities'])
     assert.match(check(m => m.contributes[field] = []), /不允许/);
+  for (const edit of [
+    p => delete p['nocturne.linuxEnabled'], p => p['nocturne.other'] = { type: 'boolean', default: false },
+    p => p['nocturne.linuxEnabled'].default = true, p => p['nocturne.linuxEnabled'].type = 'string',
+  ]) assert.match(check(m => edit(m.contributes.configuration.properties)), /默认关闭的布尔项/);
   assert.match(check(m => m.dependencies = {}), /不允许/);
   assert.match(check(m => m.optionalDependencies.extra = '1.0.0'), /只能是/);
   assert.match(check(a => a.schema = 'invalid', 'artifacts.json'), /schema/);

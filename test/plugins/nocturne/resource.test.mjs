@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import sandbox from '@coda-console/protocol/schemas/protocol/v1/agent-sandbox.json' with { type: 'json' };
 import resource from '@coda-console/protocol/schemas/protocol/v1/resource.json' with { type: 'json' };
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -15,6 +16,7 @@ const act = { action: 'recheck', args: {} };
 
 const initCheck = (setupRequirements, reasonCode) => ({ schema: 'nocturne-lend-init-check@1', setupRequirements, reasonCode });
 const optional = { item: 'hidepid', state: 'missing' };
+const enable = value => ({ 'nocturne.linuxEnabled': value });
 const complete = initCheck([{ item: 'dedicated-uid', state: 'present' }, optional]);
 
 // 在不同 CI 机器上都走一遍正式开放平台和未开放平台的启动默认值。
@@ -27,7 +29,7 @@ async function load(platform) {
   } finally { set(os, arch); }
 }
 
-function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false } = {}) {
+function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false, settings } = {}) {
   const temp = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const name = platform === linux ? '@coda-console/nocturne-linux-x64' : pkg;
@@ -35,6 +37,7 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   const checkFile = join(temp, 'init.json');
   write(checkFile, init);
   const root = join(temp, 'plugin'), dir = join(root, 'node_modules', name), log = join(temp, 'calls');
+  const protectedRoot = join(temp, 'protected');
   mkdirSync(dir, { recursive: true });
   write(join(root, 'package.json'), { name: '@coda-console/nocturne' });
   write(join(dir, 'package.json'), { name, version: packageVersion });
@@ -45,16 +48,21 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
       "version --json") printf '%s\\n' '${JSON.stringify(output)}' ;;
       *) exit 1 ;;
     esac`;
-    const data = `#!/bin/sh\necho "${name} $*" >> "${log}"\n${body}\n`;
+    // 平台包和受保护目录里是同一份程序，按所在目录分清调用的是哪一份。
+    const data = `#!/bin/sh\ncase "$0" in "${protectedRoot}"/*) echo "protected/${name} $*";; *) echo "${name} $*";; esac >> "${log}"\n${body}\n`;
     writeFileSync(join(dir, name), data, { mode: 0o755 });
     return { name, path: name, size: Buffer.byteLength(data), sha256: digest(data) };
   });
   const manifest = { schema: 'nocturne-release@1', artifacts: files, harnesses: { antigravity: true, claude: false } };
   release?.(manifest);
   write(join(dir, 'manifest.json'), manifest);
+  // cpSync 新建目录按 umask，可能组可写。
+  cpSync(dir, protectedRoot, { recursive: true });
+  chmodSync(protectedRoot, 0o755);
+  chmodSync(join(protectedRoot, 'manifest.json'), 0o644);
   const item = { package: name, version: packageVersion, manifestSha256: digest(readFileSync(join(dir, 'manifest.json'))) };
   write(join(root, 'artifacts.json'), { schema: 'nocturne-artifacts@1', platforms: unsupported ? {} : { [platform]: item } });
-  const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource] });
+  const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource], settings });
   t.after(() => host.close());
   const get = async kind => {
     const entries = await host.coda.list(kind);
@@ -63,8 +71,12 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
     return entries[0];
   };
   return {
-    host, root, dir, log, temp, item, checkFile,
-    start: async () => (await load(platform)).activate(host.coda),
+    host, root, dir, log, temp, item, checkFile, protectedRoot,
+    start: async () => {
+      const plugin = await load(platform);
+      t.after(() => plugin.deactivate());
+      await plugin.activate(host.coda, { protectedRoot });
+    },
     sandbox: () => get(sandbox.name), resource: () => get(resource.name),
     async call(protocol, input, caller) {
       const { id } = await get(protocol.name);
@@ -111,14 +123,14 @@ test('Linux 默认不放行，兼容 files，特性过滤去重后最多 64 个'
   assert.equal((await f.resource()).spec.resources[0].values.at(-2).value, '未知');
 });
 
-test('Linux 初始化冲突优先于默认未放行，复检保留放行位和可选项', async t => {
+test('Linux 初始化冲突优先于默认未放行，复检保持设置值和可选项', async t => {
   const setupRequirements = [
     optional, { item: 'dedicated-uid', state: 'missing' }, { item: 'cgroup-v2-delegation', state: 'conflict' },
     ...['apparmor-profile', 'fuse', 'service-unit'].map(item => ({ item, state: 'present' })),
   ];
   const f = fixture(t, { platform: linux, init: initCheck(setupRequirements, 'not-enabled') });
   await f.start();
-  const { id, status } = await f.sandbox();
+  const { status } = await f.sandbox();
   assert.equal(status.enabled, false);
   assert.equal(status.state, 'needs-setup');
   assert.equal(status.reasonCode, 'limits-unavailable');
@@ -134,7 +146,8 @@ test('Linux 初始化冲突优先于默认未放行，复检保留放行位和�
 
   write(f.checkFile, complete);
   for (const enabled of [false, true]) {
-    if (enabled) f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = true; });
+    await f.host.setSettings(enable(enabled));
+    await f.host.settled();
     const result = await f.call(sandbox);
     assert.deepEqual(result, (await f.sandbox()).status);
     assert.deepEqual(result, {
@@ -144,7 +157,7 @@ test('Linux 初始化冲突优先于默认未放行，复检保留放行位和�
     });
     assert.equal((await f.resource()).spec.resources[1].values.length, 2);
   }
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nnocturne-lend init --check --json\n'.repeat(3));
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n'.repeat(5));
 });
 
 test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t => {
@@ -166,10 +179,8 @@ test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t =
 });
 
 test('Linux 已放行仍报告冲突，优先用合法原因码，否则按阻塞项映射', async t => {
-  const f = fixture(t, { platform: linux });
+  const f = fixture(t, { platform: linux, settings: enable(true) });
   await f.start();
-  const { id } = await f.sandbox();
-  f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = true; });
   for (const [item, expected, reason = 'unknown'] of [
     ['fuse', 'userns-unavailable', 'userns-unavailable'], ['fuse', 'fuse-unavailable'],
     ['cgroup-v2-delegation', 'limits-unavailable'], ['apparmor-profile', 'sandbox-unavailable'],
@@ -205,6 +216,128 @@ for (const [label, options, expected = 'probe-failed'] of [
   assert.doesNotMatch(status.message, /private-detail/);
   assert.ok(!('setupRequirements' in status));
   assert.equal((await f.resource()).spec.resources.length, 1);
+});
+
+test('Linux 放行只由本机设置决定，随改随刷新，不沿用记录里的旧放行位', async t => {
+  const f = fixture(t, { platform: linux });
+  await f.start();
+  const { id, status: { enabled, reasonCode } } = await f.sandbox();
+  assert.deepEqual({ enabled, reasonCode }, { enabled: false, reasonCode: 'not-enabled' });
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n');
+  for (const value of [true, false, 'true']) {
+    await f.host.setSettings(enable(value));
+    await f.host.settled();
+    const { status } = await f.sandbox();
+    const expected = value === true ? { enabled: true, state: 'ready' } : { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' };
+    assert.deepEqual({ enabled: status.enabled, state: status.state, ...(status.reasonCode && { reasonCode: status.reasonCode }) }, expected);
+    f.host.amend(sandbox.name, id, (_, record) => { record.status.enabled = value !== true; });
+    assert.equal((await f.call(sandbox)).enabled, value === true);
+  }
+});
+
+test('激活期间改动设置排在首轮之后生效，停用或再次激活后旧订阅不再触发', async t => {
+  const f = fixture(t, { platform: linux });
+  const { put } = f.host.coda;
+  let changing;
+  f.host.coda.put = async (ref, value) => {
+    changing ??= f.host.setSettings(enable(true));
+    return put(ref, value);
+  };
+  await f.start();
+  await changing;
+  await f.host.settled();
+  assert.equal((await f.sandbox()).status.state, 'ready');
+
+  const calls = readFileSync(f.log, 'utf8');
+  await fixture(t, { platform: linux }).start();
+  await f.host.setSettings(enable(false));
+  await f.host.settled();
+  assert.equal(readFileSync(f.log, 'utf8'), calls);
+
+  const g = fixture(t, { platform: linux });
+  await g.start();
+  (await load(linux)).deactivate();
+  await g.host.setSettings(enable(true));
+  await g.host.settled();
+  assert.equal((await g.sandbox()).status.enabled, false);
+});
+
+// 预检程序旁有 .hold 文件时一直挂起。
+const held = { platform: linux, initCommand: 'while [ -e "$0.hold" ]; do sleep 0.02; done; cat "${0%/*}/../init.json"' };
+const probing = async (f, count) => {
+  while (!existsSync(f.log) || readFileSync(f.log, 'utf8').split('init --check').length <= count) await sleep(10);
+};
+
+test('探测挂起期间改动设置，立即按最近结果更新两条记录，探测完成后仍以最新设置为准', async t => {
+  const f = fixture(t, { ...held, settings: enable(true) }), hold = join(f.protectedRoot, 'nocturne-lend.hold');
+  await f.start();
+  const { checkedAt } = (await f.sandbox()).status;
+  writeFileSync(hold, '');
+  const pending = f.call(sandbox);
+  await probing(f, 2);
+  for (const enabled of [false, true, false]) {
+    await f.host.setSettings(enable(enabled));
+    const { status } = await f.sandbox();
+    assert.deepEqual([status.enabled, status.state, status.checkedAt], [enabled, enabled ? 'ready' : 'unavailable', checkedAt]);
+    assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, enabled ? '已就绪' : '本机尚未放行');
+  }
+  assert.equal(readFileSync(f.log, 'utf8').split('init --check').length, 3);
+  rmSync(hold);
+  assert.equal((await pending).enabled, false);
+  await f.host.settled();
+  assert.equal((await f.sandbox()).status.reasonCode, 'not-enabled');
+});
+
+test('首次探测挂起期间改动设置，首次写回即用最新值', async t => {
+  const f = fixture(t, held), hold = join(f.protectedRoot, 'nocturne-lend.hold'), { put } = f.host.coda, written = [];
+  f.host.coda.put = async (ref, value) => {
+    if (ref.kind === sandbox.name) written.push(value.status.enabled);
+    return put(ref, value);
+  };
+  writeFileSync(hold, '');
+  const started = f.start();
+  await probing(f, 1);
+  await f.host.setSettings(enable(true));
+  assert.deepEqual(written, []);
+  rmSync(hold);
+  await started;
+  await f.host.settled();
+  assert.deepEqual(written, [true, true]);
+});
+
+const swap = path => { renameSync(path, path + '.real'); symlinkSync(path + '.real', path); };
+const inside = (name, change) => f => change(join(f.protectedRoot, name));
+const missing = ['needs-setup', 'sandbox-unavailable', /尚未在 \/usr\/lib\/coda\/nocturne 安装/];
+const outdated = ['needs-setup', 'sandbox-unavailable', /版本与当前插件不一致/];
+const unsafe = ['unavailable', 'artifact-invalid', /权限或类型无效/];
+const corrupt = ['unavailable', 'artifact-invalid', /制品校验失败/];
+for (const [label, change, [state, reasonCode, message]] of [
+  ['目录缺失', inside('', path => rmSync(path, { recursive: true })), missing],
+  ...['manifest.json', 'nocturne', 'nocturne-lend'].map(name => [`缺少 ${name}`, inside(name, path => rmSync(path)), missing]),
+  ['清单是旧版', inside('manifest.json', path => writeFileSync(path, ' ', { flag: 'a' })), outdated],
+  ['目录是符号链接', inside('', swap), unsafe],
+  ...['manifest.json', 'nocturne', 'nocturne-lend'].map(name => [`${name} 是符号链接`, inside(name, swap), unsafe]),
+  ['目录位置是普通文件', inside('', path => { rmSync(path, { recursive: true }); writeFileSync(path, ''); }), unsafe],
+  ['清单位置是目录', inside('manifest.json', path => { rmSync(path); mkdirSync(path); }), unsafe],
+  ['目录组可写', inside('', path => chmodSync(path, 0o775)), unsafe],
+  ['清单其他用户可写', inside('manifest.json', path => chmodSync(path, 0o646)), unsafe],
+  ['nocturne-lend 组可写', inside('nocturne-lend', path => chmodSync(path, 0o775)), unsafe],
+  ['nocturne 不可执行', inside('nocturne', path => chmodSync(path, 0o644)), unsafe],
+  ...['nocturne', 'nocturne-lend'].map(name => [`${name} 大小被改`, inside(name, path => writeFileSync(path, '\n', { flag: 'a' })), corrupt]),
+  ['nocturne-lend 等长篡改', inside('nocturne-lend', path => writeFileSync(path, readFileSync(path, 'utf8').replace('exit 1', 'exit 0'))), corrupt],
+]) test(`Linux 受保护目录${label}：不执行其中程序，放行与否状态一致`, async t => {
+  const f = fixture(t, { platform: linux });
+  change(f);
+  await f.start();
+  for (const enabled of [false, true]) {
+    await f.host.setSettings(enable(enabled));
+    await f.host.settled();
+    const { spec, status } = await f.sandbox();
+    assert.deepEqual([status.enabled, status.state, status.reasonCode], [enabled, state, reasonCode]);
+    assert.match(status.message, message);
+    assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
+  }
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n'.repeat(3));
 });
 
 test('两种重新检查都读取并保留已有放行位，同步更新资源页', async t => {
