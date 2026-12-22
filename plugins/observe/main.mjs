@@ -73,11 +73,16 @@ export class Observe {
     const { owner } = await publishing;
     if (this.stopping) return;
     // 状态目录一次只归一个进程（lib/lock.mjs）。空着就当场打开；上一个进程还占着就在后台等，激活不被拖住，等到之前不收上报。
-    if (this.lock.tryAcquire()) return this.opening = this.#open(owner);
-    this.opening = this.lock.acquire().then(held => held && this.#open(owner)).catch(error => {
+    // 哪种拿法打开失败都一样收拾：记下原因给状态查询，关掉已打开的，放锁让下一个实例接手。
+    const failed = async error => {
       this.failure = { state: 'failed', reason: `打开状态目录失败：${error.message}`, since: this.engine.clock.now() };
       console.error(`observe：${this.failure.reason}`);
-    });
+      await this.#close();
+      throw error;
+    };
+    if (this.lock.tryAcquire()) return this.opening = this.#open(owner).catch(failed);
+    this.opening = this.lock.acquire().then(held => held && this.#open(owner)).catch(failed);
+    this.opening.catch(() => {}); // 激活早已返回，原因在状态与日志里
   }
   // 拿到状态目录之后才做的：读回账本、起引擎、认本机。
   async #open(owner) {
@@ -93,16 +98,19 @@ export class Observe {
     this.metrics.start();
   }
   stop() { return this.stopping ??= this.#stop(); }
-  // 先停接新任务与定时器，等在跑的重放、补写、压缩与引擎都结束，再关账本，最后放锁：放锁之后这个进程不再碰状态目录。
   async #stop() {
-    this.metrics.stop();
     this.subscription?.dispose();
     for (const handler of this.handlers ?? []) handler.dispose();
+    if (this.lock.held) await this.opening?.catch(() => {});
+    return this.#close();
+  }
+  // 先停接新任务与定时器，等在跑的重放、补写、压缩与引擎都结束，再关账本，最后放锁：放锁之后这个进程不再碰状态目录。
+  async #close() {
+    this.metrics.stop();
     this.budget.stop();
-    // 没拿到过锁：别的都没打开，不等了就完。引擎的 stop 会清凭据目录，那是占着锁的进程在用的，不能调。
+    // 没拿到锁或已放掉：不等了就完。引擎的 stop 会清凭据目录，那是占着锁的进程在用的，不能调。
     if (!this.lock.held) return this.lock.release();
     try {
-      await this.opening?.catch(() => {});
       this.restarts?.dispose();
       this.inbox.local = null;
       await this.journal.halt();

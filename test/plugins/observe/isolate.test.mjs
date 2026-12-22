@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { COMPLETE, RETAIN_MS, seriesKey } from '../../../plugins/observe/lib/journal.mjs';
+import { COMPLETE, RETAIN_MS } from '../../../plugins/observe/lib/journal.mjs';
 import { Query } from '../../../plugins/observe/lib/query.mjs';
 import { VmWriter } from '../../../plugins/observe/lib/vm.mjs';
 import { activate, deactivate, Observe } from '../../../plugins/observe/main.mjs';
@@ -117,31 +117,37 @@ for (const { name, body, bad = at => at(0), spoil, heal } of SHAPES) {
   });
 }
 
-// 重叠的写者给同一起点记了不同的终点：两边的样本都得留住，压缩、读回几次都一样，最后写得进引擎。
-for (const longer of ['first', 'second']) {
-  test(`one start with two ends in the journal (the ${longer} writer has the later end): the samples of both survive compaction and reach the engine`, async t => {
-    const { dir, vm, engine, at, open } = await stopped(t);
-    const who = { producer: 'producer-a', node: LOCAL.node, start: at(0) }, end = longer === 'first' ? at(0) + 30_000 : at(0) + 70_000;
-    const line = (value, ts, route = 'list') => ({ metric: metricOf('requests_total', { route }), values: [value], timestamps: [ts] });
-    add(dir, { t: 'window', ...who, end, version: 1, rejected: false, released: false }, { t: 'lines', ...who, lines: [line(6, end)] }, { t: 'state', ...who, state: 'accepted', published: null, intent: null },
-      // 先前那个写者接着又补了一条，不带窗口元数据。
-      { t: 'series', id: 90, key: seriesKey(metricOf('requests_total', { route: 'read' })) }, { t: 'lines', ...who, lines: [line(5, at(1), 'read')] });
-    vm.disk.clear();
-    let r;
-    for (let i = 0; i < 3; i++) {
-      await r?.close();
-      appendFileSync(file(dir), JUNK);
-      r = await open();
-      await r.pass(5_000);
-      assert.equal(r.journal.status().deadBytes, 0);
-      const w = windowAt(r.journal, at(0));
-      assert.equal(w.end, Math.max(end, at(1)));
-      assert.deepEqual([...w.lines.values()].filter(l => l.metric.__name__ === 'requests_total').map(l => [l.timestamps[0], l.values[0]]).sort(), [[end, 6], [at(1), 1], [at(1), 5]].sort());
-      assert.ok(events(dir).filter(e => e.t === 'series').every(e => typeof e.key === 'string'));
+// 较长的窗口已按 1 发布，重叠的另一个写者又给同一起点追加了较短的终点、且有拒收。这种账本不专门合并：读得回，不挡别的窗口，已发布的 1 不丢。
+// 样本已释放的没有可重写的，标记照旧核对得过；还留着样本的，样本落在较短的终点之后，一直待核对。
+for (const released of [true, false]) {
+  test(`one start with two ends in the journal, the longer one published as 1 (samples ${released ? 'released' : 'retained'}): other windows are taken and the 1 stays, through compaction and reopening`, async t => {
+    const s = await stopped(t), { dir, vm, clock, engine, at, open } = s;
+    let r = await open();
+    if (released) {
+      await engine.ready('clean');
+      await r.pass(RETAIN_MS);
+      assert.equal(r.journal.status().retained, 0);
+      vm.persist();
+      engine.down();
     }
-    await engine.ready('clean');
-    assert.deepEqual([r.journal.status().replaying, r.journal.status().pending], [null, 0]);
-    assert.deepEqual([requests(vm, end), requests(vm, at(1)).sort()], [[6], [1, 5]]);
+    await r.close();
+    const who = { producer: 'producer-a', node: LOCAL.node, start: at(0) };
+    add(dir, { t: 'window', ...who, end: at(0) + 30_000, version: 1, rejected: true, released: false }, { t: 'state', ...who, state: 'accepted', published: null, intent: null });
+    for (let i = 0; i < 3; i++) {
+      r = await open();
+      await engine.ready('clean');
+      await r.pass(5 * MINUTE);
+      assert.deepEqual([r.journal.status().replaying, r.journal.status().pending], [null, released ? 0 : 1]);
+      assert.equal((await r.inbox.report(report(clock.now() - 5 * MINUTE, { value: 7 }), caller())).state, 'written');
+      assert.deepEqual([windowAt(r.journal, at(0)).published, markerAt(vm, at(1))], [1, [1]]);
+      const query = new Query({ access: () => engine.access(), unverified: () => r.journal.unverified(), clock });
+      const { series } = await query.range({ preset: 'count', metric: 'requests_total', by: [], from: at(1), to: at(4), stepMs: MINUTE });
+      assert.equal(series[0].points[0].v, 1, '原来完整的窗口照样查得到');
+      await r.close();
+      vm.persist();
+      engine.down();
+      appendFileSync(file(dir), JUNK);
+    }
   });
 }
 
@@ -317,6 +323,31 @@ test('the state directory is free again as soon as its holder is killed with SIG
   assert.deepEqual(await exited, [null, 'SIGKILL']);
   await until(isReady(observe), clock, 250);
   assert.equal(observe.lock.held, true);
+});
+
+test('an observe that waited in the background and then fails to open the journal says why, lets go of the state directory, and the next one opens it once it is repaired', async t => {
+  quiet(t);
+  const dir = stateDir(t), clock = fakeClock(100 * DAY), a = observeOn(dir, clock), b = observeOn(dir, clock), c = observeOn(dir, clock);
+  t.after(async () => { for (const { observe } of [c, b, a]) await observe.stop(); });
+  await a.observe.start();
+  await until(isReady(a.observe), clock, 250);
+  await b.observe.start();
+  assert.equal(b.observe.status().state, 'starting');
+  await a.observe.stop();
+  rmSync(join(dir, 'journal'), { recursive: true });
+  writeFileSync(join(dir, 'journal'), '');
+  await until(() => b.observe.status().state === 'failed', clock, 250);
+  await b.observe.opening.catch(() => {});
+  assert.match((await b.status()).reason, /打开状态目录失败：EEXIST/);
+  await assert.rejects(b.report(report(clock.now() - 5 * MINUTE)), error => error.code === 'service_unavailable' && /EEXIST/.test(error.message));
+  assert.deepEqual([b.observe.lock.held, b.fake.children.length], [false, 0]);
+  rmSync(join(dir, 'journal'));
+  await c.observe.start();
+  await until(isReady(c.observe), clock, 250);
+  // 失败的那个随后停用，不动接手者的凭据目录。
+  await b.observe.stop();
+  assert.ok(existsSync(join(dir, 'auth')));
+  assert.deepEqual([c.observe.lock.held, c.observe.status().state], [true, 'ready']);
 });
 
 test('an activation that fails to open the journal gives the state directory back', async t => {

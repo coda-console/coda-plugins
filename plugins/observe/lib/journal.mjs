@@ -141,7 +141,6 @@ export class Journal {
     this.bytes = 0; // 账本里已确认的字节数（最后一条完整记录的边界）
     this.dead = 0; // 其中已淘汰、压缩时会去掉的字节数
     this.replaced = new Map(); // 只在读回时用：窗口 → 被后来的取代的各份清单 [起点, 字节数]
-    this.mixed = new Map(); // 只在读回时用：几个写者记了不同终点的窗口 → 最近一条窗口元数据里的终点
     this.serial = Promise.resolve();
     this.health = newHealth();
   }
@@ -310,9 +309,6 @@ export class Journal {
   // 账本读完、标记的结论都知道了，再给有几份清单的窗口定留哪份。进度事件不带写者，清单到的时候还不知道谁会发标记 1，所以不能当时就定；
   // 发 1 的写者先把样本记进了账本，它那份必定样本齐全。
   #settleManifests(buffer) {
-    // 终点不同的几份合成的窗口：账本里的发布进度说的是哪个终点的标记分不清，都不作数，整个重写、按留下的清单重算。
-    for (const w of this.mixed.keys()) if (w.lines) Object.assign(w, { state: 'accepted', published: null, intent: null });
-    this.mixed.clear();
     for (const [w, older] of this.replaced) {
       if (!this.#sent(w)) continue;
       const kept = [...older, [w.manifestAt, w.manifestBytes]].find(([at, bytes]) => {
@@ -324,17 +320,6 @@ export class Journal {
       Object.assign(w, { manifest: null, manifestAt: kept[0], manifestBytes: kept[1] });
     }
     this.replaced.clear();
-  }
-
-  // 读回时，重叠的写者给同一起点记了不同的终点：窗口取较晚的，两边的样本都留着，紧凑键（按距终点的毫秒算）跟着平移。
-  // 清单只认终点与窗口相同的那份：已有的清单属于较早的终点，作废。
-  #stretch(w, end) {
-    const shift = end - w.end;
-    for (let i = 0; i < w.n; i++) this.arena[w.off + i] += shift;
-    if (w.lines) w.lines = new Map([...w.lines].map(([key, line]) => [key + shift, line]));
-    this.dead += w.manifestBytes;
-    this.replaced.delete(w);
-    Object.assign(w, { end, manifest: null, manifestAt: null, manifestBytes: 0 });
   }
 
   // 账本里的一条事件落到内存：size 是它在文件里的字节数，被后来者取代或淘汰时计入 dead；at 是它在文件里的起点。
@@ -349,11 +334,8 @@ export class Journal {
     const key = windowKey(event);
     let w = this.windows.get(key);
     if (event.t === 'window') {
-      if (w) {
-        this.dead += w.metaBytes;
-        if (event.end !== w.end || this.mixed.has(w)) this.mixed.set(w, event.end);
-        if (event.end > w.end) this.#stretch(w, event.end);
-      } else {
+      if (w) this.dead += w.metaBytes;
+      else {
         // 没有进度记录的窗口（不该有）按最保守的 accepted 处理：样本与标记都重写。
         // lines：保留期内的样本（紧凑键 → 整行；没有样本、标记仍待写或待重放的窗口是空表），已释放为 null（只留索引区里的键值）。
         // 「已释放」显式记在窗口元数据（released）里，压缩写出、读回照用：已释放的不进重放名单，不算保留中。failure：{ reason, at, count, retryAt }，核对成了清掉。
@@ -366,11 +348,10 @@ export class Journal {
         stream.add(w);
       }
       const { producer, node, start, end, version, rejected } = event;
-      return Object.assign(w, { producer: this.#name(producer), node: this.#name(node), start, end: Math.max(end, w.end ?? end), version, rejected, metaBytes: size });
+      return Object.assign(w, { producer: this.#name(producer), node: this.#name(node), start, end, version, rejected, metaBytes: size });
     }
     if (!w) return void (this.dead += size);
     if (event.t === 'manifest') {
-      if ((this.mixed.get(w) ?? w.end) !== w.end) return void (this.dead += size);
       // 重叠的写者又带来一份：先用后来的，先前的记下位置，读完整份账本再定（#settleManifests）。
       if (w.manifestAt !== null) {
         this.dead += w.manifestBytes;
