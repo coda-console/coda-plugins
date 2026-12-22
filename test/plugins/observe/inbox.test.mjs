@@ -6,7 +6,7 @@ import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol
 import { manifestProblem } from '@coda-console/protocol/validate';
 import { COMPLETE } from '../../../plugins/observe/lib/journal.mjs';
 import { caller, catalog, LOCAL, manifestOf, MINUTE, report, rig } from './fake-vm.mjs';
-import { stateDir } from './fakes.mjs';
+import { fakeClock, stateDir } from './fakes.mjs';
 
 const MANIFEST = JSON.parse(readFileSync(new URL('../../../plugins/observe/package.json', import.meta.url), 'utf8'));
 const now = Date.now(), T0 = Math.floor(now / MINUTE) * MINUTE - 30 * MINUTE;
@@ -15,10 +15,11 @@ const events = (dir, t) => !existsSync(join(dir, 'journal.jsonl')) ? [] : readFi
 const code = expected => error => { assert.equal(error.code, expected, error.message); return true; };
 const markers = vm => vm.find(COMPLETE).map(s => s.value).sort();
 
+// catchUp：过了重试间隔之后的下一次定时检查。
 async function ready(t, options = {}) {
-  const r = await rig(t, { dir: options.dir ?? stateDir(t), ...options });
+  const clock = fakeClock(now), r = await rig(t, { dir: options.dir ?? stateDir(t), clock, ...options });
   await r.engine.ready('clean');
-  return r;
+  return { ...r, catchUp: () => { clock.advance(20_000); return r.journal.tick(); } };
 }
 
 test('the manifest defines observe/inbox@1 with a submit group that is not open to sessions or friends', () => {
@@ -56,14 +57,14 @@ test('a window is journaled, written with producer and node labels, read back, a
 });
 
 test('the marker is not sent as complete when a histogram bucket did not make it into the engine', async t => {
-  const { vm, inbox, journal } = await ready(t);
+  const { vm, inbox, catchUp } = await ready(t);
   vm.drop = line => line.metric.le === '1';
   const receipt = await inbox.report(report(at(0)), caller());
   assert.deepEqual([receipt.state, receipt.complete], ['accepted', true]);
   assert.deepEqual(markers(vm), []);
   assert.ok(vm.batches.every(batch => !batch.includes(COMPLETE)));
   vm.drop = null;
-  await journal.tick();
+  await catchUp();
   assert.deepEqual(markers(vm), [1]);
 });
 
@@ -238,7 +239,7 @@ test('idempotency is per sample key: a resend of A plus a new B in the same wind
 });
 
 test('a conflict that arrives before the marker is first published leaves the window incomplete; one after it is published does not', async t => {
-  const { vm, inbox, journal } = await ready(t);
+  const { vm, inbox, catchUp } = await ready(t);
   vm.fail = 500;
   const first = await inbox.report(report(at(0), { value: 5 }), caller());
   assert.deepEqual([first.state, first.complete], ['accepted', true]);
@@ -246,7 +247,7 @@ test('a conflict that arrives before the marker is first published leaves the wi
   assert.deepEqual(second.rejected.map(r => r.reason), ['manifest_conflict', 'conflict']);
   assert.equal(second.complete, false);
   vm.fail = null;
-  await journal.tick();
+  await catchUp();
   assert.deepEqual(markers(vm), [0]);
   assert.deepEqual(vm.find('requests_total').map(s => s.value), [5]);
   // 标记已按 1 发布之后的冲突：只拒那一条，已存的不变，窗口仍完整。
@@ -289,7 +290,7 @@ test('duplicates and out-of-order windows: a resend is a replay, order does not 
 
 test('a lost or failed receipt is retried with the same window: accepted first, written once the engine takes it', async t => {
   const dir = stateDir(t);
-  const { vm, engine, inbox, journal, close } = await ready(t, { dir });
+  const { vm, engine, inbox, close, catchUp } = await ready(t, { dir });
   vm.fail = 500;
   const first = await inbox.report(report(at(0)), caller());
   assert.equal(first.state, 'accepted');
@@ -298,7 +299,7 @@ test('a lost or failed receipt is retried with the same window: accepted first, 
   const retry = await inbox.report(report(at(0)), caller());
   assert.deepEqual([retry.state, retry.replay], ['accepted', true]);
   vm.fail = null;
-  await journal.tick();
+  await catchUp();
   assert.equal(vm.find('requests_total').length, 1);
   const last = await inbox.report(report(at(0)), caller());
   assert.deepEqual([last.state, last.replay], ['written', true]);
@@ -310,13 +311,13 @@ test('a lost or failed receipt is retried with the same window: accepted first, 
 });
 
 test('an import that answers 204 but silently drops a line is not taken as written', async t => {
-  const { vm, inbox, journal } = await ready(t);
+  const { vm, inbox, journal, catchUp } = await ready(t);
   vm.drop = line => line.metric.__name__ === 'queue_depth';
   const receipt = await inbox.report(report(at(0)), caller());
   assert.equal(receipt.state, 'accepted');
   assert.equal(journal.status().pending, 1);
   vm.drop = null;
-  await journal.tick();
+  await catchUp();
   assert.equal(journal.status().pending, 0);
 });
 

@@ -250,7 +250,7 @@ test('a key repeated within one batch is resolved by the same rule', async t => 
   assert.equal(hits(vm, at(1)).r00, 4);
 });
 
-test('status says ingest is closed while the replay is not finished, with the number of windows left', async t => {
+test('status says ingest is closed until every window has been tried once, with the number left; a window that failed does not keep it closed', async t => {
   logs(t);
   const { vm, engine, at, clock, open } = await overlapped(t);
   const { journal } = await open();
@@ -259,27 +259,33 @@ test('status says ingest is closed while the replay is not finished, with the nu
   assert.match(observe.report().ingest.reason, /引擎不在就绪状态/);
   vm.drop = line => line.metric.route === 'r05';
   vm.disk.clear();
-  await engine.ready('clean');
-  const { ok, reason } = observe.report().ingest;
+  let release;
+  vm.hold = new Promise(resolve => { release = resolve; });
+  const replay = engine.ready('clean'), { ok, reason } = observe.report().ingest;
   assert.equal(ok, false);
   assert.match(reason, /正在把账本重放进引擎，还剩 1 个窗口/);
   assert.equal(observe.report().state, 'ready');
+  vm.hold = null;
+  release();
+  await replay;
+  assert.deepEqual(observe.report().ingest, { ok: true });
+  assert.deepEqual([observe.report().journal.pending, observe.report().journal.failing.windows], [1, 1]);
   vm.drop = null;
   clock.advance(5_000);
   await journal.tick();
-  assert.deepEqual(observe.report().ingest, { ok: true });
+  assert.deepEqual([observe.report().journal.pending, observe.report().journal.failing], [0, null]);
 });
 
 test('a failed check names the window, the first key that differs and both values, and the same failure is logged once until its reason changes', async t => {
   const out = logs(t), { vm, engine, at, clock, open } = await overlapped(t);
-  const { journal, inbox } = await open(), pass = async () => { clock.advance(5_000); await journal.tick(); };
+  const { journal, inbox } = await open(), pass = async () => { clock.advance(5 * MINUTE); await journal.tick(); };
   const stored = [...vm.disk.values()].find(s => s.metric.route === 'r00');
   stored.value = 9;
   await engine.ready('clean');
   for (let i = 0; i < 3; i++) await pass();
-  assert.equal(journal.status().replaying.left, 1);
+  assert.equal(journal.status().failing.windows, 1);
   assert.equal(out.length, 1, out.join('\n'));
-  for (const part of ['重放', 'producer-a/n1', new Date(at(0)).toISOString(), new Date(at(1)).toISOString(), 'r00', String(at(1)), '写入 3', '读回 9']) assert.ok(out[0].includes(part), `${part} 不在：${out[0]}`);
+  for (const part of ['待重试', 'producer-a/n1', new Date(at(0)).toISOString(), new Date(at(1)).toISOString(), 'r00', String(at(1)), '写入 3', '读回 9']) assert.ok(out[0].includes(part), `${part} 不在：${out[0]}`);
   // 原因变了再记一次：这回是查不到。
   for (const [key, s] of vm.disk) if (s.metric.route === 'r00') vm.disk.delete(key);
   for (const [key, s] of vm.memory) if (s.metric.route === 'r00') vm.memory.delete(key);
@@ -289,7 +295,7 @@ test('a failed check names the window, the first key that differs and both value
   assert.match(out[1], /写入 3、没有读回/);
   vm.drop = null;
   await pass();
-  assert.equal(journal.status().replaying, null);
+  assert.equal(journal.status().pending, 0);
   // 补写同样：带窗口与键，只记一次；好了以后再坏，重新记。
   for (let round = 0; round < 2; round++) {
     out.length = 0;
