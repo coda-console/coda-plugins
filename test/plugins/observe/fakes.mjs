@@ -20,7 +20,7 @@ export const fakeCoda = (dir, fake, handlers = new Map()) => ({
   plugin: { state: dir }, spawn: fake.spawn, handlers,
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
   handle: (kind, operation, fn) => { handlers.set(`${kind} ${operation}`, fn); return { dispose: () => handlers.delete(`${kind} ${operation}`) }; },
-  put: async () => ({ owner: 'machine-a', id: 'r1' }),
+  put: async () => ({ owner: 'machine-a', id: 'r1' }), delete: async () => {},
   error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
   views: { register: () => ({ dispose() {} }) },
 });
@@ -63,18 +63,22 @@ export async function until(cond, clock, step = 0, rounds = 400) {
 // 假 VM：按参数在 -httpListenAddr 上监听，从 -httpAuth.password 的 file:// 路径读密码。
 // mode（之后起的进程用 fake.mode）：ok 照鉴权回答；open 不鉴权（模拟鉴权还没生效）；hang 不回答。端口被占时同 VM 打一行 FATAL 后退出码 1。
 // `-version` 同 VM 打一行带 version 的构建串后退出码 0，记在 versions 里，不算进 children；versionHangs 时一直不结束，直到被 kill，
-// versionIgnoresKill 时被 kill 也不结束（退出通知始终不来）。
-export function fakeSpawn({ mode = 'ok', crash = false, version = ENGINE_VERSION, versionHangs = false, versionIgnoresKill = false } = {}) {
+// versionIgnoresKill 时被 kill 也不结束（退出通知始终不来）。versionHangs 给数字就只有前几次不结束；versionGate 是起探测进程之前要等的 Promise。
+export function fakeSpawn({ mode = 'ok', crash = false, version = ENGINE_VERSION, versionHangs = false, versionIgnoresKill = false, versionGate = null } = {}) {
   const children = [], versions = [];
-  const fake = { spawn, children, versions, mode };
+  const fake = { spawn, children, versions, mode, versionKills: [], probesLeft: 0 };
   return fake;
   async function spawn(program, args, options) {
     if (args[0] === '-version') {
       versions.push(program);
+      const hangs = versionHangs === true || versions.length <= versionHangs;
+      await versionGate;
       const stdout = new PassThrough(), stderr = new PassThrough(), kills = [];
       let end;
       const exited = new Promise(resolve => { end = result => { stdout.end(); stderr.end(); resolve(result); }; });
-      if (!versionHangs) {
+      fake.probesLeft++;
+      exited.then(() => { fake.probesLeft--; });
+      if (!hangs) {
         stdout.write(`victoria-metrics-20261204-140338-tags-v${version}-0-g6d5ff24883\n`);
         end({ code: 0, signal: null });
       }

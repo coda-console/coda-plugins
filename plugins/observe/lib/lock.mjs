@@ -17,7 +17,7 @@ export class StateLock {
   constructor({ dir, clock = realClock }) {
     Object.assign(this, { dir, clock });
     this.held = false;
-    this.waiting = null; // 在等时：{ state, reason, since }，状态里照它显示
+    this.waiting = null; // 在等时：{ state, reason, summary, since }，状态里照它显示；summary 是不带路径的说法
   }
 
   // 不等：拿到为 true，别人占着为 false，其余（目录不可写等）抛错。
@@ -39,15 +39,16 @@ export class StateLock {
   async acquire() {
     const since = this.clock.now();
     let slow = false;
-    const say = reason => {
-      this.waiting = { state: 'starting', reason, since };
+    const say = (reason, summary = reason) => {
+      this.waiting = { state: 'starting', reason, summary, since };
       console.error(`observe：${reason}`);
     };
     while (!this.released && !this.tryAcquire()) {
       if (!this.waiting) say('等上一个 observe 进程停手：它还占着状态目录，它停下之前不打开账本、不起引擎、不收新样本');
       if (!slow && this.clock.now() - since >= SLOW_MS) {
         slow = true;
-        say(`等上一个 observe 进程停手已超过 ${SLOW_MS / 1000} 秒，过了后端收掉旧进程的时限：它可能卡住了，继续等，不强抢（占着 ${join(this.dir, 'lock.sqlite')} 的就是它）`);
+        say(`等上一个 observe 进程停手已超过 ${SLOW_MS / 1000} 秒，过了后端收掉旧进程的时限：它可能卡住了，继续等，不强抢（占着 ${join(this.dir, 'lock.sqlite')} 的就是它）`,
+          '等上一个 observe 进程停手，它可能卡住了');
       }
       await new Promise(resolve => { this.wake = resolve; this.timer = this.clock.setTimeout(resolve, RETRY_MS); });
     }

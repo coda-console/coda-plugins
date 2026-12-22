@@ -99,6 +99,15 @@ test('the chart draws values as lines, gaps as shaded cells and undefined as hol
   assert.match(circles.find(c => c.attrs.fill === 'none').children[0].textContent, /没有定义：窗口内没有事件/);
 });
 
+test('the status card says since when the engine has been down, and not once it is ready again', async t => {
+  const outage = { problem: '引擎等待重启', since: new Date(NOW - 42 * MIN).toISOString() };
+  const down = await open(t, { handlers: { status: () => status({ outage, state: 'backoff', reason: '-version 5 秒内没有结束', engine: { state: 'backoff' } }) } });
+  assert.match(down.page.text(), /等待重启/);
+  assert.match(down.page.text(), /起一直不可用，已 42 分钟/);
+  const back = await open(t, { handlers: { status: () => status({ outage: null }) } });
+  assert.doesNotMatch(back.page.text(), /一直不可用/);
+});
+
 test('the status card shows why ingest is paused', async t => {
   const reason = '已暂停入库：状态目录 1900 MB，达到预算的高水位 1843 MB';
   const { page } = await open(t, { handlers: { status: () => status({ state: 'paused', reason }) } });

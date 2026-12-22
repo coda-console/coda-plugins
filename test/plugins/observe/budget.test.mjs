@@ -125,6 +125,7 @@ test('observe reports paused while the engine is ready but the budget is over', 
     plugin: { state: dir }, spawn: fake.spawn,
     settings: { get: async () => ({ 'observe.storageBudgetMB': 1 }), onChange: fn => { listener = fn; return { dispose() {} }; } },
     handle: (kind, operation) => { handlers.push([kind, operation]); return { dispose() {} }; },
+    delete: async () => {},
     put: async (ref, body) => { records.push([ref, body]); return { owner: 'machine-a', id: 'r1' }; },
   };
   const observe = new Observe(coda, { binary: bin });

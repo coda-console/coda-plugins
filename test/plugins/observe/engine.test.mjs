@@ -251,7 +251,7 @@ test('a release candidate of the pinned version is refused without writing a ver
   assert.equal(existsSync(join(dir, 'vm')), false);
 });
 
-test('a version probe that does not finish is killed and leaves the engine unavailable', async t => {
+test('a version probe that does not finish is killed and checked again after a backoff', async t => {
   const { engine: e, fake, clock } = engine(t, { fake: fakeSpawn({ versionHangs: true }) });
   const booting = e.start();
   await until(() => fake.versions.length === 1 && clock.pending() === 1, clock);
@@ -260,7 +260,8 @@ test('a version probe that does not finish is killed and leaves the engine unava
   clock.advance(1);
   await booting;
   assert.deepEqual(fake.versionKills, ['SIGKILL']);
-  assert.equal(state(e), 'unavailable');
+  assert.equal(state(e), 'backoff');
+  assert.deepEqual([e.status().attempt, e.status().retryAt - clock.now()], [1, 1000]);
   assert.match(e.status().reason, /-version 5 秒内没有结束/);
   assert.equal(fake.children.length, 0);
 });
@@ -274,9 +275,86 @@ test('a version probe whose exit never arrives after SIGKILL still ends at the d
   await Promise.race([booting, new Promise(resolve => setTimeout(resolve, 200))]);
   assert.equal(settled, true);
   assert.deepEqual(fake.versionKills, ['SIGKILL']);
-  assert.equal(state(e), 'unavailable');
+  assert.equal(state(e), 'backoff');
+  assert.deepEqual([e.status().attempt, e.status().retryAt - clock.now()], [1, 1000]);
   assert.match(e.status().reason, /-version 5 秒内没有结束/);
   assert.equal(fake.children.length, 0);
+});
+
+// 让第 n 次 -version 超时，等它进退避。
+async function timeOutProbe(e, fake, clock, n) {
+  await until(() => fake.versions.length === n && clock.pending() === 1, clock);
+  clock.advance(5000);
+  await until(() => state(e) === 'backoff' && e.status().attempt === n, clock);
+}
+
+test('a version probe that times out once is followed by a normal start, without losing the previous exit', async t => {
+  const dir = stateDir(t);
+  mkdirSync(join(dir, 'vm'), { recursive: true });
+  writeFileSync(join(dir, 'vm', 'last-exit.json'), JSON.stringify({ previousExit: 'abnormal' }));
+  const { engine: e, fake, clock, restarts } = engine(t, { dir, fake: fakeSpawn({ versionHangs: 1 }) });
+  const since = clock.now();
+  e.start();
+  await timeOutProbe(e, fake, clock, 1);
+  assert.equal(e.downSince, since);
+  clock.advance(1000);
+  await until(() => state(e) === 'ready', clock);
+  assert.equal(fake.versions.length, 2);
+  assert.equal(fake.children.length, 1);
+  assert.deepEqual(restarts.map(r => r.previousExit), ['abnormal']);
+  assert.equal(e.downSince, null);
+});
+
+test('repeated version probe timeouts back off to a fixed low rate and never stop for good', async t => {
+  const { engine: e, fake, clock } = engine(t, { fake: fakeSpawn({ versionHangs: 10 }) });
+  e.start();
+  const delays = [];
+  for (let n = 1; n <= 10; n++) {
+    await timeOutProbe(e, fake, clock, n);
+    delays.push((e.status().retryAt - clock.now()) / 1000);
+    clock.advance(e.status().retryAt - clock.now());
+  }
+  assert.deepEqual(delays, [1, 2, 4, 8, 16, 32, 60, 300, 300, 300]);
+  await until(() => state(e) === 'ready', clock);
+  assert.equal(fake.children.length, 1);
+});
+
+test('stopping while a probe retry is pending starts nothing more', async t => {
+  const { engine: e, fake, clock } = engine(t, { fake: fakeSpawn({ versionHangs: true }) });
+  e.start();
+  await timeOutProbe(e, fake, clock, 1);
+  await e.stop();
+  assert.equal(clock.pending(), 0);
+  clock.advance(3_600_000);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual([fake.versions.length, fake.children.length, fake.probesLeft, state(e)], [1, 0, 0, 'stopped']);
+});
+
+test('stopping during a retried probe, or while it is being spawned, leaves no probe behind', async t => {
+  const { engine: e, fake, clock } = engine(t, { fake: fakeSpawn({ versionHangs: true }) });
+  e.start();
+  await timeOutProbe(e, fake, clock, 1);
+  clock.advance(1000);
+  await until(() => fake.versions.length === 2 && clock.pending() === 1, clock);
+  await e.stop();
+  assert.deepEqual([fake.versionKills, fake.probesLeft, fake.children.length], [['SIGKILL'], 0, 0]);
+
+  let release;
+  const slow = engine(t, { fake: fakeSpawn({ versionHangs: true, versionGate: new Promise(resolve => { release = resolve; }) }) });
+  slow.engine.start();
+  await until(() => slow.fake.versions.length === 1, slow.clock);
+  const stopped = slow.engine.stop();
+  release();
+  await stopped;
+  assert.deepEqual([slow.fake.versionKills, slow.fake.probesLeft, slow.fake.children.length], [['SIGKILL'], 0, 0]);
+});
+
+test('a binary whose version cannot be read is not retried', async t => {
+  const { engine: e, fake, clock } = engine(t, { fake: fakeSpawn({ version: ' ' }) });
+  await e.start();
+  assert.equal(state(e), 'unavailable');
+  assert.match(e.status().reason, /读不出引擎版本/);
+  assert.deepEqual([clock.pending(), fake.versions.length], [0, 1]);
 });
 
 test('data without a version record is not opened', async t => {
