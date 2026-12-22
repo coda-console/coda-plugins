@@ -943,14 +943,14 @@ test('anything but that check, and that check in any other mode, is still put to
   })) await put('Bash', held(id, more));
 });
 
-test('the fourth call in a row the check holds is put to the user; a call that succeeds, or a new turn, starts the count again', async t => {
+test('the fourth call in a row the check holds is put to the user; a call that succeeds, or the main thread\'s new turn, starts its own count again', async t => {
   const c = await setup(t); await c.open();
   assert.equal((await choose(c, 'bypassPermissions')).error, undefined);
   let calls = 0;
   const call = more => c.query.options.canUseTool('Bash', { command: 'rm -rf $S/*' }, held(`rm-${++calls}`, more));
   const returned = async (times, more) => { for (let i = 0; i < times; i++) assert.equal((await decided(c, call(more))).behavior, 'deny'); };
-  const put = async optionId => {
-    const asking = call();
+  const put = async (optionId, more) => {
+    const asking = call(more);
     c.answer((await c.asked('session/request_permission')).id, { outcome: { outcome: 'selected', optionId } });
     return (await asking).behavior;
   };
@@ -970,6 +970,10 @@ test('the fourth call in a row the check holds is put to the user; a call that s
   await c.prompt('hello');
   await returned(3);
   assert.equal(asks(), 2);
+  assert.equal(await put('deny', { agentID: 'agent-1' }), 'deny', 'the main thread\'s results and new turn are not the subagent\'s');
+  await c.emit({ type: 'user', parent_tool_use_id: 'agent-call', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-ran', content: 'x' }] } });
+  await returned(3, { agentID: 'agent-1' });
+  assert.equal(asks(), 3);
 });
 
 test('Claude\'s questions are a plain form: a choice per question, one of them the answer written beside it', async t => {

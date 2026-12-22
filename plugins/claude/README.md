@@ -6,7 +6,7 @@ Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程
 
 **审批模式**：按 API Level 21 的四级模式登记：人工审批档 `default`、自动审批档 `auto`、完全放开档 `bypassPermissions`，安全模式 `plan`、`dontAsk`；未选档时默认等效 `manual`。其余模式（如 `acceptEdits`）未登记，按 `auto` 归档。
 
-Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、解析不准的命令），`bypassPermissions` 也跳不过它。普通会话在这一档遇到它时不弹卡：拒绝这次调用，把 Claude Code 给的原因交回 Claude 改写后重试。只按请求里的 `decisionReasonType`（`safetyCheck`、`subcommandResults`）认，不看原因文字；你自己设的 `ask` 规则（`rule` 或带 `matchedAskRule`）、缺类型或原因的请求照常弹卡。同一会话（子 Agent 各算各的）连续退回 3 次仍没过，下一次弹卡问你；有调用成功或开始新一轮就重新计数。其他审批模式照常弹卡，插件从不替你放行。
+Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、解析不准的命令），`bypassPermissions` 也跳不过它。普通会话在这一档遇到它时不弹卡：拒绝这次调用，把 Claude Code 给的原因交回 Claude 改写后重试。只按请求里的 `decisionReasonType`（`safetyCheck`、`subcommandResults`）认，不看原因文字；你自己设的 `ask` 规则（`rule` 或带 `matchedAskRule`）、缺类型或原因的请求照常弹卡。同一会话（子 Agent 各算各的）连续退回 3 次仍没过，下一次弹卡问你；它自己有调用成功，或主会话开始新一轮（只清主会话的），就重新计数。其他审批模式照常弹卡，插件从不替你放行。
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 

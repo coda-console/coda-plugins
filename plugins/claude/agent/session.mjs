@@ -181,7 +181,7 @@ export class ClaudeSession {
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
     this.waits = new ClaudeWaits({ say: (params, sessionId = this.sessionId) => this.notify('_coda/wait', { sessionId, ...params }),
       going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId), now });
-    // By session (a subagent's its own), the calls in a row sent back to Claude (permission): until one succeeds, or a new turn.
+    // By session (a subagent's its own), the calls in a row sent back to Claude (permission): until one of its own succeeds, or, the main thread's, its new turn.
     this.returned = new Map();
     // What is told of the main thread's cache (compaction.mjs); while a compaction Coda asked for goes, its input and answer; and
     // what the native turn going said of compacting (its boundary, its failure, its command's output), the compaction's once
@@ -999,7 +999,7 @@ export class ClaudeSession {
     switch (m.subtype) {
       case 'init': {
         if (m.session_id !== this.sessionId) return;
-        this.turning = true; this.returned.clear();
+        this.turning = true; this.returned.delete(this.sessionId);
         this.turnError = null; this.turnLimits = null;
         this.terminal = m.terminal_slash_commands ?? [];
         this.unrecognized.tools(m.tools ?? []);
