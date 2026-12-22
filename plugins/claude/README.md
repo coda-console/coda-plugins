@@ -212,6 +212,10 @@ Claude Code 会自己长出新东西：SDK 升级带来新的消息类型，服�
 
 ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：`initialize` 保留 `clientCapabilities._meta.coda.unrecognized`；`new/load` 保留目录、MCP 配置及其环境变量、`systemPrompt`、`_meta`；`prompt` 保留文本及内容块的 `_meta`；配置值与模式照常到达处理器；`_session/steering`、`_coda/wait/stop`、`_coda/session/compact` 沿用原自有解析器。未发现 Coda 用到的字段被新版裁掉，因而没有新增解析器。`new/load` 原注释中“schema 不认识 systemPrompt”在 2.6.0 已不成立。
 
+### SDK 0.3.333 → 0.3.354（2026-12-22）
+
+`sdk-registry.mjs` 检查无新增消息或内容块类型。真实会话 init 新增原生工具 `SavePlugin`，补进 `known-tools.json`，沿用通用工具调用及结果，不误报未适配；未在 `tools.mjs` 单列归类。
+
 ## 资源页：额度与登录
 
 另带资源页上的资源类型「Claude」：会话报告的套餐额度，以及从 Coda 登录。

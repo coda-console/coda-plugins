@@ -32,6 +32,7 @@
   "ReadMcpResourceTool",
   "RemoteTrigger",
   "ReportFindings",
+  "SavePlugin",
   "ScheduleWakeup",
   "SendMessage",
   "SendToProject",
