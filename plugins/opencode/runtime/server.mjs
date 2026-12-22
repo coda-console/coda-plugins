@@ -10,6 +10,9 @@ const events = new Set(['shell.created', 'shell.exited', 'session.created', 'ses
   'session.inbox.delivered', 'session.inbox.cancelled', 'session.execution.started', 'session.execution.succeeded',
   'session.execution.failed', 'session.execution.interrupted']);
 
+// Left by ../runtime-stop, once a tool has run, if this OpenCode has the job registry it needs.
+const jobCancel = () => globalThis[Symbol.for('coda.opencode.job-cancel')];
+
 export default {
   id: 'coda.background-shells',
   async setup(ctx) {
@@ -33,6 +36,11 @@ export default {
         void ctx.session.interrupt({ sessionID: m.sessionId }).catch(() => {
           console.error('[coda.background-shells] 无法停止 OpenCode 的结果处理');
         });
+        return;
+      }
+      if (m?.type === 'stop-shell') {
+        void (async () => jobCancel()(m.shellId))().catch(() => false)
+          .then(stopped => send({ type: 'stopped', id: m.id, stopped }));
         return;
       }
       const resolve = pending.get(m?.id);
@@ -85,7 +93,8 @@ export default {
         pending.set(id, accepted => { clearTimeout(timer); resolve(accepted); });
         // Never wedge the tool if the adapter is gone. Coda marks already registered waits as unconfirmed on disconnect.
         timer = setTimeout(() => { pending.delete(id); socket.destroy(); resolve(false); }, 5000);
-        send({ type: 'background', id, shellId: meta.shellID, sessionId: event.sessionID, toolCallId: event.id });
+        send({ type: 'background', id, shellId: meta.shellID, sessionId: event.sessionID, toolCallId: event.id,
+          stoppable: !!jobCancel() });
       });
       if (!accepted) console.error('[coda.background-shells] 无法登记后台命令，Coda 不能跟踪其结果');
     });

@@ -13,19 +13,36 @@ export function shellEnvironment(env, socket, cwd = process.cwd()) {
   const array = file ? (Array.isArray(plugins) ? literalJSON(plugins) : undefined)
     : configObject(`{"plugins":${value}}`, inline.envExpanded || !!variable).get('plugins');
   if (!array?.startsWith('[')) throw new SyntaxError('OPENCODE_CONFIG_CONTENT 的 plugins 必须是数组');
+  const stop = { package: fileURLToPath(new URL('../runtime-stop', import.meta.url)) };
   const plugin = { package: fileURLToPath(new URL('../runtime', import.meta.url)), options: { socket } };
-  const appended = `${array.slice(0, -1)}${array.length > 2 ? ',' : ''}${literalJSON(plugin)}]`;
+  const appended = `${array.slice(0, -1)}${array.length > 2 ? ',' : ''}${literalJSON(stop)},${literalJSON(plugin)}]`;
   if (!variable || file) return inline.set('plugins', appended);
   // Preserve OpenCode's single env interpolation pass, including literal escaped braces in existing config.
   const name = `CODA_OPENCODE_SHELL_PLUGINS_${process.pid}`;
   return inline.set('plugins', `{env:${name}}`, { [name]: appended });
 }
 
+// OpenCode's `compaction_jobs` flag, on by default: a compaction then lists the background commands still running. It takes
+// `experimental` whole from the last config that has one, so an inline one would drop every other experimental setting in
+// the user's files; OPENCODE_FLAGS sets one flag alone. It also outranks the config, so a choice made inline or in
+// OPENCODE_FLAGS itself is left as it is.
+const COMPACTION_JOBS = 'compaction_jobs';
+export function compactionJobsEnvironment(env, cwd = process.cwd()) {
+  const inline = inlineConfig(env), { value, variable, file } = templateValue(inline, env, 'experimental', '{}');
+  const chosen = file ? fileValue(file[1], env, cwd)?.[COMPACTION_JOBS]
+    : configObject(value, inline.envExpanded || !!variable).get(COMPACTION_JOBS);
+  const flags = (env.OPENCODE_FLAGS ?? '').split(',').map(flag => flag.trim()).filter(Boolean);
+  if (chosen !== undefined || flags.some(flag => flag.replace(/^-/, '') === COMPACTION_JOBS)) return env;
+  return { ...env, OPENCODE_FLAGS: [...flags, COMPACTION_JOBS].join(',') };
+}
+
 // A per-process Unix socket inside a mode-0700 temporary directory, not a listening HTTP service or a global config.
 // Only the native plugin loaded into this CLI receives its path. The wire has no command execution facility.
-export async function shellChannel({ event, register, disconnected }) {
+export async function shellChannel({ event, register, disconnected, stopTimeout = 5000 }) {
   const directory = await mkdtemp(join(tmpdir(), 'coda-oc-'));
   const socket = join(directory, 'events.sock'), connections = new Set();
+  const stops = new Map();
+  let sequence = 0;
   const server = createServer(connection => {
     connections.add(connection);
     connection.on('error', () => {});
@@ -34,6 +51,7 @@ export async function shellChannel({ event, register, disconnected }) {
       let m; try { m = JSON.parse(line); } catch { return; }
       if (!m || typeof m !== 'object') return;
       if (m.type === 'event') event(m.event, connection);
+      if (m.type === 'stopped') stops.get(m.id)?.(m.stopped === true);
       if (m.type === 'background' && Number.isSafeInteger(m.id)) {
         const accepted = register(m, connection);
         connection.write(`${JSON.stringify({ id: m.id, accepted })}\n`);
@@ -44,6 +62,14 @@ export async function shellChannel({ event, register, disconnected }) {
   catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   return { socket, interrupt(source, sessionId) {
     if (connections.has(source)) source.write(`${JSON.stringify({ type: 'interrupt-handling', sessionId })}\n`);
+  }, stop(source, shellId) {
+    // Whether OpenCode confirmed the stop; false when it did not in time.
+    return new Promise(resolve => {
+      const id = sequence++, done = stopped => { clearTimeout(timer); stops.delete(id); resolve(stopped); };
+      const timer = setTimeout(done, stopTimeout, false);
+      stops.set(id, done);
+      source.write(`${JSON.stringify({ type: 'stop-shell', id, shellId })}\n`);
+    });
   }, async close() {
     for (const connection of connections) connection.destroy();
     await new Promise(resolve => server.close(resolve));

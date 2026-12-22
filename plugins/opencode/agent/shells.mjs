@@ -1,6 +1,7 @@
 // OpenCode 2.1.4 does not put shell lifecycle events on ACP. Its native plugin API does expose them; runtime/server.mjs
 // forwards just those facts over a private local socket. A completed shell *tool call* only started the job. Keep the
-// wait until its native completion notification has been handled, so Coda does not retire the process between turns.
+// wait until its native completion notification has been handled, so Coda does not retire the process between turns. A
+// notification delivered within the user's own turn needs no such wait: that turn keeps the process.
 // The native events are not documented, so under a version where they go by other names its background commands would go
 // untold; a command whose events do not come is reported failed on its own (below). Nothing is said of OpenCode's version.
 const record = x => x && typeof x === 'object' && !Array.isArray(x);
@@ -9,8 +10,12 @@ const shellId = x => id(x) && /^sh_[A-Za-z0-9]+$/.test(x);
 const cut = (x, n) => typeof x === 'string' ? x.slice(0, n) : undefined;
 
 export class OpenCodeShells {
-  constructor({ owns, say, interrupt }) {
-    this.owns = owns; this.say = say; this.interrupt = interrupt;
+  // `isChild(sessionId)`: a native child session, whose execution its own wait (children.mjs) reports.
+  // `stop(source, shellId)`: a promise of whether OpenCode confirmed it.
+  constructor({ owns, isChild, say, interrupt, stop }) {
+    this.owns = owns; this.isChild = isChild; this.say = say; this.interrupt = interrupt; this.stop = stop;
+    // The execution each session is in, as each observer (source) has seen it start: source → session → identity.
+    this.executions = new WeakMap();
     this.shells = new Map(); this.inbox = new Map(); this.prompts = new Map(); this.calls = new Set();
   }
   fromCoda(message) {
@@ -25,6 +30,26 @@ export class OpenCodeShells {
       return true;
     }
     return false;
+  }
+  // `_coda/wait/stop` of a background command; any other message is not taken. OpenCode stops whatever job it is given, so
+  // that the command is the asking session's is checked here.
+  stopFromCoda(message) {
+    const { sessionId, waitId } = message.params ?? {};
+    if (message.method !== '_coda/wait/stop' || !('id' in message) || typeof waitId !== 'string' || !waitId.startsWith('shell:')) return false;
+    const refuse = (code, text) => this.say({ jsonrpc: '2.0', id: message.id, error: { code, message: text } });
+    const shell = this.shells.get(waitId.slice('shell:'.length));
+    if (!shell?.stoppable || shell.session !== sessionId || (shell.status !== 'running' && !shell.stopping)) {
+      refuse(-32602, '没有可以停止的后台命令');
+      return true;
+    }
+    // Asked again, it is the same stop; one that failed can be tried anew.
+    shell.stopping ??= this.stop(shell.source, shell.id);
+    void shell.stopping.then(stopped => {
+      if (stopped) { this.say({ jsonrpc: '2.0', id: message.id, result: {} }); return; }
+      shell.stopping = undefined;
+      refuse(-32603, 'OpenCode 没有确认停止这条后台命令');
+    });
+    return true;
   }
   fromAgent(message) {
     if ('id' in message && !message.method) {
@@ -82,27 +107,41 @@ export class OpenCodeShells {
       return;
     }
     if (!this.owns(d.sessionID)) return;
-    if (event.type === 'session.inbox.enqueued') {
+    if (!this.executions.has(source)) this.executions.set(source, new Map());
+    const executions = this.executions.get(source);
+    if (event.type === 'session.execution.started') {
+      executions.set(d.sessionID, {});
+    } else if (event.type === 'session.inbox.enqueued') {
       const meta = d.item?.type === 'synthetic' ? d.item.payload?.metadata : null;
       const shell = meta?.source === 'shell' ? this.shells.get(meta.shellID) : null;
       if (shell && shell.source === source && shell.session === d.sessionID && id(d.inboxID) && !shell.ended) {
         this.inbox.set(d.inboxID, shell);
         shell.notification = d.inboxID;
+        shell.enqueuedIn = executions.get(d.sessionID);
       }
     } else if (event.type === 'session.inbox.delivered' || event.type === 'session.inbox.cancelled') {
       const shell = this.inbox.get(d.inboxID);
       if (!shell || shell.source !== source || shell.session !== d.sessionID || shell.ended) return;
       shell.delivered = event.type === 'session.inbox.delivered';
-      shell.handled = !shell.delivered;
+      // Enqueued and delivered within one execution, it joined a turn already under way; an execution the notification
+      // itself woke starts after the enqueueing. The prompt or the child's own wait then keeps the process, so the
+      // command's is over. An unanswered prompt alone does not tell: its answer may just be late.
+      const joined = shell.enqueuedIn && shell.enqueuedIn === executions.get(d.sessionID)
+        && (this.isChild(d.sessionID) || [...this.prompts.values()].includes(d.sessionID));
+      shell.handled ||= !shell.delivered || joined;
       this.handling(shell);
       this.settle(shell);
     } else if (['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type)) {
-      for (const shell of this.shells.values()) if (shell.session === d.sessionID && shell.source === source && shell.delivered) {
+      executions.delete(d.sessionID);
+      const interrupted = event.type === 'session.execution.interrupted';
+      for (const shell of this.shells.values()) if (shell.session === d.sessionID && shell.source === source && !shell.handled) {
+        // Interrupted, OpenCode leaves an undelivered notification for the next user message: nothing handles it till then.
+        if (!shell.delivered && !(interrupted && shell.notification)) continue;
         shell.handled = true;
         if (event.type === 'session.execution.failed') {
           shell.handlingError = `OpenCode 处理命令结果失败：${cut(d.error?.message, 3000) || '未知错误'}`;
         }
-        if (event.type === 'session.execution.interrupted') shell.handlingNote = 'OpenCode 已停止处理命令结果';
+        if (interrupted && shell.delivered) shell.handlingNote = 'OpenCode 已停止处理命令结果';
         this.settle(shell);
       }
     }
@@ -113,9 +152,9 @@ export class OpenCodeShells {
     if (!shell || shell.source !== source || shell.session !== message.sessionId || !this.owns(shell.session)
       || !id(message.toolCallId)) return false;
     if (shell.registered) return true;
-    shell.registered = true;
+    shell.registered = true; shell.stoppable = message.stoppable === true;
     this.report(shell, { kind: 'task', state: 'waiting', title: cut(shell.command, 500) || '后台命令',
-      detail: shell.command, outputFile: shell.outputFile, toolCallId: message.toolCallId, stoppable: false });
+      detail: shell.command, outputFile: shell.outputFile, toolCallId: message.toolCallId, stoppable: shell.stoppable });
     this.handling(shell);
     this.settle(shell);
     return true;
