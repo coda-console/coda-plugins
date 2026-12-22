@@ -139,19 +139,25 @@ export class Background {
     this.watch(session);
     const step = session.last;
     const error = endTurn && read && !session.rest.length && !session.unsure && session.lastAfterInput && step?.source === 'SYSTEM' && step.type === 'ERROR_MESSAGE' && typeof step.error === 'string' ? step.error.trim() || null : null;
-    session.failed = error !== null;
+    session.failed = error;
     return session.spoke ? null : error;
   }
 
-  // Whether the prompt answered last stopped on an upstream error, as the transcript has it.
-  failed(sessionId) { return this.sessions.get(sessionId)?.failed ?? false; }
+  // The upstream error the prompt answered last stopped on, as the transcript has it, or null.
+  failed(sessionId) { return this.sessions.get(sessionId)?.failed ?? null; }
+
+  // Whether a tool call is a command in the background that has ended: its card may stay open for a while after.
+  over(sessionId, toolCallId) {
+    const session = this.sessions.get(sessionId), waitId = session?.calls.get(toolCallId)?.waitId;
+    return waitId !== undefined && !session.tasks.has(waitId);
+  }
 
   open(sessionId) {
     const dir = join(this.brain, sessionId, '.system_generated');
     const file = join(dir, 'logs/transcript.jsonl');
     let offset = 0; try { offset = statSync(file).size; } catch { /* not there yet: all of it is new */ }
     const session = { id: sessionId, dir, file, offset, rest: Buffer.alloc(0), calls: new Map(), tasks: new Set(), timer: null,
-      last: null, unsure: false, input: false, lastAfterInput: false, spoke: false, failed: false, prompting: false, known: new Set(), live: new Set(), seen: new Set() };
+      last: null, unsure: false, input: false, lastAfterInput: false, spoke: false, failed: null, prompting: false, known: new Set(), live: new Set(), seen: new Set() };
     // The sub-agents and notes there already are belong to before.
     if (this.waits()) { session.known = new Set(children(dir).keys()); idled(dir, session.seen); }
     this.sessions.set(sessionId, session);

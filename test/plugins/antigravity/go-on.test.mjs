@@ -12,7 +12,7 @@ import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { Turns } from '../../../plugins/antigravity/agent/turns.mjs';
-import { CHILD, COMMAND, acp, answer, apiError, input, record, running } from './background-fixture.mjs';
+import { CHILD, COMMAND, acp, answer, apiError, finished, input, record, running } from './background-fixture.mjs';
 import { session as fakeSession } from './ids.mjs';
 
 const S1 = fakeSession(1);
@@ -213,6 +213,21 @@ test('ordinary: with the files of the session, a sub-agent or a command that sti
     assert.equal((await s.prompt()).result.stopReason, 'end_turn');
     assert.equal(s.sent().length, prompts);
   }
+});
+
+test('ordinary: an error the prompt to go on ended on, after it said something, leaves the turn as it ended before, with a line in the log', async t => {
+  const s = await open(t, 'ordinary', dir => [{ updates: [chunk(HALF)], result: { _meta: { from: 1 } } },
+    { ...REST, result: { _meta: { from: 2 } }, file: join(dir, 'logs/transcript.jsonl'), steps: [input(1), apiError(2)] }]);
+  const { result, error } = await s.prompt();
+  assert.deepEqual([error, result.stopReason, result._meta], [undefined, 'end_turn', { from: 1 }]);
+  assert.deepEqual(s.texts(), [HALF, '1. 用哪个库？']);
+  await s.until(() => /接着写时出错/.test(s.p.stderr));
+});
+
+test('ordinary: a command in the background that the transcript says has ended does not keep the turn as it is, though its card is still open', async t => {
+  const s = await open(t, 'ordinary', dir => [{ updates: [acp('tool_call', 'in_progress'), chunk(HALF)], file: join(dir, 'logs/transcript.jsonl'), steps: [input(1), running(2, COMMAND), finished(2)] }, REST], { waits: true });
+  assert.equal((await s.prompt()).result.stopReason, 'end_turn');
+  assert.equal(s.sent().length, 2);
 });
 
 test('Turns: with another prompt of the session waiting, or nothing to write to agy any more, the answer is passed on', () => {

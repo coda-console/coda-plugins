@@ -87,13 +87,14 @@ export class Turns {
 
   // Whether agy was asked to go on with `turn`, which it answered with `result`. Not one stopped, already gone on with, that the transcript
   // has end on an error (passed on as it is when the turn said something, background.mjs `finish`), or with anything
-  // of the session still open: another prompt, a request of agy's, a tool call (a command in the background keeps its own open), a sub-agent.
+  // of the session still open: another prompt, a request of agy's, a tool call (a command in the background keeps its own open until it has ended), a sub-agent.
   goOn({ id, sessionId, tail, stopped, first }, result) {
     if (first || stopped || !COLON.test(tail) || this.asks.size || this.running(sessionId).length) return false;
     if (this.attempt(sessionId, (background, session) => background.failed(session))) return false;
     const tools = this.tools.get(sessionId);
     // Without the files of the session, a sub-agent once started cannot be told to have ended.
-    if (tools?.calls.size || (this.attempt(sessionId, (background, session) => background.busy(session)) ?? tools?.agents)) return false;
+    if ([...tools?.calls ?? []].some(call => !this.attempt(sessionId, (background, session) => background.over(session, call)))
+      || (this.attempt(sessionId, (background, session) => background.busy(session)) ?? tools?.agents)) return false;
     const input = this.input();
     if (!input) return false;
     const own = `coda-antigravity-go-on-${randomUUID()}`;
@@ -152,7 +153,8 @@ export class Turns {
       if (!this.prompts.has(id)) return { before: [], keep: true };
       const turn = this.prompts.get(id), { sessionId } = turn;
       const endTurn = !message.error && message.result?.stopReason === 'end_turn';
-      const failure = this.attempt(sessionId, (background, session) => background.finish(session, endTurn));
+      // An error the turn ended on after it said something is only told of a prompt to go on, which ends as if it had not been asked.
+      const failure = this.attempt(sessionId, (background, session) => background.finish(session, endTurn) ?? (turn.first && background.failed(session)));
       this.prompts.delete(id);
       const chunk = this.held.get(sessionId);
       this.held.delete(sessionId);
