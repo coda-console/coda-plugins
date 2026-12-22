@@ -257,7 +257,7 @@ function isolated(t, { scratch, home, directory, callback, layer, model, run }) 
   const child = spawn(process.execPath, [join(plugin, 'agent/isolated-entry.mjs')], { env: {
     PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODA_PLUGIN_STATE: join(scratch, 'state'),
     CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback,
-    ...layerFixture(layer.path, layer.sha256),
+    CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.lendIsolation': 'nocturne' }), ...layerFixture(layer.path, layer.sha256),
     ANTHROPIC_BASE_URL: model, ANTHROPIC_API_KEY: 'sk-ant-api03-synthetic', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
   } });
   let stderr = '';

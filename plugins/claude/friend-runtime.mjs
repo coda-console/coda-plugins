@@ -9,6 +9,7 @@ import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { layerUnready } from './agent/layer.mjs';
 import { forgetSandbox, linuxNative } from './agent/linux.mjs';
+import { lendIsolation } from './agent/policy.mjs';
 
 const KIND = 'claude/friend-runtime@1';
 const BRIDGE = 'friends/agent-bridge@1';
@@ -40,6 +41,11 @@ export async function activate(coda, { systemRunner } = {}) {
   let sandboxes = [];
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
+  // entry.mjs has no sandbox.
+  async function refuseUnsandboxed() {
+    if (lendIsolation(await coda.settings.get()) === 'nocturne')
+      throw fail('conflict', '出借机的出借隔离方式为「Nocturne 系统沙箱」，旧的好友借用入口不经过沙箱，已拒绝打开');
+  }
   const installed = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
     if (caller.plugin !== 'friends' || caller.friend) throw fail('forbidden', 'Claude 借用只接本机好友插件');
     const url = new URL(request.url);
@@ -55,12 +61,14 @@ export async function activate(coda, { systemRunner } = {}) {
           throw fail('invalid_input', '写入 Claude 须含一条 ACP 消息');
         run.signal.throwIfAborted();
         if (value.method === 'session/new' || value.method === 'session/load') {
+          await refuseUnsandboxed();
           run.names = new Set(negotiate(value));
         }
         await run.child.stdin.write(JSON.stringify(value) + '\n');
       } finally { await frames.return(); }
       return new Response(null, { status: 204 });
     }
+    await refuseUnsandboxed();
     const grant = url.searchParams.get('grant'), participant = url.searchParams.get('participant');
     const bridge = url.searchParams.get('bridge');
     if (!id.test(grant) || !id.test(participant) || !id.test(bridge) || sessions.has(connection))
@@ -135,10 +143,8 @@ export async function activate(coda, { systemRunner } = {}) {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
     discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
-    probeLayer(candidates, signal) {
-      sandboxes = candidates;
-      return layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state });
-    },
+    offered(candidates) { sandboxes = candidates; },
+    probeLayer: (candidates, signal) => layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state }),
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };
   return runtime;
@@ -184,7 +190,8 @@ async function discoverCatalog(state, stop) {
   }
 }
 
-export async function openIsolated({ directory, layout, signal, stop, forward, idle, layer }, state) {
+// `isolation`: the session's (session.mjs), as this process was given it unless a test says.
+export async function openIsolated({ directory, layout, signal, stop, forward, idle, layer, isolation }, state) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -203,7 +210,7 @@ export async function openIsolated({ directory, layout, signal, stop, forward, i
     Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
   () => session.advanceIsolated());
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, layer,
+    isolation, layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, layer,
       // The project machine's facts come with a provider's handshake, straight from the controller: never a server of Claude's.
       async initializeProvider(server, params) {
         const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'initialize', params });

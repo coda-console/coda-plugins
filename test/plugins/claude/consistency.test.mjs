@@ -132,7 +132,7 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
       const directory = join(lender, 'session');
       const env = { PATH: '/usr/bin:/bin', HOME: lender, CLAUDE_CONFIG_DIR: join(lender, '.claude'), CODA_NODE: process.execPath,
         CODA_PLUGIN_PATH: PLUGIN, CODA_PLUGIN_STATE: join(lender, 'plugin-state'), CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: machine.callback,
-        ...layerFixture(manifest, sha256), ...modelEnv(model) };
+        CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.lendIsolation': 'nocturne' }), ...layerFixture(manifest, sha256), ...modelEnv(model) };
       // Each run of the runner leaves its record once it has ended: a turn is over once its own run is, so the next one is a cold
       // start resuming the session, as after Coda's idle borrowed session sleeps (README「Nocturne 出借」). Only the latest runs' records
       // are kept, so the runs seen ended are counted as they are seen.

@@ -3,7 +3,7 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.29.0",
+  "version": "1.30.0",
   "engines": {
     "coda": 96
   },
@@ -69,6 +69,21 @@
           "order": 2,
           "default": false,
           "description": "会话停下后还要接着用时（在 Coda 里置顶了，或还在等你、等流程或子会话、等后台命令、子 Agent 与定时唤醒），在一小时的提示词缓存过期前（最后一次请求模型 54 分钟后）压缩一次上下文，同 /compact：回来接着做时只需重新缓存摘要，不必按原价重新缓存整段对话。由插件的生命周期流程「Claude 缓存过期前压缩」按会话计时与判断：只压一小时的缓存、上下文超过 15 万 token 的，最近一件事已经是压缩就不再压；每次做了什么、为什么没做都记在那条流程的运行里。隔离借用会话在轮间休眠，禁用 /compact 与缓存过期前压缩。"
+        },
+        "claude.lendIsolation": {
+          "type": "string",
+          "enum": [
+            "app-sealed",
+            "nocturne"
+          ],
+          "enumItemLabels": [
+            "内置 MCP",
+            "Nocturne 系统沙箱"
+          ],
+          "title": "出借隔离方式",
+          "order": 3,
+          "default": "app-sealed",
+          "description": "这台机器对外出借 Claude 时用哪种隔离运行时，按出借机单机生效。选「内置 MCP」时，走宿主封装与 MCP 工具桥。选「Nocturne 系统沙箱」时，走本机 Nocturne 沙箱，沙箱未就绪或名额占用时直接报错，不回退内置 MCP。已有会话只能按创建时的隔离方式恢复。"
         }
       }
     },

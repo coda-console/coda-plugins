@@ -11,13 +11,18 @@ import { promisify } from 'node:util';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
-import { compatibility, matches, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
+import { compatibility, matches, nocturne, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
 import { lendCommand, linuxNative } from './linux.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
 const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
 const LINUX_REQUIRES = [...REQUIRES, 'linux-native'];
+const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writeback'];
+// Where Claude Code refreshes a native login.
+const OAUTH_REFRESH = 'platform.claude.com:443';
+// What a native login's run on Linux is given to end by itself, a refresh of its login written back.
+const STOP_GRACE_MS = 3000;
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
@@ -105,27 +110,23 @@ async function localImports(directory, layer, cli, sha256, state, signal) {
   return status;
 }
 
-// What the Linux sandbox does not take yet, and may run app-sealed instead.
+const cloudRefusal = cloud => cloud && { code: 'cloud-login', message: `${cloud} 依赖出借机的云服务凭据文件，Nocturne 沙箱不支持` };
+
 function unsupportedLogin(env) {
-  const cloud = cloudLogin(env);
-  if (cloud) return { code: 'cloud-login', message: `${cloud} 依赖出借机的云服务凭据文件` };
-  if (nativeLogin(env)) return { code: 'native-login', message: 'Linux 原生沙箱暂不支持 Claude 原生登录，须在出借机配置显式令牌' };
+  const cloud = cloudRefusal(cloudLogin(env));
+  if (cloud) return cloud;
+  if (nativeLogin(env) && env.CLAUDE_CODE_CUSTOM_OAUTH_URL) return { code: 'custom-oauth-url', message: 'Linux 原生沙箱不支持自定义 OAuth 刷新地址（CLAUDE_CODE_CUSTOM_OAUTH_URL）' };
   if (!modelTargets(env)) return { code: 'plain-endpoint', message: 'Linux 原生沙箱的模型地址只支持 https 或本机回环' };
 }
 
-// Once this machine is let lend through Nocturne, whatever `nocturne-lend check` finds wanting is refused, never run app-sealed.
 // `directory`: the session's, whose own start is checked too; none for the catalog.
 async function linuxUnready(candidates, signal, env, binding, { directory, checkTimeoutMs }) {
   // As sdkEnvironment has it.
   if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE !== undefined)
     env = Object.fromEntries(Object.entries(env).filter(([name]) => !authOverrides.includes(name)));
-  const enabled = candidates.filter(({ provider, spec, status }) => provider !== 'coda' && status?.enabled === true
-    && (!binding || matches(binding, { provider, implementation: spec.implementation })));
   const unsupported = unsupportedLogin(env);
-  // Once let lend, only a login the sandbox does not take may still run app-sealed.
-  if (unsupported) return { ...unsupported, fallback: !binding && !(enabled.length && unsupported.code === 'plain-endpoint') };
-  // One not let lend does not speak for those that are.
-  const selected = await selectLayer(enabled.length ? enabled : candidates, { schema: 'lend@1', requires: LINUX_REQUIRES }, signal, {
+  if (unsupported) return unsupported;
+  const selected = await selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? LINUX_WITH_LOGIN : LINUX_REQUIRES }, signal, {
     binding,
     async check(result) {
       let refusedAs = 'unavailable', message;
@@ -144,28 +145,33 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       // `compatibility` has words for its own codes only, not the runner's: one of those is named.
       const known = Object.hasOwn(reasons, refusedAs);
       const refused = compatibility(known ? refusedAs : 'unavailable', result.version);
-      return { ...refused, code: refusedAs, message: message || (known ? refused.message : `Nocturne 预检拒绝（${refusedAs}）`), fallback: false };
+      return { ...refused, code: refusedAs, message: message || (known ? refused.message : `Nocturne 预检拒绝（${refusedAs}）`) };
     },
   });
-  // selectLayer (the Mac's too) lets a session fall back where an enabled provider's platform or artifacts are wanting.
-  return selected.fallback && enabled.length ? { ...selected, fallback: false } : selected;
+  // The runners before 2.4.0 take explicit tokens alone.
+  if (selected.missing?.some(feature => feature.startsWith('credential')))
+    return { ...selected, message: `Linux 原生登录需要 Nocturne 运行器 2.4.0 或更新版本，请升级本机 Nocturne${selected.version && `（当前 ${selected.version}）`}` };
+  return selected;
 }
 
-// Used by both catalog discovery and the session. A setup token file overrides the provider flags in sdkEnvironment.
+// Whether a session can run in Nocturne, for the catalog and the session both; asked only where this machine lends through it
+// (`claude.lendIsolation`), so what is wanting is always a refusal. A setup token file overrides the provider flags in sdkEnvironment.
 export async function layerUnready(candidates, signal, env = process.env, binding, { linux = linuxNative(), ...options } = {}) {
-  if (linux) return linuxUnready(candidates, signal, env, binding, options);
-  const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined && cloudLogin(env);
-  const selected = await selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
+  // A new session is Nocturne's alone.
+  const own = candidates.filter(({ provider, spec }) => matches(binding ?? nocturne, { provider, implementation: spec.implementation }));
+  const selected = await (linux ? linuxUnready : macUnready)(own, signal, env, binding, options);
+  return selected.supported ? selected : { ...selected, supported: false, fallback: false };
+}
+
+async function macUnready(candidates, signal, env, binding) {
+  const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined && cloudRefusal(cloudLogin(env));
+  return cloud || selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
     binding,
     async check(result, release) {
-      if (cloud) return result;
       const status = await importStatus(dirname(release.path), result.manifest, env.CODA_PLUGIN_STATE, signal);
-      return status === 'covered' ? result : { ...compatibility(status, result.version), fallback: true };
+      return status === 'covered' ? result : compatibility(status, result.version);
     },
   });
-  if (cloud && (selected.supported || selected.fallback))
-    return { code: 'cloud-login', fallback: !binding, message: `${cloud} 依赖出借机的云服务凭据文件` };
-  return selected;
 }
 
 async function importStatus(directory, { importCoverage, artifacts, files }, state, signal) {
@@ -217,19 +223,21 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     else vars[name] = url(value);
   }
   const guestHome = { directories: ['.claude'], ...Object.keys(files).length && { files } };
+  const native = nativeLogin(env);
   if (linux) {
     const targets = modelTargets(env);
     if (!targets) throw new Error(unsupportedLogin(env).message);
-    for (const target of targets) tcp[target] = target;
+    for (const target of native ? [...targets, OAUTH_REFRESH] : targets) tcp[target] = target;
     return {
-      schema: 'lend@1', name: 'Claude Code', requires: LINUX_REQUIRES,
+      schema: 'lend@1', name: 'Claude Code', requires: native ? LINUX_WITH_LOGIN : LINUX_REQUIRES,
+      ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
+        path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
       home: guestHome,
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
     };
   }
-  const native = nativeLogin(env);
   if (native) vars.USER = 'claude';
   return {
     schema: 'lend@1', name: 'Claude Code', requires: native ? WITH_LOGIN : REQUIRES,
@@ -253,15 +261,24 @@ export function lendProcess(launch, { manifest, callback, home, onRunning, secur
   const descriptor = claudeDescriptor(launch, home, { linux, sha256 });
   const adapter = { descriptor, idle: () => false, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
-  const stop = new AbortController();
-  child.kill = () => {
+  const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);
+  let grace, ended = false;
+  child.kill = (signal = 'SIGTERM') => {
+    // `stop` closes the runner's callbacks too, a refresh being written back among them: its input ends first.
+    if (graceful && !child.killed && !ended && signal === 'SIGTERM') {
+      child.stdin.end();
+      grace = setTimeout(() => stop.abort(), STOP_GRACE_MS);
+    } else stop.abort();
     child.killed = true;
-    stop.abort();
     return true;
   };
   runLend(adapter, { manifest, directory: linux ? directory : dirname(home), callback, input: child.stdin, output: child.stdout, stderr, signal: stop.signal,
     onState({ phase, projectEnvironment }) { if (phase === 'running') onRunning?.(projectEnvironment); },
     onLog: log => stderr.write(`nocturne-lend: ${log.message}\n`) })
+    .finally(() => {
+      ended = true;
+      clearTimeout(grace);
+    })
     .then(({ code, signal, readiness }) => {
       child.stdout.end();
       if (readiness?.installed === false) child.emit('error', new Error(readiness.catalog.reason));
