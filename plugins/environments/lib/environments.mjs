@@ -3,6 +3,7 @@
 // 修订号用记录信封的 version（`<sequence>:<version>`）。迁移只认本机编排，管理写只认原生机主。同一调用号的重放与查回由宿主的
 // 可续做调用返回原结果，插件不另记请求；进程在调用中途换代时，`resume` 读当前记录，按要写入定义的摘要和修订判断写入是否已生效。
 // 插件只判业务冲突：修改按 expectedRevision 防覆盖，采用草稿还要核对草稿的基准修订。草稿正文只在插件自有存储，不改记录。
+// migrate 的另一种输入登记一个目录：按固定键写一条目录型环境，只记名称与文件来源。机主改它由宿主的写入核对拒绝，插件不另判。
 // 记录只放密文键名声明：写入前先按协议 schema 核对 spec 形状，再一律过 workEnvironmentV2RecordProblem，密文槽位的键写进普通设置、密文槽位被绑定都被拒。
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
@@ -150,11 +151,24 @@ export function createEnvironments(coda, { store, holder }) {
   // 只认本机宿主自己的调用：调用方只有本机的 machine（可带会话来历与主体），页面、原生、插件、别台转来的都不是。
   const orchestrated = caller => caller?.machine === holder && Object.keys(caller).every(name => ['machine', 'parent', 'principal'].includes(name));
 
+  // 登记一个目录：没有就建；内容相同不写，修订不变；不同就在同一条上改写。
+  // 键上的记录已不是目录型（改成了显式配置）时原样返回：重启后的扫描不能把它盖回去。
+  async function register({ id, name, kind }) {
+    const at = { kind: ENVIRONMENT, key: `project:${id}` };
+    const spec = { name, fileSource: { kind, project: id }, capabilities: { mode: 'directory' } };
+    const status = { state: 'active', setup: setupOf(spec) };
+    let entry = (await locals()).find(item => item.key === at.key);
+    const explicit = entry && entry.spec.capabilities?.mode !== 'directory';
+    if (!explicit && !(entry && equal(entry.spec, spec) && equal(entry.status, status))) entry = await coda.put(at, { spec, status });
+    return { record: record(entry), revision: entry.version };
+  }
+
   // 后端在每次 put 的 checkWrite 中复核当前 @1。只有补基准的写入能冻结来源。
   // 调用中断后按固定键重读，不依赖进程内进度，已切换的记录永不覆盖。
   async function migrate(input, { caller }) {
     if (!orchestrated(caller)) throw fail('forbidden', '迁移只由本机编排调用');
     if (!migrationShape(input)) throw fail('invalid_input', explain(migrationShape.errors, 'migrate'));
+    if (input.project) return serial(() => register(input.project));
     return serial(async () => {
       const { environmentId, revision } = input;
       const at = { kind: ENVIRONMENT, key: `env:${environmentId}` };
