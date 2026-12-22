@@ -24,7 +24,7 @@ const percent = ratio => `+${Math.round(ratio * 100)}%`;
 const labelText = labels => Object.entries(labels ?? {}).filter(([key]) => key !== '__name__').map(([k, v]) => `${k}=${v}`).join(' ') || '全部';
 const failure = error => error?.message || String(error);
 
-const state = { machine: null, target: null, since: null, phase: 'loading', error: null, status: null, growth: null, growthError: null,
+const state = { machine: null, target: null, phase: 'loading', error: null, status: null, growth: null, growthError: null,
   metric: '', by: '', range: HOUR, chart: null, chartError: null, expr: 'sum by (producer) (sum_over_time(observe_window_complete[5m]))', exprResult: null, exprError: null, busy: false };
 let generation = 0;
 // 切换机器、发起表达式请求时各加一：表达式的回包只在代次没变时才写回。
@@ -56,7 +56,6 @@ async function load() {
     if (run !== generation) return;
     if (!record) throw new Error('这台机器上还没有观测记录，插件可能尚未启动');
     state.target = { kind: QUERY, id: record.id };
-    state.since = record.spec?.since ? Date.parse(record.spec.since) : null;
     const [status, growth] = await Promise.allSettled([read('status', {}), read('top-growth', {})]);
     if (run !== generation) return;
     if (status.status === 'rejected') throw status.reason;
@@ -107,8 +106,7 @@ function statusCard() {
   return h('section', { class: 'card' },
     h('div', { class: 'line' }, h('h2', {}, '状态'), h('span', { class: `badge ${tone}` }, text)),
     s.reason ? h('p', { class: `note ${tone}` }, s.reason) : null,
-    // 记录里的起点可能比状态旧一拍：引擎已经就绪就不提。
-    state.since && s.engine.state !== 'ready' ? h('p', { class: 'note bad' }, `从 ${new Date(state.since).toLocaleString('zh-CN', { hour12: false })} 起一直不可用，已 ${Math.floor((Date.now() - state.since) / 60_000)} 分钟`) : null,
+    s.outage ? h('p', { class: 'note bad' }, `从 ${new Date(s.outage.since).toLocaleString('zh-CN', { hour12: false })} 起一直不可用，已 ${Math.floor((Date.now() - Date.parse(s.outage.since)) / 60_000)} 分钟`) : null,
     !s.ingest.ok && s.state === 'ready' ? h('p', { class: 'note warn' }, s.ingest.reason) : null,
     journal.failing ? h('p', { class: 'note warn' }, `${journal.failing.windows} 个窗口没核对成，会再试，查询里当不完整剔除。最近一条：${journal.failing.reason}`) : null,
     h('dl', { class: 'kv' },

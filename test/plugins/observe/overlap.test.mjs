@@ -254,7 +254,7 @@ test('status says ingest is closed until every window has been tried once, with 
   logs(t);
   const { vm, engine, at, clock, open } = await overlapped(t);
   const { journal } = await open();
-  const observe = Object.assign(Object.create(Observe.prototype), { journal, engine, budget: { status: () => ({ paused: false, error: null }), canIngest: () => true } });
+  const observe = Object.assign(Object.create(Observe.prototype), { journal, engine, outage: { current: null }, budget: { status: () => ({ paused: false, error: null }), canIngest: () => true } });
   // 引擎还没就绪：照旧先说引擎的原因。
   assert.match(observe.report().ingest.reason, /引擎不在就绪状态/);
   vm.drop = line => line.metric.route === 'r05';

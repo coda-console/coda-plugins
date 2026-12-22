@@ -175,6 +175,7 @@ test('Observe wires the self metrics: reports in the engine through the in-proce
     plugin: { state: dir }, spawn: fake.spawn,
     settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
     handle: (kind, operation, fn) => { handlers.set(`${kind} ${operation}`, fn); return { dispose() {} }; },
+    delete: async () => {},
     put: async () => ({ owner: 'machine-a', id: 'r1' }),
     error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
   };

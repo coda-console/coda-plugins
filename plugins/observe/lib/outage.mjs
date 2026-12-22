@@ -1,14 +1,11 @@
-// 引擎长时间不可用时，把原因与开始时间写进「观测」记录（资源列表与看板都读它），记一条日志；恢复后清掉。
-// 每 15 秒看一次，只在内容变了才写记录；写失败下一轮再写。磁盘预算暂停不算：那时引擎是就绪的，状态里另有原因。
-import { basename } from 'node:path';
+// 引擎长时间不可用时，写一条 observe/outage@1 记录（资源列表里看得到）并记一条日志；恢复或停用时删掉。看板经 status 读同一份内容。
+// 单独一个种类：查询记录的形状不变，还没更新的机器照样收得到它。
+// 每 15 秒看一次，内容变了才写；写失败下一轮再写。磁盘预算暂停不算：那时引擎是就绪的，状态里另有原因。
 import { realClock } from './clock.mjs';
 
+export const OUTAGE = 'observe/outage@1';
 export const OUTAGE_MS = 3 * 60_000, OUTAGE_POLL_MS = 15_000;
-const PROBLEM_CHARS = 300;
 const STATE = { backoff: '引擎等待重启', failed: '启动失败', unavailable: '引擎不可用', incompatible: '引擎版本不符' };
-
-// 记录与日志比 status 操作传得更广：不带完整路径，也不带引擎的端口。
-export const redact = text => text.replace(/127\.0\.0\.1:\d+/g, '127.0.0.1').replace(/\/[^\s/：，。]+(?:\/[^\s/：，。]+)+/g, path => basename(path));
 
 // 带本机时差的 ISO 时间（到秒）：人能直接看，页面也能解析。
 export function localTime(ms) {
@@ -17,17 +14,24 @@ export function localTime(ms) {
 }
 
 export class Outage {
-  // read()：`{ since, state, reason }`，since 是这次不可用的起点，引擎就绪时为 null。publish(spec) 写记录里附加的字段，`{}` 是清掉。
+  // read()：`{ since, state, summary }`。since 是这次不可用的起点，引擎就绪时为 null；summary 是能公开的原因（不带路径与引擎输出）。
+  // publish(outage)：写记录，null 是删掉。
   constructor({ read, publish, clock = realClock }) {
     Object.assign(this, { read, publish, clock });
-    this.published = null; // 记录里现有的 `{ problem, since }`
+    this.published = undefined; // 记录里现有的 `{ problem, since }`，null 是没有记录，undefined 是还不知道（上一代可能留下一条）
   }
-  start() { this.#schedule(); }
-  // 停用：不再写。在途的那次等它写完，免得晚到的旧内容盖过下一代写的。
+  // 眼下该显示的 `{ problem, since }`，没有是 null。
+  get current() { return this.published ?? null; }
+  start() {
+    this.check();
+    this.#schedule();
+  }
+  // 停用：不再看，等在途的写完再删掉记录，免得留下一条没人更新的。
   async stop() {
     this.stopped = true;
     this.clock.clearTimeout(this.timer);
     await this.checking;
+    if (this.published !== null) await this.#write(null);
   }
   #schedule() {
     if (this.stopped) return;
@@ -42,24 +46,29 @@ export class Outage {
     do {
       this.again = false;
       if (this.stopped) return;
-      const next = this.#next();
-      if (next === undefined || next?.problem === this.published?.problem && next?.since === this.published?.since) continue;
-      try { await this.publish(next ?? {}); }
-      catch (error) { console.error(`observe：更新观测记录里的问题失败，稍后再试：${error.message}`); return; }
-      if (next?.since !== this.published?.since) {
-        console.error(next ? `observe：引擎从 ${next.since} 起一直不可用：${next.problem}` : 'observe：引擎已恢复');
-      }
-      this.published = next;
+      const next = this.#next(), last = this.published;
+      if (last !== undefined && next?.problem === last?.problem && next?.since === last?.since) continue;
+      if (!await this.#write(next)) return;
+      if (next && next.since !== last?.since) console.error(`observe：引擎从 ${next.since} 起一直不可用：${next.problem}`);
+      if (!next && last) console.error('observe：引擎已恢复');
     } while (this.again);
   }
-  // 该写的内容；null 是没有问题，undefined 是这一刻不改。
+  // 结果不明的失败也可能写成了，所以失败后当作不知道记录里是什么，下一轮（或停用时）再写一遍。
+  async #write(outage) {
+    try { await this.publish(outage); }
+    catch (error) {
+      this.published = undefined;
+      console.error(`observe：更新引擎故障记录失败，稍后再试：${error.message}`);
+      return false;
+    }
+    this.published = outage;
+    return true;
+  }
   #next() {
-    const { since, state, reason } = this.read();
-    if (since === null) return null;
-    if (this.clock.now() - since < OUTAGE_MS) return this.published ? null : undefined;
+    const { since, state, summary } = this.read();
+    if (since === null || this.clock.now() - since < OUTAGE_MS) return null;
     // 正在再次起引擎的那几秒没有原因，留着上一条，免得反复改写。
-    if (state === 'starting' && !reason) return undefined;
-    const problem = [STATE[state] ?? '引擎还没就绪', reason && redact(reason)].filter(Boolean).join('：');
-    return { problem: problem.slice(0, PROBLEM_CHARS), since: localTime(since) };
+    if (state === 'starting' && !summary && this.published) return this.published;
+    return { problem: [STATE[state] ?? '引擎还没就绪', summary].filter(Boolean).join('：').slice(0, 300), since: localTime(since) };
   }
 }

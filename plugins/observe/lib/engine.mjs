@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { access, chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DEFAULTS } from './budget.mjs';
 import { realClock } from './clock.mjs';
 
@@ -25,7 +25,12 @@ const TAIL_LINES = 20, LINE_CHARS = 300;
 const EXITS = ['clean', 'unknown', 'abnormal'];
 const worse = (a, b) => EXITS[Math.max(EXITS.indexOf(a), EXITS.indexOf(b))];
 
-// 当前平台的引擎：`{ path }`，或 `{ reason }`（不支持的平台、子包没装、文件不在或不可执行）。
+// 一个原因的两种说法：reason 是完整的，只在 status 里给；summary 能写进共享的记录与日志，路径只留最后一段，不带系统与引擎的原话
+// （里面可能有路径与端口），只带错误码。在知道路径的地方分开写，不事后从文字里挖。
+const withPath = (path, say) => ({ reason: say(path), summary: say(basename(path)) });
+export const withError = (what, error) => ({ reason: `${what}：${error.message}`, summary: error.code ? `${what}（${error.code}）` : what });
+
+// 当前平台的引擎：`{ path }`，或 `{ reason, summary? }`（不支持的平台、子包没装、文件不在或不可执行）。
 // override 只由测试与开发入口显式传入，正式激活不传。
 export async function locateEngine({ platform = `${process.platform}-${process.arch}`, override = null,
   resolve = createRequire(import.meta.url).resolve } = {}) {
@@ -37,9 +42,9 @@ export async function locateEngine({ platform = `${process.platform}-${process.a
     catch { return { reason: `没有装引擎包 ${name}` }; }
   }
   try {
-    if (!(await stat(path)).isFile()) return { reason: `引擎不是普通文件：${path}` };
+    if (!(await stat(path)).isFile()) return withPath(path, file => `引擎不是普通文件：${file}`);
     await access(path, constants.X_OK);
-  } catch (error) { return { reason: error.code === 'ENOENT' ? `找不到引擎：${path}` : `引擎不可执行：${path}` }; }
+  } catch (error) { return withPath(path, file => `${error.code === 'ENOENT' ? '找不到引擎' : '引擎不可执行'}：${file}`); }
   return { path };
 }
 
@@ -55,6 +60,8 @@ export function freePort() {
   });
 }
 
+// 引擎退出时的最后一行输出只进 reason。
+const withTail = (what, proc) => ({ reason: proc.tail.at(-1) ? `${what}：${proc.tail.at(-1)}` : what, summary: what });
 const describe = result => !result ? '退出状态未知' : result.signal ? `被信号 ${result.signal} 结束` : `退出码 ${result.code}`;
 
 export class Engine {
@@ -97,11 +104,16 @@ export class Engine {
   // 单飞：重复调用拿同一个 Promise。停用之后不再启动。-version 超时由定时器自己再走一遍，booting 换成最近那次。
   start() { return this.booting ??= this.#boot(); }
 
-  // 停掉引擎，等在走的启动流程和起过的进程都结束才返回：之后没有谁再写数据目录与凭据目录。
-  async stop() {
+  // 从此不再起任何进程：取消等着的重试，结束在跑的版本检查。引擎若在跑，留给 stop() 停。不碰状态目录，没拿到锁也能调。
+  cancel() {
     this.disposed = true;
     this.clock.clearTimeout(this.timer);
     this.probing?.kill('SIGKILL');
+  }
+
+  // 停掉引擎，等在走的启动流程和起过的进程都结束才返回：之后没有谁再写数据目录与凭据目录。
+  async stop() {
+    this.cancel();
     const { proc } = this;
     this.proc = null;
     this.#set('stopped');
@@ -122,7 +134,10 @@ export class Engine {
     await rm(this.authDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  #set(state, reason = null, extra = {}) {
+  // reason 是一句话，或 `{ reason, summary }`（见 withPath）；只有一句话时它本身就能公开。
+  #set(state, why = null, extra = {}) {
+    const { reason, summary = reason } = typeof why === 'string' ? { reason: why } : why ?? { reason: null };
+    this.summary = summary;
     this.current = { state, reason, since: this.clock.now(), ...extra };
     this.downSince = state === 'ready' ? null : this.downSince ?? this.current.since;
   }
@@ -133,13 +148,13 @@ export class Engine {
     try {
       const found = await this.locate();
       if (this.disposed) return;
-      if (!found.path) return this.#set('unavailable', found.reason);
+      if (!found.path) return this.#set('unavailable', found);
       this.binary = found.path;
-      const { version: actual, reason, timeout } = await this.#binaryVersion();
+      const { version: actual, timeout, ...why } = await this.#binaryVersion();
       if (this.disposed) return;
-      if (timeout) return this.#retryBoot(reason);
+      if (timeout) return this.#retryBoot(why);
       this.timeouts = 0;
-      if (!actual) return this.#set('unavailable', reason);
+      if (!actual) return this.#set('unavailable', why);
       if (actual !== this.version) return this.#set('incompatible', `引擎二进制是 ${actual}，本版 observe 钉住的是 ${this.version}，不打开数据目录`);
       const problem = await this.#checkVersion(actual);
       if (this.disposed) return;
@@ -148,20 +163,20 @@ export class Engine {
       const recorded = await readFile(this.lastExit, 'utf8').then(text => JSON.parse(text).previousExit).catch(() => null);
       await rm(this.lastExit, { force: true });
       this.pending = recorded === 'clean' || recorded === 'abnormal' ? recorded : 'unknown';
-    } catch (error) { return this.disposed || this.#set('failed', `引擎启动流程出错：${error.message}`); }
+    } catch (error) { return this.disposed || this.#set('failed', withError('引擎启动流程出错', error)); }
     await (this.launching = this.#launch());
   }
 
   // -version 超时多半是整机太忙，不说明二进制有问题：退避后把启动前的检查整个重做，不永久停下。
-  #retryBoot(reason) {
+  #retryBoot(why) {
     const attempt = ++this.timeouts;
     const delay = attempt < PROBE_RETRIES ? Math.min(BACKOFF_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS) : PROBE_SLOW_MS;
-    this.#set('backoff', reason, { attempt, retryAt: this.clock.now() + delay });
+    this.#set('backoff', why, { attempt, retryAt: this.clock.now() + delay });
     this.timer = this.clock.setTimeout(() => { if (!this.disposed) this.booting = this.#boot(); }, delay);
   }
 
   // 二进制 -version 报的完整发布版本：`victoria-metrics-…-tags-v<版本>-<距标签的提交数>-g<提交>`，
-  // 如 1.158.0、1.158.0-rc.1；不在标签上的构建记成 `<版本>+<提交数>`。回答 `{ version }` 或 `{ reason }`（超时另带 `timeout: true`），限时结束。
+  // 如 1.158.0、1.158.0-rc.1；不在标签上的构建记成 `<版本>+<提交数>`。回答 `{ version }` 或 `{ reason, summary }`（超时另带 `timeout: true`），限时结束。
   async #binaryVersion() {
     const child = await this.spawn(this.binary, ['-version'], {});
     this.probing = child;
@@ -177,10 +192,10 @@ export class Engine {
       child.kill('SIGKILL');
       child.stdout.destroy();
       child.stderr.destroy();
-      return { timeout: true, reason: `${this.binary} -version ${VERSION_MS / 1000} 秒内没有结束，已终止` };
+      return { timeout: true, ...withPath(this.binary, file => `${file} -version ${VERSION_MS / 1000} 秒内没有结束，已终止`) };
     }
     const match = result?.code === 0 && proc.tail.join('\n').match(/-tags-v(\S+)-(\d+)-g[0-9a-f]+/);
-    if (!match) return { reason: `运行 ${this.binary} -version 读不出引擎版本` };
+    if (!match) return withPath(this.binary, file => `运行 ${file} -version 读不出引擎版本`);
     return { version: match[2] === '0' ? match[1] : `${match[1]}+${match[2]}` };
   }
 
@@ -190,11 +205,11 @@ export class Engine {
     let recorded;
     try {
       recorded = JSON.parse(await readFile(this.marker, 'utf8')).version;
-      if (typeof recorded !== 'string') return `引擎版本记录 ${this.marker} 格式不对`;
+      if (typeof recorded !== 'string') return withPath(this.marker, file => `引擎版本记录 ${file} 格式不对`);
     } catch (error) {
-      if (error.code !== 'ENOENT') return `读不了引擎版本记录 ${this.marker}：${error.message}`;
+      if (error.code !== 'ENOENT') return { reason: `读不了引擎版本记录 ${this.marker}：${error.message}`, summary: withError(`读不了引擎版本记录 ${basename(this.marker)}`, error).summary };
       const files = await readdir(this.data).catch(e => e.code === 'ENOENT' ? [] : Promise.reject(e));
-      if (files.length) return `数据目录 ${this.data} 已有数据，但没有引擎版本记录，不知道是哪个版本写的，不打开`;
+      if (files.length) return withPath(this.data, file => `数据目录 ${file} 已有数据，但没有引擎版本记录，不知道是哪个版本写的，不打开`);
     }
     if (recorded === actual) return null;
     if (recorded !== undefined && !this.upgrades.has(`${recorded}>${actual}`))
@@ -239,7 +254,7 @@ export class Engine {
         if (this.#stale(generation)) return;
         let child;
         try { child = await this.spawn(this.binary, this.#args(port, file), { cwd: this.dir }); }
-        catch (error) { return this.#ended(generation, 'abnormal', `引擎起不来：${error.message}`); }
+        catch (error) { return this.#ended(generation, 'abnormal', withError('引擎起不来', error)); }
         const proc = this.#adopt(generation, child, port, authorization);
         this.running.add(proc);
         proc.exited.then(() => this.running.delete(proc));
@@ -252,11 +267,10 @@ export class Engine {
         const conflict = outcome === 'exited' && proc.tail.some(line => /address already in use/i.test(line));
         if (conflict && attempt < PORT_ATTEMPTS) continue;
         if (outcome === 'timeout') child.kill('SIGKILL');
-        const reason = outcome === 'timeout' ? `引擎 ${STARTUP_MS / 1000} 秒内没有通过鉴权探测，已强制结束`
-          : `${conflict ? `端口连续 ${PORT_ATTEMPTS} 次被占用；` : ''}引擎启动时退出（${describe(await proc.exited)}）${proc.tail.at(-1) ? '：' + proc.tail.at(-1) : ''}`;
-        return this.#ended(generation, 'abnormal', reason);
+        return this.#ended(generation, 'abnormal', outcome === 'timeout' ? { reason: `引擎 ${STARTUP_MS / 1000} 秒内没有通过鉴权探测，已强制结束` }
+          : withTail(`${conflict ? `端口连续 ${PORT_ATTEMPTS} 次被占用；` : ''}引擎启动时退出（${describe(await proc.exited)}）`, proc));
       }
-    } catch (error) { this.#ended(generation, 'abnormal', `引擎启动出错：${error.message}`); }
+    } catch (error) { this.#ended(generation, 'abnormal', withError('引擎启动出错', error)); }
   }
 
   // 两路输出都持续读（不读会回压到 256 KiB 后卡住引擎），只在内存里留最后几行供判断与诊断。
@@ -329,7 +343,7 @@ export class Engine {
       this.proc = null;
       this.clock.clearTimeout(this.timer);
       const kind = !result ? 'unknown' : result.code === 0 && !result.signal ? 'clean' : 'abnormal';
-      this.#ended(proc.generation, kind, `引擎意外退出（${describe(result)}）${proc.tail.at(-1) ? '：' + proc.tail.at(-1) : ''}`);
+      this.#ended(proc.generation, kind, withTail(`引擎意外退出（${describe(result)}）`, proc));
     });
     this.#watchHealth(proc, 0);
     for (const listener of this.listeners) {
@@ -347,19 +361,22 @@ export class Engine {
       if (ok || failures + 1 < HEALTH_FAILURES) return this.#watchHealth(proc, ok ? 0 : failures + 1);
       this.proc = null;
       proc.child.kill('SIGKILL');
-      this.#ended(proc.generation, 'abnormal', `引擎连续 ${HEALTH_FAILURES} 次探活失败，已强制结束`);
+      this.#ended(proc.generation, 'abnormal', { reason: `引擎连续 ${HEALTH_FAILURES} 次探活失败，已强制结束` });
     }, HEALTH_MS);
   }
 
   // 意外退出、起不来或被判挂住之后：指数退避重启，连续失败超过上限就停在 failed。稳定运行够久后重新计数。
-  #ended(generation, kind, reason) {
+  #ended(generation, kind, { reason, summary = reason }) {
     if (this.#stale(generation)) return;
     this.pending = worse(this.pending ?? 'clean', kind);
     if (this.readyAt !== undefined && this.clock.now() - this.readyAt >= STABLE_MS) this.failures = 0;
     this.readyAt = undefined;
-    if (++this.failures > RESTARTS) return this.#set('failed', `${reason}；已连续重启 ${RESTARTS} 次，不再重试`);
+    if (++this.failures > RESTARTS) {
+      const given = `；已连续重启 ${RESTARTS} 次，不再重试`;
+      return this.#set('failed', { reason: reason + given, summary: summary + given });
+    }
     const delay = Math.min(BACKOFF_MS * 2 ** (this.failures - 1), BACKOFF_MAX_MS);
-    this.#set('backoff', reason, { attempt: this.failures, retryAt: this.clock.now() + delay });
+    this.#set('backoff', { reason, summary }, { attempt: this.failures, retryAt: this.clock.now() + delay });
     this.timer = this.clock.setTimeout(() => { if (!this.#stale(generation)) this.launching = this.#launch(); }, delay);
   }
 }

@@ -20,7 +20,7 @@ export const fakeCoda = (dir, fake, handlers = new Map()) => ({
   plugin: { state: dir }, spawn: fake.spawn, handlers,
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
   handle: (kind, operation, fn) => { handlers.set(`${kind} ${operation}`, fn); return { dispose: () => handlers.delete(`${kind} ${operation}`) }; },
-  put: async () => ({ owner: 'machine-a', id: 'r1' }),
+  put: async () => ({ owner: 'machine-a', id: 'r1' }), delete: async () => {},
   error: (code, message, extra) => Object.assign(new Error(message), { code, ...extra }),
   views: { register: () => ({ dispose() {} }) },
 });
