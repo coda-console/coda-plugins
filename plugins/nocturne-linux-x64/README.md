@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.5.0` 的制品来自 nocturne 提交 `fbe38c3`（[nocturne-linux-amd64-fbe38c3](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-fbe38c3)，归档 SHA-256 `4d330ead3b15c1f6e97ce061bf04661e1f5a44e151531147502ecf7746555bfa`），Linux 原生沙箱补齐 `exec.rules`（`exec-rules@1` 与运行器特性 `linux-exec`）的受控命令中继与命名空间内缺失命令路径覆盖；描述显式指定客体 `SHELL` 与 `provider` 规则时原样保留。
+
 `2.4.0` 的制品来自 nocturne 提交 `f5d4c63`（[nocturne-linux-amd64-f5d4c63](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-f5d4c63)，归档 SHA-256 `e535b2c5deb3e77fc26e650ea0c590bf922d89055e6e1c7969893bd48b1bd17b`），Linux 原生沙箱支持在私有 HOME 中以 FUSE 提供虚拟凭据文件（`credential-files@1`），并通过 `credentials` / `credential-writeback` 自动刷新写回。
 
 `2.3.0` 的制品来自 nocturne 提交 `651e436`，新增系统级 `systemd` socket 独立执行身份切换、跨 UID `home`/`forget` 会话管理、客体原路径工作区视图与固定 `/workspace/view/home`、初始化四键输出，并将版本对齐为 `LAYER_VERSION=2.3.0`。
@@ -14,10 +16,10 @@
 
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-f5d4c63 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-f5d4c63) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-fbe38c3 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-fbe38c3) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.4.0"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.5.0"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
