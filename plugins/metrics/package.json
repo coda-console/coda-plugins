@@ -7,7 +7,7 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.1.1",
+  "version": "0.1.2",
   "categories": [
     "机器与资源"
   ],
@@ -304,7 +304,7 @@
       {
         "name": "metrics/series@1",
         "title": "观测存储",
-        "description": "每台采集机唯一的本地时序库：持有机发布一条发现记录（来源数、序列数与有界微曲线预览），按需查询序列目录、区间数据、统计与存储占用，并管理保留期与按来源清理。",
+        "description": "每台采集机唯一的本地时序库：持有机发布一条发现记录（来源数、序列数与有界微曲线预览；微曲线按 5 分钟节流发布，趋势查询仍读实时数据），按需查询序列目录、区间数据、统计与存储占用，并管理保留期与按来源清理。",
         "spec": {
           "type": "object",
           "properties": {
@@ -419,7 +419,7 @@
                 "omittedObjects"
               ],
               "additionalProperties": false,
-              "description": "有界微曲线预览：每对象至多 2 条首选指标、每条至多最近 24 个等距桶，序列化后不超过 2048 字节。"
+              "description": "有界微曲线预览：每对象至多 2 条首选指标、每条至多最近 24 个等距桶，序列化后不超过 2048 字节；发现记录里的微曲线按 5 分钟节流发布，内容无变化不重发，趋势下钻仍读实时数据。"
             }
           },
           "required": [
@@ -448,7 +448,7 @@
             "updatedAt": {
               "type": "integer",
               "minimum": 0,
-              "description": "状态更新时刻。"
+              "description": "状态更新时刻：只有 overBudget、lastError 等状态字段实际变化时才推进，状态不变不写。"
             }
           },
           "required": [],

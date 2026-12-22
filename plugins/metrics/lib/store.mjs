@@ -167,7 +167,16 @@ class Store {
 
   get status() { return this.meta('status', { overBudget: false, lastError: null, updatedAt: 0 }); }
 
-  setStatus(patch) { this.setMeta('status', { ...this.status, ...patch, ...(typeof patch.lastError === 'string' && { lastError: clip(patch.lastError) }), updatedAt: this.now() }); }
+  setStatus(patch) {
+    const current = { ...this.status };
+    delete current.updatedAt;
+    const changes = { ...patch };
+    delete changes.updatedAt;
+    const next = { ...current, ...changes };
+    if (typeof next.lastError === 'string') next.lastError = clip(next.lastError);
+    const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
+    for (const key of keys) if (current[key] !== next[key]) { this.setMeta('status', { ...next, updatedAt: this.now() }); return; }
+  }
 
   // 设置：rawRetentionHours、m1RetentionHours、m15RetentionDays、maxBytes、maxSeries；不给的沿用当前值。
   configure(config) {
