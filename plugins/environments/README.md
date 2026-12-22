@@ -2,7 +2,7 @@
 
 持有本机的工作环境正本：`coda/work-environment@2` 与锚点 `coda/environment-manager@1` 的实现者。两种种类由 Coda 宿主定义并登记为本机种类，宿主只认 npm 包 `@coda-console/environments` 这一个实现者。设计见 coda-env 的 `docs/proposals/environment-record-holder-and-admission.md`。
 
-0.3.0 需要宿主 API Level 97，支持从 @1 单向迁移、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
+0.4.0 需要宿主 API Level 98，支持从 @1 单向迁移、登记目录型环境、绑定、启停、退役与准入；`approve`、`pull`、`derive` 不在这一版。
 
 ## 锚点
 
@@ -13,13 +13,22 @@
 | `list` | 列出本机环境：引用、修订、名称、图标、状态、配置是否齐全、文件来源。`fileSource` 过滤：`none` 只留无目录环境；`directory`、`composition` 按种类，给了 `project` 再按目录。`use` 下预设环境另给席位摘要，不合记录校验的环境不列。 |
 | `draft` | 起草一条新环境，不建记录，回 `draftId`、`digest` 与相对空环境的对比摘要。 |
 | `save` | 新建一条环境，初始 `state` 默认 active，导入给 disabled。`expectedRevision` 为 `null`，给完整 `spec`，或给 `draftId` 加 `digest` 采用一份新建草稿。结果同 `get(manage)`。 |
-| `migrate` | 仅本机编排可续做写，按来源 ID 和修订逐条提交 `{requestId,environmentId,revision,spec,status}`，返回 `{record,revision}`。 |
+| `migrate` | 仅本机编排可续做写，返回 `{record,revision}`。两种输入二选一：按来源 ID 和修订逐条迁移 `{requestId,environmentId,revision,spec,status}`，或逐个登记目录 `{requestId,project:{id,name,kind}}`（见「目录型环境」）。 |
 
 本机新建的 key 取 `env:` 加由 `requestId` 派生的 UUID。同 key 的记录已在时拒绝（`conflict`）。
 
 迁移按 `env:<旧环境 ID>` 先写不带基准的定义，再写 `legacy.base`，记录来源修订和首写修订。首写不出现在列表，不能使用或编辑。宿主在写入事务中核对来源，补基准时冻结旧定义。中断后重读，按相同来源补基准，来源抢先变化则按宿主核准的新定义重新准备。已生效的记录不再覆盖，重放返回原切换修订。
 
 普通起草与保存必须省略 `legacy`，已有来源由插件保留。使用态列表与单读仅在顶层带 `legacy.environmentId`。本人确认恢复由宿主推进旧修订，宿主过滤已失效的记录。插件保留原基准，拒绝按新修订再迁。开关关闭不解冻旧定义。
+
+## 目录型环境
+
+本机编排逐个交来目录，插件以固定键 `project:<目录 ID>` 写一条 `{name, fileSource:{kind,project}, capabilities:{mode:"directory"}}`，状态 `active`、`ready`。`kind` 是 `directory` 或 `composition`。记录只作登记：生效的插件与设置仍由宿主按目录现算，记录里没有它们，也不带 `legacy` 与 `local`。
+
+- 同样的内容再交来不写，修订不变；名称或种类与交来的不同就改写同一条，ID 不变。
+- 键上的记录已不是目录型（改成了显式配置）时原样返回它的引用与修订，不写，重启后的扫描不会把它盖回去。
+- 机主改这类记录由宿主的写入核对拒绝，插件的 `save`、`bind`、`configure`、`retire` 不另判。
+- `get`、`list` 照常给出这类记录；从默认列表里隐去它们也是宿主的事。
 
 ## 单条环境
 

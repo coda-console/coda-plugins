@@ -832,3 +832,109 @@ test('真实 Git 向量迁入后，默认席位使用原绑定、设置和授权
   assert.deepEqual(answer.effective.capabilities.allowedOperations, spec.allowedOperations);
   assert.deepEqual(answer.effective.plugins.map(p => p.plugin), ['notes']);
 });
+
+// —— 登记目录：migrate 的目录形状 ——
+
+const PROJECT = '55555555-5555-4555-8555-555555555555';
+const directory = (more = {}, requestId = 'd1') => ({ requestId, project: { id: PROJECT, name: 'coda-env', kind: 'composition', ...more } });
+const registeredAt = h => h.records.get(`${ENV}\0project:${PROJECT}`);
+const environmentKeys = h => [...h.records.keys()].filter(key => key.startsWith(ENV));
+
+test('登记目录：固定键写一条目录型环境，只记名称、文件来源与 directory 模式', async t => {
+  const h = await started(t);
+  const result = await h.manager('migrate', directory(), CODA);
+  const entry = registeredAt(h);
+  assert.deepEqual(entry.spec, { name: 'coda-env', fileSource: { kind: 'composition', project: PROJECT }, capabilities: { mode: 'directory' } });
+  assert.deepEqual(entry.status, { state: 'active', setup: 'ready' });
+  assert.deepEqual(result, { record: { kind: ENV, id: entry.id }, revision: entry.version });
+  assert.equal(workEnvironmentV2RecordProblem(entry, { holder: MACHINE }), null);
+});
+
+test('登记目录重复交来只有一条、修订不变；改名与种类变化改写同一条', async t => {
+  const h = await started(t);
+  const [a, b] = await Promise.all([h.manager('migrate', directory(), CODA), h.manager('migrate', directory({}, 'd2'), CODA)]);
+  assert.deepEqual(a, b);
+  const writes = h.puts.length;
+  assert.deepEqual(await h.manager('migrate', directory({}, 'd3'), CODA), a);
+  assert.deepEqual(await h.resumed.manager('migrate', directory()), a);
+  assert.equal(h.puts.length, writes);
+
+  const before = structuredClone(registeredAt(h));
+  const renamed = await h.manager('migrate', directory({ name: '改过的名字' }), CODA);
+  assert.deepEqual(renamed.record, a.record);
+  assert.notEqual(renamed.revision, a.revision);
+  assert.deepEqual(registeredAt(h).spec, { ...before.spec, name: '改过的名字' });
+  assert.deepEqual(registeredAt(h).status, before.status);
+
+  const plain = await h.manager('migrate', directory({ name: '改过的名字', kind: 'directory' }), CODA);
+  assert.deepEqual(plain.record, a.record);
+  assert.deepEqual(registeredAt(h).spec.fileSource, { kind: 'directory', project: PROJECT });
+  assert.deepEqual(environmentKeys(h), [`${ENV}\0project:${PROJECT}`]);
+});
+
+// 中断后续做：建与改写、写前与写后断连，结果都与一次做完的一样，做完后再交来不写。
+for (const rewrite of [false, true]) for (const written of [false, true]) test(`登记目录${rewrite ? '改写' : '新建'}在写${written ? '后' : '前'}断连，续做结果一致`, async t => {
+  const input = directory(rewrite ? { name: '新名字' } : {}, 'd2');
+  const run = async interrupt => {
+    const h = await started(t);
+    if (rewrite) await h.manager('migrate', directory(), CODA);
+    let result;
+    if (interrupt) {
+      const put = h.coda.put;
+      let broken = true;
+      h.coda.put = async (...args) => {
+        if (!broken) return put(...args);
+        broken = false;
+        if (written) await put(...args);
+        throw new Error('断连');
+      };
+      await assert.rejects(h.manager('migrate', input, CODA), /断连/);
+      deactivate();
+      await activate(h.coda);
+      result = await h.resumed.manager('migrate', input);
+    } else result = await h.manager('migrate', input, CODA);
+    const writes = h.puts.length;
+    assert.deepEqual(await h.manager('migrate', input, CODA), result);
+    assert.equal(h.puts.length, writes);
+    assert.deepEqual(environmentKeys(h), [`${ENV}\0project:${PROJECT}`]);
+    const { spec, status } = registeredAt(h);
+    deactivate();
+    return { result, spec, status };
+  };
+  assert.deepEqual(await run(true), await run(false));
+});
+
+test('登记目录只认本机编排，混写与不合协议的输入被拒，不写记录', async t => {
+  const h = await started(t);
+  for (const caller of [OWNER, { ...OWNER, machine: MACHINE }, { machine: MACHINE, plugin: 'environments' }, { machine: OTHER }, null]) {
+    await assert.rejects(h.manager('migrate', directory(), caller), { code: 'forbidden' });
+    await assert.rejects(h.resume(MANAGER, h.anchor, 'migrate', directory(), caller), { code: 'forbidden' });
+  }
+  for (const input of [{ ...migration, ...directory() }, { ...directory(), environmentId: REPO }, directory({ kind: 'none' }), directory({ name: ' ' }), { requestId: 'empty' }])
+    await assert.rejects(h.manager('migrate', input, CODA), { code: 'invalid_input' });
+  assert.deepEqual(environmentKeys(h), []);
+});
+
+test('记录已是 explicit 时原样返回，不写；重启后再扫描与续做也不盖回去', async t => {
+  const h = await started(t);
+  const { record, revision } = await h.manager('migrate', directory(), CODA);
+  // 以后同一个键升级成显式配置：能力段换成 explicit，带上插件。
+  const upgraded = await h.coda.put({ kind: ENV, key: `project:${PROJECT}` }, { spec: { name: '升级后的名字', fileSource: { kind: 'composition', project: PROJECT },
+    plugins: [{ plugin: 'review', scope: 'machine' }], capabilities: { mode: 'explicit' } }, status: { state: 'disabled', setup: 'ready' } });
+  assert.notEqual(upgraded.version, revision);
+  const writes = h.puts.length, kept = structuredClone(registeredAt(h));
+  deactivate();
+  await activate(h.coda);
+  // 锚点按固定键重写一次，环境记录不动。
+  for (const result of [await h.manager('migrate', directory({}, 'd2'), CODA), await h.resumed.manager('migrate', directory())])
+    assert.deepEqual(result, { record, revision: upgraded.version });
+  assert.deepEqual(h.puts.slice(writes), [MANAGER]);
+  assert.deepEqual(registeredAt(h), kept);
+});
+
+test('省略能力段的记录等同 explicit，同样原样返回', async t => {
+  const h = await started(t);
+  const original = await h.coda.put({ kind: ENV, key: `project:${PROJECT}` }, { spec: { name: '手写' }, status: { state: 'active' } });
+  assert.deepEqual(await h.manager('migrate', directory(), CODA), { record: { kind: ENV, id: original.id }, revision: original.version });
+  assert.deepEqual(registeredAt(h), original);
+});
