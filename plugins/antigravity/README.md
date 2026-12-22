@@ -134,7 +134,7 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`noctu
 
 `antigravity.idleSnapshot` 默认开启。agy 的 `session/prompt` 在一轮结束时才应答。双向静默且没有未答请求时，运行器询问 `idle.check`，插件确认空闲后，运行器才可对最近活动过的 TCP 连接申请存盘豁免。运行器负责暂停、盘点、加密存盘、代次、唤醒时重新核权和透明接续。不能恢复时走冷启动。
 
-关闭设置或旧版直连会话缺少可撤权的参与者绑定时，插件声明 `idleSnapshot: false`，运行器清理旧快照，既不恢复也不存盘。快照可能包含 agy 内存中的登录信息。密钥和快照都保存在出借机的私有会话目录里，不防能读取同一用户文件的进程。撤权时插件请求 Core 停止会话，再删除整个目录。
+关闭设置或旧版直连会话缺少可撤权的参与者绑定时，插件声明 `idleSnapshot: false`，运行器清理旧快照，既不恢复也不存盘，插件也只转发标准流、不旁听协议。快照可能包含 agy 内存中的登录信息。密钥和快照都保存在出借机的私有会话目录里，不防能读取同一用户文件的进程。撤权时插件请求 Core 停止会话，再删除整个目录。
 
 在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。设置 `CODA_TEST_OLD_NOCTURNE_LEND` 为从 agent-layer（现 Nocturne）提交 `6ca095a` 用 `go build -ldflags "-X main.version=6ca095a" ./cmd/layer-lend` 构建的运行器绝对路径，运行 `node --test test/plugins/antigravity/friend-runtime.test.mjs` 可复现旧版拒绝：它仍回答旧的 `layer-lend-version@1`，在版本核对时被拒（「无法查询出借运行器版本」）；缺 `mcp-forward` 的拒绝由当前 schema 的样本覆盖。运行器内部用例见 nocturne 的 `lend/tests/`。
 

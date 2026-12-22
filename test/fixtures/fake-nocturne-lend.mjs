@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
-import { text } from 'node:stream/consumers';
+import { buffer, text } from 'node:stream/consumers';
 import { setTimeout as wait } from 'node:timers/promises';
 
 assert.equal(process.env.CODA_AGENT_SANDBOX_CANDIDATES, undefined);
@@ -31,7 +31,7 @@ for (const action of plan.steps) {
   if (action.wait) await wait(action.wait);
   if (action.output) process.stdout.write(action.output);
   if (action.stderr) process.stderr.write(action.stderr);
-  if (action.echo) process.stdout.write(await text(process.stdin));
+  if (action.echo) process.stdout.write(await buffer(process.stdin));
   if (action.consume) await text(process.stdin);
   // The plugin asks network.stats on this channel; `serve` answers it with `result` or `error`, or reads it and stays silent (`hang`).
   if (action.serve) {
