@@ -1233,15 +1233,15 @@ test('the session publishes its title as session info, and a stopped turn starts
   assert.deepEqual(info, { sessionUpdate: 'session_info_update', title: '隐藏空白思考' });
 });
 
-// A model service of another plugin, as Coda hands it to Claude's processes (docs/plugins.md「模型服务」): listing `models`;
-// `env` chooses it alone.
+// A model service of another plugin, as Coda hands it to Claude's processes (docs/plugins.md「模型服务」): listing `models`,
+// each an ID or the entry as listed; `env` chooses it alone.
 async function modelService(t, { ref = 'magpie/anthropic', title = 'Magpie · Anthropic', models = ['fake/alpha', 'fake/beta'], path = '' } = {}) {
   const { createServer } = await import('node:http');
   const asked = [];
   const server = createServer((request, response) => {
     asked.push(request.url);
     response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({ data: models.map(id => ({ id })) }));
+    response.end(JSON.stringify({ data: models.map(model => typeof model === 'string' ? { id: model } : model) }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -1292,6 +1292,41 @@ test('the chosen model service\'s models are listed beside Claude\'s own; a turn
   // Between Claude's own models the query itself switches, as before.
   await set('model', 'fixture-model-v1');
   assert.deepEqual([queries.get(c.sessionId), fourth.model], [fourth, 'fixture-model-v1']);
+});
+
+test('each switch of model runs with the new model\'s window or none, and a window the user set is left to stand', async t => {
+  const models = [{ id: 'small', context_length: 131072 }, { id: 'large', context_length: 200000 }, 'unsaid'];
+  const service = await modelService(t, { models });
+  const windows = async env => {
+    const c = await setup(t, { env: { ...service.env, ...env } });
+    const listed = (await c.open()).configOptions.find(o => o.id === 'model').options[1].options;
+    assert.deepEqual(listed[0], { value: 'magpie/anthropic/small', name: 'small' }, 'the window is not told to Coda');
+    const ran = [];
+    for (const model of ['magpie/anthropic/small', 'magpie/anthropic/large', 'magpie/anthropic/small', 'magpie/anthropic/unsaid', 'magpie/anthropic/large', 'other-model']) {
+      await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: model });
+      await c.prompt('hello');
+      const { options } = queries.get(c.sessionId);
+      assert.equal(options.settings.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS, undefined, 'not above the user\'s settings');
+      ran.push(options.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
+    }
+    return ran;
+  };
+  assert.deepEqual(await windows({}), ['131072', '200000', '131072', undefined, '200000', undefined]);
+  assert.deepEqual(await windows({ CLAUDE_CODE_MAX_CONTEXT_TOKENS: '64000' }), Array(6).fill('64000'));
+});
+
+test('the window told on a service\'s model is that model\'s, whatever the history\'s other models have', async t => {
+  const service = await modelService(t);
+  const c = await setup(t, { env: service.env });
+  await c.open();
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+  const pending = c.prompt('manual'); await until(() => queries.get(c.sessionId).inputId);
+  const query = queries.get(c.sessionId);
+  query.emit({ type: 'assistant', message: { id: 'request', usage: { input_tokens: 100 }, content: [] } });
+  query.emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuid: query.inputId,
+    modelUsage: { 'claude-custom-1': { contextWindow: 1000000 }, 'fake/alpha': { contextWindow: 131072 } } });
+  await pending;
+  assert.equal(c.updates().findLast(u => u.sessionUpdate === 'usage_update').size, 131072);
 });
 
 test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says neither', async t => {
