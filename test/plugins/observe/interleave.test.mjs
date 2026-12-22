@@ -47,7 +47,7 @@ async function sequence(t, seed) {
 
   const check = async () => {
     const samples = inVm();
-    // 1. 标记为 1 ⇒ 清单里每个样本都在引擎里，值等于账本里先到的那个值。清单不常驻的从账本读回。
+    // 1. 标记为 1 ⇒ 清单里每个样本都在引擎里，值等于账本里留下的那个值。清单不常驻的从账本读回。
     for (const m of vm.find(COMPLETE).filter(s => s.value === 1)) {
       const w = [...mod.journal.windows.values()].find(x => x.end === m.ts && x.producer === m.metric.producer);
       assert.ok(w, `标记 1 的窗口 ${m.ts} 不在账本里`);
