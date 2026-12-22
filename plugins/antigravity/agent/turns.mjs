@@ -85,10 +85,12 @@ export class Turns {
     else if (['session/cancel', 'session/close', 'session/delete'].includes(method)) for (const turn of this.running(params?.sessionId)) turn.stopped = true;
   }
 
-  // Whether agy was asked to go on with `turn`, which it answered with `result`. Not one stopped, already gone on with, or with anything
+  // Whether agy was asked to go on with `turn`, which it answered with `result`. Not one stopped, already gone on with, that the transcript
+  // has end on an error (passed on as it is when the turn said something, background.mjs `finish`), or with anything
   // of the session still open: another prompt, a request of agy's, a tool call (a command in the background keeps its own open), a sub-agent.
   goOn({ id, sessionId, tail, stopped, first }, result) {
     if (first || stopped || !COLON.test(tail) || this.asks.size || this.running(sessionId).length) return false;
+    if (this.attempt(sessionId, (background, session) => background.failed(session))) return false;
     const tools = this.tools.get(sessionId);
     // Without the files of the session, a sub-agent once started cannot be told to have ended.
     if (tools?.calls.size || (this.attempt(sessionId, (background, session) => background.busy(session)) ?? tools?.agents)) return false;
@@ -102,13 +104,14 @@ export class Turns {
     return true;
   }
 
-  // The answer to a prompt to go on becomes the one of Coda's prompt: an error leaves the first answer as it was.
+  // The answer to a prompt to go on becomes the one of Coda's prompt: an error leaves the first answer as it was. What both have is the
+  // later one's, their `usage` added up and their `_meta` merged key by key.
   conclude({ id, first, stopped }, message) {
     const { error, result } = message;
     if (error) this.warn('goOnFailed', error.message);
     delete message.error;
-    const usage = sum(first.usage, result?.usage);
-    Object.assign(message, { id, result: { ...first, ...result, ...(usage && { usage }), ...(stopped && { stopReason: 'cancelled' }) } });
+    const usage = sum(first.usage, result?.usage), _meta = first._meta && result?._meta ? { ...first._meta, ...result._meta } : undefined;
+    Object.assign(message, { id, result: { ...first, ...result, ...(usage && { usage }), ...(_meta && { _meta }), ...(stopped && { stopReason: 'cancelled' }) } });
   }
 
   // agy ended: the answers of the prompts it was going on with, which it had answered before.

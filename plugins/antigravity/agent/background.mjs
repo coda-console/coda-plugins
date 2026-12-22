@@ -130,7 +130,7 @@ export class Background {
 
   // The prompt is answered. With `endTurn`, the text of the upstream error the turn stopped on, or null: also when the transcript
   // could not be read just now, its end is a step still being written or a line that is not a step (the last step is not known),
-  // or the turn said something, which an error agy got over does not.
+  // or the turn said something, which an error agy got over does not. `failed` tells of that error whether or not the turn said something.
   finish(sessionId, endTurn) {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
@@ -138,15 +138,20 @@ export class Background {
     session.prompting = false;
     this.watch(session);
     const step = session.last;
-    return endTurn && read && !session.rest.length && !session.unsure && !session.spoke && session.lastAfterInput && step?.source === 'SYSTEM' && step.type === 'ERROR_MESSAGE' && typeof step.error === 'string' ? step.error.trim() || null : null;
+    const error = endTurn && read && !session.rest.length && !session.unsure && session.lastAfterInput && step?.source === 'SYSTEM' && step.type === 'ERROR_MESSAGE' && typeof step.error === 'string' ? step.error.trim() || null : null;
+    session.failed = error !== null;
+    return session.spoke ? null : error;
   }
+
+  // Whether the prompt answered last stopped on an upstream error, as the transcript has it.
+  failed(sessionId) { return this.sessions.get(sessionId)?.failed ?? false; }
 
   open(sessionId) {
     const dir = join(this.brain, sessionId, '.system_generated');
     const file = join(dir, 'logs/transcript.jsonl');
     let offset = 0; try { offset = statSync(file).size; } catch { /* not there yet: all of it is new */ }
     const session = { id: sessionId, dir, file, offset, rest: Buffer.alloc(0), calls: new Map(), tasks: new Set(), timer: null,
-      last: null, unsure: false, input: false, lastAfterInput: false, spoke: false, prompting: false, known: new Set(), live: new Set(), seen: new Set() };
+      last: null, unsure: false, input: false, lastAfterInput: false, spoke: false, failed: false, prompting: false, known: new Set(), live: new Set(), seen: new Set() };
     // The sub-agents and notes there already are belong to before.
     if (this.waits()) { session.known = new Set(children(dir).keys()); idled(dir, session.seen); }
     this.sessions.set(sessionId, session);

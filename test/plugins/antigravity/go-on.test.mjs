@@ -12,7 +12,7 @@ import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { Turns } from '../../../plugins/antigravity/agent/turns.mjs';
-import { CHILD, COMMAND, acp, apiError, input, record, running } from './background-fixture.mjs';
+import { CHILD, COMMAND, acp, answer, apiError, input, record, running } from './background-fixture.mjs';
 import { session as fakeSession } from './ids.mjs';
 
 const S1 = fakeSession(1);
@@ -88,12 +88,12 @@ for (const entry of ['ordinary', 'isolated']) {
   test(`${entry}: a turn that stops at a colon is gone on with, and Coda's prompt is answered once, under its own id`, async t => {
     const usage = (n, more) => ({ inputTokens: n, outputTokens: 2 * n, cachedReadTokens: 3 * n, thoughtTokens: n, totalTokens: 6 * n, ...more });
     const s = await open(t, entry, [
-      { updates: [chunk('**动手前只确认'), chunk('两个小决策：'), chunk('**\n\n'), thought, usageUpdate], result: { usage: usage(100, { cachedWriteTokens: 7 }), _meta: { kept: 1 } } },
-      { ...REST, result: { usage: usage(1) } }, { updates: [chunk('好的。')] }]);
+      { updates: [chunk('**动手前只确认'), chunk('两个小决策：'), chunk('**\n\n'), thought, usageUpdate], result: { usage: usage(100, { cachedWriteTokens: 7 }), _meta: { kept: 1, both: 1 } } },
+      { ...REST, result: { usage: usage(1), _meta: { both: 2, added: 3 } } }, { updates: [chunk('好的。')] }]);
     const reply = await s.prompt();
     assert.equal(reply.result.stopReason, 'end_turn');
     assert.deepEqual(reply.result.usage, usage(101, { cachedWriteTokens: 7 }), 'agy counts each prompt on its own: the two add up');
-    assert.deepEqual(reply.result._meta, { kept: 1, ...(entry === 'isolated' && { coda: { runtimeDiagnostics: DIAGNOSTICS } }) });
+    assert.deepEqual(reply.result._meta, { kept: 1, both: 2, added: 3, ...(entry === 'isolated' && { coda: { runtimeDiagnostics: DIAGNOSTICS } }) });
     assert.deepEqual(s.texts(), ['**动手前只确认', '两个小决策：', '**\n\n', '1. 用哪个库？']);
     const [first, second] = s.sent();
     assert.equal(first.id, 'coda-1');
@@ -206,6 +206,13 @@ test('ordinary: with the files of the session, a sub-agent or a command that sti
   const failed = await open(t, 'ordinary', dir => [{ updates: [chunk(HALF)] }, { file: join(dir, 'logs/transcript.jsonl'), steps: [input(1), apiError(2)] }], { waits: true });
   assert.equal((await failed.prompt()).result.stopReason, 'end_turn');
   assert.equal(failed.sent().length, 2);
+  // Of the turn itself: the error it ended on keeps it as it is, though it said something; one that agy got over does not.
+  const steps = [input(1), apiError(2)];
+  for (const [after, prompts] of [[[], 1], [[answer(3)], 2]]) {
+    const s = await open(t, 'ordinary', dir => [{ updates: [chunk(HALF)], file: join(dir, 'logs/transcript.jsonl'), steps: [...steps, ...after] }, REST]);
+    assert.equal((await s.prompt()).result.stopReason, 'end_turn');
+    assert.equal(s.sent().length, prompts);
+  }
 });
 
 test('Turns: with another prompt of the session waiting, or nothing to write to agy any more, the answer is passed on', () => {
