@@ -26,6 +26,8 @@
 //    read. Nothing else of the relay changes.
 // (The state of 5 and 8 — the prompts, the held chunk, the retry notices, the transcript — is turns.mjs, also used by the packaged entry.)
 // 9. Auto answers agy's permission request for verified host MCP once; the shim still delegates to Coda's socket.
+// 10. A turn agy ends well on a text that stops at a colon is gone on with once, by a prompt of the entry's own, before Coda's prompt is
+//    answered (turns.mjs).
 import { spawn } from 'node:child_process';
 import { writeSync } from 'node:fs';
 import { agyTool } from '../scripts/agy.mjs';
@@ -70,8 +72,10 @@ const NOTES = {
   held: text => `agy 答 end_turn，但这一轮以一条上游错误提示收尾，提示不转给 Coda，改作这一轮的错误：${text}\n`,
   transcript: text => `agy 答 end_turn，但会话记录里这一轮最后一步是上游错误，改作这一轮的错误：${text}\n`,
   retry: text => `agy 重试模型请求，提示不转给 Coda：${text.trim()}\n`,
+  goOn: () => 'agy 的回复停在冒号就答 end_turn，已自动请它接着写完\n',
+  goOnFailed: text => `agy 接着写时出错，这一轮按原来的回答结束：${text}\n`,
 };
-const turns = new Turns({ background, warn: (kind, text) => process.stderr.write(NOTES[kind](text)) });
+const turns = new Turns({ background, input: () => !stopping && agy.stdin.writable ? agy.stdin : null, warn: (kind, text) => process.stderr.write(NOTES[kind](text)) });
 // Messages the turns let go of are told to Coda as they came.
 const tell = messages => { for (const message of messages) process.stdout.write(`${JSON.stringify(message)}\n`); };
 
@@ -116,6 +120,7 @@ function probe(id) {
 
 relay(process.stdin, agy.stdin, message => {
   const { method, params, id } = message;
+  turns.heard(message);
   if (method === 'session/new' && probeMark(params) !== undefined) {
     if (!('id' in message)) return false;
     if (!probeMark(params)) answer(id, { error: { code: -32602, message: '_meta.coda.probe 只能为 true' } });
@@ -184,10 +189,10 @@ relay(process.stdin, agy.stdin, message => {
   }
 });
 relay(agy.stdout, process.stdout, message => {
-  const { method, params, id } = message;
   const screened = turns.screen(message);
   tell(screened.before);
   if (!screened.keep) return false;
+  const { method, params, id } = message; // the answer of a prompt may have changed its id
   if (!method) {
     if (initializing.delete(id) && message.result?.agentCapabilities) {
       const capabilities = message.result.agentCapabilities;
@@ -244,6 +249,7 @@ relay(agy.stdout, process.stdout, message => {
     if (!full.has(params?.sessionId) && !trustedAuto) return;
     const allow = params.options?.find(option => option?.kind === 'allow_once');
     if (!allow) return;
+    turns.heard({ id });
     agy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'selected', optionId: allow.optionId } } })}\n`);
     return false;
   }
@@ -257,6 +263,7 @@ agy.stdin.on('error', () => {});
 agy.on('error', () => process.exit(1));
 agy.on('close', (code, signal) => {
   const exitCode = stopping ? 0 : code ?? 1; // as agy ended: Coda's input closing during the drain below does not make it a stop
+  tell(turns.settle());
   const pending = turns.pendingIds();
   turns.clear();
   if (!stopping) background.closeAll();

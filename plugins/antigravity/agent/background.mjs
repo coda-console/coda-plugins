@@ -122,6 +122,12 @@ export class Background {
     if (session) session.spoke = true;
   }
 
+  // Whether a command in the background or a sub-agent of the session still runs, as last read; null when that is not looked for.
+  busy(sessionId) {
+    const session = this.sessions.get(sessionId);
+    return session && this.waits() ? session.tasks.size + session.live.size > 0 : null;
+  }
+
   // The prompt is answered. With `endTurn`, the text of the upstream error the turn stopped on, or null: also when the transcript
   // could not be read just now, its end is a step still being written or a line that is not a step (the last step is not known),
   // or the turn said something, which an error agy got over does not.
