@@ -195,6 +195,8 @@ for (const [name, options, message, unlisted = true] of [
   ['userns-unavailable', { check: refusedAt('ready', '本机不许 Nocturne 建立命名空间'), code: 69 }, '本机不许 Nocturne 建立命名空间'],
   ['a refused description', { check: refusedAt('supported', '插件给出的适配器描述无效'), code: 65 }, '插件给出的适配器描述无效'],
   ['a refusal without a reason', { check: { ...PASSED, ready: { ok: false } }, code: 69 }, /不可用或安全检查失败/],
+  ['a level not plainly true', { check: { ...PASSED, ready: { ok: 'false' } } }, /不可用或安全检查失败/],
+  ['a session\'s level not plainly true', { check: { ...PASSED, startable: { ok: 1 } } }, /不可用或安全检查失败/, false],
   ['no JSON', { check: 'oops' }, /不可用或安全检查失败/],
   ['another schema', { check: { ...PASSED, schema: 'nocturne-lend-check@2' } }, /不可用或安全检查失败/],
   ['no answer in time', { check: null }, /不可用或安全检查失败/],
@@ -256,11 +258,11 @@ test('forgetting a session has the runner forget it first; one it cannot forget 
   await activate(host.coda);
   const kind = 'coda/agent-runtime@1', [{ id }] = await host.coda.list(kind);
   const machine = 'ed25519:' + '1'.repeat(64);
-  const make = async bound => {
+  const make = async (bound, identity = nocturne) => {
     const participant = randomUUID();
     const directory = join(state, 'isolated-sessions', hash('sha256', JSON.stringify(['core', machine, id])), participant);
     await mkdir(directory, { recursive: true });
-    if (bound) await writeFile(bindingPath(directory, randomUUID()), JSON.stringify(nocturne));
+    if (bound) await writeFile(bindingPath(directory, randomUUID()), JSON.stringify(identity));
     return { directory, forget: () => host.call({ kind, id }, 'forget', { participant }, { caller: { machine, plugin: 'coda' } }) };
   };
   const session = await make(true);
@@ -272,6 +274,12 @@ test('forgetting a session has the runner forget it first; one it cannot forget 
   await session.forget();
   await assert.rejects(stat(session.directory), { code: 'ENOENT' });
   await assert.rejects(stat(runner.home(session.directory)), { code: 'ENOENT' });
+  // Another provider's session is that one's runner's to forget, not Nocturne's.
+  const other = await fakeRunner(), foreign = await make(true, { provider: 'another', implementation: 'own' });
+  const { spec, ...rest } = candidate(other.manifest);
+  await sandboxProbe(host, [...enabled(runner), { ...rest, provider: 'another', spec: { ...spec, implementation: 'own' } }]);
+  await foreign.forget();
+  assert.deepEqual((await other.calls('forget')).map(call => call.session), [foreign.directory]);
   // One that never ran in the sandbox is not the runner's.
   const sealed = await make(false);
   await sealed.forget();
@@ -282,7 +290,8 @@ test('forgetting a session has the runner forget it first; one it cannot forget 
 test('a history kept by the runner: stale tools go once, a missing one is skipped, any other failure says so', async () => {
   const runner = await fakeRunner(), directory = await scratch(), id = randomUUID(), cwd = '/srv/my.repo';
   const history = () => new SandboxHistory({ runner: runner.binary, directory });
-  const missing = history();
+  // The runner's answer stands over what the binding says.
+  const missing = new SandboxHistory({ runner: runner.binary, directory, metadata: { hasHistory: true } });
   await missing.refreshTools(id, cwd);
   assert.equal(await missing.exists(id, cwd), false);
   assert.deepEqual((await runner.calls()).map(call => call.operation), ['get', 'get']);
@@ -298,11 +307,22 @@ test('a history kept by the runner: stale tools go once, a missing one is skippe
   await again.refreshTools(id, cwd);
   assert.equal(await again.exists(id, cwd), true);
   const calls = await runner.calls('home');
-  assert.deepEqual(calls.map(call => call.operation), ['get', 'get', 'get', 'put', 'get']);
+  assert.deepEqual(calls.map(call => call.operation), ['get', 'get', 'get', 'put', 'get', 'get']);
   assert.ok(calls.every(call => call.session === directory && call.path === `.claude/projects/-srv-my-repo/${id}.jsonl`));
 
   await assert.rejects(new SandboxHistory({ runner: '/usr/bin/false', directory }).refreshTools(id, cwd), /无法读写/);
   await assert.rejects(new SandboxHistory({ runner: '/nowhere', directory }).refreshTools(id, cwd), { code: 'ENOENT' });
+});
+
+test('what the lender keeps of a session changes only once it is written', async () => {
+  const directory = await scratch(), id = randomUUID(), file = bindingPath(directory, id);
+  const history = new SandboxHistory({ runner: '/nowhere', directory: join(directory, 'absent'), metadata: { ...nocturne } });
+  await assert.rejects(history.save(id, { title: 'lost', hasHistory: true }), { code: 'ENOENT' });
+  assert.deepEqual(history.metadata, nocturne);
+  history.directory = directory;
+  await Promise.all([history.renameSession(id, 'kept'), history.save(id, { hasHistory: true })]);
+  assert.deepEqual(history.metadata, { ...nocturne, title: 'kept', hasHistory: true });
+  assert.deepEqual(JSON.parse(await readFile(file)), history.metadata);
 });
 
 // The model: a title for a request without tools, else one numbered answer.
@@ -400,7 +420,11 @@ test('a session across UIDs: resumed each turn and once reopened, by its binding
   const { messages } = endpoint.requests.at(-1);
   for (const text of ['hello first turn', 'hello second turn', 'hello third turn']) assert.ok(JSON.stringify(messages).includes(text), text);
   await again.session.close();
-  assert.deepEqual((await runner.calls('home')).map(call => call.operation), ['get', 'put']);
+  // Before the second turn, then as it was reopened.
+  assert.deepEqual((await runner.calls('home')).map(call => call.operation), ['get', 'get', 'put', 'get']);
+  // A binding that says there is a history does not stand in for the file.
+  await rm(file);
+  await assert.rejects(start(root).open(sessionId), { message: '原生 Claude 会话不存在' });
 
   // One closed before its first turn has nothing to resume.
   const empty = start(root);

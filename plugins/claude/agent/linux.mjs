@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { access, constants, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
+import { matches, readBinding } from './lend.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { project, withoutTools } from './private.mjs';
 
@@ -39,8 +40,11 @@ export class SandboxHistory {
   constructor({ runner, directory, signal, metadata = {} }) { Object.assign(this, { runner, directory, signal, metadata }); }
 
   save(id, change) {
-    Object.assign(this.metadata, change);
-    const write = () => replaceCredentialFile(bindingPath(this.directory, id), JSON.stringify(this.metadata), this.signal);
+    const write = async () => {
+      const metadata = { ...this.metadata, ...change };
+      await replaceCredentialFile(bindingPath(this.directory, id), JSON.stringify(metadata), this.signal);
+      this.metadata = metadata;
+    };
     this.saving = this.saving.then(write, write);
     return this.saving;
   }
@@ -57,28 +61,33 @@ export class SandboxHistory {
     if (code === 0) return stdout;
     if (operation !== 'get' || code !== MISSING) throw new Error('无法读写 Nocturne 里的 Claude 会话历史');
   }
-  async read(id, cwd) {
-    const bytes = await this.home('get', id, cwd);
-    if (bytes) this.metadata.hasHistory = true;
-    return bytes;
-  }
-  async exists(id, cwd) { return !!(this.metadata.hasHistory || await this.read(id, cwd)); }
+  // The runner's word, not `hasHistory`: the file may be gone since.
+  async exists(id, cwd) { return !!await this.home('get', id, cwd); }
 
   // private.mjs refreshTools, across the UIDs.
   async refreshTools(id, cwd) {
-    const lines = (await this.read(id, cwd))?.toString('utf8').split('\n');
+    const lines = (await this.home('get', id, cwd))?.toString('utf8').split('\n');
     const fresh = lines?.map(withoutTools);
     if (fresh?.some((line, i) => line !== lines[i])) await this.home('put', id, cwd, fresh.join('\n'));
   }
 }
 
-// What the runner's UID keeps of the sessions bound in `directory`. `candidate`: the runner Core last resolved, if any.
-export async function forgetSandbox(directory, candidate) {
-  if (!(await readdir(directory)).some(name => /^sandbox-.+\.json$/.test(name))) return;
-  for (const runner of [candidate, SYSTEM_RUNNER]) {
-    if (!runner || !await access(runner, constants.X_OK).then(() => true, () => false)) continue;
+const executable = path => access(path, constants.X_OK).then(() => true, () => false);
+
+// What the runner's UID keeps of the sessions bound in `directory`, each by the runner of its own binding among Core's last
+// `candidates`, else the system's.
+export async function forgetSandbox(directory, candidates) {
+  const runners = new Set();
+  for (const name of await readdir(directory)) {
+    if (!/^sandbox-.+\.json$/.test(name)) continue;
+    const binding = await readBinding(join(directory, name));
+    const runner = candidates.find(({ provider, spec, verified }) => verified === true
+      && matches(binding, { provider, implementation: spec.implementation }))?.resolved?.binaries?.['nocturne-lend'];
+    runners.add(runner && await executable(runner) ? runner : SYSTEM_RUNNER);
+  }
+  for (const runner of runners) {
+    if (!await executable(runner)) continue;
     const { code } = await lendCommand(runner, ['forget'], { directory });
     if (code !== 0) throw new Error('nocturne-lend forget: ' + code);
-    return;
   }
 }

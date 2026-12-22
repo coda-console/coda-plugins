@@ -130,7 +130,8 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
         const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
-        if (schema === 'nocturne-lend-check@1' && supported?.ok && ready?.ok && (!directory || startable?.ok && code === 0))
+        if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
+          && (!directory || startable?.ok === true && code === 0))
           return { ...result, sha256 };
         reason = readiness?.catalog?.reason;
       } catch {}

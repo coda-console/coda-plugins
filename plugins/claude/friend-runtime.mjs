@@ -8,7 +8,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { layerUnready } from './agent/layer.mjs';
-import { matches, nocturne } from './agent/lend.mjs';
 import { forgetSandbox, linuxNative } from './agent/linux.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -36,8 +35,8 @@ let dispose;
 
 export async function activate(coda) {
   const sessions = new Map();
-  // The `nocturne-lend` of Core's last sandbox snapshot.
-  let runner;
+  // Core's last sandbox snapshot.
+  let sandboxes = [];
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
   const installed = await coda.stream(KIND, 'session', async (request, { caller, signal }) => {
@@ -111,7 +110,7 @@ export async function activate(coda) {
       if (error.code !== 'ENOENT') throw error;
     });
     if (!exists) return;
-    if (linuxNative()) await forgetSandbox(directory, runner).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
+    if (linuxNative()) await forgetSandbox(directory, sandboxes).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
     // Forget pre-upgrade SDK history first. The private layout is entirely inside directory.
     const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
     child.stdout.resume();
@@ -136,8 +135,7 @@ export async function activate(coda) {
     remove,
     discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
     probeLayer(candidates, signal) {
-      runner = candidates.find(({ provider, spec, verified }) => verified === true
-        && matches({ provider, implementation: spec.implementation }, nocturne))?.resolved?.binaries?.['nocturne-lend'];
+      sandboxes = candidates;
       return layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state });
     },
   });
