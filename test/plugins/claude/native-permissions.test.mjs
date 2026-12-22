@@ -14,7 +14,7 @@ const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/clau
 // A session of the locked SDK/CLI, its model a local one: `reply(payload, result)` is the content block it answers a request
 // with, `result` the tool result the request brings; `card(method, params)` is Coda's answer to what it is asked.
 async function nativeSession(t, { reply, card, permissions }) {
-  const root = await mkdtemp(join(tmpdir(), 'coda-claude-native-permissions-'));
+  const root = await mkdtemp(join(tmpdir(), 'coda claude native permissions '));
   t.after(() => rm(root, { recursive: true, force: true }));
   const config = join(root, 'config'), cwd = join(root, 'work');
   await mkdir(config); await mkdir(cwd);
@@ -99,9 +99,11 @@ test('with every approval skipped, the native check on rm goes back to Claude, i
   const trash = join(cwd, 'trash');
   await mkdir(trash); await writeFile(join(trash, 'old.log'), '');
   await session.configure('mode', 'bypassPermissions');
-  // Were the check to let one through, it removes nothing outside this directory.
-  const steps = `cd ${cwd} && S=${trash}\necho start; echo none | grep "$S"`;
-  commands = [['alone', `rm -rf $(echo ${trash}/none)`], ['steps', `${steps}; rm -rf $S/*`], ['rewritten', `${steps}; rm -rf "\${S:?}"/*`], ['rule', `ls ${cwd}`]];
+  // By relative paths in the session's own directory, S a constant there or the command over: were the check to let one
+  // through, it would remove nothing else.
+  const steps = 'test -d trash && S=trash || exit 1\necho start; echo none | grep "$S"';
+  commands = [['alone', 'rm -rf $(echo trash/none)'], ['steps', `${steps}; rm -rf $S/*.log`],
+    ['rewritten', `${steps}; rm -rf "\${S:?}"/*.log`], ['rule', 'ls trash']];
   await session.prompt({ prompt: [{ type: 'text', text: 'Run commands' }] });
   for (const id of ['alone', 'steps']) {
     assert.equal(results.get(id)?.is_error, true, id);
