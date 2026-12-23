@@ -40,6 +40,8 @@
           ".opencode/opencode.jsonc",
           ".opencode/agents",
           ".opencode/agent",
+          ".opencode/modes",
+          ".opencode/mode",
           ".opencode/plugins",
           ".opencode/plugin"
         ],
