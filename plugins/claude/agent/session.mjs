@@ -27,7 +27,7 @@ import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
-import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
+import { MODEL_EFFORT, MODES, catalogRows, claudeModels, configOptions, inCatalog, otherApi, reportedModel } from './models.mjs';
 import { permissionRequest, safetyReturn, sessionSuggestions } from './permissions.mjs';
 import { agentPolicy, givenIsolation } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
@@ -419,7 +419,7 @@ export class ClaudeSession {
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
       }
       await this.mcpReady(this.borrowed?.isolated?.signal, true);
-      this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
+      this.models = [...await this.ownModels(initialization.models, account), ...served]; this.commands = initialization.commands ?? [];
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
       if (this.lent) await this.bind();
@@ -430,6 +430,20 @@ export class ClaudeSession {
       await this.close();
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
+  }
+  // Claude's own models: Claude Code's list, and with it the catalog's others (models.mjs) where that list is a first-party
+  // login's default one, with none of the user's or an administrator's in its place. Listed in `modelPicker`, a flag setting
+  // every later query starts with too, `setModel` takes each without asking the API.
+  async ownModels(rows, account) {
+    const extended = account?.apiProvider === 'firstParty' && !otherApi(this.launch.env) && catalogRows(rows);
+    if (!extended) return claudeModels(rows);
+    const { effective } = await this.query.getSettings();
+    if (effective?.modelPicker || effective?.availableModels || otherApi(effective?.env)) return claudeModels(rows);
+    const models = claudeModels(extended);
+    const modelPicker = { options: models.filter(model => inCatalog(model.id)).map(({ id, shortName }) => ({ model: id, label: shortName })) };
+    await this.query.applyFlagSettings({ modelPicker });
+    this.launch.settings = { ...this.launch.settings, modelPicker };
+    return models;
   }
   async bind() {
     const { identity } = this.layer;

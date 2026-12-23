@@ -10,6 +10,19 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。出借隔离方式为内置 MCP 时，文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。隔离方式为 Nocturne 时，Claude 用自己的原生工具，见「[Nocturne 出借](#nocturne-出借)」。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
+## 模型名单
+
+会话里列出当前登录能用的 Claude 型号，包括老版本，不用配置。Claude Code 的 `initialize` 给不少登录的默认名单只有每个系列的最新一代，其余取自随插件打包的型号名单 `agent/catalog.json`，运行时不联网。只补默认名单里已有系列的（没有 Fable 的登录不补 Fable），补的排在原名单之后，默认模型不变，名字带版本号，推理强度按名单。名单里的型号经 `applyFlagSettings` 写进 `modelPicker`，切换时不向 API 校验，本会话后来起的查询（换模型服务、隔离借用唤醒）也带着。普通、封装、隔离借用会话和出借目录都一样。
+
+下面几种情况照用 Claude Code 给的名单：
+
+- 它已是账号自己的名单（默认模型所指型号的那一行，Claude Code 给的标签带版本号，不算「(1M context)」）；
+- 用户或管理员的设置里有 `modelPicker` 或 `availableModels`；
+- 登录不是第一方（`apiProvider` 不是 `firstParty`），或环境、设置里的 `ANTHROPIC_BASE_URL` 指向 `api.anthropic.com` 以外；
+- 打包的名单里没有它的任何型号。
+
+名单按锁定的 Claude SDK 生成：Claude Code 公开模型目录里适用第一方、未停用、这版 Claude Code 够得上（`min_claude_code_version`）的型号，生成办法见「[升级 SDK 时](#升级-sdk-时)」。因此两版插件之间新增的型号要等下一版插件；停用的型号仍列着，选它会在发消息时报错。账号没有权限的型号同样在发消息时报错，换一个即可。
+
 ## 隔离运行时（1.26.3）
 
 封装按线程、借用按参与者保留独立的空工作目录、HOME、SDK 配置与历史。只有原生登录存储沿用本机设置。冷恢复沿用私有历史，刷新历史快照中的工具声明。旧借用历史按原工作目录迁入，清理会话时一并删除。普通本机编码会话仍使用项目目录和本机 HOME。
@@ -288,6 +301,7 @@ Claude Code 会自己长出新东西：SDK 升级带来新的消息类型，服�
    检查读不出声明时，按报错补读法或改登记，不要跳过。
 3. 用新 SDK 跑一轮真实会话，把新出现的原生工具加进 `agent/known-tools.json`（会话里没登记的工具会报成 `tool:<名字>`，遥测按 Agent 版本计数）；
    要按读写、命令等显示的，同时在 `agent/tools.mjs` 里归类。
+4. 装好新版依赖后跑 `node plugins/claude/scripts/generate-model-catalog.mjs`（联网取公开模型目录），提交更新的 `agent/catalog.json`（见「[模型名单](#模型名单)」）；没跑的话 `npm test` 会失败。
 
 ### SDK 0.3.312 → 0.3.322（2026-11-13）
 
