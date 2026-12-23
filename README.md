@@ -17,7 +17,7 @@ plugins/opencode/        OpenCode：在运行机的 opencode acp 与 Coda 之间
 plugins/cursor/          Cursor：直接启动运行机的 cursor-agent acp
 plugins/pi/              Pi：每个会话起一个运行机的 pi --mode rpc，在 ACP 与 Pi 的 JSONL RPC 之间转换（迁自 sealiu1997/coda_plugins_pi_agent）
 plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，资源页登录
-plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按 Tag 路由账号），资源页登录
+plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按环境路由账号），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/gemini-bridge/   Gemini Bridge：自动准备并按需托管本机网页桥，也可连接外置网页桥，提供纯文本 OpenAI Chat 模型服务，默认关闭
@@ -27,12 +27,11 @@ plugins/network-log/     网络记录：默认关闭，按需开启建连等待�
 plugins/backend-watch/   后端巡检：从另一台获授权的机器探测后端，查看会话体验与版本趋势，接收异常与恢复提醒
 plugins/observe/         观测：在本机托管 VictoriaMetrics 时序引擎（鉴权、探活、退避重启、换版本核对），按磁盘预算暂停或恢复入库；上报协议与持久账本、查询（含会话里的 Agent 工具）与看板；生产方辅助库待后续版本
 plugins/friends/         好友：Accord 身份与好友关系管理、接受好友邀请并互认、业务无关的好友网关
-plugins/environments/    环境管理：持有本机工作环境正本 coda/work-environment@2 与锚点 coda/environment-manager@1，列出、读取、起草与保存环境（只认原生机主写入）
 plugins/friend-chat/      好友对话（原型）：与已绑定个人身份的好友收发 coda/accord@1 签名的对话消息，实现 coda/session@1
 plugins/review/          PR 生命流程：会话开的 PR 先跑项目的检查、再交叉评审，你批准后合并、部署与发布，别人的 PR 只评审；也是写 PR 流程的样例
 plugins/desktop-pet/     桌面宠物：Coda 娘待在 Mac 桌面上，Agent 在跑时打字，有事等你时举卡片叫你（Coda 的浮窗）
 plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向好友公开用量（含按型号的借用汇总与直接借用对端归属）；熟人消耗榜按 Accord 身份合并多台机器的用量（coda/usage@1 与 coda/machine@1 只读，friends/social@1 可选读与发布）
-plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机带 `space-butler` 与 `coda-admin` 标签的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
+plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机开着「控制面」与「空间管家」两个插件的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
 plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
@@ -71,7 +70,6 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 | `grok` | 无 | Grok CLI 1.0.52 及以上（`sessions delete` 核对于 1.0.77，更旧的 CLI 没有它时删除会话回错误；设置动作安装或升级；资源页上可从 Coda 安装、登录） |
 | `opencode` | `jsonc-parser` 3.3.1 | 已登录的 OpenCode CLI 2.1.4 及以上（设置动作安装或升级，OpenCode 1 升到 2） |
 | `friends` | `@coda-console/protocol` 6.79.0（npm；Node 侧用 `accord` 子路径：展示名、尾号撞号加位、代理记录名，与 `protocol`、`validate`：借用端按 `catalog` 结果的 schema 逐项校验目标；页面用 Coda 客户端提供的 `coda-view://lib/v1/accord.js`） | — |
-| `environments` | `@coda-console/protocol` 6.74.0（`client/work-environment.mjs` 的 `workEnvironmentV2RecordProblem`：写入、`use` 投影与准入前的记录校验） | — |
 | `friend-chat` | `@coda-console/protocol` 6.29.0（`blob` 路径校验，入站附件指针须合乎 `coda/session@1`；`accord` 子路径的展示名、撞号加位与几何纹格子） | — |
 
 带依赖的插件各有自己的 `package-lock.json`（`node_modules` 不提交）；Coda 在插件的版本目录里 `npm ci` 装它们，

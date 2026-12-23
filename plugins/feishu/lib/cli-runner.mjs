@@ -1,7 +1,7 @@
 // `feishu-cli` on a session's PATH (`contributes.commands`): the native feishu-cli (lib/install.mjs), run with a HOME of its own
 // holding only an empty `.feishu-cli/config.yaml` (which it reads rather than any in the caller's directory) in a directory made
 // for the one run under TMPDIR, so that nothing is written to the plugin's state, and none of the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes to
-// (`CODA_FEISHU_ACCOUNT`, an alias or a record address, else `feishu.account` as Coda resolved it for the directory, its Tag or the machine; resolved to none,
+// (`CODA_FEISHU_ACCOUNT`, an alias or a record address, else `feishu.account` as Coda resolved it for the directory, an environment above it or the machine; resolved to none,
 // the only one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). What would
 // keep, change or show credentials (logging in, profiles, its config, which `config get` would show the injected ones of,
 // updating itself, flags naming other credentials) is refused; `auth status` says what Coda routes to; what surely runs nothing
@@ -23,7 +23,7 @@ const SWITCHES = new Set(['--debug', '--json', ...HELP]);
 const LOCAL = new Set(['help', 'version', 'skills', 'schema', 'completion']);
 const CREDENTIAL_ENV = ['FEISHU_PROFILE', 'FEISHU_CONFIG', 'FEISHU_USER_ACCESS_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_BASE_URL'];
 const MANAGED = '飞书账号由 Coda 托管';
-const SETTINGS = '在飞书插件设置的「飞书账号」里添加，在「默认账号」（feishu.account，可按 Tag 或目录覆盖）里点选';
+const SETTINGS = '在飞书插件设置的「飞书账号」里添加，在「默认账号」（feishu.account，可按目录或环境覆盖）里点选';
 
 // The words of a command line and its flags (`--name=value`, `--name value` for those that take one, `-ovalue`).
 export function parseArgs(argv) {

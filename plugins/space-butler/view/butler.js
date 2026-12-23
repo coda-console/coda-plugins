@@ -1,5 +1,5 @@
 // 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
-// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
+// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject、refresh）。
 // 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
 import { spriteView, greet, frameLoop, dragGestures } from './float.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
@@ -30,6 +30,7 @@ let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // �
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const ui = { panel: null, text: '', busy: false, prepared: null, force: false, settingsOpen: false };
 let natural = 0, measure = true, listKey = '', lastSubmitted = '';
+let asked = 0, aiming = null;                     // 轻点请模块重新定位的序号；在等的那一次，开了别的面板或拖动了就不再等
 
 const desk = () => boot.desk;
 // 启动期间的那一张（配置到之前是占位）；按实际视口摆，宿主保留着半藏的窄窗口也露出角色的一截。
@@ -95,7 +96,7 @@ function restore() {
 const focusing = inputFocus();                     // 输入框在气泡第一次实际可见的那一帧才聚焦（打开时它还随 #panel 藏着）
 // 准备管家目录在途时锁住准备面板：Esc（输入框与页面两条按键路径都走 close）、轻点关闭、长按或右键换菜单、拖动都不收，等回复或超时解锁。
 const locked = () => ui.panel === 'prepare' && ui.busy;
-const open = panel => { if (locked()) return; ui.panel = panel; ui.prepared = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
+const open = panel => { if (locked()) return; aiming = null; bridge.send({ type: 'refresh' }); ui.panel = panel; ui.prepared = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
 const close = () => { if (ui.panel && !locked()) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
@@ -183,8 +184,17 @@ function tap() {
   if (action !== 'none') wave();
   if (action === 'untuck') untuck(butler, desk());
   else if (action === 'close') close();
-  else if (action === 'draft') coda.open(draftTarget({ phone, project: world.project.id, agent: world.agent })).catch(warn);
-  else if (action !== 'none') open(action);
+  else locate();
+}
+// 改环境里的插件开关页面收不到，手里的定位可能是旧的：先让模块重新定位，拿到结果（state 带回这个 request）再开草稿或面板。
+function locate() {
+  aiming = ++asked;
+  bridge.send({ type: 'refresh', request: aiming });
+}
+function act() {
+  const action = tapAction({ phone, tucked: boot.butler.tucked, panel: ui.panel, project: world.project });
+  if (action === 'draft') coda.open(draftTarget({ phone, project: world.project.id, agent: world.agent })).catch(warn);
+  else if (action === 'input' || action === 'prepare' || action === 'candidates' || action === 'unknown') open(action);
 }
 const menu = () => {
   if (fromPanel) return;
@@ -246,6 +256,7 @@ $('list').addEventListener('click', event => {
   if (!target) return;
   const { act, id } = target.dataset;
   if (act === 'prepare') prepare();
+  else if (act === 'retry') { close(); locate(); }
   else if (act === 'select') { bridge.send({ type: 'selectProject', id }); close(); }
   else if (act === 'thread') { coda.open(`coda://threads/${id}`).catch(warn); close(); }
   else if (act === 'control' && ui.panel === 'prepare') openControl({ manual: true });
@@ -264,9 +275,14 @@ bridge.on('state', message => {
   configArrived(sprites, before, world.character);                           // 首次配置到了：马上预载这个角色 idle 的第一帧，屏幕列表回没回都一样
   if (boot.booting) paintFirst();
   if (world.project?.status === 'ready') preparing.stop();                    // 目录已就绪：不再等这一轮的回复
-  if (ui.panel === 'prepare' && world.project?.status === 'ready') { ui.busy = false; close(); }     // 这次准备有了结果，解锁收起
-  else if (ui.panel === 'candidates' && world.project?.status !== 'ambiguous') close();
+  const status = world.project?.status;
+  if (ui.panel === 'prepare' && status === 'ready') { ui.busy = false; close(); }     // 这次准备有了结果，解锁收起
+  else if (ui.panel === 'candidates' && status !== 'ambiguous') close();
+  else if (ui.panel === 'unknown' && status !== 'unknown') close();
+  // 目录不再可用：输入框提交不出去，换到对应的面板；打的字留在框里，下次打开还在。
+  else if (ui.panel === 'input' && status !== 'ready') { const next = tapAction({ phone, project: world.project }); if (next === 'none') close(); else open(next); }
   else renderPanel();
+  if (message.request !== undefined && message.request === aiming) { aiming = null; act(); }
   wake();
 });
 bridge.on('prepared', message => preparing.reply(message));
@@ -289,6 +305,7 @@ function start() {
       queue, wake,
       start(p) {
         if (fromPanel) return;
+        aiming = null;
         close();
         const spec = drag.start(p, pressedPose);
         wake();

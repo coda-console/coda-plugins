@@ -362,7 +362,7 @@ export function hitSurfaces(geometry) {
 
 /**
  * 轻点角色该做什么：'untuck'（探头的弹出来站好）、'close'（头顶的东西收起）、'input'（Mac 开输入框）、'draft'（iPhone 直达草稿页）、
- * 'prepare'（目录缺失，弹准备按钮）、'candidates'（多个候选，弹名称列表）、'none'（状态还没来）。
+ * 'prepare'（目录缺失，弹准备按钮）、'candidates'（多个候选，弹名称列表）、'unknown'（目录没查到，弹原因与重试）、'none'（状态还没来）。
  */
 export function tapAction({ phone, tucked, panel, project }) {
   if (tucked) return 'untuck';
@@ -371,6 +371,7 @@ export function tapAction({ phone, tucked, panel, project }) {
     case 'ready': return phone ? 'draft' : 'input';
     case 'missing': return 'prepare';
     case 'ambiguous': return 'candidates';
+    case 'unknown': return 'unknown';
     default: return 'none';
   }
 }
@@ -450,6 +451,9 @@ export function prepareFlow({ send, setTimer, clearTimer, done, wait = PREPARE_W
   };
 }
 
+/** 目录没查到时给用户看的一句话。 */
+export const unreadNote = project => `查不到目录里生效的插件：${project?.message ?? ''}`;
+
 // MARK: 待签数与菜单
 
 /** 角色旁的小红点：0 不显示；正数显示数字；未知（null）是小问号，绝不当成 0。 */
@@ -462,7 +466,8 @@ export function badgeOf(count) {
 export function menuModel(state) {
   const badge = badgeOf(state?.pendingCount ?? null), project = state?.project;
   const hints = [];
-  if (project?.status === 'ready' && project.missingAdmin) hints.push('管家目录缺少 coda-admin 标签');
+  if (project?.status === 'ready' && project.missingControl) hints.push('这个目录没有开启「控制面」插件，去它的环境页打开');
+  if (project?.status === 'unknown') hints.push(unreadNote(project));
   if (project?.staleProjectId) hints.push('设置里的管家目录已不存在');
   return { threads: (state?.threads ?? []).slice(0, 5), control: badge.show ? badge.text : '', hints, settingsHint: SETTINGS_HINT };
 }

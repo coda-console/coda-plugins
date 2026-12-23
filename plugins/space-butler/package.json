@@ -4,7 +4,7 @@
   "displayName": "空间管家",
   "description": "悬浮在屏幕上的空间管家：随时发起管家会话、看本机待签控制面操作与近期管家会话",
   "icon": { "symbol": "sparkles", "color": "indigo" },
-  "version": "0.1.7",
+  "version": "0.2.0",
   "categories": ["Skills 与工具"],
   "type": "module",
   "main": "main.mjs",
@@ -24,11 +24,11 @@
       "properties": {
         "space-butler.agent": { "type": "object", "format": "coda-agent", "title": "所用 Agent", "description": "从悬浮管家发起新会话时预选的 Agent 组合" },
         "space-butler.character": { "type": "string", "enum": ["pina", "miyu", "codi", "lumi"], "default": "pina", "title": "悬浮角色", "description": "选择悬浮在屏幕上的 Q 版角色形象" },
-        "space-butler.project": { "type": "string", "default": "", "title": "管家目录 ID（留空自动选择）", "description": "留空时自动定位本机带有 space-butler 与 coda-admin 标签的空目录" }
+        "space-butler.project": { "type": "string", "default": "", "title": "管家目录 ID（留空自动选择）", "description": "留空时自动定位本机开着「控制面」与「空间管家」两个插件的空目录" }
       }
     }
   },
-  "engines": { "coda": 36 },
+  "engines": { "coda": 100 },
   "license": "MIT",
   "repository": {
     "type": "git",

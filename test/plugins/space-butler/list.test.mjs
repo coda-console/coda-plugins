@@ -14,10 +14,10 @@ const ui = { busy: false, prepared: null, settingsOpen: false };
 const buttons = nodes => nodes.filter(node => node.tag === 'button');
 
 test('菜单：会话、控制面、收起、设置都渲染出带 act 的按钮，设置展开一行提示', () => {
-  const world = { pendingCount: 2, threads: [{ id: 't1', title: '一个会话', running: true, needsAction: false }], project: { status: 'ready', id: 'p', missingAdmin: true, notEmpty: false } };
+  const world = { pendingCount: 2, threads: [{ id: 't1', title: '一个会话', running: true, needsAction: false }], project: { status: 'ready', id: 'p', missingControl: true, notEmpty: false } };
   const nodes = listNodes(doc, 'menu', world, ui);
   assert.deepEqual(buttons(nodes).map(node => [node.dataset.act, node.dataset.id]), [['thread', 't1'], ['control', undefined], ['tuck', undefined], ['settings', undefined]]);
-  assert.equal(nodes.filter(node => node.tag === 'div').length, 1, '缺 coda-admin 的提示行');
+  assert.equal(nodes.filter(node => node.tag === 'div').length, 1, '没开控制面的提示行');
   const open = listNodes(doc, 'menu', world, { ...ui, settingsOpen: true });
   assert.ok(open.some(node => node.textContent === '前往 Coda → 设置 → 插件 → 空间管家'));
 });
