@@ -18,6 +18,8 @@ OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪和停
 - `coda-auto` 对 `subagent` 保持询问：OpenCode 按子 Agent 的 ID 判断这项权限，而内置的 `explore` 按自己的规则就能执行任意命令、读工作区外的文件，放行它会绕开本档要问的事。
 - `coda-manual` 防项目级持久批准穿透：OpenCode 把「始终允许」存给整个项目、所有 Agent，之后会把别处的询问直接变成放行。`runtime/server.mjs` 的原生插件用 `permission.evaluate` 钩子，在会话的 Agent 是 `coda-manual` 时，把本档不自动放行的请求重新改回询问（拒绝不动）；入口（`agent/mode-sessions.mjs`）还在这类会话的 `session/request_permission` 里去掉 `allow_always` 选项，只留一次允许与拒绝，不让它看起来像一个会生效的选择。
 
+目录或它的父目录里有 `opencode.json(c)`、`.opencode/opencode.json(c)`，或 `.opencode/` 下的 Agent、插件目录时，Coda 为那个目录单独读模型列表与模式；没有的目录共用一次读取。这些配置再引用的文件（`{file:…}`、本地插件路径）改了 Coda 看不出来，在 Coda 里点「重新读取模型」。
+
 不声明 `systemPrompt`；会话指令由 Coda 后端在新会话第一次非斜杠命令的用户输入前送入单独的文本块，恢复会话不再送，插件不用处理。
 
 模型服务的失败只在 `agent/errors.mjs` 的 `classifyProviderFault` 判一次，OpenCode 回执（按 `errorName`）与长等待（按重试事件 `error` 的 `type`，它与 `errorName` 同一套 `provider.*`，另看 `status` 与原文）都调用它：401/403 一律不标；其余状态码带服务自己说额度用尽的原文，标 `quota_exhausted`；408、429、5xx、容量拒绝、连接失败、超时标 `service_unavailable`；认证、内容过滤、请求无效、上下文超长不标。长等待另带 OpenCode 排定的重试等待 `retryAfterMs`。
