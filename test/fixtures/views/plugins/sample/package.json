@@ -1,0 +1,6 @@
+{
+  "name": "@coda-console/sample",
+  "version": "0.0.0",
+  "type": "module",
+  "files": ["view", "!view/*.page.tsx", "!view/*.preview.ts"]
+}

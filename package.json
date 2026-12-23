@@ -13,12 +13,19 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --import ./test/coda-view-loader.mjs --test 'test/**/*.test.mjs'"
+    "test": "node --import ./test/coda-view-loader.mjs --test 'test/**/*.test.mjs'",
+    "build:views": "node scripts/build-views.mjs",
+    "watch:views": "node scripts/build-views.mjs --watch",
+    "check:views": "node scripts/build-views.mjs --check",
+    "preview:view": "node scripts/preview-view.mjs",
+    "sync:view-kit": "node scripts/sync-view-kit.mjs"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.6.0",
     "@coda-console/protocol": "6.89.0",
     "@jsquash/webp": "1.5.0",
+    "@types/react": "19.3.4",
+    "esbuild": "0.28.2",
     "feelin": "8.2.0",
     "typescript": "6.0.3"
   }
