@@ -13,7 +13,8 @@ const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 const MAX_REASON = 200;
 
 // `offered` is told each sandbox snapshot of Core's, `probeLayer` whether a session can run in one of them. `watch(changed)`
-// calls `changed` when what `discoverCatalog` read is no longer so, and returns what ends that.
+// calls `changed` when what `discoverCatalog` read is no longer so, and returns what ends that. A `partial` result of
+// `discoverCatalog`, short of models it should have, is published as any other and asked for again as one not ready is.
 export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, watch = () => () => {}, offered = () => {}, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const cleaning = new Map();
@@ -138,7 +139,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
     discovery = Promise.resolve().then(() => discoverCatalog(signal)).then(async result => {
       // A successful catalog ends grant-driven retries even if login is still missing.
       if (result.models.length) nextGrantProbeAt = Infinity;
-      if (!signal.aborted) ready = await refresh(result, result.failed);
+      if (!signal.aborted) ready = await refresh(result, result.failed) && !result.partial;
     }, () => !signal.aborted && refresh(null, true)).finally(() => {
       discovery = null;
       // A change that came while this probe went is probed for after it.

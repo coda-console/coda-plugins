@@ -437,7 +437,7 @@ export class ClaudeSession {
   // Claude's own models: Claude Code's list, and with it the public catalog's others (catalog.mjs) where that list is a
   // first-party login's default one, with none of the user's or an administrator's in its place. Listed in `modelPicker`, a flag
   // setting every later query starts with too, `setModel` takes each without asking the API. `catalog`: the public catalog's
-  // models it was looked at with, where it was (friend-runtime.mjs follows them).
+  // models it was looked at with, where it was (friend-runtime.mjs follows them); `catalogMissed`: they were to be added and could not be.
   async ownModels(rows, account, asked) {
     if (account?.apiProvider !== 'firstParty') return claudeModels(rows);
     const catalog = this.catalog = await asked;
@@ -452,6 +452,7 @@ export class ClaudeSession {
       this.launch.settings = { ...this.launch.settings, modelPicker };
       return models;
     } catch (error) {
+      this.catalogMissed = true;
       process.stderr.write(`[claude-agent] 补不上模型目录里的型号：${error.message}\n`);
       return claudeModels(rows);
     }

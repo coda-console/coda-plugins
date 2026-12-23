@@ -185,7 +185,7 @@ async function discoverCatalog(state, stop, madeOf) {
     try {
       signal.throwIfAborted();
       await session.open({ cwd: directory });
-      catalog = modelCatalog(session);
+      catalog = { ...modelCatalog(session), partial: session.catalogMissed };
       if (session.catalog) madeOf(session.catalog);
     } catch {
       catalog = { models: [], failed: true };

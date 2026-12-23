@@ -2,7 +2,7 @@
 // session, the lending catalog and an isolated session list with it. `fetch` is the test's own in every one.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -364,17 +364,29 @@ async function until(condition, what) {
   while (!await condition()) { assert.ok(performance.now() - from < 5000, what); await setImmediate(); }
 }
 const settled = async () => { for (let i = 0; i < 50; i++) await setImmediate(); };
-async function lender(t, { stored = true, env, answer = answering(PUBLISHED) } = {}) {
+async function lender(t, { stored = true, env, answer = answering(PUBLISHED), effective, plan } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+  // The delays the lending runtime waits to probe again.
+  const retries = [], timeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...args) => {
+    if (run.name === 'probeCatalog') retries.push(ms);
+    return timeout(run, ms, ...args);
+  });
   const state = await scratch(t), catalog = { answer };
   const fetch = t.mock.method(globalThis, 'fetch', (...args) => catalog.answer(...args));
   if (stored) await keep(state);
   t.mock.property(process, 'env', environment(state, { HOME: state, CLAUDE_CONFIG_DIR: join(state, '.claude'), ...env }));
-  const sdk = globalThis.claudeSdk = lineup({ account: { apiProvider: 'firstParty', email: 'lender@example.com' } });
+  const sdk = globalThis.claudeSdk = lineup({ account: { apiProvider: 'firstParty', email: 'lender@example.com' }, effective, plan });
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [NATIVE] });
-  const lent = { state, catalog, fetch, sdk, puts: [], held: undefined, spec: undefined,
+  const lent = { state, catalog, fetch, sdk, retries, puts: [], held: undefined, spec: undefined,
     ids: () => lent.spec?.models.map(model => model.id) ?? [],
     lists: (ids, what = '出借目录没有按新目录重新发布') => until(() => lent.ids().join() === ids.join(), what),
+    // The `count`th query has started, and the probe it is of has ended: its scratch directory is gone.
+    async probed(count) {
+      await until(() => sdk.started.length === count, '没有重新探测');
+      await until(async () => !(await readdir(state)).some(name => name.startsWith('model-catalog-')), '探测没有结束');
+      await settled();
+    },
     // As another process that asked leaves it.
     async refreshed(published, fresh = 6 * HOUR) {
       const models = await publicCatalog(undefined, { fetcher: answering(published) });
@@ -494,4 +506,41 @@ test('with the catalog off, the lending catalog follows nothing', async t => {
   t.mock.timers.tick(24 * HOUR);
   await settled();
   assert.equal(lent.fetch.mock.callCount(), 0);
+});
+
+test('a probe that could not add the catalog\'s models publishes Claude Code\'s list, still ready, and is made again until it can', async t => {
+  let failures = 0;
+  const lent = await lender(t, { plan(query) {
+    const apply = query.applyFlagSettings.bind(query);
+    query.applyFlagSettings = async settings => {
+      if (failures) { failures--; throw new Error('control request failed'); }
+      return apply(settings);
+    };
+  } });
+  const probes = lent.sdk.started.length;
+  lent.catalog.answer = answering(UPDATED);
+  failures = 2;
+  t.mock.timers.tick(HOUR);
+  await lent.probed(probes + 1);
+  assert.deepEqual([lent.ids(), lent.spec.readiness.catalog.state], [GIVEN, 'ready']);
+  // The runtime's own delays, each longer than the last.
+  for (const [count, wait] of [[2, 30_000], [3, 60_000]]) {
+    t.mock.timers.tick(wait - 1);
+    await settled();
+    assert.equal(lent.sdk.started.length, probes + count - 1);
+    t.mock.timers.tick(1);
+    await lent.probed(probes + count);
+  }
+  assert.deepEqual([lent.ids(), lent.retries], [UPDATED_IDS, [30_000, 60_000]]);
+  assert.deepEqual((await borrowing(t, lent.state)).ids, lent.ids());
+});
+
+test('where Claude Code\'s list is kept on purpose, no probe is made again', async t => {
+  const lent = await lender(t, { effective: { availableModels: ['opus'] } });
+  assert.deepEqual(lent.ids(), GIVEN);
+  await lent.refreshed(UPDATED);
+  const probes = lent.sdk.started.length;
+  t.mock.timers.tick(HOUR);
+  await lent.probed(probes + 1);
+  assert.deepEqual(lent.retries, []);
 });
