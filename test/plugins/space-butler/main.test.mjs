@@ -20,7 +20,7 @@ const GOOD = project('p1', '管家', { on: BOTH });
 function host({ projects = [], threads = [], live = threads.map(entry => entry.id), settings = {}, count = 0, actions = [], pages, invoke } = {}) {
   const records = { 'coda/project@1': new Map(projects.map(entry => [entry.id, entry])), 'coda/thread@1': new Map(threads.map(entry => [entry.id, entry])) };
   const watchers = new Map(), changes = [], calls = [], disposed = [], inspected = [];
-  let views, onSettings, value = settings, countResult = count, queue = actions, listFailure = null, inspectFailure = null;
+  let views, onSettings, value = settings, countResult = count, queue = actions, listFailure = null, inspectFailure = null, held = null;
   const effective = new Map(projects.map(entry => [entry.id, entry.on]));
   const coda = {
     views: { register: (id, provider) => { assert.equal(id, 'butler'); views = provider; } },
@@ -44,7 +44,9 @@ function host({ projects = [], threads = [], live = threads.map(entry => entry.i
         assert.deepEqual(rest, { kind: 'coda/project@1', operation: 'plugin-contributions' });
         inspected.push(id);
         if (inspectFailure) throw inspectFailure;
-        return { result: { plugins: effective.get(id).map(plugin => ({ plugin })), skills: [] } };
+        const answer = { result: { plugins: effective.get(id).map(plugin => ({ plugin })), skills: [] } };
+        if (held) await new Promise(resolve => held.push(resolve));
+        return answer;
       }
       assert.equal(operation, 'actions');
       if (queue instanceof Error) throw queue;
@@ -64,6 +66,8 @@ function host({ projects = [], threads = [], live = threads.map(entry => entry.i
     // 只改环境里的插件开关：目录记录不动。
     toggle: (id, on) => { effective.set(id, on); },
     failInspect: error => { inspectFailure = error; },
+    // 从现在起每次查询都停住，按发出的次序各有一个放行的函数。
+    holdInspect: () => held = [],
     watched: (name, event) => watchers.get(name)(event),
     setting: next => { value = next; onSettings(next); },
     count: next => { countResult = next; },
@@ -190,6 +194,33 @@ test('a read that fails while prepare looks at the queue stops the proposal', as
   await tick();
   assert.deepEqual(page.got.filter(m => m.type === 'prepared').at(-1), { type: 'prepared', request: 7, ...UNREAD });
   assert.equal(h.calls.length, 0);
+});
+
+test('a read replaced by a newer one is not answered from the old one: prepare and a tap wait for the newest', async t => {
+  const bare = project('p1', '管家');
+  const { h, page, state } = await started({ projects: [bare] }, t);
+  let reads;
+  h.queue(() => { reads = h.holdInspect(); h.put('coda/project@1', GOOD); return []; });
+  page.tell({ type: 'prepareProject', request: 7 });
+  await tick();
+  h.put('coda/project@1', GOOD);
+  reads[0]();
+  await tick();
+  assert.equal(reads.length, 2);
+  assert.deepEqual([h.calls.length, page.got.filter(m => m.type === 'prepared')], [0, []], 'the newest read is still out');
+  reads[1]();
+  await tick();
+  assert.equal(page.got.filter(m => m.type === 'prepared').at(-1).status, 'exists');
+  assert.equal(h.calls.length, 0);
+
+  page.tell({ type: 'refresh', request: 8 });
+  h.put('coda/project@1', bare);
+  reads[2]();
+  await tick();
+  assert.equal(state().request, undefined, 'the tap is not answered with what was replaced');
+  reads[3]();
+  await tick();
+  assert.deepEqual([state().project.status, state().request], ['missing', 8]);
 });
 
 test('several candidates are listed, and the one the user picks is used', async t => {

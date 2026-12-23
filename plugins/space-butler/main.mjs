@@ -111,11 +111,14 @@ export async function activate(coda) {
     } catch (error) { read = error instanceof Error ? error : new Error(String(error)); }
     if (asked.get(id) === run) readings.set(id, read);
   };
+  // 等到没有在途的查询：等的时候又发出的也等，手里的读数才都是最近一次问的。
+  const settled = async () => { while (inspecting.size) await Promise.all(inspecting); };
   // 查这几个目录（默认所有相关的），查完推状态。
   const survey = async (entries = [...projects.values()].filter(relevant)) => {
     const run = Promise.all(entries.map(entry => inspect(entry.id)));
     inspecting.add(run);
-    await run.finally(() => inspecting.delete(run));
+    run.then(() => inspecting.delete(run));
+    await settled();
     update();
   };
   // 目录或设置变了：只重查那一个。控制面就绪之前的由激活时的头一遍带上。
@@ -186,7 +189,7 @@ export async function activate(coda) {
       if (fresh === 0) proposed = null;
     }
     // 查待签期间，watch 可能已经收到了管家目录。
-    await Promise.all(inspecting);
+    await settled();
     const after = halted();
     if (after) return after;
     if (queued) return { ok: true, status: 'reused', actionId: queued, canForce: true };
@@ -213,7 +216,7 @@ export async function activate(coda) {
         if (message?.type === 'hello') { update(); view.postMessage({ type: 'state', ...state }); }
         // 用户轻点了角色或展开了面板：改环境里的插件开关不会惊动目录记录，这时重查一遍。带 request 的（轻点）查完回一份状态。
         else if (message?.type === 'refresh') {
-          if (surveyed) { await survey(); await Promise.all(inspecting); }
+          if (surveyed) await survey();
           if (message.request) { update(); view.postMessage({ type: 'state', ...state, request: message.request }); }
         }
         else if (message?.type === 'selectProject') {
