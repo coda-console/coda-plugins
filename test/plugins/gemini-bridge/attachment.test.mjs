@@ -198,7 +198,7 @@ function fixture({ inputs, fault, auto }) {
     window.GM_setValue = (_, value) => { grant = value; };
     window.GM_addValueChangeListener = () => {};
   }
-  const state = window.state = { replies: [], sent: [], files: [], errors: [], streams: [], receipts: [],
+  const state = window.state = { replies: [], sent: [], files: [], errors: [], receipts: [],
     writes: 0, pastes: 0, created: 0, completed: 0 };
   const now = Date.now, timer = setTimeout;
   Date.now = () => now() * 10;
@@ -508,10 +508,7 @@ function fixture({ inputs, fault, auto }) {
     const { trace, ...frame } = JSON.parse(data);
     if (state.waiting && ['message_stream', 'message_completed'].includes(frame.behaviour)) state.bad = true;
     if (fault === '未知异常' && frame.behaviour === 'ack' && frame.id === id) throw Error('private');
-    if (frame.behaviour === 'message_stream') {
-      state.streams.push(frame.id);
-      if (fault === '流回执改问') document.querySelector('article p').append('private');
-    }
+    if (frame.delta) state.bad = true;
     if (frame.behaviour === 'text_plan') {
       if (fault === '断线' && frame.stage === 'write') return onerror();
       const { promptText, attachment } = inputs[i];
@@ -525,6 +522,7 @@ function fixture({ inputs, fault, auto }) {
       state.replies.push(frame.finalText);
       state.completed++;
       pending = true;
+      if (fault === '回执改问') document.querySelector('article p').append('private');
       if (fault === '回执换文件') document.querySelector('article button').ariaLabel = '查看文件“coda-other.txt”';
       if (fault === '回执改占位') {
         const blank = [...document.querySelectorAll('article p')].find(p => p.textContent === '\u00a0');
@@ -572,7 +570,6 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
       if (fault === '问答先于外层编号') assert.equal(state.firstLines, 8);
       if (fault === '轮次正常') {
         assert.deepEqual(state.receipts, [2, 4, 6]);
-        assert.deepEqual(state.streams, [2, 4, 6]);
         assert.deepEqual(state.errors, []);
       }
       return state.replies;
@@ -580,7 +577,6 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
     if (plans.length === 4 || fault.startsWith('轮次')) {
       const second = fault.startsWith('轮次');
       assert.deepEqual(state.receipts, second || fault.startsWith('回执') ? [2] : [], fault);
-      assert.deepEqual(state.streams, state.completed || fault === '流回执改问' ? [2] : [], fault);
       assert.deepEqual(state.sent, inputs.slice(0, second ? 2 : 1).map(input => input.promptText), fault);
       assert.equal(state.pastes, 1, fault);
       assert.equal(state.writes, state.sent.length, fault);
@@ -657,8 +653,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
     临时页地址已变化: ['空问题换页'],
     回答节点或编号不符: ['待号换正文', '待号改正文', '空回答换节点', '空回答补重号', '空回答已有正文', '空回答已有工具栏', '分段改回答'],
     问题文字或分段不符: ['分段换行节点', '分段改占位', '分段半行'],
-    完成回执前页面核验失败: ['流回执改问'],
-    完成回执后页面核验失败: ['回执换文件', '回执改占位'],
+    完成回执后页面核验失败: ['回执改问', '回执换文件', '回执改占位'],
     发送后核验异常: ['未知异常'],
   })) {
     for (const fault of faults) await run(turns, fault, category);

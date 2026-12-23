@@ -21,7 +21,7 @@ const names = root => {
   }
 };
 
-// 逐字比较网络正文与 DOM 读数。交付仍用 DOM，这里只留下差异的位置。
+// 逐字比较网络正文与 DOM 读数，留下差异的位置。不影响选源。
 function compare(network, dom) {
   const result = { type: 'network-dom-comparison', sensitive: true, same: network === dom,
     lengths: { network: network.length, dom: dom.length } };
@@ -90,9 +90,10 @@ export function blackbox(root) {
     const record = live.get(id)?.record;
     const event = record && diagnosticEvent(raw);
     if (!event) return;
-    const { at = Date.now(), answer, network, version, tab, generation, ...entry } = event;
+    const { at = Date.now(), answer, network, delivery, version, tab, generation, ...entry } = event;
     if (answer) record.answer = { sensitive: true, text: answer };
     if (network) record.networkResponse.body = network;
+    if (delivery) record.delivery = delivery;
     // 只比较带完成标记、完整收到的网络正文。正文缺失或类型不对时投影后没有 text。
     if (entry.stage === 'complete' && answer && network?.status === 'captured' && network.completed && !network.truncated &&
         network.text !== undefined)
@@ -120,6 +121,7 @@ export function blackbox(root) {
         // 发送前结束的轮和旧脚本没有网络捕获，两项保持为空。
         networkResponse: { type: 'google-network-response', sensitive: true, body: null },
         networkComparison: null,
+        delivery: null,
         outcome: null, truncated: false, events: [],
       } });
       save(id);

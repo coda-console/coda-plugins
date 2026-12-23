@@ -159,6 +159,9 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
   throw failure(502, '网页桥响应中断');
 }
 
+// 长时间思考没有任何正文。SSE 注释行不进入回复，只让 Pi 的空闲计时（默认 5 分钟，最短可设 30 秒）重新开始。
+const keepAliveMs = 15_000;
+
 export function handler(base, port, gateway, ownerBase, box) {
   let busy = false;
   return async (req, res) => {
@@ -180,7 +183,7 @@ export function handler(base, port, gateway, ownerBase, box) {
     if (chat) busy = true;
     const controller = new AbortController();
     res.on('close', () => controller.abort());
-    let submitted = false, input;
+    let submitted = false, input, beat;
     try {
       let body, contract;
       if (chat) {
@@ -210,8 +213,10 @@ export function handler(base, port, gateway, ownerBase, box) {
       submitted = true;
       const reply = await upstream(port, prefix, signal, body, session, turn);
       let calls;
-      if (input.stream !== false) calls = await forwardStream(reply, res, signal, contract, Boolean(prefix));
-      else {
+      if (input.stream !== false) {
+        beat = setInterval(() => { if (res.headersSent) res.write(': keep-alive\n\n'); }, keepAliveMs);
+        calls = await forwardStream(reply, res, signal, contract, Boolean(prefix));
+      } else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
         const choice = result.choices[0];
@@ -243,6 +248,7 @@ export function handler(base, port, gateway, ownerBase, box) {
       if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
       else json(res, error.status ?? 502, value);
     } finally {
+      clearInterval(beat);
       controller.abort();
       if (chat) busy = false;
     }

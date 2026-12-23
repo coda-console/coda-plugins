@@ -53,7 +53,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
     const { toolCalls, cleanText } = await runTurn(input => {
       inputTokens = turns.prepare(input, tab(), estimateTokens);
       return runSingleGeminiTurn(input);
-    }, { ...input, abortState, emitContent });
+    }, { ...input, abortState, emitContent, fromNetwork: () => turns.fromNetwork });
     if (abortState.aborted) return;
     if (ghostSession) {
       ghostSession.previous = session.previousTurn(req.body, toolCalls, cleanText, turns.completedId);

@@ -326,6 +326,27 @@ test('网络捕获只留白名单字段，完成时与 DOM 逐字比较，正文
   }
 });
 
+test('记下本轮选的来源和退回原因，交付网络正文时回答一栏仍是 DOM 读数', async t => {
+  const root = await state(t);
+  const box = blackbox(root);
+  const tab = { id: 'a', href: 'https://gemini.google.com/app' };
+  const run = (complete, delivery) => {
+    const turns = new Turns(event => box.add(event.turn, event));
+    const id = box.open({});
+    assert.equal(records(root).find(record => record.turn === id).delivery, null);
+    turns.begin(id);
+    turns.command('start_completion', 2, tab);
+    turns.accept({ body: { tabId: 'a', href: tab.href, behaviour: 'message_completed', id: 2, ...complete,
+      trace: [{ at: Date.now(), stage: 'complete', id: 2, answer: '- 甲', delivery }] } }, {}, () => {}, tab, new Map());
+    const { answer, delivery: saved, events } = records(root).find(record => record.turn === id);
+    assert.ok(events.every(event => !('delivery' in event)));
+    return [answer.text, saved];
+  };
+  assert.deepEqual(run({ finalText: '* 甲', source: 'network' }, { source: 'network', text: '不该记下' }), ['- 甲', { source: 'network' }]);
+  const dom = { source: 'dom', reason: 'incomplete', detail: 'still_open' };
+  assert.deepEqual(run({ finalText: '- 甲' }, dom), ['- 甲', dom]);
+});
+
 test('单轮超限时先截网络思考和网络正文并标明截断，回答和对比结果保留', async t => {
   const root = await state(t);
   const box = blackbox(root);

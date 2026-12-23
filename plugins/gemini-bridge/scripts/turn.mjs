@@ -109,6 +109,7 @@ export class Turns {
     this.#confirmed = undefined;
     this.#abortState = undefined;
     this.completedId = undefined;
+    this.fromNetwork = false;
     this.#current = undefined;
     this.#beforeSend = undefined;
   }
@@ -192,7 +193,9 @@ export class Turns {
       this.#beforeSend = undefined;
       if (data.behaviour === 'message_completed') {
         this.completedId = data.id;
-        this.#note('completed', { id: data.id, answer: data.finalText });
+        this.fromNetwork = data.source === 'network';
+        // 网络正文已随页面记录记下，回答一栏留给 DOM 读数。
+        this.#note('completed', { id: data.id, answer: this.fromNetwork ? undefined : data.finalText });
         this.#current = undefined;
       }
     }
@@ -251,10 +254,32 @@ function planInput(messages, schema, id) {
   };
 }
 
+// DOM 读数经过网页渲染。即使可解析，网页把双反斜杠折成一个也会把路径中的 \t 变成制表符，只放行 \uXXXX。
+// 此时字符串内的引号只能是 \u0022，每个字符串外的冒号对应一个字段，少了就是同名键被覆盖。
+const safeRendered = (text, fields) => !/\\(?!u[\da-fA-F]{4})/.test(text) &&
+  text.replace(/"[^"]*"/g, '').split(':').length - 1 === fields;
+
 const exactKeys = (item, a, b) => item && Object.hasOwn(item, a) && Object.hasOwn(item, b) && Object.keys(item).length === 2;
 
+// text 是已通过 JSON.parse 的原文。JSON.parse 会静默覆盖同名键，按对象逐层核对，转义写法不同也算同名。
+function hasDuplicateKey(text) {
+  const levels = [];
+  let last;
+  for (const [token] of text.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]:]/g)) {
+    if (token === '{' || token === '[') levels.push(new Set());
+    else if (token === '}' || token === ']') levels.pop();
+    else if (token === ':') {
+      const keys = levels.at(-1);
+      if (keys.has(last)) return true;
+      keys.add(last);
+    } else last = JSON.parse(token);
+  }
+  return false;
+}
+
 // 不在解释、示例或历史中搜索工具。只有整条消息能代表当前轮次的请求。
-function requests(text, id) {
+// raw 表示 text 是网络原文，没有经过网页渲染，标准 JSON 转义都可信。
+function requests(text, id, raw) {
   let data, fields = 0;
   try {
     data = JSON.parse(text, (_, value) => {
@@ -274,12 +299,8 @@ function requests(text, id) {
   if (data?.pi_request !== id) return [];
   if (!Object.hasOwn(data, 'calls')) throw Error(invalidRequest);
   if (!exactKeys(data, 'pi_request', 'calls')) return [];
-  // 即使可解析，网页把双反斜杠折成一个也会把路径中的 \t 变成制表符。
-  if (!Array.isArray(data.calls) || !data.calls.length || /\\(?!u[\da-fA-F]{4})/.test(text))
-    throw Error(invalidRequest);
-  // 此时字符串内的引号只能是 \u0022，每个字符串外的冒号对应一个字段。
-  // JSON.parse 会静默覆盖同名键，不能拿覆盖后的参数交给 Pi。
-  if (text.replace(/"[^"]*"/g, '').split(':').length - 1 !== fields) throw Error(invalidRequest);
+  if (!Array.isArray(data.calls) || !data.calls.length) throw Error(invalidRequest);
+  if (raw ? hasDuplicateKey(text) : !safeRendered(text, fields)) throw Error(invalidRequest);
   return data.calls.map(call => {
     if (!exactKeys(call, 'name', 'arguments') || typeof call.name !== 'string' ||
         !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments))
@@ -289,7 +310,7 @@ function requests(text, id) {
   });
 }
 
-export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent }) {
+export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent, fromNetwork = () => false }) {
   const id = hasTools && randomUUID().slice(0, 8);
   const plan = planInput(messages, schema, id);
   let emitted = '', pending = '';
@@ -308,7 +329,7 @@ export async function runTurn(run, { messages, schema, hasTools = Boolean(schema
   });
   if (abortState.aborted) return {};
   if (!final.startsWith(emitted)) throw Error('网页最终回复和已发送正文不一致');
-  const toolCalls = !emitted && id ? requests(final.trim(), id) : [];
+  const toolCalls = !emitted && id ? requests(final.trim(), id, fromNetwork()) : [];
   const cleanText = toolCalls.length ? '' : final.replace(/【END_RESPONSE】\s*$/, '');
   if (cleanText.length > emitted.length) emitContent(cleanText.slice(emitted.length));
   return { toolCalls, cleanText };

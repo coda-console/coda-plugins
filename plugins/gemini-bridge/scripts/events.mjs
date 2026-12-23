@@ -13,7 +13,8 @@ const state = object({ paired: flag, generating: flag, status: text, done: flag,
 const network = object({ status: text, reason: text, requests: number, via: text, http: number, errorCode: number,
   cid: text, rid: text, rcid: text, candidates: number, completed: flag, end: text, bytes: number, ms: number,
   truncated: flag, text, thoughts: text, fragment: text });
-const scene = { version: text, answer: text, network, dom };
+const delivery = object({ source: text, reason: text, detail: text });
+const scene = { version: text, answer: text, network, dom, delivery };
 const sent = { command: text, tab: text, generation: number };
 
 // 用户脚本能发的事件。

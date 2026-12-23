@@ -49,7 +49,7 @@ function gemini({ via }) {
     const names = name.includes('重复') ? ['旧帧', name] : [name];
     const requests = Promise.all(names.map(item => window.request(window.endpoint, item)));
     // 网页可以在响应收完之前就显示完整回答。
-    if (!name.includes('先显示')) await requests;
+    if (!name.includes('先显示') && !window.early) await requests;
     if (!reply.isConnected) return;
     const view = await (await fetch('/view?' + encodeURIComponent(name))).json();
     if (view.failed) return reply.setAttribute('data-turn-status', 'failed');
@@ -66,12 +66,20 @@ function gemini({ via }) {
 const reply = (text, ids, extra) => prefix + frame(payload([candidate('rc_' + ids[1], text.slice(0, 2))], ids)) +
   frame(payload([candidate('rc_' + ids[1], text, { done: true, ...extra })], ids)) + frame(['e', 4, null, null, 99]);
 
+// DOM 还原会弄丢或改写的写法：嵌套列表、代码围栏和表格。
+const markdown = ['## 步骤', '', '1. 甲', '   * 子项', '     * 孙项', '', '~~~~js', 'const a = `x`;\t// ```', '~~~~', '', '| 列 | 值 |', '| :-- | --: |', '| a\\|b | 1 |', '', ''].join('\n');
+
 // 题目决定服务端怎样分块回应、网页怎样渲染。slow 等测试放行后才继续。
 const answers = {
   问一: { body: reply('你好 😀 世界' + end, ['c_1', 'r_1'], { thoughts: '先想想' }), blocks: [['p', '你好 😀 世界' + end]] },
   问二: { body: reply('第二轮' + end, ['c_1', 'r_2']), blocks: [['p', '第二轮' + end]] },
   列表: { body: reply('说明\n\n* 甲' + end, ['c_2', 'r_3'], { thoughts: '列一项' }), blocks: [['p', '说明'], ['ul', '甲' + end]] },
+  富文本: { body: reply(markdown, ['c_2', 'r_3']), blocks: [['p', '步骤'], ['ul', '甲 子项 孙项'], ['p', '列 值 a|b 1']] },
+  富文本追问: { body: reply(markdown + '再答', ['c_2', 'r_4']), blocks: [['p', '再答的网页写法']] },
+  附图: { body: reply('见图', ['c_2', 'r_5'], { card: '卡片' }), blocks: [['p', '见图和卡片']] },
+  答后报错: { body: reply('半真半假', ['c_2', 'r_6']) + frame(failed(1037)), blocks: [['p', '网页上的回答']] },
   旧帧: { body: reply('旧回答' + end, ['c_1', 'r_1']), blocks: [['p', '旧回答' + end]] },
+  混帧: { body: reply('上一轮的正文', ['c_1', 'r_1']) + frame(payload([], ['c_1', 'r_2'])), blocks: [['p', '网页上的新回答']] },
   报错: { body: prefix + frame(failed(1013)), failed: true },
   变形: { body: prefix + frame(['wrb.fr', null, JSON.stringify([null, null, null, null, { 0: '新形状' }])]), blocks: [['p', '仍可读' + end]] },
   断开: { body: reply('断开前' + end, ['c_3', 'r_4']).slice(0, -60), cut: true, blocks: [['p', '断开前' + end]] },
@@ -83,7 +91,7 @@ const answers = {
   别的标签: { body: reply('另一标签的回答' + end, ['c_8', 'r_8']) },
 };
 
-test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 对比', {
+test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子并与 DOM 对比', {
   skip: !process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_SHELL, concurrency: true,
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'capture-'));
@@ -180,6 +188,7 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
     };
     return {
       page, messages, errors, context,
+      delivered: () => messages.filter(message => message.behaviour === 'message_completed').map(message => [message.finalText, message.source]),
       state: () => page.evaluate(() => window.fixture),
       // 返回后本轮已在途，result 等到完成、失败或取消。
       ask(text, fresh = false) {
@@ -238,9 +247,32 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
         assert.deepEqual(state.consumed, [consumed('问一'), consumed('问二')]);
         assert.deepEqual(plain.consumed.sort(), state.consumed.sort());
         assert.deepEqual([state.violations, state.failures, app.errors], [[], [], []]);
-        // 交付仍来自 DOM。
-        assert.equal(app.messages.find(message => message.finalText).finalText, first.answer.text);
+        assert.deepEqual(app.delivered(), [['你好 😀 世界' + end, 'network'], ['第二轮' + end, 'network']]);
+        assert.deepEqual(first.delivery, { source: 'network' });
       }));
+    },
+    async '交付的正文与网络原文逐字一致，网页还原不同时同页续轮不被误拒'() {
+      const app = await open();
+      const records = [await app.ask('富文本').result(), await app.ask('富文本追问').result(), await app.ask('列表').result()];
+      assert.deepEqual(app.delivered(), [[markdown, 'network'], [markdown + '再答', 'network'], ['说明\n\n* 甲' + end, 'network']]);
+      assert.deepEqual(records.map(record => [record.outcome.result, record.networkComparison.same, record.answer.text]), [
+        ['completed', false, '步骤\n\n- 甲 子项 孙项\n\n列 值 a|b 1'], ['completed', false, '再答的网页写法'], ['completed', false, '说明\n\n- 甲' + end]]);
+      assert.equal((await app.state()).sent, 3);
+      assert.ok(app.messages.every(message => !message.delta));
+    },
+    async '有富内容、带错误码时整轮用 DOM，之后的轮次照常用网络'() {
+      const app = await open();
+      const records = [await app.ask('附图').result(), await app.ask('答后报错').result(), await app.ask('富文本追问').result()];
+      assert.deepEqual(records.map(record => record.delivery), [{ source: 'dom', reason: 'rich_content', detail: '22 array(1){0:string(2)}' },
+        { source: 'dom', reason: 'error_code', detail: '1037' }, { source: 'network' }]);
+      assert.deepEqual(app.delivered(), [['见图和卡片', undefined], ['网页上的回答', undefined], [markdown + '再答', 'network']]);
+    },
+    async '上一轮的完整候选后面跟着本轮编号时，不交旧正文，整轮用 DOM'() {
+      const app = await open();
+      await app.ask('问一').result();
+      const record = await app.ask('混帧').result();
+      assert.deepEqual(record.delivery, { source: 'dom', reason: 'ambiguous', detail: 'mixed_ids' });
+      assert.deepEqual(app.delivered().at(-1), ['网页上的新回答', undefined]);
     },
     async '网络正文与 DOM 还原不同时，记第一个不同的位置和两边上下文'() {
       const record = await (await open()).ask('列表').result();
@@ -253,9 +285,14 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       const [broken, changed, cut] = await Promise.all(['报错', '变形', '断开'].map(async name => {
         const app = await open();
         const record = await app.ask(name).result();
-        return { record, body: network(record), state: await app.state() };
+        return { record, body: network(record), state: await app.state(), delivered: app.delivered() };
       }));
+      // 两边都确认不了时照旧报失败，留下网络这边的原因。
       assert.equal(broken.record.outcome.result, 'failed');
+      assert.deepEqual([broken, changed, cut].map(({ record, delivered }) => [record.delivery, delivered]), [
+        [{ source: 'dom', reason: 'error_code', detail: '1013' }, []],
+        [{ source: 'dom', reason: 'unparsable', detail: 'candidates' }, [['仍可读' + end, undefined]]],
+        [{ source: 'dom', reason: 'truncated', detail: 'error' }, [['断开前' + end, undefined]]]]);
       assert.deepEqual([broken.body.status, broken.body.http, broken.body.errorCode], ['captured', 200, 1013]);
       assert.deepEqual([changed.record.outcome.result, changed.body.status, changed.body.reason], ['completed', 'unparsable', 'candidates']);
       assert.match(changed.body.fragment, /新形状/);
@@ -264,11 +301,24 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       assert.deepEqual([cut.record.outcome.result, cut.body.status, cut.body.end, cut.body.truncated], ['completed', 'truncated', 'error', true]);
       assert.deepEqual(cut.state.failures, [['断开', 'TypeError']]);
     },
-    async '网页先显示完整回答、流收完却没有完成标记时，与完整捕获分开记，不生成对比'() {
+    async '网页显示完整回答后响应迟迟不结束、流收完却没有完成标记时，退回 DOM 并分开记，不生成对比'() {
       const records = await Promise.all(['先显示', '无标记'].map(async name => (await open()).ask(name).result()));
       release('先显示');
       assert.deepEqual(records.map(record => [record.outcome.result, network(record).status, network(record).reason, record.networkComparison]),
         [['completed', 'truncated', 'still_open', null], ['completed', 'truncated', 'not_completed', null]]);
+      assert.deepEqual(records.map(record => record.delivery), ['still_open', 'not_completed'].map(detail => ({ source: 'dom', reason: 'incomplete', detail })));
+    },
+    async '网页先显示完整回答，响应稍后收完时仍交付网络正文'() {
+      answers.稍后收完 = { ...answers.先显示, body: reply('* 稍后' + end, ['c_7', 'r_9']), blocks: [['ul', '稍后' + end]] };
+      const app = await open();
+      await app.page.evaluate(() => { window.early = true; });
+      const turn = app.ask('稍后收完');
+      await until(async () => held.has('稍后收完') && await app.page.evaluate(() => document.querySelector('message-actions')));
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      assert.deepEqual(app.delivered(), []);
+      release('稍后收完');
+      assert.deepEqual((await turn.result()).delivery, { source: 'network' });
+      assert.deepEqual(app.delivered(), [['* 稍后' + end, 'network']]);
     },
     async '网页没处理的请求失败照常触发一次未处理拒绝'() {
       const app = await open();
@@ -295,6 +345,8 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
         assert.equal(record.outcome.result, 'completed');
         assert.equal(network(record).status, 'unavailable');
         assert.match(network(record).reason, reason);
+        assert.deepEqual([record.delivery.source, record.delivery.reason], ['dom', 'unavailable']);
+        assert.deepEqual(app.delivered(), [['你好 😀 世界' + end, undefined]]);
         assert.deepEqual((await app.state()).consumed, [consumed('问一')]);
         assert.deepEqual(app.errors, []);
       }));
@@ -311,6 +363,9 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       const old = await stale.ask('旧帧').result();
       assert.deepEqual([network(old).status, network(old).reason, network(old).text], ['ambiguous', 'stale_response', undefined]);
       assert.equal(old.networkComparison, null);
+      assert.deepEqual([body, network(old)].map(item => item.reason), ['multiple_requests', 'stale_response']);
+      assert.deepEqual(old.delivery, { source: 'dom', reason: 'ambiguous', detail: 'stale_response' });
+      assert.deepEqual(twice.delivered().map(([, from]) => from), ['network', undefined, 'network']);
     },
     async '发送前已在途的旧请求和另一标签页的请求都不进入本轮'() {
       const app = await open();
@@ -327,6 +382,7 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       const record = await turn.result();
       assert.deepEqual([network(record).status, network(record).requests, network(record).text], ['captured', 1, '慢回答' + end]);
       assert.doesNotMatch(JSON.stringify(record), /早先的请求|另一标签/);
+      assert.deepEqual(app.delivered(), [['慢回答' + end, 'network']]);
     },
     async '取消时留下已收到的部分，之后到达的响应不写进原轮，也不串到下一轮'() {
       answers.取消 = { ...answers.慢, body: reply('取消后才到的正文' + end, ['c_6', 'r_7']) };
@@ -341,6 +397,7 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       const record = await next.result();
       assert.deepEqual([network(record).status, network(record).requests, network(record).rid], ['captured', 1, 'r_1']);
       assert.doesNotMatch(JSON.stringify([cancelled, record]), /取消后才到/);
+      assert.deepEqual(app.delivered(), [['你好 😀 世界' + end, 'network']]);
       assert.ok((await app.state()).consumed.some(([name, text]) => name === '取消' && text === answers.取消.body));
     },
     async '新脚本配旧网关时照常完成，不捎记录，也不克隆响应'() {
@@ -348,7 +405,8 @@ test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 
       const record = await app.ask('问一').result();
       assert.equal(record.outcome.result, 'completed');
       assert.equal(network(record), null);
-      assert.ok(app.messages.every(message => !('trace' in message)));
+      assert.ok(app.messages.every(message => !('trace' in message) && !('source' in message)));
+      assert.equal(app.delivered()[0][0], '你好 😀 世界' + end);
       assert.equal(await app.page.evaluate(() => window.cloned), undefined);
     },
     async '旧脚本配新网关时照常完成，网络两项留空'() {

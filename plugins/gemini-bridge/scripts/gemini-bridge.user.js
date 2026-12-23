@@ -35,60 +35,98 @@
     }
 
     // 稀疏字段包是数组末尾的对象，键是比所在位置更靠后的字段号，不是该位置的值。
-    function at(list, index) {
+    function bundled(list, index) {
       const value = list[index];
-      const bundle = value && typeof value === 'object' && !Array.isArray(value) && index === list.length - 1 &&
+      return value && typeof value === 'object' && !Array.isArray(value) && index === list.length - 1 &&
         Object.keys(value).every(key => Number(key) > index + 1);
-      return bundle ? undefined : value ?? undefined;
     }
-    // 沿下标取字符串。缺失返回 undefined，形状不符返回 null。
-    function string(value, ...path) {
+    const at = (list, index) => bundled(list, index) ? undefined : list[index] ?? undefined;
+    // 沿下标取值。缺失返回 undefined，途中不是数组返回 null。带 "0" 键的对象不是数组。
+    function read(value, ...path) {
       for (const index of path) {
         if (value === undefined) return;
         if (!Array.isArray(value)) return null;
         value = at(value, index);
       }
+      return value;
+    }
+    function string(...path) {
+      const value = read(...path);
       return value === undefined || typeof value === 'string' ? value : null;
+    }
+
+    // 列出数组的全部字段，稀疏字段包按字段号加一展开。
+    const fields = list => list.flatMap((value, index) => bundled(list, index)
+      ? Object.entries(value).map(([key, item]) => [key - 1, item]) : [[index, value]]);
+    // 空值只有 null、空串和只装着空值的容器。0 和 false 也是内容。
+    const hollow = value => value == null || value === '' || (typeof value === 'object' && Object.values(value).every(hollow));
+    // 候选里已知的纯文本字段：候选编号、正文、完成标记、思考。其他位置或类型不符的值都不算纯文本。
+    const plain = { 0: 'string', '1.0': 'string', '8.0': 'number', '37.0.0': 'string' };
+    const foreign = (value, path) => !hollow(value) && (Array.isArray(value)
+      ? fields(value).some(([index, item]) => foreign(item, path + '.' + index)) : typeof value !== plain[path]);
+    // 只写类型、长度和数组里的字段号。对象的键可能是内容，不写。
+    function shape(value) {
+      if (typeof value === 'string') return 'string(' + value.length + ')';
+      if (typeof value !== 'object') return typeof value;
+      const list = Array.isArray(value);
+      const items = (list ? fields(value) : Object.entries(value)).filter(([, item]) => !hollow(item));
+      return (list ? 'array(' : 'object(') + Object.keys(value).length + '){' +
+        items.map(([index, item]) => (list ? index + ':' : '') + shape(item)).join(',') + '}';
+    }
+    // 返回候选里纯文本以外的字段号和值的形状，纯文本返回空串。
+    function richFields(item, text) {
+      const found = fields(item).filter(([index, value]) => foreign(value, String(index)))
+        .map(([index, value]) => index + ' ' + shape(value));
+      if (/:\/\/googleusercontent\.com\/|\[cite(?:_start)?\]|\[cite:/.test(text)) found.unshift('text');
+      return found.join('; ').slice(0, maxFragment);
     }
 
     // 返回未识别的位置。只略过已知的控制帧，其余都按正文帧核对。正文帧里没用到的字段不管。
     function readPart(part) {
       if (!Array.isArray(part)) return 'part';
       if (['di', 'af.httprm', 'e'].includes(part[0])) return;
-      const code = part[5]?.[2]?.[0]?.[1]?.[0];
-      if (Number.isInteger(code)) result.errorCode = code;
+      const code = read(part, 5, 2, 0, 1, 0);
+      if (code !== undefined) {
+        if (!Number.isInteger(code)) return 'status';
+        result.errorCode = code;
+      }
       // 错误和排队状态放在 [5]，以状态码开头，可以没有正文载荷。
-      if (part[2] == null && Number.isInteger(part[5]?.[0])) return;
+      if (part[2] == null && Number.isInteger(read(part, 5, 0))) return;
       // JSON.parse 会把单元素数组隐式转成字符串，先核对类型。
       if (typeof part[2] !== 'string') return 'payload';
       let data;
       try { data = JSON.parse(part[2]); }
       catch { return 'payload'; }
       if (!Array.isArray(data)) return 'payload';
-      const ids = at(data, 1), list = at(data, 4);
-      const cid = string(ids, 0), rid = string(ids, 1);
+      const list = at(data, 4);
+      const cid = string(data, 1, 0), rid = string(data, 1, 1);
       if (cid === null || rid === null) return 'ids';
-      if (cid) result.cid = cid;
-      if (rid) result.rid = rid;
+      // 编号以第一次出现的为准。后帧换了编号就说不清候选属于哪一轮。
+      for (const [key, id] of Object.entries({ cid, rid })) {
+        if (!id) continue;
+        result[key] ??= id;
+        if (result[key] !== id) result.mixed = true;
+      }
       if (list !== undefined && !Array.isArray(list)) return 'candidates';
       // 不带候选的载荷须有会话编号、工具名或保存标记之一。
-      if (!list?.length) return cid || rid || string(at(data, 6), 1, 0) || string(at(data, 25)) ? undefined : 'payload';
+      if (!list?.length) return cid || rid || string(data, 6, 1, 0) || string(data, 25) ? undefined : 'payload';
       for (const item of list) {
         const rcid = string(item, 0);
         if (!rcid) return 'candidate';
         let text = string(item, 1, 0);
-        const thoughts = string(item, 37, 0, 0), state = at(item, 8);
+        const thoughts = string(item, 37, 0, 0), state = read(item, 8, 0);
         const known = result.candidates.get(rcid);
-        const completed = state?.[0] === 2;
-        if (text === null || thoughts === null || (state !== undefined && !Array.isArray(state))) return 'candidate';
+        const completed = state === 2;
+        if (text === null || thoughts === null || state === null) return 'candidate';
         // 只有正文出现之前的思考阶段可以没有正文，不能拿旧快照顶替。
         if (text === undefined && (known?.text !== undefined || completed || !thoughts)) return 'candidate';
+        const rich = richFields(item, text) || known?.rich;
         if (/^https?:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) {
           const card = string(item, 22, 0);
           if (card === null) return 'candidate';
           text = card || text;
         }
-        result.candidates.set(rcid, { text, thoughts: thoughts ?? known?.thoughts, completed });
+        result.candidates.set(rcid, { text, thoughts: thoughts ?? known?.thoughts, completed, ...(rich && { rich }) });
       }
     }
 
@@ -309,7 +347,7 @@
     };
   }
 
-  // 控制侧：每轮发送前武装一次，只收键相符的消息。结果只写进黑匣子，不参与交付和轮次判断。
+  // 控制侧：每轮发送前武装一次，只收键相符的消息。结果写进黑匣子，并决定本轮交付网络正文还是 DOM 读数。
   const maxStream = 16 * 1024 * 1024, maxText = 512 * 1024;
   const documentId = crypto.randomUUID();
   let probe, probeIssue, capture, registrations = 0;
@@ -317,7 +355,7 @@
     if (typeof unsafeWindow === 'undefined') throw Error('脚本管理器未提供页面窗口');
     // 隔离环境里的函数交给页面会让网页自己的请求报错，此时宁可不观察。
     if (unsafeWindow.Object !== Object) throw Error('脚本未在页面环境运行');
-    probe = installProbe(unsafeWindow, 10 * 60_000, message => capture?.receive(message) ?? false);
+    probe = installProbe(unsafeWindow, 15 * 60_000, message => capture?.receive(message) ?? false);
   } catch (error) { probeIssue = error.message; }
 
   // previous 是同页上一轮已确认的 Google 编号，用来识别晚到的旧响应。
@@ -330,6 +368,7 @@
       return false;
     };
     function accept({ type, via, known, http, data, bytes, end, text }) {
+      state.heardAt = Date.now();
       switch (type) {
         case 'request':
           state.requests++;
@@ -375,10 +414,10 @@
         }
       },
       summary() {
-        const { issue, fragment, cut, errorCode, cid, rid, candidates } = parser.result;
+        const { issue, fragment, cut, errorCode, cid, rid, mixed, candidates } = parser.result;
         const { requests, via, http, bytes, startedAt, endedAt, end = 'open' } = state;
         const [rcid, answer] = candidates.size === 1 ? [...candidates][0] : [];
-        const ambiguous = state.ambiguous ?? (rid && rid === previous?.rid ? 'stale_response' :
+        const ambiguous = state.ambiguous ?? (mixed ? 'mixed_ids' : rid && rid === previous?.rid ? 'stale_response' :
           cid && previous?.cid && cid !== previous.cid ? 'other_conversation' :
           candidates.size > 1 ? 'multiple_candidates' : undefined);
         const base = { requests, via, http, bytes, ms: startedAt && (endedAt ?? Date.now()) - startedAt, end: startedAt && end,
@@ -395,6 +434,20 @@
           text: answer?.text?.slice(0, maxText), thoughts: answer?.thoughts?.slice(0, maxText),
           truncated: !!reason || [answer?.text, answer?.thoughts].some(value => value?.length > maxText) };
       },
+      // 整轮选源。只有归属唯一、解析有效、带完成标记且没有错误码的纯文本才用网络，其余说明原因后用 DOM。
+      choose() {
+        const { status, reason, http, errorCode } = this.summary();
+        const dom = (reason, detail) => ({ source: 'dom', reason, detail });
+        if (status === 'armed') return dom('unavailable', 'no_request');
+        if (['unavailable', 'ambiguous', 'unparsable'].includes(status)) return dom(status, reason);
+        if (errorCode !== undefined) return dom('error_code', String(errorCode));
+        if (http !== undefined && http !== 200) return dom('error_code', 'http_' + http);
+        if (reason === 'still_open') return { ...dom('incomplete', reason), heardAt: state.heardAt };
+        if (reason) return dom(reason === 'not_completed' ? 'incomplete' : 'truncated', reason);
+        const [{ text, rich }] = parser.result.candidates.values();
+        if (rich) return dom('rich_content', rich);
+        return text.trim() ? { source: 'network', text } : dom('incomplete', 'empty_text');
+      },
       // 只有归属唯一、解析有效且完整的捕获才更新跨轮锚点，否则沿用之前的。
       anchor() {
         const { status, cid, rid } = this.summary();
@@ -404,10 +457,11 @@
   }
 
   function armCapture(s, turn) {
-    // 旧网关不收记录，不必观察。
-    if (!s.diagnostics) return;
-    if (!probe) {
-      turn.capture = { summary: () => ({ status: 'unavailable', reason: probeIssue }) };
+    // 旧网关不收记录，也不会按原文解析工具请求，不必观察。
+    const reason = s.diagnostics ? probeIssue : '网关版本较旧';
+    if (reason) {
+      turn.capture = { summary: () => ({ status: 'unavailable', reason }),
+        choose: () => ({ source: 'dom', reason: 'unavailable', detail: reason }) };
       return;
     }
     // 文档实例、登记代次、指令和尝试序号。目前每轮只尝试一次。
@@ -661,8 +715,7 @@
       .some(el => el.matches('message-actions') || /^(response actions|copy response|复制回答|複製回覆|回复操作|回答操作)$/i.test(label(el)));
     const codeControls = all(node, 'button, [role="button"]').some(isCodeAction);
     return { text, done: done || status === 'settled', pending: status !== null && status !== 'settled',
-      failed, codeControls, hold: text.startsWith('{') || !!node.querySelector('pre, code, code-block') ||
-        (node.localName === 'section' && node.firstElementChild?.matches(responseBody) && node.lastElementChild.localName === 'p') };
+      failed, codeControls };
   }
 
   const composer = input => input?.closest('input-area-v2, input-area, form, .input-area-container, .input-area');
@@ -1228,9 +1281,12 @@
   function note(s, stage, fields) {
     if (!s.diagnostics) return;
     try {
+      const { source, reason, detail } = s.turn?.capture?.choose() ?? {};
       // 回答状态变化频繁，网络捕获只随发送和各种结束事件带一次。
       s.trace.push({ at: Date.now(), stage, id: s.turn?.id ?? s.lastId, version, ...fields,
-        answer: s.turn?.answer, network: stage === 'answer' ? undefined : s.turn?.capture?.summary(), dom: domSummary() });
+        answer: s.turn?.answer, network: stage === 'answer' ? undefined : s.turn?.capture?.summary(), dom: domSummary(),
+        // 选源只在完成或失败时才有定论。
+        delivery: source && ['complete', 'error'].includes(stage) ? { source, reason, detail } : undefined });
     } catch {}
   }
 
@@ -1452,8 +1508,11 @@
     turn.path = location.pathname;
   }
 
+  // 收完整条回答才交付。等待期间按时发空增量，网关据此知道本轮还在生成，也能带回取消。
   async function monitor(s, turn) {
-    let last = '', emitted = '', changedAt = Date.now(), pending = false, sawStop = false, sawCodeControls = false;
+    const beatMs = 15_000, networkGrace = 5000;
+    let beatAt = Date.now(), aliveAt = 0;
+    let last = '', changedAt = Date.now(), pending = false, sawStop = false, sawCodeControls = false;
     let failedAt, failedText, notice = false;
     while (live(s) && s.turn === turn) {
       const issue = observeTurn(s, turn);
@@ -1472,8 +1531,11 @@
         turn.seen = seen;
         note(s, 'answer', { state });
       }
-      if (current && !current.text.startsWith(emitted)) throw new VerificationError('已输出的内容被网页改写');
-      // 失败期间不发送任何片段。只按连续失败计时，错误文字变化和停止按钮都不能延期。
+      const choice = turn.capture.choose();
+      // 响应还开着或停止按钮还在，就是还在生成。长时间思考没有正文也不算停滞，由网关的整轮时限兜底。
+      const open = choice.detail === 'still_open';
+      if (open || generating) aliveAt = Date.now();
+      // 只按连续失败计时，错误文字变化和停止按钮都不能延期。
       if (current?.statusFailed || current?.failed) turn.sawFailure = true;
       if (current?.statusFailed) {
         failedAt ??= Date.now();
@@ -1492,29 +1554,21 @@
         }
         sawCodeControls ||= current.codeControls;
         const stable = Date.now() - changedAt;
-        // 状态可能先于错误正文清除。同文仍需等完整稳定窗口，不能提前流出。
+        // 状态可能先于错误正文清除。同文仍需等完整稳定窗口，不能提前交付。
         const lingering = text === failedText;
         const fastEnd = !lingering && !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
         const complete = !turn.own && !current.pending && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
-        // Markdown 最后一行在生成时仍可变。结束时把尚未发送的单行也交给网关。
-        const hold = lingering || sawCodeControls || current.hold;
-        const prefix = complete ? text : hold ? emitted : text.slice(0, text.lastIndexOf('\n') + 1);
         if (notice && (complete || stable >= 5000)) throw new ResponseError('notice');
-        // 在等待最后一段流回执前固定节点，不能把等待期间换入的对话认作原页。
-        if (complete) s.page = pageAnchor(turn, text);
-        if (prefix.length > emitted.length) {
-          const reply = await post(s, 'message_stream', { id: turn.id, delta: prefix.slice(emitted.length) });
-          if (!live(s) || s.turn !== turn) return;
-          if (reply.cancelled) return stop(s);
-          emitted = prefix;
-        }
-        if (complete && live(s) && s.turn === turn) {
-          if (!temporary() || !samePage(s)) throw new VerificationError('完成回执前页面核验失败');
+        // 网页可能先显示完整回答，稍等响应收完。迟迟没有新数据才整轮退回 DOM。
+        if (complete && !(open && Date.now() - choice.heardAt < networkGrace)) {
+          // 续轮只核对网页上的问答，锚点始终用 DOM 读数，不用网络正文。
+          s.page = pageAnchor(turn, text);
           turn.stage = 'complete';
           note(s, 'complete');
           if (capture) s.google = capture.anchor();
           endCapture();
-          const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
+          const reply = await post(s, 'message_completed', { id: turn.id,
+            ...(choice.source === 'network' ? { finalText: choice.text, source: 'network' } : { finalText: text }) });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
           if (!temporary() || !samePage(s)) throw new VerificationError('完成回执后页面核验失败');
@@ -1528,7 +1582,13 @@
         failedAt = undefined;
         last = '';
       }
-      if (Date.now() - changedAt > 120000) throw new VerificationError('未检测到本轮回复进展');
+      if (Date.now() - Math.max(changedAt, aliveAt) > 120000) throw new VerificationError('未检测到本轮回复进展');
+      if (Date.now() - beatAt >= beatMs) {
+        beatAt = Date.now();
+        const reply = await post(s, 'message_stream', { id: turn.id, delta: '' });
+        if (!live(s) || s.turn !== turn) return;
+        if (reply.cancelled) return stop(s);
+      }
       await sleep(150);
     }
   }

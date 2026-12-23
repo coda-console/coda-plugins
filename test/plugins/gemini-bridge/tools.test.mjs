@@ -12,7 +12,7 @@ const marker = '【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
 const operation = { name: 'lookup', arguments: { slot: 'sample' } };
 const order = (id, calls = [operation]) => JSON.stringify({ pi_request: id, calls });
 
-async function send(messages, schema, reply) {
+async function send(messages, schema, reply, raw = false) {
   let emitted = '', count = 0, input;
   const result = await runTurn(async ({ promptText, files, maxRetries, onCleanDelta }) => {
     count++;
@@ -31,14 +31,14 @@ async function send(messages, schema, reply) {
     const text = typeof reply === 'function' ? reply(id) : reply;
     for (const char of text) onCleanDelta(char);
     return text;
-  }, { messages, schema, abortState: {}, emitContent: chunk => { emitted += chunk; } });
+  }, { messages, schema, abortState: {}, fromNetwork: () => raw, emitContent: chunk => { emitted += chunk; } });
   assert.equal(count, 1);
   assert.equal(result.cleanText, emitted);
   return { input, result };
 }
 
-async function turn(reply, schema = 'lookup') {
-  const { input, result } = await send(prompt.messages, schema, reply);
+async function turn(reply, schema = 'lookup', raw) {
+  const { input, result } = await send(prompt.messages, schema, reply, raw);
   assert.match(input, /查一下/);
   assert.doesNotMatch(input, /call_original/);
   return result;
@@ -151,6 +151,50 @@ test('本轮损坏请求整批失败，不回显命令、不发出部分正文�
     assert.match(plan, /\\u0022/);
     assert.match(plan, /\\u005c/i);
   }
+});
+
+test('网络原文按标准 JSON 解析工具请求，各种转义逐字还原，DOM 读数仍只放行 \\uXXXX', async () => {
+  const args = { pattern: '"甲|乙": {', nested: ['C:\\temp\\new', '第一行\n第二行\t', '/', '😀', { a: 1 }, { a: 2 }], 'a:b': '}' };
+  const text = id => order(id, [{ name: 'find', arguments: args }, operation]).replace('"/"', '"\\/"');
+  const { toolCalls, cleanText } = await turn(text, 'lookup', true);
+  assert.equal(cleanText, '');
+  assert.deepEqual(toolCalls.map(c => JSON.parse(c.function.arguments)), [args, operation.arguments]);
+  await assert.rejects(turn(text), /格式无效/);
+  // 原来的写法在两条路上都可用。
+  const escaped = id => order(id).replace('sample', String.raw`\u0022甲\u0022`);
+  for (const raw of [true, false])
+    assert.deepEqual(JSON.parse((await turn(escaped, 'lookup', raw)).toolCalls[0].function.arguments), { slot: '"甲"' });
+});
+
+test('网络原文里的重复键、损坏和空请求整批拒绝，旧轮、示例和代码块仍是正文', async () => {
+  for (const corrupt of [
+    text => text.replace('"slot":', '"slot":"other","slot":'),
+    text => text.replace('"slot":', '"sl\\u006ft":"other","slot":'),
+    text => text.replace('"slot":', '"deep":[{"k":1,"k":2}],"slot":'),
+    text => text.replace('"calls":', '"calls":[],"calls":'),
+    text => text.replace('"name":', '"name":"other","name":'),
+    text => text.replace(/^\{("pi_request":"\w+",)/, '{$1$1'),
+    text => text.replace('sample', 'bad "quotes"'), text => text.replace('sample', 'C:\\qux'), text => text.replace('sample', '断\n行'),
+    text => text.slice(0, -1), text => text.replace('}}]', '}},]'), text => text.replace(/\[.*\]/, '[]'),
+  ]) await assert.rejects(turn(id => corrupt(order(id, [operation, operation])), 'lookup', true), /格式无效/, String(corrupt));
+  for (const build of [() => order('stale'), id => order(id) + '\n只是示例', id => '```json\n' + order(id) + '\n```', id => '示例：' + order(id)]) {
+    let text;
+    const result = await turn(id => (text = build(id)), 'lookup', true);
+    assert.deepEqual(result, { cleanText: text, toolCalls: [] });
+  }
+});
+
+test('完成帧注明来源才算网络原文，释放后不沿用到下一轮', () => {
+  const turns = new Turns(), tab = { id: 'a' };
+  const complete = (id, source) => {
+    turns.command('start_completion', id);
+    turns.accept({ body: { id, behaviour: 'message_completed', tabId: 'a', href: 'https://gemini.google.com/app', finalText: '答', source } }, {}, () => {}, tab);
+    return turns.fromNetwork;
+  };
+  assert.equal(complete(2, 'network'), true);
+  turns.release();
+  assert.equal(turns.fromNetwork, false);
+  assert.equal(complete(4), false);
 });
 
 test('流中本轮请求损坏时只提示未执行，不透传其他错误原文', async t => {

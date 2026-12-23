@@ -408,11 +408,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素新版同
     assert.equal(writes, count, fault);
     const completed = success.includes(fault) ? [2, 4, 6] : second.includes(fault) || after.includes(fault) ? [2] : [];
     assert.deepEqual(events.filter(e => e.finalText).map(e => e.id), completed, fault);
-    assert.deepEqual([...new Set(events.filter(e => e.delta).map(e => e.id))], completed, fault);
-    for (const id of completed) {
-      const frames = events.filter(e => e.id === id);
-      assert.equal(frames.map(e => e.delta).join(''), frames.find(e => e.finalText).finalText, fault);
-    }
+    assert.ok(!events.some(e => e.delta), fault);
     const first = events.find(e => e.finalText)?.finalText;
     if (['说明独立', '说明生成中补号', '说明晚挂载', '说明回执改写'].includes(fault)) assert.equal(first, request, fault);
     if (fault === '说明迟到正文') assert.equal(first, request + ' 后文');

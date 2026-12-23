@@ -121,6 +121,61 @@ test('先有可识别的完整候选，后面的正文帧变形或缺字段时�
   }
 });
 
+test('带 "0" 键的对象不能当成数组：状态、错误码、编号、完成标记和正文都按无法解析处理', () => {
+  const good = frame(payload([candidate('rc_1', '正文', { done: true })]));
+  const status = value => frame(['wrb.fr', null, null, null, null, value]);
+  const list = item => frame(['wrb.fr', null, JSON.stringify([null, ['c_1', 'r_1'], null, null, [item]])]);
+  for (const [issue, later] of [
+    ['status', status({ 0: 8 })], ['status', status({ 0: 13, 2: [[0, [1013]]] })], ['status', status([13, null, { 0: [0, [1013]] }])],
+    ['status', status([13, null, [{ 1: [1013] }]])], ['status', status([13, null, [['type', { 0: 1013 }]]])],
+    ['status', status([13, null, [['type', ['1013']]]])],
+    ['ids', frame(['wrb.fr', null, JSON.stringify([null, { 0: 'c_1', 1: 'r_1' }, null, null, []])])],
+    ['candidate', list(['rc_1', { 0: '正文' }])], ['candidate', list({ 0: 'rc_1', 1: ['正文'] })],
+    ['candidate', list(['rc_1', ['正文'], null, null, null, null, null, null, { 0: 2 }])],
+    ['candidate', list(Object.assign(candidate('rc_1', '正文', { done: true }), { 37: [{ 0: '思考' }] }))],
+  ]) {
+    const result = parse(good + later);
+    assert.equal(result.issue, issue, later);
+    assert.equal(result.errorCode, undefined);
+  }
+});
+
+test('候选里只有白名单字段且形状相符才算纯文本，其余非空字段都记下字段号和形状，不记内容', () => {
+  const rich = (fields, text = '正文') => {
+    const item = Object.assign(candidate('rc_1', text, { done: true, thoughts: '想 https://example.test/' }), fields);
+    return parse(frame(payload([item]))).candidates[0].rich;
+  };
+  const block = (index, value) => Object.assign(Array(index).fill(null), { [index]: value });
+  for (const fields of [{}, { 9: '', 21: [], 24: {} }, { 12: [null, [], [['']], { 87: [null] }] }, { 1: ['正文', null, []] }])
+    assert.equal(rich(fields), undefined, JSON.stringify(fields));
+  for (const [fields, detail] of [
+    [{ 50: ['猫'] }, '50 array(1){0:string(1)}'], [{ 50: 7 }, '50 number'], [{ 50: [0] }, '50 array(1){0:number}'],
+    [{ 9: 'zh', 21: [true, false] }, '9 string(2); 21 array(2){0:boolean,1:boolean}'],
+    [{ 12: block(7, [[1]]) }, '12 array(8){7:array(1){0:array(1){0:number}}}'], [{ 12: [null, { 87: ['音频'] }] }, '12 array(2){86:array(1){0:string(2)}}'],
+    [{ 12: { 0: 1 } }, '12 object(1){number}'], [{ 50: { 机密: '值' } }, '50 object(1){string(1)}'], [{ 22: ['卡片'] }, '22 array(1){0:string(2)}'],
+    // 白名单字段的形状也要相符。
+    [{ 1: ['正文', '第二段'] }, '1 array(2){0:string(2),1:string(3)}'], [{ 8: [2, 1] }, '8 array(2){0:number,1:number}'], [{ 8: ['2'] }, '8 array(1){0:string(1)}'],
+    [{ 37: [['想'], ['另一段']] }, '37 array(2){0:array(1){0:string(1)},1:array(1){0:string(3)}}'],
+  ]) assert.equal(rich(fields), detail, JSON.stringify(fields));
+  for (const text of ['见图 http://googleusercontent.com/image_generation_content/0', '据报道 [cite: 1]', '[cite_start]据报道'])
+    assert.equal(rich({}, text), 'text');
+  assert.equal(rich({ 50: Array(2000).fill(1) }).length, 2048);
+  // 稀疏字段包里的字段，以及后帧没再带上的，同样算数。
+  const sparse = ['rc_1', ['正文'], null, null, null, null, null, null, [2], { 13: block(1, [['图']]) }];
+  assert.equal(parse(frame(payload([sparse])) + frame(payload([candidate('rc_1', '正文', { done: true })]))).candidates[0].rich,
+    '12 array(2){1:array(1){0:array(1){0:string(1)}}}');
+});
+
+test('会话和回答编号以第一次出现的非空值为准，后帧换了编号就标明', () => {
+  const ids = (...list) => {
+    const { cid, rid, mixed } = parse(list.map(ids => frame(payload([], ids))).join(''));
+    return [cid, rid, mixed];
+  };
+  assert.deepEqual(ids(['c', ''], ['', 'r0'], ['c', 'r0'], ['c']), ['c', 'r0', undefined]);
+  assert.deepEqual(ids(['c', 'r0'], ['c', 'r1']), ['c', 'r0', true]);
+  assert.deepEqual(ids(['c', 'r0'], ['d', 'r0'], ['c', 'r0']), ['c', 'r0', true]);
+});
+
 test('流在帧中间断开时标明并留下片段，已收到的快照不当作完成', () => {
   const cut = stream.indexOf('rc_1', stream.indexOf('rc_1') + 5);
   const result = parse(stream.slice(0, cut));
