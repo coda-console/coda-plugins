@@ -85,7 +85,7 @@ test('克隆、读取和回报出错时网页照常拿到响应，故障另记',
   probe.arm('k');
   await assert.rejects(page.fetch(url, { method: 'POST' }), error => error === rejected);
   await settle();
-  assert.deepEqual(messages.map(message => message.type), ['request']);
+  assert.deepEqual(messages.map(message => [message.type, message.end]), [['request', undefined], ['end', 'error']]);
   probe.disarm();
 });
 
@@ -133,7 +133,7 @@ test('网页没处理的拒绝照常触发一次未处理拒绝，处理了的�
   `], { encoding: 'utf8' });
   const seen = ['已处理 断网', '断网'];
   assert.deepEqual(JSON.parse(run(false)), { seen, types: [] });
-  assert.deepEqual(JSON.parse(run(true)), { seen, types: ['request', 'request'] });
+  assert.deepEqual(JSON.parse(run(true)), { seen, types: ['request', 'request', 'end'] });
 });
 
 test('控制侧拒收、超时和解除武装都取消观察支路，网页那一支继续读完', async () => {
@@ -201,4 +201,21 @@ test('武装前打开的 XHR 标为来源不明，旧实例重开后不再读，
   probe.disarm();
   next.fire('load', '晚到');
   assert.equal(text(messages), '');
+});
+
+test('武装期间只计 POST 上传请求的次数，不旁读，其他地址不计', async () => {
+  const { page, probe, messages } = setup({ fetch: async () => new Response('x') });
+  const upload = 'https://content-push.googleapis.com/upload/';
+  await page.fetch(upload, { method: 'POST' });
+  probe.arm('k');
+  await page.fetch(upload, { method: 'POST', body: '不外传' });
+  await page.fetch(upload, { method: 'GET' });
+  await page.fetch('/uploads', { method: 'POST' });
+  await page.fetch('/log?next=/upload', { method: 'POST' });
+  const xhr = new page.XMLHttpRequest();
+  xhr.open('POST', upload);
+  assert.equal(xhr.send('不外传'), 'sent');
+  xhr.fire('load', '上传结果');
+  await settle();
+  assert.deepEqual(messages.map(message => ({ ...message })), [{ key: 'k', type: 'upload' }, { key: 'k', type: 'upload' }]);
 });

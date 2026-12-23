@@ -88,7 +88,8 @@
       const code = read(part, 5, 2, 0, 1, 0);
       if (code !== undefined) {
         if (!Number.isInteger(code)) return 'status';
-        result.errorCode = code;
+        // 禁止重试的错误码一出现就保留，不让后来的错误码盖掉真正的停止原因。
+        if (![1037, 1050, 1052, 1060].includes(result.errorCode)) result.errorCode = code;
       }
       // 错误和排队状态放在 [5]，以状态码开头，可以没有正文载荷。
       if (part[2] == null && Number.isInteger(read(part, 5, 0))) return;
@@ -221,11 +222,13 @@
       return native(requestMethod, input);
     }
     const isPost = method => typeof method === 'string' && /^post$/i.test(method);
-    function generation(input) {
+    // 只区分生成和上传两种请求。上传发往 Google 的其他域名，只计次数。
+    function kindOf(input) {
       const url = typeof input === 'string' ? input : native(readHref, input) ?? native(requestURL, input);
-      if (!url?.includes('StreamGenerate')) return false;
+      if (!/StreamGenerate|\/upload/.test(url)) return;
       const { origin, pathname } = new URL(url, page.document.baseURI);
-      return origin === page.location.origin && pathname.endsWith('/StreamGenerate');
+      if (origin === page.location.origin && pathname.endsWith('/StreamGenerate')) return 'generation';
+      if (/\/upload(?:\/|$)/.test(pathname)) return 'upload';
     }
     function release(watch) {
       if (current === watch) current = undefined;
@@ -310,12 +313,18 @@
       const reply = Reflect.apply(nativeFetch, this, arguments);
       let result = reply;
       if (armed) attempt(() => {
-        if (!generation(input) || !isPost(methodOf(input, arguments[1]))) return;
+        const kind = kindOf(input);
+        if (!kind || !isPost(methodOf(input, arguments[1]))) return;
+        if (kind === 'upload') return report({ key: armed, type: 'upload' });
         const watch = begin('fetch', true);
         // 把观察后的 Promise 交还网页，拒绝原样传下去，网页没处理时照常报未处理。克隆先于网页读取响应体。
         result = Reflect.apply(then, reply, [response => {
           pump(watch, response);
           return response;
+        }, error => {
+          // 没等到响应就失败，不能一直当作还在生成。
+          attempt(() => end(watch, error?.name === 'AbortError' ? 'abort' : 'error'));
+          throw error;
         }]);
       });
       return result;
@@ -324,14 +333,16 @@
       const result = Reflect.apply(nativeOpen, this, arguments);
       attempt(() => {
         opened.delete(this);
-        if (isPost(method) && generation(url)) opened.set(this, { key: armed });
+        const kind = isPost(method) && kindOf(url);
+        if (kind) opened.set(this, { key: armed, kind });
       });
       return result;
     };
     const send = function send() {
       if (armed) attempt(() => {
         const call = opened.get(this);
-        if (call) follow(this, call);
+        if (call?.kind === 'upload') report({ key: armed, type: 'upload' });
+        else if (call) follow(this, call);
       });
       return Reflect.apply(nativeSend, this, arguments);
     };
@@ -361,13 +372,14 @@
   // previous 是同页上一轮已确认的 Google 编号，用来识别晚到的旧响应。
   function createCapture(key, previous) {
     const parser = streamParser(maxStream);
-    const state = { requests: 0 };
+    const state = { requests: 0, uploads: 0 };
     const armedAt = Date.now();
     const suspect = reason => {
       state.ambiguous ??= reason;
       return false;
     };
     function accept({ type, via, known, http, data, bytes, end, text }) {
+      if (type === 'upload') return !!++state.uploads;
       state.heardAt = Date.now();
       switch (type) {
         case 'request':
@@ -405,6 +417,7 @@
     }
     return {
       key,
+      uploads: () => state.uploads,
       receive(message) {
         if (message.key !== key) return false;
         try { return accept(message); }
@@ -422,8 +435,9 @@
           candidates.size > 1 ? 'multiple_candidates' : undefined);
         const base = { requests, via, http, bytes, ms: startedAt && (endedAt ?? Date.now()) - startedAt, end: startedAt && end,
           errorCode, cid, rid, candidates: candidates.size };
-        if (state.fault) return { ...base, status: 'unavailable', reason: state.fault };
+        // 先看归属。归属不符的响应，里面的内容和错误码都不能算到本轮。
         if (ambiguous) return { ...base, status: 'ambiguous', reason: ambiguous };
+        if (state.fault) return { ...base, status: 'unavailable', reason: state.fault };
         if (issue) return { ...base, status: 'unparsable', reason: issue, fragment };
         if (!requests) return { ...base, status: 'armed' };
         // 响应收完，且候选带完成标记才算完整。没有候选时只有明确的错误回应算完整。
@@ -464,7 +478,7 @@
         choose: () => ({ source: 'dom', reason: 'unavailable', detail: reason }) };
       return;
     }
-    // 文档实例、登记代次、指令和尝试序号。请模型重写时同一指令会再发一次。
+    // 文档实例、登记代次、指令和尝试序号。请模型重写或重新生成时，同一指令会再来一次。
     const key = [documentId, registrations, turn.id, turn.attempt].join(':');
     turn.capture = capture = createCapture(key, s.google);
     probe.arm(key);
@@ -546,9 +560,13 @@
 
   const ignored = 'button, [role="button"], [role="toolbar"], model-thoughts, script, style, svg, mat-icon, message-actions, [data-test-id*="thought"]';
 
+  // 点过重新生成的旧回答，以及之后显示过的新回答。网页可能把旧版藏起来留着，本轮的回答是当前显示的那一版。
+  const superseded = new WeakSet(), renewed = new WeakSet();
+  const retired = node => superseded.has(node) && !visible(node);
+
   // 同一次查询保留文档顺序。裸正文只在没有回答外壳的旧页面上作为回答。
   function conversation() {
-    return [...document.querySelectorAll(inMessage)].filter(node => node.matches(messages) ||
+    return [...document.querySelectorAll(inMessage)].filter(node => !retired(node)).filter(node => node.matches(messages) ||
       (visible(node) && !node.parentElement.closest(inMessage + ', [contenteditable="true"], nav, aside, ' + ignored)));
   }
 
@@ -604,8 +622,9 @@
   function responseNotice(node) {
     if (node.localName !== 'section' ||
         !node.matches('[data-test-id="model-response"][aria-label="Gemini"][data-turn-status="settled"]') ||
-        node.children.length !== 3 || hasDirectText(node)) return;
-    const [body, bar, note] = node.children;
+        hasDirectText(node)) return;
+    const [body, bar, note, extra] = [...node.children].filter(el => !retired(el));
+    if (!note || extra) return;
     if (body.matches(responseBody) && visible(body) &&
         bar.matches('div[role="toolbar"][data-testid="chat-response-action-bar"][aria-label="回答操作"]') &&
         visible(bar) && !extraText(bar, []) &&
@@ -649,6 +668,9 @@
         const tag = el.localName;
         if (tag === 'br') { line += raw ? '\n' : '  \n'; continue; }
         if (checkHeader && codeHeader(el, inCodeBlock)) continue;
+        // 重新生成后，正文之外的「2/2」版本切换条不属于回答。
+        if (renewed.has(body) && el.matches('div, span') && el.querySelector('button, [role="button"]') &&
+            !el.closest(bodies + ', ' + responseBody) && /^\d+\s*\/\s*\d+$/.test(content(el).trim())) continue;
         if (raw) { line += content(el, true); continue; }
         if (el.matches('section, article')) {
           unmarkedSection ||= !all(el, bodies + ', [data-test-id="response-text"]')
@@ -698,10 +720,19 @@
   }
 
   class VerificationError extends Error {}
+  const causes = {
+    status: '网页持续标记回答失败', notice: '网页只返回英文错误提示', temporary: 'Gemini 报告临时故障',
+    quota: 'Gemini 网页额度已用完', history: 'Gemini 报告模型与对话历史不一致',
+    protocol: 'Gemini 报告网页协议已过时', ip: 'Gemini 临时限制了当前 IP',
+  };
+  // 流内错误码。只有 1013 可以重新生成。
+  const codeReasons = new Map([[1013, 'temporary'], [1037, 'quota'], [1050, 'history'], [1052, 'protocol'], [1060, 'ip']]);
   class ResponseError extends VerificationError {
-    constructor(reason) {
-      super((reason === 'status' ? '网页持续标记回答失败' : '网页只返回英文错误提示') + '，未获得可靠答复');
+    // blocked 是没有重新生成的原因，交给网关换成固定提示。
+    constructor(reason, blocked) {
+      super(causes[reason] + (blocked === 'repeated' ? '，已自动重新生成一次仍然失败' : '') + '，未获得可靠答复');
       this.reason = reason;
+      this.blocked = blocked;
     }
   }
   const failureText = 'I encountered an error doing what you asked. Could you try again?';
@@ -1090,7 +1121,8 @@
     } else if (query) parent = exchange;
     else if (exchange.children.length) return false;
     if (pair.parent && pair.parent !== parent) return false;
-    if (parent && (parent.children[0] !== query || parent.children[1] !== reply || parent.children.length > 2)) return false;
+    const parts = parent && [...parent.children].filter(el => !retired(el));
+    if (parts && (parts[0] !== query || parts[1] !== reply || parts.length > 2)) return false;
     Object.assign(pair, { exchange, exchangeId: exchange.id, parent, article });
     return true;
   }
@@ -1129,7 +1161,7 @@
       const exchanges = current ? document.querySelectorAll(latest) : [pair.exchange];
       if (exchanges.length !== 1 || !matchExchange(pair, exchanges[0], query, reply)) return exchangeIssue;
       if (reply) {
-        const roots = reply.querySelectorAll(responseBody);
+        const roots = [...reply.querySelectorAll(responseBody)].filter(el => !retired(el));
         [answer] = roots;
         answerId = answer?.dataset.modelResponseTurnId;
         if (roots.length > 1 || (answer && answer.parentElement !== reply) ||
@@ -1186,6 +1218,9 @@
 
   // 返回固定的冲突分类。没有冲突时仍要等 pair.ready，不能交回未核实的回答。
   function observePair(turn) {
+    // 点了重新生成、新回答还没出现时，网页可以沿用或换掉回答节点。问题和外层仍须是原来的。
+    if (turn.renewal) Object.assign(turn.pair, { reply: undefined, answer: undefined, answerId: undefined,
+      numberedReply: undefined, pendingText: undefined });
     const nodes = conversation();
     const offset = turn.history.length * 2;
     if (!matchesHistory(turn.history, nodes, false)) return '前轮问答已变化';
@@ -1205,6 +1240,7 @@
     }
     if (previous && (turn.pair.article !== previous.article ||
         (turn.pair.exchange && turn.pair.exchange === previous.exchange))) return exchangeIssue;
+    if (turn.renewal && turn.pair.reply) renewed.add(turn.pair.reply);
   }
 
   function pageAnchor(turn, text) {
@@ -1285,10 +1321,18 @@
       // 回答状态变化频繁，网络捕获只随发送和各种结束事件带一次。
       s.trace.push({ at: Date.now(), stage, id: s.turn?.id ?? s.lastId, version, ...fields,
         answer: s.turn?.answer, network: stage === 'answer' ? undefined : s.turn?.capture?.summary(), dom: domSummary(),
+        // 重新生成期间网页发出的上传请求数，用来核对有没有重传附件。
+        uploads: stage !== 'answer' && regenerating(s.turn) ? s.turn.capture.uploads() : undefined,
         // 选源只在完成或失败时才有定论。
         delivery: source && ['complete', 'error'].includes(stage) ? { source, reason, detail } : undefined });
     } catch {}
   }
+
+  // 本次尝试是否由重新生成而来。同一轮之后的工具重写不算。
+  const regenerating = turn => !!turn?.regenerated && turn.regenerated === turn.attempt;
+  // 本轮中断但不能算回答失败时，交给 Pi 的原因。
+  const interruption = (s, cause) => !s.diagnostics || !s.turn?.sent ? undefined : regenerating(s.turn) ? 'unclear' :
+    s.turn.intervened ? 'user' : cause;
 
   function post(s, behaviour, fields = {}) {
     const trace = s.trace.splice(0);
@@ -1313,9 +1357,10 @@
     s.plan = undefined;
     s.prompt = '';
   }
-  function disconnect(s, reason) {
+  function disconnect(s, reason, cause) {
     if (session !== s) return;
     session = null;
+    const blocked = s.failing ? undefined : interruption(s, cause);
     if (s.working) {
       reason += ' · 本轮结果未确认，未自动重发';
       if (s.turn?.sent && s.turn.returningTools) reason += ' · 工具已执行，请勿重复执行';
@@ -1324,7 +1369,7 @@
     if (s.working || s.turn) note(s, 'disconnect', { text: reason });
     stop(s);
     show(reason + ' · 点击连接');
-    if (s.polled && !s.claiming) post(s, 'disconnect').catch(() => {});
+    if (s.polled && !s.claiming) post(s, 'disconnect', { blocked }).catch(() => {});
     s.release?.();
   }
 
@@ -1508,20 +1553,90 @@
     turn.path = location.pathname;
   }
 
+  const retryLabel = /^(?:redo|retry|try again|regenerate(?: response)?|重做|重试|重新生成(?:回答|回复)?|重試|重新產生(?:回覆|回應)?)$/i;
+  const attention = '[role="dialog"], [role="alertdialog"], a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://consent.google.com"]';
+
+  // 网络响应能否证明本轮已送达，以及它带来的错误码。归属不符时错误码一律不用。
+  // 属于本轮的禁止重试错误码只要出现过就算失败，1013 则不算在已带完成标记的回答头上。
+  function networkFailure(turn) {
+    const { status, reason, http, errorCode, completed } = turn.capture.summary();
+    const delivered = ['captured', 'truncated'].includes(status) && http === 200;
+    const ambiguous = status === 'ambiguous';
+    const known = ambiguous ? undefined : codeReasons.get(errorCode);
+    const fatal = known !== 'temporary' && known;
+    return { delivered, ambiguous, code: fatal || delivered ? errorCode : undefined,
+      failed: fatal || (delivered && reason !== 'still_open' && !completed ? known : undefined) };
+  }
+
+  // 本轮失败后能不能重新生成。页面、账号和问答归属已由 observeTurn 核对，尚未交付由网关在点击前确认。
+  function recovery(s, turn, reason, network) {
+    const controls = turn.pair.ready && turn.pair.reply ? all(turn.pair.reply, 'button, [role="button"]') : [];
+    const found = controls.filter(el => retryLabel.test(label(el)));
+    const blocked = turn.intervened ? 'user' : turn.regenerated ? 'repeated' :
+      reason !== 'temporary' && codeReasons.has(network.code) ? 'code' :
+      network.ambiguous ? 'ambiguous' : !network.delivered ? 'undelivered' :
+      selectedModel(editor()) !== (turn.target || s.model) ? 'model' :
+      all(document, attention).length ? 'attention' : composerButton(stopLabel) ? 'generating' :
+      found.length > 1 ? 'multiple' : !found.length || !enabled(found[0]) ? 'missing' : undefined;
+    // 找不到时记下回答里实际有哪些按钮，便于核对真实网页。
+    const buttons = (found.length ? found : controls.slice(0, 12)).map(el => ({ label: label(el).slice(0, 40),
+      testId: el.getAttribute('data-test-id'), popup: el.getAttribute('aria-haspopup'), enabled: enabled(el),
+      matched: found.includes(el), within: el.parentElement?.localName }));
+    return { blocked, buttons, button: found[0] };
+  }
+
+  // 只点网页自带的按钮，不重发消息。点击后同一指令换尝试序号，重新武装网络捕获。
+  function regenerate(s, turn, button) {
+    const { reply, answer } = turn.pair;
+    superseded.add(reply);
+    if (answer) superseded.add(answer);
+    turn.renewal = { reply, answer, idleAt: Date.now() };
+    turn.attempt++;
+    Object.assign(turn, { regenerated: turn.attempt, sawFailure: false, seen: undefined, answer: undefined, stage: 'regenerate' });
+    armCapture(s, turn);
+    button.click();
+    note(s, 'regenerate', { step: 'clicked' });
+    return monitor(s, turn);
+  }
+
+  // 重新生成后，网页上的正文是否确属新的一次生成。只发出请求不算，须有本次响应，且正文没在点击前出现过。
+  // 新回答与旧版逐字相同时，只有完整的网络原文能证明。
+  const ownsReply = (turn, text, network, choice) => !regenerating(turn) ||
+    (network.delivered && (choice.source === 'network' || !turn.texts.has(text)));
+
+  // 点击后网页可能还留着旧版回答。返回 true 表示眼前的不能算新一次生成的结果。
+  function awaitingRenewal(turn, current, busy, network, choice) {
+    const { renewal, pair } = turn;
+    const failing = !!(current?.statusFailed || current?.failed);
+    renewal.left ||= !(failing && pair.reply === renewal.reply && pair.answer === renewal.answer);
+    if (busy) renewal.idleAt = Date.now();
+    if (failing ? renewal.left || (network.delivered && !busy) : !current?.text || ownsReply(turn, current.text, network, choice)) {
+      // 新正文已出现，此后节点和文字按平常的规则固定。
+      if (!failing && current?.text && !turn.texts.has(current.text)) turn.renewal = undefined;
+      return false;
+    }
+    if (Date.now() - renewal.idleAt > 10_000) throw new VerificationError('重新生成后没有确认到新回答');
+    return true;
+  }
+
   // 收完整条回答才交付。等待期间按时发空增量，网关据此知道本轮还在生成，也能带回取消。
   async function monitor(s, turn) {
     const beatMs = 15_000, networkGrace = 5000;
     let beatAt = Date.now(), aliveAt = 0;
     let last = '', changedAt = Date.now(), pending = false, sawStop = false, sawCodeControls = false;
-    let failedAt, failedText, notice = false;
+    let failedAt, failedText, notice = false, codeAt, confirmed = false;
     while (live(s) && s.turn === turn) {
+      // 网关的确认只对紧接着的这一次核对有效。
+      const cleared = confirmed;
+      confirmed = false;
       const issue = observeTurn(s, turn);
-      if (issue) throw new VerificationError(issue);
+      if (issue) throw Object.assign(new VerificationError(issue), { blocked: 'page' });
       if (turn.own && !turn.own.area.contains(turn.own.tile)) turn.own = undefined;
       if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
         throw new VerificationError('附件残留或状态变化');
       const current = turn.pair.ready && (!turn.pair.answer || turn.pair.answerId) && response(turn.pair.reply);
       if (current?.text) turn.answer = current.text;
+      if (current?.text && !turn.regenerated) turn.texts.add(current.text);
       const generating = !!composerButton(stopLabel);
       sawStop ||= generating;
       const state = { paired: !!turn.pair.ready, generating, status: turn.pair.reply?.getAttribute('data-turn-status'),
@@ -1536,11 +1651,16 @@
       const open = choice.detail === 'still_open';
       if (open || generating) aliveAt = Date.now();
       // 只按连续失败计时，错误文字变化和停止按钮都不能延期。
-      if (current?.statusFailed || current?.failed) turn.sawFailure = true;
-      if (current?.statusFailed) {
+      const network = networkFailure(turn);
+      let failure = network.failed;
+      if (failure) codeAt ??= Date.now();
+      const stale = turn.renewal && awaitingRenewal(turn, current, open || generating, network, choice);
+      if (failure || (!stale && (current?.statusFailed || current?.failed))) turn.sawFailure = true;
+      if (stale) failedAt = undefined;
+      else if (current?.statusFailed) {
         failedAt ??= Date.now();
         failedText = current.text;
-        if (Date.now() - failedAt >= 1500) throw new ResponseError('status');
+        if (Date.now() - failedAt >= 1500) failure = 'status';
       } else if (current?.text) {
         const { text, done } = current;
         // 恢复后即使正文完全相同，也要重新等待稳定。
@@ -1558,11 +1678,12 @@
         const lingering = text === failedText;
         const fastEnd = !lingering && !sawCodeControls && done && /【END_RESPONSE】$/.test(text);
         const complete = !turn.own && !current.pending && !generating && stable >= (fastEnd ? 450 : done || sawStop ? 1500 : 3000);
-        if (notice && (complete || stable >= 5000)) throw new ResponseError('notice');
+        if (notice && (complete || stable >= 5000)) failure = 'notice';
         // 网页可能先显示完整回答，稍等响应收完。迟迟没有新数据才整轮退回 DOM。
-        if (complete && !(open && Date.now() - choice.heardAt < networkGrace)) {
+        if (!failure && complete && ownsReply(turn, text, network, choice) && !(open && Date.now() - choice.heardAt < networkGrace)) {
           // 续轮只核对网页上的问答，锚点始终用 DOM 读数，不用网络正文。
           s.page = pageAnchor(turn, text);
+          turn.renewal = undefined;
           turn.stage = 'complete';
           note(s, 'complete');
           if (capture) s.google = capture.anchor();
@@ -1577,7 +1698,7 @@
           s.completedModel = turn.target || s.model;
           if (reply.rewrite) {
             // 附件已随原题发出，这里只发一条正文，按同页续轮重新核对页面和档位。
-            Object.assign(turn, { attempt: 2, previousId: turn.id, plan: undefined, seen: undefined });
+            Object.assign(turn, { attempt: turn.attempt + 1, previousId: turn.id, plan: undefined, seen: undefined });
             return start(s, turn, reply.rewrite);
           }
           s.working = false;
@@ -1588,12 +1709,29 @@
         failedAt = undefined;
         last = '';
       }
-      if (Date.now() - Math.max(changedAt, aliveAt) > 120000) throw new VerificationError('未检测到本轮回复进展');
-      if (Date.now() - beatAt >= beatMs) {
+      let ready = false;
+      if (failure) {
+        const reason = codeReasons.get(network.code) ?? failure;
+        const { blocked, buttons, button } = recovery(s, turn, reason, network);
+        // 错误码可能先于网页的失败界面到达，稍等按钮出现。
+        if (failure !== network.failed || !['missing', 'generating'].includes(blocked) || Date.now() - codeAt >= 5000) {
+          if (blocked || cleared)
+            note(s, 'regenerate', { step: blocked ? 'stop' : 'click', basis: failure, errorCode: network.code, blocked, buttons });
+          if (blocked) throw new ResponseError(reason, s.diagnostics ? blocked : undefined);
+          if (cleared) return regenerate(s, turn, button);
+          ready = true;
+        }
+      }
+      if (Date.now() - Math.max(changedAt, aliveAt) > 120000)
+        throw Object.assign(new VerificationError('未检测到本轮回复进展'), { blocked: 'stalled' });
+      // 点击前先问网关：已取消或已结束的轮不点。随后立即从头核对一遍再点。
+      if (ready || Date.now() - beatAt >= beatMs) {
         beatAt = Date.now();
         const reply = await post(s, 'message_stream', { id: turn.id, delta: '' });
         if (!live(s) || s.turn !== turn) return;
         if (reply.cancelled) return stop(s);
+        confirmed = ready;
+        if (ready) continue;
       }
       await sleep(150);
     }
@@ -1644,6 +1782,7 @@
     if (composerButton(sendLabel) !== send || (turn.plan && !area.contains(send))) throw Error('发送按钮已变化');
     if (readBack() !== plain) throw new InputError();
     turn.history = s.page?.history ?? [];
+    turn.texts = new Set();
     turn.placeholder = placeholder;
     turn.pair = { question: plain, fileName: turn.own?.name, number: turn.history.length + 1 };
     turn.href = href;
@@ -1731,6 +1870,7 @@
       layer: error instanceof ResponseError || error.google ? 'google' : error.http ? 'http' : 'bridge' });
     const reported = await post(s, 'error', { id: action.id, command: action.command,
       reason: failed ? error.reason : undefined,
+      blocked: failed ? error.blocked : interruption(s, error.blocked),
       message: 'Coda browser action failed', code: failed ? 'response_failed' : attachment ? 'attachment_failed_before_send' :
         context ? 'tool_context_before_send' : selection ? 'selection_failed_before_send' :
         input ? (error.truncated ? 'input_truncated_before_send' : 'input_mismatch_before_send') : undefined,
@@ -1813,7 +1953,7 @@
       }
       await sleep(300);
     }
-    if (!s.failing) disconnect(s, '账号、页面或授权已更改');
+    if (!s.failing) disconnect(s, '账号、页面或授权已更改', 'page');
   }
 
   function connect(auto, enroll = false) {
@@ -1848,7 +1988,7 @@
     if (canPair) autoButton.textContent = grant() ? '关闭自动连接' : '为本账号开启自动连接';
   }
   function revoke() {
-    if (session) disconnect(session, '已断开');
+    if (session) disconnect(session, '已断开', 'user');
     if (canPair) {
       try { GM_setValue(grantKey, ''); }
       catch { return show('未能关闭自动连接，请停用脚本'); }
@@ -1896,10 +2036,15 @@
     }
     for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
       document.addEventListener(name, event => {
-        if (event.isTrusted && session && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
+        if (event.isTrusted && session && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑', 'user');
       }, true);
     }
-    window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
+    // 本人点了停止或重试，本轮就不再自动重新生成。脚本自己的点击不是可信事件。
+    document.addEventListener('click', event => {
+      const el = event.isTrusted && session?.turn && event.target.closest?.('button, [role="button"]');
+      if (el && (stopLabel.test(label(el)) || retryLabel.test(label(el)))) session.turn.intervened = true;
+    }, true);
+    window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开', 'page'); });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', launch, { once: true });
   else launch();

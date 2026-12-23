@@ -52,6 +52,8 @@ test('整轮选源：只有唯一、有效、完成且没有错误码的纯文�
     [[request, ok, { type: 'fault', text: '故障' }], 'unavailable', '故障'],
     [[...whole('答', ['c', 'r1']), request], 'ambiguous', 'multiple_requests'],
     [whole('答', ['c', 'r0']), 'ambiguous', 'stale_response'],
+    // 归属不符优先于探针故障，否则里面的错误码会被当成本轮的。
+    [[request, ok, chunk(body('答', ['d', 'r1']) + frame(failed(1037))), { type: 'fault', text: '故障' }], 'ambiguous', 'other_conversation'],
     // 上一轮的完整候选之后来了本轮编号，不能把旧正文算到本轮。
     [[request, ok, chunk(body('上一轮的正文', ['c', 'r0']) + frame(payload([], ['c', 'r1']))), end('eof')], 'ambiguous', 'mixed_ids'],
     [[request, ok, chunk(body('答', ['c', 'r1']) + frame(payload([], ['d', 'r1']))), end('eof')], 'ambiguous', 'mixed_ids'],
@@ -92,4 +94,13 @@ test('只有唯一、有效且完整的捕获更新跨轮锚点，歧义或无�
     assert.deepEqual({ ...next.anchor() }, { cid: 'c', rid: 'r2' });
   }
   assert.equal(capture(whole('重放', ['c', 'r1']), first).summary().reason, 'stale_response');
+});
+
+test('禁止重试的错误码一出现就保留，后来的错误码不能覆盖，临时故障可以被覆盖', () => {
+  const code = (...codes) => capture([request, ok, chunk(prefix + codes.map(item => frame(failed(item))).join('')), end('eof')]).summary().errorCode;
+  for (const fatal of [1037, 1050, 1052, 1060]) {
+    assert.equal(code(fatal, 1013), fatal);
+    assert.equal(code(1013, fatal), fatal);
+    assert.equal(code(1013, fatal, 1013), fatal);
+  }
 });

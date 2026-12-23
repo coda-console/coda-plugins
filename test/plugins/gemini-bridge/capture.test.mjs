@@ -77,7 +77,8 @@ const answers = {
   富文本: { body: reply(markdown, ['c_2', 'r_3']), blocks: [['p', '步骤'], ['ul', '甲 子项 孙项'], ['p', '列 值 a|b 1']] },
   富文本追问: { body: reply(markdown + '再答', ['c_2', 'r_4']), blocks: [['p', '再答的网页写法']] },
   附图: { body: reply('见图', ['c_2', 'r_5'], { card: '卡片' }), blocks: [['p', '见图和卡片']] },
-  答后报错: { body: reply('半真半假', ['c_2', 'r_6']) + frame(failed(1037)), blocks: [['p', '网页上的回答']] },
+  答后报错: { body: reply('半真半假', ['c_2', 'r_6']) + frame(failed(1013)), blocks: [['p', '网页上的回答']] },
+  答后额度用完: { body: reply('半真半假', ['c_2', 'r_6']) + frame(failed(1037)), blocks: [['p', '网页上的回答']] },
   旧帧: { body: reply('旧回答' + end, ['c_1', 'r_1']), blocks: [['p', '旧回答' + end]] },
   混帧: { body: reply('上一轮的正文', ['c_1', 'r_1']) + frame(payload([], ['c_1', 'r_2'])), blocks: [['p', '网页上的新回答']] },
   报错: { body: prefix + frame(failed(1013)), failed: true },
@@ -264,8 +265,15 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
       const app = await open();
       const records = [await app.ask('附图').result(), await app.ask('答后报错').result(), await app.ask('富文本追问').result()];
       assert.deepEqual(records.map(record => record.delivery), [{ source: 'dom', reason: 'rich_content', detail: '22 array(1){0:string(2)}' },
-        { source: 'dom', reason: 'error_code', detail: '1037' }, { source: 'network' }]);
+        { source: 'dom', reason: 'error_code', detail: '1013' }, { source: 'network' }]);
       assert.deepEqual(app.delivered(), [['见图和卡片', undefined], ['网页上的回答', undefined], [markdown + '再答', 'network']]);
+    },
+    async '完整候选之后出现禁止重试的错误码时，网页正文照常稳定也不交付'() {
+      const app = await open();
+      const record = await app.ask('答后额度用完').result();
+      assert.deepEqual([record.outcome.result, app.delivered()], ['failed', []]);
+      const { reason, blocked } = app.messages.find(message => message.behaviour === 'error');
+      assert.deepEqual([reason, blocked], ['quota', 'code']);
     },
     async '上一轮的完整候选后面跟着本轮编号时，不交旧正文，整轮用 DOM'() {
       const app = await open();

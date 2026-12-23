@@ -3,10 +3,36 @@ import { exchangeLength, messageText, toolRejection } from './session.mjs';
 import { pageEvent } from './events.mjs';
 
 export const responseCode = 'response_failed';
-export const validResponseReason = reason => reason === undefined || reason === 'status' || reason === 'notice';
-export function responseMessage(tools, reason) {
-  const cause = reason === 'status' ? '网页持续标记回答失败' : reason === 'notice' ? '网页只返回英文错误提示' : '网页报告失败';
-  return cause + '，未获得可靠答复。' + (tools ? '工具已执行，请勿重复执行。' : '');
+const causes = {
+  status: '网页持续标记回答失败', notice: '网页只返回英文错误提示', temporary: 'Gemini 报告临时故障',
+  quota: 'Gemini 网页额度已用完', history: 'Gemini 报告模型与对话历史不一致',
+  protocol: 'Gemini 报告网页协议已过时', ip: 'Gemini 临时限制了当前 IP',
+};
+// 失败后没有重新生成的原因。
+const blocks = {
+  user: '检测到本人操作了停止或重试按钮，没有自动点击。',
+  repeated: '已自动重新生成一次，仍然失败。',
+  code: '重新生成解决不了这类错误，没有自动重试。',
+  undelivered: '无法从网络确认本轮消息已送达，没有自动重新生成。',
+  ambiguous: '网络响应无法唯一对应本轮，没有自动重新生成。',
+  model: '网页模型档位已改变，没有自动重新生成。',
+  attention: '网页有弹窗、登录或同意提示要本人处理，没有自动重新生成。',
+  generating: '网页仍显示正在生成，没有自动重新生成。',
+  multiple: '本轮回答下的重新生成按钮不止一个，没有自动点击。',
+  missing: '本轮回答下没有找到可用的重新生成按钮。',
+};
+// 本轮中断但不能认定回答失败的原因，结果按未确认处理。
+export const interruptedCode = 'response_interrupted';
+export const interruptions = {
+  page: '网页的账号、会话或问答与本轮不符，没有自动重新生成',
+  user: '检测到手动操作网页或断开连接，没有自动重新生成',
+  stalled: '网页长时间没有进展，无法确认本轮是否送达或完成，没有自动重新生成',
+  unclear: '已点击一次重新生成，但无法确认结果，没有再次点击',
+};
+export const validResponseReason = (reason, blocked) => (reason === undefined || Object.hasOwn(causes, reason)) &&
+  (blocked === undefined || Object.hasOwn(blocks, blocked));
+export function responseMessage(tools, reason, blocked) {
+  return (causes[reason] ?? '网页报告失败') + '，未获得可靠答复。' + (blocks[blocked] ?? '') + (tools ? '工具已执行，请勿重复执行。' : '');
 }
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
@@ -28,6 +54,7 @@ export class Turns {
   #started = false;
   #confirmed;
   #failed;
+  #interrupted;
   #abortState;
   #plan;
   #review;
@@ -109,6 +136,7 @@ export class Turns {
     this.#review = undefined;
     this.#started = false;
     this.#failed = undefined;
+    this.#interrupted = undefined;
     this.#confirmed = undefined;
     this.#abortState = undefined;
     this.completedId = undefined;
@@ -126,8 +154,10 @@ export class Turns {
   }
 
   #frame(error, returningTools) {
-    if (this.#failed) return { type: 'bridge_error', code: responseCode,
-      reason: this.#failed.reason, message: responseMessage(returningTools, this.#failed.reason) };
+    if (this.#failed) return { type: 'bridge_error', code: responseCode, ...this.#failed,
+      message: responseMessage(returningTools, this.#failed.reason, this.#failed.blocked) };
+    if (this.#interrupted) return { type: 'bridge_error', code: interruptedCode, reason: this.#interrupted,
+      message: interruptions[this.#interrupted] };
     // 发出开始指令后，即使断线、取消或还没有正文，也不能推断网页尚未发送。
     if (returningTools && (!this.#started || error === failures.get(toolRejection.code))) return toolRejection;
     for (const [code, failure] of failures) {
@@ -146,8 +176,11 @@ export class Turns {
         !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
     if (data.code === responseCode || Object.hasOwn(data, 'reason')) {
       if (data.behaviour !== 'error' || data.command !== 'start_completion' || data.code !== responseCode ||
-          !validResponseReason(data.reason) || data.message !== 'Coda browser action failed' ||
-          Object.keys(data).length !== (data.reason === undefined ? 7 : 8)) return res.sendStatus(409);
+          !validResponseReason(data.reason, data.blocked) || data.message !== 'Coda browser action failed' ||
+          Object.keys(data).length !== 7 + (data.reason !== undefined) + (data.blocked !== undefined)) return res.sendStatus(409);
+    } else if (this.#current && this.#confirmed?.tab === tab && Object.hasOwn(interruptions, data.blocked) &&
+        (data.behaviour === 'disconnect' || (data.behaviour === 'error' && data.id === this.#current))) {
+      this.#interrupted = data.blocked;
     }
     // 仅领取过的开始指令可由原登记页确认。流片段不能代替发送回执。
     if (data.behaviour === 'ack' && this.#current && data.id === this.#current) {
@@ -190,7 +223,7 @@ export class Turns {
       if (data.behaviour === 'error' && data.code === responseCode) {
         if (this.#confirmed?.tab !== tab || this.#confirmed.registration !== tab.registration ||
             this.#abortState?.aborted || pendingActions.has(data.id)) return res.sendStatus(409);
-        this.#failed = { reason: data.reason };
+        this.#failed = { reason: data.reason, blocked: data.blocked };
       }
       if (data.behaviour === 'error') this.#current = undefined;
       this.#beforeSend = undefined;

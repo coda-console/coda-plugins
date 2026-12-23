@@ -93,8 +93,8 @@ export function blackbox(root) {
     const { at = Date.now(), answer, network, delivery, version, tab, generation, ...entry } = event;
     if (answer) record.answer = { sensitive: true, text: answer };
     if (network) record.networkResponse.body = network;
-    // 纠错会在同一轮再发一次，前一次的选源和对比不能留给后一次。
-    if (entry.stage === 'send') Object.assign(record, { networkComparison: null, delivery: null });
+    // 纠错或重新生成会在同一轮再来一次，前一次的选源和对比不能留给后一次。
+    if (entry.stage === 'send' || entry.step === 'clicked') Object.assign(record, { networkComparison: null, delivery: null });
     if (delivery) record.delivery = delivery;
     // 只比较带完成标记、完整收到的网络正文。正文缺失或类型不对时投影后没有 text。
     if (entry.stage === 'complete' && answer && network?.status === 'captured' && network.completed && !network.truncated &&

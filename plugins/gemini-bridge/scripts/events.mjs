@@ -14,13 +14,15 @@ const network = object({ status: text, reason: text, requests: number, via: text
   cid: text, rid: text, rcid: text, candidates: number, completed: flag, end: text, bytes: number, ms: number,
   truncated: flag, text, thoughts: text, fragment: text });
 const delivery = object({ source: text, reason: text, detail: text });
-const scene = { version: text, answer: text, network, dom, delivery };
+const buttons = list(object({ label: text, testId: text, popup: text, enabled: flag, matched: flag, within: text }));
+const scene = { version: text, answer: text, network, dom, delivery, uploads: number };
 const sent = { command: text, tab: text, generation: number };
 
 // 用户脚本能发的事件。
 const pageStages = {
   send: scene, answer: { ...scene, state }, complete: scene, cancel: scene,
   disconnect: { ...scene, text }, error: { ...scene, text, layer: text, during: text },
+  regenerate: { ...scene, step: text, basis: text, errorCode: number, blocked: text, buttons },
 };
 // 模块入口还收网关和模块自己的事件。
 const stages = {

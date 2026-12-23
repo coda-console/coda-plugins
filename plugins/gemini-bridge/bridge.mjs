@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, rewriteFailed, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, interruptedCode, interruptions, invalidRequest, mismatchCode, responseCode, responseMessage, rewriteFailed, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -56,9 +56,10 @@ function chatBody(input, owner, managed) {
 const rejected = error => [invalidRequest, rewriteFailed].includes(error?.message);
 
 class ResponseFailure extends Error {
-  constructor(reason) {
+  constructor({ reason, blocked }) {
     super('网页答复失败');
     this.reason = reason;
+    this.blocked = blocked;
   }
 }
 
@@ -66,11 +67,13 @@ function checkGatewayError(error, beforeContent = true) {
   if (error?.type !== 'bridge_error') return;
   const { code } = error;
   if (code === responseCode) {
-    if (validResponseReason(error.reason) && typeof error.message === 'string' &&
-        Object.keys(error).length === (error.reason === undefined ? 3 : 4))
-      throw new ResponseFailure(error.reason);
+    if (validResponseReason(error.reason, error.blocked) && typeof error.message === 'string' &&
+        Object.keys(error).length === 3 + (error.reason !== undefined) + (error.blocked !== undefined))
+      throw new ResponseFailure(error);
     return;
   }
+  if (code === interruptedCode && Object.hasOwn(interruptions, error.reason))
+    throw Object.assign(failure(502, interruptions[error.reason]), { layer: 'bridge' });
   if (!beforeContent) return;
   if (code === toolRejection.code) throw toolRejection;
   if (code === selectionCode)
@@ -233,7 +236,7 @@ export function handler(base, port, gateway, ownerBase, box) {
       const failed = error instanceof ResponseFailure;
       box?.add(turn, { stage: 'error', text: error.message, code: error.code, status: error.status,
         layer: failed ? 'google' : error.layer ?? (error.status === 422 || error === toolRejection ? 'bridge' : 'http') });
-      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason));
+      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason, error.blocked));
       const rejected = error === toolRejection && isToolReturn(input.messages);
       if (rejected) error = failure(422, toolRejection.message);
       let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
