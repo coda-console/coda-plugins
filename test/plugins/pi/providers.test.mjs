@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import codaProviders, { listModels } from "../../../plugins/pi/agent/providers.mjs";
+import { catalog } from "../../../plugins/pi/agent/isolated-providers.mjs";
 
 const answer = body => async () => ({ ok: true, json: async () => body });
 
@@ -42,6 +43,26 @@ test("the extension registers each provider with its key, and uses what it liste
   globalThis.fetch = async () => { throw new Error("offline"); };
   await codaProviders(pi);
   assert.deepEqual(registered.map(([name, config]) => [name, config.models.map(m => m.id)]), [["rig", ["qwen"]]]);
+});
+
+test("providers are asked together and registered as the settings have them, whichever answers first", async t => {
+  const saved = { ...process.env }, fetched = globalThis.fetch;
+  t.after(() => { process.env = saved; globalThis.fetch = fetched; });
+  delete process.env.CODA_PLUGIN_STATE;
+  process.env.CODA_PLUGIN_SECRETS = "{}";
+  process.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ "pi.providers": { first: { url: "https://first/v1" }, gone: { url: "https://gone/v1" }, second: { url: "https://second/v1" } } });
+  // Pi itself, and Pi run isolated.
+  for (const load of [codaProviders, catalog]) {
+    const registered = [], answered = Promise.withResolvers();
+    globalThis.fetch = async url => {
+      if (url.startsWith("https://gone")) throw new Error("offline");
+      // The first answers once the second is through.
+      if (url.startsWith("https://first")) await answered.promise; else setImmediate(answered.resolve);
+      return answer({ data: [{ id: "m" }] })();
+    };
+    await load({ registerProvider: name => registered.push(name) });
+    assert.deepEqual(registered, ["first", "second"]);
+  }
 });
 
 test("a row choosing a model service another plugin provides uses its address and key, not its own", async t => {
