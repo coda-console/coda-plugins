@@ -89,7 +89,7 @@ export default async function codaProviders(pi) {
     if (!models.length) return null;
     return { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models };
   }));
-  // As the settings have them, not as they answered: with none chosen, Pi starts with the first one's first model.
+  // As the settings have them, not as they answered: Pi lists their models in this order, and may start with the first.
   for (const provider of listed) if (provider) pi.registerProvider(provider.name, provider);
   if (cacheFile && listed.some(Boolean)) {
     try { mkdirSync(state, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch (e) { log(`没能记下列出的模型：${e.message}`); }
