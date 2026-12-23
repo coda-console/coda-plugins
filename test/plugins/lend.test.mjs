@@ -617,6 +617,24 @@ test('Codex test entry refuses missing verified external candidates over ACP', a
   });
 });
 
+test('the Codex test entry sends its startup files only to a runner with startup-files', async t => {
+  const named = ['.git', '.git/HEAD', '.codex', '.codex/config.toml', '.codex/hooks.json', '.codex/rules', '.codex/agents',
+    '.codex/skills', '.agents/skills'];
+  for (const [features, expected] of [[['workspace', 'startup-files'], named], [['workspace'], undefined]]) {
+    const f = await release(t, [], { version: { features } });
+    const { path, sha256 } = f.launch.manifest;
+    const entry = promisify(execFile)(process.execPath, ['plugins/codex/agent/core-isolated-entry.mjs'], { env: {
+      ...layerFixture(path, sha256), CODA_CODEX_TEST_LEND: '1', CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+      HOME: f.directory, CODEX_HOME: f.directory, CODA_PLUGIN_STATE: f.directory,
+    } });
+    // The runner takes the description and ends, which answers the request.
+    entry.child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n');
+    entry.child.stdout.once('data', () => entry.child.stdin.end());
+    await entry.catch(() => {});
+    assert.deepEqual((await f.descriptor()).startupFiles, expected);
+  }
+});
+
 test('tampering with any release file prevents even the runner version query', async t => {
   for (const [name, before, after, reason] of [
     ['manifest.json', 'nocturne-release@1', 'nocturne-release@2', /清单摘要不符/],
