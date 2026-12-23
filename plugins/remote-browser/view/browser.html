@@ -422,7 +422,7 @@ const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
 const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
 
 class Link {
-  #fetch; #base; #hello; #on; #run = null; #session = null; #tries = 0; #downAt = null; #wake = null;
+  #fetch; #base; #hello; #on; #run = null; #last = null; #session = null; #tries = 0; #downAt = null; #wake = null;
   state = { name: 'stopped' };
 
   // `hello()` 是 /connect 的请求体，自动重连的再带上 `auto`：那时有别人在用就不接管；`on`：{ state(状态), event(事件), frame(画面), open() 新的一次连接开始了 }。
@@ -457,18 +457,18 @@ class Link {
     const run = this.#run;
     setTimeout(() => { if (run && run === this.#run) run.abort(); }, LAST_WORDS);
   }
+  // 浏览器关了以后，`#last` 上没答完的（如清除数据）还等着说成没成；到下一次连接开始才作废。
   #abandon() {
-    const run = this.#run;
     this.#run = null;
     this.#session = null;
-    run?.abort();
+    this.#last?.abort();
     this.#wake?.();
   }
 
   async post(path, body, signal) {
     const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
     if (response.status === 204) return null;
-    const answer = await response.json().catch(() => ({}));
+    const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
     if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by });
     return answer;
   }
@@ -476,7 +476,10 @@ class Link {
   // 到时没有应答，或这次连接断了，都算没送到。
   act(body) {
     const late = new AbortController(), timer = setTimeout(() => late.abort(), ANSWER_WITHIN);
-    return this.post(`act?session=${this.#session}`, body, AbortSignal.any([this.#run.signal, late.signal])).finally(() => clearTimeout(timer));
+    const signal = AbortSignal.any([this.#run.signal, late.signal]);
+    // 有的实现中止请求后，读着的正文不会失败，所以中止自己也算。
+    const cut = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    return Promise.race([this.post(`act?session=${this.#session}`, body, signal), cut]).finally(() => clearTimeout(timer));
   }
 
   // `auto`：不是用户要的，是自己重连的。
@@ -484,7 +487,7 @@ class Link {
     let run;
     const mine = () => run === this.#run;
     do {
-      run = this.#run = new AbortController();
+      run = this.#run = this.#last = new AbortController();
       let problem = null;
       try { await this.#once(run, mine, auto); } catch (error) { problem = error; }
       if (!mine()) return;
@@ -538,7 +541,7 @@ class Link {
           if (message.type === FRAME) this.#on.frame(message);
           else if (message.type === EVENT) {
             const { event } = message;
-            if (event.type === 'taken') return this.#end({ name: 'taken', by: event.by });
+            if (event.type === 'taken') { run.abort(); return this.#end({ name: 'taken', by: event.by }); }
             if (event.type === 'exit') return this.#end({ name: 'closed', crashed: event.reason === 'crashed', reason: event.message });
             this.#on.event(event);
           }

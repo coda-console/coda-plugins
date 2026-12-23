@@ -255,13 +255,13 @@ test('弹窗的字；下拉框没有能选的', () => {
 // 假的受控端：`connect` 是 /connect 的回答（函数），`stream` 是此刻的画面流。
 function wire(t, connect = () => ({ session: 's' })) {
   timers(t);
-  const states = [], events = [], server = { connect, stream: null, asked: [] };
+  const states = [], events = [], server = { connect, stream: null, asked: [], act: signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) };
   const fetch = async (url, { signal, body } = {}) => {
     const route = url.split('/').at(-1).split('?')[0];
     server.asked.push(route === 'connect' ? JSON.parse(body) : route);
     signal?.throwIfAborted();
     if (route === 'connect') { const answer = server.connect(); return answer.error ? Response.json(answer, { status: answer.status }) : Response.json(answer); }
-    if (route === 'act') return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    if (route === 'act') return server.act(signal);
     return new Response(new ReadableStream({ start(controller) { server.stream = controller; controller.enqueue(new Uint8Array(heartbeat())); } }));
   };
   const link = new Link({ fetch, base: 'x:', hello: () => ({ quality: 'auto' }), on: { state: state => states.push(state), event: each => events.push(each), frame() {}, open: () => events.push('open') } });
@@ -356,6 +356,56 @@ test('连接：做一件事迟迟没有应答，到时算没送到；连接断�
   server.stream.close();
   await settle();
   assert.equal(lost, 2);
+});
+
+test('连接：已回 200 但正文没读完整，算没做成', async t => {
+  const { link, server, wait } = wire(t), body = more => new Response(new ReadableStream({ start(controller) { controller.enqueue(Buffer.from('{"tab":')); more(controller); } }));
+  link.start();
+  await settle();
+  let ended = null;
+  const ask = () => { ended = null; link.act({ action: 'new-tab' }).then(() => { ended = 'done'; }, () => { ended = 'lost'; }); };
+  server.act = signal => body(controller => signal.addEventListener('abort', () => controller.error(signal.reason)));
+  ask();
+  await settle();
+  await wait(ANSWER_WITHIN - 1);
+  assert.equal(ended, null);
+  await wait(1);
+  assert.deepEqual([ended, link.live], ['lost', true]);
+  server.act = () => body(controller => controller.close());
+  ask();
+  await settle();
+  assert.equal(ended, 'lost');
+  server.act = () => new Response('不是 JSON', { status: 502 });
+  await assert.rejects(link.act({ action: 'new-tab' }), { message: '连接中断' });
+});
+
+test('连接：被接管时，还没答完的马上算没做成', async t => {
+  const { link, say } = wire(t);
+  link.start();
+  await settle();
+  let ended = null;
+  link.act({ action: 'selection' }).then(() => { ended = 'done'; }, () => { ended = 'lost'; });
+  await say({ type: 'taken', by: 'Mac' });
+  assert.deepEqual([ended, link.state.name], ['lost', 'taken']);
+});
+
+test('连接：浏览器关了，没答完的还等得到原因；重新打开以后，旧的应答不算数', async t => {
+  const { link, server, say } = wire(t), waiting = [];
+  server.act = () => new Promise(resolve => waiting.push(resolve));
+  link.start();
+  await settle();
+  const ended = [], ask = () => link.act({ action: 'clear' }).then(() => ended.push('done'), error => ended.push(error.code === 'browser_error' ? error.message : 'lost'));
+  ask();
+  ask();
+  await say({ type: 'exit', reason: 'closed', message: '浏览器已关闭' });
+  assert.deepEqual(ended, []);
+  waiting[0](Response.json({ error: { code: 'browser_error', message: '没有清干净' } }, { status: 502 }));
+  await settle();
+  assert.deepEqual(ended, ['没有清干净']);
+  link.start();
+  waiting[1](Response.json({}));
+  await settle();
+  assert.deepEqual([ended, link.live], [['没有清干净', 'lost'], true]);
 });
 
 test('连接：离开就断，回来再连；输入那边说连接没了、流里又没有交代，就重连', async t => {
