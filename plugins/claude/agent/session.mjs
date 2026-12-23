@@ -405,7 +405,7 @@ export class ClaudeSession {
         }
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
-      const catalog = catalogOff(this.launch.env) ? [] : publicCatalog(this.env.CODA_PLUGIN_STATE);
+      const catalog = catalogOff(this.launch.env) ? undefined : publicCatalog(this.env.CODA_PLUGIN_STATE);
       const at = resume ? { resume } : { sessionId: this.sessionId };
       if (this.pendingInputs) {
         await this.startIsolated(at, this.borrowed.isolated.signal);
@@ -436,12 +436,13 @@ export class ClaudeSession {
   }
   // Claude's own models: Claude Code's list, and with it the public catalog's others (catalog.mjs) where that list is a
   // first-party login's default one, with none of the user's or an administrator's in its place. Listed in `modelPicker`, a flag
-  // setting every later query starts with too, `setModel` takes each without asking the API.
+  // setting every later query starts with too, `setModel` takes each without asking the API. `catalog`: the public catalog's
+  // models it was looked at with, where it was (friend-runtime.mjs follows them).
   async ownModels(rows, account, asked) {
     if (account?.apiProvider !== 'firstParty') return claudeModels(rows);
-    const catalog = await asked;
+    const catalog = this.catalog = await asked;
     try {
-      const extended = catalog.length && catalogRows(rows, catalog, SDK.claudeCodeVersion);
+      const extended = catalog?.length && catalogRows(rows, catalog, SDK.claudeCodeVersion);
       if (!extended) return claudeModels(rows);
       const { effective } = await this.query.getSettings();
       if (effective?.modelPicker || effective?.availableModels || catalogOff(effective?.env)) return claudeModels(rows);

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
+import { followCatalog } from './agent/catalog.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { layerUnready } from './agent/layer.mjs';
 import { forgetSandbox, linuxNative } from './agent/linux.mjs';
@@ -139,10 +140,16 @@ export async function activate(coda, { systemRunner } = {}) {
     await rm(root, { recursive: true, force: true });
     return {};
   });
+  // The public model catalog the lending catalog was made with, followed to have it made again when that changes.
+  let followed;
   const isolated = await registerRuntime(coda, {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
-    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
+    discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal, followed.madeOf),
+    watch(changed) {
+      followed = followCatalog(coda.plugin.state, changed);
+      return followed.stop;
+    },
     offered(candidates) { sandboxes = candidates; },
     probeLayer: (candidates, signal) => layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state }),
   });
@@ -164,7 +171,7 @@ function modelCatalog(session) {
   return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
 }
 
-async function discoverCatalog(state, stop) {
+async function discoverCatalog(state, stop, madeOf) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   const signal = AbortSignal.any([stop, AbortSignal.timeout(15_000)]);
   signal.throwIfAborted();
@@ -179,6 +186,7 @@ async function discoverCatalog(state, stop) {
       signal.throwIfAborted();
       await session.open({ cwd: directory });
       catalog = modelCatalog(session);
+      if (session.catalog) madeOf(session.catalog);
     } catch {
       catalog = { models: [], failed: true };
     }

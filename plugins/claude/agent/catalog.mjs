@@ -41,14 +41,16 @@ function read(path) {
   return { next: 0, models: [] };
 }
 
-// Asks, and keeps what came of it, whole: another session's process may read it meanwhile. A failure keeps what was had.
-async function refresh(path, fetcher, now) {
+// Asks, and keeps what came of it, whole: another session's process may read it meanwhile. A failure keeps what was had;
+// one given up by `signal` is none, and nothing of it is kept.
+async function refresh(path, fetcher, now, signal) {
   let models, wait = FRESH_MS;
   try {
-    const response = await fetcher(ADDRESS, { signal: AbortSignal.timeout(FETCH_MS) });
+    const response = await fetcher(ADDRESS, { signal: AbortSignal.any([AbortSignal.timeout(FETCH_MS), ...signal ? [signal] : []]) });
     if (!response.ok) throw new Error(`回答 ${response.status}`);
     models = catalogModels(await response.json());
   } catch (error) {
+    if (signal?.aborted) return read(path).models;
     log(`取不到模型目录：${error.message}`);
     models = read(path).models; wait = RETRY_MS;
   }
@@ -60,14 +62,42 @@ async function refresh(path, fetcher, now) {
   return models;
 }
 
+const storeOf = state => state && join(state, 'model-catalog.json');
+
 // The catalog's models: as kept until it is time to ask again; then still as kept, asked behind; with none kept, awaited for
-// `wait` at most. [] where there is none.
-export async function publicCatalog(state, { fetcher = fetch, now = Date.now, wait = WAIT_MS } = {}) {
-  const path = state && join(state, 'model-catalog.json');
+// `wait` at most. [] where there is none. `awaited`: the asking is waited for to its end instead.
+export async function publicCatalog(state, { fetcher = fetch, now = Date.now, wait = WAIT_MS, awaited = false, signal } = {}) {
+  const path = storeOf(state);
   const { next, models } = read(path);
   if (now() < next) return models;
-  const asked = refresh(path, fetcher, now);
+  const asked = refresh(path, fetcher, now, signal);
+  if (awaited) return asked;
   return models.length ? models : Promise.race([asked, delay(wait, models, { ref: false })]);
+}
+
+// For a process that holds on to what it made of the catalog (the lending catalog, friend-runtime.mjs): once told the models
+// that was made of (`madeOf`), it looks then and each time the catalog is to be asked again, taking what another process has
+// had since or asking itself, and calls `changed` for models other than those, once for each such list. `stop` ends it, a
+// request under way included.
+export function followCatalog(state, changed) {
+  const stopped = new AbortController();
+  let made, told, timer, looking;
+  const look = async () => {
+    clearTimeout(timer);
+    const models = await publicCatalog(state, { awaited: true, signal: stopped.signal });
+    if (stopped.signal.aborted) return;
+    // What could not be kept is asked for again as a failure is.
+    const due = read(storeOf(state)).next - Date.now();
+    timer = setTimeout(follow, Math.min(due > 0 ? due : RETRY_MS, FRESH_MS));
+    timer.unref?.();
+    const found = JSON.stringify(models);
+    if (models.length && found !== made && found !== told) { told = found; changed(); }
+  };
+  const follow = () => { looking ??= look().finally(() => { looking = undefined; }); };
+  return {
+    madeOf(models) { if (!stopped.signal.aborted) { made = JSON.stringify(models); follow(); } },
+    stop() { stopped.abort(); clearTimeout(timer); return looking; },
+  };
 }
 
 // Claude Code's `rows` (SDK ModelInfo) with the catalog's models after them, those of the families it lists that Claude Code

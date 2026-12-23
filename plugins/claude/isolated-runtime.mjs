@@ -12,8 +12,9 @@ const CATALOG_RETRY_MS = 30_000;
 const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 const MAX_REASON = 200;
 
-// `offered` is told each sandbox snapshot of Core's, `probeLayer` whether a session can run in one of them.
-export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, offered = () => {}, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+// `offered` is told each sandbox snapshot of Core's, `probeLayer` whether a session can run in one of them. `watch(changed)`
+// calls `changed` when what `discoverCatalog` read is no longer so, and returns what ends that.
+export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, watch = () => () => {}, offered = () => {}, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
@@ -123,7 +124,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
   ({ id, owner } = await publish(spec));
   offer();
   await update();
-  let discovery, timer, nextGrantProbeAt = 0;
+  let discovery, timer, nextGrantProbeAt = 0, changed = false;
   function probeCatalog(fromGrant = false) {
     if (!native || !discoverCatalog || signal.aborted || discovery) return;
     if (fromGrant && Date.now() < nextGrantProbeAt) return;
@@ -140,7 +141,9 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
       if (!signal.aborted) ready = await refresh(result, result.failed);
     }, () => !signal.aborted && refresh(null, true)).finally(() => {
       discovery = null;
-      if (!signal.aborted && schema === 0 && !ready) {
+      // A change that came while this probe went is probed for after it.
+      if (changed) { changed = false; probeCatalog(); }
+      else if (!signal.aborted && schema === 0 && !ready) {
         timer = setTimeout(probeCatalog, retryMs);
         retryMs = Math.min(2 * retryMs, MAX_CATALOG_RETRY_MS);
         timer.unref?.();
@@ -224,6 +227,7 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
       return clear(friendIdentity(peer), participant);
     });
 
+  const unwatch = watch(() => { if (discovery) changed = true; else probeCatalog(); });
   probeCatalog();
   return () => {
     catalogStop.abort();
@@ -232,6 +236,6 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
     forget.dispose();
     revoke.dispose();
     admission.dispose();
-    return Promise.all([discovery, drained, withdraw()]);
+    return Promise.all([discovery, drained, withdraw(), unwatch()]);
   };
 }

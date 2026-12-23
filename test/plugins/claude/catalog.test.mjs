@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { publicCatalog } from '../../../plugins/claude/agent/catalog.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -247,6 +247,24 @@ test('a packaged session lists them too, its Claude without Coda\'s variables', 
   assert.equal(c.session.launch.env.CODA_PLUGIN_STATE, undefined);
 });
 
+// A session opened as the isolated entry opens one: what it lists, and its requests.
+async function borrowing(t, state) {
+  const directory = await scratch(t), stop = new AbortController();
+  const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
+    forward: async ({ body }) => ({ status: 200, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(body ?? '{}').id, result: {} }) }) }, state);
+  t.after(async () => { stop.abort(); await native.done; });
+  const answers = (async function* () { for await (const message of native.output) { native.emitted(message); yield message; } })();
+  let next = 0;
+  const request = async (method, params) => {
+    const id = ++next;
+    await native.send({ jsonrpc: '2.0', id, method, params });
+    for (;;) { const { value } = await answers.next(); if (value.id === id && !value.method) return value; }
+  };
+  const { sessionId, configOptions } = (await request('session/new', { cwd: directory, _meta: { coda: { friendMcpNames: [] } } })).result;
+  return { request, sessionId, ids: configOptions.find(option => option.id === 'model').options.map(option => option.value) };
+}
+
 test('the lending catalog and the isolated session list the same models, and a woken query keeps them', async t => {
   const state = await scratch(t);
   t.mock.method(globalThis, 'fetch', offline);
@@ -268,22 +286,8 @@ test('the lending catalog and the isolated session list the same models, and a w
   assert.deepEqual(published.models.map(model => model.id), [...GIVEN, ...OLDER]);
   assert.equal(published.defaultModel, 'claude-opus-5-6');
 
-  const directory = await scratch(t), stop = new AbortController();
-  const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
-    forward: async ({ body }) => ({ status: 200, headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(body ?? '{}').id, result: {} }) }) }, state);
-  t.after(async () => { stop.abort(); await native.done; });
-  const answers = (async function* () { for await (const message of native.output) { native.emitted(message); yield message; } })();
-  let next = 0;
-  const request = async (method, params) => {
-    const id = ++next;
-    await native.send({ jsonrpc: '2.0', id, method, params });
-    for (;;) { const { value } = await answers.next(); if (value.id === id && !value.method) return value; }
-  };
-  const session = (await request('session/new', { cwd: directory, _meta: { coda: { friendMcpNames: [] } } })).result;
-  const options = session.configOptions.find(option => option.id === 'model').options;
-  assert.deepEqual(options.map(option => option.value), published.models.map(model => model.id));
-  const { sessionId } = session;
+  const { request, sessionId, ids } = await borrowing(t, state);
+  assert.deepEqual(ids, published.models.map(model => model.id));
   await request('session/set_config_option', { sessionId, configId: 'model', value: 'claude-opus-4-6' });
   const say = text => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   const first = sdk.started.at(-1), before = sdk.started.length;
@@ -346,4 +350,148 @@ test('a first asking is waited for no longer than given, and there is no state d
   const models = await publicCatalog(undefined, { fetcher: answering(PUBLISHED) });
   assert.deepEqual(models.map(model => model.id), ['claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-fable-5-2',
     'claude-haiku-5-5', 'claude-fable-5-1', 'claude-haiku-4-5-20251001', 'claude-opus-4-6', 'claude-opus-9']);
+});
+
+// Claude's plugin lending on a clock of the test's own, its catalog `PUBLISHED` kept for an hour (or `stored: false`: none),
+// `fetch` answering what `catalog.answer` does. The login is ready, so that the runtime's own retries are over.
+const NATIVE = { kind: 'coda/agent@1', id: '00000000-0000-4000-8000-000000000001', owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
+const HOUR = 3600_000;
+const UPDATED = body([...PUBLISHED.surfaces.cc.model_selector_config[0].models.filter(({ id }) => id !== 'claude-opus-4-6'),
+  entry('claude-opus-4-9', 'Opus 4.9', 'opus')]);
+const UPDATED_IDS = [...GIVEN, ...OLDER.filter(id => id !== 'claude-opus-4-6'), 'claude-opus-4-9'];
+async function until(condition, what) {
+  const from = performance.now();
+  while (!await condition()) { assert.ok(performance.now() - from < 5000, what); await setImmediate(); }
+}
+const settled = async () => { for (let i = 0; i < 50; i++) await setImmediate(); };
+async function lender(t, { stored = true, env, answer = answering(PUBLISHED) } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+  const state = await scratch(t), catalog = { answer };
+  const fetch = t.mock.method(globalThis, 'fetch', (...args) => catalog.answer(...args));
+  if (stored) await keep(state);
+  t.mock.property(process, 'env', environment(state, { HOME: state, CLAUDE_CONFIG_DIR: join(state, '.claude'), ...env }));
+  const sdk = globalThis.claudeSdk = lineup({ account: { apiProvider: 'firstParty', email: 'lender@example.com' } });
+  const host = createMockCoda({ plugin: { id: 'claude', state }, records: [NATIVE] });
+  const lent = { state, catalog, fetch, sdk, puts: [], held: undefined, spec: undefined,
+    ids: () => lent.spec?.models.map(model => model.id) ?? [],
+    lists: (ids, what = '出借目录没有按新目录重新发布') => until(() => lent.ids().join() === ids.join(), what),
+    // As another process that asked leaves it.
+    async refreshed(published, fresh = 6 * HOUR) {
+      const models = await publicCatalog(undefined, { fetcher: answering(published) });
+      await writeFile(store(state), JSON.stringify({ next: Date.now() + fresh, models }));
+    } };
+  t.after(async () => { lent.held?.resolve(); await deactivate(); await host.close(); });
+  await activate({ ...host.coda, async put(ref, record) {
+    if (ref.kind === 'coda/agent-runtime@1') {
+      lent.puts.push(structuredClone(record.spec));
+      await lent.held?.promise;
+    }
+    const result = await host.coda.put(ref, record);
+    if (ref.kind === 'coda/agent-runtime@1') lent.spec = record.spec;
+    return result;
+  } });
+  await until(() => lent.spec?.readiness.catalog.state === 'ready', '出借目录没有发布');
+  await settled();
+  return lent;
+}
+
+test('once the kept catalog is due, the lending catalog is published anew as the catalog now is, as sessions then list it', async t => {
+  const lent = await lender(t);
+  assert.deepEqual(lent.ids(), [...GIVEN, ...OLDER]);
+  lent.catalog.answer = answering(UPDATED);
+  t.mock.timers.tick(HOUR);
+  await lent.lists(UPDATED_IDS);
+  assert.deepEqual((await borrowing(t, lent.state)).ids, lent.ids());
+});
+
+test('due with the same models, nothing is probed or published again', async t => {
+  const lent = await lender(t), probes = lent.sdk.started.length, puts = lent.puts.length;
+  t.mock.timers.tick(HOUR);
+  await until(async () => (await kept(lent.state)).next === Date.now() + 6 * HOUR, '没有重新取');
+  await settled();
+  assert.deepEqual([lent.fetch.mock.callCount(), lent.sdk.started.length, lent.puts.length], [1, probes, puts]);
+});
+
+test('what another process has had since is published with no request', async t => {
+  const lent = await lender(t);
+  await lent.refreshed(UPDATED);
+  t.mock.timers.tick(HOUR);
+  await lent.lists(UPDATED_IDS);
+  assert.equal(lent.fetch.mock.callCount(), 0);
+});
+
+test('a failed asking leaves what was published, and is tried again ten minutes on', async t => {
+  const lent = await lender(t, { answer: offline }), probes = lent.sdk.started.length, puts = lent.puts.length, spec = structuredClone(lent.spec);
+  const asked = async count => {
+    await until(() => lent.fetch.mock.callCount() === count, '没有去取');
+    await settled();
+    assert.deepEqual([lent.fetch.mock.callCount(), lent.sdk.started.length, lent.puts.length], [count, probes, puts]);
+    assert.deepEqual(lent.spec, spec);
+  };
+  t.mock.timers.tick(HOUR);
+  await asked(1);
+  t.mock.timers.tick(600_000 - 1);
+  await asked(1);
+  t.mock.timers.tick(1);
+  await asked(2);
+  lent.catalog.answer = answering(UPDATED);
+  t.mock.timers.tick(600_000);
+  await lent.lists(UPDATED_IDS);
+});
+
+test('a change that comes while a probe goes is probed for after it', async t => {
+  const lent = await lender(t);
+  await lent.refreshed(UPDATED);
+  const puts = lent.puts.length;
+  lent.held = Promise.withResolvers();
+  t.mock.timers.tick(HOUR);
+  await until(() => lent.puts.length > puts, '没有开始发布');
+  await settled();
+  // The catalog moves on while that publication is under way.
+  lent.catalog.answer = answering(PUBLISHED);
+  t.mock.timers.tick(6 * HOUR);
+  await until(async () => lent.fetch.mock.callCount() === 1 && (await kept(lent.state)).next === Date.now() + 6 * HOUR, '没有重新取');
+  await settled();
+  lent.held.resolve();
+  lent.held = undefined;
+  await until(() => lent.puts.length === puts + 2, '进行中到来的变化丢了');
+  await lent.lists([...GIVEN, ...OLDER]);
+});
+
+test('a first publication that could not wait for the catalog is made again once it is had', async t => {
+  const answered = Promise.withResolvers();
+  const slow = async () => { await answered.promise; return Response.json(PUBLISHED); };
+  const starting = lender(t, { stored: false, answer: slow });
+  await until(() => globalThis.fetch.mock?.callCount() > 0, '没有去取');
+  await settled();
+  t.mock.timers.tick(3000);
+  const lent = await starting;
+  assert.deepEqual(lent.ids(), GIVEN);
+  answered.resolve();
+  await lent.lists([...GIVEN, ...OLDER], '取到目录后没有补发');
+});
+
+test('stopped, it asks and publishes no more, a request under way given up with nothing kept of it', async t => {
+  let signal;
+  const lent = await lender(t, { answer: (url, options) => new Promise((resolve, reject) => {
+    signal = options.signal;
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }) });
+  const before = await readFile(store(lent.state), 'utf8'), puts = lent.puts.length, probes = lent.sdk.started.length;
+  t.mock.timers.tick(HOUR);
+  await until(() => signal, '没有去取');
+  await deactivate();
+  assert.equal(signal.aborted, true);
+  t.mock.timers.tick(24 * HOUR);
+  await settled();
+  assert.deepEqual([lent.fetch.mock.callCount(), lent.sdk.started.length, lent.puts.length], [1, probes, puts]);
+  assert.equal(await readFile(store(lent.state), 'utf8'), before);
+});
+
+test('with the catalog off, the lending catalog follows nothing', async t => {
+  const lent = await lender(t, { env: { CLAUDE_CODE_MODEL_CATALOG: 'off' } });
+  assert.deepEqual(lent.ids(), GIVEN);
+  t.mock.timers.tick(24 * HOUR);
+  await settled();
+  assert.equal(lent.fetch.mock.callCount(), 0);
 });
