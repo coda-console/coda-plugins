@@ -25,10 +25,9 @@ import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
 import { sdkEnvironment } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
-import { baseModel, catalogOff, catalogRows, publicCatalog } from './catalog.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
-import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
+import { MODEL_EFFORT, MODES, catalogRows, claudeModels, configOptions, inCatalog, otherApi, reportedModel } from './models.mjs';
 import { permissionRequest, safetyReturn, sessionSuggestions } from './permissions.mjs';
 import { agentPolicy, givenIsolation } from './policy.mjs';
 import { toolCallFields, ToolCallCache } from './tools.mjs';
@@ -38,11 +37,10 @@ import { CacheUse } from './compaction.mjs';
 import { PromptUsage } from './usage.mjs';
 import { ASSISTANT_BLOCKS, MESSAGES, USER_BLOCKS, Unrecognized, messageName } from './registry.mjs';
 
-// The package of the Claude Agent SDK this entry runs: its version, as the handshake's `agentInfo` names it (Coda's
-// protocol「Agent 版本」), and the Claude Code's it comes with (`claudeCodeVersion`).
+// The Claude Agent SDK this entry runs, as the handshake's `agentInfo` names it (Coda's protocol「Agent 版本」).
 const SDK = (() => {
-  try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.resolve('@anthropic-ai/claude-agent-sdk')), 'utf8')); }
-  catch { return {}; }
+  try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.resolve('@anthropic-ai/claude-agent-sdk')), 'utf8')).version; }
+  catch { return null; }
 })();
 
 // Coda's session instructions (docs/agent-protocol.md「会话指令」), ACP's `systemPrompt`: its text, '' when there is none. Only
@@ -221,7 +219,7 @@ export class ClaudeSession {
         this.providers = params._meta?.coda?.providerMcpNames;
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         const workspaceAccess = await this.workspaceAccess();
-        return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK.version ? { name: 'claude-agent-sdk', version: SDK.version } : { name: 'coda-claude', version: '1' },
+        return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
           agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {}, ...(workspaceAccess && { workspaceAccess }) } } },
           _meta: { steering: { supported: true } } };
       })
@@ -405,7 +403,6 @@ export class ClaudeSession {
         }
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
-      const catalog = catalogOff(this.launch.env) ? undefined : publicCatalog(this.env.CODA_PLUGIN_STATE);
       const at = resume ? { resume } : { sessionId: this.sessionId };
       if (this.pendingInputs) {
         await this.startIsolated(at, this.borrowed.isolated.signal);
@@ -422,7 +419,7 @@ export class ClaudeSession {
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
       }
       await this.mcpReady(this.borrowed?.isolated?.signal, true);
-      this.models = [...await this.ownModels(initialization.models, account, catalog), ...served]; this.commands = initialization.commands ?? [];
+      this.models = [...await this.ownModels(initialization.models, account), ...served]; this.commands = initialization.commands ?? [];
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
       if (this.lent) await this.bind();
@@ -434,28 +431,19 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
-  // Claude's own models: Claude Code's list, and with it the public catalog's others (catalog.mjs) where that list is a
-  // first-party login's default one, with none of the user's or an administrator's in its place. Listed in `modelPicker`, a flag
-  // setting every later query starts with too, `setModel` takes each without asking the API. `catalog`: the public catalog's
-  // models it was looked at with, where it was (friend-runtime.mjs follows them); `catalogMissed`: they were to be added and could not be.
-  async ownModels(rows, account, asked) {
-    if (account?.apiProvider !== 'firstParty') return claudeModels(rows);
-    const catalog = this.catalog = await asked;
-    try {
-      const extended = catalog?.length && catalogRows(rows, catalog, SDK.claudeCodeVersion);
-      if (!extended) return claudeModels(rows);
-      const { effective } = await this.query.getSettings();
-      if (effective?.modelPicker || effective?.availableModels || catalogOff(effective?.env)) return claudeModels(rows);
-      const models = claudeModels(extended), ids = new Set(catalog.map(model => model.id));
-      const modelPicker = { options: models.filter(model => ids.has(baseModel(model.id))).map(({ id, shortName }) => ({ model: id, label: shortName })) };
-      await this.query.applyFlagSettings({ modelPicker });
-      this.launch.settings = { ...this.launch.settings, modelPicker };
-      return models;
-    } catch (error) {
-      this.catalogMissed = true;
-      process.stderr.write(`[claude-agent] 补不上模型目录里的型号：${error.message}\n`);
-      return claudeModels(rows);
-    }
+  // Claude's own models: Claude Code's list, and with it the catalog's others (models.mjs) where that list is a first-party
+  // login's default one, with none of the user's or an administrator's in its place. Listed in `modelPicker`, a flag setting
+  // every later query starts with too, `setModel` takes each without asking the API.
+  async ownModels(rows, account) {
+    const extended = account?.apiProvider === 'firstParty' && !otherApi(this.launch.env) && catalogRows(rows);
+    if (!extended) return claudeModels(rows);
+    const { effective } = await this.query.getSettings();
+    if (effective?.modelPicker || effective?.availableModels || otherApi(effective?.env)) return claudeModels(rows);
+    const models = claudeModels(extended);
+    const modelPicker = { options: models.filter(model => inCatalog(model.id)).map(({ id, shortName }) => ({ model: id, label: shortName })) };
+    await this.query.applyFlagSettings({ modelPicker });
+    this.launch.settings = { ...this.launch.settings, modelPicker };
+    return models;
   }
   async bind() {
     const { identity } = this.layer;

@@ -27,8 +27,7 @@ import { resolveFrom } from '../plugin.mjs';
 const linux = { linux: true };
 const SETTING = { 'claude.lendIsolation': 'nocturne' };
 const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec'];
-// Also keeps a session or a catalog probe from asking for the public model catalog (catalog.mjs).
-const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake', CLAUDE_CODE_MODEL_CATALOG: 'off' };
+const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
 

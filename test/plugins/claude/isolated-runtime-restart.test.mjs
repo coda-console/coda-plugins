@@ -34,7 +34,7 @@ for (const [title, env] of [
     await host.close();
     await rm(state, { recursive: true, force: true });
   });
-  t.mock.property(process, 'env', { HOME: state, CLAUDE_CODE_MODEL_CATALOG: 'off', ...env,
+  t.mock.property(process, 'env', { HOME: state, ...env,
     CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.modelProviders': ['messages'] }),
     CODA_MODEL_PROVIDERS: JSON.stringify({ messages: { api: 'anthropic-messages', url: 'https://messages.invalid' } }),
   });

@@ -380,7 +380,7 @@ test('a borrowed isolated session refuses an image Claude cannot be given before
   const fixture = fixtureSdk(), started = [];
   // Not the host's environment: a borrowed run takes no CODA_AGENT_POLICY.
   session = new ClaudeSession({ sdk: { ...fixture, query(input) { const query = fixture.query(input); started.push(query); return query; } },
-    env: { CODA_PLUGIN_STATE: directory, CLAUDE_CODE_MODEL_CATALOG: 'off' }, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
+    env: { CODA_PLUGIN_STATE: directory }, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/token' },
       isolated: { signal: new AbortController().signal, resume() {}, suspend() {}, settled: () => false } } });
   await session.open({ cwd: directory });
   for (const prompt of unfit) {

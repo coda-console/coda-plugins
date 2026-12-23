@@ -2,9 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-// A session over the fixture never asks for the public model catalog (catalog.mjs), in this process or one of its own; a test
-// of it gives its session an environment without this.
-process.env.CLAUDE_CODE_MODEL_CATALOG = 'off';
 // The queries started in this process, by session: a test in the same process can say what the SDK says (`emit`).
 export const queries = new Map();
 export function fixtureSdk(argv = []) {

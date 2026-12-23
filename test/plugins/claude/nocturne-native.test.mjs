@@ -26,7 +26,7 @@ async function setup(t, { isolation = 'nocturne', facts = { root: ROOT, loginShe
   let inbox, next = 0;
   // The guest's cwd is no directory here: the fixture keeps its history beside the session instead.
   const sdk = { ...fixture, query: input => fixture.query({ ...input, options: { ...input.options, cwd: directory } }), getSessionInfo: async () => undefined };
-  const session = new ClaudeSession({ sdk, isolation, env: { CODA_PLUGIN_STATE: directory, CODA_TOKEN: 'secret', CLAUDE_CODE_SHELL: '/wrong', CLAUDE_CODE_MODEL_CATALOG: 'off' }, environment: value => ({ ...value }),
+  const session = new ClaudeSession({ sdk, isolation, env: { CODA_PLUGIN_STATE: directory, CODA_TOKEN: 'secret', CLAUDE_CODE_SHELL: '/wrong' }, environment: value => ({ ...value }),
     borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
       initializeProvider: async name => { handshakes.push(name); return { _meta: { coda: { projectEnvironment: facts } } }; },
       layer: { unready: async (signal, binding) => { probes.push(binding); return unready; }, spawn: () => assert.fail('the fixture starts no process') } } });

@@ -415,6 +415,7 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 升 `@openai/codex` 还要登记新 Codex 带来的东西，见 [Codex 没适配的东西](#codex-没适配的东西)。
 升 `@anthropic-ai/claude-agent-sdk` 要先把新 SDK 的消息类型与内容块登记进 `plugins/claude/agent/registry.mjs`，`npm test` 里的升级检查会列出没登记的，
 见 [plugins/claude/README.md](plugins/claude/README.md)「认不出的东西」。
+升它还要跑 `node plugins/claude/scripts/generate-model-catalog.mjs` 更新随插件打包的型号名单（同一份 README「升级 SDK 时」）。
 
 ## 在 Coda 里安装
 
