@@ -194,8 +194,11 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
 });
 
-for (const [name, options, env] of [
-  ['old runner', {}],
+// Before 2.7.0's startup-files, and without project-root.
+const oldRunner = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'] } };
+
+for (const [name, options, env, omitted = []] of [
+  ['old runner', oldRunner, {}, ['startupFiles', 'projectRoot']],
   ['packaged', supported, { CODA_AGENT_POLICY: 'packaged' }],
   ['sealed', supported, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
   ['offline profile', supported, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
@@ -204,7 +207,12 @@ for (const [name, options, env] of [
   const entry = isolated(f, env);
   entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
   await entry;
-  assert.deepEqual(await f.descriptor(), agy().descriptor);
+  const sent = await f.descriptor(), expected = agy().descriptor;
+  for (const field of omitted) {
+    assert.ok(!(field in sent), field);
+    delete expected[field];
+  }
+  assert.deepEqual(sent, expected);
 });
 
 test('Antigravity catalog never asks for project files', async t => {
