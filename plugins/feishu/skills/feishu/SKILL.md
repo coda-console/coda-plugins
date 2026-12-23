@@ -15,7 +15,7 @@ feishu-cli auth status          # 账号别名、托管机、登录用户、站�
 feishu-cli auth status --json   # 同样的内容，JSON 输出（不含任何令牌或密钥）
 ```
 
-- 账号由 Coda 设置 `feishu.account` 按当前目录路由：目录的 Tag 覆盖、本目录覆盖、机器默认依次生效（目录有多个 Tag 时靠右的优先）；设置里直接点选空间里的飞书账号；都没选且空间里只有一个已登录账号时，自动用它。
+- 账号由 Coda 设置 `feishu.account` 按当前目录路由：本目录的覆盖、挂着它的上层环境、机器默认依次生效；设置里直接点选空间里的飞书账号；都没选且空间里只有一个已登录账号时，自动用它。
 - 临时换账号：`CODA_FEISHU_ACCOUNT=<别名或记录地址> feishu-cli …`，优先于设置。
 - `auth status` 的输出（`--json` 或 `-o json`）：
   - 解析到目标账号时，向标准输出写 JSON 状态对象：`account`、`host`（托管机）、`local`、`site`、`state`、`userName`（登录用户名）、`online`（现在能不能领到令牌）。`online: true` 时多一个 `expiresAt`（令牌到期的毫秒时间戳），退出码 0；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1（标准输出仍是这个 JSON）。

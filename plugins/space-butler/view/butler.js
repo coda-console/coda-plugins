@@ -1,5 +1,5 @@
 // 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
-// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
+// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject、refresh）。
 // 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
 import { spriteView, greet, frameLoop, dragGestures } from './float.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
@@ -95,7 +95,7 @@ function restore() {
 const focusing = inputFocus();                     // 输入框在气泡第一次实际可见的那一帧才聚焦（打开时它还随 #panel 藏着）
 // 准备管家目录在途时锁住准备面板：Esc（输入框与页面两条按键路径都走 close）、轻点关闭、长按或右键换菜单、拖动都不收，等回复或超时解锁。
 const locked = () => ui.panel === 'prepare' && ui.busy;
-const open = panel => { if (locked()) return; ui.panel = panel; ui.prepared = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
+const open = panel => { if (locked()) return; bridge.send({ type: 'refresh' }); ui.panel = panel; ui.prepared = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
 const close = () => { if (ui.panel && !locked()) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交

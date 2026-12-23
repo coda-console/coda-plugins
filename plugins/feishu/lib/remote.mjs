@@ -1,5 +1,5 @@
 // Where this machine's `feishu-cli` takes its Feishu account from: the account asked for (what Coda resolved for the directory,
-// its Tag or the machine: the address of a `feishu/account@1` record picked in the settings, or an alias), else, when none was
+// an environment above it or the machine: the address of a `feishu/account@1` record picked in the settings, or an alias), else, when none was
 // asked for at all (not even ''), this machine's `feishu.account`; with neither, the only signed-in one of the space; and the one
 // machine whose `feishu/account@1` record hosts it (an address names the record itself, so another machine's one of the same
 // alias is no conflict), the records of machines Coda says are offline (`coda/machine@1`) left out. A record of this machine is leased
@@ -56,7 +56,7 @@ export class FeishuRouter {
     if (!alias) {
       const ready = records.filter(entry => stateOf(entry, this.now()) === 'ready');
       if (ready.length > 1)
-        throw said(`空间里有多个飞书账号（${ready.map(entry => `${entry.spec.account}@${entry.location}`).join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里点选要用的账号，可按 Tag 或目录覆盖`, 'ambiguous_account', 409);
+        throw said(`空间里有多个飞书账号（${ready.map(entry => `${entry.spec.account}@${entry.location}`).join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里点选要用的账号，可按目录或环境覆盖`, 'ambiguous_account', 409);
       if (!ready.length)
         throw said(aliases.length ? `空间里的飞书账号（${aliases.join('、')}）都还不能用：请到托管机的「资源」页登录，或在「默认账号」（feishu.account）里点选一个`
           : '空间里没有托管飞书账号的机器：请先在一台常驻机器的飞书插件设置里打开「托管飞书登录」并添加账号', 'no_account', 404);

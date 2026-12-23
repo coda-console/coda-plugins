@@ -76,6 +76,7 @@ async function inFlight(t) {
   p.world({ status: 'missing' });
   p.hands().tap();
   assert.deepEqual(p.shown(), ['[准备管家目录]']);
+  assert.deepEqual(p.log.sent.at(-1), { type: 'refresh' }, '展开面板时让模块重查目录里生效的插件');
   p.click('准备管家目录');
   await flush();
   assert.deepEqual(p.prepares(), [{ type: 'prepareProject', request: 1 }]);

@@ -210,12 +210,12 @@ test('待签数：0 不显示，正数显示数字，未知是问号而不是 0'
 
 test('菜单：最近会话至多 5 条，设置项只是一行路径提示，目录问题收在提示行', () => {
   const threads = Array.from({ length: 7 }, (_, i) => ({ id: `t${i}`, title: `会话${i}`, running: false, needsAction: false }));
-  const model = menuModel({ threads, pendingCount: 1, project: { status: 'ready', id: 'p', missingAdmin: true, staleProjectId: 'gone' } });
+  const model = menuModel({ threads, pendingCount: 1, project: { status: 'ready', id: 'p', missingControl: true, staleProjectId: 'gone' } });
   assert.equal(model.threads.length, 5);
   assert.equal(model.settingsHint, SETTINGS_HINT);
   assert.equal(SETTINGS_HINT, '前往 Coda → 设置 → 插件 → 空间管家');
-  assert.deepEqual(model.hints, ['管家目录缺少 coda-admin 标签', '设置里的管家目录已不存在']);
-  assert.deepEqual(menuModel({ threads: [], pendingCount: 0, project: { status: 'ready', id: 'p', missingAdmin: false } }).hints, []);
+  assert.deepEqual(model.hints, ['这个目录没有开启「控制面」插件，去它的环境页打开', '设置里的管家目录已不存在']);
+  assert.deepEqual(menuModel({ threads: [], pendingCount: 0, project: { status: 'ready', id: 'p', missingControl: false } }).hints, []);
   assert.deepEqual(menuModel({ project: { status: 'missing' } }).hints, []);
   for (const project of [{ status: 'ready', id: 'p', staleProjectId: 'gone' }, { status: 'missing', staleProjectId: 'gone' },
     { status: 'ambiguous', candidates: [], staleProjectId: 'gone' }]) {

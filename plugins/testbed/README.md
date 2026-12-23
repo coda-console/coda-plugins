@@ -84,7 +84,7 @@ iPhone、iPad 和 Mac 由这个插件登记归属；安卓由保管方（android
 **资源**「测试机」（类型 `devices`）：这台 Mac 的 devices.json 登记的每台 iOS 设备一行（显示名 · 设备名），读数写谁在用（`use-testbed` 的运行与会话、会话借用的命令）、
 用了多久、谁在排队，至多 8 个；没人用写「空闲」。读的是设备登记和 `CODA_GROUPS_STATE` 里的 `device:<设备名>`；本机没有登记设备就不显示，登记读不了时命令失败，Coda 保留上一份记录。安卓设备由保管方的资源显示，testbed 不重复列出，也不为资源读数查询远端的组。
 
-- 装上后对这台机器的所有项目生效（[安装、停用与卸载](https://github.com/coda-console/coda/blob/main/docs/plugins.md#安装停用与卸载)），可按 Tag 限定或在项目里停用。
+- 装上后对这台机器的所有项目生效（[安装、停用与卸载](https://github.com/coda-console/coda/blob/main/docs/plugins.md#安装停用与卸载)），可在某个目录或环境里停用。
 
 ## 安卓测试机
 

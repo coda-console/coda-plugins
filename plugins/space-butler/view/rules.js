@@ -462,7 +462,7 @@ export function badgeOf(count) {
 export function menuModel(state) {
   const badge = badgeOf(state?.pendingCount ?? null), project = state?.project;
   const hints = [];
-  if (project?.status === 'ready' && project.missingAdmin) hints.push('管家目录缺少 coda-admin 标签');
+  if (project?.status === 'ready' && project.missingControl) hints.push('这个目录没有开启「控制面」插件，去它的环境页打开');
   if (project?.staleProjectId) hints.push('设置里的管家目录已不存在');
   return { threads: (state?.threads ?? []).slice(0, 5), control: badge.show ? badge.text : '', hints, settingsHint: SETTINGS_HINT };
 }
