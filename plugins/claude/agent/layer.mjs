@@ -148,9 +148,7 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
-        const { startupFiles, ...plain } = claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 });
-        // A runner without `startup-files` refuses the whole description for the field.
-        const description = JSON.stringify(result.supportsStartupFiles ? { ...plain, startupFiles } : plain);
+        const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
