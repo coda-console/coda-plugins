@@ -113,13 +113,11 @@ export async function activate(coda) {
   };
   // 等到没有在途的查询：等的时候又发出的也等，手里的读数才都是最近一次问的。
   const settled = async () => { while (inspecting.size) await Promise.all(inspecting); };
-  // 查这几个目录（默认所有相关的），查完推状态。
+  // 查这几个目录（默认所有相关的）。查完就推状态，不等别的；调用方等到的是全部查完。
   const survey = async (entries = [...projects.values()].filter(relevant)) => {
-    const run = Promise.all(entries.map(entry => inspect(entry.id)));
+    const run = Promise.all(entries.map(entry => inspect(entry.id))).then(() => { inspecting.delete(run); update(); });
     inspecting.add(run);
-    run.then(() => inspecting.delete(run));
     await settled();
-    update();
   };
   // 目录或设置变了：只重查那一个。控制面就绪之前的由激活时的头一遍带上。
   const recheck = id => {

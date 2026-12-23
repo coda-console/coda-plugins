@@ -223,6 +223,18 @@ test('a read replaced by a newer one is not answered from the old one: prepare a
   assert.deepEqual([state().project.status, state().request], ['missing', 8]);
 });
 
+test('the newest read is shown as soon as it is back, whatever older one is still out', async t => {
+  const { h, state } = await started({ projects: [GOOD] }, t), reads = h.holdInspect();
+  h.put('coda/project@1', GOOD);
+  h.put('coda/project@1', project('p1', '管家'));
+  reads[1]();
+  await tick();
+  assert.equal(state().project.status, 'missing');
+  reads[0]();
+  await tick();
+  assert.equal(state().project.status, 'missing');
+});
+
 test('several candidates are listed, and the one the user picks is used', async t => {
   const other = project('p2', '管家二', { on: BOTH });
   const { page, state } = await started({ projects: [GOOD, other] }, t);
