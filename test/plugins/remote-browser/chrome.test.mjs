@@ -38,6 +38,11 @@ const PAGES = {
   '/changing': () => ['this.prepend(new Option("新"))', 'this.options[1].remove();this.add(new Option("丙"))', 'this.options[1].disabled=true'].map((change, i) =>
     `<select ${box(`s${i}`, 20 + i * 60)} onfocus='setTimeout(()=>{${change};document.title="改了${i}"})' onchange="document.title='选了'+this.value"><option>甲${i}</option><option>乙${i}</option></select>`).join('')
     + `<select ${box('kept', 200)} multiple onchange="document.title='多选'+[...this.selectedOptions].map(o=>o.value)"><option selected disabled>一</option><option>二</option></select>`,
+  '/words': () => `<title>选字</title><body style="margin:0;height:3000px" onscroll="document.title='滚到'+Math.round(scrollY)">
+    <p ${box('p', 20, 'margin:0')} onclick="getSelection().selectAllChildren(this)">一段正文</p><input ${box('plain', 80)} value=输入框里的字 onfocus="this.select()">
+    <input ${box('secret', 140)} type=password value=不能给 onfocus="this.select()"><textarea ${box('low', 560)}>靠下的</textarea>
+    <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
+  '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
 let server, dir, snapDir, service, put = [], children = [];
@@ -50,7 +55,8 @@ const coda = {
     const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe' });
     if (command === 'sh' || command === 'systemd-run') children.push(child);
     return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal),
-      exited: new Promise((resolve, reject) => { child.once('close', (code, signal) => resolve({ code, signal })); child.once('error', reject); }) };
+      // 按进程退出算：Mac 版 Chrome 带起的更新程序会一直拿着错误输出，等不到它关。
+      exited: new Promise((resolve, reject) => { child.once('exit', (code, signal) => { child.stderr.unref(); resolve({ code, signal }); }); child.once('error', reject); }) };
   },
 };
 const remote = { handle: (...given) => service(...given) };
@@ -221,6 +227,24 @@ test('后退前进、打不开的网址、电脑版', { skip }, async () => {
   await page.act({ action: 'desktop', on: true });
   await until('电脑版的画面', () => { const last = page.frames().findLast(each => each.still); return last && size(last.jpeg)[0] === 2560; });
   await page.act({ action: 'desktop', on: false });
+});
+
+test('取选中的文字：正文、输入框、框架里的；密码框不给', { skip }, async () => {
+  const page = await phone('/words');
+  for (const [top, text] of [[20, '一段正文'], [80, '输入框里的字'], [140, ''], [200, '框架里的字']]) {
+    await tap(page, top);
+    await sleep(400);
+    assert.deepEqual((await page.act({ action: 'selection' })).body, { text });
+  }
+});
+
+test('键盘弹起、视口变矮：正在输入的位置滚进看得见的部分', { skip }, async () => {
+  const page = await phone('/words');
+  await tap(page, 560);
+  await until('焦点', () => page.events('focus').at(-1)?.editable);
+  await page.act({ action: 'viewport', viewport: { ...VIEWPORT, height: 360 } });
+  const top = await until('滚动', () => Number(page.events('page').at(-1)?.title.match(/^滚到(\d+)$/)?.[1]));
+  assert.ok(top >= 240 && top <= 560, `滚到了 ${top}`);
 });
 
 test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {

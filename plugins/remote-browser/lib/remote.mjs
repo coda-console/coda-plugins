@@ -88,10 +88,12 @@ export class Remote {
       if (!this.#session) this.#detach();
       throw this.#gone();
     }
+    // 自动重连不抢别人正在用的；自己上一次的连接（同一个页面）不算别人。
+    if (body.auto === true && this.#session && !(body.page && body.page === this.#session.page)) throw new Failure(409, 'taken', `「${this.#session.name}」正在用`, { by: this.#session.name });
     if (this.#session) this.#end(this.#session, { type: 'taken', by: nameOf(caller) });
     clearTimeout(this.#timer);
     this.#detached = null;
-    const session = this.#session = { id: randomBytes(24).toString('base64url'), owner: identity(caller), name: nameOf(caller), since: Date.now(), browser, view, seq: 0, stream: null };
+    const session = this.#session = { id: randomBytes(24).toString('base64url'), owner: identity(caller), name: nameOf(caller), since: Date.now(), page: body.page, browser, view, seq: 0, stream: null };
     session.screen = new Screen({ start: options => browser.startCast(options), stop: () => browser.stopCast(), shot: level => browser.shot(level) },
       (number, still, jpeg) => session.stream?.enqueue(frame(number, still, jpeg)));
     session.screen.mode = quality;
@@ -199,7 +201,7 @@ export class Remote {
     const { browser, screen } = session, flag = name => { if (typeof body[name] !== 'boolean') throw invalid(`${name} 须是 true 或 false`); return body[name]; };
     const url = () => address(body.url);
     switch (body.action) {
-      case 'goto': { const to = url(); browser.navigate(to); return { url: to }; }
+      case 'goto': { const to = url(); browser.navigate(to, body.tab); return { url: to }; }
       case 'back': return browser.go(-1);
       case 'forward': return browser.go(1);
       case 'reload': return browser.reload();
@@ -213,6 +215,7 @@ export class Remote {
       case 'select':
         if (body.indexes !== null && !(Array.isArray(body.indexes) && body.indexes.every(Number.isInteger))) throw invalid('indexes 须是选中项的序号，或 null（不选）');
         return browser.pick(body.id, body.indexes);
+      case 'selection': return browser.selection();
       case 'viewport': session.view = viewport(body.viewport); return browser.resize(session.view);
       case 'desktop': return browser.setDesktop(flag('on'));
       case 'quality':

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>远程浏览器</title>
+<style>
+:root { color-scheme: light dark; --accent: light-dark(#007AFF, #0A84FF); --danger: light-dark(#D70015, #FF6961); --bg: light-dark(#F2F2F7, #000);
+  --bar: light-dark(#F9F9FB, #1C1C1E); --sheet: light-dark(#F2F2F7, #1C1C1E); --card: light-dark(#fff, #2C2C2E); --text: light-dark(#000, #fff);
+  --sub: light-dark(rgba(60,60,67,.72), rgba(235,235,245,.6)); --line: light-dark(rgba(60,60,67,.18), rgba(235,235,245,.16));
+  --fill: light-dark(rgba(118,118,128,.14), rgba(118,118,128,.28)); --picked: light-dark(#fff, #636366); --keys: light-dark(#D1D3D9, #2B2B2D); --key: light-dark(#fff, #6B6B6E);
+  --left: env(safe-area-inset-left, 0px); --right: env(safe-area-inset-right, 0px);
+  /* 键盘盖住底部时，那一截安全区也在键盘下面。 */
+  --bottom: max(0px, env(safe-area-inset-bottom, 0px) - (100vh - var(--coda-visible-height, 100vh))); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 0; background: var(--bg); color: var(--text); }
+body { font: 16px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: block; flex: none; }
+
+/* 可见的那一块（扣掉键盘）由 Coda 给；不在 Coda 里开时就是整个窗口。 */
+#app { position: absolute; left: 0; right: 0; top: var(--coda-visible-top, 0px); height: var(--coda-visible-height, 100vh); display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+#stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
+#picture { position: absolute; left: 0; top: 0; display: block; touch-action: none; }
+.pulse { position: absolute; z-index: 1; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%; border: 2px solid var(--accent); pointer-events: none; animation: pulse .45s ease-out forwards; }
+@keyframes pulse { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.3); opacity: 0; } }
+#latency { position: absolute; z-index: 2; left: max(10px, var(--left)); bottom: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px 4px 8px; border-radius: 99px;
+  background: rgba(0,0,0,.6); color: #fff; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
+#latency i { width: 7px; height: 7px; border-radius: 50%; background: #30D158; }
+#latency.fair i { background: #FFD60A; }
+#latency.slow i { background: #FF453A; }
+#toast { position: absolute; z-index: 5; left: 50%; top: 12px; transform: translateX(-50%); max-width: calc(100% - 32px); padding: 9px 15px; border-radius: 18px; background: rgba(30,30,32,.92); color: #fff;
+  font-size: 14px; text-align: center; overflow-wrap: anywhere; pointer-events: none; }
+#composing { position: absolute; z-index: 3; max-width: calc(100% - 20px); padding: 4px 10px; border-radius: 8px; background: var(--card); color: var(--text); font-size: 16px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; box-shadow: 0 1px 8px rgba(0,0,0,.25); pointer-events: none; }
+.ios #composing { bottom: 8px; left: 50%; transform: translateX(-50%); }
+#ime { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; caret-color: transparent; pointer-events: none; }
+
+/* 地址栏与工具 */
+#dock { flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, var(--bottom)) max(12px, var(--left)); }
+#address { display: flex; align-items: center; gap: 8px; height: 44px; }
+#address .field { flex: 1; min-width: 0; height: 44px; display: flex; align-items: center; border-radius: 12px; background: var(--fill); }
+#where { flex: 1; min-width: 0; height: 44px; padding-left: 44px; display: flex; gap: 6px; align-items: center; justify-content: center; font-size: 15px; }
+#where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#where svg { width: 14px; height: 14px; color: var(--sub); }
+#where.empty { color: var(--sub); }
+#where.open svg { color: var(--danger); }
+#reload { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
+#reload svg { width: 19px; height: 19px; }
+#url { flex: 1; min-width: 0; height: 44px; border: 0; background: none; padding: 0 13px; font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
+#url::placeholder { color: var(--sub); }
+#cancel { height: 44px; min-width: 44px; padding: 0 4px; color: var(--accent); flex: none; }
+#tools { display: flex; justify-content: space-between; margin-top: 2px; }
+#tools button { width: 52px; height: 44px; display: grid; place-items: center; color: var(--accent); position: relative; }
+#count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; font-weight: 600; }
+#dock button:disabled { opacity: .35; }
+.addressing #tools { display: none; }
+.typing #dock { display: none; }
+#keys { display: none; flex: none; background: var(--keys); padding-left: var(--left); padding-right: var(--right); }
+.typing #keys { display: flex; }
+#keys button { flex: 1 1 0; min-width: 0; height: 48px; padding: 6px 2px; font-size: 15px; }
+#keys button span { display: grid; place-items: center; height: 36px; border-radius: 7px; background: var(--key); box-shadow: 0 1px 0 rgba(0,0,0,.2); }
+#keys button[aria-pressed="true"] span { background: var(--accent); color: #fff; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .ios #dock { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
+  .ios.typing #dock { display: none; }
+  .ios #address { flex: 1; min-width: 0; }
+  .ios #tools { margin: 0; gap: 2px; }
+}
+
+/* Mac：后退、前进、重新载入、标签页与更多在窗口的工具栏上，这里只有地址栏。 */
+.mac #dock { order: -1; border-top: 0; border-bottom: .5px solid var(--line); padding: 6px 12px; }
+.mac #tools, .mac #reload, .mac #cancel, .mac #keys { display: none; }
+.mac #address { height: 30px; max-width: 720px; margin: 0 auto; }
+.mac #address .field { height: 30px; border-radius: 8px; }
+.mac #where { height: 30px; padding: 0 12px; font-size: 13px; }
+.mac #where svg { width: 12px; height: 12px; }
+.mac #url { height: 30px; font-size: 13px; }
+.mac { font-size: 14px; }
+
+/* 浮层 */
+.mask { position: absolute; inset: 0; z-index: 10; background: rgba(0,0,0,.34); display: flex; align-items: flex-end; justify-content: center; }
+.mask.center { align-items: center; }
+.sheet { width: 100%; max-width: 520px; max-height: 82%; display: flex; flex-direction: column; background: var(--sheet); border-radius: 14px 14px 0 0; outline: none; }
+.sheet::before { content: ""; flex: none; width: 36px; height: 5px; border-radius: 3px; background: var(--line); margin: 8px auto 0; }
+.sheet header { flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; min-height: 44px; padding: 0 16px; }
+.sheet h2 { grid-column: 2; font-size: 17px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.sheet header button { min-height: 44px; min-width: 44px; color: var(--accent); justify-self: start; }
+.sheet header button:last-child { justify-self: end; font-weight: 600; }
+.sheet .body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px max(16px, var(--right)) calc(14px + var(--bottom)) max(16px, var(--left)); }
+.list { background: var(--card); border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+.list > * { width: 100%; min-height: 48px; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; border-bottom: .5px solid var(--line); }
+.list > *:last-child { border-bottom: 0; }
+.list > .tab { padding: 0 4px 0 0; gap: 0; }
+.list .go { flex: 1; min-width: 0; min-height: 52px; padding: 7px 8px 7px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; }
+.list .name { min-width: 0; overflow-wrap: anywhere; }
+.list .go .name, .list .go small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list small { display: block; color: var(--sub); font-size: 13px; }
+.list .group { min-height: 32px; padding: 6px 16px; color: var(--sub); font-size: 13px; }
+.list button:disabled { color: var(--sub); opacity: .6; }
+.list svg { width: 20px; height: 20px; color: var(--accent); }
+.close { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
+.list .close svg { width: 16px; height: 16px; color: var(--sub); }
+.tint { color: var(--accent); }
+.red { color: var(--danger); }
+.none { margin: 0 0 14px; color: var(--sub); text-align: center; }
+.switch { width: 51px; height: 31px; border-radius: 16px; background: var(--fill); position: relative; flex: none; transition: background .2s; }
+.switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.2); transition: left .2s; }
+[aria-checked="true"] .switch { background: #34C759; }
+[aria-checked="true"] .switch::after { left: 22px; }
+.segments { display: flex; position: relative; margin: -8px 0; }
+.segments::before { content: ""; position: absolute; inset: 5px 0; border-radius: 9px; background: var(--fill); }
+.segments button { position: relative; min-width: 56px; height: 44px; font-size: 14px; }
+.segments button span { position: relative; }
+.segments [aria-checked="true"] { font-weight: 600; }
+.segments [aria-checked="true"]::before { content: ""; position: absolute; inset: 7px 2px; border-radius: 7px; background: var(--picked); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+.alert { width: 270px; max-width: calc(100% - 32px); max-height: calc(100% - 24px); display: flex; flex-direction: column; background: var(--card); border-radius: 14px; text-align: center; overflow: hidden; outline: none; }
+.alert .say { padding: 18px 16px 16px; overflow: auto; min-height: 0; }
+.alert b { font-size: 16px; font-weight: 600; display: block; margin-bottom: 5px; overflow-wrap: anywhere; }
+.alert p { margin: 0; font-size: 14px; overflow-wrap: anywhere; white-space: pre-line; }
+.alert input { width: 100%; height: 44px; margin-top: 12px; padding: 0 10px; border: .5px solid var(--line); border-radius: 8px; background: var(--fill); font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
+.alert input:focus { border-color: var(--accent); }
+.alert footer { flex: none; display: flex; border-top: .5px solid var(--line); }
+.alert footer button { flex: 1; min-height: 46px; color: var(--accent); font-size: 17px; }
+.alert footer button + button { border-left: .5px solid var(--line); font-weight: 600; }
+.alert footer .red { color: var(--danger); }
+/* Mac 上清单是贴着来处的小面板，弹窗照旧居中。 */
+.mac .mask:not(.center) { background: none; align-items: flex-start; justify-content: flex-end; }
+.mac .sheet { position: absolute; top: 8px; right: 12px; width: 320px; max-height: calc(100% - 20px); border-radius: 12px; border: .5px solid var(--line); box-shadow: 0 8px 30px rgba(0,0,0,.28); }
+.mac .sheet::before { display: none; }
+.mac .sheet h2 { font-size: 14px; }
+.mac .sheet .body { padding: 2px 12px 2px; }
+.mac .list { margin-bottom: 10px; border-radius: 9px; }
+.mac .list > * { min-height: 36px; padding: 6px 12px; }
+.mac .list > .tab { padding: 0; }
+.mac .list .go { min-height: 40px; padding: 5px 4px 5px 12px; }
+.mac .list small { font-size: 12px; }
+.mac .list button:hover:not(:disabled), .mac .menu button:hover:not(:disabled) { background: var(--fill); }
+.mac .menu { position: absolute; min-width: 168px; padding: 5px; border-radius: 9px; background: var(--card); border: .5px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.26); font-size: 13px; }
+.menu button { display: block; width: 100%; min-height: 28px; padding: 4px 10px; border-radius: 5px; text-align: left; }
+.menu button:disabled { opacity: .4; }
+.menu hr { border: 0; border-top: .5px solid var(--line); margin: 5px 10px; }
+
+/* 连接的状态：只有这一层变，布局不动。 */
+#over { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; background: #000; color: #fff; text-align: center;
+  padding: 20px max(24px, var(--right)) 20px max(24px, var(--left)); touch-action: none; }
+#over.dim { background: rgba(0,0,0,.5); }
+#over b { font-size: 16px; font-weight: 600; max-width: 420px; overflow-wrap: anywhere; }
+#over p { margin: 0; max-width: 360px; font-size: 14px; line-height: 1.5; color: rgba(255,255,255,.74); overflow-wrap: anywhere; }
+#over button { margin-top: 6px; min-height: 44px; padding: 0 22px; border-radius: 99px; background: #0A84FF; color: #fff; font-weight: 600; font-size: 15px; }
+#over .warn { width: 26px; height: 26px; color: #FF9F0A; }
+.spin { width: 22px; height: 22px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.capsule { display: inline-flex; gap: 9px; align-items: center; background: rgba(30,30,32,.9); border-radius: 99px; padding: 9px 15px; font-size: 14px; }
+.capsule .spin { width: 15px; height: 15px; border-width: 2px; }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <main id="stage">
+    <canvas id="picture" role="img" aria-label="网页画面"></canvas>
+    <div id="latency" hidden><i></i><span id="delay"></span></div>
+    <div id="composing" hidden></div>
+    <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="在网页里输入"></textarea>
+    <div id="toast" role="status" hidden></div>
+    <section id="over" aria-live="polite" hidden></section>
+  </main>
+  <div id="keys" role="toolbar" aria-label="按键">
+    <button data-key="Escape"><span>esc</span></button><button data-key="Tab"><span>tab</span></button>
+    <button data-latch="ctrl" aria-label="Control" aria-pressed="false"><span>⌃</span></button><button data-latch="alt" aria-label="Option" aria-pressed="false"><span>⌥</span></button><button data-latch="shift" aria-label="Shift" aria-pressed="false"><span>⇧</span></button>
+    <button data-key="ArrowLeft" aria-label="左"><span>←</span></button><button data-key="ArrowUp" aria-label="上"><span>↑</span></button><button data-key="ArrowDown" aria-label="下"><span>↓</span></button><button data-key="ArrowRight" aria-label="右"><span>→</span></button>
+  </div>
+  <nav id="dock" aria-label="浏览器">
+    <form id="address">
+      <div class="field">
+        <button type="button" id="where"></button>
+        <input id="url" type="text" inputmode="url" enterkeyhint="go" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="输入网址或搜索" aria-label="网址" hidden>
+        <button type="button" id="reload"></button>
+      </div>
+      <button type="button" id="cancel" hidden>取消</button>
+    </form>
+    <div id="tools">
+      <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+      <button id="forward" aria-label="前进"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+      <button id="keyboard" aria-label="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9"/></svg></button>
+      <button id="tabs" aria-label="标签页"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/></svg><span id="count"></span></button>
+      <button id="more" aria-label="更多"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h.01M12 12h.01M16 12h.01"/></svg></button>
+    </div>
+  </nav>
+</div>
+<script type="module" src="src/main.mjs"></script>
+</body>
+</html>

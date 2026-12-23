@@ -90,10 +90,22 @@ export class Browser {
     this.#view = null;
   }
   resize(viewport) {
+    const lower = viewport.mobile && viewport.height < this.#view?.height;
     this.#view = viewport;
-    this.#emulate(this.#active);
+    const resized = this.#emulate(this.#active);
+    if (lower && this.#active?.focus.editable) this.#reveal(this.#active, resized).catch(quiet);
+    // 改一次说一次，没变也说：页面等着它，才知道后面的画面是新视口的。
+    const event = { type: 'viewport', ...this.#metrics(), desktop: this.desktop };
+    this.#told.viewport = JSON.stringify(event);
+    this.tell(event);
     this.#changed();
     this.onShown();
+  }
+  // 键盘弹起，视口变矮：正在输入的位置滚进剩下的部分。
+  async #reveal(tab, resized) {
+    await resized;
+    const [session, context] = tab.focusFrom.split(' ');
+    this.#send(tab, 'Runtime.evaluate', { contextId: Number(context), expression: 'codaReveal()' }, session);
   }
   setDesktop(on) {
     this.desktop = on;
@@ -108,8 +120,9 @@ export class Browser {
   #emulate(tab) {
     if (!tab?.session || !this.#view) return;
     const { width, height, dpr, mobile } = this.#metrics();
-    this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
+    const resized = this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
     this.#send(tab, 'Emulation.setTouchEmulationEnabled', { enabled: this.#view.mobile, ...(this.#view.mobile ? { maxTouchPoints: 5 } : {}) });
+    return resized;
   }
   startCast({ quality, nth, full = false }) {
     this.stopCast();
@@ -153,7 +166,7 @@ export class Browser {
     } catch { /* 这会儿又换了文档，它自己的那次会补 */ }
   }
   async #attach({ targetId, url, title }) {
-    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS };
+    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS, worlds: new Map() };
     this.#tabs.set(targetId, tab);
     let session;
     try { ({ sessionId: session } = await this.#cdp.send('Target.attachToTarget', { targetId, flatten: true })); } catch { return; }
@@ -184,7 +197,12 @@ export class Browser {
     return tab;
   }
   switchTab(id) { this.#activate(this.#tab(id)); }
-  async newTab(url = BLANK) { await this.#cdp.send('Target.createTarget', { url }); }
+  // 接上了才回答：拿着编号就能让它打开网页。
+  async newTab(url = BLANK) {
+    const { targetId } = await this.#cdp.send('Target.createTarget', { url });
+    await this.#tabs.get(targetId)?.attached;
+    return { tab: targetId };
+  }
   async closeTab(id) {
     this.#tab(id);
     await this.#cdp.send('Target.closeTarget', { targetId: id });
@@ -201,9 +219,10 @@ export class Browser {
     tab.forward = currentIndex < entries.length - 1;
     this.#changed();
   }
-  // 不等它加载：结果都在事件里。下载与被下一次导航顶掉的（ERR_ABORTED）不算出错。
-  navigate(url) {
-    const tab = this.#page;
+  // `id` 是哪个标签页，不写就是当前的。不等它加载：结果都在事件里。下载与被下一次导航顶掉的（ERR_ABORTED）不算出错。
+  navigate(url, id) {
+    const tab = id === undefined ? this.#page : this.#tab(id);
+    if (!tab.session) throw new Failure(409, 'page_opening', '网页正在打开，请稍后再试');
     this.#send(tab, 'Page.navigate', { url }).then(({ errorText }) => {
       if (errorText && errorText !== 'net::ERR_ABORTED') this.tell({ type: 'error', code: 'navigation_failed', message: `打不开这个网页（${errorText}）` });
     }, quiet);
@@ -230,6 +249,12 @@ export class Browser {
     const { result } = await this.#send(select.tab, 'Runtime.evaluate', { contextId: select.context, returnByValue: true, userGesture: true,
       expression: `codaPick(${select.serial}, ${JSON.stringify(indexes)})` }, select.session).catch(() => ({ result: {} }));
     if (result.value !== true) throw new Failure(409, 'select_gone', '这个下拉框已经不在了');
+  }
+  // 选中的文字：焦点在哪个框架，就是哪个框架的。
+  async selection() {
+    const tab = this.#page, asked = [...tab.worlds.values()].map(({ session, context }) =>
+      this.#send(tab, 'Runtime.evaluate', { contextId: context, expression: 'codaSelected()', returnByValue: true }, session).then(({ result }) => result.value, () => null));
+    return { text: tab.dialog ? '' : (await Promise.all(asked)).find(text => typeof text === 'string') ?? '' };
   }
   async #offer(tab, session, context, { serial, multiple, options, rect: [left, top, width, height], at }) {
     const { cssVisualViewport: view } = await this.#send(tab, 'Page.getLayoutMetrics');
@@ -265,7 +290,11 @@ export class Browser {
 
   // —— Chrome 说的 ——
   #on = {
-    'Target.targetCreated': ({ targetInfo }) => { if (targetInfo.type === 'page') this.#attach(targetInfo); },
+    'Target.targetCreated': ({ targetInfo }) => {
+      if (targetInfo.type !== 'page') return;
+      const attached = this.#attach(targetInfo);
+      this.#tabs.get(targetInfo.targetId).attached = attached;
+    },
     'Target.targetInfoChanged': ({ targetInfo: { targetId, url, title } }) => {
       const tab = this.#tabs.get(targetId);
       if (!tab) return;
@@ -288,10 +317,19 @@ export class Browser {
       if (targetId === this.#active?.id) this.tell({ type: 'error', code: 'page_crashed', message: '这个网页崩溃了，重新载入可以再打开' });
     },
     'Target.attachedToTarget': ({ sessionId, targetInfo }, tab) => { if (tab && targetInfo.type === 'iframe') this.#install(tab, sessionId); },
-    'Target.detachedFromTarget': ({ sessionId }) => { this.#sessions.delete(sessionId); },
-    'Page.screencastFrame': ({ data, sessionId }, tab) => {
+    'Target.detachedFromTarget': ({ sessionId }, tab) => {
+      for (const [key, world] of tab?.worlds ?? []) if (world.session === sessionId) tab.worlds.delete(key);
+      this.#sessions.delete(sessionId);
+    },
+    'Runtime.executionContextCreated': ({ context: { id, name } }, tab, session) => { if (name === WORLD) tab?.worlds.set(`${session} ${id}`, { session, context: id }); },
+    'Runtime.executionContextDestroyed': ({ executionContextId }, tab, session) => { tab?.worlds.delete(`${session} ${executionContextId}`); },
+    'Runtime.executionContextsCleared': (_, tab, session) => { for (const [key, world] of tab?.worlds ?? []) if (world.session === session) tab.worlds.delete(key); },
+    'Page.screencastFrame': ({ data, sessionId, metadata }, tab) => {
       const done = () => this.#send(tab, 'Page.screencastFrameAck', { sessionId });
-      if (tab === this.#cast) this.onFrame(data, done); else done();
+      if (tab !== this.#cast) return done();
+      // 刚改视口时还会来一两张旧视口的，不要。
+      const { width, height } = this.#metrics();
+      if (metadata.deviceWidth === width && metadata.deviceHeight === height) this.onFrame(data, done); else done();
     },
     'Page.frameStartedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, true),
     'Page.frameStoppedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, false),

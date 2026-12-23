@@ -7,7 +7,7 @@ export const tick = async (times = 20) => { for (let i = 0; i < times; i++) awai
 export const JPEG = Buffer.from('jpeg');
 
 export class FakeChrome {
-  asked = []; closed = 0; #tabs = 0; #input = new PassThrough(); #output = new PassThrough();
+  asked = []; closed = 0; #tabs = 0; #owed = new Map(); #input = new PassThrough(); #output = new PassThrough();
   constructor(answers = {}) {
     this.answers = answers;
     this.exited = new Promise(resolve => { this.exit = () => { this.cdp.close(); resolve(); }; });
@@ -22,7 +22,7 @@ export class FakeChrome {
   #answer({ id, method, params, sessionId }) {
     this.asked.push({ method, params, session: sessionId });
     const given = this.answers[method], result = typeof given === 'function' ? given(params, sessionId) : given;
-    if (result === null) return;
+    if (result === null) { this.#owed.set(method, { id, sessionId }); return; }
     this.#write({ id, sessionId, result: result ?? this.#usual(method, params) });
   }
   #usual(method, params) {
@@ -37,13 +37,18 @@ export class FakeChrome {
     if (method === 'Runtime.evaluate') return { result: { value: true } };
     return {};
   }
+  // 不应答的那一次，现在答。
+  reply(method, result) { this.#write({ ...this.#owed.get(method), result }); }
   page(url) {
     const targetId = `t${++this.#tabs}`;
     this.emit('Target.targetCreated', { targetInfo: { targetId, type: 'page', url, title: url } });
     return targetId;
   }
   emit(method, params, sessionId) { this.#write({ method, params, sessionId }); }
-  frame(data, session = 's-t1') { this.emit('Page.screencastFrame', { data: Buffer.from(data).toString('base64'), sessionId: 7 }, session); }
+  // `size`：这一帧是多大的视口出的，不写就是现在的。
+  frame(data, session = 's-t1', { width, height } = this.of('Emulation.setDeviceMetricsOverride').at(-1).params) {
+    this.emit('Page.screencastFrame', { data: Buffer.from(data).toString('base64'), sessionId: 7, metadata: { deviceWidth: width, deviceHeight: height } }, session);
+  }
   of(method) { return this.asked.filter(each => each.method === method); }
   async close(graceful) { this.closed++; graceful?.().catch(() => {}); this.exit(); }
 }

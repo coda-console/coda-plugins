@@ -1,0 +1,283 @@
+// 视图对着真 Chrome 跑通：机器上有 Chrome 才跑。
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { open, skip, sleep, until } from './stage.mjs';
+
+if (skip) console.log(`跳过视图的真浏览器测试：${skip}`);
+const box = (id, top, rest = '') => `id=${id} style="position:absolute;left:20px;top:${top}px;width:200px;height:40px;${rest}"`;
+const PAGES = {
+  '/': `<title>首页</title><body style="margin:0;height:4000px" onscroll="clearTimeout(window.t);t=setTimeout(()=>document.title='滚到'+(scrollY>200),100)">
+    <input ${box('name', 20)} oninput="document.title=this.value">
+    <button ${box('out', 80)} onclick="document.title='点了'">点</button>
+    <select ${box('one', 140)} onchange="document.title='选了'+this.value"><option>甲</option><optgroup label=组><option>乙</option><option disabled>丙</option></optgroup></select>
+    <select ${box('none', 200)} onchange="document.title='不该'"><option disabled>空</option></select>
+    <button ${box('ask', 260)} onclick="document.title='答'+prompt('名字？','甲')">问</button>
+    <a ${box('link', 320)} href="/second" target=_blank>新窗口</a>
+    <input ${box('file', 380)} type=file><a ${box('save', 440)} href="/file.zip" download>下载</a>
+    <input ${box('low', 560)} oninput="document.title=this.getBoundingClientRect().bottom<=innerHeight?'看得见':'看不见'">`,
+  '/keys': '<title>键</title><input id=i value=要剪的字 onfocus="this.select()" onkeydown="if(event.ctrlKey&&event.key===`x`)document.title=`剪了`" style="position:absolute;left:20px;top:20px;width:200px;height:40px">',
+  '/menu': '<title>左上角</title><meta name=viewport content="width=device-width"><button onclick="document.title=`菜单开了`" style="position:absolute;left:0;top:20px;width:44px;height:44px">≡</button>',
+  '/second': '<title>第二页</title><p id=p style="font-size:30px">选中这句话</p><script>onclick=()=>{getSelection().selectAllChildren(p);document.title="选好"}</script>',
+};
+let stage;
+before(async () => { if (!skip) stage = await open({ pages: PAGES }); });
+after(() => stage?.close());
+const phone = async options => { const page = await stage.view(options); await page.until('连上', 'document.getElementById("over")?.hidden'); return page; };
+// 第一张画面画出来之前不收点按；画布没画过时宽 300。
+const loaded = async (page, path, title) => { await page.goto(path); await page.titled(title); await page.until('画出来', 'document.getElementById("picture").width !== 300'); await sleep(300); };
+
+test('手机：打开网页、滑动、点输入框弹键盘、中文、键盘遮住的看得见、离开收起', { skip }, async () => {
+  const page = await phone(), typing = '!!document.querySelector(".typing")';
+  await loaded(page, '/', '首页');
+  assert.equal(await page.run('document.getElementById("where").textContent'), new URL(stage.base).host);
+  await page.inPage(60, 40);
+  await page.until('键盘弹起', typing);
+  await page.compose(['ni', 'nihao'], '你好');
+  await page.titled('你好');
+  await page.press('[data-latch=shift]');
+  await page.press('[data-key=ArrowLeft]');
+  await page.key('Backspace', { code: '', keyCode: 8 });
+  await page.titled('你');
+  await page.inPage(60, 100);
+  await page.titled('点了');
+  await page.until('键盘收起', `!${typing}`);
+  // 靠下的输入框：键盘弹起后视口变矮，它要被滚进来。
+  await page.inPage(60, 580);
+  await page.until('键盘弹起', typing);
+  await page.size(402, 400);
+  await sleep(700);
+  await page.ask('Input.insertText', { text: 'a' });
+  await page.titled('看得见');
+  await page.run('document.getElementById("ime").blur()');
+  await page.size(402, 740);
+  await sleep(500);
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 500 }] });
+  for (let y = 480; y >= 100; y -= 20) { await page.ask('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 300, y }] }); await sleep(16); }
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.titled('滚到true');
+  await page.close();
+});
+
+test('下拉框、弹窗、新窗口、选文件、下载', { skip }, async () => {
+  const page = await phone(), sheet = '(document.querySelector(".sheet, .alert")?.textContent ?? "")', toast = text => page.until(`提示「${text}」`, `!document.getElementById("toast").hidden && document.getElementById("toast").textContent === ${JSON.stringify(text)}`);
+  await loaded(page, '/', '首页');
+  await page.inPage(60, 160);
+  await page.until('选项', `${sheet}.includes('乙')`);
+  assert.deepEqual(await page.run('[...document.querySelectorAll("[role=radio]")].map(e => [e.textContent, e.disabled, e.ariaChecked])'), [['甲', false, 'true'], ['乙', false, 'false'], ['丙', true, 'false']]);
+  await page.press('乙');
+  await page.titled('选了乙');
+  await page.inPage(60, 220);
+  await page.until('没有可选的', `${sheet}.includes('没有可以选的')`);
+  await page.press('关闭');
+  await page.until('关了', `!${sheet}`);
+  await page.inPage(60, 280);
+  await page.until('弹窗', `${sheet}.includes('名字？')`);
+  await page.run('document.querySelector(".alert input").value = "乙"');
+  await page.press('好');
+  await page.titled('答乙');
+  await page.inPage(60, 400);
+  await toast('暂不支持选择文件');
+  await page.inPage(60, 460);
+  await toast('暂不支持下载');
+  await page.inPage(60, 340);
+  await page.titled('第二页');
+  assert.equal(await page.run('document.getElementById("count").textContent'), '2');
+  await page.press('#tabs');
+  await page.press('关闭「第二页」');
+  await page.titled('答乙');
+  await page.close();
+});
+
+test('断线自己重连，网页还在；被接管停下，点了才拿回来', { skip }, async () => {
+  const page = await phone({ as: '我的 iPhone' });
+  await loaded(page, '/second', '第二页');
+  stage.offline = true;
+  await page.until('正在重连', 'document.getElementById("over").textContent.includes("正在重新连接")');
+  await sleep(700);
+  stage.offline = false;
+  await page.run('dispatchEvent(new Event("online"))');
+  await page.until('重新连上', 'document.getElementById("over").hidden');
+  await page.titled('第二页');
+  const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
+  await page.until('被接管', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
+  await sleep(800);
+  assert.equal(await other.over(), '');
+  await page.press('重新连接');
+  await page.until('拿回来', 'document.getElementById("over").hidden');
+  await other.until('那边停下', 'document.getElementById("over").textContent.includes("已被「我的 iPhone」接管")');
+  stage.kill();
+  await page.until('意外退出', 'document.getElementById("over").textContent.includes("浏览器意外退出了")');
+  await page.press('重新打开');
+  await page.titled('第二页', 10_000);
+  await other.close();
+  await page.close();
+});
+
+test('Mac：打字、复制所选、右键菜单、快捷键、工具栏、改窗口大小', { skip }, async () => {
+  const page = await phone({ platform: 'mac', width: 1000, height: 700 }), META = 4;
+  await loaded(page, '/', '首页');
+  await page.inPage(60, 40);
+  await sleep(200);
+  await page.key('a', { text: 'a' });
+  await page.compose(['zhong'], '中');
+  await page.titled('a中');
+  await page.run(`(() => { const data = new DataTransfer(); data.setData('text/plain', '贴'); document.getElementById('ime').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, cancelable: true })); })()`);
+  await page.titled('a中贴');
+  await page.key('t', { modifiers: META });
+  await page.until('在改网址', 'document.activeElement.id === "url"');
+  await page.until('两个标签', 'said.toolbar.find(each => each.id === "tabs").label === "标签页（2）"');
+  await page.run(`(() => { document.getElementById('url').value = '${stage.base}/second'; document.getElementById('address').requestSubmit(); })()`);
+  await page.titled('第二页');
+  await sleep(300);
+  await page.inPage(60, 60);
+  await page.titled('选好');
+  await page.key('c', { modifiers: META });
+  await page.until('复制到了', 'said.copied[0] === "选中这句话"');
+  const [x, y] = [200, 200];
+  for (const type of ['mousePressed', 'mouseReleased']) await page.ask('Input.dispatchMouseEvent', { type, x, y, button: 'right', buttons: 2, clickCount: 1 });
+  assert.deepEqual(await page.run('[...document.querySelectorAll(".menu button")].map(e => e.textContent)'), ['返回', '重新载入', '复制所选文字', '粘贴']);
+  await page.until('能复制', '!document.querySelectorAll(".menu button")[2].disabled');
+  await page.press('复制所选文字');
+  await page.until('又复制了', 'said.copied.length === 2');
+  await page.key('w', { modifiers: META });
+  await page.titled('a中贴');
+  for (let width = 990; width >= 800; width -= 10) { await page.size(width, 700); await sleep(16); }
+  await page.until('画面跟着变', 'document.getElementById("picture").getBoundingClientRect().width === 800');
+  await page.run('emit("toolbar", { id: "more" })');
+  await page.press('关闭浏览器');
+  await page.until('关了', 'document.getElementById("over").textContent.includes("浏览器已关闭")', 10_000);
+  await page.close();
+});
+
+// 让视图的一类请求照 `how` 走：'fail' 发不出去，'wait' 等到 `window.pass()`；null 照常。
+const meddle = (page, find, how) => page.run(`(() => { window.real ??= window.fetch; const held = new Promise(resolve => { window.pass = resolve; });
+  window.fetch = ${how === null ? 'real' : `async (url, options) => { if ((url + (options?.body ?? '')).includes(${JSON.stringify(find)})) { ${how === 'fail' ? "throw new TypeError('断了')" : 'await held'}; } return real(url, options); }`}; })()`);
+
+test('弹窗：答复没送到就留着，字还在，能再答；待答时标签页与更多不可用', { skip }, async () => {
+  const page = await phone({ platform: 'mac', width: 900, height: 700 }), tool = id => page.run(`said.toolbar.find(each => each.id === "${id}").enabled`);
+  await loaded(page, '/', '首页');
+  await page.inPage(60, 280);
+  await page.until('弹窗', '!!document.querySelector(".alert input")');
+  assert.deepEqual([await tool('tabs'), await tool('more'), await tool('reload')], [false, false, true]);
+  await page.run('emit("toolbar", { id: "more" })');
+  await page.run('document.querySelector(".alert input").value = "乙"');
+  await meddle(page, '"dialog"', 'fail');
+  await page.press('好');
+  await sleep(200);
+  assert.equal(await page.run('document.querySelector(".alert input").value'), '乙');
+  // 断线再连上，还是那个弹窗、那些字。
+  stage.offline = true;
+  await page.until('正在重连', 'document.getElementById("over").textContent.includes("正在重新连接")');
+  stage.offline = false;
+  await meddle(page, '', null);
+  await page.until('重新连上', 'document.getElementById("over").hidden');
+  assert.equal(await page.run('document.querySelector(".alert input").value'), '乙');
+  await page.press('好');
+  await page.titled('答乙');
+  await page.until('撤了', '!document.querySelector(".alert")');
+  assert.deepEqual([await tool('tabs'), await tool('more')], [true, true]);
+  await page.close();
+});
+
+test('新标签页还没接上就交了网址：等它，落在新的那页；没开成就说，不落在原来那页', { skip }, async () => {
+  const page = await phone({ platform: 'mac', width: 900, height: 700 });
+  const submit = () => page.run(`(() => { document.getElementById('url').value = '${stage.base}/second'; document.getElementById('address').requestSubmit(); })()`);
+  await loaded(page, '/keys', '键');
+  await meddle(page, 'new-tab', 'fail');
+  await page.key('t', { modifiers: 4 });
+  await submit();
+  await page.until('说了', 'document.getElementById("toast").textContent.includes("新标签页没有打开")');
+  await sleep(300);
+  await page.titled('键');
+  await meddle(page, 'new-tab', 'wait');
+  await page.key('t', { modifiers: 4 });
+  await submit();
+  await sleep(400);
+  await page.titled('键');
+  await page.run('pass()');
+  await page.titled('第二页');
+  // 另连一次，看各标签页真正的网址。
+  const { tabs, active } = await stage.service('/connect', { viewport: { width: 400, height: 600, dpr: 2, mobile: false } });
+  assert.equal(tabs.find(tab => tab.id === active).url, `${stage.base}/second`);
+  assert.ok(tabs.some(tab => tab.url === `${stage.base}/keys`));
+  await page.close();
+});
+
+test('⌘X：写进本机剪贴板了才剪', { skip }, async () => {
+  const page = await phone({ platform: 'mac', width: 900, height: 700 });
+  await loaded(page, '/keys', '键');
+  await page.inPage(60, 40);
+  await sleep(300);
+  await page.run('window.copy = coda.copy; coda.copy = async () => { throw new Error("写不进去"); }');
+  await page.key('x', { modifiers: 4 });
+  await page.until('说了', 'document.getElementById("toast").textContent === "写不进去"');
+  await sleep(300);
+  await page.titled('键');
+  await page.run('coda.copy = window.copy');
+  await page.key('x', { modifiers: 4 });
+  await page.titled('剪了');
+  assert.deepEqual(await page.run('said.copied'), ['要剪的字']);
+  await page.close();
+});
+
+test('手机：左边缘的按钮点得到；切电脑版后，新画面出来之前不收点按', { skip }, async () => {
+  const page = await phone(), sent = () => page.run('window.touches');
+  await loaded(page, '/menu', '左上角');
+  await page.inPage(8, 42);
+  await page.titled('菜单开了');
+  await page.run(`(() => { const real = window.fetch; window.touches = 0; window.fetch = (url, options) => { if (String(options?.body).includes('"touch"')) touches++; return real(url, options); };
+    const decode = window.createImageBitmap; const held = new Promise(resolve => { window.show = resolve; }); window.createImageBitmap = async (...given) => { await held; return decode(...given); }; })()`);
+  await page.press('#more');
+  await page.press('电脑版网页');
+  await page.run('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))');
+  await sleep(600);
+  await page.inPage(100, 300);
+  await sleep(200);
+  assert.equal(await sent(), 0);
+  await page.run('show()');
+  await page.until('新画面', 'document.getElementById("picture").width === 2560');
+  await page.inPage(100, 300);
+  await until('收了', sent);
+  await page.press('#more');
+  await page.press('电脑版网页');
+  await page.until('换回来', 'document.getElementById("picture").width === 804');
+  await page.close();
+});
+
+test('断线时别人接管了：自动重连停下说是谁，不踢对方', { skip }, async () => {
+  const page = await phone({ as: '我的 iPhone' });
+  await meddle(page, '/connect', 'fail');
+  stage.offline = true;
+  await page.until('正在重连', 'document.getElementById("over").textContent.includes("正在重新连接")');
+  stage.offline = false;
+  const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
+  await meddle(page, '', null);
+  await page.run('dispatchEvent(new Event("online"))');
+  await page.until('说是谁', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
+  await sleep(500);
+  assert.equal(await other.over(), '');
+  await page.press('重新连接');
+  await page.until('拿回来', 'document.getElementById("over").hidden');
+  await other.close();
+  await page.close();
+});
+
+test('页面一开始是隐藏的：头一次看得见算用户打开，可以接管；以后回来才是自动重连', { skip }, async () => {
+  const page = await phone({ as: '我的 iPhone' }), show = on => page.run(`window.hide = ${!on}; document.dispatchEvent(new Event('visibilitychange'))`);
+  await page.ask('Page.enable');
+  await page.ask('Page.addScriptToEvaluateOnNewDocument', { source: 'window.hide = true; Object.defineProperty(document, "hidden", { get: () => window.hide });' });
+  await page.ask('Page.reload');
+  await page.until('重新载入', 'window.hide === true && document.readyState === "complete"');
+  const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
+  await show(true);
+  await other.until('被接管', 'document.getElementById("over").textContent.includes("已被「我的 iPhone」接管")');
+  await page.until('连上', '!document.getElementById("where").disabled');
+  await show(false);
+  await other.press('重新连接');
+  await other.until('拿回去', 'document.getElementById("over").hidden');
+  await show(true);
+  await page.until('说是谁', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
+  assert.equal(await other.over(), '');
+  await other.close();
+  await page.close();
+});

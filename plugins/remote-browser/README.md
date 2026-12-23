@@ -6,12 +6,35 @@
 
 ## 怎么用
 
-- **一台机器一个浏览器，同一时间一个连接。** 新连接直接接管旧的，旧的那边会看到是谁接管的。
+- **一台机器一个浏览器，同一时间一个连接。** 在别处打开就直接接管旧的，旧的那边会看到是谁接管的；自动重连不接管。
 - **断开后保留 10 分钟**（可改）。期间回来网页还在原处；到点正常关闭，下次连接重新打开关闭前的各标签页。Chrome 自己退出时不自动重启，再连接会重新打开。
 - **地址栏**只打开 `http` 与 `https`。没写协议的补 `https`；明显不是网址的用谷歌搜索；`file:`、`chrome:`、`javascript:` 等一律拒绝，网页自己也跳不过去。
 - **下拉框、弹窗**由客户端显示。下载一律取消，文件选择会被拦下，都有提示。
 - **登录状态**留在这台机器的资料目录里（只有本人可读）。「清除数据」关闭浏览器并删掉整个目录。
 - **只给机主自己与同空间的设备**，访客与好友一律拒绝。
+
+## 界面
+
+页面是 `view/browser.html`，由 `view/page.html` 与 `view/src/` 拼成，改完跑 `node view/build.mjs`；测试用 `--check` 核对产物没有过期。
+
+**iPhone**：直接点、滑、双指缩放。底部两行：地址栏（点开改网址），后退、前进、键盘、标签页、更多。点到网页里能打字的地方，键盘自己弹出，离开就收起；中文选定后才发出去。键盘上方一排是 esc、tab、⌃、⌥、⇧ 与方向键，修饰键点一下管下一个键。键盘弹起时网页跟着变矮，正在输入的位置会滚到看得见的地方。
+
+**Mac**：开在独立窗口。后退、前进、重新载入、标签页、更多在窗口工具栏，地址栏在页顶。鼠标、滚轮、触控板、键盘直接操作网页。
+
+| 按键 | 做什么 |
+| --- | --- |
+| ⌘C、⌘X、⌘V | 复制、剪切所选文字到这台 Mac（没取到字或没写进剪贴板就不剪），把这台 Mac 剪贴板里的字粘贴进网页 |
+| ⌘[、⌘] | 后退、前进 |
+| ⌘L、⌘R、⌘T、⌘W | 改网址、重新载入、新标签页、关标签页（关掉最后一个会留下一个空白页） |
+| ⌘A、⌘Z、⌘B、⌘I、⌘U、⌘K，⌘ 或 ⌥ 加方向键 | 换成 Linux 上的同一件事发给网页 |
+
+- 右键是自己的菜单：返回、重新载入、复制所选文字、粘贴，右键本身不发给网页。
+- ⌘Q、⌘H、⌘M、⌘, 等由 Coda 或系统先收走，到不了网页。
+- 密码框里的字复制不出来，与普通浏览器一样。只有文字能复制粘贴，图片与文件不行。
+
+**滑动不做本地预移动**：画面里不带滚动位置，网页固定的页头和内部滚动区会来回跳，所以滑动完全按远端的画面走，手感取决于网络延迟；画面左下角显示当前延迟。
+
+断网会自动重连（间隔从 0.5 秒加到 15 秒），25 秒没收到任何数据也当作断开。离开页面立即断开，回来自动重连。断开期间别的设备接管了，自动重连就停下，显示被谁接管，不会抢回来；要用就点「重新连接」。
 
 ## 要装什么
 
@@ -31,7 +54,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 
 ## 限制
 
-- 没有声音、上传、下载、右键菜单；日期、颜色这类网页控件弹出的选择面板看不见，日期可以直接打字。
+- 没有声音、上传、下载；网页自己的右键菜单用不了；日期、颜色这类网页控件弹出的选择面板看不见，日期可以直接打字。
 - 画面最多两倍像素。倍数在浏览器启动时按第一台连上的设备定（1 或 2），一直用到它关闭：中途改会让跨域 iframe 排错大小、点不准。
 - 打开着的新标签页只有当前那页有画面。
 
@@ -51,7 +74,9 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 
 ### `POST /connect`
 
-`{ viewport: { width, height, dpr, mobile }, quality? }` → `{ session, tabs, active, url, title }`。`width`、`height` 是 100–4096 的整数（CSS 像素）；`quality` 是 `auto`（默认）、`smooth`、`sharp`。浏览器没开就先开，要等一两秒。15 秒内没有读 `/view` 当作断开。`session` 只认发起连接的那台设备，断开就作废，重连再调 `/connect`。
+`{ viewport: { width, height, dpr, mobile }, quality?, page?, auto? }` → `{ session, tabs, active, url, title }`。`width`、`height` 是 100–4096 的整数（CSS 像素）；`quality` 是 `auto`（默认）、`smooth`、`sharp`。浏览器没开就先开，要等一两秒。15 秒内没有读 `/view` 当作断开。`session` 只认发起连接的那台设备，断开就作废，重连再调 `/connect`。
+
+有别的连接在用时直接接管。自动重连的带 `auto: true`：那时不接管，回 409 `taken` 与 `by`（谁在用），对方不受影响；没人在用照常连上。`page` 是这个页面自己取的一串字，受控端还没发觉断线时，靠它认出占着的是这个页面自己上一次的连接。
 
 ### `GET /view?session=`
 
@@ -65,7 +90,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 
 | `type` | 字段 |
 | --- | --- |
-| `viewport` | `width, height, dpr, mobile, desktop`：网页实际排版的视口；输入坐标与下拉框位置都按它的 CSS 像素 |
+| `viewport` | `width, height, dpr, mobile, desktop`：网页实际排版的视口，改一次说一次，没变也说，之后的画面都是它的；输入坐标与下拉框位置都按它的 CSS 像素 |
 | `tabs` | `tabs: [{ id, url, title, loading }], active`；空白页的 `url`、`title` 是空串 |
 | `page` | 当前标签页 `id, url, title, loading, back, forward` |
 | `focus` | `editable, input, mode`：焦点在不在可输入处；`input` 是输入框的 `type`、`textarea` 或 `richtext`，`mode` 是网页写的 `inputmode`，没有为 `null` |
@@ -93,9 +118,9 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 
 ### `POST /act?session=`
 
-`{ action, … }` → 200 `{}`（`goto` 回 `{ url }`）：
+`{ action, … }` → 200 `{}`（`goto` 回 `{ url }`，`new-tab` 回 `{ tab }`，`selection` 回 `{ text }`）：
 
-`goto { url }`、`back`、`forward`、`reload`、`stop`、`new-tab { url? }`、`switch-tab { tab }`、`close-tab { tab }`、`dialog { accept, text? }`、`select { id, indexes }`（`null` 是不选；选的项已被网页移除或禁用回 `select_gone`）、`viewport { viewport }`、`desktop { on }`、`quality { mode }`、`close`、`clear`。
+`goto { url, tab? }`（不写 `tab` 就是当前标签页）、`back`、`forward`、`reload`、`stop`、`new-tab { url? }`（能打开网页了才回答）、`switch-tab { tab }`、`close-tab { tab }`、`dialog { accept, text? }`、`select { id, indexes }`（`null` 是不选；选的项已被网页移除或禁用回 `select_gone`）、`selection`（选中的文字，没有选中或在密码框里是空串）、`viewport { viewport }`（手机视口变矮而焦点在可输入处时，把它滚进看得见的部分）、`desktop { on }`、`quality { mode }`、`close`、`clear`。
 
 ### 错误码
 
@@ -104,7 +129,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | 400 | `invalid_input`、`unknown_event`、`unknown_action`、`blocked_scheme` |
 | 403 | `forbidden`：不是机主的设备，或不是发起这次连接的那台 |
 | 404 | `not_found`、`tab_gone` |
-| 409 | `seq_stale`（已经收过）、`seq_gap`（前面缺一批），都带 `expected`；`view_open`、`dialog_gone`、`select_gone`、`page_opening` |
+| 409 | `seq_stale`（已经收过）、`seq_gap`（前面缺一批），都带 `expected`；`taken`（自动重连时有别人在用），带 `by`；`view_open`、`dialog_gone`、`select_gone`、`page_opening` |
 | 410 | `session_gone`：断开、被接管或浏览器关了 |
 | 413 | `too_large` |
 | 502 | `browser_error` |

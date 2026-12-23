@@ -63,6 +63,51 @@ test('新连接接管旧的：旧的收到是谁，流结束，会话作废', as
   assert.deepEqual(phone.events('taken'), [{ type: 'taken', by: '本机' }]);
 });
 
+test('自动重连：别人在用时不接管，对方不受影响；没人在用、占着的是自己上一次的，照常连上', async t => {
+  const { remote, page } = await opened(t), again = (caller, id) => client(remote, caller).ask('/connect', { viewport: VIEWPORT, auto: true, page: id });
+  page.leave();
+  await tick();
+  assert.equal((await again(PHONE, 'a')).status, 200);
+  assert.equal((await again(PHONE, 'a')).status, 200);
+  const other = client(remote, LOCAL);
+  assert.equal((await other.connect()).status, 200);
+  await other.view();
+  for (const [caller, id] of [[PHONE, 'a'], [LOCAL, 'b'], [LOCAL, undefined]]) {
+    const { status, body } = await again(caller, id);
+    assert.deepEqual([status, body.error.code, body.by], [409, 'taken', '本机']);
+  }
+  assert.deepEqual([other.events('taken'), other.ended, (await other.input([])).status], [[], false, 204]);
+});
+
+test('新标签页：接上了才回答编号，网址指定开在那里，原来那页不动', async t => {
+  let attach;
+  const { page, chrome } = await opened(t, { answers: { 'Target.attachToTarget': ({ targetId }) => targetId === 't2' ? null : { sessionId: `s-${targetId}` } } });
+  const made = page.act({ action: 'new-tab' }).then(answer => attach = answer);
+  await tick();
+  assert.equal(attach, undefined);
+  assert.equal((await page.act({ action: 'goto', tab: 't2', url: 'b.example' })).body.error.code, 'page_opening');
+  chrome.reply('Target.attachToTarget', { sessionId: 's-t2' });
+  assert.deepEqual((await made).body, { tab: 't2' });
+  await page.act({ action: 'switch-tab', tab: 't1' });
+  await page.act({ action: 'goto', tab: 't2', url: 'b.example' });
+  assert.deepEqual(chrome.of('Page.navigate').map(each => each.session), ['s-t2']);
+  assert.equal((await page.act({ action: 'goto', tab: 't9', url: 'b.example' })).body.error.code, 'tab_gone');
+});
+
+test('改视口：改一次说一次；旧视口的帧不给', async t => {
+  const { page, chrome } = await opened(t), told = page.events('viewport').length, view = { ...VIEWPORT, height: 500 };
+  for (let i = 0; i < 2; i++) await page.act({ action: 'viewport', viewport: view });
+  await tick();
+  assert.equal(page.events('viewport').length, told + 2);
+  await page.input([{ type: 'text', text: 'a' }], page.frames().at(-1).number);
+  chrome.frame('旧', 's-t1', VIEWPORT);
+  chrome.frame('新');
+  await tick();
+  const jpegs = page.frames().map(each => Buffer.from(each.jpeg).toString());
+  assert.deepEqual([jpegs.includes('旧'), jpegs.includes('新')], [false, true]);
+  assert.equal(chrome.of('Page.screencastFrameAck').length, 2);
+});
+
 test('断开后计时：回来还在原处，到点正常关闭，再连重新打开各标签页', async t => {
   const { remote, page, chromes, chrome, kept } = await opened(t);
   await page.act({ action: 'goto', url: 'a.example' });

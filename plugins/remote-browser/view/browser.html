@@ -1,29 +1,1273 @@
 <!doctype html>
+<!-- 由 view/build.mjs 从 view/page.html 与 view/src/*.mjs 拼成：改那些，再跑 node view/build.mjs。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>远程浏览器</title>
 <style>
-  html, body { height: 100%; margin: 0; }
-  body { display: flex; flex-direction: column; font: 15px -apple-system, sans-serif; background: Canvas; color: CanvasText; color-scheme: light dark; }
-  form { display: flex; gap: 6px; padding: 8px; }
-  form input { flex: 1; min-width: 0; font-size: 16px; }
-  #page { flex: 1; min-height: 0; width: 100%; touch-action: none; outline: none; user-select: none; -webkit-user-select: none; }
-  #note { padding: 6px 8px; }
-  #note:empty, [hidden] { display: none !important; }
+:root { color-scheme: light dark; --accent: light-dark(#007AFF, #0A84FF); --danger: light-dark(#D70015, #FF6961); --bg: light-dark(#F2F2F7, #000);
+  --bar: light-dark(#F9F9FB, #1C1C1E); --sheet: light-dark(#F2F2F7, #1C1C1E); --card: light-dark(#fff, #2C2C2E); --text: light-dark(#000, #fff);
+  --sub: light-dark(rgba(60,60,67,.72), rgba(235,235,245,.6)); --line: light-dark(rgba(60,60,67,.18), rgba(235,235,245,.16));
+  --fill: light-dark(rgba(118,118,128,.14), rgba(118,118,128,.28)); --picked: light-dark(#fff, #636366); --keys: light-dark(#D1D3D9, #2B2B2D); --key: light-dark(#fff, #6B6B6E);
+  --left: env(safe-area-inset-left, 0px); --right: env(safe-area-inset-right, 0px);
+  /* 键盘盖住底部时，那一截安全区也在键盘下面。 */
+  --bottom: max(0px, env(safe-area-inset-bottom, 0px) - (100vh - var(--coda-visible-height, 100vh))); }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 0; background: var(--bg); color: var(--text); }
+body { font: 16px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: block; flex: none; }
+
+/* 可见的那一块（扣掉键盘）由 Coda 给；不在 Coda 里开时就是整个窗口。 */
+#app { position: absolute; left: 0; right: 0; top: var(--coda-visible-top, 0px); height: var(--coda-visible-height, 100vh); display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+#stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
+#picture { position: absolute; left: 0; top: 0; display: block; touch-action: none; }
+.pulse { position: absolute; z-index: 1; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%; border: 2px solid var(--accent); pointer-events: none; animation: pulse .45s ease-out forwards; }
+@keyframes pulse { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.3); opacity: 0; } }
+#latency { position: absolute; z-index: 2; left: max(10px, var(--left)); bottom: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px 4px 8px; border-radius: 99px;
+  background: rgba(0,0,0,.6); color: #fff; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; pointer-events: none; }
+#latency i { width: 7px; height: 7px; border-radius: 50%; background: #30D158; }
+#latency.fair i { background: #FFD60A; }
+#latency.slow i { background: #FF453A; }
+#toast { position: absolute; z-index: 5; left: 50%; top: 12px; transform: translateX(-50%); max-width: calc(100% - 32px); padding: 9px 15px; border-radius: 18px; background: rgba(30,30,32,.92); color: #fff;
+  font-size: 14px; text-align: center; overflow-wrap: anywhere; pointer-events: none; }
+#composing { position: absolute; z-index: 3; max-width: calc(100% - 20px); padding: 4px 10px; border-radius: 8px; background: var(--card); color: var(--text); font-size: 16px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; box-shadow: 0 1px 8px rgba(0,0,0,.25); pointer-events: none; }
+.ios #composing { bottom: 8px; left: 50%; transform: translateX(-50%); }
+#ime { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; caret-color: transparent; pointer-events: none; }
+
+/* 地址栏与工具 */
+#dock { flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, var(--bottom)) max(12px, var(--left)); }
+#address { display: flex; align-items: center; gap: 8px; height: 44px; }
+#address .field { flex: 1; min-width: 0; height: 44px; display: flex; align-items: center; border-radius: 12px; background: var(--fill); }
+#where { flex: 1; min-width: 0; height: 44px; padding-left: 44px; display: flex; gap: 6px; align-items: center; justify-content: center; font-size: 15px; }
+#where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#where svg { width: 14px; height: 14px; color: var(--sub); }
+#where.empty { color: var(--sub); }
+#where.open svg { color: var(--danger); }
+#reload { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
+#reload svg { width: 19px; height: 19px; }
+#url { flex: 1; min-width: 0; height: 44px; border: 0; background: none; padding: 0 13px; font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
+#url::placeholder { color: var(--sub); }
+#cancel { height: 44px; min-width: 44px; padding: 0 4px; color: var(--accent); flex: none; }
+#tools { display: flex; justify-content: space-between; margin-top: 2px; }
+#tools button { width: 52px; height: 44px; display: grid; place-items: center; color: var(--accent); position: relative; }
+#count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; font-weight: 600; }
+#dock button:disabled { opacity: .35; }
+.addressing #tools { display: none; }
+.typing #dock { display: none; }
+#keys { display: none; flex: none; background: var(--keys); padding-left: var(--left); padding-right: var(--right); }
+.typing #keys { display: flex; }
+#keys button { flex: 1 1 0; min-width: 0; height: 48px; padding: 6px 2px; font-size: 15px; }
+#keys button span { display: grid; place-items: center; height: 36px; border-radius: 7px; background: var(--key); box-shadow: 0 1px 0 rgba(0,0,0,.2); }
+#keys button[aria-pressed="true"] span { background: var(--accent); color: #fff; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .ios #dock { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
+  .ios.typing #dock { display: none; }
+  .ios #address { flex: 1; min-width: 0; }
+  .ios #tools { margin: 0; gap: 2px; }
+}
+
+/* Mac：后退、前进、重新载入、标签页与更多在窗口的工具栏上，这里只有地址栏。 */
+.mac #dock { order: -1; border-top: 0; border-bottom: .5px solid var(--line); padding: 6px 12px; }
+.mac #tools, .mac #reload, .mac #cancel, .mac #keys { display: none; }
+.mac #address { height: 30px; max-width: 720px; margin: 0 auto; }
+.mac #address .field { height: 30px; border-radius: 8px; }
+.mac #where { height: 30px; padding: 0 12px; font-size: 13px; }
+.mac #where svg { width: 12px; height: 12px; }
+.mac #url { height: 30px; font-size: 13px; }
+.mac { font-size: 14px; }
+
+/* 浮层 */
+.mask { position: absolute; inset: 0; z-index: 10; background: rgba(0,0,0,.34); display: flex; align-items: flex-end; justify-content: center; }
+.mask.center { align-items: center; }
+.sheet { width: 100%; max-width: 520px; max-height: 82%; display: flex; flex-direction: column; background: var(--sheet); border-radius: 14px 14px 0 0; outline: none; }
+.sheet::before { content: ""; flex: none; width: 36px; height: 5px; border-radius: 3px; background: var(--line); margin: 8px auto 0; }
+.sheet header { flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; min-height: 44px; padding: 0 16px; }
+.sheet h2 { grid-column: 2; font-size: 17px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.sheet header button { min-height: 44px; min-width: 44px; color: var(--accent); justify-self: start; }
+.sheet header button:last-child { justify-self: end; font-weight: 600; }
+.sheet .body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px max(16px, var(--right)) calc(14px + var(--bottom)) max(16px, var(--left)); }
+.list { background: var(--card); border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+.list > * { width: 100%; min-height: 48px; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; border-bottom: .5px solid var(--line); }
+.list > *:last-child { border-bottom: 0; }
+.list > .tab { padding: 0 4px 0 0; gap: 0; }
+.list .go { flex: 1; min-width: 0; min-height: 52px; padding: 7px 8px 7px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; }
+.list .name { min-width: 0; overflow-wrap: anywhere; }
+.list .go .name, .list .go small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list small { display: block; color: var(--sub); font-size: 13px; }
+.list .group { min-height: 32px; padding: 6px 16px; color: var(--sub); font-size: 13px; }
+.list button:disabled { color: var(--sub); opacity: .6; }
+.list svg { width: 20px; height: 20px; color: var(--accent); }
+.close { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
+.list .close svg { width: 16px; height: 16px; color: var(--sub); }
+.tint { color: var(--accent); }
+.red { color: var(--danger); }
+.none { margin: 0 0 14px; color: var(--sub); text-align: center; }
+.switch { width: 51px; height: 31px; border-radius: 16px; background: var(--fill); position: relative; flex: none; transition: background .2s; }
+.switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.2); transition: left .2s; }
+[aria-checked="true"] .switch { background: #34C759; }
+[aria-checked="true"] .switch::after { left: 22px; }
+.segments { display: flex; position: relative; margin: -8px 0; }
+.segments::before { content: ""; position: absolute; inset: 5px 0; border-radius: 9px; background: var(--fill); }
+.segments button { position: relative; min-width: 56px; height: 44px; font-size: 14px; }
+.segments button span { position: relative; }
+.segments [aria-checked="true"] { font-weight: 600; }
+.segments [aria-checked="true"]::before { content: ""; position: absolute; inset: 7px 2px; border-radius: 7px; background: var(--picked); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+.alert { width: 270px; max-width: calc(100% - 32px); max-height: calc(100% - 24px); display: flex; flex-direction: column; background: var(--card); border-radius: 14px; text-align: center; overflow: hidden; outline: none; }
+.alert .say { padding: 18px 16px 16px; overflow: auto; min-height: 0; }
+.alert b { font-size: 16px; font-weight: 600; display: block; margin-bottom: 5px; overflow-wrap: anywhere; }
+.alert p { margin: 0; font-size: 14px; overflow-wrap: anywhere; white-space: pre-line; }
+.alert input { width: 100%; height: 44px; margin-top: 12px; padding: 0 10px; border: .5px solid var(--line); border-radius: 8px; background: var(--fill); font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
+.alert input:focus { border-color: var(--accent); }
+.alert footer { flex: none; display: flex; border-top: .5px solid var(--line); }
+.alert footer button { flex: 1; min-height: 46px; color: var(--accent); font-size: 17px; }
+.alert footer button + button { border-left: .5px solid var(--line); font-weight: 600; }
+.alert footer .red { color: var(--danger); }
+/* Mac 上清单是贴着来处的小面板，弹窗照旧居中。 */
+.mac .mask:not(.center) { background: none; align-items: flex-start; justify-content: flex-end; }
+.mac .sheet { position: absolute; top: 8px; right: 12px; width: 320px; max-height: calc(100% - 20px); border-radius: 12px; border: .5px solid var(--line); box-shadow: 0 8px 30px rgba(0,0,0,.28); }
+.mac .sheet::before { display: none; }
+.mac .sheet h2 { font-size: 14px; }
+.mac .sheet .body { padding: 2px 12px 2px; }
+.mac .list { margin-bottom: 10px; border-radius: 9px; }
+.mac .list > * { min-height: 36px; padding: 6px 12px; }
+.mac .list > .tab { padding: 0; }
+.mac .list .go { min-height: 40px; padding: 5px 4px 5px 12px; }
+.mac .list small { font-size: 12px; }
+.mac .list button:hover:not(:disabled), .mac .menu button:hover:not(:disabled) { background: var(--fill); }
+.mac .menu { position: absolute; min-width: 168px; padding: 5px; border-radius: 9px; background: var(--card); border: .5px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.26); font-size: 13px; }
+.menu button { display: block; width: 100%; min-height: 28px; padding: 4px 10px; border-radius: 5px; text-align: left; }
+.menu button:disabled { opacity: .4; }
+.menu hr { border: 0; border-top: .5px solid var(--line); margin: 5px 10px; }
+
+/* 连接的状态：只有这一层变，布局不动。 */
+#over { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; background: #000; color: #fff; text-align: center;
+  padding: 20px max(24px, var(--right)) 20px max(24px, var(--left)); touch-action: none; }
+#over.dim { background: rgba(0,0,0,.5); }
+#over b { font-size: 16px; font-weight: 600; max-width: 420px; overflow-wrap: anywhere; }
+#over p { margin: 0; max-width: 360px; font-size: 14px; line-height: 1.5; color: rgba(255,255,255,.74); overflow-wrap: anywhere; }
+#over button { margin-top: 6px; min-height: 44px; padding: 0 22px; border-radius: 99px; background: #0A84FF; color: #fff; font-weight: 600; font-size: 15px; }
+#over .warn { width: 26px; height: 26px; color: #FF9F0A; }
+.spin { width: 22px; height: 22px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.capsule { display: inline-flex; gap: 9px; align-items: center; background: rgba(30,30,32,.9); border-radius: 99px; padding: 9px 15px; font-size: 14px; }
+.capsule .spin { width: 15px; height: 15px; border-width: 2px; }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
 </style>
 </head>
 <body>
-<form id="bar">
-  <button type="button" data-act="back" aria-label="后退">‹</button>
-  <button type="button" data-act="forward" aria-label="前进">›</button>
-  <button type="button" data-act="reload" aria-label="重新载入">↻</button>
-  <input id="url" type="text" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="输入网址或搜索" aria-label="网址">
-</form>
-<div id="note" role="status"></div>
-<canvas id="page" tabindex="0"></canvas>
-<form id="typing" hidden><input id="text" type="text" placeholder="输入文字，回车送出" aria-label="输入文字"></form>
-<script type="module" src="browser.mjs"></script>
+<div id="app">
+  <main id="stage">
+    <canvas id="picture" role="img" aria-label="网页画面"></canvas>
+    <div id="latency" hidden><i></i><span id="delay"></span></div>
+    <div id="composing" hidden></div>
+    <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="在网页里输入"></textarea>
+    <div id="toast" role="status" hidden></div>
+    <section id="over" aria-live="polite" hidden></section>
+  </main>
+  <div id="keys" role="toolbar" aria-label="按键">
+    <button data-key="Escape"><span>esc</span></button><button data-key="Tab"><span>tab</span></button>
+    <button data-latch="ctrl" aria-label="Control" aria-pressed="false"><span>⌃</span></button><button data-latch="alt" aria-label="Option" aria-pressed="false"><span>⌥</span></button><button data-latch="shift" aria-label="Shift" aria-pressed="false"><span>⇧</span></button>
+    <button data-key="ArrowLeft" aria-label="左"><span>←</span></button><button data-key="ArrowUp" aria-label="上"><span>↑</span></button><button data-key="ArrowDown" aria-label="下"><span>↓</span></button><button data-key="ArrowRight" aria-label="右"><span>→</span></button>
+  </div>
+  <nav id="dock" aria-label="浏览器">
+    <form id="address">
+      <div class="field">
+        <button type="button" id="where"></button>
+        <input id="url" type="text" inputmode="url" enterkeyhint="go" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="输入网址或搜索" aria-label="网址" hidden>
+        <button type="button" id="reload"></button>
+      </div>
+      <button type="button" id="cancel" hidden>取消</button>
+    </form>
+    <div id="tools">
+      <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+      <button id="forward" aria-label="前进"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+      <button id="keyboard" aria-label="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9"/></svg></button>
+      <button id="tabs" aria-label="标签页"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/></svg><span id="count"></span></button>
+      <button id="more" aria-label="更多"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h.01M12 12h.01M16 12h.01"/></svg></button>
+    </div>
+  </nav>
+</div>
+<script>
+"use strict";
+// pointer.mjs
+const __pointer_mjs = (() => {
+// 手指、鼠标与滚轮变成输入事件。`at(clientX, clientY)` 换算成网页坐标。
+const EDGE = 24;           // 从左边缘起手又横着滑的是返回手势
+const TAP_MOVE = 10, TAP_TIME = 500;
+const LINE = 16;
+const BUTTONS = ['left', 'middle', 'right'];
+const modifiers = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+
+class Touch {
+  #send; #at; #down = new Map(); #ids = 0; #first = null; #edge = null;
+  constructor(send, at) { this.#send = send; this.#at = at; }
+  #tell(phase) { this.#send({ type: 'touch', phase, points: [...this.#down.values()] }); }
+
+  down({ pointerId, clientX, clientY, timeStamp }) {
+    this.#edge = !this.#down.size && clientX < EDGE ? { clientX, clientY } : null;
+    this.#first = this.#down.size ? null : { clientX, clientY, timeStamp };
+    this.#down.set(pointerId, { id: ++this.#ids % 1000, ...this.#at(clientX, clientY) });
+    this.#tell('start');
+  }
+  move({ pointerId, clientX, clientY }) {
+    const finger = this.#down.get(pointerId);
+    if (!finger) return;
+    if (this.#edge) {
+      const across = Math.abs(clientX - this.#edge.clientX), along = Math.abs(clientY - this.#edge.clientY);
+      if (Math.max(across, along) > TAP_MOVE) {
+        if (across > along) return this.cancel();
+        this.#edge = null;
+      }
+    }
+    if (this.#first && Math.hypot(clientX - this.#first.clientX, clientY - this.#first.clientY) > TAP_MOVE) this.#first = null;
+    this.#down.set(pointerId, { id: finger.id, ...this.#at(clientX, clientY) });
+    this.#tell('move');
+  }
+  // 抬起；回答这一下是不是点按。
+  up({ pointerId, timeStamp }) {
+    if (!this.#down.delete(pointerId)) return false;
+    this.#tell('end');
+    return !!this.#first && timeStamp - this.#first.timeStamp < TAP_TIME;
+  }
+  cancel() {
+    if (!this.#down.size) return;
+    this.#down.clear();
+    this.#tell('cancel');
+  }
+}
+
+class Mouse {
+  #send; #at; #held = new Set(); #last = { x: 0, y: 0 };
+  constructor(send, at) { this.#send = send; this.#at = at; }
+  get holding() { return this.#held.size > 0; }
+  #tell(phase, button, clicks, event) {
+    const buttons = [...this.#held].reduce((sum, each) => sum + [1, 4, 2][BUTTONS.indexOf(each)], 0);
+    this.#send({ type: 'mouse', phase, ...this.#last, button, buttons, clicks, modifiers: event ? modifiers(event) : 0 });
+  }
+  move(event) {
+    this.#last = this.#at(event.clientX, event.clientY);
+    this.#tell('move', this.#held.values().next().value ?? 'none', 0, event);
+  }
+  down(event) {
+    const button = BUTTONS[event.button];
+    this.#last = this.#at(event.clientX, event.clientY);
+    this.#held.add(button);
+    this.#tell('down', button, Math.min(Math.max(event.detail, 1), 3), event);
+  }
+  up(event) {
+    const button = BUTTONS[event.button];
+    if (!this.#held.delete(button)) return;
+    this.#last = this.#at(event.clientX, event.clientY);
+    this.#tell('up', button, Math.min(Math.max(event.detail, 1), 3), event);
+  }
+  release() {
+    for (const button of [...this.#held]) { this.#held.delete(button); this.#tell('up', button, 1); }
+  }
+  wheel(event, height) {
+    const unit = event.deltaMode === 1 ? LINE : event.deltaMode === 2 ? height : 1;
+    this.#send({ type: 'wheel', ...this.#at(event.clientX, event.clientY), dx: event.deltaX * unit, dy: event.deltaY * unit, modifiers: modifiers(event) });
+  }
+}
+
+return { EDGE, Mouse, TAP_MOVE, TAP_TIME, Touch, modifiers };
+})();
+
+// keys.mjs
+const __keys_mjs = (() => {
+// 按键变成输入事件：实体键盘（Mac 的、iPad 外接的），和 iPhone 屏幕键盘上方那一排，那排的修饰键按下后管到下一个键。
+const { modifiers } = __pointer_mjs;
+const ALT = 1, CTRL = 2, META = 4, SHIFT = 8;
+const LATCHES = { ctrl: CTRL, alt: ALT, shift: SHIFT };
+const MODIFIER_KEYS = ['Alt', 'Control', 'Meta', 'Shift', 'CapsLock', 'Fn'];
+const code = key => /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : undefined;
+
+// 远端是 Linux：Mac 上编辑用的 ⌘、⌥ 组合换成那边的同一件事。
+const WITH_COMMAND = { ArrowLeft: ['Home', 0], ArrowRight: ['End', 0], ArrowUp: ['Home', CTRL], ArrowDown: ['End', CTRL], Enter: ['Enter', CTRL],
+  ...Object.fromEntries([...'azxbiuk'].map(key => [key, [key, CTRL]])) };
+const WITH_OPTION = { ArrowLeft: CTRL, ArrowRight: CTRL, Backspace: CTRL, Delete: CTRL };
+// 页面自己做的 ⌘ 组合。
+const SHORTCUTS = { c: 'copy', x: 'cut', l: 'address', r: 'reload', t: 'new-tab', w: 'close-tab', '[': 'back', ']': 'forward' };
+const shortcut = event => event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey ? SHORTCUTS[event.key.toLowerCase()] ?? null : null;
+
+class Keyboard {
+  #send; #held = new Map();
+  latched = new Set();
+  constructor(send) { this.#send = send; }
+
+  press(key, mods = 0) {
+    for (const phase of ['down', 'up']) this.#send({ type: 'key', phase, key, ...(code(key) ? { code: code(key) } : {}), modifiers: mods });
+  }
+  // 实体键按下；回答要不要自己留着（不留的交给客户端的菜单）。
+  down(event) {
+    const { key, keyCode, repeat } = event, mods = modifiers(event);
+    if (MODIFIER_KEYS.includes(key) || key === 'Dead') return false;
+    if (event.metaKey) {
+      const [as, extra] = WITH_COMMAND[key.length === 1 ? key.toLowerCase() : key] ?? [];
+      if (!as) return false;
+      // 按着 ⌘ 时 macOS 不报抬起，按下就跟着抬起。
+      this.press(as, extra | (mods & SHIFT));
+      return true;
+    }
+    if (event.altKey && !event.ctrlKey && WITH_OPTION[key]) { this.press(key, WITH_OPTION[key] | (mods & SHIFT)); return true; }
+    // ⌥ 打出来的字符（å、∑）是文字，不是组合键。
+    if (event.altKey && !event.ctrlKey && [...key].length === 1) { this.#send({ type: 'text', text: key }); return true; }
+    const pressed = { key, code: event.code, keyCode, modifiers: mods };
+    this.#held.set(event.code, pressed);
+    this.#send({ type: 'key', phase: 'down', ...pressed, repeat });
+    return true;
+  }
+  up(event) {
+    const pressed = this.#held.get(event.code);
+    if (!pressed) return false;
+    this.#held.delete(event.code);
+    this.#send({ type: 'key', phase: 'up', ...pressed, modifiers: modifiers(event) });
+    return true;
+  }
+  release() {
+    for (const pressed of this.#held.values()) this.#send({ type: 'key', phase: 'up', ...pressed, modifiers: 0 });
+    this.#held.clear();
+  }
+
+  // —— 屏幕键盘 ——
+  latch(name) { if (!this.latched.delete(name)) this.latched.add(name); }
+  tap(key) {
+    this.press(key, [...this.latched].reduce((sum, name) => sum | LATCHES[name], 0));
+    this.latched.clear();
+  }
+  // 打出来的字；有修饰键按着时，头一个字母或数字算组合键。
+  type(text) {
+    const [first, ...rest] = text;
+    if (first && this.latched.size && code(first)) { this.tap(first); text = rest.join(''); }
+    this.latched.clear();
+    for (const part of pieces(text)) this.#send({ type: 'text', text: part });
+  }
+}
+
+const LONGEST = 50_000;
+// 一次插入的文字有上限，长的切开；不切断一个字，也不留网页不认的控制字符。
+function pieces(text) {
+  const clean = text.replace(/\r\n?/g, '\n').replace(/[^\P{Cc}\n\t]/gu, ''), parts = [];
+  for (let at = 0; at < clean.length;) {
+    let end = Math.min(clean.length, at + LONGEST);
+    if (/[\uD800-\uDBFF]/.test(clean[end - 1]) && end < clean.length) end--;
+    parts.push(clean.slice(at, end));
+    at = end;
+  }
+  return parts;
+}
+
+return { Keyboard, LATCHES, SHORTCUTS, pieces, shortcut };
+})();
+
+// wire.mjs
+const __wire_mjs = (() => {
+// GET /view 的消息，收的一侧（受控端那侧是 lib/wire.mjs）：喂进任意切开的字节，回答读完整了的消息。
+const EVENT = 1, FRAME = 2;
+
+function decoder() {
+  let chunks = [], have = 0;
+  const text = new TextDecoder();
+  // 攒着的前 `size` 个字节合成一段。
+  const joined = size => {
+    if (chunks[0].length < size) {
+      const all = new Uint8Array(have);
+      let at = 0;
+      for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
+      chunks = [all];
+    }
+    return chunks[0];
+  };
+  const number = (bytes, at) => new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0);
+  return chunk => {
+    chunks.push(chunk);
+    have += chunk.length;
+    const messages = [];
+    while (have >= 5) {
+      const size = 5 + number(joined(5), 1);
+      if (have < size) break;
+      const bytes = joined(size), type = bytes[0], body = bytes.subarray(5, size);
+      chunks[0] = bytes.subarray(size);
+      have -= size;
+      messages.push(type === EVENT ? { type, event: JSON.parse(text.decode(body)) }
+        : type === FRAME ? { type, number: number(body, 0), still: body[4] === 1, jpeg: body.slice(5) } : { type });
+    }
+    return messages;
+  };
+}
+
+return { EVENT, FRAME, decoder };
+})();
+
+// link.mjs
+const __link_mjs = (() => {
+// 与受控端的连接：连上、读画面流、断了退避重连。状态交给 `onState`：
+//   opening              正在打开
+//   live                 连着
+//   reconnecting         断了，正在重连
+//   failed { reason }    连不上；还在自己重试，也可以手动
+//   refused { reason }   不给用，不再重试
+//   unavailable { reason }  那台机器上没有可用的浏览器
+//   taken { by }         被接管
+//   closed { crashed, reason }  浏览器关了或意外退出了
+//   stopped              页面不看了
+const { decoder, EVENT, FRAME } = __wire_mjs;
+const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000;
+const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
+const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
+
+class Link {
+  #fetch; #base; #hello; #on; #run = null; #session = null; #tries = 0; #downAt = null; #wake = null;
+  state = { name: 'stopped' };
+
+  // `hello()` 是 /connect 的请求体，自动重连的再带上 `auto`：那时有别人在用就不接管；`on`：{ state(状态), event(事件), frame(画面), open() 新的一次连接开始了 }。
+  constructor({ fetch, base, hello, on }) { this.#fetch = fetch; this.#base = base; this.#hello = hello; this.#on = on; }
+
+  #set(state) { this.state = state; this.#on.state(state); }
+  get live() { return this.state.name === 'live'; }
+
+  start() {
+    this.#abandon();
+    this.#tries = 0;
+    this.#downAt = null;
+    this.#set({ name: 'opening' });
+    this.#go(false);
+  }
+  // 回到前台：手上还有上次的画面，当作重连。
+  resume() {
+    this.#abandon();
+    this.#tries = 0;
+    this.#downAt = Date.now();
+    this.#set({ name: 'reconnecting' });
+    this.#go(true);
+  }
+  stop() {
+    this.#abandon();
+    this.#set({ name: 'stopped' });
+  }
+  // 网回来了：正等着重试的马上试。
+  hurry() { this.#wake?.(); }
+  // 输入那边先知道连接没了：接管与关闭会在流里说明，等一下；没有说明就重连。
+  gone() {
+    const run = this.#run;
+    setTimeout(() => { if (run && run === this.#run) run.abort(); }, LAST_WORDS);
+  }
+  #abandon() {
+    const run = this.#run;
+    this.#run = null;
+    this.#session = null;
+    run?.abort();
+    this.#wake?.();
+  }
+
+  async post(path, body, signal) {
+    const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+    if (response.status === 204) return null;
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by });
+    return answer;
+  }
+  input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
+  // 到时没有应答，或这次连接断了，都算没送到。
+  act(body) {
+    const late = new AbortController(), timer = setTimeout(() => late.abort(), ANSWER_WITHIN);
+    return this.post(`act?session=${this.#session}`, body, AbortSignal.any([this.#run.signal, late.signal])).finally(() => clearTimeout(timer));
+  }
+
+  // `auto`：不是用户要的，是自己重连的。
+  async #go(auto) {
+    let run;
+    const mine = () => run === this.#run;
+    do {
+      run = this.#run = new AbortController();
+      let problem = null;
+      try { await this.#once(run, mine, auto); } catch (error) { problem = error; }
+      if (!mine()) return;
+      run.abort();
+      this.#session = null;
+      if (problem?.code === 'taken') return this.#end({ name: 'taken', by: problem.by });
+      const final = FINAL[problem?.code];
+      if (final) return this.#end({ name: final, reason: problem.message });
+      const was = this.state.name;
+      this.#downAt ??= Date.now();
+      if (was === 'live') this.#set({ name: 'reconnecting' });
+      else if (was === 'opening' || Date.now() - this.#downAt >= GIVE_UP) this.#set({ name: 'failed', reason: problem?.code === 'browser_error' ? problem.message : null });
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, delayOf(this.#tries++));
+        this.#wake = () => { clearTimeout(timer); resolve(); };
+      });
+      this.#wake = null;
+      auto = true;
+    } while (mine());
+  }
+  #end(state) {
+    this.#run = null;
+    this.#session = null;
+    this.#set(state);
+  }
+
+  async #once(run, mine, auto) {
+    let timer = setTimeout(() => run.abort(), CONNECT_WITHIN);
+    const heard = () => { clearTimeout(timer); timer = setTimeout(() => run.abort(), SILENCE); };
+    try {
+      const { session } = await this.post('connect', { ...this.#hello(), auto }, run.signal);
+      if (!mine()) return;
+      this.#session = session;
+      heard();
+      const response = await this.#fetch(`${this.#base}/view?session=${session}`, { signal: run.signal });
+      if (!response.ok) throw new Error('画面没有接上');
+      const reader = response.body.getReader(), take = decoder();
+      // 有的实现中止请求后，读着的那一下不会失败。
+      run.signal.addEventListener('abort', () => reader.cancel().catch(() => {}), { once: true });
+      for (let first = true; ; first = false) {
+        const { done, value } = await reader.read();
+        if (done || !mine()) return;
+        heard();
+        if (first) {
+          this.#tries = 0;
+          this.#downAt = null;
+          this.#on.open();
+          this.#set({ name: 'live' });
+        }
+        for (const message of take(value)) {
+          if (message.type === FRAME) this.#on.frame(message);
+          else if (message.type === EVENT) {
+            const { event } = message;
+            if (event.type === 'taken') return this.#end({ name: 'taken', by: event.by });
+            if (event.type === 'exit') return this.#end({ name: 'closed', crashed: event.reason === 'crashed', reason: event.message });
+            this.#on.event(event);
+          }
+        }
+      }
+    } finally { clearTimeout(timer); }
+  }
+}
+
+return { ANSWER_WITHIN, CONNECT_WITHIN, GIVE_UP, LAST_WORDS, LONGEST, Link, SILENCE, delayOf };
+})();
+
+// outbox.mjs
+const __outbox_mjs = (() => {
+// 发给 POST /input 的一批批输入：同时只有一批在途，没答完时后来的攒进下一批。指针移动只留最后一个，滚轮相加，其余不丢也不乱序。
+// 显示到的帧号随输入带上，没有输入时单独发，不密于 ACK_EVERY。
+const ACK_EVERY = 100, RETRY = 400;
+const MOST = 500, LETTERS = 100_000;
+
+const same = (a, b) => (a.modifiers ?? 0) === (b.modifiers ?? 0);
+// 排在最后的那个能不能并进新来的：能就回答并好的一个。
+function merged(last, next) {
+  if (!last || last.type !== next.type) return null;
+  if (next.type === 'wheel') return same(last, next) ? { ...next, dx: last.dx + next.dx, dy: last.dy + next.dy } : null;
+  return ['mouse', 'touch'].includes(next.type) && next.phase === 'move' && last.phase === 'move' && same(last, next) ? next : null;
+}
+
+class Outbox {
+  rtt = null; // 一批的来回要多久，毫秒
+  #send; #gone; #clock; #queue = []; #seq = 0; #busy = false; #shown = 0; #acked = 0; #ackAt = -Infinity; #timer = null; #run = null;
+
+  // `send(一批)`：送到就 resolve；没做成就以带 `code`、`expected` 的错误失败，没有 `code` 是没连上。`gone()`：这次连接没了。
+  constructor({ send, gone, clock = () => performance.now() }) { this.#send = send; this.#gone = gone; this.#clock = clock; }
+
+  // 新的连接：从头数，上次没送出去的不要了。
+  start() { this.stop(); this.#run = {}; }
+  stop() {
+    clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#run = null;
+    this.rtt = null;
+    this.#queue = [];
+    this.#busy = false;
+    this.#seq = this.#shown = this.#acked = 0;
+    this.#ackAt = -Infinity;
+  }
+
+  push(...events) {
+    if (!this.#run) return;
+    for (const event of events) {
+      const one = merged(this.#queue.at(-1), event);
+      if (one) this.#queue[this.#queue.length - 1] = one; else this.#queue.push(event);
+    }
+    this.#flush();
+  }
+  shown(number) {
+    if (!this.#run) return;
+    this.#shown = number;
+    this.#flush();
+  }
+
+  #flush() {
+    if (this.#busy || !this.#run) return;
+    if (!this.#queue.length) {
+      if (this.#acked === this.#shown) return;
+      const wait = this.#ackAt + ACK_EVERY - this.#clock();
+      if (wait > 0) { this.#timer ??= setTimeout(() => { this.#timer = null; this.#flush(); }, wait); return; }
+    }
+    let count = 0, letters = 0;
+    while (count < Math.min(MOST, this.#queue.length) && (!count || letters + (this.#queue[count].text?.length ?? 0) <= LETTERS)) letters += this.#queue[count++].text?.length ?? 0;
+    this.#busy = true;
+    this.#deliver(this.#queue.splice(0, count), this.#shown, this.#run);
+  }
+  async #deliver(events, ack, run) {
+    for (;;) {
+      const at = this.#clock();
+      let problem = null;
+      try { await this.#send({ seq: this.#seq + 1, ack, events }); } catch (error) { problem = error; }
+      if (run !== this.#run) return;
+      this.#ackAt = this.#clock();
+      if (!problem) {
+        const took = this.#ackAt - at;
+        this.rtt = this.rtt === null ? took : this.rtt * 0.7 + took * 0.3;
+        this.#seq++;
+        break;
+      }
+      if (problem.code === 'session_gone') return this.#gone();
+      // 上一次其实送到了，只是没收到回答。
+      if (problem.code === 'seq_stale') { this.#seq = problem.expected - 1; break; }
+      if (problem.code === 'seq_gap') { this.#seq = problem.expected - 1; continue; }
+      // 这一批不对，整批没做，序号也没用掉。
+      if (problem.code) { console.error('远程浏览器：', problem); break; }
+      await new Promise(resolve => setTimeout(resolve, RETRY));
+      if (run !== this.#run) return;
+    }
+    this.#acked = ack;
+    this.#busy = false;
+    this.#flush();
+  }
+}
+
+return { ACK_EVERY, Outbox, RETRY };
+})();
+
+// panels.mjs
+const __panels_mjs = (() => {
+// 盖在画面上的浮层：标签页、更多、下拉框、网页弹窗、右键菜单。同时只有一个。
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name.startsWith('on')) node.addEventListener(name.slice(2), value);
+    else if (name in node && name !== 'role') node[name] = value;
+    else if (value !== null) node.setAttribute(name, value);
+  }
+  node.append(...children.filter(child => child !== null));
+  return node;
+}
+function icon(path, className = '') {
+  const holder = document.createElement('div');
+  holder.innerHTML = `<svg viewBox="0 0 24 24" class="${className}" aria-hidden="true">${path}</svg>`;
+  return holder.firstChild;
+}
+const ICONS = {
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>', cross: '<path d="m6 6 12 12M18 6 6 18"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>', open: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.7-1.5"/>',
+  reload: '<path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 5v6h-6"/>',
+  warn: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+};
+
+const hostOf = url => { try { return new URL(url).host; } catch { return ''; } };
+const QUALITIES = { auto: '自动', smooth: '流畅', sharp: '高清' };
+
+// 网页弹窗要显示的字与按钮；`input` 是输入框里先写着的。
+function dialogOf({ kind, message, default: before, url }) {
+  if (kind === 'beforeunload') return { title: '离开这个网页？', message: '网页说还有没保存的内容。', yes: '离开', no: '留下' };
+  return { title: hostOf(url) || '网页', message, yes: '好', no: kind === 'alert' ? null : '取消', ...(kind === 'prompt' ? { input: before } : {}) };
+}
+// 下拉框点完交回哪些序号。能选的一项都没有时，只能关闭。
+const pickable = select => select.options.some(option => !option.disabled);
+
+class Panels {
+  #root; #mac; #closed; #mask = null; #dismiss = null;
+  kind = null;
+  // `closed()`：浮层没了，键盘焦点该还给画面。
+  constructor({ root, mac, closed }) {
+    this.#root = root;
+    this.#mac = mac;
+    this.#closed = closed;
+    root.addEventListener('keydown', event => this.#key(event));
+  }
+
+  close() {
+    if (!this.#mask) return;
+    this.#take();
+    this.#closed();
+  }
+  #take() { this.#mask?.remove(); this.#mask = this.#dismiss = this.kind = null; }
+  // `dismiss`：点外面或按 Esc；没有就不能这样关。
+  #show(kind, content, { center = false, dismiss = () => this.close() } = {}) {
+    this.#take();
+    this.kind = kind;
+    this.#dismiss = dismiss;
+    this.#mask = el('div', { className: `mask${center ? ' center' : ''}`, onclick: event => { if (event.target === this.#mask) this.#dismiss?.(); } }, content);
+    this.#mask.addEventListener('contextmenu', event => event.preventDefault());
+    this.#root.append(this.#mask);
+    (content.querySelector('input, [data-first]') ?? content).focus({ preventScroll: true });
+    content.querySelector('[data-first]')?.scrollIntoView({ block: 'center' });
+  }
+  #key(event) {
+    if (!this.#mask) return;
+    if (event.key === 'Escape') { event.preventDefault(); this.#dismiss?.(); return; }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (event.key !== 'Tab' && (!step || event.target.tagName === 'INPUT')) return;
+    event.preventDefault();
+    const all = [...this.#mask.querySelectorAll('button:not(:disabled), input')], at = all.indexOf(document.activeElement);
+    const next = event.key === 'Tab' ? (event.shiftKey ? -1 : 1) : step;
+    all[at < 0 ? (next > 0 ? 0 : all.length - 1) : (at + next + all.length) % all.length]?.focus();
+  }
+
+  #sheet(kind, title, body, { left = null, right = null, dismiss } = {}) {
+    const kept = this.kind === kind ? this.#mask.querySelector('.body').scrollTop : null;
+    this.#show(kind, el('div', { className: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabIndex: -1 },
+      el('header', {}, left ?? el('span'), el('h2', {}, title), right ?? el('span')), el('div', { className: 'body' }, ...body)), { dismiss });
+    if (kept !== null) this.#mask.querySelector('.body').scrollTop = kept;
+  }
+  #alert(kind, { title, message, yes, no, input, danger = false }, answer) {
+    const field = input === undefined ? null : el('input', { type: 'text', value: input, 'aria-label': message || title });
+    const done = accept => answer(accept, field?.value);
+    const box = el('form', { className: 'alert', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': title, tabIndex: -1, onsubmit: event => { event.preventDefault(); done(true); } },
+      el('div', { className: 'say' }, el('b', {}, title), el('p', {}, message), field),
+      el('footer', {}, no ? el('button', { type: 'button', onclick: () => done(false) }, no) : null, el('button', { type: 'submit', className: danger ? 'red' : '', ...(this.#mac && !field && !danger ? { 'data-first': '' } : {}) }, yes)));
+    this.#show(kind, box, { center: true, dismiss: no ? () => done(false) : null });
+    field?.select();
+  }
+
+  // 答了也不撤：受控端说弹窗没了才由外面关掉。
+  dialog(dialog, answer) {
+    this.#alert('dialog', dialogOf(dialog), (accept, text) => answer(accept, accept ? text : undefined));
+  }
+  confirm(words, yes) { this.#alert('confirm', words, accept => { this.close(); if (accept) yes(); }); }
+
+  // `pick(序号们)`，不选是 null。
+  select(select, pick) {
+    const done = indexes => { this.close(); pick(indexes); };
+    const cancel = () => done(null), chosen = new Set(select.options.filter(option => option.selected).map(option => option.index));
+    const rows = [];
+    let group = null;
+    for (const { index, label, group: under, disabled } of select.options) {
+      if (under !== group && under) rows.push(el('div', { className: 'group' }, under));
+      group = under;
+      const tick = icon(ICONS.check), mark = () => { tick.style.visibility = chosen.has(index) ? '' : 'hidden'; row.setAttribute('aria-checked', chosen.has(index)); };
+      const row = el('button', { role: select.multiple ? 'checkbox' : 'radio', disabled, ...(chosen.has(index) && !disabled && !rows.some(each => 'first' in each.dataset) ? { 'data-first': '' } : {}),
+        onclick: () => {
+          if (!select.multiple) return done([index]);
+          if (!chosen.delete(index)) chosen.add(index);
+          mark();
+        } }, el('span', { className: 'name' }, label || '（空白）'), tick);
+      mark();
+      rows.push(row);
+    }
+    const usable = pickable(select);
+    this.#sheet('select', select.multiple ? '可以选几项' : '选一项', [
+      rows.length ? el('div', { className: 'list', role: select.multiple ? 'group' : 'radiogroup' }, ...rows) : null,
+      usable ? null : el('p', { className: 'none' }, '没有可以选的'),
+    ].filter(Boolean), {
+      left: el('button', { onclick: cancel }, usable ? '取消' : '关闭'),
+      right: select.multiple && usable ? el('button', { onclick: () => done([...chosen].sort((a, b) => a - b)) }, '完成') : null,
+      dismiss: cancel,
+    });
+  }
+
+  tabs({ tabs, active }, { go, shut, open }) {
+    this.#sheet('tabs', '标签页', [
+      el('div', { className: 'list' }, ...tabs.map(tab => {
+        const name = tab.title || hostOf(tab.url) || '新标签页';
+        return el('div', { className: 'tab' },
+          el('button', { className: 'go', 'aria-current': tab.id === active ? 'true' : null, onclick: () => { this.close(); if (tab.id !== active) go(tab.id); } },
+            el('span', { className: 'name' }, name, el('small', {}, hostOf(tab.url) || '还没有打开网页')), tab.id === active ? icon(ICONS.check) : null),
+          el('button', { className: 'close', 'aria-label': `关闭「${name}」`, onclick: () => shut(tab.id) }, icon(ICONS.cross)));
+      })),
+      el('div', { className: 'list' }, el('button', { className: 'tint', onclick: () => { this.close(); open(); } }, '新标签页')),
+    ]);
+  }
+
+  more({ machine, quality, desktop }, { setQuality, setDesktop, clear, quit }) {
+    this.#sheet('more', `${machine} 上的浏览器`, [
+      el('div', { className: 'list' },
+        el('div', {}, '画质', el('span', { className: 'segments', role: 'radiogroup', 'aria-label': '画质' }, ...Object.entries(QUALITIES).map(([id, label]) =>
+          el('button', { role: 'radio', 'aria-checked': String(id === quality), onclick: () => setQuality(id) }, el('span', {}, label))))),
+        this.#mac ? null : el('button', { role: 'switch', 'aria-checked': String(desktop), onclick: () => setDesktop(!desktop) }, '电脑版网页', el('i', { className: 'switch' }))),
+      el('div', { className: 'list' },
+        el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
+        el('button', { className: 'red', onclick: () => { this.close(); quit(); } }, el('span', {}, '关闭浏览器', el('small', {}, '登录状态会保留')))),
+    ]);
+  }
+
+  // `items`：[字, 能不能点, 做什么]，null 是分隔线；回答各个按钮，之后还能改能不能点。
+  menu(x, y, items) {
+    const buttons = [], list = el('div', { className: 'menu', role: 'menu', tabIndex: -1 }, ...items.map(item => {
+      if (!item) return el('hr');
+      const [label, enabled, run] = item, button = el('button', { role: 'menuitem', disabled: !enabled, onclick: () => { this.close(); run(); } }, label);
+      buttons.push(button);
+      return button;
+    }));
+    this.#show('menu', list);
+    const box = this.#root.getBoundingClientRect();
+    list.style.left = `${Math.max(4, Math.min(x - box.left, box.width - list.offsetWidth - 4))}px`;
+    list.style.top = `${Math.max(4, Math.min(y - box.top, box.height - list.offsetHeight - 4))}px`;
+    return buttons;
+  }
+}
+
+return { ICONS, Panels, QUALITIES, dialogOf, el, hostOf, icon, pickable };
+})();
+
+// picture.mjs
+const __picture_mjs = (() => {
+// 画面：解码不堆积（正在解一张时只留最新的一张等着），与页面坐标到网页坐标的换算。
+class Latest {
+  #decode; #draw; #busy = false; #next = null; #run = 0;
+  // `decode(画面)` → 图；`draw(图, 画面)`。
+  constructor({ decode, draw }) { this.#decode = decode; this.#draw = draw; }
+  // 新的一次连接：以前的都不画了。
+  reset() { this.#run++; this.#next = null; }
+  push(frame) {
+    this.#next = frame;
+    if (!this.#busy) this.#work();
+  }
+  async #work() {
+    this.#busy = true;
+    while (this.#next) {
+      const frame = this.#next, run = this.#run;
+      this.#next = null;
+      // 一张解不开就等下一张。
+      const image = await this.#decode(frame).catch(() => null);
+      if (image && run === this.#run) this.#draw(image, frame);
+      image?.close();
+    }
+    this.#busy = false;
+  }
+}
+
+// 网页在画面区里显示成多大：平时一比一；手机上看电脑版网页时缩到屏幕那么宽。
+const scaleOf = (view, area) => view.desktop && area.mobile && view.width > area.width ? area.width / view.width : 1;
+
+const clamp = (n, most) => Math.min(Math.max(n, 0), most);
+// 页面上的一点对应网页的哪一点；`box` 是画面左上角。拖出画面的按在边上。
+function toPage(view, scale, box, clientX, clientY) {
+  return { x: clamp((clientX - box.left) / scale, view.width - 1), y: clamp((clientY - box.top) / scale, view.height - 1) };
+}
+
+return { Latest, scaleOf, toPage };
+})();
+
+// typing.mjs
+const __typing_mjs = (() => {
+// iPhone 的键盘什么时候自己弹、自己收。手动打开的只由手动收；点到输入框弹出的，焦点离开输入框就收。
+// iOS 只许刚点过之后弹键盘，所以只有点按引起的焦点才弹，网页自己抢的焦点不弹。
+const TAP_FRESH = 1500, SETTLE = 120;
+
+const MODES = { email: 'email', url: 'url', tel: 'tel', number: 'decimal' };
+const modeOf = ({ input, mode }) => mode && mode !== 'none' ? mode : MODES[input] ?? 'text';
+
+class Typing {
+  #show; #wait; #clock; #open = false; #auto = false; #editable = false; #tapAt = -Infinity; #timer = null;
+  // `show(要不要开)`；`wait()`：点下去之后多久，焦点的变化该到了。
+  constructor({ show, wait, clock = () => performance.now() }) { this.#show = show; this.#wait = wait; this.#clock = clock; }
+  get open() { return this.#open; }
+
+  shown(open) { this.#open = open; if (!open) this.#auto = false; }
+  toggle() { this.#auto = false; this.#show(!this.#open); }
+  close() { clearTimeout(this.#timer); this.#tapAt = -Infinity; if (this.#open) this.#show(false); }
+
+  // 画面上点了一下。本来就在那个输入框里时焦点不会再变，等一等看它还在不在。
+  tapped() {
+    this.#tapAt = this.#clock();
+    if (this.#editable && !this.#open) this.#later(this.#wait());
+  }
+  focus(editable) {
+    this.#editable = editable;
+    if (editable && !this.#open && this.#clock() - this.#tapAt < TAP_FRESH) return this.#settle();
+    // 从一个输入框到另一个，中间会先报一次离开。
+    if (!editable && this.#open && this.#auto) this.#later(SETTLE);
+  }
+  #later(ms) { clearTimeout(this.#timer); this.#timer = setTimeout(() => this.#settle(), ms); }
+  #settle() {
+    clearTimeout(this.#timer);
+    if (this.#editable && !this.#open) { this.#auto = true; this.#show(true); }
+    if (!this.#editable && this.#open && this.#auto) this.#show(false);
+  }
+}
+
+return { SETTLE, TAP_FRESH, Typing, modeOf };
+})();
+
+// main.mjs
+const __main_mjs = (() => {
+// Coda 在机器上打开的那一页：画面、连接状态、手机与 Mac 的输入，和盖在上面的浮层。打开就连，离开就断。
+const { Keyboard, shortcut } = __keys_mjs;
+const { Link } = __link_mjs;
+const { Outbox } = __outbox_mjs;
+const { el, hostOf, icon, ICONS, Panels } = __panels_mjs;
+const { Latest, scaleOf, toPage } = __picture_mjs;
+const { EDGE, Mouse, Touch } = __pointer_mjs;
+const { modeOf, Typing } = __typing_mjs;
+const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
+const $ = id => document.getElementById(id);
+const app = $('app'), stage = $('stage'), picture = $('picture'), ime = $('ime'), url = $('url');
+app.classList.add(mac ? 'mac' : 'ios');
+
+const NOWHERE = { id: null, url: '', title: '', loading: false, back: false, forward: false };
+let view = null, page = NOWHERE, tabs = { tabs: [], active: null }, quality = 'auto', addressing = false;
+// 这一次打开的页面：受控端据此认出自动重连的是不是它自己。
+const me = String(crypto.getRandomValues(new Uint32Array(4)));
+
+// —— 连接 ——
+const area = () => ({ width: stage.clientWidth, height: stage.clientHeight, mobile: !mac });
+const side = n => Math.min(4096, Math.max(100, Math.round(n)));
+const viewport = () => ({ width: side(stage.clientWidth), height: side(stage.clientHeight), dpr: devicePixelRatio, mobile: !mac });
+let asked = '';
+const link = new Link({
+  fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
+  hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me }; },
+  on: {
+    open() { turning = 0; outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
+    state: render,
+    event: event => heard[event.type]?.(event),
+    // 视口的事件总在它的画面之前，到的时候是哪个视口，就是哪个的。
+    frame: frame => latest.push({ ...frame, view }),
+  },
+});
+const outbox = new Outbox({ send: batch => link.input(batch), gone: () => link.gone() });
+// 断开时还按着的手指、鼠标与键，记下它们的放开，新的连接一开始就补上。
+const owed = [];
+const send = event => link.live ? outbox.push(event) : owed.push(event);
+// 做一件事；没做成就说一声。
+const act = body => link.live ? link.act(body).catch(error => { if (typeof error.code === 'string' && !['session_gone', 'dialog_gone'].includes(error.code)) toast(error.message); return null; }) : null;
+
+// —— 画面 ——
+// 画着的那一张的视口：画布、布局与坐标都按它。`turning`：要求改、受控端还没说改好的有几次。
+let drawn = null, turning = 0;
+const steady = () => !turning && drawn !== null && drawn === view;
+// 改视口：从这一刻到新视口的第一张画出来，画面上的点按与鼠标都不收。
+async function turn(body) {
+  touch.cancel();
+  mouse.release();
+  turning++;
+  if (!await act(body)) turning = Math.max(0, turning - 1);
+}
+const latest = new Latest({
+  decode: frame => createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' })),
+  draw(image, { number, view }) {
+    const pixels = Math.min(2, Math.max(1, devicePixelRatio)), width = Math.round(view.width * pixels), height = Math.round(view.height * pixels);
+    // 画布的大小只在这里、与新的一张同时换，所以不会闪。
+    if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
+    picture.getContext('2d').drawImage(image, 0, 0, width, Math.round(image.height * width / image.width));
+    drawn = view;
+    place();
+    outbox.shown(number);
+  },
+});
+function place() {
+  if (!drawn) return;
+  const scale = scaleOf(drawn, area());
+  Object.assign(picture.style, { width: `${drawn.width * scale}px`, height: `${drawn.height * scale}px` });
+}
+const at = (x, y) => toPage(drawn, scaleOf(drawn, area()), stage.getBoundingClientRect(), x, y);
+
+// 画面区变了大小：停手一会儿再报；一直在变时也隔一阵报一次。手机上改网址时键盘盖住的不算。
+const REST = 120, OFTEN = 400;
+let resting = null, since = 0;
+function fit() {
+  place();
+  if (!link.live || (addressing && !mac)) return;
+  if (resting === null) since = performance.now();
+  clearTimeout(resting);
+  resting = setTimeout(() => {
+    resting = null;
+    const now = viewport(), text = JSON.stringify(now);
+    if (text === asked) return;
+    asked = text;
+    turn({ action: 'viewport', viewport: now });
+  }, Math.max(0, Math.min(REST, since + OFTEN - performance.now())));
+}
+new ResizeObserver(fit).observe(stage);
+
+// —— 受控端说的 ——
+let asking = null, answering = false;
+// 答弹窗：一次答复在路上时不再发；没送到就还能再点。
+async function answer(accept, text) {
+  if (answering) return;
+  answering = true;
+  await act({ action: 'dialog', accept, ...(text === undefined ? {} : { text }) });
+  answering = false;
+}
+const heard = {
+  viewport(event) { view = event; turning = Math.max(0, turning - 1); if (panels.kind === 'more') more(); },
+  tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
+  page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
+  focus(event) { if (event.editable) ime.inputMode = modeOf(event); typing.focus(event.editable); },
+  dialog({ dialog }) {
+    const text = JSON.stringify(dialog);
+    answering = false;
+    // 断线回来还是那个弹窗：留着已经打的字。
+    if (dialog && !(panels.kind === 'dialog' && text === asking)) { typing.close(); panels.dialog(dialog, answer); }
+    else if (!dialog && panels.kind === 'dialog') panels.close();
+    asking = text;
+    bars();
+  },
+  select({ select }) {
+    if (select) { typing.close(); panels.select(select, indexes => act({ action: 'select', id: select.id, indexes })); }
+    else if (panels.kind === 'select') panels.close();
+  },
+  file: () => toast('暂不支持选择文件'),
+  download: () => toast('暂不支持下载'),
+  error: event => toast(event.code === 'navigation_failed' ? '打不开这个网页' : event.message),
+};
+
+// —— 连接状态 ——
+const spinner = () => el('div', { className: 'spin' });
+const again = label => el('button', { onclick: () => link.start() }, label);
+const OVER = {
+  opening: () => [spinner(), el('b', {}, '正在打开浏览器…'), el('p', {}, machine)],
+  reconnecting: () => [el('div', { className: 'capsule' }, spinner(), '正在重新连接…')],
+  failed: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
+  refused: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '不能使用这个浏览器'), el('p', {}, reason)],
+  unavailable: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), el('p', {}, reason), again('重试')],
+  taken: ({ by }) => [el('b', {}, `已被「${by}」接管`), el('p', {}, '网页还开着，那边正在用。'), again('重新连接')],
+  closed: ({ crashed, reason }) => [crashed ? icon(ICONS.warn, 'warn') : null, el('b', {}, crashed ? '浏览器意外退出了' : '浏览器已关闭'),
+    el('p', {}, crashed ? '重新打开会回到原来的标签页。' : reason === '浏览器已关闭' ? '登录状态还在，重新打开会回到原来的标签页。' : reason), again('重新打开')].filter(Boolean),
+};
+function render(state) {
+  const over = $('over'), content = OVER[state.name];
+  over.hidden = !content;
+  over.classList.toggle('dim', state.name === 'reconnecting');
+  over.replaceChildren(...content?.(state) ?? []);
+  if (state.name !== 'live') {
+    outbox.stop();
+    touch.cancel();
+    mouse.release();
+    keyboard.release();
+    clearTimeout(resting);
+    resting = null;
+    if (panels.kind && !(panels.kind === 'dialog' && state.name === 'reconnecting')) panels.close();
+    if (state.name !== 'reconnecting') typing.close();
+  }
+  bars();
+}
+
+let toasting;
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  clearTimeout(toasting);
+  toasting = setTimeout(() => { $('toast').hidden = true; }, 3500);
+}
+setInterval(() => {
+  const ms = link.live ? outbox.rtt : null, badge = $('latency');
+  badge.hidden = ms === null;
+  if (ms === null) return;
+  badge.className = ms > 400 ? 'slow' : ms > 150 ? 'fair' : '';
+  $('delay').textContent = `${Math.max(1, Math.round(ms))} 毫秒`;
+}, 1000);
+
+// —— 地址栏与工具 ——
+const panels = new Panels({ root: app, mac, closed: () => { if (mac && !addressing) ime.focus({ preventScroll: true }); } });
+const actions = {
+  back: () => act({ action: 'back' }),
+  forward: () => act({ action: 'forward' }),
+  reload: () => act({ action: page.loading ? 'stop' : 'reload' }),
+  tabs: () => panels.kind === 'tabs' ? panels.close() : showTabs(),
+  more: () => panels.kind === 'more' ? panels.close() : more(),
+  address: () => address(true),
+  'new-tab': () => address(true, '', act({ action: 'new-tab' })),
+  'close-tab': () => act({ action: 'close-tab', tab: tabs.active }),
+  async copy() {
+    const text = (await act({ action: 'selection' }))?.text;
+    if (!text) return false;
+    try { await coda.copy(text); } catch (error) { toast(error.message); return false; }
+    toast('已复制');
+    return true;
+  },
+  // 字确实到了本机剪贴板才剪。
+  async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
+};
+function showTabs() {
+  panels.tabs(tabs, { go: tab => act({ action: 'switch-tab', tab }), shut: tab => act({ action: 'close-tab', tab }), open: actions['new-tab'] });
+}
+function more() {
+  panels.more({ machine, quality, desktop: view.desktop }, {
+    setQuality(mode) { quality = mode; act({ action: 'quality', mode }); more(); },
+    setDesktop: on => turn({ action: 'desktop', on }),
+    clear: () => act({ action: 'clear' }),
+    quit: () => act({ action: 'close' }),
+  });
+}
+let declared = '';
+function bars() {
+  const live = link.live, free = live && panels.kind !== 'dialog', host = hostOf(page.url), safe = page.url.startsWith('https:');
+  const where = $('where');
+  where.className = host ? safe ? '' : 'open' : 'empty';
+  where.replaceChildren(...host ? [icon(safe ? ICONS.lock : ICONS.open)] : [], el('span', {}, host || '输入网址或搜索'));
+  where.setAttribute('aria-label', host ? `网址，${host}，${safe ? '连接安全' : '连接不安全'}` : '输入网址或搜索');
+  $('reload').replaceChildren(icon(page.loading ? ICONS.cross : ICONS.reload));
+  $('reload').setAttribute('aria-label', page.loading ? '停止载入' : '重新载入');
+  $('count').textContent = tabs.tabs.length || '';
+  $('tabs').setAttribute('aria-label', `标签页，${tabs.tabs.length} 个`);
+  for (const id of ['where', 'reload', 'keyboard']) $(id).disabled = !live;
+  $('tabs').disabled = $('more').disabled = !free;
+  $('back').disabled = !live || !page.back;
+  $('forward').disabled = !live || !page.forward;
+  if (!mac) return;
+  const items = [
+    { id: 'back', label: '后退', icon: 'chevron.left', kind: 'button', enabled: live && page.back },
+    { id: 'forward', label: '前进', icon: 'chevron.right', kind: 'button', enabled: live && page.forward },
+    { id: 'reload', label: page.loading ? '停止载入' : '重新载入', icon: page.loading ? 'xmark' : 'arrow.clockwise', kind: 'button', enabled: live },
+    { id: 'tabs', label: `标签页（${tabs.tabs.length}）`, icon: 'square.on.square', kind: 'button', enabled: free },
+    { id: 'more', label: '更多', icon: 'ellipsis.circle', kind: 'button', enabled: free },
+  ], text = JSON.stringify(items);
+  if (text === declared) return;
+  declared = text;
+  coda.toolbar(items).catch(() => {});
+}
+coda.on('toolbar', ({ id }) => { if (link.live && !(panels.kind === 'dialog' && ['tabs', 'more'].includes(id))) actions[id]?.(); });
+
+// `into`：网址要开在哪里，是还没答的 `new-tab`；没有就是当前标签页。
+let target = null;
+function address(on, text = page.url, into = null) {
+  if (on && !link.live) return;
+  if (on) target = into;
+  addressing = on;
+  app.classList.toggle('addressing', on);
+  $('where').hidden = $('reload').hidden = on;
+  url.hidden = $('cancel').hidden = !on;
+  if (on) { url.value = text; url.focus({ preventScroll: true }); url.select(); }
+  else { url.blur(); fit(); if (mac) ime.focus({ preventScroll: true }); }
+}
+$('where').addEventListener('click', () => address(true));
+url.addEventListener('blur', () => { if (addressing && document.hasFocus()) address(false); });
+url.addEventListener('keydown', event => { if (event.key === 'Escape' && !event.isComposing) { event.preventDefault(); address(false); } });
+$('cancel').addEventListener('click', () => address(false));
+$('address').addEventListener('submit', event => {
+  event.preventDefault();
+  const text = url.value.trim(), into = target;
+  address(false);
+  if (text) goto(text, into);
+});
+const OPENS = 10_000;
+async function goto(url, into) {
+  if (!into) return act({ action: 'goto', url });
+  const made = await Promise.race([into, new Promise(resolve => setTimeout(resolve, OPENS))]);
+  if (made) act({ action: 'goto', tab: made.tab, url }); else toast('新标签页没有打开，请再试一次');
+}
+for (const id of ['back', 'forward', 'reload', 'tabs', 'more']) $(id).addEventListener('click', actions[id]);
+
+// —— 手指、鼠标 ——
+const touch = new Touch(send, at), mouse = new Mouse(send, at);
+const ours = event => link.live && steady() && (event.target === picture || event.target === stage);
+if (!mac) {
+  stage.addEventListener('pointerdown', event => {
+    if (!ours(event)) return;
+    touch.down(event);
+    const box = stage.getBoundingClientRect(), ring = el('i', { className: 'pulse' });
+    Object.assign(ring.style, { left: `${event.clientX - box.left}px`, top: `${event.clientY - box.top}px` });
+    stage.append(ring);
+    setTimeout(() => ring.remove(), 450);
+  });
+  addEventListener('pointermove', event => touch.move(event));
+  addEventListener('pointerup', event => { if (touch.up(event)) typing.tapped(); });
+  addEventListener('pointercancel', () => touch.cancel());
+  // 拦下拖动，系统才不会把横着滑当成返回。拦按下的话，点过之后就弹不出键盘了，所以不拦。
+  let edge = false;
+  stage.addEventListener('touchstart', event => { if (event.touches.length === 1) edge = event.touches[0].clientX < EDGE; }, { passive: true });
+  stage.addEventListener('touchmove', event => { if (!edge) event.preventDefault(); }, { passive: false });
+  coda.scroll?.(false);
+} else {
+  stage.addEventListener('mousedown', event => {
+    if (!ours(event)) return;
+    event.preventDefault();
+    if (addressing) address(false);
+    const box = stage.getBoundingClientRect();
+    // 输入法的候选窗跟着点的地方走。
+    for (const node of [ime, $('composing')]) Object.assign(node.style, { left: `${event.clientX - box.left}px`, top: `${event.clientY - box.top}px` });
+    ime.focus({ preventScroll: true });
+    if (event.button <= 1 && !event.ctrlKey) mouse.down(event);
+  });
+  addEventListener('mouseup', event => mouse.up(event));
+  addEventListener('mousemove', event => { if (link.live && (mouse.holding || ours(event))) mouse.move(event); });
+  stage.addEventListener('wheel', event => { event.preventDefault(); if (ours(event)) mouse.wheel(event, stage.clientHeight); }, { passive: false });
+  stage.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    if (!ours(event)) return;
+    const asking = act({ action: 'selection' });
+    const [, , copy] = panels.menu(event.clientX, event.clientY, [
+      ['返回', page.back, actions.back], ['重新载入', true, () => act({ action: 'reload' })], null,
+      ['复制所选文字', false, async () => { await coda.copy((await asking).text); toast('已复制'); }],
+      ['粘贴', true, () => coda.paste().then(text => { if (text) keyboard.type(text); else toast('剪贴板里没有文字'); }, error => toast(error.message))],
+    ]);
+    asking.then(answer => { copy.disabled = !answer?.text; });
+  });
+}
+
+// —— 键盘 ——
+const keyboard = new Keyboard(send);
+const typing = new Typing({ show: on => on ? ime.focus({ preventScroll: true }) : ime.blur(), wait: () => 250 + (outbox.rtt ?? 0) });
+function compose(text) {
+  $('composing').textContent = text;
+  $('composing').hidden = !text;
+}
+function latches() { for (const button of document.querySelectorAll('[data-latch]')) button.setAttribute('aria-pressed', keyboard.latched.has(button.dataset.latch)); }
+function type(text) { if (link.live) keyboard.type(text); latches(); }
+function tap(key) { if (link.live) keyboard.tap(key); latches(); }
+
+addEventListener('keydown', event => {
+  if (panels.kind || event.isComposing || event.keyCode === 229) return;
+  const own = event.target === url, name = shortcut(event);
+  if (name && link.live && !(own && ['copy', 'cut'].includes(name))) { event.preventDefault(); actions[name](); return; }
+  // ⌘V 留给系统：文字从 paste 事件来。
+  if (own || !link.live || (event.metaKey && event.key.toLowerCase() === 'v')) return;
+  if (!event.code) {
+    // iPhone 的屏幕键盘：字从 beforeinput 来，输入框空着时删除与换行只有这里说。
+    if (['Backspace', 'Enter'].includes(event.key)) { event.preventDefault(); tap(event.key); }
+    return;
+  }
+  if (event.target === ime && keyboard.down(event)) event.preventDefault();
+}, true);
+addEventListener('keyup', event => { if (keyboard.up(event)) event.preventDefault(); }, true);
+addEventListener('blur', () => { keyboard.release(); mouse.release(); });
+ime.addEventListener('beforeinput', event => {
+  if (event.isComposing || event.inputType === 'insertCompositionText') return;
+  event.preventDefault();
+  if (['insertText', 'insertReplacementText'].includes(event.inputType)) type(event.data ?? event.dataTransfer?.getData('text/plain') ?? '');
+  else if (['insertLineBreak', 'insertParagraph'].includes(event.inputType)) tap('Enter');
+  else if (event.inputType === 'deleteContentBackward') tap('Backspace');
+});
+ime.addEventListener('paste', event => { event.preventDefault(); type(event.clipboardData.getData('text/plain')); });
+ime.addEventListener('compositionupdate', event => compose(event.data));
+ime.addEventListener('compositionend', event => { compose(''); type(event.data); ime.value = ''; });
+ime.addEventListener('focus', () => { if (!mac) app.classList.add('typing'); typing.shown(true); });
+ime.addEventListener('blur', () => { app.classList.remove('typing'); typing.shown(false); compose(''); keyboard.latched.clear(); latches(); });
+$('keyboard').addEventListener('click', () => typing.toggle());
+// 这一排按下就算，焦点不离开输入框，键盘就不会收起。
+for (const button of document.querySelectorAll('#keys button')) {
+  button.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
+  button.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    if (button.dataset.latch) { keyboard.latch(button.dataset.latch); latches(); } else tap(button.dataset.key);
+  });
+}
+
+// —— 看与不看 ——
+const leave = () => { if (['opening', 'live', 'reconnecting', 'failed'].includes(link.state.name)) link.stop(); };
+// 头一次看得见是用户打开（推入之前页面可能一直是隐藏的），以后才是自动重连。
+let begun = false;
+const seen = shown => {
+  if (!shown) return leave();
+  if (link.state.name !== 'stopped') return;
+  if (begun) link.resume(); else link.start();
+  begun = true;
+};
+coda.on('visibility', seen);
+addEventListener('pagehide', leave);
+document.addEventListener('visibilitychange', () => seen(!document.hidden));
+addEventListener('online', () => link.hurry());
+if (mac) { window.focus(); ime.focus({ preventScroll: true }); }
+if (!document.hidden) seen(true);
+
+return {  };
+})();
+</script>
 </body>
 </html>

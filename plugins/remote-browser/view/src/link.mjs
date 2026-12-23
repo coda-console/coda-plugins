@@ -1,0 +1,142 @@
+// 与受控端的连接：连上、读画面流、断了退避重连。状态交给 `onState`：
+//   opening              正在打开
+//   live                 连着
+//   reconnecting         断了，正在重连
+//   failed { reason }    连不上；还在自己重试，也可以手动
+//   refused { reason }   不给用，不再重试
+//   unavailable { reason }  那台机器上没有可用的浏览器
+//   taken { by }         被接管
+//   closed { crashed, reason }  浏览器关了或意外退出了
+//   stopped              页面不看了
+import { decoder, EVENT, FRAME } from './wire.mjs';
+
+export const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000;
+export const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
+const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
+
+export class Link {
+  #fetch; #base; #hello; #on; #run = null; #session = null; #tries = 0; #downAt = null; #wake = null;
+  state = { name: 'stopped' };
+
+  // `hello()` 是 /connect 的请求体，自动重连的再带上 `auto`：那时有别人在用就不接管；`on`：{ state(状态), event(事件), frame(画面), open() 新的一次连接开始了 }。
+  constructor({ fetch, base, hello, on }) { this.#fetch = fetch; this.#base = base; this.#hello = hello; this.#on = on; }
+
+  #set(state) { this.state = state; this.#on.state(state); }
+  get live() { return this.state.name === 'live'; }
+
+  start() {
+    this.#abandon();
+    this.#tries = 0;
+    this.#downAt = null;
+    this.#set({ name: 'opening' });
+    this.#go(false);
+  }
+  // 回到前台：手上还有上次的画面，当作重连。
+  resume() {
+    this.#abandon();
+    this.#tries = 0;
+    this.#downAt = Date.now();
+    this.#set({ name: 'reconnecting' });
+    this.#go(true);
+  }
+  stop() {
+    this.#abandon();
+    this.#set({ name: 'stopped' });
+  }
+  // 网回来了：正等着重试的马上试。
+  hurry() { this.#wake?.(); }
+  // 输入那边先知道连接没了：接管与关闭会在流里说明，等一下；没有说明就重连。
+  gone() {
+    const run = this.#run;
+    setTimeout(() => { if (run && run === this.#run) run.abort(); }, LAST_WORDS);
+  }
+  #abandon() {
+    const run = this.#run;
+    this.#run = null;
+    this.#session = null;
+    run?.abort();
+    this.#wake?.();
+  }
+
+  async post(path, body, signal) {
+    const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+    if (response.status === 204) return null;
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by });
+    return answer;
+  }
+  input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
+  // 到时没有应答，或这次连接断了，都算没送到。
+  act(body) {
+    const late = new AbortController(), timer = setTimeout(() => late.abort(), ANSWER_WITHIN);
+    return this.post(`act?session=${this.#session}`, body, AbortSignal.any([this.#run.signal, late.signal])).finally(() => clearTimeout(timer));
+  }
+
+  // `auto`：不是用户要的，是自己重连的。
+  async #go(auto) {
+    let run;
+    const mine = () => run === this.#run;
+    do {
+      run = this.#run = new AbortController();
+      let problem = null;
+      try { await this.#once(run, mine, auto); } catch (error) { problem = error; }
+      if (!mine()) return;
+      run.abort();
+      this.#session = null;
+      if (problem?.code === 'taken') return this.#end({ name: 'taken', by: problem.by });
+      const final = FINAL[problem?.code];
+      if (final) return this.#end({ name: final, reason: problem.message });
+      const was = this.state.name;
+      this.#downAt ??= Date.now();
+      if (was === 'live') this.#set({ name: 'reconnecting' });
+      else if (was === 'opening' || Date.now() - this.#downAt >= GIVE_UP) this.#set({ name: 'failed', reason: problem?.code === 'browser_error' ? problem.message : null });
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, delayOf(this.#tries++));
+        this.#wake = () => { clearTimeout(timer); resolve(); };
+      });
+      this.#wake = null;
+      auto = true;
+    } while (mine());
+  }
+  #end(state) {
+    this.#run = null;
+    this.#session = null;
+    this.#set(state);
+  }
+
+  async #once(run, mine, auto) {
+    let timer = setTimeout(() => run.abort(), CONNECT_WITHIN);
+    const heard = () => { clearTimeout(timer); timer = setTimeout(() => run.abort(), SILENCE); };
+    try {
+      const { session } = await this.post('connect', { ...this.#hello(), auto }, run.signal);
+      if (!mine()) return;
+      this.#session = session;
+      heard();
+      const response = await this.#fetch(`${this.#base}/view?session=${session}`, { signal: run.signal });
+      if (!response.ok) throw new Error('画面没有接上');
+      const reader = response.body.getReader(), take = decoder();
+      // 有的实现中止请求后，读着的那一下不会失败。
+      run.signal.addEventListener('abort', () => reader.cancel().catch(() => {}), { once: true });
+      for (let first = true; ; first = false) {
+        const { done, value } = await reader.read();
+        if (done || !mine()) return;
+        heard();
+        if (first) {
+          this.#tries = 0;
+          this.#downAt = null;
+          this.#on.open();
+          this.#set({ name: 'live' });
+        }
+        for (const message of take(value)) {
+          if (message.type === FRAME) this.#on.frame(message);
+          else if (message.type === EVENT) {
+            const { event } = message;
+            if (event.type === 'taken') return this.#end({ name: 'taken', by: event.by });
+            if (event.type === 'exit') return this.#end({ name: 'closed', crashed: event.reason === 'crashed', reason: event.message });
+            this.#on.event(event);
+          }
+        }
+      }
+    } finally { clearTimeout(timer); }
+  }
+}

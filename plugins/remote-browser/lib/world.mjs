@@ -63,6 +63,16 @@ function world(binding) {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', follow, { once: true }); else follow();
   }
 
+  const focused = () => { let element = document.activeElement; while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement; return element; };
+  // 选中的文字；焦点不在这个框架里的回 null。密码框照 Chrome 的规矩不给。
+  globalThis.codaSelected = () => {
+    const element = focused();
+    if (!document.hasFocus() || ['IFRAME', 'FRAME'].includes(element?.tagName)) return null;
+    const { value, type, selectionStart, selectionEnd } = element ?? {};
+    return typeof selectionStart !== 'number' ? String(getSelection()) : type === 'password' ? '' : value.slice(selectionStart, selectionEnd);
+  };
+  globalThis.codaReveal = () => focused()?.scrollIntoViewIfNeeded();
+
   globalThis.codaPick = (asked, indexes) => {
     if (asked !== serial || !open?.select.isConnected) return false;
     const { select } = open, now = [...select.options], picked = indexes.map(index => open.options[index]);
