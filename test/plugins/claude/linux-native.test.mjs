@@ -1,10 +1,10 @@
 // A borrowed Claude session in Nocturne's native sandbox on a Linux x64 lender (README「Linux 原生沙箱」), through a fake
-// `nocturne-lend` whose sessions' HOMEs are in a store of its own, found by CODA_ISOLATED_DIR alone, as under another UID.
+// `nocturne-lend` which, as the real one, keeps a session's HOME at `home` in CODA_ISOLATED_DIR, under this user.
 import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fixture.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import files, { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -26,7 +26,9 @@ import { resolveFrom } from '../plugin.mjs';
 
 const linux = { linux: true };
 const SETTING = { 'claude.lendIsolation': 'nocturne' };
-const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec'];
+const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec', 'startup-files'];
+const STARTUP = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore', '.rgignore',
+  '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
@@ -40,36 +42,30 @@ async function scratch() {
 }
 const onLinux = (t, arch = 'x64') => { t.mock.property(process, 'platform', 'linux'); t.mock.property(process, 'arch', arch); };
 
-// `check`: the report `check` prints (a string: as it is; null: it hangs) and `code`, its status; `forget`: that one's status; `run`: what
-// `run` does instead of the harness.
-async function fakeRunner({ features = FEATURES, root = '/', check = PASSED, code = 0, forget = 0, run = '' } = {}) {
-  const dir = await scratch(), log = join(dir, 'calls.jsonl'), store = join(dir, 'store');
-  await mkdir(store);
+// `check`: the report `check` prints (a string: as it is; null: it hangs) and `code`, its status; `run`: what `run` does instead of
+// the harness.
+async function fakeRunner({ features = FEATURES, version = '2.7.0', root = '/', check = PASSED, code = 0, run = '' } = {}) {
+  const dir = await scratch(), log = join(dir, 'calls.jsonl');
   await writeFile(join(dir, 'nocturne'), 'nocturne', { mode: 0o755 });
   await writeFile(join(dir, 'nocturne-lend'), `#!${process.execPath}
 import { spawn } from 'node:child_process';
-import { hash } from 'node:crypto';
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-const [command, operation, path] = process.argv.slice(2), session = process.env.CODA_ISOLATED_DIR;
-const kept = session && join(${JSON.stringify(store)}, hash('sha256', session)), home = kept && join(kept, 'home');
+import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [command] = process.argv.slice(2), session = process.env.CODA_ISOLATED_DIR;
+const home = session && join(session, 'home');
+// macOS adds its own.
+const environment = Object.keys(process.env).filter(name => !name.startsWith('__')).sort(), runtime = process.env.XDG_RUNTIME_DIR;
 const descriptor = ['check', 'run'].includes(command) ? JSON.parse(readFileSync(3, 'utf8')) : undefined;
-if (command !== 'version') appendFileSync(${JSON.stringify(log)}, JSON.stringify({ command, operation, path, session, descriptor }) + '\\n');
+if (command !== 'version') appendFileSync(${JSON.stringify(log)}, JSON.stringify({ command, session, descriptor, environment, runtime }) + '\\n');
 if (command === 'version') {
-  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', version: '2.3.0', protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
+  console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', version: ${JSON.stringify(version)}, protocols: ['lend@1'], features: ${JSON.stringify(features)} }));
 } else if (command === 'check') {
   const report = ${JSON.stringify(check)};
   if (report === null) setInterval(() => {}, 1000);
   else console.log(typeof report === 'string' ? report : JSON.stringify({ schema: 'nocturne-lend-check@1', ...report }));
   process.exitCode = ${code};
-} else if (command === 'forget') {
-  if (!${forget}) rmSync(kept, { recursive: true, force: true });
-  process.exitCode = ${forget};
-} else if (command === 'home') {
-  const file = join(home, path);
-  if (operation === 'put') writeFileSync(file, readFileSync(0));
-  else if (existsSync(file)) process.stdout.write(readFileSync(file));
-  else process.exitCode = 2;
+} else if (command !== 'run') {
+  process.exitCode = 64;
 } else if (${!!run}) {
 ${run}
 } else {
@@ -95,10 +91,10 @@ ${run}
   const manifest = JSON.stringify({ schema: 'nocturne-release@1', artifacts });
   await writeFile(join(dir, 'manifest.json'), manifest);
   return { binary: join(dir, 'nocturne-lend'), manifest: { path: join(dir, 'manifest.json'), sha256: hash('sha256', manifest) },
-    home: directory => join(store, hash('sha256', directory), 'home'),
     calls: async command => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line))
       .filter(call => !command || call.command === command) };
 }
+const sandboxHome = directory => join(directory, 'home');
 const enabled = runner => [mcp, candidate(runner.manifest)];
 // A session about to be opened on the layer `unready` chooses.
 const opening = (directory, unready) => new ClaudeSession({ sdk: { getSessionInfo: async () => undefined }, env: { ...KEY }, isolation: 'nocturne',
@@ -126,7 +122,7 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
     env: { ...KEY, ANTHROPIC_BASE_URL: 'http://localhost:4200/v1', CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_SECURESTORAGE_CONFIG_DIR: '/home/lender/.claude',
       CODA_TOKEN: 'secret', PATH: '/usr/bin', SHELL: '/bin/bash', TZ: 'Asia/Tokyo' } };
   const sha256 = 'a'.repeat(64), expected = {
-    schema: 'lend@1', name: 'Claude Code', requires: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec'],
+    schema: 'lend@1', name: 'Claude Code', requires: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'startup-files'],
     harness: { source: '/sdk/claude', sha256, jit: true, argv: ['--mcp-config', '/workspace/view/home/.coda-mcp.json', '--debug-file', '/workspace/view/home/debug.log'],
       env: { ...KEY, ANTHROPIC_BASE_URL: 'http://127.0.0.1:4200/v1', CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', SHELL: '/bin/bash', TZ: 'Asia/Tokyo',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
@@ -136,6 +132,7 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
       controller: { type: 'http', url: 'http://127.0.0.1:4100/abc' }, other: { type: 'http', url: 'http://127.0.0.1:4100/abc/other' } } }) } },
     network: { tcpDefault: 'deny', tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } },
     limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
+    startupFiles: STARTUP,
   };
   assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256 }), expected);
   assert.equal(claudeDescriptor({ ...launch, env: { ...launch.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '0' } }, home, linux)
@@ -143,6 +140,12 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
   // By the machine's own platform where the caller does not say.
   onLinux(t);
   assert.deepEqual(claudeDescriptor(launch, home, { sha256 }), expected);
+  // What lend@1 takes: canonical relative paths of 1 to 128 bytes and 4 segments at most, 64 at most.
+  assert.ok(STARTUP.length <= 64);
+  for (const path of STARTUP) {
+    const parts = path.split('/');
+    assert.ok(Buffer.byteLength(path) <= 128 && parts.length <= 4 && !path.includes('\\') && parts.every(part => !['', '.', '..'].includes(part)), path);
+  }
 });
 
 test('only x64 has the Linux sandbox', t => {
@@ -212,7 +215,7 @@ test('a native login on Linux: the file alone, its refresh address, and a runner
   const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, '/home', linux);
   const same = (...targets) => Object.fromEntries(targets.map(target => [target, target]));
   const { requires, credentials, network } = describe({});
-  assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'credentials', 'credential-writeback']);
+  assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'startup-files', 'credentials', 'credential-writeback']);
   assert.deepEqual(credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
     path: '/workspace/view/home/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }]);
   assert.deepEqual(network.tcp, same('api.anthropic.com:443', 'platform.claude.com:443'));
@@ -222,10 +225,11 @@ test('a native login on Linux: the file alone, its refresh address, and a runner
   const runner = await fakeRunner();
   assert.equal((await layerUnready(enabled(runner), undefined, {}, undefined, linux)).supported, true);
   assert.deepEqual((await runner.calls('check'))[0].descriptor.credentials, credentials);
-  const old = await fakeRunner({ features: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec'] });
+  // A runner that says it has startup-files yet takes no login.
+  const old = await fakeRunner({ features: ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'startup-files'] });
   const refused = await layerUnready(enabled(old), undefined, {}, undefined, linux);
   assert.deepEqual([refused.code, refused.fallback], ['feature-missing', false]);
-  assert.match(refused.message, /原生登录需要 Nocturne 运行器 2\.4\.0.*升级.*当前 2\.3\.0/);
+  assert.match(refused.message, /原生登录需要 Nocturne 运行器 2\.4\.0.*升级/);
   // An explicit token still runs on it.
   assert.equal((await layerUnready(enabled(old), undefined, KEY, undefined, linux)).supported, true);
 });
@@ -236,9 +240,26 @@ test('a runner that does not forward commands on Linux is to be upgraded, whiche
   for (const env of [KEY, {}]) {
     const refused = await layerUnready(enabled(runner), undefined, env, undefined, linux);
     assert.deepEqual([refused.supported, refused.code, refused.fallback], [false, 'feature-missing', false]);
-    assert.equal(refused.message, 'Linux 原生命令转发需要 Nocturne 运行器 2.5.0 或更新版本，请升级本机 Nocturne（当前 2.3.0）');
+    assert.equal(refused.message, 'Linux 原生命令转发需要 Nocturne 运行器 2.5.0 或更新版本，请升级本机 Nocturne（当前 2.7.0）');
   }
   assert.deepEqual(await runner.calls(), []);
+});
+
+test('a runner without startup-files, which keeps the HOMEs under a UID of its own, is refused for 2.7.0, and never started', async t => {
+  await fakeCli(t);
+  for (const [version, lacks] of [
+    ['2.6.0', ['startup-files']],
+    ['2.4.0', ['startup-files', 'linux-exec']],
+    ['2.3.0', ['startup-files', 'linux-exec', 'credentials', 'credential-writeback']],
+  ]) {
+    const runner = await fakeRunner({ version, features: FEATURES.filter(feature => !lacks.includes(feature)) });
+    for (const env of [KEY, {}]) for (const binding of [undefined, nocturne]) {
+      const refused = await layerUnready(enabled(runner), undefined, env, binding, linux);
+      assert.deepEqual([refused.supported, refused.code, refused.fallback], [false, 'feature-missing', false]);
+      assert.equal(refused.message, `Linux 原用户直启需要 Nocturne 运行器 2.7.0 或更新版本，请升级本机 Nocturne（当前 ${version}）`);
+    }
+    assert.deepEqual(await runner.calls(), []);
+  }
 });
 
 test('the check takes the CLI\'s digest on descriptor 3, the session\'s directory only for a session', async t => {
@@ -254,6 +275,23 @@ test('the check takes the CLI\'s digest on descriptor 3, the session\'s director
   const calls = await runner.calls();
   assert.deepEqual(calls.map(call => [call.command, call.session]), [['check', undefined], ['check', directory]]);
   assert.equal(calls[0].descriptor.harness.sha256, hash('sha256', cli));
+  assert.deepEqual(calls[0].descriptor.startupFiles, STARTUP);
+});
+
+test('the check is told this user\'s XDG_RUNTIME_DIR where there is one, and nothing else of the environment', async t => {
+  await fakeCli(t);
+  const runner = await fakeRunner(), directory = await scratch();
+  const env = { ...process.env };
+  t.mock.property(process, 'env', env);
+  for (const value of ['/run/user/1000', undefined, '']) {
+    if (value === undefined) delete env.XDG_RUNTIME_DIR; else env.XDG_RUNTIME_DIR = value;
+    await layerUnready(enabled(runner), undefined, KEY, undefined, { ...linux, directory });
+  }
+  assert.deepEqual((await runner.calls('check')).map(call => [call.environment, call.runtime]), [
+    [['CODA_ISOLATED_DIR', 'XDG_RUNTIME_DIR'], '/run/user/1000'],
+    [['CODA_ISOLATED_DIR'], undefined],
+    [['CODA_ISOLATED_DIR'], undefined],
+  ]);
 });
 
 const UNAVAILABLE = /不可用或安全检查失败/;
@@ -355,14 +393,14 @@ for (const [name, options, candidates, settings, isolation, state, reason] of [
 });
 
 // The plugin on a lender, a Linux one once the test says so, and `make`: a borrower's session directory there, with `forget`, as Core has it forgotten.
-async function lender(t, options) {
+async function lender(t) {
   await fakeCli(t);
   const state = await scratch();
   const host = createMockCoda({ plugin: { id: 'claude', state } });
   t.after(async () => { await deactivate(); await host.close(); });
   host.coda.isolated = { async stop() {} };
   host.coda.spawn = () => ({ stdout: { resume() {} }, stderr: { resume() {} }, exited: Promise.resolve({ code: 0 }) });
-  await activate(host.coda, options);
+  await activate(host.coda);
   const kind = 'coda/agent-runtime@1', [{ id }] = await host.coda.list(kind);
   const machine = 'ed25519:' + '1'.repeat(64);
   const make = async () => {
@@ -374,84 +412,76 @@ async function lender(t, options) {
   return { host, make };
 }
 
-test('forgetting a session has the runner forget it first; one it cannot forget is kept for another try', async t => {
+test('forgetting a session removes its sandbox HOME and bindings with it, asking no runner and following no link', async t => {
   onLinux(t);
   t.mock.property(process, 'env', { ...KEY });
-  const lending = await lender(t), { host } = lending, failing = await fakeRunner({ forget: 70 }), runner = await fakeRunner();
-  const make = async (bound, identity = nocturne) => {
-    const session = await lending.make();
-    if (bound) await writeFile(bindingPath(session.directory, randomUUID()), JSON.stringify(identity));
-    return session;
-  };
-  const session = await make(true);
-  await mkdir(runner.home(session.directory), { recursive: true });
-  await sandboxProbe(host, enabled(failing));
-  await assert.rejects(session.forget(), { code: 'service_unavailable' });
-  assert.ok((await stat(session.directory)).isDirectory());
-  await sandboxProbe(host, enabled(runner));
-  await session.forget();
-  await assert.rejects(stat(session.directory), { code: 'ENOENT' });
-  await assert.rejects(stat(runner.home(session.directory)), { code: 'ENOENT' });
-  // Another provider's session is that one's runner's to forget, not Nocturne's.
-  const other = await fakeRunner(), foreign = await make(true, { provider: 'another', implementation: 'own' });
-  const { spec, ...rest } = candidate(other.manifest);
-  await sandboxProbe(host, [...enabled(runner), { ...rest, provider: 'another', spec: { ...spec, implementation: 'own' } }]);
-  await foreign.forget();
-  assert.deepEqual((await other.calls('forget')).map(call => call.session), [foreign.directory]);
-  // One that never ran in the sandbox is not the runner's.
-  const sealed = await make(false);
-  await sealed.forget();
-  await assert.rejects(stat(sealed.directory), { code: 'ENOENT' });
-  assert.deepEqual((await runner.calls('forget')).map(call => call.session), [session.directory]);
+  const lending = await lender(t), runner = await fakeRunner(), outside = await scratch(), kept = join(outside, 'kept');
+  await writeFile(kept, 'lender');
+  for (const candidates of [enabled(runner), [mcp]]) {
+    await sandboxProbe(lending.host, candidates);
+    const { directory, forget } = await lending.make(), projects = join(sandboxHome(directory), '.claude/projects/-repo');
+    await mkdir(projects, { recursive: true });
+    await writeFile(join(projects, randomUUID() + '.jsonl'), '{}\n');
+    await writeFile(bindingPath(directory, randomUUID()), JSON.stringify(nocturne));
+    await symlink(outside, join(sandboxHome(directory), 'away'));
+    await symlink(kept, join(sandboxHome(directory), 'file'));
+    await forget();
+    await assert.rejects(stat(directory), { code: 'ENOENT' });
+  }
+  assert.equal(await readFile(kept, 'utf8'), 'lender');
+  assert.deepEqual(await runner.calls(), []);
 });
 
-test('with no runner to forget it, a bound session is kept until one is back', async t => {
-  onLinux(t);
-  t.mock.property(process, 'env', { ...KEY });
-  // The system's runner is absent too, whatever this machine has installed.
-  const lending = await lender(t, { systemRunner: join(await scratch(), 'nocturne-lend') }), runner = await fakeRunner();
-  const session = await lending.make(), binding = bindingPath(session.directory, randomUUID());
-  await writeFile(binding, JSON.stringify(nocturne));
-  await mkdir(runner.home(session.directory), { recursive: true });
-  await sandboxProbe(lending.host, enabled(runner));
-  await chmod(runner.binary, 0o644);
-  await assert.rejects(session.forget(), { code: 'service_unavailable' });
-  assert.equal(await readFile(binding, 'utf8'), JSON.stringify(nocturne));
-  assert.ok((await stat(runner.home(session.directory))).isDirectory());
-  const sealed = await lending.make();
-  await sealed.forget();
-  await assert.rejects(stat(sealed.directory), { code: 'ENOENT' });
-  await chmod(runner.binary, 0o755);
-  await session.forget();
-  await assert.rejects(stat(session.directory), { code: 'ENOENT' });
-  await assert.rejects(stat(runner.home(session.directory)), { code: 'ENOENT' });
-});
+const PROJECTS = '.claude/projects/-srv-my-repo';
+const snapshot = JSON.stringify({ attachment: { type: 'prompt_snapshot', tools: [{ name: 'old' }], kept: 1 } });
 
-test('a history kept by the runner: stale tools go once, a missing one is skipped, any other failure says so', async () => {
-  const runner = await fakeRunner(), directory = await scratch(), id = randomUUID(), cwd = '/srv/my.repo';
-  const history = () => new SandboxHistory({ runner: runner.binary, directory });
-  // The runner's answer stands over what the binding says.
-  const missing = new SandboxHistory({ runner: runner.binary, directory, metadata: { hasHistory: true } });
+test('the history in the sandbox\'s HOME: stale tools go once, a missing one is skipped, anything else in its place says so', async () => {
+  const directory = await scratch(), id = randomUUID(), cwd = '/srv/my.repo';
+  const history = () => new SandboxHistory({ directory });
+  // The file's word stands over what the binding says, and looking for it makes nothing.
+  const missing = new SandboxHistory({ directory, metadata: { hasHistory: true } });
   await missing.refreshTools(id, cwd);
   assert.equal(await missing.exists(id, cwd), false);
-  assert.deepEqual((await runner.calls()).map(call => call.operation), ['get', 'get']);
+  assert.deepEqual(await readdir(directory), []);
 
-  const projects = join(runner.home(directory), '.claude/projects/-srv-my-repo'), file = join(projects, id + '.jsonl');
+  const projects = join(sandboxHome(directory), PROJECTS), file = join(projects, id + '.jsonl');
   await mkdir(projects, { recursive: true });
   const said = JSON.stringify({ type: 'user', message: { content: '说了 "prompt_snapshot"' } });
-  await writeFile(file, said + '\n' + JSON.stringify({ attachment: { type: 'prompt_snapshot', tools: [{ name: 'old' }], kept: 1 } }) + '\n');
+  await writeFile(file, said + '\n' + snapshot + '\n', { mode: 0o644 });
   await history().refreshTools(id, cwd);
-  const fresh = said + '\n' + JSON.stringify({ attachment: { type: 'prompt_snapshot', tools: [], kept: 1 } }) + '\n';
-  assert.equal(await readFile(file, 'utf8'), fresh);
-  const again = history();
-  await again.refreshTools(id, cwd);
-  assert.equal(await again.exists(id, cwd), true);
-  const calls = await runner.calls('home');
-  assert.deepEqual(calls.map(call => call.operation), ['get', 'get', 'get', 'put', 'get', 'get']);
-  assert.ok(calls.every(call => call.session === directory && call.path === `.claude/projects/-srv-my-repo/${id}.jsonl`));
+  assert.equal(await readFile(file, 'utf8'), said + '\n' + JSON.stringify({ attachment: { type: 'prompt_snapshot', tools: [], kept: 1 } }) + '\n');
+  const written = await stat(file);
+  assert.equal(written.mode & 0o777, 0o600);
+  await history().refreshTools(id, cwd);
+  assert.equal((await stat(file)).ino, written.ino);
+  assert.equal(await history().exists(id, cwd), true);
+  assert.deepEqual(await readdir(projects), [id + '.jsonl']);
+  // A session id that is not one names no file.
+  assert.equal(await history().exists('../-srv-my-repo/' + id, cwd), false);
 
-  await assert.rejects(new SandboxHistory({ runner: '/usr/bin/false', directory }).refreshTools(id, cwd), /无法读写/);
-  await assert.rejects(new SandboxHistory({ runner: '/nowhere', directory }).refreshTools(id, cwd), { code: 'ENOENT' });
+  await rm(file);
+  await mkdir(file);
+  await assert.rejects(history().exists(id, cwd), /无法读写/);
+  await rm(file, { recursive: true });
+  assert.equal(spawnSync('mkfifo', [file]).status, 0);
+  await assert.rejects(history().refreshTools(id, cwd), /无法读写/);
+});
+
+test('no link the guest left in its HOME is followed, on the way to the history or at its end', async () => {
+  const id = randomUUID(), cwd = '/srv/my.repo', names = ['home', ...PROJECTS.split('/'), id + '.jsonl'];
+  for (let i = 0; i < names.length; i++) {
+    // The lender's own files, laid out as the link needs to lead to one.
+    const directory = await scratch(), outside = await scratch(), target = join(outside, ...names.slice(i));
+    const reached = join(outside, ...names.slice(i)), link = join(directory, ...names.slice(0, i + 1));
+    await mkdir(join(reached, '..'), { recursive: true });
+    await writeFile(reached, snapshot + '\n');
+    await mkdir(join(link, '..'), { recursive: true });
+    await symlink(join(outside, names[i]), link);
+    const history = new SandboxHistory({ directory });
+    await assert.rejects(history.exists(id, cwd), /无法读写/, names[i]);
+    await assert.rejects(history.refreshTools(id, cwd), /无法读写/, names[i]);
+    assert.equal(await readFile(target, 'utf8'), snapshot + '\n');
+  }
 });
 
 // A lender's file login: `other` is what else Claude Code keeps in the file.
@@ -710,7 +740,7 @@ test('the isolated entry takes the setting it is started with, and says why Noct
 
 test('what the lender keeps of a session changes only once it is written', async () => {
   const directory = await scratch(), id = randomUUID(), file = bindingPath(directory, id);
-  const history = new SandboxHistory({ runner: '/nowhere', directory: join(directory, 'absent'), metadata: { ...nocturne } });
+  const history = new SandboxHistory({ directory: join(directory, 'absent'), metadata: { ...nocturne } });
   await assert.rejects(history.save(id, { title: 'lost', hasHistory: true }), { code: 'ENOENT' });
   assert.deepEqual(history.metadata, nocturne);
   history.directory = directory;
@@ -786,22 +816,20 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
   return { sdk, start };
 }
 
-test('a session whose first run failed after the runner made its HOME is still the runner\'s to forget', { timeout: 60_000 }, async t => {
+test('a session whose first run failed after the runner made its HOME is forgotten whole', { timeout: 60_000 }, async t => {
   const root = await scratch(), runner = await fakeRunner({ root });
   const { host, make } = await lender(t), { directory, forget } = await make();
   await sandboxProbe(host, enabled(runner));
   const { start } = await borrowing(t, { directory, runner, server: await controller(t, true), url: 'http://127.0.0.1:9', budget: '500', names: ['workspace', 'coda'] });
   await assert.rejects(start(root).open(), /coda/);
   assert.equal((await runner.calls('run')).length, 1);
-  assert.ok((await stat(runner.home(directory))).isDirectory());
+  assert.ok((await stat(sandboxHome(directory))).isDirectory());
   onLinux(t);
   await forget();
-  assert.deepEqual((await runner.calls('forget')).map(call => call.session), [directory]);
-  await assert.rejects(stat(runner.home(directory)), { code: 'ENOENT' });
   await assert.rejects(stat(directory), { code: 'ENOENT' });
 });
 
-test('a session across UIDs: resumed each turn and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {
+test('a session in the Linux sandbox: resumed each turn and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo'), moved = join(await scratch(), 'elsewhere');
   await mkdir(root);
   const runner = await fakeRunner({ root }), endpoint = await model(t), server = await controller(t);
@@ -824,7 +852,7 @@ test('a session across UIDs: resumed each turn and once reopened, by its binding
   assert.equal(await sdk.getSessionInfo(sessionId), undefined);
 
   // Tools a prompt recorded go before the session is resumed; where it runs is its binding's, whatever the project machine says now.
-  const file = join(runner.home(directory), '.claude/projects', root.replace(/[^a-zA-Z0-9]/g, '-'), sessionId + '.jsonl');
+  const file = join(sandboxHome(directory), '.claude/projects', root.replace(/[^a-zA-Z0-9]/g, '-'), sessionId + '.jsonl');
   const stale = JSON.stringify({ attachment: { type: 'prompt_snapshot', tools: [{ name: 'stale_tool' }] } });
   await writeFile(file, await readFile(file, 'utf8') + stale + '\n');
   const again = start(moved);
@@ -836,8 +864,8 @@ test('a session across UIDs: resumed each turn and once reopened, by its binding
   const { messages } = endpoint.requests.at(-1);
   for (const text of ['hello first turn', 'hello second turn', 'hello third turn']) assert.ok(JSON.stringify(messages).includes(text), text);
   await again.session.close();
-  // Before the second turn, then as it was reopened.
-  assert.deepEqual((await runner.calls('home')).map(call => call.operation), ['get', 'get', 'put', 'get']);
+  // The history was read here: the runner was asked to check and run alone.
+  assert.deepEqual([...new Set((await runner.calls()).map(call => call.command))].sort(), ['check', 'run']);
   // A binding that says there is a history does not stand in for the file.
   await rm(file);
   await assert.rejects(start(root).open(sessionId), { message: '原生 Claude 会话不存在' });

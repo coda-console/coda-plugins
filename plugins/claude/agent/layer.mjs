@@ -15,12 +15,17 @@ import { lendCommand, linuxNative } from './linux.mjs';
 export const GUEST_HOME = '/workspace/view/home';
 const REQUIRES = ['workspace', 'transparent-stdio'];
 const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
-const LINUX_REQUIRES = [...REQUIRES, 'linux-native', 'linux-exec'];
+// `startup-files` marks the first runners (2.7.0) that run as this plugin's user, whose HOMEs are read and written here
+// (linux.mjs): an older one keeps them under a UID of its own, so it is refused, not half used.
+const LINUX_REQUIRES = [...REQUIRES, 'linux-native', 'linux-exec', 'startup-files'];
 const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writeback'];
 // Where Claude Code refreshes a native login.
 const OAUTH_REFRESH = 'platform.claude.com:443';
 // What a native login's run on Linux is given to end by itself, a refresh of its login written back.
 const STOP_GRACE_MS = 3000;
+// What Claude Code looks for in the workspace as it starts, read ahead by a runner with `startup-files`.
+const CLAUDE_STARTUP_FILES = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore',
+  '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules'];
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked
@@ -143,7 +148,9 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
-        const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
+        const { startupFiles, ...plain } = claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 });
+        // A runner without `startup-files` refuses the whole description for the field.
+        const description = JSON.stringify(result.supportsStartupFiles ? { ...plain, startupFiles } : plain);
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
@@ -160,6 +167,8 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
     },
   });
   const upgrade = (wants, version) => ({ ...selected, message: `${wants}需要 Nocturne 运行器 ${version} 或更新版本，请升级本机 Nocturne${selected.version ? `（当前 ${selected.version}）` : ''}` });
+  // First: whatever else an older runner lacks, this is the version it has to reach.
+  if (selected.missing?.includes('startup-files')) return upgrade('Linux 原用户直启', '2.7.0');
   if (selected.missing?.includes('linux-exec')) return upgrade('Linux 原生命令转发', '2.5.0');
   // The runners before 2.4.0 take explicit tokens alone.
   if (selected.missing?.some(feature => feature.startsWith('credential')))
@@ -242,6 +251,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
       exec: { rules: [FORWARDED], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
+      startupFiles: CLAUDE_STARTUP_FILES,
     };
   }
   if (native) vars.USER = 'claude';
@@ -255,13 +265,14 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: FORWARDED_ENV },
     network: { tcp },
     limits: { heapMiB: 64, threadMiB: 112 },
+    startupFiles: CLAUDE_STARTUP_FILES,
   };
 }
 
 // `spawnClaudeCodeProcess` through `nocturne-lend run`. Its private directory holds the session's HOME (`<directory>/home`), so
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
-// workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME itself, by the session's own `directory`, which its
-// `home` and `forget` name too (linux.mjs).
+// workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
+// linux.mjs reads and writes its history.
 export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256 }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
   const descriptor = claudeDescriptor(launch, home, { linux, sha256 });

@@ -185,6 +185,8 @@ test('the SDK\'s launch as a lend@1 description: the guest\'s paths, its loopbac
   assert.deepEqual(descriptor.network, { tcp: { 'loopback.nocturne.test:4100': '127.0.0.1:4100', 'loopback.nocturne.test:4200': '127.0.0.1:4200' } });
   assert.equal(descriptor.credentials, undefined);
   assert.equal(descriptor.home.files['.claude/shell-snapshots'], '');
+  // Named for a runner that reads ahead, never required: macOS's 2.2.0 has no `startup-files`.
+  assert.ok(descriptor.startupFiles.includes('CLAUDE.md') && descriptor.startupFiles.includes('.claude/settings.json'));
   assert.deepEqual(descriptor.exec, { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: { inherit: ['TERM', 'LANG'] } });
   for (const path of ['/bin', '/bin/sh', '/bin/bash', '/bin/zsh']) assert.ok(!descriptor.view.absent.includes(path));
   assert.ok(!JSON.stringify(descriptor).includes(dir));

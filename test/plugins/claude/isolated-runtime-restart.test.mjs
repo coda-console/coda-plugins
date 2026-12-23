@@ -119,7 +119,7 @@ const NOCTURNE = { 'claude.lendIsolation': 'nocturne' };
 // The runtime of a lender set as `settings`, whose sandbox probes wait for the test: `probes`, each its answer's resolvers.
 async function lending(t, settings, wrap = coda => coda) {
   const host = createMockCoda({ plugin: { id: 'claude' }, records: [native], settings });
-  const puts = [], probes = [], offers = [], snapshots = [];
+  const puts = [], probes = [], offers = [];
   const { register } = host.coda.protocols;
   let handler;
   const coda = wrap({ ...host.coda,
@@ -132,13 +132,13 @@ async function lending(t, settings, wrap = coda => coda) {
       if (name === 'sandbox-catalog') { offers.push(puts.length); handler = fn; }
       return register(kind, name, fn);
     } } });
-  const dispose = await registerRuntime(coda, { agent, title: 'Claude', discoverCatalog: async () => ({ models: [{ id: 'm', efforts: [] }], defaultModel: 'm', credentials: 'ready' }), offered: candidates => snapshots.push(candidates),
+  const dispose = await registerRuntime(coda, { agent, title: 'Claude', discoverCatalog: async () => ({ models: [{ id: 'm', efforts: [] }], defaultModel: 'm', credentials: 'ready' }),
     probeLayer(candidates, signal) { const answer = Promise.withResolvers(); probes.push({ ...answer, signal }); return answer.promise; } });
   t.after(async () => { for (const { resolve } of probes) resolve({ supported: true }); await dispose(); await host.close(); });
   await settle();
   const now = async () => { const { capabilities, readiness } = (await host.coda.list(KIND))[0].spec; return [capabilities.isolation, readiness.installed, readiness.catalog.state]; };
   const set = async next => { await host.setSettings(next); await host.settled(); };
-  return { host, puts, probes, offers, snapshots, handler: () => handler, now, set };
+  return { host, puts, probes, offers, handler: () => handler, now, set };
 }
 const SEALED = ['app-sealed', true, 'ready'], PROBING = ['os-sandbox', true, 'probing'], READY = ['os-sandbox', true, 'ready'], REFUSED = ['os-sandbox', false, 'error'];
 
@@ -184,23 +184,19 @@ test('the catalog follows the lending setting, and a probe of an earlier one is 
   assert.deepEqual(await f.now(), SEALED);
 });
 
-test('a snapshot still queued with an earlier handler never replaces the later one, which the built-in MCP is told too', async t => {
+test('a snapshot still queued with an earlier handler never replaces the later one', async t => {
   const f = await lending(t, NOCTURNE), [{ id }] = await f.host.coda.list(KIND);
   const record = { kind: KIND, id }, [first, queued, sealed, last] = ['first', 'queued', 'sealed', 'last'].map(provider => [{ provider }]);
   const old = f.handler();
   const pending = [old({ record, candidates: first }), old({ record, candidates: queued })];
   await settle();
   await f.set({});
-  // For the sessions of the sandbox's that are forgotten meanwhile.
   await probe(f.host, sealed);
-  assert.deepEqual(f.snapshots, [first, sealed]);
   assert.deepEqual(await f.now(), SEALED);
   f.probes[0].resolve({ supported: true });
   await Promise.all(pending);
-  assert.deepEqual(f.snapshots, [first, sealed]);
   assert.equal(f.probes.length, 1);
   await probe(f.host, last);
-  assert.deepEqual(f.snapshots, [first, sealed, last]);
   assert.deepEqual(await f.now(), SEALED);
 });
 
