@@ -81,11 +81,13 @@ const environment = (state, env) => ({ ...process.env, CODA_PLUGIN_STATE: state,
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: undefined, ANTHROPIC_BASE_URL: undefined, CODA_AGENT_POLICY: undefined,
   CODA_PLUGIN_SETTINGS: undefined, CODA_MODEL_PROVIDERS: undefined, ...env });
 
-// A session opened on `sdk`, its catalog kept in its state directory unless `answer` says what `fetch` answers.
-async function opened(t, { sdk = lineup(), env, answer, seed = !answer } = {}) {
+// A session opened on `sdk`, its catalog kept in its state directory unless `answer` says what `fetch` answers; `stored`: what
+// is kept as fresh in its place.
+async function opened(t, { sdk = lineup(), env, answer, seed = !answer, stored } = {}) {
   const state = await scratch(t);
   const fetch = t.mock.method(globalThis, 'fetch', answer ?? offline);
-  if (seed) await keep(state);
+  if (stored) await writeFile(store(state), JSON.stringify({ next: Date.now() + 3600_000, models: stored }));
+  else if (seed) await keep(state);
   const session = new ClaudeSession({ sdk, env: environment(state, env), environment: value => ({ ...value }) });
   t.after(() => session.close());
   const result = await session.open({ cwd: state });
@@ -140,6 +142,47 @@ test('the account\'s own list, the user\'s or an administrator\'s, another provi
     assert.deepEqual(c.ids, ids);
     assert.deepEqual(pickers(c.query), []);
     assert.equal(c.session.launch.settings.modelPicker, undefined);
+  });
+});
+
+test('a default model labelled with a version makes the list the account\'s own, whatever the catalog calls it, or if it has none', async t => {
+  for (const [name, id, label] of [['a label unlike the catalog\'s name', 'claude-opus-5-6', 'Claude Opus 5.6'],
+    ['a model the catalog does not have', 'claude-opus-5-7', 'Opus 5.7']]) await t.test(name, async t => {
+    const rows = [row('default', 'Default (recommended)', id), row(id, label, id), row('sonnet', 'Claude Sonnet 5.6', 'claude-sonnet-5-6')];
+    const c = await opened(t, { sdk: lineup({ rows }) });
+    assert.deepEqual(c.ids, [id, 'claude-sonnet-5-6']);
+    assert.deepEqual(c.session.models.map(model => model.name), [`${label} (${id})`, 'Claude Sonnet 5.6 (claude-sonnet-5-6)']);
+    assert.deepEqual(pickers(c.query), []);
+    assert.equal(c.session.launch.settings.modelPicker, undefined);
+  });
+});
+
+test('a default list on the long context is filled too: its 1M is no version', async t => {
+  const rows = [row('default', 'Default (recommended)', 'claude-opus-5-6[1m]'), row('opus[1m]', 'Opus (1M context)', 'claude-opus-5-6[1m]')];
+  const c = await opened(t, { sdk: lineup({ rows }) });
+  assert.deepEqual(c.ids, ['claude-opus-5-6[1m]', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-4-6']);
+  assert.equal(c.session.models[0].name, 'Opus 5.6 (1M context) (claude-opus-5-6[1m])');
+});
+
+test('a kept catalog that is not whole is none: the session opens with Claude Code\'s list, and it is asked again', async t => {
+  const untouched = async stored => {
+    const c = await opened(t, { stored });
+    assert.equal(c.session.phase, 'running');
+    assert.deepEqual(c.ids, GIVEN);
+    assert.deepEqual(c.session.models.map(model => model.shortName), ['Opus', 'Fable', 'Sonnet', 'Sonnet [1m]', 'Haiku']);
+    assert.deepEqual(pickers(c.query), []);
+    return c;
+  };
+  for (const stored of [[null], [1, {}], [{ id: 'claude-opus-5-5' }],
+    [{ id: 'claude-opus-5-6', family: 'opus' }, { id: 'claude-opus-5-5', family: 'opus' }]]) await t.test(JSON.stringify(stored), async () => {
+    assert.equal((await untouched(stored)).fetch.mock.callCount(), 1);
+  });
+  await t.test('had again', async t => {
+    const c = await opened(t, { stored: [null], answer: answering(PUBLISHED) });
+    assert.deepEqual(c.ids, [...GIVEN, ...OLDER]);
+  });
+  await t.test('whole in shape, and still not readable', async () => {
+    await untouched([{ id: 'claude-opus-5-6', name: 'Opus 5.6', family: 'opus', efforts: [], minVersion: 5 }]);
   });
 });
 

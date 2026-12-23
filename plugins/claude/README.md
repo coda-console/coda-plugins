@@ -16,13 +16,13 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 下面几种情况照用 Claude Code 给的名单：
 
-- 它已是账号自己的名单（默认模型那一行的名字带版本号）；
+- 它已是账号自己的名单（默认模型所指型号的那一行，Claude Code 给的标签带版本号，不算「(1M context)」）；
 - 用户或管理员的设置里有 `modelPicker` 或 `availableModels`；
 - 登录不是第一方（`apiProvider` 不是 `firstParty`），或环境、设置里的 `ANTHROPIC_BASE_URL` 指向 `api.anthropic.com` 以外；
 - 关掉了补充：`CLAUDE_CODE_MODEL_CATALOG=off`，或 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 为真。写在进程环境里时也不请求目录；只写在 Claude 设置的 `env` 里时仍会请求，但不补；
 - 目录取不到或读不懂，或读设置、登记型号失败（记日志，会话照常打开）。
 
-目录存在插件状态目录的 `model-catalog.json`：6 小时内直接用；过期后先用存的，后台刷新；还没取到过时开会话至多等 3 秒。取失败保留已有内容，10 分钟内不再请求。
+目录存在插件状态目录的 `model-catalog.json`（内容不完整的当作没有存过）：6 小时内直接用；过期后先用存的，后台刷新；还没取到过时开会话至多等 3 秒。取失败保留已有内容，10 分钟内不再请求。
 
 公开目录列出的型号，账号未必都有权限：没有权限的型号在发消息时报错，换一个即可。
 

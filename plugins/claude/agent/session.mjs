@@ -440,9 +440,9 @@ export class ClaudeSession {
   async ownModels(rows, account, asked) {
     if (account?.apiProvider !== 'firstParty') return claudeModels(rows);
     const catalog = await asked;
-    const extended = catalog.length && catalogRows(rows, catalog, SDK.claudeCodeVersion);
-    if (!extended) return claudeModels(rows);
     try {
+      const extended = catalog.length && catalogRows(rows, catalog, SDK.claudeCodeVersion);
+      if (!extended) return claudeModels(rows);
       const { effective } = await this.query.getSettings();
       if (effective?.modelPicker || effective?.availableModels || catalogOff(effective?.env)) return claudeModels(rows);
       const models = claudeModels(extended), ids = new Set(catalog.map(model => model.id));

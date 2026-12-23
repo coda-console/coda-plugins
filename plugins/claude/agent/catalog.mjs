@@ -31,11 +31,12 @@ function catalogModels(body) {
   return models;
 }
 
-// What is kept: `{ next, models }`, the models last had and when to ask again.
+// What is kept: `{ next, models }`, the models last had and when to ask again. One with a model not whole is none.
+const whole = model => typeof model?.id === 'string' && typeof model.name === 'string' && typeof model.family === 'string' && Array.isArray(model.efforts);
 function read(path) {
   try {
     const kept = JSON.parse(readFileSync(path, 'utf8'));
-    if (Array.isArray(kept?.models)) return kept;
+    if (Array.isArray(kept?.models) && kept.models.every(whole)) return kept;
   } catch { /* Nothing kept. */ }
   return { next: 0, models: [] };
 }
@@ -71,14 +72,15 @@ export async function publicCatalog(state, { fetcher = fetch, now = Date.now, wa
 
 // Claude Code's `rows` (SDK ModelInfo) with the catalog's models after them, those of the families it lists that Claude Code
 // `version` can run; the rows it has are named with their version (the default's row is left to claudeModels, which names it
-// by the row of its model). Null where the list is the account's own, whole already: the default's model is then named so.
+// by the row of its model). Null where the list is the account's own, whole already: the default's model is then labelled
+// with its version, as Claude Code's default list does not.
 export function catalogRows(rows, catalog, version = '0') {
   const known = new Map(catalog.map(model => [model.id, model]));
   const resolved = row => baseModel(row.resolvedModel ?? row.value ?? '');
   const long = row => row.displayName?.match(/\s*\(1m context\)/i)?.[0] ?? '';
   const preferred = rows.find(row => row.value === 'default')?.resolvedModel;
   if (preferred && rows.some(row => row.value !== 'default' && resolved(row) === baseModel(preferred)
-    && row.displayName?.replace(long(row), '') === known.get(resolved(row))?.name)) return null;
+    && /\d/.test(row.displayName?.replace(long(row), '')))) return null;
   const families = new Set(rows.map(row => known.get(resolved(row))?.family).filter(Boolean));
   return [...rows.map(row => {
     const model = row.value !== 'default' && known.get(resolved(row));
