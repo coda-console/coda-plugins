@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runTurn, Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { toolContract } from '../../../plugins/gemini-bridge/scripts/tools.mjs';
 import { prompt, frame, done, setup } from './fixture.mjs';
 
 const tools = [{ type: 'function', function: { name: 'lookup', parameters: {
@@ -184,6 +185,136 @@ test('网络原文里的重复键、损坏和空请求整批拒绝，旧轮、�
   }
 });
 
+// 像网关一样先把候选交给裁决，需要重写时用新编号再交一次。
+async function converse(replies, { raw = false, canRewrite = true, declared = tools } = {}) {
+  const verdicts = [];
+  const result = await runTurn(async ({ promptText, review }) => {
+    let question = promptText;
+    for (const reply of replies) {
+      const text = reply(question.match(/"pi_request":"([a-f0-9]{8})"/)[1], promptText.match(/"pi_request":"([a-f0-9]{8})"/)[1]);
+      const verdict = review(text, raw, canRewrite);
+      verdicts.push(verdict);
+      if (!verdict.prompt) return text;
+      question = verdict.prompt;
+    }
+    assert.fail('重写超过一次');
+  }, { messages: prompt.messages, schema: 'lookup', abortState: {}, emitContent() {}, fromNetwork: () => raw,
+    checkTools: toolContract({ tools: declared, messages: prompt.messages }).mismatch }).catch(error => ({ error: error.message }));
+  return { ...result, verdicts };
+}
+const good = id => order(id);
+
+test('不合格的整批请求说明类别和位置，重写一次后才生成调用 ID', async () => {
+  const argument = text => id => order(id).replace('"sample"', text);
+  for (const [code, detail, bad, raw] of [
+    ['syntax', '第 1 个调用的 arguments 不是合法 JSON：第 74 个字符处引号未转义', argument('"a"b"')],
+    ['syntax', '第 1 个调用的 arguments 不是合法 JSON：第 74 个字符处反斜杠未转义', argument('"a\\q"')],
+    ['syntax', '第 1 个调用的 arguments 不是合法 JSON：第 74 个字符处换行或控制字符未转义', argument('"a\n"')],
+    ['syntax', '整条请求不是合法 JSON：第 83 个字符处缺少逗号或括号', id => order(id).slice(0, -1)],
+    ['syntax', '第 1 个调用不是合法 JSON：第 45 个字符处缺少字段名', id => '{"pi_request":"' + id + '","calls":[{"name":1,}]}'],
+    ['empty_calls', 'calls 为空：要么直接回答，要么给出非空 calls', id => order(id, [])],
+    ['fields', 'calls 不是数组', id => order(id, null)],
+    ['fields', '第 2 个调用应只有 name 和 arguments 两个字段', id => order(id, [operation, { name: 'lookup' }])],
+    ['duplicate_key', '第 1 个调用的 arguments 有重复字段：第 76 个字符处', argument('"a","slot":"b"')],
+    ['escape', '第 74 个字符处的转义不是 \\uXXXX', argument('"a\\n"'), false],
+    ['undeclared_tool', '第 2 个调用的 name 不是本轮可用的工具', id => order(id, [operation, { ...operation, name: 'other' }])],
+    ['schema', '第 1 个调用的 arguments 不符合 Schema：/slot must be equal to constant', argument('"a"')],
+    ['schema', '第 1 个调用的 arguments 不符合 Schema：/extra must NOT have additional properties', argument('"sample","extra":1')],
+  ]) for (const network of raw === undefined ? [true, false] : [raw]) {
+    const { toolCalls, verdicts: [first, second] } = await converse([bad, good], { raw: network });
+    assert.deepEqual([first.result, first.code, first.detail], ['invalid', code, detail]);
+    assert.ok(first.prompt.includes(detail) && first.prompt.includes(first.rewriteId));
+    assert.deepEqual(second, { result: 'tools' });
+    assert.deepEqual(toolCalls.map(item => item.function), [call.function]);
+  }
+});
+
+test('只认顶层的本轮编号，嵌套对象里的不算，calls 在前的合法请求照常执行', async () => {
+  for (const raw of [true, false]) {
+    for (const build of [id => '{"calls":[],"example":{"pi_request":"' + id + '",}}', id => '{"calls":[{"pi_request":"' + id + '",}]}',
+      id => '{"pi_request":"0badc0de","calls":[{"pi_request":"' + id + '",}]}', id => '[{"pi_request":"' + id + '",}]',
+      // 读到编号之前就已损坏，分不清后面的编号在哪一层。
+      id => '{"calls":[{"name":1,}],"pi_request":"' + id + '"}']) {
+      let text;
+      const { cleanText, toolCalls, verdicts } = await converse([id => (text = build(id))], { raw });
+      assert.deepEqual([cleanText, toolCalls, verdicts], [text, [], [{ result: 'text' }]]);
+    }
+    const reversed = id => JSON.stringify({ calls: [operation], pi_request: id });
+    assert.deepEqual((await converse([reversed], { raw })).toolCalls.map(item => item.function), [call.function]);
+    // 编号在损坏处之前的顶层，仍是本轮请求。
+    const { verdicts } = await converse([id => reversed(id).replace(/}$/, ',}'), good], { raw });
+    assert.deepEqual(verdicts.map(item => item.code), ['syntax', undefined]);
+  }
+});
+
+test('裁决核对实际交付的参数，无法精确交付的数值当场重写，合格的在插件入口也合格', async () => {
+  const number = value => id => order(id).replace('"sample"', value);
+  // 不限类型和允许 null 的声明会放过溢出后变成的 null。
+  for (const parameters of [{ type: 'object' }, { type: 'object', properties: { slot: { type: ['number', 'null'] } } }]) {
+    const declared = [{ type: 'function', function: { name: 'lookup', parameters } }];
+    for (const value of ['1e400', '-1e400', '[{"a":1e400}]', '1e-400', '12345678901234567890']) for (const raw of [true, false]) {
+      const { toolCalls, verdicts: [first] } = await converse([number(value), number('1')], { raw, declared });
+      assert.equal(first.code, 'number', value);
+      assert.match(first.detail, /^第 1 个调用的 arguments 有无法精确交付的数值：第 \d+ 个字符处$/);
+      assert.equal(toolCalls[0].function.arguments, '{"slot":1}');
+    }
+    for (const value of ['0', '-0', '1.50', '1e3', '1E+21', '-2.5e-7', '0.30000000000000004', '9007199254740991', 'null']) {
+      const { toolCalls, verdicts } = await converse([number(value)], { declared });
+      assert.deepEqual(verdicts, [{ result: 'tools' }], value);
+      assert.equal(JSON.parse(toolCalls[0].function.arguments).slot, Number(value) || (value === 'null' ? null : 0));
+      toolContract({ tools: declared, messages: prompt.messages }).checkCalls(toolCalls, 'tool_calls');
+    }
+  }
+});
+
+test('最多重写一次，重写后沿用作废编号也算不合格，直接回答照常交付', async () => {
+  const bad = id => order(id, []);
+  for (const [again, code] of [[bad, 'empty_calls'], [(_, old) => order(old), 'stale_request'], [(_, old) => bad(old), 'stale_request']]) {
+    const { error, toolCalls, verdicts } = await converse([bad, again]);
+    assert.equal(error, '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。');
+    assert.equal(toolCalls, undefined);
+    assert.deepEqual(verdicts.map(item => [item.code, !!item.prompt]), [['empty_calls', true], [code, false]]);
+  }
+  assert.equal((await converse([bad, () => '直接回答'])).cleanText, '直接回答');
+});
+
+test('旧脚本不支持重写时照旧整批失败，普通回答、旧轮编号和示例不触发重写', async () => {
+  assert.equal((await converse([id => order(id, [])], { canRewrite: false })).error, '网页工具请求格式无效，本批工具未执行。');
+  for (const build of [() => '普通回答', () => order('0badc0de', []), id => '示例：' + order(id, []), id => '```json\n' + order(id, []) + '\n```',
+    id => order(id) + '\n只是示例', () => order('0badc0de').slice(0, -1)]) for (const raw of [true, false]) {
+    let text;
+    const { cleanText, toolCalls, verdicts } = await converse([id => (text = build(id))], { raw });
+    assert.deepEqual([cleanText, toolCalls, verdicts], [text, [], [{ result: 'text' }]]);
+  }
+});
+
+test('要求重写时本轮保持打开，回执带纠错消息，字数计入网页累计长度，取消后不再裁决', () => {
+  const events = [], turns = new Turns(event => events.push(event)), tab = { id: 'a' }, abortState = {};
+  const post = (id, finalText) => {
+    let passed = false;
+    const res = { sendStatus: code => code, status: code => ({ json: value => [code, value] }) };
+    const reply = turns.accept({ body: { id, behaviour: 'message_completed', tabId: 'a', href: 'https://gemini.google.com/app', finalText, rewrite: true } },
+      res, () => { passed = true; }, tab);
+    return passed ? 'passed' : reply;
+  };
+  const verdicts = [{ result: 'invalid', code: 'schema', detail: '位置', rewriteId: 'new', prompt: '纠错' }, { result: 'tools' }];
+  turns.begin('t');
+  turns.prepare({ promptText: '题', abortState, review: () => verdicts.shift() }, tab, text => text.length);
+  turns.command('start_completion', 2, tab);
+  assert.deepEqual(post(2, '坏请求'), [200, { id: 2, rewrite: '纠错' }]);
+  assert.equal(turns.completedId, undefined);
+  assert.equal(abortState.attachmentChars, 5);
+  assert.equal(post(2, '好请求'), 'passed');
+  assert.equal(turns.completedId, 2);
+  assert.deepEqual(events.filter(event => event.stage === 'verdict').map(({ turn, at, stage, id, ...rest }) => rest),
+    [{ result: 'invalid', code: 'schema', detail: '位置', rewriteId: 'new' }, { result: 'tools' }]);
+  turns.release();
+  turns.prepare({ promptText: '题', abortState: {}, review: assert.fail }, tab, text => text.length);
+  turns.command('start_completion', 4, tab);
+  turns.command('stop_response', 5, tab);
+  assert.deepEqual(post(4, '坏请求'), [409, { cancelledId: 4 }]);
+});
+
 test('完成帧注明来源才算网络原文，释放后不沿用到下一轮', () => {
   const turns = new Turns(), tab = { id: 'a' };
   const complete = (id, source) => {
@@ -198,19 +329,21 @@ test('完成帧注明来源才算网络原文，释放后不沿用到下一轮',
 });
 
 test('流中本轮请求损坏时只提示未执行，不透传其他错误原文', async t => {
-  const reason = '网页工具请求格式无效，本批工具未执行。';
-  let message = reason;
+  const reason = '网页工具请求格式无效，本批工具未执行。', rewritten = '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。';
+  let message = rewritten;
   const app = await setup(t, res => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(frame({ role: 'assistant' }) + 'data: ' + JSON.stringify({ error: { message } }) + '\n\n' + done);
   });
   const ask = async () => (await app.chat({ ...prompt, tools })).text();
+  assert.ok((await ask()).includes(rewritten));
+  message = reason;
   const failure = await ask();
   assert.ok(failure.includes(reason));
   assert.doesNotMatch(failure, /\[DONE\]|tool_calls/);
   message += 'private detail';
   assert.doesNotMatch(await ask(), /private detail|本批工具未执行/);
-  assert.equal(app.calls.filter(c => c.body).length, 2);
+  assert.equal(app.calls.filter(c => c.body).length, 3);
 });
 
 test('工具请求不能指定本机调用 ID、夹带多余字段或传字符串代替参数对象', async () => {

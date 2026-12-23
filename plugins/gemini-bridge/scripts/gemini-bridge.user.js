@@ -464,8 +464,8 @@
         choose: () => ({ source: 'dom', reason: 'unavailable', detail: reason }) };
       return;
     }
-    // 文档实例、登记代次、指令和尝试序号。目前每轮只尝试一次。
-    const key = [documentId, registrations, turn.id, 1].join(':');
+    // 文档实例、登记代次、指令和尝试序号。请模型重写时同一指令会再发一次。
+    const key = [documentId, registrations, turn.id, turn.attempt].join(':');
     turn.capture = capture = createCapture(key, s.google);
     probe.arm(key);
   }
@@ -957,7 +957,7 @@
               if (JSON.parse(r.responseText).cancelledId === data.id) return resolve({ cancelled: true });
             } catch {}
           }
-          if ((method === 'GET' || data?.behaviour === 'text_plan') && r.status === 200) {
+          if ((method === 'GET' || ['text_plan', 'message_completed'].includes(data?.behaviour)) && r.status === 200) {
             try { return resolve(JSON.parse(r.responseText)); }
             catch { return reject(Object.assign(Error('网页桥响应不匹配'), { http: true })); }
           }
@@ -1567,13 +1567,19 @@
           note(s, 'complete');
           if (capture) s.google = capture.anchor();
           endCapture();
-          const reply = await post(s, 'message_completed', { id: turn.id,
+          // 向新网关声明能在同页重写。网关整批校验后才回执，不合格时回执带着纠错消息，本轮继续。
+          const reply = await post(s, 'message_completed', { id: turn.id, rewrite: s.diagnostics || undefined,
             ...(choice.source === 'network' ? { finalText: choice.text, source: 'network' } : { finalText: text }) });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
           if (!temporary() || !samePage(s)) throw new VerificationError('完成回执后页面核验失败');
           s.completedId = turn.id;
           s.completedModel = turn.target || s.model;
+          if (reply.rewrite) {
+            // 附件已随原题发出，这里只发一条正文，按同页续轮重新核对页面和档位。
+            Object.assign(turn, { attempt: 2, previousId: turn.id, plan: undefined, seen: undefined });
+            return start(s, turn, reply.rewrite);
+          }
           s.working = false;
           s.turn = null;
           return;
@@ -1652,7 +1658,7 @@
     turn.stage = 'sent';
     const issue = observeTurn(s, turn);
     note(s, 'send');
-    await post(s, 'ack', { id: turn.id });
+    if (turn.attempt === 1) await post(s, 'ack', { id: turn.id });
     if (issue) throw new VerificationError(issue);
     await monitor(s, turn);
   }
@@ -1690,7 +1696,7 @@
       case 'start_completion': {
         if ((!s.prompt && !s.plan) || s.plan !== action.plan) throw Error('缺少本轮指令');
         const text = s.prompt;
-        const turn = s.turn = { id, plan: s.plan, sent: false, target: targetModel(action.webTarget),
+        const turn = s.turn = { id, attempt: 1, plan: s.plan, sent: false, target: targetModel(action.webTarget),
           previousId: action.previousId, returningTools: action.returningTools, toolContinuation: action.toolContinuation === true };
         s.plan = undefined;
         s.prompt = '';

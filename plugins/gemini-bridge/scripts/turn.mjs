@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { messageText, toolRejection } from './session.mjs';
+import { exchangeLength, messageText, toolRejection } from './session.mjs';
 import { pageEvent } from './events.mjs';
 
 export const responseCode = 'response_failed';
@@ -30,6 +30,7 @@ export class Turns {
   #failed;
   #abortState;
   #plan;
+  #review;
   #log;
   #turn;
   #owners = new Map();
@@ -64,7 +65,8 @@ export class Turns {
     }
   }
 
-  prepare({ attachment, promptText, abortState }, tab, estimateTokens) {
+  prepare({ attachment, promptText, abortState, review }, tab, estimateTokens) {
+    this.#review = review;
     this.#note('plan', { promptChars: promptText.length,
       attachmentBytes: attachment && Buffer.byteLength(attachment.content) });
     this.#abortState = abortState;
@@ -104,6 +106,7 @@ export class Turns {
 
   release() {
     this.#plan = undefined;
+    this.#review = undefined;
     this.#started = false;
     this.#failed = undefined;
     this.#confirmed = undefined;
@@ -131,7 +134,7 @@ export class Turns {
       if (code !== toolRejection.code && error === failure) return { type: 'bridge_error', message: failure.message,
         code: returningTools && code !== selectionCode ? 'tool_' + code : code };
     }
-    return { type: 'bridge_error', message: error.message === invalidRequest ? invalidRequest : '网页桥生成失败' };
+    return { type: 'bridge_error', message: [invalidRequest, rewriteFailed].includes(error.message) ? error.message : '网页桥生成失败' };
   }
 
   accept(req, res, next, tab, pendingActions) {
@@ -192,10 +195,19 @@ export class Turns {
       if (data.behaviour === 'error') this.#current = undefined;
       this.#beforeSend = undefined;
       if (data.behaviour === 'message_completed') {
-        this.completedId = data.id;
-        this.fromNetwork = data.source === 'network';
+        const fromNetwork = data.source === 'network';
         // 网络正文已随页面记录记下，回答一栏留给 DOM 读数。
-        this.#note('completed', { id: data.id, answer: this.fromNetwork ? undefined : data.finalText });
+        this.#note('completed', { id: data.id, answer: fromNetwork ? undefined : data.finalText });
+        // 支持重写的脚本会等这里裁决。要重写时本轮保持打开，网页在同页发出纠错消息后再次交来候选。
+        const { prompt, ...verdict } = this.#review?.(data.finalText, fromNetwork, data.rewrite === true) ?? {};
+        if (verdict.result) this.#note('verdict', { id: data.id, ...verdict });
+        if (prompt) {
+          // 坏请求和纠错消息都留在网页上，同样计入网页累计长度。
+          this.#abortState.attachmentChars += exchangeLength(prompt, data.finalText);
+          return res.status(200).json({ id: data.id, rewrite: prompt });
+        }
+        this.completedId = data.id;
+        this.fromNetwork = fromNetwork;
         this.#current = undefined;
       }
     }
@@ -206,17 +218,20 @@ export class Turns {
 
 const end = '【END_RESPONSE】';
 export const invalidRequest = '网页工具请求格式无效，本批工具未执行。';
+export const rewriteFailed = '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。';
+
+const protocolText = id => [
+  'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
+  '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
+  // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
+  String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
+].join('\n');
 
 // 先按原结构组装，按 LF 规范化后的实际 UTF-16 长度选路。角色边界只来自消息数组。
 function planInput(messages, schema, id) {
   const single = messages.length === 1 && messages[0].role === 'user';
   if (single && !messageText(messages[0].content).trim()) throw Error('网页请求正文为空');
-  const protocol = id ? [
-    'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
-    '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
-    // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
-    String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
-  ].join('\n') : '';
+  const protocol = id ? protocolText(id) : '';
   const normalize = text => text.replace(/\r\n?/g, '\n');
   const declaration = id && schema ? '[TOOLS]:\n' + normalize(schema) : '';
   const records = messages.map(({ role, content, tool_call_id, tool_calls }) => {
@@ -254,67 +269,160 @@ function planInput(messages, schema, id) {
   };
 }
 
-// DOM 读数经过网页渲染。即使可解析，网页把双反斜杠折成一个也会把路径中的 \t 变成制表符，只放行 \uXXXX。
-// 此时字符串内的引号只能是 \u0022，每个字符串外的冒号对应一个字段，少了就是同名键被覆盖。
-const safeRendered = (text, fields) => !/\\(?!u[\da-fA-F]{4})/.test(text) &&
-  text.replace(/"[^"]*"/g, '').split(':').length - 1 === fields;
-
 const exactKeys = (item, a, b) => item && Object.hasOwn(item, a) && Object.hasOwn(item, b) && Object.keys(item).length === 2;
 
-// text 是已通过 JSON.parse 的原文。JSON.parse 会静默覆盖同名键，按对象逐层核对，转义写法不同也算同名。
-function hasDuplicateKey(text) {
-  const levels = [];
-  let last;
-  for (const [token] of text.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]:]/g)) {
-    if (token === '{' || token === '[') levels.push(new Set());
-    else if (token === '}' || token === ']') levels.pop();
-    else if (token === ':') {
-      const keys = levels.at(-1);
-      if (keys.has(last)) return true;
-      keys.add(last);
-    } else last = JSON.parse(token);
-  }
-  return false;
+// 数值的十进制原值，写法不同（1.50 与 1.5）仍相等。
+function decimal(text) {
+  const [, sign, whole, fraction = '', exponent = 0] = text.match(/^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/);
+  const digits = (whole + fraction).replace(/^0+/, ''), kept = digits.replace(/0+$/, '');
+  return kept && sign + kept + 'e' + (exponent - fraction.length + digits.length - kept.length);
 }
 
-// 不在解释、示例或历史中搜索工具。只有整条消息能代表当前轮次的请求。
-// raw 表示 text 是网络原文，没有经过网页渲染，标准 JSON 转义都可信。
-function requests(text, id, raw) {
-  let data, fields = 0;
+// 从头扫描 JSON。id 是语法出错之前在顶层读到的 pi_request，嵌套对象里的不算。issue 是第一处问题的类别和位置。
+// JSON.parse 不报准确位置，还会静默覆盖同名键、改动超出精度的数值。转义写法不同也算同名。
+function scan(text) {
+  const path = [], labels = { syntax: '不是合法 JSON', duplicate_key: '有重复字段', number: '有无法精确交付的数值' };
+  let at = 0, id, issue;
+  const describe = (code, position, what = '') => {
+    const [, index, field] = path[0] === 'calls' ? path : [];
+    const place = index === undefined ? '整条请求' : '第 ' + (index + 1) + ' 个调用' +
+      (['name', 'arguments'].includes(field) ? '的 ' + field + ' ' : '');
+    return { code, detail: place + labels[code] + '：第 ' + (position + 1) + ' 个字符处' + what };
+  };
+  const fail = (what, position = at) => { throw describe('syntax', position, what); };
+  const take = pattern => {
+    pattern.lastIndex = at;
+    const [found] = pattern.exec(text) ?? [''];
+    at += found.length;
+    return found;
+  };
+  const next = () => {
+    take(/[ \t\r\n]*/y);
+    return text[at];
+  };
+  function string() {
+    const start = at;
+    take(/"[^"\\\0-\x1f]*(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})[^"\\\0-\x1f]*)*/y);
+    if (at === text.length) fail('字符串没有结束');
+    if (text[at] !== '"') fail(text[at] === '\\' ? '反斜杠未转义' : '换行或控制字符未转义');
+    return JSON.parse(text.slice(start, ++at));
+  }
+  function value() {
+    const first = next();
+    if (first === '"') return string();
+    if (first === '{' || first === '[') return container(first === '{');
+    if (take(/true|false|null/y)) return;
+    const start = at, number = take(/-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y);
+    if (!number) fail('缺少有效的值');
+    if (!Number.isFinite(Number(number)) || decimal(number) !== decimal(String(Number(number)))) issue ??= describe('number', start);
+  }
+  function container(object) {
+    const close = object ? '}' : ']', keys = new Set();
+    at++;
+    if (next() === close) {
+      at++;
+      return;
+    }
+    for (let index = 0; ; index++) {
+      let key = index;
+      if (object) {
+        if (next() !== '"') fail('缺少字段名');
+        const start = at;
+        key = string();
+        if (keys.has(key)) issue ??= describe('duplicate_key', start);
+        keys.add(key);
+        if (next() !== ':') fail('缺少冒号');
+        at++;
+      }
+      path.push(key);
+      const quoted = next() === '"', item = value();
+      if (path.length === 1 && key === 'pi_request') id ??= item;
+      const last = at - 1, after = next();
+      if (after !== ',' && after !== close) {
+        // 字符串结束后还有别的文字，多半是里面的引号没有转义。
+        if (quoted && after) fail('引号未转义', last);
+        fail('缺少逗号或括号');
+      }
+      path.pop();
+      at++;
+      if (after === close) return;
+    }
+  }
   try {
-    data = JSON.parse(text, (_, value) => {
-      if (value && typeof value === 'object' && !Array.isArray(value)) fields += Object.keys(value).length;
-      return value;
-    });
-  } catch {
-    // 仅用开头的本轮编号识别损坏的请求，绝不从片段提取或修补调用。
-    if (text.match(/^\{\s*"pi_request"\s*:\s*"([a-f0-9]{8})"/)?.[1] !== id) return [];
+    value();
+    if (next()) fail('有多余内容');
+  } catch (error) { issue ??= error; }
+  return { id, issue };
+}
+
+// 不在解释、示例或历史中搜索工具。只有整条消息能代表当前轮次的请求，此时返回整批调用或第一处错误，否则返回空对象。
+// raw 表示 text 是网络原文，没有经过网页渲染，标准 JSON 转义都可信。
+function requests(text, id, raw, checkTools) {
+  let data;
+  try { data = JSON.parse(text); }
+  catch {
+    // 仅凭顶层的本轮编号识别损坏的请求，绝不从片段提取或修补调用。
+    const found = scan(text);
+    if (found.id !== id) return {};
     // 完整对象之后另有说明，仍是示例。
     const end = text.lastIndexOf('}') + 1;
     if (end && end < text.length) {
-      try { JSON.parse(text.slice(0, end)); return []; } catch {}
+      try { JSON.parse(text.slice(0, end)); return {}; } catch {}
     }
-    throw Error(invalidRequest);
+    return { issue: found.issue };
   }
-  if (data?.pi_request !== id) return [];
-  if (!Object.hasOwn(data, 'calls')) throw Error(invalidRequest);
-  if (!exactKeys(data, 'pi_request', 'calls')) return [];
-  if (!Array.isArray(data.calls) || !data.calls.length) throw Error(invalidRequest);
-  if (raw ? hasDuplicateKey(text) : !safeRendered(text, fields)) throw Error(invalidRequest);
-  return data.calls.map(call => {
-    if (!exactKeys(call, 'name', 'arguments') || typeof call.name !== 'string' ||
-        !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments))
-      throw Error(invalidRequest);
-    return { id: 'call_' + randomUUID().replaceAll('-', '').slice(0, 24), type: 'function',
-      function: { name: call.name, arguments: JSON.stringify(call.arguments) } };
-  });
+  if (data?.pi_request !== id) return {};
+  const issue = (code, detail) => ({ issue: { code, detail } });
+  if (!Object.hasOwn(data, 'calls')) return issue('fields', '缺少 calls');
+  if (!exactKeys(data, 'pi_request', 'calls')) return {};
+  const { calls } = data;
+  if (!Array.isArray(calls)) return issue('fields', 'calls 不是数组');
+  if (!calls.length) return issue('empty_calls', 'calls 为空：要么直接回答，要么给出非空 calls');
+  // DOM 读数经过网页渲染。即使可解析，网页把双反斜杠折成一个也会把路径中的 \t 变成制表符，只放行 \uXXXX。
+  const escaped = raw ? -1 : text.search(/\\(?!u[\da-fA-F]{4})/);
+  if (escaped >= 0) return issue('escape', '第 ' + (escaped + 1) + ' 个字符处的转义不是 \\uXXXX');
+  const found = scan(text);
+  if (found.issue) return { issue: found.issue };
+  for (const [index, call] of calls.entries()) {
+    const place = '第 ' + (index + 1) + ' 个调用';
+    if (!exactKeys(call, 'name', 'arguments')) return issue('fields', place + '应只有 name 和 arguments 两个字段');
+    if (typeof call.name !== 'string') return issue('fields', place + '的 name 不是字符串');
+    if (!call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments))
+      return issue('fields', place + '的 arguments 不是 JSON 对象');
+  }
+  // 核对的就是要交付的参数文本，不是解析出来的值。
+  const functions = calls.map(call => ({ name: call.name, arguments: JSON.stringify(call.arguments) }));
+  const mismatch = checkTools(functions);
+  return mismatch ? { issue: mismatch } : { calls: functions };
 }
 
-export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent, fromNetwork = () => false }) {
-  const id = hasTools && randomUUID().slice(0, 8);
+const requestId = () => randomUUID().slice(0, 8);
+
+export async function runTurn(run, { messages, schema, hasTools = Boolean(schema), abortState, emitContent,
+  fromNetwork = () => false, checkTools = () => undefined }) {
+  let id = hasTools && requestId(), rejectedId;
   const plan = planInput(messages, schema, id);
   let emitted = '', pending = '';
-  const final = await run({ ...plan, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
+  function inspect(text, raw) {
+    if (emitted || !id) return {};
+    const found = requests(text.trim(), id, raw, checkTools);
+    if (found.calls || found.issue || !rejectedId) return found;
+    // 重写时沿用作废编号的请求不能执行，也不能当作回答交付。
+    const { calls, issue } = requests(text.trim(), rejectedId, raw, checkTools);
+    return calls || issue ? { issue: { code: 'stale_request', detail: '沿用了已作废的 pi_request 编号' } } : {};
+  }
+  // 网页交来完整候选后等这里裁决。整批校验通过前不结束本轮，每个逻辑轮最多请模型重写一次。
+  function review(text, raw, canRewrite) {
+    if (!id) return;
+    const { calls, issue } = inspect(text, raw);
+    const verdict = { result: issue ? 'invalid' : calls ? 'tools' : 'text', ...issue };
+    if (!issue || rejectedId || !canRewrite) return verdict;
+    rejectedId = id;
+    id = requestId();
+    return { ...verdict, rewriteId: id,
+      prompt: '上一条工具请求没有执行：' + issue.detail + '。\n请用下面的新 pi_request 重写。\n\n' + protocolText(id) };
+  }
+  const final = await run({ ...plan, review, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
     onCleanDelta(delta) {
       pending += delta;
       // 可能是结构化请求时等完整回复。普通回复仍实时发送，保留可能被分块的尾标记。
@@ -329,7 +437,9 @@ export async function runTurn(run, { messages, schema, hasTools = Boolean(schema
   });
   if (abortState.aborted) return {};
   if (!final.startsWith(emitted)) throw Error('网页最终回复和已发送正文不一致');
-  const toolCalls = !emitted && id ? requests(final.trim(), id, fromNetwork()) : [];
+  const { calls = [], issue } = inspect(final, fromNetwork());
+  if (issue) throw Error(rejectedId ? rewriteFailed : invalidRequest);
+  const toolCalls = calls.map(fn => ({ id: 'call_' + randomUUID().replaceAll('-', '').slice(0, 24), type: 'function', function: fn }));
   const cleanText = toolCalls.length ? '' : final.replace(/【END_RESPONSE】\s*$/, '');
   if (cleanText.length > emitted.length) emitContent(cleanText.slice(emitted.length));
   return { toolCalls, cleanText };

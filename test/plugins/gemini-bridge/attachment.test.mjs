@@ -265,7 +265,7 @@ function fixture({ inputs, fault, auto }) {
       article.lastElementChild?.removeAttribute('data-testid');
       const exchange = el('div'), bubble = el('div'), content = el('div');
       exchange.dataset.testid = 'latest-turn-exchange';
-      exchange.id = '1af00' + state.completed;
+      exchange.id = '1af00' + (state.sent.length - 1);
       query.ariaLabel = '你';
       reply.ariaLabel = 'Gemini';
       query.dataset.testId = 'user-query';
@@ -274,7 +274,7 @@ function fixture({ inputs, fault, auto }) {
       reply.dataset.testId = 'model-response';
       reply.dataset.turnStatus = 'settled';
       const button = label => Object.assign(el('button'), { ariaLabel: label });
-      const file = inputs[state.completed].attachment;
+      const file = !state.rewritten && inputs[state.completed].attachment;
       if (file) {
         const name = 'coda-' + file.id + '.txt';
         const view = button('查看文件“' + (fault === '查看错名' ? 'coda-other.txt' : name) + '”');
@@ -302,7 +302,7 @@ function fixture({ inputs, fault, auto }) {
       inner.append(query, reply);
       exchange.append(inner);
       article.append(exchange);
-      reply.innerHTML = '<div data-model-response-turn-id="r' + state.completed + '"><div><div><div><p dir="ltr"><span></span></p></div></div></div></div>' +
+      reply.innerHTML = '<div data-model-response-turn-id="r' + (state.sent.length - 1) + '"><div><div><div><p dir="ltr"><span></span></p></div></div></div></div>' +
         '<div role="toolbar" data-testid="chat-response-action-bar" aria-label="回答操作"></div><p>Gemini 是一款 AI 工具，其回答未必正确无误。</p>';
       const request = state.sent.at(-1).match(/"pi_request":"([a-f0-9]{8})"/)[1];
       reply.querySelector('span').textContent = state.completed ? '完成【END_RESPONSE】' : JSON.stringify({
@@ -517,6 +517,10 @@ function fixture({ inputs, fault, auto }) {
     }
     if (frame.behaviour === 'ack' && frame.id === id && fault === '丢回执') return onerror();
     if (frame.behaviour === 'error') state.errors.push(frame);
+    if (frame.behaviour === 'message_completed' && fault === '附件重写' && !state.rewritten) {
+      state.rewritten = frame.finalText;
+      return json({ id, rewrite: '请重写，编号 "pi_request":"0badc0de"' });
+    }
     if (frame.behaviour === 'message_completed') {
       state.receipts.push(frame.id);
       state.replies.push(frame.finalText);
@@ -553,7 +557,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
   const run = async (plans, fault, category) => {
     const inputs = plans.map(({ promptText, attachment }) => ({ promptText, attachment }));
     await page.goto(url);
-    const auto = fault === '撤销' || plans.length === 4 || fault?.startsWith('轮次');
+    const auto = ['撤销', '附件重写'].includes(fault) || plans.length === 4 || fault?.startsWith('轮次');
     await page.evaluate(fixture, { inputs, fault, auto });
     await page.addScriptTag({ path: fileURLToPath(new URL('../../../plugins/gemini-bridge/scripts/gemini-bridge.user.js', import.meta.url)) });
     await page.getByRole('button', { name: auto ? /为本账号开启自动连接/ : /连接 Coda/ }).click();
@@ -573,6 +577,13 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
         assert.deepEqual(state.errors, []);
       }
       return state.replies;
+    }
+    if (fault === '附件重写') {
+      // 重写只发正文，不再领取计划、生成或上传文件。随后同页续轮照常。
+      assert.deepEqual(state.sent, [inputs[0].promptText, '请重写，编号 "pi_request":"0badc0de"', inputs[1].promptText]);
+      assert.deepEqual([state.pastes, state.writes, state.files], [1, 3, [inputs[0].attachment.content]]);
+      assert.deepEqual([state.receipts, state.errors], [[2, 4], []]);
+      return;
     }
     if (plans.length === 4 || fault.startsWith('轮次')) {
       const second = fault.startsWith('轮次');
@@ -627,6 +638,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
     await plan([{ role: 'user', content: '  原样追问\n\n含特殊字符 <>&  \n\t ' }], { hasTools: true })];
   assert.ok(sequence[1].promptText.startsWith(codes.map(m =>
     '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n') + '\n\nAnswer directly'));
+  await run(sequence.slice(0, 2), '附件重写');
   const numbered = await run(sequence, '轮次正常');
   assert.deepEqual(numbered.slice(1), ['CODE-LIME-7301 和 CODE-PLUM-9482', '完成【END_RESPONSE】']);
   for (const [category, faults] of Object.entries({

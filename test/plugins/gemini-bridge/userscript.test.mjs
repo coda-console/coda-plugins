@@ -234,6 +234,8 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
         if (event.behaviour === 'error' && page.holdError) return page.holdError(options);
         if (event.id === 4 && event.behaviour === conflict?.event)
           return options.onload({ status: 409, responseText: JSON.stringify({ cancelledId: conflict.id }) });
+        if (event.behaviour === 'message_completed' && page.rewrites?.length)
+          return options.onload({ status: 200, responseText: JSON.stringify({ id: event.id, rewrite: page.rewrites.shift() }) });
         if (event.behaviour === reject) return options.onload({ status: 403 });
       }
       options.onload({ status: 204 });
@@ -1542,6 +1544,45 @@ test('配 0.2.18 网关时，成功、核验失败和取消的回报都是原格
   await stopped.until(() => stopped.stops === 1);
   await new Promise(resolve => setImmediate(resolve));
   keys(stopped);
+});
+
+test('回执要求重写时在同页另发一条正文，多出的问答计入页面历史，续轮照常', async () => {
+  const p = page();
+  p.rewrites = ['请重写\n\n新编号'];
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('坏请求');
+  await p.until(() => p.sent.length === 2);
+  p.reply('好请求');
+  await p.until(() => p.events.filter(e => e.finalText).length === 2);
+  p.enqueue('prompt', 5, { text: '工具结果' });
+  p.enqueue('start_completion', 6, { previousId: 4, returningTools: true });
+  await p.until(() => p.sent.length === 3);
+  p.reply('完成');
+  await p.until(() => p.events.at(-1)?.finalText === '完成');
+  assert.deepEqual(p.sent, ['test tools\n\ncall lookup', '请重写\n\n新编号', '工具结果']);
+  assert.deepEqual(p.events.filter(e => e.finalText).map(e => [e.id, e.finalText, e.rewrite]),
+    [[4, '坏请求', true], [4, '好请求', true], [6, '完成', true]]);
+  assert.deepEqual(p.events.filter(e => e.behaviour === 'ack').map(e => e.id), [1, 3, 4, 5, 6]);
+  assert.equal(p.traces.filter(entry => entry.stage === 'send' && entry.id === 4).length, 2);
+});
+
+test('写入纠错消息期间取消或出现手动编辑时不再发送', async () => {
+  for (const action of ['取消', '换档', '编辑']) {
+    const p = page();
+    p.rewrites = ['请重写'];
+    ask(p);
+    await p.until(() => p.sent.length === 1);
+    p.reply('坏请求');
+    await p.until(() => p.inputs.length === 2);
+    if (action === '取消') p.enqueue('stop_response', 5);
+    if (action === '换档') p.model = 'Carbon 高';
+    if (action === '编辑') p.edit();
+    if (action === '取消') await p.pass(3000);
+    else await p.until(() => p.button.textContent.includes('本轮结果未确认'));
+    assert.equal(p.sent.length, 1, action);
+    assert.equal(p.events.filter(e => e.finalText).length, 1, action);
+  }
 });
 
 test('核验失败时记录只带最近一次核验过的回答，不从当前页面另取', async () => {

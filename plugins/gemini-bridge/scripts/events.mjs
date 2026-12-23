@@ -28,6 +28,7 @@ const stages = {
   request: { model: text, effort: text, messages: number, tools: number, toolReturn: flag },
   command: sent, claim: { command: text }, plan: { promptChars: number, attachmentBytes: number },
   attachment: { step: text }, ack: {}, completed: { answer: text }, end: { result: text },
+  verdict: { result: text, code: text, detail: text, rewriteId: text },
   cancel: { ...scene, ...sent },
   error: { ...pageStages.error, code: text, status: number },
 };

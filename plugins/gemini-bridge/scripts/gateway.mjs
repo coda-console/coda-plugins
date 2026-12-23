@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { loadSource, revision } from './source.mjs';
 import { installation, poll } from './connection.mjs';
 import * as session from './session.mjs';
+import { toolContract } from './tools.mjs';
 import { runTurn, Turns } from './turn.mjs';
 
 const source = session.adapt(await loadSource(process.env.CODA_PLUGIN_STATE));
@@ -53,7 +54,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
     const { toolCalls, cleanText } = await runTurn(input => {
       inputTokens = turns.prepare(input, tab(), estimateTokens);
       return runSingleGeminiTurn(input);
-    }, { ...input, abortState, emitContent, fromNetwork: () => turns.fromNetwork });
+    }, { ...input, abortState, emitContent, fromNetwork: () => turns.fromNetwork, checkTools: toolContract(req.body).mismatch });
     if (abortState.aborted) return;
     if (ghostSession) {
       ghostSession.previous = session.previousTurn(req.body, toolCalls, cleanText, turns.completedId);
@@ -107,13 +108,13 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
       page.lastPoll = Date.now();
     }
   };`,
-  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session']);
+  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session', 'toolContract']);
 const bridge = factory(createRequire(import.meta.url),
   { env: {}, hrtime: process.hrtime, stdout: { write: noop } },
   { log: noop, warn: noop, error: noop },
   async () => { throw new Error('网页桥仅支持文本'); },
   // 黑匣子事件经进程管道交给插件模块写盘。
-  new Turns(event => process.stdout.write(JSON.stringify(event) + '\n')), runTurn, session);
+  new Turns(event => process.stdout.write(JSON.stringify(event) + '\n')), runTurn, session, toolContract);
 
 // 只允许上游用户脚本的两个入口和本机状态。模型入口的随机前缀只通过进程管道交给插件。
 const server = createServer((req, res) => {

@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, invalidRequest, mismatchCode, responseCode, responseMessage, rewriteFailed, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -52,6 +52,8 @@ function chatBody(input, owner, managed) {
     messages, tools: !managed && input.tool_choice === 'none' ? [] : input.tools, tool_choice: input.tool_choice,
     stream: input.stream !== false };
 }
+
+const rejected = error => [invalidRequest, rewriteFailed].includes(error?.message);
 
 class ResponseFailure extends Error {
   constructor(reason) {
@@ -104,7 +106,7 @@ async function upstream(port, prefix, signal, body, session, turn) {
     if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
       const detail = await readJSON(reply).catch(() => null);
       checkGatewayError(detail?.error);
-      if (detail?.error?.message === invalidRequest) throw failure(422, invalidRequest);
+      if (rejected(detail?.error)) throw failure(422, detail.error.message);
     }
     reply.destroy();
     throw failure(reply.statusCode >= 400 ? reply.statusCode : 502, '网页桥请求失败 (HTTP ' + reply.statusCode + ')');
@@ -135,7 +137,7 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
       }
       const frame = JSON.parse(data);
       if (managed) checkGatewayError(frame?.error, beforeContent);
-      if (frame?.error?.message === invalidRequest) throw failure(422, invalidRequest);
+      if (rejected(frame?.error)) throw failure(422, frame.error.message);
       if (frame?.error || !Array.isArray(frame?.choices)) throw failure(502, managed ? '网页桥生成失败' : '网页桥生成失败，请检查网页连接及额度');
       const choice = frame.choices[0];
       if (frame.choices.length > 1 || (choice && finished)) throw failure(502, '网页桥返回了多余的回复');
