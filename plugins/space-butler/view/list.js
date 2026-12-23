@@ -1,5 +1,5 @@
 // 头顶那块里的列表（菜单、准备按钮、候选目录）的节点：`doc` 是 document，`dataset` 只能写进 node.dataset，不能整个赋值。
-import { menuModel } from './rules.js';
+import { menuModel, unreadNote } from './rules.js';
 
 export const el = (doc, tag, props = {}, ...children) => {
   const { dataset, ...rest } = props, node = doc.createElement(tag);
@@ -24,7 +24,7 @@ const PREPARED = {
   error: out => ({ note: out.text, err: true, again: '准备管家目录', primary: true }),
 };
 
-/** 当前面板（'menu'、'prepare'、'candidates'）要显示的节点；`ui` 是 `{ busy, prepared, settingsOpen }`（prepared 是上一次准备的结果或 null），`world` 是 main.mjs 推来的状态。 */
+/** 当前面板（'menu'、'prepare'、'candidates'、'unknown'）要显示的节点；`ui` 是 `{ busy, prepared, settingsOpen }`（prepared 是上一次准备的结果或 null），`world` 是 main.mjs 推来的状态。 */
 export function listNodes(doc, panel, world, ui) {
   if (panel === 'prepare') {
     if (ui.busy) return [el(doc, 'button', { className: 'primary', disabled: true, textContent: '正在准备…', dataset: { act: 'prepare' } })];
@@ -37,6 +37,10 @@ export function listNodes(doc, panel, world, ui) {
       shown.again ? el(doc, 'button', { className: shown.primary ? 'primary' : '', disabled, textContent: shown.again, dataset: { act: 'prepare' } }) : null,
     ].filter(Boolean);
   }
+  if (panel === 'unknown') return [
+    el(doc, 'div', { className: 'note err', textContent: unreadNote(world.project) }),
+    el(doc, 'button', { className: 'primary', textContent: '重试', dataset: { act: 'retry' } }),
+  ];
   if (panel === 'candidates') {
     // 同名的候选在名称后附上 ID 前 8 位（单独一段、不收缩，名称再长也省略名称而不是它），好分得清。
     const candidates = world.project?.candidates ?? [], names = candidates.map(each => each.name);

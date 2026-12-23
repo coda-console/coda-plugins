@@ -14,16 +14,22 @@ export const characterOf = value => CHARACTERS.includes(value) ? value : 'pina';
 export const projectIdOf = value => typeof value === 'string' ? value.trim() : '';
 
 // 管家目录：配置的还在就认配置的（查到它没开控制面时带 missingControl）；没配或已不在（记下 staleProjectId 作提示）时找
-// 控制面和空间管家都生效的空目录，一个就选中，多个交给用户按名称选（chosen 是他选过的），都没有是 missing。
-// `effective`：目录 ID → 在那里生效的插件 ID；还没查到的目录没有这一项。
-export function locateProject(projects, effective, configured, chosen = null) {
+// 控制面和空间管家都生效的空目录，一个就选中，多个交给用户按名称选（chosen 是他选过的）。一个也没找到时，有空目录没查到
+// 就是 unknown（带原因），都查到了才是 missing。
+// `readings`：目录 ID → 最近一次查询的结果，在那里生效的插件 ID 或那次的错误；还没查过的目录没有这一项。
+export function locateProject(projects, readings, configured, chosen = null) {
   const configuredEntry = configured ? projects.find(each => each.id === configured) : null;
   if (configuredEntry) {
-    return { status: 'ready', id: configuredEntry.id, name: configuredEntry.spec?.name ?? '', missingControl: effective.get(configuredEntry.id)?.has(TOOLS) === false };
+    const read = readings.get(configuredEntry.id);
+    return { status: 'ready', id: configuredEntry.id, name: configuredEntry.spec?.name ?? '', missingControl: read instanceof Set && !read.has(TOOLS) };
   }
   const stale = configured ? { staleProjectId: configured } : {};
-  const found = projects.filter(entry => entry.spec?.provider === 'empty' && NEEDED.every(id => effective.get(entry.id)?.has(id)));
-  if (!found.length) return { status: 'missing', ...stale };
+  const empty = projects.filter(entry => entry.spec?.provider === 'empty'), reading = entry => readings.get(entry.id);
+  const found = empty.filter(entry => reading(entry) instanceof Set && NEEDED.every(id => reading(entry).has(id)));
+  if (!found.length) {
+    const failure = empty.map(reading).find(read => read instanceof Error);
+    return failure ? { status: 'unknown', message: failure.message, ...stale } : { status: 'missing', ...stale };
+  }
   const entry = found.length === 1 ? found[0] : found.find(each => each.id === chosen);
   if (entry) return { status: 'ready', id: entry.id, name: entry.spec?.name ?? '', missingControl: false, ...stale };
   return { status: 'ambiguous', candidates: found.map(each => ({ id: each.id, name: each.spec?.name ?? '' })), ...stale };
@@ -58,8 +64,8 @@ let stop = null;
 export async function activate(coda) {
   const views = new Set(), disposables = [];
   const projects = new Map(), threads = new Map(), runtime = new Map(), rank = new Map();
-  // 查过的目录里生效的插件（`locateProject` 的 effective），和每个目录最近一次查询的序号。头一遍查完（surveyed）之前不说有没有管家目录。
-  const effective = new Map(), asked = new Map(), inspecting = new Set();
+  // 查过的目录最近一次查询的结果（`locateProject` 的 readings），和每个目录最近一次查询的序号。头一遍查完（surveyed）之前不说有没有管家目录。
+  const readings = new Map(), asked = new Map(), inspecting = new Set();
   let surveyed = false;
   let settings = { agent: null, character: 'pina', project: '' };
   let replayed = false, topRank = 0, batch = null;
@@ -67,14 +73,14 @@ export async function activate(coda) {
   let state = null;
 
   const snapshot = () => {
-    const project = surveyed ? locateProject([...projects.values()], effective, settings.project, chosen) : null;
+    const project = surveyed ? locateProject([...projects.values()], readings, settings.project, chosen) : null;
     return { agent: settings.agent, character: settings.character, project, pendingCount,
       ...butlerThreads([...threads.values()], runtime, project?.status === 'ready' ? project.id : null, rank) };
   };
   const update = () => {
     if (stopped) return;
     const next = snapshot();
-    if (next.project && next.project.status !== 'missing') proposed = null;
+    if (next.project?.status === 'ready' || next.project?.status === 'ambiguous') proposed = null;
     if (JSON.stringify(next) === JSON.stringify(state)) return;
     state = next;
     for (const view of views) view.postMessage({ type: 'state', ...state });
@@ -94,23 +100,23 @@ export async function activate(coda) {
   // 只问可能是管家目录的：空目录，和设置里指定的那个。
   const relevant = entry => entry.spec?.provider === 'empty' || entry.id === settings.project;
   // 一个目录现在生效的插件，由宿主算。`plugin-contributions` 不在任何权限组里，经控制面的只读查询问。
-  // 只认最近一次问的结果；问不到就保留上一次的，返回这次的错误。
+  // 只认最近一次问的结果，问不到记下错误。
   const inspect = async id => {
     const run = (asked.get(id) ?? 0) + 1;
     asked.set(id, run);
+    let read;
     try {
       const { result } = await coda.query(control(), 'query', { kind: PROJECT, id, operation: 'plugin-contributions' });
-      if (asked.get(id) === run) effective.set(id, new Set(result.plugins.map(each => each.plugin)));
-      return null;
-    } catch (error) { return error; }
+      read = new Set(result.plugins.map(each => each.plugin));
+    } catch (error) { read = error instanceof Error ? error : new Error(String(error)); }
+    if (asked.get(id) === run) readings.set(id, read);
   };
-  // 查这几个目录（默认所有相关的），查完推状态；返回头一个错误。
+  // 查这几个目录（默认所有相关的），查完推状态。
   const survey = async (entries = [...projects.values()].filter(relevant)) => {
     const run = Promise.all(entries.map(entry => inspect(entry.id)));
     inspecting.add(run);
-    const failures = await run.finally(() => inspecting.delete(run));
+    await run.finally(() => inspecting.delete(run));
     update();
-    return failures.find(Boolean) ?? null;
   };
   // 目录或设置变了：只重查那一个。控制面就绪之前的由激活时的头一遍带上。
   const recheck = id => {
@@ -152,13 +158,20 @@ export async function activate(coda) {
       return { ok: false, status: 'error', error: { code: error?.code ?? 'error', message: `读不到本机的目录：${error?.message ?? error}` } };
     }
     if (!machineId) return { ok: false, status: 'error', error: { code: 'unavailable', message: '本机的控制面还没就绪' } };
-    // 提议前把相关目录重查一遍；有查不到的就不知道是不是已经有了，不提议。
-    const failure = await survey();
+    // 已经有可用的管家目录就不提议；否则相关目录的最新读数须都成功，缺哪一个都不知道是不是已经有了，也不提议。
+    const halted = () => {
+      const located = snapshot().project;
+      if (located.status === 'ready' || located.status === 'ambiguous') return { ok: true, status: 'exists', project: located };
+      const unread = [...projects.values()].filter(relevant).map(entry => readings.get(entry.id)).filter(read => !(read instanceof Set));
+      if (!unread.length) return null;
+      const failure = unread.find(Boolean);
+      return { ok: false, status: 'error', error: { code: failure?.code ?? 'error', message: `读不到目录里生效的插件：${failure?.message ?? '还没读完，请重试'}` } };
+    };
+    await survey();
     surveyed = true;   // 激活时的头一遍可能还没查完
     update();
-    const located = snapshot().project;
-    if (located.status !== 'missing') return { ok: true, status: 'exists', project: located };
-    if (failure) return { ok: false, status: 'error', error: { code: failure.code ?? 'error', message: `读不到目录里生效的插件：${failure.message ?? failure}` } };
+    const before = halted();
+    if (before) return before;
     // 宿主未必让待签列表认出插件自己发起的项，所以刚排进去的那条记在 proposed 里，待签队列清空（0）或目录出现才放弃它；
     // 强制只是这一次不复用它，新的提议排上了才换掉它。
     // 读不到待签列表就不知道有没有排着，不提议，交给用户重试。
@@ -174,8 +187,8 @@ export async function activate(coda) {
     }
     // 查待签期间，watch 可能已经收到了管家目录。
     await Promise.all(inspecting);
-    const current = snapshot().project;
-    if (current.status !== 'missing') return { ok: true, status: 'exists', project: current };
+    const after = halted();
+    if (after) return after;
     if (queued) return { ok: true, status: 'reused', actionId: queued, canForce: true };
     // 旧编号只能防止重复提议，其他操作也可能让待签数不为零。
     if (proposed && !force) return { ok: true, status: 'unconfirmed', actionId: proposed, canForce: true };
@@ -198,8 +211,11 @@ export async function activate(coda) {
       view.onClose(() => views.delete(view));
       view.onMessage(async message => {
         if (message?.type === 'hello') { update(); view.postMessage({ type: 'state', ...state }); }
-        // 用户展开了面板：改环境里的插件开关不会惊动目录记录，这时重查一遍。
-        else if (message?.type === 'refresh') { if (surveyed) await survey(); }
+        // 用户轻点了角色或展开了面板：改环境里的插件开关不会惊动目录记录，这时重查一遍。带 request 的（轻点）查完回一份状态。
+        else if (message?.type === 'refresh') {
+          if (surveyed) { await survey(); await Promise.all(inspecting); }
+          if (message.request) { update(); view.postMessage({ type: 'state', ...state, request: message.request }); }
+        }
         else if (message?.type === 'selectProject') {
           if (typeof message.id === 'string' && projects.has(message.id)) { chosen = message.id; update(); }
         } else if (message?.type === 'prepareProject') {

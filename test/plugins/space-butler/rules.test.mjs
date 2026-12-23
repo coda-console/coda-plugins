@@ -180,6 +180,7 @@ test('轻点按目录状态分支：ready 在 Mac 开输入框、在 iPhone 直�
   assert.equal(tapped({ status: 'missing' }), 'prepare');
   assert.equal(tapped({ status: 'missing', staleProjectId: 'x' }, { phone: true }), 'prepare', '手配的目录失效了也照常一键准备');
   assert.equal(tapped({ status: 'ambiguous', candidates: [] }), 'candidates');
+  assert.equal(tapped({ status: 'unknown', message: '忙' }), 'unknown');
   assert.equal(tapped(null), 'none');
   assert.equal(tapped({ status: 'ready' }, { panel: 'input' }), 'close', '再点收起');
   assert.equal(tapped({ status: 'ready' }, { tucked: 'left', panel: 'menu' }), 'untuck', '半藏的先探出');

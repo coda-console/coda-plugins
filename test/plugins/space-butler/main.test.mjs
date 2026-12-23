@@ -149,21 +149,47 @@ test('a directory is asked again when its record moves or a panel is opened, and
   assert.deepEqual(h.inspected, ['p2', 'p2', 'p3'], 'only the one that moved');
 });
 
-test('a directory whose plugins cannot be read is not taken as lacking them, and nothing is proposed', async t => {
+const BUSY = () => Object.assign(new Error('忙'), { code: 'busy' });
+const UNREAD = { ok: false, status: 'error', error: { code: 'busy', message: '读不到目录里生效的插件：忙' } };
+
+test('a directory whose latest read failed is said to be unread, not missing, and nothing is proposed until it is read', async t => {
   const { h, page, state } = await started({ projects: [GOOD] }, t);
-  h.failInspect(Object.assign(new Error('忙'), { code: 'busy' }));
-  page.tell({ type: 'refresh' });
+  h.failInspect(BUSY());
+  page.tell({ type: 'refresh', request: 3 });
   await tick();
-  assert.equal(state().project.id, 'p1', 'what was last read stays');
-  deactivate();
+  assert.deepEqual([state().project, state().request], [{ status: 'unknown', message: '忙' }, 3]);
+  page.tell({ type: 'prepareProject', request: 7 });
+  await tick();
+  assert.deepEqual(page.got.filter(m => m.type === 'prepared').at(-1), { type: 'prepared', request: 7, ...UNREAD });
+  assert.equal(h.calls.length, 0);
+  h.failInspect(null);
+  page.tell({ type: 'refresh', request: 4 });
+  await tick();
+  assert.deepEqual([state().project.id, state().request], ['p1', 4]);
+});
+
+test('the first survey failing says unread, not missing', async t => {
   const blind = host({ projects: [GOOD] });
-  blind.failInspect(Object.assign(new Error('忙'), { code: 'busy' }));
+  t.after(deactivate);
+  blind.failInspect(BUSY());
   await activate(blind.coda);
-  const fresh = blind.open();
-  fresh.tell({ type: 'prepareProject', request: 7 });
+  const page = blind.open();
+  page.tell({ type: 'hello' });
+  assert.equal(page.got.at(-1).project.status, 'unknown');
+});
+
+test('a read that fails while prepare looks at the queue stops the proposal', async t => {
+  const { h, page } = await started({ projects: [project('p2', '随便')] }, t);
+  h.queue(() => {
+    h.failInspect(BUSY());
+    h.put('coda/project@1', project('p5', '刚冒出来的', { on: BOTH }));
+    return [];
+  });
+  page.tell({ type: 'prepareProject', request: 7 });
   await tick();
-  assert.deepEqual(fresh.got.at(-1), { type: 'prepared', request: 7, ok: false, status: 'error', error: { code: 'busy', message: '读不到目录里生效的插件：忙' } });
-  assert.equal(blind.calls.length, 0);
+  await tick();
+  assert.deepEqual(page.got.filter(m => m.type === 'prepared').at(-1), { type: 'prepared', request: 7, ...UNREAD });
+  assert.equal(h.calls.length, 0);
 });
 
 test('several candidates are listed, and the one the user picks is used', async t => {

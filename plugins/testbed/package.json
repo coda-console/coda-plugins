@@ -6,7 +6,7 @@
   "icon": { "symbol": "iphone", "color": "gray" },
   "version": "5.2.2",
   "engines": {
-    "coda": 17
+    "coda": 100
   },
   "coda": {
     "channels": [

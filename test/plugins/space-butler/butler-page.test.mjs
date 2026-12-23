@@ -30,13 +30,13 @@ const element = tag => ({
 const SCREEN = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible: { x: 0, y: 25, width: 1440, height: 805 } }];
 let loaded = 0;
 
-async function page(t) {
+async function page(t, platform = 'macos') {
   const elements = new Map(), doc = { listeners: {} };
   const log = { gestures: [], sent: [], bridge: null, posted: [], opened: [], frames: [], layouts: [] };
   const opens = [];
   const deferOpen = () => { const call = Promise.withResolvers(); opens.push(call.promise); return call; };
   const coda = {
-    platform: 'macos', screens: async () => SCREEN, on() {}, close() {}, layout: async layout => { log.layouts.push(layout); },
+    platform, screens: async () => SCREEN, on() {}, close() {}, layout: async layout => { log.layouts.push(layout); },
     place: async rect => { if ('width' in rect) Object.assign(globalThis, { innerWidth: rect.width, innerHeight: rect.height }); return { ...rect }; },   // 宿主照单放好，视口随之跟上
     open: async target => { log.opened.push(target); return opens.shift() ?? null; }, postMessage: async message => { log.posted.push(message); return true; },
   };
@@ -62,19 +62,71 @@ async function page(t) {
     $('text').listeners.keydown[0]({ key: 'Escape', preventDefault() {} });
     for (const fn of doc.listeners.keydown) fn({ key: 'Escape' });
   };
-  const world = project => log.bridge.handlers.state({ project, pendingCount: 0, threads: [] });
+  let located = null;
+  const world = (project, extra = {}) => { located = project; log.bridge.handlers.state({ project, pendingCount: 0, threads: [], ...extra }); };
+  // 轻点；页面请模块重新定位时（带 request 的 refresh），模块回一份状态，`fresh` 是这时查到的定位，不给就是没变。
+  const tap = (fresh = located) => {
+    const before = log.sent.length;
+    hands().tap();
+    const request = log.sent.slice(before).find(message => message.request)?.request;
+    if (request) world(fresh, { request });
+    return request;
+  };
   const prepares = () => log.posted.filter(m => m.type === 'prepareProject');
   const reply = (message, request = prepares().at(-1).request) => log.bridge.handlers.prepared({ type: 'prepared', request, ...message });   // main.mjs 回显这一轮的 request
   const frames = async n => { for (let i = 0; i < n && log.frames.length; i++) { log.frames.shift()(); await flush(); } };   // 至多推进 n 帧，帧循环睡着就停
-  return { log, $, hands, shown, click, escape, world, reply, prepares, deferOpen, frames, tick: ms => t.mock.timers.tick(ms) };
+  return { log, $, hands, tap, shown, click, escape, world, reply, prepares, deferOpen, frames, tick: ms => t.mock.timers.tick(ms) };
 }
+
+const READY = { status: 'ready', id: 'old' };
+// iPhone 上角色起始是探头的，第一下只弹出来站好。
+async function standing(t, platform) {
+  const p = await page(t, platform);
+  if (platform === 'ios') p.hands().tap();
+  return p;
+}
+for (const platform of ['macos', 'ios']) {
+  test(`轻点先重新定位再开（${platform}）：回话前什么都不开，目录资格已变就不开旧目录`, async t => {
+    const p = await standing(t, platform);
+    p.world(READY);
+    p.hands().tap();
+    const { request } = p.log.sent.at(-1);
+    assert.ok(request, '轻点请模块重新定位');
+    assert.deepEqual([p.log.opened, p.shown()], [[], null]);
+    p.world({ status: 'missing' }, { request });
+    assert.deepEqual([p.log.opened, p.shown()], [[], ['[准备管家目录]']]);
+  });
+
+  test(`查不到目录时说原因、可重试（${platform}）：重试查到了就照常打开`, async t => {
+    const p = await standing(t, platform);
+    p.world(READY);
+    p.tap({ status: 'unknown', message: '忙' });
+    assert.deepEqual([p.log.opened, p.shown()], [[], ['查不到目录里生效的插件：忙', '[重试]']]);
+    p.click('重试');
+    p.world({ status: 'ready', id: 'new' }, { request: p.log.sent.findLast(message => message.request).request });
+    if (platform === 'ios') assert.deepEqual(p.log.opened, [{ draft: { project: 'new' } }]);
+    else assert.deepEqual([p.$('panel').hidden, p.$('text').hidden], [false, false]);
+  });
+}
+
+test('输入框开着时资格变了：换到对应的面板，打的字留着', async t => {
+  const p = await page(t);
+  p.world(READY);
+  p.tap();
+  p.$('text').value = '帮我看看';
+  p.world({ status: 'ambiguous', candidates: [{ id: 'a', name: '甲' }, { id: 'b', name: '乙' }] });
+  assert.deepEqual([p.$('text').hidden, p.shown()], [true, ['[]', '[]']]);
+  p.world({ status: 'ready', id: 'a' });
+  p.tap();
+  assert.deepEqual([p.$('text').hidden, p.$('text').value], [false, '帮我看看']);
+});
 
 // 打开准备面板并点「准备管家目录」：在途。
 async function inFlight(t) {
   const p = await page(t);
   assert.equal(p.log.gestures.length, 1, 'the hands are listened to');
   p.world({ status: 'missing' });
-  p.hands().tap();
+  p.tap();
   assert.deepEqual(p.shown(), ['[准备管家目录]']);
   assert.deepEqual(p.log.sent.at(-1), { type: 'refresh' }, '展开面板时让模块重查目录里生效的插件');
   p.click('准备管家目录');
@@ -87,7 +139,7 @@ async function inFlight(t) {
 test('在途锁：Esc 的两条按键路径、轻点、长按换菜单、拖动与重复点击都丢不掉这次准备，也不重复发', async t => {
   const p = await inFlight(t);
   p.escape();
-  p.hands().tap();
+  p.tap();
   p.hands().long();
   p.hands().two();
   p.hands().drag.start({ x: 300, y: 300, screenX: 300, screenY: 300 });
@@ -193,7 +245,7 @@ for (const late of ['成功', '失败']) {
     assert.ok(p.shown());
     p.escape();
     assert.equal(p.shown(), null);
-    p.hands().tap();
+    p.tap();
     if (late === '成功') call.resolve(null);
     else call.reject(new Error('旧错误'));
     await flush();
@@ -258,7 +310,7 @@ for (const route of ['普通重开', '超时后安全重试', '超时核对后�
       }
     }
     if (route === '超时后安全重试') p.click('核对并重试准备');
-    else { p.hands().tap(); p.click('准备管家目录'); }
+    else { p.tap(); p.click('准备管家目录'); }
     await flush();
     assert.deepEqual(p.prepares(), [{ type: 'prepareProject', request: 1 }, { type: 'prepareProject', request: 2 }]);
     const opens = p.log.opened.length;
@@ -275,7 +327,7 @@ for (const route of ['普通重开', '超时后安全重试', '超时核对后�
     assert.equal(p.prepares().length, 2);
     assert.equal(p.shown(), null);
 
-    p.hands().tap();
+    p.tap();
     p.click('准备管家目录');
     await flush();
     assert.deepEqual(p.prepares().at(-1), { type: 'prepareProject', request: 3 });
@@ -302,7 +354,7 @@ test('复用已有的提议：去控制面签并留「重新发起」（带 forc
   p.reply({ ok: true, status: 'pending', actionId: 'a2' });
   assert.equal(p.log.opened.length, 1, 'only the reused one opened the control page');
   p.world({ status: 'missing' });
-  p.hands().tap();
+  p.tap();
   p.tick(20000);
   assert.deepEqual(p.shown(), ['[准备管家目录]'], 'a fresh panel is not touched by the old wait');
 });
@@ -323,7 +375,7 @@ test('每轮只认回显自己 request 的回复：超时后核对并重试准�
   p.world({ status: 'ready', id: 'p1' });
   assert.equal(p.shown(), null);
   p.world({ status: 'missing' });
-  p.hands().tap();
+  p.tap();
   p.tick(20000);
   p.reply({ ok: true, status: 'pending', actionId: 'late' }, 3);
   assert.deepEqual(p.shown(), ['[准备管家目录]'], 'the wait ended when the directory showed up');
@@ -337,29 +389,29 @@ const toEdge = async (hands, end = {}) => { hands.drag.move(at(-3000, 300)); han
 test('在途时拖到屏幕边缘不贴边藏起面板：提交前按下、提交后松手或取消的拖动都一样；结案后拖动照常贴边', async t => {
   const p = await page(t);
   p.world({ status: 'missing' });
-  p.hands().tap();
+  p.tap();
   p.hands().drag.start(at(300, 300));                                       // 提交之前就按下了
-  p.hands().tap();
+  p.tap();
   p.click('准备管家目录');
   await flush();
   await toEdge(p.hands());                                                   // 提交之后才松手
   assert.deepEqual(p.shown(), ['[正在准备…·禁用]']);
   p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
-  p.hands().tap();
+  p.tap();
   assert.equal(p.shown(), null, 'not tucked: the tap closes the panel');
-  p.hands().tap();
+  p.tap();
   p.click('准备管家目录');
   await flush();
   p.hands().drag.start(at(300, 300));
   await toEdge(p.hands(), { cancelled: true });                              // 拖动被取消
   p.reply({ ok: false, status: 'rejected', error: { code: 'forbidden', message: '没有权限' } });
-  p.hands().tap();
+  p.tap();
   assert.equal(p.shown(), null, 'a cancelled drag does not tuck either');
   p.hands().drag.start(at(300, 300));                                        // 结案之后
   await toEdge(p.hands());
-  p.hands().tap();
+  p.tap();
   assert.equal(p.shown(), null, 'tucked as usual: the tap brings her out instead of opening the panel');
-  p.hands().tap();
+  p.tap();
   assert.deepEqual(p.shown(), ['[准备管家目录]']);
 });
 
@@ -371,12 +423,12 @@ for (const [path, end] of [['松手', {}], ['取消', { cancelled: true }]]) {
   test(`提交之前按下、在途时拖到屏幕边缘${path}：一帧帧画下去、窗口几何跟上之后，准备面板仍画着且有命中区域`, async t => {
     const p = await page(t);
     p.world({ status: 'missing' });
-    p.hands().tap();
+    p.tap();
     await p.frames(60);
     assert.ok(drawn(p) && panelHit(p), 'the prepare panel is drawn and can be hit');
     p.hands().drag.start(at(300, 300));                                     // 提交之前就按下
     await p.frames(5);
-    p.hands().tap();
+    p.tap();
     p.click('准备管家目录');
     await flush();
     p.hands().drag.move(at(-3000, 300));
