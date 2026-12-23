@@ -188,7 +188,9 @@ PR 与批准卡写明「评审要求修改 · 主 Agent 带问题放行」、未
         <documentation>要在设备上验收的提交是 {{pr.head}}（PR {{pr.url}}）。
 构造式验收仅支持 coda-console/coda 与 coda-console/coda-client。其他仓库请自行安装后用纯文本答复。
 构造式验收选「提交计划或已装好」，备注只交 {"constructed":{"targets":[{"itemId":"app","platform":"mac","slug":"review","name":"验收版","targetLabel":"本机","build":{"artifact":"/绝对路径"},"guidePlan":{"landing":"首屏预期","action":"触发动作"}}]}}。按实际情况替换示例，iOS 或远端 Mac 须已指定设备。流程负责安装，不能同时给 lane，不要写密钥。
-旧版纯文本方式只装改到的那一端：改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，都传 commit="{{pr.head}}"。等发起的安装都成功后答复「提交计划或已装好」；有失败先处理，不能把发起当作装好。
+旧版纯文本方式只装改到的那一端：改了 Mac 用 workflow_run 发起 mac-preview-install，改了 iPhone 发起 ios-preview-install，都传 commit="{{pr.head}}"。
+iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。若项目的 mac-preview-install 将预览版发布为插件版本，运行成功只表示已发布。用运行输出 plugin_ref 指定的来源，通过控制面在要验收的那台 Mac 上安装测试版插件，无授权时排队等用户批准。等插件页的「实际」版本与本次发布的版本一致，才算装好。
+有失败先处理，不能把发起或发布成功当作装好。全部装好后再答复「提交计划或已装好」。验收结束后，无论通过、跳过还是不行，都要把那台 Mac 上的插件换回正式版，以免停在测试版收不到自动更新。
 {{if inputs.device = "" then "" else "发起 ios-preview-install 时还要传 device=\"" + inputs.device + "\"。安装运行会借本段占着的设备，不另排队。"}}
 需要先修改时，修改并提交到分支 {{lane.branch}}，选「已修改」，备注写改了什么。预览只装客户端，不从这个分支部署后端。</documentation>
         <extensionElements>
