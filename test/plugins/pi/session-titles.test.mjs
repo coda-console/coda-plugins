@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WEB_CHAT, WEB_MODEL } from "../../../plugins/pi/agent/config-options.mjs";
+import { BRIDGE, WebChat } from "../../../plugins/model-router/lib/webchat.mjs";
 import { MIN_PI_VERSION } from "../../../plugins/pi/agent/pi-command.mjs";
 
 const pluginPath = join(dirname(fileURLToPath(import.meta.url)), "../../../plugins/pi");
@@ -50,7 +51,7 @@ const data = {
   get_available_thinking_levels: { levels: ["off"] },
   get_commands: { commands: [] },
 };
-const web = { provider: process.env.WEB_PROVIDER, id: process.env.WEB_MODEL_ID || "gemini-web" };
+const web = { provider: process.env.WEB_PROVIDER, id: process.env.WEB_MODEL_ID || "gemini-web", webBinding: process.env.WEB_BINDING };
 const initial = data.get_state.model;
 if (web.provider) data.get_available_models.models.push(web);
 if (process.env.WEB_LEVEL) {
@@ -387,6 +388,57 @@ test("冷加载拒绝改绑、档位或模型漂移、跨会话和损坏指纹�
   assert.deepEqual(await configure(fallback, model, "high"), ["model", "thinking"]);
   assert.match((await fallback.prompt()).error.message, /停止重试/);
   assert.equal(await readFile(session.prompts, "utf8"), "p\n" + WEB_CHAT + "\n");
+});
+
+// 真实模型路由给出的绑定标识：按次序改来源设置，每步取一个。
+async function bindings(t, ...steps) {
+  const state = await mkdtemp(join(tmpdir(), "pi-web-binding-"));
+  const coda = { plugin: { state }, modelServices: { registerLocal: () => ({ dispose() {} }) } };
+  const router = new WebChat(coda, 1, { id: "machine", owner: "owner" });
+  t.after(async () => { router.dispose(); await rm(state, { recursive: true, force: true }); });
+  return steps.map(source => {
+    router.configure({ "model-router.webChat": source });
+    return router.binding?.identity;
+  });
+}
+
+test("冷加载认来源绑定：只换入口随机段照常恢复，清空后选回同一来源要重选；入口没换的旧指纹就地沿用", async t => {
+  const [source, , rebound] = await bindings(t, BRIDGE, "", BRIDGE);
+  const model = WEB_MODEL + "-neon";
+  const moved = "00000000-0000-4000-8000-000000000002";
+  for (const written of [{ WEB_BINDING: source }, {}]) {
+    const session = await webSession(t, model, written);
+    assert.ok((await session.choose(model)).result);
+    assert.ok((await session.effort("high")).result);
+    session.agent.stdin.end();
+    await once(session.agent, "exit");
+    // 旧指纹（写下时没有绑定）要先在原入口上加载一次，之后才能跟着绑定走。
+    const loads = [...(written.WEB_BINDING ? [] : [[source, undefined, /停止重试/]]),
+      [source, moved, /停止重试/], [rebound, moved, /重新选择模型/]];
+    for (const [WEB_BINDING, binding, expected] of loads) {
+      const loaded = await webSession(t, model, { WEB_LEVEL: "high", WEB_BINDING }, { ...session, binding });
+      assert.match((await loaded.prompt()).error.message, expected);
+      loaded.agent.stdin.end();
+      await once(loaded.agent, "exit");
+    }
+  }
+});
+
+test("旧指纹改写不了时按没有指纹处理，会话照常加载", async t => {
+  const model = WEB_MODEL + "-neon";
+  const session = await webSession(t, model);
+  assert.ok((await session.choose(model)).result);
+  assert.ok((await session.effort("high")).result);
+  session.agent.stdin.end();
+  await once(session.agent, "exit");
+  const file = join(session.dir, "state", "webchat", session.sessionId);
+  await chmod(file, 0o400);
+  const loaded = await webSession(t, model, { WEB_LEVEL: "high", WEB_BINDING: "source" }, session);
+  assert.match((await loaded.prompt()).error.message, /重新选择模型/);
+  assert.equal(await exists(session.prompts), false);
+  await chmod(file, 0o600);
+  assert.deepEqual(await configure(loaded, model, "high"), ["model", "thinking"]);
+  assert.match((await loaded.prompt()).error.message, /停止重试/);
 });
 
 // Like the host, compare the model first, then use the returned options for effort.

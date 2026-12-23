@@ -13,9 +13,15 @@ export const isWebModel = value => typeof value === 'string' && value.startsWith
 const webLevels = { low: '低', medium: '中', high: '高' };
 export const WEB_LEVELS = Object.keys(webLevels);
 
-export function webChoiceDigest(sessionId, url, model, level) {
+// 插件模块在状态目录登记「取当前本机网页入口」的地址。
+export const WEB_ENTRY_FILE = 'webchat-entry';
+// 入口里的持有机与本机网页服务部分；后面的随机段会随模型路由换。
+export const webResource = url => new URL(url).pathname.split('/webchat/')[0];
+
+// 指纹认绑定：资源加模型路由给出的来源绑定。旧版路由不给绑定时只能认整个入口路径。
+export function webChoiceDigest(sessionId, url, model, level, binding) {
   return createHash('sha256').update(JSON.stringify([
-    sessionId, new URL(url).pathname, model, model === WEB_MODEL ? null : level,
+    sessionId, binding ? [webResource(url), binding] : new URL(url).pathname, model, model === WEB_MODEL ? null : level,
   ])).digest('hex');
 }
 
