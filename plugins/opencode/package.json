@@ -3,7 +3,7 @@
   "id": "opencode",
   "displayName": "OpenCode",
   "description": "用 OpenCode 跑会话",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "engines": {
     "coda": 38
   },
@@ -35,7 +35,15 @@
           "${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc",
           "${XDG_CONFIG_HOME:-~/.config}/opencode/config.json",
           "opencode.json",
-          "opencode.jsonc"
+          "opencode.jsonc",
+          ".opencode/opencode.json",
+          ".opencode/opencode.jsonc",
+          ".opencode/agents",
+          ".opencode/agent",
+          ".opencode/modes",
+          ".opencode/mode",
+          ".opencode/plugins",
+          ".opencode/plugin"
         ],
         "setupHint": "请在运行机安装并登录 OpenCode 2（2.1.4 及以上），确认后端能执行 opencode acp。"
       }

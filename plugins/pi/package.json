@@ -3,7 +3,7 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "把本机的 Pi coding agent 接进 Coda",
-  "version": "1.6.9",
+  "version": "1.6.10",
   "categories": [
     "Agent"
   ],
@@ -28,7 +28,9 @@
         "skillsDir": ".agents/skills",
         "configFiles": [
           "${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json",
-          "${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json"
+          "${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json",
+          ".pi/settings.json",
+          ".pi/extensions"
         ],
         "setupHint": "插件会接管这台机器已有的 Pi，没装时自动安装插件验证过的系列（Pi 1.5，最低 1.5.2），新于该系列的 Pi 照常使用但提示尚未验证；想用更新的 Pi 请等插件跟进新系列。装不上时在插件页重试准备运行环境",
         "isolated": {
