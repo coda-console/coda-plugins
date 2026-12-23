@@ -92,9 +92,10 @@ export default async function codaProviders(pi) {
     try { models = await listModels({ ...row, url: at.url, api: at.api }, at.key); cache[name] = models; }
     catch (e) { models = (cache[name] ?? []).map(model => ({ ...model, input: inputs(row, model.id, model.modalities) })); log(`provider「${name}」列不出模型（${e.message}）${models.length ? '，用上次列出的' : ''}`); }
     if (!models.length) return null;
-    pi.registerProvider(name, { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models });
-    return name;
+    return { name, baseUrl: at.url, apiKey: at.key ?? 'none', api: at.api ?? 'openai-completions', models };
   }));
+  // As the settings have them, not as they answered: Pi lists their models in this order, and may start with the first.
+  for (const provider of listed) if (provider) pi.registerProvider(provider.name, provider);
   if (cacheFile && listed.some(Boolean)) {
     try { mkdirSync(state, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch (e) { log(`没能记下列出的模型：${e.message}`); }
   }
