@@ -32,12 +32,14 @@
 | `pi.extraArgs` | 空 | 追加到 `pi --mode rpc` 的额外 CLI 参数。 |
 | `pi.providers` | 无 | 一行一个 provider：地址、Key（密文）、协议、推理、图片输入、图片模型、上下文长度、最大输出。行名就是 Pi 里的 provider 名（不能带 `/`）。 |
 
+目录或它的父目录里有 `.pi/settings.json` 或 `.pi/extensions` 时，Coda 为那个目录单独读模型列表，改了这些文件就重读；没有的目录共用一次读取。Pi 自己只加载当前目录里的，父目录有时也单独读，是为了两边的列表不混。Pi 只在信任那个目录时加载它们，改了信任后在 Coda 里点「重新读取模型」。
+
 ## Provider
 
 在 Coda 的「设置 › 插件 › Pi › Provider」里加一行：在「来源」里选别的插件提供的模型服务（如 CLIProxy 插件填好地址和 Key 后提供的「CLIProxy」），
 或者自己填 OpenAI 兼容的地址（如 `https://example.com/v1`）和 Key。填完点「检查可用模型」就能看到这个地址列出哪些模型：地址列声明为 Coda 的模型地址（`coda-model-url`），由 Coda 统一检查，选了来源时检查那个服务。不用手写模型：
 
-- 插件启动 Pi 时带上 `agent/providers.mjs` 扩展，它对每一行请求「地址/models」，把列出的模型注册成这个 provider 的模型；Key 从 Coda 的密文文件读（`CODA_PLUGIN_SECRETS`），不进 `models.json`。
+- 插件启动 Pi 时带上 `agent/providers.mjs` 扩展，它对每一行请求「地址/models」，把列出的模型注册成这个 provider 的模型；Key 从 Coda 的密文文件读（`CODA_PLUGIN_SECRETS`），不进 `models.json`。各行同时请求，按设置里的先后注册，与谁先回应无关。默认用哪个模型由 Pi 按它自己的规则选，这里的先后可能影响它选中哪个。
 - 列表给了上下文长度（OpenRouter 的 `context_length`、vLLM 的 `max_model_len`、llama.cpp 的 `meta.n_ctx_train`）就用它，否则用这一行的「上下文长度」；推理与最大输出取这一行的。
 - 刷新：在 Coda 里点「重新读取模型」，Pi 重新启动、重新列。地址暂时连不上时用上次列出的（存在插件状态目录的 `provider-models.json`，含各模型的 `input_modalities` 声明，图片能力按当前设置重算）。
 - 与 `~/.pi/agent/models.json` 里的 provider 同名时，以 Coda 这一行为准。

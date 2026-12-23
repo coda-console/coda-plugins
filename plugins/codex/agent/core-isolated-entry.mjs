@@ -15,7 +15,7 @@ if (process.env.CODA_CODEX_TEST_LEND === '1') {
   const { codexAdapter, testLend } = await import('./lend-adapter.mjs');
   signal.addEventListener('abort', () => process.stdin.destroy());
   const located = await selectLayer(candidates, codexAdapter().descriptor, signal);
-  if (located.supported) await testLend(directory, located.binary);
+  if (located.supported) await testLend(directory, located);
   else {
     process.stderr.write(located.message + '\n');
     process.exitCode = 1;

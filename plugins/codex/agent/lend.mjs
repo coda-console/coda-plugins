@@ -198,7 +198,8 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
   const missing = descriptor.requires.filter(feature => !version.features.includes(feature));
   if (missing.length) return compatibility('feature-missing', short, missing);
   return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root'),
-    runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats') };
+    runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats'),
+    supportsStartupFiles: version.features.includes('startup-files') };
 }
 
 // Runtime diagnostics are sanitized here and nowhere else: only values that fit these shapes ever leave the lend.
@@ -299,13 +300,16 @@ export async function runLend(adapter, { manifest, located, directory, callback,
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message, projectRoot, runnerVersion, supportsNetStats } = located ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
+  const { binary, message, projectRoot, runnerVersion, supportsNetStats, supportsStartupFiles } = located
+    ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
     report({ installed: false, message });
     return { readiness, preflight: true };
   }
-  const env = { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback };
+  // XDG_RUNTIME_DIR: where the runner finds this user's systemd manager on Linux.
+  const env = { CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: callback,
+    ...process.env.XDG_RUNTIME_DIR && { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } };
   const child = spawn(binary, ['run'], { env, stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'] });
   const [, , , description, channel] = child.stdio;
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
@@ -353,9 +357,11 @@ export async function runLend(adapter, { manifest, located, directory, callback,
         catch { done(null); }
       }),
   });
+  // A runner without `startup-files` refuses the whole description for the field.
+  const { startupFiles, ...plain } = descriptor, described = supportsStartupFiles ? descriptor : plain;
   description.end(JSON.stringify(projectRoot
-    ? { ...descriptor, requires: [...descriptor.requires, 'project-root'], projectRoot: true }
-    : descriptor));
+    ? { ...described, requires: [...described.requires, 'project-root'], projectRoot: true }
+    : described));
   const detach = frames?.observe(input, 0);
   frames?.observe(child.stdout, 1);
   input.pipe(child.stdin);
