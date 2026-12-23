@@ -1,0 +1,249 @@
+// 真浏览器：机器上有 Chrome 才跑。只访问测试自己起的 127.0.0.1（与同端口的 localhost，当跨域 iframe）。
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { client, LOCAL, PHONE, VIEWPORT } from './fake.mjs';
+
+const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const candidates = process.platform === 'darwin' ? [MAC].filter(file => existsSync(file)) : located(CANDIDATES);
+const skip = candidates.length ? false : '这台机器没有装 Chrome 或 Chromium';
+if (skip) console.log(`跳过真浏览器测试：${skip}`);
+
+const box = (id, top, rest = '') => `id=${id} style="position:absolute;left:20px;top:${top}px;width:200px;height:40px;${rest}"`;
+const PAGES = {
+  '/': port => `<title>首页</title><body style="margin:0;height:5000px">
+    <button ${box('hit', 20)} onclick="document.title='点了'+(window.n=(window.n||0)+1)">点</button>
+    <input ${box('name', 80)} type=email oninput="document.title=this.value">
+    <select ${box('one', 140)} onchange="document.title='选了'+this.value+typeof codaPick+typeof codaRemoteBrowserTell"><option>甲</option><optgroup label=组><option>乙</option><option disabled>丙</option></optgroup></select>
+    <select ${box('many', 200)} multiple oninput="window.i=1" onchange="document.title='多选'+[...this.selectedOptions].map(o=>o.value)+window.i"><option>一</option><option>二</option><option>三</option></select>
+    <button ${box('ask', 260)} onclick="document.title='答'+prompt('名字？','甲')">问</button>
+    <a ${box('link', 320)} href="/second" target=_blank>新标签</a>
+    <button ${box('open', 380)} onclick="open('/second?w','_blank','width=300,height=200')">窗口</button>
+    <input ${box('file', 440)} type=file>
+    <a ${box('save', 500)} href="/file.zip" download>下载</a>
+    <iframe src="/inner" style="position:absolute;left:20px;top:760px;width:300px;height:60px;border:0"></iframe>
+    <button ${box('bad', 560)} onclick="location.href='file:///etc/hosts'">坏</button>
+    <iframe src="http://localhost:${port}/frame" style="position:absolute;left:20px;top:620px;width:300px;height:120px;border:0"></iframe>`,
+  '/frame': () => `<body style="margin:0"><select id=s style="position:absolute;left:10px;top:10px;width:120px;height:40px" onchange="parent.postMessage('',  '*');location.hash=this.value;document.body.append(this.value)"><option>f1</option><option>f2</option></select>
+    <input style="position:absolute;left:10px;top:60px;width:120px;height:30px">`,
+  '/inner': () => '<body style="margin:0"><select style="width:200px;height:40px"><option>内</option></select>',
+  // 弹出后网页才改选项：点开时先得到焦点，计时器排在弹出之后。
+  '/changing': () => ['this.prepend(new Option("新"))', 'this.options[1].remove();this.add(new Option("丙"))', 'this.options[1].disabled=true'].map((change, i) =>
+    `<select ${box(`s${i}`, 20 + i * 60)} onfocus='setTimeout(()=>{${change};document.title="改了${i}"})' onchange="document.title='选了'+this.value"><option>甲${i}</option><option>乙${i}</option></select>`).join('')
+    + `<select ${box('kept', 200)} multiple onchange="document.title='多选'+[...this.selectedOptions].map(o=>o.value)"><option selected disabled>一</option><option>二</option></select>`,
+  '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
+};
+let server, dir, snapDir, service, put = [], children = [];
+const coda = {
+  views: { register() {} }, plugin: {},
+  settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
+  put: async (record, value) => { put.push(value.spec.resources[0]); },
+  serve: async (id, handler) => { service = handler; },
+  async spawn(command, args, { env } = {}) {
+    const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe' });
+    if (command === 'sh' || command === 'systemd-run') children.push(child);
+    return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal),
+      exited: new Promise((resolve, reject) => { child.once('close', (code, signal) => resolve({ code, signal })); child.once('error', reject); }) };
+  },
+};
+const remote = { handle: (...given) => service(...given) };
+const until = async (what, find, ms = 4000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) { const found = await find(); if (found) return found; }
+  throw new Error(`没有等到：${what}`);
+};
+const size = jpeg => { for (let i = 2; i < jpeg.length; i += 2 + jpeg.readUInt16BE(i + 2)) if ([192, 193, 194].includes(jpeg[i + 1])) return [jpeg.readUInt16BE(i + 7), jpeg.readUInt16BE(i + 5)]; };
+const tapAt = async (page, x, y) => { await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y }] }, { type: 'touch', phase: 'end', points: [] }]); };
+const tap = (page, top) => tapAt(page, 60, top + 20);
+const titled = (page, title) => until(`标题「${title}」`, () => page.events('page').at(-1)?.title === title);
+const phone = async (path = '/', viewport = VIEWPORT) => {
+  const page = client(remote, PHONE, { acks: true }), answer = await page.connect(viewport);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  await page.view();
+  if (path) {
+    await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}${path}` });
+    await until('载入', () => page.events('page').at(-1)?.url.endsWith(path) && page.events('page').at(-1).loading === false);
+    await sleep(300);
+  }
+  return page;
+};
+
+before(async () => {
+  if (skip) return;
+  server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://x');
+    if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<meta name=viewport content="width=device-width,initial-scale=1">${PAGES[url.pathname]?.(server.address().port) ?? ''}`);
+  }).listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  dir = mkdtempSync(join(tmpdir(), 'remote-browser-chrome-'));
+  coda.plugin.state = dir;
+  const snapName = `coda-${basename(dir)}`;
+  snapDir = join(homedir(), 'snap/chromium/common', snapName);
+  await activate(coda, { platform: 'linux', candidates, snapName });
+  await until('启动时的检查', () => children.length && children.every(child => child.exitCode !== null || child.signalCode !== null) && existsSync(join(dir, 'browsers.json')) && readFileSync(join(dir, 'browsers.json'), 'utf8').includes('"problem":null'), 20_000);
+});
+after(async () => {
+  if (skip) return;
+  await deactivate();
+  server.close();
+  server.closeAllConnections();
+  await until('浏览器进程都退出', () => children.every(child => child.exitCode !== null || child.signalCode !== null));
+  for (const made of [dir, snapDir]) rmSync(made, { recursive: true, force: true, maxRetries: 5 });
+});
+
+test('画面：先给两倍像素的清晰图，滚动时出流，停下来又补清晰图', { skip }, async t => {
+  const page = await phone();
+  const still = await until('清晰图', () => page.frames().findLast(each => each.still));
+  assert.deepEqual(size(still.jpeg), [780, 1688]);
+  const from = page.read.length, started = Date.now();
+  for (let i = 0; i <= 30; i++) {
+    await page.input([{ type: 'touch', phase: i === 0 ? 'start' : i === 30 ? 'end' : 'move', points: i === 30 ? [] : [{ id: 0, x: 200, y: 700 - i * 15 }] }]);
+    await sleep(16);
+  }
+  const cast = () => page.read.slice(from).filter(each => each.type === 2 && !each.still);
+  assert.ok(cast().length >= 2, `只有 ${cast().length} 帧`);
+  assert.deepEqual(size(cast().at(-1).jpeg), [390, 844]);
+  t.diagnostic(`滚动 ${Date.now() - started} 毫秒出 ${cast().length} 帧，单帧约 ${Math.round(cast().at(-1).jpeg.length / 1024)} KB；清晰图 ${Math.round(still.jpeg.length / 1024)} KB`);
+  await until('停下来的清晰图', () => page.frames().at(-1).still && page.frames().at(-1).number > still.number);
+  // 滚动条淡出那一阵之后就该没有了。
+  await sleep(1500);
+  const settled = page.frames().length;
+  await sleep(1000);
+  assert.equal(page.frames().length, settled, `停住了 1 秒又来了 ${page.frames().length - settled} 帧`);
+});
+
+test('点按、焦点、打字、按键', { skip }, async () => {
+  const page = await phone();
+  await tap(page, 20);
+  await titled(page, '点了1');
+  await tap(page, 80);
+  await until('焦点', () => page.events('focus').at(-1)?.input === 'email');
+  await page.input([{ type: 'text', text: 'ab中' }, { type: 'key', phase: 'down', key: 'Backspace' }, { type: 'key', phase: 'up', key: 'Backspace' }, { type: 'key', phase: 'down', key: 'c' }, { type: 'key', phase: 'up', key: 'c' }]);
+  await titled(page, 'abc');
+  await tap(page, 20);
+  await until('失去焦点', () => page.events('focus').at(-1)?.editable === false);
+});
+
+test('下拉框：单选、optgroup、多选、跨域 iframe；网页看不到我们的东西', { skip }, async () => {
+  const page = await phone(), offered = () => until('选项', () => page.events('select').at(-1)?.select);
+  await tap(page, 140);
+  let select = await offered();
+  assert.deepEqual(select.options.map(({ label, group, disabled, selected }) => [label, group, disabled, selected]), [['甲', null, false, true], ['乙', '组', false, false], ['丙', '组', true, false]]);
+  assert.deepEqual(select.rect, { x: 20, y: 140, width: 200, height: 40 });
+  await page.act({ action: 'select', id: select.id, indexes: [1] });
+  await titled(page, '选了乙undefinedundefined');
+  await tap(page, 200);
+  select = await until('多选', () => page.events('select').at(-1)?.select?.multiple && page.events('select').at(-1).select);
+  await page.act({ action: 'select', id: select.id, indexes: [0, 2] });
+  await titled(page, '多选一,三1');
+  await tapAt(page, 60, 650);
+  select = await until('iframe 里的', () => page.events('select').at(-1)?.select?.options[0].label === 'f1' && page.events('select').at(-1).select);
+  assert.deepEqual(select.rect, { x: 30, y: 630, width: 120, height: 40 });
+  assert.equal((await page.act({ action: 'select', id: select.id, indexes: [1] })).status, 200);
+  await tapAt(page, 60, 650);
+  await until('选中的留着', () => page.events('select').at(-1)?.select?.options[1].selected);
+  await page.act({ action: 'select', id: page.events('select').at(-1).select.id, indexes: null });
+  await tapAt(page, 60, 780);
+  await until('同源 iframe 里的', () => page.events('select').at(-1)?.select?.options[0].label === '内');
+  await tapAt(page, 60, 695);
+  await until('iframe 里的焦点', () => page.events('focus').at(-1)?.editable);
+});
+
+test('下拉框弹出后网页改了选项：按元素选；移除、禁用的不选也不选别的', { skip }, async () => {
+  const page = await phone('/changing');
+  const open = async (top, first) => { await tap(page, top); return (await until(`选项「${first}」`, () => page.events('select').at(-1)?.select?.options[0].label === first && page.events('select').at(-1))).select.id; };
+  let id = await open(20, '甲0');
+  await titled(page, '改了0');
+  assert.equal((await page.act({ action: 'select', id, indexes: [1] })).status, 200);
+  await titled(page, '选了乙0');
+  for (const i of [1, 2]) {
+    id = await open(20 + i * 60, `甲${i}`);
+    await titled(page, `改了${i}`);
+    assert.equal((await page.act({ action: 'select', id, indexes: [1] })).body.error.code, 'select_gone');
+    await sleep(200);
+    assert.equal(page.events('page').at(-1).title, `改了${i}`);
+  }
+  id = await open(200, '一');
+  assert.equal((await page.act({ action: 'select', id, indexes: [0, 1] })).status, 200);
+  await titled(page, '多选一,二');
+});
+
+test('弹窗、新标签、窗口、文件、下载、不许去的地方', { skip }, async () => {
+  const page = await phone(), first = page.events('tabs').at(-1).active;
+  await tap(page, 260);
+  const { dialog } = await until('弹窗', () => page.events('dialog').at(-1)?.dialog && page.events('dialog').at(-1));
+  assert.deepEqual([dialog.kind, dialog.message, dialog.default], ['prompt', '名字？', '甲']);
+  await page.act({ action: 'dialog', accept: true, text: '乙' });
+  await titled(page, '答乙');
+  for (const top of [320, 380]) {
+    const from = page.read.length;
+    await tap(page, top);
+    await titled(page, '第二页');
+    const tabs = page.events('tabs').at(-1);
+    assert.equal(tabs.tabs.length, 2);
+    await until('新页的画面', () => page.read.slice(from).some(each => each.type === 2 && each.still && size(each.jpeg)[0] === 780));
+    await tap(page, 140);
+    await until('新页里的下拉框', () => page.events('select').at(-1)?.select?.options[0].label === '子');
+    await page.act({ action: 'close-tab', tab: tabs.active });
+    await until('回到原来那页', () => page.events('tabs').at(-1).active === first);
+    await sleep(200);
+  }
+  await tap(page, 440);
+  await until('文件选择', () => page.events('file').length);
+  await tap(page, 500);
+  assert.equal((await until('下载', () => page.events('download')[0])).name, 'file.zip');
+  await tap(page, 560);
+  await sleep(500);
+  assert.equal(page.events('page').at(-1).title, '答乙');
+  for (const url of ['file:///etc/hosts', 'chrome://version']) assert.equal((await page.act({ action: 'goto', url })).body.error.code, 'blocked_scheme');
+});
+
+test('后退前进、打不开的网址、电脑版', { skip }, async () => {
+  const page = await phone(), base = `http://127.0.0.1:${server.address().port}`;
+  await page.act({ action: 'goto', url: `${base}/second` });
+  await titled(page, '第二页');
+  await until('能后退', () => page.events('page').at(-1).back);
+  await page.act({ action: 'back' });
+  await titled(page, '首页');
+  await until('能前进', () => page.events('page').at(-1).forward);
+  await page.act({ action: 'forward' });
+  await titled(page, '第二页');
+  await page.act({ action: 'goto', url: 'http://127.0.0.1:1/' });
+  await until('出错', () => page.events('error').at(-1)?.code === 'navigation_failed');
+  await page.act({ action: 'desktop', on: true });
+  await until('电脑版的画面', () => { const last = page.frames().findLast(each => each.still); return last && size(last.jpeg)[0] === 2560; });
+  await page.act({ action: 'desktop', on: false });
+});
+
+test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {
+  const page = await phone('/second'), taker = client(remote, LOCAL, { acks: true });
+  await page.act({ action: 'new-tab', url: `http://127.0.0.1:${server.address().port}/` });
+  await titled(page, '首页');
+  await until('浏览器', () => put.at(-1).values[0].value.startsWith('我的 iPhone'));
+  const { tabs } = page.events('tabs').at(-1);
+  await taker.connect();
+  await taker.view();
+  await until('被接管', () => page.events('taken')[0]?.by === '本机' && page.ended);
+  await taker.act({ action: 'close' });
+  assert.equal(taker.events('exit')[0].reason, 'closed');
+  assert.notEqual(children.at(-1).exitCode, null);
+  const again = await phone(null);
+  await until('原来的标签页', () => again.events('tabs').at(-1).tabs.map(tab => tab.title).join() === tabs.map(tab => tab.title).join());
+  assert.equal(again.events('page').at(-1).title, '首页');
+  children.at(-1).kill('SIGKILL');
+  await until('崩溃', () => again.events('exit')[0]?.reason === 'crashed');
+  const last = await phone(null);
+  await until('又开了', () => last.events('page').at(-1)?.title === '首页');
+  const profile = children.at(-1).spawnargs.find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length);
+  assert.equal(existsSync(profile), true);
+  assert.equal((await last.act({ action: 'clear' })).status, 200);
+  assert.equal(existsSync(profile), false);
+});

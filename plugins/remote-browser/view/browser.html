@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>远程浏览器</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; font: 15px -apple-system, sans-serif; background: Canvas; color: CanvasText; color-scheme: light dark; }
+  form { display: flex; gap: 6px; padding: 8px; }
+  form input { flex: 1; min-width: 0; font-size: 16px; }
+  #page { flex: 1; min-height: 0; width: 100%; touch-action: none; outline: none; user-select: none; -webkit-user-select: none; }
+  #note { padding: 6px 8px; }
+  #note:empty, [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<form id="bar">
+  <button type="button" data-act="back" aria-label="后退">‹</button>
+  <button type="button" data-act="forward" aria-label="前进">›</button>
+  <button type="button" data-act="reload" aria-label="重新载入">↻</button>
+  <input id="url" type="text" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="输入网址或搜索" aria-label="网址">
+</form>
+<div id="note" role="status"></div>
+<canvas id="page" tabindex="0"></canvas>
+<form id="typing" hidden><input id="text" type="text" placeholder="输入文字，回车送出" aria-label="输入文字"></form>
+<script type="module" src="browser.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,350 @@
+// 一个开着的 Chrome：标签页、输入、弹窗、下拉框、下载，与画面的来源。`tell(事件)` 把变化告诉正在看的人。
+import { allowed, web } from './address.mjs';
+import { Failure } from './failure.mjs';
+import { keyEvent } from './keys.mjs';
+import { BINDING, SOURCE, WORLD } from './world.mjs';
+
+const BLANK = 'about:blank';
+const NO_FOCUS = { editable: false, input: null, mode: null };
+const DESKTOP_WIDTH = 1280;
+const quiet = () => {};
+// 空白标签页对外写成空的网址与标题。
+const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title: tab.url === BLANK || tab.title === BLANK ? '' : tab.title, loading: tab.loading });
+
+export class Browser {
+  #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null;
+  #tabs = new Map(); #restoring = false; #closing = false;
+  desktop = false;
+  tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet;
+
+  // `scale` 是 Chrome 启动时的设备像素比：模拟的须与它相同，不同时跨域 iframe 会按错的大小排版、触摸点也会偏。
+  constructor(cdp, { scale }) {
+    this.#cdp = cdp;
+    this.#scale = scale;
+    cdp.onEvent = (method, params, session) => this.#on[method]?.(params, this.#sessions.get(session), session);
+  }
+
+  // 打开 `urls`（上次关闭前的标签页），没有就留着空白页。
+  async start({ urls = [], active = 0 } = {}) {
+    const first = new Promise(resolve => { this.onShown = resolve; });
+    await this.#cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: true });
+    await this.#cdp.send('Target.setDiscoverTargets', { discover: true });
+    await first;
+    this.onShown = quiet;
+    if (!urls.length) return;
+    this.navigate(urls[0]);
+    const ids = [this.#active.id];
+    this.#restoring = true;
+    for (const url of urls.slice(1)) ids.push((await this.#cdp.send('Target.createTarget', { url, background: true })).targetId);
+    this.#restoring = false;
+    if (active > 0 && ids[active]) this.switchTab(ids[active]);
+  }
+
+  // 关闭前各标签页的网址，下次打开用。
+  get pages() {
+    const tabs = [...this.#tabs.values()].filter(tab => web(tab.url));
+    return { urls: tabs.map(tab => tab.url), active: Math.max(0, tabs.indexOf(this.#active)) };
+  }
+  get state() {
+    return { tabs: [...this.#tabs.values()].map(shown), active: this.#active?.id ?? null };
+  }
+
+  // —— 告诉正在看的人 ——
+  #snapshot() {
+    const tab = this.#active;
+    return [
+      { type: 'viewport', ...this.#metrics(), desktop: this.desktop },
+      { type: 'tabs', ...this.state },
+      { type: 'page', ...(tab ? shown(tab) : { id: null, url: '', title: '', loading: false }), back: !!tab?.back, forward: !!tab?.forward },
+      { type: 'focus', ...(tab?.focus ?? NO_FOCUS) },
+      { type: 'dialog', dialog: tab?.dialog ?? null },
+      { type: 'select', select: this.#select?.shown ?? null },
+    ];
+  }
+  // 同一刻的几处变化合成一次，没变的不说。
+  #changed() {
+    if (this.#telling) return;
+    this.#telling = true;
+    queueMicrotask(() => {
+      this.#telling = false;
+      if (!this.#view) return;
+      for (const event of this.#snapshot()) {
+        const text = JSON.stringify(event);
+        if (this.#told[event.type] === text) continue;
+        this.#told[event.type] = text;
+        this.tell(event);
+      }
+    });
+  }
+
+  // —— 画面 ——
+  // 有人来看：视口、画面与事件都给他。
+  watch(viewport, { tell, onFrame, onShown, onTurned }) {
+    Object.assign(this, { tell, onFrame, onShown, onTurned });
+    this.#told = {};
+    this.resize(viewport);
+  }
+  unwatch() {
+    this.stopCast();
+    Object.assign(this, { tell: quiet, onFrame: (_data, done) => done(), onShown: quiet, onTurned: quiet });
+    this.#view = null;
+  }
+  resize(viewport) {
+    this.#view = viewport;
+    this.#emulate(this.#active);
+    this.#changed();
+    this.onShown();
+  }
+  setDesktop(on) {
+    this.desktop = on;
+    this.resize(this.#view);
+  }
+  // 页面排版用的视口，坐标都按它算。「电脑版」按至少 1280 宽排，高度照比例。
+  #metrics() {
+    const { width, height, mobile } = this.#view;
+    if (!this.desktop || !mobile || width >= DESKTOP_WIDTH) return { width, height, dpr: this.#scale, mobile: mobile && !this.desktop };
+    return { width: DESKTOP_WIDTH, height: Math.round(height * DESKTOP_WIDTH / width), dpr: this.#scale, mobile: false };
+  }
+  #emulate(tab) {
+    if (!tab?.session || !this.#view) return;
+    const { width, height, dpr, mobile } = this.#metrics();
+    this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
+    this.#send(tab, 'Emulation.setTouchEmulationEnabled', { enabled: this.#view.mobile, ...(this.#view.mobile ? { maxTouchPoints: 5 } : {}) });
+  }
+  startCast({ quality, nth, full = false }) {
+    this.stopCast();
+    const tab = this.#active, { width, height, dpr } = this.#metrics(), times = full ? dpr : 1;
+    if (!tab?.session) return;
+    this.#cast = tab;
+    this.#send(tab, 'Page.startScreencast', { format: 'jpeg', quality, everyNthFrame: nth, maxWidth: width * times, maxHeight: height * times });
+  }
+  stopCast() {
+    if (this.#cast?.session) this.#send(this.#cast, 'Page.stopScreencast');
+    this.#cast = null;
+  }
+  async shot(quality) {
+    const tab = this.#active;
+    // 弹窗开着时网页不画，截图等不到。
+    if (!tab?.session || tab.dialog) return null;
+    const { data } = await this.#cdp.send('Page.captureScreenshot', { format: 'jpeg', quality, optimizeForSpeed: true }, tab.session, { timeout: 5000 });
+    return tab === this.#active ? Buffer.from(data, 'base64') : null;
+  }
+
+  // —— 标签页 ——
+  #send(tab, method, params = {}, session = tab.session) {
+    const sent = this.#cdp.send(method, params, session);
+    sent.catch(quiet);
+    return sent;
+  }
+  // 装上隔离环境的脚本；`session` 是标签页自己的，或它里面一个跨域 iframe 的。
+  #install(tab, session) {
+    this.#sessions.set(session, tab);
+    this.#send(tab, 'Page.enable', {}, session);
+    this.#send(tab, 'Runtime.enable', {}, session);
+    this.#send(tab, 'Runtime.addBinding', { name: BINDING, executionContextName: WORLD }, session);
+    this.#send(tab, 'Page.addScriptToEvaluateOnNewDocument', { source: SOURCE, worldName: WORLD, runImmediately: true }, session);
+    this.#send(tab, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] }, session);
+  }
+  // 沿用初始空白页全局对象的新文档（同源的新窗口与 iframe），Chrome 不一定再跑登记的脚本：换了文档就补跑一次，跑过的不会重来。
+  async #reach(tab, session, frameId) {
+    try {
+      const { executionContextId } = await this.#send(tab, 'Page.createIsolatedWorld', { frameId, worldName: WORLD }, session);
+      await this.#send(tab, 'Runtime.evaluate', { contextId: executionContextId, expression: SOURCE }, session);
+    } catch { /* 这会儿又换了文档，它自己的那次会补 */ }
+  }
+  async #attach({ targetId, url, title }) {
+    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS };
+    this.#tabs.set(targetId, tab);
+    let session;
+    try { ({ sessionId: session } = await this.#cdp.send('Target.attachToTarget', { targetId, flatten: true })); } catch { return; }
+    tab.session = session;
+    this.#install(tab, session);
+    this.#send(tab, 'Page.setInterceptFileChooserDialog', { enabled: true });
+    this.#emulate(tab);
+    // 网页开的窗口、要的新标签直接看；恢复上次的那些留在后面。
+    if (!quietly || tab === this.#active) this.#activate(tab);
+    this.#changed();
+  }
+  #activate(tab) {
+    this.stopCast();
+    this.#active = tab;
+    this.#select = null;
+    if (tab.session) {
+      this.#cdp.send('Target.activateTarget', { targetId: tab.id }).catch(quiet);
+      this.#send(tab, 'Page.bringToFront');
+      this.#emulate(tab);
+      this.#history(tab);
+    }
+    this.#changed();
+    this.onShown();
+  }
+  #tab(id) {
+    const tab = this.#tabs.get(id);
+    if (!tab) throw new Failure(404, 'tab_gone', '这个标签页已经关了');
+    return tab;
+  }
+  switchTab(id) { this.#activate(this.#tab(id)); }
+  async newTab(url = BLANK) { await this.#cdp.send('Target.createTarget', { url }); }
+  async closeTab(id) {
+    this.#tab(id);
+    await this.#cdp.send('Target.closeTarget', { targetId: id });
+  }
+
+  // —— 导航 ——
+  get #page() {
+    if (!this.#active?.session) throw new Failure(409, 'page_opening', '网页正在打开，请稍后再试');
+    return this.#active;
+  }
+  async #history(tab) {
+    const { currentIndex, entries } = await this.#send(tab, 'Page.getNavigationHistory').catch(() => ({ entries: [] }));
+    tab.back = currentIndex > 0;
+    tab.forward = currentIndex < entries.length - 1;
+    this.#changed();
+  }
+  // 不等它加载：结果都在事件里。下载与被下一次导航顶掉的（ERR_ABORTED）不算出错。
+  navigate(url) {
+    const tab = this.#page;
+    this.#send(tab, 'Page.navigate', { url }).then(({ errorText }) => {
+      if (errorText && errorText !== 'net::ERR_ABORTED') this.tell({ type: 'error', code: 'navigation_failed', message: `打不开这个网页（${errorText}）` });
+    }, quiet);
+  }
+  async go(step) {
+    const tab = this.#page, { currentIndex, entries } = await this.#send(tab, 'Page.getNavigationHistory'), entry = entries[currentIndex + step];
+    if (entry) this.#send(tab, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+  }
+  reload() { this.#send(this.#page, 'Page.reload'); }
+  stop() { this.#send(this.#page, 'Page.stopLoading'); }
+
+  // —— 弹窗与下拉框 ——
+  async answer({ accept, text }) {
+    const tab = this.#page;
+    if (!tab.dialog) throw new Failure(409, 'dialog_gone', '这个弹窗已经不在了');
+    await this.#send(tab, 'Page.handleJavaScriptDialog', { accept, ...(text === undefined ? {} : { promptText: text }) });
+  }
+  async pick(id, indexes) {
+    const select = this.#select;
+    if (select?.shown.id !== id) throw new Failure(409, 'select_gone', '这个下拉框已经不在了');
+    this.#select = null;
+    this.#changed();
+    if (indexes === null) return;
+    const { result } = await this.#send(select.tab, 'Runtime.evaluate', { contextId: select.context, returnByValue: true, userGesture: true,
+      expression: `codaPick(${select.serial}, ${JSON.stringify(indexes)})` }, select.session).catch(() => ({ result: {} }));
+    if (result.value !== true) throw new Failure(409, 'select_gone', '这个下拉框已经不在了');
+  }
+  async #offer(tab, session, context, { serial, multiple, options, rect: [left, top, width, height], at }) {
+    const { cssVisualViewport: view } = await this.#send(tab, 'Page.getLayoutMetrics');
+    // 点开的：框架里的点对上刚才点按的位置，哪一层 iframe 都一样；按键打开的只在顶层框架里算得出。
+    const x = at && tab.point ? tab.point.x + (left - at[0]) * view.scale : session === tab.session ? (left - view.offsetX) * view.scale : null;
+    const y = at && tab.point ? tab.point.y + (top - at[1]) * view.scale : session === tab.session ? (top - view.offsetY) * view.scale : null;
+    if (tab !== this.#active) return;
+    const id = String(++this.#serial);
+    this.#select = { tab, session, context, serial, shown: { id, multiple, options, rect: x === null ? null : { x, y, width: width * view.scale, height: height * view.scale } } };
+    this.#changed();
+  }
+
+  // —— 输入 ——（都不等应答：点出弹窗的那一下，要等弹窗答完 Chrome 才应答。）
+  input(event) {
+    const tab = this.#active;
+    if (!tab?.session || tab.dialog) return;
+    const { type, phase, x, y, modifiers } = event;
+    if (type === 'touch') {
+      // Chrome 按前后两次的触点差判断哪根手指抬起：还有手指在屏幕上时，抬起也写成移动。
+      if (phase === 'start') tab.point = event.points.at(-1);
+      const name = phase === 'cancel' ? 'touchCancel' : !event.points.length ? 'touchEnd' : phase === 'start' ? 'touchStart' : 'touchMove';
+      this.#send(tab, 'Input.dispatchTouchEvent', { type: name, touchPoints: name === 'touchCancel' ? [] : event.points, modifiers });
+    } else if (type === 'mouse') {
+      if (phase === 'down') tab.point = { x, y };
+      const { button, buttons, clicks } = event;
+      this.#send(tab, 'Input.dispatchMouseEvent', { type: { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleased' }[phase], x, y, button, buttons, clickCount: clicks, modifiers });
+    } else if (type === 'wheel') {
+      this.#send(tab, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: event.dx, deltaY: event.dy, modifiers });
+    } else if (type === 'key') {
+      this.#send(tab, 'Input.dispatchKeyEvent', keyEvent(event));
+    } else this.#send(tab, 'Input.insertText', { text: event.text });
+  }
+
+  // —— Chrome 说的 ——
+  #on = {
+    'Target.targetCreated': ({ targetInfo }) => { if (targetInfo.type === 'page') this.#attach(targetInfo); },
+    'Target.targetInfoChanged': ({ targetInfo: { targetId, url, title } }) => {
+      const tab = this.#tabs.get(targetId);
+      if (!tab) return;
+      Object.assign(tab, { url, title });
+      this.#changed();
+    },
+    'Target.targetDestroyed': ({ targetId }) => {
+      const tab = this.#tabs.get(targetId);
+      if (!tab || this.#closing) return;
+      this.#tabs.delete(targetId);
+      if (tab === this.#active) {
+        tab.session = null;
+        const next = this.#tabs.get(tab.opener) ?? [...this.#tabs.values()].at(-1);
+        // 最后一页关了，开一张空白的。
+        if (next) this.#activate(next); else { this.#active = null; this.newTab().catch(quiet); }
+      }
+      this.#changed();
+    },
+    'Target.targetCrashed': ({ targetId }) => {
+      if (targetId === this.#active?.id) this.tell({ type: 'error', code: 'page_crashed', message: '这个网页崩溃了，重新载入可以再打开' });
+    },
+    'Target.attachedToTarget': ({ sessionId, targetInfo }, tab) => { if (tab && targetInfo.type === 'iframe') this.#install(tab, sessionId); },
+    'Target.detachedFromTarget': ({ sessionId }) => { this.#sessions.delete(sessionId); },
+    'Page.screencastFrame': ({ data, sessionId }, tab) => {
+      const done = () => this.#send(tab, 'Page.screencastFrameAck', { sessionId });
+      if (tab === this.#cast) this.onFrame(data, done); else done();
+    },
+    'Page.frameStartedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, true),
+    'Page.frameStoppedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, false),
+    'Page.navigatedWithinDocument': ({ frameId }, tab) => { if (frameId === tab.id) this.#history(tab); },
+    'Page.frameNavigated': ({ frame }, tab, session) => {
+      this.#reach(tab, session, frame.id);
+      if (frame.parentId || session !== tab.session) return;
+      tab.focus = NO_FOCUS;
+      if (tab === this.#active) {
+        // 导航途中改的视口，换进程后的新页面收不到。
+        this.#emulate(tab);
+        this.onTurned();
+      }
+      if (this.#select?.tab === tab) this.#select = null;
+      if (!allowed(frame.url)) {
+        this.#send(tab, 'Page.navigate', { url: BLANK });
+        this.tell({ type: 'error', code: 'blocked_scheme', message: '只能打开 http 和 https 网页' });
+      }
+      this.#history(tab);
+    },
+    'Page.javascriptDialogOpening': ({ type, message, defaultPrompt, url }, tab) => {
+      tab.dialog = { kind: type, message, default: defaultPrompt ?? '', url };
+      this.#changed();
+    },
+    'Page.javascriptDialogClosed': (_, tab) => {
+      tab.dialog = null;
+      this.#changed();
+      if (tab === this.#active) this.onShown();
+    },
+    'Page.fileChooserOpened': ({ mode }) => this.tell({ type: 'file', multiple: mode === 'selectMultiple', message: '远程浏览器里还不能选文件上传' }),
+    'Browser.downloadWillBegin': ({ url, suggestedFilename }) => this.tell({ type: 'download', url, name: suggestedFilename, message: `没有下载「${suggestedFilename}」：远程浏览器不保存文件` }),
+    'Runtime.bindingCalled': ({ name, payload, executionContextId }, tab, session) => {
+      if (name !== BINDING) return;
+      const { kind, ...told } = JSON.parse(payload), from = `${session} ${executionContextId}`;
+      if (kind === 'select') return void this.#offer(tab, session, executionContextId, told).catch(quiet);
+      if (kind === 'title') { tab.title = told.title; return this.#changed(); }
+      // 焦点从一个框架移到另一个，两边各报一次：离开的只能清掉自己报的。
+      if (!told.editable && tab.focusFrom !== from) return;
+      tab.focus = told;
+      tab.focusFrom = from;
+      this.#changed();
+    },
+  };
+  #loading(tab, frameId, loading) {
+    if (frameId !== tab.id) return;
+    tab.loading = loading;
+    if (!loading) this.#history(tab);
+    this.#changed();
+  }
+
+  // 正常关闭：网页的数据写完再退。
+  close() {
+    this.#closing = true;
+    return this.#cdp.send('Browser.close');
+  }
+}

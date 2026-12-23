@@ -1,0 +1,56 @@
+{
+  "name": "@coda-console/remote-browser",
+  "id": "remote-browser",
+  "displayName": "远程浏览器",
+  "description": "在没有桌面的机器上开一个浏览器，直接看和操作网页",
+  "icon": { "symbol": "globe", "color": "blue" },
+  "version": "0.1.0",
+  "coda": { "channels": ["preview"] },
+  "categories": ["机器与资源"],
+  "engines": { "node": ">=24", "coda": 66 },
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "configuration": {
+      "title": "远程浏览器",
+      "properties": {
+        "remote-browser.idleMinutes": {
+          "title": "断开后多久关闭（分钟）",
+          "type": "integer",
+          "order": 0,
+          "default": 10,
+          "minimum": 0,
+          "maximum": 1440,
+          "description": "没有人连着以后，浏览器再留这么久，期间回来网页还在原处。0 是断开就关。关闭后下次连接会重新打开原来的标签页。"
+        },
+        "remote-browser.memoryLimit": {
+          "title": "内存上限（MB）",
+          "type": "integer",
+          "order": 1,
+          "default": 0,
+          "minimum": 0,
+          "maximum": 262144,
+          "description": "浏览器最多用多少内存，下次打开时生效。0 是自动：物理内存的 45%，不低于 600、不高于 4096。填的数低于 600 时按 600。机器上用不了 systemd 用户实例时没有上限。"
+        },
+        "remote-browser.path": {
+          "title": "浏览器程序",
+          "type": "string",
+          "order": 2,
+          "default": "",
+          "description": "Chrome 或 Chromium 的绝对路径，下次打开时生效。不填就自动找一个带沙箱能启动的。"
+        }
+      }
+    },
+    "protocolImplementations": ["coda/resource@1"],
+    "views": [{ "id": "browser", "title": "远程浏览器", "entry": "view/browser.html", "frame": "canvas", "in": ["side"], "icon": "globe" }]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/remote-browser"
+  },
+  "publishConfig": { "access": "public" },
+  "files": ["main.mjs", "lib", "view"]
+}
