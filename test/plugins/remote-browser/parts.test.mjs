@@ -40,11 +40,17 @@ test('按键：只给键名也够；带 Ctrl 的不出文字', () => {
 });
 
 test('资源行', () => {
-  const at = (status, problem = null) => { const [row] = resourceSpec(status, problem, 600_000).resources; return [row.values[0].value, row.error]; };
-  assert.deepEqual(at({ state: 'free' }), ['空闲', undefined]);
-  assert.deepEqual(at({ state: 'used', name: '我的 iPhone', since: 0 }), ['我的 iPhone正在使用 · 10 分钟', undefined]);
-  assert.deepEqual(at({ state: 'detached', closesAt: 1_080_000 }), ['已断开 · 8 分钟后关闭', undefined]);
-  assert.deepEqual(at({ state: 'free' }, '这台机器没有装 Chrome 或 Chromium'), ['空闲', '这台机器没有装 Chrome 或 Chromium']);
+  const at = (status, problem = null) => { const [row] = resourceSpec(status, problem, 600_000).resources; return [row.values.map(({ label, value }) => [label, value]), row.error]; };
+  assert.deepEqual(at({ state: 'free' }), [[], undefined]);
+  assert.deepEqual(at({ state: 'used', name: '我的 iPhone', since: 0 }), [[['正在使用', '我的 iPhone'], ['已连接', '10 分钟']], undefined]);
+  assert.deepEqual(at({ state: 'detached', closesAt: 1_080_000 }), [[['状态', '已断开'], ['自动关闭', '8 分钟后']], undefined]);
+  assert.deepEqual(at({ state: 'free' }, '这台机器没有装 Chrome 或 Chromium'), [[], '这台机器没有装 Chrome 或 Chromium']);
+});
+
+test('资源行的读数不能恰好一个', () => {
+  for (const status of [{ state: 'free' }, { state: 'used', name: '我的 iPhone', since: 0 }, { state: 'detached', closesAt: 1_080_000 }])
+    for (const problem of [null, '启动不了'])
+      assert.notEqual(resourceSpec(status, problem, 600_000).resources[0].values.length, 1, `${status.state} ${problem}`);
 });
 
 // —— 画面的节奏 ——
