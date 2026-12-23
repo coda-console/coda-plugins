@@ -1,6 +1,6 @@
 // 保留期：改输入 → 预览影响（只读）→ 拿预览给的令牌确认应用。
 import { useState } from "react";
-import { Actions, Answer, Banner, Button, Card, Input, Row, Section, Text, call, useQuery, type Action, type Failure } from "coda/view";
+import { Actions, Answer, Banner, Button, Card, InputRow, Section, Text, call, useQuery, type Action, type Failure } from "coda/view";
 import { change, count, hours, perTier, range, span, total, when } from "./format";
 import type { StorageRead } from "./index.page";
 import type { Applied, Preview, Retention } from "./protocol";
@@ -57,10 +57,8 @@ export function RetentionForm({ storage, apply, busy }: { storage: StorageRead; 
         {TIERS.map(({ key, field, name, unit }) => {
           const window = storage.value.windows[key];
           return (
-            <div key={key}>
-              <Row title={name} status={<><Input label={`${name}保留（${unit}）`} type="number" inputMode="numeric" min={1} style={{ inlineSize: 88 }} value={draft[field]} onValueChange={(value) => edit(field, value)} /><span style={{ inlineSize: "2em" }}>{unit}</span></>} />
-              <Text look="note">{`当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`}</Text>
-            </div>
+            <InputRow key={key} title={name} unit={unit} type="number" inputMode="numeric" min={1} value={draft[field]} onValueChange={(value) => edit(field, value)}
+              note={`当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`} />
           );
         })}
         {!valid && <Text tone="bad">保留期须填正整数</Text>}

@@ -40,7 +40,7 @@ var Series = kind("metrics/series@1");
 
 // plugins/metrics/view/retention.tsx
 import { useState } from "coda-view://lib/v1/react.js";
-import { Actions, Answer, Banner, Button, Card, Input, Row, Section, Text as Text2, call, useQuery } from "coda-view://lib/v1/view.js";
+import { Actions, Answer, Banner, Button, Card, InputRow, Section, Text as Text2, call, useQuery } from "coda-view://lib/v1/view.js";
 
 // plugins/metrics/view/written.tsx
 import { Text } from "coda-view://lib/v1/view.js";
@@ -58,7 +58,7 @@ function Synced({ previewSynced, previewError }) {
 }
 
 // plugins/metrics/view/retention.tsx
-import { Fragment, jsx as jsx2, jsxs } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { jsx as jsx2, jsxs } from "coda-view://lib/v1/react-jsx-runtime.js";
 var TIERS = [
   { key: "raw", field: "rawRetentionHours", name: "原始点", unit: "小时" },
   { key: "m1", field: "m1RetentionHours", name: "1 分钟桶", unit: "小时" },
@@ -112,13 +112,20 @@ function RetentionForm({ storage, apply, busy }) {
     /* @__PURE__ */ jsxs(Card, { children: [
       TIERS.map(({ key, field, name, unit }) => {
         const window = storage.value.windows[key];
-        return /* @__PURE__ */ jsxs("div", { children: [
-          /* @__PURE__ */ jsx2(Row, { title: name, status: /* @__PURE__ */ jsxs(Fragment, { children: [
-            /* @__PURE__ */ jsx2(Input, { label: `${name}保留（${unit}）`, type: "number", inputMode: "numeric", min: 1, style: { inlineSize: 88 }, value: draft[field], onValueChange: (value) => edit(field, value) }),
-            /* @__PURE__ */ jsx2("span", { style: { inlineSize: "2em" }, children: unit })
-          ] }) }),
-          /* @__PURE__ */ jsx2(Text2, { look: "note", children: `当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）` })
-        ] }, key);
+        return /* @__PURE__ */ jsx2(
+          InputRow,
+          {
+            title: name,
+            unit,
+            type: "number",
+            inputMode: "numeric",
+            min: 1,
+            value: draft[field],
+            onValueChange: (value) => edit(field, value),
+            note: `当前 ${unit === "天" ? `${saved[field]} 天` : hours(saved[field])} · 实际可查 ${range(window)}（保留期 ${span(window.retentionMs)}${unread ? "；应用前读取，尚未刷新" : ""}）`
+          },
+          key
+        );
       }),
       !valid && /* @__PURE__ */ jsx2(Text2, { tone: "bad", children: "保留期须填正整数" }),
       /* @__PURE__ */ jsx2(Actions, { children: /* @__PURE__ */ jsx2(Button, { pending: preview.refreshing, disabled: busy || !valid, onClick: ask, children: "预览影响" }) }),
@@ -159,11 +166,11 @@ function AppliedReport({ applied }) {
 
 // plugins/metrics/view/sources.tsx
 import { useState as useState2 } from "coda-view://lib/v1/react.js";
-import { Actions as Actions2, Answer as Answer2, Banner as Banner3, Button as Button3, Card as Card2, Collapsible, Fact, Facts, List, Row as Row2, Section as Section2, Tag, Text as Text4, call as call2, useQuery as useQuery2 } from "coda-view://lib/v1/view.js";
+import { Actions as Actions2, Answer as Answer2, Banner as Banner3, Button as Button3, Card as Card2, Collapsible, Fact, Facts, List, Row, Section as Section2, Tag, Text as Text4, call as call2, useQuery as useQuery2 } from "coda-view://lib/v1/view.js";
 
 // plugins/metrics/view/purge.tsx
 import { Banner as Banner2, Button as Button2, Text as Text3 } from "coda-view://lib/v1/view.js";
-import { Fragment as Fragment2, jsx as jsx3, jsxs as jsxs2 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment, jsx as jsx3, jsxs as jsxs2 } from "coda-view://lib/v1/react-jsx-runtime.js";
 var DAY2 = 24 * 36e5;
 var RANGES = [
   { label: "清理 7 天前", ms: 7 * DAY2 },
@@ -172,9 +179,9 @@ var RANGES = [
 ];
 function PurgeConfirm(props) {
   const { confirm: { source, all, beforeAt, unknown }, gone, host, storage, purge, busy } = props;
-  return /* @__PURE__ */ jsxs2(Fragment2, { children: [
+  return /* @__PURE__ */ jsxs2(Fragment, { children: [
     gone && /* @__PURE__ */ jsx3(Banner2, { tone: "warn", children: `来源「${source.sourceName}」（${source.sourceId}）已不在 ${host} 的来源列表里；这不代表清理成功，也不代表被拒绝。` }),
-    /* @__PURE__ */ jsxs2(Banner2, { tone: "warn", actions: /* @__PURE__ */ jsxs2(Fragment2, { children: [
+    /* @__PURE__ */ jsxs2(Banner2, { tone: "warn", actions: /* @__PURE__ */ jsxs2(Fragment, { children: [
       /* @__PURE__ */ jsx3(Button2, { disabled: busy, onClick: props.onCancel, children: "取消" }),
       gone && /* @__PURE__ */ jsx3(Button2, { pending: storage.refreshing, disabled: busy, onClick: storage.refresh, children: "核对" }),
       /* @__PURE__ */ jsx3(Button2, { look: "primary", danger: true, pending: purge.pending, disabled: busy, onClick: props.onSubmit, children: "确认清理" })
@@ -212,7 +219,7 @@ function PurgeReport({ report: { confirm: { unknown }, result, after } }) {
 }
 
 // plugins/metrics/view/sources.tsx
-import { Fragment as Fragment3, jsx as jsx4, jsxs as jsxs3 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment as Fragment2, jsx as jsx4, jsxs as jsxs3 } from "coda-view://lib/v1/react-jsx-runtime.js";
 function Sources({ storage, host, purge, busy }) {
   const { sources } = storage.value;
   const [confirm, setConfirm] = useState2();
@@ -263,8 +270,8 @@ function Sources({ storage, host, purge, busy }) {
   ] });
 }
 function SourceFacts({ source }) {
-  return /* @__PURE__ */ jsxs3(Fragment3, { children: [
-    /* @__PURE__ */ jsx4(Row2, { title: source.sourceName, status: total(source) === 0 && /* @__PURE__ */ jsx4(Tag, { children: "尚无样本" }) }),
+  return /* @__PURE__ */ jsxs3(Fragment2, { children: [
+    /* @__PURE__ */ jsx4(Row, { title: source.sourceName, status: total(source) === 0 && /* @__PURE__ */ jsx4(Tag, { children: "尚无样本" }) }),
     /* @__PURE__ */ jsx4(Text4, { look: "code", children: source.objectId }),
     /* @__PURE__ */ jsx4(Text4, { look: "note", children: `${count(source.seriesCount)} 条序列 · ${perTier(source)} · 估算 ${bytes(source.estimatedBytes)}` }),
     /* @__PURE__ */ jsxs3(Facts, { children: [
@@ -280,27 +287,24 @@ function SourceFacts({ source }) {
 function SeriesPage({ storage, sourceId, cursor }) {
   const page = useQuery2(storage.item, "describe", { sourceId, limit: 500, ...cursor && { cursor } });
   const [more, setMore] = useState2(false);
-  return /* @__PURE__ */ jsx4(Answer2, { of: page, children: ({ series, nextCursor }) => /* @__PURE__ */ jsxs3(Fragment3, { children: [
+  return /* @__PURE__ */ jsx4(Answer2, { of: page, children: ({ series, nextCursor }) => /* @__PURE__ */ jsxs3(Fragment2, { children: [
     /* @__PURE__ */ jsx4(List, { label: "序列", items: series.map((one) => ({ ...one, id: one.seriesId })), row: SeriesRow, empty: "这个来源还没有序列。" }),
     nextCursor && (more ? /* @__PURE__ */ jsx4(SeriesPage, { storage, sourceId, cursor: nextCursor }) : /* @__PURE__ */ jsx4(Actions2, { children: /* @__PURE__ */ jsx4(Button3, { onClick: () => setMore(true), children: "加载更多" }) }))
   ] }) });
 }
-var SeriesRow = ({ item }) => /* @__PURE__ */ jsxs3("div", { style: { flex: 1, minInlineSize: 0 }, children: [
-  /* @__PURE__ */ jsx4(Row2, { title: item.name, status: /* @__PURE__ */ jsxs3(Fragment3, { children: [
-    /* @__PURE__ */ jsx4(Tag, { children: item.kind }),
-    item.unit && /* @__PURE__ */ jsx4(Tag, { children: item.unit })
-  ] }) }),
-  /* @__PURE__ */ jsx4(Text4, { look: "note", children: `可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}` })
-] });
+var SeriesRow = ({ item }) => /* @__PURE__ */ jsx4(Row, { wrap: true, title: item.name, note: `可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}`, status: /* @__PURE__ */ jsxs3(Fragment2, { children: [
+  /* @__PURE__ */ jsx4(Tag, { children: item.kind }),
+  item.unit && /* @__PURE__ */ jsx4(Tag, { children: item.unit })
+] }) });
 
 // plugins/metrics/view/index.page.tsx
-import { Fragment as Fragment4, jsx as jsx5, jsxs as jsxs4 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment as Fragment3, jsx as jsx5, jsxs as jsxs4 } from "coda-view://lib/v1/react-jsx-runtime.js";
 var read = { storage: query(Series, "storage", { filter: { scope: "local" } }) };
 var index_page_default = definePage({ title: "观测存储", read, Page });
 function Page({ data: { storage }, machine }) {
   const apply = useAction(), purge = useAction(), busy = apply.pending || purge.pending;
   const host = storage.item.spec.machineName ?? machine.name;
-  return /* @__PURE__ */ jsxs4(Fragment4, { children: [
+  return /* @__PURE__ */ jsxs4(Fragment3, { children: [
     /* @__PURE__ */ jsx5(Where, { storage, host, busy }),
     /* @__PURE__ */ jsx5(Usage, { storage: storage.value }),
     /* @__PURE__ */ jsx5(Sources, { storage, host, purge, busy }),

@@ -121,7 +121,7 @@ test('页面库副本与 lock 一致', t => {
 });
 
 // 在 Node 里跑编出来的 html 的启动脚本：页面库地址指到一个只记 definePage 的替身，document 只做它用到的那点。
-test('打开页面：正常；页面库 404 提示更新 App；自己的脚本坏了可以重试', async t => {
+test('打开页面：正常；页面库 404 或缺导出提示更新 App；自己的脚本坏了可以重试', async t => {
   const root = sample(t);
   await buildViews(root);
   const html = read(root, `${VIEW}/list.html`);
@@ -129,12 +129,12 @@ test('打开页面：正常；页面库 404 提示更新 App；自己的脚本�
   const stub = join(root, 'library.mjs');
   writeFileSync(stub, `export const definePage = () => { globalThis.opened++; };
 export const records = () => ({}), call = () => {}, useState = () => [], jsx = () => ({}), jsxs = jsx;\n`);
-  let missing = false;
+  let missing = false, library = stub;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (!specifier.startsWith('coda-view://lib/v1/')) return next(specifier, context);
       if (missing) throw Object.assign(new Error(`404: ${specifier}`), { code: 'ERR_MODULE_NOT_FOUND' });
-      return { url: pathToFileURL(stub).href, shortCircuit: true };
+      return { url: pathToFileURL(specifier.endsWith('/view.js') ? library : stub).href, shortCircuit: true };
     },
   });
   t.after(() => { hooks.deregister(); delete globalThis.document; delete globalThis.opened; });
@@ -162,6 +162,14 @@ export const records = () => ({}), call = () => {}, useState = () => [], jsx = (
   assert.equal(body.children[0].textContent, '这个页面要新版 Coda App 才能打开，请更新 App');
 
   missing = false;
+  library = join(root, 'older.mjs');
+  writeFileSync(library, 'export const definePage = () => {}, records = () => ({});\n'); // 比页面旧：没有 call
+  await open('older', built);
+  await until(() => body.children.length);
+  assert.equal(body.children[0].textContent, '这个页面要新版 Coda App 才能打开，请更新 App');
+  assert.equal(body.children[0].children.length, 0);
+
+  library = stub;
   await open('broken', 'throw new Error("坏了");\n');
   await until(() => body.children.length);
   const [message, , retry] = body.children[0].children;

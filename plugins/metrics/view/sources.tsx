@@ -101,10 +101,6 @@ function SeriesPage({ storage, sourceId, cursor }: { storage: StorageRead; sourc
   );
 }
 
-// 窗口与精度要看得全，不放进会截断的 `note`。
 const SeriesRow = ({ item }: { item: OneSeries }) => (
-  <div style={{ flex: 1, minInlineSize: 0 }}>
-    <Row title={item.name} status={<><Tag>{item.kind}</Tag>{item.unit && <Tag>{item.unit}</Tag>}</>} />
-    <Text look="note">{`可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}`}</Text>
-  </div>
+  <Row wrap title={item.name} note={`可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}`} status={<><Tag>{item.kind}</Tag>{item.unit && <Tag>{item.unit}</Tag>}</>} />
 );

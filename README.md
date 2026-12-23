@@ -501,7 +501,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 
 ## 插件页面：用页面库写（试行）
 
-这一套还在试行，写法与文件名还会改。页面用 TSX 写，画面与读写交给 Coda App 自带的页面库（`coda/view`）；旧版 App 没有页面库，打开时页面会提示更新 App。
+这一套还在试行，写法与文件名还会改。页面用 TSX 写，画面与读写交给 Coda App 自带的页面库（`coda/view`）；App 太旧（没有页面库，或页面库里缺这一页导入的名字）时，打开页面会提示更新 App。
 
 **写**：在 `plugins/<id>/view/` 放 `<名字>.page.tsx`，清单里视图的入口写 `view/<名字>.html`。
 
@@ -533,6 +533,8 @@ export default {
 ```sh
 npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编这一页；它、它的依赖和 view/ 里的静态资源改了自动刷新
 ```
+
+外框勾上「断线」后，页面的断线提示要满 5 秒才出现。
 
 **测**：`test/helpers/view-page.mjs` 的 `openView(t, 'plugins/<id>/view/<名字>.js', coda)` 在 jsdom 里跑编译产物和真的页面库，`coda` 是测试自己给的假桥；例子见 `test/plugins/metrics-view.test.mjs`，写法的例子见 `plugins/metrics/view/`。
 

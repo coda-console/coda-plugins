@@ -185,8 +185,16 @@ type FieldProps<Tag extends "input" | "textarea"> = Omit<ComponentProps<Tag>, "o
     readonly onValueChange: (value: string) => void;
 };
 type InputProps = FieldProps<"input">;
-/** 一行输入。旁边有单位或标题时用 `style` 给宽度。 */
+/** 一行输入。带标题、单位的表单行用 `InputRow`；别处要定宽用 `style`。 */
 declare const Input: ({ label, onValueChange, ...props }: InputProps) => ReactElement;
+type InputRowProps = Omit<InputProps, "label" | "title"> & {
+    readonly title: string;
+    readonly unit?: string;
+    /** 输入框下面的说明。 */
+    readonly note?: ReactNode;
+};
+/** 表单的一行：左边标题，右边输入框加单位，下面可以带说明。输入框宽度由 `type` 定。 */
+declare const InputRow: ({ title, unit, note, ...input }: InputRowProps) => ReactElement;
 type TextAreaProps = FieldProps<"textarea">;
 /** 多行输入，随内容长高。 */
 declare const TextArea: ({ label, onValueChange, ...props }: TextAreaProps) => ReactElement;
@@ -204,12 +212,13 @@ declare const Collapsible: ({ title, open, onOpenChange, children }: {
     readonly onOpenChange?: (open: boolean) => void;
     readonly children: ReactNode;
 }) => ReactElement;
-/** 一行的样子：标题、一行说明、行尾的状态或小控件。放在 `List` 的 `row` 里，也可以单独用。 */
-declare const Row: ({ title, note, status, tone }: {
+/** 一行的样子：标题、一行说明、行尾的状态或小控件。放在 `List` 的 `row` 里，也可以单独用。`wrap` 让说明换行显示完，不截断。 */
+declare const Row: ({ title, note, status, tone, wrap }: {
     readonly title: ReactNode;
     readonly note?: ReactNode;
     readonly status?: ReactNode;
     readonly tone?: Tone;
+    readonly wrap?: boolean;
 }) => ReactElement;
 type ListProps<T> = {
     readonly label: string;
@@ -307,5 +316,5 @@ export { kind, query, record, records };
 export type { Args, DataOf, Failure, Filter, Item, Kind, Machine, Outcome, Query, Reading };
 export { Answer, DraftField, Problem, call, copy, definePage, useAction, useKept, useOffline, useQuery };
 export type { Action, PageProps };
-export { Actions, Banner, Button, Card, Choice, Collapsible, Empty, Fact, Facts, Input, List, Modal, Popover, Progress, Row, Section, Skeleton, Tag, Text, TextArea };
+export { Actions, Banner, Button, Card, Choice, Collapsible, Empty, Fact, Facts, Input, InputRow, List, Modal, Popover, Progress, Row, Section, Skeleton, Tag, Text, TextArea };
 export type { Tone };

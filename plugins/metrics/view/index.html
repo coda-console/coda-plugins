@@ -17,8 +17,8 @@ const load = attempt => import('./index.js' + (attempt ? '?retry=' + attempt : '
   console.error(error);
   const note = document.createElement('div');
   note.className = 'coda-view-failed';
-  // 页面库也取不到是旧版 App；取得到就是这一页自己的脚本没跑起来。
-  if (await import('coda-view://lib/v1/view.js').then(() => true, () => false)) {
+  // 缺导出（SyntaxError，页面库比这一页旧）和页面库取不到都要更新 App，重试没用；其余是这一页自己没跑起来。
+  if (!(error instanceof SyntaxError) && await import('coda-view://lib/v1/view.js').then(() => true, () => false)) {
     const retry = document.createElement('button');
     retry.textContent = '重试';
     retry.onclick = () => { note.remove(); load(attempt + 1); };
