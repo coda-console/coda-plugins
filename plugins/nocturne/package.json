@@ -3,7 +3,7 @@
   "id": "nocturne",
   "displayName": "Nocturne",
   "description": "Agent 隔离出借的运行器",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "engines": { "coda": 96 },
   "categories": ["开发工具"],
   "main": "main.mjs",
@@ -20,7 +20,7 @@
   "publishConfig": { "access": "public" },
   "optionalDependencies": {
     "@coda-console/nocturne-darwin-arm64": "2.2.0",
-    "@coda-console/nocturne-linux-x64": "2.5.1"
+    "@coda-console/nocturne-linux-x64": "2.6.0"
   },
   "files": ["artifacts.json", "main.mjs", "npm-shrinkwrap.json", "scripts"]
 }
