@@ -120,6 +120,7 @@ export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {})
       if (JSON.stringify({ value: value ?? null }).length > STATE_LIMIT) throw new Error('要保存的状态过大：至多 128 KiB');
       return state = value;
     },
+    async copy(text) { control.copied = text; return null; },
     async scroll() { return null; },
     async scrollTo(top) { globalThis.window?.scrollTo(0, Math.max(0, Number(top) || 0)); return null; },
   };
@@ -164,6 +165,8 @@ export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {})
       }
       emit('theme', { kind, variables });
     },
+    /** 最近一次 copy 的文字；不进真的剪贴板。 */
+    copied: undefined,
     /** 让某个操作（或 watch、list、get）慢 ms 毫秒；0 恢复。 */
     slow(operation, ms) { slow.set(operation, ms); },
     /** 让某个操作失败：{ code, message?, effects? }；不给就恢复。 */

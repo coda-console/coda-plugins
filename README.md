@@ -508,7 +508,7 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 - 只能导入 `coda/view`、`react`、`react/jsx-runtime` 和同目录的文件；React 与页面库不打进插件。
 - 样式写在同目录的 `<名字>.css`，不在代码里导入。
 - 页面跑在没有来源的沙箱里：不能联网，没有 `localStorage`。
-- 清单的 `files` 里加 `"!view/*.page.tsx"`、`"!view/*.preview.ts"`，页面源文件与假数据不进 npm 包。
+- 清单的 `files` 里加 `"!view/*.page.tsx"`、`"!view/*.preview.ts"`，页面源文件与假数据不进 npm 包；页面拆成几个文件时写 `"!view/*.tsx"`、`"!view/*.ts"`。
 
 **编**：产物是同目录的 `<名字>.html` 与 `<名字>.js`，提交进仓库，不手改。
 
@@ -533,6 +533,8 @@ export default {
 ```sh
 npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编这一页；它、它的依赖和 view/ 里的静态资源改了自动刷新
 ```
+
+**测**：`test/helpers/view-page.mjs` 的 `openView(t, 'plugins/<id>/view/<名字>.js', coda)` 在 jsdom 里跑编译产物和真的页面库，`coda` 是测试自己给的假桥；例子见 `test/plugins/metrics-view.test.mjs`，写法的例子见 `plugins/metrics/view/`。
 
 页面库的副本在 `scripts/view-kit/v1/`，用 `npm run sync:view-kit -- <client 仓目录>` 更新，只供类型检查、测试与预览；每个文件的 sha256 记在 `scripts/view-kit/lock.json`。还没有副本时不能预览。
 
@@ -630,7 +632,7 @@ npm test                                   # node --test 'test/**/*.test.mjs'：
 node scripts/check-plugins.mjs            # 静态校验清单与工作流
 ```
 
-仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`@types/react`）。
+仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
 CI 先检查 PR 的插件版本和所有插件的清单与工作流，再按 `npm test` 的文件范围并行跑四组测试。每组独立安装插件依赖，一组失败时其余组继续跑，所有组都通过才放行。新增的测试文件按目录自动归组。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。

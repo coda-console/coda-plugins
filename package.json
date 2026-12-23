@@ -27,6 +27,7 @@
     "@types/react": "19.3.4",
     "esbuild": "0.28.2",
     "feelin": "8.2.0",
+    "jsdom": "31.3.0",
     "typescript": "6.0.3"
   }
 }

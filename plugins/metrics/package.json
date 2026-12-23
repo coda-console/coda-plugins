@@ -7,7 +7,7 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.1.2",
+  "version": "0.2.0",
   "categories": [
     "机器与资源"
   ],
@@ -1890,6 +1890,8 @@
   "files": [
     "main.mjs",
     "lib",
-    "view"
+    "view",
+    "!view/*.ts",
+    "!view/*.tsx"
   ]
 }

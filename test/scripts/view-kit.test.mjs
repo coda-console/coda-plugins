@@ -232,7 +232,7 @@ test('假桥：两台机器上同一个记录 ID 各是各的，按持有机读�
   assert.deepEqual(numbers(await coda.list(kind)), [1]);
 });
 
-test('假桥：操作改记录，能变慢、失败；没实现的成员一用就抛', async () => {
+test('假桥：操作改记录，能变慢、失败，记下复制的文字；没实现的成员一用就抛', async () => {
   const { coda, control } = createFakeCoda(data());
   await coda.call(ref, 'add', { by: 2 });
   assert.equal((await coda.get(ref)).spec.n, 3);
@@ -243,6 +243,8 @@ test('假桥：操作改记录，能变慢、失败；没实现的成员一用�
   const started = Date.now();
   await coda.query(ref, 'add', { by: 1 });
   assert.ok(Date.now() - started >= 50);
+  await coda.copy('路径');
+  assert.equal(control.copied, '路径');
   assert.throws(() => coda.open, /假桥没有实现 window\.coda\.open/);
 });
 
