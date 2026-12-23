@@ -1,139 +1,39 @@
-# Mac 预览版更新
+# Coda β 更新
 
-在构建 Coda β 的 Mac 上保存更新包。开启跟随的 Mac 连上这台机器后就能取包，离线时保留现有版本。发布成功表示包已备好，是否装好请看各台 Mac 的回报。
+只在**要更新的 Mac**（例如维护者的 MacBook）上给 Coda 后端安装这个插件，在插件详情中打开「分享到空间」。构建机和其他机器不用安装。在构建机的机主会话里直接运行命令，或由这个会话发起的项目流程脚本步骤运行。
 
-## 持有机记录
-
-需要 API Level 85。只认用户选定的持有机。在它的 `/v1/snapshot` 和 `/v1/changes` 中取 `client-updates/target@1`、`provider = client-updates`、`spec.channel = mac-preview` 的唯一记录。用宿主返回的记录 ID 调用，别按渠道推算 ID。示例省略宿主其他字段。
-
-```json
-{
-  "id": "8fb81391-3e1f-4d91-b383-4b4deffbb918",
-  "provider": "client-updates",
-  "spec": {
-    "channel": "mac-preview",
-    "target": {
-      "sequence": 1798000000000, "version": "1.2.3", "build": "164.10193.1",
-      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 12345678,
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    }
-  },
-  "status": {
-    "clients": [
-      {
-        "clientId": "mac-1", "name": "MacBook", "sequence": 1798000000000,
-        "version": "1.2.2", "build": "164.10192", "state": "waiting",
-        "reason": "", "updatedAt": 1797999999000
-      }
-    ]
-  }
-}
+```sh
+coda-preview-update install "./Coda-preview.zip"
+coda-preview-update status
 ```
 
-首发前 `target` 为 `null`，无登记时 `clients` 为 `[]`。只按整数 `sequence` 判断先后，版本和构建号逐字比较，允许回到更低的构建号。大小按字节计，摘要是整份 ZIP 的小写十六进制 SHA-256。记录受宿主 64 KiB 上限约束，包只在持有机磁盘上。
+把 ZIP 路径写在命令行上，Coda 会把文件传到 MacBook，单文件上限 1 GiB。命令在 MacBook 上执行，先把 ZIP 复制进插件状态目录。只接受解开后只有一个 App、通过深度严格签名校验的 Developer ID 包，团队须为 `56A739S466`，Bundle ID 须为 `dev.leavan.coda.preview`，版本和构建号须可读。允许换回较低构建号。
 
-客户端行里的序号是正在跟随的目标，首发前用 0。版本、构建号、`updatedAt` 是上次实际回报的值和时间。切换目标时所有登记转为 `waiting`，清空失败原因，保留实际版本和回报时间。判断已装好须看本机行、当前序号和 `installed`。所有时间均为 Unix 毫秒。
+跨机借用命令时宿主拒绝访客和定时运行。**持有机上的本机访客会话可以使用本机命令**，命令拿不到可验证的访客身份。在给访客开放的目录中请留意这项权限。
 
-## 原生操作
+## 看进度
 
-直连持有机，以机主人证签名 `POST /v1/calls`，沿用 `ProductAPI.pluginCall`。下例是完整请求体，`parent.id` 用本连接认证的设备 ID（本地无设备为 `local`）。每次新请求用新 UUID。下文响应只列 `result` 的内容。两项操作均拒绝访客、页面、插件和未验机主身份的调用（`forbidden`），字段不合约为 `invalid_input`。两项使用同一个持久的客户端标识 `clientId`，由客户端生成，换连接仍沿用。
-
-### authorize-download
-
-只读查询。请求当前目标，未发布或序号不符返回 `conflict`，重新读取记录。
+两个命令成功都退出 0，stdout 只有一行 JSON。例如：
 
 ```json
-{
-  "record": {"kind":"client-updates/target@1","id":"8fb81391-3e1f-4d91-b383-4b4deffbb918"},
-  "operation": "authorize-download",
-  "input": {"clientId":"mac-1","sequence":1798000000000},
-  "requestId": "9b59be37-b526-4609-b7e2-a36c28ca3c87",
-  "parent": {"kind":"device","id":"local"}, "awaited": true
-}
+{"installed":{"version":"1.2.3","build":"30"},"job":{"sha256":"37ee23a035a5b65533081b44db45e86453d67e9b41fe99ea504e42d46db99165","version":"1.2.3","build":"31","state":"waiting","reason":"请手动退出一次 Coda β","updatedAt":1798000000000}}
 ```
 
-```json
-{"token":"example-ticket","expiresAt":1798000300000}
-```
+`install` 登记后就返回。包有问题会退出非零并返回 `{"error":"原因"}`，不改已有任务。部署流程用 `status` 核对 `job.sha256` 和本次 ZIP 的 SHA-256，等同一摘要的任务变为 `installed`。摘要不同表示当前显示的是另一包。没有任务时 `job` 为 `null`。`installed` 实读 `/Applications/Coda β.app` 的 Info.plist，没有可识别的预览版时为 `null`。资源页也能查看已装版本、构建号、任务状态、原因和更新时间（epoch 毫秒），记录只读。
 
-凭据绑定客户端、序号和摘要，有效期 5 分钟，可重复续传。只放内存，插件重启即失效。不要记录凭据或带凭据的请求头。
-
-### package 流
-
-向同一持有机发 GET。将三个查询参数逐个 URL 编码。按下例发送 `Accept`，把示意值换成实际 token，不把凭据放入 URL。流处理器不依据调用者自报的机主身份放行。
-
-```json
-{
-  "method":"GET",
-  "path":"/v1/records/client-updates/target@1/8fb81391-3e1f-4d91-b383-4b4deffbb918/streams/package?clientId=mac-1&sequence=1798000000000&sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "headers":{
-    "Accept":"application/zip; ticket=example-ticket",
-    "Range":"bytes=4096-",
-    "If-Range":"\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
-  }
-}
-```
-
-首次省略 Range 和 If-Range。成功返回 ZIP 字节，`ETag` 为带双引号的 SHA-256，`Accept-Ranges: bytes`。续传用本地已收字节数作起点，原样带上 ETag。插件应答有 `X-Coda-Stream: answered`。
-
-| HTTP | 客户端处理 |
+| 状态 | 含义 |
 | --- | --- |
-| 200 | 整包。If-Range 不匹配时也返回整包，覆盖暂存文件 |
-| 206 | 支持单段 `bytes=N-M`、`N-`、`-N`。核对 Content-Range 起点和总长后写入，上例为 `bytes 4096-12345677/12345678` |
-| 416 | 无效、多段或越界，Content-Range 为 `bytes */12345678`。已收齐则验包，否则重新取包 |
-| 403 | 凭据缺失、过期或不匹配。核对参数并重新领凭据，目标不变可续传 |
-| 409 | 原凭据有效但目标已换。丢弃旧暂存，读新目标并重新授权 |
-| 5xx 或中断 | 重新连接并核对目标，仍相同可续传。持有机丢包后可由发布流程重新发布同包恢复 |
+| waiting | 看 reason。可能在等上一包完成，或等 Coda β 空闲、保存草稿并自行退出。旧版需手动退出一次。 |
+| installing | 正在替换或验证启动。新提交会排队，status 显示最新提交。 |
+| installed | 安装完成。 |
+| failed | 看 reason，处理后可重新提交相同 ZIP。 |
 
-整包到齐后核对大小、摘要、签名和版本等，再由客户端决定何时替换。持有机只留当前和上一个包，已打开的流可读完旧文件。
+同一摘要的任务等待中或安装中时，重复提交直接返回该任务。已完成的任务只在当前 App 的目录 inode、版本和构建号仍与该任务一致时复用。若其他渠道换过 App，重新提交原包会再次安装。不同包只保留最后一个等待任务，正在安装的会先完成。
 
-### report-installed
+## 退出、恢复和授权
 
-写调用，替换上面信封的 operation、input 和 requestId。同一请求重试沿用原 requestId 和原输入，结局不明时用原号 lookupOnly 查询。下例按顺序列出四种独立输入。
+常驻模块随后端启动，从插件状态目录恢复任务。运行中的客户端若支持 `CodaReplaceRequestVersion = 1`，插件在 `~/Library/Application Support/Coda Preview/Replace/` 写入 `request.json`，每 30 秒以相同 UUID 续期至 90 秒后。收到匹配的 `accepted.json` 后再等进程退出，60 秒仍未退出就换 UUID 重发。插件不会给客户端发信号。
 
-```json
-[
-  {"action":"follow","clientId":"mac-1","sequence":1798000000000,"name":"MacBook","version":"1.2.2","build":"164.10192"},
-  {"action":"failed","clientId":"mac-1","sequence":1798000000000,"name":"MacBook","version":"1.2.2","build":"164.10192","reason":"换版后启动失败，已恢复"},
-  {"action":"installed","clientId":"mac-1","sequence":1798000000000,"name":"MacBook","version":"1.2.3","build":"164.10193.1"},
-  {"action":"stop","clientId":"mac-1","sequence":1798000000000}
-]
-```
+插件只按 Info.plist 中的 `CFBundleExecutable` 判断主程序是否在运行，附带进程不阻塞更新。替换前复查主程序和目标目录，拒绝符号链接、非目录或其他 Bundle ID。已有 App 通过系统 Ruby 调用 macOS 的 `renamex_np(RENAME_SWAP)` 原子交换，插件状态目录须与目标在同一卷。只有按请求退出才会在后台重开。新包和回滚后的旧包都用 `open -g <App 路径> --args --coda-update-relaunch` 启动。15 秒内未启动或启动后未持续存活 15 秒，会放回旧包、重新打开旧版并记为失败。确认成功后才清理旧包和 ZIP。
 
-```json
-{"accepted":true}
-```
-
-- 打开跟随用 `follow` 登记当前实际版本。与目标版本和构建号都相符记为 `installed`，否则为 `waiting`。停止用 `stop`，重复移除仍成功。
-- 安装后由新进程从自身读取版本和构建号，发 `installed`。两者任一不符报 `conflict`。失败发 `failed`，须带非空原因，最多 512 字，勿含敏感信息。未跟随或无目标时这两项报 `invalid_state`。
-- 旧序号返回 `{"accepted":false}` 且不改记录。重新读取目标，仍需跟随或停止时用新序号重新请求，不把旧安装结果改报给新目标。未来序号报 `conflict`。登记或回报缺少名称、版本、构建号或失败缺原因报 `invalid_input`。相同行重复回报不改时间。
-
-## 流程能力
-
-在持有机用 `callActivity` 按名字调用。流程输出均为文本。
-
-### publish-client
-
-```json
-{"key":"0123456789abcdef0123456789abcdef","version":"1.2.3","build":"164.10193.1","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-```
-
-```json
-{"sequence":"1798000000000","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
-```
-
-第一步只读自己的设置，让宿主沿运行来历拒绝访客，只有 `check-setting` 返回 `current` 才发布，不改设置、不弹卡。私有操作 `publish` 的输入同上，返回同样两项，其中序号为整数。它只接受本机本插件的流程步骤，其他调用返回 `forbidden`，不向原生、好友、会话或权限组开放。
-
-只读 `~/Library/Caches/coda-preview-packages/<key>/Coda-preview.zip`，key 为 32 位小写十六进制，拒绝符号链接。先复制到插件状态目录，解包核对 Coda β.app 完整签名、Developer ID Application、团队 `56A739S466`、标识 `dev.leavan.coda.preview` 及版本和构建号。直装包不要求公证。文件落定再写记录。权限、输入、复制、验包或写入失败则流程失败，原目标保留。相同摘要返回原序号和原目标，新的序号取上次加一与当前毫秒时间的较大者。
-
-### client-target
-
-只读，无输入。输出为两个 JSON 文本，解析后与记录的 `spec.target` 和 `status.clients` 完全相同。读取失败时流程失败，不能据此判定已更新。
-
-```json
-{}
-```
-
-```json
-{"target":"null","clients":"[]"}
-```
+通常同团队签名可直接替换。若 macOS 拒绝更改 App，请到「系统设置 → 隐私与安全性 → App 管理」允许 Coda 后端，再重新提交。若系统也拒绝回滚，按失败原因查看保留的暂存目录。

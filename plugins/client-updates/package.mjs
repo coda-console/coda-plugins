@@ -1,79 +1,72 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, createWriteStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { copyFile, lstat, readdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
-const run = promisify(execFile);
+export const run = promisify(execFile);
 const bundle = 'dev.leavan.coda.preview';
 const requirement = 'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists ' +
   'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "56A739S466" ' +
   'and identifier "' + bundle + '"';
 
-export async function verifyPackage(zip, dir) {
-  await run('/usr/bin/ditto', ['-x', '-k', zip, dir]);
-  const app = join(dir, 'Coda β.app'), info = join(app, 'Contents/Info.plist');
-  if (!(await lstat(app)).isDirectory() || !(await lstat(info)).isFile()) throw new Error('预览版 App 结构不符');
-  await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--all-architectures', app]);
-  await run('/usr/bin/codesign', ['--verify', '--all-architectures', '-R=' + requirement, app]);
-  const read = async key => (await run('/usr/bin/plutil', ['-extract', key, 'raw', '-n', '-o', '-', info])).stdout;
-  if (await read('CFBundleIdentifier') !== bundle) throw new Error('Bundle ID 不符');
-  return { version: await read('CFBundleShortVersionString'), build: await read('CFBundleVersion') };
+export async function receive(source, zip) {
+  await copyFile(source, zip);
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(zip)) hash.update(chunk);
+  return hash.digest('hex');
 }
 
-// macOS 的 O_NOFOLLOW_ANY 检查路径的每一段，Node 的 fs.constants 只导出 O_NOFOLLOW。
-async function copy(cache, key, zip) {
-  if (!/^[0-9a-f]{32}$/.test(key)) throw new Error('无效的包缓存键');
-  const path = join(cache, key, 'Coda-preview.zip');
-  if (await realpath(path) !== path) throw new Error('包缓存路径不能含符号链接');
-  const source = await open(path, constants.O_RDONLY | constants.O_NONBLOCK |
-    (process.platform === 'darwin' ? 0x20000000 : constants.O_NOFOLLOW));
-  try {
-    const stat = await source.stat();
-    if (!stat.isFile() || !stat.size) throw new Error('需要非空 ZIP 文件');
-    const hash = createHash('sha256');
-    const stream = source.createReadStream({ autoClose: false });
-    stream.on('data', chunk => hash.update(chunk));
-    await pipeline(stream, createWriteStream(zip, { flags: 'wx', mode: 0o600 }));
-    return { sha256: hash.digest('hex'), size: stream.bytesRead };
-  } finally {
-    await source.close();
-  }
+export async function info(app, exec) {
+  const stat = await lstat(app, { bigint: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!stat) return null;
+  if (!stat.isDirectory()) throw new Error('App 是符号链接或不是目录，拒绝替换');
+  const plist = join(app, 'Contents/Info.plist');
+  if (!(await lstat(plist)).isFile()) throw new Error('预览版 App 结构不符');
+  const { stdout } = await exec('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plist]);
+  const data = JSON.parse(stdout);
+  if (data.CFBundleIdentifier !== bundle) throw new Error('Bundle ID 不符，拒绝替换');
+  const version = data.CFBundleShortVersionString, build = data.CFBundleVersion;
+  if (![version, build].every(value => typeof value === 'string' && value.trim())) throw new Error('缺少版本或构建号');
+  return { version, build, inode: String(stat.ino), executable: data.CFBundleExecutable,
+    supportsRequest: data.CodaReplaceRequestVersion === 1 };
 }
 
-// 记录提交后清理失败不能把已生效的发布报成失败。下次发布再回收旧包。
-async function prune(dir, current, previous) {
-  for (const file of await readdir(dir)) {
-    if (/^\d+\.zip$/.test(file) && file !== current + '.zip' && file !== previous + '.zip')
-      await rm(join(dir, file));
-  }
+export async function verifyPackage(zip, dir, exec) {
+  await exec('/usr/bin/ditto', ['-x', '-k', zip, dir]);
+  const entries = await readdir(dir);
+  if (entries.length !== 1 || !entries[0].endsWith('.app')) throw new Error('ZIP 内应只有一个 App');
+  const app = join(dir, entries[0]);
+  const { version, build, inode } = await info(app, exec);
+  await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--all-architectures', app]);
+  await exec('/usr/bin/codesign', ['--verify', '--all-architectures', '-R=' + requirement, app]);
+  return { version, build, inode, app };
 }
 
-export async function publishPackage({ cache, dir, verify, now }, input, previous, save) {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const work = await mkdtemp(join(dir, 'stage-')), zip = join(work, 'package.zip');
-  try {
-    const { key, version, build, commit } = input;
-    const { size, sha256 } = await copy(cache, key, zip);
-    const actual = await verify(zip, join(work, 'unpacked'));
-    if (actual.version !== version || actual.build !== build) throw new Error('包内版本或构建号不符');
-    const same = previous?.sha256 === sha256;
-    const sequence = same ? previous.sequence : Math.max(now(), (previous?.sequence ?? 0) + 1);
-    const path = join(dir, sequence + '.zip');
-    await rename(zip, path);
-    if (same) return { sequence, sha256 };
-    try {
-      await save({ sequence, version, build, commit, size, sha256 });
-    } catch (error) {
-      await rm(path);
-      throw error;
-    }
-    // 已打开的文件描述符在 unlink 后仍能读完。
-    await prune(dir, sequence, previous?.sequence).catch(error => console.error('回收旧包失败', error.message));
-    return { sequence, sha256 };
-  } finally {
-    await rm(work, { recursive: true, force: true }).catch(error => console.error('清理暂存目录失败', error.message));
-  }
+// Darwin RENAME_SWAP 一次交换两个目录。即使后端在系统调用中退出，目标路径也始终有 App。
+// Node 的 rename 没有 flags 参数，通过系统 Ruby 的 Fiddle 调用 libSystem。
+const swap = `
+require 'fiddle/import'
+module Darwin
+  extend Fiddle::Importer
+  dlload Fiddle::Handle::DEFAULT
+  extern 'int renamex_np(const char *, const char *, unsigned int)'
+end
+if Darwin.renamex_np(ARGV[0], ARGV[1], 2) != 0
+  raise SystemCallError.new('renamex_np', Fiddle.last_error)
+end`;
+
+export async function replace(stage, app, existing, exec) {
+  if (!existing) return rename(stage, app);
+  await exec('/usr/bin/ruby', ['-e', swap, stage, app]);
+}
+
+export async function processes(app, exec, executable) {
+  const { stdout } = await exec('/bin/ps', ['-Aww', '-o', 'pid=,comm='], { env: { LC_ALL: 'en_US.UTF-8' } });
+  const path = join(app, 'Contents/MacOS', executable);
+  return stdout.split('\n').map(line => line.match(/^\s*(\d+)\s+(.+)$/))
+    .filter(row => row?.[2] === path).map(row => row[1]);
 }
