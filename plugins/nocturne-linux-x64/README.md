@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.6.0` 的制品来自 nocturne 提交 `159e004`（[nocturne-linux-amd64-159e004](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-159e004)，归档 SHA-256 `5ce175bc5c52f547c2e4073a9f5164d5e6734e27639b16b280af7bbed82435bb`），移除 Linux 原生出借底座的单机并发 1 硬锁与预检整机静态容量余量假设（`nocturne-lend.socket` `MaxConnections=1024`，升级期通过持久 `slot.lock` 与 `2.5.x` 双向互斥排空），改为每会话 `run.lock` 状态独占与 `runs/<id>.{lock,json}` 按实例崩溃孤儿精准回收，并在共享宿主网络命名空间下补齐基于 `sockfs` inode 与 `INET_DIAG_SKV6ONLY` 的回环端口复用隔离。
+
 `2.5.1` 的制品来自 nocturne 提交 `021b007`（[nocturne-linux-amd64-021b007](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-021b007)，归档 SHA-256 `480dd3b13241fd68d0b42d044151f8d780da6dd35a9ccead7bc1c3c5174a8856`），Linux `workspace` FUSE 挂载补齐目录首页（≤ 2 MiB）与有界续页（≤ 256 KiB）的 20 秒正向子项属性复用（多页同轮收齐统一起算、命中不续期、缺项回源、本地变更清空全部短时目录页），并将 Linux `exec.rules` 远程命令完整生命周期接入缓存失效屏障。
 
 `2.5.0` 的制品来自 nocturne 提交 `fbe38c3`（[nocturne-linux-amd64-fbe38c3](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-fbe38c3)，归档 SHA-256 `4d330ead3b15c1f6e97ce061bf04661e1f5a44e151531147502ecf7746555bfa`），Linux 原生沙箱补齐 `exec.rules`（`exec-rules@1` 与运行器特性 `linux-exec`）的受控命令中继与命名空间内缺失命令路径覆盖；描述显式指定客体 `SHELL` 与 `provider` 规则时原样保留。
@@ -18,10 +20,10 @@
 
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-021b007 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-021b007) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-159e004 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-159e004) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.5.1"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.6.0"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
