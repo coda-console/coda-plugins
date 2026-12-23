@@ -326,12 +326,13 @@ function fixture({ fault, notice, request }) {
       if (!pending) return onload({ status: 204 });
       pending = false;
       const i = state.sent.length, id = 2 * i + 2;
-      return onload({ status: 200, responseText: JSON.stringify({ commands: [
+      return onload({ status: 200, responseText: JSON.stringify({ diagnostics: true, commands: [
         { command: 'prompt', id: id - 1, text: inputs[i] },
         { command: 'start_completion', id, previousId: i ? id - 2 : undefined, returningTools: i === 1 },
       ] }) });
     }
-    const event = JSON.parse(data);
+    // 和网关一样，先取下捎带的黑匣子记录。
+    const { trace, ...event } = JSON.parse(data);
     state.events.push(event);
     if (event.behaviour === 'message_completed') {
       pending = state.sent.length < inputs.length;

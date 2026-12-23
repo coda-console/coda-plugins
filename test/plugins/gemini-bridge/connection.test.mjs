@@ -50,7 +50,7 @@ test('同一时刻只允许一个页面，旧手动脚本、不同账号、未�
     assert.deepEqual(get(patch), { replaced: true });
     assert.equal(bridge.tab(), original);
   }
-  assert.deepEqual(get({ claim: '0' }), { commands: [{ id: 1 }], site });
+  assert.deepEqual(get({ claim: '0' }), { commands: [{ id: 1 }], diagnostics: true, site });
   assert.deepEqual(get({ claim: '0' }), {});
   assert.equal(bridge.tab(), original);
   assert.deepEqual(get(), { connected: true, site });

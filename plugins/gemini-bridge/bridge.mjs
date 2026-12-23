@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
@@ -47,9 +48,9 @@ function chatBody(input, owner, managed) {
       messages.push({ role: msg.role, content }, { ...msg, content: null });
     } else messages.push(msg);
   }
-  return JSON.stringify({ model: input.model, codaOwner: owner || undefined, reasoning_effort: named ? input.reasoning_effort : undefined,
+  return { model: input.model, codaOwner: owner || undefined, reasoning_effort: named ? input.reasoning_effort : undefined,
     messages, tools: !managed && input.tool_choice === 'none' ? [] : input.tools, tool_choice: input.tool_choice,
-    stream: input.stream !== false });
+    stream: input.stream !== false };
 }
 
 class ResponseFailure extends Error {
@@ -85,10 +86,11 @@ function checkGatewayError(error, beforeContent = true) {
 }
 
 // 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
-async function upstream(port, prefix, signal, body, session) {
+async function upstream(port, prefix, signal, body, session, turn) {
   const headers = {};
   if (body) headers['content-type'] = 'application/json';
   if (session) headers['x-session-id'] = session;
+  if (turn) headers['x-coda-turn'] = turn;
   const req = request({ host: '127.0.0.1', port, signal, agent: false, headers,
     method: body ? 'POST' : 'GET', path: prefix + (body ? '/v1/chat/completions' : '/v1/models') });
   // 收到响应头以后仍可取消。此时 ClientRequest 也会收到 error，监听保留到请求结束。
@@ -128,7 +130,8 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
       if (data === '[DONE]') {
         if (!finished) throw failure(502, '网页桥未完成生成');
         if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
-        return res.end(buffered + 'data: [DONE]\n\n');
+        res.end(buffered + 'data: [DONE]\n\n');
+        return calls.length;
       }
       const frame = JSON.parse(data);
       if (managed) checkGatewayError(frame?.error, beforeContent);
@@ -156,7 +159,7 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
   throw failure(502, '网页桥响应中断');
 }
 
-export function handler(base, port, gateway, ownerBase) {
+export function handler(base, port, gateway, ownerBase, box) {
   let busy = false;
   return async (req, res) => {
     // 权限取自宿主登记的独立入口，绝不信任 Chat 传入的标志或请求头。
@@ -165,7 +168,15 @@ export function handler(base, port, gateway, ownerBase) {
     const list = req.method === 'GET' && req.url === path + '/models';
     const chat = req.method === 'POST' && req.url === path + '/chat/completions';
     if (!list && !chat) return json(res, 404, { error: { message: '未知接口' } });
-    if (chat && busy) return json(res, 409, { error: { message: '网页桥忙，请等待上一轮结束' } });
+    const session = req.headers['x-session-id'];
+    const turn = chat ? box?.open({ entry: owner ? 'webchat' : 'openai',
+      session: session && createHash('sha256').update(session).digest('hex').slice(0, 16) }, gateway?.revision) : undefined;
+    if (chat && busy) {
+      const message = '网页桥忙，请等待上一轮结束';
+      box?.add(turn, { stage: 'error', layer: 'http', status: 409, text: message });
+      box?.finish(turn, { result: 'failed', toolsDelivered: false, message });
+      return json(res, 409, { error: { message } });
+    }
     if (chat) busy = true;
     const controller = new AbortController();
     res.on('close', () => controller.abort());
@@ -175,8 +186,12 @@ export function handler(base, port, gateway, ownerBase) {
       if (chat) {
         try { input = await readJSON(req); }
         catch (error) { throw error.status ? error : failure(400, '无法解析 Chat 请求'); }
-        body = chatBody(input, owner, gateway);
+        const accepted = chatBody(input, owner, gateway);
+        body = JSON.stringify(accepted);
         contract = toolContract(input);
+        // 档位只记核对过、实际交给网关的值。
+        box?.add(turn, { stage: 'request', model: accepted.model, effort: accepted.reasoning_effort,
+          messages: input.messages.length, tools: input.tools?.length ?? 0, toolReturn: isToolReturn(input.messages) });
       }
       const prefix = gateway ? gateway.prefix : '';
       if (prefix === undefined) throw failure(503, '托管网页桥未就绪，请检查资源页和 3182 端口');
@@ -193,8 +208,9 @@ export function handler(base, port, gateway, ownerBase) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
       submitted = true;
-      const reply = await upstream(port, prefix, signal, body, req.headers['x-session-id']);
-      if (input.stream !== false) await forwardStream(reply, res, signal, contract, Boolean(prefix));
+      const reply = await upstream(port, prefix, signal, body, session, turn);
+      let calls;
+      if (input.stream !== false) calls = await forwardStream(reply, res, signal, contract, Boolean(prefix));
       else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
@@ -202,10 +218,14 @@ export function handler(base, port, gateway, ownerBase) {
         if (result.choices.length !== 1) throw failure(502, '网页桥返回了多余的回复');
         contract.checkCalls(choice.message.tool_calls ?? [], choice.finish_reason);
         json(res, 200, result);
+        calls = choice.message.tool_calls?.length;
       }
+      box?.finish(turn, { result: 'completed', toolsDelivered: calls > 0 });
     } catch (error) {
-      if (res.destroyed) return;
+      if (res.destroyed) return box?.finish(turn, { result: 'cancelled', toolsDelivered: false });
       const failed = error instanceof ResponseFailure;
+      box?.add(turn, { stage: 'error', text: error.message, code: error.code, status: error.status,
+        layer: failed ? 'google' : error.layer ?? (error.status === 422 || error === toolRejection ? 'bridge' : 'http') });
       if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason));
       const rejected = error === toolRejection && isToolReturn(input.messages);
       if (rejected) error = failure(422, toolRejection.message);
@@ -219,6 +239,7 @@ export function handler(base, port, gateway, ownerBase) {
       // 机主路由仅透传成功响应的事件流。网页离线时网关可能在首帧前就拒绝工具结果或附件。
       if (!res.headersSent && (failed || rejected || error.code === attachmentCode) && input.stream !== false)
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      box?.finish(turn, { result: 'failed', toolsDelivered: false, message });
       if (res.headersSent) res.end('data: ' + JSON.stringify(value) + '\n\n');
       else json(res, error.status ?? 502, value);
     } finally {

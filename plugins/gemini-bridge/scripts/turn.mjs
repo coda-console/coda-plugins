@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { messageText, toolRejection } from './session.mjs';
+import { pageEvent } from './events.mjs';
 
 export const responseCode = 'response_failed';
 export const validResponseReason = reason => reason === undefined || reason === 'status' || reason === 'notice';
@@ -29,8 +30,43 @@ export class Turns {
   #failed;
   #abortState;
   #plan;
+  #log;
+  #turn;
+  #owners = new Map();
+
+  constructor(log = () => {}) {
+    this.#log = log;
+  }
+
+  // 黑匣子事件归属的轮次。轮次释放后仍保留，收得到随后的停止指令。
+  begin(turn) {
+    this.#turn = turn;
+  }
+
+  // 记录出错不能影响正在服务的请求。
+  #record(event) {
+    try { this.#log(event); }
+    catch {}
+  }
+
+  #note(stage, fields) {
+    if (this.#turn) this.#record({ turn: this.#turn, at: Date.now(), stage, ...fields });
+  }
+
+  // 页面记录随回报捎来。先取下再核对原消息，拒收或页面已离开也照记。
+  #collect(data) {
+    const { trace, tabId } = data;
+    delete data.trace;
+    for (const item of Array.isArray(trace) ? trace : []) {
+      const entry = pageEvent(item);
+      const owner = entry && this.#owners.get(entry.id);
+      if (owner && owner.tab === tabId) this.#record({ ...entry, turn: owner.turn, source: 'page' });
+    }
+  }
 
   prepare({ attachment, promptText, abortState }, tab, estimateTokens) {
+    this.#note('plan', { promptChars: promptText.length,
+      attachmentBytes: attachment && Buffer.byteLength(attachment.content) });
     this.#abortState = abortState;
     abortState.attachmentChars = attachment?.content.length ?? 0;
     if (attachment) {
@@ -42,6 +78,7 @@ export class Turns {
 
   // 上游只接收正文、空 files。长轮的正文也只随本轮附件一起领取。
   take(actions) {
+    for (const { command, id } of actions) this.#note('claim', { command, id });
     if (this.#beforeSend && this.#current && actions.some(a => a.command === 'start_completion' && a.id === this.#current))
       this.#beforeSend.taken = true;
     if (!this.#plan) return actions;
@@ -50,6 +87,10 @@ export class Turns {
   }
 
   command(command, id, tab) {
+    if (this.#turn) this.#owners.set(id, { turn: this.#turn, tab: tab?.id });
+    if (this.#owners.size > 32) this.#owners.delete(this.#owners.keys().next().value);
+    this.#note(command === 'stop_response' ? 'cancel' : 'command',
+      { command, id, tab: tab?.id, generation: tab?.generation });
     // 新建对话也会核对档位，只有开始生成才允许写入回复。
     this.#beforeSend = command === 'new_chat' || command === 'start_completion' ? { command, id, tab } : undefined;
     if (command === 'stop_response' && this.#current) this.#cancelled = this.#current;
@@ -73,6 +114,14 @@ export class Turns {
   }
 
   errorFrame(error, returningTools) {
+    const frame = this.#frame(error, returningTools);
+    const layer = this.#failed || /stalled/.test(error.message) ? 'google'
+      : /timed out|connection|disconnected|No active|断开/i.test(error.message) ? 'http' : 'bridge';
+    this.#note('error', { layer, text: error.message, code: frame.code });
+    return frame;
+  }
+
+  #frame(error, returningTools) {
     if (this.#failed) return { type: 'bridge_error', code: responseCode,
       reason: this.#failed.reason, message: responseMessage(returningTools, this.#failed.reason) };
     // 发出开始指令后，即使断线、取消或还没有正文，也不能推断网页尚未发送。
@@ -86,6 +135,9 @@ export class Turns {
 
   accept(req, res, next, tab, pendingActions) {
     const data = req.body;
+    if (data) this.#collect(data);
+    // 停止生成后没有别的回报可捎带。
+    if (data?.behaviour === 'trace') return res.sendStatus(204);
     if (!tab || data?.tabId !== tab.id || typeof data.href !== 'string' ||
         !data.href.startsWith('https://gemini.google.com/') || (tab.href && data.href !== tab.href)) return res.sendStatus(403);
     if (data.code === responseCode || Object.hasOwn(data, 'reason')) {
@@ -101,6 +153,7 @@ export class Turns {
           Object.keys(data).length !== 4) return res.sendStatus(409);
       this.#confirmed = start;
     }
+    if (data.behaviour === 'ack') this.#note('ack', { id: data.id });
     if (data.behaviour === 'ack' && this.#beforeSend?.id === data.id) this.#beforeSend = undefined;
     if (data.behaviour === 'text_plan') {
       const plan = this.#plan;
@@ -109,6 +162,7 @@ export class Turns {
           data.id !== this.#current || !pendingActions.has(data.id) ||
           !plan.stage || plan.stage !== data.stage) return res.sendStatus(409);
       plan.stage = { claim: 'paste', paste: 'write', write: 'send' }[data.stage];
+      this.#note('attachment', { step: data.stage, id: data.id });
       const payload = data.stage === 'claim' ? { text: plan.promptText, content: plan.attachment.content } : {};
       return res.status(200).json({ id: data.id, plan: data.plan, stage: data.stage, ...payload });
     }
@@ -138,6 +192,7 @@ export class Turns {
       this.#beforeSend = undefined;
       if (data.behaviour === 'message_completed') {
         this.completedId = data.id;
+        this.#note('completed', { id: data.id, answer: data.finalText });
         this.#current = undefined;
       }
     }

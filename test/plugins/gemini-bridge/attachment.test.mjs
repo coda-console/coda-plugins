@@ -499,12 +499,13 @@ function fixture({ inputs, fault, auto }) {
       if (!pending || i === inputs.length) return onload({ status: 204 });
       pending = false;
       const plan = inputs[i].attachment?.id;
-      return json({ site, commands: [
+      return json({ site, diagnostics: true, commands: [
         plan ? { command: 'text_plan', id: id - 1, plan } : { command: 'prompt', id: id - 1, text: inputs[i].promptText },
         { command: 'start_completion', id, plan, previousId: i ? id - 2 : undefined, returningTools: auto && (i === 1 || (!numbered && i === 2)) },
       ] });
     }
-    const frame = JSON.parse(data);
+    // 和网关一样，先取下捎带的黑匣子记录。
+    const { trace, ...frame } = JSON.parse(data);
     if (state.waiting && ['message_stream', 'message_completed'].includes(frame.behaviour)) state.bad = true;
     if (fault === '未知异常' && frame.behaviour === 'ack' && frame.id === id) throw Error('private');
     if (frame.behaviour === 'message_stream') {

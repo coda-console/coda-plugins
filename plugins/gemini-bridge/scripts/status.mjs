@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { get } from 'node:http';
 import { revision } from './source.mjs';
+import { summary } from './blackbox.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
 export function scriptURL(settings) {
@@ -53,6 +54,13 @@ if (import.meta.main) {
     { label: '打开 Gemini', url: 'https://gemini.google.com/app' },
     { label: '接入说明', url: 'https://github.com/coda-console/coda-plugins/tree/main/plugins/gemini-bridge#首次安装' },
   ];
+  const values = [{ label: '状态', value }];
+  const { count, error } = summary(process.env.CODA_PLUGIN_STATE);
+  if (count || error) {
+    values.push({ label: '运行记录', value: count + ' 条' + (error ? '，写入失败：' + error : '') });
+    buttons.push({ label: '清除运行记录', action: 'clear-blackbox', args: {},
+      confirm: '清除本机保存的网页桥运行记录？\n记录含会话原文，清除后无法恢复。' });
+  }
   console.log(JSON.stringify([{ key: 'bridge', spec: { type: 'bridge', title: 'Gemini Bridge',
-    resources: [{ name: '本机网页桥', values: [{ label: '状态', value }], buttons }] } }]));
+    resources: [{ name: '本机网页桥', values, buttons }] } }]));
 }

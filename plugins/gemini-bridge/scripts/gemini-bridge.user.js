@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.18
+// @version      0.2.19
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -290,7 +290,7 @@
     if (own.changed) throw Error('附件状态变化');
     const tile = area.querySelector('ul > li > div' + tileSelector);
     if (area.querySelector('[role="alert"], [aria-invalid="true"], [data-test-id*="error"], [data-status="failed"]'))
-      throw Error('附件上传失败');
+      throw Object.assign(Error('附件上传失败'), { google: true });
     if (!tile && !own.tile && !hasAttachment()) return false;
     const remove = tile?.querySelector('button[type="button"][aria-label="移除“' + name + '”"]');
     if (!remove || !visible(tile) || !visible(remove) || !enabled(remove) ||
@@ -486,14 +486,14 @@
     return new Promise((resolve, reject) => {
       const probe = path === 'health';
       const url = 'http://127.0.0.1:3182/' + (probe ? path : 'bridge/' + path);
-      const fail = () => reject(Object.assign(new VerificationError('本机网页桥未响应'), { offline: true }));
+      const fail = () => reject(Object.assign(new VerificationError('本机网页桥未响应'), { offline: true, http: true }));
       GM_xmlhttpRequest({
         method, url, anonymous: true, redirect: 'error', timeout: 5000,
         headers: probe ? { 'X-Coda-Bridge': '2' } : data ? { 'Content-Type': 'application/json' } : {},
         data: data && JSON.stringify(data),
         onerror: fail, ontimeout: fail, onabort: fail,
         onload(r) {
-          if (r.finalUrl && r.finalUrl !== url) return reject(Error('本机网页桥地址不匹配'));
+          if (r.finalUrl && r.finalUrl !== url) return reject(Object.assign(Error('本机网页桥地址不匹配'), { http: true }));
           if (r.status === 0) return fail();
           if (r.status === 204) return resolve({});
           // 取消与末帧上报可能交错。仅接受托管网关对这次上报的明确取消回执。
@@ -503,10 +503,11 @@
             } catch {}
           }
           if ((method === 'GET' || data?.behaviour === 'text_plan') && r.status === 200) {
-            try { return resolve(JSON.parse(r.responseText)); } catch { return reject(Error('网页桥响应不匹配')); }
+            try { return resolve(JSON.parse(r.responseText)); }
+            catch { return reject(Object.assign(Error('网页桥响应不匹配'), { http: true })); }
           }
-          reject(new VerificationError(r.status === 403 ? '网页桥 HTTP 403' :
-            r.status === 409 ? '网页桥 HTTP 409' : '网页桥回执异常'));
+          reject(Object.assign(new VerificationError(r.status === 403 ? '网页桥 HTTP 403' :
+            r.status === 409 ? '网页桥 HTTP 409' : '网页桥回执异常'), { http: true }));
         },
       });
     });
@@ -805,8 +806,35 @@
     button.textContent = text;
     button.style.background = active ? '#12604e' : '#30343a';
   }
+  const version = typeof GM_info === 'object' ? GM_info.script.version : undefined;
+
+  // 黑匣子的页面现场：问答节点的角色与结构、回答状态标记和档位读数，不含正文或 HTML。
+  function domSummary() {
+    const nodes = conversation();
+    return { model: selectedModel(editor()), temporary: temporary(), generating: !!composerButton(stopLabel),
+      latest: document.querySelectorAll(latest).length, count: nodes.length,
+      nodes: nodes.slice(-4).map(node => ({
+        role: node.matches(questions) ? 'question' : node.matches(answers) ? 'answer' : 'other',
+        tag: node.localName, label: node.getAttribute('aria-label'), testId: node.getAttribute('data-test-id'),
+        status: node.getAttribute('data-turn-status'),
+        children: Array.from(node.children ?? [], child => child.localName).slice(0, 8),
+      })) };
+  }
+
+  // 记录随下一条回报捎给声明支持的网关，旧网关按原格式回报。读取失败不影响本轮。
+  // 正文只用最近一次通过核验的快照，核验失败或断开时不从当前页面另取。
+  function note(s, stage, fields) {
+    if (!s.diagnostics) return;
+    try {
+      s.trace.push({ at: Date.now(), stage, id: s.turn?.id ?? s.lastId, version, ...fields,
+        answer: s.turn?.answer, dom: domSummary() });
+    } catch {}
+  }
+
   function post(s, behaviour, fields = {}) {
-    return request('POST', 'message', { behaviour, ...fields, tabId: s.id, href: location.origin + s.account });
+    const trace = s.trace.splice(0);
+    return request('POST', 'message', { behaviour, ...fields, ...(trace.length && { trace }),
+      tabId: s.id, href: location.origin + s.account });
   }
   function authorized(s) {
     return s.account === account() && (!s.auto || s.grant === grant()) && s.identity === identity();
@@ -833,6 +861,7 @@
       if (s.turn?.sent && s.turn.returningTools) reason += ' · 工具已执行，请勿重复执行';
     }
     if (s.turn?.uploading) reason += ' · 文件可能已上传给 Google，请勿手动发送残留内容或重复执行工具';
+    if (s.working || s.turn) note(s, 'disconnect', { text: reason });
     stop(s);
     show(reason + ' · 点击连接');
     if (s.polled && !s.claiming) post(s, 'disconnect').catch(() => {});
@@ -1028,8 +1057,16 @@
       if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
         throw new VerificationError('附件残留或状态变化');
       const current = turn.pair.ready && (!turn.pair.answer || turn.pair.answerId) && response(turn.pair.reply);
+      if (current?.text) turn.answer = current.text;
       const generating = !!composerButton(stopLabel);
       sawStop ||= generating;
+      const state = { paired: !!turn.pair.ready, generating, status: turn.pair.reply?.getAttribute('data-turn-status'),
+        done: !!current?.done, failed: !!(current?.statusFailed || current?.failed) };
+      const seen = JSON.stringify(state);
+      if (seen !== turn.seen) {
+        turn.seen = seen;
+        note(s, 'answer', { state });
+      }
       if (current && !current.text.startsWith(emitted)) throw new VerificationError('已输出的内容被网页改写');
       // 失败期间不发送任何片段。只按连续失败计时，错误文字变化和停止按钮都不能延期。
       if (current?.statusFailed || current?.failed) turn.sawFailure = true;
@@ -1068,6 +1105,8 @@
         }
         if (complete && live(s) && s.turn === turn) {
           if (!temporary() || !samePage(s)) throw new VerificationError('完成回执前页面核验失败');
+          turn.stage = 'complete';
+          note(s, 'complete');
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
@@ -1100,6 +1139,7 @@
       throw Error('续轮的网页对话或目标档位已改变，未发送');
     // 原页仅允许机主在网页退回自动时恢复原档位，手动换到其他档位则停止。
     if (current !== expected && (s.used ? current === '自动' && (turn.toolContinuation || turn.target) : turn.target)) {
+      turn.stage = 'select';
       await selectModel(s, turn, current, expected);
       if (!live(s) || s.turn !== turn) return;
     }
@@ -1119,9 +1159,11 @@
       check();
       ensureEmpty(input);
       turn.uploading = true;
+      turn.stage = 'upload';
       text = await upload(s, turn, input, check);
     }
     const plain = text.replace(/\r\n?/g, '\n');
+    turn.stage = 'write';
     const readBack = write(input, plain, check);
     const send = await readyToSend(check, readBack, plain);
     if (turn.plan) await confirmPlan(s, turn, 'send');
@@ -1139,7 +1181,9 @@
     s.used = true;
     s.opening = false;
     send.click();
+    turn.stage = 'sent';
     const issue = observeTurn(s, turn);
+    note(s, 'send');
     await post(s, 'ack', { id: turn.id });
     if (issue) throw new VerificationError(issue);
     await monitor(s, turn);
@@ -1150,8 +1194,10 @@
     if (!Number.isSafeInteger(id) || id <= s.lastId) return;
     s.lastId = id;
     if (name === 'stop_response') {
+      if (s.turn) note(s, 'cancel');
       if (s.turn?.plan) return disconnect(s, '本轮已取消');
       stop(s);
+      if (s.trace.length) post(s, 'trace').catch(() => {});
       return;
     }
     if (s.turn) throw Error('上一轮尚未结束');
@@ -1207,6 +1253,8 @@
       (beforeStart || (action.command === 'start_completion' && !s.turn && s.lastId === action.id));
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
+    note(s, 'error', { text: error.message, during: s.turn?.stage ?? action.command,
+      layer: error instanceof ResponseError || error.google ? 'google' : error.http ? 'http' : 'bridge' });
     const reported = await post(s, 'error', { id: action.id, command: action.command,
       reason: failed ? error.reason : undefined,
       message: 'Coda browser action failed', code: failed ? 'response_failed' : attachment ? 'attachment_failed_before_send' :
@@ -1272,6 +1320,8 @@
         continue;
       }
       if (!live(s)) break;
+      // 重新登记后须由新的指令批次再次声明，换代的网关可能不支持。
+      if (claim || batch.commands) s.diagnostics = batch.diagnostics === true;
       if (batch.replaced) return disconnect(s, '另一标签已连接');
       if (batch.interrupted) return disconnect(s, '上轮结果未确认，未自动重发');
       if (s.auto && !s.turn && !batch.commands?.length) checkIdle(s);
@@ -1301,7 +1351,7 @@
     if (!profile) return show('无法确认当前 Google 账号');
     const saved = auto && grant();
     if (auto && (typeof saved !== 'string' || (enroll ? saved !== '' : !saved))) return show('请核对自动连接授权');
-    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, prompt: '',
+    const s = session = { account: account(), model, id: crypto.randomUUID(), lastId: 0, prompt: '', trace: [],
       auto, enroll, identity: profile, grant: saved };
     show('连接中…');
     const failed = error => disconnect(s, localFailure(s, error));

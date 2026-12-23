@@ -42,5 +42,6 @@ export function poll(bridge, params, site, epoch) {
   bridge.touch(!claim || resume ? page : { id, href, auto, site, epoch }, claim);
   if (auto && claim) return { connected: true, site };
   const commands = bridge.take();
-  return commands.length ? { commands, ...(auto && { site }) } : {};
+  // diagnostics 声明本网关收得下回报里捎带的黑匣子记录。
+  return commands.length ? { commands, diagnostics: true, ...(auto && { site }) } : {};
 }

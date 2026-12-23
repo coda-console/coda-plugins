@@ -1,0 +1,38 @@
+// 黑匣子事件按类型投影：只留列出的字段，类型不符的字段丢掉，类型未知或时间无效的整条拒收。
+const text = value => typeof value === 'string' ? value : undefined;
+const number = value => Number.isFinite(value) ? value : undefined;
+const flag = value => typeof value === 'boolean' ? value : undefined;
+const list = item => value => Array.isArray(value) ? value.map(item) : undefined;
+const shaped = (shape, value) => Object.fromEntries(Object.entries(shape)
+  .map(([key, read]) => [key, read(value[key])]).filter(([, item]) => item !== undefined));
+const object = shape => value => value && typeof value === 'object' ? shaped(shape, value) : undefined;
+
+const dom = object({ model: text, temporary: flag, generating: flag, latest: number, count: number,
+  nodes: list(object({ role: text, tag: text, label: text, testId: text, status: text, children: list(text) })) });
+const state = object({ paired: flag, generating: flag, status: text, done: flag, failed: flag });
+const scene = { version: text, answer: text, dom };
+const sent = { command: text, tab: text, generation: number };
+
+// 用户脚本能发的事件。
+const pageStages = {
+  send: scene, answer: { ...scene, state }, complete: scene, cancel: scene,
+  disconnect: { ...scene, text }, error: { ...scene, text, layer: text, during: text },
+};
+// 模块入口还收网关和模块自己的事件。
+const stages = {
+  ...pageStages,
+  request: { model: text, effort: text, messages: number, tools: number, toolReturn: flag },
+  command: sent, claim: { command: text }, plan: { promptChars: number, attachmentBytes: number },
+  attachment: { step: text }, ack: {}, completed: { answer: text }, end: { result: text },
+  cancel: { ...scene, ...sent },
+  error: { ...pageStages.error, code: text, status: number },
+};
+
+function project(table, common, event) {
+  if (typeof event?.stage !== 'string' || !Object.hasOwn(table, event.stage)) return;
+  if (event.at !== undefined && Number.isNaN(new Date(number(event.at)).getTime())) return;
+  return { stage: event.stage, ...shaped({ ...common, ...table[event.stage] }, event) };
+}
+
+export const pageEvent = event => project(pageStages, { at: number, id: number }, event);
+export const diagnosticEvent = event => project(stages, { at: number, id: number, source: text }, event);

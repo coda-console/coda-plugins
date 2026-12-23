@@ -14,9 +14,11 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, conflict, reuse = false, quill = false, auto } = {}) {
+function page({ english = false, reject, conflict, reuse = false, quill = false, auto, legacy = false } = {}) {
   let now = 0;
-  const timers = [], commands = [], events = [], sent = [];
+  // 新网关在指令批次里声明收得下黑匣子记录，0.2.18 网关没有这一项。
+  const batch = () => ({ commands: commands.splice(0), ...(!legacy && { diagnostics: true }) });
+  const timers = [], commands = [], events = [], sent = [], traces = [];
   const element = (name, extra = {}) => ({
     isConnected: true, childNodes: [], innerText: '', closest: () => null, getClientRects: () => [1],
     hasAttribute: () => false, getAttribute: key => key === 'aria-label' ? name : null,
@@ -96,7 +98,7 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
   });
   const profile = element('', { getAttribute: () => auto ? auto.profile : page.profile });
   const page = {
-    events, sent, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
+    events, sent, traces, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
     set status(value) { reply.status = value; },
     nextNode() { reply = newReply(); },
@@ -206,7 +208,7 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
           auto.onClaim?.();
           return reply(auto.claim ?? { connected: true, site: auto.site });
         }
-        return reply({ commands: commands.splice(0), site: auto.site });
+        return reply({ ...batch(), site: auto.site });
       }
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
@@ -214,9 +216,15 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
         assert.equal(url.searchParams.get('reply'), '2');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
         if (page.holdPoll) return page.holdPoll(options);
-        if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
+        if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify(batch()) });
       } else {
         const event = JSON.parse(options.data);
+        // 新网关先取下捎带的黑匣子记录再看原消息，旧网关原样核对。
+        if (!legacy) {
+          traces.push(...event.trace ?? []);
+          delete event.trace;
+          if (event.behaviour === 'trace') return options.onload({ status: 204 });
+        }
         events.push(event);
         if (event.behaviour === 'error' && page.holdError) return page.holdError(options);
         if (event.id === 4 && event.behaviour === conflict?.event)
@@ -1407,6 +1415,90 @@ test('不接受外来文件指令、错配或缺失的长文本计划', async ()
     assert.deepEqual(p.sent, []);
     assert.ok(!p.events.some(event => event.behaviour === 'text_plan'));
   }
+});
+
+test('页面记录随回报捎给本机网关：发送、回答状态、完成、网页上显示的核验原文和停止现场', async () => {
+  const done = page();
+  ask(done);
+  await done.until(() => done.sent.length);
+  done.reply('合成回答');
+  await done.until(() => done.events.some(e => e.finalText));
+  const stages = done.traces.map(entry => entry.stage);
+  assert.equal(stages[0], 'send');
+  assert.ok(stages.includes('answer'));
+  assert.equal(stages.at(-1), 'complete');
+  const last = done.traces.at(-1);
+  assert.equal(last.answer, '合成回答');
+  assert.equal(last.id, 4);
+  assert.equal(last.dom.model, 'Neon 高');
+  assert.deepEqual(Array.from(last.dom.nodes, node => node.role), ['question', 'answer']);
+  assert.ok(!JSON.stringify(last.dom).includes('合成回答'));
+
+  const failed = page();
+  ask(failed);
+  await failed.until(() => failed.inputs.length);
+  failed.model = 'Carbon';
+  await failed.until(() => failed.events.at(-1)?.behaviour === 'disconnect');
+  const error = failed.traces.find(entry => entry.stage === 'error');
+  assert.deepEqual([error.text, error.layer, error.during], ['网页模型档位已改变', 'bridge', 'write']);
+  assert.match(failed.traces.at(-1).text, /本次网页消息未发送/);
+
+  const stopped = page();
+  ask(stopped);
+  await stopped.until(() => stopped.sent.length);
+  stopped.reply('半截回答', false);
+  stopped.enqueue('stop_response', 5);
+  await stopped.until(() => stopped.traces.some(entry => entry.stage === 'cancel'));
+  assert.equal(stopped.traces.at(-1).answer, '半截回答');
+});
+
+test('配 0.2.18 网关时，成功、核验失败和取消的回报都是原格式，不带记录也不另发消息', async () => {
+  const base = ['behaviour', 'href', 'id', 'tabId'];
+  const formats = { ack: base, message_stream: [...base, 'delta'], message_completed: [...base, 'finalText'],
+    error: [...base, 'command', 'message'], disconnect: ['behaviour', 'href', 'tabId'] };
+  const keys = p => {
+    for (const event of p.events)
+      assert.deepEqual(Object.keys(event).sort(), [...formats[event.behaviour]].sort(), event.behaviour);
+  };
+  const done = page({ legacy: true });
+  ask(done);
+  await done.until(() => done.sent.length);
+  done.reply('合成回答');
+  await done.until(() => done.events.some(e => e.finalText));
+  keys(done);
+
+  const failed = page({ legacy: true });
+  ask(failed);
+  await failed.until(() => failed.inputs.length);
+  failed.model = 'Carbon';
+  await failed.until(() => failed.events.at(-1)?.behaviour === 'disconnect');
+  formats.error.push('code');
+  keys(failed);
+
+  const stopped = page({ legacy: true });
+  ask(stopped);
+  await stopped.until(() => stopped.sent.length);
+  stopped.reply('半截回答', false);
+  stopped.enqueue('stop_response', 5);
+  await stopped.until(() => stopped.stops === 1);
+  await new Promise(resolve => setImmediate(resolve));
+  keys(stopped);
+});
+
+test('核验失败时记录只带最近一次核验过的回答，不从当前页面另取', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length);
+  p.reply('核验过的半截', false);
+  const read = p.clock();
+  await p.until(() => p.clock() >= read + 400);
+  p.nextNode();
+  p.reply('另一段对话的正文', false);
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  const error = p.traces.find(entry => entry.stage === 'error');
+  assert.equal(error.answer, '核验过的半截');
+  assert.equal(error.dom.nodes.at(-1).role, 'answer');
+  assert.ok(!JSON.stringify(p.traces).includes('另一段对话'));
 });
 
 const failureText = 'I encountered an error doing what you asked. Could you try again?';
