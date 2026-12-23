@@ -44,6 +44,9 @@ async function scratch() {
   return directory;
 }
 
+// The catalog probes here never ask for the public model catalog (catalog.mjs).
+process.env.CLAUDE_CODE_MODEL_CATALOG = 'off';
+
 const cli = 'synthetic Claude CLI', sha256 = hash('sha256', cli);
 const counts = uncovered => ({ errno: 0, guard: 0, nocturne: 1, runtime: 1, uncovered });
 // What `nocturne imports` answers where it lacks functions, and where it refuses to load the image.
@@ -338,7 +341,7 @@ for (const [name, reason, probe, logged] of [
   onMac(t);
   const release = await fakeRelease(t, TRANSPARENT, '/', probe), { manifest } = release;
   const state = await scratch();
-  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
+  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state, CLAUDE_CODE_MODEL_CATALOG: 'off' });
   let said = '';
   t.mock.method(process.stderr, 'write', text => { said += text; return true; });
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
@@ -367,7 +370,7 @@ test('the default app-sealed lending never asks an engine that cannot run Claude
   onMac(t);
   const release = await fakeRelease(t, TRANSPARENT, '/', lacking);
   const state = await scratch();
-  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state });
+  t.mock.property(process, 'env', { HOME: state, CODA_PLUGIN_STATE: state, CLAUDE_CODE_MODEL_CATALOG: 'off' });
   const native = { kind: 'coda/agent@1', id: randomUUID(), owner: TEST_OWNER, plugin: 'coda', spec: { plugin: 'claude', agent: 'claude-sdk' } };
   const host = createMockCoda({ plugin: { id: 'claude', state }, records: [native] });
   t.after(async () => { await deactivate(); await host.close(); });

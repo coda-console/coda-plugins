@@ -1,0 +1,88 @@
+// Claude Code's public model catalog, read without a login. The list Claude Code gives a login has each family's latest model
+// alone; the others it can run are taken from here (README「模型名单」). Kept in the plugin's state directory (CODA_PLUGIN_STATE),
+// asked again every six hours; nothing of it fails a session.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const ADDRESS = 'https://downloads.claude.ai/model-catalog/v1/catalog.json';
+const FRESH_MS = 6 * 3600_000, RETRY_MS = 600_000, WAIT_MS = 3000, FETCH_MS = 10_000;
+const ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const log = text => process.stderr.write(`[claude-agent] ${text}\n`);
+// A model's ID without the context variant it selects (`[1m]`).
+export const baseModel = id => id.replace(/\[[^\]]+\]$/, '');
+
+// Whether this environment leaves Claude Code's list as it is: the catalog off, no traffic beyond what Claude Code needs, or
+// an API other than Anthropic's.
+export const catalogOff = (env = {}) => env.CLAUDE_CODE_MODEL_CATALOG === 'off'
+  || /^(1|true|yes|on)$/i.test(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC ?? '')
+  || !!env.ANTHROPIC_BASE_URL && URL.parse(env.ANTHROPIC_BASE_URL)?.hostname !== 'api.anthropic.com';
+
+// The first-party models of the catalog's body, in its order. A body without any is no catalog.
+function catalogModels(body) {
+  const rows = body?.surfaces?.cc?.model_selector_config?.[0]?.models;
+  const models = (Array.isArray(rows) ? rows : []).filter(row => row && !row.disabled && Array.isArray(row.offered_on) && row.offered_on.includes('first_party')
+    && typeof row.id === 'string' && row.id.length <= 80 && ID.test(row.id) && typeof row.name === 'string' && /^[^\p{Cc}]{1,60}$/u.test(row.name)
+    && typeof row.runtime?.family === 'string')
+    .map(({ id, name, runtime: { family, effort_levels: efforts }, min_claude_code_version: minVersion }) => ({ id, name, family,
+      efforts: (Array.isArray(efforts) ? efforts : []).filter(effort => typeof effort === 'string' && /^[a-z]{1,16}$/.test(effort)),
+      ...(typeof minVersion === 'string' && { minVersion }) }));
+  if (!models.length) throw new Error('回答不是模型目录');
+  return models;
+}
+
+// What is kept: `{ next, models }`, the models last had and when to ask again.
+function read(path) {
+  try {
+    const kept = JSON.parse(readFileSync(path, 'utf8'));
+    if (Array.isArray(kept?.models)) return kept;
+  } catch { /* Nothing kept. */ }
+  return { next: 0, models: [] };
+}
+
+// Asks, and keeps what came of it, whole: another session's process may read it meanwhile. A failure keeps what was had.
+async function refresh(path, fetcher, now) {
+  let models, wait = FRESH_MS;
+  try {
+    const response = await fetcher(ADDRESS, { signal: AbortSignal.timeout(FETCH_MS) });
+    if (!response.ok) throw new Error(`回答 ${response.status}`);
+    models = catalogModels(await response.json());
+  } catch (error) {
+    log(`取不到模型目录：${error.message}`);
+    models = read(path).models; wait = RETRY_MS;
+  }
+  if (path) try {
+    mkdirSync(dirname(path), { recursive: true });
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify({ next: now() + wait, models })); renameSync(temporary, path);
+  } catch (error) { log(`存不下模型目录：${error.message}`); }
+  return models;
+}
+
+// The catalog's models: as kept until it is time to ask again; then still as kept, asked behind; with none kept, awaited for
+// `wait` at most. [] where there is none.
+export async function publicCatalog(state, { fetcher = fetch, now = Date.now, wait = WAIT_MS } = {}) {
+  const path = state && join(state, 'model-catalog.json');
+  const { next, models } = read(path);
+  if (now() < next) return models;
+  const asked = refresh(path, fetcher, now);
+  return models.length ? models : Promise.race([asked, delay(wait, models, { ref: false })]);
+}
+
+// Claude Code's `rows` (SDK ModelInfo) with the catalog's models after them, those of the families it lists that Claude Code
+// `version` can run; the rows it has are named with their version (the default's row is left to claudeModels, which names it
+// by the row of its model). Null where the list is the account's own, whole already: the default's model is then named so.
+export function catalogRows(rows, catalog, version = '0') {
+  const known = new Map(catalog.map(model => [model.id, model]));
+  const resolved = row => baseModel(row.resolvedModel ?? row.value ?? '');
+  const long = row => row.displayName?.match(/\s*\(1m context\)/i)?.[0] ?? '';
+  const preferred = rows.find(row => row.value === 'default')?.resolvedModel;
+  if (preferred && rows.some(row => row.value !== 'default' && resolved(row) === baseModel(preferred)
+    && row.displayName?.replace(long(row), '') === known.get(resolved(row))?.name)) return null;
+  const families = new Set(rows.map(row => known.get(resolved(row))?.family).filter(Boolean));
+  return [...rows.map(row => {
+    const model = row.value !== 'default' && known.get(resolved(row));
+    return model ? { ...row, displayName: model.name + long(row) } : row;
+  }), ...catalog.filter(({ family, minVersion }) => families.has(family) && !(minVersion?.localeCompare(version, undefined, { numeric: true }) > 0))
+    .map(({ id, name, efforts }) => ({ value: id, resolvedModel: id, displayName: name, supportedEffortLevels: efforts }))];
+}

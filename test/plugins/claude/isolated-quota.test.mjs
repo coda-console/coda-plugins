@@ -19,7 +19,7 @@ async function isolated(t, account = { apiProvider: 'firstParty', tokenSource: '
     query.initializationResult = async () => ({ ...await initial(), account: { ...account } });
     return query;
   };
-  const session = new ClaudeSession({ sdk, env: { CODA_PLUGIN_STATE: directory, ...env }, borrowed: {
+  const session = new ClaudeSession({ sdk, env: { CODA_PLUGIN_STATE: directory, CLAUDE_CODE_MODEL_CATALOG: 'off', ...env }, borrowed: {
     directory, server: { type: 'http', url: 'http://127.0.0.1:9/controller' },
     isolated: { signal: t.signal, resume() {}, suspend() {}, settled: () => false },
   } });

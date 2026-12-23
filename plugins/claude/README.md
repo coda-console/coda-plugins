@@ -10,6 +10,22 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 好友借用时，出借端使用本机已有登录，并把本次会话的 MCP 指向主控。出借隔离方式为内置 MCP 时，文件读写和 Bash（含后台命令的 `workspace__bash_output`、`workspace__bash_stop`，主控有这两个工具才有）由主控执行，Bash 走 Coda 审批。借用会话里给主控和各 MCP 的 HTTP 配置都带 `timeout: 660000`（毫秒）：Claude Code 对 HTTP MCP 的单次调用默认只等 60 秒，会让主控转发的远程执行（最长 600 秒）在 60 秒撞上 `The operation timed out.`。放行的主控工具是 `workspace__` 开头的那些，其余主控工具不放行；只有前三个工具的旧主控照常使用。隔离方式为 Nocturne 时，Claude 用自己的原生工具，见「[Nocturne 出借](#nocturne-出借)」。授权和操作入口见好友插件的[把 Agent 借给好友](../friends/README.md#把-agent-借给好友)。
 
+## 模型名单
+
+会话里列出当前登录能用的 Claude 型号，包括老版本，不用配置。Claude Code 的 `initialize` 给不少登录的默认名单只有每个系列的最新一代，其余从公开模型目录 `https://downloads.claude.ai/model-catalog/v1/catalog.json` 补（`agent/catalog.mjs`，请求不带凭据和任何用户、机器、项目信息）：只取适用第一方、未停用、随附的 Claude Code 版本够得上（`min_claude_code_version`）的型号，只补默认名单里已有系列的（没有 Fable 的登录不补 Fable）。补的排在原名单之后，默认模型不变，名字带版本号，推理强度按目录。列出的目录型号经 `applyFlagSettings` 写进 `modelPicker`，切换时不向 API 校验，本会话后来起的查询（换模型服务、隔离借用唤醒）也带着。普通、封装、隔离借用会话和出借目录都一样。
+
+下面几种情况照用 Claude Code 给的名单：
+
+- 它已是账号自己的名单（默认模型那一行的名字带版本号）；
+- 用户或管理员的设置里有 `modelPicker` 或 `availableModels`；
+- 登录不是第一方（`apiProvider` 不是 `firstParty`），或环境、设置里的 `ANTHROPIC_BASE_URL` 指向 `api.anthropic.com` 以外；
+- 关掉了补充：`CLAUDE_CODE_MODEL_CATALOG=off`，或 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 为真。写在进程环境里时也不请求目录；只写在 Claude 设置的 `env` 里时仍会请求，但不补；
+- 目录取不到或读不懂，或读设置、登记型号失败（记日志，会话照常打开）。
+
+目录存在插件状态目录的 `model-catalog.json`：6 小时内直接用；过期后先用存的，后台刷新；还没取到过时开会话至多等 3 秒。取失败保留已有内容，10 分钟内不再请求。
+
+公开目录列出的型号，账号未必都有权限：没有权限的型号在发消息时报错，换一个即可。
+
 ## 隔离运行时（1.26.3）
 
 封装按线程、借用按参与者保留独立的空工作目录、HOME、SDK 配置与历史。只有原生登录存储沿用本机设置。冷恢复沿用私有历史，刷新历史快照中的工具声明。旧借用历史按原工作目录迁入，清理会话时一并删除。普通本机编码会话仍使用项目目录和本机 HOME。
