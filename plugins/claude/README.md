@@ -163,6 +163,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
+- `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
 - `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell）。客体不能访问项目机的钥匙串。
 
@@ -176,15 +177,18 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.29.0 起，Linux x64 出借机上，Nocturne 借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入检查、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
 
+1.34.0 起需要 Nocturne 运行器 2.7.0：运行器由插件的同一个服务用户直接启动，不再有专用账号。插件经 `check` 和 `run` 拉起它时，如果自己的环境里有 `XDG_RUNTIME_DIR`，会原样传给它，供它访问这个用户的 `systemd --user`。
+
 **准入。** 除上文的情况外，Linux 上还会拒绝：
 
 - 模型地址不合规：`ANTHROPIC_BASE_URL` 是非回环的 `http` 地址或无法解析（`plain-endpoint`）。
 - 使用原生登录又设置了 `CLAUDE_CODE_CUSTOM_OAUTH_URL`（`custom-oauth-url`）。
+- 运行器的 `features` 不含 `startup-files`，即 2.7.0 之前的版本（`feature-missing`，提示升级到 2.7.0）。旧版把私有 HOME 放在专用账号名下，插件读不到，所以直接拒绝，不启动它。
 - `nocturne-lend check` 未通过、超时（30 秒）或名额已占用（`busy`）。
 
 目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝码取自报告的 `readiness.reason`（小写字母、数字和连字符，最长 64 个字符，如 `busy`、`engine-changed`；缺失或不合格时为 `unavailable`）。公开说明取自 `readiness.message`，要求是不含换行和 NUL 的非空字符串，否则用插件对该码的说明；插件没收录的码说明为 `Nocturne 预检拒绝（<码>）`。打开会话被拒时，ACP 错误的 `data.reason` 带上拒绝码。`readiness.detail` 和 stderr 不对外展示。
 
-**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`，`harness.sha256` 是本机 CLI 的摘要。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
+**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`、`startup-files`，`harness.sha256` 是本机 CLI 的摘要。`startupFiles` 同上。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
 
 `linux-exec`（1.32.0 起）用来把 shell 转发到项目机，需要 Nocturne 运行器 2.5.0。旧运行器会拒绝打开并提示升级，命令不会改在出借机上执行。
 
@@ -202,14 +206,15 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - 使用原生登录时，另外放行刷新登录用的 `platform.claude.com:443`。
 - 出借机回环上的 MCP 和模型服务，`localhost`（不分大小写）和 `127.0.0.1` 在 URL 里都写作 `127.0.0.1:<端口>`，授权键写作 `loopback.layer.test:<端口>`。
 
-**会话历史。** 私有 HOME 归 `nocturne-lend` 的执行身份所有，插件不能直接读写。`run`、`check`、`home` 和 `forget` 都用会话目录作为 `CODA_ISOLATED_DIR`。
+**会话历史。** 运行器与插件是同一个用户，私有 HOME 就是会话目录下的 `home/`，插件在两次运行之间直接读写它。`run` 和 `check` 用会话目录作为 `CODA_ISOLATED_DIR`。插件不再调用 `nocturne-lend home` 和 `nocturne-lend forget`。
 
 - `sandbox-<会话>.json` 除绑定外还记录 `cwd`、`hasHistory`（首轮成功后写入）和 `title`。标题只存在这里，不写进原生历史。
-- 首次启动 `nocturne-lend run` 前先写入绑定，启动中途失败也保留，删除会话时据此清理私有 HOME。
-- 恢复会话前，用 `home get` 读取历史，清掉过期的工具快照后用 `home put` 写回。
-- 删除会话时先调用 `nocturne-lend forget`，再删本地目录。清理失败时保留目录，供下次重试。有 `sandbox-<会话>.json` 但候选快照里的运行器和系统运行器 `/usr/lib/coda/nocturne/nocturne-lend` 都不可执行时，删除返回 `service_unavailable`，本地目录和绑定保留，运行器恢复后重试即可清理。没有绑定文件的目录不需要运行器。
+- 首次启动 `nocturne-lend run` 前先写入绑定，启动中途失败也保留，这样已写下历史的会话仍只能在 Nocturne 里继续。
+- 历史在 `home/.claude/projects/<cwd 编码>/<会话>.jsonl`。恢复会话前读取它，清掉过期的工具快照后原子写回（0600，缺的目录建为 0700）。文件不存在就是没有历史。
+- 客体可以在自己的 HOME 里留下符号链接，插件读写历史时任何一级都不跟随。链接、非普通文件或读不了都报「无法读写 Nocturne 里的 Claude 会话历史」。
+- 删除会话时直接删掉整个会话目录，私有 HOME 和绑定文件都在里面，不需要运行器。
 - `.claude.json` 的身份标识不会同步进沙箱。
-- 首期经 `nocturne-lend home get|put` 跨 UID 读写单份 `.jsonl` 会话历史，受运行器 2.3.0 的 16 MiB 单文件传输上限约束。
+- 2.7.0 之前建立的 Linux 沙箱会话，历史留在旧专用账号名下，升级后无法恢复（「原生 Claude 会话不存在」）。删除这类会话只删会话目录，专用账号下的残留要由本机管理员清理。
 
 **端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 

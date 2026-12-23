@@ -13,6 +13,8 @@ import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
 import { compatibility, locate, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
+import { claudeDescriptor } from '../../plugins/claude/agent/layer.mjs';
+import { runLend as runClaude } from '../../plugins/claude/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
 import { codexAdapter } from '../../plugins/codex/agent/lend-adapter.mjs';
 import { runLend as runCodex } from '../../plugins/codex/agent/lend.mjs';
@@ -26,6 +28,7 @@ const idle = { ask: 'idle.check', params: { quietMs: 5, pending: 0 } };
 const quiet = { wait: 30 };
 const credential = (id, version = 'v1') => ({ ask: 'credential.read', params: { id, version } });
 const readJSON = async path => JSON.parse(await readFile(path));
+const startupFiles = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.codeium.yaml', '.mcp.json', '.git', '.gitignore', '.gemini/settings.json'];
 
 async function release(t, steps = [], options = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'lend-')));
@@ -92,7 +95,36 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
       'cloudcode-pa.googleapis.com:443': modelProxy, 'aicode.googleapis.com:443': modelProxy } },
     credentials: [{ id: 'agy-token', version: 'v1', path: '/workspace/view/home/.gemini/antigravity-cli/antigravity-oauth-token', format: 'json', writeback: true,
       stagingPrefix: 'antigravity-oauth-token.tmp-' }],
+    startupFiles,
   });
+});
+
+test('the startup files go only to a runner with startup-files, the description otherwise as it is', async t => {
+  // macOS's Nocturne 2.2.0 has none, and refuses a description with a field it does not know.
+  const older = ['workspace', 'transparent-stdio', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'];
+  const claude = claudeDescriptor({ command: '/sdk/claude', args: [], env: { ANTHROPIC_API_KEY: 'sk-ant-fake' } }, '/home', { linux: false, sha256: 'a'.repeat(64) });
+  for (const [run, adapter] of [[runLend, agy()], [runClaude, { descriptor: claude, idle: () => false }]]) {
+    const { startupFiles: named, ...plain } = adapter.descriptor;
+    assert.ok(named.length);
+    for (const [features, expected] of [[[...older, 'startup-files'], adapter.descriptor], [older, plain]]) {
+      const f = await release(t, [], { version: { features } });
+      assert.equal((await run(adapter, f.launch)).code, 0, f.launch.stderr.read()?.toString());
+      assert.deepEqual(await f.descriptor(), expected);
+    }
+    // The adapter's own description is left whole for its next run.
+    assert.deepEqual(adapter.descriptor.startupFiles, named);
+  }
+  assert.ok(!('startupFiles' in antigravityAdapter({ source, catalog: true }).descriptor));
+});
+
+test('the runner is given this user\'s XDG_RUNTIME_DIR where there is one', async t => {
+  const env = { ...process.env };
+  t.mock.property(process, 'env', env);
+  for (const [value, runtimeDir] of [['/run/user/1000', '/run/user/1000'], [undefined, null], ['', null]]) {
+    if (value === undefined) delete env.XDG_RUNTIME_DIR; else env.XDG_RUNTIME_DIR = value;
+    const f = await release(t, [], { runtimeDir });
+    assert.equal((await runLend(agy(), f.launch)).code, 0, f.launch.stderr.read()?.toString());
+  }
 });
 
 test('Antigravity replaces MCP configuration per generation and rejects stale confirmations', async t => {
@@ -121,7 +153,8 @@ test('Antigravity fails mcp.ready if the guest configuration cannot be written',
 
 const workspaceHint = '原生文件工具只能访问工作区。读取工作区外的文件请用 cat、head 等命令。';
 const wholeHint = '原生文件工具可访问项目机上的任意路径。';
-const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback', 'project-root'] } };
+const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback', 'project-root',
+  'startup-files'] } };
 
 test('project instructions omit absent environments and describe the actual file scope', async () => {
   for (const plugin of ['antigravity', 'claude', 'codex']) {
@@ -161,8 +194,11 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
 });
 
-for (const [name, options, env] of [
-  ['old runner', {}],
+// Before 2.7.0's startup-files, and without project-root.
+const oldRunner = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'] } };
+
+for (const [name, options, env, omitted = []] of [
+  ['old runner', oldRunner, {}, ['startupFiles', 'projectRoot']],
   ['packaged', supported, { CODA_AGENT_POLICY: 'packaged' }],
   ['sealed', supported, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
   ['offline profile', supported, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
@@ -171,7 +207,12 @@ for (const [name, options, env] of [
   const entry = isolated(f, env);
   entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
   await entry;
-  assert.deepEqual(await f.descriptor(), agy().descriptor);
+  const sent = await f.descriptor(), expected = agy().descriptor;
+  for (const field of omitted) {
+    assert.ok(!(field in sent), field);
+    delete expected[field];
+  }
+  assert.deepEqual(sent, expected);
 });
 
 test('Antigravity catalog never asks for project files', async t => {
@@ -574,6 +615,24 @@ test('Codex test entry refuses missing verified external candidates over ACP', a
     assert.match(JSON.parse(error.stdout).error.message, /未安装/);
     return true;
   });
+});
+
+test('the Codex test entry sends its startup files only to a runner with startup-files', async t => {
+  const named = ['.git', '.git/HEAD', '.codex', '.codex/config.toml', '.codex/hooks.json', '.codex/rules', '.codex/agents',
+    '.codex/skills', '.agents/skills'];
+  for (const [features, expected] of [[['workspace', 'startup-files'], named], [['workspace'], undefined]]) {
+    const f = await release(t, [], { version: { features } });
+    const { path, sha256 } = f.launch.manifest;
+    const entry = promisify(execFile)(process.execPath, ['plugins/codex/agent/core-isolated-entry.mjs'], { env: {
+      ...layerFixture(path, sha256), CODA_CODEX_TEST_LEND: '1', CODA_ISOLATED_DIR: f.directory, CODA_ISOLATED_MCP: f.launch.callback,
+      HOME: f.directory, CODEX_HOME: f.directory, CODA_PLUGIN_STATE: f.directory,
+    } });
+    // The runner takes the description and ends, which answers the request.
+    entry.child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n');
+    entry.child.stdout.once('data', () => entry.child.stdin.end());
+    await entry.catch(() => {});
+    assert.deepEqual((await f.descriptor()).startupFiles, expected);
+  }
 });
 
 test('tampering with any release file prevents even the runner version query', async t => {

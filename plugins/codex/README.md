@@ -43,6 +43,8 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
+出借描述的 `startupFiles` 列出 Codex 启动时要找的工作区路径：`.git`、`.git/HEAD`、`.codex`、`.codex/config.toml`、`.codex/hooks.json`、`.codex/rules`、`.codex/agents`、`.codex/skills`、`.agents/skills`。运行器据此在客体启动前一次预热。只有 `version --json` 的 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到，发给旧运行器前会去掉，不写进 `requires`。借用配置的 `project_doc_max_bytes` 为 0，CLI 不找 `AGENTS.md`，清单里也不列。清单按锁定的 CLI 0.177.3 实测，升级 CLI 时要重新核对。
+
 Nocturne 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Nocturne 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Nocturne 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 
 测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Nocturne 负责隔离。测试路不申请 `idle-snapshot`，不传 `idleSnapshot`，也不确认空闲。运行器让 Nocturne 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
