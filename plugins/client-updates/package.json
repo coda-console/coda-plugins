@@ -1,85 +1,36 @@
 {
   "name": "@coda-console/client-updates",
   "id": "client-updates",
-  "displayName": "Mac 预览版更新",
-  "description": "在构建机保存签名的 Coda β 安装包，向跟随这台机器的 Mac 提供更新并收取安装结果。",
+  "displayName": "Coda β 更新",
+  "description": "装在要更新的 Mac 上。将命令分享到空间，从构建机接收签名的 Coda β 安装包，等客户端退出后在本机更新。",
   "icon": { "symbol": "arrow.down.app", "color": "indigo" },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "categories": ["机器与资源"],
   "engines": { "node": ">=24", "coda": 85 },
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "contributes": {
-    "capabilities": ["publish-client", "client-target"],
+    "commands": [{
+      "name": "coda-preview-update",
+      "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/command.mjs\""
+    }],
     "protocolImplementations": ["client-updates/target@1"],
     "protocols": [{
       "name": "client-updates/target@1",
-      "title": "Mac 预览版更新目标",
-      "description": "持有机发布的目标和跟随该渠道的客户端回报。",
-      "spec": { "type": "object", "required": ["channel", "target"], "additionalProperties": false, "properties": {
-        "channel": { "const": "mac-preview" },
-        "target": { "type": ["object", "null"], "additionalProperties": false,
-          "required": ["sequence", "version", "build", "commit", "size", "sha256"], "properties": {
-            "sequence": { "type": "integer", "minimum": 1 }, "version": { "type": "string" }, "build": { "type": "string" },
-            "commit": { "type": "string" }, "size": { "type": "integer", "minimum": 1 }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
-          } }
+      "title": "Coda β 更新",
+      "description": "这台 Mac 上的已装版本和更新进度。",
+      "spec": { "required": ["name"], "type": "object", "additionalProperties": false, "properties": {
+        "name": { "type": "string", "minLength": 1 }, "version": { "type": "string" }, "build": { "type": "string" },
+        "state": { "type": "string" }, "reason": { "type": "string" }, "updatedAt": { "type": "integer" }
       } },
-      "status": { "type": "object", "additionalProperties": false, "properties": {
-        "clients": { "type": "array", "items": { "type": "object", "additionalProperties": false,
-          "required": ["clientId", "name", "sequence", "version", "build", "state", "reason", "updatedAt"], "properties": {
-            "clientId": { "type": "string" }, "name": { "type": "string" }, "sequence": { "type": "integer" },
-            "version": { "type": "string" }, "build": { "type": "string" }, "state": { "enum": ["waiting", "installed", "failed"] },
-            "reason": { "type": "string" }, "updatedAt": { "type": "integer" }
-          } } }
-      } },
-      "resourceCapabilities": {
-        "download": { "title": "领取下载凭据", "operations": ["authorize-download"] },
-        "report": { "title": "回报安装结果", "operations": ["report-installed"] }
-      },
-      "operations": {
-        "authorize-download": {
-          "safe": true, "description": "为机主客户端签发当前目标的短期下载凭据。",
-          "input": { "type": "object", "required": ["clientId", "sequence"], "additionalProperties": false, "properties": {
-            "clientId": { "type": "string", "minLength": 1, "maxLength": 128 }, "sequence": { "type": "integer", "minimum": 1 }
-          } },
-          "result": { "type": "object", "required": ["token", "expiresAt"], "properties": {
-            "token": { "type": "string" }, "expiresAt": { "type": "integer" }
-          } }
-        },
-        "report-installed": {
-          "description": "登记跟随、回报实际安装版本或失败原因、停止跟随。",
-          "input": { "type": "object", "required": ["clientId", "sequence", "action"], "additionalProperties": false, "properties": {
-            "clientId": { "type": "string", "minLength": 1, "maxLength": 128 }, "sequence": { "type": "integer", "minimum": 0 },
-            "action": { "enum": ["follow", "installed", "failed", "stop"] },
-            "name": { "type": "string", "minLength": 1, "maxLength": 128 }, "version": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "build": { "type": "string", "minLength": 1, "maxLength": 64 }, "reason": { "type": "string", "maxLength": 512 }
-          } },
-          "result": { "type": "object", "required": ["accepted"], "properties": { "accepted": { "type": "boolean" } } }
-        },
-        "publish": {
-          "description": "仅由本插件发布流程核对并切换本机目标。",
-          "input": { "type": "object", "required": ["key", "version", "build", "commit"], "additionalProperties": false, "properties": {
-            "key": { "type": "string", "pattern": "^[0-9a-f]{32}$" }, "version": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "build": { "type": "string", "minLength": 1, "maxLength": 64 }, "commit": { "type": "string", "minLength": 1, "maxLength": 128 }
-          } },
-          "result": { "type": "object", "required": ["sequence", "sha256"], "properties": {
-            "sequence": { "type": "integer" }, "sha256": { "type": "string" }
-          } }
-        }
-      },
-      "streams": {
-        "package": { "shape": "read", "description": "凭短期凭据按摘要读取当前目标的 ZIP，支持单段 Range。",
-          "input": { "type": "object", "additionalProperties": false, "required": ["clientId", "sequence", "sha256"], "properties": {
-            "clientId": { "type": "string", "minLength": 1, "maxLength": 128 }, "sequence": { "type": "string", "pattern": "^[1-9][0-9]*$" },
-            "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
-          } }
-        }
-      }
+      "status": { "type": "object", "properties": {}, "additionalProperties": false },
+      "resource": { "columns": ["name", "version", "build", "state", "reason", "updatedAt"], "symbol": "arrow.down.app" },
+      "operations": {}
     }]
   },
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/client-updates" },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "package.mjs", "download.mjs", "step.mjs", ".coda/capabilities"]
+  "files": ["main.mjs", "command.mjs", "package.mjs", "updates.mjs"]
 }
