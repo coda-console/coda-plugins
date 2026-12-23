@@ -12,8 +12,8 @@ const CATALOG_RETRY_MS = 30_000;
 const MAX_CATALOG_RETRY_MS = 10 * 60_000;
 const MAX_REASON = 200;
 
-// `offered` is told each sandbox snapshot of Core's, `probeLayer` whether a session can run in one of them.
-export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, offered = () => {}, remove = directory => rm(directory, { recursive: true, force: true }) }) {
+// `probeLayer` says whether a session can run in one of Core's sandbox snapshots.
+export async function registerRuntime(coda, { agent, title, discoverCatalog, probeLayer, remove = directory => rm(directory, { recursive: true, force: true }) }) {
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const cleaning = new Map();
   const friendIdentity = peer => JSON.stringify(['friend', peer.rootAuthor ?? null, peer.machine, id]);
@@ -95,7 +95,6 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, pro
     drained = Promise.all([drained, withdraw?.()]);
     withdraw = sandboxCatalog(coda, id, async candidates => {
       if (live.aborted) return;
-      offered(candidates);
       if (!sandboxed) return;
       const layer = await probeLayer(candidates, live).catch(() => ({ message: '无法核对 Nocturne 制品' }));
       if (live.aborted) return;

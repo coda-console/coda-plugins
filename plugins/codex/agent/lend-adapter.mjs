@@ -10,6 +10,11 @@ import { prepareSealedRoot, readBundledCatalog } from './sealed-catalog.mjs';
 const catalogFile = '.codex/model-catalog.json';
 const config = { ...borrowedConfig('/workspace/view/home/' + catalogFile), cli_auth_credentials_store: 'ephemeral' };
 const endpoints = ['chatgpt.com:443', 'api.openai.com:443'];
+// What Codex looks for in the workspace as it starts, read ahead by a runner with `startup-files` (lend.mjs leaves it out for one
+// without). Traced on 0.177.3 through codex-acp with this configuration: `.git` (a linked worktree's is a file) and its HEAD, the
+// project's config and hooks, and its rule, agent and skill directories. No AGENTS.md: `project_doc_max_bytes: 0` looks for none.
+const startupFiles = ['.git', '.git/HEAD', '.codex', '.codex/config.toml', '.codex/hooks.json', '.codex/rules', '.codex/agents',
+  '.codex/skills', '.agents/skills'];
 
 export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Nocturne 出借仅供测试');
@@ -42,18 +47,19 @@ export function codexAdapter({ source, modelProxy } = {}) {
     },
     network: { tcpDefault: 'direct', tcp: modelProxy ? Object.fromEntries(endpoints.map(host => [host, modelProxy])) : {} },
     credentials: [],
+    startupFiles,
   };
   return { descriptor, idle: () => false };
 }
 
 // The outer process speaks ACP. Only the child serving codex-acp's private app-server pipe runs lend.
-export async function testLend(root, binary) {
+export async function testLend(root, located) {
   const { startIsolatedAcp } = await import('./sealed-entry.mjs');
   for (const name of ['CODEX_PATH', 'DEFAULT_AUTH_REQUEST', 'ACP_DEBUG', 'APP_SERVER_LOGS', 'MODEL_PROVIDER']) delete process.env[name];
   // codex-acp supplies a thread-level features table, replacing the CLI's -c setting.
   process.env.CODEX_CONFIG = JSON.stringify(config);
   process.env.INITIAL_AGENT_MODE = 'agent-full-access';
-  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url), binary], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
+  const launch = { command: process.execPath, args: [fileURLToPath(import.meta.url), JSON.stringify(located)], env: process.env, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] };
   await startIsolatedAcp({ root, workspace: '/workspace/view/ws', mounted: true, launch, ...await lendSession() });
 }
 
@@ -95,7 +101,7 @@ wire_api = "responses"
 requires_openai_auth = true
 `;
   }
-  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, located: { binary: process.argv[2] },
+  const { code, readiness, signal } = await runLend(adapter, { directory, callback, signal: stop.signal, located: JSON.parse(process.argv[2]),
     onState({ phase, projectEnvironment }) {
       if (phase === 'running') process.send({ projectEnvironment });
     },
