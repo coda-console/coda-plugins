@@ -19,6 +19,20 @@ function fixture({ fault, notice, request }) {
   const now = Date.now, timer = setTimeout;
   Date.now = () => now() * 20;
   window.setTimeout = (fn, ms) => timer(fn, ms / 20);
+  if (fault.startsWith('短暂')) {
+    // 真实定时器会迟到几十毫秒，足以越过加速后的持续失败时限。这里按到期先后逐个触发，时间只随之前进。
+    let clock = now();
+    const queue = [];
+    Date.now = () => clock;
+    window.setTimeout = (fn, ms) => {
+      queue.push({ fn, at: clock + ms });
+      timer(() => {
+        const next = queue.sort((a, b) => a.at - b.at).shift();
+        clock = next.at;
+        next.fn();
+      });
+    };
+  }
   const article = document.querySelector('article');
   const editor = document.querySelector('[contenteditable]');
   const inputs = ['首轮\n\n  问题', '工具结果  42', '追问'];
