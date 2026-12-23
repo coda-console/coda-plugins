@@ -8,8 +8,8 @@
     },
     "linux/x64": {
       "package": "@coda-console/nocturne-linux-x64",
-      "version": "2.6.0",
-      "manifestSha256": "7b587595b80dde91e15f492b0c82f5353a7f781ea68f6367fbbbe33a7e433a78"
+      "version": "2.7.0",
+      "manifestSha256": "472dfb72c5d8516ecd925d6bf537acb81547056993f3290eea99ef88f16dc05b"
     }
   }
 }
