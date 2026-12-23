@@ -454,7 +454,7 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 | `icon` | `light`：插件目录里的 PDF，不超过 32 KiB；可选 `dark`；`template: true` 表示单色、随文字着色。画布按 256 px 出（iOS 按 96 pt 光栅化、只缩不放） |
 | `command` | 启动命令，一行，`sh -c` 运行，以 `exec` 开头，进程就是 Agent 本身 |
 | `modes` | 可省：`title`、`unset`、`note` 是模式选择的标题与说明；`manual`、`auto`、`full` 是这个 Agent 的「人工审批」「自动审批」「全部放行」各是哪个 ACP 模式（`null` 表示没有这一档），`safe` 是只读、规划等安全模式的 ID 列表，`default` 是 ACP 没报当前模式时相当于哪一档，取值 `"safe"`、`"manual"`、`"auto"`、`"full"` 或 `null`。`engines.coda` ≥ 21 必须声明 `modes`，且 `manual`、`auto`、`full` 三键都要显式写出（可为 `null`）；非空的档位 ID 之间、以及它们与 `safe` 之间不得重复 |
-| `skillsDir`、`configFiles`、`setupHint` | 可省：Agent 在工作副本里找 skills 的目录；它读模型列表的配置文件（变了 Coda 重读；相对路径在会话目录和各级父目录里找，会改变模型的目录级配置都要写上，没写的目录会用上别的目录读到的模型）；用不了时给用户的一句话 |
+| `skillsDir`、`configFiles`、`setupHint` | 可省：Agent 在工作副本里找 skills 的目录；它读模型列表的配置文件（变了 Coda 重读，也可以写目录；相对路径在会话目录和各级父目录里找，找到的目录单独读。会改变模型的目录级配置都要写上，没写的会用上别的目录读到的模型）；用不了时给用户的一句话 |
 
 Agent 进程的环境是会话的环境再加插件进程的那组变量（资源的记录命令与 act 命令、放在会话 `PATH` 上的命令也一样；继承来的同名变量先去掉，一个插件的进程拿不到别的插件的）：
 `CODA_NODE`（Coda 后端自己的 Node，插件自带的入口用它运行，不在 Agent 的 `PATH` 上）、`CODA_PLUGIN_PATH`（插件目录，从仓库装的是它钉住的版本目录）、

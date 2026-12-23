@@ -32,7 +32,7 @@
 | `pi.extraArgs` | 空 | 追加到 `pi --mode rpc` 的额外 CLI 参数。 |
 | `pi.providers` | 无 | 一行一个 provider：地址、Key（密文）、协议、推理、图片输入、图片模型、上下文长度、最大输出。行名就是 Pi 里的 provider 名（不能带 `/`）。 |
 
-目录或它的父目录里有 `.pi/settings.json` 或 `.pi/extensions` 时，Coda 为那个目录单独读模型列表；没有的目录共用一次读取。Pi 只在信任那个目录时加载它们，改了信任后在 Coda 里点「重新读取模型」。
+目录或它的父目录里有 `.pi/settings.json` 或 `.pi/extensions` 时，Coda 为那个目录单独读模型列表，改了这些文件就重读；没有的目录共用一次读取。Pi 自己只加载当前目录里的，父目录有时也单独读，是为了两边的列表不混。Pi 只在信任那个目录时加载它们，改了信任后在 Coda 里点「重新读取模型」。
 
 ## Provider
 
