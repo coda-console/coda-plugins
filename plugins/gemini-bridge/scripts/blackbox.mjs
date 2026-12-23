@@ -21,16 +21,30 @@ const names = root => {
   }
 };
 
-// 超限时先截回答全文，仍超出再从最早的非错误事件删起。
+// 逐字比较网络正文与 DOM 读数。交付仍用 DOM，这里只留下差异的位置。
+function compare(network, dom) {
+  const result = { type: 'network-dom-comparison', sensitive: true, same: network === dom,
+    lengths: { network: network.length, dom: dom.length } };
+  if (result.same) return result;
+  let at = 0;
+  while (at < network.length && network[at] === dom[at]) at++;
+  const near = text => text.slice(Math.max(0, at - 40), at + 40);
+  return { ...result, at, network: near(network), dom: near(dom) };
+}
+
+// 超限时依次截网络思考、网络正文和回答全文，仍超出再从最早的非错误事件删起。
 function serialize(record) {
   let text = JSON.stringify(record), over;
   while ((over = Buffer.byteLength(text) - maxTurn) > 0) {
     record.truncated = true;
-    const { answer, events } = record;
-    // 按回答序列化后的平均字节数折算要截的字数，中文和转义字符不会截过头。
-    if (answer?.text) answer.text = answer.text.slice(0, Math.max(0,
-      answer.text.length - Math.ceil(over * answer.text.length / Buffer.byteLength(JSON.stringify(answer.text)))));
-    else events.splice(Math.max(0, events.findIndex(event => event.stage !== 'error')), 1);
+    const { answer, events, networkResponse: { body } } = record;
+    const [owner, key] = [[body, 'thoughts'], [body, 'text'], [answer, 'text']].find(([item, name]) => item?.[name]) ?? [];
+    // 按序列化后的平均字节数折算要截的字数，中文和转义字符不会截过头。
+    if (owner) {
+      const value = owner[key];
+      owner[key] = value.slice(0, Math.max(0, value.length - Math.ceil(over * value.length / Buffer.byteLength(JSON.stringify(value)))));
+      if (owner === body) body.truncated = true;
+    } else events.splice(Math.max(0, events.findIndex(event => event.stage !== 'error')), 1);
     text = JSON.stringify(record);
   }
   return text;
@@ -76,8 +90,13 @@ export function blackbox(root) {
     const record = live.get(id)?.record;
     const event = record && diagnosticEvent(raw);
     if (!event) return;
-    const { at = Date.now(), answer, version, tab, generation, ...entry } = event;
+    const { at = Date.now(), answer, network, version, tab, generation, ...entry } = event;
     if (answer) record.answer = { sensitive: true, text: answer };
+    if (network) record.networkResponse.body = network;
+    // 只比较带完成标记、完整收到的网络正文。正文缺失或类型不对时投影后没有 text。
+    if (entry.stage === 'complete' && answer && network?.status === 'captured' && network.completed && !network.truncated &&
+        network.text !== undefined)
+      record.networkComparison = compare(network.text, answer);
     if (version) record.versions.script = version;
     if (tab) Object.assign(record, { tab, generation });
     if (entry.stage === 'error') entry.during ??= record.events.findLast(item => item.stage !== 'error')?.stage;
@@ -98,8 +117,9 @@ export function blackbox(root) {
       live.set(id, { dir, record: {
         v: 1, turn: id, startedAt: new Date(now).toISOString(), ...fields, versions: { plugin: manifest.version, gateway },
         answer: null,
-        // 留给原始网络响应，尚未采集。
+        // 发送前结束的轮和旧脚本没有网络捕获，两项保持为空。
         networkResponse: { type: 'google-network-response', sensitive: true, body: null },
+        networkComparison: null,
         outcome: null, truncated: false, events: [],
       } });
       save(id);

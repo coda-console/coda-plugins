@@ -294,6 +294,53 @@ test('单轮超过 1 MiB 时先截回答，再删最早的非错误事件，结�
   assert.deepEqual(record.events.filter(event => event.stage === 'disconnect').map(event => event.id), [2, 3, 4]);
 });
 
+test('网络捕获只留白名单字段，完成时与 DOM 逐字比较，正文截断过就不比', async t => {
+  const root = await state(t);
+  const box = blackbox(root);
+  // 同一毫秒内开的轮，目录先后不定，按轮次 ID 取。
+  const read = id => records(root).find(record => record.turn === id);
+  const network = { status: 'captured', http: 200, cid: 'c', completed: true, text: '甲😀乙', thoughts: '想', bytes: 9, truncated: false };
+  const id = box.open({});
+  box.add(id, { stage: 'send', network: { status: 'armed', requests: 0 } });
+  assert.deepEqual(read(id).networkResponse.body, { status: 'armed', requests: 0 });
+  box.add(id, { stage: 'complete', answer: '甲😀丙丁', network: { ...network, requestBody: 'private', headers: { cookie: 'private' }, http: '200' } });
+  const { http, ...rest } = network;
+  assert.deepEqual(read(id).networkResponse, { type: 'google-network-response', sensitive: true, body: rest });
+  assert.deepEqual(read(id).networkComparison, { type: 'network-dom-comparison', sensitive: true, same: false,
+    lengths: { network: 4, dom: 5 }, at: 3, network: '甲😀乙', dom: '甲😀丙丁' });
+  assert.ok(read(id).events.every(event => !('network' in event)));
+  assert.doesNotMatch(JSON.stringify(read(id)), /private/);
+
+  const long = box.open({});
+  const same = '同'.repeat(100);
+  box.add(long, { stage: 'complete', answer: same + '尾', network: { ...network, text: same } });
+  const { at, network: web, dom } = read(long).networkComparison;
+  assert.deepEqual([at, web, dom], [100, '同'.repeat(40), '同'.repeat(40) + '尾']);
+  for (const change of [{ truncated: true }, { status: 'truncated', truncated: true }, { completed: false }, { status: 'ambiguous' },
+    { text: undefined }, { text: 7 }, { text: ['数组'] }]) {
+    const cut = box.open({});
+    box.add(cut, { stage: 'complete', answer: '全文', network: { ...network, ...change } });
+    const record = read(cut);
+    assert.equal(record.networkComparison, null);
+    assert.deepEqual([record.answer.text, stages(record)], ['全文', ['complete']]);
+  }
+});
+
+test('单轮超限时先截网络思考和网络正文并标明截断，回答和对比结果保留', async t => {
+  const root = await state(t);
+  const box = blackbox(root);
+  const id = box.open({});
+  const text = '文'.repeat(300_000), answer = '答'.repeat(100_000);
+  box.add(id, { stage: 'complete', answer, network: { status: 'captured', completed: true, text, thoughts: '想'.repeat(300_000), truncated: false } });
+  const [record] = records(root);
+  assert.ok(statSync(join(root, 'blackbox', folders(root)[0], 'record.json')).size <= 1024 * 1024);
+  const { body } = record.networkResponse;
+  assert.deepEqual([record.truncated, body.truncated, body.thoughts], [true, true, '']);
+  assert.ok(body.text.length > 200_000 && body.text.length < text.length);
+  assert.equal(record.answer.text, answer);
+  assert.deepEqual(record.networkComparison.lengths, { network: text.length, dom: answer.length });
+});
+
 test('超过 100 轮、32 MiB 或 7 天时淘汰最旧的', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1) });
   const root = await state(t);

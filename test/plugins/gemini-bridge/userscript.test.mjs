@@ -1427,6 +1427,9 @@ test('页面记录随回报捎给本机网关：发送、回答状态、完成�
   assert.equal(stages[0], 'send');
   assert.ok(stages.includes('answer'));
   assert.equal(stages.at(-1), 'complete');
+  // 这里没有页面窗口权限，捕获记为不可用，收发照常。
+  for (const { stage, network } of done.traces)
+    assert.equal(network?.status, stage === 'answer' ? undefined : 'unavailable', stage);
   const last = done.traces.at(-1);
   assert.equal(last.answer, '合成回答');
   assert.equal(last.id, 4);

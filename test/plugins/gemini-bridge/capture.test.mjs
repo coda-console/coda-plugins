@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:https';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { blackbox } from '../../../plugins/gemini-bridge/scripts/blackbox.mjs';
+import { poll } from '../../../plugins/gemini-bridge/scripts/connection.mjs';
+import { Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { candidate, failed, frame, payload, prefix, source } from './stream-fixture.mjs';
+
+const origin = 'https://gemini.google.com';
+const endpoint = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate';
+const end = '【END_RESPONSE】';
+
+// 合成 Gemini 页。点发送后向同源 StreamGenerate 请求，把收到的字节原样留给测试核对，再按服务端给的正文渲染回答。
+function gemini({ via }) {
+  const state = window.fixture = { consumed: [], failures: [], sent: 0, violations: [] };
+  document.addEventListener('securitypolicyviolation', event => state.violations.push(event.violatedDirective));
+  const read = (path, body) => via === 'fetch' ? fetch(path, { method: 'POST', body }).then(async response => {
+    const reader = response.body.getReader(), bytes = [];
+    for (let part; !(part = await reader.read()).done;) bytes.push(...part.value);
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }) : new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path);
+    if (via === 'binary') xhr.responseType = 'arraybuffer';
+    xhr.onload = () => resolve(via === 'binary' ? new TextDecoder().decode(xhr.response) : xhr.responseText);
+    xhr.onerror = () => reject(new TypeError('XHR'));
+    xhr.send(body);
+  });
+  window.request = (path, name) => read(path, name).then(
+    text => state.consumed.push([name, text]), error => state.failures.push([name, error.name]));
+  document.querySelector('#new').onclick = () => document.querySelector('main').replaceChildren();
+  document.querySelector('#send').onclick = async () => {
+    const editor = document.querySelector('[contenteditable]');
+    const name = editor.innerText;
+    editor.replaceChildren();
+    state.sent++;
+    const query = document.createElement('user-query'), reply = document.createElement('model-response');
+    query.textContent = name;
+    reply.setAttribute('data-turn-status', 'generating');
+    document.querySelector('main').append(query, reply);
+    const names = name.includes('重复') ? ['旧帧', name] : [name];
+    const requests = Promise.all(names.map(item => window.request(window.endpoint, item)));
+    // 网页可以在响应收完之前就显示完整回答。
+    if (!name.includes('先显示')) await requests;
+    if (!reply.isConnected) return;
+    const view = await (await fetch('/view?' + encodeURIComponent(name))).json();
+    if (view.failed) return reply.setAttribute('data-turn-status', 'failed');
+    reply.replaceChildren(...view.blocks.map(([tag, text]) => {
+      const el = document.createElement(tag);
+      if (tag === 'ul') el.append(Object.assign(document.createElement('li'), { textContent: text }));
+      else el.textContent = text;
+      return el;
+    }), document.createElement('message-actions'));
+    reply.setAttribute('data-turn-status', 'settled');
+  };
+}
+
+const reply = (text, ids, extra) => prefix + frame(payload([candidate('rc_' + ids[1], text.slice(0, 2))], ids)) +
+  frame(payload([candidate('rc_' + ids[1], text, { done: true, ...extra })], ids)) + frame(['e', 4, null, null, 99]);
+
+// 题目决定服务端怎样分块回应、网页怎样渲染。slow 等测试放行后才继续。
+const answers = {
+  问一: { body: reply('你好 😀 世界' + end, ['c_1', 'r_1'], { thoughts: '先想想' }), blocks: [['p', '你好 😀 世界' + end]] },
+  问二: { body: reply('第二轮' + end, ['c_1', 'r_2']), blocks: [['p', '第二轮' + end]] },
+  列表: { body: reply('说明\n\n* 甲' + end, ['c_2', 'r_3'], { thoughts: '列一项' }), blocks: [['p', '说明'], ['ul', '甲' + end]] },
+  旧帧: { body: reply('旧回答' + end, ['c_1', 'r_1']), blocks: [['p', '旧回答' + end]] },
+  报错: { body: prefix + frame(failed(1013)), failed: true },
+  变形: { body: prefix + frame(['wrb.fr', null, JSON.stringify([null, null, null, null, { 0: '新形状' }])]), blocks: [['p', '仍可读' + end]] },
+  断开: { body: reply('断开前' + end, ['c_3', 'r_4']).slice(0, -60), cut: true, blocks: [['p', '断开前' + end]] },
+  重复: { body: reply('两次' + end, ['c_4', 'r_5']), blocks: [['p', '两次' + end]] },
+  先显示: { body: reply('先显示' + end, ['c_7', 'r_8']), slow: true, blocks: [['p', '先显示' + end]] },
+  无标记: { body: prefix + frame(payload([candidate('rc', '无标记' + end)])), blocks: [['p', '无标记' + end]] },
+  慢: { body: reply('慢回答' + end, ['c_5', 'r_6']), slow: true, blocks: [['p', '慢回答' + end]] },
+  旧请求: { body: reply('页面早先的请求' + end, ['c_9', 'r_9']), slow: true },
+  别的标签: { body: reply('另一标签的回答' + end, ['c_8', 'r_8']) },
+};
+
+test('Chromium · 网络捕获只旁读本轮响应，写入黑匣子并与 DOM 对比', {
+  skip: !process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_SHELL, concurrency: true,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'capture-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const [key, cert] = [join(dir, 'key'), join(dir, 'cert')];
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=gemini.google.com',
+    '-keyout', key, '-out', cert], { stdio: 'ignore' });
+  const held = new Map();
+  const release = name => { held.get(name)?.(); held.delete(name); };
+  const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+    const url = new URL(req.url, origin);
+    if (url.pathname === '/app') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy':
+        "default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types 'none'" });
+      return res.end(`<button data-test-id="google-account-button" aria-label="Google Account: Test (owner@example.test)"></button>
+        <button aria-label="关闭临时对话">临时对话</button><button id="new" aria-label="新建对话"></button><main></main>
+        <form><rich-textarea><div contenteditable="true" style="white-space:pre-wrap"></div></rich-textarea>
+        <button type="button" aria-label="已选模型：Neon 高"></button><button type="button" aria-label="发送消息" id="send"></button></form>
+        <script src="/app.js?${url.searchParams}"></script>`);
+    }
+    if (url.pathname === '/app.js') return res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      .end(`window.endpoint = ${JSON.stringify(endpoint)}; (${gemini})({ via: ${JSON.stringify(url.searchParams.get('via'))} });`);
+    if (url.pathname === '/view') return res.end(JSON.stringify(answers[decodeURIComponent(url.search.slice(1))]));
+    if (url.pathname !== endpoint) return res.writeHead(404).end();
+    let name = '';
+    for await (const chunk of req) name += chunk;
+    const answer = answers[name], bytes = Buffer.from(answer.body);
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    // 三次写出，切点落在多字节字符或半帧中间。
+    const cuts = [0, bytes.indexOf(Buffer.from('😀')) + 2 || 40, bytes.length - 25, bytes.length].sort((a, b) => a - b);
+    for (let i = 1; i < cuts.length; i++) {
+      if (answer.slow && i === 2) await new Promise(resolve => held.set(name, resolve));
+      res.write(bytes.subarray(cuts[i - 1], cuts[i]));
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    if (answer.cut) res.destroy();
+    else res.end();
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE);
+  // 除合成服务外所有域名都不可达。
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_SHELL, args: [
+    '--host-resolver-rules=MAP gemini.google.com:443 127.0.0.1:' + server.address().port + ', MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
+  t.after(() => browser.close());
+
+  // 每个场景各有独立的浏览器环境、网关登记和黑匣子。指令和回报走真实的 poll、Turns 和 blackbox。
+  async function open({ via = 'fetch', legacy = false, script = source, before = '' } = {}) {
+    const root = await mkdtemp(join(dir, 'state-'));
+    const box = blackbox(root);
+    const turns = new Turns(event => box.add(event.turn, event));
+    const messages = [], pending = new Map(), errors = [];
+    let outbox = [], id = 0, waiting;
+    const bridge = { tab() { return this.page; }, busy: () => false, take: () => turns.take(outbox.splice(0)),
+      touch(page, claim) { this.page = page; if (claim) Object.assign(page, { registration: {}, generation: 7 }); } };
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'block' });
+    await context.exposeFunction('transport', ({ url, data }) => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === '/bridge/poll') {
+        const batch = poll(bridge, searchParams);
+        if (legacy) delete batch.diagnostics;
+        return { status: Object.keys(batch).length ? 200 : 204, responseText: JSON.stringify(batch) };
+      }
+      const body = JSON.parse(data);
+      messages.push(JSON.parse(data));
+      let status = 204;
+      turns.accept({ body }, { sendStatus: code => { status = code; }, status: code => ({ json: () => { status = code; } }) },
+        () => { if (body.behaviour === 'ack') pending.delete(body.id); }, bridge.page, pending);
+      if (['message_completed', 'error'].includes(body.behaviour)) waiting?.resolve(body);
+      return { status, responseText: '' };
+    });
+    // 与脚本管理器一样在文档开始时注入，先于网页脚本。
+    if (script) await context.addInitScript(`(() => {
+      const unsafeWindow = window, GM_info = { script: { version: 'test' } };
+      const GM_xmlhttpRequest = request => window.transport({ url: request.url, data: request.data }).then(request.onload);
+      ${before}
+      ${script}
+    })()`);
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(origin + '/app?via=' + via);
+    if (script) {
+      await page.getByRole('button', { name: /连接 Coda/ }).click();
+      await page.getByRole('button', { name: /Bridge active/ }).waitFor();
+    }
+    let previousId;
+    const command = (name, fields = {}) => {
+      turns.command(name, ++id, bridge.page);
+      pending.set(id, { reject() {} });
+      outbox.push({ command: name, id, ...fields });
+      return id;
+    };
+    return {
+      page, messages, errors, context,
+      state: () => page.evaluate(() => window.fixture),
+      // 返回后本轮已在途，result 等到完成、失败或取消。
+      ask(text, fresh = false) {
+        const turn = box.open({});
+        turns.release();
+        turns.begin(turn);
+        waiting = Promise.withResolvers();
+        if (fresh) {
+          command('new_chat');
+          previousId = undefined;
+        }
+        command('prompt', { text });
+        const start = command('start_completion', { previousId });
+        const { promise } = waiting;
+        const record = async result => {
+          box.finish(turn, { result });
+          const name = readdirSync(join(root, 'blackbox')).find(item => item.endsWith(turn));
+          return JSON.parse(readFileSync(join(root, 'blackbox', name, 'record.json'), 'utf8'));
+        };
+        return {
+          async result() {
+            const body = await promise;
+            if (body.behaviour === 'message_completed') previousId = start;
+            return record(body.behaviour === 'error' ? 'failed' : 'completed');
+          },
+          async cancel() {
+            command('stop_response');
+            while (!messages.some(message => message.behaviour === 'trace')) await new Promise(resolve => setTimeout(resolve, 20));
+            return record('cancelled');
+          },
+        };
+      },
+    };
+  }
+  const until = async condition => { while (!await condition()) await new Promise(resolve => setTimeout(resolve, 20)); };
+  const network = record => record.networkResponse.body;
+  const consumed = name => [name, answers[name].body];
+
+  const scenarios = {
+    async '两种请求方式：连续两轮都捕获，网页收到的内容与服务端逐字节一致'() {
+      await Promise.all(['fetch', 'xhr'].map(async via => {
+        const app = await open({ via }), bare = await open({ via, script: '' });
+        const first = await app.ask('问一').result();
+        const body = network(first);
+        assert.deepEqual({ ...body, ms: 0 }, { status: 'captured', requests: 1, via, http: 200, cid: 'c_1', rid: 'r_1', rcid: 'rc_r_1',
+          candidates: 1, completed: true, end: 'eof', bytes: Buffer.byteLength(answers.问一.body), ms: 0, truncated: false,
+          text: '你好 😀 世界' + end, thoughts: '先想想' });
+        assert.ok(body.ms > 0);
+        assert.deepEqual(first.networkComparison, { type: 'network-dom-comparison', sensitive: true, same: true,
+          lengths: { network: body.text.length, dom: body.text.length } });
+        assert.equal(first.answer.text, body.text);
+        assert.equal(first.events.find(event => event.stage === 'send').network, undefined);
+        assert.equal(network(await app.ask('问二').result()).text, '第二轮' + end);
+        await bare.page.evaluate(() => Promise.all(['问一', '问二'].map(name => window.request(window.endpoint, name))));
+        const state = await app.state(), plain = await bare.state();
+        assert.deepEqual(state.consumed, [consumed('问一'), consumed('问二')]);
+        assert.deepEqual(plain.consumed.sort(), state.consumed.sort());
+        assert.deepEqual([state.violations, state.failures, app.errors], [[], [], []]);
+        // 交付仍来自 DOM。
+        assert.equal(app.messages.find(message => message.finalText).finalText, first.answer.text);
+      }));
+    },
+    async '网络正文与 DOM 还原不同时，记第一个不同的位置和两边上下文'() {
+      const record = await (await open()).ask('列表').result();
+      const [web, dom] = ['说明\n\n* 甲' + end, '说明\n\n- 甲' + end];
+      assert.equal(record.answer.text, dom);
+      assert.deepEqual(record.networkComparison, { type: 'network-dom-comparison', sensitive: true, same: false,
+        lengths: { network: web.length, dom: dom.length }, at: 4, network: web, dom });
+    },
+    async '流内错误码、协议变形和中途断开分别记下，轮次结局仍只由网页决定'() {
+      const [broken, changed, cut] = await Promise.all(['报错', '变形', '断开'].map(async name => {
+        const app = await open();
+        const record = await app.ask(name).result();
+        return { record, body: network(record), state: await app.state() };
+      }));
+      assert.equal(broken.record.outcome.result, 'failed');
+      assert.deepEqual([broken.body.status, broken.body.http, broken.body.errorCode], ['captured', 200, 1013]);
+      assert.deepEqual([changed.record.outcome.result, changed.body.status, changed.body.reason], ['completed', 'unparsable', 'candidates']);
+      assert.match(changed.body.fragment, /新形状/);
+      assert.equal(changed.record.networkComparison, null);
+      assert.deepEqual(changed.state.consumed, [consumed('变形')]);
+      assert.deepEqual([cut.record.outcome.result, cut.body.status, cut.body.end, cut.body.truncated], ['completed', 'truncated', 'error', true]);
+      assert.deepEqual(cut.state.failures, [['断开', 'TypeError']]);
+    },
+    async '网页先显示完整回答、流收完却没有完成标记时，与完整捕获分开记，不生成对比'() {
+      const records = await Promise.all(['先显示', '无标记'].map(async name => (await open()).ask(name).result()));
+      release('先显示');
+      assert.deepEqual(records.map(record => [record.outcome.result, network(record).status, network(record).reason, record.networkComparison]),
+        [['completed', 'truncated', 'still_open', null], ['completed', 'truncated', 'not_completed', null]]);
+    },
+    async '网页没处理的请求失败照常触发一次未处理拒绝'() {
+      const app = await open();
+      await app.page.evaluate(() => {
+        window.unhandled = [];
+        addEventListener('unhandledrejection', event => { window.unhandled.push(event.reason.name); event.preventDefault(); });
+        document.querySelector('#send').addEventListener('click', () => { fetch('/broken/StreamGenerate', { method: 'POST' }); });
+      });
+      await app.page.route('**/broken/StreamGenerate', route => route.abort());
+      const record = await app.ask('问一').result();
+      assert.deepEqual([record.outcome.result, network(record).reason], ['completed', 'multiple_requests']);
+      assert.deepEqual(await app.page.evaluate(() => window.unhandled), ['TypeError']);
+    },
+    async '探针内部抛错或读不到响应时网页照常，记为捕获不可用'() {
+      const cases = [
+        [{ before: 'Response.prototype.clone = () => { throw Error("克隆失败"); };' }, /克隆失败/],
+        [{ via: 'binary' }, /responseText/],
+        [{ before: 'delete window.EventTarget;' }, /./],
+        [{ before: 'Object.freeze(XMLHttpRequest.prototype);' }, /./],
+      ];
+      await Promise.all(cases.map(async ([options, reason]) => {
+        const app = await open(options);
+        const record = await app.ask('问一').result();
+        assert.equal(record.outcome.result, 'completed');
+        assert.equal(network(record).status, 'unavailable');
+        assert.match(network(record).reason, reason);
+        assert.deepEqual((await app.state()).consumed, [consumed('问一')]);
+        assert.deepEqual(app.errors, []);
+      }));
+    },
+    async '同轮两个生成请求、晚到的旧回答记为有歧义，不关联正文'() {
+      const twice = await open(), stale = await open();
+      assert.equal(network(await twice.ask('问一').result()).status, 'captured');
+      const body = network(await twice.ask('重复').result());
+      assert.deepEqual([body.status, body.reason, body.requests, body.text], ['ambiguous', 'multiple_requests', 2, undefined]);
+      // 歧义轮不动锚点，紧跟着的正常轮照常捕获并对比。
+      const next = await twice.ask('问二').result();
+      assert.deepEqual([network(next).status, next.networkComparison.same], ['captured', true]);
+      await stale.ask('问一').result();
+      const old = await stale.ask('旧帧').result();
+      assert.deepEqual([network(old).status, network(old).reason, network(old).text], ['ambiguous', 'stale_response', undefined]);
+      assert.equal(old.networkComparison, null);
+    },
+    async '发送前已在途的旧请求和另一标签页的请求都不进入本轮'() {
+      const app = await open();
+      await app.page.evaluate(() => { window.request(window.endpoint, '旧请求'); });
+      await until(() => held.has('旧请求'));
+      const other = await app.context.newPage();
+      await other.goto(origin + '/app?via=fetch');
+      const turn = app.ask('慢');
+      await until(() => held.has('慢'));
+      release('旧请求');
+      await other.evaluate(() => window.request(window.endpoint, '别的标签'));
+      await until(async () => (await app.state()).consumed.length === 1);
+      release('慢');
+      const record = await turn.result();
+      assert.deepEqual([network(record).status, network(record).requests, network(record).text], ['captured', 1, '慢回答' + end]);
+      assert.doesNotMatch(JSON.stringify(record), /早先的请求|另一标签/);
+    },
+    async '取消时留下已收到的部分，之后到达的响应不写进原轮，也不串到下一轮'() {
+      answers.取消 = { ...answers.慢, body: reply('取消后才到的正文' + end, ['c_6', 'r_7']) };
+      const app = await open();
+      const turn = app.ask('取消');
+      await until(() => held.has('取消'));
+      const cancelled = await turn.cancel();
+      assert.equal(network(cancelled).end, 'open');
+      const next = app.ask('问一', true);
+      await until(async () => (await app.state()).sent === 2);
+      release('取消');
+      const record = await next.result();
+      assert.deepEqual([network(record).status, network(record).requests, network(record).rid], ['captured', 1, 'r_1']);
+      assert.doesNotMatch(JSON.stringify([cancelled, record]), /取消后才到/);
+      assert.ok((await app.state()).consumed.some(([name, text]) => name === '取消' && text === answers.取消.body));
+    },
+    async '新脚本配旧网关时照常完成，不捎记录，也不克隆响应'() {
+      const app = await open({ legacy: true, before: 'const clone = Response.prototype.clone; Response.prototype.clone = function () { window.cloned = true; return clone.call(this); };' });
+      const record = await app.ask('问一').result();
+      assert.equal(record.outcome.result, 'completed');
+      assert.equal(network(record), null);
+      assert.ok(app.messages.every(message => !('trace' in message)));
+      assert.equal(await app.page.evaluate(() => window.cloned), undefined);
+    },
+    async '旧脚本配新网关时照常完成，网络两项留空'() {
+      // 旧脚本的回报里没有网络捕获。CAPTURE_OLD_SCRIPT 可指向真正的旧版脚本。
+      const old = process.env.CAPTURE_OLD_SCRIPT ? readFileSync(process.env.CAPTURE_OLD_SCRIPT, 'utf8')
+        : source.replace(/network: stage === .*?summary\(\), /, '');
+      assert.notEqual(old, source);
+      const wrapped = `document.addEventListener('DOMContentLoaded', () => { ${old} });`;
+      const record = await (await open({ script: wrapped })).ask('问一').result();
+      assert.equal(record.outcome.result, 'completed');
+      assert.deepEqual([record.answer.text, network(record), record.networkComparison], ['你好 😀 世界' + end, null, null]);
+    },
+  };
+  // 场景互不共用状态，同时运行。
+  await Promise.all(Object.entries(scenarios).map(([name, run]) => t.test(name, { timeout: 30_000 }, run)));
+});

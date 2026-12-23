@@ -7,7 +7,7 @@
 **托管模式会自动上传长文本。** 连接前请确认系统指令、历史、工具声明、参数、结果和问题都允许发给 Google。超过正文上限时，脚本会在点击发送前把本轮文本作为一个 TXT 文件交给 Gemini，可能消耗附件额度。即使随后取消、出错或消息未发送，Google 也可能已收到文件。不接受这一点请勿连接或开启自动连接。
 
 1. 在运行 Pi 的机器上，从 Coda 安装 npm 插件 `@coda-console/gemini-bridge`。安装会准备依赖并从 GitHub 下载固定版本的网关，无需另装命令行工具。打开「设置 › 插件 › Gemini Bridge › 启用并托管网页桥」。
-2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.19](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.19/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，仅向本机 127.0.0.1 发送桥接消息。
+2. 在同一台机器的浏览器里安装可信的用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/)），在扩展详情页开启「允许运行用户脚本」。到 Coda 资源页的 Gemini Bridge 点击「安装用户脚本」，审阅权限和源码，亲自确认安装。托管模式使用 [Coda Gemini Bridge 0.2.19](https://cdn.jsdelivr.net/npm/@coda-console/gemini-bridge@0.2.19/scripts/gemini-bridge.user.js)，[脚本源文件](scripts/gemini-bridge.user.js)也随 npm 包提供。脚本能读写 Gemini 页面，并旁读网页自己收到的生成响应（见[网络捕获](#网络捕获)），仅向本机 127.0.0.1 发送桥接消息。
 3. 本人打开 [Gemini](https://gemini.google.com/app) 并登录，核对账号和模型。安装后先刷新页面，再打开**空白临时对话**，若沿用直连，请先选好网页模型和强度。点击右下角「连接 Coda」可手动连一次，或由本人点击「为本账号开启自动连接」。看到 **Bridge active** 后保持该页打开，刷新 Coda 资源页核对状态。不要在同一页手动发送其他消息。首次使用前，请确认该用途符合[服务条款](https://policies.google.com/terms)及[网站自动访问指令](https://gemini.google.com/robots.txt)。网页自动化可能受限制。
 4. 要在 Coda 里选档，按下文设置本机网页路由，跳过直连配置。需要直连时，在「设置 › 插件 › Pi › Provider」新增一行，名称填 `web`，来源选 Gemini Bridge。地址和 Key 留空，关闭推理和图片输入，清空图片模型。点击「检查可用模型」，再让 Pi 重新读取模型。
 5. 新开 Pi 会话，选择 `web/gemini-web`。先用不含敏感数据的目录和只读权限测试。可以让 Pi 读取指定文件中的测试短句，再请它复述结果，核对 Coda 的工具调用、回传和网页回复。
@@ -59,7 +59,7 @@
 
 ## 数据与额度
 
-会话提示、工具说明和工具返回内容会经本机网页桥发往 Gemini。仅在可信机器上使用并确认内容可以外发。插件不读取或保存 Google 登录凭据。托管版禁用上游的 API 计数和远程附件下载，不把网页消息正文写入日志；从网页读到的回答全文只记入本机[运行记录](#运行记录)。外置模式请勿给网关设置 `GEMINI_API_KEY`，否则上游可能调用计数 API。
+会话提示、工具说明和工具返回内容会经本机网页桥发往 Gemini。仅在可信机器上使用并确认内容可以外发。插件不读取或保存 Google 登录凭据。托管版禁用上游的 API 计数和远程附件下载，不把网页消息正文写入日志；从网页读到的回答全文和旁读到的网络正文、思考只记入本机[运行记录](#运行记录)。外置模式请勿给网关设置 `GEMINI_API_KEY`，否则上游可能调用计数 API。
 
 - `gemini-web` 是桥接服务的名称。网页端决定实际模型、档位和额度。列出模型不能证明网页可用或正在消耗特定额度。插件没有备用上游，不会自动改用付费 API。请核对网页账号的额外付费选项。
 - 每次发送会话内容前，插件向本机网页桥请求 `/v1/models`，检查 `gemini-web` 的 `owned_by` 是否为 `google-web-bridge`。检查失败时不发送会话内容。这只用于发现端口配置错误，不能验证服务身份。
@@ -84,16 +84,42 @@
 
 ## 运行记录
 
-托管模式为每个逻辑轮（一次 Chat 请求）保留一条记录，用于事后查明失败原因。**记录含会话原文（回答全文），只存本机**，插件不上传。外置模式不记录。
+托管模式为每个逻辑轮（一次 Chat 请求）保留一条记录，用于事后查明失败原因。**记录含会话原文（回答全文、网络正文和思考），只存本机**，插件不上传。外置模式不记录。
 
 - **路径**：插件状态目录（`$CODA_PLUGIN_STATE`）下的 `blackbox/<开始毫秒>-<轮次 ID>/record.json`。目录权限 0700，文件 0600，先写临时文件再改名。
-- **格式**：JSON。顶层有 `turn`、`startedAt`、`entry`（机主或直连入口）、`session`（Pi 会话头的 SHA-256 前 16 位）、`tab`、`generation`（登记代次）、`versions`（`plugin` 插件版本、`gateway` 网关进程实际加载的上游提交、`script` 用户脚本版本）、`answer`（`sensitive: true`，从网页读到的回答全文）、`networkResponse`（预留给原始网络响应，目前 `body` 为空）、`outcome`、`truncated` 和 `events`。
+- **格式**：JSON。顶层有 `turn`、`startedAt`、`entry`（机主或直连入口）、`session`（Pi 会话头的 SHA-256 前 16 位）、`tab`、`generation`（登记代次）、`versions`（`plugin` 插件版本、`gateway` 网关进程实际加载的上游提交、`script` 用户脚本版本）、`answer`（`sensitive: true`，从网页读到的回答全文）、`networkResponse`（`sensitive: true`，`body` 为[网络捕获](#网络捕获)结果）、`networkComparison`（网络正文与 DOM 读数对比）、`outcome`、`truncated` 和 `events`。
 - **事件**：`events` 按时间排列，`stage` 依次涵盖请求、指令排队（`command`）与领取（`claim`，带指令 ID）、长输入计划（`plan`，正文字数和附件字节数）、附件各步（`attachment`，`write` 表示附件已就绪）、发送点击（`send`）与回执（`ack`）、回答状态变化（`answer`）、完成（`complete`、`completed`）、取消（`cancel`）、断开（`disconnect`）、错误和结束（`end`）。页面事件标 `source: page`，附问答节点的角色与结构、回答状态标记和档位读数。回答正文只取本轮已通过核验的回答节点；核验失败或断开后沿用最近一次核验过的快照，不从当前页面另取。各类事件只保留固定字段，类型未知或时间无效的丢弃。
 - **错误与结局**：`error` 事件记层级 `layer`（`http`、`google` 网页或 `bridge` 核验）、出错阶段 `during` 和原文 `text`。`outcome` 记结果（`completed`、`failed`、`cancelled`）、工具批次是否已交给 Pi（`toolsDelivered`）和交给 Pi 的提示原文（`message`）。
-- **不记录**：请求体与 TXT 附件内容、整页 HTML、Cookie、授权头、配对密钥和网址查询串。推理强度只记核对过、实际采用的值。
-- **上限**：单轮 1 MiB，超出时先截短回答，再删最早的非错误事件，并标 `truncated`。最多 100 轮、合计 32 MiB、最长 7 天，任一项到达即淘汰最旧的已结束记录，生成中的轮不淘汰。每次写入后都会核对，另每小时清理一次过期记录，关闭托管后只要插件在运行也照做。
+- **不记录**：请求体与 TXT 附件内容、响应的原始字节（只有解析不了或响应在半帧处结束时，留最多 2,048 个码元的片段）、整页 HTML、Cookie、授权头、配对密钥和网址查询串。推理强度只记核对过、实际采用的值。
+- **上限**：单轮 1 MiB，超出时依次截短网络思考、网络正文和回答，再删最早的非错误事件，并标 `truncated`。最多 100 轮、合计 32 MiB、最长 7 天，任一项到达即淘汰最旧的已结束记录，生成中的轮不淘汰。每次写入后都会核对，另每小时清理一次过期记录，关闭托管后只要插件在运行也照做。
 - **清除**：在资源页的 Gemini Bridge 点击「清除运行记录」。只删运行记录，不影响连接授权；进行中那一轮此后不再写入。
 - 写盘失败只在资源页的「运行记录」一栏提示，不改变本轮结果，也不触发重试。
+
+### 网络捕获
+
+**这一版只观察，交给 Pi 的内容仍全部来自 DOM。** 捕获成败都不影响发送、完成判断和错误提示，也不触发重试。
+
+- **原理**：脚本在网页发出请求前包住页面的 `fetch` 和 `XMLHttpRequest`，网页的调用和响应原样保留。参数只由原生函数读取，含 getter 等无法无副作用识别的请求不观察。被旁读的 `fetch` 返回接在原 Promise 后面的 Promise，拒绝和未处理拒绝照常传给网页。只在点击发送前武装，旁读同源 `POST …StreamGenerate` 的响应：`fetch` 读响应副本，XHR 增量读 `responseText`。每轮最多读 16 MiB、10 分钟，超过就取消旁读。网页若只取消读取而不中止请求，下载会持续到旁读结束或取消。探针自身的异常就地吞掉并记录。
+- **加载方式**：仍是同一个用户脚本，安装和更新都是一步，版本天然一致。脚本改在 `document-start` 运行，先挂探针，等文档就绪后再启动按钮和连接。新增 `unsafeWindow` 权限用来替换页面的请求函数。更新脚本后请刷新 Gemini 页面。脚本管理器须让脚本在页面环境（MAIN world）运行，否则不打补丁，记为捕获不可用。
+- **隐私边界**：探针只接触页面窗口和一个回报函数，拿不到 GM 权限、配对凭据和本机请求能力，页面上也没有新增的全局变量或事件。它不读请求体、请求头和 Cookie。控制侧按轮次、类型和大小核对每条消息。解析后的结果随原有回报发往本机网关，只写进运行记录。旧网关不收记录时不武装。
+- **轮次绑定**：键为文档实例、标签页登记代次、指令 ID 和尝试序号。只认点击之后唯一的生成请求。取消、断开、换页、重新登记或本轮完成后，旧捕获立即作废。
+- **解析**：按[社区项目的协议观察](https://github.com/HanaokaYuzu/Gemini-API/tree/f14269ab3271f7d481191610195bd8c9ffee02e4)切帧，按候选保存全文快照。只略过已知的控制帧（`di`、`af.httprm`、`e`，见 [Bard-API 收录的真实响应](https://github.com/dsdanielpark/Bard-API/blob/main/documents/README_FAQ.md)）。正文帧缺字段或形状变化即记为无法解析，不用旧快照顶替。
+
+`networkResponse.body` 的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `status` | `unavailable` 捕获不可用、`armed` 已武装但没见到请求、`captured` 完整捕获（响应收完，且候选带完成标记或是明确的错误回应）、`truncated` 没有得到完整回答、`ambiguous` 有歧义、`unparsable` 无法解析 |
+| `reason` | 前述状态的原因。不完整分 `still_open` 网页先完成或本轮先结束、`not_completed` 响应收完却没有完成标记、`partial_frame` 断在半帧，以及与 `end` 同名的提前停止。歧义分 `multiple_requests` 多个请求、`unknown_origin` 发送前就已打开的请求、`late_request` 点击 10 秒后才发出、`stale_response` 与上一轮同一回答编号、`other_conversation` 会话编号变了、`multiple_candidates` 多个候选 |
+| `requests`、`via`、`http` | 本轮生成请求数、`fetch` 或 `xhr`、HTTP 状态 |
+| `errorCode` | 流内错误码：1013 临时故障、1037 额度用完、1050 模型与历史不一致、1052 协议过时、1060 IP 临时受限 |
+| `cid`、`rid`、`rcid`、`candidates` | Google 的会话、回答和候选编号，候选个数 |
+| `completed` | 候选带有完成标记。只收完响应不算完成 |
+| `text`、`thoughts` | 最终正文和单独的思考文本，`truncated` 时是已收到的部分，各最多 524,288 个码元。有歧义或无法解析时不记 |
+| `end` | `eof` 正常收完、`open` 记录时尚未收完或已停止旁读、`limit` 超限、`error`、`abort`、`timeout` |
+| `bytes`、`ms`、`truncated`、`fragment` | 字节数、耗时、截断标记、异常时的原始片段 |
+
+发送前就结束的轮和旧脚本的 `body` 为空。`networkComparison` 只在本轮完成、`status` 为 `captured` 且带完成标记的正文没有截断时填写：`same` 是否逐字一致，`lengths` 两边长度，不一致时另有第一个不同的位置 `at`（UTF-16 码元）和两边前后各 40 个码元的上下文 `network`、`dom`。DOM 读数是还原的 Markdown，列表符号、空行等写法不同也算不一致。
 
 ## 上游与许可
 

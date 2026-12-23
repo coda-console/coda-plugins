@@ -10,13 +10,415 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        unsafeWindow
 // @connect      127.0.0.1
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (() => {
   'use strict';
   if (window.top !== window || location.origin !== 'https://gemini.google.com') return;
+
+  // 网络响应解析器。独立纯函数，只用 TextDecoder，不引用本函数以外的变量，测试单独取出运行。
+  // 协议依据 HanaokaYuzu/Gemini-API@f14269ab，控制帧另据 dsdanielpark/Bard-API 收录的真实响应。未知形状不猜，记下原因和原始片段后停止解析。
+  function streamParser(maxSize) {
+    const maxFragment = 2048;
+    const decoder = new TextDecoder();
+    // 每帧带的是候选当时的全文，后帧可能改写前文，只存快照不拼接。
+    const result = { candidates: new Map() };
+    let buffer = '', head = '', size = 0, started = false;
+
+    function broken(issue, raw) {
+      result.issue = issue;
+      result.fragment = raw.slice(0, maxFragment);
+      buffer = '';
+    }
+
+    // 稀疏字段包是数组末尾的对象，键是比所在位置更靠后的字段号，不是该位置的值。
+    function at(list, index) {
+      const value = list[index];
+      const bundle = value && typeof value === 'object' && !Array.isArray(value) && index === list.length - 1 &&
+        Object.keys(value).every(key => Number(key) > index + 1);
+      return bundle ? undefined : value ?? undefined;
+    }
+    // 沿下标取字符串。缺失返回 undefined，形状不符返回 null。
+    function string(value, ...path) {
+      for (const index of path) {
+        if (value === undefined) return;
+        if (!Array.isArray(value)) return null;
+        value = at(value, index);
+      }
+      return value === undefined || typeof value === 'string' ? value : null;
+    }
+
+    // 返回未识别的位置。只略过已知的控制帧，其余都按正文帧核对。正文帧里没用到的字段不管。
+    function readPart(part) {
+      if (!Array.isArray(part)) return 'part';
+      if (['di', 'af.httprm', 'e'].includes(part[0])) return;
+      const code = part[5]?.[2]?.[0]?.[1]?.[0];
+      if (Number.isInteger(code)) result.errorCode = code;
+      // 错误和排队状态放在 [5]，以状态码开头，可以没有正文载荷。
+      if (part[2] == null && Number.isInteger(part[5]?.[0])) return;
+      // JSON.parse 会把单元素数组隐式转成字符串，先核对类型。
+      if (typeof part[2] !== 'string') return 'payload';
+      let data;
+      try { data = JSON.parse(part[2]); }
+      catch { return 'payload'; }
+      if (!Array.isArray(data)) return 'payload';
+      const ids = at(data, 1), list = at(data, 4);
+      const cid = string(ids, 0), rid = string(ids, 1);
+      if (cid === null || rid === null) return 'ids';
+      if (cid) result.cid = cid;
+      if (rid) result.rid = rid;
+      if (list !== undefined && !Array.isArray(list)) return 'candidates';
+      // 不带候选的载荷须有会话编号、工具名或保存标记之一。
+      if (!list?.length) return cid || rid || string(at(data, 6), 1, 0) || string(at(data, 25)) ? undefined : 'payload';
+      for (const item of list) {
+        const rcid = string(item, 0);
+        if (!rcid) return 'candidate';
+        let text = string(item, 1, 0);
+        const thoughts = string(item, 37, 0, 0), state = at(item, 8);
+        const known = result.candidates.get(rcid);
+        const completed = state?.[0] === 2;
+        if (text === null || thoughts === null || (state !== undefined && !Array.isArray(state))) return 'candidate';
+        // 只有正文出现之前的思考阶段可以没有正文，不能拿旧快照顶替。
+        if (text === undefined && (known?.text !== undefined || completed || !thoughts)) return 'candidate';
+        if (/^https?:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) {
+          const card = string(item, 22, 0);
+          if (card === null) return 'candidate';
+          text = card || text;
+        }
+        result.candidates.set(rcid, { text, thoughts: thoughts ?? known?.thoughts, completed });
+      }
+    }
+
+    function drain() {
+      const prefix = ")]}'";
+      if (!started) {
+        if (buffer.length < prefix.length && prefix.startsWith(buffer)) return;
+        if (buffer.startsWith(prefix)) buffer = buffer.slice(prefix.length);
+        started = true;
+      }
+      while (!result.issue) {
+        buffer = buffer.trimStart();
+        const length = /^(\d{1,9})\n/.exec(buffer)?.[1];
+        if (!length) {
+          if (buffer && !/^\d{1,9}$/.test(buffer)) broken('length', buffer);
+          return;
+        }
+        // 长度按 UTF-16 码元计，从数字后的换行算起。
+        const end = length.length + Number(length);
+        if (buffer.length < end) return;
+        const raw = buffer.slice(length.length, end);
+        buffer = buffer.slice(end);
+        if (!raw.trim()) continue;
+        let parts;
+        try { parts = JSON.parse(raw); }
+        catch { return broken('frame', raw); }
+        if (!Array.isArray(parts)) return broken('frame', raw);
+        for (const part of parts) {
+          const issue = readPart(part);
+          if (issue) return broken(issue, raw);
+        }
+      }
+    }
+
+    function feed(text) {
+      head += text.slice(0, maxFragment - head.length);
+      buffer += text;
+      drain();
+    }
+
+    return {
+      result,
+      // chunk 是字节（fetch）或已解码的文字（XHR）。返回 false 表示不必再送。
+      push(chunk) {
+        size += chunk.length;
+        if (size > maxSize) result.truncated = true;
+        else if (!result.issue) feed(typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }));
+        return !result.truncated && !result.issue;
+      },
+      // 响应正常收完后调用。余下半帧是中途断开，整条没有候选也没有错误码则是未知协议。
+      finish() {
+        if (result.truncated || result.issue) return;
+        feed(decoder.decode());
+        if (result.issue) return;
+        if (buffer) {
+          result.cut = true;
+          result.fragment = buffer.slice(0, maxFragment);
+        } else if (!result.candidates.size && result.errorCode === undefined) broken('empty', head);
+      },
+    };
+  }
+
+  // 页面探针。只用传入的页面窗口和 report，不接触 GM 权限、配对凭据和本机请求。
+  // 仅在武装期间旁读同源 POST StreamGenerate 的响应，任何异常就地吞掉，网页的调用原样保留。
+  // report 收下消息后返回 true，返回其他值就取消这条观察支路。
+  function installProbe(page, maxTime, report) {
+    // 在页面框架改写之前取原函数，观察用的回调和计时不进入框架的任务统计。
+    const proto = page.XMLHttpRequest.prototype;
+    const { fetch: nativeFetch, setTimeout: timer, clearTimeout: untimer } = page;
+    const { open: nativeOpen, send: nativeSend } = proto;
+    const { addEventListener: listen, removeEventListener: unlisten } = page.EventTarget.prototype;
+    const { then } = page.Promise.prototype;
+    const { clone } = page.Response.prototype;
+    const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
+    const readText = getter(page.XMLHttpRequest, 'responseText'), readStatus = getter(page.XMLHttpRequest, 'status');
+    const readHref = getter(page.URL, 'href');
+    const requestURL = getter(page.Request, 'url'), requestMethod = getter(page.Request, 'method');
+    const opened = new WeakMap();
+    let armed, current;
+
+    // 参数里可能有网页自己的 getter 或 toString，原生调用已读过一次，这里不能再触发。
+    // 只认字符串、数据属性，以及经原生 getter 核对的 URL 和 Request，其余一律不观察。
+    const native = (read, value) => {
+      try { return Reflect.apply(read, value, []); }
+      catch {}
+    };
+    function methodOf(input, init) {
+      if (init != null) {
+        const own = Object.getOwnPropertyDescriptor(init, 'method');
+        if (own || 'method' in init) return own?.value;
+      }
+      return native(requestMethod, input);
+    }
+    const isPost = method => typeof method === 'string' && /^post$/i.test(method);
+    function generation(input) {
+      const url = typeof input === 'string' ? input : native(readHref, input) ?? native(requestURL, input);
+      if (!url?.includes('StreamGenerate')) return false;
+      const { origin, pathname } = new URL(url, page.document.baseURI);
+      return origin === page.location.origin && pathname.endsWith('/StreamGenerate');
+    }
+    function release(watch) {
+      if (current === watch) current = undefined;
+      Reflect.apply(untimer, page, [watch.timer]);
+      const cancel = watch.cancel;
+      watch.cancel = undefined;
+      cancel?.();
+    }
+    function tell(watch, type, fields) {
+      if (current !== watch) return;
+      if (report({ key: watch.key, type, ...fields }) !== true) release(watch);
+    }
+    function end(watch, reason) {
+      tell(watch, 'end', { end: reason });
+      release(watch);
+    }
+    function attempt(work) {
+      try { work(); }
+      catch (error) { fault(error); }
+    }
+    function fault(error) {
+      const key = armed;
+      try {
+        if (current) release(current);
+        if (key) report({ key, type: 'fault', text: String(error?.message).slice(0, 200) });
+      } catch {}
+    }
+    function begin(via, known) {
+      const watch = { key: armed, bytes: 0 };
+      if (current) release(current);
+      current = watch;
+      tell(watch, 'request', { via, known });
+      if (current === watch) watch.timer = Reflect.apply(timer, page, [() => attempt(() => end(watch, 'limit')), maxTime]);
+      return watch;
+    }
+
+    async function pump(watch, response) {
+      try {
+        tell(watch, 'response', { http: response.status });
+        if (current !== watch) return;
+        const body = Reflect.apply(clone, response, []).body;
+        if (!body) return end(watch, 'eof');
+        const reader = body.getReader();
+        watch.cancel = () => { reader.cancel().catch(() => {}); };
+        while (current === watch) {
+          let chunk;
+          try { chunk = await reader.read(); }
+          catch (error) { return end(watch, error?.name === 'AbortError' ? 'abort' : 'error'); }
+          if (chunk.done) return end(watch, 'eof');
+          watch.bytes += chunk.value.length;
+          tell(watch, 'chunk', { data: chunk.value, bytes: watch.bytes });
+        }
+      } catch (error) { if (current === watch) fault(error); }
+    }
+
+    function follow(xhr, call) {
+      const watch = begin('xhr', call.key === armed);
+      const events = ['progress', 'load', 'error', 'abort', 'timeout'];
+      let read = 0, responded = false;
+      const handler = event => attempt(() => {
+        // 同一实例重新 open 后，旧监听不能读新响应。
+        if (current !== watch || opened.get(xhr) !== call) return release(watch);
+        const loading = event.type === 'progress' || event.type === 'load';
+        if (loading && !responded) {
+          responded = true;
+          tell(watch, 'response', { http: Reflect.apply(readStatus, xhr, []) });
+        }
+        if (loading && current === watch) {
+          const text = Reflect.apply(readText, xhr, []);
+          const data = text.slice(read);
+          read = text.length;
+          if (data) tell(watch, 'chunk', { data, bytes: event.loaded });
+        }
+        if (event.type !== 'progress') end(watch, event.type === 'load' ? 'eof' : event.type);
+      });
+      if (current !== watch) return;
+      for (const type of events) Reflect.apply(listen, xhr, [type, handler]);
+      watch.cancel = () => { for (const type of events) Reflect.apply(unlisten, xhr, [type, handler]); };
+    }
+
+    const fetch = function fetch(input) {
+      const reply = Reflect.apply(nativeFetch, this, arguments);
+      let result = reply;
+      if (armed) attempt(() => {
+        if (!generation(input) || !isPost(methodOf(input, arguments[1]))) return;
+        const watch = begin('fetch', true);
+        // 把观察后的 Promise 交还网页，拒绝原样传下去，网页没处理时照常报未处理。克隆先于网页读取响应体。
+        result = Reflect.apply(then, reply, [response => {
+          pump(watch, response);
+          return response;
+        }]);
+      });
+      return result;
+    };
+    const open = function open(method, url) {
+      const result = Reflect.apply(nativeOpen, this, arguments);
+      attempt(() => {
+        opened.delete(this);
+        if (isPost(method) && generation(url)) opened.set(this, { key: armed });
+      });
+      return result;
+    };
+    const send = function send() {
+      if (armed) attempt(() => {
+        const call = opened.get(this);
+        if (call) follow(this, call);
+      });
+      return Reflect.apply(nativeSend, this, arguments);
+    };
+    page.fetch = fetch;
+    Object.assign(proto, { open, send });
+    if (page.fetch !== fetch || proto.open !== open || proto.send !== send) throw Error('页面不允许替换请求函数');
+    return {
+      arm(key) { armed = key; },
+      disarm() {
+        armed = undefined;
+        if (current) release(current);
+      },
+    };
+  }
+
+  // 控制侧：每轮发送前武装一次，只收键相符的消息。结果只写进黑匣子，不参与交付和轮次判断。
+  const maxStream = 16 * 1024 * 1024, maxText = 512 * 1024;
+  const documentId = crypto.randomUUID();
+  let probe, probeIssue, capture, registrations = 0;
+  try {
+    if (typeof unsafeWindow === 'undefined') throw Error('脚本管理器未提供页面窗口');
+    // 隔离环境里的函数交给页面会让网页自己的请求报错，此时宁可不观察。
+    if (unsafeWindow.Object !== Object) throw Error('脚本未在页面环境运行');
+    probe = installProbe(unsafeWindow, 10 * 60_000, message => capture?.receive(message) ?? false);
+  } catch (error) { probeIssue = error.message; }
+
+  // previous 是同页上一轮已确认的 Google 编号，用来识别晚到的旧响应。
+  function createCapture(key, previous) {
+    const parser = streamParser(maxStream);
+    const state = { requests: 0 };
+    const armedAt = Date.now();
+    const suspect = reason => {
+      state.ambiguous ??= reason;
+      return false;
+    };
+    function accept({ type, via, known, http, data, bytes, end, text }) {
+      switch (type) {
+        case 'request':
+          state.requests++;
+          if (state.requests > 1) return suspect('multiple_requests');
+          state.via = via;
+          state.startedAt = Date.now();
+          if (!known) return suspect('unknown_origin');
+          return Date.now() - armedAt <= 10_000 || suspect('late_request');
+        case 'response':
+          state.http = http;
+          // 出错页不是流协议，只记状态码。
+          if (http !== 200) finish('eof');
+          return http === 200;
+        case 'chunk': {
+          state.bytes = bytes;
+          if (!(data?.length <= maxStream)) throw Error('页面消息超限');
+          const more = parser.push(data);
+          if (!more) finish(parser.result.truncated ? 'limit' : 'open');
+          return more;
+        }
+        case 'end':
+          if (end === 'eof') parser.finish();
+          finish(end);
+          return true;
+        case 'fault':
+          state.fault = text;
+          return false;
+        default: throw Error('未知的页面消息');
+      }
+    }
+    function finish(end) {
+      state.end = end;
+      state.endedAt = Date.now();
+    }
+    return {
+      key,
+      receive(message) {
+        if (message.key !== key) return false;
+        try { return accept(message); }
+        catch (error) {
+          state.fault = error.message;
+          return false;
+        }
+      },
+      summary() {
+        const { issue, fragment, cut, errorCode, cid, rid, candidates } = parser.result;
+        const { requests, via, http, bytes, startedAt, endedAt, end = 'open' } = state;
+        const [rcid, answer] = candidates.size === 1 ? [...candidates][0] : [];
+        const ambiguous = state.ambiguous ?? (rid && rid === previous?.rid ? 'stale_response' :
+          cid && previous?.cid && cid !== previous.cid ? 'other_conversation' :
+          candidates.size > 1 ? 'multiple_candidates' : undefined);
+        const base = { requests, via, http, bytes, ms: startedAt && (endedAt ?? Date.now()) - startedAt, end: startedAt && end,
+          errorCode, cid, rid, candidates: candidates.size };
+        if (state.fault) return { ...base, status: 'unavailable', reason: state.fault };
+        if (ambiguous) return { ...base, status: 'ambiguous', reason: ambiguous };
+        if (issue) return { ...base, status: 'unparsable', reason: issue, fragment };
+        if (!requests) return { ...base, status: 'armed' };
+        // 响应收完，且候选带完成标记才算完整。没有候选时只有明确的错误回应算完整。
+        const completed = !!answer?.completed;
+        const reason = cut ? 'partial_frame' : end === 'open' ? 'still_open' : end !== 'eof' ? end :
+          completed || (!answer && (errorCode !== undefined || http !== 200)) ? undefined : 'not_completed';
+        return { ...base, status: reason ? 'truncated' : 'captured', reason, fragment, rcid, completed,
+          text: answer?.text?.slice(0, maxText), thoughts: answer?.thoughts?.slice(0, maxText),
+          truncated: !!reason || [answer?.text, answer?.thoughts].some(value => value?.length > maxText) };
+      },
+      // 只有归属唯一、解析有效且完整的捕获才更新跨轮锚点，否则沿用之前的。
+      anchor() {
+        const { status, cid, rid } = this.summary();
+        return status === 'captured' && cid && rid ? { cid, rid } : previous;
+      },
+    };
+  }
+
+  function armCapture(s, turn) {
+    // 旧网关不收记录，不必观察。
+    if (!s.diagnostics) return;
+    if (!probe) {
+      turn.capture = { summary: () => ({ status: 'unavailable', reason: probeIssue }) };
+      return;
+    }
+    // 文档实例、登记代次、指令和尝试序号。目前每轮只尝试一次。
+    const key = [documentId, registrations, turn.id, 1].join(':');
+    turn.capture = capture = createCapture(key, s.google);
+    probe.arm(key);
+  }
+  function endCapture() {
+    capture = undefined;
+    probe?.disarm();
+  }
 
   const account = () => location.pathname.match(/^\/(?:u\/\d+\/)?app(?:\/|$)/)?.[0].replace(/\/$/, '');
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -826,8 +1228,9 @@
   function note(s, stage, fields) {
     if (!s.diagnostics) return;
     try {
+      // 回答状态变化频繁，网络捕获只随发送和各种结束事件带一次。
       s.trace.push({ at: Date.now(), stage, id: s.turn?.id ?? s.lastId, version, ...fields,
-        answer: s.turn?.answer, dom: domSummary() });
+        answer: s.turn?.answer, network: stage === 'answer' ? undefined : s.turn?.capture?.summary(), dom: domSummary() });
     } catch {}
   }
 
@@ -841,6 +1244,7 @@
   }
   function live(s) { return s === session && !s.failing && authorized(s); }
   function stop(s) {
+    endCapture();
     s.turn?.watch?.disconnect();
     if (s.turn?.sent && s.turn.href === location.href && authorized(s) && temporary() &&
         !observePair(s.turn) && s.turn.pair.ready && !hasAttachment(s.turn.own)) {
@@ -1031,6 +1435,7 @@
     check();
     s.used = false;
     s.page = null;
+    s.google = undefined;
   }
 
   // 点击后立即核验，不能等发送回执返回后才发现空壳期间的切页。
@@ -1107,6 +1512,8 @@
           if (!temporary() || !samePage(s)) throw new VerificationError('完成回执前页面核验失败');
           turn.stage = 'complete';
           note(s, 'complete');
+          if (capture) s.google = capture.anchor();
+          endCapture();
           const reply = await post(s, 'message_completed', { id: turn.id, finalText: text });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
@@ -1180,6 +1587,7 @@
     turn.sent = true;
     s.used = true;
     s.opening = false;
+    armCapture(s, turn);
     send.click();
     turn.stage = 'sent';
     const issue = observeTurn(s, turn);
@@ -1328,6 +1736,7 @@
       if (s.auto && (claim || batch.commands) && batch.site !== s.site) throw Error('本机托管授权不匹配');
       if (s.auto && claim && (batch.connected !== true || batch.commands))
         throw Error('未确认本机网关连接');
+      if (claim) registrations++;
       if (claim) show('Bridge active · ' + uploadNotice + ' · 点击断开', true);
       claim = false;
       delay = 1000;
@@ -1390,37 +1799,42 @@
     setTimeout(() => { waiting = false; watchPage(); }, 1500);
   }
 
-  show('连接 Coda · ' + uploadNotice);
-  document.body.append(button);
-  button.addEventListener('click', event => {
-    if (!event.isTrusted) return;
-    if (session) return revoke();
-    connect(Boolean(grant()));
-  });
-  if (canPair) {
-    autoButton.type = 'button';
-    autoButton.style.cssText = button.style.cssText + ';bottom:52px;background:#30343a';
-    updateSwitch();
-    document.body.append(autoButton);
-    autoButton.addEventListener('click', event => {
+  // 探针须赶在网页发请求前挂上，界面和连接仍等文档就绪再启动。
+  function launch() {
+    show('连接 Coda · ' + uploadNotice);
+    document.body.append(button);
+    button.addEventListener('click', event => {
       if (!event.isTrusted) return;
-      if (grant()) return revoke();
-      if (grant() !== '') return show('请检查脚本管理器的存储权限');
-      if (session) return show('请先断开手动连接，再开启自动连接');
-      connect(true, true);
+      if (session) return revoke();
+      connect(Boolean(grant()));
     });
-    GM_addValueChangeListener(grantKey, (_key, _old, value, remote) => {
-      if (!remote) return;
-      if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改');
+    if (canPair) {
+      autoButton.type = 'button';
+      autoButton.style.cssText = button.style.cssText + ';bottom:52px;background:#30343a';
       updateSwitch();
-    });
-    window.addEventListener('pageshow', event => { if (event.persisted) watchPage(); });
-    watchPage();
+      document.body.append(autoButton);
+      autoButton.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        if (grant()) return revoke();
+        if (grant() !== '') return show('请检查脚本管理器的存储权限');
+        if (session) return show('请先断开手动连接，再开启自动连接');
+        connect(true, true);
+      });
+      GM_addValueChangeListener(grantKey, (_key, _old, value, remote) => {
+        if (!remote) return;
+        if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改');
+        updateSwitch();
+      });
+      window.addEventListener('pageshow', event => { if (event.persisted) watchPage(); });
+      watchPage();
+    }
+    for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
+      document.addEventListener(name, event => {
+        if (event.isTrusted && session && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
+      }, true);
+    }
+    window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
   }
-  for (const name of ['beforeinput', 'input', 'paste', 'drop']) {
-    document.addEventListener(name, event => {
-      if (event.isTrusted && session && editor()?.contains(event.target)) disconnect(session, '检测到手动编辑');
-    }, true);
-  }
-  window.addEventListener('pagehide', () => { if (session) disconnect(session, '已断开'); });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', launch, { once: true });
+  else launch();
 })();

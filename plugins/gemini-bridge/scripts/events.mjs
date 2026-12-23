@@ -10,7 +10,10 @@ const object = shape => value => value && typeof value === 'object' ? shaped(sha
 const dom = object({ model: text, temporary: flag, generating: flag, latest: number, count: number,
   nodes: list(object({ role: text, tag: text, label: text, testId: text, status: text, children: list(text) })) });
 const state = object({ paired: flag, generating: flag, status: text, done: flag, failed: flag });
-const scene = { version: text, answer: text, dom };
+const network = object({ status: text, reason: text, requests: number, via: text, http: number, errorCode: number,
+  cid: text, rid: text, rcid: text, candidates: number, completed: flag, end: text, bytes: number, ms: number,
+  truncated: flag, text, thoughts: text, fragment: text });
+const scene = { version: text, answer: text, network, dom };
 const sent = { command: text, tab: text, generation: number };
 
 // 用户脚本能发的事件。
