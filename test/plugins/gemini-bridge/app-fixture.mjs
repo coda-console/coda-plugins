@@ -131,7 +131,11 @@ export async function launch(t, gemini, respond) {
     });
     await context.addInitScript(`(() => {
       const unsafeWindow = window, GM_info = { script: { version: 'test' } };
-      const GM_xmlhttpRequest = request => window.transport({ url: request.url, data: request.data }).then(request.onload);
+      // 要扣住请求的测试设 window.hold。不能替换 window.transport：Playwright 按这个全局变量找回调，换掉后在途请求永远收不到回执。
+      const GM_xmlhttpRequest = async request => {
+        await window.hold?.(request);
+        request.onload(await window.transport({ url: request.url, data: request.data }));
+      };
       ${source}
     })()`);
     const tab = await context.newPage();

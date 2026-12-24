@@ -281,11 +281,7 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
     scenario('不恢复 · ' + name + '本人点了停止', async () => {
       const app = await open();
       if (asking) await app.tab.evaluate(() => {
-        const transport = window.transport;
-        window.transport = async request => {
-          if (request.data?.includes('"message_stream"')) await new Promise(resolve => { window.confirm = resolve; });
-          return transport(request);
-        };
+        window.hold = request => request.data?.includes('"message_stream"') && new Promise(resolve => { window.confirm = resolve; });
       });
       const turn = app.ask('原题', broken({ lingering: !asking }));
       await failing(app);
