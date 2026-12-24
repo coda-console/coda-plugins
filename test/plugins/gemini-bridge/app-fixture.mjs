@@ -185,7 +185,7 @@ export async function launch(t, gemini, respond) {
           for (const call of calls) {
             pi.executed.push(call.function);
             pi.ids.push(call.id);
-            pi.messages.push({ role: 'tool', tool_call_id: call.id, content: '工具结果' });
+            pi.messages.push({ role: 'tool', tool_call_id: call.id, content: options?.result ?? '工具结果' });
           }
         }
       },

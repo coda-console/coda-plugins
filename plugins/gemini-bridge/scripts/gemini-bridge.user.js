@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Coda Gemini Bridge
 // @namespace    https://github.com/coda-console/coda-plugins
-// @version      0.2.19
+// @version      0.2.20
 // @description  将本人开启的 Gemini 临时对话连接到本机 Coda。可为当前账号开启自动连接，长文本会在发送消息前上传给 Google，可能消耗附件额度。
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -493,16 +493,17 @@
         return { kind: 'graphql', channel: searchParams.get('SID') };
       return { kind: /\/upload(?:\/|$)/.test(pathname) ? 'upload' : undefined };
     }
-    // 从 WebChannel 上行表单里取出生成操作的 start，只留两个编号。读不懂的上行也算一个，不能当作没有。
+    // 从 WebChannel 上行表单里取出生成操作的 start，只留两个编号和用户消息。读不懂的上行也算一个，不能当作没有。
     function starts(body, channel) {
       if (typeof body !== 'string') return [];
       return [...new URLSearchParams(body)].filter(([name]) => /^req\d+___data__$/.test(name)).flatMap(([, value]) => {
         try {
           const { start } = JSON.parse(value);
           if (start?.operationName !== 'graphqlSubscriptionChatTransportSubscription') return [];
+          const { clientTurnId, request } = JSON.parse(start.variablesJson).input;
           // 没有通道编号就找不到下行，与没有订阅编号一样。
-          return [{ subscription: channel ? start.subscriptionId : undefined, turn: JSON.parse(start.variablesJson).input.clientTurnId }];
-        } catch { return [{}]; }
+          return [{ claim: { subscription: channel ? start.subscriptionId : undefined, turn: clientTurnId }, question: request?.query?.text }];
+        } catch { return [{ claim: {} }]; }
       });
     }
     function release(watch) {
@@ -531,11 +532,11 @@
         if (key) report({ key, type: 'fault', text: String(error?.message).slice(0, 200) });
       } catch {}
     }
-    function begin(via, known, claim) {
+    function begin(via, known, start) {
       const watch = { key: armed, bytes: 0 };
       if (current) release(current);
       current = watch;
-      tell(watch, 'request', { via, known, claim });
+      tell(watch, 'request', { via, known, ...start });
       if (current === watch) watch.timer = Reflect.apply(timer, page, [() => attempt(() => end(watch, 'limit')), maxTime]);
       return watch;
     }
@@ -685,7 +686,7 @@
       state.ambiguous ??= reason;
       return false;
     };
-    function accept({ type, via, known, claim, http, data, bytes, end, text }) {
+    function accept({ type, via, known, claim, question, http, data, bytes, end, text }) {
       if (type === 'upload') return !!++state.uploads;
       state.heardAt = Date.now();
       switch (type) {
@@ -696,6 +697,7 @@
           state.startedAt = Date.now();
           if (claim) {
             state.claim = claim;
+            state.question = question;
             state.frames = '';
             if (!claim.subscription) return suspect('no_subscription');
             if (!claim.turn) return suspect('no_turn');
@@ -739,6 +741,11 @@
     return {
       key,
       uploads: () => state.uploads,
+      // 本轮唯一的 start 是否原样带着这段题文。只在内存里比对，不进 summary。还没看到请求时返回 undefined。
+      asked(text) {
+        if (!state.requests && Date.now() - armedAt <= 10_000) return;
+        return !!state.claim && state.question === text && this.summary().status !== 'ambiguous';
+      },
       receive(message) {
         if (message.key !== key) return false;
         try { return accept(message); }
@@ -802,7 +809,7 @@
     // 旧网关不收记录，也不会按原文解析工具请求，不必观察。
     const reason = s.diagnostics ? probeIssue : '网关版本较旧';
     if (reason) {
-      turn.capture = { summary: () => ({ status: 'unavailable', reason }),
+      turn.capture = { summary: () => ({ status: 'unavailable', reason }), asked: () => false,
         choose: () => ({ source: 'dom', reason: 'unavailable', detail: reason }) };
       return;
     }
@@ -1385,7 +1392,7 @@
         pair.shell.set(el, root);
         if (el.matches('button, [role="button"]')) {
           if (el.querySelector('button, [role="button"], input, a')) return false;
-          if (el !== view && !(root === bubble && el.ariaLabel === '展开') &&
+          if (el !== view && !(bubble?.contains(el) && el.ariaLabel === '展开') &&
               !(root.dataset.testid === 'user-turn-actions' && ['复制提示', '修改提示'].includes(el.ariaLabel))) return false;
           continue;
         }
@@ -1399,39 +1406,59 @@
     return known(query);
   }
 
+  const collapsed = body => !!body?.closest('[data-testid="user-prompt-bubble"]')?.querySelector('button[aria-label="展开"]');
+
   // 按原始文本节点和显式换行还原，独占一段的 br 仅为空行占位。
+  // waiting 是还没挂全。folded 是只剩开头又没有别的证据，pending 是证据还没到。undefined 是真的不符。
   function questionState(body, pair) {
-    const paragraphs = all(body, ':scope > p');
+    const modern = body.matches('[data-testid="user-prompt-content"]');
+    // 折叠可能把后面的段落藏起来，藏起的仍是题文。
+    const paragraphs = modern ? [...body.querySelectorAll(':scope > p')] : all(body, ':scope > p');
     function line(root) {
+      const shown = visible(root);
       return [...root.childNodes].map(node => {
         if (node.nodeType === 3) return node.nodeValue;
-        if (node.nodeType !== 1 || !visible(node) || node.matches(queryControls)) return '';
+        if (node.nodeType !== 1 || (shown && !visible(node)) || node.matches(queryControls)) return '';
         return node.localName === 'br' ? '\n' : line(node);
       }).join('');
     }
-    if (pair.lines?.some(({ node, child, value }, i) =>
-        node !== paragraphs[i] || node.firstChild !== child || node.textContent !== value)) return;
     if (!paragraphs.length && body.matches('user-query')) {
       const text = line(body);
       return text === pair.question ? 'ready' : text === '' ? 'waiting' : undefined;
     }
     if (extraText(body, paragraphs)) return;
     if (!paragraphs.length) return 'waiting';
-    const modern = body.matches('[data-testid="user-prompt-content"]');
-    const lines = paragraphs.map(p => p.childNodes.length === 1 && p.firstChild.localName === 'br' ? '' : line(p));
-    // 单个 NBSP 只能占原文对应的空行。分批挂载必须逐段核对整行，不能按字符串前缀放行。
     const expected = modern ? pair.question.split('\n') : [];
+    // 单个 NBSP 只能占原文对应的空行。分批挂载必须逐段核对整行，不能按字符串前缀放行。
+    const lines = paragraphs.map(p => p.childNodes.length === 1 && p.firstChild.localName === 'br' ? '' : line(p));
+    const shown = lines.map((value, i) => expected[i] === '' && value === '\u00a0' && paragraphs[i].firstChild.nodeType === 3 ? '' : value);
     const segmented = paragraphs.length <= expected.length && paragraphs.length === body.children.length &&
-      paragraphs.every((p, i) => p.dir === 'ltr' && (lines[i] === expected[i] ||
-        (expected[i] === '' && p.childNodes.length === 1 && p.firstChild.nodeType === 3 && p.firstChild.nodeValue === '\u00a0')));
+      paragraphs.every((p, i) => p.dir === 'ltr' && shown[i] === expected[i]);
     const complete = segmented ? lines.length === expected.length : lines.join('\n') === pair.question;
-    if (!complete || (pair.lines && !pair.questionReady)) {
-      if (!segmented || paragraphs.some(p => p.childNodes.length !== 1 ||
-          (p.firstChild.nodeType !== 3 && p.firstChild.localName !== 'br'))) return;
+    const strict = segmented && paragraphs.every(p => p.childNodes.length === 1 &&
+      (p.firstChild.nodeType === 3 || p.firstChild.localName === 'br'));
+    // 节点换过或文字变过。整段题文仍与原文相同就是同文重挂，改记新节点。
+    const changed = pair.lines?.some(({ node, child, value }, i) =>
+      node !== paragraphs[i] || node.firstChild !== child || node.textContent !== value);
+    let state;
+    if (complete && (!pair.lines || pair.questionReady || strict)) {
+      state = 'ready';
+      if (changed) pair.questionCode = 'question_remounted';
+      else if (collapsed(body)) pair.questionCode ??= 'question_collapsed';
+    } else if (strict && !changed && !pair.questionReady) state = 'waiting';
+    // 只剩开头时，前缀相符不算数，须有本轮请求证明发出的就是这段题文。
+    if (modern && (!state || (state === 'waiting' && collapsed(body)))) {
+      const start = shown.join('\n').replace(/\s*(?:…|\.{3})$/, '');
+      const folded = start.trim() && pair.question.startsWith(start);
+      if (folded && pair.asked) {
+        state = 'ready';
+        pair.questionCode = 'question_collapsed_sent';
+      } else if (folded && !state)
+        return pair.questionReady && pair.text === undefined && pair.asked === undefined ? 'pending' : 'folded';
     }
-    if (modern && pair.lines?.length !== paragraphs.length)
+    if (state && modern && (changed || pair.lines?.length !== paragraphs.length))
       pair.lines = paragraphs.map(node => ({ node, child: node.firstChild, value: node.textContent }));
-    return complete ? 'ready' : 'waiting';
+    return state;
   }
 
   // 最新轮可直接挂问答，也可在带 id 的外层下仅包一层 div。先出现的空壳也要固定。
@@ -1457,10 +1484,13 @@
     return true;
   }
 
-  const exchangeIssue = '问答外层或编号不符';
-  const replyIssue = '回答节点或编号不符';
-  const queryIssue = '问题节点不符';
-  const fileIssue = '问题附件不符';
+  // 一次核验的冲突：text 是分类说明，code 是题文诊断码，只有题文冲突才有。
+  const exchangeIssue = { text: '问答外层或编号不符' };
+  const replyIssue = { text: '回答节点或编号不符' };
+  const queryIssue = { text: '问题节点不符' };
+  const fileIssue = { text: '问题附件不符' };
+  // 诊断码只随抛出的错误走，不留在问答或会话上，后来的别的错误不会沾上。
+  const conflictError = (conflict, Type, text = conflict.text) => Object.assign(new Type(text), { code: conflict?.code });
 
   // 只接受同一容器中按顺序出现的一问一答。新一轮开始后，上一轮不再带 latest 标记。
   function pairConflict(pair, query, reply, current) {
@@ -1485,9 +1515,9 @@
       const suffix = '（第 ' + pair.number + ' 轮）';
       const q = query.getAttribute('aria-label'), a = reply?.getAttribute('aria-label');
       if (q === '你' + suffix) pair.numberedQuery = true;
-      else if (pair.numberedQuery || (q && !/^(?:你|您|You)$/i.test(q))) return '问答角色或轮次不符';
+      else if (pair.numberedQuery || (q && !/^(?:你|您|You)$/i.test(q))) return { text: '问答角色或轮次不符' };
       if (a === 'Gemini' + suffix || a === 'Gemini (turn ' + pair.number + ')') pair.numberedReply = true;
-      else if (pair.numberedReply || (a && a !== 'Gemini')) return '问答角色或轮次不符';
+      else if (pair.numberedReply || (a && a !== 'Gemini')) return { text: '问答角色或轮次不符' };
       const exchanges = current ? document.querySelectorAll(latest) : [pair.exchange];
       if (exchanges.length !== 1 || !matchExchange(pair, exchanges[0], query, reply)) return exchangeIssue;
       if (reply) {
@@ -1516,16 +1546,19 @@
           (body && (!bubble?.contains(body) || !visible(body) || body.closest(queryControls)))) return queryIssue;
     } else if (pair.exchange || !query.matches('user-query') || (current && document.querySelectorAll(latest).length)) return exchangeIssue;
     if (pair.query && (parent !== pair.parent || article !== pair.article || (pair.bubble && bubble !== pair.bubble) ||
-        (pair.body && body !== pair.body))) return queryIssue;
+        (pair.body && !body))) return queryIssue;
     const state = body ? questionState(body, pair) : 'waiting';
-    const questionReady = state === 'ready';
-    if (!state || (pair.questionReady && !questionReady)) return '问题文字或分段不符';
+    const verified = state === 'ready';
+    if (!state || state === 'folded' || (pair.questionReady && state === 'waiting'))
+      return { text: '问题文字或分段不符', code: state === 'folded' ? 'question_collapsed_unverified' : 'question_mismatch' };
+    // 同一气泡里的正文容器只能整段同文重挂。
+    if (pair.body && body !== pair.body && !verified) return queryIssue;
     const mounting = state === 'waiting' && (pair.lines || (!bubble && !body && query.childNodes.length));
     if (pair.shell || mounting) {
       const name = pair.fileName;
       if (query.querySelector('file-preview, ' + tileSelector) ||
           (view && !['', 'TXT', name, 'TXT' + name, name + 'TXT', view.ariaLabel].includes(view.textContent.trim()))) return fileIssue;
-      if (!questionShell(pair, query, bubble, body, view)) return '问题控件不符';
+      if (!questionShell(pair, query, bubble, body, view)) return { text: '问题控件不符' };
     }
     if (pair.text !== undefined) {
       if (answer !== pair.answer || !visible(reply) || pair.status !== reply.getAttribute('data-turn-status') ||
@@ -1533,27 +1566,31 @@
       return;
     }
     // 已核实题文也不能跳过嵌套外层的编号。等待期间先完成的回答同样要防改写。
-    const ready = questionReady && (!pair.exchange || parent === pair.exchange || !!pair.exchangeId);
+    const ready = verified && (!pair.exchange || parent === pair.exchange || !!pair.exchangeId);
     if (reply && (pair.pendingText || (!ready && reply.getAttribute('data-turn-status') === 'settled'))) {
       const text = readReply(reply).text;
       if (pair.pendingText && (reply.getAttribute('data-turn-status') !== 'settled' || text !== pair.pendingText)) return replyIssue;
       pair.pendingText = text;
     }
-    Object.assign(pair, { query, parent, article, bubble, view, body, reply, questionReady, ready, answer, answerId });
+    Object.assign(pair, { query, parent, article, bubble, view, body, reply, questionReady: verified || pair.questionReady, ready, answer, answerId });
   }
 
-  function matchesHistory(history, nodes, idle) {
-    return history.every((pair, i) => !pairConflict(pair, nodes[i * 2], nodes[i * 2 + 1], idle && i === history.length - 1));
+  function historyConflict(history, nodes, idle) {
+    for (const [i, pair] of history.entries()) {
+      const conflict = pairConflict(pair, nodes[i * 2], nodes[i * 2 + 1], idle && i === history.length - 1);
+      if (conflict) return conflict;
+    }
   }
 
-  // 返回固定的冲突分类。没有冲突时仍要等 pair.ready，不能交回未核实的回答。
+  // 返回冲突。没有冲突时仍要等 pair.ready，不能交回未核实的回答。
   function observePair(turn) {
     // 点了重新生成、新回答还没出现时，网页可以沿用或换掉回答节点。问题和外层仍须是原来的。
     if (turn.renewal) Object.assign(turn.pair, { reply: undefined, answer: undefined, answerId: undefined,
       numberedReply: undefined, pendingText: undefined });
     const nodes = conversation();
     const offset = turn.history.length * 2;
-    if (!matchesHistory(turn.history, nodes, false)) return '前轮问答已变化';
+    const past = historyConflict(turn.history, nodes, false);
+    if (past) return { text: '前轮问答已变化', code: past.code };
     if (nodes.length > offset + 2) return exchangeIssue;
     const query = nodes[offset], reply = nodes[offset + 1];
     const previous = turn.history.at(-1);
@@ -1578,15 +1615,18 @@
     return { href: location.href, history: [...turn.history, { ...turn.pair, text, status }] };
   }
 
-  function samePage(s) {
-    if (!s.used) return s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank();
-    if (!s.page || s.page.href !== location.href) return false;
+  // 页面仍停在本会话的问答上时没有返回值。各处都最后才核对它，带码就说明只有题文不符。
+  function pageConflict(s) {
+    const moved = {};
+    if (!s.used) return (s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank()) ? undefined : moved;
+    if (!s.page || s.page.href !== location.href) return moved;
     const nodes = conversation();
-    return nodes.length === s.page.history.length * 2 && matchesHistory(s.page.history, nodes, true);
+    return nodes.length === s.page.history.length * 2 ? historyConflict(s.page.history, nodes, true) : moved;
   }
   function checkIdle(s) {
-    if (!live(s) || !samePage(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()))
-      throw Error('账号、临时页或连接授权已改变');
+    let conflict;
+    if (!live(s) || !temporary() || composerButton(stopLabel) || !selectedModel(editor()) || (conflict = pageConflict(s)))
+      throw conflictError(conflict, Error, '账号、临时页或连接授权已改变');
     ensureEmpty(editor());
   }
 
@@ -1776,8 +1816,9 @@
     const path = location.pathname;
     const failure = new SelectionError('无法确认网页模型和强度');
     const check = () => {
-      if (!live(s) || s.turn !== turn || !samePage(s) || location.pathname !== path ||
-          !temporary() || composerButton(stopLabel)) throw Error('对话页面已切换或正在生成');
+      let conflict;
+      if (!live(s) || s.turn !== turn || location.pathname !== path || !temporary() || composerButton(stopLabel) ||
+          (conflict = pageConflict(s))) throw conflictError(conflict, Error, '对话页面已切换或正在生成');
       const input = editor();
       ensureEmpty(input);
       return modelButton(input);
@@ -1871,14 +1912,18 @@
 
   // 点击后立即核验，不能等发送回执返回后才发现空壳期间的切页。
   function observeTurn(s, turn) {
-    if (!authorized(s) || !temporary()) return '临时页或账号核验失败';
+    if (!authorized(s) || !temporary()) return { text: '临时页或账号核验失败' };
     const waiting = turn.pair.exchange && !turn.pair.ready;
+    // 重新生成另有一次请求，题文仍以原来那次为证。
+    if (!regenerating(turn)) turn.pair.asked = turn.capture.asked(turn.pair.question);
     const issue = observePair(turn);
-    if (issue || location.href === turn.href) return issue;
+    if (location.href === turn.href) return issue;
     // 新对话首次发送后可能由 /app 原地切到 /app/<id>。
-    if (turn.sawFailure || waiting || turn.history.length || turn.path.replace(/\/$/, '') !== s.account || !turn.pair.ready ||
-        !location.pathname.startsWith(s.account + '/') || !/^\/[^/]+$/.test(location.pathname.slice(s.account.length)))
-      return '临时页地址已变化';
+    const renamed = !turn.sawFailure && !waiting && !turn.history.length && turn.path.replace(/\/$/, '') === s.account &&
+      location.pathname.startsWith(s.account + '/') && /^\/[^/]+$/.test(location.pathname.slice(s.account.length));
+    // 其他换址是换了会话，不算题文的问题，不带诊断码。
+    if (issue) return renamed ? issue : { text: issue.text };
+    if (!renamed || !turn.pair.ready) return { text: '临时页地址已变化' };
     turn.href = location.href;
     turn.path = location.pathname;
   }
@@ -1997,7 +2042,7 @@
       const cleared = confirmed;
       confirmed = false;
       const issue = observeTurn(s, turn);
-      if (issue) throw Object.assign(new VerificationError(issue), { blocked: 'page' });
+      if (issue) throw Object.assign(conflictError(issue, VerificationError), { blocked: 'page' });
       if (turn.own && !turn.own.area.contains(turn.own.tile)) turn.own = undefined;
       if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
         throw new VerificationError('附件残留或状态变化');
@@ -2008,10 +2053,11 @@
       sawStop ||= generating;
       const state = { paired: !!turn.pair.ready, generating, status: turn.pair.reply?.getAttribute('data-turn-status'),
         done: !!current?.done, failed: !!(current?.statusFailed || current?.failed) };
-      const seen = JSON.stringify(state);
+      const code = turn.pair.questionCode;
+      const seen = JSON.stringify([state, code]);
       if (seen !== turn.seen) {
         turn.seen = seen;
-        note(s, 'answer', { state });
+        note(s, 'answer', { state, code });
       }
       const choice = turn.capture.choose();
       // 响应还开着或停止按钮还在，就是还在生成。长时间思考没有正文也不算停滞，由网关的整轮时限兜底。
@@ -2060,7 +2106,8 @@
             ...(choice.source === 'network' ? { finalText: choice.text, source: 'network' } : { finalText: text }) });
           if (!live(s) || s.turn !== turn) return;
           if (reply.cancelled) return stop(s);
-          if (!temporary() || !samePage(s)) throw new VerificationError('完成回执后页面核验失败');
+          let conflict;
+          if (!temporary() || (conflict = pageConflict(s))) throw conflictError(conflict, VerificationError, '完成回执后页面核验失败');
           s.completedId = turn.id;
           s.completedModel = turn.target || s.model;
           if (reply.rewrite) {
@@ -2093,7 +2140,8 @@
         }
       }
       if (Date.now() - Math.max(changedAt, aliveAt) > 120000)
-        throw Object.assign(new VerificationError('未检测到本轮回复进展'), { blocked: 'stalled' });
+        throw Object.assign(new VerificationError('未检测到本轮回复进展'), { blocked: 'stalled',
+          code: !turn.pair.questionReady && collapsed(turn.pair.body) ? 'question_collapsed_unverified' : undefined });
       // 点击前先问网关：已取消或已结束的轮不点。随后立即从头核对一遍再点。
       if (ready || Date.now() - beatAt >= beatMs) {
         beatAt = Date.now();
@@ -2115,9 +2163,10 @@
     const area = composer(original);
     const expected = turn.target || s.model;
     const current = selectedModel(original);
-    if (!samePage(s) || (s.used ? !s.completedId || s.completedId !== turn.previousId || s.completedModel !== expected
-      : turn.previousId != null || turn.returningTools || turn.toolContinuation))
-      throw Error('续轮的网页对话或目标档位已改变，未发送');
+    let conflict;
+    if ((s.used ? !s.completedId || s.completedId !== turn.previousId || s.completedModel !== expected
+      : turn.previousId != null || turn.returningTools || turn.toolContinuation) || (conflict = pageConflict(s)))
+      throw conflictError(conflict, Error, '续轮的网页对话或目标档位已改变，未发送');
     // 原页仅允许机主在网页退回自动时恢复原档位，手动换到其他档位则停止。
     if (current !== expected && (s.used ? current === '自动' && (turn.toolContinuation || turn.target) : turn.target)) {
       turn.stage = 'select';
@@ -2127,8 +2176,10 @@
     const input = editor();
     const check = () => {
       if (!live(s) || s.turn !== turn) throw Error('本轮已取消');
-      if (!temporary() || location.href !== href || !samePage(s) || composerButton(stopLabel) ||
-          (!s.used && placeholder !== conversation()[0])) throw Error('对话页面已切换');
+      let conflict;
+      if (!temporary() || location.href !== href || composerButton(stopLabel) ||
+          (!s.used && placeholder !== conversation()[0]) || (conflict = pageConflict(s)))
+        throw conflictError(conflict, Error, '对话页面已切换');
       if (editor() !== input) throw Error('输入框已切换');
       checkModel(expected, input);
       if (turn.plan && (!area || composer(input) !== area || original !== input))
@@ -2168,7 +2219,7 @@
     const issue = observeTurn(s, turn);
     note(s, 'send');
     if (turn.attempt === 1) await post(s, 'ack', { id: turn.id });
-    if (issue) throw new VerificationError(issue);
+    if (issue) throw conflictError(issue, VerificationError);
     await monitor(s, turn);
   }
 
@@ -2185,7 +2236,10 @@
     }
     if (s.turn) throw Error('上一轮尚未结束');
     if (s.auto) checkIdle(s);
-    else if (!samePage(s)) throw Error('临时对话已切换');
+    else {
+      const conflict = pageConflict(s);
+      if (conflict) throw conflictError(conflict, Error, '临时对话已切换');
+    }
     s.working = true;
     switch (name) {
       case 'new_chat':
@@ -2236,7 +2290,7 @@
       (beforeStart || (action.command === 'start_completion' && !s.turn && s.lastId === action.id));
     // 停止取指令，先交回错误。断开会让网关拒绝所有仍在等待回执的指令。
     s.failing = true;
-    note(s, 'error', { text: error.message, during: s.turn?.stage ?? action.command,
+    note(s, 'error', { text: error.message, code: error.code, during: s.turn?.stage ?? action.command,
       layer: error instanceof ResponseError || error.google ? 'google' : error.http ? 'http' : 'bridge' });
     const reported = await post(s, 'error', { id: action.id, command: action.command,
       reason: failed ? error.reason : undefined,
