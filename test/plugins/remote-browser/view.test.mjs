@@ -289,7 +289,7 @@ test('501 次输入拆成两批：各带各的时刻，分别结算出 500 与 1
 // —— 画面与坐标 ——
 test('解码不堆积：正在解时只留最新一张，坏的跳过', async () => {
   const waiting = [], drawn = [], image = { close() {} };
-  const latest = new Latest({ decode: frame => new Promise((resolve, reject) => waiting.push({ frame, resolve: () => resolve(image), reject })), draw: (_, frame) => drawn.push(frame) });
+  const latest = new Latest({ decode: frame => new Promise((resolve, reject) => waiting.push({ frame, resolve: () => resolve(image), reject })), draw: (_, frame) => drawn.push(frame), skip() {} });
   for (const frame of [1, 2, 3, 4]) latest.push(frame);
   waiting.shift().resolve();
   await settle();
@@ -303,10 +303,12 @@ test('解码不堆积：正在解时只留最新一张，坏的跳过', async ()
   assert.deepEqual(drawn, [1]);
 });
 
-test('解码时被顶掉的那几张带着的操作，由画出来的那张交代，按画出来的时刻算', async () => {
+test('解码时被顶掉的、解不开的那几张带着的操作，由画出来的那张交代，按画出来的时刻算；解不开的也说处理过了，不带样本', async () => {
   let now = 0;
-  const meter = new Meter(() => now), waiting = [], told = [];
-  const latest = new Latest({ decode: () => new Promise(resolve => waiting.push(() => resolve({ close() {} }))), draw: (_, frame) => told.push([frame.number, meter.drew(frame)]) });
+  const meter = new Meter(() => now), waiting = [], told = [], sent = [];
+  const receipts = new Receipts({ send: async ({ frame, operations, local }) => { sent.push([frame, operations, local]); }, gone() {}, clock: () => now });
+  const latest = new Latest({ decode: () => new Promise((resolve, reject) => waiting.push(good => good === false ? reject(new Error('坏图')) : resolve({ close() {} }))),
+    draw: (_, frame) => told.push([frame.number, meter.drew(frame)]), skip: ({ number }) => receipts.done(number) });
   const come = (number, first, input, browser) => latest.push({ number, first, input, browser, at: now, quality: 60, scale: 1 });
   for (const seq of [1, 2, 3]) meter.sent(seq, [seq * 10]);
   now = 100;
@@ -322,6 +324,22 @@ test('解码时被顶掉的那几张带着的操作，由画出来的那张交�
   await settle();
   assert.deepEqual(told, [[1, { local: 30, operations: [] }], [4, { local: 50, operations: [140, 130, 120] }]]);
   assert.equal(meter.middle('browser'), 40);
+  // 连着两张解不开，头一张解的时候后一张已经在等，后一张解完了才来下一张。
+  receipts.start();
+  for (const seq of [4, 5, 6]) meter.sent(seq, [now]);
+  come(5, 4, 4, 50);
+  come(6, 5, 5, 60);
+  waiting.shift()(false);
+  await settle();
+  waiting.shift()(false);
+  await settle();
+  now = 170;
+  come(7, 6, 6, 70);
+  now = 180;
+  waiting.shift()();
+  await settle();
+  assert.deepEqual(told.slice(2), [[7, { local: 10, operations: [30, 30, 30] }]]);
+  assert.deepEqual(sent, [[5, [], []], [6, [], []]]);
 });
 
 test('坐标：一比一；电脑版缩到屏幕宽；出了画面按在边上', () => {

@@ -72,6 +72,7 @@ const latest = new Latest({
     place();
     receipts.shown(number, meter.drew(frame));
   },
+  skip: ({ number }) => receipts.done(number),
 });
 function place() {
   if (!drawn) return;

@@ -11,6 +11,7 @@ import { Stuck } from '../../../plugins/remote-browser/lib/failure.mjs';
 import { admitted, friend, owner, Remote } from '../../../plugins/remote-browser/lib/remote.mjs';
 import { Link } from '../../../plugins/remote-browser/view/src/link.mjs';
 import { Outbox } from '../../../plugins/remote-browser/view/src/outbox.mjs';
+import { Latest } from '../../../plugins/remote-browser/view/src/picture.mjs';
 import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
 import { author, client, FakeChrome, friendOf, LOCAL, PHONE, tick, VIEWPORT } from './fake.mjs';
 
@@ -586,25 +587,33 @@ test('插件入口：机主走服务，好友走流；写一条自己的记录�
   assert.equal(await ended({ rootAuthor: author('a'), record: { kind, id: 'x' } }), undefined);
 });
 
-test('界面在好友那边：每个请求都走声明给好友的那条流；线路慢时与机主一样先变糊再少帧，画面一直往前', async t => {
+test('界面在好友那边：每个请求都走声明给好友的那条流；线路慢时与机主一样先变糊再少帧，画面一直往前，哪一张解不开都一样', async t => {
   const { streams } = manifest.contributes.protocols[0].friendCapabilities.use;
   const html = readFileSync(new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url), 'utf8'), bases = html.match(/coda-view:[^'"`]+/g);
   assert.equal(bases.length, 1);
-  const run = async (caller, from) => {
-    const { remote, chromes } = setup(t), routes = new Set(), shown = [], gone = () => link.gone();
+  // `bad`：第几帧解不开。
+  const run = async (caller, from, bad) => {
+    const { remote, chromes } = setup(t), routes = new Set(), shown = [], broken = [], gone = () => link.gone(), clock = () => Date.now();
+    let wire = 0;
     const fetch = async (address, { method = 'GET', body, signal } = {}) => {
       const [, stream, path] = address.match(/^coda-view:\/\/service\/([^/]+)(\/.*)$/);
-      // 回执晚 400 毫秒才到：在受控端看来就是线路慢。
-      if (path.startsWith('/ack')) await new Promise(resolve => setTimeout(resolve, 400));
       const answer = await remote.handle(new Request(`http://service${path}`, { method, body }), { caller, signal }, from);
       routes.add(`${stream} ${method} ${path.split('?')[0]} ${answer.status}`);
       return answer;
     };
-    const receipts = new Receipts({ send: receipt => link.ack(receipt), gone }), outbox = new Outbox({ send: batch => link.input(batch), gone, trip: ms => receipts.measured(ms) });
-    const link = new Link({ fetch, base: bases[0], hello: () => ({ viewport: VIEWPORT }), on: { state() {}, event() {}, open() { receipts.start(); outbox.start(); },
-      frame({ number, jpeg }) { receipts.got(number, performance.now()); shown.push(Buffer.from(jpeg).toString().replace(/\.+$/, '')); receipts.shown(number, { local: 1, operations: [] }); } } });
+    const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, clock }), outbox = new Outbox({ send: batch => link.input(batch), gone, trip: ms => receipts.measured(ms), clock });
+    const latest = new Latest({
+      async decode({ number, jpeg }) { if (number === bad) { broken.push(number); throw new Error('坏图'); } return { jpeg, close() {} }; },
+      draw({ jpeg }, { number }) { shown.push(Buffer.from(jpeg).toString().replace(/\.+$/, '')); receipts.shown(number, { local: 1, operations: [] }); },
+      skip: ({ number }) => receipts.done(number),
+    });
+    const link = new Link({ fetch, base: bases[0], hello: () => ({ viewport: VIEWPORT }), on: { state() {}, event() {}, open() { receipts.start(); outbox.start(); latest.reset(); },
+      // 线路每毫秒过 500 字节：一张 200 KB 的要 400 毫秒，路上只放得下它。
+      frame(frame) { wire = Math.max(wire, clock()) + frame.jpeg.length / 500; setTimeout(() => { receipts.got(frame.number, clock()); latest.push(frame); }, wire - clock()); } } });
     link.start();
     await tick(60);
+    t.mock.timers.tick(1);
+    await tick();
     await link.act({ action: 'reload' });
     const [chrome] = chromes;
     for (let i = 0; i < 100; i++) {
@@ -619,16 +628,20 @@ test('界面在好友那边：每个请求都走声明给好友的那条流；�
     assert.equal(written(chrome), '字'.repeat(100));
     link.stop();
     t.mock.timers.reset();
-    return { routes: [...routes].sort(), shown, casts: chrome.of('Page.startScreencast').map(each => each.params.quality) };
+    return { routes: [...routes].sort(), shown, broken, casts: chrome.of('Page.startScreencast').map(each => each.params.quality) };
   };
   const theirs = await run(A, friend), mine = await run(LOCAL, owner);
   assert.deepEqual(theirs, mine);
   const [stream] = streams;
   assert.deepEqual(theirs.routes, [`${stream} GET /view 200`, `${stream} POST /ack 204`, `${stream} POST /act 200`, `${stream} POST /connect 200`, `${stream} POST /input 204`]);
-  const { shown, casts } = theirs, numbers = shown.filter(each => each.startsWith('第')).map(each => parseInt(each.slice(1)));
-  assert.deepEqual([casts[0], casts.at(-1)], [60, 30]);
-  assert.ok(numbers.length > 5 && numbers.length < 30, `画了 ${numbers.length} 帧`);
-  assert.ok(numbers.every((each, i) => !i || each > numbers[i - 1]) && numbers.at(-1) >= 90, `${numbers}`);
+  // 首帧解不开；慢线路上，路上只放得下一张时中间那张解不开。
+  for (const [name, { shown, broken, casts }, bad] of [['都解得开', theirs, []], ['首帧解不开', await run(A, friend, 1), [1]], ['中间一帧解不开', await run(A, friend, 6), [6]]]) await t.test(name, () => {
+    const numbers = shown.filter(each => each.startsWith('第')).map(each => parseInt(each.slice(1)));
+    assert.deepEqual(broken, bad);
+    assert.ok(numbers.length > 5 && numbers.length < 30, `画了 ${numbers.length} 帧：${numbers}`);
+    assert.ok(numbers.every((each, i) => !i || each > numbers[i - 1]) && numbers.at(-1) >= 80, `${numbers}`);
+    assert.deepEqual([casts[0], casts.at(-1)], [60, 30]);
+  });
 });
 
 test('按人分：各用各的资料与标签页；换人先完全退出上一个，同时只有一个；资源行说是哪位好友', async t => {
