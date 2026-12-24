@@ -8,7 +8,7 @@
 `1.6.0` 在 macOS 上增加引擎自检。插件按平台安装精确锁定的可选依赖。
 
 - `@coda-console/nocturne-darwin-arm64@2.2.0` 内嵌固定版本的纯 `arm64` 客体运行时，不再依赖宿主 `dyld_shared_cache` 在不同 macOS 版本之间的兼容性。
-- `@coda-console/nocturne-linux-x64@2.7.0` 来自 `nocturne@5e90a1d`。
+- `@coda-console/nocturne-linux-x64@2.8.0` 来自 `nocturne@c8781d6`，带工作区变更推送需要的运行器改动。包里虽有 `nocturne cache serve`，但插件暂不拉起，各出借会话用自己进程里的缓存。
 
 每次探测先确认平台包与清单在插件版本根内，校验包版本、清单 SHA-256 和清单内每个文件的位置、大小及 SHA-256，再调用 `nocturne-lend version --json`。只有探测通过、支持 `lend@1`，并通过下面的平台检查时才就绪。平台不支持、缺包或核验失败时，不执行运行器，沙箱记录省略制品位置，资源页显示原因。
 
