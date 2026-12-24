@@ -569,6 +569,8 @@ test('连接：别人在用、对方停止了分享，都停下不重试；一�
 });
 
 test('连接：那台机器离线、插件停用，马上说原因，接着重试，好了自己连上', async t => {
+  // 标题画在 main.mjs 里，这里没有页面，对着拼出来的那一份看。
+  assert.ok((await build()).includes('offline: `${machine} 离线`'));
   const { link, server, wait } = wire(t);
   link.start();
   await settle();
