@@ -980,8 +980,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       if (op.from === store) emit(group);
     },
 
-    async sendText(group, text) {
-      const record = await lock(group, () => signContent(group, 'text', { text })), hash = eventHash(record);
+    async sendText(group, text, parts) {
+      const record = await lock(group, () => signContent(group, 'text', { text, ...(parts ? { parts } : {}) })), hash = eventHash(record);
       pushOut(group, [record]);
       return { id: record.id, hash, cursor: String(await store.localSeq(group, hash)) };
     },

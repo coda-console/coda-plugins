@@ -301,7 +301,10 @@ test('失败附带的未重新生成原因、中断原因只认当前已确认�
   const left = { behaviour: 'disconnect', blocked: 'user' }, stalled = { ...failure, blocked: 'stalled' };
   assert.deepEqual(frame(stalled), ['response_interrupted', 'stalled']);
   assert.deepEqual(frame(left), ['response_interrupted', 'user']);
-  // 没有发送回执、编号不符或原因未知时不采用。
-  for (const [body, ack] of [[stalled, false], [left, false], [{ ...stalled, id: 1 }], [{ ...stalled, blocked: 'private' }], [{ ...left, blocked: 'private' }]])
+  for (const blocked of ['question', 'folded', 'session']) assert.deepEqual(frame({ ...stalled, blocked }), ['response_interrupted', blocked]);
+  // 别的版本的脚本可能带来不认识的原因，退回通用说法，原词不外传。
+  for (const body of [stalled, left]) assert.deepEqual(frame({ ...body, blocked: 'private' }), ['response_interrupted', 'page']);
+  // 没有发送回执、编号不符或没说原因时不采用。
+  for (const [body, ack] of [[stalled, false], [left, false], [{ ...stalled, id: 1 }], [{ ...stalled, blocked: undefined }], [{ ...left, blocked: null }]])
     assert.deepEqual(frame(body, ack), [undefined, undefined]);
 });

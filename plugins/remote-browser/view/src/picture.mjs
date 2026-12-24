@@ -1,13 +1,17 @@
 // 画面：解码不堆积（正在解一张时只留最新的一张等着），与页面坐标到网页坐标的换算。
+// 没画出来的 `old` 头一次带上的操作，由后来的 `frame` 交代。
+const taking = (old, frame) => old?.input ? { ...frame, first: old.first, input: frame.input || old.input, browser: frame.browser || old.browser } : frame;
+
 export class Latest {
-  #decode; #draw; #busy = false; #next = null; #run = 0;
-  // `decode(画面)` → 图；`draw(图, 画面)`。
-  constructor({ decode, draw }) { this.#decode = decode; this.#draw = draw; }
+  #decode; #draw; #skip; #busy = false; #next = null; #failed = null; #run = 0;
+  // `decode(画面)` → 图；`draw(图, 画面)`；`skip(画面)`：这张解不开，不画了。
+  constructor({ decode, draw, skip }) { this.#decode = decode; this.#draw = draw; this.#skip = skip; }
   // 新的一次连接：以前的都不画了。
-  reset() { this.#run++; this.#next = null; }
+  reset() { this.#run++; this.#next = this.#failed = null; }
   push(frame) {
-    // 顶掉还没解的那张：它头一次带上的操作，由这一张交代。
-    this.#next = this.#next?.input ? { ...frame, first: this.#next.first, input: frame.input || this.#next.input, browser: frame.browser || this.#next.browser } : frame;
+    // 顶掉还没解的那张。
+    this.#next = taking(this.#next ?? this.#failed, frame);
+    this.#failed = null;
     if (!this.#busy) this.#work();
   }
   async #work() {
@@ -15,9 +19,15 @@ export class Latest {
     while (this.#next) {
       const frame = this.#next, run = this.#run;
       this.#next = null;
-      // 一张解不开就等下一张。
       const image = await this.#decode(frame).catch(() => null);
-      if (image && run === this.#run) this.#draw(image, frame);
+      if (run === this.#run) {
+        if (image) this.#draw(image, frame);
+        else {
+          // 一张解不开就等下一张。
+          if (this.#next) this.#next = taking(frame, this.#next); else this.#failed = frame;
+          this.#skip(frame);
+        }
+      }
       image?.close();
     }
     this.#busy = false;

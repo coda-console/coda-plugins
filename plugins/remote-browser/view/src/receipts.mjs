@@ -1,4 +1,4 @@
-// 告诉受控端画到了哪一帧（POST /ack）：画出一帧就说，不与输入排队；同时只有一个在途，期间又画出的合成最新的一次。
+// 告诉受控端画到了哪一帧（POST /ack）：画出一帧、或发现它解不开就说，不与输入排队；同时只有一个在途，期间又画出的合成最新的一次。
 // 一起带上各帧收到以后过了多久才说的、量到的各项数字，受控端扣掉页面自己的等待，也靠它们写日志。
 export const RETRY = 400;
 const MOST = 200;          // 一次至多带这么多个操作样本，多的丢掉最早的
@@ -26,9 +26,14 @@ export class Receipts {
   // 画出了第 `number` 帧：收齐到画出用了 `local`；`operations` 是它让哪些操作见了效，各过了多久。
   shown(number, { local, operations }) {
     if (!this.#run) return;
-    this.#shown = number;
     this.#local.push(local);
     this.#operations.push(...operations);
+    this.done(number);
+  }
+  // 第 `number` 帧处理过了；解不开、没画的只说这个，不说受控端就不再发。
+  done(number) {
+    if (!this.#run) return;
+    this.#shown = number;
     this.#flush();
   }
 

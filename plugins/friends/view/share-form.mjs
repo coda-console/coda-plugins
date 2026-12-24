@@ -15,6 +15,8 @@ import * as sessions from './session-adapter.mjs';
 
 const RECOVER_MS = 3000;
 export const TYPE_TEXT = { session: '会话', agent: 'Agent', exec: '远程执行机器', model: '模型' };
+// 统一表单的选择器列的资源类型，也是筛选项的顺序。
+const PICK_TYPES = ['session', 'agent', 'exec', 'model'];
 const MACHINE_KIND = 'remote-exec/machine@1';
 const LABEL_MAX = 120;
 // 仅限目录要先到目标机探测（持有方最长等 30 秒），页面多等一会儿再算没有回应。
@@ -123,6 +125,7 @@ export function writeNote(entry) {
  * 一个资源项：`{ key, type, id, name, sub, holder, holderName, holderHint, why, raw }`；`why` 是不能选的原因。按 `holder`（持有机 ID）分组、`holderName` 作组名，
  * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
  * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器 / 模型）。`set` 的 `hints` 是按类型的空列表说明（筛到这一类却没有时显示）。
+ * `set` 的 `pending` 是还在读的类型：读到的照常列出、可选，没读完的写在列表最上面；筛到的类型还没读完时不说成没有。
  * `onSearch(text, confirmed)`（可省）在每次输入后先调：`confirmed` 是这次是整段粘贴或按了回车（逐字输入为 false）；答 true 表示它已按输入的内容处理
  * （如粘贴的引用选中了条目），不再重画列表。
  */
@@ -132,7 +135,7 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
     onkeydown: e => { if (e.key === 'Enter' && onSearch?.(search.value, true)) e.preventDefault(); } });
   const segs = types ? h('div', { class: 'segs', role: 'tablist', 'aria-label': '资源类型' }) : null;
   const list = h('div', { class: 'pick-groups', role: 'listbox', 'aria-label': label }), notes = h('div', {});
-  let items = null, problem = null, hints = {}, type = 'all', selected = null, frozen = false, failures = [], retry = null;
+  let items = null, problem = null, hints = {}, pending = [], type = 'all', selected = null, frozen = false, failures = [], retry = null;
   // 读不到的来源：哪类资源、哪台机器、原因，醒目写在列表上面，读到的照常可选；给了 retry 就带「重新读取」。
   function drawNotes() {
     fill(notes, failures.length ? h('div', { class: 'warn-box', role: 'alert' }, failures.map(one => h('p', {}, one)),
@@ -151,10 +154,11 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
     if (items === null) return fill(list, h('p', { class: 'empty' }, '正在读取…'));
     const q = search.value.trim().toLowerCase();
     const shown = items.filter(item => (type === 'all' || item.type === type) && (!q || `${item.name} ${item.sub ?? ''} ${item.holderName}`.toLowerCase().includes(q)));
-    if (!shown.length) return fill(list, h('p', { class: 'empty' }, !q && hints[type] ? hints[type] : items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源'));
+    const waiting = pending.filter(one => type === 'all' || type === one), reading = waiting.length ? `正在读取${waiting.map(one => TYPE_TEXT[one]).join('、')}…` : null;
+    if (!shown.length) return fill(list, h('p', { class: 'empty' }, reading ?? (!q && hints[type] ? hints[type] : items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源')));
     const groups = new Map();
     for (const item of shown) { const key = item.holder ?? item.holderName; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); }
-    fill(list, [...groups.values()].map(group => {
+    fill(list, reading ? h('p', { class: 'hint' }, reading) : null, [...groups.values()].map(group => {
       const counts = new Map();
       for (const item of group) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
       return h('section', { class: 'pick-group' }, h('h5', { class: 'pick-head' }, group[0].holderName, h('span', { class: 'count' }, String(group.length))),
@@ -172,7 +176,7 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
   drawList();
   return {
     node: h('div', { class: 'picker' }, search, segs, notes, list),
-    set(next, why = null, notes = {}) { items = next; problem = why; hints = notes; drawList(); },
+    set(next, why = null, notes = {}, unread = []) { items = next; problem = why; hints = notes; pending = unread; drawList(); },
     setType(next) { type = next; drawSegs(); drawList(); },
     select(key) { selected = key; drawList(); },
     /** 清空搜索词。 */
@@ -261,7 +265,7 @@ export function createShareForm(env) {
     // 列出授权的管理机可以没有好友直连。开表时兼作直连入口的，不能在这条连接消失后改走别台。
     if (mode === 'rename') f.requiresDirectGateway = gatewayIds(friend).ids.includes(row.gatewayMachine);
     dialog.heading.textContent = mode === 'restrict' ? '修改范围' : mode === 'rename' ? '修改展示名' : '授予';
-    f.picker = createPicker({ label: '资源', types: ['session', 'agent', 'exec', 'model'], onEdit: edit, onPick: item => pick(item), onSearch: searchRef });
+    f.picker = createPicker({ label: '资源', types: PICK_TYPES, onEdit: edit, onPick: item => pick(item), onSearch: searchRef });
     if (type) f.picker.setType(type);
     f.parts = { who: h('section', { class: 'form-sec' }), res: h('section', { class: 'form-sec' }), cfg: h('section', { class: 'form-sec' }), notice: h('div', { 'aria-live': 'polite' }),
       summary: h('dl', { class: 'facts sum' }), status: h('div', { 'aria-live': 'polite' }), submit: h('button', { class: 'btn', type: 'button', onclick: submit }),
@@ -288,7 +292,7 @@ export function createShareForm(env) {
     f.ref = confirmed ? models.parseRef(text) : null;
     return applyRef();
   }
-  // 应用记下的引用：选中这项服务，带型号的切到「指定型号」并预选它，清空搜索框（点「更换」能换别的、重画也不再选回）。清单还在读时留着，
+  // 应用记下的引用：选中这项服务，带型号的切到「指定型号」并预选它，清空搜索框（点「更换」能换别的、重画也不再选回）。模型清单还在读时留着，
   // 读到后 drawPicker 再对一次；对不上（不在清单里、不能选）的丢掉，照常当搜索词。
   function applyRef() {
     if (!f.ref || f.resource || f.catalog.model === null) return false;
@@ -348,13 +352,13 @@ export function createShareForm(env) {
   // 远程执行授权表交给页面重读核验（env.ensureGrantTables，在读的不重发；读回来页面重画，refresh 跟着重算选择器与提交）：临时读不到、损坏后恢复的，
   // 重开表单、换好友或点「重新读取」就能用回来。
   // 每轮读（打开、换好友、「重新读取」）推进代次 catalogGen，在自己的结果对象里收条目与错误；回来时这张表单已换好友、已重读或已关的，
-  // 成功与失败都丢掉，不写也不画。读不到的按「类型 · 机器：原因」记下，不当作空目录。
+  // 成功与失败都丢掉，不写也不画。四类各读各的，哪类先回来就先画、先能选，一类慢或读不到不拖住别的。读不到的按「类型 · 机器：原因」记下，不当作空目录。
   function load() {
     const mine = f, gen = ++mine.catalogGen, friend = friendNow(), { member } = gatewayOf(friend);
     const catalog = mine.catalog = { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] };
-    const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); drawPicker(); };
+    const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); if (!f.resource) drawPicker(); else if (relabel()) { drawResource(); update(); } };
     const fail = (type, machine, message) => catalog.problems.push(`读不到${machine ? ` ${machine} 上的` : ''}${TYPE_TEXT[type]}：${message}`);
-    sessions.targets(members, ask, coda).then(take(({ targets, problems }) => {
+    sessions.targets(members, coda).then(take(({ targets, problems }) => {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
@@ -397,10 +401,17 @@ export function createShareForm(env) {
   }
   function drawPicker() {
     if (!f || f.resource) return;
-    const loading = f.catalog.session === null || f.catalog.exec === null || f.catalog.agent === null || f.catalog.model === null;
-    f.picker.setFailures(loading ? [] : f.catalog.problems, load);
-    f.picker.set(loading ? null : items(), null, f.catalog.modelHint ? { model: f.catalog.modelHint } : {});
-    if (!loading) applyRef();
+    f.picker.setFailures(f.catalog.problems, load);
+    f.picker.set(items(), null, f.catalog.modelHint ? { model: f.catalog.modelHint } : {}, PICK_TYPES.filter(type => f.catalog[type] === null));
+    applyRef();
+  }
+  // 选好之后别的类别才读到：这时才看出持有机有同名的，选中的资源照选择器补上短尾号，改了给 true（由调用方重画）。
+  // 锁着的时候（写在途、结果待确认）停在提交那一刻的快照，不改；被明确拒绝解锁后由 settle 补一次。
+  function relabel() {
+    const r = f.resource, now = !r || locked() ? null : items().find(item => item.key === r.key);
+    if (!now || now.holderName === r.holderName) return false;
+    Object.assign(r, { holderName: now.holderName, ...(r.type === 'agent' ? { sub: now.sub } : {}) });
+    return true;
   }
 
   // 结构变化才整段重画：对象、资源、配置三段。
@@ -654,6 +665,7 @@ export function createShareForm(env) {
     else if (state === 'failed' && f.resource?.type === 'model' && models.conditionsUnsupported(entry.error)) { f.problem = { text: models.OLD_HOST }; f.entry = null; }
     else if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
+    relabel();
     drawWho(); drawResource(); drawConfig();
     update();
   }

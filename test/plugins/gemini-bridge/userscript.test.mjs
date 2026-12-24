@@ -851,7 +851,28 @@ test('停止按钮已消失仍没有正文时，两分钟后照旧报告没有�
   const start = p.clock();
   await p.until(() => p.events.at(-1)?.behaviour === 'disconnect', 2000);
   assert.ok(p.clock() - start > 120_000 && p.clock() - start < 125_000);
-  assert.match(p.button.textContent, /未检测到本轮回复进展.*结果未确认/);
+  assert.match(p.button.textContent, /未检测到本轮回复进展.*结果未确认.* · 恢复连接请另开一个空白临时对话$/);
+});
+
+test('断开后空白页仍可点击重连，用过的临时对话提示另开', async () => {
+  for (const auto of [undefined, pairing()]) {
+    const p = auto ? await enroll(auto) : page();
+    if (!auto) {
+      p.connect();
+      await p.until(() => p.button.textContent.includes('Bridge active'));
+    }
+    p.connect();
+    assert.equal(p.button.textContent, '已断开 · 点击连接');
+    if (auto) p.toggle(); else p.connect();
+    await p.until(() => p.button.textContent.includes('Bridge active'));
+    p.enqueue('prompt', 1, { text: '合成请求' });
+    p.enqueue('start_completion', 2);
+    await p.until(() => p.sent.length === 1);
+    p.reply('合成回答');
+    await p.until(() => p.events.at(-1)?.behaviour === 'message_completed');
+    p.connect();
+    assert.equal(p.button.textContent, '已断开 · 恢复连接请另开一个空白临时对话');
+  }
 });
 
 test('其他轮次的 409 不能作为本轮取消确认', async () => {

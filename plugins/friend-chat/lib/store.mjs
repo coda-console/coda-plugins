@@ -18,15 +18,20 @@ function cursorOf(name, value) {
   return Number(value);
 }
 
-const view = message => ({
-  id: `${message.author}/${message.id}`,
-  cursor: String(message.localSeq),
-  sender: message.author,
-  text: message.text,
-  ...(message.parts ? { parts: message.parts } : {}),
-  ...(message.about ? { about: message.about } : {}),
-  createdAt: new Date(message.sentAt).toISOString(),
-});
+// 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）。
+const view = accept => message => {
+  const parts = !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
+    ? [{ type: 'text', text: message.text }] : message.parts;
+  return {
+    id: `${message.author}/${message.id}`,
+    cursor: String(message.localSeq),
+    sender: message.author,
+    text: message.text,
+    ...(parts ? { parts } : {}),
+    ...(message.about ? { about: message.about } : {}),
+    createdAt: new Date(message.sentAt).toISOString(),
+  };
+};
 
 const files = async dir => {
   try { return (await readdir(dir)).filter(name => /^[0-9a-f]{24}\.json$/.test(name)); } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
@@ -140,7 +145,7 @@ export function createStore(stateDir, selfRoot) {
     }),
 
     /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序。 */
-    readMessages: (conv, { after, before, limit = 50 } = {}) => serial(async () => {
+    readMessages: (conv, { after, before, limit = 50, accept } = {}) => serial(async () => {
       if (!isConversationId(conv)) throw invalidInput('会话 ID 不合法');
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalidInput('limit 须为 1 到 100 的整数');
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
@@ -150,11 +155,11 @@ export function createStore(stateDir, selfRoot) {
       // localSeq 从 1 连续递增、不删除，所以 localSeq 为 n 的消息就是 messages[n - 1]。
       // 超出字节预算时：after 页裁掉较新的，最新页与 before 页裁掉较旧的，都置 more。
       if (afterSeq !== undefined) {
-        const views = messages.slice(afterSeq, afterSeq + limit).map(view), page = views.slice(0, fitting(views, false));
+        const views = messages.slice(afterSeq, afterSeq + limit).map(view(accept)), page = views.slice(0, fitting(views, false));
         return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: page.length < views.length || afterSeq + limit < count };
       }
       const end = beforeSeq === undefined ? count : Math.min(beforeSeq - 1, count), start = Math.max(0, end - limit);
-      const views = messages.slice(start, end).map(view), page = views.slice(views.length - fitting(views, true));
+      const views = messages.slice(start, end).map(view(accept)), page = views.slice(views.length - fitting(views, true));
       return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: start > 0 || page.length < views.length };
     }),
   };
