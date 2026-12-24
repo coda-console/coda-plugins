@@ -203,6 +203,9 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
       await ask('Page.bringToFront');
       await ask('Emulation.setFocusEmulationEnabled', { enabled: true });
       await ask('Page.navigate', { url: `${base}/as/${as}/view?platform=${platform}` });
+      // 导航有了回应，文档未必载完：等界面脚本跑过再交出去。正在换页时求值会失败，接着等。
+      await until(`视图「${as}」载入`, () => self.run('document.readyState === "complete" && !!document.getElementById("over")')
+        .catch(error => { if (!/context|navigated/i.test(error.message)) throw error; }));
       return self;
     },
   };
