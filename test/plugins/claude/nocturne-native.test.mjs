@@ -27,7 +27,7 @@ async function setup(t, { isolation = 'nocturne', facts = { root: ROOT, loginShe
   // The guest's cwd is no directory here: the fixture keeps its history beside the session instead.
   const sdk = { ...fixture, query: input => fixture.query({ ...input, options: { ...input.options, cwd: directory } }), getSessionInfo: async () => undefined };
   const session = new ClaudeSession({ sdk, isolation, env: { CODA_PLUGIN_STATE: directory, CODA_TOKEN: 'secret', CLAUDE_CODE_SHELL: '/wrong' }, environment: value => ({ ...value }),
-    borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
+    borrowed: { directory, server, isolated: { signal: new AbortController().signal },
       initializeProvider: async name => { handshakes.push(name); return { _meta: { coda: { projectEnvironment: facts } } }; },
       layer: { unready: async (signal, binding) => { probes.push(binding); return unready; }, spawn: () => assert.fail('the fixture starts no process') } } });
   session.connect({ readable: new ReadableStream({ start(controller) { inbox = controller; } }), writable: new WritableStream({ write(m) {
@@ -141,12 +141,14 @@ test('the four modes in Nocturne, each in Claude Code\'s own; the others are ref
   c.query.system('status', { permissionMode: 'bypassPermissions' });
   await c.query.stop(undefined);
   assert.equal(c.session.current.mode, 'default');
-  // One chosen while the session sleeps is what it wakes in.
-  c.session.phase = 'sleeping';
+  // One chosen once its Claude Code has exited is what the next starts in.
+  c.query.close();
+  while (c.session.phase !== 'sleeping') await delay(2, undefined, { signal: t.signal });
   await c.mode('plan');
-  c.session.phase = 'waking';
-  c.session.start({ sessionId: c.sessionId });
-  assert.equal(queries.get(c.sessionId).options.permissionMode, 'plan');
+  assert.equal((await c.request('session/prompt', { sessionId: c.sessionId, prompt: [{ type: 'text', text: 'next' }] })).result.stopReason, 'end_turn');
+  const woken = queries.get(c.sessionId);
+  assert.notEqual(woken, c.query);
+  assert.deepEqual([woken.options.permissionMode, woken.mode], ['plan', 'plan']);
 });
 
 const held = { decisionReasonType: 'safetyCheck', decisionReason: 'synthetic reason' };

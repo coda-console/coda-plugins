@@ -53,6 +53,6 @@
     "mcp.resources": { "steps": [
       {"name": "ListMcpResourcesTool", "args": {"server": "coda"}},
       {"name": "ReadMcpResourceTool", "args": {"server": "coda", "uri": "coda://consistency/probe"}}] },
-    "persist.snapshot-restore": {"unsupported": "Claude 借用走 transparent-stdio，Nocturne 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：每轮冷启动一次 nocturne-lend run，轮末随 CLI 退出，下一轮以 --resume 续上；没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 cross-turn.background 看（借用侧那两轮就是两次冷启动）"}
+    "persist.snapshot-restore": {"unsupported": "Claude 借用走 transparent-stdio，Nocturne 不为它存盘（lend@1 规定 transparent-stdio 不能与 idle-snapshot 同开）：CLI 退出后以 --resume 续上，没有存盘与恢复这一步可比。后台进程能不能跨轮由 cross-turn.background 看"}
   }
 }

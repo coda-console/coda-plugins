@@ -15,7 +15,7 @@ import { join, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { nocturne, readBinding } from './lend.mjs';
-import { GUEST_HOME } from './layer.mjs';
+import { GUEST_HOME, RUN_RENEWED_AFTER_MS } from './layer.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
 import { SandboxHistory, bindingPath } from './linux.mjs';
 import { accountHash, localQuotaId, newProfileDirectory, pendingProfile, quotaWindows } from './limits.mjs';
@@ -171,10 +171,11 @@ export const retryBudget = (env, fallback) => {
 
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
-  // told of the main thread's cache, and of its wakeups' times, is read by. `titleWaitMs`: how long a borrowed session's answer waits
-  // for its title (titles.mjs settleTitle). `isolation`: how this machine lends (policy.mjs lendIsolation).
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed, layout, titleWaitMs = TITLE_WAIT_MS, isolation = givenIsolation(env) }) {
-    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded, titleWaitMs, isolation });
+  // told of the main thread's cache, and of its wakeups' times, is read by, and how long a run on Linux has gone on.
+  // `titleWaitMs`: how long a borrowed session's answer waits for its title (titles.mjs settleTitle). `isolation`: how this
+  // machine lends (policy.mjs lendIsolation).
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now = Date.now, borrowed, layout, titleWaitMs = TITLE_WAIT_MS, isolation = givenIsolation(env) }) {
+    Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded, now, titleWaitMs, isolation });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
@@ -404,9 +405,8 @@ export class ClaudeSession {
       }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
       const at = resume ? { resume } : { sessionId: this.sessionId };
-      if (this.pendingInputs) {
-        await this.startIsolated(at, this.borrowed.isolated.signal);
-      } else this.start(at);
+      if (this.pendingInputs) await this.startIsolated(at, this.borrowed.isolated.signal);
+      else this.start(at);
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
       const account = initialization.account;
@@ -418,7 +418,7 @@ export class ClaudeSession {
         this.credentials = 'missing';
         throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
       }
-      await this.mcpReady(this.borrowed?.isolated?.signal, true);
+      await this.mcpReady(this.borrowed?.isolated?.signal, { opening: true });
       this.models = [...await this.ownModels(initialization.models, account), ...served]; this.commands = initialization.commands ?? [];
       this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       if (this.phase !== 'starting') throw notRunning(this.endReason);
@@ -527,11 +527,14 @@ export class ClaudeSession {
         this.nativeExit = new Promise(resolve => child.once('close', resolve));
         return child;
       } }) } });
-    this.pump = this.consume(this.query);
+    const ended = new AbortController();
+    this.queryEnded = ended.signal;
+    this.pump = this.consume(this.query).then(() => ended.abort(failure('Claude 会话在初始化时结束', -32001)));
   }
   async startIsolated(at, signal) {
+    this.login = await this.borrowed.login?.(this.launch.env, signal);
     signal.throwIfAborted();
-    if (this.phase === 'waking') this.borrowed.isolated.resume();
+    this.startedAt = this.now();
     this.start(at, undefined, signal);
   }
   async initialized() {
@@ -566,7 +569,9 @@ export class ClaudeSession {
   // refused (what the loopback met, `borrowed.trouble`), as soon as it is known and whether or not it was connected before: a
   // request to the SDK cut off by the deadline is no passing failure then either. One not up in time is a passing
   // unavailability, nothing having run: at opening (`opening`) one the host opens again, at a turn an input not accepted.
-  async mcpReady(signal, opening = false) {
+  // `again`: in a query that has run, which keeps what it says of a server, and its tools, as it last met it: each is first
+  // connected anew, which cuts off the calls under way to it.
+  async mcpReady(signal, { opening = false, again = false } = {}) {
     if (!this.required.length) return;
     const deadline = AbortSignal.any([AbortSignal.timeout(retryBudget(this.env, 10_000)), ...signal ? [signal] : []]);
     // What the loopback of another process meets comes in as it meets it, for as long as the servers are waited for (entry.mjs);
@@ -578,11 +583,14 @@ export class ClaudeSession {
     cut.promise.catch(() => {});
     deadline.addEventListener('abort', abort, { once: true });
     if (deadline.aborted) abort();
-    const ended = this.pump.then(() => { throw failure('Claude 会话在初始化时结束', -32001); });
-    ended.catch(() => {});
-    const within = promise => Promise.race([promise, cut.promise, ended]);
+    // The query outlives the check: what is put on it is taken off again.
+    const { queryEnded } = this, end = () => cut.reject(queryEnded.reason);
+    queryEnded.addEventListener('abort', end, { once: true });
+    if (queryEnded.aborted) end();
+    const within = promise => Promise.race([promise, cut.promise]);
     let waiting = this.required.map(name => ({ name, status: 'pending' }));
     try {
+      if (again) await within(Promise.all(this.required.map(name => this.query.reconnectMcpServer(name).catch(() => {}))));
       for (let wait = 100; ; wait = Math.min(wait * 2, 1000)) {
         const statuses = new Map((await within(this.query.mcpServerStatus())).map(server => [server.name, server]));
         waiting = [];
@@ -609,6 +617,7 @@ export class ClaudeSession {
         : { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'not_accepted' } } } });
     } finally {
       deadline.removeEventListener('abort', abort);
+      queryEnded.removeEventListener('abort', end);
       watching.abort();
     }
   }
@@ -623,81 +632,82 @@ export class ClaudeSession {
     const { applied } = await this.query.getSettings();
     return applied.ultracodeAvailable ? applied.ultracode === true : null;
   }
-  // The isolated link owns the ACP connection. Only its native query is replaced.
+  // An isolated session's inputs are given one at a time, to the CLI the last one had; the link says how long that one is kept.
+  // Neither comes before the last turn's title has settled or been given up (settleIsolatedTitle): a turn's title is worked out
+  // apart from the next one's.
   advanceIsolated() {
-    if (this.advanceScheduled || this.transition) return;
-    this.advanceScheduled = true;
-    setImmediate(() => {
-      this.advanceScheduled = false;
-      // Neither the next input nor sleep comes before the last turn's title has settled or been given up (settleIsolatedTitle):
-      // a turn's title is worked out apart from the next one's.
-      if (this.transition || this.prompts.size || this.titling) return;
-      if (this.pendingInputs.length && ['sleeping', 'running'].includes(this.phase)) {
-        this.transition = this.runIsolatedInput().finally(() => this.isolatedTransitionEnded());
-      } else if (this.phase === 'running'
-          && this.matchedResult && this.execution === 'idle'
-          && !this.input.queue.length && !this.steering.size && !this.waits.pending && !this.waits.foreground.size && !this.withdrawals.size
-          && this.borrowed.isolated.settled()) {
-        this.phase = 'parking';
-        this.transition = this.parkIsolated().finally(() => this.isolatedTransitionEnded());
-      }
+    if (this.transition || this.prompts.size || this.titling || !this.pendingInputs.length || !['sleeping', 'running'].includes(this.phase)) return;
+    this.transition = this.runIsolatedInput().finally(() => {
+      this.transition = null;
+      this.advanceIsolated();
     });
   }
-  isolatedTransitionEnded() {
-    this.transition = null;
-    this.advanceIsolated();
-  }
+  // Nothing of the session goes on in its CLI: one that exits then, or is replaced, takes nothing with it.
+  get resting() { return this.phase === 'running' && !this.prompts.size && !this.turning && !this.waits.pending; }
   async runIsolatedInput() {
+    const wake = this.wake = new AbortController();
+    const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
     try {
-      if (this.phase === 'sleeping') {
-        this.phase = 'waking';
-        const wake = this.wake = new AbortController();
-        const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
-        const resume = await this.hasHistory(this.sessionId);
-        signal.throwIfAborted();
-        await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
-        await this.initialized();
-        await this.mcpReady(signal);
-        // Configuration can arrive while the CLI initializes or applies its settings.
-        let setting;
-        do {
-          setting = this.setting;
-          await setting;
-          signal.throwIfAborted();
-          const { model, effort, ultracode } = this.current;
-          await this.query.setModel(model);
-          await this.query.applyFlagSettings({ effortLevel: effort, ...(ultracode !== null && { ultracode }) });
-          if (this.lent) await this.query.setPermissionMode(this.nativeMode());
-        } while (setting !== this.setting);
-        signal.throwIfAborted();
-        this.phase = 'running';
-      } else {
-        let setting;
-        do { setting = this.setting; await setting; } while (setting !== this.setting);
-      }
+      // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
+      // does a run on Linux, whose limit a turn could come up to (layer.mjs).
+      const login = this.resting ? await this.borrowed.login?.(this.launch.env, signal) : this.login;
+      signal.throwIfAborted();
+      await this.configured();
+      const expiring = this.sandbox && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
+      if (this.phase === 'sleeping' || this.resting && (login !== this.login || expiring)) await this.wakeIsolated(signal);
+      else if (this.resting) await this.mcpReady(signal, { again: true });
+      await this.configured();
       if (this.phase === 'running' && this.pendingInputs.length) {
         const { input, resolve, reject } = this.pendingInputs.shift();
-        this.matchedResult = false;
         this.execution = 'running';
         // Its title, worked out as its result came (result), is told before it is answered: within its execution.
         this.sendPrompt(input).then(async answer => { await this.titleWait; resolve(answer); }, reject);
       }
     } catch (error) {
-      if (!this.wake?.signal.aborted && this.phase !== 'closing') {
-        for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
-        // Servers not up in time leave the session asleep (finally), to be woken again for the input sent again.
-        if (this.query && error.data?._meta?.coda?.failure?.kind !== 'service_unavailable') this.end(this.query, error);
-      }
+      // Stopped or closed; or the CLI exited at rest, and what waits is given to another.
+      if (wake.signal.aborted || ['closing', 'sleeping'].includes(this.phase)) return;
+      const { resting } = this;
+      // The CLI itself did not answer: it is exiting, or no use.
+      if (resting && !(error instanceof RequestError)) return await this.sleep();
+      for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
+      // Servers not up in time leave the session asleep, to be woken for the input sent again.
+      if (error.data?._meta?.coda?.failure?.kind === 'service_unavailable') { if (resting) await this.sleep(); }
+      else if (this.query) this.end(this.query, error);
     } finally {
-      if (this.phase === 'waking') await this.parkIsolated();
+      if (this.phase === 'waking') await this.sleep();
       this.wake = null;
     }
   }
-  async parkIsolated() {
-    this.borrowed.isolated.suspend();
+  // Another CLI for the session, once the last is gone: it goes on from the native history, as the session is set now.
+  async wakeIsolated(signal) {
+    this.phase = 'waking';
     await this.retireIsolatedQuery();
-    this.matchedResult = false;
-    this.streams.clear(); this.streamed.clear(); this.tools = new ToolCallCache(); this.early.clear();
+    const resume = await this.hasHistory(this.sessionId);
+    await this.startIsolated(resume ? { resume: this.sessionId } : { sessionId: this.sessionId }, signal);
+    await this.initialized();
+    await this.mcpReady(signal);
+    // Configuration can arrive while the CLI initializes or applies its settings.
+    let setting;
+    do {
+      await this.configured();
+      signal.throwIfAborted();
+      setting = this.setting;
+      const { model, effort, ultracode } = this.current;
+      await this.query.setModel(model);
+      await this.query.applyFlagSettings({ effortLevel: effort, ...(ultracode !== null && { ultracode }) });
+      if (this.lent) await this.query.setPermissionMode(this.nativeMode());
+    } while (setting !== this.setting);
+    signal.throwIfAborted();
+    this.phase = 'running';
+  }
+  // The settings asked for so far applied.
+  async configured() {
+    let setting;
+    do { setting = this.setting; await setting; } while (setting !== this.setting);
+  }
+  // No CLI until the next input.
+  async sleep() {
+    await this.retireIsolatedQuery();
     if (this.phase !== 'closing') this.phase = 'sleeping';
   }
   async retireIsolatedQuery() {
@@ -753,7 +763,7 @@ export class ClaudeSession {
   }
   async applyConfig(configId, value) {
     const live = this.phase === 'running', query = live ? this.query : null;
-    if (!live && !(this.pendingInputs && ['sleeping', 'parking', 'waking'].includes(this.phase))) throw notRunning(this.endReason);
+    if (!live && !(this.pendingInputs && ['sleeping', 'waking'].includes(this.phase))) throw notRunning(this.endReason);
     if (configId === 'mode') {
       if (this.borrowed && !this.lent && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
       if (!(this.lent ? Object.hasOwn(LENT_MODES, value) : MODES.some(mode => mode.id === value))) throw failure('审批模式不可用', -32602);
@@ -786,7 +796,7 @@ export class ClaudeSession {
     const input = promptInput(prompt);
     if (this.probe) throw refused(failure('模型目录探测会话不接受输入', -32600));
     if (this.pendingInputs) {
-      if (!['running', 'parking', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
+      if (!['running', 'sleeping', 'waking'].includes(this.phase)) throw refused(notRunning(this.endReason));
       if (this.pendingInputs.length >= 64) throw refused(failure('等待执行的 Claude 输入过多', -32602));
       return new Promise((resolve, reject) => {
         this.pendingInputs.push({ input, resolve, reject });
@@ -836,10 +846,8 @@ export class ClaudeSession {
       // A turn already done is answered at once as it ended, its title given up.
       for (const wait of this.titleWaits) wait.abort();
       for (const input of this.pendingInputs.splice(0)) input.resolve({ stopReason: 'cancelled' });
-      if (this.phase === 'waking') {
-        this.wake.abort();
-        this.query?.close();
-      }
+      this.wake?.abort();
+      if (this.phase === 'waking') this.query?.close();
       if (this.phase !== 'running' || !this.prompts.size && !this.turning) return;
       for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     }
@@ -924,7 +932,7 @@ export class ClaudeSession {
   // The main loop's state: asking Coda, or in a turn here, it is not idle whatever the SDK last said; else as the SDK says it,
   // and not known before it says, or with no query to say it.
   executionState() {
-    if (this.pendingInputs && ['sleeping', 'parking'].includes(this.phase)) return 'idle';
+    if (this.phase === 'sleeping') return 'idle';
     if (this.phase !== 'running' || this.rerouting) return 'unknown';
     if (this.asking) return 'requires_action';
     if (this.prompts.size || this.compacting || this.turning) return this.execution === 'requires_action' ? 'requires_action' : 'running';
@@ -1009,7 +1017,6 @@ export class ClaudeSession {
     } catch { return fallback; } finally {
       signal?.removeEventListener('abort', withdraw);
       this.withdrawals.delete(withdrawn);
-      if (this.pendingInputs) this.advanceIsolated();
     }
   }
 
@@ -1026,8 +1033,13 @@ export class ClaudeSession {
         catch (failed) { process.stderr.write(`Claude 消息处理失败：${failed.message}\n`); }
       }
     } catch (value) { if (this.phase !== 'closing') error = value; }
-    // The session ends with its query; one it moved off, for another model's, ends with nothing to say.
-    if (query === this.query && !this.wake?.signal.aborted) this.end(query, error);
+    // One the session moved off, or stopped as it was woken in, ends with nothing to say.
+    if (query !== this.query || this.phase === 'waking' && this.wake.signal.aborted) return;
+    // The session ends with its query, but for an isolated one whose CLI was at rest: the next input wakes it in another.
+    if (!this.pendingInputs || !this.resting) return this.end(query, error);
+    process.stderr.write(`Claude 进程在空闲时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
+    this.phase = 'sleeping';
+    for (const wait of this.titleWaits) wait.abort();
   }
   // The session ends with its query: what waits on it is let go, and the entry told unless it was closing.
   end(query, error) {
@@ -1306,7 +1318,6 @@ export class ClaudeSession {
     }
   }
   result(m) {
-    // The isolated query can retire immediately after this result, before the next profile check.
     this.quotaProfile?.flush();
     // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
     const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
@@ -1315,7 +1326,6 @@ export class ClaudeSession {
     // query (Claude's own at 1M on a service's): on a service's model the window is that of the model asked.
     const windows = this.serviceModel ? [m.modelUsage?.[this.served(this.serviceModel).model]] : Object.values(m.modelUsage ?? {});
     const ids = takenIn(m);
-    if (this.pendingInputs && ids.some(id => this.prompts.has(id))) this.matchedResult = true;
     // The compaction Coda asked for (compact) is the turn that names its input. Any other is the session's own, whose cache runs
     // from its last request. Coda is told what is known of that cache (compaction.mjs).
     const compaction = this.compacting && ids.includes(this.compacting.id) ? this.compacting : null;
@@ -1376,8 +1386,8 @@ export class ClaudeSession {
     }
     if (!failed && !cancelled) this.sandbox?.recorded(this.sessionId);
     const titled = this.title?.refresh(!failed && !cancelled);
-    // A borrowed session holds the prompt just answered (runIsolatedInput), the next input and its rest (advanceIsolated) until
-    // the title settles, bounded.
+    // A borrowed session holds the prompt just answered (runIsolatedInput) and the next input (advanceIsolated) until the title
+    // settles, bounded.
     if (this.pendingInputs) this.titleWait = this.settleIsolatedTitle(titled);
   }
   async settleIsolatedTitle(titled) {
@@ -1409,7 +1419,6 @@ export class ClaudeSession {
   async closeIsolated() {
     this.phase = 'closing';
     this.wake?.abort();
-    this.borrowed.isolated.suspend();
     for (const input of this.pendingInputs.splice(0)) input.reject(refused(notRunning()));
     for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     await Promise.all([this.transition, this.retireIsolatedQuery(), this.sandbox?.saving.catch(() => {})]);

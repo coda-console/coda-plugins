@@ -1,11 +1,11 @@
 // A restricted session (borrowed or packaged) never runs a turn without the MCP servers it is given: they are waited for and
-// connected again within a budget after every start of its query (opening, waking, moving to another model's), and the
-// loopback tries the controller again for the requests that start them.
+// connected again within a budget after every start of its query (opening, waking, moving to another model's) and before each
+// later turn an isolated session runs in the same one, and the loopback tries the controller again for the requests that start them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import { createServer } from 'node:http';
 import { registerHooks } from 'node:module';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -124,7 +124,7 @@ test('an ordinary session, a catalog probe and a borrowed catalog session are no
     [{ environment: value => ({ ...value }) }, { mcpServers: stdio }],
     [{ borrowed: borrowed(await scratch(t)) }, { _meta: { coda: { probe: true, friendMcpNames: ['coda'] } } }],
     [{ env: { ...env(100), CODA_AGENT_POLICY: 'packaged' }, environment: value => ({ ...value }) }, { mcpServers: stdio, _meta: { coda: { probe: true } } }],
-    [{ borrowed: { directory: await scratch(t), isolated: { signal: new AbortController().signal, suspend() {} } } }, {}],
+    [{ borrowed: { directory: await scratch(t), isolated: { signal: new AbortController().signal } } }, {}],
   ]) {
     const { sdk, launches } = planned([failing]);
     const opened = session(t, { sdk, env: env(100), ...options });
@@ -154,31 +154,108 @@ test('a probe of a borrowed or packaged session, its servers never checked, is g
   }
 });
 
-test('waking an isolated session connects its servers first, and one not up in time refuses the input and sleeps again', async t => {
-  const directory = await scratch(t);
-  const plans = [undefined,
-    query => listed(query, { coda: query.reconnects?.includes('coda') ? 'connected' : 'failed' }),
-    query => listed(query, { coda: 'failed', controller: 'pending' })];
-  const { sdk, launches } = planned(plans);
+// An isolated session whose queries take `plans`, opened.
+async function resting(t, plans) {
+  const directory = await scratch(t), { sdk, launches } = planned(plans);
   let ends = 0;
   const opened = session(t, { sdk, env: env(400), onEnded: () => ends++,
-    borrowed: borrowed(directory, { isolated: { signal: new AbortController().signal, resume() {}, suspend() {}, settled: () => true } }) });
+    borrowed: borrowed(directory, { isolated: { signal: new AbortController().signal } }) });
   await opened.open({ cwd: directory, ...friendMcp });
-  const turn = text => opened.prompt({ prompt: [{ type: 'text', text }] });
+  return { opened, launches, ends: () => ends, turn: text => opened.prompt({ prompt: [{ type: 'text', text }] }) };
+}
+const notUp = answer => assert.rejects(answer, error => assert.deepEqual(error.data, unavailableAtTurn) === undefined);
+
+test('waking an isolated session connects its servers first, and one not up in time refuses the input and sleeps again', async t => {
+  const { opened, launches, ends, turn } = await resting(t, [undefined,
+    query => listed(query, { coda: query.reconnects?.includes('coda') ? 'connected' : 'failed' }),
+    query => listed(query, { coda: 'failed', controller: 'pending' })]);
+  // Its CLI exits while nothing runs.
+  const exits = query => { query.close(); return until(() => opened.phase === 'sleeping'); };
   assert.equal((await turn('first')).stopReason, 'end_turn');
-  await until(() => opened.phase === 'sleeping');
+  await exits(launches[0]);
   // Failed at first, connected again: the turn runs.
   assert.equal((await turn('second')).stopReason, 'end_turn');
   assert.deepEqual(launches[1].reconnects, ['coda']);
-  await until(() => opened.phase === 'sleeping');
+  await exits(launches[1]);
   // Never up: nothing is sent, the input is not accepted, and the session sleeps to be woken again.
-  await assert.rejects(turn('third'), error => assert.deepEqual(error.data, unavailableAtTurn) === undefined);
+  await notUp(turn('third'));
   await until(() => opened.phase === 'sleeping');
   assert.equal(launches[2].received.length, 0);
   assert.equal(launches[2].closed, true);
-  assert.equal(ends, 0);
+  assert.equal(ends(), 0);
   assert.equal((await turn('fourth')).stopReason, 'end_turn');
   assert.equal(launches.length, 4);
+});
+
+test('a later turn in the same isolated CLI connects every server anew first, whatever it says of them, and one not up refuses the input', async t => {
+  // As Claude Code does: a server it met before is said connected, though it is gone, until it is connected again.
+  let down = false;
+  const { opened, launches, ends, turn } = await resting(t, [query => listed(query, { coda: down && query.reconnects?.length ? 'failed' : 'connected' })]);
+  const [query] = launches;
+  assert.equal((await turn('first')).stopReason, 'end_turn');
+  query.reconnects = [];
+  assert.equal((await turn('second')).stopReason, 'end_turn');
+  assert.deepEqual(query.reconnects.sort(), servers(query).sort());
+  assert.equal(launches.length, 1);
+  query.reconnects = [];
+  down = true;
+  await notUp(turn('third'));
+  assert.equal(query.received.length, 2);
+  assert.ok(query.reconnects.length > servers(query).length);
+  // Sent again once they are back, it runs.
+  assert.equal((await turn('third')).stopReason, 'end_turn');
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].options.resume, opened.sessionId);
+  assert.equal(ends(), 0);
+});
+
+test('a call a background task has under way is left alone by the next input, and no server it cannot check holds that one up', async t => {
+  const { opened, launches, ends, turn } = await resting(t, [undefined]), [query] = launches;
+  assert.equal((await turn('first')).stopReason, 'end_turn');
+  query.system('task_started', { task_id: 'call', task_type: 'mcp_task', is_backgrounded: true });
+  await until(() => opened.waits.pending);
+  // As Claude Code does: a server connected anew cuts off the calls under way to it.
+  const call = Promise.withResolvers(), reconnect = query.reconnectMcpServer;
+  query.reconnectMcpServer = async name => { call.reject(new Error('MCP server connection closed before the tool call was answered')); return reconnect.call(query, name); };
+  query.reconnects = [];
+  query.mcpStatus = async () => listed(query, { coda: 'failed' });
+  assert.equal((await turn('second')).stopReason, 'end_turn');
+  assert.deepEqual(query.reconnects, []);
+  call.resolve('answered');
+  assert.equal(await call.promise, 'answered');
+  // With it done, they are connected anew before the next again.
+  query.mcpStatus = null;
+  query.system('task_notification', { task_id: 'call', status: 'completed' });
+  query.system('session_state_changed', { state: 'idle' });
+  await until(() => !opened.waits.pending);
+  assert.equal((await turn('third')).stopReason, 'end_turn');
+  assert.deepEqual(query.reconnects.sort(), servers(query).sort());
+  assert.equal(launches.length, 1);
+  assert.equal(ends(), 0);
+});
+
+test('checking the servers before each turn leaves nothing on what lasts as long as the query or the session', async t => {
+  const { opened, launches, turn } = await resting(t, [undefined]);
+  const lasting = [opened.queryEnded, opened.lifetime.signal, opened.borrowed.isolated.signal];
+  let hung = 0;
+  const { pump } = opened, then = pump.then;
+  pump.then = function (...args) { hung++; return then.apply(this, args); };
+  const left = () => lasting.map(signal => getEventListeners(signal, 'abort').length);
+  const before = left();
+  for (let i = 0; i < 20; i++) assert.equal((await turn(`turn ${i}`)).stopReason, 'end_turn');
+  assert.deepEqual(left(), before);
+  assert.equal(hung, 0);
+  assert.equal(launches.length, 1);
+});
+
+test('an isolated CLI that no longer answers as its servers are asked of is replaced, and the input runs', async t => {
+  const { launches, ends, turn } = await resting(t, [undefined]);
+  assert.equal((await turn('first')).stopReason, 'end_turn');
+  launches[0].mcpServerStatus = launches[0].reconnectMcpServer = async () => { throw new Error('Query closed before response received'); };
+  assert.equal((await turn('second')).stopReason, 'end_turn');
+  assert.equal(launches[0].received.length, 1);
+  assert.equal(launches.length, 2);
+  assert.equal(ends(), 0);
 });
 
 // A packaged session opened on Claude's own models, with a model service's to move to; its queries take `plans`.
@@ -276,7 +353,7 @@ async function isolated(t, forward, plans = []) {
   const stop = new AbortController();
   const { sdk, launches } = planned(plans);
   globalThis.claudeSdk = sdk;
-  const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true, forward }, directory);
+  const native = await openIsolated({ directory, signal: stop.signal, stop, forward }, directory);
   t.after(async () => { stop.abort(); await native.done; });
   const answers = (async function* () { for await (const message of native.output) yield message; })();
   const request = async (method, params) => {
@@ -410,7 +487,7 @@ test('a Friends stream\'s launcher answers as the refusal it met what its entry,
   assert.deepEqual(unavailable.error.data, unavailableAtOpening);
 });
 
-test('a woken isolated session whose servers need a sign-in, are disabled or are refused by the controller answers the prompt with why before its link ends', async t => {
+for (const woken of [true, false]) test(`${woken ? 'a woken isolated session' : 'an isolated session in the same CLI'} whose servers need a sign-in, are disabled or are refused by the controller answers the prompt with why before its link ends`, async t => {
   for (const [title, plan, message] of [
     ['needs-auth', query => listed(query, { coda: 'needs-auth' }), 'MCP 服务 coda 需要登录授权'],
     ['disabled', query => listed(query, { coda: 'disabled' }), 'MCP 服务 coda 已被停用'],
@@ -423,9 +500,10 @@ test('a woken isolated session whose servers need a sign-in, are disabled or are
   ]) {
     const directory = await scratch(t);
     const stop = new AbortController();
-    const { sdk, launches } = planned([undefined, plan]);
+    let first = !woken;
+    const { sdk, launches } = planned(woken ? [undefined, plan] : [query => first ? listed(query) : plan(query)]);
     globalThis.claudeSdk = sdk;
-    const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
+    const native = await openIsolated({ directory, signal: stop.signal, stop,
       forward: async () => ({ status: 200, headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32601, message: '无权使用' } }) }) }, directory);
     t.after(async () => { stop.abort(); await native.done; });
@@ -441,12 +519,13 @@ test('a woken isolated session whose servers need a sign-in, are disabled or are
     };
     const { result: { sessionId } } = await request('open', 'session/new', { cwd: '/project', ...friendMcp });
     assert.equal((await request('first', 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'first' }] })).result.stopReason, 'end_turn');
-    // Asleep: its query is closed.
-    await until(() => launches[0].closed);
-    const { error } = await request('wake', 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'second' }] });
+    first = false;
+    if (woken) launches[0].close();
+    const { error } = await request('next', 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'second' }] });
     assert.equal(error.message, message, title);
     assert.notEqual(error.data?._meta?.coda?.failure?.kind, 'service_unavailable', title);
-    assert.equal(launches[1].received.length, 0);
+    assert.equal(launches.length, woken ? 2 : 1);
+    assert.equal(launches.at(-1).received.length, woken ? 0 : 1);
     // The link then ends of itself.
     for (;;) if ((await native.output.next()).done) break;
     assert.equal(stop.signal.aborted, true);
