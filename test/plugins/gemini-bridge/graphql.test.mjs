@@ -6,6 +6,7 @@ import { extract } from './stream-fixture.mjs';
 const graphqlParser = extract('graphqlParser', {});
 const createCapture = extract('createCapture', { Date, maxStream: 1e7, maxText: 512 * 1024, graphqlParser,
   streamParser: extract('streamParser', { TextDecoder }) });
+const googleVerdict = extract('googleVerdict', {});
 const rounds = [round(1), round(2)];
 const [seven, rich] = rounds;
 const claimOf = ({ start }) => ({ subscription: start.subscriptionId, turn: start.clientTurnId });
@@ -129,8 +130,114 @@ for (const [name, reason, detail, pieces, options] of [
   const { heardAt, ...choice } = item.choose();
   assert.deepEqual(choice, { source: 'dom', reason, detail });
   const { completed, errorCode } = item.summary();
-  assert.ok(reason === 'incomplete' || reason === 'rich_content' || !completed);
+  assert.ok(['incomplete', 'rich_content', 'error_code'].includes(reason) || !completed);
   assert.equal(errorCode, undefined);
+});
+
+// 以下错误帧都是在真实采样上改出来的合成帧，不是真实错误样本，字段位置和含义取自页面代码。
+const status = value => ({ __sm__: { status: [[value]] } });
+const read = (change, tail) => {
+  const { errors, matched } = capture([rework(seven.response, change, tail)]).summary();
+  return { errors: plain(errors), matched };
+};
+const last = change => (payload, i) => { if (i === 5) change(payload, payload.data.generate); return i < 6; };
+const generated = error => last((_, generate) => Object.assign(generate, { phase: 'FAILED', error }));
+const refused = extensions => last(payload => { payload.errors = [{ message: '合成', extensions }]; });
+const bardInfo = code => [{ '@type': 'type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', code }];
+
+test('合成错误帧：各层错误码分开记，写法统一，不合并成一个数字', () => {
+  const quota = { reason: 'X', domain: 'assistant.boq.bard.application.BardErrorCode', '@type': 'type.googleapis.com/google.rpc.ErrorInfo' };
+  for (const [change, tail, expected] of [
+    [generated({ code: 14, bardErrorCode: 1014, message: '合成' }), [], [{ layer: 'generate', codes: ['UNAVAILABLE'], bardErrorCodes: [1014] }]],
+    [generated({ code: 'unavailable', bardErrorCode: 1000 }), [], [{ layer: 'generate', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+    [generated({ code: null, bardErrorCode: '1037' }), [], [{ layer: 'generate', codes: [], bardErrorCodes: [1037] }]],
+    [generated({ message: '合成' }), [], [{ layer: 'generate', codes: [], bardErrorCodes: [] }]],
+    [refused({ status: 'UNAVAILABLE' }), [], [{ layer: 'graphql', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+    [refused({ status: { code: 8, details: bardInfo('USER_OUT_OF_QUERIES_QUOTA') } }), [],
+      [{ layer: 'graphql', codes: ['RESOURCE_EXHAUSTED'], bardErrorCodes: ['USER_OUT_OF_QUERIES_QUOTA'] }]],
+    [refused({ status: { status: 'INTERNAL', details: [{ ...quota, metadata: { bard_error_code: '1060' } }] } }), [],
+      [{ layer: 'graphql', codes: ['INTERNAL'], bardErrorCodes: [1060, 'X'] }]],
+    [() => {}, [status({ error: { code: 14, status: 'UNAVAILABLE', details: bardInfo(1155) } })],
+      [{ layer: 'channel', codes: ['UNAVAILABLE'], bardErrorCodes: [1155], late: true }]],
+    [last(() => {}), [status([14, '合成'])], [{ layer: 'channel', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+    [last(() => {}), [status([14, '合成', [['type', '字节']]])], [{ layer: 'channel', codes: ['UNAVAILABLE'], bardErrorCodes: ['UNDECODED'] }]],
+    [last(() => {}), [status([0]), status([]), status({ error: { code: 0 } }), status({ error: { status: 'OK' } })], []],
+    // 同一处有几个值就记几个，互相矛盾的也留着。
+    [last(() => {}), [status({ error: { code: 14, status: 'INTERNAL', details: [...bardInfo(1014), ...bardInfo(1037)] } })],
+      [{ layer: 'channel', codes: ['UNAVAILABLE', 'INTERNAL'], bardErrorCodes: [1014, 1037] }]],
+    [last(() => {}), [status({ error: { code: 0, status: 'UNAVAILABLE' } })], [{ layer: 'channel', codes: ['OK', 'UNAVAILABLE'], bardErrorCodes: [] }]],
+    [refused({ code: 1037, bardErrorCode: 1014, status: { code: 14, status: 'INTERNAL', details: bardInfo(1060) } }), [],
+      [{ layer: 'graphql', codes: ['UNAVAILABLE', 'INTERNAL', 1037], bardErrorCodes: [1060, 1014] }]],
+    // 几层各报各的，重复的只记一次。
+    [last((payload, generate) => {
+      payload.errors = [{ extensions: { status: 'INTERNAL' } }, { extensions: { status: 'INTERNAL' } }];
+      generate.error = { code: 14 };
+    }), [status([13])], [{ layer: 'graphql', codes: ['INTERNAL'], bardErrorCodes: [] }, { layer: 'generate', codes: ['UNAVAILABLE'], bardErrorCodes: [] }, { layer: 'channel', codes: ['INTERNAL'], bardErrorCodes: [] }]],
+  ]) assert.deepEqual(read(change, tail), { errors: expected, matched: true });
+});
+
+test('合成错误帧：别的订阅的错误不记，别的轮次的错误按归属不明处理，也不记', () => {
+  const event = generate => ({ event: { payloadJson: JSON.stringify({ data: { generate }, errors: [{ extensions: { status: 'UNAVAILABLE' } }] }) } });
+  const other = event({ clientTurnId: '别的轮次', error: { code: 14, bardErrorCode: 1037 } });
+  assert.deepEqual(read(last(() => {}), [{ subscriptionId: 'T', ...other }]).errors, []);
+  const item = capture([rework(seven.response, last(() => {}), [other])]).summary();
+  assert.deepEqual([item.status, item.reason, plain(item.errors)], ['ambiguous', 'other_turn', []]);
+  // 只有不带轮次编号的报错时，不能证明本轮已送达。
+  assert.equal(capture([rework(seven.response, () => false, [event({ error: { code: 14 } })])]).summary().matched, undefined);
+});
+
+test('新传输的错误映射：临时故障、禁止重试和未确认', () => {
+  const list = value => [value ?? []].flat();
+  const verdict = (...errors) => googleVerdict(errors.map(([codes, bardErrorCodes, late]) => ({ codes: list(codes), bardErrorCodes: list(bardErrorCodes), late })));
+  for (const [expected, ...cases] of [
+    [undefined, []],
+    ['temporary', [['UNAVAILABLE']], [['DEADLINE_EXCEEDED']], [[undefined, 1014]], [[undefined, 1004]], [['UNAVAILABLE', 1014]], [['UNAVAILABLE'], ['DEADLINE_EXCEEDED']]],
+    ['thinking', [['RESOURCE_EXHAUSTED', 1037]], [[undefined, 'USER_OUT_OF_THINKING_PROMPT_QUOTA']], [['UNAVAILABLE'], ['UNAVAILABLE', 1037]], [['INTERNAL', 1037], ['UNAVAILABLE']],
+      [[undefined, 1037], [undefined, 1060]], [['INTERNAL', 1037, true]]],
+    ['quota', [[undefined, 1030]], [[undefined, 'USER_OUT_OF_QUERIES_QUOTA']]],
+    ['storage', [[undefined, 1031]]],
+    ['mode', [['INVALID_ARGUMENT', 1050]], [[undefined, 'MISMATCHED_BARD_MODE']]],
+    ['region', [['FAILED_PRECONDITION', 1060]], [[undefined, 'NOT_AVAILABLE_IN_LOCATION']]],
+    ['account', [[undefined, 1033]], [[undefined, 1061]], [[undefined, 'REQUIRES_ACTIVITY_ON']]],
+    // 与对象自带属性同名的未知码也不能认成临时故障。
+    ['unconfirmed', [[undefined, 'constructor']], [['UNAVAILABLE', 'toString']]],
+    // 1052 在页面代码里没有。1013 只是通用 INTERNAL。1155 是过载，页面自己也不重试。
+    ['unconfirmed', [[undefined, 1052]], [['INTERNAL']], [['INTERNAL', 1013]], [[undefined, 1013]], [['UNAVAILABLE', 1155]], [['UNAVAILABLE', 'UNDECODED']], [[]],
+      [['INTERNAL'], ['UNAVAILABLE']], [['UNAVAILABLE'], ['INTERNAL']], [['CANCELLED']], [['UNKNOWN']], [['ABORTED']], [['RESOURCE_EXHAUSTED']], [['UNAUTHENTICATED']]],
+    // 同一条错误里有几个值：有禁止码就按最先出现的，否则只要不是同一种临时故障就不确认。
+    ['thinking', [[['UNAVAILABLE', 'INTERNAL'], [1014, 1037]]], [[undefined, [1037, 1060]]]],
+    ['unconfirmed', [[['UNAVAILABLE', 'INTERNAL']]], [[['OK', 'UNAVAILABLE']]], [['UNAVAILABLE', [1014, 1155]]], [['UNAVAILABLE', 1004]]],
+    [undefined, [['INTERNAL', 1013, true]], [['UNAVAILABLE', undefined, true]]],
+  ]) for (const errors of cases) assert.equal(verdict(...errors), expected, JSON.stringify(errors));
+});
+
+test('合成错误帧：错误原因和捕获是否完整分开记，收到订阅结束、没有半帧和缺口才算收完整', () => {
+  const temporary = generated({ code: 14 });
+  const banned = status({ error: { code: 8, details: bardInfo(1037) } }), done = { complete: {} };
+  const whole = rework(seven.response, temporary, [done]);
+  const more = rework(seven.response, temporary, [done, banned]), half = more.slice(0, -20);
+  const frames = text => text.split(/(?=\b\d+\n\[\[)/);
+  const again = [ok, { type: 'chunk', data: frames(more).at(-1) }];
+  for (const [name, pieces, after, expected, verdict = 'temporary'] of [
+    ['收完整', [whole], [], ['truncated', 'not_completed', true]],
+    ['没有结束', [rework(seven.response, temporary, [])], [], ['truncated', 'still_open', false]],
+    ['没有结束，下行已断', [rework(seven.response, temporary, [])], [end('eof')], ['truncated', 'not_completed', false]],
+    ['结束后断在半帧', [half], [end('eof')], ['truncated', 'partial_frame', false]],
+    ['结束后还有半帧', [half], [], ['truncated', 'still_open', false]],
+    ['半帧补齐', [half, more.slice(-20)], [], ['truncated', 'not_completed', true], 'thinking'],
+    ['半帧丢在重连里', [half], [end('error'), ok], ['truncated', 'still_open', false]],
+    ['重连补发了半帧', [half], [end('error'), ...again], ['truncated', 'not_completed', true], 'thinking'],
+    ['中间少一个数组', [frames(whole).toSpliced(3, 1).join('')], [], ['truncated', 'not_completed', false]],
+    ['中间有一条事件读不懂', [rework(seven.response, temporary, [{ event: { payloadJson: '{"data":{"unknownResult":{}}}' } }, done])], [], ['unparsable', 'payload', false]],
+    ['中间有一条只带 errors 的事件', [rework(seven.response, temporary, [{ event: { payloadJson: '{"data":null,"errors":[{"extensions":{"status":"UNAVAILABLE"}}]}' } }, done])], [],
+      ['truncated', 'not_completed', true]],
+    ['后面读不懂', [frames(whole).slice(0, -1).join('') + 'abc'], [], ['unparsable', 'length', false]],
+  ]) {
+    const item = capture(pieces, { after }), { status, reason, settled, failure, errors } = item.summary();
+    assert.deepEqual([status, reason, settled], expected, name);
+    assert.deepEqual([failure, googleVerdict(errors)], ['generate_error', verdict], name);
+    assert.deepEqual(plain(item.choose()), { source: 'dom', reason: 'error_code', detail: failure }, name);
+  }
 });
 
 test('原始帧超过上限时留最近的，每轮读取量仍受同一上限', () => {

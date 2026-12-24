@@ -9,11 +9,15 @@ const object = shape => value => value && typeof value === 'object' ? shaped(sha
 
 const dom = object({ model: text, temporary: flag, generating: flag, latest: number, count: number,
   nodes: list(object({ role: text, tag: text, label: text, testId: text, status: text, children: list(text) })) });
+// 新传输各层的错误码，编号或名称。
+const codes = list(value => number(value) ?? text(value));
+const errors = list(object({ layer: text, codes, bardErrorCodes: codes, late: flag }));
 const state = object({ paired: flag, generating: flag, status: text, done: flag, failed: flag });
 const network = object({ status: text, reason: text, requests: number, via: text, http: number, errorCode: number,
   cid: text, rid: text, rcid: text, candidates: number, completed: flag, end: text, bytes: number, ms: number,
   truncated: flag, text, thoughts: text, fragment: text,
-  transport: text, claim: object({ subscription: text, turn: text }), frames: text });
+  transport: text, claim: object({ subscription: text, turn: text }), matched: flag,
+  failure: text, errors, settled: flag, frames: text });
 const delivery = object({ source: text, reason: text, detail: text });
 const buttons = list(object({ label: text, testId: text, popup: text, enabled: flag, matched: flag, within: text }));
 const scene = { version: text, answer: text, network, dom, delivery, uploads: number };
@@ -23,7 +27,7 @@ const sent = { command: text, tab: text, generation: number };
 const pageStages = {
   send: scene, answer: { ...scene, state }, complete: scene, cancel: scene,
   disconnect: { ...scene, text }, error: { ...scene, text, layer: text, during: text },
-  regenerate: { ...scene, step: text, basis: text, errorCode: number, blocked: text, buttons },
+  regenerate: { ...scene, step: text, basis: text, errorCode: number, errors, blocked: text, buttons },
 };
 // 模块入口还收网关和模块自己的事件。
 const stages = {

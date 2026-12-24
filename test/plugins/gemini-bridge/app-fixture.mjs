@@ -18,6 +18,7 @@ import { source } from './stream-fixture.mjs';
 
 const origin = 'https://gemini.google.com';
 const endpoint = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate';
+const channelHost = 'geminiweb-pa.clients6.google.com';
 const tools = [{ type: 'function', function: { name: 'lookup', parameters: {
   type: 'object', properties: { slot: { type: 'string' } }, required: ['slot'], additionalProperties: false } } }];
 export const order = (id, call = '{"name":"lookup","arguments":{"slot":"sample"}}') => '{"pi_request":"' + id + '","calls":[' + call + ']}';
@@ -36,7 +37,7 @@ export async function launch(t, gemini, respond) {
   return async function open(options) {
     const root = await mkdtemp(join(dir, 'state-'));
     const box = blackbox(root), turns = new Turns(event => box.add(event.turn, event));
-    const pending = new Map(), streams = new Map(), replies = [];
+    const pending = new Map(), streams = new Map(), downlinks = new Map(), replies = [];
     let outbox = [], id = 0, busy = false, page, session, finish;
     const bridge = { tab: () => page, busy: () => busy, take: () => turns.take(outbox.splice(0)),
       touch(next, claim) { page = next; if (claim) Object.assign(page, { registration: {}, generation: 1 }); } };
@@ -117,8 +118,19 @@ export async function launch(t, gemini, respond) {
       streams.set(key, body);
       return { key, ...view };
     });
-    await context.route('**/*', route => {
-      const { host, pathname } = new URL(route.request().url());
+    // 新传输的下行 GET 先挂起，等同一通道的 start 带来回答的 key 才应答。
+    const channel = async (request, sid) => {
+      if (request.method() === 'GET') return new Promise(resolve => downlinks.set(sid, resolve));
+      const { start } = JSON.parse(new URLSearchParams(request.postData()).get('req0___data__'));
+      downlinks.get(sid)(streams.get(start.persistedQueryId));
+      return '10\n[1,2,7]';
+    };
+    await context.route('**/*', async route => {
+      const { host, pathname, searchParams } = new URL(route.request().url());
+      if (host === channelHost) {
+        const body = await channel(route.request(), searchParams.get('SID'));
+        return route.fulfill({ status: body.http ?? 200, headers: { 'access-control-allow-origin': origin }, contentType: 'text/plain; charset=utf-8', body: body.http ? '' : body });
+      }
       if (host === 'content-push.googleapis.com') return route.fulfill({ headers: { 'access-control-allow-origin': '*' }, body: '' });
       if (pathname === endpoint && streams.get(route.request().postData()) === undefined) return route.abort();
       if (pathname === endpoint) return route.fulfill({ contentType: 'application/json; charset=utf-8', body: streams.get(route.request().postData()) });
@@ -127,7 +139,7 @@ export async function launch(t, gemini, respond) {
         <button aria-label="关闭临时对话">临时对话</button><button id="new" aria-label="新建对话"></button><main></main>
         <form><rich-textarea><div contenteditable="true" style="white-space:pre-wrap"></div></rich-textarea>
         <button type="button" aria-label="已选模型：Neon 高"></button><button type="button" aria-label="发送消息" id="send"></button></form>
-        <script>window.endpoint = ${JSON.stringify(endpoint)}; (${gemini})(${JSON.stringify(options)})</script>` });
+        <script>window.endpoint = ${JSON.stringify(endpoint)}; window.channel = 'https://${channelHost}/v1/executeGraphqlStream?VER=8&SID='; (${gemini})(${JSON.stringify(options)})</script>` });
     });
     await context.addInitScript(`(() => {
       const unsafeWindow = window, GM_info = { script: { version: 'test' } };

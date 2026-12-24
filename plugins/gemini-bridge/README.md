@@ -78,9 +78,9 @@
 ### Google 端报错时重新生成一次
 
 - **怎么恢复。** 只点本轮回答下面网页自带的「重试」或「重新生成」按钮，点一次。不重发原题、附件或工具结果，工具不会再执行。网页自己是否重传 TXT，看运行记录里的上传次数。可能多消耗一次生成额度。
-- **什么情况算失败。** 网页持续标错、只有独立英文错误（按上文的时限排除短暂报错），或网络响应带错误码 1013（临时故障）。回答已带完成标记后才出现的 1013 不算。只有错误码、网页还没显示按钮时，最多等 5 秒。
+- **什么情况算失败。** 网页持续标错、只有独立英文错误（按上文的时限排除短暂报错），或网络响应带错误码 1013（临时故障）。回答已带完成标记后才出现的 1013 不算。只有错误码、网页还没显示按钮时，最多等 5 秒。[新传输](#新传输的错误码)的临时故障要等网页也标错才算，响应没收完整时也最多等 5 秒。
 - **全部满足才点。** 有发送回执，网络响应唯一对应本轮且 HTTP 为 200；标签页、账号、会话和模型档位没变（网页自行退回「自动」也算变了）；没有弹窗、登录或同意提示；网页没在生成；本轮回答内恰好一个可用的按钮；还没有正文或工具请求交给 Pi。点击前先向网关确认本轮未取消、未结束，再从头核对一遍。工具结果轮和 TXT 轮同样适用。
-- **不恢复，直接停。** 错误码为 1037（额度用完）、1050（模型与历史不一致）、1052（协议过时）或 1060（IP 临时受限），无法确认送达，本人取消或手动操作（包括在本轮点了停止或重试按钮，点击前会再查一次），页面或账号有变，按钮找不到或不止一个，以及已经交付。Pi 的提示写明原因，工具已执行时提醒不要重复执行。属于本轮的响应里只要出现过这四个错误码，就以它为原因停止，不再交付。随后出现 1013、无法解析的内容、网页标错或看似正常的正文，都不改变结果。响应归属有歧义或属于别的会话时，里面的错误码一律不用。对不上的错误码不猜含义。[新传输](#新传输)的错误码还没有对应到恢复策略，走它的轮次一律不点，网页标错时直接停。
+- **不恢复，直接停。** `StreamGenerate` 的错误码为 1037（额度用完）、1050（模型与历史不一致）、1052（协议过时）或 1060（IP 临时受限），无法确认送达，本人取消或手动操作（包括在本轮点了停止或重试按钮，点击前会再查一次），页面或账号有变，按钮找不到或不止一个，以及已经交付。Pi 的提示写明原因，工具已执行时提醒不要重复执行。属于本轮的响应里只要出现过这四个错误码，就以它为原因停止，不再交付。随后出现 1013、无法解析的内容、网页标错或看似正常的正文，都不改变结果。响应归属有歧义或属于别的会话时，里面的错误码一律不用。对不上的错误码不猜含义。[新传输](#新传输的错误码)的错误码含义不同，只有确认是临时故障才点，其余一律停。
 - **每个逻辑轮最多一次**，与工具格式纠错各算各的。再次失败就停，提示「已自动重新生成一次，仍然失败」。点击后，须收到本次响应，且正文没在点击前出现过，才算新回答。与旧版逐字相同时，只认完整的网络原文。只发出请求、网页仍显示旧版正文时不交付。结果不明也不再点，提示「已点击一次重新生成，但无法确认结果」。
 - **续轮。** 新回答照常走网络捕获、整轮选源和工具校验。网页上有多版回答（如 2/2）时，以当前显示的那一版作为本轮回答来核对下一轮，版本切换条不算正文。手动切到别的版本后，下一轮会停止。Pi 的消息历史里只有交付的那一版。
 
@@ -115,7 +115,7 @@
 - **格式**：JSON。顶层有 `turn`、`startedAt`、`entry`（机主或直连入口）、`session`（Pi 会话头的 SHA-256 前 16 位）、`tab`、`generation`（登记代次）、`versions`（`plugin` 插件版本、`gateway` 网关进程实际加载的上游提交、`script` 用户脚本版本）、`answer`（`sensitive: true`，从 DOM 读到的回答全文，交付网络原文时也是如此）、`networkResponse`（`sensitive: true`，`body` 为[网络捕获](#网络捕获)结果）、`networkComparison`（网络正文与 DOM 读数对比）、`delivery`（[本轮选的来源](#本轮选的来源)）、`outcome`、`truncated` 和 `events`。
 - **事件**：`events` 按时间排列，`stage` 依次涵盖请求、指令排队（`command`）与领取（`claim`，带指令 ID）、长输入计划（`plan`，正文字数和附件字节数）、附件各步（`attachment`，`write` 表示附件已就绪）、发送点击（`send`）与回执（`ack`）、回答状态变化（`answer`）、完成（`complete`、`completed`）、工具请求的裁决（`verdict`）、重新生成（`regenerate`）、取消（`cancel`）、断开（`disconnect`）、错误和结束（`end`）。页面事件标 `source: page`，附问答节点的角色与结构、回答状态标记和档位读数。回答正文只取本轮已通过核验的回答节点；核验失败或断开后沿用最近一次核验过的快照，不从当前页面另取。各类事件只保留固定字段，类型未知或时间无效的丢弃。
 - **裁决**：有可用工具的轮每次交来回答都记一条 `verdict`。`result` 为 `tools` 合格、`text` 普通正文或 `invalid` 不合格。不合格时另有类别 `code`（`syntax`、`escape`、`fields`、`empty_calls`、`duplicate_key`、`number` 数值无法精确交付、`undeclared_tool`、`schema`、`stale_request` 沿用作废编号）和说明位置的 `detail`。发了纠错时 `rewriteId` 是新编号，第二条 `verdict` 就是重写的结果。`answer`、`networkResponse`、`networkComparison` 和 `delivery` 只留最后一次发送或重新生成的。
-- **重新生成**：判定失败后记 `regenerate`。`step` 为 `click` 决定点击、`clicked` 点击之后、`stop` 不点。`basis` 是依据：`status` 网页标错、`notice` 英文错误，或只凭错误码得出的原因（如 `temporary`、`quota`）。另有流内错误码 `errorCode` 和不点的原因 `blocked`。`buttons` 是按钮的定位证据（标签、`data-test-id`、是否弹出菜单、是否可用、是否匹配、所在标签名），找不到时改记回答里实际有的按钮，最多 12 个。每条都带当时的页面状态 `dom`，`click` 与 `clicked` 就是点击前后。此后到这次生成结束，页面事件带 `uploads`，即网页发出的上传请求数（不含内容），`0` 表示没有重传。最终结果看 `outcome`。
+- **重新生成**：判定失败后记 `regenerate`。`step` 为 `click` 决定点击、`clicked` 点击之后、`stop` 不点。`basis` 是依据：`status` 网页标错、`notice` 英文错误，或只凭错误码得出的原因（如 `temporary`、`quota`、`unconfirmed`）。另有流内错误码 `errorCode`（新传输为各层的 `errors`）和不点的原因 `blocked`。`buttons` 是按钮的定位证据（标签、`data-test-id`、是否弹出菜单、是否可用、是否匹配、所在标签名），找不到时改记回答里实际有的按钮，最多 12 个。每条都带当时的页面状态 `dom`，`click` 与 `clicked` 就是点击前后。此后到这次生成结束，页面事件带 `uploads`，即网页发出的上传请求数（不含内容），`0` 表示没有重传。最终结果看 `outcome`。
 - **错误与结局**：`error` 事件记层级 `layer`（`http`、`google` 网页或 `bridge` 核验）、出错阶段 `during` 和原文 `text`。`outcome` 记结果（`completed`、`failed`、`cancelled`）、工具批次是否已交给 Pi（`toolsDelivered`）和交给 Pi 的提示原文（`message`）。
 - **不记录**：请求体与 TXT 附件内容、`StreamGenerate` 响应的原始字节（只有解析不了或响应在半帧处结束时，留最多 2,048 个码元的片段）、整页 HTML、Cookie、授权头、配对密钥和网址查询串。推理强度只记核对过、实际采用的值。
 - **上限**：单轮 1 MiB，超出时依次截短新传输的原始帧（留最近的）、网络思考、网络正文和回答，再删最早的非错误事件，并标 `truncated`。最多 100 轮、合计 32 MiB、最长 7 天，任一项到达即淘汰最旧的已结束记录，生成中的轮不淘汰。每次写入后都会核对，另每小时清理一次过期记录，关闭托管后只要插件在运行也照做。
@@ -139,18 +139,51 @@
 - **认领本轮**：它用 WebChannel 传输，提问从 POST 发出，回答从同一通道的另一条 GET 回来。这条 GET 在点击前就已打开，脚本平时只记住它，不读内容。点击后唯一的生成操作 `start` 给出订阅编号 `subscriptionId` 和轮次编号 `clientTurnId`，据此只读同一通道、同一订阅的事件，再逐个核对轮次编号。GET 中途断开后重连，从新的帧边界接着读。
 - **解析**：帧是十进制长度、换行和 JSON，长度按 UTF-16 码元计。逐层解出应用事件、GraphQL 结果，再按 `selectedResponseId` 找到候选，正文取 `textResponse.text`，为空时取 `markdownResponse`。每次都是累计全文，只留最新一份。思考字段在采样中始终为空，不单独记，有内容时见原始帧。
 - **完成**：依次看到生成阶段的 `finalResponse` 与 `STATE_COMPLETE`、整轮进入 `COMPLETED`、订阅收到 `complete`，正文才算完整。前两步须是同一个候选，终态换成没有自己完成标记的候选时记为 `not_completed`。
-- **报错**：`generate.error` 非空、GraphQL 有 `errors`、阶段为 `FAILED` 或 `STOPPED`，或回答标为失败或中止时，不交付网络正文，也不据此重新生成。
+- **报错**：通道报状态错误、`generate.error` 非空、GraphQL 有 `errors`、阶段为 `FAILED` 或 `STOPPED`，或回答标为失败或中止时，不交付网络正文。能否重新生成看下面的错误码。
+
+##### 新传输的错误码
+
+**含义取自 2026-12 的 Gemini 页面代码，还没有真实错误样本验证**，测试用的错误帧都是合成的。各层分开记在 `errors`，不合并成一个数字：
+
+| 层 | 取自 |
+| --- | --- |
+| HTTP | 下行 GET 的状态码，记在 `http` |
+| `channel` | WebChannel 状态帧 `__sm__.status`。没有订阅编号，但会终止通道上的全部订阅，算到本轮。数组写法的详情不解码，记为 `UNDECODED` |
+| `graphql` | `errors[].extensions` 的 `status` 和 `code`，连同其中的 Bard 错误码 |
+| `generate` | `generate.error.code` 和 `generate.error.bardErrorCode` |
+
+别的订阅的错误不看。同一订阅里轮次对不上时按有歧义处理，错误码不用。其余沿用[重新生成的规则](#google-端报错时重新生成一次)，包括本人介入、按钮、最多一次和「出现过禁止码就以它为准」。
+
+同一条错误里的状态码、状态名和 Bard 错误码全部记下，不只取第一个。先看有没有禁止码，有就停，几个时取最先出现的。没有禁止码时，所有值都指向同一种临时故障才算临时故障，互相矛盾的（如码是 14、名称是 `INTERNAL`）按未确认处理：
+
+| 错误码 | 结果 | 提示的原因 |
+| --- | --- | --- |
+| 全部是 `DEADLINE_EXCEEDED`（4）、`UNAVAILABLE`（14）或对应的 Bard 1004、1014 | 响应确认收完整、网页也标错时重新生成一次。网页自己恢复了就用网页上的回答 | 再次失败：Gemini 报告临时故障 |
+| 1037、1055、1069 | 停 | Gemini 思考额度已用完 |
+| 1023、1030、1036、1053、1056、1068、1071、1075、1087、1093、1094、1161、1173 | 停 | Gemini 网页额度已用完 |
+| 1031、1032 | 停 | Google 账号存储空间已用完 |
+| 1050 | 停 | Gemini 报告模型模式不匹配 |
+| 1060 | 停 | Gemini 在当前地区不可用 |
+| 1033–1035、1040–1044、1054、1057、1061–1065、1070、1214 | 停 | Gemini 报告当前账号不符合使用条件 |
+| 其他任何码，包括只有 `INTERNAL`（1013）、页面代码里没有的 1052、过载类 1155，以及同一条错误或几层互相矛盾 | 停 | 未确认的 Google 错误 |
+| 没有错误码，或 HTTP 不是 200 | 网页标错时停 | 网页持续标记回答失败 |
+
+**临时故障要等响应收完整才点。** 后面可能还跟着禁止码，所以须收到本轮订阅的 `complete`，没有半帧，数组编号没有缺口，也没有读不懂的内容（记在 `settled`）。通道状态帧不算订阅结束。没收完整时最多等 5 秒，其间收到禁止码就按禁止码停，仍不完整就停在 `incomplete`。禁止码和未确认的错误不必等，立即停。本轮订阅里只要有一条事件读不懂，不论之前是否报过错，都按未确认处理，不点。
+
+可重试的只取页面两处重试判断都认的两种状态，`CANCELLED`、`UNKNOWN`、`ABORTED` 只有一处认，不点。整轮已带着完成标记进入 `COMPLETED` 之后才报的错误标 `late`，只有上表列明的禁止码仍然生效。Bard 错误码写成名称（如 `USER_OUT_OF_QUERIES_QUOTA`）时按同样的含义处理。无法确认本轮已送达（HTTP 不是 200，或没收到过带本轮轮次编号的事件）时不点。
 
 `networkResponse.body` 的字段：
 
 | 字段 | 含义 |
 | --- | --- |
-| `status` | `unavailable` 捕获不可用、`armed` 已武装但没见到请求、`captured` 完整捕获（响应收完，且候选带完成标记或是明确的错误回应）、`truncated` 没有得到完整回答、`ambiguous` 有歧义、`unparsable` 无法解析、`failed` 新传输报错 |
-| `reason` | 前述状态的原因。不完整分 `still_open` 网页先完成或本轮先结束、`not_completed` 响应收完却没有完成标记、`partial_frame` 断在半帧，以及与 `end` 同名的提前停止。歧义分 `multiple_requests` 多个请求、`unknown_origin` 发送前就已打开的请求、`late_request` 点击 10 秒后才发出、`stale_response` 与上一轮同一回答编号、`other_conversation` 会话编号变了、`mixed_ids` 同一响应里会话或回答编号前后不一、`multiple_candidates` 多个候选。新传输另有 `no_subscription` 拿不到订阅编号或通道编号、`no_turn` 拿不到轮次编号、`other_turn` 事件的轮次编号对不上。报错分 `generate_error`、`graphql_errors`、`response_failed` |
+| `status` | `unavailable` 捕获不可用、`armed` 已武装但没见到请求、`captured` 完整捕获（响应收完，且候选带完成标记或是明确的错误回应）、`truncated` 没有得到完整回答、`ambiguous` 有歧义、`unparsable` 无法解析。新传输报错另记在 `failure`，不改变这一项 |
+| `reason` | 前述状态的原因。不完整分 `still_open` 网页先完成或本轮先结束、`not_completed` 响应收完却没有完成标记、`partial_frame` 断在半帧，以及与 `end` 同名的提前停止。歧义分 `multiple_requests` 多个请求、`unknown_origin` 发送前就已打开的请求、`late_request` 点击 10 秒后才发出、`stale_response` 与上一轮同一回答编号、`other_conversation` 会话编号变了、`mixed_ids` 同一响应里会话或回答编号前后不一、`multiple_candidates` 多个候选。新传输另有 `no_subscription` 拿不到订阅编号或通道编号、`no_turn` 拿不到轮次编号、`other_turn` 事件的轮次编号对不上 |
 | `requests`、`via`、`http` | 本轮生成请求数、`fetch` 或 `xhr`、HTTP 状态（新传输为下行 GET 的） |
 | `transport`、`claim` | 走新传输时才有。`transport` 为 `graphql`，`claim` 是认领依据，`subscription` 和 `turn` 分别为订阅编号和轮次编号的 SHA-256 前 16 位 |
+| `matched`、`settled` | 走新传输时才有。`matched` 表示收到过带本轮轮次编号的事件。`settled` 表示订阅已结束，没有半帧、缺口和读不懂的内容 |
+| `failure`、`errors` | 走新传输时才有。`failure` 是最先出现的报错：`channel_status`、`generate_error`、`graphql_errors` 或 `response_failed`，没有报错时不填。`errors` 按出现顺序列出[各层错误](#新传输的错误码)，每项有 `layer`、状态 `codes`、`bardErrorCodes`（编号或名称）和 `late`。两组码都列出全部不同的值，互相矛盾的也保留，重复的错误只记一次 |
 | `frames` | 走新传输时才有。所在通道的下行原文，最多 524,288 个码元，超出时留最近的。**未脱敏**，含本轮提问的回显、会话编号、会话标题和网页续传用的令牌，请勿外传 |
-| `errorCode` | 流内错误码：1013 临时故障、1037 额度用完、1050 模型与历史不一致、1052 协议过时、1060 IP 临时受限。出现多个时，后四个先出现的保留，否则取最后一个 |
+| `errorCode` | `StreamGenerate` 的流内错误码，新传输不填：1013 临时故障、1037 额度用完、1050 模型与历史不一致、1052 协议过时、1060 IP 临时受限。出现多个时，后四个先出现的保留，否则取最后一个 |
 | `cid`、`rid`、`rcid`、`candidates` | Google 的会话、回答和候选编号，候选个数。会话和回答编号取响应里第一次出现的。新传输对应 `conversationId`、`requestId` 和选中的 `responseId`，只计选中的候选 |
 | `completed` | 候选带有完成标记。只收完响应不算完成 |
 | `text`、`thoughts` | 最终正文和单独的思考文本，`truncated` 时是已收到的部分，各最多 524,288 个码元。有歧义或无法解析时不记 |
@@ -170,7 +203,7 @@
 | `unparsable` | 无法解析 | 未识别的位置。新传输有 `length`、`frame`、`part`、`event`、`payload`、`candidate`，以及选中编号对不上候选的 `candidate_mismatch` |
 | `incomplete` | 未完成 | `not_completed` 没有完成标记、`still_open` 响应迟迟不结束、`empty_text` 正文为空 |
 | `truncated` | 截断 | `partial_frame`、`limit`、`error`、`abort`、`timeout` |
-| `error_code` | 有错误码 | 流内错误码，或 `http_` 加状态码。新传输为 `generate_error`、`graphql_errors` 或 `response_failed` |
+| `error_code` | 有错误码 | 流内错误码，或 `http_` 加状态码。新传输为 `channel_status`、`generate_error`、`graphql_errors` 或 `response_failed` |
 | `rich_content` | 富内容或未知字段 | 字段号和值的形状，如 `22 array(1){0:string(4)}`，多处用分号隔开，最多 2,048 个码元。`text` 表示正文里有附件占位或引用标记 |
 
 纯文本按白名单判断。候选里只认[社区项目读取的](https://github.com/HanaokaYuzu/Gemini-API/blob/f14269ab3271f7d481191610195bd8c9ffee02e4/src/gemini_webapi/client.py)四处：编号 `[0]`、正文 `[1][0]`、完成标记 `[8][0]` 和思考 `[37][0][0]`，类型也要相符。其他位置只要有值就退回 DOM，包括数字、`0` 和 `false`，`null`、空串和空容器不算。形状只记类型、长度和数组里的字段号，不记内容。真实的普通回答如果常带别的字段，就会一直用 DOM，可按 `detail` 核实后再扩充白名单。新传输的候选同样按白名单，只认采样里普通回答出现过的 `responseId`、`textResponse`、`markdownResponse`、`completeness`、`thoughts`、`structuredThought` 和 `detectedLanguage`，`detail` 只写其余有值的字段名。

@@ -18,7 +18,8 @@ export function round(number) {
   return { ...sample, pieces: chunks.map((end, i) => sample.response.slice(chunks[i - 1] ?? 0, end)) };
 }
 
-// 把下行原文拆开，改动本轮的事件后重新成帧。edit 收到 GraphQL 结果和序号，返回 false 就去掉这个事件。
+// 把下行原文拆开，改动本轮的事件后重新成帧，数组从 1 起连续编号。
+// tail 是末尾另加的消息，状态帧没有订阅编号，其余默认属于本轮。edit 收到 GraphQL 结果和序号，返回 false 就去掉这个事件。
 export function rework(response, edit, tail = [{ complete: {} }]) {
   const parts = [];
   for (let at = 0; at < response.length;) {
@@ -27,10 +28,10 @@ export function rework(response, edit, tail = [{ complete: {} }]) {
     at = from + Number(digits);
     parts.push(...JSON.parse(response.slice(from, at)));
   }
-  const events = parts.filter(([, [message]]) => message.event).flatMap(([id, [message]], i) => {
+  const events = parts.filter(([, [message]]) => message.event).flatMap(([, [message]], i) => {
     const payload = JSON.parse(message.event.payloadJson);
-    return edit(payload, i) === false ? [] : [[id, [{ ...message, event: { payloadJson: JSON.stringify(payload) } }]]];
+    return edit(payload, i) === false ? [] : [[{ ...message, event: { payloadJson: JSON.stringify(payload) } }]];
   });
-  const last = tail.map((item, i) => [100 + i, [{ subscriptionId: 'S', ...item }]]);
-  return [...parts.slice(0, 2), ...events, ...last].map(part => channelFrame(part)).join('');
+  const last = tail.map(item => [item.__sm__ ? item : { subscriptionId: 'S', ...item }]);
+  return [...parts.slice(0, 2).map(([, messages]) => messages), ...events, ...last].map((messages, i) => channelFrame([i + 1, messages])).join('');
 }

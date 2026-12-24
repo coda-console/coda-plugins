@@ -195,9 +195,14 @@
   function graphqlParser(maxSize, claim) {
     const maxFragment = 2048;
     // 每帧是累计全文快照，只留选中候选的最新一份。
-    const result = { candidates: new Map() };
+    // errors 按层依次记，不合并：channel 是 WebChannel 状态，graphql 是 errors[].extensions，generate 是 generate.error。
+    const result = { candidates: new Map(), errors: [] };
     // final：最新快照里已标完成的候选编号。sealed：生成阶段已标完成的候选编号。ended：随后整轮以同一候选进入 COMPLETED。
     let buffer = '', size = 0, lastId = -1, final, sealed, ended = false, complete = false;
+    // lost：重连时丢下的半帧还没有补发。gap：数组编号不连续，中间有没收到的。
+    let lost = false, gap = false;
+    // 报过错时，订阅结束后还要把已经开了头的帧读完，里面可能是另一个错误码。
+    const finished = () => complete && !(result.failure && (buffer || lost));
 
     function broken(issue, raw) {
       result.issue = issue;
@@ -214,6 +219,33 @@
         .flatMap(key => key === 'attachments' ? filled(item[key]).map(name => key + '.' + name) : key);
       if (/:\/\/googleusercontent\.com\/|\[cite(?:_start)?\]|\[cite:/.test(text)) found.unshift('text');
       return found.join('; ').slice(0, maxFragment);
+    }
+
+    // 同一处的状态码、状态名和 Bard 错误码可能不止一个，也可能互相矛盾，全部记下，由控制侧判断。
+    // 规范状态统一写成名称，认不出的照记。Bard 错误码的 0 和 1000 表示未定义，不记。
+    const names = ['OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS', 'PERMISSION_DENIED',
+      'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE', 'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED'];
+    const collect = (values, read) => [...new Set(values.filter(value => value != null && value !== '').map(read))];
+    const codesOf = (...values) => collect(values, value => names[Number(value)] ?? (Number(value) || String(value).toUpperCase()));
+    const bardCodesOf = (...values) => collect(values, value => Number(value) || value)
+      .filter(value => ![0, '0', 1000, 'BARD_ERROR_CODE_UNDEFINED'].includes(value));
+    // google.rpc.Status 的 details 里，Bard 错误码有两种写法。
+    const detailed = details => (Array.isArray(details) ? details : []).flatMap(item =>
+      /BardErrorInfo$/.test(item?.['@type']) ? item.code :
+      /google\.rpc\.ErrorInfo$/.test(item?.['@type']) && /BardErrorCode$/.test(item.domain) ? [item.metadata?.bard_error_code, item.reason] : []);
+    // late：整轮已带着完成标记进入 COMPLETED，之后才报错。
+    function fail(reason, layer, codes, bardErrorCodes) {
+      result.failure ??= reason;
+      const error = { layer, codes, bardErrorCodes, late: ended || undefined };
+      if (!result.errors.some(item => JSON.stringify(item) === JSON.stringify(error))) result.errors.push(error);
+    }
+    // 状态帧没有订阅编号，但会终止通道上的全部订阅，包括本轮。有 JSON 和 [code, message, details] 两种写法，后者的 details 不解码。
+    function readStatus(status) {
+      const value = status?.[0]?.[0], error = value?.error, listed = Array.isArray(value);
+      const codes = listed ? codesOf(value[0] ?? 0) : codesOf(error?.code, error?.status);
+      const bardErrorCodes = bardCodesOf(...detailed(error?.details));
+      if (codes.length && codes.every(code => code === 'OK') && !bardErrorCodes.length) return;
+      fail('channel_status', 'channel', codes, listed && value[2]?.length ? ['UNDECODED'] : bardErrorCodes);
     }
 
     // 以下两个函数返回未识别的位置。
@@ -234,16 +266,22 @@
       let payload;
       try { payload = JSON.parse(payloadJson); }
       catch { return 'payload'; }
-      if (payload?.errors?.length) result.failure ??= 'graphql_errors';
       const generate = payload?.data?.generate;
-      if (!generate) return result.failure ? undefined : 'payload';
-      const { error, phase, clientTurnId, turn } = generate;
+      const { error, phase, clientTurnId, turn } = generate ?? {};
       // 订阅编号对上后，再核对一次轮次。报错的结果可能不带轮次编号。
-      if (clientTurnId !== claim.turn && !(error && clientTurnId == null)) {
+      if (generate && clientTurnId === claim.turn) result.matched = true;
+      else if (generate && !(error && clientTurnId == null)) {
         result.foreign = 'other_turn';
         return;
       }
-      if (error) result.failure ??= 'generate_error';
+      for (const item of payload?.errors ?? []) {
+        const { status, code, bardErrorCode } = item?.extensions ?? {};
+        const { code: number, status: name, details, bardErrorCode: bard } = typeof status === 'object' && status || { status };
+        fail('graphql_errors', 'graphql', codesOf(number, name, code), bardCodesOf(...detailed(details), bard, bardErrorCode));
+      }
+      if (error) fail('generate_error', 'generate', codesOf(error.code), bardCodesOf(error.bardErrorCode));
+      // 没有 generate 时，只有这条事件自己带着 errors 才算读懂，与之前报没报过错无关。
+      if (!generate) return payload?.errors?.length ? undefined : 'payload';
       if (['FAILED', 'STOPPED'].includes(phase) || turn?.response?.responseFailed || turn?.response?.responseAborted)
         result.failure ??= 'response_failed';
       for (const [key, id] of [['cid', generate.conversationId], ['rid', generate.requestId]]) {
@@ -258,7 +296,7 @@
     }
 
     function drain() {
-      while (!result.issue && !complete) {
+      while (!result.issue && !finished()) {
         const length = /^(\d{1,9})\n/.exec(buffer)?.[1];
         if (!length) {
           if (buffer && !/^\d{1,9}$/.test(buffer)) broken('length', buffer);
@@ -277,8 +315,11 @@
           if (!Array.isArray(part) || !Array.isArray(part[1])) return broken('part', raw);
           // 下行重连后可能重发已收到的数组。
           if (part[0] <= lastId) continue;
+          if (lastId >= 0 && part[0] !== lastId + 1) gap = true;
           lastId = part[0];
+          lost = false;
           for (const message of part[1]) {
+            if (message?.__sm__?.status) readStatus(message.__sm__.status);
             if (message?.subscriptionId !== claim.subscription) continue;
             const issue = message.event ? readEvent(message.event) : message.complete ? undefined : 'event';
             if (issue) return broken(issue, raw);
@@ -294,6 +335,7 @@
       result,
       // 换了一条下行请求，从新的帧边界读起。
       restart() {
+        lost ||= !!buffer;
         buffer = '';
         result.cut = undefined;
       },
@@ -305,9 +347,11 @@
           buffer += chunk;
           drain();
         }
-        return !result.truncated && !result.issue && !complete;
+        return !result.truncated && !result.issue && !finished();
       },
       complete: () => complete,
+      // 订阅已结束，没有半帧、缺口和读不懂的内容。此后才能断定没有漏掉别的错误码。
+      settled: () => complete && !buffer && !lost && !gap && !result.issue && !result.truncated,
       // 订阅结束前下行就断开时调用。
       finish() {
         if (result.truncated || result.issue || !buffer) return;
@@ -617,35 +661,36 @@
         }
       },
       summary() {
-        const { issue, fragment, cut, errorCode, cid, rid, mixed, foreign, failure, candidates } = parser.result;
+        const { issue, fragment, cut, errorCode, cid, rid, mixed, foreign, failure, candidates, errors, matched } = parser.result;
         const { requests, via, http, bytes, startedAt, endedAt, claim, frames, end = 'open' } = state;
         const [rcid, answer] = candidates.size === 1 ? [...candidates][0] : [];
         const ambiguous = state.ambiguous ?? foreign ?? (mixed ? 'mixed_ids' : rid && rid === previous?.rid ? 'stale_response' :
           cid && previous?.cid && cid !== previous.cid ? 'other_conversation' :
           candidates.size > 1 ? 'multiple_candidates' : undefined);
         const base = { requests, via, http, bytes, ms: startedAt && (endedAt ?? Date.now()) - startedAt, end: startedAt && end,
-          errorCode, cid, rid, candidates: candidates.size, ...(claim && { transport: 'graphql', claim, frames }) };
+          errorCode, cid, rid, candidates: candidates.size,
+          ...(claim && { transport: 'graphql', claim, matched, failure, errors, settled: parser.settled?.(), frames }) };
         // 先看归属。归属不符的响应，里面的内容和错误码都不能算到本轮。
         if (ambiguous) return { ...base, status: 'ambiguous', reason: ambiguous };
         if (state.fault) return { ...base, status: 'unavailable', reason: state.fault };
-        if (failure) return { ...base, status: 'failed', reason: failure };
         if (issue) return { ...base, status: 'unparsable', reason: issue, fragment };
         if (!requests) return { ...base, status: 'armed' };
         // 响应收完，且候选带完成标记才算完整。没有候选时只有明确的错误回应算完整。
         const completed = !!answer?.completed;
         const reason = cut ? 'partial_frame' : end === 'open' ? 'still_open' : end !== 'eof' ? end :
-          completed || (!answer && (errorCode !== undefined || http !== 200)) ? undefined : 'not_completed';
+          completed || (!answer && (errorCode !== undefined || failure || http !== 200)) ? undefined : 'not_completed';
         return { ...base, status: reason ? 'truncated' : 'captured', reason, fragment, rcid, completed,
           text: answer?.text?.slice(0, maxText), thoughts: answer?.thoughts?.slice(0, maxText),
           truncated: !!reason || [answer?.text, answer?.thoughts].some(value => value?.length > maxText) };
       },
       // 整轮选源。只有归属唯一、解析有效、带完成标记且没有错误码的纯文本才用网络，其余说明原因后用 DOM。
       choose() {
-        const { status, reason, http, errorCode } = this.summary();
+        const { status, reason, http, errorCode, failure } = this.summary();
         const dom = (reason, detail) => ({ source: 'dom', reason, detail });
         if (status === 'armed') return dom('unavailable', 'no_request');
-        if (['unavailable', 'ambiguous', 'unparsable'].includes(status)) return dom(status, reason);
-        if (status === 'failed') return dom('error_code', reason);
+        if (['unavailable', 'ambiguous'].includes(status)) return dom(status, reason);
+        if (failure) return dom('error_code', failure);
+        if (status === 'unparsable') return dom(status, reason);
         if (errorCode !== undefined) return dom('error_code', String(errorCode));
         if (http !== undefined && http !== 200) return dom('error_code', 'http_' + http);
         if (reason === 'still_open') return { ...dom('incomplete', reason), heardAt: state.heardAt };
@@ -656,8 +701,8 @@
       },
       // 只有归属唯一、解析有效且完整的捕获才更新跨轮锚点，否则沿用之前的。
       anchor() {
-        const { status, cid, rid } = this.summary();
-        return status === 'captured' && cid && rid ? { cid, rid } : previous;
+        const { status, failure, cid, rid } = this.summary();
+        return status === 'captured' && !failure && cid && rid ? { cid, rid } : previous;
       },
     };
   }
@@ -916,8 +961,10 @@
     status: '网页持续标记回答失败', notice: '网页只返回英文错误提示', temporary: 'Gemini 报告临时故障',
     quota: 'Gemini 网页额度已用完', history: 'Gemini 报告模型与对话历史不一致',
     protocol: 'Gemini 报告网页协议已过时', ip: 'Gemini 临时限制了当前 IP',
+    thinking: 'Gemini 思考额度已用完', storage: 'Google 账号存储空间已用完', mode: 'Gemini 报告模型模式不匹配',
+    region: 'Gemini 在当前地区不可用', account: 'Gemini 报告当前账号不符合使用条件', unconfirmed: '未确认的 Google 错误',
   };
-  // 流内错误码。只有 1013 可以重新生成。
+  // StreamGenerate 的流内错误码。只有 1013 可以重新生成。
   const codeReasons = new Map([[1013, 'temporary'], [1037, 'quota'], [1050, 'history'], [1052, 'protocol'], [1060, 'ip']]);
   class ResponseError extends VerificationError {
     // blocked 是没有重新生成的原因，交给网关换成固定提示。
@@ -1748,26 +1795,62 @@
   const retryLabel = /^(?:redo|retry|try again|regenerate(?: response)?|重做|重试|重新生成(?:回答|回复)?|重試|重新產生(?:回覆|回應)?)$/i;
   const attention = '[role="dialog"], [role="alertdialog"], a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://consent.google.com"]';
 
-  // 网络响应能否证明本轮已送达，以及它带来的错误码。归属不符时错误码一律不用。
+  // executeGraphqlStream 各层错误合起来的原因。独立纯函数。含义取自 2026-12 的页面代码，没有真实错误样本。
+  // Bard 错误码的编号和名称见 boq-xqG9Nd,ERTlm.js 的 XZb（2032 行）。
+  function googleVerdict(errors) {
+    // 额度、地区、模式和账号类，重试没有用。只要出现过，就以最先出现的为准。
+    const banned = [
+      ['thinking', [1037, 1055, 1069], /^USER_OUT_OF_\w*THINKING_PROMPT_QUOTA$/],
+      ['storage', [1031, 1032], /^USER_OUT_OF_(STORAGE|DRIVE)_QUOTA$/],
+      ['quota', [1023, 1030, 1036, 1053, 1056, 1068, 1071, 1075, 1087, 1093, 1094, 1161, 1173], /^USER_OUT_OF_/],
+      ['mode', [1050], /^MISMATCHED_BARD_MODE$/],
+      ['region', [1060], /^NOT_AVAILABLE_IN_LOCATION$/],
+      ['account', [1033, 1034, 1035, 1040, 1041, 1042, 1043, 1044, 1054, 1057, 1061, 1062, 1063, 1064, 1065, 1070, 1214],
+        /^(NOT_AVAILABLE_|REQUIRES_|TOS_NOT_ACCEPTED$)/],
+    ];
+    // 页面两处重试判断都列为可重试的只有这两种：boq-xqG9Nd,ERTlm.js 的 oxe 与 wLe，shared-ffc697a0-D3eJ3OFR.js 的 ei 与 ai（Bard 码减 1000）。
+    // CANCELLED、UNKNOWN、ABORTED 只有后者认；INTERNAL（1013）和 TPU_OVERLOAD（1155）等过载码则被后者的 $r 明确排除。
+    const transient = new Map([['DEADLINE_EXCEEDED', 4], [1004, 4], ['UNAVAILABLE', 14], [1014, 14]]);
+    const valuesOf = ({ codes, bardErrorCodes }) => [...codes, ...bardErrorCodes];
+    const fatal = errors.flatMap(valuesOf).map(value => banned.find(([, codes, name]) => codes.includes(value) || name.test(value))?.[0]).find(Boolean);
+    if (fatal) return fatal;
+    // 回答已带完成标记后才出现的，只认上面这些。
+    const current = errors.filter(({ late }) => !late).map(error => [...new Set(valuesOf(error).map(value => transient.get(value)))]);
+    if (!current.length) return;
+    // 每条错误的所有值都要指向同一种临时故障，没有值、认不出或互相矛盾的都不算。
+    return current.every(([kind, ...rest]) => kind && !rest.length) ? 'temporary' : 'unconfirmed';
+  }
+
+  // 网络响应能否证明本轮已送达，以及它带来的失败原因 cause。归属不符时错误码一律不用。failed 是不必等网页标错就算失败的原因。
   // 属于本轮的禁止重试错误码只要出现过就算失败，1013 则不算在已带完成标记的回答头上。
   function networkFailure(turn) {
-    const { status, reason, http, errorCode, completed, transport } = turn.capture.summary();
-    // executeGraphqlStream 还没有核对过错误码，不能据此重新生成。
-    const delivered = transport !== 'graphql' && ['captured', 'truncated'].includes(status) && http === 200;
+    const { status, reason, http, errorCode, completed, transport, matched, failure, errors, settled } = turn.capture.summary();
     const ambiguous = status === 'ambiguous';
+    if (transport === 'graphql') {
+      // 新传输的临时故障要等网页也标错。没有确认是临时故障的，一律不重新生成。
+      const verdict = ambiguous ? undefined : googleVerdict(errors);
+      // 有读不懂的内容时，漏掉的可能是别的错误码，除了已经出现的禁止码都算未确认。
+      const cause = status === 'unparsable' && (!verdict || verdict === 'temporary') ? 'unconfirmed' : verdict;
+      // 临时故障还要等本轮响应确认收完整，后面可能跟着禁止码。
+      const delivered = (['captured', 'truncated'].includes(status) || (status === 'unparsable' && !!failure)) && http === 200 && !!matched;
+      return { delivered, ambiguous, cause, errors,
+        fatal: !!cause && !['temporary', 'unconfirmed'].includes(cause), unconfirmed: cause !== 'temporary', incomplete: !settled,
+        failed: verdict && cause !== 'temporary' ? cause : undefined };
+    }
+    const delivered = ['captured', 'truncated'].includes(status) && http === 200;
     const known = ambiguous ? undefined : codeReasons.get(errorCode);
-    const fatal = known !== 'temporary' && known;
-    return { delivered, ambiguous, code: fatal || delivered ? errorCode : undefined,
-      failed: fatal || (delivered && reason !== 'still_open' && !completed ? known : undefined) };
+    const fatal = !!known && known !== 'temporary';
+    return { delivered, ambiguous, fatal, cause: fatal || delivered ? known : undefined, code: fatal || delivered ? errorCode : undefined,
+      failed: fatal || (delivered && reason !== 'still_open' && !completed) ? known : undefined };
   }
 
   // 本轮失败后能不能重新生成。页面、账号和问答归属已由 observeTurn 核对，尚未交付由网关在点击前确认。
-  function recovery(s, turn, reason, network) {
+  function recovery(s, turn, network) {
     const controls = turn.pair.ready && turn.pair.reply ? all(turn.pair.reply, 'button, [role="button"]') : [];
     const found = controls.filter(el => retryLabel.test(label(el)));
     const blocked = turn.intervened ? 'user' : turn.regenerated ? 'repeated' :
-      reason !== 'temporary' && codeReasons.has(network.code) ? 'code' :
-      network.ambiguous ? 'ambiguous' : !network.delivered ? 'undelivered' :
+      network.fatal ? 'code' :
+      network.ambiguous ? 'ambiguous' : !network.delivered ? 'undelivered' : network.unconfirmed ? 'unconfirmed' : network.incomplete ? 'incomplete' :
       selectedModel(editor()) !== (turn.target || s.model) ? 'model' :
       all(document, attention).length ? 'attention' : composerButton(stopLabel) ? 'generating' :
       found.length > 1 ? 'multiple' : !found.length || !enabled(found[0]) ? 'missing' : undefined;
@@ -1904,12 +1987,15 @@
       }
       let ready = false;
       if (failure) {
-        const reason = codeReasons.get(network.code) ?? failure;
-        const { blocked, buttons, button } = recovery(s, turn, reason, network);
-        // 错误码可能先于网页的失败界面到达，稍等按钮出现。
-        if (failure !== network.failed || !['missing', 'generating'].includes(blocked) || Date.now() - codeAt >= 5000) {
+        const reason = network.cause ?? failure;
+        const { blocked, buttons, button } = recovery(s, turn, network);
+        // 错误码可能先于网页的失败界面到达，稍等按钮出现。临时故障的响应还没收完整时，也稍等后面的错误码。
+        const waiting = blocked === 'incomplete' || (failure === network.failed && ['missing', 'generating'].includes(blocked));
+        if (waiting) codeAt ??= Date.now();
+        if (!waiting || Date.now() - codeAt >= 5000) {
           if (blocked || cleared)
-            note(s, 'regenerate', { step: blocked ? 'stop' : 'click', basis: failure, errorCode: network.code, blocked, buttons });
+            note(s, 'regenerate', { step: blocked ? 'stop' : 'click', basis: failure, errorCode: network.code, errors: network.errors,
+              blocked, buttons });
           if (blocked) throw new ResponseError(reason, s.diagnostics ? blocked : undefined);
           if (cleared) return regenerate(s, turn, button);
           ready = true;

@@ -7,12 +7,16 @@ const causes = {
   status: '网页持续标记回答失败', notice: '网页只返回英文错误提示', temporary: 'Gemini 报告临时故障',
   quota: 'Gemini 网页额度已用完', history: 'Gemini 报告模型与对话历史不一致',
   protocol: 'Gemini 报告网页协议已过时', ip: 'Gemini 临时限制了当前 IP',
+  thinking: 'Gemini 思考额度已用完', storage: 'Google 账号存储空间已用完', mode: 'Gemini 报告模型模式不匹配',
+  region: 'Gemini 在当前地区不可用', account: 'Gemini 报告当前账号不符合使用条件', unconfirmed: '未确认的 Google 错误',
 };
 // 失败后没有重新生成的原因。
 const blocks = {
   user: '检测到本人操作了停止或重试按钮，没有自动点击。',
   repeated: '已自动重新生成一次，仍然失败。',
   code: '重新生成解决不了这类错误，没有自动重试。',
+  unconfirmed: '无法确认是临时故障，没有自动重新生成。',
+  incomplete: '网络响应没有收完整，不能排除其他错误，没有自动重新生成。',
   undelivered: '无法从网络确认本轮消息已送达，没有自动重新生成。',
   ambiguous: '网络响应无法唯一对应本轮，没有自动重新生成。',
   model: '网页模型档位已改变，没有自动重新生成。',

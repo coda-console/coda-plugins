@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launch, order } from './app-fixture.mjs';
+import { rework, round, start, uplink } from './graphql-fixture.mjs';
 import { candidate, failed, frame, payload, prefix } from './stream-fixture.mjs';
 
 const failureText = 'I encountered an error doing what you asked. Could you try again?';
 
 // 合成新版 Gemini 临时页。每次生成（首次、重写、重新生成）都向测试要一份回答，再按它的 state 和 retry 渲染。
-function gemini() {
+function gemini(options) {
   const state = window.fixture = { sent: [], clicks: 0 };
   const main = document.querySelector('main');
   const make = (tag, attributes = {}, ...children) => {
@@ -30,6 +31,22 @@ function gemini() {
     document.querySelector('form').prepend(make('ul', {}, make('li', {}, tile)));
   });
 
+  // 新传输：点击前先打开通道的下行，发送时在同一通道 POST start，收完后换一条通道。
+  const call = (method, sid, body) => new Promise(resolve => {
+    const xhr = new XMLHttpRequest();
+    xhr.onloadend = resolve;
+    xhr.open(method, window.channel + sid);
+    xhr.send(body);
+  });
+  let sid = 0, downlink;
+  const connect = () => { downlink = call('GET', ++sid); };
+  async function overChannel(body) {
+    call('POST', sid, body);
+    await downlink;
+    connect();
+  }
+  if (options?.graphql) connect();
+
   async function generate(exchange, text, reply, versions) {
     const stop = make('button', { type: 'button', 'aria-label': '停止生成' }, '停');
     let stopped = false;
@@ -37,7 +54,8 @@ function gemini() {
     document.querySelector('form').append(stop);
     const answer = await window.model(text);
     if (answer.reupload) await upload();
-    await Promise.all(Array.from({ length: answer.requests ?? 1 }, () =>
+    if (options?.graphql) await overChannel(answer.uplink.replace('KEY', answer.key));
+    else await Promise.all(Array.from({ length: answer.requests ?? 1 }, () =>
       fetch(window.endpoint, { method: 'POST', body: answer.key }).then(response => response.text()).catch(() => {})));
     if (stopped) return;
     // 停止按钮可以留到失败界面出现之后，由测试代替本人去点。
@@ -387,6 +405,114 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
     const { error } = await app.ask('都用过', broken(), id => order(id, ''), broken());
     assert.match(error, /已自动重新生成一次，仍然失败/);
     assert.deepEqual([app.pi.executed.length, await clicks(app), (await app.sent()).length], [2, 3, 8]);
+  });
+  await Promise.all(scenarios);
+});
+
+// 新传输的回答：以真实采样为底稿改出来，错误帧都是合成的，不是真实错误样本。
+// fail 改动最后一个事件，此前的事件照旧，extra 是末尾另加的消息，http 是下行 GET 的状态码。
+const sample = round(1);
+function respondOverChannel(answer, n) {
+  const { text = '', fail, extra = [], http, state, shown, ...view } = typeof answer === 'string' ? { text: answer } : answer;
+  const body = rework(sample.response, (payload, i) => {
+    const { generate } = payload.data;
+    generate.requestId = 'REQ_' + n;
+    for (const item of generate.turn.response.modelResponses ?? []) item.textResponse = { text };
+    if (fail && i === 5) fail(payload, generate);
+    return !fail || i < 6;
+  }, [...extra, { complete: {} }]);
+  return { body: http ? { http } : body,
+    view: { state, shown: shown ?? (state === 'failed' ? '出了点问题' : text), uplink: uplink(start(sample.start, { persistedQueryId: 'KEY' })), ...view } };
+}
+const generated = (code, bardErrorCode) => (_, generate) => Object.assign(generate, { phase: 'FAILED', error: { code, bardErrorCode, message: '合成' } });
+const refused = status => payload => { payload.errors = [{ message: '合成', extensions: { status } }]; };
+const statusFrame = code => ({ __sm__: { status: [[{ error: { code } }]] } });
+const unreadable = { event: { payloadJson: '{"data":{"unknownResult":{}}}' } };
+const elsewhere = (subscriptionId, clientTurnId) => ({ subscriptionId, event: { payloadJson: JSON.stringify({ data: { generate: {
+  clientTurnId, phase: 'FAILED', error: { code: 8, bardErrorCode: 1037 } } } }) } });
+
+test('Chromium · 新传输的合成错误：确认临时故障才点一次重新生成，禁止码和未确认的直接停下', {
+  skip: !process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_SHELL, concurrency: true,
+}, async t => {
+  const launched = await launch(t, gemini, respondOverChannel);
+  const open = () => launched({ graphql: true });
+  const clicks = app => app.tab.evaluate(() => window.fixture.clicks);
+  const scenarios = [];
+  const scenario = (name, run) => scenarios.push(t.test(name, { timeout: 50_000 }, run));
+
+  for (const [name, fields, errors] of [
+    ['生成层 UNAVAILABLE', { fail: generated(14) }, [{ layer: 'generate', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+    ['生成层 Bard 1014', { fail: generated(undefined, 1014), retry: '换节点' }, [{ layer: 'generate', codes: [], bardErrorCodes: [1014] }]],
+    ['GraphQL 层 UNAVAILABLE', { fail: refused('UNAVAILABLE'), retry: '迟换' }, [{ layer: 'graphql', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+    ['通道状态 UNAVAILABLE', { fail() {}, extra: [statusFrame(14)] }, [{ layer: 'channel', codes: ['UNAVAILABLE'], bardErrorCodes: [] }]],
+  ]) scenario('临时故障 · ' + name + ' · 点一次后正常交付，同页续轮照常', async () => {
+    const app = await open();
+    assert.deepEqual(await app.ask('原题', broken(fields), () => '新回答'), { content: '新回答' });
+    assert.deepEqual(await app.ask('追问', () => '再答'), { content: '再答' });
+    assert.deepEqual([await clicks(app), (await app.sent()).length], [1, 2]);
+    const [record] = app.records();
+    const [click, clicked, ...rest] = regenerations(record);
+    assert.deepEqual([click.step, click.basis, click.errors, click.errorCode, clicked.step, rest], ['click', 'status', errors, undefined, 'clicked', []]);
+    assert.deepEqual([record.outcome.result, record.delivery.source, record.networkResponse.body.text], ['completed', 'network', '新回答']);
+  });
+
+  scenario('重新生成后再次临时故障 · 停下，不点第二次', async () => {
+    const app = await open();
+    const { error } = await app.ask('原题', broken({ fail: generated(14) }), broken({ fail: generated(4) }));
+    assert.match(error, /Gemini 报告临时故障.*已自动重新生成一次，仍然失败/);
+    await app.tab.waitForTimeout(1500);
+    assert.deepEqual([await clicks(app), (await app.sent()).length], [1, 1]);
+    assert.deepEqual(regenerations(app.records()[0]).map(event => [event.step, event.blocked]), [['click', undefined], ['clicked', undefined], ['stop', 'repeated']]);
+  });
+
+  scenario('临时故障但网页没有标错 · 不点，用网页上的回答', async () => {
+    const app = await open();
+    assert.deepEqual(await app.ask('原题', () => ({ fail: generated(14), shown: '网页自己恢复了' })), { content: '网页自己恢复了' });
+    assert.equal(await clicks(app), 0);
+    assert.deepEqual(app.records()[0].delivery, { source: 'dom', reason: 'error_code', detail: 'generate_error' });
+  });
+
+  // 每一项的网页都有一个能点的按钮，零点击只能来自判定。
+  const normal = fields => () => ({ shown: '看似正常的正文', ...fields });
+  const hopeless = /重新生成解决不了/, unsure = /未确认的 Google 错误.*无法确认是临时故障，没有自动重新生成/;
+  for (const [name, answer, message, blocked] of [
+    ['思考额度 1037', broken({ fail: generated(8, 1037) }), /Gemini 思考额度已用完.*重新生成解决不了/, 'code'],
+    ['模式不匹配 1050', broken({ fail: generated(3, 1050) }), /Gemini 报告模型模式不匹配/, 'code'],
+    ['地区不可用 1060', broken({ fail: generated(9, 1060) }), /Gemini 在当前地区不可用/, 'code'],
+    ['账号不可用 1061', broken({ fail: generated(7, 1061) }), /当前账号不符合使用条件/, 'code'],
+    ['额度用完后又报临时故障', broken({ fail: generated(8, 1037), extra: [statusFrame(14)] }), hopeless, 'code'],
+    ['额度用完而网页正文正常', normal({ fail: generated(8, 1037) }), /Gemini 思考额度已用完/, 'code'],
+    ['未知码 1052', broken({ fail: generated(undefined, 1052) }), unsure, 'unconfirmed'],
+    ['未知的字符串码 constructor', broken({ fail: generated(undefined, 'constructor') }), unsure, 'unconfirmed'],
+    ['临时故障后又来一条读不懂的事件', broken({ fail: generated(14), extra: [unreadable] }), unsure, 'unconfirmed'],
+    ['没有错误码，但有一条读不懂的事件', broken({ fail() {}, extra: [unreadable] }), /未确认的 Google 错误.*没有自动重新生成/, 'undelivered'],
+    ['只有通用 INTERNAL', broken({ fail: generated(13, 1013) }), unsure, 'unconfirmed'],
+    ['通道状态里码和名称矛盾', broken({ fail() {}, extra: [{ __sm__: { status: [[{ error: { code: 14, status: 'INTERNAL' } }]] } }] }), unsure, 'unconfirmed'],
+    ['GraphQL 状态里码和名称矛盾', broken({ fail: refused({ code: 14, status: 'INTERNAL' }) }), unsure, 'unconfirmed'],
+    ['GraphQL 状态报临时故障，旁边另有禁止码', broken({ fail(payload) {
+      payload.errors = [{ message: '合成', extensions: { status: { code: 14, status: 'UNAVAILABLE' }, bardErrorCode: 1037 } }];
+    } }), hopeless, 'code'],
+    ['两层互相矛盾', broken({ fail: generated(14), extra: [statusFrame(13)] }), unsure, 'unconfirmed'],
+    ['未知码而网页正文正常', normal({ fail: generated(13) }), unsure, 'unconfirmed'],
+    ['别的订阅报额度，本轮没有错误码', broken({ fail() {}, extra: [elsewhere('T', sample.start.clientTurnId)] }), /网页持续标记回答失败.*无法确认是临时故障/, 'unconfirmed'],
+    ['同一订阅里别的轮次报额度', broken({ fail() {}, extra: [elsewhere('S', '别的轮次')] }), /网页持续标记回答失败.*网络响应无法唯一对应本轮/, 'ambiguous'],
+    ['下行 HTTP 503', broken({ http: 503 }), /网页持续标记回答失败.*无法从网络确认本轮消息已送达/, 'undelivered'],
+  ]) scenario('不恢复 · ' + name, async () => {
+    const app = await open();
+    const { error } = await app.ask('原题', answer);
+    assert.match(error, message);
+    await app.tab.waitForTimeout(500);
+    assert.deepEqual([await clicks(app), (await app.sent()).length], [0, 1]);
+    const [record] = app.records();
+    assert.deepEqual(regenerations(record).map(event => [event.step, event.blocked]), [['stop', blocked]]);
+    assert.ok(!record.events.some(event => event.stage === 'completed'));
+    if (name.includes('503')) assert.equal(record.networkResponse.body.http, 503);
+  });
+
+  scenario('别的订阅的错误不影响本轮，网络正文照常交付', async () => {
+    const app = await open();
+    assert.deepEqual(await app.ask('原题', () => ({ text: '本轮回答', extra: [elsewhere('T', sample.start.clientTurnId)] })), { content: '本轮回答' });
+    assert.deepEqual([app.records()[0].delivery.source, await clicks(app)], ['network', 0]);
   });
   await Promise.all(scenarios);
 });

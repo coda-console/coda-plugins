@@ -34,11 +34,12 @@ if (process.argv.includes("--print")) {
       !extensions.some(path => path?.includes("model-provider.mjs"))) {
     process.exit(2);
   }
-  if (process.env.FAKE_TITLE_PID_FILE) {
-    writeSync(openSync(process.env.FAKE_TITLE_PID_FILE, "w"), process.env.FAKE_TITLE_RUN_ID ?? String(process.pid));
-  }
+  // The test signals as soon as the pid file appears, so the handler goes in first.
   if (process.env.FAKE_TITLE_SIGNALS_FILE) {
     process.on("SIGTERM", () => appendFileSync(process.env.FAKE_TITLE_SIGNALS_FILE, "TERM\\n"));
+  }
+  if (process.env.FAKE_TITLE_PID_FILE) {
+    writeSync(openSync(process.env.FAKE_TITLE_PID_FILE, "w"), process.env.FAKE_TITLE_RUN_ID ?? String(process.pid));
   }
   if (process.env.FAKE_TITLE_BLOCK_MS) await delay(Number(process.env.FAKE_TITLE_BLOCK_MS));
   process.stdout.write("插件打包与发布");

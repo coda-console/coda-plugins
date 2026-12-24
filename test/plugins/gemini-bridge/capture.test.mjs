@@ -137,6 +137,15 @@ const answers = {
 };
 // 走新传输的题目：uplinks 是发出的上行，pieces 是下行依次收到的各段，close 表示随后由服务端断开。
 const samples = [round(1), round(2)];
+// 合成帧：先报临时故障，再来一个禁止码状态帧，最后订阅结束。null 处停住，等测试放行。
+const statusOf = error => ({ __sm__: { status: [[{ error }]] } });
+const halved = rework(samples[0].response, ({ data: { generate } }, i) => {
+  if (i === 5) Object.assign(generate, { phase: 'FAILED', error: { code: 14, bardErrorCode: 1014 } });
+  return i < 6;
+}, [statusOf({ code: 8, status: 'RESOURCE_EXHAUSTED', details: [{ '@type': 'type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', code: 1037 }] }),
+  { complete: {} }]);
+const middle = halved.indexOf('RESOURCE_EXHAUSTED');
+const halves = [halved.slice(0, middle), null, halved.slice(middle)];
 const startOf = ({ start: { clientTurnId, subscriptionId } }, question) => ({ start: { subscriptionId, persistedQueryId: 'q', operationName,
   variablesJson: JSON.stringify({ input: { clientTurnId, request: { query: { text: question } } } }) } });
 const channelled = (question, sample, fields) => ({ [question]: { uplinks: [uplink(startOf(sample, question))], pieces: sample.pieces,
@@ -148,7 +157,8 @@ Object.assign(answers, ...samples.map(sample => channelled(sample.question, samp
   channelled('少了结束', samples[0], { close: true, pieces: [rework(samples[0].response, () => {}, [])] }),
   channelled('生成报错', samples[0], { failed: true, retry: true, pieces: [rework(samples[0].response, ({ data: { generate } }, i) => {
     if (i === 6) generate.error = { code: 13, bardErrorCode: 1013 };
-  })] }));
+  })] }),
+  ...['先显示，禁止码补齐', '先显示，禁止码不补'].map(name => channelled(name, samples[0], { failed: true, retry: true, pieces: halves })));
 
 test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子并与 DOM 对比', {
   skip: !process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_SHELL, concurrency: true,
@@ -175,15 +185,16 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
     res.writeHead(200, cors).end('10\n[1,2,7]');
     const { start } = JSON.parse(new URLSearchParams(body).get('req0___data__'));
     if (!start) return;
-    const answer = answers[JSON.parse(start.variablesJson).input.request.query.text];
-    await send(sid, answer.pieces);
+    const name = JSON.parse(start.variablesJson).input.request.query.text, answer = answers[name];
+    await send(sid, answer.pieces, name);
     if (!answer.rest && !answer.close) return;
     downlinks.get(sid).rest = answer.rest;
     downlinks.get(sid).res.end();
   }
-  async function send(sid, pieces) {
+  async function send(sid, pieces, name) {
     for (const piece of pieces) {
-      downlinks.get(sid).res.write(piece);
+      if (piece === null) await new Promise(resolve => held.set(name, resolve));
+      else downlinks.get(sid).res.write(piece);
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   }
@@ -522,14 +533,42 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
         assert.deepEqual([record.delivery, app.delivered()], [{ source: 'dom', reason, detail }, [['网页写法：' + name, undefined]]]);
       }));
     },
-    async '新传输：生成报错时不交付，也不点重新生成'() {
+    async '新传输：只报通用 INTERNAL 时不交付，也不点重新生成'() {
       const app = await open({ via: 'graphql' });
       const record = await app.ask('生成报错').result();
       assert.deepEqual([record.outcome.result, record.delivery, app.delivered()],
         ['failed', { source: 'dom', reason: 'error_code', detail: 'generate_error' }, []]);
-      assert.deepEqual([network(record).status, network(record).errorCode, (await app.state()).retried], ['failed', undefined, undefined]);
+      assert.deepEqual([network(record).status, network(record).failure, (await app.state()).retried], ['captured', 'generate_error', undefined]);
       assert.ok(network(record).frames.includes('bardErrorCode'));
-      assert.equal(record.events.find(event => event.stage === 'regenerate').blocked, 'undelivered');
+      const stop = record.events.find(event => event.stage === 'regenerate');
+      assert.deepEqual([stop.blocked, stop.errors], ['unconfirmed', network(record).errors]);
+      assert.deepEqual(stop.errors, [{ layer: 'generate', codes: ['INTERNAL'], bardErrorCodes: [1013] }]);
+    },
+    async '新传输：临时错误后面的禁止码只到一半时不点重新生成，补齐后按禁止码停下'() {
+      const app = await open({ via: 'graphql' }), name = '先显示，禁止码补齐';
+      const turn = app.ask(name);
+      await app.page.getByRole('button', { name: '重新生成' }).waitFor();
+      // 网页标错满 1.5 秒就会判定失败，等过这个时间再补齐。
+      await app.page.waitForTimeout(3000);
+      assert.equal((await app.state()).retried, undefined);
+      assert.ok(!app.messages.some(message => message.behaviour === 'error'));
+      release(name);
+      const record = await turn.result(), stops = record.events.filter(event => event.stage === 'regenerate');
+      assert.deepEqual([record.outcome.result, (await app.state()).retried], ['failed', undefined]);
+      const { reason, blocked } = app.messages.find(message => message.behaviour === 'error');
+      assert.deepEqual([reason, blocked], ['thinking', 'code']);
+      assert.deepEqual(stops.map(event => [event.step, event.blocked, event.errors]), [['stop', 'code', [
+        { layer: 'generate', codes: ['UNAVAILABLE'], bardErrorCodes: [1014] },
+        { layer: 'channel', codes: ['RESOURCE_EXHAUSTED'], bardErrorCodes: [1037] }]]]);
+    },
+    async '新传输：临时错误后面的半帧一直不补齐时停下，不点重新生成'() {
+      const app = await open({ via: 'graphql' });
+      const record = await app.ask('先显示，禁止码不补').result(), body = network(record);
+      assert.deepEqual([record.outcome.result, (await app.state()).retried], ['failed', undefined]);
+      const { reason, blocked } = app.messages.find(message => message.behaviour === 'error');
+      assert.deepEqual([reason, blocked], ['temporary', 'incomplete']);
+      assert.deepEqual([body.status, body.reason, body.failure, body.settled], ['truncated', 'still_open', 'generate_error', false]);
+      assert.deepEqual(record.events.filter(event => event.stage === 'regenerate').map(event => [event.step, event.blocked]), [['stop', 'incomplete']]);
     },
     async '新脚本配旧网关时照常完成，不捎记录，也不克隆响应'() {
       const app = await open({ legacy: true, before: 'const clone = Response.prototype.clone; Response.prototype.clone = function () { window.cloned = true; return clone.call(this); };' });
