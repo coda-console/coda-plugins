@@ -33,7 +33,13 @@ function pageCoda({ calls = {}, queries = {}, directory = {} } = {}) {
       if (op === 'get' && !(queries[`${ref.id} get`] ?? queries.get)) return got(ref, input);
       return (await answer(queries, ref, op, input)) ?? (op === 'list' ? { grants: [] } : undefined);
     },
-    list: async kind => { log.lists.push(kind); if (directory[kind] instanceof Error) throw directory[kind]; return directory[kind] ?? []; } };
+    // `directory` 是各台实有的条目。指明机器、只要本机的，答那台自己的全部；不指明机器的是空间目录，同宿主的投影，不含子会话（测试里标 `parent`）。
+    list: async (kind, filter, options) => {
+      log.lists.push([kind, options?.machine ?? null]);
+      const all = directory[`${options?.machine} ${kind}`] ?? directory[kind] ?? [];
+      if (all instanceof Error) throw all;
+      return options?.machine ? all.filter(entry => filter?.scope === 'local' && entry.owner?.toLowerCase() === options.machine.toLowerCase()) : all.filter(entry => entry.parent === undefined);
+    } };
 }
 
 function fixture({ replies = {}, offline = {} } = {}) {
@@ -68,11 +74,13 @@ test('list asks every machine, skips the offline ones, keeps truncated, and feed
   assert.deepEqual(model.problems.map(p => [p.memberId, p.source, p.code]), [['mac-a', 'resourceGrants', 'holder_offline'], ['mac-a', 'sessions', 'peer_offline']]);
 });
 
-test('targets come from every machine, each tagged with its holder; a machine that fails is reported, not dropped silently', async () => {
-  const f = fixture({ replies: { 'mac-a sessions.targets': new Error('没回'), 'mac-b sessions.targets': [{ kind: THREAD, id: 't-b', title: 'B 上的会话' }] } });
-  const { targets, problems } = await sessions.targets(f.members, f.ask, pageCoda());
-  assert.deepEqual(targets, [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }]);
-  assert.deepEqual(problems, [{ memberId: 'mac-a', message: '没回' }]);
+test('targets come from each machine itself, each tagged with its holder; an offline machine, or one whose sessions cannot be read, is reported, not dropped silently, and leaves the others listed', async () => {
+  const directory = { [THREAD]: [{ id: 't-a', owner: 'mac-a' }, { id: 't-b', owner: 'mac-b', spec: { title: 'B 上的会话' } }] };
+  const f = fixture({ offline: { a: true } });
+  assert.deepEqual(await sessions.targets(f.members, pageCoda({ directory })),
+    { targets: [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }], problems: [{ memberId: 'mac-a', message: 'MAC-A 离线' }] });
+  assert.deepEqual(await sessions.targets(fixture().members, pageCoda({ directory: { ...directory, 'mac-a coda/session@1': new Error('读不出来') } })),
+    { targets: [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }], problems: [{ memberId: 'mac-a', message: '读不出来' }] });
 });
 
 test('prefill locates the session on the machine it names, not the first member; a single member is the holder', async () => {
@@ -223,19 +231,25 @@ test('v2 lookup asks holder A by the original requestId: found ends the write (a
   assert.deepEqual([still.state, still.requestId], ['pending', 'req-5'], 'the same requestId is kept to ask again');
 });
 
+test('targets keep the child sessions another machine holds: the space directory leaves them out, so a holder with the friends plugin is asked for its own sessions; one without it is read from the directory', async () => {
+  const f = four({ directory: { [THREAD]: [{ id: 't-b', owner: 'mac-b' }, { id: 't-b-child', owner: 'mac-b', parent: 't-b' }, { id: 't-a', owner: 'mac-a' }] } });
+  const { targets, problems } = await sessions.targets(f.members, f.coda);
+  assert.deepEqual([targets.map(t => [t.memberId, t.id]), problems], [[['mac-a', 't-a'], ['mac-b', 't-b'], ['mac-b', 't-b-child']], []]);
+  assert.deepEqual(f.coda.log.lists.filter(([kind]) => kind === THREAD).map(([, machine]) => machine), [null, 'mac-b', 'mac-b2']);
+});
+
 test('v2 targets: holder A without the friends plugin lists its sessions from the space directory; a holder whose grant book cannot be read is left out and said so', async () => {
-  const f = four({ replies: { 'mac-b sessions.targets': [{ kind: THREAD, id: 't-b', title: 'B 上的会话' }], 'mac-b2 sessions.targets': [{ kind: THREAD, id: 't-b2', title: 'B2 上的会话' }] },
+  const f = four({
     queries: { 'mac-b2 list': refused('not_found', '没有这个协议类型的 provider：coda/resource-grant@1') },
-    directory: { [THREAD]: [{ id: 't-a', owner: 'MAC-A', spec: { title: 'A 上的会话' } }, { id: 't-x', owner: 'elsewhere' }], 'coda/session@1': [{ id: 's-a', owner: 'mac-a', status: { title: '外部会话' } }] } });
-  const { targets, problems } = await sessions.targets(f.members, f.ask, f.coda);
-  assert.deepEqual(targets, [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }, { kind: THREAD, id: 't-a', title: 'A 上的会话', memberId: 'mac-a' },
-    { kind: 'coda/session@1', id: 's-a', title: '外部会话', memberId: 'mac-a' }]);
+    directory: { [THREAD]: [{ id: 't-a', owner: 'MAC-A', spec: { title: 'A 上的会话' } }, { id: 't-b', owner: 'mac-b', spec: { title: 'B 上的会话' } },
+      { id: 't-b2', owner: 'mac-b2' }, { id: 't-x', owner: 'elsewhere' }], 'coda/session@1': [{ id: 's-a', owner: 'mac-a', status: { title: '外部会话' } }] } });
+  const { targets, problems } = await sessions.targets(f.members, f.coda);
+  assert.deepEqual(targets, [{ kind: THREAD, id: 't-a', title: 'A 上的会话', memberId: 'mac-a' }, { kind: 'coda/session@1', id: 's-a', title: '外部会话', memberId: 'mac-a' },
+    { kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }]);
   assert.deepEqual(problems, [{ memberId: 'mac-b2', message: '不能经它授出跨机会话：没有这个协议类型的 provider：coda/resource-grant@1' }]);
-  assert.deepEqual(f.asked.map(([id, type]) => [id, type]), [['mac-b', 'sessions.targets'], ['mac-b2', 'sessions.targets']], 'A is never asked: it has no friends plugin');
-  // A 离线：不列它的会话，也不读目录。
+  // A 离线：不列它的会话。
   const g = four({ offline: ['mac-a'], directory: { [THREAD]: [{ id: 't-a', owner: 'mac-a' }] } });
-  assert.deepEqual((await sessions.targets(g.members, g.ask, g.coda)).targets, []);
-  assert.deepEqual(g.coda.log.lists, []);
+  assert.deepEqual((await sessions.targets(g.members, g.coda)).targets, []);
 });
 
 test('v2 received on two of the friend\'s gateways C is one row keyed by (issuerRoot, grantId) with A as the holder; open sends the v2 locator through an online C', () => {
@@ -321,9 +335,9 @@ test('prefill with only gateway B as a member and holder A named outside it: A i
     assert.equal((await sessions.locate([b], share, coda)).member, null, JSON.stringify(share));
   // 页面照成员的样子补进来后：选择器列出 A 上的会话，授出直写 A、经 B 发通知，列表读 A 的授权簿。
   const book = bookOf('MAC-A'), a = { ...located.member, entry: null, author: null, friends: [] }, members = [b, a];
-  const asked = [], ask = async (m, type, input) => { asked.push([m.id, type]); return type === 'sessions.targets' ? [] : type === 'sessions.list' ? { granted: [], received: [], announced: [] } : { state: 'announced' }; };
+  const asked = [], ask = async (m, type, input) => { asked.push([m.id, type]); return type === 'sessions.list' ? { granted: [], received: [], announced: [] } : { state: 'announced' }; };
   const page = pageCoda({ calls: book.calls, queries: book.queries, directory: { [THREAD]: [{ id: 't-a', owner: 'mac-a', spec: { title: 'A 上的会话' } }] } });
-  assert.deepEqual((await sessions.targets(members, ask, page)).targets, [{ kind: THREAD, id: 't-a', title: 'A 上的会话', memberId: 'MAC-A' }]);
+  assert.deepEqual((await sessions.targets(members, page)).targets, [{ kind: THREAD, id: 't-a', title: 'A 上的会话', memberId: 'MAC-A' }]);
   const pal = spaceFriends(members).find(one => one.key === `person:${PAL}`);
   const made = await sessions.grant({ member: a, members, friend: pal, target: { kind: THREAD, id: 't-a', title: 'A 上的会话' }, requestId: 'req-p' }, ask, page);
   assert.deepEqual([made.grantId, made.announcedBy, page.log.calls.map(([ref, op]) => [ref.id, op])], ['g-new-1', 'mac-b', [['MAC-A', 'issue']]]);
