@@ -367,7 +367,10 @@ function fixture({ inputs, fault, auto }) {
         p.textContent = line || '\u00a0';
         content.append(p);
       }
-      bubble.append(content, button('展开'));
+      // 展开按钮可直接挂在气泡下，也可多包一层。
+      const toggle = el('div');
+      toggle.append(button('展开'));
+      bubble.append(content, numbered ? toggle : toggle.firstChild);
       const actions = el('div');
       actions.dataset.testid = 'user-turn-actions';
       actions.append(button('复制提示'), button('修改提示'));
@@ -545,7 +548,7 @@ function fixture({ inputs, fault, auto }) {
         queueMicrotask(() => {
           if (fault === '分段半行') first.data = line;
           if (fault === '分段换行节点') content.firstChild.replaceWith(content.firstChild.cloneNode(true));
-          if (fault === '分段改占位') content.lastChild.replaceChildren(el('br'));
+          if (fault === '分段改占位' && tail.length) content.lastChild.replaceChildren(el('br'));
           if (fault === '分段改回答') reply.querySelector('span').append('private');
           if (fault === '分段改编号') exchange.id = 'private';
           if (fault === '分段丢气泡') return bubble.remove();
@@ -640,7 +643,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
     const state = await page.evaluate(() => window.state);
     assert.ok(!state.bad, fault);
     assert.equal(state.created, state.pastes + Number(fault === '代理项'), fault);
-    if (!fault || fault === '问答先于外层编号' || fault === '轮次正常') {
+    if (!fault || ['问答先于外层编号', '轮次正常', '分段换行节点', '分段改占位'].includes(fault)) {
       assert.equal(state.completed, inputs.length, JSON.stringify(state.errors));
       assert.equal(state.writes, inputs.length);
       assert.deepEqual(state.sent, inputs.map(input => input.promptText));
@@ -739,12 +742,14 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
     问题节点不符: ['待号换气泡', '空问题多文字', '空问题换容器', '分段丢气泡'],
     临时页地址已变化: ['空问题换页'],
     回答节点或编号不符: ['待号换正文', '待号改正文', '空回答换节点', '空回答补重号', '空回答已有正文', '空回答已有工具栏', '分段改回答'],
-    问题文字或分段不符: ['分段换行节点', '分段改占位', '分段半行'],
+    问题文字或分段不符: ['分段半行'],
     完成回执后页面核验失败: ['回执改问', '回执换文件', '回执改占位'],
     发送后核验异常: ['未知异常'],
   })) {
     for (const fault of faults) await run(turns, fault, category);
   }
+  // 首问只挂了前半就换节点或换空行写法。补齐后整段与原文相同，照常继续。
+  for (const fault of ['分段换行节点', '分段改占位']) assert.equal((await run(turns, fault)).length, turns.length);
   for (const fault of ['待号断线', '待号取消']) await run(turns, fault);
   await run(await Promise.all([31999, 32000, 32001].map(n => plan([question(n)]))));
   for (const fault of ['拒收', '错名', '无标识', '失败', '多附件', '替换', '写后替换', '改写', '换号', '换页', '换档',

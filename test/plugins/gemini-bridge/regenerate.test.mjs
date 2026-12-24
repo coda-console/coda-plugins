@@ -295,10 +295,10 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
   };
   const thaw = app => app.tab.evaluate(() => window.thaw());
   for (const [name, message, act] of [
-    ['换页', /账号、会话或问答与本轮不符/, app => app.tab.evaluate(() => history.pushState(null, '', '/app/other'))],
-    ['换账号', /账号、会话或问答与本轮不符/, app => app.tab.evaluate(() => {
+    ['换页', /账号或会话变了/, app => app.tab.evaluate(() => history.pushState(null, '', '/app/other'))],
+    ['换账号', /账号或会话变了/, app => app.tab.evaluate(() => {
       document.querySelector('[data-test-id="google-account-button"]').ariaLabel = 'Google Account: Other (other@example.test)'; })],
-    ['手动编辑', /检测到手动操作/, async app => { await app.tab.locator('[contenteditable]').click(); await app.tab.keyboard.type('x'); }],
+    ['手动编辑', /用户自己操作/, async app => { await app.tab.locator('[contenteditable]').click(); await app.tab.keyboard.type('x'); }],
   ]) scenario('不恢复 · 标错后' + name, async () => {
     const app = await open();
     const turn = app.ask('原题', frozen(app, broken()));
@@ -309,6 +309,68 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
     assert.match(error, message);
     assert.match(error, /结果未确认/);
     assert.deepEqual([await clicks(app), (await app.sent()).length], [0, 1]);
+  });
+
+  // 工具结果发出后、回答还没来时中断。每种原因各说各的，都说明工具已执行和怎么恢复。
+  const away = () => { document.querySelector('[aria-label="关闭临时对话"]').ariaLabel = '开启临时对话'; };
+  const leave = () => history.pushState(null, '', '/app/other');
+  const guide = /工具已执行，请勿重复发送或执行工具。网页若已断开，请在本机另开一个空白 Gemini 临时对话恢复连接，先核对上次结果再继续。/;
+  const interrupted = async (act, { size = 0, prepare } = {}) => {
+    const app = await open({ result: '结果'.repeat(size) });
+    await prepare?.(app);
+    const { error } = await app.ask('原题', id => order(id), async () => {
+      await act(app);
+      return '迟到的回答';
+    });
+    assert.match(error, guide);
+    assert.deepEqual([app.pi.executed.length, (await app.sent()).length], [1, 2]);
+    await app.tab.getByText(/ · 恢复连接请另开一个空白临时对话$/).waitFor();
+    return error;
+  };
+  const cut = app => app.tab.getByRole('button', { name: /Bridge active/ }).click();
+  for (const [name, message, act] of [
+    ['换了账号', /^账号或会话变了/, app => app.tab.evaluate(() => {
+      document.querySelector('[data-test-id="google-account-button"]').ariaLabel = 'Google Account: Other (other@example.test)'; })],
+    ['离开临时页', /^账号或会话变了/, app => app.tab.evaluate(away)],
+    ['换了会话地址', /^账号或会话变了/, app => app.tab.evaluate(leave)],
+    ['本人点断开', /^用户自己操作了网页/, cut],
+    ['本人点停止后网页对不上', /^用户自己操作了网页/, async app => {
+      await app.tab.getByRole('button', { name: '停止生成' }).click();
+      await app.tab.evaluate(leave);
+    }],
+    ['回答节点没了', /^网页现状和本轮对不上，没能确认具体原因/, app => app.tab.evaluate(() => {
+      document.querySelector('[data-testid="latest-turn-exchange"] [data-test-id="model-response"]').remove(); })],
+  ]) scenario('中断原因 · ' + name, async () => {
+    const error = await interrupted(act);
+    assert.match(error, message);
+    assert.doesNotMatch(error, /上传/);
+  });
+  scenario('中断原因 · 结果走了附件时才提上传', async () => {
+    assert.match(await interrupted(cut, { size: 20_000 }), /^用户自己操作了网页.*长文本文件可能已上传给 Google，请勿手动发送残留内容。$/);
+  });
+  // 改写脚本回报里的原因，代替别的版本的脚本；删掉则和不认识新原因的旧网关一样。
+  for (const [name, blocked, message] of [
+    ['旧脚本只会说 page', 'page', /^网页现状和本轮对不上，没能确认具体原因/],
+    ['脚本带来不认识的原因', 'future', /^网页现状和本轮对不上，没能确认具体原因/],
+    ['网关没采用原因', undefined, /^网页桥生成失败。未获得可靠答复/],
+  ]) scenario('中断原因 · 新旧混用 · ' + name, async () => {
+    const error = await interrupted(app => app.tab.evaluate(leave), { prepare: app => app.tab.evaluate(blocked => {
+      window.hold = request => {
+        const body = request.data && JSON.parse(request.data);
+        if (body?.blocked) request.data = JSON.stringify({ ...body, blocked });
+      };
+    }, blocked) });
+    assert.match(error, message);
+    assert.doesNotMatch(error, /future|账号或会话/);
+  });
+  scenario('中断原因 · 已点过重新生成后离开临时页，仍说会话变了', async () => {
+    const app = await open();
+    const { error } = await app.ask('原题', broken(), async () => {
+      await app.tab.evaluate(away);
+      return '迟到的回答';
+    });
+    assert.match(error, /^账号或会话变了/);
+    assert.equal(await clicks(app), 1);
   });
 
   // 失败界面和重试按钮都还在，零点击只能来自对本人操作的识别。

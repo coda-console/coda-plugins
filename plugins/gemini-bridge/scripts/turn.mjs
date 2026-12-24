@@ -26,11 +26,14 @@ const blocks = {
   multiple: '本轮回答下的重新生成按钮不止一个，没有自动点击。',
   missing: '本轮回答下没有找到可用的重新生成按钮。',
 };
-// 本轮中断但不能认定回答失败的原因，结果按未确认处理。
+// 本轮中断但不能认定回答失败的原因，结果按未确认处理。分类只由用户脚本给出，page 是归不进其他几类时的通用说法。
 export const interruptedCode = 'response_interrupted';
 export const interruptions = {
-  page: '网页的账号、会话或问答与本轮不符，没有自动重新生成',
-  user: '检测到手动操作网页或断开连接，没有自动重新生成',
+  question: '题文变了：页面上的问题文字和发出的不一致',
+  folded: '网页把长问题折叠了，只剩开头，无法核实题文',
+  session: '账号或会话变了：网页的账号、临时对话或会话地址和本轮不同',
+  user: '用户自己操作了网页：点了停止、重试或断开，或手动编辑了输入框',
+  page: '网页现状和本轮对不上，没能确认具体原因，没有自动重新生成',
   stalled: '网页长时间没有进展，无法确认本轮是否送达或完成，没有自动重新生成',
   unclear: '已点击一次重新生成，但无法确认结果，没有再次点击',
 };
@@ -39,6 +42,9 @@ export const validResponseReason = (reason, blocked) => (reason === undefined ||
 export function responseMessage(tools, reason, blocked) {
   return (causes[reason] ?? '网页报告失败') + '，未获得可靠答复。' + (blocks[blocked] ?? '') + (tools ? '工具已执行，请勿重复执行。' : '');
 }
+// 本轮响应里的上传标记。托管网关每次回应都带这个头，先记 0，准许粘贴后改成 1。流式响应的头早已发出，改用 SSE 注释补上。
+// 上游原版网关没有这个头。
+export const uploadMark = 'x-coda-uploaded';
 export const selectionCode = 'selection_failed_before_send';
 export const truncatedCode = 'input_truncated_before_send';
 export const mismatchCode = 'input_mismatch_before_send';
@@ -65,6 +71,7 @@ export class Turns {
   #review;
   #log;
   #turn;
+  #response;
   #owners = new Map();
 
   constructor(log = () => {}) {
@@ -72,8 +79,9 @@ export class Turns {
   }
 
   // 黑匣子事件归属的轮次。轮次释放后仍保留，收得到随后的停止指令。
-  begin(turn) {
+  begin(turn, response) {
     this.#turn = turn;
+    this.#response = response;
   }
 
   // 记录出错不能影响正在服务的请求。
@@ -183,9 +191,9 @@ export class Turns {
       if (data.behaviour !== 'error' || data.command !== 'start_completion' || data.code !== responseCode ||
           !validResponseReason(data.reason, data.blocked) || data.message !== 'Coda browser action failed' ||
           Object.keys(data).length !== 7 + (data.reason !== undefined) + (data.blocked !== undefined)) return res.sendStatus(409);
-    } else if (this.#current && this.#confirmed?.tab === tab && Object.hasOwn(interruptions, data.blocked) &&
+    } else if (this.#current && this.#confirmed?.tab === tab && typeof data.blocked === 'string' &&
         (data.behaviour === 'disconnect' || (data.behaviour === 'error' && data.id === this.#current))) {
-      this.#interrupted = data.blocked;
+      this.#interrupted = Object.hasOwn(interruptions, data.blocked) ? data.blocked : 'page';
     }
     // 仅领取过的开始指令可由原登记页确认。流片段不能代替发送回执。
     if (data.behaviour === 'ack' && this.#current && data.id === this.#current) {
@@ -205,6 +213,11 @@ export class Turns {
           !plan.stage || plan.stage !== data.stage) return res.sendStatus(409);
       plan.stage = { claim: 'paste', paste: 'write', write: 'send' }[data.stage];
       this.#note('attachment', { step: data.stage, id: data.id });
+      // 准许粘贴后文件就可能已上传。随本轮响应立即告知，之后超时或网关退出也不会漏。
+      if (data.stage === 'paste') {
+        if (this.#response?.headersSent) this.#response.write(': ' + uploadMark + '\n\n');
+        else this.#response?.setHeader(uploadMark, '1');
+      }
       const payload = data.stage === 'claim' ? { text: plan.promptText, content: plan.attachment.content } : {};
       return res.status(200).json({ id: data.id, plan: data.plan, stage: data.stage, ...payload });
     }
