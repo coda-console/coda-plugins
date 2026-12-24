@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Watch } from '../../plugins/backend-watch/main.mjs';
+import { activate, deactivate, Watch } from '../../plugins/backend-watch/main.mjs';
 import { observe, initial, MINUTE } from '../../plugins/backend-watch/lib/monitor.mjs';
 import { readNotices, feed, SESSION } from '../../plugins/backend-watch/lib/notices.mjs';
 import { journal } from '../../plugins/backend-watch/lib/journal.mjs';
@@ -12,6 +12,7 @@ import { sample } from '../../plugins/backend-watch/lib/source.mjs';
 import { history } from '../../plugins/backend-watch/view/history.mjs';
 import { openStore } from '../../plugins/metrics/lib/store.mjs';
 import { pointProblem } from '@coda-console/protocol/validate';
+import manifest from '../../plugins/backend-watch/package.json' with { type: 'json' };
 import metrics from '../../plugins/metrics/package.json' with { type: 'json' };
 
 const target = 'c6297821-df4a-4405-9402-983a43a97006';
@@ -433,4 +434,26 @@ test('after losing contact the last ten windows can be backfilled without losing
   send(s, 11, [...backfill.slice(1), row(11, [], { revision: '87654321', startedAt: minute(4) })]);
   assert.deepEqual(events(s), ['opened', 'recovered']);
   assert.equal(s.versions[0].steady, 4);
+});
+
+// 宿主打开带 main 的插件视图时，只认模块登记过的，没登记就以 view_failed 拒绝。
+test('every view the manifest declares is registered before settings arrive, once, and released on stop', async t => {
+  const open = new Map(), settings = Promise.withResolvers();
+  const coda = {
+    plugin: { state: dir(t) }, handle() {}, replace: async () => [],
+    settings: { get: () => settings.promise, onChange: () => ({ dispose() {} }) },
+    views: { register(id, provider) {
+      assert.ok(!open.has(id), `${id} is registered once`);
+      open.set(id, provider);
+      return { dispose: () => open.delete(id) };
+    } },
+  };
+  t.after(deactivate);
+  const started = activate(coda);
+  assert.deepEqual([...open.keys()], manifest.contributes.views.map(view => view.id));
+  for (const provider of open.values()) assert.doesNotThrow(() => provider.open({}));
+  settings.resolve({});
+  await started;
+  deactivate();
+  assert.deepEqual([...open.keys()], []);
 });
