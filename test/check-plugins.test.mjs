@@ -50,6 +50,32 @@ test('.coda/workflows being a regular file fails', async t => {
   assert.match(problems[0], /\.coda\/workflows/);
 });
 
+test('a join trigger condition is checked with the workflow', async t => {
+  const workflow = (join, script = '') => `<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" xmlns:trigger="https://coda.pub/schema/trigger/1.0" id="run-definitions" targetNamespace="https://coda.pub/workflows/demo">
+  <process id="run" isExecutable="true">
+    <extensionElements><coda:join hook="check" ${join} /></extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-test" sourceRef="start" targetRef="test" />
+    <scriptTask id="test" scriptFormat="bash" ${script}><script>true</script></scriptTask>
+    <sequenceFlow id="to-end" sourceRef="test" targetRef="end" />
+    <endEvent id="end" />
+  </process>
+</definitions>`;
+  const problems = text => pluginProblems(plugin(t, { 'package.json': JSON.stringify(manifest), '.coda/workflows/run.bpmn': text }), 'demo');
+  assert.deepEqual(await problems(workflow('trigger:when="=event.repo = source.repo"')), []);
+  for (const [text, expected] of [
+    [workflow('trigger:when="=event.typo = source.repo"'), /event\.typo/],
+    [workflow('trigger:when="=event.repo"'), /true 或 false/],
+    [workflow('', 'trigger:when="=event.repo = source.repo"'), /coda:join/],
+  ]) {
+    const found = await problems(text);
+    assert.equal(found.length, 1);
+    assert.match(found[0], /^plugins\/demo\/\.coda\/workflows\/run\.bpmn：/);
+    assert.match(found[0], expected);
+    t.diagnostic(found[0]);
+  }
+});
+
 test('every Agent plugin declares the API Level 21 modes the protocol accepts', async () => {
   const ids = ['antigravity', 'claude', 'codex', 'cursor', 'grok', 'kimi', 'opencode'];
   for (const id of ids) {
