@@ -85,10 +85,10 @@ let server, dir, snapDir, service, put = [], children = [], told = [], asked = [
 const coda = {
   views: { register() {} }, plugin: {},
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
-  put: async (record, value) => { put.push(value.spec.resources[0]); },
-  serve: async (id, handler) => { service = handler; },
+  put: async (record, value) => { if (record.kind === 'coda/resource@1') put.push(value.spec.resources[0]); },
+  serve: async (id, handler) => { service = handler; }, stream: async () => {},
   async spawn(command, args, { env } = {}) {
-    const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe' });
+    const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe', detached: true });
     if (command === 'sh' || command === 'systemd-run') children.push(child);
     return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal),
       // 按进程退出算：Mac 版 Chrome 带起的更新程序会一直拿着错误输出，等不到它关。

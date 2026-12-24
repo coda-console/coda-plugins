@@ -431,19 +431,23 @@ const __link_mjs = (() => {
 //   opening              正在打开
 //   live                 连着
 //   reconnecting         断了，正在重连
-//   failed { reason }    连不上；还在自己重试，也可以手动
+//   failed { code, reason }  连不上；还在自己重试，也可以手动
 //   refused { reason }   不给用，不再重试
 //   unavailable { reason }  那台机器上没有可用的浏览器
-//   taken { by }         被接管
+//   taken { by }         被自己的另一台设备接管
+//   busy { by, owner }   别人在用；`by` 只有机主看得到，`owner` 是被机主接过去了
+//   ended                对方停止了分享
 //   closed { crashed, reason }  浏览器关了或意外退出了
 //   stopped              页面不看了
 const { decoder, EVENT, FRAME } = __wire_mjs;
 const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000;
 const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
 const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
+// 宿主给的：那台机器离线、那边的插件停用或正在升级。说明原因，接着重试。
+const AWAY = ['offline', 'service_unavailable'];
 
 class Link {
-  #fetch; #base; #hello; #on; #run = null; #last = null; #session = null; #tries = 0; #downAt = null; #wake = null;
+  #fetch; #base; #hello; #on; #run = null; #last = null; #session = null; #tries = 0; #downAt = null; #wake = null; #been = false;
   state = { name: 'stopped' };
 
   // `hello()` 是 /connect 的请求体，自动重连的再带上 `auto`：那时有别人在用就不接管；`on`：{ state(状态), event(事件), frame(画面), open() 新的一次连接开始了 }。
@@ -490,7 +494,7 @@ class Link {
     const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
     if (response.status === 204) return null;
     const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
-    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by });
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by, owner: answer.owner });
     return answer;
   }
   input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
@@ -515,11 +519,15 @@ class Link {
       run.abort();
       this.#session = null;
       if (problem?.code === 'taken') return this.#end({ name: 'taken', by: problem.by });
+      if (problem?.code === 'busy') return this.#end({ name: 'busy', by: problem.by, owner: problem.owner });
+      // 连上过又不给用了：分享停止了。
+      if (problem?.code === 'forbidden' && this.#been) return this.#end({ name: 'ended' });
       const final = FINAL[problem?.code];
       if (final) return this.#end({ name: final, reason: problem.message });
       const was = this.state.name;
       this.#downAt ??= Date.now();
       if (was === 'live') this.#set({ name: 'reconnecting' });
+      else if (AWAY.includes(problem?.code)) this.#set({ name: 'failed', code: problem.code, reason: problem.message });
       else if (was === 'opening' || Date.now() - this.#downAt >= GIVE_UP) this.#set({ name: 'failed', reason: problem?.code === 'browser_error' ? problem.message : null });
       await new Promise(resolve => {
         const timer = setTimeout(resolve, delayOf(this.#tries++));
@@ -542,6 +550,7 @@ class Link {
       const { session } = await this.post('connect', { ...this.#hello(), auto }, run.signal);
       if (!mine()) return;
       this.#session = session;
+      this.#been = true;
       heard();
       const response = await this.#fetch(`${this.#base}/view?session=${session}`, { signal: run.signal });
       if (!response.ok) throw new Error('画面没有接上');
@@ -563,6 +572,8 @@ class Link {
           else if (message.type === EVENT) {
             const { event } = message;
             if (event.type === 'taken') { run.abort(); return this.#end({ name: 'taken', by: event.by }); }
+            if (event.type === 'busy') { run.abort(); return this.#end({ name: 'busy', by: event.by, owner: event.owner }); }
+            if (event.type === 'exit' && event.reason === 'stopped') return this.#end({ name: 'ended' });
             if (event.type === 'exit') return this.#end({ name: 'closed', crashed: event.reason === 'crashed', reason: event.message });
             this.#on.event(event);
           }
@@ -814,7 +825,7 @@ class Panels {
           el('button', { role: 'radio', 'aria-checked': String(id === quality), onclick: () => setQuality(id) }, el('span', {}, label))))),
         this.#mac ? null : el('button', { role: 'switch', 'aria-checked': String(desktop), onclick: () => setDesktop(!desktop) }, '电脑版网页', el('i', { className: 'switch' }))),
       el('div', { className: 'list' },
-        el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
+        el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `你在 ${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
         el('button', { className: 'red', onclick: () => { this.close(); quit(); } }, el('span', {}, '关闭浏览器', el('small', {}, '登录状态会保留')))),
     ]);
   }
@@ -1078,10 +1089,13 @@ const again = label => el('button', { onclick: () => link.start() }, label);
 const OVER = {
   opening: () => [spinner(), el('b', {}, '正在打开浏览器…'), el('p', {}, machine)],
   reconnecting: () => [el('div', { className: 'capsule' }, spinner(), '正在重新连接…')],
-  failed: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
+  failed: ({ code, reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, { offline: `${machine} 不在线`, service_unavailable: '远程浏览器暂时不能用' }[code] ?? `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
   refused: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '不能使用这个浏览器'), el('p', {}, reason)],
   unavailable: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), el('p', {}, reason), again('重试')],
   taken: ({ by }) => [el('b', {}, `已被「${by}」接管`), el('p', {}, '网页还开着，那边正在用。'), again('重新连接')],
+  busy: ({ by, owner }) => by ? [el('b', {}, `「${by}」正在使用`), el('p', {}, '重新连接会接过来，那边的浏览器会关闭。'), again('重新连接')]
+    : [el('b', {}, owner ? '机主正在使用' : '有人正在用'), el('p', {}, '空出来以后再连接。'), again('再试一次')],
+  ended: () => [el('b', {}, '对方已停止分享'), el('p', {}, '要接着用，请对方再分享一次。')],
   closed: ({ crashed, reason }) => [crashed ? icon(ICONS.warn, 'warn') : null, el('b', {}, crashed ? '浏览器意外退出了' : '浏览器已关闭'),
     el('p', {}, crashed ? '重新打开会回到原来的标签页。' : reason === '浏览器已关闭' ? '登录状态还在，重新打开会回到原来的标签页。' : reason), again('重新打开')].filter(Boolean),
 };

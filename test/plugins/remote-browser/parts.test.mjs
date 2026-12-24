@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { address, allowed } from '../../../plugins/remote-browser/lib/address.mjs';
 import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { keyEvent } from '../../../plugins/remote-browser/lib/keys.mjs';
@@ -140,11 +142,13 @@ test('自动画质：跟不上就降档，跟得上慢慢升回；固定画质�
 });
 
 // —— 选哪个浏览器 ——
+// 名字里带 lingering 的留下一个辅助进程，等测试写了 `log.go`（或目录删了）才退。
 const FAKE = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
 appendFileSync(process.env.RB_LOG, process.argv.slice(1).join(' ') + '\\n');
 if (process.argv[1].includes('nosandbox')) { console.error('FATAL: No usable sandbox!'); process.exit(1); }
 const { Socket } = await import('node:net');
+if (process.argv[1].includes('lingering')) (await import('node:child_process')).spawn('sh', ['-c', 'while [ -e "$RB_LOG" ] && [ ! -e "$RB_LOG.go" ]; do sleep 0.02; done'], { stdio: 'ignore' }).unref();
 const out = new Socket({ fd: 4 });
 let rest = '';
 new Socket({ fd: 3 }).setEncoding('utf8').on('data', chunk => {
@@ -160,7 +164,7 @@ function launching(t, names, settings = { path: '', memory: 0 }, systemd = null)
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(state);
   writeFileSync(log, '');
-  const files = names.map(name => { const file = join(dir, `${name}.mjs`); writeFileSync(file, FAKE); chmodSync(file, 0o755); return file; });
+  const children = [], files = names.map(name => { const file = join(dir, `${name}.mjs`); writeFileSync(file, FAKE); chmodSync(file, 0o755); return file; });
   const coda = { plugin: { state }, async spawn(command, args, { env }) {
     if (command === 'systemctl' || (command === 'systemd-run' && !systemd)) throw new Error(`没有 ${command}`);
     if (command === 'systemd-run') {
@@ -168,10 +172,11 @@ function launching(t, names, settings = { path: '', memory: 0 }, systemd = null)
       systemd.asked.push(args.slice(0, end).join(' '));
       [command, ...args] = systemd.works ? args.slice(end) : ['false'];
     }
-    const child = spawn(command, args, { env: { ...process.env, ...env, RB_LOG: log }, stdio: 'pipe' });
+    const child = spawn(command, args, { env: { ...process.env, ...env, RB_LOG: log }, stdio: 'pipe', detached: true });
+    children.push(child);
     return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal), exited: new Promise(resolve => child.once('close', code => resolve({ code }))) };
   } };
-  return { dir, state, files, launcher: new Launcher(coda, () => settings, { candidates: files, home: dir }), runs: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
+  return { dir, log, state, files, children, launcher: new Launcher(coda, () => settings, { candidates: files, home: dir }), runs: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
 }
 
 test('候选里挑带沙箱真能启动的，结果按路径与改动时间记住', async t => {
@@ -190,8 +195,78 @@ test('候选里挑带沙箱真能启动的，结果按路径与改动时间记�
   assert.ok(args.startsWith(files[1]) && args.includes(`--user-data-dir=${join(state, 'profile')} `) && args.includes('--force-device-scale-factor=2'));
   assert.ok(runs().every(each => !each.includes('--no-sandbox')));
   assert.equal(statSync(join(state, 'profile')).mode & 0o777, 0o700);
-  launcher.wipe();
+  launcher.wipe('');
   assert.throws(() => statSync(join(state, 'profile')));
+});
+
+test('资料目录按人分：机主沿用原来的，好友各一份；清除只删这个人的，snap 版的也算', async t => {
+  const { dir, state, launcher, runs } = launching(t, ['good']), profile = person => join(state, person ? `profile-${person}` : 'profile');
+  const snap = person => join(dir, 'snap/chromium/common', person ? `coda-remote-browser-${person}` : 'coda-remote-browser');
+  for (const person of ['', 'aa', 'bb']) {
+    await (await launcher.open({ person, scale: 1 })).close();
+    assert.ok(runs().at(-1).includes(`--user-data-dir=${profile(person)} `));
+    assert.equal(statSync(profile(person)).mode & 0o777, 0o700);
+    mkdirSync(snap(person), { recursive: true });
+  }
+  const left = () => [profile, snap].flatMap(where => ['', 'aa', 'bb'].filter(person => existsSync(where(person))));
+  launcher.wipe('aa');
+  assert.deepEqual(left(), ['', 'bb', '', 'bb']);
+  launcher.wipe('');
+  assert.deepEqual(left(), ['bb', 'bb']);
+});
+
+// 主进程退了、受控端也知道了。
+const quit = async (chrome, child) => {
+  const closed = once(child, 'close');
+  await chrome.cdp.send('Browser.close');
+  await closed;
+  await tick();
+};
+
+test('同一时间只有一个浏览器：等前一个退出才开，它留下的辅助进程也算', async t => {
+  // 时钟停着，等多久都不会去结束辅助进程。
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { launcher, log, children } = launching(t, ['lingering']), first = await launcher.open({ scale: 1 }), second = launcher.open({ scale: 1 });
+  await quit(first, children[0]);
+  assert.equal(process.kill(-children[0].pid, 0), true, '主进程退了，辅助进程还在');
+  assert.equal(children.length, 1);
+  writeFileSync(`${log}.go`, '');
+  await first.close();
+  assert.throws(() => process.kill(-children[0].pid, 0), { code: 'ESRCH' });
+  await (await second).close();
+  assert.equal(children.length, 2);
+});
+
+test('进程组杀不掉、或看不了还在不在：不算退出，之后不再开', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const problem = { status: 503, message: '浏览器没有关干净，需要重启插件' };
+  for (const probe of [() => true, () => { throw Object.assign(new Error('不让看'), { code: 'EPERM' }); }]) {
+    const { launcher, children } = launching(t, ['good']), chrome = await launcher.open({ scale: 1 }), signals = [];
+    const kill = t.mock.method(process, 'kill', (pid, signal) => { assert.equal(pid, -children[0].pid); signals.push(signal); return probe(); });
+    const waiting = assert.rejects(launcher.open({ scale: 1 }), problem), exited = assert.rejects(chrome.exited, problem);
+    await quit(chrome, children[0]);
+    assert.ok(!signals.includes('SIGKILL'));
+    for (let i = 0; i < 2; i++) { t.mock.timers.tick(5000); await sleep(100); }
+    await Promise.all([waiting, exited, assert.rejects(chrome.close(), problem)]);
+    assert.ok(signals.includes('SIGKILL'));
+    await assert.rejects(launcher.open({ scale: 1 }), problem);
+    await assert.rejects(launcher.check(), problem);
+    assert.equal(children.length, 1);
+    kill.mock.restore();
+  }
+});
+
+test('自检时没关干净：马上说出来，不看后面记着能用的', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { launcher, files, runs } = launching(t, ['nosandbox', 'good']);
+  await launcher.check();
+  utimesSync(files[0], 1, 1);
+  const kill = t.mock.method(process, 'kill', () => true), refused = assert.rejects(launcher.check(), { status: 503, message: '浏览器没有关干净，需要重启插件' });
+  while (!kill.mock.callCount()) await sleep(5);
+  for (let i = 0; i < 2; i++) { t.mock.timers.tick(5000); await sleep(100); }
+  await refused;
+  kill.mock.restore();
+  assert.equal(runs().length, 3);
 });
 
 test('时区经 TZ 传入，没给就不设；关掉原生提示时，资料目录里别的设置留着', async t => {

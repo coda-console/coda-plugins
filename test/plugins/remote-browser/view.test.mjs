@@ -328,11 +328,50 @@ test('连接：被接管、浏览器没了、没有浏览器、不给用，都�
     await say(event);
     await stopped(state);
   }
-  for (const [status, code, name] of [[503, 'browser_unavailable', 'unavailable'], [403, 'forbidden', 'refused']]) {
-    server.connect = () => ({ status, error: { code, message: '原因' } });
-    link.start();
+  server.connect = () => ({ status: 503, error: { code: 'browser_unavailable', message: '原因' } });
+  link.start();
+  await settle();
+  await stopped({ name: 'unavailable', reason: '原因' });
+});
+
+test('连接：别人在用、对方停止了分享，都停下不重试；一开始就不给用的说原因', async t => {
+  const { link, server, states, wait, say } = wire(t, () => ({ status: 403, error: { code: 'forbidden', message: '原因' } }));
+  const stopped = async state => { const asked = server.asked.length; await wait(60_000); assert.deepEqual([states.at(-1), server.asked.length], [state, asked]); };
+  const connect = async answer => { server.connect = () => answer; link.start(); await settle(); };
+  link.start();
+  await settle();
+  await stopped({ name: 'refused', reason: '原因' });
+  await connect({ status: 409, error: { code: 'busy', message: '有人' }, by: null, owner: false });
+  await stopped({ name: 'busy', by: null, owner: false });
+  await connect({ session: 's' });
+  await say({ type: 'busy', by: null, owner: true });
+  await stopped({ name: 'busy', by: null, owner: true });
+  await connect({ session: 's' });
+  await say({ type: 'exit', reason: 'stopped', message: '对方已停止分享' });
+  await stopped({ name: 'ended' });
+  // 宿主先断了流，没来得及说：重连一次就知道了。
+  await connect({ session: 's' });
+  server.connect = () => ({ status: 403, error: { code: 'forbidden', message: '原因' } });
+  server.stream.close();
+  await settle();
+  await wait(delayOf(0));
+  await stopped({ name: 'ended' });
+});
+
+test('连接：那台机器离线、插件停用，马上说原因，接着重试，好了自己连上', async t => {
+  const { link, server, wait } = wire(t);
+  link.start();
+  await settle();
+  for (const code of ['offline', 'service_unavailable']) {
+    server.connect = () => ({ status: 503, error: { code, message: '原因' } });
+    server.stream.close();
     await settle();
-    await stopped({ name, reason: '原因' });
+    assert.equal(link.state.name, 'reconnecting');
+    await wait(delayOf(0));
+    assert.deepEqual(link.state, { name: 'failed', code, reason: '原因' });
+    server.connect = () => ({ session: 's' });
+    await wait(delayOf(1));
+    assert.equal(link.live, true);
   }
 });
 
