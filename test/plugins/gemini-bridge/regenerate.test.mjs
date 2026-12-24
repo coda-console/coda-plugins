@@ -274,8 +274,26 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
     assert.deepEqual([stop.basis, stop.errorCode, stop.blocked], ['status', undefined, 'ambiguous']);
   });
 
-  // 标错之后、满 1.5 秒之前发生的变化。
-  const failing = app => app.tab.waitForFunction(() => document.querySelector('[data-turn-status="failed"]'));
+  // 标错之后、满 1.5 秒之前发生的变化。网页给出回答前先停住 Date.now，窗口就一直开着，机器再慢也不会错过；定时器照常运行。
+  const frozen = (app, answer) => async () => {
+    await app.tab.evaluate(() => {
+      const now = Date.now, timer = window.setTimeout;
+      window.clock = now();
+      Date.now = () => window.clock;
+      // 脚本每核对完一遍网页就等 150 毫秒，一遍之内不会让出，所以这时失败必已读到。
+      window.setTimeout = (fn, ms) => {
+        if (ms === 150 && document.querySelector('[data-turn-status="failed"]')) window.sawFailure = true;
+        return timer(fn, ms);
+      };
+      window.thaw = () => { Date.now = now; window.setTimeout = timer; };
+    });
+    return answer();
+  };
+  const failing = async app => {
+    await app.tab.evaluate(() => { window.sawFailure = false; });
+    await app.tab.waitForFunction(() => window.sawFailure);
+  };
+  const thaw = app => app.tab.evaluate(() => window.thaw());
   for (const [name, message, act] of [
     ['换页', /账号、会话或问答与本轮不符/, app => app.tab.evaluate(() => history.pushState(null, '', '/app/other'))],
     ['换账号', /账号、会话或问答与本轮不符/, app => app.tab.evaluate(() => {
@@ -283,11 +301,10 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
     ['手动编辑', /检测到手动操作/, async app => { await app.tab.locator('[contenteditable]').click(); await app.tab.keyboard.type('x'); }],
   ]) scenario('不恢复 · 标错后' + name, async () => {
     const app = await open();
-    const turn = app.ask('原题', broken());
+    const turn = app.ask('原题', frozen(app, broken()));
     await failing(app);
-    // 等脚本读到失败，再在满 1.5 秒之前改动。
-    await app.tab.waitForTimeout(400);
     await act(app);
+    await thaw(app);
     const { error } = await turn;
     assert.match(error, message);
     assert.match(error, /结果未确认/);
@@ -301,8 +318,7 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
       if (asking) await app.tab.evaluate(() => {
         window.hold = request => request.data?.includes('"message_stream"') && new Promise(resolve => { window.confirm = resolve; });
       });
-      const turn = app.ask('原题', broken({ lingering: !asking }));
-      await failing(app);
+      const turn = app.ask('原题', asking ? broken() : frozen(app, broken({ lingering: true })));
       if (asking) {
         await app.tab.waitForFunction(() => window.confirm.name === '');
         // 停止按钮在确认期间出现，本人点掉。
@@ -311,9 +327,10 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
           stop.onclick = () => stop.remove();
           document.querySelector('form').append(stop);
         });
-      } else await app.tab.waitForTimeout(300);
+      } else await failing(app);
       await app.tab.getByRole('button', { name: '停止生成' }).click();
       if (asking) await app.tab.evaluate(() => window.confirm());
+      else await thaw(app);
       const { error } = await turn;
       assert.match(error, /网页持续标记回答失败.*检测到本人操作了停止或重试按钮，没有自动点击/);
       assert.equal(await app.tab.getByRole('button', { name: '重新生成' }).count(), 1);
@@ -325,22 +342,26 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
   scenario('不恢复 · 本人已点过重试，脚本不再点', async () => {
     const app = await open();
     await app.tab.evaluate(() => { window.fixture.dead = true; });
-    const turn = app.ask('原题', broken());
+    const turn = app.ask('原题', frozen(app, broken()));
     await failing(app);
     await app.tab.getByRole('button', { name: '重新生成' }).click();
+    await thaw(app);
     assert.match((await turn).error, /检测到本人操作了停止或重试按钮/);
     assert.equal(await clicks(app), 1);
   });
 
   for (const fetched of [true, false]) scenario('不恢复 · 标错后取消，' + (fetched ? '停止指令已送达' : '停止指令还没被网页取走'), async () => {
     const app = await open(), controller = new AbortController();
-    app.replies.push(broken());
+    app.replies.push(frozen(app, broken()));
     app.pi.messages.push({ role: 'user', content: '原题' });
     const aborted = assert.rejects(app.chat(controller.signal), { name: 'AbortError' });
     await failing(app);
     // 只让网关记下取消、不发指令时，只有点击前的确认能拦住。
-    if (fetched) controller.abort();
-    else app.turns.command('stop_response', 1000);
+    if (fetched) {
+      controller.abort();
+      while (!app.records()[0].events.some(event => event.stage === 'claim' && event.command === 'stop_response')) await app.tab.waitForTimeout(50);
+    } else app.turns.command('stop_response', 1000);
+    await thaw(app);
     await app.tab.waitForTimeout(3000);
     if (!fetched) controller.abort();
     await aborted;
@@ -359,13 +380,16 @@ test('Chromium · Google 端报错时只点一次网页自带的重新生成，�
 
   scenario('短暂标错后自行恢复时不点', async () => {
     const app = await open();
-    const turn = app.ask('原题', () => ({ text: '恢复后的回答', state: undefined }));
+    const turn = app.ask('原题', frozen(app, () => ({ text: '恢复后的回答', state: undefined })));
+    const mark = (from, to) => app.tab.evaluate(([from, to]) =>
+      document.querySelector('[data-turn-status="' + from + '"]').setAttribute('data-turn-status', to), [from, to]);
     await app.tab.waitForFunction(() => document.querySelector('[data-turn-status="settled"]'));
-    await app.tab.evaluate(() => {
-      const reply = document.querySelector('[data-turn-status="settled"]');
-      reply.setAttribute('data-turn-status', 'failed');
-      setTimeout(() => reply.setAttribute('data-turn-status', 'settled'), 900);
-    });
+    await mark('settled', 'failed');
+    await failing(app);
+    await app.tab.evaluate(() => { window.clock += 900; });
+    await failing(app);
+    await mark('failed', 'settled');
+    await thaw(app);
     assert.deepEqual(await turn, { content: '恢复后的回答' });
     assert.equal(await clicks(app), 0);
   });
