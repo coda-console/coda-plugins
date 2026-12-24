@@ -7,7 +7,7 @@ import { loadSource, revision } from './source.mjs';
 import { installation, poll } from './connection.mjs';
 import * as session from './session.mjs';
 import { toolContract } from './tools.mjs';
-import { runTurn, Turns } from './turn.mjs';
+import { runTurn, Turns, uploadMark } from './turn.mjs';
 
 const source = session.adapt(await loadSource(process.env.CODA_PLUGIN_STATE));
 const port = 3182;
@@ -86,7 +86,7 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
       return res.sendStatus(503);
     }
     if (isBusy) return res.sendStatus(409);
-    turns.begin(req.headers['x-coda-turn']);
+    turns.begin(req.headers['x-coda-turn'], res);
     next();
   });
   ` +
@@ -131,6 +131,7 @@ const server = createServer((req, res) => {
   if (url === prefix + '/v1/models' && req.method === 'GET' ||
       url === prefix + '/v1/chat/completions' && req.method === 'POST') {
     if (req.headers.origin) return reject();
+    res.setHeader(uploadMark, '0');
     req.codaRegistration = bridge.tab()?.registration;
     if (req.method === 'POST' && bridge.busy()) return res.writeHead(409).end();
     req.url = url.slice(prefix.length);

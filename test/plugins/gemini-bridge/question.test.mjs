@@ -122,6 +122,9 @@ const respond = (text, n) => ({
 
 const marker = '合成机密行';
 const result = Array.from({ length: 1080 }, (_, i) => i % 9 ? marker + ' ' + i + ' 的内容' : '').join('\n');
+// 交给 Pi 的原因按诊断码分开：折叠后无法核实，不说成题文变了。
+const reasons = { question_mismatch: '题文变了：页面上的问题文字和发出的不一致',
+  question_collapsed_unverified: '网页把长问题折叠了，只剩开头，无法核实题文' };
 const question = '第一行问题\n\n  第三行\n' + '说明文字'.repeat(300);
 
 test('Chromium · 工具结果发出后题文折叠、重挂或改写', { ...chromium, concurrency: true }, async t => {
@@ -174,10 +177,12 @@ test('Chromium · 工具结果发出后题文折叠、重挂或改写', { ...chr
     ['折叠后剩下的开头也被改过', { fold: '截断改字' }, 'question_mismatch'],
   ]) scenario('停止，不重发 · ' + name, async () => {
     const { app, answer, record, codes } = await run(options);
-    assert.match(answer.error, /网页的账号、会话或问答与本轮不符/);
+    // 交给 Pi 的提示全文。正文轮没有上传过文件，不提上传。
+    assert.equal(answer.error, reasons[code] + '。未获得可靠答复，本轮结果未确认。工具已执行，请勿重复发送或执行工具。' +
+      '网页若已断开，请在本机另开一个空白 Gemini 临时对话恢复连接，先核对上次结果再继续。');
     assert.deepEqual(codes.at(-1), ['error', code]);
     assert.equal(record.events.find(event => event.stage === 'error' && event.source === 'page').text, '问题文字或分段不符');
-    await app.tab.getByText(/问题文字或分段不符 · 本轮结果未确认，未自动重发 · 工具已执行，请勿重复执行/).waitFor();
+    await app.tab.getByText(/问题文字或分段不符 · 本轮结果未确认，未自动重发 · 工具已执行，请勿重复执行 · 恢复连接请另开一个空白临时对话$/).waitFor();
     await app.tab.waitForTimeout(1000);
     assert.equal((await app.sent()).length, 2);
   });
@@ -190,7 +195,8 @@ test('Chromium · 工具结果发出后题文折叠、重挂或改写', { ...chr
   ]) {
     scenario('前轮题文 · 生成期间 · ' + name, async () => {
       const { answer, record, app } = await run({ ...options, past: true });
-      assert.match(answer.error, /网页的账号、会话或问答与本轮不符/);
+      assert.ok(answer.error.startsWith(reasons[code] + '。'), answer.error);
+      assert.match(answer.error, /工具已执行/);
       assert.deepEqual(failure(record), [['前轮问答已变化', code]]);
       await app.tab.getByText(/前轮问答已变化 · 本轮结果未确认/).waitFor();
     });
@@ -225,7 +231,7 @@ test('Chromium · 工具结果发出后题文折叠、重挂或改写', { ...chr
   });
   for (const past of [true, false]) scenario((past ? '前轮' : '本轮') + '题文 · 生成期间被改，同时换了地址 · 不带诊断码', async () => {
     const { answer, record } = await run({ fold: '改中段', past, leave: true });
-    assert.match(answer.error, /网页的账号、会话或问答与本轮不符/);
+    assert.match(answer.error, /^账号或会话变了.*工具已执行/);
     assert.deepEqual(failure(record), [[past ? '前轮问答已变化' : '问题文字或分段不符', undefined]]);
   });
   // 首轮由 /app 换成 /app/<id> 是网页的正常更新，同一时刻的题文冲突不能丢码。
@@ -235,9 +241,20 @@ test('Chromium · 工具结果发出后题文折叠、重挂或改写', { ...chr
     ['刚渲染出来就换了一段', { fold: '改中段', late: true }, 'question_mismatch'],
   ]) scenario('首轮题文 · 换成 /app/<id> 的同时 · ' + name, async () => {
     const app = await open({ ...options, past: true, at: 1, leave: true });
-    assert.match((await app.ask(question, () => '完成')).error, /网页的账号、会话或问答与本轮不符/);
+    const { error } = await app.ask(question, () => '完成');
+    assert.ok(error.startsWith(reasons[code] + '。'), error);
     assert.deepEqual(failure(app.records()[0]), [['问题文字或分段不符', code]]);
     assert.equal((await app.sent()).length, 1);
+  });
+  // 题文一出现就停在整行，既没核实过也没有证据，一直等到停滞。
+  scenario('停滞 · 折叠后停在整行，从未核实过题文 · 说无法核实', async () => {
+    const app = await open({ fold: '整行截断', asked: null, past: true, at: 1, late: true });
+    const turn = app.ask(question.replaceAll('\n', '\n行\n'), () => '完成');
+    await app.tab.waitForSelector('[data-turn-status="settled"]');
+    await app.tab.evaluate(() => { const now = Date.now; Date.now = () => now() + 121_000; });
+    const { error } = await turn;
+    assert.ok(error.startsWith(reasons.question_collapsed_unverified + '。'), error);
+    assert.deepEqual(failure(app.records()[0]), [['未检测到本轮回复进展', 'question_collapsed_unverified']]);
   });
   scenario('前轮题文 · 被改的同时离开临时页 · 不带诊断码', async () => {
     const app = await open({ fold: '改中段', past: true });

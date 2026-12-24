@@ -12,7 +12,7 @@ import { blackbox } from '../../../plugins/gemini-bridge/scripts/blackbox.mjs';
 import { poll } from '../../../plugins/gemini-bridge/scripts/connection.mjs';
 import { canReuse, isToolReturn, previousTurn, turnInput } from '../../../plugins/gemini-bridge/scripts/session.mjs';
 import { toolContract } from '../../../plugins/gemini-bridge/scripts/tools.mjs';
-import { runTurn, Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { runTurn, Turns, uploadMark } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
 import { done, frame as sse } from './fixture.mjs';
 import { source } from './stream-fixture.mjs';
 
@@ -55,7 +55,8 @@ export async function launch(t, gemini, respond) {
         enqueue('stop_response');
         finish?.reject(Error('Cancelled'));
       });
-      turns.begin(req.headers['x-coda-turn']);
+      res.setHeader(uploadMark, '0');
+      turns.begin(req.headers['x-coda-turn'], res);
       busy = true;
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(sse({ role: 'assistant', content: '' }));

@@ -1489,8 +1489,12 @@
   const replyIssue = { text: '回答节点或编号不符' };
   const queryIssue = { text: '问题节点不符' };
   const fileIssue = { text: '问题附件不符' };
-  // 诊断码只随抛出的错误走，不留在问答或会话上，后来的别的错误不会沾上。
-  const conflictError = (conflict, Type, text = conflict.text) => Object.assign(new Type(text), { code: conflict?.code });
+  // 账号、临时页或会话地址变了，不是问答本身的冲突。
+  const moved = { moved: true };
+  // 诊断码只随抛出的错误走，不留在问答或会话上，后来的别的错误不会沾上。blocked 是交给 Pi 的原因，归不了类就是 page。
+  // 折叠后无法核实不等于文字被改，单独算一种。
+  const conflictError = (conflict, Type, text = conflict.text) => Object.assign(new Type(text), { code: conflict?.code,
+    blocked: conflict?.code === 'question_collapsed_unverified' ? 'folded' : conflict?.code ? 'question' : conflict?.moved || !temporary() ? 'session' : 'page' });
 
   // 只接受同一容器中按顺序出现的一问一答。新一轮开始后，上一轮不再带 latest 标记。
   function pairConflict(pair, query, reply, current) {
@@ -1617,11 +1621,10 @@
 
   // 页面仍停在本会话的问答上时没有返回值。各处都最后才核对它，带码就说明只有题文不符。
   function pageConflict(s) {
-    const moved = {};
     if (!s.used) return (s.auto ? noConversation() : location.pathname.replace(/\/$/, '') === s.account && blank()) ? undefined : moved;
     if (!s.page || s.page.href !== location.href) return moved;
     const nodes = conversation();
-    return nodes.length === s.page.history.length * 2 ? historyConflict(s.page.history, nodes, true) : moved;
+    return nodes.length === s.page.history.length * 2 ? historyConflict(s.page.history, nodes, true) : exchangeIssue;
   }
   function checkIdle(s) {
     let conflict;
@@ -1701,8 +1704,11 @@
   // 本次尝试是否由重新生成而来。同一轮之后的工具重写不算。
   const regenerating = turn => !!turn?.regenerated && turn.regenerated === turn.attempt;
   // 本轮中断但不能算回答失败时，交给 Pi 的原因。
-  const interruption = (s, cause) => !s.diagnostics || !s.turn?.sent ? undefined : regenerating(s.turn) ? 'unclear' :
-    s.turn.intervened ? 'user' : cause;
+  function interruption(s, cause) {
+    if (!s.diagnostics || !s.turn?.sent) return;
+    if (s.turn.intervened) return 'user';
+    return regenerating(s.turn) && !['question', 'folded', 'session', 'user'].includes(cause) ? 'unclear' : cause;
+  }
 
   function post(s, behaviour, fields = {}) {
     const trace = s.trace.splice(0);
@@ -1731,6 +1737,8 @@
     if (session !== s) return;
     session = null;
     const blocked = s.failing ? undefined : interruption(s, cause);
+    // 发过消息，或已往输入框写入、上传的页不能再连。没用过的空白页可以直接重连。
+    const spent = s.used || ['upload', 'write'].includes(s.turn?.stage);
     if (s.working) {
       reason += ' · 本轮结果未确认，未自动重发';
       if (s.turn?.sent && s.turn.returningTools) reason += ' · 工具已执行，请勿重复执行';
@@ -1738,7 +1746,7 @@
     if (s.turn?.uploading) reason += ' · 文件可能已上传给 Google，请勿手动发送残留内容或重复执行工具';
     if (s.working || s.turn) note(s, 'disconnect', { text: reason });
     stop(s);
-    show(reason + ' · 点击连接');
+    show(reason + (spent ? ' · 恢复连接请另开一个空白临时对话' : ' · 点击连接'));
     if (s.polled && !s.claiming) post(s, 'disconnect', { blocked }).catch(() => {});
     s.release?.();
   }
@@ -1912,7 +1920,7 @@
 
   // 点击后立即核验，不能等发送回执返回后才发现空壳期间的切页。
   function observeTurn(s, turn) {
-    if (!authorized(s) || !temporary()) return { text: '临时页或账号核验失败' };
+    if (!authorized(s) || !temporary()) return { ...moved, text: '临时页或账号核验失败' };
     const waiting = turn.pair.exchange && !turn.pair.ready;
     // 重新生成另有一次请求，题文仍以原来那次为证。
     if (!regenerating(turn)) turn.pair.asked = turn.capture.asked(turn.pair.question);
@@ -1922,8 +1930,8 @@
     const renamed = !turn.sawFailure && !waiting && !turn.history.length && turn.path.replace(/\/$/, '') === s.account &&
       location.pathname.startsWith(s.account + '/') && /^\/[^/]+$/.test(location.pathname.slice(s.account.length));
     // 其他换址是换了会话，不算题文的问题，不带诊断码。
-    if (issue) return renamed ? issue : { text: issue.text };
-    if (!renamed || !turn.pair.ready) return { text: '临时页地址已变化' };
+    if (issue) return renamed ? issue : { ...moved, text: issue.text };
+    if (!renamed || !turn.pair.ready) return { ...moved, text: '临时页地址已变化' };
     turn.href = location.href;
     turn.path = location.pathname;
   }
@@ -2042,10 +2050,10 @@
       const cleared = confirmed;
       confirmed = false;
       const issue = observeTurn(s, turn);
-      if (issue) throw Object.assign(conflictError(issue, VerificationError), { blocked: 'page' });
+      if (issue) throw conflictError(issue, VerificationError);
       if (turn.own && !turn.own.area.contains(turn.own.tile)) turn.own = undefined;
       if (hasAttachment(turn.own) || (turn.own && (Date.now() - turn.sentAt > 3000 || !uploaded(turn.own))))
-        throw new VerificationError('附件残留或状态变化');
+        throw conflictError({ text: '附件残留或状态变化' }, VerificationError);
       const current = turn.pair.ready && (!turn.pair.answer || turn.pair.answerId) && response(turn.pair.reply);
       if (current?.text) turn.answer = current.text;
       if (current?.text && !turn.regenerated) turn.texts.add(current.text);
@@ -2139,9 +2147,10 @@
           ready = true;
         }
       }
-      if (Date.now() - Math.max(changedAt, aliveAt) > 120000)
-        throw Object.assign(new VerificationError('未检测到本轮回复进展'), { blocked: 'stalled',
-          code: !turn.pair.questionReady && collapsed(turn.pair.body) ? 'question_collapsed_unverified' : undefined });
+      if (Date.now() - Math.max(changedAt, aliveAt) > 120000) {
+        const code = !turn.pair.questionReady && collapsed(turn.pair.body) ? 'question_collapsed_unverified' : undefined;
+        throw Object.assign(new VerificationError('未检测到本轮回复进展'), { blocked: code ? 'folded' : 'stalled', code });
+      }
       // 点击前先问网关：已取消或已结束的轮不点。随后立即从头核对一遍再点。
       if (ready || Date.now() - beatAt >= beatMs) {
         beatAt = Date.now();
@@ -2177,7 +2186,7 @@
     const check = () => {
       if (!live(s) || s.turn !== turn) throw Error('本轮已取消');
       let conflict;
-      if (!temporary() || location.href !== href || composerButton(stopLabel) ||
+      if (!temporary() || (location.href !== href && (conflict = moved)) || composerButton(stopLabel) ||
           (!s.used && placeholder !== conversation()[0]) || (conflict = pageConflict(s)))
         throw conflictError(conflict, Error, '对话页面已切换');
       if (editor() !== input) throw Error('输入框已切换');
@@ -2319,7 +2328,7 @@
       else {
         if (action.returningTools === true || action.toolContinuation === true)
           message += '。工具已执行，结果未送达网页，请勿重复执行';
-        message += '。请勿手动发送残留内容，核对记录后另开空白临时对话重新连接';
+        message += '。请勿手动发送残留内容，请先核对记录';
         if (error.truncated) message += '。请缩短输入或减少上下文';
       }
     }
@@ -2377,7 +2386,7 @@
       }
       await sleep(300);
     }
-    if (!s.failing) disconnect(s, '账号、页面或授权已更改', 'page');
+    if (!s.failing) disconnect(s, '账号、页面或授权已更改', 'session');
   }
 
   function connect(auto, enroll = false) {
@@ -2452,7 +2461,7 @@
       });
       GM_addValueChangeListener(grantKey, (_key, _old, value, remote) => {
         if (!remote) return;
-        if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改');
+        if (session?.auto && session.grant !== value) disconnect(session, '自动连接授权已更改', 'user');
         updateSwitch();
       });
       window.addEventListener('pageshow', event => { if (event.persisted) watchPage(); });

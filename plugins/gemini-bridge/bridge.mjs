@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request } from 'node:http';
 import { toolContract } from './scripts/tools.mjs';
 import { isToolReturn, toolRejection } from './scripts/session.mjs';
-import { attachmentCode, interruptedCode, interruptions, invalidRequest, mismatchCode, responseCode, responseMessage, rewriteFailed, validResponseReason, selectionCode, truncatedCode } from './scripts/turn.mjs';
+import { attachmentCode, interruptedCode, interruptions, invalidRequest, mismatchCode, responseCode, responseMessage, rewriteFailed, validResponseReason, selectionCode, truncatedCode, uploadMark } from './scripts/turn.mjs';
 
 const MODEL = 'gemini-web';
 const managedModels = ['gemini-web-hydrogen', 'gemini-web-neon', 'gemini-web-carbon'];
@@ -53,6 +53,9 @@ function chatBody(input, owner, managed) {
     stream: input.stream !== false };
 }
 
+// 用过的临时页不能再连。
+const recovery = '网页若已断开，请在本机另开一个空白 Gemini 临时对话恢复连接，先核对上次结果再继续。';
+
 const rejected = error => [invalidRequest, rewriteFailed].includes(error?.message);
 
 class ResponseFailure extends Error {
@@ -91,7 +94,7 @@ function checkGatewayError(error, beforeContent = true) {
 }
 
 // 固定 IPv4 回环，独立构造请求，不使用代理环境变量、不转发凭据、不跟随跳转。
-async function upstream(port, prefix, signal, body, session, turn) {
+async function upstream(port, prefix, signal, body, session, turn, onMark) {
   const headers = {};
   if (body) headers['content-type'] = 'application/json';
   if (session) headers['x-session-id'] = session;
@@ -104,6 +107,7 @@ async function upstream(port, prefix, signal, body, session, turn) {
     req.on('error', reject);
     req.end(body);
   });
+  onMark?.(reply.headers[uploadMark]);
   if (reply.statusCode !== 200) {
     // 只透出已知的固定提示，不把上游报错或参数原文交给客户端。
     if (prefix && body && reply.statusCode === 502 && reply.headers['content-type']?.startsWith('application/json')) {
@@ -118,7 +122,7 @@ async function upstream(port, prefix, signal, body, session, turn) {
 }
 
 // 上游每个 data 行是一帧。200 也会在流中报错，且正常结束必须有 finish_reason 和 [DONE]。
-async function forwardStream(reply, res, signal, { collect, checkCalls }, managed) {
+async function forwardStream(reply, res, signal, { collect, checkCalls }, managed, onMark) {
   if (!reply.headers['content-type']?.startsWith('text/event-stream'))
     throw failure(502, '网页桥未返回事件流');
   reply.setEncoding('utf8');
@@ -130,6 +134,7 @@ async function forwardStream(reply, res, signal, { collect, checkCalls }, manage
     rest = lines.pop();
     if (rest.length > MAX) throw failure(502, '网页桥事件过大');
     for (const line of lines) {
+      if (line === ': ' + uploadMark) onMark('1');
       if (!line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (data === '[DONE]') {
@@ -188,7 +193,8 @@ export function handler(base, port, gateway, ownerBase, box) {
     if (chat) busy = true;
     const controller = new AbortController();
     res.on('close', () => controller.abort());
-    let submitted = false, input, beat;
+    let submitted = false, mark, input, beat;
+    const onMark = value => { mark = value; };
     try {
       let body, contract;
       if (chat) {
@@ -216,11 +222,11 @@ export function handler(base, port, gateway, ownerBase, box) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
       if (gateway && prefix !== gateway.prefix) throw failure(503, '网页桥正在重启');
       submitted = true;
-      const reply = await upstream(port, prefix, signal, body, session, turn);
+      const reply = await upstream(port, prefix, signal, body, session, turn, onMark);
       let calls;
       if (input.stream !== false) {
         beat = setInterval(() => { if (res.headersSent) res.write(': keep-alive\n\n'); }, keepAliveMs);
-        calls = await forwardStream(reply, res, signal, contract, Boolean(prefix));
+        calls = await forwardStream(reply, res, signal, contract, Boolean(prefix), onMark);
       } else {
         const result = await readJSON(reply);
         if (result?.error || !result?.choices?.[0]?.message) throw failure(502, '网页桥未返回完整回复');
@@ -236,14 +242,16 @@ export function handler(base, port, gateway, ownerBase, box) {
       const failed = error instanceof ResponseFailure;
       box?.add(turn, { stage: 'error', text: error.message, code: error.code, status: error.status,
         layer: failed ? 'google' : error.layer ?? (error.status === 422 || error === toolRejection ? 'bridge' : 'http') });
-      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason, error.blocked));
+      if (failed) error = failure(422, responseMessage(isToolReturn(input.messages), error.reason, error.blocked) + recovery);
       const rejected = error === toolRejection && isToolReturn(input.messages);
       if (rejected) error = failure(422, toolRejection.message);
       let message = error.status ? error.message : '无法读取 Gemini 网页桥响应，请检查本机端口和网页连接';
-      if (gateway && submitted && (!error.status || error.status >= 500)) {
-        message += '。未获得可靠答复，本轮结果未确认。';
-        if (isToolReturn(input.messages)) message += '工具已执行。';
-        message += '自动重连只恢复连接，请勿重复发送或执行工具。长文本文件可能已上传给 Google，请勿手动发送残留内容。';
+      if (submitted && (!error.status || error.status >= 500)) {
+        if (gateway) message += '。未获得可靠答复，本轮结果未确认。' + (isToolReturn(input.messages) ? '工具已执行，' : '') +
+          '请勿重复发送或执行工具。' + recovery;
+        // 只有托管网关明确回应过、又没标记上传，才确知没有上传。流式断开或超时时没有 status，标记可能还没到。
+        const clear = mark === '0' && (error.status || input.stream === false);
+        if (!clear) message += (gateway ? '' : '。') + '长文本文件可能已上传给 Google，请勿手动发送残留内容。';
       }
       const value = { error: { type: 'bridge_error', message } };
       // 机主路由仅透传成功响应的事件流。网页离线时网关可能在首帧前就拒绝工具结果或附件。
