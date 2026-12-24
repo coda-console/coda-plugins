@@ -299,12 +299,12 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const direct = isDmId(context), messages = await (direct ? directFiles : groupFiles)(root, context);
     return messages.flatMap(({ author, from, attachments }) => {
       const source = `${context}\n${author}\n${from}`;
-      const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${sha256}\n${size}`, sha256, mime, ...more,
+      const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${sha256}\n${size}`, sha256, size, mime, ...more,
         fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
           : groups.cacheGroupAttachment({ group: context, fromAuthor: author, sha256, size, ...options }) });
       return attachments.flatMap(({ preview, ...original }) => {
-        const first = preview && file(preview, { preview: true });
-        return first ? [first, file(original, { preview: false, after: first.key })] : [file(original, { preview: false })];
+        const first = preview && file(preview);
+        return first ? [first, file(original, { after: first.key })] : [file(original)];
       });
     });
   }

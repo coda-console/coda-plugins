@@ -298,10 +298,16 @@ test('群内拨号：没带 edge 的可换路失败只排除试过的整条路�
   assert.equal(await side.tunnels.openGroupTunnel({ group: GROUP, targetAuthor: N.T.author, endpoint }), stream);
   assert.deepEqual(side.opened.map(options => names(options.route)), [['A', 'B', 'T'], ['C', 'B', 'T']]);
 
-  // 两条都忙、第三次已无别的路：no_route，带最后一次失败。
+  // 两条都忙、第三次已无别的路：抛 busy，不说没有路。
   const busy = tunnelSide(GROUP, peers, { openTunnel: async () => { throw codaError('busy', '忙'); } });
-  await assert.rejects(busy.tunnels.openGroupTunnel({ group: GROUP, targetAuthor: N.T.author, endpoint }), { code: 'no_route' });
+  await assert.rejects(busy.tunnels.openGroupTunnel({ group: GROUP, targetAuthor: N.T.author, endpoint }), { code: 'busy' });
   assert.equal(busy.opened.length, 2);
+  // 一条忙、另一条断了，也是 busy；拨满次数时同样。
+  for (const maxAttempts of [2, 3]) {
+    const errors = [codaError('busy', '忙'), codaError('hop_error', '断了')];
+    const mixed = tunnelSide(GROUP, peers, { openTunnel: async () => { throw errors.shift(); } });
+    await assert.rejects(mixed.tunnels.openGroupTunnel({ group: GROUP, targetAuthor: N.T.author, endpoint, maxAttempts }), { code: 'busy' });
+  }
   // maxAttempts 1 只拨一次，原样抛出最后的失败。
   const once = tunnelSide(GROUP, peers, { openTunnel: async () => { throw codaError('busy', '忙'); } });
   await assert.rejects(once.tunnels.openGroupTunnel({ group: GROUP, targetAuthor: N.T.author, endpoint, maxAttempts: 1 }), { code: 'busy' });

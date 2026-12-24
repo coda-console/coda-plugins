@@ -119,7 +119,8 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
 
   /**
    * 拨群友 `targetAuthor` 的端点 `endpoint`：取双向图上的最短路，建链前可换路的失败排除坏边（`err.edge` 指的那条；没指明就排除试过的
-   * 整条路，不误伤路上的健康边）后重选，至多 `maxAttempts`（1 到 3，默认 3）次；不可换路的失败原样抛出，无路可达抛 no_route。
+   * 整条路，不误伤路上的健康边）后重选，至多 `maxAttempts`（1 到 3，默认 3）次；不可换路的失败原样抛出。换不出别的路时，有一条回过
+   * busy 就抛它，否则抛 no_route；拨满次数时，有一条回过 busy 就抛它，否则原样抛最后一次的失败。
    * 本机在该群的任期结束（退群、换身份、停机）或 `signal` 中止，都立即停止换路、取消开通，并销毁已交出的流。给已建好的 `Duplex`。
    */
   async function openGroupTunnel({ group, targetAuthor, endpoint, signal, maxAttempts = MAX_ATTEMPTS }) {
@@ -133,11 +134,12 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
     if (!graph.nodes.has(targetAuthor)) throw fail('invalid_state', '对方不是这个群的成员或已被拉黑');
     const cut = signal ? AbortSignal.any([term.ctrl.signal, signal]) : term.ctrl.signal;
     const excludedEdges = new Set(), excludedRoutes = new Set();
-    let last = null;
+    // busy：有一条路只是一时太忙，换不出别的路或拨满次数时抛它，调用方才知道过一会儿就行。
+    let last = null, busy = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (cut.aborted) throw fail('aborted', '已取消，或本机在这个群的任期已结束');
       const picked = findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor, excludedEdges, excludedRoutes });
-      if (!picked) throw fail('no_route', `群里没有到对方的可用路径${last ? `（最后一次失败：${last.message}）` : ''}`);
+      if (!picked) throw busy ?? fail('no_route', `群里没有到对方的可用路径${last ? `（最后一次失败：${last.message}）` : ''}`);
       const { route, fullRoute } = picked;
       let stream;
       try {
@@ -145,13 +147,14 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
       } catch (e) {
         if (!isReroutableTunnelError(e)) throw e;
         last = e;
+        if (e.code === 'busy') busy = e;
         if (Number.isInteger(e.edge) && e.edge >= 0 && e.edge < route.length) excludedEdges.add(edgeKey(fullRoute[e.edge].author, fullRoute[e.edge + 1].author));
         else excludedRoutes.add(routeKey(fullRoute));
         continue;
       }
       return held(stream, cut, '隧道已中断：已取消，或本机在这个群的任期已结束');
     }
-    throw last ?? fail('no_route', '群里没有到对方的可用路径');
+    throw busy ?? last ?? fail('no_route', '群里没有到对方的可用路径');
   }
 
   // 直连拨好友 `author` 的机器 `machine` 的附件端点：须是此刻可对话的好友、且这台机器此刻绑定着，否则 invalid_state（稍后再来）。

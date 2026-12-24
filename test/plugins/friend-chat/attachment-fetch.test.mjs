@@ -110,6 +110,21 @@ for (const [name, prepare] of Object.entries(talks)) {
     assert.equal(dials(net, b).length, count + 1);
     assert.ok(sentIn(dials(net, b).at(-1)) < two.length - left + 1024);
   });
+
+  test(`${name}：开隧道被限速（busy）：App 一直听到「正在取回」，半秒后就取到`, async t => {
+    const [net, a, b] = await network(t, ['A', 'B']), { where, other, say } = await prepare(net, a, b);
+    const open = b.coda.openTunnel;
+    let refused = 0;
+    b.coda.openTunnel = async () => { refused++; throw Object.assign(new Error('隧道被拒：busy'), { code: 'busy', effects: 'none' }); };
+    await say([await attach(a, where, randomBytes(100))]);
+    await until(() => refused === 1, '撞上限速');
+    await pause();
+    const blob = await blobOf(b, other);
+    assert.deepEqual(await answer(b, blob), [409, 'not_ready', SOON]);
+    b.coda.openTunnel = open;
+    await net.clock.advance(500);
+    await arrived(b, blob);
+  });
 }
 
 test('好友不在线：App 听到「等对方上线」，退避重试；别的好友照常取；好友回来随 Accord 变化立即取，不等退避到点', async t => {
@@ -121,7 +136,8 @@ test('好友不在线：App 听到「等对方上线」，退避重试；别的�
   await until(async () => (await answer(me, await blobOf(me, off)))[2] === AWAY, '说清在等什么');
   const tries = () => net.tunnels.filter(one => one.route[0] === 'Off').length;
   assert.equal(tries(), 1, '一位不在线，三份附件一起等，不挨个拨');
-  for (const [wait, total] of [[4999, 1], [1, 2], [9999, 2], [1, 3], [20_000, 4], [40_000, 5], [60_000, 6], [60_000, 7]]) {
+  // 之后三份都在了，每轮同时试两份。
+  for (const [wait, total] of [[4999, 1], [1, 3], [9999, 3], [1, 5], [20_000, 7], [40_000, 9], [60_000, 11], [60_000, 13]]) {
     await net.clock.advance(wait);
     await until(() => tries() === total && net.active.size === 0, `推进 ${wait} 后试过 ${total} 次`);
     await pause();
@@ -133,22 +149,23 @@ test('好友不在线：App 听到「等对方上线」，退避重试；别的�
   for (const index of [0, 1, 2]) await arrived(me, await blobOf(me, off, index), '回来就取');
 });
 
-test('一位好友的大文件停着不动：别人的照常取，同一人后来的预览图也照样来；停满一分钟断开，之后接着取', async t => {
-  const [net, me, slow, other] = await network(t, ['M', 'Slow', 'Other']), big = randomBytes(300_000), small = randomBytes(500);
+test('一位好友的大文件停着不动：别人的照常取，同一人后来的小件照样来、大件要等；停满一分钟断开，之后接着取', async t => {
+  const [net, me, slow, other] = await network(t, ['M', 'Slow', 'Other']), big = randomBytes(3_000_000), small = randomBytes(500);
   net.wire = async ({ tunnel, from, offset, chunk }) => (from === 'target' && offset > 60_000 && tunnel.path[1] === slow ? new Promise(() => {}) : chunk);
   await send(net, slow, me, [await attach(slow, { peer: me.root }, big)]);
   await until(async () => await heldBy(me, sha(big)) > 0, '取了一些就停住');
   assert.deepEqual(await answer(me, await blobOf(me, slow)), [409, 'not_ready', SOON]);
   await send(net, slow, me, [await attach(slow, { peer: me.root }, randomBytes(50_000), { preview: small })]);
+  await send(net, slow, me, [await attach(slow, { peer: me.root }, randomBytes(2_100_000))]);
   await send(net, other, me, [await attach(other, { peer: me.root }, randomBytes(50_000))]);
   await arrived(me, await blobOf(me, other), '别人的照常');
-  await arrived(me, (await messages(me, slow)).at(-1).parts[0].preview, '预览图照样来');
-  assert.equal((await answer(me, await blobOf(me, slow)))[0], 409, '同一人的原件一次一个');
+  await arrived(me, await blobOf(me, slow, 1), '小件照样来');
+  assert.equal((await answer(me, await blobOf(me, slow)))[0], 409, '同一人的大件一次一个');
   net.wire = null;
   await net.clock.advance(60_000);
   await until(async () => (await answer(me, await blobOf(me, slow, 0)))[2] === AWAY, '停满一分钟算断了');
   await net.clock.advance(5000);
-  for (const index of [0, 1]) await arrived(me, await blobOf(me, slow, index), '接着取完');
+  for (const index of [0, 2]) await arrived(me, await blobOf(me, slow, index), '接着取完');
 });
 
 test('先预览图后原件：预览图没到，原件不开始', async t => {
@@ -290,8 +307,7 @@ test('解除好友、退群：停取，没取到的答取不到，已有的照�
   await arrived(b, had);
   await arrived(b, hadShared);
   net.wire = ({ from, chunk }) => (from === 'target' ? new Promise(() => {}) : chunk);
-  // 同一个人的原件一次只取一份：单聊带预览图，走预览那一路，两段对话才同时有一条在取。
-  await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(200), { preview: randomBytes(20) })]);
+  await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(200))]);
   await a.engine.sendText(group, '[图片] b.jpg', undefined, { attachments: [await attach(a, { group }, randomBytes(201))] });
   await until(async () => (await b.texts(group)).length === 2, 'B 收到第二条');
   const [never, neverShared] = [await blobOf(b, a), await blobOf(b, group)];

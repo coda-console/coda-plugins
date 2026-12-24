@@ -97,7 +97,7 @@
 经 Level 43 的 `coda.openTunnel` / `coda.serveTunnel`，同群成员即使不是直连好友，也能经群里的直连好友逐跳转运一条端到端的双工流；单聊好友之间用同一个端点直连取附件。
 
 - **选路**：图的节点是群里活跃、未拉黑成员钉死的（个人公钥, 机器）；边只在双方当前任期的邻居快照**互相**列出对方时才有（单边公布不建边）；本机出发的第一跳另须是本机 Accord 里实际绑定的直连好友（机器一致、无冲突、未拉黑；对方 24h 证书过期照样算）。确定性地取最短简单路径：边数最少者优先，同长按途经作者逐个字典序取最小（即按作者字典序遍历邻居的 BFS 结果），至多 6 条边。
-- **换路**：建链前失败且宿主明确标了 `effects: 'none'`、错误码是 `next_unavailable`、`opening_timeout`、`hop_error` 或 `busy` 的，带了合法 `edge`（从 0 起算）就排除那条断边，没带就只排除试过的整条路径（不误伤路上的健康边），再按同样规则选下一条不同的路；`maxAttempts` 须为 1 到 3 的整数（默认 3，否则 `invalid_input`）；其余失败（`denied`、`no_cert`、`endpoint_unavailable` 等）或 `effects` 不是 `none` 的立即停止，不重放、不盲目绕路，免得重复触发终点。
+- **换路**：建链前失败且宿主明确标了 `effects: 'none'`、错误码是 `next_unavailable`、`opening_timeout`、`hop_error` 或 `busy` 的，带了合法 `edge`（从 0 起算）就排除那条断边，没带就只排除试过的整条路径（不误伤路上的健康边），再按同样规则选下一条不同的路；换不出别的路时，有一条回过 `busy` 就原样抛那个 `busy`，否则抛 `no_route`；拨满次数时，有一条回过 `busy` 同样抛它，否则原样抛最后一次的失败；`maxAttempts` 须为 1 到 3 的整数（默认 3，否则 `invalid_input`）；其余失败（`denied`、`no_cert`、`endpoint_unavailable` 等）或 `effects` 不是 `none` 的立即停止，不重放、不盲目绕路，免得重复触发终点。
 - **发起端随任期中止**：拨号前取本机在该群的当前任期信号，与调用方的 `signal` 合并，管住整个换路循环、`coda.openTunnel` 与交出的流：退群、任期变化、换身份、停机或调用方取消，立即停止换路、取消开通，已交出的流以 `interrupted` 销毁，不交出半截附件。
 - **中继放行**：票据的 `policy` 是本插件、`context` 是群 ID，本机在籍，路由上的源、目标、前后跳都是该群钉死机器的活跃未拉黑成员，前后两条边都在双向图里，才放行，并交出本人当前任期的信号 `{ allow: true, signal }`。退群、任期变化、换身份或引擎停止即撤销这个信号，宿主立即强拆借道本机的该群隧道，本机作为终点在服务的端点流也一并销毁。中继只经手开通票据和密文流，不碰附件内容。
 - **附件端点 `attachment`**：取的一方一分钟没再收到一个字节就断开，算 `interrupted`。终点只认宿主端到端认证的源 `peer`（不看中继身份），群里源须是该群钉死机器的活跃未拉黑成员。请求是一行 `{ "v": 1, "sha256": "…", "offset"?: n }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size, offset? }` 再流式写从 `offset` 起的正文（没带、为 0 或超过总长就从 0 给，头里没有 `offset`），或 `{ ok: false, code, message }`（如 `not_found`）。请求至多留 1 KiB：超过的或带多余内容的，等源端正常结束写半边后回 `{ ok: false, code: 'invalid_request', message }` 并结束；超过 8 KiB 视为滥用直接强拆。
@@ -125,8 +125,8 @@
 - **读**：带附件的消息，`parts` 是「附言（有才有）＋各媒体片段」，`text` 仍是代写文字。片段从一开始就带 `blob`（有预览图就带 `preview`），指向本插件的 `attachment` 服务：`<本机个人身份>/<dm 或 grp>/<会话 ID 其余部分>/<sha256>`。单聊、群聊都从存下的原件解释出描述（单聊另有 `machine`），逐项校验。没有附件的消息读出来与以前一样。片段算进一页 768 KiB 的预算。
 - **旧消息**：升级前收到的带附件单聊消息，存着原件的直接读出附件，只存了文字的等下次同步换成原件（见「升级与退回」）；ID、顺序、游标、`head` 都不变，原件已不在的保持文字。
 - **取哪些**：由已存的消息与附件存储现推，不另存待取清单。启动、收到消息、Accord 变化、群变化、`provideSessions` 切换时重算（关掉时不等会话投影写完，在取的立即断开）。只取此刻可对话的好友、在籍的群里别人发的、本机还没有的；不再该取的立即断开。本人发的（含本人另一台电脑）不取。
-- **先后与并发**：先预览图后原件，两路各至多同时 4 份，同一个人每路至多 1 份，几个人都在等时最久没轮到的先取。所以一个大文件或一位不在线的好友占不满位置。
-- **重试**：没取成按来源（哪段对话里谁的哪台机器）退避，5 秒起翻倍、封顶 60 秒；Accord 一变，离上次满 5 秒的立即再试。对方明确没有（`not_found`），或大小、摘要不符（`integrity_error`），只搁下这一份，6 小时后（或重启后）再试。没取完的留着续传。
+- **先后与并发**：按大小分两路，预览图和不超过 2 MiB 的原件走「小件」，更大的走「大件」；每路至多同时 4 份，同一个人小件至多同时 2 份、大件至多 1 份，原件等自己的预览图先有结论，几个人都在等时最久没轮到的先取、每人先各占一份。所以一个大文件或一位不在线的好友占不满位置，大文件在取时语音和小图照样来。
+- **重试**：没取成按来源（哪段对话里谁的哪台机器）退避，5 秒起翻倍、封顶 60 秒；Accord 一变，离上次满 5 秒的立即再试。宿主回 `busy`（同一位好友的隧道开得太快）时对方在线，0.5 秒起翻倍、封顶 5 秒再试，仍算「正在取回」，也不计入上面的退避次数；同一来源并行的几份里有连不上的，按连不上退避，不被 `busy` 的短等待盖住。对方明确没有（`not_found`），或大小、摘要不符（`integrity_error`），只搁下这一份，6 小时后（或重启后）再试。没取完的留着续传。
 - **取内容**：有就给 `200` / `206`（支持单段 `Range`，越界 `416`），流式、不整份进内存；没有时：
 
 | 情况 | 应答 |
@@ -187,7 +187,7 @@
 | `beginGroupAttachment` | `{ group, size, sha256?, name?, mime? }` | 开始分块分享（授权绑定本人当前任期）：`size` 为 1 字节到 100 MiB 的整数；同时在传的至多 4 个（闲置 10 分钟以上的让位），满了 `busy`；回 `{ uploadId, chunkBytes }`（`chunkBytes` 为 49152） |
 | `appendGroupAttachment` | `{ uploadId, offset, bytesBase64 }` | 按序写一块：`offset` 须正好等于已收字节数，块解码后 1 字节到 48 KiB 且不超出 `size`；回 `{ received }`；上传不存在或已作废 `not_found` |
 | `commitGroupAttachment` | `{ uploadId }` | 收满 `size` 才可提交：摘要与声明的不符 `integrity_error`，本人已不在开始时那一任期 `invalid_state`（这两种上传都作废）；成功回 `{ sha256, size, name?, mime? }` |
-| `fetchGroupAttachment` | `{ group, fromAuthor, sha256 }` | 经群内隧道向群友流式取授权给本群的附件，大小与 SHA-256 校验通过才原子存进本机，本机已有同一份就不再取，断线后再取从断点续，只回 `{ sha256, size, chunkBytes }`，正文用下一个动作分段读；无路 `no_route`，对方没有或没授权给本群 `not_found`，校验失败 `integrity_error`，退群或中断 `interrupted` |
+| `fetchGroupAttachment` | `{ group, fromAuthor, sha256 }` | 经群内隧道向群友流式取授权给本群的附件，大小与 SHA-256 校验通过才原子存进本机，本机已有同一份就不再取，断线后再取从断点续，只回 `{ sha256, size, chunkBytes }`，正文用下一个动作分段读；无路 `no_route`，隧道一时太忙 `busy`（稍后可重试），对方没有或没授权给本群 `not_found`，校验失败 `integrity_error`，退群或中断 `interrupted` |
 | `readGroupAttachmentChunk` | `{ group, sha256, offset, length }` | 分段读回本机在这个群发过或取回过的附件（退群后也能读）：`offset` 在 `[0, size)`，`length` 为 1 到 49152；没有 `not_found`；回 `{ offset, size, eof, bytesBase64 }` |
 | `friend-request-dismiss` | `{ group, requestId }` | 忽略一条收到的申请，回 `{ result, snapshot }`（`result` 为 `{ requestId, status, dismissed }`：只有待审的改为 `dismissed`，已同意或已结案的不改、给实际状态与 `dismissed: false`）；写入成功后读快照失败时保留 `result`，改回 `snapshotError` 而不带 `snapshot` |
 
