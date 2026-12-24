@@ -4,6 +4,7 @@
 import { createGroupViewBridge } from './lib/group-view-bridge.mjs';
 import { startGroupEngine } from './lib/group-engine.mjs';
 import { startService } from './lib/service.mjs';
+import { runAll } from './lib/teardown.mjs';
 
 let engine = null, service = null;
 const handles = [];
@@ -11,7 +12,7 @@ const handles = [];
 export async function activate(coda) {
   engine = await startGroupEngine(coda);
   try { service = await startService(coda, { groups: engine }); } catch (e) {
-    await engine.stop();
+    await engine.stop().catch(error => console.error('[friend-chat] 启动失败后停群引擎出错：', error?.message ?? error));
     engine = null;
     throw e;
   }
@@ -30,8 +31,10 @@ export async function activate(coda) {
 }
 
 export async function deactivate() {
-  for (const handle of handles.splice(0)) handle?.dispose?.();
-  await service?.stop();
-  await engine?.stop();
-  service = engine = null;
+  await runAll([
+    ...handles.splice(0).map(handle => () => handle?.dispose?.()),
+    () => service?.stop(),
+    () => engine?.stop(),
+    () => { service = engine = null; },
+  ]);
 }
