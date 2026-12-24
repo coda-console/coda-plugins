@@ -56,6 +56,7 @@ const PAGES = {
       };
       addEventListener('touchend', () => { ends++; show(); });
       addEventListener('click', event => { if (event.isTrusted) clicks++; show(); });
+      addEventListener('touchmove', event => { if (event.touches[0].clientX === 120) document.title = '滑到120'; });
     </script>
     <input ${box('end', 20)}><input ${box('start', 80)}><input ${box('idle', 140)}><input ${box('plain', 200)}>
     <div ${box('rich', 260)} contenteditable><p style="margin:0;height:40px">字</p></div>
@@ -326,7 +327,12 @@ test('网页取消了触摸：没有聚焦、滑动、双指、长按都不说',
   await silent('没有聚焦', 1);
   const slide = async (top, ...xs) => {
     await touch('start', [40, top + 20]);
-    for (const x of xs) { await touch('move', [x, top + 20]); await sleep(16); }
+    for (const x of xs) {
+      await touch('move', [x, top + 20]);
+      // 机器忙时 Chrome 把连着的几次移动并成最后一次：等网页收到最远的这次再往回滑，不然它看到的是原地点了一下。
+      if (x === 120) await titled(page, '滑到120');
+      else await sleep(16);
+    }
     await touch('end');
   };
   await slide(80, 60, 90, 120, 150);
