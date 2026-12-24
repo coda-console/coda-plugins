@@ -57,6 +57,8 @@ export function turnInput(body, previous) {
     throw Error('工具续轮的网页连接已失效，未重发');
   const enabled = hasTools(body);
   return {
+    // 工具续轮要重申的原问题：调用链之前最后一条用户消息，同一逻辑轮的每批结果都是这一条。
+    ...(isToolReturn(messages) && { question: messageText(messages.findLast(message => message.role === 'user')?.content) }),
     messages: previous ? messages.slice(previous.length) : messages,
     hasTools: enabled,
     schema: enabled && !previous ? schema(body) : '',

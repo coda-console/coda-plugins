@@ -198,3 +198,14 @@ test('Pi rejects unauthorized forget calls and invalid participant paths before 
   for (const value of [undefined, '../' + participant, 'invalid', [participant]])
     await assert.rejects(forget({ participant: value }, request), { code: 'invalid_input', effects: 'none' });
 });
+
+test('网页入口地址写不下时激活失败，不留下回环监听', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'pi-web-entry-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  mkdirSync(join(state, 'webchat-entry'));
+  const listening = () => process.getActiveResourcesInfo().filter(name => name === 'TCPServerWrap').length;
+  const before = listening();
+  await assert.rejects(activate({ ...runtimeHost(), plugin: { state } }), { code: 'EISDIR' });
+  await new Promise(setImmediate);
+  assert.equal(listening(), before);
+});

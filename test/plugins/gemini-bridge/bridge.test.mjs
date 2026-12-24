@@ -112,6 +112,29 @@ test('端口切到其他服务时不会发送会话正文，即使客户端缓�
   assert.deepEqual(calls, ['GET /v1/models']);
 });
 
+test('首帧之后长时间没有内容时按时发注释行保活，不改变回复，结束后停发', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let upstream;
+  const app = await setup(t, res => {
+    upstream = res;
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).write(frame({ role: 'assistant' }));
+  });
+  const reader = (await app.chat()).body.pipeThrough(new TextDecoderStream()).getReader();
+  const read = async () => (await reader.read()).value;
+  assert.equal(await read(), frame({ role: 'assistant' }));
+  // 十分钟只有思考。Pi 的空闲计时最短可设 30 秒，任何一次间隔都不超过它的一半。
+  for (let i = 0; i < 40; i++) {
+    t.mock.timers.tick(15_000);
+    assert.equal(await read(), ': keep-alive\n\n');
+  }
+  const answer = frame({ content: '答' }) + frame({}, 'stop') + done;
+  upstream.end(answer);
+  let rest = '';
+  for (let part; (part = await read()) !== undefined;) rest += part;
+  assert.equal(rest, answer);
+  t.mock.timers.tick(60_000);
+});
+
 test('收到首帧即可取消，并发请求不入桥，断开传递给上游', { timeout: 5000 }, async t => {
   const closed = Promise.withResolvers();
   const app = await setup(t, res => {

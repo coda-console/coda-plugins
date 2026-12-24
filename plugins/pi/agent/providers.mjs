@@ -48,6 +48,8 @@ export async function listModels(row, key, fetcher = fetch) {
     reasoning: row.reasoning ?? true,
     // The entry's own declaration is kept as listed, so a cached model can be worked out again under the settings of the day.
     modalities: model.input_modalities,
+    // Model Router 的本机网页入口给出的来源绑定；Pi 把它随模型交给插件入口核对选档。
+    webBinding: model.webchat_binding,
     input: inputs(row, model.id, model.input_modalities),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: [model.context_length, model.max_model_len, model.meta?.n_ctx_train].find(n => Number.isInteger(n) && n > 0) ?? row.contextWindow ?? 128000,
@@ -73,6 +75,9 @@ export function webChatService(env = process.env) {
   const service = parse(env.CODA_MODEL_PROVIDERS)?.[WEB_CHAT];
   if (service?.api === 'openai-completions' && /^http:\/\/127\.0\.0\.1:\d+\/resources\/openai-completions\/[a-f0-9-]{36}\/webchat\/[a-f0-9-]{36}\/v1$/.test(service.url)) return service;
 }
+
+// 插件模块起这个文件读宿主此刻给的本机网页入口（main.mjs）。
+if (import.meta.main) process.stdout.write(webChatService()?.url ?? '');
 
 export default async function codaProviders(pi) {
   const rows = parse(process.env.CODA_PLUGIN_SETTINGS)['pi.providers'] ?? {};

@@ -16,6 +16,7 @@ import { webChoiceDigest, WEB_CHAT, WEB_MODEL, parseModelValue, modelValue } fro
 import { catalog } from '../../../plugins/pi/agent/isolated-providers.mjs';
 import configuredProviders from '../../../plugins/pi/agent/providers.mjs';
 import webChatProvider from '../../../plugins/pi/agent/webchat-provider.mjs';
+import { activate, deactivate } from '../../../plugins/pi/main.mjs';
 import { setup, frame, done } from '../gemini-bridge/fixture.mjs';
 
 async function codaProviders(pi) {
@@ -24,8 +25,7 @@ async function codaProviders(pi) {
 }
 
 // 两个宿主资源入口都在随机回环。只去掉宿主加在本机 URL 前的资源前缀，不另起真实网页或网关。
-async function exposed(t, base, dispatch) {
-  const prefix = '/resources/openai-completions/' + randomUUID();
+async function exposed(t, base, dispatch, prefix = '/resources/openai-completions/' + randomUUID()) {
   const server = createServer((req, res) => {
     if (!req.url.startsWith(prefix + '/')) return res.writeHead(404).end();
     req.url = req.url.slice(prefix.length);
@@ -34,7 +34,9 @@ async function exposed(t, base, dispatch) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  return { api: 'openai-completions', url: 'http://127.0.0.1:' + server.address().port + prefix + base };
+  const service = { api: 'openai-completions', url: 'http://127.0.0.1:' + server.address().port + prefix + base };
+  const close = async () => { server.closeAllConnections(); server.close(); await once(server, 'close'); };
+  return Object.defineProperty(service, 'close', { value: close });
 }
 
 function env(t, services, rows) {
@@ -274,6 +276,119 @@ test('机主网页请求遇到断连、流中错误或超限，只发一次且 P
   assert.equal(posts, 3);
 });
 
+test('入口换了或端口换了：同一绑定下换新入口重发一次，网关只收到一份；绑定变了或网关可能收到时不重发', async t => {
+  const { normalizeContext } = await import('../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/index.js');
+  // 网关按 answer 应答；web 是托管网页桥当下列出的具名模型。
+  let posts = 0, asked = 0, answer, web = ['gemini-web-neon'];
+  const gateway = async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web', owned_by: 'google-web-bridge', web_models: web }] }));
+    await json(req);
+    posts++;
+    if (answer) return answer(res);
+    res.writeHead(200, { 'content-type': 'text/event-stream' }).end(frame({ role: 'assistant', content: 'ok' }) + frame({}, 'stop') + done);
+  };
+  const owner = await exposed(t, '/webchat/' + randomUUID() + '/v1', gateway);
+  const direct = await exposed(t, '/' + randomUUID() + '/v1', gateway);
+  const spawned = services => () => ({ CODA_MODEL_PROVIDERS: JSON.stringify(services()) });
+  const host = services => (file, args) => {
+    const child = spawn(file, args, { env: spawned(services)() });
+    child.exited = once(child, 'exit').then(([code]) => ({ code }));
+    return child;
+  };
+  const state = env(t, {}, {});
+  const router = new RouterServer({});
+  const port = await router.listen();
+  t.after(async () => { router.webChat.dispose(); await router.close(); });
+  let route, drop;
+  // 丢掉绑定记录再起一个实例，等于插件更新后模型路由换了随机入口。
+  function restart(selection = OWNER_BRIDGE) {
+    router.webChat?.dispose();
+    rmSync(join(state, 'router', 'webchat-binding'), { force: true });
+    router.webChat = new WebChat({
+      plugin: { state: join(state, 'router') },
+      spawn: host(() => ({ [BRIDGE]: direct, [OWNER_BRIDGE]: owner })),
+      modelServices: { registerLocal(id, entry) { route = entry.url; return { dispose() {} }; } },
+    }, port, { id: 'machine', owner: 'owner' });
+    router.webChat.configure({ 'model-router.webChat': selection });
+  }
+  // 宿主本机模型代理：资源前缀固定，后面是模型路由当下的路径。
+  const resource = '/resources/openai-completions/' + randomUUID();
+  const dispatch = (req, res) => drop && req.method === 'POST' ? drop(req, res) : router.dispatch(req, res);
+  let proxy = await exposed(t, '', dispatch, resource);
+  const current = () => ({ api: 'openai-completions', url: proxy.url + new URL(route).pathname });
+  const resolve = host(() => ({ [WEB_CHAT]: current() }));
+  await activate({
+    plugin: { state },
+    spawn(file, args) { asked++; return resolve(file, args); },
+    protocols: { register: () => ({ dispose() {} }) },
+    handle: async () => ({ dispose() {} }),
+    settings: { onChange: () => ({ dispose() {} }) },
+    async list() { return []; },
+    async replace() {},
+  });
+  t.after(deactivate);
+  restart();
+  process.env.CODA_MODEL_PROVIDERS = JSON.stringify({ [WEB_CHAT]: current() });
+  async function session() {
+    let row;
+    await webChatProvider({ registerProvider(provider, value) { row = value; } });
+    const model = { ...row.models.find(m => m.id === 'gemini-web-neon'), provider: WEB_CHAT, api: row.api, baseUrl: row.baseUrl };
+    const context = normalizeContext({ messages: [{ role: 'user', content: 'once', timestamp: Date.now() }] });
+    const sessionId = randomUUID();
+    return (options) => row.streamSimple(model, context, { apiKey: 'none', sessionId, reasoning: 'high', maxRetries: 2, timeoutMs: 5000, ...options }).result();
+  }
+  async function sent(ask, expected, options) {
+    const reply = await ask(options);
+    assert.deepEqual([reply.stopReason, posts, asked], expected, reply.errorMessage);
+    return reply.errorMessage;
+  }
+
+  const old = await session();
+  await sent(old, ['stop', 1, 0]);
+  restart();
+  await sent(old, ['stop', 2, 1]);
+  await sent(old, ['stop', 3, 1]);
+  // 代理换了端口，旧端口连接被拒。
+  await proxy.close();
+  proxy = await exposed(t, '', dispatch, resource);
+  await new Promise(done => setTimeout(done, 50));
+  await sent(old, ['stop', 4, 2]);
+
+  // 旧进程启动时读模型也走同一条换入口的路。
+  restart();
+  const respawned = await session();
+  assert.equal(asked, 3);
+  await sent(respawned, ['stop', 5, 3]);
+
+  // 网关已经收到请求：它的任何答复、超时和连接中断都不重取、不重发。
+  for (const [status, expected] of [[404, /未能完成请求/], [503, /连接 Coda/]]) {
+    answer = res => res.writeHead(status).end();
+    assert.match(await sent(respawned, ['error', posts + 1, 3]), expected);
+  }
+  answer = res => res.destroy();
+  await sent(respawned, ['error', 8, 3]);
+  answer = () => {};
+  await sent(respawned, ['error', 9, 3], { timeoutMs: 1000 });
+  answer = undefined;
+  // 请求发出后连接中途断开。
+  drop = async (req, res) => { await json(req); posts++; restart(); res.destroy(); };
+  await sent(respawned, ['error', 10, 3]);
+  drop = undefined;
+
+  // 同一绑定但新入口已不列这个模型，或换了来源：保留原来的提示。
+  web = [];
+  assert.match(await sent(respawned, ['error', 10, 4]), /404.*没有这个本机入口/);
+  web = ['gemini-web-neon'];
+  restart(BRIDGE);
+  assert.match(await sent(respawned, ['error', 10, 5]), /404.*没有这个本机入口/);
+  restart();
+  const rebound = await session();
+  await sent(rebound, ['stop', 11, 6]);
+  router.webChat.configure({ 'model-router.webChat': '' });
+  router.webChat.configure({ 'model-router.webChat': OWNER_BRIDGE });
+  assert.match(await sent(rebound, ['error', 11, 7]), /404.*没有这个本机入口/);
+});
+
 test('托管网页的三个模型在机主路由下传递三档推理强度，同批两项工具按原 ID 回传', async t => {
   const ai = '../../../plugins/pi/node_modules/@earendil-works/pi-ai/dist/';
   const { normalizeContext } = await import(ai + 'utils/transcript.js');
@@ -383,7 +498,7 @@ test('离线 Pi 内嵌扩展从本轮 Coda MCP 回传完整文本，多轮工具
       }
       return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
     }
-    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web' }] }));
+    if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web', webchat_binding: 'source' }] }));
     posts.push(await json(req));
     const batch = posts.length === 1 ? [0, 1] : posts.length === 2 ? [2, 3] : [];
     const calls = batch.map((i, index) => ({ index, id: 'call_' + i, type: 'function', function: { name: read, arguments: JSON.stringify({ index: i }) } }));
@@ -397,7 +512,7 @@ test('离线 Pi 内嵌扩展从本轮 Coda MCP 回传完整文本，多轮工具
   const base = 'http://127.0.0.1:' + server.address().port;
   const service = { api: 'openai-completions', url: base + '/resources/openai-completions/' + randomUUID() + '/webchat/' + randomUUID() + '/v1' };
   mkdirSync(join(dir, 'webchat'));
-  writeFileSync(join(dir, 'webchat', id), webChoiceDigest(id, service.url, WEB_MODEL));
+  writeFileSync(join(dir, 'webchat', id), webChoiceDigest(id, service.url, WEB_MODEL, undefined, 'source'));
   const config = join(dir, 'fixture.json');
   writeFileSync(config, JSON.stringify({ coda: { url: base + '/mcp', exposure: 'direct' } }));
   const child = spawn(process.execPath, [
@@ -413,11 +528,14 @@ test('离线 Pi 内嵌扩展从本轮 Coda MCP 回传完整文本，多轮工具
   const prompt = message => child.stdin.write(JSON.stringify({ type: 'prompt', message }) + '\n');
   let errors = '', turns = 0;
   child.stderr.on('data', chunk => { errors += chunk; });
+  child.stdin.write(JSON.stringify({ type: 'get_available_models' }) + '\n');
   prompt('first');
+  let listed;
   const { createInterface } = await import('node:readline');
   for await (const line of createInterface({ input: child.stdout })) {
     const event = JSON.parse(line);
     if (event.type === 'response' && !event.success) assert.fail(event.error);
+    if (event.command === 'get_available_models') listed = event.data.models.find(m => m.provider === WEB_CHAT);
     if (event.type !== 'agent_end') continue;
     const last = event.messages.at(-1);
     assert.equal(last.stopReason, 'stop', last.errorMessage + errors);
@@ -425,6 +543,7 @@ test('离线 Pi 内嵌扩展从本轮 Coda MCP 回传完整文本，多轮工具
     prompt('followup');
   }
   assert.equal(turns, 2, errors);
+  assert.equal(listed.webBinding, 'source');
   assert.equal(posts.length, 4);
   assert.deepEqual(executed.sort(), [0, 1, 2, 3]);
   assert.deepEqual(posts[2].messages.filter(m => m.role === 'tool').map(m => m.content), texts);

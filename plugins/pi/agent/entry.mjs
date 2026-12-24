@@ -82,14 +82,14 @@ function readWebChoice(session) {
   catch (error) { return error.code === 'ENOENT' ? null : ''; }
 }
 
-function webFingerprint(session) {
+function webFingerprint(session, bound = true) {
   const service = webChatService();
   const model = session.currentModelValue;
   const level = session.currentThinkingLevel;
-  if (!service || !isWebModel(model) || !WEB_IDS.includes(parseModelValue(model).modelId) ||
-      !session.models.some(m => m.provider === WEB_CHAT && modelValue(m) === model) ||
+  const listed = session.models.find(m => m.provider === WEB_CHAT && modelValue(m) === model);
+  if (!service || !isWebModel(model) || !WEB_IDS.includes(parseModelValue(model).modelId) || !listed ||
       (model !== WEB_MODEL && (!WEB_LEVELS.includes(level) || !session.thinkingLevels.includes(level)))) return null;
-  return webChoiceDigest(session.sessionId, service.url, model, level);
+  return webChoiceDigest(session.sessionId, service.url, model, level, bound && listed.webBinding);
 }
 
 function saveWebChoice(session, value) {
@@ -104,7 +104,15 @@ function saveWebChoice(session, value) {
 }
 
 function restoreWebChoice(session) {
-  const saved = readWebChoice(session);
+  let saved = readWebChoice(session);
+  // 1.6.10 及以前的指纹认整个入口路径；入口没换过就原地改成认绑定的指纹。改写不了按没有指纹处理。
+  if (saved && saved === webFingerprint(session, false)) {
+    try { saveWebChoice(session, saved = webFingerprint(session)); }
+    catch (e) {
+      log(`网页模型指纹改写失败：${e.message}`);
+      saved = null;
+    }
+  }
   if (saved && saved === webFingerprint(session)) {
     session.chosenModelValue = session.currentModelValue;
     if (session.currentModelValue !== WEB_MODEL) session.chosenThinkingLevel = session.currentThinkingLevel;
