@@ -222,14 +222,14 @@ test('断线自己重连，网页还在，头一张画面解不开也接着画�
   stage.offline = true;
   await page.until('正在重连', 'document.getElementById("over").textContent.includes("正在重新连接")');
   await sleep(700);
-  await page.run('(() => { const decode = createImageBitmap; window.decoded = -1; window.createImageBitmap = async blob => { if (!++window.decoded) throw new Error("坏图"); return decode(blob); }; })()');
+  await page.run(`(() => { const decode = createImageBitmap; window.decoded = -1; window.createImageBitmap = async blob => { if (!++window.decoded) throw new Error("坏图"); return decode(blob); };
+    const { prototype } = CanvasRenderingContext2D, { drawImage } = prototype; window.painted = false; prototype.drawImage = function (...given) { drawImage.apply(this, given); window.painted = true; }; })()`);
   stage.offline = false;
   await page.run('dispatchEvent(new Event("online"))');
   await page.until('重新连上', 'document.getElementById("over").hidden');
   await page.titled('第二页');
   // 新的连接画出过一张，才收点按。
-  await page.until('画出下一张', 'window.decoded > 0');
-  await sleep(100);
+  await page.until('画出下一张', 'window.painted');
   await page.inPage(100, 100);
   await page.titled('选好');
   const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
