@@ -278,7 +278,7 @@ export function createSessionRead(coda, { signSessionRead, retractSessionRead, p
     return { grantId, state: 'retracted' };
   }
 
-  // 只供旧页面（0.45.3 及更早）：一条消息装下全部会话，超过宿主的 128 KiB 会被丢弃；现在的页面自己读空间目录（view/session-adapter.mjs 的 targets）。
+  // 只供旧页面（0.45.3 及更早）：一条消息装下全部会话，超过宿主的 128 KiB 会被丢弃；现在的页面自己用 coda.list 读（view/session-adapter.mjs 的 targets）。
   async function targets() {
     const records = await Promise.all(SESSION_TARGET_KINDS.map(kind => coda.list(kind, { scope: 'local' })));
     return records.flatMap((entries, index) => entries.filter(row => row.local === true).map(row => ({

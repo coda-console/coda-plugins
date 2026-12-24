@@ -76,26 +76,26 @@ export async function list(members, ask, coda, onHolderGrants = () => {}) {
   return reads;
 }
 
+// 页面读会话记录的条目（两种都读到才算读到）；`args` 是 coda.list 种类之后的参数。
+const sessionEntries = async (coda, ...args) => (await Promise.all(SESSION_KINDS.map(async kind => (await coda.list(kind, ...args)).map(entry => ({ ...entry, kind }))))).flat();
 /**
- * 全空间可授出的会话，每条带上它的持有机 `memberId`：在线的各台不论装没装好友插件，都从空间目录读它的会话记录；
- * 不问各台的模块（sessions.targets）：会话多的机器那一条回复会超过宿主给页面的消息上限（128 KiB），被丢掉后只能等到超时。
- * 只列此刻能经 coda/resource-grant@1 授出的持有机：读不了它的授权簿的、装了好友插件却离线的、目录读不到的写进 problems。
+ * 全空间可授出的会话，每条带上它的持有机 `memberId`：装了好友插件的，页面直接向那台要它本机的会话记录（空间目录里别台的会话不含子会话）；
+ * 在线却没装的只能从空间目录读。不问各台的模块（sessions.targets）：会话多的机器那一条回复会超过宿主给页面的消息上限（128 KiB），被丢掉后只能等到超时。
+ * 只列此刻能经 coda/resource-grant@1 授出的持有机：读不了它的授权簿的、装了好友插件却离线的、会话读不到的写进 problems，不影响别台。
  */
 export async function targets(members, coda) {
   const online = members.filter(m => !m.offline);
-  const [probes, directory] = await Promise.all([
-    Promise.all(online.map(m => coda.query(book(m.id), 'list', { limit: 1 }).then(() => null, error => error))),
-    online.length ? Promise.all(SESSION_KINDS.map(kind => coda.list(kind).then(entries => entries.map(entry => ({ ...entry, kind }))))).then(lists => lists.flat(), error => ({ error }))
-      : [],
-  ]);
-  const able = online.filter((m, i) => !probes[i]), problem = (m, message) => ({ memberId: m.id, message });
-  return {
-    targets: directory.error ? [] : able.flatMap(m => directory.filter(entry => sameId(entry.owner, m.id))
-      .map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id }))),
-    problems: [...members.filter(m => m.offline && m.loaded !== false).map(m => problem(m, offlineError(m).message)),
-      ...(directory.error ? able.map(m => problem(m, directory.error.message)) : []),
-      ...online.flatMap((m, i) => (probes[i] ? [problem(m, `不能经它授出跨机会话：${probes[i].message}`)] : []))],
-  };
+  let shared;
+  const directory = () => (shared ??= sessionEntries(coda));
+  const entriesOf = async m => (m.loaded === false ? (await directory()).filter(entry => sameId(entry.owner, m.id)) : sessionEntries(coda, { scope: 'local' }, { machine: m.id }));
+  const reads = await Promise.all(online.map(async m => {
+    const [grants, entries] = await Promise.allSettled([coda.query(book(m.id), 'list', { limit: 1 }), entriesOf(m)]);
+    if (grants.status === 'rejected') return { problem: { memberId: m.id, message: `不能经它授出跨机会话：${grants.reason.message}` } };
+    if (entries.status === 'rejected') return { problem: { memberId: m.id, message: entries.reason.message } };
+    return { targets: entries.value.map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id })) };
+  }));
+  return { targets: reads.flatMap(read => read.targets ?? []),
+    problems: [...members.filter(m => m.offline && m.loaded !== false).map(m => ({ memberId: m.id, message: offlineError(m).message })), ...reads.flatMap(read => read.problem ?? [])] };
 }
 
 /**

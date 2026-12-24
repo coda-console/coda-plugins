@@ -33,7 +33,13 @@ function pageCoda({ calls = {}, queries = {}, directory = {} } = {}) {
       if (op === 'get' && !(queries[`${ref.id} get`] ?? queries.get)) return got(ref, input);
       return (await answer(queries, ref, op, input)) ?? (op === 'list' ? { grants: [] } : undefined);
     },
-    list: async kind => { log.lists.push(kind); if (directory[kind] instanceof Error) throw directory[kind]; return directory[kind] ?? []; } };
+    // `directory` 是各台实有的条目。指明机器、只要本机的，答那台自己的全部；不指明机器的是空间目录，同宿主的投影，不含子会话（测试里标 `parent`）。
+    list: async (kind, filter, options) => {
+      log.lists.push([kind, options?.machine ?? null]);
+      const all = directory[`${options?.machine} ${kind}`] ?? directory[kind] ?? [];
+      if (all instanceof Error) throw all;
+      return options?.machine ? all.filter(entry => filter?.scope === 'local' && entry.owner?.toLowerCase() === options.machine.toLowerCase()) : all.filter(entry => entry.parent === undefined);
+    } };
 }
 
 function fixture({ replies = {}, offline = {} } = {}) {
@@ -68,13 +74,13 @@ test('list asks every machine, skips the offline ones, keeps truncated, and feed
   assert.deepEqual(model.problems.map(p => [p.memberId, p.source, p.code]), [['mac-a', 'resourceGrants', 'holder_offline'], ['mac-a', 'sessions', 'peer_offline']]);
 });
 
-test('targets come from the space directory, each tagged with its holder; an offline machine, or a directory that cannot be read, is reported, not dropped silently', async () => {
+test('targets come from each machine itself, each tagged with its holder; an offline machine, or one whose sessions cannot be read, is reported, not dropped silently, and leaves the others listed', async () => {
   const directory = { [THREAD]: [{ id: 't-a', owner: 'mac-a' }, { id: 't-b', owner: 'mac-b', spec: { title: 'B 上的会话' } }] };
   const f = fixture({ offline: { a: true } });
   assert.deepEqual(await sessions.targets(f.members, pageCoda({ directory })),
     { targets: [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }], problems: [{ memberId: 'mac-a', message: 'MAC-A 离线' }] });
-  assert.deepEqual(await sessions.targets(fixture().members, pageCoda({ directory: { ...directory, 'coda/session@1': new Error('目录不可用') } })),
-    { targets: [], problems: [{ memberId: 'mac-a', message: '目录不可用' }, { memberId: 'mac-b', message: '目录不可用' }] });
+  assert.deepEqual(await sessions.targets(fixture().members, pageCoda({ directory: { ...directory, 'mac-a coda/session@1': new Error('读不出来') } })),
+    { targets: [{ kind: THREAD, id: 't-b', title: 'B 上的会话', memberId: 'mac-b' }], problems: [{ memberId: 'mac-a', message: '读不出来' }] });
 });
 
 test('prefill locates the session on the machine it names, not the first member; a single member is the holder', async () => {
@@ -225,7 +231,14 @@ test('v2 lookup asks holder A by the original requestId: found ends the write (a
   assert.deepEqual([still.state, still.requestId], ['pending', 'req-5'], 'the same requestId is kept to ask again');
 });
 
-test('v2 targets: every holder, with or without the friends plugin, lists its sessions from the space directory; a holder whose grant book cannot be read is left out and said so', async () => {
+test('targets keep the child sessions another machine holds: the space directory leaves them out, so a holder with the friends plugin is asked for its own sessions; one without it is read from the directory', async () => {
+  const f = four({ directory: { [THREAD]: [{ id: 't-b', owner: 'mac-b' }, { id: 't-b-child', owner: 'mac-b', parent: 't-b' }, { id: 't-a', owner: 'mac-a' }] } });
+  const { targets, problems } = await sessions.targets(f.members, f.coda);
+  assert.deepEqual([targets.map(t => [t.memberId, t.id]), problems], [[['mac-a', 't-a'], ['mac-b', 't-b'], ['mac-b', 't-b-child']], []]);
+  assert.deepEqual(f.coda.log.lists.filter(([kind]) => kind === THREAD).map(([, machine]) => machine), [null, 'mac-b', 'mac-b2']);
+});
+
+test('v2 targets: holder A without the friends plugin lists its sessions from the space directory; a holder whose grant book cannot be read is left out and said so', async () => {
   const f = four({
     queries: { 'mac-b2 list': refused('not_found', '没有这个协议类型的 provider：coda/resource-grant@1') },
     directory: { [THREAD]: [{ id: 't-a', owner: 'MAC-A', spec: { title: 'A 上的会话' } }, { id: 't-b', owner: 'mac-b', spec: { title: 'B 上的会话' } },

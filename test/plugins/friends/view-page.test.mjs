@@ -27,7 +27,7 @@ const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }),
 const RG = 'coda/resource-grant@1';
 function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode,
   grants = (target, op) => (op === 'list' ? { grants: [] } : { status: 'not-found' }), directory = {}, modelIds = () => { throw Object.assign(new Error('没有这个叶子'), { code: 'not_found' }); } } = {}) {
-  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 }, answered = [];
+  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], ownLists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 }, answered = [];
   const got = async (target, { grantId }) => (await grants(target, 'list', {}))?.grants?.find(one => one.grantId === grantId)
     ?? answered.findLast(([id, one]) => id === target.id && one?.grantId === grantId)?.[1];
   const coda = {
@@ -58,13 +58,14 @@ function strictCoda(page, { silent, sendFail, watch, call, machines = [A], recor
       for (const owner of records) cb({ type: 'ADDED', entry: { owner, spec: { author: AUTHOR }, status: { friends: [] } } });
       return watch ? watch(kind, log) : Promise.resolve({ dispose() {} });
     },
-    async list(kind) {
+    async list(kind, filter, options) {
       log.lists.push(kind);
+      if (options?.machine) log.ownLists.push([kind, options.machine]);
       if (kind === 'coda/machine@1') return [...offline.map(id => ({ id, status: { offline: true } })), ...directory[kind] ?? []];
       // 只取一次：有的测试用一次性的 getter 按顺序给目录。
       const value = directory[kind];
       if (value instanceof Error) throw value;
-      return value ?? [];
+      return options?.machine ? (await value ?? []).filter(entry => entry.owner?.toLowerCase() === options.machine.toLowerCase()) : value ?? [];
     },
     async query(target, op, params) {
       log.queries.push({ target, op, params });
@@ -3014,7 +3015,7 @@ test('a catalog that cannot be read is said so in the picker, with the machine a
   assert.ok(!alert().textContent.includes('远程执行机器'));
 });
 
-// 会话多的机器：模块的一条回复装不下（宿主丢弃超过 128 KiB 的消息，页面等到超时），清单改从空间目录读。
+// 会话多的机器：模块的一条回复装不下（宿主丢弃超过 128 KiB 的消息，页面等到超时），清单改由页面直接向那台读。
 test('a machine with more sessions than one 128 KiB module message can carry has every one of them listed, without asking its module', async t => {
   const many = Array.from({ length: 1600 }, (_, i) => ({ id: `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', spec: { title: `会话 ${i} ${'长标题'.repeat(10)}` } }));
   assert.ok(JSON.stringify(many.map(one => ({ kind: 'coda/thread@1', id: one.id, title: one.spec.title }))).length > 128 * 1024);
@@ -6045,7 +6046,7 @@ for (const [heading, resource, field, value, action, expected] of [
       else { buttonIn(page, detail, '授予…').fire('click'); await flush(); }
       const edit = () => field ? type(inputIn(page, form, field), value) : pickIn(page, form, resource).fire('click');
       const writes = () => log.sent.filter(s => ['grants.grant', 'grants.restrict', 'agents.grant', 'agents.edit'].includes(s.msg.type));
-      const opens = () => log.lists.filter(k => k === 'coda/session@1').length;
+      const opens = () => log.ownLists.filter(([kind, machine]) => kind === 'coda/session@1' && machine === 'b').length;
       // 命中后选择器也会读取会话清单，只有定位还要查机器目录。
       const machinesRead = () => log.lists.filter(k => k === 'coda/machine@1').length;
       const initial = opens(), reads = machinesRead();
