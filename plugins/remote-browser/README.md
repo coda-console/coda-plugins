@@ -96,7 +96,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | `focus` | `editable, input, mode`：焦点在不在可输入处；`input` 是输入框的 `type`、`textarea` 或 `richtext`，`mode` 是网页写的 `inputmode`，没有为 `null` |
 | `dialog` | `dialog: null` 或 `{ kind, message, default, url }`，`kind` 是 `alert`、`confirm`、`prompt`、`beforeunload` |
 | `select` | `select: null` 或 `{ id, multiple, options: [{ index, label, group, disabled, selected }], rect }`；`rect` 是 `{ x, y, width, height }`，算不出时为 `null` |
-| `tap` | 无：刚才点到了能打字的地方，在它引起的 `focus` 之后；网页自己聚焦不说 |
+| `tap` | 无：刚才点到了能打字的地方，在它引起的 `focus` 之后；网页自己聚焦不说，网页取消了触摸又没让那里得到焦点的也不说 |
 | `file` | `multiple, message`：文件选择被拦下 |
 | `download` | `url, name, message`：下载被取消 |
 | `error` | `code, message`：`navigation_failed`、`blocked_scheme`、`page_crashed` |

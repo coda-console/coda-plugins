@@ -30,12 +30,21 @@ function world(binding) {
     offer(select, [clientX, clientY]);
   };
   document.addEventListener('mousedown', event => { if (event.button === 0) point(event); }, true);
-  // 铺开成列表的（多选、size 大于 1）用手指点时，Chrome 不等 mousedown 就改了选中，要在抬手时拦下；滑动它的不算点。
+  // 一根手指点按的那次 touchstart；多根手指、滑开了的是 null。
   let began = null;
-  document.addEventListener('touchstart', event => { began = event.touches.length === 1 ? event.touches[0] : null; }, { capture: true, passive: true });
+  const near = ({ changedTouches: [{ clientX, clientY }] }) => Math.hypot(clientX - began.touches[0].clientX, clientY - began.touches[0].clientY) < 10;
+  document.addEventListener('touchstart', event => { began = event.touches.length === 1 ? event : null; }, { capture: true, passive: true });
+  document.addEventListener('touchmove', event => { if (began && !near(event)) began = null; }, { capture: true, passive: true });
   document.addEventListener('touchend', event => {
-    const select = selectOf(event), { clientX, clientY } = event.changedTouches[0];
-    if (began && (select?.multiple || select?.size > 1) && Math.hypot(clientX - began.clientX, clientY - began.clientY) < 10) point(event);
+    if (!event.isTrusted || !began || !near(event)) return;
+    // 铺开成列表的（多选、size 大于 1）用手指点时，Chrome 不等 mousedown 就改了选中，要在抬手时拦下；滑动它的不算点。
+    const select = selectOf(event);
+    if (select?.multiple || select?.size > 1) point(event);
+    // 网页取消了触摸就没有 click：等它处理完这次抬手，焦点在点到的输入处才算点到。按住 500 毫秒以上是长按。
+    const start = began, path = event.composedPath();
+    if (event.timeStamp - start.timeStamp < 500) setTimeout(() => {
+      if ((start.defaultPrevented || event.defaultPrevented) && typed(path[0]) && document.hasFocus() && typed(focused()) && path.includes(focused())) tell({ kind: 'tap' });
+    });
   }, { capture: true, passive: false });
   document.addEventListener('keydown', event => {
     const select = event.isTrusted && selectOf(event);

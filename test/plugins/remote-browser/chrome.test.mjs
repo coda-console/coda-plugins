@@ -44,6 +44,32 @@ const PAGES = {
     <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
   '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
   '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();addEventListener('click',e=>{if(e.target!==q)document.title=e.pageX+','+e.pageY})</script>` }),
+  // 自己处理触摸的网页：取消触摸，Chrome 就不再合成 click。标题记下网页收到了第几次抬手，和收到的可信 click 数。
+  '/touchy': port => `<body style="margin:0"><script>
+      let ends = 0, clicks = 0;
+      const show = () => document.title = ends + '抬' + clicks + '点';
+      const own = (element, cancel, act) => {
+        element.addEventListener(cancel, event => event.preventDefault(), { passive: false });
+        element.addEventListener('touchend', act);
+      };
+      addEventListener('touchend', () => { ends++; show(); });
+      addEventListener('click', event => { if (event.isTrusted) clicks++; show(); });
+    </script>
+    <input ${box('end', 20)}><input ${box('start', 80)}><input ${box('idle', 140)}><input ${box('plain', 200)}>
+    <div ${box('rich', 260)} contenteditable><p style="margin:0;height:40px">字</p></div>
+    <button ${box('bold', 320)}>粗</button><div ${box('host', 380)}></div>
+    <iframe src="http://localhost:${port}/touchy-frame" style="position:absolute;left:20px;top:440px;width:200px;height:40px;border:0"></iframe>
+    <script>
+      own(end, 'touchend', () => end.focus());
+      own(start, 'touchstart', () => start.focus());
+      own(idle, 'touchend', () => {});
+      own(rich, 'touchend', () => rich.focus());
+      own(bold, 'touchend', () => {});
+      const inner = host.attachShadow({ mode: 'open' }).appendChild(document.createElement('input'));
+      own(inner, 'touchend', () => inner.focus());
+    </script>`,
+  '/touchy-frame': () => `<body style="margin:0"><input id=q style="width:200px;height:40px"><script>
+    q.addEventListener('touchend', event => { event.preventDefault(); q.focus(); });</script>`,
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
 let server, dir, snapDir, service, put = [], children = [];
@@ -250,6 +276,65 @@ test('正在输入的框滚进视口，回答它在视口里的上下边；不�
   await titled(page, '滚到900');
   const { box } = (await page.act({ action: 'reveal' })).body;
   assert.ok(box.top >= 0 && box.bottom <= VIEWPORT.height, JSON.stringify(box));
+});
+
+// 这两条排在双指放大那条前面：双指之后，Chrome 不再把触摸事件交给这个标签页里的网页，只剩 click。
+test('网页取消了触摸又自己聚焦输入框：点一次说一次，在焦点之后', { skip }, async () => {
+  const page = await phone('/touchy');
+  let count = 0;
+  const said = async (what, top) => {
+    await tap(page, top);
+    count++;
+    await until(what, () => page.events('tap').length === count);
+    await sleep(400);
+    assert.equal(page.events('tap').length, count, what);
+    assert.equal(page.events('focus').at(-1).editable, true, what);
+    assert.equal(page.read.findLastIndex(each => each.event?.type === 'tap') > page.read.findLastIndex(each => each.event?.type === 'focus'), true, what);
+  };
+  await said('touchend 里取消', 20);
+  await said('已经聚焦的再点一次', 20);
+  await said('touchstart 里取消', 80);
+  await said('富文本', 260);
+  await said('shadow DOM 里的', 380);
+  await titled(page, '5抬0点');
+  await said('跨域 iframe 里的', 440);
+  await said('普通输入框只说一次', 200);
+  await titled(page, '6抬1点');
+});
+
+test('网页取消了触摸：没有聚焦、滑动、双指、长按都不说', { skip }, async () => {
+  const page = await phone('/touchy'), touch = (phase, ...points) => page.input([{ type: 'touch', phase, points: points.map(([x, y], id) => ({ id, x, y })) }]);
+  const silent = async (what, ends) => {
+    await until(what, () => page.events('page').at(-1).title === `${ends}抬0点`);
+    await sleep(400);
+    assert.equal(page.events('tap').length, 0, what);
+  };
+  await tap(page, 140);
+  await silent('没有聚焦', 1);
+  const slide = async (top, ...xs) => {
+    await touch('start', [40, top + 20]);
+    for (const x of xs) { await touch('move', [x, top + 20]); await sleep(16); }
+    await touch('end');
+  };
+  await slide(80, 60, 90, 120, 150);
+  await silent('滑动', 2);
+  await slide(80, 60, 90, 120, 90, 60, 40);
+  await silent('滑出去又回到原处', 3);
+  await touch('start', [40, 100]);
+  await touch('start', [40, 100], [120, 100]);
+  await touch('end', [40, 100]);
+  await touch('end');
+  await silent('双指', 5);
+  await touch('start', [40, 100]);
+  await sleep(700);
+  await touch('end');
+  await silent('长按', 6);
+  // 上面这几下网页都聚焦了输入框：点别处、点没有聚焦的那个，也不算点到它。
+  assert.equal(page.events('focus').at(-1).editable, true);
+  await tap(page, 320);
+  await silent('点按钮', 7);
+  await tap(page, 140);
+  await silent('点另一个没有聚焦的', 8);
 });
 
 test('没有手机视口声明的网页缩着显示：点按、双指放大后再点都落在看见的地方；点到输入框才说', { skip }, async () => {
