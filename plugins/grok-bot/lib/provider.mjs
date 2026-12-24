@@ -181,7 +181,7 @@ export class Provider {
     while (!signal.aborted) {
       try {
         const bot = this.bots.get(id).bot;
-        const baseline = await history(this.auth.client, bot);
+        const baseline = await history(this.auth.client, bot, signal);
         if (signal.aborted) break;
         const previous = this.mirrors.get(id);
         this.clearMirror(id);

@@ -641,9 +641,10 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     toldPairs();
     clearTimeout(debounce);
     clearInterval(interval);
-    for (const handle of handles.splice(0)) handle?.dispose?.();
+    // 先关库再撤登记：撤登记报错也不把库留着。
     store?.close();
     store = null;
+    for (const handle of handles.splice(0)) handle?.dispose?.();
   }
 
   // 只核本次发现涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。

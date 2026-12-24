@@ -20,8 +20,6 @@ const report = what => error => console.error(`观测存储：${what}：${error?
 // 给调用方看的失败摘要：只留信息本身，去掉绝对路径，至多 200 字。
 const brief = (what, error) => `${what}：${String(error?.message ?? error).replace(/(?<![\w.])(?:\/[\w.@~-]+)+/g, '<路径>')}`.slice(0, 200);
 
-let current = null;
-
 export async function activate(coda) {
   let store = null, scheduler = null, stopped = false, ready = false, notified = false, signature = null, loop = null, pending = false;
   let refreshError = null, publishError = null, previewDirty = false, lastPublishedAt = null, lastPublished = null;
@@ -29,13 +27,6 @@ export async function activate(coda) {
   const now = () => Date.now();
   const disposables = [];
   const own = disposable => { if (stopped) disposable.dispose(); else disposables.push(disposable); return disposable; };
-  current = { stop() {
-    stopped = true;
-    scheduler?.stop();
-    for (const disposable of disposables.splice(0)) disposable.dispose();
-    try { store?.close(); } catch (error) { report('关闭时序库失败')(error); }
-    store = null;
-  } };
 
   // —— 发现记录 ——
   const item = () => ({ key: KEY, spec: store.record({ name: NAME, machineName: (machine.name ?? hostname()).slice(0, 128), activeSourceIds: scheduler.activeIds() }), status: store.status });
@@ -128,6 +119,14 @@ export async function activate(coda) {
   };
 
   store = openStore({ stateDir: coda.plugin.state, now });
+  // 停下或激活失败时收尾：先停调度器、撤登记，最后关库。
+  coda.onDispose(() => {
+    stopped = true;
+    scheduler?.stop();
+    for (const disposable of disposables.splice(0)) disposable.dispose();
+    try { store.close(); } catch (error) { report('关闭时序库失败')(error); }
+    store = null;
+  });
   scheduler = new Scheduler({ coda, store, self: () => machine.id, intervalMs: DEFAULT_INTERVAL_SECONDS * 1000, notify });
   own(coda.settings.onChange(settings => { notified = true; if (!stopped) applySettings(settings); }));
   const settings = await coda.settings.get();
@@ -163,9 +162,4 @@ export async function activate(coda) {
   await scheduler.start();
   if (stopped) return;
   await (signature === null ? refreshAndPublish() : loop);
-}
-
-export function deactivate() {
-  current?.stop();
-  current = null;
 }

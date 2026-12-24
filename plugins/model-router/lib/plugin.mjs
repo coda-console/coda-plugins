@@ -11,6 +11,7 @@ import { sourceAdmin } from './source-admin.mjs';
 import { SourceOps, serveSourceOps } from './source-ops.mjs';
 import { SourceService } from './source-service.mjs';
 import { PolicySync } from './sync.mjs';
+import { runAll } from './teardown.mjs';
 import { Cooldowns, RouterServer, SERVICES } from './router.mjs';
 
 const message = error => String(error?.message ?? error).slice(0, 200);
@@ -92,7 +93,10 @@ export class ModelRouter {
       await this.server.webChat.start();
       this.metadata.begin();
       this.scheduleMachines();
-    } catch (error) { await this.stop(); throw error; }
+    } catch (error) {
+      await this.stop().catch(failure => this.log(`启动失败后的回收出错：${message(failure)}`));
+      throw error;
+    }
   }
 
   // 已有旧策略时换了新版本（别处编辑同步来或本机保存）：清掉冷却，充值或改策略后无需重启就能恢复被长冷却的池；首次加载不清。
@@ -256,15 +260,17 @@ export class ModelRouter {
   async stop() {
     if (this.stopped) return;
     this.stopped = true;
-    this.timers.clear(this.retry); this.retry = null;
-    this.timers.clear(this.machineTimer); this.machineTimer = null;
-    this.server?.webChat?.dispose();
-    this.metadata?.stop();
-    for (const { handle } of this.handles.values()) handle.dispose();
-    this.handles.clear();
-    await this.sources?.withdrawAll();
-    for (const disposable of this.disposables.splice(0)) disposable.dispose();
-    await this.sync?.stop();
-    await this.server?.close();
+    await runAll([
+      () => { this.timers.clear(this.retry); this.retry = null; },
+      () => { this.timers.clear(this.machineTimer); this.machineTimer = null; },
+      () => this.server?.webChat?.dispose(),
+      () => this.metadata?.stop(),
+      ...[...this.handles.values()].map(({ handle }) => () => handle.dispose()),
+      () => this.handles.clear(),
+      () => this.sources?.withdrawAll(),
+      ...this.disposables.splice(0).map(disposable => () => disposable.dispose()),
+      () => this.sync?.stop(),
+      () => this.server?.close(),
+    ]);
   }
 }

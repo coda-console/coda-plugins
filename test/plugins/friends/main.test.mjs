@@ -4,7 +4,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { activate, deactivate } from '../../../plugins/friends/main.mjs';
+import * as main from '../../../plugins/friends/main.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
+
+// 激活一次，测试结束时停下（执行收尾）；给回的 stop 可提前停。
+async function activate(t, coda) {
+  const plugin = await load(main, coda);
+  t.after(() => plugin.stop());
+  return plugin;
+}
 
 async function host(t, state, listed = []) {
   const dir = state === undefined ? await mkdtemp(join(tmpdir(), 'friends-main-')) : state;
@@ -33,8 +41,7 @@ const replied = async (page, rid) => { for (const end = performance.now() + 5000
 
 test('activate registers the policy and sharing handlers, the gateway operations, the caller\'s proxy protocol, the agent bridge, the agent gateway and the view, with no notes or social streams, and without querying or publishing', async t => {
   const h = await host(t);
-  t.after(deactivate);
-  await activate(h.coda);
+  await activate(t, h.coda);
   await settled();
   assert.deepEqual([...h.self.keys()].sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'grants.grant', 'grants.list', 'grants.lookup', 'grants.restrict', 'grants.revoke', 'grants.targets', 'ledger.list', 'models.targets',
     'packets.claim', 'packets.estimate', 'packets.issue', 'packets.list', 'packets.lookup', 'packets.preview', 'packets.revoke', 'packets.sources', 'packets.unresolved', 'packets.writeOff', 'policy.get', 'policy.setKind', 'proxies.list', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce']);
@@ -58,14 +65,13 @@ test('activate registers the policy and sharing handlers, the gateway operations
 
 test('已绑定个人根时激活会话分享和 Agent 网关', async t => {
   const { coda, streams, operations } = await host(t);
-  t.after(deactivate);
   const root = 'ed25519:' + '1'.repeat(64);
   coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
   coda.watch = async (kind, notify) => {
     if (kind === 'coda/accord@1') notify({ type: 'ADDED', entry: { spec: { author: root }, status: { certificate: { root } } } });
   };
   const stream = t.mock.method(coda, 'stream');
-  await activate(coda);
+  await activate(t, coda);
   const share = stream.mock.calls.find(({ arguments: [kind, name] }) => kind === 'friends/session-share@1' && name === 'share').arguments[2];
   const request = new Request('http://local/status?share=s&holder=h&kind=coda/thread@1&session=t');
   coda.openStream = async (_, name) => new Response(name);
@@ -77,20 +83,18 @@ test('已绑定个人根时激活会话分享和 Agent 网关', async t => {
 
 test('activation clears the retired Claude mirror cache and preserves other plugin state', async t => {
   const h = await host(t);
-  t.after(deactivate);
   const cache = join(h.dir, 'workspace-relay-v1');
   await mkdir(cache);
   await writeFile(join(cache, 'old-copy'), 'test fixture');
   await writeFile(join(h.dir, 'keep'), 'unrelated state');
-  await activate(h.coda);
+  await activate(t, h.coda);
   await assert.rejects(readFile(join(cache, 'old-copy')), { code: 'ENOENT' });
   assert.equal(await readFile(join(h.dir, 'keep'), 'utf8'), 'unrelated state');
 });
 
 test('policy is read and written through `coda self` and kept in the state directory', async t => {
   const h = await host(t);
-  t.after(deactivate);
-  await activate(h.coda);
+  await activate(t, h.coda);
   assert.deepEqual(await h.self.get('policy.get')({}), { pausedKinds: [] });
   assert.deepEqual(await h.self.get('policy.setKind')({ kind: 'x', paused: true }), { pausedKinds: ['x'] });
   assert.deepEqual(await h.self.get('policy.get')({}), { pausedKinds: ['x'] });
@@ -101,7 +105,6 @@ test('policy is read and written through `coda self` and kept in the state direc
 
 test('a page reads the sharing state by messages too: grants, ledger, the proxies friends granted, and the remote-exec records it can grant, this machine\'s first, then the space\'s, no proxies', async t => {
   const h = await host(t);
-  t.after(deactivate);
   const rows = [{ id: 'rx-1', local: true, plugin: 'remote-exec', spec: { name: '书房的 Mac mini', os: 'macOS 15.2', user: 'leavan' }, status: { available: true } },
     { id: 'rx-2', local: true, plugin: 'remote-exec', spec: { name: '关着的' }, status: { available: false } },
     { id: 'px-1', local: true, plugin: 'friends', spec: { name: '代理记录' }, status: { available: true } },
@@ -110,7 +113,7 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
     { id: 'ot-1', local: false, plugin: 'other', spec: { name: '别的插件的' }, status: { available: true } }];
   h.coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
   h.coda.list = async (kind, filter) => { if (kind === 'friends/agent-bridge@1') return []; assert.equal(kind, 'remote-exec/machine@1'); return filter?.scope === 'local' ? rows.filter(row => row.local) : rows; };
-  await activate(h.coda);
+  await activate(t, h.coda);
   const page = h.open();
   for (const [rid, type, more] of [['a', 'grants.list'], ['b', 'ledger.list', { friend: `ed25519:${'1'.repeat(64)}`, limit: 20 }], ['c', 'proxies.list', { friend: `ed25519:${'1'.repeat(64)}` }], ['d', 'grants.targets'], ['e', 'grants.revoke', { grant: 'nope' }]]) {
     page.tell({ type, rid, ...more });
@@ -139,9 +142,8 @@ test('a page reads the sharing state by messages too: grants, ledger, the proxie
 
 test('a refusal the entrance gives before it reaches the holder (no bridge to it) reaches the page as routed: false; other refusals carry no such mark', async t => {
   const h = await host(t);
-  t.after(deactivate);
   h.coda.error = (code, message, options) => Object.assign(new Error(message), { code, ...options });
-  await activate(h.coda);
+  await activate(t, h.coda);
   const page = h.open();
   page.tell({ type: 'agents.grant', rid: 'g', subject: { kind: 'rootAuthor', key: `ed25519:${'1'.repeat(64)}` }, agent: '00000000-0000-4000-8000-010000000002', holder: 'other-machine', requestId: 'req-1' });
   await replied(page, 'g');
@@ -154,8 +156,7 @@ test('a refusal the entrance gives before it reaches the holder (no bridge to it
 
 test('a page can look up a write by requestId on every writing end: read-only, and an id nobody recorded is not-found', async t => {
   const h = await host(t);
-  t.after(deactivate);
-  await activate(h.coda);
+  await activate(t, h.coda);
   const page = h.open();
   const kinds = ['grants.lookup', 'agents.lookup', 'sessions.lookup', 'packets.lookup'];
   for (const [i, type] of kinds.entries()) {
@@ -168,13 +169,13 @@ test('a page can look up a write by requestId on every writing end: read-only, a
   assert.deepEqual([page.got.at(-1).ok, page.got.at(-1).code, page.got.at(-1).effects], [false, 'invalid_input', 'none']);
 });
 
-test('without a state directory policy and sharing fail plainly, and deactivate disposes what activate registered', async t => {
+test('without a state directory policy and sharing fail plainly, and stopping disposes what activate registered', async t => {
   const h = await host(t, null);
-  await activate(h.coda);
+  const plugin = await activate(t, h.coda);
   await assert.rejects(Promise.resolve().then(() => h.self.get('policy.get')({})), /状态目录/);
   await assert.rejects(Promise.resolve().then(() => h.self.get('grants.list')({})), /状态目录/);
   await settled();
-  deactivate();
+  await plugin.stop();
   // 借用端的网关不要状态目录，照样登记、照样撤掉。
   assert.deepEqual(h.disposed.sort(), ['agents.edit', 'agents.grant', 'agents.list', 'agents.lookup', 'agents.revoke', 'agents.targets', 'borrowed.list', 'borrowed.refresh', 'coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['fetch', 'legacy-candidates', 'push', 'scan'].map(name => `friends/graph-sync@1/${name}`), 'friends/social@1/friends', 'friends/social@1/outbox', 'friends/social@1/publish', 'friends/social@1/records', 'friends/social@1/retract',
@@ -183,19 +184,18 @@ test('without a state directory policy and sharing fail plainly, and deactivate 
     'policy.get', 'policy.setKind', 'proxies.list', 'service graph-sync', 'sessions.announce', 'sessions.grant', 'sessions.list', 'sessions.lookup', 'sessions.revoke', 'sessions.targets', 'sessions.unannounce',
     'stream friends/session-share@1/read', 'stream friends/session-share@1/share', 'tunnel graph-sync', 'watch', 'watch',
     ...['forward-discovery', 'forward-use', 'incoming-discovery', 'incoming-use', 'select'].map(name => `stream friends/packaged-access@1/${name}`)].sort());
-  deactivate();
+  await plugin.stop();
 });
 
 test('without the remote-exec protocol the caller still finishes starting: proxies.list answers at once, saying remote execution is unavailable, and the rest keeps working', async t => {
   const h = await host(t);
-  t.after(deactivate);
   const handle = h.coda.handle;
   h.coda.handle = (kind, operation, ...rest) => {
     if (kind === 'remote-exec/machine@1') throw new Error('没有这个协议');
     return handle(kind, operation, ...rest);
   };
   h.coda.list = async kind => { throw Object.assign(new Error(`没有协议：${kind}`), { code: 'not_found' }); };
-  await activate(h.coda);
+  await activate(t, h.coda);
   const page = h.open();
   page.tell({ type: 'proxies.list', rid: 'p', friend: `ed25519:${'1'.repeat(64)}` });
   page.tell({ type: 'grants.list', rid: 'g' });
@@ -211,13 +211,12 @@ test('without the remote-exec protocol the caller still finishes starting: proxi
 
 test('a caller that fails to start with the protocol present is reported by its own reason, never as the plugin not being installed', async t => {
   const h = await host(t);
-  t.after(deactivate);
   const handle = h.coda.handle;
   h.coda.handle = (kind, operation, ...rest) => {
     if (kind === 'remote-exec/machine@1') throw new Error('磁盘满了');
     return handle(kind, operation, ...rest);
   };
-  await activate(h.coda);
+  await activate(t, h.coda);
   const page = h.open();
   page.tell({ type: 'proxies.list', rid: 'p', friend: `ed25519:${'1'.repeat(64)}` });
   await replied(page, 'p');
@@ -228,8 +227,7 @@ test('a caller that fails to start with the protocol present is reported by its 
 
 test('borrowed.list and borrowed.refresh answer the borrowed targets with their quota, and the records of the resource board, with nothing borrowed', async t => {
   const h = await host(t);
-  t.after(deactivate);
-  await activate(h.coda);
+  await activate(t, h.coda);
   assert.deepEqual(await h.self.get('borrowed.list')({}), { targets: [] });
   assert.deepEqual(await h.self.get('borrowed.refresh')({ force: true }), { targets: [], records: [] });
   const page = h.open();
@@ -238,9 +236,8 @@ test('borrowed.list and borrowed.refresh answer the borrowed targets with their 
   assert.deepEqual(page.got.find(m => m.rid === 'b1'), { type: 'reply', rid: 'b1', ok: true, value: { targets: [] } });
 });
 
-test('deactivation cancels retraction retries even when graph sync failed to start', async t => {
+test('stopping cancels retraction retries even when graph sync failed to start', async t => {
   const { coda } = await host(t, null);
-  t.after(deactivate);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let attempts = 0;
   coda.serveTunnel = async () => { throw new Error('registration failed'); };
@@ -249,19 +246,18 @@ test('deactivation cancels retraction retries even when graph sync failed to sta
     attempts++;
     throw new Error('host unavailable');
   };
-  await activate(coda);
+  const plugin = await activate(t, coda);
   t.mock.timers.tick(600_000);
   await Promise.resolve();
   assert.equal(attempts, 2);
-  deactivate();
+  await plugin.stop();
   t.mock.timers.tick(600_000);
   assert.equal(attempts, 2);
 });
 
 test('好友详情只读本机收到的模型通知，沿用 Accord 翻页，不增加 self 操作', async t => {
   const h = await host(t);
-  t.after(deactivate);
-  await activate(h.coda);
+  await activate(t, h.coda);
   assert.equal(h.self.has('models.received'), false);
   const author = 'ed25519:' + '1'.repeat(64), recipient = 'ed25519:' + '2'.repeat(64);
   const id = '4222bb00-2222-4444-aaaa-111111111111', api = 'anthropic-messages';

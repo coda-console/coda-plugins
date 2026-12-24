@@ -43,6 +43,7 @@ export function createMachineRecord(coda) {
         await coda.put({ kind: MACHINE_RECORD_KIND, key: 'local' }, record);
         written = text;
       } catch (e) {
+        if (stopped) return;
         console.warn(`好友页的目录记录写不进去，${RETRY_MS / 1000} 秒后重试：${e?.message ?? e}`);
         timer ??= setTimeout(() => { timer = null; flush(); }, RETRY_MS);
         timer.unref?.();
