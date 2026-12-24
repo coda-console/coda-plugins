@@ -34,6 +34,7 @@ plugins/token-board/     Token 消耗榜：看本机的 Token 用量，默认向
 plugins/space-butler/    空间管家：悬浮在屏幕上的 Q 版管家，在本机开着「控制面」与「空间管家」两个插件的空目录里发起管家会话，显示本机控制面待签数与近期管家会话（Coda 的浮窗）
 plugins/testbed/         测试机：长插在 Mac 上的 iPhone、iPad 只经 use-testbed 使用，排到后装 App、交给会话操作、用完切黑屏
 plugins/remote-exec/     远程执行：默认关闭，打开后空间里别的机器上的 Agent 能以这台后端所在用户的身份在这台上执行命令、拉取和推送文件，每次操作记在状态目录里；两侧都要装
+plugins/remote-browser/  远程浏览器：在没有桌面的 Linux 机器上开一个 Chrome，人在客户端里看网页、点按、滑动、打字；给人用，不给 Agent 用
 plugins/memory/          研究记忆：零依赖 OptMem 引擎，记忆是存在持有机插件状态目录里的定宽文本日志，唤醒时近处原文、远处摘要，行数按固定预算控制（预算极小时可能超出几行）；同一 Git 仓库在空间里各机器、各检出的会话默认自动共用同一份，另可按项目 ID 把具体的研究仓显式对空间开放
 plugins/composer/        输入框模式与开发流程：监督开发（一个需求一条需求分支，主 Agent 把一块块改动合进需求分支，用户批准一次）与需求交付；Ultra 名单引用 composer.templates
 test/                    测试；test/plugins/ 是各插件的测试（插件目录里只放运行要用的文件）
@@ -499,6 +500,47 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 - **`act` 命令**：点按钮（并确认）后 Coda 运行它，`{ action, args }` 在标准输入里，至多 10 分钟；成功就在标准输出写 `{}`，失败退出 1、原因写在标准错误的最后一行；不认识的动作要让调用失败。
 - 命令的环境是后端的环境（不带会话 ID）加上插件进程的那组变量（同上），`PATH` 最前面是 Coda 后端的 `node`；`CODA_GROUPS_STATE` 是这一刻这个后端各并发组的占用与排队（`{now, groups}`）。
 
+## 插件页面：用页面库写（试行）
+
+这一套还在试行，写法与文件名还会改。页面用 TSX 写，画面与读写交给 Coda App 自带的页面库（`coda/view`）；App 太旧（没有页面库，或页面库里缺这一页导入的名字）时，打开页面会提示更新 App。
+
+**写**：在 `plugins/<id>/view/` 放 `<名字>.page.tsx`，清单里视图的入口写 `view/<名字>.html`。
+
+- 只能导入 `coda/view`、`react`、`react/jsx-runtime` 和同目录的文件；React 与页面库不打进插件。
+- 样式写在同目录的 `<名字>.css`，不在代码里导入。
+- 页面跑在没有来源的沙箱里：不能联网，没有 `localStorage`。
+- 清单的 `files` 里加 `"!view/*.page.tsx"`、`"!view/*.preview.ts"`，页面源文件与假数据不进 npm 包；页面拆成几个文件时写 `"!view/*.tsx"`、`"!view/*.ts"`。
+
+**编**：产物是同目录的 `<名字>.html` 与 `<名字>.js`，提交进仓库，不手改。
+
+```sh
+npm run build:views    # 编译，按 scripts/view-kit/v1/view.d.ts 检查类型（还没有副本时跳过）
+npm run watch:views    # 改了就重编
+npm run check:views    # 不写文件：产物过期或类型不对就失败；check-plugins.mjs 也跑这一项
+```
+
+**预览**：假数据写在 `view/<名字>.preview.ts`，默认导出下面这样的对象。页面在第一台机器上；记录按持有机区分，不写 `owner` 的归它；`operations` 里的函数用第三个参数的 `write(record, spec)` / `remove(record)` 改记录：
+
+```ts
+export default {
+  machines: [{ id: "m1", name: "Mac Studio" }],
+  records: [{ kind: "demo/source@1", id: "cpu", spec: { name: "处理器占用", on: true } }],
+  operations: {
+    "demo/source@1": { toggle: (record, input, fake) => fake.write(record, { on: !record.spec.on }) },
+  },
+};
+```
+
+```sh
+npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编这一页；它、它的依赖和 view/ 里的静态资源改了自动刷新
+```
+
+外框勾上「断线」后，页面的断线提示要满 5 秒才出现。
+
+**测**：`test/helpers/view-page.mjs` 的 `openView(t, 'plugins/<id>/view/<名字>.js', coda)` 在 jsdom 里跑编译产物和真的页面库，`coda` 是测试自己给的假桥；例子见 `test/plugins/metrics-view.test.mjs`，写法的例子见 `plugins/metrics/view/`。
+
+页面库的副本在 `scripts/view-kit/v1/`，用 `npm run sync:view-kit -- <client 仓目录>` 更新，只供类型检查、测试与预览；每个文件的 sha256 记在 `scripts/view-kit/lock.json`。还没有副本时不能预览。
+
 ## npm 发布
 
 `plugins/*` 各自发布为公开 npm 包；仓库根是私有的测试根（`coda-plugins`），不发布；包名带 scope，插件 ID 单独写在清单的 `id`。
@@ -593,7 +635,7 @@ npm test                                   # node --test 'test/**/*.test.mjs'：
 node scripts/check-plugins.mjs            # 静态校验清单与工作流
 ```
 
-仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`）。
+仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
 CI 先检查 PR 的插件版本和所有插件的清单与工作流，再按 `npm test` 的文件范围并行跑四组测试。每组独立安装插件依赖，一组失败时其余组继续跑，所有组都通过才放行。新增的测试文件按目录自动归组。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。

@@ -59,7 +59,7 @@ test('manifest and both protocols pass the protocol schema; permissions, uses, c
   for (const definition of MANIFEST.contributes.protocols) assert.equal(definitionProblem(definition, { namespace: 'metrics', where: definition.name }), null);
   assert.equal(MANIFEST.id, 'metrics');
   assert.equal(MANIFEST.name, '@coda-console/metrics');
-  assert.deepEqual(MANIFEST.files, ['main.mjs', 'lib', 'view']);
+  assert.deepEqual(MANIFEST.files, ['main.mjs', 'lib', 'view', '!view/*.ts', '!view/*.tsx']);
   assert.equal(MANIFEST.dependencies, undefined);
   assert.deepEqual([SOURCE.name, SERIES.name], ['metrics/source@1', 'metrics/series@1']);
   assert.deepEqual(SOURCE.permissions, { collect: { title: SOURCE.permissions.collect.title, read: true, operations: ['sample'] } });

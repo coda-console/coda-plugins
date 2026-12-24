@@ -17,6 +17,7 @@
   "network-log 插件": ["plugins/network-log/"],
   "observe 插件": ["plugins/observe/"],
   "opencode 插件": ["plugins/opencode/"],
+  "remote-browser 插件": ["plugins/remote-browser/"],
   "review 插件": ["plugins/review/"],
   "scheduler 插件": ["plugins/scheduler/"],
   "space-butler 插件": ["plugins/space-butler/"],
