@@ -8,6 +8,7 @@ import { after, before, mock, test } from 'node:test';
 import { deriveGroupId, eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { generateX25519KeyPair, publicKeyOf, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
+import { buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { createStore, storedRoots } from '../../../plugins/friend-chat/lib/store.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { GROUP, KA, KB, KD, KX, MB, MX, NONCE, actor, chain } from './group-fixtures.mjs';
@@ -195,7 +196,8 @@ test('群 ID 不合法抛 invalid_input；群目录与单聊会话文件并存�
   assert.throws(() => createGroupStore(stateDir, 'nope'), TypeError);
   await store.ingest(GROUP, items(chain().records));
   assert.deepEqual(await storedRoots(stateDir), []);
-  await createStore(stateDir, SELF).ingest({ status: 'ok', conv: dmConversationId(KA, KB), id: 'm1', author: KB, sentAt: 1, text: 'hi' });
+  const { recordId, body } = buildMessageEvent({ conv: dmConversationId(SELF, KB), id: 'm1', sentAt: 1, text: 'hi' });
+  await createStore(stateDir, SELF).ingest({ author: KB, id: recordId, version: 1, body }, KB);
   assert.deepEqual(await storedRoots(stateDir), [SELF]);
 });
 

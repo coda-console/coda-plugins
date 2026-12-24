@@ -2,7 +2,7 @@
 // 几台真实的 startGroupEngine + startService 经 group-network-host.mjs 的隧道相连，时钟由测试推进。
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -319,6 +319,17 @@ test('解除好友、退群：停取，没取到的答取不到，已有的照�
   assert.deepEqual([await bytesOf(await get(b, had)), await bytesOf(await get(b, hadShared))], [dm, shared]);
 });
 
+/** `me` 按 0.7.0 的样子存着这几条 `other` 发来的消息：只有解释结果，没有附件描述与 machine。 */
+async function storedBefore(stateDir, me, other, records) {
+  const conv = convOf(me, other), folder = join(stateDir, 'roots', sha(me.root).slice(0, 24));
+  const messages = records.map((record, index) => {
+    const { status, conv, attachments, machine, ...shown } = parseEventRecord(record, { selfRoot: me.root, peerAuthor: other.root });
+    return { ...shown, localSeq: index + 1 };
+  });
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, `${sha(conv).slice(0, 24)}.json`), `${JSON.stringify({ v: 1, conv, root: me.root, peer: other.root, messages })}\n`);
+}
+
 test('升级前只存了文字的带附件消息：从仍在的原件里补出描述并取回，ID、顺序、游标不变；原件不在的保持文字，重启不重复', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), conv = convOf(a, b), bytes = randomBytes(400);
   await b.stop();
@@ -327,9 +338,8 @@ test('升级前只存了文字的带附件消息：从仍在的原件里补出�
   await send(net, a, b, [one], { id: 'old2', text: '[图片] a.jpg\n看', caption: '看', tell: false });
   await send(net, a, b, [one], { id: 'gone', tell: false });
   await send(net, a, b, undefined, { id: 'old3', text: '再见', tell: false });
-  // 0.7.0 存下的样子：没有附件描述与 machine。顺序故意与发送时间不同。
-  const events = net.events.map(record => { const { attachments, machine, ...event } = parseEventRecord(record, { selfRoot: b.root, peerAuthor: a.root }); return event; });
-  await createStore(b.dir, b.root).ingestAll([events[2], events[1], events[0], events[3]], a.root);
+  // 顺序故意与发送时间不同。
+  await storedBefore(b.dir, b, a, [2, 1, 0, 3].map(index => net.events[index]));
   net.events.splice(2, 1);
   await b.start();
   const shape = list => list.map(message => [message.id.split('/')[1], message.cursor, message.text]);
@@ -343,21 +353,25 @@ test('升级前只存了文字的带附件消息：从仍在的原件里补出�
   await b.start();
   assert.deepEqual(await messages(b, a), read);
   assert.equal(dials(net, b).length, 1);
-  assert.equal((await createStore(b.dir, b.root).attached(conv)).messages.length, 1, '描述已落盘');
+  assert.equal((await createStore(b.dir, b.root).attached(conv)).messages.length, 1, '原件已落盘');
 });
 
-test('补描述时落盘失败：整批回滚，下次再补', async t => {
+test('旧条目换原件时落盘失败：整批回滚，下次再换', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), one = await attach(a, { peer: b.root }, randomBytes(10));
   await send(net, a, b, [one], { id: 'm', tell: false });
-  const event = parseEventRecord(net.events[0], { selfRoot: b.root, peerAuthor: a.root }), { attachments, machine, ...old } = event;
-  const store = createStore(join(b.dir, 'other'), b.root), conv = convOf(a, b);
-  await store.ingest(old, a.root);
+  const dir = join(b.dir, 'other'), store = createStore(dir, b.root), conv = convOf(a, b), [record] = net.events;
+  await storedBefore(dir, b, a, [record]);
+  assert.deepEqual([await store.head(conv), await store.hasOriginal(conv, a.root, 'm')], ['1', false]);
   // 目录换成同名文件：写不进去。
-  await rename(join(b.dir, 'other', 'roots'), join(b.dir, 'other', 'aside'));
-  await writeFile(join(b.dir, 'other', 'roots'), '');
-  await assert.rejects(store.ingest(event, a.root));
-  assert.deepEqual((await store.attached(conv)).messages, []);
-  assert.deepEqual([await store.hasEvent(conv, a.root, 'm'), await store.hasEvent(conv, a.root, 'm', true)], [true, false]);
+  await rename(join(dir, 'roots'), join(dir, 'aside'));
+  await writeFile(join(dir, 'roots'), '');
+  await assert.rejects(store.ingest(record, a.root));
+  assert.deepEqual([(await store.attached(conv)).messages, await store.hasOriginal(conv, a.root, 'm')], [[], false]);
+  await rm(join(dir, 'roots'));
+  await rename(join(dir, 'aside'), join(dir, 'roots'));
+  assert.deepEqual(await store.ingest(record, a.root), { inserted: false, localSeq: 1 });
+  const { messages: [found] } = await store.attached(conv);
+  assert.deepEqual([found.attachments, found.machine, await store.hasOriginal(conv, a.root, 'm')], [[one], a.machine, true]);
 });
 
 test('本人另一台电脑发的：显示名字和缩略图，不去取，取内容答 404；发的那台自己有', async t => {

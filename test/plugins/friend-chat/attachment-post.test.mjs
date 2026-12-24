@@ -298,3 +298,12 @@ test('索引写不进去：这条明确没发出，抄好的正文不留在盘�
   await say([file(upload)]);
   assert.equal((await stored(a)).blobs.length, 1);
 });
+
+test('单聊：自己发出的附件消息，存下的就是账本里那条原件', async t => {
+  const { net, a, b, say } = await setup(t, talks.单聊);
+  await say([{ type: 'text', text: '看' }, file(await a.upload({ name: 'a.bin', bytes: randomBytes(10) }))], { text: '[文件] a.bin\n看' });
+  const name = value => sha(value).slice(0, 24), path = join(a.dir, 'roots', name(a.root), `${name(convOf(a, b))}.v2.json`);
+  const [{ author, id, version, body }] = net.events;
+  assert.ok(body.attachments);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).messages, [{ localSeq: 1, author, id, version, body }]);
+});

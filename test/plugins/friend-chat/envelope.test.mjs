@@ -50,11 +50,19 @@ test('parseEventRecord：基本校验与撤回后的空体', () => {
   assert.equal(parseEventRecord(record(body(), { kind: 'other/x' })).status, 'invalid');
   assert.equal(parseEventRecord(record(body(), { author: 'bad' })).status, 'invalid');
   for (const empty of [undefined, null, {}]) assert.deepEqual(parseEventRecord({ kind: EVENT_KIND, author: A, id: 'x', body: empty }), { status: 'empty' });
-  for (const patch of [{ v: 2 }, { conv: 'nope' }, { id: 'a/b' }, { sentAt: -1 }, { sentAt: 1.5 }]) {
+  for (const patch of [{ v: 0 }, { v: '2' }, { conv: 'nope' }, { id: 'a/b' }, { sentAt: -1 }, { sentAt: 1.5 }]) {
     assert.equal(parseEventRecord(record(body(patch), { id: `${conv}/m1` })).status, 'invalid', JSON.stringify(patch));
   }
   assert.equal(parseEventRecord(record(body(), { id: `${conv}/other` })).status, 'invalid');
   assert.equal(parseEventRecord(record('text')).status, 'invalid');
+});
+
+test('parseEventRecord：信封版本比现在新的只核对身份，对得上为 ignored、对不上仍是 invalid', () => {
+  const ctx = { selfRoot: A, peerAuthor: B };
+  assert.deepEqual(parseEventRecord(record(body({ v: 2 })), ctx), { status: 'ignored' });
+  assert.equal(parseEventRecord(record(body({ v: 2 }), { id: `${conv}/other` }), ctx).status, 'invalid');
+  assert.equal(parseEventRecord(record(body({ v: 2, sentAt: -1 })), ctx).status, 'invalid');
+  assert.equal(parseEventRecord(record(body({ v: 2 }), { author: C }), ctx).status, 'invalid');
 });
 
 test('parseEventRecord：成员安全边界', () => {

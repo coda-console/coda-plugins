@@ -148,8 +148,8 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
     remote: { handle: (request, context, from) => (from === friend ? incoming : service)(request, context) },
     kill: () => children.at(-1).kill('SIGKILL'),
     service: (path, body, caller = { local: true }) => service(new Request(`http://service${path}`, { method: 'POST', body: JSON.stringify(body) }), { caller }).then(answer => answer.json()),
-    // 像 iPhone（`ios`）或 Mac 那样打开视图。
-    async view({ platform = 'ios', as = 'local', width = 402, height = 740, dark = false } = {}) {
+    // 像 iPhone（`ios`）或 Mac 那样打开视图。`before` 是页面自己的脚本之前先跑的。
+    async view({ platform = 'ios', as = 'local', width = 402, height = 740, dark = false, before } = {}) {
       const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }), { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       const ask = (method, params = {}) => cdp.send(method, params, sessionId);
       const self = {
@@ -202,6 +202,10 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
       if (platform === 'ios') await ask('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
       await ask('Page.bringToFront');
       await ask('Emulation.setFocusEmulationEnabled', { enabled: true });
+      if (before) {
+        await ask('Page.enable');
+        await ask('Page.addScriptToEvaluateOnNewDocument', { source: before });
+      }
       await ask('Page.navigate', { url: `${base}/as/${as}/view?platform=${platform}` });
       // 导航有了回应，文档未必载完：等界面脚本跑过再交出去。正在换页时求值会失败，接着等。
       await until(`视图「${as}」载入`, () => self.run('document.readyState === "complete" && !!document.getElementById("over")')

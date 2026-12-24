@@ -171,13 +171,36 @@ const heard = {
 
 // —— 连接状态 ——
 const spinner = () => el('div', { className: 'spin' });
-const again = label => el('button', { onclick: () => link.start() }, label);
+const again = (label, className = '') => el('button', { className, onclick: () => link.start() }, label);
+// 装浏览器：进度那几行只换字，不重画，转圈才不会一跳一跳。
+const step = el('p'), bar = el('progress', { max: 100 });
+const STEPS = { check: '正在检查这台机器…', download: '正在下载', install: '正在安装，要几分钟…', try: '正在试着打开…' };
+function progress({ step: now, percent }) {
+  step.textContent = `${STEPS[now]}${percent === undefined ? '' : ` ${percent}%`}`;
+  bar.hidden = percent === undefined;
+  bar.value = percent ?? 0;
+}
+// 能粘贴到那台机器上执行的命令。提示条在这一层下面，抄没抄上写在按钮上。
+function command(text) {
+  const copy = el('button', { className: 'plain', async onclick() {
+    try { await coda.copy(text); copy.textContent = '已复制'; } catch { copy.textContent = '没有复制上，请选中命令自己复制'; }
+  } }, '复制');
+  return [el('pre', {}, text), copy];
+}
+// 没有浏览器时能做什么：能装的给按钮，装不了的给原因与命令；好友和别的原因只有「重试」。
+function remedy({ reason, install }) {
+  const begin = label => el('button', { onclick: () => link.install() }, label), [code, copy] = install?.command ? command(install.command) : [];
+  const [says, ...buttons] = install?.state === 'ready' ? [`会装上 ${install.name}，没有中文字体的话也一起装，大约占用 ${install.size / 1000} GB 空间。`, begin('安装浏览器'), again('重试', 'plain')]
+    : install?.state === 'failed' ? [reason, begin('重试安装'), copy] : [reason, again('重试'), copy];
+  return [el('p', {}, says), code, el('div', { className: 'choices' }, ...buttons.filter(Boolean))].filter(Boolean);
+}
 const OVER = {
   opening: () => [spinner(), el('b', {}, '正在打开浏览器…'), el('p', {}, machine)],
   reconnecting: () => [el('div', { className: 'capsule' }, spinner(), '正在重新连接…')],
   failed: ({ code, reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, { offline: `${machine} 离线`, service_unavailable: '远程浏览器暂时不能用' }[code] ?? `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
   refused: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '不能使用这个浏览器'), el('p', {}, reason)],
-  unavailable: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), el('p', {}, reason), again('重试')],
+  unavailable: ({ reason, install }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), ...remedy({ reason, install })],
+  installing: () => [spinner(), el('b', {}, '正在安装浏览器'), step, bar, el('p', {}, '离开这个页面也会接着装，回来能看到进度。')],
   stalled: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '画面没出来'), el('p', {}, reason), again('重试')],
   taken: ({ by }) => [el('b', {}, `已被「${by}」接管`), el('p', {}, '网页还开着，那边正在用。'), again('重新连接')],
   busy: ({ by, owner }) => by ? [el('b', {}, `「${by}」正在使用`), el('p', {}, '重新连接会接过来，那边的浏览器会关闭。'), again('重新连接')]
@@ -186,8 +209,12 @@ const OVER = {
   closed: ({ crashed, reason }) => [crashed ? icon(ICONS.warn, 'warn') : null, el('b', {}, crashed ? '浏览器意外退出了' : '浏览器已关闭'),
     el('p', {}, crashed ? '重新打开会回到原来的标签页。' : reason === '浏览器已关闭' ? '登录状态还在，重新打开会回到原来的标签页。' : reason), again('重新打开')].filter(Boolean),
 };
+let covering;
 function cover(state) {
-  const over = $('over'), content = OVER[state.name];
+  const over = $('over'), content = OVER[state.name], same = covering === 'installing' && state.name === covering;
+  covering = state.name;
+  if (state.name === 'installing') progress(state);
+  if (same) return;
   over.hidden = !content;
   over.classList.toggle('dim', state.name === 'reconnecting');
   over.replaceChildren(...content?.(state) ?? []);
@@ -341,7 +368,7 @@ if (!mac) {
   // 拦下拖动，系统才不会把横着滑当成返回。拦按下的话，就没有上面的点按了，所以不拦。
   let edge = false;
   stage.addEventListener('touchstart', event => { if (event.touches.length === 1) edge = event.touches[0].clientX < EDGE; }, { passive: true });
-  stage.addEventListener('touchmove', event => { if (!edge) event.preventDefault(); }, { passive: false });
+  stage.addEventListener('touchmove', event => { if (!edge && !event.target.closest('#over')) event.preventDefault(); }, { passive: false });
   coda.scroll?.(false);
 } else {
   stage.addEventListener('mousedown', event => {
@@ -430,7 +457,7 @@ for (const button of document.querySelectorAll('#keys button')) {
 }
 
 // —— 看与不看 ——
-const leave = () => { if (['opening', 'live', 'reconnecting', 'failed'].includes(link.state.name)) link.stop(); };
+const leave = () => { if (['opening', 'live', 'reconnecting', 'failed', 'installing'].includes(link.state.name)) link.stop(); };
 // 头一次看得见是用户打开（推入之前页面可能一直是隐藏的），以后才是自动重连。
 let begun = false;
 const seen = shown => {

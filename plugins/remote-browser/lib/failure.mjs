@@ -7,4 +7,8 @@ export const invalid = message => new Failure(400, 'invalid_input', message);
 export class Stuck extends Failure {
   constructor() { super(503, 'browser_unavailable', '浏览器没有关干净，需要重启插件'); }
 }
+// 一个浏览器都没有，设置里也没填：机主可以在页面里点着装。
+export class Missing extends Failure {
+  constructor() { super(503, 'browser_unavailable', '这台机器没有装 Chrome 或 Chromium'); }
+}
 export const unlessStuck = error => { if (error instanceof Stuck) throw error; };

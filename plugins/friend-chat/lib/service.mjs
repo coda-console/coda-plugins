@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { attachmentParts, buildMessageEvent, EVENT_KIND, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia,
-  outgoingParts, parseEventRecord } from './envelope.mjs';
+  outgoingParts } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
@@ -111,7 +111,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   // 读 Accord 里全部 friend-chat/event（version 是签名者的时间，补同步的旧消息会排在后面，所以每次翻完所有页），
-  // 只收此刻可对话的好友的、还没入库的（升级前只存了文字的带附件消息也算，补上描述）；翻完后按发送先后正序入库，新的依次拿递增的 localSeq。
+  // 只收此刻可对话的好友的、还没存下原件的；翻完后入库，新的按发送先后依次拿递增的 localSeq，只有旧样子的顺带补回原件。
   async function ingest(peers) {
     const selfRoot = peers.selfRoot, store = storeOf(selfRoot);
     const byConv = new Map();
@@ -123,21 +123,17 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       for (const record of read?.records ?? []) {
         // 作者是自己就按 conv 反查对端，否则 conv 必须正是与作者的单聊。
         const peer = byConv.get(record?.body?.conv);
-        if (!peer || (record.author !== selfRoot && record.author !== peer) || (typeof record.body.id === 'string' && await store.hasEvent(record.body.conv, record.author, record.body.id, record.body.attachments !== undefined))) continue;
-        const event = parseEventRecord(record, { selfRoot, peerAuthor: peer });
-        if (event.status !== 'ok') continue;
+        if (!peer || (record.author !== selfRoot && record.author !== peer) || await store.hasOriginal(record.body.conv, record.author, record.body.id)) continue;
         if (!batches.has(peer)) batches.set(peer, []);
-        batches.get(peer).push({ event, version: record.version });
+        batches.get(peer).push(record);
       }
       cursor = read?.nextCursor;
       if (cursors.has(cursor)) break;
       cursors.add(cursor);
     } while (cursor);
-    const order = (a, b) => (a.event.sentAt - b.event.sentAt) || (a.version - b.version)
-      || (a.event.author < b.event.author ? -1 : a.event.author > b.event.author ? 1 : 0) || (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0);
-    for (const [peer, rows] of batches) {
+    for (const [peer, records] of batches) {
       if (!provide) return;
-      await store.ingestAll(rows.sort(order).map(row => row.event), peer);
+      await store.ingestAll(records, peer);
     }
   }
 
@@ -459,12 +455,13 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const reason = blocker(standing(entry), root, peer);
     if (reason !== null) throw coda.error('invalid_state', reason, { effects: 'none' });
     const conv = dmConversationId(root, peer), eventId = eventIdOf(ctx.id);
-    // 签名发布，给发出的事件。
+    // 签名发布，给要入库的原件。
     const publish = async content => {
       const { recordId, body } = buildMessageEvent({ conv, id: eventId, sentAt: now(), text: input.text, ...content });
       if (ctx.signal.aborted) throw ctx.signal.reason;
+      let version;
       try {
-        await ctx.call(ACCORD, 'publish', { kind: EVENT_KIND, id: recordId, body, audience: [peer], expectAuthor: root }, { id: `publish:${ctx.id}` });
+        ({ version } = await ctx.call(ACCORD, 'publish', { kind: EVENT_KIND, id: recordId, body, audience: [peer], expectAuthor: root }, { id: `publish:${ctx.id}` }));
       } catch (e) {
         // 确知没发出才算取消或照原码失败；发没发出不确定的，即便已取消也是结果未知。
         if (e?.effects === 'none') {
@@ -473,12 +470,12 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
         }
         throw coda.error('unknown', e?.message ?? String(e), { effects: 'unknown' });
       }
-      return parseEventRecord({ kind: EVENT_KIND, author: root, id: recordId, body }, { selfRoot: root, peerAuthor: peer });
+      return { author: root, id: recordId, version, body };
     };
     // 已发出：不再看 signal，入库并推进 head；watch 先入库了也拿到同一个 localSeq。
-    const posted = async event => {
+    const posted = async record => {
       const { localSeq } = await exclusive(async () => {
-        const result = await storeOf(root).ingest(event, peer);
+        const result = await storeOf(root).ingest(record, peer);
         await project();
         return result;
       });

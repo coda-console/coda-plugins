@@ -217,7 +217,8 @@ const invalid = reason => ({ status: 'invalid', reason });
 
 /**
  * 解析入站的 Accord 记录。结果的 status：
- * - `empty`：撤回后的空体记录；`ignored`：认得信封但没有可显示内容；`invalid`：不合规（带 reason）；
+ * - `empty`：撤回后的空体记录；`invalid`：不合规（带 reason）；
+ * - `ignored`：身份都对得上，但现在没有可显示的内容，或信封版本比现在新；
  * - `ok`：`{ conv, id, author, sentAt, text, parts?, about?, attachments?, machine? }`；attachments 是逐项校验后留下的附件描述，
  *   machine 是发送方自己写的机器公钥（写法不对就不给），只当去哪取的线索，不当身份。
  * 传了 `{ selfRoot, peerAuthor }` 时，单聊会话必须正是这两人之间的，且记录作者是其中之一。
@@ -229,7 +230,7 @@ export function parseEventRecord(record, context) {
   if (scoped && !(isAuthor(context.selfRoot) && isAuthor(context.peerAuthor))) return invalid('成员上下文不完整');
   const body = record.body;
   if (!body || Object.keys(body).length === 0) return { status: 'empty' };
-  if (body.v !== 1) return invalid('不支持的信封版本');
+  if (!isCount(body.v, 1)) return invalid('信封版本不合法');
   if (!isConversationId(body.conv)) return invalid('会话 ID 不合法');
   if (!isEventId(body.id) || !isRecordId(body.conv, body.id) || record.id !== `${body.conv}/${body.id}`) return invalid('事件 ID 与记录 ID 不一致');
   if (!isSentAt(body.sentAt)) return invalid('sentAt 不合法');
@@ -240,6 +241,7 @@ export function parseEventRecord(record, context) {
     if (body.conv !== expected) return invalid('会话不属于本机与该好友');
     if (record.author !== selfRoot && record.author !== peerAuthor) return invalid('记录作者不是会话成员');
   }
+  if (body.v > 1) return { status: 'ignored' };
   const base = { status: 'ok', conv: body.conv, id: body.id, author: record.author, sentAt: body.sentAt };
   const text = typeof body.text === 'string' ? body.text : '';
   if (body.type === 'message') {

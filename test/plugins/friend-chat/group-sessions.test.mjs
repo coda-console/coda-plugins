@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { titleOf } from '../../helpers/accord-keys.mjs';
-import { EVENT_KIND, buildMessageEvent, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
+import { EVENT_KIND, buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
@@ -234,8 +234,7 @@ test('群变更触发的只重算投影的一轮，不清掉还没做完的私�
 async function seedDm(a, b, text) {
   await a.stop();
   const { recordId, body } = buildMessageEvent({ conv: dmConversationId(a.root, b.root), id: randomUUID(), sentAt: 1_800_000_000_000, text });
-  const event = parseEventRecord({ kind: EVENT_KIND, author: b.root, id: recordId, body }, { selfRoot: a.root, peerAuthor: b.root });
-  await createStore(a.dir, a.root).ingest(event, b.root);
+  await createStore(a.dir, a.root).ingest({ author: b.root, id: recordId, version: 1, body }, b.root);
   await a.start();
   await a.service.settled();
 }

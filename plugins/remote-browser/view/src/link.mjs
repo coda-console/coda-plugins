@@ -4,7 +4,8 @@
 //   reconnecting         断了，正在重连
 //   failed { code, reason }  连不上；还在自己重试，也可以手动
 //   refused { reason }   不给用，不再重试
-//   unavailable { reason }  那台机器上没有可用的浏览器
+//   unavailable { reason, install }  那台机器上没有可用的浏览器；`install` 是受控端说的能不能装、上次装成什么样，没有就是不提供
+//   installing { step, percent }  正在那台机器上装浏览器，装好自动连上
 //   taken { by }         被自己的另一台设备接管
 //   busy { by, owner }   别人在用；`by` 只有机主看得到，`owner` 是被机主接过去了
 //   ended                对方停止了分享
@@ -12,7 +13,7 @@
 //   stopped              页面不看了
 import { decoder, EVENT, FRAME } from './wire.mjs';
 
-export const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000;
+export const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000, ASK_EVERY = 1000;
 export const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
 const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
 // 宿主给的：那台机器离线、那边的插件停用或正在升级。说明原因，接着重试。
@@ -43,6 +44,14 @@ export class Link {
     this.#set({ name: 'reconnecting' });
     this.#go(true);
   }
+  // 在那台机器上装浏览器。
+  install() {
+    this.#abandon();
+    this.#tries = 0;
+    this.#downAt = null;
+    this.#set({ name: 'installing', step: 'check' });
+    this.#go(true, true);
+  }
   stop() {
     this.#abandon();
     this.#set({ name: 'stopped' });
@@ -62,11 +71,12 @@ export class Link {
     this.#wake?.();
   }
 
-  async post(path, body, signal) {
-    const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+  post(path, body, signal) { return this.#ask(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal }); }
+  async #ask(path, options) {
+    const response = await this.#fetch(`${this.#base}/${path}`, options);
     if (response.status === 204) return null;
     const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
-    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by, owner: answer.owner });
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by, owner: answer.owner, install: answer.install });
     return answer;
   }
   input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
@@ -80,17 +90,42 @@ export class Link {
     return Promise.race([this.post(`act?session=${this.#session}`, body, signal), cut]).finally(() => clearTimeout(timer));
   }
 
-  // `auto`：不是用户要的，是自己重连的。
-  async #go(auto) {
+  // 装浏览器的进度：`install` 是现在的样子，正在装就一直问到有结果。到时没有应答，当作断线。
+  async #follow(run, install) {
+    const ask = method => {
+      const timer = setTimeout(() => run.abort(), ANSWER_WITHIN);
+      return this.#ask('install', { method, signal: run.signal }).finally(() => clearTimeout(timer));
+    };
+    install ??= await ask('POST');
+    while (install.state === 'running' && run === this.#run) {
+      this.#tries = 0;
+      this.#downAt = null;
+      this.#set({ name: 'installing', step: install.step, percent: install.percent });
+      await new Promise(resolve => setTimeout(resolve, ASK_EVERY));
+      if (run === this.#run) install = await ask('GET');
+    }
+    return install;
+  }
+
+  // `auto`：不是用户要的，是自己重连的。`installing`：先装浏览器，装好再连。
+  async #go(auto, installing = false) {
     let run;
     const mine = () => run === this.#run;
     do {
       run = this.#run = this.#last = new AbortController();
-      let problem = null;
-      try { await this.#once(run, mine, auto); } catch (error) { problem = error; }
+      let problem = null, install = null;
+      try { if (installing) install = await this.#follow(run); else await this.#once(run, mine, auto); } catch (error) { problem = error; }
+      installing = false;
+      if (mine() && problem?.install) try { install = await this.#follow(run, problem.install); } catch (error) { problem = error; }
       if (!mine()) return;
       run.abort();
       this.#session = null;
+      if (install?.state === 'done') {
+        this.#set({ name: 'opening' });
+        auto = true;
+        continue;
+      }
+      if (install) return this.#end({ name: 'unavailable', reason: install.reason ?? problem?.message, install });
       if (problem?.code === 'taken') return this.#end({ name: 'taken', by: problem.by });
       if (problem?.code === 'busy') return this.#end({ name: 'busy', by: problem.by, owner: problem.owner });
       // 连上过又不给用了：分享停止了。
