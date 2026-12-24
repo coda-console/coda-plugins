@@ -14,6 +14,7 @@ import { KEY, resourceSpec } from '../../../plugins/remote-browser/lib/resource.
 import { Pace } from '../../../plugins/remote-browser/lib/pace.mjs';
 import { LEVELS, Screen } from '../../../plugins/remote-browser/lib/screen.mjs';
 import { decoder, event, frame, heartbeat } from '../../../plugins/remote-browser/lib/wire.mjs';
+import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
 import { PROGRAM, tick } from './fake.mjs';
 
 test('消息编解码：任意切开都读得回来', () => {
@@ -22,7 +23,7 @@ test('消息编解码：任意切开都读得回来', () => {
   for (const step of [1, 3, bytes.length]) {
     const take = decoder(), read = [];
     for (let at = 0; at < bytes.length; at += step) read.push(...take(bytes.subarray(at, at + step)));
-    assert.deepEqual(read, [{ type: 0 }, { type: 1, event: { type: 'page', title: '标题' } }, { type: 2, number: 70_000, still: true, first: 70_000, input: 70_001, jpeg: Buffer.from([255, 216, 0]) }]);
+    assert.deepEqual(read, [{ type: 0 }, { type: 1, event: { type: 'page', title: '标题' } }, { type: 2, number: 70_000, still: true, rest: false, more: false, first: 70_000, input: 70_001, jpeg: Buffer.from([255, 216, 0]) }]);
   }
 });
 
@@ -63,46 +64,49 @@ test('资源行合协议；读数不能恰好一个', () => {
 // —— 画面的节奏 ——
 function screen(t, mode = 'auto', { full = 6 } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
-  const got = { sent: [], casts: [], stops: 0, shots: 0, done: 0 };
-  const made = new Screen({ start: options => got.casts.push(options), stop: () => { got.stops++; }, shot: async () => { got.shots++; return Buffer.from(`still${got.shots}`.padEnd(full, '.')); } }, image => got.sent.push(image));
+  // `page`：清晰图截到的样子，没写就每次都不一样。
+  const got = { sent: [], casts: [], stops: 0, shots: 0, done: 0, page: null };
+  const made = new Screen({ start: options => got.casts.push(options), stop: () => { got.stops++; }, shot: async () => { got.shots++; return Buffer.from((got.page ?? `still${got.shots}`).padEnd(full, '.')); } }, image => got.sent.push(image));
   made.mode = mode;
   let serial = 0;
-  const come = (data = `f${++serial}`, size = 0, taken = Date.now()) => made.frame(Buffer.from(data.padEnd(size, '.')).toString('base64'), () => { got.done++; }, taken);
-  const ack = (frame = made.sent, age = 0) => made.ack({ frame, got: got.sent.filter(each => each.number <= frame).map(each => [each.number, age]) });
+  const come = (data = `f${++serial}`, size = 1000, taken = Date.now()) => made.frame(Buffer.from(data.padEnd(size, '.')).toString('base64'), () => { got.done++; }, taken);
+  const ack = (frame = made.sent, age = 0) => made.ack({ frame, trip: 0, got: got.sent.filter(each => each.number <= frame).map(each => [each.number, age]) });
   const seen = () => got.sent.map(each => each.jpeg.toString().replace(/\.+$/, ''));
-  return { made, got, come, ack, seen, wait: async ms => { t.mock.timers.tick(ms); await tick(3); } };
+  const wait = async ms => { t.mock.timers.tick(ms); await tick(3); };
+  // 开始看，到清晰图收到为止：发过「现成的」与头一张清晰图。
+  const start = async () => { made.show(); come('现成的', 10_000); ack(); await wait(0); ack(); };
+  return { made, got, come, ack, seen, wait, start };
 }
 
 test('线路送不动就不再发，只留最新一张；收到了发的是最新的', async t => {
   const { made, got, come, ack, seen, wait } = screen(t);
   made.show();
-  await wait(0);
-  assert.deepEqual([got.sent[0].number, got.sent[0].still, seen()], [1, true, ['still1']]);
+  come('现成的');
   // 还不知道线路快慢：一张没到，不发下一张。
   made.input(1)();
   for (let i = 0; i < 20; i++) { come(); await wait(16); }
-  assert.deepEqual(seen(), ['still1']);
-  assert.equal(got.done, 19, '压着没发的那一帧还没向 Chrome 确认');
+  assert.deepEqual([got.sent[0].number, got.sent[0].still, seen()], [1, true, ['现成的']]);
+  assert.equal(got.done, 20, '压着没发的那一帧还没向 Chrome 确认');
   ack();
   assert.equal(seen().at(-1), 'f20');
-  assert.equal(got.done, 20);
+  assert.equal(got.done, 21);
 });
 
 test('大帧等着时来了小帧：只发小的，旧的那张不再发；操作标记与给 Chrome 的确认一起移交', async t => {
-  const { made, got, come, ack, seen, wait } = screen(t);
-  made.show();
-  await wait(0);
-  ack();
-  // 送 100 KB 用 100 毫秒：每毫秒 1 KB，除往返外至多排 50 KB。
+  const { made, got, come, ack, seen, start, wait } = screen(t);
+  await start();
+  // 送 100 KB 用 100 毫秒：每毫秒 1 KB。
   made.input(1)();
   come('量', 100_000);
+  const { number } = got.sent.at(-1);
   await wait(100);
-  made.ack({ frame: 2, got: [[2, 0]], trip: 0 });
-  come('在途', 25_000);
+  made.ack({ frame: number, got: [[number, 0]], trip: 0 });
+  come('在途', 30_000);
   made.input(2)();
   come('大', 45_000);
   assert.equal(seen().at(-1), '在途');
   const done = got.done;
+  await wait(12);
   come('小', 5000);
   assert.deepEqual([seen().at(-1), got.sent.at(-1).first, got.sent.at(-1).input, got.done - done], ['小', 2, 2, 2]);
   ack();
@@ -112,120 +116,128 @@ test('大帧等着时来了小帧：只发小的，旧的那张不再发；操�
 });
 
 test('刚开始看的那张清晰图：截的时候又给过更新的帧，就不拿它盖回去，停下来再补', async t => {
-  const { made, got, come, seen, wait } = screen(t);
+  const { made, got, come, ack, seen, wait } = screen(t);
   made.show();
   come('现成的');
-  made.ack({ frame: 1, got: [[1, 0]], trip: 0 });
+  ack();
   t.mock.timers.tick(5);
-  come('网页自己动');
-  come('更新的');
+  // 头一下当作单独的变化，接着换到运动的画质。
+  for (const name of ['网页自己动', '还在动', '更新的']) come(name);
   await tick(3);
   assert.deepEqual(seen(), ['现成的', '更新的']);
-  made.ack({ frame: 2, got: [[2, 0]] });
+  ack();
   await wait(300);
   assert.deepEqual([got.sent.at(-1).still, got.sent.at(-1).scale], [true, 'full']);
 });
 
-test('还没单独量到往返：不拿一帧的耗时当往返，在途的只放一点；量到了才放满管道', () => {
+test('还没单独量到往返：不拿一帧的耗时算线路快慢，一次只放一份；量到了才放满管道', () => {
   // 来回 100 毫秒、10 Mb/s；头一张 500 KB 送 400 毫秒。
   const pace = new Pace(), rate = 1250;
   pace.sent(1, 500_000, 0);
-  pace.got(1, 0, 500);
-  assert.equal(pace.room(200_000), true, '路上没有东西总能发');
+  pace.got([[1, 0]], 500);
+  assert.deepEqual([pace.rate, pace.wait(200_000, 500)], [null, 0], '路上没有东西总能发');
   pace.sent(2, 30_000, 500);
-  assert.equal(pace.room(rate * 50 - 30_000 + 1), false);
-  pace.got(2, 0, 624);
+  assert.equal(pace.wait(1, 500), Infinity);
   pace.trips(100, 624);
-  for (let i = 0; i < 30; i++) { pace.sent(3 + i, 30_000, 700 + i * 24); pace.got(3 + i, 0, 700 + i * 24 + 124); }
+  assert.equal(pace.rate, rate, '先前那张这时才算');
+  pace.got([[2, 0]], 624);
+  for (let i = 0; i < 30; i++) { pace.sent(3 + i, 30_000, 700 + i * 24); pace.got([[3 + i, 0]], 700 + i * 24 + 124); }
   pace.sent(99, 30_000, 2000);
-  assert.equal(pace.room(rate * 130 - 30_000), true);
-  assert.equal(pace.room(rate * 160 - 30_000), false);
+  assert.equal(pace.wait(rate * 130 - 30_000, 2000), 4, '前面那张 24 毫秒送完，剩 20 毫秒时接上');
+  assert.equal(pace.wait(rate * 160 - 30_000, 2000), Infinity, '超出在途上限，要等回执');
 });
 
 test('页面久久不确认：不再确认 Chrome 的帧，回来时一起补上', async t => {
   const { made, got, come, ack, seen, wait } = screen(t);
   made.show();
-  await wait(0);
+  come();
   for (let i = 0; i < 80; i++) { made.input(i + 1)(); come(); await wait(16); }
   const before = got.done;
   come(); come();
   assert.equal(got.done, before);
   ack();
-  assert.equal(got.done, 82);
-  assert.equal(seen().at(-1), 'f82');
+  assert.equal(got.done, 83);
+  assert.equal(seen().at(-1), 'f83');
 });
 
 test('停下来 300 毫秒补一张清晰图；光标那样单独的变化只给清晰图，至多一秒一张', async t => {
-  const { made, got, come, ack, wait } = screen(t);
-  made.show();
-  await wait(0);
-  ack();
+  const { made, got, come, ack, start, wait } = screen(t);
+  await start();
   await wait(2000);
   made.input(1)();
   come();
   assert.equal(got.sent.at(-1).still, false);
   ack();
+  const { shots } = got;
   await wait(299);
-  assert.equal(got.shots, 1);
+  assert.equal(got.shots, shots);
   await wait(1);
-  assert.deepEqual([got.sent.at(-1).number, got.sent.at(-1).still, got.sent.at(-1).scale], [3, true, 'full']);
+  assert.deepEqual([got.sent.at(-1).still, got.sent.at(-1).scale], [true, 'full']);
   ack();
   come('f1');
   await wait(1000);
-  assert.equal(got.shots, 2, '同一幅画面不算变化');
+  assert.equal(got.shots, shots + 1, '同一幅画面不算变化');
   const count = got.sent.length;
   for (let i = 0; i < 8; i++) { come(); await wait(500); ack(); }
   assert.ok(got.sent.slice(count).every(each => each.still));
-  assert.ok(got.shots - 2 <= 5, `4 秒里 ${got.shots - 2} 张`);
+  assert.ok(got.shots - shots - 1 <= 5, `4 秒里 ${got.shots - shots - 1} 张`);
   made.hide();
   come();
   await wait(1000);
   assert.equal(got.stops, 1);
 });
 
-test('还没发的清晰图：有新操作就作废，停下来再补；只挪鼠标、画面没变的，清晰的还在', async t => {
-  const { made, got, come, ack, wait } = screen(t);
-  made.show();
-  await wait(0);
-  ack();
+test('正截着清晰图时又有操作：那张作废，停下来再补', async t => {
+  const { made, got, come, ack, start, wait } = screen(t);
+  await start();
+  await wait(2000);
   made.input(1)();
   come();
   ack();
-  // 正截着的时候又有操作。
+  const { shots } = got;
   t.mock.timers.tick(300);
   made.input(2)();
   await tick(3);
-  assert.deepEqual([got.shots, got.sent.at(-1).still], [2, false]);
+  assert.deepEqual([got.shots, got.sent.at(-1).still], [shots + 1, false]);
   await wait(300);
   assert.equal(got.sent.at(-1).still, true);
-  ack();
+});
+
+test('清晰图给过以后又有操作：画面没变就不再传一遍；变了而 Chrome 没出新帧，照样补上', async t => {
+  const { made, got, ack, start, wait } = screen(t);
+  got.page = '原来的';
+  await start();
+  await wait(2000);
   const count = got.sent.length;
-  for (let i = 3; i < 60; i++) { made.input(i)(); await wait(16); }
+  for (let i = 1; i < 60; i++) { made.input(i)(); await wait(16); }
   await wait(1000);
   assert.equal(got.sent.length, count);
+  made.input(60)();
+  got.page = '点开了';
+  await wait(300);
+  assert.deepEqual([got.sent.length, got.sent.at(-1).jpeg.toString().slice(0, 3), got.sent.at(-1).still], [count + 1, '点开了', true]);
 });
 
 test('操作见效的第一帧带上它的序号与出图用时；做完很久才来的、清晰图不带；被顶掉的由顶替的交代', async t => {
-  const { made, got, come, ack, wait } = screen(t);
-  made.show();
-  await wait(0);
-  ack();
-  const done = made.input(1);
+  const { made, got, come, ack, start, wait } = screen(t);
+  await start();
+  await wait(2000);
+  const from = got.sent.length, done = made.input(1);
   await wait(30);
   done();
   await wait(10);
   // 做完以后才到，却是做完以前拍的：还不是它的画面。
   come('旧的', 0, Date.now() - 11);
   come(); come(); ack();
-  assert.deepEqual(got.sent.slice(1).map(each => [each.first, each.input, each.browser]), [[0, 0, 0], [1, 1, 40], [0, 0, 0]]);
+  assert.deepEqual(got.sent.slice(from).map(each => [each.first, each.input, each.browser]), [[0, 0, 0], [1, 1, 40], [0, 0, 0]]);
   made.input(2)();
   await wait(500);
   come();
   await wait(20);
   come(); ack();
-  assert.ok(got.sent.slice(4).every(each => !each.input));
+  assert.ok(got.sent.slice(from + 3).every(each => !each.input));
   // 线路堵着：带序号的那帧没发就被顶掉。
-  come('大', 5_000_000);
+  come('大', 6000);
   made.input(3)();
   await wait(5);
   come();
@@ -245,15 +257,21 @@ test('操作见效的第一帧带上它的序号与出图用时；做完很久�
   assert.notEqual(got.sent.at(-1).input, 5);
 });
 
-// 一条线路：每毫秒过 `rate` 字节、来回 `trip`；页面 `draw` 毫秒画一帧，同时一个回执在途。Chrome 每 16 毫秒一帧，1 倍 q60 时 175 KB。
+// 一条线路：每毫秒过 `rate` 字节、来回 `trip`；页面 `draw` 毫秒画一帧，同时一个回执在途。Chrome 每 16 毫秒一帧，1 倍 q60 时 `page` 字节。
 // `shared`：回执和画面挤在同一条管道里，前面排着多少它也等多少。
-async function line(t, { trip, rate, draw = 5, shared = false }) {
-  const env = screen(t, 'auto', { full: 730_000 }), { made, got, come, wait } = env, self = { ...env, rate, trip, lags: [], flying: [] };
-  let clock = 0, wire = 0, taken = 0, serial = 0, telling = null, told = 0, drawn = 0, measured;
+async function line(t, { trip, rate, draw = 5, shared = false, mode, settle = 400, full = 730_000, page = 175_000 }) {
+  const env = screen(t, mode, { full }), { made, got, come, wait } = env, self = { ...env, rate, trip, page, lags: [], flying: [] };
+  let clock = 0, wire = 0, taken = 0, casts = 0, serial = 0, telling = null, told = 0, drawn = 0, measured;
   const road = [], report = [];
+  // Chrome 按现在的画质给一张；`look` 是网页现在的样子，没写就每次都不一样。
+  self.give = name => { const { cost } = LEVELS.find(each => each.quality === got.casts.at(-1).quality && each.scale === got.casts.at(-1).scale) ?? { cost: 1.3 }; come(name, Math.round(self.page * cost)); };
   self.step = async (moving = true) => {
     clock++;
-    if (moving && clock % 16 === 0) { made.input(++serial)(); const { cost } = LEVELS.find(each => each.quality === got.casts.at(-1).quality && each.scale === got.casts.at(-1).scale) ?? { cost: 1.3 }; come(`m${clock}|`, Math.round(175_000 * cost)); }
+    // 重开画面流，Chrome 马上给一张现在的。
+    const opened = got.casts.length !== casts;
+    casts = got.casts.length;
+    if (moving && clock % 16 === 0) made.input(++serial)();
+    if (opened || (moving && clock % 16 === 0)) self.give(self.look ?? `m${clock}|`);
     for (; taken < got.sent.length; taken++) {
       const image = got.sent[taken];
       wire = Math.max(wire, clock) + image.jpeg.length / self.rate;
@@ -270,7 +288,7 @@ async function line(t, { trip, rate, draw = 5, shared = false }) {
   // 最近 `ms` 毫秒每秒几帧，与中间那帧从出来到画出多久。
   self.lately = ms => { const lags = self.lags.filter(([at, , still]) => at > clock - ms && !still).map(each => each[1]).sort((a, b) => a - b); return { fps: lags.length / ms * 1000, lag: lags[lags.length >> 1] }; };
   made.show();
-  await self.run(400, false);
+  await self.run(settle, false);
   return self;
 }
 
@@ -322,20 +340,208 @@ test('线路变慢、变快，几秒内跟上', async t => {
   assert.ok(road.lately(1000).fps > 55);
 });
 
-test('线路慢时停下来：先要一张小的，停稳了才给全尺寸的；又动起来换回运动的画质', async t => {
+test('线路慢时停下来：先给一张小的，接着给全尺寸的；又动起来用回运动的画质', async t => {
   const road = await line(t, { trip: 20, rate: 10 * 125 }), { got } = road;
   await road.run(2000);
-  const shots = got.shots, moving = got.casts.at(-1);
-  await road.run(400, false);
-  assert.deepEqual([got.casts.at(-1).quality, got.casts.at(-1).scale, got.shots], [75, 1, shots]);
-  road.come('小的', 200_000);
-  assert.deepEqual([got.sent.at(-1).still, got.sent.at(-1).scale], [true, 1]);
-  await road.run(1000, false);
-  assert.deepEqual([got.shots, got.sent.at(-1).scale], [shots + 1, 'full']);
-  await road.run(1000, false);
-  road.made.input(9999)();
-  road.come('又动了');
-  assert.deepEqual(got.casts.at(-1), moving);
+  const from = got.sent.length;
+  await road.run(1500, false);
+  assert.deepEqual(got.sent.slice(from).filter(each => each.still && !each.more).map(each => each.scale), [1, 'full']);
+  await road.run(100);
+  assert.ok(!got.sent.at(-1).still && got.sent.at(-1).scale < 1);
+});
+
+test('动着的画面：一帧自己就占线太久的，换更省的一档；中等的线路不到最糊的那档', async t => {
+  // 175 KB 的网页：最省的旧档 35 KB，每秒 300 KB 的线路上要 117 毫秒，每秒 100 KB 的要 350 毫秒。
+  for (const [rate, scale] of [[300, 0.5], [100, 0.25]]) await t.test(`每秒 ${rate} KB`, async t => {
+    const road = await line(t, { trip: 200, rate });
+    await road.run(2000);
+    const from = road.got.sent.length;
+    await road.run(3000);
+    const { length, 0: { jpeg } } = road.got.sent.slice(from);
+    assert.deepEqual([...new Set(road.got.sent.slice(from).map(each => each.scale))], [scale]);
+    assert.ok(length > 10 && jpeg.length / rate <= 120, `${length} 帧，一帧占 ${jpeg.length / rate} 毫秒`);
+  });
+});
+
+test('停着时点开了大画面：超出占线预算的那一帧不发，马上换省的', async t => {
+  const road = await line(t, { trip: 200, rate: 300 });
+  await road.run(2000);
+  await road.run(5000, false);
+  const from = road.got.sent.length;
+  road.page = 300_000;
+  await road.run(200);
+  const takes = road.got.sent.slice(from).map(each => each.jpeg.length / 300);
+  assert.ok(takes.length && Math.max(...takes) <= 130, `${takes.length} 帧，一帧最多占 ${Math.max(...takes)} 毫秒`);
+});
+
+test('动着的画面发了就发完：再慢也一帧一帧整张到，不半途丢', async t => {
+  const road = await line(t, { trip: 500, rate: 20 }), from = road.got.sent.length;
+  await road.run(8000);
+  const moving = road.got.sent.slice(from).filter(each => !each.still);
+  assert.ok(moving.length >= 5 && moving.every(each => !each.rest && !each.more && each.jpeg.length >= 10_000), `${moving.length} 帧`);
+});
+
+test('清晰图一段段发：每段占线不超过预算，路上不多排，合起来是完整的一张；手动选的画质也一样', async t => {
+  for (const mode of ['auto', 'smooth', 'sharp']) await t.test(mode, async t => {
+    const road = await line(t, { trip: 300, rate: 100, mode, full: 200_000 }), { sent } = road.got;
+    await road.run(500);
+    const from = sent.length, clear = () => sent.findIndex((each, i) => i >= from && each.still && !each.more && each.scale === 'full');
+    while (clear() < 0) { if (!sent.at(-1).rest) road.flying.length = 0; await road.step(false); }
+    const last = clear(), whole = sent.slice(sent.findLastIndex((each, i) => i <= last && !each.rest), last + 1);
+    assert.ok(whole.length > 10 && whole.every(each => each.still && each.jpeg.length / 100 <= 100), `${whole.length} 段，最长 ${Math.max(...whole.map(each => each.jpeg.length)) / 100} 毫秒`);
+    assert.ok(road.flying.length && Math.max(...road.flying) <= 150, `排了 ${Math.max(...road.flying)} 毫秒`);
+    const image = Buffer.concat(whole.map(each => each.jpeg));
+    assert.deepEqual([image.length, image.subarray(0, 5).toString()], [200_000, 'still']);
+  });
+});
+
+test('清晰图发到一半来了操作：剩下的不发，操作的画面先到；停下来从头给新的', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got, made } = road;
+  await road.run(1000);
+  while (!(got.sent.at(-1).scale === 'full' && got.sent.at(-1).rest)) await road.step(false);
+  const at = got.sent.length;
+  made.input(9000)();
+  // 够再发两段的时间。
+  await road.run(120, false);
+  assert.equal(got.sent.length, at);
+  road.come('点开了', 5000);
+  await road.run(100, false);
+  assert.deepEqual([got.sent[at].input, got.sent[at].still], [9000, false]);
+  while (got.sent.at(-1).scale !== 'full') await road.step(false);
+  assert.equal(got.sent.at(-1).rest, false);
+});
+
+test('清晰图发到一半只是挪了鼠标、画面没变：停下来接着发剩下的', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got, made } = road;
+  got.page = '没变的';
+  await road.run(1000);
+  while (!(got.sent.at(-1).scale === 'full' && got.sent.at(-1).rest)) await road.step(false);
+  const at = got.sent.length;
+  made.input(9000)();
+  while (got.sent.length === at) await road.step(false);
+  assert.deepEqual([got.sent[at].rest, got.sent[at].scale], [true, 'full']);
+});
+
+test('停下来补的图发到一半换了网页：旧的不再发，只来一张静止的新画面也补到全尺寸', async t => {
+  for (const scale of [1, 'full']) await t.test(`${scale}`, async t => {
+    const road = await line(t, { trip: 300, rate: 100 }), { got, made } = road;
+    got.page = '旧网页';
+    await road.run(1000);
+    while (!(got.sent.at(-1).scale === scale && got.sent.at(-1).more)) await road.step(false);
+    const at = got.sent.length;
+    made.turn();
+    got.page = '新网页';
+    // 新网页过一会儿才画出来，这中间也不发旧的。
+    await road.run(200, false);
+    assert.equal(got.sent.length, at);
+    road.come('新来的一帧', 5000);
+    await road.run(12_000, false);
+    const after = got.sent.slice(at);
+    assert.equal(after[0].rest, false);
+    assert.ok(after.every(each => !each.jpeg.toString().startsWith('旧网页')));
+    assert.deepEqual(after.filter(each => each.still && !each.more).map(each => each.scale), [1, 'full'], '先给一张小的');
+    assert.ok(after.findLast(each => !each.rest).jpeg.toString().startsWith('新网页'));
+  });
+});
+
+test('1 倍图发到一半来了操作，画面变了一下就不再有新帧：旧的不再发，新画面补到全尺寸', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got, made } = road;
+  got.page = '原来的';
+  await road.run(1000);
+  while (!(got.sent.at(-1).scale === 1 && got.sent.at(-1).more)) await road.step(false);
+  const at = got.sent.length;
+  made.input(9000)();
+  got.page = '点开了';
+  road.come('点开了', 5000);
+  // 换回运动的画质时，Chrome 没有再给一张。
+  made.frame = (_data, done) => done();
+  await road.run(100, false);
+  delete made.frame;
+  road.look = '点开了';
+  await road.run(12_000, false);
+  const after = got.sent.slice(at);
+  assert.equal(after[0].rest, false);
+  assert.deepEqual([after.at(-1).scale, after.at(-1).more], ['full', false]);
+  assert.ok(after.findLast(each => !each.rest).jpeg.toString().startsWith('点开了'));
+});
+
+test('刚点过，画面就算变回清晰图之前的样子，也先给这一帧、带上操作序号；清晰图剩下的不再发', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got, made } = road;
+  await road.run(1000);
+  road.look = '甲';
+  got.page = '乙';
+  while (!(got.sent.at(-1).scale === 'full' && got.sent.at(-1).more)) await road.step(false);
+  road.give('丙');
+  await road.run(100, false);
+  const at = got.sent.length;
+  made.input(9000)();
+  got.page = '甲';
+  road.give('甲');
+  await road.run(12_000, false);
+  const after = got.sent.slice(at);
+  assert.deepEqual([after[0].input, after[0].still, after[0].rest, after[0].jpeg.toString().slice(0, 1)], [9000, false, false, '甲']);
+  assert.deepEqual([after.at(-1).scale, after.at(-1).more], ['full', false]);
+  assert.ok(after.filter(each => !each.rest).every(each => each.jpeg.toString().startsWith('甲')));
+});
+
+test('清晰图发到一半网页自己变了一下：剩下的不发，给新的', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got } = road;
+  got.page = '原来的';
+  await road.run(1000);
+  while (!(got.sent.at(-1).scale === 'full' && got.sent.at(-1).rest)) await road.step(false);
+  const at = got.sent.length;
+  got.page = '变了的';
+  road.come('变了一下', 5000);
+  await road.run(12_000, false);
+  const after = got.sent.slice(at);
+  assert.equal(after[0].rest, false);
+  assert.deepEqual([after.at(-1).scale, after.at(-1).more], ['full', false]);
+  assert.ok(after.findLast(each => !each.rest).jpeg.toString().startsWith('变了的'));
+});
+
+test('光标一直在闪、清晰图要发好几秒：变回原样时接着发，照样发得完，之后不再变糊', async t => {
+  const road = await line(t, { trip: 300, rate: 100 }), { got } = road, show = look => { got.page = road.look = look; };
+  await road.run(1000);
+  show('有光标');
+  while (!(got.sent.at(-1).scale === 'full')) await road.step(false);
+  const at = got.sent.length;
+  for (let i = 0; i < 40; i++) { await road.run(500, false); show(i % 2 ? '有光标' : '没光标'); road.give(road.look); }
+  const clear = got.sent.findIndex((each, i) => i >= at && each.scale === 'full' && !each.more);
+  assert.ok(clear > 0 && got.sent.slice(clear).every(each => each.scale === 'full'));
+});
+
+test('专为带上往返的那次回执没送到：重试时还带着，静止的网页照样补到全尺寸', async t => {
+  const { made, got, come, wait } = screen(t), told = [];
+  let taken = 0;
+  const receipts = new Receipts({ gone() {}, clock: () => Date.now(), async send(receipt) {
+    told.push(receipt.trip);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (told.length === 2) throw new TypeError('Failed to fetch');
+    made.ack(receipt);
+  } });
+  receipts.start();
+  made.show();
+  come('现成的', 10_000);
+  for (let i = 0; i < 100; i++) { for (; taken < got.sent.length; taken++) { receipts.got(got.sent[taken].number, Date.now()); receipts.done(got.sent[taken].number); } await wait(10); }
+  assert.deepEqual(told.slice(0, 3), [undefined, 30, 30]);
+  assert.deepEqual([got.sent.at(-1).scale, got.sent.at(-1).more], ['full', false]);
+});
+
+test('极慢的线路：停下来不再操作，最后给到全尺寸', async t => {
+  const road = await line(t, { trip: 600, rate: 5, page: 40_000, full: 60_000 });
+  await road.run(2000);
+  await road.run(30_000, false);
+  assert.deepEqual([road.got.sent.at(-1).scale, road.got.sent.at(-1).more], ['full', false]);
+});
+
+test('刚连上：从小的开始，知道线路快慢后一步到合适的档', async t => {
+  for (const [name, options, level] of [['快', { trip: 2, rate: 50_000 }, LEVELS[1]], ['慢', { trip: 200, rate: 300 }, LEVELS[5]]]) await t.test(name, async t => {
+    const road = await line(t, { ...options, settle: 0 }), { got } = road;
+    await road.run(1500);
+    assert.ok(got.sent[0].jpeg.length <= 20_000, `头一张 ${got.sent[0].jpeg.length} 字节`);
+    const used = got.sent.filter(each => !each.still).map(each => LEVELS.findIndex(({ quality, scale }) => quality === each.quality && scale === each.scale));
+    assert.deepEqual([...new Set(used)], [6, LEVELS.indexOf(level)], '头几张省的，接着就是它');
+  });
 });
 
 test('固定画质不跟着线路变', async t => {
