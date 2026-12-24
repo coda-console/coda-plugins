@@ -68,10 +68,11 @@ export const ownEnv = () => {
 export const ghOwn = (...args) => command('gh', args, ownEnv());
 
 // 开 PR、查 PR 在哪个仓库由 gh 从远端认（SSH 别名它自己展开）。有多个远端时它默认取 upstream 或 `gh repo set-default` 选过的，
-// 这里固定用 origin：只在这次进程的环境里记 remote.origin.gh-resolved=base、用空值盖掉别的远端记过的，接在已有的 GIT_CONFIG_* 后面
+// 这里固定用 origin：只在这次进程的环境里记 remote.origin.gh-resolved=base、用空值盖掉别的远端记过的（origin 写在最后：gh 读这里的远端名只到第一个点，`origin.mirror` 也当成 origin），接在已有的 GIT_CONFIG_* 后面
 // （Coda 用它传 Git 凭据），不写仓库配置；GH_REPO 优先于远端，GH_HOST 会把别的主机的远端（origin 也可能）筛掉，都去掉。Coda 的 gh 包装按同一个 gh-resolved 选账号。
 function originEnv(env) {
-  const { GH_REPO: _repo, GH_HOST: _host, ...out } = env, count = Number(env.GIT_CONFIG_COUNT) || 0, remotes = git('remote').split('\n');
+  const { GH_REPO: _repo, GH_HOST: _host, ...out } = env, count = Number(env.GIT_CONFIG_COUNT) || 0;
+  const remotes = [...git('remote').split('\n').filter(name => name !== 'origin'), 'origin'];
   remotes.forEach((name, i) => Object.assign(out, { [`GIT_CONFIG_KEY_${count + i}`]: `remote.${name}.gh-resolved`, [`GIT_CONFIG_VALUE_${count + i}`]: name === 'origin' ? 'base' : '' }));
   return { ...out, GIT_CONFIG_COUNT: String(count + remotes.length) };
 }

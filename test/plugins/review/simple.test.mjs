@@ -911,10 +911,10 @@ test('交付里 PR 的目标分支被改成别的：pr 与 ready 先作废这一
   assert.equal(g.state().reviewed, true);
 });
 
-// gh 从环境里读到的默认仓库：同一个远端后给的盖掉先给的（仓库配置在前，环境在后）。
-const defaults = call => Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.(.+)\.gh-resolved (.*)$/.exec(line).slice(1)));
+// gh 从环境里读到的默认仓库：同一个远端后给的盖掉先给的（仓库配置在前，环境在后）；远端名同 gh 只读到第一个点，`origin.mirror` 也算 origin。
+const defaults = call => Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.([^.]+)\..*?gh-resolved (.*)$/.exec(line).slice(1)));
 
-test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO、指向别的主机的 GH_HOST 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
+test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、有远端叫 origin.mirror、环境里还有 GH_REPO、指向别的主机的 GH_HOST 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
   const forms = ['git@ghe.example.com:acme/app.git', 'git@ghe-work:acme/app.git', 'https://ghe.example.com/acme/app.git'];
   const cases = [...forms.map(origin => ({ origin, pinned: { origin: 'base' } })),
     ...forms.map(origin => ({ origin, chosen: 'upstream', pinned: { origin: 'base', upstream: '' } })),
@@ -925,7 +925,7 @@ test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交�
     const g = fixture(t), label = `${origin} ${chosen ?? ''}`;
     // 地址原样记在仓库里，实际的抓取和推送改到临时仓库。
     g.git('config', `url.${g.origin}.insteadOf`, origin); g.git('remote', 'set-url', 'origin', origin);
-    if (pinned.upstream !== undefined) g.git('remote', 'add', 'upstream', 'https://github.com/up/app.git');
+    if (pinned.upstream !== undefined) for (const name of ['upstream', 'origin.mirror']) g.git('remote', 'add', name, 'https://github.com/up/app.git');
     if (chosen) g.git('config', `remote.${chosen}.gh-resolved`, value);
     g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');
     g.run('push', { REPORT });
