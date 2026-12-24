@@ -164,6 +164,8 @@ const heard = {
   file: () => toast('暂不支持选择文件'),
   download: () => toast('暂不支持下载'),
   error: event => toast(event.code === 'navigation_failed' ? '打不开这个网页' : event.message),
+  // 连接还好好的，画面流开不了；开成了 `reason` 是 null。
+  stalled: ({ reason }) => cover(reason ? { name: 'stalled', reason } : link.state),
 };
 
 // —— 连接状态 ——
@@ -175,15 +177,19 @@ const OVER = {
   failed: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
   refused: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '不能使用这个浏览器'), el('p', {}, reason)],
   unavailable: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), el('p', {}, reason), again('重试')],
+  stalled: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '画面没出来'), el('p', {}, reason), again('重试')],
   taken: ({ by }) => [el('b', {}, `已被「${by}」接管`), el('p', {}, '网页还开着，那边正在用。'), again('重新连接')],
   closed: ({ crashed, reason }) => [crashed ? icon(ICONS.warn, 'warn') : null, el('b', {}, crashed ? '浏览器意外退出了' : '浏览器已关闭'),
     el('p', {}, crashed ? '重新打开会回到原来的标签页。' : reason === '浏览器已关闭' ? '登录状态还在，重新打开会回到原来的标签页。' : reason), again('重新打开')].filter(Boolean),
 };
-function render(state) {
+function cover(state) {
   const over = $('over'), content = OVER[state.name];
   over.hidden = !content;
   over.classList.toggle('dim', state.name === 'reconnecting');
   over.replaceChildren(...content?.(state) ?? []);
+}
+function render(state) {
+  cover(state);
   if (state.name !== 'live') {
     outbox.stop();
     receipts.stop();

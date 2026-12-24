@@ -2,6 +2,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { open, skip, sleep, until } from './stage.mjs';
+import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 
 if (skip) console.log(`跳过视图的真浏览器测试：${skip}`);
 const box = (id, top, rest = '') => `id=${id} style="position:absolute;left:20px;top:${top}px;width:200px;height:40px;${rest}"`;
@@ -448,5 +449,23 @@ test('页面一开始是隐藏的：头一次看得见算用户打开，可以�
   await page.until('说是谁', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
   assert.equal(await other.over(), '');
   await other.close();
+  await page.close();
+});
+
+test('画面流一直开不了：几秒后盖住旧画面写明原因，点「重试」恢复', { skip }, async t => {
+  const send = Cdp.prototype.send;
+  let refusing = false;
+  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
+    return refusing && method === 'Page.startScreencast' ? Promise.reject(new Error(`${method}：Not attached to an active page`)) : send.call(this, method, ...rest);
+  });
+  refusing = true;
+  const page = await phone();
+  await page.until('写出原因', 'document.getElementById("over").textContent.includes("画面没出来")', 9000);
+  assert.match(await page.over(), /^画面没出来浏览器一直没开始传画面（.*Not attached to an active page）重试$/);
+  refusing = false;
+  await page.press('重试');
+  await page.until('恢复', 'document.getElementById("over").hidden');
+  await loaded(page, '/', '首页');
+  assert.equal(await page.over(), '');
   await page.close();
 });

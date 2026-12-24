@@ -117,6 +117,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | …的沙箱不可用，不能安全地打开网页 | 换发行版的包或 snap 版 |
 | …启动不了 | 看后端日志里「远程浏览器」开头的行 |
 | 设置里填的浏览器不存在 | 改路径，或清空让它自己找 |
+| 画面没出来 | 浏览器连续约 5 秒不肯开始传画面，点「重试」；还是不行就换个标签页，或在「更多」里关掉浏览器再打开 |
 | 浏览器意外退出了 | 多半是内存到了上限，重新连接；常发生就调高上限 |
 
 ## 接口
@@ -151,6 +152,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | `file` | `multiple, message`：文件选择被拦下 |
 | `download` | `url, name, message`：下载被取消 |
 | `error` | `code, message`：`navigation_failed`、`blocked_scheme`、`page_crashed` |
+| `stalled` | `reason`：画面流约 5 秒没开成时说一次原因，之后开成了说一次 `null` |
 | `taken` | `by`：被谁接管，之后流结束 |
 | `exit` | `reason`（`closed`、`crashed`）、`message`：浏览器没了，之后流结束 |
 
@@ -197,3 +199,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | 413 | `too_large` |
 | 502 | `browser_error` |
 | 503 | `browser_unavailable`、`unsupported` |
+
+## 更新记录
+
+- **0.1.3**：正赶上网页切换时（浏览器刚启动、切标签页、换画质、改窗口大小、重连）Chrome 会拒绝开画面流，画面就一直停在旧的一张。现在会接着重开；约 5 秒还开不了，页面写明「画面没出来」和原因，给「重试」。

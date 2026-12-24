@@ -490,6 +490,93 @@ test('网页开的窗口直接切过去，关了回到原来那页；最后一�
   assert.equal((await page.act({ action: 'switch-tab', tab: 't1' })).body.error.code, 'tab_gone');
 });
 
+// 开始传画面先不应答，由用例决定拒绝还是答应；清晰图也不应答，页面收到的只能是画面流的。
+async function refusing(t) {
+  const env = await opened(t, { answers: { 'Page.startScreencast': null, 'Page.captureScreenshot': null } });
+  const casts = () => env.chrome.of('Page.startScreencast').map(each => `${each.session} ${each.params.quality}`);
+  const answer = async refused => { env.chrome.reply('Page.startScreencast', refused ? undefined : {}, refused ? { message: 'Not attached to an active page' } : undefined); await tick(); };
+  const pass = async ms => { t.mock.timers.tick(ms); await tick(); };
+  const happen = async (method, params) => { env.chrome.emit(method, params, 's-t1'); await tick(); };
+  return { ...env, casts, pass, happen, refuse: () => answer(true), accept: () => answer(false), stalled: () => env.page.events('stalled').map(each => each.reason) };
+}
+const navigated = ['Page.frameNavigated', { frame: { id: 't1', url: 'https://a.example/' } }], stopped = ['Page.frameStoppedLoading', { frameId: 't1' }];
+
+test('画面流被拒：网页换好了马上再试，没有事件隔一会儿补试，开成了画面照给', async t => {
+  const { chrome, page, casts, pass, happen, refuse, accept, stalled } = await refusing(t);
+  assert.equal(casts().length, 1);
+  await refuse();
+  await pass(200);
+  assert.equal(casts().length, 2);
+  await refuse();
+  await happen(...navigated);
+  assert.equal(casts().length, 3);
+  // 事件比拒绝先到：应答前不重复发，一拒绝就再试。
+  await happen(...stopped);
+  assert.equal(casts().length, 3);
+  await refuse();
+  assert.equal(casts().length, 4);
+  await accept();
+  await happen(...stopped);
+  await pass(10_000);
+  assert.equal(casts().length, 4);
+  chrome.frame('new');
+  await tick();
+  assert.equal(page.frames().at(-1).jpeg.toString(), 'new');
+  assert.deepEqual(stalled(), []);
+});
+
+test('画面流还在再试时换档位、切标签页、断开：被取代的那次不再开', async t => {
+  await t.test('换档位', async t => {
+    const { page, casts, pass, refuse } = await refusing(t);
+    await refuse();
+    await page.act({ action: 'quality', mode: 'sharp' });
+    await pass(1000);
+    assert.deepEqual(casts(), ['s-t1 60', 's-t1 80']);
+    await refuse();
+    await pass(200);
+    assert.deepEqual(casts(), ['s-t1 60', 's-t1 80', 's-t1 80']);
+  });
+  await t.test('切标签页', async t => {
+    const { page, casts, pass, happen, refuse } = await refusing(t);
+    await refuse();
+    await page.act({ action: 'new-tab' });
+    await tick();
+    await happen(...navigated);
+    await pass(1000);
+    assert.deepEqual(casts(), ['s-t1 60', 's-t2 60']);
+  });
+  for (const [when, rejected] of [['等着补试', true], ['还在等应答', false]]) await t.test(`断开（${when}）`, async t => {
+    const { page, casts, pass, happen, refuse } = await refusing(t);
+    if (rejected) await refuse();
+    page.leave();
+    await tick();
+    if (!rejected) await refuse();
+    await happen(...navigated);
+    await pass(1000);
+    assert.equal(casts().length, 1);
+  });
+});
+
+test('画面流约 5 秒都开不了：说一次原因，不再定时重试；网页再换或重新连接开成了就恢复', async t => {
+  const { remote, page, casts, pass, happen, refuse, accept, stalled } = await refusing(t);
+  for (let at = 0; at < 25; at++) { await refuse(); await pass(200); }
+  assert.deepEqual(stalled(), []);
+  await refuse();
+  assert.equal(stalled().length, 1);
+  assert.match(stalled()[0], /Not attached to an active page/);
+  const { length } = casts();
+  await pass(10_000);
+  assert.equal(casts().length, length);
+  await happen(...navigated);
+  await accept();
+  assert.deepEqual(stalled().slice(1), [null]);
+  const again = client(remote);
+  await again.connect();
+  await again.view();
+  await accept();
+  assert.deepEqual(again.events('stalled'), []);
+});
+
 test('电脑版：排版换成 1280 宽，坐标随之', async t => {
   const { page, chrome } = await opened(t);
   await page.act({ action: 'desktop', on: true });
