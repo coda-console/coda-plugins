@@ -88,7 +88,7 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
       (async () => { for await (const chunk of answer.response.body) {
         const came = take(chunk), shown = came.findLast(each => each.type === 2);
         read.push(...came);
-        if (acks && shown) self.ack(shown.number);
+        if (acks && shown) self.ack(shown.number, { trip: 1 });
       } self.ended = true; })().catch(() => { self.ended = true; });
       await tick();
       return answer;

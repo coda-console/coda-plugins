@@ -397,10 +397,10 @@ export class Browser {
       if (!tab.pinch) tab.zoom = metadata.pageScaleFactor;
       if (tab !== this.#cast?.tab) return done();
       // 刚改视口时还会来一两张旧视口的，不要。
-      const { width, height } = this.#metrics();
-      // 刚接上、刚改时还有只画了上面一截的，也不要。
-      const [wide, high] = sizeOf(data) ?? [width, height];
-      if (metadata.deviceWidth === width && metadata.deviceHeight === height && Math.abs(high * width / wide - height) <= 4) this.onFrame(data, done, metadata.timestamp * 1000); else done();
+      const { width, height } = this.#metrics(), { maxWidth } = this.#cast.params;
+      // 刚接上、刚改时还有只画了上面一截的，刚换小时还有原来那么大的，也不要。缩小的图边长取整，差的几个像素要按倍数放宽。
+      const [wide, high] = sizeOf(data) ?? [maxWidth, height * maxWidth / width];
+      if (wide <= maxWidth && metadata.deviceWidth === width && metadata.deviceHeight === height && Math.abs(high * width / wide - height) <= 4 * Math.max(1, width / wide)) this.onFrame(data, done, metadata.timestamp * 1000); else done();
     },
     'Page.frameStartedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, true),
     'Page.frameStoppedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, false),

@@ -4,7 +4,7 @@ export const RETRY = 400;
 const MOST = 200;          // 一次至多带这么多个操作样本，多的丢掉最早的
 
 export class Receipts {
-  #send; #gone; #trip; #clock; #got = []; #operations = []; #local = []; #lastTrip; #shown = 0; #told = 0; #run = null; #busy = false;
+  #send; #gone; #trip; #clock; #got = []; #operations = []; #local = []; #lastTrip; #shown = 0; #told = 0; #tripTold = false; #run = null; #busy = false;
 
   // `send(回执)`：同 Outbox 的；`trip(毫秒)`：一次来回要多久。
   constructor({ send, gone, trip = () => {}, clock = () => performance.now() }) { this.#send = send; this.#gone = gone; this.#trip = trip; this.#clock = clock; }
@@ -14,6 +14,7 @@ export class Receipts {
     this.#run = null;
     this.#busy = false;
     this.#shown = this.#told = 0;
+    this.#tripTold = false;
     this.#got = [];
     this.#operations = [];
     this.#local = [];
@@ -30,7 +31,7 @@ export class Receipts {
     this.#operations.push(...operations);
     this.done(number);
   }
-  // 第 `number` 帧处理过了；解不开、没画的只说这个，不说受控端就不再发。
+  // 第 `number` 帧处理过了；只是一段、解不开、没画的只说这个，不说受控端就不再发。
   done(number) {
     if (!this.#run) return;
     this.#shown = number;
@@ -40,23 +41,22 @@ export class Receipts {
   async #flush() {
     if (this.#busy) return;
     this.#busy = true;
-    for (const run = this.#run; run === this.#run && this.#told !== this.#shown;) {
+    // 往返头一次量到、还没送到过，就为它再说一次：受控端要有它才算得出线路快慢。
+    for (const run = this.#run; run === this.#run && (this.#told !== this.#shown || !this.#tripTold);) {
       const at = this.#clock(), number = this.#shown;
       const got = this.#got.splice(0), operations = this.#operations.splice(0).slice(-MOST), local = this.#local.splice(0), trip = this.#lastTrip;
-      this.#lastTrip = undefined;
       let problem = null;
       try { await this.#send({ frame: number, got: got.map(([each, came]) => [each, at - came]), trip, operations, local }); } catch (error) { problem = error; }
       if (run !== this.#run) return;
       if (!problem) {
         this.#told = number;
+        this.#tripTold ||= trip !== undefined;
         this.#lastTrip = this.#clock() - at;
         this.#trip(this.#lastTrip);
-      } else if (problem.code) {
-        if (problem.code === 'session_gone') return this.#gone();
-        console.error('远程浏览器：', problem);
-        this.#told = number;
       } else {
-        // 没送到：连同后来的再说一次。
+        if (problem.code === 'session_gone') return this.#gone();
+        if (problem.code) console.error('远程浏览器：', problem);
+        // 没送到（宿主说那台机器离线的也算）：连同后来的再说一次。往返留着没清，期间量到更新的就用新的。
         this.#got.unshift(...got);
         this.#operations.unshift(...operations);
         this.#local.unshift(...local);
