@@ -7,9 +7,10 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import * as main from '../../../plugins/remote-browser/main.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { client, LOCAL, PHONE, VIEWPORT } from './fake.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -81,7 +82,7 @@ const PAGES = {
   '/print': () => `<title>打印</title><button ${box('go', 20)} onclick="print();document.title='接着走'">打印</button><input ${box('after', 80)} oninput="document.title=this.value">`,
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
-let server, dir, snapDir, service, put = [], children = [], told = [], asked = [];
+let server, dir, snapDir, plugin, service, put = [], children = [], told = [], asked = [];
 const coda = {
   views: { register() {} }, plugin: {},
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
@@ -132,12 +133,12 @@ before(async () => {
   coda.plugin.state = dir;
   const snapName = `coda-${basename(dir)}`;
   snapDir = join(homedir(), 'snap/chromium/common', snapName);
-  await activate(coda, { platform: 'linux', candidates, snapName });
+  plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
   await until('启动时的检查', () => children.length && children.every(child => child.exitCode !== null || child.signalCode !== null) && existsSync(join(dir, 'browsers.json')) && readFileSync(join(dir, 'browsers.json'), 'utf8').includes('"problem":null'), 20_000);
 });
 after(async () => {
   if (skip) return;
-  await deactivate();
+  await plugin.stop();
   server.close();
   server.closeAllConnections();
   await until('浏览器进程都退出', () => children.every(child => child.exitCode !== null || child.signalCode !== null));

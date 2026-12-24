@@ -210,6 +210,17 @@ test('close cancels a request in flight and clears every timer, and nothing is w
   assert.deepEqual([h.quota.list()[0].quota, h.replaced], [null, []]);
 });
 
+test('a scan still reading the executions when it is closed asks nobody and arms no timer afterwards', async () => {
+  const h = rig({ answers: [summary([five(iso(START + HOUR))])] }), reading = Promise.withResolvers();
+  h.executions = () => reading.promise;
+  const scanned = h.quota.scan();
+  await settle();
+  h.quota.close();
+  reading.resolve({ facts: [{ providerId: RUNTIME, executionId: 'e1', authorizationId: GRANT, state: 'completed', endedAt: START }], more: false });
+  await scanned;
+  assert.deepEqual([h.opened.length, h.time.pending.size], [0, 0]);
+});
+
 test('a target switched off and on again: the old request is cancelled and never writes back, and a new one is made', async () => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });
@@ -525,7 +536,7 @@ const pluginDir = fileURLToPath(new URL('../../../plugins/friends/', import.meta
 test('the manifest declares the usage read, the resource implementation and the record command, and the command is executable', async () => {
   const manifest = JSON.parse(await readFile(join(pluginDir, 'package.json'), 'utf8'));
   // 结算权限仍是可选的，发红包由 grantSettlement 门禁提示升级。
-  assert.equal(manifest.engines.coda, 89);
+  assert.equal(manifest.engines.coda, 102);
   assert.deepEqual(manifest.uses['coda/usage@1'], ['read', 'executions']);
   assert.deepEqual(manifest.optionalUses['coda/usage@1'], ['settlement']);
   assert.ok(manifest.contributes.protocolImplementations.includes('coda/resource@1'));

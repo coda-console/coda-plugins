@@ -76,6 +76,7 @@ async function check({ dir, manifest, settings }) {
       step = 'deactivate';
       send({ step });
       await module.deactivate?.();
+      await host.dispose();
     }
     result('pass', 'module.deactivate', '模块生命周期已结束');
   } catch (error) {

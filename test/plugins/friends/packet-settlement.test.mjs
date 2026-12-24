@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
-import { createPacketSettlement, priceUsage, settleKey } from '../../../plugins/friends/lib/packet-settlement.mjs';
+import { STOP_WAIT_MS, createPacketSettlement, priceUsage, settleKey } from '../../../plugins/friends/lib/packet-settlement.mjs';
 
 const key = c => `ed25519:${c.repeat(64)}`;
 const PACKET = '00000000-0000-4000-8000-0000000000a1', PROVIDER = 'runtime-1';
@@ -436,4 +436,68 @@ test('rounds paused for audit are rechecked with refresh on a bounded backoff wi
   assert.deepEqual(ops(fake, 'advance-grant-revision').map(input => input.changeKey), [`late:${PROVIDER}:u1`, `late:${PROVIDER}:u2`]);
   assert.equal(timers.pending, null, '清零后停表');
   assert.equal(timers.delays.length, 3);
+});
+
+test('stop() waits for the adjustment Core is answering and starts nothing else; the wait has a limit, after which a late answer lands nothing and complains to no one but its caller', async t => {
+  for (const late of [false, true]) {
+    const { store, grants: [grant, other] } = await setup(t);
+    const receipts = [], timers = manualTimers(), logs = [];
+    const fake = core({ advance: () => { const receipt = Promise.withResolvers(); receipts.push(receipt); return receipt.promise; } });
+    const settlement = createPacketSettlement(fake.coda, { store, prices, timers, log: text => logs.push(text) });
+    await settlement.start();
+    const revoking = settlement.adjust(grant, { kind: 'revoke', changeKey: 'revoke:p' });
+    revoking.catch(() => {});
+    while (!receipts.length) await new Promise(resolve => setImmediate(resolve));
+    let stopped = false;
+    const stopping = settlement.stop().then(() => { stopped = true; });
+    await assert.rejects(settlement.adjust(other, { kind: 'revoke', changeKey: 'revoke:q' }), { code: 'interrupted' });   // 记下了，没去推进。
+    assert.deepEqual([receipts.length, stopped, timers.delays.at(-1)], [1, false, STOP_WAIT_MS]);
+    if (late) {
+      await timers.fire();
+      await stopping;
+      receipts[0].resolve({ revision: 9 });
+      await assert.rejects(revoking, { code: 'interrupted' });
+    } else {
+      receipts[0].resolve({ revision: 9 });
+      await stopping;
+      assert.equal(await revoking, true);
+    }
+    assert.deepEqual([store.adjustments().length, store.grant(grant).status], late ? [2, 'active'] : [1, 'revoked']);
+    assert.deepEqual([timers.pending, logs], [null, []]);
+  }
+});
+
+test('a scan still reading Core when it stops leaves the store alone once the answer is in', async t => {
+  const { store } = await setup(t);
+  const fake = core(), reading = Promise.withResolvers(), logs = [], { query } = fake.coda;
+  fake.coda.query = async (...args) => { await reading.promise; return query(...args); };
+  const settlement = createPacketSettlement(fake.coda, { store, prices, timers: manualTimers(), log: text => logs.push(text) });
+  const started = settlement.start();
+  await new Promise(resolve => setImmediate(resolve));
+  await settlement.stop();
+  store.close();
+  reading.resolve();
+  await started;
+  assert.deepEqual(logs, []);
+});
+
+test('stopping halfway through a grant\'s adjustments ends in interrupted with the rest still queued; the scan and resume cut short by it log nothing', async t => {
+  const { store, grants: [grant, scanned] } = await setup(t);
+  for (const changeKey of ['revoke:p', 'revoke:q']) store.addAdjustment({ grantId: grant, changeKey, kind: 'revoke' });
+  const receipts = [], logs = [], fake = core();
+  fake.coda.call = async () => { const receipt = Promise.withResolvers(); receipts.push(receipt); return receipt.promise; };
+  const settlement = createPacketSettlement(fake.coda, { store, prices, timers: manualTimers(), log: text => logs.push(text) });
+  const adjusting = settlement.runAdjustments(grant), resuming = settlement.resume(), first = settlement.settle(item(scanned, 's1', { state: 'not_started' }));
+  adjusting.catch(() => {});
+  fake.pending = [item(scanned, 's2', { state: 'not_started' })];
+  const started = settlement.start();   // 扫到的 s2 排在 s1 后面。
+  while (!ops(fake, 'pending-settlements').length || receipts.length < 2) await new Promise(resolve => setImmediate(resolve));
+  const stopping = settlement.stop();
+  for (const receipt of receipts) receipt.resolve({ revision: 5 });
+  await Promise.all([stopping, first, resuming, started]);
+  await assert.rejects(adjusting, { code: 'interrupted', effects: 'some' });
+  assert.deepEqual(store.adjustments(grant).map(one => one.changeKey), ['revoke:q']);
+  assert.equal(store.charge(scanned, PROVIDER, 's2'), undefined);
+  assert.equal(receipts.length, 2, '停下后没有再问 Core');
+  assert.deepEqual(logs, []);
 });

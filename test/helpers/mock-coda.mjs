@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { pointProblem } from '@coda-console/protocol/validate';
 import { recordId, validKey } from '../plugins/records.mjs';
+import { disposals } from './lifecycle.mjs';
 
 // 本机的后端：写进来的记录归它，`owner` 为它的是本机的记录。
 export const TEST_OWNER = '7e57a057-0000-4000-8000-000000000000';
@@ -58,6 +59,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
   const definitions = new Map([...protocols, ...(plugin.protocols ?? [])].map(definition => [definition.name, definition]));
   const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry(), contributions = registry();
   let current = structuredClone(settings), version = 0;
+  const cleanups = disposals();
   const listeners = new Set(), handling = new Set();
 
   // 记录：按种类，各为一份「持有者与 ID → 条目」；本插件写的另记 ID → key。
@@ -154,6 +156,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
     frames: Object.freeze({ read: readFrames, write: writeFrames }),
     ...(openStream ? { openStream } : {}),
     error: (code, message, options) => fail(code, message, options?.effects),
+    onDispose: cleanups.onDispose,
   };
 
   // 处理函数的 signal：登记撤销，或调用方走掉（请求的 signal 响）。
@@ -168,6 +171,8 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
 
   return {
     coda,
+    // 执行经 `coda.onDispose` 登记的清理（约定见 ./lifecycle.mjs）。
+    dispose: cleanups.dispose,
     registered: () => ({ operations: handlers.keys(), streams: streams.keys() }),
     contribute: (kind, name, input) => contributions.get(`${kind}/${name}`).fn(input),
     // 调用方调本插件登记的操作（`coda.handle`）：输入、结果按协议定义校验，失败带 `code`；`caller` 给了就是处理函数的 `ctx.caller`。

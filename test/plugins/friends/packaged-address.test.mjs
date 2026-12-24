@@ -35,10 +35,10 @@ function setup(t) {
   return { end, evidence, calls, coda, publisher: createAddressPublisher(coda, facts, key, machine) };
 }
 
-test('the shipped manifest adds only the gateway record and its two incoming friend streams, no holder stream, for hosts of Level 89', () => {
+test('the shipped manifest adds only the gateway record and its two incoming friend streams, no holder stream, for hosts of Level 102', () => {
   assert.equal(manifest.main, 'main.mjs');
   assert.ok(manifest.files.includes('packaged.mjs'));
-  assert.equal(manifest.engines.coda, 89);
+  assert.equal(manifest.engines.coda, 102);
   assert.ok(!manifest.uses[records.host.name] && !manifest.optionalUses[records.host.name]);
   assert.deepEqual(manifest.contributes.protocols.find(one => one.name === gateway.kind), records.gateway);
   assert.ok(manifest.contributes.protocolImplementations.includes(gateway.kind));

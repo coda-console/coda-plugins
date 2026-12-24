@@ -45,7 +45,7 @@ import { sandboxHint } from './lib/rpc-format.mjs';
 import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 import { createTransitRuntimes } from './lib/transit-runtime.mjs';
-import { start as startPackaged, stop as stopPackaged } from './packaged.mjs';
+import { start as startPackaged } from './packaged.mjs';
 
 // `*.lookup`：只读查回带 requestId 的写操作结果（lib/request-log.mjs），不看重试窗口。
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'grants.lookup', 'ledger.list'];
@@ -53,9 +53,8 @@ const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.r
 const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.lookup', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
-let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
-let packetStore = null, settlement = null, packets = null, transit = null, graphSync = null;
-const handles = [];
+// 此刻这次激活的图谱同步，只给 friendRounds 用；其余实例都属于各次激活自己（见 activate）。
+let graphSync = null;
 
 // 仅模块内部取当前图谱的只读轮次与取消信号，不登记对外操作。
 export function friendRounds(role) {
@@ -66,6 +65,34 @@ export function friendRounds(role) {
 
 export async function activate(coda) {
   const dir = coda.plugin.state;
+  // 这一次激活建的东西。收尾只收它们，不碰别的激活的。
+  let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
+  let packetStore = null, settlement = null, packets = null, transit = null, graph = null, packaged = null, closed = false;
+  const handles = [];
+  // 停下与启动没成时的收尾，先后都写在这里。每步互不连累：报错记日志，后面的照做。
+  coda.onDispose(async () => {
+    closed = true;
+    const step = async (what, work) => { try { await work(); } catch (e) { console.error(`好友插件收尾，${what}出错：${e?.message ?? e}`); } };
+    // 一、停下产生新工作的，中间不等待。封装助手网关的回调用图谱的轮次与取消信号，先停它；删它的记录要等宿主，和后面的并行。
+    const withdrawn = step('撤封装助手网关', () => packaged?.dispose());
+    for (const handle of handles) step('撤登记', () => handle?.dispose?.());
+    step('停好友事实同步', () => graph?.stop());
+    if (graphSync === graph) graphSync = null;
+    step('停转借', () => transit?.stop());
+    step('停借用额度', () => borrowedQuota?.close());
+    step('停借用对照', () => lendingRecord?.stop());
+    step('停 Agent 网关', () => agentGateway?.stop());
+    step('停出借', () => lending?.stop());
+    step('停远程执行的调用方', () => caller?.stop());
+    step('停远程执行的持有方', () => holder?.stop());
+    // 二、结算不再接新的，等正在等 Core 回执的几笔落账（有上限）。
+    await step('停红包结算', () => settlement?.stop());
+    // 三、等完再关库；调用方、持有方、出借都用社交网关，它和目录记录最后停。
+    step('关红包库', () => packetStore?.close());
+    step('停社交网关', () => gateway?.stop());
+    step('停目录记录', () => machineRecord?.stop());
+    await withdrawn;
+  });
   gateway = createGateway(coda, dir);
   const sessionShares = createSessionRead(coda, gateway, { dir });
   // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
@@ -114,7 +141,10 @@ export async function activate(coda) {
       view.onMessage(async message => {
         const { type: name, rid, ...input } = message ?? {};
         if (!Object.hasOwn(page, name) || typeof rid !== 'string') return;
-        try { view.postMessage({ type: 'reply', rid, ok: true, value: await page[name](input) }); }
+        try {
+          if (closed) throw new Error('好友插件已停下');
+          view.postMessage({ type: 'reply', rid, ok: true, value: await page[name](input) });
+        }
         // `routed: false`：入口还没转到正本就拒了（如找不到持有机的好友桥），不是正本的业务答复。
         catch (e) { view.postMessage({ type: 'reply', rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}), ...(e?.routed === false ? { routed: false } : {}) }); }
       });
@@ -124,20 +154,22 @@ export async function activate(coda) {
   // 先挂上再 start：网关订阅 Accord 时给的第一次（ADDED）就是启动时写的那一次。
   machineRecord = createMachineRecord(coda);
   handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
-  graphSync = createGraphSync(coda, { dir });
-  const graphAccord = gateway.onAccord(event => graphSync?.onAccord(event));
+  graph = graphSync = createGraphSync(coda, { dir });
+  const graphAccord = gateway.onAccord(event => graph.onAccord(event));
   try {
-    await graphSync.start();
+    await graph.start();
     handles.push(graphAccord);
   } catch (e) {
     graphAccord.dispose();
-    // 保留实例到 deactivate，以便重试撤回旧记录并在停用时取消重试。
+    // 留着实例：它还会重试撤回旧记录，收尾时取消重试。
     console.error(`好友事实同步没能启动：${e?.message ?? e}`);
   }
   await gateway.start();
   handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
   const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
   handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
+  // 等待期间已经收尾的，不再往下建。
+  if (closed) return;
   borrowedQuota = createBorrowedQuota(coda, { targets: () => agentGateway?.targets() ?? [] });
   agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord,
     // 借入目标变了：转借红包在同空间发布的 offer（上游 lineage、可用性）跟着重发。
@@ -152,6 +184,7 @@ export async function activate(coda) {
   if (dir) {
     await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
       .catch(error => console.error(`清理旧 Claude 目录缓存失败：${error.message}`));
+    if (closed) return;
     packetStore = openPacketStore(dir);
     store = createRpcStore(dir, { extraAgentGrant: id => packetStore.agentRow(id) });
     const rpc = { store, signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages };
@@ -179,38 +212,8 @@ export async function activate(coda) {
   lendingRecord = createLendingRecord(coda, { dir, grants: store && (async () => [...await store.listAgentGrants(), ...packetStore.agentRows()]), borrowed: agentGateway.borrowed });
   lendingRecord.start().catch(() => {});
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
-  try { await startPackaged(coda); }
-  catch (e) { console.error(`好友封装助手网关登记失败：${e?.message ?? e}`); }
-}
-
-// 其余同步收起；给出的是撤下封装助手网关登记（删记录）的那一步。
-export function deactivate() {
-  const packaged = stopPackaged().catch(e => console.error(`好友封装助手网关没能撤下：${e?.message ?? e}`));
-  graphSync?.stop();
-  graphSync = null;
-  transit?.stop();
-  transit = null;
-  settlement?.stop();
-  settlement = packets = null;
-  borrowedQuota?.close();
-  borrowedQuota = null;
-  lendingRecord?.stop();
-  lendingRecord = null;
-  agentGateway?.stop();
-  agentGateway = null;
-  lending?.stop();
-  lending = null;
-  packetStore?.close();
-  packetStore = null;
-  caller?.stop();
-  caller = null;
-  callerStart = callerDown = null;
-  holder?.stop();
-  holder = null;
-  gateway?.stop();
-  gateway = null;
-  machineRecord?.stop();
-  machineRecord = null;
-  for (const handle of handles.splice(0)) handle?.dispose?.();
-  return packaged;
+  try {
+    packaged = await startPackaged(coda);
+    if (closed) await packaged.dispose();
+  } catch (e) { console.error(`好友封装助手网关登记失败：${e?.message ?? e}`); }
 }
