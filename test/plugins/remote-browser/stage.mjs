@@ -29,6 +29,15 @@ const bridge = platform => `<script>(() => {
   window.emit = (name, value) => (listeners[name] ?? []).forEach(each => each(value));
   window.coda = { platform: '${platform}', machine: { id: 'm', name: 'dickda1' }, on: (name, run) => (listeners[name] ??= []).push(run), toolbar: async items => { said.toolbar = items; },
     copy: async text => { said.copied.push(text); }, paste: async () => said.clipboard, scroll: async () => {}, close: async () => {} };
+  // 像 iOS 那样：焦点在输入框、inputmode 不是 none 时键盘升起，Coda 把可见高度减掉它盖住的那一截。\`keyboard\` 是它多高，0 是没给。
+  window.keyboard = 336;
+  let shown = 0, waiting;
+  const follow = () => { clearTimeout(waiting); waiting = setTimeout(() => {
+    const at = document.activeElement, up = '${platform}' === 'ios' && at?.matches('input, textarea') && at.inputMode !== 'none' ? window.keyboard : 0;
+    if (up !== shown) document.documentElement.style.setProperty('--coda-visible-height', innerHeight - (shown = up) + 'px');
+  }, 50); };
+  for (const name of ['focusin', 'focusout']) document.addEventListener(name, follow, true);
+  new MutationObserver(follow).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['inputmode'] });
 })()</script>`;
 
 const alive = child => child.exitCode === null && child.signalCode === null;
@@ -90,7 +99,8 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
     }
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
     const page = pages[url.pathname];
-    response.writeHead(page ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' }).end(`<meta name=viewport content="width=device-width,initial-scale=1">${page ?? ''}`);
+    // `{ bare }`：没有手机视口声明的电脑版网页，原样给。
+    response.writeHead(page ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' }).end(page?.bare ?? `<meta name=viewport content="width=device-width,initial-scale=1">${page ?? ''}`);
   }).listen(port, '127.0.0.1');
   await once(server, 'listening');
   undo.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
@@ -139,7 +149,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
         // 网页里的一点（网页坐标）。画面铺满了才点：刚改过视口、新画面没到时不收。
         async inPage(x, y) {
           await self.until('画面铺满', '(() => { const [a, b] = ["stage", "picture"].map(id => document.getElementById(id).getBoundingClientRect()); return Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1; })()');
-          const [left, top] = await self.run('(() => { const r = document.getElementById("stage").getBoundingClientRect(); return [r.x, r.y]; })()');
+          const [left, top] = await self.run('(() => { const r = document.getElementById("picture").getBoundingClientRect(); return [r.x, r.y]; })()');
           await self.at(left + x, top + y);
         },
         async key(key, { code = `Key${key.toUpperCase()}`, modifiers = 0, keyCode = key.toUpperCase().charCodeAt(0), text } = {}) {

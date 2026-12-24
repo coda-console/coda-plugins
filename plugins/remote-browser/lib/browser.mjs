@@ -90,10 +90,8 @@ export class Browser {
     this.#view = null;
   }
   resize(viewport) {
-    const lower = viewport.mobile && viewport.height < this.#view?.height;
     this.#view = viewport;
-    const resized = this.#emulate(this.#active);
-    if (lower && this.#active?.focus.editable) this.#reveal(this.#active, resized).catch(quiet);
+    this.#emulate(this.#active);
     // 改一次说一次，没变也说：页面等着它，才知道后面的画面是新视口的。
     const event = { type: 'viewport', ...this.#metrics(), desktop: this.desktop };
     this.#told.viewport = JSON.stringify(event);
@@ -101,11 +99,13 @@ export class Browser {
     this.#changed();
     this.onShown();
   }
-  // 键盘弹起，视口变矮：正在输入的位置滚进剩下的部分。
-  async #reveal(tab, resized) {
-    await resized;
+  // 正在输入的框滚进视口，回答它在视口里的上下边；不在输入，或在框架里算不出，都是 null。
+  async reveal() {
+    const tab = this.#active;
+    if (!tab?.focus.editable || tab.dialog) return { box: null };
     const [session, context] = tab.focusFrom.split(' ');
-    this.#send(tab, 'Runtime.evaluate', { contextId: Number(context), expression: 'codaReveal()' }, session);
+    const { result } = await this.#send(tab, 'Runtime.evaluate', { contextId: Number(context), expression: 'codaReveal()', returnByValue: true }, session).catch(() => ({ result: {} }));
+    return { box: result.value ?? null };
   }
   setDesktop(on) {
     this.desktop = on;
@@ -120,9 +120,8 @@ export class Browser {
   #emulate(tab) {
     if (!tab?.session || !this.#view) return;
     const { width, height, dpr, mobile } = this.#metrics();
-    const resized = this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
+    this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
     this.#send(tab, 'Emulation.setTouchEmulationEnabled', { enabled: this.#view.mobile, ...(this.#view.mobile ? { maxTouchPoints: 5 } : {}) });
-    return resized;
   }
   startCast({ quality, nth, full = false }) {
     this.stopCast();
@@ -166,7 +165,7 @@ export class Browser {
     } catch { /* 这会儿又换了文档，它自己的那次会补 */ }
   }
   async #attach({ targetId, url, title }) {
-    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS, worlds: new Map() };
+    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS, zoom: 1, pinch: false, held: null, worlds: new Map() };
     this.#tabs.set(targetId, tab);
     let session;
     try { ({ sessionId: session } = await this.#cdp.send('Target.attachToTarget', { targetId, flatten: true })); } catch { return; }
@@ -267,18 +266,26 @@ export class Browser {
     this.#changed();
   }
 
-  // —— 输入 ——（都不等应答：点出弹窗的那一下，要等弹窗答完 Chrome 才应答。）
-  input(event) {
-    const tab = this.#active;
+  // —— 输入 ——（除了双指，都不等应答：点出弹窗的那一下，要等弹窗答完 Chrome 才应答。）
+  input(event, tab = this.#active) {
     if (!tab?.session || tab.dialog) return;
-    const { type, phase, x, y, modifiers } = event;
+    if (tab.held) {
+      const last = tab.held.at(-1);
+      if (last?.type === 'touch' && last.phase === 'move' && event.type === 'touch' && event.phase === 'move') tab.held.pop();
+      return void tab.held.push(event);
+    }
+    const { type, phase, modifiers } = event;
+    // Chrome 会把收到的坐标再乘上网页的缩放：没有手机视口声明的网页一打开就是缩着的，双指放大也算。先除掉，才落在看见的地方。
+    const at = point => ({ ...point, x: point.x / tab.zoom, y: point.y / tab.zoom }), { x, y } = at(event);
     if (type === 'touch') {
       // Chrome 按前后两次的触点差判断哪根手指抬起：还有手指在屏幕上时，抬起也写成移动。
       if (phase === 'start') tab.point = event.points.at(-1);
       const name = phase === 'cancel' ? 'touchCancel' : !event.points.length ? 'touchEnd' : phase === 'start' ? 'touchStart' : 'touchMove';
-      this.#send(tab, 'Input.dispatchTouchEvent', { type: name, touchPoints: name === 'touchCancel' ? [] : event.points, modifiers });
+      const sent = this.#send(tab, 'Input.dispatchTouchEvent', { type: name, touchPoints: name === 'touchCancel' ? [] : event.points.map(at), modifiers });
+      tab.pinch = event.points.length > 1;
+      if (tab.pinch && name === 'touchMove') this.#pinched(tab, sent);
     } else if (type === 'mouse') {
-      if (phase === 'down') tab.point = { x, y };
+      if (phase === 'down') tab.point = { x: event.x, y: event.y };
       const { button, buttons, clicks } = event;
       this.#send(tab, 'Input.dispatchMouseEvent', { type: { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleased' }[phase], x, y, button, buttons, clickCount: clicks, modifiers });
     } else if (type === 'wheel') {
@@ -286,6 +293,20 @@ export class Browser {
     } else if (type === 'key') {
       this.#send(tab, 'Input.dispatchKeyEvent', keyEvent(event));
     } else this.#send(tab, 'Input.insertText', { text: event.text });
+  }
+
+  // 双指每挪一步，网页的缩放就可能变，画面带来的缩放又晚到：等这一步做完、缩放问着不变了，再给后面的，不然越缩越偏。
+  async #pinched(tab, sent) {
+    const held = tab.held = [];
+    try {
+      await sent;
+      for (let was; was !== tab.zoom;) {
+        was = tab.zoom;
+        tab.zoom = (await this.#send(tab, 'Page.getLayoutMetrics')).cssVisualViewport.scale;
+      }
+    } catch { /* 标签页没了 */ }
+    tab.held = null;
+    for (const event of held) this.input(event, tab);
   }
 
   // —— Chrome 说的 ——
@@ -326,6 +347,7 @@ export class Browser {
     'Runtime.executionContextsCleared': (_, tab, session) => { for (const [key, world] of tab?.worlds ?? []) if (world.session === session) tab.worlds.delete(key); },
     'Page.screencastFrame': ({ data, sessionId, metadata }, tab) => {
       const done = () => this.#send(tab, 'Page.screencastFrameAck', { sessionId });
+      if (!tab.pinch) tab.zoom = metadata.pageScaleFactor;
       if (tab !== this.#cast) return done();
       // 刚改视口时还会来一两张旧视口的，不要。
       const { width, height } = this.#metrics();
@@ -365,6 +387,8 @@ export class Browser {
       if (name !== BINDING) return;
       const { kind, ...told } = JSON.parse(payload), from = `${session} ${executionContextId}`;
       if (kind === 'select') return void this.#offer(tab, session, executionContextId, told).catch(quiet);
+      // 排在它引起的焦点变化后面说。
+      if (kind === 'tap') return queueMicrotask(() => { if (tab === this.#active) this.tell({ type: 'tap' }); });
       if (kind === 'title') { tab.title = told.title; return this.#changed(); }
       // 焦点从一个框架移到另一个，两边各报一次：离开的只能清掉自己报的。
       if (!told.editable && tab.focusFrom !== from) return;

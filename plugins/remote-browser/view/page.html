@@ -10,8 +10,9 @@
   --sub: light-dark(rgba(60,60,67,.72), rgba(235,235,245,.6)); --line: light-dark(rgba(60,60,67,.18), rgba(235,235,245,.16));
   --fill: light-dark(rgba(118,118,128,.14), rgba(118,118,128,.28)); --picked: light-dark(#fff, #636366); --keys: light-dark(#D1D3D9, #2B2B2D); --key: light-dark(#fff, #6B6B6E);
   --left: env(safe-area-inset-left, 0px); --right: env(safe-area-inset-right, 0px);
-  /* 键盘盖住底部时，那一截安全区也在键盘下面。 */
-  --bottom: max(0px, env(safe-area-inset-bottom, 0px) - (100vh - var(--coda-visible-height, 100vh))); }
+  /* 键盘盖住底部多少；盖住时，那一截安全区也在键盘下面。 */
+  --covered: max(0px, 100vh - var(--coda-visible-height, 100vh));
+  --bottom: max(0px, env(safe-area-inset-bottom, 0px) - var(--covered)); }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 0; background: var(--bg); color: var(--text); }
@@ -22,7 +23,9 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: block; flex: none; }
 
 /* 可见的那一块（扣掉键盘）由 Coda 给；不在 Coda 里开时就是整个窗口。 */
-#app { position: absolute; left: 0; right: 0; top: var(--coda-visible-top, 0px); height: var(--coda-visible-height, 100vh); display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+#app { position: absolute; left: 0; right: 0; top: var(--coda-visible-top, 0px); height: var(--coda-visible-height, 100vh); overflow: hidden; background: var(--bg); }
+/* 画面与工具照整个窗口排，键盘只是盖在上面：画面区不变，网页就不重排。 */
+#page { position: absolute; left: 0; right: 0; top: 0; height: 100vh; display: flex; flex-direction: column; }
 #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
 #picture { position: absolute; left: 0; top: 0; display: block; touch-action: none; }
 .pulse { position: absolute; z-index: 1; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%; border: 2px solid var(--accent); pointer-events: none; animation: pulse .45s ease-out forwards; }
@@ -36,11 +39,13 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
   font-size: 14px; text-align: center; overflow-wrap: anywhere; pointer-events: none; }
 #composing { position: absolute; z-index: 3; max-width: calc(100% - 20px); padding: 4px 10px; border-radius: 8px; background: var(--card); color: var(--text); font-size: 16px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; box-shadow: 0 1px 8px rgba(0,0,0,.25); pointer-events: none; }
-.ios #composing { bottom: 8px; left: 50%; transform: translateX(-50%); }
+.ios #composing { bottom: calc(8px + var(--hidden, 0px)); left: 50%; transform: translateX(-50%); }
 #ime { position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; caret-color: transparent; pointer-events: none; }
 
 /* 地址栏与工具 */
-#dock { flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, var(--bottom)) max(12px, var(--left)); }
+/* 改网址时、外接键盘那一小条占着底部时，升到它上面；键盘真的升起来就由按键那一排顶替。 */
+#dock { position: relative; bottom: var(--covered); flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, env(safe-area-inset-bottom, 0px)) max(12px, var(--left)); }
+.addressing #dock { padding-bottom: max(4px, var(--bottom)); }
 #address { display: flex; align-items: center; gap: 8px; height: 44px; }
 #address .field { flex: 1; min-width: 0; height: 44px; display: flex; align-items: center; border-radius: 12px; background: var(--fill); }
 #where { flex: 1; min-width: 0; height: 44px; padding-left: 44px; display: flex; gap: 6px; align-items: center; justify-content: center; font-size: 15px; }
@@ -58,15 +63,14 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 #count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; font-weight: 600; }
 #dock button:disabled { opacity: .35; }
 .addressing #tools { display: none; }
-.typing #dock { display: none; }
-#keys { display: none; flex: none; background: var(--keys); padding-left: var(--left); padding-right: var(--right); }
+.typing #dock { visibility: hidden; }
+#keys { display: none; position: absolute; left: 0; right: 0; bottom: 0; background: var(--keys); padding-left: var(--left); padding-right: var(--right); }
 .typing #keys { display: flex; }
 #keys button { flex: 1 1 0; min-width: 0; height: 48px; padding: 6px 2px; font-size: 15px; }
 #keys button span { display: grid; place-items: center; height: 36px; border-radius: 7px; background: var(--key); box-shadow: 0 1px 0 rgba(0,0,0,.2); }
 #keys button[aria-pressed="true"] span { background: var(--accent); color: #fff; }
 @media (orientation: landscape) and (max-height: 500px) {
   .ios #dock { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
-  .ios.typing #dock { display: none; }
   .ios #address { flex: 1; min-width: 0; }
   .ios #tools { margin: 0; gap: 2px; }
 }
@@ -161,36 +165,38 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 </head>
 <body>
 <div id="app">
-  <main id="stage">
-    <canvas id="picture" role="img" aria-label="网页画面"></canvas>
-    <div id="latency" hidden><i></i><span id="delay"></span></div>
-    <div id="composing" hidden></div>
-    <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="在网页里输入"></textarea>
-    <div id="toast" role="status" hidden></div>
-    <section id="over" aria-live="polite" hidden></section>
-  </main>
+  <div id="page">
+    <main id="stage">
+      <canvas id="picture" role="img" aria-label="网页画面"></canvas>
+      <div id="latency" hidden><i></i><span id="delay"></span></div>
+      <div id="composing" hidden></div>
+      <textarea id="ime" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="在网页里输入"></textarea>
+      <div id="toast" role="status" hidden></div>
+      <section id="over" aria-live="polite" hidden></section>
+    </main>
+    <nav id="dock" aria-label="浏览器">
+      <form id="address">
+        <div class="field">
+          <button type="button" id="where"></button>
+          <input id="url" type="text" inputmode="url" enterkeyhint="go" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="输入网址或搜索" aria-label="网址" hidden>
+          <button type="button" id="reload"></button>
+        </div>
+        <button type="button" id="cancel" hidden>取消</button>
+      </form>
+      <div id="tools">
+        <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+        <button id="forward" aria-label="前进"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+        <button id="keyboard" aria-label="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9"/></svg></button>
+        <button id="tabs" aria-label="标签页"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/></svg><span id="count"></span></button>
+        <button id="more" aria-label="更多"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h.01M12 12h.01M16 12h.01"/></svg></button>
+      </div>
+    </nav>
+  </div>
   <div id="keys" role="toolbar" aria-label="按键">
     <button data-key="Escape"><span>esc</span></button><button data-key="Tab"><span>tab</span></button>
     <button data-latch="ctrl" aria-label="Control" aria-pressed="false"><span>⌃</span></button><button data-latch="alt" aria-label="Option" aria-pressed="false"><span>⌥</span></button><button data-latch="shift" aria-label="Shift" aria-pressed="false"><span>⇧</span></button>
     <button data-key="ArrowLeft" aria-label="左"><span>←</span></button><button data-key="ArrowUp" aria-label="上"><span>↑</span></button><button data-key="ArrowDown" aria-label="下"><span>↓</span></button><button data-key="ArrowRight" aria-label="右"><span>→</span></button>
   </div>
-  <nav id="dock" aria-label="浏览器">
-    <form id="address">
-      <div class="field">
-        <button type="button" id="where"></button>
-        <input id="url" type="text" inputmode="url" enterkeyhint="go" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="输入网址或搜索" aria-label="网址" hidden>
-        <button type="button" id="reload"></button>
-      </div>
-      <button type="button" id="cancel" hidden>取消</button>
-    </form>
-    <div id="tools">
-      <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
-      <button id="forward" aria-label="前进"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
-      <button id="keyboard" aria-label="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9"/></svg></button>
-      <button id="tabs" aria-label="标签页"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3.5"/></svg><span id="count"></span></button>
-      <button id="more" aria-label="更多"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h.01M12 12h.01M16 12h.01"/></svg></button>
-    </div>
-  </nav>
 </div>
 <script type="module" src="src/main.mjs"></script>
 </body>

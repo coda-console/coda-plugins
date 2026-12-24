@@ -6,5 +6,5 @@ const span = ms => { const minutes = Math.max(1, Math.round(ms / 60_000)); retur
 export function resourceSpec(status, problem, now = Date.now()) {
   const values = status.state === 'used' ? [{ label: '正在使用', value: status.name.slice(0, 40) }, { label: '已连接', value: span(now - status.since) }]
     : status.state === 'detached' ? [{ label: '状态', value: '已断开' }, { label: '自动关闭', value: `${span(status.closesAt - now)}后` }] : [];
-  return { type: KEY, title: '远程浏览器', resources: [{ values, ...(problem ? { error: problem.slice(0, 80) } : {}), buttons: [{ label: '连接', view: 'browser' }] }] };
+  return { type: KEY, title: '远程浏览器', resources: [{ name: '远程浏览器', values, ...(problem ? { error: problem.slice(0, 80) } : {}), buttons: [{ label: '连接', view: 'browser' }] }] };
 }

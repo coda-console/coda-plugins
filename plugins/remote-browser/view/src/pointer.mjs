@@ -6,17 +6,24 @@ const BUTTONS = ['left', 'middle', 'right'];
 export const modifiers = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
 
 export class Touch {
-  #send; #at; #down = new Map(); #ids = 0; #first = null; #edge = null;
-  constructor(send, at) { this.#send = send; this.#at = at; }
+  #send; #at; #pan; #down = new Map(); #ids = 0; #first = null; #edge = null; #panning = null;
+  // `pan(dy)`：键盘盖住了一截画面时，在本机移动画面；没有可移的回 false，这一下就归网页。
+  constructor(send, at, pan = () => false) { this.#send = send; this.#at = at; this.#pan = pan; }
   #tell(phase) { this.#send({ type: 'touch', phase, points: [...this.#down.values()] }); }
 
   down({ pointerId, clientX, clientY, timeStamp }) {
+    this.#panning = null;
     this.#edge = !this.#down.size && clientX < EDGE ? { clientX, clientY } : null;
     this.#first = this.#down.size ? null : { clientX, clientY, timeStamp };
     this.#down.set(pointerId, { id: ++this.#ids % 1000, ...this.#at(clientX, clientY) });
     this.#tell('start');
   }
   move({ pointerId, clientX, clientY }) {
+    if (this.#panning?.pointerId === pointerId) {
+      this.#pan(clientY - this.#panning.clientY);
+      this.#panning.clientY = clientY;
+      return;
+    }
     const finger = this.#down.get(pointerId);
     if (!finger) return;
     if (this.#edge) {
@@ -26,7 +33,15 @@ export class Touch {
         this.#edge = null;
       }
     }
-    if (this.#first && Math.hypot(clientX - this.#first.clientX, clientY - this.#first.clientY) > TAP_MOVE) this.#first = null;
+    if (this.#first && Math.hypot(clientX - this.#first.clientX, clientY - this.#first.clientY) > TAP_MOVE) {
+      const across = clientX - this.#first.clientX, along = clientY - this.#first.clientY;
+      this.#first = null;
+      if (Math.abs(along) > Math.abs(across) && this.#pan(along)) {
+        this.cancel();
+        this.#panning = { pointerId, clientY };
+        return;
+      }
+    }
     this.#down.set(pointerId, { id: finger.id, ...this.#at(clientX, clientY) });
     this.#tell('move');
   }

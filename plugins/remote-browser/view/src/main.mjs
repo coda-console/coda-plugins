@@ -9,7 +9,7 @@ import { modeOf, Typing } from './typing.mjs';
 
 const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
 const $ = id => document.getElementById(id);
-const app = $('app'), stage = $('stage'), picture = $('picture'), ime = $('ime'), url = $('url');
+const app = $('app'), whole = $('page'), stage = $('stage'), picture = $('picture'), ime = $('ime'), url = $('url');
 app.classList.add(mac ? 'mac' : 'ios');
 
 const NOWHERE = { id: null, url: '', title: '', loading: false, back: false, forward: false };
@@ -66,9 +66,37 @@ const latest = new Latest({
 function place() {
   if (!drawn) return;
   const scale = scaleOf(drawn, area());
-  Object.assign(picture.style, { width: `${drawn.width * scale}px`, height: `${drawn.height * scale}px` });
+  Object.assign(picture.style, { width: `${drawn.width * scale}px`, height: `${drawn.height * scale}px`, top: `${-lift}px` });
 }
-const at = (x, y) => toPage(drawn, scaleOf(drawn, area()), stage.getBoundingClientRect(), x, y);
+const at = (x, y) => toPage(drawn, scaleOf(drawn, area()), picture.getBoundingClientRect(), x, y);
+
+// 手机键盘盖住了画面区底下多高的一截（`hidden`），画面为它上移了多少（`lift`）。网页的视口不变，点按照样落在看见的地方。
+const KEYBOARD = 120, MARGIN = 12;   // 比这矮的是外接键盘那一小条
+let hidden = 0, lift = 0, finger = null;
+const covered = () => whole.clientHeight - app.clientHeight;
+function lay() {
+  const up = !addressing && covered() > KEYBOARD;
+  // 键盘被人收走了，焦点还留着：当作不要了。
+  if (typing.open && !up && app.classList.contains('typing')) typing.close();
+  app.classList.toggle('typing', typing.open && up);
+  hidden = Math.max(0, stage.getBoundingClientRect().bottom - $(typing.open && up ? 'keys' : 'dock').getBoundingClientRect().top);
+  stage.style.setProperty('--hidden', `${hidden}px`);
+  raise(lift);
+  reveal();
+}
+function raise(to) {
+  const was = lift;
+  lift = Math.min(Math.max(to, 0), hidden);
+  place();
+  return lift !== was;
+}
+// 正在输入的框移到露着的那一截里；太高放不下、受控端算不出的，就看刚点的地方。
+async function reveal() {
+  if (!typing.open || !hidden) return;
+  const { box } = await act({ action: 'reveal' }) ?? {}, seen = stage.clientHeight - hidden, scale = scaleOf(drawn, area());
+  const { top, bottom } = box && (finger === null || (box.bottom - box.top) * scale < seen) ? box : { top: finger, bottom: finger };
+  if (top !== null) raise(Math.min(Math.max(lift, bottom * scale + MARGIN - seen), top * scale - MARGIN));
+}
 
 // 画面区变了大小：停手一会儿再报；一直在变时也隔一阵报一次。手机上改网址时键盘盖住的不算。
 const REST = 120, OFTEN = 400;
@@ -87,6 +115,7 @@ function fit() {
   }, Math.max(0, Math.min(REST, since + OFTEN - performance.now())));
 }
 new ResizeObserver(fit).observe(stage);
+if (!mac) new ResizeObserver(lay).observe(app);
 
 // —— 受控端说的 ——
 let asking = null, answering = false;
@@ -101,7 +130,13 @@ const heard = {
   viewport(event) { view = event; turning = Math.max(0, turning - 1); if (panels.kind === 'more') more(); },
   tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
   page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
-  focus(event) { if (event.editable) ime.inputMode = modeOf(event); typing.focus(event.editable); },
+  focus(event) {
+    typing.focus(event.editable);
+    if (!event.editable) return;
+    mode = modeOf(event);
+    if (typing.open) { ime.inputMode = mode; reveal(); }
+  },
+  tap() { if (!mac) { typing.tapped(); reveal(); } },
   dialog({ dialog }) {
     const text = JSON.stringify(dialog);
     answering = false;
@@ -258,7 +293,7 @@ async function goto(url, into) {
 for (const id of ['back', 'forward', 'reload', 'tabs', 'more']) $(id).addEventListener('click', actions[id]);
 
 // —— 手指、鼠标 ——
-const touch = new Touch(send, at), mouse = new Mouse(send, at);
+const touch = new Touch(send, at, dy => raise(lift - dy)), mouse = new Mouse(send, at);
 const ours = event => link.live && steady() && (event.target === picture || event.target === stage);
 if (!mac) {
   stage.addEventListener('pointerdown', event => {
@@ -270,9 +305,13 @@ if (!mac) {
     setTimeout(() => ring.remove(), 450);
   });
   addEventListener('pointermove', event => touch.move(event));
-  addEventListener('pointerup', event => { if (touch.up(event)) typing.tapped(); });
+  addEventListener('pointerup', event => { if (touch.up(event)) finger = at(event.clientX, event.clientY).y; });
   addEventListener('pointercancel', () => touch.cancel());
-  // 拦下拖动，系统才不会把横着滑当成返回。拦按下的话，点过之后就弹不出键盘了，所以不拦。
+  // iOS 只在点按当中聚焦才给键盘，而点没点到输入框要等受控端说：点了先聚焦，写着不要键盘，等它说了再要。
+  // 点画面不让焦点离开，键盘才不会先收再弹。
+  stage.addEventListener('mousedown', event => event.preventDefault());
+  stage.addEventListener('click', event => { if (ours(event)) ime.focus({ preventScroll: true }); });
+  // 拦下拖动，系统才不会把横着滑当成返回。拦按下的话，就没有上面的点按了，所以不拦。
   let edge = false;
   stage.addEventListener('touchstart', event => { if (event.touches.length === 1) edge = event.touches[0].clientX < EDGE; }, { passive: true });
   stage.addEventListener('touchmove', event => { if (!edge) event.preventDefault(); }, { passive: false });
@@ -306,7 +345,15 @@ if (!mac) {
 
 // —— 键盘 ——
 const keyboard = new Keyboard(send);
-const typing = new Typing({ show: on => on ? ime.focus({ preventScroll: true }) : ime.blur(), wait: () => 250 + (outbox.rtt ?? 0) });
+// 手机上的输入框一直留着焦点，要不要键盘只改 `inputmode`；收起时等键盘真的落下再换回底栏。
+let mode = 'text';
+const typing = new Typing({ show(on) {
+  ime.inputMode = on ? mode : 'none';
+  if (!on) return;
+  ime.focus({ preventScroll: true });
+  lay();
+} });
+if (!mac) ime.inputMode = 'none';
 function compose(text) {
   $('composing').textContent = text;
   $('composing').hidden = !text;
@@ -340,9 +387,12 @@ ime.addEventListener('beforeinput', event => {
 ime.addEventListener('paste', event => { event.preventDefault(); type(event.clipboardData.getData('text/plain')); });
 ime.addEventListener('compositionupdate', event => compose(event.data));
 ime.addEventListener('compositionend', event => { compose(''); type(event.data); ime.value = ''; });
-ime.addEventListener('focus', () => { if (!mac) app.classList.add('typing'); typing.shown(true); });
-ime.addEventListener('blur', () => { app.classList.remove('typing'); typing.shown(false); compose(''); keyboard.latched.clear(); latches(); });
-$('keyboard').addEventListener('click', () => typing.toggle());
+ime.addEventListener('blur', () => { typing.close(); compose(''); keyboard.latched.clear(); latches(); });
+$('keyboard').addEventListener('click', () => {
+  // 要过但没给的，重新聚焦才会再给。
+  if (typing.open) ime.blur();
+  typing.ask();
+});
 // 这一排按下就算，焦点不离开输入框，键盘就不会收起。
 for (const button of document.querySelectorAll('#keys button')) {
   button.addEventListener('touchstart', event => event.preventDefault(), { passive: false });

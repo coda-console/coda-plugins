@@ -1,35 +1,31 @@
-// iPhone 的键盘什么时候自己弹、自己收。手动打开的只由手动收；点到输入框弹出的，焦点离开输入框就收。
-// iOS 只许刚点过之后弹键盘，所以只有点按引起的焦点才弹，网页自己抢的焦点不弹。
-export const TAP_FRESH = 1500, SETTLE = 120;
+// iPhone 的键盘什么时候自己弹、自己收：受控端说点到了可输入的地方才弹，网页自己抢的焦点不弹；网页的焦点离开输入框就收。
+// 在没有输入框的网页上手动打开的，只由手动收。
+export const SETTLE = 120;
 
 const MODES = { email: 'email', url: 'url', tel: 'tel', number: 'decimal' };
 export const modeOf = ({ input, mode }) => mode && mode !== 'none' ? mode : MODES[input] ?? 'text';
 
 export class Typing {
-  #show; #wait; #clock; #open = false; #auto = false; #editable = false; #tapAt = -Infinity; #timer = null;
-  // `show(要不要开)`；`wait()`：点下去之后多久，焦点的变化该到了。
-  constructor({ show, wait, clock = () => performance.now() }) { this.#show = show; this.#wait = wait; this.#clock = clock; }
+  #show; #open = false; #auto = false; #editable = false; #timer = null;
+  // `show(要不要开)`。
+  constructor({ show }) { this.#show = show; }
+  // 要着键盘：系统给没给是另一回事。
   get open() { return this.#open; }
 
-  shown(open) { this.#open = open; if (!open) this.#auto = false; }
-  toggle() { this.#auto = false; this.#show(!this.#open); }
-  close() { clearTimeout(this.#timer); this.#tapAt = -Infinity; if (this.#open) this.#show(false); }
+  #set(open) { clearTimeout(this.#timer); this.#open = open; this.#show(open); }
+  // 按了键盘按钮。
+  ask() { this.#auto = this.#editable; this.#set(true); }
+  close() { if (this.#open) this.#set(false); }
 
-  // 画面上点了一下。本来就在那个输入框里时焦点不会再变，等一等看它还在不在。
   tapped() {
-    this.#tapAt = this.#clock();
-    if (this.#editable && !this.#open) this.#later(this.#wait());
+    if (!this.#editable) return;
+    this.#auto = true;
+    if (!this.#open) this.#set(true);
   }
   focus(editable) {
     this.#editable = editable;
-    if (editable && !this.#open && this.#clock() - this.#tapAt < TAP_FRESH) return this.#settle();
-    // 从一个输入框到另一个，中间会先报一次离开。
-    if (!editable && this.#open && this.#auto) this.#later(SETTLE);
-  }
-  #later(ms) { clearTimeout(this.#timer); this.#timer = setTimeout(() => this.#settle(), ms); }
-  #settle() {
     clearTimeout(this.#timer);
-    if (this.#editable && !this.#open) { this.#auto = true; this.#show(true); }
-    if (!this.#editable && this.#open && this.#auto) this.#show(false);
+    // 从一个输入框到另一个，中间会先报一次离开。
+    if (!editable && this.#open && this.#auto) this.#timer = setTimeout(() => this.#set(false), SETTLE);
   }
 }

@@ -216,6 +216,7 @@ export class Remote {
         if (body.indexes !== null && !(Array.isArray(body.indexes) && body.indexes.every(Number.isInteger))) throw invalid('indexes 须是选中项的序号，或 null（不选）');
         return browser.pick(body.id, body.indexes);
       case 'selection': return browser.selection();
+      case 'reveal': return browser.reveal();
       case 'viewport': session.view = viewport(body.viewport); return browser.resize(session.view);
       case 'desktop': return browser.setDesktop(flag('on'));
       case 'quality':

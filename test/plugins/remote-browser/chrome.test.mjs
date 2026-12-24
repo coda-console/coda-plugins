@@ -43,6 +43,7 @@ const PAGES = {
     <input ${box('secret', 140)} type=password value=不能给 onfocus="this.select()"><textarea ${box('low', 560)}>靠下的</textarea>
     <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
   '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
+  '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();addEventListener('click',e=>{if(e.target!==q)document.title=e.pageX+','+e.pageY})</script>` }),
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
 let server, dir, snapDir, service, put = [], children = [];
@@ -86,7 +87,8 @@ before(async () => {
     const url = new URL(request.url, 'http://x');
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
     response.setHeader('content-type', 'text/html; charset=utf-8');
-    response.end(`<meta name=viewport content="width=device-width,initial-scale=1">${PAGES[url.pathname]?.(server.address().port) ?? ''}`);
+    const page = PAGES[url.pathname]?.(server.address().port);
+    response.end(page?.bare ?? `<meta name=viewport content="width=device-width,initial-scale=1">${page ?? ''}`);
   }).listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   dir = mkdtempSync(join(tmpdir(), 'remote-browser-chrome-'));
@@ -238,13 +240,40 @@ test('取选中的文字：正文、输入框、框架里的；密码框不给',
   }
 });
 
-test('键盘弹起、视口变矮：正在输入的位置滚进看得见的部分', { skip }, async () => {
+test('正在输入的框滚进视口，回答它在视口里的上下边；不在输入时没有', { skip }, async () => {
   const page = await phone('/words');
+  assert.deepEqual((await page.act({ action: 'reveal' })).body, { box: null });
   await tap(page, 560);
   await until('焦点', () => page.events('focus').at(-1)?.editable);
-  await page.act({ action: 'viewport', viewport: { ...VIEWPORT, height: 360 } });
-  const top = await until('滚动', () => Number(page.events('page').at(-1)?.title.match(/^滚到(\d+)$/)?.[1]));
-  assert.ok(top >= 240 && top <= 560, `滚到了 ${top}`);
+  assert.deepEqual((await page.act({ action: 'reveal' })).body, { box: { top: 560, bottom: 600 } });
+  await page.input([{ type: 'wheel', x: 200, y: 400, dx: 0, dy: 900 }]);
+  await titled(page, '滚到900');
+  const { box } = (await page.act({ action: 'reveal' })).body;
+  assert.ok(box.top >= 0 && box.bottom <= VIEWPORT.height, JSON.stringify(box));
+});
+
+test('没有手机视口声明的网页缩着显示：点按、双指放大后再点都落在看见的地方；点到输入框才说', { skip }, async () => {
+  const page = await phone('/wide'), k = VIEWPORT.width / 980, at = () => page.events('page').at(-1).title;
+  const near = async (x, y, off = 2) => {
+    const there = () => { const [, a, b] = at().match(/^(-?\d+),(-?\d+)$/) ?? []; return Math.abs(a - x) <= off && Math.abs(b - y) <= off; };
+    await until('点在那里', there).catch(() => assert.fail(`该点在 ${x},${y}，点在了 ${at()}`));
+  };
+  await tapAt(page, 500 * k, 700 * k);
+  await near(500, 700);
+  assert.equal(page.events('tap').length, 0);
+  await tapAt(page, 300 * k, 40 * k);
+  await until('点到输入框', () => page.events('tap').length === 1);
+  assert.equal(page.read.findIndex(each => each.event?.type === 'tap') > page.read.findLastIndex(each => each.event?.type === 'focus'), true);
+  await tapAt(page, 300 * k, 40 * k);
+  await until('再点一次也说', () => page.events('tap').length === 2);
+  // 双指张开到两倍，再点原来那一处：手指按着的地方不动，最多差屏幕上 5 点。
+  const fingers = gap => [{ id: 1, x: 200 - gap / 2, y: 300 }, { id: 2, x: 200 + gap / 2, y: 300 }];
+  await page.input([{ type: 'touch', phase: 'start', points: fingers(100) }]);
+  for (let gap = 104; gap <= 200; gap += 4) { await page.input([{ type: 'touch', phase: 'move', points: fingers(gap) }]); await sleep(16); }
+  await page.input([{ type: 'touch', phase: 'end', points: [] }]);
+  await sleep(400);
+  await tapAt(page, 200, 300);
+  await near(Math.round(200 / k), Math.round(300 / k), 5 / k);
 });
 
 test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {

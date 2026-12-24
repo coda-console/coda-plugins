@@ -17,7 +17,7 @@
 
 页面是 `view/browser.html`，由 `view/page.html` 与 `view/src/` 拼成，改完跑 `node view/build.mjs`；测试用 `--check` 核对产物没有过期。
 
-**iPhone**：直接点、滑、双指缩放。底部两行：地址栏（点开改网址），后退、前进、键盘、标签页、更多。点到网页里能打字的地方，键盘自己弹出，离开就收起；中文选定后才发出去。键盘上方一排是 esc、tab、⌃、⌥、⇧ 与方向键，修饰键点一下管下一个键。键盘弹起时网页跟着变矮，正在输入的位置会滚到看得见的地方。
+**iPhone**：直接点、滑、双指缩放。底部两行：地址栏（点开改网址），后退、前进、键盘、标签页、更多。只有点到网页里能打字的地方，键盘才弹出（已经在输入的再点一下也行），网页自己把光标放进输入框不弹；网页的焦点离开输入框就收起。点别的地方时键盘不会先收，点按照样生效。中文选定后才发出去。键盘上方一排是 esc、tab、⌃、⌥、⇧ 与方向键，修饰键点一下管下一个键。键盘只是盖住画面，网页不跟着变矮；正在输入的框被盖住时，画面上移把它露出来，也可以自己拖。接着外接键盘时没有上面那一排，底部两行照旧。
 
 **Mac**：开在独立窗口。后退、前进、重新载入、标签页、更多在窗口工具栏，地址栏在页顶。鼠标、滚轮、触控板、键盘直接操作网页。
 
@@ -86,7 +86,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 - `1` 事件：JSON，见下。
 - `2` 画面：`[u32be 帧号][u8 是否清晰图][JPEG]`。帧号从 1 递增。图的像素大小与视口不同，按 `viewport` 事件的宽高铺满画布，坐标也按它换算。
 
-连上时先把前 6 种现状各发一条，以后变了才发，每条都是完整的现状：
+连上时先把前 6 种现状各发一条，以后变了才发，每条都是完整的现状；后面的是发生一次说一次：
 
 | `type` | 字段 |
 | --- | --- |
@@ -96,6 +96,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | `focus` | `editable, input, mode`：焦点在不在可输入处；`input` 是输入框的 `type`、`textarea` 或 `richtext`，`mode` 是网页写的 `inputmode`，没有为 `null` |
 | `dialog` | `dialog: null` 或 `{ kind, message, default, url }`，`kind` 是 `alert`、`confirm`、`prompt`、`beforeunload` |
 | `select` | `select: null` 或 `{ id, multiple, options: [{ index, label, group, disabled, selected }], rect }`；`rect` 是 `{ x, y, width, height }`，算不出时为 `null` |
+| `tap` | 无：刚才点到了能打字的地方，在它引起的 `focus` 之后；网页自己聚焦不说 |
 | `file` | `multiple, message`：文件选择被拦下 |
 | `download` | `url, name, message`：下载被取消 |
 | `error` | `code, message`：`navigation_failed`、`blocked_scheme`、`page_crashed` |
@@ -114,13 +115,13 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 | `key` | `phase`（`down`、`up`）、`key`，可选 `code, keyCode, repeat`；只给键名也行，如 `Backspace` |
 | `text` | `text`：插入一段文字（输入法、粘贴） |
 
-都可带 `modifiers`：Alt 1、Ctrl 2、Meta 4、Shift 8 相加。远端是 Linux，全选、复制用 Ctrl。
+坐标都是视口里看到的位置，网页自己的缩放由受控端换算。都可带 `modifiers`：Alt 1、Ctrl 2、Meta 4、Shift 8 相加。远端是 Linux，全选、复制用 Ctrl。
 
 ### `POST /act?session=`
 
-`{ action, … }` → 200 `{}`（`goto` 回 `{ url }`，`new-tab` 回 `{ tab }`，`selection` 回 `{ text }`）：
+`{ action, … }` → 200 `{}`（`goto` 回 `{ url }`，`new-tab` 回 `{ tab }`，`selection` 回 `{ text }`，`reveal` 回 `{ box }`）：
 
-`goto { url, tab? }`（不写 `tab` 就是当前标签页）、`back`、`forward`、`reload`、`stop`、`new-tab { url? }`（能打开网页了才回答）、`switch-tab { tab }`、`close-tab { tab }`、`dialog { accept, text? }`、`select { id, indexes }`（`null` 是不选；选的项已被网页移除或禁用回 `select_gone`）、`selection`（选中的文字，没有选中或在密码框里是空串）、`viewport { viewport }`（手机视口变矮而焦点在可输入处时，把它滚进看得见的部分）、`desktop { on }`、`quality { mode }`、`close`、`clear`。
+`goto { url, tab? }`（不写 `tab` 就是当前标签页）、`back`、`forward`、`reload`、`stop`、`new-tab { url? }`（能打开网页了才回答）、`switch-tab { tab }`、`close-tab { tab }`、`dialog { accept, text? }`、`select { id, indexes }`（`null` 是不选；选的项已被网页移除或禁用回 `select_gone`）、`selection`（选中的文字，没有选中或在密码框里是空串）、`viewport { viewport }`、`reveal`（把正在输入的地方滚进视口，`box` 是它在视口里的 `{ top, bottom }`；没在输入或算不出时为 `null`）、`desktop { on }`、`quality { mode }`、`close`、`clear`。
 
 ### 错误码
 

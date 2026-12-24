@@ -5,9 +5,10 @@ import { spawn } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { address, allowed } from '../../../plugins/remote-browser/lib/address.mjs';
+import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { keyEvent } from '../../../plugins/remote-browser/lib/keys.mjs';
 import { isSnap, Launcher, memoryLimit, prepare } from '../../../plugins/remote-browser/lib/launch.mjs';
-import { resourceSpec } from '../../../plugins/remote-browser/lib/resource.mjs';
+import { KEY, resourceSpec } from '../../../plugins/remote-browser/lib/resource.mjs';
 import { Screen } from '../../../plugins/remote-browser/lib/screen.mjs';
 import { decoder, event, frame, heartbeat } from '../../../plugins/remote-browser/lib/wire.mjs';
 import { tick } from './fake.mjs';
@@ -47,10 +48,13 @@ test('资源行', () => {
   assert.deepEqual(at({ state: 'free' }, '这台机器没有装 Chrome 或 Chromium'), [[], '这台机器没有装 Chrome 或 Chromium']);
 });
 
-test('资源行的读数不能恰好一个', () => {
+test('资源行合协议；读数不能恰好一个', () => {
   for (const status of [{ state: 'free' }, { state: 'used', name: '我的 iPhone', since: 0 }, { state: 'detached', closesAt: 1_080_000 }])
-    for (const problem of [null, '启动不了'])
-      assert.notEqual(resourceSpec(status, problem, 600_000).resources[0].values.length, 1, `${status.state} ${problem}`);
+    for (const problem of [null, '启动不了']) {
+      const spec = resourceSpec(status, problem, 600_000);
+      assert.equal(resourceRecordsProblem([{ key: KEY, spec }]), null);
+      assert.notEqual(spec.resources[0].values.length, 1, `${status.state} ${problem}`);
+    }
 });
 
 // —— 画面的节奏 ——

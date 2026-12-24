@@ -170,6 +170,19 @@ test('手指：点按、滑动、双指；左边缘起手的点按、竖滑照�
   assert.notEqual(sent[4].points[0].id, sent[4].points[1].id);
 });
 
+test('手指：画面有一截被键盘盖住时，竖着滑先移画面，网页那边这一下作废；移到头了再滑才归网页', () => {
+  let left = 30;
+  const sent = [], pan = dy => { const was = left; left = Math.min(30, Math.max(0, left + dy)); return left !== was; };
+  const touch = new Touch(event => sent.push(event.phase), (x, y) => ({ x, y }), pan), finger = (clientY, clientX = 100) => ({ pointerId: 1, clientX, clientY, timeStamp: 0 });
+  const slide = (...ys) => { touch.down(finger(300)); for (const y of ys) touch.move(finger(y)); assert.equal(touch.up(finger(ys.at(-1))), false); return sent.splice(0); };
+  assert.deepEqual(slide(285, 275, 200), ['start', 'cancel']);
+  assert.equal(left, 0);
+  assert.deepEqual(slide(285, 275), ['start', 'move', 'move', 'end']);
+  touch.down(finger(300));
+  touch.move(finger(302, 130));
+  assert.deepEqual([left, sent], [0, ['start', 'move']]);
+});
+
 test('鼠标：拖动带着按住的键，断开时放开', () => {
   const sent = [], mouse = new Mouse(event => sent.push(event), (x, y) => ({ x, y })), event = (clientX, more) => ({ clientX, clientY: 0, button: 0, detail: 2, ...more });
   mouse.down(event(1));
@@ -222,26 +235,31 @@ test('屏幕键盘：修饰键管到下一个键；长文字切开，不切断�
   assert.ok(parts.every(part => part.isWellFormed()));
 });
 
-test('键盘自己弹、自己收：只认点按引起的焦点；手动开的不自动收；换输入框不闪', t => {
+test('键盘自己弹、自己收：只认点到输入框；开着时换输入框不闪，焦点离开才收；没有输入框时手动开的不自动收', t => {
   timers(t);
-  const shown = [], typing = new Typing({ show: on => { shown.push(on); typing.shown(on); }, wait: () => 300, clock: () => Date.now() });
+  const shown = [], typing = new Typing({ show: on => shown.push(on) }), wait = ms => { t.mock.timers.tick(ms); return shown.splice(0); };
   typing.focus(true);
-  assert.deepEqual(shown, []);
+  assert.deepEqual(wait(5000), []);
   typing.tapped();
-  t.mock.timers.tick(300);
-  assert.deepEqual(shown, [true]);
   typing.tapped();
+  assert.deepEqual(wait(0), [true]);
   typing.focus(false);
   typing.focus(true);
-  t.mock.timers.tick(1000);
-  assert.deepEqual(shown, [true]);
+  assert.deepEqual(wait(1000), []);
   typing.focus(false);
-  t.mock.timers.tick(200);
-  assert.deepEqual(shown, [true, false]);
-  typing.toggle();
+  assert.deepEqual(wait(1000), [false]);
+  typing.tapped();
+  assert.deepEqual(wait(1000), []);
+  typing.ask();
   typing.focus(false);
-  t.mock.timers.tick(1000);
-  assert.deepEqual(shown, [true, false, true]);
+  assert.deepEqual(wait(1000), [true]);
+  typing.close();
+  typing.close();
+  assert.deepEqual(wait(0), [false]);
+  typing.focus(true);
+  typing.ask();
+  typing.focus(false);
+  assert.deepEqual(wait(1000), [true, false]);
   assert.deepEqual([{ input: 'email', mode: null }, { input: 'text', mode: 'numeric' }, { input: 'text', mode: 'none' }].map(modeOf), ['email', 'numeric', 'text']);
 });
 

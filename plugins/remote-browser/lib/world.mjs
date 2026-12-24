@@ -1,4 +1,4 @@
-// 在每个框架的隔离环境里运行的脚本：接管下拉框，报告焦点在不在可输入处，和标题的变化。网页的主环境看不到这里的任何东西，
+// 在每个框架的隔离环境里运行的脚本：接管下拉框，报告焦点在不在可输入处、点到了可输入处，和标题的变化。网页的主环境看不到这里的任何东西，
 // 绑定也只登记给这个名字的隔离环境（Runtime.addBinding 的 executionContextName）。
 export const WORLD = 'coda-remote-browser', BINDING = 'codaRemoteBrowserTell';
 
@@ -46,15 +46,19 @@ function world(binding) {
   }, true);
 
   const TYPED = ['text', 'search', 'url', 'tel', 'email', 'password', 'number', 'date', 'time', 'datetime-local', 'month', 'week'];
-  const focus = element => {
+  const typed = element => {
     const input = element?.tagName === 'INPUT' && TYPED.includes(element.type) ? element.type
       : element?.tagName === 'TEXTAREA' ? 'textarea' : element?.isContentEditable ? 'richtext' : null;
-    const editable = input !== null && !element.readOnly && !element.disabled;
-    tell({ kind: 'focus', editable, input: editable ? input : null, mode: editable ? element.inputMode || null : null });
+    return input !== null && !element.readOnly && !element.disabled ? input : null;
+  };
+  const focus = element => {
+    const input = typed(element);
+    tell({ kind: 'focus', editable: input !== null, input, mode: input && (element.inputMode || null) });
   };
   document.addEventListener('focusin', event => focus(target(event)), true);
   document.addEventListener('focusout', () => focus(null), true);
   if (document.hasFocus()) focus(document.activeElement);
+  document.addEventListener('click', event => { if (event.isTrusted && typed(target(event))) tell({ kind: 'tap' }); }, true);
 
   // Chrome 只在换网址时报一次标题，网页后来改的由这里报。
   if (globalThis === globalThis.top) {
@@ -71,7 +75,12 @@ function world(binding) {
     const { value, type, selectionStart, selectionEnd } = element ?? {};
     return typeof selectionStart !== 'number' ? String(getSelection()) : type === 'password' ? '' : value.slice(selectionStart, selectionEnd);
   };
-  globalThis.codaReveal = () => focused()?.scrollIntoViewIfNeeded();
+  globalThis.codaReveal = () => {
+    const element = focused(), view = visualViewport;
+    element.scrollIntoViewIfNeeded();
+    const { top, bottom } = element.getBoundingClientRect();
+    return globalThis === globalThis.top ? { top: (top - view.offsetTop) * view.scale, bottom: (bottom - view.offsetTop) * view.scale } : null;
+  };
 
   globalThis.codaPick = (asked, indexes) => {
     if (asked !== serial || !open?.select.isConnected) return false;

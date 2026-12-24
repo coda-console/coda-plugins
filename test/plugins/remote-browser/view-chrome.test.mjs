@@ -13,11 +13,18 @@ const PAGES = {
     <select ${box('none', 200)} onchange="document.title='不该'"><option disabled>空</option></select>
     <button ${box('ask', 260)} onclick="document.title='答'+prompt('名字？','甲')">问</button>
     <a ${box('link', 320)} href="/second" target=_blank>新窗口</a>
-    <input ${box('file', 380)} type=file><a ${box('save', 440)} href="/file.zip" download>下载</a>
-    <input ${box('low', 560)} oninput="document.title=this.getBoundingClientRect().bottom<=innerHeight?'看得见':'看不见'">`,
+    <input ${box('file', 380)} type=file><a ${box('save', 440)} href="/file.zip" download>下载</a>`,
   '/keys': '<title>键</title><input id=i value=要剪的字 onfocus="this.select()" onkeydown="if(event.ctrlKey&&event.key===`x`)document.title=`剪了`" style="position:absolute;left:20px;top:20px;width:200px;height:40px">',
   '/menu': '<title>左上角</title><meta name=viewport content="width=device-width"><button onclick="document.title=`菜单开了`" style="position:absolute;left:0;top:20px;width:44px;height:44px">≡</button>',
   '/second': '<title>第二页</title><p id=p style="font-size:30px">选中这句话</p><script>onclick=()=>{getSelection().selectAllChildren(p);document.title="选好"}</script>',
+  // 像百度首页：没有手机视口声明（按 980 宽排，缩着显示），一载入就把焦点放进搜索框。
+  '/news': { bare: `<!doctype html><meta charset=utf-8><title>新闻站</title><body style="margin:0;height:4000px;font-size:24px" onscroll="document.title='滚到'+Math.round(scrollY)">
+    <input ${box('q', 20, 'width:600px')} autofocus oninput="document.title=this.value">
+    <button ${box('b', 80)} ondblclick="document.title='双击'" onclick="document.title='点了'+event.detail">按钮</button>
+    <button ${box('keep', 140)} onmousedown="event.preventDefault()" onclick="document.title='还在'+document.activeElement.id">不抢焦点</button>
+    <a ${box('l1', 300)} href="/n1">第一条</a><a ${box('l2', 360)} href="/n2" target=_blank>第二条</a><a ${box('l3', 420)} href="#3" onclick="document.title+='三'">第三条</a><a ${box('l4', 480)} href="#4" onclick="document.title+='四'">第四条</a>
+    <button ${box('deep', 1200)} onclick="document.title='点了下面'">下面</button><input ${box('low', 1340)} oninput="document.title='低'+this.value"><script>q.focus()</script>` },
+  '/n1': '<title>新闻一</title>', '/n2': '<title>新闻二</title>',
 };
 let stage;
 before(async () => { if (!skip) stage = await open({ pages: PAGES }); });
@@ -26,7 +33,7 @@ const phone = async options => { const page = await stage.view(options); await p
 // 第一张画面画出来之前不收点按；画布没画过时宽 300。
 const loaded = async (page, path, title) => { await page.goto(path); await page.titled(title); await page.until('画出来', 'document.getElementById("picture").width !== 300'); await sleep(300); };
 
-test('手机：打开网页、滑动、点输入框弹键盘、中文、键盘遮住的看得见、离开收起', { skip }, async () => {
+test('手机：打开网页、滑动、点输入框弹键盘、中文、离开收起', { skip }, async () => {
   const page = await phone(), typing = '!!document.querySelector(".typing")';
   await loaded(page, '/', '首页');
   assert.equal(await page.run('document.getElementById("where").textContent'), new URL(stage.base).host);
@@ -41,20 +48,135 @@ test('手机：打开网页、滑动、点输入框弹键盘、中文、键盘�
   await page.inPage(60, 100);
   await page.titled('点了');
   await page.until('键盘收起', `!${typing}`);
-  // 靠下的输入框：键盘弹起后视口变矮，它要被滚进来。
-  await page.inPage(60, 580);
-  await page.until('键盘弹起', typing);
-  await page.size(402, 400);
-  await sleep(700);
-  await page.ask('Input.insertText', { text: 'a' });
-  await page.titled('看得见');
-  await page.run('document.getElementById("ime").blur()');
-  await page.size(402, 740);
-  await sleep(500);
   await page.ask('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 500 }] });
   for (let y = 480; y >= 100; y -= 20) { await page.ask('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 300, y }] }); await sleep(16); }
   await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await page.titled('滚到true');
+  await page.close();
+});
+
+// 自动聚焦、没有手机视口声明的网页；网页坐标缩着显示。
+const news = async options => {
+  const page = await phone(options), k = await page.run('innerWidth') / 980, up = '!!document.querySelector(".typing")';
+  await loaded(page, '/news', '新闻站');
+  // 底栏翻动、要求改视口，都记下来。
+  await page.run(`(() => { window.flips = 0; window.turns = 0; new MutationObserver(() => flips++).observe(document.getElementById('app'), { attributes: true, attributeFilter: ['class'] });
+    const real = window.fetch; window.fetch = (url, options) => { if (String(options?.body).includes('"viewport"')) turns++; return real(url, options); }; })()`);
+  return Object.assign(page, { up, tap: (x, y) => page.inPage(x * k, y * k), still: async () => assert.deepEqual(await page.run('[flips, turns]'), [0, 0]) });
+};
+
+test('网页自己抢了焦点：链接、新标签页的链接、按钮、空白处都一次生效，不弹键盘，底栏与视口不动', { skip }, async () => {
+  for (const size of [{}, { width: 744, height: 900 }]) {
+    const page = await news(size);
+    await page.tap(60, 100);
+    await page.titled('点了1');
+    await page.tap(700, 700);
+    await sleep(600);
+    await page.still();
+    await page.tap(60, 380);
+    await page.titled('新闻二');
+    assert.equal(await page.run('document.getElementById("count").textContent'), '2');
+    await page.press('#tabs');
+    await page.press('关闭「新闻二」');
+    await page.titled('点了1');
+    await page.run('document.getElementById("tabs").click()');
+    await sleep(300);
+    await page.tap(60, 320);
+    await page.titled('新闻一');
+    await page.still();
+    await page.close();
+  }
+});
+
+test('连着点两个链接都算；快速双击算双击；电脑版网页滑动跟手', { skip }, async () => {
+  const page = await news();
+  await page.tap(60, 440);
+  await page.tap(60, 500);
+  await page.titled('新闻站三四');
+  await page.tap(60, 100);
+  await page.tap(60, 100);
+  await page.titled('双击');
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 500 }] });
+  for (let y = 490; y >= 300; y -= 10) { await page.ask('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 300, y }] }); await sleep(16); }
+  await sleep(200);
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  // 手指走了 200，网页缩着，滚的是 200 ÷ 0.41。
+  await page.until('滚了', '/滚到(4[3-9]|5)\\d+/.test(document.getElementById("picture").ariaLabel)');
+  await page.still();
+  await page.close();
+});
+
+test('点到输入框才弹键盘，本来就有焦点的也弹；开着时点别处照样送到，焦点真的离开才收', { skip }, async () => {
+  const page = await news(), changes = () => page.run('flips');
+  await page.tap(300, 40);
+  await page.until('键盘弹起', page.up);
+  await page.compose(['ni', 'nihao'], '你好');
+  await page.titled('你好');
+  await page.tap(60, 160);
+  await page.titled('还在q');
+  await sleep(500);
+  assert.equal(await changes(), 1);
+  await page.tap(60, 100);
+  await page.titled('点了1');
+  await page.until('键盘收起', `!(${page.up})`);
+  assert.equal(await changes(), 2);
+  // 再点开，直接点链接。
+  await page.tap(300, 40);
+  await page.until('键盘弹起', page.up);
+  await page.tap(60, 320);
+  await page.titled('新闻一');
+  await page.until('键盘收起', `!(${page.up})`);
+  assert.equal(await page.run('turns'), 0);
+  await page.close();
+});
+
+test('靠下的输入框：画面上移让它露出来，网页不重排；点到的是看见的地方；拖画面能看到被盖住的', { skip }, async () => {
+  const page = await news(), top = () => page.run('document.getElementById("picture").getBoundingClientRect().top');
+  await page.tap(60, 1240);
+  await page.titled('点了下面');
+  await page.tap(60, 1360);
+  await page.until('键盘弹起', page.up);
+  await page.until('露出来', `(() => { const y = document.getElementById('picture').getBoundingClientRect().top + 1380 * innerWidth / 980; return y <= document.getElementById('keys').getBoundingClientRect().top && y > 0; })()`);
+  await page.ask('Input.insertText', { text: 'a' });
+  await page.titled('低a');
+  await page.tap(60, 1240);
+  await page.titled('点了下面');
+  await page.until('键盘收起', `!(${page.up})`);
+  assert.equal(await top(), 0);
+  await page.tap(60, 1360);
+  await page.until('露出来', 'document.getElementById("picture").getBoundingClientRect().top < -100');
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 300, y: 50 }] });
+  for (let y = 70; y <= 350; y += 20) { await page.ask('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 300, y }] }); await sleep(16); }
+  await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.equal(await top(), 0);
+  assert.equal(await page.run(page.up), true);
+  await page.titled('点了下面');
+  // 旋转是真的换了大小。
+  assert.equal(await page.run('turns'), 0);
+  await page.size(740, 402);
+  await page.until('改了视口', 'turns === 1 && document.getElementById("picture").getBoundingClientRect().width === 740');
+  await page.close();
+});
+
+test('系统没给键盘、外接键盘：地址栏和键盘按钮都在，键盘按钮能再要一次', { skip }, async () => {
+  const page = await news(), there = id => page.run(`(() => { const r = document.getElementById('${id}').getBoundingClientRect(), app = document.getElementById('app').getBoundingClientRect(); return r.height > 0 && r.bottom <= app.bottom && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('button')?.id === '${id}'; })()`);
+  for (const height of [0, 60]) {
+    await page.run(`window.keyboard = ${height}`);
+    await page.tap(300, 40);
+    await page.until('在等着打字', 'document.activeElement.id === "ime" && document.getElementById("ime").inputMode !== "none"');
+    await sleep(300);
+    assert.deepEqual([await page.run(page.up), await there('where'), await there('keyboard')], [false, true, true]);
+    await page.ask('Input.insertText', { text: 'k' });
+    await page.titled(height ? 'kk' : 'k');
+    await page.tap(700, 700);
+    await sleep(400);
+  }
+  await page.run('window.keyboard = 0');
+  await page.press('#keyboard');
+  await sleep(200);
+  await page.run('window.keyboard = 336');
+  await page.press('#keyboard');
+  await page.until('键盘弹起', page.up);
   await page.close();
 });
 
@@ -73,8 +195,10 @@ test('下拉框、弹窗、新窗口、选文件、下载', { skip }, async () =
   await page.inPage(60, 280);
   await page.until('弹窗', `${sheet}.includes('名字？')`);
   await page.run('document.querySelector(".alert input").value = "乙"');
+  await page.until('键盘升起', 'document.documentElement.style.getPropertyValue("--coda-visible-height")');
   await page.press('好');
   await page.titled('答乙');
+  await page.until('键盘落下', 'document.documentElement.style.getPropertyValue("--coda-visible-height") === innerHeight + "px"');
   await page.inPage(60, 400);
   await toast('暂不支持选择文件');
   await page.inPage(60, 460);
