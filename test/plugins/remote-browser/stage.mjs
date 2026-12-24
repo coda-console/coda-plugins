@@ -1,6 +1,6 @@
 // 联调台：真 Chrome 起的受控端，加一个不在 Coda 里打开的视图（假的 window.coda），再用另一个 Chrome 打开它来操作。
 // 只访问自己起的 127.0.0.1；资料目录都是临时的。
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -41,9 +41,15 @@ const bridge = platform => `<script>(() => {
 })()</script>`;
 
 const alive = child => child.exitCode === null && child.signalCode === null;
-// 等它们自己退；到时候还不退的结束掉，再说出来。
-const exited = async (what, children) => {
-  try { await until(what, () => !children.some(alive)); } finally { for (const child of children.filter(alive)) child.kill('SIGKILL'); }
+// 还在用资料目录 `dir` 的进程。只比目录名：snap 版的资料在另一处，名字里也带着它。
+const using = dir => execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').filter(line => line.includes('--user-data-dir=') && line.includes(basename(dir)));
+// 等它们自己退；到时候还不退的结束掉，再说出来。主进程被结束后，Chrome 的辅助进程要晚一点才退，也等到。
+const exited = async (what, children, dir) => {
+  try { await until(what, () => !children.some(alive)); } finally {
+    for (const child of children.filter(alive)) child.kill('SIGKILL');
+    let left;
+    await until(what, () => !(left = using(dir)).length).catch(error => { throw new Error(`${error.message}，还留着：\n${left.join('\n')}`); });
+  }
 };
 
 // `starts`：启动时的检查至多等多久。
@@ -55,7 +61,7 @@ export async function open(options) {
     if (problems.length) throw problems[0];
   };
   try { return Object.assign(await start(options, undo), { close }); }
-  catch (error) { await close().catch(() => {}); throw error; }
+  catch (error) { await close().catch(problem => console.error(`联调台没有收干净：${problem.message}`)); throw error; }
 }
 async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo) {
   const remove = path => undo.push(() => rmSync(path, { recursive: true, force: true, maxRetries: 5 }));
@@ -104,7 +110,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   }).listen(port, '127.0.0.1');
   await once(server, 'listening');
   undo.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  undo.push(async () => { closing = true; await deactivate(); await exited('浏览器进程都退出', children); });
+  undo.push(async () => { closing = true; await deactivate(); await exited('浏览器进程都退出', children, dir); });
   await activate(coda, { platform: 'linux', candidates, snapName });
   // 启动时的检查会真的开一次浏览器，等它关了再开始。
   await until('启动时的检查', () => children.length && !children.some(alive) && existsSync(join(dir, 'browsers.json')), starts);
@@ -112,7 +118,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   const profile = mkdtempSync(join(tmpdir(), 'remote-browser-user-'));
   remove(profile);
   const chrome = spawn('sh', ['-c', 'exec 3<&0 4>&1 0</dev/null 1>/dev/null; exec "$@"', 'sh', candidates[0], '--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run', '--hide-scrollbars', 'about:blank'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  undo.push(() => { chrome.stdin.end(); return exited('操作用的浏览器退出', [chrome]); });
+  undo.push(() => { chrome.stdin.end(); return exited('操作用的浏览器退出', [chrome], profile); });
   const cdp = new Cdp(chrome.stdin, chrome.stdout), base = `http://127.0.0.1:${server.address().port}`, opened = [];
   cdp.onEvent = () => {};
 
