@@ -4,7 +4,7 @@ import { homedir, hostname, totalmem } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Cdp } from './cdp.mjs';
-import { Failure, Stuck, unlessStuck } from './failure.mjs';
+import { Failure, Missing, Stuck, unlessStuck } from './failure.mjs';
 
 export const CANDIDATES = ['google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser', '/snap/bin/chromium', '/opt/google/chrome/chrome'];
 const MB = 1024 * 1024, MIN_MEMORY = 600, MAX_MEMORY = 4096;
@@ -40,8 +40,12 @@ export function isSnap(file) {
   return basename(real) === 'snap' || real.startsWith('/snap/') || (statSync(real).size < 16384 && readFileSync(real, 'latin1').includes('/snap/bin/'));
 }
 
+// 是不是同样的几个文件：换过内容、多了少了都不一样。
+const stamp = files => JSON.stringify(files.map(file => [file, statSync(file).mtimeMs]));
+
 export class Launcher {
-  #coda; #settings; #snapProfile; #candidates; #last = Promise.resolve();
+  // `#failed`：上一次试开（自检或给人开）全都不行的 { error, files }，`files` 是当时那几个文件的 stamp；开成了就清空。
+  #coda; #settings; #snapProfile; #candidates; #last = Promise.resolve(); #failed = null;
   // 有浏览器没退干净时的那个错误：有了就再也不开。
   stuck = null;
 
@@ -73,7 +77,7 @@ export class Launcher {
     const { path } = this.#settings();
     if (path && !existsSync(path)) throw new Failure(503, 'browser_unavailable', `设置里填的浏览器不存在：${path}`);
     const files = path ? [path] : located(this.#candidates);
-    if (!files.length) throw new Failure(503, 'browser_unavailable', '这台机器没有装 Chrome 或 Chromium');
+    if (!files.length) throw new Missing();
     return files;
   }
   // 几个都不行时说哪个的原因：沙箱不可用的最说明问题。
@@ -81,11 +85,33 @@ export class Launcher {
     return new Failure(503, 'browser_unavailable', problems.find(each => each.includes('沙箱')) ?? problems[0]);
   }
 
+  // 不试开，照上一次试开的结论说：为什么没有能用的，一个都没有的是 Missing；能用的、现在这几个文件还没试过的是 null。
+  get problem() {
+    if (this.stuck) return this.stuck;
+    let files;
+    try { files = this.#files(); } catch (error) { return error; }
+    return this.#failed?.files === stamp(files) ? this.#failed.error : null;
+  }
+  // 试开现在的这几个，记下结论。
+  async #tried(run) {
+    const files = this.#files(), now = stamp(files);
+    try {
+      const done = await run(files);
+      this.#failed = null;
+      return done;
+    } catch (error) {
+      this.#failed = { error, files: now };
+      throw error;
+    }
+  }
   // 有没有能用的：没试过的各开一次就关，用完即删的资料目录。都不行就抛出原因。
   async check() {
     if (this.stuck) throw this.stuck;
+    return this.#tried(files => this.#checkEach(files));
+  }
+  async #checkEach(files) {
     const problems = [];
-    for (const file of this.#files()) {
+    for (const file of files) {
       const known = this.#known(file), profile = `${this.#profile(file)}-check`;
       if (known && !known.problem) return;
       if (known) { problems.push(known.problem); continue; }
@@ -97,9 +123,10 @@ export class Launcher {
   }
 
   // 开一个来用：先试没失败过的；以前失败的可能已经修好（如装了沙箱），最后也再试一次。
-  async open({ person, scale, zone }) {
+  async open(options) { return this.#tried(files => this.#openOne(files, options)); }
+  async #openOne(files, { person, scale, zone }) {
     const problems = [], failed = file => this.#known(file)?.problem ? 1 : 0;
-    for (const file of this.#files().toSorted((a, b) => failed(a) - failed(b))) {
+    for (const file of files.toSorted((a, b) => failed(a) - failed(b))) {
       try { return await this.#start(file, { profile: this.#profile(file, person), scale, zone }); } catch (error) { problems.push(error.message); }
     }
     throw this.stuck ?? this.#refused(problems);

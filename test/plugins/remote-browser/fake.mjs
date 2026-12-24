@@ -102,3 +102,21 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
   };
   return self;
 }
+
+// 假的浏览器程序，给启动那一段用。名字里带 lingering 的留下一个辅助进程，等测试写了 `log.go`（或目录删了）才退。
+export const PROGRAM = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.RB_LOG, process.argv.slice(1).join(' ') + '\\n');
+if (process.argv[1].includes('nosandbox')) { console.error('FATAL: No usable sandbox!'); process.exit(1); }
+const { Socket } = await import('node:net');
+if (process.argv[1].includes('lingering')) (await import('node:child_process')).spawn('sh', ['-c', 'while [ -e "$RB_LOG" ] && [ ! -e "$RB_LOG.go" ]; do sleep 0.02; done'], { stdio: 'ignore' }).unref();
+const out = new Socket({ fd: 4 });
+let rest = '';
+new Socket({ fd: 3 }).setEncoding('utf8').on('data', chunk => {
+  rest += chunk;
+  for (let end; (end = rest.indexOf('\\0')) !== -1; rest = rest.slice(end + 1)) {
+    const { id, method } = JSON.parse(rest.slice(0, end));
+    out.write(JSON.stringify({ id, result: { product: 'Fake/1', zone: process.env.TZ } }) + '\\0', () => { if (method === 'Browser.close') process.exit(0); });
+  }
+}).on('end', () => process.exit(0));
+`;

@@ -475,3 +475,46 @@ test('画面流一直开不了：几秒后盖住旧画面写明原因，点「�
   assert.equal(await page.over(), '');
   await page.close();
 });
+
+// 受控端换成假的：页面的每次请求都从 `answers` 拿回答，'POST /connect' 这样写；没写的不应答。
+const COMMAND = `sudo sh -c 'export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1; apt-get update && apt-get install -y curl && d=$(mktemp -d) && curl -fLo $d/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && apt-get install -y $d/chrome.deb; rm -rf "$d"; apt-get install -y fonts-noto-cjk'`;
+const without = async (install, { message = '这台机器没有装 Chrome 或 Chromium', ...options } = {}) => {
+  const page = await stage.view({ ...options, before: `window.asked = []; window.answers = ${JSON.stringify({ 'POST /connect': [503, { error: { code: 'browser_unavailable', message }, install }] })};
+    window.fetch = async (url, { method = 'GET' } = {}) => { const what = method + ' /' + url.split('/').at(-1).split('?')[0]; asked.push(what); const [status, body] = answers[what] ?? await new Promise(() => {}); return Response.json(body, { status }); };` });
+  await page.until('说明', 'document.querySelector("#over button, #over progress")');
+  return page;
+};
+const buttons = page => page.run('[...document.querySelectorAll("#over button")].map(each => each.textContent)');
+const says = page => page.run('[...document.querySelectorAll("#over b, #over p")].map(each => each.textContent)');
+const TITLE = 'dickda1 上没有可用的浏览器';
+
+test('没有浏览器：能装的点「安装浏览器」，下载时看得到百分比，装好自动去连；没装成能再试', { skip }, async () => {
+  const page = await without({ state: 'ready', name: 'Google Chrome', size: 1000 });
+  assert.deepEqual([await says(page), await buttons(page)], [[TITLE, '会装上 Google Chrome，没有中文字体的话也一起装，大约占用 1 GB 空间。'], ['安装浏览器', '重试']]);
+  await page.run('answers["POST /install"] = answers["GET /install"] = [200, { state: "running", step: "download", percent: 42 }]; 0');
+  await page.press('安装浏览器');
+  await page.until('百分比', 'document.getElementById("over").textContent.includes("正在下载 42%") && document.querySelector("#over progress").value === 42');
+  await page.run('answers["GET /install"] = [200, { state: "failed", reason: "没有下载完" }]; 0');
+  await page.until('没装成', 'document.getElementById("over").textContent.includes("没有下载完")');
+  assert.deepEqual(await buttons(page), ['重试安装']);
+  await page.run('answers["GET /install"] = [200, { state: "done" }]; delete answers["POST /connect"]; asked.length = 0; 0');
+  await page.press('重试安装');
+  await page.until('自动去连', 'asked.at(-1) === "POST /connect"');
+  await page.close();
+});
+
+test('没有浏览器又装不了：给命令，能复制，哪种屏幕都不横向撑开、按钮够得着；好友只有「重试」', { skip }, async () => {
+  for (const size of [{}, { width: 874, height: 402 }, { platform: 'mac', width: 700, height: 420 }]) {
+    const page = await without({ state: 'blocked', reason: '没有权限', command: COMMAND }, size);
+    assert.deepEqual([await says(page), await buttons(page), await page.run('document.querySelector("#over pre").textContent')], [[TITLE, '没有权限'], ['重试', '复制'], COMMAND]);
+    assert.equal(await page.run('(() => { const over = document.getElementById("over"); return over.scrollWidth <= over.clientWidth && [...over.querySelectorAll("*")].every(each => each.getBoundingClientRect().right <= innerWidth); })()'), true);
+    await page.run('document.querySelector("#over .choices").scrollIntoView(); 0');
+    await page.press('复制');
+    await page.until('复制了', 'said.copied.length === 1');
+    assert.deepEqual([await page.run('said.copied'), await buttons(page)], [[COMMAND], ['重试', '已复制']]);
+    await page.close();
+  }
+  const page = await without(undefined, { message: '请对方先安装浏览器' });
+  assert.deepEqual([await says(page), await buttons(page)], [[TITLE, '请对方先安装浏览器'], ['重试']]);
+  await page.close();
+});
