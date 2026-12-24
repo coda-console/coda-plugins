@@ -104,6 +104,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
       const html = readFileSync(VIEW, 'utf8').replace('coda-view://service/page', `/as/${view[1]}/service/page`);
       return response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html.replace('<head>', () => `<head>${inject(url.searchParams.get('platform'))}`));
     }
+    if (url.pathname === '/slow.png') return void setTimeout(() => response.writeHead(404).end(), 1500);
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
     const page = pages[url.pathname];
     // `{ bare }`：没有手机视口声明的电脑版网页，原样给。

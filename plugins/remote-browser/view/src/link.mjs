@@ -62,10 +62,11 @@ export class Link {
     const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
     if (response.status === 204) return null;
     const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
-    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by });
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by });
     return answer;
   }
   input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
+  ack(receipt) { return this.post(`ack?session=${this.#session}`, receipt, this.#run?.signal); }
   // 到时没有应答，或这次连接断了，都算没送到。
   act(body) {
     const late = new AbortController(), timer = setTimeout(() => late.abort(), ANSWER_WITHIN);

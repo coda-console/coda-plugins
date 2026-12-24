@@ -3,13 +3,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { event, frame, heartbeat } from '../../../plugins/remote-browser/lib/wire.mjs';
+import { AHEAD, Batches } from '../../../plugins/remote-browser/lib/batches.mjs';
+import { acked } from '../../../plugins/remote-browser/lib/events.mjs';
 import { build } from '../../../plugins/remote-browser/view/build.mjs';
 import { Keyboard, pieces, shortcut } from '../../../plugins/remote-browser/view/src/keys.mjs';
 import { ANSWER_WITHIN, delayOf, Link, SILENCE } from '../../../plugins/remote-browser/view/src/link.mjs';
-import { ACK_EVERY, Outbox, RETRY } from '../../../plugins/remote-browser/view/src/outbox.mjs';
-import { dialogOf, pickable } from '../../../plugins/remote-browser/view/src/panels.mjs';
+import { Lately, Meter } from '../../../plugins/remote-browser/view/src/meter.mjs';
+import { AHEAD as WINDOW, Outbox, PACE, RETRY } from '../../../plugins/remote-browser/view/src/outbox.mjs';
+import { dialogOf, pickable, speedOf } from '../../../plugins/remote-browser/view/src/panels.mjs';
 import { Latest, scaleOf, toPage } from '../../../plugins/remote-browser/view/src/picture.mjs';
 import { Mouse, Touch } from '../../../plugins/remote-browser/view/src/pointer.mjs';
+import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
 import { modeOf, Typing } from '../../../plugins/remote-browser/view/src/typing.mjs';
 import { decoder } from '../../../plugins/remote-browser/view/src/wire.mjs';
 
@@ -22,97 +26,264 @@ test('browser.html 是源码拼出来的那一份', async () => {
 });
 
 test('解码：怎么切都一样', () => {
-  const jpeg = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 256)), bytes = Buffer.concat([heartbeat(), event({ type: 'taken', by: '我的 iPhone' }), frame(70_000, true, jpeg), frame(70_001, false, Buffer.from('x'))]);
+  const jpeg = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 256)), bytes = Buffer.concat([heartbeat(), event({ type: 'taken', by: '我的 iPhone' }), frame({ number: 70_000, still: true, first: 0, input: 0, browser: 0, quality: 85, scale: 'full', jpeg }), frame({ number: 70_001, still: false, first: 298, input: 300, browser: 700, quality: 45, scale: 0.75, jpeg: Buffer.from('x') })]);
   for (const size of [1, 3, 7, 1024, bytes.length]) {
     const take = decoder(), read = [];
     for (let at = 0; at < bytes.length; at += size) read.push(...take(new Uint8Array(bytes.subarray(at, at + size))));
     assert.deepEqual(read.map(each => each.type), [0, 1, 2, 2]);
     assert.equal(read[1].event.by, '我的 iPhone');
     assert.deepEqual([read[2].number, read[2].still, Buffer.compare(Buffer.from(read[2].jpeg), jpeg)], [70_000, true, 0]);
-    assert.deepEqual([read[3].number, read[3].still, read[3].jpeg.length], [70_001, false, 1]);
+    const { type, jpeg: small, ...rest } = read[3];
+    assert.deepEqual([small.length, rest], [1, { number: 70_001, still: false, first: 298, input: 300, browser: 700, quality: 45, scale: 0.75 }]);
   }
 });
 
-// —— 输入合并 ——
+// —— 输入与回执 ——
 function box({ gone = () => {} } = {}) {
-  const sent = [], waiting = [];
-  const outbox = new Outbox({ send: batch => { sent.push(structuredClone(batch)); return new Promise((resolve, reject) => waiting.push({ resolve, reject })); }, gone, clock: () => Date.now() });
+  const sent = [], waiting = [], trips = [], times = [];
+  const outbox = new Outbox({ send: batch => { sent.push(structuredClone(batch)); return new Promise((resolve, reject) => waiting.push({ resolve, reject })); }, gone, sent: (seq, given) => times.push([seq, given]), trip: ms => trips.push(ms), clock: () => Date.now() });
   outbox.start();
-  return { outbox, sent, answer: async problem => { const next = waiting.shift(); if (problem) next.reject(problem); else next.resolve(); await settle(); } };
+  return { outbox, sent, trips, times, answer: async (problem, at = 0) => { const [next] = waiting.splice(at, 1); if (problem) next.reject(problem); else next.resolve(); await settle(); } };
 }
 const move = x => ({ type: 'mouse', phase: 'move', x, y: 0 }), press = (phase, x = 0) => ({ type: 'mouse', phase, x, y: 0 }), text = value => ({ type: 'text', text: value });
+const wheel = dy => ({ type: 'wheel', x: 1, y: 1, dx: 0, dy });
 
-test('输入：同时一批在途；移动只留最后一个，滚轮相加，按下、抬起与字不丢不乱', async t => {
+test('输入：按键、点按、起落马上发，不等前面的；移动与滚轮在有在途的时候合并着发', async t => {
   timers(t);
   const { outbox, sent, answer } = box();
   outbox.push(move(1));
-  outbox.push(move(2), move(3), press('down', 3), move(4), move(5), press('up', 5), text('a'), text('b'), { type: 'wheel', x: 1, y: 1, dx: 0, dy: 5 }, { type: 'wheel', x: 2, y: 2, dx: 1, dy: 6 });
+  outbox.push(move(2), move(3));
+  outbox.push(move(4));
   assert.equal(sent.length, 1);
+  // 前面还没答，按下照样马上发，攒着的移动排在它前面。
+  outbox.push(press('down', 4));
+  outbox.push(text('a'));
+  assert.deepEqual(sent.map(each => [each.seq, each.events]), [[1, [move(1)]], [2, [move(4), press('down', 4)]], [3, [text('a')]]]);
+  outbox.push(wheel(5));
+  outbox.push(wheel(6));
+  assert.equal(sent.length, 3);
+  t.mock.timers.tick(PACE);
+  assert.deepEqual(sent[3], { seq: 4, events: [wheel(11)] });
+  // 在途的够多了，滚轮再等；答了一批就接着发。
+  outbox.push(wheel(1));
+  t.mock.timers.tick(PACE);
+  outbox.push(wheel(2));
+  assert.equal(sent.length, 4);
   await answer();
-  assert.equal(sent.length, 2);
-  assert.deepEqual(sent.map(each => each.seq), [1, 2]);
-  assert.deepEqual(sent[1].events, [move(3), press('down', 3), move(5), press('up', 5), text('a'), text('b'), { type: 'wheel', x: 2, y: 2, dx: 1, dy: 11 }]);
-  await answer();
-  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[4], { seq: 5, events: [wheel(3)] });
 });
 
-test('输入：按着不同修饰键的移动不合并，手指同理', async t => {
+test('输入：一起来的合并成一批，按下、抬起与字不丢不乱；不同修饰键的移动不合并，手指同理', async t => {
   timers(t);
-  const { outbox, sent, answer } = box(), touch = (phase, x) => ({ type: 'touch', phase, points: [{ id: 1, x, y: 0 }] });
-  outbox.push(text('先'));
+  const { outbox, sent } = box(), touch = (phase, x) => ({ type: 'touch', phase, points: [{ id: 1, x, y: 0 }] });
+  outbox.push(move(2), move(3), press('down', 3), move(4), move(5), press('up', 5), text('a'), text('b'), wheel(5), { ...wheel(6), dx: 1 });
+  assert.deepEqual(sent[0].events, [move(3), press('down', 3), move(5), press('up', 5), text('a'), text('b'), { ...wheel(11), dx: 1 }]);
   outbox.push(touch('start', 1), touch('move', 2), touch('move', 3), touch('end', 3), { ...move(1), modifiers: 2 }, move(2));
-  await answer();
   assert.deepEqual(sent[1].events, [touch('start', 1), touch('move', 3), touch('end', 3), { ...move(1), modifiers: 2 }, move(2)]);
 });
 
-test('确认：跟着输入走，空闲时单独发、不密于每秒约 10 次', async t => {
-  timers(t);
-  const { outbox, sent, answer } = box();
-  outbox.shown(1);
-  await answer();
-  for (let number = 2; number <= 6; number++) outbox.shown(number);
-  assert.equal(sent.length, 1);
-  t.mock.timers.tick(ACK_EVERY);
-  assert.deepEqual(sent[1], { seq: 2, ack: 6, events: [] });
-  await answer();
-  outbox.shown(7);
-  outbox.push(text('a'));
-  assert.deepEqual(sent[2], { seq: 3, ack: 7, events: [text('a')] });
-});
-
-test('输入没送到：同一批重发；序号对不上按受控端说的来；连接没了就停', async t => {
+test('输入没送到、离前面的太远没收：同一批照原号重发，后面的不等它；别的没做成就断开重连，不当作送到了', async t => {
   timers(t);
   let gone = 0;
-  const { outbox, sent, answer } = box({ gone: () => gone++ });
+  const { outbox, sent, trips, times, answer } = box({ gone: () => gone++ });
   outbox.push(text('a'));
-  await answer(new TypeError('Failed to fetch'));
   outbox.push(text('b'));
+  await answer(new TypeError('Failed to fetch'));
+  t.mock.timers.tick(20);
+  await answer();
+  assert.equal(sent.length, 2);
   t.mock.timers.tick(RETRY);
   await settle();
-  assert.deepEqual(sent[1], sent[0]);
-  await answer(failure('seq_stale', { expected: 2 }));
-  assert.deepEqual([sent[2].seq, sent[2].events], [2, [text('b')]]);
-  await answer(failure('seq_gap', { expected: 9 }));
-  assert.deepEqual([sent[3].seq, sent[3].events], [9, [text('b')]]);
-  t.mock.method(console, 'error', () => {});
-  await answer(failure('invalid_input'));
+  assert.deepEqual(sent[2], sent[0]);
+  t.mock.timers.tick(7);
+  await answer();
+  assert.deepEqual([trips, times.map(([seq]) => seq)], [[20, 7], [1, 2]]);
   outbox.push(text('c'));
-  assert.deepEqual([sent[4].seq, sent[4].events], [9, [text('c')]]);
-  await answer(failure('session_gone'));
-  assert.equal(gone, 1);
-  outbox.push(text('d'));
-  assert.equal(sent.length, 5);
-  outbox.start();
-  outbox.push(text('e'));
-  assert.deepEqual([sent[5].seq, sent[5].events], [1, [text('e')]]);
+  await answer(failure('seq_ahead'));
+  t.mock.timers.tick(RETRY);
+  await settle();
+  assert.deepEqual([sent[4], gone], [sent[3], 0]);
+  await answer();
+  t.mock.method(console, 'error', () => {});
+  for (const code of ['invalid_input', 'too_large', 'browser_error', 'session_gone']) {
+    const { length } = sent, was = gone;
+    outbox.push(text('d'));
+    await answer(failure(code));
+    assert.deepEqual([sent.length, gone], [length + 1, was + 1], code);
+    outbox.start();
+    outbox.push(text('e'));
+    assert.deepEqual([sent.at(-1).seq, sent.at(-1).events], [1, [text('e')]]);
+    await answer();
+  }
 });
 
-test('很长的一批分开发', async t => {
+test('输入：每个操作从做的那一刻算起，合并着等的也是；光挪鼠标的不算', async t => {
+  timers(t);
+  const { outbox, times } = box();
+  outbox.push(wheel(1));
+  t.mock.timers.tick(5);
+  outbox.push(wheel(2));
+  t.mock.timers.tick(5);
+  outbox.push(wheel(3));
+  t.mock.timers.tick(PACE);
+  outbox.push(move(1));
+  t.mock.timers.tick(PACE);
+  outbox.push({ ...move(2), buttons: 1 });
+  t.mock.timers.tick(PACE);
+  assert.deepEqual(times.map(([seq, given]) => [seq, given.map(at => at - 1_000_000)]), [[1, [0]], [2, [5, 10]], [3, []], [4, [10 + 2 * PACE]]]);
+});
+
+test('头一批迟迟没到、后面的一直在打：不发到受控端不肯收的地方去，字一个不少、顺序不变', async t => {
+  timers(t);
+  assert.equal(WINDOW, AHEAD);
+  let done = '', refused = 0, late = true, most = 0;
+  const batches = new Batches({ run: (seq, events) => { done += events.map(each => each.text).join(''); }, lost: () => assert.fail('不该缺') });
+  const outbox = new Outbox({ gone: () => assert.fail('不该断'), clock: () => Date.now(), async send({ seq, events }) {
+    if (late) most = Math.max(most, seq);
+    if (seq === 1) await new Promise(resolve => setTimeout(resolve, 2500));
+    if (seq === 1) late = false;
+    if (!batches.take(seq, structuredClone(events))) { refused++; throw failure('seq_ahead'); }
+  } });
+  outbox.start();
+  // 一个字按 20 毫秒打，头一批到之前打了一百多个。
+  const words = Array.from({ length: 150 }, (_, i) => String.fromCharCode(0x4e00 + i));
+  for (const word of words) { outbox.push(text(word)); t.mock.timers.tick(20); await settle(); }
+  for (let i = 0; i < 50; i++) { t.mock.timers.tick(20); await settle(); }
+  assert.deepEqual([done, refused, most], [words.join(''), 0, AHEAD]);
+});
+
+test('很长的一批分开发，在途的不超过八批', async t => {
   timers(t);
   const { outbox, sent, answer } = box();
-  outbox.push(...Array.from({ length: 1200 }, (_, i) => text(String(i))));
-  await answer(); await answer(); await answer();
-  assert.deepEqual(sent.map(each => each.events.length), [500, 500, 200]);
+  outbox.push(...Array.from({ length: 4600 }, (_, i) => text(String(i))));
+  assert.deepEqual(sent.map(each => each.events.length), Array(8).fill(500));
+  await answer(null, 3); await answer();
+  assert.deepEqual(sent.map(each => each.events.length), [...Array(9).fill(500), 100]);
+  assert.deepEqual(sent.flatMap(each => each.events).map(each => Number(each.text)), Array.from({ length: 4600 }, (_, i) => i));
+});
+
+test('打一长串字与拖动交错，路上乱序、丢失、重复：做出来的一样不差', async t => {
+  timers(t);
+  const done = [], batches = new Batches({ run: (seq, events) => done.push(...events), lost: () => assert.fail('不该缺') });
+  let chance = 7;
+  const random = () => (chance = chance * 48271 % 2147483647) / 2147483647;
+  const outbox = new Outbox({ gone() {}, clock: () => Date.now(), async send({ seq, events }) {
+    const after = ms => new Promise(resolve => setTimeout(resolve, ms));
+    await after(1 + random() * 80);
+    if (random() < 0.1) throw new TypeError('去的路上丢了');
+    batches.take(seq, structuredClone(events));
+    await after(random() * 40);
+    if (random() < 0.1) throw new TypeError('回来的路上丢了');
+  } });
+  outbox.start();
+  const words = Array.from({ length: 300 }, (_, i) => String.fromCharCode(0x4e00 + i));
+  for (const [i, word] of words.entries()) {
+    if (i % 50 === 10) outbox.push(press('down', i));
+    outbox.push(text(word), move(i));
+    if (i % 50 === 40) outbox.push(press('up', i));
+    t.mock.timers.tick(20);
+    await settle();
+  }
+  for (let i = 0; i < 300; i++) { t.mock.timers.tick(20); await settle(); }
+  assert.equal(done.filter(each => each.type === 'text').map(each => each.text).join(''), words.join(''));
+  assert.deepEqual(done.filter(each => ['down', 'up'].includes(each.phase)).map(each => [each.phase, each.x]), [0, 1, 2, 3, 4, 5].flatMap(i => [['down', i * 50 + 10], ['up', i * 50 + 40]]));
+  assert.equal(done.findLast(each => each.phase === 'move').x, 299);
+  // 按着的时候，移动没有跑到按下前面或抬起后面去。
+  assert.ok(done.every((each, i) => each.phase !== 'move' || !i || done.slice(0, i).findLast(was => was.phase === 'move')?.x === undefined || done.slice(0, i).findLast(was => was.phase === 'move').x <= each.x));
+});
+
+test('回执：画出一帧就说，同时一个在途，期间的合成最新的；带上收到以后过了多久', async t => {
+  timers(t);
+  const sent = [], waiting = [];
+  let gone = 0;
+  const receipts = new Receipts({ send: receipt => { sent.push(receipt); return new Promise((resolve, reject) => waiting.push({ resolve, reject })); }, gone: () => gone++, clock: () => Date.now() });
+  const see = (number, local, ...operations) => { receipts.got(number, Date.now()); t.mock.timers.tick(local); receipts.shown(number, { local, operations }); };
+  receipts.start();
+  see(1, 5);
+  assert.deepEqual(sent, [{ frame: 1, got: [[1, 5]], trip: undefined, operations: [], local: [5] }]);
+  see(2, 6, 40, 45);
+  receipts.got(3, Date.now());
+  see(4, 7);
+  assert.equal(sent.length, 1);
+  waiting.shift().resolve();
+  await settle();
+  assert.deepEqual(sent[1], { frame: 4, got: [[2, 13], [3, 7], [4, 7]], trip: 13, operations: [40, 45], local: [6, 7] });
+  // 没送到：和后来的一起再说。
+  waiting.shift().reject(new TypeError('Failed to fetch'));
+  await settle();
+  see(5, 1);
+  t.mock.timers.tick(RETRY);
+  await settle();
+  assert.deepEqual([sent[2].frame, sent[2].got.map(([number]) => number), sent[2].operations, sent[2].local], [5, [2, 3, 4, 5], [40, 45], [6, 7, 1]]);
+  waiting.shift().resolve();
+  await settle();
+  assert.equal(sent.length, 3);
+  see(6, 1);
+  waiting.shift().reject(failure('session_gone'));
+  await settle();
+  assert.equal(gone, 1);
+});
+
+test('实时数字：操作到画面用页面自己的时钟，按画面带回的输入序号对上；弹窗等人答的不算', () => {
+  let now = 1000;
+  const meter = new Meter(() => now), at = ms => { now = ms; };
+  meter.sent(1, [1000]);
+  meter.sent(2, []);
+  meter.sent(3, [1010, 1020]);
+  meter.sent(4, [1030]);
+  meter.got(200_000);
+  at(1060);
+  assert.deepEqual(meter.drew({ at: 1052, first: 2, input: 3, browser: 20, quality: 60, scale: 1 }), { local: 8, operations: [50, 40] });
+  assert.deepEqual(meter.drew({ at: 1059, first: 1, input: 1, browser: 20, quality: 60, scale: 1 }), { local: 1, operations: [] });
+  assert.deepEqual(meter.drew({ at: 1060, first: 0, input: 0, browser: 0, quality: 45, scale: 0.5 }).operations, []);
+  meter.add('trip', 4);
+  assert.deepEqual(meter.numbers, { operation: 50, trip: 4, browser: 20, local: 1, fps: 3, bytes: 200_000, quality: 45, scale: 0.5 });
+  meter.sent(5, [1100]);
+  meter.forget();
+  at(9000);
+  assert.deepEqual(meter.drew({ at: 9000, first: 4, input: 5, browser: 20, quality: 45, scale: 0.5 }).operations, []);
+  assert.deepEqual([meter.numbers.fps, meter.numbers.bytes], [1, 0]);
+  assert.deepEqual(speedOf(meter.numbers), [['操作到画面', '50 毫秒'], ['网络往返', '4 毫秒'], ['浏览器出图', '20 毫秒'], ['本机显示', '1 毫秒'], ['画面', '每秒 1 帧，0 KB'], ['当前画质', '45，0.5 倍']]);
+  meter.reset();
+  assert.deepEqual(speedOf(meter.numbers).map(([, value]) => value), ['—', '—', '—', '—', '每秒 0 帧，0 KB', '—']);
+});
+
+test('一秒内的样本：一添新的就扔掉过了的，不等人来看', () => {
+  const lately = new Lately();
+  for (let at = 0; at <= 60_000; at += 10) { lately.add(at, at); assert.ok(lately.kept <= 100, `${at} 毫秒时攒了 ${lately.kept} 个`); }
+  assert.deepEqual([lately.at(60_500).length, lately.at(61_000).length], [50, 0]);
+});
+
+test('501 次滚轮合成一批：回执带最近的 200 个，受控端照收', () => {
+  let now = 0;
+  const told = [], sent = [], meter = new Meter(() => now);
+  const outbox = new Outbox({ send: batch => { sent.push(batch); return new Promise(() => {}); }, gone() {}, sent: (seq, times) => meter.sent(seq, times), clock: () => now });
+  const receipts = new Receipts({ send: async receipt => { told.push(receipt); }, gone() {}, clock: () => now });
+  outbox.start();
+  receipts.start();
+  outbox.push(text('先'));
+  for (let i = 0; i < 501; i++) outbox.push(wheel(1));
+  now = 1000;
+  outbox.push(wheel(0));
+  assert.deepEqual([sent.length, sent[1].events.length, sent[1].events[0].dy], [2, 1, 501]);
+  receipts.got(1, now);
+  receipts.shown(1, meter.drew({ at: now, first: 2, input: 2, browser: 5, quality: 60, scale: 1 }));
+  const { got, operations } = acked(JSON.parse(JSON.stringify(told[0])), 1);
+  assert.deepEqual([got, operations.length, operations.at(-1)], [[[1, 0]], 200, 0]);
+});
+
+test('501 次输入拆成两批：各带各的时刻，分别结算出 500 与 1', async t => {
+  timers(t);
+  const meter = new Meter(() => Date.now()), sent = [];
+  const outbox = new Outbox({ send: batch => { sent.push(batch); return new Promise(() => {}); }, gone() {}, sent: (seq, times) => meter.sent(seq, times), clock: () => Date.now() });
+  outbox.start();
+  outbox.push(...Array.from({ length: 501 }, () => text('字')));
+  assert.deepEqual(sent.map(each => each.events.length), [500, 1]);
+  const settled = seq => meter.drew({ at: Date.now(), first: seq, input: seq, browser: 1, quality: 60, scale: 1 }).operations;
+  t.mock.timers.tick(40);
+  assert.deepEqual(settled(1), Array(500).fill(40));
+  t.mock.timers.tick(10);
+  assert.deepEqual(settled(2), [50]);
 });
 
 // —— 画面与坐标 ——
@@ -130,6 +301,27 @@ test('解码不堆积：正在解时只留最新一张，坏的跳过', async ()
   waiting.shift().resolve();
   await settle();
   assert.deepEqual(drawn, [1]);
+});
+
+test('解码时被顶掉的那几张带着的操作，由画出来的那张交代，按画出来的时刻算', async () => {
+  let now = 0;
+  const meter = new Meter(() => now), waiting = [], told = [];
+  const latest = new Latest({ decode: () => new Promise(resolve => waiting.push(() => resolve({ close() {} }))), draw: (_, frame) => told.push([frame.number, meter.drew(frame)]) });
+  const come = (number, first, input, browser) => latest.push({ number, first, input, browser, at: now, quality: 60, scale: 1 });
+  for (const seq of [1, 2, 3]) meter.sent(seq, [seq * 10]);
+  now = 100;
+  come(1, 0, 0, 0);
+  come(2, 1, 2, 30);
+  come(3, 3, 3, 40);
+  come(4, 0, 0, 0);
+  now = 130;
+  waiting.shift()();
+  await settle();
+  now = 150;
+  waiting.shift()();
+  await settle();
+  assert.deepEqual(told, [[1, { local: 30, operations: [] }], [4, { local: 50, operations: [140, 130, 120] }]]);
+  assert.equal(meter.middle('browser'), 40);
 });
 
 test('坐标：一比一；电脑版缩到屏幕宽；出了画面按在边上', () => {

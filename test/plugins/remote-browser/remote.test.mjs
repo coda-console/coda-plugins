@@ -116,7 +116,8 @@ test('改视口：改一次说一次；旧视口的帧不给', async t => {
   for (let i = 0; i < 2; i++) await page.act({ action: 'viewport', viewport: view });
   await tick();
   assert.equal(page.events('viewport').length, told + 2);
-  await page.input([{ type: 'text', text: 'a' }], page.frames().at(-1).number);
+  await page.ack(page.frames().at(-1).number);
+  await page.input([{ type: 'text', text: 'a' }]);
   chrome.frame('旧', 's-t1', VIEWPORT);
   chrome.frame('新');
   await tick();
@@ -208,7 +209,8 @@ test('浏览器自己退出：告诉页面，不自动重启，再连重新打�
 });
 
 test('标签页记不下来：显式关闭、闲置到点、崩溃都照常做完，还能重连', async t => {
-  const log = t.mock.method(console, 'error', () => {});
+  const problems = [];
+  t.mock.method(console, 'error', line => { if (!line.startsWith('{')) problems.push(line); });
   const { remote, chromes } = setup(t, { save() { throw new Error('磁盘满了'); } });
   const ways = [page => page.act({ action: 'close' }), page => { page.leave(); t.mock.timers.tick(10 * 60_000); }, (_page, chrome) => chrome.exit()];
   for (const [index, way] of ways.entries()) {
@@ -218,8 +220,8 @@ test('标签页记不下来：显式关闭、闲置到点、崩溃都照常做�
     assert.equal(chromes.length, index + 1);
     await way(page, chromes[index]);
     await tick();
-    assert.deepEqual([page.ended, remote.status.state, log.mock.callCount()], [true, 'free', index + 1]);
-    assert.match(log.mock.calls[index].arguments[0], /磁盘满了/);
+    assert.deepEqual([page.ended, remote.status.state, problems.length], [true, 'free', index + 1]);
+    assert.match(problems[index], /磁盘满了/);
   }
   assert.deepEqual(chromes.map(chrome => chrome.closed), [1, 1, 0]);
   assert.equal((await client(remote).connect()).status, 200);
@@ -235,23 +237,183 @@ test('关闭与清除数据', async t => {
   assert.equal(remote.status.state, 'free');
 });
 
-test('seq 须一批接一批；不对的整批不做', async t => {
+const written = chrome => chrome.of('Input.insertText').map(each => each.params.text).join('');
+const say = (page, seq, ...words) => page.ask(`/input?session=${page.session}`, { seq, events: words.map(text => ({ type: 'text', text })) });
+
+test('输入乱序到、重复到：按 seq 一批接一批地做，每批只做一次；在途时别的事不等它', async t => {
   const { page, chrome } = await opened(t);
-  const events = [{ type: 'text', text: '你' }], send = body => page.ask(`/input?session=${page.session}`, body);
-  assert.equal((await send({ seq: 1, events })).status, 204);
-  assert.deepEqual((await send({ seq: 1, events })).body, { error: { code: 'seq_stale', message: '这一批已经收过了' }, expected: 2 });
-  const gap = await send({ seq: 3, events });
-  assert.deepEqual([gap.status, gap.body.error.code, gap.body.expected], [409, 'seq_gap', 2]);
-  assert.equal((await send({ seq: 2, events: [...events, { type: 'teleport' }] })).body.error.code, 'unknown_event');
-  assert.equal((await send({ seq: 2, events: [...events, { type: 'mouse', phase: 'down', x: 'a', y: 1 }] })).body.error.code, 'invalid_input');
-  assert.equal((await send({ seq: 2, ack: 999, events })).body.error.code, 'invalid_input');
+  assert.equal((await say(page, 3, '丙')).status, 204);
+  assert.equal((await say(page, 2, '乙', '二')).status, 204);
+  assert.equal((await say(page, 3, '丙')).status, 204);
   await tick();
-  assert.equal(chrome.of('Input.insertText').length, 1);
-  assert.equal((await send({ seq: 2, events })).status, 204);
-  const large = await send({ seq: 3, events: [{ type: 'text', text: 'x'.repeat(600 * 1024) }] });
+  assert.equal(written(chrome), '');
+  assert.equal((await say(page, 1, '甲')).status, 204);
+  assert.equal((await say(page, 1, '甲')).status, 204);
+  assert.equal((await say(page, 4, '丁')).status, 204);
+  await tick();
+  assert.equal(written(chrome), '甲乙二丙丁');
+  t.mock.timers.tick(5000);
+  await tick();
+  assert.equal(page.ended, false, '补齐了就不再等');
+});
+
+test('输入中间缺一批：短暂等它，等不到就结束这次连接，后面的不做', async t => {
+  const { remote, page, chrome } = await opened(t);
+  await say(page, 1, '甲');
+  await say(page, 3, '丙');
+  t.mock.timers.tick(2500);
+  await tick();
+  assert.equal(page.ended, false);
+  await say(page, 4, '丁');
+  t.mock.timers.tick(500);
+  await tick();
+  assert.equal(page.ended, true);
+  assert.equal(written(chrome), '甲');
+  assert.equal(remote.status.state, 'detached');
+  assert.equal((await say(page, 2, '乙')).body.error.code, 'session_gone');
+});
+
+test('离前面太远的不收，也说清没收；前面的到了，再发来就照做', async t => {
+  const { page, chrome } = await opened(t);
+  for (let seq = 2; seq <= 64; seq++) assert.equal((await say(page, seq, '字')).status, 204);
+  const far = await say(page, 65, '末');
+  assert.deepEqual([far.status, far.body.error.code], [409, 'seq_ahead']);
+  await say(page, 1, '头');
+  assert.equal((await say(page, 65, '末')).status, 204);
+  await tick();
+  assert.equal(written(chrome), `头${'字'.repeat(63)}末`);
+});
+
+test('画面带上的操作：拍的时候已经做完的才算；滚轮应答以后，网页还要再过一会儿才画上', async t => {
+  const { page, chrome } = await opened(t), marks = () => page.frames().at(-1);
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  const come = async (name, taken) => { chrome.frame(name, undefined, undefined, taken); await tick(); await page.ack(marks().number); };
+  await page.input([{ type: 'text', text: '甲' }]);
+  await tick();
+  await come('早', Date.now() - 1);
+  assert.deepEqual([marks().first, marks().input], [0, 0]);
+  await come('到', Date.now());
+  assert.deepEqual([marks().first, marks().input], [1, 1]);
+  await page.input([{ type: 'wheel', x: 1, y: 1, dx: 0, dy: 9 }]);
+  await tick();
+  await come('滚轮早', Date.now() + 11);
+  assert.deepEqual([marks().first, marks().input], [0, 0]);
+  await come('滚轮到', Date.now() + 12);
+  assert.deepEqual([marks().first, marks().input], [2, 2]);
+});
+
+test('不对的那批整批不做，后面的也不跳过去做；回执只认发出过的帧', async t => {
+  const { page, chrome } = await opened(t), send = (seq, ...events) => page.ask(`/input?session=${page.session}`, { seq, events: [{ type: 'text', text: '错' }, ...events] });
+  await say(page, 1, '对');
+  assert.equal((await send(2, { type: 'teleport' })).body.error.code, 'unknown_event');
+  assert.equal((await send(2, { type: 'mouse', phase: 'down', x: 'a', y: 1 })).body.error.code, 'invalid_input');
+  for (const seq of [0, 1.5, 'x']) assert.equal((await send(seq)).body.error.code, 'invalid_input');
+  await say(page, 3, '后面的');
+  await tick();
+  assert.equal(written(chrome), '对');
+  assert.equal((await page.ack(1, { trip: 5, operations: [30], local: [3] })).status, 204);
+  for (const more of [{ frame: 999 }, { got: [[1]] }, { got: 1 }, { trip: -1 }]) assert.equal((await page.ack(1, more)).body.error.code, 'invalid_input');
+  const large = await send(4, { type: 'text', text: 'x'.repeat(600 * 1024) });
   assert.deepEqual([large.status, large.body.error.code], [413, 'too_large']);
   assert.equal((await page.act({ action: 'dance' })).body.error.code, 'unknown_action');
   assert.equal((await page.ask('/nowhere', {})).status, 404);
+});
+
+test('回执里的样本超限或不对：只丢样本，帧到了照样算数', async t => {
+  const { page, chrome } = await opened(t), lines = [];
+  t.mock.method(console, 'error', line => lines.push(line));
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  for (const [i, more] of [{ operations: Array(501).fill(9) }, { operations: [9, 'x'] }, { operations: 9, local: undefined }, { operations: [7], local: [-1] }].entries()) {
+    await page.input([{ type: 'text', text: '字' }]);
+    await tick();
+    // 一帧大到路上只放得下它：下一帧发得出来，就是这次回执收下了。
+    chrome.frame(`${i}`.repeat(300_000));
+    await tick();
+    const { number } = page.frames().at(-1);
+    chrome.frame(`${i}后`.repeat(100_000));
+    await tick();
+    assert.equal(page.frames().at(-1).number, number);
+    t.mock.timers.tick(100);
+    assert.equal((await page.ack(number, more)).status, 204);
+    await tick();
+    assert.equal(page.frames().at(-1).number, number + 1);
+    t.mock.timers.tick(100);
+    await page.ack(number + 1);
+  }
+  page.leave();
+  await tick();
+  const { operation, local } = JSON.parse(lines.find(line => line.startsWith('{')));
+  assert.deepEqual([operation, local], [{ p50: 7, p95: 7 }, { p50: null, p95: null }]);
+});
+
+test('连接结束在日志写一行数字：字段齐全，没有网址、标题、文字与设备名', async t => {
+  const { remote, chromes } = setup(t), lines = [];
+  t.mock.method(console, 'error', line => lines.push(line));
+  const page = client(remote, PHONE);
+  await page.connect({ width: 1600, height: 1000, dpr: 2, mobile: false });
+  await page.view();
+  const [chrome] = chromes;
+  await page.ack(1, { trip: 12 });
+  await page.act({ action: 'goto', url: 'https://secret.example/path' });
+  chrome.emit('Page.frameStartedLoading', { frameId: 't1' }, 's-t1');
+  await tick();
+  t.mock.timers.tick(800);
+  chrome.emit('Page.frameStoppedLoading', { frameId: 't1' }, 's-t1');
+  await tick();
+  for (let i = 0; i < 4; i++) {
+    await page.input([{ type: 'text', text: '私密的字' }]);
+    await tick();
+    t.mock.timers.tick(20);
+    chrome.frame(`帧${i}`);
+    await tick();
+    t.mock.timers.tick(20);
+    await page.ack(page.frames().at(-1).number, { trip: 10 + i, operations: [40 + i], local: [6] });
+  }
+  t.mock.timers.tick(2000);
+  await tick();
+  page.leave();
+  await tick();
+  const told = lines.filter(line => line.startsWith('{'));
+  assert.equal(told.length, 1);
+  assert.doesNotMatch(told[0], /\n|https?:|secret|example|私密|iPhone|d-1/);
+  const { sent, bytes, seconds, ...rest } = JSON.parse(told[0]);
+  assert.ok(sent >= 5 && bytes > 0 && seconds === 3, told[0]);
+  assert.deepEqual(rest, { event: 'remote-browser.session', end: 'left', width: 1600, height: 1000, dpr: 2, device: 'mac', quality: 'auto',
+    operation: { p50: 41, p95: 43 }, trip: { p50: 12, p95: 13 }, browser: { p50: 20, p95: 20 }, local: { p50: 6, p95: 6 }, gap: { p50: 40, p95: 40 },
+    fps: 25, dropped: 0, levels: rest.levels, stall: rest.stall, load: 800 });
+  assert.deepEqual(Object.keys(rest.levels).sort(), ['60@1', '85@full']);
+});
+
+test('被接管、浏览器退出、关闭、插件停下：日志各写一行怎么结束的；停下后定时器都清掉', async t => {
+  const { remote, chromes } = setup(t), lines = [], ends = () => lines.filter(line => line.startsWith('{')).map(line => JSON.parse(line).end);
+  t.mock.method(console, 'error', line => lines.push(line));
+  // 还没到点、也没清掉的定时器。
+  const pending = new Set();
+  for (const name of ['setTimeout', 'setInterval']) {
+    const set = globalThis[name];
+    t.mock.method(globalThis, name, (run, ms) => { const timer = set(() => { if (name === 'setTimeout') pending.delete(timer); run(); }, ms); pending.add(timer); return timer; });
+  }
+  for (const name of ['clearTimeout', 'clearInterval']) {
+    const clear = globalThis[name];
+    t.mock.method(globalThis, name, timer => { pending.delete(timer); clear(timer); });
+  }
+  // 插件停下走的是 `remote.close()`；停下时心跳、补清晰图、缺着的那批输入都正在等。
+  const stop = async page => {
+    await say(page, 2, '乙');
+    chromes.at(-1).frame('动');
+    await tick();
+    assert.equal(pending.size, 3);
+    await remote.close();
+    assert.equal(pending.size, 0);
+  };
+  for (const end of [() => {}, () => chromes[0].exit(), page => page.act({ action: 'close' }), stop]) {
+    const page = client(remote);
+    await page.connect();
+    await page.view();
+    await end(page);
+    await tick();
+  }
+  assert.deepEqual(ends(), ['taken', 'crashed', 'closed', 'closed']);
 });
 
 test('触摸：还有手指在屏幕上时，抬起一根写成移动', async t => {

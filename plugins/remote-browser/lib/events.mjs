@@ -30,6 +30,17 @@ export function checked(events) {
   });
 }
 
+// POST /ack：画到第几帧（`sent` 是发出过的最后一帧），和页面量到的各项毫秒数。
+export function acked({ frame, got, trip, operations, local }, sent) {
+  const frameOf = value => { if (!Number.isInteger(value) || value < 0 || value > sent) throw invalid('帧号须是发出过的'); return value; };
+  const span = (value, name) => { if (number(value, name) < 0) throw invalid(`${name} 不能是负的`); return value; };
+  const list = (value, name) => { if (!Array.isArray(value) || value.length > 500) throw invalid(`${name} 须是至多 500 项的数组`); return value; };
+  // 样本只写进日志，超限或不对就不要，不耽误前面几项。
+  const samples = value => Array.isArray(value) && value.length <= 500 && value.every(ms => Number.isFinite(ms) && ms >= 0) ? value : [];
+  return { frame: frameOf(frame), got: list(got, 'got').map(each => [frameOf(each?.[0]), span(each[1], 'got')]), trip: trip === undefined ? undefined : span(trip, 'trip'),
+    operations: samples(operations), local: samples(local) };
+}
+
 export function viewport(value) {
   const size = (side, name) => { if (!Number.isInteger(side) || side < 100 || side > 4096) throw invalid(`viewport.${name} 须是 100 到 4096 的整数`); return side; };
   const dpr = number(value?.dpr, 'viewport.dpr');

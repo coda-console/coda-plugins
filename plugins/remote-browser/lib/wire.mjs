@@ -1,4 +1,4 @@
-// GET /view 的消息：[u8 类型][u32be 长度][正文]。画面的正文是 [u32be 帧号][u8 是否清晰图][JPEG]。
+// GET /view 的消息：[u8 类型][u32be 长度][正文]。画面的正文是 [u32be 帧号][u8 是否清晰图][u32be 头一批输入][u32be 最后一批输入][u16be 出图毫秒][u8 质量][u8 大小][JPEG]。
 export const HEARTBEAT = 0, EVENT = 1, FRAME = 2;
 
 export function message(type, ...parts) {
@@ -9,10 +9,16 @@ export function message(type, ...parts) {
 }
 export const heartbeat = () => message(HEARTBEAT);
 export const event = value => message(EVENT, Buffer.from(JSON.stringify(value)));
-export function frame(number, still, jpeg) {
-  const head = Buffer.alloc(5);
+// 这一帧头一次带上第 `first` 到 `input` 批输入的效果，没有都是 0；`browser`：从开始做到 Chrome 出这一帧多久，几批的取平均。`scale` 是网页大小的几倍，全尺寸写成 0。
+export function frame({ number, still, first, input, browser, quality, scale, jpeg }) {
+  const head = Buffer.alloc(17);
   head.writeUInt32BE(number);
   head[4] = still ? 1 : 0;
+  head.writeUInt32BE(first, 5);
+  head.writeUInt32BE(input, 9);
+  head.writeUInt16BE(Math.min(browser, 65535), 13);
+  head[15] = quality;
+  head[16] = scale === 'full' ? 0 : scale * 100;
   return message(FRAME, head, jpeg);
 }
 
@@ -26,7 +32,7 @@ export function decoder() {
       const type = rest[0], body = rest.subarray(5, 5 + rest.readUInt32BE(1));
       rest = rest.subarray(5 + body.length);
       messages.push(type === EVENT ? { type, event: JSON.parse(body.toString()) }
-        : type === FRAME ? { type, number: body.readUInt32BE(0), still: body[4] === 1, jpeg: body.subarray(5) } : { type });
+        : type === FRAME ? { type, number: body.readUInt32BE(0), still: body[4] === 1, first: body.readUInt32BE(5), input: body.readUInt32BE(9), jpeg: body.subarray(17) } : { type });
     }
     return messages;
   };
