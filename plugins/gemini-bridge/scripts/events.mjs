@@ -12,7 +12,8 @@ const dom = object({ model: text, temporary: flag, generating: flag, latest: num
 const state = object({ paired: flag, generating: flag, status: text, done: flag, failed: flag });
 const network = object({ status: text, reason: text, requests: number, via: text, http: number, errorCode: number,
   cid: text, rid: text, rcid: text, candidates: number, completed: flag, end: text, bytes: number, ms: number,
-  truncated: flag, text, thoughts: text, fragment: text });
+  truncated: flag, text, thoughts: text, fragment: text,
+  transport: text, claim: object({ subscription: text, turn: text }), frames: text });
 const delivery = object({ source: text, reason: text, detail: text });
 const buttons = list(object({ label: text, testId: text, popup: text, enabled: flag, matched: flag, within: text }));
 const scene = { version: text, answer: text, network, dom, delivery, uploads: number };

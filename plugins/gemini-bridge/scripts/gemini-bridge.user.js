@@ -190,8 +190,136 @@
     };
   }
 
+  // executeGraphqlStream 的下行解析器，接口与 streamParser 相同，同样独立。协议依据 2026-12 真实页面采样，见测试夹具。
+  // claim 是本轮 start 的订阅编号和客户端轮次编号。WebChannel 帧 → 本订阅的事件 → GraphQL 结果 → 选中的候选。
+  function graphqlParser(maxSize, claim) {
+    const maxFragment = 2048;
+    // 每帧是累计全文快照，只留选中候选的最新一份。
+    const result = { candidates: new Map() };
+    // final：最新快照里已标完成的候选编号。sealed：生成阶段已标完成的候选编号。ended：随后整轮以同一候选进入 COMPLETED。
+    let buffer = '', size = 0, lastId = -1, final, sealed, ended = false, complete = false;
+
+    function broken(issue, raw) {
+      result.issue = issue;
+      result.fragment = raw.slice(0, maxFragment);
+      buffer = '';
+    }
+    const hollow = value => value == null || value === '' || (typeof value === 'object' &&
+      Object.entries(value).every(([key, item]) => key === '__typename' || hollow(item)));
+    const filled = value => Object.keys(value ?? {}).filter(key => key !== '__typename' && !hollow(value[key]));
+    // 真实普通回答里出现过的字段。其他字段有值就不算纯文本，只记字段名。
+    const plain = ['responseId', 'textResponse', 'markdownResponse', 'completeness', 'thoughts', 'structuredThought', 'detectedLanguage'];
+    function richFields(item, text) {
+      const found = filled(item).filter(key => !plain.includes(key))
+        .flatMap(key => key === 'attachments' ? filled(item[key]).map(name => key + '.' + name) : key);
+      if (/:\/\/googleusercontent\.com\/|\[cite(?:_start)?\]|\[cite:/.test(text)) found.unshift('text');
+      return found.join('; ').slice(0, maxFragment);
+    }
+
+    // 以下两个函数返回未识别的位置。
+    function readResponse(response) {
+      const { modelResponses, selectedResponseId: id, finalResponse } = response;
+      // 刚分派时还没有候选。
+      if (!modelResponses?.length && !finalResponse) return;
+      const item = id && modelResponses?.find?.(item => item?.responseId === id);
+      if (!item) return 'candidate_mismatch';
+      const display = item.textResponse?.text;
+      const text = (display || item.markdownResponse) ?? display ?? undefined;
+      if (text !== undefined && typeof text !== 'string') return 'candidate';
+      const rich = richFields(item, text) || result.candidates.get(id)?.rich;
+      result.candidates = new Map([[id, { text, completed: false, ...(rich && { rich }) }]]);
+      final = finalResponse === true && item.completeness?.state === 'STATE_COMPLETE' && text !== undefined ? id : undefined;
+    }
+    function readEvent({ payloadJson }) {
+      let payload;
+      try { payload = JSON.parse(payloadJson); }
+      catch { return 'payload'; }
+      if (payload?.errors?.length) result.failure ??= 'graphql_errors';
+      const generate = payload?.data?.generate;
+      if (!generate) return result.failure ? undefined : 'payload';
+      const { error, phase, clientTurnId, turn } = generate;
+      // 订阅编号对上后，再核对一次轮次。报错的结果可能不带轮次编号。
+      if (clientTurnId !== claim.turn && !(error && clientTurnId == null)) {
+        result.foreign = 'other_turn';
+        return;
+      }
+      if (error) result.failure ??= 'generate_error';
+      if (['FAILED', 'STOPPED'].includes(phase) || turn?.response?.responseFailed || turn?.response?.responseAborted)
+        result.failure ??= 'response_failed';
+      for (const [key, id] of [['cid', generate.conversationId], ['rid', generate.requestId]]) {
+        if (!id) continue;
+        result[key] ??= id;
+        if (result[key] !== id) result.mixed = true;
+      }
+      const issue = turn?.response && readResponse(turn.response);
+      if (issue) return issue;
+      if (phase === 'STREAMING') sealed = final;
+      ended = phase === 'COMPLETED' && !!final && final === sealed;
+    }
+
+    function drain() {
+      while (!result.issue && !complete) {
+        const length = /^(\d{1,9})\n/.exec(buffer)?.[1];
+        if (!length) {
+          if (buffer && !/^\d{1,9}$/.test(buffer)) broken('length', buffer);
+          return;
+        }
+        // 长度按 UTF-16 码元计，从换行之后算起。
+        const start = length.length + 1, end = start + Number(length);
+        if (buffer.length < end) return;
+        const raw = buffer.slice(start, end);
+        buffer = buffer.slice(end);
+        let parts;
+        try { parts = JSON.parse(raw); }
+        catch { return broken('frame', raw); }
+        if (!Array.isArray(parts)) return broken('frame', raw);
+        for (const part of parts) {
+          if (!Array.isArray(part) || !Array.isArray(part[1])) return broken('part', raw);
+          // 下行重连后可能重发已收到的数组。
+          if (part[0] <= lastId) continue;
+          lastId = part[0];
+          for (const message of part[1]) {
+            if (message?.subscriptionId !== claim.subscription) continue;
+            const issue = message.event ? readEvent(message.event) : message.complete ? undefined : 'event';
+            if (issue) return broken(issue, raw);
+            if (!message.complete) continue;
+            complete = true;
+            for (const item of result.candidates.values()) item.completed = ended;
+          }
+        }
+      }
+    }
+
+    return {
+      result,
+      // 换了一条下行请求，从新的帧边界读起。
+      restart() {
+        buffer = '';
+        result.cut = undefined;
+      },
+      // 返回 false 表示不必再送。
+      push(chunk) {
+        size += chunk.length;
+        if (size > maxSize) result.truncated = true;
+        else if (!result.issue) {
+          buffer += chunk;
+          drain();
+        }
+        return !result.truncated && !result.issue && !complete;
+      },
+      complete: () => complete,
+      // 订阅结束前下行就断开时调用。
+      finish() {
+        if (result.truncated || result.issue || !buffer) return;
+        result.cut = true;
+        result.fragment = buffer.slice(0, maxFragment);
+      },
+    };
+  }
+
   // 页面探针。只用传入的页面窗口和 report，不接触 GM 权限、配对凭据和本机请求。
-  // 仅在武装期间旁读同源 POST StreamGenerate 的响应，任何异常就地吞掉，网页的调用原样保留。
+  // 仅在武装期间旁读同源 POST StreamGenerate 的响应，以及 executeGraphqlStream 上本轮 start 所在通道的下行 GET。
+  // 任何异常就地吞掉，网页的调用原样保留。
   // report 收下消息后返回 true，返回其他值就取消这条观察支路。
   function installProbe(page, maxTime, report) {
     // 在页面框架改写之前取原函数，观察用的回调和计时不进入框架的任务统计。
@@ -206,6 +334,8 @@
     const readHref = getter(page.URL, 'href');
     const requestURL = getter(page.Request, 'url'), requestMethod = getter(page.Request, 'method');
     const opened = new WeakMap();
+    // 网页在点击发送前就打开下行。未武装时只记住各通道在途的那一条，不读内容。
+    const downlinks = new Map();
     let armed, current;
 
     // 参数里可能有网页自己的 getter 或 toString，原生调用已读过一次，这里不能再触发。
@@ -222,13 +352,27 @@
       return native(requestMethod, input);
     }
     const isPost = method => typeof method === 'string' && /^post$/i.test(method);
-    // 只区分生成和上传两种请求。上传发往 Google 的其他域名，只计次数。
-    function kindOf(input) {
+    // 只认两种生成接口和上传。上传发往 Google 的其他域名，只计次数。
+    function identify(input) {
       const url = typeof input === 'string' ? input : native(readHref, input) ?? native(requestURL, input);
-      if (!/StreamGenerate|\/upload/.test(url)) return;
-      const { origin, pathname } = new URL(url, page.document.baseURI);
-      if (origin === page.location.origin && pathname.endsWith('/StreamGenerate')) return 'generation';
-      if (/\/upload(?:\/|$)/.test(pathname)) return 'upload';
+      if (!/StreamGenerate|\/upload|\/executeGraphqlStream/.test(url)) return {};
+      const { origin, pathname, searchParams } = new URL(url, page.document.baseURI);
+      if (origin === page.location.origin && pathname.endsWith('/StreamGenerate')) return { kind: 'generation' };
+      if (origin === 'https://geminiweb-pa.clients6.google.com' && pathname === '/v1/executeGraphqlStream')
+        return { kind: 'graphql', channel: searchParams.get('SID') };
+      return { kind: /\/upload(?:\/|$)/.test(pathname) ? 'upload' : undefined };
+    }
+    // 从 WebChannel 上行表单里取出生成操作的 start，只留两个编号。读不懂的上行也算一个，不能当作没有。
+    function starts(body, channel) {
+      if (typeof body !== 'string') return [];
+      return [...new URLSearchParams(body)].filter(([name]) => /^req\d+___data__$/.test(name)).flatMap(([, value]) => {
+        try {
+          const { start } = JSON.parse(value);
+          if (start?.operationName !== 'graphqlSubscriptionChatTransportSubscription') return [];
+          // 没有通道编号就找不到下行，与没有订阅编号一样。
+          return [{ subscription: channel ? start.subscriptionId : undefined, turn: JSON.parse(start.variablesJson).input.clientTurnId }];
+        } catch { return [{}]; }
+      });
     }
     function release(watch) {
       if (current === watch) current = undefined;
@@ -256,11 +400,11 @@
         if (key) report({ key, type: 'fault', text: String(error?.message).slice(0, 200) });
       } catch {}
     }
-    function begin(via, known) {
+    function begin(via, known, claim) {
       const watch = { key: armed, bytes: 0 };
       if (current) release(current);
       current = watch;
-      tell(watch, 'request', { via, known });
+      tell(watch, 'request', { via, known, claim });
       if (current === watch) watch.timer = Reflect.apply(timer, page, [() => attempt(() => end(watch, 'limit')), maxTime]);
       return watch;
     }
@@ -284,37 +428,63 @@
       } catch (error) { if (current === watch) fault(error); }
     }
 
-    function follow(xhr, call) {
-      const watch = begin('xhr', call.key === armed);
-      const events = ['progress', 'load', 'error', 'abort', 'timeout'];
+    // 下行 GET 由本轮 start 的观察支路接管，一轮里可能重连几次。它结束不等于回答结束，不收起支路。
+    function follow(xhr, call, watch = begin('xhr', call.key === armed)) {
+      const downlink = call.kind === 'downlink';
+      // 网页按 readystatechange 读下行，读到订阅结束后不久就中止请求。progress 有节流，可能赶不上最后一块。
+      const events = [...(downlink ? ['readystatechange'] : []), 'progress', 'load', 'error', 'abort', 'timeout'];
       let read = 0, responded = false;
       const handler = event => attempt(() => {
         // 同一实例重新 open 后，旧监听不能读新响应。
         if (current !== watch || opened.get(xhr) !== call) return release(watch);
-        const loading = event.type === 'progress' || event.type === 'load';
+        const http = Reflect.apply(readStatus, xhr, []);
+        // 请求中止时也有 readystatechange，状态码为 0。
+        const loading = event.type === 'progress' || event.type === 'load' || (event.type === 'readystatechange' && http !== 0);
         if (loading && !responded) {
           responded = true;
-          tell(watch, 'response', { http: Reflect.apply(readStatus, xhr, []) });
+          tell(watch, 'response', { http });
         }
         if (loading && current === watch) {
           const text = Reflect.apply(readText, xhr, []);
           const data = text.slice(read);
           read = text.length;
-          if (data) tell(watch, 'chunk', { data, bytes: event.loaded });
+          watch.bytes += data.length;
+          if (data) tell(watch, 'chunk', { data, bytes: downlink ? watch.bytes : event.loaded });
         }
-        if (event.type !== 'progress') end(watch, event.type === 'load' ? 'eof' : event.type);
+        if (event.type === 'progress' || event.type === 'readystatechange') return;
+        const reason = event.type === 'load' ? 'eof' : event.type;
+        if (!downlink) return end(watch, reason);
+        watch.cancel?.();
+        tell(watch, 'end', { end: reason });
       });
       if (current !== watch) return;
+      watch.cancel?.();
       for (const type of events) Reflect.apply(listen, xhr, [type, handler]);
       watch.cancel = () => { for (const type of events) Reflect.apply(unlisten, xhr, [type, handler]); };
+    }
+    function track(xhr, call) {
+      downlinks.set(call.channel, xhr);
+      Reflect.apply(listen, xhr, ['loadend', () => {
+        if (downlinks.get(call.channel) === xhr) downlinks.delete(call.channel);
+      }]);
+      if (current?.channel === call.channel) follow(xhr, call, current);
+    }
+    function claim(call, body) {
+      for (const start of starts(body, call.channel)) {
+        const watch = begin('xhr', call.key === armed, start);
+        if (current !== watch) continue;
+        watch.channel = call.channel;
+        const xhr = downlinks.get(call.channel);
+        if (xhr) follow(xhr, opened.get(xhr), watch);
+      }
     }
 
     const fetch = function fetch(input) {
       const reply = Reflect.apply(nativeFetch, this, arguments);
       let result = reply;
       if (armed) attempt(() => {
-        const kind = kindOf(input);
-        if (!kind || !isPost(methodOf(input, arguments[1]))) return;
+        const { kind } = identify(input);
+        if (!['generation', 'upload'].includes(kind) || !isPost(methodOf(input, arguments[1]))) return;
         if (kind === 'upload') return report({ key: armed, type: 'upload' });
         const watch = begin('fetch', true);
         // 把观察后的 Promise 交还网页，拒绝原样传下去，网页没处理时照常报未处理。克隆先于网页读取响应体。
@@ -333,15 +503,21 @@
       const result = Reflect.apply(nativeOpen, this, arguments);
       attempt(() => {
         opened.delete(this);
-        const kind = isPost(method) && kindOf(url);
-        if (kind) opened.set(this, { key: armed, kind });
+        const { kind, channel } = identify(url);
+        if (kind === 'graphql') {
+          if (isPost(method)) opened.set(this, { key: armed, kind: 'uplink', channel });
+          else if (channel) opened.set(this, { kind: 'downlink', channel });
+        } else if (kind && isPost(method)) opened.set(this, { key: armed, kind });
       });
       return result;
     };
     const send = function send() {
-      if (armed) attempt(() => {
+      attempt(() => {
         const call = opened.get(this);
+        if (call?.kind === 'downlink') return track(this, call);
+        if (!armed) return;
         if (call?.kind === 'upload') report({ key: armed, type: 'upload' });
+        else if (call?.kind === 'uplink') claim(call, arguments[0]);
         else if (call) follow(this, call);
       });
       return Reflect.apply(nativeSend, this, arguments);
@@ -371,14 +547,14 @@
 
   // previous 是同页上一轮已确认的 Google 编号，用来识别晚到的旧响应。
   function createCapture(key, previous) {
-    const parser = streamParser(maxStream);
+    let parser = streamParser(maxStream);
     const state = { requests: 0, uploads: 0 };
     const armedAt = Date.now();
     const suspect = reason => {
       state.ambiguous ??= reason;
       return false;
     };
-    function accept({ type, via, known, http, data, bytes, end, text }) {
+    function accept({ type, via, known, claim, http, data, bytes, end, text }) {
       if (type === 'upload') return !!++state.uploads;
       state.heardAt = Date.now();
       switch (type) {
@@ -387,18 +563,32 @@
           if (state.requests > 1) return suspect('multiple_requests');
           state.via = via;
           state.startedAt = Date.now();
+          if (claim) {
+            state.claim = claim;
+            state.frames = '';
+            if (!claim.subscription) return suspect('no_subscription');
+            if (!claim.turn) return suspect('no_turn');
+            parser = graphqlParser(maxStream, claim);
+          }
           if (!known) return suspect('unknown_origin');
           return Date.now() - armedAt <= 10_000 || suspect('late_request');
         case 'response':
           state.http = http;
+          if (state.claim) {
+            // 下行断开后又连上，接着等本轮结束。
+            state.end = state.endedAt = undefined;
+            parser.restart();
+          }
           // 出错页不是流协议，只记状态码。
           if (http !== 200) finish('eof');
           return http === 200;
         case 'chunk': {
           state.bytes = bytes;
           if (!(data?.length <= maxStream)) throw Error('页面消息超限');
+          // 每帧都带累计全文，超限时留最近的。
+          if (state.claim) state.frames = (state.frames + data).slice(-maxText);
           const more = parser.push(data);
-          if (!more) finish(parser.result.truncated ? 'limit' : 'open');
+          if (!more) finish(parser.result.truncated ? 'limit' : parser.complete?.() ? 'eof' : 'open');
           return more;
         }
         case 'end':
@@ -427,17 +617,18 @@
         }
       },
       summary() {
-        const { issue, fragment, cut, errorCode, cid, rid, mixed, candidates } = parser.result;
-        const { requests, via, http, bytes, startedAt, endedAt, end = 'open' } = state;
+        const { issue, fragment, cut, errorCode, cid, rid, mixed, foreign, failure, candidates } = parser.result;
+        const { requests, via, http, bytes, startedAt, endedAt, claim, frames, end = 'open' } = state;
         const [rcid, answer] = candidates.size === 1 ? [...candidates][0] : [];
-        const ambiguous = state.ambiguous ?? (mixed ? 'mixed_ids' : rid && rid === previous?.rid ? 'stale_response' :
+        const ambiguous = state.ambiguous ?? foreign ?? (mixed ? 'mixed_ids' : rid && rid === previous?.rid ? 'stale_response' :
           cid && previous?.cid && cid !== previous.cid ? 'other_conversation' :
           candidates.size > 1 ? 'multiple_candidates' : undefined);
         const base = { requests, via, http, bytes, ms: startedAt && (endedAt ?? Date.now()) - startedAt, end: startedAt && end,
-          errorCode, cid, rid, candidates: candidates.size };
+          errorCode, cid, rid, candidates: candidates.size, ...(claim && { transport: 'graphql', claim, frames }) };
         // 先看归属。归属不符的响应，里面的内容和错误码都不能算到本轮。
         if (ambiguous) return { ...base, status: 'ambiguous', reason: ambiguous };
         if (state.fault) return { ...base, status: 'unavailable', reason: state.fault };
+        if (failure) return { ...base, status: 'failed', reason: failure };
         if (issue) return { ...base, status: 'unparsable', reason: issue, fragment };
         if (!requests) return { ...base, status: 'armed' };
         // 响应收完，且候选带完成标记才算完整。没有候选时只有明确的错误回应算完整。
@@ -454,6 +645,7 @@
         const dom = (reason, detail) => ({ source: 'dom', reason, detail });
         if (status === 'armed') return dom('unavailable', 'no_request');
         if (['unavailable', 'ambiguous', 'unparsable'].includes(status)) return dom(status, reason);
+        if (status === 'failed') return dom('error_code', reason);
         if (errorCode !== undefined) return dom('error_code', String(errorCode));
         if (http !== undefined && http !== 200) return dom('error_code', 'http_' + http);
         if (reason === 'still_open') return { ...dom('incomplete', reason), heardAt: state.heardAt };
@@ -1559,8 +1751,9 @@
   // 网络响应能否证明本轮已送达，以及它带来的错误码。归属不符时错误码一律不用。
   // 属于本轮的禁止重试错误码只要出现过就算失败，1013 则不算在已带完成标记的回答头上。
   function networkFailure(turn) {
-    const { status, reason, http, errorCode, completed } = turn.capture.summary();
-    const delivered = ['captured', 'truncated'].includes(status) && http === 200;
+    const { status, reason, http, errorCode, completed, transport } = turn.capture.summary();
+    // executeGraphqlStream 还没有核对过错误码，不能据此重新生成。
+    const delivered = transport !== 'graphql' && ['captured', 'truncated'].includes(status) && http === 200;
     const ambiguous = status === 'ambiguous';
     const known = ambiguous ? undefined : codeReasons.get(errorCode);
     const fatal = known !== 'temporary' && known;

@@ -12,10 +12,12 @@ import { test } from 'node:test';
 import { blackbox } from '../../../plugins/gemini-bridge/scripts/blackbox.mjs';
 import { poll } from '../../../plugins/gemini-bridge/scripts/connection.mjs';
 import { Turns } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
+import { channelFrame, operationName, rework, round, uplink } from './graphql-fixture.mjs';
 import { candidate, failed, frame, payload, prefix, source } from './stream-fixture.mjs';
 
 const origin = 'https://gemini.google.com';
 const endpoint = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate';
+const channelHost = 'geminiweb-pa.clients6.google.com';
 const end = '【END_RESPONSE】';
 
 // 合成 Gemini 页。点发送后向同源 StreamGenerate 请求，把收到的字节原样留给测试核对，再按服务端给的正文渲染回答。
@@ -34,7 +36,48 @@ function gemini({ via }) {
     xhr.onerror = () => reject(new TypeError('XHR'));
     xhr.send(body);
   });
-  window.request = (path, name) => read(path, name).then(
+  // 新传输：点击前就打开通道的下行 GET，发送时在同一通道 POST start，回答从下行回来。
+  const url = window.channel + '/v1/executeGraphqlStream?VER=8';
+  const channels = {};
+  function downlink(sid) {
+    const channel = channels[sid] ??= { text: '' };
+    const xhr = new XMLHttpRequest();
+    // 与 WebChannel 一样先挂处理函数再 open。读到订阅结束后发断开，断开有回执才中止。
+    xhr.onreadystatechange = () => {
+      if (channel.closing || !/"complete":\s*\{\}/.test(xhr.responseText)) return;
+      channel.closing = true;
+      channel.done(channel.text + xhr.responseText);
+      uplink(sid, 'count=1&ofs=9&req0___data__=' + encodeURIComponent('{"sessionRequest":{"disconnect":{"reason":"DONE"}}}'), () => xhr.abort());
+    };
+    xhr.onload = () => {
+      channel.text += xhr.responseText;
+      if (channel.reconnect) downlink(sid);
+      else channel.done(channel.text);
+    };
+    xhr.open('GET', url + '&SID=' + sid);
+    xhr.send();
+  }
+  function uplink(sid, body, done) {
+    const xhr = new XMLHttpRequest();
+    xhr.onload = done;
+    xhr.open('POST', url + '&SID=' + sid);
+    xhr.send(body);
+  }
+  async function overChannel(name) {
+    const sid = state.sid, { uplinks, reconnect } = await (await fetch('/view?' + encodeURIComponent(name))).json();
+    const text = await new Promise(done => {
+      Object.assign(channels[sid], { done, reconnect });
+      for (const body of uplinks) uplink(sid, body);
+    });
+    connect();
+    return text;
+  }
+  function connect() {
+    state.sid = 'CHA_' + Math.random();
+    downlink(state.sid);
+  }
+  if (via === 'graphql') connect();
+  window.request = (path, name) => (via === 'graphql' ? overChannel(name) : read(path, name)).then(
     text => state.consumed.push([name, text]), error => state.failures.push([name, error.name]));
   document.querySelector('#new').onclick = () => document.querySelector('main').replaceChildren();
   document.querySelector('#send').onclick = async () => {
@@ -52,6 +95,7 @@ function gemini({ via }) {
     if (!name.includes('先显示') && !window.early) await requests;
     if (!reply.isConnected) return;
     const view = await (await fetch('/view?' + encodeURIComponent(name))).json();
+    if (view.retry) reply.append(Object.assign(document.createElement('button'), { textContent: '重新生成', onclick() { state.retried = true; } }));
     if (view.failed) return reply.setAttribute('data-turn-status', 'failed');
     reply.replaceChildren(...view.blocks.map(([tag, text]) => {
       const el = document.createElement(tag);
@@ -91,6 +135,20 @@ const answers = {
   旧请求: { body: reply('页面早先的请求' + end, ['c_9', 'r_9']), slow: true },
   别的标签: { body: reply('另一标签的回答' + end, ['c_8', 'r_8']) },
 };
+// 走新传输的题目：uplinks 是发出的上行，pieces 是下行依次收到的各段，close 表示随后由服务端断开。
+const samples = [round(1), round(2)];
+const startOf = ({ start: { clientTurnId, subscriptionId } }, question) => ({ start: { subscriptionId, persistedQueryId: 'q', operationName,
+  variablesJson: JSON.stringify({ input: { clientTurnId, request: { query: { text: question } } } }) } });
+const channelled = (question, sample, fields) => ({ [question]: { uplinks: [uplink(startOf(sample, question))], pieces: sample.pieces,
+  blocks: [['p', '网页写法：' + question]], ...fields } });
+Object.assign(answers, ...samples.map(sample => channelled(sample.question, sample)),
+  channelled('两个 start', samples[0], { uplinks: [uplink(startOf(samples[0], '两个 start')), uplink(startOf(samples[1], '两个 start'))] }),
+  // 第一条下行在半帧处断开，重连后从下一个未确认的数组发起。
+  channelled('重连', samples[0], { reconnect: true, pieces: [...samples[0].pieces.slice(0, 5), samples[0].pieces[5].slice(0, 99)], rest: samples[0].pieces.slice(5) }),
+  channelled('少了结束', samples[0], { close: true, pieces: [rework(samples[0].response, () => {}, [])] }),
+  channelled('生成报错', samples[0], { failed: true, retry: true, pieces: [rework(samples[0].response, ({ data: { generate } }, i) => {
+    if (i === 6) generate.error = { code: 13, bardErrorCode: 1013 };
+  })] }));
 
 test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子并与 DOM 对比', {
   skip: !process.env.PLAYWRIGHT_CORE || !process.env.CHROMIUM_SHELL, concurrency: true,
@@ -102,11 +160,39 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
     '-keyout', key, '-out', cert], { stdio: 'ignore' });
   const held = new Map();
   const release = name => { held.get(name)?.(); held.delete(name); };
+  const downlinks = new Map();
+  // 合成的 WebChannel 服务端。下行按题目写出各段，每段单独到达。
+  async function relay(url, req, res) {
+    const sid = url.searchParams.get('SID'), cors = { 'access-control-allow-origin': origin };
+    if (req.method === 'GET') {
+      res.writeHead(200, { ...cors, 'content-type': 'text/plain; charset=utf-8' });
+      const { rest } = downlinks.get(sid) ?? {};
+      downlinks.set(sid, { res });
+      return rest ? send(sid, rest) : res.write(channelFrame([0, ['noop']]));
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, cors).end('10\n[1,2,7]');
+    const { start } = JSON.parse(new URLSearchParams(body).get('req0___data__'));
+    if (!start) return;
+    const answer = answers[JSON.parse(start.variablesJson).input.request.query.text];
+    await send(sid, answer.pieces);
+    if (!answer.rest && !answer.close) return;
+    downlinks.get(sid).rest = answer.rest;
+    downlinks.get(sid).res.end();
+  }
+  async function send(sid, pieces) {
+    for (const piece of pieces) {
+      downlinks.get(sid).res.write(piece);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
   const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
     const url = new URL(req.url, origin);
+    if (req.headers.host === channelHost) return relay(url, req, res);
     if (url.pathname === '/app') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy':
-        "default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types 'none'" });
+        "default-src 'none'; connect-src 'self' https://" + channelHost + "; script-src 'self'; style-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types 'none'" });
       return res.end(`<button data-test-id="google-account-button" aria-label="Google Account: Test (owner@example.test)"></button>
         <button aria-label="关闭临时对话">临时对话</button><button id="new" aria-label="新建对话"></button><main></main>
         <form><rich-textarea><div contenteditable="true" style="white-space:pre-wrap"></div></rich-textarea>
@@ -114,7 +200,7 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
         <script src="/app.js?${url.searchParams}"></script>`);
     }
     if (url.pathname === '/app.js') return res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
-      .end(`window.endpoint = ${JSON.stringify(endpoint)}; (${gemini})({ via: ${JSON.stringify(url.searchParams.get('via'))} });`);
+      .end(`window.endpoint = ${JSON.stringify(endpoint)}; window.channel = 'https://${channelHost}'; (${gemini})({ via: ${JSON.stringify(url.searchParams.get('via'))} });`);
     if (url.pathname === '/view') return res.end(JSON.stringify(answers[decodeURIComponent(url.search.slice(1))]));
     if (url.pathname !== endpoint) return res.writeHead(404).end();
     let name = '';
@@ -138,7 +224,7 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE);
   // 除合成服务外所有域名都不可达。
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_SHELL, args: [
-    '--host-resolver-rules=MAP gemini.google.com:443 127.0.0.1:' + server.address().port + ', MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
+    '--host-resolver-rules=' + ['gemini.google.com', channelHost].map(host => 'MAP ' + host + ':443 127.0.0.1:' + server.address().port).join(', ') + ', MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
   t.after(() => browser.close());
 
   // 每个场景各有独立的浏览器环境、网关登记和黑匣子。指令和回报走真实的 poll、Turns 和 blackbox。
@@ -407,6 +493,43 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
       assert.doesNotMatch(JSON.stringify([cancelled, record]), /取消后才到/);
       assert.deepEqual(app.delivered(), [['你好 😀 世界' + end, 'network']]);
       assert.ok((await app.state()).consumed.some(([name, text]) => name === '取消' && text === answers.取消.body));
+    },
+    async '新传输：真实采样连续两轮按原分块重放，正文逐字交付，来源是网络'() {
+      const app = await open({ via: 'graphql' });
+      for (const sample of samples) {
+        const record = await app.ask(sample.question).result(), body = network(record);
+        assert.deepEqual(app.delivered().at(-1), [sample.text, 'network']);
+        assert.deepEqual([record.delivery, record.networkComparison.same], [{ source: 'network' }, false]);
+        assert.deepEqual([body.transport, body.status, body.end, body.requests, body.http], ['graphql', 'captured', 'eof', 1, 200]);
+        assert.ok(body.frames.endsWith(sample.response));
+        // 认领依据只留摘要。
+        for (const value of Object.values(body.claim)) assert.match(value, /^[a-f0-9]{16}$/);
+        assert.deepEqual(Object.keys(body.claim), ['subscription', 'turn']);
+      }
+      const state = await app.state();
+      assert.ok(samples.every((sample, i) => state.consumed[i][1].endsWith(sample.response)));
+      assert.deepEqual([state.violations, state.failures, app.errors], [[], [], []]);
+    },
+    async '新传输：下行在半帧处断开又重连时仍交付网络正文'() {
+      const app = await open({ via: 'graphql' });
+      const record = await app.ask('重连').result();
+      assert.deepEqual([record.delivery, app.delivered()], [{ source: 'network' }, [['7', 'network']]]);
+    },
+    async '新传输：两个 start 分不清、没有结束标记时整轮用 DOM，原因写进黑匣子'() {
+      await Promise.all([['两个 start', 'ambiguous', 'multiple_requests'], ['少了结束', 'incomplete', 'not_completed']].map(async ([name, reason, detail]) => {
+        const app = await open({ via: 'graphql' });
+        const record = await app.ask(name).result();
+        assert.deepEqual([record.delivery, app.delivered()], [{ source: 'dom', reason, detail }, [['网页写法：' + name, undefined]]]);
+      }));
+    },
+    async '新传输：生成报错时不交付，也不点重新生成'() {
+      const app = await open({ via: 'graphql' });
+      const record = await app.ask('生成报错').result();
+      assert.deepEqual([record.outcome.result, record.delivery, app.delivered()],
+        ['failed', { source: 'dom', reason: 'error_code', detail: 'generate_error' }, []]);
+      assert.deepEqual([network(record).status, network(record).errorCode, (await app.state()).retried], ['failed', undefined, undefined]);
+      assert.ok(network(record).frames.includes('bardErrorCode'));
+      assert.equal(record.events.find(event => event.stage === 'regenerate').blocked, 'undelivered');
     },
     async '新脚本配旧网关时照常完成，不捎记录，也不克隆响应'() {
       const app = await open({ legacy: true, before: 'const clone = Response.prototype.clone; Response.prototype.clone = function () { window.cloned = true; return clone.call(this); };' });

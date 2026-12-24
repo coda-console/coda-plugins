@@ -362,6 +362,21 @@ test('单轮超限时先截网络思考和网络正文并标明截断，回答�
   assert.deepEqual(record.networkComparison.lengths, { network: text.length, dom: answer.length });
 });
 
+test('下行原始帧超限时最先截，留最近的，正文完整；认领依据只存摘要', async t => {
+  const root = await state(t);
+  const box = blackbox(root);
+  const id = box.open({});
+  const text = '文'.repeat(100_000), frames = '帧'.repeat(500_000) + '尾';
+  box.add(id, { stage: 'complete', answer: text, network: { status: 'captured', completed: true, text, truncated: false,
+    transport: 'graphql', claim: { subscription: '订阅', turn: '轮次', sid: 'private' }, frames } });
+  const [{ truncated, networkResponse: { body }, networkComparison }] = records(root);
+  assert.deepEqual([truncated, body.truncated, body.text, networkComparison.same], [true, false, text, true]);
+  assert.ok(body.frames.length > 100_000 && body.frames.length < frames.length && body.frames.endsWith('尾'));
+  assert.deepEqual(Object.keys(body.claim), ['subscription', 'turn']);
+  assert.match(body.claim.turn, /^[a-f0-9]{16}$/);
+  assert.doesNotMatch(JSON.stringify(body), /订阅|轮次|private/);
+});
+
 test('超过 100 轮、32 MiB 或 7 天时淘汰最旧的', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1) });
   const root = await state(t);

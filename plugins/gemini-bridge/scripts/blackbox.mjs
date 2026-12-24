@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import manifest from '../package.json' with { type: 'json' };
@@ -32,18 +32,20 @@ function compare(network, dom) {
   return { ...result, at, network: near(network), dom: near(dom) };
 }
 
-// 超限时依次截网络思考、网络正文和回答全文，仍超出再从最早的非错误事件删起。
+// 超限时依次截下行原始帧、网络思考、网络正文和回答全文，仍超出再从最早的非错误事件删起。
 function serialize(record) {
   let text = JSON.stringify(record), over;
   while ((over = Buffer.byteLength(text) - maxTurn) > 0) {
     record.truncated = true;
     const { answer, events, networkResponse: { body } } = record;
-    const [owner, key] = [[body, 'thoughts'], [body, 'text'], [answer, 'text']].find(([item, name]) => item?.[name]) ?? [];
+    const [owner, key] = [[body, 'frames'], [body, 'thoughts'], [body, 'text'], [answer, 'text']].find(([item, name]) => item?.[name]) ?? [];
     // 按序列化后的平均字节数折算要截的字数，中文和转义字符不会截过头。
     if (owner) {
       const value = owner[key];
-      owner[key] = value.slice(0, Math.max(0, value.length - Math.ceil(over * value.length / Buffer.byteLength(JSON.stringify(value)))));
-      if (owner === body) body.truncated = true;
+      const cut = Math.ceil(over * value.length / Buffer.byteLength(JSON.stringify(value)));
+      // 原始帧带累计全文，留最近的。
+      owner[key] = key === 'frames' ? value.slice(cut) : value.slice(0, Math.max(0, value.length - cut));
+      if (owner === body && key !== 'frames') body.truncated = true;
     } else events.splice(Math.max(0, events.findIndex(event => event.stage !== 'error')), 1);
     text = JSON.stringify(record);
   }
@@ -92,6 +94,9 @@ export function blackbox(root) {
     if (!event) return;
     const { at = Date.now(), answer, network, delivery, version, tab, generation, ...entry } = event;
     if (answer) record.answer = { sensitive: true, text: answer };
+    // 认领依据与会话头一样只留摘要。
+    for (const [key, value] of Object.entries(network?.claim ?? {}))
+      network.claim[key] = createHash('sha256').update(value).digest('hex').slice(0, 16);
     if (network) record.networkResponse.body = network;
     // 纠错或重新生成会在同一轮再来一次，前一次的选源和对比不能留给后一次。
     if (entry.stage === 'send' || entry.step === 'clicked') Object.assign(record, { networkComparison: null, delivery: null });
