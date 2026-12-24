@@ -8,7 +8,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession, retryBudget, UNREADY } from './agent/session.mjs';
 import { registerRuntime } from './isolated-runtime.mjs';
 import { layerUnready } from './agent/layer.mjs';
-import { forgetSandbox, linuxNative } from './agent/linux.mjs';
 import { lendIsolation } from './agent/policy.mjs';
 
 const KIND = 'claude/friend-runtime@1';
@@ -34,11 +33,8 @@ const mcpNames = names => [...new Set(Array.isArray(names) ? names : [])]
 
 let dispose;
 
-// `systemRunner`: forgetSandbox's, for tests.
-export async function activate(coda, { systemRunner } = {}) {
+export async function activate(coda) {
   const sessions = new Map();
-  // Core's last sandbox snapshot.
-  let sandboxes = [];
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const { id: runtime } = await coda.put({ kind: KIND, key: 'local' }, { spec: {} });
   // entry.mjs has no sandbox.
@@ -119,8 +115,7 @@ export async function activate(coda, { systemRunner } = {}) {
       if (error.code !== 'ENOENT') throw error;
     });
     if (!exists) return;
-    if (linuxNative()) await forgetSandbox(directory, sandboxes, systemRunner).catch(() => { throw fail('service_unavailable', '无法清理 Nocturne 里的 Claude 会话'); });
-    // Forget pre-upgrade SDK history first. The private layout is entirely inside directory.
+    // Forget pre-upgrade SDK history first. The private layout, the Linux sandbox's HOME and bindings are entirely inside directory.
     const child = await coda.spawn(process.execPath, [ENTRY, '--forget-isolated'], { cwd: directory });
     child.stdout.resume();
     child.stderr.resume();
@@ -143,7 +138,6 @@ export async function activate(coda, { systemRunner } = {}) {
     agent: 'claude-sdk', title: 'Claude SDK',
     remove,
     discoverCatalog: signal => discoverCatalog(coda.plugin.state, signal),
-    offered(candidates) { sandboxes = candidates; },
     probeLayer: (candidates, signal) => layerUnready(candidates, signal, { ...process.env, CODA_PLUGIN_STATE: coda.plugin.state }),
   });
   dispose = () => { installed.dispose(); cleanup.dispose(); return isolated(); };

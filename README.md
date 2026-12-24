@@ -455,7 +455,7 @@ Dependabot（`.github/dependabot.yml`）每周为它们各开一个 PR，连同 
 | `icon` | `light`：插件目录里的 PDF，不超过 32 KiB；可选 `dark`；`template: true` 表示单色、随文字着色。画布按 256 px 出（iOS 按 96 pt 光栅化、只缩不放） |
 | `command` | 启动命令，一行，`sh -c` 运行，以 `exec` 开头，进程就是 Agent 本身 |
 | `modes` | 可省：`title`、`unset`、`note` 是模式选择的标题与说明；`manual`、`auto`、`full` 是这个 Agent 的「人工审批」「自动审批」「全部放行」各是哪个 ACP 模式（`null` 表示没有这一档），`safe` 是只读、规划等安全模式的 ID 列表，`default` 是 ACP 没报当前模式时相当于哪一档，取值 `"safe"`、`"manual"`、`"auto"`、`"full"` 或 `null`。`engines.coda` ≥ 21 必须声明 `modes`，且 `manual`、`auto`、`full` 三键都要显式写出（可为 `null`）；非空的档位 ID 之间、以及它们与 `safe` 之间不得重复 |
-| `skillsDir`、`configFiles`、`setupHint` | 可省：Agent 在工作副本里找 skills 的目录；它读模型列表的配置文件（变了 Coda 重读）；用不了时给用户的一句话 |
+| `skillsDir`、`configFiles`、`setupHint` | 可省：Agent 在工作副本里找 skills 的目录；它读模型列表的配置文件（变了 Coda 重读，也可以写目录；相对路径在会话目录和各级父目录里找，找到的目录单独读。会改变模型的目录级配置都要写上，没写的会用上别的目录读到的模型）；用不了时给用户的一句话 |
 
 Agent 进程的环境是会话的环境再加插件进程的那组变量（资源的记录命令与 act 命令、放在会话 `PATH` 上的命令也一样；继承来的同名变量先去掉，一个插件的进程拿不到别的插件的）：
 `CODA_NODE`（Coda 后端自己的 Node，插件自带的入口用它运行，不在 Agent 的 `PATH` 上）、`CODA_PLUGIN_PATH`（插件目录，从仓库装的是它钉住的版本目录）、
@@ -499,6 +499,47 @@ Agent 进程的环境是会话的环境再加插件进程的那组变量（资�
 `name` 与 `values` 至少有一个。没有副标题、说明行或整段文字：资源页上只有类型名、名字、读数与按钮，要说明的写进插件自己的文档或视图。
 - **`act` 命令**：点按钮（并确认）后 Coda 运行它，`{ action, args }` 在标准输入里，至多 10 分钟；成功就在标准输出写 `{}`，失败退出 1、原因写在标准错误的最后一行；不认识的动作要让调用失败。
 - 命令的环境是后端的环境（不带会话 ID）加上插件进程的那组变量（同上），`PATH` 最前面是 Coda 后端的 `node`；`CODA_GROUPS_STATE` 是这一刻这个后端各并发组的占用与排队（`{now, groups}`）。
+
+## 插件页面：用页面库写（试行）
+
+这一套还在试行，写法与文件名还会改。页面用 TSX 写，画面与读写交给 Coda App 自带的页面库（`coda/view`）；App 太旧（没有页面库，或页面库里缺这一页导入的名字）时，打开页面会提示更新 App。
+
+**写**：在 `plugins/<id>/view/` 放 `<名字>.page.tsx`，清单里视图的入口写 `view/<名字>.html`。
+
+- 只能导入 `coda/view`、`react`、`react/jsx-runtime` 和同目录的文件；React 与页面库不打进插件。
+- 样式写在同目录的 `<名字>.css`，不在代码里导入。
+- 页面跑在没有来源的沙箱里：不能联网，没有 `localStorage`。
+- 清单的 `files` 里加 `"!view/*.page.tsx"`、`"!view/*.preview.ts"`，页面源文件与假数据不进 npm 包；页面拆成几个文件时写 `"!view/*.tsx"`、`"!view/*.ts"`。
+
+**编**：产物是同目录的 `<名字>.html` 与 `<名字>.js`，提交进仓库，不手改。
+
+```sh
+npm run build:views    # 编译，按 scripts/view-kit/v1/view.d.ts 检查类型（还没有副本时跳过）
+npm run watch:views    # 改了就重编
+npm run check:views    # 不写文件：产物过期或类型不对就失败；check-plugins.mjs 也跑这一项
+```
+
+**预览**：假数据写在 `view/<名字>.preview.ts`，默认导出下面这样的对象。页面在第一台机器上；记录按持有机区分，不写 `owner` 的归它；`operations` 里的函数用第三个参数的 `write(record, spec)` / `remove(record)` 改记录：
+
+```ts
+export default {
+  machines: [{ id: "m1", name: "Mac Studio" }],
+  records: [{ kind: "demo/source@1", id: "cpu", spec: { name: "处理器占用", on: true } }],
+  operations: {
+    "demo/source@1": { toggle: (record, input, fake) => fake.write(record, { on: !record.spec.on }) },
+  },
+};
+```
+
+```sh
+npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编这一页；它、它的依赖和 view/ 里的静态资源改了自动刷新
+```
+
+外框勾上「断线」后，页面的断线提示要满 5 秒才出现。
+
+**测**：`test/helpers/view-page.mjs` 的 `openView(t, 'plugins/<id>/view/<名字>.js', coda)` 在 jsdom 里跑编译产物和真的页面库，`coda` 是测试自己给的假桥；例子见 `test/plugins/metrics-view.test.mjs`，写法的例子见 `plugins/metrics/view/`。
+
+页面库的副本在 `scripts/view-kit/v1/`，用 `npm run sync:view-kit -- <client 仓目录>` 更新，只供类型检查、测试与预览；每个文件的 sha256 记在 `scripts/view-kit/lock.json`。还没有副本时不能预览。
 
 ## npm 发布
 
@@ -594,7 +635,7 @@ npm test                                   # node --test 'test/**/*.test.mjs'：
 node scripts/check-plugins.mjs            # 静态校验清单与工作流
 ```
 
-仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`）。
+仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
 CI 先检查 PR 的插件版本和所有插件的清单与工作流，再按 `npm test` 的文件范围并行跑四组测试。每组独立安装插件依赖，一组失败时其余组继续跑，所有组都通过才放行。新增的测试文件按目录自动归组。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。

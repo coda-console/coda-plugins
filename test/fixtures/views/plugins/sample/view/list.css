@@ -1,0 +1,5 @@
+.sources { padding: 12px 16px; color: var(--coda-foreground); font: var(--coda-font-size)/1.5 var(--coda-font); }
+.sources h1 { font-size: 1.2em; }
+.sources ul { padding: 0; list-style: none; }
+.sources li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--coda-separator); }
+.sources .warn { color: var(--coda-orange); }

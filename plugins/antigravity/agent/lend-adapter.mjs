@@ -6,6 +6,8 @@ import { lendAuth } from './lend-auth.mjs';
 import { installationIdRelativePath, readInstallationIdSync } from './installation-id.mjs';
 
 const endpoints = ['daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.googleapis.com:443', 'aicode.googleapis.com:443'];
+// What agy looks for in the workspace as it starts, read ahead by a runner with `startup-files` (lend.mjs leaves it out for one without).
+const startupFiles = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.codeium.yaml', '.mcp.json', '.git', '.gitignore', '.gemini/settings.json'];
 
 export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')) {
   return { snapshot: settings['antigravity.idleSnapshot'] !== false };
@@ -16,7 +18,7 @@ export function antigravityAdapter({ source = agyTool(), storage, report, modelP
   const installationId = readInstallationIdSync(homeDir ?? storage?.homeDir, installationIdRead);
   const descriptor = {
     schema: 'lend@1', name: 'Antigravity', requires: ['credentials', ...catalog ? [] : ['workspace', 'idle-snapshot', 'mcp-forward'], 'credential-writeback'],
-    ...!catalog && { idleSnapshot: snapshot, exec },
+    ...!catalog && { idleSnapshot: snapshot, exec, startupFiles },
     harness: { source, executable, argv, env: { ...env, ...profile?.env } },
     home: {
       directories: ['.gemini/config', '.gemini/antigravity-cli'],

@@ -320,7 +320,7 @@ export class ClaudeSession {
       if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
       const environment = await this.environment(this.env);
       this.sessionId = resume ?? randomUUID();
-      // The Linux runner may make the session's HOME in a first run that fails: `forget` finds it by the binding alone.
+      // Bound before the first run: one that fails may already have written the session's history in the Linux sandbox.
       if (this.sandbox) await this.bind();
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       const shell = this.borrowed || this.packaged ? null : sessionShell(this.env, dir);
@@ -461,7 +461,7 @@ export class ClaudeSession {
     const { linux } = this.borrowed.layer, file = resume && bindingPath(this.borrowed.directory, resume);
     const binding = resume && await readBinding(file);
     const sealed = resume && !binding && await this.sdk.getSessionInfo(resume, { dir: this.cwd });
-    // A history in the Linux sandbox is not readable here: the binding alone says where the session began.
+    // A history in the Linux sandbox is not where the SDK looks: the binding alone says where the session began.
     const kept = resume && !sealed && !(linux && binding) && await this.sdk.getSessionInfo(resume);
     if (this.isolation !== 'nocturne') {
       if (binding || kept) throw mismatch('Nocturne 系统沙箱', '内置 MCP');
@@ -477,7 +477,7 @@ export class ClaudeSession {
     this.layer = result;
     this.lent = true;
     const metadata = linux && binding ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
-    if (linux) this.sandbox = new SandboxHistory({ runner: result.binary, directory: this.borrowed.directory, signal: this.borrowed.isolated.signal, metadata });
+    if (linux) this.sandbox = new SandboxHistory({ directory: this.borrowed.directory, signal: this.borrowed.isolated.signal, metadata });
     this.cwd = kept?.cwd ?? metadata?.cwd ?? facts.root;
   }
   // The SDK would put `mcpServers` in Claude's command line, where the servers' environment (Coda's token) shows to every user of
