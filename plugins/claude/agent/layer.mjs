@@ -32,6 +32,11 @@ const CLAUDE_STARTUP_FILES = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMI
   '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
   '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const SECURITY = '/usr/bin/security';
+// Claude Code's Grep and Glob. On the guest's workspace, a network mount, they run past their 20 seconds, so a Linux runner with
+// `exec-read` (lend@1 `provider-read`) has the project machine run them; where it does not, the CLI itself is started here as `rg`,
+// which by that name is ripgrep. The guest's PATH (`/bin:/usr/bin`) has it at this rule once Claude Code is told to take the PATH's.
+// Not on macOS yet: Nocturne's engine there ends the whole session when that `rg` walks a larger tree.
+const RG = '/usr/bin/rg';
 const MCP_CONFIG = '.coda-mcp.json';
 // Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked
 // about on the project machine nor told of that machine's environment.
@@ -163,7 +168,8 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
-        const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME, { linux: true, sha256 }));
+        const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME,
+          { linux: true, sha256, execRead: result.supportsExecRead }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
@@ -217,8 +223,8 @@ async function macUnready(candidates, signal, env, binding) {
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-// `sha256` is the CLI's, as `layerUnready` checked it.
-export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256 } = {}) {
+// `sha256` is the CLI's, as `layerUnready` checked it; `execRead`, whether the runner it chose has `exec-read`.
+export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead } = {}) {
   const tcp = {}, files = { ...NO_SNAPSHOTS };
   const guest = path => {
     const rest = relative(home, path);
@@ -255,13 +261,16 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     const targets = modelTargets(env);
     if (!targets) throw new Error(unsupportedLogin(env).message);
     for (const target of native ? [...targets, OAUTH_REFRESH] : targets) tcp[target] = target;
+    // Both or neither: told of the PATH's `rg` without the rule, the guest has none there.
+    const reads = execRead ? [{ path: RG, action: 'provider-read', program: 'rg', local: command, argv0: 'rg' }] : [];
+    if (execRead) vars.USE_BUILTIN_RIPGREP = '0';
     return {
       schema: 'lend@1', name: 'Claude Code', requires: native ? LINUX_WITH_LOGIN : LINUX_REQUIRES,
       ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
         path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
       home: guestHome,
-      exec: { rules: [FORWARDED], env: FORWARDED_ENV },
+      exec: { rules: [FORWARDED, ...reads], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: RUN_LIMIT },
       startupFiles: CLAUDE_STARTUP_FILES,
@@ -286,9 +295,10 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
 // what Claude Code keeps there (its history by cwd) is the lender's private HOME, across runs. `onRunning` is told where the
 // workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
 // linux.mjs reads and writes its history.
-export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256 }) {
+export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
+  execRead }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const descriptor = claudeDescriptor(launch, home, { linux, sha256 });
+  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead });
   const adapter = { descriptor, idle: () => false, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);

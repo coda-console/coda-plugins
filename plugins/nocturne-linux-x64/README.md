@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.8.0` 的制品来自 nocturne 提交 `c8781d6`（[nocturne-linux-amd64-c8781d6](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-c8781d6)，归档 SHA-256 `136b69ea8b8f60c6990c8b80b54f98a879a90ad353bf3904bb9e2f7972070fbb`），出借端改为长期缓存并订阅项目机的工作区变更（推送正常时打开命中的文件不再回项目机核对），新增常驻缓存服务 `nocturne cache serve`（同机同工作区的多个会话共用一份缓存，缺省目录由夜曲自定，服务不可用时各会话改用自己的缓存），`exec.rules` 新增通用只读转发 `provider-read`（运行器特性 `exec-read`），由项目机按登记表执行。
+
 `2.7.0` 的制品来自 nocturne 提交 `5e90a1d`（[nocturne-linux-amd64-5e90a1d](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-5e90a1d)，归档 SHA-256 `34cad7f9edcbbc4d84064d892b88a39dac089399e79bb9d520ac586cef39ccec`），Linux 原生出借改为由拉起运行器的服务用户直接启动会话，不再使用专用账号、控制 socket、服务单元与跨 UID 层（`nocturne-lend init` 停用并删除旧版服务、控制 socket 与 `client.json`，正在经旧服务运行的会话随之结束；旧专用账号与数据不动，其下会话不迁移，由机主手工清理），实际执行的 `nocturne` 固定取受保护目录 `/usr/lib/coda/nocturne` 并逐次核对归属、写位、清单与摘要；描述新增 `startupFiles`（特性 `startup-files`），提供方协议新增 `startup`，在客体运行前单包预热工作区；并修复 Linux 工作区只读打开读到缓存旧版本、版本核对与内核旧页失效死锁、FUSE splice 向子进程多继承描述符，以及 `init` 开启 linger 后误报需要重启。
 
 `2.6.0` 的制品来自 nocturne 提交 `159e004`（[nocturne-linux-amd64-159e004](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-159e004)，归档 SHA-256 `5ce175bc5c52f547c2e4073a9f5164d5e6734e27639b16b280af7bbed82435bb`），移除 Linux 原生出借底座的单机并发 1 硬锁与预检整机静态容量余量假设（`nocturne-lend.socket` `MaxConnections=1024`，升级期通过持久 `slot.lock` 与 `2.5.x` 双向互斥排空），改为每会话 `run.lock` 状态独占与 `runs/<id>.{lock,json}` 按实例崩溃孤儿精准回收，并在共享宿主网络命名空间下补齐基于 `sockfs` inode 与 `INET_DIAG_SKV6ONLY` 的回环端口复用隔离。
@@ -22,10 +24,10 @@
 
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-5e90a1d Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-5e90a1d) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-c8781d6 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-c8781d6) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.7.0"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.8.0"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
