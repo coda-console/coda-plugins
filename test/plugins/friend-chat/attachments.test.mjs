@@ -61,6 +61,17 @@ test('接管：校验后按摘要存一份、不动原文件；单聊与群共�
   assert.deepEqual([await readdir(join(base, 'incoming')), await readdir(join(base, 'blobs'))], [[], [sha256]]);
 });
 
+test('接管途中取消：抄到一半就停，不登记、不留临时文件', async () => {
+  const base = join(dir, 'cancel'), store = createAttachments(base), path = await sourceOf('long', ''), ctrl = new AbortController();
+  await truncate(path, MAX_ATTACHMENT_BYTES);
+  const going = store.takeIn({ conv: DM, path, signal: ctrl.signal, batch: {} });
+  while (!(await readdir(join(base, 'incoming')).catch(() => [])).length) await new Promise(resolve => setImmediate(resolve));
+  ctrl.abort();
+  await assert.rejects(going, { name: 'AbortError' });
+  assert.deepEqual(await readdir(base), ['incoming']);
+  assert.deepEqual(await readdir(join(base, 'incoming')), []);
+});
+
 test('取件：断线留下已收的、重启后接着取；收到的不对外供应；本机已有同一份就不再取', async () => {
   const base = join(dir, 'resume'), bytes = randomBytes(1000), sha256 = sha(bytes), offsets = [];
   // 给到 `until` 为止，没给完就断。

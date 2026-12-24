@@ -1261,11 +1261,15 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       return attachments.receive({ conv: dmConversationId(root, peer), sha256, size },
         (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, size, offset, signal }, started(sink, onStart)));
     },
-    /** 把本机文件 `path`（宿主的上传）接管成要发给群 `group` 或好友 `peer` 的附件，给 `{ sha256, size }`；在签名发布之前做。 */
-    async takeInAttachment({ group, peer, path }) {
-      requireStore();
-      return attachments.takeIn({ ...(group ? { group, termHash: await memberTerm(group) } : { conv: dmConversationId(root, peer) }), path });
+    /**
+     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给群 `group` 或单聊 `conv` 的附件，给 `{ sha256, size }`；在签名发布之前做。
+     * `signal`、`batch` 见 attachments.mjs 的 takeIn。
+     */
+    async takeInAttachment({ group, conv, ...source }) {
+      return attachments.takeIn({ ...(group ? { group, termHash: await memberTerm(group) } : { conv }), ...source });
     },
+    /** 这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release。 */
+    releaseAttachments: batch => attachments.release(batch),
     /** 本机在对话 `context`（单聊会话 ID 或群 ID）里发过或收到的附件：`{ context, sha256 }`，见 attachments.mjs 的 openLocal。 */
     openAttachment: options => attachments.openLocal(options),
     /** 此刻本机有哪些附件，见 attachments.mjs 的 holding。 */

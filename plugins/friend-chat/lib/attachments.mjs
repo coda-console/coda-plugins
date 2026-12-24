@@ -5,7 +5,7 @@
 // - `<dir>/partial/<sha256>`：没取完的下载，重启后留着续传；
 // - `<dir>/incoming/`：没写完的上传与接管，启动与停止时清空。
 // 只有「我发的」对外供应：单聊看会话 ID，群另须是本人当前任期（term 是登记时的 termHash），所以持有摘要不授予别的对话，退群再重入后旧任期的也不再供应。
-// 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着。索引的读改写一个接一个。
+// 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着；只有没发成的消息（release）会撤回自己新加的登记。索引的读改写一个接一个。
 // 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -59,6 +59,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
   const blobs = join(dir, 'blobs'), partial = join(dir, 'partial'), incoming = join(dir, 'incoming'), indexPath = join(dir, 'index.json');
   const blobOf = sha256 => join(blobs, sha256);
   const uploads = new Map(), receiving = new Map();
+  // 发送途中新加的登记 → 是哪一批（一条消息）加的，没发成时按它撤回；别人再登记同一个用途会换成新的一条，那一批就撤不掉它了。
+  const pending = new WeakMap();
   let queue = Promise.resolve(), closed = false, files = null;
   const serial = run => {
     const result = queue.then(run);
@@ -117,9 +119,11 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     await save(next);
   }
 
-  // 校验过的临时文件 `temp` 收进 blobs/（已有同一份就不再放），并记下这个对话用它；给 `{ sha256, size, name?, mime? }`。
-  const keep = ({ context, term }, role, { sha256, size, name, mime }, temp) => serial(async () => {
-    const old = (await load())[sha256];
+  // 校验过的临时文件 `temp` 收进 blobs/（已有同一份就不再放），并记下这个对话用它；`batch` 见 takeIn；给 `{ sha256, size, name?, mime? }`。
+  const keep = ({ context, term }, role, { sha256, size, name, mime }, temp, batch) => serial(async () => {
+    const old = (await load())[sha256], use = { context, role, ...(role === 'sent' && term ? { term } : {}) };
+    const before = old?.uses.find(sameUse(use));
+    if (batch && (!before || pending.get(before) === batch)) pending.set(use, batch);
     if (await sizeOf(blobOf(sha256)) !== size) {
       await prepare(blobs);
       const file = await open(temp, 'r+');
@@ -127,8 +131,12 @@ export function createAttachments(dir, { now = Date.now } = {}) {
       await rename(temp, blobOf(sha256));
     }
     const entry = { ...old, size, ...(name ? { name } : {}), ...(mime ? { mime } : {}),
-      uses: withUse(old?.uses ?? [], { context, role, ...(role === 'sent' && term ? { term } : {}) }) };
-    await save({ ...files, [sha256]: entry });
+      uses: withUse(old?.uses ?? [], use) };
+    try { await save({ ...files, [sha256]: entry }); } catch (e) {
+      // 没登记上的上传不留正文；取回的留着，下次不用再取。
+      if (batch && !old) await rm(blobOf(sha256), { force: true });
+      throw e;
+    }
     return { sha256, size, ...(entry.name ? { name: entry.name } : {}), ...(entry.mime ? { mime: entry.mime } : {}) };
   });
   // 有 `test` 认的用途、正文完整的那一份：`{ size, sha256, name?, mime?, createReadStream(range?) }`，没有给 null。
@@ -169,25 +177,44 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     },
 
     /**
-     * 把本机文件 `path`（宿主的上传）接管成要发给单聊 `{ conv }` 或群 `{ group, termHash }` 的附件：边抄边算摘要，不动原文件；
-     * 1 字节到 100 MiB，给 `{ sha256, size }`。从这时起它就对这个对话的另一方供应，所以要在签名发布之前做完。
+     * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给单聊 `{ conv }` 或群 `{ group, termHash }` 的附件：边抄边算摘要，
+     * 不动原文件；1 字节到 100 MiB，给 `{ sha256, size }`。从这时起它就对这个对话的另一方供应，所以要在签名发布之前做完。
+     * `signal` 取消就停下、不登记。`batch` 是调用方给一条消息的任意对象：没发成时用 `release(batch)` 撤回它新加的登记。
      */
-    async takeIn({ path, ...where }) {
+    async takeIn({ path, bytes, signal, batch, ...where }) {
+      signal?.throwIfAborted();
       const scope = scopeOf(where), temp = await incomingPath(randomUUID()), hash = createHash('sha256');
       let size = 0;
       try {
-        await pipeline(createReadStream(path), async function* measured(source) {
+        await pipeline(bytes ? [bytes] : createReadStream(path), async function* measured(source) {
           for await (const chunk of source) {
             size += chunk.length;
             sizeOk(size);
             hash.update(chunk);
             yield chunk;
           }
-        }, createWriteStream(temp, { mode: 0o600, flags: 'wx' }));
+        }, createWriteStream(temp, { mode: 0o600, flags: 'wx' }), { signal });
         sizeOk(size);
-        const { sha256 } = await keep(scope, 'sent', { sha256: hash.digest('hex'), size }, temp);
+        const { sha256 } = await keep(scope, 'sent', { sha256: hash.digest('hex'), size }, temp, batch);
         return { sha256, size };
       } finally { await rm(temp, { force: true }); }
+    },
+
+    /** 这一批没发成：撤回它新加的登记（此前就有的、别人也登记了的不动）；没有任何对话再用的正文随即删掉。 */
+    release(batch) {
+      return serial(async () => {
+        const next = { ...await load() }, orphans = [];
+        let changed = false;
+        for (const [sha256, entry] of Object.entries(next)) {
+          const uses = entry.uses.filter(use => pending.get(use) !== batch);
+          if (uses.length === entry.uses.length) continue;
+          changed = true;
+          if (uses.length) next[sha256] = { ...entry, uses };
+          else { delete next[sha256]; orphans.push(sha256); }
+        }
+        if (changed) await save(next);
+        for (const sha256 of orphans) await rm(blobOf(sha256), { force: true });
+      });
     },
 
     /**
@@ -329,8 +356,12 @@ export function createAttachments(dir, { now = Date.now } = {}) {
       termOk(group, termHash);
       return serial(async () => {
         const held = use => use.context === group && use.term === termHash;
-        const changed = Object.entries(await load()).filter(([, { uses }]) => uses.some(held))
-          .map(([sha256, entry]) => [sha256, { ...entry, uses: withUse(entry.uses.filter(use => !held(use)), { context: group, role: 'sent' }) }]);
+        const changed = Object.entries(await load()).filter(([, { uses }]) => uses.some(held)).map(([sha256, entry]) => {
+          const left = { context: group, role: 'sent' }, batch = pending.get(entry.uses.find(held));
+          // 正在发的那条随后会因退群失败：它新加的登记换了写法也还撤得回。
+          if (batch && !entry.uses.some(sameUse(left))) pending.set(left, batch);
+          return [sha256, { ...entry, uses: withUse(entry.uses.filter(use => !held(use)), left) }];
+        });
         if (changed.length) await save({ ...files, ...Object.fromEntries(changed) });
       });
     },

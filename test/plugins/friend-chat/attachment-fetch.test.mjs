@@ -1,7 +1,7 @@
 // 收到带附件的消息之后：会话读得出媒体片段、后台自动取回、附件服务按有没有取到应答，单聊与群聊同一套。
 // 几台真实的 startGroupEngine + startService 经 group-network-host.mjs 的隧道相连，时钟由测试推进。
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,35 +9,20 @@ import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { EVENT_KIND, buildMessageEvent, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
-import { groupNetwork, invite, until } from './group-network-host.mjs';
+import { answer, arrived, bytesOf, convOf, get, groupOf, keyOf, messages, network, sha } from './attachment-fixtures.mjs';
+import { groupNetwork, until } from './group-network-host.mjs';
 
 const PROVIDE = 'friend-chat.provideSessions', SOON = '正在取回', AWAY = '等对方的电脑上线后取回';
-const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const convOf = (a, b) => dmConversationId(a.root, b.root), keyOf = (me, other) => `${me.root}:${other.root ?? other}`;
-
-/** 第一端与其余各端互为好友，都起了会话投影。 */
-async function network(t, names, options = {}) {
-  const net = groupNetwork(t), nodes = [];
-  for (const name of names) nodes.push(await net.node(name, { sessions: true, ...options[name] }));
-  for (const other of nodes.slice(1)) net.befriend(nodes[0], other);
-  await Promise.all(nodes.map(async node => { await node.settled(); await node.service.settled(); }));
-  return [net, ...nodes];
-}
-async function groupOf(a, ...others) {
-  const { group } = await a.engine.createGroup({ title: '群' });
-  for (const other of others) await invite(a, other, group);
-  return group;
-}
 /** `from` 把 `bytes` 接管成发给 `to`（`{ peer }` 或 `{ group }`）的附件，给描述。 */
 async function attach(from, to, bytes, { type = 'image', name = 'a.jpg', mime = 'image/jpeg', preview, ...more } = {}) {
   const path = join(from.dir, `upload-${sha(bytes).slice(0, 8)}`);
   await writeFile(path, bytes);
-  const one = { type, name, mime, ...more, ...await from.engine.takeInAttachment({ ...to, path }) };
+  const one = { type, name, mime, ...more, ...await from.engine.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path }) };
   if (preview) { const { sha256, size } = await attach(from, to, preview); one.preview = { sha256, size, mime: 'image/jpeg' }; }
   return one;
 }
 let serial = 0;
-/** 单聊消息直接进账本（`post` 还不收附件）；`patch(body)` 改正文（坏描述、旧版），`tell: false` 只写不通知。 */
+/** 单聊消息直接进账本，不经 `post`；`patch(body)` 改正文（坏描述、旧版），`tell: false` 只写不通知。 */
 async function send(net, from, to, attachments, { id = `m${++serial}`, text = '[图片] a.jpg', caption, machine = from.machine, patch = body => body, tell = true } = {}) {
   const { recordId, body } = buildMessageEvent({ conv: convOf(from, to), id, sentAt: net.clock.now() + ++serial, text, ...(attachments ? { caption, attachments, machine } : {}) });
   net.events.push({ kind: EVENT_KIND, author: from.root, id: recordId, version: net.clock.now() + serial, body: patch(body), audience: [to.root] });
@@ -45,20 +30,6 @@ async function send(net, from, to, attachments, { id = `m${++serial}`, text = '[
   return `${from.root}/${id}`;
 }
 async function deliver(net, node) { net.touch(node); await node.settled(); await node.service.settled(); }
-const messages = async (node, other, input) => (await node.read(keyOf(node, other), input)).messages;
-/** 按指针取内容，照 App 那样只凭 `blob` 的地址。 */
-function get(node, { path }, { headers, method, caller } = {}) {
-  return node.host.serve('attachment', new Request(`http://service/${path.slice('plugins/friend-chat/services/attachment/'.length)}`, { headers, method }), { caller });
-}
-const bytesOf = async response => Buffer.from(await response.arrayBuffer());
-/** `[状态码, 未取到时给用户的话]`。 */
-async function answer(node, blob) {
-  const response = await get(node, blob);
-  if (response.ok) { await response.body.cancel(); return [response.status]; }
-  const { error } = await response.json();
-  return [response.status, ...(response.status === 409 ? [error.code, error.message] : [error.code])];
-}
-const arrived = (node, blob, what = '取回来了') => until(async () => (await answer(node, blob))[0] === 200, what);
 const blobOf = async (node, other, index = -1, part = -1) => (await messages(node, other)).at(index).parts.at(part).blob;
 const dials = (net, node) => net.tunnels.filter(one => one.from === node.name);
 const pause = () => new Promise(resolve => setTimeout(resolve, 30));
@@ -279,6 +250,37 @@ test('关掉「在这台上显示好友对话」：正在取的立即停、新�
   for (const index of [0, 1]) await arrived(b, await blobOf(b, a, index), '补取');
 });
 
+test('关掉显示时会话投影正卡在写入：不等它写完，在取的立即断开，也不再新取', async t => {
+  const [net, b, a, c] = await network(t, ['B', 'A', 'C'], { B: { settings: { [PROVIDE]: true } } });
+  net.wire = ({ from, chunk }) => (from === 'target' ? new Promise(() => {}) : chunk);
+  await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(100))]);
+  await until(() => net.active.size === 1, 'A 的在取');
+  // C 不在线，它的那份在退避；随后一条新消息让投影卡在写会话记录上。
+  net.offline(c);
+  await send(net, c, b, [await attach(c, { peer: b.root }, randomBytes(101))]);
+  await until(async () => (await answer(b, await blobOf(b, c)))[2] === AWAY, 'C 的在退避');
+  const { put } = b.coda;
+  let release;
+  const stuck = new Promise(resolve => { release = resolve; });
+  let writing = 0;
+  b.coda.put = async (...args) => { writing++; await stuck; return put(...args); };
+  try {
+    await send(net, a, b, undefined, { text: '卡住投影', tell: false });
+    net.touch(b);
+    await until(() => writing === 1, '投影卡在写入');
+    assert.equal(net.active.size, 1);
+    const count = dials(net, b).length;
+    await b.host.setSettings({ [PROVIDE]: false });
+    await until(() => net.active.size === 0, '没等投影写完就断了');
+    net.online(c);
+    await net.clock.advance(120_000);
+    await pause();
+    assert.deepEqual([dials(net, b).length, writing], [count, 1], '到点的也不再新取，投影仍卡着');
+  } finally { release(); }
+  await b.service.settled();
+  assert.deepEqual(await b.sessions(), {});
+});
+
 test('解除好友、退群：停取，没取到的答取不到，已有的照样能看', async t => {
   const [net, a, b] = await network(t, ['A', 'B']), group = await groupOf(a, b), [dm, shared] = [randomBytes(100), randomBytes(101)];
   await send(net, a, b, [await attach(a, { peer: b.root }, dm)]);
@@ -288,16 +290,22 @@ test('解除好友、退群：停取，没取到的答取不到，已有的照�
   await arrived(b, had);
   await arrived(b, hadShared);
   net.wire = ({ from, chunk }) => (from === 'target' ? new Promise(() => {}) : chunk);
-  await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(200))]);
+  // 同一个人的原件一次只取一份：单聊带预览图，走预览那一路，两段对话才同时有一条在取。
+  await send(net, a, b, [await attach(a, { peer: b.root }, randomBytes(200), { preview: randomBytes(20) })]);
   await a.engine.sendText(group, '[图片] b.jpg', undefined, { attachments: [await attach(a, { group }, randomBytes(201))] });
   await until(async () => (await b.texts(group)).length === 2, 'B 收到第二条');
   const [never, neverShared] = [await blobOf(b, a), await blobOf(b, group)];
   assert.equal((await answer(b, neverShared))[0], 409);
+  // 此刻还开着的取件通道各是哪段对话的。
+  const open = () => a.tunnelSeen.handle.filter(peer => [...net.active].some(tunnel => tunnel.id === peer.tunnelId)).map(peer => peer.context).sort();
+  await until(() => open().length === 2, '两条都开着');
+  assert.deepEqual(open(), [convOf(a, b), group]);
 
   await b.engine.leaveGroup(group);
   await b.service.settled();
   assert.deepEqual(await answer(b, neverShared), [404, 'not_found']);
-  await until(() => [...net.active].every(tunnel => tunnel.path[0] !== b || tunnel.path[1] !== a) || net.active.size <= 1, '群里的停了');
+  await until(() => !open().includes(group), '群里的停了');
+  assert.deepEqual(open(), [convOf(a, b)], '单聊的不受影响');
   net.unfriend(a, b);
   await b.settled();
   await b.service.settled();

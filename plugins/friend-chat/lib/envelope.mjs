@@ -11,12 +11,16 @@ const MEDIA = new Set(['audio', 'image', 'video', 'file']);
 const CHANGES = new Set(['recall', 'edit', 'reaction']);
 /** 单个附件原件、一条消息的附件个数、单张预览图的上限。 */
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024, MAX_ATTACHMENTS = 9, MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+/** 一条语音最长多少秒，按界面取整后的秒数算。 */
+export const MAX_VOICE_SECONDS = 60;
 // 一条消息里缩略图合计至多这么多；带附件的正文内容另给信封的其余字段留 1 KiB。
 const MAX_THUMBS_BYTES = 36 * 1024, MAX_CONTENT_BYTES = MAX_BODY_BYTES - 1024;
 
 export function invalidInput(message) {
   return Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
 }
+
+const unsupported = message => Object.assign(new Error(message), { code: 'unsupported', effects: 'none' });
 
 const isEventId = id => typeof id === 'string' && id.length > 0 && id.isWellFormed() && /^[^\s/\p{Cc}]+$/u.test(id);
 const isRecordId = (conv, id) => {
@@ -119,6 +123,34 @@ function cleanAttachment(one) {
 
 /** 收到的附件描述：不合规的那个丢掉，其余至多取前 9 个。 */
 export const cleanAttachments = value => (Array.isArray(value) ? value : []).map(cleanAttachment).filter(Boolean).slice(0, MAX_ATTACHMENTS);
+
+/**
+ * `post` 的片段里要发的附件（单聊、群聊共用的校验）：没有附件给 null，否则 `{ caption?, files }`，files 是引用本机上传的媒体片段。
+ * 至多一段非空附言、放在最前，其后至多 9 个附件；语音单独成一条、不带附言；不与引用混在一条。不合的一律 unsupported。
+ */
+export function outgoingMedia(parts) {
+  const files = parts.filter(part => MEDIA.has(part.type));
+  if (!files.length) return null;
+  if (parts.some(part => part.type === 'reference')) throw unsupported('附件和引用不能放在一条消息里');
+  const caption = parts[0].type === 'text' ? parts[0].text : undefined;
+  if (caption === '' || parts.length !== files.length + (caption === undefined ? 0 : 1)) throw unsupported('附言至多一段、不能为空，须放在附件前面');
+  if (files.length > MAX_ATTACHMENTS) throw unsupported(`一条消息至多 ${MAX_ATTACHMENTS} 个附件`);
+  if (files.some(part => part.type === 'audio') && parts.length > 1) throw unsupported('语音须单独成一条，不带附言');
+  if (files.some(part => part.upload === undefined)) throw unsupported('附件须先上传到这台电脑');
+  return { ...(caption === undefined ? {} : { caption }), files };
+}
+
+/**
+ * 一个要发的附件的描述，还差接管后才知道的 size、sha256 与 preview：type、name 与展示信息以片段为准，片段没写的用上传自带的；
+ * 语音只有类型与时长。超过 100 MiB，或语音超过 60 秒，给 unsupported。
+ */
+export function outgoingAttachment(part, upload) {
+  const given = { ...upload, ...part }, out = { type: part.type, name: part.name };
+  for (const key of part.type === 'audio' ? ['mime', 'duration'] : ['mime', 'width', 'height', 'duration', 'thumb']) if (given[key] !== undefined) out[key] = given[key];
+  if (upload.size > MAX_ATTACHMENT_BYTES) throw unsupported(`「${part.name}」超过 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB，发不了`);
+  if (part.type === 'audio' && Math.round(out.duration) > MAX_VOICE_SECONDS) throw unsupported(`语音超过 ${MAX_VOICE_SECONDS} 秒，发不了`);
+  return out;
+}
 
 /**
  * 带附件的消息读给 App 的片段（单聊、群聊共用）：附言（有才有）＋各媒体片段。`parts` 是正文里的片段，`attachments` 是校验过的描述，

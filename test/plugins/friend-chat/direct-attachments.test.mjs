@@ -24,7 +24,7 @@ async function network(t, names) {
 async function takeIn(from, to, bytes) {
   const path = join(from.dir, `upload-${sha(bytes).slice(0, 8)}`);
   await writeFile(path, bytes);
-  return from.engine.takeInAttachment({ ...to, path });
+  return from.engine.takeInAttachment({ ...(to.group ? to : { conv: dmConversationId(from.root, to.peer) }), path });
 }
 const fetchFrom = (by, from, sha256, options) => by.engine.cacheDirectAttachment({ peer: from.root, machine: from.machine, sha256, ...options });
 const heldBy = async (node, sha256) => (await stat(join(node.dir, 'group-attachments', 'partial', sha256)).catch(() => null))?.size ?? 0;
