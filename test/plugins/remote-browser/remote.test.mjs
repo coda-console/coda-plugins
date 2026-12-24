@@ -384,17 +384,36 @@ test('连接结束在日志写一行数字：字段齐全，没有网址、标�
   assert.deepEqual(Object.keys(rest.levels).sort(), ['60@1', '85@full']);
 });
 
-test('被接管、浏览器退出、关闭：日志写明怎么结束的', async t => {
+test('被接管、浏览器退出、关闭、插件停下：日志各写一行怎么结束的；停下后定时器都清掉', async t => {
   const { remote, chromes } = setup(t), lines = [], ends = () => lines.filter(line => line.startsWith('{')).map(line => JSON.parse(line).end);
   t.mock.method(console, 'error', line => lines.push(line));
-  for (const end of [() => {}, () => chromes[0].exit(), page => page.act({ action: 'close' })]) {
+  // 还没到点、也没清掉的定时器。
+  const pending = new Set();
+  for (const name of ['setTimeout', 'setInterval']) {
+    const set = globalThis[name];
+    t.mock.method(globalThis, name, (run, ms) => { const timer = set(() => { if (name === 'setTimeout') pending.delete(timer); run(); }, ms); pending.add(timer); return timer; });
+  }
+  for (const name of ['clearTimeout', 'clearInterval']) {
+    const clear = globalThis[name];
+    t.mock.method(globalThis, name, timer => { pending.delete(timer); clear(timer); });
+  }
+  // 插件停下走的是 `remote.close()`；停下时心跳、补清晰图、缺着的那批输入都正在等。
+  const stop = async page => {
+    await say(page, 2, '乙');
+    chromes.at(-1).frame('动');
+    await tick();
+    assert.equal(pending.size, 3);
+    await remote.close();
+    assert.equal(pending.size, 0);
+  };
+  for (const end of [() => {}, () => chromes[0].exit(), page => page.act({ action: 'close' }), stop]) {
     const page = client(remote);
     await page.connect();
     await page.view();
     await end(page);
     await tick();
   }
-  assert.deepEqual(ends(), ['taken', 'crashed', 'closed']);
+  assert.deepEqual(ends(), ['taken', 'crashed', 'closed', 'closed']);
 });
 
 test('触摸：还有手指在屏幕上时，抬起一根写成移动', async t => {
