@@ -1,9 +1,9 @@
-// 远程浏览器的插件入口：随后端启动，写资源行，登记流式服务 page。浏览器有人连上才开。
+// 远程浏览器的插件入口：随后端启动，写资源行与自己的记录，登记两个入口：给机主的服务 page，给好友的流 page。浏览器有人连上才开。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Launcher } from './lib/launch.mjs';
-import { Remote } from './lib/remote.mjs';
-import { resourceSpec, KEY, RESOURCE } from './lib/resource.mjs';
+import { friend, Remote } from './lib/remote.mjs';
+import { BROWSER, resourceSpec, KEY, RESOURCE } from './lib/resource.mjs';
 
 export async function activate(coda, { platform = process.platform, ...options } = {}) {
   coda.views.register('browser', { open() {} });
@@ -14,13 +14,13 @@ export async function activate(coda, { platform = process.platform, ...options }
 
   let settings = await coda.settings.get();
   const setting = (name, otherwise) => settings[`remote-browser.${name}`] ?? otherwise;
-  const file = join(coda.plugin.state, 'pages.json');
+  const file = person => join(coda.plugin.state, person ? `pages-${person}.json` : 'pages.json');
   const launcher = new Launcher(coda, () => ({ path: setting('path', '').trim(), memory: setting('memoryLimit', 0) }), options);
   const remote = new Remote({
     launcher,
     pages: {
-      load() { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return {}; } },
-      save(pages) { writeFileSync(file, JSON.stringify(pages), { mode: 0o600 }); },
+      load(person) { try { return JSON.parse(readFileSync(file(person), 'utf8')); } catch { return {}; } },
+      save(person, pages) { writeFileSync(file(person), JSON.stringify(pages), { mode: 0o600 }); },
     },
     idleMinutes: () => setting('idleMinutes', 10),
     changed: () => publish(),
@@ -48,6 +48,8 @@ export async function activate(coda, { platform = process.platform, ...options }
   coda.onDispose(() => watching.dispose());
 
   await coda.serve('page', (request, context) => remote.handle(request, context));
+  await coda.stream(BROWSER, 'page', (request, context) => remote.handle(request, context, friend), { ended: who => remote.ended(who) });
+  await coda.put({ kind: BROWSER, key: 'local' }, { spec: { name: '远程浏览器' } });
   publish();
   check();
 }

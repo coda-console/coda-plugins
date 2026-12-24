@@ -289,7 +289,7 @@ test('501 次输入拆成两批：各带各的时刻，分别结算出 500 与 1
 // —— 画面与坐标 ——
 test('解码不堆积：正在解时只留最新一张，坏的跳过', async () => {
   const waiting = [], drawn = [], image = { close() {} };
-  const latest = new Latest({ decode: frame => new Promise((resolve, reject) => waiting.push({ frame, resolve: () => resolve(image), reject })), draw: (_, frame) => drawn.push(frame) });
+  const latest = new Latest({ decode: frame => new Promise((resolve, reject) => waiting.push({ frame, resolve: () => resolve(image), reject })), draw: (_, frame) => drawn.push(frame), skip() {} });
   for (const frame of [1, 2, 3, 4]) latest.push(frame);
   waiting.shift().resolve();
   await settle();
@@ -303,10 +303,12 @@ test('解码不堆积：正在解时只留最新一张，坏的跳过', async ()
   assert.deepEqual(drawn, [1]);
 });
 
-test('解码时被顶掉的那几张带着的操作，由画出来的那张交代，按画出来的时刻算', async () => {
+test('解码时被顶掉的、解不开的那几张带着的操作，由画出来的那张交代，按画出来的时刻算；解不开的也说处理过了，不带样本', async () => {
   let now = 0;
-  const meter = new Meter(() => now), waiting = [], told = [];
-  const latest = new Latest({ decode: () => new Promise(resolve => waiting.push(() => resolve({ close() {} }))), draw: (_, frame) => told.push([frame.number, meter.drew(frame)]) });
+  const meter = new Meter(() => now), waiting = [], told = [], sent = [];
+  const receipts = new Receipts({ send: async ({ frame, operations, local }) => { sent.push([frame, operations, local]); }, gone() {}, clock: () => now });
+  const latest = new Latest({ decode: () => new Promise((resolve, reject) => waiting.push(good => good === false ? reject(new Error('坏图')) : resolve({ close() {} }))),
+    draw: (_, frame) => told.push([frame.number, meter.drew(frame)]), skip: ({ number }) => receipts.done(number) });
   const come = (number, first, input, browser) => latest.push({ number, first, input, browser, at: now, quality: 60, scale: 1 });
   for (const seq of [1, 2, 3]) meter.sent(seq, [seq * 10]);
   now = 100;
@@ -322,6 +324,22 @@ test('解码时被顶掉的那几张带着的操作，由画出来的那张交�
   await settle();
   assert.deepEqual(told, [[1, { local: 30, operations: [] }], [4, { local: 50, operations: [140, 130, 120] }]]);
   assert.equal(meter.middle('browser'), 40);
+  // 连着两张解不开，头一张解的时候后一张已经在等，后一张解完了才来下一张。
+  receipts.start();
+  for (const seq of [4, 5, 6]) meter.sent(seq, [now]);
+  come(5, 4, 4, 50);
+  come(6, 5, 5, 60);
+  waiting.shift()(false);
+  await settle();
+  waiting.shift()(false);
+  await settle();
+  now = 170;
+  come(7, 6, 6, 70);
+  now = 180;
+  waiting.shift()();
+  await settle();
+  assert.deepEqual(told.slice(2), [[7, { local: 10, operations: [30, 30, 30] }]]);
+  assert.deepEqual(sent, [[5, [], []], [6, [], []]]);
 });
 
 test('坐标：一比一；电脑版缩到屏幕宽；出了画面按在边上', () => {
@@ -520,11 +538,52 @@ test('连接：被接管、浏览器没了、没有浏览器、不给用，都�
     await say(event);
     await stopped(state);
   }
-  for (const [status, code, name] of [[503, 'browser_unavailable', 'unavailable'], [403, 'forbidden', 'refused']]) {
-    server.connect = () => ({ status, error: { code, message: '原因' } });
-    link.start();
+  server.connect = () => ({ status: 503, error: { code: 'browser_unavailable', message: '原因' } });
+  link.start();
+  await settle();
+  await stopped({ name: 'unavailable', reason: '原因' });
+});
+
+test('连接：别人在用、对方停止了分享，都停下不重试；一开始就不给用的说原因', async t => {
+  const { link, server, states, wait, say } = wire(t, () => ({ status: 403, error: { code: 'forbidden', message: '原因' } }));
+  const stopped = async state => { const asked = server.asked.length; await wait(60_000); assert.deepEqual([states.at(-1), server.asked.length], [state, asked]); };
+  const connect = async answer => { server.connect = () => answer; link.start(); await settle(); };
+  link.start();
+  await settle();
+  await stopped({ name: 'refused', reason: '原因' });
+  await connect({ status: 409, error: { code: 'busy', message: '有人' }, by: null, owner: false });
+  await stopped({ name: 'busy', by: null, owner: false });
+  await connect({ session: 's' });
+  await say({ type: 'busy', by: null, owner: true });
+  await stopped({ name: 'busy', by: null, owner: true });
+  await connect({ session: 's' });
+  await say({ type: 'exit', reason: 'stopped', message: '对方已停止分享' });
+  await stopped({ name: 'ended' });
+  // 宿主先断了流，没来得及说：重连一次就知道了。
+  await connect({ session: 's' });
+  server.connect = () => ({ status: 403, error: { code: 'forbidden', message: '原因' } });
+  server.stream.close();
+  await settle();
+  await wait(delayOf(0));
+  await stopped({ name: 'ended' });
+});
+
+test('连接：那台机器离线、插件停用，马上说原因，接着重试，好了自己连上', async t => {
+  // 标题画在 main.mjs 里，这里没有页面，对着拼出来的那一份看。
+  assert.ok((await build()).includes('offline: `${machine} 离线`'));
+  const { link, server, wait } = wire(t);
+  link.start();
+  await settle();
+  for (const code of ['offline', 'service_unavailable']) {
+    server.connect = () => ({ status: 503, error: { code, message: '原因' } });
+    server.stream.close();
     await settle();
-    await stopped({ name, reason: '原因' });
+    assert.equal(link.state.name, 'reconnecting');
+    await wait(delayOf(0));
+    assert.deepEqual(link.state, { name: 'failed', code, reason: '原因' });
+    server.connect = () => ({ session: 's' });
+    await wait(delayOf(1));
+    assert.equal(link.live, true);
   }
 });
 

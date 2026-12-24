@@ -2,10 +2,12 @@
 //   opening              正在打开
 //   live                 连着
 //   reconnecting         断了，正在重连
-//   failed { reason }    连不上；还在自己重试，也可以手动
+//   failed { code, reason }  连不上；还在自己重试，也可以手动
 //   refused { reason }   不给用，不再重试
 //   unavailable { reason }  那台机器上没有可用的浏览器
-//   taken { by }         被接管
+//   taken { by }         被自己的另一台设备接管
+//   busy { by, owner }   别人在用；`by` 只有机主看得到，`owner` 是被机主接过去了
+//   ended                对方停止了分享
 //   closed { crashed, reason }  浏览器关了或意外退出了
 //   stopped              页面不看了
 import { decoder, EVENT, FRAME } from './wire.mjs';
@@ -13,9 +15,11 @@ import { decoder, EVENT, FRAME } from './wire.mjs';
 export const SILENCE = 25_000, CONNECT_WITHIN = 90_000, GIVE_UP = 20_000, LONGEST = 15_000, LAST_WORDS = 1500, ANSWER_WITHIN = 15_000;
 export const delayOf = tries => Math.min(LONGEST, 500 * 2 ** tries);
 const FINAL = { forbidden: 'refused', unsupported: 'unavailable', browser_unavailable: 'unavailable' };
+// 宿主给的：那台机器离线、那边的插件停用或正在升级。说明原因，接着重试。
+const AWAY = ['offline', 'service_unavailable'];
 
 export class Link {
-  #fetch; #base; #hello; #on; #run = null; #last = null; #session = null; #tries = 0; #downAt = null; #wake = null;
+  #fetch; #base; #hello; #on; #run = null; #last = null; #session = null; #tries = 0; #downAt = null; #wake = null; #been = false;
   state = { name: 'stopped' };
 
   // `hello()` 是 /connect 的请求体，自动重连的再带上 `auto`：那时有别人在用就不接管；`on`：{ state(状态), event(事件), frame(画面), open() 新的一次连接开始了 }。
@@ -62,7 +66,7 @@ export class Link {
     const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
     if (response.status === 204) return null;
     const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
-    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by });
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by, owner: answer.owner });
     return answer;
   }
   input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
@@ -88,11 +92,15 @@ export class Link {
       run.abort();
       this.#session = null;
       if (problem?.code === 'taken') return this.#end({ name: 'taken', by: problem.by });
+      if (problem?.code === 'busy') return this.#end({ name: 'busy', by: problem.by, owner: problem.owner });
+      // 连上过又不给用了：分享停止了。
+      if (problem?.code === 'forbidden' && this.#been) return this.#end({ name: 'ended' });
       const final = FINAL[problem?.code];
       if (final) return this.#end({ name: final, reason: problem.message });
       const was = this.state.name;
       this.#downAt ??= Date.now();
       if (was === 'live') this.#set({ name: 'reconnecting' });
+      else if (AWAY.includes(problem?.code)) this.#set({ name: 'failed', code: problem.code, reason: problem.message });
       else if (was === 'opening' || Date.now() - this.#downAt >= GIVE_UP) this.#set({ name: 'failed', reason: problem?.code === 'browser_error' ? problem.message : null });
       await new Promise(resolve => {
         const timer = setTimeout(resolve, delayOf(this.#tries++));
@@ -115,6 +123,7 @@ export class Link {
       const { session } = await this.post('connect', { ...this.#hello(), auto }, run.signal);
       if (!mine()) return;
       this.#session = session;
+      this.#been = true;
       heard();
       const response = await this.#fetch(`${this.#base}/view?session=${session}`, { signal: run.signal });
       if (!response.ok) throw new Error('画面没有接上');
@@ -136,6 +145,8 @@ export class Link {
           else if (message.type === EVENT) {
             const { event } = message;
             if (event.type === 'taken') { run.abort(); return this.#end({ name: 'taken', by: event.by }); }
+            if (event.type === 'busy') { run.abort(); return this.#end({ name: 'busy', by: event.by, owner: event.owner }); }
+            if (event.type === 'exit' && event.reason === 'stopped') return this.#end({ name: 'ended' });
             if (event.type === 'exit') return this.#end({ name: 'closed', crashed: event.reason === 'crashed', reason: event.message });
             this.#on.event(event);
           }

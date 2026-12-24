@@ -4,7 +4,7 @@ import { homedir, hostname, totalmem } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Cdp } from './cdp.mjs';
-import { Failure } from './failure.mjs';
+import { Failure, Stuck, unlessStuck } from './failure.mjs';
 
 export const CANDIDATES = ['google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser', '/snap/bin/chromium', '/opt/google/chrome/chrome'];
 const MB = 1024 * 1024, MIN_MEMORY = 600, MAX_MEMORY = 4096;
@@ -41,7 +41,9 @@ export function isSnap(file) {
 }
 
 export class Launcher {
-  #coda; #settings; #snapProfile; #candidates;
+  #coda; #settings; #snapProfile; #candidates; #last = Promise.resolve();
+  // 有浏览器没退干净时的那个错误：有了就再也不开。
+  stuck = null;
 
   // `settings()` 给 { path, memory }；`snapName` 是 snap 版的资料目录名，测试换成自己的，不碰正式资料。
   constructor(coda, settings, { home = homedir(), candidates = CANDIDATES, snapName = 'coda-remote-browser' } = {}) {
@@ -60,8 +62,12 @@ export class Launcher {
   #keep(file, problem) {
     writeFileSync(this.#cacheFile, JSON.stringify({ ...this.#cache(), [file]: { mtime: statSync(file).mtimeMs, problem } }));
   }
-  #profile(file) {
-    return file && isSnap(file) ? this.#snapProfile : join(this.#coda.plugin.state, 'profile');
+  // 两种装法各自的资料目录，按人分：`person` 是空串的是机主。
+  #profiles(person) {
+    return [join(this.#coda.plugin.state, 'profile'), this.#snapProfile].map(profile => person ? `${profile}-${person}` : profile);
+  }
+  #profile(file, person = '') {
+    return this.#profiles(person)[isSnap(file) ? 1 : 0];
   }
   #files() {
     const { path } = this.#settings();
@@ -77,25 +83,26 @@ export class Launcher {
 
   // 有没有能用的：没试过的各开一次就关，用完即删的资料目录。都不行就抛出原因。
   async check() {
+    if (this.stuck) throw this.stuck;
     const problems = [];
     for (const file of this.#files()) {
       const known = this.#known(file), profile = `${this.#profile(file)}-check`;
       if (known && !known.problem) return;
       if (known) { problems.push(known.problem); continue; }
       try { return await (await this.#start(file, { profile, scale: 1 })).close(); }
-      catch (error) { problems.push(error.message); }
+      catch (error) { unlessStuck(error); problems.push(error.message); }
       finally { rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); }
     }
     throw this.#refused(problems);
   }
 
   // 开一个来用：先试没失败过的；以前失败的可能已经修好（如装了沙箱），最后也再试一次。
-  async open({ scale, zone }) {
+  async open({ person, scale, zone }) {
     const problems = [], failed = file => this.#known(file)?.problem ? 1 : 0;
     for (const file of this.#files().toSorted((a, b) => failed(a) - failed(b))) {
-      try { return await this.#start(file, { profile: this.#profile(file), scale, zone }); } catch (error) { problems.push(error.message); }
+      try { return await this.#start(file, { profile: this.#profile(file, person), scale, zone }); } catch (error) { problems.push(error.message); }
     }
-    throw this.#refused(problems);
+    throw this.stuck ?? this.#refused(problems);
   }
 
   #env() {
@@ -112,7 +119,19 @@ export class Launcher {
     } catch { return false; }
   }
 
-  async #start(file, { profile, scale, zone }) {
+  // 同一时间只有一个浏览器在：检查时试开的、给人用的，都等前一个完全退出。有一个没退干净，就再也不开。
+  async #start(file, options) {
+    const before = this.#last, { promise, resolve } = Promise.withResolvers();
+    this.#last = promise;
+    await before;
+    try {
+      if (this.stuck) throw this.stuck;
+      const chrome = await this.#launch(file, options);
+      chrome.exited.then(resolve, resolve);
+      return chrome;
+    } catch (error) { resolve(); throw error; }
+  }
+  async #launch(file, { profile, scale, zone }) {
     prepare(profile);
     prefer(profile);
     const snap = isSnap(file), limit = `MemoryMax=${memoryLimit(this.#settings().memory)}M`;
@@ -127,7 +146,7 @@ export class Launcher {
     let said = '';
     child.stderr.on('data', chunk => { said = (said + chunk).slice(-8192); });
     const cdp = new Cdp(child.stdin, child.stdout);
-    const exited = child.exited.catch(() => null).then(() => { cdp.close(); });
+    const exited = child.exited.catch(() => null).then(() => { cdp.close(); return emptied(child.pid); }).catch(error => { throw this.stuck = error; });
     let version;
     try { version = await cdp.send('Browser.getVersion', {}, undefined, { timeout: STARTS }); }
     catch {
@@ -157,11 +176,21 @@ export class Launcher {
     return !!scope && this.#run('systemctl', ['--user', 'set-property', '--runtime', scope, limit]);
   }
 
-  // 删掉全部资料：两种装法各自的目录。
-  wipe() {
-    for (const profile of [join(this.#coda.plugin.state, 'profile'), this.#snapProfile])
+  // 删掉这个人的全部资料。
+  wipe(person) {
+    for (const profile of this.#profiles(person))
       rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   }
+}
+
+// 主进程退了，辅助进程要晚一点才退：整个进程组都没了才算退出，迟迟不退的结束掉，还在就抛错。宿主起的每个进程自成一组。
+async function emptied(group) {
+  const signal = name => { try { return process.kill(-group, name); } catch (error) { return error.code !== 'ESRCH'; } };
+  for (const name of [0, 'SIGKILL']) {
+    signal(name);
+    for (const end = Date.now() + CLOSES; Date.now() < end; await sleep(20)) if (!signal(0)) return;
+  }
+  throw new Stuck();
 }
 
 // 资料目录只给本人；上次异常退出留下的锁拿掉，锁的主人还在用这个目录就不动它。
