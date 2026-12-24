@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { exchangeLength, messageText, toolRejection } from './session.mjs';
 import { pageEvent } from './events.mjs';
+import { refusal } from './refusal.mjs';
 
 export const responseCode = 'response_failed';
 const causes = {
@@ -235,11 +236,11 @@ export class Turns {
         const fromNetwork = data.source === 'network';
         // 网络正文已随页面记录记下，回答一栏留给 DOM 读数。
         this.#note('completed', { id: data.id, answer: fromNetwork ? undefined : data.finalText });
-        // 支持重写的脚本会等这里裁决。要重写时本轮保持打开，网页在同页发出纠错消息后再次交来候选。
+        // 支持重写的脚本会等这里裁决。要重写时本轮保持打开，网页在同页发出纠错或提醒后再次交来候选。
         const { prompt, ...verdict } = this.#review?.(data.finalText, fromNetwork, data.rewrite === true) ?? {};
         if (verdict.result) this.#note('verdict', { id: data.id, ...verdict });
         if (prompt) {
-          // 坏请求和纠错消息都留在网页上，同样计入网页累计长度。
+          // 被退回的回答和这条消息都留在网页上，同样计入网页累计长度。
           this.#abortState.attachmentChars += exchangeLength(prompt, data.finalText);
           return res.status(200).json({ id: data.id, rewrite: prompt });
         }
@@ -257,12 +258,18 @@ const end = '【END_RESPONSE】';
 export const invalidRequest = '网页工具请求格式无效，本批工具未执行。';
 export const rewriteFailed = '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。';
 
-const protocolText = id => [
-  'Pi runs the tools listed below on your behalf. You can use those tools by returning exactly one JSON line with the current pi_request and at least one call. If the task requires reading a file or using a tool, first return only this tool request. Answer directly only when the task requires no tool. Never return an empty calls array.',
+const protocolFormat = id => [
   '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
   // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
   String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
 ].join('\n');
+
+// 用机主口吻讲清转发关系，否则网页模型可能把「你可以用工具」当成可疑说法而拒绝。
+const protocolText = id => '我在用本机程序 Pi 转发这段对话。你访问不了我的电脑，这没关系：需要读文件或用下面的工具时，请只回复一行 JSON 请求。' +
+  'Pi 会在我的电脑上执行，再把结果作为下一条消息发给你。不需要工具时直接回答。\n' + protocolFormat(id);
+
+const refusalReminder = id => '你不需要自己访问我的电脑。Pi 会替你执行上面列出的工具：需要时请只回复一行 JSON 请求（用新的 pi_request），' +
+  'Pi 会把结果发给你；如果这个任务确实不需要工具，就直接回答。\n\n' + protocolFormat(id);
 
 // 先按原结构组装，按 LF 规范化后的实际 UTF-16 长度选路。角色边界只来自消息数组。
 function planInput(messages, schema, id) {
@@ -448,16 +455,17 @@ export async function runTurn(run, { messages, schema, hasTools = Boolean(schema
     const { calls, issue } = requests(text.trim(), rejectedId, raw, checkTools);
     return calls || issue ? { issue: { code: 'stale_request', detail: '沿用了已作废的 pi_request 编号' } } : {};
   }
-  // 网页交来完整候选后等这里裁决。整批校验通过前不结束本轮，每个逻辑轮最多请模型重写一次。
+  // 网页交来完整候选后等这里裁决。整批校验通过前不结束本轮，格式纠错和拒答提醒合计每个逻辑轮最多一次。
   function review(text, raw, canRewrite) {
     if (!id) return;
     const { calls, issue } = inspect(text, raw);
-    const verdict = { result: issue ? 'invalid' : calls ? 'tools' : 'text', ...issue };
-    if (!issue || rejectedId || !canRewrite) return verdict;
+    const refused = issue || calls ? undefined : refusal(text);
+    const verdict = { result: issue ? 'invalid' : calls ? 'tools' : 'text', ...issue, ...refused };
+    if (!(issue || refused) || rejectedId || !canRewrite) return verdict;
     rejectedId = id;
     id = requestId();
-    return { ...verdict, rewriteId: id,
-      prompt: '上一条工具请求没有执行：' + issue.detail + '。\n请用下面的新 pi_request 重写。\n\n' + protocolText(id) };
+    return { ...verdict, rewriteId: id, prompt: refused ? refusalReminder(id) :
+      '上一条工具请求没有执行：' + issue.detail + '。\n请用下面的新 pi_request 重写。\n\n' + protocolText(id) };
   }
   const final = await run({ ...plan, review, files: [], thinkingLevel: 'off', abortState, maxRetries: 0,
     onCleanDelta(delta) {

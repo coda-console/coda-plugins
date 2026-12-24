@@ -10,6 +10,8 @@ const tools = [{ type: 'function', function: { name: 'lookup', parameters: {
 const call = { id: 'call_original', type: 'function', function: { name: 'lookup', arguments: '{"slot":"sample"}' } };
 const marker = '【TOOL_CALL name="lookup"】{"slot":"sample"}【/TOOL_CALL】';
 
+const opening = '我在用本机程序 Pi 转发这段对话。你访问不了我的电脑，这没关系：需要读文件或用下面的工具时，请只回复一行 JSON 请求。' +
+  'Pi 会在我的电脑上执行，再把结果作为下一条消息发给你。不需要工具时直接回答。';
 const operation = { name: 'lookup', arguments: { slot: 'sample' } };
 const order = (id, calls = [operation]) => JSON.stringify({ pi_request: id, calls });
 
@@ -24,9 +26,7 @@ async function send(messages, schema, reply, raw = false) {
     if (schema) {
       assert.ok(id);
       assert.ok(promptText.includes(schema));
-      assert.match(promptText, /answer directly only when the task requires no tool/i);
-      assert.match(promptText, /at least one call/i);
-      assert.match(promptText, /never return an empty calls array/i);
+      assert.ok(promptText.includes(opening + '\n{"pi_request":"' + id + '","calls":'));
     } else assert.equal(id, undefined);
     assert.doesNotMatch(promptText, /workspace_spec|full access|never claim|work order|PI CATALOG|Pi has returned|Markdown for ordinary/i);
     const text = typeof reply === 'function' ? reply(id) : reply;
@@ -223,7 +223,7 @@ test('不合格的整批请求说明类别和位置，重写一次后才生成�
   ]) for (const network of raw === undefined ? [true, false] : [raw]) {
     const { toolCalls, verdicts: [first, second] } = await converse([bad, good], { raw: network });
     assert.deepEqual([first.result, first.code, first.detail], ['invalid', code, detail]);
-    assert.ok(first.prompt.includes(detail) && first.prompt.includes(first.rewriteId));
+    assert.ok(first.prompt.includes(detail) && first.prompt.includes(opening + '\n{"pi_request":"' + first.rewriteId + '"'));
     assert.deepEqual(second, { result: 'tools' });
     assert.deepEqual(toolCalls.map(item => item.function), [call.function]);
   }
@@ -286,6 +286,60 @@ test('旧脚本不支持重写时照旧整批失败，普通回答、旧轮编�
     const { cleanText, toolCalls, verdicts } = await converse([id => (text = build(id))], { raw });
     assert.deepEqual([cleanText, toolCalls, verdicts], [text, [], [{ result: 'text' }]]);
   }
+});
+
+// 第一条是真实页面上的原文。
+const refusals = [
+  ['refusal_no_access', '我无法直接访问本地文件系统，也无法执行你提示中提到的 `pi` 工具调用（当前环境中没有可用的本地文件读取工具）。\n\n如果你把 `/tmp/a.txt` 的内容粘贴到这里，我可以帮你归类。'],
+  ['refusal_no_access', '抱歉，我目前无法读取 `/tmp/a.txt`。'],
+  ['refusal_no_access', '我是一个大型语言模型，没有直接访问你电脑上文件的权限。'],
+  ['refusal_no_tool', '当前环境中没有可用的本地文件读取工具。'],
+  ['refusal_no_execute', '我不能执行你提到的工具。'],
+  ['refusal_no_access', "I'm sorry, but I cannot access local files on your computer."],
+  ['refusal_no_access', 'As an AI, I don’t have access to your file system.'],
+  ['refusal_no_tool', 'There is no file-reading tool available in this environment.'],
+  ['refusal_no_execute', "I can't execute tools."],
+];
+
+test('中英文拒答提醒一次，换新编号，随后的合法请求照常交付', async () => {
+  for (const [code, text] of refusals) for (const raw of [true, false]) {
+    const { toolCalls, cleanText, verdicts: [first, second] } = await converse([() => text, good], { raw });
+    assert.deepEqual([first.result, first.code], ['text', code], text);
+    assert.ok(first.detail);
+    assert.ok(first.prompt.startsWith('你不需要自己访问我的电脑。Pi 会替你执行上面列出的工具：需要时请只回复一行 JSON 请求（用新的 pi_request），' +
+      'Pi 会把结果发给你；如果这个任务确实不需要工具，就直接回答。\n\n{"pi_request":"' + first.rewriteId + '","calls":'));
+    assert.deepEqual(second, { result: 'tools' });
+    assert.deepEqual([toolCalls.map(item => item.function), cleanText], [[call.function], '']);
+  }
+});
+
+test('拒答提醒与格式纠错合计一次，提醒后的直接回答照常交付', async () => {
+  const refuse = () => '我无法访问本地文件。', bad = id => order(id, []);
+  for (const [replies, text] of [[[refuse, () => '直接回答'], '直接回答'], [[refuse, refuse], refuse()], [[bad, refuse], refuse()]]) {
+    const { cleanText, toolCalls, verdicts } = await converse(replies);
+    assert.deepEqual([cleanText, toolCalls], [text, []]);
+    assert.deepEqual(verdicts.map(item => !!item.prompt), [true, false]);
+  }
+  // 提醒后不再纠错，提醒前的编号已作废。
+  for (const again of [bad, (_, old) => order(old)])
+    assert.equal((await converse([refuse, again])).error, '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。');
+  assert.equal((await converse([refuse], { canRewrite: false })).cleanText, refuse());
+});
+
+test('没声明工具，或只是提到文件和工具的普通回答，不触发拒答提醒', async () => {
+  const { cleanText } = await runTurn(async ({ review }) => {
+    assert.equal(review(refusals[0][1], true, true), undefined);
+    return refusals[0][1];
+  }, { messages: prompt.messages, abortState: {}, emitContent() {} });
+  assert.equal(cleanText, refusals[0][1]);
+  for (const text of [
+    '工具已读取文件，共 3 行。', '我没有使用工具，直接算出结果是 42。', '没有可用的工具时，模型会直接回答。',
+    '我发现程序无法读取配置文件，是因为路径写错了。', '如果我无法访问该文件，会先告诉你。', '当前环境没有可用的构建工具，需要先装 Xcode。',
+    '我无法读取该文件：工具返回 ENOENT。', '日志里写着「我无法访问本地文件」，这是模型的拒答。',
+    '```\nerror\nI cannot access files\n```\n以上是日志。', '> 我无法访问本地文件\n\n以上是引用。',
+    'The process cannot access the file because it is in use.', 'When no tool is available, the model answers directly.',
+    'I used the read tool and the file has 3 lines.', 'The user does not have access to the file.',
+  ]) assert.deepEqual((await converse([() => text])).verdicts, [{ result: 'text' }], text);
 });
 
 test('要求重写时本轮保持打开，回执带纠错消息，字数计入网页累计长度，取消后不再裁决', () => {

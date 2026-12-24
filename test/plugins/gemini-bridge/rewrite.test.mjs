@@ -109,6 +109,27 @@ test('Chromium · 工具请求不合格时同页重写一次，合格后只交�
     assert.equal(app.pi.executed.length, 0);
   }));
 
+  for (const network of [true, false]) scenarios.push(t.test((network ? '网络' : 'DOM') + ' · 拒答后同页提醒一次，合法请求照常执行，仍直接回答就交付正文', async () => {
+    const app = await open(network);
+    const refusal = '我无法访问你的本地文件。';
+    let reminder;
+    assert.deepEqual(await app.ask('原题原文', () => refusal, (id, question) => {
+      reminder = { id, question };
+      return order(id);
+    }, () => '完成'), { content: '完成' });
+    assert.match(reminder.question, /^你不需要自己访问我的电脑。/);
+    assert.deepEqual(requestIds(reminder.question), [reminder.id]);
+    assert.doesNotMatch(reminder.question, /原题原文|\[TOOLS\]/);
+    assert.equal(app.pi.executed.length, 1);
+    assert.doesNotMatch(JSON.stringify(app.pi), /无法访问|你不需要自己访问/);
+    assert.deepEqual(await app.ask('再问', () => refusal, () => refusal), { content: refusal });
+    assert.equal((await app.sent()).length, 5);
+    const records = app.records();
+    assert.deepEqual(verdicts(records[0]).map(({ result, code, detail, rewriteId }) => [result, code, detail, rewriteId]),
+      [['text', 'refusal_no_access', '我无法访问你的本地文件', reminder.id], ['tools', undefined, undefined, undefined]]);
+    assert.deepEqual(verdicts(records.at(-1)).map(event => [event.code, !!event.rewriteId]), [['refusal_no_access', true], ['refusal_no_access', false]]);
+  }));
+
   scenarios.push(t.test('重写生成中取消立即停止，不执行工具，下一问换页后正常', async () => {
     const app = await open(true);
     const held = Promise.withResolvers(), controller = new AbortController();
