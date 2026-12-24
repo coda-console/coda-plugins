@@ -58,7 +58,7 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 4.2.2 只改文字：开工卡上开工后，后端不再以用户的名义往会话里发需求消息，需求原文附在「已开工」通知里，这条通知不叫醒 Agent，跟着这次运行下一次叫醒 Agent 的输入一起送到（通常是第一张任务，运行先结束或先失败时就是那个结果）；「简易开发」一节的说明跟着改。
 
-4.3.0 PR 地址不再写死 `github.com`：公网和私有部署的 GitHub Enterprise 都按 PR 地址里的主机处理。地址只认标准的 `https://<主机>/<owner>/<repo>/pull/<编号>`（主机须是带点的域名，不接受 http、用户信息、端口、查询参数、片段、末尾斜线或编号后的多余部分），各脚本统一用 `parsePrUrl` 解析；`gh api` 与 GraphQL 都显式带 `--hostname`，删分支的 Git 远程用 PR 所在主机，手动发起的 `coda:key` 也含主机（小写），不同主机上同名仓库的同号 PR 是不同的运行。查作者时 `GH_REPO` 在 `github.com` 上仍是 `owner/repo`，其他主机是 `主机/owner/repo`。源仓库名含 `.` 或 `..` 段的不再删分支。
+4.3.0 PR 地址不再写死 `github.com`：公网和私有部署的 GitHub Enterprise 都按 PR 地址里的主机处理。地址只认标准的 `https://<主机>/<owner>/<repo>/pull/<编号>`（主机是域名、短主机名或 IPv4，不接受 http、IPv6、用户信息、端口、查询参数、片段、末尾斜线或编号后的多余部分），各脚本统一用 `parsePrUrl` 解析；`gh api` 与 GraphQL（含删分支）都显式带 `--hostname`，手动发起的 `coda:key` 也含主机（小写），不同主机上同名仓库的同号 PR 是不同的运行。查作者时 `GH_REPO` 在 `github.com` 上仍是 `owner/repo`，其他主机是 `主机/owner/repo`。源仓库名含 `.` 或 `..` 段的不再删分支。
 
 5.0.0 需要 coda 后端支持 Agent 实例引用（[Coda #3285](https://github.com/coda-console/coda/issues/3285)），即插件 API Level 62（清单 `engines.coda: 62`，Level 61 及更早的后端不会装上这一版）：评审方的 `agent` 是实例引用 `coda://agents/<UUID>`，不再传 `coda-agent --agent-target`；按作者会话匹配评审组合时用 `github.event.coda.sessionAgentImpl`（实现 ID），行键照旧写实现 ID；摘要与 PR 评论里的评审方显示实例的名字（`coda resources explain` 的 `title`）。
 
@@ -103,10 +103,16 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 5.5.3 简易开发（`simple`）交出的 `memberReady` v1 去掉了需求交付未使用的 `lane` 字段。推送和开 PR 仍使用原分支。
 
+5.6.3 Git 和 gh 自己会的事交给它们，支持用 SSH 或 SSH 别名连接的 GitHub Enterprise：
+- 简易开发与反思开发查 PR、开 PR 不再从 origin 地址里截域名拼 `-R`，由 gh 从仓库远端认（SSH 别名它自己展开）。固定用 `origin`：只在这次进程的环境里记 `remote.origin.gh-resolved=base`、用空值盖掉别的远端经 `gh repo set-default` 记过的，并去掉 `GH_REPO` 和 `GH_HOST`（后者会把别的主机的远端筛掉）；不写仓库配置，Coda 用 `GIT_CONFIG_*` 传的 Git 凭据照旧。origin 的主机须已用 `gh auth login --hostname` 登录。
+- 没填目标分支时用 `git ls-remote --symref origin HEAD` 读 origin 的默认分支（`review-target-branch` 同样），读不到就报错。
+- PR 地址认 IPv4 和短主机名。
+- 合并后删远程分支改经 gh，只登录了 gh、Git 只配了 SSH 也能删。GitHub Enterprise Server 需要 3.14 或更新：更早版本的 `updateRefs` 还在预览期、要专门的请求头，脚本不带，删除这一步会失败。
+
 设置按「本目录 > 挂着它的上层环境 > 本机插件设置 > 默认值」取值，目录覆盖适用于该目录所有会话的 PR。同仓库登记为不同目录、不同机器上的目录各自配置；空间批量修改时才一起改。
 目标分支不支持会话或单次运行覆盖。运行开始时读取设置，新设置不改变正在运行的这一轮；重跑或原地恢复时重新读取。
 
-开 PR 前运行 `review-target-branch`，它读取本目录当前生效的配置，留空时通过 GitHub 查询当前仓库的默认分支；读取失败就报错，不猜分支名。
+开 PR 前运行 `review-target-branch`，它读取本目录当前生效的配置，留空时用 `git ls-remote --symref origin HEAD` 读 origin 的默认分支；读取失败就报错，不猜分支名。
 用输出的分支名给 `gh pr create --base`；叠放 PR 可以先以依赖分支为 base，评审照常进行，改到合并目标分支后才能合并。插件不自动修改已有 PR 的 base。
 
 ## 项目提供的部分
@@ -200,7 +206,7 @@ PR 事件由 GitHub 插件的「PR 观察」发布；PR 合并或关闭后半小
      合并前检查没过、还在等人处理时被别处合并，不算这条运行的合并。
    - 勾选「合并后删除远程分支」时，确认合并后、合并后的流程前运行「删除远程分支」（`delete-branch.mjs`）。它从 PR 读取源仓库（包括 fork）与源分支，
      只删除仍指向这次批准合并的提交的远程分支；本地分支与会话工作树保留。分支或源仓库已删除就跳过，有了其他提交、是默认分支或合并目标分支则保留，原因记在步骤摘要。
-     删除用 Git 的 `--force-with-lease=<ref>:<sha>`，推送期间分支变动也不会误删。读取或删除失败会让运行失败，处理后可从失败处继续，之后再运行合并后的流程。
+     全部经 gh，发往 PR 所在的主机：源分支当前提交和删除都走 GraphQL（按源仓库的 node ID）：看不到仓库算读取失败，仓库里没有这个分支才算已删除；删除用 `updateRefs`，`beforeOid` 是批准合并的提交，期间分支变动服务端整个拒绝（GitHub Enterprise Server 最低 3.14）。读取或删除失败会让运行失败，处理后可从失败处继续，之后再运行合并后的流程。
      不勾选时流程不主动删分支；GitHub 仓库自身的「合并后自动删除分支」设置仍独立生效。
 6. **合并后的流程**：合并确认后，勾了的（`approval.only`）在合并提交（`merge_commit_sha`）上用 `run-workflows hook=merged` 运行，参数是卡上写的文字；
    它们要的文字卡上没写的，先交开 PR 的会话「填写合并后流程要的文字」（下文「挂点 merged」）。一个都没勾，或勾了的都被选了「这一项这次不跑」，就直接结束。
@@ -283,7 +289,7 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 输入 `delivery` 非空时，这条运行是本机进行中的 `composer/deliver` 运行的一个成员（启动时用 `coda self run` 核对，不是就失败）；空时一切照上面，不问 Coda。
 
 - **交上改动**：`handoffRef` 与 `handoffHead` 同时给或同时留空。给了：`handoffHead` 须是 40 位小写十六进制，`handoffRef` 须正是 `refs/heads/delivery/<delivery>/<handoffHead>`；流程 `git fetch origin <handoffRef>`，`FETCH_HEAD` 须等于 `handoffHead`，从这个提交开本运行的 `simple/<运行 ID>`（不用 `branch`、不看会话所在的分支）。没给就照常准备分支。
-- **PR**：开 PR、改 PR 都剔除 `CODA_THREAD_ID`（其余环境，含 `GH_CONFIG_DIR` 与账号包装不变），PR 不属于任何会话，PR 观察不会再起 `pull-request`；开之前先在 `git remote get-url origin` 指向的仓库（与 `git push origin` 一致，不用 `gh` 的默认仓库；查重与 `gh pr create` 都带 `-R`）按 head `simple/<运行 ID>` 与目标分支查本运行已有的 PR，只认同仓库（非 fork）、head 与目标分支都精确对得上的，有就沿用。PR 的目标分支被改成别的时，开 PR 的步骤和「核对版本」先作废这一版（评审、带问题放行、门禁都清掉并存进 `simple.json`）再交回「修改后答复」，写明要先在 GitHub 把它改回原目标分支；改回后答复，重新推送、重跑检查与整个评审，不沿用之前的结论。
+- **PR**：开 PR、改 PR 都剔除 `CODA_THREAD_ID`（其余环境，含 `GH_CONFIG_DIR` 与账号包装不变），PR 不属于任何会话，PR 观察不会再起 `pull-request`；开之前先在 `origin` 仓库（与 `git push origin` 一致；查重与 `gh pr create` 都由 gh 从远端认仓库，经进程环境固定为 origin，不用 `gh` 的默认仓库）按 head `simple/<运行 ID>` 与目标分支查本运行已有的 PR，只认同仓库（非 fork）、head 与目标分支都精确对得上的，有就沿用。PR 的目标分支被改成别的时，开 PR 的步骤和「核对版本」先作废这一版（评审、带问题放行、门禁都清掉并存进 `simple.json`）再交回「修改后答复」，写明要先在 GitHub 把它改回原目标分支；改回后答复，重新推送、重跑检查与整个评审，不沿用之前的结论。
 - **门禁的版本**：每次推送记下（目标分支名、目标分支的提交、PR 的提交），项目检查、评审、合并前检查、GitHub 检查之后再向 GitHub 读一遍；任一项变了，这一轮作废：旧的评审、带问题放行、设备验收都不继承，交回主 Agent 合入最新目标分支，推送后全部重跑。评审与带问题放行属于推送时的版本：每次推送（含检查没过后修好重推）都清掉它们，每个新版本重新给结论。前两次评审看整份改动，第 3 次起用上次评审的提交和未关项限定复评范围。评审次数和返工次数分别累计，不因版本作废清零。
 - **memberReady**：版本没变，且项目里没有别的进行中的 `pull-request` 运行跟着这个 PR（`coda self pull-request-runs` 按项目查，不限会话，项目自己同名流程也算）时，步骤「核对版本」交出 JSON 输出 `memberReady`：`v`（1）、`delivery`、`source`（`simple`）、`runId`、`attempt`（这条运行第几次交出）、`projectId`、`repo`（`主机/所有者/仓库`）、`pr`（`number`、`url`）、`base`、`checkedBase`（门禁时目标分支的提交）、`head`、`method`（`review.mergeMethod`）、`checks`（`checkRuns`、`premergeRuns`、`githubHead`）；这一版是主 Agent 带问题放行的，另附可选字段 `reviewOverride`：`by`（`agent`）、`reworks`、`reason`、`openFindings`（`[{ id, level, title, location, detail }]`），交付据此在批准卡上写明；旧版交付不认这个字段也不影响其余字段。有别的运行跟着时这一步失败，写明那条运行的链接，不取消它。
 - **待交付**：不批准、不合并、不运行合并后的流程，停在「待交付」，只有两个选项：「退回修改」（备注必填，交回「修改后答复」，旧版本的结论清零，重新推送重跑门禁，再交出 `attempt` 加一的 `memberReady`）；「确认已合并」：只读核对 PR 确是 `MERGED`，仓库、编号、目标分支、提交（`memberReady.head`）和合并提交都对得上才结束；还开着且目标分支名与 head 都仍是交出的版本时（目标分支只是前进了也算）说明还没合并，回到「待交付」等交付合并；已关闭、开着但版本已变、或合并的不是交出的那个，就作废这一版的检查与评审，写明原因交回「修改后答复」（同「退回修改」；作废落盘后重放这一步照样交回，不再读已清掉的 `memberReady`）。别的运行跟着这个 PR 时仍失败，绝不 `gh pr merge`。

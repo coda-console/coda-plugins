@@ -1,22 +1,18 @@
 // After GitHub confirms the merge, remove the source branch the user chose to delete. Read the source repository from
-// the PR (it may be a fork), and lease the exact reviewed commit so later pushes cannot be deleted. An isolated bare
-// repository lets the checkout-free step use Git without touching the session's local branches or worktrees.
+// the PR (it may be a fork). All through gh, so the login that merged the PR is enough; the deletion names the exact
+// reviewed commit (updateRefs beforeOid), so later pushes cannot be deleted. Nothing local is touched.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { parsePrUrl, summary } from './step.mjs';
 
 const say = text => { console.log(text); summary(text); };
 const reason = done => (done.stderr || done.stdout || done.error?.message || `退出码 ${done.status}`).trim();
 
-let dir;
 try {
   const parsed = parsePrUrl(process.env.URL);
   const head = process.env.HEAD;
   if (!parsed || !/^[0-9a-f]{40,64}$/.test(head ?? '')) throw new Error('不知道要删除哪个 PR 的哪个提交的远程分支');
   const asked = spawnSync('gh', ['api', '--hostname', parsed.host, `repos/${parsed.repo}/pulls/${parsed.number}`, '--jq',
-    '{merged, head: {sha: .head.sha, ref: .head.ref, repo: .head.repo.full_name, main: .head.repo.default_branch}, base: {ref: .base.ref, repo: .base.repo.full_name}}'], { encoding: 'utf8' });
+    '{merged, head: {sha: .head.sha, ref: .head.ref, repo: .head.repo.full_name, id: .head.repo.node_id, main: .head.repo.default_branch}, base: {ref: .base.ref, repo: .base.repo.full_name}}'], { encoding: 'utf8' });
   if (asked.status !== 0) throw new Error(`读不到 PR：${reason(asked)}`);
   const pr = JSON.parse(asked.stdout);
   if (pr.merged !== true) throw new Error('PR 尚未合并');
@@ -29,21 +25,25 @@ try {
     say(`保留远程分支 ${pr.head.repo}:${pr.head.ref}：它是默认分支或合并目标分支。`);
   } else {
     if (!/^[\w.-]+\/[\w.-]+$/.test(pr.head.repo) || pr.head.repo.split('/').some(part => part === '.' || part === '..') || !pr.head.main) throw new Error('读不到源仓库或它的默认分支');
-    const ref = `refs/heads/${pr.head.ref}`, remote = `https://${parsed.host}/${pr.head.repo}.git`, branch = `${pr.head.repo}:${pr.head.ref}`;
-    const git = (...args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
-    if (git('check-ref-format', ref).status !== 0) throw new Error('源分支名无效');
-    dir = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'review-delete-branch-'));
-    const init = git('init', '--bare', '--quiet');
-    if (init.status !== 0) throw new Error(`无法准备删除分支：${reason(init)}`);
-    const listed = git('ls-remote', '--exit-code', remote, ref);
-    if (listed.status === 2) {
+    const branch = `${pr.head.repo}:${pr.head.ref}`;
+    // The repository is named by its node id: one the login cannot see is an error, not a missing branch (REST answers 404
+    // to both). GH_REPO tells Coda's gh which account to use.
+    const graphql = (query, fields) => spawnSync('gh', ['api', 'graphql', '--hostname', parsed.host,
+      ...Object.entries({ query, repo: pr.head.id, ...fields }).flatMap(([key, value]) => ['-f', `${key}=${value}`])],
+    { encoding: 'utf8', env: { ...process.env, GH_REPO: `${parsed.host}/${pr.head.repo}` } });
+    const found = graphql('query($repo: ID!, $name: String!) { node(id: $repo) { ... on Repository { ref(qualifiedName: $name) { target { oid } } } } }',
+      { name: `refs/heads/${pr.head.ref}` });
+    // Parsed here: gh's --jq prints nothing for any null.
+    const node = found.status === 0 ? JSON.parse(found.stdout).data.node : null;
+    if (!node) throw new Error(`读不到远程分支 ${branch}：${found.status === 0 ? '看不到源仓库' : reason(found)}`);
+    if (!node.ref) {
       say(`远程分支 ${branch} 已不存在，无需删除。`);
-    } else if (listed.status !== 0) {
-      throw new Error(`读不到远程分支 ${branch}：${reason(listed)}`);
-    } else if (listed.stdout.trim().split(/\s+/)[0] !== head) {
+    } else if (node.ref.target.oid !== head) {
       say(`保留远程分支 ${branch}：它已有其他提交，不再指向合并时的 ${head.slice(0, 12)}。`);
     } else {
-      const deleted = git('push', '--porcelain', '--no-follow-tags', `--force-with-lease=${ref}:${head}`, remote, `:${ref}`);
+      // All zeroes deletes, and only while the branch is still at beforeOid.
+      const deleted = graphql('mutation($repo: ID!, $name: GitRefname!, $before: GitObjectID!, $after: GitObjectID!) { updateRefs(input: { repositoryId: $repo, refUpdates: [{ name: $name, beforeOid: $before, afterOid: $after }] }) { clientMutationId } }',
+        { name: `refs/heads/${pr.head.ref}`, before: head, after: '0'.repeat(head.length) });
       if (deleted.status !== 0) throw new Error(`无法删除远程分支 ${branch}：${reason(deleted)}`);
       say(`已删除远程分支 ${branch}（${head.slice(0, 12)}）。本地分支和工作树保留。`);
     }
@@ -51,6 +51,4 @@ try {
 } catch (error) {
   const text = `删除远程分支未完成：${error.message}`;
   console.error(text); summary(text); process.exitCode = 1;
-} finally {
-  if (dir) rmSync(dir, { recursive: true, force: true });
 }

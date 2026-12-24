@@ -28,7 +28,7 @@ test('建需求分支：从目标分支最新提交建 req/<运行 ID> 并推送
   assert.equal(f.remote('req/run-1'), landed, '沿用已有需求分支，不重建、不丢已合进去的块');
   f.run('branch', { BASE: 'main', GITHUB_RUN_ID: 'run-2' });
   assert.equal(f.remote('req/run-2'), f.remote('main'));
-  assert.equal(f.calls().filter(c => c.args[0] === 'repo').length, 2, '有 base 不查默认分支');
+  assert.deepEqual(f.calls(), [], '默认分支问 Git，不问 gh');
 });
 
 test('用户开启时主 Agent 写的需求：第一行需求名，其后是目标与完成标准，缺一样回到同一张卡', t => {
@@ -202,7 +202,7 @@ test('提交验收开需求分支进目标分支的 PR：不带会话开，正�
   assert.ok(!f.calls().some(c => c.args[1] === 'list' && c.args.includes('merged')), '块不开 PR，不从 GitHub 找');
   const created = f.calls().filter(c => c.args[1] === 'create');
   assert.equal(created.length, 1);
-  assert.deepEqual(created[0].args.slice(0, 10), ['pr', 'create', '-R', 'example/fixture', '--base', 'main', '--head', 'req/run-1', '--title', '输入框']);
+  assert.deepEqual(created[0].args.slice(0, 9), ['pr', 'create', '--base', 'main', '--head', 'req/run-1', '--title', '输入框', '--body-file']);
   assert.equal(created[0].thread, null, '不带会话开 PR，PR 观察不会因此启动 PR 生命流程');
   assert.ok(f.calls().filter(c => c.args[0] === 'pr').every(c => c.thread === null && c.config === join(f.root, 'gh-config')), '动 PR 的 gh 都不带会话，GH_CONFIG_DIR 照旧');
   assert.equal(created[0].body, summary);
@@ -216,7 +216,7 @@ test('提交验收开需求分支进目标分支的 PR：不带会话开，正�
   assert.deepEqual(edit.args.slice(0, 3), ['pr', 'edit', PR]);
   assert.ok(edit.body.startsWith(`新汇报\n\n### 块\n- [\`${first.slice(0, 12)}\`](coda://workflow-runs/piece-9) 修 \`items[0]\` 越界，见 <https://example.com>\n- [\`${head.slice(0, 12)}\`](coda://workflow-runs/piece-12) 补齐状态\n- \`${third.slice(0, 12)}\` 块 three\n\n### 改动 · 3 个文件 \`+3 -0\``), edit.body);
   assert.deepEqual(f.calls().find(c => c.args[1] === 'list' && c.args.includes('open')).args,
-    ['pr', 'list', '-R', 'example/fixture', '--head', 'req/run-1', '--base', 'main', '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number']);
+    ['pr', 'list', '--head', 'req/run-1', '--base', 'main', '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,url,number']);
 });
 
 test('块列表也列出在合并提交第二父链上的块：跟上目标分支的块开工后别的块先合入，它把需求分支合进自己再快进', t => {
@@ -1558,22 +1558,51 @@ test('已开的 PR 被改了目标分支：开 PR 这一步先作废再阻断，
 
 test('开 PR 只认 origin 这个仓库里同名分支进目标分支的那个：fork 的同名分支、别的分支或目标分支的 PR 不复用，开新的并显式 -R', t => {
   const f = fixture(t); f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报');
-  const others = [{ ...owned, url: 'https://github.com/example/fixture/pull/2', isCrossRepository: true, headRepositoryOwner: { login: 'forker' } },
-    { ...owned, url: 'https://github.com/example/fixture/pull/3', headRepositoryOwner: { login: 'forker' } },
-    { ...owned, url: 'https://github.com/example/fixture/pull/4', headRepository: { name: 'other' } },
+  const others = [{ ...owned, url: 'https://github.com/example/fixture/pull/2', isCrossRepository: true },
     { ...owned, url: 'https://github.com/example/fixture/pull/5', headRefName: 'req/run-1-more' }, { ...owned, url: 'https://github.com/example/fixture/pull/6', baseRefName: 'dev' }];
   assert.equal(f.run('pr', { GH_LIST: JSON.stringify(others) }).outputs.url, PR);
   assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
   assert.ok(!f.calls().some(c => c.args[1] === 'edit'));
-  // 同仓库同名分支进目标分支的在其中：认它，只更新（仓库名、所有者不分大小写）。
-  const mine = { ...owned, headRepositoryOwner: { login: 'Example' }, headRepository: { name: 'Fixture' } };
-  assert.equal(f.run('pr', { GH_LIST: JSON.stringify([...others, mine]) }).outputs.url, PR);
+  // 同仓库同名分支进目标分支的在其中：认它，只更新。
+  assert.equal(f.run('pr', { GH_LIST: JSON.stringify([...others, owned]) }).outputs.url, PR);
   assert.equal(f.calls().filter(c => c.args[1] === 'create').length, 1);
   assert.deepEqual(f.calls().find(c => c.args[1] === 'edit').args.slice(0, 3), ['pr', 'edit', PR]);
-  // origin 的主机不是 github.com 时带上主机：-R host/owner/repo。
-  const g = fixture(t); g.run('branch'); g.land('one', 'first'); g.progress('submit', '汇报');
-  g.run('pr', { ORIGIN_URL: 'git@ghe.corp.example:acme/app.git' });
-  assert.deepEqual(g.calls().find(c => c.args[1] === 'create').args.slice(0, 4), ['pr', 'create', '-R', 'ghe.corp.example/acme/app']);
+});
+
+test('需求分支的 PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、有远端叫 origin.mirror、环境里还有 GH_REPO、指向别的主机的 GH_HOST 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
+  const forms = ['git@ghe.example.com:acme/app.git', 'git@ghe-work:acme/app.git', 'https://ghe.example.com/acme/app.git'];
+  for (const [origin, upstream] of [...forms.flatMap(origin => [[origin, false], [origin, true]]), ['https://github.com/acme/app.git', false]]) {
+    const f = fixture(t), label = `${origin} ${upstream}`;
+    // 地址原样记在仓库里，实际的抓取和推送改到临时仓库。
+    f.git('config', `url.${f.origin}.insteadOf`, origin); f.git('remote', 'set-url', 'origin', origin);
+    if (upstream) { for (const name of ['upstream', 'origin.mirror']) f.git('remote', 'add', name, 'https://github.com/up/app.git'); f.git('config', 'remote.upstream.gh-resolved', 'base'); }
+    f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报');
+    const config = f.git('config', '--local', '--list');
+    f.run('pr', { GH_REPO: 'up/app', GH_HOST: 'ghe.example.com' });
+    const made = f.calls().filter(c => c.args[0] === 'pr' && ['list', 'create'].includes(c.args[1]));
+    assert.deepEqual(made.map(c => c.args[1]), ['list', 'create'], label);
+    for (const call of made) {
+      assert.ok(!call.args.includes('-R') && !call.args.includes('--repo'), label);
+      // 同一个远端后给的盖掉先给的（仓库配置在前，环境在后）；远端名同 gh 只读到第一个点，`origin.mirror` 也算 origin。
+      const defaults = Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.([^.]+)\..*?gh-resolved (.*)$/.exec(line).slice(1)));
+      assert.deepEqual(defaults, upstream ? { origin: 'base', upstream: '' } : { origin: 'base' }, label);
+      assert.equal(call.ghRepo, undefined, label);
+      assert.equal(call.ghHost, undefined, label);
+      assert.deepEqual(call.gitConfig.slice(0, 2), ['commit.gpgsign=false', 'core.hooksPath=/dev/null'], label);
+    }
+    assert.equal(f.git('config', '--local', '--list'), config, label);
+  }
+});
+
+test('没填目标分支时需求分支从 origin 的默认分支建，不理会 gh 答的；origin 的 HEAD 没指向分支时说读不到，不建分支', t => {
+  const f = fixture(t);
+  f.git('push', '-q', 'origin', 'main:refs/heads/trunk'); f.git('--git-dir', f.origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  assert.equal(f.run('branch').outputs.base, 'trunk');
+  assert.deepEqual(f.calls(), []);
+  const g = fixture(t);
+  g.git('--git-dir', g.origin, 'update-ref', '--no-deref', 'HEAD', g.git('rev-parse', 'main'));
+  assert.match(g.run('branch', {}, 1).stderr, /读不到仓库默认分支/);
+  assert.equal(g.remote('req/run-1'), '');
 });
 
 test('监督开发与契约开发：确认合并后接 fast-forward-repo（协议 6.53.0 校验通过），参数取合并步骤交出的目标分支、合并提交与仓库，同步结果不挡合并后的流程', async () => {

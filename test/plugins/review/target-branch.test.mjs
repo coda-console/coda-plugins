@@ -21,38 +21,53 @@ const { appendFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 appendFileSync(process.env.GH_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'api') console.log(JSON.stringify({ base: process.env.FAKE_BASE, main: process.env.FAKE_MAIN }));
-else if (args[0] === 'repo' && args[1] === 'view') {
-  if (process.env.FAKE_ERROR) { console.error(process.env.FAKE_ERROR); process.exit(1); }
-  console.log(process.env.FAKE_MAIN);
-} else if (args[0] !== 'pr' || args[1] !== 'merge') process.exit(1);
+// Asked about a repository, gh may answer upstream's default branch when there are several remotes.
+else if (args[0] === 'repo' && args[1] === 'view') console.log('upstream-main');
+else if (args[0] !== 'pr' || args[1] !== 'merge') process.exit(1);
 `, { mode: 0o755 });
-  return (name, env = {}) => {
+  // The working directory is a clone whose origin's default branch is trunk.
+  const origin = join(root, 'origin.git'), work = join(root, 'work');
+  const git = (...args) => {
+    const done = spawnSync('git', args, { cwd: root, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    assert.equal(done.status, 0, done.stderr);
+    return done.stdout.trim();
+  };
+  git('init', '--bare', '-q', '-b', 'trunk', origin);
+  git('init', '-q', '-b', 'trunk', work);
+  git('-C', work, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'base');
+  git('-C', work, 'remote', 'add', 'origin', origin); git('-C', work, 'push', '-q', 'origin', 'trunk');
+  const run = (name, env = {}) => {
     for (const file of [outputs, summary, log]) writeFileSync(file, '');
     const done = spawnSync(process.execPath, [join(scripts, `${name}.mjs`)], {
-      cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_LOG: log,
+      cwd: work, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_LOG: log,
         GITHUB_OUTPUT: outputs, GITHUB_STEP_SUMMARY: summary, CODA_PLUGIN_SETTINGS: '{}',
-        URL: url, HEAD: head, METHOD: 'squash', TARGET: '', APPROVED: '{}', FAKE_BASE: 'main', FAKE_MAIN: 'main', FAKE_ERROR: '', ...env },
+        URL: url, HEAD: head, METHOD: 'squash', TARGET: '', APPROVED: '{}', FAKE_BASE: 'main', FAKE_MAIN: 'main', ...env },
     });
     return { code: done.status, stdout: done.stdout.trim(), stderr: done.stderr.trim(),
       outputs: Object.fromEntries([...readFileSync(outputs, 'utf8').matchAll(/^(\w+)<<EOF_\1\n([\s\S]*?)\nEOF_\1$/gm)].map(match => [match[1], match[2]])),
       summary: readFileSync(summary, 'utf8'), calls: readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) };
   };
+  return Object.assign(run, { git, origin, work });
 }
 
-test('the target command reads the directory settings; an empty value queries the repository default and failures are reported', t => {
+test('the target command reads the directory settings; an empty value is origin\'s default branch, and failures are reported', t => {
   const run = setup(t);
   for (const target of ['develop', 'release/2026.11', ' main ']) {
     const result = run('target-branch', { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'review.targetBranch': target }) });
     assert.deepEqual([result.code, result.stdout, result.calls], [0, target.trim(), []]);
   }
   for (const settings of [{}, { 'review.targetBranch': '' }, { 'review.targetBranch': '  ' }]) {
-    const result = run('target-branch', { CODA_PLUGIN_SETTINGS: JSON.stringify(settings), FAKE_MAIN: 'trunk' });
-    assert.deepEqual([result.code, result.stdout, result.calls], [0, 'trunk', [['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name']]]);
+    const result = run('target-branch', { CODA_PLUGIN_SETTINGS: JSON.stringify(settings) });
+    assert.deepEqual([result.code, result.stdout, result.calls], [0, 'trunk', []]);
   }
-  const failed = run('target-branch', { FAKE_ERROR: 'HTTP 403' });
-  assert.deepEqual([failed.code, failed.stdout], [1, '']);
-  assert.match(failed.stderr, /读不到仓库默认分支：HTTP 403/);
-  for (const branch of ['', 'null']) assert.equal(run('target-branch', { FAKE_MAIN: branch }).code, 1);
+  run.git('--git-dir', run.origin, 'update-ref', '--no-deref', 'HEAD', run.git('-C', run.work, 'rev-parse', 'trunk'));
+  const detached = run('target-branch');
+  assert.deepEqual([detached.code, detached.stdout], [1, '']);
+  assert.match(detached.stderr, /读不到仓库默认分支：origin 的 HEAD 没有指向分支/);
+  run.git('-C', run.work, 'remote', 'set-url', 'origin', join(run.work, 'missing.git'));
+  const unreachable = run('target-branch');
+  assert.deepEqual([unreachable.code, unreachable.stdout], [1, '']);
+  assert.match(unreachable.stderr, /读不到仓库默认分支：fatal:/);
 });
 
 test('the base check waits only when the PR base differs from the configured target, with the repository default used when empty', t => {

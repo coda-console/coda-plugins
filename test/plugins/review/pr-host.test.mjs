@@ -9,22 +9,24 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
+import { parsePrUrl as composerParse } from '../../../plugins/composer/scripts/shared.mjs';
 import { parsePrUrl } from '../../../plugins/review/scripts/step.mjs';
 
 const script = name => fileURLToPath(new URL(`../../../plugins/review/scripts/${name}.mjs`, import.meta.url));
-const GHE = ['https://git.example.org/acme/app/pull/7', 'https://ghe.corp.internal/acme/app/pull/7'];
+const GHE = ['https://git.example.org/acme/app/pull/7', 'https://ghe.corp.internal/acme/app/pull/7', 'https://ghe/acme/app/pull/7', 'https://10.0.0.8/acme/app/pull/7'];
 const PUBLIC = 'https://github.com/acme/app/pull/7';
 // 4 labels of 63 characters: 255 characters, over the 253 a host may have; dropping two characters gives 253.
 const LONG = ['a', 'b', 'c', 'd'].map(c => c.repeat(63)).join('.'), LONG_OK = LONG.slice(0, -2);
 const SECRET = 'https://x-access-token:FAKE_TOKEN_123@git.example.org/example/coda';
-const BAD = ['http://github.com/acme/app/pull/7', 'https://github/acme/app/pull/7', 'https://localhost/acme/app/pull/7',
+const BAD = ['http://github.com/acme/app/pull/7', 'https://ghe:8443/acme/app/pull/7', 'https://10.0.0.8:8443/acme/app/pull/7',
+  'https://[::1]/acme/app/pull/7', 'https://[2001:db8::8]/acme/app/pull/7',
   'https://user@github.com/acme/app/pull/7', 'https://github.com:443/acme/app/pull/7', 'https://-ghe.example.org/acme/app/pull/7',
   'https://ghe..example.org/acme/app/pull/7', 'https://github.com/./app/pull/7', 'https://github.com/acme/../pull/7',
   'https://github.com/acme/app/pull/0', 'https://github.com/acme/app/pull/07', 'https://github.com/acme/app/pull/7/files',
   'https://github.com/acme/app/pull/7?q=1', 'https://github.com/acme/app/pull/7#top', 'https://github.com/acme/app/pull/7/',
   'https://github.com/acme/app/pull/7x', 'https://github.com/acme/app/pull/7\n', ' https://github.com/acme/app/pull/7',
   'https://github.com/acme/app/pull/7 ', 'https://github.com/acme/app/issues/7', 'https://github.com/acme/pull/7', '', null, undefined,
-  'https://127.0.0.1/acme/app/pull/1', 'https://ghe.example.123/acme/app/pull/1', `https://${LONG}/acme/app/pull/1`];
+  `https://${LONG}/acme/app/pull/1`];
 
 test('parsePrUrl takes the standard HTTPS address of any host and nothing else', () => {
   assert.deepEqual(parsePrUrl(PUBLIC), { host: 'github.com', owner: 'acme', name: 'app', repo: 'acme/app', number: '7', url: PUBLIC });
@@ -35,6 +37,8 @@ test('parsePrUrl takes the standard HTTPS address of any host and nothing else',
   assert.equal(parsePrUrl('https://github.com/acme/app/PULL/7'), null, '/pull/ is lower case, as gh has it');
   assert.equal(parsePrUrl('https://github.com/acme/app/Pull/7'), null);
   for (const url of BAD) assert.equal(parsePrUrl(url), null, String(url));
+  // Supervised development (composer) takes the same addresses.
+  for (const url of [PUBLIC, ...GHE, ...BAD]) assert.deepEqual(composerParse(url), parsePrUrl(url), String(url));
   assert.equal(LONG.length, 255);
   assert.equal(LONG_OK.length, 253);
   assert.equal(parsePrUrl(`https://${LONG_OK}/acme/app/pull/1`).host, LONG_OK);
@@ -95,7 +99,8 @@ console.log(JSON.stringify(args[1] === 'run' ? { project: 'p1' } : { runs: [] })
 
 test('who wrote it is asked of the PR\'s own host; GH_REPO names the host only where it is not github.com', t => {
   const f = fixture(t);
-  for (const [url, repo, host] of [[PUBLIC, 'acme/app', 'github.com'], [GHE[0], 'git.example.org/acme/app', 'git.example.org'], [GHE[1], 'ghe.corp.internal/acme/app', 'ghe.corp.internal']]) {
+  for (const [url, repo, host] of [[PUBLIC, 'acme/app', 'github.com'], [GHE[0], 'git.example.org/acme/app', 'git.example.org'], [GHE[1], 'ghe.corp.internal/acme/app', 'ghe.corp.internal'],
+    [GHE[2], 'ghe/acme/app', 'ghe'], [GHE[3], '10.0.0.8/acme/app', '10.0.0.8']]) {
     const done = f.run('mine', { URL: url });
     assert.equal(done.code, 0, done.said);
     assert.match(done.outputs, /mine<<EOF_mine\ntrue\nEOF_mine/);
