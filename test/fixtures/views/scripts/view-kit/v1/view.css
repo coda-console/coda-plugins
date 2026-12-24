@@ -1,0 +1,4 @@
+[data-coda-page] { color: var(--coda-foreground); font: var(--coda-font-size)/1.5 var(--coda-font); }
+[data-coda-page] .note { margin: 0; padding: 8px 16px; color: var(--coda-secondary); }
+[data-coda-page] button { white-space: nowrap; padding: 2px 10px; font: inherit; color: inherit; background: var(--coda-card); border: 1px solid var(--coda-outline); border-radius: var(--coda-radius); }
+.coda-ios [data-coda-page] button { padding: 6px 14px; border-radius: 999px; }
