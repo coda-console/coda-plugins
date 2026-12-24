@@ -356,7 +356,7 @@ export function createShareForm(env) {
   function load() {
     const mine = f, gen = ++mine.catalogGen, friend = friendNow(), { member } = gatewayOf(friend);
     const catalog = mine.catalog = { exec: null, agent: null, session: null, model: null, modelHint: null, problems: [] };
-    const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); if (f.resource) relabel(); else drawPicker(); };
+    const take = fn => value => { if (f !== mine || mine.catalogGen !== gen) return; fn(value); if (!f.resource) drawPicker(); else if (relabel()) { drawResource(); update(); } };
     const fail = (type, machine, message) => catalog.problems.push(`读不到${machine ? ` ${machine} 上的` : ''}${TYPE_TEXT[type]}：${message}`);
     sessions.targets(members, coda).then(take(({ targets, problems }) => {
       catalog.session = targets;
@@ -405,12 +405,13 @@ export function createShareForm(env) {
     f.picker.set(items(), null, f.catalog.modelHint ? { model: f.catalog.modelHint } : {}, PICK_TYPES.filter(type => f.catalog[type] === null));
     applyRef();
   }
-  // 选好之后别的类别才读到：这时才看出持有机有同名的，选中的资源与确认栏照选择器补上短尾号。
+  // 选好之后别的类别才读到：这时才看出持有机有同名的，选中的资源照选择器补上短尾号，改了给 true（由调用方重画）。
+  // 锁着的时候（写在途、结果待确认）停在提交那一刻的快照，不改；被明确拒绝解锁后由 settle 补一次。
   function relabel() {
-    const r = f.resource, now = locked() ? null : items().find(item => item.key === r.key);
-    if (!now || now.holderName === r.holderName) return;
+    const r = f.resource, now = !r || locked() ? null : items().find(item => item.key === r.key);
+    if (!now || now.holderName === r.holderName) return false;
     Object.assign(r, { holderName: now.holderName, ...(r.type === 'agent' ? { sub: now.sub } : {}) });
-    drawResource(); update();
+    return true;
   }
 
   // 结构变化才整段重画：对象、资源、配置三段。
@@ -664,6 +665,7 @@ export function createShareForm(env) {
     else if (state === 'failed' && f.resource?.type === 'model' && models.conditionsUnsupported(entry.error)) { f.problem = { text: models.OLD_HOST }; f.entry = null; }
     else if (state === 'failed') { f.problem = problemOf(f.exec.dirs, entry.error ?? new Error(entry.pending.error)); f.entry = null; }
     else f.entry = entry;
+    relabel();
     drawWho(); drawResource(); drawConfig();
     update();
   }

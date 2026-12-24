@@ -3056,6 +3056,23 @@ test('an Agent picked before the models are read, one of them held by another ma
   assert.ok(page.all(n => cls(n) === 'chip-line', form)[1].textContent.includes('出借机：Mac Studio · a1b2c3'));
 });
 
+test('the models naming a second machine of the same name arrive while the Agent is being lent: the footer keeps what was submitted, and once the lend is refused the chosen resource and the footer to retry from carry the ID tail', async t => {
+  const slow = deferred(), lend = deferred();
+  const { page, form } = await openForm(t, { directory: { 'coda/machine@1': [{ id: 'mac-2-d4e5f6', spec: { name: 'Mac Studio' } }] }, share: { 'models.targets': () => slow.promise, 'agents.grant': () => lend.promise,
+    'agents.targets': () => [{ id: AG, title: 'Claude', holder: 'mac-1-a1b2c3', machineName: 'Mac Studio' }] } });
+  pickIn(page, form, 'Claude').fire('click');
+  buttonIn(page, footOf(page, form), '借出').fire('click');
+  await flush();
+  slow.resolve([nativeService('mac-2-d4e5f6', 'Mac Studio')]);
+  await flush();
+  assert.ok(!footOf(page, form).textContent.includes('a1b2c3'), 'locked on what was submitted');
+  lend.reject(refusedWith('invalid_state', '出借机拒绝'));
+  await flush();
+  assert.equal(buttonIn(page, footOf(page, form), '借出').disabled, false, 'can be retried');
+  assert.ok(footOf(page, form).textContent.includes('持有机Mac Studio · a1b2c3'), footOf(page, form).textContent);
+  assert.ok(page.all(n => cls(n) === 'chip-line', form)[1].textContent.includes('出借机：Mac Studio · a1b2c3'));
+});
+
 test('when every catalog fails the picker says so per source instead of showing an empty catalog', async t => {
   const fail = message => () => { throw new Error(message); };
   const { page, form } = await openForm(t, { directory: { 'coda/thread@1': new Error('坏了 3') }, share: { 'grants.targets': fail('坏了 1'), 'agents.targets': fail('坏了 2') } });
