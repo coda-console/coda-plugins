@@ -1,7 +1,7 @@
 // 好友对话的运行时：把 coda/accord@1 里的 friend-chat/event 同步进本机投影，投影成 coda/session@1 记录，
 // 实现 read、post，并以 avatar 流服务供应几何纹头像。
 import { createHash } from 'node:crypto';
-import { buildMessageEvent, EVENT_KIND, parseEventRecord } from './envelope.mjs';
+import { buildMessageEvent, EVENT_KIND, groupParts, outgoingParts, parseEventRecord } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { dmConversationId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
 import { createStore, fitting, storedRoots } from './store.mjs';
@@ -289,7 +289,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   async function readGroup({ root, group }, input) {
     const page = await groups.readMessages(group, input), { members } = await groups.getGroup(group);
     const titles = identityTitles([root, ...members.map(member => member.author), ...page.messages.map(message => message.sender)]);
-    const messages = page.messages.map(message => ({ ...message, senderName: titles.get(message.sender), parts: [{ type: 'text', text: message.text }] }));
+    const messages = page.messages.map(message => ({ ...message, senderName: titles.get(message.sender), parts: groupParts(message.text, message.parts) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -306,8 +306,10 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     return storeOf(parsed.root).readMessages(dmConversationId(parsed.root, parsed.peer), input);
   }
 
-  // 群里只发纯文本：已退群或本机证书不能签名时不写入、不改 head。
+  // 群里只发文字与只当提到的引用（不带 target）：已退群或本机证书不能签名时不写入、不改 head。
   async function postGroup({ root, group }, input, ctx) {
+    const parts = outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
+    if (parts.some(part => part.target)) throw coda.error('unsupported', '群里还不能把东西给大家用，只能提到', { effects: 'none' });
     const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
@@ -315,7 +317,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     return inOrder(group, async () => {
       if (ctx.signal.aborted) throw ctx.signal.reason;
       let sent;
-      try { sent = await groups.sendText(group, input.text); } catch (e) {
+      const referenced = parts.some(part => part.type === 'reference') ? parts : undefined;
+      try { sent = await groups.sendText(group, input.text, referenced); } catch (e) {
         if (e?.effects === 'none') throw coda.error(e.code ?? 'unavailable', e.message, { effects: 'none' });
         throw coda.error('unknown', e?.message ?? String(e), { effects: 'unknown' });
       }
@@ -330,7 +333,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const inGroup = groupOf(ctx), parsed = inGroup ? null : parseKey(ctx.record?.key);
     if (!inGroup && !parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
     if (ctx.signal.aborted) throw ctx.signal.reason;
-    if ((input.parts ?? []).some(part => part.type !== 'text')) throw coda.error('unsupported', '当前好友对话原型仅支持发送纯文本消息', { effects: 'none' });
+    if ((input.parts ?? []).some(part => part.type !== 'text' && part.type !== 'reference')) throw coda.error('unsupported', '当前好友对话原型仅支持发送文字与引用', { effects: 'none' });
     if (input.replyTo !== undefined || (Array.isArray(input.mentions) && input.mentions.length > 0)) throw coda.error('unsupported', '当前好友对话原型暂不支持回复引用与提及', { effects: 'none' });
     if (typeof input.text !== 'string' || !input.text || !input.text.isWellFormed()) throw coda.error('invalid_input', '消息文本须为非空的合法 UTF-8 字符串', { effects: 'none' });
     if (inGroup) return postGroup(inGroup, input, ctx);

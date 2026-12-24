@@ -230,12 +230,14 @@ export function createGroupState(group) {
      * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序。`blocked` 里作者或签名机器的消息与作废的不出，
      * 跳过连续空洞凑满 `limit` 条或直到真正尽头；`more` 只在那一头还有可见消息（或因字节预算裁掉了）时为真。
      */
-    readTexts({ after, before, limit = 50, blocked = NONE } = {}) {
+    readTexts({ after, before, limit = 50, blocked = NONE, accept } = {}) {
       limitOf(limit);
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
       const shown = entry => visible(entry, blocked);
       const view = entry => ({ id: `${entry.record.author}/${entry.record.id.slice(group.length + 3)}`, cursor: String(entry.localSeq), sender: entry.record.author,
-        text: entry.record.body.text, createdAt: new Date(entry.record.body.sentAt).toISOString() });
+        text: entry.record.body.text, createdAt: new Date(entry.record.body.sentAt).toISOString(),
+        // 读的一方要引用片段才带上签名原件里的 parts（未经校验，由读的一层清洗）。
+        ...(accept?.includes('reference') && entry.record.body.parts ? { parts: entry.record.body.parts } : {}) });
       const found = [];
       if (after !== undefined) {
         let index = cursorOf('after', after);

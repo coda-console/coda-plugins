@@ -60,7 +60,7 @@ async function bridge(t, root, play) {
     if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'gemini-web', owned_by: 'google-web-bridge' }] }));
     const body = await json(req);
     turns.release();
-    turns.begin(req.headers['x-coda-turn']);
+    turns.begin(req.headers['x-coda-turn'], res);
     await play({ body, res, turns, tab, pending, post, send });
   });
   const port = await listen(t, gateway);

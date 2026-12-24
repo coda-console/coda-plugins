@@ -72,6 +72,7 @@ const latest = new Latest({
     place();
     receipts.shown(number, meter.drew(frame));
   },
+  skip: ({ number }) => receipts.done(number),
 });
 function place() {
   if (!drawn) return;
@@ -174,11 +175,14 @@ const again = label => el('button', { onclick: () => link.start() }, label);
 const OVER = {
   opening: () => [spinner(), el('b', {}, '正在打开浏览器…'), el('p', {}, machine)],
   reconnecting: () => [el('div', { className: 'capsule' }, spinner(), '正在重新连接…')],
-  failed: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
+  failed: ({ code, reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, { offline: `${machine} 离线`, service_unavailable: '远程浏览器暂时不能用' }[code] ?? `连不上 ${machine}`), el('p', {}, reason ?? '网络不通，或者它没有开机。恢复后会自动连上。'), again('重试')],
   refused: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '不能使用这个浏览器'), el('p', {}, reason)],
   unavailable: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, `${machine} 上没有可用的浏览器`), el('p', {}, reason), again('重试')],
   stalled: ({ reason }) => [icon(ICONS.warn, 'warn'), el('b', {}, '画面没出来'), el('p', {}, reason), again('重试')],
   taken: ({ by }) => [el('b', {}, `已被「${by}」接管`), el('p', {}, '网页还开着，那边正在用。'), again('重新连接')],
+  busy: ({ by, owner }) => by ? [el('b', {}, `「${by}」正在使用`), el('p', {}, '重新连接会接过来，那边的浏览器会关闭。'), again('重新连接')]
+    : [el('b', {}, owner ? '机主正在使用' : '有人正在用'), el('p', {}, '空出来以后再连接。'), again('再试一次')],
+  ended: () => [el('b', {}, '对方已停止分享'), el('p', {}, '要接着用，请对方再分享一次。')],
   closed: ({ crashed, reason }) => [crashed ? icon(ICONS.warn, 'warn') : null, el('b', {}, crashed ? '浏览器意外退出了' : '浏览器已关闭'),
     el('p', {}, crashed ? '重新打开会回到原来的标签页。' : reason === '浏览器已关闭' ? '登录状态还在，重新打开会回到原来的标签页。' : reason), again('重新打开')].filter(Boolean),
 };
