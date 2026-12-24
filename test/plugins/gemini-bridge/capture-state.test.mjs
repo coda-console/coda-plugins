@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { candidate, extract, failed, frame, payload, prefix } from './stream-fixture.mjs';
 
-const createCapture = extract('createCapture', { Date, maxStream: 1e7, maxText: 1e5, streamParser: extract('streamParser', { TextDecoder }) });
+const createCapture = extract('createCapture', { Date, maxStream: 1e7, maxText: 1e5, citations: extract('citations', {}),
+  streamParser: extract('streamParser', { TextDecoder }) });
 const body = (text, ids, done = true) => prefix + frame(payload([candidate('rc', text, { done })], ids));
 
 // 不经浏览器核对控制侧怎样归类。steps 是探针依次发来的消息。

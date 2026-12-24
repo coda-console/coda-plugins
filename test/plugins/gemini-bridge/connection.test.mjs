@@ -90,7 +90,8 @@ test('原标签空闲重登只保留已完成的调用组，不领旧命令，�
     if (change === '短断线') {
       assert.equal(bridge.tab(), page);
       assert.ok(reuse);
-      assert.deepEqual(input(), { messages: results, hasTools: true, schema: '' });
+      assert.deepEqual(input(), { question: messages.findLast(message => message.role === 'user').content,
+        messages: results, hasTools: true, schema: '' });
     } else {
       assert.notEqual(bridge.tab(), page);
       assert.equal(bridge.session, null);

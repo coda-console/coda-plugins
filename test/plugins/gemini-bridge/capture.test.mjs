@@ -118,6 +118,7 @@ const answers = {
   问一: { body: reply('你好 😀 世界' + end, ['c_1', 'r_1'], { thoughts: '先想想' }), blocks: [['p', '你好 😀 世界' + end]] },
   问二: { body: reply('第二轮' + end, ['c_1', 'r_2']), blocks: [['p', '第二轮' + end]] },
   列表: { body: reply('说明\n\n* 甲' + end, ['c_2', 'r_3'], { thoughts: '列一项' }), blocks: [['p', '说明'], ['ul', '甲' + end]] },
+  引用: { body: reply('[cite_start]说明 [cite: 1, 2]。' + end, ['c_2', 'r_3']), blocks: [['p', '说明。' + end]] },
   富文本: { body: reply(markdown, ['c_2', 'r_3']), blocks: [['p', '步骤'], ['ul', '甲 子项 孙项'], ['p', '列 值 a|b 1']] },
   富文本追问: { body: reply(markdown + '再答', ['c_2', 'r_4']), blocks: [['p', '再答的网页写法']] },
   附图: { body: reply('见图', ['c_2', 'r_5'], { card: '卡片' }), blocks: [['p', '见图和卡片']] },
@@ -385,6 +386,13 @@ test('Chromium · 网络捕获选源交付、整轮退回 DOM，写入黑匣子�
       assert.equal(record.answer.text, dom);
       assert.deepEqual(record.networkComparison, { type: 'network-dom-comparison', sensitive: true, same: false,
         lengths: { network: web.length, dom: dom.length }, at: 4, network: web, dom });
+    },
+    async '引用标记去掉后交付网络正文，黑匣子记下次数，并用去掉后的正文与 DOM 对比'() {
+      const app = await open(), record = await app.ask('引用').result(), text = '说明。' + end;
+      assert.deepEqual(app.delivered(), [[text, 'network']]);
+      assert.deepEqual(record.delivery, { source: 'network',
+        marks: { citeStart: 1, cite: 1, other: 0, placeholder: 0, before: text.length + 25, after: text.length } });
+      assert.deepEqual([record.networkComparison.same, record.networkComparison.lengths.network], [true, text.length]);
     },
     async '流内错误码、协议变形和中途断开分别记下，轮次结局仍只由网页决定'() {
       const [broken, changed, cut] = await Promise.all(['报错', '变形', '断开'].map(async name => {

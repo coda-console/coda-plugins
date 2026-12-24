@@ -140,7 +140,8 @@ test('发送前失败：领取、附件各步、页面原文和交给 Pi 的提�
   assert.deepEqual(stages(record),
     ['request', 'plan', 'command', 'claim', 'attachment', 'attachment', 'attachment', 'error', 'error', 'error', 'end']);
   assert.deepEqual(record.events.filter(e => e.stage === 'attachment').map(e => e.step), ['claim', 'paste', 'write']);
-  assert.equal(record.events[1].attachmentBytes, Buffer.byteLength('附件内容'));
+  const { at, ...plan } = record.events[1];
+  assert.deepEqual(plan, { stage: 'plan', route: 'attachment', promptChars: 2, attachmentBytes: Buffer.byteLength('附件内容'), restated: false });
   const [page, gateway, module] = record.events.filter(e => e.stage === 'error');
   assert.deepEqual([page.source, page.text, page.layer, page.during], ['page', '输入框文字或换行不一致', 'bridge', 'write']);
   assert.deepEqual([gateway.text, gateway.layer, gateway.during], ['网页输入不一致', 'bridge', 'attachment']);

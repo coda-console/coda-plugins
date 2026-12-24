@@ -4,7 +4,7 @@ import { channelFrame, rework, round, start, uplink } from './graphql-fixture.mj
 import { extract } from './stream-fixture.mjs';
 
 const graphqlParser = extract('graphqlParser', {});
-const createCapture = extract('createCapture', { Date, maxStream: 1e7, maxText: 512 * 1024, graphqlParser,
+const createCapture = extract('createCapture', { Date, maxStream: 1e7, maxText: 512 * 1024, graphqlParser, citations: extract('citations', {}),
   streamParser: extract('streamParser', { TextDecoder }) });
 const googleVerdict = extract('googleVerdict', {});
 const rounds = [round(1), round(2)];
@@ -123,7 +123,6 @@ for (const [name, reason, detail, pieces, options] of [
   ['候选带未知内容', 'rich_content', 'attachments.miniApps; hotlineCardContent', [edit(generate => {
     candidates(generate, item => { item.attachments.miniApps = [{ 机密: '值' }]; item.hotlineCardContent = { a: 1 }; });
   })]],
-  ['正文里有引用标记', 'rich_content', 'text', [withText(seven, '据报道 [cite: 1]')]],
 ]) test('退回 DOM：' + name, () => {
   const item = capture(pieces, options === 'second' ? {} : options);
   if (options === 'second') item.receive({ key: 'k', ...request(claimOf(seven)) });

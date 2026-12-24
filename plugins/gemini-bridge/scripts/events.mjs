@@ -18,7 +18,8 @@ const network = object({ status: text, reason: text, requests: number, via: text
   truncated: flag, text, thoughts: text, fragment: text,
   transport: text, claim: object({ subscription: text, turn: text }), matched: flag,
   failure: text, errors, settled: flag, frames: text });
-const delivery = object({ source: text, reason: text, detail: text });
+const marks = object({ citeStart: number, cite: number, other: number, placeholder: number, before: number, after: number });
+const delivery = object({ source: text, reason: text, detail: text, marks });
 const buttons = list(object({ label: text, testId: text, popup: text, enabled: flag, matched: flag, within: text }));
 const scene = { version: text, answer: text, network, dom, delivery, uploads: number };
 const sent = { command: text, tab: text, generation: number };
@@ -33,7 +34,8 @@ const pageStages = {
 const stages = {
   ...pageStages,
   request: { model: text, effort: text, messages: number, tools: number, toolReturn: flag },
-  command: sent, claim: { command: text }, plan: { promptChars: number, attachmentBytes: number },
+  command: sent, claim: { command: text },
+  plan: { route: text, promptChars: number, attachmentBytes: number, restated: flag, questionChars: number },
   attachment: { step: text }, ack: {}, completed: { answer: text }, end: { result: text },
   verdict: { result: text, code: text, detail: text, rewriteId: text },
   cancel: { ...scene, ...sent },

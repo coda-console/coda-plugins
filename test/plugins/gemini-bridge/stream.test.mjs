@@ -141,8 +141,8 @@ test('带 "0" 键的对象不能当成数组：状态、错误码、编号、完
 });
 
 test('候选里只有白名单字段且形状相符才算纯文本，其余非空字段都记下字段号和形状，不记内容', () => {
-  const rich = (fields, text = '正文') => {
-    const item = Object.assign(candidate('rc_1', text, { done: true, thoughts: '想 https://example.test/' }), fields);
+  const rich = fields => {
+    const item = Object.assign(candidate('rc_1', '正文', { done: true, thoughts: '想 https://example.test/' }), fields);
     return parse(frame(payload([item]))).candidates[0].rich;
   };
   const block = (index, value) => Object.assign(Array(index).fill(null), { [index]: value });
@@ -157,8 +157,6 @@ test('候选里只有白名单字段且形状相符才算纯文本，其余非�
     [{ 1: ['正文', '第二段'] }, '1 array(2){0:string(2),1:string(3)}'], [{ 8: [2, 1] }, '8 array(2){0:number,1:number}'], [{ 8: ['2'] }, '8 array(1){0:string(1)}'],
     [{ 37: [['想'], ['另一段']] }, '37 array(2){0:array(1){0:string(1)},1:array(1){0:string(3)}}'],
   ]) assert.equal(rich(fields), detail, JSON.stringify(fields));
-  for (const text of ['见图 http://googleusercontent.com/image_generation_content/0', '据报道 [cite: 1]', '[cite_start]据报道'])
-    assert.equal(rich({}, text), 'text');
   assert.equal(rich({ 50: Array(2000).fill(1) }).length, 2048);
   // 稀疏字段包里的字段，以及后帧没再带上的，同样算数。
   const sparse = ['rc_1', ['正文'], null, null, null, null, null, null, [2], { 13: block(1, [['图']]) }];

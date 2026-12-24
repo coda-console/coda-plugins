@@ -15,7 +15,8 @@ const opening = '我在用本机程序 Pi 转发这段对话。你访问不了�
 const operation = { name: 'lookup', arguments: { slot: 'sample' } };
 const order = (id, calls = [operation]) => JSON.stringify({ pi_request: id, calls });
 
-async function send(messages, schema, reply, raw = false) {
+// declared 是随正文展开的声明。工具续轮有工具，但不再展开。
+async function send(messages, schema, reply, raw = false, declared = schema) {
   let emitted = '', count = 0, input;
   const result = await runTurn(async ({ promptText, files, maxRetries, onCleanDelta }) => {
     count++;
@@ -25,14 +26,14 @@ async function send(messages, schema, reply, raw = false) {
     const id = promptText.match(/"pi_request":"([a-f0-9]{8})"/)?.[1];
     if (schema) {
       assert.ok(id);
-      assert.ok(promptText.includes(schema));
+      assert.ok(promptText.includes(declared));
       assert.ok(promptText.includes(opening + '\n{"pi_request":"' + id + '","calls":'));
     } else assert.equal(id, undefined);
     assert.doesNotMatch(promptText, /workspace_spec|full access|never claim|work order|PI CATALOG|Pi has returned|Markdown for ordinary/i);
     const text = typeof reply === 'function' ? reply(id) : reply;
     for (const char of text) onCleanDelta(char);
     return text;
-  }, { messages, schema, abortState: {}, fromNetwork: () => raw, emitContent: chunk => { emitted += chunk; } });
+  }, { messages, schema: declared, hasTools: Boolean(schema), abortState: {}, fromNetwork: () => raw, emitContent: chunk => { emitted += chunk; } });
   assert.equal(count, 1);
   assert.equal(result.cleanText, emitted);
   return { input, result };
@@ -89,8 +90,8 @@ test('只有本轮独立 JSON 可以请求工具，多调用生成不同 ID，�
   assert.deepEqual(toolCalls.map(c => c.function), [call.function, call.function]);
   assert.notEqual(toolCalls[0].id, toolCalls[1].id);
   const results = toolCalls.map(({ id }, i) => ({ role: 'tool', tool_call_id: id, content: '值' + i + '\n  "a" \\b' }));
-  const { input, result } = await send(results, 'lookup', '42');
-  assert.ok(input.endsWith(results.map(m => '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n')));
+  const { input, result } = await send(results, 'lookup', '42', false, '');
+  assert.ok(input.includes('\n\n' + results.map(m => '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n') + '\n\n' + opening));
   assert.doesNotMatch(input, /查一下/);
   assert.deepEqual(result, { cleanText: '42', toolCalls: [] });
 });

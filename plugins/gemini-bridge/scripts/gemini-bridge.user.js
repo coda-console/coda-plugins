@@ -74,10 +74,9 @@
         items.map(([index, item]) => (list ? index + ':' : '') + shape(item)).join(',') + '}';
     }
     // 返回候选里纯文本以外的字段号和值的形状，纯文本返回空串。
-    function richFields(item, text) {
+    function richFields(item) {
       const found = fields(item).filter(([index, value]) => foreign(value, String(index)))
         .map(([index, value]) => index + ' ' + shape(value));
-      if (/:\/\/googleusercontent\.com\/|\[cite(?:_start)?\]|\[cite:/.test(text)) found.unshift('text');
       return found.join('; ').slice(0, maxFragment);
     }
 
@@ -121,7 +120,7 @@
         if (text === null || thoughts === null || state === null) return 'candidate';
         // 只有正文出现之前的思考阶段可以没有正文，不能拿旧快照顶替。
         if (text === undefined && (known?.text !== undefined || completed || !thoughts)) return 'candidate';
-        const rich = richFields(item, text) || known?.rich;
+        const rich = richFields(item) || known?.rich;
         if (/^https?:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) {
           const card = string(item, 22, 0);
           if (card === null) return 'candidate';
@@ -214,10 +213,9 @@
     const filled = value => Object.keys(value ?? {}).filter(key => key !== '__typename' && !hollow(value[key]));
     // 真实普通回答里出现过的字段。其他字段有值就不算纯文本，只记字段名。
     const plain = ['responseId', 'textResponse', 'markdownResponse', 'completeness', 'thoughts', 'structuredThought', 'detectedLanguage'];
-    function richFields(item, text) {
+    function richFields(item) {
       const found = filled(item).filter(key => !plain.includes(key))
         .flatMap(key => key === 'attachments' ? filled(item[key]).map(name => key + '.' + name) : key);
-      if (/:\/\/googleusercontent\.com\/|\[cite(?:_start)?\]|\[cite:/.test(text)) found.unshift('text');
       return found.join('; ').slice(0, maxFragment);
     }
 
@@ -258,7 +256,7 @@
       const display = item.textResponse?.text;
       const text = (display || item.markdownResponse) ?? display ?? undefined;
       if (text !== undefined && typeof text !== 'string') return 'candidate';
-      const rich = richFields(item, text) || result.candidates.get(id)?.rich;
+      const rich = richFields(item) || result.candidates.get(id)?.rich;
       result.candidates = new Map([[id, { text, completed: false, ...(rich && { rich }) }]]);
       final = finalResponse === true && item.completeness?.state === 'STATE_COMPLETE' && text !== undefined ? id : undefined;
     }
@@ -359,6 +357,95 @@
         result.fragment = buffer.slice(0, maxFragment);
       },
     };
+  }
+
+  // 去掉正文里的引用标记，两种传输共用。同样独立。标记语法依据 2026-12 的 Gemini 页面代码，代码区按 Markdown 规则判断，里面的原样保留。
+  // 代码区的边界判不准时一处也不删，doubt 写明原因。rich 表示要整轮改用 DOM。marks 是处数和前后长度，一处都没有时不填。
+  function citations(text) {
+    const cuts = [], counts = { citeStart: 0, cite: 0, other: 0, placeholder: text.match(/:\/\/googleusercontent\.com\//g)?.length ?? 0 };
+    let doubt;
+    // 在原文上一次扫完一个段落。行内代码两端的反引号串须等长，代码里的反斜杠不转义。
+    function inline(from, to) {
+      const part = text.slice(from, to);
+      const token = /\\(?:\[cite|[^])|(`+)|(\[cite_start\])|([ \t]*\[cite:\s*\d+(?:,\s*\d+)*\])|\[cite/gi;
+      for (let found; (found = token.exec(part));) {
+        const [raw, ticks, start, number] = found;
+        if (ticks) {
+          const runs = /`+/g;
+          runs.lastIndex = token.lastIndex;
+          let end;
+          do end = runs.exec(part); while (end && end[0] !== ticks);
+          if (!end) return void (doubt ??= 'unpaired_backticks');
+          token.lastIndex = runs.lastIndex;
+        } else if (start || number) {
+          counts[start ? 'citeStart' : 'cite']++;
+          cuts.push([from + found.index, from + token.lastIndex]);
+        } else if (/cite$/i.test(raw)) counts.other++;
+      }
+    }
+
+    // 逐行分块。可能另起一块的行都断开：断多了只会让反引号配不上对而退回 DOM，断少了才会配错。
+    function blocks() {
+      const lines = text.split('\n');
+      // 表格的分隔行。上一行是表头，之后到空行都是表格，单元格各自成段。
+      const divider = i => /^[ \t>|:-]*-[ \t>|:-]*\r?$/.test(lines[i]) && (/[|:]/.test(lines[i]) || !!lines[i - 1]?.includes('|'));
+      const width = space => space.replaceAll('\t', '    ').length;
+      // begin 是还没扫的段落起点。fresh 表示上一行已结束段落，此时缩进 4 格可能是代码块。
+      let at = 0, begin = 0, fresh = true, listed = false, table = false, fence;
+      for (const [i, line] of lines.entries()) {
+        const start = at;
+        at += line.length + 1;
+        if (fence) {
+          const [, run] = /^ {0,3}(`+|~+)[ \t\r]*$/.exec(line) ?? [];
+          if (run?.startsWith(fence)) fence = undefined;
+          begin = at;
+          continue;
+        }
+        // lead 是引用和列表标记。
+        const [, lead, gap, body] = /^((?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t\r]|$)))*)([ \t]*)([^]*)$/.exec(line);
+        const [left, ...inner] = (lead + gap).split(/[^ \t]+/).map(width);
+        const [opener] = /^(?:`{3,}(?=[^`]*$)|~{3,})/.exec(body) ?? [];
+        listed ||= /[^ \t>]/.test(lead);
+        if (opener && (lead || left > 3 || (left && listed))) return 'fence_in_container';
+        const indented = body.trim() && ((fresh && left > 3) || inner.some(size => size > 4));
+        if (indented && /\[cite|`/i.test(line)) return 'indented_code';
+        const single = !body.trim() || /^(?:#{1,6}(?:[ \t]|$)|[-=*_ \t]+\r?$|<)/.test(body);
+        table = divider(i) || (table && !!line.trim());
+        const cells = !opener && (table || divider(i + 1));
+        if (fresh || lead || single || cells || opener || indented) {
+          inline(begin, start);
+          begin = start;
+        }
+        if (cells) for (const cell of line.split('|')) {
+          inline(begin, begin + cell.length);
+          begin += cell.length + 1;
+        }
+        if (opener || indented) begin = at;
+        fresh = !!(single || cells || opener || indented);
+        fence = opener;
+      }
+      if (fence) return 'unclosed_fence';
+      inline(begin, text.length);
+    }
+    const total = text.match(/\[cite/gi)?.length ?? 0;
+    if (total) doubt = blocks() ?? doubt;
+
+    let clean = '', at = 0, before;
+    for (const [from, to] of cuts) {
+      clean += text.slice(at, from);
+      if (from > at) before = text[from - 1];
+      at = to;
+      // 删掉后两边的反引号会连成一串，改变代码的边界。
+      if (before === '`' && text[to] === '`') doubt ??= 'joined_backticks';
+    }
+    clean += text.slice(at);
+    if (doubt) {
+      clean = text;
+      Object.assign(counts, { citeStart: 0, cite: 0, other: total });
+    }
+    const { citeStart, cite, other, placeholder } = counts;
+    return { text: clean, doubt, rich: placeholder + other > 0,
+      ...(citeStart + cite + other + placeholder && { marks: { ...counts, before: text.length, after: clean.length } }) };
   }
 
   // 页面探针。只用传入的页面窗口和 report，不接触 GM 权限、配对凭据和本机请求。
@@ -677,11 +764,12 @@
         if (!requests) return { ...base, status: 'armed' };
         // 响应收完，且候选带完成标记才算完整。没有候选时只有明确的错误回应算完整。
         const completed = !!answer?.completed;
+        const text = answer?.text && citations(answer.text).text;
         const reason = cut ? 'partial_frame' : end === 'open' ? 'still_open' : end !== 'eof' ? end :
           completed || (!answer && (errorCode !== undefined || failure || http !== 200)) ? undefined : 'not_completed';
         return { ...base, status: reason ? 'truncated' : 'captured', reason, fragment, rcid, completed,
-          text: answer?.text?.slice(0, maxText), thoughts: answer?.thoughts?.slice(0, maxText),
-          truncated: !!reason || [answer?.text, answer?.thoughts].some(value => value?.length > maxText) };
+          text: text?.slice(0, maxText), thoughts: answer?.thoughts?.slice(0, maxText),
+          truncated: !!reason || [text, answer?.thoughts].some(value => value?.length > maxText) };
       },
       // 整轮选源。只有归属唯一、解析有效、带完成标记且没有错误码的纯文本才用网络，其余说明原因后用 DOM。
       choose() {
@@ -695,9 +783,12 @@
         if (http !== undefined && http !== 200) return dom('error_code', 'http_' + http);
         if (reason === 'still_open') return { ...dom('incomplete', reason), heardAt: state.heardAt };
         if (reason) return dom(reason === 'not_completed' ? 'incomplete' : 'truncated', reason);
-        const [{ text, rich }] = parser.result.candidates.values();
-        if (rich) return dom('rich_content', rich);
-        return text.trim() ? { source: 'network', text } : dom('incomplete', 'empty_text');
+        // 引用标记只看最终正文，其他富内容由解析器逐帧累计。
+        const [answer] = parser.result.candidates.values();
+        const { text, rich, doubt, marks } = citations(answer.text);
+        const choice = rich || answer.rich ? dom('rich_content', [rich && (doubt ? 'text:' + doubt : 'text'), answer.rich].filter(Boolean).join('; ').slice(0, 2048)) :
+          text.trim() ? { source: 'network', text } : dom('incomplete', 'empty_text');
+        return marks ? { ...choice, marks } : choice;
       },
       // 只有归属唯一、解析有效且完整的捕获才更新跨轮锚点，否则沿用之前的。
       anchor() {
@@ -1556,14 +1647,14 @@
   function note(s, stage, fields) {
     if (!s.diagnostics) return;
     try {
-      const { source, reason, detail } = s.turn?.capture?.choose() ?? {};
+      const { source, reason, detail, marks } = s.turn?.capture?.choose() ?? {};
       // 回答状态变化频繁，网络捕获只随发送和各种结束事件带一次。
       s.trace.push({ at: Date.now(), stage, id: s.turn?.id ?? s.lastId, version, ...fields,
         answer: s.turn?.answer, network: stage === 'answer' ? undefined : s.turn?.capture?.summary(), dom: domSummary(),
         // 重新生成期间网页发出的上传请求数，用来核对有没有重传附件。
         uploads: stage !== 'answer' && regenerating(s.turn) ? s.turn.capture.uploads() : undefined,
         // 选源只在完成或失败时才有定论。
-        delivery: source && ['complete', 'error'].includes(stage) ? { source, reason, detail } : undefined });
+        delivery: source && ['complete', 'error'].includes(stage) ? { source, reason, detail, marks } : undefined });
     } catch {}
   }
 
