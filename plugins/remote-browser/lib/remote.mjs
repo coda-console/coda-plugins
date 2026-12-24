@@ -1,13 +1,15 @@
 // 一台机器一个浏览器、同一时间一个连接。处理函数与传输无关：(Request, { caller, signal }) => Response。
 import { randomBytes } from 'node:crypto';
 import { address } from './address.mjs';
+import { Batches } from './batches.mjs';
 import { Browser } from './browser.mjs';
-import { checked, viewport, zone } from './events.mjs';
+import { acked, checked, viewport, zone } from './events.mjs';
 import { Failure, invalid } from './failure.mjs';
 import { MODES, Screen } from './screen.mjs';
 import { event as eventMessage, frame, heartbeat } from './wire.mjs';
 
 const BODY = 512 * 1024, HEARTBEAT_EVERY = 10_000;
+const WHEEL = 12;          // 滚轮 Chrome 一收下就应答，网页要晚这么久才画上，毫秒（逐帧比对出来的）；别的输入应答时网页已经处理完
 const OPENS = 15_000;      // 连上之后这么久还没来读画面，当作断开
 
 // 只有机主自己与同空间的客户端：本机，或配对、同空间的设备。访客经机主的客户端或自己的来，都带着 owner 不为真的人证；
@@ -57,13 +59,13 @@ export class Remote {
       if (!admitted(caller)) throw new Failure(403, 'forbidden', '远程浏览器只给机主自己的设备用');
       const url = new URL(request.url), route = `${request.method} ${url.pathname}`;
       if (route === 'POST /connect') return json(await this.#connect(await bodyOf(request), caller, signal));
-      if (!['GET /view', 'POST /input', 'POST /act'].includes(route)) throw new Failure(404, 'not_found', '没有这个接口');
+      if (!['GET /view', 'POST /input', 'POST /ack', 'POST /act'].includes(route)) throw new Failure(404, 'not_found', '没有这个接口');
       const session = this.#held(url.searchParams.get('session'), caller);
       if (route === 'GET /view') return this.#view(session, signal);
       const body = await bodyOf(request);
       if (session !== this.#session) throw this.#gone();
       if (route === 'POST /act') return json(await this.#act(session, body) ?? {});
-      this.#input(session, body);
+      if (route === 'POST /input') this.#input(session, body); else this.#ack(session, body);
       return new Response(null, { status: 204 });
     } catch (error) {
       if (error instanceof Failure) return json({ error: { code: error.code, message: error.message }, ...error.more }, error.status);
@@ -90,13 +92,14 @@ export class Remote {
     }
     // 自动重连不抢别人正在用的；自己上一次的连接（同一个页面）不算别人。
     if (body.auto === true && this.#session && !(body.page && body.page === this.#session.page)) throw new Failure(409, 'taken', `「${this.#session.name}」正在用`, { by: this.#session.name });
-    if (this.#session) this.#end(this.#session, { type: 'taken', by: nameOf(caller) });
+    if (this.#session) this.#end(this.#session, 'taken', { type: 'taken', by: nameOf(caller) });
     clearTimeout(this.#timer);
     this.#detached = null;
-    const session = this.#session = { id: randomBytes(24).toString('base64url'), owner: identity(caller), name: nameOf(caller), since: Date.now(), page: body.page, browser, view, seq: 0, stream: null };
+    const session = this.#session = { id: randomBytes(24).toString('base64url'), owner: identity(caller), name: nameOf(caller), since: Date.now(), page: body.page, browser, view, stream: null };
     session.screen = new Screen({ start: options => browser.startCast(options), stop: () => browser.stopCast(), shot: level => browser.shot(level) },
-      (number, still, jpeg) => session.stream?.enqueue(frame(number, still, jpeg)));
+      image => session.stream?.enqueue(frame(image)));
     session.screen.mode = quality;
+    session.batches = new Batches({ run: (seq, events) => this.#perform(session, seq, events), lost: () => this.#left(session, 'lost') });
     session.timer = setTimeout(() => this.#left(session), OPENS);
     this.#changed();
     const { tabs, active } = browser.state, { url = '', title = '' } = tabs.find(tab => tab.id === active) ?? {};
@@ -132,7 +135,7 @@ export class Remote {
     this.#detached = null;
     clearTimeout(this.#timer);
     this.problem = '浏览器意外退出了，连接会重新打开';
-    if (this.#session) this.#end(this.#session, { type: 'exit', reason: 'crashed', message: '浏览器意外退出了，可以重新打开' });
+    if (this.#session) this.#end(this.#session, 'crashed', { type: 'exit', reason: 'crashed', message: '浏览器意外退出了，可以重新打开' });
     this.#changed();
   }
 
@@ -151,24 +154,28 @@ export class Remote {
     }, { highWaterMark: Infinity });
     signal?.addEventListener('abort', left, { once: true });
     const { browser, screen, view } = session;
-    browser.watch(view, { tell: told => session.stream?.enqueue(eventMessage(told)), onFrame: (data, done) => screen.frame(data, done), onShown: () => screen.show(), onTurned: () => screen.turn() });
+    browser.watch(view, { tell: told => session.stream?.enqueue(eventMessage(told)), onFrame: (data, done, taken) => screen.frame(data, done, taken), onShown: () => screen.show(), onTurned: () => screen.turn(), onLoaded: ms => screen.tally.add('load', ms) });
     return new Response(stream, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' } });
   }
 
-  // 一次连接到头：被接管、浏览器没了，或对面走了。
-  #end(session, last = null) {
+  // 一次连接到头：被接管、浏览器没了，或对面走了。`why` 写进日志。
+  #end(session, why, last = null) {
     this.#session = null;
     clearInterval(session.timer);
+    session.batches.stop();
     session.screen.hide();
     session.browser.unwatch();
     const { stream } = session;
     session.stream = null;
     if (last) stream?.enqueue(eventMessage(last));
     stream?.close();
+    // 给定位快慢用的一行，只有数字与档位。
+    const { width, height, dpr, mobile } = session.view, now = Date.now();
+    console.error(JSON.stringify({ event: 'remote-browser.session', end: why, seconds: Math.round((now - session.since) / 1000), width, height, dpr, device: mobile ? 'ios' : 'mac', quality: session.screen.mode, ...session.screen.tally.summary(now) }));
   }
-  #left(session) {
+  #left(session, why = 'left') {
     if (session !== this.#session) return;
-    this.#end(session);
+    this.#end(session, why);
     this.#detach();
   }
   // 没有人连着了：开始计时，到点关。
@@ -185,16 +192,22 @@ export class Remote {
   }
 
   // —— 操作 ——
-  #input(session, { seq, ack, events }) {
-    const accepted = checked(events), next = session.seq + 1;
-    if (!Number.isInteger(seq)) throw invalid('seq 须是整数');
-    if (ack !== undefined && (!Number.isInteger(ack) || ack < 0 || ack > session.screen.sent)) throw invalid('ack 须是收到过的帧号');
-    if (seq < next) throw new Failure(409, 'seq_stale', '这一批已经收过了', { expected: next });
-    if (seq > next) throw new Failure(409, 'seq_gap', '前面还有没收到的一批', { expected: next });
-    session.seq = seq;
-    if (accepted.length) session.screen.input();
-    for (const each of accepted) session.browser.input(each);
-    if (ack) session.screen.ack(ack);
+  #input(session, { seq, events }) {
+    if (!Number.isInteger(seq) || seq < 1) throw invalid('seq 须是从 1 起的整数');
+    // 不对的那批整批不做，也不跳过它去做后面的。
+    if (!session.batches.take(seq, checked(events))) throw new Failure(409, 'seq_ahead', '前面还有没到的，这一批先不收');
+  }
+  #perform(session, seq, events) {
+    if (!events.length) return;
+    const done = session.screen.input(seq);
+    Promise.allSettled(events.map(each => session.browser.input(each))).then(() => done(Date.now() + (events.some(each => each.type === 'wheel') ? WHEEL : 0)));
+  }
+  #ack({ screen }, body) {
+    const { operations, trip, local, ...shown } = acked(body, screen.sent);
+    for (const ms of operations) screen.tally.add('operation', ms);
+    for (const ms of local) screen.tally.add('local', ms);
+    if (trip !== undefined) screen.tally.add('trip', trip);
+    screen.ack({ ...shown, trip });
   }
 
   async #act(session, body) {
@@ -237,7 +250,7 @@ export class Remote {
       clearTimeout(this.#timer);
       this.#detached = null;
       this.#save(running);
-      if (this.#session) this.#end(this.#session, { type: 'exit', reason: 'closed', message });
+      if (this.#session) this.#end(this.#session, 'closed', { type: 'exit', reason: 'closed', message });
       this.#changed();
       await running.chrome.close(() => running.browser.close());
       this.#running = null;

@@ -16,6 +16,9 @@ const PAGES = {
     <input ${box('file', 380)} type=file><a ${box('save', 440)} href="/file.zip" download>下载</a>`,
   '/keys': '<title>键</title><input id=i value=要剪的字 onfocus="this.select()" onkeydown="if(event.ctrlKey&&event.key===`x`)document.title=`剪了`" style="position:absolute;left:20px;top:20px;width:200px;height:40px">',
   '/menu': '<title>左上角</title><meta name=viewport content="width=device-width"><button onclick="document.title=`菜单开了`" style="position:absolute;left:0;top:20px;width:44px;height:44px">≡</button>',
+  '/slow': '<title>慢</title><img src="/slow.png"><input style="position:absolute;left:20px;top:20px;width:200px;height:40px" autofocus>',
+  '/both': `<title>边打边拖</title><textarea id=t autofocus style="position:absolute;left:20px;top:20px;width:400px;height:120px"></textarea><div style="position:absolute;left:0;top:200px;width:800px;height:300px" onmousedown="event.preventDefault();on=1" onmousemove="if(window.on)last=event.clientX" onmouseup="on=0;ups=(window.ups||0)+1;show()"></div>
+    <script>const show=()=>document.title=[t.value,window.last,window.ups].join('/');t.oninput=show</script>`,
   '/second': '<title>第二页</title><p id=p style="font-size:30px">选中这句话</p><script>onclick=()=>{getSelection().selectAllChildren(p);document.title="选好"}</script>',
   // 像百度首页：没有手机视口声明（按 980 宽排，缩着显示），一载入就把焦点放进搜索框。
   '/news': { bare: `<!doctype html><meta charset=utf-8><title>新闻站</title><body style="margin:0;height:4000px;font-size:24px" onscroll="document.title='滚到'+Math.round(scrollY)">
@@ -272,6 +275,47 @@ test('Mac：打字、复制所选、右键菜单、快捷键、工具栏、改�
   await page.press('关闭浏览器');
   await page.until('关了', 'document.getElementById("over").textContent.includes("浏览器已关闭")', 10_000);
   await page.close();
+});
+
+test('快速打一长串字，同时拖动：一个字不差，起落都在', { skip }, async () => {
+  const page = await phone({ platform: 'mac', width: 900, height: 600 });
+  await loaded(page, '/both', '边打边拖');
+  const words = Array.from({ length: 240 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
+  await page.run(`(async () => {
+    const stage = document.getElementById('stage'), ime = document.getElementById('ime'), top = stage.getBoundingClientRect().top;
+    const mouse = (type, x) => document.getElementById('picture').dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: 300 + top, button: 0, detail: 1 }));
+    for (const [i, data] of [...${JSON.stringify(words)}].entries()) {
+      if (i % 60 === 5) mouse('mousedown', 100 + i);
+      ime.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data }));
+      mouse('mousemove', 100 + i);
+      if (i % 60 === 50) mouse('mouseup', 100 + i);
+      await new Promise(resolve => setTimeout(resolve, 4));
+    }
+  })()`);
+  await page.titled(`${words}/330/4`);
+  await page.close();
+});
+
+test('加载中有进度条，加载完就没有；「更多」里的数字是量出来的，左下角是操作到画面', { skip }, async () => {
+  for (const options of [{ platform: 'mac', width: 900, height: 700 }, {}]) {
+    const page = await phone(options), bar = '!document.getElementById("loading").hidden';
+    await page.goto('/slow');
+    await page.until('进度条', bar);
+    // 紧贴地址栏下面，看得见。
+    assert.deepEqual(await page.run('(() => { const a = document.getElementById("address").getBoundingClientRect(), b = document.getElementById("loading").getBoundingClientRect(); return [b.height, b.width === a.width, b.top >= a.bottom && b.bottom - a.bottom < 6]; })()'), [2, true, true]);
+    await page.titled('慢');
+    await page.until('加载完', `!(${bar})`);
+    await page.inPage(60, 40);
+    for (const text of ['一', '二', '三']) { await sleep(150); await page.ask('Input.insertText', { text }); }
+    await page.until('左下角', '/^\\d+ 毫秒$/.test(document.getElementById("delay").textContent) && !document.getElementById("latency").hidden');
+    await page.run(options.platform ? 'emit("toolbar", { id: "more" })' : 'document.getElementById("more").click()');
+    const rows = () => page.run('[...document.querySelectorAll(".speed > div")].map(each => [each.firstChild.textContent, each.lastChild.textContent])');
+    const told = await until('都有数', async () => { const all = await rows(); return all.length === 6 && all.slice(0, 4).every(([, value]) => /^\d+ 毫秒$/.test(value)) && all; });
+    assert.deepEqual(told.map(([name]) => name), ['操作到画面', '网络往返', '浏览器出图', '本机显示', '画面', '当前画质']);
+    assert.match(told[4][1], /^每秒 \d+ 帧，/);
+    await page.until('停稳了是全尺寸', '[...document.querySelectorAll(".speed small")].at(-1).textContent === "85，全尺寸"');
+    await page.close();
+  }
 });
 
 // 让视图的一类请求照 `how` 走：'fail' 发不出去，'wait' 等到 `window.pass()`；null 照常。
