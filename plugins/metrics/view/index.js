@@ -24,6 +24,10 @@ function when(at) {
   const d = new Date(at);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+function zone() {
+  const offset = -(/* @__PURE__ */ new Date()).getTimezoneOffset(), minutes = Math.abs(offset);
+  return `时间按 ${Intl.DateTimeFormat().resolvedOptions().timeZone}（UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}）`;
+}
 var range = ({ earliestAt, latestAt }) => earliestAt === null || latestAt === null ? "暂无数据" : `${when(earliestAt)} – ${when(latestAt)}`;
 function span(ms) {
   if (ms >= DAY) return `${+(ms / DAY).toFixed(1)} 天`;
@@ -165,12 +169,18 @@ function AppliedReport({ applied }) {
 }
 
 // plugins/metrics/view/sources.tsx
-import { useState as useState2 } from "coda-view://lib/v1/react.js";
+import { useEffect, useState as useState2 } from "coda-view://lib/v1/react.js";
 import { Actions as Actions2, Answer as Answer2, Banner as Banner3, Button as Button3, Card as Card2, Collapsible, Fact, Facts, List, Row, Section as Section2, Tag, Text as Text4, call as call2, useQuery as useQuery2 } from "coda-view://lib/v1/view.js";
+
+// plugins/metrics/view/ask.tsx
+import * as library from "coda-view://lib/v1/view.js";
+import { Fragment, jsx as jsx3 } from "coda-view://lib/v1/react-jsx-runtime.js";
+var Askable2 = library.Askable ?? (({ children }) => /* @__PURE__ */ jsx3(Fragment, { children }));
+var useSought2 = library.useSought ?? (() => void 0);
 
 // plugins/metrics/view/purge.tsx
 import { Banner as Banner2, Button as Button2, Text as Text3 } from "coda-view://lib/v1/view.js";
-import { Fragment, jsx as jsx3, jsxs as jsxs2 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment as Fragment2, jsx as jsx4, jsxs as jsxs2 } from "coda-view://lib/v1/react-jsx-runtime.js";
 var DAY2 = 24 * 36e5;
 var RANGES = [
   { label: "清理 7 天前", ms: 7 * DAY2 },
@@ -179,33 +189,33 @@ var RANGES = [
 ];
 function PurgeConfirm(props) {
   const { confirm: { source, all, beforeAt, unknown }, gone, host, storage, purge, busy } = props;
-  return /* @__PURE__ */ jsxs2(Fragment, { children: [
-    gone && /* @__PURE__ */ jsx3(Banner2, { tone: "warn", children: `来源「${source.sourceName}」（${source.sourceId}）已不在 ${host} 的来源列表里；这不代表清理成功，也不代表被拒绝。` }),
-    /* @__PURE__ */ jsxs2(Banner2, { tone: "warn", actions: /* @__PURE__ */ jsxs2(Fragment, { children: [
-      /* @__PURE__ */ jsx3(Button2, { disabled: busy, onClick: props.onCancel, children: "取消" }),
-      gone && /* @__PURE__ */ jsx3(Button2, { pending: storage.refreshing, disabled: busy, onClick: storage.refresh, children: "核对" }),
-      /* @__PURE__ */ jsx3(Button2, { look: "primary", danger: true, pending: purge.pending, disabled: busy, onClick: props.onSubmit, children: "确认清理" })
+  return /* @__PURE__ */ jsxs2(Fragment2, { children: [
+    gone && /* @__PURE__ */ jsx4(Banner2, { tone: "warn", children: `来源「${source.sourceName}」（${source.sourceId}）已不在 ${host} 的来源列表里；这不代表清理成功，也不代表被拒绝。` }),
+    /* @__PURE__ */ jsxs2(Banner2, { tone: "warn", actions: /* @__PURE__ */ jsxs2(Fragment2, { children: [
+      /* @__PURE__ */ jsx4(Button2, { disabled: busy, onClick: props.onCancel, children: "取消" }),
+      gone && /* @__PURE__ */ jsx4(Button2, { pending: storage.refreshing, disabled: busy, onClick: storage.refresh, children: "核对" }),
+      /* @__PURE__ */ jsx4(Button2, { look: "primary", danger: true, pending: purge.pending, disabled: busy, onClick: props.onSubmit, children: "确认清理" })
     ] }), children: [
-      /* @__PURE__ */ jsx3(Text3, { children: `将清除 ${host} 上「${source.sourceName}」${all ? `截止 ${when(beforeAt)} 之前的全部历史` : `${when(beforeAt)} 之前的历史`}。` }),
-      /* @__PURE__ */ jsx3(Text3, { look: "note", children: "截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。要换范围请先取消。" })
+      /* @__PURE__ */ jsx4(Text3, { children: `将清除 ${host} 上「${source.sourceName}」${all ? `截止 ${when(beforeAt)} 之前的全部历史` : `${when(beforeAt)} 之前的历史`}。` }),
+      /* @__PURE__ */ jsx4(Text3, { look: "note", children: "截止时刻已固定，失败后重试不会多删；跨截止的整桶会保留，清除不可恢复。要换范围请先取消。" })
     ] }),
-    purge.error ? /* @__PURE__ */ jsx3(PurgeProblem, { ...props }) : unknown && /* @__PURE__ */ jsx3(Banner2, { tone: "warn", children: `此前一次清理结果不明（${unknown}），可能已清掉一部分或全部，本次结果出来前仍无法确认。` })
+    purge.error ? /* @__PURE__ */ jsx4(PurgeProblem, { ...props }) : unknown && /* @__PURE__ */ jsx4(Banner2, { tone: "warn", children: `此前一次清理结果不明（${unknown}），可能已清掉一部分或全部，本次结果出来前仍无法确认。` })
   ] });
 }
 function PurgeProblem({ confirm: { beforeAt, unknown }, gone, storage, purge }) {
   const error = purge.error, why = reason(error);
   const again = `${checkFirst(storage, gone ? void 0 : "上面这个来源的点数与可查区间")}。要重试仍按同一截止时刻 ${when(beforeAt)} 发送，不会多删`;
   const leave = "点「取消」只是结束等待，不撤销可能已发生的清理。";
-  if (error.unknown) return /* @__PURE__ */ jsx3(Banner2, { tone: "warn", children: `清理结果不明（${why}）：可能已清掉一部分或全部。${again}。${gone ? leave : ""}` });
-  if (unknown) return /* @__PURE__ */ jsx3(Banner2, { tone: "bad", children: `没有清理：${why}。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（${unknown}），可能已清掉一部分或全部。${again}；${leave}` });
-  return /* @__PURE__ */ jsx3(Banner2, { tone: "bad", children: `没有清理：${why}。截止时刻仍是 ${when(beforeAt)}，可点「确认清理」重试，或取消。` });
+  if (error.unknown) return /* @__PURE__ */ jsx4(Banner2, { tone: "warn", children: `清理结果不明（${why}）：可能已清掉一部分或全部。${again}。${gone ? leave : ""}` });
+  if (unknown) return /* @__PURE__ */ jsx4(Banner2, { tone: "bad", children: `没有清理：${why}。这只说明本次请求被拒绝、没有执行；此前一次清理结果不明（${unknown}），可能已清掉一部分或全部。${again}；${leave}` });
+  return /* @__PURE__ */ jsx4(Banner2, { tone: "bad", children: `没有清理：${why}。截止时刻仍是 ${when(beforeAt)}，可点「确认清理」重试，或取消。` });
 }
 function PurgeReport({ report: { confirm: { unknown }, result, after } }) {
   const { before, deleted, deletedPoints } = result, now = after ?? result.after;
   return /* @__PURE__ */ jsxs2(Banner2, { children: [
-    /* @__PURE__ */ jsx3(Text3, { children: `${unknown ? "本次" : "已"}清理 ${count(deletedPoints)} 个点（${perTier(deleted)}）` }),
-    /* @__PURE__ */ jsx3(Text3, { look: "note", children: `实际生效截止 ${when(result.effectiveBeforeAt)}；序列移除 ${count(deleted.series)}` }),
-    unknown && /* @__PURE__ */ jsx3(Text3, { look: "note", tone: "warn", children: `上面的点数、分档与移除序列只统计本次重试${deletedPoints ? "" : "（本次为 0 不代表从未清理：可能此前那次已经清掉）"}；此前一次清理结果不明（${unknown}），它可能已清掉一部分或全部，删除量无法确认，未计入。下面的可复用空闲与文件体积是整库数据，${after ? "比较的是本次操作前与随后刷新时的整库快照，可能包含其他变化。" : "取自本次回执里本次操作前后的整库快照。"}` }),
+    /* @__PURE__ */ jsx4(Text3, { children: `${unknown ? "本次" : "已"}清理 ${count(deletedPoints)} 个点（${perTier(deleted)}）` }),
+    /* @__PURE__ */ jsx4(Text3, { look: "note", children: `实际生效截止 ${when(result.effectiveBeforeAt)}；序列移除 ${count(deleted.series)}` }),
+    unknown && /* @__PURE__ */ jsx4(Text3, { look: "note", tone: "warn", children: `上面的点数、分档与移除序列只统计本次重试${deletedPoints ? "" : "（本次为 0 不代表从未清理：可能此前那次已经清掉）"}；此前一次清理结果不明（${unknown}），它可能已清掉一部分或全部，删除量无法确认，未计入。下面的可复用空闲与文件体积是整库数据，${after ? "比较的是本次操作前与随后刷新时的整库快照，可能包含其他变化。" : "取自本次回执里本次操作前后的整库快照。"}` }),
     /* @__PURE__ */ jsxs2(Text3, { look: "note", children: [
       "可复用空闲：",
       change(before.reclaimableBytes, now.reclaimableBytes)
@@ -214,16 +224,18 @@ function PurgeReport({ report: { confirm: { unknown }, result, after } }) {
       "文件体积：",
       change(before.totalBytes, now.totalBytes)
     ] }),
-    /* @__PURE__ */ jsx3(Synced, { ...result })
+    /* @__PURE__ */ jsx4(Synced, { ...result })
   ] });
 }
 
 // plugins/metrics/view/sources.tsx
-import { Fragment as Fragment2, jsx as jsx4, jsxs as jsxs3 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment as Fragment3, jsx as jsx5, jsxs as jsxs3 } from "coda-view://lib/v1/react-jsx-runtime.js";
 function Sources({ storage, host, purge, busy }) {
   const { sources } = storage.value;
   const [confirm, setConfirm] = useState2();
   const [reports, setReports] = useState2({});
+  const sought = useSought2("source", "series");
+  useSought2("source");
   const gone = (source) => !sources.some(({ sourceId }) => sourceId === source.sourceId);
   const sent = purge.pending || purge.error !== void 0;
   if (confirm && !sent && gone(confirm.source)) setConfirm(void 0);
@@ -246,37 +258,37 @@ function Sources({ storage, host, purge, busy }) {
     const after = await storage.refresh();
     if (after) setReports((all) => all[sourceId] === report ? { ...all, [sourceId]: { ...report, after } } : all);
   };
-  const panel = confirm && /* @__PURE__ */ jsx4(PurgeConfirm, { confirm, gone: gone(confirm.source), host, storage, purge, busy, onCancel: cancel, onSubmit: () => submit(confirm) });
-  return /* @__PURE__ */ jsxs3(Section2, { title: "采集源", aside: /* @__PURE__ */ jsx4(Tag, { children: sources.length }), children: [
-    confirm && gone(confirm.source) && /* @__PURE__ */ jsx4(Card2, { children: panel }),
+  const panel = confirm && /* @__PURE__ */ jsx5(PurgeConfirm, { confirm, gone: gone(confirm.source), host, storage, purge, busy, onCancel: cancel, onSubmit: () => submit(confirm) });
+  return /* @__PURE__ */ jsxs3(Section2, { title: "采集源", aside: /* @__PURE__ */ jsx5(Tag, { children: sources.length }), children: [
+    confirm && gone(confirm.source) && /* @__PURE__ */ jsx5(Card2, { children: panel }),
     Object.values(reports).filter(({ confirm: confirm2 }) => gone(confirm2.source)).map((report) => {
       const { source, beforeAt } = report.confirm;
       return /* @__PURE__ */ jsxs3(Card2, { children: [
-        /* @__PURE__ */ jsx4(Text4, { children: `${host} 上「${source.sourceName}」（${source.sourceId}）· 请求截止 ${when(beforeAt)}` }),
-        /* @__PURE__ */ jsx4(PurgeReport, { report })
+        /* @__PURE__ */ jsx5(Text4, { children: `${host} 上「${source.sourceName}」（${source.sourceId}）· 请求截止 ${when(beforeAt)}` }),
+        /* @__PURE__ */ jsx5(PurgeReport, { report })
       ] }, source.sourceId);
     }),
-    !sources.length && /* @__PURE__ */ jsx4(Text4, { look: "note", children: "尚无采集源。采集插件发布 metrics/source@1 记录后，这里会列出它们。" }),
+    !sources.length && /* @__PURE__ */ jsx5(Text4, { look: "note", children: "尚无采集源。采集插件发布 metrics/source@1 记录后，这里会列出它们。" }),
     sources.map((source) => {
       const { sourceId } = source, report = reports[sourceId];
       return /* @__PURE__ */ jsxs3(Card2, { children: [
-        /* @__PURE__ */ jsx4(SourceFacts, { source }),
-        /* @__PURE__ */ jsx4(Collapsible, { title: "序列目录", children: /* @__PURE__ */ jsx4(SeriesPage, { storage, sourceId }, storage.readAt) }),
-        /* @__PURE__ */ jsx4(Actions2, { children: RANGES.map((range2) => /* @__PURE__ */ jsx4(Button3, { danger: true, disabled: busy || confirm !== void 0, onClick: () => choose(source, range2), children: range2.label }, range2.label)) }),
+        /* @__PURE__ */ jsx5(Askable2, { title: source.sourceName, kind: "采集源", args: { source: sourceId }, excerpt: () => sourceExcerpt(source, host), children: /* @__PURE__ */ jsx5(SourceFacts, { source }) }),
+        /* @__PURE__ */ jsx5(Catalogue, { storage, source, host, sought: sought?.args.source === sourceId ? sought : void 0 }),
+        /* @__PURE__ */ jsx5(Actions2, { children: RANGES.map((range2) => /* @__PURE__ */ jsx5(Button3, { danger: true, disabled: busy || confirm !== void 0, onClick: () => choose(source, range2), children: range2.label }, range2.label)) }),
         confirm?.source.sourceId === sourceId && panel,
-        report && /* @__PURE__ */ jsx4(PurgeReport, { report })
+        report && /* @__PURE__ */ jsx5(PurgeReport, { report })
       ] }, sourceId);
     })
   ] });
 }
 function SourceFacts({ source }) {
-  return /* @__PURE__ */ jsxs3(Fragment2, { children: [
-    /* @__PURE__ */ jsx4(Row, { title: source.sourceName, status: total(source) === 0 && /* @__PURE__ */ jsx4(Tag, { children: "尚无样本" }) }),
-    /* @__PURE__ */ jsx4(Text4, { look: "code", children: source.objectId }),
-    /* @__PURE__ */ jsx4(Text4, { look: "note", children: `${count(source.seriesCount)} 条序列 · ${perTier(source)} · 估算 ${bytes(source.estimatedBytes)}` }),
+  return /* @__PURE__ */ jsxs3(Fragment3, { children: [
+    /* @__PURE__ */ jsx5(Row, { wrap: true, title: source.sourceName, status: total(source) === 0 && /* @__PURE__ */ jsx5(Tag, { children: "尚无样本" }) }),
+    /* @__PURE__ */ jsx5(Text4, { look: "code", children: source.objectId }),
+    /* @__PURE__ */ jsx5(Text4, { look: "note", children: `${count(source.seriesCount)} 条序列 · ${perTier(source)} · 估算 ${bytes(source.estimatedBytes)}` }),
     /* @__PURE__ */ jsxs3(Facts, { children: [
-      /* @__PURE__ */ jsx4(Fact, { name: "可查区间", wide: true, children: range(source) }),
-      /* @__PURE__ */ jsx4(Fact, { name: "最后写入", wide: true, children: source.lastWriteAt ? when(source.lastWriteAt) : "尚无写入" })
+      /* @__PURE__ */ jsx5(Fact, { name: "可查区间", wide: true, children: range(source) }),
+      /* @__PURE__ */ jsx5(Fact, { name: "最后写入", wide: true, children: source.lastWriteAt ? when(source.lastWriteAt) : "尚无写入" })
     ] }),
     source.lastError && /* @__PURE__ */ jsxs3(Banner3, { tone: "bad", children: [
       "来源错误：",
@@ -284,67 +296,98 @@ function SourceFacts({ source }) {
     ] })
   ] });
 }
-function SeriesPage({ storage, sourceId, cursor }) {
-  const page = useQuery2(storage.item, "describe", { sourceId, limit: 500, ...cursor && { cursor } });
+var excerptOf = (lines, ...times) => (times.some((at) => at !== null) ? [...lines, zone()] : lines).join("\n");
+var sourceExcerpt = (source, host) => excerptOf([
+  `采集源：${source.sourceName}`,
+  `机器：${host}`,
+  `对象 ID：${source.objectId}`,
+  `序列数：${count(source.seriesCount)}`,
+  `点数：${perTier(source)}`,
+  `估算大小：${bytes(source.estimatedBytes)}`,
+  `可查区间：${range(source)}`,
+  `最后写入：${source.lastWriteAt ? when(source.lastWriteAt) : "尚无写入"}`,
+  ...source.lastError ? [`来源错误：${source.lastError}`] : []
+], source.earliestAt, source.lastWriteAt);
+function Catalogue({ sought, ...props }) {
+  const [open, setOpen] = useState2(false), args = sought?.args;
+  useEffect(() => {
+    if (args) setOpen(true);
+  }, [args]);
+  return /* @__PURE__ */ jsx5(Collapsible, { title: "序列目录", open, onOpenChange: setOpen, children: /* @__PURE__ */ jsx5(SeriesPage, { ...props, seeking: sought && !sought.found ? sought.args.series : void 0 }, props.storage.readAt) });
+}
+function SeriesPage({ storage, source, host, seeking, cursor }) {
+  const page = useQuery2(storage.item, "describe", { sourceId: source.sourceId, limit: 500, ...cursor && { cursor } });
   const [more, setMore] = useState2(false);
-  return /* @__PURE__ */ jsx4(Answer2, { of: page, children: ({ series, nextCursor }) => /* @__PURE__ */ jsxs3(Fragment2, { children: [
-    /* @__PURE__ */ jsx4(List, { label: "序列", items: series.map((one) => ({ ...one, id: one.seriesId })), row: SeriesRow, empty: "这个来源还没有序列。" }),
-    nextCursor && (more ? /* @__PURE__ */ jsx4(SeriesPage, { storage, sourceId, cursor: nextCursor }) : /* @__PURE__ */ jsx4(Actions2, { children: /* @__PURE__ */ jsx4(Button3, { onClick: () => setMore(true), children: "加载更多" }) }))
+  useEffect(() => {
+    if (seeking && page.value?.nextCursor && !page.value.series.some((one) => one.seriesId === seeking)) setMore(true);
+  }, [seeking, page.value]);
+  return /* @__PURE__ */ jsx5(Answer2, { of: page, children: ({ series, nextCursor }) => /* @__PURE__ */ jsxs3(Fragment3, { children: [
+    /* @__PURE__ */ jsx5(List, { label: "序列", items: series.map((one) => ({ ...one, id: one.seriesId, source, host })), row: SeriesRow, empty: "这个来源还没有序列。" }),
+    nextCursor && (more ? /* @__PURE__ */ jsx5(SeriesPage, { storage, source, host, seeking, cursor: nextCursor }) : /* @__PURE__ */ jsx5(Actions2, { children: /* @__PURE__ */ jsx5(Button3, { onClick: () => setMore(true), children: "加载更多" }) }))
   ] }) });
 }
-var SeriesRow = ({ item }) => /* @__PURE__ */ jsx4(Row, { wrap: true, title: item.name, note: `可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}`, status: /* @__PURE__ */ jsxs3(Fragment2, { children: [
-  /* @__PURE__ */ jsx4(Tag, { children: item.kind }),
-  item.unit && /* @__PURE__ */ jsx4(Tag, { children: item.unit })
-] }) });
+var precision = ({ resolutions }) => resolutions.join(" / ") || "无";
+var seriesExcerpt = (item) => excerptOf([
+  `序列：${item.name}${item.unit && `（单位 ${item.unit}）`}`,
+  `类型：${item.kind}`,
+  `来源：${item.source.sourceName}`,
+  `机器：${item.host}`,
+  `可查窗口：${range(item)}`,
+  `精度：${precision(item)}`
+], item.earliestAt);
+var SeriesRow = ({ item }) => /* @__PURE__ */ jsx5(Askable2, { title: item.name, kind: "序列", args: { source: item.source.sourceId, series: item.id }, excerpt: () => seriesExcerpt(item), children: /* @__PURE__ */ jsx5(Row, { wrap: true, title: item.name, note: `可查窗口 ${range(item)} · 精度 ${precision(item)}`, status: /* @__PURE__ */ jsxs3(Fragment3, { children: [
+  /* @__PURE__ */ jsx5(Tag, { children: item.kind }),
+  item.unit && /* @__PURE__ */ jsx5(Tag, { children: item.unit })
+] }) }) });
 
 // plugins/metrics/view/index.page.tsx
-import { Fragment as Fragment3, jsx as jsx5, jsxs as jsxs4 } from "coda-view://lib/v1/react-jsx-runtime.js";
+import { Fragment as Fragment4, jsx as jsx6, jsxs as jsxs4 } from "coda-view://lib/v1/react-jsx-runtime.js";
 var read = { storage: query(Series, "storage", { filter: { scope: "local" } }) };
 var index_page_default = definePage({ title: "观测存储", read, Page });
 function Page({ data: { storage }, machine }) {
   const apply = useAction(), purge = useAction(), busy = apply.pending || purge.pending;
   const host = storage.item.spec.machineName ?? machine.name;
-  return /* @__PURE__ */ jsxs4(Fragment3, { children: [
-    /* @__PURE__ */ jsx5(Where, { storage, host, busy }),
-    /* @__PURE__ */ jsx5(Usage, { storage: storage.value }),
-    /* @__PURE__ */ jsx5(Sources, { storage, host, purge, busy }),
-    /* @__PURE__ */ jsx5(RetentionForm, { storage, apply, busy })
+  return /* @__PURE__ */ jsxs4(Fragment4, { children: [
+    /* @__PURE__ */ jsx6(Where, { storage, host, busy }),
+    /* @__PURE__ */ jsx6(Usage, { storage: storage.value }),
+    /* @__PURE__ */ jsx6(Sources, { storage, host, purge, busy }),
+    /* @__PURE__ */ jsx6(RetentionForm, { storage, apply, busy })
   ] });
 }
 function Where({ storage, host, busy }) {
   const { path, sources } = storage.value, last = Math.max(0, ...sources.map((source) => source.lastWriteAt ?? 0));
-  return /* @__PURE__ */ jsxs4(Section3, { title: "观测存储", aside: /* @__PURE__ */ jsx5(Button4, { pending: storage.refreshing, disabled: busy, onClick: storage.refresh, children: "刷新" }), children: [
+  return /* @__PURE__ */ jsxs4(Section3, { title: "观测存储", aside: /* @__PURE__ */ jsx6(Button4, { pending: storage.refreshing, disabled: busy, onClick: storage.refresh, children: "刷新" }), children: [
     /* @__PURE__ */ jsxs4(Text5, { children: [
       "历史存于 ",
       host
     ] }),
-    /* @__PURE__ */ jsx5(Text5, { look: "code", children: path }),
-    /* @__PURE__ */ jsx5(Text5, { look: "note", children: `最后写入：${last ? when(last) : "尚无写入"} · 读取于 ${when(storage.readAt)}` }),
-    /* @__PURE__ */ jsx5(Actions3, { children: /* @__PURE__ */ jsx5(Button4, { onClick: () => copy(path), children: "复制路径" }) })
+    /* @__PURE__ */ jsx6(Text5, { look: "code", children: path }),
+    /* @__PURE__ */ jsx6(Text5, { look: "note", children: `最后写入：${last ? when(last) : "尚无写入"} · 读取于 ${when(storage.readAt)}` }),
+    /* @__PURE__ */ jsx6(Actions3, { children: /* @__PURE__ */ jsx6(Button4, { onClick: () => copy(path), children: "复制路径" }) })
   ] });
 }
 function Usage({ storage }) {
   const { budget, dbBytes, walBytes } = storage, used = percent(dbBytes + walBytes, budget.maxBytes);
   return /* @__PURE__ */ jsxs4(Section3, { title: "磁盘占用与预算", children: [
-    budget.overBudget && /* @__PURE__ */ jsx5(Banner4, { tone: "bad", children: `已超出容量预算（${bytes(budget.maxBytes)}）：已无更早的历史可删，新写入暂停。可调低保留期或清理来源释放空间。` }),
+    budget.overBudget && /* @__PURE__ */ jsx6(Banner4, { tone: "bad", children: `已超出容量预算（${bytes(budget.maxBytes)}）：已无更早的历史可删，新写入暂停。可调低保留期或清理来源释放空间。` }),
     budget.lastError && /* @__PURE__ */ jsxs4(Banner4, { tone: "bad", children: [
       "最近的存储错误：",
       budget.lastError
     ] }),
     /* @__PURE__ */ jsxs4(Card3, { children: [
-      /* @__PURE__ */ jsx5(Text5, { look: "figure", children: bytes(storage.totalBytes) }),
-      /* @__PURE__ */ jsx5(Text5, { look: "note", children: "三个文件合计（主库 + WAL + SHM）" }),
-      /* @__PURE__ */ jsx5(Text5, { children: `容量预算 ${used}%：主库 + WAL ${bytes(dbBytes + walBytes)} / ${bytes(budget.maxBytes)}（SHM 不计入预算）` }),
-      /* @__PURE__ */ jsx5(Progress, { label: "容量预算占用", value: used, tone: budget.overBudget ? "bad" : void 0 }),
+      /* @__PURE__ */ jsx6(Text5, { look: "figure", children: bytes(storage.totalBytes) }),
+      /* @__PURE__ */ jsx6(Text5, { look: "note", children: "三个文件合计（主库 + WAL + SHM）" }),
+      /* @__PURE__ */ jsx6(Text5, { children: `容量预算 ${used}%：主库 + WAL ${bytes(dbBytes + walBytes)} / ${bytes(budget.maxBytes)}（SHM 不计入预算）` }),
+      /* @__PURE__ */ jsx6(Progress, { label: "容量预算占用", value: used, tone: budget.overBudget ? "bad" : void 0 }),
       /* @__PURE__ */ jsxs4(Facts2, { children: [
-        /* @__PURE__ */ jsx5(Fact2, { name: "主库", children: bytes(dbBytes) }),
-        /* @__PURE__ */ jsx5(Fact2, { name: "WAL", children: bytes(walBytes) }),
-        /* @__PURE__ */ jsx5(Fact2, { name: "SHM", children: bytes(storage.shmBytes) }),
-        /* @__PURE__ */ jsx5(Fact2, { name: "已用页", children: bytes(storage.usedBytes) }),
-        /* @__PURE__ */ jsx5(Fact2, { name: "可复用空闲", children: bytes(storage.reclaimableBytes) }),
-        /* @__PURE__ */ jsx5(Fact2, { name: "序列数", children: `${count(budget.seriesCount)} / ${count(budget.maxSeries)}` })
+        /* @__PURE__ */ jsx6(Fact2, { name: "主库", children: bytes(dbBytes) }),
+        /* @__PURE__ */ jsx6(Fact2, { name: "WAL", children: bytes(walBytes) }),
+        /* @__PURE__ */ jsx6(Fact2, { name: "SHM", children: bytes(storage.shmBytes) }),
+        /* @__PURE__ */ jsx6(Fact2, { name: "已用页", children: bytes(storage.usedBytes) }),
+        /* @__PURE__ */ jsx6(Fact2, { name: "可复用空闲", children: bytes(storage.reclaimableBytes) }),
+        /* @__PURE__ */ jsx6(Fact2, { name: "序列数", children: `${count(budget.seriesCount)} / ${count(budget.maxSeries)}` })
       ] }),
-      /* @__PURE__ */ jsx5(Text5, { look: "note", children: "可复用空闲是 SQLite 已释放、会被新数据复用的页，不一定立刻缩小文件。" })
+      /* @__PURE__ */ jsx6(Text5, { look: "note", children: "可复用空闲是 SQLite 已释放、会被新数据复用的页，不一定立刻缩小文件。" })
     ] })
   ] });
 }

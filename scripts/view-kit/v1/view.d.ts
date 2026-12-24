@@ -100,6 +100,13 @@ type Query<Value, Of> = Reading<Value> & {
     readonly readAt: number;
     readonly item: Of;
 };
+/** 一次带参数的打开要找的那一条。 */
+type Sought<Key extends string = string> = {
+    /** 这次打开带来的参数；每次打开都是新的一份，可以拿它当 `useEffect` 的依赖。 */
+    readonly args: Readonly<Record<Key, any>>;
+    /** 那一条画出来过了，不用再往下找。 */
+    readonly found: boolean;
+};
 type Outcome<Value> = {
     readonly value: Value;
     readonly error?: undefined;
@@ -212,7 +219,7 @@ declare const Collapsible: ({ title, open, onOpenChange, children }: {
     readonly onOpenChange?: (open: boolean) => void;
     readonly children: ReactNode;
 }) => ReactElement;
-/** 一行的样子：标题、一行说明、行尾的状态或小控件。放在 `List` 的 `row` 里，也可以单独用。`wrap` 让说明换行显示完，不截断。 */
+/** 一行的样子：标题、一行说明、行尾的状态或小控件。放在 `List` 的 `row` 里，也可以单独用。`wrap` 让标题和说明都换行显示完，不截断；窄的地方说明排到标题和状态下面，占整行。 */
 declare const Row: ({ title, note, status, tone, wrap }: {
     readonly title: ReactNode;
     readonly note?: ReactNode;
@@ -253,10 +260,31 @@ type LayerProps = {
 };
 /** 从按钮旁弹出的一小块。要打字的用 `Modal`，它会让开 iPhone 的键盘。 */
 declare const Popover: ({ title, open, onOpenChange, trigger, children }: LayerProps) => ReactElement;
-/** 盖住页面的一块：先答完它。`actions` 是底部那排按钮，主操作放最后。 */
-declare const Modal: ({ title, open, onOpenChange, trigger, actions, children }: LayerProps & {
+type ModalProps = LayerProps & {
     readonly actions?: ReactNode;
-}) => ReactElement;
+};
+/** 盖住页面的一块：先答完它。`actions` 是底部那排按钮，主操作放最后。 */
+declare const Modal: (props: ModalProps) => ReactElement;
+type AskableProps = {
+    /** 这一条的名字，与种类的名词（「序列」）一起成为引用的标签。 */
+    readonly title: string;
+    readonly kind: string;
+    /** 没选中文字时放进去的纯文本，点「问 Agent」那一刻才取。 */
+    readonly excerpt: () => string;
+    /** 回到这一条时打开页面用的参数，在这一页里只属于这一条。 */
+    readonly args: Args;
+    readonly children: ReactNode;
+};
+/**
+ * 能问、能点回的一条：旁边有能写的输入框时带「问 Agent」按钮；用同样的 `args` 打开这一页，就滚到它并标一下。
+ * 里面有按钮，不能放进本身是按钮的行：带 `detail` 的 `List` 把它放在 `detail` 里。
+ */
+declare function Askable({ title, kind, excerpt, args, children }: AskableProps): ReactElement;
+/**
+ * 点引用回来要找的那一条，参数恰好是 `names` 这几个键；没有就是 `undefined`。目标可能在折叠或分页里时用：
+ * `args` 换了就展开，还没 `found` 就接着读下一页。展开了没有、读到第几页记在页面自己的状态里，`found` 变真后别收回去。
+ */
+declare function useSought<const Name extends string>(...names: Name[]): Sought<Name> | undefined;
 /**
  * 页面里临时要的一次读（翻页、预演）：同一条记录、操作和输入只读一次，换了输入就从头来。
  * `item` 是 `undefined` 或 `input` 是 `null` 时先不读。
@@ -314,6 +342,7 @@ declare function DraftField<Spec>(props: DraftFieldProps<Spec>): ReactElement;
 
 export { kind, query, record, records };
 export type { Args, DataOf, Failure, Filter, Item, Kind, Machine, Outcome, Query, Reading };
+export { Askable, useSought };
 export { Answer, DraftField, Problem, call, copy, definePage, useAction, useKept, useOffline, useQuery };
 export type { Action, PageProps };
 export { Actions, Banner, Button, Card, Choice, Collapsible, Empty, Fact, Facts, Input, InputRow, List, Modal, Popover, Progress, Row, Section, Skeleton, Tag, Text, TextArea };

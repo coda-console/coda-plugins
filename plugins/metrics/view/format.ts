@@ -19,6 +19,11 @@ export function when(at: number) {
   const d = new Date(at);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+/** `when` 按设备的时区写；给别处看的文字要带上这一句。偏移按此刻算。 */
+export function zone() {
+  const offset = -new Date().getTimezoneOffset(), minutes = Math.abs(offset);
+  return `时间按 ${Intl.DateTimeFormat().resolvedOptions().timeZone}（UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}）`;
+}
 export const range = ({ earliestAt, latestAt }: { earliestAt: number | null; latestAt: number | null }) =>
   earliestAt === null || latestAt === null ? "暂无数据" : `${when(earliestAt)} – ${when(latestAt)}`;
 export function span(ms: number) {

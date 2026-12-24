@@ -2,7 +2,7 @@
 // 页面只许经 coda.list / coda.query / coda.call（带 machine）走公开协议 metrics/series@1；假的 coda 没有别的方法，用了就抛。
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { flush, off, openView } from '../helpers/view-page.mjs';
+import { flush, lit, off, openView } from '../helpers/view-page.mjs';
 
 process.env.TZ = 'UTC';
 const deferred = () => Promise.withResolvers();
@@ -37,8 +37,8 @@ const token = previewToken => ({ asOf: NOW, expiresAt: NOW + 600_000, previewTok
 const bytesOf = (total, reclaimable) => ({ dbBytes: total, walBytes: 0, shmBytes: 0, totalBytes: total, reclaimableBytes: reclaimable, usedBytes: total - reclaimable });
 
 // 只有 list / query / call / on / copy：别的方法不存在，页面用了会 TypeError。`handlers` 按操作名覆盖回答，`records` 是持有机上的存储记录。
-function fakeCoda({ handlers = {}, records = [{ kind: SERIES, id: 'local', spec: { name: '观测存储', machineName: 'Studio' } }], storages = [storageOf()] } = {}) {
-  const log = { lists: [], queries: [], calls: [], copied: [], listeners: {} };
+function fakeCoda({ handlers = {}, records = [{ kind: SERIES, id: 'local', spec: { name: '观测存储', machineName: 'Studio' } }], storages = [storageOf()], args = null, composer = false } = {}) {
+  const log = { lists: [], queries: [], calls: [], copied: [], shared: [], listeners: {} };
   let storageReads = 0;
   const answer = (operation, input, options) => {
     if (handlers[operation]) return handlers[operation](input, options);
@@ -48,6 +48,11 @@ function fakeCoda({ handlers = {}, records = [{ kind: SERIES, id: 'local', spec:
   };
   const coda = {
     machine: MACHINE,
+    args,
+    context: { composer, opening: 0 },
+    share: async item => { log.shared.push(item); return null; },
+    scroll: async () => null,
+    scrollTo: async () => null,
     list: async (kind, filter, options) => { log.lists.push({ kind, filter, options }); if (handlers.list) return handlers.list(options); return records; },
     query: async (target, operation, input, options) => { log.queries.push({ target, operation, input, options }); return answer(operation, input, options); },
     call: async (target, operation, input, options) => { log.calls.push({ target, operation, input, options }); return answer(operation, input, options); },
@@ -1082,4 +1087,98 @@ test('结果不明后重试删除 0 点：计数只归本次，体积与空闲�
     }
     assert.deepEqual(log.calls.map(c => [c.operation, c.input, c.options]), Array(2).fill(['purge-source', { sourceId: 's-a', beforeAt: NOW }, { machine: 'm-1' }]), label);
   }
+});
+
+// ——— 问 Agent 与点回 ———
+const askButtons = page => page.all('button').filter(node => node.getAttribute('aria-label')?.startsWith('问 Agent'));
+const toggles = page => page.all('button').filter(node => node.textContent === '序列目录');
+const openToggles = page => toggles(page).map(node => node.getAttribute('aria-expanded') === 'true');
+const described = log => log.queries.filter(q => q.operation === 'describe').map(q => [q.input.sourceId, q.input.cursor]);
+const rowOfSeries = (page, name) => page.all('.cv-line > .cv-ask').find(node => node.textContent.startsWith(name));
+// 三页目录：目标在第 3 页，后面还有第 4 页。
+const series = (id, name) => ({ ...catalog[0], seriesId: `s-a/${id}`, sourceSeriesId: id, name });
+const PAGES = {
+  undefined: { series: [series('a', '甲')], nextCursor: 'c1' },
+  c1: { series: [series('b', '乙')], nextCursor: 'c2' },
+  c2: { series: [series('c', '丙')], nextCursor: 'c3' },
+};
+const paged = { describe: input => PAGES[input.cursor] };
+/** 点了一条引用：同一页带着 args 又打开一次。 */
+async function reopen({ coda, log }) {
+  coda.context = { ...coda.context, opening: coda.context.opening + 1 };
+  for (const fn of log.listeners.context) fn({});
+  await flush();
+}
+
+test('旁边没有能写的输入框时没有「问 Agent」', async t => {
+  const { page } = await open(t);
+  await page.click('序列目录');
+  assert.equal(askButtons(page).length, 0);
+});
+
+test('问 Agent：摘录写明机器名与来源名，有时间的写明时区；两个来源的同名同 ID 序列 args 不同', async t => {
+  process.env.TZ = 'Asia/Shanghai';
+  t.after(() => { process.env.TZ = 'UTC'; });
+  const describe = ({ sourceId }) => ({ series: [{ ...catalog[0], sourceId, seriesId: `${sourceId}/cpu` }], nextCursor: null });
+  const { page, log } = await open(t, { composer: true, handlers: { describe } });
+  for (const toggle of toggles(page)) await page.click(toggle);
+  const ask = async button => { await page.click(button); await page.click('放进输入框'); };
+  const cpu = askButtons(page).filter(node => node.getAttribute('aria-label') === '问 Agent：CPU 占用');
+  for (const button of cpu) await ask(button);
+  await ask(page.root.querySelector('[aria-label="问 Agent：Router"]'));
+  await ask(page.root.querySelector('[aria-label="问 Agent：Mac mini"]'));
+  const [first, second, source, written] = log.shared;
+  const ZONE = '时间按 Asia/Shanghai（UTC+08:00）';
+  assert.deepEqual(first, {
+    to: 'composer', title: 'CPU 占用', kind: '序列', args: { source: 's-a', series: 's-a/cpu' },
+    excerpt: ['序列：CPU 占用（单位 %）', '类型：gauge', '来源：Mac mini', '机器：Studio', '可查窗口：2026-06-07 20:00:00 – 2026-06-10 20:00:00', '精度：raw / 1m', ZONE].join('\n'),
+  });
+  assert.deepEqual(second.args, { source: 's-b', series: 's-b/cpu' });
+  assert.match(second.excerpt, /来源：Router\n机器：Studio/);
+  assert.deepEqual(source, {
+    to: 'composer', title: 'Router', kind: '采集源', args: { source: 's-b' },
+    excerpt: ['采集源：Router', '机器：Studio', `对象 ID：${oid(2)}`, '序列数：1', '点数：原始 0 · 1 分钟 0 · 15 分钟 0', '估算大小：0 B', '可查区间：暂无数据', '最后写入：尚无写入', '来源错误：sample timeout'].join('\n'),
+  });
+  assert.ok(written.excerpt.endsWith(`\n最后写入：2026-06-10 19:59:59\n${ZONE}`));
+  assert.equal(page.button('清理 7 天前').closest('.cv-ask'), null, 'the purge buttons are outside what is asked about');
+});
+
+test('点回折叠目录第 3 页的序列：只展开它的来源，接着读到它为止并标出来；收起后刷新不再打开，再点引用才再展开', async t => {
+  lit.length = 0;
+  const host = await open(t, { args: { source: 's-a', series: 's-a/c' }, handlers: paged });
+  const { page, log } = host;
+  assert.deepEqual(openToggles(page), [true, false]);
+  assert.deepEqual(described(log), [['s-a', undefined], ['s-a', 'c1'], ['s-a', 'c2']], 'stops at the page that has it');
+  assert.ok(page.button('加载更多'));
+  assert.deepEqual(lit, [rowOfSeries(page, '丙')]);
+  assert.doesNotMatch(page.text(), /没找到/);
+
+  mock.timers.setTime(NOW + 1000);
+  await page.click('刷新');
+  assert.deepEqual(openToggles(page), [true, false]);
+  assert.equal(described(log).length, 4, 'the catalogue reads from the first page again and does not chase the series');
+  assert.equal(lit.length, 1, 'no second jump');
+
+  await page.click(toggles(page)[0]);
+  mock.timers.setTime(NOW + 2000);
+  await page.click('刷新');
+  assert.deepEqual(openToggles(page), [false, false]);
+  assert.equal(described(log).length, 4);
+
+  await reopen(host);
+  assert.deepEqual(openToggles(page), [true, false]);
+  assert.equal(lit.at(-1), rowOfSeries(page, '丙'));
+});
+
+test('目标已被清理：读完目录后页顶写「没找到」；来源整个没了也一样', async t => {
+  const describe = input => (input.cursor === 'c2' ? { series: [], nextCursor: null } : PAGES[input.cursor]);
+  const missing = async options => {
+    const { page, log } = await open(t, { args: { source: 's-a', series: 's-a/c' }, ...options }, ['Date', 'setTimeout']);
+    mock.timers.tick(500);
+    await flush();
+    assert.equal(page.root.querySelector('.cv-strip span').textContent, '没找到原来那一条，可能已经删除或改名');
+    return log;
+  };
+  assert.equal(described(await missing({ handlers: { describe } })).length, 3);
+  await missing({ storages: [storageOf({ sources: [] })] });
 });
