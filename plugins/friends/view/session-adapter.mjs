@@ -77,27 +77,25 @@ export async function list(members, ask, coda, onHolderGrants = () => {}) {
 }
 
 /**
- * 全空间可授出的会话，每条带上它的持有机 `memberId`：装了好友插件的问 sessions.targets，在线却没装的从空间目录读它的会话记录；
- * 只列此刻能经 coda/resource-grant@1 授出的持有机（读不了它的授权簿的写进 problems）。
+ * 全空间可授出的会话，每条带上它的持有机 `memberId`：在线的各台不论装没装好友插件，都从空间目录读它的会话记录；
+ * 不问各台的模块（sessions.targets）：会话多的机器那一条回复会超过宿主给页面的消息上限（128 KiB），被丢掉后只能等到超时。
+ * 只列此刻能经 coda/resource-grant@1 授出的持有机：读不了它的授权簿的、装了好友插件却离线的、目录读不到的写进 problems。
  */
-export async function targets(members, ask, coda) {
-  const online = members.filter(m => !m.offline), bare = online.filter(m => m.loaded === false);
-  const [reads, probes, directory] = await Promise.all([
-    each(members, ask, 'sessions.targets', 'targets'),
+export async function targets(members, coda) {
+  const online = members.filter(m => !m.offline);
+  const [probes, directory] = await Promise.all([
     Promise.all(online.map(m => coda.query(book(m.id), 'list', { limit: 1 }).then(() => null, error => error))),
-    bare.length ? Promise.all(SESSION_KINDS.map(kind => coda.list(kind).then(entries => entries.map(entry => ({ ...entry, kind }))))).then(lists => lists.flat(), error => ({ error }))
+    online.length ? Promise.all(SESSION_KINDS.map(kind => coda.list(kind).then(entries => entries.map(entry => ({ ...entry, kind }))))).then(lists => lists.flat(), error => ({ error }))
       : [],
   ]);
-  const unable = new Map(online.map((m, i) => [m.id, probes[i]]).filter(([, error]) => error));
-  const found = [
-    ...members.flatMap(m => (Array.isArray(reads[m.id]?.targets) ? reads[m.id].targets.map(t => ({ ...t, memberId: m.id })) : [])),
-    ...(Array.isArray(directory) ? bare.flatMap(m => directory.filter(entry => entry.owner?.toLowerCase() === m.id.toLowerCase())
-      .map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id }))) : []),
-  ];
-  return { targets: found.filter(t => !unable.has(t.memberId)),
-    problems: [...Object.entries(reads).filter(([, v]) => v.targets?.error).map(([memberId, v]) => ({ memberId, message: v.targets.error.message })),
-      ...(directory.error ? bare.filter(m => !unable.has(m.id)).map(m => ({ memberId: m.id, message: directory.error.message })) : []),
-      ...[...unable].map(([memberId, error]) => ({ memberId, message: `不能经它授出跨机会话：${error.message}` }))] };
+  const able = online.filter((m, i) => !probes[i]), problem = (m, message) => ({ memberId: m.id, message });
+  return {
+    targets: directory.error ? [] : able.flatMap(m => directory.filter(entry => sameId(entry.owner, m.id))
+      .map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id }))),
+    problems: [...members.filter(m => m.offline && m.loaded !== false).map(m => problem(m, offlineError(m).message)),
+      ...(directory.error ? able.map(m => problem(m, directory.error.message)) : []),
+      ...online.flatMap((m, i) => (probes[i] ? [problem(m, `不能经它授出跨机会话：${probes[i].message}`)] : []))],
+  };
 }
 
 /**

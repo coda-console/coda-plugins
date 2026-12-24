@@ -19,7 +19,7 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
-  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'sessions.targets': () => [], 'models.targets': () => [], 'models.received': () => ({ services: [], truncated: false }),
+  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'models.targets': () => [], 'models.received': () => ({ services: [], truncated: false }),
   'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
 // 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
 // `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无；按授权号的 get 从那台的 list 里找，找不到就给那台调用最近答出的那一份。
@@ -2644,8 +2644,8 @@ async function openForm(t, options) {
 }
 
 test('the unified form is prefilled with the friend (changeable), its resource picker searches as you type and groups by holder machine, names the reason of what cannot be picked, and the fixed footer restates what will be granted', async t => {
-  const sessionTargets = byMachine({ b: [{ kind: 'coda/thread@1', id: 'tb', title: '调试会话' }], a: [{ kind: 'coda/thread@1', id: 'ta', title: '调试会话' }], default: [] });
-  const { page, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'agents.targets': () => [{ id: AG, title: 'Claude' }], 'sessions.targets': sessionTargets } });
+  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': [{ id: 'tb', owner: 'b', spec: { title: '调试会话' } }, { id: 'ta', owner: 'a', spec: { title: '调试会话' } }] },
+    share: { 'grants.targets': () => TARGETS, 'agents.targets': () => [{ id: AG, title: 'Claude' }] } });
   assert.equal(form.hidden, false);
   assert.ok(page.all(n => cls(n) === 'chip-line', form)[0].textContent.includes(identityTitle(FRIEND)), 'the friend is prefilled');
   assert.ok(buttonIn(page, form, '更换'), 'and can be changed');
@@ -2793,8 +2793,8 @@ test('the Agent display name is checked inline: at most 120 characters, no line 
 
 // 选过 Agent（配置区画了展示名输入与它的错误提示）后：更换资源、改选会话或远程执行、换授予对象，配置区重建或清空，不残留旧的展示名控件。
 test('after an Agent was picked, 更换 to no resource, then a session, then a remote-exec machine, and switching the friend (which drops the picked Agent) all redraw the form without throwing', async t => {
-  const { page, log, form } = await openForm(t, { share: { 'agents.targets': () => [{ id: AG, title: 'Claude' }], 'grants.targets': () => TARGETS,
-    'sessions.targets': byMachine({ a: [{ kind: 'coda/thread@1', id: 'ta', title: '调试会话' }], default: [] }) } });
+  const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': [{ id: 'ta', owner: 'a', spec: { title: '调试会话' } }] },
+    share: { 'agents.targets': () => [{ id: AG, title: 'Claude' }], 'grants.targets': () => TARGETS } });
   feed(log, 'a', { friends: [PERSON('n1'), { node: 'n3', author: OTHER, bound: true, certified: true, machine: `ed25519:${'4b'.repeat(32)}`, peerNode: 'other' }] });
   await flush();
   const changeResource = () => page.all(n => n.tag === 'button' && n.textContent === '更换' && n.attrs['data-focus-id'] !== 'who-toggle', form)[0];
@@ -3000,10 +3000,10 @@ test('a catalog that cannot be read is said so in the picker, with the machine a
   let broken = true;
   const { page, log, form } = await openForm(t, { share: {
     'grants.targets': () => { if (broken) throw new Error('远程执行没装'); return TARGETS; },
-    'agents.targets': () => [{ id: AG, title: 'Claude' }],
-    'sessions.targets': byMachine({ a: [{ kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话' }], b: () => { throw new Error('会话读不出来'); } }) } });
+    'agents.targets': () => [{ id: AG, title: 'Claude' }] }, directory: { 'coda/thread@1': [{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }, { id: 'tb', owner: 'b', spec: { title: 'B 上的会话' } }] },
+    grants: target => { if (target.id === 'b') throw new Error('授权簿读不出来'); return { grants: [] }; } });
   const alert = () => page.all(n => n.attrs.role === 'alert' && cls(n) === 'warn-box', form)[0];
-  assert.ok(alert().textContent.includes('读不到 A 上的远程执行机器：远程执行没装') && alert().textContent.includes('读不到 B 上的会话：会话读不出来'), alert().textContent);
+  assert.ok(alert().textContent.includes('读不到 A 上的远程执行机器：远程执行没装') && alert().textContent.includes('读不到 B 上的会话：不能经它授出跨机会话：授权簿读不出来'), alert().textContent);
   assert.ok(pickIn(page, form, 'A 上的会话') && !('disabled' in pickIn(page, form, 'A 上的会话').attrs), 'what was read stays pickable');
   assert.ok(pickIn(page, form, 'Claude'));
   broken = false;
@@ -3014,9 +3014,51 @@ test('a catalog that cannot be read is said so in the picker, with the machine a
   assert.ok(!alert().textContent.includes('远程执行机器'));
 });
 
+// 会话多的机器：模块的一条回复装不下（宿主丢弃超过 128 KiB 的消息，页面等到超时），清单改从空间目录读。
+test('a machine with more sessions than one 128 KiB module message can carry has every one of them listed, without asking its module', async t => {
+  const many = Array.from({ length: 1600 }, (_, i) => ({ id: `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', spec: { title: `会话 ${i} ${'长标题'.repeat(10)}` } }));
+  assert.ok(JSON.stringify(many.map(one => ({ kind: 'coda/thread@1', id: one.id, title: one.spec.title }))).length > 128 * 1024);
+  const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': many } });
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', form).length, 1600);
+  assert.ok(!form.textContent.includes('读不到'), 'nothing timed out');
+  assert.deepEqual(sentOf(log, 'sessions.targets'), []);
+});
+
+test('each kind is listed as it is read: with the sessions still on their way the Agent can be picked and lent, a kind that failed is said at once, and only the kinds not read yet say 正在读取', async t => {
+  const slow = deferred();
+  const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': slow.promise }, share: { 'agents.targets': () => [{ id: AG, title: 'Claude' }], 'grants.targets': () => { throw new Error('远程执行没装'); } } });
+  const reading = () => page.all(n => ['hint', 'empty'].includes(cls(n)) && n.textContent.startsWith('正在读取'), form).map(n => n.textContent);
+  assert.deepEqual(reading(), ['正在读取会话…']);
+  assert.ok(form.textContent.includes('读不到 A 上的远程执行机器：远程执行没装'));
+  tabIn(page, form, '会话').fire('click');
+  assert.deepEqual(reading(), ['正在读取会话…']);
+  assert.ok(!form.textContent.includes('没有符合的资源'), 'a kind not read yet is not passed off as empty');
+  tabIn(page, form, 'Agent').fire('click');
+  assert.deepEqual(reading(), []);
+  pickIn(page, form, 'Claude').fire('click');
+  slow.resolve([{ id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }]);
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('Agent · Claude'), 'the late sessions leave the picked Agent alone');
+  buttonIn(page, footOf(page, form), '借出').fire('click');
+  await flush();
+  assert.equal(sentOf(log, 'agents.grant').length, 1);
+});
+
+test('an Agent picked before the models are read, one of them held by another machine of the same name: its machine is respelled with the ID tail on the chosen resource and in the footer', async t => {
+  const slow = deferred();
+  const { page, form } = await openForm(t, { directory: { 'coda/machine@1': [{ id: 'mac-2-d4e5f6', spec: { name: 'Mac Studio' } }] }, share: { 'models.targets': () => slow.promise,
+    'agents.targets': () => [{ id: AG, title: 'Claude', holder: 'mac-1-a1b2c3', machineName: 'Mac Studio' }] } });
+  pickIn(page, form, 'Claude').fire('click');
+  assert.ok(footOf(page, form).textContent.includes('持有机Mac Studio') && !form.textContent.includes('a1b2c3'), 'nothing to tell apart yet');
+  slow.resolve([nativeService('mac-2-d4e5f6', 'Mac Studio')]);
+  await flush();
+  assert.ok(footOf(page, form).textContent.includes('持有机Mac Studio · a1b2c3'), footOf(page, form).textContent);
+  assert.ok(page.all(n => cls(n) === 'chip-line', form)[1].textContent.includes('出借机：Mac Studio · a1b2c3'));
+});
+
 test('when every catalog fails the picker says so per source instead of showing an empty catalog', async t => {
   const fail = message => () => { throw new Error(message); };
-  const { page, form } = await openForm(t, { share: { 'grants.targets': fail('坏了 1'), 'agents.targets': fail('坏了 2'), 'sessions.targets': fail('坏了 3') } });
+  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': new Error('坏了 3') }, share: { 'grants.targets': fail('坏了 1'), 'agents.targets': fail('坏了 2') } });
   const text = form.textContent;
   for (const part of ['读不到 A 上的远程执行机器：坏了 1', '读不到 A 上的Agent：坏了 2', '读不到 A 上的会话：坏了 3', '读不到 B 上的会话：坏了 3', '读到的来源里没有可选的资源']) assert.ok(text.includes(part), part);
   assert.ok(!text.includes('没有可选的资源。') && !page.all(n => cls(n) === 'empty' && n.textContent === '没有可选的资源', form).length, 'not passed off as an empty catalog');
@@ -3985,7 +4027,7 @@ test('a cross-machine grant no gateway announced says 发现同步待补 and can
 });
 
 test('a machine-only friend (no personal certificate) cannot be granted a session: the picker says why, and nothing is issued', async t => {
-  const { page, log } = await open(t, { machines: [A, B], share: { 'sessions.targets': byMachine({ b: [{ kind: 'coda/thread@1', id: 'tb', title: 'B 上的会话' }], default: [] }) } });
+  const { page, log } = await open(t, { machines: [A, B], directory: { 'coda/thread@1': [{ id: 'tb', owner: 'b', spec: { title: 'B 上的会话' } }] } });
   feed(log, 'b', { friends: [{ node: 'n2', author: FRIEND, bound: true }] });
   await flush();
   tiles(page)[0].fire('click');
@@ -4301,12 +4343,12 @@ test('with the gateways offline and no title on two grants of one friend on hold
 // ---- 会话入口的定位代次：晚到的旧定位不覆盖此刻的表单 ----
 test('a session entry for holder A that needs a directory lookup, then one for member B: A\'s late lookup is dropped, the form keeps B\'s session and the friend picked on it; an entry whose form was closed while it was being located does not reopen it', async t => {
   const slow = deferred(), later = deferred();
-  const lists = [slow.promise, later.promise];
-  const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }] };
-  Object.defineProperty(directory, 'coda/thread@1', { get: () => lists.shift() ?? [] });
+  // 会话目录只在两次定位时答得慢，表单自己读清单时照常。
+  const directory = { 'coda/machine@1': [{ id: 'a', spec: { name: '书房 A' }, status: {} }], 'coda/thread@1': slow.promise };
   const { page, log } = await open(t, { machines: [B], args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', owner: 'a' } }, directory });
   feed(log, 'b', { friends: [PERSON('n2')] });
   await flush();
+  directory['coda/thread@1'] = [];
   const [, onContext] = log.handlers.find(([type]) => type === 'context');
   onContext({ args: { sessionShare: { kind: 'coda/thread@1', id: 'tb', title: 'B 上的会话', memberId: 'b' } } });
   await flush();
@@ -4320,6 +4362,7 @@ test('a session entry for holder A that needs a directory lookup, then one for m
   assert.ok(chips().includes('B 上的会话') && chips().includes(identityTitle(FRIEND)) && !form.textContent.includes('A 上的会话'), chips());
   assert.deepEqual(log.queries.filter(q => q.target.kind === RG).map(q => q.target.id).filter(id => id === 'a'), [], 'A was never added nor asked');
   // 又一个要查目录的入口在定位时，人把表单关了：它晚到也不重开表单。
+  directory['coda/thread@1'] = later.promise;
   onContext({ args: { sessionShare: { kind: 'coda/thread@1', id: 'ta', title: 'A 上的会话', owner: 'a' } } });
   await flush();
   buttonIn(page, form, '取消').fire('click');
@@ -5985,7 +6028,7 @@ for (const [heading, resource, field, value, action, expected] of [
       else { buttonIn(page, detail, '授予…').fire('click'); await flush(); }
       const edit = () => field ? type(inputIn(page, form, field), value) : pickIn(page, form, resource).fire('click');
       const writes = () => log.sent.filter(s => ['grants.grant', 'grants.restrict', 'agents.grant', 'agents.edit'].includes(s.msg.type));
-      const opens = () => sentOf(log, 'sessions.targets').length;
+      const opens = () => log.lists.filter(k => k === 'coda/session@1').length;
       // 命中后选择器也会读取会话清单，只有定位还要查机器目录。
       const machinesRead = () => log.lists.filter(k => k === 'coda/machine@1').length;
       const initial = opens(), reads = machinesRead();
