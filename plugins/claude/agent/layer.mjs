@@ -25,7 +25,8 @@ const OAUTH_REFRESH = 'platform.claude.com:443';
 const STOP_GRACE_MS = 3000;
 // What Claude Code looks for in the workspace as it starts, read ahead by a runner with `startup-files`.
 const CLAUDE_STARTUP_FILES = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore',
-  '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules'];
+  '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
+  '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const SECURITY = '/usr/bin/security';
 const MCP_CONFIG = '.coda-mcp.json';
 // Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked

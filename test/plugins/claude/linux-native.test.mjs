@@ -28,7 +28,8 @@ const linux = { linux: true };
 const SETTING = { 'claude.lendIsolation': 'nocturne' };
 const FEATURES = ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'linux-native', 'linux-exec', 'startup-files'];
 const STARTUP = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore', '.rgignore',
-  '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules'];
+  '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
+  '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
