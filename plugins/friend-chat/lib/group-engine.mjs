@@ -94,7 +94,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
   // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
-  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments });
+  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer });
+  // 取件的落点：对方开始给正文时先告诉 `onStart`。
+  const started = (sink, onStart) => ({ ...sink, start(from) { onStart?.(); return sink.start(from); } });
 
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const self = () => view.selfMachine;
@@ -1241,21 +1243,23 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     /** 经群内隧道向群友 `fromAuthor` 取附件：`{ group, fromAuthor, sha256, signal? }`，给 `{ sha256, size, bytes }`。 */
     fetchGroupAttachment: options => tunnels.fetchGroupAttachment(options),
     /**
-     * 经群内隧道向群友 `fromAuthor` 取附件、流式写进本机存储，校验通过才原子收下：`{ group, fromAuthor, sha256, signal? }`，给 `{ sha256, size }`；
-     * 断线时已收的留着，下次接着取；本机已有同一份就不再取。之后用 readGroupAttachmentChunk 分段读回。
+     * 经群内隧道向群友 `fromAuthor` 取附件、流式写进本机存储，校验通过才原子收下：`{ group, fromAuthor, sha256, size?, signal?, onStart? }`，
+     * 给 `{ sha256, size }`；`size` 是描述里写的大小，对不上不收；`onStart()` 在对方开始给正文时调。断线时已收的留着，下次接着取；本机已有同一份就不再取。之后用 readGroupAttachmentChunk 分段读回。
      */
-    async cacheGroupAttachment({ group, fromAuthor, sha256, signal } = {}) {
-      return attachments.receive({ group, termHash: await memberTerm(group), sha256 }, (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, sha256, offset, signal }, sink));
+    async cacheGroupAttachment({ group, fromAuthor, sha256, size, signal, onStart } = {}) {
+      return attachments.receive({ group, termHash: await memberTerm(group), sha256, size },
+        (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, started(sink, onStart)));
     },
     /** 分段读回本机在 `group` 里发过或取回过的附件（退了群也能读）：`{ group, sha256, offset, length（1 到 48 KiB） }`，给 `{ offset, size, eof, bytes }`。 */
     async readGroupAttachmentChunk({ group, sha256, offset, length } = {}) {
       if (!await requireStore().tip(group, root)) throw fail('invalid_state', '本机没有加入过这个群');
       return attachments.readChunk({ context: group, sha256, offset, length });
     },
-    /** 直连向好友 `peer` 的机器 `machine`（发出那条消息的那台）取单聊附件存进本机：`{ peer, machine, sha256, signal? }`，给 `{ sha256, size }`；失败的意思见 pullDirectAttachment。 */
-    async cacheDirectAttachment({ peer, machine, sha256, signal }) {
+    /** 直连向好友 `peer` 的机器 `machine`（发出那条消息的那台）取单聊附件存进本机：`{ peer, machine, sha256, size?, signal?, onStart? }`，同 cacheGroupAttachment；失败的意思见 pullDirectAttachment。 */
+    async cacheDirectAttachment({ peer, machine, sha256, size, signal, onStart }) {
       requireStore();
-      return attachments.receive({ conv: dmConversationId(root, peer), sha256 }, (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, offset, signal }, sink));
+      return attachments.receive({ conv: dmConversationId(root, peer), sha256, size },
+        (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, size, offset, signal }, started(sink, onStart)));
     },
     /** 把本机文件 `path`（宿主的上传）接管成要发给群 `group` 或好友 `peer` 的附件，给 `{ sha256, size }`；在签名发布之前做。 */
     async takeInAttachment({ group, peer, path }) {
@@ -1264,6 +1268,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
     /** 本机在对话 `context`（单聊会话 ID 或群 ID）里发过或收到的附件：`{ context, sha256 }`，见 attachments.mjs 的 openLocal。 */
     openAttachment: options => attachments.openLocal(options),
+    /** 此刻本机有哪些附件，见 attachments.mjs 的 holding。 */
+    heldAttachments: () => attachments.holding(),
+    /** 群里带附件的消息（看得见的），新的在前：`[{ author, attachments }]`。 */
+    attachedMessages: group => requireStore().attached(group, { blocked: view.blocked }),
     /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
 

@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { invalidInput } from './envelope.mjs';
+import { attachmentParts, invalidInput } from './envelope.mjs';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { isConversationId } from './identity.mjs';
 
@@ -18,9 +18,9 @@ function cursorOf(name, value) {
   return Number(value);
 }
 
-// 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）。
-const view = accept => message => {
-  const parts = !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
+// 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）；带附件的给附言与媒体片段。
+const view = (accept, pointer) => message => {
+  const parts = message.attachments ? attachmentParts(message.parts, message.attachments, pointer) : !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
     ? [{ type: 'text', text: message.text }] : message.parts;
   return {
     id: `${message.author}/${message.id}`,
@@ -93,24 +93,35 @@ export function createStore(stateDir, selfRoot) {
     } catch (e) { await rm(temporary, { force: true }).catch(() => {}); throw e; }
   }
 
-  // 一批事件入库：已见的 O(1) 跳过，每个有新消息的会话只落盘一次；落盘失败的会话整批回滚。
+  // 一批事件入库：已见的 O(1) 跳过（当时只存了文字、这次带来附件描述的，就地补上描述，别的都不动），每个有变化的会话只落盘一次；
+  // 落盘失败的会话整批回滚。
   async function add(events, peer) {
     const results = [], touched = new Map();
     for (const event of events) {
-      const state = await load(event.conv), key = `${event.author}\n${event.id}`;
-      if (state.seen.has(key)) { results.push({ inserted: false, localSeq: state.seen.get(key) }); continue; }
+      const state = await load(event.conv), key = `${event.author}\n${event.id}`, known = state.seen.get(key);
+      const attached = event.attachments ? { attachments: event.attachments, ...(event.machine ? { machine: event.machine } : {}) } : null;
+      const touch = () => {
+        if (!touched.has(event.conv)) touched.set(event.conv, { state, before: [...state.messages], peer: state.peer });
+      };
+      if (known) {
+        const old = state.messages[known - 1];
+        if (attached && !old.attachments) { touch(); state.messages[known - 1] = { ...old, ...attached }; }
+        results.push({ inserted: false, localSeq: known });
+        continue;
+      }
       const message = { author: event.author, id: event.id, sentAt: event.sentAt, localSeq: state.messages.length + 1, text: event.text,
-        ...(event.parts ? { parts: event.parts } : {}), ...(event.about ? { about: event.about } : {}) };
-      if (!touched.has(event.conv)) touched.set(event.conv, { state, count: state.messages.length, peer: state.peer });
+        ...(event.parts ? { parts: event.parts } : {}), ...(event.about ? { about: event.about } : {}), ...attached };
+      touch();
       state.messages.push(message);
       state.seen.set(key, message.localSeq);
       if (peer !== undefined) state.peer = peer;
       results.push({ inserted: true, localSeq: message.localSeq });
     }
-    for (const [conv, { state, count, peer: before }] of touched) {
+    for (const [conv, { state, before, peer: peerBefore }] of touched) {
       try { await save(conv, state); } catch (e) {
-        for (const message of state.messages.splice(count)) state.seen.delete(`${message.author}\n${message.id}`);
-        state.peer = before;
+        for (const message of state.messages.slice(before.length)) state.seen.delete(`${message.author}\n${message.id}`);
+        state.messages = before;
+        state.peer = peerBefore;
         throw e;
       }
     }
@@ -118,7 +129,7 @@ export function createStore(stateDir, selfRoot) {
   }
 
   return {
-    /** 入库 parseEventRecord 解出的 `ok` 事件：`{ inserted, localSeq }`，重复的不改已有序号；`peer` 记进会话元数据。 */
+    /** 入库 parseEventRecord 解出的 `ok` 事件：`{ inserted, localSeq }`，重复的不改已有序号，只补上当时没存的附件描述；`peer` 记进会话元数据。 */
     ingest: (event, peer) => serial(async () => (await add([event], peer))[0]),
 
     /** 同一对端的一批事件入库：各自的 `{ inserted, localSeq }`。 */
@@ -135,8 +146,18 @@ export function createStore(stateDir, selfRoot) {
       return found;
     }),
 
-    /** `author` 的事件 `eventId` 是否已在会话 `conv` 里入库；`eventId` 不是字符串为 false。 */
-    hasEvent: (conv, author, eventId) => serial(async () => typeof eventId === 'string' && (await load(conv)).seen.has(`${author}\n${eventId}`)),
+    /** `author` 的事件 `eventId` 是否已在会话 `conv` 里入库；`eventId` 不是字符串为 false。`carries`：原件带附件，已入库的还要存着描述才算。 */
+    hasEvent: (conv, author, eventId, carries = false) => serial(async () => {
+      if (typeof eventId !== 'string') return false;
+      const { seen, messages } = await load(conv), known = seen.get(`${author}\n${eventId}`);
+      return known !== undefined && (!carries || messages[known - 1].attachments !== undefined);
+    }),
+
+    /** 会话里带附件的消息，新的在前：`{ peer, messages: [{ author, machine?, attachments, … }] }`。 */
+    attached: conv => serial(async () => {
+      const { peer, messages } = await load(conv);
+      return { peer, messages: messages.filter(message => message.attachments).reverse() };
+    }),
 
     /** 会话最新的游标（最大 localSeq 的十进制串），还没有消息为 null。 */
     head: conv => serial(async () => {
@@ -144,8 +165,8 @@ export function createStore(stateDir, selfRoot) {
       return messages.length ? String(messages.length) : null;
     }),
 
-    /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序。 */
-    readMessages: (conv, { after, before, limit = 50, accept } = {}) => serial(async () => {
+    /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序；`pointer` 见 attachmentParts。 */
+    readMessages: (conv, { after, before, limit = 50, accept } = {}, pointer) => serial(async () => {
       if (!isConversationId(conv)) throw invalidInput('会话 ID 不合法');
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalidInput('limit 须为 1 到 100 的整数');
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
@@ -155,11 +176,11 @@ export function createStore(stateDir, selfRoot) {
       // localSeq 从 1 连续递增、不删除，所以 localSeq 为 n 的消息就是 messages[n - 1]。
       // 超出字节预算时：after 页裁掉较新的，最新页与 before 页裁掉较旧的，都置 more。
       if (afterSeq !== undefined) {
-        const views = messages.slice(afterSeq, afterSeq + limit).map(view(accept)), page = views.slice(0, fitting(views, false));
+        const views = messages.slice(afterSeq, afterSeq + limit).map(view(accept, pointer)), page = views.slice(0, fitting(views, false));
         return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: page.length < views.length || afterSeq + limit < count };
       }
       const end = beforeSeq === undefined ? count : Math.min(beforeSeq - 1, count), start = Math.max(0, end - limit);
-      const views = messages.slice(start, end).map(view(accept)), page = views.slice(views.length - fitting(views, true));
+      const views = messages.slice(start, end).map(view(accept, pointer)), page = views.slice(views.length - fitting(views, true));
       return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: start > 0 || page.length < views.length };
     }),
   };

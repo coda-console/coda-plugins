@@ -9,7 +9,7 @@
 // 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { appendFile, chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { MAX_ATTACHMENT_BYTES, invalidInput, isSha256 } from './envelope.mjs';
@@ -259,13 +259,20 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     /** 本机自己看：`context`（单聊会话 ID 或群 ID）里发过或收到的附件，给法同 openShared；退了群、不再是好友也照样能看。 */
     openLocal,
 
+    /** 此刻本机有哪些：给 `(context, sha256) => boolean`，那个对话用过它、正文也在才算；一次问很多份时用。 */
+    async holding() {
+      const index = await serial(load), names = new Set(await readdir(blobs).catch(e => { if (e?.code === 'ENOENT') return []; throw e; }));
+      return (context, sha256) => names.has(sha256) && Boolean(index[sha256]?.uses.some(use => use.context === context));
+    },
+
     /**
      * 取一份附件给单聊 `{ conv }` 或群 `{ group, termHash }`，记成「我收的」，给 `{ sha256, size }`；本机已有同一份就不再取。
+     * `size` 是描述里写的大小（可不给）：本机那份与它不符给 integrity_error；对方给的由 `pull` 核对。
      * `pull(offset, { start(from), write(chunk) })` 从 `offset`（上次留下的字节数）起取正文：先 `start(from)` 说对方实际从哪给起
      * （等于 `offset`，或 0 表示从头来），再逐段写。整份的 sha256 对上才收下；对不上就删掉，这次是续传的就从头再取一遍，否则给 integrity_error。
      * `pull` 因别的原因失败（断线、对方不在）时，已收的留着下次续。
      */
-    async receive({ sha256, ...where }, pull) {
+    async receive({ sha256, size: expected, ...where }, pull) {
       const scope = scopeOf(where);
       shaOk(sha256);
       if (closed) throw failure('invalid_state', '附件存储已停止');
@@ -277,7 +284,10 @@ export function createAttachments(dir, { now = Date.now } = {}) {
       };
       return oneByOne(sha256, async () => {
         const known = (await serial(load))[sha256], held = await sizeOf(blobOf(sha256));
-        if (held && held === (known?.size ?? held)) return received(held);
+        if (held && held === (known?.size ?? held)) {
+          if (held !== (expected ?? held)) throw failure('integrity_error', '附件大小与描述不符');
+          return received(held);
+        }
         await prepare(partial);
         for (;;) {
           const offset = await sizeOf(path) ?? 0;

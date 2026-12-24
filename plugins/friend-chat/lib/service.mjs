@@ -1,17 +1,23 @@
 // 好友对话的运行时：把 coda/accord@1 里的 friend-chat/event 同步进本机投影，投影成 coda/session@1 记录，
-// 实现 read、post，并以 avatar 流服务供应几何纹头像。
+// 实现 read、post，并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
+// 好友发来的附件自动取回：要取哪些由已存的消息与附件存储现推（wanted），什么时候取由 fetcher.mjs 管。
 import { createHash } from 'node:crypto';
-import { buildMessageEvent, EVENT_KIND, groupParts, outgoingParts, parseEventRecord } from './envelope.mjs';
+import { attachmentParts, buildMessageEvent, EVENT_KIND, groupParts, outgoingParts, parseEventRecord } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
-import { dmConversationId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
+import { createFetcher } from './fetcher.mjs';
+import { fileResponse } from './file-response.mjs';
+import { accordView, directPeers } from './group-accord.mjs';
+import { dmConversationId, isDmId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
 import { createStore, fitting, storedRoots } from './store.mjs';
 import { runAll } from './teardown.mjs';
 
 export const SESSION = 'coda/session@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
-const AVATAR = 'avatar';
+const AVATAR = 'avatar', ATTACHMENT = 'attachment';
 const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
 const AVATAR_CACHE = 256;
+// 附件服务的路径：`/<本机个人身份>/<dm 或 grp>/<会话 ID 其余部分>/<sha256>`，指针因此只在那一个对话里有效。
+const ATTACHMENT_PATH = /^\/([0-9a-f]{64})\/(dm|grp)\/([0-9a-f]{32})\/([0-9a-f]{64})$/;
 const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions';
 const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const KEY = /^(ed25519:[0-9a-f]{64}):(ed25519:[0-9a-f]{64})$/;
@@ -22,6 +28,8 @@ const EXPIRED = '本机签名证书已过期，打开客户端后自动续期';
 const NOT_FRIEND = '对方已不是你的好友';
 const LEFT = '你已不在这个群里，历史消息仍可查看';
 const RETRY_FIRST = 5000, RETRY_MAX = 60000;
+// 附件还没取到时给用户看的话。
+const WAITING = { soon: '正在取回', away: '等对方的电脑上线后取回' };
 
 const hexOf = author => author.slice('ed25519:'.length);
 // 单聊运行时只认这两人之间的 dm 会话；grp: 等别的会话不入库、不投影。
@@ -73,6 +81,10 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   const exclusive = run => { const result = queue.then(run); queue = result.catch(() => {}); return result; };
   const avatarOf = author => coda.pointer(AVATAR, `ed25519/${hexOf(author)}.png`, { mime: 'image/png' });
 
+  // 给 `root` 的对话 `context`（单聊会话 ID 或群 ID）里的附件造指针。
+  const pointerIn = (root, context) => ({ sha256, size, mime }) =>
+    coda.pointer(ATTACHMENT, `${hexOf(root)}/${context.replace(':', '/')}/${sha256}`, { size, sha256, ...(mime ? { mime } : {}) });
+
   // 证书在 current 时刻是否落在有效窗口 from <= current <= until 内（与宿主一致；缺的一端不限）。
   const within = (certificate, current) => !(Number.isFinite(certificate?.from) && current < certificate.from)
     && !(Number.isFinite(certificate?.until) && current > certificate.until);
@@ -92,7 +104,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   // 读 Accord 里全部 friend-chat/event（version 是签名者的时间，补同步的旧消息会排在后面，所以每次翻完所有页），
-  // 只收此刻可对话的好友的、还没入库的；翻完后按发送先后正序入库，新的依次拿递增的 localSeq。
+  // 只收此刻可对话的好友的、还没入库的（升级前只存了文字的带附件消息也算，补上描述）；翻完后按发送先后正序入库，新的依次拿递增的 localSeq。
   async function ingest(peers) {
     const selfRoot = peers.selfRoot, store = storeOf(selfRoot);
     const byConv = new Map();
@@ -104,7 +116,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       for (const record of read?.records ?? []) {
         // 作者是自己就按 conv 反查对端，否则 conv 必须正是与作者的单聊。
         const peer = byConv.get(record?.body?.conv);
-        if (!peer || (record.author !== selfRoot && record.author !== peer) || (typeof record.body.id === 'string' && await store.hasEvent(record.body.conv, record.author, record.body.id))) continue;
+        if (!peer || (record.author !== selfRoot && record.author !== peer) || (typeof record.body.id === 'string' && await store.hasEvent(record.body.conv, record.author, record.body.id, record.body.attachments !== undefined))) continue;
         const event = parseEventRecord(record, { selfRoot, peerAuthor: peer });
         if (event.status !== 'ok') continue;
         if (!batches.has(peer)) batches.set(peer, []);
@@ -259,10 +271,65 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
           failure = e;
           if (!stopped && activated) { console.error('[friend-chat] 同步失败：', e?.message ?? e); retryLater(); }
         }
+        fetcher?.refresh();
       }
       loop = null;
     })();
     return loop;
+  }
+
+  // ---- 附件 ------------------------------------------------------------------------------------------------------------
+  // 单聊里的一条附件消息此刻去哪取：发送机器的公钥；null 是此刻拨不到（那台没绑定、消息没写明），undefined 是取不到了（自己发的、已不是好友）。
+  async function directFiles(root, conv) {
+    const { peer, messages } = await storeOf(root).attached(conv), { selfRoot, friends, blocked } = accordView(accord);
+    const known = root === selfRoot && !blocked.has(peer) && friends.some(friend => friend.author === peer), machines = directPeers(accord).get(conv)?.machines;
+    return messages.map(message => ({ ...message, from: message.author !== peer || !known ? undefined : machines?.has(message.machine) ? message.machine : null }));
+  }
+  // 群里同上：在籍成员从群里钉死的机器取；自己发的、自己或对方已退群的取不到了。
+  async function groupFiles(root, group) {
+    if (groups.selfRoot() !== root) return [];
+    const messages = await groups.attachedMessages(group), { active, members } = await groups.getGroup(group);
+    return messages.map(message => ({ ...message, from: message.author !== root && active ? members.find(member => member.author === message.author)?.machine : undefined }));
+  }
+  // 一段对话里出现过的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
+  async function filesIn(root, context) {
+    const direct = isDmId(context), messages = await (direct ? directFiles : groupFiles)(root, context);
+    return messages.flatMap(({ author, from, attachments }) => {
+      const source = `${context}\n${author}\n${from}`;
+      const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${sha256}\n${size}`, sha256, mime, ...more,
+        fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
+          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, sha256, size, ...options }) });
+      return attachments.flatMap(({ preview, ...original }) => {
+        const first = preview && file(preview, { preview: true });
+        return first ? [first, file(original, { preview: false, after: first.key })] : [file(original, { preview: false })];
+      });
+    });
+  }
+  // 此刻该取的：可对话的好友与在籍的群里，拨得到、本机还没有的。每次现推，不另存。
+  async function wanted() {
+    if (!provide) return [];
+    const { selfRoot } = accordView(accord), held = await groups.heldAttachments(), found = new Map();
+    const contexts = [...directPeers(accord).keys(), ...(await groups.listGroups()).filter(one => one.active).map(one => one.group)];
+    for (const context of contexts) for (const one of await filesIn(selfRoot, context)) {
+      if (one.from && !held(context, one.sha256) && !found.has(one.key)) found.set(one.key, one);
+    }
+    return [...found.values()];
+  }
+  const fetcher = groups && createFetcher({ wanted, now, setTimer, clearTimer });
+
+  const refusal = (status, code, message) => Response.json({ error: { code, message } }, { status, headers: { 'cache-control': 'no-store' } });
+  // 对话里的附件：有就给（200／206），还没取到 409，取不到 404。只认这段对话的消息里确有的那份，访客也不给。
+  async function attachment(request, ctx) {
+    guard(ctx);
+    if (ctx.caller?.principal?.owner === false) throw coda.error('forbidden', '好友对话的附件不给访客', { effects: 'none' });
+    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
+    const url = new URL(request.url), [, hex, kind, id, sha256] = (url.search ? null : ATTACHMENT_PATH.exec(url.pathname)) ?? [], context = `${kind}:${id}`;
+    const found = hex ? (await filesIn(`ed25519:${hex}`, context)).filter(one => one.sha256 === sha256) : [];
+    const file = found.length ? await groups.openAttachment({ context, sha256 }) : null;
+    if (file) return fileResponse(request, file, found[0].mime);
+    const states = found.map(one => one.from === undefined ? 'gone' : one.from === null ? 'away' : fetcher.state(one));
+    const waiting = ['soon', 'away'].find(state => states.includes(state));
+    return waiting ? refusal(409, 'not_ready', WAITING[waiting]) : refusal(404, 'not_found', '没有这个附件，或已经取不到');
   }
 
   // 其他插件不能读写好友私聊；本机客户端经宿主来的调用没有 caller.plugin。
@@ -289,7 +356,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   async function readGroup({ root, group }, input) {
     const page = await groups.readMessages(group, input), { members } = await groups.getGroup(group);
     const titles = identityTitles([root, ...members.map(member => member.author), ...page.messages.map(message => message.sender)]);
-    const messages = page.messages.map(message => ({ ...message, senderName: titles.get(message.sender), parts: groupParts(message.text, message.parts) }));
+    const messages = page.messages.map(({ attachments, ...message }) => ({ ...message, senderName: titles.get(message.sender),
+      parts: attachments ? attachmentParts(message.parts, attachments, pointerIn(root, group)) : groupParts(message.text, message.parts) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -303,7 +371,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (inGroup) return readGroup(inGroup, input);
     const parsed = parseKey(ctx.record?.key);
     if (!parsed) throw coda.error('not_found', '会话不存在', { effects: 'none' });
-    return storeOf(parsed.root).readMessages(dmConversationId(parsed.root, parsed.peer), input);
+    const conv = dmConversationId(parsed.root, parsed.peer);
+    return storeOf(parsed.root).readMessages(conv, input, pointerIn(parsed.root, conv));
   }
 
   // 群里只发文字与只当提到的引用（不带 target）：已退群或本机证书不能签名时不写入、不改 head。
@@ -419,7 +488,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   ];
   // 机器级开关：关着不收 Accord、不投影（已发布的撤下），代发与查询照常；切回打开立即同步一轮。
   const providing = settings => settings?.[PROVIDE] !== false;
-  let served = null, watcher = null;
+  let watcher = null;
+  const served = [];
   async function stop() {
     stopped = true;
     await runAll([
@@ -427,8 +497,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       () => watcher?.dispose(),
       () => settingsWatch?.dispose(),
       () => groupWatch?.dispose(),
-      ...handles.map(handle => () => handle.dispose()),
-      () => served?.dispose(),
+      () => fetcher?.stop(),
+      ...[...handles, ...served].map(handle => () => handle.dispose()),
       () => loop,
     ]);
   }
@@ -446,8 +516,9 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       if (!notified) provide = providing(snapshot);
     }
     groupWatch = groups?.onChange(() => request(false)) ?? null;
-    served = await coda.serve(AVATAR, avatar);
-    watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; request(); }, { id: ACCORD.id });
+    served.push(await coda.serve(AVATAR, avatar));
+    if (groups) served.push(await coda.serve(ATTACHMENT, attachment));
+    watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; fetcher?.wake(); request(); }, { id: ACCORD.id });
     await (loop ?? request());
     if (failure) throw failure;
   } catch (e) {

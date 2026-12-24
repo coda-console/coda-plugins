@@ -121,6 +121,15 @@ function cleanAttachment(one) {
 export const cleanAttachments = value => (Array.isArray(value) ? value : []).map(cleanAttachment).filter(Boolean).slice(0, MAX_ATTACHMENTS);
 
 /**
+ * 带附件的消息读给 App 的片段（单聊、群聊共用）：附言（有才有）＋各媒体片段。`parts` 是正文里的片段，`attachments` 是校验过的描述，
+ * `pointer({ sha256, size, mime? })` 给本机附件服务的指针；取没取到都带，取内容时由附件服务分清。
+ */
+export function attachmentParts(parts, attachments, pointer) {
+  return [...cleanParts(parts).filter(part => part.type === 'text' && part.text),
+    ...attachments.map(({ sha256, preview, ...media }) => ({ ...media, blob: pointer({ sha256, size: media.size }), ...(preview ? { preview: pointer(preview) } : {}) }))];
+}
+
+/**
  * 带附件的正文内容（单聊、群聊共用）：`{ text, parts?, attachments }`。`text` 是给旧版看的代写文字（含附言），由 App 写好，原样放进正文；
  * `caption` 是附言，单独放进 parts 的文字片段，没有就不写 parts。缩略图合计超过 36 KiB，或整条放不进正文上限，就从大的开始去掉 thumb，描述本身不丢。
  */

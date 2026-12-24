@@ -19,15 +19,15 @@ import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelErr
 import { isDmId } from './identity.mjs';
 
 export const PLUGIN = 'friend-chat', ATTACHMENT = 'attachment';
-const MAX_REQUEST = 1024, MAX_REQUEST_DRAIN = 8 * 1024, MAX_HEAD = 4096, MAX_ATTEMPTS = 3, ERROR_CODE = /^[a-z_]{1,64}$/;
+const MAX_REQUEST = 1024, MAX_REQUEST_DRAIN = 8 * 1024, MAX_HEAD = 4096, MAX_ATTEMPTS = 3, IDLE_MS = 60_000, ERROR_CODE = /^[a-z_]{1,64}$/;
 const ENDPOINT = { plugin: PLUGIN, name: ATTACHMENT };
 
 /**
  * `coda`：插件宿主；`snapshot(group)`：本机此刻对这个群的路由视图 `{ selfAuthor, selfMachine, friends, blocked, groupState }`
  * （见 group-routing.mjs 的 buildGroupGraph），本机还没绑个人身份给 null；`direct()`：现读的此刻可对话的好友（group-accord.mjs 的
- * directPeers）；`attachments`：attachments.mjs 的存储。
+ * directPeers）；`attachments`：attachments.mjs 的存储；`setTimer`、`clearTimer`：取件停滞的定时器。
  */
-export function createGroupTunnels(coda, { snapshot, direct, attachments }) {
+export function createGroupTunnels(coda, { snapshot, direct, attachments, setTimer = setTimeout, clearTimer = clearTimeout }) {
   // terms：在籍的群 → 本人任期与它的控制器；directs：此刻可对话的好友的单聊会话 ID → 控制器。
   const terms = new Map(), directs = new Map();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -166,12 +166,19 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments }) {
   /**
    * 在开好的端点流上取附件：从 `offset` 起要，先 `start(from)` 说对方从哪给起（`offset`，或 0：旧版不认 offset，也可能是对方认为对不上），
    * 再按到达顺序逐段 `write(chunk)`（可返回 Promise，等它再读下一段）。只核对长度，给 `{ sha256, size }`；整份的摘要由调用方核对。
+   * 给了描述里写的 `size`，对方报的大小与它不符就是 integrity_error；对方一分钟没再给一个字节就断开，算 interrupted。
    */
-  async function pull(stream, { sha256, offset = 0 }, { start, write }) {
-    let head = null, buffered = Buffer.alloc(0), received = 0;
+  async function pull(stream, { sha256, size, offset = 0 }, { start, write }) {
+    let head = null, buffered = Buffer.alloc(0), received = 0, idle = null;
+    const renew = () => {
+      clearTimer(idle);
+      idle = setTimer(() => stream.destroy(fail('interrupted', '对方停住了，稍后再取')), IDLE_MS);
+    };
     try {
+      renew();
       stream.end(`${JSON.stringify({ v: 1, sha256, ...(offset ? { offset } : {}) })}\n`);
       for await (const chunk of stream) {
+        renew();
         let data = chunk;
         if (!head) {
           buffered = Buffer.concat([buffered, chunk]);
@@ -179,6 +186,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments }) {
           if (at < 0 ? buffered.length > MAX_HEAD : at > MAX_HEAD) throw fail('integrity_error', '附件响应头太长');
           if (at < 0) continue;
           head = responseHead(buffered.subarray(0, at), sha256, offset);
+          if (head.size !== (size ?? head.size)) throw fail('integrity_error', '附件大小与描述不符');
           received = head.offset ?? 0;
           await start(received);
           data = buffered.subarray(at + 1);
@@ -188,7 +196,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments }) {
         if (received > head.size) throw fail('integrity_error', '附件比声明的长');
         await write(data);
       }
-    } catch (e) { stream.destroy(); throw e; }
+    } catch (e) { stream.destroy(); throw e; } finally { clearTimer(idle); }
     if (!head) throw fail('integrity_error', '没收到附件响应头');
     if (received !== head.size) throw fail('integrity_error', '附件不完整');
     return { sha256, size: head.size };
@@ -204,18 +212,18 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments }) {
     return head;
   }
 
-  /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件：`{ group, fromAuthor, sha256, offset?, signal? }`，写进 `sink`（见 pull）。 */
-  async function pullGroupAttachment({ group, fromAuthor, sha256, offset, signal }, sink) {
+  /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件：`{ group, fromAuthor, sha256, size?, offset?, signal? }`，写进 `sink`（见 pull）。 */
+  async function pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, sink) {
     if (!isSha256(sha256)) throw fail('invalid_input', 'sha256 须为 64 位小写十六进制');
-    return pull(await openGroupTunnel({ group, targetAuthor: fromAuthor, endpoint: ENDPOINT, signal }), { sha256, offset }, sink);
+    return pull(await openGroupTunnel({ group, targetAuthor: fromAuthor, endpoint: ENDPOINT, signal }), { sha256, size, offset }, sink);
   }
 
   /**
-   * 直连向好友取单聊附件：`{ author, machine, sha256, offset?, signal? }`，`machine` 是发出那条消息的机器（正文里写的），写进 `sink`（见 pull）。
+   * 直连向好友取单聊附件：`{ author, machine, sha256, size?, offset?, signal? }`，`machine` 是发出那条消息的机器（正文里写的），写进 `sink`（见 pull）。
    * 只有 not_found 是对方明确说没有；denied（旧版不认单聊）、invalid_state、对方不在线等都是还没取到，过后再来。
    */
-  async function pullDirectAttachment({ author, machine, sha256, offset, signal }, sink) {
-    return pull(await openDirectTunnel({ author, machine, signal }), { sha256, offset }, sink);
+  async function pullDirectAttachment({ author, machine, sha256, size, offset, signal }, sink) {
+    return pull(await openDirectTunnel({ author, machine, signal }), { sha256, size, offset }, sink);
   }
 
   /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件，长度与 sha256 都对上才给 `{ sha256, size, bytes }`。 */
