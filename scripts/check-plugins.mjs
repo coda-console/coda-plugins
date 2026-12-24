@@ -3,17 +3,19 @@
 // Coda 宿主的静态只读预检用 `coda plugin check <dir>`。
 // 开发期试跑用 `node scripts/check-plugin-runtime.mjs <dir> [--module] [--resources] [--agent] [--live] [--sealed]`。
 // npm test 覆盖净室门禁，--live 手动运行。
-// 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录）。
+// 另核对各插件各带一份、须逐字相同的源码（插件各自发布，没有共享目录），以及页面源文件（view/*.page.tsx）的编译产物不过期。
 //   node scripts/check-plugins.mjs
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, globSync, readdirSync, readFileSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { workflowProblem } from '@coda-console/protocol/workflow';
+import { viewProblems } from './build-views.mjs';
 import { newer } from './check-versions.mjs';
 import { LOCK, osCpu, packageName } from './lib/observe-vm.mjs';
 import { NOCTURNE_PACKAGES, NOCTURNE_RELEASES, manifestProblems, platformPackages } from './lib/platform-package.mjs';
+import { inspect } from './publish-npm.mjs';
 
 const PLUGINS = fileURLToPath(new URL('../plugins', import.meta.url));
 const COENABLED = [['composer', 'review']];
@@ -50,6 +52,16 @@ function bpmnFiles(dir, id, problems) {
     }
   }
   return files;
+}
+
+// 页面源文件与预览假数据只留在仓库里，不进插件的 npm 包。
+export function viewPackageProblems(root = PLUGINS) {
+  const ids = [...new Set(globSync('*/view/*.{page.tsx,preview.ts}', { cwd: root }).map(file => file.split(sep)[0]))].sort();
+  return ids.flatMap(id => {
+    const dir = join(root, id), manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    return inspect({ dir, manifest }).files.filter(({ path }) => /\.(page\.tsx|preview\.ts)$/.test(path))
+      .map(({ path }) => `plugins/${id} 的 npm 包带上了 ${path}：在它的 package.json 的 files 里加 "!view/*.page.tsx"、"!view/*.preview.ts"`);
+  });
 }
 
 // 按名字发起时，流程与能力共用一个命名空间。
@@ -212,6 +224,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     if (id === 'nocturne') problems.push(...nocturneProblems(dir));
   }
   problems.push(...observeLockProblems(join(PLUGINS, 'observe')), ...copyProblems(), ...coenabledProblems());
+  problems.push(...await viewProblems(), ...viewPackageProblems());
   for (const problem of problems) console.error(problem);
   if (problems.length) process.exit(1);
   console.log(`${ids.length} 个插件与纯 npm 包的清单都通过静态校验`);

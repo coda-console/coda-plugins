@@ -1,13 +1,32 @@
 <!doctype html>
+<!-- 由 scripts/build-views.mjs 从 index.page.tsx 生成，不要手改。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>观测存储</title>
-<link rel="stylesheet" href="style.css">
+<title>index</title>
+<link rel="stylesheet" href="coda-view://lib/v1/view.css">
+<style>
+.coda-view-failed { padding: 24px 16px; text-align: center; color: var(--coda-foreground); font: var(--coda-font-size, 13px)/1.6 var(--coda-font, -apple-system, system-ui, sans-serif); }
+.coda-view-failed button { margin-top: 12px; padding: 4px 16px; font: inherit; color: inherit; background: var(--coda-card); border: 1px solid var(--coda-outline); border-radius: var(--coda-radius, 7px); }
+</style>
 </head>
 <body>
-<main id="root"></main>
-<script type="module" src="app.mjs"></script>
+<script type="module">
+const load = attempt => import('./index.js' + (attempt ? '?retry=' + attempt : '')).catch(async error => {
+  console.error(error);
+  const note = document.createElement('div');
+  note.className = 'coda-view-failed';
+  // 缺导出（SyntaxError，页面库比这一页旧）和页面库取不到都要更新 App，重试没用；其余是这一页自己没跑起来。
+  if (!(error instanceof SyntaxError) && await import('coda-view://lib/v1/view.js').then(() => true, () => false)) {
+    const retry = document.createElement('button');
+    retry.textContent = '重试';
+    retry.onclick = () => { note.remove(); load(attempt + 1); };
+    note.append('页面没读出来', document.createElement('br'), retry);
+  } else note.textContent = '这个页面要新版 Coda App 才能打开，请更新 App';
+  document.body.append(note);
+});
+load(0);
+</script>
 </body>
 </html>
