@@ -194,7 +194,7 @@ test('a packaged session lists them too, its Claude without Coda\'s variables', 
 // A session opened as the isolated entry opens one: what it lists, and its requests.
 async function borrowing(t, state) {
   const directory = await scratch(t), stop = new AbortController();
-  const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
+  const native = await openIsolated({ directory, signal: stop.signal, stop,
     forward: async ({ body }) => ({ status: 200, headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(body ?? '{}').id, result: {} }) }) }, state);
   t.after(async () => { stop.abort(); await native.done; });
@@ -235,8 +235,8 @@ test('the lending catalog and the isolated session list the same models, and a w
   const say = text => request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   const first = sdk.started.at(-1), before = sdk.started.length;
   await say('one');
-  // Parked between turns: the next is another query.
-  for (let i = 0; !first.closed; i++) { assert.ok(i < 1000, '会话没有在轮间休眠'); await delay(5); }
+  // Its Claude Code exits between turns: the next is another query.
+  first.close();
   await say('two');
   assert.equal(sdk.started.length, before + 1);
   const woken = sdk.started.at(-1);

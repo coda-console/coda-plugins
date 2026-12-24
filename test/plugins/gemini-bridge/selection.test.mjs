@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { handler } from '../../../plugins/gemini-bridge/bridge.mjs';
+import { Turns, uploadMark } from '../../../plugins/gemini-bridge/scripts/turn.mjs';
 import { done, frame, prompt } from './fixture.mjs';
 
 for (const [code, fixed, reason, blocked] of [
@@ -61,6 +62,7 @@ for (const [code, fixed, reason, blocked] of [
           if (failed) {
             assert.doesNotMatch(text, /未发送|未送达|finish_reason":"stop"/);
             assert.equal(text.includes('工具已执行，请勿重复执行'), mode === 'tools');
+            assert.match(text, /另开一个空白 Gemini 临时对话恢复连接/);
           }
           assert.ok(text.includes(fixed));
           if (code.includes('attachment_')) {
@@ -98,18 +100,59 @@ test('本轮中断的已知原因写进提示，结果仍按未确认处理，�
   let reason;
   const port = await listen((req, res) => {
     if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: prompt.model, owned_by: 'google-web-bridge' }] }));
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.writeHead(200, { 'content-type': 'text/event-stream', [uploadMark]: '0' });
     res.end(frame({ role: 'assistant', content: '' }) +
       'data: ' + JSON.stringify({ error: { type: 'bridge_error', code: 'response_interrupted', reason, message: 'private' } }) + '\n\n');
   });
   const api = await listen(handler('/v1', port, { prefix: '/managed' }));
-  for (const [cause, text] of [['page', /账号、会话或问答与本轮不符/], ['user', /检测到手动操作/], ['stalled', /长时间没有进展/],
+  for (const [cause, text] of [['question', /题文变了/], ['folded', /网页把长问题折叠了，只剩开头，无法核实题文/], ['session', /账号或会话变了/], ['user', /用户自己操作/], ['page', /没能确认具体原因/], ['stalled', /长时间没有进展/],
     ['unclear', /已点击一次重新生成，但无法确认结果，没有再次点击/], ['private', /网页桥生成失败/]]) {
     reason = cause;
     const reply = await fetch('http://127.0.0.1:' + api + '/v1/chat/completions', { method: 'POST', body: JSON.stringify(prompt) });
     const body = await reply.text();
     assert.match(body, text);
-    assert.match(body, /本轮结果未确认.*请勿重复发送或执行工具/);
-    assert.doesNotMatch(body, /private/);
+    assert.match(body, /本轮结果未确认.*请勿重复发送或执行工具.*另开一个空白 Gemini 临时对话恢复连接，先核对上次结果再继续/);
+    assert.doesNotMatch(body, /private|上传|自动重连/);
   }
 });
+
+// 都不给运行记录（box）。网关侧用真实的 Turns，一直走到准许粘贴，再让本轮中断。外置的上游原版网关不发标记。
+for (const [mode, gateway] of [['外置', undefined], ['托管', { prefix: '/managed' }]])
+  test(mode + '模式没有运行记录时，中断后只有确知没上传才不提附件', async t => {
+    const listen = async serve => {
+      const server = createServer(serve).listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      t.after(() => { server.close(); server.closeAllConnections(); });
+      return server.address().port;
+    };
+    let steps, crash;
+    const port = await listen((req, res) => {
+      if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: prompt.model, owned_by: 'google-web-bridge' }] }));
+      req.resume();
+      const turns = new Turns(), tab = { id: 'tab', href: 'https://gemini.google.com/app' };
+      if (gateway) {
+        res.setHeader(uploadMark, '0');
+        turns.begin(undefined, res);
+      }
+      if (stream) res.writeHead(200, { 'content-type': 'text/event-stream' }).write(frame({ role: 'assistant', content: '' }));
+      turns.prepare({ promptText: '合成', attachment: steps && { id: 'plan', content: '附件内容' }, abortState: {} }, tab, text => text.length);
+      turns.command('start_completion', 2, tab);
+      for (const stage of steps ?? []) assert.equal(turns.accept({ body: { behaviour: 'text_plan', id: 2, tabId: tab.id, href: tab.href, plan: 'plan', stage } },
+        { status: code => ({ json: () => code }) }, assert.fail, tab, new Map([[2, {}]])), 200);
+      // 网关中途退出时没有错误帧。非流式连响应头也没有。
+      if (crash) return setTimeout(() => res.destroy(), 50);
+      const error = JSON.stringify({ error: turns.errorFrame(Error('private'), false) });
+      if (stream) res.end('data: ' + error + '\n\n');
+      else res.writeHead(502, { 'content-type': 'application/json' }).end(error);
+    });
+    let stream;
+    const api = await listen(handler('/v1', port, gateway));
+    for ([stream, crash] of [[true, false], [true, true], [false, false], [false, true]])
+      for (steps of [['claim', 'paste', 'write', 'send'], ['claim', 'paste'], ['claim'], undefined]) {
+        const reply = await fetch('http://127.0.0.1:' + api + '/v1/chat/completions', { method: 'POST', body: JSON.stringify({ ...prompt, stream }) });
+        const body = await reply.text(), name = JSON.stringify({ stream, crash, steps });
+        assert.match(body, /"error"/, name);
+        assert.equal(body.includes('。长文本文件可能已上传给 Google，请勿手动发送残留内容。'), !gateway || crash || !!steps?.includes('paste'), name + body);
+        assert.doesNotMatch(body, /private|x-coda-uploaded/);
+      }
+  });

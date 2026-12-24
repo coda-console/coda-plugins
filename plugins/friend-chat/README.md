@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字消息。消息是 `coda/accord@1` 签名的记录，插件把它们投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.6.2`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.7.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -10,7 +10,18 @@
 - **只做对话**：好友关系、邀请、互认、身份与证书都归 Coda 的 Accord 和「好友」插件，本插件只读 `coda/accord@1` 的本机记录（`status.certificate`、`status.friends`），从不改它们。
 - **只认个人身份**：本机必须以个人根钥匙签名（`status.certificate.root`，且 `spec.author` 就是它），对方也必须是绑了个人身份的好友（好友表里同一公钥至少一条通道已互认、无冲突、`certified: true`）。机器钥匙裸绑、未互认或通道冲突的好友不建会话，他们发来的消息也不收。只有本机此刻能签名（证书在有效期内）时才收新记录，且只收此刻可对话的好友的（本人另一台设备发的也要对方此刻可对话）；失格或证书失效期间晚到的记录不入库、不推进 `head`，也不会为没有历史的对端建会话，等恢复后的同步再收。
 - **单聊会话**：两个公钥之间一个会话，ID 是 `dm:` 加两把公钥排序后 SHA-256 的前 32 位十六进制，对称、确定，不含通道。会话记录的 key 是 `<本机个人身份>:<对方公钥>`，`spec.container` 是本机个人身份，名字和头像都由公钥推出（与「好友」页同一套算法）。
-- **只发文字**：`post` 收到图片、语音等媒体片段，或带 `replyTo`、非空 `mentions`，回 `unsupported`（`effects: none`），不静默丢掉；收到的附件指针照协议透给读的一方，不在这里取内容。
+- **只发文字与引用**：`post` 收到图片、语音等媒体片段，或带 `replyTo`、非空 `mentions`，回 `unsupported`（`effects: none`），不静默丢掉；收到的附件指针照协议透给读的一方，不在这里取内容。
+
+## 引用片段（@ 到的东西）
+
+消息片段 `reference`（格式见 `coda/session@1`，协议包 6.95.0）说明 @ 的是哪一样，**本身不给任何权限**。
+
+- **发**：`post` 的 `parts` 是按先后排好的文字与引用，写进签名消息。带引用时输入的 `text` 必须等于各段依次接起来的结果，引用写成 `@<title> · <machine>`（如 `@远程浏览器 · dickda1`，不含种类名）。对不上，或有不合格的引用（多余键、超长、写法不对），整条回 `invalid_input`，什么都不发。
+- **收**：合格的保留；不合格的丢掉，整条消息照收。原本带引用的消息，剩下的片段与 `text` 对不上时，`parts` 只给一段完整的 `text`。
+- **读**：`read` 带 `accept: ["reference"]` 才给引用片段；不带时，带引用的消息 `parts` 只给一段完整的 `text`（引用已写在里面）。不带引用的消息（含图片、语音等）照旧。
+- **群**：只能当提到。带 `target` 的引用发送回 `unsupported`。收到的引用先按完整格式校验，合格的去掉 `target`，不合格的丢掉；剩下的片段与 `text` 对不上时只给文字。
+- **Agent 代发**（`friend-chat-send`）只有文字。
+- **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊里旧插件收下时只存了文字，升级后那些旧消息仍只有文字，不回填；群里存的是签名原件，升级后读得到原件带的引用（只当提到）。
 
 ## 本机开关：`friend-chat.provideSessions`
 
@@ -51,7 +62,7 @@
 
 - **群 ID**：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 JSON `{ author, machine, nonce }`) 的前 32 位 hex，`nonce` 是 16～64 位小写 hex；不依赖任何事件，创建前就能算出。
 - **资格事件**（`create`、`admit`、`join`、`leave`）：种类 `friend-chat/group-event`，记录 ID `<群 ID>/m/<seq>`，记录体 `{ v: 1, group, seq, prevHash, type, sentAt, … }`。每个作者一条只含资格事件、从 1 起连续的自签链，`prevHash` 是本人上一条资格事件签名原件（`author/kind/id/version/body/sig/cert`）规范化 JSON 的 SHA-256。`create` 带 `nonce`、`title`；`admit` 带 `invitee`、`inviteeMachine`、`afterLeaveHash`；`join` 带 `admitHash`；`leave` 带 `lastEventSeq`。
-- **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
+- **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），提到了东西时另带 `parts`（与私聊消息相同、有先后的片段，引用不带 `target`），`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
 - **加好友事件**（`friend-request`、`friend-invite`）：同为内容事件（同样的记录 ID、`termHash`、去重与退群封存），但不是聊天内容，不进会话消息、`localSeq` 与未读，只进只读索引。`friend-request` 恰带 `to`、`toMachineKey`、`requestId`（小写 UUIDv4）、`expires`（不晚于签发后 24 小时）、`sealedRequest`：申请人签的 `friend-chat/friend-invite-request` 原件，经 X25519 + HKDF-SHA256（`info` 为 `friend-chat/sealed-request/v1`）+ AES-256-GCM 封给目标的收件公钥，`{ v: 1, epk, salt, nonce, ciphertext, tag }`，附加认证数据绑定 `{ v: 1, group, termHash, requester, target, requestId, inboxPublicKey }`。`friend-invite` 恰带 `to`、`requestId`、`expires`、`envelope`：主仓的 EnvelopeV1 邀请封套，其 header 的 `requestId`、`expectedAuthor`、`issuerAuthor`、`expires` 须分别等于事件的 `requestId`、`to`、作者、`expires`。
 - **资格只看各人自己的资格链前缀**：`create` / `join` 入群、`leave` 退群都只能本人签；`admit` 的效力看邀请人签发它时是否在任期内，邀请人之后退群不连坐；一条邀请只能用一次；首次入群锁定签名机器，之后换机器签的一律拒收。
 - **重入须用退群之后签的邀请**：`admit.afterLeaveHash` 首次邀请为 `null`，重入时须等于受邀人最近一次 `leave` 的哈希；在职时预测不出将来的 `leave`，所以预签不出能重入的邀请。
@@ -82,7 +93,7 @@
 - **`status.state`**：在籍且本机个人证书有效为 `active`；已退群（原因「你已不在这个群里」）或证书过期暂不能签名为 `unreachable`，历史照读；已退群且本地没有过文本消息的不投影（有过就保留只读会话，不因历史发言此刻都被拉黑隐藏而撤下）。
 - **`status.head`**：已发布过的最大消息 `localSeq`，落盘在 `state.json` 的 `headSeq`，**只增不减**，重启不变、不会二次提醒。只有作者与签名机器都没被拉黑的新入账消息才推进它：拉黑某成员隐藏其历史发言时 `head` 不退（已读游标不失效），被拉黑者之后发来的消息不推进（不误触发未读与提醒），其他人的新消息 `localSeq` 更大、照常推进。
 - **`read`**：消息带 `sender`、`senderName`（退群者的历史发言也有名字）与 `parts`，按当前拉黑名单过滤并跨空洞翻页；一页的字节预算（768 KiB）按最终返回的消息对象算，放不下时少给，至少一条，`more` 为 `true`。
-- **`post`**：与私聊一样只收纯文本；同一个群的 `post` 一条接一条（落盘、发布 `head`、返回 `cursor` 做完下一条才开始），`cursor` 就是当时发布的 `head`。已退群或本机证书不能签名回 `invalid_state`（`effects: none`），不写入、不改 `head`。
+- **`post`**：与私聊一样只收文字与引用（引用不能带 `target`，见「引用片段」）；同一个群的 `post` 一条接一条（落盘、发布 `head`、返回 `cursor` 做完下一条才开始），`cursor` 就是当时发布的 `head`。已退群或本机证书不能签名回 `invalid_state`（`effects: none`），不写入、不改 `head`。
 - **`provideSessions` 关闭**：撤下私聊与群聊两类投影，群同步引擎与待处理邀请照常；重开后立即恢复。
 - **代发只服务私聊**：`friend-chat-list` / `friend-chat-send` 只认容器是本机个人身份、参与者恰好两人的记录，群容器（`…:groups`）、`grp:` key 与没有容器的记录一律不列、不可选，两人群也不例外。
 

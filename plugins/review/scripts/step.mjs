@@ -22,15 +22,15 @@ export const overdue = reworks => `⚠ 已超三轮：已按评审意见返工 $
   + '只有确认存在绝对必须修的大问题时才继续修。';
 
 // A pull request's standard HTTPS address on any GitHub host (github.com or an Enterprise one): `https://host/owner/name/pull/N`
-// and nothing else (`pull` in lower case, as gh has it); the host is lower-cased, at most 253 characters, and no IP literal (its last
-// label is not all digits). Null for anything else.
+// and nothing else (`pull` in lower case, as gh has it); the host (a domain, a short name or an IPv4 address; no IPv6, no port) is
+// lower-cased and at most 253 characters. Null for anything else.
 const LABEL = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
-const PR_URL = new RegExp(`^[hH][tT][tT][pP][sS]://((?:${LABEL}\\.)+${LABEL})/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)$`);
+const PR_URL = new RegExp(`^[hH][tT][tT][pP][sS]://((?:${LABEL}\\.)*${LABEL})/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)$`);
 export function parsePrUrl(url) {
   const at = PR_URL.exec(url ?? '');
   if (!at || [at[2], at[3]].some(part => part === '.' || part === '..')) return null;
   const [, , owner, name, number] = at, host = at[1].toLowerCase();
-  if (host.length > 253 || /^\d+$/.test(host.split('.').at(-1))) return null;
+  if (host.length > 253) return null;
   return { host, owner, name, repo: `${owner}/${name}`, number, url: `https://${host}/${owner}/${name}/pull/${number}` };
 }
 

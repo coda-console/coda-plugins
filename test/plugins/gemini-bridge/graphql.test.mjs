@@ -133,6 +133,25 @@ for (const [name, reason, detail, pieces, options] of [
   assert.equal(errorCode, undefined);
 });
 
+test('题文证据只认本轮唯一的 start，不进结果；还没看到请求时先不下结论', () => {
+  const asked = (steps, text = '题文') => {
+    const item = createCapture('k');
+    for (const step of steps) item.receive({ key: 'k', ...step });
+    assert.doesNotMatch(JSON.stringify(item.summary()), /题文/);
+    return item.asked(text);
+  };
+  const mine = { ...request(claimOf(seven)), question: '题文' };
+  assert.equal(asked([]), undefined);
+  assert.equal(asked([mine]), true);
+  assert.equal(asked([mine], '题'), false);
+  assert.equal(asked([request(claimOf(seven))]), false);
+  assert.equal(asked([mine, mine]), false);
+  assert.equal(asked([{ ...mine, known: false }]), false);
+  assert.equal(asked([{ ...mine, claim: { subscription: 'S' } }]), false);
+  assert.equal(asked([{ type: 'request', via: 'fetch', known: true, question: '题文' }]), false);
+  assert.equal(asked([mine, ok, { type: 'chunk', data: rich.response }]), false);
+});
+
 // 以下错误帧都是在真实采样上改出来的合成帧，不是真实错误样本，字段位置和含义取自页面代码。
 const status = value => ({ __sm__: { status: [[value]] } });
 const read = (change, tail) => {
@@ -310,7 +329,7 @@ test('点击前打开的下行由本轮 start 按通道接管，别的通道和�
   assert.equal(heard(), '重连');
 });
 
-test('一次上行里两个 start、读不懂的 start 和没有通道的 start 都如实上报，只报两个编号', async t => {
+test('一次上行里两个 start、读不懂的 start 和没有通道的 start 都如实上报，只报两个编号和用户消息', async t => {
   const { page, probe, call, take } = setup(t);
   probe.arm('k');
   const claims = () => take().map(message => message.claim);
@@ -318,8 +337,9 @@ test('一次上行里两个 start、读不懂的 start 和没有通道的 start 
   assert.deepEqual(claims().map(claim => claim.subscription), ['S', 'T']);
   call('POST', 'A', 'req0___data__=' + encodeURIComponent('{"start":机密'));
   call('POST', undefined, uplink(start(ids)));
-  call('POST', 'A', uplink(start(ids, { variablesJson: '{"input":{"request":{"query":{"text":"机密"}}}}' })));
-  assert.deepEqual(claims(), [{}, { turn: ids.clientTurnId }, { subscription: 'S' }]);
+  assert.deepEqual(claims(), [{}, { turn: ids.clientTurnId }]);
+  call('POST', 'A', uplink(start(ids, { variablesJson: '{"input":{"request":{"query":{"text":"题文"},"botguardResponse":"机密"}}}' })));
+  assert.deepEqual(take(), [{ key: 'k', type: 'request', via: 'xhr', known: true, claim: { subscription: 'S' }, question: '题文' }]);
   // 主机、路径不符的不看，fetch 和普通页面请求也不看。
   call('POST', undefined, uplink(start(ids)), 'https://gemini.google.com/v1/executeGraphqlStream?SID=A');
   call('POST', undefined, uplink(start(ids)), 'https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStreamX?SID=A');

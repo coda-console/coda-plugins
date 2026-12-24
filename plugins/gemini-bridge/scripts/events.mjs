@@ -26,8 +26,8 @@ const sent = { command: text, tab: text, generation: number };
 
 // 用户脚本能发的事件。
 const pageStages = {
-  send: scene, answer: { ...scene, state }, complete: scene, cancel: scene,
-  disconnect: { ...scene, text }, error: { ...scene, text, layer: text, during: text },
+  send: scene, answer: { ...scene, state, code: text }, complete: scene, cancel: scene,
+  disconnect: { ...scene, text }, error: { ...scene, text, code: text, layer: text, during: text },
   regenerate: { ...scene, step: text, basis: text, errorCode: number, errors, blocked: text, buttons },
 };
 // 模块入口还收网关和模块自己的事件。
@@ -39,7 +39,7 @@ const stages = {
   attachment: { step: text }, ack: {}, completed: { answer: text }, end: { result: text },
   verdict: { result: text, code: text, detail: text, rewriteId: text },
   cancel: { ...scene, ...sent },
-  error: { ...pageStages.error, code: text, status: number },
+  error: { ...pageStages.error, status: number },
 };
 
 function project(table, common, event) {

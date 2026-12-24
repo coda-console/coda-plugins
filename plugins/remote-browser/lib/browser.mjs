@@ -8,6 +8,8 @@ import { BINDING, SOURCE, WORLD } from './world.mjs';
 const BLANK = 'about:blank';
 const NO_FOCUS = { editable: false, input: null, mode: null };
 const DESKTOP_WIDTH = 1280;
+// 画面流被拒时：隔这么久补试一次（主要靠网页事件），这么久还开不了就告诉页面。
+const RECAST = 200, CAST_WITHIN = 5000;
 const quiet = () => {};
 // JPEG 的宽高，读不出是 null。
 function sizeOf(data) {
@@ -19,7 +21,7 @@ function sizeOf(data) {
 const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title: tab.url === BLANK || tab.title === BLANK ? '' : tab.title, loading: tab.loading });
 
 export class Browser {
-  #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null;
+  #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null; #stalled = null;
   #tabs = new Map(); #restoring = false; #closing = false;
   desktop = false;
   tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet; onLoaded = quiet;
@@ -93,6 +95,7 @@ export class Browser {
   watch(viewport, { tell, onFrame, onShown, onTurned, onLoaded }) {
     Object.assign(this, { tell, onFrame, onShown, onTurned, onLoaded });
     this.#told = {};
+    this.#stalled = null;
     this.resize(viewport);
   }
   unwatch() {
@@ -140,12 +143,40 @@ export class Browser {
     this.stopCast();
     const tab = this.#active, { width, height, dpr } = this.#metrics(), times = scale === 'full' ? dpr : scale;
     if (!tab?.session) return;
-    this.#cast = tab;
-    this.#send(tab, 'Page.startScreencast', { format: 'jpeg', quality, maxWidth: Math.round(width * times), maxHeight: Math.round(height * times) });
+    this.#cast = { tab, params: { format: 'jpeg', quality, maxWidth: Math.round(width * times), maxHeight: Math.round(height * times) }, since: Date.now(), timer: null, busy: false, turned: false };
+    this.#openCast(this.#cast);
   }
   stopCast() {
-    if (this.#cast?.session) this.#send(this.#cast, 'Page.stopScreencast');
+    clearTimeout(this.#cast?.timer);
+    if (this.#cast?.tab.session) this.#send(this.#cast.tab, 'Page.stopScreencast');
     this.#cast = null;
+  }
+  // 正赶上网页切换时 Chrome 会拒绝：这一路还要就接着试。`busy`：正等应答，或已经开了；`turned`：等应答的时候网页换好了。
+  async #openCast(cast) {
+    clearTimeout(cast.timer);
+    cast.busy = true;
+    cast.turned = false;
+    try {
+      await this.#send(cast.tab, 'Page.startScreencast', cast.params);
+      if (cast === this.#cast) this.#stall(null);
+    } catch (error) {
+      if (cast !== this.#cast) return;
+      cast.busy = false;
+      if (cast.turned) this.#openCast(cast);
+      else if (Date.now() - cast.since < CAST_WITHIN) cast.timer = setTimeout(() => this.#openCast(cast), RECAST);
+      else this.#stall(`浏览器一直没开始传画面（${error.message}）`);
+    }
+  }
+  // 网页换好了：没开成的画面流马上再试，过了时限的也是。这条事件可能比拒绝先到。
+  #recast(tab) {
+    const cast = this.#cast;
+    if (cast?.tab !== tab) return;
+    if (cast.busy) cast.turned = true; else this.#openCast(cast);
+  }
+  #stall(reason) {
+    if (reason === this.#stalled) return;
+    this.#stalled = reason;
+    this.tell({ type: 'stalled', reason });
   }
   async shot(quality) {
     const tab = this.#active;
@@ -364,7 +395,7 @@ export class Browser {
     'Page.screencastFrame': ({ data, sessionId, metadata }, tab) => {
       const done = () => this.#send(tab, 'Page.screencastFrameAck', { sessionId });
       if (!tab.pinch) tab.zoom = metadata.pageScaleFactor;
-      if (tab !== this.#cast) return done();
+      if (tab !== this.#cast?.tab) return done();
       // 刚改视口时还会来一两张旧视口的，不要。
       const { width, height } = this.#metrics();
       // 刚接上、刚改时还有只画了上面一截的，也不要。
@@ -378,6 +409,7 @@ export class Browser {
       this.#reach(tab, session, frame.id);
       if (frame.parentId || session !== tab.session) return;
       tab.focus = NO_FOCUS;
+      this.#recast(tab);
       if (tab === this.#active) {
         // 导航途中改的视口，换进程后的新页面收不到。
         this.#emulate(tab);
@@ -423,7 +455,7 @@ export class Browser {
       tab.loadingAt = null;
     }
     tab.loading = loading;
-    if (!loading) this.#history(tab);
+    if (!loading) { this.#history(tab); this.#recast(tab); }
     this.#changed();
   }
 

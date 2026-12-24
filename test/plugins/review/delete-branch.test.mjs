@@ -1,91 +1,117 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const scripts = fileURLToPath(new URL('../../../plugins/review/scripts/', import.meta.url));
+const head = 'a'.repeat(40), next = 'b'.repeat(40);
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'review-delete-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const bin = join(root, 'bin'), remote = join(root, 'remote.git'), fork = join(root, 'fork.git'), local = join(root, 'local'), summary = join(root, 'summary');
-  const state = join(root, 'pr.json'), calls = join(root, 'gh.log'), config = join(root, 'gitconfig'), output = join(root, 'output');
-  mkdirSync(bin); mkdirSync(local);
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, GIT_CONFIG_COUNT: '0', GIT_CONFIG_PARAMETERS: '',
-    URL: 'https://github.com/owner/repo/pull/5', RUNNER_TEMP: root, GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output };
-  writeFileSync(config, `[url "${remote}"]\n\tinsteadOf = https://github.com/owner/repo.git\n[url "${fork}"]\n\tinsteadOf = https://github.com/author/fork.git\n`);
-  const git = (...args) => {
-    const done = spawnSync('git', args, { cwd: local, env, encoding: 'utf8' });
-    assert.equal(done.status, 0, done.stderr); return done.stdout.trim();
-  };
-  git('init', '--bare', '--quiet', remote);
-  git('init', '--bare', '--quiet', fork);
-  git('init', '--quiet', '-b', 'feature');
-  const tree = git('mktree');
-  const commit = message => {
-    const done = spawnSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: local, env, encoding: 'utf8',
-      input: `tree ${tree}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n${message}\n` });
-    assert.equal(done.status, 0, done.stderr); return done.stdout.trim();
-  };
-  const head = commit('merged'), next = commit('new work');
-  git('update-ref', 'refs/heads/feature', head);
-  git('push', '--quiet', remote, 'feature', `${next}:refs/heads/next`, `${head}:refs/heads/main`);
-  git('push', '--quiet', fork, 'feature', `${head}:refs/heads/main`);
-  writeFileSync(join(local, 'unfinished.txt'), 'keep this work');
-  env.HEAD = head;
-  const pr = { merged: true, head: { sha: head, ref: 'feature', repo: 'owner/repo', main: 'main' }, base: { ref: 'main', repo: 'owner/repo' } };
-  // Git is real, with HTTPS rewritten only for these two fixture repositories. gh supplies the PR's current state.
-  writeFileSync(join(bin, 'gh'), `#!${process.execPath}\nimport { appendFileSync, readFileSync } from 'node:fs';
-appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-if (process.env.GH_FAIL) { console.error(process.env.GH_FAIL); process.exit(1); }
-console.log(process.argv[2] === 'api' ? readFileSync(${JSON.stringify(state)}, 'utf8') : 'merged');\n`);
+  const bin = join(root, 'bin'), summary = join(root, 'summary'), output = join(root, 'output');
+  const state = join(root, 'pr.json'), calls = join(root, 'gh.log'), refs = join(root, 'refs.json');
+  mkdirSync(bin);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, URL: 'https://github.com/owner/repo/pull/5', HEAD: head, RUNNER_TEMP: root,
+    GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output };
+  // A company GitHub where only gh is signed in and Git has SSH alone: Git cannot reach it over HTTPS.
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\necho "fatal: could not read Username" >&2\nexit 128\n');
+  // gh supplies the PR's current state and holds the branches GitHub has, by host/owner/repo. A deletion happens only
+  // while the branch is at the commit named (updateRefs beforeOid), as GitHub does it. GH_MOVE: pushed to right before.
+  writeFileSync(join(bin, 'gh'), `#!${process.execPath}\nimport { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2), env = process.env;
+appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, repo: env.GH_REPO }) + '\\n');
+const fail = text => { console.error(text); process.exit(1); };
+if (env.GH_FAIL) fail(env.GH_FAIL);
+const refs = JSON.parse(readFileSync(${JSON.stringify(refs)}, 'utf8')), host = args[args.indexOf('--hostname') + 1];
+const ref = /^repos\\/(.+?)\\/git\\/ref\\/heads\\/(.+)$/.exec(args[3] ?? '');
+if (args[1] === 'graphql') {
+  const field = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
+  const branches = refs[host + '/' + field('repo').slice(2)], branch = field('name').replace('refs/heads/', '');
+  if (field('query').startsWith('query')) {
+    if (env.GH_REF_FAIL) fail(env.GH_REF_FAIL);
+    if (env.GH_UNSEEN === 'error') fail("gh: Could not resolve to a node with the global id of '" + field('repo') + "'");
+    const oid = branches?.[branch];
+    console.log(JSON.stringify({ data: { node: env.GH_UNSEEN ? null : { ref: oid ? { target: { oid } } : null } } }));
+  } else {
+    if (env.GH_MOVE) branches[branch] = env.GH_MOVE;
+    if (env.GH_REJECT) fail('gh: ' + env.GH_REJECT);
+    const rejected = branches[branch] !== field('before');
+    if (!rejected && /^0{40}$/.test(field('after'))) delete branches[branch];
+    writeFileSync(${JSON.stringify(refs)}, JSON.stringify(refs));
+    if (rejected) fail('gh: Reference cannot be updated');
+  }
+} else if (ref) {
+  // REST answers 404 for a missing branch and for a repository the login cannot see alike.
+  const sha = refs[host + '/' + ref[1]]?.[ref[2].split('/').map(decodeURIComponent).join('/')];
+  if (env.GH_REF_FAIL) fail(env.GH_REF_FAIL);
+  if (env.GH_UNSEEN || !sha) fail('gh: Not Found (HTTP 404)');
+  console.log(sha);
+} else console.log(args[0] === 'api' ? readFileSync(${JSON.stringify(state)}, 'utf8') : 'merged');\n`);
+  chmodSync(join(bin, 'git'), 0o755);
   chmodSync(join(bin, 'gh'), 0o755);
-  const run = (script = 'delete-branch', extra = {}) => {
-    writeFileSync(state, JSON.stringify(pr)); writeFileSync(summary, ''); writeFileSync(output, '');
-    const done = spawnSync(process.execPath, [join(scripts, `${script}.mjs`)], { cwd: local, env: { ...env, ...extra }, encoding: 'utf8' });
-    return { ...done, summary: readFileSync(summary, 'utf8'), outputs: readFileSync(output, 'utf8') };
+  const pr = { merged: true, head: { sha: head, ref: 'feature', repo: 'owner/repo', id: 'R_owner/repo', main: 'main' }, base: { ref: 'main', repo: 'owner/repo' } };
+  const branches = {
+    'github.com/owner/repo': { feature: head, main: head },
+    'github.com/author/fork': { feature: head, main: head },
   };
-  const ref = (branch = 'feature', repo = remote) => git('ls-remote', repo, `refs/heads/${branch}`).split(/\s+/)[0];
-  return { root, bin, remote, fork, local, head, next, pr, git, ref, run, calls };
+  writeFileSync(refs, JSON.stringify(branches));
+  const run = (script = 'delete-branch', extra = {}) => {
+    writeFileSync(state, JSON.stringify(pr)); writeFileSync(summary, ''); writeFileSync(output, ''); writeFileSync(calls, '');
+    const done = spawnSync(process.execPath, [join(scripts, `${script}.mjs`)], { cwd: root, env: { ...env, ...extra }, encoding: 'utf8' });
+    return { ...done, summary: readFileSync(summary, 'utf8'), outputs: readFileSync(output, 'utf8'),
+      calls: readFileSync(calls, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+  };
+  const ref = (branch = 'feature', repo = 'github.com/owner/repo') => JSON.parse(readFileSync(refs, 'utf8'))[repo]?.[branch] ?? '';
+  const push = (commit, branch = 'feature', repo = 'github.com/owner/repo') => {
+    const now = JSON.parse(readFileSync(refs, 'utf8'));
+    (now[repo] ??= {})[branch] = commit;
+    writeFileSync(refs, JSON.stringify(now));
+  };
+  return { root, pr, ref, push, run };
 }
 
-test('deletes the merged remote branch, keeps local work, and can run again after deletion', t => {
+test('with only gh signed in, deletes the merged remote branch, and can run again after deletion', t => {
   const c = setup(t);
   const done = c.run();
   assert.equal(done.status, 0, done.stderr);
   assert.match(done.summary, /已删除远程分支 owner\/repo:feature/);
   assert.equal(c.ref(), '');
-  assert.equal(c.git('rev-parse', 'HEAD'), c.head);
-  assert.equal(readFileSync(join(c.local, 'unfinished.txt'), 'utf8'), 'keep this work');
+  assert.equal(c.ref('main'), head);
   const again = c.run();
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.summary, /已不存在，无需删除/);
+  // A branch name with a slash and characters a URL would read otherwise is that branch.
+  c.pr.head.ref = 'fix/100%#1'; c.push(head, 'fix/100%#1');
+  assert.match(c.run().summary, /已删除远程分支 owner\/repo:fix\/100%#1/);
+  assert.equal(c.ref('fix/100%#1'), '');
 });
 
 test('keeps a branch with later work, a default branch, and a merge target', t => {
   const c = setup(t);
-  c.git('--git-dir', c.remote, 'update-ref', 'refs/heads/feature', c.next);
+  c.push(next);
   assert.match(c.run().summary, /已有其他提交/);
-  assert.equal(c.ref(), c.next);
+  assert.equal(c.ref(), next);
   c.pr.head.ref = 'main';
   assert.match(c.run().summary, /默认分支或合并目标分支/);
-  assert.equal(c.ref('main'), c.head);
+  assert.equal(c.ref('main'), head);
   c.pr.head.ref = 'feature'; c.pr.base.ref = 'feature';
   assert.match(c.run().summary, /默认分支或合并目标分支/);
-  assert.equal(c.ref(), c.next);
+  assert.equal(c.ref(), next);
 });
 
 test('takes the source repository from a fork PR and tolerates a removed source repository', t => {
   const c = setup(t);
-  c.pr.head.repo = 'author/fork';
+  c.pr.head.repo = 'author/fork'; c.pr.head.id = 'R_author/fork';
   const done = c.run();
   assert.equal(done.status, 0, done.stderr);
   assert.match(done.summary, /已删除远程分支 author\/fork:feature/);
-  assert.equal(c.ref('feature', c.fork), '');
-  assert.equal(c.ref(), c.head, 'the same branch name in the base repository is untouched');
+  assert.equal(c.ref('feature', 'github.com/author/fork'), '');
+  assert.equal(c.ref(), head, 'the same branch name in the base repository is untouched');
+  assert.deepEqual(done.calls.slice(1).map(call => call.repo), ['github.com/author/fork', 'github.com/author/fork'], 'Coda\'s gh takes the source owner\'s account');
   c.pr.head.repo = null;
   assert.match(c.run().summary, /源仓库已不存在/);
 });
@@ -94,48 +120,49 @@ test('does not delete before merge, on a changed PR head, or when GitHub cannot 
   const c = setup(t);
   c.pr.merged = false;
   assert.equal(c.run().status, 1);
-  assert.equal(c.ref(), c.head);
-  c.pr.merged = true; c.pr.head.sha = c.next;
+  assert.equal(c.ref(), head);
+  c.pr.merged = true; c.pr.head.sha = next;
   assert.match(c.run().summary, /源提交已变化/);
-  assert.equal(c.ref(), c.head);
-  c.pr.head.sha = c.head;
+  assert.equal(c.ref(), head);
+  c.pr.head.sha = head;
   const failed = c.run('delete-branch', { GH_FAIL: 'permission denied' });
   assert.equal(failed.status, 1);
   assert.match(failed.summary, /读不到 PR：permission denied/);
-  assert.equal(c.ref(), c.head);
+  assert.equal(c.ref(), head);
+  // Anything but "not found" is not taken for a branch already gone.
+  const unread = c.run('delete-branch', { GH_REF_FAIL: 'gh: Forbidden (HTTP 403)' });
+  assert.equal(unread.status, 1);
+  assert.match(unread.summary, /读不到远程分支 owner\/repo:feature：gh: Forbidden/);
+  assert.equal(c.ref(), head);
+  // A repository the login cannot see is not a branch already gone.
+  for (const unseen of ['error', 'null']) {
+    const hidden = c.run('delete-branch', { GH_UNSEEN: unseen });
+    assert.equal(hidden.status, 1, unseen);
+    assert.match(hidden.summary, /读不到远程分支 owner\/repo:feature/, unseen);
+    assert.doesNotMatch(hidden.summary, /已不存在|已删除/, unseen);
+    assert.equal(c.ref(), head);
+  }
   delete c.pr.head;
   const incomplete = c.run();
   assert.equal(incomplete.status, 1);
   assert.match(incomplete.summary, /读不到 PR 的源分支和提交/);
-  assert.equal(c.ref(), c.head);
+  assert.equal(c.ref(), head);
 });
 
 test('a rejected deletion fails visibly, retaining the branch', t => {
-  const c = setup(t), hook = join(c.remote, 'hooks/pre-receive');
-  writeFileSync(hook, '#!/bin/sh\necho "branch protection" >&2\nexit 1\n'); chmodSync(hook, 0o755);
-  const done = c.run();
+  const c = setup(t);
+  const done = c.run('delete-branch', { GH_REJECT: 'branch protection' });
   assert.equal(done.status, 1);
   assert.match(done.summary, /无法删除远程分支[\s\S]*branch protection/);
-  assert.equal(c.ref(), c.head);
+  assert.equal(c.ref(), head);
 });
 
 test('a push after the branch was read cannot have its new commit deleted', t => {
-  const c = setup(t), realGit = join(c.git('--exec-path'), 'git');
-  assert.ok(existsSync(realGit));
-  // Move the remote just before the real push sees it: without the explicit lease this would delete the new work.
-  const wrapper = join(c.bin, 'git');
-  writeFileSync(wrapper, `#!${process.execPath}\nimport { spawnSync } from 'node:child_process';
-if (process.argv[2] === 'push') {
-  const moved = spawnSync(${JSON.stringify(realGit)}, ['--git-dir', ${JSON.stringify(c.remote)}, 'update-ref', 'refs/heads/feature', ${JSON.stringify(c.next)}], { stdio: 'inherit' });
-  if (moved.status !== 0) process.exit(2);
-}
-const done = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
-process.exit(done.status ?? 1);\n`);
-  chmodSync(wrapper, 0o755);
-  const done = c.run();
+  const c = setup(t);
+  const done = c.run('delete-branch', { GH_MOVE: next });
   assert.equal(done.status, 1);
   assert.match(done.summary, /无法删除远程分支/);
-  assert.equal(c.ref(), c.next);
+  assert.equal(c.ref(), next);
 });
 
 test('the approval keeps the selected cleanup for the workflow, and merging deletes nothing before confirmation', t => {
@@ -148,53 +175,41 @@ test('the approval keeps the selected cleanup for the workflow, and merging dele
     assert.match(approved.outputs, new RegExp(`deleteBranch<<EOF_deleteBranch\n${options.deleteBranch === true}\nEOF_deleteBranch`));
     const done = c.run('merge', { WHAT: '合并' });
     assert.equal(done.status, 0, done.stderr);
-    assert.equal(c.ref(), c.head);
+    assert.equal(c.ref(), head);
+    assert.ok(done.calls.some(call => call.args[1] === 'merge'));
+    assert.ok(done.calls.every(call => !call.args.includes('--delete-branch')));
   }
-  const calls = readFileSync(c.calls, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.ok(calls.filter(args => args[1] === 'merge').every(args => !args.includes('--delete-branch')));
-  assert.equal(existsSync(join(c.local, 'unfinished.txt')), true);
 });
 
-test('the branch is removed from the PR\'s own host: the same owner/repo on another host is another repository', t => {
-  const c = setup(t), config = join(c.root, 'gitconfig'), enterprise = join(c.root, 'enterprise.git'), third = join(c.root, 'third.git');
-  c.git('init', '--bare', '--quiet', enterprise); c.git('init', '--bare', '--quiet', third);
-  writeFileSync(config, `${readFileSync(config, 'utf8')}[url "${enterprise}"]\n\tinsteadOf = https://ghe.corp.internal/owner/repo.git\n[url "${third}"]\n\tinsteadOf = https://git.example.org/author/fork.git\n`);
-  c.git('push', '--quiet', enterprise, 'feature');
-  c.git('push', '--quiet', third, 'feature');
-  const asked = () => readFileSync(c.calls, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
-  const done = c.run('delete-branch', { URL: 'https://ghe.corp.internal/owner/repo/pull/5' });
-  assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(asked().slice(0, 4), ['api', '--hostname', 'ghe.corp.internal', 'repos/owner/repo/pulls/5']);
-  assert.equal(c.ref('feature', enterprise), '');
-  assert.equal(c.ref(), c.head, 'github.com\'s owner/repo is untouched');
-  // A fork on an Enterprise host: the host of the PR, not github.com's author/fork.
-  c.pr.head.repo = 'author/fork';
-  const fork = c.run('delete-branch', { URL: 'https://git.example.org/owner/repo/pull/5' });
-  assert.equal(fork.status, 0, fork.stderr);
-  assert.deepEqual(asked().slice(0, 3), ['api', '--hostname', 'git.example.org']);
-  assert.equal(c.ref('feature', third), '');
-  assert.equal(c.ref('feature', c.fork), c.head, 'github.com\'s author/fork is untouched');
-  const github = c.run();
-  assert.equal(github.status, 0, github.stderr);
-  assert.deepEqual(asked().slice(0, 3), ['api', '--hostname', 'github.com']);
-  assert.equal(c.ref('feature', c.fork), '');
+test('the branch is looked up and removed on the PR\'s own host: the same owner/repo on another host is another repository', t => {
+  const c = setup(t);
+  for (const host of ['ghe.corp.internal', 'ghe', '10.0.0.8', 'github.com']) {
+    c.push(head, 'feature', `${host}/owner/repo`);
+    const done = c.run('delete-branch', { URL: `https://${host}/owner/repo/pull/5` });
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(c.ref('feature', `${host}/owner/repo`), '');
+    assert.equal(done.calls.length, 3, host);
+    assert.ok(done.calls.every(call => call.args[call.args.indexOf('--hostname') + 1] === host), host);
+    assert.deepEqual(done.calls.slice(1).map(call => call.repo), [`${host}/owner/repo`, `${host}/owner/repo`]);
+    if (host !== 'github.com') assert.equal(c.ref(), head, 'github.com\'s owner/repo is untouched');
+  }
 });
 
 test('nothing is asked or deleted for an address that is not a pull request, or a source repository that is a path', t => {
   const c = setup(t);
-  for (const url of ['https://github.com/owner/repo/pull/5/', 'http://github.com/owner/repo/pull/5', 'https://github/owner/repo/pull/5',
+  for (const url of ['https://github.com/owner/repo/pull/5/', 'http://github.com/owner/repo/pull/5', 'https://ghe:8443/owner/repo/pull/5',
     'https://github.com/owner/repo/pull/5?x=1', 'https://github.com/owner/repo/pull/0', 'https://github.com/../repo/pull/5']) {
     const done = c.run('delete-branch', { URL: url });
     assert.equal(done.status, 1, url);
     assert.match(done.summary, /不知道要删除哪个 PR/, url);
-    assert.equal(existsSync(c.calls), false, url);
-    assert.equal(c.ref(), c.head);
+    assert.deepEqual(done.calls, [], url);
+    assert.equal(c.ref(), head);
   }
   for (const repo of ['../repo', 'owner/..', './repo']) {
     c.pr.head.repo = repo;
     const done = c.run();
     assert.equal(done.status, 1, repo);
     assert.match(done.summary, /读不到源仓库或它的默认分支/, repo);
-    assert.equal(c.ref(), c.head);
+    assert.equal(c.ref(), head);
   }
 });

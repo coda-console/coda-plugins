@@ -21,14 +21,16 @@ async function isolated(t, account = { apiProvider: 'firstParty', tokenSource: '
   };
   const session = new ClaudeSession({ sdk, env: { CODA_PLUGIN_STATE: directory, ...env }, borrowed: {
     directory, server: { type: 'http', url: 'http://127.0.0.1:9/controller' },
-    isolated: { signal: t.signal, resume() {}, suspend() {}, settled: () => false },
+    isolated: { signal: t.signal },
   } });
   t.after(async () => { await session.close(); await rm(directory, { recursive: true, force: true }); });
   const reports = [];
   session.client = { notify: async (method, params) => { if (method === '_coda/quota') reports.push(params); } };
   await session.open({ cwd: '/project', _meta: { coda: { friendMcpNames: ['coda'] } } });
   const file = join(session.query.options.env.CLAUDE_CONFIG_DIR, '.claude.json');
-  return { session, reports, file, local: join(directory, 'local-quota-id'),
+  // Its Claude Code exits while nothing runs: the next turn is another's.
+  const exits = async () => { session.query.close(); while (session.phase !== 'sleeping') await delay(5, undefined, { signal: t.signal }); };
+  return { session, reports, file, exits, local: join(directory, 'local-quota-id'),
     turn: () => session.prompt({ prompt: [{ type: 'text', text: 'rate-limit' }] }) };
 }
 
@@ -81,17 +83,15 @@ test('an isolated query keeps only the latest reading of each window while its p
   assert.deepEqual(reports[0].windows.map(w => [w.id, w.usedFraction]), [['five_hour', 0.26], ['seven_day', 0.91], ['seven_day_opus', 0.02]]);
 });
 
-test('an isolated wake takes the new SDK identity and cannot inherit delayed quota from the retired query', { timeout: 5000 }, async t => {
+test('another login between turns is the account the next one\'s quota is of, and inherits none delayed from the query before', { timeout: 5000 }, async t => {
   const account = { apiProvider: 'firstParty', tokenSource: 'claude.ai' };
   const { session, turn, reports, file, local } = await isolated(t, account);
-  session.borrowed.isolated.settled = () => true;
   await turn();
-  while (session.phase !== 'sleeping') await delay(5, undefined, { signal: t.signal });
   assert.equal(reports.length, 0);
+  session.borrowed.login = async () => 'another';
   await writeFile(file, JSON.stringify({ oauthAccount: { emailAddress: 'old@example.com' } }));
   account.email = 'new@example.com';
   await turn();
-  while (session.phase !== 'sleeping') await delay(5, undefined, { signal: t.signal });
   assert.deepEqual(reports.map(r => r.accountId), [accountHash(account.email)]);
   assert.equal(existsSync(local), false);
 });
@@ -111,13 +111,12 @@ test('expiry of profile checks never guesses an account, and a later event can s
 });
 
 test('a linked profile and one left over from another query never establish identity', { timeout: 5000 }, async t => {
-  const { session, turn, reports, file, local } = await isolated(t);
+  const { session, turn, exits, reports, file, local } = await isolated(t);
   const other = join(session.cwd, 'unrelated.json');
   await writeFile(other, JSON.stringify({ oauthAccount: { emailAddress: 'unrelated@example.com' } }));
   await symlink(other, file);
-  session.borrowed.isolated.settled = () => true;
   await turn();
-  while (session.phase !== 'sleeping') await delay(5, undefined, { signal: t.signal });
+  await exits();
   await rm(file);
   await writeFile(file, JSON.stringify({ oauthAccount: { emailAddress: 'previous@example.com' } }));
   await turn();

@@ -37,7 +37,7 @@ async function isolated(t, directory, facts) {
   const fixture = fixtureSdk(), launches = [], calls = [];
   globalThis.claudeSdk = { ...fixture, query(input) { launches.push(input.options); return fixture.query(input); } };
   const stop = new AbortController();
-  const native = await openIsolated({ directory, signal: stop.signal, stop, idle: () => true,
+  const native = await openIsolated({ directory, signal: stop.signal, stop,
     async forward({ server, method, body }) {
       const message = method === 'POST' ? JSON.parse(body) : { method };
       calls.push(`${server ?? 'controller'} ${message.method}`);
@@ -147,7 +147,7 @@ test('the locked Claude Code tells the project machine\'s zone and shell, and no
     env: { ...host, SHELL: '/bin/zsh', HOME: root, TMPDIR: root, CLAUDE_CONFIG_DIR: config, CODA_PLUGIN_STATE: root,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1',
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, ANTHROPIC_API_KEY: 'sk-ant-api03-fake' },
-    borrowed: { directory, isolated: { signal: new AbortController().signal, settled: () => false, suspend() {}, resume() {} },
+    borrowed: { directory, isolated: { signal: new AbortController().signal },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { ...tokyo, timeZone: zone } } } }) } });
   t.after(() => session.close());
   session.client = { notify: async () => {} };

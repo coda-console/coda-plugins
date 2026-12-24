@@ -1,6 +1,8 @@
 // 不可变事件信封：发出时构造 Accord 记录，入站时校验并前向兼容地解析成会话消息。
 import { parseBlobPath } from '@coda-console/protocol/blob';
 import { isAuthor } from '@coda-console/protocol/accord';
+import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
+import { pointProblem } from '@coda-console/protocol/validate';
 import { dmConversationId, isConversationId } from './identity.mjs';
 
 export const EVENT_KIND = 'friend-chat/event';
@@ -38,10 +40,19 @@ function cleanBlob(blob) {
   return out;
 }
 
-/** 严格符合 coda/session@1 read 结果的消息片段（文本，或带 blob 指针的 audio/image/video/file），去掉多余键；不合规给 null。 */
+// 引用片段照协议原文判：多余键、超长、种类或 ID 写法不对都算不合规。
+const { $defs } = SESSION_PROTOCOL.operations.read.result;
+const REFERENCE = { $defs, ...$defs.part.oneOf.find(one => one.properties.type.const === 'reference') };
+const isWellFormed = value => typeof value === 'string' ? value.isWellFormed() : Object.values(value).every(isWellFormed);
+
+/**
+ * 严格符合 coda/session@1 read 结果的消息片段（文本、引用，或带 blob 指针的 audio/image/video/file）；不合规给 null。
+ * 文本与媒体去掉多余键后留下，引用带多余键就算不合规。
+ */
 function cleanPart(part) {
   if (!isObject(part)) return null;
   if (part.type === 'text') return isString(part.text) ? { type: 'text', text: part.text } : null;
+  if (part.type === 'reference') return !pointProblem(REFERENCE, part, '引用') && isWellFormed(part) ? structuredClone(part) : null;
   if (!MEDIA.has(part.type) || !isString(part.name, 1024)) return null;
   const blob = cleanBlob(part.blob);
   if (!blob) return null;
@@ -60,15 +71,34 @@ function cleanPart(part) {
   return out;
 }
 
+// 收到的片段：不合规的丢掉。
+const cleanParts = parts => (Array.isArray(parts) ? parts : []).map(cleanPart).filter(Boolean);
+// 片段依次接起来的正文，引用写成 `@<title> · <machine>`。
+const written = parts => parts.map(part => part.type === 'reference' ? `@${part.title} · ${part.machine}` : part.text).join('');
+// 原本带引用的消息：清洗后的片段与正文对不上，就只给一段完整的正文。
+const matched = (text, parts) => written(parts) === text ? parts : [{ type: 'text', text }];
+
+/** 要发的片段：须全部合规；带引用时正文须正好是各段依次接起来的结果，旧版看到的就是这行字。 */
+export function outgoingParts(text, parts) {
+  const clean = parts === undefined ? [{ type: 'text', text }] : Array.isArray(parts) ? parts.map(cleanPart) : null;
+  if (!clean || clean.includes(null)) throw invalidInput('消息片段不合法');
+  if (clean.some(part => part.type === 'reference') && written(clean) !== text) throw invalidInput('带引用时正文须等于各片段依次接起来的结果');
+  return clean;
+}
+
+/** 群消息读给要引用的一方的片段：引用按完整格式校验后去掉 target，只当提到；剩下的与正文对不上就只给文字。 */
+export function groupParts(text, parts) {
+  const mentioned = cleanParts(parts).filter(part => part.type === 'text' || part.type === 'reference').map(({ target, ...part }) => part);
+  return matched(text, mentioned);
+}
+
 /** 构造要发布的消息事件：`{ recordId, body }`，recordId 是 `${conv}/${id}`。 */
 export function buildMessageEvent({ conv, id, sentAt, text, parts } = {}) {
   if (!isConversationId(conv)) throw invalidInput('会话 ID 不合法');
   if (!isEventId(id) || !isRecordId(conv, id)) throw invalidInput('事件 ID 不合法');
   if (!isSentAt(sentAt)) throw invalidInput('sentAt 须为非负安全整数毫秒时间戳');
   if (!isText(text)) throw invalidInput('消息文本须为非空的合法 UTF-8 字符串');
-  const clean = parts === undefined ? [{ type: 'text', text }] : Array.isArray(parts) ? parts.map(cleanPart) : null;
-  if (!clean || clean.includes(null)) throw invalidInput('消息片段不合法');
-  const body = { v: 1, conv, id, type: 'message', sentAt, text, parts: clean };
+  const body = { v: 1, conv, id, type: 'message', sentAt, text, parts: outgoingParts(text, parts) };
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalidInput('消息太大');
   return { recordId: `${conv}/${id}`, body };
 }
@@ -115,8 +145,9 @@ export function parseEventRecord(record, context) {
   const base = { status: 'ok', conv: body.conv, id: body.id, author: record.author, sentAt: body.sentAt };
   const text = typeof body.text === 'string' ? body.text : '';
   if (body.type === 'message') {
-    const parts = (Array.isArray(body.parts) ? body.parts : []).map(cleanPart).filter(Boolean);
-    const shown = text || parts.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    const clean = cleanParts(body.parts);
+    const shown = text || clean.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    const parts = Array.isArray(body.parts) && body.parts.some(part => part?.type === 'reference') ? matched(shown, clean) : clean;
     return parts.length || shown ? { ...base, text: shown, ...(parts.length ? { parts } : {}) } : { status: 'ignored' };
   }
   if (CHANGES.has(body.type)) {

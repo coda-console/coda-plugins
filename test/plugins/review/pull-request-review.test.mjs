@@ -101,7 +101,7 @@ for (const [verdict, decision] of [['approve', 'APPROVE'], ['changes', 'REQUEST_
 
 test('a manual address that is no pull request is refused before gh is asked, and is not echoed', t => {
   const f = fixture(t);
-  for (const PR of ['https://x-access-token:FAKE_TOKEN_123@git.example.org/example/coda/pull/1', 'https://127.0.0.1/acme/app/pull/7', 'http://github.com/acme/app/pull/7', '7']) {
+  for (const PR of ['https://x-access-token:FAKE_TOKEN_123@git.example.org/example/coda/pull/1', 'https://10.0.0.8:8443/acme/app/pull/7', 'http://github.com/acme/app/pull/7', '7']) {
     const done = f.review({ PR, VIEW: '{}' });
     assert.deepEqual([done.code, done.said, done.calls.length], [1, '不是 GitHub 上的 PR，需要标准 HTTPS PR 地址', 0], PR);
     assert.doesNotMatch(done.said + done.summary, /FAKE_TOKEN_123/, PR);
@@ -110,14 +110,14 @@ test('a manual address that is no pull request is refused before gh is asked, an
 
 test('someone else\'s pull request on another host is read from that host, and an address that is no pull request is not reviewed', t => {
   const f = fixture(t);
-  for (const host of ['git.example.org', 'ghe.corp.internal']) {
+  for (const host of ['git.example.org', 'ghe.corp.internal', 'ghe', '10.0.0.8']) {
     const done = f.review({ PULL_REQUEST: JSON.stringify({ ...f.event, html_url: `https://${host}/acme/app/pull/7` }), DIFF: 'd' });
     assert.equal(done.code, 0, done.said);
     const reads = done.calls.filter(c => c.args[0] === 'api');
     assert.equal(reads.length, 2, host);
     assert.ok(reads.every(c => c.args[1] === '--hostname' && c.args[2] === host), host);
   }
-  for (const html_url of ['https://github.com/acme/app/pull/7/files', 'https://github/acme/app/pull/7', 'http://github.com/acme/app/pull/7', 'https://127.0.0.1/acme/app/pull/7',
+  for (const html_url of ['https://github.com/acme/app/pull/7/files', 'https://[::1]/acme/app/pull/7', 'http://github.com/acme/app/pull/7', 'https://10.0.0.8:8443/acme/app/pull/7',
     'https://x-access-token:FAKE_TOKEN_123@git.example.org/example/coda/pull/1']) {
     const done = f.review({ PULL_REQUEST: JSON.stringify({ ...f.event, html_url }), DIFF: 'd' });
     assert.deepEqual([done.code, done.said, done.calls.length], [1, '不是 GitHub 上的 PR，需要标准 HTTPS PR 地址', 0], html_url);

@@ -288,17 +288,11 @@ function isolated(t, { scratch, home, directory, callback, layer, model, run }) 
     const records = await Promise.all(runs.map(run => readFile(join(directory, 'claude-private', 'nocturne', run, 'lend.json'), 'utf8').catch(absent)));
     return records.filter(Boolean).map(record => JSON.parse(record));
   };
-  const until = async count => {
-    for (let i = 0; (await ended()).length < count; i++) {
-      assert.ok(i < 600, `出借运行器没有在轮间结束：${stderr.slice(-4000)}`);
-      await new Promise(done => setTimeout(done, 100));
-    }
-  };
 
-  return { ask, until, ended, get stderr() { return stderr; }, async close() { child.stdin.end(); await closed; } };
+  return { ask, ended, get stderr() { return stderr; }, async close() { child.stdin.end(); await closed; } };
 }
 
-test('Claude Code in Nocturne: two cold runs, resume after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
+test('Claude Code in Nocturne: one run for two turns, resumed in another once reopened, after a denied workspace stat during SDK initialization', { skip, timeout: 300_000 }, async t => {
   const f = await fixture(t);
   const { scratch, directory, requests, project } = f;
   // Before the first turn, denying stat on the mount root makes Claude retry with _openat$NOCANCEL (O_NOCTTY).
@@ -307,31 +301,36 @@ test('Claude Code in Nocturne: two cold runs, resume after a denied workspace st
     if (cold && op === 'stat' && path === '') throw refusal('EACCES');
   };
   const session = isolated(t, f);
-  const { ask, until, ended } = session;
-  await ask('initialize', { protocolVersion: 1, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } });
+  const { ask, ended } = session;
+  const handshake = { protocolVersion: 1, _meta: { coda: { providerMcpNames: ['coda.workspace-files'] } } };
+  await ask('initialize', handshake);
   const { sessionId } = await ask('session/new', { cwd: '/project', _meta: { coda: { friendMcpNames: ['workspace'] } } });
   assert.ok(sessionId);
   cold = false;
   assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello one' }] })).stopReason, 'end_turn');
   assert.ok(requests.some(({ payload }) => payload.stream && JSON.stringify(payload.messages).includes('hello one')));
-  await until(1);
+  assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello two' }] })).stopReason, 'end_turn');
+  assert.deepEqual(await ended(), []);
+  await session.close();
   const denied = (await firstAudit(directory)).filter(e => e.target === '' && e.result === 'e13');
   assert.ok(denied.some(e => e.op === 'mount-stat'));
   assert.ok(denied.some(e => e.op === 'mount-open'));
-  assert.equal((await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello two' }] })).stopReason, 'end_turn');
-  await until(2);
-  await session.close();
-  const { stderr } = session;
+  const again = isolated(t, f);
+  await again.ask('initialize', handshake);
+  await again.ask('session/load', { sessionId, cwd: '/project', _meta: { coda: { friendMcpNames: ['workspace'] } } });
+  assert.equal((await again.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello three' }] })).stopReason, 'end_turn');
+  await again.close();
+  const stderr = session.stderr + again.stderr;
 
   assert.doesNotMatch(stderr, /app-sealed/);
   const records = await ended();
   assert.equal(records.length, 2, JSON.stringify(records));
-  const second = requests.find(({ payload }) => JSON.stringify(payload.messages).includes('hello two'));
-  assert.ok(second, JSON.stringify(requests.map(({ payload }) => payload.messages)).slice(0, 2000));
-  const said = JSON.stringify(second.payload.messages);
-  assert.ok(said.includes('hello one') && said.includes('DONE_'), said.slice(0, 3000));
+  const last = requests.find(({ payload }) => JSON.stringify(payload.messages).includes('hello three'));
+  assert.ok(last, JSON.stringify(requests.map(({ payload }) => payload.messages)).slice(0, 2000));
+  const said = JSON.stringify(last.payload.messages);
+  for (const text of ['hello one', 'hello two', 'DONE_']) assert.ok(said.includes(text), said.slice(0, 3000));
   assert.ok(requests.every(({ headers }) => headers['x-api-key'] === 'sk-ant-api03-synthetic'));
-  const system = second.payload.system.map(block => block.text).join('\n');
+  const system = last.payload.system.map(block => block.text).join('\n');
   assert.ok(system.includes(`Primary working directory: ${root}`) || system.includes(root), system.slice(0, 4000));
   assert.ok(!system.includes(directory) && !system.includes(scratch), system.slice(0, 4000));
   // The history is the mounted root's, in the session's private HOME.
@@ -378,19 +377,22 @@ for (const rtt of latencies) test(`Claude lend latency RTT ${rtt} ms`, {
 });
 
 for (const git of [true, false]) {
-  test(`Claude Code in Nocturne: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume`, { skip, timeout: 300_000 }, async t => {
+  test(`Claude Code in Nocturne: real controller, ${git ? 'git' : 'plain'} checkout, cold start and resume once reopened`, { skip, timeout: 300_000 }, async t => {
     const f = await modelFixture(t);
     const project = await backendProject(t, f.scratch, { git });
-    const session = isolated(t, { ...f, callback: project.callback });
-    const { ask, until } = session;
-    await ask('initialize', project.handshake('initialize', { protocolVersion: 1 }));
-    const { sessionId } = await ask('session/new', project.handshake('session/new', {}));
+    let session;
+    async function connect(method, params) {
+      session = isolated(t, { ...f, callback: project.callback });
+      await session.ask('initialize', project.handshake('initialize', { protocolVersion: 1 }));
+      return session.ask(method, project.handshake(method, params));
+    }
+    const { sessionId } = await connect('session/new', {});
     assert.ok(sessionId);
     async function prompt(id, text, command, expected) {
       const start = f.requests.length;
       project.setTurn(id);
       f.replies.push({ id, name: bash, input: { command } });
-      const response = await ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+      const response = await session.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
       project.setTurn(null);
       assert.equal(response.stopReason, 'end_turn', session.stderr);
       const rounds = f.requests.slice(start).map(r => r.payload).filter(offersBash);
@@ -403,11 +405,11 @@ for (const git of [true, false]) {
       return request.messages;
     }
     await prompt('cwd', 'Remember secret_743 and check cwd', 'pwd -P', project.checkout);
-    await until(1);
+    await session.close();
+    await connect('session/load', { sessionId });
     const history = await prompt('search', 'Recall the password and search',
       '/usr/bin/grep -n CONTROLLER_SEARCH marker.txt', '2:CONTROLLER_SEARCH_42');
     assert.match(JSON.stringify(history), /secret_743.*"tool_use_id":"cwd".*DONE_\d+.*Recall the password and search/);
-    await until(2);
     await session.close();
     await checkRuns(t, f, project.checkout);
   });

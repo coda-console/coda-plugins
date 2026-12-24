@@ -52,19 +52,28 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 ## 受限会话的必选 MCP 服务
 
-Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP 服务可能还在连（`pending`）或刚失败（`failed`），会话照样开得起来。借用会话（只要求实际注册的服务就绪）和封装会话（必选的是这次 `mcpServers` 写进 `mcp-config` 的全部服务）因此在每次起查询之后——开会话（`session/new`、`session/load`）、隔离借用从休眠唤醒、换到另一个服务的模型——先用 `mcpServerStatus()` 逐个核对：`connected` 才算好（工具表为空也算）；`pending` 或还没列出来的就等，`failed` 的用 `reconnectMcpServer` 重连后再看（正在换模型时后到的 `session/prompt` 也等这次核对结束，成功才发，失败一并拒绝），按 100 ms 起、至多 1 秒的退避，全部在约 10 秒的同一期限内（环境变量 `CODA_MCP_RETRY_BUDGET_MS` 可改，毫秒），在途的 SDK 请求、会话关闭或查询结束都会让它提前停。`needs-auth`、`disabled` 和主控显式拒绝（回环看到该服务的启动请求收到 HTTP 200 的 JSON-RPC `-32601`）不重试，直接以 -32603 报出原因，不算服务暂不可用。期满仍有服务没连上：开会话时关掉这个会话，错误带顶层 `data: { code: 'service_unavailable', effects: 'none' }`，宿主可以重开；唤醒或换模型时这一轮的输入不发给 Claude，`session/prompt` 以 `_meta.coda.failure: { kind: 'service_unavailable', input: 'not_accepted' }` 拒绝，唤醒的那个查询收掉、会话回到休眠等重投，换模型的照旧结束会话。普通会话（用户自己的全局或项目 MCP）、模型目录探测（`_meta.coda.probe`）和没有主控的目录探测会话不做这项核对；借用或封装会话以 `_meta.coda.probe: true` 打开的，之后的 `session/prompt` 与插话一律以 -32600 拒绝，不交给 Claude。
+Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP 服务可能还在连（`pending`）或刚失败（`failed`），会话照样开得起来。借用会话（只要求实际注册的服务就绪）和封装会话（必选的是这次 `mcpServers` 写进 `mcp-config` 的全部服务）因此在每次起查询之后——开会话（`session/new`、`session/load`）、隔离借用重新拉起 CLI、换到另一个服务的模型——先用 `mcpServerStatus()` 逐个核对：`connected` 才算好（工具表为空也算）；`pending` 或还没列出来的就等，`failed` 的用 `reconnectMcpServer` 重连后再看（正在换模型时后到的 `session/prompt` 也等这次核对结束，成功才发，失败一并拒绝），按 100 ms 起、至多 1 秒的退避，全部在约 10 秒的同一期限内（环境变量 `CODA_MCP_RETRY_BUDGET_MS` 可改，毫秒），在途的 SDK 请求、会话关闭或查询结束都会让它提前停。`needs-auth`、`disabled` 和主控显式拒绝（回环看到该服务的启动请求收到 HTTP 200 的 JSON-RPC `-32601`）不重试，直接以 -32603 报出原因，不算服务暂不可用。隔离借用在同一个 CLI 里跑下一轮之前也核对，并先对每个必选服务调一次 `reconnectMcpServer`：主控断开或工具清单变化后，Claude Code 仍报 `connected`、沿用旧清单，重连才看得到现状。重连会切断正在进行的调用，所以有后台任务或 Claude 自己的轮次在跑时不重连也不核对，输入直接交给它。期满仍有服务没连上：开会话时关掉这个会话，错误带顶层 `data: { code: 'service_unavailable', effects: 'none' }`，宿主可以重开；后续轮次或换模型时这一轮的输入不发给 Claude，`session/prompt` 以 `_meta.coda.failure: { kind: 'service_unavailable', input: 'not_accepted' }` 拒绝，隔离借用收掉这个查询，下次重投时重新拉起，换模型的照旧结束会话。普通会话（用户自己的全局或项目 MCP）、模型目录探测（`_meta.coda.probe`）和没有主控的目录探测会话不做这项核对；借用或封装会话以 `_meta.coda.probe: true` 打开的，之后的 `session/prompt` 与插话一律以 -32600 拒绝，不交给 Claude。
 
 借用回环把 Claude Code 发给主控的 `initialize`、`notifications/initialized`、`tools/list`（都是 `POST`，不改主控上的任何东西）遇到转发异常或 HTTP 502/503/504 时，在约 5 秒内（同样受 `CODA_MCP_RETRY_BUDGET_MS` 控制）按 100 ms 起的指数退避重发，在途请求和退避共用这个期限；期满仍是 502/503/504 就只回这个状态码、不带正文，并记下该服务上游暂不可用，与 `-32601` 拒权分开记。`tools/call`、`GET`、`DELETE` 一律不重发。隔离借用（Core 入口）的会话与回环同进程，直接同步读这份内存记录；旧的好友流借用里会话在子进程 `agent/entry.mjs`，就绪核对期间挂着回环的 `GET <回环地址>?trouble`（只有这个连接的；具名服务的路由不带查询串，不会撞上），回环先推一行首份快照（记录为空也推）、之后每有变化就推一行，子进程写进自己的内存记录，核对结束、期限到、会话取消或查询结束时断开；推送连不上不影响会话。有服务 `failed`、要调 `reconnectMcpServer` 之前，子进程先在同一期限内等首份快照到（连不上也算到），免得父进程早已记下的拒权被空记录漏放去重连；全部 `connected` 时不等。子进程的回答经父进程转出时，凡是就绪核对报的「未能就绪」`service_unavailable`，只要父进程自己的记录里已有拒权，就改写成拒权错误（去掉 `data`），补上推送没赶上期限的那一刻。拿到服务状态后先看 `needs-auth`、`disabled` 和是否已全部 `connected`（全部连上就直接通过，不看这份记录），还有没连上的才对照记录：任一必选服务（含之前已连上的）已被主控显式拒权就按拒权报。期限到时即使在途的 `mcpServerStatus()` 或 `reconnectMcpServer()` 还挂着，也只同步对照这份记录、不再发任何请求，拒权优先，否则报暂不可用。
 
-## 隔离借用的休眠
+## 隔离借用的进程
 
-隔离借用的轮次完成后，Claude 空闲且 ACP 回执、MCP 回调和后台工作都已结算时，出借端退出原生 Claude CLI。Core 继续托管 ACP 连接。下轮用原生历史恢复，沿用会话指令、MCP 定义和主控的本会话审批。休眠期间可以改下轮配置、取消或查执行回执。
+隔离借用的各轮共用一个原生 Claude CLI，轮次之间不退出。插件不计时，也没有相关设置：Core 结束连接时，CLI、它的子进程和 Nocturne 的那次运行一起结束，插件等它们退出后再收尾。重连后用 `session/load` 从原生历史恢复。
+
+没有轮次和后台工作时，下列情况会换一个 CLI。新进程用原生历史恢复，沿用会话指令、MCP 定义、模型、强度、审批模式和主控的本会话审批：
+
+- CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话。
+- 出借机的原生登录变了，包括续期、更换和登出。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。
+- Linux 上的 Nocturne 运行已超过 1 小时。运行器给一次运行 4 小时，到时不管是否在用都会停掉，提前换过之后，一轮至少还有 3 小时。Mac 和内置 MCP 不因此换。
+- 必选 MCP 服务没连上，见上一节。
+
+有后台任务时不换，留到任务结束后的下一条输入。
 
 出借插件启动后用本机的 Claude 登录读取可用模型、默认模型和各模型支持的推理强度，退出探测进程后发布目录。借用者可以选择该模型支持的档位或保留「模型默认」。探测不发送提示词。启动时读不到目录会在首次授权时重试。支持就绪状态的宿主上，凭据或模型目录未就绪时，首次在 30 秒后复查。就绪状态不变时，复查间隔逐次翻倍，最长 10 分钟。就绪状态改变或授权触发探测时，间隔重置为 30 秒。两者都就绪后停止主动探测。Claude 没有可靠的登录变化通知，此后若登出，借用入口会在打开会话时拒绝请求。状态和目录没变化时不重复发布。
 
 Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。好友网关同时需要支持 Core 选路的 Friends 0.27.6。升级后，旧版的隔离运行时并发上限设置不再生效。
 
-1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。休眠也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话被唤醒后不再重新生成。
+1.26.6 起，隔离借用也生成会话标题，生成方式与普通会话相同：轮次成功结束后，用原生生成器根据本会话的输入生成，并持久化到出借端的原生历史。这一轮的 `session/prompt` 会等标题发出后再回答，所以 `session_info_update` 随这轮执行一起送回借用方。下一条输入也会等标题生成完。最多等 15 秒；生成器卡住或连接被放开时，这一轮照常回答，标题留到下一轮再试。已有标题的会话不再重新生成。
 
 1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
 
@@ -103,7 +112,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
 
-**搜索交给项目机（1.35.0 起，目前只在 Linux 出借生效）。** 工作区在客体里是一条网络挂载，`Grep`、`Glob` 在客体里遍历它会超过 20 秒。Linux 运行器的 `features` 含 `exec-read` 时，描述多两样，缺一不下发：
+**搜索交给项目机（1.36.0 起，目前只在 Linux 出借生效）。** 工作区在客体里是一条网络挂载，`Grep`、`Glob` 在客体里遍历它会超过 20 秒。Linux 运行器的 `features` 含 `exec-read` 时，描述多两样，缺一不下发：
 
 - `exec.rules` 里一条 `provider-read`：`/usr/bin/rg`，`program` 为 `rg`，`local` 是 `harness.source`，`argv0` 为 `rg`。
 - `harness.env` 里 `USE_BUILTIN_RIPGREP=0`。Claude Code 因此在客体的 `PATH`（`/bin:/usr/bin`）里找 `rg`，找到的就是这条规则。
@@ -162,7 +171,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名，升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
 
-**轮次。** 跟隔离借用的休眠配合：打开会话的那次运行一直跑到第一轮结束，之后每次唤醒都是一次新的冷启动 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
+**轮次。** 一次 `nocturne-lend run` 覆盖 CLI 的整个生命期，各轮都在里面跑。运行器的时限和资源上限因此按整个进程计。Linux 描述里的时限是 4 小时，超过 1 小时的运行会在下一轮开始前换掉（见「[隔离借用的进程](#隔离借用的进程)」）。连接重开或 CLI 换过之后是一次新的 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 
 **宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
@@ -223,7 +232,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `.claude.json` 的身份标识不会同步进沙箱。
 - 2.7.0 之前建立的 Linux 沙箱会话，历史留在旧专用账号名下，升级后无法恢复（「原生 Claude 会话不存在」）。删除这类会话只删会话目录，专用账号下的残留要由本机管理员清理。
 
-**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口跑两轮，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
+**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口在一次运行里跑两轮，再重开连接，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
 
 ## MCP 配置不进命令行
 
@@ -250,7 +259,7 @@ Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对�
 
 ## 会话怎样结束、结束后怎么答
 
-SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，入口把原因记下来：查询抛的错误文字（SDK 已把原生进程的退出码或信号和 stderr 末尾几行写在里面），没有错误就写「Claude SDK 查询结束，没有给出错误」。
+SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，入口把原因记下来（隔离借用空闲时退出的不算会话结束，见「[隔离借用的进程](#隔离借用的进程)」）：查询抛的错误文字（SDK 已把原生进程的退出码或信号和 stderr 末尾几行写在里面），没有错误就写「Claude SDK 查询结束，没有给出错误」。
 原因写进插件的 stderr 日志（`Claude 会话结束：…`），并放进还在进行的那一轮的错误信息（`Claude 会话已结束：…`）。Coda 主动关闭的会话不写日志。
 
 这些错误都标 `session_ended`（原生会话或进程已结束，不是上游服务的问题，Coda 不按服务故障重试）。`input` 只写插件能确定的：正在跑的那一轮的输入是 `accepted`，排在它后面没跑过的是 `not_accepted`，没有一轮在跑时输入有没有被读走说不准，不写。
@@ -355,7 +364,7 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 - SDK 报出邮箱时，资源页把多台机器上同一账号的额度合成一行。`accountId` 取规范化邮箱的 SHA-256 前 32 位十六进制，明文邮箱留在入口进程。
   使用 setup token 等方式时，SDK 可能给出读数却没有邮箱。这时资源页按上报的机器单独显示额度，标识保存在这台后端的插件状态里，由该后端的 Claude 会话共用。
 - 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
-  后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。唤醒后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
+  后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。换了 CLI 后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。

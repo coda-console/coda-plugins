@@ -18,7 +18,7 @@ const delivery = env.DELIVERY ?? '';
 const flow = selfReview ? 'develop-reflect' : 'simple';
 const statePath = join(env.CODA_ARTIFACTS, 'simple.json');
 const run = (command, args, commandEnv = env) => execFileSync(command, args, { env: commandEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
-const git = (...args) => run('git', args), gh = (...args) => run('gh', args);
+const git = (...args) => run('git', args);
 const tryGit = (...args) => { const done = spawnSync('git', args, { encoding: 'utf8' }); return done.status === 0 ? done.stdout.trim() : null; };
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
 const save = value => writeFileSync(statePath, JSON.stringify(value));
@@ -42,7 +42,8 @@ const self = (name, input) => JSON.parse(run('coda', ['self', name, JSON.stringi
 const fail = text => { console.error(text); process.exit(1); };
 // The run's own pull request is its own: it is opened as no session's, so the PR watch starts no other run for it.
 const { CODA_THREAD_ID: _thread, ...withoutThread } = env;
-const ghOwn = (...args) => run('gh', args, selfReview || delivery ? withoutThread : env);
+const ownEnv = selfReview || delivery ? withoutThread : env;
+const ghOwn = (...args) => run('gh', args, ownEnv);
 const viewPr = (url, fields) => JSON.parse(ghOwn('pr', 'view', url, '--json', fields));
 
 // The delivery is an active composer/deliver run of this machine.
@@ -91,22 +92,31 @@ function offTarget(url, now, base) {
   output('route', 'drift');
   return true;
 }
-// The repository the branch is pushed to (`git push origin`), as gh names it: the host only where it is not github.com.
-function originRepo() {
-  const at = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(git('remote', 'get-url', 'origin'));
-  if (!at) fail('origin 不是 GitHub 仓库的地址，不知道 PR 开在哪个仓库');
-  const [, host, owner, name] = at;
-  return { owner, name, repo: `${host.toLowerCase() === 'github.com' ? '' : `${host.toLowerCase()}/`}${owner}/${name}` };
+// Which repository a pull request is opened and looked up on, gh works out from the remotes (an SSH alias it expands
+// itself). With several it takes upstream, or what `gh repo set-default` chose; here it is always origin: in this process's
+// environment only, after what GIT_CONFIG_* already gives Git (Coda passes its credentials that way), origin is recorded as
+// gh's default repository and any other remote's record is blanked, origin last: gh reads a remote's name there only up to its
+// first dot, `origin.mirror` as origin. Nothing is written to the repository's configuration.
+// GH_REPO would come before the remotes, and GH_HOST drops the remotes of other hosts (origin's too), so both go. Coda's gh
+// chooses the account by the same record.
+function originEnv(base) {
+  const { GH_REPO: _repo, GH_HOST: _host, ...out } = base, count = Number(base.GIT_CONFIG_COUNT) || 0;
+  const remotes = [...git('remote').split('\n').filter(name => name !== 'origin'), 'origin'];
+  remotes.forEach((name, i) => Object.assign(out, { [`GIT_CONFIG_KEY_${count + i}`]: `remote.${name}.gh-resolved`, [`GIT_CONFIG_VALUE_${count + i}`]: name === 'origin' ? 'base' : '' }));
+  return { ...out, GIT_CONFIG_COUNT: String(count + remotes.length) };
 }
-// The run's own pull request already made on the repository (a fork's of the same branch name is another's): by this lane into this base.
-function ownPr({ owner, name, repo }, { lane, base }) {
-  const same = (a, b) => a?.toLowerCase() === b.toLowerCase();
-  const found = JSON.parse(ghOwn('pr', 'list', '-R', repo, '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number'))
-    .find(pr => !pr.isCrossRepository && same(pr.headRepositoryOwner?.login, owner) && same(pr.headRepository?.name, name) && pr.headRefName === lane && pr.baseRefName === base);
+const ghOrigin = (...args) => run('gh', args, originEnv(ownEnv));
+// The run's own pull request already made on origin (a fork's of the same branch name is another's): by this lane into this base.
+function ownPr({ lane, base }) {
+  const found = JSON.parse(ghOrigin('pr', 'list', '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,url,number'))
+    .find(pr => !pr.isCrossRepository && pr.headRefName === lane && pr.baseRefName === base);
   return found?.url ?? '';
 }
 
-const target = () => env.BASE || gh('repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name');
+// origin's default branch, asked of Git: with several remotes gh may answer with upstream's.
+const originHead = () => /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(git('ls-remote', '--symref', 'origin', 'HEAD'))?.[1]
+  ?? fail('读不到仓库默认分支：git ls-remote --symref origin HEAD 没有给出 HEAD 指向的分支');
+const target = () => env.BASE || originHead();
 
 // 轮次只属于本运行。计划不能指定归属、冻结提交或绕过解析另选设备。
 const round = roundId => ({ ownerRunId: env.GITHUB_RUN_ID, roundId });
@@ -264,9 +274,9 @@ switch (action) {
     // Self-review and a delivery own the entire PR lifecycle (ghOwn: no thread, so PR observation starts no other workflow).
     // One made by an earlier try of this step and not yet written down is the run's own: it is taken, not made twice.
     if (state.pr && offTarget(state.pr, viewPr(state.pr, 'baseRefName').baseRefName, state.base)) break;
-    const origin = state.pr ? null : originRepo(), open = state.pr || ownPr(origin, state);
+    const open = state.pr || ownPr(state);
     const pr = open ? (ghOwn('pr', 'edit', open, '--body-file', path), open)
-      : ghOwn('pr', 'create', '-R', origin.repo, '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path);
+      : ghOrigin('pr', 'create', '--base', state.base, '--head', state.lane, '--title', state.title, '--body-file', path);
     save({ ...state, pr });
     output('url', pr);
     output('head', state.head);

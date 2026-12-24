@@ -99,7 +99,7 @@ const sandboxHome = directory => join(directory, 'home');
 const enabled = runner => [mcp, candidate(runner.manifest)];
 // A session about to be opened on the layer `unready` chooses.
 const opening = (directory, unready) => new ClaudeSession({ sdk: { getSessionInfo: async () => undefined }, env: { ...KEY }, isolation: 'nocturne',
-  borrowed: { directory, isolated: { suspend() {} }, layer: { ...linux, unready } } });
+  borrowed: { directory, isolated: {}, layer: { ...linux, unready } } });
 const disabled = runner => [mcp, { ...candidate(runner.manifest), status: { enabled: false, state: 'unavailable', reasonCode: 'not-enabled' } }];
 
 // The CLI beside the SDK, for the checks that never run it.
@@ -776,6 +776,9 @@ async function model(t) {
     let raw = ''; for await (const chunk of request) raw += chunk;
     if (!request.url.startsWith('/v1/messages') || request.url.includes('count_tokens')) return response.end('{}');
     const payload = JSON.parse(raw), titling = JSON.stringify(payload.system ?? '').includes('title');
+    // Claude Code asks a model it is moved to one token before it takes it.
+    if (!payload.stream) return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'msg', type: 'message', role: 'assistant',
+      model: payload.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
     if (!titling) requests.push(payload);
     const answer = titling ? JSON.stringify({ title: 'Synthetic title' }) : 'DONE_' + requests.length;
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -809,7 +812,7 @@ async function controller(t, broken) {
 }
 
 // Sessions borrowed in `directory`, through the CLI of the SDK itself: `start` one the project machine gives the workspace `given`.
-async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'] }) {
+async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'], now }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const env = { PATH: process.env.PATH, HOME: directory, CODA_PLUGIN_STATE: directory, DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: url, CODA_MCP_RETRY_BUDGET_MS: budget, ...KEY };
   const layout = await privateLayout(env, directory);
@@ -817,8 +820,8 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
   const quiet = new Writable({ write(chunk, encoding, done) { done(); } });
   const start = given => {
     const titles = [];
-    const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne',
-      borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
+    const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne', now,
+      borrowed: { directory, server, isolated: { signal: new AbortController().signal },
         initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given } } } }),
         layer: { ...linux, unready: (signal, binding) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory }),
           spawn: (launch, onRunning, manifest, sha256, execRead) => lendProcess(launch, { ...linux, manifest, callback: 'http://127.0.0.1:9/callback',
@@ -826,12 +829,10 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
     session.client = { notify: async (method, { update }) => { if (update?.sessionUpdate === 'session_info_update') titles.push(update.title); } };
     t.after(() => session.close());
     const open = resume => session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: names } } }, resume);
-    const say = async text => {
-      const answer = await session.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text }] });
-      while (session.phase !== 'sleeping') await delay(20, undefined, { signal: t.signal });
-      return answer.stopReason;
-    };
-    return { session, titles, open, say };
+    const say = async text => (await session.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text }] })).stopReason;
+    // Its Claude Code exits while nothing runs, and with it the runner's run.
+    const exits = async () => { session.query.close(); while (session.phase !== 'sleeping') await delay(20, undefined, { signal: t.signal }); };
+    return { session, titles, open, say, exits };
   };
   return { sdk, start };
 }
@@ -862,7 +863,45 @@ test('a session on a runner with `exec-read` is run with rg\'s rule', { timeout:
   assert.equal(descriptor.exec.rules.at(-1).action, 'provider-read');
 });
 
-test('a session in the Linux sandbox: resumed each turn and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {
+test('a run in the Linux sandbox past an hour is another before the next turn, going on as the session is set, but not while a task goes on', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const runner = await fakeRunner({ root }), endpoint = await model(t), server = await controller(t);
+  let minutes = 0;
+  const { start } = await borrowing(t, { directory, runner, server, url: endpoint.url, now: () => minutes * 60_000 });
+  const { session, open, say } = start(root), { sessionId } = await open();
+  const runs = () => runner.calls('run');
+  assert.equal(await say('hello first turn'), 'end_turn');
+  await session.configure('mode', 'plan');
+  const before = endpoint.requests.at(-1).model;
+  await session.configure('model', session.models.find(({ id }) => id !== session.current.model).id);
+  minutes = 60;
+  assert.equal(await say('hello within the hour'), 'end_turn');
+  const chosen = endpoint.requests.at(-1).model;
+  assert.notEqual(chosen, before);
+  minutes = 61;
+  session.waits.started({ task_id: 'bg', task_type: 'local_bash', is_backgrounded: true });
+  assert.equal(await say('hello beside a task'), 'end_turn');
+  assert.equal((await runs()).length, 1);
+  session.waits.ended('bg', 'completed');
+  session.waits.settled();
+  assert.equal(await say('hello past the hour'), 'end_turn');
+  const [, renewed, ...more] = await runs();
+  assert.deepEqual(more, []);
+  assert.ok(renewed.descriptor.harness.argv.includes(`--resume=${sessionId}`));
+  const { model: ran, messages } = endpoint.requests.at(-1);
+  assert.equal(ran, chosen);
+  assert.equal(session.current.mode, 'plan');
+  assert.match(renewed.descriptor.harness.argv.join(' '), /--permission-mode[ =]plan/);
+  for (const text of ['hello first turn', 'hello within the hour', 'hello beside a task']) assert.ok(JSON.stringify(messages).includes(text), text);
+  // Its hour runs from its own start.
+  minutes = 121;
+  assert.equal(await say('hello again'), 'end_turn');
+  assert.equal((await runs()).length, 2);
+  assert.equal(renewed.descriptor.limits.timeout, '4h');
+});
+
+test('a session in the Linux sandbox: one run for its turns, resumed once that has exited and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {
   const directory = await scratch(), root = join(await scratch(), 'repo'), moved = join(await scratch(), 'elsewhere');
   await mkdir(root);
   const runner = await fakeRunner({ root }), endpoint = await model(t), server = await controller(t);
@@ -876,6 +915,9 @@ test('a session in the Linux sandbox: resumed each turn and once reopened, by it
   assert.deepEqual(first.titles, ['Synthetic title']);
   assert.deepEqual(await saved(sessionId), { ...nocturne, cwd: root, hasHistory: true, title: 'Synthetic title' });
   assert.equal(await first.say('hello second turn'), 'end_turn');
+  assert.equal((await runner.calls('run')).length, 1);
+  await first.exits();
+  assert.equal(await first.say('hello after its exit'), 'end_turn');
   await first.session.close();
   const runs = await runner.calls('run');
   assert.deepEqual(runs.map(run => run.session), [directory, directory]);
@@ -895,7 +937,7 @@ test('a session in the Linux sandbox: resumed each turn and once reopened, by it
   assert.equal(await again.say('hello third turn'), 'end_turn');
   assert.deepEqual(again.titles, ['Synthetic title']);
   const { messages } = endpoint.requests.at(-1);
-  for (const text of ['hello first turn', 'hello second turn', 'hello third turn']) assert.ok(JSON.stringify(messages).includes(text), text);
+  for (const text of ['hello first turn', 'hello second turn', 'hello after its exit', 'hello third turn']) assert.ok(JSON.stringify(messages).includes(text), text);
   await again.session.close();
   // The history was read here: the runner was asked to check and run alone.
   assert.deepEqual([...new Set((await runner.calls()).map(call => call.command))].sort(), ['check', 'run']);

@@ -12,6 +12,8 @@ import * as main from '../../../plugins/remote-browser/main.mjs';
 import { load } from '../../helpers/lifecycle.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
+import { friendOf } from './fake.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 export const candidates = process.platform === 'darwin' ? [MAC].filter(file => existsSync(file)) : located(CANDIDATES);
@@ -42,8 +44,10 @@ const bridge = platform => `<script>(() => {
 })()</script>`;
 
 const alive = child => child.exitCode === null && child.signalCode === null;
+// 这台机器上带资料目录的进程的命令行。整机的列表可能超过 1 MiB 的默认上限。
+export const browsers = () => execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(line => line.includes('--user-data-dir='));
 // 还在用资料目录 `dir` 的进程。只比目录名：snap 版的资料在另一处，名字里也带着它。
-const using = dir => execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').filter(line => line.includes('--user-data-dir=') && line.includes(basename(dir)));
+const using = dir => browsers().filter(line => line.includes(basename(dir)));
 // 等它们自己退；到时候还不退的结束掉，再说出来。主进程被结束后，Chrome 的辅助进程要晚一点才退，也等到。
 const exited = async (what, children, dir) => {
   try { await until(what, () => !children.some(alive)); } finally {
@@ -66,23 +70,29 @@ export async function open(options) {
 }
 async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo) {
   const remove = path => undo.push(() => rmSync(path, { recursive: true, force: true, maxRetries: 5 }));
-  const dir = mkdtempSync(join(tmpdir(), 'remote-browser-view-')), snapName = `coda-${basename(dir)}`, children = [];
+  const dir = mkdtempSync(join(tmpdir(), 'remote-browser-view-')), snapName = `coda-${basename(dir)}`, children = [], leftovers = [];
   remove(dir);
   remove(join(homedir(), 'snap/chromium/common', snapName));
-  let plugin, service, offline = false, closing = false, server;
+  let plugin, service, incoming, ended, offline = false, closing = false, barrier = null, server;
   const coda = {
     views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
-    serve: async (id, handler) => { service = handler; },
+    serve: async (id, handler) => { service = handler; }, stream: async (kind, name, handler, more) => { incoming = handler; ({ ended } = more); },
     async spawn(command, args, { env } = {}) {
       if (closing) throw new Error('联调台在关');
-      const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe' });
+      // 开新的那一刻，还有没有旧的进程在。
+      const starting = command === 'sh' || args.includes('sh');
+      if (starting) leftovers.push(...using(dir));
+      // 与宿主一样，每个进程自成一组。
+      const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: 'pipe', detached: true });
       if (['sh', 'systemd-run'].includes(command)) children.push(child);
-      return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal),
+      const started = { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, kill: signal => child.kill(signal),
         // 按进程退出算：Mac 版 Chrome 带起的更新程序会一直拿着错误输出，等不到它关。
         exited: new Promise((resolve, reject) => { child.once('exit', (code, signal) => { child.stderr.unref(); resolve({ code, signal }); }); child.once('error', reject); }) };
+      if (starting) await barrier;
+      return started;
     },
   };
-  const streams = new Set();
+  const streams = new Set(), stopped = new Set();
   // 服务的一次请求：谁发的写在路径里。
   const serve = async (request, response, as, path) => {
     if (offline) return request.socket.destroy();
@@ -91,8 +101,10 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
     streams.add(response);
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const caller = as === 'local' ? { local: true } : { device: as, role: 'client', name: decodeURIComponent(as) };
-    const answer = await service(new Request(`http://service${path}`, { method: request.method, ...(request.method === 'POST' ? { body: Buffer.concat(chunks) } : {}) }), { caller, signal: gone.signal });
+    // `friend-a` 是好友 a，走给好友的入口；停止分享以后，宿主先拒绝。
+    const [, who] = as.match(/^friend-(.)$/) ?? [], caller = who ? friendOf(who) : as === 'local' ? { local: true } : { device: as, role: 'client', name: decodeURIComponent(as) };
+    if (who && stopped.has(who)) return response.writeHead(403, { 'access-control-allow-origin': '*' }).end(JSON.stringify({ error: { code: 'forbidden', message: '没有授权或已停止' } }));
+    const answer = await (who ? incoming : service)(new Request(`http://service${path}`, { method: request.method, ...(request.method === 'POST' ? { body: Buffer.concat(chunks) } : {}) }), { caller, signal: gone.signal });
     response.writeHead(answer.status, { ...Object.fromEntries(answer.headers), 'access-control-allow-origin': '*' });
     if (answer.body) Readable.fromWeb(answer.body).on('error', () => {}).pipe(response); else response.end();
   };
@@ -127,6 +139,13 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   return {
     base,
     set offline(value) { offline = value; if (value) for (const each of streams) each.destroy(); },
+    dir, leftovers, stopped,
+    processes: () => using(dir),
+    // 进程起来了，受控端要等到这个 Promise 完成才知道：卡在启动到一半。
+    set barrier(value) { barrier = value; },
+    ended: rootAuthor => ended({ rootAuthor, record: { kind: 'remote-browser/browser@1', id: 'x' } }),
+    // 照 `Remote` 的样子，给 fake.mjs 的 `client` 用。
+    remote: { handle: (request, context, from) => (from === friend ? incoming : service)(request, context) },
     kill: () => children.at(-1).kill('SIGKILL'),
     service: (path, body, caller = { local: true }) => service(new Request(`http://service${path}`, { method: 'POST', body: JSON.stringify(body) }), { caller }).then(answer => answer.json()),
     // 像 iPhone（`ios`）或 Mac 那样打开视图。
@@ -184,6 +203,9 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
       await ask('Page.bringToFront');
       await ask('Emulation.setFocusEmulationEnabled', { enabled: true });
       await ask('Page.navigate', { url: `${base}/as/${as}/view?platform=${platform}` });
+      // 导航有了回应，文档未必载完：等界面脚本跑过再交出去。正在换页时求值会失败，接着等。
+      await until(`视图「${as}」载入`, () => self.run('document.readyState === "complete" && !!document.getElementById("over")')
+        .catch(error => { if (!/context|navigated/i.test(error.message)) throw error; }));
       return self;
     },
   };

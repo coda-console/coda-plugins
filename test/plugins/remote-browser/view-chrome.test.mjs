@@ -2,6 +2,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { open, skip, sleep, until } from './stage.mjs';
+import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 
 if (skip) console.log(`跳过视图的真浏览器测试：${skip}`);
 const box = (id, top, rest = '') => `id=${id} style="position:absolute;left:20px;top:${top}px;width:200px;height:40px;${rest}"`;
@@ -216,16 +217,22 @@ test('下拉框、弹窗、新窗口、选文件、下载', { skip }, async () =
   await page.close();
 });
 
-test('断线自己重连，网页还在；被接管停下，点了才拿回来', { skip }, async () => {
+test('断线自己重连，网页还在，头一张画面解不开也接着画；被接管停下，点了才拿回来', { skip }, async () => {
   const page = await phone({ as: '我的 iPhone' });
   await loaded(page, '/second', '第二页');
   stage.offline = true;
   await page.until('正在重连', 'document.getElementById("over").textContent.includes("正在重新连接")');
   await sleep(700);
+  await page.run(`(() => { const decode = createImageBitmap; window.decoded = -1; window.createImageBitmap = async blob => { if (!++window.decoded) throw new Error("坏图"); return decode(blob); };
+    const { prototype } = CanvasRenderingContext2D, { drawImage } = prototype; window.painted = false; prototype.drawImage = function (...given) { drawImage.apply(this, given); window.painted = true; }; })()`);
   stage.offline = false;
   await page.run('dispatchEvent(new Event("online"))');
   await page.until('重新连上', 'document.getElementById("over").hidden');
   await page.titled('第二页');
+  // 新的连接画出过一张，才收点按。
+  await page.until('画出下一张', 'window.painted');
+  await page.inPage(100, 100);
+  await page.titled('选好');
   const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
   await page.until('被接管', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
   await sleep(800);
@@ -440,7 +447,7 @@ test('页面一开始是隐藏的：头一次看得见算用户打开，可以�
   const other = await phone({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
   await show(true);
   await other.until('被接管', 'document.getElementById("over").textContent.includes("已被「我的 iPhone」接管")');
-  await page.until('连上', '!document.getElementById("where").disabled');
+  await page.until('连上', "document.querySelector('#where[aria-label]:enabled') !== null");
   await show(false);
   await other.press('重新连接');
   await other.until('拿回去', 'document.getElementById("over").hidden');
@@ -448,5 +455,23 @@ test('页面一开始是隐藏的：头一次看得见算用户打开，可以�
   await page.until('说是谁', 'document.getElementById("over").textContent.includes("已被「Mac」接管")');
   assert.equal(await other.over(), '');
   await other.close();
+  await page.close();
+});
+
+test('画面流一直开不了：几秒后盖住旧画面写明原因，点「重试」恢复', { skip }, async t => {
+  const send = Cdp.prototype.send;
+  let refusing = false;
+  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
+    return refusing && method === 'Page.startScreencast' ? Promise.reject(new Error(`${method}：Not attached to an active page`)) : send.call(this, method, ...rest);
+  });
+  refusing = true;
+  const page = await phone();
+  await page.until('写出原因', 'document.getElementById("over").textContent.includes("画面没出来")', 9000);
+  assert.match(await page.over(), /^画面没出来浏览器一直没开始传画面（.*Not attached to an active page）重试$/);
+  refusing = false;
+  await page.press('重试');
+  await page.until('恢复', 'document.getElementById("over").hidden');
+  await loaded(page, '/', '首页');
+  assert.equal(await page.over(), '');
   await page.close();
 });
