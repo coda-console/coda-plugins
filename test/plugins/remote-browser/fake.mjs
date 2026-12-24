@@ -1,6 +1,7 @@
 // 假的 Chrome：CDP 管道的对端。`answers` 按方法给回答（值或函数），没写的回 {}；写成 null 的不应答。
 import { PassThrough } from 'node:stream';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
+import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
 import { decoder } from '../../../plugins/remote-browser/lib/wire.mjs';
 
 export const tick = async (times = 20) => { for (let i = 0; i < times; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -55,22 +56,28 @@ export class FakeChrome {
 
 export const VIEWPORT = { width: 390, height: 844, dpr: 3, mobile: true };
 export const LOCAL = { local: true }, PHONE = { device: 'd-1', role: 'client', name: '我的 iPhone' };
+// 宿主核过的好友：`who` 是哪个人（一位十六进制），`machine` 是 TA 从哪台机器来；`via` 是同空间另一台转来的。
+export const author = who => `ed25519:${who.repeat(64)}`;
+export function friendOf(who, { machine = '1', via } = {}) {
+  const peer = { author: author(who), rootAuthor: author(who), machine: author(machine), bindingAuthor: author(who), channel: 'link:x', scope: 'coda-space/s' };
+  return via ? { machine: via, delegatedFriend: { ...peer, viaMachine: via } } : { friend: peer };
+}
 
 // 照页面的用法经处理函数走一遍；`remote` 是被测的，`caller` 是发请求的设备。
-// `acks`：像真的页面那样，每显示一帧就确认。
-export function client(remote, caller = LOCAL, { acks = false } = {}) {
+// 好友走给好友的入口，别人走机主的。`acks`：像真的页面那样，每显示一帧就确认。
+export function client(remote, caller = LOCAL, { acks = false, from = caller.friend || caller.delegatedFriend ? friend : undefined } = {}) {
   let last = Promise.resolve();
   const gone = new AbortController(), read = [];
   const ask = async (path, body, { method = 'POST', as = caller, signal = gone.signal } = {}) => {
-    const response = await remote.handle(new Request(`http://service${path}`, { method, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }), { caller: as, signal });
+    const response = await remote.handle(new Request(`http://service${path}`, { method, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }), { caller: as, signal }, from);
     return { status: response.status, response, body: response.status === 204 || method === 'GET' && response.ok ? null : await response.json() };
   };
   const self = {
     ask, read, ended: false,
     events: type => read.filter(each => each.event?.type === type).map(each => each.event),
     frames: () => read.filter(each => each.type === 2),
-    async connect(viewport = VIEWPORT, { quality, zone } = {}) {
-      const answer = await ask('/connect', { viewport, quality, zone });
+    async connect(viewport = VIEWPORT, { quality, zone, auto, page } = {}) {
+      const answer = await ask('/connect', { viewport, quality, zone, auto, page });
       self.session = answer.body.session;
       return answer;
     },

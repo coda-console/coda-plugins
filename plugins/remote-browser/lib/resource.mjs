@@ -1,4 +1,4 @@
-export const RESOURCE = 'coda/resource@1', KEY = 'remote-browser';
+export const RESOURCE = 'coda/resource@1', KEY = 'remote-browser', BROWSER = 'remote-browser/browser@1';
 
 const span = ms => { const minutes = Math.max(1, Math.round(ms / 60_000)); return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时`; };
 
