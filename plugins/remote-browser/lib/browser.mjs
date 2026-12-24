@@ -38,7 +38,11 @@ export class Browser {
     this.#restoring = true;
     for (const url of urls.slice(1)) ids.push((await this.#cdp.send('Target.createTarget', { url, background: true })).targetId);
     this.#restoring = false;
-    if (active > 0 && ids[active]) this.switchTab(ids[active]);
+    if (active > 0 && ids[active]) {
+      // 接上了才算打开：一连上就能让它打开网页。等的时候它关了，就留在第一页。
+      await this.#tabs.get(ids[active])?.attached;
+      if (this.#tabs.get(ids[active])?.session) this.switchTab(ids[active]);
+    }
   }
 
   // 关闭前各标签页的网址，下次打开用。

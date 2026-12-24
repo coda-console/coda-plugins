@@ -3,6 +3,8 @@
 export const WORLD = 'coda-remote-browser', BINDING = 'codaRemoteBrowserTell';
 
 function world(binding) {
+  // 刚附着就换网页时，脚本会比绑定先到新文档：这时什么也不装，等补跑的那次。
+  if (!globalThis[binding]) return;
   // 同源的新窗口会沿用初始空白页的全局对象，所以按文档认，监听也都挂在文档上。
   if (globalThis.codaDocument === document) return;
   globalThis.codaDocument = document;

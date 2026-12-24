@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { client, LOCAL, PHONE, VIEWPORT } from './fake.mjs';
 
@@ -369,6 +370,27 @@ test('没有手机视口声明的网页缩着显示：点按、双指放大后�
   await sleep(400);
   await tapAt(page, 200, 300);
   await near(Math.round(200 / k), Math.round(300 / k), 5 / k);
+});
+
+// 网页进程忙时，刚附着的标签页马上换网页，绑定会排到新文档的脚本后面：这里固定成这个先后。
+test('一连上就打开网页，绑定比脚本晚到新文档：标题与焦点照样说', { skip }, async t => {
+  const { send } = Cdp.prototype, late = [];
+  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
+    if (method === 'Runtime.addBinding') return new Promise(resolve => late.push(() => resolve(send.call(this, method, ...rest))));
+    if (method === 'Page.createIsolatedWorld') for (const each of late.splice(0)) each();
+    return send.call(this, method, ...rest);
+  });
+  const page = client(remote, LOCAL, { acks: true });
+  await page.connect();
+  await page.act({ action: 'clear' });
+  await page.connect();
+  await page.view();
+  await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}/` });
+  await titled(page, '首页');
+  await until('载入', () => page.events('page').at(-1).loading === false);
+  await sleep(300);
+  await tap(page, 80);
+  await until('焦点', () => page.events('focus').at(-1)?.input === 'email');
 });
 
 test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {

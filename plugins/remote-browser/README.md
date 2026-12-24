@@ -88,7 +88,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。依次试：设置里填的�
 
 ### `POST /connect`
 
-`{ viewport: { width, height, dpr, mobile }, quality?, page?, auto?, zone? }` → `{ session, tabs, active, url, title }`。`width`、`height` 是 100–4096 的整数（CSS 像素）；`quality` 是 `auto`（默认）、`smooth`、`sharp`；`zone` 是这台设备的时区（IANA 名，如 `Asia/Shanghai`），只在这次要开浏览器时用，没带或不认识就用机器自己的，不报错。浏览器没开就先开，要等一两秒。15 秒内没有读 `/view` 当作断开。`session` 只认发起连接的那台设备，断开就作废，重连再调 `/connect`。
+`{ viewport: { width, height, dpr, mobile }, quality?, page?, auto?, zone? }` → `{ session, tabs, active, url, title }`（能打开网页了才回答）。`width`、`height` 是 100–4096 的整数（CSS 像素）；`quality` 是 `auto`（默认）、`smooth`、`sharp`；`zone` 是这台设备的时区（IANA 名，如 `Asia/Shanghai`），只在这次要开浏览器时用，没带或不认识就用机器自己的，不报错。浏览器没开就先开，要等一两秒。15 秒内没有读 `/view` 当作断开。`session` 只认发起连接的那台设备，断开就作废，重连再调 `/connect`。
 
 有别的连接在用时直接接管。自动重连的带 `auto: true`：那时不接管，回 409 `taken` 与 `by`（谁在用），对方不受影响；没人在用照常连上。`page` 是这个页面自己取的一串字，受控端还没发觉断线时，靠它认出占着的是这个页面自己上一次的连接。
 

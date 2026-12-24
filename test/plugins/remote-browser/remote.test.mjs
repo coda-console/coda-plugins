@@ -153,6 +153,30 @@ test('断开后计时：回来还在原处，到点正常关闭，再连重新�
   assert.equal(body.active, 't2');
 });
 
+test('重开时停在后面的标签页：它接上了才算连上，马上能打开网页', async t => {
+  const { remote, chromes } = setup(t, { saved: { urls: ['https://a.example/', 'https://b.example/'], active: 1 }, answers: { 'Target.attachToTarget': ({ targetId }) => targetId === 't2' ? null : { sessionId: `s-${targetId}` } } });
+  const page = client(remote), connecting = page.connect(), connected = t.mock.fn();
+  connecting.then(connected);
+  await tick();
+  assert.equal(connected.mock.callCount(), 0);
+  chromes[0].reply('Target.attachToTarget', { sessionId: 's-t2' });
+  await connecting;
+  assert.equal((await page.act({ action: 'goto', url: 'https://c.example/' })).status, 200);
+  assert.deepEqual(chromes[0].of('Page.navigate').map(each => [each.session, each.params.url]), [['s-t1', 'https://a.example/'], ['s-t2', 'https://c.example/']]);
+});
+
+test('重开时停在后面的标签页，还没接上就关了：照常连上，停在能用的那一页', async t => {
+  const { remote, chromes } = setup(t, { saved: { urls: ['https://a.example/', 'https://b.example/'], active: 1 }, answers: { 'Target.attachToTarget': ({ targetId }) => targetId === 't2' ? null : { sessionId: `s-${targetId}` } } });
+  const page = client(remote), connecting = page.connect();
+  await tick();
+  chromes[0].emit('Target.targetDestroyed', { targetId: 't2' });
+  chromes[0].reply('Target.attachToTarget', undefined, { message: 'No target with given id found' });
+  const { status, body } = await connecting;
+  assert.deepEqual([status, body.active, body.tabs?.map(tab => tab.id)], [200, 't1', ['t1']]);
+  assert.equal((await page.act({ action: 'goto', url: 'https://c.example/' })).status, 200);
+  assert.deepEqual(chromes[0].of('Page.navigate').at(-1), { method: 'Page.navigate', params: { url: 'https://c.example/' }, session: 's-t1' });
+});
+
 test('0 分钟：断开就关；连上却没来读画面的也算断开', async t => {
   const { remote, chromes } = setup(t, { idle: 0 }), page = client(remote);
   await page.connect();

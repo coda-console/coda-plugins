@@ -38,7 +38,7 @@ export class FakeChrome {
     return {};
   }
   // 不应答的那一次，现在答。
-  reply(method, result) { this.#write({ ...this.#owed.get(method), result }); }
+  reply(method, result, error) { this.#write({ ...this.#owed.get(method), result, error }); }
   page(url) {
     const targetId = `t${++this.#tabs}`;
     this.emit('Target.targetCreated', { targetInfo: { targetId, type: 'page', url, title: url } });

@@ -29,7 +29,8 @@ const PAGES = {
 let stage;
 before(async () => { if (!skip) stage = await open({ pages: PAGES }); });
 after(() => stage?.close());
-const phone = async options => { const page = await stage.view(options); await page.until('连上', 'document.getElementById("over")?.hidden'); return page; };
+// 标签页数是受控端说了才有的；遮罩在页面脚本跑起来之前就是隐藏的，不能当作连上。
+const phone = async options => { const page = await stage.view(options); await page.until('连上', 'document.getElementById("count")?.textContent'); return page; };
 // 第一张画面画出来之前不收点按；画布没画过时宽 300。
 const loaded = async (page, path, title) => { await page.goto(path); await page.titled(title); await page.until('画出来', 'document.getElementById("picture").width !== 300'); await sleep(300); };
 
