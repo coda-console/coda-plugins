@@ -25,17 +25,25 @@ test('browser.html 是源码拼出来的那一份', async () => {
   assert.equal(readFileSync(new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url), 'utf8'), await build(), '跑 node plugins/remote-browser/view/build.mjs');
 });
 
-test('解码：怎么切都一样', () => {
+test('解码：怎么切都一样', async () => {
   const jpeg = Buffer.from(Array.from({ length: 3000 }, (_, i) => i % 256)), bytes = Buffer.concat([heartbeat(), event({ type: 'taken', by: '我的 iPhone' }), frame({ number: 70_000, still: true, first: 0, input: 0, browser: 0, quality: 85, scale: 'full', jpeg }), frame({ number: 70_001, still: false, first: 298, input: 300, browser: 700, quality: 45, scale: 0.75, jpeg: Buffer.from('x') })]);
   for (const size of [1, 3, 7, 1024, bytes.length]) {
     const take = decoder(), read = [];
     for (let at = 0; at < bytes.length; at += size) read.push(...take(new Uint8Array(bytes.subarray(at, at + size))));
     assert.deepEqual(read.map(each => each.type), [0, 1, 2, 2]);
     assert.equal(read[1].event.by, '我的 iPhone');
-    assert.deepEqual([read[2].number, read[2].still, Buffer.compare(Buffer.from(read[2].jpeg), jpeg)], [70_000, true, 0]);
+    assert.deepEqual([read[2].number, read[2].still, Buffer.compare(Buffer.from(await read[2].jpeg.arrayBuffer()), jpeg)], [70_000, true, 0]);
     const { type, jpeg: small, ...rest } = read[3];
-    assert.deepEqual([small.length, rest], [1, { number: 70_001, still: false, first: 298, input: 300, browser: 700, quality: 45, scale: 0.75 }]);
+    assert.deepEqual([small.size, rest], [1, { number: 70_001, still: false, first: 298, input: 300, browser: 700, quality: 45, scale: 0.75, size: 1 }]);
   }
+});
+
+test('分几段来的画面：收齐才给；没收齐就来了别的，前面几段不要，也不混进后来的', async () => {
+  const take = decoder();
+  const come = async (number, text, rest, more) => { const [{ jpeg, size }] = take(new Uint8Array(frame({ number, still: true, rest, more, first: 0, input: 0, browser: 0, quality: 85, scale: 'full', jpeg: Buffer.from(text) }))); return [size, jpeg && await jpeg.text()]; };
+  assert.deepEqual([await come(1, '甲', false, true), await come(2, '乙', true, true), await come(3, '丙丁', true, false)], [[3, null], [3, null], [6, '甲乙丙丁']]);
+  assert.deepEqual([await come(4, '旧', false, true), await come(5, '新', false, false)], [[3, null], [3, '新']]);
+  assert.deepEqual([await come(6, '旧', false, true), await come(7, '又', false, true), await come(8, '一张', true, false)], [[3, null], [3, null], [6, '又一张']]);
 });
 
 // —— 输入与回执 ——
@@ -224,6 +232,27 @@ test('回执：画出一帧就说，同时一个在途，期间的合成最新�
   assert.equal(gone, 1);
 });
 
+test('回执：头一次有了回答，马上带着量到的往返再说一次，之后不多说', async t => {
+  timers(t);
+  const sent = [], receipts = new Receipts({ async send(receipt) { sent.push(receipt); await new Promise(resolve => setTimeout(resolve, 30)); }, gone() {}, clock: () => Date.now() });
+  receipts.start();
+  receipts.got(1, Date.now());
+  receipts.done(1);
+  for (let i = 0; i < 5; i++) { t.mock.timers.tick(30); await settle(); }
+  assert.deepEqual(sent.map(({ frame, got, trip }) => [frame, got, trip]), [[1, [[1, 0]], undefined], [1, [], 30]]);
+});
+
+test('回执：带着往返的没送到，或宿主说机器离线，都再说到送到为止；期间量到更新的就用新的', async t => {
+  timers(t);
+  const sent = [], fails = [null, new TypeError('Failed to fetch'), failure('offline')];
+  const receipts = new Receipts({ async send(receipt) { sent.push(receipt); await new Promise(resolve => setTimeout(resolve, 30)); const problem = fails.shift(); if (problem) throw problem; }, gone() {}, clock: () => Date.now() });
+  receipts.start();
+  receipts.got(1, Date.now());
+  receipts.done(1);
+  for (let i = 0; i < 100; i++) { if (sent.length === 3) receipts.measured(20); t.mock.timers.tick(10); await settle(); }
+  assert.deepEqual(sent.map(({ trip }) => trip), [undefined, 30, 30, 20]);
+});
+
 test('实时数字：操作到画面用页面自己的时钟，按画面带回的输入序号对上；弹窗等人答的不算', () => {
   let now = 1000;
   const meter = new Meter(() => now), at = ms => { now = ms; };
@@ -339,7 +368,8 @@ test('解码时被顶掉的、解不开的那几张带着的操作，由画出�
   waiting.shift()();
   await settle();
   assert.deepEqual(told.slice(2), [[7, { local: 10, operations: [30, 30, 30] }]]);
-  assert.deepEqual(sent, [[5, [], []], [6, [], []]]);
+  // 头一次有了回答，多说的那一次只为带上往返。
+  assert.deepEqual(sent, [[5, [], []], [5, [], []], [6, [], []]]);
 });
 
 test('坐标：一比一；电脑版缩到屏幕宽；出了画面按在边上', () => {

@@ -44,7 +44,18 @@ const opened = async (t, options) => {
   const env = setup(t, options), page = client(env.remote, options?.as);
   await page.connect();
   await page.view();
+  // 开画面流，Chrome 马上给一张；`blank`：不给。
+  if (!options?.blank) env.chromes[0].frame('开始'.padEnd(5000, '.'));
+  await tick();
   return { ...env, page, chrome: env.chromes[0] };
+};
+// 页面收到了发过的：线路很快，清晰图也给了，画质换到动着时用的。
+const settled = async (t, page) => {
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  t.mock.timers.tick(1);
+  await tick();
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  await tick();
 };
 
 test('只收机主与同空间的客户端', async t => {
@@ -144,7 +155,7 @@ test('改视口：改一次说一次；旧视口的帧不给', async t => {
   await tick();
   const jpegs = page.frames().map(each => Buffer.from(each.jpeg).toString());
   assert.deepEqual([jpegs.includes('旧'), jpegs.includes('新')], [false, true]);
-  assert.equal(chrome.of('Page.screencastFrameAck').length, 2);
+  assert.equal(chrome.of('Page.screencastFrameAck').length, 3);
 });
 
 test('断开后计时：回来还在原处，到点正常关闭，再连重新打开各标签页', async t => {
@@ -309,7 +320,7 @@ test('离前面太远的不收，也说清没收；前面的到了，再发来�
 
 test('画面带上的操作：拍的时候已经做完的才算；滚轮应答以后，网页还要再过一会儿才画上', async t => {
   const { page, chrome } = await opened(t), marks = () => page.frames().at(-1);
-  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  await settled(t, page);
   const come = async (name, taken) => { chrome.frame(name, undefined, undefined, taken); await tick(); await page.ack(marks().number); };
   await page.input([{ type: 'text', text: '甲' }]);
   await tick();
@@ -345,22 +356,22 @@ test('不对的那批整批不做，后面的也不跳过去做；回执只认�
 test('回执里的样本超限或不对：只丢样本，帧到了照样算数', async t => {
   const { page, chrome } = await opened(t), lines = [];
   t.mock.method(console, 'error', line => lines.push(line));
-  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  await settled(t, page);
   for (const [i, more] of [{ operations: Array(501).fill(9) }, { operations: [9, 'x'] }, { operations: 9, local: undefined }, { operations: [7], local: [-1] }].entries()) {
     await page.input([{ type: 'text', text: '字' }]);
     await tick();
     // 一帧大到路上只放得下它：下一帧发得出来，就是这次回执收下了。
-    chrome.frame(`${i}`.repeat(300_000));
+    chrome.frame(`${i}`.repeat(100_000));
     await tick();
     const { number } = page.frames().at(-1);
-    chrome.frame(`${i}后`.repeat(100_000));
+    chrome.frame(`${i}后`.repeat(25_000));
     await tick();
     assert.equal(page.frames().at(-1).number, number);
-    t.mock.timers.tick(100);
+    t.mock.timers.tick(40);
     assert.equal((await page.ack(number, more)).status, 204);
     await tick();
     assert.equal(page.frames().at(-1).number, number + 1);
-    t.mock.timers.tick(100);
+    t.mock.timers.tick(40);
     await page.ack(number + 1);
   }
   page.leave();
@@ -377,7 +388,11 @@ test('连接结束在日志写一行数字：字段齐全，没有网址、标�
     await page.connect({ width: 1600, height: 1000, dpr: 2, mobile: false });
     await page.view();
     const [chrome] = chromes;
+    chrome.frame('开始'.padEnd(5000, '.'));
+    await tick();
     await page.ack(1, { trip: 12 });
+    t.mock.timers.tick(1);
+    await tick();
     await page.act({ action: 'goto', url: 'https://secret.example/path' });
     chrome.emit('Page.frameStartedLoading', { frameId: 't1' }, 's-t1');
     await tick();
@@ -406,7 +421,7 @@ test('连接结束在日志写一行数字：字段齐全，没有网址、标�
     assert.deepEqual(rest, { event: 'remote-browser.session', end: 'left', width: 1600, height: 1000, dpr: 2, device: 'mac', quality: 'auto',
       operation: { p50: 41, p95: 43 }, trip: { p50: 12, p95: 13 }, browser: { p50: 20, p95: 20 }, local: { p50: 6, p95: 6 }, gap: { p50: 40, p95: 40 },
       fps: 25, dropped: 0, levels: rest.levels, stall: rest.stall, load: 800 });
-    assert.deepEqual(Object.keys(rest.levels).sort(), ['60@1', '85@full']);
+    assert.deepEqual(Object.keys(rest.levels).sort(), ['30@0.5', '60@1', '85@full']);
   });
 });
 
@@ -526,7 +541,7 @@ test('网页开的窗口直接切过去，关了回到原来那页；最后一�
 
 // 开始传画面先不应答，由用例决定拒绝还是答应；清晰图也不应答，页面收到的只能是画面流的。
 async function refusing(t) {
-  const env = await opened(t, { answers: { 'Page.startScreencast': null, 'Page.captureScreenshot': null } });
+  const env = await opened(t, { answers: { 'Page.startScreencast': null, 'Page.captureScreenshot': null }, blank: true });
   const casts = () => env.chrome.of('Page.startScreencast').map(each => `${each.session} ${each.params.quality}`);
   const answer = async refused => { env.chrome.reply('Page.startScreencast', refused ? undefined : {}, refused ? { message: 'Not attached to an active page' } : undefined); await tick(); };
   const pass = async ms => { t.mock.timers.tick(ms); await tick(); };
@@ -565,10 +580,10 @@ test('画面流还在再试时换档位、切标签页、断开：被取代的�
     await refuse();
     await page.act({ action: 'quality', mode: 'sharp' });
     await pass(1000);
-    assert.deepEqual(casts(), ['s-t1 60', 's-t1 80']);
+    assert.deepEqual(casts(), ['s-t1 30', 's-t1 80']);
     await refuse();
     await pass(200);
-    assert.deepEqual(casts(), ['s-t1 60', 's-t1 80', 's-t1 80']);
+    assert.deepEqual(casts(), ['s-t1 30', 's-t1 80', 's-t1 80']);
   });
   await t.test('切标签页', async t => {
     const { page, casts, pass, happen, refuse } = await refusing(t);
@@ -577,7 +592,7 @@ test('画面流还在再试时换档位、切标签页、断开：被取代的�
     await tick();
     await happen(...navigated);
     await pass(1000);
-    assert.deepEqual(casts(), ['s-t1 60', 's-t2 60']);
+    assert.deepEqual(casts(), ['s-t1 30', 's-t2 30']);
   });
   for (const [when, rejected] of [['等着补试', true], ['还在等应答', false]]) await t.test(`断开（${when}）`, async t => {
     const { page, casts, pass, happen, refuse } = await refusing(t);
@@ -690,13 +705,13 @@ test('界面在好友那边：每个请求都走声明给好友的那条流；�
     };
     const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, clock }), outbox = new Outbox({ send: batch => link.input(batch), gone, trip: ms => receipts.measured(ms), clock });
     const latest = new Latest({
-      async decode({ number, jpeg }) { if (number === bad) { broken.push(number); throw new Error('坏图'); } return { jpeg, close() {} }; },
-      draw({ jpeg }, { number }) { shown.push(Buffer.from(jpeg).toString().replace(/\.+$/, '')); receipts.shown(number, { local: 1, operations: [] }); },
+      async decode({ number, jpeg }) { if (number === bad) { broken.push(number); throw new Error('坏图'); } return { text: await jpeg.text(), close() {} }; },
+      draw({ text }, { number }) { shown.push(text.replace(/\.+$/, '')); receipts.shown(number, { local: 1, operations: [] }); },
       skip: ({ number }) => receipts.done(number),
     });
     const link = new Link({ fetch, base: bases[0], hello: () => ({ viewport: VIEWPORT }), on: { state() {}, event() {}, open() { receipts.start(); outbox.start(); latest.reset(); },
       // 线路每毫秒过 500 字节：一张 200 KB 的要 400 毫秒，路上只放得下它。
-      frame(frame) { wire = Math.max(wire, clock()) + frame.jpeg.length / 500; setTimeout(() => { receipts.got(frame.number, clock()); latest.push(frame); }, wire - clock()); } } });
+      frame(frame) { wire = Math.max(wire, clock()) + frame.size / 500; setTimeout(() => { receipts.got(frame.number, clock()); if (frame.jpeg) latest.push(frame); else receipts.done(frame.number); }, wire - clock()); } } });
     link.start();
     await tick(60);
     t.mock.timers.tick(1);
@@ -727,7 +742,7 @@ test('界面在好友那边：每个请求都走声明给好友的那条流；�
     assert.deepEqual(broken, bad);
     assert.ok(numbers.length > 5 && numbers.length < 30, `画了 ${numbers.length} 帧：${numbers}`);
     assert.ok(numbers.every((each, i) => !i || each > numbers[i - 1]) && numbers.at(-1) >= 80, `${numbers}`);
-    assert.deepEqual([casts[0], casts.at(-1)], [60, 30]);
+    assert.deepEqual([casts[0], casts.at(-1)], [30, 25]);
   });
 });
 

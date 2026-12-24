@@ -35,8 +35,8 @@ const link = new Link({
     frame(frame) {
       const at = performance.now();
       receipts.got(frame.number, at);
-      meter.got(frame.jpeg.length);
-      latest.push({ ...frame, view, at });
+      meter.got(frame.size);
+      if (frame.jpeg) latest.push({ ...frame, view, at }); else receipts.done(frame.number);
     },
   },
 });
@@ -61,7 +61,7 @@ async function turn(body) {
   if (!await act(body)) turning = Math.max(0, turning - 1);
 }
 const latest = new Latest({
-  decode: frame => createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' })),
+  decode: frame => createImageBitmap(frame.jpeg),
   draw(image, frame) {
     const { number, view } = frame;
     const pixels = Math.min(2, Math.max(1, devicePixelRatio)), width = Math.round(view.width * pixels), height = Math.round(view.height * pixels);

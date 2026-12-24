@@ -4,7 +4,7 @@
   "displayName": "远程浏览器",
   "description": "在没有桌面的机器上开一个浏览器，直接看和操作网页",
   "icon": { "symbol": "globe", "color": "blue" },
-  "version": "0.2.2",
+  "version": "0.3.1",
   "coda": { "channels": ["stable", "preview"] },
   "categories": ["机器与资源"],
   "engines": { "node": ">=24", "coda": 104 },

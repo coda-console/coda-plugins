@@ -23,11 +23,13 @@ export class Tally {
   #levels = {}; #sent = 0; #dropped = 0; #bytes = 0; #castAt = 0; #moved = 0; #moving = 0; #waiting = null; #stall = 0;
 
   add(name, ms) { this.#heaps[name].add(ms); }
-  sent({ level, still, bytes }, now) {
-    this.#sent++;
+  // `more`：后面还有几段，整张发完才算一帧。
+  sent({ level, still, bytes, more }, now) {
     this.#bytes += bytes;
-    this.#levels[level] = (this.#levels[level] ?? 0) + 1;
     this.#waiting ??= now;
+    if (more) return;
+    this.#sent++;
+    this.#levels[level] = (this.#levels[level] ?? 0) + 1;
     if (still) return;
     if (now - this.#castAt < PAUSE) { this.#moved++; this.#moving += now - this.#castAt; this.add('gap', now - this.#castAt); }
     this.#castAt = now;
