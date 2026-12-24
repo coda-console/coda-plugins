@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字消息。消息是 `coda/accord@1` 签名的记录，插件把它们投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.7.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.8.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -21,7 +21,7 @@
 - **读**：`read` 带 `accept: ["reference"]` 才给引用片段；不带时，带引用的消息 `parts` 只给一段完整的 `text`（引用已写在里面）。不带引用的消息（含图片、语音等）照旧。
 - **群**：只能当提到。带 `target` 的引用发送回 `unsupported`。收到的引用先按完整格式校验，合格的去掉 `target`，不合格的丢掉；剩下的片段与 `text` 对不上时只给文字。
 - **Agent 代发**（`friend-chat-send`）只有文字。
-- **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊里旧插件收下时只存了文字，升级后那些旧消息仍只有文字，不回填；群里存的是签名原件，升级后读得到原件带的引用（只当提到）。
+- **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊与群里存的都是原件，升级后按新版重新解释：群里读得到原件带的引用（只当提到）；私聊里 0.6.x 收下时只存了文字的旧消息，升到 0.8.0 后下一次同步从 Accord 账本补回原件，引用随之出现，补不回来的仍只有文字（见「本机投影」）。
 
 ## 本机开关：`friend-chat.provideSessions`
 
@@ -48,15 +48,31 @@
 
 - **事件 ID** 由 `post` 调用的 ID 派生（UUID 形状）：插件同一次运行里同一个调用 ID 重来发布同一条，不会多出一条。插件不登记 `resume`：重启时还在进行的 `post` 由宿主记为 `interrupted` 或结果未知（`unknown`），不续跑；若那条当时已经发出，重启后经 Accord 的 watch 同步照样补进历史。
 - **`sentAt`** 是发送方的时间，只用于显示（`createdAt`）。
-- **记录的 `version`** 是签名者自己的时间：离线的好友后来补同步上来的旧消息，`version` 可能比本机刚发的新消息还小，排在列表更后面。所以每次同步都沿 `nextCursor` 翻完全部页（游标重复即停），按「作者 + 事件 ID」跳过已入库的，不按最大 `version` 提前停。翻完后把这轮的新消息按 `sentAt`、`version`、作者、事件 ID 正序入库，离线期间连发（哪怕跨页）的几条按发送先后排。
+- **记录的 `version`** 是签名者自己的时间：离线的好友后来补同步上来的旧消息，`version` 可能比本机刚发的新消息还小，排在列表更后面。所以每次同步都沿 `nextCursor` 翻完全部页（游标重复即停），按「作者 + 事件 ID」跳过已存下原件的，不按最大 `version` 提前停。翻完后把这轮的新消息按 `sentAt`、`version`、作者、事件 ID 正序入库，离线期间连发（哪怕跨页）的几条按发送先后排。
 - **本人另一台设备**（同一空间、同一个个人身份）发出的消息作者是自己：按记录里的 `conv` 反查对方（此刻可对话的好友），照样入库。
 
 ## 本机投影与 `localSeq` 游标
 
-消息存在插件状态目录 `roots/<个人身份的哈希>/<会话的哈希>.json`（目录 0700、文件 0600，临时文件加 rename 原子替换），按个人身份分开。每条消息入库时拿会话内严格递增的 `localSeq`（从 1 起），补进来的旧消息也拿新的更大序号，所以：
+消息存在插件状态目录 `roots/<个人身份的哈希>/<会话的哈希>.v2.json`（目录 0700、文件 0600，临时文件加 rename 原子替换），按个人身份分开：
+
+```json
+{ "v": 2, "conv": "dm:…", "root": "<本机个人身份>", "peer": "<对方公钥>", "head": 1, "messages": [{ "localSeq": 1, "author": "ed25519:…", "id": "<会话 ID>/<事件 ID>", "version": 1700000000000, "body": { "v": 1, "…": "…" } }] }
+```
+
+**存的是原件，读的时候再解释。** 每条是账本给的作者、记录 ID、`version` 与 `body` 原样，加本机的 `localSeq`；读时一律用当前版本的 `parseEventRecord` 解释，解释结果只缓存在内存。会话、作者、事件 ID、`sentAt` 都对得上，但现在没有可显示内容的，或信封 `v` 比现在新的，也存下并占住位置，读时不给出来；以后的版本看得懂了，就在原来的位置出现。身份对不上的、变更目标或内容不合法的、撤回后的空体不收。
+
+每条消息入库时拿会话内严格递增的 `localSeq`（从 1 起），补进来的旧消息也拿新的更大序号，所以：
 
 - `read` 的游标就是 `localSeq`，消息按入库先后排，`after`、`before`、`limit` 照 `coda/session@1`；一页的 JSON 另限 768 KiB（宿主信封上限 1 MiB），放不下时最新页与 `before` 页少给较旧的、`after` 页少给较新的，至少一条，`more` 为 `true`；没有消息的页（含 `after` 之后没有新的）`cursor` 为 `null`；
-- 会话记录的 `status.head` 是最新的 `localSeq`，有新消息就一定前进；`post` 返回的 `cursor` 与 `head` 一致，Accord 的 watch 抢先入库了也不会重复。
+- 翻页跳过不显示的凑满 `limit` 条，`more` 只在那一头还有可显示的消息时为 `true`；
+- 会话记录的 `status.head` 是入库时就能显示的最新一条的 `localSeq`，落盘在文件的 `head`：来了能显示的新消息一定前进；存下看不懂的、补回原件、原来看不懂的后来看得懂都不动它，不会重新提醒；`post` 返回的 `cursor` 与 `head` 一致，Accord 的 watch 抢先入库了也不会重复。
+
+### 从 0.7.0 及更早的版本升级（0.8.0）
+
+- **搬迁**：旧版的 `<会话的哈希>.json` 只存了当时的解释结果。还没有 v2 文件时从它起步，条数、顺序、游标与 `head` 不变；第一次要写时（来了新消息或补回了原件）写成 v2 文件，旧条目原样放在里面（`{ author, id, sentAt, localSeq, text, parts?, about? }`，没有 `body`）。旧文件从此不再改动。
+- **补回**：每次同步本来就翻完账本，遇到只有旧样子的条目，就把账本里同一作者、同一事件 ID 的原件按当时的规则解释一遍，`sentAt`、正文、片段与变更都和存下的一致才换成原件。同一个 ID 重新发布可以换内容，不一致的保持旧样子，不改掉已经显示过的历史。没有变化就不写文件。
+- **补不回来的**：账本里已经没有原件的，或对方用同一个 ID 重新发布过别的内容、撤回过的，仍按旧样子显示。Accord 不按时间或数量清理仍有效的记录；好友被删除或拉黑、绑定的证书失效、对方那台不再提供（重装、换身份）时，好友的记录会先从账本里消失，恢复后对方仍有的会再同步过来，之后照样补回。
+- **退回 0.7.0**：旧版只认旧文件，看不到 v2 文件，两边互不写坏。会话回到升级时的样子，升级后的消息由旧版从账本重新收进来，`localSeq` 与 `head` 可能比 0.8.0 时小，退回后刚来的几条可能不算未读；再升回来时沿用原来的 v2 文件，退回期间的消息从账本补收，账本里已经没有的那几条不会出现。
 
 ## 无群主群组（`lib/group-*.mjs`）
 
