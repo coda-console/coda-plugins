@@ -294,6 +294,86 @@ test('单轮超过 1 MiB 时先截回答，再删最早的非错误事件，结�
   assert.deepEqual(record.events.filter(event => event.stage === 'disconnect').map(event => event.id), [2, 3, 4]);
 });
 
+// 在子进程里写记录，超限处理不结束时超时即失败。
+async function oversized(t, write, timeout = 10_000) {
+  const root = await state(t);
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { blackbox } from ${JSON.stringify(new URL('file://' + script('blackbox.mjs')).href)};
+    const box = blackbox(process.argv[1]);
+    ${write}
+  `, root], { timeout });
+  assert.ok(statSync(join(root, 'blackbox', folders(root)[0], 'record.json')).size <= 1024 * 1024);
+  const [record] = records(root);
+  assert.equal(record.truncated, true);
+  return record;
+}
+
+test('新传输的错误超过 1 MiB 时留首项和靠前的错误码，事件不删', async t => {
+  const { events, networkResponse: { body } } = await oversized(t, `
+    const id = box.open({});
+    box.add(id, { stage: 'error', text: '保留' });
+    box.add(id, { stage: 'disconnect', network: { status: 'captured', errors: [
+      { layer: 'graphql', codes: Array(200_000).fill('INTERNAL') }, { layer: 'generate', codes: [14] }] } });
+  `);
+  assert.deepEqual(events.map(event => event.stage), ['error', 'disconnect']);
+  assert.deepEqual([body.truncated, body.errors.length, body.errors[0].layer], [true, 1, 'graphql']);
+  assert.ok(body.errors[0].codes.length > 50_000 && body.errors[0].codes.every(code => code === 'INTERNAL'));
+});
+
+test('只剩 error 事件仍超限时不删事件，长字段换成写明原长度的占位', async t => {
+  const { events } = await oversized(t, `
+    const id = box.open({});
+    for (let i = 0; i < 5; i++) box.add(id, { stage: 'error', id: i, layer: 'bridge', text: 'x'.repeat(300_000) });
+  `);
+  assert.deepEqual(events.map(event => [event.id, event.layer, event.text]),
+    Array.from({ length: 5 }, (_, i) => [i, 'bridge', '已截断，原长度 300000']));
+});
+
+test('清单以外的字段超限时换占位，换不下只留核心字段和错误码', async t => {
+  const write = extra => `
+    const id = box.open({ extra: ${extra} });
+    box.add(id, { stage: 'error', layer: 'http', code: 'stalled', status: 502, text: '原文' });
+    box.finish(id, { result: 'failed' });
+  `;
+  const long = await oversized(t, write(`'x'.repeat(2_000_000)`));
+  assert.equal(long.extra, '已截断，原长度 2000000');
+  assert.deepEqual([long.events[0].text, long.outcome.result], ['原文', 'failed']);
+  const wide = await oversized(t, write(`Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => ['k' + i, i]))`));
+  assert.deepEqual(Object.keys(wide), ['v', 'turn', 'startedAt', 'versions', 'outcome', 'truncated', 'events']);
+  assert.equal(wide.versions.plugin, manifest.version);
+  const [{ at, ...error }] = wide.events;
+  assert.deepEqual(error, { stage: 'error', layer: 'http', code: 'stalled', status: 502, text: '原文' });
+});
+
+test('只留核心字段时，放得下的 error 事件一条不少', async t => {
+  const { events, omittedErrors } = await oversized(t, `
+    const id = box.open({});
+    box.add(id, { stage: 'error', code: 'code-0', dom: { nodes: Array(1024).fill({ label: 'x'.repeat(1024) }) } });
+    for (let i = 1; i <= 51; i++) box.add(id, { stage: 'error', code: 'code-' + i });
+  `);
+  assert.deepEqual(events.map(event => event.code), Array.from({ length: 52 }, (_, i) => 'code-' + i));
+  assert.equal(omittedErrors, undefined);
+});
+
+test('error 摘要放不下时先缩短字段，再省略中间并写明条数', async t => {
+  const { events, omittedErrors } = await oversized(t, `
+    const id = box.open({});
+    const long = '\\u0001'.repeat(60);
+    for (let i = 0; i < 1100; i++) box.add(id, { stage: 'error', status: i, code: long, layer: long, during: long, text: long });
+  `, 60_000);
+  assert.equal(events[0].text.length, 40);
+  assert.ok(omittedErrors > 0);
+  assert.equal(events.length + omittedErrors, 1100);
+  assert.deepEqual([events[0].status, events.at(-1).status], [0, 1099]);
+});
+
+test('版本字段是超大对象时记录仍不超过上限', async t => {
+  const { versions } = await oversized(t, `
+    box.open({}, Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => ['k' + i, i])));
+  `);
+  assert.deepEqual(versions, { plugin: manifest.version });
+});
+
 test('网络捕获只留白名单字段，完成时与 DOM 逐字比较，正文截断过就不比', async t => {
   const root = await state(t);
   const box = blackbox(root);

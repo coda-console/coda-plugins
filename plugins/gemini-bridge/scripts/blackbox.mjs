@@ -32,21 +32,62 @@ function compare(network, dom) {
   return { ...result, at, network: near(network), dom: near(dom) };
 }
 
-// 超限时依次截下行原始帧、网络思考、网络正文和回答全文，仍超出再从最早的非错误事件删起。
+// 长字符串和长数组换成占位说明。events 列表本身不换，error 事件逐条留下。
+const brief = (key, value) => key !== 'events' && (typeof value === 'string' || Array.isArray(value)) && value.length > 1024
+  ? `已截断，原长度 ${value.length}` : value;
+
+const fits = text => Buffer.byteLength(text) <= maxTurn;
+// 核心字段只认标量，文本截到给定长度，对象和数组丢掉。
+const clip = (value, width) => typeof value === 'string' ? value.slice(0, width) : typeof value === 'object' ? undefined : value;
+const pick = (source, keys, width) => Object.fromEntries(keys.map(key => [key, clip(source[key], width)]));
+
+// 能截的都截完仍超限：先换占位，还放不下就只留核心字段。
+function fallback(record) {
+  const text = JSON.stringify(record, brief);
+  if (fits(text)) return text;
+  const { versions, outcome, events } = record;
+  // 错误摘要能全留就全留，放不下先缩短字段，再从中间省略，留最早和最晚的。
+  for (let keep = events.length, width = 200;;) {
+    const head = Math.ceil(keep / 2);
+    const core = JSON.stringify({
+      ...pick(record, ['v', 'turn', 'startedAt'], 200),
+      versions: pick(versions, ['plugin', 'gateway', 'script'], 200),
+      outcome: outcome && pick(outcome, ['result', 'toolsDelivered'], 200),
+      truncated: true,
+      omittedErrors: events.length - keep || undefined,
+      events: [...events.slice(0, head), ...events.slice(events.length - keep + head)]
+        .map(event => pick(event, ['at', 'stage', 'layer', 'during', 'code', 'status', 'text'], width)),
+    });
+    if (fits(core)) return core;
+    if (width > 40) width = 40;
+    else if (keep > 1) keep >>= 1;
+    else return JSON.stringify({ truncated: true, outcome: clip(outcome?.result, 40), errors: events.length });
+  }
+}
+
+// 超限时依次截下行原始帧、网络思考、网络正文、回答全文和新传输的错误，仍超出再从最早的非错误事件删起。
 function serialize(record) {
   let text = JSON.stringify(record), over;
   while ((over = Buffer.byteLength(text) - maxTurn) > 0) {
     record.truncated = true;
     const { answer, events, networkResponse: { body } } = record;
-    const [owner, key] = [[body, 'frames'], [body, 'thoughts'], [body, 'text'], [answer, 'text']].find(([item, name]) => item?.[name]) ?? [];
+    // 错误列表从后面删到只剩首项，再截首项的两组码。
+    const first = body?.errors?.[0];
+    const [owner, key, keep = 0] = [[body, 'frames'], [body, 'thoughts'], [body, 'text'], [answer, 'text'],
+      [body, 'errors', 1], [first, 'codes'], [first, 'bardErrorCodes']]
+      .find(([item, name, floor = 0]) => item?.[name]?.length > floor) ?? [];
     // 按序列化后的平均字节数折算要截的字数，中文和转义字符不会截过头。
     if (owner) {
       const value = owner[key];
       const cut = Math.ceil(over * value.length / Buffer.byteLength(JSON.stringify(value)));
       // 原始帧带累计全文，留最近的。
-      owner[key] = key === 'frames' ? value.slice(cut) : value.slice(0, Math.max(0, value.length - cut));
-      if (owner === body && key !== 'frames') body.truncated = true;
-    } else events.splice(Math.max(0, events.findIndex(event => event.stage !== 'error')), 1);
+      owner[key] = key === 'frames' ? value.slice(cut) : value.slice(0, Math.max(keep, value.length - cut));
+      if (owner !== answer && key !== 'frames') body.truncated = true;
+    } else {
+      const oldest = events.findIndex(event => event.stage !== 'error');
+      if (oldest < 0) return fallback(record);
+      events.splice(oldest, 1);
+    }
     text = JSON.stringify(record);
   }
   return text;
