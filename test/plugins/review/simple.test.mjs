@@ -30,17 +30,21 @@ function fixture(t) {
   };
   git('init', '-q', '-b', 'main');
   writeFileSync(join(work, 'base'), 'base'); git('add', 'base'); git('commit', '-qm', 'base');
-  git('init', '--bare', '-q', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
+  git('init', '--bare', '-q', '-b', 'main', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
   const commit = (file, text) => { writeFileSync(join(work, file), text); git('add', file); git('commit', '-qm', text); return git('rev-parse', 'HEAD'); };
-  // gh: the repository's address and default branch, a pull request it opens (GH_LIST: the open ones there already) and edits, and the pull
+  // gh: a pull request it opens (GH_LIST: the open ones there already) and edits, and the pull
   // request as GitHub has it: GH_STATE (open until a merge is made), GH_MERGE_OID, and what the run last pushed unless GH_BASE, GH_BASE_OID,
-  // GH_HEAD, GH_URL say otherwise.
+  // GH_HEAD, GH_URL say otherwise. Asked about a repository, it answers upstream's default branch, as it may with several remotes. A lookup or
+  // creation also notes the default repository gh would read from its environment (`resolved`), GH_REPO and what GIT_CONFIG_* gives Git.
   writeFileSync(join(bin, 'gh'), `#!${process.execPath}\n${String.raw`
 const { appendFileSync, readFileSync } = require('node:fs');
 const args = process.argv.slice(2), root = process.env.FIXTURE;
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
-appendFileSync(root + '/gh-calls', JSON.stringify({ args, body, thread: process.env.CODA_THREAD_ID }) + '\n');
-if (args[0] === 'repo') console.log(args.includes('url') ? 'https://github.com/someone/else' : 'main');
+const opening = args[0] === 'pr' && ['list', 'create'].includes(args[1]), env = process.env;
+appendFileSync(root + '/gh-calls', JSON.stringify({ args, body, thread: env.CODA_THREAD_ID, ...opening && {
+  resolved: require('node:child_process').spawnSync('git', ['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], { encoding: 'utf8' }).stdout,
+  ghRepo: env.GH_REPO, config: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }) + '\n');
+if (args[0] === 'repo') console.log('upstream-main');
 else if (args[1] === 'create') console.log(process.env.GH_CREATED || 'https://github.com/acme/app/pull/7');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { console.error('merge refused'); process.exit(Number(process.env.MERGE_EXIT)); } }
 else if (args[1] === 'list') console.log(process.env.GH_LIST || '[]');
@@ -54,15 +58,6 @@ else if (args[1] === 'view') {
 `}`);
   chmodSync(join(bin, 'gh'), 0o755);
   writeFileSync(join(root, 'gh-calls'), '');
-  // git: the system's, but origin's address is ORIGIN_URL (a GitHub repository; the pushes go to the throwaway one all the same).
-  writeFileSync(join(bin, 'git'), `#!${process.execPath}\n${String.raw`
-const { existsSync } = require('node:fs'), args = process.argv.slice(2);
-if (args.join(' ') === 'remote get-url origin') { console.log(process.env.ORIGIN_URL || 'https://github.com/acme/app.git'); process.exit(0); }
-const real = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
-const done = require('node:child_process').spawnSync(real, args, { stdio: 'inherit' });
-process.exit(done.status ?? 1);
-`}`);
-  chmodSync(join(bin, 'git'), 0o755);
   // coda: what the plugin's module answers (main.mjs) from CODA_RUNS (the runs by ID) and CODA_FOLLOWERS (the pull-request runs there are).
   writeFileSync(join(bin, 'coda'), `#!${process.execPath}\n${String.raw`
 const { appendFileSync } = require('node:fs');
@@ -107,7 +102,7 @@ test('简易开发推送主 Agent 分支的最新提交到运行自己的分支�
   const opened = f.run('pr', { DEVICES: 'true' });
   assert.deepEqual(opened, { url: 'https://github.com/acme/app/pull/7', head: first, review: 'true', device: 'true', summary: report, overridden: 'false' });
   const created = f.calls().find(c => c.args[1] === 'create');
-  assert.deepEqual(created.args.slice(0, 10), ['pr', 'create', '-R', 'acme/app', '--base', 'main', '--head', 'simple/run-1', '--title', '修好输入框']);
+  assert.deepEqual(created.args.slice(0, 9), ['pr', 'create', '--base', 'main', '--head', 'simple/run-1', '--title', '修好输入框', '--body-file']);
   assert.equal(created.body, report);
   // 评审要求修改后主 Agent 带问题放行，理由写进 PR 与批准卡；这一版之后不再评审。
   assert.deepEqual(f.run('reviewed', { REVIEW: JSON.stringify({ decision: 'REQUEST_CHANGES', line: '评审要求修改（REQUEST_CHANGES）', report: '必须修 1 条。\n\n### 必须修\n\n- 漏了空值' }) }), { route: 'answer', reworks: '0', notice: '' });
@@ -238,7 +233,7 @@ test('准备分支：给了就用给的；没给就从目标分支的最新提�
   const made = f.run('lane', { BRANCH: '' });
   assert.deepEqual(made, { branch: 'agent/simple-run-1', made: 'true', base: 'main', repo: realpathSync(f.work) });
   assert.equal(f.git('rev-parse', 'agent/simple-run-1'), f.git('rev-parse', 'origin/main'));
-  assert.deepEqual(f.calls().map(c => c.args[0]), ['repo'], '目标分支留空时读仓库的默认分支');
+  assert.deepEqual(f.calls(), [], '默认分支问 Git，不问 gh');
   // 主 Agent 在这条分支上提交，推送照常；再走一遍准备分支，分支不被重置。
   f.git('switch', '-q', 'agent/simple-run-1');
   const head = f.commit('lane', '在流程开的分支上改');
@@ -539,7 +534,7 @@ const RUNS = { 'deliver-1': { local: true, project: 'p1', plugin: 'composer', wo
 const delivered = (extra = {}) => ({ DELIVERY, CODA_RUNS: JSON.stringify(RUNS), CODA_THREAD_ID: 'session-1', ...extra });
 const OPEN = { GH_STATE: 'OPEN' };
 // An open pull request as `gh pr list` has it: this run's lane into main, of this repository unless said otherwise.
-const listed = extra => ({ headRefName: 'simple/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'acme' }, headRepository: { name: 'app' }, url: PR, number: 7, ...extra });
+const listed = extra => ({ headRefName: 'simple/run-1', baseRefName: 'main', isCrossRepository: false, url: PR, number: 7, ...extra });
 
 // A commit the delivery pushed from another clone under its ref, which this repository has not got.
 function handoff(f, name, ref = head => `refs/heads/delivery/${DELIVERY}/${head}`) {
@@ -622,14 +617,16 @@ test('交付的 PR 不挂会话：查、建、改都剔除 CODA_THREAD_ID 而留
   f.run('pr', { ...env, DEVICES: 'false' });
   const made = f.calls().filter(c => c.args[0] === 'pr');
   assert.deepEqual(made.map(c => c.args[1]), ['list', 'create', 'view', 'edit']);
-  assert.deepEqual(made[0].args.slice(0, 11), ['pr', 'list', '-R', 'acme/app', '--head', 'simple/run-1', '--base', 'main', '--state', 'open', '--json']);
-  assert.equal(made[0].args[11], 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number');
+  assert.deepEqual(made[0].args.slice(0, 9), ['pr', 'list', '--head', 'simple/run-1', '--base', 'main', '--state', 'open', '--json']);
+  assert.equal(made[0].args[9], 'headRefName,baseRefName,isCrossRepository,url,number');
   assert.ok(made.every(c => c.thread === undefined));
   // 上次建出来的 PR 没来得及落盘：下次按 head 和目标分支找到它，只更新正文，不建第二个。
   const g = fixture(t);
   g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');
   g.run('push', { ...env, REPORT });
-  assert.equal(g.run('pr', { ...env, DEVICES: 'false', GH_LIST: JSON.stringify([listed()]) }).url, PR);
+  // fork 里同名分支的 PR 是别人的，不沿用。
+  const forked = listed({ isCrossRepository: true, url: 'https://github.com/acme/app/pull/2' });
+  assert.equal(g.run('pr', { ...env, DEVICES: 'false', GH_LIST: JSON.stringify([forked, listed()]) }).url, PR);
   assert.deepEqual(g.calls().filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['list', 'edit']);
   assert.equal(g.state().pr, PR);
 });
@@ -914,36 +911,51 @@ test('交付里 PR 的目标分支被改成别的：pr 与 ready 先作废这一
   assert.equal(g.state().reviewed, true);
 });
 
-test('PR 开在 origin 指向的仓库：gh 默认仓库是别的也不影响，查重与创建都限定 -R <origin 的仓库>，各种写法的 origin 都认', t => {
-  const f = fixture(t);
-  f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
-  const env = delivered();
-  f.run('push', { ...env, REPORT });
-  f.run('pr', { ...env, DEVICES: 'false' });
-  const pr = f.calls().filter(c => c.args[0] === 'pr' && ['list', 'create'].includes(c.args[1]));
-  assert.deepEqual(pr.map(c => [c.args[1], c.args[2], c.args[3]]), [['list', '-R', 'acme/app'], ['create', '-R', 'acme/app']]);
-  assert.ok(f.calls().every(c => !(c.args[0] === 'repo' && c.args.includes('url'))), '不问 gh 的默认仓库');
-  for (const [origin, repo] of [['git@github.com:acme/app.git', 'acme/app'], ['ssh://git@github.com/acme/app', 'acme/app'], ['https://git.example.org/acme/app.git', 'git.example.org/acme/app'],
-    ['ssh://git@ghe.corp.internal:2222/acme/app.git', 'ghe.corp.internal/acme/app'], ['https://GitHub.com/Acme/App/', 'Acme/App']]) {
-    const g = fixture(t);
+// gh 从环境里读到的默认仓库：同一个远端后给的盖掉先给的（仓库配置在前，环境在后）。
+const defaults = call => Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.(.+)\.gh-resolved (.*)$/.exec(line).slice(1)));
+
+test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
+  const forms = ['git@ghe.example.com:acme/app.git', 'git@ghe-work:acme/app.git', 'https://ghe.example.com/acme/app.git'];
+  const cases = [...forms.map(origin => ({ origin, pinned: { origin: 'base' } })),
+    ...forms.map(origin => ({ origin, chosen: 'upstream', pinned: { origin: 'base', upstream: '' } })),
+    // set-default 在只有 origin 的克隆里选过父仓库。
+    { origin: forms[1], chosen: 'origin', value: 'up/app', pinned: { origin: 'base' } }];
+  for (const { origin, chosen, value = 'base', pinned } of cases) {
+    const g = fixture(t), label = `${origin} ${chosen ?? ''}`;
+    // 地址原样记在仓库里，实际的抓取和推送改到临时仓库。
+    g.git('config', `url.${g.origin}.insteadOf`, origin); g.git('remote', 'set-url', 'origin', origin);
+    if (pinned.upstream !== undefined) g.git('remote', 'add', 'upstream', 'https://github.com/up/app.git');
+    if (chosen) g.git('config', `remote.${chosen}.gh-resolved`, value);
     g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');
-    g.run('push', { ...env, REPORT });
-    g.run('pr', { ...env, DEVICES: 'false', ORIGIN_URL: origin });
-    assert.deepEqual(g.calls().filter(c => c.args[0] === 'pr').map(c => [c.args[1], c.args[3]]), [['list', repo], ['create', repo]], origin);
+    g.run('push', { REPORT });
+    const config = g.git('config', '--local', '--list');
+    g.run('pr', { DEVICES: 'false', GH_REPO: 'up/app' });
+    const made = g.calls().filter(c => c.args[0] === 'pr');
+    assert.deepEqual(made.map(c => c.args[1]), ['list', 'create'], label);
+    for (const call of made) {
+      assert.ok(!call.args.includes('-R') && !call.args.includes('--repo'), label);
+      assert.deepEqual(defaults(call), pinned, label);
+      assert.equal(call.ghRepo, undefined, label);
+      assert.deepEqual(call.config.slice(0, 2), ['commit.gpgsign=false', 'core.hooksPath=/dev/null'], label);
+    }
+    assert.equal(g.git('config', '--local', '--list'), config, label);
   }
-  // origin 里的所有者与仓库不是列表里 PR 的 head 仓库：不沿用。
-  const h = fixture(t);
-  h.git('switch', '-q', '-c', 'agent/work'); h.commit('one', '改动');
-  h.run('push', { ...env, REPORT });
-  h.run('pr', { ...env, DEVICES: 'false', ORIGIN_URL: 'https://github.com/other/thing.git', GH_LIST: JSON.stringify([listed()]) });
-  assert.deepEqual(h.calls().filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['list', 'create']);
-  // 不是仓库地址：不猜，步骤失败，什么也没开。
-  const k = fixture(t);
-  k.git('switch', '-q', '-c', 'agent/work'); k.commit('one', '改动');
-  k.run('push', { ...env, REPORT });
-  k.run('pr', { ...env, DEVICES: 'false', ORIGIN_URL: '/srv/git/app.git' }, 1);
-  assert.match(k.said(), /origin 不是 GitHub 仓库的地址/);
-  assert.deepEqual(k.calls().filter(c => c.args[0] === 'pr'), []);
+});
+
+test('没填目标分支时用 origin 的默认分支，不理会 gh 答的；origin 的 HEAD 没指向分支时说读不到，什么也不推不开', t => {
+  const f = fixture(t);
+  f.git('push', '-q', 'origin', 'main:refs/heads/trunk'); f.git('--git-dir', f.origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  assert.equal(f.run('lane', { BRANCH: '' }).base, 'trunk');
+  assert.deepEqual(f.calls(), []);
+  const g = fixture(t);
+  g.git('--git-dir', g.origin, 'update-ref', '--no-deref', 'HEAD', g.git('rev-parse', 'main'));
+  g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');
+  for (const [action, extra] of [['lane', { BRANCH: '' }], ['push', { REPORT }]]) {
+    g.run(action, extra, 1);
+    assert.match(g.said(), /读不到仓库默认分支/);
+  }
+  assert.equal(g.remote('refs/heads/simple/run-1'), '');
+  assert.deepEqual(g.calls(), []);
 });
 
 test('独立合并在写入之前先核对 PR：目标分支、提交、仓库不符或已关闭都不执行 gh pr merge；已合并的只读核对；合并后仍复核', t => {
@@ -973,12 +985,10 @@ test('本运行已建的 PR 只认同一个仓库里 head 与目标分支都精�
   f.git('switch', '-q', '-c', 'agent/work'); f.commit('one', '改动');
   const env = delivered();
   f.run('push', { ...env, REPORT });
-  const others = [listed({ isCrossRepository: true, headRepositoryOwner: { login: 'forker' }, url: 'https://github.com/acme/app/pull/3', number: 3 }),
-    listed({ headRepositoryOwner: { login: 'forker' }, url: 'https://github.com/acme/app/pull/4', number: 4 }), listed({ headRepository: { name: 'other' }, url: 'https://github.com/acme/app/pull/5', number: 5 }),
-    listed({ isCrossRepository: true, url: 'https://github.com/acme/app/pull/2', number: 2 }), listed({ headRefName: 'simple/run-10', url: 'https://github.com/acme/app/pull/6', number: 6 }), listed({ baseRefName: 'release', url: 'https://github.com/acme/app/pull/8', number: 8 })];
+  const others = [listed({ isCrossRepository: true, url: 'https://github.com/acme/app/pull/2', number: 2 }),
+    listed({ headRefName: 'simple/run-10', url: 'https://github.com/acme/app/pull/6', number: 6 }), listed({ baseRefName: 'release', url: 'https://github.com/acme/app/pull/8', number: 8 })];
   assert.equal(f.run('pr', { ...env, DEVICES: 'false', GH_LIST: JSON.stringify(others) }).url, PR, '建出来的，不是别人的');
   assert.deepEqual(f.calls().filter(c => c.args[0] === 'pr').map(c => c.args[1]), ['list', 'create']);
-  assert.equal(f.calls().find(c => c.args[1] === 'list').args[3], 'acme/app');
   // 同一个仓库、对得上的在里面：沿用它（别的不动）。
   const g = fixture(t);
   g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');

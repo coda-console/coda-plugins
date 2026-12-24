@@ -66,30 +66,37 @@ export const ownEnv = () => {
   return env;
 };
 export const ghOwn = (...args) => command('gh', args, ownEnv());
-export const openPr = (...args) => ghOwn('pr', 'create', ...args);
 
-// origin 推送到的仓库，按 gh 的叫法：只有不是 github.com 时才带主机。
-export function originRepo() {
-  const at = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(git('remote', 'get-url', 'origin'));
-  if (!at) throw new Error('origin 不是 GitHub 仓库的地址，不知道 PR 开在哪个仓库');
-  const [, host, owner, name] = at;
-  return { owner, name, repo: `${host.toLowerCase() === 'github.com' ? '' : `${host.toLowerCase()}/`}${owner}/${name}` };
+// 开 PR、查 PR 在哪个仓库由 gh 从远端认（SSH 别名它自己展开）。有多个远端时它默认取 upstream 或 `gh repo set-default` 选过的，
+// 这里固定用 origin：只在这次进程的环境里记 remote.origin.gh-resolved=base、用空值盖掉别的远端记过的，接在已有的 GIT_CONFIG_* 后面
+// （Coda 用它传 Git 凭据），不写仓库配置；GH_REPO 优先于远端，去掉。Coda 的 gh 包装按同一个 gh-resolved 选账号。
+function originEnv(env) {
+  const { GH_REPO: _repo, ...out } = env, count = Number(env.GIT_CONFIG_COUNT) || 0, remotes = git('remote').split('\n');
+  remotes.forEach((name, i) => Object.assign(out, { [`GIT_CONFIG_KEY_${count + i}`]: `remote.${name}.gh-resolved`, [`GIT_CONFIG_VALUE_${count + i}`]: name === 'origin' ? 'base' : '' }));
+  return { ...out, GIT_CONFIG_COUNT: String(count + remotes.length) };
 }
-// 本运行已在这个仓库开着的 PR（别的仓库 fork 里同名分支的是别人的）：同仓库、精确的 head 分支、进这个目标分支。
-export function ownPr({ owner, name, repo }, { lane, base }) {
-  const same = (a, b) => a?.toLowerCase() === b.toLowerCase();
-  return JSON.parse(ghOwn('pr', 'list', '-R', repo, '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,headRepositoryOwner,headRepository,url,number'))
-    .find(pr => !pr.isCrossRepository && same(pr.headRepositoryOwner?.login, owner) && same(pr.headRepository?.name, name) && pr.headRefName === lane && pr.baseRefName === base)?.url ?? '';
+const ghOrigin = (...args) => command('gh', args, originEnv(ownEnv()));
+export const openPr = (...args) => ghOrigin('pr', 'create', ...args);
+// origin 的默认分支问 Git：多个远端时 gh 答的可能是 upstream 的。
+export function originHead() {
+  const branch = /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(git('ls-remote', '--symref', 'origin', 'HEAD'))?.[1];
+  if (!branch) throw new Error('读不到仓库默认分支：git ls-remote --symref origin HEAD 没有给出 HEAD 指向的分支');
+  return branch;
+}
+// 本运行已在 origin 仓库开着的 PR（别的仓库 fork 里同名分支的是别人的）：同仓库、精确的 head 分支、进这个目标分支。
+export function ownPr({ lane, base }) {
+  return JSON.parse(ghOrigin('pr', 'list', '--head', lane, '--base', base, '--state', 'open', '--json', 'headRefName,baseRefName,isCrossRepository,url,number'))
+    .find(pr => !pr.isCrossRepository && pr.headRefName === lane && pr.baseRefName === base)?.url ?? '';
 }
 
-// PR 地址：只认标准的 https://<主机>/<owner>/<repo>/pull/<编号>（主机是带点的域名，不接受用户信息、端口、查询参数、片段、末尾斜杠），返回规范地址（主机小写）；其余是 null。
+// PR 地址：只认标准的 https://<主机>/<owner>/<repo>/pull/<编号>（主机是域名、短主机名或 IPv4，不接受 IPv6、用户信息、端口、查询参数、片段、末尾斜杠），返回规范地址（主机小写）；其余是 null。
 const LABEL = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
-const PR_URL = new RegExp(`^[hH][tT][tT][pP][sS]://((?:${LABEL}\\.)+${LABEL})/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)$`);
+const PR_URL = new RegExp(`^[hH][tT][tT][pP][sS]://((?:${LABEL}\\.)*${LABEL})/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)$`);
 export function parsePrUrl(url) {
   const at = PR_URL.exec(url ?? '');
   if (!at || [at[2], at[3]].some(part => part === '.' || part === '..')) return null;
   const [, , owner, name, number] = at, host = at[1].toLowerCase();
-  if (host.length > 253 || /^\d+$/.test(host.split('.').at(-1))) return null;
+  if (host.length > 253) return null;
   return { host, owner, name, repo: `${owner}/${name}`, number, url: `https://${host}/${owner}/${name}/pull/${number}` };
 }
 // 读到的 PR 与要的不一样的地方：仓库、编号。

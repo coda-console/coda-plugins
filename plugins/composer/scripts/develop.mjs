@@ -10,7 +10,7 @@ import { saveAtomic } from './deliver-lib.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, UNVERIFIED_WARNING, validateApprovalWithAcceptance } from './acceptance.mjs';
-import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, gh, ghOwn, git, mergedProblem, mergePr, openPr, originRepo, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewDelivery, reviewIndex, scopeViolations, talk } from './shared.mjs';
+import { agentArgs, areasAt, autoApproval, changes, checksText, clipReviewNote, command, declinedIn, fail, ghOwn, git, mergedProblem, mergePr, openPr, originHead, output, outputFilled, outputPicked, ownEnv, ownPr, parsePrUrl, prExpected, prIdentityProblems, prProblems, readContract, resumeText, reviewDelivery, reviewIndex, scopeViolations, talk } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
 const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
@@ -60,7 +60,7 @@ if (action === 'branch') {
     contractOf();
     if (env.REVIEWER !== 'true') { console.error('契约模式必须填整体评审者'); process.exit(1); }
   }
-  const base = env.BASE || gh('repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name');
+  const base = env.BASE || originHead();
   const branch = `req/${env.GITHUB_RUN_ID}`;
   if (git('ls-remote', '--heads', 'origin', branch)) console.error(`远端已有需求分支 ${branch}，沿用`);
   else {
@@ -508,10 +508,9 @@ switch (action) {
     const path = join(env.RUNNER_TEMP, 'pr.md');
     writeFileSync(path, summary);
     // 开着的 PR 只认 origin 这个仓库里同名分支进目标分支的那个，不认 fork 里同名分支的。
-    const origin = originRepo();
-    state.pr = ownPr(origin, { lane: state.branch, base: state.base });
+    state.pr = ownPr({ lane: state.branch, base: state.base });
     if (state.pr) ghOwn('pr', 'edit', state.pr, '--body-file', path);
-    else state.pr = openPr('-R', origin.repo, '--base', state.base, '--head', state.branch, '--title', state.title, '--body-file', path);
+    else state.pr = openPr('--base', state.base, '--head', state.branch, '--title', state.title, '--body-file', path);
     save();
     // 项目检查的结果带不带契约要和这次一致：同一个 head，不带契约通过的不能当作带契约通过，反过来也不行。
     output('checked', String(state.checks?.head === state.head && (!tracked || state.checks.base === base) && (!contracted || Boolean(state.checks.contract) === withContract())));

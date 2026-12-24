@@ -42,7 +42,7 @@ function fixture(t) {
   git('init', '-q', '-b', 'main');
   writeFileSync(join(work, 'base'), 'base');
   git('add', 'base'); git('commit', '-qm', 'base');
-  git('init', '--bare', '-q', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
+  git('init', '--bare', '-q', '-b', 'main', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
   const gh = join(bin, 'gh');
   writeFileSync(gh, `#!${process.execPath}\n` + String.raw`
 const { readFileSync, writeFileSync } = require('node:fs');
@@ -52,8 +52,7 @@ const calls = JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
 calls.push({ args, body, thread: process.env.CODA_THREAD_ID ?? null }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
 const state = () => JSON.parse(readFileSync(join(process.env.CODA_ARTIFACTS, 'develop.json'), 'utf8'));
-if (args[0] === 'repo') console.log('main');
-else if (args[1] === 'list') console.log(process.env.OPEN_PR ? JSON.stringify([{ url: process.env.OPEN_PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'fixture' } }]) : '[]');
+if (args[1] === 'list') console.log(process.env.OPEN_PR ? JSON.stringify([{ url: process.env.OPEN_PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false }]) : '[]');
 else if (args[1] === 'create') console.log('${PR}');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { process.stderr.write(process.env.MERGE_STDERR || ''); process.exit(Number(process.env.MERGE_EXIT)); } }
 else if (args[1] === 'view' && args.includes('--jq')) console.log('f'.repeat(40));

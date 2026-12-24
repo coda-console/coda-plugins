@@ -17,11 +17,10 @@ export const PR = 'https://github.com/example/fixture/pull/1';
 export const RUNS = { 'run-1': { local: true, project: 'p1', plugin: 'composer', workflow: 'develop', state: 'running' },
   'deliver-1': { local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'waiting' } };
 // 目标分支 main 上的 PR 已在 example/fixture 开着，head 是需求分支。
-export const owned = { url: PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false, headRepositoryOwner: { login: 'example' }, headRepository: { name: 'fixture' } };
+export const owned = { url: PR, number: 1, headRefName: 'req/run-1', baseRefName: 'main', isCrossRepository: false };
 // 系统的 git：夹具里的包装直接 exec 它，测试自己调也不经包装。
 const realGit = ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'].find(path => existsSync(path));
 if (!realGit) throw new Error('找不到系统的 git');
-const quote = text => `'${text.replaceAll("'", "'\\''")}'`;
 
 export function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'composer-develop-'));
@@ -44,7 +43,7 @@ export function fixture(t) {
   git('init', '-q', '-b', 'main');
   writeFileSync(join(work, 'base'), 'base');
   git('add', 'base'); git('commit', '-qm', 'base');
-  git('init', '--bare', '-q', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
+  git('init', '--bare', '-q', '-b', 'main', origin); git('remote', 'add', 'origin', origin); git('push', '-q', 'origin', 'main');
   const gh = join(bin, 'gh');
   writeFileSync(gh, `#!${process.execPath}\n` + String.raw`
 const { readFileSync, writeFileSync } = require('node:fs');
@@ -53,10 +52,15 @@ const args = process.argv.slice(2), root = process.env.FIXTURE;
 const calls = JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
 if (process.env.GH_EDIT_FAIL && args[1] === 'edit') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
-calls.push({ args, body, thread: process.env.CODA_THREAD_ID ?? null, config: process.env.GH_CONFIG_DIR ?? null }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
+// 查和开 PR 时另记 gh 会从环境里读到的默认仓库（resolved）、GH_REPO 与 GIT_CONFIG_* 给 Git 的配置。
+const opening = args[0] === 'pr' && ['list', 'create'].includes(args[1]), env = process.env;
+calls.push({ args, body, thread: env.CODA_THREAD_ID ?? null, config: env.GH_CONFIG_DIR ?? null, ...opening && {
+  resolved: require('node:child_process').spawnSync('git', ['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], { encoding: 'utf8' }).stdout,
+  ghRepo: env.GH_REPO, gitConfig: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
 const state = () => JSON.parse(readFileSync(join(process.env.CODA_ARTIFACTS, 'develop.json'), 'utf8'));
 if (process.env.GH_VIEW_FAIL && args[1] === 'view') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
-if (args[0] === 'repo') console.log('main');
+// 问仓库时答 upstream 的默认分支，多个远端时 gh 可能如此。
+if (args[0] === 'repo') console.log('upstream-main');
 else if (args[1] === 'list') console.log(process.env.GH_LIST || (process.env.OPEN_PR ? JSON.stringify([${JSON.stringify(owned)}]) : '[]'));
 else if (args[1] === 'create') console.log('${PR}');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { process.stderr.write(process.env.MERGE_STDERR || ''); process.exit(Number(process.env.MERGE_EXIT)); } }
@@ -80,12 +84,6 @@ else if (args[1] === 'checks') {
   chmodSync(gh, 0o755);
   writeFileSync(join(root, 'gh-calls'), '[]');
   writeFileSync(join(root, 'coda-calls'), '');
-  // git：系统的，只有 origin 的地址是 ORIGIN_URL（GitHub 上的仓库；推送照样去临时的那个）。
-  writeFileSync(join(bin, 'git'), `#!/bin/sh
-if [ $# -eq 3 ] && [ "$1" = remote ] && [ "$2" = get-url ] && [ "$3" = origin ]; then printf '%s\\n' "\${ORIGIN_URL:-https://github.com/example/fixture.git}"; exit 0; fi
-exec ${quote(realGit)} "$@"
-`);
-  chmodSync(join(bin, 'git'), 0o755);
   // 执行者：开新会话时从 --commit 建工作树；advance 是别人先推进需求分支的提交，merge 是要合并进来的远端分支（留着冲突，由 file 写好解决），
   // noCommit 时不提交。回答就是 answer。exit 是做完、给出回复后的退出码（失败但会话还在）；lost 时接回会话（--continue）直接失败、不给回复。
   const agent = join(bin, 'coda-agent');
