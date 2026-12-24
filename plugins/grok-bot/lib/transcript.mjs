@@ -7,12 +7,13 @@ export const decode = row => {
 export const cursor = (generation, seq) => `${generation}:${seq}`;
 export const position = value => BigInt(value.split(':').at(-1));
 export const signature = history => createHash('sha256').update(JSON.stringify(history)).digest('hex');
-export async function history(client, bot) {
+// `signal`：调用方不要了就中止在拉的这一页；每页照旧各有 30 秒时限。
+export async function history(client, bot, signal) {
   const entries = [];
   let beforeSeq, generation;
   for (;;) {
     const page = await client.request('ListGrokBotTranscriptEntries', { agentId: bot, sessionId: '', limit: 1000,
-      ...(beforeSeq ? { beforeSeq, generation } : {}) });
+      ...(beforeSeq ? { beforeSeq, generation } : {}) }, signal && { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
     if (generation !== undefined && generation !== (page.generation ?? 0)) throw new Error('Grok 历史分页期间已重置');
     generation = page.generation ?? 0;
     const rows = page.entries ?? [];

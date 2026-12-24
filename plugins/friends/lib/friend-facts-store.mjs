@@ -59,7 +59,8 @@ export function openFriendFactsStore(path, { servedRoots, quota = DEFAULT_QUOTA 
   try {
     return initialize(db, served, quota);
   } catch (e) {
-    db.close();
+    // 关连接再出错也抛原错误。
+    try { db.close(); } catch {}
     throw e;
   }
 }

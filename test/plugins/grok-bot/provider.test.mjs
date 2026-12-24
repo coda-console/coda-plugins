@@ -1,4 +1,6 @@
 import { resourceRecords } from '../../helpers/resources.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
+import * as main from '../../../plugins/grok-bot/main.mjs';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -497,5 +499,73 @@ test('session read and post, and no draft, answer through the registered handler
   assert.deepEqual(manifest.coda, { channels: ['preview'] });
   assert.equal(manifest.contributes.views, undefined);
   assert.deepEqual(manifest.contributes.protocolImplementations, [SESSION, { kind: 'coda/resource@1', commands: { 'sign-in': 'scripts/sign-in.mjs' } }]);
-  assert.equal(manifest.engines.coda, 6);
+  assert.equal(manifest.engines.coda, 102);
+});
+
+// 经插件入口激活：宿主的记录在内存里，原生接口是假的；`timers` 是还没到点也没撤掉的计时器。
+function activation(t) {
+  const root = temporary(t), native = new FakeNative(), h = host(root), timers = new Set();
+  native.handler = async method => method === 'GetMe' ? Response.json({ authId: 'stable-account', name: '本人' }) : undefined;
+  // 一条历史消息：监听一旦走到它，就会排一个稳定计时器。
+  native.row('a', { kind: 'send-message', message: { type: 'text', content: 'first' } }, 1);
+  writeFileSync(join(root, 'native-auth.json'), JSON.stringify({ accessToken: 'fixture' }));
+  t.mock.method(globalThis, 'fetch', native.fetch);
+  const { setTimeout: set, clearTimeout: clear } = globalThis;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { const timer = set(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); return timer; });
+  t.mock.method(globalThis, 'clearTimeout', timer => { timers.delete(timer); clear(timer); });
+  const open = () => native.connections.filter(connection => !connection.closed).length;
+  const ticks = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
+  return { ...h, root, native, timers, open, ticks };
+}
+
+test('首次发布与降级补写都失败：监听停掉、不留计时器；再激活能成功', async t => {
+  const a = activation(t), errors = t.mock.method(console, 'error', () => {});
+  a.fail('replace');
+  const { put } = a.coda;
+  a.coda.put = async () => { a.coda.put = put; throw new Error('补写也没有收'); };
+  await assert.rejects(load(main, a.coda), /补写也没有收/);
+  await a.ticks();
+  assert.equal(a.open(), 0);
+  assert.equal(a.timers.size, 0);
+  assert.equal(errors.mock.callCount(), 0);
+  const plugin = await load(main, a.coda);
+  await a.ticks();
+  assert.equal(a.open(), 1);
+  assert.equal(a.records.size, 1);
+  await plugin.stop();
+  assert.equal(a.open(), 0);
+  assert.equal(a.timers.size, 0);
+});
+
+test('登录文件损坏：激活失败、什么都不留；修好后再激活能成功', async t => {
+  const a = activation(t), file = join(a.root, 'native-auth.json');
+  writeFileSync(file, '{');
+  await assert.rejects(load(main, a.coda), SyntaxError);
+  await a.ticks();
+  assert.equal(a.native.requests.length, 0);
+  assert.equal(a.timers.size, 0);
+  writeFileSync(file, JSON.stringify({ accessToken: 'fixture' }));
+  const plugin = await load(main, a.coda);
+  await a.ticks();
+  assert.equal(a.open(), 1);
+  await plugin.stop();
+  assert.equal(a.open(), 0);
+  assert.equal(a.timers.size, 0);
+});
+
+test('历史请求挂着时启动失败：清理立即结束，报的仍是原来的错误', async t => {
+  const a = activation(t), errors = t.mock.method(console, 'error', () => {}), { fetch } = globalThis;
+  let asked = 0, puts = 0, outcome;
+  // 历史请求一直不回，只有取消能让它结束（和真的 fetch 一样）。
+  t.mock.method(globalThis, 'fetch', (url, options) => !String(url).endsWith('/ListGrokBotTranscriptEntries') ? fetch(url, options)
+    : new Promise((resolve, reject) => { asked++; options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }); }));
+  a.fail('replace');
+  a.coda.put = async () => { puts++; throw new Error('补写也没有收'); };
+  load(main, a.coda).catch(error => { outcome = error; });
+  await a.ticks();
+  assert.equal(asked, 1);
+  assert.equal(outcome?.message, '补写也没有收');
+  assert.equal(puts, 1);
+  assert.equal(a.timers.size, 0);
+  assert.equal(errors.mock.callCount(), 0);
 });

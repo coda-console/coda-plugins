@@ -7,7 +7,7 @@
   "version": "0.1.1",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
-  "engines": { "node": ">=24", "coda": 66 },
+  "engines": { "node": ">=24", "coda": 102 },
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],

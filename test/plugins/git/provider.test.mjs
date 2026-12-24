@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { fixture, command, gateway, host } from './helpers.mjs';
 import { GitProvider } from '../../../plugins/git/lib/provider.mjs';
+import { activate, deactivate } from '../../../plugins/git/main.mjs';
 import { REGISTRY, SOURCE } from '../../../plugins/git/lib/definitions.mjs';
 import { TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { repository } from '../../../plugins/git/lib/git.mjs';
@@ -368,4 +369,43 @@ test('旧版写的 status.url 在启动后换成流的地址', async t => {
     status: { ready: true, url: `/v1/plugins/git/services/repository/repos/${id}` } });
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
   assert.deepEqual(get(h, id).status, { ready: true, url: address(id) });
+});
+
+// 让 `coda.serve` 登记出来的句柄撤回时拒绝一次。
+function rejectingServe(coda, error) {
+  const serve = coda.serve;
+  let failed = false;
+  coda.serve = async (...args) => {
+    const served = await serve(...args);
+    return { dispose: async () => { await served.dispose(); if (!failed) { failed = true; throw error; } } };
+  };
+}
+
+test('停止：某个登记撤销失败，仍等到在途交换结束，再抛出这个失败', async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state')), broken = new Error('撤下服务失败');
+  rejectingServe(h.coda, broken);
+  const provider = new GitProvider(h.coda); await provider.start();
+  const id = await register(h, 'source', { path: dir });
+  let release;
+  provider.lookup = () => new Promise(resolve => { release = resolve; });
+  const asked = h.served.stream({ kind: SOURCE, id }, 'transport',
+    new Request('http://stream/info/refs?service=git-upload-pack', { headers: { 'git-protocol': 'version=2' } })).catch(() => {});
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  let stopped = false;
+  const stopping = assert.rejects(provider.stop(), error => error === broken).then(() => { stopped = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, false, '交换还没结束');
+  release(null);
+  await stopping;
+  await asked;
+});
+
+test('启动失败、回收也失败：activate 抛出的仍是原来的错误', async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state')), broken = new Error('宿主拒绝写登记处');
+  rejectingServe(h.coda, new Error('撤下服务失败'));
+  h.coda.put = async () => { throw broken; };
+  const logged = []; t.mock.method(console, 'error', (...args) => logged.push(args.join(' ')));
+  await assert.rejects(activate(h.coda), error => error === broken);
+  assert.deepEqual(logged, ['[git] 启动失败后的回收出错：撤下服务失败']);
+  await deactivate();
 });
