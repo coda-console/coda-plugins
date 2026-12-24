@@ -1,12 +1,18 @@
 // 本机对话投影：按本机个人身份分目录，每个会话一个 JSON 文件（临时文件 + rename 原子替换，目录 0700、文件 0600）。
+// 存的是原件，读的时候才用当前的 parseEventRecord 解释。`<会话的哈希>.v2.json` 是 `{ v: 2, conv, root, peer, head, messages }`，每条是
+// `{ localSeq, author, id, version, body }`（账本给的原样，id 是记录 ID）。身份对得上、现在没有可显示内容的也存，占住位置，读的时候不给出来。
+// 0.7.0 及更早的 `<会话的哈希>.json` 只存了解释结果 `{ author, id, sentAt, localSeq, text, parts?, about? }`（id 是事件 ID，没有 body）：
+// 还没有 v2 文件时从它起步，条目原样带进来，账本里还有原件的在同步时换成原件；旧文件不再改动，退回旧版时照旧读它。
 // 三个量严格分开：eventId 只管消息身份（按作者 + eventId 幂等去重）；sentAt 是发送方时间，只显示；
-// localSeq 是会话内本机入库的严格递增序号（从 1 起），离线补进来的旧消息也拿新的更大序号，所以 head 一定前进。
+// localSeq 是会话内本机入库的严格递增序号（从 1 起），离线补进来的旧消息也拿新的更大序号。
+// head 是入库时就能显示的最新一条的 localSeq，所以来了新消息一定前进；补回原件、原来看不懂的后来看得懂都不动它。
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { invalidInput } from './envelope.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { EVENT_KIND, invalidInput, parseEventRecord } from './envelope.mjs';
 import { isAuthor } from '@coda-console/protocol/accord';
-import { isConversationId } from './identity.mjs';
+import { dmConversationId, isConversationId } from './identity.mjs';
 
 const CURSOR = /^[1-9]\d{0,15}$/;
 // read 一页的 UTF-8 JSON 至多这么多字节（宿主信封上限 1 MiB），留 256 字节给页外壳。
@@ -19,12 +25,12 @@ function cursorOf(name, value) {
 }
 
 // 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）。
-const view = accept => message => {
+const view = accept => ({ saved, message }) => {
   const parts = !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
     ? [{ type: 'text', text: message.text }] : message.parts;
   return {
     id: `${message.author}/${message.id}`,
-    cursor: String(message.localSeq),
+    cursor: String(saved.localSeq),
     sender: message.author,
     text: message.text,
     ...(parts ? { parts } : {}),
@@ -33,9 +39,22 @@ const view = accept => message => {
   };
 };
 
-const files = async dir => {
-  try { return (await readdir(dir)).filter(name => /^[0-9a-f]{24}\.json$/.test(name)); } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
+// 目录里存过的会话（文件名里的哈希），新旧两种文件算一个。
+const conversationsIn = async dir => {
+  try { return [...new Set((await readdir(dir)).map(name => /^([0-9a-f]{24})(?:\.v2)?\.json$/.exec(name)?.[1]).filter(Boolean))]; } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
 };
+const readOrNull = async path => {
+  try { return JSON.parse(await readFile(path, 'utf8')); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
+};
+const readSaved = async (dir, name) => await readOrNull(join(dir, `${name}.v2.json`)) ?? await readOrNull(join(dir, `${name}.json`));
+
+// 账本此刻的原件是不是旧条目当时的那一条：照存它的版本的规则解释原件，须正是存下的样子（0.7.0 之前不认得引用片段）。
+// 同一个 ID 重新发布可以换内容，对不上的不换，免得改掉已经显示过的历史。
+function matches(old, record, interpret) {
+  const { body } = record, shown = ({ sentAt, text, parts, about }) => ({ sentAt, text, parts, about });
+  const then = Array.isArray(body.parts) ? [record, { ...record, body: { ...body, parts: body.parts.filter(part => part?.type !== 'reference') } }] : [record];
+  return then.some(one => isDeepStrictEqual(shown(interpret(one)), shown(old)));
+}
 
 /** stateDir 下存过会话的各个人身份（会话文件里记的 root）。 */
 export async function storedRoots(stateDir) {
@@ -43,9 +62,9 @@ export async function storedRoots(stateDir) {
   let dirs;
   try { dirs = await readdir(join(stateDir, 'roots')); } catch (e) { if (e?.code === 'ENOENT') return found; throw e; }
   for (const dir of dirs) {
-    const [name] = await files(join(stateDir, 'roots', dir));
+    const [name] = await conversationsIn(join(stateDir, 'roots', dir));
     if (!name) continue;
-    const { root } = JSON.parse(await readFile(join(stateDir, 'roots', dir, name), 'utf8'));
+    const { root } = await readSaved(join(stateDir, 'roots', dir), name);
     if (isAuthor(root) && dir === digest(root)) found.push(root);
   }
   return found;
@@ -62,86 +81,98 @@ export function fitting(views, keepNewest) {
   return kept;
 }
 
-/** 本机 selfRoot 在 stateDir 下的会话投影。所有操作按调用顺序串行。 */
-export function createStore(stateDir, selfRoot) {
+/** 本机 selfRoot 在 stateDir 下的会话投影。所有操作按调用顺序串行。`parse` 是原件的解释，测试注入。 */
+export function createStore(stateDir, selfRoot, { parse = parseEventRecord } = {}) {
   if (!isAuthor(selfRoot)) throw new TypeError('selfRoot 不是合法的 Accord 公钥');
   const root = join(stateDir, 'roots', digest(selfRoot));
   const loaded = new Map();
   let tail = Promise.resolve(), counter = 0;
   const serial = run => { const result = tail.then(run); tail = result.catch(() => {}); return result; };
 
-  const remember = (conv, saved) => {
-    const messages = saved?.messages ?? [];
-    const state = { messages, peer: saved?.peer ?? null, seen: new Map(messages.map(m => [`${m.author}\n${m.id}`, m.localSeq])) };
-    loaded.set(conv, state);
-    return state;
-  };
-
-  async function load(conv) {
-    if (loaded.has(conv)) return loaded.get(conv);
-    let saved = null;
-    try { saved = JSON.parse(await readFile(join(root, `${digest(conv)}.json`), 'utf8')); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
-    return remember(conv, saved);
+  const interpreter = peer => record => parse({ ...record, kind: EVENT_KIND }, { selfRoot, peerAuthor: peer });
+  // 条目此刻要不要显示。原件第一次读到时才解释，结果留在内存的 `message`（不显示的为 null）；旧条目存的就是解释结果。
+  function visible(state, entry) {
+    if (entry.message === undefined) {
+      const event = entry.saved.body ? interpreter(state.peer)(entry.saved) : entry.saved;
+      entry.message = entry.saved.body && event.status !== 'ok' ? null : event;
+    }
+    return entry.message !== null;
   }
 
-  async function save(conv, state) {
+  // localSeq 从 1 连续递增、不删除，所以 localSeq 为 n 的条目就是 entries[n - 1]。
+  function remember(conv, saved) {
+    const entries = (saved?.messages ?? []).map(one => ({ saved: one }));
+    const seen = new Map(entries.map(({ saved: { author, id, body, localSeq } }) => [`${author}\n${body ? body.id : id}`, localSeq]));
+    const state = { entries, seen, peer: saved?.peer ?? null, head: saved?.head ?? entries.length };
+    loaded.set(conv, state);
+    return state;
+  }
+
+  const load = async conv => loaded.get(conv) ?? remember(conv, await readSaved(root, digest(conv)));
+
+  async function save(conv, { peer, head, entries }) {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const target = join(root, `${digest(conv)}.json`), temporary = `${target}.${process.pid}.${++counter}.tmp`;
+    const target = join(root, `${digest(conv)}.v2.json`), temporary = `${target}.${process.pid}.${++counter}.tmp`;
     try {
-      await writeFile(temporary, `${JSON.stringify({ v: 1, conv, root: selfRoot, peer: state.peer, messages: state.messages })}\n`, { mode: 0o600 });
+      await writeFile(temporary, `${JSON.stringify({ v: 2, conv, root: selfRoot, peer, head, messages: entries.map(entry => entry.saved) })}\n`, { mode: 0o600 });
       await rename(temporary, target);
     } catch (e) { await rm(temporary, { force: true }).catch(() => {}); throw e; }
   }
 
-  // 一批事件入库：已见的 O(1) 跳过，每个有新消息的会话只落盘一次；落盘失败的会话整批回滚。
-  async function add(events, peer) {
-    const results = [], touched = new Map();
-    for (const event of events) {
-      const state = await load(event.conv), key = `${event.author}\n${event.id}`;
-      if (state.seen.has(key)) { results.push({ inserted: false, localSeq: state.seen.get(key) }); continue; }
-      const message = { author: event.author, id: event.id, sentAt: event.sentAt, localSeq: state.messages.length + 1, text: event.text,
-        ...(event.parts ? { parts: event.parts } : {}), ...(event.about ? { about: event.about } : {}) };
-      if (!touched.has(event.conv)) touched.set(event.conv, { state, count: state.messages.length, peer: state.peer });
-      state.messages.push(message);
-      state.seen.set(key, message.localSeq);
-      if (peer !== undefined) state.peer = peer;
-      results.push({ inserted: true, localSeq: message.localSeq });
+  // 与 peer 的一批账本记录入库，新的按发送先后拿 localSeq；改在副本上做，落盘成功才换上，没有变化不写文件。
+  async function add(records, peer) {
+    const conv = dmConversationId(selfRoot, peer), interpret = interpreter(peer), results = [];
+    const accepted = records.map(record => ({ record, status: interpret(record).status }))
+      .filter(({ record, status }) => (status === 'ok' || status === 'ignored') && record.body.conv === conv)
+      .sort(({ record: a }, { record: b }) => (a.body.sentAt - b.body.sentAt) || (a.version - b.version)
+        || (a.author < b.author ? -1 : a.author > b.author ? 1 : 0) || (a.body.id < b.body.id ? -1 : a.body.id > b.body.id ? 1 : 0));
+    const known = await load(conv), state = { entries: [...known.entries], seen: new Map(known.seen), peer, head: known.head };
+    let changed = false;
+    for (const { record: { author, id, version, body }, status } of accepted) {
+      const key = `${author}\n${body.id}`, seq = state.seen.get(key), localSeq = seq ?? state.entries.length + 1;
+      const old = state.entries[localSeq - 1]?.saved, saved = { localSeq, author, id, version, body };
+      results.push({ inserted: !seq, localSeq });
+      if (old && (old.body || !matches(old, saved, interpret))) continue;
+      state.entries[localSeq - 1] = { saved };
+      state.seen.set(key, localSeq);
+      if (!old && status === 'ok') state.head = localSeq;
+      changed = true;
     }
-    for (const [conv, { state, count, peer: before }] of touched) {
-      try { await save(conv, state); } catch (e) {
-        for (const message of state.messages.splice(count)) state.seen.delete(`${message.author}\n${message.id}`);
-        state.peer = before;
-        throw e;
-      }
+    if (changed) {
+      await save(conv, state);
+      loaded.set(conv, state);
     }
     return results;
   }
 
   return {
-    /** 入库 parseEventRecord 解出的 `ok` 事件：`{ inserted, localSeq }`，重复的不改已有序号；`peer` 记进会话元数据。 */
-    ingest: (event, peer) => serial(async () => (await add([event], peer))[0]),
+    /** 入库与 peer 的一条账本记录 `{ author, id, version, body }`：`{ inserted, localSeq }`，重复的不改已有序号；身份对不上或撤回后的空体不收，为 undefined。 */
+    ingest: (record, peer) => serial(async () => (await add([record], peer))[0]),
 
-    /** 同一对端的一批事件入库：各自的 `{ inserted, localSeq }`。 */
-    ingestAll: (events, peer) => serial(() => add(events, peer)),
+    /** 与 peer 的一批账本记录入库；已入库、只有旧样子的，与账本原件对得上就换成原件。 */
+    ingestAll: (records, peer) => serial(() => add(records, peer)),
 
-    /** 本身份存过的会话：`[{ conv, peer, head }]`。 */
+    /** 本身份存过、有过可显示消息的会话：`[{ conv, peer, head }]`。 */
     conversations: () => serial(async () => {
       const found = [];
-      for (const name of await files(root)) {
-        const saved = JSON.parse(await readFile(join(root, name), 'utf8'));
-        const state = loaded.get(saved.conv) ?? remember(saved.conv, saved);
-        if (state.messages.length) found.push({ conv: saved.conv, peer: state.peer, head: String(state.messages.length) });
+      for (const name of await conversationsIn(root)) {
+        const saved = await readSaved(root, name);
+        const { peer, head } = loaded.get(saved.conv) ?? remember(saved.conv, saved);
+        if (head) found.push({ conv: saved.conv, peer, head: String(head) });
       }
       return found;
     }),
 
-    /** `author` 的事件 `eventId` 是否已在会话 `conv` 里入库；`eventId` 不是字符串为 false。 */
-    hasEvent: (conv, author, eventId) => serial(async () => typeof eventId === 'string' && (await load(conv)).seen.has(`${author}\n${eventId}`)),
+    /** `author` 的事件 `eventId` 是否已在会话 `conv` 里存了原件；`eventId` 不是字符串为 false。 */
+    hasOriginal: (conv, author, eventId) => serial(async () => {
+      const { entries, seen } = await load(conv);
+      return typeof eventId === 'string' && Boolean(entries[seen.get(`${author}\n${eventId}`) - 1]?.saved.body);
+    }),
 
-    /** 会话最新的游标（最大 localSeq 的十进制串），还没有消息为 null。 */
+    /** 会话的 `status.head`（十进制串），还没有可显示的消息为 null。 */
     head: conv => serial(async () => {
-      const { messages } = await load(conv);
-      return messages.length ? String(messages.length) : null;
+      const { head } = await load(conv);
+      return head ? String(head) : null;
     }),
 
     /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序。 */
@@ -151,16 +182,19 @@ export function createStore(stateDir, selfRoot) {
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
       const afterSeq = after === undefined ? undefined : cursorOf('after', after);
       const beforeSeq = before === undefined ? undefined : cursorOf('before', before);
-      const { messages } = await load(conv), count = messages.length;
-      // localSeq 从 1 连续递增、不删除，所以 localSeq 为 n 的消息就是 messages[n - 1]。
+      const state = await load(conv), { entries } = state, found = [], shown = entry => visible(state, entry);
+      // 跳过不显示的凑满 limit 条或直到尽头；more 只在那一头还有可显示的时为真。
       // 超出字节预算时：after 页裁掉较新的，最新页与 before 页裁掉较旧的，都置 more。
       if (afterSeq !== undefined) {
-        const views = messages.slice(afterSeq, afterSeq + limit).map(view(accept)), page = views.slice(0, fitting(views, false));
-        return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: page.length < views.length || afterSeq + limit < count };
+        let index = afterSeq;
+        for (; index < entries.length && found.length < limit; index++) if (shown(entries[index])) found.push(entries[index]);
+        const views = found.map(view(accept)), page = views.slice(0, fitting(views, false));
+        return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < views.length || entries.slice(index).some(shown) };
       }
-      const end = beforeSeq === undefined ? count : Math.min(beforeSeq - 1, count), start = Math.max(0, end - limit);
-      const views = messages.slice(start, end).map(view(accept)), page = views.slice(views.length - fitting(views, true));
-      return { messages: page, cursor: page.length ? page.at(-1).cursor : null, more: start > 0 || page.length < views.length };
+      let index = (beforeSeq === undefined ? entries.length : Math.min(beforeSeq - 1, entries.length)) - 1;
+      for (; index >= 0 && found.length < limit; index--) if (shown(entries[index])) found.unshift(entries[index]);
+      const views = found.map(view(accept)), page = views.slice(views.length - fitting(views, true));
+      return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < views.length || entries.slice(0, index + 1).some(shown) };
     }),
   };
 }

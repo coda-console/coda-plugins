@@ -15,7 +15,7 @@ import { Pace } from '../../../plugins/remote-browser/lib/pace.mjs';
 import { LEVELS, Screen } from '../../../plugins/remote-browser/lib/screen.mjs';
 import { decoder, event, frame, heartbeat } from '../../../plugins/remote-browser/lib/wire.mjs';
 import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
-import { tick } from './fake.mjs';
+import { PROGRAM, tick } from './fake.mjs';
 
 test('消息编解码：任意切开都读得回来', () => {
   const bytes = Buffer.concat([heartbeat(), event({ type: 'page', title: '标题' }), frame({ number: 70_000, still: true, first: 70_000, input: 70_001, browser: 99_999, quality: 85, scale: 'full', jpeg: Buffer.from([255, 216, 0]) })]);
@@ -554,29 +554,12 @@ test('固定画质不跟着线路变', async t => {
 });
 
 // —— 选哪个浏览器 ——
-// 名字里带 lingering 的留下一个辅助进程，等测试写了 `log.go`（或目录删了）才退。
-const FAKE = `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
-appendFileSync(process.env.RB_LOG, process.argv.slice(1).join(' ') + '\\n');
-if (process.argv[1].includes('nosandbox')) { console.error('FATAL: No usable sandbox!'); process.exit(1); }
-const { Socket } = await import('node:net');
-if (process.argv[1].includes('lingering')) (await import('node:child_process')).spawn('sh', ['-c', 'while [ -e "$RB_LOG" ] && [ ! -e "$RB_LOG.go" ]; do sleep 0.02; done'], { stdio: 'ignore' }).unref();
-const out = new Socket({ fd: 4 });
-let rest = '';
-new Socket({ fd: 3 }).setEncoding('utf8').on('data', chunk => {
-  rest += chunk;
-  for (let end; (end = rest.indexOf('\\0')) !== -1; rest = rest.slice(end + 1)) {
-    const { id, method } = JSON.parse(rest.slice(0, end));
-    out.write(JSON.stringify({ id, result: { product: 'Fake/1', zone: process.env.TZ } }) + '\\0', () => { if (method === 'Browser.close') process.exit(0); });
-  }
-}).on('end', () => process.exit(0));
-`;
 function launching(t, names, settings = { path: '', memory: 0 }, systemd = null) {
   const dir = mkdtempSync(join(tmpdir(), 'remote-browser-test-')), log = join(dir, 'log'), state = join(dir, 'state');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(state);
   writeFileSync(log, '');
-  const children = [], files = names.map(name => { const file = join(dir, `${name}.mjs`); writeFileSync(file, FAKE); chmodSync(file, 0o755); return file; });
+  const children = [], files = names.map(name => { const file = join(dir, `${name}.mjs`); writeFileSync(file, PROGRAM); chmodSync(file, 0o755); return file; });
   const coda = { plugin: { state }, async spawn(command, args, { env }) {
     if (command === 'systemctl' || (command === 'systemd-run' && !systemd)) throw new Error(`没有 ${command}`);
     if (command === 'systemd-run') {
@@ -663,6 +646,7 @@ test('进程组杀不掉、或看不了还在不在：不算退出，之后不�
     assert.ok(signals.includes('SIGKILL'));
     await assert.rejects(launcher.open({ scale: 1 }), problem);
     await assert.rejects(launcher.check(), problem);
+    assert.equal(launcher.problem?.message, problem.message);
     assert.equal(children.length, 1);
     kill.mock.restore();
   }
@@ -717,11 +701,18 @@ test('限内存：用真要用的命令探一次，成功才套，不成功直�
   }
 });
 
-test('都不行时说清原因：没装、沙箱不可用、设置里填的不在；连接时失败过的再试', async t => {
-  const { launcher, runs } = launching(t, ['nosandbox']);
+test('都不行时说清原因：没装、沙箱不可用、设置里填的不在；连接时失败过的再试，打开了就不再说不能用', async t => {
+  const { launcher, runs, files } = launching(t, ['nosandbox']);
+  utimesSync(files[0], 1, 1);
   await assert.rejects(launcher.check(), { code: 'browser_unavailable', message: /沙箱不可用/ });
   await assert.rejects(launcher.open({ scale: 1 }), { code: 'browser_unavailable', message: /沙箱不可用/ });
   assert.equal(runs().length, 2);
+  // 沙箱修好了，看文件的时间看不出来。
+  writeFileSync(files[0], PROGRAM.replace('nosandbox', '已经修好'));
+  utimesSync(files[0], 1, 1);
+  assert.match(launcher.problem.message, /沙箱不可用/);
+  await (await launcher.open({ scale: 1 })).close();
+  assert.equal(launcher.problem, null);
   await assert.rejects(launching(t, []).launcher.check(), /没有装 Chrome/);
   await assert.rejects(launching(t, ['good'], { path: '/nowhere/chrome', memory: 0 }).launcher.open({ scale: 1 }), /不存在：\/nowhere\/chrome/);
 });

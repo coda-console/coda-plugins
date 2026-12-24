@@ -1,6 +1,7 @@
 // 远程浏览器的插件入口：随后端启动，写资源行与自己的记录，登记两个入口：给机主的服务 page，给好友的流 page。浏览器有人连上才开。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Installer } from './lib/install.mjs';
 import { Launcher } from './lib/launch.mjs';
 import { friend, Remote } from './lib/remote.mjs';
 import { BROWSER, resourceSpec, KEY, RESOURCE } from './lib/resource.mjs';
@@ -16,8 +17,11 @@ export async function activate(coda, { platform = process.platform, ...options }
   const setting = (name, otherwise) => settings[`remote-browser.${name}`] ?? otherwise;
   const file = person => join(coda.plugin.state, person ? `pages-${person}.json` : 'pages.json');
   const launcher = new Launcher(coda, () => ({ path: setting('path', '').trim(), memory: setting('memoryLimit', 0) }), options);
+  const installer = new Installer(coda, { problem: () => launcher.problem, check: () => check(), ...options.install });
+  coda.onDispose(() => installer.close());
   const remote = new Remote({
     launcher,
+    installer,
     pages: {
       load(person) { try { return JSON.parse(readFileSync(file(person), 'utf8')); } catch { return {}; } },
       save(person, pages) { writeFileSync(file(person), JSON.stringify(pages), { mode: 0o600 }); },
@@ -38,12 +42,14 @@ export async function activate(coda, { platform = process.platform, ...options }
   };
   const minutely = setInterval(publish, 60_000);
   coda.onDispose(() => clearInterval(minutely));
-  const check = () => launcher.check().then(() => { remote.problem = null; }, error => { remote.problem = error.message; }).then(publish);
+  const check = () => launcher.check().then(() => { remote.problem = null; }, error => { remote.problem = error.message; throw error; }).finally(publish);
+  // 正在装的，装完自己会查。
+  const look = () => { if (!installer.running) check().catch(() => {}); };
   const watching = coda.settings.onChange(next => {
     const path = setting('path', '');
     settings = next;
     remote.rearm();
-    if (setting('path', '') !== path && remote.status.state === 'free') check();
+    if (setting('path', '') !== path && remote.status.state === 'free') look();
   });
   coda.onDispose(() => watching.dispose());
 
@@ -51,5 +57,6 @@ export async function activate(coda, { platform = process.platform, ...options }
   await coda.stream(BROWSER, 'page', (request, context) => remote.handle(request, context, friend), { ended: who => remote.ended(who) });
   await coda.put({ kind: BROWSER, key: 'local' }, { spec: { name: '远程浏览器' } });
   publish();
-  check();
+  look();
+  installer.watch();
 }

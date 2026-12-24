@@ -1,14 +1,14 @@
 // 消息里的引用片段（coda/session@1 的 `reference`）：单聊与群聊的发、收、读，以及新旧版本混用。
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { buildMessageEvent, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
+import { buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
-import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
 import { groupNetwork, invite, until } from './group-network-host.mjs';
 import { author, EVENT, friend, network, side } from './host.mjs';
 
@@ -112,18 +112,28 @@ test('不带引用的媒体消息：parts 与正文对不上也照旧', async t 
   for (const input of [{}, ACCEPT]) assert.deepEqual(shown(await alice.read(B, input)), [['看 [图片]', parts]]);
 });
 
-test('旧插件先存成纯文字的消息，升级后不重复、不回填，仍可读', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'friend-chat-'));
-  const conv = dmConversationId(A, B);
+test('0.6.2 只存下文字的消息：升级后从账本补回原件，读得到引用；head 不动、会话记录不重写、再同步不写文件', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'friend-chat-')), conv = dmConversationId(A, B), hash = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
+  const folder = join(dir, 'roots', hash(A)), file = join(folder, `${hash(conv)}.v2.json`);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, `${hash(conv)}.json`), JSON.stringify({ v: 1, conv, root: A, peer: B,
+    messages: [{ author: B, id: 'm1', sentAt: 5, localSeq: 1, text: WRITTEN, parts: [text('给你用 ')] }] }));
   const { recordId, body } = buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: WRITTEN, parts: [text('给你用 '), GIVEN] });
-  const record = { kind: EVENT, author: B, id: recordId, version: 5, body, audience: [A] };
-  // 旧插件丢掉不认得的片段再入库。
-  const stored = parseEventRecord({ ...record, body: { ...body, parts: [text('给你用 ')] } });
-  await createStore(dir, A).ingest(stored, B);
   const net = network();
-  net.ledger.push(record);
+  // 起来时账本里还没有原件，之后才同步到。
   const alice = await side(t, net, { root: A, friends: [friend(B)], dir });
   assert.deepEqual(shown(await alice.read(B, ACCEPT)), [[WRITTEN, [text('给你用 ')]]]);
+  const writes = alice.writes.length;
+  await net.deliver({ kind: EVENT, author: B, id: recordId, version: 5, body, audience: [A] });
+  await net.settled();
+  assert.deepEqual(shown(await alice.read(B, ACCEPT)), [[WRITTEN, [text('给你用 '), GIVEN]]]);
+  assert.deepEqual(shown(await alice.read(B)), [[WRITTEN, [text(WRITTEN)]]]);
+  assert.equal((await alice.session(B)).status.head, '1');
+  assert.equal(alice.writes.length, writes);
+  const { ino } = await stat(file);
+  await net.notify();
+  await net.settled();
+  assert.equal((await stat(file)).ino, ino);
 });
 
 test('群：带 target 的引用发送被拒；只当提到的引用群友收得到，带 accept 才给片段', async t => {

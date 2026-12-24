@@ -5,7 +5,7 @@ import { address } from './address.mjs';
 import { Batches } from './batches.mjs';
 import { Browser } from './browser.mjs';
 import { acked, checked, viewport, zone } from './events.mjs';
-import { Failure, invalid, Stuck, unlessStuck } from './failure.mjs';
+import { Failure, invalid, Missing, Stuck, unlessStuck } from './failure.mjs';
 import { MODES, Screen } from './screen.mjs';
 import { event as eventMessage, frame, heartbeat } from './wire.mjs';
 
@@ -52,15 +52,16 @@ async function bodyOf(request) {
 }
 
 export class Remote {
-  #launcher; #pages; #idleMinutes; #changed;
+  #launcher; #installer; #pages; #idleMinutes; #changed;
   // `#turn`：现在归谁用，{ who, leftAt }；断线后还留着，自己关闭或被停止才放手。`#browsing`：唯一的浏览器，
   // { who, opened, chrome, browser, closing }，从开始启动到完全退出都在；没退干净就一直占着。
   #turn = null; #browsing = null; #session = null; #timer = null;
 
-  // `launcher`：{ open({ person, scale, zone }), wipe(person), stuck }；`pages`：{ load(person), save(person, value) } 上次关闭前的标签页，
-  // `person` 是 `who.id`；`idleMinutes()`：断开多久后关；`changed()`：谁在用、什么时候关变了。
-  constructor({ launcher, pages, idleMinutes, changed = () => {} }) {
+  // `launcher`：{ open({ person, scale, zone }), wipe(person), stuck }；`installer`：{ running, state(), start() }，见 install.mjs；
+  // `pages`：{ load(person), save(person, value) } 上次关闭前的标签页，`person` 是 `who.id`；`idleMinutes()`：断开多久后关；`changed()`：谁在用、什么时候关变了。
+  constructor({ launcher, installer = { running: false }, pages, idleMinutes, changed = () => {} }) {
     this.#launcher = launcher;
+    this.#installer = installer;
     this.#pages = pages;
     this.#idleMinutes = idleMinutes;
     this.#changed = changed;
@@ -76,11 +77,16 @@ export class Remote {
 
   // `from` 从宿主给的 caller 认人：`owner` 或 `friend`，各管一个入口。
   async handle(request, { caller, signal }, from = owner) {
+    const who = from(caller);
     try {
-      const who = from(caller);
       if (!who) throw new Failure(403, 'forbidden', from === owner ? '远程浏览器只给机主自己的设备用' : '没有收到有效的好友身份');
       const url = new URL(request.url), route = `${request.method} ${url.pathname}`;
       if (route === 'POST /connect') return json(await this.#connect(await bodyOf(request), who, signal));
+      // 装浏览器只归机主，不看请求体。
+      if (['GET /install', 'POST /install'].includes(route)) {
+        if (!who.owner) throw new Failure(403, 'forbidden', '只有机主能安装浏览器');
+        return json(await (request.method === 'POST' ? this.#installer.start() : this.#installer.state()));
+      }
       if (!['GET /view', 'POST /input', 'POST /ack', 'POST /act'].includes(route)) throw new Failure(404, 'not_found', '没有这个接口');
       const session = this.#held(url.searchParams.get('session'), who);
       if (route === 'GET /view') return this.#view(session, signal);
@@ -90,6 +96,7 @@ export class Remote {
       if (route === 'POST /input') this.#input(session, body); else this.#ack(session, body);
       return new Response(null, { status: 204 });
     } catch (error) {
+      if (error instanceof Missing) return json({ error: { code: error.code, message: who.owner ? error.message : '请对方先安装浏览器' }, ...who.owner && { install: await this.#installer.state() } }, error.status);
       if (error instanceof Failure) return json({ error: { code: error.code, message: error.message }, ...error.more }, error.status);
       console.error('远程浏览器：', error);
       return json({ error: { code: 'browser_error', message: `浏览器没有做成：${error.message}` } }, 502);
@@ -144,6 +151,8 @@ export class Remote {
     // 停止分享时，宿主先断开在途的再叫收尾：断开了的不能再占上。
     if (signal?.aborted) throw this.#gone();
     if (this.#launcher.stuck) throw this.#launcher.stuck;
+    // 正在装：程序可能已经在了，还不能开。
+    if (this.#installer.running) throw new Missing();
     const turn = this.#take(who, auto);
     let browsing;
     try {

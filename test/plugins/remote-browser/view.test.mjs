@@ -7,7 +7,7 @@ import { AHEAD, Batches } from '../../../plugins/remote-browser/lib/batches.mjs'
 import { acked } from '../../../plugins/remote-browser/lib/events.mjs';
 import { build } from '../../../plugins/remote-browser/view/build.mjs';
 import { Keyboard, pieces, shortcut } from '../../../plugins/remote-browser/view/src/keys.mjs';
-import { ANSWER_WITHIN, delayOf, Link, SILENCE } from '../../../plugins/remote-browser/view/src/link.mjs';
+import { ANSWER_WITHIN, ASK_EVERY, delayOf, Link, SILENCE } from '../../../plugins/remote-browser/view/src/link.mjs';
 import { Lately, Meter } from '../../../plugins/remote-browser/view/src/meter.mjs';
 import { AHEAD as WINDOW, Outbox, PACE, RETRY } from '../../../plugins/remote-browser/view/src/outbox.mjs';
 import { dialogOf, pickable, speedOf } from '../../../plugins/remote-browser/view/src/panels.mjs';
@@ -514,12 +514,13 @@ test('弹窗的字；下拉框没有能选的', () => {
 function wire(t, connect = () => ({ session: 's' })) {
   timers(t);
   const states = [], events = [], server = { connect, stream: null, asked: [], act: signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) };
-  const fetch = async (url, { signal, body } = {}) => {
+  const fetch = async (url, { method, signal, body } = {}) => {
     const route = url.split('/').at(-1).split('?')[0];
     server.asked.push(route === 'connect' ? JSON.parse(body) : route);
     signal?.throwIfAborted();
     if (route === 'connect') { const answer = server.connect(); return answer.error ? Response.json(answer, { status: answer.status }) : Response.json(answer); }
     if (route === 'act') return server.act(signal);
+    if (route === 'install') return Response.json(server.install(method));
     return new Response(new ReadableStream({ start(controller) { server.stream = controller; controller.enqueue(new Uint8Array(heartbeat())); } }));
   };
   const link = new Link({ fetch, base: 'x:', hello: () => ({ quality: 'auto' }), on: { state: state => states.push(state), event: each => events.push(each), frame() {}, open: () => events.push('open') } });
@@ -572,6 +573,55 @@ test('连接：被接管、浏览器没了、没有浏览器、不给用，都�
   link.start();
   await settle();
   await stopped({ name: 'unavailable', reason: '原因' });
+});
+
+// 一个浏览器都没有的机器：`install` 是受控端说的安装状态。
+const bare = install => ({ status: 503, error: { code: 'browser_unavailable', message: '没有装' }, install });
+
+test('装浏览器：点了才装，显示真实进度，装好自动连上，不抢别人正在用的', async t => {
+  const ready = { state: 'ready', name: 'Google Chrome', size: 1000 }, { link, server, wait } = wire(t, () => bare(ready)), asked = [];
+  link.start();
+  await settle();
+  assert.deepEqual(link.state, { name: 'unavailable', reason: '没有装', install: ready });
+  let now = { state: 'running', step: 'check' };
+  server.install = method => { asked.push(method); return now; };
+  await wait(60_000);
+  assert.deepEqual(asked, []);
+  link.install();
+  await settle();
+  assert.deepEqual([link.state, asked], [{ name: 'installing', step: 'check', percent: undefined }, ['POST']]);
+  now = { state: 'running', step: 'download', percent: 42 };
+  await wait(ASK_EVERY);
+  assert.deepEqual([link.state, asked], [{ name: 'installing', step: 'download', percent: 42 }, ['POST', 'GET']]);
+  now = { state: 'done' };
+  server.connect = () => ({ session: 's' });
+  await wait(ASK_EVERY);
+  assert.equal(link.live, true);
+  assert.equal(server.asked.filter(each => each.quality).at(-1).auto, true);
+});
+
+test('装浏览器：离开再回来、断线恢复，都接着显示进度；没装成就停下说原因', async t => {
+  const running = { state: 'running', step: 'install' }, failed = { state: 'failed', reason: '断了', command: 'sudo x' };
+  const { link, server, wait } = wire(t, () => bare(running)), installing = { name: 'installing', step: 'install', percent: undefined };
+  let now = () => running;
+  server.install = () => now();
+  link.start();
+  await settle();
+  assert.deepEqual(link.state, installing);
+  link.stop();
+  link.resume();
+  await settle();
+  assert.deepEqual(link.state, installing);
+  now = () => { throw new TypeError('Failed to fetch'); };
+  await wait(ASK_EVERY);
+  assert.deepEqual(link.state, installing, '断一下，进度还在');
+  now = () => failed;
+  await wait(delayOf(0));
+  await wait(ASK_EVERY);
+  assert.deepEqual(link.state, { name: 'unavailable', reason: '断了', install: failed });
+  const { length } = server.asked;
+  await wait(60_000);
+  assert.equal(server.asked.length, length);
 });
 
 test('连接：别人在用、对方停止了分享，都停下不重试；一开始就不给用的说原因', async t => {
