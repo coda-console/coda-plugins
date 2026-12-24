@@ -154,12 +154,20 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .menu hr { border: 0; border-top: .5px solid var(--line); margin: 5px 10px; }
 
 /* 连接的状态：只有这一层变，布局不动。 */
-#over { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; background: #000; color: #fff; text-align: center;
-  padding: 20px max(24px, var(--right)) 20px max(24px, var(--left)); touch-action: none; }
+#over { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; gap: 10px; align-items: center; background: #000; color: #fff; text-align: center;
+  padding: 20px max(24px, var(--right)) 20px max(24px, var(--left)); overflow: auto; overscroll-behavior: contain; touch-action: pan-y; }
+/* 放得下就居中，放不下从头排起、能滑。 */
+#over::before, #over::after { content: ""; margin: auto; }
+#over > * { flex: none; }
 #over.dim { background: rgba(0,0,0,.5); }
 #over b { font-size: 16px; font-weight: 600; max-width: 420px; overflow-wrap: anywhere; }
 #over p { margin: 0; max-width: 360px; font-size: 14px; line-height: 1.5; color: rgba(255,255,255,.74); overflow-wrap: anywhere; }
-#over button { margin-top: 6px; min-height: 44px; padding: 0 22px; border-radius: 99px; background: #0A84FF; color: #fff; font-weight: 600; font-size: 15px; }
+#over button { margin-top: 6px; min-height: 44px; max-width: 100%; padding: 0 22px; border-radius: 99px; background: #0A84FF; color: #fff; font-weight: 600; font-size: 15px; }
+#over button.plain { background: rgba(255,255,255,.16); }
+#over .choices { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 12px; max-width: 100%; }
+#over pre { margin: 0; width: 100%; max-width: 560px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,.12); font: 12px/1.5 ui-monospace, Menlo, monospace; text-align: left; white-space: pre-wrap;
+  overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+#over progress { width: 220px; height: 6px; color-scheme: dark; accent-color: #0A84FF; }
 #over .warn { width: 26px; height: 26px; color: #FF9F0A; }
 .spin { width: 22px; height: 22px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
