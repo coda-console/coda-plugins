@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { address, allowed } from '../../../plugins/remote-browser/lib/address.mjs';
 import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { keyEvent } from '../../../plugins/remote-browser/lib/keys.mjs';
-import { isSnap, Launcher, memoryLimit, prepare } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { isSnap, Launcher, memoryLimit, prepare, windowed } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { KEY, resourceSpec } from '../../../plugins/remote-browser/lib/resource.mjs';
 import { Screen } from '../../../plugins/remote-browser/lib/screen.mjs';
 import { decoder, event, frame, heartbeat } from '../../../plugins/remote-browser/lib/wire.mjs';
@@ -151,7 +151,7 @@ new Socket({ fd: 3 }).setEncoding('utf8').on('data', chunk => {
   rest += chunk;
   for (let end; (end = rest.indexOf('\\0')) !== -1; rest = rest.slice(end + 1)) {
     const { id, method } = JSON.parse(rest.slice(0, end));
-    out.write(JSON.stringify({ id, result: { product: 'Fake/1' } }) + '\\0', () => { if (method === 'Browser.close') process.exit(0); });
+    out.write(JSON.stringify({ id, result: { product: 'Fake/1', zone: process.env.TZ } }) + '\\0', () => { if (method === 'Browser.close') process.exit(0); });
   }
 }).on('end', () => process.exit(0));
 `;
@@ -192,6 +192,32 @@ test('候选里挑带沙箱真能启动的，结果按路径与改动时间记�
   assert.equal(statSync(join(state, 'profile')).mode & 0o777, 0o700);
   launcher.wipe();
   assert.throws(() => statSync(join(state, 'profile')));
+});
+
+test('时区经 TZ 传入，没给就不设；关掉原生提示时，资料目录里别的设置留着', async t => {
+  const { launcher, state } = launching(t, ['good']), file = join(state, 'profile/Default/Preferences'), was = process.env.TZ;
+  delete process.env.TZ;
+  t.after(() => { if (was !== undefined) process.env.TZ = was; });
+  mkdirSync(join(state, 'profile/Default'), { recursive: true });
+  writeFileSync(file, JSON.stringify({ translate: { recents: ['zh'] }, session: { restore: 1 }, printing: { enabled: true } }));
+  for (const zone of ['Asia/Shanghai', undefined]) {
+    const chrome = await launcher.open({ scale: 1, zone });
+    assert.equal((await chrome.cdp.send('Browser.getVersion')).zone, zone);
+    await chrome.close();
+  }
+  const kept = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual([kept.translate, kept.session, kept.printing, kept.credentials_enable_service], [{ recents: ['zh'], enabled: false }, { restore: 1 }, { enabled: false }, false]);
+});
+
+test('有显卡的渲染节点才加 WebGL 的参数；只有虚拟显示设备、没有 /dev/dri 的不加', t => {
+  const { dir } = launching(t, []), dri = join(dir, 'dri'), gpu = () => windowed(1, dri).filter(arg => /gl|vulkan/i.test(arg));
+  assert.deepEqual(gpu(), []);
+  mkdirSync(dri);
+  writeFileSync(join(dri, 'card0'), '');
+  assert.deepEqual(gpu(), []);
+  assert.ok(windowed(1, dri).includes('--ozone-platform=headless'));
+  writeFileSync(join(dri, 'renderD128'), '');
+  assert.deepEqual(gpu(), ['--use-gl=angle', '--use-angle=vulkan', '--enable-features=Vulkan', '--disable-vulkan-surface']);
 });
 
 test('限内存：用真要用的命令探一次，成功才套，不成功直接启动并写明', async t => {

@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { address } from './address.mjs';
 import { Browser } from './browser.mjs';
-import { checked, viewport } from './events.mjs';
+import { checked, viewport, zone } from './events.mjs';
 import { Failure, invalid } from './failure.mjs';
 import { MODES, Screen } from './screen.mjs';
 import { event as eventMessage, frame, heartbeat } from './wire.mjs';
@@ -35,7 +35,7 @@ export class Remote {
   #launcher; #pages; #idleMinutes; #changed;
   #session = null; #running = null; #starting = null; #timer = null; #detached = null;
 
-  // `launcher`：{ open({ scale }), wipe() }；`pages`：{ load(), save(value) } 上次关闭前的标签页；
+  // `launcher`：{ open({ scale, zone }), wipe() }；`pages`：{ load(), save(value) } 上次关闭前的标签页；
   // `idleMinutes()`：断开多久后关；`changed()`：谁在用、什么时候关变了。
   constructor({ launcher, pages, idleMinutes, changed = () => {} }) {
     this.#launcher = launcher;
@@ -83,7 +83,7 @@ export class Remote {
   async #connect(body, caller, signal) {
     const view = viewport(body.viewport), quality = body.quality ?? 'auto';
     if (!MODES.includes(quality)) throw invalid(`quality 只能是 ${MODES.join('、')}`);
-    const browser = await this.#browser(view.dpr);
+    const browser = await this.#browser(view.dpr, zone(body.zone));
     if (signal?.aborted) {
       if (!this.#session) this.#detach();
       throw this.#gone();
@@ -104,14 +104,14 @@ export class Remote {
   }
 
   // 开着的，或开一个：上次关闭前的标签页放回来。几个人同时要的，等同一个。
-  async #browser(dpr) {
+  async #browser(dpr, zone) {
     await this.#running?.closing;
     if (this.#running) return this.#running.browser;
-    return this.#starting ??= this.#start(dpr >= 1.5 ? 2 : 1).finally(() => { this.#starting = null; });
+    return this.#starting ??= this.#start({ scale: dpr >= 1.5 ? 2 : 1, zone }).finally(() => { this.#starting = null; });
   }
-  async #start(scale) {
+  async #start({ scale, zone }) {
     let chrome;
-    try { chrome = await this.#launcher.open({ scale }); }
+    try { chrome = await this.#launcher.open({ scale, zone }); }
     catch (error) { this.problem = error.message; this.#changed(); throw error; }
     const browser = new Browser(chrome.cdp, { scale }), running = { chrome, browser, closing: null };
     const gone = chrome.exited.then(() => { throw new Failure(503, 'browser_unavailable', '浏览器一打开就退出了'); });

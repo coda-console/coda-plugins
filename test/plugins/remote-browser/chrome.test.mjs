@@ -70,9 +70,17 @@ const PAGES = {
     </script>`,
   '/touchy-frame': () => `<body style="margin:0"><input id=q style="width:200px;height:40px"><script>
     q.addEventListener('touchend', event => { event.preventDefault(); q.focus(); });</script>`,
+  // 网页自己读身份，报给测试的服务。`?` 后面写的是哪一处读的。
+  '/who': port => `<body onclick="window.open('/who?popup')"><script>
+      // iframe 一开始还没有大小，等排好版再读；别的一载入就读。
+      setTimeout(() => fetch('http://127.0.0.1:${port}/told', { method: 'POST', body: JSON.stringify({ at: location.search.slice(1), ua: navigator.userAgent, brands: navigator.userAgentData?.brands.map(each => each.brand).join(), webdriver: navigator.webdriver,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight] }) }), location.search === '?frame' ? 300 : 0);
+      if (location.search === '?top') document.write('<iframe src="http://localhost:${port}/who?frame"></iframe>');
+    </script>`,
+  '/print': () => `<title>打印</title><button ${box('go', 20)} onclick="print();document.title='接着走'">打印</button><input ${box('after', 80)} oninput="document.title=this.value">`,
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
-let server, dir, snapDir, service, put = [], children = [];
+let server, dir, snapDir, service, put = [], children = [], told = [], asked = [];
 const coda = {
   views: { register() {} }, plugin: {},
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
@@ -95,8 +103,8 @@ const size = jpeg => { for (let i = 2; i < jpeg.length; i += 2 + jpeg.readUInt16
 const tapAt = async (page, x, y) => { await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y }] }, { type: 'touch', phase: 'end', points: [] }]); };
 const tap = (page, top) => tapAt(page, 60, top + 20);
 const titled = (page, title) => until(`标题「${title}」`, () => page.events('page').at(-1)?.title === title);
-const phone = async (path = '/', viewport = VIEWPORT) => {
-  const page = client(remote, PHONE, { acks: true }), answer = await page.connect(viewport);
+const phone = async (path = '/', viewport = VIEWPORT, zone) => {
+  const page = client(remote, PHONE, { acks: true }), answer = await page.connect(viewport, { zone });
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   await page.view();
   if (path) {
@@ -111,6 +119,8 @@ before(async () => {
   if (skip) return;
   server = createServer((request, response) => {
     const url = new URL(request.url, 'http://x');
+    if (url.pathname === '/told') return void request.toArray().then(body => { told.push(JSON.parse(Buffer.concat(body))); response.end(); });
+    if (url.pathname === '/who') asked.push({ at: url.search.slice(1), headers: request.headers });
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
     response.setHeader('content-type', 'text/html; charset=utf-8');
     const page = PAGES[url.pathname]?.(server.address().port);
@@ -384,4 +394,52 @@ test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }
   assert.equal(existsSync(profile), true);
   assert.equal((await last.act({ action: 'clear' })).status, 200);
   assert.equal(existsSync(profile), false);
+});
+
+test('打印：网页接着往下走，还能打字', { skip }, async () => {
+  const page = await phone('/print');
+  await tap(page, 20);
+  await titled(page, '接着走');
+  await tap(page, 80);
+  await until('焦点', () => page.events('focus').at(-1)?.editable);
+  await page.input([{ type: 'text', text: '还能打字' }]);
+  await titled(page, '还能打字');
+});
+
+test('关掉最后一个标签页：留下一个空白页，浏览器还在', { skip }, async () => {
+  const page = await phone('/second'), { tabs } = page.events('tabs').at(-1);
+  for (const { id } of tabs) assert.equal((await page.act({ action: 'close-tab', tab: id })).status, 200);
+  await until('空白页', () => { const now = page.events('tabs').at(-1).tabs; return now.length === 1 && now[0].url === '' && !tabs.some(tab => tab.id === now[0].id); });
+  await sleep(1000);
+  assert.equal(page.ended, false);
+  await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}/second` });
+  await titled(page, '第二页');
+});
+
+const headless = process.platform === 'linux' ? false : '这里的 Chrome 是无头启动的（不在桌面上弹窗口），身份与正式的不同，只在 Linux 上验';
+test('网页读到的身份：普通的 Linux Chrome，顶层页、跨源 iframe、新窗口一致', { skip: skip || headless }, async t => {
+  await (await phone(null)).act({ action: 'close' });
+  const page = await phone(null, { width: 1200, height: 800, dpr: 2, mobile: false }, 'Pacific/Auckland');
+  // 平常大小的窗口，和拉得比屏幕还大的。
+  for (const [width, height] of [[1200, 800], [2600, 1500]]) {
+    await page.act({ action: 'viewport', viewport: { width, height, dpr: 2, mobile: false } });
+    told.length = asked.length = 0;
+    await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}/who?top` });
+    await until('前两处报了', () => told.length === 2);
+    await page.input(['down', 'up'].map(phase => ({ type: 'mouse', phase, x: 600, y: 700, button: 'left', clicks: 1 })));
+    await until('三处都报了', () => told.length === 3);
+    t.diagnostic(JSON.stringify(told));
+    for (const at of ['top', 'frame', 'popup']) {
+      const { ua, brands, webdriver, zone, screen, inner, outer } = told.find(each => each.at === at), { headers } = asked.find(each => each.at === at);
+      assert.match(ua, /^Mozilla\/5\.0 \(X11; .*Linux x86_64\) .* Chrome\/[\d.]+ Safari\/537\.36$/, at);
+      assert.equal(headers['user-agent'], ua, at);
+      assert.doesNotMatch(`${brands} ${Object.entries(headers)}`, /Headless/i, at);
+      assert.match(headers['sec-ch-ua'], /Chrom/, at);
+      assert.deepEqual([webdriver, zone], [false, 'Pacific/Auckland'], at);
+      for (const size of [inner, outer]) assert.ok(size[0] <= screen[0] && size[1] <= screen[1], `${at}：窗口 ${size}，屏幕 ${screen}`);
+    }
+    assert.equal(new Set(told.map(each => each.ua + each.brands)).size, 1);
+    assert.equal(new Set(asked.map(({ headers }) => headers['sec-ch-ua'] + headers['sec-ch-ua-platform'] + headers['sec-ch-ua-mobile'])).size, 1);
+  }
+  await page.act({ action: 'close' });
 });

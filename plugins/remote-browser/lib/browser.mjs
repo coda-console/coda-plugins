@@ -2,6 +2,7 @@
 import { allowed, web } from './address.mjs';
 import { Failure } from './failure.mjs';
 import { keyEvent } from './keys.mjs';
+import { SCREEN } from './launch.mjs';
 import { BINDING, SOURCE, WORLD } from './world.mjs';
 
 const BLANK = 'about:blank';
@@ -120,7 +121,9 @@ export class Browser {
   #emulate(tab) {
     if (!tab?.session || !this.#view) return;
     const { width, height, dpr, mobile } = this.#metrics();
-    this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
+    this.#send(tab, 'Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile,
+      // 手机的屏幕就是视口；电脑的窗口比屏幕还大时，屏幕跟着变大。
+      ...(mobile ? {} : { screenWidth: Math.max(SCREEN[0], width), screenHeight: Math.max(SCREEN[1], height) }) });
     this.#send(tab, 'Emulation.setTouchEmulationEnabled', { enabled: this.#view.mobile, ...(this.#view.mobile ? { maxTouchPoints: 5 } : {}) });
   }
   startCast({ quality, nth, full = false }) {

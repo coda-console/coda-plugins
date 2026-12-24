@@ -1,5 +1,5 @@
 // 选一个带沙箱真能启动的 Chrome，用我们自己的资料目录把它开起来。绝不加 --no-sandbox。
-import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, globSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, totalmem } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -11,8 +11,20 @@ const MB = 1024 * 1024, MIN_MEMORY = 600, MAX_MEMORY = 4096;
 const STARTS = 20_000, CLOSES = 5_000;
 // 标准输入输出接成 Chrome 的 DevTools 管道（它认 3、4 两个描述符）；标准输入一关，Chrome 自己退出。插件的令牌不留给它。
 const PIPE = 'unset CODA_TOKEN; exec 3<&0 4>&1 0</dev/null 1>/dev/null; exec "$@"';
-const ARGS = ['--headless=new', '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
-  '--disable-breakpad', '--disable-crash-reporter', '--disable-background-networking'];
+// 网页读到的屏幕，CSS 像素。
+export const SCREEN = [1920, 1080];
+// 有显卡的渲染节点才加这几个，让 WebGL 用上真的显卡；没有还加，显卡进程会反复崩溃。有节点但没有 Vulkan 或只有软件画的，Chrome 自己退回没有 WebGL。
+const GPU = ['--use-gl=angle', '--use-angle=vulkan', '--enable-features=Vulkan', '--disable-vulkan-surface'];
+// Linux 上走普通有窗口的路径，只是不接显示器：网页读到的就是一个普通的 Chrome，窗口铺满屏幕。
+// 有窗口的 Chrome 关掉最后一页就退出，--keep-alive-for-test 让它留着，等我们补一张空白的。
+// 别的系统（只有测试会在上面开）照旧无头，不然会在桌面上弹出窗口。
+export const windowed = (scale, dri = '/dev/dri') => ['--ozone-platform=headless', `--ozone-override-screen-size=${SCREEN.map(side => side * scale)}`, `--window-size=${SCREEN}`, '--window-position=0,0',
+  '--disable-blink-features=AutomationControlled', '--keep-alive-for-test',
+  ...globSync(join(dri, 'renderD*')).length ? GPU : []];
+const ARGS = ['--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', '--disable-breakpad', '--disable-crash-reporter', '--disable-background-networking',
+  '--password-store=basic', '--mute-audio', '--hide-crash-restore-bubble'];
+// 画面里看不见的原生提示都关掉：打印（不关的话网页停在 print() 那里）、保存密码、翻译、保存地址与银行卡。
+const PREFERENCES = { 'printing.enabled': false, 'credentials_enable_service': false, 'translate.enabled': false, 'autofill.profile_enabled': false, 'autofill.credit_card_enabled': false };
 
 // 内存上限（MB）：0 是自动，取物理内存的 45%。
 export const memoryLimit = (asked, total = totalmem()) => asked > 0 ? Math.max(MIN_MEMORY, asked) : Math.round(Math.min(MAX_MEMORY, Math.max(MIN_MEMORY, total / MB * 0.45)));
@@ -78,10 +90,10 @@ export class Launcher {
   }
 
   // 开一个来用：先试没失败过的；以前失败的可能已经修好（如装了沙箱），最后也再试一次。
-  async open({ scale }) {
+  async open({ scale, zone }) {
     const problems = [], failed = file => this.#known(file)?.problem ? 1 : 0;
     for (const file of this.#files().toSorted((a, b) => failed(a) - failed(b))) {
-      try { return await this.#start(file, { profile: this.#profile(file), scale }); } catch (error) { problems.push(error.message); }
+      try { return await this.#start(file, { profile: this.#profile(file), scale, zone }); } catch (error) { problems.push(error.message); }
     }
     throw this.#refused(problems);
   }
@@ -100,16 +112,17 @@ export class Launcher {
     } catch { return false; }
   }
 
-  async #start(file, { profile, scale }) {
+  async #start(file, { profile, scale, zone }) {
     prepare(profile);
+    prefer(profile);
     const snap = isSnap(file), limit = `MemoryMax=${memoryLimit(this.#settings().memory)}M`;
     // snap 版会把自己搬进另一个 scope，套在外面的管不住它，要等它起来再设；别的先用真要用的那种命令探一次，成功才套。
     const scope = ['--user', '--scope', '--quiet', '--collect', '-p', limit, '--'];
     const systemd = await (snap ? this.#run('systemctl', ['--user', 'show-environment']) : this.#run('systemd-run', [...scope, 'true']));
     const under = systemd && !snap ? ['systemd-run', ...scope] : [];
-    const [command, ...args] = [...under, 'sh', '-c', PIPE, 'sh', file, ...ARGS, `--force-device-scale-factor=${scale}`, `--user-data-dir=${profile}`, 'about:blank'];
+    const [command, ...args] = [...under, 'sh', '-c', PIPE, 'sh', file, ...process.platform === 'linux' ? windowed(scale) : ['--headless=new'], ...ARGS, `--force-device-scale-factor=${scale}`, `--user-data-dir=${profile}`, 'about:blank'];
     let child;
-    try { child = await this.#coda.spawn(command, args, { env: this.#env() }); }
+    try { child = await this.#coda.spawn(command, args, { env: { ...this.#env(), ...zone && { TZ: zone } } }); }
     catch (error) { throw new Error(`启动 ${file} 失败：${error.message}`); }
     let said = '';
     child.stderr.on('data', chunk => { said = (said + chunk).slice(-8192); });
@@ -162,4 +175,17 @@ export function prepare(profile) {
   if (lock === `${hostname()}-${pid}`) try { command = readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch {}
   if (command.includes(profile)) throw new Error(`${profile} 正被另一个 Chrome 使用`);
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) rmSync(join(profile, name), { force: true });
+}
+
+// 写进 Chrome 自己的设置文件，别的设置不动。
+function prefer(profile) {
+  const file = join(profile, 'Default', 'Preferences');
+  let kept = {};
+  try { kept = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 第一次开，还没有 */ }
+  for (const [path, value] of Object.entries(PREFERENCES)) {
+    const names = path.split('.'), last = names.pop();
+    names.reduce((at, name) => at[name] ??= {}, kept)[last] = value;
+  }
+  mkdirSync(join(profile, 'Default'), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify(kept), { mode: 0o600 });
 }

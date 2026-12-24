@@ -9,7 +9,7 @@ function setup(t, { idle = 10, answers, saved = {}, save } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
   const chromes = [], kept = { pages: saved, wiped: 0 };
   const remote = new Remote({
-    launcher: { async open({ scale }) { const chrome = new FakeChrome(answers); chrome.scale = scale; chromes.push(chrome); return chrome; }, wipe() { kept.wiped++; } },
+    launcher: { async open({ scale, zone }) { const chrome = new FakeChrome(answers); Object.assign(chrome, { scale, zone }); chromes.push(chrome); return chrome; }, wipe() { kept.wiped++; } },
     pages: { load: () => kept.pages, save: save ?? (pages => { kept.pages = pages; }) },
     idleMinutes: () => idle,
   });
@@ -44,6 +44,19 @@ test('连上：回答会话与标签页，画面流先给现状与一张清晰�
   assert.deepEqual(page.events('tabs')[0], { type: 'tabs', tabs: [{ id: 't1', url: '', title: '', loading: false }], active: 't1' });
   assert.equal(page.frames()[0].still, true);
   assert.equal((await page.view()).body.error.code, 'view_open');
+});
+
+test('时区：打开浏览器时用这台设备的；没带或不认识的用机器自己的；开着时不为它重开', async t => {
+  const { remote, chromes } = setup(t);
+  for (const [given, used] of [['Asia/Shanghai', 'Asia/Shanghai'], ['asia/tokyo', 'Asia/Tokyo'], [undefined, undefined], ['Asia/Nowhere', undefined], ['+08:00', undefined], ['../etc/passwd', undefined], [8, undefined]]) {
+    const page = client(remote);
+    assert.equal((await page.connect(VIEWPORT, { zone: given })).status, 200);
+    assert.equal(chromes.at(-1).zone, used);
+    const { length } = chromes;
+    await page.connect(VIEWPORT, { zone: 'Europe/Paris' });
+    assert.equal(chromes.length, length);
+    await page.act({ action: 'close' });
+  }
 });
 
 test('新连接接管旧的：旧的收到是谁，流结束，会话作废', async t => {
@@ -292,7 +305,7 @@ test('电脑版：排版换成 1280 宽，坐标随之', async t => {
   await page.act({ action: 'desktop', on: true });
   await tick();
   assert.deepEqual(page.events('viewport').at(-1), { type: 'viewport', width: 1280, height: 2770, dpr: 2, mobile: false, desktop: true });
-  assert.deepEqual(chrome.of('Emulation.setDeviceMetricsOverride').at(-1).params, { width: 1280, height: 2770, deviceScaleFactor: 2, mobile: false });
+  assert.deepEqual(chrome.of('Emulation.setDeviceMetricsOverride').at(-1).params, { width: 1280, height: 2770, deviceScaleFactor: 2, mobile: false, screenWidth: 1920, screenHeight: 2770 });
 });
 
 test('不是 Linux 的机器：不写资源行，页面得到原因', async () => {

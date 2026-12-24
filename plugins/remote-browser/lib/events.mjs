@@ -36,3 +36,9 @@ export function viewport(value) {
   if (dpr <= 0 || dpr > 10) throw invalid('viewport.dpr 不对');
   return { width: size(value.width, 'width'), height: size(value.height, 'height'), dpr, mobile: value.mobile === true };
 }
+
+// 设备的时区（IANA 名）；没带或不认识的当作没说。`+08:00` 这种 Intl 也认，但放进 TZ 里方向是反的，不要。
+export function zone(value) {
+  if (typeof value !== 'string' || !/^[a-z]/i.test(value)) return undefined;
+  try { return new Intl.DateTimeFormat('en', { timeZone: value }).resolvedOptions().timeZone; } catch { return undefined; }
+}

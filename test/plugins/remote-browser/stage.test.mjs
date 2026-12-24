@@ -21,7 +21,7 @@ test('联调台半路没开成：端口、进程、临时目录都不留', { ski
   assert.deepEqual(left(), [[], []]);
   await new Promise(resolve => taken.close(resolve));
   // 浏览器已经在开了才失败。
-  await assert.rejects(open({ pages: {}, port, starts: 300 }), /启动时的检查/);
+  await assert.rejects(open({ pages: {}, port, starts: 100 }), /启动时的检查/);
   assert.deepEqual(left(), [[], []]);
   const again = createServer().listen(port, '127.0.0.1');
   await once(again, 'listening');

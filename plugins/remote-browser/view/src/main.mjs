@@ -24,7 +24,7 @@ const viewport = () => ({ width: side(stage.clientWidth), height: side(stage.cli
 let asked = '';
 const link = new Link({
   fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
-  hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me }; },
+  hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }; },
   on: {
     open() { turning = 0; outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
     state: render,

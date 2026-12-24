@@ -69,8 +69,8 @@ export function client(remote, caller = LOCAL, { acks = false } = {}) {
     ask, read, ended: false,
     events: type => read.filter(each => each.event?.type === type).map(each => each.event),
     frames: () => read.filter(each => each.type === 2),
-    async connect(viewport = VIEWPORT, quality) {
-      const answer = await ask('/connect', { viewport, quality });
+    async connect(viewport = VIEWPORT, { quality, zone } = {}) {
+      const answer = await ask('/connect', { viewport, quality, zone });
       self.session = answer.body.session;
       return answer;
     },
