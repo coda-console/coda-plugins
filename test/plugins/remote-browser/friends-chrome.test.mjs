@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
 import { author, client, friendOf, LOCAL } from './fake.mjs';
 import { open, skip, sleep, until } from './stage.mjs';
+import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 
 const A = friendOf('a'), B = friendOf('b');
 // 登录：写一份 Cookie 与 localStorage；/me 把读到的写进标题。
@@ -91,10 +92,19 @@ test('清除数据只动自己那份', { skip }, async () => {
   await stage.service('/connect', { viewport: { width: 300, height: 300, dpr: 1, mobile: false } }).then(({ session }) => stage.service(`/act?session=${session}`, { action: 'close' }));
 });
 
-test('界面：好友操作后画面跟着变、量得出快慢；被机主接过去、有人在用、停止分享，各有说明，不自己重连', { skip }, async () => {
+test('界面：好友操作后画面跟着变、量得出快慢；画面流开不了能重试；被机主接过去、有人在用、停止分享，各有说明，不自己重连', { skip }, async t => {
   const says = (page, text) => page.until(text, `!document.getElementById('over').hidden && document.getElementById('over').textContent.includes(${JSON.stringify(text)})`, 10_000);
-  const live = page => page.until('连上', '!document.getElementById("where").disabled', 15_000);
+  const live = page => page.until('连上', "document.querySelector('#where[aria-label]:enabled') !== null", 15_000);
+  const send = Cdp.prototype.send;
+  let refusing = true;
+  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
+    return refusing && method === 'Page.startScreencast' ? Promise.reject(new Error(`${method}：Not attached to an active page`)) : send.call(this, method, ...rest);
+  });
   const theirs = await stage.view({ as: 'friend-a' });
+  await says(theirs, '画面没出来');
+  refusing = false;
+  await theirs.press('重试');
+  await theirs.until('恢复', 'document.getElementById("over").hidden');
   await live(theirs);
   await theirs.goto('/press');
   await theirs.titled('没按');
