@@ -163,7 +163,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
-- `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
+- `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
 - `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell）。客体不能访问项目机的钥匙串。
 
