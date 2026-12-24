@@ -153,7 +153,7 @@ export class Panels {
         this.#mac ? null : el('button', { role: 'switch', 'aria-checked': String(desktop), onclick: () => setDesktop(!desktop) }, '电脑版网页', el('i', { className: 'switch' }))),
       speed,
       el('div', { className: 'list' },
-        el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
+        el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `你在 ${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
         el('button', { className: 'red', onclick: () => { this.close(); quit(); } }, el('span', {}, '关闭浏览器', el('small', {}, '登录状态会保留')))),
     ]);
   }
