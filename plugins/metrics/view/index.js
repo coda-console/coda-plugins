@@ -24,11 +24,11 @@ function when(at) {
   const d = new Date(at);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-function zone() {
-  const offset = -(/* @__PURE__ */ new Date()).getTimezoneOffset(), minutes = Math.abs(offset);
-  return `时间按 ${Intl.DateTimeFormat().resolvedOptions().timeZone}（UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}）`;
+function stamp(at) {
+  const offset = -new Date(at).getTimezoneOffset(), minutes = Math.abs(offset);
+  return `${when(at)} UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
 }
-var range = ({ earliestAt, latestAt }) => earliestAt === null || latestAt === null ? "暂无数据" : `${when(earliestAt)} – ${when(latestAt)}`;
+var range = ({ earliestAt, latestAt }, write = when) => earliestAt === null || latestAt === null ? "暂无数据" : `${write(earliestAt)} – ${write(latestAt)}`;
 function span(ms) {
   if (ms >= DAY) return `${+(ms / DAY).toFixed(1)} 天`;
   if (ms >= HOUR) return `${+(ms / HOUR).toFixed(1)} 小时`;
@@ -296,18 +296,17 @@ function SourceFacts({ source }) {
     ] })
   ] });
 }
-var excerptOf = (lines, ...times) => (times.some((at) => at !== null) ? [...lines, zone()] : lines).join("\n");
-var sourceExcerpt = (source, host) => excerptOf([
+var sourceExcerpt = (source, host) => [
   `采集源：${source.sourceName}`,
   `机器：${host}`,
   `对象 ID：${source.objectId}`,
   `序列数：${count(source.seriesCount)}`,
   `点数：${perTier(source)}`,
   `估算大小：${bytes(source.estimatedBytes)}`,
-  `可查区间：${range(source)}`,
-  `最后写入：${source.lastWriteAt ? when(source.lastWriteAt) : "尚无写入"}`,
+  `可查区间：${range(source, stamp)}`,
+  `最后写入：${source.lastWriteAt ? stamp(source.lastWriteAt) : "尚无写入"}`,
   ...source.lastError ? [`来源错误：${source.lastError}`] : []
-], source.earliestAt, source.lastWriteAt);
+].join("\n");
 function Catalogue({ sought, ...props }) {
   const [open, setOpen] = useState2(false), args = sought?.args;
   useEffect(() => {
@@ -327,14 +326,14 @@ function SeriesPage({ storage, source, host, seeking, cursor }) {
   ] }) });
 }
 var precision = ({ resolutions }) => resolutions.join(" / ") || "无";
-var seriesExcerpt = (item) => excerptOf([
+var seriesExcerpt = (item) => [
   `序列：${item.name}${item.unit && `（单位 ${item.unit}）`}`,
   `类型：${item.kind}`,
   `来源：${item.source.sourceName}`,
   `机器：${item.host}`,
-  `可查窗口：${range(item)}`,
+  `可查窗口：${range(item, stamp)}`,
   `精度：${precision(item)}`
-], item.earliestAt);
+].join("\n");
 var SeriesRow = ({ item }) => /* @__PURE__ */ jsx5(Askable2, { title: item.name, kind: "序列", args: { source: item.source.sourceId, series: item.id }, excerpt: () => seriesExcerpt(item), children: /* @__PURE__ */ jsx5(Row, { wrap: true, title: item.name, note: `可查窗口 ${range(item)} · 精度 ${precision(item)}`, status: /* @__PURE__ */ jsxs3(Fragment3, { children: [
   /* @__PURE__ */ jsx5(Tag, { children: item.kind }),
   item.unit && /* @__PURE__ */ jsx5(Tag, { children: item.unit })

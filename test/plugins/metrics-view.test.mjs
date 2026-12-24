@@ -1116,7 +1116,7 @@ test('旁边没有能写的输入框时没有「问 Agent」', async t => {
   assert.equal(askButtons(page).length, 0);
 });
 
-test('问 Agent：摘录写明机器名与来源名，有时间的写明时区；两个来源的同名同 ID 序列 args 不同', async t => {
+test('问 Agent：摘录写明机器名与来源名，时刻带偏移；两个来源的同名同 ID 序列 args 不同', async t => {
   process.env.TZ = 'Asia/Shanghai';
   t.after(() => { process.env.TZ = 'UTC'; });
   const describe = ({ sourceId }) => ({ series: [{ ...catalog[0], sourceId, seriesId: `${sourceId}/cpu` }], nextCursor: null });
@@ -1128,10 +1128,9 @@ test('问 Agent：摘录写明机器名与来源名，有时间的写明时区�
   await ask(page.root.querySelector('[aria-label="问 Agent：Router"]'));
   await ask(page.root.querySelector('[aria-label="问 Agent：Mac mini"]'));
   const [first, second, source, written] = log.shared;
-  const ZONE = '时间按 Asia/Shanghai（UTC+08:00）';
   assert.deepEqual(first, {
     to: 'composer', title: 'CPU 占用', kind: '序列', args: { source: 's-a', series: 's-a/cpu' },
-    excerpt: ['序列：CPU 占用（单位 %）', '类型：gauge', '来源：Mac mini', '机器：Studio', '可查窗口：2026-06-07 20:00:00 – 2026-06-10 20:00:00', '精度：raw / 1m', ZONE].join('\n'),
+    excerpt: ['序列：CPU 占用（单位 %）', '类型：gauge', '来源：Mac mini', '机器：Studio', '可查窗口：2026-06-07 20:00:00 UTC+08:00 – 2026-06-10 20:00:00 UTC+08:00', '精度：raw / 1m'].join('\n'),
   });
   assert.deepEqual(second.args, { source: 's-b', series: 's-b/cpu' });
   assert.match(second.excerpt, /来源：Router\n机器：Studio/);
@@ -1139,8 +1138,43 @@ test('问 Agent：摘录写明机器名与来源名，有时间的写明时区�
     to: 'composer', title: 'Router', kind: '采集源', args: { source: 's-b' },
     excerpt: ['采集源：Router', '机器：Studio', `对象 ID：${oid(2)}`, '序列数：1', '点数：原始 0 · 1 分钟 0 · 15 分钟 0', '估算大小：0 B', '可查区间：暂无数据', '最后写入：尚无写入', '来源错误：sample timeout'].join('\n'),
   });
-  assert.ok(written.excerpt.endsWith(`\n最后写入：2026-06-10 19:59:59\n${ZONE}`));
+  assert.ok(written.excerpt.endsWith('\n最后写入：2026-06-10 19:59:59 UTC+08:00'));
   assert.equal(page.button('清理 7 天前').closest('.cv-ask'), null, 'the purge buttons are outside what is asked about');
+});
+
+test('问 Agent：摘录里的时刻各按自己那一刻算偏移，夏令时内外不同', async t => {
+  process.env.TZ = 'America/New_York';
+  t.after(() => { process.env.TZ = 'UTC'; });
+  const winter = Date.UTC(2026, 0, 15, 17), summer = Date.UTC(2026, 6, 1, 16);
+  const source = { ...storageOf().sources[0], earliestAt: winter, latestAt: summer, lastWriteAt: winter };
+  const { page, log } = await open(t, { composer: true, storages: [storageOf({ sources: [source] })] });
+  await page.click(page.root.querySelector('[aria-label="问 Agent：Mac mini"]'));
+  await page.click('放进输入框');
+  assert.ok(log.shared[0].excerpt.endsWith('\n可查区间：2026-01-15 12:00:00 UTC-05:00 – 2026-07-01 12:00:00 UTC-04:00\n最后写入：2026-01-15 12:00:00 UTC-05:00'), log.shared[0].excerpt);
+});
+
+test('点回采集源：标出这个来源，不写「没找到」，不展开也不读序列目录', async t => {
+  lit.length = 0;
+  const { page, log } = await open(t, { args: { source: 's-b' } }, ['Date', 'setTimeout']);
+  mock.timers.tick(500);
+  await flush();
+  assert.deepEqual(lit, [cardOf(page, 'Router').querySelector('.cv-ask')]);
+  assert.doesNotMatch(page.text(), /没找到/);
+  assert.deepEqual(openToggles(page), [false, false]);
+  assert.deepEqual(described(log), []);
+});
+
+test('要找的采集源已经不在：页顶写「没找到」，别的来源照常显示；一个来源都没有也一样', async t => {
+  const missing = async options => {
+    const { page } = await open(t, { args: { source: 's-gone' }, ...options }, ['Date', 'setTimeout']);
+    mock.timers.tick(500);
+    await flush();
+    assert.equal(page.root.querySelector('.cv-strip span').textContent, '没找到原来那一条，可能已经删除或改名');
+    return page;
+  };
+  const page = await missing();
+  assert.ok(cardOf(page, 'Mac mini') && cardOf(page, 'Router'));
+  await missing({ storages: [storageOf({ sources: [] })] });
 });
 
 test('点回折叠目录第 3 页的序列：只展开它的来源，接着读到它为止并标出来；收起后刷新不再打开，再点引用才再展开', async t => {

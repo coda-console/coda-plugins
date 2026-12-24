@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { Actions, Answer, Banner, Button, Card, Collapsible, Fact, Facts, List, Row, Section, Tag, Text, call, useQuery, type Action } from "coda/view";
 import { Askable, useSought } from "./ask";
-import { bytes, count, perTier, range, total, when, zone } from "./format";
+import { bytes, count, perTier, range, stamp, total, when } from "./format";
 import type { StorageRead } from "./index.page";
 import type { OneSeries, Source } from "./protocol";
 import { PurgeConfirm, PurgeReport, RANGES, type Confirm, type Range, type Report } from "./purge";
@@ -88,20 +88,17 @@ function SourceFacts({ source }: { source: Source }) {
   );
 }
 
-/** `times` 是摘录里写到的时刻：有时刻才在末尾写明时区，Agent 未必和这台设备同一个时区。 */
-const excerptOf = (lines: string[], ...times: (number | null)[]) => (times.some((at) => at !== null) ? [...lines, zone()] : lines).join("\n");
-
-const sourceExcerpt = (source: Source, host: string) => excerptOf([
+const sourceExcerpt = (source: Source, host: string) => [
   `采集源：${source.sourceName}`,
   `机器：${host}`,
   `对象 ID：${source.objectId}`,
   `序列数：${count(source.seriesCount)}`,
   `点数：${perTier(source)}`,
   `估算大小：${bytes(source.estimatedBytes)}`,
-  `可查区间：${range(source)}`,
-  `最后写入：${source.lastWriteAt ? when(source.lastWriteAt) : "尚无写入"}`,
+  `可查区间：${range(source, stamp)}`,
+  `最后写入：${source.lastWriteAt ? stamp(source.lastWriteAt) : "尚无写入"}`,
   ...(source.lastError ? [`来源错误：${source.lastError}`] : []),
-], source.earliestAt, source.lastWriteAt);
+].join("\n");
 
 type CatalogueProps = { storage: StorageRead; source: Source; host: string };
 
@@ -142,14 +139,14 @@ type SeriesItem = OneSeries & { id: string; source: Source; host: string };
 
 const precision = ({ resolutions }: OneSeries) => resolutions.join(" / ") || "无";
 
-const seriesExcerpt = (item: SeriesItem) => excerptOf([
+const seriesExcerpt = (item: SeriesItem) => [
   `序列：${item.name}${item.unit && `（单位 ${item.unit}）`}`,
   `类型：${item.kind}`,
   `来源：${item.source.sourceName}`,
   `机器：${item.host}`,
-  `可查窗口：${range(item)}`,
+  `可查窗口：${range(item, stamp)}`,
   `精度：${precision(item)}`,
-], item.earliestAt);
+].join("\n");
 
 const SeriesRow = ({ item }: { item: SeriesItem }) => (
   <Askable title={item.name} kind="序列" args={{ source: item.source.sourceId, series: item.id }} excerpt={() => seriesExcerpt(item)}>
