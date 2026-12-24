@@ -117,7 +117,6 @@ const FINAL = new Set(['settled', 'unresolved', 'zero_not_started']);
 export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(dir, PACKET_DB));
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   const tx = fn => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -129,12 +128,19 @@ export function openPacketStore(dir, { now = Date.now, newId = randomUUID } = {}
       throw e;
     }
   };
-  tx(() => {
-    const version = Number(db.prepare('PRAGMA user_version').get().user_version);
-    if (version > MIGRATIONS.length) throw refuse('corrupt', `红包库的版本 ${version} 比本插件新，停止使用`);
-    for (let at = version; at < MIGRATIONS.length; at++) db.exec(MIGRATIONS[at]);
-    db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
-  });
+  try {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    tx(() => {
+      const version = Number(db.prepare('PRAGMA user_version').get().user_version);
+      if (version > MIGRATIONS.length) throw refuse('corrupt', `红包库的版本 ${version} 比本插件新，停止使用`);
+      for (let at = version; at < MIGRATIONS.length; at++) db.exec(MIGRATIONS[at]);
+      db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    });
+  } catch (e) {
+    // 没开成就不留连接；关连接再出错也抛原错误。
+    try { db.close(); } catch {}
+    throw e;
+  }
 
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);

@@ -291,3 +291,13 @@ test('a newer friend facts database is closed before corrupt reaches the caller'
   assert.throws(() => openFriendFactsStore(path, { servedRoots: [A] }), { code: 'corrupt' });
   assert.equal(exec.mock.calls[0].this.isOpen, false);
 });
+
+test('a friend facts database that fails to open reports its own error even when closing fails too', t => {
+  const path = join(tempDir(t), 'friend-facts.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA user_version = 2');
+  db.close();
+  const { close } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, 'close', function () { close.call(this); throw new Error('关不掉'); });
+  assert.throws(() => openFriendFactsStore(path, { servedRoots: [A] }), { code: 'corrupt' });
+});

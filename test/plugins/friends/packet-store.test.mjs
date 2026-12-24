@@ -44,6 +44,24 @@ test('a database written by a newer version is refused, not migrated backwards',
   assert.throws(() => openPacketStore(dir), { code: 'corrupt' });
 });
 
+test('a database that cannot be opened all the way (newer version, failed migration) leaves no connection, and its own error comes out even when closing fails too', async t => {
+  for (const [prepare, expected] of [['PRAGMA user_version = 99', { code: 'corrupt' }], ['CREATE TABLE packets (x)', /table packets already exists/]]) {
+    for (const closing of [false, true]) {
+      const dir = await mkdtemp(join(tmpdir(), 'friends-packets-'));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const db = new DatabaseSync(join(dir, PACKET_DB));
+      db.exec(prepare);
+      db.close();
+      const { close } = DatabaseSync.prototype, exec = t.mock.method(DatabaseSync.prototype, 'exec');
+      const closed = t.mock.method(DatabaseSync.prototype, 'close', function () { close.call(this); if (closing) throw new Error('关不掉'); });
+      assert.throws(() => openPacketStore(dir), expected);
+      assert.equal(exec.mock.calls[0].this.isOpen, false);
+      exec.mock.restore();
+      closed.mock.restore();
+    }
+  }
+});
+
 test('one root identity gets one share however many devices claim, and the last share goes to exactly one of several roots', async t => {
   const { store } = await open(t, { shares: 2 });
   const first = claim(store, ROOTS[0], DEVICES[0]);

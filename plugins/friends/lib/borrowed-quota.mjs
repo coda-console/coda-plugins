@@ -200,9 +200,9 @@ export function createBorrowedQuota(coda, { targets, timers = globalThis, now = 
     return entry;
   }
 
-  // 读一个目标；没开 shareQuota 的目标不发请求。
+  // 读一个目标；没开 shareQuota 的目标不发请求，关闭之后（如 scan 查到一半）也不再发。
   function refreshTarget(id, force) {
-    const target = find(id);
+    const target = stopped ? undefined : find(id);
     if (!target) return Promise.resolve(null);
     if (force) clearLater(id);
     if (inflight.has(id)) return inflight.get(id).promise;
