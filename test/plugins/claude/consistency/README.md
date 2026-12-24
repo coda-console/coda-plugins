@@ -21,7 +21,7 @@
 | | 本地 | 借用 |
 | --- | --- | --- |
 | 入口 | `contributes.agents[0].command`（普通入口 `agent/entry.mjs`，SDK 在本机起它自带的 CLI） | `isolated.command`（隔离入口，会话用 SDK 的 `spawnClaudeCodeProcess` 起 `nocturne-lend run`，`layer.mjs` 的 `claudeDescriptor()`，`transparent-stdio`） |
-| 轮次 | 一个 CLI 进程跑到底 | 每轮一次冷启动的 `nocturne-lend run`，第二轮起以 `--resume` 续上；每轮等这次运行结束（`lend.json` 落盘）再发下一轮 |
+| 轮次 | 一个 CLI 进程跑到底 | 同左，整个会话在一次 `nocturne-lend run` 里，连接结束时退出 |
 | 模型 | `ANTHROPIC_BASE_URL` 指向录制器（经一个原样转发的回环转发器，见下），合成 `ANTHROPIC_API_KEY` | 同一个录制器；`layer.mjs` 把回环地址改写成 `loopback.nocturne.test`，由 `network.tcp` 指回，这是插件现有行为 |
 | 凭据与配置 | 临时 HOME、临时 `CLAUDE_CONFIG_DIR` | 出借方临时 HOME 与 `CLAUDE_CONFIG_DIR`，会话私有 HOME 在 `CODA_ISOLATED_DIR` 下 |
 | 项目机 | 本机：`<tmp>/claude-consistency-XXXXXX` 当 HOME，其下 `checkout` | 后端源码（`CODA_TEST_CODA_BACKEND`，`lend-backend.mjs`）以同样形态的目录当项目机，命令的 HOME 也是它 |
@@ -51,7 +51,7 @@
 - `file.pseudo-zero`：macOS 没有 st_size 为 0 却读得出内容的伪文件。
 - `terminal.interactive-read`：Claude Code 的 Bash 没有标准输入，也没有向运行中命令送输入的工具。
 - `terminal.ctrl-c`：没有发 Ctrl-C 的工具；`TaskStop`、主控 `bash_stop` 按任务 ID 结束后台命令，ID 来自上一步的结果，录制器脚本在开会话时就定死，引用不了。
-- `persist.snapshot-restore`：Claude 借用走 `transparent-stdio`，Nocturne 不为它存盘（不能与 `idle-snapshot` 同开），每轮冷启动、以 `--resume` 续上，没有存盘与恢复这一步可比。冷启动后后台进程还在不在由 `cross-turn.background` 看，它在目录里要求两轮，映射表也是两轮，借用侧这两轮就是两次冷启动。
+- `persist.snapshot-restore`：Claude 借用走 `transparent-stdio`，Nocturne 不为它存盘（不能与 `idle-snapshot` 同开），CLI 退出后以 `--resume` 续上，没有存盘与恢复这一步可比。后台进程能不能跨轮由 `cross-turn.background` 看，两侧的两轮都在同一个 CLI 进程里。
 
 ## 规范化
 

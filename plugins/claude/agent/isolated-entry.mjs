@@ -4,7 +4,7 @@ import { ndJsonStream } from '@agentclientprotocol/sdk';
 import { openIsolated } from '../friend-runtime.mjs';
 import { forwardRequest } from './forward.mjs';
 import { takeCandidates } from './lend.mjs';
-import { layerUnready, lendProcess } from './layer.mjs';
+import { currentLogin, layerUnready, lendProcess } from './layer.mjs';
 import { linuxNative } from './linux.mjs';
 import { prepareEntry } from './private.mjs';
 import { agentPolicy } from './policy.mjs';
@@ -20,7 +20,6 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(name, () => sto
 const abortInput = () => process.stdin.destroy();
 signal.addEventListener('abort', abortInput, { once: true });
 
-let callbacks = 0;
 const layout = await prepareEntry(directory);
 process.chdir(layout.cwd);
 // Claude Code runs in Nocturne where the session can (session.mjs chooseLayer), with the private HOME as its own.
@@ -31,15 +30,10 @@ const layer = {
   spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { manifest, callback, home, onRunning, directory, sha256 }),
 };
 const native = await openIsolated({
-  directory, layout, signal, stop, layer, idle: () => callbacks === 0,
-  async forward({ server, method, headers, body }, requestSignal) {
-    callbacks++;
-    try {
-      return await forwardRequest(server ? callback + '/' + server : callback, {
-        method, headers, body, signal: AbortSignal.any([signal, requestSignal]),
-      });
-    } finally { callbacks--; }
-  },
+  directory, layout, signal, stop, layer, login: currentLogin,
+  forward: ({ server, method, headers, body }, requestSignal) => forwardRequest(server ? callback + '/' + server : callback, {
+    method, headers, body, signal: AbortSignal.any([signal, requestSignal]),
+  }),
 }, state);
 const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 async function emit(message) {

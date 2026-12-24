@@ -23,6 +23,10 @@ const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writebac
 const OAUTH_REFRESH = 'platform.claude.com:443';
 // What a native login's run on Linux is given to end by itself, a refresh of its login written back.
 const STOP_GRACE_MS = 3000;
+// The runner ends a run on Linux at its limit, whatever goes on in it. A session at rest whose run is older than the second of these
+// takes another before its next turn (session.mjs), so that a turn has the difference, three hours, at least.
+const RUN_LIMIT = '4h';
+export const RUN_RENEWED_AFTER_MS = 3600_000;
 // What Claude Code looks for in the workspace as it starts, read ahead by a runner with `startup-files`.
 const CLAUDE_STARTUP_FILES = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp.json', '.git', '.gitignore', '.ignore',
   '.rgignore', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
@@ -61,6 +65,16 @@ const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp
 
 function nativeLogin(env) {
   return !env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.CODA_CLAUDE_OAUTH_TOKEN_FILE;
+}
+
+// A mark of the lender's native login as it is now, another once that is renewed or replaced; none where there is no login, it
+// cannot be read, or Claude Code is given its credentials. `security`: as lendAuth's.
+export async function currentLogin(env, signal, security) {
+  if (!nativeLogin(env)) return;
+  try {
+    const { data } = await lendAuth(env, process.stderr, security).readCredential(signal);
+    return createHash('sha256').update(JSON.stringify(JSON.parse(Buffer.from(data, 'base64')).claudeAiOauth)).digest('hex');
+  } catch {}
 }
 
 const cloudLogin = env => ['Bedrock', 'Vertex', 'Foundry'].find(name => /^(1|true|yes|on)$/i.test(env['CLAUDE_CODE_USE_' + name.toUpperCase()]));
@@ -249,7 +263,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
       home: guestHome,
       exec: { rules: [FORWARDED], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
-      limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: '4h' },
+      limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: RUN_LIMIT },
       startupFiles: CLAUDE_STARTUP_FILES,
     };
   }

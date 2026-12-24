@@ -123,7 +123,7 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
   };
 
   const lent = {
-    name: `Claude Code ${version} 经 nocturne-lend 借用（插件隔离入口，每轮冷启动，后端源码当项目机）`,
+    name: `Claude Code ${version} 经 nocturne-lend 借用（插件隔离入口，后端源码当项目机）`,
     async open({ model, fixtures }) {
       const { scratch, machine, ephemeral } = await project(fixtures);
       ephemeral.unshift(encoded(machine.checkout));
@@ -133,16 +133,6 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
       const env = { PATH: '/usr/bin:/bin', HOME: lender, CLAUDE_CONFIG_DIR: join(lender, '.claude'), CODA_NODE: process.execPath,
         CODA_PLUGIN_PATH: PLUGIN, CODA_PLUGIN_STATE: join(lender, 'plugin-state'), CODA_ISOLATED_DIR: directory, CODA_ISOLATED_MCP: machine.callback,
         CODA_PLUGIN_SETTINGS: JSON.stringify({ 'claude.lendIsolation': 'nocturne' }), ...layerFixture(manifest, sha256), ...modelEnv(model) };
-      // Each run of the runner leaves its record once it has ended: a turn is over once its own run is, so the next one is a cold
-      // start resuming the session, as after Coda's idle borrowed session sleeps (README「Nocturne 出借」). Only the latest runs' records
-      // are kept, so the runs seen ended are counted as they are seen.
-      const runs = join(directory, 'claude-private/layer'), done = new Set();
-      const ended = async () => {
-        for (const run of await readdir(runs).catch(() => [])) {
-          if (!done.has(run) && await readFile(join(runs, run, 'lend.json')).then(() => true, () => false)) done.add(run);
-        }
-        return done.size;
-      };
       let turns = 0;
       const session = await converse(kit, () => acp(spawn('/bin/sh', ['-c', contributes.agents[0].isolated.command], { env, detached: true })),
         () => machine.handshake('initialize', { protocolVersion: 1, clientCapabilities: kit.clientCapabilities() }),
@@ -158,13 +148,7 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
       };
       ephemeral.push(basename(lender).slice(LENDER.length), session.sessionId);
       return warmed({ vars: { root: machine.checkout, home: scratch }, roots: [scratch, lender], ephemeral,
-        ...settle({ async turn(name) {
-          await session.turn(name);
-          for (let i = 0; await ended() < turns; i++) {
-            assert.ok(i < 600, `出借运行器没有在 ${name} 之后结束：${session.connection().log().slice(-2000)}`);
-            await sleep(100);
-          }
-        }, end: disconnect, async cleanup() {
+        ...settle({ turn: name => session.turn(name), end: disconnect, async cleanup() {
           endLoop(scratch);
           ephemeral.push(...await saved(join(directory, 'claude-private/home/.claude')), ...await commands(scratch));
         } }) });
