@@ -6,7 +6,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { activate, deactivate } from '../../../plugins/friends/main.mjs';
+import * as main from '../../../plugins/friends/main.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { canonicalHash, entryKey, markSynced, queuePublish, queueRetract, retractKey } from '../../../plugins/friends/lib/outbox.mjs';
 import { XS_A as XS, XS_B as XS_FAR, ZYV, titleOf as identityTitle } from '../../helpers/accord-keys.mjs';
@@ -82,14 +83,15 @@ function accordFake({ author = A, certificate = ACTIVE, machine = MK, friends = 
 async function gateway(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'friends-gateway-'));
   const accord = accordFake(options), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols, protocolImplementations: manifest.contributes.protocolImplementations } });
-  t.after(async () => { deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  let plugin;
+  t.after(async () => { await plugin?.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   // 网关用到的 Accord 读写走替身；写自己的网关记录、登记处理函数走测试宿主。
-  await activate({ ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
+  plugin = await load(main, { ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' }), ref = { kind: SOCIAL, id: local.id };
   const call = (operation, input = {}) => host.call(ref, operation, input);
   const status = async () => (await host.coda.list(SOCIAL, { scope: 'local' }))[0].status;
   const outbox = async () => JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8').catch(() => '{}')).entries ?? {};
-  return { dir, accord, host, ref, call, status, outbox, publish: input => call('publish', input), retract: input => call('retract', input), self: (name, input) => host.self(name, input) };
+  return { dir, accord, host, ref, call, status, outbox, stop: () => plugin.stop(), publish: input => call('publish', input), retract: input => call('retract', input), self: (name, input) => host.self(name, input) };
 }
 const rejects = (promise, code = 'invalid_input') => assert.rejects(promise, error => error.code === code);
 
@@ -393,10 +395,10 @@ test('pausing a kind keeps its publishes in the outbox without calling Accord, a
   assert.deepEqual(await g.status(), { author: A, certState: 'active', certUntil: 1_900_000_000, friendCount: 0, pendingCount: 0, pausedKinds: [] });
 });
 
-test('after deactivate nothing is handled, watched or written any more', async t => {
+test('after stopping nothing is handled, watched or written any more', async t => {
   const g = await gateway(t);
   assert.equal(g.accord.listeners.size, 1);
-  deactivate();
+  await g.stop();
   assert.equal(g.accord.listeners.size, 0);
   await rejects(g.publish({ kind: 'x', id: 'i', body: {} }), 'not_found');
   await rejects(g.self('policy.get'), 'not_found');
@@ -405,14 +407,14 @@ test('after deactivate nothing is handled, watched or written any more', async t
   assert.equal((await g.status()).certState, 'active', 'the gateway record is no longer refreshed');
 });
 
-test('deactivating while the identity is still being read starts no signature and writes nothing; a signature already out is still saved', async t => {
+test('stopping while the identity is still being read starts no signature and writes nothing; a signature already out is still saved', async t => {
   const g = await gateway(t);
   const before = g.accord.gets;
   let release;
   g.accord.getGate = new Promise(resolve => { release = resolve; });
   const waiting = g.publish({ kind: 'x', id: 'i', body: { v: 1 } });
   await until(() => g.accord.gets > before, '网关在读身份');
-  deactivate();
+  await g.stop();
   g.accord.getGate = null;
   release();
   await rejects(waiting, 'interrupted');
@@ -424,7 +426,7 @@ test('deactivating while the identity is still being read starts no signature an
   h.accord.callGate = new Promise(resolve => { finish = resolve; });
   const signing = h.publish({ kind: 'x', id: 'i', body: { v: 1 } });
   await until(() => h.accord.calls.length === 1, '签名已发出');
-  deactivate();
+  await h.stop();
   h.accord.callGate = null;
   finish();
   assert.equal((await signing).state, 'synced');
@@ -518,7 +520,7 @@ test('stopping in the middle of a batch retract says some of it was done; the po
   g.accord.callGate = new Promise(resolve => { release = resolve; });
   const running = g.retract({ kind: 'x' });
   await until(() => g.accord.calls.length === 1, '第一条撤回已发出');
-  deactivate();
+  await g.stop();
   g.accord.callGate = null;
   release();
   await assert.rejects(running, error => error.code === 'interrupted' && error.effects === 'some');
@@ -539,7 +541,7 @@ test('stopping while a flush is still asking Accord whether a withdrawal has any
   g.accord.queries.length = 0;
   await g.accord.change({ certificate: ACTIVE });
   await until(() => g.accord.queries.length === 1, '冲洗在问 Accord');
-  deactivate();
+  await g.stop();
   g.accord.queryGate = null;
   release();
   await new Promise(resolve => setTimeout(resolve, 40));
@@ -685,14 +687,14 @@ test("a publish Accord signs as another author than the one read at flush time c
   assert.equal(stored[`r:${A}:x:same`].desired, 'retract', "A's withdrawal is kept");
 });
 
-test('deactivating while a flush is still reading the identity leaves the queued withdrawal and publish untouched', async t => {
+test('stopping while a flush is still reading the identity leaves the queued withdrawal and publish untouched', async t => {
   const g = await withStaleWithdrawal(t);
   const before = g.accord.gets, stored = await g.outbox();
   let release;
   g.accord.getGate = new Promise(resolve => { release = resolve; });
   await g.accord.change({ author: A, certificate: ACTIVE });
   await until(() => g.accord.gets > before, '冲洗在读身份');
-  deactivate();
+  await g.stop();
   g.accord.getGate = null;
   release();
   await new Promise(resolve => setTimeout(resolve, 30));
@@ -746,8 +748,9 @@ async function withStaleOutbox(t, options) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, 'outbox.json'), JSON.stringify({ seq: 3, entries: { 'p:friends/card:self': staleCard, [`r:${A}:friends/card:self`]: staleRetract, 'p:x:i': legit } }));
   const accord = accordFake(options), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols, protocolImplementations: manifest.contributes.protocolImplementations } });
-  t.after(async () => { deactivate(); await host.close(); });
-  await activate({ ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
+  let plugin;
+  t.after(async () => { await plugin?.stop(); await host.close(); });
+  plugin = await load(main, { ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
   const stored = async () => JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8')).entries;
   return { accord, stored };
 }

@@ -15,7 +15,7 @@
 // range 只在查询起点不早于细档完整留存的下界（全局裁剪水位 rawFloor / m1Floor 与该来源的按源清除水位）时才选细档。
 // 缩短保留期必须先 preview-retention：预览发一枚绑定「策略 + 截止时刻 asOf」的短期令牌，apply-retention 凭它按同一个 asOf 截断。
 import { createHmac, randomBytes } from 'node:crypto';
-import { closeDb, fileStats, openDb, tableBytes, transaction } from './db.mjs';
+import { closeDb, closingOnError, fileStats, openDb, tableBytes, transaction } from './db.mjs';
 import { buildPreviews, PREVIEW_POINTS, PREVIEW_SERIES_PER_OBJECT } from './preview.mjs';
 
 const MINUTE = 60_000, M15 = 15 * MINUTE, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
@@ -143,9 +143,11 @@ class Store {
     // 预览令牌的签名钥匙只在内存里：重启后旧令牌一律失效，要重新预览。
     this.previewKey = randomBytes(32);
     this.config = { ...DEFAULTS };
-    this.configure(config);
-    const policy = this.q('SELECT raw_hours, m1_hours, m15_days FROM retention_policy').get();
-    if (policy) this.configure({ rawRetentionHours: policy.raw_hours, m1RetentionHours: policy.m1_hours, m15RetentionDays: policy.m15_days });
+    closingOnError(this.db, () => {
+      this.configure(config);
+      const policy = this.q('SELECT raw_hours, m1_hours, m15_days FROM retention_policy').get();
+      if (policy) this.configure({ rawRetentionHours: policy.raw_hours, m1RetentionHours: policy.m1_hours, m15RetentionDays: policy.m15_days });
+    });
   }
 
   q(sql) {

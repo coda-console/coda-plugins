@@ -78,9 +78,19 @@ export function openDb(stateDir) {
   mkdirSync(stateDir, { recursive: true });
   const path = join(stateDir, DB_FILE);
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
-  db.exec(SCHEMA);
+  closingOnError(db, () => {
+    db.exec('PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+    db.exec(SCHEMA);
+  });
   return { db, path };
+}
+
+// 打开连接之后的步骤抛错：关掉连接，抛原错误（关连接再出错不盖掉它）。
+export function closingOnError(db, fn) {
+  try { fn(); } catch (error) {
+    try { db.close(); } catch {}
+    throw error;
+  }
 }
 
 // 事务：fn 抛错就回滚，库里什么都没变。

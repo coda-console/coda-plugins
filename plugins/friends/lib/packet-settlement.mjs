@@ -14,6 +14,8 @@ import { estimateTurnMicroUsd } from './prices.mjs';
 
 export const USAGE = { kind: 'coda/usage@1', id: 'local' };
 const PAGE = 200;
+// 停下时等在途结算落账的上限：宿主给整个收尾 2 秒，后面还要关库、停网关。
+export const STOP_WAIT_MS = 1_000;
 const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
 
@@ -46,13 +48,18 @@ export const settleKey = (providerId, executionId) => `settle:${providerId}:${ex
 
 /**
  * `store`：packet-store；`prices`：`{ current() }`（createPriceSource）；`onAdjusted(grantId, kind)`：一笔调整落了账（撤权时借出流程据此清理）；
- * `timers`：`{ setTimeout, clearTimeout }`，退避重扫的调度（测试注入）。
+ * `timers`：`{ setTimeout, clearTimeout }`，退避重扫与停下时等待上限的调度（测试注入）。
  */
 export function createPacketSettlement(coda, { store, prices, onAdjusted = () => {}, log = message => console.error(message), timers = globalThis }) {
   const lanes = new Map();
   // `enabled`：Core 支不支持红包结算，读到 coda/usage@1 之前是 null；`started`：start() 调过了。
   let stopped = false, draining = null, again = false, failed = false, lastSeq, watch = null, retry = null, attempt = 0, enabled = null, started = false;
-  const note = what => e => { failed = true; log(`${what}：${e?.message ?? e}`); };
+  // `abandoned`：停下时等到上限还没完的不再等，正本随后就关：迟到的回执不落账、不记错，下次启动补。
+  let abandoned = false;
+  // 因停下而没做的不算出错，不记。
+  const note = what => e => { failed = true; if (!abandoned && !(stopped && e?.code === 'interrupted')) log(`${what}：${e?.message ?? e}`); };
+  const interrupted = effects => Object.assign(new Error('好友插件已停下，这一笔没有做完'), { code: 'interrupted', effects });
+  const live = () => { if (abandoned) throw interrupted('unknown'); };
 
   // 退避重扫单飞：已排着的不再排；一遍扫干净了 settled() 清掉并把退避归零。
   function retryLater() {
@@ -67,9 +74,9 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     attempt = 0;
   }
 
-  // 同一授权一条队：结算与调整依次做。
-  function lane(grantId, work) {
-    const run = (lanes.get(grantId) ?? Promise.resolve()).then(() => (stopped ? undefined : work()));
+  // 同一授权一条队：结算与调整依次做。轮到时 `ended()` 为真（缺省是已停下）的不做，以 interrupted 结束。
+  function lane(grantId, work, ended = () => stopped) {
+    const run = (lanes.get(grantId) ?? Promise.resolve()).then(() => { if (ended()) throw interrupted('none'); return work(); });
     const tail = run.catch(() => {});
     lanes.set(grantId, tail);
     tail.then(() => { if (lanes.get(grantId) === tail) lanes.delete(grantId); });
@@ -78,6 +85,7 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
 
   async function confirm({ providerId, executionId, authorizationId }) {
     const { revision } = await coda.call(USAGE, 'confirm-settlement', { providerId, executionId, authorizationId, changeKey: settleKey(providerId, executionId) });
+    live();
     store.confirmCharge({ grantId: authorizationId, providerId, executionId, revision });
   }
 
@@ -85,6 +93,7 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
   async function charge(base, usage) {
     prices.refresh().catch(() => {});
     const quote = priceUsage(usage, await prices.current());
+    live();
     return store.recordCharge({ ...base, state: 'settled', ...quote, usage });
   }
 
@@ -99,6 +108,7 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
       else {
         store.recordCharge({ ...base, state: 'pending_recheck' });
         const { fact } = await coda.query(USAGE, 'execution', { providerId, executionId, refresh: true });
+        live();
         if (hasUsage(fact?.usage)) await charge(base, fact.usage);
         else if (fact?.state === 'not_started') store.recordCharge({ ...base, state: 'zero_not_started' });
         else store.recordCharge({ ...base, state: 'unresolved' });
@@ -119,9 +129,10 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
       if (!page?.more || !page.nextCursor) break;
       after = page.nextCursor;
     }
-    await replayUnconfirmed();
-    await recheckUnresolved();
-    await resume();
+    for (const work of [replayUnconfirmed, recheckUnresolved, resume]) {
+      if (stopped) return;
+      await work();
+    }
   }
 
   // 读 coda/usage@1 并订阅它：Core 明确不支持（没有记录或没声明 grantSettlement）记下不再订阅；读或订阅失败抛出，由调用方排退避。
@@ -189,13 +200,14 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     }
   }
 
-  // 一条授权的待办依次做：先封旧版本，再落账。没做完的排退避重扫接着做。
+  // 一条授权的待办依次做：先封旧版本，再落账。没做完的排退避重扫接着做；停下时还有没做的以 interrupted 结束，下次启动接着做。
   function runAdjustments(grantId) {
     return lane(grantId, async () => {
       for (const { changeKey, kind } of store.adjustments(grantId)) {
-        if (stopped) return;
+        if (stopped) throw interrupted('some');
         // 宿主按（调用插件, authorizationId）推进版本，不带 providerId：运行时已卸载或回收的照样能收回。
         const { revision } = await coda.call(USAGE, 'advance-grant-revision', { authorizationId: grantId, changeKey });
+        live();
         store.applyAdjustment({ grantId, changeKey, revision });
         onAdjusted(grantId, kind);
       }
@@ -205,8 +217,10 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
   /**
    * 在授权的队里排一笔调整，给是否排上：`kind` 是 late_charge、write_off 或 revoke，`changeKey` 同一授权内唯一；
    * 这一轮已不待核算或已有别的待办就没排上（见 packet-store 的 addAdjustment）。
+   * 只写本机正本：停下后、stop() 等到上限前轮到的仍写下，下次启动接着做。
    */
-  const enqueue = (grantId, { kind, changeKey, payload }) => lane(grantId, () => store.addAdjustment({ grantId, changeKey, kind, payload }));
+  const enqueue = (grantId, { kind, changeKey, payload }) =>
+    lane(grantId, () => store.addAdjustment({ grantId, changeKey, kind, payload }), () => abandoned);
 
   async function resume() {
     const grants = [...new Set(store.adjustments().map(one => one.grantId))];
@@ -234,11 +248,20 @@ export function createPacketSettlement(coda, { store, prices, onAdjusted = () =>
     recover() {
       if (started && !watch) drain();
     },
-    stop() {
+    /** 当场停下，不再接新的；给出的 Promise 等在途的几笔（正等 Core 回执的）落账，至多 STOP_WAIT_MS，之后才能关正本。 */
+    async stop() {
       stopped = true;
       settled();
-      watch?.dispose?.();
+      const subscription = watch, running = [...lanes.values()];
       watch = null;
+      try { subscription?.dispose?.(); } finally {
+        if (running.length) {
+          let limit;
+          const overdue = new Promise(resolve => { limit = timers.setTimeout(() => { abandoned = true; resolve(); }, STOP_WAIT_MS); });
+          await Promise.race([Promise.all(running), overdue]);
+          timers.clearTimeout(limit);
+        }
+      }
     },
   };
 }

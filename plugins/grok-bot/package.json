@@ -3,7 +3,7 @@
   "id": "grok-bot",
   "displayName": "Grok Bot",
   "description": "把 Grok Bot 主会话接进 Coda",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "coda": {
     "channels": [
       "preview"
@@ -12,7 +12,7 @@
   "type": "module",
   "engines": {
     "node": ">=24",
-    "coda": 6
+    "coda": 102
   },
   "categories": [
     "Agent"

@@ -1,5 +1,5 @@
 // 好友封装助手网关（discovery/2）的登记与处理器。正式入口 main.mjs 在好友功能启动后登记，登记失败不影响其余功能。
-// 本包要求 engines.coda 89：宿主截获五条网关流的全部来路，发现封套由宿主原样转给持有机，不经本插件；交给本次登记的只有
+// 只能跑在 API Level 89 起的宿主上（本包要求 engines.coda 102）：宿主截获五条网关流的全部来路，发现封套由宿主原样转给持有机，不经本插件；交给本次登记的只有
 // 选路的 select，以及宿主自己的两项交接（轮次快照、地址发布）。证据只认宿主说的 caller（ctx.caller.packaged），
 // 不从正文、请求头或别的 caller 补证。使用封套（forward-use、incoming-use）同发现封套一样由宿主截获、原样转给持有机，
 // 本插件不受理。
@@ -133,9 +133,13 @@ let registration;
 // 测试可另给证据来源与选路签答（capabilities），正式入口只用宿主的。
 export async function start(coda, capabilities) {
   requireThat(!registration, 'conflict');
-  registration = register(coda, friends.friendRounds(), capabilities);
-  try { return await registration; }
-  catch (error) { registration = undefined; throw error; }
+  const mine = registration = register(coda, friends.friendRounds(), capabilities);
+  const release = () => { if (registration === mine) registration = undefined; };
+  try {
+    const active = await mine;
+    // 给调用方的 dispose 只撤这一份，后来的登记不动；处理器与取消信号当场中止，再删记录。
+    return { ...active, dispose() { release(); return active.dispose(); } };
+  } catch (error) { release(); throw error; }
 }
 
 export async function stop() {

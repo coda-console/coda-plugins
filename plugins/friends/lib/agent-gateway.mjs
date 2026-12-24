@@ -202,17 +202,20 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   return {
     refresh, binding, runtimeId: () => runtimeId, borrowed: () => current.borrowed, targets: () => current.targets,
     async start() {
-      handles.push(await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
+      const catalog = await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
         if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
           || fromRemoteCore(caller, 'core,machine') || fromRemoteCore(caller, 'core,machine,parent')))
           throw refuseRuntime();
         // 与 route 同一就绪判断：首份目录没发布前答不上，免得 Core 把空表当成网关记录上旧 revision 的目录缓存。
         if (runtimeId === null) throw fail('service_unavailable', '好友隔离网关尚未就绪');
         return { targets: current.runtimeTargets };
-      }));
+      });
+      if (stopped) return void catalog?.dispose?.();
+      handles.push(catalog);
       handles.push(coda.protocols.register(RUNTIME_GATEWAY, 'route', route));
       if (onAccord) handles.push(onAccord(() => refresh()));
       await refresh();
+      if (stopped) return;
       timer = timers.setInterval(() => { refresh(); onPoll(); }, pollMs);
       timer?.unref?.();
     },

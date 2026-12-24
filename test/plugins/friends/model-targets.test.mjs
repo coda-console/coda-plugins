@@ -14,7 +14,7 @@ test('清单：没有 friends/model-share@1 协议、实现与好友流，没有
   assert.ok(!text.includes('friends/model-share@1'));
   assert.ok(!text.includes('friends/model-use-notice'));
   assert.ok(!text.includes('model-router/source@1'));
-  assert.equal(manifest.engines.coda, 89);
+  assert.equal(manifest.engines.coda, 102);
 });
 
 test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic 三种接口，持有机记为 holder，不带地址与 Key', async () => {

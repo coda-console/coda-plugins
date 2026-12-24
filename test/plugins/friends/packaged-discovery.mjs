@@ -16,8 +16,9 @@ import { createGraphSync } from '../../../plugins/friends/lib/graph-sync.mjs';
 import * as client from '../../../plugins/receiver/main.mjs';
 import * as gatewayC from '../../../plugins/receiver/packaged.mjs';
 import { start, stop } from '../../../plugins/friends/packaged.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 
-const { activate, deactivate, friendRounds } = main;
+const { friendRounds } = main;
 const { canonical, digest, signingBytes } = wire;
 const { r, p, b, c, roundId } = f.locate, { profile, holder } = f;
 const { space, key: a } = holder;
@@ -142,8 +143,8 @@ export async function gatewayHost(t, local, peer, anchor, remoteClaim, localClai
     stream.once('close', aligned.resolve);
     return stream;
   };
-  await app.activate(api);
-  t.after(async () => { await (app === main ? stop() : gatewayC.stop()); app.deactivate(); });
+  const plugin = await load(app, api);
+  t.after(async () => { await (app === main ? stop() : gatewayC.stop()); await plugin.stop(); });
   api.onAccord({ type: 'ADDED', entry: { ...anchor, status: { ...anchor.status, friends: [] } } });
   await api.ready;
   await pair(t, api, remoteClaim, localClaim, peer.cert.key, null, anchor, { onAccord: api.onAccord, sync: () => aligned.promise }, app);
@@ -160,8 +161,8 @@ async function setup(t, origin, cert = f.selected.bCert) {
   let now = full.now;
   t.mock.method(Date, 'now', () => now);
   const api = host(t);
-  await activate(api);
-  t.after(async () => { await stop(); deactivate(); });
+  const plugin = await load(main, api);
+  t.after(async () => { await stop(); await plugin.stop(); });
   main.graphSync.onAccord({ entry: { ...accord, status: { ...accord.status, friends: [] } } });
   await api.ready;
   await pair(t, api, full.manage.receiver, full.manage.provider, c, origin, accord);
@@ -200,8 +201,8 @@ function exchange(value, local, remote) {
 
 async function connected(t, same = false) {
   const api = host(t, r, c, f.selection.query.sender);
-  await client.activate(api);
-  t.after(async () => { await gatewayC.stop(); client.deactivate(); });
+  const plugin = await load(client, api);
+  t.after(async () => { await gatewayC.stop(); await plugin.stop(); });
   const x = await setup(t, api);
   await api.ready;
   api.peers.set(p, x.api.endpoint);

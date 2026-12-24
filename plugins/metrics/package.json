@@ -13,7 +13,7 @@
   ],
   "engines": {
     "node": ">=24",
-    "coda": 36
+    "coda": 102
   },
   "type": "module",
   "main": "main.mjs",

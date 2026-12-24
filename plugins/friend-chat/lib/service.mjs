@@ -5,6 +5,7 @@ import { buildMessageEvent, EVENT_KIND, parseEventRecord } from './envelope.mjs'
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { dmConversationId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
 import { createStore, fitting, storedRoots } from './store.mjs';
+import { runAll } from './teardown.mjs';
 
 export const SESSION = 'coda/session@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -418,14 +419,15 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   let served = null, watcher = null;
   async function stop() {
     stopped = true;
-    for (const one of [timer, retry]) if (one !== null) clearTimer(one);
-    timer = retry = null;
-    watcher?.dispose();
-    settingsWatch?.dispose();
-    groupWatch?.dispose();
-    for (const handle of handles) handle.dispose();
-    await served?.dispose();
-    await loop;
+    await runAll([
+      () => { for (const one of [timer, retry]) if (one !== null) clearTimer(one); timer = retry = null; },
+      () => watcher?.dispose(),
+      () => settingsWatch?.dispose(),
+      () => groupWatch?.dispose(),
+      ...handles.map(handle => () => handle.dispose()),
+      () => served?.dispose(),
+      () => loop,
+    ]);
   }
   // 首次同步失败：撤下已登记的一切，把错误交给宿主，不假装激活。
   try {
@@ -445,7 +447,10 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; request(); }, { id: ACCORD.id });
     await (loop ?? request());
     if (failure) throw failure;
-  } catch (e) { await stop(); throw e; }
+  } catch (e) {
+    await stop().catch(error => console.error('[friend-chat] 启动失败后的回收出错：', error?.message ?? error));
+    throw e;
+  }
   activated = true;
 
   return {

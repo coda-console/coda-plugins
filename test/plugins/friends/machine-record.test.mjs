@@ -123,3 +123,15 @@ test('stop cancels the retry timer', async t => {
   await settled();
   assert.equal(puts.length, 0);
 });
+
+test('a write still under way when it is stopped and failing afterwards arms no retry timer', async t => {
+  const warn = t.mock.method(console, 'warn', () => {}), timer = t.mock.method(globalThis, 'setTimeout', () => ({}));
+  const writing = Promise.withResolvers();
+  const writer = createMachineRecord({ put: () => writing.promise });
+  writer.onAccord({ type: 'ADDED', entry: accord() });
+  await settled();
+  writer.stop();
+  writing.reject(new Error('目录库忙'));
+  await settled();
+  assert.deepEqual([timer.mock.callCount(), warn.mock.callCount()], [0, 0]);
+});
