@@ -164,7 +164,7 @@ async function discoverCatalog(state, stop) {
   signal.throwIfAborted();
   const directory = await mkdtemp(join(state, 'model-catalog-'));
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    borrowed: { directory, isolated: { signal, suspend() {} } } });
+    borrowed: { directory, isolated: { signal } } });
   const abort = () => { void session.close().catch(() => {}); };
   signal.addEventListener('abort', abort, { once: true });
   try {
@@ -185,7 +185,7 @@ async function discoverCatalog(state, stop) {
 }
 
 // `isolation`: the session's (session.mjs), as this process was given it unless a test says.
-export async function openIsolated({ directory, layout, signal, stop, forward, idle, layer, isolation }, state) {
+export async function openIsolated({ directory, layout, signal, stop, forward, layer, login, isolation }, state) {
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
@@ -201,21 +201,16 @@ export async function openIsolated({ directory, layout, signal, stop, forward, i
     grace = setTimeout(() => stop.abort(error), 1000).unref();
   };
   const router = await loopback(name => session.borrowed.names?.includes(name), async ({ server, ...request }, callSignal) =>
-    Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)),
-  () => session.advanceIsolated());
+    Response.json(await forward({ ...request, ...(server ? { server } : {}) }, callSignal)));
   const session = new ClaudeSession({ sdk, env: { ...process.env, CODA_PLUGIN_STATE: state },
-    isolation, layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, layer,
+    isolation, layout, borrowed: { directory, probeRoot: true, server: { type: 'http', url: router.url }, trouble: router.trouble, layer, login,
       // The project machine's facts come with a provider's handshake, straight from the controller: never a server of Claude's.
       async initializeProvider(server, params) {
         const body = JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'initialize', params });
         const response = await forward({ method: 'POST', server, headers: { 'content-type': 'application/json' }, body },
           AbortSignal.any([signal, AbortSignal.timeout(retryBudget(process.env, 5000))]));
         if (response.status === 200) return JSON.parse(response.body).result;
-      }, isolated: {
-      signal,
-      settled: () => idle() && pending.size === 0 && router.idle(),
-      suspend: router.suspend, resume: router.resume,
-    } }, onEnded: ended });
+      }, isolated: { signal } }, onEnded: ended });
   const connection = session.connect({ readable: input.readable, writable: output.writable });
   const release = () => {
     clearTimeout(grace);
@@ -238,7 +233,6 @@ export async function openIsolated({ directory, layout, signal, stop, forward, i
     emitted(value) {
       if (value.method || !pending.delete(value.id)) return;
       if (ending && !pending.size) stop.abort(ending.error);
-      else session.advanceIsolated();
     },
     async send(value) {
       if (value.method === 'session/load' && !id.test(value.params?.sessionId))
@@ -283,9 +277,9 @@ async function launch(coda, run, directory, forward) {
   run.signal.throwIfAborted();
 }
 
-async function loopback(hasServer, forward, settled) {
+async function loopback(hasServer, forward) {
   const path = '/' + randomUUID();
-  let lease = new AbortController();
+  const closed = new AbortController();
   // What the last startup request of each server (`controller` at the root) met: the controller's refusal (`refused`), or a
   // passing failure still there once its tries were spent (`unavailable`); nothing once one went through.
   const trouble = new Map();
@@ -294,7 +288,6 @@ async function loopback(hasServer, forward, settled) {
   // each (`state` null: nothing).
   const watchers = new Set();
   const tell = (name, state) => { for (const watcher of watchers) watcher.write(JSON.stringify({ name, state }) + '\n'); };
-  const busy = new Set();
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === path + '?trouble') {
       response.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -304,11 +297,9 @@ async function loopback(hasServer, forward, settled) {
     }
     const name = request.url?.startsWith(path + '/') ? request.url.slice(path.length + 1) : null;
     if (!(request.url === path || hasServer(name)) || !['POST', 'GET', 'DELETE'].includes(request.method)) return response.writeHead(404).end();
-    if (lease.signal.aborted) return response.writeHead(503).end();
     const stop = new AbortController();
-    const signal = AbortSignal.any([lease.signal, stop.signal]);
-    busy.add(response);
-    response.once('close', () => { stop.abort(); busy.delete(response); settled?.(); });
+    const signal = AbortSignal.any([closed.signal, stop.signal]);
+    response.once('close', () => stop.abort());
     try {
       const parts = [];
       let size = 0;
@@ -360,8 +351,6 @@ async function loopback(hasServer, forward, settled) {
   });
   server.requestTimeout = 0;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-  function suspend() { lease.abort(); server.closeAllConnections(); }
   return { url: 'http://127.0.0.1:' + server.address().port + path, trouble,
-    idle: () => busy.size === 0, suspend, resume() { lease = new AbortController(); },
-    close() { suspend(); server.close(); } };
+    close() { closed.abort(); server.close(); server.closeAllConnections(); } };
 }
