@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { journal } from './lib/journal.mjs';
 import { SESSION, feed, readNotices } from './lib/notices.mjs';
 import { initial, MINUTE, observe } from './lib/monitor.mjs';
@@ -128,9 +129,18 @@ export class Watch {
   }
 }
 
-let watch;
+// 宿主打开带 main 的插件视图时，只认模块经 coda.views.register 登记过的，没登记就拒绝（view_failed）。
+// 页面只走 window.coda，不靠处理者下发消息，所以 open 是空的。
+const declared = () => JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).contributes.views;
+
+let watch, views = [];
 export async function activate(coda) {
+  views = declared().map(({ id }) => coda.views.register(id, { open() {} }));
   watch = new Watch(coda, journal(coda.plugin.state));
   await watch.start();
 }
-export function deactivate() { watch?.stop(); watch = null; }
+export function deactivate() {
+  watch?.stop();
+  watch = null;
+  for (const view of views.splice(0)) view.dispose();
+}
