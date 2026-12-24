@@ -97,8 +97,24 @@ export class WebChat {
   }
 
   // 只有同一机主、同一来源的完整记录能恢复随机路径。端口和 Bridge 地址不落盘。
-  saved() {
-    try { return readFileSync(this.file, 'utf8'); } catch { return null; }
+  saved(file = this.file) {
+    try { return readFileSync(file, 'utf8'); } catch { return null; }
+  }
+
+  // 先删后写：写不进去时盘上也不留旧值。
+  store(record, epoch) {
+    const epochFile = this.file + '-epoch';
+    for (const file of [epochFile, this.file]) {
+      try { rmSync(file, { force: true }); }
+      catch (error) { if (error.code !== 'ENOTDIR') throw error; }
+    }
+    if (!record) return;
+    mkdirSync(this.coda.plugin.state, { recursive: true });
+    for (const [file, value] of [[epochFile, epoch], [this.file, record]]) {
+      const tmp = this.file + '.' + randomUUID();
+      writeFileSync(tmp, value, { mode: 0o600 });
+      renameSync(tmp, file);
+    }
   }
 
   configure(settings) {
@@ -106,33 +122,36 @@ export class WebChat {
     const selection = settings['model-router.webChat'];
     const { id, owner } = this.machine ?? {};
     const valid = selection === BRIDGE || selection === OWNER_BRIDGE;
-    const saved = this.file && this.saved();
-    let token = randomUUID(), record;
+    // 绑定没变就以内存为准；只有本进程第一次配置才认盘上的记录。
+    const target = createHash('sha256').update(JSON.stringify([id, owner, selection])).digest('hex');
+    if (target === this.target) return;
+    const first = this.target === undefined;
+    this.target = target;
+    let token = randomUUID(), record, identity, epoch, restored = false;
     if (this.file && valid && id && owner) {
       const encode = value => value + ':' + createHash('sha256').update(JSON.stringify([id, owner, selection, value])).digest('hex');
+      const saved = first ? this.saved() : null;
       const previous = saved?.slice(0, 36);
       if (/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(previous) &&
           saved === encode(previous)) token = previous;
       record = encode(token);
+      // 绑定纪元是每次绑定变化都换的随机值。盘上读不出完整的、记着当前绑定的值，也当作变了。
+      const [, kept, keptTarget] = (first && /^([a-f0-9-]{36}) ([a-f0-9]{64})$/.exec(this.saved(this.file + '-epoch'))) || [];
+      epoch = keptTarget === target ? kept : randomUUID();
+      restored = record === saved && epoch === kept;
+      // 本次绑定的标识，只换随机路径时不变。Pi 据此核对换过的入口和已保存的选档。
+      identity = createHash('sha256').update(JSON.stringify([id, owner, selection, epoch])).digest('hex');
     }
-    if (this.binding && this.binding.selection === selection && this.binding.record === record) return;
     this.release();
     this.state = selection ? 'invalid' : 'off';
-    if (this.file && !record) {
-      try { rmSync(this.file, { force: true }); }
-      catch (error) { if (error.code !== 'ENOTDIR') throw error; }
+    if (valid) {
+      const base = '/webchat/' + token + '/v1';
+      const handle = this.coda.modelServices.registerLocal('webchat', { url: 'http://127.0.0.1:' + this.port + base });
+      this.binding = { selection, base, handle, record, identity, stop: new AbortController() };
+      this.state = 'bound';
     }
-    if (!valid) return;
-    if (record && record !== saved) {
-      mkdirSync(this.coda.plugin.state, { recursive: true });
-      const tmp = this.file + '.' + randomUUID();
-      writeFileSync(tmp, record, { mode: 0o600 });
-      renameSync(tmp, this.file);
-    }
-    const base = '/webchat/' + token + '/v1';
-    const handle = this.coda.modelServices.registerLocal('webchat', { url: 'http://127.0.0.1:' + this.port + base });
-    this.binding = { selection, base, handle, record, stop: new AbortController() };
-    this.state = 'bound';
+    // 写盘放最后：失败时旧入口已撤掉、新值已在内存里，错误照常抛出。
+    if (this.file && !restored) this.store(record, epoch + ' ' + target);
   }
 
   release() {
@@ -200,7 +219,7 @@ export class WebChat {
           owner && Array.isArray(source.web_models) && source.web_models.includes(id))];
         return answer(res, 200, { object: 'list', data: ids.map(id => ({
           id, object: 'model', display_name: id === MODEL ? '模型路由 · gemini-web' : '模型路由 · Gemini 4 ' + namedModels.get(id),
-          input_modalities: ['text'], owned_by: 'model-router',
+          input_modalities: ['text'], owned_by: 'model-router', webchat_binding: binding.identity,
         })) });
       }
       const reply = await send(address + '/chat/completions', signal, body, req.headers['x-session-id']);

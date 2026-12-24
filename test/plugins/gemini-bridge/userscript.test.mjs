@@ -14,9 +14,11 @@ test('托管安装链接锁定到随包发布的脚本，外置配置保留旧�
 });
 
 // 运行完整用户脚本。虚拟时间推进轮询和流式观察，所有请求均在内存内回执。
-function page({ english = false, reject, conflict, reuse = false, quill = false, auto } = {}) {
+function page({ english = false, reject, conflict, reuse = false, quill = false, auto, legacy = false } = {}) {
   let now = 0;
-  const timers = [], commands = [], events = [], sent = [];
+  // 新网关在指令批次里声明收得下黑匣子记录，0.2.18 网关没有这一项。
+  const batch = () => ({ commands: commands.splice(0), ...(!legacy && { diagnostics: true }) });
+  const timers = [], commands = [], events = [], sent = [], traces = [];
   const element = (name, extra = {}) => ({
     isConnected: true, childNodes: [], innerText: '', closest: () => null, getClientRects: () => [1],
     hasAttribute: () => false, getAttribute: key => key === 'aria-label' ? name : null,
@@ -96,7 +98,7 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
   });
   const profile = element('', { getAttribute: () => auto ? auto.profile : page.profile });
   const page = {
-    events, sent, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
+    events, sent, traces, editor, profile: 'Google Account: Test (manual@example.test)', inputs: [], stops: 0, hasReply: false, model: 'Neon 高', modelButtons: [model],
     clock: () => now,
     set status(value) { reply.status = value; },
     nextNode() { reply = newReply(); },
@@ -110,8 +112,13 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
     enqueue(command, id, fields = {}) { commands.push({ command, id, ...fields }); },
     connect(trusted = true) { this.button.click({ isTrusted: trusted }); },
     toggle(trusted = true) { this.autoButton.click({ isTrusted: trusted }); },
-    async until(condition) {
-      for (let i = 0; i < 125; i++) {
+    // 生成中不回传内容，只能按时间等脚本读到页面。
+    pass(ms) {
+      const at = now + ms;
+      return this.until(() => now >= at, 5 + ms / 50);
+    },
+    async until(condition, steps = 125) {
+      for (let i = 0; i < steps; i++) {
         await new Promise(resolve => setImmediate(resolve));
         if (condition()) return;
         timers.sort((a, b) => a.at - b.at);
@@ -206,7 +213,7 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
           auto.onClaim?.();
           return reply(auto.claim ?? { connected: true, site: auto.site });
         }
-        return reply({ commands: commands.splice(0), site: auto.site });
+        return reply({ ...batch(), site: auto.site });
       }
       if (options.method === 'GET') {
         assert.equal(url.searchParams.get('coda'), '1');
@@ -214,13 +221,21 @@ function page({ english = false, reject, conflict, reuse = false, quill = false,
         assert.equal(url.searchParams.get('reply'), '2');
         assert.equal(url.searchParams.get('href'), 'https://gemini.google.com/u/2/app');
         if (page.holdPoll) return page.holdPoll(options);
-        if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify({ commands: commands.splice(0) }) });
+        if (commands.length) return options.onload({ status: 200, responseText: JSON.stringify(batch()) });
       } else {
         const event = JSON.parse(options.data);
+        // 新网关先取下捎带的黑匣子记录再看原消息，旧网关原样核对。
+        if (!legacy) {
+          traces.push(...event.trace ?? []);
+          delete event.trace;
+          if (event.behaviour === 'trace') return options.onload({ status: 204 });
+        }
         events.push(event);
         if (event.behaviour === 'error' && page.holdError) return page.holdError(options);
         if (event.id === 4 && event.behaviour === conflict?.event)
           return options.onload({ status: 409, responseText: JSON.stringify({ cancelledId: conflict.id }) });
+        if (event.behaviour === 'message_completed' && page.rewrites?.length)
+          return options.onload({ status: 200, responseText: JSON.stringify({ id: event.id, rewrite: page.rewrites.shift() }) });
         if (event.behaviour === reject) return options.onload({ status: 403 });
       }
       options.onload({ status: 204 });
@@ -664,15 +679,15 @@ test('中文单次写入，复用空节点，单行工具在无关 Cancel 存在
   await p.until(() => completed().length === 2);
   assert.equal(p.sent[1], 'result 42');
   assert.deepEqual(completed().map(e => [e.id, e.finalText]), [[4, marker], [6, '42']]);
-  assert.deepEqual(p.events.filter(e => e.behaviour === 'message_stream').map(e => e.delta), [marker, '42']);
+  assert.ok(!p.events.some(e => e.behaviour === 'message_stream'));
 });
 
-for (const english of [false, true]) test((english ? '英文' : '中文') + '流中停止，不提交迟到的完成帧', async () => {
+for (const english of [false, true]) test((english ? '英文' : '中文') + '生成中停止，不提交迟到的完成帧', async () => {
   const p = page({ english });
   ask(p);
   await p.until(() => p.sent.length > 0);
   p.reply('first\nsecond', false);
-  await p.until(() => p.events.some(e => e.delta === 'first\n'));
+  await p.pass(500);
   p.enqueue('stop_response', 5);
   await p.until(() => p.stops === 1);
   p.reply('late');
@@ -697,7 +712,7 @@ test('脚本点击无权连接，用户草稿不被覆盖，重复的 prompt 不
 });
 
 test('网关拒绝正文时在网页显示 HTTP 错误，不报告成功', async () => {
-  const p = page({ reject: 'message_stream' });
+  const p = page({ reject: 'message_completed' });
   ask(p);
   await p.until(() => p.sent.length > 0);
   p.reply('answer');
@@ -705,20 +720,21 @@ test('网关拒绝正文时在网页显示 HTTP 错误，不报告成功', async
   assert.equal(p.events.at(-2).code, undefined);
   assert.match(p.button.textContent, /本轮结果未确认/);
   assert.doesNotMatch(p.button.textContent, /本次网页消息未发送/);
-  assert.ok(!p.events.some(e => e.behaviour === 'message_completed'));
+  assert.equal(p.events.filter(e => e.behaviour === 'message_completed').length, 1);
 });
 
-test('英文纯文本分段回传，结束标志仅发送一次，重复投递不再次点击', async () => {
+test('英文纯文本生成中不回传片段，完成后整段交付一次，重复投递不再次点击', async () => {
   const p = page({ english: true });
   ask(p);
   await p.until(() => p.sent.length === 1);
   p.enqueue('start_completion', 4);
   p.reply('alpha\nb', false);
-  await p.until(() => p.events.some(e => e.delta === 'alpha\n'));
+  await p.pass(500);
+  await p.pass(4000);
   p.reply('alpha\nbeta【END_RESPONSE】');
   await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
-  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['alpha\n', 'beta【END_RESPONSE】']);
-  assert.equal(p.events.at(-1).finalText, 'alpha\nbeta【END_RESPONSE】');
+  assert.ok(!p.events.some(e => e.delta));
+  assert.deepEqual(p.events.filter(e => e.finalText).map(e => e.finalText), ['alpha\nbeta【END_RESPONSE】']);
   assert.equal(p.sent.length, 1);
 });
 
@@ -762,14 +778,14 @@ test('操作栏先出现时等待正文稳定，不能把首段当成最终回�
   assert.equal(p.events.at(-1).finalText, '开头和结尾');
 });
 
-test('取消先于停止命令到达，迟到增量或完成帧的 409 不断连，下一轮只发送新内容', async () => {
+test('取消先于停止命令到达，保活信号或完成帧的 409 不断连，下一轮只发送新内容', async () => {
   for (const event of ['message_stream', 'message_completed']) {
     const p = page({ conflict: { event, id: 4 } });
     p.model = '自动';
     ask(p);
     await p.until(() => p.sent.length === 1);
     p.reply('旧内容\n未完', event === 'message_completed');
-    await p.until(() => p.events.some(e => e.behaviour === event));
+    await p.until(() => p.events.some(e => e.behaviour === event), 300);
     p.enqueue('stop_response', 5);
     p.enqueue('new_chat', 6);
     p.enqueue('prompt', 7, { text: '恢复' });
@@ -780,14 +796,66 @@ test('取消先于停止命令到达，迟到增量或完成帧的 409 不断连
     assert.equal(p.stops, event === 'message_stream' ? 1 : 0);
     p.reply('新回复');
     await p.until(() => p.events.some(e => e.id === 8 && e.finalText === '新回复'));
-    assert.deepEqual(p.events.filter(e => e.id === 8 && e.delta).map(e => e.delta), ['新回复']);
+    assert.ok(!p.events.some(e => e.delta));
     assert.equal(p.sent[1], '恢复');
     assert.ok(!p.events.some(e => ['error', 'disconnect'].includes(e.behaviour)));
   }
 });
 
+test('长时间思考没有正文时按时发空增量，超过网关 3 分钟和脚本 2 分钟的停滞时限仍能交付', async () => {
+  for (const legacy of [false, true]) {
+    const p = page({ legacy });
+    ask(p);
+    await p.until(() => p.sent.length === 1);
+    p.reply('', false);
+    const start = p.clock();
+    const beats = [];
+    while (p.clock() < start + 10 * 60_000) {
+      const count = p.events.length;
+      await p.until(() => p.events.length > count, 300);
+      beats.push(p.clock());
+    }
+    // 间隔远小于网关的停滞时限，内容始终为空。
+    assert.ok(beats.every((at, i) => at - (beats[i - 1] ?? start) <= 16_000));
+    assert.ok(p.events.slice(2).every(e => e.behaviour === 'ack' || (e.behaviour === 'message_stream' && e.id === 4 && e.delta === '')));
+    p.reply('想完了');
+    await p.until(() => p.events.some(e => e.finalText));
+    assert.equal(p.events.at(-1).finalText, '想完了');
+    assert.equal(p.sent.length, 1);
+  }
+});
+
+test('长时间思考期间取消照常停止网页，下一轮正常', async () => {
+  const p = page();
+  p.model = '自动';
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('', false);
+  await p.pass(200_000);
+  p.enqueue('stop_response', 5);
+  await p.until(() => p.stops === 1);
+  p.enqueue('new_chat', 6);
+  p.enqueue('prompt', 7, { text: '下一轮' });
+  p.enqueue('start_completion', 8);
+  await p.until(() => p.sent.length === 2);
+  p.reply('新回复');
+  await p.until(() => p.events.some(e => e.finalText));
+  assert.deepEqual(p.events.filter(e => e.finalText).map(e => [e.id, e.finalText]), [[8, '新回复']]);
+});
+
+test('停止按钮已消失仍没有正文时，两分钟后照旧报告没有进展', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('');
+  const start = p.clock();
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect', 2000);
+  assert.ok(p.clock() - start > 120_000 && p.clock() - start < 125_000);
+  assert.match(p.button.textContent, /未检测到本轮回复进展.*结果未确认/);
+});
+
 test('其他轮次的 409 不能作为本轮取消确认', async () => {
-  const p = page({ conflict: { event: 'message_stream', id: 3 } });
+  const p = page({ conflict: { event: 'message_completed', id: 3 } });
   ask(p);
   await p.until(() => p.sent.length === 1);
   p.reply('reply');
@@ -827,7 +895,7 @@ async function renderedReply(...nodes) {
   p.reply('网页平铺文字', true, nodes);
   await p.until(() => p.events.some(e => e.behaviour === 'message_completed'));
   const result = p.events.find(e => e.behaviour === 'message_completed').finalText;
-  assert.equal(p.events.map(e => e.delta).join(''), result);
+  assert.ok(!p.events.some(e => e.delta));
   return result;
 }
 
@@ -897,13 +965,12 @@ test('有语言栏的工具请求示例仍是代码，不能剥成裸工具请�
   assert.throws(() => JSON.parse(text));
 });
 
-for (const narrow of [false, true]) test((narrow ? '窄屏' : '桌面') + '语言栏和结束标志先出现，等待代码后只补发未输出的部分', async () => {
+for (const narrow of [false, true]) test((narrow ? '窄屏' : '桌面') + '语言栏和结束标志先出现，等待代码后才整段交付', async () => {
   const p = page();
   ask(p);
   await p.until(() => p.sent.length === 1);
   p.reply('开头\n\nPlaintext', false);
-  const deltas = () => p.events.filter(e => e.delta).map(e => e.delta);
-  await p.until(() => deltas().length > 0);
+  await p.pass(500);
   const render = (...code) => {
     const title = tag('span', 'Plaintext');
     const control = narrow ? tag('span', { role: 'button', title: 'Copy code' })
@@ -915,17 +982,15 @@ for (const narrow of [false, true]) test((narrow ? '窄屏' : '桌面') + '语�
   render();
   const start = p.clock();
   await p.until(() => p.clock() >= start + 850);
-  assert.deepEqual(deltas(), ['开头\n\n']);
-  assert.ok(!p.events.some(e => e.finalText));
+  assert.ok(!p.events.some(e => e.delta || e.finalText));
   render(tag('pre', { 'aria-label': 'Plaintext' }, tag('code', '  Plaintext\n\n    x')));
   await p.until(() => p.events.some(e => e.finalText));
   const expected = '开头\n\nPlaintext\n\n```\n  Plaintext\n\n    x\n```\n\n结尾【END_RESPONSE】';
-  assert.equal(deltas().join(''), expected);
   assert.deepEqual(p.events.filter(e => e.finalText).map(e => e.finalText), [expected]);
   assert.equal(p.sent.length, 1);
 });
 
-test('复制代码控件在重绘时消失，最终没有代码框则保留同名正文，下一轮恢复普通流式输出', async () => {
+test('复制代码控件在重绘时消失，最终没有代码框则保留同名正文，下一轮照常完成', async () => {
   const p = page();
   ask(p);
   await p.until(() => p.sent.length === 1);
@@ -937,13 +1002,13 @@ test('复制代码控件在重绘时消失，最终没有代码框则保留同�
   }
   p.reply('Plaintext\n\n正文');
   await p.until(() => p.events.some(e => e.finalText));
-  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['Plaintext\n\n正文']);
+  assert.equal(p.events.at(-1).finalText, 'Plaintext\n\n正文');
   p.enqueue('prompt', 5, { text: '下一轮' });
   p.enqueue('start_completion', 6, { previousId: 4 });
   await p.until(() => p.sent.length === 2);
-  p.reply('普通回复', false, [tag('p', 'Plaintext'), tag('button', '复制回答'),
+  p.reply('普通回复', true, [tag('p', 'Plaintext'), tag('button', '复制回答'),
     tag('button', { hidden: true }, '复制代码'), tag('p', '继续')]);
-  await p.until(() => p.events.some(e => e.id === 6 && e.delta === 'Plaintext\n\n'));
+  await p.until(() => p.events.some(e => e.id === 6 && e.finalText === 'Plaintext\n\n继续'));
 });
 
 test('正文未变但代码操作刚出现，不能把控件出现前的时间计入稳定期', async () => {
@@ -959,7 +1024,7 @@ test('正文未变但代码操作刚出现，不能把控件出现前的时间�
   assert.ok(!p.events.some(e => e.delta || e.finalText));
   p.reply('已有代码', true, [bar, tag('pre', '  Plaintext')]);
   await p.until(() => p.events.some(e => e.finalText));
-  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['```\n  Plaintext\n```']);
+  assert.equal(p.events.at(-1).finalText, '```\n  Plaintext\n```');
 });
 
 test('等待代码区期间取消，迟到的代码和暂存的后文都不能发出', async () => {
@@ -979,16 +1044,17 @@ test('等待代码区期间取消，迟到的代码和暂存的后文都不能�
   assert.equal(p.sent.length, 1);
 });
 
-test('代码区未加载时，已输出的正文被改写仍立即停止', async () => {
+test('生成中正文被网页改写时照常等待，只交付稳定后的全文', async () => {
   const p = page();
   ask(p);
   await p.until(() => p.sent.length === 1);
   p.reply('原文\n后续', false);
-  await p.until(() => p.events.some(e => e.delta === '原文\n'));
-  p.reply('改写', false, [tag('p', '改写'), tag('div', 'JS', tag('button', '复制代码'))]);
-  await p.until(() => p.button.textContent.includes('已输出的内容被网页改写'));
-  assert.ok(!p.events.some(e => e.finalText));
-  assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['原文\n']);
+  await p.pass(500);
+  p.reply('改写', false, [tag('p', '改写')]);
+  await p.pass(1000);
+  p.reply('改写', true, [tag('p', '改写'), tag('p', '结尾')]);
+  await p.until(() => p.events.some(e => e.finalText));
+  assert.deepEqual(p.events.filter(e => e.delta || e.finalText).map(e => e.finalText), ['改写\n\n结尾']);
   assert.equal(p.sent.length, 1);
 });
 
@@ -1409,6 +1475,132 @@ test('不接受外来文件指令、错配或缺失的长文本计划', async ()
   }
 });
 
+test('页面记录随回报捎给本机网关：发送、回答状态、完成、网页上显示的核验原文和停止现场', async () => {
+  const done = page();
+  ask(done);
+  await done.until(() => done.sent.length);
+  done.reply('合成回答');
+  await done.until(() => done.events.some(e => e.finalText));
+  const stages = done.traces.map(entry => entry.stage);
+  assert.equal(stages[0], 'send');
+  assert.ok(stages.includes('answer'));
+  assert.equal(stages.at(-1), 'complete');
+  // 这里没有页面窗口权限，捕获记为不可用，收发照常。
+  for (const { stage, network } of done.traces)
+    assert.equal(network?.status, stage === 'answer' ? undefined : 'unavailable', stage);
+  const last = done.traces.at(-1);
+  assert.equal(last.answer, '合成回答');
+  assert.equal(last.id, 4);
+  assert.equal(last.dom.model, 'Neon 高');
+  assert.deepEqual(Array.from(last.dom.nodes, node => node.role), ['question', 'answer']);
+  assert.ok(!JSON.stringify(last.dom).includes('合成回答'));
+
+  const failed = page();
+  ask(failed);
+  await failed.until(() => failed.inputs.length);
+  failed.model = 'Carbon';
+  await failed.until(() => failed.events.at(-1)?.behaviour === 'disconnect');
+  const error = failed.traces.find(entry => entry.stage === 'error');
+  assert.deepEqual([error.text, error.layer, error.during], ['网页模型档位已改变', 'bridge', 'write']);
+  assert.match(failed.traces.at(-1).text, /本次网页消息未发送/);
+
+  const stopped = page();
+  ask(stopped);
+  await stopped.until(() => stopped.sent.length);
+  stopped.reply('半截回答', false);
+  stopped.enqueue('stop_response', 5);
+  await stopped.until(() => stopped.traces.some(entry => entry.stage === 'cancel'));
+  assert.equal(stopped.traces.at(-1).answer, '半截回答');
+});
+
+test('配 0.2.18 网关时，成功、核验失败和取消的回报都是原格式，不带记录也不另发消息', async () => {
+  const base = ['behaviour', 'href', 'id', 'tabId'];
+  const formats = { ack: base, message_stream: [...base, 'delta'], message_completed: [...base, 'finalText'],
+    error: [...base, 'command', 'message'], disconnect: ['behaviour', 'href', 'tabId'] };
+  const keys = p => {
+    for (const event of p.events)
+      assert.deepEqual(Object.keys(event).sort(), [...formats[event.behaviour]].sort(), event.behaviour);
+  };
+  const done = page({ legacy: true });
+  ask(done);
+  await done.until(() => done.sent.length);
+  done.reply('合成回答');
+  await done.until(() => done.events.some(e => e.finalText));
+  keys(done);
+
+  const failed = page({ legacy: true });
+  ask(failed);
+  await failed.until(() => failed.inputs.length);
+  failed.model = 'Carbon';
+  await failed.until(() => failed.events.at(-1)?.behaviour === 'disconnect');
+  formats.error.push('code');
+  keys(failed);
+
+  const stopped = page({ legacy: true });
+  ask(stopped);
+  await stopped.until(() => stopped.sent.length);
+  stopped.reply('半截回答', false);
+  stopped.enqueue('stop_response', 5);
+  await stopped.until(() => stopped.stops === 1);
+  await new Promise(resolve => setImmediate(resolve));
+  keys(stopped);
+});
+
+test('回执要求重写时在同页另发一条正文，多出的问答计入页面历史，续轮照常', async () => {
+  const p = page();
+  p.rewrites = ['请重写\n\n新编号'];
+  ask(p);
+  await p.until(() => p.sent.length === 1);
+  p.reply('坏请求');
+  await p.until(() => p.sent.length === 2);
+  p.reply('好请求');
+  await p.until(() => p.events.filter(e => e.finalText).length === 2);
+  p.enqueue('prompt', 5, { text: '工具结果' });
+  p.enqueue('start_completion', 6, { previousId: 4, returningTools: true });
+  await p.until(() => p.sent.length === 3);
+  p.reply('完成');
+  await p.until(() => p.events.at(-1)?.finalText === '完成');
+  assert.deepEqual(p.sent, ['test tools\n\ncall lookup', '请重写\n\n新编号', '工具结果']);
+  assert.deepEqual(p.events.filter(e => e.finalText).map(e => [e.id, e.finalText, e.rewrite]),
+    [[4, '坏请求', true], [4, '好请求', true], [6, '完成', true]]);
+  assert.deepEqual(p.events.filter(e => e.behaviour === 'ack').map(e => e.id), [1, 3, 4, 5, 6]);
+  assert.equal(p.traces.filter(entry => entry.stage === 'send' && entry.id === 4).length, 2);
+});
+
+test('写入纠错消息期间取消或出现手动编辑时不再发送', async () => {
+  for (const action of ['取消', '换档', '编辑']) {
+    const p = page();
+    p.rewrites = ['请重写'];
+    ask(p);
+    await p.until(() => p.sent.length === 1);
+    p.reply('坏请求');
+    await p.until(() => p.inputs.length === 2);
+    if (action === '取消') p.enqueue('stop_response', 5);
+    if (action === '换档') p.model = 'Carbon 高';
+    if (action === '编辑') p.edit();
+    if (action === '取消') await p.pass(3000);
+    else await p.until(() => p.button.textContent.includes('本轮结果未确认'));
+    assert.equal(p.sent.length, 1, action);
+    assert.equal(p.events.filter(e => e.finalText).length, 1, action);
+  }
+});
+
+test('核验失败时记录只带最近一次核验过的回答，不从当前页面另取', async () => {
+  const p = page();
+  ask(p);
+  await p.until(() => p.sent.length);
+  p.reply('核验过的半截', false);
+  const read = p.clock();
+  await p.until(() => p.clock() >= read + 400);
+  p.nextNode();
+  p.reply('另一段对话的正文', false);
+  await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
+  const error = p.traces.find(entry => entry.stage === 'error');
+  assert.equal(error.answer, '核验过的半截');
+  assert.equal(error.dom.nodes.at(-1).role, 'answer');
+  assert.ok(!JSON.stringify(p.traces).includes('另一段对话'));
+});
+
 const failureText = 'I encountered an error doing what you asked. Could you try again?';
 
 test('完整独立失败提示或本轮明确失败状态只回固定错误，不完成、不重发', async () => {
@@ -1455,7 +1647,7 @@ test('完整提示仍在生成时不提前失败，有后文、格式或例句�
   const full = failureText + '\n\n正常解释';
   p.reply(full);
   await p.until(() => p.events.some(e => e.finalText === full));
-  assert.equal(p.events.map(e => e.delta).join(''), full);
+  assert.ok(!p.events.some(e => e.delta));
   assert.equal(p.sent.length, 1);
   for (const [node, expected] of [
     [tag('q', failureText), failureText],
@@ -1467,27 +1659,28 @@ test('完整提示仍在生成时不提前失败，有后文、格式或例句�
   ]) assert.equal(await renderedReply(node), expected);
 });
 
-test('网页将已输出段落改写成完整失败提示，仍报告正文改写', async () => {
+test('网页将生成中的段落改写成完整失败提示，按网页失败报告', async () => {
   const p = page();
   ask(p);
   await p.until(() => p.sent.length);
   p.reply('开头\n后文', false);
-  await p.until(() => p.events.some(e => e.delta));
+  await p.pass(500);
   p.reply(failureText);
   await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
-  assert.match(p.button.textContent, /已输出的内容被网页改写/);
-  assert.equal(p.events.at(-2).code, undefined);
+  assert.match(p.button.textContent, /只返回英文错误提示/);
+  assert.equal(p.events.at(-2).reason, 'notice');
+  assert.ok(!p.events.some(e => e.delta || e.finalText));
   assert.equal(p.sent.length, 1);
 });
 
-test('旧结构短暂失败暂停多段流，停止按钮仍在时恢复，原回答重新稳定后才完成', async () => {
+test('旧结构短暂失败后重新计时，停止按钮仍在时恢复，原回答重新稳定后才完成', async () => {
   for (const status of ['failed', 'error']) {
     const p = page();
     ask(p);
     await p.until(() => p.sent.length);
     const final = '首段\n尾段';
     p.reply(final);
-    await p.until(() => p.events.some(e => e.delta));
+    await p.pass(500);
     const start = p.clock();
     await p.until(() => p.clock() >= start + 900);
     p.status = status;
@@ -1502,11 +1695,9 @@ test('旧结构短暂失败暂停多段流，停止按钮仍在时恢复，原�
     await p.until(() => p.clock() >= recovered + 300);
     p.reply(final);
     await p.until(() => p.clock() >= recovered + 950);
-    assert.deepEqual(p.events.filter(e => e.delta).map(e => e.delta), ['首段\n']);
-    assert.ok(!p.events.some(e => e.finalText));
+    assert.ok(!p.events.some(e => e.delta || e.finalText));
     p.reply(final + '补充');
     await p.until(() => p.events.some(e => e.finalText));
-    assert.equal(p.events.map(e => e.delta).join(''), final + '补充');
     assert.equal(p.events.at(-1).finalText, final + '补充');
     assert.equal(p.sent.length, 1);
     assert.equal(p.stops, 0);
@@ -1529,26 +1720,23 @@ test('停止按钮一直可见，持续失败、空回答和独立提示均有�
   }
 });
 
-test('失败等待期间换答、改问或改写已输出段落仍立即停止，不能确认为网页失败', async () => {
-  for (const change of ['换答', '改问', '改写']) {
+test('失败等待期间换答或改问仍立即停止，不能确认为网页失败', async () => {
+  for (const change of ['换答', '改问']) {
     const p = page();
     ask(p);
     await p.until(() => p.sent.length);
     p.reply('开头\n后文', false);
-    await p.until(() => p.events.some(e => e.delta));
+    await p.pass(500);
     p.status = 'failed';
     const start = p.clock();
     await p.until(() => p.clock() >= start + 350);
     if (change === '换答') p.nextNode();
     if (change === '改问') p.query.innerText = 'private';
-    if (change === '改写') p.reply('private\n错误');
     await p.until(() => p.events.at(-1)?.behaviour === 'disconnect');
     assert.ok(p.clock() - start < 1500);
     assert.match(p.button.textContent, /结果未确认/);
-    if (change === '改写') assert.match(p.button.textContent, /已输出的内容被网页改写/);
     assert.equal(p.events.at(-2).code, undefined);
-    assert.equal(p.events.map(e => e.delta).join(''), '开头\n');
-    assert.ok(!p.events.some(e => e.finalText));
+    assert.ok(!p.events.some(e => e.delta || e.finalText));
     assert.equal(p.sent.length, 1);
   }
 });

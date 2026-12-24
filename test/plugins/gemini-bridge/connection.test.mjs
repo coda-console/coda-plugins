@@ -50,7 +50,7 @@ test('同一时刻只允许一个页面，旧手动脚本、不同账号、未�
     assert.deepEqual(get(patch), { replaced: true });
     assert.equal(bridge.tab(), original);
   }
-  assert.deepEqual(get({ claim: '0' }), { commands: [{ id: 1 }], site });
+  assert.deepEqual(get({ claim: '0' }), { commands: [{ id: 1 }], diagnostics: true, site });
   assert.deepEqual(get({ claim: '0' }), {});
   assert.equal(bridge.tab(), original);
   assert.deepEqual(get(), { connected: true, site });
@@ -90,7 +90,8 @@ test('原标签空闲重登只保留已完成的调用组，不领旧命令，�
     if (change === '短断线') {
       assert.equal(bridge.tab(), page);
       assert.ok(reuse);
-      assert.deepEqual(input(), { messages: results, hasTools: true, schema: '' });
+      assert.deepEqual(input(), { question: messages.findLast(message => message.role === 'user').content,
+        messages: results, hasTools: true, schema: '' });
     } else {
       assert.notEqual(bridge.tab(), page);
       assert.equal(bridge.session, null);
@@ -241,7 +242,7 @@ for (const reason of [undefined, 'status', 'notice']) test('网页答复失败�
   assert.equal(post(failure), 409);
   abortState.aborted = false;
   for (const patch of [{ id: 1 }, { command: 'prompt' }, { reason: 'other' }, { reason: null },
-    { returningTools: true }, { message: 'private' }, { extra: 'private' }])
+    { returningTools: true }, { message: 'private' }, { extra: 'private' }, { blocked: 'other' }, { blocked: null }])
     assert.equal(post({ ...failure, ...patch }), 409);
   assert.equal(turns.errorFrame(Error('private'), true).code, undefined);
   assert.equal(post({ behaviour: 'message_stream', delta: '开头' }), 204);
@@ -270,4 +271,37 @@ for (const reason of [undefined, 'status', 'notice']) test('网页答复失败�
   assert.equal(post({ ...ack, id: 4 }), 204);
   turns.command('stop_response', 5, tab);
   assert.equal(post({ ...failure, id: 4 }), 409);
+});
+
+test('失败附带的未重新生成原因、中断原因只认当前已确认的轮，换成固定提示', () => {
+  const tab = { id: randomUUID(), href: 'https://gemini.google.com/app', registration: {} };
+  function open(ack = true) {
+    const turns = new Turns(), pending = new Map([[2, {}]]);
+    const post = patch => {
+      const body = { tabId: tab.id, href: tab.href, ...patch };
+      return turns.accept({ body }, { sendStatus: code => code }, () => { if (body.behaviour === 'ack') pending.delete(2); }, tab, pending) ?? 204;
+    };
+    turns.command('start_completion', 2, tab);
+    turns.take([{ command: 'start_completion', id: 2 }]);
+    if (ack) assert.equal(post({ behaviour: 'ack', id: 2 }), 204);
+    return { turns, post };
+  }
+  const failure = { behaviour: 'error', command: 'start_completion', id: 2, message: 'Coda browser action failed' };
+  const failed = open();
+  assert.equal(failed.post({ ...failure, code: 'response_failed', reason: 'quota', blocked: 'code' }), 204);
+  assert.match(failed.turns.errorFrame(Error('x'), true).message, /^Gemini 网页额度已用完，未获得可靠答复。重新生成解决不了这类错误.*工具已执行，请勿重复执行。$/);
+  const frame = (body, ack) => {
+    const { turns, post } = open(ack);
+    post(body);
+    const { code, reason } = turns.errorFrame(Error('x'), false);
+    turns.release();
+    assert.equal(turns.errorFrame(Error('x'), false).code, undefined);
+    return [code, reason];
+  };
+  const left = { behaviour: 'disconnect', blocked: 'user' }, stalled = { ...failure, blocked: 'stalled' };
+  assert.deepEqual(frame(stalled), ['response_interrupted', 'stalled']);
+  assert.deepEqual(frame(left), ['response_interrupted', 'user']);
+  // 没有发送回执、编号不符或原因未知时不采用。
+  for (const [body, ack] of [[stalled, false], [left, false], [{ ...stalled, id: 1 }], [{ ...stalled, blocked: 'private' }], [{ ...left, blocked: 'private' }]])
+    assert.deepEqual(frame(body, ack), [undefined, undefined]);
 });

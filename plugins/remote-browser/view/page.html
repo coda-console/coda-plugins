@@ -46,7 +46,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 /* 改网址时、外接键盘那一小条占着底部时，升到它上面；键盘真的升起来就由按键那一排顶替。 */
 #dock { position: relative; bottom: var(--covered); flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, env(safe-area-inset-bottom, 0px)) max(12px, var(--left)); }
 .addressing #dock { padding-bottom: max(4px, var(--bottom)); }
-#address { display: flex; align-items: center; gap: 8px; height: 44px; }
+#address { position: relative; display: flex; align-items: center; gap: 8px; height: 44px; }
 #address .field { flex: 1; min-width: 0; height: 44px; display: flex; align-items: center; border-radius: 12px; background: var(--fill); }
 #where { flex: 1; min-width: 0; height: 44px; padding-left: 44px; display: flex; gap: 6px; align-items: center; justify-content: center; font-size: 15px; }
 #where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -58,6 +58,9 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 #url { flex: 1; min-width: 0; height: 44px; border: 0; background: none; padding: 0 13px; font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
 #url::placeholder { color: var(--sub); }
 #cancel { height: 44px; min-width: 44px; padding: 0 4px; color: var(--accent); flex: none; }
+#loading { position: absolute; left: 0; right: 0; bottom: -3px; height: 2px; border-radius: 1px; overflow: hidden; background: var(--fill); }
+#loading::before { content: ""; position: absolute; inset: 0; width: 35%; border-radius: 1px; background: var(--accent); animation: loading 1.2s ease-in-out infinite; }
+@keyframes loading { from { left: -35%; } to { left: 100%; } }
 #tools { display: flex; justify-content: space-between; margin-top: 2px; }
 #tools button { width: 52px; height: 44px; display: grid; place-items: center; color: var(--accent); position: relative; }
 #count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; font-weight: 600; }
@@ -104,6 +107,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .list .go .name, .list .go small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list small { display: block; color: var(--sub); font-size: 13px; }
 .list .group { min-height: 32px; padding: 6px 16px; color: var(--sub); font-size: 13px; }
+.speed small { font-size: 15px; font-variant-numeric: tabular-nums; }
 .list button:disabled { color: var(--sub); opacity: .6; }
 .list svg { width: 20px; height: 20px; color: var(--accent); }
 .close { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
@@ -142,6 +146,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .mac .list > .tab { padding: 0; }
 .mac .list .go { min-height: 40px; padding: 5px 4px 5px 12px; }
 .mac .list small { font-size: 12px; }
+.mac .speed > * { min-height: 28px; padding: 3px 12px; }
 .mac .list button:hover:not(:disabled), .mac .menu button:hover:not(:disabled) { background: var(--fill); }
 .mac .menu { position: absolute; min-width: 168px; padding: 5px; border-radius: 9px; background: var(--card); border: .5px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.26); font-size: 13px; }
 .menu button { display: block; width: 100%; min-height: 28px; padding: 4px 10px; border-radius: 5px; text-align: left; }
@@ -160,7 +165,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 @keyframes spin { to { transform: rotate(360deg); } }
 .capsule { display: inline-flex; gap: 9px; align-items: center; background: rgba(30,30,32,.9); border-radius: 99px; padding: 9px 15px; font-size: 14px; }
 .capsule .spin { width: 15px; height: 15px; border-width: 2px; }
-@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } #loading::before { animation-duration: 3s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
 </style>
 </head>
 <body>
@@ -182,6 +187,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
           <button type="button" id="reload"></button>
         </div>
         <button type="button" id="cancel" hidden>取消</button>
+        <div id="loading" role="progressbar" aria-label="网页加载中" hidden></div>
       </form>
       <div id="tools">
         <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>

@@ -9,6 +9,12 @@ const BLANK = 'about:blank';
 const NO_FOCUS = { editable: false, input: null, mode: null };
 const DESKTOP_WIDTH = 1280;
 const quiet = () => {};
+// JPEG 的宽高，读不出是 null。
+function sizeOf(data) {
+  const jpeg = Buffer.from(data.slice(0, 4096), 'base64');
+  for (let at = 2; at + 9 <= jpeg.length; at += 2 + jpeg.readUInt16BE(at + 2)) if (jpeg[at + 1] >= 0xC0 && jpeg[at + 1] <= 0xC2) return [jpeg.readUInt16BE(at + 7), jpeg.readUInt16BE(at + 5)];
+  return null;
+}
 // 空白标签页对外写成空的网址与标题。
 const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title: tab.url === BLANK || tab.title === BLANK ? '' : tab.title, loading: tab.loading });
 
@@ -16,7 +22,7 @@ export class Browser {
   #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null;
   #tabs = new Map(); #restoring = false; #closing = false;
   desktop = false;
-  tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet;
+  tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet; onLoaded = quiet;
 
   // `scale` 是 Chrome 启动时的设备像素比：模拟的须与它相同，不同时跨域 iframe 会按错的大小排版、触摸点也会偏。
   constructor(cdp, { scale }) {
@@ -84,14 +90,14 @@ export class Browser {
 
   // —— 画面 ——
   // 有人来看：视口、画面与事件都给他。
-  watch(viewport, { tell, onFrame, onShown, onTurned }) {
-    Object.assign(this, { tell, onFrame, onShown, onTurned });
+  watch(viewport, { tell, onFrame, onShown, onTurned, onLoaded }) {
+    Object.assign(this, { tell, onFrame, onShown, onTurned, onLoaded });
     this.#told = {};
     this.resize(viewport);
   }
   unwatch() {
     this.stopCast();
-    Object.assign(this, { tell: quiet, onFrame: (_data, done) => done(), onShown: quiet, onTurned: quiet });
+    Object.assign(this, { tell: quiet, onFrame: (_data, done) => done(), onShown: quiet, onTurned: quiet, onLoaded: quiet });
     this.#view = null;
   }
   resize(viewport) {
@@ -130,12 +136,12 @@ export class Browser {
       ...(mobile ? {} : { screenWidth: Math.max(SCREEN[0], width), screenHeight: Math.max(SCREEN[1], height) }) });
     this.#send(tab, 'Emulation.setTouchEmulationEnabled', { enabled: this.#view.mobile, ...(this.#view.mobile ? { maxTouchPoints: 5 } : {}) });
   }
-  startCast({ quality, nth, full = false }) {
+  startCast({ quality, scale }) {
     this.stopCast();
-    const tab = this.#active, { width, height, dpr } = this.#metrics(), times = full ? dpr : 1;
+    const tab = this.#active, { width, height, dpr } = this.#metrics(), times = scale === 'full' ? dpr : scale;
     if (!tab?.session) return;
     this.#cast = tab;
-    this.#send(tab, 'Page.startScreencast', { format: 'jpeg', quality, everyNthFrame: nth, maxWidth: width * times, maxHeight: height * times });
+    this.#send(tab, 'Page.startScreencast', { format: 'jpeg', quality, maxWidth: Math.round(width * times), maxHeight: Math.round(height * times) });
   }
   stopCast() {
     if (this.#cast?.session) this.#send(this.#cast, 'Page.stopScreencast');
@@ -273,7 +279,7 @@ export class Browser {
     this.#changed();
   }
 
-  // —— 输入 ——（除了双指，都不等应答：点出弹窗的那一下，要等弹窗答完 Chrome 才应答。）
+  // —— 输入 ——（除了双指，都不等应答：点出弹窗的那一下，要等弹窗答完 Chrome 才应答。）回答 Chrome 的应答，没有发出去的不回答。
   input(event, tab = this.#active) {
     if (!tab?.session || tab.dialog) return;
     if (tab.held) {
@@ -291,15 +297,18 @@ export class Browser {
       const sent = this.#send(tab, 'Input.dispatchTouchEvent', { type: name, touchPoints: name === 'touchCancel' ? [] : event.points.map(at), modifiers });
       tab.pinch = event.points.length > 1;
       if (tab.pinch && name === 'touchMove') this.#pinched(tab, sent);
-    } else if (type === 'mouse') {
+      return sent;
+    }
+    if (type === 'mouse') {
       if (phase === 'down') tab.point = { x: event.x, y: event.y };
       const { button, buttons, clicks } = event;
-      this.#send(tab, 'Input.dispatchMouseEvent', { type: { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleased' }[phase], x, y, button, buttons, clickCount: clicks, modifiers });
-    } else if (type === 'wheel') {
-      this.#send(tab, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: event.dx, deltaY: event.dy, modifiers });
-    } else if (type === 'key') {
-      this.#send(tab, 'Input.dispatchKeyEvent', keyEvent(event));
-    } else this.#send(tab, 'Input.insertText', { text: event.text });
+      return this.#send(tab, 'Input.dispatchMouseEvent', { type: { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleased' }[phase], x, y, button, buttons, clickCount: clicks, modifiers });
+    }
+    if (type === 'wheel') {
+      return this.#send(tab, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: event.dx, deltaY: event.dy, modifiers });
+    }
+    if (type === 'key') return this.#send(tab, 'Input.dispatchKeyEvent', keyEvent(event));
+    return this.#send(tab, 'Input.insertText', { text: event.text });
   }
 
   // 双指每挪一步，网页的缩放就可能变，画面带来的缩放又晚到：等这一步做完、缩放问着不变了，再给后面的，不然越缩越偏。
@@ -358,7 +367,9 @@ export class Browser {
       if (tab !== this.#cast) return done();
       // 刚改视口时还会来一两张旧视口的，不要。
       const { width, height } = this.#metrics();
-      if (metadata.deviceWidth === width && metadata.deviceHeight === height) this.onFrame(data, done); else done();
+      // 刚接上、刚改时还有只画了上面一截的，也不要。
+      const [wide, high] = sizeOf(data) ?? [width, height];
+      if (metadata.deviceWidth === width && metadata.deviceHeight === height && Math.abs(high * width / wide - height) <= 4) this.onFrame(data, done, metadata.timestamp * 1000); else done();
     },
     'Page.frameStartedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, true),
     'Page.frameStoppedLoading': ({ frameId }, tab) => this.#loading(tab, frameId, false),
@@ -406,6 +417,11 @@ export class Browser {
   };
   #loading(tab, frameId, loading) {
     if (frameId !== tab.id) return;
+    if (loading) tab.loadingAt ??= Date.now();
+    else {
+      if (tab.loadingAt && tab === this.#active) this.onLoaded(Date.now() - tab.loadingAt);
+      tab.loadingAt = null;
+    }
     tab.loading = loading;
     if (!loading) this.#history(tab);
     this.#changed();

@@ -26,7 +26,7 @@ export function decoder() {
       chunks[0] = bytes.subarray(size);
       have -= size;
       messages.push(type === EVENT ? { type, event: JSON.parse(text.decode(body)) }
-        : type === FRAME ? { type, number: number(body, 0), still: body[4] === 1, jpeg: body.slice(5) } : { type });
+        : type === FRAME ? { type, number: number(body, 0), still: body[4] === 1, first: number(body, 5), input: number(body, 9), browser: body[13] << 8 | body[14], quality: body[15], scale: body[16] / 100, jpeg: body.slice(17) } : { type });
     }
     return messages;
   };
