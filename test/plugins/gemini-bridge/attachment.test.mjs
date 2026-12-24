@@ -57,7 +57,7 @@ test('换行规范化后按 UTF-16 计入协议和角色，长历史保留参数
   }
   const group = results(500);
   const large = await plan(group, { hasTools: true });
-  assert.match(large.promptText, /tool results.*\n\nAnswer.*pi_request/);
+  assert.match(large.promptText, /tool results.*\n\nPi runs the tools.*pi_request/);
   assert.equal(large.attachment.content, group.map(m =>
     '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content.replaceAll('\r\n', '\n')).join('\n\n'));
 });
@@ -637,7 +637,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素长输入
   const sequence = [turns[0], await plan(codes, { hasTools: true }),
     await plan([{ role: 'user', content: '  原样追问\n\n含特殊字符 <>&  \n\t ' }], { hasTools: true })];
   assert.ok(sequence[1].promptText.startsWith(codes.map(m =>
-    '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n') + '\n\nAnswer directly'));
+    '[TOOL_RESULT (' + m.tool_call_id + ')]:\n' + m.content).join('\n\n') + '\n\nPi runs the tools'));
   await run(sequence.slice(0, 2), '附件重写');
   const numbered = await run(sequence, '轮次正常');
   assert.deepEqual(numbered.slice(1), ['CODE-LIME-7301 和 CODE-PLUM-9482', '完成【END_RESPONSE】']);

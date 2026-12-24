@@ -24,7 +24,7 @@ async function send(messages, schema, reply, raw = false) {
     if (schema) {
       assert.ok(id);
       assert.ok(promptText.includes(schema));
-      assert.match(promptText, /answer directly by default/i);
+      assert.match(promptText, /answer directly only when the task requires no tool/i);
       assert.match(promptText, /at least one call/i);
       assert.match(promptText, /never return an empty calls array/i);
     } else assert.equal(id, undefined);

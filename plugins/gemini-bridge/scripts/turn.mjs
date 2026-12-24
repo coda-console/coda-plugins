@@ -254,7 +254,7 @@ export const invalidRequest = '网页工具请求格式无效，本批工具未�
 export const rewriteFailed = '网页工具请求不合格。已请模型重写一次，仍不合格，工具未执行。';
 
 const protocolText = id => [
-  'Answer directly by default. Only if you need a listed tool, reply with just one JSON line using this pi_request and at least one call. Never return an empty calls array.',
+  'Pi runs the tools listed below on your behalf. You can use those tools by returning exactly one JSON line with the current pi_request and at least one call. If the task requires reading a file or using a tool, first return only this tool request. Answer directly only when the task requires no tool. Never return an empty calls array.',
   '{"pi_request":"' + id + '","calls":[{"name":"<tool>","arguments":{}}]}',
   // 网页先渲染 Markdown。转义规则只适用于工具参数，普通正文无需改变。
   String.raw`In tool argument strings use only \uXXXX escapes: quote \u0022, backslash \u005c, newline \u000a, tab \u0009. Escape Markdown punctuation the same way (e.g. \u0060, \u002a, \u003c, \u0026).`,
