@@ -479,6 +479,44 @@ test('deactivate：释放全部资源（登记的服务、订阅、监听端口�
   await deactivate();
 });
 
+test('deactivate：在途策略写入被拒绝时仍关掉 HTTP 端口、写完请求日志，并抛出这个失败', async t => {
+  const up = await upstream(() => {});   // 一直不回响应头：停止时这个请求还在途
+  t.after(() => up.close());
+  const broken = new Error('在途写入被拒绝');
+  // put 被拒由 flush 记日志接住；记日志也抛错，在途写入的 promise 才以失败收场。
+  const h = await start(t, { leaves: [leaf(1, `${up.url}/v1`)], options: { log: text => { if (text.startsWith('写本机策略记录失败')) throw broken; } } });
+  await h.call('save', { groups: groups(one) });
+  const url = `http://127.0.0.1:${new URL(h.services.state.handles[0].url).port}/openai/v1`;
+  const asked = assert.rejects(fetch(`${url}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'g' }) }));
+  await waitFor(() => up.requests.some(({ method }) => method === 'POST'), '请求在途');
+  const put = h.coda.put;
+  let refuse;
+  h.coda.put = (ref, ...args) => ref.kind === POLICY ? new Promise((_, reject) => { refuse = () => reject(new Error('put 被拒绝')); }) : put(ref, ...args);
+  h.emit(snapshot(9, 'zzz', one));
+  await waitFor(() => refuse, '写入在途');
+  const stopping = assert.rejects(deactivate(), error => error === broken);
+  await settle();
+  assert.equal((await fetch(`${url}/models`)).status, 200, '在途写入没完，HTTP 还开着');
+  refuse();
+  await stopping;
+  await assert.rejects(fetch(`${url}/models`));
+  await asked;
+  assert.equal(JSON.parse(readFileSync(join(h.state, 'route-trace.jsonl'), 'utf8')).status, 499);
+});
+
+test('启动失败、回收也失败：activate 抛出的仍是原来的错误', async t => {
+  const h = createHarness({ state: mkdtempSync(join(tmpdir(), 'model-router-')) });
+  t.after(() => { h.host.close(); rmSync(h.coda.plugin.state, { recursive: true, force: true }); });
+  const logs = [], broken = new Error('写型号映射记录失败');
+  const put = h.coda.put, registerLocal = h.services.api.registerLocal;
+  h.coda.put = (ref, ...args) => ref.kind === 'model-router/models@1' ? Promise.reject(broken) : put(ref, ...args);
+  h.services.api.registerLocal = (...args) => Object.assign(registerLocal(...args), { dispose() { throw new Error('撤下本机模型服务失败'); } });
+  await assert.rejects(activate(h.coda, { log: text => logs.push(text), refreshMs: 3_600_000 }), error => error === broken);
+  assert.ok(logs.includes('启动失败后的回收出错：撤下本机模型服务失败'));
+  const port = new URL(h.services.state.handles[0].url).port;
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/openai/v1/models`));
+});
+
 test('重新 activate 先收掉上一次的资源', async t => {
   const h = await start(t);
   const again = createHarness({ state: h.state });

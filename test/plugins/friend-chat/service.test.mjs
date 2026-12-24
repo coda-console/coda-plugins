@@ -1,5 +1,8 @@
 // friend-chat 在测试宿主里整段跑（./host.mjs）：几端共用一本 Accord 账本，记录与操作按 coda/session@1 校验。
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/friend-chat/main.mjs';
 import { buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs';
@@ -617,4 +620,51 @@ test('账本里混入 body.id 不是字符串的畸形记录：忽略它，同�
   await net.settled();
   assert.equal((await alice.session(B)).status.head, '1');
   assert.deepEqual(texts(await alice.read(B)), ['正常消息']);
+});
+
+// 让 `coda[name]` 登记出来的句柄撤回时照常撤回、随后拒绝。
+function rejectingDispose(coda, name, error, when = () => true) {
+  const register = coda[name];
+  coda[name] = async (...args) => {
+    const handle = await register(...args);
+    return when(...args) ? { dispose: async () => { await handle.dispose(); throw error; } } : handle;
+  };
+}
+
+test('deactivate：聊天服务和群引擎停止时各有一步拒绝，群引擎仍然停完（附件存储已关、定时器已清），抛第一个失败', async t => {
+  // 定时器只记下、不触发，慢机上也不会自己到期。
+  const timers = new Set();
+  t.mock.method(globalThis, 'setTimeout', fn => { const timer = { fn }; timers.add(timer); return timer; });
+  t.mock.method(globalThis, 'clearTimeout', timer => timers.delete(timer));
+  const net = network();
+  // 证书不带有效期：私聊服务不排到期定时器，剩下的只有群引擎的。
+  const alice = await side(t, net, { root: A, friends: [friend(B)], certificate: { active: true }, start: false });
+  // 名片发不出去：群引擎挂着一个重发定时器。
+  alice.coda.call = async () => { throw new Error('发不出名片'); };
+  const broken = new Error('撤下头像服务失败');
+  rejectingDispose(alice.coda, 'serve', broken);
+  rejectingDispose(alice.coda, 'stream', new Error('撤下邀请流失败'), (kind, name) => name === 'invite');
+  await activate(alice.coda);
+  const incoming = join(alice.dir, 'group-attachments', 'incoming');
+  await mkdir(incoming, { recursive: true });
+  assert.equal(timers.size, 1, '群引擎排过一次名片重发');
+  await assert.rejects(deactivate(), error => error === broken);
+  assert.equal(alice.accord.listeners.size, 0);
+  assert.equal(existsSync(incoming), false, '附件存储已关');
+  assert.equal(timers.size, 0);
+});
+
+test('激活失败、回收也失败：activate 抛出的仍是原来的错误（私聊服务首次同步失败、群引擎起不来）', async t => {
+  t.mock.method(console, 'error', () => {});
+  for (const failing of ['service', 'engine']) {
+    const net = network();
+    const alice = await side(t, net, { root: A, friends: [friend(B)], start: false });
+    const broken = new Error('原来的激活错误');
+    if (failing === 'service') alice.onWrite = () => { if (alice.writes.at(-1)[0] === 'replace') throw broken; };
+    else alice.coda.watch = async () => { throw broken; };
+    rejectingDispose(alice.coda, 'serve', new Error('撤下服务失败'));
+    rejectingDispose(alice.coda, 'stream', new Error('撤下流失败'));
+    await assert.rejects(activate(alice.coda), error => error === broken, failing);
+    assert.equal(alice.accord.listeners.size, 0);
+  }
 });

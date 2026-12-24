@@ -24,6 +24,14 @@ export const ICONS = {
 export const hostOf = url => { try { return new URL(url).host; } catch { return ''; } };
 export const QUALITIES = { auto: '自动', smooth: '流畅', sharp: '高清' };
 
+// 「更多」里的实时数字：每行 [名字, 数值]，还没量到的写「—」。
+export function speedOf({ operation, trip, browser, local, fps, bytes, quality, scale }) {
+  const span = ms => ms === null ? '—' : `${Math.max(1, Math.round(ms))} 毫秒`;
+  return [['操作到画面', span(operation)], ['网络往返', span(trip)], ['浏览器出图', span(browser)], ['本机显示', span(local)],
+    ['画面', `每秒 ${fps} 帧，${bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.round(bytes / 1000)} KB`}`],
+    ['当前画质', quality === undefined ? '—' : scale === 0 ? `${quality}，全尺寸` : `${quality}，${scale} 倍`]];
+}
+
 // 网页弹窗要显示的字与按钮；`input` 是输入框里先写着的。
 export function dialogOf({ kind, message, default: before, url }) {
   if (kind === 'beforeunload') return { title: '离开这个网页？', message: '网页说还有没保存的内容。', yes: '离开', no: '留下' };
@@ -136,12 +144,14 @@ export class Panels {
     ]);
   }
 
-  more({ machine, quality, desktop }, { setQuality, setDesktop, clear, quit }) {
+  // `speed` 是显示实时数字的那一块，外面自己更新。
+  more({ machine, quality, desktop, speed }, { setQuality, setDesktop, clear, quit }) {
     this.#sheet('more', `${machine} 上的浏览器`, [
       el('div', { className: 'list' },
         el('div', {}, '画质', el('span', { className: 'segments', role: 'radiogroup', 'aria-label': '画质' }, ...Object.entries(QUALITIES).map(([id, label]) =>
           el('button', { role: 'radio', 'aria-checked': String(id === quality), onclick: () => setQuality(id) }, el('span', {}, label))))),
         this.#mac ? null : el('button', { role: 'switch', 'aria-checked': String(desktop), onclick: () => setDesktop(!desktop) }, '电脑版网页', el('i', { className: 'switch' }))),
+      speed,
       el('div', { className: 'list' },
         el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `你在 ${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
         el('button', { className: 'red', onclick: () => { this.close(); quit(); } }, el('span', {}, '关闭浏览器', el('small', {}, '登录状态会保留')))),

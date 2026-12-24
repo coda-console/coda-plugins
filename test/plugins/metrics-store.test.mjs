@@ -6,10 +6,12 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
 import * as main from '../../plugins/metrics/main.mjs';
+import { openDb } from '../../plugins/metrics/lib/db.mjs';
 import { buildPreviews, compactValue, PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
 import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, openStore, RANGE_MAX_BYTES, RANGE_MAX_POINTS } from '../../plugins/metrics/lib/store.mjs';
 
@@ -77,9 +79,8 @@ test('manifest and both protocols pass the protocol schema; permissions, uses, c
   assert.deepEqual(defaults, { 'metrics.rawRetentionHours': 2, 'metrics.m1RetentionHours': 48, 'metrics.m15RetentionDays': 30, 'metrics.maxStorageMB': 128, 'metrics.maxSeries': 500, 'metrics.sampleIntervalSeconds': 10 });
   assert.deepEqual(MANIFEST.contributes.views, [{ id: 'storage', title: '观测存储', entry: 'view/index.html', icon: 'internaldrive', frame: 'document' }]);
   assert.deepEqual(MANIFEST.contributes.settingsFloat, { view: 'storage' });
-  assert.ok(MANIFEST.engines.coda >= 36);
+  assert.ok(MANIFEST.engines.coda >= 102);
   assert.equal(typeof main.activate, 'function');
-  assert.equal(typeof main.deactivate, 'function');
   // 来源的 sample 结果：合法的一批通过，类型、质量、非数值被拒。
   const result = SOURCE.operations.sample.result;
   const ok = { samples: [gauge('cpu', T0, 12.5, { overview: true, group: 'cpu' }), counter('rx', T0, 1e9, { resetToken: 'boot-1', reset: false }), delta('req', T0, 3, { bucketStartMs: T0 - MIN, bucketEndMs: T0 }), gauge('temp', T0, null, { quality: 'unsupported', error: '没有传感器' })] };
@@ -1292,4 +1293,22 @@ test('o3 #4 range picks resolutions against a total point quota before building 
   // 一条序列不超配额，照样按 maxPoints 给 raw。
   const [one] = ctx.store.range({ ...window, seriesIds: ['mac/s0'] }).series;
   assert.deepEqual([built, one.resolution, one.points.length], [1, 'raw', 720]);
+});
+
+test('a failure after the database was opened closes the connection and throws that failure, even when closing fails too', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'metrics-open-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const opened = [], boom = new Error('建表失败'), { exec, close } = DatabaseSync.prototype;
+  let failing = false;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql.includes('CREATE TABLE')) { opened.push(this); if (failing) throw boom; }
+    return exec.call(this, sql);
+  });
+  // 打开之后校验配置不过。
+  assert.throws(() => openStore({ stateDir: dir, config: { maxSeries: 0 } }), /须为正整数/);
+  failing = true;
+  assert.throws(() => openDb(dir), error => error === boom);
+  t.mock.method(DatabaseSync.prototype, 'close', function () { close.call(this); throw new Error('关不掉'); });
+  assert.throws(() => openDb(dir), error => error === boom);
+  assert.deepEqual(opened.map(db => db.isOpen), [false, false, false]);
 });

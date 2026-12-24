@@ -501,3 +501,20 @@ test('catalog answers an empty list once the directory is published and there re
   await started;
   assert.deepEqual(await catalog(remoteCore), { targets: [] });
 });
+
+for (const [when, held] of [['登记处理函数', 'handle'], ['首轮刷新', 'get']]) {
+  test(`停在${when}期间：回来后不再登记、不建定时器，也不写网关记录`, async () => {
+    const gate = Promise.withResolvers(), registered = new Set(), intervals = [];
+    const handle = name => { registered.add(name); return { dispose: () => registered.delete(name) }; };
+    const coda = { get: async () => { if (held === 'get') await gate.promise; return null; }, put: async () => assert.fail('不该再写网关记录'),
+      handle: async (_kind, name) => { const one = handle(name); if (held === 'handle') await gate.promise; return one; },
+      protocols: { register: (_kind, name) => handle(name) } };
+    const gateway = createAgentGateway(coda, { onAccord: () => handle('accord'), timers: { setInterval: (...args) => intervals.push(args), clearInterval() {} } });
+    const started = gateway.start();
+    await new Promise(resolve => setImmediate(resolve));
+    gateway.stop();
+    gate.resolve();
+    await started;
+    assert.deepEqual([intervals.length, [...registered]], [0, []]);
+  });
+}

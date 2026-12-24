@@ -11,6 +11,7 @@ const A = friendOf('a'), B = friendOf('b');
 // 登录：写一份 Cookie 与 localStorage；/me 把读到的写进标题。
 const PAGES = {
   ...Object.fromEntries(['mine', 'aa'].map(name => [`/login-${name}`, `<script>document.cookie='who=${name};max-age=86400';localStorage.who='${name}';document.title='登录了'</script>`])),
+  '/press': '<body style="margin:0"><button style="width:300px;height:300px" onclick="this.textContent=document.title=`按了${++window.times}`">按</button><script>times=0;document.title="没按"</script>',
   '/me': '<script>document.title=(document.cookie||"没有")+" "+(localStorage.who||"没有")</script>',
 };
 let stage;
@@ -90,11 +91,22 @@ test('清除数据只动自己那份', { skip }, async () => {
   await stage.service('/connect', { viewport: { width: 300, height: 300, dpr: 1, mobile: false } }).then(({ session }) => stage.service(`/act?session=${session}`, { action: 'close' }));
 });
 
-test('界面：被机主接过去、有人在用、停止分享，各有说明，不自己重连', { skip }, async () => {
+test('界面：好友操作后画面跟着变、量得出快慢；被机主接过去、有人在用、停止分享，各有说明，不自己重连', { skip }, async () => {
   const says = (page, text) => page.until(text, `!document.getElementById('over').hidden && document.getElementById('over').textContent.includes(${JSON.stringify(text)})`, 10_000);
   const live = page => page.until('连上', '!document.getElementById("where").disabled', 15_000);
   const theirs = await stage.view({ as: 'friend-a' });
   await live(theirs);
+  await theirs.goto('/press');
+  await theirs.titled('没按');
+  const drawn = () => theirs.run('document.getElementById("picture").toDataURL()');
+  for (let i = 1; i <= 3; i++) {
+    const before = await drawn();
+    await theirs.inPage(100, 100);
+    await theirs.titled(`按了${i}`);
+    await until('画面变了', async () => await drawn() !== before);
+  }
+  // 要有画面带回的输入序号才量得出。
+  await theirs.until('操作到画面', '/^\\d+ 毫秒$/.test(document.getElementById("delay").textContent) && !document.getElementById("latency").hidden');
   const mine = await stage.view({ platform: 'mac', as: 'Mac', width: 900, height: 600 });
   await says(theirs, '机主正在使用');
   await live(mine);

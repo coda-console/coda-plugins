@@ -1,10 +1,12 @@
 // Coda 在机器上打开的那一页：画面、连接状态、手机与 Mac 的输入，和盖在上面的浮层。打开就连，离开就断。
 import { Keyboard, shortcut } from './keys.mjs';
 import { Link } from './link.mjs';
+import { Meter } from './meter.mjs';
 import { Outbox } from './outbox.mjs';
-import { el, hostOf, icon, ICONS, Panels } from './panels.mjs';
+import { el, hostOf, icon, ICONS, Panels, speedOf } from './panels.mjs';
 import { Latest, scaleOf, toPage } from './picture.mjs';
 import { EDGE, Mouse, Touch } from './pointer.mjs';
+import { Receipts } from './receipts.mjs';
 import { modeOf, Typing } from './typing.mjs';
 
 const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
@@ -26,14 +28,21 @@ const link = new Link({
   fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
   hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }; },
   on: {
-    open() { turning = 0; outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
+    open() { turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
     state: render,
     event: event => heard[event.type]?.(event),
     // 视口的事件总在它的画面之前，到的时候是哪个视口，就是哪个的。
-    frame: frame => latest.push({ ...frame, view }),
+    frame(frame) {
+      const at = performance.now();
+      receipts.got(frame.number, at);
+      meter.got(frame.jpeg.length);
+      latest.push({ ...frame, view, at });
+    },
   },
 });
-const outbox = new Outbox({ send: batch => link.input(batch), gone: () => link.gone() });
+const meter = new Meter(), gone = () => link.gone();
+const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, trip: ms => meter.add('trip', ms) });
+const outbox = new Outbox({ send: batch => link.input(batch), gone, sent: (seq, times) => meter.sent(seq, times), trip(ms) { meter.add('trip', ms); receipts.measured(ms); } });
 // 断开时还按着的手指、鼠标与键，记下它们的放开，新的连接一开始就补上。
 const owed = [];
 const send = event => link.live ? outbox.push(event) : owed.push(event);
@@ -53,14 +62,15 @@ async function turn(body) {
 }
 const latest = new Latest({
   decode: frame => createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' })),
-  draw(image, { number, view }) {
+  draw(image, frame) {
+    const { number, view } = frame;
     const pixels = Math.min(2, Math.max(1, devicePixelRatio)), width = Math.round(view.width * pixels), height = Math.round(view.height * pixels);
     // 画布的大小只在这里、与新的一张同时换，所以不会闪。
     if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
     picture.getContext('2d').drawImage(image, 0, 0, width, Math.round(image.height * width / image.width));
     drawn = view;
     place();
-    outbox.shown(number);
+    receipts.shown(number, meter.drew(frame));
   },
 });
 function place() {
@@ -138,6 +148,7 @@ const heard = {
   },
   tap() { if (!mac) { typing.tapped(); reveal(); } },
   dialog({ dialog }) {
+    meter.forget();
     const text = JSON.stringify(dialog);
     answering = false;
     // 断线回来还是那个弹窗：留着已经打的字。
@@ -178,6 +189,7 @@ function render(state) {
   over.replaceChildren(...content?.(state) ?? []);
   if (state.name !== 'live') {
     outbox.stop();
+    receipts.stop();
     touch.cancel();
     mouse.release();
     keyboard.release();
@@ -197,7 +209,8 @@ function toast(text) {
   toasting = setTimeout(() => { $('toast').hidden = true; }, 3500);
 }
 setInterval(() => {
-  const ms = link.live ? outbox.rtt : null, badge = $('latency');
+  const ms = link.live ? meter.middle('operation') : null, badge = $('latency');
+  if (panels.kind === 'more') gauge();
   badge.hidden = ms === null;
   if (ms === null) return;
   badge.className = ms > 400 ? 'slow' : ms > 150 ? 'fair' : '';
@@ -228,8 +241,11 @@ const actions = {
 function showTabs() {
   panels.tabs(tabs, { go: tab => act({ action: 'switch-tab', tab }), shut: tab => act({ action: 'close-tab', tab }), open: actions['new-tab'] });
 }
+const speed = el('div', { className: 'list speed' });
+function gauge() { speed.replaceChildren(...speedOf(meter.numbers).map(([name, value]) => el('div', {}, name, el('small', {}, value)))); }
 function more() {
-  panels.more({ machine, quality, desktop: view.desktop }, {
+  gauge();
+  panels.more({ machine, quality, desktop: view.desktop, speed }, {
     setQuality(mode) { quality = mode; act({ action: 'quality', mode }); more(); },
     setDesktop: on => turn({ action: 'desktop', on }),
     clear: () => act({ action: 'clear' }),
@@ -245,6 +261,7 @@ function bars() {
   where.setAttribute('aria-label', host ? `网址，${host}，${safe ? '连接安全' : '连接不安全'}` : '输入网址或搜索');
   $('reload').replaceChildren(icon(page.loading ? ICONS.cross : ICONS.reload));
   $('reload').setAttribute('aria-label', page.loading ? '停止载入' : '重新载入');
+  $('loading').hidden = !live || !page.loading;
   $('count').textContent = tabs.tabs.length || '';
   $('tabs').setAttribute('aria-label', `标签页，${tabs.tabs.length} 个`);
   for (const id of ['where', 'reload', 'keyboard']) $(id).disabled = !live;

@@ -7,9 +7,10 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import * as main from '../../../plugins/remote-browser/main.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { client, LOCAL, PHONE, VIEWPORT } from './fake.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -81,7 +82,7 @@ const PAGES = {
   '/print': () => `<title>打印</title><button ${box('go', 20)} onclick="print();document.title='接着走'">打印</button><input ${box('after', 80)} oninput="document.title=this.value">`,
   '/second': () => '<title>第二页</title><h1>第二页</h1><select style="position:absolute;left:20px;top:140px;width:200px;height:40px"><option>子</option></select>',
 };
-let server, dir, snapDir, service, put = [], children = [], told = [], asked = [];
+let server, dir, snapDir, plugin, service, put = [], children = [], told = [], asked = [];
 const coda = {
   views: { register() {} }, plugin: {},
   settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) },
@@ -132,22 +133,23 @@ before(async () => {
   coda.plugin.state = dir;
   const snapName = `coda-${basename(dir)}`;
   snapDir = join(homedir(), 'snap/chromium/common', snapName);
-  await activate(coda, { platform: 'linux', candidates, snapName });
+  plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
   await until('启动时的检查', () => children.length && children.every(child => child.exitCode !== null || child.signalCode !== null) && existsSync(join(dir, 'browsers.json')) && readFileSync(join(dir, 'browsers.json'), 'utf8').includes('"problem":null'), 20_000);
 });
 after(async () => {
   if (skip) return;
-  await deactivate();
+  await plugin.stop();
   server.close();
   server.closeAllConnections();
   await until('浏览器进程都退出', () => children.every(child => child.exitCode !== null || child.signalCode !== null));
   for (const made of [dir, snapDir]) rmSync(made, { recursive: true, force: true, maxRetries: 5 });
 });
 
-test('画面：先给两倍像素的清晰图，滚动时出流，停下来又补清晰图', { skip }, async t => {
+test('画面：停着时给两倍像素的清晰图，滚动时出流，停下来又补清晰图', { skip }, async t => {
   const page = await phone();
-  const still = await until('清晰图', () => page.frames().findLast(each => each.still));
+  const full = each => each.still && size(each.jpeg)[0] === 780, still = await until('清晰图', () => page.frames().findLast(full));
   assert.deepEqual(size(still.jpeg), [780, 1688]);
+  assert.ok(page.frames().every(each => Math.abs(size(each.jpeg)[1] / size(each.jpeg)[0] - 844 / 390) < 0.01), '没有只画了一截的');
   const from = page.read.length, started = Date.now();
   for (let i = 0; i <= 30; i++) {
     await page.input([{ type: 'touch', phase: i === 0 ? 'start' : i === 30 ? 'end' : 'move', points: i === 30 ? [] : [{ id: 0, x: 200, y: 700 - i * 15 }] }]);
@@ -157,7 +159,7 @@ test('画面：先给两倍像素的清晰图，滚动时出流，停下来又�
   assert.ok(cast().length >= 2, `只有 ${cast().length} 帧`);
   assert.deepEqual(size(cast().at(-1).jpeg), [390, 844]);
   t.diagnostic(`滚动 ${Date.now() - started} 毫秒出 ${cast().length} 帧，单帧约 ${Math.round(cast().at(-1).jpeg.length / 1024)} KB；清晰图 ${Math.round(still.jpeg.length / 1024)} KB`);
-  await until('停下来的清晰图', () => page.frames().at(-1).still && page.frames().at(-1).number > still.number);
+  await until('停下来的清晰图', () => full(page.frames().at(-1)) && page.frames().at(-1).number > still.number);
   // 滚动条淡出那一阵之后就该没有了。
   await sleep(1500);
   const settled = page.frames().length;

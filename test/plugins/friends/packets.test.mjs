@@ -569,6 +569,30 @@ test('a pending adjustment left by a failed advance closes the packet at once: g
   assert.deepEqual([revoking.limit, revoking.denied.code], [0, 'revoked']);
 });
 
+for (const [name, code, changeKey, ask] of [
+  ['a revoke', 'revoke_incomplete', packet => `revoke:${packet}`, (h, packet) => h.packets.self['packets.revoke']({ packet })],
+  ['a write-off', 'write_off_pending', () => `off:${RUNTIME_ID}:u1`, (h, _packet, grant) => h.packets.self['packets.writeOff']({ grant, providerId: RUNTIME_ID, executionId: 'u1' })],
+]) {
+  test(`${name} queued behind a settlement Core is still answering when the plugin stops is not reported as done: ${code}, with its adjustment kept for the next start`, async t => {
+    const h = await setup(t), { packetId } = await issue(h), receipt = Promise.withResolvers(), asked = Promise.withResolvers();
+    const { grant } = await (await h.open('packet-claim', { packet: packetId })).json();
+    h.packetStore.recordCharge({ grantId: grant, providerId: RUNTIME_ID, executionId: 'u1', state: 'unresolved' });
+    h.onCall = (_ref, operation) => { assert.equal(operation, 'confirm-settlement'); asked.resolve(); return receipt.promise; };
+    const settling = h.settlement.settle({ providerId: RUNTIME_ID, executionId: 'e1', authorizationId: grant, state: 'not_started' });
+    await asked.promise;
+    const answer = assert.rejects(ask(h, packetId, grant), { code, effects: 'some' });
+    const stopping = h.settlement.stop();
+    receipt.resolve({ revision: 3 });
+    await Promise.all([settling, stopping, answer]);
+    assert.equal(h.packetStore.charge(grant, RUNTIME_ID, 'e1').confirmed, true);
+    assert.deepEqual([h.advances, h.packetStore.adjustments(grant).map(one => one.changeKey)], [[], [changeKey(packetId)]]);
+    const next = createPacketSettlement(h.coda, { store: h.packetStore, prices });
+    t.after(() => next.stop());
+    await next.resume();
+    assert.deepEqual([h.advances.length, h.packetStore.adjustments(grant)], [1, []], '下次启动照常补完');
+  });
+}
+
 test('a manual write-off of the paused rounds resumes the grant from paused_audit once fewer than two are left', async t => {
   const h = await setup(t);
   const packet = await issue(h);

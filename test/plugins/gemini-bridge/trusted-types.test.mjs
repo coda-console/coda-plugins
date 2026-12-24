@@ -102,7 +102,7 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
       document.body.append(query, reply);
     });
     // 只有网关收到上一轮完成回执后才下发下一条命令。
-    let pending = true, stream = '';
+    let pending = true;
     window.GM_xmlhttpRequest = ({ method, data, onload }) => {
       if (method === 'GET') {
         const i = state.sent.length;
@@ -113,10 +113,8 @@ for (const quill of [false, true]) test('Chromium Trusted Types 下连续回传�
         return onload({ status: 200, responseText: JSON.stringify({ commands }) });
       }
       const { behaviour, id, finalText, delta } = JSON.parse(data);
-      if (behaviour === 'message_stream') stream += delta;
+      if (delta) state.violations.push('partial delivery');
       if (behaviour === 'message_completed') {
-        if (stream !== finalText) state.violations.push('stream mismatch');
-        stream = '';
         state.replies.push(finalText);
         pending = true;
       }

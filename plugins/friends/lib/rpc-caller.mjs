@@ -263,7 +263,8 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
   async function wait(entry, signal, { waiter, guard }) {
     const { request } = entry;
     let acked = false, late = false, ack;
-    const overdue = new Promise(resolve => { ack = timers.setTimeout(() => { late = true; waiter.poke(); resolve(null); }, ackMs); });
+    // 停下时还在签发的调用会在停下之后才走到这里：不再建回执期限，结局留给重启后的 resume。
+    const overdue = new Promise(resolve => { if (!stopped) ack = timers.setTimeout(() => { late = true; waiter.poke(); resolve(null); }, ackMs); });
     const read = () => readAnswer(entry, signal).catch(() => null);
     try {
       for (;;) {

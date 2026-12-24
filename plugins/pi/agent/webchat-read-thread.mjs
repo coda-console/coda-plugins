@@ -70,7 +70,7 @@ export function webReadThread(pi, service) {
     // Only consult the existing owner receipt. Re-selecting even the same
     // model creates a new authorization lifetime.
     const receipt = join(state, 'webchat', id);
-    const digest = webChoiceDigest(id, service.url, modelValue(model), level);
+    const digest = webChoiceDigest(id, service.url, modelValue(model), level, model.webBinding);
     try {
       if (readFileSync(receipt, 'utf8') === digest) return digest + statSync(receipt, { bigint: true }).ctimeNs;
     } catch { /* missing or revoked owner choice */ }

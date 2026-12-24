@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -230,4 +231,49 @@ test('保留上游 413，解绑取消在途流且重新绑定不重发', async t
   await assert.rejects(reader.read());
   await waitFor(() => closed, '解绑取消流');
   assert.equal(target.requests.length, 2);
+});
+
+test('绑定纪元读不出或写不进时一律当作绑定变了', async t => {
+  const first = await fixture(t, undefined, BRIDGE);
+  const identity = h => h.router.server.webChat.binding.identity;
+  const epoch = join(first.state, 'webchat-binding-epoch');
+  const original = identity(first);
+  await first.router.stop();
+  const kept = await fixture(t, first.state, BRIDGE);
+  assert.equal(identity(kept), original);
+  await kept.router.stop();
+  writeFileSync(epoch, 'broken');
+  const h = await fixture(t, first.state, BRIDGE);
+  assert.notEqual(identity(h), original);
+
+  let before = identity(h);
+  writeFileSync(epoch, 'broken');
+  h.configure('');
+  h.configure(BRIDGE);
+  assert.notEqual(identity(h), before);
+
+  // 状态目录删不掉也写不进：撤销时旧入口照样失效，选回后不沿用盘上留着的旧值。
+  before = identity(h);
+  const url = h.handles.at(-1).url;
+  chmodSync(first.state, 0o500);
+  try {
+    assert.throws(() => h.configure(''), { code: 'EACCES' });
+    assert.equal((await fetch(url + '/models')).status, 404);
+    assert.throws(() => h.configure(BRIDGE), { code: 'EACCES' });
+    assert.notEqual(identity(h), before);
+    assert.equal((await fetch(url + '/models')).status, 404);
+  } finally { chmodSync(first.state, 0o700); }
+
+  // 删得掉、写不进（磁盘满）：盘上不留旧值，重启后也不沿用。
+  h.configure('');
+  h.configure(BRIDGE);
+  before = identity(h);
+  const full = t.mock.method(fs, 'writeFileSync', () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); });
+  syncBuiltinESMExports();
+  try { assert.throws(() => h.configure(OWNER_BRIDGE), { code: 'ENOSPC' }); }
+  finally { full.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(existsSync(epoch), false);
+  await h.router.stop();
+  const last = await fixture(t, first.state, BRIDGE);
+  assert.notEqual(identity(last), before);
 });

@@ -19,6 +19,20 @@ function fixture({ fault, notice, request }) {
   const now = Date.now, timer = setTimeout;
   Date.now = () => now() * 20;
   window.setTimeout = (fn, ms) => timer(fn, ms / 20);
+  if (fault.startsWith('短暂')) {
+    // 真实定时器会迟到几十毫秒，足以越过加速后的持续失败时限。这里按到期先后逐个触发，时间只随之前进。
+    let clock = now();
+    const queue = [];
+    Date.now = () => clock;
+    window.setTimeout = (fn, ms) => {
+      queue.push({ fn, at: clock + ms });
+      timer(() => {
+        const next = queue.sort((a, b) => a.at - b.at).shift();
+        clock = next.at;
+        next.fn();
+      });
+    };
+  }
   const article = document.querySelector('article');
   const editor = document.querySelector('[contenteditable]');
   const inputs = ['首轮\n\n  问题', '工具结果  42', '追问'];
@@ -326,12 +340,13 @@ function fixture({ fault, notice, request }) {
       if (!pending) return onload({ status: 204 });
       pending = false;
       const i = state.sent.length, id = 2 * i + 2;
-      return onload({ status: 200, responseText: JSON.stringify({ commands: [
+      return onload({ status: 200, responseText: JSON.stringify({ diagnostics: true, commands: [
         { command: 'prompt', id: id - 1, text: inputs[i] },
         { command: 'start_completion', id, previousId: i ? id - 2 : undefined, returningTools: i === 1 },
       ] }) });
     }
-    const event = JSON.parse(data);
+    // 和网关一样，先取下捎带的黑匣子记录。
+    const { trace, ...event } = JSON.parse(data);
     state.events.push(event);
     if (event.behaviour === 'message_completed') {
       pending = state.sent.length < inputs.length;
@@ -407,11 +422,7 @@ for (const width of [1280, 352]) test('Chromium · ' + width + ' 像素新版同
     assert.equal(writes, count, fault);
     const completed = success.includes(fault) ? [2, 4, 6] : second.includes(fault) || after.includes(fault) ? [2] : [];
     assert.deepEqual(events.filter(e => e.finalText).map(e => e.id), completed, fault);
-    assert.deepEqual([...new Set(events.filter(e => e.delta).map(e => e.id))], completed, fault);
-    for (const id of completed) {
-      const frames = events.filter(e => e.id === id);
-      assert.equal(frames.map(e => e.delta).join(''), frames.find(e => e.finalText).finalText, fault);
-    }
+    assert.ok(!events.some(e => e.delta), fault);
     const first = events.find(e => e.finalText)?.finalText;
     if (['说明独立', '说明生成中补号', '说明晚挂载', '说明回执改写'].includes(fault)) assert.equal(first, request, fault);
     if (fault === '说明迟到正文') assert.equal(first, request + ' 后文');

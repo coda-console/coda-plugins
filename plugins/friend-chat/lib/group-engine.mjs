@@ -25,6 +25,7 @@ import { createGroupState } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
+import { runAll } from './teardown.mjs';
 
 export const GROUP_SYNC = 'friend-chat/group-sync@1', ENDPOINT_KIND = 'friend-chat/group-endpoint';
 const MACHINE = 'coda/machine@1';
@@ -854,17 +855,18 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   let watcher = null;
   async function stop() {
     stopped = true;
-    closeAll();
-    watcher?.dispose();
-    for (const handle of handles) await handle.dispose();
-    listeners.clear();
-    await adopting;
-    await reconciling;
-    closeAll();
-    await Promise.allSettled([...background]);
-    await attachments.close();
-    for (const timer of [retryTimer, announceTimer, expiryTimer]) if (timer !== null) clearTimer(timer);
-    retryTimer = announceTimer = expiryTimer = null;
+    await runAll([
+      closeAll,
+      () => watcher?.dispose(),
+      ...handles.map(handle => () => handle.dispose()),
+      () => listeners.clear(),
+      () => adopting,
+      () => reconciling,
+      closeAll,
+      () => Promise.allSettled([...background]),
+      () => attachments.close(),
+      () => { for (const timer of [retryTimer, announceTimer, expiryTimer]) if (timer !== null) clearTimer(timer); retryTimer = announceTimer = expiryTimer = null; },
+    ]);
   }
   try {
     ({ id: syncRecordId } = await coda.put({ kind: GROUP_SYNC, key: SYNC_KEY }, { spec: {} }));
@@ -878,7 +880,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     adopting = first.catch(() => {});
     await first;
     watcher = await coda.watch(ACCORD.kind, change => adoptSoon(change.type === 'DELETED' ? null : change.entry), { id: ACCORD.id });
-  } catch (e) { await stop(); throw e; }
+  } catch (e) {
+    await stop().catch(error => console.error('[friend-chat] 群引擎启动失败后的回收出错：', error?.message ?? error));
+    throw e;
+  }
 
   const refresh = async () => adoptSoon(await coda.get(ACCORD));
   // 本机在 `group` 的本人当前任期 termHash；不在籍（或机器不是群里钉死的那台）给 invalid_state。

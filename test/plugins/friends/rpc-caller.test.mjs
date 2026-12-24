@@ -649,6 +649,26 @@ test('resume after a restart reads the answer once: a final answer is handed bac
   await until(() => next.retracted(done.request), '拿到结局后撤回');
 });
 
+test('a request still being signed when the caller stops arms no receipt deadline once it is out', async t => {
+  const signing = Promise.withResolvers(), sent = Promise.withResolvers();
+  const world = worldFake(), h = await holderOf(t, world), c = await callerOf(t, world, { wrapSignRpc: signRpc => async (...args) => {
+    const done = await signRpc(...args);
+    sent.resolve();
+    await signing.promise;
+    return done;
+  } });
+  const grant = await granted(h, c);
+  h.exec.plan = () => 'hang';
+  const armed = t.mock.method(world.timers, 'setTimeout');
+  c.exec({ grant });
+  await sent.promise;
+  c.stop();
+  signing.resolve();
+  const reads = c.answerReads();
+  await until(() => c.answerReads() > reads, '发出后照样读一次回答');
+  assert.ok(!armed.mock.calls.some(({ arguments: [, delay] }) => delay === ACK_MS));
+});
+
 // ---- 受众与作者 ----
 
 test('answers with a public, shared, missing or reversed audience, the wrong author, or a grant, request or digest that does not match are ignored', async t => {

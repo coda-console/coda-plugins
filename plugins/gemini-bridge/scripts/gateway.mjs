@@ -3,9 +3,10 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
-import { loadSource } from './source.mjs';
+import { loadSource, revision } from './source.mjs';
 import { installation, poll } from './connection.mjs';
 import * as session from './session.mjs';
+import { toolContract } from './tools.mjs';
 import { runTurn, Turns } from './turn.mjs';
 
 const source = session.adapt(await loadSource(process.env.CODA_PLUGIN_STATE));
@@ -53,7 +54,7 @@ const managed = (source.slice(end, usage) + source.slice(open, turn))
     const { toolCalls, cleanText } = await runTurn(input => {
       inputTokens = turns.prepare(input, tab(), estimateTokens);
       return runSingleGeminiTurn(input);
-    }, { ...input, abortState, emitContent });
+    }, { ...input, abortState, emitContent, fromNetwork: () => turns.fromNetwork, checkTools: toolContract(req.body).mismatch });
     if (abortState.aborted) return;
     if (ghostSession) {
       ghostSession.previous = session.previousTurn(req.body, toolCalls, cleanText, turns.completedId);
@@ -85,11 +86,13 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
       return res.sendStatus(503);
     }
     if (isBusy) return res.sendStatus(409);
+    turns.begin(req.headers['x-coda-turn']);
     next();
   });
   ` +
   managed +
   `
+  let generation = 0;
   return { app, tab, busy: () => isBusy, take: () => turns.take(outbox.splice(0)),
     touch(page, claim) {
       if (page !== activeTab) {
@@ -99,16 +102,19 @@ const factory = compileFunction(source.slice(0, start).replace('let nextActionId
       // 重登前已开始读取的请求和未领取的命令不能跨登记送达。
       if (claim) {
         page.registration = {};
+        page.generation = ++generation;
         outbox = [];
       }
       page.lastPoll = Date.now();
     }
   };`,
-  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session']);
+  ['require', 'process', 'console', 'fetch', 'turns', 'runTurn', 'session', 'toolContract']);
 const bridge = factory(createRequire(import.meta.url),
   { env: {}, hrtime: process.hrtime, stdout: { write: noop } },
   { log: noop, warn: noop, error: noop },
-  async () => { throw new Error('网页桥仅支持文本'); }, new Turns(), runTurn, session);
+  async () => { throw new Error('网页桥仅支持文本'); },
+  // 黑匣子事件经进程管道交给插件模块写盘。
+  new Turns(event => process.stdout.write(JSON.stringify(event) + '\n')), runTurn, session, toolContract);
 
 // 只允许上游用户脚本的两个入口和本机状态。模型入口的随机前缀只通过进程管道交给插件。
 const server = createServer((req, res) => {
@@ -142,4 +148,5 @@ const server = createServer((req, res) => {
   }
   bridge.app(req, res);
 });
-server.listen(port, host, () => process.stdout.write(prefix + '\n'));
+// 就绪行带上本进程实际加载的上游版本，由插件记进运行记录。
+server.listen(port, host, () => process.stdout.write(prefix + ' ' + revision + '\n'));

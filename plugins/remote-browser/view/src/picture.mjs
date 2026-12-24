@@ -6,7 +6,8 @@ export class Latest {
   // 新的一次连接：以前的都不画了。
   reset() { this.#run++; this.#next = null; }
   push(frame) {
-    this.#next = frame;
+    // 顶掉还没解的那张：它头一次带上的操作，由这一张交代。
+    this.#next = this.#next?.input ? { ...frame, first: this.#next.first, input: frame.input || this.#next.input, browser: frame.browser || this.#next.browser } : frame;
     if (!this.#busy) this.#work();
   }
   async #work() {

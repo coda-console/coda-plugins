@@ -4,8 +4,9 @@ import { createServer } from 'node:http';
 import { supervise } from './supervise.mjs';
 import { handler } from './bridge.mjs';
 import { forgetInstallation } from './scripts/connection.mjs';
+import { blackbox } from './scripts/blackbox.mjs';
 
-let subscription, current;
+let subscription, current, box, sweep;
 let pending = Promise.resolve();
 
 async function close() {
@@ -30,10 +31,10 @@ async function configure(coda, settings) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('网页桥端口无效');
 
   const base = '/' + randomUUID() + '/v1';
-  const gateway = managed ? supervise(coda) : null;
+  const gateway = managed ? supervise(coda, box?.add) : null;
   // 两个随机入口共用同一把忙锁，不能从直连 URL 推导机主入口。
   const ownerBase = managed ? '/webchat/' + randomUUID() + '/v1' : null;
-  const server = createServer(handler(base, port, gateway, ownerBase));
+  const server = createServer(handler(base, port, gateway, ownerBase, managed ? box : undefined));
   const services = [];
   try {
     server.listen(0, '127.0.0.1');
@@ -52,6 +53,11 @@ async function configure(coda, settings) {
 
 export async function activate(coda) {
   await deactivate();
+  if (coda.plugin?.state) {
+    // 按期限淘汰与托管开关无关，插件在运行就要做。
+    box = blackbox(coda.plugin.state);
+    sweep = setInterval(box.prune, 60 * 60_000).unref();
+  }
   let notified = false;
   subscription = coda.settings.onChange(settings => {
     notified = true;
@@ -75,4 +81,6 @@ export async function deactivate() {
   await pending.catch(() => {});
   pending = Promise.resolve();
   await close();
+  clearInterval(sweep);
+  box = undefined;
 }

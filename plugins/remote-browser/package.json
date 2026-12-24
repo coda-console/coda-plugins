@@ -7,7 +7,7 @@
   "version": "0.2.0",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
-  "engines": { "node": ">=24", "coda": 102 },
+  "engines": { "node": ">=24", "coda": 103 },
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
@@ -77,5 +77,5 @@
   "publishConfig": { "access": "public" },
   "files": ["main.mjs", "lib", "view/browser.html"],
   "scripts": { "build": "node view/build.mjs" },
-  "dependencies": { "@coda-console/protocol": "6.94.0" }
+  "dependencies": { "@coda-console/protocol": "6.95.0" }
 }

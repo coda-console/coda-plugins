@@ -2,22 +2,32 @@ import Ajv from 'ajv';
 
 function invalid(status, message) {
   if (status === 502) message += '，本批工具未执行。';
-  throw Object.assign(new Error(message), { status });
+  throw Object.assign(new Error(message), { status, layer: 'bridge' });
 }
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const validName = name => typeof name === 'string' && /^[\w.-]+$/.test(name);
 const validId = id => typeof id === 'string' && id.length > 0 && !/\s/.test(id);
 
-function check(call, status, declarations) {
-  const fn = call?.function;
-  if (call?.type !== 'function' || !validId(call.id) || !validName(fn?.name) ||
-      typeof fn.arguments !== 'string' || (declarations && !declarations.has(fn.name)))
-    invalid(status, '工具调用未声明或缺少有效的调用 ID');
+// 网关裁决和插件入口共用。核对参数文本，返回第一处不符。历史调用不带声明，只看格式。
+function mismatch(fn, declarations) {
+  if (!validName(fn?.name) || (declarations && !declarations.has(fn.name)))
+    return { code: 'undeclared_tool', detail: 'name 不是本轮可用的工具' };
   let args;
   try { args = JSON.parse(fn.arguments); } catch {}
-  if (!object(args) || (declarations && !declarations.get(fn.name)(args)))
-    invalid(status, '工具参数不符合声明');
+  if (!object(args)) return { code: 'fields', detail: 'arguments 不是 JSON 对象' };
+  const validate = declarations?.get(fn.name);
+  if (!validate || validate(args)) return;
+  const { instancePath, message, params } = validate.errors.at(-1);
+  const path = instancePath + (params.additionalProperty === undefined ? '' : '/' + params.additionalProperty);
+  return { code: 'schema', detail: 'arguments 不符合 Schema：' + (path + ' ' + message).replace(/\s+/g, ' ').trim().slice(0, 300) };
+}
+
+function check(call, status, declarations) {
+  const issue = mismatch(call?.function, declarations);
+  if (call?.type !== 'function' || !validId(call.id) || typeof call.function?.arguments !== 'string' || issue?.code === 'undeclared_tool')
+    invalid(status, '工具调用未声明或缺少有效的调用 ID');
+  if (issue) invalid(status, '工具参数不符合声明');
 }
 
 // 每次只使用本次 Chat 的声明，历史结果按调用 ID 配对，不能占用另一轮的调用。
@@ -71,6 +81,13 @@ export function toolContract({ tools, tool_choice: choice, messages }) {
   }
   return {
     checkCalls,
+    // 网关在网页轮次结束前核对将要交付的整批工具，返回第一处不符。
+    mismatch(functions) {
+      for (const [index, fn] of functions.entries()) {
+        const issue = mismatch(fn, declarations);
+        if (issue) return { ...issue, detail: '第 ' + (index + 1) + ' 个调用的 ' + issue.detail };
+      }
+    },
     collect(calls, parts) {
       if (parts?.length && !declarations.size) invalid(502, '网页桥返回了未声明或空的工具调用');
       appendFragments(calls, parts);

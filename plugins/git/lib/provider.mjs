@@ -142,8 +142,11 @@ export class GitProvider {
     try { await this.reconcile(name); } catch (error) { throw this.coda.error('partially_registered', error.message, { effects: 'some' }); }
     return this.sources.get(name).id;
   }
+  // Every registration is withdrawn and the exchanges under way waited for, whatever fails; the first failure is thrown after all.
   async stop() {
-    await Promise.all(this.served.map(served => served.dispose()));
+    const settled = await Promise.allSettled(this.served.map(async served => served.dispose()));
     await this.http.ended();
+    const failed = settled.find(({ status }) => status === 'rejected');
+    if (failed) throw failed.reason;
   }
 }

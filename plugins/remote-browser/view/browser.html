@@ -47,7 +47,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 /* 改网址时、外接键盘那一小条占着底部时，升到它上面；键盘真的升起来就由按键那一排顶替。 */
 #dock { position: relative; bottom: var(--covered); flex: none; background: var(--bar); border-top: .5px solid var(--line); padding: 6px max(12px, var(--right)) max(4px, env(safe-area-inset-bottom, 0px)) max(12px, var(--left)); }
 .addressing #dock { padding-bottom: max(4px, var(--bottom)); }
-#address { display: flex; align-items: center; gap: 8px; height: 44px; }
+#address { position: relative; display: flex; align-items: center; gap: 8px; height: 44px; }
 #address .field { flex: 1; min-width: 0; height: 44px; display: flex; align-items: center; border-radius: 12px; background: var(--fill); }
 #where { flex: 1; min-width: 0; height: 44px; padding-left: 44px; display: flex; gap: 6px; align-items: center; justify-content: center; font-size: 15px; }
 #where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -59,6 +59,9 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 #url { flex: 1; min-width: 0; height: 44px; border: 0; background: none; padding: 0 13px; font: inherit; color: inherit; outline: none; -webkit-user-select: text; user-select: text; }
 #url::placeholder { color: var(--sub); }
 #cancel { height: 44px; min-width: 44px; padding: 0 4px; color: var(--accent); flex: none; }
+#loading { position: absolute; left: 0; right: 0; bottom: -3px; height: 2px; border-radius: 1px; overflow: hidden; background: var(--fill); }
+#loading::before { content: ""; position: absolute; inset: 0; width: 35%; border-radius: 1px; background: var(--accent); animation: loading 1.2s ease-in-out infinite; }
+@keyframes loading { from { left: -35%; } to { left: 100%; } }
 #tools { display: flex; justify-content: space-between; margin-top: 2px; }
 #tools button { width: 52px; height: 44px; display: grid; place-items: center; color: var(--accent); position: relative; }
 #count { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; font-weight: 600; }
@@ -105,6 +108,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .list .go .name, .list .go small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list small { display: block; color: var(--sub); font-size: 13px; }
 .list .group { min-height: 32px; padding: 6px 16px; color: var(--sub); font-size: 13px; }
+.speed small { font-size: 15px; font-variant-numeric: tabular-nums; }
 .list button:disabled { color: var(--sub); opacity: .6; }
 .list svg { width: 20px; height: 20px; color: var(--accent); }
 .close { width: 44px; height: 44px; display: grid; place-items: center; flex: none; }
@@ -143,6 +147,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .mac .list > .tab { padding: 0; }
 .mac .list .go { min-height: 40px; padding: 5px 4px 5px 12px; }
 .mac .list small { font-size: 12px; }
+.mac .speed > * { min-height: 28px; padding: 3px 12px; }
 .mac .list button:hover:not(:disabled), .mac .menu button:hover:not(:disabled) { background: var(--fill); }
 .mac .menu { position: absolute; min-width: 168px; padding: 5px; border-radius: 9px; background: var(--card); border: .5px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.26); font-size: 13px; }
 .menu button { display: block; width: 100%; min-height: 28px; padding: 4px 10px; border-radius: 5px; text-align: left; }
@@ -161,7 +166,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 @keyframes spin { to { transform: rotate(360deg); } }
 .capsule { display: inline-flex; gap: 9px; align-items: center; background: rgba(30,30,32,.9); border-radius: 99px; padding: 9px 15px; font-size: 14px; }
 .capsule .spin { width: 15px; height: 15px; border-width: 2px; }
-@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.5s; } #loading::before { animation-duration: 3s; } .pulse { display: none; } .switch, .switch::after { transition: none; } }
 </style>
 </head>
 <body>
@@ -183,6 +188,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
           <button type="button" id="reload"></button>
         </div>
         <button type="button" id="cancel" hidden>取消</button>
+        <div id="loading" role="progressbar" aria-label="网页加载中" hidden></div>
       </form>
       <div id="tools">
         <button id="back" aria-label="后退"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
@@ -416,7 +422,7 @@ function decoder() {
       chunks[0] = bytes.subarray(size);
       have -= size;
       messages.push(type === EVENT ? { type, event: JSON.parse(text.decode(body)) }
-        : type === FRAME ? { type, number: number(body, 0), still: body[4] === 1, jpeg: body.slice(5) } : { type });
+        : type === FRAME ? { type, number: number(body, 0), still: body[4] === 1, first: number(body, 5), input: number(body, 9), browser: body[13] << 8 | body[14], quality: body[15], scale: body[16] / 100, jpeg: body.slice(17) } : { type });
     }
     return messages;
   };
@@ -494,10 +500,11 @@ class Link {
     const response = await this.#fetch(`${this.#base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
     if (response.status === 204) return null;
     const answer = await response.json().catch(error => { if (response.ok) throw error; return {}; });
-    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, expected: answer.expected, by: answer.by, owner: answer.owner });
+    if (!response.ok) throw Object.assign(new Error(answer.error?.message ?? '连接中断'), { code: answer.error?.code, by: answer.by, owner: answer.owner });
     return answer;
   }
   input(batch) { return this.post(`input?session=${this.#session}`, batch, this.#run?.signal); }
+  ack(receipt) { return this.post(`ack?session=${this.#session}`, receipt, this.#run?.signal); }
   // 到时没有应答，或这次连接断了，都算没送到。
   act(body) {
     const late = new AbortController(), timer = setTimeout(() => late.abort(), ANSWER_WITHIN);
@@ -586,27 +593,101 @@ class Link {
 return { ANSWER_WITHIN, CONNECT_WITHIN, GIVE_UP, LAST_WORDS, LONGEST, Link, SILENCE, delayOf };
 })();
 
+// meter.mjs
+const __meter_mjs = (() => {
+// 慢在哪：操作到画面、网络往返、浏览器出图、本机显示各多少毫秒，每秒几帧、多少流量。只用页面自己的时钟。
+const KEPT = 15;           // 每项取最近这么多次的中位数
+const SECOND = 1000;
+
+// 过去一秒里的几个数，过了的一添新的就扔。
+class Lately {
+  #list = [];
+  add(at, value) { this.#list.push([at, value]); this.#trim(at); }
+  #trim(now) { while (this.#list.length && this.#list[0][0] <= now - SECOND) this.#list.shift(); }
+  get kept() { return this.#list.length; }
+  // 到 `now` 还算数的那些。
+  at(now) { this.#trim(now); return this.#list.map(([, value]) => value); }
+}
+
+class Meter {
+  #clock; #sent = new Map(); #recent; #draws; #bytes; #last = null;
+  constructor(clock = () => performance.now()) { this.#clock = clock; this.reset(); }
+  reset() {
+    this.#sent.clear();
+    this.#recent = { operation: [], trip: [], browser: [], local: [] };
+    this.#draws = new Lately();
+    this.#bytes = new Lately();
+    this.#last = null;
+  }
+
+  add(name, ms) {
+    const recent = this.#recent[name];
+    recent.push(ms);
+    if (recent.length > KEPT) recent.shift();
+  }
+  // 发出了第 `seq` 批输入，里面的操作是这些时刻做的。
+  sent(seq, times) { if (times.length) this.#sent.set(seq, times); }
+  // 弹窗等人答：开着时发的不算慢。
+  forget() { this.#sent.clear(); }
+  got(size) { this.#bytes.add(this.#clock(), size); }
+  // 画出了一帧，回答 { local, operations }：收齐到画出，和它头一次带上的每个操作从做到现在。
+  drew({ at, first, input, browser, quality, scale }) {
+    const now = this.#clock(), local = now - at, operations = [];
+    this.#last = { quality, scale };
+    this.#draws.add(now, 1);
+    this.add('local', local);
+    if (input) this.add('browser', browser);
+    for (const [seq, times] of this.#sent) if (seq <= input) {
+      this.#sent.delete(seq);
+      if (seq >= first) operations.push(...times.map(time => now - time));
+    }
+    for (const ms of operations) this.add('operation', ms);
+    return { local, operations };
+  }
+
+  middle(name) { return this.#recent[name].toSorted((a, b) => a - b)[this.#recent[name].length >> 1] ?? null; }
+  // 每秒几帧、多少字节，按过去一秒；`quality`、`scale` 是画着的那一张的，全尺寸的 `scale` 是 0。
+  get numbers() {
+    const now = this.#clock();
+    return { ...Object.fromEntries(Object.keys(this.#recent).map(name => [name, this.middle(name)])), fps: this.#draws.at(now).length, bytes: this.#bytes.at(now).reduce((sum, size) => sum + size, 0), ...this.#last };
+  }
+}
+
+return { Lately, Meter };
+})();
+
 // outbox.mjs
 const __outbox_mjs = (() => {
-// 发给 POST /input 的一批批输入：同时只有一批在途，没答完时后来的攒进下一批。指针移动只留最后一个，滚轮相加，其余不丢也不乱序。
-// 显示到的帧号随输入带上，没有输入时单独发，不密于 ACK_EVERY。
-const ACK_EVERY = 100, RETRY = 400;
+// 发给 POST /input 的一批批输入，编着号，受控端按号的先后做。
+// 按键、点按、起落马上发，不等前面的；指针移动只留最后一个，滚轮相加，前面还有在途的就隔 PACE 发一次，其余不丢也不乱序。
+const RETRY = 400, PACE = 16;
+const AHEAD = 64;               // 受控端只肯先收下这么多批（lib/batches.mjs），最早一批没确认时不发到它外面去
+const MOVES = 4, MOST_FLYING = 8;      // 在途的批数：到 MOVES 就先不发移动与滚轮，到 MOST_FLYING 什么都等着
 const MOST = 500, LETTERS = 100_000;
 
 const same = (a, b) => (a.modifiers ?? 0) === (b.modifiers ?? 0);
+// 只是挪鼠标，画面多半不变，不拿来量快慢。
+const idle = event => event.type === 'mouse' && event.phase === 'move' && !event.buttons;
+const slack = event => event.type === 'wheel' || event.phase === 'move';
 // 排在最后的那个能不能并进新来的：能就回答并好的一个。
 function merged(last, next) {
   if (!last || last.type !== next.type) return null;
   if (next.type === 'wheel') return same(last, next) ? { ...next, dx: last.dx + next.dx, dy: last.dy + next.dy } : null;
-  return ['mouse', 'touch'].includes(next.type) && next.phase === 'move' && last.phase === 'move' && same(last, next) ? next : null;
+  return slack(next) && slack(last) && same(last, next) ? next : null;
 }
 
 class Outbox {
-  rtt = null; // 一批的来回要多久，毫秒
-  #send; #gone; #clock; #queue = []; #seq = 0; #busy = false; #shown = 0; #acked = 0; #ackAt = -Infinity; #timer = null; #run = null;
+  #send; #gone; #sent; #trip; #clock; #queue = []; #seq = 0; #flying = new Set(); #at = -Infinity; #timer = null; #run = null;
 
-  // `send(一批)`：送到就 resolve；没做成就以带 `code`、`expected` 的错误失败，没有 `code` 是没连上。`gone()`：这次连接没了。
-  constructor({ send, gone, clock = () => performance.now() }) { this.#send = send; this.#gone = gone; this.#clock = clock; }
+  // `send(一批)`：送到就 resolve；没做成就以带 `code` 的错误失败，没有 `code` 是没连上。`gone()`：这次连接没了。
+  // `sent(seq, 时刻们)`：发出了哪一批，里面的操作各是什么时候做的；`trip(毫秒)`：一批的来回要多久。
+  constructor({ send, gone, sent = () => {}, trip = () => {}, clock = () => performance.now() }) {
+    this.#send = send;
+    this.#gone = gone;
+    this.#sent = sent;
+    this.#trip = trip;
+    this.#clock = clock;
+  }
 
   // 新的连接：从头数，上次没送出去的不要了。
   start() { this.stop(); this.#run = {}; }
@@ -614,68 +695,60 @@ class Outbox {
     clearTimeout(this.#timer);
     this.#timer = null;
     this.#run = null;
-    this.rtt = null;
     this.#queue = [];
-    this.#busy = false;
-    this.#seq = this.#shown = this.#acked = 0;
-    this.#ackAt = -Infinity;
+    this.#seq = 0;
+    this.#flying = new Set();
+    this.#at = -Infinity;
   }
 
   push(...events) {
     if (!this.#run) return;
+    // 每个输入带着自己是什么时候做的一起排队，并在一起的都留着。
     for (const event of events) {
-      const one = merged(this.#queue.at(-1), event);
-      if (one) this.#queue[this.#queue.length - 1] = one; else this.#queue.push(event);
+      const last = this.#queue.at(-1), one = merged(last?.event, event), times = idle(event) ? [] : [this.#clock()];
+      if (one) { last.event = one; last.times.push(...times); } else this.#queue.push({ event, times });
     }
-    this.#flush();
-  }
-  shown(number) {
-    if (!this.#run) return;
-    this.#shown = number;
     this.#flush();
   }
 
   #flush() {
-    if (this.#busy || !this.#run) return;
-    if (!this.#queue.length) {
-      if (this.#acked === this.#shown) return;
-      const wait = this.#ackAt + ACK_EVERY - this.#clock();
-      if (wait > 0) { this.#timer ??= setTimeout(() => { this.#timer = null; this.#flush(); }, wait); return; }
+    // 在途的按号排着，头一个就是最早还没确认的。
+    while (this.#queue.length && this.#flying.size < MOST_FLYING && this.#seq + 1 < ([...this.#flying][0] ?? Infinity) + AHEAD) {
+      if (this.#flying.size && this.#queue.every(({ event }) => slack(event))) {
+        if (this.#flying.size >= MOVES) return;
+        const wait = this.#at + PACE - this.#clock();
+        if (wait > 0) { this.#timer ??= setTimeout(() => { this.#timer = null; this.#flush(); }, wait); return; }
+      }
+      let count = 0, letters = 0;
+      while (count < Math.min(MOST, this.#queue.length) && (!count || letters + (this.#queue[count].event.text?.length ?? 0) <= LETTERS)) letters += this.#queue[count++].event.text?.length ?? 0;
+      const taken = this.#queue.splice(0, count);
+      this.#deliver({ seq: ++this.#seq, events: taken.map(({ event }) => event) }, taken.flatMap(({ times }) => times), this.#run);
     }
-    let count = 0, letters = 0;
-    while (count < Math.min(MOST, this.#queue.length) && (!count || letters + (this.#queue[count].text?.length ?? 0) <= LETTERS)) letters += this.#queue[count++].text?.length ?? 0;
-    this.#busy = true;
-    this.#deliver(this.#queue.splice(0, count), this.#shown, this.#run);
   }
-  async #deliver(events, ack, run) {
+  // 没连上、离前面的太远没收，都原样重发，受控端做过的不会再做；别的都是没做成：不跳过它，断开重连。
+  async #deliver(batch, times, run) {
+    this.#flying.add(batch.seq);
+    this.#at = this.#clock();
+    this.#sent(batch.seq, times);
     for (;;) {
       const at = this.#clock();
       let problem = null;
-      try { await this.#send({ seq: this.#seq + 1, ack, events }); } catch (error) { problem = error; }
+      try { await this.#send(batch); } catch (error) { problem = error; }
       if (run !== this.#run) return;
-      this.#ackAt = this.#clock();
-      if (!problem) {
-        const took = this.#ackAt - at;
-        this.rtt = this.rtt === null ? took : this.rtt * 0.7 + took * 0.3;
-        this.#seq++;
-        break;
+      if (!problem) { this.#trip(this.#clock() - at); break; }
+      if (problem.code && problem.code !== 'seq_ahead') {
+        if (problem.code !== 'session_gone') console.error('远程浏览器：', problem);
+        return this.#gone();
       }
-      if (problem.code === 'session_gone') return this.#gone();
-      // 上一次其实送到了，只是没收到回答。
-      if (problem.code === 'seq_stale') { this.#seq = problem.expected - 1; break; }
-      if (problem.code === 'seq_gap') { this.#seq = problem.expected - 1; continue; }
-      // 这一批不对，整批没做，序号也没用掉。
-      if (problem.code) { console.error('远程浏览器：', problem); break; }
       await new Promise(resolve => setTimeout(resolve, RETRY));
       if (run !== this.#run) return;
     }
-    this.#acked = ack;
-    this.#busy = false;
+    this.#flying.delete(batch.seq);
     this.#flush();
   }
 }
 
-return { ACK_EVERY, Outbox, RETRY };
+return { AHEAD, Outbox, PACE, RETRY };
 })();
 
 // panels.mjs
@@ -705,6 +778,14 @@ const ICONS = {
 
 const hostOf = url => { try { return new URL(url).host; } catch { return ''; } };
 const QUALITIES = { auto: '自动', smooth: '流畅', sharp: '高清' };
+
+// 「更多」里的实时数字：每行 [名字, 数值]，还没量到的写「—」。
+function speedOf({ operation, trip, browser, local, fps, bytes, quality, scale }) {
+  const span = ms => ms === null ? '—' : `${Math.max(1, Math.round(ms))} 毫秒`;
+  return [['操作到画面', span(operation)], ['网络往返', span(trip)], ['浏览器出图', span(browser)], ['本机显示', span(local)],
+    ['画面', `每秒 ${fps} 帧，${bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.round(bytes / 1000)} KB`}`],
+    ['当前画质', quality === undefined ? '—' : scale === 0 ? `${quality}，全尺寸` : `${quality}，${scale} 倍`]];
+}
 
 // 网页弹窗要显示的字与按钮；`input` 是输入框里先写着的。
 function dialogOf({ kind, message, default: before, url }) {
@@ -818,12 +899,14 @@ class Panels {
     ]);
   }
 
-  more({ machine, quality, desktop }, { setQuality, setDesktop, clear, quit }) {
+  // `speed` 是显示实时数字的那一块，外面自己更新。
+  more({ machine, quality, desktop, speed }, { setQuality, setDesktop, clear, quit }) {
     this.#sheet('more', `${machine} 上的浏览器`, [
       el('div', { className: 'list' },
         el('div', {}, '画质', el('span', { className: 'segments', role: 'radiogroup', 'aria-label': '画质' }, ...Object.entries(QUALITIES).map(([id, label]) =>
           el('button', { role: 'radio', 'aria-checked': String(id === quality), onclick: () => setQuality(id) }, el('span', {}, label))))),
         this.#mac ? null : el('button', { role: 'switch', 'aria-checked': String(desktop), onclick: () => setDesktop(!desktop) }, '电脑版网页', el('i', { className: 'switch' }))),
+      speed,
       el('div', { className: 'list' },
         el('button', { className: 'red', onclick: () => this.confirm({ title: '清除全部数据？', message: `你在 ${machine} 上这个浏览器里登录过的网站都要重新登录。`, yes: '清除', no: '取消', danger: true }, clear) }, '退出所有网站并清除数据'),
         el('button', { className: 'red', onclick: () => { this.close(); quit(); } }, el('span', {}, '关闭浏览器', el('small', {}, '登录状态会保留')))),
@@ -846,7 +929,7 @@ class Panels {
   }
 }
 
-return { ICONS, Panels, QUALITIES, dialogOf, el, hostOf, icon, pickable };
+return { ICONS, Panels, QUALITIES, dialogOf, el, hostOf, icon, pickable, speedOf };
 })();
 
 // picture.mjs
@@ -859,7 +942,8 @@ class Latest {
   // 新的一次连接：以前的都不画了。
   reset() { this.#run++; this.#next = null; }
   push(frame) {
-    this.#next = frame;
+    // 顶掉还没解的那张：它头一次带上的操作，由这一张交代。
+    this.#next = this.#next?.input ? { ...frame, first: this.#next.first, input: frame.input || this.#next.input, browser: frame.browser || this.#next.browser } : frame;
     if (!this.#busy) this.#work();
   }
   async #work() {
@@ -886,6 +970,76 @@ function toPage(view, scale, box, clientX, clientY) {
 }
 
 return { Latest, scaleOf, toPage };
+})();
+
+// receipts.mjs
+const __receipts_mjs = (() => {
+// 告诉受控端画到了哪一帧（POST /ack）：画出一帧就说，不与输入排队；同时只有一个在途，期间又画出的合成最新的一次。
+// 一起带上各帧收到以后过了多久才说的、量到的各项数字，受控端扣掉页面自己的等待，也靠它们写日志。
+const RETRY = 400;
+const MOST = 200;          // 一次至多带这么多个操作样本，多的丢掉最早的
+
+class Receipts {
+  #send; #gone; #trip; #clock; #got = []; #operations = []; #local = []; #lastTrip; #shown = 0; #told = 0; #run = null; #busy = false;
+
+  // `send(回执)`：同 Outbox 的；`trip(毫秒)`：一次来回要多久。
+  constructor({ send, gone, trip = () => {}, clock = () => performance.now() }) { this.#send = send; this.#gone = gone; this.#trip = trip; this.#clock = clock; }
+
+  start() { this.stop(); this.#run = {}; }
+  stop() {
+    this.#run = null;
+    this.#busy = false;
+    this.#shown = this.#told = 0;
+    this.#got = [];
+    this.#operations = [];
+    this.#local = [];
+    this.#lastTrip = undefined;
+  }
+  // 收齐了第 `number` 帧。
+  got(number, at) { this.#got.push([number, at]); }
+  // 量到的一次往返，不管是谁发的。
+  measured(ms) { this.#lastTrip = ms; }
+  // 画出了第 `number` 帧：收齐到画出用了 `local`；`operations` 是它让哪些操作见了效，各过了多久。
+  shown(number, { local, operations }) {
+    if (!this.#run) return;
+    this.#shown = number;
+    this.#local.push(local);
+    this.#operations.push(...operations);
+    this.#flush();
+  }
+
+  async #flush() {
+    if (this.#busy) return;
+    this.#busy = true;
+    for (const run = this.#run; run === this.#run && this.#told !== this.#shown;) {
+      const at = this.#clock(), number = this.#shown;
+      const got = this.#got.splice(0), operations = this.#operations.splice(0).slice(-MOST), local = this.#local.splice(0), trip = this.#lastTrip;
+      this.#lastTrip = undefined;
+      let problem = null;
+      try { await this.#send({ frame: number, got: got.map(([each, came]) => [each, at - came]), trip, operations, local }); } catch (error) { problem = error; }
+      if (run !== this.#run) return;
+      if (!problem) {
+        this.#told = number;
+        this.#lastTrip = this.#clock() - at;
+        this.#trip(this.#lastTrip);
+      } else if (problem.code) {
+        if (problem.code === 'session_gone') return this.#gone();
+        console.error('远程浏览器：', problem);
+        this.#told = number;
+      } else {
+        // 没送到：连同后来的再说一次。
+        this.#got.unshift(...got);
+        this.#operations.unshift(...operations);
+        this.#local.unshift(...local);
+        await new Promise(resolve => setTimeout(resolve, RETRY));
+        if (run !== this.#run) return;
+      }
+    }
+    this.#busy = false;
+  }
+}
+
+return { RETRY, Receipts };
 })();
 
 // typing.mjs
@@ -930,10 +1084,12 @@ const __main_mjs = (() => {
 // Coda 在机器上打开的那一页：画面、连接状态、手机与 Mac 的输入，和盖在上面的浮层。打开就连，离开就断。
 const { Keyboard, shortcut } = __keys_mjs;
 const { Link } = __link_mjs;
+const { Meter } = __meter_mjs;
 const { Outbox } = __outbox_mjs;
-const { el, hostOf, icon, ICONS, Panels } = __panels_mjs;
+const { el, hostOf, icon, ICONS, Panels, speedOf } = __panels_mjs;
 const { Latest, scaleOf, toPage } = __picture_mjs;
 const { EDGE, Mouse, Touch } = __pointer_mjs;
+const { Receipts } = __receipts_mjs;
 const { modeOf, Typing } = __typing_mjs;
 const coda = window.coda, mac = coda.platform !== 'ios', machine = coda.machine?.name || '这台机器';
 const $ = id => document.getElementById(id);
@@ -954,14 +1110,21 @@ const link = new Link({
   fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
   hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }; },
   on: {
-    open() { turning = 0; outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
+    open() { turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
     state: render,
     event: event => heard[event.type]?.(event),
     // 视口的事件总在它的画面之前，到的时候是哪个视口，就是哪个的。
-    frame: frame => latest.push({ ...frame, view }),
+    frame(frame) {
+      const at = performance.now();
+      receipts.got(frame.number, at);
+      meter.got(frame.jpeg.length);
+      latest.push({ ...frame, view, at });
+    },
   },
 });
-const outbox = new Outbox({ send: batch => link.input(batch), gone: () => link.gone() });
+const meter = new Meter(), gone = () => link.gone();
+const receipts = new Receipts({ send: receipt => link.ack(receipt), gone, trip: ms => meter.add('trip', ms) });
+const outbox = new Outbox({ send: batch => link.input(batch), gone, sent: (seq, times) => meter.sent(seq, times), trip(ms) { meter.add('trip', ms); receipts.measured(ms); } });
 // 断开时还按着的手指、鼠标与键，记下它们的放开，新的连接一开始就补上。
 const owed = [];
 const send = event => link.live ? outbox.push(event) : owed.push(event);
@@ -981,14 +1144,15 @@ async function turn(body) {
 }
 const latest = new Latest({
   decode: frame => createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' })),
-  draw(image, { number, view }) {
+  draw(image, frame) {
+    const { number, view } = frame;
     const pixels = Math.min(2, Math.max(1, devicePixelRatio)), width = Math.round(view.width * pixels), height = Math.round(view.height * pixels);
     // 画布的大小只在这里、与新的一张同时换，所以不会闪。
     if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
     picture.getContext('2d').drawImage(image, 0, 0, width, Math.round(image.height * width / image.width));
     drawn = view;
     place();
-    outbox.shown(number);
+    receipts.shown(number, meter.drew(frame));
   },
 });
 function place() {
@@ -1066,6 +1230,7 @@ const heard = {
   },
   tap() { if (!mac) { typing.tapped(); reveal(); } },
   dialog({ dialog }) {
+    meter.forget();
     const text = JSON.stringify(dialog);
     answering = false;
     // 断线回来还是那个弹窗：留着已经打的字。
@@ -1106,6 +1271,7 @@ function render(state) {
   over.replaceChildren(...content?.(state) ?? []);
   if (state.name !== 'live') {
     outbox.stop();
+    receipts.stop();
     touch.cancel();
     mouse.release();
     keyboard.release();
@@ -1125,7 +1291,8 @@ function toast(text) {
   toasting = setTimeout(() => { $('toast').hidden = true; }, 3500);
 }
 setInterval(() => {
-  const ms = link.live ? outbox.rtt : null, badge = $('latency');
+  const ms = link.live ? meter.middle('operation') : null, badge = $('latency');
+  if (panels.kind === 'more') gauge();
   badge.hidden = ms === null;
   if (ms === null) return;
   badge.className = ms > 400 ? 'slow' : ms > 150 ? 'fair' : '';
@@ -1156,8 +1323,11 @@ const actions = {
 function showTabs() {
   panels.tabs(tabs, { go: tab => act({ action: 'switch-tab', tab }), shut: tab => act({ action: 'close-tab', tab }), open: actions['new-tab'] });
 }
+const speed = el('div', { className: 'list speed' });
+function gauge() { speed.replaceChildren(...speedOf(meter.numbers).map(([name, value]) => el('div', {}, name, el('small', {}, value)))); }
 function more() {
-  panels.more({ machine, quality, desktop: view.desktop }, {
+  gauge();
+  panels.more({ machine, quality, desktop: view.desktop, speed }, {
     setQuality(mode) { quality = mode; act({ action: 'quality', mode }); more(); },
     setDesktop: on => turn({ action: 'desktop', on }),
     clear: () => act({ action: 'clear' }),
@@ -1173,6 +1343,7 @@ function bars() {
   where.setAttribute('aria-label', host ? `网址，${host}，${safe ? '连接安全' : '连接不安全'}` : '输入网址或搜索');
   $('reload').replaceChildren(icon(page.loading ? ICONS.cross : ICONS.reload));
   $('reload').setAttribute('aria-label', page.loading ? '停止载入' : '重新载入');
+  $('loading').hidden = !live || !page.loading;
   $('count').textContent = tabs.tabs.length || '';
   $('tabs').setAttribute('aria-label', `标签页，${tabs.tabs.length} 个`);
   for (const id of ['where', 'reload', 'keyboard']) $(id).disabled = !live;

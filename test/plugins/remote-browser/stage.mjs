@@ -8,7 +8,8 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import * as main from '../../../plugins/remote-browser/main.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
@@ -72,7 +73,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   const dir = mkdtempSync(join(tmpdir(), 'remote-browser-view-')), snapName = `coda-${basename(dir)}`, children = [], leftovers = [];
   remove(dir);
   remove(join(homedir(), 'snap/chromium/common', snapName));
-  let service, incoming, ended, offline = false, closing = false, barrier = null, server;
+  let plugin, service, incoming, ended, offline = false, closing = false, barrier = null, server;
   const coda = {
     views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
     serve: async (id, handler) => { service = handler; }, stream: async (kind, name, handler, more) => { incoming = handler; ({ ended } = more); },
@@ -115,6 +116,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
       const html = readFileSync(VIEW, 'utf8').replace('coda-view://service/page', `/as/${view[1]}/service/page`);
       return response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html.replace('<head>', () => `<head>${inject(url.searchParams.get('platform'))}`));
     }
+    if (url.pathname === '/slow.png') return void setTimeout(() => response.writeHead(404).end(), 1500);
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
     const page = pages[url.pathname];
     // `{ bare }`：没有手机视口声明的电脑版网页，原样给。
@@ -122,8 +124,8 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   }).listen(port, '127.0.0.1');
   await once(server, 'listening');
   undo.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  undo.push(async () => { closing = true; await deactivate(); await exited('浏览器进程都退出', children, dir); });
-  await activate(coda, { platform: 'linux', candidates, snapName });
+  undo.push(async () => { closing = true; await plugin?.stop(); await exited('浏览器进程都退出', children, dir); });
+  plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
   // 启动时的检查会真的开一次浏览器，等它关了再开始。
   await until('启动时的检查', () => children.length && !children.some(alive) && existsSync(join(dir, 'browsers.json')), starts);
 

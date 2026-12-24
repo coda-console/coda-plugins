@@ -5,14 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { newAjv } from '@coda-console/protocol/validate';
-import { activate, deactivate } from '../../../plugins/remote-browser/main.mjs';
+import * as main from '../../../plugins/remote-browser/main.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { Stuck } from '../../../plugins/remote-browser/lib/failure.mjs';
 import { admitted, friend, owner, Remote } from '../../../plugins/remote-browser/lib/remote.mjs';
+import { Link } from '../../../plugins/remote-browser/view/src/link.mjs';
+import { Outbox } from '../../../plugins/remote-browser/view/src/outbox.mjs';
+import { Receipts } from '../../../plugins/remote-browser/view/src/receipts.mjs';
 import { author, client, FakeChrome, friendOf, LOCAL, PHONE, tick, VIEWPORT } from './fake.mjs';
 
 // 只有定时器是假的；CDP 的一来一回照常走。`kept.pages`、`kept.wiped` 按人记，机主是空串；`hold` 是真的时，启动停在半路等 `kept.go()`。
 // `kept.most`：同时开着的浏览器最多有几个。
-const OWNER = '';
+const OWNER = '', A = friendOf('a'), B = friendOf('b');
+const manifest = JSON.parse(readFileSync(new URL('../../../plugins/remote-browser/package.json', import.meta.url), 'utf8'));
 function setup(t, { idle = 10, answers, saved = {}, save, hold = false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
   const chromes = [], kept = { pages: { [OWNER]: saved }, wiped: [], live: 0, most: 0 };
@@ -35,7 +40,7 @@ function setup(t, { idle = 10, answers, saved = {}, save, hold = false } = {}) {
   return { remote, chromes, kept };
 }
 const opened = async (t, options) => {
-  const env = setup(t, options), page = client(env.remote);
+  const env = setup(t, options), page = client(env.remote, options?.as);
   await page.connect();
   await page.view();
   return { ...env, page, chrome: env.chromes[0] };
@@ -48,7 +53,7 @@ test('只收机主与同空间的客户端', async t => {
     { device: 'backend:x', role: 'backend' }, { plugin: 'other' }, {}];
   for (const caller of refused) assert.equal(admitted(caller), false);
   const { remote, chromes } = setup(t);
-  for (const caller of refused) for (const path of ['/connect', '/input?session=x', '/act?session=x']) {
+  for (const caller of refused) for (const path of ['/connect', '/input?session=x', '/ack?session=x', '/act?session=x']) {
     const { status, body } = await client(remote, caller).ask(path, { viewport: VIEWPORT });
     assert.deepEqual([status, body.error.code], [403, 'forbidden']);
   }
@@ -131,7 +136,8 @@ test('改视口：改一次说一次；旧视口的帧不给', async t => {
   for (let i = 0; i < 2; i++) await page.act({ action: 'viewport', viewport: view });
   await tick();
   assert.equal(page.events('viewport').length, told + 2);
-  await page.input([{ type: 'text', text: 'a' }], page.frames().at(-1).number);
+  await page.ack(page.frames().at(-1).number);
+  await page.input([{ type: 'text', text: 'a' }]);
   chrome.frame('旧', 's-t1', VIEWPORT);
   chrome.frame('新');
   await tick();
@@ -223,7 +229,8 @@ test('浏览器自己退出：告诉页面，不自动重启，再连重新打�
 });
 
 test('标签页记不下来：显式关闭、闲置到点、崩溃都照常做完，还能重连', async t => {
-  const log = t.mock.method(console, 'error', () => {});
+  const problems = [];
+  t.mock.method(console, 'error', line => { if (!line.startsWith('{')) problems.push(line); });
   const { remote, chromes } = setup(t, { save() { throw new Error('磁盘满了'); } });
   const ways = [page => page.act({ action: 'close' }), page => { page.leave(); t.mock.timers.tick(10 * 60_000); }, (_page, chrome) => chrome.exit()];
   for (const [index, way] of ways.entries()) {
@@ -233,8 +240,8 @@ test('标签页记不下来：显式关闭、闲置到点、崩溃都照常做�
     assert.equal(chromes.length, index + 1);
     await way(page, chromes[index]);
     await tick();
-    assert.deepEqual([page.ended, remote.status.state, log.mock.callCount()], [true, 'free', index + 1]);
-    assert.match(log.mock.calls[index].arguments[0], /磁盘满了/);
+    assert.deepEqual([page.ended, remote.status.state, problems.length], [true, 'free', index + 1]);
+    assert.match(problems[index], /磁盘满了/);
   }
   assert.deepEqual(chromes.map(chrome => chrome.closed), [1, 1, 0]);
   assert.equal((await client(remote).connect()).status, 200);
@@ -250,23 +257,196 @@ test('关闭与清除数据', async t => {
   assert.equal(remote.status.state, 'free');
 });
 
-test('seq 须一批接一批；不对的整批不做', async t => {
-  const { page, chrome } = await opened(t);
-  const events = [{ type: 'text', text: '你' }], send = body => page.ask(`/input?session=${page.session}`, body);
-  assert.equal((await send({ seq: 1, events })).status, 204);
-  assert.deepEqual((await send({ seq: 1, events })).body, { error: { code: 'seq_stale', message: '这一批已经收过了' }, expected: 2 });
-  const gap = await send({ seq: 3, events });
-  assert.deepEqual([gap.status, gap.body.error.code, gap.body.expected], [409, 'seq_gap', 2]);
-  assert.equal((await send({ seq: 2, events: [...events, { type: 'teleport' }] })).body.error.code, 'unknown_event');
-  assert.equal((await send({ seq: 2, events: [...events, { type: 'mouse', phase: 'down', x: 'a', y: 1 }] })).body.error.code, 'invalid_input');
-  assert.equal((await send({ seq: 2, ack: 999, events })).body.error.code, 'invalid_input');
+const written = chrome => chrome.of('Input.insertText').map(each => each.params.text).join('');
+const say = (page, seq, ...words) => page.ask(`/input?session=${page.session}`, { seq, events: words.map(text => ({ type: 'text', text })) });
+
+test('输入乱序到、重复到：按 seq 一批接一批地做，每批只做一次；在途时别的事不等它', async t => {
+  for (const [name, as] of [['机主', LOCAL], ['好友', A]]) await t.test(name, async t => {
+    const { page, chrome } = await opened(t, { as });
+    assert.equal((await say(page, 3, '丙')).status, 204);
+    assert.equal((await say(page, 2, '乙', '二')).status, 204);
+    assert.equal((await say(page, 3, '丙')).status, 204);
+    await tick();
+    assert.equal(written(chrome), '');
+    assert.equal((await say(page, 1, '甲')).status, 204);
+    assert.equal((await say(page, 1, '甲')).status, 204);
+    assert.equal((await say(page, 4, '丁')).status, 204);
+    await tick();
+    assert.equal(written(chrome), '甲乙二丙丁');
+    t.mock.timers.tick(5000);
+    await tick();
+    assert.equal(page.ended, false, '补齐了就不再等');
+  });
+});
+
+test('输入中间缺一批：短暂等它，等不到就结束这次连接，后面的不做', async t => {
+  const { remote, page, chrome } = await opened(t);
+  await say(page, 1, '甲');
+  await say(page, 3, '丙');
+  t.mock.timers.tick(2500);
   await tick();
-  assert.equal(chrome.of('Input.insertText').length, 1);
-  assert.equal((await send({ seq: 2, events })).status, 204);
-  const large = await send({ seq: 3, events: [{ type: 'text', text: 'x'.repeat(600 * 1024) }] });
+  assert.equal(page.ended, false);
+  await say(page, 4, '丁');
+  t.mock.timers.tick(500);
+  await tick();
+  assert.equal(page.ended, true);
+  assert.equal(written(chrome), '甲');
+  assert.equal(remote.status.state, 'detached');
+  assert.equal((await say(page, 2, '乙')).body.error.code, 'session_gone');
+});
+
+test('离前面太远的不收，也说清没收；前面的到了，再发来就照做', async t => {
+  const { page, chrome } = await opened(t);
+  for (let seq = 2; seq <= 64; seq++) assert.equal((await say(page, seq, '字')).status, 204);
+  const far = await say(page, 65, '末');
+  assert.deepEqual([far.status, far.body.error.code], [409, 'seq_ahead']);
+  await say(page, 1, '头');
+  assert.equal((await say(page, 65, '末')).status, 204);
+  await tick();
+  assert.equal(written(chrome), `头${'字'.repeat(63)}末`);
+});
+
+test('画面带上的操作：拍的时候已经做完的才算；滚轮应答以后，网页还要再过一会儿才画上', async t => {
+  const { page, chrome } = await opened(t), marks = () => page.frames().at(-1);
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  const come = async (name, taken) => { chrome.frame(name, undefined, undefined, taken); await tick(); await page.ack(marks().number); };
+  await page.input([{ type: 'text', text: '甲' }]);
+  await tick();
+  await come('早', Date.now() - 1);
+  assert.deepEqual([marks().first, marks().input], [0, 0]);
+  await come('到', Date.now());
+  assert.deepEqual([marks().first, marks().input], [1, 1]);
+  await page.input([{ type: 'wheel', x: 1, y: 1, dx: 0, dy: 9 }]);
+  await tick();
+  await come('滚轮早', Date.now() + 11);
+  assert.deepEqual([marks().first, marks().input], [0, 0]);
+  await come('滚轮到', Date.now() + 12);
+  assert.deepEqual([marks().first, marks().input], [2, 2]);
+});
+
+test('不对的那批整批不做，后面的也不跳过去做；回执只认发出过的帧', async t => {
+  const { page, chrome } = await opened(t), send = (seq, ...events) => page.ask(`/input?session=${page.session}`, { seq, events: [{ type: 'text', text: '错' }, ...events] });
+  await say(page, 1, '对');
+  assert.equal((await send(2, { type: 'teleport' })).body.error.code, 'unknown_event');
+  assert.equal((await send(2, { type: 'mouse', phase: 'down', x: 'a', y: 1 })).body.error.code, 'invalid_input');
+  for (const seq of [0, 1.5, 'x']) assert.equal((await send(seq)).body.error.code, 'invalid_input');
+  await say(page, 3, '后面的');
+  await tick();
+  assert.equal(written(chrome), '对');
+  assert.equal((await page.ack(1, { trip: 5, operations: [30], local: [3] })).status, 204);
+  for (const more of [{ frame: 999 }, { got: [[1]] }, { got: 1 }, { trip: -1 }]) assert.equal((await page.ack(1, more)).body.error.code, 'invalid_input');
+  const large = await send(4, { type: 'text', text: 'x'.repeat(600 * 1024) });
   assert.deepEqual([large.status, large.body.error.code], [413, 'too_large']);
   assert.equal((await page.act({ action: 'dance' })).body.error.code, 'unknown_action');
   assert.equal((await page.ask('/nowhere', {})).status, 404);
+});
+
+test('回执里的样本超限或不对：只丢样本，帧到了照样算数', async t => {
+  const { page, chrome } = await opened(t), lines = [];
+  t.mock.method(console, 'error', line => lines.push(line));
+  await page.ack(page.frames().at(-1).number, { trip: 0 });
+  for (const [i, more] of [{ operations: Array(501).fill(9) }, { operations: [9, 'x'] }, { operations: 9, local: undefined }, { operations: [7], local: [-1] }].entries()) {
+    await page.input([{ type: 'text', text: '字' }]);
+    await tick();
+    // 一帧大到路上只放得下它：下一帧发得出来，就是这次回执收下了。
+    chrome.frame(`${i}`.repeat(300_000));
+    await tick();
+    const { number } = page.frames().at(-1);
+    chrome.frame(`${i}后`.repeat(100_000));
+    await tick();
+    assert.equal(page.frames().at(-1).number, number);
+    t.mock.timers.tick(100);
+    assert.equal((await page.ack(number, more)).status, 204);
+    await tick();
+    assert.equal(page.frames().at(-1).number, number + 1);
+    t.mock.timers.tick(100);
+    await page.ack(number + 1);
+  }
+  page.leave();
+  await tick();
+  const { operation, local } = JSON.parse(lines.find(line => line.startsWith('{')));
+  assert.deepEqual([operation, local], [{ p50: 7, p95: 7 }, { p50: null, p95: null }]);
+});
+
+test('连接结束在日志写一行数字：字段齐全，没有网址、标题、文字与设备名，也看不出好友是谁', async t => {
+  for (const [name, caller] of [['机主', PHONE], ['好友', A]]) await t.test(name, async t => {
+    const { remote, chromes } = setup(t), lines = [];
+    t.mock.method(console, 'error', line => lines.push(line));
+    const page = client(remote, caller);
+    await page.connect({ width: 1600, height: 1000, dpr: 2, mobile: false });
+    await page.view();
+    const [chrome] = chromes;
+    await page.ack(1, { trip: 12 });
+    await page.act({ action: 'goto', url: 'https://secret.example/path' });
+    chrome.emit('Page.frameStartedLoading', { frameId: 't1' }, 's-t1');
+    await tick();
+    t.mock.timers.tick(800);
+    chrome.emit('Page.frameStoppedLoading', { frameId: 't1' }, 's-t1');
+    await tick();
+    for (let i = 0; i < 4; i++) {
+      await page.input([{ type: 'text', text: '私密的字' }]);
+      await tick();
+      t.mock.timers.tick(20);
+      chrome.frame(`帧${i}`);
+      await tick();
+      t.mock.timers.tick(20);
+      await page.ack(page.frames().at(-1).number, { trip: 10 + i, operations: [40 + i], local: [6] });
+    }
+    t.mock.timers.tick(2000);
+    await tick();
+    page.leave();
+    await tick();
+    const told = lines.filter(line => line.startsWith('{'));
+    assert.equal(told.length, 1);
+    assert.doesNotMatch(told[0], /\n|https?:|secret|example|私密|iPhone|d-1|好友|friend|link:|(.)\1{7}/);
+    const { sent, bytes, seconds, ...rest } = JSON.parse(told[0]);
+    for (const each of [friend(A).id, friend(A).title]) assert.ok(!told[0].includes(each));
+    assert.ok(sent >= 5 && bytes > 0 && seconds === 3, told[0]);
+    assert.deepEqual(rest, { event: 'remote-browser.session', end: 'left', width: 1600, height: 1000, dpr: 2, device: 'mac', quality: 'auto',
+      operation: { p50: 41, p95: 43 }, trip: { p50: 12, p95: 13 }, browser: { p50: 20, p95: 20 }, local: { p50: 6, p95: 6 }, gap: { p50: 40, p95: 40 },
+      fps: 25, dropped: 0, levels: rest.levels, stall: rest.stall, load: 800 });
+    assert.deepEqual(Object.keys(rest.levels).sort(), ['60@1', '85@full']);
+  });
+});
+
+test('被接管、浏览器退出、关闭、插件停下、停止分享、断开到点：日志各写一行怎么结束的，浏览器关一次，定时器都清掉', async t => {
+  const { remote, chromes } = setup(t), lines = [], ends = () => lines.filter(line => line.startsWith('{')).map(line => JSON.parse(line).end);
+  t.mock.method(console, 'error', line => lines.push(line));
+  // 还没到点、也没清掉的定时器。
+  const pending = new Set();
+  for (const name of ['setTimeout', 'setInterval']) {
+    const set = globalThis[name];
+    t.mock.method(globalThis, name, (run, ms) => { const timer = set(() => { if (name === 'setTimeout') pending.delete(timer); run(); }, ms); pending.add(timer); return timer; });
+  }
+  for (const name of ['clearTimeout', 'clearInterval']) {
+    const clear = globalThis[name];
+    t.mock.method(globalThis, name, timer => { pending.delete(timer); clear(timer); });
+  }
+  // 插件停下走的是 `remote.close()`，停止分享走 `remote.ended()`，两个一起来也只收一次；那时心跳、补清晰图、缺着的那批输入都正在等。
+  const ended = () => remote.ended({ rootAuthor: author('a') }), closing = (...ways) => async page => {
+    await say(page, 2, '乙');
+    chromes.at(-1).frame('动');
+    await tick();
+    assert.equal(pending.size, 3);
+    await Promise.all(ways.map(way => way()));
+    assert.deepEqual([pending.size, chromes.at(-1).closed, page.ended], [0, 1, true]);
+  };
+  const stop = () => remote.close(), away = async page => {
+    page.leave();
+    assert.equal(pending.size, 1);
+    t.mock.timers.tick(10 * 60_000);
+    await tick();
+    assert.deepEqual([pending.size, chromes.at(-1).closed], [0, 1]);
+  };
+  for (const [caller, end] of [[LOCAL, () => {}], [LOCAL, () => chromes[0].exit()], [LOCAL, page => page.act({ action: 'close' })], [LOCAL, closing(stop)],
+    [A, closing(ended)], [A, closing(ended, stop)], [A, closing(stop, ended)], [A, away], [A, () => {}], [LOCAL, away]]) {
+    const page = client(remote, caller);
+    await page.connect();
+    await page.view();
+    await end(page);
+    await tick();
+  }
+  assert.deepEqual(ends(), ['taken', 'crashed', 'closed', 'closed', 'stopped', 'stopped', 'closed', 'left', 'busy', 'left']);
 });
 
 test('触摸：还有手指在屏幕上时，抬起一根写成移动', async t => {
@@ -353,13 +533,13 @@ test('电脑版：排版换成 1280 宽，坐标随之', async t => {
 
 test('不是 Linux 的机器：不写资源行，页面得到原因', async () => {
   let handler;
-  await activate({ views: { register() {} }, serve: async (_id, given) => { handler = given; }, put() { assert.fail('不该写资源行'); } }, { platform: 'darwin' });
+  await main.activate({ views: { register() {} }, serve: async (_id, given) => { handler = given; }, put() { assert.fail('不该写资源行'); } }, { platform: 'darwin' });
   const answer = await handler();
   assert.deepEqual([answer.status, (await answer.json()).error.code], [503, 'unsupported']);
 });
 
 // —— 给好友用 ——
-const MINUTE = 60_000, A = friendOf('a'), B = friendOf('b');
+const MINUTE = 60_000;
 // 连上并开始看；`auto` 是自动重连。
 const joined = async (remote, caller, options) => {
   const page = client(remote, caller), answer = await page.connect(VIEWPORT, options);
@@ -375,7 +555,7 @@ test('好友入口只认宿主核过的好友：直接来的、同空间另一�
   const guest = { subject: author('b'), owner: false, grant: 'g', project: 'p' };
   const refused = [LOCAL, PHONE, { ...PHONE, principal: guest }, { device: 'backend:x', role: 'backend' }, { machine: 'm' }, { machine: 'm', plugin: 'other' }, {}, undefined,
     { friend: true }, { friend: { ...A.friend, rootAuthor: undefined } }, { friend: { ...A.friend, rootAuthor: 'ed25519:x' } }, { ...friendOf('a', { via: 'm' }), plugin: 'other' }];
-  for (const caller of refused) for (const path of ['/connect', '/input?session=x', '/act?session=x']) {
+  for (const caller of refused) for (const path of ['/connect', '/input?session=x', '/ack?session=x', '/act?session=x']) {
     const { status, body } = await client(remote, caller, { from: friend }).ask(path, { viewport: VIEWPORT }, { as: caller });
     assert.deepEqual([status, body.error.code], [403, 'forbidden'], JSON.stringify(caller));
   }
@@ -384,13 +564,13 @@ test('好友入口只认宿主核过的好友：直接来的、同空间另一�
 });
 
 test('插件入口：机主走服务，好友走流；写一条自己的记录，合协议；停止分享交给受控端', async t => {
-  const state = mkdtempSync(join(tmpdir(), 'remote-browser-main-')), manifest = JSON.parse(readFileSync(new URL('../../../plugins/remote-browser/package.json', import.meta.url), 'utf8'));
+  const state = mkdtempSync(join(tmpdir(), 'remote-browser-main-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
-  t.after(deactivate);
   t.mock.method(console, 'error', () => {});
   const put = [], entries = {};
-  await activate({ views: { register() {} }, plugin: { state }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async (record, value) => { put.push([record, value]); },
+  const plugin = await load(main, { views: { register() {} }, plugin: { state }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async (record, value) => { put.push([record, value]); },
     serve: async (id, handler) => { entries.serve = [id, handler]; }, stream: async (...given) => { entries.stream = given; } }, { platform: 'linux', candidates: [], home: state });
+  t.after(() => plugin.stop());
   const [definition] = manifest.contributes.protocols, [kind, name, incoming, { ended }] = entries.stream;
   assert.deepEqual([ownedProtocolsProblem(manifest), definitionProblem(definition)], [null, null]);
   assert.deepEqual([kind, name, entries.serve[0]], [definition.name, 'page', 'page']);
@@ -404,6 +584,51 @@ test('插件入口：机主走服务，好友走流；写一条自己的记录�
   // 没有装浏览器：过得了身份这一关的是 503。
   assert.deepEqual([await ask(entries.serve[1], LOCAL), await ask(entries.serve[1], A), await ask(incoming, A), await ask(incoming, LOCAL)], [503, 403, 503, 403]);
   assert.equal(await ended({ rootAuthor: author('a'), record: { kind, id: 'x' } }), undefined);
+});
+
+test('界面在好友那边：每个请求都走声明给好友的那条流；线路慢时与机主一样先变糊再少帧，画面一直往前', async t => {
+  const { streams } = manifest.contributes.protocols[0].friendCapabilities.use;
+  const html = readFileSync(new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url), 'utf8'), bases = html.match(/coda-view:[^'"`]+/g);
+  assert.equal(bases.length, 1);
+  const run = async (caller, from) => {
+    const { remote, chromes } = setup(t), routes = new Set(), shown = [], gone = () => link.gone();
+    const fetch = async (address, { method = 'GET', body, signal } = {}) => {
+      const [, stream, path] = address.match(/^coda-view:\/\/service\/([^/]+)(\/.*)$/);
+      // 回执晚 400 毫秒才到：在受控端看来就是线路慢。
+      if (path.startsWith('/ack')) await new Promise(resolve => setTimeout(resolve, 400));
+      const answer = await remote.handle(new Request(`http://service${path}`, { method, body }), { caller, signal }, from);
+      routes.add(`${stream} ${method} ${path.split('?')[0]} ${answer.status}`);
+      return answer;
+    };
+    const receipts = new Receipts({ send: receipt => link.ack(receipt), gone }), outbox = new Outbox({ send: batch => link.input(batch), gone, trip: ms => receipts.measured(ms) });
+    const link = new Link({ fetch, base: bases[0], hello: () => ({ viewport: VIEWPORT }), on: { state() {}, event() {}, open() { receipts.start(); outbox.start(); },
+      frame({ number, jpeg }) { receipts.got(number, performance.now()); shown.push(Buffer.from(jpeg).toString().replace(/\.+$/, '')); receipts.shown(number, { local: 1, operations: [] }); } } });
+    link.start();
+    await tick(60);
+    await link.act({ action: 'reload' });
+    const [chrome] = chromes;
+    for (let i = 0; i < 100; i++) {
+      outbox.push({ type: 'text', text: '字' });
+      chrome.frame(`第${i}帧`.padEnd(200_000, '.'));
+      await tick();
+      t.mock.timers.tick(40);
+      await tick();
+    }
+    t.mock.timers.tick(400);
+    await tick();
+    assert.equal(written(chrome), '字'.repeat(100));
+    link.stop();
+    t.mock.timers.reset();
+    return { routes: [...routes].sort(), shown, casts: chrome.of('Page.startScreencast').map(each => each.params.quality) };
+  };
+  const theirs = await run(A, friend), mine = await run(LOCAL, owner);
+  assert.deepEqual(theirs, mine);
+  const [stream] = streams;
+  assert.deepEqual(theirs.routes, [`${stream} GET /view 200`, `${stream} POST /ack 204`, `${stream} POST /act 200`, `${stream} POST /connect 200`, `${stream} POST /input 204`]);
+  const { shown, casts } = theirs, numbers = shown.filter(each => each.startsWith('第')).map(each => parseInt(each.slice(1)));
+  assert.deepEqual([casts[0], casts.at(-1)], [60, 30]);
+  assert.ok(numbers.length > 5 && numbers.length < 30, `画了 ${numbers.length} 帧`);
+  assert.ok(numbers.every((each, i) => !i || each > numbers[i - 1]) && numbers.at(-1) >= 90, `${numbers}`);
 });
 
 test('按人分：各用各的资料与标签页；换人先完全退出上一个，同时只有一个；资源行说是哪位好友', async t => {
@@ -448,9 +673,11 @@ test('连着但 10 分钟没有操作算空出来：确认画面与页面自己�
   t.mock.timers.tick(9 * MINUTE);
   await first.input([{ type: 'text', text: 'a' }]);
   t.mock.timers.tick(9 * MINUTE);
+  assert.deepEqual((await joined(remote, B)).answer, BUSY);
   await first.act({ action: 'reload' });
   t.mock.timers.tick(9 * MINUTE);
-  await first.input([], 1);
+  await first.input([]);
+  await first.ack(1);
   await first.act({ action: 'reveal' });
   assert.deepEqual((await joined(remote, B)).answer, BUSY);
   t.mock.timers.tick(MINUTE);
@@ -583,4 +810,25 @@ test('没关干净：停止分享失败，占位不放，谁连都是 503，资�
       assert.deepEqual([status, body.error], [503, { code: 'browser_unavailable', message }]);
     assert.deepEqual([remote.status.state, remote.problem, chromes.length], ['free', message, 1]);
   }
+});
+
+test('服务没登记成：定时器不留下；再激活照常，停下后也都停了', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'remote-browser-state-')), timers = new Set();
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'setInterval', () => { const timer = {}; timers.add(timer); return timer; });
+  t.mock.method(globalThis, 'clearInterval', timer => timers.delete(timer));
+  let refused = false;
+  const coda = {
+    views: { register() {} }, plugin: { state }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
+    stream: async () => {},
+    serve: async () => { if (!refused) { refused = true; throw new Error('宿主没有收'); } },
+  };
+  // 没有候选浏览器：启动时的检查不开任何进程。
+  const options = { platform: 'linux', candidates: [] };
+  await assert.rejects(load(main, coda, options), /宿主没有收/);
+  assert.equal(timers.size, 0);
+  const plugin = await load(main, coda, options);
+  assert.equal(timers.size, 1);
+  await plugin.stop();
+  assert.equal(timers.size, 0);
 });

@@ -46,9 +46,9 @@ export class FakeChrome {
     return targetId;
   }
   emit(method, params, sessionId) { this.#write({ method, params, sessionId }); }
-  // `size`：这一帧是多大的视口出的，不写就是现在的。
-  frame(data, session = 's-t1', { width, height } = this.of('Emulation.setDeviceMetricsOverride').at(-1).params) {
-    this.emit('Page.screencastFrame', { data: Buffer.from(data).toString('base64'), sessionId: 7, metadata: { deviceWidth: width, deviceHeight: height } }, session);
+  // `size`：这一帧是多大的视口出的，不写就是现在的；`taken`：什么时候拍下的。
+  frame(data, session = 's-t1', { width, height } = this.of('Emulation.setDeviceMetricsOverride').at(-1).params, taken = Date.now()) {
+    this.emit('Page.screencastFrame', { data: Buffer.from(data).toString('base64'), sessionId: 7, metadata: { deviceWidth: width, deviceHeight: height, timestamp: taken / 1000 } }, session);
   }
   of(method) { return this.asked.filter(each => each.method === method); }
   async close(graceful) { this.closed++; graceful?.().catch(() => {}); this.exit(); }
@@ -88,7 +88,7 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
       (async () => { for await (const chunk of answer.response.body) {
         const came = take(chunk), shown = came.findLast(each => each.type === 2);
         read.push(...came);
-        if (acks && shown) self.input([], shown.number);
+        if (acks && shown) self.ack(shown.number);
       } self.ended = true; })().catch(() => { self.ended = true; });
       await tick();
       return answer;
@@ -96,7 +96,8 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
     act: body => ask(`/act?session=${self.session}`, body),
     seq: 0,
     // 一批答了再发下一批。
-    input: (events, ack) => last = last.then(() => ask(`/input?session=${self.session}`, { seq: ++self.seq, ack, events })),
+    input: events => last = last.then(() => ask(`/input?session=${self.session}`, { seq: ++self.seq, events })),
+    ack: (frame, more) => ask(`/ack?session=${self.session}`, { frame, got: [[frame, 0]], operations: [], local: [], ...more }),
     leave: () => gone.abort(),
   };
   return self;

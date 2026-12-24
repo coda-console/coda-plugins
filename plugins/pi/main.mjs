@@ -1,12 +1,43 @@
-import { createHash } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
+import { WEB_ENTRY_FILE } from './agent/config-options.mjs';
 
 const kind = 'coda/agent-runtime@1';
 const probe = fileURLToPath(new URL('./agent/catalog-probe.mjs', import.meta.url));
+const providers = fileURLToPath(new URL('./agent/providers.mjs', import.meta.url));
 let stop;
+
+// Pi 进程只拿到启动时的本机网页入口，会话进程又不能调插件。模块起的进程由宿主注入当下的服务：
+// 在回环随机路径上交给 Pi，地址只写进插件状态目录。
+async function serveWebEntry(coda) {
+  const path = '/' + randomUUID();
+  const server = createServer(async (req, res) => {
+    if (req.url !== path) return res.writeHead(404).end();
+    try {
+      const child = await coda.spawn(process.execPath, [providers], {});
+      child.stdin.end();
+      child.stderr.resume();
+      const [url] = await Promise.all([text(child.stdout), child.exited]);
+      res.end(url);
+    } catch { res.writeHead(503).end(); }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const close = () => { server.closeAllConnections(); server.close(); };
+  try {
+    await mkdir(coda.plugin.state, { recursive: true });
+    await writeFile(join(coda.plugin.state, WEB_ENTRY_FILE), 'http://127.0.0.1:' + server.address().port + path, { mode: 0o600 });
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return close;
+}
 
 // coda.spawn supplies the current provider services and secret file references on every probe.
 async function refresh(coda, compatibility) {
@@ -49,12 +80,13 @@ async function refresh(coda, compatibility) {
 export async function activate(coda) {
   const compatibility = { baseOnly: false };
   const cleaning = new Map();
-  let currentRecordId, admission, forget, subscription, pending;
+  let currentRecordId, admission, forget, subscription, pending, closeEntry;
   const matches = record => currentRecordId && record?.kind === kind && record.id === currentRecordId;
   async function publish() {
     currentRecordId = (await refresh(coda, compatibility))?.id;
   }
   function dispose() {
+    closeEntry?.();
     forget?.dispose();
     admission?.dispose();
     subscription?.dispose();
@@ -62,6 +94,7 @@ export async function activate(coda) {
   }
 
   try {
+    if (coda.plugin?.state) closeEntry = await serveWebEntry(coda);
     admission = coda.protocols.register(kind, 'execution-grant', ({ record, caller, principal, authorizationId }) => {
       if (matches(record) && Array.isArray(principal) && principal[0] === 'backend' && caller?.machine
         && principal[1] === caller.machine && !caller.plugin && !caller.local && !caller.friend && !caller.delegatedFriend

@@ -1,6 +1,6 @@
-// 观测存储（plugins/metrics）第二块：常驻运行时。用 test/helpers/mock-coda.mjs 的内存宿主跑 activate / deactivate：
+// 观测存储（plugins/metrics）第二块：常驻运行时。用 test/helpers/mock-coda.mjs 的内存宿主跑激活与停下（执行 coda.onDispose 登记的清理）：
 // 只拉本机 owner 的来源、单源防重入与超时与错误隔离、高频采样不高频发布而 purge-source / apply-retention 立即刷新预览、
-// 0 来源与来源停用后维护照常裁剪、6 个协议处理器端到端、设置热更新不覆盖已持久化的保留策略、deactivate 干净收尾，
+// 0 来源与来源停用后维护照常裁剪、6 个协议处理器端到端、设置热更新不覆盖已持久化的保留策略、停下与激活失败时干净收尾，
 // 以及第 1 块遗留的 #8（超长错误文案截断、超预算与回到预算内的双向核定）。时钟用 node:test 的 mock.timers，库建在临时目录。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { mock, test } from 'node:test';
+import { load } from '../helpers/lifecycle.mjs';
 import { createMockCoda, TEST_OWNER } from '../helpers/mock-coda.mjs';
 import * as main from '../../plugins/metrics/main.mjs';
 import { PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
@@ -68,8 +69,9 @@ function world(t, { records = [], settings = {}, behaviors = {}, leak = false, u
   // 缩短保留期：先预览，再带预览令牌应用。
   w.shorten = async input => w.call('apply-retention', { ...input, previewToken: (await w.call('preview-retention', input)).previewToken });
   w.record = async () => (await host.coda.list(SERIES, { scope: 'local' }))[0]?.spec;
-  w.start = async () => { await main.activate(host.coda); await settle(); };
-  t.after(() => { main.deactivate(); host.close(); mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
+  w.start = async () => { w.plugin = await load(main, host.coda); await settle(); };
+  w.stop = async () => { await w.plugin?.stop(); };
+  t.after(async () => { await w.stop(); host.close(); mock.timers.reset(); rmSync(dir, { recursive: true, force: true }); });
   return w;
 }
 
@@ -90,7 +92,7 @@ test('without a local machine record nothing is pulled, and a machine learned la
   await advance(30 * SEC, 10 * SEC);
   assert.equal(w.calls.length, 0);
   // 本机 ID 一旦可知，下一次对账就开始采样（直接用调度器，ID 由测试给）。
-  main.deactivate();
+  await w.stop();
   let self = null;
   const store = openStore({ stateDir: w.dir, now: () => Date.now() });
   const scheduler = new Scheduler({ coda: w.host.coda, store, self: () => self, intervalMs: 10 * SEC, notify() {} });
@@ -565,13 +567,13 @@ test('the retention in settings only founds the policy of a new database; later 
   assert.deepEqual([storage.budget.maxSeries, storage.retention], [11, { rawRetentionHours: 4, m1RetentionHours: 60, m15RetentionDays: 40 }]);
 
   // 重启后也一样：库里的策略优先于设置。
-  main.deactivate();
+  await w.stop();
   await w.host.setSettings({ 'metrics.rawRetentionHours': 1, 'metrics.m1RetentionHours': 1 });
   await w.start();
   assert.deepEqual((await w.call('storage')).retention, { rawRetentionHours: 4, m1RetentionHours: 60, m15RetentionDays: 40 });
 });
 
-test('deactivate stops at once: no timers, samples, writes or publishes afterwards, in-flight results are dropped, the database is closed', async t => {
+test('stopping the plugin takes effect at once: no timers, samples, writes or publishes afterwards, in-flight results are dropped, the database is closed', async t => {
   const hang = deferred();
   const w = world(t, { records: [machine, mine('mac'), mine('hang')], behaviors: { hang: () => hang.promise } });
   await w.start();
@@ -585,7 +587,7 @@ test('deactivate stops at once: no timers, samples, writes or publishes afterwar
   const points = (await w.call('storage')).sources.find(source => source.sourceId === 'mac').rawPoints;
   assert.ok(points >= 5);
   const started = process.hrtime.bigint();
-  main.deactivate();
+  await w.stop();
   assert.ok(process.hrtime.bigint() - started < 2_000_000_000n);
 
   w.gate.resolve();
@@ -601,6 +603,40 @@ test('deactivate stops at once: no timers, samples, writes or publishes afterwar
   t.after(() => reopened.close());
   assert.equal(reopened.storage().sources.find(source => source.sourceId === 'mac').rawPoints, points);
   assert.deepEqual(reopened.describe({ sourceId: 'hang' }).series, []);
+});
+
+// 记下每一个建过表结构的连接。
+const connections = t => {
+  const opened = [], { exec } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) { if (sql.includes('CREATE TABLE')) opened.push(this); return exec.call(this, sql); });
+  return opened;
+};
+
+test('activation failing to read the settings closes the database, and the next activation works', async t => {
+  const opened = connections(t);
+  const w = world(t, { records: [machine, mine('mac')] });
+  const { get } = w.host.coda.settings;
+  w.host.coda.settings.get = async () => { throw new Error('读不到设置'); };
+  await assert.rejects(w.start(), /读不到设置/);
+  assert.deepEqual(opened.map(db => db.isOpen), [false]);
+  w.host.coda.settings.get = get;
+  await w.start();
+  await advance(1);
+  assert.equal(w.count('mac'), 1);
+  assert.deepEqual(opened.map(db => db.isOpen), [false, true]);
+});
+
+test('activation failing after the scheduler started stops the sampling and closes the database', async t => {
+  const opened = connections(t), { prepare } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.startsWith('SELECT (SELECT COUNT(*) FROM sources)')) throw new Error('统计不了来源');
+    return prepare.call(this, sql);
+  });
+  const w = world(t, { records: [machine, mine('mac')] });
+  await assert.rejects(w.start(), /统计不了来源/);
+  await advance(2 * MIN, 10 * SEC);
+  assert.equal(w.calls.length, 0);
+  assert.deepEqual(opened.map(db => db.isOpen), [false]);
 });
 
 // —— #8：第 1 块留下的两处边界 ——

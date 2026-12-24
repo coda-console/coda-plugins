@@ -121,15 +121,16 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
         import { DISCOVERY, supportsProfile } from './lib/packaged-receiver.mjs';
         import { gatewayCandidate } from './lib/packaged-address.mjs';
         import { friendRounds } from './main.mjs';
-        import { activate as friends, deactivate } from './main.mjs';
+        import { activate as friends } from './main.mjs';
         import { current, start, stop } from './packaged.mjs';
-        export { deactivate };
         const real = async api => { await friends(api); return current(); };
         export async function activate(coda) {
           let last, hold, release, queued, late;
           const sources = new Map();
           const handlers = new Map();
-          const api = { ...coda, async call(ref, op, input, options) {
+          // 收尾照常交给宿主，另留一份给探针提前执行；执行过的不再执行。
+          let clean;
+          const api = { ...coda, onDispose(fn) { let done; clean = () => done ??= fn(); coda.onDispose(clean); }, async call(ref, op, input, options) {
             const result = await coda.call(ref, op, input, options);
             if (input.kind === '${kind}' && input.audience.length && hold) {
               if (hold === 'close') {
@@ -166,7 +167,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
             } catch (error) { return error.code; }
           });
           probe('missing', async () => { await last.dispose(); return {}; });
-          probe('deactivate', async () => { await deactivate(); return {}; });
+          probe('dispose', async () => { await stop(); await clean(); return {}; });
           probe('duplicate', async () => {
             const other = await import('./packaged.mjs?another');
             await other.start(api);
@@ -351,7 +352,7 @@ async function machine(t, name, link, root = generateIdentity(), trial) {
     if (m.instance) await viewPost(m, m.instance + '/stop', {});
     // Release any outstanding worker observation before the host drains calls.
     if (trial && !trial.native) {
-      await m.probe('deactivate', {});
+      await m.probe('dispose', {});
       await m.observed?.ended;
     }
     m.machine?.close();
@@ -905,7 +906,7 @@ for (const linked of ['C', 'B']) test('cross-root candidate only, link on ' + li
   rejectCandidate(b, INBOUND);
   for (const m of [c, b]) {
     const live = m.live();
-    await m.probe('deactivate', {});
+    await m.probe('dispose', {});
     assert.equal(live.current(), false);
     assert.deepEqual(m.service.protocols.list(KIND), []);
     noBusiness(m);
