@@ -96,9 +96,10 @@ function offTarget(url, now, base) {
 // itself). With several it takes upstream, or what `gh repo set-default` chose; here it is always origin: in this process's
 // environment only, after what GIT_CONFIG_* already gives Git (Coda passes its credentials that way), origin is recorded as
 // gh's default repository and any other remote's record is blanked. Nothing is written to the repository's configuration.
-// GH_REPO would come before the remotes. Coda's gh chooses the account by the same record.
+// GH_REPO would come before the remotes, and GH_HOST drops the remotes of other hosts (origin's too), so both go. Coda's gh
+// chooses the account by the same record.
 function originEnv(base) {
-  const { GH_REPO: _repo, ...out } = base, count = Number(base.GIT_CONFIG_COUNT) || 0, remotes = git('remote').split('\n');
+  const { GH_REPO: _repo, GH_HOST: _host, ...out } = base, count = Number(base.GIT_CONFIG_COUNT) || 0, remotes = git('remote').split('\n');
   remotes.forEach((name, i) => Object.assign(out, { [`GIT_CONFIG_KEY_${count + i}`]: `remote.${name}.gh-resolved`, [`GIT_CONFIG_VALUE_${count + i}`]: name === 'origin' ? 'base' : '' }));
   return { ...out, GIT_CONFIG_COUNT: String(count + remotes.length) };
 }

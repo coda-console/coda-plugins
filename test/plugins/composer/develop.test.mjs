@@ -1569,16 +1569,16 @@ test('开 PR 只认 origin 这个仓库里同名分支进目标分支的那个�
   assert.deepEqual(f.calls().find(c => c.args[1] === 'edit').args.slice(0, 3), ['pr', 'edit', PR]);
 });
 
-test('需求分支的 PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
+test('需求分支的 PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO、指向别的主机的 GH_HOST 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
   const forms = ['git@ghe.example.com:acme/app.git', 'git@ghe-work:acme/app.git', 'https://ghe.example.com/acme/app.git'];
-  for (const [origin, upstream] of forms.flatMap(origin => [[origin, false], [origin, true]])) {
+  for (const [origin, upstream] of [...forms.flatMap(origin => [[origin, false], [origin, true]]), ['https://github.com/acme/app.git', false]]) {
     const f = fixture(t), label = `${origin} ${upstream}`;
     // 地址原样记在仓库里，实际的抓取和推送改到临时仓库。
     f.git('config', `url.${f.origin}.insteadOf`, origin); f.git('remote', 'set-url', 'origin', origin);
     if (upstream) { f.git('remote', 'add', 'upstream', 'https://github.com/up/app.git'); f.git('config', 'remote.upstream.gh-resolved', 'base'); }
     f.run('branch'); f.land('one', 'first'); f.progress('submit', '汇报');
     const config = f.git('config', '--local', '--list');
-    f.run('pr', { GH_REPO: 'up/app' });
+    f.run('pr', { GH_REPO: 'up/app', GH_HOST: 'ghe.example.com' });
     const made = f.calls().filter(c => c.args[0] === 'pr' && ['list', 'create'].includes(c.args[1]));
     assert.deepEqual(made.map(c => c.args[1]), ['list', 'create'], label);
     for (const call of made) {
@@ -1587,6 +1587,7 @@ test('需求分支的 PR 开在 origin 上：origin 写成 SSH、SSH 别名还�
       const defaults = Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.(.+)\.gh-resolved (.*)$/.exec(line).slice(1)));
       assert.deepEqual(defaults, upstream ? { origin: 'base', upstream: '' } : { origin: 'base' }, label);
       assert.equal(call.ghRepo, undefined, label);
+      assert.equal(call.ghHost, undefined, label);
       assert.deepEqual(call.gitConfig.slice(0, 2), ['commit.gpgsign=false', 'core.hooksPath=/dev/null'], label);
     }
     assert.equal(f.git('config', '--local', '--list'), config, label);

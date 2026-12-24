@@ -52,11 +52,11 @@ const args = process.argv.slice(2), root = process.env.FIXTURE;
 const calls = JSON.parse(readFileSync(join(root, 'gh-calls'), 'utf8'));
 const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--body-file') + 1], 'utf8') : null;
 if (process.env.GH_EDIT_FAIL && args[1] === 'edit') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
-// 查和开 PR 时另记 gh 会从环境里读到的默认仓库（resolved）、GH_REPO 与 GIT_CONFIG_* 给 Git 的配置。
+// 查和开 PR 时另记 gh 会从环境里读到的默认仓库（resolved）、GH_REPO、GH_HOST 与 GIT_CONFIG_* 给 Git 的配置。
 const opening = args[0] === 'pr' && ['list', 'create'].includes(args[1]), env = process.env;
 calls.push({ args, body, thread: env.CODA_THREAD_ID ?? null, config: env.GH_CONFIG_DIR ?? null, ...opening && {
   resolved: require('node:child_process').spawnSync('git', ['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], { encoding: 'utf8' }).stdout,
-  ghRepo: env.GH_REPO, gitConfig: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
+  ghRepo: env.GH_REPO, ghHost: env.GH_HOST, gitConfig: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }); writeFileSync(join(root, 'gh-calls'), JSON.stringify(calls));
 const state = () => JSON.parse(readFileSync(join(process.env.CODA_ARTIFACTS, 'develop.json'), 'utf8'));
 if (process.env.GH_VIEW_FAIL && args[1] === 'view') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
 // 问仓库时答 upstream 的默认分支，多个远端时 gh 可能如此。

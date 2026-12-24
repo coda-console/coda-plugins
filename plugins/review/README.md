@@ -104,7 +104,7 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 5.5.3 简易开发（`simple`）交出的 `memberReady` v1 去掉了需求交付未使用的 `lane` 字段。推送和开 PR 仍使用原分支。
 
 5.6.3 Git 和 gh 自己会的事交给它们，支持用 SSH 或 SSH 别名连接的 GitHub Enterprise：
-- 简易开发与反思开发查 PR、开 PR 不再从 origin 地址里截域名拼 `-R`，由 gh 从仓库远端认（SSH 别名它自己展开）。固定用 `origin`：只在这次进程的环境里记 `remote.origin.gh-resolved=base`、用空值盖掉别的远端经 `gh repo set-default` 记过的，并去掉 `GH_REPO`；不写仓库配置，Coda 用 `GIT_CONFIG_*` 传的 Git 凭据照旧。origin 的主机须已用 gh 登录。
+- 简易开发与反思开发查 PR、开 PR 不再从 origin 地址里截域名拼 `-R`，由 gh 从仓库远端认（SSH 别名它自己展开）。固定用 `origin`：只在这次进程的环境里记 `remote.origin.gh-resolved=base`、用空值盖掉别的远端经 `gh repo set-default` 记过的，并去掉 `GH_REPO` 和 `GH_HOST`（后者会把别的主机的远端筛掉）；不写仓库配置，Coda 用 `GIT_CONFIG_*` 传的 Git 凭据照旧。origin 的主机须已用 `gh auth login --hostname` 登录。
 - 没填目标分支时用 `git ls-remote --symref origin HEAD` 读 origin 的默认分支（`review-target-branch` 同样），读不到就报错。
 - PR 地址认 IPv4 和短主机名。
 - 合并后删远程分支改经 gh，只登录了 gh、Git 只配了 SSH 也能删。GitHub Enterprise Server 需要 3.14 或更新：更早版本的 `updateRefs` 还在预览期、要专门的请求头，脚本不带，删除这一步会失败。
@@ -206,7 +206,7 @@ PR 事件由 GitHub 插件的「PR 观察」发布；PR 合并或关闭后半小
      合并前检查没过、还在等人处理时被别处合并，不算这条运行的合并。
    - 勾选「合并后删除远程分支」时，确认合并后、合并后的流程前运行「删除远程分支」（`delete-branch.mjs`）。它从 PR 读取源仓库（包括 fork）与源分支，
      只删除仍指向这次批准合并的提交的远程分支；本地分支与会话工作树保留。分支或源仓库已删除就跳过，有了其他提交、是默认分支或合并目标分支则保留，原因记在步骤摘要。
-     全部经 gh，发往 PR 所在的主机：`gh api` 读源分支当前提交（404 即已删除），删除用 GraphQL `updateRefs`，`beforeOid` 是批准合并的提交，期间分支变动服务端整个拒绝（GitHub Enterprise Server 最低 3.14）。读取或删除失败会让运行失败，处理后可从失败处继续，之后再运行合并后的流程。
+     全部经 gh，发往 PR 所在的主机：源分支当前提交和删除都走 GraphQL（按源仓库的 node ID）：看不到仓库算读取失败，仓库里没有这个分支才算已删除；删除用 `updateRefs`，`beforeOid` 是批准合并的提交，期间分支变动服务端整个拒绝（GitHub Enterprise Server 最低 3.14）。读取或删除失败会让运行失败，处理后可从失败处继续，之后再运行合并后的流程。
      不勾选时流程不主动删分支；GitHub 仓库自身的「合并后自动删除分支」设置仍独立生效。
 6. **合并后的流程**：合并确认后，勾了的（`approval.only`）在合并提交（`merge_commit_sha`）上用 `run-workflows hook=merged` 运行，参数是卡上写的文字；
    它们要的文字卡上没写的，先交开 PR 的会话「填写合并后流程要的文字」（下文「挂点 merged」）。一个都没勾，或勾了的都被选了「这一项这次不跑」，就直接结束。

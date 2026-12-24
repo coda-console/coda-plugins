@@ -35,7 +35,7 @@ function fixture(t) {
   // gh: a pull request it opens (GH_LIST: the open ones there already) and edits, and the pull
   // request as GitHub has it: GH_STATE (open until a merge is made), GH_MERGE_OID, and what the run last pushed unless GH_BASE, GH_BASE_OID,
   // GH_HEAD, GH_URL say otherwise. Asked about a repository, it answers upstream's default branch, as it may with several remotes. A lookup or
-  // creation also notes the default repository gh would read from its environment (`resolved`), GH_REPO and what GIT_CONFIG_* gives Git.
+  // creation also notes the default repository gh would read from its environment (`resolved`), GH_REPO, GH_HOST and what GIT_CONFIG_* gives Git.
   writeFileSync(join(bin, 'gh'), `#!${process.execPath}\n${String.raw`
 const { appendFileSync, readFileSync } = require('node:fs');
 const args = process.argv.slice(2), root = process.env.FIXTURE;
@@ -43,7 +43,7 @@ const body = args.includes('--body-file') ? readFileSync(args[args.indexOf('--bo
 const opening = args[0] === 'pr' && ['list', 'create'].includes(args[1]), env = process.env;
 appendFileSync(root + '/gh-calls', JSON.stringify({ args, body, thread: env.CODA_THREAD_ID, ...opening && {
   resolved: require('node:child_process').spawnSync('git', ['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], { encoding: 'utf8' }).stdout,
-  ghRepo: env.GH_REPO, config: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }) + '\n');
+  ghRepo: env.GH_REPO, ghHost: env.GH_HOST, config: Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => env['GIT_CONFIG_KEY_' + i] + '=' + env['GIT_CONFIG_VALUE_' + i]) } }) + '\n');
 if (args[0] === 'repo') console.log('upstream-main');
 else if (args[1] === 'create') console.log(process.env.GH_CREATED || 'https://github.com/acme/app/pull/7');
 else if (args[1] === 'merge') { if (process.env.MERGE_EXIT) { console.error('merge refused'); process.exit(Number(process.env.MERGE_EXIT)); } }
@@ -914,12 +914,13 @@ test('交付里 PR 的目标分支被改成别的：pr 与 ready 先作废这一
 // gh 从环境里读到的默认仓库：同一个远端后给的盖掉先给的（仓库配置在前，环境在后）。
 const defaults = call => Object.fromEntries(call.resolved.split('\n').filter(Boolean).map(line => /^remote\.(.+)\.gh-resolved (.*)$/.exec(line).slice(1)));
 
-test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
+test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交给 gh 认主机；另有 upstream 且 set-default 选过它、环境里还有 GH_REPO、指向别的主机的 GH_HOST 时也仍是 origin；仓库配置和 Git 已有的环境配置不动', t => {
   const forms = ['git@ghe.example.com:acme/app.git', 'git@ghe-work:acme/app.git', 'https://ghe.example.com/acme/app.git'];
   const cases = [...forms.map(origin => ({ origin, pinned: { origin: 'base' } })),
     ...forms.map(origin => ({ origin, chosen: 'upstream', pinned: { origin: 'base', upstream: '' } })),
     // set-default 在只有 origin 的克隆里选过父仓库。
-    { origin: forms[1], chosen: 'origin', value: 'up/app', pinned: { origin: 'base' } }];
+    { origin: forms[1], chosen: 'origin', value: 'up/app', pinned: { origin: 'base' } },
+    { origin: 'https://github.com/acme/app.git', pinned: { origin: 'base' } }];
   for (const { origin, chosen, value = 'base', pinned } of cases) {
     const g = fixture(t), label = `${origin} ${chosen ?? ''}`;
     // 地址原样记在仓库里，实际的抓取和推送改到临时仓库。
@@ -929,13 +930,14 @@ test('PR 开在 origin 上：origin 写成 SSH、SSH 别名还是 HTTPS 都交�
     g.git('switch', '-q', '-c', 'agent/work'); g.commit('one', '改动');
     g.run('push', { REPORT });
     const config = g.git('config', '--local', '--list');
-    g.run('pr', { DEVICES: 'false', GH_REPO: 'up/app' });
+    g.run('pr', { DEVICES: 'false', GH_REPO: 'up/app', GH_HOST: 'ghe.example.com' });
     const made = g.calls().filter(c => c.args[0] === 'pr');
     assert.deepEqual(made.map(c => c.args[1]), ['list', 'create'], label);
     for (const call of made) {
       assert.ok(!call.args.includes('-R') && !call.args.includes('--repo'), label);
       assert.deepEqual(defaults(call), pinned, label);
       assert.equal(call.ghRepo, undefined, label);
+      assert.equal(call.ghHost, undefined, label);
       assert.deepEqual(call.config.slice(0, 2), ['commit.gpgsign=false', 'core.hooksPath=/dev/null'], label);
     }
     assert.equal(g.git('config', '--local', '--list'), config, label);

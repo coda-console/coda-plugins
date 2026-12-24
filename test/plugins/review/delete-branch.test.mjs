@@ -31,16 +31,24 @@ const ref = /^repos\\/(.+?)\\/git\\/ref\\/heads\\/(.+)$/.exec(args[3] ?? '');
 if (args[1] === 'graphql') {
   const field = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
   const branches = refs[host + '/' + field('repo').slice(2)], branch = field('name').replace('refs/heads/', '');
-  if (env.GH_MOVE) branches[branch] = env.GH_MOVE;
-  if (env.GH_REJECT) fail('gh: ' + env.GH_REJECT);
-  const rejected = branches[branch] !== field('before');
-  if (!rejected && /^0{40}$/.test(field('after'))) delete branches[branch];
-  writeFileSync(${JSON.stringify(refs)}, JSON.stringify(refs));
-  if (rejected) fail('gh: Reference cannot be updated');
+  if (field('query').startsWith('query')) {
+    if (env.GH_REF_FAIL) fail(env.GH_REF_FAIL);
+    if (env.GH_UNSEEN === 'error') fail("gh: Could not resolve to a node with the global id of '" + field('repo') + "'");
+    const oid = branches?.[branch];
+    console.log(JSON.stringify({ data: { node: env.GH_UNSEEN ? null : { ref: oid ? { target: { oid } } : null } } }));
+  } else {
+    if (env.GH_MOVE) branches[branch] = env.GH_MOVE;
+    if (env.GH_REJECT) fail('gh: ' + env.GH_REJECT);
+    const rejected = branches[branch] !== field('before');
+    if (!rejected && /^0{40}$/.test(field('after'))) delete branches[branch];
+    writeFileSync(${JSON.stringify(refs)}, JSON.stringify(refs));
+    if (rejected) fail('gh: Reference cannot be updated');
+  }
 } else if (ref) {
-  if (env.GH_REF_FAIL) fail(env.GH_REF_FAIL);
+  // REST answers 404 for a missing branch and for a repository the login cannot see alike.
   const sha = refs[host + '/' + ref[1]]?.[ref[2].split('/').map(decodeURIComponent).join('/')];
-  if (!sha) fail('gh: Not Found (HTTP 404)');
+  if (env.GH_REF_FAIL) fail(env.GH_REF_FAIL);
+  if (env.GH_UNSEEN || !sha) fail('gh: Not Found (HTTP 404)');
   console.log(sha);
 } else console.log(args[0] === 'api' ? readFileSync(${JSON.stringify(state)}, 'utf8') : 'merged');\n`);
   chmodSync(join(bin, 'git'), 0o755);
@@ -103,7 +111,7 @@ test('takes the source repository from a fork PR and tolerates a removed source 
   assert.match(done.summary, /已删除远程分支 author\/fork:feature/);
   assert.equal(c.ref('feature', 'github.com/author/fork'), '');
   assert.equal(c.ref(), head, 'the same branch name in the base repository is untouched');
-  assert.equal(done.calls.at(-1).repo, 'github.com/author/fork', 'Coda\'s gh takes the source owner\'s account');
+  assert.deepEqual(done.calls.slice(1).map(call => call.repo), ['github.com/author/fork', 'github.com/author/fork'], 'Coda\'s gh takes the source owner\'s account');
   c.pr.head.repo = null;
   assert.match(c.run().summary, /源仓库已不存在/);
 });
@@ -126,6 +134,14 @@ test('does not delete before merge, on a changed PR head, or when GitHub cannot 
   assert.equal(unread.status, 1);
   assert.match(unread.summary, /读不到远程分支 owner\/repo:feature：gh: Forbidden/);
   assert.equal(c.ref(), head);
+  // A repository the login cannot see is not a branch already gone.
+  for (const unseen of ['error', 'null']) {
+    const hidden = c.run('delete-branch', { GH_UNSEEN: unseen });
+    assert.equal(hidden.status, 1, unseen);
+    assert.match(hidden.summary, /读不到远程分支 owner\/repo:feature/, unseen);
+    assert.doesNotMatch(hidden.summary, /已不存在|已删除/, unseen);
+    assert.equal(c.ref(), head);
+  }
   delete c.pr.head;
   const incomplete = c.run();
   assert.equal(incomplete.status, 1);
@@ -174,7 +190,7 @@ test('the branch is looked up and removed on the PR\'s own host: the same owner/
     assert.equal(c.ref('feature', `${host}/owner/repo`), '');
     assert.equal(done.calls.length, 3, host);
     assert.ok(done.calls.every(call => call.args[call.args.indexOf('--hostname') + 1] === host), host);
-    assert.equal(done.calls.at(-1).repo, `${host}/owner/repo`);
+    assert.deepEqual(done.calls.slice(1).map(call => call.repo), [`${host}/owner/repo`, `${host}/owner/repo`]);
     if (host !== 'github.com') assert.equal(c.ref(), head, 'github.com\'s owner/repo is untouched');
   }
 });

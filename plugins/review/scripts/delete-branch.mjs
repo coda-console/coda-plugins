@@ -26,19 +26,24 @@ try {
   } else {
     if (!/^[\w.-]+\/[\w.-]+$/.test(pr.head.repo) || pr.head.repo.split('/').some(part => part === '.' || part === '..') || !pr.head.main) throw new Error('读不到源仓库或它的默认分支');
     const branch = `${pr.head.repo}:${pr.head.ref}`;
-    const found = spawnSync('gh', ['api', '--hostname', parsed.host, `repos/${pr.head.repo}/git/ref/heads/${pr.head.ref.split('/').map(encodeURIComponent).join('/')}`,
-      '--jq', '.object.sha'], { encoding: 'utf8' });
-    if (found.status !== 0) {
-      if (!found.stderr?.includes('(HTTP 404)')) throw new Error(`读不到远程分支 ${branch}：${reason(found)}`);
+    // The repository is named by its node id: one the login cannot see is an error, not a missing branch (REST answers 404
+    // to both). GH_REPO tells Coda's gh which account to use.
+    const graphql = (query, fields) => spawnSync('gh', ['api', 'graphql', '--hostname', parsed.host,
+      ...Object.entries({ query, repo: pr.head.id, ...fields }).flatMap(([key, value]) => ['-f', `${key}=${value}`])],
+    { encoding: 'utf8', env: { ...process.env, GH_REPO: `${parsed.host}/${pr.head.repo}` } });
+    const found = graphql('query($repo: ID!, $name: String!) { node(id: $repo) { ... on Repository { ref(qualifiedName: $name) { target { oid } } } } }',
+      { name: `refs/heads/${pr.head.ref}` });
+    // Parsed here: gh's --jq prints nothing for any null.
+    const node = found.status === 0 ? JSON.parse(found.stdout).data.node : null;
+    if (!node) throw new Error(`读不到远程分支 ${branch}：${found.status === 0 ? '看不到源仓库' : reason(found)}`);
+    if (!node.ref) {
       say(`远程分支 ${branch} 已不存在，无需删除。`);
-    } else if (found.stdout.trim() !== head) {
+    } else if (node.ref.target.oid !== head) {
       say(`保留远程分支 ${branch}：它已有其他提交，不再指向合并时的 ${head.slice(0, 12)}。`);
     } else {
-      // All zeroes deletes, and only while the branch is still at beforeOid. GH_REPO tells Coda's gh which account to use.
-      const deleted = spawnSync('gh', ['api', 'graphql', '--hostname', parsed.host,
-        '-f', 'query=mutation($repo: ID!, $name: GitRefname!, $before: GitObjectID!, $after: GitObjectID!) { updateRefs(input: { repositoryId: $repo, refUpdates: [{ name: $name, beforeOid: $before, afterOid: $after }] }) { clientMutationId } }',
-        '-f', `repo=${pr.head.id}`, '-f', `name=refs/heads/${pr.head.ref}`, '-f', `before=${head}`, '-f', `after=${'0'.repeat(head.length)}`],
-      { encoding: 'utf8', env: { ...process.env, GH_REPO: `${parsed.host}/${pr.head.repo}` } });
+      // All zeroes deletes, and only while the branch is still at beforeOid.
+      const deleted = graphql('mutation($repo: ID!, $name: GitRefname!, $before: GitObjectID!, $after: GitObjectID!) { updateRefs(input: { repositoryId: $repo, refUpdates: [{ name: $name, beforeOid: $before, afterOid: $after }] }) { clientMutationId } }',
+        { name: `refs/heads/${pr.head.ref}`, before: head, after: '0'.repeat(head.length) });
       if (deleted.status !== 0) throw new Error(`无法删除远程分支 ${branch}：${reason(deleted)}`);
       say(`已删除远程分支 ${branch}（${head.slice(0, 12)}）。本地分支和工作树保留。`);
     }
