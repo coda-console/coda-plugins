@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activate } from '../../../plugins/remote-browser/main.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as main from '../../../plugins/remote-browser/main.mjs';
+import { load } from '../../helpers/lifecycle.mjs';
 import { Remote, admitted } from '../../../plugins/remote-browser/lib/remote.mjs';
 import { client, FakeChrome, LOCAL, PHONE, tick, VIEWPORT } from './fake.mjs';
 
@@ -334,7 +338,27 @@ test('电脑版：排版换成 1280 宽，坐标随之', async t => {
 
 test('不是 Linux 的机器：不写资源行，页面得到原因', async () => {
   let handler;
-  await activate({ views: { register() {} }, serve: async (_id, given) => { handler = given; }, put() { assert.fail('不该写资源行'); } }, { platform: 'darwin' });
+  await main.activate({ views: { register() {} }, serve: async (_id, given) => { handler = given; }, put() { assert.fail('不该写资源行'); } }, { platform: 'darwin' });
   const answer = await handler();
   assert.deepEqual([answer.status, (await answer.json()).error.code], [503, 'unsupported']);
+});
+
+test('服务没登记成：定时器不留下；再激活照常，停下后也都停了', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'remote-browser-state-')), timers = new Set();
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'setInterval', () => { const timer = {}; timers.add(timer); return timer; });
+  t.mock.method(globalThis, 'clearInterval', timer => timers.delete(timer));
+  let refused = false;
+  const coda = {
+    views: { register() {} }, plugin: { state }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
+    serve: async () => { if (!refused) { refused = true; throw new Error('宿主没有收'); } },
+  };
+  // 没有候选浏览器：启动时的检查不开任何进程。
+  const options = { platform: 'linux', candidates: [] };
+  await assert.rejects(load(main, coda, options), /宿主没有收/);
+  assert.equal(timers.size, 0);
+  const plugin = await load(main, coda, options);
+  assert.equal(timers.size, 1);
+  await plugin.stop();
+  assert.equal(timers.size, 0);
 });
