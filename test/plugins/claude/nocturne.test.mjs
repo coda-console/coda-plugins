@@ -216,6 +216,17 @@ test('only native login grants security and the fallback file, under the guest i
   }
 });
 
+test('on macOS the description is the same with and without `exec-read`', async () => {
+  const home = await scratch();
+  for (const env of [{ ANTHROPIC_API_KEY: 'k' }, { CLAUDE_CONFIG_DIR: join(home, '.claude') }]) {
+    const describe = execRead => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home, { ...mac, execRead });
+    const reads = describe(true);
+    assert.equal(JSON.stringify(reads), JSON.stringify(describe(false)));
+    assert.equal(reads.harness.env.USE_BUILTIN_RIPGREP, undefined);
+    assert.ok(reads.exec.rules.every(rule => rule.action !== 'provider-read'));
+  }
+});
+
 const encoded = value => Buffer.from(value).toString('base64');
 
 test('native login reads and refreshes the lender keychain with an opaque revision, never deletes', async t => {

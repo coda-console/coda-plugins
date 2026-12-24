@@ -103,6 +103,13 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
 
+**搜索交给项目机（1.35.0 起，目前只在 Linux 出借生效）。** 工作区在客体里是一条网络挂载，`Grep`、`Glob` 在客体里遍历它会超过 20 秒。Linux 运行器的 `features` 含 `exec-read` 时，描述多两样，缺一不下发：
+
+- `exec.rules` 里一条 `provider-read`：`/usr/bin/rg`，`program` 为 `rg`，`local` 是 `harness.source`，`argv0` 为 `rg`。
+- `harness.env` 里 `USE_BUILTIN_RIPGREP=0`。Claude Code 因此在客体的 `PATH`（`/bin:/usr/bin`）里找 `rg`，找到的就是这条规则。
+
+启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收到的描述与以前相同。Mac 暂不启用：那里的引擎在本地回退遍历稍大的树时会让整个会话退出，等 Nocturne 修好再打开。
+
 **审批。** 审批分两层，各管各的。
 
 项目机侧是常规审批的唯一门禁。`coda.workspace-files` 按项目机自己的档位执行，出借机不知道也改不了这个档位：

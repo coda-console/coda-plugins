@@ -199,7 +199,7 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
   if (missing.length) return compatibility('feature-missing', short, missing);
   return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root'),
     runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats'),
-    supportsStartupFiles: version.features.includes('startup-files') };
+    supportsStartupFiles: version.features.includes('startup-files'), supportsExecRead: version.features.includes('exec-read') };
 }
 
 // Runtime diagnostics are sanitized here and nowhere else: only values that fit these shapes ever leave the lend.

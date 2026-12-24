@@ -136,6 +136,13 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
     startupFiles: STARTUP,
   };
   assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256 }), expected);
+  assert.equal(JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256, execRead: false })),
+    JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256 })));
+  // With `exec-read`: rg's rule and the variable that has Claude Code take it, together; `linux-exec` is required already.
+  assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256, execRead: true }), { ...expected,
+    harness: { ...expected.harness, env: { ...expected.harness.env, USE_BUILTIN_RIPGREP: '0' } },
+    exec: { ...expected.exec, rules: [...expected.exec.rules,
+      { path: '/usr/bin/rg', action: 'provider-read', program: 'rg', local: '/sdk/claude', argv0: 'rg' }] } });
   assert.equal(claudeDescriptor({ ...launch, env: { ...launch.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '0' } }, home, linux)
     .harness.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '0');
   // By the machine's own platform where the caller does not say.
@@ -277,6 +284,18 @@ test('the check takes the CLI\'s digest on descriptor 3, the session\'s director
   assert.deepEqual(calls.map(call => [call.command, call.session]), [['check', undefined], ['check', directory]]);
   assert.equal(calls[0].descriptor.harness.sha256, hash('sha256', cli));
   assert.deepEqual(calls[0].descriptor.startupFiles, STARTUP);
+  assert.deepEqual(calls[0].descriptor.exec.rules.map(rule => rule.action), ['provider']);
+  assert.equal(calls[0].descriptor.harness.env.USE_BUILTIN_RIPGREP, undefined);
+});
+
+test('the check of a runner with `exec-read` is of the description it will run, rg\'s rule in it', async t => {
+  await fakeCli(t);
+  const runner = await fakeRunner({ features: [...FEATURES, 'exec-read'] });
+  const selected = await layerUnready(enabled(runner), undefined, KEY, undefined, linux);
+  assert.equal(selected.supportsExecRead, true);
+  const [{ descriptor }] = await runner.calls('check');
+  assert.deepEqual(descriptor.exec.rules.map(rule => rule.action), ['provider', 'provider-read']);
+  assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
 });
 
 test('the check is told this user\'s XDG_RUNTIME_DIR where there is one, and nothing else of the environment', async t => {
@@ -802,8 +821,8 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
       borrowed: { directory, server, isolated: { signal: new AbortController().signal, settled: () => true, suspend() {}, resume() {} },
         initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given } } } }),
         layer: { ...linux, unready: (signal, binding) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory }),
-          spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { ...linux, manifest, callback: 'http://127.0.0.1:9/callback',
-            home: layout.env.HOME, directory, sha256, onRunning, stderr: quiet }) } } });
+          spawn: (launch, onRunning, manifest, sha256, execRead) => lendProcess(launch, { ...linux, manifest, callback: 'http://127.0.0.1:9/callback',
+            home: layout.env.HOME, directory, sha256, execRead, onRunning, stderr: quiet }) } } });
     session.client = { notify: async (method, { update }) => { if (update?.sessionUpdate === 'session_info_update') titles.push(update.title); } };
     t.after(() => session.close());
     const open = resume => session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: names } } }, resume);
@@ -828,6 +847,19 @@ test('a session whose first run failed after the runner made its HOME is forgott
   onLinux(t);
   await forget();
   await assert.rejects(stat(directory), { code: 'ENOENT' });
+});
+
+test('a session on a runner with `exec-read` is run with rg\'s rule', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const runner = await fakeRunner({ root, features: [...FEATURES, 'exec-read'] }), endpoint = await model(t), server = await controller(t);
+  const { start } = await borrowing(t, { directory, runner, server, url: endpoint.url });
+  const session = start(root);
+  await session.open();
+  assert.equal(await session.say('hello'), 'end_turn');
+  const [{ descriptor }] = await runner.calls('run');
+  assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
+  assert.equal(descriptor.exec.rules.at(-1).action, 'provider-read');
 });
 
 test('a session in the Linux sandbox: resumed each turn and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {
