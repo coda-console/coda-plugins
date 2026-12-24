@@ -29,6 +29,17 @@ const SHARE = 'friends/session-share@1', PACKAGED = 'friends/packaged-access@1',
 const key = c => `ed25519:${c.repeat(64)}`;
 // 走完眼下排着的异步步骤；不靠定时器，也就不真等。
 const ticks = async () => { for (let i = 0; i < 100; i++) await new Promise(resolve => setImmediate(resolve)); };
+// 一次激活启动完自建的定时器：好友事实同步、Agent 网关、出借、远程执行的调用方与持有方、借用对照各一个。
+const STARTED = 6;
+// 启动里有几样是不等的后台启动，中间要读写文件，ticks() 的固定轮数在慢机器上等不到：这类要等到事实成立（10 秒只是失败的上限）。
+async function until(met) {
+  const deadline = performance.now() + 10_000;
+  while (!met() && performance.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+}
+async function startup(timers, count = STARTED) {
+  await until(() => timers.size === count);
+  assert.equal(timers.size, count, '启动完的定时器数');
+}
 
 function stateDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'friends-lifecycle-'));
@@ -117,8 +128,7 @@ for (const [where, broken] of [
 
     broken.mend?.(dir);
     const plugin = await load(main, h.coda);
-    await ticks();
-    assert.ok(timers.size > 0);
+    await startup(timers);
     assert.equal(databases.open(), 2);
     assert.ok(main.friendRounds());
     await plugin.stop();
@@ -133,7 +143,7 @@ for (const [where, broken] of [
 test('收尾有一步抛错：记日志，后面的照做，红包库仍关，记录与订阅都撤下', async t => {
   const h = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t), errors = t.mock.method(console, 'error', () => {});
   const plugin = await load(main, h.coda);
-  await ticks();
+  await startup(timers);
   assert.equal((await h.coda.list(PACKAGED)).length, 1);
   // 好友事实同步、Agent 网关与远程执行调用方的 stop() 都会因为这一样登记撤不下而抛错。
   h.stuck = new Set(['service graph-sync', `${GATEWAY}/catalog`, 'remote-exec/machine@1/exec']);
@@ -165,14 +175,17 @@ test('一次激活的收尾只收自己的：后来那次的定时器、库、�
   t.mock.method(console, 'error', () => {});   // 前一次的封装助手网关还登记着，后一次的会报冲突。
   const first = host(stateDir(t)), second = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t);
   const old = await load(main, first.coda);
-  await ticks();
-  const mine = timers.size, current = await load(main, second.coda);
-  await ticks();
+  await startup(timers);
+  const mine = new Set(timers), current = await load(main, second.coda);
+  await startup(timers, 2 * STARTED);
+  const theirs = [...timers].filter(timer => !mine.has(timer));
   const rounds = main.friendRounds(), listening = second.listeners.size;
   assert.equal(databases.open(), 4);
   await old.stop();
   await ticks();
-  assert.deepEqual([timers.size, databases.open(), first.listeners.size, second.listeners.size], [mine, 2, 0, listening]);
+  // 按是谁建的比：后一次的一个没撤，前一次的一个不剩。
+  assert.deepEqual([theirs.filter(timer => timers.has(timer)).length, timers.size, databases.open(), first.listeners.size, second.listeners.size],
+    [STARTED, STARTED, 2, 0, listening]);
   assert.equal(main.friendRounds(), rounds);
   await current.stop();
   await ticks();
@@ -183,10 +196,13 @@ test('一次激活的收尾只收自己的：后来那次的定时器、库、�
 for (const held of [SHARE, PACKAGED]) {
   test(`启动还停在写 ${held} 就收尾了：写回来之后不再往下建，什么也不留`, async t => {
     const h = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t), writing = Promise.withResolvers(), { onDispose, dispose } = disposals();
-    h.putting = kind => (kind === held ? writing.promise : undefined);
+    const reached = Promise.withResolvers();
+    h.putting = kind => { if (kind !== held) return; reached.resolve(); return writing.promise; };
     h.coda.onDispose = onDispose;
     const started = main.activate(h.coda);
-    await ticks();
+    await reached.promise;
+    // 写到封装助手网关时后台启动都已发出：等它们建完再收尾，下面的「什么也不留」才验得到它们。
+    if (held === PACKAGED) await startup(timers);
     await dispose();
     writing.resolve();
     await started;
@@ -206,8 +222,13 @@ async function settling(t) {
   const h = host(dir), databases = trackDatabases(t), errors = t.mock.method(console, 'error', () => {});
   h.settlement = true;
   h.pending = [{ providerId: 'runtime-1', executionId: 'e1', authorizationId: grantId, state: 'not_started' }];
+  let recorded = false;
+  h.coda.replace = async () => { recorded = true; };
+  const intervals = t.mock.method(globalThis, 'setInterval');
   const plugin = await load(main, h.coda);
-  await ticks();
+  // 启动里的读写拖到关库之后会记一笔错：等出借建好定时器（第三个，前两个是图谱同步与 Agent 网关的）、借用对照写完第一次。
+  await until(() => intervals.mock.callCount() === 3 && recorded);
+  assert.deepEqual([intervals.mock.callCount(), recorded], [3, true]);
   assert.equal(h.confirms.length, 1, '正等 Core 的回执');
   errors.mock.resetCalls();
   // 从这里起的定时器由测试拨。
