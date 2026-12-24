@@ -6,6 +6,7 @@
 // - 搬运（出站选邻居、入站放行）只看机器钥匙与绑定署的作者，不看 24h 证书此刻是否有效（`bound`、`author` 可以已失效）。
 import { GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND } from './group-events.mjs';
 import { REQUEST_KIND } from './group-seal.mjs';
+import { dmConversationId, resolveAccordPeers } from './identity.mjs';
 
 export const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const KINDS = new Set([GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND]);
@@ -51,6 +52,17 @@ export const knownDirectFriend = ({ friends, blocked }, author, machine) => frie
 
 /** 此刻生效的直连好友：同 knownDirectFriend，且绑定此刻有效（`bound: true`）；C 端接入互认时用来核验绑定。 */
 export const activeDirectFriend = (view, author, machine) => knownDirectFriend({ ...view, friends: view.friends.filter(f => f.bound === true) }, author, machine);
+
+/**
+ * 本机 Accord 记录里此刻可对话的好友（口径同 resolveAccordPeers 的 eligible）：单聊会话 ID → `{ author, machines }`，
+ * machines 是这位好友此刻绑定着的机器公钥。没绑个人身份是空的。
+ */
+export function directPeers(entry) {
+  const { selfRoot, friends } = resolveAccordPeers(entry);
+  if (!selfRoot) return new Map();
+  const machinesOf = author => new Set(entry.status.friends.filter(f => f.author === author && f.bound === true && !f.conflict && f.certified === true).map(f => f.machine));
+  return new Map(friends.filter(friend => friend.eligible).map(({ author }) => [dmConversationId(selfRoot, author), { author, machines: machinesOf(author) }]));
+}
 
 export function accordClient(coda) {
   return {

@@ -2,7 +2,7 @@
 // 全局拉黑名单直接读本机 Accord 的原始 status.blocked（含不是好友的公钥），只在这里读写，不进 friends/machine@1。
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { ACCORD, accordView, invitees } from './group-accord.mjs';
-import { CHUNK_BYTES } from './group-attachments.mjs';
+import { CHUNK_BYTES } from './attachments.mjs';
 import { isGroupId } from './group-events.mjs';
 import { resolveAccordPeers } from './identity.mjs';
 
@@ -134,7 +134,7 @@ export function createGroupViewBridge(coda, groups) {
       return committed(await groups.dismissFriendRequest(group, text(input?.requestId, '申请 ID')));
     },
     // 群内多跳隧道：到群友的最短路、把附件分享给群、经隧道向群友取附件。附件正文只按 base64 小块进出（见 CHUNK_BYTES），
-    // 不收页面给的磁盘路径；大附件分块登记，取回的先落本机下载缓存，再分段读回。
+    // 不收页面给的磁盘路径；大附件分块登记，取回的先落本机存储，再分段读回。
     async groupRoutes(input) {
       const group = groupId(input);
       return groups.listGroupRoutes(group, input.targetAuthor === undefined ? undefined : authorOf({ author: input.targetAuthor }));

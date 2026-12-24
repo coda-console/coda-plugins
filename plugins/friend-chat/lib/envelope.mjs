@@ -9,6 +9,10 @@ export const EVENT_KIND = 'friend-chat/event';
 const MAX_RECORD_ID_CHARS = 200, MAX_RECORD_ID_BYTES = 256, MAX_BODY_BYTES = 60000, MAX_DATE = 8.64e15, MAX_ID = 2048;
 const MEDIA = new Set(['audio', 'image', 'video', 'file']);
 const CHANGES = new Set(['recall', 'edit', 'reaction']);
+/** 单个附件原件、一条消息的附件个数、单张预览图的上限。 */
+export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024, MAX_ATTACHMENTS = 9, MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+// 一条消息里缩略图合计至多这么多；带附件的正文内容另给信封的其余字段留 1 KiB。
+const MAX_THUMBS_BYTES = 36 * 1024, MAX_CONTENT_BYTES = MAX_BODY_BYTES - 1024;
 
 export function invalidInput(message) {
   return Object.assign(new Error(message), { code: 'invalid_input', effects: 'none' });
@@ -28,6 +32,7 @@ const isString = (value, max = Infinity) => typeof value === 'string' && value.i
 const isCount = (value, min) => Number.isSafeInteger(value) && value >= min;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+export const isSha256 = value => typeof value === 'string' && SHA256.test(value);
 
 // coda/session@1 read 结果里的 blob 指针：只留 schema 认的键；任何一项不合规给 null。
 function cleanBlob(blob) {
@@ -36,7 +41,7 @@ function cleanBlob(blob) {
   if (blob.name !== undefined) { if (!isString(blob.name, 1024)) return null; out.name = blob.name; }
   if (blob.size !== undefined) { if (!isCount(blob.size, 0)) return null; out.size = blob.size; }
   if (blob.mime !== undefined) { if (!isString(blob.mime, 255)) return null; out.mime = blob.mime; }
-  if (blob.sha256 !== undefined) { if (typeof blob.sha256 !== 'string' || !SHA256.test(blob.sha256)) return null; out.sha256 = blob.sha256; }
+  if (blob.sha256 !== undefined) { if (!isSha256(blob.sha256)) return null; out.sha256 = blob.sha256; }
   return out;
 }
 
@@ -44,6 +49,18 @@ function cleanBlob(blob) {
 const { $defs } = SESSION_PROTOCOL.operations.read.result;
 const REFERENCE = { $defs, ...$defs.part.oneOf.find(one => one.properties.type.const === 'reference') };
 const isWellFormed = value => typeof value === 'string' ? value.isWellFormed() : Object.values(value).every(isWellFormed);
+
+// 媒体片段与附件描述同名同义的可选字段：拷进 out，任何一项不合规给 null。
+const MEDIA_FIELDS = [['size', v => isCount(v, 0)], ['width', v => isCount(v, 1)], ['height', v => isCount(v, 1)],
+  ['duration', v => Number.isFinite(v) && v >= 0], ['mime', v => isString(v, 255)], ['thumb', v => isString(v, 8192)]];
+function mediaFields(part, out) {
+  for (const [key, ok] of MEDIA_FIELDS) {
+    if (part[key] === undefined) continue;
+    if (!ok(part[key])) return null;
+    out[key] = part[key];
+  }
+  return out;
+}
 
 /**
  * 严格符合 coda/session@1 read 结果的消息片段（文本、引用，或带 blob 指针的 audio/image/video/file）；不合规给 null。
@@ -56,13 +73,8 @@ function cleanPart(part) {
   if (!MEDIA.has(part.type) || !isString(part.name, 1024)) return null;
   const blob = cleanBlob(part.blob);
   if (!blob) return null;
-  const out = { type: part.type, name: part.name, blob };
-  for (const [key, ok] of [['size', v => isCount(v, 0)], ['width', v => isCount(v, 1)], ['height', v => isCount(v, 1)],
-    ['duration', v => Number.isFinite(v) && v >= 0], ['mime', v => isString(v, 255)], ['thumb', v => isString(v, 8192)]]) {
-    if (part[key] === undefined) continue;
-    if (!ok(part[key])) return null;
-    out[key] = part[key];
-  }
+  const out = mediaFields(part, { type: part.type, name: part.name, blob });
+  if (!out) return null;
   if (part.preview !== undefined) {
     const preview = cleanBlob(part.preview);
     if (!preview) return null;
@@ -92,13 +104,57 @@ export function groupParts(text, parts) {
   return matched(text, mentioned);
 }
 
-/** 构造要发布的消息事件：`{ recordId, body }`，recordId 是 `${conv}/${id}`。 */
-export function buildMessageEvent({ conv, id, sentAt, text, parts } = {}) {
+// ---- 附件描述：单聊 friend-chat/event 与群 friend-chat/group-event 正文里同一个可选键 `attachments` ----
+const isBytes = (value, max) => isCount(value, 1) && value <= max;
+
+// 一个附件的描述：`{ type, name, size, sha256, mime?, width?, height?, duration?, thumb?, preview?: { sha256, size, mime? } }`；不合规给 null，多余的键去掉。
+function cleanAttachment(one) {
+  if (!isObject(one) || !MEDIA.has(one.type) || !isText(one.name) || !isString(one.name, 1024) || !isBytes(one.size, MAX_ATTACHMENT_BYTES) || !isSha256(one.sha256)) return null;
+  const out = mediaFields(one, { type: one.type, name: one.name, size: one.size, sha256: one.sha256 }), { preview } = one;
+  if (!out || preview === undefined) return out;
+  if (!isObject(preview) || !isSha256(preview.sha256) || !isBytes(preview.size, MAX_PREVIEW_BYTES) || (preview.mime !== undefined && !isString(preview.mime, 255))) return null;
+  out.preview = { sha256: preview.sha256, size: preview.size, ...(preview.mime === undefined ? {} : { mime: preview.mime }) };
+  return out;
+}
+
+/** 收到的附件描述：不合规的那个丢掉，其余至多取前 9 个。 */
+export const cleanAttachments = value => (Array.isArray(value) ? value : []).map(cleanAttachment).filter(Boolean).slice(0, MAX_ATTACHMENTS);
+
+/**
+ * 带附件的正文内容（单聊、群聊共用）：`{ text, parts?, attachments }`。`text` 是给旧版看的代写文字（含附言），由 App 写好，原样放进正文；
+ * `caption` 是附言，单独放进 parts 的文字片段，没有就不写 parts。缩略图合计超过 36 KiB，或整条放不进正文上限，就从大的开始去掉 thumb，描述本身不丢。
+ */
+export function attachmentContent({ text, caption, attachments }) {
+  if (!Array.isArray(attachments) || !attachments.length || attachments.length > MAX_ATTACHMENTS) throw invalidInput(`一条消息须带 1 到 ${MAX_ATTACHMENTS} 个附件`);
+  const list = attachments.map(cleanAttachment);
+  if (list.includes(null)) throw invalidInput('附件描述不合法');
+  if (!isText(text)) throw invalidInput('代写文字须为非空的合法 UTF-8 字符串');
+  if (caption !== undefined && !isText(caption)) throw invalidInput('附言须为非空的合法 UTF-8 字符串');
+  const content = { text, ...(caption ? { parts: [{ type: 'text', text: caption }] } : {}), attachments: list };
+  const thumbs = list.filter(one => one.thumb !== undefined).sort((a, b) => Buffer.byteLength(b.thumb) - Buffer.byteLength(a.thumb));
+  while (thumbs.length && (thumbs.reduce((sum, one) => sum + Buffer.byteLength(one.thumb), 0) > MAX_THUMBS_BYTES
+    || Buffer.byteLength(JSON.stringify(content)) > MAX_CONTENT_BYTES)) delete thumbs.shift().thumb;
+  return content;
+}
+
+// 带附件的单聊正文：没有别的片段，另带发送机器自己的公钥 machine（收的一方去哪取的线索）。
+function attached({ text, caption, parts, attachments, machine }) {
+  if (parts !== undefined) throw invalidInput('附件不能与其他片段混在一条消息里');
+  if (!isAuthor(machine)) throw invalidInput('带附件的消息须写明发送机器的公钥');
+  return { ...attachmentContent({ text, caption, attachments }), machine };
+}
+
+/**
+ * 构造要发布的消息事件：`{ recordId, body }`，recordId 是 `${conv}/${id}`。
+ * 带 `attachments` 时 `text` 是代写文字、`caption` 是附言（见 attachmentContent），不收 `parts`，须给发送机器的公钥 `machine`。
+ */
+export function buildMessageEvent({ conv, id, sentAt, text, caption, parts, attachments, machine } = {}) {
   if (!isConversationId(conv)) throw invalidInput('会话 ID 不合法');
   if (!isEventId(id) || !isRecordId(conv, id)) throw invalidInput('事件 ID 不合法');
   if (!isSentAt(sentAt)) throw invalidInput('sentAt 须为非负安全整数毫秒时间戳');
   if (!isText(text)) throw invalidInput('消息文本须为非空的合法 UTF-8 字符串');
-  const body = { v: 1, conv, id, type: 'message', sentAt, text, parts: outgoingParts(text, parts) };
+  const content = attachments === undefined ? { text, parts: outgoingParts(text, parts) } : attached({ text, caption, parts, attachments, machine });
+  const body = { v: 1, conv, id, type: 'message', sentAt, ...content };
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES) throw invalidInput('消息太大');
   return { recordId: `${conv}/${id}`, body };
 }
@@ -121,7 +177,8 @@ const invalid = reason => ({ status: 'invalid', reason });
 /**
  * 解析入站的 Accord 记录。结果的 status：
  * - `empty`：撤回后的空体记录；`ignored`：认得信封但没有可显示内容；`invalid`：不合规（带 reason）；
- * - `ok`：`{ conv, id, author, sentAt, text, parts?, about? }`。
+ * - `ok`：`{ conv, id, author, sentAt, text, parts?, about?, attachments?, machine? }`；attachments 是逐项校验后留下的附件描述，
+ *   machine 是发送方自己写的机器公钥（写法不对就不给），只当去哪取的线索，不当身份。
  * 传了 `{ selfRoot, peerAuthor }` 时，单聊会话必须正是这两人之间的，且记录作者是其中之一。
  */
 export function parseEventRecord(record, context) {
@@ -148,7 +205,9 @@ export function parseEventRecord(record, context) {
     const clean = cleanParts(body.parts);
     const shown = text || clean.filter(part => part.type === 'text').map(part => part.text).join('\n');
     const parts = Array.isArray(body.parts) && body.parts.some(part => part?.type === 'reference') ? matched(shown, clean) : clean;
-    return parts.length || shown ? { ...base, text: shown, ...(parts.length ? { parts } : {}) } : { status: 'ignored' };
+    if (!parts.length && !shown) return { status: 'ignored' };
+    const attachments = cleanAttachments(body.attachments);
+    return { ...base, text: shown, ...(parts.length ? { parts } : {}), ...(attachments.length ? { attachments, ...(isAuthor(body.machine) ? { machine: body.machine } : {}) } : {}) };
   }
   if (CHANGES.has(body.type)) {
     if (typeof body.target !== 'string' || !body.target) return { status: 'ignored' };

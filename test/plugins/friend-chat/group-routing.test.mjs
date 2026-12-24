@@ -1,4 +1,4 @@
-// 群内多跳隧道的纯路由（group-routing.mjs）、本机群附件存储（group-attachments.mjs），以及 group-tunnel.mjs 在假宿主上的选路换路与附件收发。
+// 群内多跳隧道的纯路由（group-routing.mjs）、本机附件存储（attachments.mjs，另见 attachments.test.mjs），以及 group-tunnel.mjs 在假宿主上的选路换路与附件收发。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, duplexPair } from 'node:stream';
 import { after, before, test } from 'node:test';
-import { CHUNK_BYTES, MAX_ATTACHMENT_BYTES, createGroupAttachments } from '../../../plugins/friend-chat/lib/group-attachments.mjs';
+import { CHUNK_BYTES, createAttachments } from '../../../plugins/friend-chat/lib/attachments.mjs';
+import { MAX_ATTACHMENT_BYTES } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { GROUP_NEIGHBORS_KIND, deriveGroupId } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelError, routeKey } from '../../../plugins/friend-chat/lib/group-routing.mjs';
@@ -132,8 +133,8 @@ let dir;
 before(async () => { dir = await mkdtemp(join(tmpdir(), 'friend-chat-routing-')); });
 after(() => rm(dir, { recursive: true, force: true }));
 
-test('附件存储：只授权给登记的群与任期，跨群、别的任期不可读；退群撤销后不可读并删掉无主正文；空的、超过 16 MiB 的、非二进制的拒收', async () => {
-  const base = join(dir, 'store'), store = createGroupAttachments(base), bytes = Buffer.from('hello group');
+test('附件存储：只授权给登记的群与任期，跨群、别的任期不可读；退群撤销后不再供应、正文留着；空的、超过 100 MiB 的、非二进制的拒收', async () => {
+  const base = join(dir, 'store'), store = createAttachments(base), bytes = Buffer.from('hello group');
   const saved = await store.register({ group: GROUP, termHash: TERM, bytes, name: 'a.txt', mime: 'text/plain' });
   assert.deepEqual(saved, { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, name: 'a.txt', mime: 'text/plain' });
   assert.equal((await stat(base)).mode & 0o777, 0o700);
@@ -141,30 +142,31 @@ test('附件存储：只授权给登记的群与任期，跨群、别的任期�
   assert.equal((await stat(join(base, 'blobs', saved.sha256))).mode & 0o777, 0o600);
   assert.equal((await stat(join(base, 'index.json'))).mode & 0o777, 0o600);
 
-  const opened = await store.openForGroup({ group: GROUP, termHash: TERM, sha256: saved.sha256 });
+  const opened = await store.openShared({ group: GROUP, termHash: TERM, sha256: saved.sha256 });
   assert.deepEqual([opened.size, opened.sha256], [bytes.length, saved.sha256]);
   const chunks = [];
   for await (const chunk of opened.createReadStream()) chunks.push(chunk);
   assert.deepEqual(Buffer.concat(chunks), bytes);
   // 持有摘要不授予别的群下载权，也不授予同群别的任期（退群再重入）；摘要不合法也是 null。
-  assert.equal(await store.openForGroup({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }), null);
-  assert.equal(await store.openForGroup({ group: GROUP, termHash: NEW_TERM, sha256: saved.sha256 }), null);
-  assert.equal(await store.openForGroup({ group: GROUP, termHash: TERM, sha256: saved.sha256.toUpperCase() }), null);
-  assert.equal(await store.openForGroup({ group: GROUP, termHash: TERM, sha256: 'f'.repeat(64) }), null);
+  assert.equal(await store.openShared({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }), null);
+  assert.equal(await store.openShared({ group: GROUP, termHash: NEW_TERM, sha256: saved.sha256 }), null);
+  assert.equal(await store.openShared({ group: GROUP, termHash: TERM, sha256: saved.sha256.toUpperCase() }), null);
+  assert.equal(await store.openShared({ group: GROUP, termHash: TERM, sha256: 'f'.repeat(64) }), null);
 
   // 同机另一个人身份（同群另一任期）也登记了：它的任期结束只撤它那份，本任期照样能读。
   await store.register({ group: GROUP, termHash: OLD_TERM, bytes });
   await store.revokeGroup(GROUP, OLD_TERM);
-  assert.ok(await store.openForGroup({ group: GROUP, termHash: TERM, sha256: saved.sha256 }));
-  assert.equal(await store.openForGroup({ group: GROUP, termHash: OLD_TERM, sha256: saved.sha256 }), null);
-  // 同一附件也分享给 G2：G1 退群后 G2 照样能读、正文留着；G2 也退群就删掉。
+  assert.ok(await store.openShared({ group: GROUP, termHash: TERM, sha256: saved.sha256 }));
+  assert.equal(await store.openShared({ group: GROUP, termHash: OLD_TERM, sha256: saved.sha256 }), null);
+  // 同一附件也分享给 G2：G1 退群后 G2 照样能取；G2 也退群就谁都取不到，正文留在本机、历史照样能看。
   await store.register({ group: GROUP2, termHash: TERM, bytes });
   await store.revokeGroup(GROUP, TERM);
-  assert.equal(await store.openForGroup({ group: GROUP, termHash: TERM, sha256: saved.sha256 }), null);
-  assert.ok(await store.openForGroup({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }));
+  assert.equal(await store.openShared({ group: GROUP, termHash: TERM, sha256: saved.sha256 }), null);
+  assert.ok(await store.openShared({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }));
   await store.revokeGroup(GROUP2, TERM);
-  assert.equal(await store.openForGroup({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }), null);
-  assert.deepEqual(await readdir(join(base, 'blobs')), []);
+  assert.equal(await store.openShared({ group: GROUP2, termHash: TERM, sha256: saved.sha256 }), null);
+  assert.deepEqual(await readdir(join(base, 'blobs')), [saved.sha256]);
+  assert.equal((await store.openLocal({ context: GROUP, sha256: saved.sha256 })).size, bytes.length);
 
   const refuse = input => assert.rejects(store.register(input), { code: 'invalid_input' });
   await refuse({ group: GROUP, termHash: TERM, bytes: Buffer.alloc(0) });
@@ -175,9 +177,9 @@ test('附件存储：只授权给登记的群与任期，跨群、别的任期�
   assert.equal((await store.register({ group: GROUP, termHash: TERM, bytes: Buffer.alloc(MAX_ATTACHMENT_BYTES, 1) })).size, MAX_ATTACHMENT_BYTES);
 });
 
-test('附件存储：分块上传校验总大小、连续偏移、块大小与摘要，限并发、任期变了作废；下载缓存按（群, 任期）分段读回；关闭清空临时文件', async () => {
+test('附件存储：分块上传校验总大小、连续偏移、块大小与摘要，限并发、任期变了作废；取回的按群分段读回，退群后照样能读；关闭清空临时文件', async () => {
   let clock = 0;
-  const base = join(dir, 'chunks'), store = createGroupAttachments(base, { now: () => clock }), bytes = Buffer.alloc(CHUNK_BYTES * 2 + 5, 9);
+  const base = join(dir, 'chunks'), store = createAttachments(base, { now: () => clock }), bytes = Buffer.alloc(CHUNK_BYTES * 2 + 5, 9);
   const sha256 = createHash('sha256').update(bytes).digest('hex'), current = async () => TERM;
   for (const size of [0, MAX_ATTACHMENT_BYTES + 1, 1.5, '10']) await assert.rejects(store.beginUpload({ group: GROUP, termHash: TERM, size }), { code: 'invalid_input' });
   await assert.rejects(store.beginUpload({ group: GROUP, termHash: TERM, size: 1, sha256: 'nope' }), { code: 'invalid_input' });
@@ -194,7 +196,7 @@ test('附件存储：分块上传校验总大小、连续偏移、块大小与�
   await append(CHUNK_BYTES * 2, bytes.subarray(CHUNK_BYTES * 2));
   assert.deepEqual(await store.commitUpload({ uploadId, termOf: current }), { sha256, size: bytes.length, name: 'big.bin' });
   await assert.rejects(store.commitUpload({ uploadId, termOf: current }), { code: 'not_found' });
-  assert.equal((await store.openForGroup({ group: GROUP, termHash: TERM, sha256 })).size, bytes.length);
+  assert.equal((await store.openShared({ group: GROUP, termHash: TERM, sha256 })).size, bytes.length);
 
   // 声明的摘要不符、任期变了：提交失败、上传作废。
   const wrong = await store.beginUpload({ group: GROUP, termHash: TERM, size: 3, sha256: 'f'.repeat(64) });
@@ -213,38 +215,35 @@ test('附件存储：分块上传校验总大小、连续偏移、块大小与�
   await store.beginUpload({ group: GROUP, termHash: TERM, size: 1 });
   await assert.rejects(store.appendUpload({ uploadId: held[0].uploadId, offset: 0, bytes: Buffer.from('x') }), { code: 'not_found' });
 
-  // 下载缓存：校验过的正文放进缓存，只给登记的（群, 任期）分段读回；丢弃的不留。
-  const sink = await store.cacheWriter();
-  await sink.write(bytes.subarray(0, 100));
-  await sink.write(bytes.subarray(100));
-  assert.deepEqual(await sink.commit({ group: GROUP, termHash: TERM, sha256, size: bytes.length }), { sha256, size: bytes.length });
-  const read = (offset, length, termHash = TERM, group = GROUP) => store.readChunk({ group, termHash, sha256, offset, length });
+  // 取回：校验过的正文收下，只给取过它的群分段读回；中途失败的读不到。
+  const got = Buffer.alloc(CHUNK_BYTES * 2 + 5, 8), gotSha = createHash('sha256').update(got).digest('hex');
+  const pull = (...parts) => async (offset, { start, write }) => { await start(0); for (const part of parts) await write(part); };
+  assert.deepEqual(await store.receive({ group: GROUP, termHash: TERM, sha256: gotSha }, pull(got.subarray(0, 100), got.subarray(100))), { sha256: gotSha, size: got.length });
+  const read = (offset, length, group = GROUP, of = gotSha) => store.readChunk({ context: group, sha256: of, offset, length });
   const head = await read(0, CHUNK_BYTES);
-  assert.deepEqual([head.offset, head.size, head.eof, head.bytes.equals(bytes.subarray(0, CHUNK_BYTES))], [0, bytes.length, false, true]);
+  assert.deepEqual([head.offset, head.size, head.eof, head.bytes.equals(got.subarray(0, CHUNK_BYTES))], [0, bytes.length, false, true]);
   const tail = await read(CHUNK_BYTES * 2, CHUNK_BYTES);
-  assert.deepEqual([tail.eof, tail.bytes.equals(bytes.subarray(CHUNK_BYTES * 2))], [true, true]);
+  assert.deepEqual([tail.eof, tail.bytes.equals(got.subarray(CHUNK_BYTES * 2))], [true, true]);
   for (const [offset, length] of [[0, 0], [0, CHUNK_BYTES + 1], [-1, 1], [bytes.length, 1]]) await assert.rejects(read(offset, length), { code: 'invalid_input' });
-  await assert.rejects(read(0, 1, NEW_TERM), { code: 'not_found' });
-  await assert.rejects(read(0, 1, TERM, GROUP2), { code: 'not_found' });
-  const dropped = await store.cacheWriter();
-  await dropped.write(Buffer.from('half'));
-  await dropped.discard();
-  // 同群另一任期（同机另一身份）取回过同一份：撤掉它的不影响本任期读回；本任期也撤了，缓存正文删掉。
-  const other = await store.cacheWriter();
-  await other.write(bytes);
-  await other.commit({ group: GROUP, termHash: OLD_TERM, sha256, size: bytes.length });
+  await assert.rejects(read(0, 1, GROUP2), { code: 'not_found' });
+  const half = createHash('sha256').update('half and more').digest('hex');
+  await assert.rejects(store.receive({ group: GROUP, termHash: TERM, sha256: half }, async (offset, sink) => {
+    await pull(Buffer.from('half'))(offset, sink);
+    throw codaError('interrupted', '断了');
+  }), { code: 'interrupted' });
+  await assert.rejects(read(0, 1, GROUP, half), { code: 'not_found' });
+  // 取回的不对外供应；任期结束（退群）后本机照样读回。
+  assert.equal(await store.openShared({ group: GROUP, termHash: TERM, sha256: gotSha }), null);
   await store.revokeGroup(GROUP, OLD_TERM);
-  assert.equal((await read(0, 1)).size, bytes.length);
   await store.revokeGroup(GROUP, TERM);
-  await assert.rejects(read(0, 1), { code: 'not_found' });
-  assert.deepEqual(await readdir(join(base, 'cache')), []);
+  assert.equal((await read(0, 1)).size, got.length);
 
   // 关闭：在传的上传作废、临时文件清空，之后不再接受。
   assert.ok((await readdir(join(base, 'incoming'))).length > 0);
   await store.close();
   await assert.rejects(stat(join(base, 'incoming')), { code: 'ENOENT' });
   await assert.rejects(store.beginUpload({ group: GROUP, termHash: TERM, size: 1 }), { code: 'invalid_state' });
-  await assert.rejects(store.cacheWriter(), { code: 'invalid_state' });
+  await assert.rejects(store.receive({ group: GROUP, termHash: TERM, sha256: 'e'.repeat(64) }, pull(bytes)), { code: 'invalid_state' });
 });
 
 // ---- group-tunnel.mjs 在假宿主上：S 拨 T，图同上面的菱形 ----
@@ -323,7 +322,7 @@ test('群内拨号：可换路的 hop_error 但 effects 不是 none（目标可�
 
 test('中继放行与附件端点：在籍且前后跳是双向邻接的好友才放行并交出任期信号；附件按群授权、完整收下，退群（任期结束）即不放行', async () => {
   const peers = { S: ['A', 'T'], A: ['S', 'T'], T: ['A', 'S'] };
-  const attachments = createGroupAttachments(join(dir, 'tunnel')), bytes = Buffer.alloc(200_000, 7);
+  const attachments = createAttachments(join(dir, 'tunnel')), bytes = Buffer.alloc(200_000, 7);
   const { sha256 } = await attachments.register({ group: GROUP, termHash: TERM, bytes });
   // S 是服务端（附件在 S），也被问是否中继 A→S→T。
   const server = tunnelSide(GROUP, peers, { attachments, term: null });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EVENT_KIND, buildMessageEvent, checkPlainText, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
+import { EVENT_KIND, MAX_ATTACHMENT_BYTES, attachmentContent, buildMessageEvent, checkPlainText, cleanAttachments, parseEventRecord } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { newAjv } from '@coda-console/protocol/validate';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
@@ -215,4 +215,55 @@ test('checkPlainText 与 buildMessageEvent 同一套规则：空串、非法代�
   while (fits(n)) n++;
   checkPlainText('a'.repeat(n - 1), conv);
   assert.throws(() => checkPlainText('a'.repeat(n), conv), { code: 'invalid_input', effects: 'none' });
+});
+
+const attachment = extra => ({ type: 'image', name: 'IMG_0412.jpg', size: 3145728, sha256: 'a'.repeat(64), ...extra });
+
+test('附件描述：单聊正文原样带 App 写的代写文字，另带附言片段、描述与发送机器；解析后原样给出', () => {
+  const said = '[图片] IMG_0412.jpg\n[语音] 12″\n  App 怎么写就怎么签\n给你\n看';
+  const list = [attachment({ mime: 'image/jpeg', width: 4032, height: 3024, thumb: 'AAAA', preview: { sha256: 'b'.repeat(64), size: 1000, mime: 'image/jpeg' } }),
+    attachment({ type: 'audio', name: 'voice.m4a', duration: 12.4 }), attachment({ type: 'audio', name: 'v', duration: 119.6 }), attachment({ type: 'audio', name: 'v' }),
+    attachment({ type: 'video', name: '一\n二.mp4', duration: 3 }), attachment({ type: 'file', name: 'a.pdf' })];
+  const event = buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: said, caption: '给你\n看', attachments: list, machine: C });
+  assert.deepEqual(event.body, { v: 1, conv, id: 'm1', type: 'message', sentAt: 5,
+    text: said, parts: [{ type: 'text', text: '给你\n看' }], attachments: list, machine: C });
+  const parsed = parseEventRecord(record(event.body));
+  assert.deepEqual([parsed.status, parsed.text, parsed.attachments, parsed.machine], ['ok', said, list, C]);
+
+  // 没有附言就不写 parts；群正文是同一份内容。
+  const bare = buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: '[图片] IMG_0412.jpg', attachments: [attachment()], machine: C }).body;
+  assert.deepEqual([bare.text, 'parts' in bare], ['[图片] IMG_0412.jpg', false]);
+  assert.deepEqual(attachmentContent({ text: bare.text, attachments: [attachment()] }), { text: bare.text, attachments: bare.attachments });
+  assert.equal('machine' in buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: 'x' }).body, false);
+  for (const patch of [{ machine: undefined }, { machine: 'x' }, { parts: [{ type: 'text', text: 'x' }] }, { attachments: [] }, { attachments: Array(10).fill(attachment()) },
+    { attachments: [attachment({ size: MAX_ATTACHMENT_BYTES + 1 })] }, { text: undefined }, { text: '' }, { text: 'a\ud800' }, { text: 'x'.repeat(60000) }, { caption: '' }, { caption: 'a\ud800' }]) {
+    assert.throws(() => buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: '[图片] a.jpg', attachments: [attachment()], machine: C, ...patch }), { code: 'invalid_input' }, JSON.stringify(patch).slice(0, 80));
+  }
+});
+
+test('附件描述：收到的逐项校验，不合规的那个丢掉、文字照样显示；至多取 9 个；machine 写法不对就不给', () => {
+  const good = attachment({ size: MAX_ATTACHMENT_BYTES });
+  const bad = [null, 'x', attachment({ type: 'text' }), attachment({ name: '' }), attachment({ name: 'x'.repeat(1025) }), attachment({ size: 0 }), attachment({ size: MAX_ATTACHMENT_BYTES + 1 }),
+    attachment({ sha256: 'A'.repeat(64) }), attachment({ sha256: undefined }), attachment({ width: 0 }), attachment({ duration: -1 }), attachment({ thumb: 'x'.repeat(8193) }), attachment({ mime: 5 }),
+    attachment({ preview: null }), attachment({ preview: { sha256: 'b'.repeat(64), size: 2 * 1024 * 1024 + 1 } }), attachment({ preview: { size: 5 } })];
+  for (const one of bad) assert.deepEqual(cleanAttachments([one, good]), [good], JSON.stringify(one)?.slice(0, 80));
+  assert.deepEqual(cleanAttachments([{ ...good, path: '/etc/passwd' }]), [good]);
+  assert.equal(cleanAttachments(Array(12).fill(good)).length, 9);
+  for (const attachments of [bad, 'x', {}, null]) {
+    const parsed = parseEventRecord(record(body({ text: '[图片] a.jpg', attachments, machine: C })));
+    assert.deepEqual([parsed.status, parsed.text, 'attachments' in parsed, 'machine' in parsed], ['ok', '[图片] a.jpg', false, false]);
+  }
+  const odd = parseEventRecord(record(body({ attachments: [good], machine: 'nope' })));
+  assert.deepEqual([odd.attachments, 'machine' in odd], [[good], false]);
+});
+
+test('附件描述：缩略图合计超过 36 KiB 时从大的开始去掉，描述本身不丢', () => {
+  const sizes = [8192, 1000, 8000, 7000, 8100, 6000, 5000], list = sizes.map(n => attachment({ thumb: 'x'.repeat(n) }));
+  const { attachments } = attachmentContent({ text: '[图片] a.jpg', attachments: list });
+  assert.deepEqual(attachments.map(one => one.thumb?.length), [undefined, 1000, 8000, 7000, 8100, 6000, 5000]);
+  assert.equal(list[0].thumb.length, 8192);
+  // 文字很长、正文放不下时同样让出缩略图。
+  const tight = buildMessageEvent({ conv, id: 'm1', sentAt: 5, text: 'x'.repeat(20000), attachments: list, machine: C });
+  assert.equal(tight.body.attachments.length, 7);
+  assert.ok(Buffer.byteLength(JSON.stringify(tight.body)) <= 60000);
 });

@@ -6,6 +6,7 @@ import { identiconPattern, identityTitles, isAuthor, parseAuthor } from '@coda-c
 const DM_CONVERSATION = /^dm:[0-9a-f]{32}$/;
 const GROUP_CONVERSATION = /^grp:[a-z0-9][a-z0-9_-]{0,63}$/;
 
+export const isDmId = value => typeof value === 'string' && DM_CONVERSATION.test(value);
 export const isConversationId = value => typeof value === 'string' && (DM_CONVERSATION.test(value) || GROUP_CONVERSATION.test(value));
 
 function hslToRgb(h, s, l) {
