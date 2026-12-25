@@ -11,4 +11,8 @@ export class Stuck extends Failure {
 export class Missing extends Failure {
   constructor() { super(503, 'browser_unavailable', '这台机器没有装 Chrome 或 Chromium'); }
 }
+// 有浏览器，但真的开过，用不起来。
+export class Unopened extends Failure {
+  constructor(message) { super(503, 'browser_unavailable', message); }
+}
 export const unlessStuck = error => { if (error instanceof Stuck) throw error; };

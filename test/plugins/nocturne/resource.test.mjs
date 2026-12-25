@@ -29,11 +29,11 @@ async function load(platform) {
   } finally { set(os, arch); }
 }
 
-function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false, engine = selfcheck({ available: true }), engineCommand } = {}) {
+function fixture(t, { platform = darwin, version, command, release, init = complete, initCommand, unsupported = false, engine = selfcheck({ available: true }), engineCommand, artifactVersion } = {}) {
   const temp = mkdtempSync(join(tmpdir(), 'nocturne-resource-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const name = platform === linux ? '@coda-console/nocturne-linux-x64' : pkg;
-  const packageVersion = platform === linux ? '2.0.1' : '2.0.2';
+  const packageVersion = artifactVersion ?? (platform === linux ? '2.0.1' : '2.0.2');
   const checkFile = join(temp, 'init.json');
   write(checkFile, init);
   const root = join(temp, 'plugin'), dir = join(root, 'node_modules', name), log = join(temp, 'calls');
@@ -369,4 +369,106 @@ for (const [label, options, reason = 'probe-failed'] of [
   assert.doesNotMatch(status.message, /private-detail|\n/);
   assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
   assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
+});
+
+// 假的具名进程：按序记下调用，`running` 是此刻登记着的那个。
+function processes(f) {
+  const fake = { calls: [], running: null };
+  f.host.coda.processes = {
+    async get(name) {
+      fake.calls.push(['get', name]);
+      const at = fake.running;
+      return at && {
+        name, tag: at.tag,
+        async stop() {
+          fake.calls.push(['stop', at.tag]);
+          if (fake.stopError) throw fake.stopError;
+          fake.running = null;
+        },
+      };
+    },
+  };
+  f.host.coda.spawn = async (command, args, options) => {
+    fake.calls.push(['spawn', command, args, options]);
+    if (fake.spawnError) throw fake.spawnError;
+    fake.running = { tag: options.tag };
+  };
+  return fake;
+}
+
+const serving = { platform: linux, artifactVersion: '2.8.0' };
+const got = ['get', 'cache-serve'];
+const spawned = f => ['spawn', join(f.protectedRoot, 'nocturne'), ['cache', 'serve'], { name: 'cache-serve', tag: f.item.manifestSha256 }];
+
+test('缓存服务：linux 2.8.0 就绪即拉起，两种重新检查都留用同一份', async t => {
+  const f = fixture(t, serving);
+  const fake = processes(f);
+  assert.equal(f.host.coda.plugin.state, null);
+  await f.start();
+  assert.deepEqual(fake.calls, [got, spawned(f)]);
+  await f.call(sandbox);
+  await f.call(resource, act);
+  assert.deepEqual(fake.calls, [got, spawned(f), got, got]);
+});
+
+test('缓存服务：标记不同先停后起', async t => {
+  const f = fixture(t, serving);
+  const fake = processes(f);
+  fake.running = { tag: 'old' };
+  await f.start();
+  assert.deepEqual(fake.calls, [got, ['stop', 'old'], spawned(f)]);
+});
+
+test('缓存服务：变成不可用时只停，恢复后再起', async t => {
+  const f = fixture(t, serving);
+  const fake = processes(f);
+  await f.start();
+  const manifest = join(f.protectedRoot, 'manifest.json'), current = readFileSync(manifest);
+  writeFileSync(manifest, ' ', { flag: 'a' });
+  assert.equal((await f.call(sandbox)).state, 'needs-setup');
+  await f.call(sandbox);
+  writeFileSync(manifest, current);
+  assert.equal((await f.call(sandbox)).state, 'ready');
+  assert.deepEqual(fake.calls, [got, spawned(f), got, ['stop', f.item.manifestSha256], got, got, spawned(f)]);
+});
+
+for (const [label, options] of [
+  ['2.7.0 制品', { ...serving, artifactVersion: '2.7.0' }],
+  ['darwin', { artifactVersion: '2.8.0' }],
+]) test(`缓存服务：${label}不拉起`, async t => {
+  const f = fixture(t, options);
+  const fake = processes(f);
+  await f.start();
+  assert.equal((await f.sandbox()).status.state, 'ready');
+  assert.deepEqual(fake.calls, [got]);
+});
+
+test('缓存服务：旧宿主没有 processes 时不起，记录照常', async t => {
+  const f = fixture(t, serving);
+  f.host.coda.spawn = () => assert.fail('旧宿主不得拉起');
+  const warn = t.mock.method(console, 'warn', () => {});
+  await f.start();
+  assert.equal((await f.sandbox()).status.state, 'ready');
+  assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, '已就绪');
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+for (const [label, failure, running, expected] of [
+  ['拉起报 conflict', 'spawnError', null, f => [got, spawned(f)]],
+  ['停止失败', 'stopError', { tag: 'old' }, () => [got, ['stop', 'old']]],
+]) test(`缓存服务：${label}只记一行，记录照常，下次重新读`, async t => {
+  const f = fixture(t, serving);
+  const fake = processes(f);
+  fake.running = running;
+  fake[failure] = Object.assign(new Error(label), { code: 'conflict' });
+  const warn = t.mock.method(console, 'warn', () => {});
+  await f.start();
+  assert.deepEqual(fake.calls, expected(f));
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal((await f.sandbox()).status.state, 'ready');
+  assert.equal((await f.resource()).spec.resources[0].values.at(-1).value, '已就绪');
+  delete fake[failure];
+  fake.calls.length = 0;
+  assert.equal((await f.call(sandbox)).state, 'ready');
+  assert.deepEqual(fake.calls, [got, ...running ? [['stop', 'old']] : [], spawned(f)]);
 });

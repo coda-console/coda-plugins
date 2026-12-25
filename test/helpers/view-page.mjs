@@ -7,8 +7,15 @@ const { window } = new JSDOM('<!doctype html><body></body>', { pretendToBeVisual
 // 页面跑在没有来源的沙箱里，取 localStorage、sessionStorage 会抛，这里也不给。
 for (const name of Object.getOwnPropertyNames(window)) if (!(name in globalThis) && !name.endsWith('Storage')) globalThis[name] = window[name];
 
-// 等页面把已经到了的回包、重画和展开收起都做完；没有真的计时。
-window.requestAnimationFrame = globalThis.requestAnimationFrame = callback => setImmediate(callback, 0);
+// 页面库直接用的几样全局：jsdom 把监听挂在原型上，没有 matchMedia 和 animate。animate 记下页面库标出过的元素。
+for (const name of ['addEventListener', 'removeEventListener']) globalThis[name] = window[name].bind(window);
+window.matchMedia = globalThis.matchMedia = () => ({ matches: false });
+export const lit = [];
+window.Element.prototype.animate = function () { lit.push(this); };
+
+// 等页面把已经到了的回包、重画和展开收起都做完；没有真的计时，每一帧算过了 50 毫秒。
+let frame = 0;
+window.requestAnimationFrame = globalThis.requestAnimationFrame = callback => setImmediate(() => callback(frame += 50));
 window.cancelAnimationFrame = globalThis.cancelAnimationFrame = clearImmediate;
 export const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve)); };
 

@@ -19,8 +19,13 @@ export function when(at: number) {
   const d = new Date(at);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-export const range = ({ earliestAt, latestAt }: { earliestAt: number | null; latestAt: number | null }) =>
-  earliestAt === null || latestAt === null ? "暂无数据" : `${when(earliestAt)} – ${when(latestAt)}`;
+/** 给别处看的时刻：读的人未必和这台设备同一个时区，所以带上偏移，按那个时刻算。 */
+export function stamp(at: number) {
+  const offset = -new Date(at).getTimezoneOffset(), minutes = Math.abs(offset);
+  return `${when(at)} UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+}
+export const range = ({ earliestAt, latestAt }: { earliestAt: number | null; latestAt: number | null }, write = when) =>
+  earliestAt === null || latestAt === null ? "暂无数据" : `${write(earliestAt)} – ${write(latestAt)}`;
 export function span(ms: number) {
   if (ms >= DAY) return `${+(ms / DAY).toFixed(1)} 天`;
   if (ms >= HOUR) return `${+(ms / HOUR).toFixed(1)} 小时`;

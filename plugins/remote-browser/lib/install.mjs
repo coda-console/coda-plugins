@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Missing } from './failure.mjs';
+import { Missing, Unopened } from './failure.mjs';
 import { readStatus, statusFile, sweep, writeStatus } from './install-job.mjs';
 import { recipe, SIZE } from './recipe.mjs';
 
@@ -13,9 +13,9 @@ const EVERY = 1000;
 const working = pid => { try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(JOB.slice(JOB.lastIndexOf('/'))); } catch { return false; } };
 
 export class Installer {
-  #coda; #dir; #problem; #check; #way; #root; #alive; #starting = null; #timer = null;
+  #coda; #dir; #problem; #check; #way; #root; #alive; #starting = null; #trying = null; #timer = null;
 
-  // `problem()`：现在为什么没有能用的浏览器，见 Launcher；`check()`：真的试开一次，不行就抛出原因。
+  // `problem()`：现在为什么没有能用的浏览器，见 Launcher；`check()`：真的试开一次（以前试过的也重来），不行就抛出原因。
   constructor(coda, { problem, check, way = recipe, root = process.getuid?.() === 0, alive = working }) {
     this.#coda = coda;
     this.#dir = join(coda.plugin.state, 'install');
@@ -27,6 +27,20 @@ export class Installer {
   }
 
   get running() { return !!this.#starting || readStatus(this.#dir)?.state === 'running'; }
+  // 上次没装成的记录：failed { reason, command? }，没有是 null。真的开起来过就不再算数。
+  get failure() {
+    const last = readStatus(this.#dir);
+    return last?.state === 'failed' ? last : null;
+  }
+  opened() { if (this.failure) this.#forget(); }
+  // 没有记录就是没有没装成的。删掉而不是改写，磁盘满了也做得成；真删不掉只记一笔，浏览器照样能用。
+  #forget() {
+    try { rmSync(statusFile(this.#dir), { force: true }); } catch (error) { console.error(`远程浏览器：安装记录没有删掉：${error.message}`); }
+  }
+  // 真的试开一次，回答为什么不行，行是 null。同时要的等同一次。
+  #trial() {
+    return this.#trying ??= this.#check().then(() => { this.#forget(); return null; }, error => error).finally(() => { this.#trying = null; });
+  }
 
   // 给页面的：running { step, percent? }、done、ready { name, size }、failed { reason, command? }（可以再点）、blocked { reason, command? }（装不了）。
   async state() {
@@ -35,7 +49,12 @@ export class Installer {
   async #now() {
     const { pid, ...last } = readStatus(this.#dir) ?? {};
     if (last.state === 'running') return last;
-    const problem = this.#problem();
+    let problem = this.#problem();
+    if (last.state === 'failed') {
+      // 包管理器报了错，浏览器文件却可能已经在了：还没试过的开一次才知道，开不了就还是上次的原因与命令。
+      problem ??= await this.#trial();
+      if (problem instanceof Unopened) return last;
+    }
     if (!(problem instanceof Missing)) return problem ? { state: 'blocked', reason: problem.message } : { state: 'done' };
     const { reason, name, command } = this.#way();
     if (reason) return { state: 'blocked', reason };
@@ -59,6 +78,8 @@ export class Installer {
     return this.state();
   }
   async #begin() {
+    // 可能已经照上次的命令修好了：开得起来就不用再装。
+    if (this.failure && !await this.#trial()) return;
     if (!['ready', 'failed'].includes((await this.#now()).state)) return;
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     rmSync(statusFile(this.#dir), { force: true });
@@ -82,7 +103,9 @@ export class Installer {
     clearInterval(this.#timer);
     if (last?.state === 'failed') console.error(`远程浏览器：浏览器没有装上：${last.reason}（${join(this.#dir, 'log')}）`);
     if (last?.state !== 'running') return;
-    if (last.step === 'try') return void this.#check().then(() => this.#write({ state: 'done' }), error => this.#write({ state: 'failed', reason: error.message }));
+    // 装成了却开不了的，原因由 `problem()` 说，不算没装成。
+    if (last.step === 'try') return void this.#trial().then(error => { if (error instanceof Missing) this.#write({ state: 'failed', reason: error.message }); else if (error) this.#forget(); })
+      .catch(error => console.error(`远程浏览器：安装结果没有记下来：${error.message}`));
     sweep(this.#dir);
     this.#write({ state: 'failed', reason: '安装中途断了，请再试一次' });
   }

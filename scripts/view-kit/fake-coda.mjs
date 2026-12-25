@@ -1,7 +1,8 @@
 // 假的 window.coda（试行）：页面库用得到的那部分，行为照 App 的桥，数据由调用方给。浏览器与 Node 都能用。
 //   const { coda, control } = createFakeCoda(data, { platform: 'mac', theme: 'light' })
+// composer：旁边有没有能写的输入框；onShare、onScrollTo：页面放东西进输入框、要滚到某处时告诉调用方。
 // data：{ machines: [{ id, name }], records: [{ kind, id, owner?, spec }], args?, operations?: { [kind]: { [操作名]: (record, input, control) => 结果 } } }
-// 页面在第一台机器上，换不了。记录按持有机区分，owner 缺省是它。control 供测试与预览改数据、切断线、发 context、换主题、让操作变慢或失败。
+// 页面在第一台机器上，换不了。记录按持有机区分，owner 缺省是它。control 供测试与预览改数据、切断线、发 context、再打开、换主题、让操作变慢或失败。
 
 export const THEMES = {
   light: {
@@ -23,10 +24,10 @@ const STATE_LIMIT = 128 * 1024;
 const json = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 const failure = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
 
-export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {}) {
+export function createFakeCoda(data, { platform = 'mac', theme = 'light', composer = false, onShare, onScrollTo = top => globalThis.window?.scrollTo(0, top) } = {}) {
   const machines = Object.freeze(data.machines.map(({ id, name }) => Object.freeze({ id, name })));
   const machine = machines[0];
-  let offline = [], state, version = 0, about = { session: null, args: data.args ?? null, project: null };
+  let offline = [], state, version = 0, about = { session: null, args: data.args ?? null, project: null, composer, opening: 0 };
   const records = new Map(), listeners = new Map(), watches = new Set(), slow = new Map(), failing = new Map();
   // 同一个记录 ID 在每台持有机上各是一条。
   const key = ({ kind, id, owner = machine.id }) => `${kind}\n${owner}\n${id}`;
@@ -91,6 +92,7 @@ export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {})
     machine,
     machines,
     get args() { return about.args; },
+    get context() { return { ...about }; },
     platform,
     async watch(kind, listener, filter, options) {
       if (!kind.includes('@')) throw new Error(`假桥没有实现按集合名 watch：${kind}`);
@@ -121,8 +123,17 @@ export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {})
       return state = value;
     },
     async copy(text) { control.copied = text; return null; },
+    // 只有放进输入框这一种；要慢、要失败用 control.slow / fail('share', …)。
+    async share(item) {
+      if (item?.to !== 'composer') throw new Error('假桥只实现了放进输入框');
+      await request('share', machine.id);
+      if (!about.composer) throw failure('unavailable', '旁边没有这个会话的输入框，回到会话旁再试');
+      control.shared = json(item);
+      onShare?.(control.shared);
+      return null;
+    },
     async scroll() { return null; },
-    async scrollTo(top) { globalThis.window?.scrollTo(0, Math.max(0, Number(top) || 0)); return null; },
+    async scrollTo(top) { onScrollTo(Math.max(0, Number(top) || 0)); return null; },
   };
 
   const control = {
@@ -144,11 +155,15 @@ export function createFakeCoda(data, { platform = 'mac', theme = 'light' } = {})
       emit('offline', [...offline]);
       syncAll();
     },
-    /** 换会话或参数：{ session?, args? }。 */
+    /** 换会话、参数或旁边的输入框：{ session?, args?, composer? }。 */
     context(change) {
       about = { ...about, ...change };
       emit('context', { ...about });
     },
+    /** 带着 args 又打开一次这一页（点了一条引用）。 */
+    open(args) { control.context({ args, opening: about.opening + 1 }); },
+    /** 最近一次放进输入框的那一条。 */
+    shared: undefined,
     theme(kind) {
       const variables = { ...COMMON, 'font-size': platform === 'ios' ? '17px' : '13px', ...THEMES[kind] };
       const root = globalThis.document?.documentElement;

@@ -77,7 +77,8 @@ test('manifest and both protocols pass the protocol schema; permissions, uses, c
   assert.deepEqual(MANIFEST.uses, { 'metrics/source@1': ['collect'], 'metrics/series@1': ['read', 'admin'], 'coda/machine@1': ['read'] });
   const defaults = Object.fromEntries(Object.entries(MANIFEST.contributes.configuration.properties).map(([key, setting]) => [key, setting.default]));
   assert.deepEqual(defaults, { 'metrics.rawRetentionHours': 2, 'metrics.m1RetentionHours': 48, 'metrics.m15RetentionDays': 30, 'metrics.maxStorageMB': 128, 'metrics.maxSeries': 500, 'metrics.sampleIntervalSeconds': 10 });
-  assert.deepEqual(MANIFEST.contributes.views, [{ id: 'storage', title: '观测存储', entry: 'view/index.html', icon: 'internaldrive', frame: 'document' }]);
+  const view = { title: '观测存储', entry: 'view/index.html', icon: 'internaldrive', frame: 'document' };
+  assert.deepEqual(MANIFEST.contributes.views, [{ id: 'storage', ...view }, { id: 'side', ...view, in: ['side'] }]);
   assert.deepEqual(MANIFEST.contributes.settingsFloat, { view: 'storage' });
   assert.ok(MANIFEST.engines.coda >= 102);
   assert.equal(typeof main.activate, 'function');
