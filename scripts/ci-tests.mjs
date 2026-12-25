@@ -6,6 +6,7 @@ import { globSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
+import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import fileDurations from '../test/file-durations.mjs';
 
@@ -29,8 +30,11 @@ export const SLICES = {
   'test/plugins/composer/develop.test.mjs': 6, 'test/plugins/composer/deliver.test.mjs': 9, 'test/plugins/composer/develop-contract.test.mjs': 3,
   'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/composer/deliver-acceptance.test.mjs': 2, 'test/plugins/composer/develop-acceptance.test.mjs': 2,
   'test/plugins/codex/packaged-runtime.test.mjs': 3, 'test/plugins/codex/isolated-runtime.test.mjs': 2,
-  'test/scripts/check-plugin-runtime-sealed.test.mjs': 4, 'test/plugins/remote-browser/view-chrome.test.mjs': 2,
+  'test/scripts/check-plugin-runtime-sealed.test.mjs': 4,
 };
+// 对着真 Chrome 画面断言的文件：别的测试抢 CPU 时会等不到画面。每个分片至多一个，等这个分片别的都跑完再单独跑，装箱时按独占整台机器算。
+export const ALONE = /^test\/plugins\/remote-browser\/(.+-)?chrome\.test\.mjs$/;
+const AT_ONCE = 3; // 一个分片同时跑几个文件
 const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
 const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
 
@@ -43,12 +47,13 @@ export function shards(count, files = globSync(pattern).sort(), durations = JSON
     const n = Math.min(slices[file] ?? 1, count), whole = (totals[file] ?? DEFAULT_SECONDS) / n;
     return Array.from({ length: n }, (_, i) => {
       const slice = n > 1 ? `${i + 1}/${n}` : null;
-      return { file, slice, seconds: (durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS };
+      return { file, slice, seconds: ((durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS) * (ALONE.test(file) ? AT_ONCE : 1) };
     });
   }).sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   const bins = Array.from({ length: count }, () => ({ seconds: 0, pieces: [] }));
   for (const piece of pieces) {
-    const bin = bins.filter(b => !b.pieces.some(p => p.file === piece.file)).reduce((least, b) => b.seconds < least.seconds ? b : least);
+    const free = bins.filter(b => !b.pieces.some(p => p.file === piece.file || ALONE.test(p.file) && ALONE.test(piece.file)));
+    const bin = (free.length ? free : bins).reduce((least, b) => b.seconds < least.seconds ? b : least);
     bin.pieces.push(piece); bin.seconds += piece.seconds;
   }
   return bins;
@@ -116,10 +121,13 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
     process.env.CODA_TEST_SLICES = JSON.stringify(slices);
     // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
-    const events = run({ files: pieces.map(p => resolve(p.file)), concurrency: 3, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
-    events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
-    events.compose(new spec()).pipe(process.stdout);
-    events.compose(fileDurations).pipe(process.stdout);
+    const alone = pieces.filter(p => ALONE.test(p.file));
+    for (const batch of [pieces.filter(p => !alone.includes(p)), alone]) {
+      if (!batch.length) continue;
+      const events = run({ files: batch.map(p => resolve(p.file)), concurrency: AT_ONCE, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
+      events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
+      await Promise.all([new spec(), fileDurations].map(reporter => finished(events.compose(reporter).on('data', text => process.stdout.write(text)))));
+    }
   } else {
     const files = groups[group];
     if (!files?.length) throw new Error(`未知或空的测试组：${group}`);
