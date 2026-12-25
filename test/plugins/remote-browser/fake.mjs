@@ -2,7 +2,7 @@
 import { PassThrough } from 'node:stream';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
-import { decoder } from '../../../plugins/remote-browser/lib/wire.mjs';
+import { decoder, FRAME } from '../../../plugins/remote-browser/view/src/wire.mjs';
 
 export const tick = async (times = 20) => { for (let i = 0; i < times; i++) await new Promise(resolve => setImmediate(resolve)); };
 export const JPEG = Buffer.from('jpeg');
@@ -65,6 +65,7 @@ export function friendOf(who, { machine = '1', via } = {}) {
 
 // 照页面的用法经处理函数走一遍；`remote` 是被测的，`caller` 是发请求的设备。
 // 好友走给好友的入口，别人走机主的。`acks`：像真的页面那样，每显示一帧就确认。
+// 解码用页面的那一份：分几段来的画面收齐了才进 `read`。
 export function client(remote, caller = LOCAL, { acks = false, from = caller.friend || caller.delegatedFriend ? friend : undefined } = {}) {
   let last = Promise.resolve();
   const gone = new AbortController(), read = [];
@@ -75,7 +76,7 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
   const self = {
     ask, read, ended: false,
     events: type => read.filter(each => each.event?.type === type).map(each => each.event),
-    frames: () => read.filter(each => each.type === 2),
+    frames: () => read.filter(each => each.type === FRAME),
     async connect(viewport = VIEWPORT, { quality, zone, auto, page } = {}) {
       const answer = await ask('/connect', { viewport, quality, zone, auto, page });
       self.session = answer.body.session;
@@ -86,8 +87,9 @@ export function client(remote, caller = LOCAL, { acks = false, from = caller.fri
       if (!answer.response.ok) return answer;
       const take = decoder();
       (async () => { for await (const chunk of answer.response.body) {
-        const came = take(chunk), shown = came.findLast(each => each.type === 2);
-        read.push(...came);
+        const came = take(chunk), shown = came.findLast(each => each.type === FRAME);
+        for (const each of came) if (each.jpeg) each.jpeg = Buffer.from(await each.jpeg.arrayBuffer());
+        read.push(...came.filter(each => each.type !== FRAME || each.jpeg));
         if (acks && shown) self.ack(shown.number, { trip: 1 });
       } self.ended = true; })().catch(() => { self.ended = true; });
       await tick();

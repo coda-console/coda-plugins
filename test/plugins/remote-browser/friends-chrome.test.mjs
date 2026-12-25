@@ -110,10 +110,11 @@ test('界面：好友操作后画面跟着变、量得出快慢；画面流开�
   await theirs.titled('没按');
   const drawn = () => theirs.run('document.getElementById("picture").toDataURL()');
   for (let i = 1; i <= 3; i++) {
+    await theirs.mark();
     const before = await drawn();
     await theirs.inPage(100, 100);
     await theirs.titled(`按了${i}`);
-    await until('画面变了', async () => await drawn() !== before);
+    await until(`第 ${i} 次点击后画面变了`, async () => await drawn() !== before, undefined, theirs.tells);
   }
   // 要有画面带回的输入序号才量得出。
   await theirs.until('操作到画面', '/^\\d+ 毫秒$/.test(document.getElementById("delay").textContent) && !document.getElementById("latency").hidden');

@@ -85,6 +85,20 @@ test('连上：回答会话与标签页，画面流先给现状与一张清晰�
   assert.equal((await page.view()).body.error.code, 'view_open');
 });
 
+test('一张大图分几段送来：收齐才算一帧', async t => {
+  const image = Buffer.from(Array.from({ length: 50_000 }, (_, i) => i % 251));
+  const { page } = await opened(t, { blank: true, answers: { 'Page.captureScreenshot': { data: image.toString('base64') } } });
+  t.mock.timers.tick(300);
+  await tick();
+  // 还不知道线路快慢：一次一段，确认了上一段才发下一段。
+  for (const number of [1, 2]) {
+    assert.deepEqual(page.frames().map(each => each.jpeg.length), []);
+    await page.ack(number);
+    await tick();
+  }
+  assert.deepEqual(page.frames().map(each => [each.number, Buffer.compare(each.jpeg, image)]), [[3, 0]]);
+});
+
 test('时区：打开浏览器时用这台设备的；没带或不认识的用机器自己的；开着时不为它重开', async t => {
   const { remote, chromes } = setup(t);
   for (const [given, used] of [['Asia/Shanghai', 'Asia/Shanghai'], ['asia/tokyo', 'Asia/Tokyo'], [undefined, undefined], ['Asia/Nowhere', undefined], ['+08:00', undefined], ['../etc/passwd', undefined], [8, undefined]]) {

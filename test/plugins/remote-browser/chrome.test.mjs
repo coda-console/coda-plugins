@@ -12,6 +12,7 @@ import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { load } from '../../helpers/lifecycle.mjs';
 import { client, LOCAL, PHONE, VIEWPORT } from './fake.mjs';
+import { controlled, until as wait } from './stage.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const candidates = process.platform === 'darwin' ? [MAC].filter(file => existsSync(file)) : located(CANDIDATES);
@@ -102,10 +103,7 @@ const coda = {
   },
 };
 const remote = { handle: (...given) => service(...given) };
-const until = async (what, find, ms = 4000) => {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) { const found = await find(); if (found) return found; }
-  throw new Error(`没有等到：${what}`);
-};
+const until = (what, find, ms = 4000, why) => wait(what, find, ms, why);
 const size = jpeg => { for (let i = 2; i < jpeg.length; i += 2 + jpeg.readUInt16BE(i + 2)) if ([192, 193, 194].includes(jpeg[i + 1])) return [jpeg.readUInt16BE(i + 7), jpeg.readUInt16BE(i + 5)]; };
 const tapAt = async (page, x, y) => { await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y }] }, { type: 'touch', phase: 'end', points: [] }]); };
 const tap = (page, top) => tapAt(page, 60, top + 20);
@@ -158,12 +156,15 @@ test('画面：停着时给两倍像素的清晰图，滚动时出流，停下�
   const full = each => each.still && size(each.jpeg)[0] === 780, still = await until('清晰图', () => page.frames().findLast(full));
   assert.deepEqual(size(still.jpeg), [780, 1688]);
   assert.ok(page.frames().every(each => Math.abs(size(each.jpeg)[1] / size(each.jpeg)[0] - 844 / 390) < 0.01), '没有只画了一截的');
-  const from = page.read.length, started = Date.now();
-  for (let i = 0; i <= 30; i++) {
-    await page.input([{ type: 'touch', phase: i === 0 ? 'start' : i === 30 ? 'end' : 'move', points: i === 30 ? [] : [{ id: 0, x: 200, y: 700 - i * 15 }] }]);
+  const from = page.read.length, started = Date.now(), first = page.seq;
+  for (let i = 0; i < 30; i++) {
+    await page.input([{ type: 'touch', phase: i === 0 ? 'start' : 'move', points: [{ id: 0, x: 200, y: 700 - i * 15 }] }]);
     await sleep(16);
   }
-  const cast = () => page.read.slice(from).filter(each => each.type === 2 && !each.still);
+  const came = () => page.read.slice(from).filter(each => each.type === 2), cast = () => came().filter(each => !each.still);
+  // Chrome 做完、画面送到都要时间：手指还按着，等到了再抬。
+  await until('滚动时的两帧', () => cast().length >= 2, undefined, async () => `这次手势发了 ${page.seq - first} 批；客户端收齐 ${came().length} 帧：${came().map(each => `${each.number}${each.still ? '静止' : ''}`).join('、') || '没有'}\n${await controlled(started)}`);
+  await page.input([{ type: 'touch', phase: 'end', points: [] }]);
   assert.ok(cast().length >= 2, `只有 ${cast().length} 帧`);
   assert.deepEqual(size(cast().at(-1).jpeg), [390, 844]);
   t.diagnostic(`滚动 ${Date.now() - started} 毫秒出 ${cast().length} 帧，单帧约 ${Math.round(cast().at(-1).jpeg.length / 1024)} KB；清晰图 ${Math.round(still.jpeg.length / 1024)} KB`);

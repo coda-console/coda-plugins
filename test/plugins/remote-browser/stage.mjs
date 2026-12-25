@@ -13,15 +13,44 @@ import { load } from '../../helpers/lifecycle.mjs';
 import { Cdp } from '../../../plugins/remote-browser/lib/cdp.mjs';
 import { CANDIDATES, located } from '../../../plugins/remote-browser/lib/launch.mjs';
 import { friend } from '../../../plugins/remote-browser/lib/remote.mjs';
+import { RESOURCE } from '../../../plugins/remote-browser/lib/resource.mjs';
 import { friendOf } from './fake.mjs';
 
 const MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 export const candidates = process.platform === 'darwin' ? [MAC].filter(file => existsSync(file)) : located(CANDIDATES);
 export const skip = candidates.length ? false : '这台机器没有装 Chrome 或 Chromium';
 export { sleep };
-export const until = async (what, find, ms = 6000) => {
+// `why()`：等不到时才问，说出卡在哪。
+export const until = async (what, find, ms = 6000, why) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) { const found = await find(); if (found) return found; }
-  throw new Error(`没有等到：${what}`);
+  throw new Error(`没有等到：${what}${why ? `\n${await why()}` : ''}`);
+};
+
+// 受控端与 Chrome 之间的命令和事件照样转交，顺手记下 `controlled` 要说的：哪一页在出画面流、Chrome 给过的每一帧、导航的结果。
+const { send } = Cdp.prototype;
+let watched = null;
+Cdp.prototype.send = function (method, params, session, ...rest) {
+  if (method === 'Page.startScreencast') {
+    watched = { cdp: this, session };
+    if (!this.given) {
+      const { onEvent } = this, given = this.given = [];
+      this.onEvent = (name, event, from) => { if (name === 'Page.screencastFrame') given.push({ at: Date.now(), from }); onEvent(name, event, from); };
+    }
+  }
+  const answer = send.call(this, method, params, session, ...rest);
+  if (method === 'Page.navigate') {
+    const visit = this.visit = { url: params.url, how: '还没应答' };
+    answer.then(({ errorText }) => { visit.how = errorText ?? '成了'; }, error => { visit.how = error.message; });
+  }
+  return answer;
+};
+// 受控页现在什么样。`since`：从什么时候起的画面流才数。
+export const controlled = async (since = 0) => {
+  if (!watched) return '受控页：还没开过画面流';
+  const { cdp, session } = watched, { visit, given } = cdp;
+  const now = await cdp.send('Runtime.evaluate', { expression: '`${location.href}，标题「${document.title}」，${document.readyState}，scrollY ${scrollY}`', returnByValue: true }, session, { timeout: 2000 })
+    .then(({ result }) => result.value, error => error.message);
+  return `Chrome 给了受控端 ${given.filter(({ at, from }) => from === session && at >= since).length} 帧画面流；受控页：${now}；最近一次导航：${visit ? `${visit.url} ${visit.how}` : '没有'}`;
 };
 
 const VIEW = new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url);
@@ -41,6 +70,30 @@ const bridge = platform => `<script>(() => {
   }, 50); };
   for (const name of ['focusin', 'focusout']) document.addEventListener(name, follow, true);
   new MutationObserver(follow).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['inputmode'] });
+})()</script>`;
+
+// 界面经手的事按先后记在 `window.seen`：做了什么、发了哪批输入，每一帧到了、收齐了、解开了、画了。接在界面脚本后面跑。
+const WATCH = `<script>(() => {
+  const seen = window.seen = [], numbers = new WeakMap(), decode = createImageBitmap, { act } = __link_mjs.Link.prototype;
+  const note = what => seen.push(Math.round(performance.now()) + ' ' + what);
+  const before = ({ prototype }, name, run) => { const real = prototype[name]; prototype[name] = function (...given) { run(...given); return real.apply(this, given); }; };
+  before(__meter_mjs.Meter, 'sent', seq => note('发输入' + seq));
+  before(__receipts_mjs.Receipts, 'got', number => note('到' + number));
+  before(__picture_mjs.Latest, 'push', ({ number, input, jpeg }) => { numbers.set(jpeg, number); note('齐' + number + (input ? '（见到输入' + input + '）' : '')); });
+  const { prototype } = CanvasRenderingContext2D, { drawImage } = prototype;
+  prototype.drawImage = function (image, ...given) {
+    try { drawImage.call(this, image, ...given); note('画' + numbers.get(image)); } catch (error) { note('没画成' + numbers.get(image) + '：' + error.message); throw error; }
+  };
+  window.createImageBitmap = async jpeg => {
+    const number = numbers.get(jpeg);
+    try { const image = await decode(jpeg); numbers.set(image, number); note('解' + number); return image; } catch (error) { note('解不开' + number + '：' + error.message); throw error; }
+  };
+  __link_mjs.Link.prototype.act = function (body) {
+    const done = act.call(this, body);
+    note(body.action + ' 发出');
+    done.then(() => note(body.action + ' 答了'), error => note(body.action + ' 没成：' + error.message));
+    return done;
+  };
 })()</script>`;
 
 const alive = child => child.exitCode === null && child.signalCode === null;
@@ -71,11 +124,12 @@ export async function open(options) {
 async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo) {
   const remove = path => undo.push(() => rmSync(path, { recursive: true, force: true, maxRetries: 5 }));
   const dir = mkdtempSync(join(tmpdir(), 'remote-browser-view-')), snapName = `coda-${basename(dir)}`, children = [], leftovers = [];
+  let problem;
   remove(dir);
   remove(join(homedir(), 'snap/chromium/common', snapName));
   let plugin, service, incoming, ended, offline = false, closing = false, barrier = null, server;
   const coda = {
-    views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async () => {},
+    views: { register() {} }, plugin: { state: dir }, settings: { get: async () => ({}), onChange: () => ({ dispose() {} }) }, put: async (record, { spec }) => { if (record.kind === RESOURCE) problem = spec.resources[0].error; },
     serve: async (id, handler) => { service = handler; }, stream: async (kind, name, handler, more) => { incoming = handler; ({ ended } = more); },
     async spawn(command, args, { env } = {}) {
       if (closing) throw new Error('联调台在关');
@@ -89,6 +143,8 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
         // 按进程退出算：Mac 版 Chrome 带起的更新程序会一直拿着错误输出，等不到它关。
         exited: new Promise((resolve, reject) => { child.once('exit', (code, signal) => { child.stderr.unref(); resolve({ code, signal }); }); child.once('error', reject); }) };
       if (starting) await barrier;
+      child.said = '';
+      child.stderr.on('data', chunk => { child.said = (child.said + chunk).slice(-1000); });
       return started;
     },
   };
@@ -114,7 +170,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
     const view = url.pathname.match(/^\/as\/([^/]+)\/view$/);
     if (view) {
       const html = readFileSync(VIEW, 'utf8').replace('coda-view://service/page', `/as/${view[1]}/service/page`);
-      return response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html.replace('<head>', () => `<head>${inject(url.searchParams.get('platform'))}`));
+      return response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html.replace('<head>', () => `<head>${inject(url.searchParams.get('platform'))}`) + WATCH);
     }
     if (url.pathname === '/slow.png') return void setTimeout(() => response.writeHead(404).end(), 1500);
     if (url.pathname === '/file.zip') return response.writeHead(200, { 'content-type': 'application/zip' }).end('PK');
@@ -127,7 +183,11 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
   undo.push(async () => { closing = true; await plugin?.stop(); await exited('浏览器进程都退出', children, dir); });
   plugin = await load(main, coda, { platform: 'linux', candidates, snapName });
   // 启动时的检查会真的开一次浏览器，等它关了再开始。
-  await until('启动时的检查', () => children.length && !children.some(alive) && existsSync(join(dir, 'browsers.json')), starts);
+  const tried = join(dir, 'browsers.json');
+  await until('启动时的检查', () => children.length && !children.some(alive) && existsSync(tried), starts, () => [
+    `起过 ${children.length} 个进程，${children.filter(alive).length} 个没退；browsers.json：${existsSync(tried) ? readFileSync(tried, 'utf8') : '没写'}；检查报的错：${problem ?? '没有'}；能试的浏览器：${candidates.join('、')}`,
+    ...children.map(child => `PID ${child.pid}，${alive(child) ? '没退' : `退出 ${child.exitCode ?? child.signalCode}`}：${child.spawnargs.join(' ')}\n  错误输出末尾：${child.said.trim() || '没有'}`),
+  ].join('\n'));
 
   const profile = mkdtempSync(join(tmpdir(), 'remote-browser-user-'));
   remove(profile);
@@ -152,6 +212,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
     async view({ platform = 'ios', as = 'local', width = 402, height = 740, dark = false, before } = {}) {
       const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' }), { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       const ask = (method, params = {}) => cdp.send(method, params, sessionId);
+      let since = 0;
       const self = {
         ask,
         async run(expression) {
@@ -159,7 +220,12 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
           if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
           return result.value;
         },
-        until: (what, expression, ms) => until(what, () => self.run(expression), ms),
+        until: (what, expression, ms) => until(what, () => self.run(expression), ms, self.tells),
+        // 等不到时说的：界面上看得到什么、经手过什么，受控页什么样。
+        tells: async () => `${await self.run(`(() => { const [picture, over, toast] = ['picture', 'over', 'toast'].map(id => document.getElementById(id));
+          return '界面：' + picture.ariaLabel + '，画布 ' + picture.width + '×' + picture.height + '，遮罩「' + (over.hidden ? '' : over.textContent) + '」，提示「' + toast.textContent + '」；到 ' + Math.round(performance.now()) + ' 毫秒经手：' + (seen.join('，') || '没有'); })()`)}\n${await controlled(since)}`,
+        // `tells` 从这一刻说起。
+        mark() { since = Date.now(); return self.run('seen.length = 0'); },
         size: (width, height) => ask('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: platform === 'ios' }),
         look: dark => ask('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] }),
         async shot() { return Buffer.from((await ask('Page.captureScreenshot', { format: 'png' })).data, 'base64'); },
@@ -190,6 +256,7 @@ async function start({ pages, port = 0, inject = bridge, starts = 20_000 }, undo
         },
         async goto(path) {
           await self.press('#where');
+          await self.mark();
           await self.run(`(() => { document.getElementById('url').value = ${JSON.stringify(`${base}${path}`)}; document.getElementById('address').requestSubmit(); })()`);
         },
         titled: (title, ms) => self.until(`标题「${title}」`, `document.getElementById('picture').ariaLabel === ${JSON.stringify(`网页画面：${title}`)}`, ms),

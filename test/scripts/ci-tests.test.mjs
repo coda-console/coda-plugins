@@ -4,7 +4,7 @@ import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ALONE, changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, alone, changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
 
 test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agent 净室门禁', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -32,18 +32,26 @@ test('矩阵列出每一组，选错组不能误报通过', () => {
 test('CI 分片合起来不重不漏地覆盖 npm test 的全部文件和切片', () => {
   const listed = JSON.parse(/shard: (\[[\d, ]+\])/.exec(readFileSync('.github/workflows/ci.yml', 'utf8'))[1]), count = listed.length;
   assert.deepEqual(listed, Array.from({ length: count }, (_, i) => i + 1), '矩阵里的分片编号恰好是 1 到 N');
-  for (const n of [1, 3, count]) {
+  // 单独跑的有 4 份，分片比它少就做不到每个分片至多一个。
+  for (const n of [1, 4, count]) {
     const bins = shards(n), pieces = bins.flatMap(bin => bin.pieces);
     assert.equal(bins.length, n);
     const expected = globSync(pattern).flatMap(file => { const k = Math.min(SLICES[file] ?? 1, n); return Array.from({ length: k }, (_, i) => `${file}#${k > 1 ? `${i + 1}/${k}` : null}`); });
     assert.deepEqual(pieces.map(p => `${p.file}#${p.slice}`).sort(), expected.sort());
     for (const bin of bins) assert.equal(new Set(bin.pieces.map(p => p.file)).size, bin.pieces.length, '同一文件的两份不能进同一分片');
-    if (n > 1) for (const bin of bins) assert.ok(bin.pieces.filter(p => ALONE.test(p.file)).length <= 1, '真 Chrome 的文件每个分片至多一个');
+    if (n > 1) for (const bin of bins) assert.ok(bin.pieces.filter(alone).length <= 1, '单独跑的每个分片至多一个');
     assert.ok(bins.some(bin => needs(bin).agy));
   }
   const files = globSync(pattern);
   assert.ok(files.some(file => ALONE.test(file)));
   for (const file of [...Object.keys(SLICES), ...Object.keys(JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')))].map(name => name.replace(/#.*$/, ''))) assert.ok(files.includes(file), `${file} 已经不在了`);
+});
+
+test('codex 隔离运行时的第 2 份单独成批，不和真 Chrome 的文件进同一分片；第 1 份照常并行', () => {
+  const file = 'test/plugins/codex/isolated-runtime.test.mjs';
+  const bins = shards(12), bin = bins.find(({ pieces }) => pieces.some(p => p.file === file && p.slice === '2/2'));
+  assert.deepEqual(bin.pieces.filter(alone).map(p => `${p.file}#${p.slice}`), [`${file}#2/2`]);
+  assert.ok(!bins.flatMap(b => b.pieces).filter(p => p.file === file && p.slice === '1/2').some(alone));
 });
 
 test('切开的文件：每个用例恰好在一份里跑，跳过的也算；没点名的文件照常全跑', t => {
