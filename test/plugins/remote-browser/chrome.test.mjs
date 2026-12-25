@@ -111,8 +111,10 @@ const phone = async (path = '/', viewport = VIEWPORT, zone) => {
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   await page.view();
   if (path) {
+    // 上一条用例可能就停在同一个网址：看到这次载入开始、又结束，才算换好了。
+    const from = page.events('page').length;
     await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}${path}` });
-    await until('载入', () => page.events('page').at(-1)?.url.endsWith(path) && page.events('page').at(-1).loading === false);
+    await until('载入', () => { const now = page.events('page').slice(from); return now.some(each => each.loading) && now.at(-1).url.endsWith(path) && !now.at(-1).loading; });
     await sleep(300);
   }
   return page;
