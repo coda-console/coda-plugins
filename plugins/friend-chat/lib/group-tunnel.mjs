@@ -9,7 +9,8 @@
 //   `{ ok: true, sha256, size, offset? }` 再流式写从 offset 起的正文；请求超过 1 KiB 或带多余内容的，读到写半边结束后回
 //   invalid_request（超过 8 KiB 直接强拆）。旧版不认 offset，回的头里没有它，正文从 0 起；
 // - 单聊：context 是单聊会话 ID，一跳直连，不经中继。每位此刻可对话的好友有一个 AbortController，不再可对话即 abort，进出两向的单聊取件都立即断开；
-//   放行判断只在 `directFile` 一处，不放行的一律答 not_found。旧版端点不认单聊，拨过去是 denied。
+//   放行判断只在 `directFile` 一处，不放行的一律答 not_found。旧版端点不认单聊，拨过去是 denied；
+// - 撤回：每次应答之前先等 `reclaim(context, sha256)` 把已生效的撤回落到附件存储上，没做成就断开、不给；正在传的由 `cutFile` 按（对话, 摘要）断开。
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { isAuthor } from '@coda-console/protocol/accord';
@@ -25,11 +26,12 @@ const ENDPOINT = { plugin: PLUGIN, name: ATTACHMENT };
 /**
  * `coda`：插件宿主；`snapshot(group)`：本机此刻对这个群的路由视图 `{ selfAuthor, selfMachine, friends, blocked, groupState }`
  * （见 group-routing.mjs 的 buildGroupGraph），本机还没绑个人身份给 null；`direct()`：现读的此刻可对话的好友（group-accord.mjs 的
- * directPeers）；`attachments`：attachments.mjs 的存储；`setTimer`、`clearTimer`：取件停滞的定时器。
+ * directPeers）；`attachments`：attachments.mjs 的存储；`reclaim(context, sha256)`：收回这个对话里撤回了的附件，要给的这份还收不回就抛出；`setTimer`、`clearTimer`：取件停滞的定时器。
  */
-export function createGroupTunnels(coda, { snapshot, direct, attachments, setTimer = setTimeout, clearTimer = clearTimeout }) {
+export function createGroupTunnels(coda, { snapshot, direct, attachments, reclaim, setTimer = setTimeout, clearTimer = clearTimeout }) {
   // terms：在籍的群 → 本人任期与它的控制器；directs：此刻可对话的好友的单聊会话 ID → 控制器。
-  const terms = new Map(), directs = new Map();
+  // serving：正在应答的 { context, sha256, ctrl }。
+  const terms = new Map(), directs = new Map(), serving = new Set();
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const pinned = (graph, node) => isAuthor(node?.author) && graph.nodes.get(node.author)?.machine === node.machine;
 
@@ -63,17 +65,24 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
   }
 
   // 单聊放行，缺一不可：对端就是这段单聊的那位好友、此刻仍可对话，且这个摘要是本机在这段单聊里发出过的；否则给 null。
-  async function directFile({ author, context }, ctrl, sha256) {
+  async function directFile({ author, context }, ctrl, one) {
     if ((await direct()).get(context)?.author !== author) return null;
     // 刚变得可对话、控制器还没装上：断开让对方稍后再来，不误答没有。
     if (!ctrl) throw new Error('这段单聊还没就绪');
-    return attachments.openShared({ conv: context, sha256 });
+    return share({ conv: context }, one);
+  }
+  // 先收回再登记、再打开：之后才生效的撤回，要么已经让它打不开，要么由 cutFile 断开它。
+  async function share(where, one) {
+    await reclaim(one.context, one.sha256);
+    serving.add(one);
+    return attachments.openShared({ ...where, sha256: one.sha256 });
   }
 
   async function handle(peer, stream, { signal }) {
     const dm = isDmId(peer.context), term = terms.get(peer.context), ctrl = dm ? directs.get(peer.context) : term?.ctrl;
     if (!dm && !term) { stream.destroy(); return; }
-    const cut = ctrl ? AbortSignal.any([ctrl.signal, signal]) : signal, destroy = () => stream.destroy();
+    const one = { context: peer.context, sha256: null, ctrl: new AbortController() };
+    const cut = AbortSignal.any([...(ctrl ? [ctrl.signal] : []), signal, one.ctrl.signal]), destroy = () => stream.destroy();
     cut.addEventListener('abort', destroy, { once: true });
     if (cut.aborted) destroy();
     try {
@@ -94,7 +103,8 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
         stream.end(`${JSON.stringify({ ok: false, code: 'invalid_request', message: '请求不合法' })}\n`);
         return;
       }
-      const file = dm ? await directFile(peer, ctrl, request.sha256) : await attachments.openShared({ group: peer.context, termHash: term.termHash, sha256: request.sha256 });
+      one.sha256 = request.sha256;
+      const file = dm ? await directFile(peer, ctrl, one) : await share({ group: peer.context, termHash: term.termHash }, one);
       if (!file) {
         stream.end(`${JSON.stringify({ ok: false, code: 'not_found', message: dm ? '附件不存在' : '附件不存在或未授权给本群' })}\n`);
         return;
@@ -103,7 +113,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
       const start = offset > file.size ? 0 : offset;
       stream.write(`${JSON.stringify({ ok: true, sha256: file.sha256, size: file.size, ...(start ? { offset: start } : {}) })}\n`);
       await pipeline(file.createReadStream({ start }), stream, { signal: cut });
-    } catch { stream.destroy(); } finally { cut.removeEventListener('abort', destroy); }
+    } catch { stream.destroy(); } finally { serving.delete(one); cut.removeEventListener('abort', destroy); }
   }
 
   // 开好的流交出去之后仍归 `cut` 管：触发即销毁。
@@ -252,6 +262,8 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, setTim
       for (const [conv, ctrl] of directs) if (!wanted.has(conv)) { ctrl.abort(); directs.delete(conv); }
       for (const conv of wanted) if (!directs.has(conv)) directs.set(conv, new AbortController());
     },
+    /** 断开正在对外给的附件 `sha256`，只断对话 `context` 里的。 */
+    cutFile(context, sha256) { for (const one of serving) if (one.context === context && one.sha256 === sha256) one.ctrl.abort(); },
     openGroupTunnel,
     pullGroupAttachment,
     pullDirectAttachment,

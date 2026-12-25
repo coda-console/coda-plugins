@@ -61,7 +61,7 @@ function accordOf(net, { root, certificate = ACTIVE, friends = [], pageSize = 20
       assert.deepEqual([ref, operation], [{ kind: ACCORD, id: 'local' }, 'records']);
       accord.queries.push(structuredClone(input));
       // 与真实宿主同序：version 降序，再按 author、id 升序。
-      const rows = net.ledger.filter(record => record.kind === input.kind && visible(record))
+      const rows = net.ledger.filter(record => record.kind === input.kind && (!input.author || record.author === input.author) && (!input.id || record.id === input.id) && visible(record))
         .sort((a, b) => b.version - a.version || (a.author < b.author ? -1 : a.author > b.author ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const from = Number(input.cursor ?? 0), page = rows.slice(from, from + accord.pageSize), more = from + accord.pageSize < rows.length;
       return { records: structuredClone(page), truncated: more, ...(more ? { nextCursor: String(from + accord.pageSize) } : {}) };

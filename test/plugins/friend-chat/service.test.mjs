@@ -418,9 +418,9 @@ test('其他插件调 read、post、draft 一律 forbidden；本机客户端（�
   assert.equal((await alice.session(B)).status.head, '1');
 });
 
-test('post：replyTo 与非空 mentions 明确 unsupported，不发布', async t => {
+test('post：单聊的非空 mentions 是 unsupported，引用不存在的消息是 invalid_input，都不发布', async t => {
   const { alice } = await pair(t);
-  await rejects(alice.post(B, { text: 'x', replyTo: `${B}/m1` }), 'unsupported');
+  await rejects(alice.post(B, { text: 'x', replyTo: `${B}/m1` }), 'invalid_input');
   await rejects(alice.post(B, { text: 'x', mentions: [B] }), 'unsupported');
   assert.equal(alice.accord.calls.length, 0);
   assert.equal((await alice.post(B, { text: '空提及照发', mentions: [] })).message.cursor, '1');

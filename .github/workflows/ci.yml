@@ -40,7 +40,10 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
+      # 好友对话的混用测试从 git 历史里取旧版插件的真实模块（test/plugins/friend-chat/old-modules.mjs），会排到哪个分片不固定，每个分片都取完整历史。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24

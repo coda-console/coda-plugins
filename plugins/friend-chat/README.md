@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字、图片、视频、文件与语音，好友发来的附件自动取回。消息是 `coda/accord@1` 签名的记录，插件把它们投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.9.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.10.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -10,11 +10,11 @@
 - **只做对话**：好友关系、邀请、互认、身份与证书都归 Coda 的 Accord 和「好友」插件，本插件只读 `coda/accord@1` 的本机记录（`status.certificate`、`status.friends`），从不改它们。
 - **只认个人身份**：本机必须以个人根钥匙签名（`status.certificate.root`，且 `spec.author` 就是它），对方也必须是绑了个人身份的好友（好友表里同一公钥至少一条通道已互认、无冲突、`certified: true`）。机器钥匙裸绑、未互认或通道冲突的好友不建会话，他们发来的消息也不收。只有本机此刻能签名（证书在有效期内）时才收新记录，且只收此刻可对话的好友的（本人另一台设备发的也要对方此刻可对话）；失格或证书失效期间晚到的记录不入库、不推进 `head`，也不会为没有历史的对端建会话，等恢复后的同步再收。
 - **单聊会话**：两个公钥之间一个会话，ID 是 `dm:` 加两把公钥排序后 SHA-256 的前 32 位十六进制，对称、确定，不含通道。会话记录的 key 是 `<本机个人身份>:<对方公钥>`，`spec.container` 是本机个人身份，名字和头像都由公钥推出（与「好友」页同一套算法）。
-- **能发什么**：文字、引用，以及用 `upload` 引用本机上传的图片、视频、文件、语音（见「发附件」）。别的片段，或带 `replyTo`、非空 `mentions`，`post` 回 `unsupported`（`effects: none`），不静默丢掉。好友发来的附件读得到、自动取回，见「收到的附件」。
+- **能发什么**：文字、引用，以及用 `upload` 引用本机上传的图片、视频、文件、语音（见「发附件」）。别的片段 `post` 回 `unsupported`（`effects: none`），不静默丢掉。还能引用回复、@ 群成员、撤回自己的消息、用表情回应，见「引用、@、撤回、回应」。好友发来的附件读得到、自动取回，见「收到的附件」。
 
 ## 引用片段（@ 到的东西）
 
-消息片段 `reference`（格式见 `coda/session@1`，协议包 6.95.0）说明 @ 的是哪一样，**本身不给任何权限**。
+消息片段 `reference`（格式见 `coda/session@1`）说明 @ 的是哪一样，**本身不给任何权限**。
 
 - **发**：`post` 的 `parts` 是按先后排好的文字与引用，写进签名消息。带引用时输入的 `text` 必须等于各段依次接起来的结果，引用写成 `@<title> · <machine>`（如 `@远程浏览器 · dickda1`，不含种类名）。对不上，或有不合格的引用（多余键、超长、写法不对），整条回 `invalid_input`，什么都不发。
 - **收**：合格的保留；不合格的丢掉，整条消息照收。原本带引用的消息，剩下的片段与 `text` 对不上时，`parts` 只给一段完整的 `text`。
@@ -22,6 +22,31 @@
 - **群**：只能当提到。带 `target` 的引用发送回 `unsupported`。收到的引用先按完整格式校验，合格的去掉 `target`，不合格的丢掉；剩下的片段与 `text` 对不上时只给文字。
 - **Agent 代发**（`friend-chat-send`）只有文字。
 - **新旧混用**：旧插件发给新插件照常；新插件发给旧插件，对方看到那行文字。旧插件带引用发送回 `unsupported`。私聊与群里存的都是原件，升级后按新版重新解释：群里读得到原件带的引用（只当提到）；私聊里 0.6.x 收下时只存了文字的旧消息，升级后下一次同步从 Accord 账本补回原件，引用随之出现，补不回来的仍只有文字（见「本机投影」）。
+
+## 引用、@、撤回、回应（`lib/interactions.mjs`）
+
+单聊、群聊共用一份解释：签名原件照旧只追加，读的时候才算出每条消息现在的样子，所以往前翻、往后翻、旧 App 来读，都读不到已撤回的内容。
+
+- **声明**：`read` 的 `accept` 含 `"interactions"` 时，此刻能发的会话答 `interactions: { reply: true, recall: true, reactions: ["👍","❤️","😂","😮","😢","🙏"] }`，群聊另有 `mention: true`；此刻不能发的（退群、不再是好友、换了身份、证书失效）答空的 `interactions: {}`，与不认得它的旧版（不答）分得清。没要就不答，消息上也不带 `quote`、`recalled`、`reactions`。
+- **引用**：`post` 带 `replyTo`（可与文字、附件同时给），被回复的人算作被提及（回复自己的不算）。读出来带 `quote`：原消息的一行预览，至多 200 字；原消息撤回了只写 `recalled`，找不到就不给。
+- **@ 成员**：非空 `mentions` 只在群里收，单聊回 `unsupported`；只留此刻在籍的，去掉自己。
+- **撤回**：`post` 带 `about: { message, change: "recall" }`，`text` 为空串。只能撤自己发的，不限时间；重复撤给第一次的那条。撤回后原位是「消息已撤回」，不带片段、引用、提及与回应，之后的回应和引用也带不出原内容。
+- **回应**：`about: { message, change: "reaction", value, remove? }`，只收上面六个表情。同一个人对同一条、同一个表情以他自己最新的一次为准。
+- **拒绝**：目标不在、不是自己的（撤回）、已撤回（回应、引用）回 `invalid_input`；`about` 带了别的内容也是。都是 `effects: none`。
+- **签名**：单聊的撤回、回应是 `type` 为 `recall`、`reaction` 的事件，写 `target`；群聊仍是 `text` 事件，带 `about`。两种都另带一行给旧版看的文字，不含原消息的内容。改动先到、原消息后到时先存着，原消息到了再生效；冒名撤回等无效的改动不显示、不推进 `head`。
+- **对方是旧版**（0.8.0、0.9.0）：引用显示成普通消息，@ 是文字；撤回、回应各多一行「撤回了一条消息」「回应了 👍」，**原消息还在**。对方升级后，已经收下的自动生效，不用重发。群里中间隔着旧版的人，照样转得到。
+
+### 撤回带附件的消息
+
+该收回哪些，只从已生效的撤回现推（`withdrawn`），不另记清单：范围是被撤回的消息里写着的摘要（含预览图），减去这段对话里还有别的有效消息用着的。
+
+- **撤回的一方**：撤回一入库就不再向这段对话的任何人提供，正在传的立刻断开（对方得到 `interrupted`，不是完整文件），该断的全断了再删掉自己这份副本。用户原来的文件不动。
+- **收到撤回的一方**：没取的不再取，正在取的停下、半份删掉，已取回的删掉。凭旧地址取，答 `404`。
+- **留着的**：收回的只是「这段对话里的这一种用途」（我发的、我收的分开算），没有任何用途了才删正文。同一份内容在别的有效消息、别的对话里用着，对方也发过，或正在作为新附件发出，都留着、照常能取。没有消息写着的附件（群聊页面分享的、以前留下的）不动；但同一份内容若又写在被撤回的消息里，就一起收回。
+- **断在半路**：每次入库后、启动时、取件结束时、对外给之前都会核对一遍，中途退出或删除出错，下次接着做，重复做无害。没收回成之前也不对外给；一份删不掉不影响别的断开和删除，出错的一分钟后再试。
+- **单聊先读完账本再删**：每次启动后，这段单聊的 Accord 账本没有读完并入库之前（关着「在这台上显示好友对话」、本机暂时不能签名、入账失败），撤回了的只断开、不提供，不删；读完了接着删。免得误删上次重新发出、还没入库的同一份。
+- **收不回的**：对方另存到别处的；对方是 0.8.0、0.9.0 时已经取回的（之后再来取一样被拒）；已经给出去的 @ 分享授权（在原来的地方管理）。对方离线或关着「在这台上显示好友对话」时，等它下次收到撤回才删。
+- **单聊在另一台电脑上撤回**：附件由发出它的那台电脑提供。它关着「在这台上显示好友对话」时收不到撤回，要等它重新打开才停止提供、删掉。
 
 ## 本机开关：`friend-chat.provideSessions`
 
@@ -81,7 +106,7 @@
 
 - **群 ID**：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 JSON `{ author, machine, nonce }`) 的前 32 位 hex，`nonce` 是 16～64 位小写 hex；不依赖任何事件，创建前就能算出。
 - **资格事件**（`create`、`admit`、`join`、`leave`）：种类 `friend-chat/group-event`，记录 ID `<群 ID>/m/<seq>`，记录体 `{ v: 1, group, seq, prevHash, type, sentAt, … }`。每个作者一条只含资格事件、从 1 起连续的自签链，`prevHash` 是本人上一条资格事件签名原件（`author/kind/id/version/body/sig/cert`）规范化 JSON 的 SHA-256。`create` 带 `nonce`、`title`；`admit` 带 `invitee`、`inviteeMachine`、`afterLeaveHash`；`join` 带 `admitHash`；`leave` 带 `lastEventSeq`。
-- **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），提到了东西时另带 `parts`（与私聊消息相同、有先后的片段，引用不带 `target`），`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
+- **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），提到了东西时另带 `parts`（与私聊消息相同、有先后的片段，引用不带 `target`），可带 `replyTo`、`mentions`、`attachments`，撤回与回应带 `about`，`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
 - **加好友事件**（`friend-request`、`friend-invite`）：同为内容事件（同样的记录 ID、`termHash`、去重与退群封存），但不是聊天内容，不进会话消息、`localSeq` 与未读，只进只读索引。`friend-request` 恰带 `to`、`toMachineKey`、`requestId`（小写 UUIDv4）、`expires`（不晚于签发后 24 小时）、`sealedRequest`：申请人签的 `friend-chat/friend-invite-request` 原件，经 X25519 + HKDF-SHA256（`info` 为 `friend-chat/sealed-request/v1`）+ AES-256-GCM 封给目标的收件公钥，`{ v: 1, epk, salt, nonce, ciphertext, tag }`，附加认证数据绑定 `{ v: 1, group, termHash, requester, target, requestId, inboxPublicKey }`。`friend-invite` 恰带 `to`、`requestId`、`expires`、`envelope`：主仓的 EnvelopeV1 邀请封套，其 header 的 `requestId`、`expectedAuthor`、`issuerAuthor`、`expires` 须分别等于事件的 `requestId`、`to`、作者、`expires`。
 - **资格只看各人自己的资格链前缀**：`create` / `join` 入群、`leave` 退群都只能本人签；`admit` 的效力看邀请人签发它时是否在任期内，邀请人之后退群不连坐；一条邀请只能用一次；首次入群锁定签名机器，之后换机器签的一律拒收。
 - **重入须用退群之后签的邀请**：`admit.afterLeaveHash` 首次邀请为 `null`，重入时须等于受邀人最近一次 `leave` 的哈希；在职时预测不出将来的 `leave`，所以预签不出能重入的邀请。
@@ -90,7 +115,7 @@
 - **群名**：未作废的 `profile` 里 `revision` 最高者胜，同 `revision` 取哈希字典序最大者；没有时用 `create` 的。
 - **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors`，`{ v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey?, machineId? }`（`inboxPublicKey` 是本机持群后端的 X25519 收件公钥，无填充规范 base64url 的 32 字节；`machineId` 是这台后端在 `coda/machine@1` 里的机器 ID，即好友邀请 header 的 `issuerMachine`；旧快照都没有）；只收活跃成员锁定机器签的、属于其当前任期的，每人只留 `seq` 最高的一条，不进永久日志，退群即清，重入后旧任期的一律拒收。
 - **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、`friend-request`、`friend-invite`，资格链完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页；会话 `head` 单独记在 `state.json` 的 `headSeq`（见下）。
-- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉，其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
+- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉；与前面已入账的是同一原件的行跳过，日志不改写（换版本时新旧两个进程同时活着，会把同一条各写一遍）；其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
 
 ## 群内多跳隧道与点对点附件（`lib/group-routing.mjs`、`lib/group-tunnel.mjs`、`lib/attachments.mjs`）
 
@@ -102,8 +127,8 @@
 - **中继放行**：票据的 `policy` 是本插件、`context` 是群 ID，本机在籍，路由上的源、目标、前后跳都是该群钉死机器的活跃未拉黑成员，前后两条边都在双向图里，才放行，并交出本人当前任期的信号 `{ allow: true, signal }`。退群、任期变化、换身份或引擎停止即撤销这个信号，宿主立即强拆借道本机的该群隧道，本机作为终点在服务的端点流也一并销毁。中继只经手开通票据和密文流，不碰附件内容。
 - **附件端点 `attachment`**：取的一方一分钟没再收到一个字节就断开，算 `interrupted`。终点只认宿主端到端认证的源 `peer`（不看中继身份），群里源须是该群钉死机器的活跃未拉黑成员。请求是一行 `{ "v": 1, "sha256": "…", "offset"?: n }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size, offset? }` 再流式写从 `offset` 起的正文（没带、为 0 或超过总长就从 0 给，头里没有 `offset`），或 `{ ok: false, code, message }`（如 `not_found`）。请求至多留 1 KiB：超过的或带多余内容的，等源端正常结束写半边后回 `{ ok: false, code: 'invalid_request', message }` 并结束；超过 8 KiB 视为滥用直接强拆。
 - **单聊取件**：`context` 是单聊会话 ID，一跳直连、不经中继，拨的是消息正文 `machine` 写的那台机器；取的一方先核对它是这位好友此刻绑定的机器，对不上不拨（`invalid_state`）。供应一侧三个条件缺一不可：对端就是这段单聊的那位好友、此刻仍可对话、这个摘要是本机在这段单聊里发出过的；别的一律 `not_found`，不说原因。好友不再可对话（解除、证书失效等；拉黑由宿主强拆），进出两向正在进行的单聊取件立即断开。只有 `not_found` 是对方明确没有；`denied`（旧版不认单聊）、`invalid_state`、对方不在线等都是还没取到，过后再来。
-- **存储**：单聊、群聊共用一份，在私有数据目录的 `group-attachments/`（沿用旧目录名；目录 0700、文件 0600）。`blobs/<sha256>` 是正文，按摘要只存一份，只由校验过的临时文件改名放入；`partial/<sha256>` 是没取完的下载，重启后留着续；`incoming/` 是没写完的上传与接管，启动与停止时清空；`index.json` 是 `{ v: 2, files: { [sha256]: { size, name?, mime?, uses: [{ context, role, term? }] } } }`，记每份正文被哪些对话（`context`：单聊会话 ID 或群 ID）用到，`role` 是 `sent`（我发的）或 `received`（我收的）。0.8.0 及更早的索引（`v: 1`，正文另有 `cache/`）第一次读时并成这一份，原来能取、能读回的照旧。单个附件 1 字节到 100 MiB，读写都是流式的；不自动清理。
-- **供应与隔离**：只有「我发的」对外供应，且只给发过的那个对话：持有摘要本身不授权，发在别的对话的、只是收到的都是 `not_found`。群里另须是本人当前任期（`term`）发的：退群只收回刚结束的那一个（群, 任期）的供应，同机另一个人身份在同群的不动，重入（新任期）后旧任期发的也不再供应。本机自己看只认这个对话用没用过它：退了群、不再是好友，历史里的附件照样能看。
+- **存储**：单聊、群聊共用一份，在私有数据目录的 `group-attachments/`（沿用旧目录名；目录 0700、文件 0600）。`blobs/<sha256>` 是正文，按摘要只存一份，只由校验过的临时文件改名放入；`partial/<sha256>` 是没取完的下载，重启后留着续；`incoming/` 是没写完的上传与接管，启动与停止时清空；`index.json` 是 `{ v: 2, files: { [sha256]: { size, name?, mime?, uses: [{ context, role, term? }] } } }`，记每份正文被哪些对话（`context`：单聊会话 ID 或群 ID）用到，`role` 是 `sent`（我发的）或 `received`（我收的）。0.8.0 及更早的索引（`v: 1`，正文另有 `cache/`）第一次读时并成这一份，原来能取、能读回的照旧。单个附件 1 字节到 100 MiB，读写都是流式的；不自动清理，只有撤回会删（见「撤回带附件的消息」）。
+- **供应与隔离**：只有「我发的」对外供应，且只给发过的那个对话：持有摘要本身不授权，发在别的对话的、只是收到的都是 `not_found`。群里另须是本人当前任期（`term`）发的：退群只收回刚结束的那一个（群, 任期）的供应，同机另一个人身份在同群的不动，重入（新任期）后旧任期发的也不再供应。本机自己看只认这个对话用没用过它：退了群、不再是好友，历史里的附件照样能看，撤回了的除外。
 - **完整性**：合法的失败响应头 `{ ok: false, code, message }`（如 `not_found`）按其错误码原样透传（`code` 不是 1 到 64 位小写字母或下划线的记为 `not_found`）。成功响应头 `{ ok: true, sha256, size, offset? }` 须 `sha256` 与请求的一致、`size` 是 1 字节到 100 MiB 的整数、`offset` 没有（从 0 给，旧版不认续传时就是这样）或等于请求的，否则 `integrity_error`（响应头不是这两种形状的也是）；其后正文边收边核对：累计字节数一超过 `size` 即中止，收完后实际字节数须恰为 `size`、整份的 SHA-256 须与请求的一致，才收下；消息的描述里写了大小的，对方报的 `size` 还须与它一致。中途断流（`interrupted`）时已收的留在 `partial/`，下次从那里接着取；内容对不上就删掉，若是续传的再从头取一遍，仍不对给 `integrity_error`。
 
 ## 发附件（`lib/service.mjs` 的 `sendAttached`、`lib/envelope.mjs` 的 `outgoingMedia`）
@@ -124,7 +149,7 @@
 
 - **读**：带附件的消息，`parts` 是「附言（有才有）＋各媒体片段」，`text` 仍是代写文字。片段从一开始就带 `blob`（有预览图就带 `preview`），指向本插件的 `attachment` 服务：`<本机个人身份>/<dm 或 grp>/<会话 ID 其余部分>/<sha256>`。单聊、群聊都从存下的原件解释出描述（单聊另有 `machine`），逐项校验。没有附件的消息读出来与以前一样。片段算进一页 768 KiB 的预算。
 - **旧消息**：升级前收到的带附件单聊消息，存着原件的直接读出附件，只存了文字的等下次同步换成原件（见「升级与退回」）；ID、顺序、游标、`head` 都不变，原件已不在的保持文字。
-- **取哪些**：由已存的消息与附件存储现推，不另存待取清单。启动、收到消息、Accord 变化、群变化、`provideSessions` 切换时重算（关掉时不等会话投影写完，在取的立即断开）。只取此刻可对话的好友、在籍的群里别人发的、本机还没有的；不再该取的立即断开。本人发的（含本人另一台电脑）不取。
+- **取哪些**：由已存的、没撤回的消息与附件存储现推，不另存待取清单。启动、收到消息、Accord 变化、群变化、`provideSessions` 切换时重算（关掉时不等会话投影写完，在取的立即断开）。只取此刻可对话的好友、在籍的群里别人发的、本机还没有的；不再该取的立即断开。本人发的（含本人另一台电脑）不取。
 - **先后与并发**：按大小分两路，预览图和不超过 2 MiB 的原件走「小件」，更大的走「大件」；每路至多同时 4 份，同一个人小件至多同时 2 份、大件至多 1 份，原件等自己的预览图先有结论，几个人都在等时最久没轮到的先取、每人先各占一份。所以一个大文件或一位不在线的好友占不满位置，大文件在取时语音和小图照样来。
 - **重试**：没取成按来源（哪段对话里谁的哪台机器）退避，5 秒起翻倍、封顶 60 秒；Accord 一变，离上次满 5 秒的立即再试。宿主回 `busy`（同一位好友的隧道开得太快）时对方在线，0.5 秒起翻倍、封顶 5 秒再试，仍算「正在取回」，也不计入上面的退避次数；同一来源并行的几份里有连不上的，按连不上退避，不被 `busy` 的短等待盖住。对方明确没有（`not_found`），或大小、摘要不符（`integrity_error`），只搁下这一份，6 小时后（或重启后）再试。没取完的留着续传。
 - **取内容**：有就给 `200` / `206`（支持单段 `Range`，越界 `416`），流式、不整份进内存；没有时：
@@ -133,7 +158,7 @@
 | --- | --- |
 | 正在取，或马上会取 | `409`，`{ "error": { "code": "not_ready", "message": "正在取回" } }` |
 | 对方连不上、还没升级，或消息里的 `machine` 此刻不是这位好友绑定的 | `409`，`message` 为「等对方的电脑上线后取回」 |
-| 对方没有或给的不符；不再是好友、拉黑、自己或对方已退群；本人另一台电脑发的；这段对话里没有这一份 | `404`，`code` 为 `not_found` |
+| 对方没有或给的不符；不再是好友、拉黑、自己或对方已退群；本人另一台电脑发的；消息已撤回；这段对话里没有这一份 | `404`，`code` 为 `not_found` |
 
 - **隔离**：只给指针所在那段对话的消息里确有的那份，拿摘要换一段对话取不到；别的插件与访客一律 `forbidden`。不再是好友或退群后，已取到的照样能看。
 - **类型不可信**：只有图片（不含 SVG 等 XML）、视频、音频按对方写的类型给，别的一律 `application/octet-stream` 加 `content-disposition: attachment`。另带 `x-content-type-options: nosniff`，但宿主目前转发插件服务的应答时会滤掉这个头。

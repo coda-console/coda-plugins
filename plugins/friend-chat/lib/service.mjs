@@ -1,17 +1,19 @@
 // 好友对话的运行时：把 coda/accord@1 里的 friend-chat/event 同步进本机投影，投影成 coda/session@1 记录，
 // 实现 read、post，并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
+// 引用、提及随消息一起签，撤回、回应各签一条，读出来的样子与发之前的核对都在 interactions.mjs。
 // 发附件时先把上传收进自己的存储再签名发布，没发成就撤回登记（sendAttached）。
 // 好友发来的附件自动取回：要取哪些由已存的消息与附件存储现推（wanted），什么时候取由 fetcher.mjs 管。
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { attachmentParts, buildMessageEvent, EVENT_KIND, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia,
+import { attachmentParts, buildChangeEvent, buildMessageEvent, EVENT_KIND, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia,
   outgoingParts } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
 import { accordView, directPeers } from './group-accord.mjs';
 import { dmConversationId, isDmId, renderIdenticonPng, resolveAccordPeers } from './identity.mjs';
+import { accepted, checkInput, peopleIn, present } from './interactions.mjs';
 import { createStore, fitting, storedRoots } from './store.mjs';
 import { runAll } from './teardown.mjs';
 
@@ -83,7 +85,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
   let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null, needIngest = true;
 
-  const storeOf = root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); };
+  const storeOf = groups?.directStore ?? (root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); });
   // 同步与 post 的写库、写记录一个接一个。
   const exclusive = run => { const result = queue.then(run); queue = result.catch(() => {}); return result; };
   const avatarOf = author => coda.pointer(AVATAR, `ed25519/${hexOf(author)}.png`, { mime: 'image/png' });
@@ -131,9 +133,10 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       if (cursors.has(cursor)) break;
       cursors.add(cursor);
     } while (cursor);
-    for (const [peer, records] of batches) {
+    for (const [conv, peer] of byConv) {
       if (!provide) return;
-      await store.ingestAll(records, peer);
+      if (batches.has(peer)) await store.ingestAll(batches.get(peer), peer);
+      groups?.directRead(conv, selfRoot, batches.has(peer));
     }
   }
 
@@ -294,12 +297,13 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const messages = await groups.attachedMessages(group), { active, members } = await groups.getGroup(group);
     return messages.map(message => ({ ...message, from: message.author !== root && active ? members.find(member => member.author === message.author)?.machine : undefined }));
   }
-  // 一段对话里出现过的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
+  // 一段对话里没撤回的消息带着的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
   async function filesIn(root, context) {
     const direct = isDmId(context), messages = await (direct ? directFiles : groupFiles)(root, context);
-    return messages.flatMap(({ author, from, attachments }) => {
+    return messages.flatMap(({ id, author, from, attachments }) => {
+      // 按消息各算一次取件：撤回后又发来同一份，不受上一条被回过「没有」的影响。
       const source = `${context}\n${author}\n${from}`;
-      const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${sha256}\n${size}`, sha256, size, mime, ...more,
+      const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${id}\n${sha256}\n${size}`, sha256, size, mime, ...more,
         fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
           : groups.cacheGroupAttachment({ group: context, fromAuthor: author, sha256, size, ...options }) });
       return attachments.flatMap(({ preview, ...original }) => {
@@ -358,9 +362,9 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   // 带附件的发送：各个上传都核对过，原件与预览图都收进自己的存储（`where` 是哪段对话），才由 `send(描述)` 签名发布。
-  // 明确没发出就撤回这次新加的登记；结果未知的留着，消息可能已经发出，对方要来取。
-  async function sendAttached(files, where, signal, send) {
-    const batch = {}, take = source => groups.takeInAttachment({ ...where, ...source, signal, batch });
+  // 明确没发出就撤回这次新加的登记；结果未知的留着，消息可能已经发出，对方要来取。`arrived()` 说这条消息入库了没有。
+  async function sendAttached(files, where, signal, arrived, send) {
+    const batch = { arrived }, take = source => groups.takeInAttachment({ ...where, ...source, signal, batch });
     let sending = false;
     try {
       const outgoing = [], attachments = [];
@@ -376,7 +380,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       return await send(attachments);
     } catch (e) {
       if (sending && e?.effects === 'unknown') throw e;
-      await groups.releaseAttachments(batch).catch(error => console.error('[friend-chat] 没发成的附件没能撤回登记：', error?.message ?? error));
+      await groups.releaseAttachments(batch, where.group ?? where.conv).catch(error => console.error('[friend-chat] 没发成的附件没能撤回登记：', error?.message ?? error));
       if (signal.aborted) throw signal.reason;
       throw e?.effects === 'none' ? e : coda.error('unavailable', `附件没能收下：${e?.message ?? e}`, { effects: 'none' });
     }
@@ -392,9 +396,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   async function readGroup({ root, group }, input) {
     const page = await groups.readMessages(group, input), { members } = await groups.getGroup(group);
-    const titles = identityTitles([root, ...members.map(member => member.author), ...page.messages.map(message => message.sender)]);
-    const messages = page.messages.map(({ attachments, ...message }) => ({ ...message, senderName: titles.get(message.sender),
-      parts: attachments ? attachmentParts(message.parts, attachments, pointerIn(root, group)) : groupParts(message.text, message.parts) }));
+    const titles = identityTitles([root, ...members.map(member => member.author), ...peopleIn(page.messages)]);
+    // 撤回了的与改动那一行只有文字，别的都给片段。
+    const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
+      : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
+    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -404,8 +410,16 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   async function read(input, ctx) {
     guard(ctx);
-    const page = await readPage(input, ctx);
-    return groups && input.accept?.includes('attachments') ? { ...page, attachments: ATTACHMENTS } : page;
+    const page = await readPage(input, ctx), wants = what => input.accept?.includes(what);
+    return { ...page, ...(groups && wants('attachments') ? { attachments: ATTACHMENTS } : {}), ...(wants('interactions') ? { interactions: await interactionsIn(ctx) } : {}) };
+  }
+
+  // 这段对话此刻收哪些互动；此刻不能发的（退群、不再是好友、换了身份、证书失效）给空的，读的一方靠它分清「认得改动但没有入口」与旧版的不答。
+  async function interactionsIn(ctx) {
+    const inGroup = groupOf(ctx), state = standing(accord);
+    if (inGroup) return state.canSign && (await groups.getGroup(inGroup.group)).active ? accepted({ group: true }) : {};
+    const { root, peer } = parseKey(ctx.record.key);
+    return blocker(state, root, peer) === null ? accepted({ group: false }) : {};
   }
 
   async function readPage(input, ctx) {
@@ -417,8 +431,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     return storeOf(parsed.root).readMessages(conv, input, pointerIn(parsed.root, conv));
   }
 
-  // 群里发文字、附件（`media`，见 outgoingMedia）与只当提到的引用（不带 target）：已退群或本机证书不能签名时不写入、不改 head。
+  // 群里发文字、附件（`media`，见 outgoingMedia）、只当提到的引用（不带 target）与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
+  // 内容序号按任期递增，同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
+    const call = eventIdOf(ctx.id), before = await groups.postedMessage(group, call);
+    if (before) return { message: before };
     const parts = media ? [] : outgoingParts(input.text, input.parts?.length ? input.parts : undefined);
     if (parts.some(part => part.target)) throw coda.error('unsupported', '群里还不能把东西给大家用，只能提到', { effects: 'none' });
     const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
@@ -426,14 +443,19 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
     // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回的 cursor 就是当时发布的 head。
     return inOrder(group, async () => {
+      const { sent: already, author } = await groups.checkInteraction(group, input);
+      if (already) return { message: already };
+      // 回复谁就算 @ 了谁；只留此刻在籍的，去掉自己。
+      const { members } = await groups.getGroup(group), here = new Set(members.map(member => member.author));
+      const mentions = [...(input.mentions ?? []), author].filter(id => id !== root && here.has(id));
       const say = async (referenced, attached) => {
         if (ctx.signal.aborted) throw ctx.signal.reason;
-        try { return await groups.sendText(group, input.text, referenced, attached); } catch (e) {
+        try { return await groups.sendText(group, input.text, referenced, { ...attached, replyTo: input.replyTo, mentions, about: input.about, call }); } catch (e) {
           if (e?.effects === 'none') throw coda.error(e.code ?? 'unavailable', e.message, { effects: 'none' });
           throw coda.error('unknown', e?.message ?? String(e), { effects: 'unknown' });
         }
       };
-      const sent = media ? await sendAttached(media.files, { group }, ctx.signal, attachments => say(undefined, { attachments, caption: media.caption }))
+      const sent = media ? await sendAttached(media.files, { group }, ctx.signal, () => groups.postedMessage(group, call), attachments => say(undefined, { attachments, caption: media.caption }))
         : await say(parts.some(part => part.type === 'reference') ? parts : undefined);
       await exclusive(project);
       // 与 read 里同一条消息的 id（`作者/任期/序号`）一致。
@@ -448,16 +470,29 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (ctx.signal.aborted) throw ctx.signal.reason;
     const media = groups && outgoingMedia(input.parts ?? []);
     if (!media && (input.parts ?? []).some(part => part.type !== 'text' && part.type !== 'reference')) throw coda.error('unsupported', '好友对话只能发文字、引用、图片、视频、文件与语音', { effects: 'none' });
-    if (input.replyTo !== undefined || (Array.isArray(input.mentions) && input.mentions.length > 0)) throw coda.error('unsupported', '当前好友对话原型暂不支持回复引用与提及', { effects: 'none' });
-    if (typeof input.text !== 'string' || !input.text || !input.text.isWellFormed()) throw coda.error('invalid_input', '消息文本须为非空的合法 UTF-8 字符串', { effects: 'none' });
+    checkInput(input, { group: Boolean(inGroup) });
+    if (input.about === undefined && (typeof input.text !== 'string' || !input.text || !input.text.isWellFormed())) throw coda.error('invalid_input', '消息文本须为非空的合法 UTF-8 字符串', { effects: 'none' });
     if (inGroup) return postGroup(inGroup, input, ctx, media);
-    const { root, peer } = parsed, entry = await coda.get(ACCORD);
-    const reason = blocker(standing(entry), root, peer);
+    const { root, peer } = parsed, store = storeOf(root), conv = dmConversationId(root, peer), eventId = eventIdOf(ctx.id);
+    // 已发出：不再看 signal，入库并推进 head；watch 先入库了也拿到同一个 localSeq。
+    const posted = async record => {
+      const { localSeq } = await exclusive(async () => {
+        const result = await store.ingest(record, peer);
+        groups?.reclaimDirect(conv, root);
+        await project();
+        return result;
+      });
+      return { message: { id: `${root}/${eventId}`, cursor: String(localSeq) } };
+    };
+    // 同一次调用重跑：已入库，或已签进账本还没入库的，就是那一条，不另签（重签会换掉 sentAt，回应的先后就变了）。
+    const before = await store.posted(conv, eventId);
+    if (before) return { message: before };
+    const { records } = await coda.query(ACCORD, 'records', { kind: EVENT_KIND, author: root, id: `${conv}/${eventId}` });
+    if (records.length) return posted(records[0]);
+    const entry = await coda.get(ACCORD), reason = blocker(standing(entry), root, peer);
     if (reason !== null) throw coda.error('invalid_state', reason, { effects: 'none' });
-    const conv = dmConversationId(root, peer), eventId = eventIdOf(ctx.id);
     // 签名发布，给要入库的原件。
-    const publish = async content => {
-      const { recordId, body } = buildMessageEvent({ conv, id: eventId, sentAt: now(), text: input.text, ...content });
+    const publish = async ({ recordId, body }) => {
       if (ctx.signal.aborted) throw ctx.signal.reason;
       let version;
       try {
@@ -472,18 +507,17 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       }
       return { author: root, id: recordId, version, body };
     };
-    // 已发出：不再看 signal，入库并推进 head；watch 先入库了也拿到同一个 localSeq。
-    const posted = async record => {
-      const { localSeq } = await exclusive(async () => {
-        const result = await storeOf(root).ingest(record, peer);
-        await project();
-        return result;
-      });
-      return { message: { id: `${root}/${eventId}`, cursor: String(localSeq) } };
-    };
-    if (!media) return posted(await publish({ parts: input.parts?.length ? input.parts : undefined }));
+    if (input.about) return inOrder(conv, async () => {
+      const { sent, last } = await store.check(conv, input);
+      if (sent) return { message: sent };
+      // 自己对同一条、同一个表情的先后只看 sentAt，时钟没走也要比上一次的大。
+      return posted(await publish(buildChangeEvent({ conv, id: eventId, sentAt: last ? Math.max(now(), last[0] + 1) : now(), about: input.about })));
+    });
+    const { author } = await store.check(conv, input);
+    const say = content => publish(buildMessageEvent({ conv, id: eventId, sentAt: now(), text: input.text, replyTo: input.replyTo, mentions: author === peer ? [peer] : [], ...content }));
+    if (!media) return posted(await say({ parts: input.parts?.length ? input.parts : undefined }));
     const { selfMachine: machine } = accordView(entry);
-    return inOrder(conv, async () => posted(await sendAttached(media.files, { conv }, ctx.signal, attachments => publish({ caption: media.caption, attachments, machine }))));
+    return inOrder(conv, async () => posted(await sendAttached(media.files, { conv }, ctx.signal, () => store.posted(conv, eventId), attachments => say({ caption: media.caption, attachments, machine }))));
   }
 
   function avatar(request) {

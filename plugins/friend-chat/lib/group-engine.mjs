@@ -15,6 +15,7 @@
 // 在后台 accept + handshake 接成直连好友，互认后才销毁私钥。申请状态与私钥只在 0600 的私密状态里（见 group-store.mjs）。
 // 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群收回刚结束那一任期的附件供应。
 // 同一个端点也供单聊取件：按 Accord 里此刻可对话的好友放行，不再可对话立即断开；附件存储（attachments.mjs）由单聊与群聊共用。
+// 撤回了的附件（reclaim）：每次入账后、启动时、取件结束时和对外给之前，都从投影现推该收回哪些再落到附件存储上；没有另记的清单，断在哪一步都能重来。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createAttachments } from './attachments.mjs';
@@ -26,8 +27,9 @@ import { createGroupState } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
-import { attachmentContent } from './envelope.mjs';
+import { attachmentContent, changeText, linksOf } from './envelope.mjs';
 import { dmConversationId } from './identity.mjs';
+import { createStore } from './store.mjs';
 import { runAll } from './teardown.mjs';
 
 export const GROUP_SYNC = 'friend-chat/group-sync@1', ENDPOINT_KIND = 'friend-chat/group-endpoint';
@@ -94,7 +96,14 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
   // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
-  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer });
+  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer,
+    async reclaim(context, sha256) {
+      const undone = await reclaim(context, isGroupId(context) ? root : (await live()).selfRoot);
+      if (undone.includes(sha256)) throw fail('invalid_state', '单聊记录还没补齐');
+    } });
+  // directStores：单聊投影，按个人身份，会话服务用的也是这几份。readIn：账本读完并入库过的单聊；unclaimed：没收回成的对话 → 个人身份，下次对齐再来。
+  const directStores = new Map(), readIn = new Set(), unclaimed = new Map();
+  let reclaiming = Promise.resolve();
   // 取件的落点：对方开始给正文时先告诉 `onStart`。
   const started = (sink, onStart) => ({ ...sink, start(from) { onStart?.(); return sink.start(from); } });
 
@@ -127,9 +136,42 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   function emit(group) {
     for (const listener of listeners) try { listener({ group }); } catch {}
   }
-  // 群里有新入账：叫醒长读、告诉监听、重对一遍邻居与连接。
+  function directStore(owner) {
+    if (!directStores.has(owner)) directStores.set(owner, createStore(stateDir, owner));
+    return directStores.get(owner);
+  }
+  // 把对话 `context` 里已生效的撤回落到附件存储上，一个接一个。单聊的账本还没读完并入库时只断流、不删：
+  // 上次重新发出、还没入库的那条也许正用着它；给此刻还不能供应的摘要，别的照常。
+  function reclaim(context, owner) {
+    const from = isGroupId(context) ? store : directStore(owner);
+    const run = reclaiming.then(async () => {
+      await attachments.settle(context);
+      const gone = await from?.withdrawn(context) ?? [];
+      if (!gone.length) return [];
+      const cut = sha256 => tunnels.cutFile(context, sha256);
+      if (!isGroupId(context) && !readIn.has(context)) {
+        const undone = gone.filter(({ roles }) => roles.includes('sent')).map(({ sha256 }) => sha256);
+        undone.forEach(cut);
+        return undone;
+      }
+      await attachments.withdraw(context, gone, cut);
+      return [];
+    });
+    reclaiming = run.catch(() => {});
+    return run;
+  }
+  function reclaimSoon(context, owner = root) {
+    if (stopped) return;
+    track(reclaim(context, owner).catch(e => {
+      console.error('[friend-chat] 撤回的附件没收回成，稍后再来：', e?.message ?? e);
+      unclaimed.set(context, owner);
+      retryLater();
+    }));
+  }
+  // 群里有新入账：收回撤回了的附件、叫醒长读、告诉监听、重对一遍邻居与连接。
   function changed(group) {
     known.add(group);
+    reclaimSoon(group);
     for (const sub of subscribers) if (sub.group === group) sub.wake();
     emit(group);
     reconcileSoon();
@@ -372,7 +414,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
 
   // 同步循环与后台投递登记在 background：stop() 等它们收尾（落盘写完；它们受停止信号约束，不会被名片查询拖住）。
   const track = task => { background.add(task); task.finally(() => background.delete(task)); };
-  // 送不到的邀请与退群通知：60 秒后再对齐一遍补投（Accord 变化、重启也会补）。
+  // 送不到的邀请与退群通知、没收回成的附件：60 秒后再对齐一遍（Accord 变化、重启也会补）。
   function retryLater() {
     if (!stopped && retryTimer === null) retryTimer = setTimer(() => { retryTimer = null; reconcileSoon(); }, RETRY_MAX);
   }
@@ -427,6 +469,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
 
   // ---- 对齐：每个在籍的群连上能搬运的群友、刷新邻居快照、补投邀请；不该连的断开 -----------------------------------------
   async function reconcile() {
+    for (const [context, owner] of unclaimed) { unclaimed.delete(context); reclaimSoon(context, owner); }
     if (!store) return;
     const reach = carriers(view), wanted = new Set(), terms = new Map();
     for (const group of known) {
@@ -727,7 +770,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       inbox = nextInbox;
       seenFriend.clear();
       retryAt.clear();
-      for (const group of nextKnown) known.add(group);
+      for (const group of nextKnown) { known.add(group); reclaimSoon(group); }
       for (const [hash, one] of nextInvites) undelivered.set(hash, one);
     } else view = nextView;
     unsigned.clear();
@@ -992,14 +1035,23 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       if (op.from === store) emit(group);
     },
 
-    /** 发一条消息；带 `attachments`（附件描述）时 `text` 是代写文字、`caption` 是附言（见 attachmentContent），不收 `parts`。 */
-    async sendText(group, text, parts, { attachments, caption } = {}) {
+    /**
+     * 发一条消息；带 `attachments`（附件描述）时 `text` 是代写文字、`caption` 是附言（见 attachmentContent），不收 `parts`。
+     * `replyTo`、`mentions` 随它一起签；带 `about` 的是撤回或回应，`text` 不用给。`call` 是这次 post 调用的标记，签进事件，之后 postedMessage 认得出来。
+     */
+    async sendText(group, text, parts, { attachments, caption, replyTo, mentions, about, call } = {}) {
       if (parts && attachments) throw fail('invalid_input', '附件不能与其他片段混在一条消息里');
-      const content = attachments ? attachmentContent({ text, caption, attachments }) : { text, ...(parts ? { parts } : {}) };
-      const record = await lock(group, () => signContent(group, 'text', content)), hash = eventHash(record);
+      const links = linksOf({ replyTo, mentions });
+      const content = about ? { text: changeText(about), about } : attachments ? attachmentContent({ text, caption, attachments, links }) : { text, ...(parts ? { parts } : {}), ...links };
+      const record = await lock(group, () => signContent(group, 'text', { ...content, ...(call ? { call } : {}) })), hash = eventHash(record);
       pushOut(group, [record]);
       return { id: record.id, hash, cursor: String(await store.localSeq(group, hash)) };
     },
+
+    /** 本机那次 post 调用 `call` 已经签出入账的消息 `{ id, cursor }`，没有为 null。 */
+    postedMessage: (group, call) => requireStore().posted(group, root, call),
+    /** 本机要发的变更或引用 `{ about?, replyTo? }` 核对目标，见 interactions.mjs 的 check。 */
+    checkInteraction: (group, request) => requireStore().check(group, root, request, { blocked: view.blocked }),
 
     async updateTitle(group, title, expectedRoot) {
       const op = writer(expectedRoot);
@@ -1248,7 +1300,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
      */
     async cacheGroupAttachment({ group, fromAuthor, sha256, size, signal, onStart } = {}) {
       return attachments.receive({ group, termHash: await memberTerm(group), sha256, size },
-        (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, started(sink, onStart)));
+        (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, started(sink, onStart))).finally(() => reclaimSoon(group));
     },
     /** 分段读回本机在 `group` 里发过或取回过的附件（退了群也能读）：`{ group, sha256, offset, length（1 到 48 KiB） }`，给 `{ offset, size, eof, bytes }`。 */
     async readGroupAttachmentChunk({ group, sha256, offset, length } = {}) {
@@ -1258,8 +1310,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     /** 直连向好友 `peer` 的机器 `machine`（发出那条消息的那台）取单聊附件存进本机：`{ peer, machine, sha256, size?, signal?, onStart? }`，同 cacheGroupAttachment；失败的意思见 pullDirectAttachment。 */
     async cacheDirectAttachment({ peer, machine, sha256, size, signal, onStart }) {
       requireStore();
-      return attachments.receive({ conv: dmConversationId(root, peer), sha256, size },
-        (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, size, offset, signal }, started(sink, onStart)));
+      const conv = dmConversationId(root, peer), owner = root;
+      return attachments.receive({ conv, sha256, size },
+        (offset, sink) => tunnels.pullDirectAttachment({ author: peer, machine, sha256, size, offset, signal }, started(sink, onStart))).finally(() => reclaimSoon(conv, owner));
     },
     /**
      * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给群 `group` 或单聊 `conv` 的附件，给 `{ sha256, size }`；在签名发布之前做。
@@ -1268,13 +1321,23 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     async takeInAttachment({ group, conv, ...source }) {
       return attachments.takeIn({ ...(group ? { group, termHash: await memberTerm(group) } : { conv }), ...source });
     },
-    /** 这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release。 */
-    releaseAttachments: batch => attachments.release(batch),
+    /** 对话 `context` 里的这一批没发成：撤回它新加的登记，见 attachments.mjs 的 release；发的途中没收回的随后收回。 */
+    releaseAttachments: (batch, context) => attachments.release(batch).finally(() => reclaimSoon(context)),
+    /** 个人身份 `owner` 的单聊投影（store.mjs），会话服务与这里共用一份。 */
+    directStore,
+    /** 单聊 `conv` 有新入库：收回其中撤回了的附件。 */
+    reclaimDirect: reclaimSoon,
+    /** 单聊 `conv` 的账本读完并入库了，`fresh` 是这轮有新入库；这次运行头一回也要收回：上次可能停在没删完文件，或刚才还不能删。 */
+    directRead(conv, owner, fresh) {
+      if (readIn.has(conv) && !fresh) return;
+      readIn.add(conv);
+      reclaimSoon(conv, owner);
+    },
     /** 本机在对话 `context`（单聊会话 ID 或群 ID）里发过或收到的附件：`{ context, sha256 }`，见 attachments.mjs 的 openLocal。 */
     openAttachment: options => attachments.openLocal(options),
     /** 此刻本机有哪些附件，见 attachments.mjs 的 holding。 */
     heldAttachments: () => attachments.holding(),
-    /** 群里带附件的消息（看得见的），新的在前：`[{ author, attachments }]`。 */
+    /** 群里带附件的消息（看得见、没撤回的），新的在前：`[{ id, author, attachments }]`。 */
     attachedMessages: group => requireStore().attached(group, { blocked: view.blocked }),
     /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
