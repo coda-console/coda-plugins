@@ -4,8 +4,10 @@
 // 内容事件挂在签发者某一任期（termHash）下，该任期 leave 时封存内容上限（lastEventSeq），超出的拒收，先到的作废不显示。
 // 同一批事件不论到达顺序，入账与可见结果都一样；缺前置（上一条资格事件、join 引用的 admit、内容的任期）的先进有界待决池，前置落地后级联重检。
 // 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts、localSeq）。
+// 引用、提及、撤回、回应写在 text 事件的可选键里（`replyTo`、`mentions`、`about`），状态机照普通 text 入账、转发，怎么合成现在的样子在 interactions.mjs。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
-import { cleanAttachments, invalidInput } from './envelope.mjs';
+import { changeOf, cleanAttachments, invalidInput, linksOf } from './envelope.mjs';
+import { createInteractions } from './interactions.mjs';
 import { fitting } from './store.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, originalOf, signerOf, termSeqOf } from './group-events.mjs';
 
@@ -16,6 +18,16 @@ const BLOCKABLE = new Set(['text', ...FRIEND]);
 const EMPTY = { machine: null, active: false, chain: [], consumed: NONE, term: null, lastLeave: null, terms: new Map() };
 const ACCEPT = { status: 'accept' };
 const reject = reason => ({ status: 'rejected', reason });
+
+// text 事件翻成 interactions.mjs 的条目内容。带 `about` 的只能是撤回或回应，不准夹带别的；夹带了、写法不对或是别的动作的整条无效，为 null（照样入账、转发，不显示）。
+const MIXED = ['parts', 'attachments', 'replyTo', 'mentions'];
+const messageIdOf = ({ author, id, body }) => `${author}/${id.slice(body.group.length + 3)}`;
+function eventOf(record) {
+  const { author, body } = record, event = { id: messageIdOf(record), author, order: [termSeqOf(record), body.seq], at: body.sentAt, text: body.text };
+  if (!Object.hasOwn(body, 'about')) return { ...event, ...linksOf(body) };
+  const about = MIXED.some(key => Object.hasOwn(body, key)) ? null : changeOf(body.about);
+  return about && about.change !== 'edit' ? { ...event, about } : null;
+}
 
 function cursorOf(name, value) {
   if (typeof value !== 'string' || !CURSOR.test(value)) throw invalidInput(`${name} 游标不合法`);
@@ -34,6 +46,8 @@ function limitOf(limit) {
  */
 export function createGroupState(group) {
   const authors = new Map(), byHash = new Map(), log = [], texts = [], profiles = [], friendEntries = [], pending = new Map(), neighbors = new Map(), conflicts = new Map();
+  // calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条。
+  const interactions = createInteractions(), calls = new Map();
   let created = null;
   const member = author => {
     let m = authors.get(author);
@@ -103,7 +117,14 @@ export function createGroupState(group) {
         m.terms.get(body.termHash).contents.set(body.seq, entry);
         if (body.type === 'profile') profiles.push(entry);
         else if (FRIEND.has(body.type)) friendEntries.push(entry);
-        else { texts.push(entry); entry.localSeq = texts.length; entry.attachments = cleanAttachments(body.attachments); }
+        else {
+          texts.push(entry);
+          entry.localSeq = texts.length;
+          entry.event = eventOf(record);
+          entry.attachments = entry.event && !entry.event.about ? cleanAttachments(body.attachments) : [];
+          interactions.add(entry);
+          if (typeof body.call === 'string') calls.set(`${author}\n${body.call}`, entry);
+        }
         break;
     }
     return false;
@@ -146,6 +167,7 @@ export function createGroupState(group) {
   // 拉黑按作者与实际签名的机器钥匙两头认。
   const blockedBy = (record, blocked) => blocked.has(record.author) || blocked.has(signerOf(record));
   const visible = (entry, blocked) => !entry.void && !blockedBy(entry.record, blocked);
+  const reading = blocked => interactions.under(entry => visible(entry, blocked));
 
   return {
     group,
@@ -227,18 +249,16 @@ export function createGroupState(group) {
     },
 
     /**
-     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序。`blocked` 里作者或签名机器的消息与作废的不出，
+     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序，各条是 interactions.mjs 的 view（没按读的一方收尾）。`blocked` 里作者或签名机器的消息与作废的不出，
      * 跳过连续空洞凑满 `limit` 条或直到真正尽头；`more` 只在那一头还有可见消息（或因字节预算裁掉了）时为真。
      */
     readTexts({ after, before, limit = 50, blocked = NONE, accept } = {}) {
       limitOf(limit);
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
-      const shown = entry => visible(entry, blocked);
-      const view = entry => ({ id: `${entry.record.author}/${entry.record.id.slice(group.length + 3)}`, cursor: String(entry.localSeq), sender: entry.record.author,
-        text: entry.record.body.text, createdAt: new Date(entry.record.body.sentAt).toISOString(),
-        // 读的一方要引用片段、或消息带附件（附言在里面），才带上签名原件里的 parts（未经校验，由读的一层清洗）；附件描述已逐项校验。
-        ...((accept?.includes('reference') || entry.attachments.length) && entry.record.body.parts ? { parts: entry.record.body.parts } : {}),
-        ...(entry.attachments.length ? { attachments: entry.attachments } : {}) });
+      const { shown, view: project } = reading(blocked);
+      // 读的一方要引用片段、或消息带附件（附言在里面），才带上签名原件里的 parts（未经校验，由读的一层清洗）；附件描述已逐项校验。
+      const view = entry => project(entry, ({ attachments, record: { body } }) => ({ ...((accept?.includes('reference') || attachments.length) && body.parts ? { parts: body.parts } : {}),
+        ...(attachments.length ? { attachments } : {}) }));
       const found = [];
       if (after !== undefined) {
         let index = cursorOf('after', after);
@@ -258,6 +278,18 @@ export function createGroupState(group) {
 
     /** 已入账的 text 事件的 localSeq（即读消息用的游标），不是 text 或没入账为 null。 */
     localSeqOf: hash => byHash.get(hash)?.localSeq ?? null,
+
+    /** 已入账的 text 事件此刻会不会给出来（不是 text 或没入账为假）。 */
+    shows: (hash, { blocked = NONE } = {}) => { const entry = byHash.get(hash); return Boolean(entry?.localSeq) && reading(blocked).shown(entry); },
+
+    /** `author` 的 post 调用 `call` 已签出入账的那条消息 `{ id, cursor }`，没有为 null。 */
+    posted(author, call) {
+      const entry = calls.get(`${author}\n${call}`);
+      return entry ? { id: messageIdOf(entry.record), cursor: String(entry.localSeq) } : null;
+    },
+
+    /** `author` 要发的变更或引用 `{ about?, replyTo? }` 核对目标，见 interactions.mjs 的 check。 */
+    check: (author, request, { blocked = NONE } = {}) => reading(blocked).check(author, request),
 
     /** 已入账、未作废、作者与签名机器都不在 `blocked` 里的 friend-request 与 friend-invite（拷贝）：`[{ record, hash }]`，按入账顺序。 */
     friendEvents: ({ blocked = NONE } = {}) => friendEntries.filter(entry => visible(entry, blocked)).map(entry => ({ record: structuredClone(entry.record), hash: entry.hash })),

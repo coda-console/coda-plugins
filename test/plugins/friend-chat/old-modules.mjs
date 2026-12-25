@@ -1,0 +1,21 @@
+// 旧版插件的真实模块：从本仓历史里取出那一版的 lib/ 放进临时目录再载入，协议包用本仓装的。要完整的 git 历史（ci.yml 的 fetch-depth: 0）。
+// 0.8.0 与 npm 上的包逐字节一致；0.9.0 没有发到 npm，取升版并入主线的那次提交。
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const OLD_VERSIONS = { '0.8.0': '4d5c0103', '0.9.0': '01780e44' };
+const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+
+/** 给测试宿主的 `node({ lib })`：那一版的 `{ startGroupEngine, startService }`。 */
+export async function oldModules(version) {
+  const dir = mkdtempSync(join(tmpdir(), `friend-chat-${version}-`));
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+  execFileSync('tar', ['-x', '-C', dir], { input: execFileSync('git', ['archive', OLD_VERSIONS[version], 'plugins/friend-chat/lib'], { cwd: ROOT, maxBuffer: 2 ** 26 }) });
+  symlinkSync(join(ROOT, 'node_modules'), join(dir, 'node_modules'));
+  const load = name => import(pathToFileURL(join(dir, 'plugins/friend-chat/lib', name)).href);
+  const [{ startGroupEngine }, { startService }] = await Promise.all([load('group-engine.mjs'), load('service.mjs')]);
+  return { startGroupEngine, startService };
+}

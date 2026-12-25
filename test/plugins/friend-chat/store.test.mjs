@@ -76,9 +76,9 @@ test('离线补进来的旧消息：sentAt 更早也拿到更大的 localSeq，h
 
 test('消息输出符合 coda/session@1 的 message 形状', async () => {
   const store = createStore(await fresh(), A);
-  const parts = [{ type: 'text', text: 'hi' }], about = { message: `${B}/m0`, change: 'edit', value: 'x' };
+  const parts = [{ type: 'text', text: 'hi' }], about = { message: `${B}/m1`, change: 'edit', value: 'x' };
   await store.ingest(record('m1', { text: 'hi', parts }), B);
-  await store.ingest(record('m2', { type: 'edit', target: 'm0', value: 'x', text: '' }), B);
+  await store.ingest(record('m2', { type: 'edit', target: 'm1', value: 'x', text: '' }), B);
   assert.deepEqual((await store.readMessages(conv)).messages, [
     { id: `${B}/m1`, cursor: '1', sender: B, text: 'hi', parts, createdAt: '2023-11-14T22:13:20.000Z' },
     { id: `${B}/m2`, cursor: '2', sender: B, text: '', about, createdAt: '2023-11-14T22:13:20.000Z' }]);
@@ -257,7 +257,7 @@ const OLD_FILES = {
   '0.6.2': [
     { author: B, id: 'm1', sentAt: AT, localSeq: 1, text: '早', parts: [text('早')] },
     { author: B, id: 'm2', sentAt: AT + 2, localSeq: 2, text: WRITTEN, parts: [text('给你 ')] },
-    { author: A, id: 'm3', sentAt: AT + 1, localSeq: 3, text: '', about: { message: `${B}/m1`, change: 'reaction', value: '👍' } },
+    { author: A, id: 'm3', sentAt: AT + 1, localSeq: 3, text: '回应了 👍', about: { message: `${B}/m1`, change: 'reaction', value: '👍' } },
   ],
   '0.7.0': [
     { author: A, id: 'm1', sentAt: AT + 5, localSeq: 1, text: '在', parts: [text('在')] },

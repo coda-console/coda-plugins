@@ -39,7 +39,10 @@ jobs:
         group: ${{ fromJSON(needs.prepare.outputs.groups) }}
     runs-on: ubuntu-latest
     steps:
+      # other 组的好友对话混用测试从 git 历史里取旧版插件的真实模块（test/plugins/friend-chat/old-modules.mjs）。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.group == 'other' && '0' || '1' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24

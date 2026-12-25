@@ -100,10 +100,10 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       const { appended: added, neighbors, ...result } = entry.state.accept(record, signer);
       appended.push(...added);
       changed ||= neighbors;
-      // 会话 head 只被作者与签名机器都没被拉黑的新消息推进。
+      // 会话 head 只被此刻给得出来的新消息推进：作者与签名机器没被拉黑，也不是不合规或目标还没到的变更。
       for (const one of added) {
         const seq = entry.state.localSeqOf(one.hash);
-        if (seq > entry.headSeq && !blocked.has(one.record.author) && !blocked.has(signerOf(one.record))) { entry.headSeq = seq; changed = true; }
+        if (seq > entry.headSeq && entry.state.shows(one.hash, { blocked })) { entry.headSeq = seq; changed = true; }
       }
       results.push(result);
     }
@@ -254,6 +254,12 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /** 带附件的消息，见 createGroupState 的 attached。 */
     attached: (group, options) => serial(group, ({ state }) => state.attached(options)),
+
+    /** 某次 post 调用已签出的那条，见 createGroupState 的 posted。 */
+    posted: (group, author, call) => serial(group, ({ state }) => state.posted(author, call)),
+
+    /** 要发的变更或引用核对目标，见 createGroupState 的 check。 */
+    check: (group, author, request, options) => serial(group, ({ state }) => state.check(author, request, options)),
 
     /** text 事件的 localSeq，见 createGroupState 的 localSeqOf。 */
     localSeq: (group, hash) => serial(group, ({ state }) => state.localSeqOf(hash)),

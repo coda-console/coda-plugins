@@ -26,7 +26,7 @@ import { createGroupState } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
-import { attachmentContent } from './envelope.mjs';
+import { attachmentContent, changeText, linksOf } from './envelope.mjs';
 import { dmConversationId } from './identity.mjs';
 import { runAll } from './teardown.mjs';
 
@@ -992,14 +992,23 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       if (op.from === store) emit(group);
     },
 
-    /** 发一条消息；带 `attachments`（附件描述）时 `text` 是代写文字、`caption` 是附言（见 attachmentContent），不收 `parts`。 */
-    async sendText(group, text, parts, { attachments, caption } = {}) {
+    /**
+     * 发一条消息；带 `attachments`（附件描述）时 `text` 是代写文字、`caption` 是附言（见 attachmentContent），不收 `parts`。
+     * `replyTo`、`mentions` 随它一起签；带 `about` 的是撤回或回应，`text` 不用给。`call` 是这次 post 调用的标记，签进事件，之后 postedMessage 认得出来。
+     */
+    async sendText(group, text, parts, { attachments, caption, replyTo, mentions, about, call } = {}) {
       if (parts && attachments) throw fail('invalid_input', '附件不能与其他片段混在一条消息里');
-      const content = attachments ? attachmentContent({ text, caption, attachments }) : { text, ...(parts ? { parts } : {}) };
-      const record = await lock(group, () => signContent(group, 'text', content)), hash = eventHash(record);
+      const links = linksOf({ replyTo, mentions });
+      const content = about ? { text: changeText(about), about } : attachments ? attachmentContent({ text, caption, attachments, links }) : { text, ...(parts ? { parts } : {}), ...links };
+      const record = await lock(group, () => signContent(group, 'text', { ...content, ...(call ? { call } : {}) })), hash = eventHash(record);
       pushOut(group, [record]);
       return { id: record.id, hash, cursor: String(await store.localSeq(group, hash)) };
     },
+
+    /** 本机那次 post 调用 `call` 已经签出入账的消息 `{ id, cursor }`，没有为 null。 */
+    postedMessage: (group, call) => requireStore().posted(group, root, call),
+    /** 本机要发的变更或引用 `{ about?, replyTo? }` 核对目标，见 interactions.mjs 的 check。 */
+    checkInteraction: (group, request) => requireStore().check(group, root, request, { blocked: view.blocked }),
 
     async updateTitle(group, title, expectedRoot) {
       const op = writer(expectedRoot);
