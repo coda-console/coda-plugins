@@ -4,7 +4,7 @@ import { homedir, hostname, totalmem } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Cdp } from './cdp.mjs';
-import { Failure, Missing, Stuck, unlessStuck } from './failure.mjs';
+import { Failure, Missing, Stuck, unlessStuck, Unopened } from './failure.mjs';
 
 export const CANDIDATES = ['google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser', '/snap/bin/chromium', '/opt/google/chrome/chrome'];
 const MB = 1024 * 1024, MIN_MEMORY = 600, MAX_MEMORY = 4096;
@@ -82,7 +82,7 @@ export class Launcher {
   }
   // 几个都不行时说哪个的原因：沙箱不可用的最说明问题。
   #refused(problems) {
-    return new Failure(503, 'browser_unavailable', problems.find(each => each.includes('沙箱')) ?? problems[0]);
+    return new Unopened(problems.find(each => each.includes('沙箱')) ?? problems[0]);
   }
 
   // 不试开，照上一次试开的结论说：为什么没有能用的，一个都没有的是 Missing；能用的、现在这几个文件还没试过的是 null。
@@ -105,14 +105,15 @@ export class Launcher {
     }
   }
   // 有没有能用的：没试过的各开一次就关，用完即删的资料目录。都不行就抛出原因。
-  async check() {
+  // `again`：试过的也重新开，修好系统的包不会改动浏览器文件的修改时间。
+  async check({ again = false } = {}) {
     if (this.stuck) throw this.stuck;
-    return this.#tried(files => this.#checkEach(files));
+    return this.#tried(files => this.#checkEach(files, again));
   }
-  async #checkEach(files) {
+  async #checkEach(files, again) {
     const problems = [];
     for (const file of files) {
-      const known = this.#known(file), profile = `${this.#profile(file)}-check`;
+      const known = again ? null : this.#known(file), profile = `${this.#profile(file)}-check`;
       if (known && !known.problem) return;
       if (known) { problems.push(known.problem); continue; }
       try { return await (await this.#start(file, { profile, scale: 1 })).close(); }
