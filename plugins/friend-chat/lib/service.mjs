@@ -2,6 +2,7 @@
 // 实现 read、post，并以 avatar 流服务供应几何纹头像、以 attachment 流服务供应对话里的附件。
 // 引用、提及随消息一起签，撤回、回应各签一条，读出来的样子与发之前的核对都在 interactions.mjs。
 // 发附件时先把上传收进自己的存储再签名发布，没发成就撤回登记（sendAttached）。
+// 单聊的「正在输入」：App 经 draft 流写来的草稿只取在不在输入，由 typing.mjs 转给对方；对方在输入时写进那条记录的 status.activity。
 // 好友发来的附件自动取回：要取哪些由已存的消息与附件存储现推（wanted），什么时候取由 fetcher.mjs 管。
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { attachmentParts, buildChangeEvent, buildMessageEvent, EVENT_KIND, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia,
   outgoingParts } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
+import { readFrames } from '@coda-console/protocol/frames';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
 import { accordView, directPeers } from './group-accord.mjs';
@@ -16,6 +18,7 @@ import { dmConversationId, isDmId, renderIdenticonPng, resolveAccordPeers } from
 import { accepted, checkInput, peopleIn, present } from './interactions.mjs';
 import { createStore, fitting, storedRoots } from './store.mjs';
 import { runAll } from './teardown.mjs';
+import { createTyping } from './typing.mjs';
 
 export const SESSION = 'coda/session@1';
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -24,7 +27,7 @@ const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
 const AVATAR_CACHE = 256;
 // 附件服务的路径：`/<本机个人身份>/<dm 或 grp>/<会话 ID 其余部分>/<sha256>`，指针因此只在那一个对话里有效。
 const ATTACHMENT_PATH = /^\/([0-9a-f]{64})\/(dm|grp)\/([0-9a-f]{32})\/([0-9a-f]{64})$/;
-const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions';
+const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions', SHARE = 'friend-chat.shareTyping';
 const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const KEY = /^(ed25519:[0-9a-f]{64}):(ed25519:[0-9a-f]{64})$/;
 const GROUP_KEY = /^(ed25519:[0-9a-f]{64}):(grp:[0-9a-f]{32})$/;
@@ -81,9 +84,10 @@ function dmOf(entry) {
 /** `coda`：插件宿主；`clock`：`{ now, setTimer, clearTimer }`，测试注入；`groups`：群引擎（group-engine.mjs），群会话与单聊由这里统一投影。 */
 export async function startService(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, groups = null } = {}) {
   const stateDir = coda.plugin.state;
-  const stores = new Map(), avatars = new Map();
+  // peerTyping：对方此刻在输入的单聊，只在内存里。
+  const stores = new Map(), avatars = new Map(), peerTyping = new Set();
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
-  let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null, groupWatch = null, needIngest = true;
+  let queue = Promise.resolve(), loop = null, dirty = false, provide = true, share = true, typingWatch = null, settingsWatch = null, groupWatch = null, needIngest = true;
 
   const storeOf = groups?.directStore ?? (root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); });
   // 同步与 post 的写库、写记录一个接一个。
@@ -136,6 +140,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     for (const [conv, peer] of byConv) {
       if (!provide) return;
       if (batches.has(peer)) await store.ingestAll(batches.get(peer), peer);
+      // 消息到了就不再显示他在输入；还在打的，下一次心跳又写上。
+      if (batches.get(peer)?.some(({ author, body }) => author === peer && body.type === 'message')) peerTyping.delete(conv);
       groups?.directRead(conv, selfRoot, batches.has(peer));
     }
   }
@@ -173,6 +179,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
             ],
             notify: true,
             ...(head === null ? {} : { head }),
+            ...(reason === null && peerTyping.has(dmConversationId(root, peer)) ? { activity: { participant: peer, text: '正在输入…' } } : {}),
             ...(reason === null ? { state: 'active', ...(groups ? { accepts: VOICE } : {}) } : { state: 'unreachable', reason }),
           },
         });
@@ -324,6 +331,30 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     return provide ? [...found.values()] : [];
   }
   const fetcher = groups && createFetcher({ wanted, now, setTimer, clearTimer });
+
+  // ---- 正在输入 --------------------------------------------------------------------------------------------------------
+  const typing = groups && createTyping({ now, setTimer, clearTimer, open: groups.openTyping,
+    peerOf: conv => (provide && share && standing(accord).canSign ? directPeers(accord).get(conv) : undefined) });
+  function setPeerTyping(conv, on) {
+    if (peerTyping.has(conv) === on) return;
+    if (on) peerTyping.add(conv); else peerTyping.delete(conv);
+    request(false);
+  }
+  // 输入框的草稿流：单聊只看在不在输入，群聊收下不理。
+  async function draft(request, ctx) {
+    guard(ctx);
+    const parsed = parseKey(ctx.record?.key), conv = parsed && dmConversationId(parsed.root, parsed.peer), source = { frames: 0 };
+    let broken = true;
+    try {
+      for await (const { text, version, steps } of readFrames(request.body)) {
+        if (typeof text !== 'string' || !Number.isSafeInteger(version)) return refusal(400, 'invalid_input', '草稿帧不合法');
+        source.frames++;
+        if (conv) typing?.frame(conv, source, { text, version, steps });
+      }
+      broken = false;
+    } catch { return refusal(400, 'invalid_input', '草稿流中断，或有一帧读不出来'); } finally { typing?.ended(conv, source, broken); }
+    return Response.json({});
+  }
 
   const refusal = (status, code, message) => Response.json({ error: { code, message } }, { status, headers: { 'cache-control': 'no-store' } });
   // 对话里的附件：有就给（200／206），还没取到 409，取不到 404。只认这段对话的消息里确有的那份，访客也不给。
@@ -514,6 +545,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       return posted(await publish(buildChangeEvent({ conv, id: eventId, sentAt: last ? Math.max(now(), last[0] + 1) : now(), about: input.about })));
     });
     const { author } = await store.check(conv, input);
+    typing?.posted(conv);
     const say = content => publish(buildMessageEvent({ conv, id: eventId, sentAt: now(), text: input.text, replyTo: input.replyTo, mentions: author === peer ? [peer] : [], ...content }));
     if (!media) return posted(await say({ parts: input.parts?.length ? input.parts : undefined }));
     const { selfMachine: machine } = accordView(entry);
@@ -575,7 +607,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     coda.handle(SESSION, 'draft', (input, ctx) => { guard(ctx); return {}; }),
   ];
   // 机器级开关：关着不收 Accord、不投影（已发布的撤下），代发与查询照常；切回打开立即同步一轮。
-  const providing = settings => settings?.[PROVIDE] !== false;
+  const providing = settings => settings?.[PROVIDE] !== false, sharing = settings => settings?.[SHARE] !== false;
   let watcher = null;
   const served = [];
   async function stop() {
@@ -585,6 +617,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       () => watcher?.dispose(),
       () => settingsWatch?.dispose(),
       () => groupWatch?.dispose(),
+      () => typingWatch?.dispose(),
+      () => typing?.stopAll(),
       () => fetcher?.stop(),
       ...[...handles, ...served].map(handle => () => handle.dispose()),
       () => loop,
@@ -595,18 +629,23 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     let notified = false;
     settingsWatch = coda.settings?.onChange(settings => {
       notified = true;
+      share = sharing(settings);
+      if (!share) typing?.stopAll();
       if (providing(settings) === provide) return;
       provide = providing(settings);
+      if (!provide) { typing?.stopAll(); peerTyping.clear(); }
       // 取件不等会话投影写完：关了立即停。
       fetcher?.refresh();
       refresh();
     });
     if (coda.settings) {
       const snapshot = await coda.settings.get();
-      if (!notified) provide = providing(snapshot);
+      if (!notified) { provide = providing(snapshot); share = sharing(snapshot); }
     }
     groupWatch = groups?.onChange(() => request(false)) ?? null;
+    typingWatch = groups?.receiveTyping({ ready: () => provide, set: setPeerTyping }) ?? null;
     served.push(await coda.serve(AVATAR, avatar));
+    served.push(await coda.stream(SESSION, 'draft', draft));
     if (groups) served.push(await coda.serve(ATTACHMENT, attachment));
     watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; fetcher?.wake(); request(); }, { id: ACCORD.id });
     await (loop ?? request());
