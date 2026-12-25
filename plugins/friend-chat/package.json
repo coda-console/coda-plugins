@@ -4,7 +4,7 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.10.0",
+  "version": "0.11.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -63,6 +63,13 @@
           "order": 0,
           "default": true,
           "description": "关闭后，这台不再把好友对话投影成会话，已发布的会话记录撤下（磁盘上的历史消息不删）：本机的对话不再出现在查询列表里，也不能经代发能力选中；仍能查询并代发空间里其他开着投影的机器上的好友对话。同一好友绑在多台机器上时，可只在一台打开，避免客户端里出现重复会话。"
+        },
+        "friend-chat.shareTyping": {
+          "title": "让对方看到我正在输入",
+          "type": "boolean",
+          "order": 1,
+          "default": true,
+          "description": "在单聊里打字时，对方的对话标题下面显示「正在输入…」，停下几秒就消失。只告诉对方你在输入，不发送草稿内容。关闭后立即停止；你仍能看到对方正在输入。"
         }
       }
     },
@@ -140,7 +147,8 @@
     "friendTunnels": {
       "relay": true,
       "endpoints": [
-        "attachment"
+        "attachment",
+        "typing"
       ]
     },
     "reservedAccordKinds": [
