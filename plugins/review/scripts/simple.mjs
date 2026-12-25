@@ -9,6 +9,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { down, prepare, projectCard, up } from './constructed-acceptance.mjs';
 import { closeFences, detailsBlock } from './details.mjs';
+import { ownerDecisions } from './owner-decisions.mjs';
 import { RELEASE_REASON_MISSING, json, output, overdue, parsePrUrl, releaseReason } from './step.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -417,6 +418,7 @@ switch (action) {
       repo: `${parsed.host}/${parsed.repo}`, pr: { number: Number(parsed.number), url: parsed.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
       method: ['merge', 'rebase', 'squash'].includes(env.METHOD) ? env.METHOD : 'squash',
       checks: { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: now.headRefOid } };
+    ready.ownerDecisions = ownerDecisions(ready.head, [...ready.checks.checkRuns, ...ready.checks.premergeRuns], run => self('run', { run }));
     // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
     const override = overrideOf(state);
     if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: closeFences(override.reason), openFindings: override.openFindings };

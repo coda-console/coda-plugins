@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { ownerDecisions } from '../../../plugins/composer/scripts/owner-decisions.mjs';
 import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, preauth } from './deliver-harness.mjs';
 
 const { environmentChangesProblem: libEnvironmentChangesProblem, optionsProblem } = await workflowValidators();
@@ -1778,7 +1779,7 @@ const ODD_PASS = [{ head: [sha('c')], kind: 'overall' }, { head: { toString: 'x'
 
 test('成员没带 reviewPass 时签署内容与摘要和加这个字段之前逐字节相同；带了合法的才多出 head 与 kind，变了旧签署失效；读不懂的不拒收、不进签署内容', () => {
   const ledger = { deliveryId: RUN, revision: 1, stages: [{ id: '1.0', members: ['simple-1'], after: [] }],
-    members: [{ id: 'simple-1', stage: 0, merge: null, optionsDigest: DIGEST('1'), acceptance: null, ready: ready('simple-1') }] };
+    members: [{ id: 'simple-1', stage: 0, merge: null, optionsDigest: DIGEST('1'), acceptance: null, ready: { ...ready('simple-1'), ownerDecisions: undefined } }] };
   const sign = l => approvalPayload(l, 0, { 'simple-1': [{ workflow: 'deploy', inputs: {} }] });
   const withPass = reviewPass => { const l = structuredClone(ledger); l.members[0].ready.reviewPass = reviewPass; return l; };
   const PINNED = 'sha256:84817da8b8a4b74ccb49940ea4aa71a0fd06a2f1c90551a34827d9d7e032b687';
@@ -2200,4 +2201,190 @@ test('用户批准的签署：来历照答复里的 responder.kind 记，不进 
   assert.match(user.text, /\n### 批准\n- 第 1 阶段（coda）：用户批准$/);
   assert.ok(!('origin' in unknown.approval));
   assert.doesNotMatch(unknown.text, /### 批准/);
+});
+
+// —— 11. 留给用户本人决定的改动（memberReady.ownerDecisions） ——
+// 成员凭据里这个字段换成 value（函数时按凭据算），别的条件都满足自动签署；undefined 是旧版成员流程交的，没有这个字段。
+const decides = value => r => { const { ownerDecisions: _, ...rest } = passed(r), next = typeof value === 'function' ? value(r) : value; return next === undefined ? rest : { ...rest, ownerDecisions: next }; };
+const found = (items, unknown = []) => decides(r => ({ head: r.head, items, unknown }));
+const legacy = decides(undefined);
+const CODA_AT = '- **github.com/acme/coda** PR #1（coda）', UI_AT = '- **github.com/acme/ui** PR #7（ui）';
+const section = (...lines) => `### 留给你决定的改动（批准前请先看）\n${lines.join('\n')}\n\n`;
+const OLD = '这份凭据是旧版成员流程交的，没有这项信息', ODD = '凭据里的这项信息读不懂';
+const byUser = (f, extra = {}) => f.answer('approval', { choice: 'approve', options: {}, responder: { kind: 'user' }, ...extra }, { MODE: 'options' }).route;
+const merges = f => f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length;
+
+test('成员报出留给用户决定的改动、说不清或是旧凭据：批准卡最上面只在那个成员下列出（开没开预授权都列），整个阶段不自动签署并写明是哪个成员、几项或为什么说不清，不调 gh；都确认没有就没有这一段，照旧自动签署', t => {
+  const clean = toSign(t);
+  assert.ok(clean.plain.body.startsWith('**交付**：'), clean.plain.body);
+  assert.equal(clean.card(preauth()).route, 'auto');
+
+  const odd = '说不清有没有留给你决定的改动';
+  for (const [why, options, lines, reason] of [
+    ['有项', { ui: found(['骨架计数 12 → 14', 'SwiftLint 基线增加 `a.swift`']) }, [`${UI_AT}：检查报出 2 项`, '  - 「骨架计数 12 → 14」', '  - 「SwiftLint 基线增加 `a.swift`」'], 'ui PR #7 有 2 项留给你决定的改动'],
+    ['说不清', { coda: found([], ['检查 a（运行 r-1）：读不到运行记录', '检查 b（运行 r-2）：读不到运行记录']) },
+      [CODA_AT, '  - 说不清有没有：检查 a（运行 r-1）：读不到运行记录', '  - 说不清有没有：检查 b（运行 r-2）：读不到运行记录'], `coda PR #1 ${odd}（检查 a（运行 r-1）：读不到运行记录，等 2 条原因）`],
+    ['旧凭据', { ui: legacy }, [UI_AT, `  - 说不清有没有：${OLD}`], `ui PR #7 ${odd}（${OLD}）`],
+    ['形状不对', { ui: decides('x') }, [UI_AT, `  - 说不清有没有：${ODD}`], `ui PR #7 ${odd}（${ODD}）`],
+    ['说的是别的提交', { ui: decides({ head: sha('9'), items: ['a'], unknown: [] }) }, [UI_AT, `  - 说不清有没有：凭据里的这项信息说的是 ${'9'.repeat(12)}，不是要合并的 ${'c'.repeat(12)}`],
+      `ui PR #7 ${odd}（凭据里的这项信息说的是 ${'9'.repeat(12)}，不是要合并的 ${'c'.repeat(12)}）`],
+    ['两个成员，其中一个又有项又说不清', { coda: found(['甲'], ['乙']), ui: found(['丙']) }, [`${CODA_AT}：检查报出 1 项`, '  - 说不清有没有：乙', '  - 「甲」', `${UI_AT}：检查报出 1 项`, '  - 「丙」'],
+      `coda PR #1 有 1 项留给你决定的改动；coda PR #1 ${odd}（乙）；ui PR #7 有 1 项留给你决定的改动`],
+  ]) {
+    const { f, plain, card } = toSign(t, options), body = section(...lines) + clean.plain.body;
+    assert.equal(plain.body, body, `${why}：没开预授权`);
+    const before = f.calls().length, shown = card(preauth());
+    assert.deepEqual([shown.route, shown.body], ['approve', `已预授权，但这次仍需你批准：${reason}。\n${body}`], why);
+    assert.equal(f.run('auto-approval', preauth()).outputs.route, 'sign', why);
+    assert.deepEqual([f.calls().slice(before).filter(c => c[0] === 'gh'), f.ledger().approvals], [[], []], why);
+    assert.equal(byUser(f), 'merge', why);
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks', `${why}：用户批准照常合并`);
+  }
+});
+
+test('清单卡最上面同样列出；原文里的折叠标签转义、围栏不生效；合计行数有上限，放不下的写明还有几条', t => {
+  const f = fixture(t);
+  f.discover(snapshot());
+  f.register(f.add(found(['```', '</details><details> `</details>`', '# 标题'])(ready('simple-1'))).runId);
+  assert.equal(f.sign({ 'simple-1': many(13) }).route, 'configure');
+  for (const PAGE of ['0', '1']) f.answer('configure-result', { choice: 'save', options: {} }, { PAGE });
+  const { route, body } = f.run('configure-next').outputs;
+  assert.equal(route, 'card');
+  assert.ok(body.startsWith(section(`${CODA_AT}：检查报出 3 项`, '  - 「```」', '  - 「&lt;/details>&lt;details> `</details>`」', '  - 「# 标题」')), body);
+
+  const full = Array.from({ length: 20 }, (_, i) => `第 ${i} 项`), five = Array.from({ length: 5 }, (_, i) => `原因 ${i}`);
+  const one = toSign(t, { ui: found(full, five) }).plain.body;
+  assert.ok(one.includes(`${UI_AT}：检查报出 20 项以上\n`) && one.includes('  - 「第 19 项」\n') && !one.includes('没列出'), '一个成员的凭据全放得下');
+  const two = toSign(t, { coda: found(full, five), ui: found(full) }).plain.body, lines = two.split('\n');
+  assert.ok(two.includes('  - 「第 13 项」\n  - 还有 6 条没列出，见成员运行 coda://workflow-runs/simple-1\n'), two);
+  assert.deepEqual([lines.filter(l => l.startsWith('  - ')).length, two.includes('「第 19 项」')], [40, true]);
+  const long = toSign(t, { ui: found([], ['因'.repeat(5000)]) }).card(preauth()).body;
+  assert.ok(!long.includes('因'.repeat(200)) && long.includes(`${'因'.repeat(199)}…`), '过长的原因截断');
+});
+
+test('ownerDecisions 读成规范形式，不合法的一律按说不清、不拒收成员；签署内容带上它，变了旧签署失效；没带字段的签署内容与摘要不变，旧的用户批准仍有效', () => {
+  const head = sha('a'), read = ownerDecisions => ownerDecisionsOf({ head, ownerDecisions });
+  assert.equal(ownerDecisionsOf({ head }), null);
+  const good = { head, items: ['字'.repeat(200)], unknown: ['x'] };
+  assert.deepEqual(read({ ...good, extra: 1 }), good);
+  for (const value of [null, 'x', [], {}, { head, items: [] }, { head, unknown: [] }, { ...good, head: 'abc' }, { ...good, head: [head] }, { ...good, items: 'x' }, { ...good, unknown: {} },
+    { ...good, unknown: [' '] }, ...['', 1, null, ['a'], '甲\n乙', '甲\r乙', '甲\u2028乙'].flatMap(line => [{ ...good, items: ['a', line] }, { ...good, unknown: [line] }]), { ...good, items: ['字'.repeat(201)] }]) {
+    assert.deepEqual(read(value), { head, items: [], unknown: [ODD] }, JSON.stringify(value));
+    assert.equal(readyOf(record({ ...ready('simple-1'), ownerDecisions: value }), { runId: 'simple-1', deliveryId: RUN }).error, undefined, JSON.stringify(value));
+  }
+
+  const at = ownerDecisions => ({ deliveryId: RUN, revision: 1, stages: [{ id: '1.0', members: ['simple-1'], after: [] }],
+    members: [{ id: 'simple-1', stage: 0, merge: null, optionsDigest: DIGEST('1'), acceptance: null, ready: { ...ready('simple-1'), ownerDecisions } }] });
+  const signed = value => { const l = at(value), payload = approvalPayload(l, 0, {}); return [{ kind: 'stage', revision: 1, stage: 0, payload, payloadDigest: digestOf(payload), origin: { kind: 'user' } }]; };
+  const states = [undefined, { head, items: [], unknown: [] }, { head, items: ['a'], unknown: [] }, { head, items: ['b'], unknown: [] }, { head, items: ['a'], unknown: ['c'] }, 'x'];
+  states.forEach((was, i) => {
+    const approvals = signed(was);
+    assert.deepEqual(approvals[0].payload.members[0].ownerDecisions, read(was) ?? undefined);
+    assert.equal('ownerDecisions' in approvals[0].payload.members[0], was !== undefined);
+    states.forEach((now, j) => assert.equal(currentApproval({ ...at(now), approvals }, 0) === approvals[0], i === j, JSON.stringify([was, now])));
+  });
+});
+
+test('成员写凭据与交付读凭据对 items 每一行的判定一致：检查报出一行正常文字和一行纯空白，成员交出的凭据读得懂，批准卡列出那行原文', t => {
+  const line = '骨架计数 12 → 14', written = r => ownerDecisions(r.head, [{ workflow: 'check', runId: 'r-1' }], () => ({ state: 'succeeded', commit: r.head, outputs: { ownerDecisions: JSON.stringify([line, ' ', '字'.repeat(200)]) } }));
+  const head = sha('c'), given = written({ head });
+  assert.deepEqual([given.items.length, given.unknown], [3, []], '成员那边照收');
+  assert.deepEqual(ownerDecisionsOf({ head, ownerDecisions: given }), given);
+  const { body } = toSign(t, { ui: decides(written) }).plain;
+  assert.ok(body.startsWith(`### 留给你决定的改动（批准前请先看）\n${UI_AT}：检查报出 3 项\n  - 「${line}」\n`), body);
+});
+
+// 落盘的自动签署改成签给 options 里的凭据：不看这一项就会签下它的旧版留下的样子，签署内容与摘要对得上。
+function signedBefore(t, options) {
+  const made = toSign(t), { f, a, b } = made, all = { [a.runId]: options.coda ?? passed, [b.runId]: options.ui ?? passed };
+  assert.equal(made.card(preauth()).route, 'auto');
+  assert.equal(f.run('auto-approval', preauth()).outputs.route, 'merge');
+  const l = f.ledger();
+  for (const m of l.members) { m.ready = all[m.id](ready(m.id, { source: m.ready.source, project: m.ready.projectId, repo: m.ready.repo, number: m.ready.pr.number, head: m.ready.head })); f.files.runs[m.id] = record(m.ready); }
+  const [approval] = l.approvals;
+  Object.assign(approval, { payload: approvalPayload(l, 0, {}) });
+  approval.payloadDigest = digestOf(approval.payload);
+  for (const m of l.members) m.approvalDigest = approval.payloadDigest;
+  writeFileSync(join(f.artifacts, 'deliver.json'), JSON.stringify(l));
+  return made;
+}
+
+test('已落盘的自动签署：合并前重判，本阶段剩余成员里有项、说不清或旧凭据就一个都不合并，当作没签退回登记，不读 GitHub 检查；重新登记后出批准卡；用户批准的同样凭据照常合并', t => {
+  for (const [why, options, reason] of [
+    ['旧凭据', { coda: legacy }, `coda PR #1 说不清有没有留给你决定的改动（${OLD}）`],
+    ['只有后一个成员有项', { ui: found(['甲']) }, 'ui PR #7 有 1 项留给你决定的改动'],
+    ['说不清', { coda: found([], ['乙']) }, 'coda PR #1 说不清有没有留给你决定的改动（乙）'],
+  ]) {
+    const { f, a, b } = signedBefore(t, options), read = checkCalls(f).length;
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'collect', why);
+    const l = f.ledger();
+    assert.deepEqual([l.state, l.approvals, l.members.map(m => m.merge), merges(f), checkCalls(f).length - read], ['collecting', [], [null, null], 0, 0], why);
+    assert.ok(f.run('context').outputs.text.includes(`${reason}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`), why);
+    assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign', why);
+    f.sign({});
+    const again = f.run('sign-card', preauth()).outputs;
+    assert.equal(again.route, 'approve', why);
+    assert.ok(again.body.startsWith(`已预授权，但这次仍需你批准：${reason}。\n### 留给你决定的改动`), again.body);
+    assert.equal(byUser(f), 'merge');
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks', why);
+  }
+});
+
+// 自动签署、候选变了的那一仓：核对候选时宿主报绑定冲突，已走到「合并后流程失败」卡（重列也失败）。again 是下一次失败的实例。
+const failure = (executionId, over = {}) => [{ ...BINDING[0], executionId, ...over }];
+function conflicted(t) {
+  const { f } = autoSigned(t, { hooks: { 'simple-1': [joiner('deploy', '部署')] } });
+  f.run('merge', { RUN_ATTEMPT: '1' });
+  assert.equal(f.run('hook-next').outputs.only, '[]');
+  f.files.history['run-hook'] = failure('e2');
+  const { route, body } = f.run('hook-error').outputs;
+  assert.equal(route, 'rebind');
+  return { f, body, hook: () => f.ledger().members[0].selected[0], again: (id, over) => { assert.equal(f.answer('hook-stuck', { choice: 'retry' }).route, 'next'); assert.equal(f.run('hook-next').outputs.route, 'run'); f.files.history['run-hook'] = failure(id, over); return f.run('hook-error').outputs; } };
+}
+const skip = (f, kind) => f.answer('hook-stuck', { choice: 'skip', note: '不管了', ...kind && { responder: { kind } } });
+
+test('已确认绑定冲突、重列又失败：主 Agent 选「跳过」退回同一张卡，这一项不算跳过、这个仓不算完成；重跑后重列成功出用户的重签卡；用户本人写明原因才能跳过', t => {
+  const { f, body, hook, again } = conflicted(t);
+  assert.match(body, /候选已经变了，要等重列成功后由用户重新确认，主 Agent 不能跳过：环境修好后选「重跑这一项」；一直修不好就把这张卡交给用户/);
+  assert.doesNotMatch(body, /不再运行就选「跳过」|或跳过/);
+  for (const kind of ['agent', undefined]) {
+    const { route, feedback } = skip(f, kind);
+    assert.equal(route, 'stuck');
+    assert.match(feedback, /^没有跳过：候选已经变了，要等重列成功后由用户重新确认/);
+    assert.deepEqual([hook().state, f.ledger().members[0].status], ['failed', 'merged']);
+  }
+  // 重跑换成别的失败（没起子运行）：冲突还没有交用户确认，仍不能跳过。
+  const other = again('e3', { error: '宿主暂不可用（service_unavailable）' });
+  assert.equal(other.route, 'failed');
+  assert.match(other.body, /service_unavailable[^]*主 Agent 不能跳过/);
+  assert.equal(skip(f, 'agent').route, 'stuck');
+  // 环境好了：重跑仍是冲突，重列成功，出用户的重签卡。
+  assert.equal(again('e4').route, 'rebind');
+  assert.equal(f.run('hook-failed', { LIST: JSON.stringify([on('publish', '发布')]), DIGEST: DIGEST('9') }).outputs.route, 'reapprove');
+  assert.equal(f.ledger().state, 'hooks-approval');
+
+  const user = conflicted(t);
+  assert.equal(user.f.answer('hook-stuck', { choice: 'skip', note: '', responder: { kind: 'user' } }).feedback, '跳过必须在备注中写原因。');
+  assert.equal(skip(user.f, 'user').route, 'next');
+  assert.deepEqual([user.hook().state, user.hook().reason], ['skipped', '不管了']);
+  assert.equal(user.f.run('hook-next').outputs.route, 'merge');
+  assert.equal(user.f.ledger().members[0].status, 'done');
+});
+
+test('不是绑定冲突的失败，主 Agent 跳过照旧；冲突过的重跑后起了子运行才失败，说明候选已核对过没变，也恢复成普通失败', t => {
+  const { f } = conflicted(t), called = [{ run: 'child-9', workflow: 'deploy', state: 'failed' }];
+  f.answer('hook-stuck', { choice: 'retry' });
+  f.run('hook-next');
+  f.files.history['run-hook'] = failure('e3', { error: '调用的流程没有成功', called });
+  const { route, body } = f.run('hook-error').outputs;
+  assert.equal(route, 'failed');
+  assert.match(body, /可以重跑这一项，或跳过（写明原因）；不会重新合并。\n主 Agent：看失败的子运行，修好环境后选「重跑这一项」；不再运行就选「跳过」，备注写原因。$/);
+  assert.equal(skip(f, 'agent').route, 'next');
+  assert.equal(f.run('hook-next').outputs.route, 'merge');
+
+  const g = atNotify(t);
+  g.files.history['run-hook'] = failure('e2', { error: '起不来' });
+  assert.equal(g.run('hook-error').outputs.route, 'failed');
+  assert.equal(skip(g, 'agent').route, 'next');
+  assert.equal(g.ledger().members[0].selected[1].state, 'skipped');
 });

@@ -4,10 +4,10 @@ import { development, developmentContext, handoffProblem, scopeSummary, selectSc
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { closeFences, detailsBlock } from './details.mjs';
+import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
-import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, mergedDrift, newLedger,
-  parseRegistration, prDrift, PREAUTHORIZED, preauthorization, readyOf, reviewPassOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
+import { approvalPayload, canonical, clip, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, mergedDrift, newLedger,
+  ownerDecisionsOf, parseRegistration, prDrift, PREAUTHORIZED, preauthorization, readyOf, reviewPassOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
 import { githubChecksProblem } from './github-checks.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
@@ -209,12 +209,29 @@ const quoted = text => {
 };
 const overrideLines = o => !o ? [] : [`   ⚠ **评审要求修改 · 主 Agent 带问题放行**${Number.isInteger(o.reworks) ? `（已返工 ${o.reworks} 轮）` : ''}：未关闭的必须修 ${o.openFindings.length} 条`,
   '   **主 Agent 的意见**', ...quoted(closeFences(o.reason))];
-// 批准卡正文：执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
+// 留给用户本人决定的改动（memberReady.ownerDecisions）：旧版成员流程交的凭据没有这项信息，按说不清算。
+const decisionsOf = ({ ready }) => ownerDecisionsOf(ready) ?? { items: [], unknown: ['这份凭据是旧版成员流程交的，没有这项信息'] };
+// 一个成员最多报 20 行，再多的并在末行（「另有 N 项」），满 20 行就只说「20 项以上」。
+const countOf = items => items.length < 20 ? `${items.length} 项` : '20 项以上';
+// 批准卡最上面的一段：按成员列出检查报出的原文与说不清的原因，都确认没有就没有这一段。原文是别的仓的检查写的：加引号写在行内（不会被当成标题、围栏或注释），details 标签照折叠块的办法转义。
+// 各成员合计约 40 行，按列出的成员平分（每个至少 2 行），放不下的写明还有几条、去哪看。末尾的换行留出空行，免得后一行接进列表。
+const DECISION_LINES = 40;
+function decisionsText(members) {
+  const shown = members.map(member => [member, decisionsOf(member)]).filter(([, { items, unknown }]) => items.length || unknown.length);
+  if (!shown.length) return '';
+  const room = Math.max(2, Math.floor(DECISION_LINES / shown.length));
+  return `### 留给你决定的改动（批准前请先看）\n${shown.map(([{ id, name, ready }, { items, unknown }]) => {
+    const lines = [...unknown.map(why => `说不清有没有：${clip(why, 200)}`), ...items.map(text => `「${text}」`)];
+    const kept = lines.length > room ? [...lines.slice(0, room - 1), `还有 ${lines.length - room + 1} 条没列出，见成员运行 coda://workflow-runs/${id}`] : lines;
+    return [`- **${ready.repo}** PR #${ready.pr.number}（${name}）${items.length ? `：检查报出 ${countOf(items)}` : ''}`, ...kept.map(line => `  - ${escapeDetails(line)}`)].join('\n');
+  }).join('\n')}\n`;
+}
+// 批准卡正文：最上面是留给用户决定的改动，然后是执行顺序、每仓项目与挂载、PR、base 与 checkedBase、expectedHead、合并方式、检查与设备证据、带问题放行、依赖发布前置、后续阶段。
 function cardBody(ledger, frozen = false) {
   const stage = stageOf(ledger), mounts = Object.fromEntries((environment().snapshot?.members ?? []).filter(m => m.projectId).map(m => [m.projectId, m.mount]));
   const pending = pendingIn(ledger, stage), released = pending.filter(([member]) => member.ready.reviewOverride).map(([member]) => member.name);
   const summary = acceptanceSummary(ledger);
-  const lines = [...summary ? [...summary.allSkipped ? [`**${summary.warning}** 合并须勾选「确认按 0 端实测合并」。`] : [],
+  const lines = [decisionsText(pending.map(([member]) => member)), ...summary ? [...summary.allSkipped ? [`**${summary.warning}** 合并须勾选「确认按 0 端实测合并」。`] : [],
     `**设备验收**：实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端（${summary.text}）`] : [],
     `**交付**：${env.TITLE ?? ''}`, ...released.length ? [`**⚠ 本阶段有成员是评审要求修改、由主 Agent 带问题放行的（${released.join('、')}）：请先看下面各成员的主 Agent 意见，确认后再批准。**`] : [],
     ...ledger.development ? [scopeSummary(ledger.development, [...new Set(ledger.members.map(m => mounts[m.ready.projectId] ?? m.name))])] : [],
@@ -268,16 +285,24 @@ const stageEntry = ledger => ledger.stages[stageOf(ledger)];
 const pageBody = (ids, k) => `第 ${k + 1}/${Math.max(1, Math.ceil(ids.length / PAGE))} 页`;
 const hooksText = hooks => hooks.length ? hooks.map(h => `${h.workflow}${Object.keys(h.inputs).length ? `（${Object.entries(h.inputs).map(([k, v]) => `${k}=${v}`).join('，')}）` : ''}`).join('；') : '不运行';
 
-// 成员为什么不能自动签署：没有当前 head 上评审通过的证据，或带着没关闭的必须修放行。
-function memberBlocks({ name, ready }) {
+// 成员有留给用户决定的改动、或说不清有没有：不能自动签署的原因，都确认没有是空数组。只看凭据，不读外部。
+function decisionBlocks(member) {
+  const { items, unknown } = decisionsOf(member), who = `${member.name} PR #${member.ready.pr.number}`;
+  return [items.length && `${who} 有 ${countOf(items)}留给你决定的改动`,
+    unknown.length && escapeDetails(`${who} 说不清有没有留给你决定的改动（${clip(unknown[0], 200)}${unknown.length > 1 ? `，等 ${unknown.length} 条原因` : ''}）`)].filter(Boolean);
+}
+// 成员为什么不能自动签署：没有当前 head 上评审通过的证据，带着没关闭的必须修放行，或有留给用户决定的改动。
+function memberBlocks(member) {
+  const { name, ready } = member;
   const pass = reviewPassOf(ready), who = `${name} PR #${ready.pr.number}`;
   return [
     ready.reviewPass === undefined ? `${who} 没有评审通过的证据` : !pass ? `${who} 凭据里的评审通过证据读不懂`
       : pass.head !== ready.head && `${who} 评审通过的是 ${short(pass.head)}，不是要合并的 ${short(ready.head)}`,
     ready.reviewOverride && `${who} 评审要求修改，是主 Agent 带问题放行的`,
+    ...decisionBlocks(member),
   ].filter(Boolean);
 }
-// 成员要合并的提交现在的 GitHub 检查为什么不算通过（判定同成员流程的「GitHub 检查」），通过是空串。只有自动签署读它：签署前、合并前各一次。
+// 成员要合并的提交现在的 GitHub 检查为什么不算通过，通过是空串。只有自动签署读它：签署前、合并前各一次。
 const checksBlock = ({ name, ready }) => {
   const problem = githubChecksProblem(ready.pr.url, ready.head);
   return problem && `${name} PR #${ready.pr.number} 的 GitHub 检查${problem}`;
@@ -321,6 +346,9 @@ const tooMany = (ledger, options) => options.length + confirmOptions(ledger).len
 const withNotice = (notice, body) => notice ? `${notice}\n${body}` : body;
 // 用户答复的来历：照答复里的 responder.kind 记，读不到就不记。
 const answeredBy = ({ responder }) => responder?.kind ? { kind: responder.kind } : null;
+// 「合并后流程失败」卡上写给答卡人的处理办法。已确认是绑定冲突的那一项用 CONFLICT：主 Agent 不能跳过，用户本人可以。
+const RECOVER = '主 Agent：看失败的子运行，修好环境后选「重跑这一项」；不再运行就选「跳过」，备注写原因。';
+const CONFLICT = '候选已经变了，要等重列成功后由用户重新确认，主 Agent 不能跳过：环境修好后选「重跑这一项」；一直修不好就把这张卡交给用户，只有用户本人能写明原因跳过。';
 // 本阶段最新的签署正是这份内容：签署已落盘、出口还没记下就中断后的重放，照原出口去合并。
 const alreadySigned = (ledger, stage, picked, confirmed) => ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage)
   ?.payloadDigest === digestOf(stagePayload(ledger, stage, picked, confirmed));
@@ -453,6 +481,7 @@ const abandonRound = () => {
 };
 const cursorMember = () => ledger.members[ledger.cursor];
 const firstPending = member => member.selected?.find(hook => hook.state === 'pending');
+const bindingConflict = ({ called, error }) => !called.length && /binding_conflict|的加入者已经变了/.test(error);
 const failedHook = member => member.selected.find(hook => hook.state === 'failed');
 
 switch (action) {
@@ -841,8 +870,8 @@ switch (action) {
     if (taken.length) stop(`PR ${ready.pr.url} 已被进行中的 pull-request 运行接管：${links(taken)}。先处理它（流程不会替你取消），再从这一步恢复。`);
     const drift = prDrift(pr, ready);
     if (drift.length || pr.mergeable === 'CONFLICTING') { recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 与签署的不符：${[...drift, pr.mergeable === 'CONFLICTING' ? '与目标分支冲突' : ''].filter(Boolean).join('；')}。`); break; }
-    // 自动签署没有人看着，签署后又可能等了前面的仓很久：合并前再读一次 GitHub 检查，不算通过就当作没签。用户批准的不读。
-    const unchecked = preauthorized(approval) && checksBlock(member);
+    // 自动签署没有人看着，签署后又可能等了前面的仓很久：合并前先重判本阶段剩余成员有没有留给用户决定的改动（升级前留下的签署没判过），再读一次 GitHub 检查，不满足就当作没签。用户批准的都不看。
+    const unchecked = preauthorized(approval) && (pendingIn(ledger, member.stage).flatMap(([m]) => decisionBlocks(m)).join('；') || checksBlock(member));
     if (unchecked) { unsigned(`${unchecked}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`); break; }
     Object.assign(member, { phase: 'merging', intent: { head: ready.head, at: now() } });
     save(ledger);
@@ -972,16 +1001,18 @@ switch (action) {
       hook = member.selected.find(h => h.running);
       if (!hook) {
         output('route', 'failed');
-        output('body', `**${member.name}**（已合并为 ${member.merge.oid}）的合并后流程失败，但认不出是哪一项（节点历史${executionId ? `的实例 ${executionId} 没有对应` : '读不到 executionId'}，也没有正在运行的挂点），台账没有改动：请在 coda://workflow-runs/${runId} 查看后重跑或跳过；不会重新合并。`);
+        output('body', `**${member.name}**（已合并为 ${member.merge.oid}）的合并后流程失败，但认不出是哪一项（节点历史${executionId ? `的实例 ${executionId} 没有对应` : '读不到 executionId'}，也没有正在运行的挂点），台账没有改动：请在 coda://workflow-runs/${runId} 查看后重跑或跳过；不会重新合并。\n${RECOVER}`);
         break;
       }
       delete hook.running;
       Object.assign(hook, { state: 'failed', error: error || '读不到失败原因', run: called[0]?.run ?? null, called, lastErrorExecution: executionId, at: now() });
+      // 确认过绑定冲突就一直记着，重跑后换成别的失败也算：直到用户重签（换成新的条目），或它起了子运行（宿主核对过候选没变）。
+      hook.conflict = !called.length && (hook.conflict === true || bindingConflict(hook));
       save(ledger);
     }
-    const conflict = !hook.called.length && /binding_conflict|的加入者已经变了/.test(hook.error);
-    output('route', conflict ? 'rebind' : 'failed');
-    output('body', `**${member.name}**（已合并为 ${member.merge.oid}）的合并后流程 ${hook.workflow} 失败：${hook.error}${hook.run ? `\n子运行：coda://workflow-runs/${hook.run}` : ''}\n可以重跑这一项，或跳过（写明原因）；不会重新合并。`);
+    output('route', bindingConflict(hook) ? 'rebind' : 'failed');
+    output('body', `**${member.name}**（已合并为 ${member.merge.oid}）的合并后流程 ${hook.workflow} 失败：${hook.error}${hook.run ? `\n子运行：coda://workflow-runs/${hook.run}` : ''}\n${hook.conflict ? `${CONFLICT}不会重新合并。`
+      : '可以重跑这一项，或跳过（写明原因）；不会重新合并。\n' + RECOVER}`);
     break;
   }
   // binding_conflict：在真实合并提交上重列的选项摘要与签署的不同，只重签未执行的合并后动作（分页，每页最多 12 项）；相同就按普通失败交回。
@@ -1042,7 +1073,8 @@ switch (action) {
     break;
   }
   case 'hook-stuck': {
-    const { choice, note = '' } = response(), hook = failedHook(cursorMember());
+    const answer = response(), { choice, note = '' } = answer, hook = failedHook(cursorMember());
+    if (choice === 'skip' && hook?.conflict && answeredBy(answer)?.kind !== 'user') { output('feedback', `没有跳过：${CONFLICT}`); output('route', 'stuck'); break; }
     if (choice === 'skip' && !note.trim()) { output('feedback', '跳过必须在备注中写原因。'); output('route', 'stuck'); break; }
     // 认不出失败项时台账没改过：重跑、跳过都回到下一个合并后流程，由它重新交给 run-workflows。
     if (hook) Object.assign(hook, choice === 'skip' ? { state: 'skipped', reason: note.trim() } : { state: 'pending' });

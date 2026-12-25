@@ -1,11 +1,12 @@
 // 需求运行（README.md「监督开发」）：一个需求一条需求分支 req/<运行 ID>，主 Agent 在「需求进行中」派块（piece，本运行调用的子运行）往里提改动，提交验收后需求分支开 PR 进目标分支。
 // 每步的工作区都会回收；反馈与汇报暂存在本次运行的产物里。进度以 GitHub 为准：需求分支、已合并的块和需求分支进目标分支的 PR，从头重跑也接得上。
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
+import { ownerDecisions } from './owner-decisions.mjs';
 import { saveAtomic } from './deliver-lib.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
@@ -26,6 +27,11 @@ const contractOf = () => {
 // 本插件模块（main.mjs）经 `coda self` 回答的只读运行记录：步骤不碰数据库。
 const self = (name, input) => JSON.parse(command('coda', ['self', name, JSON.stringify(input)]));
 const stop = text => { console.error(text); process.exit(1); };
+// 一个检查运行的结果：读不到抛错或是 null，不像 self 那样让步骤退出。
+const checkRun = run => {
+  const { found, spec, status } = JSON.parse(execFileSync('coda', ['self', 'run', JSON.stringify({ run })], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+  return found === false ? null : { state: status.state, commit: spec.commit, outputs: status.outputs };
+};
 
 // 整体评审还没关的必须修，没被独立评审关掉就一直待复核（state.pendingMust { head, must }）：整体评审随版本作废（voidGates）、需求运行从头重跑
 // （branch 重写 develop.json）都留下它们；有更早留下的就沿用。新 head 上的整体评审评完、给出新结论才清掉（overall-reviewed）。
@@ -866,6 +872,7 @@ switch (action) {
       repo: `${url.host}/${url.repo}`, pr: { number: Number(url.number), url: url.url }, base: state.base, checkedBase: now.baseRefOid, head: now.headRefOid,
       method: 'merge',
       checks: { checkRuns: state.checks.runs, premergeRuns: JSON.parse(env.PREMERGE_RUNS), githubHead: now.headRefOid } };
+    ready.ownerDecisions = ownerDecisions(ready.head, [...ready.checks.checkRuns, ...ready.checks.premergeRuns], checkRun);
     // 这一版带问题放行：附上放行记录（可选字段，v1 其余字段不变），交付在批准卡上写明、纳入签署内容。
     const override = reviewOverride();
     if (override) ready.reviewOverride = override;

@@ -73,11 +73,12 @@
 - 每个仓的项目检查、合并前检查、GitHub 检查都通过；
 - 每个仓当前这次提交都有干净的评审结论，没有带问题放行的；
 - 设备验收不是全部跳过；
-- 合并后要跑的流程里，默认勾选的那些不需要你填字。
+- 合并后要跑的流程里，默认勾选的那些不需要你填字；
+- 各仓的检查没有报出留给你决定的改动（报了，或者说不清有没有，都算不满足）。
 
 任何一条不满足，照常出批准卡等你，卡上会写明原因。
 
-项目规则里留给你批准时决定的事，预授权后不再问你。
+只写在项目规则里、没有检查能报出来的事，机器拦不到，预授权后不会再问你。
 
 合并之后如果发现合并后流程的候选和签署时不一样，后续流程先不跑，出一张卡让你重新确认；那时合并已经完成，和你手动批准时一样。
 
@@ -576,7 +577,6 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     <sequenceFlow id="rebind-done" sourceRef="after-rebind" targetRef="hook-next" />
     <userTask id="hook-stuck" name="合并后流程失败" coda:noteLabel="跳过的原因">
       <documentation>{{hook-error.body}}
-主 Agent：看失败的子运行，修好环境后选「重跑这一项」；不再运行就选「跳过」，备注写原因。
 {{if hook-stuck-result.feedback = null then "" else hook-stuck-result.feedback}}</documentation>
       <extensionElements><coda:choice id="retry" name="重跑这一项" primary="true" /><coda:choice id="skip" name="跳过" /></extensionElements>
     </userTask>

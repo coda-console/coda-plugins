@@ -662,14 +662,55 @@ test('memberReady 的 reviewPass：交出的提交上评审通过才有；没评
   review('APPROVE', second); assert.deepEqual(pass(), { head: second, kind: 'simple' });
 });
 
+test('memberReady 的 ownerDecisions：汇各项目检查报出的行，先 check 后 premerge；没有这个键的检查不参与，说不清的记进 unknown、步骤照常成功', t => {
+  const f = fixture(t), { head, env } = gated(f);
+  const passed = ownerDecisions => ({ state: 'succeeded', commit: head, outputs: ownerDecisions === undefined ? {} : { ownerDecisions } });
+  // checks、premerge：按运行 ID 写的运行记录，undefined 是读不到。
+  const hand = (checks, premerge = {}) => {
+    const runs = group => Object.keys(group).map(runId => ({ workflow: `wf-${runId}`, runId, state: 'succeeded' }));
+    const out = f.run('ready', READY(env, { CHECK_RUNS: JSON.stringify(runs(checks)), PREMERGE_RUNS: JSON.stringify(runs(premerge)),
+      CODA_RUNS: JSON.stringify({ ...RUNS, ...checks, ...premerge }) }));
+    assert.equal(out.route, 'ready');
+    const { ownerDecisions } = JSON.parse(out.memberReady);
+    assert.equal(ownerDecisions.head, head);
+    return ownerDecisions;
+  };
+  const none = { head, items: [], unknown: [] };
+  assert.deepEqual(hand({}), none, '没有检查');
+  assert.deepEqual(hand({ c1: passed('[]') }), none);
+  assert.deepEqual(hand({ c1: passed(undefined) }, { p1: { state: 'succeeded', commit: head } }), none, '没有这个键、没有任何结束输出：跳过');
+  assert.deepEqual(hand({ c1: passed('["改了登录权限","删了一张表"]') }, { p1: passed('["改了发布脚本"]') }).items, ['改了登录权限', '删了一张表', '改了发布脚本']);
+  const doubt = (record, why) => {
+    const { items, unknown } = hand({ c1: record }, { p1: passed('["照收"]') });
+    assert.deepEqual(items, ['照收'], why);
+    assert.equal(unknown.length, 1, why);
+    assert.match(unknown[0], new RegExp(`^检查 wf-c1（运行 c1）：.*${why}`));
+  };
+  doubt(undefined, '读不到运行记录');
+  doubt({ ...passed('["a"]'), state: 'failed' }, '没有成功结束（failed）');
+  doubt({ ...passed('["a"]'), commit: 'a'.repeat(40) }, '不是本次交付的提交');
+  for (const [value, why] of [['不是 JSON', '不是合法 JSON'], ['{"a":1}', '不是数组'], ['["a","b\\nc"]', '第 2 项'], [JSON.stringify(['字'.repeat(201)]), '第 1 项'],
+    ['[""]', '第 1 项'], ['[1]', '第 1 项'], [JSON.stringify(Array(21).fill('a')), '超过 20 项'],
+    [['[]'], '不是字符串'], [1, '不是字符串'], [{}, '不是字符串'], [null, '不是字符串'], [false, '不是字符串']]) doubt(passed(value), why);
+  // 恰好到上限的照收。
+  assert.deepEqual(hand({ c1: passed(JSON.stringify(['字'.repeat(200), ...Array(19).fill('a')])) }), { head, items: ['字'.repeat(200), ...Array(19).fill('a')], unknown: [] });
+  // 合计超过 20 行、说不清超过 5 条：并成最后一行。
+  const lines = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
+  assert.deepEqual(hand({ c1: passed(JSON.stringify(lines('甲', 20))) }, { p1: passed(JSON.stringify(lines('乙', 5))) }).items, [...lines('甲', 19), '另有 6 项，见各检查的报告']);
+  const many = hand(Object.fromEntries(lines('m', 7).map(id => [id, undefined]))).unknown;
+  assert.deepEqual([many.length, many.at(-1)], [5, '另有 3 个检查说不清，见各检查的运行']);
+});
+
 test('交付的门禁前记下目标分支与提交，门禁后版本没变才交出 memberReady，PR 没有别的运行跟着；它不合并', t => {
   const f = fixture(t), { head, env, base } = gated(f);
   assert.deepEqual(f.state().gate, { baseRefName: 'main', baseRefOid: base, headRefOid: head });
   const checkRuns = [{ workflow: 'check', runId: 'c1', state: 'completed' }], premergeRuns = [{ workflow: 'premerge', runId: 'p1', state: 'completed' }];
-  const ready = f.run('ready', READY(env, { METHOD: 'rebase', CHECK_RUNS: JSON.stringify(checkRuns), PREMERGE_RUNS: JSON.stringify(premergeRuns) }));
+  const passed = { state: 'succeeded', commit: head };
+  const ready = f.run('ready', READY(env, { METHOD: 'rebase', CHECK_RUNS: JSON.stringify(checkRuns), PREMERGE_RUNS: JSON.stringify(premergeRuns),
+    CODA_RUNS: JSON.stringify({ ...RUNS, c1: passed, p1: passed }) }));
   assert.equal(ready.route, 'ready');
   const expected = { v: 1, delivery: DELIVERY, source: 'simple', runId: 'run-1', attempt: 1, projectId: 'p1', repo: 'github.com/acme/app', pr: { number: 7, url: PR },
-    base: 'main', checkedBase: base, head, method: 'rebase', checks: { checkRuns, premergeRuns, githubHead: head } };
+    base: 'main', checkedBase: base, head, method: 'rebase', checks: { checkRuns, premergeRuns, githubHead: head }, ownerDecisions: { head, items: [], unknown: [] } };
   assert.deepEqual(JSON.parse(ready.memberReady), expected);
   assert.deepEqual(f.state().ready, expected);
   assert.ok(f.asked().some(args => args[1] === 'pull-request-runs' && args[2] === JSON.stringify({ project: 'p1', url: PR })), '问的是这个项目里跟着这个 PR 的运行');
@@ -879,7 +920,7 @@ test('交付里评审与带问题放行属于推送时的版本：H1 过审后�
   assert.deepEqual(released.reviewOverride, { by: 'agent', reworks: 0, reason: '上游已挡住',
     openFindings: [{ id: 'abc-1', level: 'must', title: '漏了空值', location: 'a.js:3', detail: '空值时崩溃' }] });
   assert.deepEqual([released.v, released.head, released.source, released.attempt], [1, h2, 'simple', 2]);
-  assert.deepEqual(Object.keys(released), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'reviewOverride']);
+  assert.deepEqual(Object.keys(released), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'ownerDecisions', 'reviewOverride']);
   const h3 = f.commit('three', '修好 GitHub 检查');
   f.run('push', env);
   assert.deepEqual([f.state().reviewed, f.state().reviewOverride, f.state().reworks], [false, undefined, 0]);

@@ -5,12 +5,12 @@ let handlers = [];
 
 export async function activate(coda) {
   handlers = [
-    // One run: where it is from, which project it is of, and whether it is this machine's.
+    // One run: where it is from, which project it is of, whether it is this machine's, the commit it ran on and its end outputs.
     coda.self.handle('run', async ({ run } = {}) => {
       const found = typeof run === 'string' && run ? await coda.get({ kind: RUN, id: run }) : null;
       if (!found) throw new Error('运行不存在或宿主暂不可用');
       const { spec, status } = found;
-      return { id: found.id, local: found.local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state };
+      return { id: found.id, local: found.local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, commit: spec.commit, outputs: status.outputs };
     }),
     // The runs of the project that have not ended and follow this pull request: the workflow `pull-request` of any provider
     // (the plugin's or a project's own of that name), keyed by the address in lower case, whichever session started them.

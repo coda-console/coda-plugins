@@ -12,7 +12,7 @@ import { instance } from '../../helpers/agent-instances.mjs';
 import { evaluateTyped, typedOutputs } from './feel.mjs';
 import { acceptanceHost } from './acceptance-host.mjs';
 import { checkLocalSync } from '../../helpers/local-sync.mjs';
-import { workflow, PR, owned, fixture, definition } from './develop-harness.mjs';
+import { workflow, PR, RUNS, owned, fixture, definition } from './develop-harness.mjs';
 
 const manifest = JSON.parse(readFileSync(new URL('../../../plugins/composer/package.json', import.meta.url), 'utf8'));
 
@@ -1671,19 +1671,65 @@ const ready = (f, extra = {}, code = 0) => f.run('ready', { DELIVERY: 'deliver-1
 
 test('交付：版本没变、没有别的运行跟着这个 PR，交出完整的 memberReady v1（与 simple 同型），attempt 逐次加一，gh 不带会话', t => {
   const f = fixture(t); delivered(f);
-  const first = ready(f).outputs, head = f.state().head;
+  const head = f.state().head, passed = { spec: { commit: head }, status: { state: 'succeeded' } };
+  f.env.CODA_RUNS = JSON.stringify({ ...RUNS, c1: passed, p1: passed });
+  const first = ready(f).outputs;
   assert.equal(first.route, 'ready');
   const expected = { v: 1, delivery: 'deliver-1', source: 'develop', runId: 'run-1', attempt: 1, projectId: 'p1', repo: 'github.com/example/fixture', pr: { number: 1, url: PR },
-    base: 'main', checkedBase: f.remote('main'), head, method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head }, reviewPass: { head, kind: 'overall' } };
+    base: 'main', checkedBase: f.remote('main'), head, method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head },
+    ownerDecisions: { head, items: [], unknown: [] }, reviewPass: { head, kind: 'overall' } };
   assert.deepEqual(JSON.parse(first.memberReady), expected);
   assert.deepEqual(Object.keys(JSON.parse(first.memberReady)), Object.keys(expected), '字段顺序同 simple');
   assert.equal(head, f.remote('req/run-1'));
-  assert.deepEqual(f.asked().slice(-2), [['self', 'run', JSON.stringify({ run: 'run-1' })], ['self', 'pull-request-runs', JSON.stringify({ project: 'p1', url: PR })]]);
+  assert.deepEqual(f.asked().slice(-4), [['self', 'run', JSON.stringify({ run: 'run-1' })], ['self', 'pull-request-runs', JSON.stringify({ project: 'p1', url: PR })],
+    ['self', 'run', JSON.stringify({ run: 'c1' })], ['self', 'run', JSON.stringify({ run: 'p1' })]]);
   assert.equal(JSON.parse(ready(f).outputs.memberReady).attempt, 2);
   assert.ok(f.calls().filter(c => c.args[0] === 'pr').every(c => c.thread === null && c.config === join(f.root, 'gh-config')), 'ready 的 gh 不带 CODA_THREAD_ID，GH_CONFIG_DIR 照旧');
   assert.ok(!f.calls().some(c => c.args[1] === 'merge'), '成员不写合并');
   const third = ready(f).outputs.memberReady;
   assert.deepEqual(f.state().ready, JSON.parse(third), '记下交出去的那一份，确认已合并核对它');
+});
+
+test('memberReady 的 ownerDecisions：汇各项目检查报出的行，先 check 后 premerge；没有这个键的检查不参与，说不清的记进 unknown、步骤照常成功', t => {
+  const f = fixture(t); delivered(f);
+  const head = f.state().head;
+  const passed = (ownerDecisions, spec = { commit: head }, state = 'succeeded') => ({ spec, status: { state, ...ownerDecisions !== undefined && { outputs: { ownerDecisions } } } });
+  // c1 是项目检查记下的那一个运行，其余按运行 ID 放进合并前检查；undefined 是读不到。
+  const hand = (check, premerge = {}) => {
+    const runs = Object.keys(premerge).map(runId => ({ workflow: `wf-${runId}`, runId, state: 'succeeded' }));
+    const out = ready(f, { PREMERGE_RUNS: JSON.stringify(runs), CODA_RUNS: JSON.stringify({ ...RUNS, c1: check, ...premerge }) }).outputs;
+    assert.equal(out.route, 'ready');
+    const { ownerDecisions } = JSON.parse(out.memberReady);
+    assert.equal(ownerDecisions.head, head);
+    return ownerDecisions;
+  };
+  const none = { head, items: [], unknown: [] };
+  assert.deepEqual(hand(passed('[]')), none);
+  assert.deepEqual(hand(passed(undefined), { p1: passed(undefined) }), none, '没有这个键：跳过');
+  assert.deepEqual(hand(passed('["改了登录权限","删了一张表"]'), { p1: passed('["改了发布脚本"]') }).items, ['改了登录权限', '删了一张表', '改了发布脚本']);
+  const doubt = (record, why) => {
+    const { items, unknown } = hand(record, { p1: passed('["照收"]') });
+    assert.deepEqual(items, ['照收'], why);
+    assert.equal(unknown.length, 1, why);
+    assert.match(unknown[0], new RegExp(`^检查 test（运行 c1）：.*${why}`));
+  };
+  doubt(undefined, '读不到运行记录');
+  doubt({ found: false }, '读不到运行记录');
+  doubt(passed('["a"]', undefined, 'cancelled'), '没有成功结束（cancelled）');
+  doubt(passed('["a"]', { commit: 'a'.repeat(40) }), '不是本次交付的提交');
+  for (const [value, why] of [['不是 JSON', '不是合法 JSON'], ['{"a":1}', '不是数组'], ['["a","b\\nc"]', '第 2 项'], [JSON.stringify(['字'.repeat(201)]), '第 1 项'],
+    ['[""]', '第 1 项'], ['[1]', '第 1 项'], [JSON.stringify(Array(21).fill('a')), '超过 20 项'],
+    [['[]'], '不是字符串'], [1, '不是字符串'], [{}, '不是字符串'], [null, '不是字符串'], [false, '不是字符串']]) doubt(passed(value), why);
+  // 恰好到上限的照收。
+  assert.deepEqual(hand(passed(JSON.stringify(['字'.repeat(200), ...Array(19).fill('a')]))), { head, items: ['字'.repeat(200), ...Array(19).fill('a')], unknown: [] });
+  // 合计超过 20 行、说不清超过 5 条：并成最后一行。
+  const lines = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
+  assert.deepEqual(hand(passed(JSON.stringify(lines('甲', 20))), { p1: passed(JSON.stringify(lines('乙', 5))) }).items, [...lines('甲', 19), '另有 6 项，见各检查的报告']);
+  const many = hand(undefined, Object.fromEntries(lines('m', 6).map(id => [id, undefined]))).unknown;
+  assert.deepEqual([many.length, many.at(-1)], [5, '另有 3 个检查说不清，见各检查的运行']);
+  // 两个插件各带一份判定，内容相同。
+  const copy = name => readFileSync(new URL(`../../../plugins/${name}/scripts/owner-decisions.mjs`, import.meta.url), 'utf8');
+  assert.equal(copy('composer'), copy('review'));
 });
 
 // reviewPass：交出的 head 有干净评审的证据。照流程走一遍提交验收，review 是评整体评审那一步做什么；plan 是这次按规则评不评。
@@ -2047,7 +2093,7 @@ test('交付：带问题放行的版本 memberReady（仍是 v1、原字段不�
   overriddenPiece(f, 'piece-1', commit);
   f.progress('submit', '汇报'); f.run('sync-base', { FIXER: 'false' }); f.run('pr'); f.run('checks-passed', { RUNS: JSON.stringify(CHECKS) });
   const member = JSON.parse(ready(f).outputs.memberReady);
-  assert.deepEqual(Object.keys(member), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'reviewOverride']);
+  assert.deepEqual(Object.keys(member), ['v', 'delivery', 'source', 'runId', 'attempt', 'projectId', 'repo', 'pr', 'base', 'checkedBase', 'head', 'method', 'checks', 'ownerDecisions', 'reviewOverride']);
   assert.equal(member.v, 1);
   assert.deepEqual(member.reviewOverride, { by: 'agent', reason: '块「块 piece-1」（运行 piece-1，已退回 4 轮）：\n只影响少见路径', openFindings: OPEN }, '收口为 { by, reason, openFindings }');
   // 从头重跑建需求分支：块的合入结果留着。
