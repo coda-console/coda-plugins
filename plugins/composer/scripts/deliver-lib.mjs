@@ -106,6 +106,19 @@ export function acceptanceSnapshot({ acceptance, confirmUnverified }) {
 const PASS_KINDS = ['overall', 'piece', 'simple'];
 export const reviewPassOf = ({ reviewPass: pass }) => isObject(pass) && [pass.head, pass.kind].every(value => typeof value === 'string')
   && SHA.test(pass.head) && PASS_KINDS.includes(pass.kind) ? { head: pass.head, kind: pass.kind } : null;
+// memberReady 的字段 ownerDecisions { head, items, unknown }（各检查报出的、留给用户本人决定的改动）的规范形式：items 是检查写的原文，unknown 是说不清的原因，两样都空就是确认没有。
+// 形状不对、或说的不是凭据的 head，按说不清处理，不拒收成员；没有这个字段（旧版成员流程交的）是 null。
+const oneLine = value => isText(value) && !/[\r\n\u2028\u2029]/.test(value);
+// items 每一行的判定同成员写凭据时的 linesOf（owner-decisions.mjs），纯空白的行也收：两边不一样会把合法凭据整份判成读不懂。
+const itemLine = value => typeof value === 'string' && value && value.length <= 200 && !/[\r\n\u2028\u2029]/.test(value);
+export function ownerDecisionsOf({ head, ownerDecisions: found }) {
+  if (found === undefined) return null;
+  const doubt = why => ({ head, items: [], unknown: [why] });
+  if (!(isObject(found) && typeof found.head === 'string' && SHA.test(found.head) && Array.isArray(found.items) && found.items.every(itemLine)
+    && Array.isArray(found.unknown) && found.unknown.every(oneLine))) return doubt('凭据里的这项信息读不懂');
+  if (found.head !== head) return doubt(`凭据里的这项信息说的是 ${found.head.slice(0, 12)}，不是要合并的 ${head.slice(0, 12)}`);
+  return { head, items: found.items, unknown: found.unknown };
+}
 // 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }。旧记录没有它，按来源未记录处理。
 export const PREAUTHORIZED = 'preauthorization';
 // 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null。
@@ -118,13 +131,14 @@ export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RU
 }
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
 // 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
-// 带了形状合法的 reviewPass 才多这个键：没带的成员，签署内容与摘要不变。
+// 带了形状合法的 reviewPass 才多这个键，带了 ownerDecisions 才多这个键（规范形式，就是批准卡列出的）：没带的成员，签署内容与摘要不变。
 export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
     run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
     acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
     reviewOverride: member.ready.reviewOverride ?? null, ...reviewPassOf(member.ready) && { reviewPass: reviewPassOf(member.ready) },
+    ...ownerDecisionsOf(member.ready) && { ownerDecisions: ownerDecisionsOf(member.ready) },
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
     later: ledger.stages.slice(stage + 1).map(later => later.members), acceptance: acceptanceSign && acceptanceSnapshot(acceptanceSign) };
@@ -139,7 +153,8 @@ export function currentApproval(ledger, stage) {
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
     && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null)
-    && canonical(signed.reviewPass ?? null) === canonical(reviewPassOf(member.ready)))) ? approval : null;
+    && canonical(signed.reviewPass ?? null) === canonical(reviewPassOf(member.ready))
+    && canonical(signed.ownerDecisions ?? null) === canonical(ownerDecisionsOf(member.ready)))) ? approval : null;
 }
 
 // —— 成员凭据 ——

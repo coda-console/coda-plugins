@@ -10,6 +10,7 @@ const URL_ = 'https://github.com/Acme/App/pull/7';
 const run = (id, spec, state = 'running', local = true) => ({ id, local, plugin: 'coda', spec: { project: 'p1', name: spec.workflow, commit: null, ref: null, inputs: {}, origin: { by: 'user' }, ...spec }, status: { state } });
 const RECORDS = [
   run('deliver-1', { workflow: 'deliver', plugin: 'composer' }),
+  { ...run('check-1', { workflow: 'check', plugin: null, commit: 'a'.repeat(40) }), status: { state: 'succeeded', outputs: { ownerDecisions: '["改了发布权限"]' } } },
   run('pr-plugin', { workflow: 'pull-request', plugin: 'review', key: URL_.toLowerCase() }, 'waiting'),
   run('pr-project', { workflow: 'pull-request', key: URL_.toLowerCase() }, 'cancelling'),
   run('pr-other-session', { workflow: 'pull-request', plugin: 'review', key: URL_.toLowerCase(), origin: { by: 'event', session: 'other' } }),
@@ -34,11 +35,13 @@ async function module(t) {
   return { ask: (name, input) => handlers.get(name)(input), handlers, reads };
 }
 
-test('the module answers one run by its ID, with the project, the provider and whether it is this machine\'s', async t => {
+test('the module answers one run by its ID, with the project, the provider, whether it is this machine\'s, its commit and its end outputs', async t => {
   const { ask, reads } = await module(t);
-  assert.deepEqual(await ask('run', { run: 'deliver-1' }), { id: 'deliver-1', local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'running' });
-  assert.deepEqual(await ask('run', { run: 'pr-project' }), { id: 'pr-project', local: true, project: 'p1', plugin: null, workflow: 'pull-request', state: 'cancelling' });
-  assert.deepEqual(reads, [['get', { kind: 'coda/workflow-run@1', id: 'deliver-1' }], ['get', { kind: 'coda/workflow-run@1', id: 'pr-project' }]]);
+  assert.deepEqual(await ask('run', { run: 'deliver-1' }), { id: 'deliver-1', local: true, project: 'p1', plugin: 'composer', workflow: 'deliver', state: 'running', commit: null, outputs: undefined });
+  assert.deepEqual(await ask('run', { run: 'pr-project' }), { id: 'pr-project', local: true, project: 'p1', plugin: null, workflow: 'pull-request', state: 'cancelling', commit: null, outputs: undefined });
+  assert.deepEqual(await ask('run', { run: 'check-1' }), { id: 'check-1', local: true, project: 'p1', plugin: null, workflow: 'check', state: 'succeeded',
+    commit: 'a'.repeat(40), outputs: { ownerDecisions: '["改了发布权限"]' } });
+  assert.deepEqual(reads, ['deliver-1', 'pr-project', 'check-1'].map(id => ['get', { kind: 'coda/workflow-run@1', id }]));
   for (const input of [{ run: 'missing' }, { run: '' }, { run: 7 }, {}, undefined]) await assert.rejects(ask('run', input), /运行不存在/, JSON.stringify(input));
 });
 
@@ -57,6 +60,6 @@ test('deactivating stops answering; the manifest asks to read workflow run recor
   assert.deepEqual([...handlers.keys()].sort(), ['pull-request-runs', 'run']);
   await deactivate();
   assert.equal(handlers.size, 0);
-  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@1': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 100, '5.7.0']);
+  assert.deepEqual([manifest.uses, manifest.main, manifest.engines.coda, manifest.version], [{ 'coda/workflow-run@1': ['read'], 'github/pull-request@1': ['pull-requests'] }, 'main.mjs', 100, '5.8.0']);
   assert.ok(manifest.files.includes('main.mjs') && manifest.activationEvents.includes('onStartupFinished'));
 });

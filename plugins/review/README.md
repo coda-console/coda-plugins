@@ -103,6 +103,8 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 5.5.3 简易开发（`simple`）交出的 `memberReady` v1 去掉了需求交付未使用的 `lane` 字段。推送和开 PR 仍使用原分支。
 
+5.8.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增字段 `ownerDecisions`，带上各项目检查报出的留给用户本人决定的改动和说不清的原因（见「memberReady」）。`coda self run` 的回答另带运行检查的提交 `commit` 与结束输出 `outputs`。需求交付怎么用它见 composer 插件 README 的「需求交付流程」。
+
 5.7.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增可选字段 `reviewPass`（`{ head, kind: "simple" }`）：交出的提交上评审通过、没有未关闭的必须修才有，带问题放行的没有。`simple.json` 的评审记录为此多存 `decision` 与评的 `head`。
 
 5.6.3 Git 和 gh 自己会的事交给它们，支持用 SSH 或 SSH 别名连接的 GitHub Enterprise：
@@ -294,6 +296,11 @@ GitHub 插件的 PR 观察看到这样的 PR，发 `foreign_pull_request.opened`
 - **PR**：开 PR、改 PR 都剔除 `CODA_THREAD_ID`（其余环境，含 `GH_CONFIG_DIR` 与账号包装不变），PR 不属于任何会话，PR 观察不会再起 `pull-request`；开之前先在 `origin` 仓库（与 `git push origin` 一致；查重与 `gh pr create` 都由 gh 从远端认仓库，经进程环境固定为 origin，不用 `gh` 的默认仓库）按 head `simple/<运行 ID>` 与目标分支查本运行已有的 PR，只认同仓库（非 fork）、head 与目标分支都精确对得上的，有就沿用。PR 的目标分支被改成别的时，开 PR 的步骤和「核对版本」先作废这一版（评审、带问题放行、门禁都清掉并存进 `simple.json`）再交回「修改后答复」，写明要先在 GitHub 把它改回原目标分支；改回后答复，重新推送、重跑检查与整个评审，不沿用之前的结论。
 - **门禁的版本**：每次推送记下（目标分支名、目标分支的提交、PR 的提交），项目检查、评审、合并前检查、GitHub 检查之后再向 GitHub 读一遍；任一项变了，这一轮作废：旧的评审、带问题放行、设备验收都不继承，交回主 Agent 合入最新目标分支，推送后全部重跑。评审与带问题放行属于推送时的版本：每次推送（含检查没过后修好重推）都清掉它们，每个新版本重新给结论。前两次评审看整份改动，第 3 次起用上次评审的提交和未关项限定复评范围。评审次数和返工次数分别累计，不因版本作废清零。
 - **memberReady**：版本没变，且项目里没有别的进行中的 `pull-request` 运行跟着这个 PR（`coda self pull-request-runs` 按项目查，不限会话，项目自己同名流程也算）时，步骤「核对版本」交出 JSON 输出 `memberReady`：`v`（1）、`delivery`、`source`（`simple`）、`runId`、`attempt`（这条运行第几次交出）、`projectId`、`repo`（`主机/所有者/仓库`）、`pr`（`number`、`url`）、`base`、`checkedBase`（门禁时目标分支的提交）、`head`、`method`（`review.mergeMethod`）、`checks`（`checkRuns`、`premergeRuns`、`githubHead`）；这一版是主 Agent 带问题放行的，另附可选字段 `reviewOverride`：`by`（`agent`）、`reworks`、`reason`、`openFindings`（`[{ id, level, title, location, detail }]`），交付据此在批准卡上写明；旧版交付不认这个字段也不影响其余字段。评审结论是 `APPROVE` 或没有必须修的 `COMMENT`、评的就是交出的 `head`、没有未关闭的必须修时，另附可选字段 `reviewPass`：`{ head, kind: "simple" }`；带问题放行的没有。有别的运行跟着时这一步失败，写明那条运行的链接，不取消它。
+- **ownerDecisions**：`memberReady.ownerDecisions` 是 `{ head, items, unknown }`，总是写出（没有这个字段的是旧版凭据），`head` 是交出的提交。「核对版本」按 `checks` 里记的每个运行（`checkRuns`、`premergeRuns`）读它的结束输出 `ownerDecisions`，这个输出的约定见 [coda-env 流程约定](https://github.com/coda-console/coda-env/blob/main/docs/workflows/workflows.md)「留给本人决定的项」一节。
+  - 两个数组都空：确认没有留给本人决定的改动。
+  - `items`：各检查报出的行，原样、按检查先后；合计超过 20 行时留前 19 行，末行写另有几项。
+  - `unknown`：说不清的原因，一条一行：运行记录读不到、运行没有成功结束、检查的不是这个提交、输出不合法（该检查一项都不收）；超过 5 条时留前 4 条，其余并成一行。说不清不让这一步失败。
+  - 结束输出里没有 `ownerDecisions` 键的检查不参与。
 - **待交付**：不批准、不合并、不运行合并后的流程，停在「待交付」，只有两个选项：「退回修改」（备注必填，交回「修改后答复」，旧版本的结论清零，重新推送重跑门禁，再交出 `attempt` 加一的 `memberReady`）；「确认已合并」：只读核对 PR 确是 `MERGED`，仓库、编号、目标分支、提交（`memberReady.head`）和合并提交都对得上才结束；还开着且目标分支名与 head 都仍是交出的版本时（目标分支只是前进了也算）说明还没合并，回到「待交付」等交付合并；已关闭、开着但版本已变、或合并的不是交出的那个，就作废这一版的检查与评审，写明原因交回「修改后答复」（同「退回修改」；作废落盘后重放这一步照样交回，不再读已清掉的 `memberReady`）。别的运行跟着这个 PR 时仍失败，绝不 `gh pr merge`。
 
 所有交回主 Agent 修改的（评审意见除外）都是同一张「修改后答复」，写明要改的是什么；答复后从推送重新走。进度存在本次运行的产物 `simple.json` 里。需要支持流程参数 `agent` 类型、`coda:wake` 与 `note="required"` 的 Coda。
