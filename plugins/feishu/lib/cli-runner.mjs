@@ -2,7 +2,9 @@
 // holding only an empty `.feishu-cli/config.yaml` (which it reads rather than any in the caller's directory) in a directory made
 // for the one run under TMPDIR, so that nothing is written to the plugin's state, and none of the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes to
 // (`CODA_FEISHU_ACCOUNT`, an alias or a record address, else `feishu.account` as Coda resolved it for the directory, an environment above it or the machine; resolved to none,
-// the only one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). What would
+// the only one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). It runs as the account's default identity, its
+// signed-in user or its app (the bot), unless the command's own `--as` or else `CODA_FEISHU_IDENTITY` says which; as the bot it is
+// given no user's token, as the native CLI acts for the user of any it is given. What would
 // keep, change or show credentials (logging in, profiles, its config, which `config get` would show the injected ones of,
 // updating itself, flags naming other credentials) is refused; `auth status` says what Coda routes to; what surely runs nothing
 // of an account (help, versions, skills, schemas, completions) runs with no lease. The caller's directory, standard streams and
@@ -15,7 +17,7 @@ import { binaryPath } from './install.mjs';
 import { ipcRequest } from './ipc.mjs';
 
 // The flags that take a value: feishu-cli's global ones, and the output format many of its commands take.
-const VALUED = new Set(['-o', '--output', '--format', '--error-format', '--config', '--profile', '--bot-app-id', '--bot-app-secret', '--user-access-token']);
+const VALUED = new Set(['-o', '--output', '--format', '--error-format', '--as', '--config', '--profile', '--bot-app-id', '--bot-app-secret', '--user-access-token']);
 const CREDENTIAL_FLAGS = ['--profile', '--config', '--user-access-token', '--bot-app-id', '--bot-app-secret'];
 const HELP_FLAGS = ['-h', '--help', '-v', '--version'], HELP = ['-h', '--help'];
 // The flags known to take no value, after which a help flag is one.
@@ -23,6 +25,7 @@ const SWITCHES = new Set(['--debug', '--json', ...HELP]);
 const LOCAL = new Set(['help', 'version', 'skills', 'schema', 'completion']);
 const CREDENTIAL_ENV = ['FEISHU_PROFILE', 'FEISHU_CONFIG', 'FEISHU_USER_ACCESS_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_BASE_URL'];
 const MANAGED = '飞书账号由 Coda 托管';
+const IDENTITY_NAMES = { user: '用户', bot: '机器人（应用身份）' };
 const SETTINGS = '在飞书插件设置的「飞书账号」里添加，在「默认账号」（feishu.account，可按目录或环境覆盖）里点选';
 
 // The words of a command line and its flags (`--name=value`, `--name value` for those that take one, `-ovalue`).
@@ -98,8 +101,20 @@ export function resolveAccount(env = process.env) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+// Whom the command runs as: `user` or `bot` as its own `--as` says (the last one, as the native CLI reads it), else as
+// `CODA_FEISHU_IDENTITY` does; undefined, the account's default, when neither does (`--as auto` is that too: the native CLI takes
+// the user whose token it is given, else the bot). A `CODA_FEISHU_IDENTITY` that is neither is an error.
+export function resolveIdentity(argv, env = process.env) {
+  const as = parseArgs(argv).flags.get('--as');
+  if (as === 'user' || as === 'bot') return as;
+  const named = env.CODA_FEISHU_IDENTITY?.trim();
+  if (!named) return undefined;
+  if (named !== 'user' && named !== 'bot') throw new Error(`CODA_FEISHU_IDENTITY 只能写 user（用户）或 bot（机器人），现在是「${named}」`);
+  return named;
+}
+
 // The native CLI's environment: a HOME (0700) with only an empty `.feishu-cli/config.yaml` (0600) and a config directory of its
-// own (0700), both in `root`, none of the caller's Feishu credentials, and the lease's, if any.
+// own (0700), both in `root`, none of the caller's Feishu credentials, and the lease's, if any: with no user's token for a bot's.
 export function isolatedEnv(env, root, lease = null) {
   const home = join(root, 'home'), cache = join(root, 'cache'), config = join(home, '.feishu-cli', 'config.yaml');
   // The modes are set after making, as the umask only narrows what `mkdir` and `writeFile` are given.
@@ -108,16 +123,20 @@ export function isolatedEnv(env, root, lease = null) {
   chmodSync(config, 0o600);
   const out = { ...env, HOME: home, FEISHU_CLI_CONFIG_DIR: cache };
   for (const name of CREDENTIAL_ENV) delete out[name];
-  if (lease) Object.assign(out, { FEISHU_USER_ACCESS_TOKEN: lease.accessToken, FEISHU_APP_ID: lease.appId, FEISHU_APP_SECRET: lease.appSecret, FEISHU_BASE_URL: lease.baseUrl });
+  if (lease) Object.assign(out, { FEISHU_APP_ID: lease.appId, FEISHU_APP_SECRET: lease.appSecret, FEISHU_BASE_URL: lease.baseUrl },
+    lease.identity === 'bot' ? {} : { FEISHU_USER_ACCESS_TOKEN: lease.accessToken });
   return out;
 }
 
 const time = ms => new Date(ms).toLocaleString('zh-CN', { hour12: false });
 const SITES = { 'https://open.feishu.cn': '飞书', 'https://open.larksuite.com': 'Lark' };
 export function describeStatus(status) {
+  const bot = status.identity === 'bot';
   const lines = [`飞书账号：${status.account}`, `托管机：${status.host}${status.local ? '（本机）' : ''}`,
-    `登录用户：${status.userName || '（未知）'}`, `站点：${SITES[status.site] ?? status.site}`];
-  lines.push(status.online ? `状态：可用，访问令牌到 ${time(status.expiresAt)}` : `状态：不可用（${status.error?.message ?? '未知原因'}）`);
+    ...(status.identity ? [`身份：${IDENTITY_NAMES[status.identity]}`] : []),
+    ...(bot ? [] : [`登录用户：${status.userName || '（未知）'}`]), `站点：${SITES[status.site] ?? status.site}`];
+  if (bot && status.online) lines.push(`文档所有者邮箱：${status.ownerEmail || '（未填写）'}`);
+  lines.push(status.online ? `状态：可用${bot ? '' : `，访问令牌到 ${time(status.expiresAt)}`}` : `状态：不可用（${status.error?.message ?? '未知原因'}）`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -128,7 +147,10 @@ export async function run(argv, { env = process.env, request = ipcRequest, stdou
   if (!stateDir) return fail('没有 CODA_PLUGIN_STATE：要在 Coda 的会话里运行');
   const verdict = classify(argv);
   if (verdict.kind === 'blocked') return fail(verdict.message);
-  const account = resolveAccount(env), ask = op => request(stateDir, { op, ...(account === undefined ? {} : { account }) });
+  let identity;
+  if (verdict.kind !== 'local') try { identity = resolveIdentity(argv, env); } catch (error) { return fail(error.message); }
+  const account = resolveAccount(env);
+  const ask = op => request(stateDir, { op, ...(account === undefined ? {} : { account }), ...(identity === undefined ? {} : { identity }) });
   if (verdict.kind === 'status') {
     let status;
     try { status = await ask('status'); } catch (error) { return fail(error.message); }
@@ -139,6 +161,8 @@ export async function run(argv, { env = process.env, request = ipcRequest, stdou
   try { accessSync(binary, constants.X_OK); } catch { return fail('本机还没装好原生 feishu-cli：请在 Coda 插件页为飞书插件重新运行准备环境，或重新安装插件'); }
   let lease = null;
   if (verdict.kind === 'lease') try { lease = await ask('lease'); } catch (error) { return fail(error.message); }
+  // Asked for the bot, no user's token is passed on, whatever answered.
+  if (identity === 'bot') lease = { ...lease, identity };
   let root;
   try {
     root = mkdtempSync(join(env.TMPDIR?.trim() || tmpdir(), 'feishu-cli-'));

@@ -46,8 +46,8 @@ test('the settings give the host switch, the default account and each account wi
   const config = loadConfig({
     settings: { 'feishu.host': true, 'feishu.account': ' work ', 'feishu.accounts': {
       work: { appId: ' cli_work ', scopes: 'docx:document' },
-      lark: { appId: 'cli_lark', baseUrl: 'https://open.larksuite.com' },
-      bad: { appId: 'cli_bad', baseUrl: 'https://example.com' },
+      lark: { appId: 'cli_lark', baseUrl: 'https://open.larksuite.com', identity: 'bot', ownerEmail: ' me@example.com ' },
+      bad: { appId: 'cli_bad', baseUrl: 'https://example.com', identity: 'other' },
     } },
     secrets: { 'feishu.accounts': { work: { appSecret: join(dir, 'work') }, bad: { appSecret: join(dir, 'work') } } },
   });
@@ -55,11 +55,11 @@ test('the settings give the host switch, the default account and each account wi
   assert.equal(config.defaultAccount, 'work');
   assert.deepEqual(config.accounts, [
     { alias: 'work', appId: 'cli_work', appSecret: 'work-secret', baseUrl: 'https://open.feishu.cn', accountsBaseUrl: 'https://accounts.feishu.cn',
-      scopes: 'docx:document auth:user.id:read offline_access', problem: null },
+      scopes: 'docx:document auth:user.id:read offline_access', identity: 'user', ownerEmail: '', problem: null },
     { alias: 'lark', appId: 'cli_lark', appSecret: null, baseUrl: 'https://open.larksuite.com', accountsBaseUrl: 'https://accounts.larksuite.com',
-      scopes: DEFAULT, problem: '缺少 App Secret，请在插件设置里补齐' },
+      scopes: DEFAULT, identity: 'bot', ownerEmail: 'me@example.com', problem: '缺少 App Secret，请在插件设置里补齐' },
     { alias: 'bad', appId: 'cli_bad', appSecret: 'work-secret', baseUrl: 'https://example.com', accountsBaseUrl: null,
-      scopes: DEFAULT, problem: '不支持的站点 https://example.com：只能用 https://open.feishu.cn 或 https://open.larksuite.com' },
+      scopes: DEFAULT, identity: 'user', ownerEmail: '', problem: '不支持的站点 https://example.com：只能用 https://open.feishu.cn 或 https://open.larksuite.com' },
   ]);
   assert.deepEqual(loadConfig({ settings: {}, secrets: {} }), { isHost: false, defaultAccount: '', accounts: [] });
 });

@@ -1,27 +1,68 @@
 ---
 name: feishu
-description: 在 Coda 里用 feishu-cli 以飞书 / Lark 用户身份操作消息、文档、云盘、知识库、多维表格、日历、任务等：账号由 Coda 按目录路由并注入，怎样确认当前账号、哪些命令被拦截、怎样查命令手册。要读写飞书内容、或 feishu-cli 报账号与登录错误时读。
+description: 在 Coda 里用 feishu-cli 操作飞书 / Lark 的消息、文档、云盘、知识库、表格、日历、任务：确认账号、选用户或机器人身份、给机器人建的文档授权、分辨缺哪种权限、查命令手册。要读写飞书内容，或 feishu-cli 报账号、登录、权限错误时读。
 ---
 
 # 飞书（feishu-cli）
 
-会话里直接运行 `feishu-cli`（`riba2534/feishu-cli`），它以飞书 / Lark **用户身份**访问；不用自己登录、配置 App 凭据或写 `config.yaml`。
-登录凭据由空间里一台托管机保管并自动续期，每次运行时由 Coda 注入一份短期的用户令牌，不落盘、不经命令行。
+会话里直接运行 `feishu-cli`（`riba2534/feishu-cli`），它以账号的默认身份（**用户**或**机器人**）访问；不用自己登录、配置 App 凭据或写 `config.yaml`。
+登录凭据由空间里一台托管机保管并自动续期，每次运行时由 Coda 注入（用户身份是短期用户令牌，机器人身份只有应用凭据），不落盘、不经命令行。
 
 ## 先确认用的是哪个账号
 
 ```sh
-feishu-cli auth status          # 账号别名、托管机、登录用户、站点、令牌可用到几点
+feishu-cli auth status          # 账号别名、托管机、身份、登录用户、站点、令牌可用到几点
 feishu-cli auth status --json   # 同样的内容，JSON 输出（不含任何令牌或密钥）
 ```
 
-- 账号由 Coda 设置 `feishu.account` 按当前目录路由：本目录的覆盖、挂着它的上层环境、机器默认依次生效；设置里直接点选空间里的飞书账号；都没选且空间里只有一个已登录账号时，自动用它。
+- 账号由 Coda 设置 `feishu.account` 按当前目录路由：本目录的覆盖、挂着它的上层环境、机器默认依次生效；设置里直接点选空间里的飞书账号；都没选且空间里只有一个可用账号时，自动用它。
 - 临时换账号：`CODA_FEISHU_ACCOUNT=<别名或记录地址> feishu-cli …`，优先于设置。
 - `auth status` 的输出（`--json` 或 `-o json`）：
-  - 解析到目标账号时，向标准输出写 JSON 状态对象：`account`、`host`（托管机）、`local`、`site`、`state`、`userName`（登录用户名）、`online`（现在能不能领到令牌）。`online: true` 时多一个 `expiresAt`（令牌到期的毫秒时间戳），退出码 0；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1（标准输出仍是这个 JSON）。
+  - 解析到目标账号时，向标准输出写 JSON 状态对象：`account`、`host`（托管机）、`local`、`site`、`state`、`identity`（`user` 或 `bot`，连不上托管机时可能没有）、`userName`（登录用户名，机器人身份为空）、`online`（现在能不能领到凭据）。`online: true` 时退出码 0：用户身份多一个 `expiresAt`（令牌到期的毫秒时间戳），机器人身份多一个 `ownerEmail`（文档所有者邮箱，没填为空）；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1（标准输出仍是这个 JSON）。
   - 路由本身失败时，标准输出为空，向标准错误写一行 `feishu-cli：…` 中文说明并以非零码退出：本机的飞书插件没有运行、托管机离线、有多台在线机器同时托管该账号、空间里有多个账号而 `feishu.account` 没写、别名不存在。
   - 不加 `--json` 时是同样内容的文字。
 - 状态是「不可用」时，原因就在输出里：托管机离线、账号未登录或登录已失效、有多台机器同时托管、有多个账号而没指定。照提示处理，不要自己找别的凭据。
+
+## 用户身份还是机器人身份
+
+先看 `auth status` 的 `identity`：它是这个账号的默认身份，不加说明的命令都用它。单次切换：
+
+```sh
+feishu-cli drive import --file a.md --type docx --as bot        # 有 --as 的命令直接写
+CODA_FEISHU_IDENTITY=bot feishu-cli doc import a.md --title 标题  # 没有 --as 的命令（doc create、doc import、msg send 等）
+```
+
+- 优先级：命令的 `--as user|bot`，其次 `CODA_FEISHU_IDENTITY`，最后是账号的默认身份。
+- 机器人身份不需要用户登录，账号是「未登录」也能用。明确要用户身份而没有登录会报错，不会改用机器人。
+- 手册里说「写命令默认 Bot」「读 token.json」，在 Coda 里不成立：以上面的规则为准。手册里 `--user-access-token "$(feishu-cli auth token --as user)"` 的写法在这里被拦截，要用户身份就写 `CODA_FEISHU_IDENTITY=user`。
+- 换身份会换掉署名和文档归属。用户没有要求、账号默认身份也不是它时，先说明再换；发消息、改别人能看到的内容尤其如此。
+
+### 机器人建完文档要授权
+
+机器人新建的文档归应用所有，用户默认可能打不开，`permission_grant` 会是 `skipped`。建完接着做：
+
+1. 用户指定了接收人就按他说的；否则取 `CODA_FEISHU_IDENTITY=bot feishu-cli auth status --json` 里的 `ownerEmail`。
+2. 不为空就授予完全访问权限：
+
+   ```sh
+   feishu-cli perm add <文档ID> --doc-type docx --member-type email --member-id <ownerEmail> --perm full_access --as bot
+   ```
+
+3. 为空就在回复里给出链接，说明文档还没有授权给任何人，可以在飞书插件设置的「文档所有者邮箱」里填写。不要猜邮箱。
+
+不转移所有权，除非用户明确要求。
+
+### 缺权限先分清是谁缺
+
+用户身份权限和应用（机器人）身份权限在开放平台上分开开通。先确认刚才那条命令用的是哪种身份：
+
+| 现象 | 缺的是 | 怎么办 |
+| --- | --- | --- |
+| `99991679`，或提示 `under the user identity` | 用户令牌没有这项权限 | 用户说过只有机器人有权限，或应用只开了机器人权限：改用机器人身份。否则请用户在开放平台开通这项**用户身份权限**、发布版本，检查插件设置的 `scopes`，再到「资源」页重新登录 |
+| `99991672` | 应用没有开通这项权限 | 请用户在开放平台开通报错里列的权限并发布版本。机器人身份发布后就生效，用户身份还要重新登录 |
+| 机器人身份报 `forbidden`、`1770032`、`91403`、`1063002` 等 | 机器人不是这份文档的协作者，或不在群里 | 请用户把应用加为协作者或拉进群，或改用用户身份 |
+
+不要只因为报缺权限就让用户重新登录。
 
 ## 不能做的事
 
@@ -33,7 +74,7 @@ feishu-cli auth status --json   # 同样的内容，JSON 输出（不含任何�
 | `profile …`、`config …`、`update` | 凭据与配置由 Coda 托管；feishu-cli 由插件固定版本安装 |
 | `--profile`、`--config`、`--user-access-token`、`--bot-app-id`、`--bot-app-secret` | 不能指定别的凭据 |
 
-遇到「需要登录」之类的错误，告诉用户去托管机的 Coda「资源」页登录或重新登录，不要重试绕过。
+遇到「需要登录」之类的错误：这件事用机器人身份也能做、用户也同意，就按上面换身份；否则告诉用户去托管机的 Coda「资源」页登录或重新登录，不要重试绕过。
 
 ## 查命令手册
 
@@ -57,6 +98,4 @@ feishu-cli api GET /open-apis/<路径>       # 直接调开放平台接口
 
 具体子命令与参数以 `skills read` 的手册和 `--help` 为准，不要凭印象拼参数。
 
-- 默认以登录用户本人的身份（`--as user`）操作，权限就是这个用户在飞书里的权限，也受应用已开通的权限限制。
-- 需要以应用机器人身份（`--as bot`）的命令，按手册里该命令的说明加上；机器人身份用的是账号的 App ID 与 App Secret，同样由 Coda 注入。
-- 报权限不足（缺 scope）时，是应用在飞书开放平台没有开通相应权限或没有发布版本：告诉用户去开通并发布，在「资源」页重新登录后才带上新权限。
+身份与权限不足的处理见上面「用户身份还是机器人身份」。
