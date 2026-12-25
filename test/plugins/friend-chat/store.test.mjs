@@ -352,3 +352,17 @@ test('现在看不懂的也占住位置：不给出来、不推进 head；换成
   await later.ingest(record('m8'), B);
   assert.equal(await later.head(conv), '8');
 });
+
+test('原件只解释一次：反复问有哪些附件、翻页、来新消息，已解释过的都沿用内存里的结果', async () => {
+  const state = await fresh(), attachments = [{ type: 'file', name: 'a.pdf', size: 3, sha256: 'a'.repeat(64) }], times = new Map();
+  await createStore(state, A).ingestAll([record('m1'), record('m2', { attachments, machine: C }), record('m3', { v: 2 })], B);
+  const parse = (one, context) => { times.set(one.body.id, (times.get(one.body.id) ?? 0) + 1); return parseEventRecord(one, context); };
+  const store = createStore(state, A, { parse });
+  const attached = async () => (await store.attached(conv)).messages.map(({ id, attachments, machine }) => ({ id, attachments, machine }));
+  for (let i = 0; i < 3; i++) assert.deepEqual(await attached(), [{ id: 'm2', attachments, machine: C }]);
+  await store.ingest(record('m4', { attachments }), B);
+  assert.deepEqual(await attached(), [{ id: 'm4', attachments, machine: undefined }, { id: 'm2', attachments, machine: C }]);
+  assert.deepEqual(ids(await store.readMessages(conv, {}, blob => blob)), ['m1', 'm2', 'm4']);
+  // m4 入库时另解释一次，看收不收。
+  assert.deepEqual(Object.fromEntries(times), { m1: 1, m2: 1, m3: 1, m4: 2 });
+});

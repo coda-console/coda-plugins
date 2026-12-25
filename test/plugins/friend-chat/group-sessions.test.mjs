@@ -65,7 +65,7 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
   assert.deepEqual([after.sender, after.senderName, after.text], [c.root, titleOf(c.root), '收到']);
 });
 
-test('post 只收纯文本：媒体、引用回复、提及都拒绝且不写入', async t => {
+test('post：没有上传的媒体、引用回复、提及都拒绝且不写入', async t => {
   const { b, group } = await trio(t);
   const key = keyOf(b, group);
   await rejects(b.post(key, { text: 'x', parts: [{ type: 'image', name: 'a.png', blob: { owner: ids(1), path: 'a.png' } }] }), 'unsupported');

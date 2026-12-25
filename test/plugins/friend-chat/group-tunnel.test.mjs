@@ -476,7 +476,7 @@ test('同机双身份：X 上先后绑定的个人身份 A、B 同在群 G，A �
   assert.ok((await y.engine.fetchGroupAttachment({ group, fromAuthor: a, sha256 })).bytes.equals(bytes));
 });
 
-test('页面桥接：经强制 128 KiB 页面消息与 1 MiB self 返回上限的通道，C 分块登记 256 KiB 以上与恰好 16 MiB 的附件，A 多跳取回进下载缓存、分段读回逐字节一致', async t => {
+test('页面桥接：经强制 128 KiB 页面消息与 1 MiB self 返回上限的通道，C 分块登记 256 KiB 以上与恰好 16 MiB 的附件，A 多跳取回存进本机、分段读回逐字节一致', async t => {
   const { net, a, b, c, group } = await diamond(t);
   const callA = channel(a), callC = channel(c);
   async function upload(bytes, extra = {}) {
@@ -508,11 +508,11 @@ test('页面桥接：经强制 128 KiB 页面消息与 1 MiB self 返回上限�
   assert.ok((await download(sha(bytes), bytes.length)).equals(bytes));
   assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'ok' }]);
 
-  // 边界：恰好 16 MiB 照常分块登记、多跳取回、分段读回；超过 16 MiB 或为空的拒收；一步直传至多 48 KiB。
+  // 边界：16 MiB（旧版的上限）照常分块登记、多跳取回、分段读回；超过 100 MiB 或为空的拒收；一步直传至多 48 KiB。
   const max = randomBytes(16 * 1024 * 1024);
   assert.equal((await upload(max)).size, max.length);
   assert.ok((await download(sha(max), max.length)).equals(max));
-  for (const size of [16 * 1024 * 1024 + 1, 0]) await assert.rejects(callC('beginGroupAttachment', { group, size }), { code: 'invalid_input' });
+  for (const size of [100 * 1024 * 1024 + 1, 0]) await assert.rejects(callC('beginGroupAttachment', { group, size }), { code: 'invalid_input' });
   const small = randomBytes(CHUNK);
   assert.deepEqual(await callC('registerGroupAttachment', { group, bytesBase64: small.toString('base64') }), { sha256: sha(small), size: small.length });
   await assert.rejects(callC('registerGroupAttachment', { group, bytesBase64: randomBytes(CHUNK + 1).toString('base64') }), { code: 'invalid_input' });
