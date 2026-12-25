@@ -85,8 +85,8 @@ export class Remote {
       // 装浏览器只归机主，不看请求体。
       if (['GET /install', 'POST /install'].includes(route)) {
         if (!who.owner) throw new Failure(403, 'forbidden', '只有机主能安装浏览器');
-        // 正有人在开：开成没成就是结论，不排在它后面再试一次。
-        await this.#browsing?.opened.catch(() => {});
+        // 上次没装成、正有人在开：开成没成就是结论，不排在它后面再试一次。
+        if (this.#installer.failure) await this.#browsing?.opened.catch(() => {});
         return json(await (request.method === 'POST' ? this.#installer.start() : this.#installer.state()));
       }
       if (!['GET /view', 'POST /input', 'POST /ack', 'POST /act'].includes(route)) throw new Failure(404, 'not_found', '没有这个接口');
@@ -216,8 +216,8 @@ export class Remote {
     try { await Promise.race([browser.start(this.#pages.load(person)), gone]); }
     catch (error) { await chrome.close(); throw error; }
     this.problem = null;
-    this.#installer.opened();
     Object.assign(browsing, { chrome, browser });
+    this.#installer.opened();
     chrome.exited.then(() => { if (!browsing.closing) this.#crashed(browsing); }, () => { this.#shut(CRASHED); });
   }
   // 没退干净：谁来都一样开不了，不再归谁用。

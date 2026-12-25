@@ -32,10 +32,14 @@ export class Installer {
     const last = readStatus(this.#dir);
     return last?.state === 'failed' ? last : null;
   }
-  opened() { if (this.failure) this.#write({ state: 'done' }); }
+  opened() { if (this.failure) this.#forget(); }
+  // 没有记录就是没有没装成的。删掉而不是改写，磁盘满了也做得成；真删不掉只记一笔，浏览器照样能用。
+  #forget() {
+    try { rmSync(statusFile(this.#dir), { force: true }); } catch (error) { console.error(`远程浏览器：安装记录没有删掉：${error.message}`); }
+  }
   // 真的试开一次，回答为什么不行，行是 null。同时要的等同一次。
   #trial() {
-    return this.#trying ??= this.#check().then(() => { this.#write({ state: 'done' }); return null; }, error => error).finally(() => { this.#trying = null; });
+    return this.#trying ??= this.#check().then(() => { this.#forget(); return null; }, error => error).finally(() => { this.#trying = null; });
   }
 
   // 给页面的：running { step, percent? }、done、ready { name, size }、failed { reason, command? }（可以再点）、blocked { reason, command? }（装不了）。
@@ -100,7 +104,8 @@ export class Installer {
     if (last?.state === 'failed') console.error(`远程浏览器：浏览器没有装上：${last.reason}（${join(this.#dir, 'log')}）`);
     if (last?.state !== 'running') return;
     // 装成了却开不了的，原因由 `problem()` 说，不算没装成。
-    if (last.step === 'try') return void this.#trial().then(error => { if (error) this.#write(error instanceof Missing ? { state: 'failed', reason: error.message } : { state: 'done' }); });
+    if (last.step === 'try') return void this.#trial().then(error => { if (error instanceof Missing) this.#write({ state: 'failed', reason: error.message }); else if (error) this.#forget(); })
+      .catch(error => console.error(`远程浏览器：安装结果没有记下来：${error.message}`));
     sweep(this.#dir);
     this.#write({ state: 'failed', reason: '安装中途断了，请再试一次' });
   }
