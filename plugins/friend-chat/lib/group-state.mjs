@@ -6,7 +6,7 @@
 // 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts、localSeq）。
 // 引用、提及、撤回、回应写在 text 事件的可选键里（`replyTo`、`mentions`、`about`），状态机照普通 text 入账、转发，怎么合成现在的样子在 interactions.mjs。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
-import { changeOf, cleanAttachments, invalidInput, linksOf } from './envelope.mjs';
+import { changeOf, cleanAttachments, digestsOf, invalidInput, linksOf } from './envelope.mjs';
 import { createInteractions } from './interactions.mjs';
 import { fitting } from './store.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, originalOf, signerOf, termSeqOf } from './group-events.mjs';
@@ -22,9 +22,9 @@ const reject = reason => ({ status: 'rejected', reason });
 // text 事件翻成 interactions.mjs 的条目内容。带 `about` 的只能是撤回或回应，不准夹带别的；夹带了、写法不对或是别的动作的整条无效，为 null（照样入账、转发，不显示）。
 const MIXED = ['parts', 'attachments', 'replyTo', 'mentions'];
 const messageIdOf = ({ author, id, body }) => `${author}/${id.slice(body.group.length + 3)}`;
-function eventOf(record) {
+function eventOf(record, attachments) {
   const { author, body } = record, event = { id: messageIdOf(record), author, order: [termSeqOf(record), body.seq], at: body.sentAt, text: body.text };
-  if (!Object.hasOwn(body, 'about')) return { ...event, ...linksOf(body) };
+  if (!Object.hasOwn(body, 'about')) return { ...event, ...linksOf(body), files: digestsOf(attachments) };
   const about = MIXED.some(key => Object.hasOwn(body, key)) ? null : changeOf(body.about);
   return about && about.change !== 'edit' ? { ...event, about } : null;
 }
@@ -120,8 +120,8 @@ export function createGroupState(group) {
         else {
           texts.push(entry);
           entry.localSeq = texts.length;
-          entry.event = eventOf(record);
-          entry.attachments = entry.event && !entry.event.about ? cleanAttachments(body.attachments) : [];
+          entry.attachments = Object.hasOwn(body, 'about') ? [] : cleanAttachments(body.attachments);
+          entry.event = eventOf(record, entry.attachments);
           interactions.add(entry);
           if (typeof body.call === 'string') calls.set(`${author}\n${body.call}`, entry);
         }
@@ -272,9 +272,15 @@ export function createGroupState(group) {
       return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < found.length || texts.slice(0, index + 1).some(shown) };
     },
 
-    /** 带附件的消息，新的在前：`[{ author, attachments }]`；`blocked` 里作者或签名机器的与作废的不出。 */
-    attached: ({ blocked = NONE } = {}) => texts.filter(entry => entry.attachments.length && visible(entry, blocked))
-      .map(({ record: { author }, attachments }) => ({ author, attachments })).reverse(),
+    /** 带附件、没撤回的消息，新的在前：`[{ id, author, attachments }]`；`blocked` 里作者或签名机器的与作废的不出。 */
+    attached({ blocked = NONE } = {}) {
+      const { recalled } = reading(blocked);
+      return texts.filter(entry => entry.attachments.length && visible(entry, blocked) && !recalled(entry.event.id))
+        .map(({ event: { id, author }, attachments }) => ({ id, author, attachments })).reverse();
+    },
+
+    /** 已生效的撤回收回了哪些附件，见 interactions.mjs 的 withdrawn；拉黑只影响读，不影响撤回。 */
+    withdrawn: self => interactions.under(entry => !entry.void).withdrawn(self),
 
     /** 已入账的 text 事件的 localSeq（即读消息用的游标），不是 text 或没入账为 null。 */
     localSeqOf: hash => byHash.get(hash)?.localSeq ?? null,

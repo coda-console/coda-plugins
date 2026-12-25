@@ -257,7 +257,7 @@ function tunnelSide(group, peers, { attachments, openTunnel, term = TERM } = {})
   };
   side.tunnels = createGroupTunnels(side.coda, {
     snapshot: async () => ({ selfAuthor: N.S.author, selfMachine: N.S.machine, friends: ['A', 'B', 'C', 'T'].map(name => friend(name)), blocked: new Set(), groupState: groupState(peers) }),
-    attachments,
+    attachments, reclaim: async () => {},
   });
   // 本机在这个群的任期（拨号要它）；给 null 就先不设。
   if (term) side.tunnels.setTerms(new Map([[group, term]]));

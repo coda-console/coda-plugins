@@ -152,6 +152,26 @@ test('群聊：退群封存之后的改动不算；拉黑的人的回应、对�
   assert.deepEqual(state.readTexts().messages, full);
 });
 
+test('撤回收回哪些附件：只有被撤回的消息里写着的，减去同一种用途还有效的；拉黑不影响，冒名的、被退群作废的撤回不算', () => {
+  const { a, b, records } = chain(), state = createGroupState(GROUP), [x, y, z] = ['a', 'b', 'c'].map(one => one.repeat(64));
+  const file = (sha256, preview) => ({ text: '[文件] a', attachments: [{ type: 'file', name: 'a', size: 1, sha256, ...(preview ? { preview: { sha256: preview, size: 1 } } : {}) }] });
+  const undo = ({ author, id }) => ({ text: '撤回了一条消息', about: { message: `${author}/${id.slice(GROUP.length + 3)}`, change: 'recall' } });
+  feed(state, ...records);
+  const mine = a.sign('text', file(x, y)), his = b.sign('text', file(x)), other = b.sign('text', file(z));
+  feed(state, mine, his, other, b.sign('text', undo(mine)));
+  assert.deepEqual([state.withdrawn(KA), state.withdrawn(KB)], [[], []]);
+  feed(state, a.sign('text', undo(mine)));
+  assert.deepEqual(state.withdrawn(KA), [{ sha256: x, roles: ['sent'], used: true }, { sha256: y, roles: ['sent'], used: false }]);
+  assert.deepEqual(state.withdrawn(KB), [{ sha256: x, roles: ['received'], used: true }, { sha256: y, roles: ['received'], used: false }]);
+  const { body: { seq } } = b.sign('text', { text: '封存到这里' }), late = b.sign('text', undo(his));
+  feed(state, late);
+  assert.deepEqual(state.withdrawn(KA).find(one => one.sha256 === x), { sha256: x, roles: ['sent', 'received'], used: false });
+  assert.deepEqual(state.attached({ blocked: new Set([KB]) }), []);
+  feed(state, b.sign('leave', { lastEventSeq: seq }));
+  assert.deepEqual(state.withdrawn(KA).find(one => one.sha256 === x), { sha256: x, roles: ['sent'], used: true });
+  assert.deepEqual(state.attached().map(({ attachments: [one] }) => one.sha256).sort(), [x, z].sort());
+});
+
 test('引文是一行、至多 200 个字，不切坏表情', () => {
   const index = createInteractions(), entry = (localSeq, event) => ({ localSeq, event: { author: KA, order: [1, localSeq], at: 0, ...event } });
   const long = entry(1, { id: 'long', text: `a\r\n\u2028b ${'👍'.repeat(300)}` }), reply = entry(2, { id: 'reply', text: '答', replyTo: 'long' });
@@ -170,6 +190,16 @@ test('读一页只碰页内各条自己的变更，不重扫历史', () => {
   const { view } = index.under(() => { touched++; return true; });
   for (const one of messages.slice(0, 5)) view(one, () => ({}));
   assert.equal(touched, 50);
+});
+
+test('推收回哪些附件只碰撤过的消息，不扫历史', () => {
+  const index = createInteractions(), entry = (localSeq, event) => ({ localSeq, event: { author: KB, order: [1, localSeq], at: 0, text: 'x', ...event } });
+  for (let n = 1; n <= 5000; n++) index.add(entry(n, { id: `m${n}`, files: [`f${n}`] }));
+  index.add(entry(5001, { id: 'gone', about: { message: 'm7', change: 'recall' } }));
+  let touched = 0;
+  const { withdrawn } = index.under(() => { touched++; return true; });
+  assert.deepEqual(withdrawn(KA), [{ sha256: 'f7', roles: ['received'], used: false }]);
+  assert.ok(touched <= 5, `碰了 ${touched} 条`);
 });
 
 test('单聊：0.7.0 只存了解释结果的取消回应（没记 remove），补回原件后按取消算', async t => {

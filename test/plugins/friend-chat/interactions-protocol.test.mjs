@@ -1,5 +1,4 @@
-// 引用、@、撤回、回应的读写照新版 coda/session@1（协议包 6.99.0 起，read 的 accept 收 interactions）校验。
-// 装的协议包还不认识时整份跳过；换到新包后自动放开，不用改这里。
+// 引用、@、撤回、回应的读写照装着的协议包里的 coda/session@1（6.99.0 起，read 的 accept 收 interactions）校验。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
@@ -7,12 +6,11 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { ALL, KINDS, over, react, recall, talk } from './interaction-fixtures.mjs';
 
 const { read: { input: READ, result: RESULT }, post: { input: POST } } = SESSION_PROTOCOL.operations;
-const skip = READ.properties.accept.items.enum.includes('interactions') ? false : '装的协议包还没有 interactions';
 const valid = (schema, value, where) => assert.equal(pointProblem(schema, value, where), null);
 
 for (const kind of KINDS) {
-  test(`${kind}：四样的 post 输入、要了 interactions 的 read 输入与结果都合新版协议`, { skip }, async t => {
-    const chat = await talk(t, kind), { a, b, group, say } = chat, send = input => { valid(POST, input, '输入'); return say(a, input); };
+  test(`${kind}：四样的 post 输入、要了 interactions 的 read 输入与结果都合新版协议`, async t => {
+    const chat = await talk(t, kind), { net, a, b, group, say } = chat, send = input => { valid(POST, input, '输入'); return say(a, input); };
     const target = await say(b, '一行\n又一行\u2028'.repeat(80)), wrong = await send({ text: '错的' });
     await send({ text: '答', replyTo: target.id, ...(group ? { mentions: [b.root] } : {}) });
     await send({ text: '自己接着说', replyTo: wrong.id });
@@ -28,5 +26,12 @@ for (const kind of KINDS) {
       assert.equal(result.messages.length, 8);
       assert.equal('interactions' in result, Boolean(accept?.includes('interactions')));
     }
+    // 现在不能用的，空的也合协议。
+    if (group) await a.engine.leaveGroup(group); else net.unfriend(a, b);
+    await a.settled();
+    await a.service.settled();
+    const closed = await a.read(over(group, [a, b]).key(a), { accept: ALL });
+    valid(RESULT, closed, '结果');
+    assert.deepEqual(closed.interactions, {});
   });
 }

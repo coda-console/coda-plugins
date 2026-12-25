@@ -1,10 +1,11 @@
 // 好友对话的互动（引用、提及、撤回、回应）：单聊与群聊共用的一份解释——谁能改、谁先谁后、读出来是什么样、发之前怎么核对。
 // 单聊（store.mjs）与群聊（group-state.mjs）各把自己的签名事件翻成同一种条目 `{ localSeq, event }`，event 是
-// `{ id, author, order, at, text, replyTo?, mentions?, about? }`：id 是读出来的消息 ID，order 是作者自己的先后（群 `[termSeq, seq]`、
+// `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，files 是附件与预览图的摘要，order 是作者自己的先后（群 `[termSeq, seq]`、
 // 单聊 `[sentAt, 事件 ID]`，只在同一作者之间比），about 是 changeOf 认过的变更。不合规、没有可显示内容的条目 event 为 null。
 // - 撤回只认目标消息的作者本人；回应谁都能加，同一个人对同一条、同一个表情以他自己最新的一次为准；撤回后回应与引文都不再带出内容。
 // - 目标还没到、看不到、不是普通消息，或撤的不是自己的：变更既不生效也不显示，目标到了自然生效。
-// 索引只有「消息 ID → 条目」和「目标 ID → 它的变更」，在内存里由签名原件按入账顺序重建，不另落盘；读一页只看页内各条自己的变更。
+// - 撤回收回哪些附件也只从这里推出（`withdrawn`），不另记清单。
+// 索引只有「消息 ID → 条目」「目标 ID → 它的变更」「撤过的目标」和「摘要 → 写着它的消息」，在内存里由签名原件按入账顺序重建，不另落盘；读一页只看页内各条自己的变更。
 import { changeOf, changeText, invalidInput, REACTIONS, unsupported } from './envelope.mjs';
 
 export const RECALLED = '消息已撤回';
@@ -29,7 +30,7 @@ const oneLine = text => [...text.replace(/\s+/g, ' ').trim().slice(0, MAX_QUOTE 
 
 /** 一段对话的互动索引：`add` 按入账顺序收条目，`under(usable)` 给一次读用的视图；`usable(entry)` 为假的（作废、拉黑）当不存在。 */
 export function createInteractions() {
-  const messages = new Map(), changes = new Map();
+  const messages = new Map(), changes = new Map(), recalls = new Set(), holders = new Map();
 
   function under(usable = () => true) {
     const states = new Map();
@@ -65,6 +66,25 @@ export function createInteractions() {
     const place = ({ event: { id }, localSeq }) => ({ id, cursor: String(localSeq) });
 
     return {
+      /** 普通消息 `id` 是不是已撤回。 */
+      recalled: id => Boolean(stateOf(id).recall),
+
+      /**
+       * 已生效的撤回收回了哪些附件：`[{ sha256, roles, used }]`。只看被撤回的消息里写着的摘要：`roles` 是收回的用途（`self` 撤回的是 `sent`，
+       * 别人撤回的是 `received`），同一种用途还有别的有效消息写着它就不收；`used` 表示这个对话里还有有效消息写着它。只碰撤过的消息，不扫历史。
+       */
+      withdrawn(self) {
+        const roleOf = ({ event }) => event.author === self ? 'sent' : 'received', gone = new Map();
+        for (const id of recalls) {
+          const target = find(id);
+          if (target && stateOf(id).recall) for (const sha256 of target.event.files ?? []) gone.set(sha256, (gone.get(sha256) ?? new Set()).add(roleOf(target)));
+        }
+        return [...gone].map(([sha256, roles]) => {
+          const using = new Set(holders.get(sha256).filter(entry => usable(entry) && !stateOf(entry.event.id).recall).map(roleOf));
+          return { sha256, roles: [...roles].filter(role => !using.has(role)), used: using.size > 0 };
+        }).filter(({ roles }) => roles.length);
+      },
+
       /** 条目此刻要不要给出来。 */
       shown(entry) {
         if (!entry.event || !usable(entry)) return false;
@@ -109,6 +129,11 @@ export function createInteractions() {
     add(entry) {
       const { event } = entry;
       if (!event) return;
+      if (event.about?.change === 'recall') recalls.add(event.about.message);
+      for (const sha256 of new Set(event.files)) {
+        if (!holders.has(sha256)) holders.set(sha256, []);
+        holders.get(sha256).push(entry);
+      }
       if (!event.about) messages.set(event.id, entry);
       else if (changes.has(event.about.message)) changes.get(event.about.message).push(entry);
       else changes.set(event.about.message, [entry]);

@@ -138,7 +138,7 @@ for (const kind of KINDS) {
     for (const node of [a, b]) assert.deepEqual((await read(node)).map(message => message.id), [...before.map(message => message.id), withdrawn.id]);
   });
 
-  test(`${kind}：现在能发才答 interactions，单聊不带 mention；证书失效、不再是好友、退群都不给`, async t => {
+  test(`${kind}：现在能发才在 interactions 里给入口，单聊不带 mention；证书失效、不再是好友、退群答空的，没要的不答`, async t => {
     const { net, a, b, say, page, group } = await talk(t, kind);
     await say(a, '有历史');
     const answer = async (accept = ALL) => (await page(a, { accept })).interactions;
@@ -146,14 +146,14 @@ for (const kind of KINDS) {
     assert.deepEqual(REACTIONS, yes.reactions);
     assert.deepEqual([await answer(), await answer(['attachments']), await answer(null)], [yes, undefined, undefined]);
     net.clock.pass(49 * HOUR);
-    assert.equal(await answer(), undefined);
+    assert.deepEqual([await answer(), await answer(['attachments']), await answer(null)], [{}, undefined, undefined]);
     b.renew(48);
     a.renew(48);
     await a.settled();
     assert.deepEqual(await answer(), yes);
     if (grouped) await a.engine.leaveGroup(group); else net.unfriend(a, b);
     await a.settled();
-    assert.equal(await answer(), undefined);
+    assert.deepEqual([await answer(), await answer(['attachments']), await answer(null)], [{}, undefined, undefined]);
     assert.equal((await page(a, { accept: ALL })).messages.length, 1, '历史照读');
   });
 
@@ -193,7 +193,7 @@ test('群聊 @：只留发送时在籍的，去重、去掉自己；回复谁就
   await until(async () => (await a.engine.getGroup(group)).members.length === 2, 'A 看到 C 退群');
   const late = await over(group, [a, b]).say(a, { text: '她走了 @C', mentions: [c.root], replyTo: hers.id }), message = byId(await read(b), late);
   assert.deepEqual([message.mentions, message.quote], [undefined, { sender: c.root, senderName: titleOf(c.root), text: '我说的' }]);
-  // 退了的人发不出改动，读也不再答 interactions。
+  // 退了的人发不出改动。
   await refused(over(group, [a, b, c]).post(c, recall(hers)), 'invalid_state');
 });
 

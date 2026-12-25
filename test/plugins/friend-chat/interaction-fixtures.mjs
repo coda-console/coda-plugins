@@ -1,5 +1,5 @@
 // 互动测试共用：单聊（A、B 互为好友）与群聊（A 邀请 B 入群）各一段对话，两种走同一套断言；读直接问处理函数，
-// 不经协议包的输入输出校验（装的协议包还不认识 interactions，按新包校验的用例在 interactions-protocol.test.mjs）。
+// 不经协议包的输入输出校验（照协议校验的用例在 interactions-protocol.test.mjs）。
 import { randomUUID } from 'node:crypto';
 import { groupNetwork, invite, until } from './group-network-host.mjs';
 

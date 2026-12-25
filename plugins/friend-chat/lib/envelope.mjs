@@ -149,6 +149,9 @@ function cleanAttachment(one) {
 /** 收到的附件描述：不合规的那个丢掉，其余至多取前 9 个。 */
 export const cleanAttachments = value => (Array.isArray(value) ? value : []).map(cleanAttachment).filter(Boolean).slice(0, MAX_ATTACHMENTS);
 
+/** 这些描述里写着的全部摘要：原件与预览图。 */
+export const digestsOf = attachments => attachments.flatMap(({ sha256, preview }) => preview ? [sha256, preview.sha256] : [sha256]);
+
 /**
  * `post` 的片段里要发的附件（单聊、群聊共用的校验）：没有附件给 null，否则 `{ caption?, files }`，files 是引用本机上传的媒体片段。
  * 至多一段非空附言、放在最前，其后至多 9 个附件；语音单独成一条、不带附言；不与引用混在一条。不合的一律 unsupported。

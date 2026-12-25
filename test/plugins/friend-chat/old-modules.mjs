@@ -13,7 +13,10 @@ const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export async function oldModules(version) {
   const dir = mkdtempSync(join(tmpdir(), `friend-chat-${version}-`));
   process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
-  execFileSync('tar', ['-x', '-C', dir], { input: execFileSync('git', ['archive', OLD_VERSIONS[version], 'plugins/friend-chat/lib'], { cwd: ROOT, maxBuffer: 2 ** 26 }) });
+  // 经文件交给 tar：直接喂标准输入时，tar 读到结尾标记就关，偶尔报 EPIPE。
+  const packed = join(dir, 'lib.tar');
+  execFileSync('git', ['archive', '-o', packed, OLD_VERSIONS[version], 'plugins/friend-chat/lib'], { cwd: ROOT });
+  execFileSync('tar', ['-xf', packed, '-C', dir]);
   symlinkSync(join(ROOT, 'node_modules'), join(dir, 'node_modules'));
   const load = name => import(pathToFileURL(join(dir, 'plugins/friend-chat/lib', name)).href);
   const [{ startGroupEngine }, { startService }] = await Promise.all([load('group-engine.mjs'), load('service.mjs')]);

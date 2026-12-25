@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { attachmentParts, changeOf, EVENT_KIND, invalidInput, linksOf, parseEventRecord } from './envelope.mjs';
+import { attachmentParts, changeOf, digestsOf, EVENT_KIND, invalidInput, linksOf, parseEventRecord } from './envelope.mjs';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { dmConversationId, isConversationId } from './identity.mjs';
 import { createInteractions, present } from './interactions.mjs';
@@ -36,7 +36,7 @@ const partsOf = (accept, pointer) => ({ message }) => {
 // 解释结果翻成 interactions.mjs 的条目内容；变更不合规为 null。
 function eventOf({ author, id, sentAt, text, about, ...message }) {
   const event = { id: `${author}/${id}`, author, order: [sentAt, id], at: sentAt, text };
-  if (!about) return { ...event, ...linksOf(message) };
+  if (!about) return { ...event, ...linksOf(message), files: digestsOf(message.attachments ?? []) };
   const change = changeOf(about);
   return change && { ...event, about: change };
 }
@@ -192,11 +192,14 @@ export function createStore(stateDir, selfRoot, { parse = parseEventRecord } = {
     /** 本人要发的变更或引用 `{ about?, replyTo? }` 核对目标，见 interactions.mjs 的 check。 */
     check: (conv, request) => serial(async () => interactionsOf(await load(conv)).check(selfRoot, request)),
 
-    /** 会话里带附件的消息，新的在前：`{ peer, messages: [{ author, machine?, attachments, … }] }`，都是原件此刻的解释。 */
+    /** 会话里带附件、没撤回的消息，新的在前：`{ peer, messages: [{ author, machine?, attachments, … }] }`，都是原件此刻的解释。 */
     attached: conv => serial(async () => {
-      const state = await load(conv);
-      return { peer: state.peer, messages: state.entries.filter(entry => interpreted(state, entry).message?.attachments).map(entry => entry.message).reverse() };
+      const state = await load(conv), { recalled } = interactionsOf(state);
+      return { peer: state.peer, messages: state.entries.filter(entry => entry.message?.attachments && !recalled(entry.event.id)).map(entry => entry.message).reverse() };
     }),
+
+    /** 会话里已生效的撤回收回了哪些附件，见 interactions.mjs 的 withdrawn。 */
+    withdrawn: conv => serial(async () => interactionsOf(await load(conv)).withdrawn(selfRoot)),
 
     /** 会话的 `status.head`（十进制串），还没有可显示的消息为 null。 */
     head: conv => serial(async () => {
