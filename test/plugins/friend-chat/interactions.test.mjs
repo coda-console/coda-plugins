@@ -17,7 +17,7 @@ const NEW_KEYS = ['quote', 'recalled', 'reactions'];
 for (const kind of KINDS) {
   const grouped = kind === '群聊';
 
-  test(`${kind}：四样都发一遍，三种读法一致；没要 interactions 的看不到新键，谁都读不到撤回的内容`, async t => {
+  test(`${kind}：四样都发一遍，三种读法一致；没要 interactions 的看不到新键，谁都读不到撤回的内容；回应写明冲着谁，取消的不写`, async t => {
     const chat = await talk(t, kind), { a, b, say, read, page, head } = chat;
     const first = await say(a, '明天 三点\n开会'), secret = await say(a, '密码是 1234');
     const reply = await say(b, { text: '好', replyTo: first.id }), quoting = await say(b, { text: '记下了', replyTo: secret.id });
@@ -35,9 +35,9 @@ for (const kind of KINDS) {
         { id: secret.id, ...from(a), text: '消息已撤回', recalled: true },
         { id: reply.id, ...from(b), ...parts('好'), replyTo: first.id, mentions: [a.root], quote: { ...from(a), text: '明天 三点 开会' } },
         { id: quoting.id, ...from(b), ...parts('记下了'), replyTo: secret.id, mentions: [a.root], quote: { ...from(a), recalled: true } },
-        { id: up.id, ...from(b), text: '回应了 👍', about: { message: first.id, change: 'reaction', value: '👍', reactions: now } },
-        { id: heart.id, ...from(b), text: '回应了 ❤️', about: { message: first.id, change: 'reaction', value: '❤️', reactions: now } },
-        { id: mine.id, ...from(a), text: '回应了 👍', about: { message: first.id, change: 'reaction', value: '👍', reactions: now } },
+        { id: up.id, ...from(b), text: '回应了 👍', mentions: [a.root], about: { message: first.id, change: 'reaction', value: '👍', reactions: now } },
+        { id: heart.id, ...from(b), text: '回应了 ❤️', mentions: [a.root], about: { message: first.id, change: 'reaction', value: '❤️', reactions: now } },
+        { id: mine.id, ...from(a), text: '回应了 👍', mentions: [a.root], about: { message: first.id, change: 'reaction', value: '👍', reactions: now } },
         { id: undone.id, ...from(b), text: '取消了回应 ❤️', about: { message: first.id, change: 'reaction', value: '❤️', reactions: now } },
         { id: gone.id, ...from(a), text: '撤回了一条消息', about: { message: secret.id, change: 'recall' } },
         { id: last.id, ...from(b), ...parts('到') },

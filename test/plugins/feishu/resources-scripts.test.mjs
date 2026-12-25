@@ -61,7 +61,7 @@ test('on the host each account is a type: lacking its secret, not signed in, sig
   const [row] = work.resources;
   assert.equal(row.name, '张三');
   assert.equal(row.error, undefined);
-  assert.deepEqual(row.values.map(value => [value.label, value.value]), [['站点', '飞书'], ['访问令牌', '有效'], ['续期', '自动续期']]);
+  assert.deepEqual(row.values.map(value => [value.label, value.value]), [['站点', '飞书'], ['默认身份', '用户'], ['访问令牌', '有效'], ['续期', '自动续期']]);
   assert.deepEqual(row.buttons, [{ label: '退出登录', action: 'logout', args: { alias: 'work' }, confirm: '退出该飞书账号并清除本机刷新凭据？' }]);
   assert.deepEqual(work.signIn.installed, true);
   assert.deepEqual(lark.resources, []);
@@ -82,7 +82,7 @@ test('a login of another app or site than the settings now name needs signing in
   for (const [{ spec }, alias] of (await records(environment)).map((record, i) => [record, ['app', 'site'][i]])) {
     const [row] = spec.resources;
     assert.equal(row.error, '应用或站点已更换，请重新登录', alias);
-    assert.deepEqual(row.values.slice(1), [{ label: '登录', value: '需重新登录' }], 'nothing said of the old tokens');
+    assert.deepEqual(row.values.slice(2), [{ label: '登录', value: '需重新登录' }], 'nothing said of the old tokens');
     assert.deepEqual(row.buttons.map(button => [button.action, button.args]), [['logout', { alias }]]);
     assert.ok(spec.signIn);
   }
@@ -99,7 +99,7 @@ test('a damaged login file is said in its account\'s own record, with sign-in an
     buttons: [{ label: '退出登录', action: 'logout', args: { alias: 'work' }, confirm: '退出该飞书账号并清除本机刷新凭据？' }] }]);
   assert.equal(work.signIn.installed, true);
   assert.equal(lark.resources[0].name, '张三'); assert.equal(lark.resources[0].error, undefined);
-  assert.deepEqual(lark.resources[0].values.map(value => value.value), ['Lark', '有效', '自动续期']);
+  assert.deepEqual(lark.resources[0].values.map(value => value.value), ['Lark', '用户', '有效', '自动续期']);
   // Logging out clears the damaged file.
   const out = operation(t, 'feishu', 'scripts/act.mjs', { ...environment, CODA_RECORD_KEY: recordKey('work') }, { action: 'logout', args: { alias: 'work' } });
   assert.equal(await out.ended, 0, out.stderr);
@@ -118,8 +118,29 @@ test('a login file that is JSON but holds a time no Date can say or a name that 
     assert.equal(work.resources[0].error, '凭据文件损坏，请重新登录', said);
     assert.deepEqual(work.resources[0].buttons.map(button => button.action), ['logout'], said);
     assert.equal(work.signIn.installed, true, said);
-    assert.equal(lark.resources[0].error, undefined, said); assert.equal(lark.resources[0].values[1].value, '有效', said);
+    assert.equal(lark.resources[0].error, undefined, said); assert.equal(lark.resources[0].values[2].value, '有效', said);
   }
+});
+
+test('an account that runs as its bot by default says so with no one signed in, and keeps a user\'s login, or a damaged one, in a row of its own', async t => {
+  const dir = await root(t), state = join(dir, 'state');
+  const bot = { appId: 'cli_a', identity: 'bot' };
+  const environment = await env(dir, { 'feishu.host': true, 'feishu.accounts': { bare: { ...bot, ownerEmail: 'me@example.com' }, both: bot, broken: bot, half: bot } },
+    { bare: SECRET, both: SECRET, broken: SECRET });
+  writeToken(login('both'), state);
+  writeToken(login('broken'), state);
+  await writeFile(tokenFile('broken', state), '{broken');
+  const [bare, both, broken, half] = (await records(environment)).map(each => each.spec);
+  const values = row => row.values.map(value => [value.label, value.value]);
+  assert.deepEqual(bare.resources.map(row => [row.name, values(row), row.buttons, row.error]),
+    [['bare', [['站点', '飞书'], ['默认身份', '机器人'], ['文档所有者', 'me@example.com']], [], undefined]]);
+  assert.match(bare.signIn.note, /不用登录就能用/, 'signing in is still there, for the user');
+  assert.deepEqual(values(both.resources[0]), [['站点', '飞书'], ['默认身份', '机器人'], ['文档所有者', '未填写']]);
+  assert.equal(both.resources[1].name, '张三');
+  assert.deepEqual(values(both.resources[1]).slice(0, 3), [['站点', '飞书'], ['身份', '用户（临时切换时用）'], ['访问令牌', '有效']]);
+  assert.deepEqual(both.resources[1].buttons.map(button => button.action), ['logout']);
+  assert.equal(broken.resources[0].error, undefined); assert.equal(broken.resources[1].error, '凭据文件损坏，请重新登录');
+  assert.match(half.resources[0].error, /App Secret/); assert.equal(half.resources.length, 1);
 });
 
 test('logout forgets the login of the record it is pressed on; an unknown action or another record fails', async t => {

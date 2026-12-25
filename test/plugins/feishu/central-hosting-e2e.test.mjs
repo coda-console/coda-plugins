@@ -240,12 +240,12 @@ test('auth status says the account, host and user as text or JSON with no token 
   const s = await space(t);
   const status = await s.cli('dir', ['auth', 'status', '--json'], { account: 'company' });
   assert.equal(status.code, 0, status.stderr); assert.equal(status.seen, null);
-  const value = JSON.parse(status.stdout);
-  assert.deepEqual({ ...value, expiresAt: typeof value.expiresAt }, { account: 'company', host: 'host-a', local: false, site: FEISHU, state: 'ready', userName: '张三', online: true, expiresAt: 'number' });
+  const value = JSON.parse(status.stdout), { id } = (await s.records()).company;
+  assert.deepEqual({ ...value, expiresAt: typeof value.expiresAt }, { account: 'company', address: `coda://feishu-1account-21/${id}`, host: 'host-a', local: false, site: FEISHU, state: 'ready', identity: 'user', userName: '张三', online: true, expiresAt: 'number' });
   assert.deepEqual(leaks(status.stdout + status.stderr), []);
   const text = await s.cli('dir', ['auth', 'status'], { account: 'personal' });
   assert.equal(text.code, 0, text.stderr);
-  for (const line of ['飞书账号：personal', '托管机：host-a', '登录用户：张三', '站点：Lark', '状态：可用']) assert.ok(text.stdout.includes(line), line);
+  for (const line of ['飞书账号：personal', '托管机：host-a', '身份：用户', '登录用户：张三', '站点：Lark', '状态：可用']) assert.ok(text.stdout.includes(line), line);
   assert.deepEqual(leaks(text.stdout), []);
   const before = s.opened.length;
   for (const argv of [['config', 'get', 'user_access_token'], ['config', 'get', 'app_secret'], ['auth', 'login'], ['auth', 'token'], ['auth', 'refresh'], ['auth', 'logout'],
@@ -279,4 +279,57 @@ test('a login made on the host by the Device Flow keeps the user Feishu names, a
   assert.deepEqual(leaks(status.stdout + status.stderr), []);
   const run = await s.cli('dir', ['doc', 'get', 'x'], { account: 'company' });
   assert.equal(run.code, 0, run.stderr); assert.equal(run.seen.FEISHU_USER_ACCESS_TOKEN, 'u-company-0');
+});
+
+const BOT_SETTINGS = { 'feishu.host': true, 'feishu.accounts': { company: { ...ACCOUNTS.company, identity: 'bot', ownerEmail: 'me@example.com' }, personal: ACCOUNTS.personal } };
+const given = ran => ['FEISHU_USER_ACCESS_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_BASE_URL'].map(name => ran.seen?.[name]);
+const COMPANY_BOT = ['unset', 'cli_company', 'secret-company', FEISHU], PERSONAL_BOT = ['unset', 'cli_personal', 'secret-personal', LARK];
+
+test('an account that runs as its bot works on another machine with no one signed in: the app\'s credentials and no user\'s token', async t => {
+  const s = await space(t, { logins: {}, hostSettings: BOT_SETTINGS });
+  const ran = await s.cli('dir', ['doc', 'create', '--title', 'x'], { account: 'company' });
+  assert.equal(ran.code, 0, ran.stderr);
+  assert.deepEqual(given(ran), COMPANY_BOT);
+  assert.deepEqual(given(await s.cli('dir', ['doc', 'get', 'x'])), COMPANY_BOT, 'none named: the only account that can be used');
+  assert.equal(s.feishu.paths.length, 0, 'Feishu is asked for nothing');
+  const status = await s.cli('dir', ['auth', 'status', '--json'], { account: 'company' });
+  assert.equal(status.code, 0, status.stderr);
+  const address = `coda://feishu-1account-21/${(await s.records()).company.id}`;
+  assert.deepEqual(JSON.parse(status.stdout), { account: 'company', address, host: 'host-a', local: false, site: FEISHU, state: 'signed_out', identity: 'bot', userName: '', ownerEmail: 'me@example.com', online: true });
+  const text = (await s.cli('dir', ['auth', 'status'], { account: 'company' })).stdout;
+  assert.match(text, /^身份：机器人（应用身份）$/m); assert.match(text, /^文档所有者邮箱：me@example\.com$/m); assert.match(text, /^状态：可用$/m); assert.doesNotMatch(text, /登录用户/);
+  assert.deepEqual(leaks(status.stdout + text), []);
+  // The address keeps to that account in a directory of another: whom to give a document to and the giving are of one bot.
+  const pinned = { account: 'personal', env: { CODA_FEISHU_ACCOUNT: address, CODA_FEISHU_IDENTITY: 'bot' } };
+  assert.equal(JSON.parse((await s.cli('other-dir', ['auth', 'status', '--json'], pinned)).stdout).ownerEmail, 'me@example.com');
+  assert.deepEqual(given(await s.cli('other-dir', ['perm', 'add', 'd'], pinned)), COMPANY_BOT);
+  // The user asked for by name is never answered with the bot.
+  for (const [argv, env] of [[['doc', 'get', 'x'], { CODA_FEISHU_IDENTITY: 'user' }], [['api', 'GET', '/x', '--as', 'user'], {}], [['api', 'GET', '/x', '--as=user'], { CODA_FEISHU_IDENTITY: 'bot' }]]) {
+    const refused = await s.cli('dir', argv, { account: 'company', env });
+    assert.equal(refused.code, 1, argv.join(' ')); assert.equal(refused.seen, null, 'the native CLI did not run'); assert.match(refused.stderr, /飞书账号「company」还没有登录/);
+  }
+  for (const file of files(s.workerState)) assert.deepEqual(leaks(readFileSync(file, 'utf8')), [], file);
+});
+
+test('one command runs as the other identity: --as before CODA_FEISHU_IDENTITY before the account\'s own, and the lease kept of the user is not the bot\'s', async t => {
+  const s = await space(t, { logins: { personal: login('personal') } });
+  const run = (account, argv, env) => s.cli('dir', argv, { account, env });
+  // `company`, no one signed in, runs as its user: refused, unless the bot is asked for.
+  const refused = await run('company', ['doc', 'get', 'x']);
+  assert.equal(refused.code, 1); assert.equal(refused.seen, null); assert.match(refused.stderr, /还没有登录/);
+  assert.deepEqual(given(await run('company', ['doc', 'create'], { CODA_FEISHU_IDENTITY: 'bot' })), COMPANY_BOT);
+  for (const argv of [['api', 'GET', '/x', '--as', 'bot'], ['--as=bot', 'api', 'GET', '/x'], ['drive', 'import', '--dry-run', '--as', 'bot']]) {
+    const ran = await run('company', argv);
+    assert.deepEqual(given(ran), COMPANY_BOT, argv.join(' ')); assert.deepEqual(ran.seen.ARG, argv, 'the caller\'s arguments, as they are');
+  }
+  assert.equal((await run('company', ['api', 'GET', '/x', '--as', 'auto'])).code, 1, 'auto is the account\'s own identity');
+  // `personal`, signed in: its user, the bot for one command, its user again.
+  const user = ['u-personal-0', ...PERSONAL_BOT.slice(1)];
+  assert.deepEqual(given(await run('personal', ['doc', 'get', 'x'])), user);
+  assert.deepEqual(given(await run('personal', ['doc', 'create'], { CODA_FEISHU_IDENTITY: ' bot ' })), PERSONAL_BOT);
+  assert.deepEqual(given(await run('personal', ['api', 'GET', '/x', '--as', 'bot'], { CODA_FEISHU_IDENTITY: 'user' })), PERSONAL_BOT);
+  assert.deepEqual(given(await run('personal', ['doc', 'get', 'x'])), user);
+  const wrong = await run('personal', ['doc', 'get', 'x'], { CODA_FEISHU_IDENTITY: 'app' });
+  assert.equal(wrong.code, 1); assert.equal(wrong.seen, null); assert.match(wrong.stderr, /CODA_FEISHU_IDENTITY 只能写 user（用户）或 bot/);
+  assert.equal((await run('personal', ['--help'], { CODA_FEISHU_IDENTITY: 'app' })).code, 0, 'what runs nothing of an account reads none of it');
 });

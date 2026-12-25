@@ -99,7 +99,10 @@ export function createInteractions() {
       view(entry, content) {
         const { id, author, at, text, about, replyTo, mentions } = entry.event;
         const base = { ...place(entry), sender: author, createdAt: new Date(at).toISOString() };
-        if (about) return { ...base, text: changeText(about) ?? text, about: about.change === 'reaction' ? { ...about, reactions: stateOf(about.message).reactions } : about };
+        // 回应写明冲着谁：目标消息的作者算被提及，取消的不写。
+        if (about?.change === 'reaction') return { ...base, text: changeText(about), about: { ...about, reactions: stateOf(about.message).reactions },
+          ...(about.remove ? {} : { mentions: [find(about.message).event.author] }) };
+        if (about) return { ...base, text: changeText(about) ?? text, about };
         const { recall, reactions } = stateOf(id);
         if (recall) return { ...base, text: RECALLED, recalled: true };
         return { ...base, text, ...content(entry), ...(replyTo ? { replyTo } : {}), ...(mentions ? { mentions } : {}), ...quoteOf(replyTo), ...(reactions.length ? { reactions } : {}) };

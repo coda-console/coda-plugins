@@ -96,7 +96,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
   // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
-  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, setTimer, clearTimer,
+  const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, now, setTimer, clearTimer,
     async reclaim(context, sha256) {
       const undone = await reclaim(context, isGroupId(context) ? root : (await live()).selfRoot);
       if (undone.includes(sha256)) throw fail('invalid_state', '单聊记录还没补齐');
@@ -1341,6 +1341,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     attachedMessages: group => requireStore().attached(group, { blocked: view.blocked }),
     /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
+    /** 单聊的「正在输入」，见 group-tunnel.mjs。 */
+    openTyping: options => tunnels.openTyping(options),
+    receiveTyping: sink => tunnels.receiveTyping(sink),
 
     onChange(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; },
     stop,

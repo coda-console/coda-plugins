@@ -17,7 +17,7 @@ plugins/opencode/        OpenCode：在运行机的 opencode acp 与 Coda 之间
 plugins/cursor/          Cursor：直接启动运行机的 cursor-agent acp
 plugins/pi/              Pi：每个会话起一个运行机的 pi --mode rpc，在 ACP 与 Pi 的 JSONL RPC 之间转换（迁自 sealiu1997/coda_plugins_pi_agent）
 plugins/antigravity/     Antigravity：转发运行机的 agy acp，不把附加目录交给它，加「全部放行」模式，资源页登录
-plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按环境路由账号），资源页登录
+plugins/feishu/          飞书：空间里一台常驻机器托管飞书 / Lark 用户登录并自动续期，别的机器领短期令牌，会话里用 feishu-cli（每个目录按环境路由账号，用户或机器人身份），资源页登录
 plugins/git/             Git 源与快照：本机仓库 provider、运行关联的工作树／提交快照、临时 ref 回收与只读 smart HTTP v2
 plugins/mac-maintenance/ Mac 维护：按机器定时检查 fseventsd 的内存占用，超过阈值时重启服务，默认关闭
 plugins/gemini-bridge/   Gemini Bridge：自动准备并按需托管本机网页桥，也可连接外置网页桥，提供纯文本 OpenAI Chat 模型服务，默认关闭
