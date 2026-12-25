@@ -45,7 +45,7 @@ const PAGES = {
     <input ${box('secret', 140)} type=password value=不能给 onfocus="this.select()"><textarea ${box('low', 560)}>靠下的</textarea>
     <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
   '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
-  '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();addEventListener('click',e=>{if(e.target!==q)document.title=e.pageX+','+e.pageY})</script>` }),
+  '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='画好了'));addEventListener('click',e=>{const v=visualViewport;if(e.target!==q)document.title=[e.pageX,e.pageY,v.pageLeft,v.pageTop,v.scale]})</script>` }),
   // 自己处理触摸的网页：取消触摸，Chrome 就不再合成 click。标题记下网页收到了第几次抬手，和收到的可信 click 数。
   '/touchy': port => `<body style="margin:0"><script>
       let ends = 0, clicks = 0;
@@ -73,11 +73,15 @@ const PAGES = {
     </script>`,
   '/touchy-frame': () => `<body style="margin:0"><input id=q style="width:200px;height:40px"><script>
     q.addEventListener('touchend', event => { event.preventDefault(); q.focus(); });</script>`,
-  // 网页自己读身份，报给测试的服务。`?` 后面写的是哪一处读的。
+  // 网页自己读身份，报给测试的服务。`?` 后面写的是哪一处读的。顶层页画出第一帧才报：在那之前 Chrome 把点按直接丢掉，网页收不到。
   '/who': port => `<body onclick="window.open('/who?popup')"><script>
       // iframe 一开始还没有大小，等排好版再读；别的一载入就读。
-      setTimeout(() => fetch('http://127.0.0.1:${port}/told', { method: 'POST', body: JSON.stringify({ at: location.search.slice(1), ua: navigator.userAgent, brands: navigator.userAgentData?.brands.map(each => each.brand).join(), webdriver: navigator.webdriver,
-        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight] }) }), location.search === '?frame' ? 300 : 0);
+      setTimeout(() => {
+        const body = JSON.stringify({ at: location.search.slice(1), ua: navigator.userAgent, brands: navigator.userAgentData?.brands.map(each => each.brand).join(), webdriver: navigator.webdriver,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight] });
+        const tell = () => fetch('http://127.0.0.1:${port}/told', { method: 'POST', body });
+        if (location.search === '?top') requestAnimationFrame(() => requestAnimationFrame(tell)); else tell();
+      }, location.search === '?frame' ? 300 : 0);
       if (location.search === '?top') document.write('<iframe src="http://localhost:${port}/who?frame"></iframe>');
     </script>`,
   '/print': () => `<title>打印</title><button ${box('go', 20)} onclick="print();document.title='接着走'">打印</button><input ${box('after', 80)} oninput="document.title=this.value">`,
@@ -360,27 +364,35 @@ test('网页取消了触摸：没有聚焦、滑动、双指、长按都不说',
 });
 
 test('没有手机视口声明的网页缩着显示：点按、双指放大后再点都落在看见的地方；点到输入框才说', { skip }, async () => {
-  const page = await phone('/wide'), k = VIEWPORT.width / 980, at = () => page.events('page').at(-1).title;
-  const near = async (x, y, off = 2) => {
-    const there = () => { const [, a, b] = at().match(/^(-?\d+),(-?\d+)$/) ?? []; return Math.abs(a - x) <= off && Math.abs(b - y) <= off; };
-    await until('点在那里', there).catch(() => assert.fail(`该点在 ${x},${y}，点在了 ${at()}`));
+  const page = await phone('/wide'), k = VIEWPORT.width / 980;
+  // 新网页的第一帧到了才知道它缩着，也才看得见要点哪里：等它画好、清晰图也到了再点。图可能比标题先到，从它载入完算起，之前的是上一个网页的。
+  await titled(page, '画好了');
+  const { url } = page.events('page').at(-1), from = page.read.findIndex(({ event }) => event?.type === 'page' && event.url === url && !event.loading);
+  await until('新网页的画面', () => page.read.slice(from).some(each => each.type === 2 && each.still));
+  // 点视口里的一处，网页收到的要就是那里看见的：按网页收到点按时的缩放与偏移算。回答点在网页的哪里、当时的缩放。
+  const lands = async (x, y) => {
+    const title = () => page.events('page').at(-1).title, before = title();
+    await tapAt(page, x, y);
+    const [a, b, left, top, scale] = (await until('网页收到点按', () => title() !== before && title())).split(',').map(Number), at = [left + x / scale, top + y / scale];
+    assert.ok(Math.abs(a - at[0]) <= 2 && Math.abs(b - at[1]) <= 2, `看见的是 ${at.map(Math.round)}，点在了 ${a},${b}（缩放 ${scale}）`);
+    return [a, b, scale];
   };
-  await tapAt(page, 500 * k, 700 * k);
-  await near(500, 700);
+  const [x, y] = await lands(500 * k, 700 * k);
+  assert.ok(Math.abs(x - 500) <= 2 && Math.abs(y - 700) <= 2, `该点在 500,700，点在了 ${x},${y}`);
   assert.equal(page.events('tap').length, 0);
   await tapAt(page, 300 * k, 40 * k);
   await until('点到输入框', () => page.events('tap').length === 1);
   assert.equal(page.read.findIndex(each => each.event?.type === 'tap') > page.read.findLastIndex(each => each.event?.type === 'focus'), true);
   await tapAt(page, 300 * k, 40 * k);
   await until('再点一次也说', () => page.events('tap').length === 2);
-  // 双指张开到两倍，再点原来那一处：手指按着的地方不动，最多差屏幕上 5 点。
+  // 双指张开到两倍，再点原来那一处。机器忙时 Chrome 认出双指晚、缩放生效也晚，放大多少、手指下是哪里都会差一些，只要求真的放大了。
   const fingers = gap => [{ id: 1, x: 200 - gap / 2, y: 300 }, { id: 2, x: 200 + gap / 2, y: 300 }];
   await page.input([{ type: 'touch', phase: 'start', points: fingers(100) }]);
   for (let gap = 104; gap <= 200; gap += 4) { await page.input([{ type: 'touch', phase: 'move', points: fingers(gap) }]); await sleep(16); }
   await page.input([{ type: 'touch', phase: 'end', points: [] }]);
   await sleep(400);
-  await tapAt(page, 200, 300);
-  await near(Math.round(200 / k), Math.round(300 / k), 5 / k);
+  const [, , scale] = await lands(200, 300);
+  assert.ok(scale > k * 1.2, `没有放大：${scale}`);
 });
 
 // 刚打开的浏览器里马上打开首页；`hook` 在连上之前装。

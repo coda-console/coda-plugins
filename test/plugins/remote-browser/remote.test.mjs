@@ -475,6 +475,26 @@ test('触摸：还有手指在屏幕上时，抬起一根写成移动', async t 
   assert.deepEqual(chrome.of('Input.dispatchTouchEvent').map(({ params }) => [params.type, params.touchPoints.length]), [['touchStart', 1], ['touchStart', 2], ['touchMove', 1], ['touchEnd', 0]]);
 });
 
+test('双指：每一步、逐根抬起都等做完再问缩放，紧跟着的点按按最新的缩放换算；剩一根时的移动一步不少', async t => {
+  let scale = 1;
+  const { page, chrome } = await opened(t, { blank: true, answers: { 'Input.dispatchTouchEvent': ({ type }) => type === 'touchStart' ? {} : null, 'Page.getLayoutMetrics': () => ({ cssVisualViewport: { scale } }) } });
+  const touch = (phase, ...xs) => ({ type: 'touch', phase, points: xs.map((x, id) => ({ id, x, y: 300 })) });
+  const sent = () => chrome.of('Input.dispatchTouchEvent').map(({ params }) => [params.type, ...params.touchPoints.map(point => point.x)]);
+  // Chrome 这一步做完，网页的缩放变了。
+  const done = async now => { scale = now; chrome.reply('Input.dispatchTouchEvent', {}); await tick(); };
+  await page.input([touch('start', 100, 200), touch('move', 80, 220), touch('move', 70, 230), touch('move', 60, 240), touch('end', 60), touch('move', 70), touch('move', 80), touch('end'), touch('start', 200)]);
+  await tick();
+  assert.deepEqual(sent(), [['touchStart', 100, 200], ['touchMove', 80, 220]]);
+  await done(2);
+  assert.deepEqual(sent().slice(2), [['touchMove', 30, 120]]);
+  await done(2.5);
+  assert.deepEqual(sent().slice(3), [['touchMove', 24]]);
+  await done(4);
+  assert.deepEqual(sent().slice(4), [['touchMove', 17.5], ['touchMove', 20], ['touchEnd']]);
+  await done(5);
+  assert.deepEqual(sent().slice(7), [['touchStart', 40]]);
+});
+
 test('弹窗：点出弹窗的那一下没有应答，弹窗照样到页面，答完才接着', async t => {
   const { page, chrome } = await opened(t, { answers: { 'Input.dispatchMouseEvent': null } });
   assert.equal((await page.input([{ type: 'mouse', phase: 'down', x: 1, y: 1, button: 'left' }])).status, 204);

@@ -212,7 +212,7 @@ export class Browser {
     } catch { /* 这会儿又换了文档，它自己的那次会补 */ }
   }
   async #attach({ targetId, url, title }) {
-    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS, zoom: 1, pinch: false, held: null, worlds: new Map() };
+    const quietly = this.#restoring, tab = { id: targetId, url, title, opener: this.#active?.id, session: null, loading: false, back: false, forward: false, dialog: null, focus: NO_FOCUS, zoom: 1, pinch: false, pinched: false, held: null, worlds: new Map() };
     this.#tabs.set(targetId, tab);
     let session;
     try { ({ sessionId: session } = await this.#cdp.send('Target.attachToTarget', { targetId, flatten: true })); } catch { return; }
@@ -318,7 +318,7 @@ export class Browser {
     if (!tab?.session || tab.dialog) return;
     if (tab.held) {
       const last = tab.held.at(-1);
-      if (last?.type === 'touch' && last.phase === 'move' && event.type === 'touch' && event.phase === 'move') tab.held.pop();
+      if (last?.type === 'touch' && last.phase === 'move' && event.type === 'touch' && event.phase === 'move' && event.points.length > 1) tab.held.pop();
       return void tab.held.push(event);
     }
     const { type, phase, modifiers } = event;
@@ -329,8 +329,11 @@ export class Browser {
       if (phase === 'start') tab.point = event.points.at(-1);
       const name = phase === 'cancel' ? 'touchCancel' : !event.points.length ? 'touchEnd' : phase === 'start' ? 'touchStart' : 'touchMove';
       const sent = this.#send(tab, 'Input.dispatchTouchEvent', { type: name, touchPoints: name === 'touchCancel' ? [] : event.points.map(at), modifiers });
+      // `pinched`：从放上第二根手指，到全部抬起。手指是一根一根抬的，每一次抬起都等。
+      const lifted = tab.pinched && (phase === 'end' || phase === 'cancel');
       tab.pinch = event.points.length > 1;
-      if (tab.pinch && name === 'touchMove') this.#pinched(tab, sent);
+      tab.pinched = tab.pinch || tab.pinched && event.points.length > 0;
+      if (lifted || tab.pinch && name === 'touchMove') this.#pinched(tab, sent);
       return sent;
     }
     if (type === 'mouse') {
@@ -346,6 +349,7 @@ export class Browser {
   }
 
   // 双指每挪一步，网页的缩放就可能变，画面带来的缩放又晚到：等这一步做完、缩放问着不变了，再给后面的，不然越缩越偏。
+  // 抬手也等：最后一步的缩放常在抬手的应答前后才生效，紧跟着到的点按还用上一步的就点偏。
   async #pinched(tab, sent) {
     const held = tab.held = [];
     try {
