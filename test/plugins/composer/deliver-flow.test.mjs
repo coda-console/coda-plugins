@@ -25,7 +25,8 @@ async function load() {
 test('需求交付流程通过方言校验；发现读环境改动，失败经错误边界降级为非环境收集', async () => {
   assert.equal(await workflowProblem(xml, 'deliver'), null);
   const { nodes, route, boundary } = await load();
-  assert.equal(route('init'), 'discover');
+  assert.equal(route('init'), 'preauth-choice');
+  assert.equal(route('preauth-choice', { inputs: { offerPreauthorization: false } }), 'discover');
   assert.equal(nodes.discover.action, 'session-environment-changes');
   assert.equal(route(boundary('discover').id), 'plain');
   assert.equal(route('discover'), 'environment');
@@ -61,6 +62,9 @@ test('签署按成员逐个调用 hook-joiners（项目、head、merged），不
   assert.equal(route('sign-record'), 'sign-next');
   assert.equal(route('card-gate', { 'sign-card': { route: 'approve' } }), 'approve');
   assert.equal(route('card-gate', { 'sign-card': { route: 'configure' } }), 'configure-next');
+  assert.equal(route('card-gate', { 'sign-card': { route: 'auto' } }), 'auto-approval');
+  assert.equal(route('auto-approval'), 'after-auto-approval');
+  for (const [value, target] of [['sign', 'sign-card'], ['merge', 'merge']]) assert.equal(route('after-auto-approval', { 'auto-approval': { route: value } }), target);
   assert.equal(route('configure-gate', { 'configure-next': { route: 'configure' } }), 'configure');
   assert.equal(route('configure-gate', { 'configure-next': { route: 'card' } }), 'approve-list');
   assert.equal(route('configure-result-gate', { 'configure-result': { route: 'configure' } }), 'configure');
@@ -161,6 +165,34 @@ test('合并后按成员同步本机托管克隆：hook-next 给出 sync 才走 
 
 const values = (nodes, id) => nodes[id].extensionElements?.values ?? [];
 const envOf = (nodes, id) => Object.fromEntries(values(nodes, id).filter(v => v.$type === 'coda:Env').map(v => [v.name, v.value]));
+
+test('预授权合并：开关默认关；开了才并行出一张只有本人能答的卡，两支不汇合，拒绝由不带 errorRef 的边界接住，顶层结束都是终止结束', async () => {
+  const { nodes, route, boundary, elements } = await load();
+  const input = elements[0].$parent.extensionElements.values.find(v => v.name === 'offerPreauthorization');
+  assert.deepEqual([input.type, input.default, input.label], ['boolean', 'false', '询问预授权合并']);
+  assert.equal(route('preauth-choice', { inputs: { offerPreauthorization: true } }), 'preauth-mark');
+  // 轮次在出卡之前记好，卡之后不再有步骤：答完才记的话，失败续跑会把旧答复记成新一轮的。
+  assert.equal(route('preauth-mark'), 'preauth-fork');
+  assert.equal(nodes['preauth-fork'].$type, 'bpmn:ParallelGateway');
+  assert.deepEqual(elements.filter(e => e.sourceRef === nodes['preauth-fork']).map(e => e.targetRef.id).sort(), ['discover', 'preauthorization']);
+  assert.equal(nodes.preauthorization.assignee, 'user');
+  assert.deepEqual(values(nodes, 'preauthorization').map(v => [v.$type, v.id ?? v.value, v.name]),
+    [['coda:Fields', '="[]"', undefined], ['coda:Choice', 'authorize', '预授权'], ['coda:Choice', 'decline', '不预授权']]);
+  assert.ok(nodes.preauthorization.documentation[0].text.includes('\n\n任何一条不满足，照常出批准卡等你，卡上会写明原因。\n\n项目规则里留给你批准时决定的事，预授权后不再问你。\n\n'));
+  assert.equal(boundary('preauthorization').eventDefinitions[0].errorRef, undefined);
+  assert.equal(route(boundary('preauthorization').id), 'preauth-end');
+  assert.equal(route('preauthorization'), 'preauth-end');
+  assert.equal(nodes['preauth-mark'].script, 'echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"');
+  const terminates = id => (nodes[id].eventDefinitions ?? []).some(e => e.$type === 'bpmn:TerminateEventDefinition');
+  assert.deepEqual(elements.filter(e => e.$type === 'bpmn:EndEvent' && terminates(e.id)).map(e => e.id).sort(), ['done', 'nothing', 'stopped']);
+  // 脚本读的预授权与轮次：漏传 merge 的轮次，自动签署都会被当作没签；漏传 approval 的，「暂不合并」会一直拦着。
+  const attempt = { RUN_ATTEMPT: '=run.attempt' }, preauth = { PREAUTH_OFFERED: '=inputs.offerPreauthorization', PREAUTH: '=preauthorization', PREAUTH_ATTEMPT: '=preauth-mark.attempt', ...attempt };
+  assert.deepEqual(envOf(nodes, 'preauth-mark'), attempt);
+  assert.deepEqual(envOf(nodes, 'sign-card'), { TITLE: '=init.title', ...preauth });
+  assert.deepEqual(envOf(nodes, 'auto-approval'), preauth);
+  assert.deepEqual(envOf(nodes, 'merge'), attempt);
+  for (const [id, MODE] of [['approve', 'options'], ['approve-list', 'list']]) assert.deepEqual(envOf(nodes, id.replace('approve', 'approval')), { RESPONSE: `=${id}`, MODE, ...attempt });
+});
 
 test('设备验收卡的选项和指引，收回旧轮次后出卡或退回登记', async () => {
   const { nodes, route } = await load();

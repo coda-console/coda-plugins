@@ -102,14 +102,29 @@ export function acceptanceSnapshot({ acceptance, confirmUnverified }) {
   return { ...roundId && { roundId, planDigest, receipts }, items, installed: acceptance.installed.map(({ repo, commit }) => ({ repo, commit })), allSkipped: items.length > 0 && items.every(item => item.verdict === 'skipped'),
     confirmUnverified: confirmUnverified === true };
 }
+// memberReady 的可选字段 reviewPass { head, kind }（评审确实通过）：形状合法时给出这两项，没带或读不懂（含不认识的 kind）是 null，不因此拒收成员。
+const PASS_KINDS = ['overall', 'piece', 'simple'];
+export const reviewPassOf = ({ reviewPass: pass }) => isObject(pass) && [pass.head, pass.kind].every(value => typeof value === 'string')
+  && SHA.test(pass.head) && PASS_KINDS.includes(pass.kind) ? { head: pass.head, kind: pass.kind } : null;
+// 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }。旧记录没有它，按来源未记录处理。
+export const PREAUTHORIZED = 'preauthorization';
+// 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null。
+// 有效须是本人答了「预授权」，且出卡时的轮次就是现在的轮次：续跑后是新的一轮，续跑前出的卡什么时候答都无效；轮次没记下也是无效。
+export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RUN_ATTEMPT }) {
+  let answer;
+  try { answer = JSON.parse(PREAUTH || 'null'); } catch { answer = null; }
+  const valid = answer?.result === 'completed' && answer.choice === 'authorize' && answer.responder?.kind === 'user' && RUN_ATTEMPT && PREAUTH_ATTEMPT === RUN_ATTEMPT;
+  return { offered: PREAUTH_OFFERED === 'true', origin: valid ? { kind: PREAUTHORIZED, attempt: RUN_ATTEMPT, answer } : null };
+}
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
 // 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
+// 带了形状合法的 reviewPass 才多这个键：没带的成员，签署内容与摘要不变。
 export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
   const members = ledger.members.filter(member => member.stage === stage && !member.merge).map(member => ({
     run: member.id, source: member.ready.source, projectId: member.ready.projectId, repo: member.ready.repo, pr: member.ready.pr.url, number: member.ready.pr.number,
     base: member.ready.base, checkedBase: member.ready.checkedBase, expectedHead: member.ready.head, method: member.ready.method, optionsDigest: member.optionsDigest,
     acceptance: member.acceptance?.head ?? null, selected: (picked[member.id] ?? []).map(({ workflow, inputs }) => ({ workflow, inputs })),
-    reviewOverride: member.ready.reviewOverride ?? null,
+    reviewOverride: member.ready.reviewOverride ?? null, ...reviewPassOf(member.ready) && { reviewPass: reviewPassOf(member.ready) },
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
     later: ledger.stages.slice(stage + 1).map(later => later.members), acceptance: acceptanceSign && acceptanceSnapshot(acceptanceSign) };
@@ -123,7 +138,8 @@ export function currentApproval(ledger, stage) {
   if (signed && !(ledger.stages[stage].id === approval.payload.stageId && now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
   return pending.every(member => approval.payload.members.some(signed => signed.run === member.id && signed.expectedHead === member.ready.head
-    && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null))) ? approval : null;
+    && signed.checkedBase === member.ready.checkedBase && canonical(signed.reviewOverride ?? null) === canonical(member.ready.reviewOverride ?? null)
+    && canonical(signed.reviewPass ?? null) === canonical(reviewPassOf(member.ready)))) ? approval : null;
 }
 
 // —— 成员凭据 ——

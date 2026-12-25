@@ -59,7 +59,8 @@ const removeTemp = () => { if (git('ls-remote', '--heads', 'origin', `refs/heads
 // declined（主 Agent 在退回意见里定了不改，流程自己关掉，不再交评审者）。state.reviewed 是上次评成的 head，前两次评审遇到换人或合并需求分支时清掉，state.outcome 是这次交付的评审结果，state.notes 是历次退回意见。
 // 第 3 次起即使换人或合并，也要保留上次评成的提交和仍未关闭的 must。
 const reviewRound = () => (state.round ?? 0) + 1;
-const resetReview = () => { if (reviewRound() < 3) delete state.reviewed; };
+// state.reviewBases 是最后一次完整评审、及它之后每次评成的增量复评当时的需求分支 head：合入时它们都还在需求分支上，合入内容才都评过（clean）。
+const resetReview = () => { if (reviewRound() < 3) { delete state.reviewed; delete state.reviewBases; } };
 const FLAG = { contract: '对外契约', scope: '任务范围' };
 const flat = text => String(text ?? '').replace(/\s*[\r\n]+\s*/g, ' ');
 const open = () => (state.findings ?? []).filter(f => f.status === 'open');
@@ -221,6 +222,8 @@ switch (action) {
       const report = join(env.CODA_ARTIFACTS, `review-${state.round}.md`);
       writeFileSync(report, env.REPORT);
       state.reviewed = head;
+      if (state.full) state.reviewBases = [state.tip];
+      else state.reviewBases?.push(state.tip);
       const count = level => findings.filter(f => f.level === level).length;
       state.outcome = { head, line: env.LINE, report, nit: count('nit'), existing: count('existing'), flagged: findings.filter(f => f.level !== 'must' && FLAG[f.kind]).map(f => f.title) };
     }
@@ -301,10 +304,15 @@ switch (action) {
     };
     // 这次合入的结果（landedResult）在推进需求分支之前就按要合入的提交记下：推送后删临时分支失败、再跑 land 认出已合入的提交时原样交出，
     // 不重读之后可能变了的交付、评审与退回次数。合入都是主 Agent 定的（by 为 agent）；带着未关闭的必须修合入时附上它们与放行理由。
-    const remember = landed => {
+    // parent 是合入提交的父提交（当时的需求分支 head），认不出就不给。
+    const remember = (landed, parent) => {
       if (state.landedResult?.commit === landed) return;
-      const must = open();
-      state.landedResult = { commit: landed, reviewed: Boolean(state.outcome?.report && state.outcome.head === head), by: 'agent', overridden: must.length > 0,
+      const must = open(), reviewed = Boolean(state.outcome?.report && state.outcome.head === head);
+      // clean：这次交付评成了，账本里的必须修没有还开着的，也没有主 Agent 写「不改」关掉（declined，不再交评审者，没人确认解决）的；
+      // 且评审时的需求分支 head 都是 parent 的祖先：需求分支回退过，被退掉的内容会随这次合入带回来，而评审者没评过它。
+      const clean = Boolean(reviewed && (state.findings ?? []).every(f => !['open', 'declined'].includes(f.status))
+        && parent && state.reviewBases?.every(base => ancestor(base, parent)));
+      state.landedResult = { commit: landed, reviewed, clean, by: 'agent', overridden: must.length > 0,
         overrideReason: must.length ? state.overrideReason ?? '' : '', returns: state.returns, note: lastReply(state.executor.answer ?? ''),
         open: must.map(({ id, level, title, location, detail }) => ({ id, level, title, location: location ?? '', detail: detail ?? '' })),
         ...state.leadDirectReview && { source: state.landingSource?.landed === landed ? state.landingSource : null } };
@@ -314,7 +322,7 @@ switch (action) {
       if (ancestor(tip, head)) {
         state.landing = head;
         record(head);
-        remember(head);
+        remember(head, tip);
         git('push', 'origin', `${head}:refs/heads/${state.branch}`);
         commit = head;
       }
@@ -333,7 +341,7 @@ switch (action) {
       if (merged.tree) {
         commit = git('commit-tree', merged.tree, '-p', tip, '-m', `${state.title}\n\n${trailer}`);
         record(commit);
-        remember(commit);
+        remember(commit, tip);
         git('push', 'origin', `${commit}:refs/heads/${state.branch}`);
       }
     }
@@ -344,14 +352,17 @@ switch (action) {
       output('route', 'sync');
       break;
     }
-    // 已合入的提交（含重跑认出来的）：有记下的结果就原样用，没有（更早的版本合入的）才按现在的状态记一份。
-    remember(commit);
+    // 已合入的提交（含重跑认出来的）：有记下的结果就原样用，没有（更早的版本合入的）才按现在的状态记一份；
+    // 跟上目标分支的块快进的是执行者的提交，从它认不出当时的需求分支 head。
+    remember(commit, state.sync ? '' : `${commit}^`);
     removeTemp();
     const result = state.landedResult;
     output('route', 'landed');
     output('commit', commit);
     // reviewed：这一块最后一次交付有没有评成的评审，需求运行只在唯一的一块评成过、且没有带问题放行时跳过整体评审。
     output('reviewed', String(result.reviewed));
+    // clean：评成了且必须修都由评审者关掉（或本来就没有），需求运行据此交出 memberReady 的 reviewPass。
+    output('clean', String(result.clean === true));
     output('by', result.by);
     output('overridden', String(result.overridden));
     output('overrideReason', result.overrideReason);
