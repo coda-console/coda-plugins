@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, mergedDrift, newLedger,
-  parseRegistration, prDrift, readyOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
+  parseRegistration, prDrift, PREAUTHORIZED, preauthorization, readyOf, reviewPassOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -107,13 +107,22 @@ const stagePayload = (ledger, stage, picked, confirmed) => {
 const CONFIRM = 'confirmUnverified';
 const confirmOptions = ledger => acceptanceSummary(ledger)?.requiresUnverifiedConfirm
   ? [{ id: CONFIRM, name: '确认按 0 端实测合并', detail: '本轮设备验收全部跳过，没有任何一端实测；勾上才能合并', default: false }] : [];
-// 各阶段合并所依据的设备验收（成员批准时记下的签署 approvalDigest）：每次签署一行，写验收的 head、逐端结论与跳过原因，全部跳过写明 0 端实测（已确认）。没有设备验收是空串。
-const acceptanceText = ledger => [...new Set(ledger.members.filter(member => member.merge).map(member => member.approvalDigest))]
-  .map(digest => ledger.approvals.findLast(a => a.payloadDigest === digest)).filter(approval => approval?.payload.acceptance).map(({ payload }) => {
-    const { items, installed, allSkipped, confirmUnverified } = payload.acceptance, summary = summarizeAcceptance({ verdicts: items });
-    return `- 第 ${payload.stage + 1} 阶段（验收 ${installed.map(i => `${i.repo} ${i.commit}`).join('、')}）：`
-      + `${allSkipped ? `0 端实测${confirmUnverified ? '（已确认）' : ''}` : `实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端`}：${summary.text}`;
-  }).join('\n');
+// 已合并成员所依据的签署（批准时记下的 approvalDigest），每次签署一份。
+const signatureOf = (ledger, member) => ledger.approvals.findLast(a => a.payloadDigest === member.approvalDigest);
+const signatures = ledger => [...new Set(ledger.members.filter(member => member.merge).map(member => signatureOf(ledger, member)))].filter(Boolean);
+const preauthorized = approval => approval?.origin?.kind === PREAUTHORIZED;
+// 各次签署是谁批的；来源没有记录的不写。
+const originText = ledger => signatures(ledger).flatMap(approval => {
+  const by = preauthorized(approval) ? `预授权后自动合并（第 ${approval.origin.attempt} 轮的授权）` : approval.origin?.kind === 'user' ? '用户批准' : '';
+  const names = ledger.members.filter(member => member.merge && member.approvalDigest === approval.payloadDigest).map(member => member.name);
+  return by ? [`- 第 ${approval.stage + 1} 阶段（${names.join('、')}）：${by}`] : [];
+}).join('\n');
+// 各阶段合并所依据的设备验收：每次签署一行，写验收的 head、逐端结论与跳过原因，全部跳过写明 0 端实测（已确认）。没有设备验收是空串。
+const acceptanceText = ledger => signatures(ledger).filter(approval => approval.payload.acceptance).map(({ payload }) => {
+  const { items, installed, allSkipped, confirmUnverified } = payload.acceptance, summary = summarizeAcceptance({ verdicts: items });
+  return `- 第 ${payload.stage + 1} 阶段（验收 ${installed.map(i => `${i.repo} ${i.commit}`).join('、')}）：`
+    + `${allSkipped ? `0 端实测${confirmUnverified ? '（已确认）' : ''}` : `实测 ${summary.passedCount} 端、跳过 ${summary.skippedCount} 端`}：${summary.text}`;
+}).join('\n');
 // 依赖发布回执按 (阶段, 成员, 包, 版本) 绑定：两个成员不能共用一份。
 const sameReceipt = (a, r) => r.member === a.member && r.package === a.package && r.version === a.version;
 const receiptsText = ledger => ledger.stages.flatMap(stage => stage.receipts).map(r => `${r.package}@${r.version}（integrity ${r.integrity}，来源 ${r.sourceRun}，核验于 ${r.observedAt}）`).join('、');
@@ -258,6 +267,55 @@ const stageEntry = ledger => ledger.stages[stageOf(ledger)];
 const pageBody = (ids, k) => `第 ${k + 1}/${Math.max(1, Math.ceil(ids.length / PAGE))} 页`;
 const hooksText = hooks => hooks.length ? hooks.map(h => `${h.workflow}${Object.keys(h.inputs).length ? `（${Object.entries(h.inputs).map(([k, v]) => `${k}=${v}`).join('，')}）` : ''}`).join('；') : '不运行';
 
+// 成员为什么不能自动签署：没有当前 head 上评审通过的证据，或带着没关闭的必须修放行。
+function memberBlocks({ name, ready }) {
+  const pass = reviewPassOf(ready), who = `${name} PR #${ready.pr.number}`;
+  return [
+    ready.reviewPass === undefined ? `${who} 没有评审通过的证据` : !pass ? `${who} 凭据里的评审通过证据读不懂`
+      : pass.head !== ready.head && `${who} 评审通过的是 ${short(pass.head)}，不是要合并的 ${short(ready.head)}`,
+    ready.reviewOverride && `${who} 评审要求修改，是主 Agent 带问题放行的`,
+  ].filter(Boolean);
+}
+// 能不能按预授权自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，notice 是批准卡最上面的说明（没出过预授权卡为空）。
+// 用户在这一轮的批准卡上选过「暂不合并」（ledger.deferred，记着当时的轮次；没有轮次的一直算数）：这一轮里之后的签署都由用户批准，直到新一轮。
+// 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
+function autoSigning(ledger) {
+  const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger)), acceptance = acceptanceSummary(ledger);
+  const { picked, missing } = decodeAnswer(ledger, { options: Object.fromEntries(options.map(o => [o.id, o.default === true])) }, optionMap, inputMap);
+  const { offered, origin } = preauthorization(env), { deferred } = ledger;
+  const held = deferred && !(deferred.attempt && env.RUN_ATTEMPT && deferred.attempt !== env.RUN_ATTEMPT) && '你在这一轮的批准卡上选过「暂不合并」，这一轮里之后的签署都由你批准';
+  const blocked = [
+    held,
+    ...pendingIn(ledger, stageOf(ledger)).flatMap(([member]) => memberBlocks(member)),
+    acceptance?.allSkipped && '本轮设备验收全部跳过（0 端实测）',
+    tooMany(ledger, options) && '合并后流程的勾选项一张卡放不下，要逐页配置',
+    missing.length && `默认勾选的合并后流程要填文字（${missing.join('、')}）`,
+    ledger.constructed && !acceptance && '验收阶段或提交已变',
+    ledger.state !== 'signing' && '台账不在签署阶段',
+  ].filter(Boolean);
+  const notice = !offered ? '' : !origin ? `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
+    : blocked.length ? `已预授权，但这次仍需你批准：${blocked.join('；')}。` : '';
+  return { picked, origin: blocked.length ? null : origin, notice };
+}
+const tooMany = (ledger, options) => options.length + confirmOptions(ledger).length > PAGE;
+const withNotice = (notice, body) => notice ? `${notice}\n${body}` : body;
+// 用户答复的来历：照答复里的 responder.kind 记，读不到就不记。
+const answeredBy = ({ responder }) => responder?.kind ? { kind: responder.kind } : null;
+// 本阶段最新的签署正是这份内容：签署已落盘、出口还没记下就中断后的重放，照原出口去合并。
+const alreadySigned = (ledger, stage, picked, confirmed) => ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage)
+  ?.payloadDigest === digestOf(stagePayload(ledger, stage, picked, confirmed));
+// 写下本阶段的签署，用户批准与自动签署共用。留痕：签署时的设备验收汇总与是否确认按 0 端实测合并。成员记下批准它的签署，交付结果按它写各阶段的来历与设备验收。
+function recordSignature(ledger, stage, picked, confirmed, origin) {
+  const members = pendingIn(ledger, stage).map(([member]) => member), acceptance = acceptanceSummary(ledger);
+  const payload = stagePayload(ledger, stage, picked, confirmed), payloadDigest = digestOf(payload);
+  ledger.approvals.push({ kind: 'stage', revision: ledger.revision, stage, payload, payloadDigest, at: now(),
+    acceptance: acceptance && { text: acceptance.text, passedCount: acceptance.passedCount, skippedCount: acceptance.skippedCount, allSkipped: acceptance.allSkipped, confirmUnverified: confirmed === true },
+    ...origin && { origin } });
+  for (const member of members) Object.assign(member, { selected: (picked[member.id] ?? []).map(hook => ({ ...hook, state: 'pending' })), draft: null, status: 'approved', approvalDigest: payloadDigest });
+  Object.assign(ledger, { state: 'approved', cursor: ledger.members.indexOf(members[0]) });
+  save(ledger);
+}
+
 // 一个提交的首父；读不到是空串。
 function parentOf(repo, sha) {
   const [host, owner, name] = repo.split('/');
@@ -343,12 +401,14 @@ function npmTime(after) {
   try { return { time: JSON.parse(seen.stdout)?.[after.version] ?? null }; } catch { return { failed: true }; }
 }
 
+// 自动签署的成员没有要运行的合并后流程时，仍按签署时的摘要核对一次候选：交给 run-workflows 的 only 是空数组，宿主只比摘要、不启动流程；变了就走重签。
+const CHECK = '核对合并后流程的候选';
 // 重签落定：没勾的未执行动作记为跳过，批准写进台账，接着运行。
-function settleRebind(member, picked) {
+function settleRebind(member, picked, origin) {
   const { rebind } = member, ran = member.selected.filter(h => h.state === 'succeeded'), left = member.selected.filter(h => h.state !== 'succeeded');
-  const dropped = left.filter(h => !picked.some(p => p.workflow === h.workflow)).map(h => ({ ...h, state: 'skipped', reason: '绑定变化后重签时没有勾选' }));
+  const dropped = left.filter(h => !picked.some(p => p.workflow === h.workflow)).map(h => ({ ...h, state: 'skipped', reason: h.check ? '候选变了，已重新签署' : '绑定变化后重签时没有勾选' }));
   const payload = { deliveryId: runId, revision: ledger.revision, member: member.id, mergeOid: member.merge.oid, optionsDigest: rebind.optionsDigest, selected: picked };
-  ledger.approvals.push({ kind: 'hooks', revision: ledger.revision, stage: member.stage, payload, payloadDigest: digestOf(payload), at: now() });
+  ledger.approvals.push({ kind: 'hooks', revision: ledger.revision, stage: member.stage, payload, payloadDigest: digestOf(payload), at: now(), ...origin && { origin } });
   Object.assign(member, { offered: rebind.offered, optionsDigest: rebind.optionsDigest, selected: [...ran, ...dropped, ...picked.map(hook => ({ ...hook, state: 'pending' }))] });
   delete member.rebind;
   ledger.state = 'approved';
@@ -625,15 +685,24 @@ switch (action) {
     break;
   }
   // 单张批准卡：本阶段总勾选项不超过 12 个就直接放进卡里；超过时先分页配置（每页最多 12 项），再在卡上展示冻结的清单。
+  // 预授权有效且条件都满足时去自动签署（auto），不出卡；不满足就照常出卡，最上面写明原因（清单卡由 configure-next 写，先记在阶段上）。
   case 'sign-card': {
     const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger));
     Object.assign(ledger, { optionMap, inputMap });
-    const confirm = confirmOptions(ledger), many = options.length + confirm.length > PAGE;
-    if (many) stageEntry(ledger).pages = {};
+    const many = tooMany(ledger, options), { origin, notice } = autoSigning(ledger);
+    if (many) Object.assign(stageEntry(ledger), { pages: {}, notice });
     save(ledger);
-    output('body', cardBody(ledger));
+    output('body', withNotice(notice, cardBody(ledger)));
     if (many) { output('options', '[]'); output('route', 'configure'); }
-    else { await outputOptions([...options, ...confirm]); output('route', 'approve'); }
+    else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', origin ? 'auto' : 'approve'); }
+    break;
+  }
+  // 自动签署：按这一刻的预授权再判一次，不满足就什么都不写、交回整理批准卡；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
+  case 'auto-approval': {
+    const { picked, origin } = autoSigning(ledger), stage = stageOf(ledger);
+    if (ledger.state === 'approved' && alreadySigned(ledger, stage, picked, false)) { output('route', 'merge'); break; }
+    if (origin) recordSignature(ledger, stage, picked, false, origin);
+    output('route', origin ? 'merge' : 'sign');
     break;
   }
   case 'configure-next': {
@@ -644,7 +713,7 @@ switch (action) {
       save(ledger);
       await outputOptions(confirmOptions(ledger));
       output('route', 'card');
-      output('body', cardBody(ledger, true));
+      output('body', withNotice(stage.notice, cardBody(ledger, true)));
       break;
     }
     const page = pageIds(ids, k);
@@ -673,18 +742,17 @@ switch (action) {
     output('feedback', '');
     // 批准已落盘、出口还没记下就中断后重放同一张卡：本阶段最新的签署正是这次答复的内容，照原出口去合并，不重复记批准。
     if (answer.choice === 'approve' && ledger.state === 'approved' && stage !== null) {
-      const last = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
       const picked = list ? fromPages(ledger.stages[stage].pages) : decodeAnswer(ledger, hooksAnswer, ledger.optionMap, ledger.inputMap).picked;
       // 用这次答复的确认项重建：全部跳过却没勾确认的答复对不上已确认的签署，不放行。
-      if (last && last.payloadDigest === digestOf(stagePayload(ledger, stage, picked, confirmed))) { output('route', 'merge'); break; }
+      if (alreadySigned(ledger, stage, picked, confirmed)) { output('route', 'merge'); break; }
     }
     if (ledger.state !== 'signing') { tell('台账不在签署阶段：请重新登记成员并签署。'); output('route', ledger.constructed ? abandonRound() : 'collect'); break; }
     if (answer.choice === 'stop') {
+      ledger.deferred = { attempt: env.RUN_ATTEMPT ?? '' };
       tell(String(answer.note ?? '').trim() ? `用户选了暂不合并：\n${answer.note}` : '用户选了暂不合并。');
       output('route', abandonRound());
       break;
     }
-    const members = pendingIn(ledger, stage).map(([member]) => member);
     if (answer.choice === 'revise') { ledger.stages[stage].pages = {}; save(ledger); output('route', 'configure'); break; }
     // 「批准合并」即合并：本轮设备验收全部跳过（0 端实测）时须勾上确认项，否则不批准、打回批准卡（清单卡经 configure 回到它）。
     const acceptance = acceptanceSummary(ledger);
@@ -700,13 +768,7 @@ switch (action) {
       if (decoded.missing.length) { output('feedback', `勾选的合并后动作缺少文字：${decoded.missing.join('；')}。本次没有批准，请补上或取消勾选后重新签署。`); output('route', 'approve'); break; }
       picked = decoded.picked;
     }
-    const payload = stagePayload(ledger, stage, picked, confirmed), payloadDigest = digestOf(payload);
-    // 留痕：签署时的设备验收汇总与是否确认按 0 端实测合并。成员记下批准它的签署，交付结果按它写各阶段的设备验收。
-    ledger.approvals.push({ kind: 'stage', revision: ledger.revision, stage, payload, payloadDigest, at: now(),
-      acceptance: acceptance && { text: acceptance.text, passedCount: acceptance.passedCount, skippedCount: acceptance.skippedCount, allSkipped: acceptance.allSkipped, confirmUnverified: confirmed === true } });
-    for (const member of members) Object.assign(member, { selected: (picked[member.id] ?? []).map(hook => ({ ...hook, state: 'pending' })), draft: null, status: 'approved', approvalDigest: payloadDigest });
-    Object.assign(ledger, { state: 'approved', cursor: ledger.members.indexOf(members[0]) });
-    save(ledger);
+    recordSignature(ledger, stage, picked, confirmed, answeredBy(answer));
     output('route', 'merge');
     break;
   }
@@ -734,9 +796,13 @@ switch (action) {
       recheck(ledger, `${member.name} 的 PR ${member.ready.pr.url} ${live.state === 'OPEN' ? '已出合并队列（队列检查失败或被移出）' : `已${live.state === 'CLOSED' ? '关闭' : `是 ${live.state}`}`}，没有合并。`);
       break;
     }
-    if (!member || ledger.state !== 'approved' || !currentApproval(ledger, member.stage)) {
+    const approval = member && ledger.state === 'approved' ? currentApproval(ledger, member.stage) : null;
+    // 自动签署只在授权的那一轮有效：续跑后的新一轮（或读不到轮次）当作没签，不沿用它合并后面的仓。
+    const stale = preauthorized(approval) && approval.origin.attempt !== env.RUN_ATTEMPT;
+    if (!approval || stale) {
       ledger.state = 'collecting';
-      tell('没有本阶段有效的签署：请重新登记成员并签署。');
+      tell(stale ? `本阶段是第 ${approval.origin.attempt} 轮按预授权自动签署的，现在是${env.RUN_ATTEMPT ? `第 ${env.RUN_ATTEMPT} 轮` : '读不到轮次的一轮'}，旧的预授权不再有效：请重新登记剩余成员并签署。`
+        : '没有本阶段有效的签署：请重新登记成员并签署。');
       output('route', abandonRound());
       break;
     }
@@ -828,6 +894,7 @@ switch (action) {
       output('repo', member.ready.repo);
       break;
     }
+    if (preauthorized(signatureOf(ledger, member)) && !member.selected.length && member.optionsDigest) member.selected.push({ workflow: CHECK, inputs: {}, check: true, state: 'pending' });
     const hook = firstPending(member);
     if (hook) {
       // 这一项正要交给 run-workflows：记下它，失败时认得出是哪一项。
@@ -838,7 +905,7 @@ switch (action) {
       output('hook', hook.workflow);
       output('project', member.ready.projectId);
       output('commit', member.merge.oid);
-      output('only', JSON.stringify([hook.workflow]));
+      output('only', JSON.stringify(hook.check ? [] : [hook.workflow]));
       output('expected', member.optionsDigest);
       output('inputs', JSON.stringify(hook.inputs ?? {}));
       break;
@@ -903,7 +970,7 @@ switch (action) {
     const { optionMap, inputMap } = cardOptions(ledger, [index], () => offered);
     Object.assign(ledger, { state: 'hooks-approval', optionMap, inputMap });
     save(ledger);
-    const left = member.selected.filter(h => h.state !== 'succeeded'), ran = member.selected.filter(h => h.state === 'succeeded');
+    const left = member.selected.filter(h => h.state !== 'succeeded' && !h.check), ran = member.selected.filter(h => h.state === 'succeeded');
     output('route', 'reapprove');
     output('body', [`**${member.name}** 已合并为 ${member.merge.oid}，但合并后流程的绑定变了（binding_conflict），未执行的动作要重新签署；不会重新合并。`,
       `签署时：${member.optionsDigest}，现在：${env.DIGEST}`,
@@ -930,13 +997,13 @@ switch (action) {
   case 'rebind': {
     const answer = response(), member = cursorMember(), { rebind } = member;
     if (!rebind) { output('feedback', ''); output('route', 'next'); break; }
-    if (answer.choice === 'skip') { settleRebind(member, []); break; }
+    if (answer.choice === 'skip') { settleRebind(member, [], answeredBy(answer)); break; }
     const ids = Object.keys(ledger.optionMap), k = Number(env.PAGE);
     const decoded = decodeAnswer(ledger, answer, only(ledger.optionMap, pageIds(ids, k)), ledger.inputMap);
     if (decoded.missing.length) { output('feedback', `勾选的合并后动作缺少文字：${decoded.missing.join('；')}。请补上或取消勾选后重新签署。`); output('route', 'reapprove'); break; }
     const ran = member.selected.filter(h => h.state === 'succeeded');
     const picked = (decoded.picked[member.id] ?? []).filter(hook => !ran.some(h => h.workflow === hook.workflow));
-    if (ids.length <= PAGE) { settleRebind(member, picked); break; }
+    if (ids.length <= PAGE) { settleRebind(member, picked, answeredBy(answer)); break; }
     rebind.pages[k] = { [member.id]: picked };
     save(ledger);
     output('feedback', '');
@@ -945,10 +1012,10 @@ switch (action) {
   }
   // 重签的最终清单卡：「批准此清单」才写入批准，「返回修改」从第一页重配，「都不运行」放弃剩余动作。
   case 'rebind-final': {
-    const { choice } = response(), member = cursorMember();
+    const answer = response(), { choice } = answer, member = cursorMember();
     if (!member.rebind) { output('route', 'next'); break; }
     if (choice === 'revise') { member.rebind.pages = {}; save(ledger); output('route', 'page'); break; }
-    settleRebind(member, choice === 'approve' ? fromPages(member.rebind.pages)[member.id] ?? [] : []);
+    settleRebind(member, choice === 'approve' ? fromPages(member.rebind.pages)[member.id] ?? [] : [], answeredBy(answer));
     break;
   }
   case 'hook-stuck': {
@@ -1012,8 +1079,8 @@ switch (action) {
       ...hooksSkipped(ledger, member) ? ['  - 合并后流程：非环境会话跳过非发起项目的挂点'] : [],
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
-    const devices = acceptanceText(ledger), cleanup = cleanupText(ledger);
-    output('text', [lines.join('\n') || '没有合并任何成员。', ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : []].join('\n'));
+    const origins = originText(ledger), devices = acceptanceText(ledger), cleanup = cleanupText(ledger);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...origins ? ['### 批准', origins] : [], ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : []].join('\n'));
     break;
   }
   case 'acceptance-cleanup': {

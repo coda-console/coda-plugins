@@ -161,3 +161,8 @@ export const plainFixture = t => {
 
 // —— 7. 挂点失败：先落盘原始错误与子运行，再判 binding_conflict ——
 export const BINDING = [{ executionId: 'e2', state: 'failed', error: '「合并后的流程」失败：项目 p-coda 在挂点 merged 的加入者已经变了（binding_conflict）', called: [] }];
+
+// —— 预授权：成员带评审通过的证据，流程定义传来本人在第 1 轮答的「预授权」，现在也是第 1 轮 ——
+export const passed = (memberReady, over = {}) => ({ ...memberReady, reviewPass: { head: memberReady.head, kind: memberReady.source === 'simple' ? 'simple' : 'overall', ...over } });
+export const preauth = (answer = {}, over = {}) => ({ PREAUTH_OFFERED: 'true', PREAUTH: JSON.stringify({ result: 'completed', choice: 'authorize', responder: { kind: 'user', threadId: null }, ...answer }),
+  PREAUTH_ATTEMPT: '1', RUN_ATTEMPT: '1', ...over });

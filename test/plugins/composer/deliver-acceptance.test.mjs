@@ -8,19 +8,19 @@ import { test } from 'node:test';
 import { optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
 import { UNVERIFIED_REFUSAL } from '../../../plugins/composer/scripts/acceptance.mjs';
 import { currentApproval, digestOf, saveAtomic } from '../../../plugins/composer/scripts/deliver-lib.mjs';
-import { sha, member, snapshot, ready, joiner, many, fixture } from './deliver-harness.mjs';
+import { sha, member, snapshot, ready, joiner, many, fixture, passed, preauth } from './deliver-harness.mjs';
 
 // —— 9. 设备验收：分端串行、三态结论、0 端实测守卫与构造式回收（acceptance.mjs） ——
 const uuid = digit => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`;
 const BACKEND = 'github.com/coda-console/coda';
 const installed = (items, extra = {}, repo = BACKEND) => JSON.stringify({ installed: [`${repo} ${sha('a')}`], items, ...extra });
 // 开了设备验收的交付（后端仓 coda-console/coda 一个 simple 成员）：登记后到安装卡。withUi 再加一个 develop 成员 ui。
-function accepting(t, { withUi = false, repo = BACKEND } = {}) {
+function accepting(t, { withUi = false, repo = BACKEND, pass = r => r } = {}) {
   const f = fixture(t);
   const snap = withUi ? snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })) : snapshot();
   Object.assign(snap.members[0], { projectId: uuid('b'), candidates: [{ id: uuid('b'), name: 'coda' }] });
   f.discover({ ...snap, entryProjectId: uuid('b') });
-  const coda = f.add(ready('simple-1', { repo, project: uuid('b') }));
+  const coda = f.add(pass(ready('simple-1', { repo, project: uuid('b') })));
   const ui = withUi ? f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })) : null;
   const register = () => {
     assert.equal(f.answer('register', { choice: 'register', note: [coda.runId, ...ui ? [ui.runId] : []].join('\n') }, { DEVICES: 'true' }).route, 'acceptance');
@@ -501,4 +501,42 @@ test('构造式交付：等依赖发布前已回收，回执后重新登记保�
   assert.equal(f.ledger().acceptance, undefined);
   assert.deepEqual(f.ledger().approvals, merged.approvals);
   assert.deepEqual(calls(), ['up ' + id, 'down ' + id]);
+});
+
+test('预授权与设备验收：有一端实测过就能自动签署，签署带上验收；全部跳过（0 端实测）照常出批准卡，最上面写明原因并保留确认项', t => {
+  const signed = (...choices) => {
+    const { f } = accepting(t, { pass: passed });
+    submit(f, installed([{ target: 'Mac' }, { target: 'iPhone' }]));
+    for (const choice of choices) verdict(f, choice);
+    f.sign({});
+    return { f, card: f.run('sign-card', preauth()).outputs };
+  };
+  const { f, card } = signed('yes', 'skip');
+  assert.equal(card.route, 'auto');
+  assert.equal(f.run('auto-approval', preauth()).outputs.route, 'merge');
+  const [approval] = f.ledger().approvals;
+  assert.deepEqual([approval.origin.kind, approval.acceptance.passedCount, approval.payload.acceptance.allSkipped, approval.payload.acceptance.confirmUnverified], ['preauthorization', 1, false, false]);
+  assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks');
+
+  const skipped = signed('skip', 'skip');
+  assert.equal(skipped.card.route, 'approve');
+  assert.ok(skipped.card.body.startsWith('已预授权，但这次仍需你批准：本轮设备验收全部跳过（0 端实测）。\n**⚠️ 本轮设备验收全部跳过'), skipped.card.body);
+  assert.deepEqual(JSON.parse(skipped.card.options).map(o => o.id), ['confirmUnverified']);
+  assert.equal(skipped.f.run('auto-approval', preauth()).outputs.route, 'sign');
+  assert.equal(skipped.f.ledger().approvals.length, 0);
+});
+
+test('构造式交付：签署前验收的提交对不上了，预授权也不自动签署，照常出批准卡由批准那一步退回登记', t => {
+  const { f } = accepting(t, { pass: passed });
+  acceptanceHost(t, f).start();
+  assert.equal(verdict(f, 'yes').result.route, 'passed');
+  f.sign({});
+  assert.equal(f.run('sign-card', preauth()).outputs.route, 'auto');
+  const l = f.ledger();
+  l.acceptance.heads[0].commit = sha('e');
+  saveAtomic(join(f.artifacts, 'deliver.json'), l);
+  const card = f.run('sign-card', preauth()).outputs;
+  assert.equal(card.route, 'approve');
+  assert.match(card.body, /^已预授权，但这次仍需你批准：验收阶段或提交已变。\n/);
+  assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'cleanup');
 });
