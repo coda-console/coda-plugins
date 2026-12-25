@@ -116,7 +116,7 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
     process.env.CODA_TEST_SLICES = JSON.stringify(slices);
     // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
-    const events = run({ files: pieces.map(p => resolve(p.file)), concurrency: 4, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
+    const events = run({ files: pieces.map(p => resolve(p.file)), concurrency: 3, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
     events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
     events.compose(new spec()).pipe(process.stdout);
     events.compose(fileDurations).pipe(process.stdout);
