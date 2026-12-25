@@ -79,8 +79,7 @@ jobs:
         if: matrix.shard == 1
         timeout-minutes: 10
         run: node plugins/pi/scripts/check-pi-compat.mjs --pi plugins/pi/node_modules/.bin/pi
-      - name: 检查没有改动仓库文件
-        if: matrix.shard == 1
+      - name: 检查测试没有改动仓库文件
         run: git diff --exit-code
 
   # 保留 PR 的 check 入口。前置检查失败、分组失败或跳过都不能放行。
