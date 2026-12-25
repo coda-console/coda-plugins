@@ -135,6 +135,12 @@ async function checkProtected(root, { manifestSha256 }, binaries) {
   return checkSetup(join(root, 'nocturne-lend'));
 }
 
+// `nocturne cache serve` 从 2.8.0 起才有。
+function servesCache(version) {
+  const [major, minor] = version.split('.').map(Number);
+  return major > 2 || (major === 2 && minor >= 8);
+}
+
 export async function probe(pluginRoot, platform, { protectedRoot = '/usr/lib/coda/nocturne' } = {}) {
   let verified;
   try {
@@ -162,7 +168,12 @@ export async function probe(pluginRoot, platform, { protectedRoot = '/usr/lib/co
     const result = { artifact, version, features, harnesses: version.harnesses ?? version.harness ?? harnesses };
     if (!version.protocols.includes('lend@1'))
       return { ...result, reasonCode: 'protocol-mismatch', message: 'Nocturne 运行器不支持 lend@1' };
-    if (platform.startsWith('linux/')) Object.assign(result, await checkProtected(protectedRoot, artifact, binaries));
+    if (platform.startsWith('linux/')) {
+      Object.assign(result, await checkProtected(protectedRoot, artifact, binaries));
+      // 期望在跑的缓存服务：程序是运行器在用的那份，tag 认出它是哪一版制品。
+      if (!result.reasonCode && servesCache(artifact.version))
+        result.cacheServer = { command: join(protectedRoot, 'nocturne'), tag: artifact.manifestSha256 };
+    }
     if (platform.startsWith('darwin/')) Object.assign(result, await checkEngine(layer));
     return result;
   } catch {

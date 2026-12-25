@@ -5,7 +5,7 @@
 // 同一批事件不论到达顺序，入账与可见结果都一样；缺前置（上一条资格事件、join 引用的 admit、内容的任期）的先进有界待决池，前置落地后级联重检。
 // 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts、localSeq）。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
-import { invalidInput } from './envelope.mjs';
+import { cleanAttachments, invalidInput } from './envelope.mjs';
 import { fitting } from './store.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, originalOf, signerOf, termSeqOf } from './group-events.mjs';
 
@@ -103,7 +103,7 @@ export function createGroupState(group) {
         m.terms.get(body.termHash).contents.set(body.seq, entry);
         if (body.type === 'profile') profiles.push(entry);
         else if (FRIEND.has(body.type)) friendEntries.push(entry);
-        else { texts.push(entry); entry.localSeq = texts.length; }
+        else { texts.push(entry); entry.localSeq = texts.length; entry.attachments = cleanAttachments(body.attachments); }
         break;
     }
     return false;
@@ -236,8 +236,9 @@ export function createGroupState(group) {
       const shown = entry => visible(entry, blocked);
       const view = entry => ({ id: `${entry.record.author}/${entry.record.id.slice(group.length + 3)}`, cursor: String(entry.localSeq), sender: entry.record.author,
         text: entry.record.body.text, createdAt: new Date(entry.record.body.sentAt).toISOString(),
-        // 读的一方要引用片段才带上签名原件里的 parts（未经校验，由读的一层清洗）。
-        ...(accept?.includes('reference') && entry.record.body.parts ? { parts: entry.record.body.parts } : {}) });
+        // 读的一方要引用片段、或消息带附件（附言在里面），才带上签名原件里的 parts（未经校验，由读的一层清洗）；附件描述已逐项校验。
+        ...((accept?.includes('reference') || entry.attachments.length) && entry.record.body.parts ? { parts: entry.record.body.parts } : {}),
+        ...(entry.attachments.length ? { attachments: entry.attachments } : {}) });
       const found = [];
       if (after !== undefined) {
         let index = cursorOf('after', after);
@@ -250,6 +251,10 @@ export function createGroupState(group) {
       const page = found.slice(found.length - fitting(found, true));
       return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < found.length || texts.slice(0, index + 1).some(shown) };
     },
+
+    /** 带附件的消息，新的在前：`[{ author, attachments }]`；`blocked` 里作者或签名机器的与作废的不出。 */
+    attached: ({ blocked = NONE } = {}) => texts.filter(entry => entry.attachments.length && visible(entry, blocked))
+      .map(({ record: { author }, attachments }) => ({ author, attachments })).reverse(),
 
     /** 已入账的 text 事件的 localSeq（即读消息用的游标），不是 text 或没入账为 null。 */
     localSeqOf: hash => byHash.get(hash)?.localSeq ?? null,
