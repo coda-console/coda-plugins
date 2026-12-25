@@ -52,9 +52,11 @@ flowchart LR
 
 一次命令用哪种身份，依次看：
 
-1. 命令自己的 `--as user` 或 `--as bot`（`--as auto` 等于没写）；
+1. 命令自己的 `--as user` 或 `--as bot`；
 2. 环境变量 `CODA_FEISHU_IDENTITY=user` 或 `bot`，给没有 `--as` 的命令用，写别的值报错；
 3. 账号的「默认身份」（`feishu.accounts` 里的 `identity`）。
+
+`--as auto` 不指定身份，接着看后两条，但会原样交给原生命令：拿到用户令牌就用用户，没有就用机器人。它和不写 `--as` 不一样：账号默认用用户身份、又没有设 `CODA_FEISHU_IDENTITY` 时，不写的命令用原生各自的默认（`perm list` 是机器人），写了 `--as auto` 就是用户。
 
 明确要用户身份而没有登录时报错，不会改用机器人。没有登录的用户身份账号，也可以用前两种办法临时以机器人身份运行。没写 `feishu.account` 时先在能用的账号里自动选（指定用户身份就只看已登录的）；一个能用的都没有，而指定的是机器人身份，就用空间里唯一填好应用凭据的账号。
 
@@ -64,18 +66,18 @@ flowchart LR
 
 机器人建的文档归应用所有，托管环境里没有原生命令能认出的登录用户，所以它不会自动给你授权。在「文档所有者邮箱」（`ownerEmail`）里填你的飞书邮箱，`feishu-cli auth status` 用机器人身份时会给出它，Agent 建完文档后按它授予完全访问权限；没填时 Agent 会说明文档还没有授权给任何人。
 
-「资源」页的每个账号写明默认身份。记录 `feishu/account@1` 的 `state` 始终是用户的登录状态，默认用机器人身份由记录的标签 `identity: bot` 说明：旧版插件的机器不看标签，也就不会把没人登录的机器人当成可以自动选用的账号；给记录加字段则会让它们丢掉整条记录。
+「资源」页的每个账号写明默认身份。记录 `feishu/account@1` 里，默认用机器人身份的账号（配置完整时）`state` 一律写 `signed_out`，不管有没有用户登录；它带标签 `identity: bot`，用户真正的登录状态写在标签 `user`。旧版插件的机器不看标签，只在 `ready` 的账号里自动选，所以不会选中它们用不了的机器人账号；给记录加字段则会让它们丢掉整条记录。
 
 **机器之间版本不同时**：
 
-- 工作机是旧版：用户身份的账号照常可用，自动选账号也不受机器人账号影响。点名用默认机器人身份的账号时用不了：有用户登录的，由托管机回一句「请更新这台机器的飞书插件」；没有登录的，旧版只会说「还没有登录」并指到托管机的「资源」页，那里写着要更新那台机器的插件。
+- 工作机是旧版：用户身份的账号照常可用，自动选账号也不受机器人账号影响。点名用默认机器人身份的账号时用不了：旧版会说「还没有登录」并指到托管机的「资源」页，那里写着要更新那台机器的插件。账号刚改成机器人身份、旧版还没读到新记录时，由托管机回一句「请更新这台机器的飞书插件」。
 - 托管机是旧版：选定的账号有用户登录时，机器人身份可用（只取应用凭据）；没有登录时提示更新托管机。自动选账号的规则不变，要用没有登录的那个账号就点名它。
 
 ## 命令与依赖
 
 - 原生 `feishu-cli` 固定为 `riba2534/feishu-cli` **v1.44.0**，支持 macOS / Linux 的 arm64 / amd64；安装时按发布页的 SHA-256 校验归档，装在插件状态目录里。
 - 会话里的命令是 `feishu-cli`，参数与原生程序一致。`feishu-cli auth status`（加 `--json` 或 `-o json` 得 JSON）显示当前目录路由到的账号、托管机、身份、登录用户与状态，不含任何令牌或密钥。输出约定：
-  - 解析到目标账号时，向 `stdout` 写状态：JSON 是 `{ account, address, host, local, site, state, identity, userName, online, … }`，文字模式是同样的内容（不含 `address`）。`address` 是账号记录的地址，几条命令要用同一个账号时把它写进 `CODA_FEISHU_ACCOUNT`；`identity` 是 `user` 或 `bot`；`state` 是用户的登录状态，机器人身份能不能用只看 `online`。`online: true`（能领到凭据）时退出码 0：用户身份多一个 `expiresAt`（令牌到期的毫秒时间戳），机器人身份多一个 `ownerEmail`（没填为空文本）；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1，`stdout` 仍有这个 JSON。
+  - 解析到目标账号时，向 `stdout` 写状态：JSON 是 `{ account, address, host, local, site, state, identity, userName, online, … }`，文字模式是同样的内容（不含 `address`）。`address` 是账号记录的地址，几条命令要用同一个账号时把它写进 `CODA_FEISHU_ACCOUNT`；`identity` 是 `user` 或 `bot`；这里的 `state` 是用户真正的登录状态，机器人身份能不能用只看 `online`。`online: true`（能领到凭据）时退出码 0：用户身份多一个 `expiresAt`（令牌到期的毫秒时间戳），机器人身份多一个 `ownerEmail`（没填为空文本）；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1，`stdout` 仍有这个 JSON。
   - 路由失败（本机飞书插件没有运行、托管机离线、多台在线机器冲突、有多个账号而没配 `feishu.account`、别名不存在）时，`stdout` 为空，向 `stderr` 写一行 `feishu-cli：…` 中文说明，退出码非零。
   - `feishu-cli auth check` 不能用：它只读 feishu-cli 本地的 `token.json`，在隔离 HOME 下恒报未登录；用 `auth status` 查托管登录，权限够不够看业务命令的返回。
 - 临时换账号：`CODA_FEISHU_ACCOUNT=<别名或记录地址> feishu-cli …`，优先于设置；临时换身份见[身份：用户或机器人](#身份用户或机器人)。

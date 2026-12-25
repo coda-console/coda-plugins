@@ -10,7 +10,7 @@
 // longer online on one machine, signed in again or given another App Secret is forgotten, whichever account is asked for.
 // The lease of an account's bot (its App ID and Secret, no user's token) needs only an account that is configured, whoever
 // signed in, and is never kept: its host answers it from memory. Nothing of it is written. No other login takes the place of a host that cannot be reached.
-import { runsAsBot } from './records.mjs';
+import { runsAsBot, userState } from './records.mjs';
 import { KIND, said, toJSON } from './wire.mjs';
 
 const MACHINE = 'coda/machine@1';
@@ -29,10 +29,10 @@ const NOT_READY = {
   needs_sign_in: (alias, at) => `飞书账号「${alias}」的登录已失效：请到托管机「${at}」的 Coda「资源」页重新登录`,
   unconfigured: (alias, at) => `飞书账号「${alias}」在托管机「${at}」上的设置不完整：请在那台的飞书插件设置里补齐 App ID 与 App Secret`,
 };
-// A record's state as of `now`: one `ready` past its `usableUntil` (a login with no refresh_token) needs signing in again.
-const stateOf = (record, now) => record.spec.state === 'ready' && typeof record.spec.usableUntil === 'number' && record.spec.usableUntil <= now
-  ? 'needs_sign_in' : record.spec.state;
-// The identity a request for `identity` comes to for the account of a record, and whether it can be leased: the user as the record's
+// The state of a record's user as of `now`: one `ready` past its `usableUntil` (a login with no refresh_token) needs signing in again.
+const stateOf = (record, now) => userState(record) === 'ready' && typeof record.spec.usableUntil === 'number' && record.spec.usableUntil <= now
+  ? 'needs_sign_in' : userState(record);
+// The identity a request for `identity` comes to for the account of a record, and whether it can be leased: the user as its
 // state says, the bot of any account that is configured.
 const identityOf = (record, identity) => identity !== 'default' ? identity : runsAsBot(record) ? 'bot' : 'user';
 const usable = (record, identity, now) => identityOf(record, identity) === 'bot' ? record.spec.state !== 'unconfigured' : stateOf(record, now) === 'ready';

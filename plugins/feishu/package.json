@@ -142,7 +142,7 @@
                 "unconfigured"
               ],
               "title": "状态",
-              "description": "用户身份的登录状态，机器人身份不看它（默认用机器人身份的账号，记录带标签 identity: bot）。ready：已登录可用；signed_out：未登录；needs_sign_in：登录已失效须重新登录；unconfigured：设置不完整。"
+              "description": "能不能按用户身份领取。默认用机器人身份的账号，配置完整时一律写 signed_out，免得旧版插件自动选中它；它带标签 identity: bot，标签 user 是用户真正的登录状态。ready：已登录可用；signed_out：未登录；needs_sign_in：登录已失效须重新登录；unconfigured：设置不完整。"
             },
             "userName": {
               "type": "string",

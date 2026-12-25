@@ -76,6 +76,7 @@ test('the identity chosen is told to a command that has an --as, whatever its ow
   assert.deepEqual(await ran(bot, 'perm add d', 'user'), ['token', 'perm add --as=user d']);
   assert.deepEqual(await ran(user, 'perm add d'), ['token', 'perm add d'], 'an account that runs as its user: the native defaults, as before');
   assert.deepEqual(await ran(user, 'perm add d --as bot', 'user'), ['none', 'perm add d --as bot']);
+  assert.deepEqual(await ran(user, 'perm add d --as auto'), ['token', 'perm add d --as auto'], 'left to the native CLI, which takes the user whose token it has');
   assert.deepEqual(await ran(user, 'perm add d --as auto', 'bot'), ['none', 'perm add d --as auto'], 'auto with no user\'s token is the bot');
   assert.deepEqual(await ran(user, 'doc create --title --as=bot'), ['token', 'doc create --title --as=bot'], 'a title is no identity');
   assert.deepEqual(await ran(user, 'doc create --title x', 'bot'), ['none', 'doc create --title x']);

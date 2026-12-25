@@ -3,11 +3,11 @@
 // (`feishu.host`), per account of `feishu.accounts`, its `feishu/account@1` record, saying only its alias, App ID, site,
 // whether it can be leased now (`state`), who signed in, which sign-in it is (`sessionVersion`, the login's random name, '' with
 // none), which App Secret it has (`secretVersion`, a short hash of it, '' with none) and, for a login Feishu gave no
-// refresh_token, until when it can be leased (`usableUntil`). `state` is of its user's sign-in whatever its default identity: a machine with an
-// older version of this plugin leases only users and, asked for no account, takes the only `ready` one, so a bot no one signed in to
-// must not be one. That the account runs as its bot by default is said by the record's label `identity: bot` (`runsAsBot`), which
-// an older version passes over (a field its schema does not know would make it drop the record), and, to who reads the records, by
-// `userName`. And its `coda/resource@1` record, the account's type on the resources page. Elsewhere none. An account whose login
+// refresh_token, until when it can be leased (`usableUntil`). An account that runs as its bot by default is never `ready`, but `signed_out`: a
+// machine with an older version of this plugin, which the host leases no such account (lib/hub.mjs), takes the only `ready` one when
+// asked for none, and must not count it. What it is, and its user's own state, are said by the record's labels `identity: bot` and
+// `user` (`runsAsBot`, `userState`), which an older version passes over (a field its schema does not know would make it drop the
+// record), and, to who reads the records, by `userName`. And its `coda/resource@1` record, the account's type on the resources page. Elsewhere none. An account whose login
 // file cannot be read needs signing in again; the others are as they are. No token or secret is in them.
 import { createHash } from 'node:crypto';
 import { recordKey } from './config.mjs';
@@ -18,6 +18,8 @@ import { StoreError, readToken } from './store.mjs';
 const BOT = '机器人（应用身份，需飞书插件 0.3.0 或更高）';
 // Whether an account's record says it runs as its bot by default.
 export const runsAsBot = record => record.labels?.identity === 'bot';
+// Its user's state, whatever its default identity, as it was when the record was written.
+export const userState = record => runsAsBot(record) ? record.labels.user : record.spec.state;
 
 // A version of the account's App Secret, which names it without giving it away: '' with none. Another default identity is another
 // version, so that no machine (nor one with an older version of this plugin) uses the lease it kept of the identity before.
@@ -39,16 +41,18 @@ function state(account, login, now) {
 
 // The `feishu/account@1` record of one account of lib/config.mjs's (with its App Secret).
 export function accountRecord(account, stateDir = process.env.CODA_PLUGIN_STATE, now = Date.now()) {
-  const bot = account.identity === 'bot', labels = bot ? { labels: { identity: 'bot' } } : {};
+  const bot = account.identity === 'bot';
+  const said = user => bot ? { state: account.problem ? 'unconfigured' : 'signed_out', userName: BOT } : { state: user };
+  const labels = user => bot ? { labels: { identity: 'bot', user } } : {};
   const spec = { account: account.alias, appId: account.appId, site: account.baseUrl, secretVersion: secretVersion(account) };
   let login;
   try { login = loginOf(account, stateDir); } catch (error) {
     broken(error);
-    return { key: recordKey(account.alias), spec: { ...spec, state: 'needs_sign_in', userName: bot ? BOT : '', sessionVersion: '' }, ...labels };
+    return { key: recordKey(account.alias), spec: { ...spec, userName: '', ...said('needs_sign_in'), sessionVersion: '' }, ...labels('needs_sign_in') };
   }
-  const user = login?.user ?? {};
-  return { key: recordKey(account.alias), spec: { ...spec, state: state(account, login, now), userName: bot ? BOT : user.name || user.enName || '', sessionVersion: login?.session ?? '',
-    ...(login && !login.refreshToken ? { usableUntil: login.expiresAt - FRESH_FOR_MS } : {}) }, ...labels };
+  const user = login?.user ?? {}, own = state(account, login, now);
+  return { key: recordKey(account.alias), spec: { ...spec, userName: user.name || user.enName || '', ...said(own), sessionVersion: login?.session ?? '',
+    ...(login && !login.refreshToken ? { usableUntil: login.expiresAt - FRESH_FOR_MS } : {}) }, ...labels(own) };
 }
 
 // `config`: lib/config.mjs's, with each account's App Secret.
