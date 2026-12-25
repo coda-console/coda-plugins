@@ -284,16 +284,17 @@ const checksBlock = ({ name, ready }) => {
 };
 // 自动签署前逐个成员读检查，累计最多这么久（毫秒）：加上最后一个成员两次调用的最长时间（2 × 20 秒）是 160 秒，明显小于签署两步的时限 5 分钟。
 const CHECKS_LIMIT = 120_000;
-// 能不能按预授权自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，notice 是批准卡最上面的说明（没出过预授权卡为空）。
+// 能不能按预授权自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡为空）。
 // 用户在这一轮的批准卡上选过「暂不合并」（ledger.deferred，记着当时的轮次；没有轮次的一直算数）：这一轮里之后的签署都由用户批准，直到新一轮。
 // 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
 // 授权有效、其余条件都满足，才逐个成员读现在的 GitHub 检查；有一个不算通过、或累计读得太久，就不再读后面的，免得超过步骤时限。
+// 按预授权签署时再判没过的（阶段上的 handedBack，记着登记版本、轮次与原因）：这次签署已经交给用户，只用记下的原因，不再判。重新登记或新一轮后对不上，重新判。
 function autoSigning(ledger) {
   const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger)), acceptance = acceptanceSummary(ledger);
   const { picked, missing } = decodeAnswer(ledger, { options: Object.fromEntries(options.map(o => [o.id, o.default === true])) }, optionMap, inputMap);
-  const { offered, origin } = preauthorization(env), { deferred } = ledger;
+  const { offered, origin } = preauthorization(env), { deferred } = ledger, { handedBack } = stageEntry(ledger);
   const held = deferred && !(deferred.attempt && env.RUN_ATTEMPT && deferred.attempt !== env.RUN_ATTEMPT) && '你在这一轮的批准卡上选过「暂不合并」，这一轮里之后的签署都由你批准';
-  const blocked = [
+  const blocked = handedBack?.revision === ledger.revision && handedBack.attempt === env.RUN_ATTEMPT ? [handedBack.reason] : [
     held,
     ...pendingIn(ledger, stageOf(ledger)).flatMap(([member]) => memberBlocks(member)),
     acceptance?.allSkipped && '本轮设备验收全部跳过（0 端实测）',
@@ -309,11 +310,12 @@ function autoSigning(ledger) {
       if (problem) { blocked.push(problem); break; }
     }
   }
+  const reason = origin ? blocked.join('；') : '';
   const { PREAUTH_ATTEMPT, RUN_ATTEMPT } = env, resumed = PREAUTH_ATTEMPT && RUN_ATTEMPT && PREAUTH_ATTEMPT !== RUN_ATTEMPT;
   const notice = !offered ? '' : resumed ? '这次按没有预授权处理：这条交付中途失败后续跑过，预授权卡是续跑前发出的，不再有效；续跑之后的签署都由你批准。'
     : !origin ? `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
-    : blocked.length ? `已预授权，但这次仍需你批准：${blocked.join('；')}。` : '';
-  return { picked, origin: blocked.length ? null : origin, notice };
+    : reason ? `已预授权，但这次仍需你批准：${reason}。` : '';
+  return { picked, origin: reason ? null : origin, reason, notice };
 }
 const tooMany = (ledger, options) => options.length + confirmOptions(ledger).length > PAGE;
 const withNotice = (notice, body) => notice ? `${notice}\n${body}` : body;
@@ -715,11 +717,12 @@ switch (action) {
     else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', 'approve'); }
     break;
   }
-  // 自动签署：按这一刻的预授权再判一次，不满足就什么都不写、交回整理批准卡；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
+  // 自动签署：按这一刻的预授权再判一次，不满足就把这次签署交给用户的原因记在阶段上（handedBack）、交回整理批准卡直接出卡，免得读取时好时坏来回转；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
   case 'auto-approval': {
-    const { picked, origin } = autoSigning(ledger), stage = stageOf(ledger);
+    const { picked, origin, reason } = autoSigning(ledger), stage = stageOf(ledger);
     if (ledger.state === 'approved' && alreadySigned(ledger, stage, picked, false)) { output('route', 'merge'); break; }
     if (origin) recordSignature(ledger, stage, picked, false, origin);
+    if (reason) { stageEntry(ledger).handedBack = { revision: ledger.revision, attempt: env.RUN_ATTEMPT, reason }; save(ledger); }
     output('route', origin ? 'merge' : 'sign');
     break;
   }

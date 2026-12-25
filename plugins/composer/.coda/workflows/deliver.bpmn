@@ -325,7 +325,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-card</script>
     </scriptTask>
     <sequenceFlow id="sign-card-route" sourceRef="sign-card" targetRef="card-gate" />
-    <!-- 预授权有效且条件都满足时不出卡（勾选项多少都一样，取默认勾选的）：自动签署再判一次，写下签署去合并；这时不满足就回去重新整理批准卡。
+    <!-- 预授权有效且条件都满足时不出卡（勾选项多少都一样，取默认勾选的）：自动签署再判一次，写下签署去合并；这时不满足就记下原因，回去整理批准卡，这一阶段出批准卡。
          要人批准时，本阶段总勾选项不超过 12 个直接放进单张批准卡；超过时先逐仓配置，最终卡展示冻结的清单，绝不截断、不默认取值。 -->
     <exclusiveGateway id="card-gate" name="勾选项放得下一张卡吗" default="card-approve" />
     <sequenceFlow id="card-configure" sourceRef="card-gate" targetRef="configure-next"><conditionExpression xsi:type="tFormalExpression">=sign-card.route = "configure"</conditionExpression></sequenceFlow>

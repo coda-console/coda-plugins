@@ -32,8 +32,10 @@ export async function waitForGitHubChecks(pr, head, { query = gh, sleep = setTim
 
 // 不等待的读取每次 gh 最多等 20 秒：平常一两秒就回，留得下网络出错时 gh 包装自己的两次重试；一个成员两次最多 40 秒，远小于步骤的 5、10 分钟。
 const READ_SECONDS = 20;
+// 清单里还没完成的一项：检查运行看 status，提交状态看 state。只认完没完成，结论好坏由 gh pr checks 的退出码定。
+const unfinished = ({ status, state }) => status ? status !== 'COMPLETED' : ['PENDING', 'EXPECTED'].includes(state);
 // 不等待：这个提交现在的 GitHub 检查为什么不算通过，通过是空串。提交已经过了上面的等待，不再给登记窗口；还在跑、读不到（含超时）都不算通过。
-// 先跑 gh pr checks 再核对 head：期间换了 head 会被认出来。
+// 先跑 gh pr checks 再核对 head：期间换了 head、同一个 head 上新登记了还在跑的检查，都会被认出来。
 export function githubChecksProblem(pr, head) {
   const run = (...args) => spawnSync('gh', args, { encoding: 'utf8', env: ownEnv(), timeout: READ_SECONDS * 1000 });
   const said = ({ error, stderr }) => error?.code === 'ETIMEDOUT' ? `超时，gh ${READ_SECONDS} 秒没有返回` : stderr?.trim().split('\n').at(-1) || 'gh 没有返回';
@@ -47,7 +49,9 @@ export function githubChecksProblem(pr, head) {
       return read.stdout;
     }, pr, head);
   } catch (error) { return `读不到：${error.message}`; }
-  if (!rollup.length || checks.status === 0) return '';
+  if (!rollup.length) return '';
+  if (rollup.some(unfinished)) return '现在不是全部通过：还有没跑完的';
+  if (checks.status === 0) return '';
   // 有检查没通过时 gh 照样列出各项；一项都没列是命令本身失败。退出码 8 是没有失败、但还有没跑完的。
   return checks.stdout ? `现在不是全部通过${checks.status === 8 ? '：还有没跑完的' : ''}` : `读不到：${said(checks)}`;
 }
