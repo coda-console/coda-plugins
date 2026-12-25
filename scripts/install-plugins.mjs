@@ -21,9 +21,10 @@ await Promise.all(Array.from({ length: 4 }, async () => {
     const npm = spawn('npm', ['ci', '--omit=dev', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund'], { cwd: join(plugins, id), stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     for (const stream of [npm.stdout, npm.stderr]) stream.setEncoding('utf8').on('data', text => { output += text; });
-    const [code] = await once(npm, 'close');
+    const [code] = await once(npm, 'close').catch(error => { output += error.message; return [error.code]; });
     console.log(`plugins/${id}: npm ci${code === 0 ? '' : `（退出码 ${code}）`}\n${output.trimEnd()}`);
     if (code !== 0) failed.push(id);
   }
 }));
-if (failed.length) { console.error(`没装上：${failed.join('、')}`); process.exit(1); }
+// Not process.exit: the output above may still be on its way to a pipe.
+if (failed.length) { console.error(`没装上：${failed.join('、')}`); process.exitCode = 1; }
