@@ -103,7 +103,7 @@ prompts/principles/                 评审重点，一项一段，按设置取�
 
 5.5.3 简易开发（`simple`）交出的 `memberReady` v1 去掉了需求交付未使用的 `lane` 字段。推送和开 PR 仍使用原分支。
 
-5.8.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增字段 `ownerDecisions`，带上各项目检查报出的留给用户本人决定的改动和说不清的原因（见「memberReady」）。`coda self run` 的回答另带运行检查的提交 `commit` 与结束输出 `outputs`。需求交付暂不使用它。
+5.8.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增字段 `ownerDecisions`，带上各项目检查报出的留给用户本人决定的改动和说不清的原因（见「memberReady」）。`coda self run` 的回答另带运行检查的提交 `commit` 与结束输出 `outputs`。需求交付怎么用它见 composer 插件 README 的「需求交付流程」。
 
 5.7.0 简易开发（`simple`）交给需求交付的 `memberReady`（仍是 v1、原字段不变）新增可选字段 `reviewPass`（`{ head, kind: "simple" }`）：交出的提交上评审通过、没有未关闭的必须修才有，带问题放行的没有。`simple.json` 的评审记录为此多存 `decision` 与评的 `head`。
 

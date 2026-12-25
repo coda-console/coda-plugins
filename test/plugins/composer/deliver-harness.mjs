@@ -20,9 +20,10 @@ export const member = (mount, over = {}) => ({ mount, repo: `github.com/acme/${m
 export const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-coda', members: [member('coda', { mapping: 'entry', head: sha('a') }), ...members] });
 
 // —— 成员运行与它的 PR ——
+// 凭据默认照现行成员流程带 ownerDecisions，确认没有留给用户决定的改动。
 export function ready(id, { source = 'simple', project = 'p-coda', repo = 'github.com/acme/coda', number = 1, head = sha('a'), checkedBase = sha('b'), v = 1, attempt = 1 } = {}) {
   return { v, delivery: RUN, source, runId: id, attempt, projectId: project, repo, pr: { number, url: `https://${repo}/pull/${number}` }, base: 'main', checkedBase, head,
-    method: source === 'develop' ? 'merge' : 'squash', checks: { checkRuns: [{ workflow: 'check' }], premergeRuns: [], githubHead: head } };
+    method: source === 'develop' ? 'merge' : 'squash', checks: { checkRuns: [{ workflow: 'check' }], premergeRuns: [], githubHead: head }, ownerDecisions: { head, items: [], unknown: [] } };
 }
 // 宿主开着人工任务时运行是 running：等答复的是 status.tasks 里开着的「待交付」（simple 是 deliver，develop 是 delivery），status.current 里也是它。
 export const record = (memberReady, finishedAt = '2026-01-01T00:00:00.000Z') => ({ id: memberReady.runId, local: true, project: memberReady.projectId, plugin: memberReady.source === 'simple' ? 'review' : 'composer',
