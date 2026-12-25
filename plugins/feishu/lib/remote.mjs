@@ -10,7 +10,7 @@
 // longer online on one machine, signed in again or given another App Secret is forgotten, whichever account is asked for.
 // The lease of an account's bot (its App ID and Secret, no user's token) needs only an account that is configured, whoever
 // signed in, and is never kept: its host answers it from memory. Nothing of it is written. No other login takes the place of a host that cannot be reached.
-import { BOT } from './records.mjs';
+import { runsAsBot } from './records.mjs';
 import { KIND, said, toJSON } from './wire.mjs';
 
 const MACHINE = 'coda/machine@1';
@@ -32,6 +32,10 @@ const NOT_READY = {
 // A record's state as of `now`: one `ready` past its `usableUntil` (a login with no refresh_token) needs signing in again.
 const stateOf = (record, now) => record.spec.state === 'ready' && typeof record.spec.usableUntil === 'number' && record.spec.usableUntil <= now
   ? 'needs_sign_in' : record.spec.state;
+// The identity a request for `identity` comes to for the account of a record, and whether it can be leased: the user as the record's
+// state says, the bot of any account that is configured.
+const identityOf = (record, identity) => identity !== 'default' ? identity : runsAsBot(record) ? 'bot' : 'user';
+const usable = (record, identity, now) => identityOf(record, identity) === 'bot' ? record.spec.state !== 'unconfigured' : stateOf(record, now) === 'ready';
 const notReady = (alias, record, now) => said(NOT_READY[stateOf(record, now)](alias, record.location), 'not_ready', 409);
 // The address of a `feishu/account@1` record, which a `coda-record` setting holds.
 const ADDRESS = /^coda:\/\/feishu-1account-21\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -48,8 +52,8 @@ export class FeishuRouter {
   // Forgets every lease, and what is under way is not kept.
   clear() { this.cache.clear(); this.generation++; }
   // The account to use and the record of the one online machine that hosts it. `requested`: undefined when nothing was asked for,
-  // '' when the directory's `feishu.account` was resolved to none. With none named, the only ready one; for the bot, when none is
-  // ready, the only configured one.
+  // '' when the directory's `feishu.account` was resolved to none. With none named, the only one that can be used as it is by default
+  // or, for its user, as its user; for the bot, when there is none, the only configured one.
   async route(requested, identity = 'default') {
     const [listed, machines] = await Promise.all([this.coda.list(KIND), this.coda.list(MACHINE).catch(() => [])]);
     const offline = new Set(machines.filter(machine => machine.status?.offline === true).map(machine => machine.owner));
@@ -61,8 +65,8 @@ export class FeishuRouter {
     }
     const alias = (requested === undefined ? String(this.defaultAccount() ?? '') : requested).trim();
     if (!alias) {
-      let ready = records.filter(entry => stateOf(entry, this.now()) === 'ready');
-      if (!ready.length && identity === 'bot') ready = records.filter(entry => entry.spec.state !== 'unconfigured');
+      let ready = records.filter(entry => usable(entry, identity === 'user' ? 'user' : 'default', this.now()));
+      if (!ready.length && identity === 'bot') ready = records.filter(entry => usable(entry, 'bot', this.now()));
       if (ready.length > 1)
         throw said(`空间里有多个飞书账号（${ready.map(entry => `${entry.spec.account}@${entry.location}`).join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里点选要用的账号，可按目录或环境覆盖`, 'ambiguous_account', 409);
       if (!ready.length)
@@ -96,8 +100,7 @@ export class FeishuRouter {
     return this.#leaseRecord(alias, record, identity, generation);
   }
   async #leaseRecord(alias, record, identity, generation) {
-    const state = stateOf(record, this.now());
-    if (identity === 'bot' ? state === 'unconfigured' : state !== 'ready') throw notReady(alias, record, this.now());
+    if (!usable(record, identity, this.now())) throw notReady(alias, record, this.now());
     const key = keyOf(record), kept = this.cache.get(record.id);
     if (kept?.key === key && kept.identity === identity && kept.lease.expiresAt - this.now() > REUSE_MS) return kept.lease;
     const lease = record.local ? await this.#local(alias, identity) : await this.#remote(alias, record, identity);
@@ -133,21 +136,20 @@ export class FeishuRouter {
     if (text(value?.error?.code) && text(value.error.message)) throw said(value.error.message.slice(0, 400), value.error.code, response.status);
     throw said(`飞书托管机「${record.location}」拒绝了请求（HTTP ${response.status}）`, 'rejected', response.status);
   }
-  // What `feishu-cli auth status` shows: the account routed to, its host and site, the identity it runs as (left out when only the
-  // host that cannot be asked knows), its user or, for its bot, whom to give what it makes to (`ownerEmail`), and whether a lease
+  // What `feishu-cli auth status` shows: the account routed to and its record's address, its host and site, the
+  // identity it runs as, its user or, for its bot, whom to give what it makes to (`ownerEmail`), and whether a lease
   // can be had now and, for a user, until when. No token or secret.
   async status(requested, identity = 'default') {
     const generation = this.generation, { alias, record } = await this.route(requested, identity);
-    const userName = record.spec.userName === BOT ? '' : record.spec.userName ?? '';
-    const base = { account: alias, host: record.location, local: Boolean(record.local), site: record.spec.site ?? '', state: stateOf(record, this.now()) ?? '' };
+    const userName = runsAsBot(record) ? '' : record.spec.userName ?? '', address = `coda://feishu-1account-21/${record.id}`;
+    const base = { account: alias, address, host: record.location, local: Boolean(record.local), site: record.spec.site ?? '', state: stateOf(record, this.now()) ?? '' };
     try {
       const lease = await this.#leaseRecord(alias, record, identity, generation);
       if (lease.identity === 'bot') return { ...base, identity: 'bot', userName: '', ownerEmail: lease.ownerEmail, online: true };
       return { ...base, identity: 'user', userName: lease.userName || userName, online: true, expiresAt: lease.expiresAt };
     } catch (error) {
-      // Only an account that runs as its user by default is ever signed out or needs signing in.
-      const known = identity !== 'default' ? identity : ['signed_out', 'needs_sign_in'].includes(base.state) ? 'user' : null;
-      return { ...base, ...(known ? { identity: known } : {}), userName: known === 'bot' ? '' : userName, online: false, error: error?.safe ? toJSON(error) : { code: 'internal', message: '飞书账号服务出错' } };
+      const asked = identityOf(record, identity);
+      return { ...base, identity: asked, userName: asked === 'bot' ? '' : userName, online: false, error: error?.safe ? toJSON(error) : { code: 'internal', message: '飞书账号服务出错' } };
     }
   }
 }

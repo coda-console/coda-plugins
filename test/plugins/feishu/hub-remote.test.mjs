@@ -19,6 +19,7 @@ import { FeishuHub, serveLease, spawnSecrets } from '../../../plugins/feishu/lib
 import { FeishuRouter, REUSE_MS } from '../../../plugins/feishu/lib/remote.mjs';
 import { readToken, tokenFile, writeToken } from '../../../plugins/feishu/lib/store.mjs';
 import { KIND, MAX_BODY } from '../../../plugins/feishu/lib/wire.mjs';
+import { FeishuRouter as LegacyRouter } from './legacy-0.2.1/remote.mjs';
 import { resolveAccount } from '../../../plugins/feishu/lib/cli-runner.mjs';
 
 const protocols = manifest('feishu').contributes.protocols;
@@ -169,9 +170,9 @@ test('the stream and this machine\'s own leases share one renewal per account', 
 function consumer(t, entries, { settings = {}, how = {}, clock = { now: START }, machines = [] } = {}) {
   const routes = new Map(), opened = [];
   const records = entries.map(({ host: h, alias = 'work', id = `${alias}-on-${h?.records[0].location ?? 'x'}`, location = 'mac-host', state = 'ready', owner = 'host-backend',
-    session = `s-${alias}` }) => {
+    session = `s-${alias}`, bot = false }) => {
     routes.set(id, h);
-    return { kind: KIND, id, owner, location, spec: { account: alias, appId: 'cli_a', site: 'https://open.feishu.cn', state, userName: '张三', sessionVersion: session } };
+    return { kind: KIND, id, owner, location, ...(bot ? { labels: { identity: 'bot' } } : {}), spec: { account: alias, appId: 'cli_a', site: 'https://open.feishu.cn', state, userName: '张三', sessionVersion: session } };
   });
   const machineRecords = machines.map(({ owner, offline }) => ({ id: `machine-${owner}`, owner, spec: { name: owner }, status: { offline } }));
   const mock = createMockCoda({ plugin: { id: 'feishu', state: null, protocols }, settings,
@@ -232,7 +233,7 @@ test('two machines hosting one account is refused naming both, and a host that c
   const away = consumer(t, [{ host: h, location: 'mac-away', id: 'away' }], { how: { away: 'offline' } });
   await assert.rejects(away.router.lease(), error => error.code === 'unreachable' && /mac-away/.test(error.message) && /暂时连不上/.test(error.message));
   const status = await away.router.status();
-  assert.deepEqual({ ...status, error: status.error.code }, { account: 'work', host: 'mac-away', local: false, site: 'https://open.feishu.cn', state: 'ready', userName: '张三',
+  assert.deepEqual({ ...status, error: status.error.code }, { account: 'work', address: 'coda://feishu-1account-21/away', host: 'mac-away', local: false, site: 'https://open.feishu.cn', state: 'ready', identity: 'user', userName: '张三',
     online: false, error: 'unreachable' });
   // What the host refused comes back in its words, nothing secret in them.
   const refusing = consumer(t, [{ host: await host(t, { logins: [] }) }]);
@@ -594,24 +595,26 @@ test('the host leases a bot whoever signed in, a user asked for only when one di
   assert.equal(upstream.calls.length, 0);
 });
 
-test('the record of an account that runs as its bot is ready with or without a login, has only the fields an older plugin knows, and changes version with the identity', async t => {
+test('the record of an account that runs as its bot says its user\'s sign-in as ever, the bot by a label and no field an older plugin does not know, and changes version with the identity', async t => {
   const h = await host(t, { logins: [login('work', { refreshToken: null })] });
   const known = ['account', 'appId', 'secretVersion', 'sessionVersion', 'site', 'state', 'usableUntil', 'userName'];
   const [user] = configOf(HOST_SETTINGS, () => SECRET).accounts, [bot] = configOf(BOT_HOST, () => SECRET).accounts;
-  const asUser = accountRecord(user, h.state, START).spec, asBot = accountRecord(bot, h.state, START).spec;
+  const { spec: asUser, labels: none } = accountRecord(user, h.state, START), { spec: asBot, labels } = accountRecord(bot, h.state, START);
+  assert.deepEqual([none, labels], [undefined, { identity: 'bot' }]);
   assert.deepEqual(Object.keys(asUser).sort(), known);
   assert.deepEqual(Object.keys(asBot).filter(name => !known.includes(name)), []);
-  assert.deepEqual([asBot.state, asBot.userName, asBot.sessionVersion, asBot.usableUntil], ['ready', '机器人（应用身份）', 's-work', undefined]);
+  assert.deepEqual([asBot.state, asBot.userName, asBot.sessionVersion, asBot.usableUntil], ['ready', '机器人（应用身份，需飞书插件 0.3.0 或更高）', 's-work', asUser.usableUntil]);
   assert.notEqual(asBot.secretVersion, asUser.secretVersion, 'a lease kept of the user is forgotten, by an older version too');
   assert.ok(!JSON.stringify(asBot).includes('me@example.com'), 'the owner\'s email is only in the lease');
   await writeFile(tokenFile('work', h.state), 'not json');
-  assert.equal(accountRecord(bot, h.state, START).spec.state, 'ready', 'a damaged login is not the bot\'s');
+  assert.equal(accountRecord(bot, h.state, START).spec.state, 'needs_sign_in');
+  assert.deepEqual(accountRecord(bot, h.state, START).labels, { identity: 'bot' }, 'a damaged login is not the bot\'s');
   assert.equal(accountRecord(configOf(BOT_HOST).accounts[0], h.state, START).spec.state, 'unconfigured');
 });
 
 test('a bot\'s lease is never kept, and a user\'s one is used again only for who asked the same way', async t => {
   const h = await host(t, { settings: BOT_HOST });
-  const c = consumer(t, [{ host: h }]);
+  const c = consumer(t, [{ host: h, bot: true }]);
   assert.equal((await c.router.lease('work', 'user')).accessToken, ACCESS);
   assert.deepEqual(await c.router.lease('work'), botAnswer, 'the account\'s own identity, not the user\'s lease just kept');
   await h.hub.load({ ...BOT_HOST, 'feishu.accounts': { work: { appId: 'cli_a', identity: 'bot', ownerEmail: 'other@example.com' } } });
@@ -652,4 +655,30 @@ test('a host with an older plugin gives its bot by its user\'s lease, with no to
   await assert.rejects(older(signedOut()).lease('work', 'user'), { code: 'needs_sign_in' });
   // A bot is never taken for the user asked for.
   await assert.rejects(older(reply(200, botAnswer)).lease('work', 'user'), { code: 'bad_answer' });
+});
+
+// legacy-0.2.1/: remote.mjs and wire.mjs of the plugin's version 0.2.1, as they were: a machine not yet updated.
+test('a machine still at 0.2.1 keeps taking the only signed-in user, whatever bots the host has, and is told to update when it names one signed in', async t => {
+  const settings = { 'feishu.host': true, 'feishu.accounts': { work: { appId: 'cli_a' }, robot: { appId: 'cli_a', identity: 'bot' }, both: { appId: 'cli_a', identity: 'bot' } } };
+  const secrets = { work: SECRET, robot: SECRET, both: SECRET };
+  const h = await host(t, { settings, secrets });
+  const records = h.records.map(record => ({ ...record, local: false, location: 'mac-host' }));
+  const coda = { list: async kind => structuredClone(kind === KIND ? records : []), openStream: async (ref, name, { method, headers, body }) =>
+    h.mock.stream({ kind: KIND, id: ref.id }, name, new Request('http://stream/', { method, headers, body }), { caller: FEISHU }) };
+  const old = new LegacyRouter(coda, { now: () => START });
+  assert.equal((await old.lease('')).accessToken, ACCESS); assert.equal((await old.status()).account, 'work');
+  // A bot no one signed in to: refused, pointing to the host's resources page, which says to update this machine.
+  await assert.rejects(old.lease('robot'), error => error.code === 'not_ready' && /mac-host.*资源/.test(error.message));
+  assert.match((await old.status('robot')).userName, /需飞书插件 0\.3\.0/);
+  const [, robot] = configOf(settings, () => SECRET).accounts;
+  assert.match(resourceRecord(robot, h.state, START).spec.signIn.note, /别的机器提示「还没有登录」的，请更新那台机器的飞书插件/);
+  // This version sees both as usable, and the user asked for picks the one signed in.
+  const router = new FeishuRouter(coda, { now: () => START });
+  await assert.rejects(router.lease(''), { code: 'ambiguous_account' });
+  assert.equal((await router.lease('robot')).identity, 'bot'); assert.equal((await router.lease('', 'user')).account, 'work');
+  // Signed in as well: the host answers, in its own words.
+  const signed = await host(t, { settings, secrets, logins: [login('both')] });
+  records.splice(0, records.length, ...signed.records.map(record => ({ ...record, local: false, location: 'mac-host' })));
+  coda.openStream = async (ref, name, { method, headers, body }) => signed.mock.stream({ kind: KIND, id: ref.id }, name, new Request('http://stream/', { method, headers, body }), { caller: FEISHU });
+  await assert.rejects(old.lease('both'), error => error.code === 'update_needed' && /请更新这台机器的飞书插件/.test(error.message));
 });

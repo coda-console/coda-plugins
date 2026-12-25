@@ -3,18 +3,21 @@
 // (`feishu.host`), per account of `feishu.accounts`, its `feishu/account@1` record, saying only its alias, App ID, site,
 // whether it can be leased now (`state`), who signed in, which sign-in it is (`sessionVersion`, the login's random name, '' with
 // none), which App Secret it has (`secretVersion`, a short hash of it, '' with none) and, for a login Feishu gave no
-// refresh_token, until when it can be leased (`usableUntil`). An account that runs as its bot by default is `ready` whoever signed
-// in. The record has no field for the identity: a machine with an older version of this plugin takes no record with a field it does
-// not know, and would say the account does not exist; `userName` says it to who reads the records, and the lease to who asks for one
-// (lib/hub.mjs). And its `coda/resource@1` record, the account's type on the resources page. Elsewhere none. An account whose login
+// refresh_token, until when it can be leased (`usableUntil`). `state` is of its user's sign-in whatever its default identity: a machine with an
+// older version of this plugin leases only users and, asked for no account, takes the only `ready` one, so a bot no one signed in to
+// must not be one. That the account runs as its bot by default is said by the record's label `identity: bot` (`runsAsBot`), which
+// an older version passes over (a field its schema does not know would make it drop the record), and, to who reads the records, by
+// `userName`. And its `coda/resource@1` record, the account's type on the resources page. Elsewhere none. An account whose login
 // file cannot be read needs signing in again; the others are as they are. No token or secret is in them.
 import { createHash } from 'node:crypto';
 import { recordKey } from './config.mjs';
 import { FRESH_FOR_MS, generation, loginProblem } from './oauth.mjs';
 import { StoreError, readToken } from './store.mjs';
 
-// What `userName` says of an account that runs as its bot by default.
-export const BOT = '机器人（应用身份）';
+// What `userName` says of an account that runs as its bot by default: an older version shows it as who signed in.
+const BOT = '机器人（应用身份，需飞书插件 0.3.0 或更高）';
+// Whether an account's record says it runs as its bot by default.
+export const runsAsBot = record => record.labels?.identity === 'bot';
 
 // A version of the account's App Secret, which names it without giving it away: '' with none. Another default identity is another
 // version, so that no machine (nor one with an older version of this plugin) uses the lease it kept of the identity before.
@@ -25,28 +28,27 @@ export const secretVersion = account => account.appSecret
 const loginOf = (account, stateDir) => account.problem ? null : readToken(account.alias, stateDir);
 const broken = error => { if (!(error instanceof StoreError)) throw error; };
 
-// Whether its default identity can be leased. `ready`: the bot, or the user, signed in, its token valid or renewable;
-// `signed_out`: no login; `needs_sign_in`: a login that can no longer be used; `unconfigured`: the App ID, the App Secret or the
+// Whether its user can be leased. `ready`: signed in, the token valid or renewable; `signed_out`: no login;
+// `needs_sign_in`: a login that can no longer be used; `unconfigured`: the App ID, the App Secret or the
 // site is missing or wrong.
 function state(account, login, now) {
   if (account.problem) return 'unconfigured';
-  if (account.identity === 'bot') return 'ready';
   if (!login) return 'signed_out';
   return loginProblem(account, login, now) ? 'needs_sign_in' : 'ready';
 }
 
 // The `feishu/account@1` record of one account of lib/config.mjs's (with its App Secret).
 export function accountRecord(account, stateDir = process.env.CODA_PLUGIN_STATE, now = Date.now()) {
-  const bot = account.identity === 'bot';
+  const bot = account.identity === 'bot', labels = bot ? { labels: { identity: 'bot' } } : {};
   const spec = { account: account.alias, appId: account.appId, site: account.baseUrl, secretVersion: secretVersion(account) };
   let login;
   try { login = loginOf(account, stateDir); } catch (error) {
     broken(error);
-    return { key: recordKey(account.alias), spec: { ...spec, state: bot ? 'ready' : 'needs_sign_in', userName: bot ? BOT : '', sessionVersion: '' } };
+    return { key: recordKey(account.alias), spec: { ...spec, state: 'needs_sign_in', userName: bot ? BOT : '', sessionVersion: '' }, ...labels };
   }
   const user = login?.user ?? {};
   return { key: recordKey(account.alias), spec: { ...spec, state: state(account, login, now), userName: bot ? BOT : user.name || user.enName || '', sessionVersion: login?.session ?? '',
-    ...(login && !login.refreshToken && !bot ? { usableUntil: login.expiresAt - FRESH_FOR_MS } : {}) } };
+    ...(login && !login.refreshToken ? { usableUntil: login.expiresAt - FRESH_FOR_MS } : {}) }, ...labels };
 }
 
 // `config`: lib/config.mjs's, with each account's App Secret.
@@ -54,7 +56,7 @@ export const accountRecords = (config, stateDir = process.env.CODA_PLUGIN_STATE,
   config.isHost ? config.accounts.map(account => accountRecord(account, stateDir, now)) : [];
 
 const SIGN_IN = { installed: true, installable: false, note: '用飞书扫码或打开链接授权这个应用；重新登录会替换本机保管的凭据。' };
-const BOT_SIGN_IN = { ...SIGN_IN, note: '这个账号默认用机器人身份，不用登录就能用。只有要临时改用用户身份时才需要登录。' };
+const BOT_SIGN_IN = { ...SIGN_IN, note: '这个账号默认用机器人身份，不用登录就能用，临时改用用户身份时才要登录。别的机器提示「还没有登录」的，请更新那台机器的飞书插件。' };
 const oneLine = (text, most) => text.replace(/\s+/g, ' ').trim().slice(0, most);
 const iso = ms => new Date(ms).toISOString();
 const logout = alias => ({ label: '退出登录', action: 'logout', args: { alias }, confirm: '退出该飞书账号并清除本机刷新凭据？' });

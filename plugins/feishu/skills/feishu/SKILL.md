@@ -18,7 +18,7 @@ feishu-cli auth status --json   # 同样的内容，JSON 输出（不含任何�
 - 账号由 Coda 设置 `feishu.account` 按当前目录路由：本目录的覆盖、挂着它的上层环境、机器默认依次生效；设置里直接点选空间里的飞书账号；都没选且空间里只有一个可用账号时，自动用它。
 - 临时换账号：`CODA_FEISHU_ACCOUNT=<别名或记录地址> feishu-cli …`，优先于设置。
 - `auth status` 的输出（`--json` 或 `-o json`）：
-  - 解析到目标账号时，向标准输出写 JSON 状态对象：`account`、`host`（托管机）、`local`、`site`、`state`、`identity`（`user` 或 `bot`，连不上托管机时可能没有）、`userName`（登录用户名，机器人身份为空）、`online`（现在能不能领到凭据）。`online: true` 时退出码 0：用户身份多一个 `expiresAt`（令牌到期的毫秒时间戳），机器人身份多一个 `ownerEmail`（文档所有者邮箱，没填为空）；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1（标准输出仍是这个 JSON）。
+  - 解析到目标账号时，向标准输出写 JSON 状态对象：`account`、`address`（账号记录的地址，可写进 `CODA_FEISHU_ACCOUNT`）、`host`（托管机）、`local`、`site`、`state`（用户的登录状态）、`identity`（`user` 或 `bot`）、`userName`（登录用户名，机器人身份为空）、`online`（现在能不能领到凭据）。`online: true` 时退出码 0：用户身份多一个 `expiresAt`（令牌到期的毫秒时间戳），机器人身份多一个 `ownerEmail`（文档所有者邮箱，没填为空）；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1（标准输出仍是这个 JSON）。
   - 路由本身失败时，标准输出为空，向标准错误写一行 `feishu-cli：…` 中文说明并以非零码退出：本机的飞书插件没有运行、托管机离线、有多台在线机器同时托管该账号、空间里有多个账号而 `feishu.account` 没写、别名不存在。
   - 不加 `--json` 时是同样内容的文字。
 - 状态是「不可用」时，原因就在输出里：托管机离线、账号未登录或登录已失效、有多台机器同时托管、有多个账号而没指定。照提示处理，不要自己找别的凭据。
@@ -28,27 +28,41 @@ feishu-cli auth status --json   # 同样的内容，JSON 输出（不含任何�
 先看 `auth status` 的 `identity`：它是这个账号的默认身份，不加说明的命令都用它。单次切换：
 
 ```sh
-feishu-cli drive import --file a.md --type docx --as bot        # 有 --as 的命令直接写
-CODA_FEISHU_IDENTITY=bot feishu-cli doc import a.md --title 标题  # 没有 --as 的命令（doc create、doc import、msg send 等）
+CODA_FEISHU_IDENTITY=bot feishu-cli doc import a.md --title 标题  # 任何命令都可以这样写
+feishu-cli drive import --file a.md --type docx --as bot         # 有 --as 的命令也可以直接写
 ```
 
 - 优先级：命令的 `--as user|bot`，其次 `CODA_FEISHU_IDENTITY`，最后是账号的默认身份。
 - 机器人身份不需要用户登录，账号是「未登录」也能用。明确要用户身份而没有登录会报错，不会改用机器人。
-- 手册里说「写命令默认 Bot」「读 token.json」，在 Coda 里不成立：以上面的规则为准。手册里 `--user-access-token "$(feishu-cli auth token --as user)"` 的写法在这里被拦截，要用户身份就写 `CODA_FEISHU_IDENTITY=user`。
+- 只能用另一种身份的命令会直接报错，照提示换身份。
+- 账号默认是用户身份、又没有指定时，有 `--as` 的命令照手册里各自的默认来（如 `perm` 默认是机器人）；要确定用哪种身份就写明。没有 `--as` 的命令这时用用户身份，手册里的「写命令默认 Bot」不成立。
+- 手册里 `--user-access-token "$(feishu-cli auth token --as user)"` 的写法在这里被拦截，要用户身份就写 `CODA_FEISHU_IDENTITY=user`。
 - 换身份会换掉署名和文档归属。用户没有要求、账号默认身份也不是它时，先说明再换；发消息、改别人能看到的内容尤其如此。
 
 ### 机器人建完文档要授权
 
-机器人新建的文档归应用所有，用户默认可能打不开，`permission_grant` 会是 `skipped`。建完接着做：
+机器人新建的文档归应用所有，用户默认可能打不开，`permission_grant` 会是 `skipped`。查账号、建文档、授权必须是同一个账号，所以先固定它：
 
-1. 用户指定了接收人就按他说的；否则取 `CODA_FEISHU_IDENTITY=bot feishu-cli auth status --json` 里的 `ownerEmail`。
-2. 不为空就授予完全访问权限：
+1. 建之前查一次账号（要临时换账号的，这一条也带上 `CODA_FEISHU_ACCOUNT`），记下 `address` 和 `ownerEmail`：
 
    ```sh
-   feishu-cli perm add <文档ID> --doc-type docx --member-type email --member-id <ownerEmail> --perm full_access --as bot
+   CODA_FEISHU_IDENTITY=bot feishu-cli auth status --json
    ```
 
-3. 为空就在回复里给出链接，说明文档还没有授权给任何人，可以在飞书插件设置的「文档所有者邮箱」里填写。不要猜邮箱。
+2. 用这个地址建文档：
+
+   ```sh
+   CODA_FEISHU_ACCOUNT=<address> CODA_FEISHU_IDENTITY=bot feishu-cli doc import a.md --title 标题
+   ```
+
+3. 用同一个地址授予完全访问权限。用户指定了接收人就用他说的，否则用 `ownerEmail`：
+
+   ```sh
+   CODA_FEISHU_ACCOUNT=<address> feishu-cli perm add <文档ID> --doc-type docx --member-type email --member-id <邮箱> --perm full_access --as bot
+   ```
+
+4. 授权命令成功了才能说用户可以打开；失败就把报错和文档链接一起告诉用户。
+5. 没有接收人、`ownerEmail` 也为空，就在回复里给出链接，说明文档还没有授权给任何人，可以在飞书插件设置的「文档所有者邮箱」里填写。不要猜邮箱。
 
 不转移所有权，除非用户明确要求。
 

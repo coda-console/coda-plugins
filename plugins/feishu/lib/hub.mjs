@@ -99,8 +99,8 @@ export class FeishuHub {
       for (const [kind, recordOf] of [[KIND, accountRecord], [RESOURCE, resourceRecord]]) {
         const account = this.isHost && this.#account(alias);
         if (!account) return;
-        const { key, spec } = recordOf(account, this.coda.plugin.state, this.now());
-        await this.coda.put({ kind, key }, { spec });
+        const { key, ...record } = recordOf(account, this.coda.plugin.state, this.now());
+        await this.coda.put({ kind, key }, record);
       }
     } catch { console.error('feishu：没能更新飞书账号记录'); }
   }
