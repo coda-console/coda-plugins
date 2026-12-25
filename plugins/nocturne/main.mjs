@@ -4,6 +4,19 @@ import { resourceSpec } from './scripts/resource-lib.mjs';
 const SANDBOX = 'coda/agent-sandbox@1', RESOURCE = 'coda/resource@1', key = 'nocturne';
 const platform = `${process.platform}/${process.arch}`;
 
+// 让缓存服务跟上探测结果。出借不依赖它，出错只记一行，下次探测时重新读。
+async function reconcileCache(coda, desired) {
+  if (typeof coda.processes?.get !== 'function') return; // 旧宿主换代后停不了它，不起
+  try {
+    const running = await coda.processes.get('cache-serve');
+    if (running && running.tag === desired?.tag) return;
+    if (running) await running.stop();
+    if (desired) await coda.spawn(desired.command, ['cache', 'serve'], { name: 'cache-serve', tag: desired.tag });
+  } catch (error) {
+    console.warn(`Nocturne 缓存服务未能更新：${error.message}`);
+  }
+}
+
 export async function activate(coda, options) {
   let queue = Promise.resolve(), owner;
   async function publish(result) {
@@ -24,7 +37,10 @@ export async function activate(coda, options) {
     return status;
   }
   async function check() {
-    return publish({ ...await probe(coda.plugin.path, platform, options), checkedAt: new Date().toISOString() });
+    const result = await probe(coda.plugin.path, platform, options);
+    const status = await publish({ ...result, checkedAt: new Date().toISOString() });
+    await reconcileCache(coda, result.cacheServer);
+    return status;
   }
   function refresh() {
     queue = queue.then(check, check);

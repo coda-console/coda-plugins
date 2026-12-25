@@ -252,6 +252,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** coda/session@1 read 的消息页，见 createGroupState 的 readTexts。 */
     readTexts: (group, options) => serial(group, ({ state }) => state.readTexts(options)),
 
+    /** 带附件的消息，见 createGroupState 的 attached。 */
+    attached: (group, options) => serial(group, ({ state }) => state.attached(options)),
+
     /** text 事件的 localSeq，见 createGroupState 的 localSeqOf。 */
     localSeq: (group, hash) => serial(group, ({ state }) => state.localSeqOf(hash)),
 

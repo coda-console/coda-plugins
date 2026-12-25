@@ -1,0 +1,900 @@
+{
+ "version": "0.7.0",
+ "ours": [
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n1",
+    "sentAt": 1799999941000,
+    "text": "你好"
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n1",
+    "version": 1799999941000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n1",
+     "type": "message",
+     "sentAt": 1799999941000,
+     "text": "你好",
+     "parts": [
+      {
+       "type": "text",
+       "text": "你好"
+      }
+     ]
+    },
+    "audience": [
+     "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+    ]
+   }
+  },
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n2",
+    "sentAt": 1799999942000,
+    "text": "[图片] IMG_0412.jpg\n看这张",
+    "caption": "看这张",
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3",
+    "attachments": [
+     {
+      "type": "image",
+      "name": "IMG_0412.jpg",
+      "mime": "image/jpeg",
+      "width": 4,
+      "height": 3,
+      "thumb": "QUJD",
+      "size": 12,
+      "sha256": "be656cafa5efbda022f6736ea6b84b23d7f12fa9ddd6ae727e3594da98c4658d",
+      "preview": {
+       "size": 12,
+       "sha256": "ba8b49f3fd10b338559a1b659696b17c69a9958cb3ab2e01a0a83985e3e75904",
+       "mime": "image/jpeg"
+      }
+     }
+    ]
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n2",
+    "version": 1799999942000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n2",
+     "type": "message",
+     "sentAt": 1799999942000,
+     "text": "[图片] IMG_0412.jpg\n看这张",
+     "parts": [
+      {
+       "type": "text",
+       "text": "看这张"
+      }
+     ],
+     "attachments": [
+      {
+       "type": "image",
+       "name": "IMG_0412.jpg",
+       "size": 12,
+       "sha256": "be656cafa5efbda022f6736ea6b84b23d7f12fa9ddd6ae727e3594da98c4658d",
+       "width": 4,
+       "height": 3,
+       "mime": "image/jpeg",
+       "thumb": "QUJD",
+       "preview": {
+        "sha256": "ba8b49f3fd10b338559a1b659696b17c69a9958cb3ab2e01a0a83985e3e75904",
+        "size": 12,
+        "mime": "image/jpeg"
+       }
+      }
+     ],
+     "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+    },
+    "audience": [
+     "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+    ]
+   }
+  },
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n3",
+    "sentAt": 1799999943000,
+    "text": "[视频] a.mp4\n[文件] notes.pdf",
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3",
+    "attachments": [
+     {
+      "type": "video",
+      "name": "a.mp4",
+      "mime": "video/mp4",
+      "duration": 1.5,
+      "size": 12,
+      "sha256": "4807763691e927fd5e9eed1b3e1bbd5e01ec6d1f7838b8214927eb80217ff910"
+     },
+     {
+      "type": "file",
+      "name": "notes.pdf",
+      "mime": "application/pdf",
+      "size": 12,
+      "sha256": "8943845c38dc72cfbbf18fd9d85e8dfe98576fd971ab61d18eb1de6692932e02"
+     }
+    ]
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n3",
+    "version": 1799999943000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n3",
+     "type": "message",
+     "sentAt": 1799999943000,
+     "text": "[视频] a.mp4\n[文件] notes.pdf",
+     "attachments": [
+      {
+       "type": "video",
+       "name": "a.mp4",
+       "size": 12,
+       "sha256": "4807763691e927fd5e9eed1b3e1bbd5e01ec6d1f7838b8214927eb80217ff910",
+       "duration": 1.5,
+       "mime": "video/mp4"
+      },
+      {
+       "type": "file",
+       "name": "notes.pdf",
+       "size": 12,
+       "sha256": "8943845c38dc72cfbbf18fd9d85e8dfe98576fd971ab61d18eb1de6692932e02",
+       "mime": "application/pdf"
+      }
+     ],
+     "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+    },
+    "audience": [
+     "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+    ]
+   }
+  },
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n4",
+    "sentAt": 1799999944000,
+    "text": "[语音] 12″",
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3",
+    "attachments": [
+     {
+      "type": "audio",
+      "name": "语音.m4a",
+      "mime": "audio/mp4",
+      "duration": 12,
+      "size": 12,
+      "sha256": "5ed207a7069c2d6a8ed7e9cbcf9ab9644188507bd476736f130477c6574cbd9b"
+     }
+    ]
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n4",
+    "version": 1799999944000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n4",
+     "type": "message",
+     "sentAt": 1799999944000,
+     "text": "[语音] 12″",
+     "attachments": [
+      {
+       "type": "audio",
+       "name": "语音.m4a",
+       "size": 12,
+       "sha256": "5ed207a7069c2d6a8ed7e9cbcf9ab9644188507bd476736f130477c6574cbd9b",
+       "duration": 12,
+       "mime": "audio/mp4"
+      }
+     ],
+     "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+    },
+    "audience": [
+     "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+    ]
+   }
+  }
+ ],
+ "files": {
+  "be656cafa5efbda022f6736ea6b84b23d7f12fa9ddd6ae727e3594da98c4658d": "图片原件",
+  "ba8b49f3fd10b338559a1b659696b17c69a9958cb3ab2e01a0a83985e3e75904": "图片预览",
+  "4807763691e927fd5e9eed1b3e1bbd5e01ec6d1f7838b8214927eb80217ff910": "视频原件",
+  "8943845c38dc72cfbbf18fd9d85e8dfe98576fd971ab61d18eb1de6692932e02": "文件原件",
+  "5ed207a7069c2d6a8ed7e9cbcf9ab9644188507bd476736f130477c6574cbd9b": "语音原件",
+  "ef22dcd3f2527119d25bce995c8d689a176011368b226770247f7e410939af9d": "自己发的"
+ },
+ "ledger": [
+  {
+   "kind": "friend-chat/event",
+   "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "id": "dm:f0e9895293f9c8e871c0ec571047035c/n1",
+   "version": 1799999941000,
+   "body": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n1",
+    "type": "message",
+    "sentAt": 1799999941000,
+    "text": "你好",
+    "parts": [
+     {
+      "type": "text",
+      "text": "你好"
+     }
+    ]
+   },
+   "audience": [
+    "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+   ]
+  },
+  {
+   "kind": "friend-chat/event",
+   "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "id": "dm:f0e9895293f9c8e871c0ec571047035c/n2",
+   "version": 1799999942000,
+   "body": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n2",
+    "type": "message",
+    "sentAt": 1799999942000,
+    "text": "[图片] IMG_0412.jpg\n看这张",
+    "parts": [
+     {
+      "type": "text",
+      "text": "看这张"
+     }
+    ],
+    "attachments": [
+     {
+      "type": "image",
+      "name": "IMG_0412.jpg",
+      "size": 12,
+      "sha256": "be656cafa5efbda022f6736ea6b84b23d7f12fa9ddd6ae727e3594da98c4658d",
+      "width": 4,
+      "height": 3,
+      "mime": "image/jpeg",
+      "thumb": "QUJD",
+      "preview": {
+       "sha256": "ba8b49f3fd10b338559a1b659696b17c69a9958cb3ab2e01a0a83985e3e75904",
+       "size": 12,
+       "mime": "image/jpeg"
+      }
+     }
+    ],
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+   },
+   "audience": [
+    "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+   ]
+  },
+  {
+   "kind": "friend-chat/event",
+   "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+   "id": "dm:f0e9895293f9c8e871c0ec571047035c/a7217c67-db05-5594-98b9-688268e765d2",
+   "version": 1800000000001,
+   "body": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "a7217c67-db05-5594-98b9-688268e765d2",
+    "type": "message",
+    "sentAt": 1800000000000,
+    "text": "旧版发的文字",
+    "parts": [
+     {
+      "type": "text",
+      "text": "旧版发的文字"
+     }
+    ]
+   },
+   "audience": [
+    "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637"
+   ]
+  },
+  {
+   "kind": "friend-chat/event",
+   "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "id": "dm:f0e9895293f9c8e871c0ec571047035c/n3",
+   "version": 1799999943000,
+   "body": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n3",
+    "type": "message",
+    "sentAt": 1799999943000,
+    "text": "[视频] a.mp4\n[文件] notes.pdf",
+    "attachments": [
+     {
+      "type": "video",
+      "name": "a.mp4",
+      "size": 12,
+      "sha256": "4807763691e927fd5e9eed1b3e1bbd5e01ec6d1f7838b8214927eb80217ff910",
+      "duration": 1.5,
+      "mime": "video/mp4"
+     },
+     {
+      "type": "file",
+      "name": "notes.pdf",
+      "size": 12,
+      "sha256": "8943845c38dc72cfbbf18fd9d85e8dfe98576fd971ab61d18eb1de6692932e02",
+      "mime": "application/pdf"
+     }
+    ],
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+   },
+   "audience": [
+    "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+   ]
+  },
+  {
+   "kind": "friend-chat/event",
+   "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "id": "dm:f0e9895293f9c8e871c0ec571047035c/n4",
+   "version": 1799999944000,
+   "body": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n4",
+    "type": "message",
+    "sentAt": 1799999944000,
+    "text": "[语音] 12″",
+    "attachments": [
+     {
+      "type": "audio",
+      "name": "语音.m4a",
+      "size": 12,
+      "sha256": "5ed207a7069c2d6a8ed7e9cbcf9ab9644188507bd476736f130477c6574cbd9b",
+      "duration": 12,
+      "mime": "audio/mp4"
+     }
+    ],
+    "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+   },
+   "audience": [
+    "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+   ]
+  }
+ ],
+ "before": {
+  "files": {
+   "450e94b1001dde7005c23352/d290dd5dd914ec9d7cdb5a8b.json": {
+    "v": 1,
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "root": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+    "peer": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "messages": [
+     {
+      "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+      "id": "n1",
+      "sentAt": 1799999941000,
+      "localSeq": 1,
+      "text": "你好",
+      "parts": [
+       {
+        "type": "text",
+        "text": "你好"
+       }
+      ]
+     },
+     {
+      "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+      "id": "n2",
+      "sentAt": 1799999942000,
+      "localSeq": 2,
+      "text": "[图片] IMG_0412.jpg\n看这张",
+      "parts": [
+       {
+        "type": "text",
+        "text": "看这张"
+       }
+      ]
+     },
+     {
+      "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+      "id": "a7217c67-db05-5594-98b9-688268e765d2",
+      "sentAt": 1800000000000,
+      "localSeq": 3,
+      "text": "旧版发的文字",
+      "parts": [
+       {
+        "type": "text",
+        "text": "旧版发的文字"
+       }
+      ]
+     },
+     {
+      "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+      "id": "n3",
+      "sentAt": 1799999943000,
+      "localSeq": 4,
+      "text": "[视频] a.mp4\n[文件] notes.pdf"
+     },
+     {
+      "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+      "id": "n4",
+      "sentAt": 1799999944000,
+      "localSeq": 5,
+      "text": "[语音] 12″"
+     }
+    ]
+   }
+  },
+  "head": "5",
+  "messages": [
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n1",
+    "cursor": "1",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "你好",
+    "parts": [
+     {
+      "type": "text",
+      "text": "你好"
+     }
+    ],
+    "createdAt": "2027-01-15T07:59:01.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n2",
+    "cursor": "2",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[图片] IMG_0412.jpg\n看这张",
+    "parts": [
+     {
+      "type": "text",
+      "text": "看这张"
+     }
+    ],
+    "createdAt": "2027-01-15T07:59:02.000Z"
+   },
+   {
+    "id": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826/a7217c67-db05-5594-98b9-688268e765d2",
+    "cursor": "3",
+    "sender": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+    "text": "旧版发的文字",
+    "parts": [
+     {
+      "type": "text",
+      "text": "旧版发的文字"
+     }
+    ],
+    "createdAt": "2027-01-15T08:00:00.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n3",
+    "cursor": "4",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[视频] a.mp4\n[文件] notes.pdf",
+    "createdAt": "2027-01-15T07:59:03.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n4",
+    "cursor": "5",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[语音] 12″",
+    "createdAt": "2027-01-15T07:59:04.000Z"
+   }
+  ]
+ },
+ "later": [
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n5",
+    "sentAt": 1799999945000,
+    "text": "升级后来的"
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n5",
+    "version": 1799999945000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n5",
+     "type": "message",
+     "sentAt": 1799999945000,
+     "text": "升级后来的",
+     "parts": [
+      {
+       "type": "text",
+       "text": "升级后来的"
+      }
+     ]
+    },
+    "audience": [
+     "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826"
+    ]
+   }
+  },
+  {
+   "input": {
+    "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+    "id": "n6",
+    "sentAt": 1799999946000,
+    "text": "[文件] mine.txt",
+    "machine": "ed25519:ead58f8137392ed7c15cd6c96706ab088b741f13b51035e27356ec19a34f4ed3",
+    "attachments": [
+     {
+      "type": "file",
+      "name": "mine.txt",
+      "mime": "text/plain",
+      "size": 12,
+      "sha256": "ef22dcd3f2527119d25bce995c8d689a176011368b226770247f7e410939af9d"
+     }
+    ]
+   },
+   "record": {
+    "kind": "friend-chat/event",
+    "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+    "id": "dm:f0e9895293f9c8e871c0ec571047035c/n6",
+    "version": 1799999946000,
+    "body": {
+     "v": 1,
+     "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+     "id": "n6",
+     "type": "message",
+     "sentAt": 1799999946000,
+     "text": "[文件] mine.txt",
+     "attachments": [
+      {
+       "type": "file",
+       "name": "mine.txt",
+       "size": 12,
+       "sha256": "ef22dcd3f2527119d25bce995c8d689a176011368b226770247f7e410939af9d",
+       "mime": "text/plain"
+      }
+     ],
+     "machine": "ed25519:ead58f8137392ed7c15cd6c96706ab088b741f13b51035e27356ec19a34f4ed3"
+    },
+    "audience": [
+     "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637"
+    ]
+   }
+  }
+ ],
+ "upgraded": {
+  "450e94b1001dde7005c23352/d290dd5dd914ec9d7cdb5a8b.json": {
+   "v": 1,
+   "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+   "root": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+   "peer": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "messages": [
+    {
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "n1",
+     "sentAt": 1799999941000,
+     "localSeq": 1,
+     "text": "你好",
+     "parts": [
+      {
+       "type": "text",
+       "text": "你好"
+      }
+     ]
+    },
+    {
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "n2",
+     "sentAt": 1799999942000,
+     "localSeq": 2,
+     "text": "[图片] IMG_0412.jpg\n看这张",
+     "parts": [
+      {
+       "type": "text",
+       "text": "看这张"
+      }
+     ]
+    },
+    {
+     "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+     "id": "a7217c67-db05-5594-98b9-688268e765d2",
+     "sentAt": 1800000000000,
+     "localSeq": 3,
+     "text": "旧版发的文字",
+     "parts": [
+      {
+       "type": "text",
+       "text": "旧版发的文字"
+      }
+     ]
+    },
+    {
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "n3",
+     "sentAt": 1799999943000,
+     "localSeq": 4,
+     "text": "[视频] a.mp4\n[文件] notes.pdf"
+    },
+    {
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "n4",
+     "sentAt": 1799999944000,
+     "localSeq": 5,
+     "text": "[语音] 12″"
+    }
+   ]
+  },
+  "450e94b1001dde7005c23352/d290dd5dd914ec9d7cdb5a8b.v2.json": {
+   "v": 2,
+   "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+   "root": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+   "peer": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+   "head": 7,
+   "messages": [
+    {
+     "localSeq": 1,
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n1",
+     "version": 1799999941000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n1",
+      "type": "message",
+      "sentAt": 1799999941000,
+      "text": "你好",
+      "parts": [
+       {
+        "type": "text",
+        "text": "你好"
+       }
+      ]
+     }
+    },
+    {
+     "localSeq": 2,
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n2",
+     "version": 1799999942000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n2",
+      "type": "message",
+      "sentAt": 1799999942000,
+      "text": "[图片] IMG_0412.jpg\n看这张",
+      "parts": [
+       {
+        "type": "text",
+        "text": "看这张"
+       }
+      ],
+      "attachments": [
+       {
+        "type": "image",
+        "name": "IMG_0412.jpg",
+        "size": 12,
+        "sha256": "be656cafa5efbda022f6736ea6b84b23d7f12fa9ddd6ae727e3594da98c4658d",
+        "width": 4,
+        "height": 3,
+        "mime": "image/jpeg",
+        "thumb": "QUJD",
+        "preview": {
+         "sha256": "ba8b49f3fd10b338559a1b659696b17c69a9958cb3ab2e01a0a83985e3e75904",
+         "size": 12,
+         "mime": "image/jpeg"
+        }
+       }
+      ],
+      "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+     }
+    },
+    {
+     "localSeq": 3,
+     "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/a7217c67-db05-5594-98b9-688268e765d2",
+     "version": 1800000000001,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "a7217c67-db05-5594-98b9-688268e765d2",
+      "type": "message",
+      "sentAt": 1800000000000,
+      "text": "旧版发的文字",
+      "parts": [
+       {
+        "type": "text",
+        "text": "旧版发的文字"
+       }
+      ]
+     }
+    },
+    {
+     "localSeq": 4,
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n3",
+     "version": 1799999943000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n3",
+      "type": "message",
+      "sentAt": 1799999943000,
+      "text": "[视频] a.mp4\n[文件] notes.pdf",
+      "attachments": [
+       {
+        "type": "video",
+        "name": "a.mp4",
+        "size": 12,
+        "sha256": "4807763691e927fd5e9eed1b3e1bbd5e01ec6d1f7838b8214927eb80217ff910",
+        "duration": 1.5,
+        "mime": "video/mp4"
+       },
+       {
+        "type": "file",
+        "name": "notes.pdf",
+        "size": 12,
+        "sha256": "8943845c38dc72cfbbf18fd9d85e8dfe98576fd971ab61d18eb1de6692932e02",
+        "mime": "application/pdf"
+       }
+      ],
+      "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+     }
+    },
+    {
+     "localSeq": 5,
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n4",
+     "version": 1799999944000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n4",
+      "type": "message",
+      "sentAt": 1799999944000,
+      "text": "[语音] 12″",
+      "attachments": [
+       {
+        "type": "audio",
+        "name": "语音.m4a",
+        "size": 12,
+        "sha256": "5ed207a7069c2d6a8ed7e9cbcf9ab9644188507bd476736f130477c6574cbd9b",
+        "duration": 12,
+        "mime": "audio/mp4"
+       }
+      ],
+      "machine": "ed25519:a04d944c155acc57a2228aa8a0dbd2333d213f7c448d36cd060674682855abc3"
+     }
+    },
+    {
+     "localSeq": 6,
+     "author": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n5",
+     "version": 1799999945000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n5",
+      "type": "message",
+      "sentAt": 1799999945000,
+      "text": "升级后来的",
+      "parts": [
+       {
+        "type": "text",
+        "text": "升级后来的"
+       }
+      ]
+     }
+    },
+    {
+     "localSeq": 7,
+     "author": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+     "id": "dm:f0e9895293f9c8e871c0ec571047035c/n6",
+     "version": 1799999946000,
+     "body": {
+      "v": 1,
+      "conv": "dm:f0e9895293f9c8e871c0ec571047035c",
+      "id": "n6",
+      "type": "message",
+      "sentAt": 1799999946000,
+      "text": "[文件] mine.txt",
+      "attachments": [
+       {
+        "type": "file",
+        "name": "mine.txt",
+        "size": 12,
+        "sha256": "ef22dcd3f2527119d25bce995c8d689a176011368b226770247f7e410939af9d",
+        "mime": "text/plain"
+       }
+      ],
+      "machine": "ed25519:ead58f8137392ed7c15cd6c96706ab088b741f13b51035e27356ec19a34f4ed3"
+     }
+    }
+   ]
+  }
+ },
+ "back": {
+  "head": "7",
+  "messages": [
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n1",
+    "cursor": "1",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "你好",
+    "parts": [
+     {
+      "type": "text",
+      "text": "你好"
+     }
+    ],
+    "createdAt": "2027-01-15T07:59:01.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n2",
+    "cursor": "2",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[图片] IMG_0412.jpg\n看这张",
+    "parts": [
+     {
+      "type": "text",
+      "text": "看这张"
+     }
+    ],
+    "createdAt": "2027-01-15T07:59:02.000Z"
+   },
+   {
+    "id": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826/a7217c67-db05-5594-98b9-688268e765d2",
+    "cursor": "3",
+    "sender": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+    "text": "旧版发的文字",
+    "parts": [
+     {
+      "type": "text",
+      "text": "旧版发的文字"
+     }
+    ],
+    "createdAt": "2027-01-15T08:00:00.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n3",
+    "cursor": "4",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[视频] a.mp4\n[文件] notes.pdf",
+    "createdAt": "2027-01-15T07:59:03.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n4",
+    "cursor": "5",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "[语音] 12″",
+    "createdAt": "2027-01-15T07:59:04.000Z"
+   },
+   {
+    "id": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637/n5",
+    "cursor": "6",
+    "sender": "ed25519:6cf91924a4249c11e21bfee818558c29804c8b49b591c73e486e9e5feed40637",
+    "text": "升级后来的",
+    "parts": [
+     {
+      "type": "text",
+      "text": "升级后来的"
+     }
+    ],
+    "createdAt": "2027-01-15T07:59:05.000Z"
+   },
+   {
+    "id": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826/n6",
+    "cursor": "7",
+    "sender": "ed25519:973e75a36eb3b5258613f3382de18aaf64f6cb4f16a65085c607b0d377645826",
+    "text": "[文件] mine.txt",
+    "createdAt": "2027-01-15T07:59:06.000Z"
+   }
+  ]
+ }
+}

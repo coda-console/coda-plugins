@@ -210,10 +210,24 @@ test('假桥：换会话和参数发 context；coda.machine 与真桥一样不�
   const told = [];
   coda.on('context', about => told.push(about));
   control.context({ session: 's2', args: { tab: 2 } });
-  assert.deepEqual(told, [{ session: 's2', args: { tab: 2 }, project: null }]);
+  assert.deepEqual(told, [{ session: 's2', args: { tab: 2 }, project: null, composer: false, opening: 0 }]);
   assert.deepEqual(coda.args, { tab: 2 });
   assert.throws(() => { coda.machine = coda.machines[1]; }, TypeError);
   assert.equal(coda.machine.id, 'a');
+});
+
+test('假桥：旁边有输入框才放得进去，能让它失败；再打开一次换参数并计数', async () => {
+  const shared = [], { coda, control } = createFakeCoda(data(), { onShare: item => shared.push(item) });
+  const item = { to: 'composer', title: '甲', kind: '条目', excerpt: '甲的内容', args: { id: 'one' } };
+  await assert.rejects(coda.share(item), /旁边没有这个会话的输入框/);
+  control.context({ composer: true });
+  control.fail('share', { code: 'conflict', message: '输入框正在填写卡片' });
+  await assert.rejects(coda.share(item), { code: 'conflict' });
+  control.fail('share');
+  await coda.share(item);
+  assert.deepEqual([control.shared, shared], [item, [item]]);
+  control.open(item.args);
+  assert.deepEqual([coda.args, coda.context.composer, coda.context.opening], [{ id: 'one' }, true, 1]);
 });
 
 test('假桥：两台机器上同一个记录 ID 各是各的，按持有机读写删', async () => {
