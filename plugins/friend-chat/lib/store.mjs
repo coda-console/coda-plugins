@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { EVENT_KIND, invalidInput, parseEventRecord } from './envelope.mjs';
+import { attachmentParts, EVENT_KIND, invalidInput, parseEventRecord } from './envelope.mjs';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { dmConversationId, isConversationId } from './identity.mjs';
 
@@ -24,9 +24,9 @@ function cursorOf(name, value) {
   return Number(value);
 }
 
-// 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）。
-const view = accept => ({ saved, message }) => {
-  const parts = !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
+// 读的一方没在 `accept` 里要引用片段，带引用的消息就只给一段完整的正文（引用已写在里面）；带附件的给附言与媒体片段。
+const view = (accept, pointer) => ({ saved, message }) => {
+  const parts = message.attachments ? attachmentParts(message.parts, message.attachments, pointer) : !accept?.includes('reference') && message.parts?.some(part => part.type === 'reference')
     ? [{ type: 'text', text: message.text }] : message.parts;
   return {
     id: `${message.author}/${message.id}`,
@@ -169,14 +169,20 @@ export function createStore(stateDir, selfRoot, { parse = parseEventRecord } = {
       return typeof eventId === 'string' && Boolean(entries[seen.get(`${author}\n${eventId}`) - 1]?.saved.body);
     }),
 
+    /** 会话里带附件的消息，新的在前：`{ peer, messages: [{ author, machine?, attachments, … }] }`，都是原件此刻的解释。 */
+    attached: conv => serial(async () => {
+      const state = await load(conv);
+      return { peer: state.peer, messages: state.entries.filter(entry => visible(state, entry) && entry.message.attachments).map(entry => entry.message).reverse() };
+    }),
+
     /** 会话的 `status.head`（十进制串），还没有可显示的消息为 null。 */
     head: conv => serial(async () => {
       const { head } = await load(conv);
       return head ? String(head) : null;
     }),
 
-    /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序。 */
-    readMessages: (conv, { after, before, limit = 50, accept } = {}) => serial(async () => {
+    /** coda/session@1 的 read：`{ messages, cursor, more }`，消息总按 localSeq 升序；`pointer` 见 attachmentParts。 */
+    readMessages: (conv, { after, before, limit = 50, accept } = {}, pointer) => serial(async () => {
       if (!isConversationId(conv)) throw invalidInput('会话 ID 不合法');
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalidInput('limit 须为 1 到 100 的整数');
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
@@ -188,12 +194,12 @@ export function createStore(stateDir, selfRoot, { parse = parseEventRecord } = {
       if (afterSeq !== undefined) {
         let index = afterSeq;
         for (; index < entries.length && found.length < limit; index++) if (shown(entries[index])) found.push(entries[index]);
-        const views = found.map(view(accept)), page = views.slice(0, fitting(views, false));
+        const views = found.map(view(accept, pointer)), page = views.slice(0, fitting(views, false));
         return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < views.length || entries.slice(index).some(shown) };
       }
       let index = (beforeSeq === undefined ? entries.length : Math.min(beforeSeq - 1, entries.length)) - 1;
       for (; index >= 0 && found.length < limit; index--) if (shown(entries[index])) found.unshift(entries[index]);
-      const views = found.map(view(accept)), page = views.slice(views.length - fitting(views, true));
+      const views = found.map(view(accept, pointer)), page = views.slice(views.length - fitting(views, true));
       return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < views.length || entries.slice(0, index + 1).some(shown) };
     }),
   };

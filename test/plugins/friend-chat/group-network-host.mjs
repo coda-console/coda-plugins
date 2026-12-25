@@ -20,10 +20,13 @@
 // 中继交回的任期信号、拉黑、断网、解除好友、停机、经过的中继或终点撤回 `serveTunnel` 登记都立即强拆经过的隧道（两端收到 interrupted 错误，
 // 不是正常 EOF）；这些在拨号途中（等中继、等 authorize）发生的，拨号直接失败、不调 handle。
 // `net.wire` 是传输钩子（延迟、篡改、提前结束或截断），`net.tunnels` 记每次拨号与结果，各端 `tunnelSeen` 记 relay / authorize / handle 的调用。
+// 发送附件另模拟宿主的上传：`node.upload({ name, bytes, preview?, …展示信息 })` 照宿主放成 `<目录>/<id>/<name>` 与旁边的 `<id>.preview.jpg`，给上传 ID，
+// `coda.protocols.upload(id)` 读回它；单聊消息的 `publish` 进账本并告诉收件的好友，`faults.publish` 里排着的 `{ error, lands? }` 依次让下一次失败
+// （`lands` 为真时记录已经发出去了才失败）。
 // 每次拨号另有只供测试诊断的 `events`：两端各自的写入、结束写半边、读到 EOF、销毁与隧道强拆，按发生顺序记。
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,8 +46,11 @@ const manifest = JSON.parse(await readFile(new URL('../../../plugins/friend-chat
 const RESERVED = new Set(manifest.contributes.reservedAccordKinds);
 
 const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
-function keypair() {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+/** 一把 Ed25519 钥匙；给了 `seed` 就由它定死（固定样本用），否则随机。 */
+export function keypair(seed) {
+  const privateKey = seed === undefined ? generateKeyPairSync('ed25519').privateKey
+    : createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), createHash('sha256').update(seed).digest()]), format: 'der', type: 'pkcs8' });
+  const publicKey = createPublicKey(privateKey);
   return { key: `ed25519:${Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex')}`, privateKey };
 }
 const publicOf = key => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(key.slice(8), 'hex').toString('base64url') }, format: 'jwk' });
@@ -138,12 +144,24 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   // 群同步名片：机器钥匙署名、公开；发布后告诉它的好友（目录同步过去，Accord 变了）。
   function publish(node, input) {
     node.publishes.push(structuredClone(input));
+    if (input.kind === EVENT_KIND) return publishMessage(node, input);
     if (node.holdCard) throw fail('unavailable', '测试里暂不发名片');
     assert.deepEqual([input.kind, input.id, input.signer, input.audience], [ENDPOINT_KIND, 'local', 'machine', ['public']]);
     cards.set(node.name, { author: node.machine, kind: input.kind, id: input.id, version: clock.now(), body: structuredClone(input.body) });
     for (const name of node.friends) notify(nodes.get(name));
     notify(node);
     return { author: node.machine, kind: input.kind, id: input.id, version: clock.now(), audience: input.audience };
+  }
+  // 单聊消息：个人身份签发，进账本，作者与收件的好友都看得到。
+  function publishMessage(node, { kind, id, body, audience, expectAuthor }) {
+    assert.equal(expectAuthor, node.root);
+    const fault = node.faults.publish.shift();
+    if (fault && !fault.lands) throw fault.error;
+    const version = clock.now() + net.events.length;
+    net.events.push({ kind, author: node.root, id, version, body: structuredClone(body), audience: [...audience] });
+    for (const one of nodes.values()) if (one.root === node.root || audience.includes(one.root)) notify(one);
+    if (fault) throw fault.error;
+    return { author: node.root, kind, id, version, audience };
   }
   // 本机读得到的名片：自己的，和没被拉黑的好友的。
   function records(node, { kind, author, id }) {
@@ -363,14 +381,14 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
-   * 给了 `sameRoot`（另一端）就是同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）。
+   * 给了 `sameRoot`（另一端）就是同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；给了 `seed`，两把钥匙由 `<seed>/root`、`<seed>/machine` 定死。
    */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot } = {}) => {
-    const keys = { root: sameRoot ? sameRoot.keys.root : keypair(), machine: keypair() };
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed } = {}) => {
+    const keys = { root: sameRoot ? sameRoot.keys.root : keypair(seed && `${seed}/root`), machine: keypair(seed && `${seed}/machine`) };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
     const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
-      signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [] }, holdCard, certified: true, online: true, handling: new Set(), told: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
+      signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [], publish: [] }, uploads: new Map(), holdCard, certified: true, online: true, handling: new Set(), told: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     node.machineId = randomUUID();
@@ -414,6 +432,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         throw fail('not_found', `测试宿主没有 ${operation}`);
       },
       openStream: (...args) => openStream(node, ...args),
+      protocols: { upload: async id => { if (!node.uploads.has(id)) throw fail('not_found', '附件不存在或已清理', 'unknown'); return structuredClone(node.uploads.get(id)); } },
       // 群内多跳隧道（Level 43）：本端登记的中继策略与端点记在 `node.tunnel`，登记句柄记在 `node.tunnelReg`；
       // 撤回登记即强拆经它放行的中继转运与它在服务的端点交换（拨号途中的也一样）。
       async serveTunnel(handlers) {
@@ -466,8 +485,16 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     node.sessions = async () => Object.fromEntries((await node.host.coda.list(SESSION, { scope: 'local' })).map(one => [one.key, one]));
     node.self = (name, input) => node.host.self(name, input);
     node.read = async (key, input = {}) => node.host.call({ kind: SESSION, id: (await node.sessions())[key].id }, 'read', input);
-    node.post = async (key, input, { id = `call-${randomUUID()}` } = {}) => node.handlers.get('post')(structuredClone(input),
-      { id, record: { kind: SESSION, id: 'rec', key }, signal: new AbortController().signal });
+    node.post = async (key, input, { id = `call-${randomUUID()}`, signal = new AbortController().signal } = {}) => node.handlers.get('post')(structuredClone(input),
+      { id, record: { kind: SESSION, id: 'rec', key }, signal, call: coda.call });
+    node.upload = async ({ name, bytes, preview, ...shown }) => {
+      const id = randomUUID(), dir = join(node.dir, 'uploads', id), path = join(dir, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(path, bytes);
+      if (preview) await writeFile(join(dir, `${id}.preview.jpg`), preview);
+      node.uploads.set(id, { id, name, size: bytes.length, ...shown, ...(preview ? { preview: true } : {}), path });
+      return id;
+    };
     /** 本端眼里的好友 `other`：inviteFriend 要的 `{ author, machine, channel, scope }`。 */
     /** 本端经好友通道直接开一条流（测试替对端发请求）。 */
     node.accord = () => entry(node);
