@@ -1,6 +1,7 @@
 // 群组的追加式持久化：`<stateDir>/roots/<rootHash>/groups/<groupHash>/`（目录 0700、文件 0600）。
 // - events.ndjson：每条已验收的永久原件一行，只追加不重写；重启按行重放进状态机，localSeq 与 logSeq 随之确定性恢复。
 //   末尾没写完的半截行（无换行，或最后一行解析不了）按它在原始字节里的起点截掉，前面的历史不动；
+//   与前面已入账的是同一原件的行跳过、留在文件里（换版本时新旧两个进程同时活着，会把同一条各写一遍）；
 //   其余每条完整行都必须直接入账，否则报带行号的损坏错误，不静默丢历史。
 // - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 1, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers, headSeq }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
@@ -53,7 +54,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
         break;
       }
       const { status, reason } = state.accept(record, signerOf(record));
-      if (status !== 'accepted') throw corrupt(line, reason ?? status);
+      if (status !== 'accepted' && status !== 'duplicate') throw corrupt(line, reason ?? status);
       size = end + 1;
     }
     if (bytes && size < bytes.length) await truncate(path, size);

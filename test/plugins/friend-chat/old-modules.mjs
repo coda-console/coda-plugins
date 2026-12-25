@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const OLD_VERSIONS = { '0.8.0': '4d5c0103', '0.9.0': '01780e44' };
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
-/** 给测试宿主的 `node({ lib })`：那一版的 `{ startGroupEngine, startService }`。 */
+/** 那一版的 `{ startGroupEngine, startService, createGroupStore }`；整个给测试宿主的 `node({ lib })`。 */
 export async function oldModules(version) {
   const dir = mkdtempSync(join(tmpdir(), `friend-chat-${version}-`));
   process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
@@ -19,6 +19,6 @@ export async function oldModules(version) {
   execFileSync('tar', ['-xf', packed, '-C', dir]);
   symlinkSync(join(ROOT, 'node_modules'), join(dir, 'node_modules'));
   const load = name => import(pathToFileURL(join(dir, 'plugins/friend-chat/lib', name)).href);
-  const [{ startGroupEngine }, { startService }] = await Promise.all([load('group-engine.mjs'), load('service.mjs')]);
-  return { startGroupEngine, startService };
+  const [{ startGroupEngine }, { startService }, { createGroupStore }] = await Promise.all(['group-engine.mjs', 'service.mjs', 'group-store.mjs'].map(load));
+  return { startGroupEngine, startService, createGroupStore };
 }

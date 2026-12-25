@@ -115,7 +115,7 @@
 - **群名**：未作废的 `profile` 里 `revision` 最高者胜，同 `revision` 取哈希字典序最大者；没有时用 `create` 的。
 - **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors`，`{ v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey?, machineId? }`（`inboxPublicKey` 是本机持群后端的 X25519 收件公钥，无填充规范 base64url 的 32 字节；`machineId` 是这台后端在 `coda/machine@1` 里的机器 ID，即好友邀请 header 的 `issuerMachine`；旧快照都没有）；只收活跃成员锁定机器签的、属于其当前任期的，每人只留 `seq` 最高的一条，不进永久日志，退群即清，重入后旧任期的一律拒收。
 - **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、`friend-request`、`friend-invite`，资格链完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页；会话 `head` 单独记在 `state.json` 的 `headSeq`（见下）。
-- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉，其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
+- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉；与前面已入账的是同一原件的行跳过，日志不改写（换版本时新旧两个进程同时活着，会把同一条各写一遍）；其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
 
 ## 群内多跳隧道与点对点附件（`lib/group-routing.mjs`、`lib/group-tunnel.mjs`、`lib/attachments.mjs`）
 
