@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.9.2` 的制品来自 nocturne 提交 `9e29725`（[nocturne-linux-amd64-9e29725](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-9e29725)，归档 SHA-256 `93cee88223d2b2c96a2119abf30eec8b12ec6917cff3d737957d1c50b2bdb7da`），修复升级夜曲后已有出借会话因 `engine-changed` 打不开的问题：会话绑定只锁入口、底座和隔离，升级或回退夜曲后已有出借会话照常能用。`2.9.1` 及更早的运行器仍逐项比对，回退到这些版本时只认首次绑定时就是同一组合的会话。
+
 `2.9.1` 的制品来自 nocturne 提交 `057a624`（[nocturne-linux-amd64-057a624](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-057a624)，归档 SHA-256 `2533f1baf53bcbd9cff3d14365724056069da071c6431777cd9360af1268799a`），修复 `2.9.0` 的缓存回归：晚到的旧目录事件不再清掉目录的过期标记，写入文件后目录的修改时间和大小能重新取到新值。
 
 `2.9.0` 的制品来自 nocturne 提交 `a4ecc72`（[nocturne-linux-amd64-a4ecc72](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-a4ecc72)，归档 SHA-256 `6ec53b84dc96570e750da237dd40e171f4640f13eef0f8e7e5e15a2f839501a3`），出借端的写入路径去掉可推出的远程 stat，rename 后保留已确认内容；共用缓存服务协议由 2 升为 3，旧 `2.8.0` 服务在新版服务就绪且自身无连接时退出。
@@ -28,10 +30,10 @@
 
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-057a624 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-057a624) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-9e29725 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-9e29725) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.9.1"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.9.2"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
