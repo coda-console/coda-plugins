@@ -150,9 +150,11 @@ export function deactivate() {
   return closed;
 }
 
+// A runtime's record has one name for a model (coda/agent-runtime@1): the compact one, which borrowers show where a session of
+// this machine shows it. The ID is beside it in the record, and models of the same compact name have it in theirs (claudeModels).
 function modelCatalog(session) {
   const models = session.models.filter(({ id }) => [...id].length <= 200)
-    .map(({ id, name, efforts }) => ({ id, name: [...name].slice(0, 200).join(''),
+    .map(({ id, name, shortName = name, efforts }) => ({ id, name: [...shortName].slice(0, 200).join(''),
       efforts: efforts.map(effort => ({ id: effort, name: effort })) }));
   const preferred = session.models[0]?.id;
   return { models, defaultModel: models.some(model => model.id === preferred) ? preferred : '' };
