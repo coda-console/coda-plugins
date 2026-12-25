@@ -1886,18 +1886,148 @@ test('用户在批准卡或清单卡上选过「暂不合并」：这一轮里�
   }
 });
 
-test('勾选项一张卡放不下：不自动签署，照常逐页配置，原因写在最终的清单卡最上面', t => {
-  const { f, card } = toSign(t, { hooks: { 'simple-1': many(13) } });
-  assert.equal(card(preauth()).route, 'configure');
-  for (const PAGE of ['0', '1']) f.answer('configure-result', { choice: 'save', options: {} }, { PAGE });
-  const list = f.run('configure-next').outputs;
-  assert.equal(list.route, 'card');
-  assert.ok(list.body.startsWith('已预授权，但这次仍需你批准：合并后流程的勾选项一张卡放不下，要逐页配置。\n**交付**：'), list.body);
-  assert.equal(f.run('auto-approval', preauth()).outputs.route, 'sign');
-  // 没出过预授权卡：清单卡上不写。
-  assert.equal(card({}).route, 'configure');
-  for (const PAGE of ['0', '1']) f.answer('configure-result', { choice: 'save', options: {} }, { PAGE });
-  assert.ok(f.run('configure-next').outputs.body.startsWith('**交付**：'));
+test('勾选项一张卡放不下（13 项）、默认勾选都不用填字：照样自动签署，按默认勾选跑，不分页；确实要人批准时才逐页配置，原因写在最终的清单卡最上面', t => {
+  const hooks = { 'simple-1': many(13).map((o, i) => ({ ...o, default: i === 1 || i === 12 })) };
+  const { f, plain, card } = toSign(t, { hooks });
+  assert.equal(plain.route, 'configure', '没有预授权：照常分页');
+  assert.equal(card(preauth()).route, 'auto');
+  assert.equal(f.run('auto-approval', preauth()).outputs.route, 'merge');
+  assert.deepEqual(f.ledger().approvals[0].payload.members.map(m => m.selected), [[{ workflow: 'flow-1', inputs: {} }, { workflow: 'flow-12', inputs: {} }], []]);
+  assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks');
+  for (const only of ['["flow-1"]', '["flow-12"]']) {
+    const next = f.run('hook-next').outputs;
+    assert.deepEqual([next.route, next.only, next.expected], ['run', only, DIGEST('1')]);
+    f.run('hook-done', { RUNS: '[]' });
+  }
+  assert.equal(f.run('hook-next').outputs.route, 'merge');
+
+  const g = toSign(t, { hooks, ui: r => r });
+  for (const [env, first] of [[preauth(), '已预授权，但这次仍需你批准：ui PR #7 没有评审通过的证据。\n**交付**：'], [{}, '**交付**：']]) {
+    assert.equal(g.card(env).route, 'configure');
+    for (const PAGE of ['0', '1']) g.f.answer('configure-result', { choice: 'save', options: {} }, { PAGE });
+    const list = g.f.run('configure-next').outputs;
+    assert.equal(list.route, 'card');
+    assert.ok(list.body.startsWith(first), list.body);
+  }
+  assert.equal(g.f.run('auto-approval', preauth()).outputs.route, 'sign');
+});
+
+// 预授权自动签署读 GitHub 检查的调用：gh pr checks 与随后核对 head 的 gh pr view。
+const checkCalls = f => f.calls().filter(c => c[0] === 'gh' && c[1] === 'pr' && (c[2] === 'checks' || c[5] === 'headRefOid,statusCheckRollup'));
+const UI = 'https://github.com/acme/ui/pull/7';
+// [情况, 对 ui 的 PR 的改动, 卡上写的原因]
+const NOT_PASSED = [
+  ['失败', { checks: 'fail' }, '现在不是全部通过'],
+  ['还在跑', { checks: 'pending' }, '现在不是全部通过：还有没跑完的'],
+  ['检查读不到', { checks: 'down' }, '读不到：HTTP 502: Bad Gateway'],
+  ['PR 读不到', { checks: 'view-down' }, '读不到：HTTP 502: Bad Gateway'],
+];
+
+test('自动签署前读每个待签成员现在的 GitHub 检查：失败、还在跑、读不到、head 变了都照常出批准卡并写明；没有任何检查按无 CI 通过；整理批准卡之后才失败的，再判时交回', t => {
+  for (const [why, change, reason] of [...NOT_PASSED, ['head 变了', { headRefOid: sha('9') }, `读不到：PR head 不一致：预期 ${sha('c')}，实际 ${sha('9')}`]]) {
+    const { f, plain, card } = toSign(t);
+    assert.equal(card(preauth()).route, 'auto', why);
+    Object.assign(f.files.prs[UI], change);
+    const before = f.ledger();
+    assert.equal(f.run('auto-approval', preauth()).outputs.route, 'sign', why);
+    assert.deepEqual(f.ledger(), before, why);
+    assert.deepEqual(card(preauth()), { ...plain, body: `已预授权，但这次仍需你批准：ui PR #7 的 GitHub 检查${reason}。\n${plain.body}` }, why);
+  }
+  const { f, card } = toSign(t);
+  Object.assign(f.files.prs[UI], { checks: 'none', statusCheckRollup: [] });
+  assert.equal(card(preauth()).route, 'auto', '没有 CI');
+  assert.deepEqual(checkCalls(f).map(c => [c[2], c[3], c.at(-1)]), ['https://github.com/acme/coda/pull/1', UI].flatMap(url => [['checks', url, 'no-thread'], ['view', url, 'no-thread']]), '每个成员两次 gh，不带会话');
+});
+
+test('自动签署的成员合并前再读一次 GitHub 检查：第二仓不是全部通过就当作没签、退回登记，首仓的合并与合并后流程保留；重新登记后出批准卡写明，用户批准照常合并', t => {
+  for (const [why, change, reason] of NOT_PASSED) {
+    const { f, b } = autoSigned(t);
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks');
+    f.run('hook-next');
+    f.run('hook-done', { RUNS: '[]' });
+    assert.equal(f.run('hook-next').outputs.route, 'merge');
+    Object.assign(f.files.prs[UI], change);
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'collect', why);
+    const l = f.ledger();
+    assert.deepEqual([l.state, l.members.map(m => m.status), l.members[1].intent, l.approvals.length], ['collecting', ['done', 'approved'], undefined, 1], why);
+    assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, why);
+    assert.ok(f.run('context').outputs.text.includes(`ui PR #7 的 GitHub 检查${reason}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`), why);
+    // 同一份凭据就能重新登记，不要求重跑门禁。
+    assert.equal(f.register(b.runId).route, 'sign', why);
+    f.sign({});
+    const again = f.run('sign-card', preauth()).outputs;
+    assert.equal(again.route, 'approve', why);
+    assert.ok(again.body.startsWith(`已预授权，但这次仍需你批准：ui PR #7 的 GitHub 检查${reason}。\n`), again.body);
+    const read = checkCalls(f).length;
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks', why);
+    assert.equal(checkCalls(f).length, read, '用户批准的签署不读');
+  }
+});
+
+// 只改脚本读检查的那些 gh 调用（带 20 秒时限的），别的照旧：body 是替换它的函数体，可用 spawnSync、bin、args、options。
+const patchReads = (f, body) => {
+  const path = join(f.root, 'patch.mjs');
+  writeFileSync(path, `import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const { spawnSync } = child;
+child.spawnSync = (bin, args, options) => { if (options?.timeout !== 20_000) return spawnSync(bin, args, options); ${body} };
+syncBuiltinESMExports();`);
+  return { NODE_OPTIONS: `--import=${path}` };
+};
+
+test('gh 卡住不返回：到调用时限就按读不到处理。签署前照常出批准卡写明超时，不再读后面的成员；合并前当作没签、退回登记', t => {
+  // 20 秒的调用时限在这里缩成 3 秒。
+  const quick = f => patchReads(f, 'return spawnSync(bin, args, { ...options, timeout: 3000 });');
+  const CODA = 'https://github.com/acme/coda/pull/1', reason = 'coda PR #1 的 GitHub 检查读不到：超时，gh 20 秒没有返回。';
+  for (const [checks, reads] of [['hang', ['checks']], ['view-hang', ['checks', 'view']]]) {
+    const { f, plain, card } = toSign(t);
+    f.files.prs[CODA].checks = checks;
+    assert.deepEqual(card({ ...preauth(), ...quick(f) }), { ...plain, body: `已预授权，但这次仍需你批准：${reason}\n${plain.body}` }, checks);
+    assert.deepEqual(checkCalls(f).map(c => [c[2], c[3]]), reads.map(read => [read, CODA]), checks);
+
+    const g = autoSigned(t).f;
+    g.files.prs[CODA].checks = checks;
+    assert.equal(g.run('merge', { RUN_ATTEMPT: '1', ...quick(g) }).outputs.route, 'collect', checks);
+    assert.deepEqual([g.ledger().state, g.ledger().approvals], ['collecting', []], checks);
+    assert.equal(g.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 0, checks);
+    assert.ok(g.run('context').outputs.text.includes(`${reason}本阶段是按预授权自动签署的，这次签署作废`), checks);
+  }
+});
+
+test('每次 gh 都慢但成功、成员又多：读检查累计超过 2 分钟就停，按读不到处理，后面的成员不再读；签署前出批准卡写明，按预授权签署时交回整理批准卡', t => {
+  const f = fixture(t), mounts = ['r1', 'r2', 'r3', 'r4', 'r5'];
+  f.discover(snapshot(...mounts.map(mount => member(mount, { head: sha('c') }))));
+  const all = [f.add(passed(ready('simple-0'))), ...mounts.map((mount, i) => f.add(passed(ready(`simple-${i + 1}`, { project: `p-${mount}`, repo: `github.com/acme/${mount}`, head: sha('c') }))))];
+  assert.equal(f.register(all.map(r => r.runId).join('\n')).route, 'sign');
+  const plain = f.sign({});
+  assert.equal(f.run('sign-card', preauth()).outputs.route, 'auto');
+  // 不真等：每次读把脚本的时钟拨快 18 秒，一个成员 36 秒，读完第 4 个是 144 秒。
+  const slow = { ...preauth(), ...patchReads(f, 'const { now } = Date; Date.now = () => now() + 18_000; return spawnSync(bin, args, options);') };
+  const reads = () => checkCalls(f).filter(c => c[2] === 'checks').map(c => c[3]), first = all.slice(0, 4).map(r => r.pr.url);
+  const before = f.ledger(), was = reads().length;
+  assert.equal(f.run('auto-approval', slow).outputs.route, 'sign');
+  assert.deepEqual(f.ledger(), before);
+  assert.deepEqual(reads().slice(was), first);
+  const shown = f.run('sign-card', slow).outputs, [notice, ...rest] = shown.body.split('\n');
+  assert.equal(shown.route, 'approve');
+  assert.match(notice, /^已预授权，但这次仍需你批准：GitHub 检查读不到：读得太慢，6 个成员只读了 4 个就花了 1[45]\d 秒。$/);
+  assert.equal(rest.join('\n'), plain.body);
+  assert.deepEqual(reads().slice(was), [...first, ...first]);
+});
+
+test('只有自动签署读 GitHub 检查：开关关着、授权无效、别的条件不满足都不多调 gh；用户批准的签署，检查失败也照常合并', t => {
+  for (const [why, env, options] of [['开关关着', {}], ['没答', preauth({}, { PREAUTH: '' })], ['没有评审通过的证据', preauth(), { ui: r => r }]]) {
+    const { f, card } = toSign(t, options);
+    for (const pr of Object.values(f.files.prs)) pr.checks = 'fail';
+    const before = f.calls().length;
+    assert.equal(card(env).route, 'approve', why);
+    assert.equal(f.run('auto-approval', env).outputs.route, 'sign', why);
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    assert.deepEqual(f.calls().slice(before).filter(c => c[0] === 'gh'), [], why);
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks', why);
+    assert.deepEqual(checkCalls(f), [], why);
+  }
 });
 
 test('预授权无效（没答、答了不预授权、答复人不是用户、没完成、轮次对不上或没记下）：照常出批准卡并说明，自动签署不写', t => {

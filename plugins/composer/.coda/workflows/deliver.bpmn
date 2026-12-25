@@ -77,6 +77,8 @@
 
 任何一条不满足，照常出批准卡等你，卡上会写明原因。
 
+项目规则里留给你批准时决定的事，预授权后不再问你。
+
 合并之后如果发现合并后流程的候选和签署时不一样，后续流程先不跑，出一张卡让你重新确认；那时合并已经完成，和你手动批准时一样。
 
 只对这一条需求、这一轮运行有效。运行中途失败又续跑的，这张卡不再生效（即使它重新出现），照常出批准卡。你之后在批准卡上点了「暂不合并」，这一轮就不再自动合并。不想预授权就点「不预授权」，或者不用管这张卡：到时候照常出批准卡。</documentation>
@@ -323,8 +325,8 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-card</script>
     </scriptTask>
     <sequenceFlow id="sign-card-route" sourceRef="sign-card" targetRef="card-gate" />
-    <!-- 本阶段总勾选项不超过 12 个直接放进单张批准卡；超过时先逐仓配置，最终卡展示冻结的清单，绝不截断、不默认取值。
-         预授权有效且条件都满足时不出卡：自动签署再判一次，写下签署去合并；这时不满足就回去重新整理批准卡。 -->
+    <!-- 预授权有效且条件都满足时不出卡（勾选项多少都一样，取默认勾选的）：自动签署再判一次，写下签署去合并；这时不满足就回去重新整理批准卡。
+         要人批准时，本阶段总勾选项不超过 12 个直接放进单张批准卡；超过时先逐仓配置，最终卡展示冻结的清单，绝不截断、不默认取值。 -->
     <exclusiveGateway id="card-gate" name="勾选项放得下一张卡吗" default="card-approve" />
     <sequenceFlow id="card-configure" sourceRef="card-gate" targetRef="configure-next"><conditionExpression xsi:type="tFormalExpression">=sign-card.route = "configure"</conditionExpression></sequenceFlow>
     <sequenceFlow id="card-auto" sourceRef="card-gate" targetRef="auto-approval"><conditionExpression xsi:type="tFormalExpression">=sign-card.route = "auto"</conditionExpression></sequenceFlow>

@@ -178,6 +178,7 @@ test('预授权合并：开关默认关；开了才并行出一张只有本人�
   assert.equal(nodes.preauthorization.assignee, 'user');
   assert.deepEqual(values(nodes, 'preauthorization').map(v => [v.$type, v.id ?? v.value, v.name]),
     [['coda:Fields', '="[]"', undefined], ['coda:Choice', 'authorize', '预授权'], ['coda:Choice', 'decline', '不预授权']]);
+  assert.ok(nodes.preauthorization.documentation[0].text.includes('\n\n任何一条不满足，照常出批准卡等你，卡上会写明原因。\n\n项目规则里留给你批准时决定的事，预授权后不再问你。\n\n'));
   assert.equal(boundary('preauthorization').eventDefinitions[0].errorRef, undefined);
   assert.equal(route(boundary('preauthorization').id), 'preauth-end');
   assert.equal(route('preauthorization'), 'preauth-end');

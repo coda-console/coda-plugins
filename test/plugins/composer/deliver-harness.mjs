@@ -28,7 +28,7 @@ export function ready(id, { source = 'simple', project = 'p-coda', repo = 'githu
 export const record = (memberReady, finishedAt = '2026-01-01T00:00:00.000Z') => ({ id: memberReady.runId, local: true, project: memberReady.projectId, plugin: memberReady.source === 'simple' ? 'review' : 'composer',
   workflow: memberReady.source === 'simple' ? 'simple' : 'develop', state: 'running', spec: { inputs: { delivery: RUN } },
   status: { state: 'running', current: [{ node: memberReady.source === 'simple' ? 'deliver' : 'delivery' }], tasks: [{ step: memberReady.source === 'simple' ? 'deliver' : 'delivery', state: 'open' }], jobs: [{ job: 'ready', state: 'succeeded', finishedAt, outputs: { memberReady: JSON.stringify(memberReady) } }] } });
-export const prOf = r => ({ state: 'OPEN', number: r.pr.number, url: r.pr.url, baseRefName: r.base, baseRefOid: r.checkedBase, headRefOid: r.head, mergeCommit: null, mergeable: 'MERGEABLE' });
+export const prOf = r => ({ state: 'OPEN', number: r.pr.number, url: r.pr.url, baseRefName: r.base, baseRefOid: r.checkedBase, headRefOid: r.head, mergeCommit: null, mergeable: 'MERGEABLE', statusCheckRollup: [{}] });
 export const joiner = (id, name, inputs) => ({ id, name, default: false, ...inputs ? { inputs } : {} });
 export const many = n => Array.from({ length: n }, (_, i) => joiner(`flow-${i}`, `流程 ${i}`, i === 0 ? [{ id: 'note', label: '说明' }] : undefined));
 
@@ -68,8 +68,20 @@ if (args[0] === 'pr' && args[1] === 'view') {
   if (args.length !== 5 || args[3] !== '--json') wrong();
   const unknown = args[4].split(',').find(field => !FIELDS.includes(field));
   if (unknown) { console.error('Unknown JSON field: "' + unknown + '"'); process.exit(1); }
+  if (prs[args[2]].checks === 'view-hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+  if (prs[args[2]].checks === 'view-down') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
   console.log(JSON.stringify(pick(prs[args[2]], args[4].split(','))));
   process.exit(0);
+}
+// 不带 --watch 的 gh pr checks：退出码与输出照真 gh。checks 没设是全部通过；down 是读不到，view-down 是检查读到了、再读 PR 读不到；hang、view-hang 是对应的那次卡住 10 秒（比用例里的调用时限长），之后照通过返回：没了调用时限，用例会报错而不是挂住。
+if (args[0] === 'pr' && args[1] === 'checks') {
+  if (args.length !== 3) wrong();
+  const { checks = 'pass' } = prs[args[2]];
+  if (checks === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+  if (checks === 'none') { console.error("no checks reported on the 'work' branch"); process.exit(1); }
+  if (checks === 'down') { console.error('HTTP 502: Bad Gateway'); process.exit(1); }
+  console.log('test\t' + checks + '\t1s\thttps://example.invalid');
+  process.exit({ fail: 1, pending: 8 }[checks] ?? 0);
 }
 if (args[0] === 'pr' && args[1] === 'merge') {
   const url = 'https://' + args[3] + '/pull/' + args[4], head = args[args.indexOf('--match-head-commit') + 1], pr = prs[url];

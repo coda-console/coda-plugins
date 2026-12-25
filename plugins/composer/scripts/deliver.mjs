@@ -8,6 +8,7 @@ import { closeFences, detailsBlock } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
 import { approvalPayload, canonical, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, mergedDrift, newLedger,
   parseRegistration, prDrift, PREAUTHORIZED, preauthorization, readyOf, reviewPassOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
+import { githubChecksProblem } from './github-checks.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -276,9 +277,17 @@ function memberBlocks({ name, ready }) {
     ready.reviewOverride && `${who} 评审要求修改，是主 Agent 带问题放行的`,
   ].filter(Boolean);
 }
+// 成员要合并的提交现在的 GitHub 检查为什么不算通过（判定同成员流程的「GitHub 检查」），通过是空串。只有自动签署读它：签署前、合并前各一次。
+const checksBlock = ({ name, ready }) => {
+  const problem = githubChecksProblem(ready.pr.url, ready.head);
+  return problem && `${name} PR #${ready.pr.number} 的 GitHub 检查${problem}`;
+};
+// 自动签署前逐个成员读检查，累计最多这么久（毫秒）：加上最后一个成员两次调用的最长时间（2 × 20 秒）是 160 秒，明显小于签署两步的时限 5 分钟。
+const CHECKS_LIMIT = 120_000;
 // 能不能按预授权自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，notice 是批准卡最上面的说明（没出过预授权卡为空）。
 // 用户在这一轮的批准卡上选过「暂不合并」（ledger.deferred，记着当时的轮次；没有轮次的一直算数）：这一轮里之后的签署都由用户批准，直到新一轮。
 // 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
+// 授权有效、其余条件都满足，才逐个成员读现在的 GitHub 检查；有一个不算通过、或累计读得太久，就不再读后面的，免得超过步骤时限。
 function autoSigning(ledger) {
   const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger)), acceptance = acceptanceSummary(ledger);
   const { picked, missing } = decodeAnswer(ledger, { options: Object.fromEntries(options.map(o => [o.id, o.default === true])) }, optionMap, inputMap);
@@ -288,11 +297,18 @@ function autoSigning(ledger) {
     held,
     ...pendingIn(ledger, stageOf(ledger)).flatMap(([member]) => memberBlocks(member)),
     acceptance?.allSkipped && '本轮设备验收全部跳过（0 端实测）',
-    tooMany(ledger, options) && '合并后流程的勾选项一张卡放不下，要逐页配置',
     missing.length && `默认勾选的合并后流程要填文字（${missing.join('、')}）`,
     ledger.constructed && !acceptance && '验收阶段或提交已变',
     ledger.state !== 'signing' && '台账不在签署阶段',
   ].filter(Boolean);
+  if (origin && !blocked.length) {
+    const members = pendingIn(ledger, stageOf(ledger)), started = Date.now();
+    for (const [read, [member]] of members.entries()) {
+      const spent = Date.now() - started;
+      const problem = spent > CHECKS_LIMIT ? `GitHub 检查读不到：读得太慢，${members.length} 个成员只读了 ${read} 个就花了 ${Math.round(spent / 1000)} 秒` : checksBlock(member);
+      if (problem) { blocked.push(problem); break; }
+    }
+  }
   const { PREAUTH_ATTEMPT, RUN_ATTEMPT } = env, resumed = PREAUTH_ATTEMPT && RUN_ATTEMPT && PREAUTH_ATTEMPT !== RUN_ATTEMPT;
   const notice = !offered ? '' : resumed ? '这次按没有预授权处理：这条交付中途失败后续跑过，预授权卡是续跑前发出的，不再有效；续跑之后的签署都由你批准。'
     : !origin ? `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
@@ -686,17 +702,17 @@ switch (action) {
     save(ledger);
     break;
   }
+  // 预授权有效且条件都满足时去自动签署（auto），不出卡，勾选项多少都一样；不满足就照常出卡，最上面写明原因（清单卡由 configure-next 写，先记在阶段上）。
   // 单张批准卡：本阶段总勾选项不超过 12 个就直接放进卡里；超过时先分页配置（每页最多 12 项），再在卡上展示冻结的清单。
-  // 预授权有效且条件都满足时去自动签署（auto），不出卡；不满足就照常出卡，最上面写明原因（清单卡由 configure-next 写，先记在阶段上）。
   case 'sign-card': {
     const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger));
     Object.assign(ledger, { optionMap, inputMap });
-    const many = tooMany(ledger, options), { origin, notice } = autoSigning(ledger);
+    const { origin, notice } = autoSigning(ledger), many = !origin && tooMany(ledger, options);
     if (many) Object.assign(stageEntry(ledger), { pages: {}, notice });
     save(ledger);
     output('body', withNotice(notice, cardBody(ledger)));
-    if (many) { output('options', '[]'); output('route', 'configure'); }
-    else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', origin ? 'auto' : 'approve'); }
+    if (origin || many) { output('options', '[]'); output('route', origin ? 'auto' : 'configure'); }
+    else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', 'approve'); }
     break;
   }
   // 自动签署：按这一刻的预授权再判一次，不满足就什么都不写、交回整理批准卡；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
@@ -801,11 +817,10 @@ switch (action) {
     const approval = member && ledger.state === 'approved' ? currentApproval(ledger, member.stage) : null;
     // 自动签署只在授权的那一轮有效：续跑后的新一轮（或读不到轮次）当作没签，不沿用它合并后面的仓。
     const stale = preauthorized(approval) && approval.origin.attempt !== env.RUN_ATTEMPT;
+    const unsigned = reason => { ledger.state = 'collecting'; tell(reason); output('route', abandonRound()); };
     if (!approval || stale) {
-      ledger.state = 'collecting';
-      tell(stale ? `本阶段是第 ${approval.origin.attempt} 轮按预授权自动签署的，现在是${env.RUN_ATTEMPT ? `第 ${env.RUN_ATTEMPT} 轮` : '读不到轮次的一轮'}，旧的预授权不再有效：请重新登记剩余成员并签署。`
+      unsigned(stale ? `本阶段是第 ${approval.origin.attempt} 轮按预授权自动签署的，现在是${env.RUN_ATTEMPT ? `第 ${env.RUN_ATTEMPT} 轮` : '读不到轮次的一轮'}，旧的预授权不再有效：请重新登记剩余成员并签署。`
         : '没有本阶段有效的签署：请重新登记成员并签署。');
-      output('route', abandonRound());
       break;
     }
     if (owed(ledger) >= 0 && owed(ledger) < member.stage) { output('route', 'release'); break; }
@@ -823,6 +838,9 @@ switch (action) {
     if (taken.length) stop(`PR ${ready.pr.url} 已被进行中的 pull-request 运行接管：${links(taken)}。先处理它（流程不会替你取消），再从这一步恢复。`);
     const drift = prDrift(pr, ready);
     if (drift.length || pr.mergeable === 'CONFLICTING') { recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 与签署的不符：${[...drift, pr.mergeable === 'CONFLICTING' ? '与目标分支冲突' : ''].filter(Boolean).join('；')}。`); break; }
+    // 自动签署没有人看着，签署后又可能等了前面的仓很久：合并前再读一次 GitHub 检查，不算通过就当作没签。用户批准的不读。
+    const unchecked = preauthorized(approval) && checksBlock(member);
+    if (unchecked) { unsigned(`${unchecked}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`); break; }
     Object.assign(member, { phase: 'merging', intent: { head: ready.head, at: now() } });
     save(ledger);
     const done = spawnSync('gh', ['pr', 'merge', '-R', ready.repo, String(ready.pr.number), `--${ready.method}`, '--match-head-commit', ready.head], { encoding: 'utf8', env: ownEnv() });
