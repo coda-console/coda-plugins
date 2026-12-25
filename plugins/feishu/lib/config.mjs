@@ -1,7 +1,9 @@
 // The plugin's settings as Coda hands them to its processes: `CODA_PLUGIN_SETTINGS` (JSON of the values) and
 // `CODA_PLUGIN_SECRETS` (JSON of the paths of the files the secrets are kept in, a table's by row and column). Whether this
 // machine keeps the space's Feishu logins (`feishu.host`), the account it routes to by default (`feishu.account`), and the
-// accounts (`feishu.accounts`, one row per alias) with the App Secret read from its file.
+// accounts (`feishu.accounts`, one row per alias) with the App Secret read from its file, the identity it runs as by default
+// (`identity`: the signed-in user, or the app itself, its bot, which needs no sign-in) and who is to own what the bot makes
+// (`ownerEmail`).
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -46,15 +48,16 @@ const fromEnv = name => {
 };
 const text = value => typeof value === 'string' ? value.trim() : '';
 
-// One row of `feishu.accounts`: its alias, App ID and Secret, site and scopes, and what keeps it from signing in (`problem`,
-// null when nothing does).
+// One row of `feishu.accounts`: its alias, App ID and Secret, site and scopes, its default identity (`user` unless `bot` is
+// written), its owner's email ('' for none), and what keeps it from being used at all (`problem`, null when nothing does).
 function account(alias, row, appSecret) {
   const appId = text(row?.appId);
   let where, problem = null;
   try { where = site(row?.baseUrl); } catch (error) { where = { baseUrl: text(row?.baseUrl), accountsBaseUrl: null }; problem = error.message; }
   if (!problem && !appId) problem = '缺少 App ID，请在插件设置里补齐';
   if (!problem && !appSecret) problem = '缺少 App Secret，请在插件设置里补齐';
-  return { alias, appId, appSecret, ...where, scopes: normalizeScopes(row?.scopes), problem };
+  return { alias, appId, appSecret, ...where, scopes: normalizeScopes(row?.scopes),
+    identity: row?.identity === 'bot' ? 'bot' : 'user', ownerEmail: text(row?.ownerEmail), problem };
 }
 
 // The settings as `settings` (values) give them, each account's App Secret as `secretOf(alias)` says (null for none).

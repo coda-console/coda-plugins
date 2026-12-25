@@ -1,7 +1,7 @@
 // The private socket of this machine's Feishu account service (lib/remote.mjs): `feishu-cli` (lib/cli-runner.mjs) asks it for a
-// lease of the account it routes to, `{ op: 'lease', account? }`, or for what `auth status` shows, `{ op: 'status', account? }`
-// (`account` left out when the directory says nothing of it, '' when it resolved `feishu.account` to none), so that nothing but
-// this process talks to the host. One JSON object a line each way. The socket is in a short directory of
+// lease of the account it routes to, `{ op: 'lease', account?, identity? }`, or for what `auth status` shows, `{ op: 'status',
+// account?, identity? }` (`account` left out when the directory says nothing of it, '' when it resolved `feishu.account` to none;
+// `identity` one of wire.mjs `IDENTITIES`, the account's default when left out), so that nothing but this process talks to the host. One JSON object a line each way. The socket is in a short directory of
 // its own (0700) under the system's temporary one (a state directory may be too long for a socket's path) and is 0600;
 // `ipc.json` in the state directory says where it is (0600, written whole at once). Nothing is printed of what passes.
 import { randomBytes } from 'node:crypto';
@@ -10,7 +10,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_LINE, said, toJSON } from './wire.mjs';
+import { IDENTITIES, MAX_LINE, said, toJSON } from './wire.mjs';
 
 export const ADDRESS = 'ipc.json';
 const DOWN = '这台机器的飞书插件没有运行：请在 Coda 的插件页确认飞书插件已启用';
@@ -18,7 +18,7 @@ const CUT = '这台机器的飞书插件中途断开了';
 const bad = () => said('请求不对', 'invalid_input');
 
 export class AccountIpcServer {
-  // `target`: what answers, `lease(account?)` and `status(account?)`.
+  // `target`: what answers, `lease(account?, identity)` and `status(account?, identity)`.
   constructor(stateDir, target) { this.stateDir = stateDir; this.target = target; this.connections = new Set(); }
   get address() { return join(this.stateDir, ADDRESS); }
   async start() {
@@ -70,10 +70,10 @@ export class AccountIpcServer {
     try {
       let request;
       try { request = JSON.parse(line); } catch { throw bad(); }
-      const { op, account } = request ?? {};
-      if (account !== undefined && typeof account !== 'string') throw bad();
-      if (op === 'lease') return { result: await this.target.lease(account) };
-      if (op === 'status') return { result: await this.target.status(account) };
+      const { op, account, identity = 'default' } = request ?? {};
+      if ((account !== undefined && typeof account !== 'string') || !IDENTITIES.includes(identity)) throw bad();
+      if (op === 'lease') return { result: await this.target.lease(account, identity) };
+      if (op === 'status') return { result: await this.target.status(account, identity) };
       throw bad();
     } catch (error) {
       return { error: error?.safe ? toJSON(error) : { code: 'internal', message: '飞书账号服务出错' } };

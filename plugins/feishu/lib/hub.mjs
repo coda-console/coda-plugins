@@ -1,6 +1,6 @@
 // The host of the space's Feishu logins (`feishu.host`): this machine keeps each account's refresh_token (lib/store.mjs) and
 // gives the rest of the space, and its own `feishu-cli`, short leases: a user_access_token valid for more than five minutes with
-// the account's App ID, App Secret and site. A lease leaves through the stream `lease` of the account's `feishu/account@1` record
+// the account's App ID, App Secret and site, or, for the app itself (the bot), these alone, with no sign-in needed. A lease leaves through the stream `lease` of the account's `feishu/account@1` record
 // alone, one request and one answer, never cached (`Cache-Control: no-store`), never through a call, a query or a record; here
 // it is handed straight to the local socket (lib/remote.mjs). One `TokenRefresher` serves both, so that an account's
 // refresh_token, which Feishu rotates, is never renewed twice at once. A renewal that renews the login or finds it no longer
@@ -15,7 +15,7 @@ import { aliasOfKey, configOf } from './config.mjs';
 import { FeishuAuthError, TokenRefresher } from './oauth.mjs';
 import { accountRecord, resourceRecord } from './records.mjs';
 import { StoreError } from './store.mjs';
-import { KIND, MAX_BODY, PLUGIN, said, toJSON } from './wire.mjs';
+import { IDENTITIES, KIND, MAX_BODY, PLUGIN, said, toJSON } from './wire.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/read-secrets.mjs', import.meta.url));
 const RESOURCE = 'coda/resource@1';
@@ -99,27 +99,34 @@ export class FeishuHub {
       for (const [kind, recordOf] of [[KIND, accountRecord], [RESOURCE, resourceRecord]]) {
         const account = this.isHost && this.#account(alias);
         if (!account) return;
-        const { key, spec } = recordOf(account, this.coda.plugin.state, this.now());
-        await this.coda.put({ kind, key }, { spec });
+        const { key, ...record } = recordOf(account, this.coda.plugin.state, this.now());
+        await this.coda.put({ kind, key }, record);
       }
     } catch { console.error('feishu：没能更新飞书账号记录'); }
   }
-  // A lease of the account: `{ account, accessToken, expiresAt, baseUrl, appId, appSecret, userName, host }`, its token renewed
-  // first when it has five minutes or less left. Fails as `said`, with no token or secret in its words.
-  async lease(alias) {
+  // A lease of the account for `identity` (wire.mjs `IDENTITIES`): for its user `{ account, identity: 'user', accessToken,
+  // expiresAt, baseUrl, appId, appSecret, userName, host }`, its token renewed first when it has five minutes or less left; for
+  // its bot `{ account, identity: 'bot', baseUrl, appId, appSecret, ownerEmail, userName: '', host }`, whether anyone signed in or
+  // not. A user asked for is never answered with the bot. With no `identity` (an older version asks, which takes only a user's),
+  // an account whose default is the bot is refused. Fails as `said`, with no token or secret in its words.
+  async lease(alias, identity) {
     await this.loading;
     if (!this.isHost) throw said(NOT_HOSTED, 'not_host', 403);
     const account = this.#account(alias);
     if (!account) throw said(`托管机的插件设置里没有飞书账号「${alias}」`, 'no_account', 404);
     if (this.secretsFailed) throw said('托管机读不了飞书账号的 App Secret，稍后再试', 'secrets_unreadable', 503);
     if (account.problem) throw said(`飞书账号「${alias}」配置不完整：${account.problem}`, 'not_configured', 409);
+    if (identity === undefined && account.identity === 'bot')
+      throw said(`飞书账号「${alias}」默认用机器人身份，发起请求的这台机器的飞书插件版本较旧，还不支持：请更新这台机器的飞书插件`, 'update_needed', 409);
+    const app = { baseUrl: account.baseUrl, appId: account.appId, appSecret: account.appSecret };
+    if (identity === 'bot' || (identity === 'default' && account.identity === 'bot'))
+      return { account: alias, identity: 'bot', ...app, ownerEmail: account.ownerEmail, userName: '', host: await this.#host(alias) };
     let login;
     try { login = await this.refresher.ensureValidToken(account); } catch (error) {
       if (error?.code === 'needs_sign_in') await this.#republish(alias);
       throw failure(error, alias);
     }
-    return { account: alias, accessToken: login.accessToken, expiresAt: login.expiresAt, baseUrl: account.baseUrl, appId: account.appId,
-      appSecret: account.appSecret, userName: login.user?.name || login.user?.enName || '', host: await this.#host(alias) };
+    return { account: alias, identity: 'user', accessToken: login.accessToken, expiresAt: login.expiresAt, ...app, userName: login.user?.name || login.user?.enName || '', host: await this.#host(alias) };
   }
 }
 
@@ -137,8 +144,8 @@ async function body(request) {
 
 // The stream `lease` of `feishu/account@1`, which the manifest declares on every machine: registered once, for as long as the
 // module lives, it answers for `current()` only while that is the host. Only this plugin's own other half is answered: the
-// Feishu plugin of a backend of the space (a machine named, no client, no friend). The request is `{ account?, forceRefresh? }`:
-// the account is the one of the record whose stream was opened (its key), and one named otherwise is refused; `forceRefresh`
+// Feishu plugin of a backend of the space (a machine named, no client, no friend). The request is `{ account?, identity?,
+// forceRefresh? }`: the account is the one of the record whose stream was opened (its key), and one named otherwise is refused; `forceRefresh`
 // never renews a token with more than five minutes left, so that no one can spend the refresh_token at will.
 export async function serveLease(coda, current) {
   return coda.stream(KIND, 'lease', async (request, ctx) => {
@@ -151,12 +158,13 @@ export async function serveLease(coda, current) {
     if (text === null) return refuse(said(`请求超过 ${MAX_BODY} 字节`, 'too_large', 413));
     let input;
     try { input = JSON.parse(text); } catch { return refuse(said('请求不是 JSON', 'invalid_input')); }
-    const { account, forceRefresh } = input && typeof input === 'object' && !Array.isArray(input) ? input : { account: null };
-    if ((account !== undefined && (typeof account !== 'string' || !account || account.length > 256)) || (forceRefresh !== undefined && typeof forceRefresh !== 'boolean'))
-      return refuse(said('请求的参数不对：要 { account?, forceRefresh? }', 'invalid_input'));
+    const { account, identity, forceRefresh } = input && typeof input === 'object' && !Array.isArray(input) ? input : { account: null };
+    if ((account !== undefined && (typeof account !== 'string' || !account || account.length > 256)) || (identity !== undefined && !IDENTITIES.includes(identity))
+      || (forceRefresh !== undefined && typeof forceRefresh !== 'boolean'))
+      return refuse(said('请求的参数不对：要 { account?, identity?, forceRefresh? }', 'invalid_input'));
     const alias = hub.aliasOf(ctx?.record?.key);
     if (alias === null) return refuse(said('托管机的插件设置里已没有这条记录的飞书账号', 'no_account', 404));
     if (account !== undefined && account !== alias) return refuse(said('请求的飞书账号与所开记录的账号不符', 'account_mismatch', 403));
-    try { return reply(200, await hub.lease(alias)); } catch (error) { return refuse(failure(error, alias)); }
+    try { return reply(200, await hub.lease(alias, identity)); } catch (error) { return refuse(failure(error, alias)); }
   });
 }

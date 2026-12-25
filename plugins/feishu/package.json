@@ -2,8 +2,8 @@
   "name": "@coda-console/feishu",
   "id": "feishu",
   "displayName": "飞书",
-  "description": "以飞书 / Lark 用户身份登录自建应用，空间里一台常驻机器托管登录凭据并自动续期",
-  "version": "0.2.1",
+  "description": "以飞书 / Lark 用户或自建应用机器人的身份使用飞书，空间里一台常驻机器托管凭据并自动续期",
+  "version": "0.3.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -68,7 +68,26 @@
               "scopes": {
                 "type": "string",
                 "title": "权限",
-                "description": "要申请的用户权限，空格或逗号分隔，须先在开放平台为应用开通。留空申请内置的推荐权限（通讯录基本信息、云文档、云空间、知识库、电子表格、多维表格、消息与群、日历、任务），应用只开通了其中一部分时请在这里按已开通的填写；只填 auth:user.id:read 即最小登录。总会补上 auth:user.id:read 与 offline_access。"
+                "description": "要申请的用户权限，空格或逗号分隔，须先在开放平台为应用开通。留空申请内置的推荐权限（通讯录基本信息、云文档、云空间、知识库、电子表格、多维表格、消息与群、日历、任务），应用只开通了其中一部分时请在这里按已开通的填写；只填 auth:user.id:read 即最小登录。总会补上 auth:user.id:read 与 offline_access。机器人身份不看这一项，它的权限在开放平台的应用身份权限里开通。"
+              },
+              "identity": {
+                "type": "string",
+                "title": "默认身份",
+                "enum": [
+                  "user",
+                  "bot"
+                ],
+                "enumItemLabels": [
+                  "用户",
+                  "机器人"
+                ],
+                "default": "user",
+                "description": "feishu-cli 默认以谁的身份运行。用户：登录的那个人，须先在「资源」页登录。机器人：应用自己，填好 App ID 与 App Secret 就能用，不用登录。单次切换用命令的 --as 或环境变量 CODA_FEISHU_IDENTITY（user 或 bot）。"
+              },
+              "ownerEmail": {
+                "type": "string",
+                "title": "文档所有者邮箱",
+                "description": "可选。机器人建的文档归应用所有，你默认可能打不开；填了你的飞书邮箱，Agent 用机器人身份建完文档会给它完全访问权限。"
               }
             },
             "required": [
@@ -94,7 +113,7 @@
       {
         "name": "feishu/account@1",
         "title": "飞书账号",
-        "description": "空间里托管飞书登录的机器（feishu.host）上的一个飞书 / Lark 账号，每个账号别名一条：别的机器上的飞书插件经流 lease 向它领取短期用户凭据。记录只有别名、App ID、站点、能否使用、登录用户名、登录实例标识与 App Secret 版本指纹，不含任何令牌或 App Secret。",
+        "description": "空间里托管飞书登录的机器（feishu.host）上的一个飞书 / Lark 账号，每个账号别名一条：别的机器上的飞书插件经流 lease 向它领取短期用户凭据或应用（机器人）凭据。记录只有别名、App ID、站点、能否使用、登录用户名、登录实例标识与 App Secret 版本指纹，不含任何令牌或 App Secret。",
         "spec": {
           "type": "object",
           "properties": {
@@ -123,12 +142,12 @@
                 "unconfigured"
               ],
               "title": "状态",
-              "description": "ready：已登录可用；signed_out：未登录；needs_sign_in：登录已失效须重新登录；unconfigured：设置不完整。"
+              "description": "能不能按用户身份领取。默认用机器人身份的账号，配置完整时一律写 signed_out，免得旧版插件自动选中它；它带标签 identity: bot，标签 user 是用户真正的登录状态。ready：已登录可用；signed_out：未登录；needs_sign_in：登录已失效须重新登录；unconfigured：设置不完整。"
             },
             "userName": {
               "type": "string",
               "title": "登录用户",
-              "description": "登录的飞书用户名，不知道时为空。"
+              "description": "登录的飞书用户名，不知道时为空；默认用机器人身份的账号写「机器人（应用身份，需飞书插件 0.3.0 或更高）」。"
             },
             "sessionVersion": {
               "type": "string",
@@ -138,7 +157,7 @@
             "secretVersion": {
               "type": "string",
               "title": "App Secret 版本",
-              "description": "由别名、App ID 与 App Secret 算出的 12 位十六进制摘要（不是凭据，推不出 App Secret），App Secret 轮换就换；没有 App Secret 时为空。"
+              "description": "由别名、App ID 与 App Secret 算出的 12 位十六进制摘要（不是凭据，推不出 App Secret），App Secret 轮换或默认身份改了就换；没有 App Secret 时为空。"
             },
             "usableUntil": {
               "type": "number",
@@ -174,7 +193,7 @@
         "operations": {},
         "streams": {
           "lease": {
-            "description": "一次性请求：请求体是至多 16 KiB 的 JSON { account, forceRefresh? }，回答 { account, accessToken, expiresAt, baseUrl, appId, appSecret, userName, host }：访问令牌剩余不足 5 分钟时先续期（forceRefresh 也不会让更新的令牌再续期）。回答带 Cache-Control: no-store；失败是 { error: { code, message } }，不含令牌或密钥。只有托管机回答，只收飞书插件自己的来访。",
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON { account, identity?, forceRefresh? }，identity 是 default（账号的默认身份）、user 或 bot。用户身份回答 { account, identity: \"user\", accessToken, expiresAt, baseUrl, appId, appSecret, userName, host }：访问令牌剩余不足 5 分钟时先续期（forceRefresh 也不会让更新的令牌再续期）。机器人身份回答 { account, identity: \"bot\", baseUrl, appId, appSecret, ownerEmail, userName, host }，不要求登录，也不带访问令牌。不写 identity 的是只认用户身份的旧版插件：账号默认用机器人身份时拒绝并提示更新。回答带 Cache-Control: no-store；失败是 { error: { code, message } }，不含令牌或密钥。只有托管机回答，只收飞书插件自己的来访。",
             "shape": "write",
             "input": {
               "type": "object"
@@ -183,7 +202,7 @@
         },
         "permissions": {
           "lease": {
-            "title": "向空间里托管飞书登录的机器领取账号的短期用户凭据",
+            "title": "向空间里托管飞书登录的机器领取账号的短期用户凭据或应用凭据",
             "streams": [
               "lease"
             ]
