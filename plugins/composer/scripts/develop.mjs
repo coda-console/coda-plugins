@@ -279,9 +279,10 @@ const pushBranch = (commit, from) => {
   return false;
 };
 // 不经块、由流程直接推到需求分支的提交，PR 汇总里单独列出（块列表里去掉它们）：只数 first-parent，合并进来的目标分支提交不算。
-const pushed = (from, to, why) => {
+// clean：流程自己做的干净合并，没有执行者写的内容（解冲突的没有它），reviewPass 只放过这种。
+const pushed = (from, to, why, clean) => {
   const lines = git('log', '--first-parent', '--reverse', '--format=%H%x09%s', `${from}..${to}`).split('\n').filter(Boolean);
-  state.pushed = [...state.pushed ?? [], ...lines.map(line => { const [commit, subject] = line.split('\t'); return { commit, subject, why }; })];
+  state.pushed = [...state.pushed ?? [], ...lines.map(line => { const [commit, subject] = line.split('\t'); return { commit, subject, why, ...clean && { clean } }; })];
 };
 // 跟上目标分支有冲突时交开工执行者：只合并不变基（同 piece.mjs 的 syncText）。
 const mergeText = ({ base, files }) => `把目标分支 ${state.base} 合并进需求分支 ${state.branch}，让需求分支跟上它，只做这件事。当前分支是需求分支 head，目标分支固定在提交 ${base}。
@@ -346,6 +347,15 @@ function reviewOverride() {
   const entries = overrideEntries();
   if (cleanPass() || !entries.length) return null;
   return { by: 'agent', reason: entries.map(e => `${entryLabel(e)}：\n${closeFences(e.reason)}`).join('\n'), openFindings: entries.flatMap(e => e.openFindings) };
+}
+// memberReady 的可选字段 reviewPass { head, kind }：交出的这个 head 有干净的评审，拿不出就没有这个字段。
+// - overall：当前 head 上整体评审评完、本身就没报必须修（cleanPass），且这次提交验收该评的评完了；
+// - piece：这次按规则不用整体评审（overallDue 为 false）、也没做过，唯一那一块评审干净（回执的 clean），
+//   需求分支上除了它只有流程自己干净合并目标分支的提交（solePiece，开 PR 时认出）。
+function reviewPass() {
+  const kind = cleanPass() && (state.outcome?.report || state.overallDue === false) ? 'overall'
+    : state.overallDue === false && !state.overall && state.pieceResults?.[state.solePiece]?.clean ? 'piece' : '';
+  return kind ? { head: state.head, kind } : null;
 }
 // 每块的退回轮数与理由写在 reason 里（entryLabel），交付的批准卡按成员原样列出。
 // 汇总与批准卡最上面的醒目一段：用户在卡上先读到主 Agent 的意见（原样保留段落、换行与编号，不压成一行），冗长的未关闭必须修与块放行记录收进默认收起的顶层 <details>（details.mjs）。
@@ -450,7 +460,7 @@ switch (action) {
     let open = [];
     try { open = compact(JSON.parse(env.PIECE_OPEN || '[]')); } catch { open = []; }
     const overridden = env.PIECE_OVERRIDDEN === 'true', reason = (env.PIECE_REASON ?? '').trim();
-    (state.pieceResults ??= {})[env.PIECE_RUN] = { commit: env.COMMIT, title: env.TITLE, overridden, reason, open, returns: Number(env.PIECE_RETURNS) || 0, note: env.PIECE_NOTE };
+    (state.pieceResults ??= {})[env.PIECE_RUN] = { commit: env.COMMIT, title: env.TITLE, ...env.PIECE_CLEAN === 'true' && { clean: true }, overridden, reason, open, returns: Number(env.PIECE_RETURNS) || 0, note: env.PIECE_NOTE };
     back(`块「${env.TITLE}」已合进需求分支 ${state.branch}：提交 ${env.COMMIT}，运行 coda://workflow-runs/${env.PIECE_RUN}。${overridden
       ? `\n这一块带着 ${open.length} 条未关闭的必须修合入（你写的放行理由：${flat(reason)}）：会写进最终汇总与合并批准卡，不会自动合并，由用户最终确认；填了整体评审者的不会因为只合进这一块而跳过整体评审。` : ''}`);
     break;
@@ -497,6 +507,9 @@ switch (action) {
     // 块的合入结果只认合入提交还在需求分支上（目标分支提交..head 之间）的：跟上目标分支的块（合并提交没有 trailer）也按提交认。
     const live = new Set(git('rev-list', `${base}..${state.head}`).split('\n').filter(Boolean));
     state.livePieces = Object.keys(state.pieceResults ?? {}).filter(run => live.has(state.pieceResults[run].commit));
+    // 除了流程自己干净合并目标分支的提交，需求分支上只有一个提交、它就是某一块落下的：记下那一块。多出别的提交（别人推的、执行者解冲突的、跟上目标分支的块的）就没有。
+    const cleanSyncs = new Set((state.pushed ?? []).filter(p => p.clean).map(p => p.commit)), rest = [...live].filter(commit => !cleanSyncs.has(commit));
+    state.solePiece = rest.length === 1 ? state.livePieces.find(run => state.pieceResults[run].commit === rest[0]) : undefined;
     // 没正常结束的跟上目标分支的块：需求分支从派它之前的 head 推进了，推进来的 first-parent 提交里没法归到别处的，就是它没回执的合入。
     const receipted = new Set(Object.values(state.pieceResults ?? {}).map(p => p.commit)), flowPushed = new Set((state.pushed ?? []).map(p => p.commit));
     state.syncUnreceipted = [...new Set((state.lostSyncs ?? []).filter(({ before }) => before && before !== state.head && ancestor(before, state.head))
@@ -578,14 +591,16 @@ switch (action) {
       delete state.leadSnapshot;
       delete state.leadEscalation;
     }
-    save();
     // 监督开发：这次运行还没评过时评（只合进了一块、它评成过且没有块带问题放行才跳过）；评过了，但那次评审有没关的必须修或在它上面带问题放行过、
     // 而 head 已经变了，也在新 head 上重评，不把旧结论与旧理由带过来。契约模式按 head 评。
     // 版本作废时留下的待复核必须修（pendingMust）、没收到合入回执的块：当前 head 上还没评过就要评。
     const stale = state.overall && state.overall.head !== state.head && (openMust(state.overall).length > 0 || staleOverride);
     const unvetted = state.overall?.head !== state.head && (Boolean(state.pendingMust) || unreceipted().length > 0);
-    output('review', String(!direct && env.REVIEWER === 'true' && (state.again || unvetted || (contracted ? state.overall?.head !== state.head
-      : state.overall ? stale : !(state.landed.length === 1 && piecesReviewed() && !pieceOverrides().length)))));
+    // 该不该评记下来（没填整体评审者、直审也记）：交出 reviewPass 时看它。
+    state.overallDue = Boolean(state.again || unvetted || (contracted ? state.overall?.head !== state.head
+      : state.overall ? stale : !(state.landed.length === 1 && piecesReviewed() && !pieceOverrides().length)));
+    save();
+    output('review', String(!direct && env.REVIEWER === 'true' && state.overallDue));
     output('evidence', `项目检查：\n${checksText(state.checks, state.head)}`);
     // 交给整体评审者的交付说明：还在需求分支上的块按合入先后，每段以序号、合入提交的短提交号和块运行开头（不截），再是块名与说明，绑定这次评的需求分支 head；
     // 超出入参预算时按块截断（shared.mjs）。
@@ -854,6 +869,8 @@ switch (action) {
     // 这一版带问题放行：附上放行记录（可选字段，v1 其余字段不变），交付在批准卡上写明、纳入签署内容。
     const override = reviewOverride();
     if (override) ready.reviewOverride = override;
+    const pass = reviewPass();
+    if (pass) ready.reviewPass = pass;
     state.attempt = attempt;
     state.ready = ready;
     save();
@@ -1037,7 +1054,7 @@ switch (action) {
       if (merge.status === 0) {
         const commit = git('commit-tree', tree, '-p', head, '-p', base, '-m', `合并 ${state.base} 到 ${state.branch}`);
         if (direct) { state.sources[commit] = { cleanSync: true }; save(); }
-        if (pushBranch(commit, head)) pushed(head, commit, `跟上 ${state.base}`);
+        if (pushBranch(commit, head)) pushed(head, commit, `跟上 ${state.base}`, true);
         else route = 'progress';
       } else {
         state.sync = { base, head, files: [...new Set(files.filter(Boolean))] };

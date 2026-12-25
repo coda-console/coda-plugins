@@ -183,7 +183,7 @@
     <sequenceFlow id="swap-report" sourceRef="swap" targetRef="gate" />
     <scriptTask id="land" name="试合并并合进需求分支" scriptFormat="bash" coda:timeout="10" coda:retry="3">
       <extensionElements>
-        <coda:output name="route" /><coda:output name="commit" /><coda:output name="reviewed" /><coda:output name="by" /><coda:output name="source" />
+        <coda:output name="route" /><coda:output name="commit" /><coda:output name="reviewed" /><coda:output name="clean" /><coda:output name="by" /><coda:output name="source" />
         <coda:output name="overridden" /><coda:output name="overrideReason" /><coda:output name="open" /><coda:output name="returns" /><coda:output name="note" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/piece.mjs" land</script>
@@ -195,7 +195,7 @@
     <sequenceFlow id="land-done" sourceRef="after-land" targetRef="landed" />
     <endEvent id="landed" name="已合进需求分支" coda:notify="true">
       <extensionElements>
-        <coda:output name="commit" value="=land.commit" /><coda:output name="run" value="=run.id" /><coda:output name="reviewed" value="=land.reviewed" /><coda:output name="by" value="=land.by" />
+        <coda:output name="commit" value="=land.commit" /><coda:output name="run" value="=run.id" /><coda:output name="reviewed" value="=land.reviewed" /><coda:output name="clean" value="=land.clean" /><coda:output name="by" value="=land.by" />
         <coda:output name="source" value='=if inputs.leadDirectReview then land.source else ""' />
         <coda:output name="overridden" value="=land.overridden" /><coda:output name="overrideReason" value="=land.overrideReason" />
         <coda:output name="open" value="=land.open" /><coda:output name="returns" value="=land.returns" /><coda:output name="note" value="=land.note" />

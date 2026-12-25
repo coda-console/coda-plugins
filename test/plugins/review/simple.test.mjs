@@ -638,6 +638,30 @@ test('交付：带问题放行的版本把放行记录交给交付，理由里�
   assert.equal(override('结论\n```js\nfoo()').reason, '结论\n```js\nfoo()\n```');
 });
 
+test('memberReady 的 reviewPass：交出的提交上评审通过才有；没评、「不改，带问题放行」、评的是别的提交、推了新提交、还有未关闭的必须修都没有', t => {
+  const f = fixture(t), { head, env } = gated(f);
+  const pass = () => JSON.parse(f.run('ready', READY(env)).memberReady).reviewPass;
+  const review = (decision, at, open = []) => f.run('reviewed', { REVIEW: JSON.stringify({ decision, head: at, line: '评审', report: '原文', open: JSON.stringify(open) }) });
+  for (const decision of ['APPROVE', 'COMMENT']) { review(decision, head); assert.deepEqual(pass(), { head, kind: 'simple' }, decision); }
+  assert.deepEqual([f.state().review.decision, f.state().review.head], ['COMMENT', head]);
+  review('APPROVE', 'a'.repeat(40)); assert.equal(pass(), undefined, '评的不是交出的提交');
+  review('COMMENT', head, [{ id: 'abc-1', level: 'must', title: '上一轮带过来的' }]); assert.equal(pass(), undefined, '还有未关闭的必须修');
+  // 要求修改后放行：记录也是 reviewed: true，但不是评审通过。
+  review('REQUEST_CHANGES', head, [{ id: 'abc-1', level: 'must', title: '漏了空值' }]);
+  assert.equal(f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '只影响少见路径' }) }).route, 'pr');
+  assert.equal(f.state().reviewed, true);
+  assert.equal(pass(), undefined, '带问题放行');
+  review('REQUEST_CHANGES', head); f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '只影响少见路径' }) });
+  assert.equal(pass(), undefined, '没列出条目也只认评审结论');
+  // 评完又推了提交：记录清掉，重新评审通过才又有。
+  review('APPROVE', head);
+  const second = f.commit('two', '又改了');
+  f.run('push', env); f.run('pr', { ...env, DEVICES: 'false' });
+  assert.equal(f.state().review, undefined);
+  assert.equal(pass(), undefined, '新提交还没评');
+  review('APPROVE', second); assert.deepEqual(pass(), { head: second, kind: 'simple' });
+});
+
 test('交付的门禁前记下目标分支与提交，门禁后版本没变才交出 memberReady，PR 没有别的运行跟着；它不合并', t => {
   const f = fixture(t), { head, env, base } = gated(f);
   assert.deepEqual(f.state().gate, { baseRefName: 'main', baseRefOid: base, headRefOid: head });

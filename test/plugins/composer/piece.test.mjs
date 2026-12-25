@@ -230,14 +230,14 @@ test('删临时分支失败：合入提交已推进需求分支，这一步仍�
   assert.equal(f.remote(TEMP), f.state().executor.head, '临时分支还在');
   // 合入结果在推进需求分支前就记下了；再跑 land 时即使状态又变了（比如评审账本、退回次数），认出已合入的提交就原样交出记下的结果。
   const landedResult = f.state().landedResult;
-  assert.deepEqual({ ...landedResult, commit: undefined }, { commit: undefined, reviewed: false, by: 'agent', overridden: false, overrideReason: '', returns: 0, note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange', open: [] });
+  assert.deepEqual({ ...landedResult, commit: undefined }, { commit: undefined, reviewed: false, clean: false, by: 'agent', overridden: false, overrideReason: '', returns: 0, note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange', open: [] });
   assert.equal(landedResult.commit, f.landedCommits()[0]);
   const state = f.state();
   writeFileSync(join(f.env.CODA_ARTIFACTS, 'piece.json'), JSON.stringify({ ...state, returns: 7, overrideReason: '后来的理由',
     findings: [{ id: '#1', level: 'must', title: '后来才评出来的', location: 'x', detail: '', status: 'open' }], outcome: { head: state.executor.head, report: 'r' } }));
   rmSync(hook);
   const replay = f.run('land').outputs;
-  assert.deepEqual(replay, { route: 'landed', commit: landedResult.commit, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange' });
+  assert.deepEqual(replay, { route: 'landed', commit: landedResult.commit, reviewed: 'false', clean: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nchange' });
   assert.equal(f.landedCommits().length, 1, '不合入第二次');
   assert.equal(f.remote(TEMP), '', '这次删掉了临时分支');
 });
@@ -306,7 +306,7 @@ test('跟上目标分支的块：执行者收到合并 origin/<base> 的说明�
   const head = f.state().executor.head;
   assert.equal(f.git('rev-parse', `${head}^@`).split('\n').length, 2, '执行者交的是合并提交');
   f.delivered();
-  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nmerged main' });
+  assert.deepEqual(f.run('land').outputs, { route: 'landed', commit: head, reviewed: 'false', clean: 'false', by: 'agent', overridden: 'false', overrideReason: '', open: '[]', returns: '0', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nmerged main' });
   assert.equal(f.remote(BRANCH), head, '需求分支快进到这个合并提交');
   f.git('merge-base', '--is-ancestor', main, f.remote(BRANCH));
   assert.equal(f.remote(TEMP), '');
@@ -567,10 +567,10 @@ test('块的流程定义：输入、回路、审查卡答复、结束输出与�
   assert.equal(route('after-land', { land: { route: 'sync' } }), 'revise', '冲突交回同一个执行会话');
   assert.equal(route('after-land', { land: { route: 'landed' } }), 'landed');
   for (const id of ['landed', 'abandoned']) assert.equal(nodes[id].notify, 'true', `${id} 结果回发起会话`);
-  assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['by', '=land.by'],
+  assert.deepEqual(values(nodes.landed).map(v => [v.name, v.value]), [['commit', '=land.commit'], ['run', '=run.id'], ['reviewed', '=land.reviewed'], ['clean', '=land.clean'], ['by', '=land.by'],
     ['source', '=if inputs.leadDirectReview then land.source else ""'], ['overridden', '=land.overridden'], ['overrideReason', '=land.overrideReason'],
     ['open', '=land.open'], ['returns', '=land.returns'], ['note', '=land.note']]);
-  assert.deepEqual(values(nodes.land).map(v => v.name), ['route', 'commit', 'reviewed', 'by', 'source', 'overridden', 'overrideReason', 'open', 'returns', 'note']);
+  assert.deepEqual(values(nodes.land).map(v => v.name), ['route', 'commit', 'reviewed', 'clean', 'by', 'source', 'overridden', 'overrideReason', 'open', 'returns', 'note']);
   assert.equal(next('abandon'), 'abandoned');
   // 放弃以出错结束：运行失败，原因就是这个结束事件的名字，callActivity 调它的流程由出错边界接住、拿到原因。
   assert.deepEqual(nodes.abandoned.eventDefinitions.map(e => e.$type), ['bpmn:ErrorEventDefinition']);
@@ -972,6 +972,54 @@ test('合进需求分支时输出 reviewed：最后一次交付有评成的评�
   assert.equal(landed(f => { f.run('reviewed', verdict([MUST])); f.decide('revise', '修 #1'); f.task('one', 'fixed'); f.run('revise'); f.run('gate'); f.run('gate-failed'); }), 'false', '评过的是之前的交付');
 });
 
+test('合进需求分支时输出 clean：评成了，必须修本来就没有或由评审者关掉才是 true；没评成、带着未关闭的、靠「不改」关掉的都是 false', t => {
+  const landed = (setup, note) => { const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered(); setup(f); f.decide('land', note); return f.run('land').outputs.clean; };
+  const fix = (f, note, status) => { f.run('reviewed', verdict([MUST])); f.decide('revise', note); f.task('one', 'fixed'); f.run('revise'); f.delivered();
+    f.run('reviewed', verdict([], { RESOLUTIONS: JSON.stringify(status ? [{ id: '#1', status, reason: '理由' }] : []) })); };
+  assert.equal(landed(f => f.run('reviewed', verdict([NIT]))), 'true');
+  for (const status of ['resolved', 'withdrawn']) assert.equal(landed(f => fix(f, '修 #1', status)), 'true', status);
+  assert.equal(landed(() => {}), 'false', '没评审');
+  assert.equal(landed(f => f.run('reviewed', verdict([], { DECISION: 'INCOMPLETE', LINE: '评审没有完成' }))), 'false', '没评成');
+  assert.equal(landed(f => fix(f, '修 #1', 'upheld'), '先放行'), 'false', '带问题放行');
+  assert.equal(landed(f => fix(f, '#1 不改：上游已挡住')), 'false', '主 Agent 关掉的，评审者没确认');
+});
+
+test('clean 绑定评审时的需求分支：评审后回退过，合入会带进没评过的内容，照常合入但 clean 为 false；只向前推进仍为 true', t => {
+  const resolved = verdict([], { RESOLUTIONS: JSON.stringify([{ id: '#1', status: 'resolved' }]) });
+  const revert = (f, to) => f.git('push', '-q', '--force', 'origin', `${to}:refs/heads/${BRANCH}`);
+  const revise = (f, review, merge) => { f.decide(merge ? 'sync' : 'revise', '修 #1'); f.task('one', `fix ${f.calls('agent').length}`, merge); f.run('revise'); f.delivered(); f.run('reviewed', review); };
+  const start = f => { f.task('one', 'first'); f.run('execute'); f.delivered(); };
+  // 合入后再当作更早版本合入的（没记下结果）重跑一次：按合入提交的父提交判，结论一样。
+  const land = f => {
+    assert.equal(f.decide('land'), 'land');
+    const { clean, commit } = f.run('land').outputs, { landedResult, ...state } = f.state();
+    writeFileSync(join(f.env.CODA_ARTIFACTS, 'piece.json'), JSON.stringify(state));
+    assert.deepEqual([f.run('land').outputs.clean, f.state().landedResult.commit], [clean, commit]);
+    return { clean, files: f.git('show', '--format=', '--name-only', commit).split('\n') };
+  };
+  const swallowed = { clean: 'false', files: ['manual', 'one'] };
+
+  const one = fixture(t), base = one.remote(BRANCH); one.advance('manual', '手工提交');
+  start(one); one.run('reviewed', verdict([])); revert(one, base);
+  assert.deepEqual(land(one), swallowed, '完整评审之后回退');
+
+  const two = fixture(t), before = two.remote(BRANCH); two.advance('manual', '手工提交');
+  start(two); two.run('reviewed', verdict([MUST])); revert(two, before); revise(two, resolved);
+  assert.equal(two.state().tip, before, '增量复评时需求分支已经回退');
+  assert.deepEqual(land(two), swallowed, '两轮评审之间回退');
+
+  // 第 3 次起增量复评不看需求分支自身的改动：那一轮合进来的手工提交没评过，之后才回退。
+  const three = fixture(t), old = three.remote(BRANCH);
+  start(three); three.run('reviewed', verdict([MUST]));
+  revise(three, verdict([], { DECISION: 'REQUEST_CHANGES', RESOLUTIONS: JSON.stringify([{ id: '#1', status: 'upheld', reason: '还没修' }]) }));
+  three.advance('manual', '手工提交'); revise(three, resolved, BRANCH); revert(three, old);
+  assert.deepEqual(land(three), swallowed, '增量复评之后回退');
+
+  const forward = fixture(t); start(forward); forward.run('reviewed', verdict([MUST]));
+  forward.advance('other', '别的块'); revise(forward, resolved); forward.advance('later', '又一块');
+  assert.deepEqual(land(forward), { clean: 'true', files: ['one'] }, '只向前推进');
+});
+
 test('退回满三次后照常退回：不出用户卡，退回次数累计不清零，每一轮审查卡都带着次数；退回意见照常交同一执行会话', t => {
   const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
   f.run('reviewed', verdict([MUST]));
@@ -1008,7 +1056,7 @@ test('带问题放行：还有未关闭的必须修时合进需求分支必须�
   assert.equal(f.decide('land', ' 只影响少见路径，已记 https://github.com/acme/app/issues/3 \n'), 'land');
   assert.equal(f.state().overrideReason, '只影响少见路径，已记 https://github.com/acme/app/issues/3');
   const landed = f.run('land').outputs;
-  assert.deepEqual({ ...landed, commit: undefined }, { route: 'landed', commit: undefined, reviewed: 'true', by: 'agent', overridden: 'true',
+  assert.deepEqual({ ...landed, commit: undefined }, { route: 'landed', commit: undefined, reviewed: 'true', clean: 'false', by: 'agent', overridden: 'true',
     overrideReason: '只影响少见路径，已记 https://github.com/acme/app/issues/3', open: JSON.stringify([{ id: '#1', level: 'must', title: '漏了失败路径', location: 'one:1', detail: '失败时没有退出码' }]), returns: '3', note: '（执行者没有以「交付说明」开头给最后一条回复，下面是这一次的全部回答）\nfix 3' });
   assert.equal(f.remote(BRANCH), landed.commit);
   // 重跑 land（已合入）：照样交出同样的结果。

@@ -33,6 +33,9 @@ const renew = state => ({ ...forget(state), head: '', deviceHead: '', gate: unde
 const reworksOf = state => Number(state.reworks) || 0;
 // The decision to let the open findings through holds for the version it was made on only.
 const overrideOf = state => state.reviewOverride && state.reviewOverride.head === state.head ? state.reviewOverride : null;
+// memberReady's optional `reviewPass`: the version handed in was reviewed, at this very commit, and nothing the review asks for is open.
+// `reviewed` does not say it: findings let through set it too.
+const passedReview = ({ review }, head) => ['APPROVE', 'COMMENT'].includes(review?.decision) && review.head === head && !review.open.some(f => f.level === 'must');
 const findingsText = list => list.map(f => `- ${f.id ? `${f.id} ` : ''}${f.title}${f.location ? `（\`${f.location}\`）` : ''}`).join('\n');
 // What the agent is asked to change: kept for the next 「修改后答复」 (`problem`).
 const ask = (value, text) => { save({ ...value, feedback: text }); output('feedback', text); };
@@ -233,7 +236,7 @@ switch (action) {
     const review = json('REVIEW', {}), changes = review.decision === 'REQUEST_CHANGES', reworks = reworksOf(state);
     let open = [];
     try { open = Array.isArray(review.open) ? review.open : JSON.parse(review.open || '[]'); } catch { open = []; }
-    save({ ...state, reviewed: !changes, reworks, review: { line: review.line ?? '', report: review.report ?? '',
+    save({ ...state, reviewed: !changes, reworks, review: { decision: review.decision, head: review.head, line: review.line ?? '', report: review.report ?? '',
       open: open.filter(f => f && typeof f.title === 'string').map(({ id = '', level = 'must', title, location = '', detail = '' }) => ({ id, level, title, location, detail })) } });
     output('route', changes ? 'answer' : 'passed');
     output('reworks', reworks);
@@ -417,6 +420,7 @@ switch (action) {
     // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
     const override = overrideOf(state);
     if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: closeFences(override.reason), openFindings: override.openFindings };
+    if (passedReview(state, now.headRefOid)) ready.reviewPass = { head: now.headRefOid, kind: 'simple' };
     const { acknowledged: _acknowledged, ...current } = state;
     save({ ...current, attempt, ready });
     output('route', 'ready');

@@ -158,7 +158,7 @@
     <sequenceFlow id="piece-done" sourceRef="piece" targetRef="piece-landed" />
     <scriptTask id="piece-landed" name="记下合进的块" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:env name="TITLE" value="=progress-result.title" /><coda:env name="COMMIT" value="=piece.commit" /><coda:env name="PIECE_RUN" value="=piece.run" /><coda:env name="REVIEWED" value="=piece.reviewed" /><coda:env name="BY" value="=piece.by" />
+        <coda:env name="TITLE" value="=progress-result.title" /><coda:env name="COMMIT" value="=piece.commit" /><coda:env name="PIECE_RUN" value="=piece.run" /><coda:env name="REVIEWED" value="=piece.reviewed" /><coda:env name="PIECE_CLEAN" value="=piece.clean" /><coda:env name="BY" value="=piece.by" />
         <coda:env name="PIECE_OVERRIDDEN" value="=piece.overridden" /><coda:env name="PIECE_REASON" value="=piece.overrideReason" />
         <coda:env name="PIECE_OPEN" value="=piece.open" /><coda:env name="PIECE_RETURNS" value="=piece.returns" />
         <coda:env name="PIECE_SOURCE" value="=piece.source" /><coda:env name="PIECE_NOTE" value="=piece.note" />

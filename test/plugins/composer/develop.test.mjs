@@ -735,7 +735,7 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   assert.equal(next('piece-lost'), 'resume', '块失败回到进行中，需求运行不失败');
   assert.equal(next('piece'), 'piece-landed');
   assert.equal(next('piece-landed'), 'resume');
-  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', BY: '=piece.by',
+  assert.deepEqual(params('piece-landed'), { TITLE: '=progress-result.title', COMMIT: '=piece.commit', PIECE_RUN: '=piece.run', REVIEWED: '=piece.reviewed', PIECE_CLEAN: '=piece.clean', BY: '=piece.by',
     PIECE_OVERRIDDEN: '=piece.overridden', PIECE_REASON: '=piece.overrideReason', PIECE_OPEN: '=piece.open', PIECE_RETURNS: '=piece.returns', PIECE_SOURCE: '=piece.source', PIECE_NOTE: '=piece.note' });
   assert.deepEqual(params('progress-result').FIXER, '=inputs.executor != null');
   // 填了整体评审者，提交验收的说明里写怎么评；批准卡写评没评过的是「整理整体评审」的 note。
@@ -986,7 +986,7 @@ test('跟上目标分支：需求分支已包含目标分支不动；需求分�
   assert.deepEqual(parents(f, merged), [landedHead, base], '需求分支在前、目标分支在后');
   assert.equal(f.git('show', '-s', '--format=%s', merged), '合并 main 到 req/run-1');
   assert.equal(f.git('ls-tree', '--name-only', merged).split('\n').sort().join(','), 'base,four,one,three');
-  assert.deepEqual(f.state().pushed, [{ commit: merged, subject: '合并 main 到 req/run-1', why: '跟上 main' }]);
+  assert.deepEqual(f.state().pushed, [{ commit: merged, subject: '合并 main 到 req/run-1', why: '跟上 main', clean: true }]);
   const summary = f.run('pr').outputs.summary;
   assert.ok(summary.includes(`### 块\n- \`${landed.slice(0, 12)}\` 块 one\n- \`${landedHead.slice(0, 12)}\` 块 three\n\n### 流程直接推到需求分支的提交\n- \`${merged.slice(0, 12)}\` 合并 main 到 req/run-1（跟上 main）\n\n### 改动 · `), summary);
   assert.equal(f.state().head, merged, '之后的检查跑在新 head 上');
@@ -1674,7 +1674,7 @@ test('交付：版本没变、没有别的运行跟着这个 PR，交出完整�
   const first = ready(f).outputs, head = f.state().head;
   assert.equal(first.route, 'ready');
   const expected = { v: 1, delivery: 'deliver-1', source: 'develop', runId: 'run-1', attempt: 1, projectId: 'p1', repo: 'github.com/example/fixture', pr: { number: 1, url: PR },
-    base: 'main', checkedBase: f.remote('main'), head, method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head } };
+    base: 'main', checkedBase: f.remote('main'), head, method: 'merge', checks: { checkRuns: CHECKS, premergeRuns: PREMERGE, githubHead: head }, reviewPass: { head, kind: 'overall' } };
   assert.deepEqual(JSON.parse(first.memberReady), expected);
   assert.deepEqual(Object.keys(JSON.parse(first.memberReady)), Object.keys(expected), '字段顺序同 simple');
   assert.equal(head, f.remote('req/run-1'));
@@ -1684,6 +1684,69 @@ test('交付：版本没变、没有别的运行跟着这个 PR，交出完整�
   assert.ok(!f.calls().some(c => c.args[1] === 'merge'), '成员不写合并');
   const third = ready(f).outputs.memberReady;
   assert.deepEqual(f.state().ready, JSON.parse(third), '记下交出去的那一份，确认已合并核对它');
+});
+
+// reviewPass：交出的 head 有干净评审的证据。照流程走一遍提交验收，review 是评整体评审那一步做什么；plan 是这次按规则评不评。
+const MEMBER = { DELIVERY: 'deliver-1' }, MUST = { level: 'must', title: '登录后停在空白页', location: 'app.mjs:3' };
+const landPiece = (f, n, extra = {}) => f.run('piece-landed', { TITLE: `块${n}`, COMMIT: f.land(`file-${n}`, 'text', `块${n}\n\nCoda-Piece: piece-${n}`), PIECE_RUN: `piece-${n}`,
+  REVIEWED: 'true', PIECE_CLEAN: 'true', ...extra });
+const handIn = (f, { review = () => {}, options = {}, reviewer = 'true', prEnv = MEMBER } = {}) => {
+  submitTo(f, options, prEnv);
+  const plan = f.run('overall-plan', { REVIEWER: reviewer }).outputs.review;
+  review(f);
+  return { plan, pass: JSON.parse(ready(f).outputs.memberReady).reviewPass };
+};
+const clean = f => f.run('overall-reviewed', reviewed([])), lost = f => f.run('overall-lost'), incomplete = f => f.run('overall-reviewed', reviewed([], { DECISION: 'INCOMPLETE' }));
+const member = (t, pieces = 1, extra = {}) => { const f = fixture(t); f.run('branch', MEMBER); for (let n = 1; n <= pieces; n++) landPiece(f, n, extra); return f; };
+
+test('memberReady 的 reviewPass（overall）：当前 head 上整体评审本身就干净、这次该评的评完了才有；没评成、带问题放行、「不改」关掉、评的是别的 head 都没有', t => {
+  const f = member(t, 2);
+  assert.deepEqual(handIn(f, { review: clean }), { plan: 'true', pass: { head: f.remote('req/run-1'), kind: 'overall' } });
+  assert.deepEqual(handIn(f), { plan: 'false', pass: { head: f.state().head, kind: 'overall' } }, '同一 head 再提交，不用重评，仍是那次干净的评审');
+  for (const fail of [lost, incomplete]) assert.deepEqual(handIn(f, { options: { again: true }, review: fail }), { plan: 'true', pass: undefined }, '这一轮重评没评成，不沿用同一 head 上以前的干净结果');
+  assert.deepEqual(handIn(f, { options: { again: true }, reviewer: 'false' }), { plan: 'false', pass: undefined }, '要求重评却没有评审者可评');
+  assert.equal(handIn(f, { options: { again: true }, review: clean }).pass.kind, 'overall', '重评评完了又有');
+  // 评过的不是交出的 head（现行规则：评过且干净就不重评）。
+  landPiece(f, 3);
+  assert.deepEqual(handIn(f, { prEnv: {} }), { plan: 'false', pass: undefined });
+  assert.notEqual(f.state().overall.head, f.state().head);
+
+  for (const fail of [lost, incomplete]) assert.deepEqual(handIn(member(t, 2), { review: fail }), { plan: 'true', pass: undefined }, '多块，整体评审没评成');
+  const release = note => g => { g.run('overall-reviewed', reviewed([MUST])); assert.equal(g.answer('review', 'REVIEW', 'continue', note).route, 'continue'); };
+  for (const note of ['只在旧浏览器出现', '#1 不改：只在旧浏览器出现']) assert.equal(handIn(member(t, 2), { review: release(note) }).pass, undefined, note);
+  // 关掉的条目（declined）不再算未关闭，但不是评审本身干净。
+  const declined = g => { g.run('overall-reviewed', reviewed([MUST])); const s = g.state(); s.overall.must[0].status = 'declined'; writeFileSync(join(g.env.CODA_ARTIFACTS, 'develop.json'), JSON.stringify(s)); };
+  assert.equal(handIn(member(t, 2), { review: declined }).pass, undefined);
+});
+
+test('memberReady 的 reviewPass（piece）：只有一块、评审干净、没放行、按规则不用整体评审时才有；流程自己跟上目标分支不影响，多了别的提交就没有', t => {
+  const f = member(t), piece = f.remote('req/run-1');
+  assert.deepEqual(handIn(f), { plan: 'false', pass: { head: piece, kind: 'piece' } });
+  const g = member(t); g.advanceMain('moved', 'main');
+  const synced = handIn(g);
+  assert.deepEqual(synced, { plan: 'false', pass: { head: g.remote('req/run-1'), kind: 'piece' } });
+  assert.equal(g.git('show', '-s', '--format=%s', synced.pass.head), '合并 main 到 req/run-1', '流程自己合并了目标分支，head 是新的');
+  // 交出过之后目标分支又前进：旧的块评审记录随版本作废，现行规则要做整体评审，不再拿块的证据顶替。
+  g.advanceMain('moved-again', 'main');
+  assert.deepEqual(handIn(g, { review: lost }), { plan: 'true', pass: undefined });
+
+  assert.deepEqual(handIn(member(t, 1, { PIECE_CLEAN: 'false' })), { plan: 'false', pass: undefined }, '必须修靠「不改」关掉');
+  assert.deepEqual(handIn(member(t, 1, { REVIEWED: 'false', PIECE_CLEAN: 'false' }), { review: lost }), { plan: 'true', pass: undefined }, '块评审没评成');
+  const overridden = { PIECE_CLEAN: 'false', PIECE_OVERRIDDEN: 'true', PIECE_REASON: '少见路径', PIECE_OPEN: JSON.stringify([MUST]) };
+  assert.deepEqual(handIn(member(t, 1, overridden), { review: lost }), { plan: 'true', pass: undefined }, '带着必须修放行落下');
+  assert.equal(handIn(member(t, 1, overridden), { review: clean }).pass.kind, 'overall', '之后整体评审干净，认整体评审');
+  assert.deepEqual(handIn(member(t), { options: { again: true }, review: lost }), { plan: 'true', pass: undefined }, '要求重评却没评成');
+  assert.equal(handIn(member(t), { options: { again: true }, review: g => g.run('overall-reviewed', reviewed([MUST])) }).pass, undefined, '做了整体评审就只认它');
+
+  const extra = member(t); extra.land('manual', 'text', '手工推的提交');
+  assert.deepEqual(handIn(extra), { plan: 'false', pass: undefined }, '需求分支上多了别的提交');
+  // 跟上目标分支时执行者解的冲突没有评审过。
+  const conflict = member(t); conflict.advanceMain('file-1', 'main side');
+  conflict.progress('submit', '汇报');
+  assert.equal(conflict.run('sync-base', { FIXER: 'true' }).outputs.route, 'resolve');
+  conflict.task({ merge: 'main', file: 'file-1', text: 'both', answer: '解好了', subject: '合并 main' });
+  assert.equal(conflict.run('sync-resolve', { EXECUTOR: JSON.stringify({ agent: 'codex' }) }).outputs.route, 'pr');
+  assert.deepEqual(handIn(conflict), { plan: 'false', pass: undefined });
 });
 
 test('交付「退回修改」：作废并落盘旧的项目检查、整体评审与块评审记录；不改代码、同一 base/head 重新提交验收也要重跑项目检查与整体评审', t => {
