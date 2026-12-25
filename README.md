@@ -535,7 +535,7 @@ export default {
 npm run preview:view -- <插件 id>[/<名字>]   # 打印本机地址；只编这一页；它、它的依赖和 view/ 里的静态资源改了自动刷新
 ```
 
-外框勾上「断线」后，页面的断线提示要满 5 秒才出现。
+外框勾上「断线」后，页面的断线提示要满 5 秒才出现。「旁边有输入框」决定页面有没有「问 Agent」，「放进输入框会失败」看失败的样子；放进去过一次以后，可以点回那一条，或点回一条已删掉的看「没找到」。
 
 **测**：`test/helpers/view-page.mjs` 的 `openView(t, 'plugins/<id>/view/<名字>.js', coda)` 在 jsdom 里跑编译产物和真的页面库，`coda` 是测试自己给的假桥；例子见 `test/plugins/metrics-view.test.mjs`，写法的例子见 `plugins/metrics/view/`。
 

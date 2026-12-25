@@ -17,7 +17,7 @@ export async function activate(coda, { platform = process.platform, ...options }
   const setting = (name, otherwise) => settings[`remote-browser.${name}`] ?? otherwise;
   const file = person => join(coda.plugin.state, person ? `pages-${person}.json` : 'pages.json');
   const launcher = new Launcher(coda, () => ({ path: setting('path', '').trim(), memory: setting('memoryLimit', 0) }), options);
-  const installer = new Installer(coda, { problem: () => launcher.problem, check: () => check(), ...options.install });
+  const installer = new Installer(coda, { problem: () => launcher.problem, check: () => check({ again: true }), ...options.install });
   coda.onDispose(() => installer.close());
   const remote = new Remote({
     launcher,
@@ -42,7 +42,7 @@ export async function activate(coda, { platform = process.platform, ...options }
   };
   const minutely = setInterval(publish, 60_000);
   coda.onDispose(() => clearInterval(minutely));
-  const check = () => launcher.check().then(() => { remote.problem = null; }, error => { remote.problem = error.message; throw error; }).finally(publish);
+  const check = options => launcher.check(options).then(() => { remote.problem = null; }, error => { remote.problem = error.message; throw error; }).finally(publish);
   // 正在装的，装完自己会查。
   const look = () => { if (!installer.running) check().catch(() => {}); };
   const watching = coda.settings.onChange(next => {

@@ -7,7 +7,7 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "categories": [
     "机器与资源"
   ],
@@ -1872,6 +1872,16 @@
         "entry": "view/index.html",
         "icon": "internaldrive",
         "frame": "document"
+      },
+      {
+        "id": "side",
+        "title": "观测存储",
+        "entry": "view/index.html",
+        "icon": "internaldrive",
+        "frame": "document",
+        "in": [
+          "side"
+        ]
       }
     ],
     "settingsFloat": {

@@ -228,6 +228,9 @@ test('the lending catalog and the isolated session list the same models, and a w
   }
   assert.deepEqual(published.models.map(model => model.id), [...GIVEN, ...OLDER]);
   assert.equal(published.defaultModel, 'claude-opus-5-6');
+  // The borrower has no other name to show in the compact places: the one published is the one this machine's own sessions show.
+  assert.deepEqual(published.models.map(model => model.name),
+    ['Opus 5.6', 'Fable 5.2', 'Sonnet 5.6', 'Sonnet 5.6 [1m]', 'Haiku 5.5', 'Opus 5.5', 'Fable 5.1', 'Haiku 4.5', 'Opus 4.6']);
 
   const { request, sessionId, ids } = await borrowing(t, state);
   assert.deepEqual(ids, published.models.map(model => model.id));

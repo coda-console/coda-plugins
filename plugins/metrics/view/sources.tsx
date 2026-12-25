@@ -1,7 +1,8 @@
 // 采集源：每个来源的点数、可查区间与序列目录，以及按来源清理。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Actions, Answer, Banner, Button, Card, Collapsible, Fact, Facts, List, Row, Section, Tag, Text, call, useQuery, type Action } from "coda/view";
-import { bytes, count, perTier, range, total, when } from "./format";
+import { Askable, useSought } from "./ask";
+import { bytes, count, perTier, range, stamp, total, when } from "./format";
 import type { StorageRead } from "./index.page";
 import type { OneSeries, Source } from "./protocol";
 import { PurgeConfirm, PurgeReport, RANGES, type Confirm, type Range, type Report } from "./purge";
@@ -11,6 +12,9 @@ export function Sources({ storage, host, purge, busy }: { storage: StorageRead; 
   const { sources } = storage.value;
   const [confirm, setConfirm] = useState<Confirm>();
   const [reports, setReports] = useState<Record<string, Report>>({});
+  // 点引用回来要找的序列。采集源自己一直画着，不用找；这里声明 "source"，是让一个来源都没有时页顶也能写「没找到」。
+  const sought = useSought("source", "series");
+  useSought("source");
   const gone = (source: Source) => !sources.some(({ sourceId }) => sourceId === source.sourceId);
 
   // 没发出过的确认，重读发现来源撤下了就撤销；发出过的（在途、被拒绝或结果不明）留到取消为止。
@@ -53,11 +57,10 @@ export function Sources({ storage, host, purge, busy }: { storage: StorageRead; 
         const { sourceId } = source, report = reports[sourceId];
         return (
           <Card key={sourceId}>
-            <SourceFacts source={source} />
-            <Collapsible title="序列目录">
-              {/* 重读过存储，目录也从头读。 */}
-              <SeriesPage key={storage.readAt} storage={storage} sourceId={sourceId} />
-            </Collapsible>
+            <Askable title={source.sourceName} kind="采集源" args={{ source: sourceId }} excerpt={() => sourceExcerpt(source, host)}>
+              <SourceFacts source={source} />
+            </Askable>
+            <Catalogue storage={storage} source={source} host={host} sought={sought?.args.source === sourceId ? sought : undefined} />
             <Actions>
               {RANGES.map((range) => <Button key={range.label} danger disabled={busy || confirm !== undefined} onClick={() => choose(source, range)}>{range.label}</Button>)}
             </Actions>
@@ -73,7 +76,7 @@ export function Sources({ storage, host, purge, busy }: { storage: StorageRead; 
 function SourceFacts({ source }: { source: Source }) {
   return (
     <>
-      <Row title={source.sourceName} status={total(source) === 0 && <Tag>尚无样本</Tag>} />
+      <Row wrap title={source.sourceName} status={total(source) === 0 && <Tag>尚无样本</Tag>} />
       <Text look="code">{source.objectId}</Text>
       <Text look="note">{`${count(source.seriesCount)} 条序列 · ${perTier(source)} · 估算 ${bytes(source.estimatedBytes)}`}</Text>
       <Facts>
@@ -85,22 +88,68 @@ function SourceFacts({ source }: { source: Source }) {
   );
 }
 
-/** 序列目录的一页；还有下一页就给「加载更多」，点了在下面接着读。 */
-function SeriesPage({ storage, sourceId, cursor }: { storage: StorageRead; sourceId: string; cursor?: string }) {
-  const page = useQuery(storage.item, "describe", { sourceId, limit: 500, ...(cursor && { cursor }) });
+const sourceExcerpt = (source: Source, host: string) => [
+  `采集源：${source.sourceName}`,
+  `机器：${host}`,
+  `对象 ID：${source.objectId}`,
+  `序列数：${count(source.seriesCount)}`,
+  `点数：${perTier(source)}`,
+  `估算大小：${bytes(source.estimatedBytes)}`,
+  `可查区间：${range(source, stamp)}`,
+  `最后写入：${source.lastWriteAt ? stamp(source.lastWriteAt) : "尚无写入"}`,
+  ...(source.lastError ? [`来源错误：${source.lastError}`] : []),
+].join("\n");
+
+type CatalogueProps = { storage: StorageRead; source: Source; host: string };
+
+type Sought = ReturnType<typeof useSought<"source" | "series">>;
+
+/** `sought`：点引用回来要找这个来源里的一条。自己展开一次，之后开合由人定。 */
+function Catalogue({ sought, ...props }: CatalogueProps & { sought: Sought }) {
+  const [open, setOpen] = useState(false), args = sought?.args;
+  useEffect(() => { if (args) setOpen(true); }, [args]);
+  return (
+    <Collapsible title="序列目录" open={open} onOpenChange={setOpen}>
+      {/* 重读过存储，目录也从头读。 */}
+      <SeriesPage key={props.storage.readAt} {...props} seeking={sought && !sought.found ? sought.args.series : undefined} />
+    </Collapsible>
+  );
+}
+
+/** 序列目录的一页；还有下一页就给「加载更多」，点了在下面接着读。`seeking` 是还没找到的那条序列，这一页没有就自己接着读。 */
+function SeriesPage({ storage, source, host, seeking, cursor }: CatalogueProps & { seeking?: string; cursor?: string }) {
+  const page = useQuery(storage.item, "describe", { sourceId: source.sourceId, limit: 500, ...(cursor && { cursor }) });
   const [more, setMore] = useState(false);
+  useEffect(() => {
+    if (seeking && page.value?.nextCursor && !page.value.series.some((one) => one.seriesId === seeking)) setMore(true);
+  }, [seeking, page.value]);
   return (
     <Answer of={page}>
       {({ series, nextCursor }) => (
         <>
-          <List label="序列" items={series.map((one) => ({ ...one, id: one.seriesId }))} row={SeriesRow} empty="这个来源还没有序列。" />
-          {nextCursor && (more ? <SeriesPage storage={storage} sourceId={sourceId} cursor={nextCursor} /> : <Actions><Button onClick={() => setMore(true)}>加载更多</Button></Actions>)}
+          <List label="序列" items={series.map((one) => ({ ...one, id: one.seriesId, source, host }))} row={SeriesRow} empty="这个来源还没有序列。" />
+          {nextCursor && (more ? <SeriesPage storage={storage} source={source} host={host} seeking={seeking} cursor={nextCursor} /> : <Actions><Button onClick={() => setMore(true)}>加载更多</Button></Actions>)}
         </>
       )}
     </Answer>
   );
 }
 
-const SeriesRow = ({ item }: { item: OneSeries }) => (
-  <Row wrap title={item.name} note={`可查窗口 ${range(item)} · 精度 ${item.resolutions.join(" / ") || "无"}`} status={<><Tag>{item.kind}</Tag>{item.unit && <Tag>{item.unit}</Tag>}</>} />
+type SeriesItem = OneSeries & { id: string; source: Source; host: string };
+
+const precision = ({ resolutions }: OneSeries) => resolutions.join(" / ") || "无";
+
+const seriesExcerpt = (item: SeriesItem) => [
+  `序列：${item.name}${item.unit && `（单位 ${item.unit}）`}`,
+  `类型：${item.kind}`,
+  `来源：${item.source.sourceName}`,
+  `机器：${item.host}`,
+  `可查窗口：${range(item, stamp)}`,
+  `精度：${precision(item)}`,
+].join("\n");
+
+const SeriesRow = ({ item }: { item: SeriesItem }) => (
+  <Askable title={item.name} kind="序列" args={{ source: item.source.sourceId, series: item.id }} excerpt={() => seriesExcerpt(item)}>
+    <Row wrap title={item.name} note={`可查窗口 ${range(item)} · 精度 ${precision(item)}`} status={<><Tag>{item.kind}</Tag>{item.unit && <Tag>{item.unit}</Tag>}</>} />
+  </Askable>
 );

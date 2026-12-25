@@ -3,13 +3,14 @@
   "id": "nocturne",
   "displayName": "Nocturne",
   "description": "Agent 隔离出借的运行器",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "engines": { "coda": 96 },
   "categories": ["开发工具"],
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "contributes": {
-    "protocolImplementations": ["coda/resource@1", "coda/agent-sandbox@1"]
+    "protocolImplementations": ["coda/resource@1", "coda/agent-sandbox@1"],
+    "processes": ["cache-serve"]
   },
   "license": "MIT",
   "repository": {

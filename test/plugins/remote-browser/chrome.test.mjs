@@ -45,7 +45,7 @@ const PAGES = {
     <input ${box('secret', 140)} type=password value=不能给 onfocus="this.select()"><textarea ${box('low', 560)}>靠下的</textarea>
     <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
   '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
-  '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();addEventListener('click',e=>{if(e.target!==q)document.title=e.pageX+','+e.pageY})</script>` }),
+  '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='画好了'));addEventListener('click',e=>{const v=visualViewport;if(e.target!==q)document.title=[e.pageX,e.pageY,v.pageLeft,v.pageTop,v.scale]})</script>` }),
   // 自己处理触摸的网页：取消触摸，Chrome 就不再合成 click。标题记下网页收到了第几次抬手，和收到的可信 click 数。
   '/touchy': port => `<body style="margin:0"><script>
       let ends = 0, clicks = 0;
@@ -73,11 +73,15 @@ const PAGES = {
     </script>`,
   '/touchy-frame': () => `<body style="margin:0"><input id=q style="width:200px;height:40px"><script>
     q.addEventListener('touchend', event => { event.preventDefault(); q.focus(); });</script>`,
-  // 网页自己读身份，报给测试的服务。`?` 后面写的是哪一处读的。
+  // 网页自己读身份，报给测试的服务。`?` 后面写的是哪一处读的。顶层页画出第一帧才报：在那之前 Chrome 把点按直接丢掉，网页收不到。
   '/who': port => `<body onclick="window.open('/who?popup')"><script>
       // iframe 一开始还没有大小，等排好版再读；别的一载入就读。
-      setTimeout(() => fetch('http://127.0.0.1:${port}/told', { method: 'POST', body: JSON.stringify({ at: location.search.slice(1), ua: navigator.userAgent, brands: navigator.userAgentData?.brands.map(each => each.brand).join(), webdriver: navigator.webdriver,
-        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight] }) }), location.search === '?frame' ? 300 : 0);
+      setTimeout(() => {
+        const body = JSON.stringify({ at: location.search.slice(1), ua: navigator.userAgent, brands: navigator.userAgentData?.brands.map(each => each.brand).join(), webdriver: navigator.webdriver,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, screen: [screen.width, screen.height], inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight] });
+        const tell = () => fetch('http://127.0.0.1:${port}/told', { method: 'POST', body });
+        if (location.search === '?top') requestAnimationFrame(() => requestAnimationFrame(tell)); else tell();
+      }, location.search === '?frame' ? 300 : 0);
       if (location.search === '?top') document.write('<iframe src="http://localhost:${port}/who?frame"></iframe>');
     </script>`,
   '/print': () => `<title>打印</title><button ${box('go', 20)} onclick="print();document.title='接着走'">打印</button><input ${box('after', 80)} oninput="document.title=this.value">`,
@@ -106,13 +110,16 @@ const size = jpeg => { for (let i = 2; i < jpeg.length; i += 2 + jpeg.readUInt16
 const tapAt = async (page, x, y) => { await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y }] }, { type: 'touch', phase: 'end', points: [] }]); };
 const tap = (page, top) => tapAt(page, 60, top + 20);
 const titled = (page, title) => until(`标题「${title}」`, () => page.events('page').at(-1)?.title === title);
+let opened = 0;
 const phone = async (path = '/', viewport = VIEWPORT, zone) => {
   const page = client(remote, PHONE, { acks: true }), answer = await page.connect(viewport, { zone });
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   await page.view();
   if (path) {
-    await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}${path}` });
-    await until('载入', () => page.events('page').at(-1)?.url.endsWith(path) && page.events('page').at(-1).loading === false);
+    // 上一条用例可能就停在同一页：网址带上第几次打开，等的就是这一次的新文档。
+    const url = `http://127.0.0.1:${server.address().port}${path}?opened=${++opened}`;
+    await page.act({ action: 'goto', url });
+    await until('载入', () => { const now = page.events('page').at(-1); return now.url === url && !now.loading; });
     await sleep(300);
   }
   return page;
@@ -357,48 +364,93 @@ test('网页取消了触摸：没有聚焦、滑动、双指、长按都不说',
 });
 
 test('没有手机视口声明的网页缩着显示：点按、双指放大后再点都落在看见的地方；点到输入框才说', { skip }, async () => {
-  const page = await phone('/wide'), k = VIEWPORT.width / 980, at = () => page.events('page').at(-1).title;
-  const near = async (x, y, off = 2) => {
-    const there = () => { const [, a, b] = at().match(/^(-?\d+),(-?\d+)$/) ?? []; return Math.abs(a - x) <= off && Math.abs(b - y) <= off; };
-    await until('点在那里', there).catch(() => assert.fail(`该点在 ${x},${y}，点在了 ${at()}`));
+  const page = await phone('/wide'), k = VIEWPORT.width / 980;
+  // 新网页的第一帧到了才知道它缩着，也才看得见要点哪里：等它画好、清晰图也到了再点。图可能比标题先到，从它载入完算起，之前的是上一个网页的。
+  await titled(page, '画好了');
+  const { url } = page.events('page').at(-1), from = page.read.findIndex(({ event }) => event?.type === 'page' && event.url === url && !event.loading);
+  await until('新网页的画面', () => page.read.slice(from).some(each => each.type === 2 && each.still));
+  // 点视口里的一处，网页收到的要就是那里看见的：按网页收到点按时的缩放与偏移算。回答点在网页的哪里、当时的缩放。
+  const lands = async (x, y) => {
+    const title = () => page.events('page').at(-1).title, before = title();
+    await tapAt(page, x, y);
+    const [a, b, left, top, scale] = (await until('网页收到点按', () => title() !== before && title())).split(',').map(Number), at = [left + x / scale, top + y / scale];
+    assert.ok(Math.abs(a - at[0]) <= 2 && Math.abs(b - at[1]) <= 2, `看见的是 ${at.map(Math.round)}，点在了 ${a},${b}（缩放 ${scale}）`);
+    return [a, b, scale];
   };
-  await tapAt(page, 500 * k, 700 * k);
-  await near(500, 700);
+  const [x, y] = await lands(500 * k, 700 * k);
+  assert.ok(Math.abs(x - 500) <= 2 && Math.abs(y - 700) <= 2, `该点在 500,700，点在了 ${x},${y}`);
   assert.equal(page.events('tap').length, 0);
   await tapAt(page, 300 * k, 40 * k);
   await until('点到输入框', () => page.events('tap').length === 1);
   assert.equal(page.read.findIndex(each => each.event?.type === 'tap') > page.read.findLastIndex(each => each.event?.type === 'focus'), true);
   await tapAt(page, 300 * k, 40 * k);
   await until('再点一次也说', () => page.events('tap').length === 2);
-  // 双指张开到两倍，再点原来那一处：手指按着的地方不动，最多差屏幕上 5 点。
+  // 双指张开到两倍，再点原来那一处。机器忙时 Chrome 认出双指晚、缩放生效也晚，放大多少、手指下是哪里都会差一些，只要求真的放大了。
   const fingers = gap => [{ id: 1, x: 200 - gap / 2, y: 300 }, { id: 2, x: 200 + gap / 2, y: 300 }];
   await page.input([{ type: 'touch', phase: 'start', points: fingers(100) }]);
   for (let gap = 104; gap <= 200; gap += 4) { await page.input([{ type: 'touch', phase: 'move', points: fingers(gap) }]); await sleep(16); }
   await page.input([{ type: 'touch', phase: 'end', points: [] }]);
   await sleep(400);
-  await tapAt(page, 200, 300);
-  await near(Math.round(200 / k), Math.round(300 / k), 5 / k);
+  const [, , scale] = await lands(200, 300);
+  assert.ok(scale > k * 1.2, `没有放大：${scale}`);
 });
 
-// 网页进程忙时，刚附着的标签页马上换网页，绑定会排到新文档的脚本后面：这里固定成这个先后。
-test('一连上就打开网页，绑定比脚本晚到新文档：标题与焦点照样说', { skip }, async t => {
-  const { send } = Cdp.prototype, late = [];
-  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
-    if (method === 'Runtime.addBinding') return new Promise(resolve => late.push(() => resolve(send.call(this, method, ...rest))));
-    if (method === 'Page.createIsolatedWorld') for (const each of late.splice(0)) each();
-    return send.call(this, method, ...rest);
-  });
+// 刚打开的浏览器里马上打开首页；`hook` 在连上之前装。
+const atOnce = async hook => {
   const page = client(remote, LOCAL, { acks: true });
   await page.connect();
   await page.act({ action: 'clear' });
+  hook?.();
   await page.connect();
   await page.view();
   await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}/` });
+  return page;
+};
+// 打进去的字由网页写成标题，这样改的标题只有我们的脚本会报。
+const alive = async page => {
   await titled(page, '首页');
   await until('载入', () => page.events('page').at(-1).loading === false);
   await sleep(300);
   await tap(page, 80);
   await until('焦点', () => page.events('focus').at(-1)?.input === 'email');
+  await page.input([{ type: 'text', text: 'a@b.c' }]);
+  await titled(page, 'a@b.c');
+};
+
+test('一连上就打开网页：标题与焦点照样说', { skip }, async () => { await alive(await atOnce()); });
+
+// 网页进程忙时，绑定会排到新文档的脚本后面。这里扣住标签页自己的那个绑定，看着新文档的脚本跑过了再放行；
+// `missed`：换网页的事件也没有收到，只剩绑定生效这一个补跑的时机。
+for (const missed of [false, true]) test(`一连上就打开网页，绑定比脚本晚到新文档${missed ? '，换网页的事件也漏了' : ''}：标题与焦点照样说`, { skip }, async t => {
+  const { send } = Cdp.prototype, contexts = new Set();
+  let held = null;
+  const page = await atOnce(() => t.mock.method(Cdp.prototype, 'send', function (method, params, session, ...rest) {
+    const pass = given => send.call(this, method, given, session, ...rest);
+    if (method === 'Runtime.addBinding' && !held) {
+      const { onEvent } = this;
+      this.onEvent = (name, event, from) => {
+        if (from === session && name === 'Runtime.executionContextCreated') contexts.add(event.context.id);
+        if (!(missed && from === session && name === 'Page.frameNavigated')) onEvent(name, event, from);
+      };
+      return new Promise((resolve, reject) => { held = { session, release: () => pass(params).then(resolve, reject),
+        ask: (contextId, expression) => send.call(this, 'Runtime.evaluate', { contextId, expression, returnByValue: true }, session).then(({ result }) => result.value, () => null) }; });
+    }
+    // 登记的脚本在每个新文档里跑完，留下一句当时有没有绑定；补跑的不带这句。
+    if (method === 'Page.addScriptToEvaluateOnNewDocument' && session === held?.session) return pass({ ...params, source: `${params.source};globalThis.ran = { path: location.pathname, bound: 'codaRemoteBrowserTell' in globalThis }` });
+    return pass(params);
+  }));
+  await until('标签页登记绑定', () => held);
+  const context = await until('新文档里登记的脚本跑过', async () => {
+    for (const id of contexts) if (await held.ask(id, 'globalThis.ran?.path') === '/') return id;
+  });
+  await until('新文档载入', () => page.events('page').at(-1)?.loading === false && page.events('page').at(-1).url.endsWith('/'));
+  // 换网页引起的补跑，这时最多还差一个来回：问过两次就在它后面了。
+  await held.ask(context, '0');
+  assert.deepEqual(await held.ask(context, '({ ...ran, now: "codaRemoteBrowserTell" in globalThis, installed: "codaDocument" in globalThis })'), { path: '/', bound: false, now: false, installed: false }, '放行之前，脚本跑过而绑定还没到');
+  held.release();
+  await until('绑定生效后补跑脚本', () => held.ask(context, 'globalThis.codaDocument === document'));
+  await alive(page);
+  assert.equal(await held.ask(context, 'ran.path'), '/', '还是那个文档，没有刷新');
 });
 
 test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {
