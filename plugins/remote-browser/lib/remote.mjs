@@ -5,7 +5,7 @@ import { address } from './address.mjs';
 import { Batches } from './batches.mjs';
 import { Browser } from './browser.mjs';
 import { acked, checked, viewport, zone } from './events.mjs';
-import { Failure, invalid, Missing, Stuck, unlessStuck } from './failure.mjs';
+import { Failure, invalid, Missing, Stuck, unlessStuck, Unopened } from './failure.mjs';
 import { MODES, Screen } from './screen.mjs';
 import { event as eventMessage, frame, heartbeat } from './wire.mjs';
 
@@ -57,9 +57,9 @@ export class Remote {
   // { who, opened, chrome, browser, closing }，从开始启动到完全退出都在；没退干净就一直占着。
   #turn = null; #browsing = null; #session = null; #timer = null;
 
-  // `launcher`：{ open({ person, scale, zone }), wipe(person), stuck }；`installer`：{ running, state(), start() }，见 install.mjs；
+  // `launcher`：{ open({ person, scale, zone }), wipe(person), stuck }；`installer`：{ running, failure, opened(), state(), start() }，见 install.mjs；
   // `pages`：{ load(person), save(person, value) } 上次关闭前的标签页，`person` 是 `who.id`；`idleMinutes()`：断开多久后关；`changed()`：谁在用、什么时候关变了。
-  constructor({ launcher, installer = { running: false }, pages, idleMinutes, changed = () => {} }) {
+  constructor({ launcher, installer = { running: false, failure: null, opened() {} }, pages, idleMinutes, changed = () => {} }) {
     this.#launcher = launcher;
     this.#installer = installer;
     this.#pages = pages;
@@ -85,6 +85,8 @@ export class Remote {
       // 装浏览器只归机主，不看请求体。
       if (['GET /install', 'POST /install'].includes(route)) {
         if (!who.owner) throw new Failure(403, 'forbidden', '只有机主能安装浏览器');
+        // 正有人在开：开成没成就是结论，不排在它后面再试一次。
+        await this.#browsing?.opened.catch(() => {});
         return json(await (request.method === 'POST' ? this.#installer.start() : this.#installer.state()));
       }
       if (!['GET /view', 'POST /input', 'POST /ack', 'POST /act'].includes(route)) throw new Failure(404, 'not_found', '没有这个接口');
@@ -96,7 +98,9 @@ export class Remote {
       if (route === 'POST /input') this.#input(session, body); else this.#ack(session, body);
       return new Response(null, { status: 204 });
     } catch (error) {
-      if (error instanceof Missing) return json({ error: { code: error.code, message: who.owner ? error.message : '请对方先安装浏览器' }, ...who.owner && { install: await this.#installer.state() } }, error.status);
+      // 没有浏览器，或上次没装成、留下的打不开。
+      const failure = error instanceof Unopened ? this.#installer.failure : null;
+      if (error instanceof Missing || failure) return json({ error: { code: error.code, message: who.owner ? error.message : '请对方先安装浏览器' }, ...who.owner && { install: failure ?? await this.#installer.state() } }, error.status);
       if (error instanceof Failure) return json({ error: { code: error.code, message: error.message }, ...error.more }, error.status);
       console.error('远程浏览器：', error);
       return json({ error: { code: 'browser_error', message: `浏览器没有做成：${error.message}` } }, 502);
@@ -208,10 +212,11 @@ export class Remote {
     try { chrome = await this.#launcher.open({ person, scale, zone }); }
     catch (error) { this.problem = error.message; this.#changed(); throw error; }
     const browser = new Browser(chrome.cdp, { scale });
-    const gone = chrome.exited.then(() => { throw new Failure(503, 'browser_unavailable', '浏览器一打开就退出了'); });
+    const gone = chrome.exited.then(() => { throw new Unopened('浏览器一打开就退出了'); });
     try { await Promise.race([browser.start(this.#pages.load(person)), gone]); }
     catch (error) { await chrome.close(); throw error; }
     this.problem = null;
+    this.#installer.opened();
     Object.assign(browsing, { chrome, browser });
     chrome.exited.then(() => { if (!browsing.closing) this.#crashed(browsing); }, () => { this.#shut(CRASHED); });
   }

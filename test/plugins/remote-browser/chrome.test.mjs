@@ -380,25 +380,62 @@ test('没有手机视口声明的网页缩着显示：点按、双指放大后�
   await near(Math.round(200 / k), Math.round(300 / k), 5 / k);
 });
 
-// 网页进程忙时，刚附着的标签页马上换网页，绑定会排到新文档的脚本后面：这里固定成这个先后。
-test('一连上就打开网页，绑定比脚本晚到新文档：标题与焦点照样说', { skip }, async t => {
-  const { send } = Cdp.prototype, late = [];
-  t.mock.method(Cdp.prototype, 'send', function (method, ...rest) {
-    if (method === 'Runtime.addBinding') return new Promise(resolve => late.push(() => resolve(send.call(this, method, ...rest))));
-    if (method === 'Page.createIsolatedWorld') for (const each of late.splice(0)) each();
-    return send.call(this, method, ...rest);
-  });
+// 刚打开的浏览器里马上打开首页；`hook` 在连上之前装。
+const atOnce = async hook => {
   const page = client(remote, LOCAL, { acks: true });
   await page.connect();
   await page.act({ action: 'clear' });
+  hook?.();
   await page.connect();
   await page.view();
   await page.act({ action: 'goto', url: `http://127.0.0.1:${server.address().port}/` });
+  return page;
+};
+// 打进去的字由网页写成标题，这样改的标题只有我们的脚本会报。
+const alive = async page => {
   await titled(page, '首页');
   await until('载入', () => page.events('page').at(-1).loading === false);
   await sleep(300);
   await tap(page, 80);
   await until('焦点', () => page.events('focus').at(-1)?.input === 'email');
+  await page.input([{ type: 'text', text: 'a@b.c' }]);
+  await titled(page, 'a@b.c');
+};
+
+test('一连上就打开网页：标题与焦点照样说', { skip }, async () => { await alive(await atOnce()); });
+
+// 网页进程忙时，绑定会排到新文档的脚本后面。这里扣住标签页自己的那个绑定，看着新文档的脚本跑过了再放行；
+// `missed`：换网页的事件也没有收到，只剩绑定生效这一个补跑的时机。
+for (const missed of [false, true]) test(`一连上就打开网页，绑定比脚本晚到新文档${missed ? '，换网页的事件也漏了' : ''}：标题与焦点照样说`, { skip }, async t => {
+  const { send } = Cdp.prototype, contexts = new Set();
+  let held = null;
+  const page = await atOnce(() => t.mock.method(Cdp.prototype, 'send', function (method, params, session, ...rest) {
+    const pass = given => send.call(this, method, given, session, ...rest);
+    if (method === 'Runtime.addBinding' && !held) {
+      const { onEvent } = this;
+      this.onEvent = (name, event, from) => {
+        if (from === session && name === 'Runtime.executionContextCreated') contexts.add(event.context.id);
+        if (!(missed && from === session && name === 'Page.frameNavigated')) onEvent(name, event, from);
+      };
+      return new Promise((resolve, reject) => { held = { session, release: () => pass(params).then(resolve, reject),
+        ask: (contextId, expression) => send.call(this, 'Runtime.evaluate', { contextId, expression, returnByValue: true }, session).then(({ result }) => result.value, () => null) }; });
+    }
+    // 登记的脚本在每个新文档里跑完，留下一句当时有没有绑定；补跑的不带这句。
+    if (method === 'Page.addScriptToEvaluateOnNewDocument' && session === held?.session) return pass({ ...params, source: `${params.source};globalThis.ran = { path: location.pathname, bound: 'codaRemoteBrowserTell' in globalThis }` });
+    return pass(params);
+  }));
+  await until('标签页登记绑定', () => held);
+  const context = await until('新文档里登记的脚本跑过', async () => {
+    for (const id of contexts) if (await held.ask(id, 'globalThis.ran?.path') === '/') return id;
+  });
+  await until('新文档载入', () => page.events('page').at(-1)?.loading === false && page.events('page').at(-1).url.endsWith('/'));
+  // 换网页引起的补跑，这时最多还差一个来回：问过两次就在它后面了。
+  await held.ask(context, '0');
+  assert.deepEqual(await held.ask(context, '({ ...ran, now: "codaRemoteBrowserTell" in globalThis, installed: "codaDocument" in globalThis })'), { path: '/', bound: false, now: false, installed: false }, '放行之前，脚本跑过而绑定还没到');
+  held.release();
+  await until('绑定生效后补跑脚本', () => held.ask(context, 'globalThis.codaDocument === document'));
+  await alive(page);
+  assert.equal(await held.ask(context, 'ran.path'), '/', '还是那个文档，没有刷新');
 });
 
 test('接管、关闭后重开原来的标签页、崩溃后能重开', { skip }, async () => {

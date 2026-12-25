@@ -19,7 +19,7 @@ import { author, client, FakeChrome, friendOf, LOCAL, PHONE, tick, VIEWPORT } fr
 // `kept.most`：同时开着的浏览器最多有几个。
 const OWNER = '', A = friendOf('a'), B = friendOf('b');
 const manifest = JSON.parse(readFileSync(new URL('../../../plugins/remote-browser/package.json', import.meta.url), 'utf8'));
-function setup(t, { idle = 10, answers, saved = {}, save, hold = false } = {}) {
+function setup(t, { idle = 10, answers, saved = {}, save, hold = false, installer } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
   const chromes = [], kept = { pages: { [OWNER]: saved }, wiped: [], live: 0, most: 0 };
   const remote = new Remote({
@@ -35,6 +35,7 @@ function setup(t, { idle = 10, answers, saved = {}, save, hold = false } = {}) {
       },
       wipe(person) { kept.wiped.push(person); },
     },
+    installer,
     pages: { load: person => kept.pages[person] ?? {}, save: save ?? ((person, pages) => { kept.pages[person] = pages; }) },
     idleMinutes: () => idle,
   });
@@ -484,6 +485,45 @@ test('弹窗：点出弹窗的那一下没有应答，弹窗照样到页面，�
   await tick();
   assert.equal(page.events('dialog').at(-1).dialog, null);
   assert.equal((await page.act({ action: 'dialog', accept: true })).body.error.code, 'dialog_gone');
+});
+
+test('绑定生效：只在那一处已有的隔离环境里各补跑一次；跨域 iframe 的也管，没了的不出错', async t => {
+  const { chrome } = await opened(t), ran = () => chrome.of('Runtime.evaluate').map(({ params, session }) => `${session} ${params.contextId}`);
+  const context = (id, session, name = 'coda-remote-browser') => chrome.emit('Runtime.executionContextCreated', { context: { id, name } }, session);
+  const frame = async sessionId => { chrome.emit('Target.attachedToTarget', { sessionId, targetInfo: { type: 'iframe', targetId: sessionId } }, 's-t1'); await tick(); };
+  assert.deepEqual(ran(), [], '先后正常时不多问');
+  chrome.answers['Runtime.addBinding'] = null;
+  await frame('frame');
+  context(1, 's-t1');
+  for (const id of [1, 2, 3]) context(id, 'frame');
+  context(4, 'frame', '');
+  chrome.emit('Runtime.executionContextDestroyed', { executionContextId: 2 }, 'frame');
+  await tick();
+  chrome.answers['Runtime.evaluate'] = null;
+  chrome.reply('Runtime.addBinding', {});
+  await tick();
+  assert.deepEqual(ran(), ['frame 1', 'frame 3']);
+  chrome.reply('Runtime.evaluate', undefined, { message: 'Cannot find context with specified id' });
+  await frame('gone');
+  context(5, 'gone');
+  chrome.emit('Target.detachedFromTarget', { sessionId: 'gone' }, 's-t1');
+  await tick();
+  assert.deepEqual(ran(), ['frame 1', 'frame 3']);
+});
+
+test('上次没装成的记录：连上了就不再算数；正有人在开时来问安装，等它的结论', async t => {
+  const said = [], installer = { running: false, failure: null, opened() { said.push('opened'); }, start: async () => ({ state: 'done' }) };
+  const { remote, kept } = setup(t, { hold: true, installer });
+  const page = client(remote), other = client(remote, PHONE);
+  const connecting = page.connect();
+  await tick();
+  const asked = other.ask('/install', {}).then(({ body }) => said.push(body.state));
+  await tick();
+  assert.deepEqual(said, []);
+  kept.go();
+  assert.equal((await connecting).status, 200);
+  await asked;
+  assert.deepEqual(said, ['opened', 'done']);
 });
 
 test('下拉框：位置换到屏幕上，选完交回那个框架；跨域 iframe 里的也行', async t => {
