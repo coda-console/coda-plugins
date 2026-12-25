@@ -15,6 +15,7 @@
       <coda:input name="title" label="需求名" default="" description="留空时由主 Agent 在第一张任务里写" />
       <coda:input name="devices" label="设备验收" type="boolean" default="false" description="改了客户端、要在 Mac 或 iPhone 上统一验收时打开" />
       <coda:input name="device" label="验收设备" type="string" default="" description="测试机设备名，如 duo-testbed；验收期间独占它；留空不占设备" />
+      <coda:input name="offerPreauthorization" label="询问预授权合并" type="boolean" default="false" description="打开后另出一张只有你能答的卡；你在那张卡上点了「预授权」，这条需求在检查和评审都通过时自己合并" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-brief" sourceRef="start" targetRef="brief-choice" />
@@ -49,7 +50,46 @@
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" init</script>
     </scriptTask>
-    <sequenceFlow id="init-discover" sourceRef="init" targetRef="discover" />
+    <sequenceFlow id="init-preauth" sourceRef="init" targetRef="preauth-choice" />
+    <!-- 预授权合并：开关只决定出不出这张卡，给不给授权由本人在卡上答。卡与主线并行、不汇合：主线到签署时读当时的答复，没答照常出批准卡；
+         顶层结束事件用终止结束，没答的卡随运行结束撤掉。
+         授权只在出卡的那一轮有效：轮次在出卡之前记好，卡之后不再有步骤；答完才记的话，失败续跑会把旧答复记成新一轮的。空的 coda:fields 让这张卡只能由本人答。
+         通用答卡入口能拒绝任务，边界事件不写 errorRef 才接得住（写 TASK_REJECTED 接不住，运行会失败）。 -->
+    <exclusiveGateway id="preauth-choice" name="要不要问预授权" default="preauth-skip" />
+    <sequenceFlow id="preauth-skip" sourceRef="preauth-choice" targetRef="discover" />
+    <sequenceFlow id="preauth-offer" sourceRef="preauth-choice" targetRef="preauth-mark"><conditionExpression xsi:type="tFormalExpression">=inputs.offerPreauthorization</conditionExpression></sequenceFlow>
+    <scriptTask id="preauth-mark" name="记下出卡的轮次" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="attempt" /></extensionElements>
+      <script>echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"</script>
+    </scriptTask>
+    <sequenceFlow id="preauth-marked" sourceRef="preauth-mark" targetRef="preauth-fork" />
+    <parallelGateway id="preauth-fork" name="边问边继续" />
+    <sequenceFlow id="preauth-main" sourceRef="preauth-fork" targetRef="discover" />
+    <sequenceFlow id="preauth-ask" sourceRef="preauth-fork" targetRef="preauthorization" />
+    <userTask id="preauthorization" name="预授权合并" coda:assignee="user">
+      <documentation>需求：{{init.title}}
+
+点「预授权」后，这条需求在下面的条件都满足时会自己合并，不再出批准卡：
+- 每个仓的项目检查、合并前检查、GitHub 检查都通过；
+- 每个仓当前这次提交都有干净的评审结论，没有带问题放行的；
+- 设备验收不是全部跳过；
+- 合并后要跑的流程里，默认勾选的那些不需要你填字。
+
+任何一条不满足，照常出批准卡等你，卡上会写明原因。
+
+合并之后如果发现合并后流程的候选和签署时不一样，后续流程先不跑，出一张卡让你重新确认；那时合并已经完成，和你手动批准时一样。
+
+只对这一条需求、这一轮运行有效。运行中途失败又续跑的，这张卡不再生效（即使它重新出现），照常出批准卡。你之后在批准卡上点了「暂不合并」，这一轮就不再自动合并。不想预授权就点「不预授权」，或者不用管这张卡：到时候照常出批准卡。</documentation>
+      <extensionElements>
+        <coda:fields value='="[]"' />
+        <coda:choice id="authorize" name="预授权" primary="true" />
+        <coda:choice id="decline" name="不预授权" />
+      </extensionElements>
+    </userTask>
+    <boundaryEvent id="preauth-rejected" attachedToRef="preauthorization"><errorEventDefinition /></boundaryEvent>
+    <sequenceFlow id="preauth-rejected-end" sourceRef="preauth-rejected" targetRef="preauth-end" />
+    <sequenceFlow id="preauth-answered" sourceRef="preauthorization" targetRef="preauth-end" />
+    <endEvent id="preauth-end" name="预授权已处理" />
 
     <!-- 发现：环境会话读冻结环境的改动清单并严格校验；不是环境会话（动作失败，如 invalid_state）降级为多仓收集，仍只收 memberReady v1。 -->
     <serviceTask id="discover" name="读取环境改动" coda:action="session-environment-changes" />
@@ -117,9 +157,11 @@
     <sequenceFlow id="register-cleanup" sourceRef="after-register" targetRef="acceptance-cleanup"><conditionExpression xsi:type="tFormalExpression">=register.route = "cleanup"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-acceptance" sourceRef="after-register" targetRef="acceptance-heads"><conditionExpression xsi:type="tFormalExpression">=register.route = "acceptance"</conditionExpression></sequenceFlow>
     <sequenceFlow id="register-sign" sourceRef="after-register" targetRef="sign-next" />
-    <endEvent id="nothing" name="无待交付成员" />
+    <!-- 顶层的 nothing、stopped、done 都是终止结束事件：普通结束只结束自己这一支，没答的预授权卡会让运行一直挂着。 -->
+    <endEvent id="nothing" name="无待交付成员"><terminateEventDefinition /></endEvent>
     <endEvent id="stopped" name="已放弃">
       <extensionElements><coda:output name="cleanup" value='=if acceptance-cleanup.route = "stop" then acceptance-cleanup.summary else ""' /></extensionElements>
+      <terminateEventDefinition />
     </endEvent>
 
     <!-- 设备验收按当前阶段：登记后、以及开了设备验收时进入下一阶段签署前，都先验收这一阶段的各仓 head。
@@ -272,14 +314,33 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     </scriptTask>
     <sequenceFlow id="sign-record-next" sourceRef="sign-record" targetRef="sign-next" />
     <scriptTask id="sign-card" name="整理批准卡" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:output name="route" /><coda:output name="body" /><coda:output name="options" /></extensionElements>
+      <extensionElements>
+        <coda:env name="TITLE" value="=init.title" />
+        <coda:env name="PREAUTH_OFFERED" value="=inputs.offerPreauthorization" /><coda:env name="PREAUTH" value="=preauthorization" />
+        <coda:env name="PREAUTH_ATTEMPT" value="=preauth-mark.attempt" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" />
+        <coda:output name="route" /><coda:output name="body" /><coda:output name="options" />
+      </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" sign-card</script>
     </scriptTask>
     <sequenceFlow id="sign-card-route" sourceRef="sign-card" targetRef="card-gate" />
-    <!-- 本阶段总勾选项不超过 12 个直接放进单张批准卡；超过时先逐仓配置，最终卡展示冻结的清单，绝不截断、不默认取值。 -->
+    <!-- 本阶段总勾选项不超过 12 个直接放进单张批准卡；超过时先逐仓配置，最终卡展示冻结的清单，绝不截断、不默认取值。
+         预授权有效且条件都满足时不出卡：自动签署再判一次，写下签署去合并；这时不满足就回去重新整理批准卡。 -->
     <exclusiveGateway id="card-gate" name="勾选项放得下一张卡吗" default="card-approve" />
     <sequenceFlow id="card-configure" sourceRef="card-gate" targetRef="configure-next"><conditionExpression xsi:type="tFormalExpression">=sign-card.route = "configure"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="card-auto" sourceRef="card-gate" targetRef="auto-approval"><conditionExpression xsi:type="tFormalExpression">=sign-card.route = "auto"</conditionExpression></sequenceFlow>
     <sequenceFlow id="card-approve" sourceRef="card-gate" targetRef="approve" />
+    <scriptTask id="auto-approval" name="按预授权签署" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:env name="PREAUTH_OFFERED" value="=inputs.offerPreauthorization" /><coda:env name="PREAUTH" value="=preauthorization" />
+        <coda:env name="PREAUTH_ATTEMPT" value="=preauth-mark.attempt" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" />
+        <coda:output name="route" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" auto-approval</script>
+    </scriptTask>
+    <sequenceFlow id="auto-approval-route" sourceRef="auto-approval" targetRef="after-auto-approval" />
+    <exclusiveGateway id="after-auto-approval" name="自动签署成了吗" default="auto-approval-merge" />
+    <sequenceFlow id="auto-approval-sign" sourceRef="after-auto-approval" targetRef="sign-card"><conditionExpression xsi:type="tFormalExpression">=auto-approval.route = "sign"</conditionExpression></sequenceFlow>
+    <sequenceFlow id="auto-approval-merge" sourceRef="after-auto-approval" targetRef="merge" />
     <scriptTask id="configure-next" name="下一个要配置的仓" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:output name="route" /><coda:output name="body" /><coda:output name="options" /><coda:output name="page" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" configure-next</script>
@@ -315,7 +376,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     </userTask>
     <sequenceFlow id="approve-result-flow" sourceRef="approve" targetRef="approval" />
     <scriptTask id="approval" name="记录签署" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESPONSE" value="=approve" /><coda:env name="MODE" value="options" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <extensionElements><coda:env name="RESPONSE" value="=approve" /><coda:env name="MODE" value="options" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" approval</script>
     </scriptTask>
     <sequenceFlow id="approval-route" sourceRef="approval" targetRef="after-approval" />
@@ -336,7 +397,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
     </userTask>
     <sequenceFlow id="approve-list-result-flow" sourceRef="approve-list" targetRef="approval-list" />
     <scriptTask id="approval-list" name="记录签署" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESPONSE" value="=approve-list" /><coda:env name="MODE" value="list" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <extensionElements><coda:env name="RESPONSE" value="=approve-list" /><coda:env name="MODE" value="list" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" approval</script>
     </scriptTask>
     <sequenceFlow id="approval-list-route" sourceRef="approval-list" targetRef="after-approval-list" />
@@ -350,7 +411,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
          进了合并队列（自动合并已受理）保留 merging 停在「确认 PR 合并状态」；合并后与批准记录不符（head、目标分支名、缺合并提交）也停在这张卡，不跑挂点、不合后续仓。
          合并时目标分支已前进或读不到落点只记进台账，照常进合并后流程。退回登记时本轮验收与签署作废，回收本轮验收环境后再回到登记。 -->
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
-      <extensionElements><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
+      <extensionElements><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" merge</script>
     </scriptTask>
     <sequenceFlow id="merge-route" sourceRef="merge" targetRef="after-merge" />
@@ -596,7 +657,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
       </extensionElements>
     </serviceTask>
     <sequenceFlow id="result-done" sourceRef="tell-result" targetRef="done" />
-    <endEvent id="done" name="交付结束"><extensionElements><coda:output name="merged" value="=summary.text" /><coda:output name="verification" value="=verify.choice" /><coda:output name="note" value="=verify.note" /></extensionElements></endEvent>
+    <endEvent id="done" name="交付结束"><extensionElements><coda:output name="merged" value="=summary.text" /><coda:output name="verification" value="=verify.choice" /><coda:output name="note" value="=verify.note" /></extensionElements><terminateEventDefinition /></endEvent>
     <subProcess id="cancel-cleanup" name="取消时回收验收环境" triggeredByEvent="true">
       <startEvent id="cancel-start"><messageEventDefinition messageRef="cancel" /></startEvent>
       <sequenceFlow id="cancel-down" sourceRef="cancel-start" targetRef="acceptance-cancel" />

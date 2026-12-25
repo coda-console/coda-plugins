@@ -293,7 +293,9 @@ function autoSigning(ledger) {
     ledger.constructed && !acceptance && '验收阶段或提交已变',
     ledger.state !== 'signing' && '台账不在签署阶段',
   ].filter(Boolean);
-  const notice = !offered ? '' : !origin ? `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
+  const { PREAUTH_ATTEMPT, RUN_ATTEMPT } = env, resumed = PREAUTH_ATTEMPT && RUN_ATTEMPT && PREAUTH_ATTEMPT !== RUN_ATTEMPT;
+  const notice = !offered ? '' : resumed ? '这次按没有预授权处理：这条交付中途失败后续跑过，预授权卡是续跑前发出的，不再有效；续跑之后的签署都由你批准。'
+    : !origin ? `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
     : blocked.length ? `已预授权，但这次仍需你批准：${blocked.join('；')}。` : '';
   return { picked, origin: blocked.length ? null : origin, notice };
 }

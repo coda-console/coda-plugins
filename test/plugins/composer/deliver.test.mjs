@@ -1753,6 +1753,7 @@ test('develop 成员的 reviewOverride { by, reason, openFindings }：批准卡�
 // —— 10. 预授权后自动签署 ——
 // 两仓（simple 的 coda、develop 的 ui）登记好、列完合并后流程候选，停在整理批准卡之前。over 按成员改 memberReady，默认都带评审通过的证据。
 const NOTICE = /^这次按没有预授权处理：.*现在再去答那张卡，只对以后的签署有效，不改这一次。\n/;
+const RESUMED = '这次按没有预授权处理：这条交付中途失败后续跑过，预授权卡是续跑前发出的，不再有效；续跑之后的签署都由你批准。\n';
 const on = (id, name, inputs) => ({ ...joiner(id, name, inputs), default: true });
 function toSign(t, { coda = passed, ui = passed, hooks = {} } = {}) {
   const f = fixture(t);
@@ -1903,7 +1904,7 @@ test('预授权无效（没答、答了不预授权、答复人不是用户、�
   const { f, plain, card } = toSign(t), before = f.ledger();
   for (const [why, env] of Object.entries({
     没答: preauth({}, { PREAUTH: '' }), 不是JSON: preauth({}, { PREAUTH: '{' }), 不预授权: preauth({ choice: 'decline' }), 答复人是Agent: preauth({ responder: { kind: 'agent', threadId: 'thread-1' } }),
-    没有答复人: preauth({ responder: undefined }), 没完成: preauth({ result: 'cancelled' }), 上一轮答的: preauth({}, { RUN_ATTEMPT: '2' }), 答卡轮次没记下: preauth({}, { PREAUTH_ATTEMPT: '' }),
+    没有答复人: preauth({ responder: undefined }), 没完成: preauth({ result: 'cancelled' }), 出卡轮次没记下: preauth({}, { PREAUTH_ATTEMPT: '' }),
     两个轮次都没有: preauth({}, { PREAUTH_ATTEMPT: '', RUN_ATTEMPT: '' }),
   })) {
     const shown = card(env);
@@ -1912,6 +1913,12 @@ test('预授权无效（没答、答了不预授权、答复人不是用户、�
     assert.equal(shown.body.replace(NOTICE, ''), plain.body, why);
     assert.deepEqual(card({ ...env, PREAUTH_OFFERED: '' }), plain, why);
     assert.equal(f.run('auto-approval', env).outputs.route, 'sign', why);
+  }
+  // 出卡之后续跑过：答没答、什么时候答都无效，不说「现在再去答」。
+  for (const PREAUTH of [preauth().PREAUTH, '']) {
+    const env = preauth({}, { PREAUTH, RUN_ATTEMPT: '2' });
+    assert.deepEqual(card(env), { ...plain, body: RESUMED + plain.body });
+    assert.equal(f.run('auto-approval', env).outputs.route, 'sign');
   }
   assert.deepEqual(f.ledger(), before);
 });
@@ -1933,7 +1940,7 @@ test('续跑后的新一轮不沿用旧的自动签署合并后面的仓：退�
     f.sign({});
     const again = f.run('sign-card', preauth({}, { RUN_ATTEMPT: attempt })).outputs;
     assert.equal(again.route, 'approve');
-    assert.match(again.body, NOTICE);
+    if (attempt) assert.ok(again.body.startsWith(RESUMED)); else assert.match(again.body, NOTICE);
   }
   const { f } = approvedTwo(t);
   assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks');

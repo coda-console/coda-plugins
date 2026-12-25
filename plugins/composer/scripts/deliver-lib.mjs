@@ -109,7 +109,7 @@ export const reviewPassOf = ({ reviewPass: pass }) => isObject(pass) && [pass.he
 // 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }。旧记录没有它，按来源未记录处理。
 export const PREAUTHORIZED = 'preauthorization';
 // 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null。
-// 有效须是本人答了「预授权」，且答卡时的轮次就是现在的轮次；轮次没记下（答完还没标记、续跑后的新一轮）也是无效。
+// 有效须是本人答了「预授权」，且出卡时的轮次就是现在的轮次：续跑后是新的一轮，续跑前出的卡什么时候答都无效；轮次没记下也是无效。
 export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RUN_ATTEMPT }) {
   let answer;
   try { answer = JSON.parse(PREAUTH || 'null'); } catch { answer = null; }
