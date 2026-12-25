@@ -23,11 +23,12 @@ export function testGroups(cwd = process.cwd()) {
 // 单个文件就比一个分片该跑的时间长的，按顶层用例再切成几份，由 test/slice-loader.mjs 照 CODA_TEST_SLICES 只登记自己那份。
 // 能切的前提：用例各自独立，不靠同文件里前一个用例留下的状态。
 export const SLICES = {
-  'test/plugins/composer/deliver.test.mjs': 5, 'test/plugins/composer/develop.test.mjs': 4, 'test/plugins/composer/deliver-acceptance.test.mjs': 2,
-  'test/plugins/composer/develop-contract.test.mjs': 2, 'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/codex/packaged-runtime.test.mjs': 2,
-  'test/scripts/check-plugin-runtime-sealed.test.mjs': 2,
+  'test/plugins/composer/develop.test.mjs': 6, 'test/plugins/composer/deliver.test.mjs': 6, 'test/plugins/composer/develop-contract.test.mjs': 3,
+  'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/composer/deliver-acceptance.test.mjs': 2, 'test/plugins/composer/develop-acceptance.test.mjs': 2,
+  'test/plugins/codex/packaged-runtime.test.mjs': 3, 'test/plugins/codex/isolated-runtime.test.mjs': 2,
+  'test/scripts/check-plugin-runtime-sealed.test.mjs': 3, 'test/plugins/remote-browser/view-chrome.test.mjs': 2,
 };
-const DEFAULT_SECONDS = 2;
+const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
 const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
 
 // 第 i 个分片要跑的文件与切片：从最慢的装起，每次放进当前最轻的分片；同一文件的几份放进不同分片。结果只由文件清单和耗时表决定，各分片各算各的也一致。
