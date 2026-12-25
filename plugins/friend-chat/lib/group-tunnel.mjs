@@ -11,7 +11,7 @@
 // - 单聊：context 是单聊会话 ID，一跳直连，不经中继。每位此刻可对话的好友有一个 AbortController，不再可对话即 abort，进出两向的单聊流都立即断开；
 //   放行判断只在 `directFile` 一处，不放行的一律答 not_found。旧版端点不认单聊，拨过去是 denied；
 // - 正在输入（端点 `typing`，只在单聊）：直连与放行同单聊附件，不放行的在 `authorize` 就拒。一次输入一条流，开着就是在输入：先一行 `{ v: 1 }`，之后每个空行是一次心跳，
-//   不带任何内容；这一行超过 1 KiB、写了别的、心跳太密，或 8 秒没有心跳，都断开。同一位好友只留最新的一条；
+//   不带任何内容；这一行超过 1 KiB、写了别的、心跳太密，或 8 秒没有心跳，都断开。同一位好友只留最新打了招呼的一条，没打招呼就关的不影响已有的；
 // - 撤回：每次应答之前先等 `reclaim(context, sha256)` 把已生效的撤回落到附件存储上，没做成就断开、不给；正在传的由 `cutFile` 按（对话, 摘要）断开。
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
@@ -35,7 +35,7 @@ const TYPING_IDLE_MS = 8000, TYPING_SLACK = 8, NEWLINE = 0x0a;
 export function createGroupTunnels(coda, { snapshot, direct, attachments, reclaim, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   // terms：在籍的群 → 本人任期与它的控制器；directs：此刻可对话的好友的单聊会话 ID → 控制器。
   // serving：正在应答的 { context, sha256, ctrl }。
-  // typers：单聊会话 ID → 对方在输入的那条流；typing：谁在收，见 receiveTyping。
+  // typers：单聊会话 ID → 对方在输入的那条流（打过招呼的）；typing：谁在收，见 receiveTyping。
   const terms = new Map(), directs = new Map(), serving = new Set(), typers = new Map();
   let typing = null;
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -129,8 +129,6 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
   async function handleTyping({ context }, stream, { signal }) {
     const ctrl = directs.get(context);
     if (!ctrl) { stream.destroy(); return; }
-    typers.get(context)?.destroy();
-    typers.set(context, stream);
     const cut = AbortSignal.any([ctrl.signal, signal]), destroy = () => stream.destroy(), openedAt = now();
     cut.addEventListener('abort', destroy, { once: true });
     if (cut.aborted) destroy();
@@ -147,6 +145,8 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
           if (at < 0) continue;
           if (!isHello(head.subarray(0, at))) break;
           greeted = true;
+          typers.get(context)?.destroy();
+          typers.set(context, stream);
           data = head.subarray(at + 1);
         }
         beats += data.length;

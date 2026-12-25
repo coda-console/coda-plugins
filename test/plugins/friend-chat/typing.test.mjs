@@ -1,4 +1,5 @@
 // 单聊的「正在输入」：几台真实的机器经 group-network-host.mjs 的隧道直连，从一头的草稿流走到另一头会话记录的 status.activity。
+// 末尾几条只测拨号的取舍（typing.mjs 本身）：假时钟、假拨号，拨到什么时候、成不成由测试定。
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -6,7 +7,9 @@ import { duplexPair } from 'node:stream';
 import { test } from 'node:test';
 import { convOf, groupOf, keyOf, messages, network } from './attachment-fixtures.mjs';
 import { groupNetwork, keypair } from './group-network-host.mjs';
+import { manualClock } from './host.mjs';
 import { activity, calm, dials, draftOn, hides, pass, shows, snapshot, typed } from './typing-fixtures.mjs';
+import { createTyping } from '../../../plugins/friend-chat/lib/typing.mjs';
 
 const SHARE = 'friend-chat.shareTyping', PROVIDE = 'friend-chat.provideSessions';
 const statusOf = async (node, other) => (await node.sessions())[keyOf(node, other)].status;
@@ -168,6 +171,30 @@ test('同一位好友只留最新的一条：旧的断开，它的结束不影�
   second.mine.end();
   await second.served;
   await hides(b, a);
+});
+
+test('好友两台电脑：一台迟到的流没打招呼就关，不动另一台正在显示的；打了招呼才顶掉它', async t => {
+  const net = groupNetwork(t), a = await net.node('A', { sessions: true }), a2 = await net.node('A2', { sessions: true, sameRoot: a }), b = await net.node('B', { sessions: true });
+  for (const one of [a, a2]) net.befriend(b, one);
+  for (const node of [a, a2, b]) { await node.settled(); await node.service.settled(); }
+  const showing = ask(b, a2);
+  showing.mine.write('{"v":1}\n');
+  await shows(b, a2);
+  const late = ask(b, a);
+  await calm(b);
+  late.mine.end();
+  await late.served;
+  await calm(b);
+  assert.deepEqual([showing.theirs.destroyed, Boolean(await activity(b, a2))], [false, true]);
+  const silent = ask(b, a);
+  await pass(net, 4000, b);
+  showing.mine.write('\n');
+  await pass(net, 4000, b);
+  assert.deepEqual([silent.theirs.destroyed, showing.theirs.destroyed, Boolean(await activity(b, a2))], [true, false, true], '一直不打招呼的 8 秒断开');
+  const next = ask(b, a);
+  next.mine.write('{"v":1}\n');
+  await calm(b);
+  assert.deepEqual([showing.theirs.destroyed, next.theirs.destroyed, Boolean(await activity(b, a))], [true, false, true]);
 });
 
 test('放行同单聊附件：只认这段单聊的那位好友；别人、群、已解除的、关着显示的都不收', async t => {
@@ -358,4 +385,111 @@ test('草稿流只给本机客户端；写法不对答 400，别的插件 forbid
   for (const bad of ['不是 JSON', '{"version":1}', '{"text":"x"}', '{"text":1,"version":1}']) assert.equal((await snapshot(a, key, bad)).status, 400, bad);
   await assert.rejects((await draftOn(a, key, { caller: { plugin: 'other' } })).answer, { code: 'forbidden' });
   assert.equal(net.tunnels.length, 0);
+});
+
+/** 只有 typing.mjs：好友有 `machines` 这几台；`calls` 按先后记每次拨号 `{ machine, signal, ok(), fail(code), got, stream }`（毁掉 `stream` 就是被对方关掉），`got` 是对方收到的。 */
+function dialer(machines) {
+  const clock = manualClock(), calls = [], me = { clock, calls, peer: { author: 'P', machines: new Set(machines) } };
+  const open = ({ machine, signal }) => new Promise((resolve, reject) => {
+    const [mine, theirs] = duplexPair(), call = { machine, signal, got: '', stream: mine, ok: () => resolve(mine), fail: code => reject(Object.assign(new Error(code), { code })) };
+    mine.on('error', () => {});
+    theirs.on('error', () => {}).on('data', chunk => { call.got += chunk; });
+    signal.addEventListener('abort', () => { mine.destroy(new Error('已取消')); reject(signal.reason); });
+    calls.push(call);
+  });
+  me.typing = createTyping({ peerOf: () => me.peer, open, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  me.type = text => me.typing.frame('c', { frames: 1 }, typed(text));
+  /** 打一两个字就清空。 */
+  me.brief = () => { me.type('一'); me.type(''); };
+  me.machines = (from = 0) => calls.slice(from).map(call => call.machine);
+  return me;
+}
+
+test('离线时一分钟里几十次短输入：每台只拨一次，没拨通从那时起 60 秒后才再拨', async () => {
+  const { clock, calls, brief, machines } = dialer(['B', 'B2']);
+  for (let i = 0; i < 34; i++) {
+    brief();
+    if (i === 1) for (const call of calls) call.fail('next_unavailable');
+    await calm();
+    await clock.advance(1800);
+  }
+  assert.deepEqual(machines(), ['B', 'B2']);
+  await clock.advance(600);
+  brief();
+  assert.deepEqual(machines(2), ['B', 'B2']);
+});
+
+test('拨通前已经停了：不取消，拨通了对方一个字节都收不到就关；算收下过，不记冷却', async () => {
+  const { calls, brief, machines, type } = dialer(['B', 'B2']);
+  brief();
+  assert.equal(calls[0].signal.aborted, false);
+  calls[0].ok();
+  await calm();
+  assert.deepEqual([calls[0].got, calls[0].stream.destroyed], ['', true]);
+  type('二');
+  assert.deepEqual(machines(2), ['B'], '马上再打就能拨');
+});
+
+test('拨通前停了又开始：不另拨，用在正在进行的这次输入上，心跳与停下照常', async () => {
+  const { clock, calls, brief, type, machines } = dialer(['B']);
+  brief();
+  type('二');
+  calls[0].ok();
+  await calm();
+  assert.equal(calls[0].got, '{"v":1}\n');
+  await clock.advance(3000);
+  await calm();
+  assert.equal(calls[0].got, '{"v":1}\n\n');
+  type('');
+  await calm();
+  assert.equal(calls[0].stream.destroyed, true);
+  type('三');
+  assert.deepEqual(machines(), ['B', 'B'], '自己关的不记冷却');
+});
+
+test('拨号途中他不再可对话：还在打也不送出去', async () => {
+  const me = dialer(['B']);
+  me.type('一');
+  me.peer = null;
+  me.calls[0].ok();
+  await calm();
+  assert.deepEqual([me.calls[0].got, me.calls[0].stream.destroyed], ['', true]);
+});
+
+test('拨号中全部停下：立即取消，不记冷却，马上再打就能拨', async () => {
+  for (const begin of ['type', 'brief']) {
+    const me = dialer(['B']);
+    me[begin]('一');
+    me.typing.stopAll();
+    assert.equal(me.calls[0].signal.aborted, true);
+    me.type('二');
+    assert.deepEqual(me.machines(), ['B', 'B'], '取消的还没收尾也不挡');
+    await calm();
+    me.type('');
+    me.type('二二');
+    assert.equal(me.calls.length, 2, '取消的收尾不算这一次拨完');
+    me.typing.stopAll();
+    await calm();
+    me.type('三');
+    assert.deepEqual(me.machines(), ['B', 'B', 'B'], '取消的不记冷却');
+  }
+});
+
+test('对方两台、一通一不通：各记各的', async () => {
+  const { clock, calls, brief, type, machines } = dialer(['B', 'B2']);
+  brief();
+  calls[1].fail('next_unavailable');
+  await calm();
+  calls[0].ok();
+  await calm();
+  await clock.advance(60_000);
+  type('二');
+  assert.deepEqual(machines(2), ['B'], 'B2 的冷却过了也只拨收下的');
+  calls[2].ok();
+  await calm();
+  calls[2].stream.destroy();
+  await calm();
+  type('');
+  brief();
+  assert.deepEqual(machines(3), ['B2'], 'B 刚被关掉，B2 的早过了');
 });

@@ -2,42 +2,49 @@
 // - 收到带 `steps`、文字不空、并且比上一帧变了的一帧，算在输入，管 5 秒，期间再变就续上；文字清空、消息发出、草稿流断了，立即算停；
 // - App 每帧单独开一条流、写完就关（草稿快照）时，流正常结束不是停下：只带了一帧就正常结束的流不算断，停没停由那 5 秒说了算；
 // - 草稿内容不存、不发、不记日志：比有没有变只留最近一帧的版本与摘要，只在内存里；
-// - 拨不通、被对方关掉：这次算了，那台 60 秒内不再拨；对方没有这个端点（旧版）是 10 分钟。收下过的电脑记着，下次只拨它们。
+// - 一台电脑同一时间至多一次拨号，不因为停下而取消，拨到有结果为止（宿主管时限，整个开通至多 15 秒）；拨通时正在输入（哪怕停过又开始）就用在这次输入上，
+//   已经不在输入、或此刻不该告诉他了，一个字节不写就关；关了开关、插件停下才立即取消；
+// - 拨不通、被对方关掉：这次算了，那台 60 秒内不再拨；对方没有这个端点（旧版）是 10 分钟。自己取消、自己关的不算。收下过的电脑记着，下次只拨它们。
 import { createHash } from 'node:crypto';
 
 const PAUSE = 5000, HEARTBEAT = 3000, REST = 60_000, OLD_REST = 600_000;
 export const HELLO = '{"v":1}\n', BEAT = '\n';
 const markOf = text => createHash('sha256').update(text).digest('hex');
 
-/** `peerOf(conv)`：此刻可以告诉他的那位好友 `{ author, machines }`，不该告诉就没有；`open({ peer, machine, signal })`：拨他的一台电脑，给 Duplex。 */
+/** `peerOf(conv)`：此刻可以告诉他的那位好友 `{ author, machines }`，不该告诉就没有；`open({ peer, machine, signal })`：拨他的一台电脑，给 Duplex；`signal` 中止就放弃拨号，拨通了的随之销毁。 */
 export function createTyping({ peerOf, open, now, setTimer, clearTimer }) {
-  // seen：单聊 → 最近一帧 { version, mark }；bursts：单聊 → 正在进行的一次输入；accepted：收下过的机器；resting：机器 → 这之前不拨。
-  const seen = new Map(), bursts = new Map(), accepted = new Set(), resting = new Map();
+  // seen：单聊 → 最近一帧 { version, mark }；bursts：单聊 → 正在进行的一次输入；accepted：收下过的机器；resting：机器 → 这之前不拨；
+  // dialing：正在拨、还没有结果的机器 → 它的控制器。burst.lines：已拨通的流 → 它的控制器，自己关都经它，与被对方关掉分得开。
+  const seen = new Map(), bursts = new Map(), accepted = new Set(), resting = new Map(), dialing = new Map();
 
   function rest(machine, ms) {
     accepted.delete(machine);
     resting.set(machine, now() + ms);
   }
-  async function dial({ ctrl: { signal }, streams }, peer, machine) {
+  async function dial(conv, peer, machine) {
+    const ctrl = new AbortController(), { signal } = ctrl;
     let stream;
+    dialing.set(machine, ctrl);
     try { stream = await open({ peer, machine, signal }); } catch (e) {
       if (!signal.aborted) rest(machine, e?.code === 'endpoint_unavailable' ? OLD_REST : REST);
       return;
-    }
-    accepted.add(machine);
-    streams.add(stream);
+    } finally { if (dialing.get(machine) === ctrl) dialing.delete(machine); }
     stream.on('error', () => {});
-    stream.once('close', () => { streams.delete(stream); if (!signal.aborted) rest(machine, REST); });
+    accepted.add(machine);
+    const burst = bursts.get(conv);
+    if (signal.aborted || !burst || !peerOf(conv)?.machines.has(machine)) return ctrl.abort();
+    burst.lines.set(stream, ctrl);
+    stream.once('close', () => { burst.lines.delete(stream); if (!signal.aborted) rest(machine, REST); });
     stream.resume();
     stream.write(HELLO);
   }
   function start(conv, { author, machines }) {
-    const burst = { source: null, idle: null, beat: null, ctrl: new AbortController(), streams: new Set() };
-    const beat = () => { burst.beat = setTimer(() => { for (const stream of burst.streams) stream.write(BEAT); beat(); }, HEARTBEAT); };
+    const burst = { source: null, idle: null, beat: null, lines: new Map() };
+    const beat = () => { burst.beat = setTimer(() => { for (const stream of burst.lines.keys()) stream.write(BEAT); beat(); }, HEARTBEAT); };
     bursts.set(conv, burst);
     beat();
     const known = [...machines].filter(machine => accepted.has(machine));
-    for (const machine of known.length ? known : machines) if (!(resting.get(machine) > now())) dial(burst, author, machine);
+    for (const machine of known.length ? known : machines) if (!dialing.has(machine) && !(resting.get(machine) > now())) dial(conv, author, machine);
     return burst;
   }
   function stop(conv) {
@@ -46,7 +53,7 @@ export function createTyping({ peerOf, open, now, setTimer, clearTimer }) {
     bursts.delete(conv);
     clearTimer(burst.idle);
     clearTimer(burst.beat);
-    burst.ctrl.abort();
+    for (const ctrl of burst.lines.values()) ctrl.abort();
   }
 
   return {
@@ -72,6 +79,11 @@ export function createTyping({ peerOf, open, now, setTimer, clearTimer }) {
       if (seen.has(conv)) seen.get(conv).mark = markOf('');
       stop(conv);
     },
-    stopAll() { for (const conv of [...bursts.keys()]) stop(conv); },
+    /** 不再告诉任何人：正在传的关掉，正在拨的取消。 */
+    stopAll() {
+      for (const conv of [...bursts.keys()]) stop(conv);
+      for (const ctrl of dialing.values()) ctrl.abort();
+      dialing.clear();
+    },
   };
 }
