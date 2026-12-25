@@ -8,11 +8,14 @@ on:
 permissions:
   contents: read
 
+# 同一个 PR 推了新提交，旧提交还没跑完的检查就取消。publish.yml 调用时各按各的运行，不取消。
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    outputs:
-      groups: ${{ steps.plan.outputs.groups }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,18 +29,16 @@ jobs:
       - run: npm ci
       - name: 静态校验插件清单与工作流
         run: node scripts/check-plugins.mjs
-      - id: plan
-        run: |
-          groups=$(node scripts/ci-tests.mjs --matrix)
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
+  # 分片数只写在这里；每个分片跑哪些文件由 scripts/ci-tests.mjs 按 scripts/ci-durations.json 的实测耗时算。不等 prepare，两边同时开始。
   tests:
-    needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(needs.prepare.outputs.groups) }}
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     runs-on: ubuntu-latest
+    env:
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,15 +50,17 @@ jobs:
             plugins/*/package-lock.json
       - run: npm ci
       - run: node scripts/install-plugins.mjs
+      - name: 这个分片要另装什么
+        id: needs
+        run: node scripts/ci-tests.mjs --needs "$SHARD" >> "$GITHUB_OUTPUT"
       # Pi 程序是 plugins/pi 的开发依赖（@earendil-works/pi-coding-agent，版本由它的 package-lock.json 钉住），
-      # pi 组和 other 组的隔离门禁都需要它。install-plugins.mjs 会省略开发依赖，所以排在它之后。
+      # pi 的测试和隔离门禁都需要它；装它只要几秒，每个分片都装。install-plugins.mjs 会省略开发依赖，所以排在它之后。
       - name: 装 plugins/pi 的开发依赖（Pi 程序）
-        if: matrix.group == 'pi' || matrix.group == 'other'
         working-directory: plugins/pi
         run: npm ci --ignore-scripts --no-audit --no-fund
-      # check-plugin-runtime-sealed.test.mjs 在 other 组，所有真实入口都必须通过，不能跳过。
+      # check-plugin-runtime-sealed.test.mjs 的所有真实入口都必须通过，不能跳过。
       - name: 安装回环验证用 agy 1.5.30（Linux x64）
-        if: matrix.group == 'other'
+        if: steps.needs.outputs.agy == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/agy"
           cd "$RUNNER_TEMP/agy"
@@ -70,16 +73,13 @@ jobs:
       # --live 仍手动运行。
       - name: 运行测试
         timeout-minutes: 15
-        env:
-          GROUP: ${{ matrix.group }}
-        run: node scripts/ci-tests.mjs "$GROUP"
+        run: node scripts/ci-tests.mjs --shard "$SHARD"
       # 插件依赖的 Pi 接口与验证过的 Pi（compat/pi-surface.json、pi-snapshot.json）一致；只读，不写快照。
       - name: Pi 兼容检查（验证过的 Pi）
-        if: matrix.group == 'pi'
+        if: matrix.shard == 1
         timeout-minutes: 10
         run: node plugins/pi/scripts/check-pi-compat.mjs --pi plugins/pi/node_modules/.bin/pi
-      - name: 检查没有改动仓库文件
-        if: matrix.group == 'pi'
+      - name: 检查测试没有改动仓库文件
         run: git diff --exit-code
 
   # 保留 PR 的 check 入口。前置检查失败、分组失败或跳过都不能放行。
