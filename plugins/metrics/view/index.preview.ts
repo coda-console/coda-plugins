@@ -47,7 +47,7 @@ export default {
       storage,
       describe: (_: unknown, { sourceId, cursor = "0" }: { sourceId: string; cursor?: string }) => {
         const all = series.slice(0, sources.find((one) => one.sourceId === sourceId)?.seriesCount), next = Number(cursor) + PAGE;
-        return { series: all.slice(Number(cursor), next), nextCursor: next < all.length ? String(next) : null };
+        return { series: all.slice(Number(cursor), next).map((one) => ({ ...one, seriesId: `${sourceId}/${one.seriesId}` })), nextCursor: next < all.length ? String(next) : null };
       },
       "preview-retention": (_: unknown, to: Retention) => {
         const affected = sources.map((one) => ({ sourceId: one.sourceId, sourceName: one.sourceName, ...cut(one, to) }));

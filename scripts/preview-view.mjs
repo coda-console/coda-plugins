@@ -20,14 +20,22 @@ async function bridge(dir, name) {
       import data from './${name}.preview.ts';
       import { createFakeCoda } from ${JSON.stringify(FAKE)};
       const query = new URLSearchParams(location.search);
-      const { coda, control } = createFakeCoda(data, { platform: query.get('platform') ?? 'mac', theme: query.get('theme') ?? 'light' });
+      // 同 App：框和页面一样高，外框滚；看得见的那一块经 --coda-visible-* 告诉页面。
+      const { coda, control } = createFakeCoda(data, { platform: query.get('platform') ?? 'mac', theme: query.get('theme') ?? 'light',
+        composer: query.get('composer') === '1', onShare: item => parent.postMessage({ shared: item.args }, '*'), onScrollTo: top => parent.postMessage({ scrollTo: top }, '*') });
       window.coda = coda;
       window.codaFake = control;
       document.documentElement.style.background = 'var(--coda-background)';
+      addEventListener('DOMContentLoaded', () => new ResizeObserver(() => parent.postMessage({ height: document.body.offsetHeight }, '*')).observe(document.body));
       addEventListener('message', event => {
         if (event.source !== parent) return;
-        if (event.data.theme) control.theme(event.data.theme);
-        if (event.data.offline !== undefined) control.offline(event.data.offline ? coda.machines.map(machine => machine.id) : []);
+        const { theme, offline, composer, fail, open, visible } = event.data;
+        if (theme) control.theme(theme);
+        if (offline !== undefined) control.offline(offline ? coda.machines.map(machine => machine.id) : []);
+        if (composer !== undefined) control.context({ composer });
+        if (fail !== undefined) control.fail('share', fail ? { code: 'conflict', message: '输入框正在填写卡片或流程参数，请先完成或关闭后再试' } : undefined);
+        if (open) control.open(open);
+        if (visible) for (const [name, value] of Object.entries(visible)) document.documentElement.style.setProperty('--coda-visible-' + name, value + 'px');
       });` },
     bundle: true, write: false, format: 'iife', charset: 'utf8', tsconfigRaw: {}, logLevel: 'silent',
   });
@@ -45,7 +53,8 @@ body { margin: 0; font: 13px/1.5 -apple-system, system-ui, sans-serif; backgroun
 #controls { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; padding: 8px 12px; background: #1c1c1e; color: #fff; }
 #controls label { display: flex; gap: 4px; align-items: center; }
 #error { margin: 0; padding: 8px 12px; background: #7a1f1f; color: #fff; white-space: pre-wrap; }
-iframe { display: block; margin: 12px auto; max-width: 100%; height: 640px; border: 0; }
+#screen { margin: 12px auto; max-width: 100%; height: 640px; overflow: auto; }
+iframe { display: block; width: 100%; min-height: 100%; border: 0; }
 </style>
 </head>
 <body>
@@ -55,23 +64,43 @@ iframe { display: block; margin: 12px auto; max-width: 100%; height: 640px; bord
 <label>设备 <select name="platform"><option value="mac">Mac</option><option value="ios">iPhone</option></select></label>
 <label>宽度 <select name="width"><option value="360">360</option><option value="760" selected>760</option></select></label>
 <label><input type="checkbox" name="offline">断线</label>
+<label><input type="checkbox" name="composer" checked>旁边有输入框</label>
+<label><input type="checkbox" name="fail">放进输入框会失败</label>
+<button type="button" name="back" disabled>点回刚放进去的</button>
+<button type="button" name="gone" disabled>点回一条已删掉的</button>
 <label><input type="checkbox" name="old">旧版 App（没有页面库）</label>
 </form>
 <pre id="error" hidden></pre>
-<iframe title="插件页面" sandbox="allow-scripts"></iframe>
+<div id="screen"><iframe title="插件页面" sandbox="allow-scripts"></iframe></div>
 <script>
-const form = document.getElementById('controls'), frame = document.querySelector('iframe'), error = document.getElementById('error');
-const { theme, platform, width, offline, old } = form.elements;
+const form = document.getElementById('controls'), screen = document.getElementById('screen'), frame = document.querySelector('iframe'), error = document.getElementById('error');
+const { theme, platform, width, offline, old, composer, fail, back, gone } = form.elements;
 const tell = value => frame.contentWindow.postMessage(value, '*');
+const visible = () => tell({ visible: { top: screen.scrollTop, height: screen.clientHeight } });
+let shared;
 const open = () => {
-  frame.style.width = width.value + 'px';
-  frame.src = (old.checked ? '/old' : '') + '/plugin/${path}?platform=' + platform.value + '&theme=' + theme.value;
+  screen.style.width = width.value + 'px';
+  screen.scrollTop = 0;
+  frame.style.height = '';
+  frame.src = (old.checked ? '/old' : '') + '/plugin/${path}?platform=' + platform.value + '&theme=' + theme.value + (composer.checked ? '&composer=1' : '');
 };
-const paint = () => { frame.style.background = theme.value === 'dark' ? '#1e1e1e' : '#f8f8f8'; };
-frame.addEventListener('load', () => { if (offline.checked) tell({ offline: true }); });
+const paint = () => { screen.style.background = theme.value === 'dark' ? '#1e1e1e' : '#f8f8f8'; };
+frame.addEventListener('load', () => { visible(); if (offline.checked) tell({ offline: true }); if (fail.checked) tell({ fail: true }); });
+addEventListener('message', ({ source, data }) => {
+  if (source !== frame.contentWindow) return;
+  if (data.height !== undefined) frame.style.height = data.height + 'px';
+  if (data.scrollTo !== undefined) screen.scrollTop = data.scrollTo;
+  if (data.shared) { shared = data.shared; back.disabled = gone.disabled = false; }
+});
+screen.onscroll = visible;
 theme.onchange = () => { paint(); tell({ theme: theme.value }); };
 offline.onchange = () => tell({ offline: offline.checked });
-width.onchange = () => { frame.style.width = width.value + 'px'; };
+composer.onchange = () => tell({ composer: composer.checked });
+fail.onchange = () => tell({ fail: fail.checked });
+back.onclick = () => tell({ open: shared });
+// 只把认那一条的最后一个参数换成不存在的：外层（来源之类）还在。
+gone.onclick = () => tell({ open: { ...shared, [Object.keys(shared).at(-1)]: 'gone' } });
+width.onchange = () => { screen.style.width = width.value + 'px'; };
 platform.onchange = old.onchange = open;
 new EventSource('/events').onmessage = event => {
   const { problem } = JSON.parse(event.data);

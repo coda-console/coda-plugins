@@ -8,6 +8,7 @@
 // 预览重算或发布失败时不回滚已提交的数据改动：previewDirty（刷新或发布还欠着）保持为真，直到后续刷新成功并发布成功才清掉；
 // 只有 apply-retention、purge-source 在刷新失败时不发布过期预览，启动、shape() 变化与常规 tick 仍按当前记录内容是否有差异决定是否发布，
 // 超预算期间内容不再变时不会重复发布；两个写操作的结果里带 previewSynced 与脱敏后的 previewError，让调用方知道目录里的预览还没跟上。
+import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { Scheduler } from './lib/scheduler.mjs';
@@ -127,6 +128,9 @@ export async function activate(coda) {
     try { store.close(); } catch (error) { report('关闭时序库失败')(error); }
     store = null;
   });
+  // 宿主打开带 main 的插件视图时，只认模块经 coda.views.register 登记过的处理者，没登记就拒绝（view_failed）。
+  // 页面只走 window.coda，不靠处理者下发 message 或 collection，所以 open 是空的；在任何等待之前登记，库与采样没就绪时页面也能打开。
+  for (const { id } of JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).contributes.views) own(coda.views.register(id, { open() {} }));
   scheduler = new Scheduler({ coda, store, self: () => machine.id, intervalMs: DEFAULT_INTERVAL_SECONDS * 1000, notify });
   own(coda.settings.onChange(settings => { notified = true; if (!stopped) applySettings(settings); }));
   const settings = await coda.settings.get();
