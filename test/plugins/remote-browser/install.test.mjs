@@ -322,6 +322,43 @@ test('装好了却开不了：给试开的原因，不算装好', async t => {
   assert.match(reason, /沙箱不可用/);
 });
 
+// 包管理器写出了浏览器文件才报错。`program` 是写出来的，修改时间总是包里带的那个。
+const BROKEN = '#!/bin/sh\nexit 1\n';
+async function interrupted(t, program) {
+  const box = await machine(t, { answers: { ' -y /': () => { box.unpack(program); return { code: 100, text: 'E: dpkg was interrupted' }; } } });
+  box.unpack = program => { box.appear(box.chrome, program); utimesSync(box.chrome, 1, 1); };
+  await box.install();
+  return { box, first: await box.finished() };
+}
+const INTERRUPTED = { state: 'failed', reason: '这台机器上次安装软件时中断了。可以在那台机器上执行下面的命令，做完它再点「重试安装」。', command: 'sudo dpkg --configure -a' };
+const opens = box => readFileSync(join(box.dir, 'log'), 'utf8').trim().split('\n').length;
+
+test('报了错却留下打不开的浏览器：给机主原因和命令，连接失败时也给；好友只听说要对方装', async t => {
+  const { box, first } = await interrupted(t, BROKEN);
+  assert.deepEqual([first, await box.now()], [INTERRUPTED, INTERRUPTED]);
+  assert.deepEqual(await box.connect(), [503, { error: { code: 'browser_unavailable', message: `${box.chrome} 启动不了` }, install: INTERRUPTED }]);
+  assert.deepEqual(await box.connect(friendOf('a')), [503, { error: { code: 'browser_unavailable', message: '请对方先安装浏览器' } }]);
+});
+
+test('报了错但浏览器打得开：算装好，只试开一次', async t => {
+  const { box, first } = await interrupted(t, PROGRAM);
+  assert.deepEqual([first, await box.now(), opens(box)], [{ state: 'done' }, { state: 'done' }, 1]);
+});
+
+test('照命令修好后点重试：文件的修改时间没变也算装好，不再装一遍', async t => {
+  const { box } = await interrupted(t, BROKEN);
+  box.unpack(PROGRAM);
+  assert.deepEqual([await box.install(), box.jobs], [{ state: 'done' }, 1]);
+});
+
+test('没修就点重试：再装一遍，装好的文件修改时间没变也认得出', async t => {
+  const { box } = await interrupted(t, BROKEN);
+  box.answers[' -y /'] = () => { box.unpack(PROGRAM); return OK; };
+  box.alive = true;
+  assert.equal((await box.install()).state, 'running');
+  assert.deepEqual([await box.finished(), box.jobs], [{ state: 'done' }, 2]);
+});
+
 test('安装进程脱离宿主：起它的 shell 退出时，它已经在自己的会话里，不带插件的令牌', { skip: process.platform !== 'linux' && '只有 Linux 上有 setsid' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'remote-browser-detach-')), out = join(dir, 'out');
   t.after(() => rmSync(dir, { recursive: true, force: true }));

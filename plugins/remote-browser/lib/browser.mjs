@@ -197,7 +197,10 @@ export class Browser {
     this.#sessions.set(session, tab);
     this.#send(tab, 'Page.enable', {}, session);
     this.#send(tab, 'Runtime.enable', {}, session);
-    this.#send(tab, 'Runtime.addBinding', { name: BINDING, executionContextName: WORLD }, session);
+    // 绑定生效前就有的隔离环境，脚本在那里什么也没装：各补跑一次。之后才有的，一生出来就带着绑定。
+    this.#send(tab, 'Runtime.addBinding', { name: BINDING, executionContextName: WORLD }, session).then(() => {
+      for (const world of tab.worlds.values()) if (world.session === session) this.#send(tab, 'Runtime.evaluate', { contextId: world.context, expression: SOURCE }, session);
+    }, quiet);
     this.#send(tab, 'Page.addScriptToEvaluateOnNewDocument', { source: SOURCE, worldName: WORLD, runImmediately: true }, session);
     this.#send(tab, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] }, session);
   }
