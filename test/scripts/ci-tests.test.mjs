@@ -4,7 +4,7 @@ import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
 
 test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agent 净室门禁', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -37,9 +37,11 @@ test('CI 分片合起来不重不漏地覆盖 npm test 的全部文件和切片'
     const expected = globSync(pattern).flatMap(file => { const k = Math.min(SLICES[file] ?? 1, n); return Array.from({ length: k }, (_, i) => `${file}#${k > 1 ? `${i + 1}/${k}` : null}`); });
     assert.deepEqual(pieces.map(p => `${p.file}#${p.slice}`).sort(), expected.sort());
     for (const bin of bins) assert.equal(new Set(bin.pieces.map(p => p.file)).size, bin.pieces.length, '同一文件的两份不能进同一分片');
+    if (n > 1) for (const bin of bins) assert.ok(bin.pieces.filter(p => ALONE.test(p.file)).length <= 1, '真 Chrome 的文件每个分片至多一个');
     assert.ok(bins.some(bin => needs(bin).agy));
   }
   const files = globSync(pattern);
+  assert.ok(files.some(file => ALONE.test(file)));
   for (const file of [...Object.keys(SLICES), ...Object.keys(JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')))].map(name => name.replace(/#.*$/, ''))) assert.ok(files.includes(file), `${file} 已经不在了`);
 });
 
