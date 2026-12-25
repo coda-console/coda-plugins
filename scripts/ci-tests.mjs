@@ -32,8 +32,10 @@ export const SLICES = {
   'test/plugins/codex/packaged-runtime.test.mjs': 3, 'test/plugins/codex/isolated-runtime.test.mjs': 2,
   'test/scripts/check-plugin-runtime-sealed.test.mjs': 4,
 };
-// 对着真 Chrome 画面断言的文件：别的测试抢 CPU 时会等不到画面。每个分片至多一个，等这个分片别的都跑完再单独跑，装箱时按独占整台机器算。
-export const ALONE = /^test\/plugins\/remote-browser\/(.+-)?chrome\.test\.mjs$/;
+// 别的测试抢 CPU 时会超时的：对着真 Chrome 画面断言的文件等不到画面；codex 隔离运行时第 2 份里起真 CLI 的用例超过时限。
+// 每个分片至多一个，等这个分片别的都跑完再单独跑，装箱时按独占整台机器算。切开的文件按份认（file#i/n）。
+export const ALONE = /^test\/plugins\/(remote-browser\/(.+-)?chrome\.test\.mjs|codex\/isolated-runtime\.test\.mjs#2\/2)$/;
+export const alone = ({ file, slice }) => ALONE.test(slice ? `${file}#${slice}` : file);
 const AT_ONCE = 3; // 一个分片同时跑几个文件
 const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
 const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
@@ -47,12 +49,12 @@ export function shards(count, files = globSync(pattern).sort(), durations = JSON
     const n = Math.min(slices[file] ?? 1, count), whole = (totals[file] ?? DEFAULT_SECONDS) / n;
     return Array.from({ length: n }, (_, i) => {
       const slice = n > 1 ? `${i + 1}/${n}` : null;
-      return { file, slice, seconds: ((durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS) * (ALONE.test(file) ? AT_ONCE : 1) };
+      return { file, slice, seconds: ((durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS) * (alone({ file, slice }) ? AT_ONCE : 1) };
     });
   }).sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   const bins = Array.from({ length: count }, () => ({ seconds: 0, pieces: [] }));
   for (const piece of pieces) {
-    const free = bins.filter(b => !b.pieces.some(p => p.file === piece.file || ALONE.test(p.file) && ALONE.test(piece.file)));
+    const free = bins.filter(b => !b.pieces.some(p => p.file === piece.file || alone(p) && alone(piece)));
     const bin = (free.length ? free : bins).reduce((least, b) => b.seconds < least.seconds ? b : least);
     bin.pieces.push(piece); bin.seconds += piece.seconds;
   }
@@ -121,8 +123,7 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
     process.env.CODA_TEST_SLICES = JSON.stringify(slices);
     // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
-    const alone = pieces.filter(p => ALONE.test(p.file));
-    for (const batch of [pieces.filter(p => !alone.includes(p)), alone]) {
+    for (const batch of [pieces.filter(p => !alone(p)), pieces.filter(alone)]) {
       if (!batch.length) continue;
       const events = run({ files: batch.map(p => resolve(p.file)), concurrency: AT_ONCE, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
       events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
