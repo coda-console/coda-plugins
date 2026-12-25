@@ -15,7 +15,6 @@ const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/clau
 // with, `result` the tool result the request brings; `card(method, params)` is Coda's answer to what it is asked.
 async function nativeSession(t, { reply, card, permissions }) {
   const root = await mkdtemp(join(tmpdir(), 'coda claude native permissions '));
-  t.after(() => rm(root, { recursive: true, force: true }));
   const config = join(root, 'config'), cwd = join(root, 'work');
   await mkdir(config); await mkdir(cwd);
   const server = createServer(async (request, response) => {
@@ -43,6 +42,8 @@ async function nativeSession(t, { reply, card, permissions }) {
     CODA_MODEL_PROVIDERS: JSON.stringify({ 'fixture/anthropic': { plugin: 'fixture', title: 'Fixture', api: 'anthropic-messages',
       url: `http://127.0.0.1:${server.address().port}` } }) } });
   t.after(() => session.close());
+  // Last: Claude Code writes under it until its session is closed, and a hook that throws keeps those after it from running.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   session.client = { notify: async () => {}, request: async (method, params) => card(method, params) };
   await session.open({ cwd, mcpServers: [] });
   session.launch.settings.permissions = permissions;
