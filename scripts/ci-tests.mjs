@@ -1,7 +1,8 @@
-// npm test 的全部文件按耗时分组。一次归类，矩阵与各组运行共用同一份清单；新目录默认进其余测试。
+// npm test 的全部文件按目录分组（块检查与本地复跑用），PR CI 按实测耗时装成几个分片并行跑（--shard i/n）。两种分法用同一份文件清单，
+// 新文件自动进来：没有实测数字的按 DEFAULT_SECONDS 估。
 // --changed <base>：块阶段的 Coda 项目检查（.coda/workflows/plugin-check.bpmn）只跑与 <base> 的分叉点相比改动涉及的插件的测试。
 import { execFileSync, spawnSync } from 'node:child_process';
-import { globSync, readdirSync } from 'node:fs';
+import { globSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,10 +14,41 @@ export function testGroups(cwd = process.cwd()) {
     if (file.startsWith('test/plugins/composer/develop')) return 'develop';
     if (file.startsWith('test/plugins/composer/') || file.startsWith('test/plugins/review/')) return 'delivery';
     if (/^test\/plugins\/(antigravity|claude|codex)\//.test(file)) return 'agents';
-    // ci.yml 只在这一组里装 plugins/pi 的开发依赖（Pi 程序），跑 Pi 兼容检查。
+    // 这一组要 plugins/pi 的开发依赖（Pi 程序）。
     if (file.startsWith('test/plugins/pi/')) return 'pi';
     return 'other';
   });
+}
+
+// 单个文件就比一个分片该跑的时间长的，按顶层用例再切成几份，由 test/slice-loader.mjs 照 CODA_TEST_SLICES 只登记自己那份。
+// 能切的前提：用例各自独立，不靠同文件里前一个用例留下的状态。
+export const SLICES = {
+  'test/plugins/composer/deliver.test.mjs': 5, 'test/plugins/composer/develop.test.mjs': 4, 'test/plugins/composer/deliver-acceptance.test.mjs': 2,
+  'test/plugins/composer/develop-contract.test.mjs': 2, 'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/codex/packaged-runtime.test.mjs': 2,
+  'test/scripts/check-plugin-runtime-sealed.test.mjs': 2,
+};
+const DEFAULT_SECONDS = 2;
+const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
+
+// 第 i 个分片要跑的文件与切片：从最慢的装起，每次放进当前最轻的分片；同一文件的几份放进不同分片。结果只由文件清单和耗时表决定，各分片各算各的也一致。
+export function shards(count, files = globSync(pattern).sort(), durations = JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')), slices = SLICES) {
+  const pieces = files.flatMap(file => {
+    const n = Math.min(slices[file] ?? 1, count), seconds = (durations[file] ?? DEFAULT_SECONDS) / n + FILE_SECONDS;
+    return Array.from({ length: n }, (_, i) => ({ file, slice: n > 1 ? `${i + 1}/${n}` : null, seconds }));
+  }).sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  const bins = Array.from({ length: count }, () => ({ seconds: 0, pieces: [] }));
+  for (const piece of pieces) {
+    const bin = bins.filter(b => !b.pieces.some(p => p.file === piece.file)).reduce((least, b) => b.seconds < least.seconds ? b : least);
+    bin.pieces.push(piece); bin.seconds += piece.seconds;
+  }
+  return bins;
+}
+// 这个分片要不要另装 agy：ci.yml 按它决定跑不跑那一步。
+export const needs = ({ pieces }) => ({ agy: pieces.some(({ file }) => extraEnvironment.includes(file)) });
+function shardOf(value) {
+  const [, i, n] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value ?? '') ?? [];
+  if (!n || Number(i) > Number(n)) throw new Error(`分片写成 i/n：${value}`);
+  return shards(Number(n))[i - 1];
 }
 
 // 一个路径归哪个插件，没有归属是 undefined：plugins/<id>/…、test/plugins/<id>/…，以及平铺的 test/plugins/<id>.test.mjs、
@@ -28,7 +60,7 @@ export function owner(path, ids) {
   return flat && ids.filter(id => flat === id || flat.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0];
 }
 
-// ci.yml 只在 other 组给这些测试另装 Pi 程序与 agy（钉死的 Linux x64 二进制），块检查准备不了，跳过并写明交给 PR CI。
+// ci.yml 只给有这些测试的分片另装 agy（钉死的 Linux x64 二进制），Pi 程序每个分片都装，块检查准备不了，跳过并写明交给 PR CI。
 export const extraEnvironment = ['test/scripts/check-plugin-runtime-sealed.test.mjs'];
 
 // 改动归到哪些插件，就跑归这些插件的测试；改了却归不到插件的测试文件跑它本身。移动按删除加新增算，来源与目标都参与归属。
@@ -65,6 +97,18 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
       if (result.error) throw result.error;
       process.exitCode = result.status ?? 1;
     }
+  } else if (group === '--needs') {
+    for (const [name, value] of Object.entries(needs(shardOf(base)))) console.log(`${name}=${value}`);
+  } else if (group === '--shard') {
+    const { pieces, seconds } = shardOf(base);
+    console.log(`分片 ${base} · ${pieces.length} 个测试文件 · 预计合计 ${Math.round(seconds)} 秒`);
+    const slices = Object.fromEntries(pieces.filter(p => p.slice).map(p => [p.file, p.slice]));
+    for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
+    const result = spawnSync(process.execPath, ['--import', './test/slice-loader.mjs', ...testArgs, '--test-concurrency=4',
+      '--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=./test/file-durations.mjs', '--test-reporter-destination=stdout',
+      ...pieces.map(p => p.file)], { stdio: 'inherit', env: { ...process.env, CODA_TEST_SLICES: JSON.stringify(slices) } });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
   } else {
     const files = groups[group];
     if (!files?.length) throw new Error(`未知或空的测试组：${group}`);
