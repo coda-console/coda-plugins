@@ -28,7 +28,7 @@ export function ready(id, { source = 'simple', project = 'p-coda', repo = 'githu
 export const record = (memberReady, finishedAt = '2026-01-01T00:00:00.000Z') => ({ id: memberReady.runId, local: true, project: memberReady.projectId, plugin: memberReady.source === 'simple' ? 'review' : 'composer',
   workflow: memberReady.source === 'simple' ? 'simple' : 'develop', state: 'running', spec: { inputs: { delivery: RUN } },
   status: { state: 'running', current: [{ node: memberReady.source === 'simple' ? 'deliver' : 'delivery' }], tasks: [{ step: memberReady.source === 'simple' ? 'deliver' : 'delivery', state: 'open' }], jobs: [{ job: 'ready', state: 'succeeded', finishedAt, outputs: { memberReady: JSON.stringify(memberReady) } }] } });
-export const prOf = r => ({ state: 'OPEN', number: r.pr.number, url: r.pr.url, baseRefName: r.base, baseRefOid: r.checkedBase, headRefOid: r.head, mergeCommit: null, mergeable: 'MERGEABLE', statusCheckRollup: [{}] });
+export const prOf = r => ({ state: 'OPEN', number: r.pr.number, url: r.pr.url, baseRefName: r.base, baseRefOid: r.checkedBase, headRefOid: r.head, mergeCommit: null, mergeable: 'MERGEABLE', statusCheckRollup: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' }] });
 export const joiner = (id, name, inputs) => ({ id, name, default: false, ...inputs ? { inputs } : {} });
 export const many = n => Array.from({ length: n }, (_, i) => joiner(`flow-${i}`, `流程 ${i}`, i === 0 ? [{ id: 'note', label: '说明' }] : undefined));
 

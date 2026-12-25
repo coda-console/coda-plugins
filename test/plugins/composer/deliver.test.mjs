@@ -1927,6 +1927,7 @@ const NOT_PASSED = [
   ['PR 读不到', { checks: 'view-down' }, '读不到：HTTP 502: Bad Gateway'],
   ['退出码 0，随后清单里有没跑完的检查运行', { statusCheckRollup: [DONE, { __typename: 'CheckRun', status: 'QUEUED', conclusion: '' }] }, '现在不是全部通过：还有没跑完的'],
   ['退出码 0，随后清单里有还在等待的提交状态', { statusCheckRollup: [DONE, { __typename: 'StatusContext', state: 'PENDING' }] }, '现在不是全部通过：还有没跑完的'],
+  ['退出码 0，随后清单里有已完成的失败', { statusCheckRollup: [DONE, { ...DONE, conclusion: 'FAILURE' }] }, '现在不是全部通过'],
 ];
 
 test('自动签署前读每个待签成员现在的 GitHub 检查：失败、还在跑、读不到、head 变了都照常出批准卡并写明；没有任何检查按无 CI 通过；整理批准卡之后才失败的，再判时记下原因交回，照样出批准卡', t => {
