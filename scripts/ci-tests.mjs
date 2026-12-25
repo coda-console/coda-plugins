@@ -1,9 +1,14 @@
-// npm test 的全部文件按耗时分组。一次归类，矩阵与各组运行共用同一份清单；新目录默认进其余测试。
+// npm test 的全部文件按目录分组（块检查与本地复跑用），PR CI 按实测耗时装成几个分片并行跑（--shard i/n）。两种分法用同一份文件清单，
+// 新文件自动进来：没有实测数字的按 DEFAULT_SECONDS 估。
 // --changed <base>：块阶段的 Coda 项目检查（.coda/workflows/plugin-check.bpmn）只跑与 <base> 的分叉点相比改动涉及的插件的测试。
 import { execFileSync, spawnSync } from 'node:child_process';
-import { globSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { globSync, readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { run } from 'node:test';
+import { spec } from 'node:test/reporters';
+import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import fileDurations from '../test/file-durations.mjs';
 
 export const testArgs = ['--import', './test/coda-view-loader.mjs', '--test'];
 export const pattern = 'test/**/*.test.mjs';
@@ -13,10 +18,52 @@ export function testGroups(cwd = process.cwd()) {
     if (file.startsWith('test/plugins/composer/develop')) return 'develop';
     if (file.startsWith('test/plugins/composer/') || file.startsWith('test/plugins/review/')) return 'delivery';
     if (/^test\/plugins\/(antigravity|claude|codex)\//.test(file)) return 'agents';
-    // ci.yml 只在这一组里装 plugins/pi 的开发依赖（Pi 程序），跑 Pi 兼容检查。
+    // 这一组要 plugins/pi 的开发依赖（Pi 程序）。
     if (file.startsWith('test/plugins/pi/')) return 'pi';
     return 'other';
   });
+}
+
+// 单个文件就比一个分片该跑的时间长的，按顶层用例再切成几份，由 test/slice-loader.mjs 照 CODA_TEST_SLICES 只登记自己那份。
+// 能切的前提：用例各自独立，不靠同文件里前一个用例留下的状态。
+export const SLICES = {
+  'test/plugins/composer/develop.test.mjs': 6, 'test/plugins/composer/deliver.test.mjs': 9, 'test/plugins/composer/develop-contract.test.mjs': 3,
+  'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/composer/deliver-acceptance.test.mjs': 2, 'test/plugins/composer/develop-acceptance.test.mjs': 2,
+  'test/plugins/codex/packaged-runtime.test.mjs': 3, 'test/plugins/codex/isolated-runtime.test.mjs': 2,
+  'test/scripts/check-plugin-runtime-sealed.test.mjs': 4,
+};
+// 对着真 Chrome 画面断言的文件：别的测试抢 CPU 时会等不到画面。每个分片至多一个，等这个分片别的都跑完再单独跑，装箱时按独占整台机器算。
+export const ALONE = /^test\/plugins\/remote-browser\/(.+-)?chrome\.test\.mjs$/;
+const AT_ONCE = 3; // 一个分片同时跑几个文件
+const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
+const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
+
+// 第 i 个分片要跑的文件与切片：从最慢的装起，每次放进当前最轻的分片；同一文件的几份放进不同分片。结果只由文件清单和耗时表决定，各分片各算各的也一致。
+export function shards(count, files = globSync(pattern).sort(), durations = JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')), slices = SLICES) {
+  // 切开的文件按每一份的实测（file#i/n）；换了份数、还没有新数字时，用旧的几份合计来分。
+  const totals = {};
+  for (const [name, seconds] of Object.entries(durations)) { const [file] = name.split('#'); totals[file] = (totals[file] ?? 0) + seconds; }
+  const pieces = files.flatMap(file => {
+    const n = Math.min(slices[file] ?? 1, count), whole = (totals[file] ?? DEFAULT_SECONDS) / n;
+    return Array.from({ length: n }, (_, i) => {
+      const slice = n > 1 ? `${i + 1}/${n}` : null;
+      return { file, slice, seconds: ((durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS) * (ALONE.test(file) ? AT_ONCE : 1) };
+    });
+  }).sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  const bins = Array.from({ length: count }, () => ({ seconds: 0, pieces: [] }));
+  for (const piece of pieces) {
+    const free = bins.filter(b => !b.pieces.some(p => p.file === piece.file || ALONE.test(p.file) && ALONE.test(piece.file)));
+    const bin = (free.length ? free : bins).reduce((least, b) => b.seconds < least.seconds ? b : least);
+    bin.pieces.push(piece); bin.seconds += piece.seconds;
+  }
+  return bins;
+}
+// 这个分片要不要另装 agy：ci.yml 按它决定跑不跑那一步。
+export const needs = ({ pieces }) => ({ agy: pieces.some(({ file }) => extraEnvironment.includes(file)) });
+function shardOf(value) {
+  const [, i, n] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value ?? '') ?? [];
+  if (!n || Number(i) > Number(n)) throw new Error(`分片写成 i/n：${value}`);
+  return shards(Number(n))[i - 1];
 }
 
 // 一个路径归哪个插件，没有归属是 undefined：plugins/<id>/…、test/plugins/<id>/…，以及平铺的 test/plugins/<id>.test.mjs、
@@ -28,7 +75,7 @@ export function owner(path, ids) {
   return flat && ids.filter(id => flat === id || flat.startsWith(`${id}-`)).sort((a, b) => b.length - a.length)[0];
 }
 
-// ci.yml 只在 other 组给这些测试另装 Pi 程序与 agy（钉死的 Linux x64 二进制），块检查准备不了，跳过并写明交给 PR CI。
+// ci.yml 只给有这些测试的分片另装 agy（钉死的 Linux x64 二进制），Pi 程序每个分片都装，块检查准备不了，跳过并写明交给 PR CI。
 export const extraEnvironment = ['test/scripts/check-plugin-runtime-sealed.test.mjs'];
 
 // 改动归到哪些插件，就跑归这些插件的测试；改了却归不到插件的测试文件跑它本身。移动按删除加新增算，来源与目标都参与归属。
@@ -64,6 +111,22 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
       const result = spawnSync(process.execPath, [...testArgs, ...files], { stdio: 'inherit' });
       if (result.error) throw result.error;
       process.exitCode = result.status ?? 1;
+    }
+  } else if (group === '--needs') {
+    for (const [name, value] of Object.entries(needs(shardOf(base)))) console.log(`${name}=${value}`);
+  } else if (group === '--shard') {
+    const { pieces, seconds } = shardOf(base);
+    console.log(`分片 ${base} · ${pieces.length} 个测试文件 · 预计合计 ${Math.round(seconds)} 秒`);
+    const slices = Object.fromEntries(pieces.filter(p => p.slice).map(p => [p.file, p.slice]));
+    for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
+    process.env.CODA_TEST_SLICES = JSON.stringify(slices);
+    // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
+    const alone = pieces.filter(p => ALONE.test(p.file));
+    for (const batch of [pieces.filter(p => !alone.includes(p)), alone]) {
+      if (!batch.length) continue;
+      const events = run({ files: batch.map(p => resolve(p.file)), concurrency: AT_ONCE, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
+      events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
+      await Promise.all([new spec(), fileDurations].map(reporter => finished(events.compose(reporter).on('data', text => process.stdout.write(text)))));
     }
   } else {
     const files = groups[group];

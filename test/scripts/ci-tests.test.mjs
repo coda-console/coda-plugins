@@ -4,7 +4,7 @@ import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { changedTests, pattern, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
 
 test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agent 净室门禁', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -27,6 +27,43 @@ test('矩阵列出每一组，选错组不能误报通过', () => {
   const failed = spawnSync(process.execPath, [script, 'unknown'], { encoding: 'utf8' });
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /未知或空的测试组/);
+});
+
+test('CI 分片合起来不重不漏地覆盖 npm test 的全部文件和切片', () => {
+  const listed = JSON.parse(/shard: (\[[\d, ]+\])/.exec(readFileSync('.github/workflows/ci.yml', 'utf8'))[1]), count = listed.length;
+  assert.deepEqual(listed, Array.from({ length: count }, (_, i) => i + 1), '矩阵里的分片编号恰好是 1 到 N');
+  for (const n of [1, 3, count]) {
+    const bins = shards(n), pieces = bins.flatMap(bin => bin.pieces);
+    assert.equal(bins.length, n);
+    const expected = globSync(pattern).flatMap(file => { const k = Math.min(SLICES[file] ?? 1, n); return Array.from({ length: k }, (_, i) => `${file}#${k > 1 ? `${i + 1}/${k}` : null}`); });
+    assert.deepEqual(pieces.map(p => `${p.file}#${p.slice}`).sort(), expected.sort());
+    for (const bin of bins) assert.equal(new Set(bin.pieces.map(p => p.file)).size, bin.pieces.length, '同一文件的两份不能进同一分片');
+    if (n > 1) for (const bin of bins) assert.ok(bin.pieces.filter(p => ALONE.test(p.file)).length <= 1, '真 Chrome 的文件每个分片至多一个');
+    assert.ok(bins.some(bin => needs(bin).agy));
+  }
+  const files = globSync(pattern);
+  assert.ok(files.some(file => ALONE.test(file)));
+  for (const file of [...Object.keys(SLICES), ...Object.keys(JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')))].map(name => name.replace(/#.*$/, ''))) assert.ok(files.includes(file), `${file} 已经不在了`);
+});
+
+test('切开的文件：每个用例恰好在一份里跑，跳过的也算；没点名的文件照常全跑', t => {
+  const root = mkdtempSync(join(tmpdir(), 'ci-slices-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'a.test.mjs'), "import { it, test } from 'node:test';\nfor (const n of [1, 2, 3, 4, 5]) (n === 3 ? it : test)(`a${n}`, async t => { await t.test('inner', () => {}); });\ntest.skip('a6', () => {});\n");
+  writeFileSync(join(root, 'b.test.mjs'), "import test, { before } from 'node:test';\nbefore(() => {});\ntest('b1', () => {});\n");
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+  const ran = slice => {
+    const result = spawnSync(process.execPath, ['--import', join(process.cwd(), 'test/slice-loader.mjs'), '--test', '--test-reporter=tap', 'a.test.mjs', 'b.test.mjs'],
+      { cwd: root, encoding: 'utf8', env: { ...env, CODA_TEST_SLICES: JSON.stringify({ 'a.test.mjs': slice }) } });
+    return { status: result.status, names: [...result.stdout.matchAll(/^ok \d+ - (\w+)/gm)].map(m => m[1]) };
+  };
+  const [first, second] = [ran('1/2'), ran('2/2')];
+  assert.deepEqual([first.status, second.status], [0, 0]);
+  assert.deepEqual(first.names, ['a1', 'a3', 'a5', 'b1']);
+  assert.deepEqual(second.names, ['a2', 'a4', 'a6', 'b1']);
+  assert.notEqual(ran('3/2').status, 0);
+  writeFileSync(join(root, 'a.test.mjs'), "import { describe, test } from 'node:test';\ndescribe('d', () => { test('a1', () => {}); });\n");
+  assert.notEqual(ran('1/2').status, 0);
 });
 
 test('块阶段检查只挑改动涉及的插件的测试，develop 组留给 PR CI', t => {
@@ -91,7 +128,7 @@ test('把插件下的文件移出插件，来源插件的测试也要选中', t 
 test('只改要额外环境（Pi 程序、agy）的独立测试：没有 Pi 时不失败，明确标出交给 PR CI', t => {
   const sealed = 'test/scripts/check-plugin-runtime-sealed.test.mjs';
   const { root, change } = repo(t, ['plugins/pi/package.json', sealed]);
-  mkdirSync(join(root, 'scripts')); copyFileSync('scripts/ci-tests.mjs', join(root, 'scripts/ci-tests.mjs'));
+  mkdirSync(join(root, 'scripts')); for (const file of ['scripts/ci-tests.mjs', 'test/file-durations.mjs']) copyFileSync(file, join(root, file));
   change(sealed);
   assert.deepEqual(changedTests('main', root), { ids: [], files: [], skipped: [sealed] });
   const result = spawnSync(process.execPath, ['scripts/ci-tests.mjs', '--changed', 'main'], { cwd: root, encoding: 'utf8' });

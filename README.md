@@ -637,7 +637,9 @@ node scripts/check-plugins.mjs            # 静态校验清单与工作流
 
 仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
-CI 先检查 PR 的插件版本和所有插件的清单与工作流，再按 `npm test` 的文件范围并行跑四组测试。每组独立安装插件依赖，一组失败时其余组继续跑，所有组都通过才放行。新增的测试文件按目录自动归组。
+CI 先检查 PR 的插件版本和所有插件的清单与工作流，同时把 `npm test` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开；一个分片失败时其余的继续跑，全部通过才放行。
+新增的测试文件自动进分片，没有实测数字的先按半秒估；分片之间差得多了，就照日志里的 `[文件耗时]` 行更新 `ci-durations.json`。
+复跑某个分片用 `node scripts/ci-tests.mjs --shard 3/12`。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。
 
 `npm test` 包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
