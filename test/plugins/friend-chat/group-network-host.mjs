@@ -165,7 +165,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   }
   // 本机读得到的名片：自己的，和没被拉黑的好友的。
   function records(node, { kind, author, id }) {
-    if (kind === EVENT_KIND) return { records: net.events.filter(record => record.author === node.root || record.audience?.includes(node.root)).map(record => structuredClone(record)), truncated: false };
+    if (kind === EVENT_KIND) return { records: net.events.filter(record => (!author || record.author === author) && (!id || record.id === id) && (record.author === node.root || record.audience?.includes(node.root))).map(record => structuredClone(record)), truncated: false };
     const found = [...cards].filter(([name, card]) => card.kind === kind && card.author === author && card.id === id
       && (name === node.name || (node.friends.has(name) && !blocks(node, nodes.get(name))))).map(([, card]) => structuredClone(card));
     return { records: found, truncated: false };
@@ -381,9 +381,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
+   * `lib` 是这一端装的插件（`{ startGroupEngine, startService }`，缺省本版；旧版的见 old-modules.mjs），停下后改 `node.lib` 再起就是升级或退回；
    * 给了 `sameRoot`（另一端）就是同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；给了 `seed`，两把钥匙由 `<seed>/root`、`<seed>/machine` 定死。
    */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed } = {}) => {
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed, lib = { startGroupEngine, startService } } = {}) => {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(seed && `${seed}/root`), machine: keypair(seed && `${seed}/machine`) };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
@@ -393,6 +394,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     node.machineId = randomUUID();
     // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
+    node.lib = lib;
     node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: [...manifest.contributes.protocols, ...(sessions ? [SESSION_PROTOCOL] : [])] }, settings,
       records: [{ kind: 'coda/machine@1', id: node.machineId, owner: TEST_OWNER, spec: { name } }, ...(typeof elsewhere === 'function' ? elsewhere(node) : elsewhere)] });
     node.handlers = new Map();
@@ -467,8 +469,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     };
     node.start = async () => {
       const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
-      node.engine = await startGroupEngine(coda, timing);
-      if (sessions) node.service = await startService(coda, { ...timing, groups: node.engine });
+      node.engine = await node.lib.startGroupEngine(coda, timing);
+      if (sessions) node.service = await node.lib.startService(coda, { ...timing, groups: node.engine });
       return node;
     };
     node.stop = async () => {

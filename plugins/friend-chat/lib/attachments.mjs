@@ -5,7 +5,8 @@
 // - `<dir>/partial/<sha256>`：没取完的下载，重启后留着续传；
 // - `<dir>/incoming/`：没写完的上传与接管，启动与停止时清空。
 // 只有「我发的」对外供应：单聊看会话 ID，群另须是本人当前任期（term 是登记时的 termHash），所以持有摘要不授予别的对话，退群再重入后旧任期的也不再供应。
-// 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着；只有没发成的消息（release）会撤回自己新加的登记。索引的读改写一个接一个。
+// 本机读回只看这个对话用没用过它。不自动清理：退群只收回那一任期的供应，正文与用途都留着；只有两种情形收回登记：
+// 没发成的消息（release）撤回自己新加的，撤回了的消息（withdraw）收回它在那个对话里的那种用途；没有任何用途了才删正文。索引的读改写一个接一个。
 // 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -61,6 +62,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
   const uploads = new Map(), receiving = new Map();
   // 发送途中新加的登记 → 是哪一批（一条消息）加的，没发成时按它撤回；别人再登记同一个用途会换成新的一条，那一批就撤不掉它了。
   const pending = new WeakMap();
+  // flights：正在发、消息还没入库的批次 → { context, files }；noPartial：确认过没有半份下载的摘要。
+  const flights = new Map(), noPartial = new Set();
   let queue = Promise.resolve(), closed = false, files = null;
   const serial = run => {
     const result = queue.then(run);
@@ -123,6 +126,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
   const keep = ({ context, term }, role, { sha256, size, name, mime }, temp, batch) => serial(async () => {
     const old = (await load())[sha256], use = { context, role, ...(role === 'sent' && term ? { term } : {}) };
     const before = old?.uses.find(sameUse(use));
+    if (batch) flights.set(batch, { context, files: (flights.get(batch)?.files ?? new Set()).add(sha256) });
     if (batch && (!before || pending.get(before) === batch)) pending.set(use, batch);
     if (await sizeOf(blobOf(sha256)) !== size) {
       await prepare(blobs);
@@ -157,8 +161,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
   function oneByOne(sha256, run) {
     const result = (receiving.get(sha256) ?? Promise.resolve()).then(run), tail = result.catch(() => {});
     receiving.set(sha256, tail);
-    tail.then(() => { if (receiving.get(sha256) === tail) receiving.delete(sha256); });
-    return result;
+    return result.finally(() => { if (receiving.get(sha256) === tail) receiving.delete(sha256); });
   }
 
   const openLocal = ({ context, sha256 }) => find(sha256, use => use.context === context);
@@ -179,7 +182,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     /**
      * 把本机文件 `path`（宿主的上传）或 `bytes`（预览图）接管成要发给单聊 `{ conv }` 或群 `{ group, termHash }` 的附件：边抄边算摘要，
      * 不动原文件；1 字节到 100 MiB，给 `{ sha256, size }`。从这时起它就对这个对话的另一方供应，所以要在签名发布之前做完。
-     * `signal` 取消就停下、不登记。`batch` 是调用方给一条消息的任意对象：没发成时用 `release(batch)` 撤回它新加的登记。
+     * `signal` 取消就停下、不登记。`batch` 是调用方给一条消息的对象 `{ arrived?() }`：没发成时用 `release(batch)` 撤回它新加的登记；
+     * `arrived()` 说这条消息入库了没有，入库之前它的附件不被 withdraw 收回。
      */
     async takeIn({ path, bytes, signal, batch, ...where }) {
       signal?.throwIfAborted();
@@ -203,6 +207,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
     /** 这一批没发成：撤回它新加的登记（此前就有的、别人也登记了的不动）；没有任何对话再用的正文随即删掉。 */
     release(batch) {
       return serial(async () => {
+        flights.delete(batch);
         const next = { ...await load() }, orphans = [];
         let changed = false;
         for (const [sha256, entry] of Object.entries(next)) {
@@ -214,6 +219,41 @@ export function createAttachments(dir, { now = Date.now } = {}) {
         }
         if (changed) await save(next);
         for (const sha256 of orphans) await rm(blobOf(sha256), { force: true });
+      });
+    },
+
+    /** 对话 `context` 里消息已入库的批次不再算正在发；在推出 withdraw 的 `gone` 之前调。 */
+    async settle(context) {
+      for (const [batch, flight] of flights) if (flight.context === context && await batch.arrived?.()) flights.delete(batch);
+    },
+
+    /**
+     * 照撤回收回对话 `context` 里的用途：`gone` 是 `[{ sha256, roles, used }]`（interactions.mjs 的 withdrawn）。先对要收回「我发的」逐份调
+     * `cut(sha256)` 断开正在传的，全断了才动文件；一份删不掉不影响别的，做完别的再抛出。正在作为新附件发出的不收。
+     * 这个对话里别的有效消息还写着它的（`used`）改记「我收的」，本机照样能看。没有任何用途了才删正文，先删正文再换索引，中途退出下次照旧重来；收回「我收的」时没取完的也删，正有人在取的留给那次取完再来。重复做无害。
+     */
+    withdraw(context, gone, cut) {
+      const sending = sha256 => [...flights.values()].some(flight => flight.context === context && flight.files.has(sha256));
+      return serial(async () => {
+        const taking = gone.map(({ sha256, roles, used }) => ({ sha256, used, taken: roles.filter(role => role === 'received' || !sending(sha256)) }));
+        for (const { sha256, taken } of taking) if (taken.includes('sent')) cut(sha256);
+        const next = { ...await load() }, failures = [];
+        let changed = false;
+        for (const { sha256, taken, used } of taking) try {
+          const entry = next[sha256], left = entry?.uses.filter(use => use.context !== context || !taken.includes(use.role)) ?? [];
+          if (entry && left.length < entry.uses.length) {
+            if (used && !left.some(use => use.context === context)) left.push({ context, role: 'received' });
+            if (left.length) next[sha256] = { ...entry, uses: left };
+            else { await rm(blobOf(sha256), { force: true }); delete next[sha256]; }
+            changed = true;
+          }
+          if (taken.includes('received') && !noPartial.has(sha256) && !receiving.has(sha256)) {
+            await rm(join(partial, sha256), { force: true });
+            noPartial.add(sha256);
+          }
+        } catch (e) { failures.push(e); }
+        if (changed) await save(next);
+        if (failures.length) throw failures[0];
       });
     },
 
@@ -310,6 +350,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
         return { sha256, size };
       };
       return oneByOne(sha256, async () => {
+        noPartial.delete(sha256);
         const known = (await serial(load))[sha256], held = await sizeOf(blobOf(sha256));
         if (held && held === (known?.size ?? held)) {
           if (held !== (expected ?? held)) throw failure('integrity_error', '附件大小与描述不符');

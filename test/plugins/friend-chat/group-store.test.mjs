@@ -12,6 +12,7 @@ import { buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs
 import { createStore, storedRoots } from '../../../plugins/friend-chat/lib/store.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { GROUP, KA, KB, KD, KX, MB, MX, NONCE, actor, chain } from './group-fixtures.mjs';
+import { OLD_VERSIONS, oldModules } from './old-modules.mjs';
 
 const SELF = KA;
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -112,7 +113,12 @@ test('重放严格：中间行不是 JSON、或是合法 JSON 但语义损坏的
     [`${lines[0]}\n{oops\n${lines.slice(1).join('\n')}\n`, /第 2 行损坏/],
     [`${good}${JSON.stringify(badPrev)}\n`, new RegExp(`第 ${lines.length + 1} 行损坏：prevHash`)],
     [`${lines.slice(0, 3).join('\n')}\n${JSON.stringify({ ...JSON.parse(lines[3]), body: { ...JSON.parse(lines[3]).body, group: otherGroup.body.group } })}\n`, /第 4 行损坏/],
-    [`${good}${lines[1]}\n`, new RegExp(`第 ${lines.length + 1} 行损坏：duplicate`)],
+    // 与已入账的同一序号、内容不同：资格事件与内容事件各一条。
+    [`${good}${JSON.stringify({ ...records[1], sig: 'sig-other' })}\n`, new RegExp(`第 ${lines.length + 1} 行损坏：同一 seq 已有另一条资格事件`)],
+    [`${good}${JSON.stringify({ ...records.at(-1), body: { ...records.at(-1).body, text: '换了' } })}\n`, new RegExp(`第 ${lines.length + 1} 行损坏：同一任期同一 seq 已有另一条内容事件`)],
+    // 缺前置：少了邀请 B 的那一行。跳过的重复行照样占行号。
+    [`${lines.toSpliced(1, 1).join('\n')}\n`, /第 2 行损坏：pending/],
+    [`${lines[0]}\n${lines[0]}\n{oops\n${lines.slice(1).join('\n')}\n`, /第 3 行损坏/],
     [`${good}5\n`, new RegExp(`第 ${lines.length + 1} 行损坏`)],
   ];
   for (const [content, message] of cases) {
@@ -120,6 +126,58 @@ test('重放严格：中间行不是 JSON、或是合法 JSON 但语义损坏的
     await assert.rejects(createGroupStore(stateDir, SELF).info(GROUP), { message });
   }
 });
+
+// 带撤回、回应与退群重入的一段对话。
+function conversation() {
+  const { records, a, b } = chain(), a1 = records.find(one => one.body.type === 'text');
+  const change = (kind, more) => ({ text: '兜底', about: { message: `${KA}/${a1.id.slice(GROUP.length + 3)}`, change: kind, ...more } });
+  records.push(b.sign('text', change('reaction', { value: '👍' })), a.sign('text', change('recall')));
+  const leave = b.sign('leave'), again = a.sign('admit', { invitee: KB, inviteeMachine: MB, afterLeaveHash: eventHash(leave) });
+  records.push(leave, again, b.sign('join', { admitHash: eventHash(again) }), b.sign('text', { text: 'b2' }));
+  return { a, records };
+}
+
+test('日志里同一原件写了两遍：跳过后面那行，读出来与没有重复时一致，文件不改写，之后照常收、照常重启', async () => {
+  const stateDir = await fresh(), { records, a } = conversation();
+  const path = join(groupDir(stateDir), 'events.ndjson'), statePath = join(groupDir(stateDir), 'state.json');
+  await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
+  const good = await readFile(path, 'utf8'), state = await readFile(statePath), lines = good.trimEnd().split('\n');
+  const clean = createGroupStore(stateDir, SELF), before = await snapshot(clean), next = a.sign('text', { text: '之后' });
+  await clean.ingest(GROUP, items([next]));
+  const later = await snapshot(createGroupStore(stateDir, SELF));
+  const only = keep => [...lines, ...lines.filter(line => keep(JSON.parse(line).body))];
+  const cases = {
+    相邻重复: lines.flatMap(line => [line, line]),
+    隔几条才重复: lines.flatMap((line, i) => (i < 3 ? [line] : [line, lines[i - 3]])),
+    最后几条全部重复: [...lines, ...lines.slice(-5)],
+    资格事件重复: only(body => ['create', 'admit', 'join', 'leave'].includes(body.type)),
+    撤回与回应重复: only(body => body.about),
+  };
+  for (const [name, doubled] of Object.entries(cases)) {
+    const content = `${doubled.join('\n')}\n`;
+    await writeFile(path, content);
+    await writeFile(statePath, state);
+    const store = createGroupStore(stateDir, SELF);
+    assert.deepEqual(await snapshot(store), before, name);
+    assert.equal(await readFile(path, 'utf8'), content, name);
+    assert.deepEqual((await store.ingest(GROUP, items([next]))).map(r => r.status), ['accepted'], name);
+    const grown = await readFile(path, 'utf8');
+    assert.ok(grown.startsWith(content), name);
+    assert.deepEqual(JSON.parse(grown.slice(content.length)), next, name);
+    assert.deepEqual(await snapshot(createGroupStore(stateDir, SELF)), later, name);
+  }
+});
+
+for (const version of Object.keys(OLD_VERSIONS)) {
+  test(`${version} 写出的日志带重复行：那一版自己读不了，本版读出来与没有重复时一致`, async () => {
+    const old = await oldModules(version), stateDir = await fresh(), path = join(groupDir(stateDir), 'events.ndjson');
+    await old.createGroupStore(stateDir, SELF).ingest(GROUP, items(conversation().records));
+    const good = await readFile(path, 'utf8'), before = await snapshot(createGroupStore(stateDir, SELF));
+    await appendFile(path, `${good.trimEnd().split('\n').slice(-6).join('\n')}\n`);
+    await assert.rejects(old.createGroupStore(stateDir, SELF).info(GROUP), { message: /行损坏：duplicate/ });
+    assert.deepEqual(await snapshot(createGroupStore(stateDir, SELF)), before);
+  });
+}
 
 test('落盘失败：日志写不进时内存回滚，重试时同一事件照常入账', async () => {
   const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, a } = chain();

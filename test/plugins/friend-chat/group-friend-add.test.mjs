@@ -601,6 +601,8 @@ test('邀请已发布、记 invited 时落盘失败，之后本机证书过期�
   const { requestId } = await c.engine.requestFriend(group, a.root);
   await until(async () => (await pendingOf(a, group)).length === 1, 'A 收到申请');
   const { envelope } = a.sealInvite(await a.engine.prepareFriendApproval(group, requestId));
+  // C 断网：不让它抢在断言前互认完，把这条推进到 settled。
+  net.offline(c);
   failSecretWrite(t, a);
   await assert.rejects(a.engine.submitFriendInvite(group, requestId, envelope), error => error.code === 'EIO');
   await net.clock.advance(HOUR + 60_000);

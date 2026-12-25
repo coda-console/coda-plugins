@@ -5,6 +5,8 @@
 // - 内容事件（text/profile，及加好友的 friend-request/friend-invite）：不进资格链，id `${group}/e/${termSeq}/${seq}`，body `{ v: 1, group, seq, termHash, type, sentAt, ... }`，
 //   termHash 是签发者这一任期的 create/join 的 eventHash，termSeq 是它在资格链上的 seq，seq 是任期内递增的正整数。
 //   text 可另带附件描述 `attachments`（与单聊同一种，构造与逐项校验都在 envelope.mjs），这里不因它不合规而拒收整条；
+//   也可带 `replyTo`、`mentions`，或 `about: { message, change, value?, remove? }`（这条是撤回或回应，`text` 是给旧版看的一行字），以及 `call`（签发者那次 post 调用的标记，
+//   重跑时认得出已签过），同样不在这里拒收；
 //   friend-request 是封给目标收件公钥的申请原件，friend-invite 是回给申请人的 EnvelopeV1 邀请，都不是聊天内容，不进消息投影。
 // 所以拉黑过滤掉任何 text，都不会让资格链或其他事件断开。易变邻居快照：kind GROUP_NEIGHBORS_KIND、id `${group}/neighbors`，可带本人的收件公钥 inboxPublicKey 与本机 Coda 机器 ID machineId。
 import { createHash } from 'node:crypto';
