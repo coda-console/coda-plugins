@@ -40,7 +40,7 @@ test('CI 分片合起来不重不漏地覆盖 npm test 的全部文件和切片'
     assert.ok(bins.some(bin => needs(bin).agy));
   }
   const files = globSync(pattern);
-  for (const file of [...Object.keys(SLICES), ...Object.keys(JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')))]) assert.ok(files.includes(file), `${file} 已经不在了`);
+  for (const file of [...Object.keys(SLICES), ...Object.keys(JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')))].map(name => name.replace(/#.*$/, ''))) assert.ok(files.includes(file), `${file} 已经不在了`);
 });
 
 test('切开的文件：每个用例恰好在一份里跑，跳过的也算；没点名的文件照常全跑', t => {
@@ -123,7 +123,7 @@ test('把插件下的文件移出插件，来源插件的测试也要选中', t 
 test('只改要额外环境（Pi 程序、agy）的独立测试：没有 Pi 时不失败，明确标出交给 PR CI', t => {
   const sealed = 'test/scripts/check-plugin-runtime-sealed.test.mjs';
   const { root, change } = repo(t, ['plugins/pi/package.json', sealed]);
-  mkdirSync(join(root, 'scripts')); copyFileSync('scripts/ci-tests.mjs', join(root, 'scripts/ci-tests.mjs'));
+  mkdirSync(join(root, 'scripts')); for (const file of ['scripts/ci-tests.mjs', 'test/file-durations.mjs']) copyFileSync(file, join(root, file));
   change(sealed);
   assert.deepEqual(changedTests('main', root), { ids: [], files: [], skipped: [sealed] });
   const result = spawnSync(process.execPath, ['scripts/ci-tests.mjs', '--changed', 'main'], { cwd: root, encoding: 'utf8' });

@@ -3,8 +3,11 @@
 // --changed <base>：块阶段的 Coda 项目检查（.coda/workflows/plugin-check.bpmn）只跑与 <base> 的分叉点相比改动涉及的插件的测试。
 import { execFileSync, spawnSync } from 'node:child_process';
 import { globSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { run } from 'node:test';
+import { spec } from 'node:test/reporters';
 import { fileURLToPath } from 'node:url';
+import fileDurations from '../test/file-durations.mjs';
 
 export const testArgs = ['--import', './test/coda-view-loader.mjs', '--test'];
 export const pattern = 'test/**/*.test.mjs';
@@ -23,19 +26,25 @@ export function testGroups(cwd = process.cwd()) {
 // 单个文件就比一个分片该跑的时间长的，按顶层用例再切成几份，由 test/slice-loader.mjs 照 CODA_TEST_SLICES 只登记自己那份。
 // 能切的前提：用例各自独立，不靠同文件里前一个用例留下的状态。
 export const SLICES = {
-  'test/plugins/composer/develop.test.mjs': 6, 'test/plugins/composer/deliver.test.mjs': 6, 'test/plugins/composer/develop-contract.test.mjs': 3,
+  'test/plugins/composer/develop.test.mjs': 6, 'test/plugins/composer/deliver.test.mjs': 9, 'test/plugins/composer/develop-contract.test.mjs': 3,
   'test/plugins/composer/piece.test.mjs': 2, 'test/plugins/composer/deliver-acceptance.test.mjs': 2, 'test/plugins/composer/develop-acceptance.test.mjs': 2,
   'test/plugins/codex/packaged-runtime.test.mjs': 3, 'test/plugins/codex/isolated-runtime.test.mjs': 2,
-  'test/scripts/check-plugin-runtime-sealed.test.mjs': 3, 'test/plugins/remote-browser/view-chrome.test.mjs': 2,
+  'test/scripts/check-plugin-runtime-sealed.test.mjs': 4, 'test/plugins/remote-browser/view-chrome.test.mjs': 2,
 };
 const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
 const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
 
 // 第 i 个分片要跑的文件与切片：从最慢的装起，每次放进当前最轻的分片；同一文件的几份放进不同分片。结果只由文件清单和耗时表决定，各分片各算各的也一致。
 export function shards(count, files = globSync(pattern).sort(), durations = JSON.parse(readFileSync('scripts/ci-durations.json', 'utf8')), slices = SLICES) {
+  // 切开的文件按每一份的实测（file#i/n）；换了份数、还没有新数字时，用旧的几份合计来分。
+  const totals = {};
+  for (const [name, seconds] of Object.entries(durations)) { const [file] = name.split('#'); totals[file] = (totals[file] ?? 0) + seconds; }
   const pieces = files.flatMap(file => {
-    const n = Math.min(slices[file] ?? 1, count), seconds = (durations[file] ?? DEFAULT_SECONDS) / n + FILE_SECONDS;
-    return Array.from({ length: n }, (_, i) => ({ file, slice: n > 1 ? `${i + 1}/${n}` : null, seconds }));
+    const n = Math.min(slices[file] ?? 1, count), whole = (totals[file] ?? DEFAULT_SECONDS) / n;
+    return Array.from({ length: n }, (_, i) => {
+      const slice = n > 1 ? `${i + 1}/${n}` : null;
+      return { file, slice, seconds: (durations[`${file}#${slice}`] ?? whole) + FILE_SECONDS };
+    });
   }).sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   const bins = Array.from({ length: count }, () => ({ seconds: 0, pieces: [] }));
   for (const piece of pieces) {
@@ -105,11 +114,12 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     console.log(`分片 ${base} · ${pieces.length} 个测试文件 · 预计合计 ${Math.round(seconds)} 秒`);
     const slices = Object.fromEntries(pieces.filter(p => p.slice).map(p => [p.file, p.slice]));
     for (const [file, slice] of Object.entries(slices)) console.log(`只跑其中一份 ${slice}：${file}`);
-    const result = spawnSync(process.execPath, ['--import', './test/slice-loader.mjs', ...testArgs, '--test-concurrency=4',
-      '--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=./test/file-durations.mjs', '--test-reporter-destination=stdout',
-      ...pieces.map(p => p.file)], { stdio: 'inherit', env: { ...process.env, CODA_TEST_SLICES: JSON.stringify(slices) } });
-    if (result.error) throw result.error;
-    process.exitCode = result.status ?? 1;
+    process.env.CODA_TEST_SLICES = JSON.stringify(slices);
+    // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
+    const events = run({ files: pieces.map(p => resolve(p.file)), concurrency: 4, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
+    events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
+    events.compose(new spec()).pipe(process.stdout);
+    events.compose(fileDurations).pipe(process.stdout);
   } else {
     const files = groups[group];
     if (!files?.length) throw new Error(`未知或空的测试组：${group}`);
