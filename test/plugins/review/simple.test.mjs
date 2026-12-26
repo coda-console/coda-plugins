@@ -1127,3 +1127,18 @@ test('简易开发、反思开发、PR 生命流程：可选的 contract 输入�
     }
   }
 });
+
+test('交付只为主 Agent 在当前提交有效评审上明确放行的必须修出具额外凭据', t => {
+  const f = fixture(t), { head, env } = gated(f);
+  const handIn = (review, kind = 'agent') => {
+    f.run('reviewed', { REVIEW: JSON.stringify({ ...JSON.parse(CHANGES), head, ...review }) });
+    f.run('answered', { ANSWER: JSON.stringify({ choice: 'kept', note: '只影响旧布局', responder: { kind } }) });
+    return JSON.parse(f.run('ready', READY(env)).memberReady);
+  };
+  const ready = handIn({});
+  assert.deepEqual(ready.overrideReview, { head, kind: 'simple' });
+  assert.equal(ready.reviewPass, undefined);
+  assert.match(f.run('pr', env).summary, /预授权/);
+  for (const review of [{ head: 'a'.repeat(40) }, { decision: 'INCOMPLETE' }, { open: [] }]) assert.equal(handIn(review).overrideReview, undefined);
+  assert.equal(handIn({}, 'user').overrideReview, undefined);
+});
