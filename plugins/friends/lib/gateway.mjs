@@ -438,7 +438,8 @@ export function createGateway(coda, dir) {
       if (dir) await serial(purgeReserved).catch(() => {});
       try { watching = await coda.watch(ACCORD.kind, onChange, { id: ACCORD.id }); } catch { /* 没有 Accord：网关记录照样写 */ }
       await serial(refreshNow).catch(() => {});
-      await serial(withdrawPackagedAddresses).catch(e => console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`));
+      // 旧记录的清理不挡启动，也不占写盘与外发的队：这个种类除了它没有别处写。停了以后不再签。
+      withdrawPackagedAddresses().catch(e => { if (!stopped) console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`); });
     },
     stop() {
       stopped = true;

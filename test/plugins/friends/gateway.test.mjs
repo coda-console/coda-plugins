@@ -87,7 +87,8 @@ async function gateway(t, options = {}) {
   t.after(async () => { await plugin?.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   // 网关用到的 Accord 读写走替身；写自己的网关记录、登记处理函数走测试宿主。
   plugin = await load(main, { ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
-  // 启动时撤旧封装寻址记录读过一次目录；各测试只看自己引发的读。
+  // 启动时撤旧封装寻址记录在后台读一次目录；等它走完，各测试只看自己引发的读。
+  await settled();
   accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' }), ref = { kind: SOCIAL, id: local.id };
   const call = (operation, input = {}) => host.call(ref, operation, input);
@@ -95,6 +96,8 @@ async function gateway(t, options = {}) {
   const outbox = async () => JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8').catch(() => '{}')).entries ?? {};
   return { dir, accord, host, ref, call, status, outbox, stop: () => plugin.stop(), publish: input => call('publish', input), retract: input => call('retract', input), self: (name, input) => host.self(name, input) };
 }
+// 替身全是 promise：一个宏任务之后，不等人的后台活都走完了。
+const settled = () => new Promise(setImmediate);
 const rejects = (promise, code = 'invalid_input') => assert.rejects(promise, error => error.code === code);
 
 test('activating writes this machine\'s gateway record, and its status follows the identity, the friends and the queue', async t => {
@@ -791,6 +794,7 @@ async function direct(t, { seed, ...options } = {}) {
   const gw = createGateway({ ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch }, dir);
   t.after(async () => { gw.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   await gw.start();
+  await settled();
   accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' });
   return { gw, accord, host, dir, ref: { kind: SOCIAL, id: local.id } };
@@ -835,8 +839,33 @@ test('启动时撤掉本机还生效的旧封装寻址记录：只撤本机机�
   d.gw.stop();
   const again = createGateway({ ...d.host.coda, get: ref => ref.kind === 'coda/accord@1' ? d.accord.get() : d.host.coda.get(ref), query: d.accord.query, call: d.accord.call, watch: d.accord.watch }, d.dir);
   t.after(() => again.stop());
+  d.accord.queries.length = 0;
   await again.start();
+  await settled();
+  assert.equal(d.accord.queries.some(query => query.kind === ADDRESS), true);
   assert.equal(d.accord.calls.length, 1);
+});
+
+test('清理旧封装寻址记录不挡启动和普通发布；停了以后才读回来的记录不再签撤回', async t => {
+  const held = async () => {
+    let release;
+    const d = await direct(t, { seed: accord => {
+      accord.seed(ADDRESS, [B], { author: MK });
+      accord.queryGate = new Promise(resolve => { release = resolve; });
+    } });
+    return { ...d, release: async () => { release(); await settled(); } };
+  };
+
+  const d = await held();
+  assert.equal((await d.host.call(d.ref, 'publish', { kind: 'x', id: 'one', body: { n: 1 }, audience: [B] })).state, 'synced');
+  assert.deepEqual(d.accord.calls.map(call => call.kind), ['x']);
+  await d.release();
+  assert.deepEqual(d.accord.calls.map(call => call.kind), ['x', ADDRESS]);
+
+  const stopped = await held();
+  stopped.gw.stop();
+  await stopped.release();
+  assert.deepEqual(stopped.accord.calls, []);
 });
 
 test('a flush drops queued private entries without signing them, including ones queued before the upgrade, and sends the rest as usual', async t => {
