@@ -213,8 +213,12 @@ async function macUnready(candidates, signal, env, binding) {
       try {
         const cli = claudeBinary();
         sha256 = await cliDigest(cli, env.CODA_PLUGIN_STATE);
-        const { files, artifacts } = result.manifest, engine = (files ?? artifacts).find(a => a?.name === 'nocturne');
-        status = await importStatus(release.binaries.nocturne, engine.sha256, cli, sha256, env.CODA_PLUGIN_STATE, signal);
+        // The mirror engine loads the CLI with this machine's own loader: there are no imports to check.
+        if (release.engine === 'mirror') status = 'covered';
+        else {
+          const { files, artifacts } = result.manifest, engine = (files ?? artifacts).find(a => a?.name === 'nocturne');
+          status = await importStatus(release.binaries.nocturne, engine.sha256, cli, sha256, env.CODA_PLUGIN_STATE, signal);
+        }
       } catch {}
       if (status === 'covered') return { ...result, sha256 };
       return compatibility(status, result.version, [], REFUSALS[status]);

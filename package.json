@@ -13,7 +13,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --import ./test/coda-view-loader.mjs --test 'test/**/*.test.mjs'",
+    "test": "node scripts/ci-tests.mjs --local",
+    "test:all": "node scripts/ci-tests.mjs --all",
     "build:views": "node scripts/build-views.mjs",
     "watch:views": "node scripts/build-views.mjs --watch",
     "check:views": "node scripts/build-views.mjs --check",

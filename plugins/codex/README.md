@@ -8,7 +8,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 **命令边跑边出**（`agent/output-tail.mjs`，由 `agent/waits.mjs` 接入，普通、封装与借用会话和子 Agent 都走这里）：codex-acp 把运行中的输出一块块放在 `tool_call_update` 的 `_meta.terminal_output_delta` 里，Coda 只读 `content` 与 `rawOutput`。入口按会话和 `toolCallId` 累积，把增量换成 `content` 里一个文本块，内容是到此刻为止的末尾一段（每次都是完整快照，不是增量）；同一帧的其他字段立即照发。第一块立即发，之后同一个工具每秒至多一次，停下来后补发最后一段。末尾至多 16 KiB（含提示），超过时从行首截起（只有一行时不切坏字符），最前面加一行「…（前面的输出跑完后可看）」，`\r` 与颜色码原样保留。转入后台的命令照发，到这个工具的最终一帧为止，不看任务何时结束。最终一帧取消没发的快照，自己没带 `content` 时补 `content: []` 清掉快照，界面回到 `rawOutput` 的完整输出；之后迟到的增量忽略。会话关闭、输入断开或 Codex 进程退出时清掉累积与定时器。这只改给 Coda 看的帧，不影响交给模型的内容。`output-tail.mjs` 不认识 Codex 也不引用别的文件，别的 Agent 插件要用同一套规则时逐字复制一份（插件入口只能用自己目录里的代码）。
 
-**普通会话中 Coda 自己的 MCP 服务器**（名为 `coda`、经后端的 mcp-shim 接入的那一个）在交给 Codex 时多带两项按服务器的设置：`default_tools_approval_mode = "approve"`（工具请求都交到 Coda 自己的权限边界）与 `tool_timeout_sec = 900`。Codex 对单次 MCP 工具调用默认只等 300 秒，到点就报 `timed out awaiting tools/call` 并取消；Coda 的工具里有远程执行，命令最长跑 10 分钟，所以给 Coda 的服务器 15 分钟。用户自己配的其他 MCP 服务器、以及 Codex 配置里本来就有的同名 `coda` 服务器不受影响，沿用它们自己的设置（没设就是 Codex 的 300 秒）。
+**普通会话中 Coda 自己的 MCP 服务器**（由宿主以 `coda` 名称注入，使用源码的 `src/adapters/mcp-shim.mjs` 或正式包的 `dist/role.mjs mcp-shim`，可带 `--root`、`--remote`、`--as-told`、`--no-tool-replay`）在交给 Codex 时多带两项按服务器的设置：`default_tools_approval_mode = "approve"`（工具请求都交到 Coda 自己的权限边界）与 `tool_timeout_sec = 900`。Codex 对单次 MCP 工具调用默认只等 300 秒，到点就报 `timed out awaiting tools/call` 并取消；Coda 的工具里有远程执行，命令最长跑 10 分钟，所以给 Coda 的服务器 15 分钟。用户自己配的其他 MCP 服务器、以及 Codex 配置里本来就有的同名 `coda` 服务器不受影响，沿用它们自己的设置（没设就是 Codex 的 300 秒）。
 
 **会话临时目录可写**：Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对路径，`<状态根>/session-tmp/<会话ID>`），它加进 Codex workspace-write 沙箱的可写根，和 Coda 经 ACP 交来的附加目录同样处理（每一轮的沙箱策略与会话配置的 `sandbox_workspace_write.writable_roots`），从别的机器拉下来的文件可以原地改再推回去。只加这个会话自己的目录，不加 `session-tmp/`（别的会话的目录在它下面）；完全放开模式本来就能写，只读的沙箱策略不加；没有这个变量（旧的后端）或不是绝对路径时和以前一样。Codex 的 `TMPDIR` 不改。
 
@@ -41,7 +41,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
+Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。这条测试路上，`coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`）；现为试用，正式 Nocturne 插件不发这个标记。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
 出借描述的 `startupFiles` 列出 Codex 启动时要找的工作区路径：`.git`、`.git/HEAD`、`.codex`、`.codex/config.toml`、`.codex/hooks.json`、`.codex/rules`、`.codex/agents`、`.codex/skills`、`.agents/skills`。运行器据此在客体启动前一次预热。只有 `version --json` 的 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到，发给旧运行器前会去掉，不写进 `requires`。借用配置的 `project_doc_max_bytes` 为 0，CLI 不找 `AGENTS.md`，清单里也不列。清单按锁定的 CLI 0.177.3 实测，升级 CLI 时要重新核对。
 

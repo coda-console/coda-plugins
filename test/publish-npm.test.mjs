@@ -416,6 +416,7 @@ test('Nocturne 在发布前拒绝缺文件、夹带源码、大小或权限不�
   const list = () => packages().filter(({ manifest }) => manifest.name === LAYER.name);
   const fails = (files, problem) => assert.rejects(main([], { list, run: packing(files) }), problem);
   await fails(layerFiles().filter(file => file.path !== 'nocturne-lend'), /包内缺少 nocturne-lend/);
+  await fails(layerFiles().filter(file => file.path !== 'pv'), /包内缺少 pv/);
   await fails([...layerFiles(), { path: 'main.go' }], /包内有多余文件 main.go/);
   await fails(layerFiles().map(file => ({ ...file, size: 0 })), /manifest.json 大小不符/);
   await fails(layerFiles().map(file => ({ ...file, mode: 0o644 })), /nocturne 权限不符/);

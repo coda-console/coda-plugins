@@ -291,7 +291,7 @@ codex 入口分三层，让这类情况在升级时或运行时被发现，经 `
 - **登记表与升级检查**：`agent/registry.json` 对锁定的 `@openai/codex` 的 app-server 协议，列出每种 ThreadItem 类型、agentMessage 的每个字段与
   `delivery`、`phase` 的每个取值、codex-acp 收到的每个服务端通知与服务端请求，各注明转给 Coda（`shown: true`）还是明确不显示，附一句原因。
   `scripts/check-codex-protocol.mjs` 用插件锁定的 Codex 跑 `codex app-server generate-json-schema --experimental`，有没登记的就失败并列出来。
-  `npm test` 跑它（`test/plugins/codex/protocol.test.mjs`），所以升级 `@openai/codex` 的 PR 要先登记新东西。
+  改动 codex 插件时，`npm test` 跑它（`test/plugins/codex/protocol.test.mjs`），所以升级 `@openai/codex` 的 PR 要先登记新东西。
   它要这个平台的 Codex 二进制：`@openai/codex` 的可选依赖，`install-plugins.mjs` 带 `--include=optional` 装上（CI 的 ubuntu x64 是 `@openai/codex-linux-x64`）；
   没装上就失败，并说明怎么装，不跳过。
 - **运行时报告**：codex-acp 的补丁（适配器一变就启动失败）把到了却没登记的报上来。Coda 在握手里声明了 `_meta.coda.unrecognized` 才发，同一会话同一 `name` 只报一次。
@@ -631,18 +631,24 @@ node scripts/check-plugins.mjs   # plugins/* 的 package.json 对协议 schema�
 ```sh
 npm ci
 node scripts/install-plugins.mjs          # 在每个带 package-lock.json 的插件目录里 npm ci（照 Coda 装版本目录的参数）
-npm test                                   # node --test 'test/**/*.test.mjs'：各插件的测试与仓库脚本的测试
+npm test                                  # 只跑本次改动涉及的测试
 node scripts/check-plugins.mjs            # 静态校验清单与工作流
 ```
 
 仓库根的 `package.json` 是私有的测试根，只放测试与脚本用的依赖（`@coda-console/protocol`、`feelin`、`typescript`、`esbuild`、`jsdom`、`@types/react`）。
 `test/plugins/` 的测试从插件目录自己的 `node_modules` 找依赖，没装就报错提示先跑 `install-plugins.mjs`。
-CI 先检查 PR 的插件版本和所有插件的清单与工作流，同时把 `npm test` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开；一个分片失败时其余的继续跑，全部通过才放行。
+
+`npm test` 比较当前分支与 `origin/main` 的分叉点，并计入暂存、未暂存和未被 Git 忽略的新文件。其他目标分支用 `npm test -- origin/分支名`。块检查的 `node scripts/ci-tests.mjs --changed origin/main` 只比较到当前提交。
+两者都按插件挑测试。改了插件或它的测试，就跑这个插件的测试。改了不属于任何插件的测试文件，就跑该文件。develop 组和需要 Pi、agy 的独立测试留给 PR CI。没有匹配项时打印 0 个测试文件并结束。
+
+本地每轮最多并行跑 3 个测试文件。默认测试、手动全量复跑（`npm run test:all`）、块检查和分组、分片复跑共用当前 Git 工作树的锁。重复启动会报错退出，等前一轮结束再重试。不同工作树可以同时跑。
+
+GitHub PR CI 检查插件版本和所有插件的清单与工作流，同时把 `test/**/*.test.mjs` 的全部文件分成几个分片并行跑。分片由 `scripts/ci-tests.mjs` 按 `scripts/ci-durations.json` 里每个文件的实测秒数装得一样重，最慢的几个文件（`SLICES`）再按用例切开。一个分片失败时其余的继续跑，全部通过才放行。
 新增的测试文件自动进分片，没有实测数字的先按半秒估；分片之间差得多了，就照日志里的 `[文件耗时]` 行更新 `ci-durations.json`。
 复跑某个分片用 `node scripts/ci-tests.mjs --shard 3/12`。
 本地用 `node scripts/ci-tests.mjs --matrix` 查看组名，用 `node scripts/ci-tests.mjs develop` 等命令复跑一组。
 
-`npm test` 包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
+全量测试包含 `--sealed` 的假对端回归和真实 Codex 封装、隔离入口。联网的 `--live` 由开发者手动运行。
 
 ## 许可
 

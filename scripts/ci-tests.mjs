@@ -1,16 +1,18 @@
-// npm test 的全部文件按目录分组（块检查与本地复跑用），PR CI 按实测耗时装成几个分片并行跑（--shard i/n）。两种分法用同一份文件清单，
+// 全部测试按目录分组（块检查与本地复跑用），PR CI 按实测耗时装成几个分片并行跑（--shard i/n）。两种分法用同一份文件清单，
 // 新文件自动进来：没有实测数字的按 DEFAULT_SECONDS 估。
 // --changed <base>：块阶段的 Coda 项目检查（.coda/workflows/plugin-check.bpmn）只跑与 <base> 的分叉点相比改动涉及的插件的测试。
-import { execFileSync, spawnSync } from 'node:child_process';
+// npm test（--local）用同一套筛选规则，再看暂存、未暂存和未跟踪的文件。
+import { execFileSync } from 'node:child_process';
 import { globSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
 import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import fileDurations from '../test/file-durations.mjs';
 
-export const testArgs = ['--import', './test/coda-view-loader.mjs', '--test'];
+const testArgs = ['--import', './test/coda-view-loader.mjs'];
 export const pattern = 'test/**/*.test.mjs';
 
 export function testGroups(cwd = process.cwd()) {
@@ -36,7 +38,7 @@ export const SLICES = {
 // 每个分片至多一个，等这个分片别的都跑完再单独跑，装箱时按独占整台机器算。切开的文件按份认（file#i/n）。
 export const ALONE = /^test\/plugins\/(remote-browser\/(.+-)?chrome\.test\.mjs|codex\/isolated-runtime\.test\.mjs#2\/2)$/;
 export const alone = ({ file, slice }) => ALONE.test(slice ? `${file}#${slice}` : file);
-const AT_ONCE = 3; // 一个分片同时跑几个文件
+const AT_ONCE = 3; // 一次本地测试或一个 CI 分片同时跑几个文件
 const DEFAULT_SECONDS = 0.5; // 表里只记 1 秒以上的
 const FILE_SECONDS = 1; // 每个文件起进程、加载模块的固定开销
 
@@ -82,11 +84,18 @@ export const extraEnvironment = ['test/scripts/check-plugin-runtime-sealed.test.
 
 // 改动归到哪些插件，就跑归这些插件的测试；改了却归不到插件的测试文件跑它本身。移动按删除加新增算，来源与目标都参与归属。
 // develop 组单独就要好几分钟，留给 PR CI。
-export function changedTests(base, cwd = process.cwd()) {
+export function changedTests(base, cwd = process.cwd(), { local = false } = {}) {
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
   const fork = git('merge-base', base, 'HEAD').trim();
   const plugins = readdirSync(join(cwd, 'plugins'));
-  const changed = git('diff', '--name-only', '-z', '--no-renames', fork, 'HEAD', '--', 'plugins/', 'test/').split('\0').filter(Boolean);
+  const paths = ['--', 'plugins/', 'test/'];
+  const diff = (...args) => git('diff', '--name-only', '-z', '--no-renames', ...args, ...paths);
+  let names = diff(fork, 'HEAD');
+  if (local) {
+    // 分开取并集：例如暂存了改动后又在工作区把文件改回原样，仍该测这个插件。
+    names += diff('--cached', 'HEAD') + diff() + git('ls-files', '--others', '--exclude-standard', '-z', ...paths);
+  }
+  const changed = names.split('\0').filter(Boolean);
   const ids = [...new Set(changed.map(path => owner(path, plugins)).filter(Boolean))].sort();
   const { develop, ...rest } = testGroups(cwd);
   const selected = Object.values(rest).flat().sort().filter(file => {
@@ -96,26 +105,51 @@ export function changedTests(base, cwd = process.cwd()) {
   return { ids, files: selected.filter(file => !extraEnvironment.includes(file)), skipped: selected.filter(file => extraEnvironment.includes(file)) };
 }
 
-if (fileURLToPath(import.meta.url) === process.argv[1]) {
-  const groups = testGroups();
-  const [group, base] = process.argv.slice(2);
+async function runFiles(files, { shard = false } = {}) {
+  if (!files.length) return;
+  const execArgv = shard ? ['--import', './test/slice-loader.mjs', ...testArgs] : testArgs;
+  const events = run({ files: files.map(file => resolve(file)), concurrency: AT_ONCE, execArgv });
+  events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
+  const reporters = shard ? [new spec(), fileDurations] : [new spec()];
+  await Promise.all(reporters.map(reporter => finished(events.compose(reporter).on('data', text => process.stdout.write(text)))));
+}
+
+async function main([group, base]) {
   if (group === '--matrix') {
-    console.log(JSON.stringify(Object.keys(groups)));
-  } else if (group === '--changed') {
-    if (!base) throw new Error('用法：node scripts/ci-tests.mjs --changed <base>');
-    const { ids, files, skipped } = changedTests(base);
+    console.log(JSON.stringify(Object.keys(testGroups())));
+    return;
+  }
+  if (group === '--needs') {
+    for (const [name, value] of Object.entries(needs(shardOf(base)))) console.log(`${name}=${value}`);
+    return;
+  }
+  const byChange = group === '--local' || group === '--changed';
+  const named = !byChange && group !== '--shard' && group !== '--all';
+  const groupFiles = named && testGroups()[group];
+  if (named && !groupFiles?.length) throw new Error(`未知或空的测试组：${group}`);
+  if (group === '--changed' && !base) throw new Error('用法：node scripts/ci-tests.mjs --changed <base>');
+
+  // Git 给每个工作树单独的管理目录。空事务只借操作系统的文件锁，进程异常退出也释放，不删除锁文件。
+  const dir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trimEnd();
+  using lock = new DatabaseSync(join(dir, 'coda-plugin-tests.sqlite'), { timeout: 0 });
+  try { lock.exec('BEGIN EXCLUSIVE'); }
+  catch (error) {
+    if (error.errcode !== 5) throw error; // SQLITE_BUSY
+    console.error('当前工作树已有插件测试在运行，请等它结束后再试。');
+    process.exitCode = 1;
+    return;
+  }
+
+  if (byChange) {
+    const { ids, files, skipped } = changedTests(base ?? 'origin/main', process.cwd(), { local: group === '--local' });
     for (const file of skipped) console.log(`需额外环境，交给 PR CI：${file}`);
     console.log(`改动涉及的插件：${ids.join('、') || '无'} · ${files.length} 个测试文件`);
-    if (files.length) {
+    if (files.length && group === '--changed') {
       // 和 ci.yml 一样：装各插件自己的依赖（独立测试也会用到别的插件，所以全装），pi 另装开发依赖（Pi 程序）。
       execFileSync(process.execPath, ['scripts/install-plugins.mjs'], { stdio: 'inherit' });
       if (ids.includes('pi')) execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: 'plugins/pi', stdio: 'inherit' });
-      const result = spawnSync(process.execPath, [...testArgs, ...files], { stdio: 'inherit' });
-      if (result.error) throw result.error;
-      process.exitCode = result.status ?? 1;
     }
-  } else if (group === '--needs') {
-    for (const [name, value] of Object.entries(needs(shardOf(base)))) console.log(`${name}=${value}`);
+    await runFiles(files);
   } else if (group === '--shard') {
     const { pieces, seconds } = shardOf(base);
     console.log(`分片 ${base} · ${pieces.length} 个测试文件 · 预计合计 ${Math.round(seconds)} 秒`);
@@ -124,17 +158,13 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     process.env.CODA_TEST_SLICES = JSON.stringify(slices);
     // 不用命令行的 --test：它按路径排序，最重的文件可能最后才开始。这里照装箱的次序，重的先跑。
     for (const batch of [pieces.filter(p => !alone(p)), pieces.filter(alone)]) {
-      if (!batch.length) continue;
-      const events = run({ files: batch.map(p => resolve(p.file)), concurrency: AT_ONCE, execArgv: ['--import', './test/slice-loader.mjs', ...testArgs.filter(arg => arg !== '--test')] });
-      events.on('test:fail', ({ todo }) => { if (todo === undefined || todo === false) process.exitCode = 1; });
-      await Promise.all([new spec(), fileDurations].map(reporter => finished(events.compose(reporter).on('data', text => process.stdout.write(text)))));
+      await runFiles(batch.map(p => p.file), { shard: true });
     }
   } else {
-    const files = groups[group];
-    if (!files?.length) throw new Error(`未知或空的测试组：${group}`);
+    const files = group === '--all' ? globSync(pattern).sort() : groupFiles;
     console.log(`${group} · ${files.length} 个测试文件`);
-    const result = spawnSync(process.execPath, [...testArgs, '--test-concurrency=3', ...files], { stdio: 'inherit' });
-    if (result.error) throw result.error;
-    process.exitCode = result.status ?? 1;
+    await runFiles(files);
   }
 }
+
+if (fileURLToPath(import.meta.url) === process.argv[1]) await main(process.argv.slice(2));

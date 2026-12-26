@@ -1,4 +1,4 @@
-import { candidate, layerFixture, mcp } from '../helpers/nocturne-fixture.mjs';
+import { candidate, layerFixture, mcp, mirrored } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
-import { compatibility, locate, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
+import { compatibility, locate, readBinding, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
 import { claudeDescriptor } from '../../plugins/claude/agent/layer.mjs';
 import { runLend as runClaude } from '../../plugins/claude/agent/lend.mjs';
 import { cliArgs, packagedConfig } from '../../plugins/codex/agent/isolated-config.mjs';
@@ -496,6 +496,68 @@ test('Core snapshots are consumed once, ordered by stable identity and constrain
   assert.equal((await select([other], first.identity)).code, 'binding-mismatch');
   const upgraded = candidate((await release(t)).launch.manifest);
   assert.ok((await select([upgraded], first.identity)).supported);
+});
+
+const bound = JSON.stringify({ provider: 'nocturne', implementation: 'nocturne' });
+const boundMirror = JSON.stringify({ provider: 'nocturne', implementation: 'nocturne', engine: 'mirror' });
+
+test('`engine-mirror` puts new sessions and those already on it on the mirror engine; otherwise no `engine` appears', async t => {
+  const f = await release(t);
+  const item = candidate(f.launch.manifest), file = join(f.directory, 'sandbox.json');
+  for (const [name, offered, binding, identity] of [
+    ['no mark, new', item, null, bound],
+    ['mark, new', mirrored(item), null, boundMirror],
+    ['mark, bound without an engine', mirrored(item), bound, bound],
+    ['mark, bound to mirror', mirrored(item), boundMirror, boundMirror],
+    ['no mark, bound to mirror', item, boundMirror, bound],
+    ['mark, bound to another engine', mirrored(item), boundMirror.replace('"mirror"', '"software"'), bound],
+  ]) {
+    if (binding) await writeFile(file, binding);
+    else await rm(file, { force: true });
+    const read = await readBinding(file);
+    if (binding) assert.equal(JSON.stringify(read), binding === boundMirror ? boundMirror : bound, name);
+    const selected = await selectLayer([offered], agy().descriptor, undefined, { binding: read });
+    // The identity is what the binding file and the catalog's cache key hold.
+    assert.equal(JSON.stringify(selected.identity), identity, name);
+    for (const part of [selected, selected.release]) {
+      assert.equal(part.engine, identity === boundMirror ? 'mirror' : undefined, name);
+      assert.equal('engine' in part, identity === boundMirror, name);
+    }
+  }
+});
+
+test('the description names the mirror engine however the runner was located, and is otherwise byte for byte as it was', async t => {
+  for (const [offer, engine] of [[item => item, {}], [mirrored, { engine: 'mirror' }]])
+    for (const requestProjectRoot of [false, true])
+      for (const way of ['located', 'manifest']) {
+        const f = await release(t, [], supported);
+        const adapter = antigravityAdapter({ source, storage: { platform: 'test' }, requestProjectRoot });
+        const selected = await selectLayer([offer(candidate(f.launch.manifest))], adapter.descriptor, undefined, { requestProjectRoot });
+        const launch = way === 'located' ? { ...f.launch, located: selected } : { ...f.launch, manifest: selected.release };
+        assert.equal((await runLend(adapter, launch)).code, 0);
+        const { descriptor } = adapter;
+        assert.equal(await readFile(join(f.directory, 'received.json'), 'utf8'), JSON.stringify({ ...descriptor,
+          ...requestProjectRoot && { requires: [...descriptor.requires, 'project-root'], projectRoot: true }, ...engine }));
+      }
+});
+
+test('Antigravity keeps the mirror engine with the binding and goes on by it', async t => {
+  const reply = '{"jsonrpc":"2.0","id":1,"result":{}}\n';
+  const f = await release(t, [running, { output: reply }]);
+  const file = join(f.directory, 'sandbox.json'), item = candidate(f.launch.manifest);
+  for (const [method, offered, engine, written, forget] of [
+    ['session/load', mirrored(item), undefined, bound], // from before bindings
+    ['session/new', mirrored(item), 'mirror', boundMirror, true],
+    ['session/load', mirrored(item), 'mirror', boundMirror],
+    ['session/load', item, undefined, bound],
+  ]) {
+    if (forget) await rm(file);
+    const entry = isolated(f, { CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp, offered]) });
+    entry.child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method }) + '\n');
+    assert.equal((await entry).stdout, reply);
+    assert.equal((await f.descriptor()).engine, engine);
+    assert.equal(await readFile(file, 'utf8'), written);
+  }
 });
 
 test('missing and unapproved snapshots allow fallback, enabled security failures never do', async () => {

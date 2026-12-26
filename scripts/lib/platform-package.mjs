@@ -2,9 +2,13 @@
 import { readFileSync } from 'node:fs';
 import { BINARY, LOCK, osCpu, packageId, packageName } from './observe-vm.mjs';
 
-export const NOCTURNE_PACKAGES = ['darwin-arm64', 'linux-x64'].map(platform => ({
+// `pv`、`pvm` 是 Mac mirror 引擎的启动器和监视器。
+export const NOCTURNE_PACKAGES = Object.entries({
+  'darwin-arm64': ['nocturne', 'nocturne-lend', 'pv', 'pvm'],
+  'linux-x64': ['nocturne', 'nocturne-lend'],
+}).map(([platform, binaries]) => ({
   id: `nocturne-${platform}`, name: `@coda-console/nocturne-${platform}`, platform,
-  license: 'SEE LICENSE IN LICENSE', assets: ['nocturne', 'nocturne-lend', 'manifest.json'], stage: 'stage-nocturne.mjs',
+  license: 'SEE LICENSE IN LICENSE', assets: [...binaries, 'manifest.json'], stage: 'stage-nocturne.mjs',
 }));
 export const NOCTURNE_RELEASES = Object.fromEntries(NOCTURNE_PACKAGES.map(({ id }) => [
   id, JSON.parse(readFileSync(new URL(`../../plugins/${id}/release.json`, import.meta.url), 'utf8')),

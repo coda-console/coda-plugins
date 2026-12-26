@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { ALONE, alone, changedTests, needs, pattern, SLICES, shards, testArgs, testGroups } from '../../scripts/ci-tests.mjs';
+import { ALONE, alone, changedTests, needs, pattern, SLICES, shards, testGroups } from '../../scripts/ci-tests.mjs';
 
-test('CI 分组不重不漏地运行 npm test，保留 WebView 加载器和 Agent 净室门禁', () => {
+test('npm test 默认按改动筛选，全量显式运行，CI 分组不重不漏地保留全部测试', () => {
   const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
-  assert.equal(scripts.test, `node ${testArgs.join(' ')} '${pattern}'`);
+  assert.equal(scripts.test, 'node scripts/ci-tests.mjs --local');
+  assert.equal(scripts['test:all'], 'node scripts/ci-tests.mjs --all');
+  assert.equal(pattern, 'test/**/*.test.mjs');
   const groups = testGroups();
   const files = Object.values(groups).flat();
   assert.deepEqual(files.sort(), globSync(pattern).sort());
@@ -29,7 +33,7 @@ test('矩阵列出每一组，选错组不能误报通过', () => {
   assert.match(failed.stderr, /未知或空的测试组/);
 });
 
-test('CI 分片合起来不重不漏地覆盖 npm test 的全部文件和切片', () => {
+test('CI 分片合起来不重不漏地覆盖全部测试文件和切片', () => {
   const listed = JSON.parse(/shard: (\[[\d, ]+\])/.exec(readFileSync('.github/workflows/ci.yml', 'utf8'))[1]), count = listed.length;
   assert.deepEqual(listed, Array.from({ length: count }, (_, i) => i + 1), '矩阵里的分片编号恰好是 1 到 N');
   // 单独跑的有 4 份，分片比它少就做不到每个分片至多一个。
@@ -131,6 +135,93 @@ test('把插件下的文件移出插件，来源插件的测试也要选中', t 
   mkdirSync(join(root, 'test/helpers'), { recursive: true });
   git('mv', 'plugins/grok/helper.mjs', 'test/helpers/helper.mjs'); git('commit', '-qm', 'move');
   assert.deepEqual(changedTests('main', root), { ids: ['grok'], files: ['test/plugins/grok/entry.test.mjs'], skipped: [] });
+});
+
+test('本地同时选中分支提交、已暂存、未暂存和未跟踪的文件，块检查仍只看提交', t => {
+  const { root, git, change } = repo(t, ['.gitignore', 'plugins/composer/main.mjs', 'plugins/grok/main.mjs',
+    'plugins/metrics/main.mjs', 'plugins/review/main.mjs', 'plugins/other/main.mjs', 'test/plugins/other.test.mjs',
+    'test/plugins/composer/develop.test.mjs', 'test/plugins/composer/piece.test.mjs', 'test/plugins/grok/entry.test.mjs',
+    'test/plugins/metrics-view.test.mjs', 'test/plugins/review/simple.test.mjs']);
+  change('plugins/composer/main.mjs');
+  git('rm', '-q', 'plugins/grok/main.mjs');
+  writeFileSync(join(root, 'plugins/metrics/main.mjs'), 'unstaged');
+  writeFileSync(join(root, 'plugins/review/新文件.mjs'), 'new');
+  writeFileSync(join(root, 'test/新增.test.mjs'), 'new');
+  writeFileSync(join(root, '.gitignore'), '*.ignored\n');
+  writeFileSync(join(root, 'plugins/other/build.ignored'), 'ignored');
+  assert.deepEqual(changedTests('main', root), { ids: ['composer'], files: ['test/plugins/composer/piece.test.mjs'], skipped: [] });
+  assert.deepEqual(changedTests('main', root, { local: true }), {
+    ids: ['composer', 'grok', 'metrics', 'review'],
+    files: ['test/plugins/composer/piece.test.mjs', 'test/plugins/grok/entry.test.mjs', 'test/plugins/metrics-view.test.mjs',
+      'test/plugins/review/simple.test.mjs', 'test/新增.test.mjs'],
+    skipped: [],
+  });
+});
+
+const script = join(process.cwd(), 'scripts/ci-tests.mjs');
+function options(cwd) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return { cwd, env, encoding: 'utf8', timeout: 30_000 };
+}
+const cli = (cwd, ...args) => spawnSync(process.execPath, [script, ...args], options(cwd));
+
+test('本地默认比较 origin/main，空集不跑全套，加载 WebView 映射，失败码透传', t => {
+  const { root, git } = repo(t, ['plugins/demo/main.mjs', 'test/coda-view-loader.mjs', 'test/unrelated.test.mjs']);
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  const empty = cli(root, '--local');
+  assert.equal(empty.status, 0, empty.stdout + empty.stderr);
+  assert.match(empty.stdout, /0 个测试文件/);
+  writeFileSync(join(root, 'test/coda-view-loader.mjs'), 'globalThis.loaded = true;');
+  writeFileSync(join(root, 'test/demo.test.mjs'), "import assert from 'node:assert/strict'; assert.equal(globalThis.loaded, true);");
+  const local = cli(root, '--local');
+  assert.equal(local.status, 0, local.stdout + local.stderr);
+  assert.match(local.stdout, /1 个测试文件/);
+  const all = cli(root, '--all');
+  assert.equal(all.status, 1, all.stdout + all.stderr);
+  assert.match(all.stdout + all.stderr, /unrelated.test.mjs/);
+  writeFileSync(join(root, 'test/demo.test.mjs'), "throw Error('local failure');");
+  assert.equal(cli(root, '--local').status, 1);
+});
+
+test('一棵工作树同时只能跑一次，另一棵能独立跑，结束后可再跑', async t => {
+  const { root, git } = repo(t, ['plugins/demo/main.mjs', 'test/coda-view-loader.mjs']);
+  const other = join(root, 'linked');
+  git('worktree', 'add', '--detach', '-q', other, 'main');
+  for (const dir of [root, other]) writeFileSync(join(dir, 'test/coda-view-loader.mjs'), '');
+  writeFileSync(join(other, 'test/other.test.mjs'), "console.log('linked ran');");
+  writeFileSync(join(root, 'test/wait.test.mjs'), `
+    import { existsSync } from 'node:fs';
+    import { setTimeout } from 'node:timers/promises';
+    console.log('holding lock');
+    while (existsSync('hold')) await setTimeout(25);
+  `);
+  const hold = join(root, 'hold');
+  writeFileSync(hold, '');
+  const first = spawn(process.execPath, [script, '--local', 'main'], options(root));
+  const done = once(first, 'close');
+  const lines = createInterface({ input: first.stdout });
+  try {
+    let ready = false;
+    for await (const line of lines) {
+      if (line.includes('holding lock')) { ready = true; break; }
+    }
+    assert.ok(ready, '第一轮已经开始执行测试');
+    for (const args of [['--local', 'main'], ['--all'], ['--changed', 'main'], ['other'], ['--shard', '1/1']]) {
+      const blocked = cli(root, ...args);
+      assert.equal(blocked.status, 1);
+      assert.match(blocked.stderr, /当前工作树已有插件测试在运行/);
+    }
+    const linked = cli(other, '--local', 'main');
+    assert.equal(linked.status, 0, linked.stdout + linked.stderr);
+    assert.match(linked.stdout, /linked ran/);
+  } finally {
+    rmSync(hold);
+    await done;
+  }
+  assert.equal(first.exitCode, 0);
+  const again = cli(root, '--local', 'main');
+  assert.equal(again.status, 0, again.stdout + again.stderr);
 });
 
 test('只改要额外环境（Pi 程序、agy）的独立测试：没有 Pi 时不失败，明确标出交给 PR CI', t => {
