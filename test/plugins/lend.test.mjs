@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { antigravityAdapter } from '../../plugins/antigravity/agent/lend-adapter.mjs';
+import { workspaceExample } from './antigravity/lend-example.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
 import { compatibility, locate, readBinding, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
@@ -101,7 +102,7 @@ test('the startup files go only to a runner with startup-files, the description 
   // An older runner has none, and refuses a description with a field it does not know.
   const older = ['workspace', 'transparent-stdio', 'credentials', 'mcp-forward', 'credential-writeback'];
   const claude = claudeDescriptor({ command: '/sdk/claude', args: [], env: { ANTHROPIC_API_KEY: 'sk-ant-fake' } }, '/home', { linux: false, sha256: 'a'.repeat(64) });
-  for (const [run, adapter] of [[runLend, agy()], [runClaude, { descriptor: claude }]]) {
+  for (const [run, adapter] of [[runLend, workspaceExample()], [runClaude, { descriptor: claude }]]) {
     const { startupFiles: named, ...plain } = adapter.descriptor;
     assert.ok(named.length);
     for (const [features, expected] of [[[...older, 'startup-files'], adapter.descriptor], [older, plain]]) {
@@ -113,6 +114,22 @@ test('the startup files go only to a runner with startup-files, the description 
     assert.deepEqual(adapter.descriptor.startupFiles, named);
   }
   assert.ok(!('startupFiles' in antigravityAdapter({ source, catalog: true }).descriptor));
+});
+
+test('Antigravity workspace never silently downgrades a writable grant or MCP forwarding', async t => {
+  const adapter = workspaceExample();
+  const { requires, credentials } = adapter.descriptor;
+  assert.deepEqual(requires, ['credentials', 'workspace', 'mcp-forward', 'credential-writeback']);
+  assert.equal(credentials[0].writeback, true);
+  for (const missing of ['credential-writeback', 'mcp-forward']) {
+    const features = requires.filter(name => name !== missing);
+    const f = await release(t, [], { version: { features } });
+    const result = await runLend(adapter, f.launch);
+    assert.equal(result.preflight, true);
+    assert.equal(result.readiness.installed, false);
+    assert.ok(result.readiness.catalog.reason.includes(missing));
+    await assert.rejects(f.descriptor(), { code: 'ENOENT' });
+  }
 });
 
 test('the runner is given this user\'s XDG_RUNTIME_DIR where there is one', async t => {
