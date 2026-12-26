@@ -15,7 +15,7 @@
       <coda:input name="title" label="需求名" default="" description="留空时由主 Agent 在第一张任务里写" />
       <coda:input name="devices" label="设备验收" type="boolean" default="false" description="改了客户端、要在 Mac 或 iPhone 上统一验收时打开" />
       <coda:input name="device" label="验收设备" type="string" default="" description="测试机设备名，如 duo-testbed；验收期间独占它；留空不占设备" />
-      <coda:input name="offerPreauthorization" label="询问预授权合并" type="boolean" default="false" description="打开后另出一张只有你能答的卡；你在那张卡上点了「预授权」，这条需求在检查和评审都通过时自己合并" />
+      <coda:input name="offerPreauthorization" label="询问预授权合并" type="boolean" default="false" description="另出一张只有你能答的卡，由你决定是否预授权合并、是否允许主 Agent 带问题放行" />
     </extensionElements>
     <startEvent id="start" />
     <sequenceFlow id="start-brief" sourceRef="start" targetRef="brief-choice" />
@@ -69,16 +69,20 @@
     <userTask id="preauthorization" name="预授权合并" coda:assignee="user">
       <documentation>需求：{{init.title}}
 
-点「预授权」后，这条需求在下面的条件都满足时会自己合并，不再出批准卡：
+「预授权」只在每个仓当前提交都已评审通过、没有带问题放行时自动合并。
+
+「预授权（允许主 Agent 带问题放行）」还允许合并仍有“必须修”的提交。简易开发须已评审当前提交，监督开发须已整体评审当前提交。主 Agent 要记录未决问题和放行理由，你不会在合并前逐项确认。
+
+两种预授权都只在以下条件满足时自动合并：
 - 每个仓的项目检查、合并前检查、GitHub 检查都通过；
-- 每个仓当前这次提交都有干净的评审结论，没有带问题放行的；
+- 主 Agent 登记时已核对所有仓，排除数据迁移、协议大版本、对外人的授权、更新通道等须本人批准的改动；
 - 设备验收不是全部跳过；
 - 合并后要跑的流程里，默认勾选的那些不需要你填字；
 - 各仓的检查没有报出留给你决定的改动（报了，或者说不清有没有，都算不满足）。
 
 任何一条不满足，照常出批准卡等你，卡上会写明原因。
 
-只写在项目规则里、没有检查能报出来的事，机器拦不到，预授权后不会再问你。
+如果主 Agent 核对时遗漏了须你批准的改动，检查也没有报出来，仍可能自动合并。
 
 合并之后如果发现合并后流程的候选和签署时不一样，后续流程先不跑，出一张卡让你重新确认；那时合并已经完成，和你手动批准时一样。
 
@@ -86,6 +90,7 @@
       <extensionElements>
         <coda:fields value='="[]"' />
         <coda:choice id="authorize" name="预授权" primary="true" />
+        <coda:choice id="authorize-overrides" name="预授权（允许主 Agent 带问题放行）" />
         <coda:choice id="decline" name="不预授权" />
       </extensionElements>
     </userTask>
@@ -119,11 +124,14 @@
 {{context.text}}
 
 主 Agent：各仓成员流程检查通过、停在「待交付」交出 memberReady 后，选「登记」：备注每行一个成员运行 ID，按合并顺序（被依赖的仓在前）。
+{{if inputs.offerPreauthorization then "登记前逐仓核对这次要合并的实际改动和评审意见。只有全部排除了数据迁移、协议大版本、对外人的授权、更新通道及其他须本人批准的改动，才勾 noProtectedChanges。涉及或不确定就不要勾，两档预授权都会交回本人批准。勾选只记录核对结果，不能代替本人的授权。" else ""}}
 要分阶段（上游先发包、下游再改 pin）时写 JSON：{"stages":[{"members":["上游运行"],"after":[{"kind":"npm-published","member":"上游运行","package":"@scope/pkg","version":"1.2.3"}]},{"members":["下游运行"]}]}。同一阶段同一项目只能有一条 PR，第二条排进下一阶段。
 登记时流程核对每个成员：本机的 review/simple 或 composer/develop、delivery 是本运行、停在「待交付」、memberReady v1（旧版成员不收）、PR 没被别的 pull-request 运行接管、PR 仍是交出的版本。
 处理完阻塞后选「重新扫描」；没有任何改动、也没有成员时选「无待交付成员」；「放弃」结束本次交付（已合并的不回滚）。</documentation>
       <extensionElements>
-        <coda:choice id="register" name="登记" primary="true" note="required" />
+        <coda:choice id="register" name="登记" primary="true" note="required">
+          <coda:option id="noProtectedChanges" name="已逐仓排除须本人批准的改动" shown="=inputs.offerPreauthorization" default="false" />
+        </coda:choice>
         <coda:choice id="scope" name="核对本次范围" note="required" />
         <coda:choice id="rescan" name="重新扫描" />
         <coda:choice id="none" name="无待交付成员" />

@@ -824,12 +824,12 @@ test('需求运行的定义：输入、进行中的三种答复、暂停卡、�
   for (const [delivery, target] of [['{}', 'overall-call'], ['', 'overall-call-legacy']]) assert.equal(route('overall-choice', { inputs: { leadDirectReview: false }, 'overall-plan': { route: 'pass', review: true, delivery } }), target);
   assert.deepEqual(['overall-failed', 'overall-failed-legacy'].map(id => nodes[id].attachedToRef.id), ['overall-call', 'overall-call-legacy']);
   assert.deepEqual([next('overall-failed'), next('overall-failed-legacy'), next('overall-lost'), next('overall-call'), next('overall-call-legacy'), next('overall-reviewed')], ['overall-lost', 'overall-lost', 'overall', 'overall-reviewed', 'overall-reviewed', 'overall']);
-  for (const [name, output] of [['DECISION', 'decision'], ['FINDINGS', 'findings'], ['LINE', 'line'], ['REPORT', 'report']]) {
+  for (const [name, output] of [['DECISION', 'decision'], ['REVIEW_HEAD', 'head'], ['FINDINGS', 'findings'], ['LINE', 'line'], ['REPORT', 'report']]) {
     for (const [delivery, expected] of [['{}', 'new'], ['', 'legacy']]) {
       assert.equal(evaluate(params('overall-reviewed')[name].slice(1), { 'overall-plan': { delivery }, 'overall-call': { [output]: 'new' }, 'overall-call-legacy': { [output]: 'legacy' } }).value, expected, `${name}（delivery=${delivery}）`);
     }
   }
-  assert.deepEqual(params('overall'), { SUMMARY: '=pr.summary', AUTO: '=inputs.autoMerge', route: undefined, summary: undefined, auto: undefined, review: undefined, note: undefined, overridden: undefined });
+  assert.deepEqual(params('overall'), { SUMMARY: '=pr.summary', AUTO: '=inputs.autoMerge', DELIVERY: '=inputs.delivery', route: undefined, summary: undefined, auto: undefined, review: undefined, note: undefined, overridden: undefined });
   for (const [value, target] of [['review', 'review'], ['accept', 'acceptance-choice']]) assert.equal(route('overall-route', { overall: { route: value } }), target);
   for (const id of ['overall-round', 'reviews', 'overall-triage', 'overall-fix', 'overall-rounds', 'reviewed']) assert.ok(!nodes[id], `${id} 已删`);
   assert.equal(nodes.review.assignee, undefined);
@@ -2423,4 +2423,29 @@ test('返工轮数与放行标记：放行后从头重跑保留待复核与标�
   f.run('overall-plan', { REVIEWER: 'true' });
   f.run('overall-reviewed', reviewed(must));
   assert.equal(f.state().overallReworks, undefined);
+});
+
+test('交付的带问题放行必须有当前提交的完整整体评审，重评未完成时不能沿用', t => {
+  const f = member(t, 2);
+  const release = (g, kind) => g.run('review', { REVIEW: JSON.stringify({ choice: 'continue', note: '仅限旧版', responder: { kind } }) });
+  const receipt = (review, kind = 'agent') => {
+    handIn(f, { options: { again: true }, review: g => { review(g); release(g, kind); } });
+    return f.state().ready;
+  };
+  const current = g => g.run('overall-reviewed', reviewed([MUST], { REVIEW_HEAD: g.state().head }));
+  const done = receipt(current);
+  assert.deepEqual(done.overrideReview, { head: f.state().head, kind: 'overall' });
+  assert.equal(done.reviewPass, undefined);
+  for (const fail of [lost, incomplete]) {
+    const stale = receipt(fail);
+    assert.ok(stale.reviewOverride);
+    assert.equal(stale.overrideReview, undefined);
+  }
+  assert.equal(receipt(g => g.run('overall-reviewed', reviewed([MUST], { REVIEW_HEAD: 'a'.repeat(40) }))).overrideReview, undefined);
+  assert.equal(receipt(current, 'user').overrideReview, undefined);
+  f.land('lost', 'no receipt', '没有回执的块\n\nCoda-Piece: piece-lost');
+  f.run('piece-failed', { TITLE: '没有回执的块' });
+  const missing = receipt(current);
+  assert.ok(missing.reviewOverride);
+  assert.equal(missing.overrideReview, undefined);
 });

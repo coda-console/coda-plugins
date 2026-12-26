@@ -252,7 +252,11 @@ switch (action) {
     if (answer.choice === 'kept') {
       const reason = releaseReason(answer);
       if (!reason) { output('route', 'answer'); output('feedback', RELEASE_REASON_MISSING); break; }
-      save({ ...state, reviewed: true, reviewOverride: { by: 'agent', head: state.head, reworks: reworksOf(state), reason, openFindings: state.review?.open ?? [] } });
+      const review = state.review;
+      const verified = answer.responder?.kind === 'agent' && review?.decision === 'REQUEST_CHANGES' && review.head === state.head
+        && review.open.length > 0 && review.open.every(f => f.level === 'must');
+      save({ ...state, reviewed: true, reviewOverride: { by: 'agent', head: state.head, reworks: reworksOf(state), reason,
+        openFindings: review?.open ?? [], ...verified && { verified: true } } });
       output('route', 'pr');
       output('feedback', '');
       break;
@@ -269,7 +273,8 @@ switch (action) {
     // 带问题放行的是主 Agent（绝不写成用户）：放行的标签、未关闭的必须修与理由都写进 PR 正文和批准卡。
     const override = overrideOf(state);
     // 先读主 Agent 的意见：整段放在汇总最前面（原样保留段落、换行与编号），冗长的未关闭必须修收进默认收起的顶层 <details>（details.mjs）。
-    const released = override && [`### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${override.reworks} 轮）\n还有 ${override.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你确认是否合并。`,
+    const approval = delivery ? '由需求交付按你的预授权或最终批准合并' : '不会自动合并，请你确认是否合并';
+    const released = override && [`### ⚠ 评审要求修改 · 主 Agent 带问题放行（已返工 ${override.reworks} 轮）\n还有 ${override.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，${approval}。`,
       `**主 Agent 的意见**\n${closeFences(override.reason)}`,
       override.openFindings.length ? detailsBlock(`未关闭的必须修（${override.openFindings.length} 条）`, findingsText(override.openFindings)) : ''].filter(Boolean).join('\n\n');
     const summary = [released, state.report, reflection && `### 自审与反思\n\n${reflection}`, state.review ? `**评审**：${state.review.line}` : ''].filter(Boolean).join('\n\n');
@@ -422,6 +427,7 @@ switch (action) {
     // 这一版是主 Agent 带着未关闭的必须修放行的：附上放行记录（可选字段，旧版交付不认也不影响 v1 的其余字段）。
     const override = overrideOf(state);
     if (override) ready.reviewOverride = { by: 'agent', reworks: override.reworks, reason: closeFences(override.reason), openFindings: override.openFindings };
+    if (override?.verified && override.head === ready.head) ready.overrideReview = { head: ready.head, kind: 'simple' };
     if (passedReview(state, now.headRefOid)) ready.reviewPass = { head: now.headRefOid, kind: 'simple' };
     const { acknowledged: _acknowledged, ...current } = state;
     save({ ...current, attempt, ready });

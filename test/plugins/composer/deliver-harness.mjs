@@ -149,7 +149,7 @@ console.log(found);`);
   // 一个成员：运行记录与开着的 PR。
   const add = (memberReady, finishedAt) => { files.runs[memberReady.runId] = record(memberReady, finishedAt); files.prs[memberReady.pr.url] = prOf(memberReady); return memberReady; };
   const discover = value => run('environment', { SNAPSHOT: JSON.stringify(value) });
-  const register = note => answer('register', { choice: 'register', note });
+  const register = (note, options = {}) => answer('register', { choice: 'register', note, options });
   // 签署：按顺序给每个待签成员的 hook-joiners 结果（lists 按成员 ID），直到整理批准卡。
   const sign = lists => {
     for (;;) {
