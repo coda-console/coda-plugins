@@ -1,6 +1,7 @@
 // 需求交付（README「需求交付」）：发现冻结环境的改动，登记成员（review/simple、composer/develop 停在「待交付」的 memberReady v1），
 // 单张批准卡签署本阶段，逐仓串行合并并在真实合并提交上运行各仓的合并后流程。台账是本次运行产物里的 deliver.json（v2，原子写）。
 import { development, developmentContext, handoffProblem, scopeSummary, selectScope } from './environment-development.mjs';
+import { deliveryMembers, scanBaseline } from './delivery-baseline.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -64,7 +65,12 @@ function load() {
 const tell = text => writeFileSync(feedbackPath, text);
 const told = () => existsSync(feedbackPath) ? readFileSync(feedbackPath, 'utf8') : '';
 // 环境：mode 为 environment（带快照）、plain（确认没有冻结环境）或 failed（读环境失败，只能重新扫描或放弃）。
-const environment = () => existsSync(environmentPath) ? JSON.parse(readFileSync(environmentPath, 'utf8')) : { mode: 'failed', error: '还没有扫描环境' };
+const environment = () => {
+  if (!existsSync(environmentPath)) return { mode: 'failed', error: '还没有扫描环境' };
+  const found = JSON.parse(readFileSync(environmentPath, 'utf8'));
+  if (found.snapshot) found.snapshot.members = deliveryMembers(ledger.development, found.snapshot.members);
+  return found;
+};
 // 环境模式下可登记的项目：冻结环境里 entry、unique 映射的成员。
 const allowedProjects = ({ mode, snapshot }) => mode === 'environment' ? snapshot.members.filter(m => m.mapping === 'entry' || m.mapping === 'unique').map(m => m.projectId) : null;
 // 非环境会话里宿主只许发起项目的跨项目挂点：别的项目的成员不列、不跑合并后流程。
@@ -522,7 +528,7 @@ switch (action) {
     const problem = environmentChangesProblem(snapshot);
     if (problem) stop(`环境改动清单不合规范：${problem}`);
     if (ledger.checkoutId && ledger.checkoutId !== snapshot.checkoutId) stop(`冻结环境变了：台账是 ${ledger.checkoutId}，现在是 ${snapshot.checkoutId}`);
-    if (ledger.development) ledger.development.initial ??= snapshot.members.filter(m => ['ready', 'blocked'].includes(m.disposition)).map(m => m.mount);
+    if (ledger.development) scanBaseline(ledger.development, snapshot);
     Object.assign(ledger, { checkoutId: snapshot.checkoutId, entryProjectId: snapshot.entryProjectId });
     save(ledger);
     writeFileSync(environmentPath, JSON.stringify({ mode: 'environment', snapshot }));

@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.45.5",
+  "version": "0.46.1",
   "categories": [
     "Skills 与工具"
   ],
@@ -817,61 +817,6 @@
             }
           }
         }
-      },
-      {
-        "name": "friends/packaged-access@1",
-        "title": "好友封装助手网关",
-        "spec": {
-          "type": "object",
-          "additionalProperties": false
-        },
-        "status": {
-          "type": "object",
-          "additionalProperties": false
-        },
-        "operations": {},
-        "streams": {
-          "select": {
-            "shape": "http",
-            "subprotocol": "friend-packaged-access/1",
-            "input": {
-              "type": "object",
-              "additionalProperties": false
-            }
-          },
-          "forward-discovery": {
-            "shape": "http",
-            "subprotocol": "friend-packaged-access/1",
-            "input": {
-              "type": "object",
-              "additionalProperties": false
-            }
-          },
-          "forward-use": {
-            "shape": "http",
-            "subprotocol": "friend-packaged-access/1",
-            "input": {
-              "type": "object",
-              "additionalProperties": false
-            }
-          },
-          "incoming-discovery": {
-            "shape": "http",
-            "subprotocol": "friend-packaged-access/1",
-            "input": {
-              "type": "object",
-              "additionalProperties": false
-            }
-          },
-          "incoming-use": {
-            "shape": "http",
-            "subprotocol": "friend-packaged-access/1",
-            "input": {
-              "type": "object",
-              "additionalProperties": false
-            }
-          }
-        }
       }
     ],
     "protocolImplementations": [
@@ -883,8 +828,7 @@
       "friends/agent-bridge@1",
       "coda/agent-runtime-gateway@1",
       "coda/agent-runtime@1",
-      "coda/resource@1",
-      "friends/packaged-access@1"
+      "coda/resource@1"
     ],
     "records": [
       { "kind": "coda/resource@1", "command": "scripts/resource.mjs" }
@@ -900,8 +844,7 @@
       { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "coda/agent-runtime-gateway@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
       { "kind": "coda/agent-runtime@1", "streams": ["runtime-out", "runtime-in", "runtime-result"] },
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] },
-      { "kind": "friends/packaged-access@1", "streams": ["incoming-discovery", "incoming-use"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "runtime-out", "runtime-in", "session-v2", "quota-summary", "packet-claim", "packet-budget"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
@@ -927,7 +870,6 @@
   },
   "files": [
     "main.mjs",
-    "packaged.mjs",
     "lib",
     "scripts",
     "view",

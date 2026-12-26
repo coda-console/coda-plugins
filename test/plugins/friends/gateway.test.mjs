@@ -43,6 +43,7 @@ function accordFake({ author = A, certificate = ACTIVE, machine = MK, friends = 
       assert.deepEqual([ref.kind, operation], ['coda/accord@1', 'records']);
       fake.queries.push(structuredClone(input));
       await fake.queryGate;
+      fake.onQuery?.(input);
       if (fake.queryFailure) throw fake.queryFailure;
       if (fake.loop) return { records: [], truncated: true, nextCursor: 'same' };
       const rows = fake.records.filter(r => r.kind === input.kind && (input.author === undefined || r.author === input.author) && (input.id === undefined || r.id === input.id));
@@ -87,12 +88,17 @@ async function gateway(t, options = {}) {
   t.after(async () => { await plugin?.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   // 网关用到的 Accord 读写走替身；写自己的网关记录、登记处理函数走测试宿主。
   plugin = await load(main, { ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
+  // 启动时撤旧封装寻址记录在后台读一次目录；等它走完，各测试只看自己引发的读。
+  await settled();
+  accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' }), ref = { kind: SOCIAL, id: local.id };
   const call = (operation, input = {}) => host.call(ref, operation, input);
   const status = async () => (await host.coda.list(SOCIAL, { scope: 'local' }))[0].status;
   const outbox = async () => JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8').catch(() => '{}')).entries ?? {};
   return { dir, accord, host, ref, call, status, outbox, stop: () => plugin.stop(), publish: input => call('publish', input), retract: input => call('retract', input), self: (name, input) => host.self(name, input) };
 }
+// 替身全是 promise：一个宏任务之后，不等人的后台活都走完了。
+const settled = () => new Promise(setImmediate);
 const rejects = (promise, code = 'invalid_input') => assert.rejects(promise, error => error.code === code);
 
 test('activating writes this machine\'s gateway record, and its status follows the identity, the friends and the queue', async t => {
@@ -782,14 +788,17 @@ test('the protocol definition is valid and has only the friends, records, publis
 });
 
 // 直接建网关（不经 main.mjs）：内部签名入口不登记成操作，只能这样拿到。
-async function direct(t, options = {}) {
+async function direct(t, { seed, ...options } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'friends-gateway-'));
   const accord = accordFake(options), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  seed?.(accord);
   const gw = createGateway({ ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch }, dir);
   t.after(async () => { gw.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   await gw.start();
+  await settled();
+  accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' });
-  return { gw, accord, host, ref: { kind: SOCIAL, id: local.id } };
+  return { gw, accord, host, dir, ref: { kind: SOCIAL, id: local.id } };
 }
 
 // ---- 好友签名网关：私有种类的隔离与内部签名入口 ----
@@ -817,6 +826,78 @@ test('publish, a single retract and a retract of a whole kind refuse private kin
   assert.deepEqual(g.accord.calls.map(call => call.kind), ['friends/rpc', 'friends/rpcx']);
   // 暂停与恢复一个这类 kind 也不行（策略只收可发布的 kind）。
   await assert.rejects(g.self('policy.setKind', { kind: 'friends/rpc-call', paused: true }), error => error.code === 'invalid_input');
+});
+
+test('启动时撤掉本机还生效的旧封装寻址记录：只撤本机机器钥匙署名、正文非空的本机记录，撤过的不再签，通用网关仍不读这个种类', async t => {
+  const d = await direct(t, { seed: accord => {
+    accord.seed(ADDRESS, [B], { author: MK });
+    accord.seed(ADDRESS, [F1], { author: MK, local: false });
+    accord.seed(ADDRESS, [F2], { author: A });
+    accord.records.push({ author: MK, kind: ADDRESS, id: F3, version: 2, body: {}, local: true });
+  } });
+  assert.deepEqual(d.accord.calls, [{ kind: ADDRESS, id: B, body: {}, audience: [], signer: 'machine', expectAuthor: MK }]);
+  await rejects(d.host.call(d.ref, 'records', { kind: ADDRESS }));
+  d.gw.stop();
+  const again = createGateway({ ...d.host.coda, get: ref => ref.kind === 'coda/accord@1' ? d.accord.get() : d.host.coda.get(ref), query: d.accord.query, call: d.accord.call, watch: d.accord.watch }, d.dir);
+  t.after(() => again.stop());
+  d.accord.queries.length = 0;
+  await again.start();
+  await settled();
+  assert.equal(d.accord.queries.some(query => query.kind === ADDRESS), true);
+  assert.equal(d.accord.calls.length, 1);
+});
+
+test('清理旧封装寻址记录：一条撤回失败不挡后面的，超过默认页数也读到末页', async t => {
+  const ids = Array.from({ length: 51 }, (_, i) => `peer${i}`), errors = t.mock.method(console, 'error', () => {});
+  const d = await direct(t, { pageSize: 1, seed: accord => {
+    accord.seed(ADDRESS, ids, { author: MK });
+    accord.onCall = () => { accord.onCall = null; throw new Error('调用超时'); };
+  } });
+  assert.deepEqual(d.accord.calls.map(call => call.id), ids);
+  assert.deepEqual(d.accord.records.map(record => record.id), ['peer0']);
+  assert.equal(errors.mock.callCount(), 1);
+});
+
+test('清理旧封装寻址记录：续读失败时读到的照样撤；没撤掉、没读到的过一会儿自己再撤，不用重启', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ids = Array.from({ length: 51 }, (_, i) => `peer${i}`), errors = t.mock.method(console, 'error', () => {});
+  const d = await direct(t, { pageSize: 1, seed: accord => {
+    accord.seed(ADDRESS, ids, { author: MK });
+    accord.onQuery = input => { if (input.cursor === '50') { accord.onQuery = null; throw new Error('查询超时'); } };
+    accord.onCall = () => { accord.onCall = null; throw new Error('调用超时'); };
+  } });
+  assert.deepEqual(d.accord.calls.map(call => call.id), ids.slice(0, 50));
+  assert.deepEqual(d.accord.records.map(record => record.id), ['peer0', 'peer50']);
+  assert.equal(errors.mock.callCount(), 1);
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.deepEqual(d.accord.records, []);
+  const asked = d.accord.queries.length;
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.equal(d.accord.queries.length, asked, '撤完就不再来');
+});
+
+test('清理旧封装寻址记录不挡启动和普通发布；停了以后才读回来的记录不再签撤回', async t => {
+  const held = async () => {
+    let release;
+    const d = await direct(t, { seed: accord => {
+      accord.seed(ADDRESS, [B], { author: MK });
+      accord.queryGate = new Promise(resolve => { release = resolve; });
+    } });
+    return { ...d, release: async () => { release(); await settled(); } };
+  };
+
+  const d = await held();
+  assert.equal((await d.host.call(d.ref, 'publish', { kind: 'x', id: 'one', body: { n: 1 }, audience: [B] })).state, 'synced');
+  assert.deepEqual(d.accord.calls.map(call => call.kind), ['x']);
+  await d.release();
+  assert.deepEqual(d.accord.calls.map(call => call.kind), ['x', ADDRESS]);
+
+  const stopped = await held();
+  stopped.gw.stop();
+  await stopped.release();
+  assert.deepEqual(stopped.accord.calls, []);
 });
 
 test('a flush drops queued private entries without signing them, including ones queued before the upgrade, and sends the rest as usual', async t => {
