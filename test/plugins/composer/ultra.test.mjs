@@ -38,9 +38,9 @@ test('Ultra 留派活规则：主 Agent 定任务、做决定、审查，spawn �
 const composerEvent = (id, { sent = 0, compactions, subagents = list, ultra = true, type = 'MODIFIED' } = {}) => ({ type, id, entry: {
   kind: 'coda/composer@1', id, revision: 1,
   spec: { ...(id.startsWith('new:') ? { project: id.slice(4) } : { thread: id }),
-    modes: [...(ultra ? [{ mode: 'composer/ultra', values: { subagents } }] : []), { mode: 'composer/loop', values: { every: 'PT30M' } }] },
+    modes: [...(ultra ? [{ mode: 'composer/ultra', values: { subagents } }] : []), { mode: 'composer/shell', values: {} }] },
   status: { ...(compactions === undefined ? {} : { compactions }), modes: [...(ultra ? [{ mode: 'composer/ultra', sent, changedSinceSent: false, presets: {} }] : []),
-    { mode: 'composer/loop', sent: 42, changedSinceSent: false, presets: {} }] },
+    { mode: 'composer/shell', sent: 42, changedSinceSent: false, presets: {} }] },
 } });
 // replay：watch 返回前交给插件的输入框（宿主重放的 ADDED）。
 async function rig(replay = []) {

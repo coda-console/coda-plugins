@@ -64,10 +64,6 @@ export async function activate(coda) {
     state.told = true;
     return { tell: [on(listOf(values))] };
   });
-  register('loop', ({ thread }, { values }) => ({
-    divert: true,
-    targets: [{ kind: 'loop', thread, every: values.every }],
-  }));
 
   // 给完整说明：tell 成功后才清待给标记、记已发；被拒绝（如超长）时标记保留，留给下一个时点补发。
   const give = async (thread, state) => {

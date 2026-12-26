@@ -1,6 +1,6 @@
 # 输入框模式
 
-`@coda-console/composer` 把输入框的五种模式放在同一个插件里，插件 ID 为 `composer`；另带两个开发流程：监督开发（`develop`，一个需求一条需求分支）与需求交付（`deliver`），以及监督开发里主 Agent 往需求分支提改动用的「块」（`piece`）。开发流程由你在输入框「＋」里开启，或由 Agent 用 `workflow_run` 带 `confirm: true` 填好、你在开工卡上确认（Coda 的开工卡）。
+`@coda-console/composer` 把输入框的四种模式放在同一个插件里，插件 ID 为 `composer`；另带两个开发流程：监督开发（`develop`，一个需求一条需求分支）与需求交付（`deliver`），以及监督开发里主 Agent 往需求分支提改动用的「块」（`piece`）。开发流程由你在输入框「＋」里开启，或由 Agent 用 `workflow_run` 带 `confirm: true` 填好、你在开工卡上确认（Coda 的开工卡）。
 
 另有与监督开发并列的独立开发流程「契约开发」（`develop-contract`）：开工时锁定一份契约，提交验收时按它做范围门禁，满足条件时不出批准卡直接合并，见下文「契约开发」一节。
 
@@ -10,11 +10,10 @@
 | 子会话 | `/subagent` | 从任意会话启动子会话，承接近期上下文并沿用工作目录；可选完成后回报父会话或你。 |
 | 执行命令 | `!` | 在会话工作目录执行命令，命令与结果作为消息发给 Agent；也可在新任务输入框使用。 |
 | Ultra | `/ultra` | 主 Agent 定任务、做决定、审查，不改代码的调研与核实按任务交给名单里的执行者；也可在新任务输入框使用。 |
-| 循环 | `/loop` | 按周期把同一句话再发给 Agent，每轮做完才开始计时，7 天后自动结束；仅用于已有会话。 |
 
-五个模式可同时开启，模式 ID 不变。Ultra 开启时，从这个输入框创建的新会话（包括子会话、交接和新任务）继承 Ultra 及当前子 Agent 名单，各自独立保留模式；关闭来源的 Ultra 不会关闭已创建会话的 Ultra。工具栏始终选择输入框自己的执行者；交接与子会话的参数另有可选 Agent，留空沿用输入框执行者。子会话也能创建自己的子会话。
+四个模式可同时开启，模式 ID 不变。Ultra 开启时，从这个输入框创建的新会话（包括子会话、交接和新任务）继承 Ultra 及当前子 Agent 名单，各自独立保留模式；关闭来源的 Ultra 不会关闭已创建会话的 Ultra。工具栏始终选择输入框自己的执行者；交接与子会话的参数另有可选 Agent，留空沿用输入框执行者。子会话也能创建自己的子会话。
 
-3.0.0 按 [Coda #2063 的接口约定](https://github.com/coda-console/coda/issues/2063) 改为 `submissions` 协议参与者，依赖该 issue 第 2 步的后端支持，以及 [Coda #2085](https://github.com/coda-console/coda/pull/2085) 的新会话模式继承与实际投递计数，不能用于旧版回调宿主。交接、子会话和循环声明 `once: true`，发出的一条被收下后退出该模式；Ultra 保持开启，执行命令的触发词仍是 `!`。
+3.0.0 按 [Coda #2063 的接口约定](https://github.com/coda-console/coda/issues/2063) 改为 `submissions` 协议参与者，依赖该 issue 第 2 步的后端支持，以及 [Coda #2085](https://github.com/coda-console/coda/pull/2085) 的新会话模式继承与实际投递计数，不能用于旧版回调宿主。交接和子会话声明 `once: true`，发出的一条被收下后退出该模式；Ultra 保持开启，执行命令的触发词仍是 `!`。
 
 4.0.0 跟随 [Coda #2176](https://github.com/coda-console/coda/issues/2176) 的协议命名：输入的观察与发出的一条的参与者改用 `coda/composer@1`、`coda/submission@1`，需要支持协议名的新版 Coda，不能用于旧版。本插件不定义也不实现协议，只作为参与者登记补充。同一版本还包含 main 上 3.10.0、3.10.1 的改动（[#197](https://github.com/coda-console/coda-plugins/pull/197)、[#199](https://github.com/coda-console/coda-plugins/pull/199)）：develop 的合并前检查挪到批准卡之前，批准、放行后直接合并；合并冲突退回执行者；流程定义去掉了 `coda:handback`，跟上 Coda 的「流程任务每层一轮」。
 
@@ -139,6 +138,8 @@
 
 15.0.0 在监督开发和需求交付中退役旧验收泳道。旧清单会退回安装卡，按[设备验收说明](#设备验收分端与跳过)改用普通清单或构造式计划。独立 App 的回收与项目挂点分开执行。原来名为 `lanes` 的结束输出改为 `cleanup`，只提示未完成的回收。已开工的旧运行沿用原版本，升级不清空其记录。
 
+16.0.0 删除「循环」模式（`/loop`）和它提交的 `loop` 去向，不提供替代。以前循环发出的消息仍留在会话里。
+
 插件只返回补充，不改正文、附件、引用或输入框的执行者。多个模式的补充由 Coda 合并，`tell` 是字符串数组，按列表追加后随这条发送到每个收到它的会话；只要有一项 `divert: true` 就不发给默认去向，各模式追加的去向仍分别执行。
 
 | 模式 | 发出的一条的补充 |
@@ -146,18 +147,9 @@
 | 交接 | `divert: true`，追加 `thread` 去向，带 `handoffSource`、可选 `agent`、`open: true` |
 | 子会话 | `divert: true`，追加 `thread` 去向，带 `handoffSource`、`parentThreadId`、`replyTo`、可选 `agent`、`open: true` |
 | Ultra | 创建新会话（交接、子会话、默认去向为新会话）时返回完整开启说明；已有会话里，仅当状态标记要给完整说明（首次、改名单）时返回，其余返回 `null`；压缩后的说明由 watch 立即给（见「Ultra 用法」） |
-| 循环 | `divert: true`，追加 `loop` 去向，带 `thread`、`every` |
 | `!` | `divert: true`，会话中追加 `message` 去向，带 `thread`、`run: true`；新任务中追加 `thread` 去向，带 `run: true`、`open: true` |
 
 新会话去向明确跳转，客户端按每项 `open` 执行。Coda 将非一次性、非触发式且适用于会话的模式和参数写入新会话输入框；各会话只为自己实际收到的模式消息计数，转发到新会话不增加来源的 `sent`。空 Agent 不写入目标，交由 Coda 沿用 `spec.agent`（包括 settings）。
-
-## 循环用法
-
-在已有会话的输入框里打 `/loop`，填写每轮要做的事，选择周期后点「开始循环」。周期默认 30 分钟，可选 5 分钟、10 分钟、15 分钟、30 分钟、1 小时、2 小时、3 小时、6 小时、12 小时或 1 天。
-
-这条消息就是第 1 轮；Coda 收下后创建循环，输入框随即退出循环模式。每轮做完才开始计算下一个周期，不叠着跑；7 天后自动结束，也可提前停止，归档会话同样结束循环。计时与重发由 Coda 后端负责，会话进程被回收后仍会按时恢复。
-
-循环的计时行为沿用 [Coda #2051](https://github.com/coda-console/coda/pull/2051)，3.0.0 通过上述 `loop` 去向提交。
 
 ## Ultra 模板设置改名
 
