@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixture, member, ready, snapshot, sha, NO_ENVIRONMENT } from './deliver-harness.mjs';
 
@@ -10,6 +13,145 @@ const setup = (t, mode = 'simple', extra = {}) => {
   return { ...f, context: () => f.run('context').outputs.text, scope: note => f.answer('register', { choice: 'scope', note }) };
 };
 const pr = (name, head, other) => ready('run-' + name, { project: 'p-' + name, repo: 'github.com/acme/' + name, head, ...other });
+
+// 同一工作区的上一单：工作分支还在原提交，目标分支 squash 后又前进了一次。
+function previousDelivery(f) {
+  const cwd = join(f.root, 'plugins');
+  mkdirSync(cwd);
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = (...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+  const commit = text => {
+    writeFileSync(join(cwd, 'code'), text);
+    git('add', 'code');
+    git('commit', '-qm', text);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'work');
+  const frozenCommit = commit('frozen'), head = commit('previous');
+  const squash = git('commit-tree', 'HEAD^{tree}', '-p', frozenCommit, '-m', 'squashed');
+  git('switch', '-qc', 'main', squash);
+  git('update-ref', 'refs/remotes/origin/main', commit('later'));
+  git('switch', '-q', 'work');
+  f.files.workspace = { state: 'ready', path: f.root, project: { id: 'p-coda', name: 'coda' }, members: ['coda', 'plugins', 'backend'] };
+  f.files.mergedPulls = {};
+  f.files.comparisons = { [`repos/acme/plugins/compare/${squash}...refs%2Fheads%2Fmain?per_page=1`]: squash };
+  return { old: member('plugins', { frozenCommit, head }), git, commit, squash };
+}
+
+test('上一单 plugins 已合入，下一单只交 backend，不需回退或重新登记 plugins', t => {
+  const f = setup(t, 'simple', { EXPECTED: 'backend' }), { old, git } = previousDelivery(f);
+  f.discover(workspace(old, clean('backend')));
+  f.discover(workspace(old, member('backend')));
+  f.scope('backend');
+  const a = f.add(pr('backend', sha('1')));
+  assert.equal(f.register(a.runId).route, 'sign', f.context());
+  assert.deepEqual(f.ledger().members.map(m => m.id), ['run-backend']);
+  assert.doesNotMatch(f.context(), /首次扫描已有改动或阻塞|plugins 尚未核对|git -C "plugins"/);
+  assert.equal(git('rev-parse', 'HEAD'), old.head);
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('同一开工起点用于范围和空交付，重扫不重建起点，也不改冻结快照', t => {
+  const f = setup(t), { old } = previousDelivery(f);
+  f.discover(workspace(old));
+  assert.match(f.context(), /开工前已合入且本次未改动：plugins/);
+  f.files.comparisons = {};
+  f.discover(workspace(old));
+  assert.equal(f.calls().filter(([bin]) => bin === 'gh').length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.artifacts, 'environment.json'))).snapshot, workspace(old));
+  f.scope('plugins');
+  assert.match(f.context(), /plugins 没有净改动/);
+  assert.equal(f.answer('register', { choice: 'none' }).route, 'none');
+});
+
+test('监督开发可以在已合入的旧提交上派新需求，不要求把独立分支快进到工作树', t => {
+  const f = setup(t, 'develop'), { old } = previousDelivery(f);
+  f.discover(workspace(old));
+  f.scope('plugins');
+  assert.match(f.context(), /project="p-plugins", workflow="develop"/);
+  const a = f.add(pr('plugins', sha('2'), { source: 'develop' }));
+  assert.equal(f.register(a.runId).route, 'sign');
+});
+
+test('开工后另有新提交，必须重新核对并覆盖它，即使刚好撤回到工作区冻结时的内容', t => {
+  const f = setup(t, 'simple', { EXPECTED: 'backend' }), { old, commit } = previousDelivery(f);
+  f.discover(workspace(old, clean('backend')));
+  const backend = f.add(pr('backend', sha('1')));
+  const next = { ...old, head: commit('new') };
+  f.discover(workspace(next, member('backend')));
+  f.scope('backend');
+  assert.equal(f.register(backend.runId).route, 'collect');
+  assert.ok(f.context().includes('plugins ' + next.head));
+  const reverted = { ...old, head: commit('frozen'), treeChanged: false, disposition: 'no-net-change' };
+  f.discover(workspace(reverted, member('backend')));
+  assert.equal(f.register(backend.runId).route, 'collect');
+  f.scope('backend plugins');
+  const plugins = f.add(pr('plugins', reverted.head));
+  assert.equal(f.register(backend.runId + '\n' + plugins.runId).route, 'sign');
+});
+
+test('阻塞、改映射、换分支均不能沿用旧提交的核实结果', t => {
+  const f = setup(t), { old } = previousDelivery(f);
+  f.discover(workspace(old));
+  for (const change of [
+    { dirty: true, reasons: ['DIRTY'], disposition: 'blocked' },
+    { branch: 'other', reasons: ['WRONG_BRANCH'], disposition: 'blocked' },
+    { mapping: 'missing', projectId: null, candidates: [], reasons: ['NO_PROJECT'], disposition: 'blocked' },
+    { projectId: 'new-id', candidates: [{ id: 'new-id', name: 'plugins' }] },
+    { baseRef: 'release' },
+    {},
+  ]) {
+    f.discover(workspace({ ...old, ...change }));
+    assert.equal(f.answer('register', { choice: 'none' }).route, 'collect');
+    assert.doesNotMatch(f.context(), /开工前已合入且本次未改动/);
+  }
+});
+
+test('只有本地同树证据、远端无法确认时，保持原有登记要求，后续重扫不吞改动', t => {
+  const f = setup(t), { old } = previousDelivery(f);
+  const proof = f.files.comparisons;
+  f.files.comparisons = { [Object.keys(proof)[0]]: old.frozenCommit };
+  f.discover(workspace(old));
+  assert.match(f.context(), /首次扫描已有改动或阻塞：plugins/);
+  f.files.comparisons = proof;
+  f.discover(workspace(old));
+  assert.equal(f.answer('register', { choice: 'none' }).route, 'collect');
+  f.scope('plugins');
+  assert.ok(f.context().includes('handoffHead: "' + old.head + '"'));
+});
+
+test('同步非默认目标分支后留下的本地合并提交，和分叉点同树即可核实', t => {
+  const f = setup(t), { old, git, squash } = previousDelivery(f);
+  const head = git('commit-tree', 'HEAD^{tree}', '-p', old.head, '-p', squash, '-m', 'sync');
+  git('merge', '--ff-only', '-q', head);
+  git('update-ref', 'refs/remotes/origin/release/test', squash);
+  f.files.comparisons = { [`repos/acme/plugins/compare/${squash}...refs%2Fheads%2Frelease%2Ftest?per_page=1`]: squash };
+  f.discover(workspace({ ...old, head, baseRef: 'release/test' }));
+  assert.equal(f.answer('register', { choice: 'none' }).route, 'none');
+});
+
+test('开工前有意把文件改成分叉前旧版本，即使曾在目标分支出现也不自动排除', t => {
+  const f = setup(t), { old, git, commit } = previousDelivery(f);
+  git('switch', '-q', 'main');
+  git('branch', '-f', 'work', 'main');
+  git('switch', '-q', 'work');
+  f.discover(workspace({ ...old, head: commit('previous') }));
+  assert.equal(f.answer('register', { choice: 'none' }).route, 'collect');
+  assert.match(f.context(), /首次扫描已有改动或阻塞：plugins/);
+});
+
+for (const exact of [true, false]) test(`主干并行改动使 squash 的树不同，${exact ? '已合并 PR 的最终提交可排除' : '中间提交和其他目标分支不能排除'}`, t => {
+  const f = setup(t), { old, git } = previousDelivery(f);
+  const commit = git('rev-parse', 'main');
+  git('update-ref', 'refs/remotes/origin/main', old.frozenCommit);
+  const pull = { head: old.head, base: 'main', repo: 'acme/plugins', commit };
+  f.files.mergedPulls[`repos/acme/plugins/commits/${old.head}/pulls`] = exact ? [pull] :
+    [{ ...pull, head: sha('3') }, { ...pull, base: 'release' }, { ...pull, repo: 'acme/other' }];
+  f.files.comparisons = { [`repos/acme/plugins/compare/${commit}...refs%2Fheads%2Fmain?per_page=1`]: commit };
+  f.discover(workspace(old));
+  assert.equal(f.answer('register', { choice: 'none' }).route, exact ? 'none' : 'collect');
+});
 
 test('桌宠只交到插件仓，新增客户端须核对并在同一张批准卡列出', t => {
   const f = setup(t);
