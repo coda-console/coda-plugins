@@ -79,15 +79,18 @@ export function createGateway(coda, dir) {
   }
 
   // 撤掉旧版好友封装访问发过的寻址记录：只撤本机机器钥匙署名、还生效的（正文、受众置空），撤过的不再签。
+  const notWithdrawn = e => { if (!stopped) console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`); };
   async function withdrawPackagedAddresses() {
     const machine = machineOf((await accordState()).accord);
     if (!machine) return;
-    const { records } = await pages({ kind: KIND_PACKAGED_ADDRESS, author: machine });
+    const { records, truncated } = await pages({ kind: KIND_PACKAGED_ADDRESS, author: machine }, Infinity);
     for (const record of records) {
       if (record?.local !== true || record.author !== machine || !Object.keys(record.body ?? {}).length) continue;
       live();
-      await coda.call(ACCORD, 'publish', { kind: KIND_PACKAGED_ADDRESS, id: record.id, body: {}, audience: [], signer: 'machine', expectAuthor: machine });
+      // 一条没撤掉不挡后面的：它还是生效的，下次启动再撤。
+      await coda.call(ACCORD, 'publish', { kind: KIND_PACKAGED_ADDRESS, id: record.id, body: {}, audience: [], signer: 'machine', expectAuthor: machine }).catch(notWithdrawn);
     }
+    if (truncated) throw new Error('续读游标缺失或重复，记录没读全');
   }
 
   // 读出待发队列；旧版残留的保留类型条目（如 friends/card、升级前入队的 friends/rpc-*）已被读表丢掉，这里把清理落盘，之后不再补发，也不挡着别的条目。
@@ -439,7 +442,7 @@ export function createGateway(coda, dir) {
       try { watching = await coda.watch(ACCORD.kind, onChange, { id: ACCORD.id }); } catch { /* 没有 Accord：网关记录照样写 */ }
       await serial(refreshNow).catch(() => {});
       // 旧记录的清理不挡启动，也不占写盘与外发的队：这个种类除了它没有别处写。停了以后不再签。
-      withdrawPackagedAddresses().catch(e => { if (!stopped) console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`); });
+      withdrawPackagedAddresses().catch(notWithdrawn);
     },
     stop() {
       stopped = true;

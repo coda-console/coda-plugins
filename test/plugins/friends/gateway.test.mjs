@@ -846,6 +846,17 @@ test('启动时撤掉本机还生效的旧封装寻址记录：只撤本机机�
   assert.equal(d.accord.calls.length, 1);
 });
 
+test('清理旧封装寻址记录：一条撤回失败不挡后面的，超过默认页数也读到末页', async t => {
+  const ids = Array.from({ length: 51 }, (_, i) => `peer${i}`), errors = t.mock.method(console, 'error', () => {});
+  const d = await direct(t, { pageSize: 1, seed: accord => {
+    accord.seed(ADDRESS, ids, { author: MK });
+    accord.onCall = () => { accord.onCall = null; throw new Error('调用超时'); };
+  } });
+  assert.deepEqual(d.accord.calls.map(call => call.id), ids);
+  assert.deepEqual(d.accord.records.map(record => record.id), ['peer0']);
+  assert.equal(errors.mock.callCount(), 1);
+});
+
 test('清理旧封装寻址记录不挡启动和普通发布；停了以后才读回来的记录不再签撤回', async t => {
   const held = async () => {
     let release;
