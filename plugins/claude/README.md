@@ -102,6 +102,8 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。新会话只使用 `nocturne` 提供方已放行、就绪且通过核验的制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
 
+**新 Mac 引擎（试用）。** `coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时，新会话和绑定里已记 `mirror` 的会话用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`，绑定同记）。`mirror` 用本机的动态装载器，预检不核对导入项，CLI 摘要照样钉住。标记拿掉后这些会话改用默认引擎打开，成功后绑定不再记 `mirror`。现为试用，正式 Nocturne 插件不发这个标记。默认引擎装载不了本版 Claude 时，这类会话按下文的预检提示拒绝打开。
+
 **原生工具（1.32.0 起）。** Claude 在 Nocturne 里用自己的工具读写项目、执行命令，不再挂主控的 `controller` 服务，MCP 只剩协商名单里的具名服务。开放的工具共 12 个：`Read`、`Edit`、`Write`、`NotebookEdit`、`Glob`、`Grep`、`Bash`、`TaskStop`、`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`ToolSearch`。其余原生工具（联网、定时、子 Agent、Skill 等）都不开放，不读设置文件、不带自动记忆。没有具名服务时，会话不等待任何 MCP 服务。
 
 - `initialize` 带 `coda.workspace-files` 且 Nocturne 可用时，提前完成一次项目机握手，并在 `agentCapabilities._meta.coda.workspaceAccess` 里报 `{ mode: 'provider-mount', root }`。`root` 须是规范的绝对路径。开会话时复用这次握手的结果，不再请求一次。目录探测和内置 MCP 不报。
@@ -171,7 +173,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 恢复 Nocturne 会话时也做同样的检查，说明前加「这个会话在 Nocturne 里建立，Nocturne 未就绪：」。原因不包含原始报告、路径或摘要。
 
-**旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名，升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
+**旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名（用 `mirror` 时另记引擎），升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
 
 **轮次。** 一次 `nocturne-lend run` 覆盖 CLI 的整个生命期，各轮都在里面跑。运行器的时限和资源上限因此按整个进程计。Linux 描述里的时限是 4 小时，超过 1 小时的运行会在下一轮开始前换掉（见「[隔离借用的进程](#隔离借用的进程)」）。连接重开或 CLI 换过之后是一次新的 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 

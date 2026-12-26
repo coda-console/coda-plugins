@@ -144,6 +144,7 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   const { coda } = host;
   const latest = async () => (await coda.list(runtime))[0].spec;
   const probeDirs = [];
+  let sent = '';
   const source = join(dir, 'agy');
   await writeFile(source, 'agy');
   bind(coda, source);
@@ -152,6 +153,7 @@ test('the friend catalog reuses models across login changes but rejects a tamper
     probeDirs.push(directory);
     onReadiness({ installed: true, credentials: { state: 'ready' } });
     const child = spawn(process.execPath, [FIXTURE, 'acp'], { env: { HOME: directory } });
+    input.on('data', chunk => { sent += chunk; });
     input.pipe(child.stdin);
     child.stdout.pipe(output);
     signal.addEventListener('abort', () => child.stdin.end());
@@ -159,6 +161,8 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   } });
   const catalog = await probe(host, [candidate(layer)]);
   assert.equal(existsSync(probeDirs[0]), false);
+  // A directory both of Nocturne's engines have: the mirror one has no /workspace/view/tmp.
+  assert.match(sent, /"cwd":"\/workspace\/view\/home\/\.tmp"/);
   assert.deepEqual(catalog.readiness, { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } });
   assert.equal(catalog.defaultModel, 'm');
   assert.deepEqual(catalog.models.map(({ id, efforts }) => [id, efforts.map(effort => effort.id)]), [

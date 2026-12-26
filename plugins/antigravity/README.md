@@ -115,9 +115,11 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 Antigravity 1.23.0 需要 Core 96，不再自带平台包。旧宿主沿用已发布的兼容版本。请单独安装并放行 Nocturne。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。只接受就绪的 `lend@1` 原生文件系统沙箱，隔离方式为虚拟机或进程沙箱。卸载或失效后立即停止准入，不回落 MCP。
 
-会话目录的 `sandbox.json` 保存提供方和实现名。冷恢复时即使首帧是初始化，也会在加载或恢复请求时核对绑定。升级前无绑定的会话仅用 Nocturne 打开，成功后补记。提供方升级可以更换版本目录。
+`coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时，新会话和绑定里已记 `mirror` 的会话用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`，绑定同记）；标记拿掉后这些会话改用默认引擎打开，成功后绑定不再记 `mirror`。现为试用，正式 Nocturne 插件不发这个标记。
 
-客体的 `HOME` 和 `TMPDIR` 沿用 Nocturne 的默认值，临时文件写入私有 HOME 下的 `.tmp`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型。提供方身份、制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
+会话目录的 `sandbox.json` 保存提供方和实现名（用 `mirror` 时另记 `engine`）。冷恢复时即使首帧是初始化，也会在加载或恢复请求时核对绑定。升级前无绑定的会话仅用 Nocturne 打开，成功后补记。提供方升级可以更换版本目录。
+
+客体的 `HOME` 和 `TMPDIR` 沿用 Nocturne 的默认值，临时文件写入私有 HOME 下的 `.tmp`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型，探测会话开在客体私有 HOME 的 `.tmp` 里（两个引擎都有）。提供方身份、制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
 
 兼容预检失败时，目录发布 `installed: false`，在 `readiness.catalog.reason` 写明原因。隔离入口收到首个初始化或打开会话的请求后预检，失败时用原请求 ID 返回同一原因和 ACP 错误码 `-32603`。
 
