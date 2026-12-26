@@ -15,7 +15,7 @@ const uuid = digit => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}
 const BACKEND = 'github.com/coda-console/coda';
 const installed = (items, extra = {}, repo = BACKEND) => JSON.stringify({ installed: [`${repo} ${sha('a')}`], items, ...extra });
 // 开了设备验收的交付（后端仓 coda-console/coda 一个 simple 成员）：登记后到安装卡。withUi 再加一个 develop 成员 ui。
-function accepting(t, { withUi = false, repo = BACKEND, pass = r => r } = {}) {
+function accepting(t, { withUi = false, repo = BACKEND, pass = r => r, noProtectedChanges = false } = {}) {
   const f = fixture(t);
   const snap = withUi ? snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })) : snapshot();
   Object.assign(snap.members[0], { projectId: uuid('b'), candidates: [{ id: uuid('b'), name: 'coda' }] });
@@ -23,7 +23,7 @@ function accepting(t, { withUi = false, repo = BACKEND, pass = r => r } = {}) {
   const coda = f.add(pass(ready('simple-1', { repo, project: uuid('b') })));
   const ui = withUi ? f.add(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })) : null;
   const register = () => {
-    assert.equal(f.answer('register', { choice: 'register', note: [coda.runId, ...ui ? [ui.runId] : []].join('\n') }, { DEVICES: 'true' }).route, 'acceptance');
+    assert.equal(f.answer('register', { choice: 'register', options: { noProtectedChanges }, note: [coda.runId, ...ui ? [ui.runId] : []].join('\n') }, { DEVICES: 'true' }).route, 'acceptance');
     f.run('acceptance-heads');
   };
   register();
@@ -505,7 +505,7 @@ test('构造式交付：等依赖发布前已回收，回执后重新登记保�
 
 test('预授权与设备验收：有一端实测过就能自动签署，签署带上验收；全部跳过（0 端实测）照常出批准卡，最上面写明原因并保留确认项', t => {
   const signed = (...choices) => {
-    const { f } = accepting(t, { pass: passed });
+    const { f } = accepting(t, { pass: passed, noProtectedChanges: true });
     submit(f, installed([{ target: 'Mac' }, { target: 'iPhone' }]));
     for (const choice of choices) verdict(f, choice);
     f.sign({});
@@ -522,12 +522,15 @@ test('预授权与设备验收：有一端实测过就能自动签署，签署�
   assert.equal(skipped.card.route, 'approve');
   assert.ok(skipped.card.body.startsWith('已预授权，但这次仍需你批准：本轮设备验收全部跳过（0 端实测）。\n**⚠️ 本轮设备验收全部跳过'), skipped.card.body);
   assert.deepEqual(JSON.parse(skipped.card.options).map(o => o.id), ['confirmUnverified']);
+  const extended = preauth({ choice: 'authorize-overrides' });
+  assert.equal(skipped.f.run('sign-card', extended).outputs.route, 'approve');
+  assert.equal(skipped.f.run('auto-approval', extended).outputs.route, 'sign');
   assert.equal(skipped.f.run('auto-approval', preauth()).outputs.route, 'sign');
   assert.equal(skipped.f.ledger().approvals.length, 0);
 });
 
 test('构造式交付：签署前验收的提交对不上了，预授权也不自动签署，照常出批准卡由批准那一步退回登记', t => {
-  const { f } = accepting(t, { pass: passed });
+  const { f } = accepting(t, { pass: passed, noProtectedChanges: true });
   acceptanceHost(t, f).start();
   assert.equal(verdict(f, 'yes').result.route, 'passed');
   f.sign({});

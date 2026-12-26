@@ -154,7 +154,8 @@ test('simple 与 develop 双入口登记：核对本机运行、delivery、停�
   const registered = f.register(`${simple.runId}\ncoda://workflow-runs/${develop.runId}`);
   assert.equal(registered.route, 'sign');
   const l = f.ledger();
-  assert.deepEqual(Object.keys(l).sort(), ['approvals', 'checkoutId', 'cursor', 'deliveryId', 'entryProjectId', 'inputMap', 'members', 'optionMap', 'revision', 'stages', 'state', 'v']);
+  assert.deepEqual(Object.keys(l).sort(), ['approvals', 'checkoutId', 'cursor', 'deliveryId', 'entryProjectId', 'inputMap', 'members', 'noProtectedChanges', 'optionMap', 'revision', 'stages', 'state', 'v']);
+  assert.equal(l.noProtectedChanges, false);
   assert.deepEqual([l.v, l.revision, l.state, l.stages.length], [2, 1, 'signing', 1]);
   assert.deepEqual(l.members.map(m => [m.id, m.name, m.ready.source]), [['simple-1', 'coda', 'simple'], ['develop-1', 'ui', 'develop']]);
   assert.equal(f.run('acceptance-heads').outputs.text, `github.com/acme/coda ${sha('a')}\ngithub.com/acme/ui ${sha('c')}`);
@@ -1753,6 +1754,8 @@ test('develop 成员的 reviewOverride { by, reason, openFindings }：批准卡�
 
 // —— 10. 预授权后自动签署 ——
 // 两仓（simple 的 coda、develop 的 ui）登记好、列完合并后流程候选，停在整理批准卡之前。over 按成员改 memberReady，默认都带评审通过的证据。
+const checkedScope = { noProtectedChanges: true };
+const extended = preauth({ choice: 'authorize-overrides' });
 const NOTICE = /^这次按没有预授权处理：.*现在再去答那张卡，只对以后的签署有效，不改这一次。\n/;
 const RESUMED = '这次按没有预授权处理：这条交付中途失败后续跑过，预授权卡是续跑前发出的，不再有效；续跑之后的签署都由你批准。\n';
 const on = (id, name, inputs) => ({ ...joiner(id, name, inputs), default: true });
@@ -1760,7 +1763,7 @@ function toSign(t, { coda = passed, ui = passed, hooks = {} } = {}) {
   const f = fixture(t);
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
   const a = f.add(coda(ready('simple-1'))), b = f.add(ui(ready('develop-1', { source: 'develop', project: 'p-ui', repo: 'github.com/acme/ui', number: 7, head: sha('c') })));
-  assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign');
+  assert.equal(f.register(`${a.runId}\n${b.runId}`, checkedScope).route, 'sign');
   const plain = f.sign(hooks);
   return { f, a, b, plain, card: env => f.run('sign-card', env).outputs };
 }
@@ -1864,7 +1867,7 @@ test('用户在批准卡或清单卡上选过「暂不合并」：这一轮里�
   const deferred = (t, MODE, env) => {
     const made = toSign(t, MODE === 'list' ? { hooks: { 'simple-1': many(13) } } : {}), { f, a, b } = made;
     assert.equal(f.answer('approval', { choice: 'stop', note: '再等等' }, { MODE, ...env }).route, 'collect');
-    assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign');
+    assert.equal(f.register(`${a.runId}\n${b.runId}`, checkedScope).route, 'sign');
     return { ...made, plain: f.sign({}) };
   };
   const next = preauth({}, { PREAUTH_ATTEMPT: '2', RUN_ATTEMPT: '2' });
@@ -1872,9 +1875,10 @@ test('用户在批准卡或清单卡上选过「暂不合并」：这一轮里�
     const { f, card, plain } = deferred(t, MODE, { RUN_ATTEMPT: '1' });
     assert.ok(plain.body.startsWith('**交付**：'), '没出过预授权卡：卡文不变');
     const shown = card(preauth());
+    assert.equal(card(extended).route, 'approve');
     assert.deepEqual([shown.route, shown.body], ['approve', `已预授权，但这次仍需你批准：${HELD}。\n${plain.body}`], MODE);
     // 授权无效时两件事都写明：这次按没有预授权处理；这一轮里仍由用户批准，现在再答也一样。
-    assert.equal(card(preauth({}, { PREAUTH: '' })).body, `这次按没有预授权处理：预授权卡没有答、答的不是「预授权」，或不是在这一轮答的。${HELD}，现在再去答预授权卡也不改变这一点。\n${plain.body}`);
+    assert.equal(card(preauth({}, { PREAUTH: '' })).body, `这次按没有预授权处理：没有收到你在这一轮的有效预授权。${HELD}，现在再去答预授权卡也不改变这一点。\n${plain.body}`);
     const before = f.ledger();
     assert.equal(f.run('auto-approval', preauth()).outputs.route, 'sign', MODE);
     assert.deepEqual(f.ledger(), handedBack(before, HELD));
@@ -1992,7 +1996,7 @@ test('再判没过的记号只管这一阶段的这一次签署：下一阶段�
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));
   const a = f.add(passed(ready('simple-1'))), b = f.add(uiReady(1));
   // ui 在第 1 阶段，coda 在第 2 阶段。
-  assert.equal(f.register(JSON.stringify({ stages: [{ members: [b.runId] }, { members: [a.runId] }] })).route, 'sign');
+  assert.equal(f.register(JSON.stringify({ stages: [{ members: [b.runId] }, { members: [a.runId] }] }), checkedScope).route, 'sign');
   f.sign({});
   assert.deepEqual(signing(f, once).steps, GOT_BACK);
   approve(f);
@@ -2009,7 +2013,7 @@ test('再判没过的记号只管这一阶段的这一次签署：下一阶段�
   g.files.prs[UI].mergeable = 'CONFLICTING';
   assert.equal(g.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'collect');
   g.add(uiReady(2));
-  assert.equal(g.register(ui.runId).route, 'sign');
+  assert.equal(g.register(ui.runId, checkedScope).route, 'sign');
   assert.ok(g.ledger().stages[0].handedBack, '阶段记录沿用，记号只是对不上新的登记版本');
   auto(g);
 });
@@ -2028,7 +2032,7 @@ test('自动签署的成员合并前再读一次 GitHub 检查：第二仓不是
     assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1, why);
     assert.ok(f.run('context').outputs.text.includes(`ui PR #7 的 GitHub 检查${reason}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`), why);
     // 同一份凭据就能重新登记，不要求重跑门禁。
-    assert.equal(f.register(b.runId).route, 'sign', why);
+    assert.equal(f.register(b.runId, checkedScope).route, 'sign', why);
     f.sign({});
     const again = f.run('sign-card', preauth()).outputs;
     assert.equal(again.route, 'approve', why);
@@ -2074,7 +2078,7 @@ test('每次 gh 都慢但成功、成员又多：读检查累计超过 2 分钟�
   const f = fixture(t), mounts = ['r1', 'r2', 'r3', 'r4', 'r5'];
   f.discover(snapshot(...mounts.map(mount => member(mount, { head: sha('c') }))));
   const all = [f.add(passed(ready('simple-0'))), ...mounts.map((mount, i) => f.add(passed(ready(`simple-${i + 1}`, { project: `p-${mount}`, repo: `github.com/acme/${mount}`, head: sha('c') }))))];
-  assert.equal(f.register(all.map(r => r.runId).join('\n')).route, 'sign');
+  assert.equal(f.register(all.map(r => r.runId).join('\n'), checkedScope).route, 'sign');
   const plain = f.sign({});
   assert.equal(f.run('sign-card', preauth()).outputs.route, 'auto');
   // 不真等：每次读把脚本的时钟拨快 18 秒，一个成员 36 秒，读完第 4 个是 144 秒。
@@ -2141,7 +2145,7 @@ test('续跑后的新一轮不沿用旧的自动签署合并后面的仓：退�
     assert.equal(f.calls().filter(c => c[0] === 'gh' && c[2] === 'merge').length, 1);
     assert.ok(f.run('context').outputs.text.includes(`本阶段是第 1 轮按预授权自动签署的，现在是${now}，旧的预授权不再有效：请重新登记剩余成员并签署。`));
     // 重新登记后旧授权仍无效：出批准卡。
-    assert.equal(f.register(b.runId).route, 'sign');
+    assert.equal(f.register(b.runId, checkedScope).route, 'sign');
     f.sign({});
     const again = f.run('sign-card', preauth({}, { RUN_ATTEMPT: attempt })).outputs;
     assert.equal(again.route, 'approve');
@@ -2320,7 +2324,7 @@ test('已落盘的自动签署：合并前重判，本阶段剩余成员里有�
     const l = f.ledger();
     assert.deepEqual([l.state, l.approvals, l.members.map(m => m.merge), merges(f), checkCalls(f).length - read], ['collecting', [], [null, null], 0, 0], why);
     assert.ok(f.run('context').outputs.text.includes(`${reason}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`), why);
-    assert.equal(f.register(`${a.runId}\n${b.runId}`).route, 'sign', why);
+    assert.equal(f.register(`${a.runId}\n${b.runId}`, checkedScope).route, 'sign', why);
     f.sign({});
     const again = f.run('sign-card', preauth()).outputs;
     assert.equal(again.route, 'approve', why);
@@ -2387,4 +2391,92 @@ test('不是绑定冲突的失败，主 Agent 跳过照旧；冲突过的重跑�
   assert.equal(g.run('hook-error').outputs.route, 'failed');
   assert.equal(skip(g, 'agent').route, 'next');
   assert.equal(g.ledger().members[0].selected[1].state, 'skipped');
+});
+
+const released = r => ({
+  ...r, overrideReview: { head: r.head, kind: r.source === 'simple' ? 'simple' : 'overall' },
+  reviewOverride: { by: 'agent', reason: '只影响已淘汰的目录', openFindings: [{ level: 'must', title: '脚本读不到旧布局' }] },
+});
+
+test('本人明确预授权带问题放行，才接受对应提交的简易或整体评审及主 Agent 的理由，签署和结果可追溯', t => {
+  const { f, card } = toSign(t, { coda: released, ui: released });
+  assert.equal(card(preauth()).route, 'approve');
+  assert.equal(card(preauth({ choice: 'authorize-overrides', responder: { kind: 'agent' } })).route, 'approve');
+  assert.equal(card({ ...extended, PREAUTH_OFFERED: 'false' }).route, 'approve');
+  assert.equal(card({ ...extended, RUN_ATTEMPT: '2' }).route, 'approve');
+  assert.equal(card(extended).route, 'auto');
+  assert.equal(f.run('auto-approval', extended).outputs.route, 'merge');
+  const ledger = f.ledger(), [signed] = ledger.approvals;
+  assert.equal(signed.origin.answer.choice, 'authorize-overrides');
+  assert.equal(signed.payload.noProtectedChanges, true);
+  assert.equal(currentApproval({ ...ledger, noProtectedChanges: false }, 0), null);
+  assert.deepEqual(signed.payload.members.map(m => m.overrideReview.kind), ['simple', 'overall']);
+  assert.ok(signed.payload.members.every(m => m.reviewOverride.reason === '只影响已淘汰的目录' && !m.reviewPass));
+  for (const key of ['overrideReview', 'reviewOverride']) {
+    const changed = structuredClone(ledger);
+    delete changed.members[0].ready[key];
+    assert.equal(currentApproval(changed, 0), null);
+  }
+  for (let i = 0; i < 2; ++i) {
+    assert.equal(f.run('merge', { RUN_ATTEMPT: '1' }).outputs.route, 'hooks');
+    f.run('hook-next');
+    f.run('hook-done', { RUNS: '[]' });
+    f.run('hook-next');
+  }
+  const text = f.run('summary').outputs.text;
+  assert.match(text, /预授权.*带问题放行/);
+  assert.match(text, /脚本读不到旧布局/);
+  assert.match(text, /只影响已淘汰的目录/);
+});
+
+test('允许带问题放行仍须有效评审、未决项和明确的本人决定项结论，不能用旧凭据、冲突的通过结论或不完整的记录代替', t => {
+  for (const [why, change] of [
+    ['未评审', () => ({ overrideReview: undefined, reviewOverride: undefined })],
+    ['旧版成员或只有块放行', () => ({ overrideReview: undefined })],
+    ['别的提交', () => ({ overrideReview: { head: sha('d'), kind: 'overall' } })],
+    ['别的流程', r => ({ overrideReview: { head: r.head, kind: 'simple' } })],
+    ['没有未决问题', r => ({ reviewOverride: { ...r.reviewOverride, openFindings: [] } })],
+    ['没有必须修', r => ({ reviewOverride: { ...r.reviewOverride, openFindings: [{ level: 'nit', title: '小事' }] } })],
+    ['评审结论冲突', r => ({ reviewPass: passed(r).reviewPass })],
+    ['只有放行评审凭据却声称通过', r => ({ reviewPass: passed(r).reviewPass, reviewOverride: undefined })],
+    ['需要本人决定', r => ({ ownerDecisions: { head: r.head, items: ['基线增加'], unknown: [] } })],
+    ['说不清', r => ({ ownerDecisions: { head: r.head, items: [], unknown: ['未知'] } })],
+    ['未报', () => ({ ownerDecisions: undefined })],
+  ]) {
+    const { f, card } = toSign(t, { ui: r => ({ ...released(r), ...change(released(r)) }) });
+    assert.equal(card(extended).route, 'approve', why);
+    assert.equal(f.run('auto-approval', extended).outputs.route, 'sign', why);
+    assert.equal(f.ledger().approvals.length, 0, why);
+  }
+});
+
+test('登记时涉及四类本人批准事项或无法排除，两档预授权都不签，重新登记不沿用先前核对', t => {
+  const { f, a, b, card } = toSign(t);
+  assert.equal(card(extended).route, 'auto');
+  for (const options of [{}, { noProtectedChanges: false }, { noProtectedChanges: 'true' }]) {
+    assert.equal(f.register(a.runId + '\n' + b.runId, options).route, 'sign');
+    f.sign({});
+    for (const auth of [preauth(), extended]) {
+      assert.equal(card(auth).route, 'approve');
+      assert.match(card(auth).body, /数据迁移、协议大版本、对外人的授权、更新通道/);
+      assert.equal(f.run('auto-approval', auth).outputs.route, 'sign');
+    }
+    assert.equal(f.ledger().approvals.length, 0);
+  }
+});
+
+test('放行与通过混合交付，签署前和合并前仍核实检查，换轮次不沿用放行签署', t => {
+  for (const when of ['签署前', '合并前', '续跑']) {
+    const { a, f, card } = toSign(t, { coda: released });
+    assert.equal(card(extended).route, 'auto');
+    if (when === '签署前') f.files.prs[a.pr.url].checks = 'fail';
+    const route = f.run('auto-approval', extended).outputs.route;
+    if (when === '签署前') assert.equal(route, 'sign');
+    else {
+      assert.equal(route, 'merge');
+      if (when === '合并前') f.files.prs[a.pr.url].checks = 'fail';
+      assert.equal(f.run('merge', { RUN_ATTEMPT: when === '续跑' ? '2' : '1' }).outputs.route, 'collect');
+    }
+    assert.equal(merges(f), 0);
+  }
 });

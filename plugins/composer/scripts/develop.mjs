@@ -338,7 +338,7 @@ const unreceipted = () => [...(state.landed ?? []).filter(run => !state.pieceRes
 // 或主 Agent 在「整体评审结论」带着未关闭的必须修选了「继续验收」（state.overallOverride { head, reason, openFindings }，绑定当时的需求分支 head，
 // head 变了就作废）。state.livePieces 是 pr 步骤按需求分支目标分支提交..head 之间还在的提交认出的块（含跟上目标分支的块），只有它们的放行算数。
 // 独立的整体评审在当前 head 上评完、本身就没报必须修（cleanPass；靠主 Agent「#编号 不改」关掉的不算）时整条需求分支不带未决问题，块的放行只作背景；
-// 否则有放行就是这一版的 reviewOverride { by, reason, openFindings }：写进汇总与批准卡，禁止自动合并，随 memberReady 交出。
+// 否则有放行就是这一版的 reviewOverride { by, reason, openFindings }，写进汇总与批准卡，独立运行禁止自动合并，随 memberReady 交出。
 const compact = list => (Array.isArray(list) ? list : []).filter(f => f && typeof f.title === 'string')
   .map(({ id = '', level = 'must', title, location = '', detail = '' }) => ({ id, level, title, location, detail }));
 const cleanPass = () => Boolean(state.overall?.report && state.overall.head === state.head && !state.overall.must.length);
@@ -376,7 +376,8 @@ const overrideText = () => {
   const overall = entries.find(e => e.kind === 'overall'), pieces = entries.filter(e => e.kind === 'piece');
   const open = pieces.reduce((sum, e) => sum + e.openFindings.length, 0);
   if (cleanPass()) return pieces.length ? detailsBlock(`背景：块评审曾带问题放行（${pieces.length} 个块，整体评审已通过）`, `整体评审已在当前 head 通过，块的放行不再算未决。\n\n${pieceRecords(pieces)}`) : '';
-  if (overall) return [`${WARN}（已返工 ${overall.reworks} 轮）\n整体评审还有 ${overall.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。`, `**主 Agent 的意见**\n${opinion(overall.reason)}`,
+  const approval = env.DELIVERY ? '由需求交付按你的预授权或最终批准合并' : '不会自动合并，请你最终确认';
+  if (overall) return [`${WARN}（已返工 ${overall.reworks} 轮）\n整体评审还有 ${overall.openFindings.length} 条必须修未关闭，是主 Agent 决定带着放行的，${approval}。`, `**主 Agent 的意见**\n${opinion(overall.reason)}`,
     ...overall.openFindings.length ? [detailsBlock(`未关闭的必须修（${overall.openFindings.length} 条）`, overall.openFindings.map(findingLine).join('\n'))] : [],
     ...pieces.length ? [detailsBlock(`块评审放行记录（${pieces.length} 个块，${open} 条未关闭）`, pieceRecords(pieces))] : []].join('\n\n');
   return [`${WARN}\n${pieces.length} 个块带着 ${open} 条未关闭的必须修合入，是主 Agent 决定带着放行的，不会自动合并，请你最终确认。`,
@@ -676,6 +677,7 @@ switch (action) {
       const report = join(env.CODA_ARTIFACTS, `overall-review-${state.reviews}.md`);
       writeFileSync(report, env.REPORT);
       state.overall = state.outcome = { head: state.head, line: env.LINE, report, must: of('must').map((f, i) => contracted ? { ...f, id: `#${i + 1}` } : f), nit: of('nit'), existing: of('existing') };
+      if (env.DECISION === 'REQUEST_CHANGES' && env.REVIEW_HEAD === state.head) state.overall.changesRequested = true;
       if (state.overall.must.length) state.overallMust = true;
       // 新的整体评审结论替换旧的：之前在旧结论上带问题继续验收的理由、作废版本留下的待复核必须修都不再算数。
       delete state.overallOverride;
@@ -739,7 +741,7 @@ switch (action) {
     break;
   }
   case 'review': {
-    const { choice, note = '' } = JSON.parse(env.REVIEW);
+    const { choice, note = '', responder } = JSON.parse(env.REVIEW);
     // 选「继续验收」时还开着的必须修（overallCard 的 unresolved：这次评完的结论；这次没评完或没评就是最近一次评完的，含别的 head 上待复核的）。
     // 契约模式先扣掉这次备注里「#编号 不改」关掉的（只关这次评完、卡上列出的）。还有就是带问题放行：必须写明放行理由（契约模式不算「#编号 不改」那几行），
     // 空白的带着原因回到这张卡，什么都不记。
@@ -756,6 +758,7 @@ switch (action) {
     if (choice === 'continue') {
       if (remaining.length) {
         state.overallOverride = { head: state.head, reason, openFindings: compact(remaining), reworks: state.overallReworks ?? 0 };
+        if (responder?.kind === 'agent' && closable?.changesRequested && closable.head === state.head) state.overallOverride.verified = true;
         (state.overall && openMust(state.overall).length ? state.overall : state.pendingMust).released = true;
       }
       else delete state.overallOverride;
@@ -876,6 +879,9 @@ switch (action) {
     // 这一版带问题放行：附上放行记录（可选字段，v1 其余字段不变），交付在批准卡上写明、纳入签署内容。
     const override = reviewOverride();
     if (override) ready.reviewOverride = override;
+    // 块上的旧问题或未评成时带过来的记录只供本人看。该重评却没评成的，同一 head 也不能沿用。
+    if (override && !direct && !unreceipted().length && overallOverride()?.verified && state.overall?.head === ready.head && (state.outcome?.report || state.overallDue === false)
+      && overrideEntries().every(e => e.reason.trim() && e.openFindings.length)) ready.overrideReview = { head: ready.head, kind: 'overall' };
     const pass = reviewPass();
     if (pass) ready.reviewPass = pass;
     state.attempt = attempt;
