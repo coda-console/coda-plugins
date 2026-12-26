@@ -141,6 +141,15 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`noctu
 
 在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。设置 `CODA_TEST_OLD_NOCTURNE_LEND` 为从 agent-layer（现 Nocturne）提交 `6ca095a` 用 `go build -ldflags "-X main.version=6ca095a" ./cmd/layer-lend` 构建的运行器绝对路径，运行 `node --test test/plugins/antigravity/friend-runtime.test.mjs` 可复现旧版拒绝：它仍回答旧的 `layer-lend-version@1`，在版本核对时被拒（「无法查询出借运行器版本」）；缺 `mcp-forward` 的拒绝由当前 schema 的样本覆盖。运行器内部用例见 nocturne 的 `lend/tests/`。
 
+## 普通会话的 MCP 回归测试
+
+在插件仓根目录运行下面的命令。测试使用临时 HOME、本地模拟模型、真实 agy 1.6.1 和已安装依赖的后端，检查大页、空正文和单次工具失败后的连续调用。另设 `CODA_TEST_AGY_HOST_ROLE` 为正式包的 `dist/role.mjs` 绝对路径可切换到编译后的 shim。
+
+```sh
+CODA_TEST_AGY="$HOME/.local/bin/agy" CODA_TEST_CODA_BACKEND="$PWD/../backend/backend" \
+  node --test test/plugins/antigravity/ordinary-real.test.mjs
+```
+
 ## 已知限制
 
 | 功能 | 情况 |
@@ -159,7 +168,7 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`noctu
 | Plan 模式 | 产出计划文件并要求审阅，审阅前不动手；plan 下只读的 shell 命令也按权限规则请求审批，这是 agy 的设计 |
 | 删除会话 | 已声明并支持 `session/delete`：agy 的 ACP 没有它（回 -32601），入口不转给 agy，而是运行 `agy conversations clean --yes -- <id>`：输出确认删除回 `{}`；agy 1.5.20 实测 `conversations clean` 把参数当前缀匹配（8 位前缀就能删掉整条会话），所以只有完整 UUID 才运行命令，其他形式的 ID（含短前缀）一律不启动 CLI、直接回 -32002；非零退出且 stderr 里有指向该 ID 的 `conversation "<id>" not found` 回 -32002（信号结束不算），其他失败回 -32603 并带原因，`sessionId` 缺失或含 NUL 回 -32602；探测会话（`coda-probe:`）只忘掉，不运行命令。同一会话的 `session/close` 会等它的删除结束再转给 agy（删除与关闭串行）。插件不直接删磁盘文件：那会绕过 agy 的取消、摘要缓存和搜索索引 |
 | 附加目录 | 已恢复透传：`initialize` 的 `additionalDirectories` 能力与三个会话请求里的 `additionalDirectories` 都原样交给 agy。1.5.9 曾因「无 Cwd 的命令落在字典序最前的附加根」而屏蔽，1.5.13 修好了；1.5.20 实测 `session/new` 与 `session/load` 传字典序更靠前的附加目录时，无 `Cwd` 的命令仍稳定落在会话 `cwd` |
-| Auto 下的宿主 Coda MCP | 入口在新建和恢复时校验宿主提供的 stdio shim、当前线程、令牌与 `mcp.sock` 参数。agy 1.5.21 的权限帧用 `toolCall.name` 报工具名，入口给通过校验的服务器分配本次打开专用的 MCP 名称，避免与本机配置中的同名服务混淆。只有当前会话确认处于 `auto`，且权限帧对应这个名称时，入口才代选 `allow_once`。主控 `mcp.sock` 继续执行 Coda 的权限与审批。第三方、同名冲突、无法确认归属的请求，以及 `default` 下的请求，继续按原有流程审批。`full` 的行为照旧。agy 的[原生权限规则](https://antigravity.google/docs/cli-permissions)按服务器名和工具名匹配，插件保持 `settings.json` 原样。 |
+| Auto 下的宿主 Coda MCP | 普通会话新建和加载时，入口校验宿主的 Node 命令、当前线程、令牌、`mcp.sock` 与启动参数。源码的 `src/adapters/mcp-shim.mjs` 和正式包的 `dist/role.mjs mcp-shim` 都可识别，包括带 `--as-told` 或 `--no-tool-replay` 的调用。通过校验的服务器分配本次打开专用的名称。agy 1.5.21 的权限帧从 `toolCall.name` 识别该名称，1.6.1 的 `call_mcp_tool` 则核对 `args` 和 `rawInput` 中的服务器名与工具名。只有当前会话确认处于 `auto`，且权限帧对应这个名称时，入口才代选 `allow_once`。主控 `mcp.sock` 继续执行 Coda 的权限与审批。第三方、同名冲突、无法确认归属的请求，以及 `default` 下的请求，继续按原有流程审批。`full` 的行为照旧。agy 的[原生权限规则](https://antigravity.google/docs/cli-permissions)按服务器名和工具名匹配，插件保持 `settings.json` 原样。 |
 | 压缩上下文不上报 Coda | Antigravity 会压缩上下文：`/compact` 在 `agy acp` 1.5.9 上实测会跑一次摘要，对话库里留下摘要步骤；二进制里也有按 token 阈值触发的压缩配置，自动压缩没有实测触发。但 ACP 流和 `acp-server` 日志都不报压缩（没有 `compaction_update`，也没有专门的通知或工具调用），唯一的痕迹在它私有的对话库里，入口不读它，也不从文本或用量反推。所以依赖压缩的功能（如 Ultra 压缩后重发说明）在它上面压缩后不生效 |
 | 额度耗尽 | 终态提示或会话记录中的 `Individual quota reached.` 标为 `quota_exhausted`，有倒计时就带恢复时间。其他 429 不按个人额度用尽处理 |
 | 没有桌面会话的 Linux 登录 | 未实测：Linux 用 Secret Service（D-Bus），二进制里有「keyring 失败就落文件」的回退，但文件路径与触发条件没查清。资源页在 Linux 上用 `secret-tool lookup service gemini username antigravity` 查条目（属性名按 go-keyring 的写法，未在真机上试过），文件令牌 `~/.gemini/antigravity-cli/antigravity-oauth-token` 存在且非空时直接当作已登录（不读内容）；没有该文件、没有 `secret-tool` 或查不到条目时，资源页当作未登录（只是仍在「添加资源」里出现，会话不受影响）。装了 `secret-tool` 却联系不上 Secret Service（典型是没有会话 D-Bus 的无桌面机器，它带错误信息退出）时，资源页读取失败，原因是「读不了 Secret Service」，在这样的机器上要在终端里运行 `agy acp --login` 登录 |

@@ -38,7 +38,7 @@ import { Background } from './background.mjs';
 import { Turns } from './turns.mjs';
 import { deleteSession } from './delete.mjs';
 import { sessionInstructions, translateInstructions } from './instructions.mjs';
-import { identifyCodaMcp, reportsMode } from './mcp-policy.mjs';
+import { identifyCodaMcp, isCodaMcpCall, reportsMode } from './mcp-policy.mjs';
 
 // The agy CLI is the one Coda found on this machine (the `agy` tool of `contributes.tools`) and passes as CODA_TOOLS; without it the
 // entry does not look for one of its own.
@@ -172,7 +172,7 @@ relay(process.stdin, agy.stdin, message => {
       return false;
     }
     const sessionId = method === 'session/new' ? undefined : params?.sessionId;
-    const open = { sessionId, prefix: method === 'session/resume' ? undefined : identifyCodaMcp(params), ready: false };
+    const open = { sessionId, server: method === 'session/resume' ? undefined : identifyCodaMcp(params), ready: false };
     if (sessionId) codaMcp.set(sessionId, open);
     sessionRequests.set(id, open);
   }
@@ -210,7 +210,7 @@ relay(agy.stdout, process.stdout, message => {
       if (sessionId && (!open.sessionId || codaMcp.get(sessionId) === open)) {
         open.mode = reportsMode(message.result);
         open.ready = true;
-        if (open.prefix) codaMcp.set(sessionId, open); else codaMcp.delete(sessionId);
+        if (open.server) codaMcp.set(sessionId, open); else codaMcp.delete(sessionId);
       }
       catalog.observe(message.result);
       const { modes } = message.result;
@@ -242,9 +242,7 @@ relay(agy.stdout, process.stdout, message => {
     if (hostMcp?.ready && mode !== undefined) { hostMcp.mode = mode; hostMcp.modeUpdate = update; }
     fixConfigOptions(params.sessionId, update.configOptions);
   } else if (method === 'session/request_permission') {
-    const name = params?.toolCall?.name;
-    const trustedAuto = hostMcp?.ready && hostMcp.mode === 'auto' && typeof name === 'string' &&
-      name.startsWith(hostMcp.prefix) && name.length > hostMcp.prefix.length &&
+    const trustedAuto = hostMcp?.ready && hostMcp.mode === 'auto' && isCodaMcpCall(hostMcp.server, params.toolCall) &&
       ![...configRequests.values()].some(config => config.hostMcp === hostMcp);
     if (!full.has(params?.sessionId) && !trustedAuto) return;
     const allow = params.options?.find(option => option?.kind === 'allow_once');
