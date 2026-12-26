@@ -16,6 +16,9 @@
     "coda/thread@1": ["read"],
     "coda/workflow-run@1": ["read"]
   },
+  "optionalUses": {
+    "coda/thread@1": ["workspace"]
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
