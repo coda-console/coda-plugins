@@ -48,10 +48,12 @@ export function developmentContext(plan, snapshot, runId) {
   const supervised = plan.mode === 'develop', members = snapshot.members;
   const lines = [`### ${supervised ? '监督' : '简易'}开发 · 本需求已开工一次`,
     `预计目录：${describe(plan.expected)}。当前有净改动：${describe(members.filter(m => m.disposition === 'ready').map(m => m.mount))}。`,
-    '先核对差异与需求。遇到无关改动、归属不明或开工前已有的工作，先向用户澄清，不得擅自提交、清理或推送。',
+    '先核对差异与需求。遇到无关改动、归属不明或开工前尚未确认合入的工作，先向用户澄清，不得擅自提交、清理或推送。',
     '选「核对本次范围」，备注写本需求全部目录名（空格分隔，入口仓写 self）。新增仓或盘面提交变化时重新核对。成员不再 confirm，按项目复用已发起的运行，不重做已完成的改动。',
     '成员返工后，如原工作树仍有旧提交，核实无额外改动后快进至已评审提交再核对。不得强制重置。'];
   if (plan.initial?.length) lines.push(`首次扫描已有改动或阻塞：${describe(plan.initial)}。`);
+  const merged = members.filter(m => m.disposition === 'already-merged');
+  if (merged.length) lines.push(`开工前已合入且本次未改动：${describe(merged.map(m => m.mount))}。无需登记这些旧提交，不要回退工作树。`);
   if (!supervised) lines.push('直接在本环境各目标目录实现并提交，再核对本次范围。不要在入口仓替其他仓交改动。');
   else lines.push('先核对要派块的目录，在各仓的监督开发「需求进行中」派块，沿用开工所选执行者和评审者。未指定评审时按项目规则配置异厂评审。已有环境提交走精确交接，无需重复开发。');
   const ready = [];

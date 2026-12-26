@@ -43,6 +43,10 @@ export function fixture(t) {
   const read = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
   const tool = (name, body) => { writeFileSync(join(bin, name), `#!${process.execPath}\nconst { readFileSync, writeFileSync, appendFileSync } = require('node:fs');\nconst { join } = require('node:path');\nconst root = process.env.FIXTURE, args = process.argv.slice(2);\nconst load = n => JSON.parse(readFileSync(join(root, n + '.json'), 'utf8'));\nappendFileSync(join(root, 'calls'), JSON.stringify([${JSON.stringify(name)}, ...args, process.env.CODA_THREAD_ID ? 'with-thread' : 'no-thread']) + '\\n');\n${body}\n`); chmodSync(join(bin, name), 0o755); };
   tool('coda', String.raw`
+if (args[0] === 'query') {
+  if (JSON.stringify(args) !== JSON.stringify(['query', 'coda/thread@1', 'thread-1', 'workspace'])) process.exit(2);
+  console.log(JSON.stringify(load('workspace'))); process.exit(0);
+}
 const input = JSON.parse(args[2]);
 if (args[1] === 'node-history') { if (input.run !== process.env.GITHUB_RUN_ID) process.exit(1); console.log(JSON.stringify({ instances: load('history')[input.node] ?? [] })); }
 else if (args[1] === 'run') {
@@ -109,6 +113,15 @@ if (args[0] === 'run' && args[1] === 'view') {
   const found = load('actions')[args[2] + '@' + args[4]]; if (!found) process.exit(1); console.log(JSON.stringify(pick(found, args[6].split(',')))); process.exit(0);
 }
 if (args[0] === 'api') {
+  if (args[3]?.endsWith('/pulls')) {
+    if (args[5] !== '[.[] | select(.merged_at != null) | {head: .head.sha, repo: .base.repo.full_name, base: .base.ref, commit: .merge_commit_sha}]') wrong();
+    console.log(JSON.stringify(load('mergedPulls')[args[3]] ?? [])); process.exit(0);
+  }
+  if (args[3]?.includes('/compare/')) {
+    if (args.length !== 6 || args[1] !== '--hostname' || args[2] !== 'github.com' || args[4] !== '--jq' || args[5] !== '.merge_base_commit.sha') wrong();
+    const sha = load('comparisons')[args[3]]; if (!sha) process.exit(1);
+    console.log(sha); process.exit(0);
+  }
   if (args.length !== 6 || args[1] !== '--hostname' || !/^repos\/[^/]+\/[^/]+\/commits\/[0-9a-z]+$/.test(args[3]) || args[4] !== '--jq' || args[5] !== '.parents[0].sha') wrong();
   const parent = load('parents')[args[3].split('/').at(-1)]; if (!parent) process.exit(1); console.log(parent); process.exit(0);
 }

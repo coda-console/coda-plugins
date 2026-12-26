@@ -175,6 +175,7 @@ test('插件的 dispose 一并撤掉 self 的三个回答；清单声明只读 c
   handle.dispose();
   assert.deepEqual(disposed.sort(), ['node-history', 'pull-request-runs', 'run']);
   assert.deepEqual(manifest.uses, { 'coda/composer@1': ['read'], 'coda/thread@1': ['read'], 'coda/workflow-run@1': ['read'] });
+  assert.deepEqual(manifest.optionalUses, { 'coda/thread@1': ['workspace'] });
   assert.deepEqual([manifest.engines.coda, manifest.main], [68, 'main.mjs']);
   assert.match(manifest.version, /^15\.\d+\.\d+$/);
   const lock = JSON.parse(readFileSync(new URL('../../../plugins/composer/package-lock.json', import.meta.url), 'utf8'));
