@@ -13,7 +13,6 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { FRIEND_FACTS_DB, PAGE_MAX, openFriendFactsStore } from './friend-facts-store.mjs';
 import { CLAIM_KIND, CLOSE_KIND, factOf, higher } from './friend-graph.mjs';
-import { rootChannels } from './session-read.mjs';
 
 export const GRAPH_SYNC = 'friends/graph-sync@1';
 export const SERVICE = 'graph-sync';
@@ -150,7 +149,7 @@ const parse = text => { try { return JSON.parse(text); } catch { return null; } 
  * `dir`：插件状态目录（没有就不开事实库、撤回 local 记录）；`debounceMs`：本机有新事实后多久再对齐一轮；`intervalMs`：后台对账周期；
  * `replicaTimeoutMs`：同空间副本单次 query / call 至多等多久（也作为 `timeout` 交给宿主）；`maxPositionPages`：一轮对齐至多扫对方多少页 Head，
  * 扫不完就记下续扫位置，下一轮接着扫；`maxResumePeers`：至多给多少个对方记续扫位置，记满了新来的不挤掉已记的。
- * 给 { onAccord, start, stop, sync, rounds, receiverRounds, providerRounds }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
+ * 给 { onAccord, start, stop, sync }：onAccord 接网关转来的本机 Accord 事件；sync 立即对齐一轮全部同空间副本与直连好友（等它们跑完）。
  */
 export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10 * 60_000, replicaTimeoutMs = 15_000, maxPositionPages = 1024, maxResumePeers = 256 } = {}) {
   const fail = (code, message, effects = 'none') => coda.error(code, message, { effects });
@@ -158,84 +157,13 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
   const interrupted = () => fail('interrupted', '身份或好友绑定已变，这一轮同步中止', 'unknown');
   const halt = new AbortController(), handles = [], replicas = new Map(), flights = new Map(), kicked = new Set(), linkTerms = new Map(), admitted = new Map(), resumes = new Map();
   let accord = null, selfRoot = null, store = null, started = false, stopped = false, published, publishing = Promise.resolve(), linksSeen = '', debounce = null, interval = null;
-  let rootTerm = new AbortController(), rotation = 0, tunnelsBusy = 0, linkGenerations = 0;
+  let rootTerm = new AbortController(), rotation = 0, tunnelsBusy = 0;
   const tunnelQueue = [];
   const active = () => started && !stopped && store !== null;
   const linkKey = (peerRoot, machine) => `${peerRoot}\n${machine}`;
 
-  // 只记本任期已完整对齐过的生效轮次。事实仍以库为准，链路任期单独约束当次路径。
-  const aligned = new Map();
-  // 本机证书任期只约束主动直连对齐和网关操作。入站仍按根和链路收取关轮等事实。
+  // 本机证书任期只约束主动直连对齐。入站仍按根和链路收取关轮等事实。
   let certTerm = new AbortController(), certSeen = '';
-  function invalidate(peer) {
-    const round = aligned.get(peer);
-    aligned.delete(peer);
-    round?.end.abort();
-    toldPairs();
-  }
-  // 封装助手登记转给宿主的当前生效事实：事实库里本机根的每一对生效轮次，附双方当前声明（本机根在前），由宿主重新验签折叠。
-  // 持有机未必直连对方，这里不要求本任期对齐。aligned 是这一对在本任期已对齐，links 是对方各台机器当前的绑定代次
-  // （解绑再绑即换代），宿主按实际来机核这两项。任一对增减、换轮、换声明、对齐或绑定代次变化时通知。
-  const pairWatchers = new Set();
-  function toldPairs() {
-    for (const changed of [...pairWatchers]) changed();
-  }
-  function pairs() {
-    const root = selfRoot, out = [];
-    if (!active() || root === null || accord?.status?.certificate?.active !== true) return { root, pairs: out };
-    const peers = new Set();
-    for (let cursor = null, page; !page || cursor !== null; cursor = page.nextCursor) {
-      page = store.scan({ servedRoot: root, peer: null, cursor, limit: PAGE_MAX });
-      if (page.reset) return { root, pairs: out };
-      for (const head of page.heads) if (head.lane === 'claim' && head.author === root) peers.add(head.id);
-    }
-    for (const peer of peers) {
-      const pair = store.foldPair(root, peer, true);
-      const round = aligned.get(peer), links = [];
-      for (const [key, term] of linkTerms) {
-        const at = key.indexOf('\n');
-        if (key.slice(0, at) === peer && !term.signal.aborted) links.push({ machine: key.slice(at + 1), generation: term.generation });
-      }
-      if (pair.state === 'active' && pair.claims) out.push({ claims: pair.claims,
-        aligned: round?.roundId === pair.roundId && !round.signal.aborted, links });
-    }
-    return { root, pairs: out };
-  }
-  function watchPairs(changed) {
-    pairWatchers.add(changed);
-    return () => pairWatchers.delete(changed);
-  }
-  function folded(peer) {
-    const pair = store.foldPair(selfRoot, peer);
-    return pair.state === 'active' ? pair.roundId : null;
-  }
-  const roundsFor = role => ({
-    get signal() { return certTerm.signal; },
-    current(root, peer, machine) {
-      const round = aligned.get(peer);
-      if (!round || !active() || root !== selfRoot || accord.status.certificate.active !== true) return null;
-      if (role === 'provider' && !isKey(machine)) return null;
-      let signal = round.signal;
-      if (machine !== undefined) {
-        const link = linkTerms.get(linkKey(peer, machine));
-        if (!link) return null;
-        // 宿主复核时比较信号身份。解绑后同机重绑也会取得新信号。
-        if (!round.byLink.has(link)) round.byLink.set(link, AbortSignal.any([round.signal, link.signal]));
-        signal = round.byLink.get(link);
-      }
-      const withClaims = role === 'provider' || (role === 'receiver' && machine !== undefined);
-      const pair = store.foldPair(root, peer, withClaims);
-      if (pair.roundId !== round.roundId) return null;
-      const current = { roundId: round.roundId, signal };
-      if (!pair.claims) return current;
-      // active 对按本机根在前折叠。互认时由 P 签本机声明，与邀请方向无关。
-      const [local, remote] = pair.claims;
-      return role === 'receiver'
-        ? { ...current, closed: false, receiver: local, provider: remote }
-        : { ...current, closed: false, provider: local, receiver: remote };
-    },
-  });
-
   function malformed(key) {
     resumes.delete(key);
     return fail('unavailable', '对方的同步应答不合法', 'unknown');
@@ -269,14 +197,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       touched.add(items[i].record.author);
       touched.add(factOf(items[i].record).peer);
     });
-    for (const other of touched) {
-      const round = aligned.get(other);
-      if (round && folded(other) !== round.roundId) invalidate(other);
-    }
-    if (touched.size) {
-      toldPairs();
-      kick(touched);
-    }
+    if (touched.size) kick(touched);
     return result;
   }
 
@@ -500,17 +421,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         }
         if (cursor === null || pending.length >= MAX_BUFFERED_PUSH) {
           resumes.delete(key);
-          // 只认直连末页。推送成功前不能用，晚到的确认也不能给其间换上的新轮次放行。
-          const roundId = peer !== null && cursor === null && !aligned.has(peer) && folded(peer);
           await pushKeys(pending);
-          if (roundId) {
-            live();
-            if (!aligned.has(peer) && folded(peer) === roundId) {
-              const end = new AbortController();
-              aligned.set(peer, { roundId, end, signal: AbortSignal.any([certTerm.signal, end.signal]), byLink: new WeakMap() });
-              toldPairs();
-            }
-          }
           return;
         }
         if (++pages >= maxPositionPages) {
@@ -637,8 +548,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     halt.abort();
     rootTerm.abort();
     certTerm.abort();
-    aligned.clear();
-    toldPairs();
     clearTimeout(debounce);
     clearInterval(interval);
     // 先关库再撤登记：撤登记报错也不把库留着。
@@ -647,34 +556,7 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
     for (const handle of handles.splice(0)) handle?.dispose?.();
   }
 
-  // 只核本次发现涉及的身份。完整机证另由处理器验签，额外交接的投影不能覆盖本机状态。
-  function allowsIdentity({ root, key, cert }, receiver, machine, supplied) {
-    const matches = entry => {
-      const { certificate, blocked } = entry?.status ?? {};
-      return entry?.spec?.author === root && certificate?.active === true
-        && certificate.root === root && certificate.key === key
-        && certificate.from === cert.from && certificate.until === cert.until
-        && Array.isArray(blocked) && !blocked.some(row => [root, key, receiver, machine].includes(row.author));
-    };
-    return active() && selfRoot === root && matches(accord) && (supplied === undefined || matches(supplied));
-  }
-
-  // 只核本次认证对端的这条绑定，不交出 Accord、好友表或可变的原行。
-  function allowsIncoming(local, receiver, machine, supplied, { node, check, sender }) {
-    function matches({ status: { friends, blocked } }) {
-      if (!Array.isArray(friends) || (sender && blocked.some(row => row.author === sender))) return false;
-      const channels = rootChannels(friends, receiver).filter(row => row.node === node);
-      if (channels.length !== 1 || channels[0].machine !== machine) return false;
-      const { author, bindingAuthor, mode, linkId, scope, peerNode, bound, until } = channels[0];
-      return (bindingAuthor ?? author) === receiver && check({ author, machine, node, mode, linkId, scope, peerNode, bound, until });
-    }
-    return allowsIdentity(local, receiver, machine, supplied) && matches(accord) && (supplied === undefined || matches(supplied));
-  }
-
   return {
-    rounds: Object.assign(roundsFor(), { allowsIncoming, pairs, watch: watchPairs }),
-    receiverRounds: roundsFor('receiver'),
-    providerRounds: roundsFor('provider'),
     onAccord({ type, entry } = {}) {
       accord = type === 'DELETED' ? null : entry ?? null;
       const root = selfRootOf(accord), rootChanged = root !== selfRoot;
@@ -683,7 +565,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       const certChanged = identity !== certSeen;
       if (certChanged) {
         certSeen = identity;
-        aligned.clear();
         certTerm.abort();
         certTerm = new AbortController();
       }
@@ -698,10 +579,8 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
       }
       const bound = boundLinks(accord, selfRoot);
       const links = new Set(bound.map(link => linkKey(link.peerRoot, link.machine)));
-      const peers = new Set(bound.map(link => link.peerRoot));
-      for (const peer of aligned.keys()) if (!peers.has(peer)) invalidate(peer);
       for (const [key, term] of linkTerms) if (!links.has(key)) { term.abort(); linkTerms.delete(key); }
-      for (const key of links) if (!linkTerms.has(key)) linkTerms.set(key, Object.assign(new AbortController(), { generation: ++linkGenerations }));
+      for (const key of links) if (!linkTerms.has(key)) linkTerms.set(key, new AbortController());
       for (const key of resumes.keys()) if (key.startsWith('tunnel\n') && (certChanged || !links.has(key.slice('tunnel\n'.length)))) resumes.delete(key);
       if (rootChanged) {
         publish();
@@ -712,7 +591,6 @@ export function createGraphSync(coda, { dir, debounceMs = 2_000, intervalMs = 10
         linksSeen = seen;
         syncLinks();
       }
-      toldPairs();
     },
     // 事实库与各个登记全部就绪才算启动、才发布记录；中途出错全部收起、撤回上次的记录再抛出。没有状态目录也撤回上次的记录。
     async start() {

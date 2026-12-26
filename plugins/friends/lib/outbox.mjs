@@ -13,6 +13,7 @@ import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE } from './session-read.mjs'
  * 另有整个 `friends/rpc-` 前缀（按前缀判，见 `isRpcKind`），以及 `friends/session-read`（好友读会话的授权）与 `friends/session-read-notice`（跨机会话的发现通知）。这些和跨根网关地址一样不经通用读写。
  */
 export const RESERVED_KINDS = new Set(['binding', 'profile', 'friends', 'coda/profile', 'coda/friends', 'friends/card', 'coda/friend-claim', 'coda/friend-close']);
+// 已删除的好友封装访问的寻址记录：旧版发过的还在目录里，仍按保留种类挡住通用读写；网关启动时撤掉本机还生效的。
 export const KIND_PACKAGED_ADDRESS = 'friends/packaged-address';
 export const isPrivateKind = kind => isRpcKind(kind) || kind === KIND_SESSION_READ || kind === KIND_SESSION_READ_NOTICE || kind === KIND_PACKAGED_ADDRESS;
 const isReserved = kind => RESERVED_KINDS.has(kind) || isPrivateKind(kind);

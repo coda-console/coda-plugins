@@ -22,7 +22,6 @@ import { applyEntry, applyOffline, identities, listMembers, memberOf, memberTitl
 import { accordName, loadAccordName } from './accord-name.mjs';
 import { ACCESS } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
-import { packagedEntry, packagedHints } from './packaged-navigation.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, execGrantFriend, projectResources, trackNotices } from './resource-model.mjs';
 import * as models from './model-adapter.mjs';
@@ -138,14 +137,7 @@ async function readFriendHolders() {
 // 每台持有机的本机正本都在视图里读得到，才让各台只列本机持有的授权（`local`）；有持有机不在视图里（单网关页面）、或拿不到持有机列表时，
 // 退回不带 `local` 的旧调用：由网关代列别的持有机的授权，那几行的显示、撤销（经网关转给持有机）与持有机离线的提示才不丢。
 const readsLocal = () => friendHolders !== null && [...friendHolders].every(id => members.some(m => m.loaded && m.id.toLowerCase() === id));
-let navigation = new Map();
-function onNavigation(value) {
-  navigation = packagedHints(value);
-  if (state.detail) keepFocus(drawPackaged);
-}
 async function start() {
-  coda.on('packagedNavigation', onNavigation);
-  addEventListener('pagehide', () => onNavigation([]));
   await Promise.all([
     readFriendHolders(),
     Promise.resolve(coda.watch(MACHINE_RECORD, onChange)).catch(e => { loadError = `读不到好友信息：${e.message}`; }),
@@ -649,7 +641,7 @@ function detailFriend() {
   if (found && found.key !== d.key) {
     const keyed = Boolean(friendAuthor(found)) && !d.author;
     // 抽屉能跟着节点换到另一位好友，最近的操作只属于发起查询的好友条目。
-    Object.assign(d, { key: found.key, author: friendAuthor(found), packaged: null, ops: null, opsOpen: false });
+    Object.assign(d, { key: found.key, author: friendAuthor(found), ops: null, opsOpen: false });
     if (keyed) readResources();
   }
   if (found) d.nodes = found.connections.map(c => ({ memberId: c.memberId, node: c.node }));
@@ -661,7 +653,7 @@ const detail = {
   dialog: makeDialog({ title: '好友', close: '关闭', busy: () => state.writing.size > 0 || Boolean(state.detail?.removeAll?.busy)
     || writes.all().some(e => e.busy && state.detail?.revokes.has(e.meta.row)),
     onClose: () => { state.detail = null; state.removing = null; state.menu = null; } }),
-  card: h('div'), info: h('dl', { class: 'facts' }), res: h('section', { class: 'share' }), packaged: h('div'), conns: h('details', { class: 'conn-details' }),
+  card: h('div'), info: h('dl', { class: 'facts' }), res: h('section', { class: 'share' }), conns: h('details', { class: 'conn-details' }),
 };
 detail.dialog.body.append(h('div', { class: 'stack' }, detail.card, detail.info, detail.res, detail.conns));
 function openDetail(f, trigger) {
@@ -1130,13 +1122,6 @@ function receivedModelRow(service) {
 }
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };
-// 提示和打开结果只更新按钮，避免重新读取资源。
-function drawPackaged() {
-  const d = state.detail, f = friends.find(friend => friend.key === d.key);
-  const entry = f && packagedEntry(coda, d, f, navigation, () => state.detail === d && topDialog() === detail.dialog, drawPackaged);
-  detail.packaged.hidden = !entry;
-  fill(detail.packaged, entry);
-}
 function drawResources(d, f) {
   if (!d.author) return fill(detail.res, h('p', { class: 'hint' }, '还没有和 TA 完成互认，互认后才能互相授权。'));
   const { mine, legacy, problems, truncated } = friendGroups(d, f);
@@ -1175,11 +1160,9 @@ function drawResources(d, f) {
   // 会话授权没读全（有电脑的列表被截断，或读不出它的机器钥匙）：不说成确实没有；整页没有可列的就在列表处说明，否则在列表下面说明。
   const unread = truncated ? h('p', { class: 'hint' }, '部分会话授权未读全（有电脑的会话授权列表被截断，或读不出它的机器钥匙），列出的可能不全，不等于没有。') : null;
   const canGrant = f.connections.some(c => c.status === 'bound');
-  drawPackaged();
   fill(detail.res,
     h('div', { class: 'segs', role: 'tablist', 'aria-label': '方向' }, DIRS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: dir === id ? 'on' : '', 'aria-selected': String(dir === id), 'data-focus-id': `dir:${id}`,
       onclick: () => { d.dir = id; d.dirChosen = true; draw(); } }, label, h('span', { class: 'count' }, countText(total(id), id === 'in' && uncertain))))),
-    dir === 'in' && detail.packaged,
     h('div', { class: 'segs filter', role: 'tablist', 'aria-label': '资源类型' }, FILTERS.map(([id, label]) => h('button', { type: 'button', role: 'tab', class: d.filter === id ? 'on' : '', 'aria-selected': String(d.filter === id), 'data-focus-id': `filter:${id}`,
       onclick: () => { d.filter = id; draw(); } }, label))),
     dir === 'out' ? h('div', { class: 'line' }, h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', disabled: !canGrant, 'aria-label': '授予资源', 'data-focus-id': 'grant',
