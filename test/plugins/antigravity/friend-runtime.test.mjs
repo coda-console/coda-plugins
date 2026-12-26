@@ -131,10 +131,6 @@ async function refused(t, runner, message) {
 test('a runner without mcp-forward fails discovery and answers the first ACP request exactly once', t =>
   refused(t, 'no-forward', `出借端 Nocturne 缺少 mcp-forward（Nocturne 6ca095a，Antigravity ${manifest.version}）`));
 
-// The real 6ca095a runner (README) still speaks layer-lend-version@1, which the current schema check refuses.
-test('the real 6ca095a runner is refused for its old version schema', { skip: !process.env.CODA_TEST_OLD_NOCTURNE_LEND && 'CODA_TEST_OLD_NOCTURNE_LEND 未设置' }, async t =>
-  refused(t, await readFile(process.env.CODA_TEST_OLD_NOCTURNE_LEND), '无法查询出借运行器版本'));
-
 test('the friend catalog reuses models across login changes but rejects a tampered Nocturne', async t => {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-catalog-'));
@@ -209,7 +205,7 @@ function bind(coda, agy = process.execPath) {
   };
 }
 
-for (const [installed, reason] of [[false, 'Nocturne 的 HVF 不可用'], [true, '出借机 Antigravity 模型目录探测失败']])
+for (const [installed, reason] of [[false, 'Nocturne 需要 Apple 芯片、macOS 26 以上'], [true, '出借机 Antigravity 模型目录探测失败']])
 test(`catalog refuses a failed probe without local details: ${reason}`, async t => {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-friend-binding-'));

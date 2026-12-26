@@ -1,7 +1,7 @@
 {
   "notes": {
-    "G1": "工作区内：符号链接 consistency/link 本地原生工具能读，借用侧 stat 报 permission denied；无权限文件的错误本地是 open、借用是 read。写、改、改名、删除、不存在路径两侧相同。只覆盖了工作区挂载（provider-mount）：插件给了测试 profile（CODA_ANTIGRAVITY_TEST_PROFILE）时隔离入口不请求 project-root，整机范围这套映射没跑到；要跑需往 isolated-entry.mjs 加测试钩子，按约束没做。",
-    "G2": "/etc/hosts：本地原生工具读到全文，借用侧原生工具答 file does not exist，同一路径 cat 两侧都读到。借用侧只跑了工作区挂载，见 G1。",
+    "G1": "工作区内：只有符号链接 consistency/link 本地原生工具能读、借用侧 stat 报 permission denied；读、写、改、改名、删除、无权限文件和不存在路径两侧相同。只覆盖了工作区挂载（provider-mount）：插件给了测试 profile（CODA_ANTIGRAVITY_TEST_PROFILE）时隔离入口不请求 project-root，整机范围这套映射没跑到；要跑需往 isolated-entry.mjs 加测试钩子，按约束没做。",
+    "G2": "/etc/hosts：两侧原生工具都读到全文，cat 也相同。借用侧只跑了工作区挂载，客体能只读打开出借机自己的系统目录（含 /private/etc）；本次出借机与项目机是同一台，两台机器时原生工具读到的是出借机的文件，不是项目机的。",
     "G3": "agy 1.6.1 两侧都通过 call_mcp_tool 调用 Coda 工具。mcp.list-call 直接调 mcp_coda_status 时两侧都报 unknown tool，改用 call_mcp_tool 调 status 时两侧都成功。借用侧的 Coda 工具清单多一个 new_session（后端 --remote 垫片）。",
     "G4": "两侧都声明 list_resources、read_resource（声明与调用结果的差异归 G4），对 coda 服务调用的结果两侧相同（没有资源、不支持资源）：这一项本地本来也不能用，没观察到借用独有的失败。",
     "G5": "只有 Claude 有（插件自带 loopback 转发器）；Antigravity 走共享 mcp-forward，离线档跑不出这一项，留给 Claude 的体检。mcp.* 探测里的差异归 G3。",
@@ -10,7 +10,7 @@
     "G8": "时区：本地 +08:00，客体 UTC（用户消息里的 local time）；LANG：借用侧命令拿到客体模板的 en_US.UTF-8，本地这侧的环境没有 LANG。hostname、uname、sw_vers、id 两侧都在项目机上执行，内容相同，只差行尾（G9）。",
     "G9": "本地命令跑在伪终端里（tty 为 /dev/ttys*，stty size 24 80，ls 按列排，所有输出行尾 \\r\\n），借用侧是管道（not a tty，stty 报错，ls 一行一个，行尾 \\n）。交互输入与 Ctrl-C 两项没跑，原因见探测表。",
     "G10": "离线档两侧用同一个 agy 二进制，看不到两台机器版本不同的情形，只有双机档看得到；首轮声明里的差异分别归 G3、G6、G7。",
-    "G11": "跨轮：两侧 & 起的后台循环都活不过这一轮（本地随伪终端挂断，借用侧命令一返回就被结束），第二轮都是 gone。这一轮里循环来不来得及写日志有竞态，所以只看第二轮还在不在、还在时日志是否连续。存盘与恢复：借用侧在两轮之间断链、Nocturne 存盘、重连 session/load，第二轮的结果与第一轮的差异相同，没有多出错误或工具表变化。"
+    "G11": "跨轮：两侧 & 起的后台循环都活不过这一轮（本地随伪终端挂断，借用侧命令一返回就被结束），第二轮都是 gone。这一轮里循环来不来得及写日志有竞态，所以只看第二轮还在不在、还在时日志是否连续。"
   },
   "uncovered": [
     "G5",
@@ -95,13 +95,6 @@
       "gap": "G3",
       "match": {
         "probe": "mcp.list-call"
-      }
-    },
-    {
-      "gap": "G3",
-      "match": {
-        "probe": "persist.snapshot-restore",
-        "either": "unknown tool: \"(mcp_coda_status|call_mcp_tool)\"|^Created At: [^\\n]*\\nCompleted At: [^\\n]*\\n\\{\"now\":"
       }
     },
     {

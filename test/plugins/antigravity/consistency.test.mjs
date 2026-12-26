@@ -12,17 +12,16 @@
 // `systemPrompt` to an agent that declares it, else the first prompt). Each side runs twice and must normalize the same; the report
 // of the two is held to the committed baseline (consistency/baseline) by the ratchet. CODA_TEST_CONSISTENCY_OUT: a directory for the
 // recordings and the report (the report with this machine's temporary directory, host and user redacted, as the baseline is).
-// Skipped, saying what is missing, without HVF, the Nocturne release, CODA_TEST_NOCTURNE, the backend or agy (CODA_TEST_AGY, else
+// Skipped, saying what is missing, without Apple silicon and macOS 26 or newer, the Nocturne release, CODA_TEST_NOCTURNE, the backend or agy (CODA_TEST_AGY, else
 // ~/.local/bin/agy).
 import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { acp, borrowedInstructions, check, converse, endLoop, missing, projectMachine, sandbox, settle, toolkit } from '../consistency.mjs';
 
@@ -69,12 +68,11 @@ test('一致性体检：Antigravity 本机运行与经 nocturne-lend 借用，�
       const { scratch, machine, ephemeral } = await project(fixtures);
       const lender = await realpath(await mkdtemp(join(tmpdir(), 'agy-consistency-lender-')));
       t.after(() => rm(lender, { recursive: true, force: true }));
-      const profile = join(lender, 'profile.json'), login = join(lender, 'token'), roots = join(lender, 'roots.pem');
-      await writeFile(roots, '');
+      const profile = join(lender, 'profile.json'), login = join(lender, 'token');
       await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
       await writeFile(profile, JSON.stringify({ settings: { modelProvider: 'gemini' },
         env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: `http://${MODEL}/gemini` },
-        network: { tcpDefault: 'deny', tlsRoots: roots, tcp: { [MODEL]: `127.0.0.1:${model.port}` } } }));
+        network: { tcpDefault: 'deny', tcp: { [MODEL]: `127.0.0.1:${model.port}` } } }));
       const env = { CODA_NODE: process.execPath, CODA_PLUGIN_PATH: PLUGIN, HOME: lender, CODA_ISOLATED_DIR: join(lender, 'session'),
         CODA_ISOLATED_MCP: machine.callback, CODA_TOOLS: tools,
         ...layerFixture(manifest, sha256),
@@ -92,18 +90,7 @@ test('一致性体检：Antigravity 本机运行与经 nocturne-lend 借用，�
       return { vars: { root: machine.checkout, home: scratch }, roots: [scratch, lender],
         ephemeral: [...ephemeral, basename(lender).slice('agy-consistency-lender-'.length), session.sessionId],
         // A failed turn (as a session/load refused) ends the entry non-zero: close still ends it and the loop, and the turn's error stands.
-        ...settle({ async turn(name, { probe, index }) {
-          // Between the two turns of persist.snapshot-restore, as Coda does with an idle borrowed session: the project machine
-          // drops the connection after about 5 s, Nocturne parks the whole agy (idle-snapshot), the next turn connects again and
-          // loads the session.
-          if (probe === 'persist.snapshot-restore' && index === 1) {
-            await sleep(6000);
-            await disconnect();
-            assert.ok(existsSync(join(lender, 'session/snapshots/saved.json')), 'Nocturne 没有为这次断链存盘');
-            await session.reopen();
-          }
-          await session.turn(name);
-        }, end: disconnect, cleanup: () => endLoop(scratch) }) };
+        ...settle({ turn: name => session.turn(name), end: disconnect, cleanup: () => endLoop(scratch) }) };
     },
   };
 

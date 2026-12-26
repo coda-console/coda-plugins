@@ -53,6 +53,41 @@
           }
         ]
       ]
+    },
+    {
+      "id": "claude-write-temp",
+      "reason": "Claude Code 的 Write 先写同目录的临时文件 <文件名>.tmp.<进程号>.<随机串> 再改名；借用侧写工作区外的路径被拒，错误里带着这个名字，每次运行不同。只抹进程号和随机串，路径、文件名和错误本身照常比较。",
+      "scope": [
+        "/messages/**"
+      ],
+      "pattern": "(?<=\\.tmp\\.)\\d+\\.[0-9a-f]{12}(?=')",
+      "replace": "<tmp>",
+      "examples": [
+        [
+          {
+            "messages": [
+              {
+                "parts": [
+                  {
+                    "content": "EPERM: operation not permitted, open '/x/a.txt.tmp.85399.94e20ffbe875'"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "messages": [
+              {
+                "parts": [
+                  {
+                    "content": "EPERM: operation not permitted, open '/x/a.txt.tmp.<tmp>'"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      ]
     }
   ],
   "keep": [

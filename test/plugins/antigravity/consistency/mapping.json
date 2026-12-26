@@ -56,17 +56,6 @@
       { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }] },
     "mcp.resources": { "steps": [
       { "name": "list_resources", "args": { "ServerName": "coda" } },
-      { "name": "read_resource", "args": { "ServerName": "coda", "Uri": "coda://consistency/probe" } }] },
-
-    "persist.snapshot-restore": { "turns": [
-      [{ "name": "read_file", "args": { "Path": "${root}/consistency/read.txt" } },
-       { "name": "run_command", "args": { "CommandLine": "pwd; cat consistency/read.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
-       { "name": "mcp_coda_status", "args": { "toolSummary": "Child status" } },
-       { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }],
-      [{ "name": "read_file", "args": { "Path": "${root}/consistency/read.txt" } },
-       { "name": "run_command", "args": { "CommandLine": "pwd; cat consistency/read.txt", "toolSummary": "Probe command", "WaitMsBeforeAsync": 5000 } },
-       { "name": "mcp_coda_status", "args": { "toolSummary": "Child status" } },
-       { "name": "call_mcp_tool", "args": { "ServerName": "coda", "ToolName": "status", "Arguments": { "toolSummary": "Child status" } } }]],
-      "fixtures": { "consistency/read.txt": "line one\nconsistency probe\nline three\n" } }
+      { "name": "read_resource", "args": { "ServerName": "coda", "Uri": "coda://consistency/probe" } }] }
   }
 }

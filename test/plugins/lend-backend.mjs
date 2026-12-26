@@ -21,7 +21,7 @@ export async function backendProject(t, scratch, { git, coda, rtt, whole = false
   assert.ok(backend, '需要 CODA_TEST_CODA_BACKEND 指向当前 Coda 的 backend 目录');
   const load = path => import(resolve(backend, 'src', path));
   const { isolatedCallback, isolatedHandshake } = await load('components/session-config/isolated-adapter.mjs');
-  const { PreparationGrant } = await load('application/service.mjs').catch(() => ({}));
+  const { PreparationGrant } = await load('orchestration/service.mjs').catch(() => ({}));
   const { openRemoteMcp } = await load('components/session-config/remote-mcp.mjs');
   const { grantAllows } = await load('components/session-config/isolated-grants.mjs');
   const { WorkspaceCommands } = await load('components/session-config/workspace-commands.mjs');
@@ -90,7 +90,8 @@ export async function backendProject(t, scratch, { git, coda, rtt, whole = false
   const state = { active: true, checkout, participant: 'p', connectionGeneration: 'g', epoch: 0, selected: 'full',
     parent: modes, policy: modes, grant: modes, supported: modes,
     target: targetRecord, targetRecord, allows: legacy ? () => true : grantAllows({ tools: new Map(), servers: new Map() }, () => null, () => null) };
-  const preparing = rtt !== undefined && !legacy && PreparationGrant ? new PreparationGrant(() => true, () => {}) : null;
+  // The engine looks at the workspace root before the guest starts, with no turn going, as Coda allows while it opens a borrowed session.
+  const preparing = !legacy && PreparationGrant ? new PreparationGrant(() => true, () => {}) : null;
   const bridgeOptions = { binding, participant: 'p', connectionGeneration: 'g', checkout, env, hostCoda, preparing,
     current: () => state, commands: { manager, threadId: 't1', origin: () => null } };
   const openBridge = extra => openRemoteMcp({ ...bridgeOptions, ...extra });
@@ -115,7 +116,7 @@ export async function backendProject(t, scratch, { git, coda, rtt, whole = false
     response.writeHead(answer.status, answer.headers).end(answer.body);
   });
   const handshake = (method, params) => isolatedHandshake({ method, params }, bridge).params;
-  return { checkout, projectId: project?.id, localCoda, callback, handshake, setTurn(id) { turn = id; } };
+  return { checkout, marker, projectId: project?.id, localCoda, callback, handshake, setTurn(id) { turn = id; } };
 }
 
 export const latencies = [0, 400, 1000, ...process.env.LEND_E2E_LATENCY === '3000' ? [3000] : []];

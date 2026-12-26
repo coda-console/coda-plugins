@@ -131,7 +131,7 @@ Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`noctu
 - 运行器经描述符 4 发起 `credential.read` 时，插件读取出借机的 agy 登录。虚拟令牌文件要求运行器支持 `credential-writeback`。agy 原地写入后，Nocturne 在最后一次关闭时经 `credential.commit` 提交。agy 续期时先在同一目录写临时文件再改名覆盖令牌，插件为此声明暂存前缀 `antigravity-oauth-token.tmp-`（1.22.4 起），Nocturne 把这类改名也转为 `credential.commit`，续期后的登录可以写回出借机；此前改名会被 Nocturne 以 `EXDEV` 拒绝，新令牌存不回去。插件按读取时绑定的来源重读并比较代次，再更新原钥匙串项（保留原包装）或原子替换文件。钥匙串更新与 agy 一样通过 `/usr/bin/security -i` 的标准输入执行，完整命令超过 4096 字节时拒绝写回。agy 不加锁，比较与写入之间仍可能有并发更新。Secret Service 写回和删除登录会被拒绝。冲突、超时或钥匙串拒绝等失败只向项目机报告一次，下一轮可继续。审计代次仅含来源和随机代号。描述、命令行和会话 HOME 不写入登录令牌。
 - `friend-runtime.mjs` 用同一运行器在临时目录探测模型目录，不挂项目。复用探测结果前重新校验清单和两个可执行文件。插件把运行器的安装状态和凭据状态、发布状态及模型目录结果写入 `coda/agent-runtime@1`。失败短句可发布，详细诊断只留在出借机。
 
-在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。设置 `CODA_TEST_OLD_NOCTURNE_LEND` 为从 agent-layer（现 Nocturne）提交 `6ca095a` 用 `go build -ldflags "-X main.version=6ca095a" ./cmd/layer-lend` 构建的运行器绝对路径，运行 `node --test test/plugins/antigravity/friend-runtime.test.mjs` 可复现旧版拒绝：它仍回答旧的 `layer-lend-version@1`，在版本核对时被拒（「无法查询出借运行器版本」）；缺 `mcp-forward` 的拒绝由当前 schema 的样本覆盖。运行器内部用例见 nocturne 的 `lend/tests/`。
+在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、冷启动后接着用同一会话。运行器内部用例见 nocturne 的 `lend/tests/`。
 
 ## 普通会话的 MCP 回归测试
 
