@@ -3,8 +3,8 @@
   "platforms": {
     "darwin/arm64": {
       "package": "@coda-console/nocturne-darwin-arm64",
-      "version": "2.2.0",
-      "manifestSha256": "124e12531988cc11b147dab2d7a1b6dbff50e2cd9c49402a9e6e0345a6baf39d"
+      "version": "3.0.0",
+      "manifestSha256": "40553cfea0bf29b2f929e6560d7c49ab06249d6329fd73d2d13fc7e0f7039ad8"
     },
     "linux/x64": {
       "package": "@coda-console/nocturne-linux-x64",

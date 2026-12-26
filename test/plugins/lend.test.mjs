@@ -412,7 +412,7 @@ test('wrong protocol or missing feature is rejected before run', async t => {
 test('only Nocturne ships the platform package', async () => {
   const name = '@coda-console/nocturne-darwin-arm64';
   const provider = await readJSON(new URL('../../plugins/nocturne/package.json', import.meta.url));
-  assert.equal(provider.optionalDependencies[name], '2.2.0');
+  assert.equal(provider.optionalDependencies[name], '3.0.0');
   for (const id of ['antigravity', 'claude', 'codex']) {
     const dir = new URL(`../../plugins/${id}/`, import.meta.url);
     const pkg = await readJSON(new URL('package.json', dir));

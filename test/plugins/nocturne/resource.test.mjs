@@ -17,7 +17,7 @@ const initCheck = (setupRequirements, reasonCode) => ({ schema: 'nocturne-lend-i
 const optional = { item: 'hidepid', state: 'missing' };
 const complete = initCheck([{ item: 'dedicated-uid', state: 'present' }, optional]);
 
-const selfcheck = hvf => ({ schema: 'nocturne-selfcheck@1', engines: { hvf } });
+const selfcheck = mirror => ({ schema: 'nocturne-selfcheck@1', engines: { mirror } });
 
 // 在不同 CI 机器上都走一遍 darwin 与 linux 两条探测路径。
 async function load(platform) {
@@ -212,10 +212,9 @@ for (const [label, options, expected = 'probe-failed'] of [
 });
 
 for (const [reason, message] of [
-  ['not-built', 'Nocturne 制品不含所需引擎'], ['hypervisor-unsupported', '本机不支持 Hypervisor'],
-  ['entitlement-missing', 'Nocturne 制品缺少 Hypervisor 授权'], ['hypervisor-unavailable', 'Nocturne 的 HVF 不可用'],
-  ['private-detail', 'Nocturne 的 HVF 不可用'],
-]) test(`darwin HVF 不可用（${reason}）：报 sandbox-unavailable 与固定短文`, async t => {
+  ['system-too-old', '需要 macOS 26 或更高'], ['hypervisor-unsupported', '本机不支持虚拟化'],
+  ['not-built', 'Nocturne 制品不完整'], ['private-detail', 'Nocturne 引擎不可用'],
+]) test(`darwin 引擎不可用（${reason}）：报 sandbox-unavailable 与固定短文`, async t => {
   const f = fixture(t, { engine: selfcheck({ available: false, reason, detail: 'private-detail' }) });
   await f.start();
   const { status } = await f.sandbox();
@@ -232,7 +231,7 @@ for (const [label, options, reason = 'probe-failed'] of [
   ['输出非 JSON', { engineCommand: 'echo private-detail' }],
   ['报告为 null', { engine: null }],
   ['schema 不符', { engine: { ...selfcheck({ available: true }), schema: 'other' } }],
-  ['缺少 hvf', { engine: selfcheck() }],
+  ['缺少 mirror', { engine: selfcheck() }],
   ['available 不是布尔值', { engine: selfcheck({ available: 'true' }) }],
 ]) test(`darwin 引擎自检${label}：${reason}，保留已核验的制品`, async t => {
   const f = fixture(t, options);

@@ -56,9 +56,9 @@ const allowedReasons = new Set([
   'probe-failed', 'artifact-missing', 'artifact-invalid', 'protocol-mismatch', 'platform-unsupported',
 ]);
 
-const hvfReasons = new Map([
-  ['not-built', 'Nocturne 制品不含所需引擎'], ['hypervisor-unsupported', '本机不支持 Hypervisor'],
-  ['entitlement-missing', 'Nocturne 制品缺少 Hypervisor 授权'], ['hypervisor-unavailable', 'Nocturne 的 HVF 不可用'],
+const engineReasons = new Map([
+  ['system-too-old', '需要 macOS 26 或更高'], ['hypervisor-unsupported', '本机不支持虚拟化'],
+  ['not-built', 'Nocturne 制品不完整'],
 ]);
 
 // 版本查询不碰引擎，macOS 上能否起客体由包内 nocturne 自检回答，判定口径同 nocturne-lend 出借前的自检。
@@ -67,10 +67,10 @@ async function checkEngine(layer) {
   try {
     const { stdout } = await run(layer, ['selfcheck', '--json'], { env: {}, timeout: 15_000 });
     const report = JSON.parse(stdout);
-    const hvf = report.schema === 'nocturne-selfcheck@1' ? report.engines?.hvf : undefined;
-    if (hvf?.available === true) return {};
-    if (hvf?.available === false)
-      return { reasonCode: 'sandbox-unavailable', message: hvfReasons.get(hvf.reason) ?? 'Nocturne 的 HVF 不可用' };
+    const mirror = report.schema === 'nocturne-selfcheck@1' ? report.engines?.mirror : undefined;
+    if (mirror?.available === true) return {};
+    if (mirror?.available === false)
+      return { reasonCode: 'sandbox-unavailable', message: engineReasons.get(mirror.reason) ?? 'Nocturne 引擎不可用' };
     return failed;
   } catch (error) {
     // 系统在运行前就杀掉未签名或签名损坏的程序。
