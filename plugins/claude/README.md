@@ -100,9 +100,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 「出借隔离方式」为 Nocturne 时，隔离借用让 Claude Code 在 Nocturne 里运行，做法同 Antigravity，但只有 CLI 进客体。SDK、ACP 适配、登录来源选择和模型目录都留在出借机上。会话用 SDK 的 `spawnClaudeCodeProcess` 把 SDK 起的 CLI 子进程换成一次 `nocturne-lend run`，走 lend@1 透明标准流（`agent/layer.mjs`）。
 
-**前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。新会话只使用 `nocturne` 提供方已放行、就绪且通过核验的制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。
-
-**新 Mac 引擎（试用）。** `coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时，新会话和绑定里已记 `mirror` 的会话用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`，绑定同记）。`mirror` 用本机的动态装载器，预检不核对导入项，CLI 摘要照样钉住。标记拿掉后这些会话改用默认引擎打开，成功后绑定不再记 `mirror`。现为试用，正式 Nocturne 插件不发这个标记。默认引擎装载不了本版 Claude 时，这类会话按下文的预检提示拒绝打开。
+**前提。** Claude 不再自带平台包。出借机安装 Nocturne 插件后，Core 通过 `coda/agent-sandbox@1` 发现沙箱，向目录探测和隔离入口提供核验快照。新会话只使用 `nocturne` 提供方已放行、就绪且通过核验的制品。`nocturne-lend version --json` 的 `features` 须含 `transparent-stdio` 和 `workspace`。项目机须在 `coda.workspace-files` 握手里给出 `projectEnvironment.root`。在 Mac 上经 Nocturne 出借需要 Apple 芯片和 macOS 26 以上。
 
 **原生工具（1.32.0 起）。** Claude 在 Nocturne 里用自己的工具读写项目、执行命令，不再挂主控的 `controller` 服务，MCP 只剩协商名单里的具名服务。开放的工具共 12 个：`Read`、`Edit`、`Write`、`NotebookEdit`、`Glob`、`Grep`、`Bash`、`TaskStop`、`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`ToolSearch`。其余原生工具（联网、定时、子 Agent、Skill 等）都不开放，不读设置文件、不带自动记忆。没有具名服务时，会话不等待任何 MCP 服务。
 
@@ -121,7 +119,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `exec.rules` 里一条 `provider-read`：`/usr/bin/rg`，`program` 为 `rg`，`local` 是 `harness.source`，`argv0` 为 `rg`。
 - `harness.env` 里 `USE_BUILTIN_RIPGREP=0`。Claude Code 因此在客体的 `PATH`（`/bin:/usr/bin`）里找 `rg`，找到的就是这条规则。
 
-启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收到的描述与以前相同。Mac 暂不启用：那里的引擎在本地回退遍历稍大的树时会让整个会话退出，等 Nocturne 修好再打开。
+启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收到的描述与以前相同。
 
 **审批。** 审批分两层，各管各的。
 
@@ -146,19 +144,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `AskUserQuestion` 和 `ExitPlanMode` 照常询问。Claude 自己进入计划模式（`EnterPlanMode`）时，会话模式同步为 `plan`；计划获批后，出借侧回到进入计划前的模式。
 - 卡片上只留本会话范围的规则建议，不展示写设置文件、增删目录、切换模式的建议。
 
-**导入检查（仅 Mac）。** 能不能跑本版 Claude 只问引擎：出借机用已核验的 `nocturne` 执行 `imports <SDK 平台包里的 claude>`，限时 5 秒，不执行 Claude，不看清单里的登记。按报告的 `schema`（`nocturne-imports@2`）、`sha256`（须等于本机算出的 CLI 摘要）、退出码、`status` 和 `counts.uncovered` 判定，其他字段忽略（带 `dyldCache` 的旧报告和带 `runtime` 的新报告都接受）：
-
-| 引擎的回答 | 结论 |
-| --- | --- |
-| 退出码 0、`covered`、没有缺口 | 可用 |
-| 退出码 1、`uncovered`、有缺口；或退出码 2、`error`（装载被拒） | `unsupported`：Nocturne 不支持本版 Claude。插件日志记缺口数（报告列了函数名就附上）或引擎给出的原因 |
-| 超时、进程被杀、报告不是合法 JSON、摘要不符，以及其余情况 | `check-failed`：预检失败，下次再查 |
-
-目录探测和隔离会话共用插件状态目录里的缓存，键是引擎和 CLI 两个 SHA-256。只缓存带 `runtime` 的报告里的可用和缺函数：这种引擎的运行时固定在制品里。旧引擎（报告带 `dyldCache`）的结论随系统更新而变，每次重查。装载被拒在报告里与引擎检查时出错分不开，也每次重查。CLI 文件变化后重新计算摘要。会话打开后各轮消息不重复检查。
-
-预检过的摘要写进启动描述的 `harness.sha256`，启动的就是 SDK 自己会启动的那个文件，运行器启动前按真实文件重核，预检之后被替换会拒绝启动。
-
-现有 Mac 引擎装载不了当前 SDK 的 Claude（可执行的 `__TEXT.1` 段），因此仍拒绝，不会自动回落。要继续出借，请把「出借隔离方式」改回内置 MCP（`app-sealed`）。
+**预检摘要（仅 Mac）。** 出借机算出 SDK 平台包里 `claude` 的 SHA-256 写进启动描述的 `harness.sha256`，启动的就是 SDK 自己会启动的那个文件，运行器启动前按真实文件重核，预检之后被替换会拒绝启动。目录探测和隔离会话共用插件状态目录里的摘要缓存，CLI 文件变化后重新计算。会话打开后各轮消息不重复检查。
 
 **准入。** 在会话打开（`session/new`、`session/load`）时检查，之后各轮不再查。下列情况都拒绝打开，ACP 错误为 `-32603`，`data.reason` 带原因码：
 
@@ -168,20 +154,20 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 | 未安装提供方 | `provider-missing` |
 | 未放行（仍带放行开关的旧版 Nocturne 插件）、待初始化 | `not-enabled`、`needs-setup` |
 | 平台不支持、缺制品、制品损坏、协议或特性不兼容 | `platform-mismatch`、`artifact-missing`、`artifact-invalid`、`protocol-mismatch`、`feature-missing` 等 |
-| 引擎跑不了本版 Claude，或预检失败（仅 Mac） | `unsupported`、`check-failed` |
+| 算不出 Claude CLI 的摘要（仅 Mac） | `check-failed` |
 | 项目机没给工作区 | `workspace-missing` |
 
 恢复 Nocturne 会话时也做同样的检查，说明前加「这个会话在 Nocturne 里建立，Nocturne 未就绪：」。原因不包含原始报告、路径或摘要。
 
-**旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名（用 `mirror` 时另记引擎），升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
+**旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名，升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
 
 **轮次。** 一次 `nocturne-lend run` 覆盖 CLI 的整个生命期，各轮都在里面跑。运行器的时限和资源上限因此按整个进程计。Linux 描述里的时限是 4 小时，超过 1 小时的运行会在下一轮开始前换掉（见「[隔离借用的进程](#隔离借用的进程)」）。连接重开或 CLI 换过之后是一次新的 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 
-**宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`，并开启 `harness.jit`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
+**宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
 - `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
-- env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`，HVF 上验证过的就是这一种。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
+- env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
@@ -195,7 +181,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 ### Linux 原生沙箱
 
-1.29.0 起，Linux x64 出借机上，Nocturne 借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的导入检查、钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
+1.29.0 起，Linux x64 出借机上，Nocturne 借用会话的 CLI 在 `nocturne-lend` 的原生沙箱（`linux-native`）里运行。其他架构不支持。上文的钥匙串、`view.absent` 和 `loopback.nocturne.test` 只用于 Mac。
 
 1.34.0 起需要 Nocturne 运行器 2.7.0：运行器由插件的同一个服务用户直接启动，不再有专用账号。插件经 `check` 和 `run` 拉起它时，如果自己的环境里有 `XDG_RUNTIME_DIR`，会原样传给它，供它访问这个用户的 `systemd --user`。
 
@@ -236,7 +222,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `.claude.json` 的身份标识不会同步进沙箱。
 - 2.7.0 之前建立的 Linux 沙箱会话，历史留在旧专用账号名下，升级后无法恢复（「原生 Claude 会话不存在」）。删除这类会话只删会话目录，专用账号下的残留要由本机管理员清理。
 
-**端到端验证。** 在 Apple Silicon Mac 上用通过本版 Claude 导入门禁的 nocturne `make release` 产物（原 agent-layer，现 Nocturne），将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口在一次运行里跑两轮，再重开连接，检查会话恢复。早期 `a072b3d` 缺少 `_unumf_openForSkeletonAndLocale` 和 `_recv`，只能跑通前一个用例。
+**端到端验证。** 在 Mac 上用 nocturne `make release` 产物，将 `LEND_E2E_RELEASE` 指向其 `dist/release`，运行 `node --test test/plugins/claude/nocturne-e2e.test.mjs`。一个用例直接启动原版 CLI，检查客体 `security` 成功取件、本地假模型收到假 OAuth 令牌。另一个用例经 SDK 隔离入口在一次运行里跑两轮，再重开连接，检查会话恢复。
 
 ## MCP 配置不进命令行
 

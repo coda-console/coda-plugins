@@ -25,7 +25,7 @@ const tool = (status, more = {}) => ({ sessionUpdate: 'tool_call', toolCallId: '
 const permission = { method: 'session/request_permission', id: 'perm-1', params: { sessionId: S1, toolCall: { toolCallId: 'c9' }, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }] } };
 const HALF = '动手前只确认两个小决策：';
 const REST = { updates: [chunk('1. 用哪个库？', 'm2')] };
-const DIAGNOSTICS = { v: 1, substrate: 'nocturne', engine: 'hardware', runnerVersion: 'test', restored: true };
+const DIAGNOSTICS = { v: 1, substrate: 'nocturne', runnerVersion: 'test' };
 
 // A lending runner that runs the fake agy on its own standard streams.
 function runner(home, env) {
@@ -35,12 +35,13 @@ import { spawn } from 'node:child_process';
 import { Socket } from 'node:net';
 if (process.argv[2] === 'version') {
   console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', version: 'test', protocols: ['lend@1'],
-    features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'] }));
+    features: ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'mcp-forward', 'linux-native',
+      'exec-read', 'startup-files'] }));
 } else {
   const channel = new Socket({ fd: 4 });
   const say = (method, params) => channel.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\\n');
   say('readiness', { installed: true, credentials: 'ready' });
-  say('state', { phase: 'running', session: 'test', engine: 'hardware', restored: true });
+  say('state', { phase: 'running', session: 'test' });
   const agy = spawn(process.execPath, [${JSON.stringify(FIXTURE)}, 'acp'], { stdio: 'inherit', env: ${JSON.stringify(env)} });
   process.on('SIGTERM', () => agy.kill());
   channel.on('data', () => agy.kill());

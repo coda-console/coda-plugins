@@ -1,9 +1,8 @@
-import { lstat, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Readable } from 'node:stream';
-import { UNBOUND } from '../isolated-runtime.mjs';
-import { antigravityAdapter, layerConfig } from './lend-adapter.mjs';
+import { antigravityAdapter } from './lend-adapter.mjs';
 import { translateInstructions } from './instructions.mjs';
 import { Turns } from './turns.mjs';
 import { replaceCredentialFile } from './lend-file.mjs';
@@ -35,14 +34,11 @@ const first = await firstFrame();
 if (!first) process.exit(0);
 const request = JSON.parse(first);
 const opening = ['session/new', 'session/load', 'session/resume'];
-const snapshot = layerConfig().snapshot && !await lstat(join(directory, UNBOUND)).catch(error => {
-  if (error.code !== 'ENOENT') throw error;
-});
 // Core never supplies the offline model profile or temporary login.
 const profile = given ? JSON.parse(await readFile(given, 'utf8')) : undefined;
 const storage = token ? { tokenFile: token } : undefined;
 let fault;
-const adapter = antigravityAdapter({ snapshot, profile, storage, report: reason => { fault = reason; },
+const adapter = antigravityAdapter({ profile, storage, report: reason => { fault = reason; },
   requestProjectRoot: testProjectRoot === '1' || !given && !token && process.env.CODA_AGENT_POLICY !== 'packaged' });
 const bindingFile = join(directory, 'sandbox.json');
 const restoring = method => method === 'session/load' || method === 'session/resume';
@@ -60,20 +56,11 @@ function track({ method, id, params }) {
 const input = new PassThrough(); // what Coda says and what Turns asks, a whole line at a time
 const turns = new Turns({ input: () => !fault && input.writable ? input : null });
 const flush = []; // what a new prompt lets go of is passed on before the next message from agy
-let runtime;
+let diagnostics; // for the project machine to read next to the answer, once the runner is started
 const output = new PassThrough();
 const OBJECT = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// Sanitized runtime facts of the guest, for the project machine to read next to the answer; never longer than 1 KiB, and never in the way of it.
-async function diagnose() {
-  const { runnerVersion, engine, generation, restored } = runtime.info();
-  const network = await runtime.sampleNetworkStats();
-  const build = network => ({ v: 1, substrate: 'nocturne', ...(engine && { engine }), ...(runnerVersion && { runnerVersion }),
-    ...(generation !== undefined && { generation }), ...(restored !== undefined && { restored }), ...(network && { network }) });
-  return [build(network), build()].find(diagnostics => Buffer.byteLength(JSON.stringify(diagnostics)) <= 1024);
-}
-
-function attach(message, diagnostics) {
+function attach(message) {
   const field = message.error ? 'error' : 'result';
   const value = message[field];
   const meta = field === 'error' ? value.data ?? undefined : value;
@@ -108,10 +95,7 @@ async function* screening() {
       reply = { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: fault } };
       fault = null;
     }
-    if (kind === 'session/prompt' && runtime) {
-      const diagnostics = await diagnose();
-      if (diagnostics) attach(reply, diagnostics);
-    }
+    if (kind === 'session/prompt' && diagnostics) attach(reply);
     // Turns may have changed the answer of a prompt; every other line goes on as it came.
     if (kind === 'session/prompt' || reply !== message) line = JSON.stringify(reply);
     yield line + '\n';
@@ -149,7 +133,10 @@ async function* requests() {
 }
 const { code, readiness, preflight } = await runLend(adapter, { located, directory, callback, signal: stop.signal,
   output, input,
-  onRuntime: handle => { runtime = handle; Readable.from(requests(), { objectMode: false }).pipe(input); },
+  onRuntime: runnerVersion => {
+    diagnostics = { v: 1, substrate: 'nocturne', ...(runnerVersion && { runnerVersion }) };
+    Readable.from(requests(), { objectMode: false }).pipe(input);
+  },
   onState({ phase, projectEnvironment }) {
     if (phase !== 'running') return;
     instructions = projectInstructions(projectEnvironment);

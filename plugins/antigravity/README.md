@@ -107,7 +107,7 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 在 Coda 好友详情的「借给 TA 的 Agent」中，按原生资源 UUID 把本机或同空间的 Antigravity 授给好友。授权后，好友可以反复新建会话，续话沿用原授权。
 
 - **只走 Nocturne**（1.16.0 起）：出借只走 Core 隔离运行时（`coda/agent-runtime@1`，见下「在 Nocturne 里出借」），agy 在 Nocturne 里运行，工作区通过提供方挂载。好友插件的旧兼容入口，即 `antigravity/friend-runtime@1` 的 `session` 流（老版本借用方的 `acp-out`／`acp-in` 与 `session-v2` 会转到这里），不再启动 agy、Nocturne 或任何进程：流先发 `{"ready": true}`，对写进来的第一个请求回 JSON-RPC 错误 `-32603`「Antigravity 出借已改为在 Nocturne 中运行，请借用方把 Coda 更新到支持 Nocturne 出借的版本」，随即结束，之后再写回 `not_found`。老版本借用方看到的就是这条提示。原先的「净室 + MCP」（私有 HOME 里直接起 agy、`coda-friend` 预设、stdio 垫片 `friend-mcp.mjs` 经回环转发主控 MCP、按垫片上报等工具列表）已整段删除。这条记录本身照旧发布：好友插件授权前检查它，撤权时调它的 `forget`（结束该授权的旧流，并删掉旧版本在 `friend-sessions/<授权>` 下留的目录），Core 好友清理调 `forget-isolated`，模型目录探测也挂在它上面。
-- **出借端**须是能跑 Nocturne HVF 的 Apple Silicon Mac，使用出借机当前的 Antigravity 登录与额度。登录凭据留在出借机，只经 Nocturne 的取件桥交给客体：macOS 先读钥匙串、失败回退文件令牌 `~/.gemini/antigravity-cli/antigravity-oauth-token`；Linux 先读该文件令牌，没有再试 Secret Service（`secret-tool`）。Antigravity 1.8.13 需要 Core 61，好友网关需要支持 Core 选路的 Friends 0.27.6。
+- **出借端**使用出借机当前的 Antigravity 登录与额度。在 Mac 上出借需要 Apple 芯片和 macOS 26 以上。登录凭据留在出借机，只经 Nocturne 的取件桥交给客体：macOS 先读钥匙串、失败回退文件令牌 `~/.gemini/antigravity-cli/antigravity-oauth-token`；Linux 先读该文件令牌，没有再试 Secret Service（`secret-tool`）。Antigravity 1.8.13 需要 Core 61，好友网关需要支持 Core 选路的 Friends 0.27.6。
 - **借用端**新建会话或设置下一轮时，可选择出借方的模型和该模型支持的思考强度，也可以沿用「模型默认」。模型目录在出借端插件启动后用临时隔离会话采集，采集结束后清理。采集失败时仍可按默认设置借用。
 - 已有 Antigravity 授权沿用原授权号；Magpie 等走好友旧流的入口只会收到上面那条更新提示。
 
@@ -115,31 +115,23 @@ agy 起的子 Agent 也同样只读它自己的文件，报成 `kind: subagent` 
 
 Antigravity 1.23.0 需要 Core 96，不再自带平台包。旧宿主沿用已发布的兼容版本。请单独安装并放行 Nocturne。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。只接受就绪的 `lend@1` 原生文件系统沙箱，隔离方式为虚拟机或进程沙箱。卸载或失效后立即停止准入，不回落 MCP。
 
-`coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时，新会话和绑定里已记 `mirror` 的会话用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`，绑定同记）；标记拿掉后这些会话改用默认引擎打开，成功后绑定不再记 `mirror`。现为试用，正式 Nocturne 插件不发这个标记。
+会话目录的 `sandbox.json` 保存提供方和实现名。冷恢复时即使首帧是初始化，也会在加载或恢复请求时核对绑定。升级前无绑定的会话仅用 Nocturne 打开，成功后补记。提供方升级可以更换版本目录。
 
-会话目录的 `sandbox.json` 保存提供方和实现名（用 `mirror` 时另记 `engine`）。冷恢复时即使首帧是初始化，也会在加载或恢复请求时核对绑定。升级前无绑定的会话仅用 Nocturne 打开，成功后补记。提供方升级可以更换版本目录。
-
-客体的 `HOME` 和 `TMPDIR` 沿用 Nocturne 的默认值，临时文件写入私有 HOME 下的 `.tmp`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型，探测会话开在客体私有 HOME 的 `.tmp` 里（两个引擎都有）。提供方身份、制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
+客体的 `HOME` 和 `TMPDIR` 沿用 Nocturne 的默认值，临时文件写入私有 HOME 下的 `.tmp`。模型目录探测先按借用会话的完整要求核对运行器特性，包括 `mcp-forward`，再用只要求 `credentials` 和 `credential-writeback` 的轻量描述探测模型，探测会话开在客体私有 HOME 的 `.tmp` 里。提供方身份、制品清单、运行器或 agy 摘要、插件版本、会话所需特性任一变化，都要重新探测。
 
 兼容预检失败时，目录发布 `installed: false`，在 `readiness.catalog.reason` 写明原因。隔离入口收到首个初始化或打开会话的请求后预检，失败时用原请求 ID 返回同一原因和 ACP 错误码 `-32603`。
 
-Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`nocturne-lend` 和 `nocturne`，再核对协议与特性，把 agy 的启动参数、环境、路径、命令规则和虚拟凭据声明经描述符 3 交给 `nocturne-lend run`。运行器从同一清单校验 `nocturne`，完成 HVF 自检、私有目录和策略准备、启动与审计。插件转发 ACP 标准流，在会话打开或提示应答中报告登录写回失败。普通和封装入口的提示词转换、重试提示过滤等处理不作用于出借流。
+Core 按清单启动 `agent/isolated-entry.mjs`。插件先校验清单、`nocturne-lend` 和 `nocturne`，再核对协议与特性，把 agy 的启动参数、环境、路径、命令规则和虚拟凭据声明经描述符 3 交给 `nocturne-lend run`。运行器从同一清单校验 `nocturne`，完成自检、私有目录和策略准备、启动与审计。插件转发 ACP 标准流，在会话打开或提示应答中报告登录写回失败。普通和封装入口的提示词转换、重试提示过滤等处理不作用于出借流。
 
 - 1.26.0 起，借用会话的描述带 `startupFiles`，列出 agy 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.codeium.yaml`、`.mcp.json`、`.git`、`.gitignore`、`.gemini/settings.json`，运行器据此在客体启动前一次预热。只有 `version --json` 的 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到，发给旧运行器前会去掉，不写进 `requires`。模型目录探测不带。运行器由插件的同一个用户直接启动，插件环境里有 `XDG_RUNTIME_DIR` 时原样传给它。
 - 工作区由运行器通过 `CODA_ISOLATED_MCP` 连接项目机的 `coda.workspace-files`，优先挂到项目机真实路径，无法对齐时回退到 `/workspace/view/ws`。普通借用仅在 `nocturne-lend version --json` 声明支持 `lend@1` 和 `project-root` 时请求整机范围。兼容但不支持整机范围的版本沿用原描述。版本查询失败、协议不匹配或缺少必需特性时拒绝启动。封装、净室和模型目录探测不请求整机范围。新建、加载和恢复会话时按运行器实际回报的范围提示 agy。整机模式下原生文件工具可访问项目机上的任意路径，工作区模式下用命令读取工作区外的文件。运行器在初始化应答中声明 `provider-mount`，设置工作目录，项目文件操作和命令由项目机按授权执行。
-- 借用会话要求运行器支持 `mcp-forward`。插件先转交 `initialize`，每次启动或恢复时按 `running.mcpServers` 覆盖私有 HOME 的 `.gemini/config/mcp_config.json`，只写本代服务的名称和 HTTP 地址。工作区仍由挂载和命令提供方处理。插件经描述符 4 核对 `mcp.ready` 的会话与代次，写入成功才确认，写入失败或代次不符会拒绝本次打开。
+- 借用会话要求运行器支持 `mcp-forward`。插件先转交 `initialize`，每次启动或恢复时按 `running.mcpServers` 覆盖私有 HOME 的 `.gemini/config/mcp_config.json`，只写当次服务的名称和 HTTP 地址。工作区仍由挂载和命令提供方处理。插件经描述符 4 核对 `mcp.ready` 的会话，写入成功才确认，写入失败或会话不符会拒绝本次打开。
 - 借用入口（`isolated-entry.mjs`）与普通入口一样经 `Turns` 处理 `session/prompt` 的上游终态错误：一行 `⚠ NOT_FOUND (code 404): …` 之类的终态块暂存、回执 `end_turn` 到时改作 JSON-RPC `-32603` 错误；客体里的会话记录读不到，所以不走会话记录兜底。1.24.0 起，agy 无状态码的网络报错句 `There was a network issue connecting to the server, please try again.`（去掉首尾空白后整段恰为这一句，可带 `⚠ `）同样改作这一轮的错误，是普通终态失败，不标 `service_unavailable`，Coda 不按 15、30、60 秒自动重试，也不让工作流长等待，立即交还错误；正文引用这句或带别的内容不算。普通入口同样识别这一句。
-- 借用入口在每个 `session/prompt` 的终答（无论 `result`、经 `Turns` 改写的错误还是 agy 原生错误）前，附一份脱敏的 `runtimeDiagnostics`：成功答复在 `result._meta.coda.runtimeDiagnostics`，错误答复在 `error.data._meta.coda.runtimeDiagnostics`，与 `failure` 同级，原有 `_meta` 和 `data` 字段原样保留；终答之前的 `session/update` 顺序不变。内容为 `{ v: 1, substrate: "nocturne" }` 加上可得的 `engine`（`hardware` 或 `software`）、`runnerVersion`（运行器 `version --json` 的 `version`，没有则取 `commit` 前 12 位，仅限 `[0-9A-Za-z._+-]{1,40}`）、`generation`（0 至 1000000 的整数）、`restored`（布尔），后三项来自运行器的 `running` 状态。运行器在 `version --json` 的 `features` 里声明 `net-stats` 时，终答前经描述符 4 发 `network.stats`（JSON-RPC 2.0，200 毫秒超时），按白名单只留 `scope: "generation"`、七个 0 至 1000000 的计数（`tcpLimit`、`dialTimeout`、`dialFailed`、`tcpReadError`、`tcpWriteError`、`tcpRestoreReset`、`dnsNameLimit`）和 `rxBytesBucket`、`txBytesBucket` 两个分桶（`0`、`<64KiB`、`64KiB-1MiB`、`1MiB-16MiB`、`16MiB-128MiB`、`>=128MiB`），任一字段不符整块不带；旧运行器、超时、失败都安静省略 `network`，不影响终答。整份序列化后超过 1024 字节先丢 `network`，仍超过则整块省略。旧中转和旧借用端不认这个字段，照常透传或忽略。
+- 借用入口在每个 `session/prompt` 的终答（无论 `result`、经 `Turns` 改写的错误还是 agy 原生错误）前，附一份脱敏的 `runtimeDiagnostics`：成功答复在 `result._meta.coda.runtimeDiagnostics`，错误答复在 `error.data._meta.coda.runtimeDiagnostics`，与 `failure` 同级，原有 `_meta` 和 `data` 字段原样保留；终答之前的 `session/update` 顺序不变。内容为 `{ v: 1, substrate: "nocturne" }`，可得时加 `runnerVersion`（运行器 `version --json` 的 `version`，没有则取 `commit` 前 12 位，仅限 `[0-9A-Za-z._+-]{1,40}`）。旧中转和旧借用端不认这个字段，照常透传或忽略。
 - 运行器经描述符 4 发起 `credential.read` 时，插件读取出借机的 agy 登录。虚拟令牌文件要求运行器支持 `credential-writeback`。agy 原地写入后，Nocturne 在最后一次关闭时经 `credential.commit` 提交。agy 续期时先在同一目录写临时文件再改名覆盖令牌，插件为此声明暂存前缀 `antigravity-oauth-token.tmp-`（1.22.4 起），Nocturne 把这类改名也转为 `credential.commit`，续期后的登录可以写回出借机；此前改名会被 Nocturne 以 `EXDEV` 拒绝，新令牌存不回去。插件按读取时绑定的来源重读并比较代次，再更新原钥匙串项（保留原包装）或原子替换文件。钥匙串更新与 agy 一样通过 `/usr/bin/security -i` 的标准输入执行，完整命令超过 4096 字节时拒绝写回。agy 不加锁，比较与写入之间仍可能有并发更新。Secret Service 写回和删除登录会被拒绝。冲突、超时或钥匙串拒绝等失败只向项目机报告一次，下一轮可继续。审计代次仅含来源和随机代号。描述、命令行和会话 HOME 不写入登录令牌。
-- `friend-runtime.mjs` 用同一运行器在临时目录探测模型目录，不挂项目、不存盘。复用探测结果前重新校验清单和两个可执行文件。插件把运行器的安装状态和凭据状态、发布状态及模型目录结果写入 `coda/agent-runtime@1`。失败短句可发布，详细诊断只留在出借机。
+- `friend-runtime.mjs` 用同一运行器在临时目录探测模型目录，不挂项目。复用探测结果前重新校验清单和两个可执行文件。插件把运行器的安装状态和凭据状态、发布状态及模型目录结果写入 `coda/agent-runtime@1`。失败短句可发布，详细诊断只留在出借机。
 
-### 空闲存盘与恢复
-
-`antigravity.idleSnapshot` 默认开启。agy 的 `session/prompt` 在一轮结束时才应答。双向静默且没有未答请求时，运行器询问 `idle.check`，插件确认空闲后，运行器才可对最近活动过的 TCP 连接申请存盘豁免。运行器负责暂停、盘点、加密存盘、代次、唤醒时重新核权和透明接续。不能恢复时走冷启动。
-
-关闭设置或旧版直连会话缺少可撤权的参与者绑定时，插件声明 `idleSnapshot: false`，运行器清理旧快照，既不恢复也不存盘，插件也只转发标准流、不旁听协议。快照可能包含 agy 内存中的登录信息。密钥和快照都保存在出借机的私有会话目录里，不防能读取同一用户文件的进程。撤权时插件请求 Core 停止会话，再删除整个目录。
-
-在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、保持长连接时存盘与跨连接接回。设置 `CODA_TEST_OLD_NOCTURNE_LEND` 为从 agent-layer（现 Nocturne）提交 `6ca095a` 用 `go build -ldflags "-X main.version=6ca095a" ./cmd/layer-lend` 构建的运行器绝对路径，运行 `node --test test/plugins/antigravity/friend-runtime.test.mjs` 可复现旧版拒绝：它仍回答旧的 `layer-lend-version@1`，在版本核对时被拒（「无法查询出借运行器版本」）；缺 `mcp-forward` 的拒绝由当前 schema 的样本覆盖。运行器内部用例见 nocturne 的 `lend/tests/`。
+在插件仓根目录运行 `node --test test/plugins/lend.test.mjs` 验证粘合层。设置 `LEND_E2E_RELEASE` 为平台包目录、`CODA_TEST_AGY` 为原版 agy 可执行文件绝对路径后，运行 `node --test --test-name-pattern Antigravity test/plugins/lend-e2e.test.mjs`。用例使用临时登录和离线模型，验证正式入口、项目读写和命令、虚拟取件、冷启动后接着用同一会话。运行器内部用例见 nocturne 的 `lend/tests/`。
 
 ## 普通会话的 MCP 回归测试
 

@@ -7,7 +7,6 @@
     "GODEBUG": "asyncpreemptoff=1"
   },
   "view": {
-    "directories": ["home/go", "third_party", "third_party/go", "third_party/go/gc"],
     "absent": [
       "/workspace/view/third_party/go/gc/src", "/workspace/view/home/go/src",
       "/usr/local/share/mime/globs2", "/usr/share/mime/globs2", "/etc/mime.types",

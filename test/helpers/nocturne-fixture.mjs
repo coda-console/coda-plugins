@@ -12,13 +12,11 @@ export function candidate({ path, sha256 }) {
   const binaries = Object.fromEntries(['nocturne', 'nocturne-lend'].map(name => [name, join(manifestDir, name)]));
   return { ...common, provider: 'nocturne', key: 'nocturne', id: 'external',
     spec: { implementation: 'nocturne', interface: 'lend@1', workspace: 'native-fs', isolation: 'vm', platform,
-      features: ['workspace', 'transparent-stdio', 'credentials', 'credential-writeback', 'idle-snapshot', 'mcp-forward'],
+      features: ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'mcp-forward', 'linux-native',
+        'exec-read', 'startup-files'],
       artifact: { manifest: basename(path), manifestSha256: sha256, version: 'test' } },
     resolved: { versionRoot: manifestDir, manifestDir, manifestPath, manifestSha256: sha256, binaries } };
 }
-
-// The trial mark in the record's features; the runner's `version` does not announce it.
-export const mirrored = item => ({ ...item, spec: { ...item.spec, features: [...item.spec.features, 'engine-mirror'] } });
 
 export function layerFixture(path, sha256) {
   return { CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp, candidate({ path, sha256 })]) };

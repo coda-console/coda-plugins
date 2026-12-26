@@ -1,5 +1,5 @@
 // The committed baseline of Claude's consistency check (consistency/baseline, made by consistency.test.mjs) and its mapping, without
-// HVF: every gap G1–G11 has an entry whose status is that of the differences attributed to it, the probes the catalog asks two turns
+// Nocturne: every gap G1–G11 has an entry whose status is that of the differences attributed to it, the probes the catalog asks two turns
 // of are two turns or not applicable with a reason, and resource tools' differences are G4's.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -177,16 +177,18 @@ test('G5 取自 mcp__coda__status 的实际调用结果：借用侧转发失败�
   assert.equal(run(failed, failed).g5.status, 'incomplete');
 });
 
-test('映射：跨轮探测是两轮，存盘恢复标为不适用并写明原因，用到的工具都是录到的工具声明里的', () => {
+test('映射：跨轮探测是两轮，用到的工具都是录到的工具声明里的', () => {
   const { probes } = read('mapping.json'), report = read('baseline/report.json');
   assert.equal(probes['cross-turn.background'].turns.length, 2);
-  assert.match(probes['persist.snapshot-restore'].unsupported, /transparent-stdio[\s\S]*--resume/);
-  // Each tool a step calls is declared by one side or the other (its declaration differs, so the report has it), but for the
-  // resource tools, which neither side declares and mcp.resources calls to show just that.
-  const declared = new Set(report.differences.filter(item => item.probe === 'declare.first-turn' && item.path.startsWith('/tools/'))
-    .map(item => item.path.split('/')[2]));
+  // Each tool a step calls is declared by one side or the other (the report has a declaration that differs, and both sides' tool
+  // order), but for the controller's, which a lent session no longer has, the resource tools, which neither side declares and
+  // mcp.resources calls to show just that, and the Coda tool ToolSearch loads first.
+  const first = report.differences.filter(item => item.probe === 'declare.first-turn');
+  const declared = new Set([...first.filter(item => item.path === '/toolOrder').flatMap(item => [...item.local, ...item.borrowed]),
+    ...first.filter(item => item.path.startsWith('/tools/')).map(item => item.path.split('/')[2])]);
   const called = new Set(Object.values(probes).flatMap(entry => [entry.steps ?? [], ...entry.turns ?? []].flat(2)).map(call => call.name));
-  assert.deepEqual([...called].filter(name => !declared.has(name)).sort(), ['ListMcpResourcesTool', 'ReadMcpResourceTool']);
+  assert.deepEqual([...called].filter(name => !declared.has(name)).sort(), ['ListMcpResourcesTool', 'ReadMcpResourceTool',
+    'mcp__coda__status', 'mcp__controller__workspace__bash', 'mcp__controller__workspace__read_file', 'mcp__controller__workspace__write_file']);
 });
 
 test('归属：资源类工具的声明或调用结果一侧不同，归 G4，G4 观察到差异', () => {

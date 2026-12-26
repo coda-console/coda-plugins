@@ -14,8 +14,8 @@
 // `loopback.nocturne.test`, as layer.mjs maps it); Coda's session instructions made by the backend's own code for each side and given
 // as the backend gives them (ACP `systemPrompt`, which both entries declare). Each side runs twice and must normalize the same; the
 // report of the two is held to the committed baseline (consistency/baseline) by the ratchet (../consistency.mjs `check`).
-// CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report. Skipped, saying what is missing, without HVF, the Nocturne
-// release, CODA_TEST_NOCTURNE, the backend or the plugin's installed SDK CLI.
+// CODA_TEST_CONSISTENCY_OUT: a directory for the recordings and the report. Skipped, saying what is missing, without Apple silicon and macOS 26
+// or newer, the Nocturne release, CODA_TEST_NOCTURNE, the backend or the plugin's installed SDK CLI.
 import { layerFixture } from '../../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -77,8 +77,8 @@ const saved = async config => (await readdir(join(config, 'projects'), { recursi
 // suffix within it, so that the paths do not change with the temporary directory.
 const encoded = path => path.replace(/[^a-zA-Z0-9]/g, '-');
 // The IDs of this run's background commands, as the side's `ephemeral`: Claude Code's own (`tasks/<id>.output` under its temporary
-// directory, by the session's cwd and ID), the controller's (`cmd_<16 hex>`, under the project machine's command state).
-const tasks = async (checkout, sessionId) => (await readdir(join('/tmp', `claude-${process.getuid()}`, encoded(checkout),
+// directory `base` — the guest's is in the lent session's private HOME — by the session's cwd and ID), the controller's (`cmd_<16 hex>`, under the project machine's command state).
+const tasks = async (base, checkout, sessionId) => (await readdir(join(base, `claude-${process.getuid()}`, encoded(checkout),
   sessionId, 'tasks')).catch(() => [])).map(name => name.replace(/\.output$/, ''));
 const commands = async scratch => (await readdir(join(scratch, 'commands'), { recursive: true }).catch(() => []))
   .map(path => basename(path)).filter(name => /^cmd_[0-9a-f]{16}$/.test(name));
@@ -117,7 +117,7 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
         async close() {
           await session.connection().close();
           endLoop(scratch);
-          ephemeral.push(...await saved(env.CLAUDE_CONFIG_DIR), ...await tasks(machine.checkout, session.sessionId));
+          ephemeral.push(...await saved(env.CLAUDE_CONFIG_DIR), ...await tasks('/tmp', machine.checkout, session.sessionId));
         } });
     },
   };
@@ -150,7 +150,8 @@ test('一致性体检：Claude 本机运行与经 nocturne-lend 借用，两侧�
       return warmed({ vars: { root: machine.checkout, home: scratch }, roots: [scratch, lender], ephemeral,
         ...settle({ turn: name => session.turn(name), end: disconnect, async cleanup() {
           endLoop(scratch);
-          ephemeral.push(...await saved(join(directory, 'claude-private/home/.claude')), ...await commands(scratch));
+          ephemeral.push(...await saved(join(directory, 'claude-private/home/.claude')), ...await commands(scratch),
+            ...await tasks(join(directory, 'claude-private/home/.tmp'), machine.checkout, session.sessionId));
         } }) });
     },
   };

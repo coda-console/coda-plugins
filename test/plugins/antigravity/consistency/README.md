@@ -12,7 +12,7 @@
 用例：
 
 - [`../consistency.test.mjs`](../consistency.test.mjs)：离线档。两侧都走插件的真实入口，各跑两次，断言同侧两次规范化后无差异、报告覆盖 G1–G11、没有未跑完的探测，最后过棘轮。
-- [`../consistency-baseline.test.mjs`](../consistency-baseline.test.mjs)：不需要 HVF，检查基线的完整性和棘轮本身。
+- [`../consistency-baseline.test.mjs`](../consistency-baseline.test.mjs)：不需要 Nocturne，检查基线的完整性和棘轮本身。
 - 共用部分（缺什么就跳过、两侧的会话与项目机、跑两次加比对、归属、补充说明、棘轮、基线完整性）在 [`test/plugins/consistency.mjs`](../../consistency.mjs)，与 Claude 的体检（[`test/plugins/claude/consistency/`](../../claude/consistency/README.md)）共用。
 
 ## 两侧怎么跑
@@ -44,17 +44,15 @@
 
 ## 运行
 
-资源长会话体检与 Claude 共用 `../../lend-resource-probes.mjs`，由 `test/plugins/lend-resource.test.mjs` 串行驱动。它跨 301 轮累计执行 301 次命令，轮间等待并恢复空闲快照，检查资源错误、峰值余量、`nocturne verify`，并只报告非 shell 规则命中的 `remote-spawn`。设置 `LEND_E2E_OLD_RELEASE` 可运行旧制品的回归失败检查。
-
 ```sh
-LEND_E2E_RELEASE=<Nocturne b67a928 或更新的正式包目录> CODA_TEST_NOCTURNE=<nocturne 检出> \
+LEND_E2E_RELEASE=<@coda-console/nocturne-darwin-arm64 3.0.0 的包目录> CODA_TEST_NOCTURNE=<nocturne 检出> \
 CODA_TEST_CODA_BACKEND=<coda 的 backend 目录，已装依赖> CODA_TEST_AGY=<agy 1.6.1 可执行文件路径> \
 CODA_TEST_CONSISTENCY_OUT=<输出目录> node --test test/plugins/antigravity/consistency.test.mjs
 ```
 
-当前基线用 agy 1.6.1 和 Nocturne b67a928 录制，版本以 [`baseline/report.md`](baseline/report.md) 开头的元数据为准。更换 agy 版本时要[重录基线](#更新基线)，否则棘轮会拦下版本变化带来的新增「待修」。
+当前基线用 agy 1.6.1 和 Nocturne 3.0.0 录制，版本以 [`baseline/report.md`](baseline/report.md) 开头的元数据为准。更换 agy 版本时要[重录基线](#更新基线)，否则棘轮会拦下版本变化带来的新增「待修」。
 
-缺 HVF（非 Apple Silicon）、`LEND_E2E_RELEASE`、`CODA_TEST_NOCTURNE`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。
+缺 Apple 芯片与 macOS 26 以上、`LEND_E2E_RELEASE`、`CODA_TEST_NOCTURNE`、`CODA_TEST_CODA_BACKEND` 或 agy（默认 `~/.local/bin/agy`）时整例跳过，并写明缺什么。
 
 ## G1–G11 的状态
 

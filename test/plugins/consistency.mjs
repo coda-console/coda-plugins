@@ -15,11 +15,11 @@ import { backendProject } from './lend-backend.mjs';
 
 export const GAPS = Array.from({ length: 11 }, (_, i) => `G${i + 1}`);
 
-// What a run of the check lacks here, as the other lend E2E tests skip: Apple Silicon (HVF), the Nocturne release, the nocturne
-// checkout, the backend sources, the agent's own program.
+// What a run of the check lacks here, as the other lend E2E tests skip: Apple silicon with macOS 26 or newer, the Nocturne release,
+// the nocturne checkout, the backend sources, the agent's own program.
 export function missing(program) {
   return [
-    (process.platform !== 'darwin' || process.arch !== 'arm64') && 'Apple Silicon（HVF）',
+    (process.platform !== 'darwin' || process.arch !== 'arm64') && 'Apple 芯片、macOS 26 以上',
     !process.env.LEND_E2E_RELEASE && 'LEND_E2E_RELEASE（Nocturne 发布目录）',
     !process.env.CODA_TEST_NOCTURNE && 'CODA_TEST_NOCTURNE（nocturne 检出的根目录）',
     !process.env.CODA_TEST_CODA_BACKEND && 'CODA_TEST_CODA_BACKEND（Coda 的 backend 目录）',
@@ -343,14 +343,13 @@ export const borrowedInstructions = (kit, checkout, skillsDir) => async hello =>
 
 // A session opened as the backend opens one (adapters/acp.mjs): Coda's instructions as `systemPrompt` to an agent that declares
 // it, else ahead of the first prompt only. `connect()` starts this side's entry, `init()` the params of its initialize and
-// `open(method, params)` those of opening the session as this side sends them; `around(run)` a turn. `reopen()` connects again and
-// loads the session, as Coda does after the project machine dropped an idle connection. An open that fails closes its connection
-// (and what the entry started) before the error goes on; `opened(session)` is the rest of opening, as the local side's mode.
+// `open(method, params)` those of opening the session as this side sends them; `around(run)` a turn. An open that fails closes its
+// connection (and what the entry started) before the error goes on; `opened(session)` is the rest of opening, as the local side's mode.
 const closing = async (connection, work) => {
   try { return await work(); } catch (error) { await connection.close(); throw error; }
 };
 export async function converse(kit, connect, init, open, instructions, around = run => run(), opened = async () => {}) {
-  let connection = connect();
+  const connection = connect();
   const { sessionId, given, text } = await closing(connection, async () => {
     const hello = await connection.ask('initialize', init());
     const text = await instructions(hello);
@@ -368,13 +367,6 @@ export async function converse(kit, connect, init, open, instructions, around = 
       if (pending) { prompt.unshift(kit.instructionsBlock(pending)); pending = null; }
       const { stopReason } = await around(() => connection.ask('session/prompt', { sessionId, prompt }));
       assert.equal(stopReason, 'end_turn', connection.log());
-    },
-    async reopen() {
-      connection = connect();
-      await closing(connection, async () => {
-        await connection.ask('initialize', init());
-        await connection.ask('session/load', open('session/load', { ...given, sessionId }));
-      });
     },
   };
 }

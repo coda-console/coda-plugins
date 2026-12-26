@@ -1,5 +1,5 @@
 // The committed baseline of Antigravity's consistency check (consistency/baseline, made by consistency.test.mjs) and what it is
-// made and held to with, without HVF: every gap G1–G11 has an entry whose status is that of the differences attributed to it, an
+// made and held to with, without Nocturne: every gap G1–G11 has an entry whose status is that of the differences attributed to it, an
 // uncovered one says why, and the ratchet lets only fewer 「待修」 by.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -116,7 +116,7 @@ test('归属：资源类工具的声明或调用结果一侧不同，归 G4，G4
 
 test('收尾：一轮失败（如 session/load 被拒）后入口非零退出，收尾照样跑完，抛出的是这一轮自己的错误', async () => {
   // As nocturne's record() runs a side: its turns, then close() in a finally.
-  const record = async side => { try { await side.turn('persist.snapshot-restore/2', { probe: 'persist.snapshot-restore', index: 1 }); } finally { await side.close(); } };
+  const record = async side => { try { await side.turn('cross-turn.background/2', { probe: 'cross-turn.background', index: 1 }); } finally { await side.close(); } };
   const refused = new Error('session/load: {"code":-32603,"message":"load refused"}');
   const exit = () => assert.equal(1, 0, '入口以非零退出码结束');
   const cleaned = [];

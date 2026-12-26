@@ -29,7 +29,7 @@ import { backendProject, latencies, markerCommand } from './lend-backend.mjs';
 import { fakeProject } from './antigravity/fake-project-files.mjs';
 
 const release = process.env.LEND_E2E_RELEASE;
-const options = { skip: !release && '需要 LEND_E2E_RELEASE 指向 HVF 发布目录', timeout: 60000 };
+const options = { skip: !release && '需要 LEND_E2E_RELEASE 指向 Nocturne 发布目录（Apple 芯片、macOS 26 以上）', timeout: 60000 };
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGNgZGJmYWVj5+BkgLMAAyAAW0bHO2sAAAAASUVORK5CYII=';
 const linux = { machineName: '构建机', platform: 'linux', osVersion: 'Ubuntu 24.04', loginShell: '/bin/bash', root: '/home/u/repo' };
@@ -228,7 +228,7 @@ test('Antigravity saves HTTPS refreshes with both retained and rotated refresh t
   }
 });
 
-// Run the same private app-server requests without HVF. A model 401 makes the native
+// Run the same private app-server requests without Nocturne. A model 401 makes the native
 // guest ask the host to renew the login it was handed.
 async function borrowed(t, mode, rejection) {
   const root = await mkdtemp(join(tmpdir(), 'codex-lend-'));
@@ -569,14 +569,15 @@ async function gemini(t, f, calls, options = {}) {
     bodies.push(body);
     const parts = body.contents?.at(-1)?.parts ?? [];
     results.push(...parts.filter(p => p.functionResponse).map(p => p.functionResponse.response));
-    const call = calls.length && calls.shift();
+    // Only the requests declaring tools are the agent's turns: the session's title is asked beside the first one.
+    const call = body.tools && calls.shift();
     const reply = call ? { functionCall: call } : { text: 'OFFLINE' };
     const answer = { candidates: [{ content: { role: 'model', parts: [reply] }, finishReason: 'STOP', index: 0 }],
       usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }, modelVersion: 'fake' };
     const url = new URL(req.url, 'http://fake');
     if (url.searchParams.get('alt') === 'sse') return res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: ' + JSON.stringify(answer) + '\r\n\r\n');
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(url.pathname.endsWith('streamGenerateContent') ? [answer] : answer));
-  }, f.root);
+  });
   return { connect: await agy(f, proxy, true, options), proxy, bodies, results };
 }
 
@@ -648,7 +649,7 @@ for (const whole of [true, false]) for (const rtt of latencies) test(`Antigravit
   assert.equal(whole ? scopes.includes('project-root') : scopes.length === 0, true);
 });
 
-test('Antigravity calls the project Coda agents tool before and after idle restore', options, async t => {
+test('Antigravity calls the project Coda agents tool', options, async t => {
   const f = await fixture(t, undefined, { coda: true });
   const { project } = f;
   const calls = [];
@@ -656,32 +657,23 @@ test('Antigravity calls the project Coda agents tool before and after idle resto
   const app = connect();
   await app.ask('initialize', project.handshake('initialize', { protocolVersion: 1, clientCapabilities: {} }));
   const { sessionId } = await app.ask('session/new', project.handshake('session/new', {}));
-  async function prompt(turn) {
-    const call = { name: 'call_mcp_tool', args: { ServerName: 'coda', ToolName: 'agents', Arguments: {} } };
-    calls.push(call);
-    project.setTurn(turn);
-    const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'List agents ' + turn }] });
-    project.setTurn(null);
-    assert.equal(reply.stopReason, 'end_turn', app.log());
-    assert.equal(results.length, 1, app.log());
-    const { output } = results.shift();
-    t.diagnostic(JSON.stringify({ functionCall: call }) + ' ' + output.slice(-145));
-    assert.ok(output.includes(project.projectId), output);
-  }
-  await prompt('first');
+  const call = { name: 'call_mcp_tool', args: { ServerName: 'coda', ToolName: 'agents', Arguments: {} } };
+  calls.push(call);
+  project.setTurn('agents');
+  const reply = await app.ask('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'List agents' }] });
+  project.setTurn(null);
+  assert.equal(reply.stopReason, 'end_turn', app.log());
+  assert.equal(results.length, 1, app.log());
+  const [{ output }] = results;
+  t.diagnostic(JSON.stringify({ functionCall: call }) + ' ' + output.slice(-145));
+  assert.ok(output.includes(project.projectId), output);
   assert.ok(bodies.some(body => body.tools?.some(tool => tool.functionDeclarations?.some(fn => fn.name === 'call_mcp_tool'))));
   assert.deepEqual(JSON.parse(await readFile(join(f.directory, 'home/.gemini/config/mcp_config.json'))),
     { mcpServers: { coda: { url: 'http://mcp.lend.nocturne.test/coda' } } });
-  const snapshot = join(f.directory, 'snapshots/saved.json');
-  await t.waitFor(() => assert.ok(existsSync(snapshot), app.log()), { timeout: 10000 });
-  const saved = JSON.parse(await readFile(snapshot));
-  await prompt('second');
   await app.close();
-  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
-  assert.ok(audit.includes('"op":"restore"'));
 });
 
-for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, parks a live connection and resumes without restart (${environment?.platform ?? 'legacy'})`, options, async t => {
+for (const environment of [linux, undefined]) test(`Antigravity isolated command runs project tools, loads the same session after a cold start (${environment?.platform ?? 'legacy'})`, options, async t => {
   const cwd = environment?.root ?? '/workspace/view/ws';
   const Path = cwd + '/note.txt';
   const calls = [{ name: 'read_file', args: { Path } },
@@ -708,9 +700,7 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   const command = f.project.spawned.find(proc => proc.argv.includes('echo project-ok'));
   assert.equal(command.cwd, '');
   if (environment) assert.equal(command.path, environment.loginShell);
-  await t.waitFor(() => assert.match(first.log(), /tcp-recent waived [1-9]/), { timeout: 10000 });
   await first.close();
-  const saved = JSON.parse(await readFile(join(f.directory, 'snapshots/saved.json')));
   const second = connect();
   assert.deepEqual(await second.ask('initialize', init), hello);
   await second.ask('session/load', { ...session, sessionId });
@@ -718,21 +708,17 @@ for (const environment of [linux, undefined]) test(`Antigravity isolated command
   await prompt(second, 'second round');
   checkInstructions(t, bodies.slice(start).map(body => body.systemInstruction), environment);
   await second.close();
-  const audit = await readFile(join(f.directory, 'nocturne', saved.session, 'state/audit.jsonl'), 'utf8');
-  assert.ok(audit.includes('"op":"restore"'));
   const transcript = await readFile(join(f.directory, 'home/.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs/transcript.jsonl'), 'utf8');
   assert.match(transcript, /second round/);
   assert.ok(second.frames.some(frame => frame.params?.update?.content?.text === 'OFFLINE'));
-  assert.doesNotMatch(transcript + JSON.stringify([bodies, first.frames, second.frames]), /server[ _-]restart|turn_aborted|服务重启/i);
 });
 
 async function agy(f, proxy, gemini, { requestProjectRoot = false } = {}) {
-  const profile = join(f.root, 'profile.json'), login = join(f.root, 'token'), tlsRoots = join(f.root, 'ca.pem');
-  if (!gemini) await writeFile(tlsRoots, '');
+  const profile = join(f.root, 'profile.json'), login = join(f.root, 'token');
   await writeFile(login, JSON.stringify({ auth_method: 'consumer', token: { access_token: randomUUID(), expiry: '2099-01-01T00:00:00Z' } }));
   await writeFile(profile, JSON.stringify(gemini ? { settings: { modelProvider: 'gemini' },
-    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'https://model.nocturne.test:8080/gemini' },
-    network: { tcpDefault: 'deny', tlsRoots, tcp: { 'model.nocturne.test:8080': proxy } } } : { network: { tcpDefault: 'deny', tlsRoots,
+    env: { GEMINI_API_KEY: 'fake-' + randomUUID(), GOOGLE_GEMINI_BASE_URL: 'http://model.nocturne.test:8080/gemini' },
+    network: { tcpDefault: 'deny', tcp: { 'model.nocturne.test:8080': proxy } } } : { network: { tcpDefault: 'deny',
       tcp: Object.fromEntries(['daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com', 'oauth2.googleapis.com',
         'www.googleapis.com', 'lh3.googleusercontent.com'].map(host => [host + ':443', proxy])) } }));
   return (overrides = {}) => f.start('antigravity', { CODA_TOOLS: JSON.stringify({ agy: process.env.CODA_TEST_AGY }),

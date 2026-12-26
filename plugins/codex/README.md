@@ -41,13 +41,13 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。这条测试路上，`coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`）；现为试用，正式 Nocturne 插件不发这个标记。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
+Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。在 Mac 上经 Nocturne 出借需要 Apple 芯片和 macOS 26 以上。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
 出借描述的 `startupFiles` 列出 Codex 启动时要找的工作区路径：`.git`、`.git/HEAD`、`.codex`、`.codex/config.toml`、`.codex/hooks.json`、`.codex/rules`、`.codex/agents`、`.codex/skills`、`.agents/skills`。运行器据此在客体启动前一次预热。只有 `version --json` 的 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到，发给旧运行器前会去掉，不写进 `requires`。借用配置的 `project_doc_max_bytes` 为 0，CLI 不找 `AGENTS.md`，清单里也不列。清单按锁定的 CLI 0.177.3 实测，升级 CLI 时要重新核对。
 
 Nocturne 测试路和 `app-sealed` 共用借用会话策略。启动和打开线程时都关闭账号插件、apps、MCP apps、内置 skills、记忆、图片生成、多代理、code mode 和启动更新检查。Nocturne 通过 `codex debug models --bundled` 读取锁定 CLI 的内置模型，写入私有 HOME 的 `.codex/model-catalog.json`，用 `model_catalog_json` 指向它，不联网拉取目录。Nocturne 保留原生 shell、补丁和图片读取，审批由 ACP 模式决定。仅 sealed 禁用这些原生工具、固定只读且不请求审批。
 
-测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Nocturne 负责隔离。测试路不申请 `idle-snapshot`，不传 `idleSnapshot`，也不确认空闲。运行器让 Nocturne 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
+测试入口在 `initialize` 的 `agentCapabilities._meta.coda.workspaceAccess` 声明 `provider-mount`，新建、加载、恢复和列出会话都使用运行器报告的实际挂载根，无法对齐时回退到 `/workspace/view/ws`。有项目机环境信息时，开发者指令追加机器、系统、shell 和对齐后的工作区路径。原生文件和命令经挂载与项目机交互，不挂反向 MCP 文件工具。审批沿用所选模式，Nocturne 负责隔离。运行器让 Nocturne 自成进程组，收到停止通知或输入断开时关闭客体输入并回收进程。出借端回收后，下一轮冷启动 codex-acp 和 app-server。`session/load` 和 `session/resume` 沿用原线程 ID，通过 `thread/resume` 从私有 HOME 的 Codex 会话记录接续对话，不插入额外消息。
 
 Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置使用本机多账号、托管中心本机或托管消费者的所选账号。未启用多账号和托管时，沿用本机 Codex 登录（文件、钥匙串或 API key）。读账号、开始或恢复线程、开始新一轮时重新检查选择。切换在下一轮生效，进行中的刷新仍绑定原账号。账号已删除或不可用时报告原因，托管消费者不会回退到本机登录。
 
@@ -55,9 +55,9 @@ Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置
 
 未选账号、托管机不可达或拒绝请求时显示具体原因。服务端明确拒绝刷新时显示 `refresh_token_reused`、`refresh_token_expired` 或 `refresh_token_invalidated` 等分类并提示在出借机重新登录。通用 `-32000` 显示「出借的 Codex 认证失败」并保留原始信息。
 
-安装锁定依赖后，在仓库根目录运行 `node --test --test-name-pattern Codex test/plugins/lend.test.mjs test/plugins/lend-e2e.test.mjs`，用临时插件状态目录、假托管中心和本地 HTTPS 服务验证签入、刷新和账号切换。要同时跑 HVF 用例，设置 `CODA_CODEX_TEST_LEND=1` 和 `LEND_E2E_RELEASE`（指向平台包发布目录）。用例用 `CODA_CODEX_TEST_MODEL` 和 `CODA_CODEX_TEST_TLS_ROOTS` 指定本地模型与 OAuth 服务及临时根证书，只使用测试登录。
+安装锁定依赖后，在仓库根目录运行 `node --test --test-name-pattern Codex test/plugins/lend.test.mjs test/plugins/lend-e2e.test.mjs`，用临时插件状态目录、假托管中心和本地 HTTPS 服务验证签入、刷新和账号切换。要同时跑 Nocturne 用例，设置 `CODA_CODEX_TEST_LEND=1` 和 `LEND_E2E_RELEASE`（指向平台包发布目录）。用例用 `CODA_CODEX_TEST_MODEL` 和 `CODA_CODEX_TEST_TLS_ROOTS` 指定本地模型与 OAuth 服务及临时根证书，根证书写进客体私有 HOME，由 `SSL_CERT_FILE` 指过去。只使用测试登录。
 
-测试适配器按这次实测设置堆额度 64 MiB、线程栈与局部存储总额度 128 MiB、累计工作线程上限 256 和 `RUST_MIN_STACK=524288`。出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
+出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 
 宿主下限以 `package.json` 的 `engines.coda` 为准（当前 96）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
 

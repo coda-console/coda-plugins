@@ -1,4 +1,4 @@
-import { candidate, layerFixture, mcp, mirrored } from '../helpers/nocturne-fixture.mjs';
+import { candidate, layerFixture, mcp } from '../helpers/nocturne-fixture.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
-import { antigravityAdapter, layerConfig } from '../../plugins/antigravity/agent/lend-adapter.mjs';
+import { antigravityAdapter } from '../../plugins/antigravity/agent/lend-adapter.mjs';
 import policy from '../../plugins/antigravity/agent/layer-policy.json' with { type: 'json' };
 import { replaceCredentialFile } from '../../plugins/antigravity/agent/lend-file.mjs';
 import { compatibility, locate, readBinding, reasons, runLend, selectLayer, takeCandidates } from '../../plugins/antigravity/agent/lend.mjs';
@@ -23,9 +23,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const source = '/opt/test/agy', modelProxy = '127.0.0.1:8443';
 const agy = () => antigravityAdapter({ source, storage: { platform: 'test' } });
 const ready = { notify: 'readiness', params: { installed: true, credentials: 'ready' } };
-const running = { notify: 'state', params: { phase: 'running', session: 'test', engine: 'hardware', restored: true, pid: 123 } };
-const idle = { ask: 'idle.check', params: { quietMs: 5, pending: 0 } };
-const quiet = { wait: 30 };
+const running = { notify: 'state', params: { phase: 'running', session: 'test', pid: 123 } };
 const credential = (id, version = 'v1') => ({ ask: 'credential.read', params: { id, version } });
 const readJSON = async path => JSON.parse(await readFile(path));
 const startupFiles = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.codeium.yaml', '.mcp.json', '.git', '.gitignore', '.gemini/settings.json'];
@@ -84,11 +82,11 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
   assert.deepEqual(f.states, [running.params, exited]);
   assert.deepEqual(f.reports, [{ installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'probing' } }]);
   assert.deepEqual(await f.descriptor(), {
-    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'idle-snapshot', 'mcp-forward', 'credential-writeback'], idleSnapshot: true,
+    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', 'workspace', 'mcp-forward', 'credential-writeback'],
     harness: { source, executable: '/workspace/view/bin/agy', argv: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
       env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GODEBUG: 'asyncpreemptoff=1' } },
     home: { directories: ['.gemini/config', '.gemini/antigravity-cli'], files: { '.gemini/antigravity-cli/settings.json': '{"disableTelemetry":true}' } },
-    view: { directories: ['home/go', 'third_party', 'third_party/go', 'third_party/go/gc'], absent: policy.view.absent },
+    view: { absent: policy.view.absent },
     exec: { rules: [{ path: '/usr/bin/security', action: 'refuse', errno: 'EAGAIN' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG', 'PAGER', 'GIT_PAGER'] } },
     network: { tcpDefault: 'direct', tcp: { 'daily-cloudcode-pa.googleapis.com:443': modelProxy,
@@ -100,10 +98,10 @@ test('agy sends only Darwin application policy on fd 3, serves its declared gran
 });
 
 test('the startup files go only to a runner with startup-files, the description otherwise as it is', async t => {
-  // macOS's Nocturne 2.2.0 has none, and refuses a description with a field it does not know.
-  const older = ['workspace', 'transparent-stdio', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'];
+  // An older runner has none, and refuses a description with a field it does not know.
+  const older = ['workspace', 'transparent-stdio', 'credentials', 'mcp-forward', 'credential-writeback'];
   const claude = claudeDescriptor({ command: '/sdk/claude', args: [], env: { ANTHROPIC_API_KEY: 'sk-ant-fake' } }, '/home', { linux: false, sha256: 'a'.repeat(64) });
-  for (const [run, adapter] of [[runLend, agy()], [runClaude, { descriptor: claude, idle: () => false }]]) {
+  for (const [run, adapter] of [[runLend, agy()], [runClaude, { descriptor: claude }]]) {
     const { startupFiles: named, ...plain } = adapter.descriptor;
     assert.ok(named.length);
     for (const [features, expected] of [[[...older, 'startup-files'], adapter.descriptor], [older, plain]]) {
@@ -127,23 +125,19 @@ test('the runner is given this user\'s XDG_RUNTIME_DIR where there is one', asyn
   }
 });
 
-test('Antigravity replaces MCP configuration per generation and rejects stale confirmations', async t => {
-  const state = (generation, mcpServers) => ({ notify: 'state', params: { ...running.params, generation, mcpServers } });
-  const confirm = (generation, session = 'test') => ({ ask: 'mcp.ready', params: { session, generation } });
-  const f = await release(t, [
-    state(1, [{ name: 'old', url: 'http://old' }]), confirm(1),
-    state(2, []), confirm(1), confirm(2, 'other'), confirm(2),
-  ]);
+test('Antigravity replaces MCP configuration with each state and rejects another session\'s confirmation', async t => {
+  const state = mcpServers => ({ notify: 'state', params: { ...running.params, mcpServers } });
+  const confirm = (session = 'test') => ({ ask: 'mcp.ready', params: { session } });
+  const f = await release(t, [state([{ name: 'old', url: 'http://old' }]), confirm(), state([]), confirm('other'), confirm()]);
   const config = join(f.directory, 'home/.gemini/config');
   await mkdir(config, { recursive: true });
   assert.equal((await runLend(agy(), f.launch)).code, 0);
-  const stale = { code: -32603, message: 'MCP 配置代次不符' };
-  assert.deepEqual(await f.results(), [{}, stale, stale, {}]);
+  assert.deepEqual(await f.results(), [{}, { code: -32603, message: 'MCP 配置的会话不符' }, {}]);
   assert.deepEqual(await readJSON(join(config, 'mcp_config.json')), { mcpServers: {} });
 });
 
 test('Antigravity fails mcp.ready if the guest configuration cannot be written', async t => {
-  const params = { session: 'test', generation: 1 };
+  const params = { session: 'test' };
   const f = await release(t, [{ notify: 'state', params: { ...running.params, ...params, mcpServers: [] } },
     { ask: 'mcp.ready', params }]);
   await mkdir(join(f.directory, 'home/.gemini/config/mcp_config.json'), { recursive: true });
@@ -153,9 +147,6 @@ test('Antigravity fails mcp.ready if the guest configuration cannot be written',
 
 const workspaceHint = '原生文件工具只能访问工作区。读取工作区外的文件请用 cat、head 等命令。';
 const wholeHint = '原生文件工具可访问项目机上的任意路径。';
-const supported = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback', 'project-root',
-  'startup-files'] } };
-
 test('project instructions omit absent environments and describe the actual file scope', async () => {
   for (const plugin of ['antigravity', 'claude', 'codex']) {
     const { projectInstructions } = await import(`../../plugins/${plugin}/agent/lend.mjs`);
@@ -180,11 +171,11 @@ function isolated(f, env = {}) {
 
 for (const [name, options, reason = '出借运行器与插件版本不匹配'] of [
   ['failed version query', { versionError: true }, '无法查询出借运行器版本'],
-  ['other protocol', { version: { ...supported.version, protocols: ['lend@2'] } }],
-  ['wrong schema', { version: { ...supported.version, schema: 'nocturne-lend-version@2' } }, '无法查询出借运行器版本'],
+  ['other protocol', { version: { protocols: ['lend@2'] } }],
+  ['wrong schema', { version: { schema: 'nocturne-lend-version@2' } }, '无法查询出借运行器版本'],
   ['invalid features', { version: { features: 'project-root' } }, '无法查询出借运行器版本'],
-  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'credential-writeback'] } }, '出借端 Nocturne 缺少 mcp-forward'],
-  ['missing required feature', { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'project-root'] } }, '出借端 Nocturne 缺少 mcp-forward、credential-writeback'],
+  ['missing mcp-forward', { version: { features: ['workspace', 'credentials', 'credential-writeback'] } }, '出借端 Nocturne 缺少 mcp-forward'],
+  ['missing required feature', { version: { features: ['workspace', 'credentials', 'project-root'] } }, '出借端 Nocturne 缺少 mcp-forward、credential-writeback'],
 ]) test(`Antigravity refuses to start for ${name} even when requesting project-root`, async t => {
   const f = await release(t, [running], options);
   const entry = isolated(f);
@@ -194,14 +185,14 @@ for (const [name, options, reason = '出借运行器与插件版本不匹配'] o
   await assert.rejects(f.descriptor(), { code: 'ENOENT' });
 });
 
-// Before 2.7.0's startup-files, and without project-root.
-const oldRunner = { version: { features: ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'] } };
+// Without startup-files and project-root.
+const oldRunner = { version: { features: ['workspace', 'credentials', 'mcp-forward', 'credential-writeback'] } };
 
 for (const [name, options, env, omitted = []] of [
   ['old runner', oldRunner, {}, ['startupFiles', 'projectRoot']],
-  ['packaged', supported, { CODA_AGENT_POLICY: 'packaged' }],
-  ['sealed', supported, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
-  ['offline profile', supported, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
+  ['packaged', {}, { CODA_AGENT_POLICY: 'packaged' }],
+  ['sealed', {}, { CODA_ANTIGRAVITY_TEST_LOGIN: '/test/no-login' }],
+  ['offline profile', {}, { CODA_ANTIGRAVITY_TEST_PROFILE: 'plugins/antigravity/agent/layer-policy.json' }],
 ]) test(`Antigravity keeps the original descriptor for ${name}`, async t => {
   const f = await release(t, [running], options);
   const entry = isolated(f, env);
@@ -216,7 +207,7 @@ for (const [name, options, env, omitted = []] of [
 });
 
 test('Antigravity catalog never asks for project files', async t => {
-  const f = await release(t, [running], supported);
+  const f = await release(t, [running]);
   const adapter = antigravityAdapter({ source, catalog: true, requestProjectRoot: true });
   assert.equal((await runLend(adapter, f.launch)).code, 0);
   const descriptor = await f.descriptor();
@@ -226,7 +217,7 @@ test('Antigravity catalog never asks for project files', async t => {
 
 for (const fileScope of ['project-root', undefined]) test(`Antigravity requests project-root but tells new, load and resume the actual scope (${fileScope ?? 'workspace'})`, async t => {
   const projectEnvironment = { aligned: true, root: '/home/u/repo', shell: '/bin/bash', machineName: '构建机', fileScope };
-  const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }], supported);
+  const f = await release(t, [ready, { notify: 'state', params: { ...running.params, projectEnvironment } }, { echo: true }]);
   const entry = isolated(f);
   const methods = ['session/new', 'session/load', 'session/resume'];
   const params = { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'Coda' }] },
@@ -246,16 +237,15 @@ for (const fileScope of ['project-root', undefined]) test(`Antigravity requests 
   }
 });
 
-test('Codex requires explicit test opt-in, uses ephemeral auth without file credentials and declines idle checks', async t => {
+test('Codex requires explicit test opt-in and uses ephemeral auth without file credentials', async t => {
   t.mock.property(process, 'env', {});
   assert.throws(() => codexAdapter(), /仅供测试/);
-  const f = await release(t, [ready, running, idle], { version: { features: ['workspace'] } });
+  const f = await release(t, [ready, running], { version: { features: ['workspace'] } });
   process.env.CODA_CODEX_TEST_LEND = '1';
   process.env.CODEX_HOME = f.directory;
   const adapter = codexAdapter({ source: '/opt/test/codex', modelProxy });
   const result = await runCodex(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ idle: false }]);
   const config = packagedConfig('/workspace/view/home/.codex/model-catalog.json');
   for (const name of ['approval_policy', 'sandbox_mode', 'include_permissions_instructions']) delete config[name];
   config.cli_auth_credentials_store = 'ephemeral';
@@ -263,12 +253,10 @@ test('Codex requires explicit test opt-in, uses ephemeral auth without file cred
   delete config.features.view_image;
   assert.deepEqual(await f.descriptor(), {
     schema: 'lend@1', name: 'Codex', requires: ['workspace'],
-    limits: { heapMiB: 64, threadMiB: 128, maxThreads: 256 },
     harness: { source: '/opt/test/codex', argv: ['app-server', ...cliArgs(config)],
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
-      env: { RUST_MIN_STACK: '524288', CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', TMPDIR: '/workspace/view/home/.tmp' } },
+      env: { CODEX_HOME: '/workspace/view/home/.codex', CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite' } },
     home: { directories: ['.codex', '.codex/sqlite'] },
-    view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: { rules: [{ path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
       ...['/bin/zsh', '/bin/bash', '/bin/sh'].map(path => ({ path, action: 'provider' }))], env: { inherit: ['TERM', 'LANG'] } },
     network: { tcpDefault: 'direct', tcp: { 'chatgpt.com:443': modelProxy, 'api.openai.com:443': modelProxy } },
@@ -390,72 +378,29 @@ test('Antigravity surfaces a writeback conflict on the first prompt reply only, 
   assert.equal(first.error.code, -32603);
   assert.match(first.error.message, /写回冲突/);
   assert.deepEqual(second, { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
-    _meta: { coda: { runtimeDiagnostics: { v: 1, substrate: 'nocturne', engine: 'hardware', runnerVersion: 'test', restored: true } } } } });
+    _meta: { coda: { runtimeDiagnostics: identity } } } });
 });
 
-test('idle requires silence, no partial frames and no open request in either direction, even for the same id', async t => {
-  const f = await release(t, [ready, running, quiet, idle,
-    { output: '{"jsonrpc":"2.0","method":"session/request_permission","id":0}\n{"id":0,"res' }, quiet, idle,
-    { output: 'ult":{}}\n' }, quiet, idle, { notify: 'log', params: { level: 'info', message: 'answer' } }, quiet,
-    { ask: 'idle.check', params: { quietMs: 0, pending: 0 } },
-    { ask: 'idle.check', params: { quietMs: 5, pending: 1 } }, idle]);
-  const input = new PassThrough();
-  input.write('{"jsonrpc":"2.0","method":"session/prompt","id":0}\n');
-  const result = await runLend(agy(), { ...f.launch, input, onLog: () => input.end('{"id":0,"result":{}}\n') });
-  assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [false, false, false, false, false, true].map(idle => ({ idle })));
-});
-
-test('a run without idle snapshots pipes bytes unread and never says idle', async t => {
-  const bytes = Buffer.from([0xff, 0xfe, 0x7b, 0x00, 0xe6, 0xb5, 0x80]);
-  for (const descriptor of [{ requires: ['workspace'] }, { requires: ['workspace', 'idle-snapshot'], idleSnapshot: false }]) {
-    const f = await release(t, [ready, running, quiet, idle, { notify: 'log', params: { level: 'info', message: 'send' } },
-      { echo: true }, quiet, idle]);
-    const input = new PassThrough();
-    const result = await runLend({ descriptor: { schema: 'lend@1', name: 'test', ...descriptor }, idle: () => true },
-      { ...f.launch, input, onLog: () => {
-        input.write(bytes.subarray(0, 6));
-        setImmediate(() => input.end(bytes.subarray(6)));
-      } });
-    assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-    assert.deepEqual(f.launch.output.read(), bytes);
-    assert.deepEqual(await f.results(), [{ idle: false }, { idle: false }]);
-  }
-});
-
-test('new ACP traffic invalidates a pending idle confirmation', async t => {
-  const f = await release(t, [ready, running, quiet, idle]);
-  const input = new PassThrough();
-  const adapter = { ...agy(), idle() {
-    input.write('{"jsonrpc":"2.0","method":"initialized"}\n');
-    return true;
-  } };
-  const result = await runLend(adapter, { ...f.launch, input });
-  assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ idle: false }]);
-});
-
-test('hung callbacks time out to a read error and busy, and the channel stays usable', async t => {
-  const f = await release(t, [ready, running, credential('agy-token'), idle, { ask: 'future' }]);
+test('a hung credential read times out to an error, and the channel stays usable', async t => {
+  const f = await release(t, [ready, running, credential('agy-token'), { ask: 'future' }]);
   const hung = () => new Promise(() => {});
   const start = performance.now();
-  const result = await runLend({ ...agy(), readCredential: hung, idle: hung }, f.launch);
+  const result = await runLend({ ...agy(), readCredential: hung }, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.ok(performance.now() - start >= 4200);
-  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }, { idle: false }, { code: -32601, message: 'Method not found' }]);
+  assert.ok(performance.now() - start >= 3800);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }, { code: -32601, message: 'Method not found' }]);
 });
 
-test('disabled snapshot explicitly declines storage and never grants idle, failed credential reads return an RPC error', async t => {
-  const f = await release(t, [ready, running, credential('agy-token'), quiet, idle]);
-  const adapter = antigravityAdapter({ source, snapshot: false, storage: { tokenFile: f.directory } });
+test('a failed credential read returns an RPC error', async t => {
+  const f = await release(t, [ready, running, credential('agy-token')]);
+  const adapter = antigravityAdapter({ source, storage: { tokenFile: f.directory } });
   const result = await runLend(adapter, f.launch);
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
-  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }, { idle: false }]);
-  assert.equal((await f.descriptor()).idleSnapshot, false);
+  assert.deepEqual(await f.results(), [{ code: -32603, message: '凭据读取失败' }]);
 });
 
 test('wrong protocol or missing feature is rejected before run', async t => {
-  for (const version of [{ protocols: ['lend@2'] }, { features: ['workspace', 'credentials', 'idle-snapshot'] }]) {
+  for (const version of [{ protocols: ['lend@2'] }, { features: ['workspace', 'credentials'] }]) {
     const f = await release(t, [], { version });
     const { readiness } = await runLend(agy(), f.launch);
     assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' },
@@ -467,7 +412,7 @@ test('wrong protocol or missing feature is rejected before run', async t => {
 test('only Nocturne ships the platform package', async () => {
   const name = '@coda-console/nocturne-darwin-arm64';
   const provider = await readJSON(new URL('../../plugins/nocturne/package.json', import.meta.url));
-  assert.equal(provider.optionalDependencies[name], '2.2.0');
+  assert.equal(provider.optionalDependencies[name], '3.0.0');
   for (const id of ['antigravity', 'claude', 'codex']) {
     const dir = new URL(`../../plugins/${id}/`, import.meta.url);
     const pkg = await readJSON(new URL('package.json', dir));
@@ -496,68 +441,6 @@ test('Core snapshots are consumed once, ordered by stable identity and constrain
   assert.equal((await select([other], first.identity)).code, 'binding-mismatch');
   const upgraded = candidate((await release(t)).launch.manifest);
   assert.ok((await select([upgraded], first.identity)).supported);
-});
-
-const bound = JSON.stringify({ provider: 'nocturne', implementation: 'nocturne' });
-const boundMirror = JSON.stringify({ provider: 'nocturne', implementation: 'nocturne', engine: 'mirror' });
-
-test('`engine-mirror` puts new sessions and those already on it on the mirror engine; otherwise no `engine` appears', async t => {
-  const f = await release(t);
-  const item = candidate(f.launch.manifest), file = join(f.directory, 'sandbox.json');
-  for (const [name, offered, binding, identity] of [
-    ['no mark, new', item, null, bound],
-    ['mark, new', mirrored(item), null, boundMirror],
-    ['mark, bound without an engine', mirrored(item), bound, bound],
-    ['mark, bound to mirror', mirrored(item), boundMirror, boundMirror],
-    ['no mark, bound to mirror', item, boundMirror, bound],
-    ['mark, bound to another engine', mirrored(item), boundMirror.replace('"mirror"', '"software"'), bound],
-  ]) {
-    if (binding) await writeFile(file, binding);
-    else await rm(file, { force: true });
-    const read = await readBinding(file);
-    if (binding) assert.equal(JSON.stringify(read), binding === boundMirror ? boundMirror : bound, name);
-    const selected = await selectLayer([offered], agy().descriptor, undefined, { binding: read });
-    // The identity is what the binding file and the catalog's cache key hold.
-    assert.equal(JSON.stringify(selected.identity), identity, name);
-    for (const part of [selected, selected.release]) {
-      assert.equal(part.engine, identity === boundMirror ? 'mirror' : undefined, name);
-      assert.equal('engine' in part, identity === boundMirror, name);
-    }
-  }
-});
-
-test('the description names the mirror engine however the runner was located, and is otherwise byte for byte as it was', async t => {
-  for (const [offer, engine] of [[item => item, {}], [mirrored, { engine: 'mirror' }]])
-    for (const requestProjectRoot of [false, true])
-      for (const way of ['located', 'manifest']) {
-        const f = await release(t, [], supported);
-        const adapter = antigravityAdapter({ source, storage: { platform: 'test' }, requestProjectRoot });
-        const selected = await selectLayer([offer(candidate(f.launch.manifest))], adapter.descriptor, undefined, { requestProjectRoot });
-        const launch = way === 'located' ? { ...f.launch, located: selected } : { ...f.launch, manifest: selected.release };
-        assert.equal((await runLend(adapter, launch)).code, 0);
-        const { descriptor } = adapter;
-        assert.equal(await readFile(join(f.directory, 'received.json'), 'utf8'), JSON.stringify({ ...descriptor,
-          ...requestProjectRoot && { requires: [...descriptor.requires, 'project-root'], projectRoot: true }, ...engine }));
-      }
-});
-
-test('Antigravity keeps the mirror engine with the binding and goes on by it', async t => {
-  const reply = '{"jsonrpc":"2.0","id":1,"result":{}}\n';
-  const f = await release(t, [running, { output: reply }]);
-  const file = join(f.directory, 'sandbox.json'), item = candidate(f.launch.manifest);
-  for (const [method, offered, engine, written, forget] of [
-    ['session/load', mirrored(item), undefined, bound], // from before bindings
-    ['session/new', mirrored(item), 'mirror', boundMirror, true],
-    ['session/load', mirrored(item), 'mirror', boundMirror],
-    ['session/load', item, undefined, bound],
-  ]) {
-    if (forget) await rm(file);
-    const entry = isolated(f, { CODA_AGENT_SANDBOX_CANDIDATES: JSON.stringify([mcp, offered]) });
-    entry.child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method }) + '\n');
-    assert.equal((await entry).stdout, reply);
-    assert.equal((await f.descriptor()).engine, engine);
-    assert.equal(await readFile(file, 'utf8'), written);
-  }
 });
 
 test('missing and unapproved snapshots allow fallback, enabled security failures never do', async () => {
@@ -626,8 +509,8 @@ test('a platform mismatch prevents execution even with a matching digest', async
 test('feature refusal uses only plugin requirements and short versions', async t => {
   const f = await release(t, [], { version: { version: '/private/user', features: ['credentials', 'credential-writeback'] } });
   const result = await locate(f.launch.manifest, agy().descriptor);
-  assert.deepEqual(result, { supported: false, code: 'feature-missing', version: '', missing: ['workspace', 'idle-snapshot', 'mcp-forward'],
-    message: '出借端 Nocturne 缺少 workspace、idle-snapshot、mcp-forward' });
+  assert.deepEqual(result, { supported: false, code: 'feature-missing', version: '', missing: ['workspace', 'mcp-forward'],
+    message: '出借端 Nocturne 缺少 workspace、mcp-forward' });
 });
 
 for (const method of ['initialize', 'session/new', 'session/load', 'session/resume']) test(`Antigravity forwards the first ${method} unchanged and keeps the next frame`, async t => {
@@ -757,115 +640,52 @@ test('cancellation sends stop over fd 4', async t => {
   assert.equal(result.code, 0, f.launch.stderr.read()?.toString());
 });
 
-test('Antigravity declines idle storage on the legacy direct route', async t => {
-  const f = await release(t, [ready, running]);
-  assert.equal(layerConfig({ 'antigravity.idleSnapshot': false }).snapshot, false);
-  await writeFile(join(f.directory, 'unbound-grant'), '');
-  const entry = isolated(f);
-  entry.child.stdin.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-  await entry;
-  const descriptor = await f.descriptor();
-  assert.ok(descriptor.requires.includes('idle-snapshot'));
-  assert.equal(descriptor.idleSnapshot, false);
-});
-
 // The borrowed entry: upstream error notices are the turn's error, and a sanitized runtime summary rides on the final answer of each prompt.
 const NETWORK = 'There was a network issue connecting to the server, please try again.';
-const features = ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback'];
-const netStats = { scope: 'generation', tcpLimit: 0, dialTimeout: 1, dialFailed: 2, tcpReadError: 3, tcpWriteError: 4, tcpRestoreReset: 5, dnsNameLimit: 1_000_000,
-  rxBytesBucket: '1MiB-16MiB', txBytesBucket: '<64KiB' };
-const generation = { ...running.params, generation: 3 };
-const identity = { v: 1, substrate: 'nocturne', engine: 'hardware', runnerVersion: 'test', generation: 3, restored: true };
+const identity = { v: 1, substrate: 'nocturne', runnerVersion: 'test' };
 const update = (text, sessionId = 's1') => JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }) + '\n';
 const finish = (reply, id = 1) => JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n';
 
-// Plays one prompt of session `s1` against a runner that says `output` after the prompt arrived, then `serve`s network.stats.
-async function prompted(t, { output, serve, stats = true, state = generation, ids = [1] }) {
-  const f = await release(t, [ready, { notify: 'state', params: state }, { consume: true }, { output },
-    ...(serve ? [{ serve }] : [])], { version: { features: stats ? [...features, 'net-stats'] : features } });
+// Plays one prompt of session `s1` against a runner that says `output` after the prompt arrived.
+async function prompted(t, { output }) {
+  const f = await release(t, [ready, running, { consume: true }, { output }]);
   const entry = isolated(f);
   // The first frame is read apart from the rest; a prompt behind an initialize is what a real session sends.
   entry.child.stdin.end('{"jsonrpc":"2.0","id":0,"method":"initialize"}\n'
-    + ids.map(id => JSON.stringify({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId: 's1' } }) + '\n').join(''));
+    + '{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s1"}}\n');
   const { stdout, stderr } = await entry;
   return { messages: stdout.trim().split('\n').map(JSON.parse), stderr };
 }
 
 for (const text of [`⚠ ${NETWORK}`, `\n⚠ ${NETWORK}\n`, NETWORK]) test(`Antigravity borrowed turn ends in a plain error for ${JSON.stringify(text)}`, async t => {
-  const { messages, stderr } = await prompted(t, { output: update(text) + finish({ result: { stopReason: 'end_turn' } }), serve: { result: { network: netStats } } });
+  const { messages, stderr } = await prompted(t, { output: update(text) + finish({ result: { stopReason: 'end_turn' } }) });
   assert.equal(messages.length, 1);
   const [{ error, result }] = messages;
   assert.equal(result, undefined);
   assert.deepEqual([error.code, error.message], [-32603, NETWORK]);
-  assert.deepEqual(error.data, { _meta: { coda: { runtimeDiagnostics: { ...identity, network: netStats } } } });
+  assert.deepEqual(error.data, { _meta: { coda: { runtimeDiagnostics: identity } } });
   assert.match(stderr, /network issue/);
 });
 
 test('Antigravity borrowed turn does not mistake text quoting the network sentence for an error, and the answer carries the summary', async t => {
   const quoting = `The log says "${NETWORK}"`;
   const { messages } = await prompted(t, { output: update(quoting) + update(`⚠ ${NETWORK}\nthen more`) + update('done')
-    + finish({ result: { stopReason: 'end_turn', other: 1, _meta: { keep: true, coda: { kept: 2 } } } }), serve: { result: { network: netStats } } });
+    + finish({ result: { stopReason: 'end_turn', other: 1, _meta: { keep: true, coda: { kept: 2 } } } }) });
   assert.equal(messages.length, 4, 'every update before the answer stays before it');
   assert.deepEqual(messages.slice(0, 3).map(m => m.params.update.content.text), [quoting, `⚠ ${NETWORK}\nthen more`, 'done']);
   assert.deepEqual(messages[3], { jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn', other: 1,
-    _meta: { keep: true, coda: { kept: 2, runtimeDiagnostics: { ...identity, network: netStats } } } } });
+    _meta: { keep: true, coda: { kept: 2, runtimeDiagnostics: identity } } } });
 });
 
 test('Antigravity borrowed native error keeps its fields next to the summary', async t => {
-  const { messages } = await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data: { keep: 1, _meta: { coda: { failure: { kind: 'x' } }, other: 2 } } } }),
-    serve: { result: { network: netStats } } });
+  const { messages } = await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data: { keep: 1, _meta: { coda: { failure: { kind: 'x' } }, other: 2 } } } }) });
   assert.deepEqual(messages, [{ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'boom',
-    data: { keep: 1, _meta: { other: 2, coda: { failure: { kind: 'x' }, runtimeDiagnostics: { ...identity, network: netStats } } } } } }]);
-});
-
-test('Antigravity borrowed summary omits network for a runner without net-stats but keeps version and generation', async t => {
-  const { messages } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false });
-  assert.deepEqual(messages, [{ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn', _meta: { coda: { runtimeDiagnostics: identity } } } }]);
-  const { messages: software } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false,
-    state: { ...running.params, engine: 'software', restored: false, generation: 0 } });
-  assert.deepEqual(software[0].result._meta.coda.runtimeDiagnostics, { ...identity, engine: 'software', restored: false, generation: 0 });
-});
-
-test('Antigravity borrowed turn answers quietly when network.stats times out or fails', async t => {
-  const answer = finish({ result: { stopReason: 'end_turn' } });
-  for (const serve of [{ hang: true }, { error: { code: -32601, message: 'Method not found' } }, { result: {} }]) {
-    const started = performance.now();
-    const { messages } = await prompted(t, { output: answer, serve });
-    assert.deepEqual(messages[0].result, { stopReason: 'end_turn', _meta: { coda: { runtimeDiagnostics: identity } } }, JSON.stringify(serve));
-    if (serve.hang) assert.ok(performance.now() - started >= 200);
-  }
-});
-
-test('Antigravity borrowed summary keeps only whitelisted network fields and refuses unexpected values', async t => {
-  const run = async network => (await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), serve: { result: { network } } }))
-    .messages[0].result._meta.coda.runtimeDiagnostics;
-  assert.deepEqual(await run({ ...netStats, host: '10.0.0.1', extra: { a: 1 } }), { ...identity, network: netStats });
-  for (const bad of [{ ...netStats, scope: 'process' }, { ...netStats, dialFailed: 1_000_001 }, { ...netStats, dialFailed: -1 }, { ...netStats, tcpLimit: 1.5 },
-    { ...netStats, tcpLimit: '1' }, { ...netStats, rxBytesBucket: '10.0.0.1' }, { ...netStats, txBytesBucket: undefined }, 'x', null])
-    assert.deepEqual(await run(bad), identity, JSON.stringify(bad));
-});
-
-test('Antigravity borrowed summary drops generation metadata that is out of range', async t => {
-  const { messages } = await prompted(t, { output: finish({ result: { stopReason: 'end_turn' } }), stats: false,
-    state: { ...running.params, engine: 'vm', restored: 'yes', generation: 1_000_001 } });
-  assert.deepEqual(messages[0].result._meta.coda.runtimeDiagnostics, { v: 1, substrate: 'nocturne', runnerVersion: 'test' });
+    data: { keep: 1, _meta: { other: 2, coda: { failure: { kind: 'x' }, runtimeDiagnostics: identity } } } } }]);
 });
 
 test('Antigravity borrowed summary also reaches an error whose data is null, and leaves data that is not an object alone', async t => {
-  const diagnostics = { ...identity, network: netStats };
-  const run = async data => (await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data } }), serve: { result: { network: netStats } } })).messages[0].error;
-  assert.deepEqual(await run(null), { code: -32000, message: 'boom', data: { _meta: { coda: { runtimeDiagnostics: diagnostics } } } });
+  const run = async data => (await prompted(t, { output: finish({ error: { code: -32000, message: 'boom', data } }) })).messages[0].error;
+  assert.deepEqual(await run(null), { code: -32000, message: 'boom', data: { _meta: { coda: { runtimeDiagnostics: identity } } } });
   for (const data of ['text', [1], 7]) assert.deepEqual(await run(data), { code: -32000, message: 'boom', data });
-});
-
-test('Antigravity borrowed turn still screens what the runner said before exiting while the summary was being sampled', async t => {
-  // The first answer waits for network.stats; the runner exits right after reading that request, with the second turn's notice and answer already buffered.
-  const answer = finish({ result: { stopReason: 'end_turn' } });
-  const second = update(`⚠ ${NETWORK}`) + finish({ result: { stopReason: 'end_turn' } }, 2);
-  const { messages } = await prompted(t, { ids: [1, 2], output: answer + second, serve: { hang: true } });
-  assert.equal(messages.length, 2);
-  assert.equal(messages[0].id, 1);
-  assert.equal(messages[0].result.stopReason, 'end_turn');
-  assert.deepEqual([messages[1].id, messages[1].result, messages[1].error.code, messages[1].error.message], [2, undefined, -32603, NETWORK]);
 });
