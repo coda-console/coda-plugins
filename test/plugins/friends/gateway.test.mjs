@@ -43,6 +43,7 @@ function accordFake({ author = A, certificate = ACTIVE, machine = MK, friends = 
       assert.deepEqual([ref.kind, operation], ['coda/accord@1', 'records']);
       fake.queries.push(structuredClone(input));
       await fake.queryGate;
+      fake.onQuery?.(input);
       if (fake.queryFailure) throw fake.queryFailure;
       if (fake.loop) return { records: [], truncated: true, nextCursor: 'same' };
       const rows = fake.records.filter(r => r.kind === input.kind && (input.author === undefined || r.author === input.author) && (input.id === undefined || r.id === input.id));
@@ -855,6 +856,26 @@ test('清理旧封装寻址记录：一条撤回失败不挡后面的，超过�
   assert.deepEqual(d.accord.calls.map(call => call.id), ids);
   assert.deepEqual(d.accord.records.map(record => record.id), ['peer0']);
   assert.equal(errors.mock.callCount(), 1);
+});
+
+test('清理旧封装寻址记录：续读失败时读到的照样撤；没撤掉、没读到的过一会儿自己再撤，不用重启', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ids = Array.from({ length: 51 }, (_, i) => `peer${i}`), errors = t.mock.method(console, 'error', () => {});
+  const d = await direct(t, { pageSize: 1, seed: accord => {
+    accord.seed(ADDRESS, ids, { author: MK });
+    accord.onQuery = input => { if (input.cursor === '50') { accord.onQuery = null; throw new Error('查询超时'); } };
+    accord.onCall = () => { accord.onCall = null; throw new Error('调用超时'); };
+  } });
+  assert.deepEqual(d.accord.calls.map(call => call.id), ids.slice(0, 50));
+  assert.deepEqual(d.accord.records.map(record => record.id), ['peer0', 'peer50']);
+  assert.equal(errors.mock.callCount(), 1);
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.deepEqual(d.accord.records, []);
+  const asked = d.accord.queries.length;
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.equal(d.accord.queries.length, asked, '撤完就不再来');
 });
 
 test('清理旧封装寻址记录不挡启动和普通发布；停了以后才读回来的记录不再签撤回', async t => {

@@ -12,6 +12,7 @@ import { KIND_SESSION_READ, KIND_SESSION_READ_NOTICE } from './session-read.mjs'
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
 const MAX_PAGES = 50;
+const WITHDRAW_RETRY_MS = 60_000;
 const SESSION_READ_KINDS = [KIND_SESSION_READ, KIND_SESSION_READ_NOTICE];
 const REJECTED = new Set(['invalid_input', 'forbidden']);
 const message = e => String(e?.message ?? e);
@@ -43,8 +44,9 @@ export function createGateway(coda, dir) {
 
   // 翻页读 coda/accord@1 的记录，至多 `maxPages` 页；cursor 重复就停，不会原地打转。`input.cursor` 给了就从那一页续读。
   // 页数用完还没读全时带 `nextCursor`，下次从那里接着读；游标缺失或重复（续不上）时没有。
-  async function pages(input, maxPages = MAX_PAGES) {
-    const records = [], seen = new Set();
+  // 读到的放进 `records`：中途读失败，调用方手里仍有读到的那些。
+  async function pages(input, maxPages = MAX_PAGES, records = []) {
+    const seen = new Set();
     let cursor = input.cursor;
     for (let page = 0; page < maxPages; page++) {
       const read = await coda.query(ACCORD, 'records', { ...input, limit: 200, ...(cursor ? { cursor } : {}) });
@@ -79,19 +81,27 @@ export function createGateway(coda, dir) {
   }
 
   // 撤掉旧版好友封装访问发过的寻址记录：只撤本机机器钥匙署名、还生效的（正文、受众置空），撤过的不再签。
-  const notWithdrawn = e => { if (!stopped) console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`); };
   async function withdrawPackagedAddresses() {
     const machine = machineOf((await accordState()).accord);
     if (!machine) return;
-    const { records, truncated } = await pages({ kind: KIND_PACKAGED_ADDRESS, author: machine }, Infinity);
+    const records = [];
+    let failed = await pages({ kind: KIND_PACKAGED_ADDRESS, author: machine }, Infinity, records)
+      .then(read => read.truncated ? new Error('续读游标缺失或重复，记录没读全') : null, e => e);
     for (const record of records) {
       if (record?.local !== true || record.author !== machine || !Object.keys(record.body ?? {}).length) continue;
       live();
-      // 一条没撤掉不挡后面的：它还是生效的，下次启动再撤。
-      await coda.call(ACCORD, 'publish', { kind: KIND_PACKAGED_ADDRESS, id: record.id, body: {}, audience: [], signer: 'machine', expectAuthor: machine }).catch(notWithdrawn);
+      // 一条没撤掉不挡后面的。
+      await coda.call(ACCORD, 'publish', { kind: KIND_PACKAGED_ADDRESS, id: record.id, body: {}, audience: [], signer: 'machine', expectAuthor: machine }).catch(e => { failed = e; });
     }
-    if (truncated) throw new Error('续读游标缺失或重复，记录没读全');
+    if (failed) throw failed;
   }
+  // 没撤完的隔一会儿再来一遍（撤过的不再签），停下为止。
+  let again = null;
+  const sweepPackagedAddresses = () => withdrawPackagedAddresses().catch(e => {
+    if (stopped) return;
+    console.error(`旧的好友封装寻址记录没能撤完，稍后再试：${message(e)}`);
+    again = setTimeout(sweepPackagedAddresses, WITHDRAW_RETRY_MS);
+  });
 
   // 读出待发队列；旧版残留的保留类型条目（如 friends/card、升级前入队的 friends/rpc-*）已被读表丢掉，这里把清理落盘，之后不再补发，也不挡着别的条目。
   async function purgeReserved() {
@@ -442,10 +452,11 @@ export function createGateway(coda, dir) {
       try { watching = await coda.watch(ACCORD.kind, onChange, { id: ACCORD.id }); } catch { /* 没有 Accord：网关记录照样写 */ }
       await serial(refreshNow).catch(() => {});
       // 旧记录的清理不挡启动，也不占写盘与外发的队：这个种类除了它没有别处写。停了以后不再签。
-      withdrawPackagedAddresses().catch(notWithdrawn);
+      sweepPackagedAddresses();
     },
     stop() {
       stopped = true;
+      clearTimeout(again);
       for (const handle of handles.splice(0)) handle?.dispose?.();
       watching?.dispose?.();
       watching = null;
