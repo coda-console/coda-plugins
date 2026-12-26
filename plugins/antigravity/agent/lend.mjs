@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
-import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import plugin from '../package.json' with { type: 'json' };
 
@@ -46,7 +45,7 @@ export const reasons = Object.freeze({
 });
 
 export function compatibility(code, version = '', missing = [], reason = reasons[code]) {
-  const supported = code === 'supported' || code === 'covered';
+  const supported = code === 'supported';
   const result = { supported, code, missing, version };
   if (supported) return result;
   // Only the plugin's own requirements can supply feature names.
@@ -89,14 +88,13 @@ export const nocturne = { provider: 'nocturne', implementation: 'nocturne' };
 // Only absence means a pre-binding session. Unreadable or malformed bindings must never match.
 export async function readBinding(path) {
   try {
-    const { provider, implementation, engine } = JSON.parse(await readFile(path, 'utf8'));
-    return { provider, implementation, ...engine === 'mirror' && { engine } };
+    const { provider, implementation } = JSON.parse(await readFile(path, 'utf8'));
+    return { provider, implementation };
   } catch (error) {
     if (error.code !== 'ENOENT') return {};
   }
 }
 
-// The engine is no part of the match: with `engine-mirror` gone, a session begun on the mirror engine still opens, on the default one.
 export function matches(binding, identity) {
   return binding.provider === identity.provider && binding.implementation === identity.implementation;
 }
@@ -125,17 +123,14 @@ export async function selectLayer(candidates, descriptor, signal, { binding, req
   const external = candidates.filter(c => c.provider !== 'coda').sort((a, b) => key(a).localeCompare(key(b), 'en'));
   let failure;
   for (const candidate of external) {
-    // `engine-mirror` in the record's features puts new sessions, and those already on it, on Nocturne's mirror engine. It is no
-    // feature of the runner's: `version` does not announce it.
-    const engine = candidate.spec.features?.includes('engine-mirror') && (!binding || binding.engine === 'mirror') && { engine: 'mirror' };
-    const identity = { provider: candidate.provider, implementation: candidate.spec.implementation, ...engine };
+    const identity = { provider: candidate.provider, implementation: candidate.spec.implementation };
     if (binding && !matches(binding, identity)) continue;
     let result = refusal(candidate);
     if (!result) {
       const { manifestPath: path, manifestSha256: sha256, binaries } = candidate.resolved;
-      const release = { path, sha256, binaries, ...engine };
+      const release = { path, sha256, binaries };
       result = await locate(release, descriptor, signal, requestProjectRoot);
-      if (result.supported && check) result = await check(result, release);
+      if (result.supported && check) result = await check(result);
       if (result.supported) return { ...result, identity, release };
     }
     if (!failure || failure.fallback && !result.fallback) failure = result;
@@ -175,11 +170,11 @@ async function verifyLayer(release) {
       runnerDigest = entry.sha256;
     }
   }
-  return { binary, runnerDigest, manifest };
+  return { binary, runnerDigest };
 }
 
 // execFile can reject on abort before the child has closed its pipes.
-export async function probeFile(file, args, options) {
+async function probeFile(file, args, options) {
   const run = promisify(execFile)(file, args, options);
   const closed = new Promise(resolve => run.child.once('close', resolve));
   try { return await run; }
@@ -202,61 +197,14 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
   const missing = descriptor.requires.filter(feature => !version.features.includes(feature));
   if (missing.length) return compatibility('feature-missing', short, missing);
   return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root'),
-    runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats'),
-    supportsStartupFiles: version.features.includes('startup-files'), supportsExecRead: version.features.includes('exec-read'),
-    ...release.engine && { engine: release.engine } };
+    runnerVersion: versionLabel(version), supportsStartupFiles: version.features.includes('startup-files'),
+    supportsExecRead: version.features.includes('exec-read') };
 }
 
 // Runtime diagnostics are sanitized here and nowhere else: only values that fit these shapes ever leave the lend.
 const VERSION = /^[0-9A-Za-z._+-]{1,40}$/;
 const versionLabel = ({ version, commit }) => [version, typeof commit === 'string' ? commit.slice(0, 12) : commit]
   .find(value => typeof value === 'string' && VERSION.test(value));
-const COUNTERS = ['tcpLimit', 'dialTimeout', 'dialFailed', 'tcpReadError', 'tcpWriteError', 'tcpRestoreReset', 'dnsNameLimit'];
-const BUCKETS = ['0', '<64KiB', '64KiB-1MiB', '1MiB-16MiB', '16MiB-128MiB', '>=128MiB'];
-const counter = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000;
-
-// Null unless every field of the generation's network counters is as expected.
-function networkStats(network) {
-  if (network?.scope !== 'generation' || !COUNTERS.every(key => counter(network[key]))
-    || !['rxBytesBucket', 'txBytesBucket'].every(key => BUCKETS.includes(network[key]))) return null;
-  return Object.fromEntries(['scope', ...COUNTERS, 'rxBytesBucket', 'txBytesBucket'].map(key => [key, network[key]]));
-}
-
-function generationMeta({ engine, generation, restored }) {
-  return { engine: ['hardware', 'software'].includes(engine) ? engine : undefined,
-    generation: counter(generation) ? generation : undefined, restored: typeof restored === 'boolean' ? restored : undefined };
-}
-
-// Observe both directions without re-encoding ACP. Request ids are scoped to the sender.
-function activity(adapter) {
-  const pending = [new Set(), new Set()], partial = ['', ''];
-  let revision = 0;
-  function observe(stream, side) {
-    const decoder = new StringDecoder();
-    function data(chunk) {
-      revision++;
-      const lines = (partial[side] + decoder.write(chunk)).split('\n');
-      partial[side] = lines.pop();
-      for (const line of lines) {
-        let frame;
-        try { frame = JSON.parse(line); } catch { continue; }
-        if (frame.id != null) {
-          if (frame.method) pending[side].add(frame.id);
-          else pending[1 - side].delete(frame.id);
-        }
-      }
-    }
-    stream.on('data', data);
-    return () => stream.off('data', data);
-  }
-  // quietMs is measured before the output pipe. Re-timing it here can reject the only check for this turn.
-  async function idle({ quietMs, pending: count }, signal) {
-    if (count !== 0 || !(quietMs > 0) || partial.some(Boolean) || pending.some(ids => ids.size)) return false;
-    const before = revision;
-    return await within(500, signal, adapter.idle) === true && revision === before;
-  }
-  return { observe, idle };
-}
 
 async function within(ms, signal, work) {
   const timer = AbortSignal.timeout(ms);
@@ -265,10 +213,10 @@ async function within(ms, signal, work) {
   try { return await Promise.race([work(live), cancelled]); } catch { return null; }
 }
 
-async function answer({ method, params }, adapter, frames, signal, directory, state) {
+async function answer({ method, params }, adapter, signal, directory, state) {
   if (method === 'mcp.ready' && adapter.writeMcp) {
-    if (state?.phase !== 'running' || params.session !== state.session || params.generation !== state.generation)
-      return { error: { code: -32603, message: 'MCP 配置代次不符' } };
+    if (state?.phase !== 'running' || params.session !== state.session)
+      return { error: { code: -32603, message: 'MCP 配置的会话不符' } };
     try {
       await adapter.writeMcp(directory, state.mcpServers, signal);
       return { result: {} };
@@ -288,24 +236,20 @@ async function answer({ method, params }, adapter, frames, signal, directory, st
       return { result: { data: bytes ? Buffer.from(bytes).toString('base64') : null } };
     }
   }
-  if (method === 'idle.check') {
-    return { result: { idle: !!await frames?.idle(params, signal) } };
-  }
   return { error: { code: -32601, message: 'Method not found' } };
 }
 
 // Catalog discovery and publication remain with the plugin. Only message is public, never detail or stderr.
 export async function runLend(adapter, { manifest, located, directory, callback, input = process.stdin, output = process.stdout,
   stderr = process.stderr, signal, onReadiness, onState, onLog, onRuntime }) {
-  let readiness, current, running = false, generation = {}, sampleId = 0;
-  const samples = new Map();
+  let readiness, current, running = false;
   function report({ installed, credentials = 'error', message, detail }) {
     if (detail) onLog?.({ level: 'error', message: detail });
     readiness = { installed, published: true, credentials: { state: credentials },
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message, projectRoot, runnerVersion, supportsNetStats, supportsStartupFiles, engine } = located
+  const { binary, message, projectRoot, runnerVersion, supportsStartupFiles } = located
     ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
@@ -321,9 +265,6 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   // A preflight refusal can close any of these pipes before the write completes.
   child.on('error', () => report({ installed: false, message: '出借运行器启动失败' }));
   for (const stream of [child.stdin, description, channel]) stream.on('error', () => {});
-  const { descriptor } = adapter;
-  // Only a run that may be snapshotted asks whether it is idle; any other's stdio is piped unread.
-  const frames = descriptor.requires.includes('idle-snapshot') && descriptor.idleSnapshot !== false ? activity(adapter) : null;
   const requests = new AbortController();
   const stop = () => {
     requests.abort();
@@ -334,41 +275,22 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   lines.on('error', () => requests.abort());
   lines.on('line', async line => {
     const rpc = JSON.parse(line);
-    if (rpc.id != null && !rpc.method) samples.get(rpc.id)?.(rpc.error ? null : networkStats(rpc.result?.network));
-    else if (rpc.id != null && !requests.signal.aborted) {
-      const reply = await answer(rpc, adapter, frames, requests.signal, directory, current);
+    if (rpc.id != null && !requests.signal.aborted) {
+      const reply = await answer(rpc, adapter, requests.signal, directory, current);
       if (channel.writable) channel.write(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, ...reply }) + '\n');
     } else if (rpc.method === 'readiness') report(rpc.params);
     else if (rpc.method === 'state') {
       current = rpc.params;
-      if (current.phase === 'running') {
-        running = true;
-        generation = generationMeta(current);
-      }
+      if (current.phase === 'running') running = true;
       onState?.(current);
     } else if (rpc.method === 'log') onLog?.(rpc.params);
   });
-  // The only question the plugin asks the runner. Anything but a clean, quick answer is null: it must never hold up a reply.
-  onRuntime?.({
-    info: () => ({ ...(runnerVersion && { runnerVersion }), ...generation }),
-    sampleNetworkStats: () => !supportsNetStats || current?.phase !== 'running' || !channel.writable || requests.signal.aborted
-      ? Promise.resolve(null)
-      : new Promise(resolve => {
-        const id = ++sampleId;
-        const done = value => { clearTimeout(timer); samples.delete(id); resolve(value); };
-        const timer = setTimeout(done, 200, null);
-        samples.set(id, done);
-        try { channel.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'network.stats', params: {} }) + '\n', error => error && done(null)); }
-        catch { done(null); }
-      }),
-  });
+  onRuntime?.(runnerVersion);
   // A runner without `startup-files` refuses the whole description for the field.
+  const { descriptor } = adapter;
   const { startupFiles, ...plain } = descriptor, described = supportsStartupFiles ? descriptor : plain;
   description.end(JSON.stringify({ ...described,
-    ...projectRoot && { requires: [...described.requires, 'project-root'], projectRoot: true },
-    ...engine && { engine } }));
-  const detach = frames?.observe(input, 0);
-  frames?.observe(child.stdout, 1);
+    ...projectRoot && { requires: [...described.requires, 'project-root'], projectRoot: true } }));
   input.pipe(child.stdin);
   child.stdout.pipe(output, { end: false });
   child.stderr.pipe(stderr, { end: false });
@@ -376,7 +298,6 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   requests.abort();
   signal?.removeEventListener('abort', stop);
   input.unpipe(child.stdin);
-  detach?.();
   if (!running && readiness?.installed !== false && exit.code !== 0)
     report({ installed: false, message: startup[exit.code] ?? '出借运行器启动失败' });
   return { ...exit, readiness };

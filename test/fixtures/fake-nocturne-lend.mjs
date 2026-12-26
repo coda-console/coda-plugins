@@ -9,9 +9,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 assert.equal(process.env.CODA_AGENT_SANDBOX_CANDIDATES, undefined);
 const plan = JSON.parse(readFileSync(new URL('plan.json', import.meta.url)));
-// Nocturne 2.7.0's, unless the plan says an older one's.
-const features = plan.version?.features
-  ?? ['workspace', 'credentials', 'idle-snapshot', 'mcp-forward', 'credential-writeback', 'startup-files'];
+// Nocturne 3.0.0's, unless the plan says otherwise.
+const features = plan.version?.features ?? ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root',
+  'mcp-forward', 'linux-native', 'exec-read', 'startup-files'];
 if (process.argv[2] === 'version') {
   assert.deepEqual(process.argv.slice(2), ['version', '--json']);
   console.log(JSON.stringify({ schema: 'nocturne-lend-version@1', version: 'test', commit: '0'.repeat(40),
@@ -39,13 +39,6 @@ for (const action of plan.steps) {
   if (action.stderr) process.stderr.write(action.stderr);
   if (action.echo) process.stdout.write(await buffer(process.stdin));
   if (action.consume) await text(process.stdin);
-  // The plugin asks network.stats on this channel; `serve` answers it with `result` or `error`, or reads it and stays silent (`hang`).
-  if (action.serve) {
-    const request = JSON.parse((await replies.next()).value);
-    assert.equal(typeof request.id, 'number');
-    assert.deepEqual({ ...request, id: 0 }, { jsonrpc: '2.0', id: 0, method: 'network.stats', params: {} });
-    if (!action.serve.hang) send({ id: request.id, ...action.serve });
-  }
   if (action.stop) {
     assert.deepEqual(JSON.parse((await replies.next()).value), { jsonrpc: '2.0', method: 'stop' });
     break;

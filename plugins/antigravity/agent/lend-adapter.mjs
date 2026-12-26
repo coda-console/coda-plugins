@@ -9,16 +9,12 @@ const endpoints = ['daily-cloudcode-pa.googleapis.com:443', 'cloudcode-pa.google
 // What agy looks for in the workspace as it starts, read ahead by a runner with `startup-files` (lend.mjs leaves it out for one without).
 const startupFiles = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.codeium.yaml', '.mcp.json', '.git', '.gitignore', '.gemini/settings.json'];
 
-export function layerConfig(settings = JSON.parse(process.env.CODA_PLUGIN_SETTINGS || '{}')) {
-  return { snapshot: settings['antigravity.idleSnapshot'] !== false };
-}
-
-export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, snapshot = true, catalog = false, requestProjectRoot = false, profile, homeDir, installationIdRead } = {}) {
+export function antigravityAdapter({ source = agyTool(), storage, report, modelProxy, catalog = false, requestProjectRoot = false, profile, homeDir, installationIdRead } = {}) {
   const { executable, argv, env, view, exec } = policy;
   const installationId = readInstallationIdSync(homeDir ?? storage?.homeDir, installationIdRead);
   const descriptor = {
-    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', ...catalog ? [] : ['workspace', 'idle-snapshot', 'mcp-forward'], 'credential-writeback'],
-    ...!catalog && { idleSnapshot: snapshot, exec, startupFiles },
+    schema: 'lend@1', name: 'Antigravity', requires: ['credentials', ...catalog ? [] : ['workspace', 'mcp-forward'], 'credential-writeback'],
+    ...!catalog && { exec, startupFiles },
     harness: { source, executable, argv, env: { ...env, ...profile?.env } },
     home: {
       directories: ['.gemini/config', '.gemini/antigravity-cli'],
@@ -33,6 +29,5 @@ export function antigravityAdapter({ source = agyTool(), storage, report, modelP
     const mcpServers = Object.fromEntries(servers.map(({ name, url }) => [name, { url }]));
     return replaceCredentialFile(join(directory, 'home/.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers }), signal);
   }
-  // agy answers session/prompt only at the end of the turn, tracked by lend.mjs.
-  return { descriptor, ...!catalog && { writeMcp }, requestProjectRoot: !catalog && requestProjectRoot, ...lendAuth(storage, report), idle: () => !catalog && snapshot };
+  return { descriptor, ...!catalog && { writeMcp }, requestProjectRoot: !catalog && requestProjectRoot, ...lendAuth(storage, report) };
 }

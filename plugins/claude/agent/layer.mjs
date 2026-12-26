@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { claudeBinary } from '../scripts/sign-in.mjs';
 import { authOverrides } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
-import { compatibility, matches, nocturne, probeFile, reasons, selectLayer, runLend } from './lend.mjs';
+import { compatibility, matches, nocturne, reasons, selectLayer, runLend } from './lend.mjs';
 import { lendCommand, linuxNative } from './linux.mjs';
 
 export const GUEST_HOME = '/workspace/view/home';
@@ -35,7 +35,7 @@ const SECURITY = '/usr/bin/security';
 // Claude Code's Grep and Glob. On the guest's workspace, a network mount, they run past their 20 seconds, so a Linux runner with
 // `exec-read` (lend@1 `provider-read`) has the project machine run them; where it does not, the CLI itself is started here as `rg`,
 // which by that name is ripgrep. The guest's PATH (`/bin:/usr/bin`) has it at this rule once Claude Code is told to take the PATH's.
-// Not on macOS yet: Nocturne's engine there ends the whole session when that `rg` walks a larger tree.
+// Only Linux lending does this for now.
 const RG = '/usr/bin/rg';
 const MCP_CONFIG = '.coda-mcp.json';
 // Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked
@@ -57,10 +57,9 @@ const LOOPBACK = 'loopback.nocturne.test';
 // On Linux the name is only the key of the runner's grant: the guest dials the literal 127.0.0.1.
 const LINUX_LOOPBACK = 'loopback.layer.test';
 const LOOPBACK_URL = /^(https?):\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?(?=[/?#]|$)/i;
-// Claude Code's own variables. The rest of the lender's environment (its locale too: the template's is the one run on HVF)
-// stays out of the guest.
+// Claude Code's own variables. The rest of the lender's environment, its locale too, stays out of the guest.
 const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ)$/;
-// Measured on HVF with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git,
+// Measured with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git,
 // and no keychain of the project machine's.
 const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp.json',
   '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-settings.json',
@@ -106,45 +105,6 @@ async function cliDigest(path, state) {
   if (cache) await writeFile(cache, JSON.stringify({ key, sha256 })).catch(() => {});
   return sha256;
 }
-
-// Whether the engine can run this CLI. An engine that brings its own runtime (`runtime` in its report) concludes by the two
-// digests alone; an older one reads the system's, so what it says moves with the system's updates.
-async function importStatus(engine, engineSha256, cli, sha256, state, signal) {
-  const key = JSON.stringify([engineSha256, sha256]);
-  const cache = state && join(state, 'claude-nocturne-imports.json');
-  if (cache) {
-    const saved = await readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
-    if (saved?.key === key) {
-      if (saved.uncovered === 0) return 'covered';
-      if (saved.uncovered > 0) return 'unsupported';
-    }
-  }
-
-  const { stdout, code } = await probeFile(engine, ['imports', cli], { env: {}, signal, timeout: 5000, killSignal: 'SIGKILL' })
-    .then(({ stdout }) => ({ stdout, code: 0 }), error => error);
-  let report;
-  try { report = JSON.parse(stdout); } catch { return 'check-failed'; }
-  if (report?.schema !== 'nocturne-imports@2' || report.sha256 !== sha256) return 'check-failed';
-  const { status, counts, uncovered, error } = report;
-  const count = counts?.uncovered;
-  // An image the engine refuses to load. Not cached: its report cannot be told from the engine failing to check it.
-  if (code === 2 && status === 'error' && error) {
-    process.stderr.write(`Nocturne 装载不了本版 Claude：${error}\n`);
-    return 'unsupported';
-  }
-  const covered = code === 0 && status === 'covered' && count === 0;
-  const gap = code === 1 && status === 'uncovered' && count > 0;
-  if (!covered && !gap) return 'check-failed';
-  if (gap) process.stderr.write(`Nocturne 缺少本版 Claude 用到的 ${count} 个函数${uncovered ? '：' + JSON.stringify(uncovered) : ''}\n`);
-  // Share only conclusive results across catalog and session processes. Retry transient failures.
-  if (cache && report.runtime) await writeFile(cache, JSON.stringify({ key, uncovered: count })).catch(() => {});
-  return covered ? 'covered' : 'unsupported';
-}
-
-const REFUSALS = {
-  unsupported: 'Nocturne 不支持本版 Claude',
-  'check-failed': '出借机预检 Claude 失败，可重试',
-};
 
 const cloudRefusal = cloud => cloud && { code: 'cloud-login', message: `${cloud} 依赖出借机的云服务凭据文件，Nocturne 沙箱不支持` };
 
@@ -208,20 +168,10 @@ async function macUnready(candidates, signal, env, binding) {
   const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined && cloudRefusal(cloudLogin(env));
   return cloud || selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
     binding,
-    async check(result, release) {
-      let status = 'check-failed', sha256;
+    async check(result) {
       try {
-        const cli = claudeBinary();
-        sha256 = await cliDigest(cli, env.CODA_PLUGIN_STATE);
-        // The mirror engine loads the CLI with this machine's own loader: there are no imports to check.
-        if (release.engine === 'mirror') status = 'covered';
-        else {
-          const { files, artifacts } = result.manifest, engine = (files ?? artifacts).find(a => a?.name === 'nocturne');
-          status = await importStatus(release.binaries.nocturne, engine.sha256, cli, sha256, env.CODA_PLUGIN_STATE, signal);
-        }
-      } catch {}
-      if (status === 'covered') return { ...result, sha256 };
-      return compatibility(status, result.version, [], REFUSALS[status]);
+        return { ...result, sha256: await cliDigest(claudeBinary(), env.CODA_PLUGIN_STATE) };
+      } catch { return compatibility('check-failed', result.version, [], '出借机预检 Claude 失败，可重试'); }
     },
   });
 }
@@ -285,12 +235,11 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     schema: 'lend@1', name: 'Claude Code', requires: native ? WITH_LOGIN : REQUIRES,
     ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
       path: vars.CLAUDE_CONFIG_DIR + '/.credentials.json', keychainService: keychainService(vars.CLAUDE_CONFIG_DIR), keychainAccount: vars.USER }] },
-    harness: { source: command, sha256, jit: true, argv, env: vars },
+    harness: { source: command, sha256, argv, env: vars },
     home: guestHome,
     view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
     exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: FORWARDED_ENV },
     network: { tcp },
-    limits: { heapMiB: 64, threadMiB: 112 },
     startupFiles: CLAUDE_STARTUP_FILES,
   };
 }
@@ -303,7 +252,7 @@ export function lendProcess(launch, { manifest, callback, home, onRunning, secur
   execRead }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
   const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead });
-  const adapter = { descriptor, idle: () => false, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
+  const adapter = { descriptor, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);
   let grace, ended = false;

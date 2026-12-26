@@ -1,5 +1,5 @@
 // Parked behind CODA_CODEX_TEST_LEND. Only the native app-server belongs in the guest.
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,24 +20,16 @@ export function codexAdapter({ source, modelProxy } = {}) {
   if (process.env.CODA_CODEX_TEST_LEND !== '1') throw new Error('Codex Nocturne 出借仅供测试');
   const descriptor = {
     schema: 'lend@1', name: 'Codex', requires: ['workspace'],
-    limits: {
-      heapMiB: 64, // 2026-12-16 HVF 实测，Codex 0.177.3 的客体堆额度。
-      threadMiB: 128, // 2026-12-16 HVF 实测，在用线程栈与线程局部存储总额度。
-      maxThreads: 256, // 2026-12-16 HVF 实测，会话累计创建的工作线程上限。
-    },
     harness: {
       source: source ?? nativeCodex(),
       argv: ['app-server', ...cliArgs(config)],
       env: {
-        RUST_MIN_STACK: '524288', // 2026-12-16 HVF 实测，Rust 工作线程栈设为 512 KiB。
         CODEX_HOME: '/workspace/view/home/.codex',
-        CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', // 2026-12-16 HVF 实测，私有 HOME 内可写。
-        TMPDIR: '/workspace/view/home/.tmp', // 2026-12-16 HVF 实测，Nocturne 提供的可写临时目录。
+        CODEX_SQLITE_HOME: '/workspace/view/home/.codex/sqlite', // SQLite 库单独放在私有 HOME 的这个目录。
       },
       sandbox: { argv: ['-c', 'sandbox_mode="danger-full-access"'] },
     },
     home: { directories: ['.codex', '.codex/sqlite'] },
-    view: { directories: ['home/.codex', 'home/.codex/tmp', 'home/.codex/tmp/arg0-macos'] },
     exec: {
       rules: [
         { path: '/usr/bin/sandbox-exec', action: 'refuse', errno: 'EPERM' },
@@ -49,7 +41,7 @@ export function codexAdapter({ source, modelProxy } = {}) {
     credentials: [],
     startupFiles,
   };
-  return { descriptor, idle: () => false };
+  return { descriptor };
 }
 
 // The outer process speaks ACP. Only the child serving codex-acp's private app-server pipe runs lend.
@@ -90,7 +82,9 @@ if (import.meta.main) {
   }
   const proxy = process.env.CODA_CODEX_TEST_MODEL;
   if (proxy) {
-    adapter.descriptor.network = { tcpDefault: 'deny', tlsRoots: process.env.CODA_CODEX_TEST_TLS_ROOTS, tcp: { 'model.nocturne.test:443': proxy } };
+    adapter.descriptor.network = { tcpDefault: 'deny', tcp: { 'model.nocturne.test:443': proxy } };
+    adapter.descriptor.home.files['tls-roots.pem'] = await readFile(process.env.CODA_CODEX_TEST_TLS_ROOTS, 'utf8');
+    adapter.descriptor.harness.env.SSL_CERT_FILE = '/workspace/view/home/tls-roots.pem';
     adapter.descriptor.home.files['.codex/config.toml'] = `model = "gpt-5.4"
 chatgpt_base_url = "https://model.nocturne.test/backend-api"
 model_provider = "offline"

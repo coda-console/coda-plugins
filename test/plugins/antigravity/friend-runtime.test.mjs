@@ -81,7 +81,8 @@ test('only the Antigravity credential envelope is accepted', () => {
 // without mcp-forward; a Buffer is a real runner binary.
 async function release(dir, runner = 'current') {
   const hash = data => createHash('sha256').update(data).digest('hex');
-  const features = ['credentials', 'credential-writeback', 'idle-snapshot', 'workspace'];
+  const features = ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'linux-native', 'exec-read',
+    'startup-files'];
   if (runner === 'current') features.push('mcp-forward');
   const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
   const binary = Buffer.isBuffer(runner) ? runner : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
@@ -161,7 +162,7 @@ test('the friend catalog reuses models across login changes but rejects a tamper
   } });
   const catalog = await probe(host, [candidate(layer)]);
   assert.equal(existsSync(probeDirs[0]), false);
-  // A directory both of Nocturne's engines have: the mirror one has no /workspace/view/tmp.
+  // A directory the guest has: Nocturne makes its TMPDIR there.
   assert.match(sent, /"cwd":"\/workspace\/view\/home\/\.tmp"/);
   assert.deepEqual(catalog.readiness, { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'ready' } });
   assert.equal(catalog.defaultModel, 'm');
