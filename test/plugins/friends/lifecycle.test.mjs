@@ -25,7 +25,7 @@ registerHooks({ resolve: (specifier, context, next) =>
   specifier === './lib/gateway.mjs' && context.parentURL?.endsWith('/plugins/friends/main.mjs') ? { url: wrapped, shortCircuit: true } : next(specifier, context) });
 const main = await import('../../../plugins/friends/main.mjs');
 
-const SHARE = 'friends/session-share@1', PACKAGED = 'friends/packaged-access@1', USAGE = 'coda/usage@1', GATEWAY = 'coda/agent-runtime-gateway@1';
+const SHARE = 'friends/session-share@1', USAGE = 'coda/usage@1', GATEWAY = 'coda/agent-runtime-gateway@1';
 const key = c => `ed25519:${c.repeat(64)}`;
 // 走完眼下排着的异步步骤；不靠定时器，也就不真等。
 const ticks = async () => { for (let i = 0; i < 100; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -81,7 +81,7 @@ function host(dir) {
       return row;
     },
     async replace() {},
-    async delete({ kind, key }) { if (h.deleting) await h.deleting(kind); rows.delete(`${kind}\0${key}`); },
+    async delete({ kind, key }) { rows.delete(`${kind}\0${key}`); },
     async query({ kind }, operation) {
       if (kind === USAGE && operation === 'pending-settlements') return { settlements: h.pending, more: false };
       return { records: [], truncated: false };
@@ -124,19 +124,16 @@ for (const [where, broken] of [
     await ticks();
     assert.equal(timers.size, 0);
     assert.deepEqual(databases.opened.map(db => db.isOpen), Array(broken.databases).fill(false));
-    assert.equal(main.friendRounds(), undefined);
 
     broken.mend?.(dir);
     const plugin = await load(main, h.coda);
     await startup(timers);
     assert.equal(databases.open(), 2);
-    assert.ok(main.friendRounds());
     await plugin.stop();
     await ticks();
     assert.equal(timers.size, 0);
     assert.equal(databases.open(), 0);
     assert.equal(h.listeners.size, 0);
-    assert.equal(main.friendRounds(), undefined);
   });
 }
 
@@ -144,7 +141,6 @@ test('收尾有一步抛错：记日志，后面的照做，红包库仍关，�
   const h = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t), errors = t.mock.method(console, 'error', () => {});
   const plugin = await load(main, h.coda);
   await startup(timers);
-  assert.equal((await h.coda.list(PACKAGED)).length, 1);
   // 好友事实同步、Agent 网关与远程执行调用方的 stop() 都会因为这一样登记撤不下而抛错。
   h.stuck = new Set(['service graph-sync', `${GATEWAY}/catalog`, 'remote-exec/machine@1/exec']);
   await plugin.stop().catch(() => {});
@@ -153,64 +149,42 @@ test('收尾有一步抛错：记日志，后面的照做，红包库仍关，�
   assert.equal(timers.size, 0);
   // 只剩好友事实同步自己排在那一样后面的订阅（经 SDK 登记的由宿主收回），最后停的社交网关的订阅已撤。
   assert.deepEqual([...h.listeners].map(one => one.kind), ['friends/graph-sync@1']);
-  assert.deepEqual(await h.coda.list(PACKAGED), []);
   assert.ok(h.disposed.includes('friends/social@1/publish'));
   for (const name of h.stuck) assert.ok(errors.mock.calls.some(({ arguments: [text] }) => text.includes(`${name} 撤不下`)), name);
 });
 
-test('封装助手网关的记录撤不下来（宿主一直不答）：不拖住关库', async t => {
-  const h = host(stateDir(t)), databases = trackDatabases(t), deleting = Promise.withResolvers();
-  const plugin = await load(main, h.coda);
-  await ticks();
-  h.deleting = kind => (kind === PACKAGED ? deleting.promise : undefined);
-  const stopped = plugin.stop();
-  await ticks();
-  assert.equal(databases.open(), 0);
-  deleting.resolve();
-  await stopped;
-  assert.deepEqual(await h.coda.list(PACKAGED), []);
-});
-
-test('一次激活的收尾只收自己的：后来那次的定时器、库、订阅与图谱轮次都不动', async t => {
-  t.mock.method(console, 'error', () => {});   // 前一次的封装助手网关还登记着，后一次的会报冲突。
+test('一次激活的收尾只收自己的：后来那次的定时器、库与订阅都不动', async t => {
   const first = host(stateDir(t)), second = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t);
   const old = await load(main, first.coda);
   await startup(timers);
   const mine = new Set(timers), current = await load(main, second.coda);
   await startup(timers, 2 * STARTED);
   const theirs = [...timers].filter(timer => !mine.has(timer));
-  const rounds = main.friendRounds(), listening = second.listeners.size;
+  const listening = second.listeners.size;
   assert.equal(databases.open(), 4);
   await old.stop();
   await ticks();
   // 按是谁建的比：后一次的一个没撤，前一次的一个不剩。
   assert.deepEqual([theirs.filter(timer => timers.has(timer)).length, timers.size, databases.open(), first.listeners.size, second.listeners.size],
     [STARTED, STARTED, 2, 0, listening]);
-  assert.equal(main.friendRounds(), rounds);
   await current.stop();
   await ticks();
   assert.deepEqual([timers.size, databases.open(), second.listeners.size], [0, 0, 0]);
-  assert.equal(main.friendRounds(), undefined);
 });
 
-for (const held of [SHARE, PACKAGED]) {
-  test(`启动还停在写 ${held} 就收尾了：写回来之后不再往下建，什么也不留`, async t => {
-    const h = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t), writing = Promise.withResolvers(), { onDispose, dispose } = disposals();
-    const reached = Promise.withResolvers();
-    h.putting = kind => { if (kind !== held) return; reached.resolve(); return writing.promise; };
-    h.coda.onDispose = onDispose;
-    const started = main.activate(h.coda);
-    await reached.promise;
-    // 写到封装助手网关时后台启动都已发出：等它们建完再收尾，下面的「什么也不留」才验得到它们。
-    if (held === PACKAGED) await startup(timers);
-    await dispose();
-    writing.resolve();
-    await started;
-    await ticks();
-    assert.deepEqual([timers.size, databases.open(), h.listeners.size], [0, 0, 0]);
-    assert.deepEqual(await h.coda.list(PACKAGED), []);
-  });
-}
+test('启动还停在写会话分享记录就收尾了：写回来之后不再往下建，什么也不留', async t => {
+  const h = host(stateDir(t)), timers = trackTimers(t), databases = trackDatabases(t), writing = Promise.withResolvers(), { onDispose, dispose } = disposals();
+  const reached = Promise.withResolvers();
+  h.putting = kind => { if (kind !== SHARE) return; reached.resolve(); return writing.promise; };
+  h.coda.onDispose = onDispose;
+  const started = main.activate(h.coda);
+  await reached.promise;
+  await dispose();
+  writing.resolve();
+  await started;
+  await ticks();
+  assert.deepEqual([timers.size, databases.open(), h.listeners.size], [0, 0, 0]);
+});
 
 // 一笔红包结算正等 Core 回执的插件。
 async function settling(t) {

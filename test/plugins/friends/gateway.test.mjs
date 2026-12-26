@@ -87,6 +87,8 @@ async function gateway(t, options = {}) {
   t.after(async () => { await plugin?.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   // 网关用到的 Accord 读写走替身；写自己的网关记录、登记处理函数走测试宿主。
   plugin = await load(main, { ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch });
+  // 启动时撤旧封装寻址记录读过一次目录；各测试只看自己引发的读。
+  accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' }), ref = { kind: SOCIAL, id: local.id };
   const call = (operation, input = {}) => host.call(ref, operation, input);
   const status = async () => (await host.coda.list(SOCIAL, { scope: 'local' }))[0].status;
@@ -782,14 +784,16 @@ test('the protocol definition is valid and has only the friends, records, publis
 });
 
 // 直接建网关（不经 main.mjs）：内部签名入口不登记成操作，只能这样拿到。
-async function direct(t, options = {}) {
+async function direct(t, { seed, ...options } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'friends-gateway-'));
   const accord = accordFake(options), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
+  seed?.(accord);
   const gw = createGateway({ ...host.coda, get: ref => ref.kind === 'coda/accord@1' ? accord.get() : host.coda.get(ref), query: accord.query, call: accord.call, watch: accord.watch }, dir);
   t.after(async () => { gw.stop(); await host.close(); await rm(dir, { recursive: true, force: true }); });
   await gw.start();
+  accord.queries.length = 0;
   const [local] = await host.coda.list(SOCIAL, { scope: 'local' });
-  return { gw, accord, host, ref: { kind: SOCIAL, id: local.id } };
+  return { gw, accord, host, dir, ref: { kind: SOCIAL, id: local.id } };
 }
 
 // ---- 好友签名网关：私有种类的隔离与内部签名入口 ----
@@ -817,6 +821,22 @@ test('publish, a single retract and a retract of a whole kind refuse private kin
   assert.deepEqual(g.accord.calls.map(call => call.kind), ['friends/rpc', 'friends/rpcx']);
   // 暂停与恢复一个这类 kind 也不行（策略只收可发布的 kind）。
   await assert.rejects(g.self('policy.setKind', { kind: 'friends/rpc-call', paused: true }), error => error.code === 'invalid_input');
+});
+
+test('启动时撤掉本机还生效的旧封装寻址记录：只撤本机机器钥匙署名、正文非空的本机记录，撤过的不再签，通用网关仍不读这个种类', async t => {
+  const d = await direct(t, { seed: accord => {
+    accord.seed(ADDRESS, [B], { author: MK });
+    accord.seed(ADDRESS, [F1], { author: MK, local: false });
+    accord.seed(ADDRESS, [F2], { author: A });
+    accord.records.push({ author: MK, kind: ADDRESS, id: F3, version: 2, body: {}, local: true });
+  } });
+  assert.deepEqual(d.accord.calls, [{ kind: ADDRESS, id: B, body: {}, audience: [], signer: 'machine', expectAuthor: MK }]);
+  await rejects(d.host.call(d.ref, 'records', { kind: ADDRESS }));
+  d.gw.stop();
+  const again = createGateway({ ...d.host.coda, get: ref => ref.kind === 'coda/accord@1' ? d.accord.get() : d.host.coda.get(ref), query: d.accord.query, call: d.accord.call, watch: d.accord.watch }, d.dir);
+  t.after(() => again.stop());
+  await again.start();
+  assert.equal(d.accord.calls.length, 1);
 });
 
 test('a flush drops queued private entries without signing them, including ones queued before the upgrade, and sends the rest as usual', async t => {

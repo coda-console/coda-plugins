@@ -23,8 +23,6 @@
 //   execution-grant 与 forget；lineage 防环。
 // - 模型分享：列收到的通知和可分享的原生模型服务（lib/model-targets.mjs，`models.targets`）；授权正本在持有机，签发、改范围、撤销由好友页直调持有机，
 //   发现、接收与网关入站全由宿主原生处理。
-// - 目录封装助手的好友网关 friends/packaged-access@1（packaged.mjs）：启动最后登记，宿主截获全部来路并逐次交证据；
-//   默认不暴露任何候选，持有机机主在原授权上逐条启用后才可被发现。登记失败不影响上面各项。
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createAgentGateway } from './lib/agent-gateway.mjs';
@@ -45,7 +43,6 @@ import { sandboxHint } from './lib/rpc-format.mjs';
 import { createHolder } from './lib/rpc-holder.mjs';
 import { createRpcStore } from './lib/rpc-store.mjs';
 import { createTransitRuntimes } from './lib/transit-runtime.mjs';
-import { start as startPackaged } from './packaged.mjs';
 
 // `*.lookup`：只读查回带 requestId 的写操作结果（lib/request-log.mjs），不看重试窗口。
 const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'grants.lookup', 'ledger.list'];
@@ -53,31 +50,19 @@ const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.edit', 'agents.r
 const PACKET_ACTIONS = ['packets.list', 'packets.issue', 'packets.revoke', 'packets.lookup', 'packets.preview', 'packets.claim', 'packets.estimate', 'packets.sources',
   'packets.unresolved', 'packets.writeOff'];
 const TARGET_KIND = 'remote-exec/machine@1';
-// 此刻这次激活的图谱同步，只给 friendRounds 用；其余实例都属于各次激活自己（见 activate）。
-let graphSync = null;
-
-// 仅模块内部取当前图谱的只读轮次与取消信号，不登记对外操作。
-export function friendRounds(role) {
-  if (role === 'receiver') return graphSync?.receiverRounds;
-  if (role === 'provider') return graphSync?.providerRounds;
-  return graphSync?.rounds;
-}
-
 export async function activate(coda) {
   const dir = coda.plugin.state;
   // 这一次激活建的东西。收尾只收它们，不碰别的激活的。
   let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, lendingRecord = null, borrowedQuota = null;
-  let packetStore = null, settlement = null, packets = null, transit = null, graph = null, packaged = null, closed = false;
+  let packetStore = null, settlement = null, packets = null, transit = null, graph = null, closed = false;
   const handles = [];
   // 停下与启动没成时的收尾，先后都写在这里。每步互不连累：报错记日志，后面的照做。
   coda.onDispose(async () => {
     closed = true;
     const step = async (what, work) => { try { await work(); } catch (e) { console.error(`好友插件收尾，${what}出错：${e?.message ?? e}`); } };
-    // 一、停下产生新工作的，中间不等待。封装助手网关的回调用图谱的轮次与取消信号，先停它；删它的记录要等宿主，和后面的并行。
-    const withdrawn = step('撤封装助手网关', () => packaged?.dispose());
+    // 一、停下产生新工作的，中间不等待。
     for (const handle of handles) step('撤登记', () => handle?.dispose?.());
     step('停好友事实同步', () => graph?.stop());
-    if (graphSync === graph) graphSync = null;
     step('停转借', () => transit?.stop());
     step('停借用额度', () => borrowedQuota?.close());
     step('停借用对照', () => lendingRecord?.stop());
@@ -91,7 +76,6 @@ export async function activate(coda) {
     step('关红包库', () => packetStore?.close());
     step('停社交网关', () => gateway?.stop());
     step('停目录记录', () => machineRecord?.stop());
-    await withdrawn;
   });
   gateway = createGateway(coda, dir);
   const sessionShares = createSessionRead(coda, gateway, { dir });
@@ -154,7 +138,7 @@ export async function activate(coda) {
   // 先挂上再 start：网关订阅 Accord 时给的第一次（ADDED）就是启动时写的那一次。
   machineRecord = createMachineRecord(coda);
   handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
-  graph = graphSync = createGraphSync(coda, { dir });
+  graph = createGraphSync(coda, { dir });
   const graphAccord = gateway.onAccord(event => graph.onAccord(event));
   try {
     await graph.start();
@@ -212,8 +196,4 @@ export async function activate(coda) {
   lendingRecord = createLendingRecord(coda, { dir, grants: store && (async () => [...await store.listAgentGrants(), ...packetStore.agentRows()]), borrowed: agentGateway.borrowed });
   lendingRecord.start().catch(() => {});
   for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
-  try {
-    packaged = await startPackaged(coda);
-    if (closed) await packaged.dispose();
-  } catch (e) { console.error(`好友封装助手网关登记失败：${e?.message ?? e}`); }
 }

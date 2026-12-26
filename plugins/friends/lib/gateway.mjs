@@ -3,7 +3,7 @@
 // 发布、撤回、证书变化引起的冲洗互不交叉。
 import { identityTitles, shortAuthor } from '@coda-console/protocol/accord';
 import { mergeFriendRows } from './friends.mjs';
-import { MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind, checkPublish, entryKey, holdState, keyOf, retractKey, invalid, isPending, isPrivateKind, markRejected, markSynced,
+import { KIND_PACKAGED_ADDRESS, MAX_BODY_BYTES, canSkip, canonicalHash, certStateOf, checkId, checkKind, checkPublish, entryKey, holdState, keyOf, retractKey, invalid, isPending, isPrivateKind, markRejected, markSynced,
   nextSeq, queuePublish, queueRetract, readOutbox, withState, writeOutbox } from './outbox.mjs';
 import { readPolicy, setKindPaused } from './policy.mjs';
 import { KIND_CALL, RPC_KINDS, isAuthor, machineOf, senderField, signerOf } from './rpc-format.mjs';
@@ -75,6 +75,18 @@ export function createGateway(coda, dir) {
       if (e?.code === 'invalid_state') return { state: 'needs_cert', entry: withState(entry, 'needs_cert', message(e)), error: message(e) };
       if (REJECTED.has(e?.code)) return { state: 'error', entry: markRejected(entry, message(e)), error: message(e) };
       return { state: 'queued', entry: withState(entry, 'queued', message(e)), error: message(e) };
+    }
+  }
+
+  // 撤掉旧版好友封装访问发过的寻址记录：只撤本机机器钥匙署名、还生效的（正文、受众置空），撤过的不再签。
+  async function withdrawPackagedAddresses() {
+    const machine = machineOf((await accordState()).accord);
+    if (!machine) return;
+    const { records } = await pages({ kind: KIND_PACKAGED_ADDRESS, author: machine });
+    for (const record of records) {
+      if (record?.local !== true || record.author !== machine || !Object.keys(record.body ?? {}).length) continue;
+      live();
+      await coda.call(ACCORD, 'publish', { kind: KIND_PACKAGED_ADDRESS, id: record.id, body: {}, audience: [], signer: 'machine', expectAuthor: machine });
     }
   }
 
@@ -426,6 +438,7 @@ export function createGateway(coda, dir) {
       if (dir) await serial(purgeReserved).catch(() => {});
       try { watching = await coda.watch(ACCORD.kind, onChange, { id: ACCORD.id }); } catch { /* 没有 Accord：网关记录照样写 */ }
       await serial(refreshNow).catch(() => {});
+      await serial(withdrawPackagedAddresses).catch(e => console.error(`旧的好友封装寻址记录没能撤掉：${message(e)}`));
     },
     stop() {
       stopped = true;
