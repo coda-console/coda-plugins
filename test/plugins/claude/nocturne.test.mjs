@@ -1,6 +1,6 @@
 // A borrowed Claude session in Nocturne (lend@1 transparent-stdio, README「Nocturne 出借」): the description of the SDK's launch, the
 // choice between Nocturne and app-sealed, and turns through a fake `nocturne-lend` that runs the locked CLI on this machine.
-import { candidate, mcp, probe as sandboxProbe } from '../../helpers/nocturne-fixture.mjs';
+import { candidate, mcp, mirrored, probe as sandboxProbe } from '../../helpers/nocturne-fixture.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, hash, randomUUID } from 'node:crypto';
@@ -586,7 +586,7 @@ async function controller(t) {
 }
 
 // The isolated entry's session (isolated-entry.mjs) over the locked SDK, with `release` as its Nocturne.
-async function lent(t, { directory, release, endpoint, server, root, stderr, isolation = 'nocturne', now }) {
+async function lent(t, { directory, release, endpoint, server, root, stderr, isolation = 'nocturne', now, mirror }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(PATH|LANG|LC_\w+|USER|LOGNAME)$/.test(name)));
   const env = { ...host, SHELL: '/bin/zsh', HOME: directory, CODA_PLUGIN_STATE: directory, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -598,7 +598,8 @@ async function lent(t, { directory, release, endpoint, server, root, stderr, iso
   const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50, isolation, now,
     borrowed: { directory, server, isolated: { signal: new AbortController().signal },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
-      layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp], signal, env, binding, mac),
+      layer: { unready: (signal, binding) => layerUnready(release ? [(mirror ? mirrored : item => item)(candidate(release.manifest))] : [mcp],
+        signal, env, binding, mac),
         spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { manifest, callback: 'http://127.0.0.1:9/callback',
           home: layout.env.HOME, onRunning, stderr, sha256, ...mac }) } } });
   session.client = { notify: async () => {} };
@@ -724,6 +725,39 @@ test('a session through the built-in MCP and one in Nocturne each go on only und
     { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：Nocturne 不支持本版 Claude', data: { reason: 'unsupported' } });
   assert.deepEqual(JSON.parse(await readFile(binding)), bound);
   await refused('nocturne', undefined, undefined, { data: { reason: 'provider-missing' } });
+});
+
+test('with `engine-mirror` a session is begun and resumed on the mirror engine without an imports check; with the mark gone its engine is the default one again', { timeout: 180_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const endpoint = await model(t), server = await controller(t);
+  // Its default engine cannot run this CLI.
+  const release = await fakeRelease(t, TRANSPARENT, root, { locked: true, ...lacking });
+  const at = mirror => lent(t, { directory, release, endpoint, server, root, stderr: quiet, mirror });
+  const first = await at(true);
+  const { sessionId } = await first.session.open({ cwd: directory, ...opening });
+  assert.equal((await say(first.session, sessionId, 'mirror one')).stopReason, 'end_turn');
+  await first.session.close();
+  const binding = join(directory, 'sandbox-' + sessionId + '.json');
+  const bound = JSON.stringify({ provider: 'nocturne', implementation: 'nocturne', engine: 'mirror' });
+  assert.equal(await readFile(binding, 'utf8'), bound);
+  const again = await at(true);
+  await again.session.open({ cwd: directory, ...opening }, sessionId);
+  assert.equal((await say(again.session, sessionId, 'mirror two')).stopReason, 'end_turn');
+  await again.session.close();
+  const descriptors = (await release.runs()).map(run => run.descriptor);
+  assert.equal(descriptors.length, 2);
+  const pinned = createHash('sha256').update(await readFile(claudeBinary())).digest('hex');
+  for (const descriptor of descriptors) {
+    assert.equal(descriptor.engine, 'mirror');
+    assert.equal(descriptor.harness.sha256, pinned);
+  }
+  assert.equal(await release.probes(), 0);
+  t.mock.method(process.stderr, 'write', () => true);
+  await assert.rejects((await at(false)).session.open({ cwd: directory, ...opening }, sessionId),
+    { message: '这个会话在 Nocturne 里建立，Nocturne 未就绪：Nocturne 不支持本版 Claude', data: { reason: 'unsupported' } });
+  assert.equal(await release.probes(), 1);
+  assert.equal(await readFile(binding, 'utf8'), bound);
 });
 
 test('a launch whose MCP configuration cannot be read fails with why, and the session still closes', { timeout: 120_000 }, async t => {

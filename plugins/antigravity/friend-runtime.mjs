@@ -134,7 +134,7 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
         return frame.value.result;
       }
     }
-    const { initial, byModel } = await readCatalog(call, { cwd: '/workspace/view/tmp', mcpServers: [] });
+    const { initial, byModel } = await readCatalog(call, { cwd: '/workspace/view/home/.tmp', mcpServers: [] });
     const model = modelOption(initial.configOptions);
     const named = ({ value: id, name }) => ({ id, ...(name ? { name } : {}) });
     const models = choices(model).map(choice => {

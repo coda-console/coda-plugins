@@ -89,13 +89,14 @@ export const nocturne = { provider: 'nocturne', implementation: 'nocturne' };
 // Only absence means a pre-binding session. Unreadable or malformed bindings must never match.
 export async function readBinding(path) {
   try {
-    const { provider, implementation } = JSON.parse(await readFile(path, 'utf8'));
-    return { provider, implementation };
+    const { provider, implementation, engine } = JSON.parse(await readFile(path, 'utf8'));
+    return { provider, implementation, ...engine === 'mirror' && { engine } };
   } catch (error) {
     if (error.code !== 'ENOENT') return {};
   }
 }
 
+// The engine is no part of the match: with `engine-mirror` gone, a session begun on the mirror engine still opens, on the default one.
 export function matches(binding, identity) {
   return binding.provider === identity.provider && binding.implementation === identity.implementation;
 }
@@ -124,12 +125,15 @@ export async function selectLayer(candidates, descriptor, signal, { binding, req
   const external = candidates.filter(c => c.provider !== 'coda').sort((a, b) => key(a).localeCompare(key(b), 'en'));
   let failure;
   for (const candidate of external) {
-    const identity = { provider: candidate.provider, implementation: candidate.spec.implementation };
+    // `engine-mirror` in the record's features puts new sessions, and those already on it, on Nocturne's mirror engine. It is no
+    // feature of the runner's: `version` does not announce it.
+    const engine = candidate.spec.features?.includes('engine-mirror') && (!binding || binding.engine === 'mirror') && { engine: 'mirror' };
+    const identity = { provider: candidate.provider, implementation: candidate.spec.implementation, ...engine };
     if (binding && !matches(binding, identity)) continue;
     let result = refusal(candidate);
     if (!result) {
       const { manifestPath: path, manifestSha256: sha256, binaries } = candidate.resolved;
-      const release = { path, sha256, binaries };
+      const release = { path, sha256, binaries, ...engine };
       result = await locate(release, descriptor, signal, requestProjectRoot);
       if (result.supported && check) result = await check(result, release);
       if (result.supported) return { ...result, identity, release };
@@ -199,7 +203,8 @@ export async function locate(release, descriptor, signal, requestProjectRoot = f
   if (missing.length) return compatibility('feature-missing', short, missing);
   return { ...verified, ...compatibility('supported', short), projectRoot: requestProjectRoot && version.features.includes('project-root'),
     runnerVersion: versionLabel(version), supportsNetStats: version.features.includes('net-stats'),
-    supportsStartupFiles: version.features.includes('startup-files'), supportsExecRead: version.features.includes('exec-read') };
+    supportsStartupFiles: version.features.includes('startup-files'), supportsExecRead: version.features.includes('exec-read'),
+    ...release.engine && { engine: release.engine } };
 }
 
 // Runtime diagnostics are sanitized here and nowhere else: only values that fit these shapes ever leave the lend.
@@ -300,7 +305,7 @@ export async function runLend(adapter, { manifest, located, directory, callback,
       catalog: installed ? { state: 'probing' } : { state: 'error', reason: message } };
     onReadiness?.(readiness);
   }
-  const { binary, message, projectRoot, runnerVersion, supportsNetStats, supportsStartupFiles } = located
+  const { binary, message, projectRoot, runnerVersion, supportsNetStats, supportsStartupFiles, engine } = located
     ?? await locate(manifest, adapter.descriptor, signal, adapter.requestProjectRoot);
   if (signal?.aborted) return { code: 0 };
   if (message) {
@@ -359,9 +364,9 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   });
   // A runner without `startup-files` refuses the whole description for the field.
   const { startupFiles, ...plain } = descriptor, described = supportsStartupFiles ? descriptor : plain;
-  description.end(JSON.stringify(projectRoot
-    ? { ...described, requires: [...described.requires, 'project-root'], projectRoot: true }
-    : described));
+  description.end(JSON.stringify({ ...described,
+    ...projectRoot && { requires: [...described.requires, 'project-root'], projectRoot: true },
+    ...engine && { engine } }));
   const detach = frames?.observe(input, 0);
   frames?.observe(child.stdout, 1);
   input.pipe(child.stdin);

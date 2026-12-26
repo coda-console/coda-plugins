@@ -26,7 +26,7 @@ function fixture(t, extra = [], source = RELEASE) {
 }
 
 for (const pkg of NOCTURNE_PACKAGES) {
-  test(`${pkg.id} 暂存保留三个成员的原始内容和权限`, async t => {
+  test(`${pkg.id} 暂存保留全部成员的原始内容和权限`, async t => {
     const options = fixture(t, [], NOCTURNE_RELEASES[pkg.id]);
     await stage({ pkg, ...options });
     for (const [name, { mode }] of Object.entries(options.release.files)) {
@@ -52,6 +52,7 @@ test('Nocturne 任意成员大小、摘要或权限不符时不暂存任何文�
   for (const [name, change, problem] of [
     ['nocturne', { bytes: 0 }, /nocturne 大小不符/],
     ['nocturne-lend', { mode: '0644' }, /nocturne-lend 权限不符/],
+    ['pvm', { sha256: '0'.repeat(64) }, /pvm SHA-256 不符/],
     ['manifest.json', { sha256: '0'.repeat(64) }, /manifest.json SHA-256 不符/],
   ]) {
     const options = fixture(t);
@@ -62,24 +63,27 @@ test('Nocturne 任意成员大小、摘要或权限不符时不暂存任何文�
 });
 
 test('CLI 按待发包精准下载，未传 --pending 则暂存双平台，始终不改写主插件清单', t => {
-  const { dir, data, release } = fixture(t);
+  const { dir } = fixture(t);
   mkdirSync(join(dir, 'scripts/lib'), { recursive: true });
   for (const file of ['stage-nocturne.mjs', 'lib/platform-package.mjs', 'lib/observe-vm.mjs', 'observe-vm-lock.json'])
     copyFileSync(new URL(`../scripts/${file}`, import.meta.url), join(dir, 'scripts', file));
   mkdirSync(join(dir, 'plugins/nocturne'), { recursive: true });
   const artifacts = join(dir, 'plugins/nocturne/artifacts.json');
   writeFileSync(artifacts, '保持原样');
+  const archives = {};
   for (const { id } of NOCTURNE_PACKAGES) {
     const out = join(dir, 'plugins', id);
     mkdirSync(out);
-    writeFileSync(join(out, 'release.json'), JSON.stringify({ ...release, url: NOCTURNE_RELEASES[id].url }));
+    const { data, release } = fixture(t, [], NOCTURNE_RELEASES[id]);
+    writeFileSync(join(out, 'release.json'), JSON.stringify(release));
+    writeFileSync(join(dir, `${id}.tar`), data);
+    archives[release.url] = `${id}.tar`;
   }
-  writeFileSync(join(dir, 'archive.tar'), data);
   writeFileSync(join(dir, 'fetch.mjs'), `
     import { readFileSync } from 'node:fs';
     globalThis.fetch = async url => {
       console.log(url);
-      return new Response(readFileSync('archive.tar'));
+      return new Response(readFileSync(${JSON.stringify(archives)}[url]));
     };
   `);
   const run = name => {

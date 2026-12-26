@@ -1,8 +1,10 @@
 # @coda-console/nocturne-darwin-arm64
 
-供 Apple Silicon Mac 使用的纯 npm 平台包。包含 Developer ID（团队 `56A739S466`）签名的 `nocturne`、`nocturne-lend` 和原始 `manifest.json`，不含源码或安装脚本。
+供 Apple Silicon Mac 使用的纯 npm 平台包。包含 Developer ID（团队 `56A739S466`）签名的 `nocturne`、`nocturne-lend`、`pv`、`pvm` 和原始 `manifest.json`，不含源码或安装脚本。
 
-`nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
+`nocturne`、`nocturne-lend`、`pv` 和 `pvm` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
+
+`2.7.0` 的制品来自 nocturne 提交 `53fcd9d`，由 Developer ID（团队 `56A739S466`）签发，最低 macOS 26.0。带上新 Mac 引擎 `mirror`：默认引擎不变（描述不写 `engine` 时即 `hardware`），新引擎要在描述里写 `"engine":"mirror"` 才用；`pv`（启动器）和 `pvm`（监视器）只供它用，须与 `nocturne` 放在同一目录。
 
 `2.2.0` 的制品来自 nocturne 提交 `875bc65`，由 Developer ID（团队 `56A739S466`）签发。新增代次级脱敏的 `net-stats` 特性宣告（原始 TCP/DNS 计数与字节分桶）、只读控制套接字 `-control-readonly`（避免 HVF 抢占），以及统一的 fd 4 写调度器。仍保留纯 `arm64` 内嵌客体运行时，`agy 1.6.1` 的导入覆盖检查结果为 `uncovered: 0`。
 
@@ -28,6 +30,6 @@
 
 自 `1.2.0` 起，Nocturne 支持大映像按需装载、`nocturne-lend` 透明标准流（`transparent-stdio`）和钥匙串凭据条目，还支持 ICU 数字格式化和 `recv` 的 `MSG_PEEK` 探读（读取数据但不从接收队列移除）。policy 通过管道传递，policy 及其中的环境变量值均不写入磁盘。
 
-发布前在 coda-plugins 根目录运行 `node scripts/stage-nocturne.mjs`，从 [nocturne-darwin-arm64-875bc65 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-darwin-arm64-875bc65) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
+发布前在 coda-plugins 根目录运行 `node scripts/stage-nocturne.mjs`，从 [nocturne-darwin-arm64-53fcd9d Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-darwin-arm64-53fcd9d) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。更新锁定表时须同步递增 npm 版本。
 
 首发前须由包负责人本人在 npm 创建该包名（可用 `0.0.0` 占位），将 Trusted Publishing 绑定到 GitHub 仓库 `coda-console/coda-plugins` 的 `publish.yml` 并允许发布。合入 main 后由该工作流发布。

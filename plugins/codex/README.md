@@ -41,7 +41,7 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 
 现行出借仍走 `app-sealed`。Core 不设置 `CODA_CODEX_TEST_LEND`。只有显式设为 `1` 时，`agent/core-isolated-entry.mjs` 才在本进程复用 sealed 的 ACP 入口和锁定的 codex-acp。
 
-Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
+Codex 2.12.0 需要 Core 96，旧宿主沿用已发布的兼容版本。Codex 不自带平台包。Core 通过 `coda/agent-sandbox@1` 发现沙箱，向隔离入口与 `sandbox-catalog` 提供核验快照。正式借用只使用内置 MCP，隔离级别保持 `app-sealed`。仅在 `CODA_CODEX_TEST_LEND=1` 时要求已核验、就绪且放行的外部 `lend@1`，不满足就拒绝启动。测试夹具从 `LEND_E2E_RELEASE` 指定的目录提供制品清单并计算摘要。这条测试路上，`coda/agent-sandbox@1` 记录的 `spec.features` 含 `engine-mirror` 时用 Nocturne 的新 Mac 引擎 `mirror`（描述写 `"engine":"mirror"`）；现为试用，正式 Nocturne 插件不发这个标记。入口校验清单和两个可执行文件，子进程运行 `nocturne-lend`，把 codex-acp 的私有协议交给 Nocturne 内的原生 `codex app-server`。
 
 出借描述的 `startupFiles` 列出 Codex 启动时要找的工作区路径：`.git`、`.git/HEAD`、`.codex`、`.codex/config.toml`、`.codex/hooks.json`、`.codex/rules`、`.codex/agents`、`.codex/skills`、`.agents/skills`。运行器据此在客体启动前一次预热。只有 `version --json` 的 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到，发给旧运行器前会去掉，不写进 `requires`。借用配置的 `project_doc_max_bytes` 为 0，CLI 不找 `AGENTS.md`，清单里也不列。清单按锁定的 CLI 0.177.3 实测，升级 CLI 时要重新核对。
 
