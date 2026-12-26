@@ -265,6 +265,46 @@ const hostMcp = { name: 'coda', command: process.execPath,
 const toolCall = server => ({ toolCallId: 'call_1', name: `mcp_${server}_workflow_status`, status: 'pending', kind: 'other',
   title: `Run mcp_${server}_workflow_status`, rawInput: {} });
 
+const dist = '/runtime/dist/role.mjs';
+const ordinary = (entry, ...flags) => ({ ...hostMcp, args: [...entry, ...hostMcp.args.slice(1, 5), ...flags] });
+const source = [hostMcp.args[0]];
+
+for (const [kind, entry, flags] of [
+  ['distribution', [dist, 'mcp-shim'], ['--root']],
+  ['workspace', source, ['--as-told']],
+  ['no replay', source, ['--no-tool-replay']],
+  ['distribution workspace', [dist, 'mcp-shim'], ['--root', '--remote', '--as-told', '--no-tool-replay']],
+]) test('auto recognizes the ordinary host shim: ' + kind, async t => {
+  const server = ordinary(entry, ...flags);
+  const { request, sessionId, received, allowed } = await session(t, [server]);
+  const [native] = received.mcpServers;
+  assert.match(native.name, /^coda[0-9a-f]{16}$/);
+  assert.deepEqual(native, { ...server, name: native.name });
+  await request('session/set_mode', { sessionId, modeId: 'auto' });
+  await allowed(sessionId, toolCall(native.name));
+});
+
+test('auto checks the server of agy 1.6.1 call_mcp_tool permissions against the current open', async t => {
+  const server = ordinary(source, '--root');
+  const { request, sessionId, received, reached, allowed } = await session(t, [server]);
+  const name = received.mcpServers[0].name;
+  const args = { ServerName: name, ToolName: 'read_thread', Arguments: {} };
+  const call = { toolCallId: 'call_2', name: 'call_mcp_tool', args, rawInput: args };
+  await reached(sessionId, undefined, call);
+  await request('session/set_mode', { sessionId, modeId: 'auto' });
+  for (const other of [{ ...args, ServerName: 'coda' }, { ...args, ServerName: name + '_other' }, { ...args, ToolName: '' }]) {
+    await reached(sessionId, undefined, { ...call, args: other, rawInput: other });
+    await reached(sessionId, undefined, { ...call, args: other });
+    await reached(sessionId, undefined, { ...call, rawInput: other });
+  }
+  await reached(sessionId, undefined, { ...call, name: 'other' });
+  await reached(sessionId, undefined, { name: call.name, rawInput: args });
+  await allowed(sessionId, call);
+  await request('session/load', { sessionId, cwd: '/work', mcpServers: [server] });
+  await request('session/set_mode', { sessionId, modeId: 'auto' });
+  await reached(sessionId, undefined, call);
+});
+
 test('auto lets only the verified host MCP through on new and load', async t => {
   const thirdParty = { name: 'thirdparty', command: '/tmp/external-mcp', args: [], env: [] };
   const { p, request, sessionId, received, reached, allowed } = await session(t, [hostMcp, thirdParty]);
@@ -329,6 +369,9 @@ test('auto forwards same-name MCPs whose host definition is unverified or ambigu
   const { request, reached } = await session(t);
   const fake = { ...hostMcp, command: '/tmp/not-coda' };
   for (const mcpServers of [
+    [ordinary([dist, 'other'])], [ordinary([dist])], [ordinary(['dist/role.mjs', 'mcp-shim'])],
+    [ordinary([dist, 'mcp-shim'], '--extra')], [ordinary(source, '--root', '--root')],
+    [ordinary(source, '--as-told=false')], [ordinary(source, '--no-tool-replay', 'value')],
     [fake], [hostMcp, fake], [{ ...hostMcp, args: ['/somewhere/else.mjs', ...hostMcp.args.slice(1)] }],
     [{ ...hostMcp, env: [{ name: 'CODA_TOKEN', value: 'other-token' }] }],
     [{ ...hostMcp, args: hostMcp.args.with(2, 'other-thread') }],

@@ -41,6 +41,19 @@ test('Coda MCP tools reach Coda in auto-review mode without changing the session
   assert.deepEqual(actual, original);
 });
 
+const dist = join(tmpdir(), 'coda-runtime', 'dist/role.mjs');
+for (const [kind, entry] of [['source', [coda().args[0]]], ['distribution', [dist, 'mcp-shim']]]) {
+  test('the ' + kind + ' host shim keeps approval and 900 seconds with session flags', async () => {
+    for (const flags of [[], ['--root'], ['--remote'], ['--as-told'], ['--no-tool-replay'],
+      ['--root', '--remote', '--as-told', '--no-tool-replay']]) {
+      const server = { ...coda(), args: [...entry, '--thread', 'fixture-thread', '--socket', join(tmpdir(), 'mcp.sock'), ...flags],
+        env: [{ name: 'CODA_TOKEN', value: 'fixture-token' }] };
+      const build = async source => plain((await owner(source).createSessionConfig('/tmp/project', [], [server])).mcp_servers.coda);
+      assert.deepEqual(await build(patched), { ...await build(bundle), default_tools_approval_mode: 'approve', tool_timeout_sec: 900 });
+    }
+  });
+}
+
 test('a name alone, a different transport, command or shim, and malformed arguments grant no exception', async () => {
   const real = coda();
   const fixtures = [
@@ -48,6 +61,12 @@ test('a name alone, a different transport, command or shim, and malformed argume
     { name: 'coda', type: 'http', url: 'https://example.test/mcp', headers: [] },
     { ...real, command: '/tmp/other-node' }, { ...real, args: ['/tmp/mcp-shim.mjs', ...real.args.slice(1)] },
     { ...real, args: ['src/adapters/mcp-shim.mjs', ...real.args.slice(1)] },
+    { ...real, args: [dist, 'wrong-role', ...real.args.slice(1)] },
+    { ...real, args: [dist, ...real.args.slice(1)] },
+    { ...real, args: ['dist/role.mjs', 'mcp-shim', ...real.args.slice(1)] },
+    { ...real, args: [dist, 'mcp-shim', ...real.args.slice(1), '--unknown'] },
+    { ...real, args: [...real.args, '--root', '--root'] }, { ...real, args: [...real.args, '--socket', '/another'] },
+    { ...real, args: [...real.args, '--as-told=true'] }, { ...real, args: [...real.args, '--no-tool-replay', 'value'] },
     { ...real, args: [...real.args, '--extra'] }, { ...real, args: real.args.slice(0, 4) },
     { ...real, args: [real.args[0], '--thread', '', '--socket', real.args[4]] },
     { ...real, args: [real.args[0], '--thread', 'thread', '--socket', 'relative.sock'] }

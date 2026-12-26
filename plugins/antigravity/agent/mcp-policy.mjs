@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 const source = `${sep}src${sep}adapters${sep}mcp-shim.mjs`;
 const distribution = `${sep}dist${sep}role.mjs`;
 const flagOptions = { root: { type: 'boolean' }, remote: { type: 'boolean' }, packaged: { type: 'boolean' },
+  'as-told': { type: 'boolean' }, 'no-tool-replay': { type: 'boolean' },
   agent: { type: 'string', multiple: true }, tool: { type: 'string', multiple: true } };
 const absolute = value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0');
 
@@ -30,22 +31,23 @@ export function codaMcpDescriptor(params, { packaged = false } = {}) {
   if (packaged && [server.command, ...server.args].some(arg => typeof arg !== 'string' || arg.includes(process.env.CODA_TOKEN))) return;
   const [shim] = server.args;
   if (!absolute(shim)) return;
-  const offset = shim.endsWith(source) ? 1 : packaged && shim.endsWith(distribution) && server.args[1] === 'mcp-shim' ? 2 : 0;
+  const offset = shim.endsWith(source) ? 1 : shim.endsWith(distribution) && server.args[1] === 'mcp-shim' ? 2 : 0;
   if (!offset) return;
   const [threadFlag, thread, socketFlag, socket, ...flags] = server.args.slice(offset);
   if (threadFlag !== '--thread' || !thread || thread !== process.env.CODA_THREAD_ID ||
       socketFlag !== '--socket' || !absolute(socket) || basename(socket) !== 'mcp.sock') return;
   let options;
   try {
-    options = parseArgs({ args: flags, options: flagOptions, tokens: packaged });
+    options = parseArgs({ args: flags, options: flagOptions, tokens: true });
   } catch { return; }
+  const { values, tokens } = options;
+  const switches = tokens.filter(token => token.kind === 'option' && !flagOptions[token.name].multiple);
+  if (new Set(switches.map(token => token.name)).size !== switches.length || tokens.some(token => token.kind !== 'option')) return;
   if (packaged) {
-    const { values, tokens } = options;
     const names = values.tool ?? [];
-    if (!values.packaged || values.agent || names.some(name => !/^[\w.:-]{1,128}$/.test(name)) ||
-        ['root', 'remote', 'packaged'].some(name => tokens.filter(token => token.name === name).length > 1)) return;
+    if (!values.packaged || values.agent || names.some(name => !/^[\w.:-]{1,128}$/.test(name))) return;
   }
-  return { server, grants: packaged ? options.values.tool ?? [] : [] };
+  return { server, grants: packaged ? values.tool ?? [] : [] };
 }
 
 export function identifyCodaMcp(params) {
@@ -56,7 +58,19 @@ export function identifyCodaMcp(params) {
   // keeps the prefix distinct from native MCP config names and from other sessions' tool names.
   const name = `coda${randomBytes(8).toString('hex')}`;
   server.name = name;
-  return `mcp_${name}_`;
+  return name;
+}
+
+export function isCodaMcpCall(server, call) {
+  if (!server || typeof call?.name !== 'string') return false;
+  // agy 1.6.1 asks for the generic tool, with the routed server and tool in both argument fields.
+  if (call.name === 'call_mcp_tool') {
+    const { args, rawInput } = call;
+    return args?.ServerName === server && rawInput?.ServerName === server &&
+      typeof args.ToolName === 'string' && args.ToolName.length > 0 && args.ToolName === rawInput.ToolName;
+  }
+  const prefix = `mcp_${server}_`;
+  return call.name.startsWith(prefix) && call.name.length > prefix.length;
 }
 
 export function reportsMode(value) {
