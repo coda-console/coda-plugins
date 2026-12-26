@@ -12,6 +12,8 @@ import { promisify } from 'node:util';
 import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { candidate, layerFixture, probe } from '../../helpers/nocturne-fixture.mjs';
+import { workspaceExample } from './lend-example.mjs';
+import { locate } from '../../../plugins/antigravity/agent/lend.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -77,15 +79,13 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-// `runner`: 'current' answers the current version schema with every feature; 'no-forward' the current schema
-// without mcp-forward; a Buffer is a real runner binary.
-async function release(dir, runner = 'current') {
+// A version probe with all features or a single missing requirement.
+async function release(dir, missing) {
   const hash = data => createHash('sha256').update(data).digest('hex');
   const features = ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'linux-native', 'exec-read',
-    'startup-files'];
-  if (runner === 'current') features.push('mcp-forward');
+    'startup-files', 'mcp-forward'].filter(name => name !== missing);
   const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
-  const binary = Buffer.isBuffer(runner) ? runner : `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
+  const binary = `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
   const artifacts = [];
   for (const [name, data] of [['nocturne', 'nocturne'], ['nocturne-lend', binary]]) {
     await writeFile(join(dir, name), data, { mode: 0o700 });
@@ -97,10 +97,17 @@ async function release(dir, runner = 'current') {
   return { path, sha256: hash(bytes) };
 }
 
-async function refused(t, runner, message) {
+async function refused(t, missing, message) {
   t.mock.property(process, 'platform', 'darwin');
   const state = await mkdtemp(join(tmpdir(), 'agy-old-layer-'));
-  const layer = await release(state, runner);
+  const layer = await release(state, missing);
+  const { descriptor } = workspaceExample();
+  assert.deepEqual(descriptor.requires, ['credentials', 'workspace', 'mcp-forward', 'credential-writeback']);
+  assert.equal(descriptor.credentials[0].writeback, true);
+  assert.ok(descriptor.startupFiles.includes('.gemini/settings.json'));
+  const result = await locate(layer, descriptor);
+  assert.equal(result.supported, false);
+  assert.deepEqual(result.missing, [missing]);
   const host = createMockCoda({ plugin: { id: 'antigravity', state, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(state, { recursive: true, force: true }); });
   bind(host.coda);
@@ -128,8 +135,10 @@ async function refused(t, runner, message) {
   }
 }
 
-test('a runner without mcp-forward fails discovery and answers the first ACP request exactly once', t =>
-  refused(t, 'no-forward', `出借端 Nocturne 缺少 mcp-forward（Nocturne 6ca095a，Antigravity ${manifest.version}）`));
+for (const missing of ['mcp-forward', 'credential-writeback']) {
+  test(`a runner without ${missing} fails discovery and answers the first ACP request exactly once`, t =>
+    refused(t, missing, `出借端 Nocturne 缺少 ${missing}（Nocturne 6ca095a，Antigravity ${manifest.version}）`));
+}
 
 test('the friend catalog reuses models across login changes but rejects a tampered Nocturne', async t => {
   t.mock.property(process, 'platform', 'darwin');
