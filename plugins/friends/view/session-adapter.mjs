@@ -78,9 +78,19 @@ export async function list(members, ask, coda, onHolderGrants = () => {}) {
 
 // 页面读会话记录的条目（两种都读到才算读到）；`args` 是 coda.list 种类之后的参数。
 const sessionEntries = async (coda, ...args) => (await Promise.all(SESSION_KINDS.map(async kind => (await coda.list(kind, ...args)).map(entry => ({ ...entry, kind }))))).flat();
+// 一台的会话条目整理成可选的清单：Coda 自己的会话在两种记录里各有一条（ID 相同），只留 coda/thread@1 的（归档状态只有它有）；
+// 没归档的在前（自己或所属的最上层会话归档了都算归档），同样的新建的在前，没有创建时间的在后。
+function pickable(entries) {
+  const threads = new Set(entries.filter(entry => entry.kind === SESSION_KINDS[0]).map(entry => entry.id));
+  const archived = entry => entry.status?.archived === true || entry.status?.familyArchived === true;
+  const at = entry => Date.parse(entry.createdAt) || 0;
+  return entries.filter(entry => entry.kind === SESSION_KINDS[0] || !threads.has(entry.id)).map(entry => ({ entry, archived: archived(entry), at: at(entry) }))
+    .sort((a, b) => a.archived - b.archived || b.at - a.at);
+}
 /**
  * 全空间可授出的会话，每条带上它的持有机 `memberId`：装了好友插件的，页面直接向那台要它本机的会话记录（空间目录里别台的会话不含子会话）；
  * 在线却没装的只能从空间目录读。不问各台的模块（sessions.targets）：会话多的机器那一条回复会超过宿主给页面的消息上限（128 KiB），被丢掉后只能等到超时。
+ * 每台的按 pickable 去重、排序，归档了的带 `archived: true`。
  * 只列此刻能经 coda/resource-grant@1 授出的持有机：读不了它的授权簿的、装了好友插件却离线的、会话读不到的写进 problems，不影响别台。
  */
 export async function targets(members, coda) {
@@ -92,7 +102,7 @@ export async function targets(members, coda) {
     const [grants, entries] = await Promise.allSettled([coda.query(book(m.id), 'list', { limit: 1 }), entriesOf(m)]);
     if (grants.status === 'rejected') return { problem: { memberId: m.id, message: `不能经它授出跨机会话：${grants.reason.message}` } };
     if (entries.status === 'rejected') return { problem: { memberId: m.id, message: entries.reason.message } };
-    return { targets: entries.value.map(entry => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id })) };
+    return { targets: pickable(entries.value).map(({ entry, archived }) => ({ kind: entry.kind, id: entry.id, title: entry.spec?.title || entry.status?.title || entry.id, memberId: m.id, ...(archived ? { archived } : {}) })) };
   }));
   return { targets: reads.flatMap(read => read.targets ?? []),
     problems: [...members.filter(m => m.offline && m.loaded !== false).map(m => ({ memberId: m.id, message: offlineError(m).message })), ...reads.flatMap(read => read.problem ?? [])] };

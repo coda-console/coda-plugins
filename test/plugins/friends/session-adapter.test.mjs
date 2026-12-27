@@ -238,6 +238,15 @@ test('targets keep the child sessions another machine holds: the space directory
   assert.deepEqual(f.coda.log.lists.filter(([kind]) => kind === THREAD).map(([, machine]) => machine), [null, 'mac-b', 'mac-b2']);
 });
 
+test('targets list a Coda session once though both kinds have it, those not archived first and the newest first; one whose family is archived counts as archived', async () => {
+  const at = day => `2026-12-${day}T00:00:00.000Z`;
+  const f = four({ directory: { [THREAD]: [{ id: 't-old', owner: 'mac-b', createdAt: at('01') }, { id: 't-gone', owner: 'mac-b', createdAt: at('20'), status: { archived: true } },
+    { id: 't-family', owner: 'mac-b', createdAt: at('21'), status: { archived: false, familyArchived: true } }, { id: 't-new', owner: 'mac-b', createdAt: at('10') }],
+  'coda/session@1': [{ id: 't-gone', owner: 'mac-b', createdAt: at('20') }, { id: 't-new', owner: 'mac-b', createdAt: at('10') }, { id: 's-out', owner: 'mac-b', createdAt: at('05') }] } });
+  const { targets } = await sessions.targets(f.members, f.coda);
+  assert.deepEqual(targets.map(t => [t.kind, t.id, t.archived]), [[THREAD, 't-new', undefined], ['coda/session@1', 's-out', undefined], [THREAD, 't-old', undefined], [THREAD, 't-family', true], [THREAD, 't-gone', true]]);
+});
+
 test('v2 targets: holder A without the friends plugin lists its sessions from the space directory; a holder whose grant book cannot be read is left out and said so', async () => {
   const f = four({
     queries: { 'mac-b2 list': refused('not_found', '没有这个协议类型的 provider：coda/resource-grant@1') },

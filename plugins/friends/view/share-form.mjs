@@ -19,6 +19,8 @@ export const TYPE_TEXT = { session: '会话', agent: 'Agent', exec: '远程执�
 const PICK_TYPES = ['session', 'agent', 'exec', 'model'];
 const MACHINE_KIND = 'remote-exec/machine@1';
 const LABEL_MAX = 120;
+// 选择器每个持有机分组先画的条数，也是「显示更多」每次多画的条数：一台上可以有上万个会话，一次全画会卡住页面。
+const PICK_PAGE = 50;
 // 仅限目录要先到目标机探测（持有方最长等 30 秒），页面多等一会儿再算没有回应。
 const PROBE_WAIT_MS = 45_000;
 
@@ -125,17 +127,20 @@ export function writeNote(entry) {
  * 一个资源项：`{ key, type, id, name, sub, holder, holderName, holderHint, why, raw }`；`why` 是不能选的原因。按 `holder`（持有机 ID）分组、`holderName` 作组名，
  * 没有持有机 ID 的（红包的来源）按 `holderName` 分组；`holderHint`（可省）是条目上另外写明的持有机（同名持有机时带 ID 短尾号，见 holderLabel）。
  * `onPick(item)`；`types` 给了就出类型筛选（全部 / 会话 / Agent / 远程执行机器 / 模型）。`set` 的 `hints` 是按类型的空列表说明（筛到这一类却没有时显示）。
+ * 每组先画 PICK_PAGE 条，组名后写的是总数，没画出的点「显示更多」接着画；搜索与类型筛选都对全部条目，换了搜索词或类型就从头画起，换数据、选中不收起已展开的。
  * `set` 的 `pending` 是还在读的类型：读到的照常列出、可选，没读完的写在列表最上面；筛到的类型还没读完时不说成没有。
  * `onSearch(text, confirmed)`（可省）在每次输入后先调：`confirmed` 是这次是整段粘贴或按了回车（逐字输入为 false）；答 true 表示它已按输入的内容处理
  * （如粘贴的引用选中了条目），不再重画列表。
  */
 export function createPicker({ label, onPick, types = null, onEdit, onSearch }) {
   const search = h('input', { type: 'search', placeholder: '搜索名称或电脑', 'aria-label': `搜索${label}`, autocomplete: 'off', spellcheck: 'false',
-    oninput: e => { onEdit?.(); if (!onSearch?.(search.value, e.inputType === 'insertFromPaste')) drawList(); },
+    oninput: e => { onEdit?.(); if (!onSearch?.(search.value, e.inputType === 'insertFromPaste')) redraw(); },
     onkeydown: e => { if (e.key === 'Enter' && onSearch?.(search.value, true)) e.preventDefault(); } });
   const segs = types ? h('div', { class: 'segs', role: 'tablist', 'aria-label': '资源类型' }) : null;
   const list = h('div', { class: 'pick-groups', role: 'listbox', 'aria-label': label }), notes = h('div', {});
   let items = null, problem = null, hints = {}, pending = [], type = 'all', selected = null, frozen = false, failures = [], retry = null;
+  // 展开过的分组各画到第几条（键是分组的键）。
+  const limits = new Map();
   // 读不到的来源：哪类资源、哪台机器、原因，醒目写在列表上面，读到的照常可选；给了 retry 就带「重新读取」。
   function drawNotes() {
     fill(notes, failures.length ? h('div', { class: 'warn-box', role: 'alert' }, failures.map(one => h('p', {}, one)),
@@ -145,10 +150,12 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
   function drawSegs() {
     if (!segs) return;
     keepFocus(() => fill(segs, ['all', ...types].map(one => h('button', { type: 'button', role: 'tab', class: type === one ? 'on' : '', 'aria-selected': String(type === one), disabled: frozen,
-      'data-focus-id': `pick-type:${one}`, onclick: () => { onEdit?.(); type = one; drawSegs(); drawList(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
+      'data-focus-id': `pick-type:${one}`, onclick: () => { onEdit?.(); type = one; drawSegs(); redraw(); } }, one === 'all' ? '全部' : TYPE_TEXT[one]))));
   }
   // 条目各带稳定标识（data-focus-id）：选中、换数据重画后，键盘焦点回到重画出的同一个条目。
   function drawList() { keepFocus(paintList); }
+  // 筛出来的条目换了一批：各组从头画起。
+  function redraw() { limits.clear(); drawList(); }
   function paintList() {
     if (problem) return fill(list, h('p', { class: 'error' }, problem));
     if (items === null) return fill(list, h('p', { class: 'empty' }, '正在读取…'));
@@ -158,18 +165,22 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
     if (!shown.length) return fill(list, h('p', { class: 'empty' }, reading ?? (!q && hints[type] ? hints[type] : items.length ? '没有符合的资源' : failures.length ? '读到的来源里没有可选的资源' : '没有可选的资源')));
     const groups = new Map();
     for (const item of shown) { const key = item.holder ?? item.holderName; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); }
-    fill(list, reading ? h('p', { class: 'hint' }, reading) : null, [...groups.values()].map(group => {
+    fill(list, reading ? h('p', { class: 'hint' }, reading) : null, [...groups].map(([key, group]) => {
+      const limit = limits.get(key) ?? PICK_PAGE, rest = group.length - limit;
       const counts = new Map();
       for (const item of group) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
       return h('section', { class: 'pick-group' }, h('h5', { class: 'pick-head' }, group[0].holderName, h('span', { class: 'count' }, String(group.length))),
-        h('ul', { class: 'glist' }, group.map(item => h('li', {}, h('button', { class: 'pick', type: 'button', role: 'option', 'aria-selected': String(selected === item.key), 'data-focus-id': `pick:${item.key}`,
+        h('ul', { class: 'glist' }, group.slice(0, limit).map(item => h('li', {}, h('button', { class: 'pick', type: 'button', role: 'option', 'aria-selected': String(selected === item.key), 'data-focus-id': `pick:${item.key}`,
           disabled: frozen || Boolean(item.why), onclick: () => { if (!item.why && !frozen) onPick(item); } },
           h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, counts.get(item.name) > 1 ? `${item.name} · ${item.tag ?? item.id.slice(0, 8)}` : item.name),
             item.sub ? h('span', { class: 'g-sub truncate' }, item.sub) : null,
             // 同名持有机的短尾号单独一行、不截断（不跟着说明行在窄屏被省略号裁掉）。
             item.holderHint ? h('span', { class: 'g-sub holder' }, item.holderHint) : null),
           types ? h('span', { class: 'tag' }, TYPE_TEXT[item.type]) : null,
-          item.why ? h('span', { class: 'why' }, item.why) : null)))));
+          item.why ? h('span', { class: 'why' }, item.why) : null)))),
+        // 画完最后一批它就没了，焦点落到这一批的第一条。
+        rest > 0 ? h('button', { class: 'btn quiet small', type: 'button', disabled: frozen, 'data-focus-id': `pick-more:${key}`, 'data-focus-return': `pick:${group[limit].key}`,
+          onclick: () => { limits.set(key, limit + PICK_PAGE); drawList(); } }, `显示更多（还有 ${rest} 条）`) : null);
     }));
   }
   drawSegs();
@@ -177,10 +188,10 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
   return {
     node: h('div', { class: 'picker' }, search, segs, notes, list),
     set(next, why = null, notes = {}, unread = []) { items = next; problem = why; hints = notes; pending = unread; drawList(); },
-    setType(next) { type = next; drawSegs(); drawList(); },
+    setType(next) { type = next; drawSegs(); redraw(); },
     select(key) { selected = key; drawList(); },
     /** 清空搜索词。 */
-    clear() { search.value = ''; drawList(); },
+    clear() { search.value = ''; redraw(); },
     /** 读不到的来源（每条一句，含类型与机器）与重新读取。 */
     setFailures(next, onRetry = null) { failures = next; retry = onRetry; drawNotes(); },
     setFrozen(value) { if (frozen === value) return; frozen = value; search.disabled = value; drawSegs(); drawNotes(); drawList(); },
@@ -383,19 +394,25 @@ export function createShareForm(env) {
       holder: t.owner ?? t.gateway, holderName: nameOf(t.owner ?? t.gateway), why: !execGateway ? noExec : !t.available ? '远程执行没打开' : taken.has(t.id) ? '已授给 TA' : '', raw: t }));
     const agent = (f.catalog.agent ?? []).map(t => ({ key: `agent:${t.id}`, type: 'agent', id: t.id, name: t.title,
       holder: t.holder ?? t.gateway, holderName: t.machineName ?? nameOf(t.holder ?? t.gateway), why: !gateway ? noGateway : friend && !certifiedRoot(friend) ? '对方尚未完成身份认证，暂无法借出 Agent' : '', raw: t }));
+    // 同一个会话的两种记录在清单里合成一条，授过哪一种都算已授给 TA。
+    const rows = env.outRows(friend), given = new Set((rows ?? []).filter(r => r.type === 'session' && SESSION_LIVE.includes(r.status)).map(r => `${r.resource.holder}\u0000${r.resource.id}`));
+    const takenSession = t => (rows ? given.has(`${t.memberId}\u0000${t.id}`) : sessionTaken(friend, t.memberId, t.kind, t.id));
     const session = (f.catalog.session ?? []).map(t => {
       const member = memberById(t.memberId);
-      return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
-        why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : sessionTaken(friend, t.memberId, t.kind, t.id) ? '已授给 TA' : '', raw: t };
+      return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.archived ? `${t.kind} · 已归档` : t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
+        why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : takenSession(t) ? '已授给 TA' : '', raw: t };
     });
     const modelTaken = (holder, id) => (env.outRows(friend) ?? []).some(r => r.type === 'model' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.id === id);
     const model = (f.catalog.model ?? []).map(t => ({ key: `model:${t.memberId}:${t.id}`, type: 'model', id: t.id, name: t.name, sub: models.apiText(t.api), holder: t.memberId, holderName: nameOf(t.memberId),
       why: models.unavailable(t, memberById(t.memberId)) ?? (!friend ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法分享模型' : modelTaken(t.memberId, t.id) ? '已授给 TA' : ''),
       raw: t }));
-    const all = [...session, ...agent, ...exec, ...model], holders = all.map(item => [item.holder, item.holderName]);
+    const all = [...session, ...agent, ...exec, ...model], keyOf = item => `${item.holder}\u0000${item.holderName}`;
+    // 持有机没几台、条目可以上万：每台的显示名只算一次。
+    const holders = new Map(all.map(item => [keyOf(item), [item.holder, item.holderName]])), others = [...holders.values()];
+    const labels = new Map([...holders].map(([key, [id, name]]) => [key, labelOf(id, name, others)]));
     // 同名持有机：条目上也写明带短尾号的持有机（Agent 的说明行本来就写出借机）。
     return all.map(item => {
-      const holderName = labelOf(item.holder, item.holderName, holders);
+      const holderName = labels.get(keyOf(item));
       return { ...item, holderName, ...(item.type === 'agent' ? { sub: `出借机：${holderName}` } : holderName !== item.holderName ? { holderHint: `持有机 ${holderName}` } : {}) };
     });
   }
