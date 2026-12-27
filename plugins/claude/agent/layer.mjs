@@ -21,7 +21,8 @@ const LINUX_REQUIRES = [...REQUIRES, 'linux-native', 'linux-exec', 'startup-file
 const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writeback'];
 // A runner with it shows Claude Code the project machine's whole tree, not the workspace alone, and in it the directory that machine
 // has for the session (`projectEnvironment.sessionTmp`), where Claude Code then keeps its temporary files: a command's output is
-// where commands run. All but these directories, the system Claude Code itself runs by on the lender and the guest's own.
+// where commands run. All but these directories, the system Claude Code itself runs by on the lender and the guest's own: the runner's
+// list, the same on every lender (lend@1 `machine-tree`). It refuses a workspace under one of them, not asked for the tree then.
 const MACHINE_TREE = 'machine-tree';
 const GUEST_ROOTS = new Set(['workspace', 'usr', 'bin', 'sbin', 'lib', 'lib32', 'lib64', 'libx32', 'etc', 'proc', 'sys', 'dev', 'run']);
 // Where Claude Code refreshes a native login.

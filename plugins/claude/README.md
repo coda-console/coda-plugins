@@ -116,7 +116,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 **看到整台项目机（1.37.0 起，目前只在 Linux 出借生效）。** Claude Code 会把后台命令的输出、太长的结果写进自己的临时目录，再让模型用 `cat` 或 `Read` 去看。命令在项目机上跑，这个目录却在出借机上，`cat` 就读不到。所以运行器的 `features` 含 `machine-tree`，项目机又在 `projectEnvironment` 里给了 `sessionTmp` 时：
 
-- 描述的 `requires` 加 `machine-tree`，客体看到项目机的整棵目录树，路径与项目机相同。仍在出借机上的只有 Claude Code 自己运行要用的 `/usr`、`/bin`、`/sbin`、`/lib*`、`/etc`、`/proc`、`/sys`、`/dev`、`/run` 和客体的 `/workspace`（含私有 HOME）。这些路径用 `Read` 读到的是出借机的内容，要看项目机的就在 Bash 里 `cat`。
+- 描述的 `requires` 加 `machine-tree`，客体看到项目机的整棵目录树，路径与项目机相同。仍在出借机上的只有 Claude Code 自己运行要用的 `/usr`、`/bin`、`/sbin`、`/lib*`、`/etc`、`/proc`、`/sys`、`/dev`、`/run` 和客体的 `/workspace`（含私有 HOME）。这张名单由运行器定死，不随出借机的系统配置变（解析器配置指到 `/var` 之类的目录也不占用它），插件照它判断。这些路径用 `Read` 读到的是出借机的内容，要看项目机的就在 Bash 里 `cat`。
 - `CLAUDE_CODE_TMPDIR` 指到 `sessionTmp`，即项目机给这个会话的临时目录，与在项目机上直接运行时是同一处。命令的输出和读它的命令因此在同一台机器上，任务的输出文件、`Read`、`cat` 看到的一致。登录凭据、`CLAUDE_CONFIG_DIR` 和 HOME 不动，仍在出借机的私有目录。
 - 在工作区以外，`Grep`、`Glob` 仍在客体里遍历挂载，很慢；说明里提醒 Claude 改在 Bash 里用 `rg`、`grep` 或 `find`。
 - 代价：命令的输出由 Claude Code 写回项目机，每条命令多约两次往返。

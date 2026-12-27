@@ -318,6 +318,9 @@ test('a session\'s own directory on the project machine: Claude Code\'s temporar
   assert.deepEqual([chosen.supported, chosen.tmp], [true, TMP]);
   assert.equal((await asked(tree)).harness.env.CLAUDE_CODE_TMPDIR, undefined);
   assert.ok((await asked(tree)).requires.includes('machine-tree'));
+  // Any other directory of its root is that machine's, one the lender's own files are in too.
+  const other = { root: '/var/lib/repo', sessionTmp: '/var/lib/coda/tmp/session-1' };
+  assert.equal((await choose(tree, other)).tmp, other.sessionTmp);
   // An older Coda on the project machine, an older runner here, and paths the sandbox has for itself: as before.
   for (const [runner, facts] of [[tree, undefined], [tree, { root: FACTS.root }], [older, FACTS], [tree, { ...FACTS, root: '/workspace/repo' }],
     [tree, { ...FACTS, sessionTmp: '/run/user/1000/coda/session-1' }], [tree, { ...FACTS, root: '/usr/src/repo' }]]) {
