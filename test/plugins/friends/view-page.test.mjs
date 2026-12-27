@@ -4016,6 +4016,19 @@ test('a session already granted to TA is marked 已授给 TA in the picker and c
   assert.deepEqual(book.grants.map(g => [g.grantId, g.state]), [['g1', 'revoked'], ['g2', 'active']]);
 });
 
+test('a Coda session listed once is judged by the kind it would be granted as: a grant TA holds on its coda/session@1 record leaves it pickable, and a coda/thread@1 grant is issued', async t => {
+  const both = { id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }, held = v2Grant('g-old', { resource: { kind: 'coda/session@1', id: 'ta', holder: 'a' } });
+  const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': [both], 'coda/session@1': [both] },
+    grants: (target, op, input) => (op === 'issue' ? v2Grant('g-new', { resource: input.resource }) : { grants: target.id === 'a' && (!input.resource || input.resource.kind === 'coda/session@1') ? [held] : [] }) });
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('A 上的会话'), form).length, 1);
+  const item = pickIn(page, form, 'A 上的会话');
+  assert.ok(!('disabled' in item.attrs) && !item.textContent.includes('已授给 TA'), item.textContent);
+  item.fire('click');
+  buttonIn(page, footOf(page, form), '授权只读').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => c.input.resource), [{ kind: 'coda/thread@1', id: 'ta', holder: 'a' }]);
+});
+
 test('opened again from the session entry for a session TA already holds, with TA\'s detail closed: the form checks the holder by itself, says 已授给 TA and lets nothing be submitted; with the detail open it says the same', async t => {
   const book = pageBook(), { share } = gateways(), args = { sessionShare: { kind: 'coda/thread@1', id: 'tc', title: 'C 上的会话', memberId: 'c' } };
   const { page, log } = await open(t, { machines: [A, B, BARE_C], args, share, grants: book.handle });

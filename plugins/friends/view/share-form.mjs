@@ -341,10 +341,13 @@ export function createShareForm(env) {
   // TA 的详情开着时看它投影出的授出行；没开（如从会话入口预填）时看这张表单此刻向持有机核对的结果（checkHeld 的 `f.held`）。
   const heldKey = (holder, kind, id, friend) => [holder, kind, id, sessions.personRoot(friend)].join('\u0000');
   const heldOf = (holder, kind, id, friend) => (f.held?.key === heldKey(holder, kind, id, friend) ? f.held : null);
-  const sessionTaken = (friend, holder, kind, id) => {
-    const rows = env.outRows(friend);
-    return rows ? rows.some(r => r.type === 'session' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.kind === kind && r.resource.id === id)
-      : heldOf(holder, kind, id, friend)?.state === 'held';
+  // 只认同一种类的记录：coda/thread@1 与 coda/session@1 各有各的授权，授了一种不等于授了另一种。给回按（持有机, 种类, ID）判断的函数，
+  // 授出行只算一次：选择器要对上万个会话逐条问。
+  const sessionTakenBy = friend => {
+    const rows = env.outRows(friend), keyOf = (...session) => session.join('\u0000');
+    if (!rows) return (holder, kind, id) => heldOf(holder, kind, id, friend)?.state === 'held';
+    const live = new Set(rows.filter(r => r.type === 'session' && SESSION_LIVE.includes(r.status)).map(r => keyOf(r.resource.holder, r.resource.kind, r.resource.id)));
+    return (...session) => live.has(keyOf(...session));
   };
   // TA 的详情没开时，每次选定（或重选）个人好友与会话都向持有机重新核对 TA 此刻对它的有效授权：只记此刻选定的这一份
   // `{ key, seq, state: checking | held | none | failed, message }`，按递增的 seq 丢掉已换掉的那次核对晚到的回答。
@@ -395,13 +398,11 @@ export function createShareForm(env) {
       holder: t.owner ?? t.gateway, holderName: nameOf(t.owner ?? t.gateway), why: !execGateway ? noExec : !t.available ? '远程执行没打开' : taken.has(t.id) ? '已授给 TA' : '', raw: t }));
     const agent = (f.catalog.agent ?? []).map(t => ({ key: `agent:${t.id}`, type: 'agent', id: t.id, name: t.title,
       holder: t.holder ?? t.gateway, holderName: t.machineName ?? nameOf(t.holder ?? t.gateway), why: !gateway ? noGateway : friend && !certifiedRoot(friend) ? '对方尚未完成身份认证，暂无法借出 Agent' : '', raw: t }));
-    // 同一个会话的两种记录在清单里合成一条，授过哪一种都算已授给 TA。
-    const rows = env.outRows(friend), given = new Set((rows ?? []).filter(r => r.type === 'session' && SESSION_LIVE.includes(r.status)).map(r => `${r.resource.holder}\u0000${r.resource.id}`));
-    const takenSession = t => (rows ? given.has(`${t.memberId}\u0000${t.id}`) : sessionTaken(friend, t.memberId, t.kind, t.id));
+    const sessionTaken = sessionTakenBy(friend);
     const session = (f.catalog.session ?? []).map(t => {
       const member = memberById(t.memberId);
       return { key: `session:${t.memberId}:${t.id}`, type: 'session', id: t.id, name: t.title || t.id, sub: t.archived ? `${t.kind} · 已归档` : t.kind, holder: t.memberId, holderName: nameOf(t.memberId),
-        why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : takenSession(t) ? '已授给 TA' : '', raw: t };
+        why: !friend || !member ? '' : !sessions.personRoot(friend) ? '对方尚未完成个人证书认证，暂无法授权会话' : sessionTaken(t.memberId, t.kind, t.id) ? '已授给 TA' : '', raw: t };
     });
     const modelTaken = (holder, id) => (env.outRows(friend) ?? []).some(r => r.type === 'model' && SESSION_LIVE.includes(r.status) && r.resource.holder === holder && r.resource.id === id);
     const model = (f.catalog.model ?? []).map(t => ({ key: `model:${t.memberId}:${t.id}`, type: 'model', id: t.id, name: t.name, sub: models.apiText(t.api), holder: t.memberId, holderName: nameOf(t.memberId),
@@ -582,7 +583,7 @@ export function createShareForm(env) {
       if (!member) return { problem: '找不到这个会话所在的电脑' };
       if (!root) return { problem: sessions.PERSON_REQUIRED };
       const target = { kind: r.raw.kind, id: r.id };
-      if (sessionTaken(friend, member.id, target.kind, target.id)) return { problem: '已授给 TA' };
+      if (sessionTakenBy(friend)(member.id, target.kind, target.id)) return { problem: '已授给 TA' };
       if (!env.outRows(friend)) {
         const held = heldOf(member.id, target.kind, target.id, friend);
         if (held?.state === 'failed') return { problem: `核对不了 TA 是否已有这个会话的授权（${held.message}），核对清楚之前不授出`, recheck: true };
