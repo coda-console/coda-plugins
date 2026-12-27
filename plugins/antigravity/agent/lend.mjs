@@ -298,7 +298,8 @@ export async function runLend(adapter, { manifest, located, directory, callback,
   requests.abort();
   signal?.removeEventListener('abort', stop);
   input.unpipe(child.stdin);
-  if (!running && readiness?.installed !== false && exit.code !== 0)
-    report({ installed: false, message: startup[exit.code] ?? '出借运行器启动失败' });
-  return { ...exit, readiness };
+  // A runner that ended without refusing: the refusal reported for it is assumed, not its own, which `unreported` says.
+  const unreported = !running && readiness?.installed !== false && exit.code !== 0;
+  if (unreported) report({ installed: false, message: startup[exit.code] ?? '出借运行器启动失败' });
+  return { ...exit, readiness, ...unreported && { unreported } };
 }

@@ -117,7 +117,7 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
   const directory = await mkdtemp(join(root, 'catalog-probe-'));
   const input = new PassThrough(), output = new PassThrough();
   const frames = readFrames(Readable.toWeb(output), { maxBytes: MAX_BYTES });
-  let status, agentCapabilities, failure, callId = 0;
+  let status, outcome, agentCapabilities, failure, callId = 0;
   const done = launch(antigravityAdapter({ source, catalog: true }), { directory, located, input, output, signal,
     onReadiness: value => { status = value; }, onLog: log => console.error(log.message) }).finally(() => output.end());
   try {
@@ -147,13 +147,15 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
   } finally {
     stop.abort();
     try { await frames.return(); }
-    finally { await done; }
+    finally { outcome = await done; }
     await rm(directory, { recursive: true, force: true });
   }
   // Judged only once the runner has ended: the readiness of a refused start can follow the ACP error it answers with.
   // A refused start and a configuration agy answers stay as they are; any other failure may pass. Only a refusal has a
-  // `reason` in `data.nocturne`: the runner answers so too when a guest that started ends midway.
-  const retry = status?.installed !== false && !failure.data?.nocturne?.reason && !(failure instanceof CatalogError) && !cancellation.aborted;
+  // `reason` in `data.nocturne`: the runner answers so too when a guest that started ends midway. A signal that ends a runner
+  // which refused nothing is no refusal, though runLend reports one for it.
+  const killed = !!(outcome?.signal && outcome.unreported);
+  const retry = (status?.installed !== false || killed) && !failure.data?.nocturne?.reason && !(failure instanceof CatalogError) && !cancellation.aborted;
   return { models: [], failed: true, agentCapabilities, installed: false, ...retry && { retry },
     credentials: status?.credentials.state, reason: status?.catalog.reason ?? '出借机 Antigravity 模型目录探测失败' };
 }

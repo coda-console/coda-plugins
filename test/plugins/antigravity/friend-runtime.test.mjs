@@ -13,7 +13,7 @@ import { readFrames } from '@coda-console/protocol/frames';
 import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plugins/antigravity/friend-runtime.mjs';
 import { candidate, layerFixture, probe } from '../../helpers/nocturne-fixture.mjs';
 import { workspaceExample } from './lend-example.mjs';
-import { locate } from '../../../plugins/antigravity/agent/lend.mjs';
+import { locate, runLend } from '../../../plugins/antigravity/agent/lend.mjs';
 import { LIMITS } from '../../../plugins/antigravity/agent/catalog.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
@@ -80,17 +80,18 @@ test('only the Antigravity credential envelope is accepted', () => {
   assert.equal(signIn('{"auth_method":"x","token":"x"}'), null);
 });
 
-// A version probe with all features or a single missing requirement.
-async function release(dir, missing) {
+// A version probe with all features or a single missing requirement; `run` is the shell that stands for `nocturne-lend run`.
+async function release(dir, missing, run) {
   const hash = data => createHash('sha256').update(data).digest('hex');
   const features = ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'linux-native', 'exec-read',
     'startup-files', 'mcp-forward'].filter(name => name !== missing);
   const version = { schema: 'nocturne-lend-version@1', version: '6ca095a', protocols: ['lend@1'], features };
-  const binary = `#!/bin/sh\necho '${JSON.stringify(version)}'\n`;
+  const script = run ? `if [ "$1" = run ]; then ${run}; fi\n` : '';
+  const binary = `#!/bin/sh\n${script}echo '${JSON.stringify(version)}'\n`;
   const artifacts = [];
   for (const [name, data] of [['nocturne', 'nocturne'], ['nocturne-lend', binary]]) {
     await writeFile(join(dir, name), data, { mode: 0o700 });
-    artifacts.push({ name, path: name, size: data.length, sha256: hash(data) });
+    artifacts.push({ name, path: name, size: Buffer.byteLength(data), sha256: hash(data) });
   }
   const path = join(dir, 'manifest.json');
   const bytes = JSON.stringify({ schema: 'nocturne-release@1', artifacts });
@@ -233,12 +234,12 @@ test(`catalog refuses a failed probe without local details: ${reason}`, async t 
 });
 
 // A friend runtime whose probes are contributed as Core does, with what each contribution answers.
-async function lender(t, probeLaunch) {
+async function lender(t, probeLaunch, run) {
   t.mock.property(process, 'platform', 'darwin');
   const dir = await mkdtemp(join(tmpdir(), 'agy-friend-retry-'));
   const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
   t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
-  const layer = await release(dir);
+  const layer = await release(dir, undefined, run);
   const source = join(dir, 'agy');
   await writeFile(source, 'agy');
   bind(host.coda, source);
@@ -406,6 +407,27 @@ test('grouped thinking levels are read as the choices of their groups', async t 
   const { readiness, models } = await spec();
   assert.equal(readiness.catalog.state, 'ready');
   assert.deepEqual(models.map(({ id, efforts }) => [id, efforts]), [['m', [{ id: 'low', name: 'Low' }, { id: 'high' }]]]);
+});
+
+// A readiness notification on the runner's control channel.
+const tell = params => `echo '${JSON.stringify({ jsonrpc: '2.0', method: 'readiness', params })}' >&4`;
+const unstarted = '出借运行器启动失败';
+
+for (const [name, run, answer, reason] of [
+  ['that a signal ends before it reports anything', 'kill -TERM $$', { retry: true }, unstarted],
+  ['that a signal ends once it has reported a ready guest', `${tell({ installed: true, credentials: 'ready' })}; kill -KILL $$`,
+    { retry: true }, unstarted],
+  ['that refuses and is then ended by a signal', `${tell({ installed: false, message: lateRefusal })}; kill -TERM $$`, undefined, lateRefusal],
+  ['that refuses and exits', `${tell({ installed: false, message: lateRefusal })}; exit 69`, undefined, lateRefusal],
+  ['that exits 66', 'exit 66', undefined, '出借运行器与插件版本不匹配'],
+  ['that exits 69', 'exit 69', undefined, '出借运行器未就绪'],
+]) test(`through runLend, a runner ${name} ${answer ? 'asks' : 'does not ask'} Core to probe again`, async t => {
+  const { layer, contribute, spec } = await lender(t, runLend, run);
+  assert.deepEqual(await contribute([candidate(layer)]), answer);
+  const { readiness, models } = await spec();
+  assert.equal(readiness.installed, false);
+  assert.deepEqual(readiness.catalog, { state: 'error', reason });
+  assert.deepEqual(models, []);
 });
 
 test('a cancelled catalog probe does not ask Core to probe again', async t => {
