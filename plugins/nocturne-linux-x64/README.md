@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.10.1` 的制品来自 nocturne 提交 `1604bb8`（[nocturne-linux-amd64-1604bb8](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-1604bb8)，归档 SHA-256 `017ae417cc1302960c4f0192ef09102aee6fefac2f69ad83d8f9fcd0bc0ba26f`），修准 `nocturne-lend init --install` 的消息：自动升级授权没写成时写明原有授权不变；写授权和清退旧版服务互不影响，没做成的都写进消息。沙箱本身没有改动。
+
 `2.10.0` 的制品来自 nocturne 提交 `57c86e3`（[nocturne-linux-amd64-57c86e3](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-57c86e3)，归档 SHA-256 `32adadce936a645ec71a08b96c46cca091f7b24ca365bd78ecaf52becdd2099e`），Linux 沙箱减少对管理员的依赖：私有 HOME 与工作区的 FUSE 改在沙箱自己的挂载命名空间里挂载，不再需要 `fusermount3`；系统不限制普通程序建用户命名空间时，会话直接用本包里的 `nocturne`，不要求 `/usr/lib/coda/nocturne`；新增 `nocturne-lend init --install`，由 root 核对后整体替换受保护目录里的制品。替换后、安装完成（删除安装记录）前的任何失败都会尝试换回原来的制品，是否换回以命令输出的消息为准；安装完成后才失败的（旧版服务没有清退）保留新制品。
 
 `2.9.3` 的制品来自 nocturne 提交 `3a4c4b5`（[nocturne-linux-amd64-3a4c4b5](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-3a4c4b5)，归档 SHA-256 `e36f24970c6427f6f897222ee934b11eb570c6e3fcbdc5f991f70f8fb4d6a547`），修复出借会话里直接覆盖已有文件（`>`、`cp`、`tee` 等以 `O_TRUNC` 打开）时报错并清空项目机上该文件的问题：清空与写入都按打开时的版本提交，对方同时改过时返回 `EBUSY`，保留对方内容。
