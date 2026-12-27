@@ -78,7 +78,7 @@ export function sandboxCatalog(coda, id, probe) {
     if (record.kind !== kind || record.id !== id) return;
     const run = () => probe(candidates);
     queue = queue.then(run, run);
-    await queue;
+    return queue;
   });
   return () => { handle.dispose(); return queue; };
 }

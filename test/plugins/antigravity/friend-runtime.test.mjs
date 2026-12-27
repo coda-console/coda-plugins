@@ -14,6 +14,7 @@ import { activate, deactivate, OUTDATED, readLogin, signIn } from '../../../plug
 import { candidate, layerFixture, probe } from '../../helpers/nocturne-fixture.mjs';
 import { workspaceExample } from './lend-example.mjs';
 import { locate } from '../../../plugins/antigravity/agent/lend.mjs';
+import { LIMITS } from '../../../plugins/antigravity/agent/catalog.mjs';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/antigravity/package.json', import.meta.url)));
@@ -229,6 +230,160 @@ test(`catalog refuses a failed probe without local details: ${reason}`, async t 
   } });
   const { readiness } = await probe(host, [candidate(layer)]);
   assert.deepEqual(readiness, { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason } });
+});
+
+// A friend runtime whose probes are contributed as Core does, with what each contribution answers.
+async function lender(t, probeLaunch) {
+  t.mock.property(process, 'platform', 'darwin');
+  const dir = await mkdtemp(join(tmpdir(), 'agy-friend-retry-'));
+  const host = createMockCoda({ plugin: { id: 'antigravity', state: dir, protocols: manifest.contributes.protocols } });
+  t.after(async () => { await deactivate(); await host.close(); await rm(dir, { recursive: true, force: true }); });
+  const layer = await release(dir);
+  const source = join(dir, 'agy');
+  await writeFile(source, 'agy');
+  bind(host.coda, source);
+  await activate(host.coda, { probeLaunch, recheckLogin: async () => fixtureToken });
+  const latest = async () => (await host.coda.list(runtime))[0];
+  const { id } = await latest();
+  const contribute = candidates => host.contribute(runtime, 'sandbox-catalog', { record: { kind: runtime, id }, candidates });
+  return { dir, host, layer, contribute, spec: async () => (await latest()).spec };
+}
+
+// As runLend reports a guest that started with its login.
+const loggedIn = { installed: true, published: true, credentials: { state: 'ready' }, catalog: { state: 'probing' } };
+const unreachable = '出借机 Antigravity 模型目录探测失败';
+const aborted = async signal => {
+  // AbortSignal.timeout does not keep the process alive by itself.
+  const alive = setInterval(() => {}, 1000);
+  try { if (!signal.aborted) await once(signal, 'abort'); } finally { clearInterval(alive); }
+};
+async function healthy({ directory, input, output, signal }) {
+  const child = spawn(process.execPath, [FIXTURE, 'acp'], { env: { HOME: directory } });
+  input.pipe(child.stdin);
+  child.stdout.pipe(output);
+  signal.addEventListener('abort', () => child.stdin.end());
+  await once(child, 'close');
+}
+// Answers each ACP request of the probe with what `results` has for its method.
+const answering = results => async ({ input, output, signal }) => {
+  input.on('data', chunk => {
+    const { id, method } = JSON.parse(chunk);
+    output.write(JSON.stringify({ jsonrpc: '2.0', id, ...results[method] }) + '\n');
+  });
+  await aborted(signal);
+};
+
+for (const [name, broken] of [
+  ['the ACP stream ends early', () => {}],
+  ['an ACP request fails', answering({ initialize: { error: { code: -32603, message: 'network is unreachable' } } })],
+  ['discovery times out', ({ signal }) => aborted(signal)],
+  // What the runner answers open requests with as it ends on its own: no `reason`, as the guest had started.
+  ['the guest exits midway', answering({ initialize: { error: { code: -32603, message: 'agy 在 Nocturne 内以 1 退出',
+    data: { nocturne: { exit: 1, signal: null } } } } })],
+]) test(`a transient catalog failure asks Core to probe again: ${name}`, async t => {
+  let guest = broken;
+  const { layer, contribute, spec } = await lender(t, async (_, run) => { run.onReadiness(loggedIn); await guest(run); });
+  if (name === 'discovery times out') t.mock.property(LIMITS, 'collect', 100);
+  assert.deepEqual(await contribute([candidate(layer)]), { retry: true });
+  const failed = await spec();
+  assert.deepEqual(failed.readiness,
+    { installed: false, published: true, credentials: { state: 'ready' }, catalog: { state: 'error', reason: unreachable } });
+  assert.deepEqual(failed.models, []);
+  t.mock.restoreAll();
+  t.mock.property(process, 'platform', 'darwin');
+  guest = healthy;
+  assert.equal(await contribute([candidate(layer)]), undefined);
+  const recovered = await spec();
+  assert.equal(recovered.readiness.catalog.state, 'ready');
+  assert.deepEqual(recovered.models.map(model => model.id), ['m', 'xh', 'none']);
+});
+
+test('a deterministic catalog failure does not ask Core to probe again', async t => {
+  let report = loggedIn, guest = () => assert.fail('the guest must not start');
+  const probeLaunch = t.mock.fn(async (_, run) => { run.onReadiness(report); await guest(run); });
+  const { dir, host, layer, contribute, spec } = await lender(t, probeLaunch);
+  const good = candidate(layer);
+  const refusedWith = async (candidates, reason) => {
+    assert.equal(await contribute(candidates), undefined, String(reason));
+    const { readiness, models } = await spec();
+    assert.equal(readiness.installed, false);
+    assert.equal(readiness.catalog.state, 'error');
+    assert.match(readiness.catalog.reason, reason);
+    assert.deepEqual(models, []);
+  };
+  await refusedWith([], /未安装 Nocturne/);
+  await refusedWith([{ ...good, status: { enabled: false, state: 'ready' } }], /未放行/);
+  await refusedWith([{ ...good, status: { enabled: true, state: 'needs-setup' } }], /待初始化/);
+  await refusedWith([{ ...good, status: { enabled: true, state: 'unavailable', reasonCode: 'platform-unsupported' } }], /平台不符/);
+  await refusedWith([{ ...good, spec: { ...good.spec, interface: 'lend@2' } }], /版本不匹配/);
+  await refusedWith([{ ...good, resolved: { ...good.resolved, manifestSha256: '0'.repeat(64) } }], /清单摘要不符/);
+  await mkdir(join(dir, 'old'));
+  await refusedWith([candidate(await release(join(dir, 'old'), 'mcp-forward'))], /缺少 mcp-forward/);
+  bind(host.coda, '');
+  await refusedWith([good], /没有可用的 Antigravity/);
+  bind(host.coda, join(dir, 'absent'));
+  await refusedWith([good], /无法核对出借机的 Antigravity/);
+  // Asking for the binding itself fails.
+  host.coda.spawn = () => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(1)'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child.exited = once(child, 'close').then(([code, signal]) => ({ code, signal }));
+    return child;
+  };
+  await refusedWith([good], /模型目录探测失败/);
+  assert.equal(probeLaunch.mock.callCount(), 0);
+  bind(host.coda, join(dir, 'agy'));
+  report = { installed: false, credentials: { state: 'error' }, catalog: { state: 'error', reason: '出借运行器启动失败' } };
+  guest = () => {};
+  await refusedWith([good], /出借运行器启动失败/);
+  // agy answers, with a configuration that is not what the catalog is read from.
+  report = loggedIn;
+  guest = answering({ initialize: { result: { agentCapabilities: {} } }, 'session/new': { result: { sessionId: 's' } } });
+  await refusedWith([good], /模型目录探测失败/);
+  assert.equal(probeLaunch.mock.callCount(), 2);
+});
+
+// Nocturne can refuse a start with an ACP error on stdout first: the control channel's readiness follows as it exits.
+const lateRefusal = '出借运行器未就绪';
+for (const [name, data, late] of [
+  ['the readiness of the refusal follows the ACP error', undefined, true],
+  ['the ACP error says the runner refused', { nocturne: { reason: 'preflight' } }, false],
+  ['both', { nocturne: { reason: 'preflight' } }, true],
+]) test(`a refused start does not ask Core to probe again: ${name}`, async t => {
+  const { layer, contribute, spec } = await lender(t, async (_, run) => {
+    run.onReadiness(loggedIn);
+    run.input.once('data', chunk => run.output.write(JSON.stringify(
+      { jsonrpc: '2.0', id: JSON.parse(chunk).id, error: { code: -32603, message: 'refused', data } }) + '\n'));
+    await aborted(run.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    if (late) run.onReadiness({ installed: false, published: true, credentials: { state: 'error' },
+      catalog: { state: 'error', reason: lateRefusal } });
+  });
+  assert.equal(await contribute([candidate(layer)]), undefined);
+  const { readiness, models } = await spec();
+  assert.deepEqual(readiness.catalog, { state: 'error', reason: late ? lateRefusal : unreachable });
+  assert.equal(readiness.installed, false);
+  assert.deepEqual(models, []);
+});
+
+test('a discovery that times out before the runner reports anything asks Core to probe again', async t => {
+  const { layer, contribute, spec } = await lender(t, (_, run) => aborted(run.signal));
+  t.mock.property(LIMITS, 'collect', 100);
+  assert.deepEqual(await contribute([candidate(layer)]), { retry: true });
+  assert.deepEqual((await spec()).readiness,
+    { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason: unreachable } });
+});
+
+test('a cancelled catalog probe does not ask Core to probe again', async t => {
+  const started = Promise.withResolvers();
+  const { layer, contribute } = await lender(t, async (_, run) => {
+    run.onReadiness(loggedIn);
+    started.resolve();
+    await aborted(run.signal);
+  });
+  const pending = contribute([candidate(layer)]);
+  await started.promise;
+  await deactivate();
+  assert.equal(await pending, undefined);
 });
 
 // A borrower whose Coda predates the Nocturne lending still opens the friend stream (acp-out/acp-in, session-v2): nothing is started

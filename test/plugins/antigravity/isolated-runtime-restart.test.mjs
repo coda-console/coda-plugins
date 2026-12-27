@@ -107,3 +107,38 @@ test('sandbox contributions wait for their own probe and removal blocks grants',
   assert.throws(() => host.contribute(KIND, 'execution-grant', { record, caller: { machine }, principal: ['backend', machine] }),
     { code: 'service_unavailable' });
 });
+
+test('a sandbox contribution asks Core to retry only when its own discovery does and it was not cancelled', async t => {
+  const host = createMockCoda({ plugin: { id: 'antigravity' }, records: [native] });
+  t.after(() => host.close());
+  const transient = { models: [], failed: true, installed: false, credentials: 'ready', retry: true };
+  const ready = { models: [{ id: 'm' }], defaultModel: 'm', installed: true, credentials: 'ready' };
+  let held;
+  const dispose = await registerRuntime(host.coda, { agent, title: 'Antigravity',
+    async discoverCatalog(signal, previous, [result]) {
+      await held;
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  });
+  const record = { kind: KIND, id: (await host.coda.list(KIND))[0].id };
+  const probe = result => host.contribute(KIND, 'sandbox-catalog', { record, candidates: [result] });
+  assert.deepEqual(await probe(transient), { retry: true });
+  const [published] = await host.coda.list(KIND);
+  assert.equal(published.spec.readiness.installed, false);
+  assert.equal(published.spec.readiness.credentials.state, 'ready');
+  assert.equal(published.spec.readiness.catalog.state, 'error');
+  assert.equal(await probe({ ...transient, retry: undefined }), undefined);
+  assert.equal(await probe(new Error('unexpected')), undefined);
+  assert.equal(await probe(ready), undefined);
+  // Queued contributions each get their own answer.
+  assert.deepEqual(await Promise.all([probe(transient), probe(ready), probe(transient)]), [{ retry: true }, undefined, { retry: true }]);
+  const finish = Promise.withResolvers();
+  held = finish.promise;
+  const cancelled = probe(transient);
+  await new Promise(resolve => setImmediate(resolve));
+  const closed = dispose();
+  finish.resolve();
+  assert.equal(await cancelled, undefined);
+  await closed;
+});
