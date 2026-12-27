@@ -19,6 +19,11 @@ const WITH_LOGIN = [...REQUIRES, 'credentials', 'credential-writeback'];
 // (linux.mjs): an older one keeps them under a UID of its own, so it is refused, not half used.
 const LINUX_REQUIRES = [...REQUIRES, 'linux-native', 'linux-exec', 'startup-files'];
 const LINUX_WITH_LOGIN = [...LINUX_REQUIRES, 'credentials', 'credential-writeback'];
+// A runner with it shows Claude Code the project machine's whole tree, not the workspace alone, and in it the directory that machine
+// has for the session (`projectEnvironment.sessionTmp`), where Claude Code then keeps its temporary files: a command's output is
+// where commands run. All but these directories, the system Claude Code itself runs by on the lender and the guest's own.
+const MACHINE_TREE = 'machine-tree';
+const GUEST_ROOTS = new Set(['workspace', 'usr', 'bin', 'sbin', 'lib', 'lib32', 'lib64', 'libx32', 'etc', 'proc', 'sys', 'dev', 'run']);
 // Where Claude Code refreshes a native login.
 const OAUTH_REFRESH = 'platform.claude.com:443';
 // What a native login's run on Linux is given to end by itself, a refresh of its login written back.
@@ -49,7 +54,10 @@ const FORWARDED = { path: '/bin/zsh', action: 'provider' }, FORWARDED_ENV = { in
 // the rest: one start a command. That shell is started by its bare name, found at /bin/zsh on the guest's PATH: the runner puts the
 // project machine's login shell in place of a bare name alone, never of an absolute path. Claude Code puts the command after the
 // prefix as one argument, and splits the prefix at its last ` -`: none may follow the first `-c`.
-const SHELL_PREFIX = `/bin/sh -c 's=$1; case "\${s##*" && pwd "}" in *P*" >| ${GUEST_HOME}/"*-cwd) s=\${s%" && pwd "*};; esac; exec zsh "-c" "$s"' sh`;
+// Where the file is in the project machine's own directory (`tmp`), taking it off only spares that machine the write, so a path the
+// prefix would have to quote is left on.
+const PLAIN = /^[\w@%+=:,./-]+$/;
+const shellPrefix = tmp => `/bin/sh -c 's=$1; case "\${s##*" && pwd "}" in *P*" >| ${PLAIN.test(tmp) ? tmp : GUEST_HOME}/"*-cwd) s=\${s%" && pwd "*};; esac; exec zsh "-c" "$s"' sh`;
 // A file where Claude Code keeps its shell snapshots: it then takes none, which each command would read on the project machine.
 const NO_SNAPSHOTS = { '.claude/shell-snapshots': '' };
 // The guest's 127.0.0.1 is its own. A lender's loopback service (the MCP loopback, a local model endpoint) is reached by name.
@@ -115,26 +123,32 @@ function unsupportedLogin(env) {
   if (!modelTargets(env)) return { code: 'plain-endpoint', message: 'Linux 原生沙箱的模型地址只支持 https 或本机回环' };
 }
 
-// `directory`: the session's, whose own start is checked too; none for the catalog.
-async function linuxUnready(candidates, signal, env, binding, { directory, checkTimeoutMs }) {
+// The directory the project machine has for the session, where the sandbox can have it and the workspace both.
+function machineTmp({ root, sessionTmp } = {}) {
+  if (sessionTmp && [root, sessionTmp].every(path => path && !GUEST_ROOTS.has(path.split('/')[1]))) return sessionTmp;
+}
+
+// `directory`: the session's, whose own start is checked too; none for the catalog. `facts`: what the project machine says of itself.
+async function linuxUnready(candidates, signal, env, binding, { directory, checkTimeoutMs, facts }) {
   // As sdkEnvironment has it.
   if (env.CODA_CLAUDE_OAUTH_TOKEN_FILE !== undefined)
     env = Object.fromEntries(Object.entries(env).filter(([name]) => !authOverrides.includes(name)));
   const unsupported = unsupportedLogin(env);
   if (unsupported) return unsupported;
-  const selected = await selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? LINUX_WITH_LOGIN : LINUX_REQUIRES }, signal, {
+  const requires = nativeLogin(env) ? LINUX_WITH_LOGIN : LINUX_REQUIRES;
+  const select = tmp => selectLayer(candidates, { schema: 'lend@1', requires: tmp ? [...requires, MACHINE_TREE] : requires }, signal, {
     binding,
     async check(result) {
       let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
         const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME,
-          { linux: true, sha256, execRead: result.supportsExecRead }));
+          { linux: true, sha256, execRead: result.supportsExecRead, tmp }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
           && (!directory || startable?.ok === true && code === 0))
-          return { ...result, sha256 };
+          return { ...result, sha256, tmp };
         const { reason, message: said } = readiness ?? {};
         if (typeof reason === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason)) refusedAs = reason;
         if (typeof said === 'string' && !/[\0\r\n]/.test(said)) message = said.trim();
@@ -145,6 +159,9 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       return { ...refused, code: refusedAs, message: message || (known ? refused.message : `Nocturne 预检拒绝（${refusedAs}）`) };
     },
   });
+  const tmp = machineTmp(facts);
+  let selected = await select(tmp);
+  if (tmp && selected.missing?.includes(MACHINE_TREE)) selected = await select();
   const upgrade = (wants, version) => ({ ...selected, message: `${wants}需要 Nocturne 运行器 ${version} 或更新版本，请升级本机 Nocturne${selected.version ? `（当前 ${selected.version}）` : ''}` });
   // First: whatever else an older runner lacks, this is the version it has to reach.
   if (selected.missing?.includes('startup-files')) return upgrade('Linux 原用户直启', '2.7.0');
@@ -177,8 +194,9 @@ async function macUnready(candidates, signal, env, binding) {
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-// `sha256` is the CLI's, as `layerUnready` checked it; `execRead`, whether the runner it chose has `exec-read`.
-export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead } = {}) {
+// Of what `layerUnready` chose, `sha256` is the CLI's as it checked it; `execRead`, whether the runner has `exec-read`; `tmp`, the
+// directory on the project machine for Claude Code's temporary files, or none.
+export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead, tmp } = {}) {
   const tcp = {}, files = { ...NO_SNAPSHOTS };
   const guest = path => {
     const rest = relative(home, path);
@@ -203,12 +221,12 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
   for (const [name, value] of Object.entries(env)) {
     // The lender's native credential store is not the guest's.
     if (!OWN.test(name) || typeof value !== 'string' || name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR') continue;
-    if (name === 'CLAUDE_CODE_TMPDIR') vars[name] = GUEST_HOME + '/.tmp';
+    if (name === 'CLAUDE_CODE_TMPDIR') vars[name] = tmp ?? GUEST_HOME + '/.tmp';
     // Another lender path means nothing in the guest.
     else if (value.startsWith('/')) { if (guest(value)) vars[name] = guest(value); }
     else vars[name] = url(value);
   }
-  Object.assign(vars, { SHELL, CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1', CLAUDE_CODE_SHELL_PREFIX: SHELL_PREFIX });
+  Object.assign(vars, { SHELL, CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1', CLAUDE_CODE_SHELL_PREFIX: shellPrefix(tmp ?? GUEST_HOME) });
   const guestHome = { directories: ['.claude'], files };
   const native = nativeLogin(env);
   if (linux) {
@@ -218,8 +236,9 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     // Both or neither: told of the PATH's `rg` without the rule, the guest has none there.
     const reads = execRead ? [{ path: RG, action: 'provider-read', program: 'rg', local: command, argv0: 'rg' }] : [];
     if (execRead) vars.USE_BUILTIN_RIPGREP = '0';
+    const requires = native ? LINUX_WITH_LOGIN : LINUX_REQUIRES;
     return {
-      schema: 'lend@1', name: 'Claude Code', requires: native ? LINUX_WITH_LOGIN : LINUX_REQUIRES,
+      schema: 'lend@1', name: 'Claude Code', requires: tmp ? [...requires, MACHINE_TREE] : requires,
       ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
         path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
@@ -249,9 +268,9 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
 // workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
 // linux.mjs reads and writes its history.
 export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
-  execRead }) {
+  execRead, tmp }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead });
+  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, tmp });
   const adapter = { descriptor, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);

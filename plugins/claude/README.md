@@ -110,9 +110,18 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 **命令转发。** 描述的 `exec.rules` 只把 `/bin/zsh` 设为 `provider`：客体里启动它，就是在项目机上启动一条命令，只带客体的 `TERM` 和 `LANG`，以裸名 `zsh` 启动时，运行器会换成项目机的登录 shell。`/bin/bash` 和 `/bin/sh` 留在客体里。
 
 - 客体的 `SHELL` 固定为 `/bin/bash`。Claude Code 冷启动后首次用 Bash 时会先执行最多两次 `<shell> -c env` 探测环境，这些都在客体里完成，不占用项目机审批，也读不到项目机的环境变量。
-- 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <客体临时文件>`，项目机上没有这个路径。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
+- 每次 Bash 调用只在项目机上启动一条命令。Claude Code 会在命令后追加 `&& pwd -P >| <临时目录里的文件>`，临时目录在客体私有 HOME 里时项目机上没有这个路径，在项目机上时也用不着写。`CLAUDE_CODE_SHELL_PREFIX` 先在客体里去掉这一段，再以裸名 `zsh -c` 启动其余内容，命令原文和退出码不变。裸名经客体的 `PATH`（`/bin:/usr/bin`）命中 `/bin/zsh` 规则，运行器据此对齐为项目机的登录 shell，项目机没装 `/bin/zsh` 也能执行；写成绝对路径则不会对齐。
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
+
+**看到整台项目机（1.37.0 起，目前只在 Linux 出借生效）。** Claude Code 会把后台命令的输出、太长的结果写进自己的临时目录，再让模型用 `cat` 或 `Read` 去看。命令在项目机上跑，这个目录却在出借机上，`cat` 就读不到。所以运行器的 `features` 含 `machine-tree`，项目机又在 `projectEnvironment` 里给了 `sessionTmp` 时：
+
+- 描述的 `requires` 加 `machine-tree`，客体看到项目机的整棵目录树，路径与项目机相同。仍在出借机上的只有 Claude Code 自己运行要用的 `/usr`、`/bin`、`/sbin`、`/lib*`、`/etc`、`/proc`、`/sys`、`/dev`、`/run` 和客体的 `/workspace`（含私有 HOME）。这些路径用 `Read` 读到的是出借机的内容，要看项目机的就在 Bash 里 `cat`。
+- `CLAUDE_CODE_TMPDIR` 指到 `sessionTmp`，即项目机给这个会话的临时目录，与在项目机上直接运行时是同一处。命令的输出和读它的命令因此在同一台机器上，任务的输出文件、`Read`、`cat` 看到的一致。登录凭据、`CLAUDE_CONFIG_DIR` 和 HOME 不动，仍在出借机的私有目录。
+- 在工作区以外，`Grep`、`Glob` 仍在客体里遍历挂载，很慢；说明里提醒 Claude 改在 Bash 里用 `rg`、`grep` 或 `find`。
+- 代价：命令的输出由 Claude Code 写回项目机，每条命令多约两次往返。
+
+缺任一样（旧运行器、旧后端），或工作区、临时目录在上面那些出借机目录之下时，照旧只挂工作区，临时目录在私有 HOME 里。
 
 **搜索交给项目机（1.36.0 起，目前只在 Linux 出借生效）。** 工作区在客体里是一条网络挂载，`Grep`、`Glob` 在客体里遍历它会超过 20 秒。Linux 运行器的 `features` 含 `exec-read` 时，描述多两样，缺一不下发：
 
@@ -130,6 +139,8 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 | `safe`（只读） | 拒绝（`EROFS`） | 拒绝（`EACCES`） |
 | `manual`（默认） | 弹卡，可选择本会话放行工作区写入 | 逐条弹卡 |
 | `full` | 直接执行 | 直接执行 |
+
+会话自己的临时目录（`sessionTmp`）例外：写它在各档都直接执行，一轮结束后也能写，后台命令的输出才不会断。只放行这一个目录，别的会话的临时目录和项目外的位置照上表。
 
 出借侧的会话有四档，运行中可以切换，其他档位不可用：
 
@@ -166,7 +177,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 **宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
 - `--mcp-config` 文件读出后，作为 `home.files` 的 `.coda-mcp.json` 写进私有 HOME，参数改为客体路径。其他落在私有 HOME 下的参数路径换成 `/workspace/view/home/…`。
-- `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
+- `CLAUDE_CONFIG_DIR` 换成 `/workspace/view/home/.claude`，`CLAUDE_CODE_TMPDIR` 换成模板的 `/workspace/view/home/.tmp`，看得到整台项目机时换成 `sessionTmp`。`TMPDIR`、`HOME` 用模板的值。宿主临时目录不进客体，MCP 配置也已经放进 HOME，所以不需要映射。
 - env 只保留 Claude Code 自己的变量（`CLAUDE_*`、`ANTHROPIC_*`、`ENABLE_*`、`DISABLE_*`、`BUN_*`、`MCP_*`）以及 `TZ`、`SHELL`。出借机的语言环境不带进去，用模板的 `LANG=en_US.UTF-8`。其他值是出借机路径的变量一律去掉。`CLAUDE_SECURESTORAGE_CONFIG_DIR`（出借机原生凭据目录）不进客体。
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。

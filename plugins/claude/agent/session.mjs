@@ -288,7 +288,7 @@ export class ClaudeSession {
     if (!project.facts) return;
     this.met = project;
     const { root } = project.facts;
-    if (canonical(root) && (await this.borrowed.layer.unready(this.borrowed.isolated.signal)).supported) return { mode: 'provider-mount', root };
+    if (canonical(root) && (await this.borrowed.layer.unready(this.borrowed.isolated.signal, undefined, project.facts)).supported) return { mode: 'provider-mount', root };
   }
 
   mcpServersForBorrowing() {
@@ -316,6 +316,8 @@ export class ClaudeSession {
       // Where Claude Code keeps the session's history: the guest's cwd in Nocturne (layer.mjs), else the private workspace.
       this.cwd = dir;
       if (this.borrowed?.layer) await this.chooseLayer(facts, resume);
+      // The project machine searches the workspace alone (layer.mjs RG); elsewhere on its tree Grep and Glob go over the mount.
+      if (this.layer?.tmp) context += '\n文件工具可以直接读写这台机器上的其他目录。搜索工作区以外的目录请在 Bash 里用 rg、grep 或 find，Grep 和 Glob 在那里很慢。';
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
       else if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
       if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
@@ -468,7 +470,7 @@ export class ClaudeSession {
       return;
     }
     if (sealed) throw mismatch('内置 MCP', 'Nocturne 系统沙箱');
-    const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined));
+    const selected = await this.borrowed.layer.unready(this.borrowed.isolated.signal, binding || (kept ? nocturne : undefined), facts);
     const result = selected.supported && !facts?.root ? { code: 'workspace-missing', message: '项目机没有给出工作区' } : selected;
     if (!result.supported) {
       const data = typeof result.code === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(result.code) ? { reason: result.code } : undefined;
@@ -517,7 +519,8 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, this.layer.release, this.layer.sha256, this.layer.supportsExecRead);
+          const { release: manifest, sha256, supportsExecRead: execRead, tmp } = this.layer;
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, tmp });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
