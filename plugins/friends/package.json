@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.47.1",
+  "version": "0.47.2",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 102
+    "coda": 108
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -237,9 +237,9 @@
             }
           }
         },
-        "permissions": {
-          "read": { "title": "查看好友列表、读取好友分享的记录", "read": true, "operations": ["friends", "records"] },
-          "publish": { "title": "通过好友网关发布、撤回记录、查看待发队列", "operations": ["publish", "retract", "outbox"] }
+        "capabilities": {
+          "read": { "title": "查看好友列表、读取好友分享的记录", "read": true, "operations": ["friends", "records"], "audiences": { "plugin": {} } },
+          "publish": { "title": "通过好友网关发布、撤回记录、查看待发队列", "operations": ["publish", "retract", "outbox"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -451,9 +451,9 @@
             }
           }
         },
-        "permissions": {
-          "read": { "title": "读取好友事实同步摘要与候选", "operations": ["scan", "fetch", "legacy-candidates"] },
-          "sync": { "title": "推送已验签好友事实", "operations": ["push"] }
+        "capabilities": {
+          "read": { "title": "读取好友事实同步摘要与候选", "operations": ["scan", "fetch", "legacy-candidates"], "audiences": { "plugin": {} } },
+          "sync": { "title": "推送已验签好友事实", "operations": ["push"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -495,8 +495,8 @@
           "additionalProperties": false
         },
         "operations": {},
-        "permissions": {
-          "read": { "title": "读各台机器的好友身份与好友列表摘要", "read": true }
+        "capabilities": {
+          "read": { "title": "读各台机器的好友身份与好友列表摘要", "read": true, "audiences": { "plugin": {} } }
         }
       },
       {
@@ -559,8 +559,8 @@
           "additionalProperties": false
         },
         "operations": {},
-        "permissions": {
-          "read": { "title": "读和好友之间互相借用 Agent 的对照（好友、授权号、额度）", "read": true }
+        "capabilities": {
+          "read": { "title": "读和好友之间互相借用 Agent 的对照（好友、授权号、额度）", "read": true, "audiences": { "plugin": {} } }
         }
       },
       {
@@ -689,10 +689,10 @@
             }
           }
         },
-        "permissions": {
-          "manage": { "title": "管理本空间 Agent 授权", "read": true, "operations": ["list-grants","lookup-request","bound-root","grant","edit-grant","revoke-grant","bind-participant"] },
-          "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] },
-          "execution-grant": { "title": "读取本机隔离运行时的好友授权", "read": true, "operations": ["execution-grant"] }
+        "capabilities": {
+          "manage": { "title": "管理本空间 Agent 授权", "read": true, "operations": ["list-grants","lookup-request","bound-root","grant","edit-grant","revoke-grant","bind-participant"], "audiences": { "plugin": {} } },
+          "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"], "audiences": { "plugin": {} } },
+          "execution-grant": { "title": "读取本机隔离运行时的好友授权", "read": true, "operations": ["execution-grant"], "audiences": { "plugin": {} } }
         },
         "streams": {
           "acp-out": {

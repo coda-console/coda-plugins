@@ -105,8 +105,9 @@ test('the manifest defines the protocol, a safe query of it run by a command, an
   const { contributes } = manifest('magpie');
   const protocol = contributes.protocols.find(one => one.name === 'magpie/models@1');
   assert.equal(protocol.operations.names.safe, true);
-  assert.deepEqual(protocol.permissions.read.operations, ['names']);
-  assert.equal(protocol.permissions.read.read, true);
+  assert.deepEqual(protocol.capabilities.read.operations, ['names']);
+  assert.equal(protocol.capabilities.read.read, true);
+  assert.deepEqual(protocol.capabilities.read.audiences, { plugin: {} });
   assert.deepEqual(contributes.protocolImplementations.find(one => one.kind === 'magpie/models@1'), { kind: 'magpie/models@1', commands: { names: 'scripts/names.mjs' } });
   assert.deepEqual(contributes.records.find(one => one.kind === 'magpie/models@1'), { kind: 'magpie/models@1', command: 'scripts/models.mjs' });
   assert.equal(manifest('token-board').optionalUses['magpie/models@1'][0], 'read');

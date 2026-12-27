@@ -397,7 +397,7 @@ test('协议没有操作：页面不能开关分享，模块也不注册 set-sha
   const manifest = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8'));
   const protocol = manifest.contributes.protocols[0];
   assert.deepEqual(protocol.operations, {});
-  assert.deepEqual(Object.keys(protocol.permissions), ['read']);
+  assert.deepEqual(Object.keys(protocol.capabilities), ['read']);
   assert.deepEqual(manifest.uses['token-board/usage@1'], ['read']);
   assert.equal(manifest.contributes.configuration, undefined, '没有 token-board.share 或别的设置项');
   const host = fake({ state: mkdir(t) }), registered = [], handle = host.coda.handle;

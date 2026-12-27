@@ -58,9 +58,9 @@ const json = async response => JSON.parse(await response.text());
 
 test('清单：source-ops 只在独立的 manage-sources 权限组里，read、write 都不含它', () => {
   const protocol = manifest.contributes.protocols.find(({ name }) => name === POLICY);
-  assert.deepEqual(protocol.permissions['manage-sources'].streams, ['source-ops']);
+  assert.deepEqual(protocol.capabilities['manage-sources'].streams, ['source-ops']);
   assert.equal(protocol.streams['source-ops'].shape, 'write');
-  for (const group of ['read', 'write']) assert.equal(protocol.permissions[group].streams?.includes('source-ops') ?? false, false);
+  for (const group of ['read', 'write']) assert.equal(protocol.capabilities[group].streams?.includes('source-ops') ?? false, false);
   assert.deepEqual(manifest.uses[POLICY], ['read', 'write', 'manage-sources']);
 });
 

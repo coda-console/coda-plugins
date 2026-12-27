@@ -7,13 +7,13 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "categories": [
     "机器与资源"
   ],
   "engines": {
     "node": ">=24",
-    "coda": 102
+    "coda": 108
   },
   "type": "module",
   "main": "main.mjs",
@@ -291,13 +291,14 @@
             "timeout": 15000
           }
         },
-        "permissions": {
+        "capabilities": {
           "collect": {
             "title": "读取观测来源的记录并采样当前观测",
             "read": true,
             "operations": [
               "sample"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       },
@@ -1840,16 +1841,16 @@
             "idempotent": true
           }
         },
-        "permissions": {
+        "capabilities": {
           "read": {
             "title": "读取观测存储的目录、区间数据、统计与存储占用",
             "read": true,
-            "sessions": true,
             "operations": [
               "describe",
               "range",
               "storage"
-            ]
+            ],
+            "audiences": { "plugin": { "sessions": true } }
           },
           "admin": {
             "title": "预演与应用保留期、按来源清除观测数据",
@@ -1857,7 +1858,8 @@
               "preview-retention",
               "apply-retention",
               "purge-source"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

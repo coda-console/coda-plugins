@@ -3,7 +3,7 @@
   "id": "feishu",
   "displayName": "飞书",
   "description": "以飞书 / Lark 用户或自建应用机器人的身份使用飞书，空间里一台常驻机器托管凭据并自动续期",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -16,7 +16,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 100
+    "coda": 108
   },
   "categories": [
     "Skills 与工具"
@@ -200,12 +200,13 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "lease": {
             "title": "向空间里托管飞书登录的机器领取账号的短期用户凭据或应用凭据",
             "streams": [
               "lease"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

@@ -64,11 +64,11 @@ test('manifest and both protocols pass the protocol schema; permissions, uses, c
   assert.deepEqual(MANIFEST.files, ['main.mjs', 'lib', 'view', '!view/*.ts', '!view/*.tsx']);
   assert.equal(MANIFEST.dependencies, undefined);
   assert.deepEqual([SOURCE.name, SERIES.name], ['metrics/source@1', 'metrics/series@1']);
-  assert.deepEqual(SOURCE.permissions, { collect: { title: SOURCE.permissions.collect.title, read: true, operations: ['sample'] } });
+  assert.deepEqual(SOURCE.capabilities, { collect: { title: SOURCE.capabilities.collect.title, read: true, operations: ['sample'], audiences: { plugin: {} } } });
   assert.equal(SOURCE.operations.sample.safe, true);
-  assert.deepEqual(SERIES.permissions.read, { title: SERIES.permissions.read.title, read: true, sessions: true, operations: ['describe', 'range', 'storage'] });
-  assert.deepEqual(SERIES.permissions.admin.operations, ['preview-retention', 'apply-retention', 'purge-source']);
-  assert.equal(SERIES.permissions.admin.sessions, undefined);
+  assert.deepEqual(SERIES.capabilities.read, { title: SERIES.capabilities.read.title, read: true, operations: ['describe', 'range', 'storage'], audiences: { plugin: { sessions: true } } });
+  assert.deepEqual(SERIES.capabilities.admin.operations, ['preview-retention', 'apply-retention', 'purge-source']);
+  assert.deepEqual(SERIES.capabilities.admin.audiences, { plugin: {} });
   for (const op of ['describe', 'range', 'storage', 'preview-retention']) assert.equal(SERIES.operations[op].safe, true, op);
   for (const op of ['apply-retention', 'purge-source']) assert.equal(SERIES.operations[op].idempotent, true, op);
   assert.deepEqual(SERIES.resource, { columns: ['name', 'machineName', 'sourceCount', 'seriesCount'], symbol: 'chart.xyaxis.line' });

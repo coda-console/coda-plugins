@@ -59,7 +59,7 @@ Nocturne 与 `app-sealed` 共用签入和刷新逻辑。出借机按当前配置
 
 出借命令在项目机执行，无法读取客体 HOME 中的 shell 快照，因此出借测试入口关闭 `shell_snapshot`。
 
-宿主下限以 `package.json` 的 `engines.coda` 为准（当前 96）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
+宿主下限以 `package.json` 的 `engines.coda` 为准（当前 108）。Core 通过清单中的 `agent/core-isolated-entry.mjs` 启动隔离运行时，用 `CODA_ISOLATED_DIR` 和 `CODA_ISOLATED_MCP` 提供隔离目录和项目工具回调。每个隔离会话由 `lib/isolated-session.mjs` 启动内层的 `agent/isolated-entry.mjs`，按授权身份和参与者使用独立目录。A1 首次随 #558 发布，要求 Core 57，#566 起由 Core 托管并将宿主下限升至 61。
 
 - **模型发现**：插件激活时先发布借用运行时，重启时保留已发布的目录。随后在后台临时目录运行 `agent/catalog-probe.mjs`，通过同一目录加载逻辑读取内置模型和速度档，可向已配置服务查询模型。探测无需登录、不开线程、不写模型服务缓存，结束后清理临时目录。成功时回填可见模型、默认模型和推理档位。
 - **项目机环境**：仅 `app-sealed` 借用入口关闭 Codex 的 `include_environment_context`。进程和线程仍在私有工作区运行。新建、加载和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，追加到开发者指令。缺失字段省略，当前日期按项目机时区计算，无时区时使用 UTC 日期且不标时区。该服务不加入模型工具表。

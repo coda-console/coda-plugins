@@ -58,9 +58,9 @@ test('exec is an operation that does things, and the three paths are in one grou
   assert.deepEqual(Object.keys(definition.operations), ['exec']);
   assert.equal(definition.streams.pull.shape, 'read');
   assert.equal(definition.streams.push.shape, 'write');
-  const groups = Object.values(definition.permissions);
+  const groups = Object.values(definition.capabilities);
   assert.equal(groups.length, 1);
-  assert.equal(groups[0].sessions, true);
+  assert.deepEqual(groups[0].audiences, { plugin: { sessions: true } });
   assert.deepEqual(groups[0].operations, ['exec']);
   assert.deepEqual(groups[0].streams, ['pull', 'push']);
 });

@@ -73,7 +73,7 @@ Pi 等选用模型服务的插件直接选它，不用填地址和 Key。Magpie 
 
 ## 安装
 
-在「设置 › 插件」的商店里选「Magpie」安装（要 Coda API Level 42 及以上）。
+在「设置 › 插件」的商店里选「Magpie」安装（要 Coda API Level 108 及以上）。
 
 **`magpie` 程序归 Coda 管**：插件在清单里把它声明为依赖的外部程序（`contributes.tools.magpie`），由 Coda 在每台机器上按顺序找
 `~/.local/bin/magpie`、PATH 上的 `magpie`、`/Applications/magpie.app/Contents/MacOS/magpie`、`~/Applications/magpie.app/Contents/MacOS/magpie`，

@@ -778,7 +778,7 @@ test('插件入口：机主走服务，好友走流；写一条自己的记录�
   const [definition] = manifest.contributes.protocols, [kind, name, incoming, { ended }] = entries.stream;
   assert.deepEqual([ownedProtocolsProblem(manifest), definitionProblem(definition)], [null, null]);
   assert.deepEqual([kind, name, entries.serve[0]], [definition.name, 'page', 'page']);
-  const { streams, give } = definition.friendCapabilities.use;
+  const { streams, audiences: { friend: { give } } } = definition.capabilities.use;
   assert.ok(streams.includes(entries.serve[0]) && manifest.contributes.views.some(view => view.id === give.open.view) && manifest.contributes.protocolImplementations.includes(kind));
   const own = put.filter(([record]) => record.kind === kind);
   assert.deepEqual(own, [[{ kind, key: 'local' }, { spec: { name: '远程浏览器' } }]]);
@@ -791,7 +791,7 @@ test('插件入口：机主走服务，好友走流；写一条自己的记录�
 });
 
 test('界面在好友那边：每个请求都走声明给好友的那条流；线路慢时与机主一样先变糊再少帧，画面一直往前，哪一张解不开都一样', async t => {
-  const { streams } = manifest.contributes.protocols[0].friendCapabilities.use;
+  const { streams } = manifest.contributes.protocols[0].capabilities.use;
   const html = readFileSync(new URL('../../../plugins/remote-browser/view/browser.html', import.meta.url), 'utf8'), bases = html.match(/coda-view:[^'"`]+/g);
   assert.equal(bases.length, 1);
   // `bad`：第几帧解不开。
