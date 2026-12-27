@@ -50,8 +50,13 @@ function landed(workspace, m) {
   } catch { return null; }
 }
 
-export function scanBaseline(plan, snapshot) {
+export function scanBaseline(plan, snapshot, merged) {
   const { members } = snapshot;
+  // 合并后见过工作树离开合并时停的提交，之后即使切回来也不再当作没动过。手动交付（没有 plan）也要记。
+  for (const { ready, merge } of merged) {
+    if (members.find(m => m.projectId === ready.projectId)?.head !== merge.worktreeHead) merge.left = true;
+  }
+  if (!plan) return;
   if (!plan.initial) {
     const candidates = members.filter(m => m.disposition === 'ready');
     const workspace = candidates.length && workspaceOf(snapshot);
@@ -74,14 +79,16 @@ export function scanBaseline(plan, snapshot) {
 }
 
 // 原始快照原样留作核对。只在交付读到它时，统一换算展示、范围选择、成员交接和登记使用的状态。
-export function deliveryMembers(plan, members) {
-  if (!plan?.baseline?.length) return members;
+// merged 是本交付已合并的成员（按合并顺序）：工作树停在这个项目最新合并的那个成员交出的提交或合并提交上，就没有待交付的改动。
+export function deliveryMembers(plan, members, merged) {
   return members.map(m => {
-    const b = plan.baseline.find(item => item.mount === m.mount);
-    if (!b || m.disposition === 'blocked') return m;
-    if (!b.changed) return { ...m, disposition: 'already-merged' };
-    // 新提交恰好撤回到工作区创建时的内容，相对本次交付起点仍有改动。
-    if (m.disposition === 'no-net-change') return { ...m, disposition: m.reasons.length ? 'blocked' : 'ready' };
+    if (m.disposition === 'blocked') return m;
+    const b = plan?.baseline?.find(item => item.mount === m.mount), last = merged.findLast(({ ready }) => ready.projectId === m.projectId);
+    if (b && !b.changed || last && [last.ready.head, last.merge.oid].includes(m.head)) return { ...m, disposition: 'already-merged' };
+    // 从独立分支合并时工作树就停在这个提交上，之后没离开过：保留宿主的判断，原有的同树提交不是新的撤回。
+    if (last && !last.merge.left && m.head === last.merge.worktreeHead) return m;
+    // 新提交恰好撤回到工作区创建时的内容，相对本次交付起点或已合并的改动仍有改动。
+    if ((b || last) && m.disposition === 'no-net-change') return { ...m, disposition: m.reasons.length ? 'blocked' : 'ready' };
     return m;
   });
 }

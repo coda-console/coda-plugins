@@ -119,6 +119,27 @@ export function ownerDecisionsOf({ head, ownerDecisions: found }) {
   if (found.head !== head) return doubt(`凭据里的这项信息说的是 ${found.head.slice(0, 12)}，不是要合并的 ${head.slice(0, 12)}`);
   return { head, items: found.items, unknown: found.unknown };
 }
+// 须本人批准的改动类别，键的顺序就是台账里的固定顺序。前四类本人可在开场的预授权卡上勾选放行；协议大版本与更新通道固定由本人在批准卡上批准。
+const PREAUTH_SCOPES = [
+  { id: 'constructionRules', label: '施工活路牌与约定文档', detail: '如 .coda/construction-rules.md、AGENTS.md' },
+  { id: 'checkDecisions', label: '骨架与检查报出的本人决定项', detail: '各仓检查报出的 ownerDecisions.items（禁止面仍由检查硬拦）' },
+  { id: 'dataMigration', label: '需求内数据迁移与存储变更', detail: '本次需求范围内的格式升级、迁移与表列变更' },
+  { id: 'externalAuth', label: '需求内对外人授权与门禁裁决变更', detail: '本次需求范围内的好友/访客授权与门禁裁决切换' },
+];
+export const OWNER_ONLY = ['protocolMajor', 'updateChannel'];
+const CATEGORY_LABELS = { ...Object.fromEntries(PREAUTH_SCOPES.map(({ id, label }) => [id, label])), protocolMajor: '协议大版本升级', updateChannel: '更新通道变更' };
+export const PROTECTED_CATEGORIES = Object.keys(CATEGORY_LABELS);
+export const categoryNames = ids => ids.map(id => CATEGORY_LABELS[id]).join('、');
+// 预授权卡的字段（coda:fields）。
+export const preauthFields = [{ type: 'choices', id: 'allowedScopes', label: '允许自动放行的受保护范围', required: false, default: [], options: PREAUTH_SCOPES }];
+// 本人在预授权卡上勾选放行的范围，只认可预批的四类。
+export function allowedScopesOf(origin) {
+  const ticked = origin?.answer?.values?.allowedScopes;
+  return Array.isArray(ticked) ? PREAUTH_SCOPES.map(({ id }) => id).filter(id => ticked.includes(id)) : [];
+}
+// 一次自动签署实际按预授权放行的范围：登记时报备的类别，以及成员的检查报出了本人决定项时的 checkDecisions。
+export const releasedScopes = ({ protectedCategories = [], members }) => PROTECTED_CATEGORIES.filter(id => protectedCategories.includes(id)
+  || id === 'checkDecisions' && members.some(member => member.ownerDecisions?.items.length));
 // 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }。旧记录没有它，按来源未记录处理。
 export const PREAUTHORIZED = 'preauthorization';
 const ALLOW_OVERRIDES = 'authorize-overrides';
@@ -131,14 +152,15 @@ export function reviewedOverride(ready) {
     && override.openFindings.every(f => f?.level === 'must' && isText(f.title));
 }
 // 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null。
-// 有效须是本人答了「预授权」，且出卡时的轮次就是现在的轮次：续跑后是新的一轮，续跑前出的卡什么时候答都无效；轮次没记下也是无效。
+// 有效须是本人答了「预授权」，且现在的轮次不早于出卡的轮次：原地续跑（workflow_resume）轮次递增，授权照样有效；轮次没记下或读不懂是无效。
+const ATTEMPT = /^[1-9]\d*$/;
 export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RUN_ATTEMPT }) {
   let answer;
   try { answer = JSON.parse(PREAUTH || 'null'); } catch { answer = null; }
   const offered = PREAUTH_OFFERED === 'true';
   const valid = offered && answer?.result === 'completed' && ['authorize', ALLOW_OVERRIDES].includes(answer.choice)
-    && answer.responder?.kind === 'user' && RUN_ATTEMPT && PREAUTH_ATTEMPT === RUN_ATTEMPT;
-  return { offered, origin: valid ? { kind: PREAUTHORIZED, attempt: RUN_ATTEMPT, answer } : null };
+    && answer.responder?.kind === 'user' && ATTEMPT.test(PREAUTH_ATTEMPT) && ATTEMPT.test(RUN_ATTEMPT) && Number(RUN_ATTEMPT) >= Number(PREAUTH_ATTEMPT);
+  return { offered, origin: valid ? { kind: PREAUTHORIZED, attempt: PREAUTH_ATTEMPT, answer } : null };
 }
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
 // 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
@@ -153,7 +175,7 @@ export function approvalPayload(ledger, stage, picked, acceptanceSign = null) {
     ...ownerDecisionsOf(member.ready) && { ownerDecisions: ownerDecisionsOf(member.ready) },
   }));
   return { deliveryId: ledger.deliveryId, revision: ledger.revision, stage, stageId: ledger.stages[stage].id, members, after: ledger.stages[stage].after,
-    ...ledger.noProtectedChanges === true && { noProtectedChanges: true },
+    ...ledger.noProtectedChanges === true && { noProtectedChanges: true }, ...ledger.protectedCategories?.length && { protectedCategories: ledger.protectedCategories },
     later: ledger.stages.slice(stage + 1).map(later => later.members), acceptance: acceptanceSign && acceptanceSnapshot(acceptanceSign) };
 }
 // 本阶段的有效签署：同一 revision 与阶段，摘要对得上落盘的内容，内容里的版本仍是台账里剩余未合并成员的，签了设备验收的台账里本阶段的验收仍是签的那一轮。
@@ -162,6 +184,7 @@ export function currentApproval(ledger, stage) {
   const approval = ledger.approvals.findLast(a => a.kind === 'stage' && a.revision === ledger.revision && a.stage === stage);
   if (!approval || digestOf(approval.payload) !== approval.payloadDigest) return null;
   if ((approval.payload.noProtectedChanges === true) !== (ledger.noProtectedChanges === true)) return null;
+  if (canonical(approval.payload.protectedCategories ?? []) !== canonical(ledger.protectedCategories ?? [])) return null;
   const signed = approval.payload.acceptance, now = ledger.acceptance;
   if (signed && !(ledger.stages[stage].id === approval.payload.stageId && now?.stage === approval.payload.stageId && canonical(acceptanceSnapshot({ acceptance: now, confirmUnverified: signed.confirmUnverified })) === canonical(signed))) return null;
   const pending = ledger.members.filter(member => member.stage === stage && !member.merge);
@@ -222,16 +245,18 @@ export function prDrift(now, ready) {
 export const mergedDrift = (now, ready) => [now.state !== 'MERGED' && `状态 ${now.state}`,
   ...prDrift({ ...now, state: 'OPEN' }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
 
-// 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }] }。返回 { stages } 或 { error }。
+// 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }], protected?: [类别] }。返回 { stages, reported }（reported 是报备的受保护类别）或 { error }。
 export function parseRegistration(note) {
   const text = String(note ?? '').trim();
   const id = value => String(value).trim().replace(/^coda:\/\/workflow-runs\//, '');
-  let stages;
+  let stages, reported = [];
   if (text.startsWith('{')) {
     let parsed;
     try { parsed = JSON.parse(text); } catch { return { error: '登记的 JSON 读不出来' }; }
     if (!Array.isArray(parsed?.stages) || !parsed.stages.length) return { error: 'stages 须为非空数组' };
     stages = parsed.stages.map(stage => ({ members: Array.isArray(stage?.members) ? stage.members.map(id) : [], after: stage?.after ?? [] }));
+    if (parsed.protected !== undefined) reported = parsed.protected;
+    if (!Array.isArray(reported) || !reported.every(id => PROTECTED_CATEGORIES.includes(id))) return { error: `protected 须为数组，每项只能是 ${PROTECTED_CATEGORIES.join('、')}` };
   } else stages = [{ members: text.split(/\r?\n/).map(id).filter(Boolean), after: [] }];
   const all = stages.flatMap(stage => stage.members);
   if (stages.some(stage => !stage.members.length || stage.members.some(m => !m))) return { error: '每个阶段至少一个成员运行 ID' };
@@ -241,7 +266,7 @@ export function parseRegistration(note) {
       && (a.workflow === undefined || isText(a.workflow))))
       return { error: 'after 每项须为 { kind: "npm-published", member（本阶段的成员）, package, version }，可选 workflow（发布它的流程名）' };
   }
-  return { stages };
+  return { stages, reported };
 }
 
 // —— 台账 ——
