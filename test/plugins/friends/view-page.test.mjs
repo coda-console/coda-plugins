@@ -2824,9 +2824,51 @@ test('a machine with more sessions than one 128 KiB module message can carry has
   const many = Array.from({ length: 1600 }, (_, i) => ({ id: `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', spec: { title: `会话 ${i} ${'长标题'.repeat(10)}` } }));
   assert.ok(JSON.stringify(many.map(one => ({ kind: 'coda/thread@1', id: one.id, title: one.spec.title }))).length > 128 * 1024);
   const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': many } });
-  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', form).length, 1600);
+  assert.equal(page.all(n => cls(n) === 'pick-head', form)[0].textContent, 'A1600');
   assert.ok(!form.textContent.includes('读不到'), 'nothing timed out');
   assert.deepEqual(sentOf(log, 'sessions.targets'), []);
+});
+
+// 一台上万个会话：清单不能一次全画，也不能按条目数的平方算（持有机名原来每条都把全部条目扫一遍，两万条要几秒）。
+test('a machine with twenty thousand sessions is drawn a page at a time, its total is said, the search covers those not drawn, and working out the items stays linear', async t => {
+  // 条目照宿主给页面的样子（不带创建时间）：ID 与新旧无关，coda/thread@1 按 ID 列，coda/session@1 按创建先后列同样这些会话。
+  const made = Array.from({ length: 20_000 }, (_, i) => ({ id: `${String(i * 7919 % 20_000).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', local: true, spec: { title: `会话 ${i} 号` }, status: { archived: i % 2 === 1 } }));
+  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': made.toSorted((a, b) => (a.id < b.id ? -1 : 1)), 'coda/session@1': made.map(one => ({ ...one, status: { participants: [] } })) } });
+  const picks = () => page.all(n => n.tag === 'button' && cls(n) === 'pick', form), more = () => page.all(n => n.tag === 'button' && n.textContent.startsWith('显示更多'), form)[0];
+  assert.equal(picks().length, 50);
+  assert.equal(page.all(n => cls(n) === 'pick-head', form)[0].textContent, 'A20000');
+  assert.ok(picks()[0].textContent.includes('会话 19998 号') && picks()[1].textContent.includes('会话 19996 号'), 'the newest that is not archived comes first');
+  assert.equal(more().textContent, '显示更多（还有 19950 条）');
+  more().focus(); more().fire('click');
+  assert.equal(picks().length, 100);
+  assert.equal(document.activeElement, more(), 'the focus stays on the button drawn again');
+  const search = inputIn(page, form, '搜索资源');
+  type(search, '会话 1 号');
+  assert.equal(picks().length, 1, 'one far down the list is found');
+  assert.ok(picks()[0].textContent.includes('已归档') && !('disabled' in picks()[0].attrs), 'an archived one says so and can be picked');
+  type(search, '会话 1999');
+  assert.equal(picks().length, 11);
+  assert.equal(more(), undefined);
+  type(search, '');
+  assert.equal(picks().length, 50, 'another search starts from the first page');
+});
+
+test('drawing the last page moves the focus from 显示更多 to the first item it added', async t => {
+  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': Array.from({ length: 60 }, (_, i) => ({ id: `t-${i}`, owner: 'a', spec: { title: `会话 ${i} 号` } })) } });
+  const more = page.all(n => n.tag === 'button' && n.textContent.startsWith('显示更多'), form)[0];
+  more.focus(); more.fire('click');
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', form).length, 60);
+  assert.equal(document.activeElement.attrs['data-focus-id'], 'pick:session:a:t-50');
+});
+
+test('drawing the last page skips what cannot be picked: the focus goes to its first item that can, or back to the nearest before it', async t => {
+  for (const [free, expected] of [[55, 'pick:exec:m-55'], [-1, 'pick:exec:m-49']]) {
+    const { page, form } = await openForm(t, { share: { 'grants.targets': () => Array.from({ length: 60 }, (_, i) => ({ id: `m-${i}`, name: `机器 ${i}`, os: 'linux', user: 'u', available: i < 50 || i === free })) } });
+    tabIn(page, form, '远程执行机器').fire('click');
+    const more = page.all(n => n.tag === 'button' && n.textContent.startsWith('显示更多'), form)[0];
+    more.focus(); more.fire('click');
+    assert.equal(document.activeElement.attrs['data-focus-id'], expected);
+  }
 });
 
 test('each kind is listed as it is read: with the sessions still on their way the Agent can be picked and lent, a kind that failed is said at once, and only the kinds not read yet say 正在读取', async t => {
@@ -3972,6 +4014,19 @@ test('a session already granted to TA is marked 已授给 TA in the picker and c
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => c.machine), ['c', 'c']);
   assert.deepEqual(book.grants.map(g => [g.grantId, g.state]), [['g1', 'revoked'], ['g2', 'active']]);
+});
+
+test('a Coda session listed once is judged by the kind it would be granted as: a grant TA holds on its coda/session@1 record leaves it pickable, and a coda/thread@1 grant is issued', async t => {
+  const both = { id: 'ta', owner: 'a', spec: { title: 'A 上的会话' } }, held = v2Grant('g-old', { resource: { kind: 'coda/session@1', id: 'ta', holder: 'a' } });
+  const { page, log, form } = await openForm(t, { directory: { 'coda/thread@1': [both], 'coda/session@1': [both] },
+    grants: (target, op, input) => (op === 'issue' ? v2Grant('g-new', { resource: input.resource }) : { grants: target.id === 'a' && (!input.resource || input.resource.kind === 'coda/session@1') ? [held] : [] }) });
+  assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick' && n.textContent.includes('A 上的会话'), form).length, 1);
+  const item = pickIn(page, form, 'A 上的会话');
+  assert.ok(!('disabled' in item.attrs) && !item.textContent.includes('已授给 TA'), item.textContent);
+  item.fire('click');
+  buttonIn(page, footOf(page, form), '授权只读').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => c.input.resource), [{ kind: 'coda/thread@1', id: 'ta', holder: 'a' }]);
 });
 
 test('opened again from the session entry for a session TA already holds, with TA\'s detail closed: the form checks the holder by itself, says 已授给 TA and lets nothing be submitted; with the detail open it says the same', async t => {
