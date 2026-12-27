@@ -241,7 +241,7 @@ test('Linux 受保护目录里的制品由运行器核对：缺失、旧版等�
   const f = fixture(t, { platform: linux });
   await f.start();
   for (const [state, reason, message, guide] of [
-    ['missing', 'artifact-missing', /安装或更新/, /^请机主.*系统初始化.*确认/], ['conflict', 'artifact-invalid', /归属、权限不对/, /上级目录.*管理员先处理.*机主确认/],
+    ['missing', 'artifact-missing', /安装或更新/, /^请机主.*系统初始化.*确认/], ['conflict', 'artifact-invalid', /归属、权限不对/, /归 root 但内容或权限不对，机主确认可重装；.*不归 root、上级目录别人可改.*管理员先处理/],
   ]) {
     write(f.checkFile, initCheck([{ item: 'apparmor-profile', state }], reason, true));
     const status = await f.call(sandbox);
