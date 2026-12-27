@@ -6,7 +6,7 @@
 //   签发的三条路径（直接成功、原 requestId 重试、查回命中）共用一个收尾（settle）：按授权号向 A `get` 它此刻的状态，仍有效才给回成功说明（`info`），
 //   已撤销、已过期或核对不了的带 `notice` 让表单如实写出。
 // - 可分享的模型：原生模型服务由一台在线、装了好友插件的电脑的模块经 coda.modelServices.listPhysical() 列出（models.targets，只要上面几种接口，
-//   不带地址与 Key）：按空间里 coda/plugin@1 记下的好友插件版本，声明了 models.targets（0.40.0 起）的在前、本机优先，明确是旧版的不问，一台问不成就问下一台。
+//   不带地址与 Key）：按空间里 coda/plugin@1 记下的好友插件版本，四种接口都列（0.47.0 起）的在前、只列前三种（0.40.0 起）的其次、同档本机优先，明确是旧版的不问，一台问不成就问下一台。
 //   原生服务的持有机不在这一页的成员里（如只在网关上打开）时经空间机器目录找到它，`join` 补进成员（没装好友插件的成员），列出、签发、详情都直接对它。
 //   能不能签：载入时按条目的资源种类向持有机探一次授权簿，离线与否在绘制、提交时按此刻的机器状态重判（unavailable）；最终以持有机的答复为准。
 // - 按型号授权：model-use 一律带 conditions `{}`（全部型号）或 `{ models }`（只限这些上游型号 ID），改范围走 update-scope。
@@ -22,6 +22,8 @@ const CAPABILITY = 'model-use', PAGE = 100, MACHINE = 'coda/machine@1', PLUGIN =
 export const MODELS_MAX = 100, MODEL_ID_MAX = 200;
 // 好友插件从 0.40.0 起答 models.targets。
 const TARGETS_SINCE = [0, 40, 0];
+// 从 0.47.0 起它也列 openai-speech；更早的照答，只是不列这一种。
+const SPEECH_SINCE = [0, 47, 0];
 const atLeast = (version, min) => {
   const parts = String(version).split(/[.+-]/).slice(0, 3).map(Number), at = min.findIndex((one, i) => parts[i] !== one);
   return at < 0 || parts[at] > min[at];
@@ -38,7 +40,9 @@ export const MODEL_APIS = ['openai-completions', 'openai-responses', 'anthropic-
 const API_TEXT = { 'openai-completions': 'OpenAI Chat', 'openai-responses': 'OpenAI Responses', 'anthropic-messages': 'Anthropic Messages', 'openai-speech': 'OpenAI Speech' };
 /** 一条可分享模型的协议名。 */
 export const apiText = api => API_TEXT[api] ?? api;
+// 签发后告诉机主好友那边怎么用：语音服务没有插件可勾，靠会话里的 coda resources 查地址。
 const HOST_NOTICE = '好友的 Coda 升级后，会在模型服务列表里直接看到这项服务，勾上就能用';
+const SPEECH_NOTICE = '好友的 Coda 升级后，让会话里的 Agent 用 coda resources list openai-speech 找到这项服务，再用 coda resources explain 看地址和用法';
 const STATE_TEXT = { revoked: '已撤销', expired: '已过期' };
 const book = holder => ({ kind: RESOURCE_GRANT, id: holder });
 const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
@@ -121,13 +125,13 @@ async function modelGrants(coda, holder) {
   return { grants: reads.flatMap(one => one.grants ?? []), ...(unread.length ? { unread } : {}) };
 }
 
-// 空间里的原生模型服务（models.targets）：在线、装了好友插件的各台，按 coda/plugin@1 记下的好友插件版本排——声明了 models.targets 的在前、本机优先，
-// 读不到版本的在后，明确是旧版的不问；一台问不成（出错、没有回应）就问下一台，都不成才抛最后一个错。
+// 空间里的原生模型服务（models.targets）：在线、装了好友插件的各台，按 coda/plugin@1 记下的好友插件版本排——四种接口都列的在前，
+// 只列前三种的其次（旧版答得成，但不说自己漏了语音），读不到版本的在后，同档本机优先，明确是旧版的不问；一台问不成（出错、没有回应）就问下一台，都不成才抛最后一个错。
 async function services(members, ask, coda) {
   const plugins = await coda.list(PLUGIN).catch(() => []);
   const rank = member => {
     const version = plugins.find(entry => entry.id === 'friends' && sameId(entry.owner, member.id))?.spec?.version;
-    return version === undefined ? 1 : atLeast(version, TARGETS_SINCE) ? 0 : null;
+    return version === undefined ? 2 : atLeast(version, SPEECH_SINCE) ? 0 : atLeast(version, TARGETS_SINCE) ? 1 : null;
   };
   const local = member => (sameId(member.id, coda.machine?.id) ? 0 : 1);
   const candidates = members.filter(m => m.loaded !== false && !m.offline && rank(m) !== null).sort((a, b) => rank(a) - rank(b) || local(a) - local(b));
@@ -200,7 +204,7 @@ async function settle({ member, grant }, coda) {
   try { now = await coda.query(book(member.id), 'get', { grantId: grant.grantId }); }
   catch (error) { return { ...grant, notice: `授权已签发，但核对不了它此刻的状态（${error.message}）` }; }
   if (now.state !== 'active') return { ...now, notice: `授权已签发，但它在持有机上此刻${STATE_TEXT[now.state]}` };
-  return { ...now, info: HOST_NOTICE };
+  return { ...now, info: now.resource.kind === 'openai-speech' ? SPEECH_NOTICE : HOST_NOTICE };
 }
 
 /**

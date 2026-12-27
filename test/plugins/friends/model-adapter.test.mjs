@@ -138,6 +138,25 @@ test('持有机不在这一页的成员里（只在网关 B 上打开）：经�
   assert.deepEqual([fresh.map(m => m.id), direct[X].modelGrants.grants.map(g => g.grantId)], [['mac-b', X], ['gx']]);
 });
 
+test('混装：只列前三种接口的旧版不抢在四种都列的前面，哪怕旧版是本机；新版问不成才退回旧版', async () => {
+  const plugins = [{ id: 'friends', owner: 'mac-a', spec: { version: '0.46.1' } }, { id: 'friends', owner: 'mac-b', spec: { version: '0.47.0' } }];
+  const chat = service(CHAT, SVC, 'mac-a', 'Magpie'), speech = service(SPEECH, SVC2, 'mac-b', 'Breeze TTS');
+  const f = fixture({ replies: { 'mac-a models.targets': [chat], 'mac-b models.targets': [chat, speech] } });
+  const read = await models.targets(f.members, f.ask, pageCoda({ plugins, machine: 'mac-a' }), f.join);
+  assert.deepEqual([f.asked.map(([id]) => id), read.targets.map(t => t.kind)], [['mac-b'], [CHAT, SPEECH]]);
+  const down = fixture({ replies: { 'mac-a models.targets': [chat], 'mac-b models.targets': new Error('没有回应') } });
+  const left = await models.targets(down.members, down.ask, pageCoda({ plugins, machine: 'mac-a' }), down.join);
+  assert.deepEqual([down.asked.map(([id]) => id), left.targets.map(t => t.kind)], [['mac-b', 'mac-a'], [CHAT]]);
+});
+
+test('签发语音服务后写明用 coda resources 查地址，不说去勾选', async () => {
+  const f = fixture(), held = modelGrant('gv', { resource: { kind: SPEECH, id: SVC, holder: 'mac-a' } });
+  const coda = pageCoda({ calls: { issue: held }, queries: { get: held } });
+  const issued = await models.grant({ member: f.members[0], friend: f.pal, target: { kind: SPEECH, id: SVC }, conditions: {}, requestId: 'rv' }, coda);
+  assert.match(issued.info, /coda resources list openai-speech/);
+  assert.doesNotMatch(issued.info, /勾上/);
+});
+
 test('选哪台的模块列服务：声明了 models.targets（coda/plugin@1 里好友插件 0.40.0 起）的在前，明确是旧版的不问；问不成就问下一台，都不成才算读不到', async () => {
   const plugins = [{ id: 'friends', owner: 'mac-a', spec: { version: '0.39.0' } }, { id: 'friends', owner: 'mac-b', spec: { version: '0.40.0' } }];
   const ok = fixture({ replies: { 'models.targets': [service(CHAT, SVC, 'mac-b', 'Magpie')] } });
