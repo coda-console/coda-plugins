@@ -10,7 +10,11 @@ import { EVENT_KIND, buildMessageEvent, parseEventRecord } from '../../../plugin
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
 import { answer, arrived, bytesOf, convOf, get, groupOf, keyOf, messages, network, sha } from './attachment-fixtures.mjs';
+import { GROUP_EVENT_KIND, eventHash, eventId } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { groupNetwork, until } from './group-network-host.mjs';
+
+const exported = async (node, group) => (await createGroupStore(node.dir, node.root).exportEvents(group, { limit: 100 })).events;
 
 const PROVIDE = 'friend-chat.provideSessions', SOON = '正在取回', AWAY = '等对方的电脑上线后取回';
 /** `from` 把 `bytes` 接管成发给 `to`（`{ peer }` 或 `{ group }`）的附件，给描述。 */
@@ -240,9 +244,11 @@ test('描述逐项校验：坏的丢掉，文字和好的照常；全坏就只�
   const group = await groupOf(a, b);
   const { sha256, size } = await attach(a, { group }, randomBytes(50));
   // 绕过发送一侧的校验，直接签出带坏描述的群事件：对方版本不同或有意为之。
-  const sign = a.coda.call;
-  a.coda.call = (ref, operation, input) => sign(ref, operation, operation === 'sign' && input.body.attachments ? { ...input, body: { ...input.body, attachments: [...bad, ...input.body.attachments] } } : input);
-  await a.engine.sendText(group, '[文件] n', undefined, { attachments: [{ type: 'file', name: 'n', size, sha256 }] });
+  const [{ termHash }] = (await exported(a, group)).filter(({ body }) => body.type === 'create').map(record => ({ termHash: eventHash(record) }));
+  const event = { author: a.root, kind: GROUP_EVENT_KIND, version: net.clock.now() + 1000, body: { v: 2, group, type: 'text', termHash, text: '[文件] n', attachments: [...bad, { type: 'file', name: 'n', size, sha256 }] } };
+  const { record } = await a.coda.call({ kind: 'coda/accord@1', id: 'local' }, 'sign', { kind: event.kind, id: eventId(event), body: event.body, version: event.version, expectAuthor: a.root });
+  const suffix = `/${['link:B', 'coda-tailnet/test', 'friend-chat/group-sync@1', b.syncRecordId].map(encodeURIComponent).join('/')}/streams/sync`;
+  assert.deepEqual((await (await a.open({ suffix, body: JSON.stringify({ op: 'push', group, events: [record] }) })).json()).results, ['accepted']);
   await until(async () => (await b.texts(group)).includes('[文件] n'), 'B 收到');
   assert.deepEqual((await messages(b, group)).at(-1).parts.map(part => part.name), ['n']);
   await arrived(b, await blobOf(b, group));

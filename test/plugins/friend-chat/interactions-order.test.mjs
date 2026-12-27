@@ -12,7 +12,7 @@ import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.m
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createInteractions, present } from '../../../plugins/friend-chat/lib/interactions.mjs';
 import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
-import { chain, feed, GROUP, KA, KB } from './group-fixtures.mjs';
+import { chain, feed, GROUP, KA, KB, T0 } from './group-fixtures.mjs';
 import { byId, faces, react, recall } from './interaction-fixtures.mjs';
 
 const ACCEPT = { limit: 100, accept: ['interactions'] };
@@ -36,9 +36,9 @@ const SIDES = {
   },
   群聊: t => {
     const { a, b, records } = chain(), who = { a, b }, base = records.filter(({ body }) => body.type !== 'text');
-    const event = (by, n, body) => who[by].draft('text', body, { at: n });
+    const event = (by, n, body) => who[by].draft('text', body, { at: T0 + 10_000_000 + n * 10 + (by === 'a' ? 0 : 1) });
     return {
-      author: { a: KA, b: KB }, id: ({ author, id }) => `${author}/${id.slice(GROUP.length + 3)}`,
+      author: { a: KA, b: KB }, id: ({ author, id }) => `${author}/${id.slice(GROUP.length + 1)}`,
       text: (by, n, text, more) => event(by, n, { text, ...more }),
       change: (by, n, about, more) => event(by, n, { text: '兜底', about, ...more }),
       async open() {
@@ -53,6 +53,8 @@ const SIDES = {
 };
 const orders = list => list.length < 2 ? [list] : list.flatMap((one, i) => orders(list.toSpliced(i, 1)).map(rest => [one, ...rest]));
 const about = ({ about: value }) => value;
+// `author` 在夹具里说的第一句的消息 ID。
+const messageOf = (records, author) => `${author}/${eventHash(records.find(one => one.author === author && one.body.type === 'text'))}`;
 
 for (const [kind, side] of Object.entries(SIDES)) {
   test(`${kind}：事件不论先后到、到几次，目标现在的样子都一样；以各人自己最新的一次为准`, async t => {
@@ -115,7 +117,7 @@ for (const [kind, side] of Object.entries(SIDES)) {
 test('群聊：带 about 又夹带附件、引用、提及的整条无效：照样入账转发，不显示、不生效、不供附件', () => {
   const { a, b, records } = chain(), state = createGroupState(GROUP), attachments = [{ type: 'file', name: 'a', size: 1, sha256: 'a'.repeat(64) }];
   feed(state, ...records);
-  const on = `${KA}/1/1`, change = { message: on, change: 'reaction', value: '👍' }, before = state.readTexts();
+  const on = messageOf(records, KA), change = { message: on, change: 'reaction', value: '👍' }, before = state.readTexts();
   for (const extra of [{ parts: [{ type: 'text', text: 'x' }] }, { attachments }, { replyTo: on }, { mentions: [KA] }, { about: null }, { about: { message: on, change: 'pin' } }]) {
     const record = b.sign('text', { text: '回应了 👍', about: change, ...extra });
     assert.deepEqual(feed(state, record), ['accepted']);
@@ -137,13 +139,14 @@ test('群聊：about 是 edit 或别的动作的整条无效，本人改自己�
   assert.deepEqual([(await me.read()).messages.at(-1).text, await me.head()], ['后面的', '5']);
 });
 
-test('群聊：退群封存之后的改动不算；拉黑的人的回应、对他的消息的引文与改动都不出，取消拉黑又回来', () => {
-  const { a, b, c, records } = chain(), state = createGroupState(GROUP), on = `${KA}/1/1`, his = `${KB}/1/1`, reaction = message => ({ text: '回应了 👍', about: { message, change: 'reaction', value: '👍' } });
+test('群聊：签于退群之后的改动不算；拉黑的人的回应、对他的消息的引文与改动都不出，取消拉黑又回来', () => {
+  const { a, b, c, records } = chain(), state = createGroupState(GROUP), on = messageOf(records, KA), his = messageOf(records, KB), reaction = message => ({ text: '回应了 👍', about: { message, change: 'reaction', value: '👍' } });
   feed(state, ...records);
-  // B 只封存到第 2 条，第 3 条先到也作废。
-  feed(state, b.sign('text', reaction(on)), b.sign('text', { text: '回应了 ❤️', about: { message: on, change: 'reaction', value: '❤️' } }), a.sign('text', { text: '引用 B', replyTo: his }), c.sign('text', reaction(his)));
+  // B 的退群签在两次回应之间：后一次先到也作废。
+  const up = b.sign('text', reaction(on)), leave = b.draft('leave');
+  feed(state, up, b.sign('text', { text: '回应了 ❤️', about: { message: on, change: 'reaction', value: '❤️' } }), a.sign('text', { text: '引用 B', replyTo: his }), c.sign('text', reaction(his)));
   assert.equal(byId(state.readTexts().messages, { id: on }).reactions.length, 2);
-  feed(state, b.sign('leave', { lastEventSeq: 2 }));
+  feed(state, leave);
   const full = state.readTexts().messages;
   assert.deepEqual(faces(byId(full, { id: on })), [['👍', [KB]]]);
   const { messages } = state.readTexts({ blocked: new Set([KB]) });
@@ -155,7 +158,7 @@ test('群聊：退群封存之后的改动不算；拉黑的人的回应、对�
 test('撤回收回哪些附件：只有被撤回的消息里写着的，减去同一种用途还有效的；拉黑不影响，冒名的、被退群作废的撤回不算', () => {
   const { a, b, records } = chain(), state = createGroupState(GROUP), [x, y, z] = ['a', 'b', 'c'].map(one => one.repeat(64));
   const file = (sha256, preview) => ({ text: '[文件] a', attachments: [{ type: 'file', name: 'a', size: 1, sha256, ...(preview ? { preview: { sha256: preview, size: 1 } } : {}) }] });
-  const undo = ({ author, id }) => ({ text: '撤回了一条消息', about: { message: `${author}/${id.slice(GROUP.length + 3)}`, change: 'recall' } });
+  const undo = ({ author, id }) => ({ text: '撤回了一条消息', about: { message: `${author}/${id.slice(GROUP.length + 1)}`, change: 'recall' } });
   feed(state, ...records);
   const mine = a.sign('text', file(x, y)), his = b.sign('text', file(x)), other = b.sign('text', file(z));
   feed(state, mine, his, other, b.sign('text', undo(mine)));
@@ -163,11 +166,11 @@ test('撤回收回哪些附件：只有被撤回的消息里写着的，减去�
   feed(state, a.sign('text', undo(mine)));
   assert.deepEqual(state.withdrawn(KA), [{ sha256: x, roles: ['sent'], used: true }, { sha256: y, roles: ['sent'], used: false }]);
   assert.deepEqual(state.withdrawn(KB), [{ sha256: x, roles: ['received'], used: true }, { sha256: y, roles: ['received'], used: false }]);
-  const { body: { seq } } = b.sign('text', { text: '封存到这里' }), late = b.sign('text', undo(his));
+  const leave = b.draft('leave'), late = b.sign('text', undo(his));
   feed(state, late);
   assert.deepEqual(state.withdrawn(KA).find(one => one.sha256 === x), { sha256: x, roles: ['sent', 'received'], used: false });
   assert.deepEqual(state.attached({ blocked: new Set([KB]) }), []);
-  feed(state, b.sign('leave', { lastEventSeq: seq }));
+  feed(state, leave);
   assert.deepEqual(state.withdrawn(KA).find(one => one.sha256 === x), { sha256: x, roles: ['sent'], used: true });
   assert.deepEqual(state.attached().map(({ attachments: [one] }) => one.sha256).sort(), [x, z].sort());
 });

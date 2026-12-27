@@ -9,7 +9,7 @@ import { after, before, test } from 'node:test';
 import { CHUNK_BYTES, createAttachments } from '../../../plugins/friend-chat/lib/attachments.mjs';
 import { MAX_ATTACHMENT_BYTES } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
-import { GROUP_NEIGHBORS_KIND, deriveGroupId } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { GROUP_NEIGHBORS_KIND, deriveGroupId, nodeKey } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelError, routeKey } from '../../../plugins/friend-chat/lib/group-routing.mjs';
 import { createGroupTunnels } from '../../../plugins/friend-chat/lib/group-tunnel.mjs';
 import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
@@ -18,49 +18,50 @@ import { groupNetwork, invite, until } from './group-network-host.mjs';
 
 const GROUP2 = deriveGroupId(key(0x0b), key(0xb1), NONCE);
 const TERM = '1'.repeat(64), OLD_TERM = '2'.repeat(64), NEW_TERM = '3'.repeat(64);
-// 名字 → 钉死的 { author, machine }；作者的字典序就是名字表里的顺序。
+// 名字 → 节点 { author, machine }；作者的字典序就是名字表里的顺序。
 const NAMES = ['S', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'T'];
 const N = Object.fromEntries(NAMES.map((name, i) => [name, { author: key(0x10 + i), machine: key(0x90 + i) }]));
-const names = route => route?.map(node => NAMES.find(name => N[name].author === node.author));
+const names = route => route?.map(node => NAMES.find(name => N[name].author === node.author)), keyOf = name => nodeKey(N[name]);
 
-/** 群状态：`peers` 是 名字 → 它当前快照里列出的邻居名；`members` 覆写成员字段，`records` 覆写快照字段。 */
-function groupState(peers, { members = {}, records = {} } = {}) {
+/** 群状态：`peers` 是 名字 → 它当前快照里列出的邻居名；`left` 是已不在籍的，`records` 覆写快照字段。 */
+function groupState(peers, { left = [], records = {} } = {}) {
   const all = [...new Set([...Object.keys(peers), ...Object.values(peers).flat()])];
   return {
-    members: all.map(name => ({ ...N[name], active: true, termHash: TERM, ...members[name] })),
-    neighbors: Object.fromEntries(Object.entries(peers).map(([name, list]) => [N[name].author, {
-      author: N[name].author, kind: GROUP_NEIGHBORS_KIND, id: `${GROUP}/neighbors`, cert: { key: N[name].machine },
-      body: { v: 1, group: GROUP, type: 'neighbors', termHash: TERM, seq: 1, peers: list.map(one => N[one].author) }, ...records[name] }])),
+    members: all.filter(name => !left.includes(name)).map(name => ({ author: N[name].author })),
+    neighbors: Object.entries(peers).map(([name, list]) => ({
+      author: N[name].author, kind: GROUP_NEIGHBORS_KIND, id: `${GROUP}/neighbors/${N[name].machine}`, cert: { key: N[name].machine },
+      body: { v: 2, group: GROUP, type: 'neighbors', termHash: TERM, peers: list.map(one => N[one]) }, ...records[name] })),
   };
 }
 const friend = (name, extra) => ({ node: `link:${name}`, author: N[name].author, machine: N[name].machine, bound: true, certified: true, ...extra });
 const graphOf = (peers, { friends = ['A', 'B', 'C', 'T'].map(name => friend(name)), blocked = new Set(), ...options } = {}) =>
   buildGroupGraph({ groupState: groupState(peers, options), selfAuthor: N.S.author, selfMachine: N.S.machine, friends, blocked });
-const edgesOf = graph => [...graph.adjacency].flatMap(([u, list]) => list.filter(v => u < v).map(v => names([{ author: u }, { author: v }]).join('-'))).sort();
-const routeOf = (graph, target, options) => names(findShortestGroupRoute({ graph, selfAuthor: N.S.author, targetAuthor: N[target].author, ...options })?.fullRoute);
+const edgesOf = graph => [...graph.adjacency].flatMap(([u, list]) => list.filter(v => u < v).map(v => names([graph.nodes.get(u), graph.nodes.get(v)]).join('-'))).sort();
+const routeOf = (graph, target, options) => names(findShortestGroupRoute({ graph, targetAuthor: N[target].author, ...options })?.fullRoute);
 
-test('建图：只认双向邻居；单边公布、旧任期快照、错机器签的快照不建边；拉黑、退群、机器公钥不合法的成员不进图', () => {
+test('建图：只认双向邻居；单边公布不建边；拉黑、不在籍、机器公钥不合法的不进图；一人多台就是多个节点', () => {
   const graph = graphOf({ S: ['A', 'B'], A: ['S', 'B', 'C'], B: ['S'], C: ['A', 'D'], D: ['C', 'E'], E: ['D'] });
   // A 列了 B、B 没列 A：不建边。
   assert.deepEqual(edgesOf(graph), ['A-C', 'C-D', 'D-E', 'S-A', 'S-B']);
   assert.deepEqual(graph.self, N.S);
-
-  // C 的快照是旧任期的；D 的快照不是它钉死的机器签的：都当没有快照。
-  const stale = graphOf({ S: ['A'], A: ['S', 'C'], C: ['A', 'D'], D: ['C'] }, { records: { C: { body: { termHash: OLD_TERM, peers: [N.A.author, N.D.author] } }, D: { cert: { key: key(0xee) } } } });
-  assert.deepEqual(edgesOf(stale), ['S-A']);
-
-  // C 被拉黑个人公钥、D 被拉黑机器钥匙、E 已退群、F 的机器公钥不合法：都不进图，连带的边也没有。
+  // C 被拉黑个人公钥、D 被拉黑机器钥匙、E 不在籍、F 的机器公钥不合法：都不进图，连带的边也没有。
   const peers = { S: ['A'], A: ['S', 'C', 'D', 'E', 'F'], C: ['A'], D: ['A'], E: ['A'], F: ['A'] };
-  const pruned = graphOf(peers, { blocked: new Set([N.C.author, N.D.machine]), members: { E: { active: false }, F: { machine: 'nope' } } });
-  assert.deepEqual([...pruned.nodes.keys()].map(author => names([{ author }])[0]).sort(), ['A', 'S']);
+  const pruned = graphOf(peers, { blocked: new Set([N.C.author, N.D.machine]), left: ['E'], records: { F: { cert: { key: 'nope' } } } });
+  assert.deepEqual(names([...pruned.nodes.values()]).sort(), ['A', 'S']);
   assert.deepEqual(edgesOf(pruned), ['S-A']);
+  // 本人不在籍：没有 self，到不了任何人。本机还没签出快照时只有自己这个节点。
+  assert.equal(graphOf({ S: ['A'], A: ['S'] }, { left: ['S'] }).self, null);
+  const bare = buildGroupGraph({ groupState: groupState({ S: ['A'], A: ['S'] }), selfAuthor: N.S.author, selfMachine: key(0xfe), friends: [friend('A')] });
+  assert.deepEqual([bare.self.machine, bare.adjacency.get(nodeKey(bare.self))], [key(0xfe), []]);
 
-  // 同一作者换了机器：群里钉死的是新机器，旧机器签的快照不认。
-  const moved = graphOf({ S: ['A'], A: ['S', 'B'], B: ['A'] }, { members: { B: { machine: key(0xfe) } } });
-  assert.deepEqual(edgesOf(moved), ['S-A']);
-  // 本机不是活跃成员（或机器不是群里钉死的那台）：没有 self，到不了任何人。
-  assert.equal(graphOf({ S: ['A'], A: ['S'] }, { members: { S: { active: false } } }).self, null);
-  assert.equal(buildGroupGraph({ groupState: groupState({ S: ['A'], A: ['S'] }), selfAuthor: N.S.author, selfMachine: key(0xfe), friends: [friend('A')] }).self, null);
+  // T 另有一台 T2 只和 B 相连：到 T 取最近的一台，指明机器就只到那台。
+  const T2 = { author: N.T.author, machine: key(0xee) }, state = groupState({ S: ['A', 'B'], A: ['S', 'C'], B: ['S'], C: ['A', 'T'], T: ['C'] });
+  state.neighbors.find(one => one.author === N.B.author).body.peers.push(T2);
+  state.neighbors.push({ ...state.neighbors.at(-1), author: T2.author, cert: { key: T2.machine }, body: { peers: [N.B] } });
+  const two = buildGroupGraph({ groupState: state, selfAuthor: N.S.author, selfMachine: N.S.machine, friends: [friend('A'), friend('B')] });
+  assert.deepEqual(findShortestGroupRoute({ graph: two, targetAuthor: N.T.author }).route, [N.B, T2]);
+  assert.deepEqual(findShortestGroupRoute({ graph: two, targetAuthor: N.T.author, targetMachine: N.T.machine }).route, [N.A, N.C, N.T]);
+  assert.equal(findShortestGroupRoute({ graph: two, targetAuthor: N.T.author, targetMachine: key(0xef) }), null);
 });
 
 test('第一跳：须是实际绑定的直连好友；对方 24h 证书过期照样能当中继，冲突、换了机器、拉黑或不是好友的不行', () => {
@@ -87,7 +88,7 @@ test('第一跳：须是实际绑定的直连好友；对方 24h 证书过期照
 test('确定性 BFS：最短路优先、直连优先、同长按作者字典序；至多 6 条边，7 条边不可达', () => {
   const diamond = graphOf({ S: ['B', 'A'], A: ['S', 'T'], B: ['S', 'T'], T: ['A', 'B'] });
   assert.deepEqual(routeOf(diamond, 'T'), ['S', 'A', 'T']);
-  const found = findShortestGroupRoute({ graph: diamond, selfAuthor: N.S.author, targetAuthor: N.T.author });
+  const found = findShortestGroupRoute({ graph: diamond, targetAuthor: N.T.author });
   assert.deepEqual(found.route, [N.A, N.T]);
   assert.deepEqual(found.fullRoute, [N.S, N.A, N.T]);
   // 直连 1 跳优先于经 A。
@@ -102,17 +103,17 @@ test('确定性 BFS：最短路优先、直连优先、同长按作者字典序�
   assert.equal(routeOf(chain, 'G'), undefined);
   assert.equal(routeOf(chain, 'C', { maxEdges: 2 }), undefined);
   // 到自己、到不在图里的：null。
-  assert.equal(findShortestGroupRoute({ graph: chain, selfAuthor: N.S.author, targetAuthor: N.S.author }), null);
-  assert.equal(findShortestGroupRoute({ graph: chain, selfAuthor: N.S.author, targetAuthor: N.H.author }), null);
+  assert.equal(findShortestGroupRoute({ graph: chain, targetAuthor: N.S.author }), null);
+  assert.equal(findShortestGroupRoute({ graph: chain, targetAuthor: N.H.author }), null);
 });
 
 test('排除断边后重选下一条路；可换路与不可换路的错误', () => {
   const graph = graphOf({ S: ['A', 'B'], A: ['S', 'T'], B: ['S', 'T'], T: ['A', 'B'] });
-  assert.deepEqual(routeOf(graph, 'T', { excludedEdges: new Set([edgeKey(N.T.author, N.A.author)]) }), ['S', 'B', 'T']);
-  assert.equal(routeOf(graph, 'T', { excludedEdges: new Set([edgeKey(N.A.author, N.T.author), edgeKey(N.S.author, N.B.author)]) }), undefined);
+  assert.deepEqual(routeOf(graph, 'T', { excludedEdges: new Set([edgeKey(keyOf('T'), keyOf('A'))]) }), ['S', 'B', 'T']);
+  assert.equal(routeOf(graph, 'T', { excludedEdges: new Set([edgeKey(keyOf('A'), keyOf('T')), edgeKey(keyOf('S'), keyOf('B'))]) }), undefined);
   // 排除整条已试过的路径：S-A-B-T 与 S-C-B-T 共用健康边 B-T，跳过前者就选后者；两条都跳过且没有更长的路就不可达。
   const shared = graphOf({ S: ['A', 'C'], A: ['S', 'B'], C: ['S', 'B'], B: ['A', 'C', 'T'], T: ['B'] }, { friends: ['A', 'C'].map(name => friend(name)) });
-  const first = findShortestGroupRoute({ graph: shared, selfAuthor: N.S.author, targetAuthor: N.T.author });
+  const first = findShortestGroupRoute({ graph: shared, targetAuthor: N.T.author });
   assert.deepEqual(names(first.fullRoute), ['S', 'A', 'B', 'T']);
   assert.deepEqual(routeOf(shared, 'T', { excludedRoutes: new Set([routeKey(first.fullRoute)]) }), ['S', 'C', 'B', 'T']);
   const both = new Set([routeKey(first.fullRoute), routeKey([N.S, N.C, N.B, N.T])]);

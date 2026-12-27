@@ -298,11 +298,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const known = root === selfRoot && !blocked.has(peer) && friends.some(friend => friend.author === peer), machines = directPeers(accord).get(conv)?.machines;
     return messages.map(message => ({ ...message, from: message.author !== peer || !known ? undefined : machines?.has(message.machine) ? message.machine : null }));
   }
-  // 群里同上：在籍成员从群里钉死的机器取；自己发的、自己或对方已退群的取不到了。
+  // 群里同上：在籍成员从签发那条消息的机器取；自己发的（含本人另一台发的）、自己或对方已退群的取不到了。
   async function groupFiles(root, group) {
     if (groups.selfRoot() !== root) return [];
     const messages = await groups.attachedMessages(group), { active, members } = await groups.getGroup(group);
-    return messages.map(message => ({ ...message, from: message.author !== root && active ? members.find(member => member.author === message.author)?.machine : undefined }));
+    return messages.map(message => ({ ...message, from: message.author !== root && active && members.some(member => member.author === message.author) ? message.machine : undefined }));
   }
   // 一段对话里没撤回的消息带着的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
   async function filesIn(root, context) {
@@ -312,7 +312,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       const source = `${context}\n${author}\n${from}`;
       const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${id}\n${sha256}\n${size}`, sha256, size, mime, ...more,
         fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
-          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, sha256, size, ...options }) });
+          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, fromMachine: from, sha256, size, ...options }) });
       return attachments.flatMap(({ preview, ...original }) => {
         const first = preview && file(preview);
         return first ? [first, file(original, { after: first.key })] : [file(original)];
@@ -431,7 +431,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
       : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
-    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
+    const messages = page.messages.map(({ attachments, late, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -463,7 +463,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   // 群里发文字、附件（`media`，见 outgoingMedia）、只当提到的引用（不带 target）与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
-  // 内容序号按任期递增，同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
+  // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
     const call = eventIdOf(ctx.id), before = await groups.postedMessage(group, call);
     if (before) return { message: before };
@@ -489,8 +489,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       const sent = media ? await sendAttached(media.files, { group }, ctx.signal, () => groups.postedMessage(group, call), attachments => say(undefined, { attachments, caption: media.caption }))
         : await say(parts.some(part => part.type === 'reference') ? parts : undefined);
       await exclusive(project);
-      // 与 read 里同一条消息的 id（`作者/任期/序号`）一致。
-      return { message: { id: `${root}/${sent.id.slice(group.length + 3)}`, cursor: sent.cursor } };
+      // 与 read 里同一条消息的 id（`作者/事件哈希`）一致。
+      return { message: { id: `${root}/${sent.id.slice(group.length + 1)}`, cursor: sent.cursor } };
     });
   }
 

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { invite, until } from './group-network-host.mjs';
-import { ALL, byId, faces, KINDS, over, react, recall, talk } from './interaction-fixtures.mjs';
+import { ALL, byId, faces, over, react, recall, talk } from './interaction-fixtures.mjs';
 import { OLD_VERSIONS, oldModules } from './old-modules.mjs';
 
 const NOW = { startGroupEngine, startService };
@@ -29,7 +29,8 @@ async function everything({ a, b, group, say }) {
 for (const version of Object.keys(OLD_VERSIONS)) {
   const old = await oldModules(version);
 
-  for (const kind of KINDS) {
+  {
+    const kind = '单聊';
     test(`对方是 ${version}（${kind}）：引用与 @ 是普通文字，撤回、回应各多一行，原消息还在，后面照常；它升上来后不用重发就生效`, async t => {
       const chat = await talk(t, kind, { B: { lib: old } }), { a, b, read, head } = chat, sent = await everything(chat);
       const before = await read(b);
@@ -70,8 +71,20 @@ for (const version of Object.keys(OLD_VERSIONS)) {
     });
   }
 
-  test(`群里中间隔着 ${version}：改动照样转到新版的人那里并生效，隔着的也不用重发`, async t => {
-    const chat = await talk(t, '群聊', { B: { lib: old } }), { net, a, b, group } = chat, c = await net.node('C', { sessions: true });
+  test(`好友是 ${version}：群不再互通，邀请直接说明要对方升级；单聊照常；它升上来后照常入群`, async t => {
+    const { net, a, b, say } = await talk(t, '单聊', { B: { lib: old } }), { group } = await a.engine.createGroup({ title: '群' });
+    await until(() => a.engine.listInvitees()[0]?.outdated, 'A 认出 B 是旧版');
+    await assert.rejects(a.engine.inviteFriend(group, { author: b.root }), error => error.code === 'invalid_state' && /升级/.test(error.message));
+    await say(a, '单聊照常');
+    await become(b, NOW);
+    net.touch(a);
+    await until(() => !a.engine.listInvitees()[0].outdated, 'B 升上来了');
+    await invite(a, b, group);
+  });
+}
+
+test('群里经 B 中转：改动转到 C 那里并生效；状态目录里没有另存索引', async t => {
+    const chat = await talk(t, '群聊'), { net, a, b, group } = chat, c = await net.node('C', { sessions: true });
     net.befriend(b, c);
     await invite(b, c, group);
     const { say, read } = over(group, [a, b, c]), sent = await everything({ a, b, group, say });
@@ -82,9 +95,8 @@ for (const version of Object.keys(OLD_VERSIONS)) {
     assert.deepEqual([byId(far, sent.secret).recalled, faces(byId(far, sent.theirs)), byId(far, answer).quote.text, faces(byId(mine, sent.kept))], [true, [['👍', [a.root]]], '留着', [['👍', [c.root]]]]);
     assert.ok(byId(await read(b), hers));
     // 状态目录里没有另存索引：事件日志一行一条原件，别的只有易变状态。
-    const [root] = await readdir(join(c.dir, 'roots')), dir = join(c.dir, 'roots', root, 'groups'), [one] = await readdir(dir);
+    const [root] = await readdir(join(c.dir, 'roots')), dir = join(c.dir, 'roots', root, 'groups-v2'), [one] = await readdir(dir);
     assert.deepEqual((await readdir(join(dir, one))).toSorted(), ['events.ndjson', 'state.json']);
     assert.ok((await readFile(join(dir, one, 'events.ndjson'), 'utf8')).trim().split('\n').every(line => JSON.parse(line).sig));
     await until(async () => (await b.engine.getGroup(group)).members.length === 3, 'B 看到三人');
   });
-}

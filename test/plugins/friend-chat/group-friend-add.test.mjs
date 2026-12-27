@@ -7,7 +7,7 @@ import { readFile, readdir, rm, stat } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { GROUP_EVENT_KIND, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { GROUP_EVENT_KIND, eventHash, eventId } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { GROUP_SYNC, linkIdOf } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { REQUEST_KIND, generateX25519KeyPair, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
@@ -31,6 +31,7 @@ async function dump(dir) {
   }
   return text;
 }
+const snapshotOf = ({ neighbors }, node) => neighbors.find(record => record.author === node.root).body;
 // 从现在数，`node` 私密状态（friend-add-secrets.json）的第 `nth` 次落盘在 rename 时失败一次（模拟临时写盘失败）；给的 `failed` 表示已失败过。
 function failSecretWrite(t, node, nth = 1) {
   const original = fs.promises.rename, fault = { failed: false };
@@ -85,9 +86,9 @@ test('C 经中继 B 申请加 A：中继与聊天投影零明文，A 审批后 C
   assert.deepEqual((await a.engine.getGroup(solo)).neighbors, { [a.root]: [] });
   const inboxA = (await secretsOf(a)).inboxKey.publicKey;
   const pulled = await sync(b, a, { op: 'pull', group, limit: 100 });
-  assert.equal(pulled.neighbors[a.root].body.inboxPublicKey, inboxA);
-  assert.equal(pulled.neighbors[b.root].body.inboxPublicKey, (await secretsOf(b)).inboxKey.publicKey);
-  assert.equal(pulled.neighbors[c.root].body.inboxPublicKey, (await secretsOf(c)).inboxKey.publicKey);
+  assert.equal(snapshotOf(pulled, a).inboxPublicKey, inboxA);
+  assert.equal(snapshotOf(pulled, b).inboxPublicKey, (await secretsOf(b)).inboxKey.publicKey);
+  assert.equal(snapshotOf(pulled, c).inboxPublicKey, (await secretsOf(c)).inboxKey.publicKey);
 
   const sent = await c.engine.requestFriend(group, a.root);
   assert.equal(sent.status, 'requested');
@@ -333,12 +334,15 @@ test('跨群仲裁只看仍共享的群：已退出的群 X 里的旧申请，�
   await friends(a, c, y);
 });
 
-test('直连按群里锁定的机器认：同一个人另一台机器的通道不算已直连；握手后通道绑的不是锁定的机器就不结案、留着私钥', async t => {
+test('好友按人认：与他任一台机器有直连就算已是好友；握手后通道绑的不是申请时那台就不结案、留着私钥', async t => {
   const { net, a, c, group } = await trio(t);
   const laptop = `ed25519:${'ab'.repeat(32)}`;
   c.extraFriends.push({ node: 'link:a-laptop', mode: 'link', scope: SCOPE, author: a.root, bound: true, machine: laptop, certified: true });
   await settle(c);
-  assert.equal(await statusOf(c, group, a), 'none');
+  assert.equal(await statusOf(c, group, a), 'friend');
+  assert.deepEqual(await c.engine.requestFriend(group, a.root), { status: 'already_friend' });
+  c.extraFriends.pop();
+  await settle(c);
   const { status, requestId } = await c.engine.requestFriend(group, a.root);
   assert.equal(status, 'requested');
 
@@ -348,11 +352,10 @@ test('直连按群里锁定的机器认：同一个人另一台机器的通道�
   await settle(c);
   const kept = (await secretsOf(c)).outgoingRequests[requestId];
   assert.deepEqual([kept.status, typeof kept.recipientPrivateKey], ['connecting', 'string'], '绑的机器不对不结案');
-  assert.equal(await statusOf(c, group, a), 'connecting');
 
   c.bindings.delete('A');
   net.touch(c);
-  await advanceUntil(net, async () => (await secretsOf(c)).outgoingRequests[requestId].status === 'settled', '通道绑回锁定的机器后结案', 10_000);
+  await advanceUntil(net, async () => (await secretsOf(c)).outgoingRequests[requestId].status === 'settled', '通道绑回申请时那台后结案', 10_000);
   assert.ok(!('recipientPrivateKey' in (await secretsOf(c)).outgoingRequests[requestId]));
 });
 
@@ -431,7 +434,7 @@ test('申请有效期受签发证书约束：只剩 1 小时的证书申请，1h
 test('issuerMachine 核对 Coda 机器 ID：A 提交别台签发的封套被拒，C 收到 issuerMachine 不符的邀请不接入', async t => {
   const { a, b, c, group } = await trio(t);
   const pulled = await sync(b, a, { op: 'pull', group, limit: 100 });
-  assert.equal(pulled.neighbors[a.root].body.machineId, a.machineId, '邻居快照带本机 Coda 机器 ID');
+  assert.equal(snapshotOf(pulled, a).machineId, a.machineId, '邻居快照带本机 Coda 机器 ID');
   const real = await c.engine.requestFriend(group, a.root);
   await until(async () => (await pendingOf(a, group)).length === 1, 'A 收到申请');
   const { envelope, plaintext } = a.sealInvite(await a.engine.prepareFriendApproval(group, real.requestId));
@@ -441,7 +444,7 @@ test('issuerMachine 核对 Coda 机器 ID：A 提交别台签发的封套被拒�
   assert.equal((await secretsOf(a)).incomingRequests[real.requestId].status, 'pending');
 
   // A 绕过引擎直接签一条 issuerMachine 不符的邀请（口令是真的）：C 不接入。
-  await forge(a, b, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires: wrong.header.expires, envelope: wrong }, 301);
+  await forge(a, b, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires: wrong.header.expires, envelope: wrong });
   await until(async () => (await c.engine.getGroup(group)).size >= (await a.engine.getGroup(group)).size, 'C 补齐这条邀请');
   await settle(c);
   assert.deepEqual(c.calls, [], '不触发 accept');
@@ -528,52 +531,16 @@ test('多端旧「忽略」不覆盖已同意：invited、settled 后再忽略�
 });
 
 // 以 `node` 的个人身份直接签一条群内容事件（绕过引擎的核对），推给好友 `via`。
-async function forge(node, via, group, fields, seq) {
+async function forge(node, via, group, fields) {
   const { events } = await sync(node, via, { op: 'pull', group, limit: 100 });
   const join = events.findLast(record => record.author === node.root && ['create', 'join'].includes(record.body.type));
-  const body = { v: 1, group, seq, termHash: eventHash(join), sentAt: Date.now(), ...fields };
-  const { record } = await node.coda.call(REF, 'sign', { kind: GROUP_EVENT_KIND, id: `${group}/e/${join.body.seq}/${seq}`, body, expectAuthor: node.root });
+  const event = { author: node.root, kind: GROUP_EVENT_KIND, version: Math.max(...events.map(record => record.version)) + 1, body: { v: 2, group, termHash: eventHash(join), ...fields } };
+  const { record } = await node.coda.call(REF, 'sign', { kind: event.kind, id: eventId(event), body: event.body, version: event.version, expectAuthor: node.root });
   const { results } = await sync(node, via, { op: 'push', group, events: [record] });
   assert.deepEqual(results, ['accepted'], '外层事件本身合规');
   return record;
 }
 const signInner = async (node, id, body) => (await node.coda.call(REF, 'sign', { kind: REQUEST_KIND, id, body, expectAuthor: node.root })).record;
-
-test('同一个人两台机器：X 里的 M1 与 Y 里的 M2 互不仲裁；换机重入后不显示旧机器的申请状态', async t => {
-  const net = groupNetwork(t);
-  const a = await net.node('A'), b = await net.node('B'), m1 = await net.node('M1'), m2 = await net.node('M2', { sameRoot: m1 });
-  net.befriend(a, b);
-  net.befriend(b, m1);
-  net.befriend(b, m2);
-  const { group: x } = await a.engine.createGroup({ title: 'X' });
-  await invite(a, b, x);
-  await invite(b, m1, x);
-  const { group: y } = await a.engine.createGroup({ title: 'Y' });
-  await invite(a, b, y);
-  await invite(b, m2, y);
-  await until(async () => await statusOf(a, x, m1) === 'none' && await statusOf(m2, y, a) === 'none', 'A 与 M1、M2 互相拿到收件公钥');
-  // A 在 X 申请加 M1，同一个人在 Y 用 M2 申请加 A：两条针对的机器不同，不互相让出。
-  const toM1 = await a.engine.requestFriend(x, m1.root);
-  const fromM2 = await m2.engine.requestFriend(y, a.root);
-  assert.deepEqual([toM1.status, fromM2.status], ['requested', 'requested']);
-  await until(async () => (await pendingOf(a, y)).some(one => one.requestId === fromM2.requestId), 'A 在 Y 收到 M2 的申请');
-  await settle(a);
-  const secrets = await secretsOf(a);
-  assert.equal(secrets.outgoingRequests[toM1.requestId].status, 'pending', '发给 M1 的申请没被让出');
-  assert.equal(secrets.incomingRequests[fromM2.requestId].status, 'pending', 'M2 的申请没被让出');
-  assert.deepEqual([await statusOf(a, x, m1), await statusOf(a, y, m2)], ['outgoing', 'incoming']);
-  assert.deepEqual(await a.engine.requestFriend(x, m1.root), { status: 'outgoing', requestId: toM1.requestId, expires: toM1.expires }, '不把 M2 的申请当成 M1 的');
-
-  // 换机重入：Y 里还留着这个人旧机器 M1 时的一条在途申请（写进 A 的私密状态），现在他在 Y 是 M2：摘要不显示旧机器那条。
-  await a.stop();
-  net.clock.pass(1000);
-  const stale = randomUUID(), pair = generateX25519KeyPair();
-  await createGroupStore(a.dir, a.root, { now: net.clock.now }).saveOutgoingRequest({ requestId: stale, group: y, targetAuthor: m1.root, targetMachineKey: m1.machine, recipientPublicKey: pair.publicKey,
-    recipientPrivateKey: pair.privateKey, linkId: linkIdOf(m1.root), expires: net.clock.now() + DAY - 60_000, status: 'connecting' });
-  await a.start();
-  const shown = (await a.engine.getFriendAddSummary(y)).members.find(one => one.author === m2.root);
-  assert.deepEqual([shown.status, shown.requestId], ['incoming', fromM2.requestId], '不显示旧机器的 connecting');
-});
 
 test('申请的代签证书刚过期 2 分钟内才送达：按 300 秒容差仍收下待审', async t => {
   const { net, a, b, c, group } = await trio(t, { certHours: { C: 1 } });
@@ -586,7 +553,7 @@ test('申请的代签证书刚过期 2 分钟内才送达：按 300 秒容差仍
   const termC = eventHash(events.findLast(record => record.author === c.root && record.body.type === 'join'));
   const inner = await signInner(c, requestId, { v: 1, issuerAuthor: a.root, issuerMachineKey: a.machine, recipientPublicKey: publicKey, expires });
   const sealedRequest = sealFriendRequest(inner, { group, termHash: termC, requester: c.root, target: a.root, requestId, inboxPublicKey: inboxA });
-  await forge(c, b, group, { type: 'friend-request', to: a.root, toMachineKey: a.machine, requestId, expires, sealedRequest }, 101);
+  await forge(c, b, group, { type: 'friend-request', to: a.root, toMachineKey: a.machine, requestId, expires, sealedRequest });
   await net.clock.advance(HOUR + 60_000);
   assert.ok(net.clock.now() > c.cert.until, 'C 的证书已过期');
   net.online(a);
@@ -621,20 +588,20 @@ test('安全反例：篡改的申请与伪造的邀请、拉黑与退群成员�
   const { events } = await sync(c, b, { op: 'pull', group, limit: 100 });
   const termC = eventHash(events.findLast(record => record.author === c.root && record.body.type === 'join'));
   // C 的外层事件里封一条有毛病的内层原件。
-  const tampered = async (seq, change = {}) => {
+  const tampered = async (change = {}) => {
     const requestId = randomUUID(), { publicKey } = generateX25519KeyPair();
     const innerBody = { v: 1, issuerAuthor: a.root, issuerMachineKey: a.machine, recipientPublicKey: publicKey, expires, ...change.body };
     const inner = await signInner(change.signer ?? c, change.innerId ?? requestId, innerBody);
     const sealedRequest = sealFriendRequest(inner, { group, termHash: termC, requester: c.root, target: a.root, requestId, inboxPublicKey: inboxA });
     const outer = { type: 'friend-request', to: a.root, toMachineKey: change.toMachineKey ?? a.machine, requestId, expires: change.expires ?? expires, sealedRequest };
-    return forge(c, b, group, outer, seq);
+    return forge(c, b, group, outer);
   };
-  await tampered(101, { signer: b });                               // 内层作者不是外层作者
-  await tampered(102, { innerId: randomUUID() });                   // 内层 requestId 不符
-  await tampered(103, { toMachineKey: b.machine });                 // 不是发给 A 这台机器
-  await tampered(104, { body: { issuerAuthor: b.root } });          // 内层签发人不是 A
-  await tampered(105, { body: { issuerMachineKey: b.machine } });   // 内层签发机器不是 A 的
-  await tampered(106, { expires: expires - 1 });                    // 内外 expires 不一致
+  await tampered({ signer: b });                               // 内层作者不是外层作者
+  await tampered({ innerId: randomUUID() });                   // 内层 requestId 不符
+  await tampered({ toMachineKey: b.machine });                 // 不是发给 A 这台机器
+  await tampered({ body: { issuerAuthor: b.root } });          // 内层签发人不是 A
+  await tampered({ body: { issuerMachineKey: b.machine } });   // 内层签发机器不是 A 的
+  await tampered({ expires: expires - 1 });                    // 内外 expires 不一致
   await until(async () => (await a.engine.getGroup(group)).size >= (await b.engine.getGroup(group)).size, 'A 补齐这些事件');
   await settle(a);
   assert.deepEqual(await pendingOf(a, group), []);
@@ -646,8 +613,8 @@ test('安全反例：篡改的申请与伪造的邀请、拉黑与退群成员�
   const plaintext = { control: 'https://control.test', authKey: 'tskey-forged', scope: SCOPE, peerNode: 'peer-x', bindingToken: 'bt-forged' };
   const envelopeFor = (issuer, recipientPublicKey) => sealFriendInviteEnvelope(plaintext, { requestId: real.requestId, expectedAuthor: c.root, issuerAuthor: issuer.root,
     issuerMachine: 'node-x', scope: SCOPE, expires, recipientPublicKey });
-  await forge(b, c, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires, envelope: envelopeFor(b, pending.recipientPublicKey) }, 201);
-  await forge(a, b, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires, envelope: envelopeFor(a, generateX25519KeyPair().publicKey) }, 202);
+  await forge(b, c, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires, envelope: envelopeFor(b, pending.recipientPublicKey) });
+  await forge(a, b, group, { type: 'friend-invite', to: c.root, requestId: real.requestId, expires, envelope: envelopeFor(a, generateX25519KeyPair().publicKey) });
   await until(async () => (await c.engine.getGroup(group)).size >= (await a.engine.getGroup(group)).size, 'C 补齐伪造的邀请');
   await settle(c);
   assert.deepEqual(c.calls, [], '伪造的邀请不触发 accept');

@@ -1,6 +1,6 @@
 // 好友对话的互动（引用、提及、撤回、回应）：单聊与群聊共用的一份解释——谁能改、谁先谁后、读出来是什么样、发之前怎么核对。
 // 单聊（store.mjs）与群聊（group-state.mjs）各把自己的签名事件翻成同一种条目 `{ localSeq, event }`，event 是
-// `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，files 是附件与预览图的摘要，order 是作者自己的先后（群 `[termSeq, seq]`、
+// `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，files 是附件与预览图的摘要，order 是作者自己的先后（群 `[签名时间, 事件哈希]`、
 // 单聊 `[sentAt, 事件 ID]`，只在同一作者之间比），about 是 changeOf 认过的变更。不合规、没有可显示内容的条目 event 为 null。
 // - 撤回只认目标消息的作者本人；回应谁都能加，同一个人对同一条、同一个表情以他自己最新的一次为准；撤回后回应与引文都不再带出内容。
 // - 目标还没到、看不到、不是普通消息，或撤的不是自己的：变更既不生效也不显示，目标到了自然生效。

@@ -168,12 +168,9 @@ test('不放行：错机器公钥的跳中继拒绝；非成员、已退群成�
   const { net, a, b, c, d, group, others: [x, e] } = await diamond(t, { extra: ['X', 'E'] });
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes: randomBytes(4096) });
 
-  // C2 是 C 本人的另一台机器（群里钉死的是 C 那台）、B 的直连好友：路由把 C 换成 C2 的机器公钥，B 的中继策略拒绝。
-  const twin = await net.node('C2', { sameRoot: c });
-  net.befriend(b, twin);
-  await assert.rejects(a.dial({ route: [pinned(b), pinned(twin)], endpoint: ENDPOINT, policy: POLICY, context: group }), { code: 'denied', effects: 'none' });
-  assert.deepEqual(b.tunnelSeen.relay.at(-1).target, { author: c.root, machine: twin.machine });
-  assert.equal(twin.tunnelSeen.authorize.length, 0);
+  // 目标写成 C 本人、但机器公钥是群里没公布过的：B 的中继策略拒绝。
+  await assert.rejects(a.dial({ route: [pinned(b), { author: c.root, machine: x.machine }], endpoint: ENDPOINT, policy: POLICY, context: group }), { code: 'denied', effects: 'none' });
+  assert.deepEqual(b.tunnelSeen.relay.at(-1).target, { author: c.root, machine: x.machine });
   // 把中继那跳换成别人（X）的机器公钥：宿主逐跳核对绑定，第一条边就不通。
   await assert.rejects(a.dial({ route: [{ author: b.root, machine: x.machine }, pinned(c)], endpoint: ENDPOINT, policy: POLICY, context: group }),
     { code: 'next_unavailable', edge: 0, effects: 'none' });

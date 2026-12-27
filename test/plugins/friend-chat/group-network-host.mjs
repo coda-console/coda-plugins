@@ -6,7 +6,7 @@
 // 以及好友流：`openStream` 拨 accord `local` 的 `friend` 流，到对端的 `coda.stream` 处理函数，`ctx.caller.friend` 取自绑定
 // （对端个人证书过期时 `author: null`，`machine`、`bindingAuthor` 照给），中止或断网时两头一起断。
 // 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
-// 测试可给一端设 `gate(sent)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
+// 测试可给一端设 `gate(sent, signal)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
 // 一端的 `certified` 为 false 时，它在好友表里是裸机器钥匙好友（`certified: false`）。
 // 群内加好友另模拟 Level 39 的 `accept`（凭 `sealInvite` 发出的一次性口令接入签发人的通道，`linkId` 已被别的通道占用即 conflict）与
 // `handshake`（签发人离线即 peer_offline，互认成功即两端成为好友），`faults` 里排着的错误依次让下一次 accept / handshake / sign 失败（排 null 表示这次放行）。
@@ -137,7 +137,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     if (input.expectAuthor !== node.root) throw fail('invalid_state', '预期作者不是本机个人身份');
     if (!certActive(node)) throw fail('invalid_state', '本机签名证书已过期');
     const cert = { key: node.machine, from: node.cert.from, until: node.cert.until, sig: node.cert.sig };
-    const record = { author: node.root, kind: input.kind, id: input.id, version: Math.max(clock.now(), cert.from), body: structuredClone(input.body), cert };
+    const record = { author: node.root, kind: input.kind, id: input.id, version: input.version ?? Math.max(clock.now(), cert.from), body: structuredClone(input.body), cert };
+    if (record.version < cert.from || record.version > cert.until) throw fail('invalid_state', 'version 不在代签证书有效期内');
     return { record: { ...record, sig: signText(node.keys.machine.privateKey, signedPart(record)) } };
   }
 
@@ -225,7 +226,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     pipes.add(pipe);
     let response;
     try {
-      const handling = (async () => (await to.gate?.(sent)) ?? to.host.stream({ kind, id }, stream, request, { caller: { friend } }))();
+      const handling = (async () => (await to.gate?.(sent, request.signal)) ?? to.host.stream({ kind, id }, stream, request, { caller: { friend } }))();
       to.handling.add(handling);
       handling.catch(() => {}).finally(() => to.handling.delete(handling));
       response = await handling;

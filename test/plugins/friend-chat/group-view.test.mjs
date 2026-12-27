@@ -34,18 +34,18 @@ test('groupSnapshot：身份与证书、群与成员（自己、直连好友、�
   await net.touch(a);
   await view.a.groupBlock({ author: STRANGER });
   const snapshot = await view.a.groupSnapshot();
-  assert.deepEqual([snapshot.root, snapshot.machine, snapshot.certActive, snapshot.certUntil, snapshot.provideSessions], [a.root, a.machine, true, a.cert.until, true]);
+  assert.deepEqual([snapshot.v, snapshot.root, snapshot.certActive, snapshot.certUntil, snapshot.provideSessions], [2, a.root, true, a.cert.until, true]);
   assert.equal(snapshot.groups.length, 1);
   const [info] = snapshot.groups;
-  assert.deepEqual([info.group, info.title, info.active], [group, '小组', true]);
-  assert.deepEqual(info.members.map(member => [member.author, member.name, member.machine, member.self, member.link, member.blocked]).toSorted(),
-    [[a.root, titleOf(a.root), a.machine, true, null, false], [b.root, titleOf(b.root), b.machine, false, 'ready', false]].toSorted());
+  assert.deepEqual([info.group, info.title, info.active, info.size], [group, '小组', true, 3]);
+  assert.deepEqual(info.members.map(member => [member.author, member.name, member.self, member.link, member.blocked]).toSorted(),
+    [[a.root, titleOf(a.root), true, null, false], [b.root, titleOf(b.root), false, 'ready', false]].toSorted());
   assert.deepEqual(Object.keys(info.neighbors).toSorted(), [a.root, b.root].toSorted());
   assert.deepEqual(info.neighbors[a.root].map(peer => peer.author), [b.root]);
   assert.deepEqual(snapshot.pendingInvites, []);
-  // 可邀请的直连好友：A 的两个好友都在，带 inviteFriend 要的通道与范围。
-  assert.deepEqual(snapshot.friends.map(one => [one.author, one.machine, one.channel, one.scope, one.name]).toSorted(),
-    [b, c].map(node => [node.root, node.machine, `link:${node.name}`, 'coda-tailnet/test', titleOf(node.root)]).toSorted());
+  // 可邀请的好友：A 的两个好友都在，只认人，不带机器与通道。
+  assert.deepEqual(snapshot.friends.toSorted((x, y) => (x.author < y.author ? -1 : 1)), [b, c].map(node => ({ author: node.root, outdated: false, name: titleOf(node.root) })).toSorted((x, y) => (x.author < y.author ? -1 : 1)));
+  assert.ok(![a, b, c].some(node => JSON.stringify(snapshot).includes(node.machine)), '快照里没有机器公钥');
   // 被拉黑的不是好友的公钥照样列出，带拉黑时刻与展示名。
   assert.deepEqual(snapshot.blocked, [{ author: STRANGER, since: net.clock.now(), name: titleOf(STRANGER) }]);
   assert.equal((await view.b.groupSnapshot()).blocked.length, 0, '拉黑只落在本机，不会出现在别的机器上');
@@ -62,8 +62,8 @@ test('待处理邀请：受邀方的快照列出群名与邀请人，同意后�
   assert.deepEqual(pendingInvites.map(one => [one.group, one.admitHash]).toSorted(),
     [[group, firstInvite.admitHash], [second, secondInvite.admitHash]].toSorted());
   assert.deepEqual(pendingInvites.map(one => [one.group, one.title, one.inviter]).toSorted(), [
-    [group, '小组', { author: a.root, name: titleOf(a.root), machine: a.machine }],
-    [second, '另一个群', { author: a.root, name: titleOf(a.root), machine: a.machine }]].toSorted());
+    [group, '小组', { author: a.root, name: titleOf(a.root) }],
+    [second, '另一个群', { author: a.root, name: titleOf(a.root) }]].toSorted());
 
   await view.c.groupAcceptInvite({ group });
   await view.c.groupDeclineInvite({ group: second });
@@ -77,7 +77,7 @@ test('写动作：建群、邀请好友、改名、退群（退后仍列出为�
   assert.equal((await view.a.groupSnapshot()).groups.find(info => info.group === made).title, '新群', '群名去掉首尾空白');
 
   const friend = (await view.a.groupSnapshot()).friends.find(one => one.author === c.root);
-  const sent = await view.a.groupInvite({ group, author: friend.author, machine: friend.machine, channel: friend.channel, scope: friend.scope });
+  const sent = await view.a.groupInvite({ group, author: friend.author });
   assert.match(sent.admitHash, /^[0-9a-f]{64}$/);
   await until(async () => (await view.c.groupSnapshot()).pendingInvites.length === 1, 'C 收到邀请');
 
@@ -100,7 +100,7 @@ test('写动作：建群、邀请好友、改名、退群（退后仍列出为�
   assert.deepEqual([kept.title, kept.active], ['新群名', false], '有历史的退群仍列出，标为不在籍');
 });
 
-test('入参拒绝：群 ID、群名、公钥不合法，邀请不是此刻的直连好友（含伪造通道、已拉黑），拉黑自己；都不改状态', async t => {
+test('入参拒绝：群 ID、群名、公钥不合法，邀请不是此刻的直连好友（含已拉黑），拉黑自己；都不改状态', async t => {
   const { a, c, group, view } = await trio(t);
   const friend = a.friend(c);
   await rejects(view.a.groupCreate({ title: '   ' }), 'invalid_input');
@@ -110,9 +110,8 @@ test('入参拒绝：群 ID、群名、公钥不合法，邀请不是此刻的�
   await rejects(view.a.groupRename({ group: 'x', title: '甲' }), 'invalid_input');
   await rejects(view.a.groupRename({ group, title: '' }), 'invalid_input');
   await rejects(view.a.groupInvite({ group: 'x', ...friend }), 'invalid_input');
-  await rejects(view.a.groupInvite({ group, ...friend, channel: 'link:假' }), 'invalid_input');
-  await rejects(view.a.groupInvite({ group, ...friend, machine: STRANGER }), 'invalid_input');
-  await rejects(view.a.groupInvite({ group, author: STRANGER, machine: STRANGER, channel: friend.channel, scope: friend.scope }), 'invalid_input');
+  await rejects(view.a.groupInvite({ group }), 'invalid_input');
+  await rejects(view.a.groupInvite({ group, author: STRANGER }), 'invalid_input');
   for (const call of ['groupBlock', 'groupUnblock']) {
     await rejects(view.a[call]({ author: 'ed25519:xyz' }), 'invalid_input');
     await rejects(view.a[call]({}), 'invalid_input');
@@ -162,9 +161,9 @@ test('groupInvite 落盘登记后立即返回：对端网络卡住时也不等�
   await until(async () => (await c.engine.listPendingInvites()).length === 1, '对端恢复后收到补投的邀请');
 });
 
-test('成员直连状态按（公钥，机器）对：没发同步名片的好友与可达好友可区分，同一个人换了机器不误标直连，自己没有状态', async t => {
+test('成员直连状态按人算：没发同步名片的好友与可达好友可区分，他任一台机器有通道就算，自己没有状态', async t => {
   const net = groupNetwork(t);
-  const [a, b, c, b2] = await Promise.all(['A', 'B', 'C', 'B2'].map(name => net.node(name)));
+  const [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name))), b2 = await net.node('B2', { sameRoot: b });
   net.befriend(a, b);
   net.befriend(b, c);
   const { group } = await a.engine.createGroup({ title: '小组' });
@@ -186,18 +185,18 @@ test('成员直连状态按（公钥，机器）对：没发同步名片的好�
   net.cards.set('C', card);
   net.touch(a);
   await until(async () => (await linkOf(c)) === 'ready', 'C 名片到了，直连可达');
-  // B 的公钥换到另一台机器（B2）上加好友：A 与 B 原来那台的通道没了，群里的成员记录仍是原来那台。
-  b2.root = b.root;
-  a.friends.delete('B');
-  a.friends.add('B2');
-  net.touch(a);
-  await until(async () => (await linkOf(b)) === 'none', '同公钥不同机器不算直连');
+  // A 与 B 原来那台的通道没了，换成与他另一台（B2）的：仍是直连；都没了才不是。
+  net.unfriend(a, b);
+  await until(async () => (await linkOf(b)) === 'none', '通道没了');
+  net.befriend(a, b2);
+  await until(async () => (await linkOf(b)) === 'ready', '经另一台直连');
 });
 
 test('后台投递受停止约束：名片查询挂着时 inviteFriend 已返回、stop 不被卡住，之后查询放行也不再开流', async t => {
   const { net, a, c, group } = await trio(t);
   const hold = deferred();
   a.holdQuery = hold.promise;
+  net.touch(a);
   const opened = () => net.log.filter(one => one.from === 'A').length;
   assert.match((await a.engine.inviteFriend(group, a.friend(c))).admitHash, /^[0-9a-f]{64}$/);
   await until(() => a.held > 0, '投递卡在名片查询上');
@@ -213,7 +212,7 @@ test('没绑个人身份：快照 root 为 null、没有群，写动作报 inval
   const net = groupNetwork(t);
   const node = await net.node('A');
   const bridge = createGroupViewBridge({ ...node.host.coda, get: () => Promise.resolve({ kind: 'coda/accord@1', id: 'local', spec: { author: node.machine }, status: { certificate: null, friends: [], blocked: [] } }) },
-    { ...node.engine, selfRoot: () => null, listGroups: async () => [], listPendingInvites: async () => [] }, { now: net.clock.now });
+    { ...node.engine, selfRoot: () => null, listGroups: async () => [], listPendingInvites: async () => [], listInvitees: () => [] }, { now: net.clock.now });
   const snapshot = await bridge.groupSnapshot();
   assert.deepEqual([snapshot.root, snapshot.certActive, snapshot.groups, snapshot.pendingInvites], [null, false, [], []]);
 });
@@ -222,6 +221,9 @@ test('main.mjs：动作表登记成 self.handle，也经 groups 页面消息桥�
   const net = groupNetwork(t);
   const node = await net.node('A', { sessions: true });
   await node.stop();
+  // main.mjs 用真实时钟：证书要在此刻有效。
+  node.cert.from = Date.now() - HOUR;
+  node.renew(48);
   const views = new Map();
   await activate({ ...node.coda, views: { register: (name, spec) => { views.set(name, spec); return { dispose() {} }; } } });
   t.after(() => deactivate());
@@ -264,12 +266,12 @@ test('六项个人写入：新旧格式混用、缺根、非法根和换根均�
   const cases = [
     ['groupCreate', 'createGroup', { title }, [{ title }]],
     ['groupRename', 'updateTitle', { group, title }, [group, title]],
-    ['groupInvite', 'inviteFriend', { group, ...target }, [group, target]],
+    ['groupInvite', 'inviteFriend', { group, ...target }, [group, { author: friend.root }]],
     ['groupAcceptInvite', 'acceptInvite', { group }, [group]],
     ['groupDeclineInvite', 'declineInvite', { group }, [group]],
     ['groupLeave', 'leaveGroup', { group }, [group]],
   ];
-  const calls = [], engine = { selfRoot: () => node.root };
+  const calls = [], engine = { selfRoot: () => node.root, listInvitees: () => [{ author: friend.root, outdated: false }] };
   const actions = createGroupViewBridge(node.coda, engine);
   for (const [type, method, fields, args] of cases) {
     engine[method] = (...values) => calls.push(values);
@@ -393,7 +395,7 @@ test('申请人退群、被拉黑（个人公钥或只拉黑机器钥匙）后�
   const cases = [
     ['申请人退群', async ({ c, group }) => c.engine.leaveGroup(group), (info, c) => info.members.every(member => member.author !== c.root)],
     ['拉黑个人公钥', async ({ view, c }) => view.a.groupBlock({ author: c.root }), (info, c) => info.members.find(member => member.author === c.root).blocked],
-    ['只拉黑机器钥匙', async ({ view, c }) => view.a.groupBlock({ author: c.machine }), (info, c) => info.members.find(member => member.author === c.root).blocked],
+    ['只拉黑机器钥匙', async ({ view, c }) => view.a.groupBlock({ author: c.machine }), (info, c) => info.incoming.length === 0 && !info.members.find(member => member.author === c.root).blocked],
   ];
   for (const [name, act, gone] of cases) {
     const env = await chain(t), { a, c, group, view } = env;
@@ -403,7 +405,7 @@ test('申请人退群、被拉黑（个人公钥或只拉黑机器钥匙）后�
     await until(async () => gone((await view.a.groupSnapshot()).groups[0], c), `${name}：成员状态更新`);
     const [info] = (await view.a.groupSnapshot()).groups, mine = info.members.find(member => member.author === c.root);
     assert.deepEqual(info.incoming, [], `${name}：不再待审`);
-    assert.ok(!mine || mine.friend === null, `${name}：没有加好友状态`);
+    assert.ok(!mine || mine.friend === null || (name === '只拉黑机器钥匙' && mine.friend.status === 'no_inbox_key'), `${name}：没有加好友入口`);
     await rejects(view.a['friend-request-prepare']({ group, requestId: sent.result.requestId }), 'invalid_state');
   }
 });

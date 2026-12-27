@@ -68,11 +68,11 @@ for (const kind of KINDS) {
     await say(a, react(one, '👍'));
     await say(a, react(one, '👍', true));
     await say(a, recall(await say(a, '错的')));
-    const wrong = byId(await over(group, [a, b]).read(a), { id: `${a.root}/${grouped ? '1/4' : bodies(a)[3].id}` });
-    const bare = bodies(a).map(({ v, conv, id, group: _, termHash, seq, sentAt, call, ...body }) => { assert.ok(grouped ? /^[0-9a-f-]{36}$/.test(call) : call === undefined); return body; });
+    const wrong = byId(await over(group, [a, b]).read(a), { id: grouped ? bodies(a)[4].about.message : `${a.root}/${bodies(a)[3].id}` });
+    const bare = bodies(a).map(({ v, conv, id, group: _, termHash, sentAt, call, ...body }) => { assert.ok(grouped ? /^[0-9a-f-]{36}$/.test(call) : call === undefined); return body; });
     assert.equal(wrong.recalled, true);
-    // 时钟没走也分得出先后：单聊看 sentAt，群里看序号。
-    const [add, undo] = bodies(a).slice(1, 3).map(({ sentAt, seq }) => (grouped ? seq : sentAt));
+    // 时钟没走也分得出先后：单聊看 sentAt，群里看签名时间。
+    const [add, undo] = grouped ? a.signs.filter(one => one.body.type === 'text').slice(1, 3).map(one => one.version) : bodies(a).slice(1, 3).map(({ sentAt }) => sentAt);
     assert.ok(undo > add);
     assert.deepEqual(bare, grouped ? [
       { type: 'text', text: '答', replyTo: one.id, mentions: [b.root] },

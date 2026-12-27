@@ -77,7 +77,7 @@ test('A—B—C—D 逐级拉人：A 的消息经 B、C 到 D，D 的回传到 A
   // 寻址：每台的同步记录 ID 是各自后端派生的、互不相同，经机器钥匙签的公开名片告诉好友，所有拨号都打到对端那条记录。
   assert.equal(new Set([a, b, c, d].map(node => node.syncRecordId)).size, 4);
   for (const node of [a, b, c, d]) {
-    assert.deepEqual(node.publishes, [{ kind: ENDPOINT_KIND, id: 'local', signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId: node.syncRecordId } }]);
+    assert.deepEqual(node.publishes, [{ kind: ENDPOINT_KIND, id: 'local', signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId: node.syncRecordId, groups: 2 } }]);
   }
   assert.ok(net.log.length && net.log.every(one => one.id === net.nodes.get(one.to).syncRecordId));
   // 全程签发都带 expectAuthor、从不带 signer: 'machine'。
@@ -280,7 +280,7 @@ test('离线断流与重启：C 离线期间的消息重连后从 peerCursors �
   assert.deepEqual((await c.engine.readMessages(group, { limit: 100 })).messages.map(message => message.cursor), ['1', '2', '3', '4', '5', '6']);
 });
 
-test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推完整资格链自证，A 验真接纳 C、双方正常收发，B 的正文仍隐藏；夹带正文、激活不了自己或验签不过的一律 403、零写入', async t => {
+test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推入群证明自证，A 验真接纳 C、双方正常收发，B 的正文仍隐藏；夹带正文、激活不了自己或验签不过的一律 403、零写入', async t => {
   const net = groupNetwork(t);
   const [a, b, c, e] = await Promise.all(['A', 'B', 'C', 'E'].map(name => net.node(name)));
   for (const [x, y] of [[a, b], [b, c], [a, c], [a, e]]) net.befriend(x, y);
@@ -296,7 +296,7 @@ test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推完整资格
   // A 拉黑 B 之后 B 才拉 C：B 的 admit 从没到过 A。
   await invite(b, c, group);
   await c.engine.sendText(group, 'c 自证前');
-  await until(() => net.log.some(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => record.author === c.root && record.body.type === 'join')), 'C 向 A 推资格链');
+  await until(() => net.log.some(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => record.author === c.root && record.body.type === 'join')), 'C 向 A 推入群证明');
   const proof = net.log.find(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => record.body.type === 'join' && record.author === c.root)).body;
   const admit = proof.events.find(record => record.author === b.root && record.body.type === 'admit');
   assert.ok(admit, '自证包里有 B 的 admit');
@@ -309,7 +309,7 @@ test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推完整资格
   const join = proof.events.find(record => record.author === c.root && record.body.type === 'join');
   for (const events of [
     [...proof.events, text], // 夹带正文
-    offered, // B 的资格链本身有效，但激活不了 C
+    offered, // B 的入群证明本身有效，但激活不了 C
     [...proof.events, foreign], // 夹带验签通过、但属于别的群的资格事件
     proof.events.map(record => (record === join ? { ...record, sig: record.sig.replace(/^./, x => (x === 'A' ? 'B' : 'A')) } : record)), // 验签不过
   ]) {
@@ -336,7 +336,7 @@ test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推完整资格
   assert.ok(!(await e.texts(group)).includes('b 拉黑后'), 'A 不替 B 传播');
 });
 
-test('拉黑机器钥匙：被拉黑机器签的正文与邻居快照不显示、不对外导出，资格链照常给', async t => {
+test('拉黑机器钥匙：被拉黑机器签的正文与邻居快照不显示、不对外导出，资格事件照常给', async t => {
   const net = groupNetwork(t);
   const [a, b, c, e] = await Promise.all(['A', 'B', 'C', 'E'].map(name => net.node(name)));
   for (const [x, y] of [[a, b], [b, c], [a, c], [a, e]]) net.befriend(x, y);
@@ -359,11 +359,11 @@ test('拉黑机器钥匙：被拉黑机器签的正文与邻居快照不显示�
   const response = await open(e, a, 'sync', { body: { op: 'pull', group, limit: 100 } }), page = await response.json();
   assert.equal(response.status, 200);
   assert.ok(!page.events.some(record => record.author === b.root && record.body.type === 'text'), '同步页不出 B 的正文');
-  assert.ok(page.events.some(record => record.author === b.root && record.body.type === 'join'), '资格链照给');
-  assert.ok(!(b.root in page.neighbors), '同步页不出 B 的邻居快照');
+  assert.ok(page.events.some(record => record.author === b.root && record.body.type === 'join'), '资格事件照给');
+  assert.ok(!page.neighbors.some(record => record.author === b.root), '同步页不出 B 的邻居快照');
 });
 
-test('退过群的人拒收旧邀请：重投旧 admit 不记入待处理，残留的失效邀请在同意时清掉；写明退群的新邀请照常重入', async t => {
+test('退过群的人拒收旧邀请：重投旧 admit 不记入待处理，残留的用过的邀请不再列出、同意时清掉；新邀请照常重入', async t => {
   const { net, a, b } = await chain(t);
   const { group } = await a.engine.createGroup({ title: '小组' });
   await invite(a, b, group);
@@ -376,9 +376,9 @@ test('退过群的人拒收旧邀请：重投旧 admit 不记入待处理，残�
   await b.stop();
   await createGroupStore(b.dir, b.root).setMeta(group, { pendingInvites: { [old.admitHash]: { from: b.friend(a), title: '小组', events: old.events, receivedAt: 0 } } });
   await b.start();
-  assert.equal((await b.engine.listPendingInvites()).length, 1);
-  await assert.rejects(b.engine.acceptInvite(group), error => error.code === 'invalid_state');
   assert.deepEqual(await b.engine.listPendingInvites(), []);
+  await assert.rejects(b.engine.acceptInvite(group), error => error.code === 'invalid_state');
+  assert.deepEqual((await createGroupStore(b.dir, b.root).meta(group)).pendingInvites, {});
   await invite(a, b, group);
   await a.engine.sendText(group, '回来了');
   await until(has(b, group, '回来了'), 'B 重入后收到');
@@ -388,7 +388,7 @@ test('建群落盘后中断：只剩 events.ndjson、没有 state.json，重启�
   const net = groupNetwork(t), a = await net.node('A');
   const { group } = await a.engine.createGroup({ title: '断电' });
   await a.stop();
-  const dir = join(a.dir, 'roots', digest(a.root), 'groups', digest(group));
+  const dir = join(a.dir, 'roots', digest(a.root), 'groups-v2', digest(group));
   await rm(join(dir, 'state.json'));
   assert.ok((await stat(join(dir, 'events.ndjson'))).size > 0);
   await a.start();
@@ -408,6 +408,32 @@ test('名片晚到：好友还没公布同步名片时投不出邀请，名片�
   await until(async () => (await b.engine.listPendingInvites()).length === 1, 'B 收到补投的邀请');
   await b.engine.acceptInvite(group);
   await until(() => memberOf(a, group, b), 'A 看到 B 入群');
+});
+
+test('投邀请：第一台机器挂起，30 秒后投给同一人的第二台机器', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b1 = await net.node('B1'), b2 = await net.node('B2', { sameRoot: b1 });
+  net.befriend(a, b1);
+  net.befriend(a, b2);
+  await a.settled();
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  const hung = Promise.withResolvers();
+  b1.gate = (sent, signal) => {
+    if (sent.stream !== 'invite') return;
+    signal.addEventListener('abort', () => hung.reject(signal.reason), { once: true });
+    return hung.promise;
+  };
+  const targets = () => net.log.filter(one => one.from === 'A' && one.stream === 'invite').map(one => one.to);
+  try {
+    await a.engine.inviteFriend(group, a.friend(b1));
+    await until(() => targets().length > 0, '开始投邀请');
+    await net.clock.advance(29_999);
+    assert.deepEqual(targets(), ['B1']);
+    await net.clock.advance(1);
+    await until(async () => (await b2.engine.listPendingInvites()).some(invite => invite.group === group), 'B2 收到邀请');
+    assert.deepEqual(targets(), ['B1', 'B2']);
+  } finally {
+    hung.resolve(new Response(null, { status: 503 }));
+  }
 });
 
 test('名片首次发不出去：不等 Accord 变化，退避重试自动发出，对端随即发现并拨通', async t => {
@@ -496,7 +522,7 @@ test('首次载入群目录失败：启动报错而不是给一张空列表；�
   const net = groupNetwork(t), a = await net.node('A');
   const { group } = await a.engine.createGroup({ title: '小组' });
   await a.stop();
-  const groups = join(a.dir, 'roots', digest(a.root), 'groups');
+  const groups = join(a.dir, 'roots', digest(a.root), 'groups-v2');
   await rename(groups, `${groups}.bak`);
   await writeFile(groups, '');
   await assert.rejects(a.start(), error => error.code === 'ENOTDIR');
@@ -507,20 +533,19 @@ test('首次载入群目录失败：启动报错而不是给一张空列表；�
   assert.deepEqual((await a.engine.listGroups()).map(one => one.group), [group]);
 });
 
-test('离群补投带本人资格链前缀：A 离线期间 B 先签 admit(C) 再退群，A 重连后照样当场收下 leave，B 清空待投清单', async t => {
+test('离群补投带本人入群证明：A 离线期间 B 先签 admit(C) 再退群，A 重连后照样当场收下 leave，B 清空待投清单', async t => {
   const { net, a, b, c } = await chain(t);
   const { group } = await a.engine.createGroup({ title: '小组' });
   await invite(a, b, group);
   net.offline(a);
-  const { admitHash } = await b.engine.inviteFriend(group, b.friend(c));
+  await b.engine.inviteFriend(group, b.friend(c));
   const { hash } = await b.engine.leaveGroup(group);
   const pending = async () => (await createGroupStore(b.dir, b.root).meta(group)).pendingLeavePeers;
   assert.deepEqual(await pending(), [{ author: a.root, machine: a.machine, leaveHash: hash }]);
   net.online(a);
   await reconnect(net, async () => !(await memberOf(a, group, b)), 'A 收下 B 的 leave');
   const notice = net.log.find(one => one.from === 'B' && one.to === 'A' && one.status === 200 && one.body?.events?.some(record => eventHash(record) === hash)).body;
-  assert.ok(notice.events.some(record => eventHash(record) === admitHash), '补投带上了 A 漏掉的 admit(C)');
-  assert.ok(notice.events.every(record => ['create', 'admit', 'join', 'leave'].includes(record.body.type)), '只带资格事件');
+  assert.deepEqual(notice.events.map(record => record.body.type), ['create', 'admit', 'join', 'leave'], '只带证明本人在过、现已退群的资格事件');
   await until(async () => (await pending()).length === 0, 'B 清空待投清单');
 });
 
@@ -533,7 +558,7 @@ test('切换个人身份时新身份的群目录载入失败：引擎整套保�
   await until(has(a, group, 'b 说'), 'A 收到');
   const before = a.root;
   a.rebind();
-  const groups = join(a.dir, 'roots', digest(a.root), 'groups');
+  const groups = join(a.dir, 'roots', digest(a.root), 'groups-v2');
   await mkdir(join(groups, '..'), { recursive: true });
   await writeFile(groups, '');
   // 同一份新 Accord 快照里还拉黑了 B：载入失败时这一份不生效，B 的话照常显示，不出现旧群列表配新快照。
@@ -549,7 +574,7 @@ test('切换个人身份时新身份的群目录载入失败：引擎整套保�
 
 async function switchRoot(net, node, key) {
   node.rebind(key);
-  net.touch(node);
+  for (const one of net.nodes.values()) net.touch(one);
   await node.settled();
   assert.equal(node.engine.selfRoot(), node.root);
 }
@@ -594,7 +619,7 @@ test('同机两身份同群：签完扣住回包、排队中及送达前切换�
   assert.equal(profiles(node.signs).length, 2);
 });
 
-test('接受邀请导入资格链后换根：保留原身份待办，不能换人签 join 或报零副作用', async t => {
+test('接受邀请导入入群证明后换根：保留原身份待办，不能换人签 join 或报零副作用', async t => {
   const net = groupNetwork(t), peer = await net.node('P'), node = await net.node('N');
   net.befriend(peer, node);
   const { group } = await peer.engine.createGroup({ title: '原名' }), first = node.root;
