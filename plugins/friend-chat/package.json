@@ -85,7 +85,25 @@
         },
         "status": {
           "type": "object",
-          "properties": {},
+          "description": "本人各台机器之间互相看的：同一个群的会话只由其中一台在线机器发布。",
+          "properties": {
+            "root": {
+              "type": "string",
+              "description": "这台绑定的个人身份"
+            },
+            "publishes": {
+              "type": "boolean",
+              "description": "这台肯不肯发布会话"
+            },
+            "groups": {
+              "type": "object",
+              "description": "这台有的群：开始发布会话的时刻（毫秒），0 为没在发布",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
           "additionalProperties": false
         },
         "operations": {},
@@ -156,6 +174,7 @@
       "friend-chat/group-event",
       "friend-chat/group-neighbors",
       "friend-chat/group-endpoint",
+      "friend-chat/group-carry",
       "friend-chat/friend-invite-request"
     ]
   },

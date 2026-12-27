@@ -471,8 +471,8 @@ test('所有邻居离线时退群：leave 记进待投清单，双方重启、A 
   assert.equal(await memberOf(a, group, b), true, 'A 还不知道 B 退了');
   net.online(a);
   await reconnect(net, async () => !(await memberOf(a, group, b)), 'B 补送 leave，A 看到 B 退群');
-  assert.ok(net.log.some(one => one.from === 'B' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => eventHash(record) === hash) && one.status === 200));
   await until(async () => (await pending()).length === 0, 'B 划掉已确认的 A');
+  assert.ok(net.log.some(one => one.from === 'B' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => eventHash(record) === hash) && one.status === 200));
   // 退了的人照旧读不到、也同步不了。
   assert.equal(await ask(b, a, 'sync', { body: { op: 'pull', group, limit: 10 } }), 403);
   assert.equal(await ask(a, b, 'events', { search: `?group=${group}` }), 403);
@@ -544,9 +544,9 @@ test('离群补投带本人入群证明：A 离线期间 B 先签 admit(C) 再�
   assert.deepEqual(await pending(), [{ author: a.root, machine: a.machine, leaveHash: hash }]);
   net.online(a);
   await reconnect(net, async () => !(await memberOf(a, group, b)), 'A 收下 B 的 leave');
+  await until(async () => (await pending()).length === 0, 'B 清空待投清单');
   const notice = net.log.find(one => one.from === 'B' && one.to === 'A' && one.status === 200 && one.body?.events?.some(record => eventHash(record) === hash)).body;
   assert.deepEqual(notice.events.map(record => record.body.type), ['create', 'admit', 'join', 'leave'], '只带证明本人在过、现已退群的资格事件');
-  await until(async () => (await pending()).length === 0, 'B 清空待投清单');
 });
 
 test('切换个人身份时新身份的群目录载入失败：引擎整套保留旧身份与旧 Accord 快照，修好后再变化才一并换上', async t => {

@@ -164,6 +164,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (groupRoot) for (const info of await groups.listGroups()) {
       if (info.active || info.history) listed.push({ ...info, head: await groups.head(info.group) });
     }
+    // 本人几台机器都有这些群，只由其中一台发布会话。
+    const claimed = groups?.claimSessions ? await groups.claimSessions(listed.map(one => one.group), provide) : null;
     const titles = identityTitles([...roots, ...state.peers.friends.map(friend => friend.author), ...[...headsOf.values()].flatMap(heads => [...heads.keys()]),
       ...listed.flatMap(one => one.members.map(member => member.author))]);
     for (const [root, heads] of headsOf) {
@@ -187,6 +189,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     }
     const container = { id: `${groupRoot}:groups`, title: '群聊' };
     for (const one of listed) {
+      if (claimed && !claimed.has(one.group)) continue;
       const reason = !one.active ? LEFT : state.canSign ? null : state.peers.reason ?? EXPIRED;
       entries.set(`${groupRoot}:${one.group}`, {
         spec: { title: one.title, container },
@@ -222,6 +225,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   // 关了会话投影：撤下本插件在本机发布的会话记录（状态目录里的历史文件不动），也不再排到期重算。
   async function withdraw() {
+    await groups?.claimSessions?.([], false);
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (published?.size === 0) return;

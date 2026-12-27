@@ -35,13 +35,14 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { EVENT_KIND } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { canonicalJson } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { sealFriendInviteEnvelope } from '../../../plugins/friend-chat/lib/group-seal.mjs';
+import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { ENDPOINT_KIND, GROUP_SYNC, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { manualClock, SESSION, START } from './host.mjs';
 import { MAX_ROUTE_EDGES } from '../../../plugins/friend-chat/lib/group-routing.mjs';
 
 export const ACCORD = 'coda/accord@1', SCOPE = 'coda-tailnet/test', HOUR = 3_600_000;
-const SKEW = 300_000;
+const SKEW = 300_000, MACHINE = 'coda/machine@1', SHARED = new Set([MACHINE, GROUP_SYNC]);
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friend-chat/package.json', import.meta.url), 'utf8'));
 const RESERVED = new Set(manifest.contributes.reservedAccordKinds);
 
@@ -83,19 +84,19 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   // tunnels：每次隧道拨号 `{ id, from, route（各跳名字）, result（'ok' 或错误码）, edge?, trace, events }`；active：还开着的隧道。
   // trace 是经 `net.wire` 送达对端的数据与 FIN；events 是诊断用的两端动作：`[role, 'write', 字节]`、`[role, 'end']`（结束写半边）、
   // `[role, 'eof']`（读到 EOF）、`[role, 'destroy', 错误码或 null]`、`['cut', 错误码]`。
-  const net = { clock, nodes, log, cards, events: [], tunnels: [], active: new Set(), wire: null };
+  const net = { clock, nodes, log, cards, events: [], carries: new Map(), carryPage: 200, tunnels: [], active: new Set(), wire: null };
   // 注入了传输故障的边（两端名字排序后用 `\0` 连接）。
   const failedEdges = new Set(), pairKey = (a, b) => [a.name, b.name].sort().join('\0');
-  const certActive = node => clock.now() >= node.cert.from && clock.now() <= node.cert.until;
+  const certActive = node => node.root !== null && clock.now() >= node.cert.from && clock.now() <= node.cert.until;
   const blocks = (node, other) => node.blocked.has(other.root) || node.blocked.has(other.machine);
   const cutPipes = test => { for (const pipe of [...pipes]) if (test(pipe)) pipe.ctrl.abort(fail('interrupted', '连接断了', 'unknown')); };
 
   // 本端到 other 的通道：接入过就是 `link:<linkId>`，否则 `link:<名字>`。
   const channelOf = (node, other) => `link:${[...node.links].find(([, peer]) => peer === other)?.[0] ?? other.name}`;
   function entry(node) {
-    return { kind: ACCORD, id: 'local', local: true, spec: { author: node.root },
+    return { kind: ACCORD, id: 'local', local: true, spec: { author: node.root ?? node.machine },
       status: {
-        certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until },
+        ...(node.root ? { certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until } } : {}),
         friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
           ? { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
           : { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified,
@@ -112,6 +113,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       told.then(() => node.told.delete(told), () => node.told.delete(told));
     }
   };
+
+  const siblingsOf = node => [...nodes.values()].filter(one => one !== node && one.space === node.space && one.host);
+  const tellSiblings = (node, kind) => { for (const other of siblingsOf(node)) for (const one of [...other.shared]) if (one.kind === kind) Promise.resolve(one.listener({ type: 'MODIFIED' })).catch(() => {}); };
 
   function verify(node, { record, checkCertNow }) {
     if (!RESERVED.has(record?.kind)) throw fail('forbidden', `种类 ${record?.kind} 不是插件 friend-chat 声明保留的，不能验`);
@@ -146,6 +150,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   function publish(node, input) {
     node.publishes.push(structuredClone(input));
     if (input.kind === EVENT_KIND) return publishMessage(node, input);
+    if (input.kind === CARRY_KIND) return publishCarry(node, input);
     if (node.holdCard) throw fail('unavailable', '测试里暂不发名片');
     assert.deepEqual([input.kind, input.id, input.signer, input.audience], [ENDPOINT_KIND, 'local', 'machine', ['public']]);
     cards.set(node.name, { author: node.machine, kind: input.kind, id: input.id, version: clock.now(), body: structuredClone(input.body) });
@@ -164,8 +169,24 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     if (fault) throw fault.error;
     return { author: node.root, kind, id, version, audience };
   }
+  // 搬运记录：受众为空，只有同一个人的机器看得到；目录同步过去时那台要在线。
+  function publishCarry(node, { kind, id, body, audience, expectAuthor }) {
+    assert.deepEqual([expectAuthor, audience], [node.root, []]);
+    if (!certActive(node)) throw fail('invalid_state', '代签证书已过期');
+    const record = { kind, author: node.root, id, version: clock.now(), body: structuredClone(body) };
+    net.carries.set(`${node.root}\n${id}`, { record, from: node });
+    for (const one of nodes.values()) if (one.root === node.root) notify(one);
+    return { author: node.root, kind, id, version: record.version, audience: [] };
+  }
   // 本机读得到的名片：自己的，和没被拉黑的好友的。
-  function records(node, { kind, author, id }) {
+  function records(node, { kind, author, id, limit = 200, cursor }) {
+    if (kind === CARRY_KIND) {
+      // 照宿主：新的在前，一页 `limit` 条，`cursor` 从上一页接着给。
+      const all = [...net.carries.values()].filter(({ record, from }) => record.author === author && author === node.root && (from === node || (from.online && node.online))).map(({ record }) => record)
+        .sort((x, y) => y.version - x.version || (x.id < y.id ? -1 : 1)), start = Number(cursor ?? 0), size = Math.min(limit, net.carryPage), end = start + size;
+      node.carryReads.push(start);
+      return { records: structuredClone(all.slice(start, end)), truncated: end < all.length, ...(end < all.length ? { nextCursor: String(end) } : {}) };
+    }
     if (kind === EVENT_KIND) return { records: net.events.filter(record => (!author || record.author === author) && (!id || record.id === id) && (record.author === node.root || record.audience?.includes(node.root))).map(record => structuredClone(record)), truncated: false };
     const found = [...cards].filter(([name, card]) => card.kind === kind && card.author === author && card.id === id
       && (name === node.name || (node.friends.has(name) && !blocks(node, nodes.get(name))))).map(([, card]) => structuredClone(card));
@@ -383,13 +404,13 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   /**
    * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
    * `lib` 是这一端装的插件（`{ startGroupEngine, startService }`，缺省本版；旧版的见 old-modules.mjs），停下后改 `node.lib` 再起就是升级或退回；
-   * 给了 `sameRoot`（另一端）就是同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；给了 `seed`，两把钥匙由 `<seed>/root`、`<seed>/machine` 定死。
+   * 给了 `sameRoot`（另一端）就是同一空间里同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）；给了 `seed`，两把钥匙由 `<seed>/root`、`<seed>/machine` 定死。
    */
   net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot, seed, lib = { startGroupEngine, startService } } = {}) => {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(seed && `${seed}/root`), machine: keypair(seed && `${seed}/machine`) };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
-    const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
+    const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, space: sameRoot?.space ?? name, friends: new Set(), shared: new Set(), carryReads: [], blocked: new Map(), listeners: new Set(),
       signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [], publish: [] }, uploads: new Map(), holdCard, certified: true, online: true, handling: new Set(), told: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
@@ -407,9 +428,25 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       // 宿主给的记录 ID 是这台后端派生的。
       async put(ref, value) {
         const written = await node.host.coda.put(ref, value);
+        if (ref.kind === GROUP_SYNC) tellSiblings(node, GROUP_SYNC);
         return ref.kind === GROUP_SYNC ? { ...written, id: node.syncRecordId } : written;
       },
-      watch(kind, listener, filter) {
+      // 空间目录：机器记录与群同步记录另看得到同一个人别的机器的，离线的带 `offline`。
+      async list(kind, filter) {
+        const own = await node.host.coda.list(kind, filter);
+        if (!SHARED.has(kind) || filter?.scope === 'local') return own;
+        const seen = own.map(one => (one.local ? { ...one, owner: node.machineId } : one));
+        for (const other of siblingsOf(node)) for (const one of await other.host.coda.list(kind, { scope: 'local' })) {
+          seen.push({ ...one, key: undefined, local: false, owner: other.machineId, status: { ...one.status, ...(kind === MACHINE ? { offline: !other.online } : {}) } });
+        }
+        return seen;
+      },
+      async watch(kind, listener, filter) {
+        if (SHARED.has(kind)) {
+          const mine = await node.host.coda.watch(kind, listener, filter), one = { kind, listener };
+          node.shared.add(one);
+          return { dispose() { node.shared.delete(one); mine.dispose(); } };
+        }
         if (kind !== ACCORD) return node.host.coda.watch(kind, listener, filter);
         node.listeners.add(listener);
         listener({ type: 'ADDED', id: 'local', entry: entry(node) });
@@ -539,8 +576,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   };
   // 这台的 Accord 记录变了（如名片这才发出去）：告诉它的监听。
   net.touch = node => notify(node);
-  net.offline = node => { node.online = false; cutPipes(pipe => pipe.from === node || pipe.to === node); cutTunnels(tunnel => tunnel.path.includes(node)); };
-  net.online = node => { node.online = true; };
+  net.offline = node => { node.online = false; cutPipes(pipe => pipe.from === node || pipe.to === node); cutTunnels(tunnel => tunnel.path.includes(node)); tellSiblings(node, MACHINE); };
+  // 连回来：本人各台之间的目录随之同步。
+  net.online = node => { node.online = true; tellSiblings(node, MACHINE); if (siblingsOf(node).length) for (const one of [node, ...siblingsOf(node)]) notify(one); };
   net.pipes = (a, b) => [...pipes].filter(pipe => (pipe.from === a && pipe.to === b) || (pipe.from === b && pipe.to === a)).length;
   return net;
 }

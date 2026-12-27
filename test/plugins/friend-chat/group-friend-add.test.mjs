@@ -542,6 +542,28 @@ async function forge(node, via, group, fields) {
 }
 const signInner = async (node, id, body) => (await node.coda.call(REF, 'sign', { kind: REQUEST_KIND, id, body, expectAuthor: node.root })).record;
 
+test('对方有两台机器：申请封给最近公布过收件公钥的那台，只有它待审、由它审批；接成后两台都算同一位好友', async t => {
+  const net = groupNetwork(t);
+  const a = await net.node('A'), b = await net.node('B'), m1 = await net.node('M1'), m2 = await net.node('M2', { sameRoot: m1 });
+  for (const other of [a, m1, m2]) net.befriend(b, other);
+  const { group } = await a.engine.createGroup({ title: 'X' });
+  await invite(a, b, group);
+  await invite(b, m1, group);
+  const machines = async () => (await sync(b, a, { op: 'pull', group, limit: 100 })).neighbors.filter(record => record.author === m1.root).map(record => record.cert.key).sort();
+  await until(async () => (await machines()).join() === [m1.machine, m2.machine].sort().join(), 'A 有 M1、M2 各自的快照');
+  assert.equal((await a.engine.getGroup(group)).members.length, 3, '两台只算一个人');
+
+  const { requestId } = await a.engine.requestFriend(group, m1.root), target = (await secretsOf(a)).outgoingRequests[requestId].targetMachineKey;
+  const [holder, other] = target === m1.machine ? [m1, m2] : [m2, m1];
+  await until(async () => (await pendingOf(holder, group)).length === 1, '那台收到申请');
+  await until(async () => (await other.engine.getGroup(group)).size === (await holder.engine.getGroup(group)).size, '另一台也有这条事件');
+  await settle(other);
+  assert.deepEqual(await pendingOf(other, group), []);
+  assert.deepEqual(await a.engine.requestFriend(group, m1.root), { status: 'outgoing', requestId, expires: (await a.engine.requestFriend(group, m1.root)).expires }, '同一个人不重复申请');
+  await approve(holder, group, requestId);
+  await friends(a, holder, group);
+});
+
 test('申请的代签证书刚过期 2 分钟内才送达：按 300 秒容差仍收下待审', async t => {
   const { net, a, b, c, group } = await trio(t, { certHours: { C: 1 } });
   const inboxA = (await secretsOf(a)).inboxKey.publicKey, requestId = randomUUID(), { publicKey } = generateX25519KeyPair();

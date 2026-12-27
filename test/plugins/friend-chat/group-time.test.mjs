@@ -42,6 +42,24 @@ test('太早的（超前 5 分钟以上）先扣下：不显示、不转发也�
   await until(async () => (await a.texts(group)).at(-1) === '快 30 分钟', '到点入账');
 });
 
+test('普通消息到点入账后不重投已被 400 拒收的邀请', async t => {
+  const { net, a, b, group } = await pair(t), c = await net.node('C');
+  net.befriend(a, c);
+  c.gate = sent => (sent.stream === 'invite' ? Response.json({ error: '邀请不合法' }, { status: 400 }) : undefined);
+  const { admitHash } = await a.engine.inviteFriend(group, a.friend(c));
+  const invites = () => net.log.filter(one => one.stream === 'invite' && one.body?.admitHash === admitHash);
+  await until(() => invites()[0]?.status === 400, 'C 拒收邀请');
+
+  const text = '超前六分钟的消息', record = await forge(b, group, text, net.clock.now() + 6 * MINUTE);
+  assert.deepEqual(await push(b, a, group, [record]), ['held']);
+  assert.deepEqual(await a.texts(group), ['先说一句']);
+  await net.clock.advance(MINUTE);
+  await until(async () => (await a.texts(group)).includes(text), '普通消息到点入账');
+  net.touch(a);
+  await a.settled();
+  assert.equal(invites().length, 1, '放出普通消息后仍只投过一次');
+});
+
 test('扣留消息到点写盘失败，60 秒后自动重试入账', async t => {
   const { net, a, b, group } = await pair(t);
   const record = await forge(b, group, '等磁盘恢复的消息', net.clock.now() + 6 * MINUTE);
@@ -58,8 +76,9 @@ test('扣留消息到点写盘失败，60 秒后自动重试入账', async t => 
   syncBuiltinESMExports();
   try {
     await net.clock.advance(MINUTE);
+    await until(() => failed, '到点追加日志失败一次');
+    await until(() => [...net.clock.timers.values()].some(one => one.at === net.clock.now() + MINUTE), '排好 60 秒后重试');
     assert.deepEqual(await a.texts(group), ['先说一句']);
-    assert.equal(failed, true, '到点追加日志失败一次');
   } finally {
     fault.mock.restore();
     syncBuiltinESMExports();

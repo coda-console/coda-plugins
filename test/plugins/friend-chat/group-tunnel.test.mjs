@@ -196,6 +196,20 @@ test('不放行：错机器公钥的跳中继拒绝；非成员、已退群成�
   assert.equal(c.tunnelSeen.handle.length, 0);
 });
 
+test('一人多台取附件：从签发那条消息的那台取；另一台没有这份，答没有', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B'), c1 = await net.node('C1'), c2 = await net.node('C2', { sameRoot: c1 });
+  for (const other of [a, c1, c2]) net.befriend(b, other);
+  const { group } = await a.engine.createGroup({ title: '群' }), bytes = randomBytes(4096);
+  await invite(a, b, group);
+  await invite(b, c1, group);
+  await until(async () => (await a.engine.listGroupRoutes(group, c1.root)).routes.filter(one => one.route).length === 2, 'A 到 C 的两台都有路');
+  const { sha256 } = await c2.engine.registerGroupAttachment({ group, bytes });
+  const { size } = await a.engine.cacheGroupAttachment({ group, fromAuthor: c1.root, fromMachine: c2.machine, sha256 });
+  assert.equal(size, bytes.length);
+  assert.deepEqual(net.tunnels.at(-1).route, ['B', 'C2']);
+  await assert.rejects(a.engine.fetchGroupAttachment({ group, fromAuthor: c1.root, fromMachine: c1.machine, sha256 }), { code: 'not_found' });
+});
+
 test('单边公布：C 入群后只有 C 的快照列了 B（B 重签快照失败），A 的图里没有 B—C 边，listGroupRoutes 与取附件都不成路、不拨号', async t => {
   const net = groupNetwork(t);
   const [a, b, c] = await Promise.all(['A', 'B', 'C'].map(name => net.node(name)));
