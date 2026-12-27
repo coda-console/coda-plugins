@@ -8,7 +8,7 @@ Nocturne 需要 Coda Core API Level 96 或更高版本。后端启动时加载 `
 插件按平台安装精确锁定的可选依赖。
 
 - `@coda-console/nocturne-darwin-arm64@3.0.0`。Mac 出借要求 Apple 芯片和 macOS 26 以上。
-- `@coda-console/nocturne-linux-x64@2.10.0` 来自 `nocturne@57c86e3`，在沙箱内部挂载工作区和私有 HOME，不再需要 `fusermount3`；系统不限制普通程序建沙箱时会话直接用平台包，见[Linux 系统初始化](#linux-系统初始化)。带常驻缓存服务 `nocturne cache serve`，由插件拉起，见[缓存服务](#缓存服务)。
+- `@coda-console/nocturne-linux-x64@2.10.1` 来自 `nocturne@1604bb8`，在沙箱内部挂载工作区和私有 HOME，不再需要 `fusermount3`；系统不限制普通程序建沙箱时会话直接用平台包，见[Linux 系统初始化](#linux-系统初始化)。带常驻缓存服务 `nocturne cache serve`，由插件拉起，见[缓存服务](#缓存服务)。
 
 每次探测先确认平台包与清单在插件版本根内，校验包版本、清单 SHA-256 和清单内每个文件的位置、大小及 SHA-256，再调用 `nocturne-lend version --json`。只有探测通过、支持 `lend@1`，并通过下面的平台检查时才就绪。平台不支持、缺包或核验失败时，不执行运行器，沙箱记录省略制品位置，资源页显示原因。
 
