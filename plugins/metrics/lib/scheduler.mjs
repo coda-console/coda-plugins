@@ -13,7 +13,7 @@
 //         本地的超时只记账（记错误、加退避计数、abort signal），不放开在途占位：查询没返回之前不排下一轮；超时后才返回的结果不写库。
 //   状态：sample 抛错、超时，或写入被整批拒收（一条都没入库，且有被拒或迟到的样本）都记为 error；annotate 把这些状态并进 storage() 的按来源统计。
 //   维护：每 MAINTENANCE_MS 一次 store.maintain()（降采样、过期清理、容量裁剪），不看有没有来源、来源是否停用。
-import { normalizeObjectId } from './store.mjs';
+import { normalizeObjectId, sameObject } from './store.mjs';
 
 export const SOURCE = 'metrics/source@1';
 export const SAMPLE_TIMEOUT_MS = 15_000;
@@ -62,12 +62,12 @@ export class Scheduler {
     if (had && !this.stopped) this.notify('sources');
   }
 
-  // 当前有预览资格的来源 ID：本机持有、未撤销，且当前声明的规范 objectId 与库里登记的绑定一致（还没入过库也算）；
+  // 当前有预览资格的来源 ID：本机持有、未撤销，且当前声明的 objectId 与库里登记的绑定是同一个对象（还没入过库也算）；
   // 改绑被拒的来源失去资格，旁路预览不再发布它旧对象的预览，历史仍在库里可查可清。
   activeIds() {
     return [...this.sources.values()].filter(source => {
       const bound = this.store.objectOf(source.id);
-      return !source.gone && (bound === undefined || bound === normalizeObjectId(source.spec.objectId));
+      return !source.gone && (bound === undefined || sameObject(bound, source.spec.objectId));
     }).map(source => source.id);
   }
 
@@ -150,7 +150,7 @@ export class Scheduler {
         this.schedule(source);
       } else {
         const changed = known.gone || known.spec.intervalSeconds !== spec.intervalSeconds;
-        if (known.token?.valid && normalizeObjectId(spec.objectId) !== known.token.target) {
+        if (known.token?.valid && !sameObject(spec.objectId, known.token.target)) {
           known.token.valid = false;
           this.fail(known, new Error(`来源 ${id} 的 objectId 在采样期间由 ${known.token.target} 改成了 ${spec.objectId}，丢弃这次结果`));
         }

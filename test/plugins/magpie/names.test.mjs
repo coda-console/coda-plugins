@@ -38,7 +38,7 @@ const LOCAL = [U(1), U(4), U(5)].map((uuid, i) => `coda://${['openai-completions
 // run, is in ~/.local/bin and on the PATH) and what it is asked, `coda` and what it says of the services. Runs `file` of the plugin once. `slow`: `magpie group show` never ends, after
 // the gateway's model list has been read, which the reading's 8 seconds (a signal of the test's) end. `written`: the plugin setting
 // `magpie.modelNames` as Coda gives it to the command (`CODA_PLUGIN_SETTINGS`).
-async function ran(t, { answer = { data: IDS.map(id => ({ id })) }, settings = {}, binary = true, slow = false, written, file = 'scripts/names.mjs' } = {}) {
+async function ran(t, { answer = { data: IDS.map(id => ({ id })) }, settings = {}, binary = true, slow = false, written, file = 'scripts/names.mjs', refOf = (api, uuid) => `coda://${api}/${uuid}` } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'coda-magpie-names-')), gate = join(home, 'gate'), asked = join(home, 'asked');
   t.after(() => rmSync(home, { recursive: true, force: true }));
   let address = '127.0.0.1:9';
@@ -78,13 +78,13 @@ if (${JSON.stringify(slow)}) { writeFileSync(${JSON.stringify(gate)}, ''); setIn
     chmodSync(join(home, 'tools/magpie'), 0o755);
   }
   writeFileSync(join(bin, 'coda'), `#!${process.execPath}
-const [command, verb, target] = process.argv.slice(2), services = ${JSON.stringify(SERVICES)};
+const [command, verb, target] = process.argv.slice(2), services = ${JSON.stringify(SERVICES)}, refOf = ${refOf};
 if (command !== 'resources') process.exit(2);
 if (verb === 'list') {
   const rows = services[target] ?? [];
-  console.log(target + '（' + target + '）\\n' + rows.map(([uuid, , source, title]) => '  coda://' + target + '/' + uuid + '  ' + title + ' · ' + source).join('\\n'));
+  console.log(target + '（' + target + '）\\n' + rows.map(([uuid, , source, title]) => '  ' + refOf(target, uuid) + '  ' + title + ' · ' + source).join('\\n'));
 } else {
-  const [kind, uuid] = target.slice('coda://'.length).split('/'), row = (services[kind] ?? []).find(one => one[0] === uuid);
+  const row = Object.entries(services).flatMap(([kind, rows]) => rows.filter(([uuid]) => refOf(kind, uuid) === target))[0];
   if (!row) { console.error('这台找不到 ' + target); process.exit(1); }
   console.log('Title：x\\n字段：\\n  name  models/s-x\\n  ref  ' + row[1] + '\\n  title  Title\\n来源：' + row[2]);
 }
@@ -140,6 +140,21 @@ test('the services are this machine\'s own of this plugin\'s, by the `ref` Coda 
   const { code, stdout, stderr } = await ran(t);
   assert.equal(code, 0, stderr);
   assert.deepEqual(JSON.parse(stdout).services.sort(), [...LOCAL].sort());
+});
+
+test('the services listed by their new addresses are the same ones, given by the interface asked for and the `ref` as before', async t => {
+  const { code, stdout, stderr } = await ran(t, { refOf: (api, uuid) => 'coda://coda.model/source/' + uuid });
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(JSON.parse(stdout).services.sort(), [...LOCAL].sort());
+});
+
+test('a listed reference of another type or interface, or with parameters, is none of the services', async t => {
+  for (const refOf of [(api, uuid) => 'coda://coda.model/receiver/' + uuid, (api, uuid) => 'coda://coda.model/source/' + uuid + '?model=x', (api, uuid) => 'coda://' + api + '/' + uuid + '?model=x',
+    (api, uuid) => 'coda://alice.model/source/' + uuid, (api, uuid) => 'coda://gemini-generate/' + uuid]) {
+    const { code, stdout, stderr } = await ran(t, { refOf });
+    assert.equal(code, 0, stderr);
+    assert.deepEqual(JSON.parse(stdout).services, [], String(refOf));
+  }
 });
 
 test('without a declaration, a peer\'s model is what follows its first provider: its group does not merge', async t => {

@@ -8,12 +8,13 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { BUILTIN_TYPES } from '@coda-console/protocol/address';
 import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
 import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
 import * as main from '../../plugins/metrics/main.mjs';
 import { openDb } from '../../plugins/metrics/lib/db.mjs';
 import { buildPreviews, compactValue, PREVIEW_MAX_BYTES, previewBytes } from '../../plugins/metrics/lib/preview.mjs';
-import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, openStore, RANGE_MAX_BYTES, RANGE_MAX_POINTS } from '../../plugins/metrics/lib/store.mjs';
+import { decodeSeriesId, encodeSeriesId, isCanonicalObjectId, normalizeObjectId, objectKeys, openStore, RANGE_MAX_BYTES, RANGE_MAX_POINTS } from '../../plugins/metrics/lib/store.mjs';
 
 const DIR = new URL('../../plugins/metrics/', import.meta.url);
 const MANIFEST = JSON.parse(await import('node:fs').then(fs => fs.readFileSync(new URL('package.json', DIR), 'utf8')));
@@ -724,6 +725,65 @@ test('objectId is a canonical Coda object address: UUID case is normalized, ever
   for (const objectId of ['mac-studio', `${canonical}?x=1`, `${canonical}#f`, 'coda+space://machines/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d']) assert.notEqual(pointProblem(SOURCE.spec, { ...spec, objectId }, 'spec'), null, objectId);
   assert.notEqual(pointProblem(SERIES.operations.describe.input, { objectId: 'mac-studio' }, 'describe'), null);
   assert.equal(pointProblem(SERIES.operations.describe.input, { objectId: id }, 'describe'), null);
+});
+
+test('a source stored under an escaped protocol name keeps that key and its history when it switches to the new address or any other name of the same object', t => {
+  const uuid = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', stored = `coda://coda-1control-21/${uuid}`, modern = `coda://coda.machine/machine/${uuid}`;
+  // Every name the protocol has for a built-in type is one object; a kind it does not know is only itself.
+  const escaped = protocol => protocol.replace(/[-/@]/g, mark => ({ '-': '-0', '/': '-1', '@': '-2' })[mark]);
+  for (const { module, type, traits, aliases } of BUILTIN_TYPES) {
+    const kinds = [...new Set([...aliases.map(alias => alias.kind), ...[...aliases, ...traits].map(one => escaped(one.protocol))])];
+    for (const address of [`coda://coda.${module}/${type}/${uuid}`, ...kinds.map(kind => `coda://${kind}/${uuid}`)])
+      assert.deepEqual(objectKeys(address).sort(), kinds.map(kind => `coda://${kind}/${uuid}`).sort(), address);
+  }
+  assert.deepEqual(objectKeys(`coda://openwrt-1router-21/${uuid}`), [`coda://openwrt-1router-21/${uuid}`]);
+  const ctx = setup(t), names = [modern, 'machines', 'coda-1machine-21', 'coda-1macos-21', 'coda-1control-21'].map(name => (name === modern ? name : `coda://${name}/${uuid}`));
+  ctx.store.ingest({ ...MAC, objectId: stored }, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  names.forEach((objectId, i) => assert.equal(ctx.store.ingest({ ...MAC, objectId }, [gauge('cpu', T0 + (20 + 10 * i) * SEC, i)]).accepted, 1, objectId));
+  assert.deepEqual(ctx.all('SELECT object_id FROM sources').map(row => row.object_id), [stored]);
+  assert.deepEqual([ctx.count('series'), ctx.count('raw')], [1, 1 + names.length]);
+  for (const objectId of names) assert.deepEqual(ctx.store.describe({ objectId }).series.map(row => [row.sourceId, row.objectId]), [['mac', stored]], objectId);
+  valid('describe', ctx.store.describe({ objectId: modern }));
+  const other = '1a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+  for (const objectId of [`coda://coda.machine/machine/${other}`, `coda://coda.machine/inbox/${uuid}`, `coda://projects/${uuid}`]) {
+    assert.equal(ctx.store.describe({ objectId }).series.length, 0, objectId);
+    assert.throws(() => ctx.store.ingest({ ...MAC, objectId }, [gauge('cpu', T0 + 90 * SEC, 1)]), { code: 'conflict' }, objectId);
+  }
+});
+
+test('a built-in object\'s new address is the same object as its older one: one stored key, no rebinding, one history', t => {
+  const uuid = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', legacy = `coda://machines/${uuid}`, modern = `coda://coda.machine/machine/${uuid}`;
+  // The table is the protocol's: by its alias, or by the escaped name of its protocol; a model source has neither.
+  const escaped = protocol => protocol.replace(/[-/@]/g, mark => ({ '-': '-0', '/': '-1', '@': '-2' })[mark]);
+  for (const { module, type, traits, aliases } of BUILTIN_TYPES) {
+    const kind = aliases[0]?.kind ?? (traits[0] && escaped(traits[0].protocol));
+    assert.equal(normalizeObjectId(`coda://coda.${module}/${type}/${uuid}`), kind ? `coda://${kind}/${uuid}` : null, `${module}/${type}`);
+  }
+  assert.equal(isCanonicalObjectId(modern), false);
+  const bad = [`${modern}?x=1`, `${modern}?`, `${modern}#f`, `${modern}/x`, modern.toUpperCase(), `coda://coda.machine/machine/${uuid.toUpperCase()}`, `coda://coda.machine/thread/${uuid}`, `coda://coda.model/source/${uuid}`,
+    `coda://coda.constructor/x/${uuid}`, `coda://alice.machine/machine/${uuid}`, 'coda://coda.machine/machine/local', `coda+space://coda.machine/machine/${uuid}`];
+  for (const value of bad) assert.equal(normalizeObjectId(value), null, value);
+  const ctx = setup(t);
+  ctx.store.ingest({ ...MAC, objectId: legacy }, [gauge('cpu', T0 + 10 * SEC, 1)]);
+  assert.equal(ctx.store.ingest({ ...MAC, objectId: modern }, [gauge('cpu', T0 + 20 * SEC, 2)]).accepted, 1);
+  ctx.store.ingest({ ...NAS, objectId: modern }, [gauge('disk', T0 + 10 * SEC, 1)]);
+  assert.equal(ctx.store.ingest({ ...NAS, objectId: legacy }, [gauge('disk', T0 + 20 * SEC, 2)]).accepted, 1);
+  assert.deepEqual(ctx.all('SELECT object_id FROM sources').map(row => row.object_id), [legacy, legacy]);
+  assert.equal(ctx.count('series'), 2);
+  for (const objectId of [legacy, modern]) assert.deepEqual(ctx.store.describe({ objectId }).series.map(row => [row.sourceId, row.objectId]), [['mac', legacy], ['nas', legacy]]);
+  valid('describe', ctx.store.describe({ objectId: modern }));
+  for (const objectId of bad) {
+    assert.throws(() => ctx.store.describe({ objectId }), { code: 'invalid_input' }, objectId);
+    assert.throws(() => ctx.store.ingest({ ...MAC, objectId }, [gauge('cpu', T0 + 30 * SEC, 1)]), { code: 'invalid_input' }, objectId);
+  }
+  assert.throws(() => ctx.store.ingest({ ...MAC, objectId: `coda://coda.agent/instance/${uuid}` }, []), { code: 'conflict' });
+  const spec = { objectId: modern, name: 'n', sourceType: 'machine', intervalSeconds: 10 };
+  assert.equal(pointProblem(SOURCE.spec, spec, 'spec'), null);
+  assert.equal(pointProblem(SERIES.operations.describe.input, { objectId: modern }, 'describe'), null);
+  for (const objectId of [`${modern}?x=1`, `${modern}#f`, `coda://alice.machine/machine/${uuid}`, 'coda://coda.machine/machine/local']) {
+    assert.notEqual(pointProblem(SOURCE.spec, { ...spec, objectId }, 'spec'), null, objectId);
+    assert.notEqual(pointProblem(SERIES.operations.describe.input, { objectId }, 'describe'), null, objectId);
+  }
 });
 
 test('two sources of one object with same-named metrics are stored side by side and both come back by objectId', t => {

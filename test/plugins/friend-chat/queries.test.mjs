@@ -182,6 +182,12 @@ test('resolve-session：UUID 与 coda://sessions/ 都可；格式不对 invalid_
   const one = (await alice.self('resolve-session', { record: ids(1) })).session;
   assert.equal(one.address, `coda://sessions/${ids(1)}`);
   assert.deepEqual(await alice.self('resolve-session', { record: `coda://sessions/${ids(1).toUpperCase()}`, requireActive: true }), { session: one });
+  // 新址按同一条 coda/session@1 记录查，答回的 address 仍是旧址。
+  assert.deepEqual(await alice.self('resolve-session', { record: `coda://coda.session/external/${ids(1)}`, requireActive: true }), { session: one });
+  for (const record of [`coda://coda.session/thread/${ids(1)}`, `coda://coda.session/external/${ids(1)}?mode=read`, `coda://coda.session/external/${ids(1)}#x`, `coda://coda.agent/instance/${ids(1)}`,
+    `coda://alice.session/external/${ids(1)}`, 'coda://coda.session/external/abc', `coda://sessions/${ids(1)}?mode=read`, [`coda://coda.session/external/${ids(1)}`]])
+    await rejects(alice.self('resolve-session', { record }), 'invalid_input');
+  await rejects(alice.self('resolve-session', { record: `coda://coda.session/external/${ids(2)}` }), 'not_found');
   // 非字符串（含单元素数组，会被字符串化成合法 UUID）一律拒绝。
   for (const record of ['', 'abc', `coda://sessions/${ids(1)}/x`, `coda://threads/${ids(1)}`, 5, undefined, [ids(1)], [`coda://sessions/${ids(1)}`]]) {
     await rejects(alice.self('resolve-session', { record }), 'invalid_input');

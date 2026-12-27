@@ -27,16 +27,20 @@ const asked = async (command, args, env) => { try { return (await run(command, a
 
 // The model services of this plugin that this machine holds: of each interface a provider of the manifest speaks, the references
 // Coda lists under that provider's title (to ask about those only) whose `ref` is `<plugin>/<id>` of one of them and whose source is
-// this machine.
+// this machine. A reference is read as `coda://<api>/<UUID>` or as the service's object address `coda://coda.model/source/<UUID>`, neither with
+// parameters; the address names no interface, which is the one asked for and the one `ref` says. Given as the first.
 async function services() {
   const ours = new Map(modelProviders.map(provider => [`${PLUGIN}/${provider.id}`, provider.api]));
   const listed = await Promise.all([...new Set(ours.values())].map(async api => {
     const titles = modelProviders.filter(provider => provider.api === api).map(provider => provider.title);
-    return ((await asked('coda', ['resources', 'list', api])) ?? '').split('\n').filter(line => titles.some(title => line.includes(`  ${title} · `))).flatMap(line => /coda:\/\/[a-z-]+\/[0-9a-f-]{36}/.exec(line) ?? []);
+    return ((await asked('coda', ['resources', 'list', api])) ?? '').split('\n').filter(line => titles.some(title => line.includes(`  ${title} · `))).flatMap(line => {
+      const [, ref, id] = new RegExp(`(coda://(?:${api}|coda\\.model/source)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))(?!\\S)`).exec(line) ?? [];
+      return ref ? { api, ref, id } : [];
+    });
   }));
-  const found = await Promise.all(listed.flat().map(async ref => {
+  const found = await Promise.all(listed.flat().map(async ({ api, ref, id }) => {
     const text = await asked('coda', ['resources', 'explain', ref]);
-    return text && /^来源：本机$/m.test(text) && ref.startsWith(`coda://${ours.get(/^ +ref +(\S+)$/m.exec(text)?.[1])}/`) ? ref : null;
+    return text && /^来源：本机$/m.test(text) && ours.get(/^ +ref +(\S+)$/m.exec(text)?.[1]) === api ? `coda://${api}/${id}` : null;
   }));
   return found.filter(Boolean);
 }

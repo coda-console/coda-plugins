@@ -4,7 +4,7 @@
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/friend-chat" id="friend-chat-send-definitions">
   <process id="friend-chat-send" name="代发好友私信" isExecutable="true" coda:inline="true">
     <extensionElements>
-      <coda:input name="record" required="true" description="好友对话的记录 ID（UUID 或 coda://sessions/UUID），须先用 friend-chat-list 确认是唯一目标" />
+      <coda:input name="record" required="true" description="好友对话的记录 ID（UUID、coda://sessions/UUID 或 coda://coda.session/external/UUID），须先用 friend-chat-list 确认是唯一目标" />
       <coda:input name="text" required="true" description="要发送的纯文本，原样发出" />
     </extensionElements>
     <startEvent id="start" />

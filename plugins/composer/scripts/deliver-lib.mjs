@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { parseAddress, recordOf } from '@coda-console/protocol/address';
 
 const SHA = /^[0-9a-f]{40}$/;
 const isText = value => typeof value === 'string' && /\S/u.test(value);
@@ -245,20 +246,27 @@ export function prDrift(now, ready) {
 export const mergedDrift = (now, ready) => [now.state !== 'MERGED' && `状态 ${now.state}`,
   ...prDrift({ ...now, state: 'OPEN' }, ready), !now.mergeCommit?.oid && '没有合并提交'].filter(Boolean);
 
+// 登记的成员：裸运行 ID，或运行的引用（coda://workflow-runs/<ID>、新址 coda://coda.workflow/run/<UUID>），都归一成运行 ID；别的地址给 null。
+function memberId(value) {
+  const text = String(value).trim(), id = text.replace(/^coda:\/\/workflow-runs\//, '');
+  if (!id.includes(':') && !id.includes('?')) return id;
+  const address = parseAddress(text);
+  return address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@1')?.id ?? null : null;
+}
 // 登记的备注：每行一个成员运行 ID（一个阶段），或 JSON { stages: [{ members: [...], after: [{ kind, member, package, version }] }], protected?: [类别] }。返回 { stages, reported }（reported 是报备的受保护类别）或 { error }。
 export function parseRegistration(note) {
   const text = String(note ?? '').trim();
-  const id = value => String(value).trim().replace(/^coda:\/\/workflow-runs\//, '');
   let stages, reported = [];
   if (text.startsWith('{')) {
     let parsed;
     try { parsed = JSON.parse(text); } catch { return { error: '登记的 JSON 读不出来' }; }
     if (!Array.isArray(parsed?.stages) || !parsed.stages.length) return { error: 'stages 须为非空数组' };
-    stages = parsed.stages.map(stage => ({ members: Array.isArray(stage?.members) ? stage.members.map(id) : [], after: stage?.after ?? [] }));
+    stages = parsed.stages.map(stage => ({ members: Array.isArray(stage?.members) ? stage.members.map(memberId) : [], after: stage?.after ?? [] }));
     if (parsed.protected !== undefined) reported = parsed.protected;
     if (!Array.isArray(reported) || !reported.every(id => PROTECTED_CATEGORIES.includes(id))) return { error: `protected 须为数组，每项只能是 ${PROTECTED_CATEGORIES.join('、')}` };
-  } else stages = [{ members: text.split(/\r?\n/).map(id).filter(Boolean), after: [] }];
+  } else stages = [{ members: text.split(/\r?\n/).filter(line => line.trim()).map(memberId), after: [] }];
   const all = stages.flatMap(stage => stage.members);
+  if (all.includes(null)) return { error: '成员须写运行 ID、coda://workflow-runs/<UUID> 或 coda://coda.workflow/run/<UUID>，不带 ? 参数' };
   if (stages.some(stage => !stage.members.length || stage.members.some(m => !m))) return { error: '每个阶段至少一个成员运行 ID' };
   if (!unique(all)) return { error: '同一个成员运行不能登记两次' };
   for (const stage of stages) {

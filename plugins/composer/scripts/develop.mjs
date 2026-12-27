@@ -3,6 +3,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parseAddress, recordOf } from '@coda-console/protocol/address';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { waitForGitHubChecks } from './github-checks.mjs';
 import { heterogeneousCheck, workerCommits } from './lead-review.mjs';
@@ -386,10 +387,15 @@ const overrideText = () => {
       .map(e => `${pieces.length > 1 ? `**块「${flat(e.title)}」**\n\n` : ''}${e.openFindings.map(findingLine).join('\n')}`).join('\n\n'))] : []].join('\n\n');
 };
 
-// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent 实例引用（coda://agents/<UUID>），再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
+// 「需求进行中」派块时备注最前面换人的行（README.md「派块」）：一行一个角色，冒号后先写 Agent 实例引用（coda://agents/<UUID>，也收新址 coda://coda.agent/instance/<UUID>，往下传一律是前者），再按需写「模型 …」「强度 …」「模式 …」，逗号隔开；
 // 可带 Markdown 列表的「- 」。备用执行者和评审者写「无」表示这一块不用。没写的角色用开工值（流程里用 FEEL 拼成 agent 对象）。
 const ROLES = { 执行者: 'executor', 备用执行者: 'executor2', 评审者: 'reviewer' };
 const SETTINGS = { 模型: 'model', 强度: 'effort', 模式: 'mode' };
+const agentRef = who => {
+  if (/^coda:\/\/agents\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(who)) return who;
+  const address = parseAddress(who), record = address && !address.parameters.length ? recordOf(address, 'coda/agent@1') : null;
+  return record && `coda://agents/${record.id}`;
+};
 const ROLE_LINE = /^(?:[-*]\s+)?(执行者|备用执行者|评审者)\s*[:：]\s*(.*)$/;
 // 解析出 { roles, rest }（rest 是换人行之后的文字），看不懂时 { error }。
 const readRoles = note => {
@@ -398,8 +404,9 @@ const readRoles = note => {
     const [, label, value] = m, role = ROLES[label], [who, ...parts] = value.trim().split(/\s*[，,]\s*/);
     if (role in roles) return { error: `「${label}」写了两次。` };
     if (who === '无' && role !== 'executor' && !parts.length) { roles[role] = null; continue; }
-    if (!/^coda:\/\/agents\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(who)) return { error: `「${label}」那一行冒号后要先写 Agent 实例引用（coda://agents/<UUID>，不带 ? 参数${role === 'executor' ? '' : '；不用就写「无」'}），写的是「${value.trim()}」。` };
-    const chosen = { agent: who };
+    const agent = agentRef(who);
+    if (!agent) return { error: `「${label}」那一行冒号后要先写 Agent 实例引用（coda://agents/<UUID>，不带 ? 参数${role === 'executor' ? '' : '；不用就写「无」'}），写的是「${value.trim()}」。` };
+    const chosen = { agent };
     for (const part of parts) {
       const [, name, setting] = /^(模型|强度|模式)\s+(\S+)$/.exec(part) ?? [];
       if (!name || SETTINGS[name] in chosen) return { error: `「${label}」那一行的「${part}」看不懂：实例引用之后只认「模型 …」「强度 …」「模式 …」，各写一次，逗号隔开。` };

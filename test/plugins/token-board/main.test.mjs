@@ -1072,6 +1072,31 @@ test('同型号映射：服务不是本机 Magpie 插件提供的（别台的 Ma
   assert.deepEqual(modelsOf(host.summary(...win()).mine), [['group/ds-flash', 130, ['group/ds-flash']]], '没有本机 Magpie 的服务：一个都不套');
 });
 
+test('服务写成新址的行：接口按映射的服务引用与空间模型服务目录确认，记录和旧址一样；目录只在有新址时读，读不到时不写接口也不漏 UUID', async t => {
+  freeze(t);
+  const at = startOfBucket(now), other = '99999999-8888-7777-6666-555555555555', modern = ref => ref.replace(/^coda:\/\/[a-z-]+\//, 'coda://coda.model/source/');
+  const read = async (service, listPhysical) => {
+    const usage = [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'gpt-5', { service: `coda://anthropic-messages/${other}`, input: 30 })].map(row => ({ ...row, service: service(row.service) }));
+    const host = fake({ state: mkdir(t), usage });
+    host.sameNames = NAMES;
+    let reads = 0;
+    host.coda.modelServices = { listPhysical: async () => { reads += 1; return listPhysical(); } };
+    activate(host.coda);
+    await openAndSync(host);
+    const rows = host.published[0].body.days[new Date(at).toISOString().slice(0, 10)].claude;
+    deactivate();
+    return { rows, reads };
+  };
+  const legacy = await read(ref => ref, () => []), listed = await read(modern, () => [{ kind: 'anthropic-messages', id: other }]);
+  assert.equal(legacy.reads, 0);
+  assert.ok(listed.reads > 0);
+  assert.deepEqual(listed.rows, legacy.rows);
+  assert.deepEqual(legacy.rows.map(row => row.i).sort(), ['anthropic-messages', 'openai-responses']);
+  const failed = await read(modern, () => { throw new Error('读不到'); });
+  assert.deepEqual(failed.rows.map(row => [row.a, row.i ?? null, row.u ?? null]).sort(), [['gpt-5', null, null], ['group/ds-flash', 'openai-responses', 'deepseek-v4.1-flash']]);
+  assert.ok(!JSON.stringify(failed.rows).includes(other));
+});
+
 test('同型号映射：没装 Magpie 插件、映射为空、读映射失败，结果都和不映射相同；没有用得上的行时不去读', async t => {
   freeze(t);
   const at = startOfBucket(now), usage = [viaMagpie(at, 'group/ds-flash'), viaMagpie(at, 'opencode-go/deepseek-v4.1-flash', { input: 30 })];
@@ -2915,6 +2940,110 @@ test('本机记账：插件桶读取失败不挡好友发布与旧来源撤回�
   assert.equal(host.state().syncState, 'synced');
   assert.equal(host.state().lastSyncAt, now);
   assert.match(host.state().error, /读不到本机记账的用量/);
+});
+
+test('本机记账：服务写成对象地址——只按同一 UUID 认接口；目录读不到又没见过的这一轮不计入并写明，目录恢复后补上，见过的重启后仍认得', async t => {
+  freeze(t);
+  const at = startOfBucket(now), slot = Math.floor(at / 1_800_000) * 1_800_000, uuid = '11111111-2222-3333-4444-555555555555', service = `coda://coda.model/source/${uuid}`;
+  const provider = '22222222-3333-4444-5555-666666666666', receipt = receiptOf(GUEST, { id: `${provider}/${dayOf(slot)}` });
+  receipt.body = { ...receipt.body, day: dayOf(slot), items: [{ ...receipt.body.items[0], app: '', slots: [[slot, 1000, 0, 0, 0]] }] };
+  const failing = async () => { throw new Error('目录读不到'); };
+  const state = mkdir(t);
+  const open = ({ usage, receipts, state }) => {
+    writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: provider }));
+    const host = fake({ state, usage });
+    host.receipts = receipts;
+    host.coda.modelServices = { listPhysical: failing };
+    activate(host.coda);
+    return host;
+  };
+  const guestOf = host => rankedBy(host).board.entries.find(entry => entry.author === GUEST);
+  const modelsIn = host => meteredOf(host).flatMap(spec => spec.body.items.map(item => [item.model.a, item.model.i]));
+  const signed = tagged(at, GUEST, { service }), unsigned = tagged(at, GUEST, { service, asked: 'gpt-5-mini', input: 300 });
+
+  const host = open({ usage: [signed, unsigned], receipts: [receipt], state });
+  await host.boot();
+  assert.deepEqual(modelsIn(host), [], '有回执也不拿它猜');
+  assert.match(host.state().error, /有 2 条访客用量暂时查不到模型服务的接口/);
+  assert.equal(host.state().syncState, 'synced');
+  assert.ok(!JSON.stringify(host.written).includes(uuid));
+  host.coda.modelServices.listPhysical = async () => [{ kind: 'openai-responses', id: uuid }];
+  await host.sync();
+  const settled = { meteredTokens: 1300, signedTokens: 1000, unsignedTokens: 300, mismatch: 0, state: 'partial' };
+  assert.deepEqual(guestOf(host).ledger, settled, '认出接口后补上，这时才算未签');
+  assert.equal(host.state().error, null);
+  host.coda.modelServices.listPhysical = failing;
+  await host.sync();
+  assert.deepEqual([guestOf(host).ledger, host.state().error], [settled, null], '目录又读不到：按见过的服务认');
+  deactivate();
+
+  const restarted = open({ usage: [signed, unsigned], receipts: [receipt], state });
+  await restarted.boot();
+  assert.deepEqual([guestOf(restarted).ledger, restarted.state().error], [settled, null], '重启后目录仍读不到：按存下的服务认');
+  assert.ok(!JSON.stringify(restarted.written).includes(uuid));
+  deactivate();
+
+  // 没读到过目录，但同一 UUID 的旧址行说过接口：照它认。
+  const named = open({ usage: [{ ...unsigned, service: `coda://openai-responses/${uuid}` }, signed], receipts: [receipt], state: mkdir(t) });
+  await named.boot();
+  assert.deepEqual([guestOf(named).ledger, named.state().error], [settled, null]);
+});
+
+test('本机记账：认出的服务第一次没存下——磁盘恢复后映射没变也补写，重启后目录仍读不到照样认得', async t => {
+  freeze(t);
+  const at = startOfBucket(now), uuid = '11111111-2222-3333-4444-555555555555', state = mkdir(t), file = join(state, 'services.json');
+  const open = listPhysical => {
+    const host = fake({ state, usage: [tagged(at, GUEST, { service: `coda://coda.model/source/${uuid}` })] });
+    host.coda.modelServices = { listPhysical };
+    activate(host.coda);
+    return host;
+  };
+  const interfaces = host => meteredOf(host).flatMap(spec => spec.body.items.map(item => item.model.i));
+  mkdirSync(file, { recursive: true });   // 占住文件名：写不进去
+  const host = open(async () => [{ kind: 'openai-responses', id: uuid }]);
+  await host.boot();
+  assert.deepEqual(interfaces(host), ['openai-responses'], '存不下不影响这一轮');
+  assert.throws(() => readFileSync(file), { code: 'EISDIR' });
+  rmSync(file, { recursive: true });
+  await host.sync();
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { [uuid]: `coda://openai-responses/${uuid}` });
+  deactivate();
+  const restarted = open(async () => { throw new Error('目录读不到'); });
+  await restarted.boot();
+  assert.deepEqual([interfaces(restarted), restarted.state().error], [['openai-responses'], null]);
+});
+
+test('本机记账：目录读不到，同访客同槽同型号有两个新址服务而只有一张回执——不并进回执的接口，没核验过的 UUID 留作未决，目录恢复后各归各的接口', async t => {
+  freeze(t);
+  const at = startOfBucket(now), slot = Math.floor(at / 1_800_000) * 1_800_000, [one, two] = ['11111111-2222-3333-4444-555555555555', '99999999-8888-7777-6666-555555555555'];
+  const provider = '22222222-3333-4444-5555-666666666666', receipt = receiptOf(GUEST, { id: `${provider}/${dayOf(slot)}` });
+  receipt.body = { ...receipt.body, day: dayOf(slot), items: [{ app: '', model: { a: 'gpt-5', i: 'anthropic-messages' }, slots: [[slot, 300, 0, 0, 0]] }] };
+  const state = mkdir(t);
+  writeFileSync(join(state, 'source.json'), JSON.stringify({ sourceId: provider }));
+  const host = fake({ state, usage: [[one, 300], [two, 100]].map(([id, input]) => tagged(at, GUEST, { service: `coda://coda.model/source/${id}`, input })) });
+  host.receipts = [receipt];
+  let listed = null;
+  host.coda.modelServices = { listPhysical: async () => { if (!listed) throw new Error('目录读不到'); return listed; } };
+  const cells = () => meteredOf(host).flatMap(spec => spec.body.items.map(item => [item.model.i, item.slots[0][1]]));
+  const ledger = () => rankedBy(host).board.entries.find(entry => entry.author === GUEST).ledger;
+  activate(host.coda);
+  await host.boot();
+  await host.sync();   // 回执已读进来，仍不拿它认接口
+  assert.deepEqual(cells(), []);
+  assert.match(host.state().error, /有 2 条访客用量暂时查不到模型服务的接口/);
+  // 只核验了其中一个：它照实对上回执，另一个仍未决，不混成 400。
+  listed = [{ kind: 'anthropic-messages', id: one }];
+  await host.sync();
+  listed = null;
+  await host.sync();
+  assert.deepEqual(cells(), [['anthropic-messages', 300]]);
+  assert.deepEqual(ledger(), { meteredTokens: 300, signedTokens: 300, unsignedTokens: 0, mismatch: 0, state: 'signed' });
+  assert.match(host.state().error, /有 1 条访客用量/);
+  listed = [{ kind: 'anthropic-messages', id: one }, { kind: 'openai-responses', id: two }];
+  await host.sync();
+  assert.deepEqual(cells(), [['anthropic-messages', 300], ['openai-responses', 100]]);
+  assert.deepEqual(ledger(), { meteredTokens: 400, signedTokens: 300, unsignedTokens: 100, mismatch: 0, state: 'partial' });
+  assert.equal(host.state().error, null);
 });
 
 test('本机记账：历史回填按归档窗口用宿主已落库的桶重算，每次整份替换，旧口径不叠加', async t => {

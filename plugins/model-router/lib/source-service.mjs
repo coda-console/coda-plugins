@@ -81,8 +81,8 @@ async function readBody(request, signal, maxBytes) {
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 // provide 的 id 只许小写字母、数字与 -（至多 40 个字符），来源 id 不一定合：取来源 id（大小写不敏感唯一）的摘要。同 id 重建时 id 相同，服务 ID 靠新的 incarnation 区分。
 const provideId = id => `source-${createHash('sha256').update(id.toLowerCase()).digest('hex').slice(0, 24)}`;
-// 服务引用 coda://<api>/<UUID> 里的 UUID：与物理叶子的 ID 同一个值。
-const serviceId = reference => reference.slice(reference.lastIndexOf('/') + 1);
+// 服务引用 coda://<api>/<UUID> 或新址 coda://coda.model/source/<UUID> 里的 UUID：与物理叶子的 ID 同一个值。别的接口、别的类型或带参数的给 undefined。
+const serviceId = (reference, api) => new RegExp(`^coda://(?:${api}|coda\\.model/source)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`).exec(reference)?.[1];
 
 export class SourceService {
   // `machine()`：本机名（记录的 status.machine）；`listing`：fetchModelIds 的选项（测试注入 fetch、定时器）。
@@ -275,7 +275,13 @@ export class SourceService {
     const offer = { ...want };
     this.provided.set(id, offer);
     try { offer.handle = this.coda.modelServices.provide(provideId(id), want); } catch (error) { offer.error = message(error); return; }
-    offer.handle.ready.then(() => { offer.service = serviceId(offer.handle.service); }, error => { offer.error = message(error); offer.handle = null; })
+    offer.handle.ready.then(async () => {
+      offer.service = serviceId(offer.handle.service, want.api);
+      if (offer.service) return;
+      offer.error = `登记给回的不是 ${want.api} 的模型服务引用：${offer.handle.service}`;
+      await this.dispose(offer);
+      offer.handle = null;
+    }, error => { offer.error = message(error); offer.handle = null; })
       .then(() => this.exclusive(async () => { if (this.provided.get(id) === offer) await this.publish(id); }))
       .catch(failure => this.log(`写 Source 记录失败：${message(failure)}`));
   }

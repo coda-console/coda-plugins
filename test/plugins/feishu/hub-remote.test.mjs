@@ -559,6 +559,18 @@ test('a record address of an offline host, of no record, or not a record address
   assert.equal((await c.router.status(addressOf(ID_B).toUpperCase())).host, 'mac-new', 'the scheme and the kind in any case');
 });
 
+test('the account\'s object address routes to the listed record it names, exact and with no parameters, and what is written stays the older address', async t => {
+  const h = await host(t), objectOf = id => `coda://coda-console.feishu/account/${id}`;
+  const c = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }, { host: h, location: 'mac-b', id: ID_B, owner: 'b-backend' }]);
+  assert.equal((await c.router.lease(objectOf(ID_B))).account, 'work');
+  assert.deepEqual(c.opened.map(([id]) => id), [ID_B]);
+  assert.equal((await c.router.status(objectOf(ID_A))).address, addressOf(ID_A));
+  await assert.rejects(c.router.lease(objectOf('11111111-2222-4333-8444-555555555555')), { code: 'no_account' });
+  for (const bad of [`${objectOf(ID_B)}?x=1`, `${objectOf(ID_B)}#f`, `${objectOf(ID_B)}/more`, objectOf(ID_B.toUpperCase()), objectOf('work'), `coda://coda-console.feishu/host/${ID_B}`, `coda://alice.feishu/account/${ID_B}`,
+    `coda://coda.agent/instance/${ID_B}`])
+    await assert.rejects(c.router.lease(bad), { code: 'bad_account' }, bad);
+});
+
 test('no account asked for with two ready records of one alias on two machines is ambiguous, and with one ready it is that record', async t => {
   const h = await host(t);
   const two = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }, { host: h, location: 'mac-b', id: ID_B, owner: 'b-backend' }]);
