@@ -298,6 +298,41 @@ test('the check of a runner with `exec-read` is of the description it will run, 
   assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
 });
 
+// What the project machine says of itself where it gives the session a directory of its own.
+const TMP = '/Users/me/state/tmp/session-1', FACTS = { root: '/Users/me/repo', sessionTmp: TMP };
+test('a session\'s own directory on the project machine: Claude Code\'s temporary files are there, that machine\'s tree around it', async t => {
+  await fakeCli(t);
+  const tree = await fakeRunner({ features: [...FEATURES, 'machine-tree'] }), older = await fakeRunner();
+  const launch = { command: '/sdk/claude', args: [], env: { ...KEY, CLAUDE_CODE_TMPDIR: '/lender/tmp' } };
+  const env = tmp => claudeDescriptor(launch, '/home', { ...linux, tmp }).harness.env;
+  assert.equal(env().CLAUDE_CODE_TMPDIR, '/workspace/view/home/.tmp');
+  assert.deepEqual(env(TMP), { ...env(), CLAUDE_CODE_TMPDIR: TMP, CLAUDE_CODE_SHELL_PREFIX: env().CLAUDE_CODE_SHELL_PREFIX.replace('/workspace/view/home', TMP) });
+  // A path that would have to be quoted in the prefix stays out of it: the command then writes Claude Code's file there itself.
+  assert.deepEqual(env("/Users/a b'/tmp"), { ...env(), CLAUDE_CODE_TMPDIR: "/Users/a b'/tmp" });
+  assert.deepEqual(claudeDescriptor(launch, '/home', { ...linux, tmp: TMP }).requires.at(-1), 'machine-tree');
+
+  const directory = await scratch();
+  const choose = (runner, facts) => layerUnready(enabled(runner), undefined, KEY, undefined, { ...linux, directory, facts });
+  const asked = async runner => (await runner.calls('check')).at(-1).descriptor;
+  const chosen = await choose(tree, FACTS);
+  assert.deepEqual([chosen.supported, chosen.tmp], [true, TMP]);
+  assert.equal((await asked(tree)).harness.env.CLAUDE_CODE_TMPDIR, undefined);
+  assert.ok((await asked(tree)).requires.includes('machine-tree'));
+  // Any other directory of its root is that machine's, one the lender's own files are in too.
+  const other = { root: '/var/lib/repo', sessionTmp: '/var/lib/coda/tmp/session-1' };
+  assert.equal((await choose(tree, other)).tmp, other.sessionTmp);
+  // An older Coda on the project machine, an older runner here, and paths the sandbox has for itself: as before.
+  for (const [runner, facts] of [[tree, undefined], [tree, { root: FACTS.root }], [older, FACTS], [tree, { ...FACTS, root: '/workspace/repo' }],
+    [tree, { ...FACTS, sessionTmp: '/run/user/1000/coda/session-1' }], [tree, { ...FACTS, root: '/usr/src/repo' }]]) {
+    const plain = await choose(runner, facts);
+    assert.deepEqual([plain.supported, plain.tmp], [true, undefined], JSON.stringify(facts));
+    assert.ok(!(await asked(runner)).requires.includes('machine-tree'));
+  }
+  // What else is wanting is said as ever.
+  const old = await fakeRunner({ version: '2.6.0', features: FEATURES.filter(feature => feature !== 'startup-files') });
+  assert.match((await choose(old, FACTS)).message, /2\.7\.0/);
+});
+
 test('the check is told this user\'s XDG_RUNTIME_DIR where there is one, and nothing else of the environment', async t => {
   await fakeCli(t);
   const runner = await fakeRunner(), directory = await scratch();
@@ -812,7 +847,7 @@ async function controller(t, broken) {
 }
 
 // Sessions borrowed in `directory`, through the CLI of the SDK itself: `start` one the project machine gives the workspace `given`.
-async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'], now }) {
+async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'], now, sessionTmp }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const env = { PATH: process.env.PATH, HOME: directory, CODA_PLUGIN_STATE: directory, DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: url, CODA_MCP_RETRY_BUDGET_MS: budget, ...KEY };
   const layout = await privateLayout(env, directory);
@@ -822,10 +857,10 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
     const titles = [];
     const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne', now,
       borrowed: { directory, server, isolated: { signal: new AbortController().signal },
-        initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given } } } }),
-        layer: { ...linux, unready: (signal, binding) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory }),
-          spawn: (launch, onRunning, manifest, sha256, execRead) => lendProcess(launch, { ...linux, manifest, callback: 'http://127.0.0.1:9/callback',
-            home: layout.env.HOME, directory, sha256, execRead, onRunning, stderr: quiet }) } } });
+        initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given, sessionTmp } } } }),
+        layer: { ...linux, unready: (signal, binding, facts) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory, facts }),
+          spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...linux, ...chosen, callback: 'http://127.0.0.1:9/callback',
+            home: layout.env.HOME, directory, onRunning, stderr: quiet }) } } });
     session.client = { notify: async (method, { update }) => { if (update?.sessionUpdate === 'session_info_update') titles.push(update.title); } };
     t.after(() => session.close());
     const open = resume => session.open({ cwd: directory, _meta: { coda: { providerMcpNames: ['coda.workspace-files'], friendMcpNames: names } } }, resume);
@@ -861,6 +896,20 @@ test('a session on a runner with `exec-read` is run with rg\'s rule', { timeout:
   const [{ descriptor }] = await runner.calls('run');
   assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
   assert.equal(descriptor.exec.rules.at(-1).action, 'provider-read');
+});
+
+test('a session whose project machine gives it a directory keeps Claude Code\'s temporary files there, and is told how to search that machine', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo'), sessionTmp = await scratch();
+  await mkdir(root);
+  const runner = await fakeRunner({ root, features: [...FEATURES, 'machine-tree'] }), endpoint = await model(t), server = await controller(t);
+  const { start } = await borrowing(t, { directory, runner, server, url: endpoint.url, sessionTmp });
+  const session = start(root);
+  await session.open();
+  assert.equal(await session.say('hello'), 'end_turn');
+  const [{ descriptor }] = await runner.calls('run');
+  assert.ok(descriptor.requires.includes('machine-tree'));
+  assert.equal(descriptor.harness.env.CLAUDE_CODE_TMPDIR, sessionTmp);
+  assert.match(JSON.stringify(endpoint.requests.at(-1)), /工作区以外的目录/);
 });
 
 test('a run in the Linux sandbox past an hour is another before the next turn, going on as the session is set, but not while a task goes on', { timeout: 120_000 }, async t => {

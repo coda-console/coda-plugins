@@ -497,8 +497,8 @@ async function lent(t, { directory, release, endpoint, server, root, stderr, iso
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
       layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp],
         signal, env, binding, mac),
-        spawn: (launch, onRunning, manifest, sha256) => lendProcess(launch, { manifest, callback: 'http://127.0.0.1:9/callback',
-          home: layout.env.HOME, onRunning, stderr, sha256, ...mac }) } } });
+        spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...chosen, callback: 'http://127.0.0.1:9/callback',
+          home: layout.env.HOME, onRunning, stderr, ...mac }) } } });
   session.client = { notify: async () => {} };
   t.after(() => session.close());
   return { session, layout };

@@ -26,8 +26,8 @@ process.chdir(layout.cwd);
 const home = layout.env.HOME;
 const layer = {
   linux: linuxNative(),
-  unready: (signal, binding) => layerUnready(candidates, signal, process.env, binding, { directory }),
-  spawn: (launch, onRunning, manifest, sha256, execRead) => lendProcess(launch, { manifest, callback, home, onRunning, directory, sha256, execRead }),
+  unready: (signal, binding, facts) => layerUnready(candidates, signal, process.env, binding, { directory, facts }),
+  spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...chosen, callback, home, onRunning, directory }),
 };
 const native = await openIsolated({
   directory, layout, signal, stop, layer, login: currentLogin,
