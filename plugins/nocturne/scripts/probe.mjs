@@ -50,7 +50,7 @@ const setupReasons = new Map([
   ['service-unit', 'sandbox-unavailable'], ['hidepid', null],
 ]);
 const setupMessages = new Map([
-  ['artifact-missing', '本机需要安装或更新受保护的 Nocturne'], ['artifact-invalid', '受保护的 Nocturne 已损坏或权限不对，需要重新安装'],
+  ['artifact-missing', '本机需要安装或更新受保护的 Nocturne'], ['artifact-invalid', '受保护的 Nocturne 已损坏，或目录的类型、归属、权限不对'],
 ]);
 const allowedReasons = new Set([
   'landlock-unavailable', 'seccomp-unavailable', 'pidfd-unavailable', 'identity-unavailable',

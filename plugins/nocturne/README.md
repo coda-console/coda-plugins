@@ -35,7 +35,7 @@ Nocturne 需要 Coda Core API Level 96 或更高版本。后端启动时加载 `
 | 限制（Ubuntu 24.04 起的缺省，AppArmor） | 受保护目录 `/usr/lib/coda/nocturne` 里的，须与平台包同一发布 | 首次由机主在「系统初始化」里确认，由 Coda 安装 |
 
 - 预检失败时状态为 `unavailable`。退出码 66 表示平台不支持，其他失败（含超时或输出无效）记为 `probe-failed`。
-- 必需项缺失或冲突时显示 `needs-setup`，两者并存时优先提示冲突。受保护目录里没有制品或是另一个发布时原因为 `artifact-missing`，损坏或权限不对时为 `artifact-invalid`，两种都由「系统初始化」重新装好。资源页「系统初始化」卡列出每项结果。`hidepid` 为可选项，不影响就绪。
+- 必需项缺失或冲突时显示 `needs-setup`，两者并存时优先提示冲突。受保护目录里没有制品或是另一个发布时原因为 `artifact-missing`，文件损坏，或目录、文件的类型、归属、权限不对时为 `artifact-invalid`。没有制品、另一个发布，或目录归 root 但内容、权限不对，由「系统初始化」重新装好；`/usr/lib/coda/nocturne` 是符号链接、不归 root，或上级目录能被别人改动时，安装器不会替换，须由管理员先处理再重试。其他冲突项也一样。资源页「系统初始化」卡列出每项结果。`hidepid` 为可选项，不影响就绪。
 - 必需项齐全后即为 `ready`，沙箱记录仍保留检查结果。
 - 机主确认过一次之后，插件升级带来新制品时，sudo 免密的机器由 Coda 后端自动装上，见 [nocturne 的安装和升级](https://github.com/coda-console/nocturne/blob/main/lend/README.md#安装和升级)。sudo 要密码的机器回到 `needs-setup`，等机主再确认一次。
 
