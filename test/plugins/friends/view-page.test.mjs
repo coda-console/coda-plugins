@@ -4552,8 +4552,8 @@ test('the gateway A that announced a grant is offline when its revoke is sent an
 
 // ---- 同一轮刷新每台持有机只读一次授权簿：详情这一轮已读的，首页用它那一份 ----
 const OTHER_PERSON = { node: 'n3', author: OTHER, bound: true, certified: true, machine: `ed25519:${'4b'.repeat(32)}`, peerNode: 'other' };
-// 只数会话授权的读：模型授权按三种接口各读一次，不算在内。
-const MODEL_GRANT_KINDS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+// 只数会话授权的读：模型授权按各接口各读一次，不算在内。
+const MODEL_GRANT_KINDS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech'];
 const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list' && !MODEL_GRANT_KINDS.includes(q.params?.resource?.kind)).length;
 test('with another friend\'s detail open, holder C coming back online is read once: the detail\'s read feeds the list too, so a second read that would fail never pushes out TA, who still shows up as 无好友连接', async t => {
   const offline = ['c'];
@@ -7267,6 +7267,15 @@ test('收到的模型：一台离线时保留另一台的通知，部分计数�
   tabIn(page, detail, 'TA 授给我').fire('click');
   assert.match(detail.textContent, /TA 授给我1[+]/);
   assert.match(detail.textContent, /OpenAI Responses.*Codex.*模型分享通知未读全/);
+});
+
+test('收到的模型：语音服务没有插件要勾，写明用 coda resources 查地址', async t => {
+  const { page, detail } = await openPerson(t, { share: {
+    'models.received': () => ({ services: [{ api: 'openai-speech', holder: 'rig', id: NATIVE, name: 'Breeze TTS', version: 1 }], truncated: false }),
+  } });
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  assert.match(detail.textContent, /好友 · Breeze TTS.*OpenAI Speech.*coda resources list openai-speech/);
+  assert.doesNotMatch(detail.textContent, /undefined/);
 });
 
 test('收到的模型：接收身份切换后，旧身份迟到的通知不能进入新详情', async t => {

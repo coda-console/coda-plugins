@@ -362,7 +362,7 @@ export function createShareForm(env) {
       catalog.session = targets;
       for (const one of problems) fail('session', nameOf(one.memberId), one.message);
     }), take(e => { catalog.session = []; fail('session', null, e.message); }));
-    // 模型：空间里三种接口的原生模型服务；一条也没有不算读取故障，只在筛到「模型」时说明。
+    // 模型：空间里可分享的原生模型服务；一条也没有不算读取故障，只在筛到「模型」时说明。
     // 原生服务的持有机不在这一页的成员里的，经空间机器目录核对后由页面补进成员（env.join）。
     models.targets(members, ask, coda, env.join).then(take(({ targets, hint, problems }) => {
       catalog.model = targets; catalog.modelHint = hint;
