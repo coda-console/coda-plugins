@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
+import { fieldsProblem, readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { evaluateTyped } from './feel.mjs';
+import { preauthFields, PROTECTED_CATEGORIES } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 
 const xml = readFileSync(new URL('../../../plugins/composer/.coda/workflows/deliver.bpmn', import.meta.url), 'utf8');
 
@@ -26,21 +27,30 @@ test('需求交付流程通过方言校验；发现读环境改动，失败经�
   assert.equal(await workflowProblem(xml, 'deliver'), null);
   const { nodes, route, boundary } = await load();
   assert.equal(route('init'), 'preauth-choice');
-  assert.equal(route('preauth-choice', { inputs: { offerPreauthorization: false } }), 'discover');
+  assert.equal(route('preauth-choice', { inputs: { offerPreauthorization: false, continuous: false } }), 'discover');
   assert.equal(nodes.discover.action, 'session-environment-changes');
   assert.equal(route(boundary('discover').id), 'plain');
   assert.equal(route('discover'), 'environment');
   assert.equal(route('environment'), 'context');
   assert.equal(route('plain'), 'context');
-  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['stop', 'stopped'], ['cleanup', 'acceptance-cleanup'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
+  assert.equal(route('context'), 'collect-gate');
+  for (const [continuous, card] of [[false, 'collect'], [true, 'collect-continuous']]) {
+    assert.equal(route('collect-gate', { inputs: { continuous } }), card);
+    assert.equal(route(card), 'check-scope');
+  }
+  for (const [value, target] of [['collect', 'context'], ['discover', 'discover'], ['none', 'nothing'], ['done', 'summary'], ['stop', 'stopped'], ['cleanup', 'acceptance-cleanup'], ['acceptance', 'acceptance-heads'], ['sign', 'sign-next']]) {
     assert.equal(route('after-register', { register: { route: value } }), target, value);
   }
   assert.deepEqual(nodes.collect.extensionElements.values.map(v => v.id), ['register', 'scope', 'rescan', 'none', 'stop']);
-  assert.equal(route('collect'), 'check-scope');
-  for (const environmentMode of ['', 'simple', 'develop']) {
-    for (const choice of ['register', 'scope', 'rescan', 'none', 'stop']) {
-      const refresh = environmentMode && ['register', 'scope', 'none'].includes(choice);
-      assert.equal(route('check-scope', { inputs: { environmentMode }, collect: { choice } }), refresh ? 'refresh' : 'register');
+  assert.deepEqual(nodes['collect-continuous'].extensionElements.values.map(v => v.id), ['register', 'scope', 'rescan', 'none', 'complete', 'stop']);
+  // 另一张卡没出过（null）；手动登记的冻结环境只有「完成长程交付」先重读。
+  const response = nodes.register.extensionElements.values.find(v => v.name === 'RESPONSE').value.slice(1);
+  for (const continuous of [false, true]) for (const environmentMode of ['', 'simple', 'develop']) for (const hasEnvironment of ['true', 'false']) {
+    for (const { id: choice } of nodes[continuous ? 'collect-continuous' : 'collect'].extensionElements.values) {
+      const refresh = environmentMode ? ['register', 'scope', 'none', 'complete'].includes(choice) : hasEnvironment === 'true' && choice === 'complete';
+      const context = { inputs: { environmentMode, continuous }, context: { hasEnvironment }, collect: continuous ? null : { choice }, 'collect-continuous': continuous ? { choice } : null };
+      assert.equal(route('check-scope', context), refresh ? 'refresh' : 'register', JSON.stringify(context));
+      assert.deepEqual(evaluateTyped(response, context), { choice });
     }
   }
   assert.equal(nodes.refresh.action, 'session-environment-changes');
@@ -170,34 +180,51 @@ test('预授权合并：开关默认关；开了才并行出一张只有本人�
   const { nodes, route, boundary, elements } = await load();
   const input = elements[0].$parent.extensionElements.values.find(v => v.name === 'offerPreauthorization');
   assert.deepEqual([input.type, input.default, input.label], ['boolean', 'false', '询问预授权合并']);
-  assert.equal(route('preauth-choice', { inputs: { offerPreauthorization: true } }), 'preauth-mark');
-  // 轮次在出卡之前记好，卡之后不再有步骤：答完才记的话，失败续跑会把旧答复记成新一轮的。
+  for (const inputs of [{ offerPreauthorization: true, continuous: false }, { offerPreauthorization: false, continuous: true }]) assert.equal(route('preauth-choice', { inputs }), 'preauth-mark');
+  // 轮次在出卡之前记好，卡之后不再有步骤。
   assert.equal(route('preauth-mark'), 'preauth-fork');
   assert.equal(nodes['preauth-fork'].$type, 'bpmn:ParallelGateway');
   assert.deepEqual(elements.filter(e => e.sourceRef === nodes['preauth-fork']).map(e => e.targetRef.id).sort(), ['discover', 'preauthorization']);
   assert.equal(nodes.preauthorization.assignee, 'user');
   assert.deepEqual(values(nodes, 'preauthorization').map(v => [v.$type, v.id ?? v.value, v.name]),
-    [['coda:Fields', '="[]"', undefined], ['coda:Choice', 'authorize', '预授权'], ['coda:Choice', 'authorize-overrides', '预授权（允许主 Agent 带问题放行）'], ['coda:Choice', 'decline', '不预授权']]);
+    [['coda:Fields', '=init.preauthFields', undefined], ['coda:Choice', 'authorize', '预授权'], ['coda:Choice', 'authorize-overrides', '预授权（允许主 Agent 带问题放行）'], ['coda:Choice', 'decline', '不预授权']]);
   const [, normal, extended] = values(nodes, 'preauthorization');
   assert.equal(normal.primary, true);
   assert.notEqual(extended.primary, true);
-  const [check] = values(nodes, 'collect')[0].options;
-  assert.deepEqual([check.id, check.shown, check.default], ['noProtectedChanges', '=inputs.offerPreauthorization', 'false']);
+  assert.ok(values(nodes, 'init').some(v => v.$type === 'coda:Output' && v.name === 'preauthFields'));
+  assert.equal(fieldsProblem(preauthFields), null);
+  assert.deepEqual([preauthFields.length, preauthFields[0].id, preauthFields[0].required, preauthFields[0].default, preauthFields[0].options.map(o => o.id)],
+    [1, 'allowedScopes', false, [], ['constructionRules', 'checkDecisions', 'dataMigration', 'externalAuth']]);
+  assert.deepEqual(values(nodes, 'collect')[0].options.map(o => [o.id, o.shown, o.default]),
+    ['noProtectedChanges', ...PROTECTED_CATEGORIES].map(id => [id, '=inputs.offerPreauthorization or inputs.continuous', 'false']));
+  assert.deepEqual(values(nodes, 'collect-continuous')[0].options.map(o => [o.id, o.name, o.shown, o.default]), values(nodes, 'collect')[0].options.map(o => [o.id, o.name, undefined, 'false']), '长程模式总是给出');
   assert.ok(nodes.preauthorization.documentation[0].text.includes('\n\n任何一条不满足，照常出批准卡等你，卡上会写明原因。\n\n如果主 Agent 核对时遗漏了须你批准的改动，检查也没有报出来，仍可能自动合并。\n\n'));
-  assert.ok(nodes.preauthorization.documentation[0].text.includes('\n- 各仓的检查没有报出留给你决定的改动（报了，或者说不清有没有，都算不满足）。\n'));
+  assert.ok(nodes.preauthorization.documentation[0].text.includes('\n- 各仓的检查没有报出留给你决定的改动，或者你勾选放行了「骨架与检查报出的本人决定项」。说不清有没有的，勾了也算不满足。\n'));
+  assert.match(nodes.preauthorization.documentation[0].text, /协议大版本升级和更新通道变更不在其中：只要涉及，一定出批准卡等你。[\s\S]*原地续跑，已答的授权仍然有效/);
   assert.equal(boundary('preauthorization').eventDefinitions[0].errorRef, undefined);
   assert.equal(route(boundary('preauthorization').id), 'preauth-end');
   assert.equal(route('preauthorization'), 'preauth-end');
   assert.equal(nodes['preauth-mark'].script, 'echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"');
   const terminates = id => (nodes[id].eventDefinitions ?? []).some(e => e.$type === 'bpmn:TerminateEventDefinition');
   assert.deepEqual(elements.filter(e => e.$type === 'bpmn:EndEvent' && terminates(e.id)).map(e => e.id).sort(), ['done', 'nothing', 'stopped']);
-  // 脚本读的预授权与轮次：漏传 merge 的轮次，自动签署都会被当作没签；漏传 approval 的，「暂不合并」会一直拦着。
-  const attempt = { RUN_ATTEMPT: '=run.attempt' }, preauth = { PREAUTH_OFFERED: '=inputs.offerPreauthorization', PREAUTH: '=preauthorization', PREAUTH_ATTEMPT: '=preauth-mark.attempt', ...attempt };
+  // 脚本读的预授权与轮次：漏传 merge 的轮次，自动签署都会被当作没签；漏传 approval 的，「暂不合并」认不出是哪张预授权卡。
+  const attempt = { RUN_ATTEMPT: '=run.attempt' }, marked = { PREAUTH_ATTEMPT: '=preauth-mark.attempt', ...attempt };
+  const preauth = { PREAUTH_OFFERED: '=inputs.offerPreauthorization or inputs.continuous', PREAUTH: '=preauthorization', ...marked };
   assert.deepEqual(envOf(nodes, 'preauth-mark'), attempt);
   assert.deepEqual(envOf(nodes, 'sign-card'), { TITLE: '=init.title', ...preauth });
   assert.deepEqual(envOf(nodes, 'auto-approval'), preauth);
-  assert.deepEqual(envOf(nodes, 'merge'), attempt);
-  for (const [id, MODE] of [['approve', 'options'], ['approve-list', 'list']]) assert.deepEqual(envOf(nodes, id.replace('approve', 'approval')), { RESPONSE: `=${id}`, MODE, ...attempt });
+  assert.deepEqual(envOf(nodes, 'merge'), marked);
+  for (const [id, MODE] of [['approve', 'options'], ['approve-list', 'list']]) assert.deepEqual(envOf(nodes, id.replace('approve', 'approval')), { RESPONSE: `=${id}`, MODE, ...marked });
+});
+
+test('长程模式：开关默认关并传给记台账与收尾的步骤；一波做完从三个出口回到读取环境改动；标题写明长程交付', async () => {
+  const { nodes, route, elements } = await load();
+  const { $parent: process } = elements[0], input = process.extensionElements.values.find(v => v.name === 'continuous');
+  assert.deepEqual([input.type, input.default, input.label], ['boolean', 'false', '长程模式']);
+  for (const id of ['init', 'context', 'register', 'hook-next', 'release-result']) assert.equal(envOf(nodes, id).CONTINUOUS, '=inputs.continuous', id);
+  for (const [gate, step] of [['hook-gate', 'hook-next'], ['after-release', 'release-result'], ['after-cleanup', 'acceptance-cleanup']]) assert.equal(route(gate, { [step]: { route: 'discover' } }), 'discover', gate);
+  const title = process.title.slice(2, -2);
+  for (const [continuous, name, expected] of [[true, '', '长程交付'], [true, '甲', '长程交付：甲'], [false, '', '需求交付'], [false, '甲', '交付：甲']]) assert.equal(evaluateTyped(title, { inputs: { continuous, title: name } }), expected);
 });
 
 test('设备验收卡的选项和指引，收回旧轮次后出卡或退回登记', async () => {

@@ -23,8 +23,10 @@ test('the entry hands the instructions over in _meta, which codex-acp\'s schema 
   const waits = new CodexWaits();
   const { agent: [opened] } = waits.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/', mcpServers: [], _meta: { other: 1 }, systemPrompt: systemPrompt('# Coda') } });
   assert.deepEqual(opened.params, { cwd: '/', mcpServers: [], _meta: { other: 1, [INSTRUCTIONS]: '# Coda' } });
-  const { agent: [loaded] } = waits.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 's', cwd: '/', mcpServers: [], systemPrompt: systemPrompt('# Coda') } });
-  assert.deepEqual(loaded.params, { sessionId: 's', cwd: '/', mcpServers: [], _meta: { [INSTRUCTIONS]: '# Coda' } });
+  for (const method of ['session/load', 'session/resume']) {
+    const { agent: [again] } = waits.fromCoda({ jsonrpc: '2.0', id: 2, method, params: { sessionId: 's', cwd: '/', mcpServers: [], systemPrompt: systemPrompt('# Coda') } });
+    assert.deepEqual(again.params, { sessionId: 's', cwd: '/', mcpServers: [], _meta: { [INSTRUCTIONS]: '# Coda' } });
+  }
   for (const wrong of [{ mode: 'override', content: [{ type: 'text', text: 'x' }] }, { mode: 'append', content: [{ type: 'image', data: '', mimeType: 'image/png' }] }]) {
     const refused = waits.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/new', params: { cwd: '/', mcpServers: [], systemPrompt: wrong } });
     assert.deepEqual([refused.agent, refused.coda[0].id, refused.coda[0].error.code], [[], 3, -32602]);

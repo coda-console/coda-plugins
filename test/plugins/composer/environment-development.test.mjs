@@ -225,3 +225,114 @@ test('插件仓单独交付无需入口改动，评审者与非默认目标分�
   assert.equal(f.register(a.runId).route, 'sign');
   assert.match(f.sign({}).body, /实际交付：plugins。/);
 });
+
+test('长程环境开发：每波清空已核对的范围；停在已合提交的仓不待交付、能派新的独立分支；工作树的新提交恢复待交付', t => {
+  const f = setup(t, 'develop', { CONTINUOUS: 'true' }), oid = sha('6');
+  const deliver = id => {
+    assert.equal(f.register(id).route, 'sign', f.context());
+    f.sign({});
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    assert.equal(f.run('merge').outputs.route, 'hooks');
+    assert.equal(f.run('hook-next').outputs.route, 'discover');
+    assert.deepEqual(f.ledger().development.scope, []);
+  };
+  f.discover(workspace(member('plugins'), clean('backend')));
+  f.scope('plugins');
+  deliver(f.add(pr('plugins', sha('1'))).runId);
+
+  // 只改 backend：plugins 停在已合的提交上。
+  f.discover(workspace(member('plugins'), clean('backend')));
+  assert.match(f.context(), /本交付已合并且没有新改动：plugins/);
+  assert.doesNotMatch(f.context(), /开工前已合入|plugins 尚未核对/);
+  const backend = f.add(pr('backend', sha('3'), { source: 'develop' }));
+  assert.equal(f.register(backend.runId).route, 'collect', '新一波先核对范围');
+  f.scope('backend');
+  deliver(backend.runId);
+
+  // plugins 快进到合并提交（假 gh 给的不是合法提交号，换成合法的），在独立分支提第二条 PR。
+  const l = f.ledger();
+  l.members[0].merge.oid = oid;
+  writeFileSync(join(f.artifacts, 'deliver.json'), JSON.stringify(l));
+  f.discover(workspace(member('plugins', { head: oid }), clean('backend')));
+  f.scope('plugins');
+  assert.match(f.context(), /project="p-plugins", workflow="develop"/);
+  deliver(f.add({ ...pr('plugins', sha('4'), { source: 'develop', number: 2 }), runId: 'run-plugins-2' }).runId);
+
+  // 工作树又有新提交：恢复待交付，按 simple 精确交接。
+  f.discover(workspace(member('plugins', { head: sha('5') }), clean('backend')));
+  assert.equal(f.answer('register', { choice: 'complete' }).route, 'collect');
+  f.scope('plugins');
+  assert.ok(f.context().includes(`handoffHead: "${sha('5')}"`));
+});
+
+test('从干净起点开工：第 2 波把内容撤回到冻结时的样子，合入前仍待交付并拦住收尾，合入后才算已合并', t => {
+  const f = setup(t, 'simple', { CONTINUOUS: 'true' }), complete = () => f.answer('register', { choice: 'complete' }).route;
+  const deliver = ready => {
+    f.scope('plugins');
+    assert.equal(f.register(f.add(ready).runId).route, 'sign', f.context());
+    f.sign({});
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    assert.equal(f.run('merge').outputs.route, 'hooks');
+    assert.equal(f.run('hook-next').outputs.route, 'discover');
+  };
+  f.discover(workspace(clean('plugins')));
+  f.discover(workspace(member('plugins')));
+  deliver(pr('plugins', sha('1')));
+
+  const reverted = member('plugins', { head: sha('2'), treeChanged: false, disposition: 'no-net-change' });
+  f.discover(workspace(reverted));
+  assert.equal(complete(), 'collect');
+  assert.ok(f.context().includes(`环境里还有待交付或被阻塞的改动：plugins ${sha('2')}`));
+  deliver({ ...pr('plugins', sha('2'), { number: 2 }), runId: 'run-plugins-2' });
+  // 撤回后又退回第 1 波的提交，相对最新合并的内容也有改动。
+  f.discover(workspace(member('plugins')));
+  assert.equal(complete(), 'collect');
+  f.discover(workspace(reverted));
+  assert.match(f.context(), /本交付已合并且没有新改动：plugins/);
+  assert.equal(complete(), 'done');
+});
+
+for (const mode of ['develop', '']) for (const via of ['C', 'H1']) test(`${mode ? '监督开发' : '手动交付'}：冻结工作树停在原有的同树提交 C，独立分支合并后不算待交付；从 ${via} 再提交撤回才算`, t => {
+  const C = sha('c'), H1 = sha('1'), H2 = sha('2'), M1 = sha('6');
+  const f = setup(t, mode, { CONTINUOUS: 'true' }), ledgerPath = join(f.artifacts, 'deliver.json');
+  const at = (head, over = { treeChanged: false, disposition: 'no-net-change' }) => f.discover(workspace(member('plugins', { head, ...over }), clean('backend')));
+  const complete = () => f.answer('register', { choice: 'complete' }).route;
+  const pending = head => {
+    assert.equal(complete(), 'collect');
+    assert.ok(f.context().includes(`环境里还有待交付或被阻塞的改动：plugins ${head}`));
+  };
+  const deliver = (name, head) => {
+    if (mode) f.scope(name);
+    assert.equal(f.register(f.add(pr(name, head, { source: 'develop' })).runId).route, 'sign', f.context());
+    f.sign({});
+    assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+    assert.equal(f.run('merge').outputs.route, 'hooks');
+    assert.equal(f.run('hook-next').outputs.route, 'discover');
+  };
+  at(C);
+  deliver('plugins', H1);
+  assert.equal(f.ledger().members[0].merge.worktreeHead, C);
+
+  // 工作树没动过：不挡只交 backend 的第 2 波，也不挡收尾。
+  at(C);
+  assert.match(f.context(), /没有净改动，不交付\n- plugins/);
+  deliver('backend', sha('3'));
+  at(C);
+  const ledger = f.ledger();
+  assert.equal(complete(), 'done');
+  // 假 gh 给的不是合法提交号，换成合法的，回到收尾前继续。
+  ledger.members[0].merge.oid = M1;
+  writeFileSync(ledgerPath, JSON.stringify(ledger));
+
+  if (via === 'H1') {
+    at(H1, {});
+    assert.match(f.context(), mode ? /本交付已合并且没有新改动：plugins/ : /冻结环境里没有待交付的改动/);
+  }
+  at(H2);
+  pending(H2);
+  // 离开过 C 再切回来，相对已合并的内容是撤回。
+  at(C);
+  pending(C);
+  at(M1);
+  assert.equal(complete(), 'done');
+});
