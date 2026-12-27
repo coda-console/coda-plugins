@@ -135,7 +135,7 @@ test('Linux 初始化冲突报 needs-setup，处理后复检即就绪', async t 
   assert.deepEqual(card.buttons, [{ label: '重新检查', action: 'recheck' }]);
   assert.match(card.values[0].label, /hidepid.*可选/);
   assert.deepEqual(card.values.slice(0, -1).map(row => row.value), ['缺失', '缺失', '冲突', '已就绪', '已就绪', '已就绪']);
-  assert.match(card.values.at(-1).value, /重装.*其他冲突.*管理员先处理/);
+  assert.match(card.values.at(-1).value, /其他冲突.*管理员先处理/);
 
   write(f.checkFile, complete);
   const result = await f.call(sandbox);
@@ -241,7 +241,7 @@ test('Linux 受保护目录里的制品由运行器核对：缺失、旧版等�
   const f = fixture(t, { platform: linux });
   await f.start();
   for (const [state, reason, message, guide] of [
-    ['missing', 'artifact-missing', /安装或更新/, /^请机主.*系统初始化.*确认/], ['conflict', 'artifact-invalid', /归属、权限不对/, /管理员先处理/],
+    ['missing', 'artifact-missing', /安装或更新/, /^请机主.*系统初始化.*确认/], ['conflict', 'artifact-invalid', /归属、权限不对/, /上级目录.*管理员先处理.*机主确认/],
   ]) {
     write(f.checkFile, initCheck([{ item: 'apparmor-profile', state }], reason, true));
     const status = await f.call(sandbox);

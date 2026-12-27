@@ -43,7 +43,7 @@ export function resourceSpec({ artifact, version, features = [], harnesses }, st
     }));
     if (status.state === 'needs-setup')
       rows.push({ value: status.setupRequirements?.some(({ item, state }) => item !== 'hidepid' && state === 'conflict')
-        ? '机主在「系统初始化」里确认，可重装 root 持有的 /usr/lib/coda/nocturne；该路径不是这样的目录，或是其他冲突，请管理员先处理'
+        ? '/usr/lib/coda/nocturne 或上级目录不归 root、是符号链接、别人可改，或有其他冲突时，管理员先处理；只是内容损坏，机主确认系统初始化即可'
         : '请机主在这台机器的「系统初始化」里确认，Coda 会安装并配置好' });
     resources.push({ name: '系统初始化', values: rows, buttons });
   }
