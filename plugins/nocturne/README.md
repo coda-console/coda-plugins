@@ -8,7 +8,7 @@ Nocturne 需要 Coda Core API Level 96 或更高版本。后端启动时加载 `
 插件按平台安装精确锁定的可选依赖。
 
 - `@coda-console/nocturne-darwin-arm64@3.0.0`。Mac 出借要求 Apple 芯片和 macOS 26 以上。
-- `@coda-console/nocturne-linux-x64@2.9.3` 来自 `nocturne@3a4c4b5`，修复出借会话里直接覆盖已有文件时清空项目机上该文件的问题，带工作区变更推送需要的运行器改动和常驻缓存服务 `nocturne cache serve`。插件拉起缓存服务，见[缓存服务](#缓存服务)。
+- `@coda-console/nocturne-linux-x64@2.10.0` 来自 `nocturne@57c86e3`，在沙箱内部挂载工作区和私有 HOME，不再需要 `fusermount3`；系统不限制普通程序建沙箱时会话直接用平台包，见[Linux 系统初始化](#linux-系统初始化)。带常驻缓存服务 `nocturne cache serve`，由插件拉起，见[缓存服务](#缓存服务)。
 
 每次探测先确认平台包与清单在插件版本根内，校验包版本、清单 SHA-256 和清单内每个文件的位置、大小及 SHA-256，再调用 `nocturne-lend version --json`。只有探测通过、支持 `lend@1`，并通过下面的平台检查时才就绪。平台不支持、缺包或核验失败时，不执行运行器，沙箱记录省略制品位置，资源页显示原因。
 
@@ -25,27 +25,26 @@ Nocturne 需要 Coda Core API Level 96 或更高版本。后端启动时加载 `
 
 ## Linux 系统初始化
 
-在 `linux/x64` 上，插件自带的平台包只用来核验制品和执行 `version --json`。版本与协议检查通过后，插件核验受保护目录 `/usr/lib/coda/nocturne`，不跟随符号链接：
+在 `linux/x64` 上，版本与协议检查通过后，插件执行平台包里只读的 `nocturne-lend init --check --json`（时限 20 秒），由它检查本机。插件不以宿主身份执行 `probe`，不提权，也不写系统配置。
 
-| 受保护目录的情况 | 状态 | 原因码 |
+会话用哪一份 `nocturne` 看系统限不限制普通程序建沙箱：
+
+| 系统 | 会话用的制品 | 要不要管理员 |
 | --- | --- | --- |
-| 目录或 `manifest.json`、`nocturne`、`nocturne-lend` 不存在 | `needs-setup` | `sandbox-unavailable` |
-| 类型不对、是符号链接、组或其他用户可写、二进制不可执行 | `unavailable` | `artifact-invalid` |
-| 清单 SHA-256 与插件平台包不一致（如插件已升级而目录仍是旧版） | `needs-setup` | `sandbox-unavailable` |
-| 二进制的大小或 SHA-256 与清单不符 | `unavailable` | `artifact-invalid` |
-
-以上任一情况都不执行该目录里的程序。全部通过后，插件才执行只读的 `/usr/lib/coda/nocturne/nocturne-lend init --check --json`，root 属主由它自己核验。插件不会以宿主身份执行 `probe`，也不会提权或写入系统配置。升级插件后须同步更新受保护目录并重新执行 `init`。
+| 不限制（如 Rocky Linux） | 平台包里的，启动前按清单核对 | 不需要装任何东西 |
+| 限制（Ubuntu 24.04 起的缺省，AppArmor） | 受保护目录 `/usr/lib/coda/nocturne` 里的，须与平台包同一发布 | 首次由机主在「系统初始化」里确认，由 Coda 安装 |
 
 - 预检失败时状态为 `unavailable`。退出码 66 表示平台不支持，其他失败（含超时或输出无效）记为 `probe-failed`。
-- 必需项缺失或冲突时显示 `needs-setup`。必需项缺失与冲突并存时优先提示冲突。资源页「系统初始化」卡列出每项结果。请本机管理员核对并处理冲突，执行 `sudo nocturne-lend init` 后点击「重新检查」。`hidepid` 为可选项，不影响就绪。
+- 必需项缺失或冲突时显示 `needs-setup`，两者并存时优先提示冲突。受保护目录里没有制品或是另一个发布时原因为 `artifact-missing`，损坏或权限不对时为 `artifact-invalid`，两种都由「系统初始化」重新装好。资源页「系统初始化」卡列出每项结果。`hidepid` 为可选项，不影响就绪。
 - 必需项齐全后即为 `ready`，沙箱记录仍保留检查结果。
+- 机主确认过一次之后，插件升级带来新制品时，sudo 免密的机器由 Coda 后端自动装上，见 [nocturne 的安装和升级](https://github.com/coda-console/nocturne/blob/main/lend/README.md#安装和升级)。sudo 要密码的机器回到 `needs-setup`，等机主再确认一次。
 
 ## 缓存服务
 
 插件用具名进程 `cache-serve`（清单的 `contributes.processes`）拉起 `nocturne cache serve`，让同机同工作区的多个出借会话共用一份缓存。插件不传 `-dir`，监听目录由夜曲决定：`$XDG_RUNTIME_DIR/nocturne-cache`，没有这个变量时是 `/run/user/<uid>/nocturne-cache`。运行器去同一个目录找服务，找不到就用自己进程里的缓存。
 
 - **什么时候起。** 仅 `linux/x64`：状态为 `ready`，并且已核验制品的版本不低于 `2.8.0`。macOS 不起。
-- **用哪份程序。** 受保护目录里的 `nocturne`，和运行器同一套已核验的制品。
+- **用哪份程序。** 会话在用的那份 `nocturne`：受保护目录里的，或平台包里的（见上）。
 - **跟着重新检查走。** 每次启动探测和「重新检查」之后核对一次：没在跑就拉起，在跑的和已核验清单一致就留用，清单变了就先停旧的再起新的，变成不可用就停掉。插件不定时检查，服务中途退出后等下次探测再起。
 - **换代与后端重启。** 插件宿主换代、后端重启时服务照常运行，插件按名字接回同一个进程，进程条目上的标记是制品清单的 SHA-256。
 - **卸载。** 卸载插件时后端停掉它。
