@@ -1,6 +1,6 @@
-// 群管理页（plugins/friend-chat/view/app.mjs）在假 DOM 里跑：分区与提示、按目标机器打开与切换、各写动作发出的消息、退群二次确认、
+// 群管理页（plugins/friend-chat/view/app.mjs）在假 DOM 里跑：分区与提示、本人各台机器的合并与自动选机器、各写动作发出的消息、退群二次确认、
 // 证书过期时的停用与提示、外来文字只当文字渲染（假 DOM 的 innerHTML 一律抛错）；群名就地编辑（×/✓、键盘、失焦、组字、重画）、
-// 新建 / 邀请 / 按公钥拉黑 / 退群的「左取消右动作」、写在途的保护，以及明确拒绝与超时未决分开、未决按机与行核对后才放开。
+// 新建 / 邀请 / 按公钥拉黑 / 退群的「左取消右动作」、写在途的保护，以及明确拒绝与超时未决分开、未决按身份与行核对后才放开。
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -13,17 +13,17 @@ const A = { id: 'a', name: '工作 Mac' }, B = { id: 'b', name: '家里 Mac' };
 const BAD = '<img src=x onerror=alert(1)>';
 
 const snapshot = (extra = {}) => ({
-  root: ME, machine: key('f1'), certActive: true, provideSessions: true,
+  v: 2, root: ME, certActive: true, provideSessions: true,
   groups: [
     { group: GROUP, title: '小组', active: true,
-      members: [{ author: ME, name: '我自己', machine: key('f1'), self: true, link: null, blocked: false },
-        { author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false },
-        { author: STRANGER, name: '路人', machine: key('f4'), self: false, link: 'none', blocked: false }],
+      members: [{ author: ME, name: '我自己', self: true, link: null, blocked: false },
+        { author: BOB, name: 'Bob', self: false, link: 'ready', blocked: false },
+        { author: STRANGER, name: '路人', self: false, link: 'none', blocked: false }],
       neighbors: { [ME]: [{ author: BOB, name: 'Bob' }], [BOB]: [{ author: ME, name: '我自己' }, { author: STRANGER, name: '路人' }] }, incoming: [] },
-    { group: LEFT, title: '旧群', active: false, members: [{ author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false }], neighbors: {}, incoming: [] },
+    { group: LEFT, title: '旧群', active: false, members: [{ author: BOB, name: 'Bob', self: false, link: 'ready', blocked: false }], neighbors: {}, incoming: [] },
   ],
-  pendingInvites: [{ group: INVITED, title: '新朋友群', inviter: { author: BOB, name: 'Bob', machine: key('f2') } }],
-  friends: [{ author: BOB, machine: key('f2'), channel: 'link:bob', scope: 's', name: 'Bob' }, { author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' }],
+  pendingInvites: [{ group: INVITED, title: '新朋友群', inviter: { author: BOB, name: 'Bob' } }],
+  friends: [{ author: BOB, name: 'Bob' }, { author: CAROL, name: 'Carol' }],
   blocked: [{ author: STRANGER, since: 1_800_000_000_000, name: '路人' }],
   ...extra,
 });
@@ -31,21 +31,35 @@ const snapshot = (extra = {}) => ({
 // 严格多机的 window.coda：postMessage 必须指明 machine；`answer[type]` 给每台的回复（抛错是失败，带 effects 就原样转给页面，
 // 没带就省略；永不返回是没有回应，过了页面的等待时限才返回是晚到的回复）。
 // post[type] 单独控制发送，模块回执由用例通过 page.reply 投递。
-async function open(t, { machines = [A], machine = machines[0], answer = {}, post = {}, data = snapshot(), seal } = {}) {
-  const log = { sent: [] };
+// 缺省只有 `machine` 一台真的机器；给了几台而没写 `multi` 时，别的只是「另一个个人身份」的代号：`swapTo` 换过去，快照的 root 换成那个身份的，
+// 记下的 machine 是代号（个人写入按它带的 expectedRoot 认，expectedRoot 还原成原来的）。`multi: true` 才是同一个人真有几台。
+async function open(t, { machines = [A], machine = machines[0], multi = false, answer = {}, post = {}, data = snapshot(), seal } = {}) {
+  const log = { sent: [] }, aliases = new Map();
+  let virtual = machine.id;
+  const aliasOf = (id, root) => {
+    if (multi || id === machine.id || !root) return root;
+    const alias = `ed25519:${id.charCodeAt(0).toString(16)}${root.slice(10)}`;
+    aliases.set(alias, { id, root });
+    return alias;
+  };
   const holder = {};
   const handlers = { ...Object.fromEntries(['groupCreate', 'groupInvite', 'groupAcceptInvite', 'groupDeclineInvite', 'groupRename', 'groupLeave', 'groupBlock', 'groupUnblock', 'friend-request-dismiss'].map(name => [name, () => ({})])),
     groupSnapshot: () => data, ...answer };
   const coda = {
-    machine, machines, header: async () => {}, ...(seal ? { sealFriendInvite: seal } : {}),
+    machine, machines: multi ? machines : [machine], header: async () => {}, ...(seal ? { sealFriendInvite: seal } : {}),
     postMessage(msg, options) {
       if (!options?.machine) throw new Error('postMessage 须指明 machine');
-      log.sent.push({ msg, machine: options.machine });
-      if (post[msg.type]) return post[msg.type]();
+      const owner = aliases.get(msg.payload?.expectedRoot), id = multi ? options.machine : owner?.id ?? (msg.payload ? machine.id : virtual);
+      const seen = owner ? { ...msg, payload: { ...msg.payload, expectedRoot: owner.root } } : msg;
+      log.sent.push({ msg: seen, machine: id });
+      if (post[msg.type]) return post[msg.type](options.machine);
       const handler = handlers[msg.type];
       setImmediate(async () => {
         let reply;
-        try { reply = { ok: true, value: await handler(msg.payload ?? msg, options.machine) }; } catch (e) { reply = { ok: false, error: e.message, code: e.code, ...('effects' in e ? { effects: e.effects } : {}) }; }
+        try {
+          const value = await handler(seen.payload ?? seen, id);
+          reply = { ok: true, value: msg.type === 'groupSnapshot' ? { ...value, root: aliasOf(id, value.root) } : value };
+        } catch (e) { reply = { ok: false, error: e.message, code: e.code, ...('effects' in e ? { effects: e.effects } : {}) }; }
         holder.page.reply({ type: 'reply', rid: msg.rid, ...reply }, { id: options.machine });
       });
       return Promise.resolve();
@@ -53,6 +67,7 @@ async function open(t, { machines = [A], machine = machines[0], answer = {}, pos
   };
   holder.page = await openPage(t, 'plugins/friend-chat/view/app.mjs', coda);
   await flush();
+  holder.page.swap = id => { virtual = id; };
   return { page: holder.page, log };
 }
 const personal = new Set(['groupCreate', 'groupInvite', 'groupAcceptInvite', 'groupDeclineInvite', 'groupRename', 'groupLeave']);
@@ -95,21 +110,8 @@ test('读取失败或没有回应：写出原因，不画空白页', async t => 
   assert.ok(page.text().includes('读取失败：这台电脑离线'));
 });
 
-test('从好友页带目标机器打开：自动选中它并只向它读；切换机器后改向另一台，旧数据先清掉', async t => {
-  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: { groupSnapshot: (_, machine) => snapshot({ groups: [{ group: GROUP, title: `群@${machine}`, active: true, members: [], neighbors: {}, incoming: [] }] }) } });
-  assert.deepEqual(log.sent.map(one => [one.msg.type, one.machine]), [['groupSnapshot', 'b']]);
-  const select = page.all(n => n.tag === 'select')[0];
-  assert.deepEqual(page.all(n => n.tag === 'option', select).map(o => [o.attrs.value, 'selected' in o.attrs]), [['a', false], ['b', true]]);
-  assert.ok(page.text().includes('群@b'));
-  select.value = 'a';
-  select.fire('change');
-  await flush();
-  assert.deepEqual(log.sent.map(one => [one.msg.type, one.machine]), [['groupSnapshot', 'b'], ['groupSnapshot', 'a']]);
-  assert.ok(page.text().includes('群@a') && !page.text().includes('群@b'));
-});
-
-test('写动作发往当前机器：新建群、同意 / 拒绝邀请、邀请入群、改名、拉黑成员、按公钥拉黑、解除拉黑', async t => {
-  const { page, log } = await open(t, { machines: [A, B], machine: B });
+test('写动作发往打开页面的那台：新建群、同意 / 拒绝邀请、邀请入群、改名、拉黑成员、按公钥拉黑、解除拉黑', async t => {
+  const { page, log } = await open(t, { machine: B });
   inputOf(page, '群名').value = '  周末群  ';
   await click(page, '新建群聊');
   await click(page, '同意加入（签 join）');
@@ -118,7 +120,7 @@ test('写动作发往当前机器：新建群、同意 / 拒绝邀请、邀请�
   assert.ok(page.text().includes('公布的群内邻居：Bob') && page.text().includes('直连可达') && page.text().includes('非直连') && page.text().includes('我'));
   // 邀请下拉里只有还不在群里的好友（Carol）。
   const invitee = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
-  assert.deepEqual(page.all(n => n.tag === 'option', invitee).map(o => o.textContent), [`Carol · 机器 …${key('f3').slice(-4)}`]);
+  assert.deepEqual(page.all(n => n.tag === 'option', invitee).map(o => o.textContent), ['Carol']);
   await click(page, '邀请入群');
   assert.ok(page.text().includes('邀请已签发，正在投递给对方'));
   type(titleInput(page), '新名字');
@@ -133,7 +135,7 @@ test('写动作发往当前机器：新建群、同意 / 拒绝邀请、邀请�
   for (const { msg } of log.sent) if (personal.has(msg.type)) assert.equal(msg.payload.expectedRoot, ME);
   assert.deepEqual(writes.toSorted(), [
     ['groupCreate', { title: '周末群' }], ['groupAcceptInvite', { group: INVITED }], ['groupDeclineInvite', { group: INVITED }],
-    ['groupInvite', { group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }],
+    ['groupInvite', { group: GROUP, author: CAROL }],
     ['groupRename', { group: GROUP, title: '新名字' }], ['groupBlock', { author: BOB }], ['groupBlock', { author: CAROL }], ['groupUnblock', { author: STRANGER }],
   ].map(([type, input]) => [type, input, 'b']).toSorted());
   assert.equal(inputOf(page, '群名').value, '', '新建成功后清空输入');
@@ -183,7 +185,7 @@ test('个人证书未生效或已过期：顶部提示，新建 / 同意 / 改�
 
 test('没绑个人身份：提示去创建，没有群也没有邀请', async t => {
   const { page } = await open(t, { data: snapshot({ root: null, certActive: false, groups: [], pendingInvites: [], friends: [] }) });
-  assert.ok(page.text().includes('这台机器还没有绑定个人身份'));
+  assert.ok(page.text().includes('还没有绑定个人身份'));
   assert.ok(page.text().includes('还没有群聊。'));
 });
 
@@ -212,8 +214,8 @@ test('外来文字只当文字：群名、成员名、邀请人、错误信息�
 });
 
 test('邀请下拉框切到第二位好友后点邀请，发给的是第二位而不是第一位', async t => {
-  const friends = [{ author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' },
-    { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' }];
+  const friends = [{ author: CAROL, name: 'Carol' },
+    { author: DAVE, name: 'Dave' }];
   const { page, log } = await open(t, { data: snapshot({ friends }) });
   await openGroup(page, '小组');
   const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
@@ -222,7 +224,7 @@ test('邀请下拉框切到第二位好友后点邀请，发给的是第二位�
   select.value = options[1].attrs.value;
   select.fire('change');
   await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: DAVE }, 'a']]);
 });
 
 test('旧快照晚到不覆盖新状态：先发出的读取在写后刷新之后才回来，页面保持新的', async t => {
@@ -287,7 +289,7 @@ test('慢响应不被自动轮询作废：读取耗时超过 10 秒（未到 30 
 // ---- 群内免扫码加好友 ----
 const REQ = '11111111-1111-4111-8111-111111111111', REQ2 = '22222222-2222-4222-8222-222222222222';
 const [P_NONE, P_NOKEY, P_OUT, P_CONN, P_INV, P_IN, P_EXP, P_CONF, P_BLOCKED] = ['71', '72', '73', '74', '75', '76', '77', '78', '79'].map(key);
-const member = (author, name, friend, extra = {}) => ({ author, name, machine: key('f9'), self: false, link: 'ready', blocked: false, friend, ...extra });
+const member = (author, name, friend, extra = {}) => ({ author, name, self: false, link: 'ready', blocked: false, friend, ...extra });
 function friendData({ certActive = true, incoming = [], states } = {}) {
   const base = snapshot({ certActive });
   base.groups[0].members = [
@@ -440,23 +442,6 @@ test('旧客户端缺少 window.coda.sealFriendInvite：提示升级，不发任
   assert.ok(!disabled(buttons(page, '同意加好友')[0]));
 });
 
-test('审批途中切了机器：封套仍只提交给原来那台，别台页面不显示这次的提示', async t => {
-  const wait = deferred();
-  const { page, log } = await open(t, { machines: [A, B], machine: B, data: friendData({ incoming: [incomingOne] }), answer: {
-    'friend-request-prepare': msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 }),
-    'friend-request-approve': () => ({ result: { requestId: REQ, status: 'invited' }, snapshot: null }),
-  }, seal: () => wait.promise });
-  await click(page, '同意加好友', 0);
-  const select = page.all(n => n.tag === 'select')[0];
-  select.value = 'a';
-  select.fire('change');
-  await flush();
-  wait.resolve(envelope);
-  await flush();
-  assert.deepEqual(sentOf(log, 'friend-request-approve'), [[{ group: GROUP, requestId: REQ, envelope }, 'b']]);
-  assert.ok(!page.text().includes('已发送加密好友邀请'));
-});
-
 test('加好友相关外来文字只当文字，页面源码不用 innerHTML 一类写法', async t => {
   const data = friendData({ incoming: [{ ...incomingOne, name: BAD }] });
   data.groups[0].members.find(m => m.author === P_CONF).friend.error = BAD;
@@ -467,21 +452,6 @@ test('加好友相关外来文字只当文字，页面源码不用 innerHTML 一
   assert.equal(page.all(n => n.tag === 'img').length, 0);
   const source = await readFile(new URL('../../../plugins/friend-chat/view/app.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-});
-
-test('切到运行旧版好友对话的机器：旧快照的群没有 incoming、成员没有 friend，页面照常渲染，没有加好友入口', async t => {
-  const old = snapshot();
-  const { page } = await open(t, { machines: [A, B], machine: A, answer: { groupSnapshot: (_, machine) => (machine === 'b' ? old : friendData({ incoming: [incomingOne] })) } });
-  for (const info of old.groups) { delete info.incoming; for (const one of info.members) delete one.friend; }
-  assert.ok(page.text().includes('收到的好友申请'));
-  const select = page.all(n => n.tag === 'select')[0];
-  select.value = 'b';
-  select.fire('change');
-  await flush();
-  assert.ok(page.text().includes('我的群聊') && page.text().includes('小组'), '旧版快照照常渲染');
-  assert.ok(!page.text().includes('收到的好友申请'));
-  await openGroup(page, '小组');
-  assert.equal(buttons(page, '加好友').length + buttons(page, '同意加好友').length, 0);
 });
 
 test('写入已成功但回包的快照读失败（snapshotError）：页面照成功处理，给成功提示并重读快照核对', async t => {
@@ -949,7 +919,7 @@ test('群名就地编辑：明确拒绝就地写原因、保留原稿；没改�
   assert.ok(page.text().includes('群名已更新') && !page.text().includes('群名含不允许的字符'));
 });
 
-test('群名就地编辑按机器与群对准：失焦提交发给原机器原群，在途时切机器、收起都不生效；草稿按机器与群暂存，换回来还在', async t => {
+test('群名就地编辑按身份与群对准：失焦提交发给原身份原群，在途时收起不生效；草稿按身份与群暂存，换回来还在', async t => {
   const reply = deferred();
   const { page, log } = await open(t, { machines: [A, B], machine: B, answer: { groupSnapshot: () => titled(), groupRename: () => reply.promise } });
   await openGroup(page, '另一组');
@@ -968,16 +938,10 @@ test('群名就地编辑按机器与群对准：失焦提交发给原机器原�
   // 没提交的脏稿（假 DOM 不发失焦）：换机器时暂存，另一台同一个群不带过去，换回来原样还在。
   await openGroup(page, '小组');
   type(titleInput(page), 'b 上小组的稿');
-  const now = page.all(n => n.tag === 'select')[0];
-  now.value = 'a';
-  now.fire('change');
-  await flush();
+  await swapTo(page, 'a');
   await openGroup(page, '小组');
   assert.equal(titleInput(page).value, '小组', 'a 上的同一个群不带 b 的稿');
-  const back = page.all(n => n.tag === 'select')[0];
-  back.value = 'b';
-  back.fire('change');
-  await flush();
+  await swapTo(page, 'b');
   await openGroup(page, '小组');
   assert.equal(titleInput(page).value, 'b 上小组的稿');
   assert.ok(!labeled(page, '保存群名').hidden);
@@ -987,8 +951,8 @@ test('群名就地编辑按机器与群对准：失焦提交发给原机器原�
 
 // ---- 新建 / 邀请 / 按公钥拉黑 / 退群（模式 C）----
 test('左取消右动作：新建、邀请、按公钥拉黑、退群确认的按钮顺序；取消清对应草稿与选择；文本框回车不触发', async t => {
-  const friends = [{ author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' },
-    { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' }];
+  const friends = [{ author: CAROL, name: 'Carol' },
+    { author: DAVE, name: 'Dave' }];
   const { page, log } = await open(t, { data: snapshot({ friends }) });
   assert.deepEqual(order(buttons(page, '新建群聊')[0], ['取消新建群聊', '新建群聊']), ['取消新建群聊', '新建群聊']);
   assert.deepEqual(order(buttons(page, '按公钥拉黑')[0], ['取消按公钥拉黑', '按公钥拉黑']), ['取消按公钥拉黑', '按公钥拉黑']);
@@ -1015,10 +979,10 @@ test('左取消右动作：新建、邀请、按公钥拉黑、退群确认的�
   assert.deepEqual(order(buttons(page, '确认退群')[0], ['取消退群', '确认退群']), ['取消退群', '确认退群']);
   assert.deepEqual(writesOf(log), []);
   await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: CAROL }, 'a']]);
 });
 
-test('写在途：重复点只发一次、取消停用、不能收起群或切机器；回来后只清提交时那份输入，在途期间新打的字留着', async t => {
+test('写在途：重复点只发一次、取消停用、不能收起群；回来后只清提交时那份输入，在途期间新打的字留着', async t => {
   const created = deferred(), left = deferred();
   const { page, log } = await open(t, { machines: [A, B], answer: { groupCreate: () => created.promise, groupLeave: () => left.promise } });
   const create = inputOf(page, '群名');
@@ -1027,14 +991,10 @@ test('写在途：重复点只发一次、取消停用、不能收起群或切�
   await click(page, '新建群聊');
   assert.ok(disabled(labeled(page, '取消新建群聊')));
   type(create, '乙');
-  const select = page.all(n => n.tag === 'select')[0];
-  select.value = 'b';
-  select.fire('change');
   created.resolve({ group: `grp:${'9'.repeat(32)}` });
   await flush();
   assert.deepEqual(sentOf(log, 'groupCreate'), [[{ title: '甲' }, 'a']]);
   assert.equal(create.value, '乙', '较新输入不被清');
-  assert.ok(!log.sent.some(one => one.machine === 'b'), '在途时没切机器');
   await openGroup(page, '小组');
   await click(page, '退出群聊');
   await click(page, '确认退群');
@@ -1047,7 +1007,8 @@ test('写在途：重复点只发一次、取消停用、不能收起群或切�
   assert.ok(page.text().includes('已退出群聊') && buttons(page, '确认退群').length === 0);
 });
 
-const swapTo = async (page, id) => { const select = page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '选择机器')[0]; select.value = id; select.fire('change'); await flush(); };
+// 换到代号 `id` 的那个个人身份（见 open）。
+const swapTo = async (page, id) => { page.swap(id); await click(page, '刷新'); };
 const timeout = async t => { t.mock.timers.tick(30_000); await flush(); };
 
 test('退群明确拒绝后取消：收起和重开都不留旧错误、不读写，只清本机本身份本群的退群提示', async t => {
@@ -1129,7 +1090,7 @@ test('退群超时后取消：保留现状和行锁，迟到的明确拒绝仍�
   assert.deepEqual(sentOf(log, 'groupLeave'), [[{ group: GROUP }, 'a']]);
 });
 
-test('写成功当场按发起机器与草稿版本结案，随后的刷新独立：刷新没回来就切到别台，别台同值的输入、同一群 ID 的退群确认都不受影响', async t => {
+test('写成功当场按发起身份与草稿版本结案，随后的刷新独立：刷新没回来就换到别的身份，别的身份同值的输入、同一群 ID 的退群确认都不受影响', async t => {
   let slow = null;
   const { page } = await open(t, { machines: [A, B], answer: { groupSnapshot: (_, machine) => (machine === 'a' && slow ? slow.promise : snapshot()) } });
   const create = inputOf(page, '群名'), release = () => { const d = slow; slow = null; d.resolve(snapshot()); };
@@ -1141,7 +1102,6 @@ test('写成功当场按发起机器与草稿版本结案，随后的刷新独�
   await click(page, '新建群聊');
   assert.equal(create.value, '', '回复一到就清掉 a 上提交的那一版');
   assert.ok(page.text().includes('群聊已创建'));
-  assert.ok(!disabled(page.all(n => n.attrs['aria-label'] === '选择机器')[0]), '解锁后立即可切，不等刷新');
   await swapTo(page, 'b');
   release();
   await flush();
@@ -1294,7 +1254,7 @@ test('未决时成功的读只写现状：不认领同名新群、不解锁；�
   assert.equal(sentOf(log, 'groupCreate').length, 2, '显式再点才重交');
 });
 
-test('未决按机器与请求隔离：别台的读、过时的读不给结束等待；结束等待后旧请求晚到的回复不影响新提交', async t => {
+test('未决按身份与请求隔离：别的身份的读、过时的读不给结束等待；结束等待后旧请求晚到的回复不影响新提交', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [deferred(), deferred()];
   let bReads = 'ok', late = null;
@@ -1348,7 +1308,7 @@ const inviteRow = page => page.button(accept).parentNode.parentNode;
 
 const refusal = '没有这个群的待处理邀请';
 const [bobInvite] = snapshot().pendingInvites;
-const carolInvite = { ...bobInvite, inviter: { author: CAROL, name: 'Carol', machine: key('f3') } };
+const carolInvite = { ...bobInvite, inviter: { author: CAROL, name: 'Carol' } };
 const signedInvite = { ...bobInvite, admitHash: '1'.repeat(64) };
 function checkSingleAnswer(log) {
   assert.deepEqual(log.sent.filter(one => one.msg.type !== 'groupSnapshot'), [
@@ -1363,7 +1323,6 @@ for (const [label, original, next, keep] of [
   ['同人同机重新签发', signedInvite, { ...signedInvite, admitHash: '2'.repeat(64) }, false],
   ['旧快照仅改名', bobInvite, { ...bobInvite, title: '新标题', inviter: { ...bobInvite.inviter, name: '新名字' } }, true],
   ['旧快照仅换公钥', bobInvite, { ...bobInvite, inviter: { ...bobInvite.inviter, author: CAROL } }, false],
-  ['旧快照仅换机器', bobInvite, { ...bobInvite, inviter: { ...bobInvite.inviter, machine: key('f3') } }, false],
 ]) {
   test(`群邀请：明确拒绝后${label}，只在原邀请保留原因`, async t => {
     let read = snapshot({ pendingInvites: [original] });
@@ -1440,7 +1399,7 @@ for (const [when, before, reject] of [
 }
 
 for (const same of [false, true]) {
-  test(`群邀请：跨机迟到拒绝后切回，同群${same ? '投影完全相同' : '改由 Carol 邀请'}不沿用旧结果`, async t => {
+  test(`群邀请：换身份后迟到拒绝后切回，同群${same ? '投影完全相同' : '改由 Carol 邀请'}不沿用旧结果`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const late = deferred(), back = deferred();
     let read = snapshot();
@@ -1459,7 +1418,6 @@ for (const same of [false, true]) {
     read = back.promise;
     await swapTo(page, 'a');
     for (const button of old) button.click();
-    assert.equal(page.button(accept), undefined);
     if (same) {
       back.resolve(snapshot({ root: DAVE }));
       await flush();
@@ -1469,7 +1427,7 @@ for (const same of [false, true]) {
       await click(page, '刷新');
     } else {
       read = snapshot();
-      read.pendingInvites[0].inviter = { author: CAROL, name: 'Carol', machine: key('f3') };
+      read.pendingInvites[0].inviter = { author: CAROL, name: 'Carol' };
       back.resolve(read);
       await flush();
     }
@@ -1482,7 +1440,7 @@ for (const same of [false, true]) {
     check();
     await click(page, '刷新');
     check();
-    const reads = same ? ['a', 'a', 'b', 'a', 'a', 'a'] : ['a', 'a', 'b', 'a', 'a'];
+    const reads = same ? ['a', 'a', 'b', 'b', 'a', 'a', 'a'] : ['a', 'a', 'b', 'b', 'a', 'a'];
     assert.deepEqual(sentOf(log, 'groupSnapshot').map(([, id]) => id), reads);
     assert.deepEqual(sentOf(log, 'groupDeclineInvite'), [[{ group: INVITED }, 'a']]);
     assert.equal(log.sent.length, reads.length + 1);
@@ -1714,7 +1672,7 @@ for (const [label, command] of [[accept, 'groupAcceptInvite'], [decline, 'groupD
     assert.doesNotMatch(page.text(), /发送失败|结果待确认|结束等待/);
   });
 
-  test(`群邀请：${label}失败缺少 effects，原机原身份重读仍列同群才可结束等待，另点才重发`, async t => {
+  test(`群邀请：${label}失败缺少 effects，原身份重读仍列同群才可结束等待，另点才重发`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const first = deferred(), second = deferred(), stale = deferred();
     let read = snapshot();
@@ -1926,7 +1884,7 @@ test('群邀请：拒绝成功后读取失败，恢复时保留另一群行内�
   assert.deepEqual(sentOf(log, 'groupSnapshot'), Array(5).fill([{}, 'a']));
 });
 
-test('群邀请：成功后只锁原机原身份的原群，过时读取和旧按钮不影响另一群的结果', async t => {
+test('群邀请：成功后只锁原身份的原群，过时读取和旧按钮不影响另一群的结果', async t => {
   const data = snapshot(), first = deferred(), second = deferred();
   data.pendingInvites.push({ ...data.pendingInvites[0], group: LEFT, title: '旧群' });
   let read = data;
@@ -2123,7 +2081,7 @@ test('群邀请：迟到的明确拒绝允许显式重试，可能已生效的�
   assert.match(inviteRow(page).textContent, /结果仍无法确认/);
 });
 
-test('群邀请：别机和别根的在籍快照不解锁，另一群可操作且其顶部结果不被原群核对覆盖', async t => {
+test('群邀请：别的身份的在籍快照不解锁，另一群可操作且其顶部结果不被原群核对覆盖', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const data = snapshot();
   data.pendingInvites.push({ ...data.pendingInvites[0], group: LEFT, title: '旧群' });
@@ -2445,7 +2403,7 @@ test('邀请、按公钥拉黑、退群的未决各按行锁、只写各自现�
   assert.equal(sentOf(log, 'groupInvite').length + sentOf(log, 'groupBlock').length + sentOf(log, 'groupLeave').length, 3, '没有自动重发');
 });
 
-test('退群超时后切到别台：发起那台晚到的成功只收它自己的确认，不收别台同一群 ID 的退群确认', async t => {
+test('退群超时后换到别的身份：发起那台晚到的成功只收它自己的确认，不收别的身份同一群 ID 的退群确认', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const left = deferred();
   const { page } = await open(t, { machines: [A, B], answer: { groupLeave: () => left.promise } });
@@ -2540,8 +2498,8 @@ test('改名未决期间又改了稿：结束等待护住此刻的稿，结案�
   assert.deepEqual(sentOf(log, 'groupRename').map(([input]) => input.title), ['未决名', '又改了'], '显式保存才重交');
 });
 
-// A→B 实际已生效、回执未决，人又改回 A：结束等待把基线换成同机同身份最新快照里的 B，稿 A 保留；结束等待与失焦零写，
-// ✓ / 回车只向原机原群显式补一笔 A，Esc / × 还原成 B 不写，与 B 相同不写；旧请求的晚到回执不干扰；收起重开（含收起时才结束等待）照旧。
+// A→B 实际已生效、回执未决，人又改回 A：结束等待把基线换成同身份最新快照里的 B，稿 A 保留；结束等待与失焦零写，
+// ✓ / 回车只向原群显式补一笔 A，Esc / × 还原成 B 不写，与 B 相同不写；旧请求的晚到回执不干扰；收起重开（含收起时才结束等待）照旧。
 for (const [how, expanded] of [['✓', true], ['回车', false]]) {
   test(`改名 A→B 已生效但回执未决、人改回 A 后结束等待（${expanded ? '展开时' : '收起时'}）：基线是快照里的 B，零写入，${how}只补发一次 A，取消还原 B`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -2594,7 +2552,7 @@ for (const [how, expanded] of [['✓', true], ['回车', false]]) {
     if (how === '✓') save().click(); else await press(input, 'Enter');
     await flush();
     await press(input, 'Enter');
-    assert.deepEqual(sent(), [[{ group: GROUP, title: '新名' }, 'a'], [{ group: GROUP, title: '小组' }, 'a']], `${how}只向原机原群补发一次 A`);
+    assert.deepEqual(sent(), [[{ group: GROUP, title: '新名' }, 'a'], [{ group: GROUP, title: '小组' }, 'a']], `${how}只向原群补发一次 A`);
     replies[1].resolve();
     await flush();
     assert.ok(page.text().includes('群名已更新') && input.value === '小组' && save().hidden);
@@ -2602,7 +2560,7 @@ for (const [how, expanded] of [['✓', true], ['回车', false]]) {
   });
 }
 
-test('同机同身份的快照里群消失或已不在籍：该群的未决操作、现状与结束等待仍在且只显示一处；不因缺行判成功，别台、换身份都不显示', async t => {
+test('同身份的快照里群消失或已不在籍：该群的未决操作、现状与结束等待仍在且只显示一处；不因缺行判成功，别的身份、换身份都不显示', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let state = 'before', root = ME;
   const { page, log } = await open(t, { machines: [A, B], answer: {
@@ -2632,8 +2590,8 @@ test('同机同身份的快照里群消失或已不在籍：该群的未决操�
   await openGroup(page, '小组');
   assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [1, 1], '收起后仍只一处');
   await swapTo(page, 'b');
-  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [0, 0], '别台不显示');
-  assert.ok(!page.text().includes('改群名「另一组」') && !page.text().includes('退群「小组」'), '别台连标题都不列');
+  assert.deepEqual([count('结束等待：改群名'), count('结束等待：退群')], [0, 0], '别的身份不显示');
+  assert.ok(!page.text().includes('改群名「另一组」') && !page.text().includes('退群「小组」'), '别的身份连标题都不列');
   await swapTo(page, 'a');
   root = STRANGER;
   await click(page, '刷新');
@@ -2732,13 +2690,13 @@ test('快照后换到旧持有机：提示升级刷新，保留群名，不降�
   await openGroup(page, '小组');
   type(titleInput(page), '待确认');
   await press(titleInput(page), 'Enter');
-  assert.match(page.text(), /升级目标机器.*刷新/);
+  assert.match(page.text(), /升级电脑上的.*刷新/);
   await blur(titleInput(page));
   assert.equal(titleInput(page).value, '待确认');
   assert.deepEqual(sentOf(log, 'groupRename'), [[{ group: GROUP, title: '待确认' }, 'a']]);
 });
 
-test('同一台换了个人身份：草稿、提示、退群确认、行锁与晚到结算都按机器+身份分开；离开原身份不因失焦提交，切回仍能核对', async t => {
+test('同一台换了个人身份：草稿、提示、退群确认、行锁与晚到结算都按身份分开；离开原身份不因失焦提交，切回仍能核对', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let root = ME;
   const leaving = deferred();
@@ -2787,7 +2745,7 @@ test('同一台换了个人身份：草稿、提示、退群确认、行锁与�
 // 三个群里都有 Bob（小组、已退群的旧群、另一组）；listed 时拉黑名单里也列着 Bob，但成员行没标已拉黑（只当现状）。
 const crowd = (listed = false) => {
   const data = titled();
-  data.groups[2].members = [{ author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false }];
+  data.groups[2].members = [{ author: BOB, name: 'Bob', self: false, link: 'ready', blocked: false }];
   if (listed) data.blocked.push({ author: BOB, since: 1_800_000_000_000, name: 'Bob' });
   return data;
 };
@@ -2993,19 +2951,15 @@ test('先解除拉黑成功、更早那笔拉黑的成功回执才到：不恢�
   assert.deepEqual([blocked(log), sentOf(log, 'groupUnblock').length], [[BOB, BOB], 1]);
 });
 
-test('机器拉黑：同机换身份解除只撤销 Bob 的成功，保留两边草稿、Carol 和另一台的 Bob', async t => {
+test('机器拉黑：换身份解除只撤销 Bob 的成功，保留两边草稿和 Carol', async t => {
   let root = ME;
-  const lists = { a: [], b: [] };
-  const { page, log } = await open(t, { machines: [A, B], answer: {
+  const lists = { a: [] };
+  const { page, log } = await open(t, { answer: {
     groupSnapshot: (_, machine) => ({ ...listed(() => lists[machine])(), root }),
     groupBlock: ({ author }, machine) => { lists[machine].push(author); },
     groupUnblock: ({ author }, machine) => { lists[machine] = lists[machine].filter(key => key !== author); },
   } });
   const input = inputOf(page, 'ed25519:… 公钥');
-  await swapTo(page, 'b');
-  type(input, BOB);
-  await click(page, '按公钥拉黑');
-  await swapTo(page, 'a');
   for (const author of [CAROL, BOB]) {
     type(input, author);
     await click(page, '按公钥拉黑');
@@ -3025,9 +2979,7 @@ test('机器拉黑：同机换身份解除只撤销 Bob 的成功，保留两边
   assert.equal(unblockOf(page, BOB), undefined);
   assert.equal(resultOf(page, BOB), undefined);
   assert.ok(resultOf(page, CAROL)?.includes('已拉黑'));
-  await swapTo(page, 'b');
-  assert.ok(resultOf(page, BOB)?.includes('已拉黑'));
-  assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: BOB }, 'b'], [{ author: CAROL }, 'a'], [{ author: BOB }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: CAROL }, 'a'], [{ author: BOB }, 'a']]);
   assert.deepEqual(sentOf(log, 'groupUnblock'), [[{ author: BOB }, 'a']]);
 });
 
@@ -3106,71 +3058,12 @@ test('机器拉黑：成功先于名单，采纳有再到无才撤销提示，�
 });
 
 // ---- 邀请结果按提交时的对象核对 ----
-const CAROL_F = { author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' };
-const DAVE_F = { author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2', name: 'Dave' };
-const CAROL_AT = `Carol · 机器 …${key('f3').slice(-4)}`, DAVE_AT = `Dave · 机器 …${key('f5').slice(-4)}`;
-const TO_CAROL = [{ group: GROUP, author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's' }, 'a'];
+const CAROL_F = { author: CAROL, name: 'Carol' };
+const DAVE_F = { author: DAVE, name: 'Dave' };
+const CAROL_AT = 'Carol', DAVE_AT = 'Dave';
+const TO_CAROL = [{ group: GROUP, author: CAROL }, 'a'];
 const invitee = page => page.all(n => n.tag === 'select' && n.attrs['aria-label'] === '邀请的好友')[0];
 const shown = page => page.all(n => n.tag === 'option' && 'selected' in n.attrs, invitee(page)).map(o => o.textContent);
-
-const CAROL_C2 = { ...CAROL_F, channel: 'link:carol-c2', scope: 's2' };
-function pickInvitee(page, index) {
-  const select = invitee(page);
-  assert.ok(!disabled(select));
-  select.value = page.all(n => n.tag === 'option', select)[index].attrs.value;
-  select.fire('change');
-  assert.ok('selected' in page.all(n => n.tag === 'option', invitee(page))[index].attrs);
-}
-
-test('邀请签发后同人同机跨通道防重，旧读取和刷新失败不解锁，新快照后可走第二条通道', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const data = snapshot({ friends: [CAROL_F, CAROL_C2, DAVE_F] });
-  const old = deferred(), refresh = deferred();
-  const reads = [data, old.promise, refresh.promise];
-  const { page, log } = await open(t, { answer: { groupSnapshot: () => reads.shift() ?? data } });
-  await openGroup(page, '小组');
-  await click(page, '刷新');
-  const stale = page.button('邀请入群');
-  await click(page, '邀请入群');
-  assert.ok(page.text().includes('邀请已签发'));
-  pickInvitee(page, 1);
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
-  await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
-  old.resolve(data);
-  await flush();
-  assert.ok(disabled(page.button('邀请入群')));
-  pickInvitee(page, 2);
-  pickInvitee(page, 1);
-  stale.click();
-  await flush();
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
-  refresh.reject(new Error('离线'));
-  await flush();
-  assert.ok(page.text().includes('读取失败：离线'));
-  assert.ok(disabled(page.button('邀请入群')));
-  await click(page, '刷新');
-  assert.ok(!disabled(page.button('邀请入群')));
-  await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ ...TO_CAROL[0], channel: 'link:carol-c2', scope: 's2' }, 'a']]);
-});
-
-test('首邀走第二条通道，刷新前同人不同机、同机不同人即使同名也可邀请', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const friends = [CAROL_F, CAROL_C2, { ...CAROL_F, machine: key('f5'), channel: 'link:other-device' },
-    { ...CAROL_F, author: DAVE, channel: 'link:dave' }];
-  const reads = [snapshot({ friends })];
-  const { page, log } = await open(t, { answer: { groupSnapshot: () => reads.shift() ?? new Promise(() => {}) } });
-  await openGroup(page, '小组');
-  for (const index of [1, 2, 3]) {
-    pickInvitee(page, index);
-    assert.equal(sentOf(log, 'groupInvite').length, index - 1);
-    assert.ok(!disabled(page.button('邀请入群')));
-    await click(page, '邀请入群');
-  }
-  assert.deepEqual(sentOf(log, 'groupInvite'), friends.slice(1).map(({ author, machine, channel, scope }) =>
-    [{ group: GROUP, author, machine, channel, scope }, 'a']));
-});
 
 test('邀请签发后按对象防重，旧读取和刷新失败不解锁，新快照名单相同也可再邀', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -3203,7 +3096,7 @@ test('邀请签发后按对象防重，旧读取和刷新失败不解锁，新�
   pick(DAVE_AT);
   assert.ok(!disabled(page.button('邀请入群')));
   await click(page, '邀请入群');
-  const both = [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']];
+  const both = [TO_CAROL, [{ group: GROUP, author: DAVE }, 'a']];
   assert.deepEqual(sentOf(log, 'groupInvite'), both);
   first.resolve(data);
   await flush();
@@ -3265,12 +3158,12 @@ test('邀请超时后迟到成功：同一快照重新采纳才放开，切身�
   assert.deepEqual(writesOf(log).map(({ msg }) => msg.payload.expectedRoot), [ME, ME, DAVE]);
 });
 
-for (const state of ['同身份未决', '同机另一身份未决', '无未决']) {
+for (const state of ['同身份未决', '另一身份未决', '无未决']) {
   for (const submit of ['点击', '回车']) {
     test(`相同轮询快照：${state}，保留另一群邀请焦点，${submit}只邀请 Dave 一次`, async t => {
       t.mock.timers.enable({ apis: ['setTimeout'] });
       let root = ME;
-      const eve = { author: key('e6'), machine: key('f6'), channel: 'link:eve', scope: 's3', name: 'Eve' };
+      const eve = { author: key('e6'), name: 'Eve' };
       const { page, log } = await open(t, { machines: [A, B], machine: B, answer: {
         groupSnapshot: () => snapshot({ root, friends: [CAROL_F, eve, DAVE_F] }),
       }, post: { groupAcceptInvite: () => Promise.resolve() } });
@@ -3279,7 +3172,7 @@ for (const state of ['同身份未决', '同机另一身份未决', '无未决']
         await click(page, accept);
         await timeout(t);
         assert.ok(!disabled(page.button('结束等待')));
-        if (state === '同机另一身份未决') {
+        if (state === '另一身份未决') {
           root = key('a2');
           await poll();
           assert.equal(page.button('结束等待'), undefined);
@@ -3317,7 +3210,7 @@ for (const state of ['同身份未决', '同机另一身份未决', '无未决']
       if (submit === '点击') {
         await change('End', DAVE_AT);
       } else {
-        await change('ArrowDown', 'Eve · 机器 …f6f6');
+        await change('ArrowDown', 'Eve');
         await pollFocused(invitee(page));
         await change('ArrowDown', DAVE_AT);
       }
@@ -3341,7 +3234,7 @@ for (const state of ['同身份未决', '同机另一身份未决', '无未决']
       button.click();
       await flush();
       assert.deepEqual(log.sent.slice(start + reads).map(x => [x.machine, x.msg.type, x.msg.payload]), [
-        ['b', 'groupInvite', { expectedRoot: root, group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }],
+        ['b', 'groupInvite', { expectedRoot: root, group: GROUP, author: DAVE }],
         ['b', 'groupSnapshot', undefined],
       ]);
     });
@@ -3408,7 +3301,7 @@ for (const late of [false, true]) {
     assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL]);
     assert.ok(!page.text().includes(reason), 'Dave 行不显示 Carol 的拒绝原因');
     await click(page, '邀请入群');
-    assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+    assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE }, 'a']]);
     assert.ok(page.text().includes(`邀请对象：${DAVE_AT}`) && page.text().includes('邀请已签发'));
   });
 }
@@ -3425,9 +3318,6 @@ test('邀请拒绝后刷新、名单重排和切群保留原对象的原因，�
   await click(page, '邀请入群');
   await click(page, '刷新');
   assert.ok(page.text().includes(reason));
-  friends = [{ ...CAROL_F, scope: 'changed' }, namesake];
-  await click(page, '刷新');
-  assert.ok(!page.text().includes(reason), '同一好友换了直连范围也不沿用旧原因');
   friends = [namesake, CAROL_F];
   await click(page, '刷新');
   assert.deepEqual(shown(page), [CAROL_AT]);
@@ -3455,13 +3345,13 @@ test('邀请拒绝后刷新、名单重排和切群保留原对象的原因，�
   assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL]);
 });
 
-test('邀请 Carol 未决、她随后入群而 Dave 仍可选：展开、收起、切机回来都指向 Carol；结束等待零写入、不落回 Dave，旧按钮与重画都不发；明确选 Dave 才向原机原群发一次', async t => {
+test('邀请 Carol 未决、她随后入群而 Dave 仍可选：展开、收起、换身份回来都指向 Carol；结束等待零写入、不落回 Dave，旧按钮与重画都不发；明确选 Dave 才向原群发一次', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let joined = false;
   const { page, log } = await open(t, { machines: [A, B], answer: {
     groupSnapshot: (_, machine) => {
       const d = snapshot({ friends: joined ? [DAVE_F, CAROL_F] : [CAROL_F, DAVE_F] });
-      if (machine === 'a' && joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', machine: key('f3'), self: false, link: 'ready', blocked: false });
+      if (machine === 'a' && joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', self: false, link: 'ready', blocked: false });
       return d;
     },
     groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
@@ -3480,13 +3370,13 @@ test('邀请 Carol 未决、她随后入群而 Dave 仍可选：展开、收起�
   assert.equal(invitee(page), undefined);
   assert.ok(page.text().includes('邀请入群「小组」') && page.text().includes(`邀请对象：${CAROL_AT}`), '收起：集中提示认得原对象与机器');
   await swapTo(page, 'b');
-  assert.ok(!page.text().includes('邀请对象：'), '别台不显示');
+  assert.ok(!page.text().includes('邀请对象：'), '别的身份不显示');
   await openGroup(page, '小组');
-  assert.ok(!disabled(buttons(page, '邀请入群')[0]), '别台同一群 ID 不受行锁');
+  assert.ok(!disabled(buttons(page, '邀请入群')[0]), '别的身份同一群 ID 不受行锁');
   await swapTo(page, 'a');
   assert.ok(page.text().includes(`邀请对象：${CAROL_AT}`));
   await openGroup(page, '小组');
-  assert.deepEqual(shown(page), [CAROL_AT], '切机回来仍指向 Carol');
+  assert.deepEqual(shown(page), [CAROL_AT], '换身份回来仍指向 Carol');
   labeled(page, '结束等待：邀请入群').click();
   await flush();
   assert.equal(sentOf(log, 'groupInvite').length, 1, '结束等待零写入');
@@ -3505,11 +3395,11 @@ test('邀请 Carol 未决、她随后入群而 Dave 仍可选：展开、收起�
   await flush();
   assert.deepEqual(shown(page), [DAVE_AT]);
   await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE }, 'a']]);
   assert.ok(page.text().includes('邀请已签发'));
 });
 
-test('邀请 Carol 未决、名单重排而她仍可选：收起、切机回来仍指向 Carol；结束等待零写入并保留原选择，显式重试向原机原群再发一次 Carol', async t => {
+test('邀请 Carol 未决、名单重排而她仍可选：收起、换身份回来仍指向 Carol；结束等待零写入并保留原选择，显式重试向原群再发一次 Carol', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let reordered = false;
   const { page, log } = await open(t, { machines: [A, B], answer: {
@@ -3544,7 +3434,7 @@ test('Carol 已入群、结束等待后要求重选：点「取消邀请」不�
   const { page, log } = await open(t, { answer: {
     groupSnapshot: () => {
       const d = snapshot({ friends: joined ? [DAVE_F, CAROL_F] : [CAROL_F, DAVE_F] });
-      if (joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', machine: key('f3'), self: false, link: 'ready', blocked: false });
+      if (joined) d.groups[0].members.push({ author: CAROL, name: 'Carol', self: false, link: 'ready', blocked: false });
       return d;
     },
     groupInvite: () => (sentOf(log, 'groupInvite').length === 1 ? new Promise(() => {}) : {}),
@@ -3569,10 +3459,10 @@ test('Carol 已入群、结束等待后要求重选：点「取消邀请」不�
   select.fire('change');
   await flush();
   await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, [{ group: GROUP, author: DAVE }, 'a']]);
 });
 
-test('A 机邀请未决时留下的邀请行回调，切到有同一群 ID 的 B 机后触发：不改 B 的选择、两机都不发；回到 A 后重试与重选照常', async t => {
+test('A 身份邀请未决时留下的邀请行回调，换到有同一群 ID 的 B 身份后触发：不改 B 的选择、都不发；回到 A 后重试与重选照常', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { page, log } = await open(t, { machines: [A, B], answer: {
     groupSnapshot: () => snapshot({ friends: [CAROL_F, DAVE_F] }),
@@ -3597,7 +3487,7 @@ test('A 机邀请未决时留下的邀请行回调，切到有同一群 ID 的 B
   await flush();
   assert.deepEqual(shown(page), [DAVE_AT], 'B 的选择不变');
   assert.ok(!disabled(buttons(page, '邀请入群')[0]));
-  assert.equal(sentOf(log, 'groupInvite').length, 1, '两机都没有新增邀请');
+  assert.equal(sentOf(log, 'groupInvite').length, 1, '都没有新增邀请');
   await swapTo(page, 'a');
   await openGroup(page, '小组');
   labeled(page, '结束等待：邀请入群').click();
@@ -3609,5 +3499,170 @@ test('A 机邀请未决时留下的邀请行回调，切到有同一群 ID 的 B
   select.fire('change');
   await flush();
   await click(page, '邀请入群');
-  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL, [{ group: GROUP, author: DAVE, machine: key('f5'), channel: 'link:dave', scope: 's2' }, 'a']]);
+  assert.deepEqual(sentOf(log, 'groupInvite'), [TO_CAROL, TO_CAROL, [{ group: GROUP, author: DAVE }, 'a']]);
+});
+
+// ---- 同一个人的几台机器：合成一份看，操作自动找办得了的那台 ----
+const C = { id: 'c', name: '客厅 Mac' };
+const several = (t, reads, options = {}) => open(t, { machines: [A, B, C].slice(0, Object.keys(reads).length), multi: true, ...options, answer: { groupSnapshot: (_, id) => { if (reads[id] instanceof Error) throw reads[id]; return reads[id]; }, ...options.answer } });
+const info = (extra = {}) => ({ ...snapshot().groups[0], size: 5, ...extra });
+const bare = (extra = {}) => snapshot({ groups: [], pendingInvites: [], friends: [], blocked: [], ...extra });
+
+test('多机合并：不出现机器切换与机器字样；群取较新那台的说法，直连状态取最好的，好友、待办、拉黑各台的并在一起', async t => {
+  const members = snapshot().groups[0].members, far = members.map(one => (one.self ? one : { ...one, link: 'none', friend: { status: 'none' } }));
+  const { page } = await several(t, {
+    a: bare({ groups: [info({ title: '旧名', size: 4, members: far })] }),
+    b: bare({ groups: [info({ title: '新名', size: 6, members: members.map(one => (one.self ? one : { ...one, friend: { status: one.author === BOB ? 'friend' : 'no_inbox_key' } })),
+      incoming: [{ requestId: REQ, requester: P_IN, name: '申请人', expires: 1, receivedAt: 1 }] })], friends: [{ author: CAROL, name: 'Carol' }], blocked: [{ author: DAVE, since: 1, name: 'Dave' }],
+      pendingInvites: snapshot().pendingInvites }),
+  });
+  const text = page.text();
+  assert.ok(text.includes('新名') && !text.includes('旧名') && text.includes('新朋友群') && text.includes('申请人') && text.includes(DAVE));
+  await openGroup(page, '新名');
+  assert.deepEqual(shown(page), ['Carol']);
+  assert.ok(page.text().includes('直连可达') && page.text().includes('已互为好友'));
+  assert.equal(buttons(page, '加好友').length, 1, '路人：有一台拿到了收件公钥就能申请');
+  assert.doesNotMatch(page.text(), /工作 Mac|家里 Mac|机器/);
+  assert.equal(page.all(n => n.attrs['aria-label'] === '选择机器').length, 0);
+});
+
+test('邀请自动发给联系得上对方、又有这个群的那台；群还没同步过去就说明稍后再试，对方是旧版就提示升级，都不发', async t => {
+  const reads = { a: bare({ groups: [info()] }), b: bare({ groups: [info()], friends: [{ author: CAROL, name: 'Carol' }] }) };
+  const { page, log } = await several(t, reads);
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite'), [[{ group: GROUP, author: CAROL }, 'b']]);
+  reads.b = bare({ friends: [{ author: CAROL, name: 'Carol' }] });
+  await click(page, '刷新');
+  assert.ok(page.text().includes('还没同步到能联系上对方的那台电脑') && disabled(page.button('邀请入群')));
+  reads.b = bare({ groups: [info()], friends: [{ author: CAROL, name: 'Carol', outdated: true }] });
+  await click(page, '刷新');
+  assert.ok(page.text().includes('对方的「好友对话」要升级到 0.12.0') && disabled(page.button('邀请入群')));
+  assert.equal(sentOf(log, 'groupInvite').length, 1);
+});
+
+test('没送出去的换下一台；对方模块明确拒绝、或可能已生效的不换', async t => {
+  const friends = [{ author: CAROL, name: 'Carol' }], each = () => bare({ groups: [info()], friends }), reads = { a: each(), b: each(), c: each() };
+  const unsent = effects => Object.assign(new Error('连不上'), effects ? { effects } : {});
+  let fault = { a: unsent('none'), b: unsent('none') };
+  const { page, log } = await several(t, reads, { answer: { groupLeave: () => { throw Object.assign(new Error('不行'), { effects: 'none' }); } },
+    post: { groupInvite: id => { if (fault[id]) return Promise.reject(fault[id]); setImmediate(() => page.reply({ type: 'reply', rid: log.sent.findLast(one => one.msg.type === 'groupInvite').msg.rid, ok: true, value: {} }, { id })); return Promise.resolve(); } } });
+  await openGroup(page, '小组');
+  await click(page, '邀请入群');
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupInvite').map(([, id]) => id), ['a', 'b', 'c']);
+  assert.ok(page.text().includes('邀请已签发'));
+  await click(page, '刷新');
+  fault = { a: unsent() };
+  await click(page, '邀请入群');
+  assert.deepEqual(sentOf(log, 'groupInvite').map(([, id]) => id), ['a', 'b', 'c', 'a'], '结果不明：不换，免得重复');
+  await click(page, '退出群聊');
+  await click(page, '确认退群');
+  assert.deepEqual(sentOf(log, 'groupLeave').map(([, id]) => id), ['a']);
+});
+
+test('拉黑发给连得上的每一台；没连上的说明尚未生效，它连上后可「补上」；解除发给拉黑了的每一台', async t => {
+  const lists = { a: [], b: [] }, reads = {}, C_OFF = new Error('离线');
+  const read = id => bare({ blocked: lists[id].map(author => ({ author, since: 5, name: '某人' })) });
+  Object.defineProperties(reads, { a: { enumerable: true, get: () => read('a') }, b: { enumerable: true, get: () => (reads.off ? C_OFF : read('b')) } });
+  Object.defineProperty(reads, 'off', { writable: true, value: true });
+  const { page, log } = await several(t, reads, { answer: { groupBlock: ({ author }, id) => { lists[id] = [...new Set([...lists[id], author])]; }, groupUnblock: ({ author }, id) => { lists[id] = lists[id].filter(one => one !== author); } } });
+  assert.ok(page.text().includes('有 1 台电脑没连上'));
+  type(inputOf(page, 'ed25519:… 公钥'), BOB);
+  await click(page, '按公钥拉黑');
+  assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: BOB }, 'a']]);
+  assert.ok(page.text().includes('有 1 台电脑没连上，尚未生效'));
+  reads.off = false;
+  await click(page, '刷新');
+  assert.ok(page.text().includes('1 台电脑未生效'));
+  await click(page, '补上');
+  assert.deepEqual(sentOf(log, 'groupBlock').map(([, id]) => id), ['a', 'a', 'b']);
+  assert.equal(buttons(page, '补上').length, 0);
+  await click(page, '解除拉黑');
+  assert.deepEqual(sentOf(log, 'groupUnblock').map(([, id]) => id), ['a', 'b']);
+  assert.ok(page.text().includes('没有被拉黑的公钥'));
+});
+
+test('待处理邀请：同一群几台都收着只列一次；同意发给一台，拒绝发给每一台', async t => {
+  const each = () => bare({ pendingInvites: snapshot().pendingInvites }), reads = { a: each(), b: each() };
+  const { page, log } = await several(t, reads);
+  assert.equal(buttons(page, accept).length, 1);
+  await click(page, decline);
+  assert.deepEqual(sentOf(log, 'groupDeclineInvite').map(([, id]) => id), ['a', 'b']);
+  await click(page, '刷新');
+  await click(page, accept);
+  assert.deepEqual(sentOf(log, 'groupAcceptInvite').map(([, id]) => id), ['a']);
+});
+
+test('好友申请由收着它的那台审批；加好友先找拿到对方收件公钥的那台', async t => {
+  const member = status => ({ author: DAVE, name: 'Dave', self: false, link: 'none', blocked: false, friend: { status } }), mine = snapshot().groups[0].members[0];
+  const incoming = [{ requestId: REQ, requester: P_IN, name: '申请人', expires: 1, receivedAt: 1 }];
+  const { page, log } = await several(t, { a: bare({ groups: [info({ members: [mine, member('no_inbox_key')] })] }), b: bare({ groups: [info({ members: [mine, member('none')], incoming })] }) }, {
+    answer: { 'friend-request-prepare': () => ({ request }), 'friend-request-approve': () => ({ result: { status: 'invited' } }), 'friend-request-send': () => ({ result: { status: 'requested' } }) }, seal: async () => envelope });
+  await click(page, '同意加好友');
+  assert.deepEqual(['friend-request-prepare', 'friend-request-approve'].map(name => sentOf(log, name)[0][1]), ['b', 'b']);
+  await openGroup(page, '小组');
+  await click(page, '加好友');
+  assert.deepEqual(sentOf(log, 'friend-request-send'), [[{ group: GROUP, targetAuthor: DAVE }, 'b']]);
+});
+
+test('别的身份、旧版插件的机器不并进来；旧版的说明要升级；打开页面的那台读不到时先显示别台的', async t => {
+  const reads = { a: new Error('离线'), b: bare({ groups: [info({ title: '甲群' })] }), c: { ...bare({ groups: [info({ title: '旧版群' })] }), v: undefined } };
+  const { page } = await several(t, reads);
+  assert.ok(page.text().includes('甲群') && !page.text().includes('旧版群') && !page.text().includes('读取失败'));
+  assert.ok(page.text().includes('有 1 台电脑没连上') && page.text().includes('有 1 台电脑上的「好友对话」要升级到 0.12.0'));
+  reads.c = bare({ root: STRANGER, groups: [info({ title: '别人的群' })] });
+  await click(page, '刷新');
+  assert.ok(!page.text().includes('别人的群'));
+  // 打开页面的那台是别的身份：以它为准。
+  reads.a = bare({ root: STRANGER, groups: [info({ title: '那个身份的群' })] });
+  await click(page, '刷新');
+  assert.ok(page.text().includes('那个身份的群') && !page.text().includes('甲群'));
+});
+
+test('同身份的 v2 和旧版机器都参与拉黑、名单核对与解除', async t => {
+  const blocked = { a: new Set(), b: new Set([BOB]) };
+  const { page, log } = await open(t, { machines: [A, B], multi: true, answer: {
+    groupSnapshot: (_, id) => bare({ v: id === 'a' ? 2 : 1, blocked: [...blocked[id]].map(author => ({ author, since: 1 })) }),
+    groupBlock: ({ author }, id) => { blocked[id].add(author); },
+    groupUnblock: ({ author }, id) => { blocked[id].delete(author); },
+  } });
+  assert.ok(page.text().includes(BOB));
+  assert.ok(page.text().includes('1 台电脑未生效'));
+  assert.ok(page.text().includes('有 1 台电脑上的「好友对话」要升级'));
+  type(inputOf(page, 'ed25519:… 公钥'), BOB);
+  await click(page, '按公钥拉黑');
+  assert.deepEqual(sentOf(log, 'groupBlock'), [[{ author: BOB }, 'a'], [{ author: BOB }, 'b']]);
+  assert.equal(buttons(page, '补上').length, 0);
+  assert.equal(buttons(page, '解除拉黑').length, 1);
+  await click(page, '解除拉黑');
+  assert.deepEqual(sentOf(log, 'groupUnblock'), [[{ author: BOB }, 'a'], [{ author: BOB }, 'b']]);
+  assert.ok(page.text().includes('没有被拉黑的公钥'));
+});
+
+test('单台写入未决时该台的旧版快照不能用于结束等待', async t => {
+  const reads = { a: bare(), b: bare() };
+  const { page } = await several(t, reads, { answer: { groupCreate: () => {
+    reads.a = { ...bare(), v: 1 };
+    throw new Error('结果不明');
+  } } });
+  type(inputOf(page, '群名'), '待核对的群');
+  await click(page, '新建群聊');
+  assert.ok(page.text().includes('结果待确认'));
+  assert.ok(disabled(labeled(page, '结束等待：新建群聊')));
+  reads.a = bare();
+  await click(page, '刷新');
+  assert.ok(!disabled(labeled(page, '结束等待：新建群聊')));
+});
+
+test('有一台一直没回音：别台的照常显示、照常轮询，不被它拖住', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { page, log } = await open(t, { machines: [A, B], multi: true, answer: { groupSnapshot: (_, id) => (id === 'a' ? new Promise(() => {}) : bare({ groups: [info({ title: '甲群' })] })) } });
+  assert.ok(!page.text().includes('甲群'), '先等打开页面的那台');
+  t.mock.timers.tick(1500);
+  await flush();
+  assert.ok(page.text().includes('甲群'));
+  page.intervals[0]();
+  await flush();
+  assert.deepEqual(sentOf(log, 'groupSnapshot').map(([, id]) => id), ['a', 'b', 'b'], '还没回来的那台不重复问');
 });
