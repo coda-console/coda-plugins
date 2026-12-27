@@ -166,7 +166,9 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
     const groups = new Map();
     for (const item of shown) { const key = item.holder ?? item.holderName; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); }
     fill(list, reading ? h('p', { class: 'hint' }, reading) : null, [...groups].map(([key, group]) => {
-      const limit = limits.get(key) ?? PICK_PAGE, rest = group.length - limit;
+      const limit = limits.get(key) ?? PICK_PAGE, rest = group.length - limit, open = item => !item.why;
+      // 画完最后一批「显示更多」就没了：焦点落到这一批里第一条能选的，整批都不能选就回到前面最近一条能选的。
+      const next = rest > 0 ? group.slice(limit, limit + PICK_PAGE).find(open) ?? group.slice(0, limit).findLast(open) : null;
       const counts = new Map();
       for (const item of group) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
       return h('section', { class: 'pick-group' }, h('h5', { class: 'pick-head' }, group[0].holderName, h('span', { class: 'count' }, String(group.length))),
@@ -178,8 +180,7 @@ export function createPicker({ label, onPick, types = null, onEdit, onSearch }) 
             item.holderHint ? h('span', { class: 'g-sub holder' }, item.holderHint) : null),
           types ? h('span', { class: 'tag' }, TYPE_TEXT[item.type]) : null,
           item.why ? h('span', { class: 'why' }, item.why) : null)))),
-        // 画完最后一批它就没了，焦点落到这一批的第一条。
-        rest > 0 ? h('button', { class: 'btn quiet small', type: 'button', disabled: frozen, 'data-focus-id': `pick-more:${key}`, 'data-focus-return': `pick:${group[limit].key}`,
+        rest > 0 ? h('button', { class: 'btn quiet small', type: 'button', disabled: frozen, 'data-focus-id': `pick-more:${key}`, 'data-focus-return': next && `pick:${next.key}`,
           onclick: () => { limits.set(key, limit + PICK_PAGE); drawList(); } }, `显示更多（还有 ${rest} 条）`) : null);
     }));
   }

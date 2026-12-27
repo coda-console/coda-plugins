@@ -239,12 +239,13 @@ test('targets keep the child sessions another machine holds: the space directory
 });
 
 test('targets list a Coda session once though both kinds have it, those not archived first and the newest first; one whose family is archived counts as archived', async () => {
-  const at = day => `2026-12-${day}T00:00:00.000Z`;
-  const f = four({ directory: { [THREAD]: [{ id: 't-old', owner: 'mac-b', createdAt: at('01') }, { id: 't-gone', owner: 'mac-b', createdAt: at('20'), status: { archived: true } },
-    { id: 't-family', owner: 'mac-b', createdAt: at('21'), status: { archived: false, familyArchived: true } }, { id: 't-new', owner: 'mac-b', createdAt: at('10') }],
-  'coda/session@1': [{ id: 't-gone', owner: 'mac-b', createdAt: at('20') }, { id: 't-new', owner: 'mac-b', createdAt: at('10') }, { id: 's-out', owner: 'mac-b', createdAt: at('05') }] } });
+  // 条目照宿主给页面的样子（不带创建时间）：coda/thread@1 按 ID 列，coda/session@1 按创建先后列、外部会话在 Coda 的之后。
+  const entry = (id, status = {}) => ({ owner: 'mac-b', location: 'B', id, plugin: 'coda', local: true, spec: {}, status, labels: undefined, version: `${id}:1` });
+  const f = four({ directory: { [THREAD]: [entry('t-a-old', { archived: false }), entry('t-b-family', { archived: false, familyArchived: true }), entry('t-c-new', { archived: false }), entry('t-d-gone', { archived: true }), entry('t-e-mid', { archived: false })],
+    'coda/session@1': [entry('t-a-old'), entry('t-e-mid'), entry('t-d-gone'), entry('t-b-family'), entry('t-c-new'), entry('s-old'), entry('s-new')] } });
   const { targets } = await sessions.targets(f.members, f.coda);
-  assert.deepEqual(targets.map(t => [t.kind, t.id, t.archived]), [[THREAD, 't-new', undefined], ['coda/session@1', 's-out', undefined], [THREAD, 't-old', undefined], [THREAD, 't-family', true], [THREAD, 't-gone', true]]);
+  assert.deepEqual(targets.map(t => [t.kind, t.id, t.archived]), [[THREAD, 't-c-new', undefined], [THREAD, 't-e-mid', undefined], [THREAD, 't-a-old', undefined],
+    ['coda/session@1', 's-new', undefined], ['coda/session@1', 's-old', undefined], [THREAD, 't-b-family', true], [THREAD, 't-d-gone', true]]);
 });
 
 test('v2 targets: holder A without the friends plugin lists its sessions from the space directory; a holder whose grant book cannot be read is left out and said so', async () => {

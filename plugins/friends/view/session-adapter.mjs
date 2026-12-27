@@ -79,13 +79,15 @@ export async function list(members, ask, coda, onHolderGrants = () => {}) {
 // 页面读会话记录的条目（两种都读到才算读到）；`args` 是 coda.list 种类之后的参数。
 const sessionEntries = async (coda, ...args) => (await Promise.all(SESSION_KINDS.map(async kind => (await coda.list(kind, ...args)).map(entry => ({ ...entry, kind }))))).flat();
 // 一台的会话条目整理成可选的清单：Coda 自己的会话在两种记录里各有一条（ID 相同），只留 coda/thread@1 的（归档状态只有它有）；
-// 没归档的在前（自己或所属的最上层会话归档了都算归档），同样的新建的在前，没有创建时间的在后。
+// 没归档的在前（自己或所属的最上层会话归档了都算归档），其中 Coda 的会话在外部会话之前，各自新建的在前。
+// 宿主给页面的条目不带创建时间：coda/thread@1 按 ID 列，coda/session@1 直接向持有机要的按创建先后列（先建的在前），新旧取自后者里的位置。
+// 从空间目录读的那台，目录里没有 Coda 会话的 coda/session@1，看不出新旧，照目录给的顺序。
 function pickable(entries) {
-  const threads = new Set(entries.filter(entry => entry.kind === SESSION_KINDS[0]).map(entry => entry.id));
-  const archived = entry => entry.status?.archived === true || entry.status?.familyArchived === true;
-  const at = entry => Date.parse(entry.createdAt) || 0;
-  return entries.filter(entry => entry.kind === SESSION_KINDS[0] || !threads.has(entry.id)).map(entry => ({ entry, archived: archived(entry), at: at(entry) }))
-    .sort((a, b) => a.archived - b.archived || b.at - a.at);
+  const [THREAD, SESSION] = SESSION_KINDS, threads = new Set(entries.filter(entry => entry.kind === THREAD).map(entry => entry.id));
+  const made = new Map(entries.filter(entry => entry.kind === SESSION).map((entry, i) => [entry.id, i]));
+  return entries.filter(entry => entry.kind === THREAD || !threads.has(entry.id))
+    .map(entry => ({ entry, archived: entry.status?.archived === true || entry.status?.familyArchived === true, outside: entry.kind !== THREAD, at: made.get(entry.id) ?? -1 }))
+    .sort((a, b) => a.archived - b.archived || a.outside - b.outside || b.at - a.at);
 }
 /**
  * 全空间可授出的会话，每条带上它的持有机 `memberId`：装了好友插件的，页面直接向那台要它本机的会话记录（空间目录里别台的会话不含子会话）；

@@ -2831,8 +2831,9 @@ test('a machine with more sessions than one 128 KiB module message can carry has
 
 // 一台上万个会话：清单不能一次全画，也不能按条目数的平方算（持有机名原来每条都把全部条目扫一遍，两万条要几秒）。
 test('a machine with twenty thousand sessions is drawn a page at a time, its total is said, the search covers those not drawn, and working out the items stays linear', async t => {
-  const many = Array.from({ length: 20_000 }, (_, i) => ({ id: `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', createdAt: new Date(i * 1000).toISOString(), spec: { title: `会话 ${i} 号` }, status: { archived: i % 2 === 1 } }));
-  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': many } });
+  // 条目照宿主给页面的样子（不带创建时间）：ID 与新旧无关，coda/thread@1 按 ID 列，coda/session@1 按创建先后列同样这些会话。
+  const made = Array.from({ length: 20_000 }, (_, i) => ({ id: `${String(i * 7919 % 20_000).padStart(8, '0')}-0000-4000-8000-000000000000`, owner: 'a', local: true, spec: { title: `会话 ${i} 号` }, status: { archived: i % 2 === 1 } }));
+  const { page, form } = await openForm(t, { directory: { 'coda/thread@1': made.toSorted((a, b) => (a.id < b.id ? -1 : 1)), 'coda/session@1': made.map(one => ({ ...one, status: { participants: [] } })) } });
   const picks = () => page.all(n => n.tag === 'button' && cls(n) === 'pick', form), more = () => page.all(n => n.tag === 'button' && n.textContent.startsWith('显示更多'), form)[0];
   assert.equal(picks().length, 50);
   assert.equal(page.all(n => cls(n) === 'pick-head', form)[0].textContent, 'A20000');
@@ -2858,6 +2859,16 @@ test('drawing the last page moves the focus from 显示更多 to the first item 
   more.focus(); more.fire('click');
   assert.equal(page.all(n => n.tag === 'button' && cls(n) === 'pick', form).length, 60);
   assert.equal(document.activeElement.attrs['data-focus-id'], 'pick:session:a:t-50');
+});
+
+test('drawing the last page skips what cannot be picked: the focus goes to its first item that can, or back to the nearest before it', async t => {
+  for (const [free, expected] of [[55, 'pick:exec:m-55'], [-1, 'pick:exec:m-49']]) {
+    const { page, form } = await openForm(t, { share: { 'grants.targets': () => Array.from({ length: 60 }, (_, i) => ({ id: `m-${i}`, name: `机器 ${i}`, os: 'linux', user: 'u', available: i < 50 || i === free })) } });
+    tabIn(page, form, '远程执行机器').fire('click');
+    const more = page.all(n => n.tag === 'button' && n.textContent.startsWith('显示更多'), form)[0];
+    more.focus(); more.fire('click');
+    assert.equal(document.activeElement.attrs['data-focus-id'], expected);
+  }
 });
 
 test('each kind is listed as it is read: with the sessions still on their way the Agent can be picked and lent, a kind that failed is said at once, and only the kinds not read yet say 正在读取', async t => {
