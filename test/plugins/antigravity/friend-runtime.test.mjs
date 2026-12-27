@@ -373,6 +373,41 @@ test('a discovery that times out before the runner reports anything asks Core to
     { installed: false, published: true, credentials: { state: 'error' }, catalog: { state: 'error', reason: unreachable } });
 });
 
+// A probe of an agy with one model, whose thinking levels after it is set are `levels`.
+const configured = levels => {
+  const configOptions = options => [
+    { id: 'model', category: 'model', type: 'select', currentValue: 'm', options: [{ value: 'm' }] },
+    { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'low', options },
+  ];
+  return answering({ initialize: { result: { agentCapabilities: {} } },
+    'session/new': { result: { sessionId: 's', configOptions: configOptions([{ value: 'low' }]) } },
+    'session/set_config_option': { result: { configOptions: configOptions(levels) } } });
+};
+
+for (const [name, levels] of [
+  ['a null choice', [{ value: 'low' }, null]],
+  ['a null choice in a group', [{ group: 'g', options: [{ value: 'low' }, null] }]],
+  ['a choice without a value', [{ value: 'low' }, { name: 'High' }]],
+  ['a choice whose name is not text', [{ value: 'low' }, { value: 'high', name: 1 }]],
+]) test(`a configuration with ${name} does not ask Core to probe again`, async t => {
+  const guest = configured(levels);
+  const { layer, contribute, spec } = await lender(t, async (_, run) => { run.onReadiness(loggedIn); await guest(run); });
+  assert.equal(await contribute([candidate(layer)]), undefined);
+  const { readiness, models } = await spec();
+  assert.deepEqual(readiness,
+    { installed: false, published: true, credentials: { state: 'ready' }, catalog: { state: 'error', reason: unreachable } });
+  assert.deepEqual(models, []);
+});
+
+test('grouped thinking levels are read as the choices of their groups', async t => {
+  const guest = configured([{ group: 'g', name: 'G', options: [{ value: 'low', name: 'Low' }, { value: 'high' }] }]);
+  const { layer, contribute, spec } = await lender(t, async (_, run) => { run.onReadiness(loggedIn); await guest(run); });
+  assert.equal(await contribute([candidate(layer)]), undefined);
+  const { readiness, models } = await spec();
+  assert.equal(readiness.catalog.state, 'ready');
+  assert.deepEqual(models.map(({ id, efforts }) => [id, efforts]), [['m', [{ id: 'low', name: 'Low' }, { id: 'high' }]]]);
+});
+
 test('a cancelled catalog probe does not ask Core to probe again', async t => {
   const started = Promise.withResolvers();
   const { layer, contribute } = await lender(t, async (_, run) => {
