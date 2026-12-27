@@ -259,7 +259,7 @@ export function received(friend, members, cache, ask, redraw) {
     if (pending) { loading = true; continue; }
     if (!Array.isArray(value?.services)) { incomplete = true; continue; }
     // 旧模块不说自己认哪几种接口，也不说漏了别的：没说全的当没读全，读到的照留。
-    if (value.truncated !== false || !MODEL_APIS.every(api => value.apis?.includes(api))) incomplete = true;
+    if (value.truncated !== false || !Array.isArray(value.apis) || !MODEL_APIS.every(api => value.apis.includes(api))) incomplete = true;
     for (const service of value.services) {
       const target = JSON.stringify([service.holder, service.api, service.id]);
       if (!services.has(target) || services.get(target).version < service.version) services.set(target, service);

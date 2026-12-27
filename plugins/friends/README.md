@@ -374,7 +374,7 @@ Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权�
 
 ### 分享模型
 
-空间里的模型服务能按引用分享给好友调用：机主在好友页逐人授权，正本在服务真正的持有机 A 上，由 A 的宿主原生授权。目标是四种原生接口（`openai-completions`、`openai-responses`、`anthropic-messages`、`openai-speech`，记录 ID 是服务 UUID；`openai-speech` 要持有机、网关与好友三方的宿主都是 API Level 107）的模型服务，持有机可以是空间里任一台。不做额度、结算，也不记账——授权了就能调，撤权对下一次请求生效；API Key 不出持有机。
+空间里的模型服务能按引用分享给好友调用：机主在好友页逐人授权，正本在服务真正的持有机 A 上，由 A 的宿主原生授权。目标是四种原生接口（`openai-completions`、`openai-responses`、`anthropic-messages`、`openai-speech`，记录 ID 是服务 UUID；`openai-speech` 要持有机、网关与好友三方的宿主都是 API Level 107；持有机签过语音授权后，撤销了也不要再退回 106 及以前，否则那台的整本授权簿加载失败、所有资源授权都不放行，升回 107 后恢复）的模型服务，持有机可以是空间里任一台。不做额度、结算，也不记账——授权了就能调，撤权对下一次请求生效；API Key 不出持有机。
 
 模型分享要 Coda API Level 80 起的宿主（本插件的 `engines.coda` 是 102）；持有机 A 也须是 Level 80 起的宿主。好友模型分享只有宿主原生一条路，本插件管理授出的授权，并只读展示收到的通知。
 

@@ -7281,7 +7281,7 @@ test('收到的模型：语音服务没有插件要勾，写明用 coda resource
 });
 
 test('收到的模型：接收电脑的旧好友模块不认语音、也不说漏了，算没读全：读到的照列，一条没有也不说没收到', async t => {
-  const old = services => ({ 'models.received': () => ({ services, truncated: false }) });
+  const old = (services, more = {}) => ({ 'models.received': () => ({ services, truncated: false, ...more }) });
   const some = await openPerson(t, { share: old([{ api: 'openai-responses', holder: 'rig', id: NATIVE, name: '测试', version: 1 }]) });
   tabIn(some.page, some.detail, 'TA 授给我').fire('click');
   assert.match(some.detail.textContent, /TA 授给我1[+]/);
@@ -7291,6 +7291,10 @@ test('收到的模型：接收电脑的旧好友模块不认语音、也不说�
   tabIn(none.page, none.detail, '模型').fire('click');
   assert.match(none.detail.textContent, /模型分享通知未读全/);
   assert.doesNotMatch(none.detail.textContent, /暂未收到模型分享通知/);
+  const odd = await openPerson(t, { share: old([], { apis: {} }) });
+  tabIn(odd.page, odd.detail, 'TA 授给我').fire('click');
+  tabIn(odd.page, odd.detail, '模型').fire('click');
+  assert.match(odd.detail.textContent, /模型分享通知未读全/, '不成样子的也按没读全，不中断绘制');
 });
 
 test('收到的模型：接收身份切换后，旧身份迟到的通知不能进入新详情', async t => {
