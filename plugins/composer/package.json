@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令与 Ultra",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "16.0.0",
+  "version": "16.1.0",
   "categories": [
     "工作流程"
   ],

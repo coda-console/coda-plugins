@@ -53,7 +53,10 @@ export function developmentContext(plan, snapshot, runId) {
     '成员返工后，如原工作树仍有旧提交，核实无额外改动后快进至已评审提交再核对。不得强制重置。'];
   if (plan.initial?.length) lines.push(`首次扫描已有改动或阻塞：${describe(plan.initial)}。`);
   const merged = members.filter(m => m.disposition === 'already-merged');
-  if (merged.length) lines.push(`开工前已合入且本次未改动：${describe(merged.map(m => m.mount))}。无需登记这些旧提交，不要回退工作树。`);
+  for (const [text, before] of [['开工前已合入且本次未改动', true], ['本交付已合并且没有新改动', false]]) {
+    const mounts = merged.filter(m => Boolean(plan.baseline?.some(b => b.mount === m.mount && !b.changed)) === before).map(m => m.mount);
+    if (mounts.length) lines.push(`${text}：${describe(mounts)}。无需登记这些旧提交，不要回退工作树。`);
+  }
   if (!supervised) lines.push('直接在本环境各目标目录实现并提交，再核对本次范围。不要在入口仓替其他仓交改动。');
   else lines.push('先核对要派块的目录，在各仓的监督开发「需求进行中」派块，沿用开工所选执行者和评审者。未指定评审时按项目规则配置异厂评审。已有环境提交走精确交接，无需重复开发。');
   const ready = [];
