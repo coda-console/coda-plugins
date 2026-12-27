@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import { access, constants, readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -148,6 +148,9 @@ export async function probe(pluginRoot, platform) {
     if (platform.startsWith('linux/')) {
       const { isProtected, ...setup } = await checkSetup(runner);
       Object.assign(result, setup);
+      // 会话直接用平台包里的 nocturne 时，运行器的预检不看它能不能执行。
+      if (!result.reasonCode && !isProtected && !await access(layer, constants.X_OK).then(() => true, () => false))
+        return { ...result, reasonCode: 'artifact-invalid', message: 'Nocturne 平台包里的程序不可执行，请重新安装插件' };
       // 期望在跑的缓存服务：程序是会话在用的那份，tag 认出它是哪一版制品。
       if (!result.reasonCode && servesCache(artifact.version))
         result.cacheServer = { command: isProtected ? '/usr/lib/coda/nocturne/nocturne' : layer, tag: artifact.manifestSha256 };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -384,6 +384,18 @@ test('缓存服务：linux 2.8.0 就绪即拉起，两种重新检查都留用�
   await f.call(sandbox);
   await f.call(resource, act);
   assert.deepEqual(fake.calls, [got, spawned(f), got, got]);
+});
+
+test('Linux 平台包里的 nocturne 不可执行：会话要用它时报制品无效，用受保护目录时不影响', async t => {
+  for (const [isProtected, state, reason, calls] of [[false, 'unavailable', 'artifact-invalid', 1], [true, 'ready', undefined, 2]]) {
+    const f = fixture(t, { ...serving, init: initCheck([optional], undefined, isProtected) });
+    const fake = processes(f);
+    chmodSync(join(f.dir, 'nocturne'), 0o644);
+    await f.start();
+    const { status } = await f.sandbox();
+    assert.deepEqual([status.state, status.reasonCode], [state, reason]);
+    assert.equal(fake.calls.length, calls);
+  }
 });
 
 test('缓存服务：会话用受保护目录里的制品时，也从那里起', async t => {
