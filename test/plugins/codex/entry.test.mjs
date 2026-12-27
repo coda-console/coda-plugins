@@ -78,6 +78,23 @@ for (const opened of ['session/load', 'session/resume']) test(`a stop of a comma
   assert.deepEqual([refused.agent, refused.coda[0].error.code], [[], -32602]);
 });
 
+for (const method of ['session/load', 'session/resume']) test(`a session that did not open by ${method} leaves the stops with the one still open; one that did takes them`, () => {
+  const waits = new CodexWaits();
+  const open = (id, sessionId, answer) => {
+    waits.fromCoda({ jsonrpc: '2.0', id, method, params: { sessionId, cwd: '/', mcpServers: [] } });
+    waits.fromAgent({ jsonrpc: '2.0', id, ...answer });
+  };
+  const stopped = (id, sessionId) => {
+    waits.fromAgent(update(sessionId, { sessionUpdate: 'async_task_spawned', asyncTaskId: id, name: 'sleep', taskType: 'shell', showInTranscript: false, canStop: true }));
+    return waits.fromCoda({ jsonrpc: '2.0', id: `stop-${id}`, method: '_coda/wait/stop', params: { sessionId, waitId: id } }).agent[0].params.sessionId;
+  };
+  open(1, 'a', { result: {} });
+  open(2, 'b', { error: { code: -32603, message: 'no rollout found' } });
+  assert.equal(stopped('cmd-1', 'a'), 'a');
+  open(3, 'b', { result: {} });
+  assert.equal(stopped('cmd-2', 'b'), 'b');
+});
+
 test('a consumer of the space\'s hosting refuses a Codex program of its own (`CODEX_PATH`), runs nothing and says why', t => {
   const dir = mkdtempSync(join(tmpdir(), 'coda-codex-entry-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

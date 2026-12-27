@@ -96,7 +96,12 @@ export class CodexWaits {
       message = { ...message, params: instructions ? { ...params, _meta: { ...meta, [INSTRUCTIONS]: instructions } } : params };
     }
     if (message.method === 'session/new') this.asked.set(message.id, 'session');
-    else if (['session/load', 'session/resume'].includes(message.method) && string(message.params?.sessionId)) this.root = message.params.sessionId;
+    else if (['session/load', 'session/resume'].includes(message.method) && string(message.params?.sessionId)) {
+      // It is the root once it has opened (`answer`): one that did not leaves the session open before it as it was. The first a process
+      // opens replaces none.
+      this.asked.set(message.id, { opens: message.params.sessionId });
+      this.root ??= message.params.sessionId;
+    }
     else if (message.method === 'session/prompt') this.asked.set(message.id, { prompt: message.params.sessionId });
     return { agent: [message], coda: [] };
   }
@@ -227,6 +232,7 @@ export class CodexWaits {
     if (!asked) return message;
     this.asked.delete(message.id);
     if (asked === 'stop') return { jsonrpc: '2.0', id: message.id, ...('error' in message ? { error: message.error } : { result: {} }) };
+    if (asked.opens && !message.error) this.root = asked.opens;
     if (!record(message.result)) return message;
     if (asked === 'session' && string(message.result.sessionId)) this.root = message.result.sessionId;
     if (asked !== 'initialize') return message;
