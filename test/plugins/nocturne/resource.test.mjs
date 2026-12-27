@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ const digest = data => createHash('sha256').update(data).digest('hex');
 const write = (file, value) => writeFileSync(file, JSON.stringify(value));
 const act = { action: 'recheck', args: {} };
 
-const initCheck = (setupRequirements, reasonCode) => ({ schema: 'nocturne-lend-init-check@1', setupRequirements, reasonCode });
+const initCheck = (setupRequirements, reasonCode, isProtected) => ({ schema: 'nocturne-lend-init-check@1', setupRequirements, reasonCode, protected: isProtected });
 const optional = { item: 'hidepid', state: 'missing' };
 const complete = initCheck([{ item: 'dedicated-uid', state: 'present' }, optional]);
 
@@ -37,7 +37,6 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
   const checkFile = join(temp, 'init.json');
   write(checkFile, init);
   const root = join(temp, 'plugin'), dir = join(root, 'node_modules', name), log = join(temp, 'calls');
-  const protectedRoot = join(temp, 'protected');
   mkdirSync(dir, { recursive: true });
   write(join(root, 'package.json'), { name: '@coda-console/nocturne' });
   write(join(dir, 'package.json'), { name, version: packageVersion });
@@ -48,18 +47,13 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
       "version --json") printf '%s\\n' '${JSON.stringify(output)}' ;;
       *) exit 1 ;;
     esac`;
-    // 平台包和受保护目录里是同一份程序，按所在目录分清调用的是哪一份。
-    const data = `#!/bin/sh\ncase "$0" in "${protectedRoot}"/*) echo "protected/${name} $*";; *) echo "${name} $*";; esac >> "${log}"\n${body}\n`;
+    const data = `#!/bin/sh\necho "${name} $*" >> "${log}"\n${body}\n`;
     writeFileSync(join(dir, name), data, { mode: 0o755 });
     return { name, path: name, size: Buffer.byteLength(data), sha256: digest(data) };
   });
   const manifest = { schema: 'nocturne-release@1', artifacts: files, harnesses: { antigravity: true, claude: false } };
   release?.(manifest);
   write(join(dir, 'manifest.json'), manifest);
-  // cpSync 新建目录按 umask，可能组可写。
-  cpSync(dir, protectedRoot, { recursive: true });
-  chmodSync(protectedRoot, 0o755);
-  chmodSync(join(protectedRoot, 'manifest.json'), 0o644);
   const item = { package: name, version: packageVersion, manifestSha256: digest(readFileSync(join(dir, 'manifest.json'))) };
   write(join(root, 'artifacts.json'), { schema: 'nocturne-artifacts@1', platforms: unsupported ? {} : { [platform]: item } });
   const host = createMockCoda({ plugin: { id: 'nocturne', path: root }, protocols: [sandbox, resource] });
@@ -71,10 +65,10 @@ function fixture(t, { platform = darwin, version, command, release, init = compl
     return entries[0];
   };
   return {
-    host, root, dir, log, temp, item, checkFile, protectedRoot,
+    host, root, dir, log, temp, item, checkFile,
     start: async () => {
       const plugin = await load(platform);
-      await plugin.activate(host.coda, { protectedRoot });
+      await plugin.activate(host.coda);
     },
     sandbox: () => get(sandbox.name), resource: () => get(resource.name),
     async call(protocol, input, caller) {
@@ -141,7 +135,7 @@ test('Linux 初始化冲突报 needs-setup，处理后复检即就绪', async t 
   assert.deepEqual(card.buttons, [{ label: '重新检查', action: 'recheck' }]);
   assert.match(card.values[0].label, /hidepid.*可选/);
   assert.deepEqual(card.values.slice(0, -1).map(row => row.value), ['缺失', '缺失', '冲突', '已就绪', '已就绪', '已就绪']);
-  assert.match(card.values.at(-1).value, /本机管理员.*sudo nocturne-lend init.*重新检查/);
+  assert.match(card.values.at(-1).value, /其他冲突.*管理员先处理/);
 
   write(f.checkFile, complete);
   const result = await f.call(sandbox);
@@ -150,7 +144,7 @@ test('Linux 初始化冲突报 needs-setup，处理后复检即就绪', async t 
     enabled: true, state: 'ready', checkedAt: result.checkedAt, setupRequirements: complete.setupRequirements,
   });
   assert.equal((await f.resource()).spec.resources[1].values.length, 2);
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nprotected/nocturne-lend init --check --json\n'.repeat(2));
+  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\nnocturne-lend init --check --json\n'.repeat(2));
 });
 
 test('Linux 必需项冲突优先于缺失，hidepid 冲突不阻塞', async t => {
@@ -194,6 +188,7 @@ for (const [label, options, expected = 'probe-failed'] of [
   ['非法 JSON', { initCommand: 'echo private-detail' }],
   ['错误 schema', { init: { ...complete, schema: 'other' } }],
   ['空列表', { init: initCheck([]) }],
+  ['protected 不是布尔值', { init: initCheck([optional], undefined, 'yes') }],
   ['非数组', { init: initCheck(optional) }],
   ['重复项', { init: initCheck([optional, optional]) }],
   ['未知项', { init: initCheck([{ ...optional, item: 'other' }]) }],
@@ -242,35 +237,19 @@ for (const [label, options, reason = 'probe-failed'] of [
   assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
 });
 
-const swap = path => { renameSync(path, path + '.real'); symlinkSync(path + '.real', path); };
-const inside = (name, change) => f => change(join(f.protectedRoot, name));
-const missing = ['needs-setup', 'sandbox-unavailable', /尚未在 \/usr\/lib\/coda\/nocturne 安装/];
-const outdated = ['needs-setup', 'sandbox-unavailable', /版本与当前插件不一致/];
-const unsafe = ['unavailable', 'artifact-invalid', /权限或类型无效/];
-const corrupt = ['unavailable', 'artifact-invalid', /制品校验失败/];
-for (const [label, change, [state, reasonCode, message]] of [
-  ['目录缺失', inside('', path => rmSync(path, { recursive: true })), missing],
-  ...['manifest.json', 'nocturne', 'nocturne-lend'].map(name => [`缺少 ${name}`, inside(name, path => rmSync(path)), missing]),
-  ['清单是旧版', inside('manifest.json', path => writeFileSync(path, ' ', { flag: 'a' })), outdated],
-  ['目录是符号链接', inside('', swap), unsafe],
-  ...['manifest.json', 'nocturne', 'nocturne-lend'].map(name => [`${name} 是符号链接`, inside(name, swap), unsafe]),
-  ['目录位置是普通文件', inside('', path => { rmSync(path, { recursive: true }); writeFileSync(path, ''); }), unsafe],
-  ['清单位置是目录', inside('manifest.json', path => { rmSync(path); mkdirSync(path); }), unsafe],
-  ['目录组可写', inside('', path => chmodSync(path, 0o775)), unsafe],
-  ['清单其他用户可写', inside('manifest.json', path => chmodSync(path, 0o646)), unsafe],
-  ['nocturne-lend 组可写', inside('nocturne-lend', path => chmodSync(path, 0o775)), unsafe],
-  ['nocturne 不可执行', inside('nocturne', path => chmodSync(path, 0o644)), unsafe],
-  ...['nocturne', 'nocturne-lend'].map(name => [`${name} 大小被改`, inside(name, path => writeFileSync(path, '\n', { flag: 'a' })), corrupt]),
-  ['nocturne-lend 等长篡改', inside('nocturne-lend', path => writeFileSync(path, readFileSync(path, 'utf8').replace('exit 1', 'exit 0'))), corrupt],
-]) test(`Linux 受保护目录${label}：不执行其中程序`, async t => {
+test('Linux 受保护目录里的制品由运行器核对：缺失、旧版等机主安装，损坏时说明何时要管理员先处理', async t => {
   const f = fixture(t, { platform: linux });
-  change(f);
   await f.start();
-  const { spec, status } = await f.sandbox();
-  assert.deepEqual([status.enabled, status.state, status.reasonCode], [true, state, reasonCode]);
-  assert.match(status.message, message);
-  assert.equal(spec.artifact.manifestSha256, f.item.manifestSha256);
-  assert.equal(readFileSync(f.log, 'utf8'), 'nocturne-lend version --json\n');
+  for (const [state, reason, message, guide] of [
+    ['missing', 'artifact-missing', /安装或更新/, /^请机主.*系统初始化.*确认/], ['conflict', 'artifact-invalid', /归属、权限不对/, /上级目录.*管理员先处理.*机主确认/],
+  ]) {
+    write(f.checkFile, initCheck([{ item: 'apparmor-profile', state }], reason, true));
+    const status = await f.call(sandbox);
+    assert.deepEqual([status.enabled, status.state, status.reasonCode], [true, 'needs-setup', reason]);
+    assert.match(status.message, message);
+    assert.match((await f.resource()).spec.resources[1].values.at(-1).value, guide);
+  }
+  assert.equal((await f.sandbox()).spec.artifact.manifestSha256, f.item.manifestSha256);
 });
 
 test('两种重新检查都重新探测并同步更新资源页', async t => {
@@ -397,7 +376,7 @@ function processes(f) {
 
 const serving = { platform: linux, artifactVersion: '2.8.0' };
 const got = ['get', 'cache-serve'];
-const spawned = f => ['spawn', join(f.protectedRoot, 'nocturne'), ['cache', 'serve'], { name: 'cache-serve', tag: f.item.manifestSha256 }];
+const spawned = (f, command = join(realpathSync(f.dir), 'nocturne')) => ['spawn', command, ['cache', 'serve'], { name: 'cache-serve', tag: f.item.manifestSha256 }];
 
 test('缓存服务：linux 2.8.0 就绪即拉起，两种重新检查都留用同一份', async t => {
   const f = fixture(t, serving);
@@ -408,6 +387,25 @@ test('缓存服务：linux 2.8.0 就绪即拉起，两种重新检查都留用�
   await f.call(sandbox);
   await f.call(resource, act);
   assert.deepEqual(fake.calls, [got, spawned(f), got, got]);
+});
+
+test('Linux 平台包里的 nocturne 不可执行：会话要用它时报制品无效，用受保护目录时不影响', async t => {
+  for (const [isProtected, state, reason, calls] of [[false, 'unavailable', 'artifact-invalid', 1], [true, 'ready', undefined, 2]]) {
+    const f = fixture(t, { ...serving, init: initCheck([optional], undefined, isProtected) });
+    const fake = processes(f);
+    chmodSync(join(f.dir, 'nocturne'), 0o644);
+    await f.start();
+    const { status } = await f.sandbox();
+    assert.deepEqual([status.state, status.reasonCode], [state, reason]);
+    assert.equal(fake.calls.length, calls);
+  }
+});
+
+test('缓存服务：会话用受保护目录里的制品时，也从那里起', async t => {
+  const f = fixture(t, { ...serving, init: initCheck([{ item: 'apparmor-profile', state: 'present' }], undefined, true) });
+  const fake = processes(f);
+  await f.start();
+  assert.deepEqual(fake.calls, [got, spawned(f, '/usr/lib/coda/nocturne/nocturne')]);
 });
 
 test('缓存服务：标记不同先停后起', async t => {
@@ -422,11 +420,10 @@ test('缓存服务：变成不可用时只停，恢复后再起', async t => {
   const f = fixture(t, serving);
   const fake = processes(f);
   await f.start();
-  const manifest = join(f.protectedRoot, 'manifest.json'), current = readFileSync(manifest);
-  writeFileSync(manifest, ' ', { flag: 'a' });
+  write(f.checkFile, initCheck([{ item: 'apparmor-profile', state: 'missing' }], 'artifact-missing', true));
   assert.equal((await f.call(sandbox)).state, 'needs-setup');
   await f.call(sandbox);
-  writeFileSync(manifest, current);
+  write(f.checkFile, complete);
   assert.equal((await f.call(sandbox)).state, 'ready');
   assert.deepEqual(fake.calls, [got, spawned(f), got, ['stop', f.item.manifestSha256], got, got, spawned(f)]);
 });

@@ -17,7 +17,7 @@ async function reconcileCache(coda, desired) {
   }
 }
 
-export async function activate(coda, options) {
+export async function activate(coda) {
   let queue = Promise.resolve(), owner;
   async function publish(result) {
     const { artifact, version, features = [], needsSetup, setupRequirements, reasonCode, message } = result;
@@ -37,7 +37,7 @@ export async function activate(coda, options) {
     return status;
   }
   async function check() {
-    const result = await probe(coda.plugin.path, platform, options);
+    const result = await probe(coda.plugin.path, platform);
     const status = await publish({ ...result, checkedAt: new Date().toISOString() });
     await reconcileCache(coda, result.cacheServer);
     return status;

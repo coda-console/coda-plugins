@@ -42,7 +42,9 @@ export function resourceSpec({ artifact, version, features = [], harnesses }, st
       label: setupLabels[item], value: setupStates[state],
     }));
     if (status.state === 'needs-setup')
-      rows.push({ value: '请本机管理员执行 sudo nocturne-lend init 后重新检查' });
+      rows.push({ value: status.setupRequirements?.some(({ item, state }) => item !== 'hidepid' && state === 'conflict')
+        ? '/usr/lib/coda/nocturne 或上级目录不归 root、是符号链接、别人可改，或有其他冲突时，管理员先处理；只是内容损坏，机主确认系统初始化即可'
+        : '请机主在这台机器的「系统初始化」里确认，Coda 会安装并配置好' });
     resources.push({ name: '系统初始化', values: rows, buttons });
   }
   return { type: 'nocturne', title: 'Nocturne', resources };
