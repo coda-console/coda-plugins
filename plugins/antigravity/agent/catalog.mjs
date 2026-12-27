@@ -58,12 +58,16 @@ export const modelOption = options => Array.isArray(options)
 // What a list of options offers, without what is chosen: compared with the catalog's for the same model.
 const shape = configOptions => JSON.stringify(configOptions.map(option => [option?.id, option?.category, option?.type, values(option)]));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-// What is wrong with a list of options agy gave, or null: each select's current value is one of its own values.
+// What is wrong with a list of options agy gave, or null: each choice of a select has a text value (and name, where it has
+// one), and its current value is one of them.
+const isChoice = choice => typeof choice?.value === 'string' && (choice.name == null || typeof choice.name === 'string');
 function optionsProblem(configOptions) {
   if (!Array.isArray(configOptions) || !configOptions.length) return '没有配置项';
   for (const option of configOptions) {
     if (typeof option?.id !== 'string') return '配置项没有 id';
-    if (option.type === 'select' && !values(option).includes(option.currentValue)) return `配置项 ${option.id} 的当前值 ${option.currentValue} 不在它的选项里`;
+    if (option.type !== 'select') continue;
+    if (!choices(option).every(isChoice)) return `配置项 ${option.id} 有无效的选项`;
+    if (!values(option).includes(option.currentValue)) return `配置项 ${option.id} 的当前值 ${option.currentValue} 不在它的选项里`;
   }
   return null;
 }

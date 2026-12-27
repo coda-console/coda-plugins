@@ -11,7 +11,7 @@ import plugin from './package.json' with { type: 'json' };
 import { registerRuntime } from './isolated-runtime.mjs';
 import { antigravityAdapter } from './agent/lend-adapter.mjs';
 import { selectLayer, runLend } from './agent/lend.mjs';
-import { choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
+import { CatalogError, choices, LIMITS, modelOption, readCatalog } from './agent/catalog.mjs';
 import { readLogin as readCredential, rpc, supported } from './agent/sealed-runtime.mjs';
 export { readLogin, signIn } from './agent/sealed-runtime.mjs';
 
@@ -117,7 +117,7 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
   const directory = await mkdtemp(join(root, 'catalog-probe-'));
   const input = new PassThrough(), output = new PassThrough();
   const frames = readFrames(Readable.toWeb(output), { maxBytes: MAX_BYTES });
-  let status, agentCapabilities, callId = 0;
+  let status, outcome, agentCapabilities, failure, callId = 0;
   const done = launch(antigravityAdapter({ source, catalog: true }), { directory, located, input, output, signal,
     onReadiness: value => { status = value; }, onLog: log => console.error(log.message) }).finally(() => output.end());
   try {
@@ -129,7 +129,7 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
         signal.throwIfAborted();
         if (frame.done) throw new Error('Antigravity 目录探测提前结束');
         if (frame.value.id !== id || frame.value.method) continue;
-        if (frame.value.error) throw new Error(frame.value.error.message);
+        if (frame.value.error) throw Object.assign(new Error(frame.value.error.message), { data: frame.value.error.data });
         if (method === 'initialize') agentCapabilities = frame.value.result.agentCapabilities;
         return frame.value.result;
       }
@@ -142,15 +142,22 @@ async function discoverCatalog(root, source, located, launch, cancellation) {
       return { ...named(choice), efforts: choices(effort).map(named) };
     });
     return { models, defaultModel: model.currentValue, agentCapabilities, credentials: status.credentials.state, installed: true };
-  } catch {
-    return { models: [], failed: true, agentCapabilities, installed: false,
-      credentials: status?.credentials.state, reason: status?.catalog.reason ?? '出借机 Antigravity 模型目录探测失败' };
+  } catch (error) {
+    failure = error;
   } finally {
     stop.abort();
     try { await frames.return(); }
-    finally { await done; }
+    finally { outcome = await done; }
     await rm(directory, { recursive: true, force: true });
   }
+  // Judged only once the runner has ended: the readiness of a refused start can follow the ACP error it answers with.
+  // A refused start and a configuration agy answers stay as they are; any other failure may pass. Only a refusal has a
+  // `reason` in `data.nocturne`: the runner answers so too when a guest that started ends midway. A signal that ends a runner
+  // which refused nothing is no refusal, though runLend reports one for it.
+  const killed = !!(outcome?.signal && outcome.unreported);
+  const retry = (status?.installed !== false || killed) && !failure.data?.nocturne?.reason && !(failure instanceof CatalogError) && !cancellation.aborted;
+  return { models: [], failed: true, agentCapabilities, installed: false, ...retry && { retry },
+    credentials: status?.credentials.state, reason: status?.catalog.reason ?? '出借机 Antigravity 模型目录探测失败' };
 }
 
 // The shared host has no CODA_TOOLS. Coda gives the binding to processes it starts for this plugin.

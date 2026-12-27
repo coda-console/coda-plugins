@@ -184,6 +184,8 @@ export async function registerRuntime(coda, { agent, title, discoverCatalog, rec
     if (signal.aborted) return;
     if (!result.failed && result.models.length) previous = result;
     if (!await refresh(result, result.failed)) retryLogin();
+    // Core asks for another probe, with backoff, only when told to.
+    if (!signal.aborted && result?.retry === true) return { retry: true };
   });
   const watcher = recheckLogin && await coda.watch('coda/resource@1', ({ entry }) => {
     if (entry.plugin === coda.plugin.id) checkLogin();
