@@ -7,7 +7,7 @@ import { MODEL_APIS, received, targets } from '../../../plugins/friends/lib/mode
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const HOLDER = '9f0c0a9e-6d0b-4a4c-9a36-0c4b8ae7e0d1', A = '3b8e1c52-1f0a-4f6e-9d7c-2a5b8c9d0e1f', B = '7d2a4c1e-0b3f-4a5d-8e6c-1f2a3b4c5d6e';
 const C = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f', D = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
-const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages';
+const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages', SPEECH = 'openai-speech';
 
 test('清单：没有 friends/model-share@1 协议、实现与好友流，没有保留种类 friends/model-use-notice，不读 model-router/source@1；宿主须 Level 89', () => {
   const text = JSON.stringify(manifest);
@@ -17,15 +17,15 @@ test('清单：没有 friends/model-share@1 协议、实现与好友流，没有
   assert.equal(manifest.engines.coda, 102);
 });
 
-test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic 三种接口，持有机记为 holder，不带地址与 Key', async () => {
+test('可分享的原生模型服务（targets）：只留 Chat、Responses、Anthropic、Speech 四种接口，持有机记为 holder，不带地址与 Key', async () => {
   const leaf = (kind, id, owner, more = {}) => ({ kind, id, name: `models/s-${id.slice(0, 4)}`, owner, location: 'Mac Studio', ref: 'magpie/x', title: `服务 ${kind}`,
     url: 'http://127.0.0.1:9/v1', path: '/v1', stamp: 's', local: false, offline: false, heardAt: 1, ...more });
   const coda = { modelServices: { listPhysical: async () => [leaf(CHAT, C, HOLDER), leaf(RESPONSES, A, HOLDER, { offline: true }), leaf(ANTHROPIC, B, HOLDER, { local: true }),
-    leaf('gemini-generate', D, HOLDER)] } };
+    leaf(SPEECH, D, HOLDER), leaf('gemini-generate', D, HOLDER)] } };
   const listed = await targets(coda);
-  assert.deepEqual(MODEL_APIS, [CHAT, RESPONSES, ANTHROPIC]);
+  assert.deepEqual(MODEL_APIS, [CHAT, RESPONSES, ANTHROPIC, SPEECH]);
   assert.deepEqual(listed.map(one => [one.kind, one.id, one.holder, one.offline, one.local]),
-    [[CHAT, C, HOLDER, false, false], [RESPONSES, A, HOLDER, true, false], [ANTHROPIC, B, HOLDER, false, true]]);
+    [[CHAT, C, HOLDER, false, false], [RESPONSES, A, HOLDER, true, false], [ANTHROPIC, B, HOLDER, false, true], [SPEECH, D, HOLDER, false, false]]);
   assert.deepEqual(Object.keys(listed[0]).sort(), ['holder', 'id', 'kind', 'local', 'location', 'name', 'offline', 'ref', 'title']);
   assert.ok(!JSON.stringify(listed).includes('127.0.0.1'), '不带地址');
 });
@@ -47,7 +47,7 @@ test('只读投影核对好友、单一受众、通知版本和目标，不透�
       { ...row, body: { ...body, api: RESPONSES } }, { ...row, body: { ...body, scope: 'bad' } }], truncated: true };
   } };
   assert.deepEqual(await received(coda, gateway, { author, recipient }), {
-    services: [{ api: CHAT, id: B, holder: HOLDER, version: 7, name: 'Huihui' }], truncated: true,
+    services: [{ api: CHAT, id: B, holder: HOLDER, version: 7, name: 'Huihui' }], truncated: true, apis: MODEL_APIS,
   });
   await assert.rejects(received(coda, gateway, { author, recipient: author }), /身份/);
   status.friends[0].certified = false;

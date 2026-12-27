@@ -1118,7 +1118,7 @@ const TYPES = ['session', 'agent', 'exec', 'model'];
 function receivedModelRow(service) {
   const plugin = { 'openai-completions': 'OpenCode', 'openai-responses': 'Codex', 'anthropic-messages': 'Claude' }[service.api];
   return shareRow({ name: `好友 · ${service.name}`.slice(0, 80), sub: models.apiText(service.api), badge: ['已收到通知', 'pending'],
-    scope: h('span', { class: 'g-sub' }, `在「设置 › 插件 › ${plugin} › 模型服务」中勾选此服务。能否调用以实际请求为准。`) });
+    scope: h('span', { class: 'g-sub' }, `${plugin ? `在「设置 › 插件 › ${plugin} › 模型服务」中勾选此服务` : models.SPEECH_USE}。能否调用以实际请求为准。`) });
 }
 const GROUP_TITLE = { out: { session: '授给 TA 的会话', agent: '借给 TA 的 Agent', exec: '授给 TA 的远程执行机器', model: '分享给 TA 的模型' },
   in: { session: '分享给我的会话', agent: '借入的 Agent', exec: 'TA 授给我的远程执行机器', model: 'TA 分享给我的模型' } };

@@ -275,5 +275,5 @@ test('好友详情只读本机收到的模型通知，沿用 Accord 翻页，不
   await replied(page, 'read');
   const first = { author, kind, limit: 200, includeAudience: true };
   assert.deepEqual(inputs, [first, { ...first, cursor: 'second' }]);
-  assert.deepEqual(page.got[0].value, { services: [{ api, holder: 'rig', id, version: 5, name: '测试服务' }], truncated: false });
+  assert.deepEqual(page.got[0].value, { services: [{ api, holder: 'rig', id, version: 5, name: '测试服务' }], truncated: false, apis: ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech'] });
 });

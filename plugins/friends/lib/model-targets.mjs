@@ -1,9 +1,9 @@
 // 可分享的原生模型服务与收到的通知。好友模型分享只走宿主原生一条路：授权正本在持有机的 coda/resource-grant@1，
 // 签发、改范围、撤销由好友页直调持有机；发现通知（coda/model-use-notice v3）、接收端挂出 models/f-…、网关入站都由宿主原生处理，这里不参与。
-export const MODEL_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+export const MODEL_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech'];
 
 /**
- * 空间里三种接口的模型服务（coda.modelServices.listPhysical()），只给显示与定位：`holder` 是持有机 ID，不给地址（url、path）与 Key。
+ * 空间里这几种接口的模型服务（coda.modelServices.listPhysical()），只给显示与定位：`holder` 是持有机 ID，不给地址（url、path）与 Key。
  */
 export async function targets(coda) {
   return (await coda.modelServices.listPhysical()).filter(one => MODEL_APIS.includes(one.kind))
@@ -14,7 +14,8 @@ const NOTICE = 'coda/model-use-notice';
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
 const text = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
 
-// 只投影宿主已经收到的 v3 通知。没有型号清单，也不据此判断服务是否已经挂出、授权是否仍然有效。
+// 只投影宿主已经收到的 v3 通知；`apis` 说这个版本认哪几种接口，别的接口的通知不在 `services` 里，页面据此知道读没读全。
+// 没有型号清单，也不据此判断服务是否已经挂出、授权是否仍然有效。
 export async function received(coda, gateway, { author, recipient }) {
   const me = await coda.get({ kind: 'coda/accord@1', id: 'local' });
   const cert = me?.status?.certificate;
@@ -34,5 +35,5 @@ export async function received(coda, gateway, { author, recipient }) {
     if (Object.keys(body).some(k => !['v', 'capability', 'api', 'grantId', 'target', 'displayName', 'scope'].includes(k)) || Object.keys(target).length !== 3) continue;
     services.push({ api: body.api, holder: target.holder, id: target.id, name: body.displayName, version });
   }
-  return { services, truncated };
+  return { services, truncated, apis: MODEL_APIS };
 }

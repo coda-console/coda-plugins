@@ -18,8 +18,10 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 严格多机的 window.coda：写操作与给模块的消息不指明 machine 就直接拒绝；记下每次发往哪台。读只有一个不带 machine 的目录 watch（friends/machine@1）与一次 coda/machine@1 的 list（谁离线）；
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
+// 现行好友模块认的模型接口（models.received 的 apis）；更早的不带这一项。
+const RECEIVED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech'];
 const SHARE = { 'grants.list': () => ({ grants: [], idempotentRequests: true }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [], 'agents.list': () => ({ grants: [] }), 'agents.targets': () => [],
-  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'models.targets': () => [], 'models.received': () => ({ services: [], truncated: false }),
+  'borrowed.list': () => ({ targets: [] }), 'sessions.list': () => ({ granted: [], received: [] }), 'models.targets': () => [], 'models.received': () => ({ services: [], truncated: false, apis: RECEIVED_APIS }),
   'sessions.announce': msg => ({ grantId: msg.grantId, state: 'announced' }), 'sessions.unannounce': msg => ({ grantId: msg.grantId, state: 'absent' }) };
 // 跨机会话授权的正本：各台的 coda/resource-grant@1（记录 ID 是那台的机器 ID）。页面按记录寻址，写要带调用 id（就是 requestId）；
 // `grants(target, op, input)` 换成自己的答复，默认 list 答空、lookup-request 查无；按授权号的 get 从那台的 list 里找，找不到就给那台调用最近答出的那一份。
@@ -4552,8 +4554,8 @@ test('the gateway A that announced a grant is offline when its revoke is sent an
 
 // ---- 同一轮刷新每台持有机只读一次授权簿：详情这一轮已读的，首页用它那一份 ----
 const OTHER_PERSON = { node: 'n3', author: OTHER, bound: true, certified: true, machine: `ed25519:${'4b'.repeat(32)}`, peerNode: 'other' };
-// 只数会话授权的读：模型授权按三种接口各读一次，不算在内。
-const MODEL_GRANT_KINDS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
+// 只数会话授权的读：模型授权按各接口各读一次，不算在内。
+const MODEL_GRANT_KINDS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech'];
 const listsOn = (log, id) => log.queries.filter(q => q.target.kind === RG && q.target.id === id && q.op === 'list' && !MODEL_GRANT_KINDS.includes(q.params?.resource?.kind)).length;
 test('with another friend\'s detail open, holder C coming back online is read once: the detail\'s read feeds the list too, so a second read that would fail never pushes out TA, who still shows up as 无好友连接', async t => {
   const offline = ['c'];
@@ -7236,7 +7238,7 @@ test('收到的模型：两台收到同一服务只计一次，显示最新名�
   const service = { api: 'openai-completions', holder: 'rig', id: NATIVE };
   const { page, log, detail } = await openPerson(t, { share: { 'models.received': (msg, machine) => {
     assert.equal(msg.author, FRIEND);
-    return { services: [{ ...service, version: machine === 'a' ? 2 : 1, name: machine === 'a' ? 'Huihui' : '旧名' }], truncated: false };
+    return { services: [{ ...service, version: machine === 'a' ? 2 : 1, name: machine === 'a' ? 'Huihui' : '旧名' }], truncated: false, apis: RECEIVED_APIS };
   } } });
   tabIn(page, detail, 'TA 授给我').fire('click');
   assert.equal(tabIn(page, detail, 'TA 授给我').textContent, 'TA 授给我1');
@@ -7262,17 +7264,43 @@ test('收到的模型：读失败或截断时不把未知显示成零', async t 
 
 test('收到的模型：一台离线时保留另一台的通知，部分计数与完整计数有别', async t => {
   const { page, detail } = await openPerson(t, { offline: ['b'], share: {
-    'models.received': () => ({ services: [{ api: 'openai-responses', holder: 'rig', id: NATIVE, name: '测试', version: 1 }], truncated: false }),
+    'models.received': () => ({ services: [{ api: 'openai-responses', holder: 'rig', id: NATIVE, name: '测试', version: 1 }], truncated: false, apis: RECEIVED_APIS }),
   } });
   tabIn(page, detail, 'TA 授给我').fire('click');
   assert.match(detail.textContent, /TA 授给我1[+]/);
   assert.match(detail.textContent, /OpenAI Responses.*Codex.*模型分享通知未读全/);
 });
 
+test('收到的模型：语音服务没有插件要勾，写明用 coda resources 查地址', async t => {
+  const { page, detail } = await openPerson(t, { share: {
+    'models.received': () => ({ services: [{ api: 'openai-speech', holder: 'rig', id: NATIVE, name: 'Breeze TTS', version: 1 }], truncated: false, apis: RECEIVED_APIS }),
+  } });
+  tabIn(page, detail, 'TA 授给我').fire('click');
+  assert.match(detail.textContent, /好友 · Breeze TTS.*OpenAI Speech.*用本机 Agent 的普通会话.*coda resources list openai-speech/);
+  assert.doesNotMatch(detail.textContent, /undefined/);
+});
+
+test('收到的模型：接收电脑的旧好友模块不认语音、也不说漏了，算没读全：读到的照列，一条没有也不说没收到', async t => {
+  const old = (services, more = {}) => ({ 'models.received': () => ({ services, truncated: false, ...more }) });
+  const some = await openPerson(t, { share: old([{ api: 'openai-responses', holder: 'rig', id: NATIVE, name: '测试', version: 1 }]) });
+  tabIn(some.page, some.detail, 'TA 授给我').fire('click');
+  assert.match(some.detail.textContent, /TA 授给我1[+]/);
+  assert.match(some.detail.textContent, /好友 · 测试.*模型分享通知未读全/);
+  const none = await openPerson(t, { share: old([]) });
+  tabIn(none.page, none.detail, 'TA 授给我').fire('click');
+  tabIn(none.page, none.detail, '模型').fire('click');
+  assert.match(none.detail.textContent, /模型分享通知未读全/);
+  assert.doesNotMatch(none.detail.textContent, /暂未收到模型分享通知/);
+  const odd = await openPerson(t, { share: old([], { apis: {} }) });
+  tabIn(odd.page, odd.detail, 'TA 授给我').fire('click');
+  tabIn(odd.page, odd.detail, '模型').fire('click');
+  assert.match(odd.detail.textContent, /模型分享通知未读全/, '不成样子的也按没读全，不中断绘制');
+});
+
 test('收到的模型：接收身份切换后，旧身份迟到的通知不能进入新详情', async t => {
   const gate = deferred();
   const { page, log } = await open(t, { share: { 'models.received': msg => msg.recipient === AUTHOR
-    ? gate.promise : { services: [], truncated: false } } });
+    ? gate.promise : { services: [], truncated: false, apis: RECEIVED_APIS } } });
   feed(log, 'a', { friends: [PERSON('n1')] });
   await flush();
   tiles(page)[0].fire('click');
@@ -7284,7 +7312,7 @@ test('收到的模型：接收身份切换后，旧身份迟到的通知不能�
   assert.doesNotMatch(detail.textContent, /TA 授给我0|TA 分享给我的模型0/);
   feed(log, 'a', { friends: [PERSON('n1')] }, ME2);
   await flush();
-  gate.resolve({ services: [{ api: 'anthropic-messages', id: NATIVE, holder: 'rig', version: 7, name: '旧身份服务' }], truncated: false });
+  gate.resolve({ services: [{ api: 'anthropic-messages', id: NATIVE, holder: 'rig', version: 7, name: '旧身份服务' }], truncated: false, apis: RECEIVED_APIS });
   await flush();
   assert.match(detail.textContent, /暂未收到模型分享通知/);
   assert.doesNotMatch(detail.textContent, /旧身份服务/);

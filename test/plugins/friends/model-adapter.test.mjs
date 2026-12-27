@@ -1,5 +1,5 @@
 // 模型分享的薄适配层（view/model-adapter.mjs）与它在 resource-model 里的投影：好友模型分享只走宿主原生一条路，页面只管持有机 A 上的签发、改范围与撤销
-// （coda/resource-grant@1，调用 id 即 requestId），不发、不撤任何发现通知；可分享的模型只有三种接口的原生服务（持有机离线、宿主低于 Level 80 不可签发）；
+// （coda/resource-grant@1，调用 id 即 requestId），不发、不撤任何发现通知；可分享的模型只有四种接口的原生服务（持有机离线、宿主低于 Level 80 不可签发）；
 // lookup-request 查回的三种结果。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -11,7 +11,7 @@ import { createWrites } from '../../../plugins/friends/view/share-form.mjs';
 const KEY = c => `ed25519:${c.repeat(64)}`;
 const ME = KEY('e'), PAL = KEY('1'), PAL_A = KEY('3'), PAL_B = KEY('4');
 const RG = 'coda/resource-grant@1';
-const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages';
+const CHAT = 'openai-completions', RESPONSES = 'openai-responses', ANTHROPIC = 'anthropic-messages', SPEECH = 'openai-speech';
 const SVC = '5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f', SVC2 = '6d7e8f9a-0b1c-4d2e-8f3a-4b5c6d7e8f9a', SVC3 = '7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b';
 const OLD_HOST = '这台机器的 Coda 版本太旧，不能签发';
 // 旧宿主（API Level 78）的授权簿：list 的资源种类只认协议名，原生接口名一律 invalid_input（effects none）。
@@ -66,7 +66,7 @@ test('适配层只剩原生授权：不导出发现通知的发、撤，也不�
   assert.equal(models.conditionsUnsupported(invalid('conditions 不合 openai-completions 的能力 model-use 声明的条件：/models/0 must NOT have more than 200 characters')), false, '别的输入错误照常透传');
 });
 
-test('可分享的模型：模块列的原生服务只留三种接口（不带地址与 Key），按持有机、协议、名称排；按条目的资源种类探持有机，旧宿主写明版本太旧不能签发', async () => {
+test('可分享的模型：模块列的原生服务只留四种接口（不带地址与 Key），按持有机、协议、名称排；按条目的资源种类探持有机，旧宿主写明版本太旧不能签发', async () => {
   // C 没装好友插件、宿主旧（授权簿不认原生种类）；D 离线（不探）。
   const { members, ask, asked, join } = fixture({ extra: [member('mac-c', [], { loaded: false }), member('mac-d', [], { loaded: false, offline: true })], replies: { 'models.targets': [
     service(CHAT, SVC, 'mac-a', 'Magpie', { url: 'http://127.0.0.1:9/v1', key: 'sk-x' }), service(ANTHROPIC, SVC2, 'mac-a', 'Alpha'), service(RESPONSES, SVC3, 'mac-b', 'Resp'),
@@ -88,7 +88,7 @@ test('可分享的模型：模块列的原生服务只留三种接口（不带�
     [RG, 'mac-b', 'list', { resource: { kind: RESPONSES }, limit: 1 }],
     [RG, 'mac-c', 'list', { resource: { kind: CHAT }, limit: 1 }],
   ].map(one => JSON.stringify(one)).sort(), '按条目的资源种类探，不用无种类的 list；离线的不探');
-  assert.deepEqual([CHAT, RESPONSES, ANTHROPIC].map(api => models.apiText(api)), ['OpenAI Chat', 'OpenAI Responses', 'Anthropic Messages'], '界面上的协议名');
+  assert.deepEqual([CHAT, RESPONSES, ANTHROPIC, SPEECH].map(api => models.apiText(api)), ['OpenAI Chat', 'OpenAI Responses', 'Anthropic Messages', 'OpenAI Speech'], '界面上的协议名');
   // 别的原因探不成：写明读不到授权簿。
   const flaky = fixture({ replies: { 'models.targets': [service(CHAT, SVC, 'mac-a', 'Magpie')] } });
   const probe = await models.targets(flaky.members, flaky.ask, pageCoda({ queries: { list: new Error('断了') } }), flaky.join);
@@ -136,6 +136,25 @@ test('持有机不在这一页的成员里（只在网关 B 上打开）：经�
   away = false;
   const direct = await models.list(fresh, ask, coda, holder => fresh.push(holder));
   assert.deepEqual([fresh.map(m => m.id), direct[X].modelGrants.grants.map(g => g.grantId)], [['mac-b', X], ['gx']]);
+});
+
+test('混装：只列前三种接口的旧版不抢在四种都列的前面，哪怕旧版是本机；新版问不成才退回旧版', async () => {
+  const plugins = [{ id: 'friends', owner: 'mac-a', spec: { version: '0.46.1' } }, { id: 'friends', owner: 'mac-b', spec: { version: '0.47.0' } }];
+  const chat = service(CHAT, SVC, 'mac-a', 'Magpie'), speech = service(SPEECH, SVC2, 'mac-b', 'Breeze TTS');
+  const f = fixture({ replies: { 'mac-a models.targets': [chat], 'mac-b models.targets': [chat, speech] } });
+  const read = await models.targets(f.members, f.ask, pageCoda({ plugins, machine: 'mac-a' }), f.join);
+  assert.deepEqual([f.asked.map(([id]) => id), read.targets.map(t => t.kind)], [['mac-b'], [CHAT, SPEECH]]);
+  const down = fixture({ replies: { 'mac-a models.targets': [chat], 'mac-b models.targets': new Error('没有回应') } });
+  const left = await models.targets(down.members, down.ask, pageCoda({ plugins, machine: 'mac-a' }), down.join);
+  assert.deepEqual([down.asked.map(([id]) => id), left.targets.map(t => t.kind)], [['mac-b', 'mac-a'], [CHAT]]);
+});
+
+test('签发语音服务后写明用 coda resources 查地址，不说去勾选', async () => {
+  const f = fixture(), held = modelGrant('gv', { resource: { kind: SPEECH, id: SVC, holder: 'mac-a' } });
+  const coda = pageCoda({ calls: { issue: held }, queries: { get: held } });
+  const issued = await models.grant({ member: f.members[0], friend: f.pal, target: { kind: SPEECH, id: SVC }, conditions: {}, requestId: 'rv' }, coda);
+  assert.match(issued.info, /用本机 Agent 的普通会话.*coda resources list openai-speech/);
+  assert.doesNotMatch(issued.info, /勾上/);
 });
 
 test('选哪台的模块列服务：声明了 models.targets（coda/plugin@1 里好友插件 0.40.0 起）的在前，明确是旧版的不问；问不成就问下一台，都不成才算读不到', async () => {
@@ -204,13 +223,13 @@ test('lookup-request 的三种结果经写管线展示：命中 → 完成，明
   assert.ok(coda.log.queries.every(([ref, op]) => ref.kind === RG && ref.id === 'mac-a' && op === 'lookup-request'));
 });
 
-test('列表与投影：A 的模型授权（三种接口按资源种类各读）投成「模型」行：有效即可用、已撤；带 conditions 的可改范围；收到的方向没有模型行', async () => {
+test('列表与投影：A 的模型授权（各接口按资源种类各读）投成「模型」行：有效即可用、已撤；带 conditions 的可改范围；收到的方向没有模型行', async () => {
   const f = fixture({ replies: { 'models.targets': [service(CHAT, SVC, 'mac-a', 'Magpie')] } });
   const coda = pageCoda({ queries: { 'mac-a list': ({ resource }) => ({ grants: resource.kind === CHAT
     ? [modelGrant('g1'), modelGrant('g3', { state: 'revoked' }), { ...modelGrant('gs'), capability: 'session-read' }, modelGrant('g79', { conditions: undefined })] : [] }) } });
   const reads = await models.list(f.members, f.ask, coda, f.join);
   assert.deepEqual(coda.log.queries.map(([ref, op, input]) => [ref.id, op, input]).sort(),
-    ['mac-a', 'mac-b'].flatMap(id => [CHAT, RESPONSES, ANTHROPIC].map(kind => [id, 'list', { resource: { kind }, limit: 100 }])).sort());
+    ['mac-a', 'mac-b'].flatMap(id => [CHAT, RESPONSES, ANTHROPIC, SPEECH].map(kind => [id, 'list', { resource: { kind }, limit: 100 }])).sort());
   assert.deepEqual(f.asked.map(([id, type]) => [id, type]), [['mac-a', 'models.targets']], '不问 models.list');
   assert.deepEqual(Object.keys(reads['mac-a']), ['modelGrants']);
   const { friends } = projectResources({ members: f.members, friends: f.friends, reads });
@@ -387,11 +406,12 @@ test('按型号授权 · 型号 ID 的约束：非空、去重，每项 1–200 
   assert.equal(models.modelsProblem(Array.from({ length: 100 }, (_, i) => `m${i}`)), null);
 });
 
-test('按型号授权 · 粘贴引用：coda://<接口名>/<UUID>?model=<型号> 认三种接口，UUID 小写、型号经 URL 解码（%2F 是 /）；别的不认', () => {
+test('按型号授权 · 粘贴引用：coda://<接口名>/<UUID>?model=<型号> 认四种接口，UUID 小写、型号经 URL 解码（%2F 是 /）；别的不认', () => {
   assert.deepEqual(models.parseRef(`coda://openai-completions/${SVC.toUpperCase()}?model=strata%2Fqwen4-35b-a3b-ud-iq4-xs`),
     { kind: CHAT, id: SVC, model: 'strata/qwen4-35b-a3b-ud-iq4-xs' });
   assert.deepEqual(models.parseRef(`  coda://anthropic-messages/${SVC}?effort=high&model=claude%20x+y  `), { kind: ANTHROPIC, id: SVC, model: 'claude x+y' }, '+ 不当空格');
   assert.deepEqual(models.parseRef(`coda://openai-responses/${SVC}`), { kind: RESPONSES, id: SVC });
+  assert.deepEqual(models.parseRef(`coda://openai-speech/${SVC}?model=breeze-tts-2`), { kind: SPEECH, id: SVC, model: 'breeze-tts-2' });
   assert.equal(models.parseRef(`coda://gemini-generate/${SVC}?model=x`), null);
   assert.equal(models.parseRef(`coda://openai-completions/not-a-uuid?model=x`), null);
   assert.equal(models.parseRef(`coda://openai-completions/${SVC}?model=%E0%A4%A`), null, '坏编码不认');
