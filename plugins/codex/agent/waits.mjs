@@ -88,7 +88,7 @@ export class CodexWaits {
       const meta = record(capabilities._meta) ? capabilities._meta : {};
       message = { ...message, params: { ...message.params, clientCapabilities: { ...capabilities, _meta: { ...meta, jetbrains: { air: AIR } } } } };
     } else if (message.method === '_coda/wait/stop' && 'id' in message) return this.stop(message);
-    if (['session/new', 'session/load'].includes(message.method) && record(message.params)) {
+    if (['session/new', 'session/load', 'session/resume'].includes(message.method) && record(message.params)) {
       let instructions;
       try { instructions = sessionInstructions(message.params.systemPrompt); }
       catch (error) { return { agent: [], coda: [{ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: error.message } }] }; }
@@ -96,7 +96,7 @@ export class CodexWaits {
       message = { ...message, params: instructions ? { ...params, _meta: { ...meta, [INSTRUCTIONS]: instructions } } : params };
     }
     if (message.method === 'session/new') this.asked.set(message.id, 'session');
-    else if (message.method === 'session/load' && string(message.params?.sessionId)) this.root = message.params.sessionId;
+    else if (['session/load', 'session/resume'].includes(message.method) && string(message.params?.sessionId)) this.root = message.params.sessionId;
     else if (message.method === 'session/prompt') this.asked.set(message.id, { prompt: message.params.sessionId });
     return { agent: [message], coda: [] };
   }

@@ -64,9 +64,9 @@ test('subagents and background commands are waits; a continued subagent is a new
   assert.equal(asked[0].params.sessionId, 'child');
 });
 
-test('a stop of a command is asked of the session that keeps it; one of nothing stoppable is refused', () => {
+for (const opened of ['session/load', 'session/resume']) test(`a stop of a command is asked of the session that keeps it, opened by ${opened}; one of nothing stoppable is refused`, () => {
   const waits = new CodexWaits();
-  waits.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/load', params: { sessionId: 'root', cwd: '/', mcpServers: [] } });
+  waits.fromCoda({ jsonrpc: '2.0', id: 1, method: opened, params: { sessionId: 'root', cwd: '/', mcpServers: [] } });
   waits.fromAgent(update('child', { sessionUpdate: 'async_task_spawned', asyncTaskId: 'child:cmd', name: 'sleep', taskType: 'shell', showInTranscript: false, canStop: true }));
   waits.fromAgent(update('root', { sessionUpdate: 'subagent_spawned', subagentSessionId: 'kept', name: 'k', task: 't', capabilities: { cancel: true } }));
   const stop = waits.fromCoda({ jsonrpc: '2.0', id: 'stop-1', method: '_coda/wait/stop', params: { sessionId: 'child', waitId: 'child:cmd' } });
