@@ -47,7 +47,7 @@ test('只读投影核对好友、单一受众、通知版本和目标，不透�
       { ...row, body: { ...body, api: RESPONSES } }, { ...row, body: { ...body, scope: 'bad' } }], truncated: true };
   } };
   assert.deepEqual(await received(coda, gateway, { author, recipient }), {
-    services: [{ api: CHAT, id: B, holder: HOLDER, version: 7, name: 'Huihui' }], truncated: true,
+    services: [{ api: CHAT, id: B, holder: HOLDER, version: 7, name: 'Huihui' }], truncated: true, apis: MODEL_APIS,
   });
   await assert.rejects(received(coda, gateway, { author, recipient: author }), /身份/);
   status.friends[0].certified = false;

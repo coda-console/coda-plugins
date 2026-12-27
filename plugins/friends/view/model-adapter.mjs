@@ -42,7 +42,9 @@ const API_TEXT = { 'openai-completions': 'OpenAI Chat', 'openai-responses': 'Ope
 export const apiText = api => API_TEXT[api] ?? api;
 // 签发后告诉机主好友那边怎么用：语音服务没有插件可勾，靠会话里的 coda resources 查地址。
 const HOST_NOTICE = '好友的 Coda 升级后，会在模型服务列表里直接看到这项服务，勾上就能用';
-const SPEECH_NOTICE = '好友的 Coda 升级后，让会话里的 Agent 用 coda resources list openai-speech 找到这项服务，再用 coda resources explain 看地址和用法';
+// 只有机主自己发起、用本机 Agent 的普通会话查得到（宿主规则）；借来的 Agent、封装 Agent 和访客的会话都列不出。
+export const SPEECH_USE = '在自己发起、用本机 Agent 的普通会话里，让 Agent 用 coda resources list openai-speech 找到它，再用 coda resources explain 看地址和用法（借来的 Agent 查不到）';
+const SPEECH_NOTICE = `好友的 Coda 升级后就能用：${SPEECH_USE}`;
 const STATE_TEXT = { revoked: '已撤销', expired: '已过期' };
 const book = holder => ({ kind: RESOURCE_GRANT, id: holder });
 const memberById = (members, id) => (typeof id === 'string' ? members.find(m => m.id.toLowerCase() === id.toLowerCase()) : undefined);
@@ -256,7 +258,8 @@ export function received(friend, members, cache, ask, redraw) {
     const { pending, value } = cache.get(member.id);
     if (pending) { loading = true; continue; }
     if (!Array.isArray(value?.services)) { incomplete = true; continue; }
-    if (value.truncated !== false) incomplete = true;
+    // 旧模块不说自己认哪几种接口，也不说漏了别的：没说全的当没读全，读到的照留。
+    if (value.truncated !== false || !MODEL_APIS.every(api => value.apis?.includes(api))) incomplete = true;
     for (const service of value.services) {
       const target = JSON.stringify([service.holder, service.api, service.id]);
       if (!services.has(target) || services.get(target).version < service.version) services.set(target, service);

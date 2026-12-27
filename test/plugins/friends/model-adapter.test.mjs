@@ -153,7 +153,7 @@ test('签发语音服务后写明用 coda resources 查地址，不说去勾选'
   const f = fixture(), held = modelGrant('gv', { resource: { kind: SPEECH, id: SVC, holder: 'mac-a' } });
   const coda = pageCoda({ calls: { issue: held }, queries: { get: held } });
   const issued = await models.grant({ member: f.members[0], friend: f.pal, target: { kind: SPEECH, id: SVC }, conditions: {}, requestId: 'rv' }, coda);
-  assert.match(issued.info, /coda resources list openai-speech/);
+  assert.match(issued.info, /用本机 Agent 的普通会话.*coda resources list openai-speech/);
   assert.doesNotMatch(issued.info, /勾上/);
 });
 

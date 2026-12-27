@@ -14,7 +14,8 @@ const NOTICE = 'coda/model-use-notice';
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
 const text = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max;
 
-// 只投影宿主已经收到的 v3 通知。没有型号清单，也不据此判断服务是否已经挂出、授权是否仍然有效。
+// 只投影宿主已经收到的 v3 通知；`apis` 说这个版本认哪几种接口，别的接口的通知不在 `services` 里，页面据此知道读没读全。
+// 没有型号清单，也不据此判断服务是否已经挂出、授权是否仍然有效。
 export async function received(coda, gateway, { author, recipient }) {
   const me = await coda.get({ kind: 'coda/accord@1', id: 'local' });
   const cert = me?.status?.certificate;
@@ -34,5 +35,5 @@ export async function received(coda, gateway, { author, recipient }) {
     if (Object.keys(body).some(k => !['v', 'capability', 'api', 'grantId', 'target', 'displayName', 'scope'].includes(k)) || Object.keys(target).length !== 3) continue;
     services.push({ api: body.api, holder: target.holder, id: target.id, name: body.displayName, version });
   }
-  return { services, truncated };
+  return { services, truncated, apis: MODEL_APIS };
 }
