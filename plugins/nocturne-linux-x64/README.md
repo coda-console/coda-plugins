@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.10.0` 的制品来自 nocturne 提交 `57c86e3`（[nocturne-linux-amd64-57c86e3](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-57c86e3)，归档 SHA-256 `32adadce936a645ec71a08b96c46cca091f7b24ca365bd78ecaf52becdd2099e`），Linux 沙箱减少对管理员的依赖：私有 HOME 与工作区的 FUSE 改在沙箱自己的挂载命名空间里挂载，不再需要 `fusermount3`；系统不限制普通程序建用户命名空间时，会话直接用本包里的 `nocturne`，不要求 `/usr/lib/coda/nocturne`；新增 `nocturne-lend init --install`，由 root 核对后整体替换受保护目录里的制品，失败时换回原来的。
+
 `2.9.3` 的制品来自 nocturne 提交 `3a4c4b5`（[nocturne-linux-amd64-3a4c4b5](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-3a4c4b5)，归档 SHA-256 `e36f24970c6427f6f897222ee934b11eb570c6e3fcbdc5f991f70f8fb4d6a547`），修复出借会话里直接覆盖已有文件（`>`、`cp`、`tee` 等以 `O_TRUNC` 打开）时报错并清空项目机上该文件的问题：清空与写入都按打开时的版本提交，对方同时改过时返回 `EBUSY`，保留对方内容。
 
 `2.9.2` 的制品来自 nocturne 提交 `9e29725`（[nocturne-linux-amd64-9e29725](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-9e29725)，归档 SHA-256 `93cee88223d2b2c96a2119abf30eec8b12ec6917cff3d737957d1c50b2bdb7da`），修复升级夜曲后已有出借会话因 `engine-changed` 打不开的问题：会话绑定只锁入口、底座和隔离，升级或回退夜曲后已有出借会话照常能用。`2.9.1` 及更早的运行器仍逐项比对，回退到这些版本时只认首次绑定时就是同一组合的会话。
@@ -32,10 +34,10 @@
 
 `2.0.1` 的制品来自 nocturne 提交 `fe2ca637dcac5977ba60b2c848ef43a5c64731a7`，修复了 Ubuntu 24.04 上 AppArmor 路径白名单不支持 npm 作用域包名中 `@` 字符的问题。
 
-发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-3a4c4b5 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-3a4c4b5) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
+发布前在 coda-plugins 根目录运行以下命令，从 [nocturne-linux-amd64-57c86e3 Release](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-57c86e3) 下载归档，按本目录的 `release.json` 核对大小、SHA-256 和文件权限，原样暂存。
 
 ```sh
-node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.9.3"}]'
+node scripts/stage-nocturne.mjs --pending '[{"name":"@coda-console/nocturne-linux-x64","version":"2.10.0"}]'
 ```
 
 更新锁定表时须同步递增 npm 版本。
