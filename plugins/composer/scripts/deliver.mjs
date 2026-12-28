@@ -368,7 +368,7 @@ const CHECKS_LIMIT = 120_000;
 // 用户在批准卡上选过「暂不合并」（ledger.deferred，记着当时的预授权卡是哪一轮出的）：只要还是那张预授权卡（或认不出是不是），之后的签署都由用户批准，原地续跑也一样。没有就是空串。
 const deferral = ({ deferred }) => deferred && (!deferred.preauthAttempt || !env.PREAUTH_ATTEMPT || deferred.preauthAttempt === env.PREAUTH_ATTEMPT)
   ? '你在批准卡上选过「暂不合并」，之后的签署都由你批准' : '';
-// 能不能自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡、没设合并策略、又不能确认是本人开工时为空）。
+// 能不能自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡、没设合并策略、又不能确认是本人开工时为空）；没有授权来历时 lost 写明此刻哪一条不成立，自动签署据此记 handedBack。
 // 授权来历：预授权有效就用它，不看合并策略；否则预授权卡没被明确拒绝、合并策略有效、又是本人开工，用合并策略；都不是就没有来历。
 // 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
 // 授权有效、其余条件都满足，才逐个成员读现在的 GitHub 检查；有一个不算通过、或累计读得太久，就不再读后面的，免得超过步骤时限。
@@ -408,11 +408,13 @@ function autoSigning(ledger) {
     : !origin ? `合并策略有效，但${refused.join('；')}，这次仍需你批准。`
     : reason ? `合并策略有效，但这次仍需你批准：${reason}。` : '';
   const notice = [preauthNotice, policyNotice].filter(Boolean).join('\n');
-  return { picked, origin: reason ? null : origin, reason, notice };
+  const lost = origin ? '' : `自动签署前再看时${[offered && !declined && '没有收到你的有效预授权', policyProblem(policy), ...refused].filter(Boolean).join('；')}`;
+  return { picked, origin: reason ? null : origin, reason, lost, notice };
 }
 // 按合并策略签署后、合并每个仓之前重读环境：策略、开工来历或带问题放行的许可现在不成立的原因，都成立是空串。
-function policyLapse(ledger, stage) {
-  const policy = currentPolicy(), released = pendingIn(ledger, stage).filter(([member]) => member.ready.reviewOverride).map(([member]) => member.name);
+// 签署靠不靠带问题放行的许可，看落盘的签署内容：带问题放行的成员已经合并了也算。
+function policyLapse(ledger, { payload }) {
+  const policy = currentPolicy(), released = payload.members.filter(signed => signed.reviewOverride).map(signed => byId(ledger, signed.run).name);
   return policy.state !== 'valid' ? policyProblem(policy)
     : startProblem(env) || (released.length && !policy.overrides ? `合并策略现在不允许带问题放行（${released.join('、')} 是主 Agent 带问题放行的）` : '');
 }
@@ -857,12 +859,12 @@ switch (action) {
     else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', 'approve'); }
     break;
   }
-  // 自动签署：按这一刻的预授权与合并策略再判一次，不满足就把这次签署交给用户的原因记在阶段上（handedBack）、交回整理批准卡直接出卡，免得读取时好时坏来回转；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
+  // 自动签署：按这一刻的预授权与合并策略再判一次，不满足（授权来历已经没了也算）就把这次签署交给用户的原因记在阶段上（handedBack）、交回整理批准卡直接出卡，免得读取时好时坏来回转；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
   case 'auto-approval': {
-    const { picked, origin, reason } = autoSigning(ledger), stage = stageOf(ledger);
+    const { picked, origin, reason, lost } = autoSigning(ledger), stage = stageOf(ledger);
     if (ledger.state === 'approved' && alreadySigned(ledger, stage, picked, false)) { output('route', 'merge'); break; }
     if (origin) recordSignature(ledger, stage, picked, false, origin);
-    if (reason) { stageEntry(ledger).handedBack = { revision: ledger.revision, attempt: env.RUN_ATTEMPT, reason }; save(ledger); }
+    else { stageEntry(ledger).handedBack = { revision: ledger.revision, attempt: env.RUN_ATTEMPT, reason: reason || lost }; save(ledger); }
     output('route', origin ? 'merge' : 'sign');
     break;
   }
@@ -984,7 +986,7 @@ switch (action) {
     if (drift.length || pr.mergeable === 'CONFLICTING') { recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 与签署的不符：${[...drift, pr.mergeable === 'CONFLICTING' ? '与目标分支冲突' : ''].filter(Boolean).join('；')}。`); break; }
     // 自动签署后可能等了前面的仓很久。合并前先看合并策略现在还成不成立（按它签的才看），再重验本阶段剩余成员的评审与本人决定项，再读一次 GitHub 检查，读完再看策略有没有到期，不满足就当作没签。
     const byPolicy = approval.origin?.kind === MERGE_POLICY;
-    const unchecked = by && (byPolicy && policyLapse(ledger, member.stage) || stageBlocks(ledger, member.stage, approval.origin).join('；') || checksBlock(member) || byPolicy && policyExpired());
+    const unchecked = by && (byPolicy && policyLapse(ledger, approval) || stageBlocks(ledger, member.stage, approval.origin).join('；') || checksBlock(member) || byPolicy && policyExpired());
     if (unchecked) { unsigned(`${unchecked}。${voided}`); break; }
     Object.assign(member, { phase: 'merging', intent: { head: ready.head, at: now() } });
     save(ledger);

@@ -178,13 +178,55 @@ test('拒绝过预授权卡：策略有效也出批准卡，两种说明都写�
   for (const answer of [{ result: 'rejected' }, JSON.parse(preauth({ choice: 'decline' }).PREAUTH)]) {
     asks(made, { ...preauth({}, { PREAUTH: JSON.stringify(answer) }), ...policy() }, `${NO_CARD}\n${DECLINED}`, answer.result);
   }
-  const unanswered = { ...preauth({}, { PREAUTH: '' }), ...policy() };
-  assert.equal(made.card(unanswered).route, 'auto');
+  // 上面自动签署没签成，那一阶段已交给机主：没答的另起一次交付。
+  const unanswered = { ...preauth({}, { PREAUTH: '' }), ...policy() }, other = toSign(t);
+  assert.equal(other.card(unanswered).route, 'auto');
+  assert.equal(other.f.run('auto-approval', unanswered).outputs.route, 'merge');
+  assert.equal(other.f.ledger().approvals[0].origin.kind, 'merge-policy');
   // 卡没答、策略又过期：两种说明都写。
   const until = later(-1);
   asks(made, { ...unanswered, ...policy({ until }) }, `${NO_CARD}\n合并策略已在 ${until} 到期，这次按没有合并策略处理。`, '没答又过期');
-  assert.equal(made.f.run('auto-approval', unanswered).outputs.route, 'merge');
-  assert.equal(made.f.ledger().approvals[0].origin.kind, 'merge-policy');
+});
+
+// 整理批准卡判了自动，自动签署这一步授权来历没了：[情况, 判自动时的环境, 自动签署时的环境, 这时的卡顶, 来历恢复后的环境, 恢复后的卡顶]。
+const lost = () => {
+  const past = later(-1), unanswered = { ...preauth({}, { PREAUTH: '' }), ...policy() }, again = reason => `自动签署前再看时${reason}`;
+  return [
+    ['清掉', policy(), policy({}, setting([])), NO_POLICY, policy(), blockedBy(again('合并策略已经清掉'))],
+    ['过期', policy(), policy({ until: past }), `合并策略已在 ${past} 到期，这次按没有合并策略处理。`, policy(), blockedBy(again(`合并策略已在 ${past} 到期`))],
+    ['拒绝预授权卡', unanswered, { ...unanswered, ...preauth({ choice: 'decline' }) }, `${NO_CARD}\n${DECLINED}`, unanswered, `${NO_CARD}\n${blockedBy(again('你拒绝过这次交付的预授权卡'))}`],
+    ['没答预授权卡又清掉，之后才答预授权', unanswered, { ...unanswered, ...setting([]) }, `${NO_CARD}\n${NO_POLICY}`, preauth(), `已预授权，但这次仍需你批准：${again('没有收到你的有效预授权；合并策略已经清掉')}。`],
+  ];
+};
+
+test('判了自动、签署前授权来历没了：这一阶段交给机主，来历恢复也不再自动，卡顶写明当时哪一条不成立；重放结果一样', t => {
+  for (const [why, env, gone, now, back, notice] of lost()) {
+    const { f, plain, card } = toSign(t);
+    assert.equal(card(env).route, 'auto', why);
+    assert.equal(f.run('auto-approval', gone).outputs.route, 'sign', why);
+    const { revision, stages: [{ handedBack }] } = f.ledger();
+    assert.deepEqual([handedBack?.revision, handedBack?.attempt], [revision, '1'], why);
+    assert.deepEqual(card(gone), { ...plain, body: `${now}\n${plain.body}` }, why);
+    assert.deepEqual(card(back), { ...plain, body: `${notice}\n${plain.body}` }, why);
+    assert.equal(f.run('auto-approval', back).outputs.route, 'sign', why);
+    assert.deepEqual([f.ledger().approvals, f.ledger().stages[0].handedBack], [[], handedBack], why);
+  }
+});
+
+test('签署前授权来历没了、交给机主之后：退回登记再登记，策略有效时照常自动签署', t => {
+  const { f, a, b, note, card } = toSign(t), env = policy();
+  assert.equal(card(env).route, 'auto');
+  assert.equal(f.run('auto-approval', policy({}, setting([]))).outputs.route, 'sign');
+  assert.equal(card(env).route, 'approve');
+  assert.equal(f.answer('approval', { choice: 'approve', options: {} }, { MODE: 'options' }).route, 'merge');
+  f.files.prs[a.pr.url].mergeable = 'CONFLICTING';
+  assert.equal(f.run('merge', env).outputs.route, 'collect');
+  for (const r of [a, b]) f.add({ ...r, attempt: 2 });
+  assert.equal(f.register(note, checked).route, 'sign');
+  f.sign({});
+  assert.equal(card(env).route, 'auto');
+  assert.equal(f.run('auto-approval', env).outputs.route, 'merge');
+  assert.equal(f.ledger().approvals.at(-1).origin.kind, 'merge-policy');
 });
 
 test('选过「暂不合并」：重新登记后策略有效也由用户批准；已按策略签署的，合并前也作废', t => {
@@ -283,6 +325,25 @@ test('第一个仓已合并、第二个仓合并前策略失效：已合并的�
   f.files.prs[b.pr.url].checks = 'fail';
   assert.equal(f.run('merge', policy()).outputs.route, 'collect');
   assert.ok(f.run('context').outputs.text.includes(`ui PR #7 的 GitHub 检查现在不是全部通过。${VOID}`));
+});
+
+test('签署靠 overrides、带问题放行的仓已合并，之后关掉 overrides：剩下的仓不合并，退回登记点名那个仓；只重新登记它就能再按策略自动签署并合并', t => {
+  const on = policy({ overrides: true }), off = policy(), { f, b } = signed(t, { coda: released }, on);
+  assert.equal(mergeOne(f, on), 'merge');
+  const [{ merge }] = f.ledger().members;
+  assert.equal(f.run('merge', off).outputs.route, 'collect');
+  const l = f.ledger();
+  assert.deepEqual([l.state, l.members.map(m => m.merge ?? null), l.approvals.length, merges(f)], ['collecting', [merge, null], 1, 1]);
+  assert.ok(f.run('context').outputs.text.includes(`合并策略现在不允许带问题放行（coda 是主 Agent 带问题放行的）。${VOID}`));
+
+  assert.equal(f.register(b.runId, checked).route, 'sign');
+  f.sign({});
+  assert.equal(f.run('sign-card', off).outputs.route, 'auto');
+  assert.equal(f.run('auto-approval', off).outputs.route, 'merge');
+  const { origin, payload } = f.ledger().approvals.at(-1);
+  assert.deepEqual([origin.overrides, payload.members.map(m => m.run)], [false, [b.runId]]);
+  assert.equal(f.run('merge', off).outputs.route, 'hooks');
+  assert.equal(merges(f), 2);
 });
 
 test('预授权有效时用预授权：来历是 preauthorization，合并前不看策略；预授权被条件挡住也不改用策略', t => {

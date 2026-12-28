@@ -2130,7 +2130,7 @@ test('只有自动签署读 GitHub 检查：开关关着、授权无效、别的
   }
 });
 
-test('预授权无效（没答、答了不预授权、答复人不是用户、没完成、轮次对不上或没记下）：照常出批准卡并说明，自动签署不写', t => {
+test('预授权无效（没答、答了不预授权、答复人不是用户、没完成、轮次对不上或没记下）：照常出批准卡并说明，自动签署不签、只记下这一阶段交给机主', t => {
   const { f, plain, card } = toSign(t), before = f.ledger();
   for (const [why, env] of Object.entries({
     没答: preauth({}, { PREAUTH: '' }), 不是JSON: preauth({}, { PREAUTH: '{' }), 不预授权: preauth({ choice: 'decline' }), 答复人是Agent: preauth({ responder: { kind: 'agent', threadId: 'thread-1' } }),
@@ -2143,8 +2143,10 @@ test('预授权无效（没答、答了不预授权、答复人不是用户、�
     assert.equal(shown.body.replace(NOTICE, ''), plain.body, why);
     assert.deepEqual(card({ ...env, PREAUTH_OFFERED: '' }), plain, why);
     assert.equal(f.run('auto-approval', env).outputs.route, 'sign', why);
+    const { reason } = f.ledger().stages[0].handedBack;
+    assert.ok(reason.startsWith('自动签署前再看时'), why);
+    assert.deepEqual(f.ledger(), { ...before, stages: [{ ...before.stages[0], handedBack: { revision: before.revision, attempt: env.RUN_ATTEMPT, reason } }] }, why);
   }
-  assert.deepEqual(f.ledger(), before);
 });
 
 // 首仓合并、做完合并后流程，停在合并第二仓之前。
