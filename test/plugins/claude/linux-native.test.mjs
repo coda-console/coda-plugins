@@ -141,6 +141,9 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
     startupFiles: STARTUP,
   };
   assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256 }), expected);
+  // A runner with `timeout-optional` is given no limit on how long the session runs; one without has to be given one.
+  const { timeout, ...lasting } = expected.limits;
+  assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256, untimed: true }), { ...expected, limits: lasting });
   assert.equal(JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256, execRead: false, gitRead: false })),
     JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256 })));
   // With `exec-read`: rg's rule and the variable that has Claude Code take it, together; `linux-exec` is required already.
@@ -995,6 +998,20 @@ test('a run in the Linux sandbox past an hour is another before the next turn, g
   assert.equal(await say('hello again'), 'end_turn');
   assert.equal((await runs()).length, 2);
   assert.equal(renewed.descriptor.limits.timeout, '4h');
+});
+
+test('a run in the Linux sandbox of a runner with timeout-optional has no limit and is never another for its age', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const runner = await fakeRunner({ root, features: [...FEATURES, 'timeout-optional'] }), endpoint = await model(t), server = await controller(t);
+  let hours = 0;
+  const { start } = await borrowing(t, { directory, runner, server, url: endpoint.url, now: () => hours * 3600_000 });
+  const { open, say } = start(root);
+  await open();
+  assert.equal(await say('hello first turn'), 'end_turn');
+  hours = 5;
+  assert.equal(await say('hello five hours on'), 'end_turn');
+  assert.deepEqual((await runner.calls('run')).map(run => 'timeout' in run.descriptor.limits), [false]);
 });
 
 test('a session in the Linux sandbox: one run for its turns, resumed once that has exited and once reopened, by its binding\'s cwd, history and title', { timeout: 240_000 }, async t => {

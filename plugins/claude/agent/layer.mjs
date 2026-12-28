@@ -29,8 +29,9 @@ const GUEST_ROOTS = new Set(['workspace', 'usr', 'bin', 'sbin', 'lib', 'lib32', 
 const OAUTH_REFRESH = 'platform.claude.com:443';
 // What a native login's run on Linux is given to end by itself, a refresh of its login written back.
 const STOP_GRACE_MS = 3000;
-// The runner ends a run on Linux at its limit, whatever goes on in it. A session at rest whose run is older than the second of these
-// takes another before its next turn (session.mjs), so that a turn has the difference, three hours, at least.
+// A runner without `timeout-optional` has to be given a limit on Linux, and ends the run at it, whatever goes on in it. There a session
+// at rest whose run is older than the second of these takes another before its next turn (session.mjs), so that a turn has the
+// difference, three hours, at least.
 const RUN_LIMIT = '4h';
 export const RUN_RENEWED_AFTER_MS = 3600_000;
 // What Claude Code looks for in the workspace as it starts, read ahead by a runner with `startup-files`.
@@ -152,7 +153,7 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
         const gitRead = result.supportsExecRead && hostGit(facts);
         const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME,
-          { linux: true, sha256, execRead: result.supportsExecRead, gitRead, tmp }));
+          { linux: true, sha256, execRead: result.supportsExecRead, untimed: result.untimed, gitRead, tmp }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
@@ -215,10 +216,11 @@ async function macUnready(candidates, signal, env, binding, { checkTimeoutMs, fa
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-// Of what `layerUnready` chose, `sha256` is the CLI's as it checked it; `execRead`, whether the runner has `exec-read`; `gitRead`,
+// Of what `layerUnready` chose, `sha256` is the CLI's as it checked it; `execRead`, whether the runner has `exec-read`; `untimed`,
+// whether it runs a session with no limit on how long, as it is to; `gitRead`,
 // whether the project machine runs the guest's `git`; `tmp`, the directory on the project machine for Claude Code's temporary
 // files, or none.
-export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead, gitRead, tmp } = {}) {
+export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead, untimed, gitRead, tmp } = {}) {
   const tcp = {}, files = { ...NO_SNAPSHOTS };
   const guest = path => {
     const rest = relative(home, path);
@@ -268,7 +270,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
       home: guestHome,
       exec: { rules: [FORWARDED, ...git, ...reads], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
-      limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: RUN_LIMIT },
+      limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, ...untimed ? {} : { timeout: RUN_LIMIT } },
       startupFiles: CLAUDE_STARTUP_FILES,
     };
   }
@@ -293,9 +295,9 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
 // workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
 // linux.mjs reads and writes its history.
 export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
-  execRead, gitRead, tmp }) {
+  execRead, untimed, gitRead, tmp }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, gitRead, tmp });
+  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, untimed, gitRead, tmp });
   const adapter = { descriptor, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);
