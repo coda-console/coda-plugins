@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
-import { deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { deriveGroupId, eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { RETRY_MAX } from '../../../plugins/friend-chat/lib/group-sync.mjs';
 import { ACCORD, groupNetwork, invite, keypair, until, signGroupEvent } from './group-network-host.mjs';
@@ -326,8 +326,8 @@ test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群�
   } finally { await fsp.chmod(isolated, 0o700); }
 });
 
-// 群 `group` 的重建代次文件（groups-v2 下与群目录同级）。
-const generationFile = (node, group) => join(node.dir, 'roots', digest(node.root), 'groups-v2', `${digest(group)}.rebuild.json`);
+// 群 `group` 的重建代次文件（身份账本根下，不在 groups-v2 里）。
+const generationFile = (node, group) => join(node.dir, 'roots', digest(node.root), `${digest(group)}.rebuild.json`);
 
 test('只有一群的代次文件读不了（EACCES）：那群这一轮不可用、原件不动，健康群与单聊照常启动；权限恢复后重启照常', async t => {
   const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
@@ -357,33 +357,79 @@ test('只有一群的代次文件读不了（EACCES）：那群这一轮不可�
   assert.ok(Number((await ledger(mini).exportEvents(other, { limit: 100 })).nextCursor) > 1e12, '仍是第 1 代，不落回第 0 代');
 });
 
-test('同一进程里代次文件恢复可读、搬运记录全是本地已有的原件：不重启也重新登记该群、投影会话，健康群与单聊照常', async t => {
-  const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
-  await air.host.setSettings({ 'friend-chat.provideSessions': false });
-  const { group: healthy } = await air.engine.createGroup({ title: '健康' }), { group: other } = await air.engine.createGroup({ title: '另一群' });
-  await air.engine.sendText(other, '另一群的话');
-  await until(async () => (await mini.texts(other)).includes('另一群的话'), 'mini 经搬运补齐两个群');
-  await until(async () => await publishes(mini, other), 'mini 发布另一群的会话');
+test('本地群只因代次文件读不了没登记、搬运目录为空：同一进程恢复读权限，不重启、没有新消息也重新登记群与会话并恢复同步，健康群与单聊照常', async t => {
+  const net = groupNetwork(t), mini = await net.node('mini', { sessions: true }), bob = await net.node('bob', { sessions: true }), chat = over(null, [mini, bob], net.clock);
+  net.befriend(mini, bob);
+  const { group: healthy } = await mini.engine.createGroup({ title: '健康' }), { group: local } = await mini.engine.createGroup({ title: '本地' });
+  await invite(mini, bob, healthy);
+  await invite(mini, bob, local);
+  await mini.engine.sendText(local, '本地群的话');
+  await until(async () => (await bob.texts(local)).includes('本地群的话'), 'bob 收到本地群的话');
+  await until(async () => await publishes(mini, local), 'mini 发布本地群的会话');
   await mini.stop();
-  const marker = generationFile(mini, other), size = (await ledger(mini).info(other)).size;
+  const marker = generationFile(mini, local), size = (await ledger(mini).info(local)).size, base = join(mini.dir, 'roots', digest(mini.root), 'groups-v2');
   await fsp.writeFile(marker, `${JSON.stringify({ v: 1, generation: 1, used: true })}\n`, { mode: 0o600 });
-  await fsp.chmod(marker, 0o000);
+  // 只对这个代次文件注入 EACCES，恢复时撤销；顺带数群目录被枚举了几次。
+  const realRead = fsp.readFile, realList = fsp.readdir;
+  let denied = true, scans = 0;
+  const reads = t.mock.method(fsp, 'readFile', async (file, ...rest) => {
+    if (denied && String(file) === marker) throw Object.assign(new Error('没有权限'), { code: 'EACCES' });
+    return realRead(file, ...rest);
+  });
+  const lists = t.mock.method(fsp, 'readdir', async (path, ...rest) => { if (String(path) === base) scans++; return realList(path, ...rest); });
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); lists.mock.restore(); syncBuiltinESMExports(); });
   t.mock.method(console, 'error', () => {});
-  try {
-    await mini.start();
-    await mini.settled();
-    await mini.service.settled();
-    assert.deepEqual((await mini.engine.listGroups()).map(one => one.group), [healthy]);
-    assert.equal(await publishes(mini, other), false);
-  } finally { await fsp.chmod(marker, 0o600); }
-  // 权限恢复、不重启：重扫时那群的搬运记录全是 duplicate，没有新事件。
-  await net.clock.advance(RETRY_MAX);
-  await until(async () => (await mini.engine.listGroups()).some(one => one.group === other), 'mini 重新登记另一群');
-  await until(async () => await publishes(mini, other), 'mini 重新投影另一群的会话');
-  assert.equal((await ledger(mini).info(other)).size, size, '没有新增事件');
-  assert.deepEqual(await mini.texts(other), ['另一群的话']);
-  assert.ok(await publishes(mini, healthy));
+  await mini.start();
+  await mini.settled();
+  await mini.service.settled();
+  assert.deepEqual((await mini.engine.listGroups()).map(one => one.group), [healthy]);
+  assert.equal(await publishes(mini, local), false);
+  assert.deepEqual((await mini.coda.query({ kind: ACCORD, id: 'local' }, 'records', { kind: CARRY_KIND, author: mini.root })).records, [], '搬运目录为空');
   await chat.say(bob, 'bob 单聊', mini);
+  await mini.engine.sendText(healthy, '扣住时照常发');
+  await until(async () => (await bob.texts(healthy)).includes('扣住时照常发'), 'bob 收到健康群消息');
+
+  // 读权限恢复、不重启、没有新消息：延后重试的那轮对齐重读这个群。
+  const scanned = scans;
+  denied = false;
+  await net.clock.advance(RETRY_MAX);
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === local), 'mini 重新登记本地群');
+  await until(async () => await publishes(mini, local), 'mini 重新投影本地群的会话');
+  assert.equal(scans, scanned, '没有重新枚举群目录');
+  assert.equal((await ledger(mini).info(local)).size, size, '没有新增事件');
+  assert.deepEqual(await mini.texts(local), ['本地群的话']);
+  assert.deepEqual((await mini.coda.query({ kind: ACCORD, id: 'local' }, 'records', { kind: CARRY_KIND, author: mini.root })).records, [], '不靠搬运');
+  await mini.engine.sendText(local, '恢复后');
+  await until(async () => (await bob.texts(local)).includes('恢复后'), 'bob 收到恢复后的本地群消息');
+  assert.ok(await publishes(mini, healthy));
+  await chat.say(mini, 'mini 单聊', bob);
+  await mini.engine.sendText(healthy, '恢复后照常发');
+  await until(async () => (await bob.texts(healthy)).includes('恢复后照常发'), 'bob 收到');
+});
+
+test('启动枚举之后旧进程才把群写进同一账本、搬运原件全是已有的：不重启、没有新入账也登记该群并发布会话，健康群照常', async t => {
+  const { net, air, mini } = await people(t, { sessions: true });
+  await air.host.setSettings({ 'friend-chat.provideSessions': false });
+  const { group: healthy } = await air.engine.createGroup({ title: '健康' });
+  await until(async () => await publishes(mini, healthy), 'mini 发布健康群的会话');
+  await mini.settled();
+  // mini 已启动、枚举过群目录；离线期间 Air 建群，搬运记录 mini 暂时读不到。
+  net.offline(mini);
+  const { group: late } = await air.engine.createGroup({ title: '后写' });
+  await air.engine.sendText(late, '后写群的话');
+  // 换版本时还活着的旧进程把这些原件写进 mini 的同一账本。
+  const { events } = await ledger(air).exportEvents(late, { limit: 100 });
+  assert.ok((await ledger(mini).ingest(late, events.map(record => ({ record, signer: signerOf(record) })))).every(one => one.status === 'accepted'));
+  const size = (await ledger(mini).info(late)).size;
+  assert.equal((await mini.engine.listGroups()).some(one => one.group === late), false);
+
+  net.online(mini);
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === late), 'mini 登记后写的群');
+  await until(async () => await publishes(mini, late), 'mini 发布后写群的会话');
+  assert.equal((await ledger(mini).info(late)).size, size, '搬来的全是已有原件，没有新入账');
+  assert.deepEqual(await mini.texts(late), ['后写群的话']);
+  assert.ok(await publishes(mini, healthy));
   await mini.engine.sendText(healthy, 'mini 照常发');
   await until(async () => (await air.texts(healthy)).includes('mini 照常发'), 'Air 收到');
 });

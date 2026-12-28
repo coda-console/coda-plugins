@@ -64,6 +64,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   let view = accordView(null), root = null, store = null, stopped = false, adopting = Promise.resolve(), reconciling = null, again = false, retryTimer = null, lastStamp = 0;
   // inbox：本机收件公钥（写进邻居快照，供群内加好友）；machineId：本机 coda/machine@1 记录的 ID（主仓写进好友邀请 header 的 issuerMachine），读不到为 null、下次再读。
   let inbox = null, machineId = null;
+  // held：启动时只因代次文件读不了或认不出没登记的群（随账本换），每轮对齐再读一次。
+  let held = new Set();
   // 附件存储（单聊、群聊共用，目录名沿用最早只存群附件时的）与附件端点、群内多跳隧道（group-tunnel.mjs）。
   const attachments = createAttachments(join(stateDir, 'group-attachments'), { now });
   const tunnels = createGroupTunnels(coda, { snapshot: routingView, direct: async () => directPeers(await coda.get(ACCORD)), attachments, now, setTimer, clearTimer,
@@ -251,8 +253,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
             part.forEach(({ index }, at) => { if (had[at]) statuses[index] = 'duplicate'; });
             wanted.forEach(({ index }, at) => { statuses[index] = results[at].status; });
           }
-          // 之前读不了没登记的群（如代次文件暂时没权限）这次读通了、本人入过群：搬来的都是已有原件也照常登记、刷新会话与对齐。
-          if (from === store && !known.has(group) && await from.entered(group, owner)) changed(group);
+          // 列表里没有的群（启动枚举之后才由旧进程写进同一账本等），搬来的全是已有原件也照常登记。
+          await enlist(from, owner, group);
           if (from === store) await recoverInvites(from, owner, group, undelivered);
           return statuses;
         }, { full });
@@ -358,11 +360,35 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     retryLater();
   }
 
+  // 账本 `from` 里本人 `owner` 入过、还没登记的群补登记：找回没送出的邀请，再登记（会话、对齐随之）。
+  // 读完后提交前核对仍是同一份账本、引擎没停、仍没登记；读不了就抛出。
+  async function enlist(from, owner, group) {
+    if (known.has(group) || !await from.entered(group, owner)) return;
+    const invites = new Map();
+    await recoverInvites(from, owner, group, invites);
+    if (from !== store || stopped || known.has(group)) return;
+    for (const [hash, one] of invites) undelivered.set(hash, one);
+    changed(group);
+  }
+
+  // 启动时没登记的 held 群再读一次：读通了就不再等、交给 enlist；还读不了的 60 秒后再试。
+  async function revisit() {
+    const from = store, owner = root, waiting = held;
+    for (const group of [...waiting]) {
+      try { await enlist(from, owner, group); } catch { continue; }
+      if (from !== store || stopped) return;
+      waiting.delete(group);
+    }
+    if (waiting.size) retryLater();
+  }
+
   // ---- 对齐：每个在籍的群连上能搬运的群友、刷新邻居快照、补投邀请；不该连的断开 -----------------------------------------
   async function reconcile() {
     upkeep.retry();
     if (!store) return;
     try { await replicate(); } catch { retryLater(); }
+    if (!store) return;
+    await revisit();
     if (!store) return;
     const reach = carriers(view), wanted = new Set(), terms = new Map();
     for (const group of known) {
@@ -436,10 +462,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (nextView.selfRoot !== root) {
       // 先在临时变量里把群目录与各群状态全部载入，成功了才连同新的 Accord 快照一并换上；失败就抛出，view、root 都不变，
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
-      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map();
+      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map(), nextHeld = new Set();
       const nextInbox = nextStore ? (await nextStore.inboxKey()).publicKey : null;
       if (nextStore) await friendAdd.recover(nextStore, nextRoot);
-      if (nextStore) for (const group of await nextStore.groups()) {
+      if (nextStore) for (const group of await nextStore.groups({ held: nextHeld })) {
         nextKnown.push(group);
         await recoverInvites(nextStore, nextRoot, group, nextInvites);
       }
@@ -452,6 +478,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       fullAt = 0;
       root = nextRoot;
       store = nextStore;
+      held = nextHeld;
       inbox = nextInbox;
       friendAdd.reset();
       for (const group of nextKnown) { known.add(group); upkeep.reclaimSoon(group); }

@@ -8,10 +8,10 @@
 //   没有 state.json、完整的首行又认不出群的目录按目录名同样隔离（不读旧裸行推断群籍；只有半截首行的不动）。
 //   原群 ID 路径随之从空状态重来，本人其他电脑的搬运记录（group-carry.mjs）经既有扫描与验签补齐前置后才重新落盘、投影。隔离副本不自动覆写或合并。
 //   隔离 rename 失败就不动原文件，该群这次报损坏错误、下次访问再试；读盘等普通文件系统错误照常抛出，不隔离。
-// - 重建代次：与群目录同级的 `groups-v2/<groupHash>.rebuild.json`（群枚举跳过它）`{ v: 1, generation, used }`，没有即第 0 代。
+// - 重建代次：身份账本根下的 `<rootDir>/<groupHash>.rebuild.json`（临时文件也在这里，不进 groups-v2，旧版枚举群目录不会碰到）`{ v: 1, generation, used }`，没有即第 0 代。
 //   隔离时先原子写下新一代（上一代 + 1，used 为假），再 rename 坏目录：写不进就不动坏目录、这次扣住这个群；
 //   写下了而 rename 失败或进程就此中断，标记留着，下次隔离沿用这一代（used 为假说明这一代还没写过事件、没发出过游标），不回退也不白涨。
-//   这一代第一次往日志追加事件前把 used 记为真。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读。
+//   这一代第一次往日志追加事件前把 used 记为真。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读；groups() 把这样跳过的群报给调用方。
 //   隔离目录只在隔离时用到，平时载入不读。
 //   对外同步游标（pull / events 的数字串）第 g 代是 `g × 10¹² + logSeq`：别的代的游标（隔离前对端手里的、上一次重建的）从这一代日志的开头给，
 //   重复的由对端去重；这一代的照常分页。
@@ -62,7 +62,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
   // 目录 `name` 的重建代次标记 `{ v, generation, used }`；读不了或认不出就扣住这个群这一轮（不能重放的错，不隔离）。`label` 写进日志。
   async function markOf(name, label) {
-    const path = join(base, `${name}${REBUILD}`);
+    const path = join(rootDir, `${name}${REBUILD}`);
     let mark, problem;
     try {
       const bytes = await readOrNull(path);
@@ -71,14 +71,14 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       if (mark?.v === 1 && usable(mark.generation) && mark.generation > 0 && typeof mark.used === 'boolean') return mark;
       problem = '认不出重建代次';
     } catch (e) { problem = `读不了（${e?.code ?? e?.message ?? e}）`; }
-    const error = Object.assign(new Error(`${label}的重建代次 ${path} ${problem}，这一轮暂不可用`), { unreplayable: true });
+    const error = Object.assign(new Error(`${label}的重建代次 ${path} ${problem}，这一轮暂不可用`), { unreplayable: true, held: true });
     console.error(`[friend-chat] ${error.message}`);
     throw error;
   }
 
   async function writeMark(name, mark) {
-    const target = join(base, `${name}${REBUILD}`), temporary = `${target}.${process.pid}.${++counter}.tmp`;
-    await mkdir(base, { recursive: true, mode: 0o700 });
+    const target = join(rootDir, `${name}${REBUILD}`), temporary = `${target}.${process.pid}.${++counter}.tmp`;
+    await mkdir(rootDir, { recursive: true, mode: 0o700 });
     try {
       await writeFile(temporary, `${JSON.stringify(mark)}\n`, { mode: 0o600 });
       await rename(temporary, target);
@@ -328,14 +328,13 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /**
      * 磁盘上的群 ID：取自 state.json，没有它（如建群落盘了日志、还没写 state.json 就中断）就取 events.ndjson 第一行的群；完整首行认不出群的目录按目录名隔离。
-     * 逐个载入，日志不能重放的（已隔离或隔离失败）不列，不拖累别的群。
+     * 逐个载入，日志不能重放的（已隔离或隔离失败）不列，不拖累别的群；其中只因代次文件读不了或认不出而没列的群放进 `held`（给了的话）。
      */
-    async groups() {
+    async groups({ held } = {}) {
       let dirs;
       try { dirs = await readdir(base); } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
       const found = [];
       for (const dir of dirs) {
-        if (dir.includes(REBUILD)) continue;
         let group = JSON.parse((await readOrNull(join(base, dir, STATE))) ?? 'null')?.group;
         if (group === undefined) {
           const bytes = await readOrNull(join(base, dir, EVENTS)), end = bytes?.indexOf(0x0a) ?? -1;
@@ -345,7 +344,11 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
             continue;
           }
         }
-        if (isGroupId(group) && digest(group) === dir && await serial(group, entry => !entry.isolated).catch(e => { if (e?.unreplayable) return false; throw e; })) found.push(group);
+        if (isGroupId(group) && digest(group) === dir && await serial(group, entry => !entry.isolated).catch(e => {
+          if (!e?.unreplayable) throw e;
+          if (e.held) held?.add(group);
+          return false;
+        })) found.push(group);
       }
       return found;
     },
