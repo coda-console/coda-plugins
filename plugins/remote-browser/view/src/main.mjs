@@ -290,7 +290,7 @@ const actions = {
     return !!text && keep(text);
   },
   // 只能在用户点按里调用。
-  paste: () => coda.paste().then(text => { if (text) type(text); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
+  paste: () => coda.paste().then(text => { if (text) insert(text); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
   // 字确实到了本机剪贴板才剪。
   async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
 };
@@ -436,6 +436,7 @@ function compose(text) {
 }
 function latches() { for (const button of document.querySelectorAll('[data-latch]')) button.setAttribute('aria-pressed', keyboard.latched.has(button.dataset.latch)); }
 function type(text) { if (link.live) keyboard.type(text); latches(); }
+function insert(text) { if (link.live) keyboard.paste(text); latches(); }
 function tap(key) { if (link.live) keyboard.tap(key); latches(); }
 
 addEventListener('keydown', event => {
@@ -460,7 +461,7 @@ ime.addEventListener('beforeinput', event => {
   else if (['insertLineBreak', 'insertParagraph'].includes(event.inputType)) tap('Enter');
   else if (event.inputType === 'deleteContentBackward') tap('Backspace');
 });
-ime.addEventListener('paste', event => { event.preventDefault(); type(event.clipboardData.getData('text/plain')); });
+ime.addEventListener('paste', event => { event.preventDefault(); insert(event.clipboardData.getData('text/plain')); });
 ime.addEventListener('compositionupdate', event => compose(event.data));
 ime.addEventListener('compositionend', event => { compose(''); type(event.data); ime.value = ''; });
 ime.addEventListener('blur', () => { typing.close(); compose(''); keyboard.latched.clear(); latches(); });

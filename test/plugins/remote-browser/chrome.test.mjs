@@ -55,6 +55,18 @@ const PAGES = {
     <button ${box('image', 320)} onclick="const c=document.createElement('canvas');c.width=c.height=2;c.toBlob(b=>navigator.clipboard.write([new ClipboardItem({'image/png':b})]).then(()=>document.title='图写了'))">图</button>
     <input ${box('field', 380)} value=码-选中的 onfocus="this.select()">
     <iframe src="http://localhost:${port}/copy-frame" style="position:absolute;left:20px;top:440px;width:200px;height:40px;border:0"></iframe>`,
+  // 明文网页没有剪贴板接口。`x` 开头的取消了复制。
+  '/plain': () => `<title>明文</title><body style="margin:0"><input ${box('field', 20)} value=明文码 onfocus="this.select()">
+    <button ${box('same', 80)} onclick="field.select();document.execCommand('copy')">复制</button>
+    <button ${box('xcopy', 140)} onclick="stop=1;field.select();document.execCommand('copy');stop=0;document.title='取消复制'">取消复制</button>
+    <button ${box('xcut', 200)} onclick="stop=1;field.select();document.execCommand('cut');stop=0;document.title='取消剪切'">取消剪切</button>
+    <button ${box('own', 260)} onclick="own=1;document.execCommand('copy');own=0">自己写</button>
+    <button ${box('cut', 320)} onclick="field.select();document.execCommand('cut')">剪切</button>
+    <script>let stop = 0, own = 0; for (const name of ['copy', 'cut']) addEventListener(name, event => { if (stop || own) event.preventDefault(); if (own) event.clipboardData.setData('text/plain', '自己写的'); });</script>`,
+  // 抬手被网页取消，Chrome 不会替它给焦点。
+  '/rich': () => `<title>富文本</title><body style="margin:0;font:20px/40px monospace"><input ${box('other', 20)} oninput="document.title='错了'">
+    <div ${box('area', 80)} contenteditable oninput="document.title=this.textContent"><b><span id=inner>里面的字</span></b></div>
+    <script>area.addEventListener('touchend', event => event.preventDefault(), { passive: false })</script>`,
   '/press': port => `<title>长按</title><body style="margin:0;font:20px/40px monospace">
     <p ${box('code', 20, 'margin:0;white-space:nowrap')}>码： 4/0Ab-C_d 后面</p><input ${box('only', 80)} readonly value="只读 码"><input ${box('empty', 140)}><input ${box('secret', 200)} type=password value=不能给>
     <div ${box('still', 260, 'user-select:none')}>不让选</div><div ${box('own', 320)}>自己处理</div><div ${box('host', 380)}></div><button ${box('held', 500)}>按住验证</button>
@@ -362,6 +374,42 @@ test('手指长按：选中没有空格的一整串，说选了什么；不该�
   // 拖着的手指刚抬起就换连接，Chrome 有时不再把触摸交给这个标签页里的网页：等抬手做完，别带累后面的用例。
   await sleep(200);
   assert.equal(said().length, 6, '滑开了');
+});
+
+test('网页取消了复制、剪切：剪贴板里的旧字不当成新复制的；明文网页也一样', { skip }, async () => {
+  for (const host of ['127.0.0.1', '0.0.0.0']) {
+    const page = await phone('/plain'), told = () => page.events('copied').map(({ text }) => text);
+    const url = `http://${host}:${server.address().port}/plain?${host}`;
+    await page.act({ action: 'goto', url });
+    await until('载入', () => { const now = page.events('page').at(-1); return now.url === url && !now.loading; });
+    await sleep(300);
+    let count = 0;
+    const says = async (top, text) => { await tap(page, top); await until(text, () => told().length > count); await sleep(300); assert.deepEqual(told().slice(count++), [text], host); };
+    await says(80, '明文码');
+    for (const [top, title] of [[140, '取消复制'], [200, '取消剪切']]) {
+      await tap(page, top);
+      await titled(page, title);
+      await sleep(400);
+      assert.equal(told().length, count, `${host} ${title}`);
+    }
+    // 同样的字真的又复制了一次，照说。
+    await says(80, '明文码');
+    await says(260, '自己写的');
+    await says(320, '明文码');
+  }
+});
+
+test('长按富文本里的一小段：焦点进了编辑区才给粘贴，字落在那里，不落在原来的输入框', { skip }, async () => {
+  const page = await phone('/rich');
+  await tap(page, 20);
+  await until('原来的焦点', () => page.events('focus').at(-1)?.input === 'text');
+  await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x: 60, y: 100 }] }]);
+  await until('长按', () => page.events('picked').length);
+  await page.input([{ type: 'touch', phase: 'end', points: [] }]);
+  await sleep(200);
+  assert.deepEqual(page.events('picked').map(({ text, editable }) => [text, editable]), [['', true]]);
+  await page.input([{ type: 'text', text: '贴' }]);
+  await until('落在编辑区', () => /^里.*贴.*字$|^贴里面的字$|^里面的字贴$/.test(page.events('page').at(-1).title));
 });
 
 test('正在输入的框滚进视口，回答它在视口里的上下边；不在输入时没有', { skip }, async () => {

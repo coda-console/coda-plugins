@@ -625,6 +625,60 @@ test('焦点、文件选择、下载、网页跳到不许去的地方', async t 
   assert.equal(chrome.of('Browser.setDownloadBehavior')[0].params.behavior, 'deny');
 });
 
+test('网页复制了：字给复制那一刻正在看的设备，读到一半换了设备就不给；不肯定写了的，与上次不同才给', async t => {
+  let clip = '甲', hold = false;
+  const answers = { 'Runtime.evaluate': ({ expression }) => expression.includes('text => (') ? hold ? null : { result: { value: clip } } : { result: { value: true } } };
+  const { remote, page, chrome } = await opened(t, { answers, as: PHONE });
+  const told = who => who.events('copied').map(({ text }) => text);
+  const copied = async (sure, wait = 30) => {
+    chrome.emit('Runtime.bindingCalled', { name: 'codaRemoteBrowserTell', executionContextId: 1, payload: JSON.stringify({ kind: 'copied', sure }) }, 's-t1');
+    await tick();
+    t.mock.timers.tick(wait);
+    // 读一次要与 Chrome 来回好几趟。
+    await tick(100);
+  };
+  await copied(true);
+  await copied(true);
+  assert.deepEqual(told(page), ['甲', '甲']);
+  await copied(false);
+  assert.deepEqual(told(page), ['甲', '甲'], '取消了的复制，剪贴板里还是旧的');
+  clip = '乙';
+  await copied(false);
+  assert.deepEqual(told(page), ['甲', '甲', '乙']);
+  // 复制完马上弹窗，没说剪贴板变了：弹窗没了自己看，变了才给。
+  const dialog = async () => {
+    chrome.emit('Page.javascriptDialogOpening', { type: 'alert', message: '已复制', url: 'https://a.example/' }, 's-t1');
+    chrome.emit('Page.javascriptDialogClosed', {}, 's-t1');
+    await tick();
+    t.mock.timers.tick(30);
+    await tick(100);
+  };
+  await dialog();
+  assert.equal(told(page).length, 3);
+  clip = '弹窗前';
+  await dialog();
+  assert.deepEqual(told(page).slice(3), ['弹窗前']);
+  // 正在读；还没开始读。
+  const next = async () => { const other = client(remote, LOCAL); await other.connect(); await other.view(); return other; };
+  hold = true;
+  await copied(true);
+  const second = await next();
+  chrome.reply('Runtime.evaluate', { result: { value: '丙' } });
+  await tick(100);
+  hold = false;
+  assert.deepEqual([told(page).length, told(second)], [4, []]);
+  clip = '丁';
+  await copied(true, 10);
+  const third = client(remote, PHONE);
+  await third.connect();
+  await third.view();
+  t.mock.timers.tick(30);
+  await tick(100);
+  assert.deepEqual([told(second), told(third)], [[], []]);
+  await copied(true);
+  assert.deepEqual(told(third), ['丁']);
+});
+
 test('网页开的窗口直接切过去，关了回到原来那页；最后一页关了开一张空白的', async t => {
   const { page, chrome } = await opened(t);
   chrome.page('https://popup.example/');

@@ -38,12 +38,23 @@ function world(binding) {
   const press = (event, path) => {
     const [element] = path, { clientX: x, clientY: y } = event.touches[0], input = typed(element);
     if (began !== event || event.defaultPrevented || element.closest('button, [role=button]')) return;
-    if (input !== null || typeof element.selectionStart === 'number') {
-      element.focus({ preventScroll: true });
-      if (input !== 'richtext') element.select();
-      return tell({ kind: 'picked', text: input === 'richtext' || element.type === 'password' ? '' : element.value, editable: input !== null });
-    }
     const { offsetNode: node, offset } = document.caretPositionFromPoint(x, y, { shadowRoots: path.filter(each => each instanceof ShadowRoot) }) ?? {};
+    // 能粘贴的：焦点真的进去了才算，不然字会落到别的输入框里。
+    const enter = host => { host.focus({ preventScroll: true }); return document.hasFocus() && focused() === host; };
+    if (input === 'richtext') {
+      // 按到的多半是编辑区里的一小段，能得到焦点的是整个编辑区。
+      let host = element;
+      while (host.parentElement?.isContentEditable) host = host.parentElement;
+      if (!enter(host)) return;
+      if (host.contains(node)) getSelection().collapse(node, offset);
+      return tell({ kind: 'picked', text: '', editable: true });
+    }
+    if (input !== null || typeof element.selectionStart === 'number') {
+      const entered = enter(element), text = element.type === 'password' ? '' : element.value;
+      element.select();
+      if (text || (entered && input !== null)) tell({ kind: 'picked', text, editable: entered && input !== null });
+      return;
+    }
     if (node?.nodeType !== Node.TEXT_NODE || getComputedStyle(node.parentElement).userSelect === 'none') return;
     const range = document.createRange(), before = node.data.slice(0, offset).match(/\S*$/)[0].length, after = node.data.slice(offset).match(/^\S*/)[0].length;
     range.setStart(node, offset - before);
@@ -97,11 +108,14 @@ function world(binding) {
   if (document.hasFocus()) focus(document.activeElement);
   document.addEventListener('click', event => { if (event.isTrusted && typed(target(event))) tell({ kind: 'tap' }); }, true);
 
-  // 网页写了剪贴板：只说一声，字由 browser.mjs 去读。`copy`、`cut` 在写进去之前就来，等这一下做完再说；网页自己调剪贴板接口的，
-  // 只有 `clipboardchange`（Chrome 144 起，https 网页，用户在这一页操作过才有）。同一次复制可能说好几声。
-  const copied = () => tell({ kind: 'copied' });
-  for (const name of ['copy', 'cut']) document.addEventListener(name, event => { if (event.isTrusted) setTimeout(copied); }, true);
-  navigator.clipboard?.addEventListener('clipboardchange', copied);
+  // 网页写了剪贴板：只说一声，字由 browser.mjs 去读。`clipboardchange` 是真的写了才有（Chrome 144 起，https 网页，用户在这一页操作过）。
+  // 没有它的网页只能看 `copy`、`cut`：它们在写之前就来，网页还能取消。等这一下做完，没被取消、又有选中的字，才肯定写了（`sure`）。
+  const copied = sure => tell({ kind: 'copied', sure });
+  if ('onclipboardchange' in (navigator.clipboard ?? {})) navigator.clipboard.addEventListener('clipboardchange', () => copied(true));
+  else for (const name of ['copy', 'cut']) document.addEventListener(name, event => {
+    const writes = !!codaSelected() && (name === 'copy' || typed(focused()) !== null);
+    if (event.isTrusted) setTimeout(() => copied(writes && !event.defaultPrevented));
+  }, true);
 
   // Chrome 只在换网址时报一次标题，网页后来改的由这里报。
   if (globalThis === globalThis.top) {

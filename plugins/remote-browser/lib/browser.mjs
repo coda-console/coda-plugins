@@ -27,7 +27,7 @@ const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title
 
 export class Browser {
   #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null; #stalled = null;
-  #tabs = new Map(); #restoring = false; #closing = false; #desk = null; #copying = null; #reading = Promise.resolve();
+  #tabs = new Map(); #restoring = false; #closing = false; #desk = null; #copying = null; #sure = false; #clip = ''; #reading = Promise.resolve();
   desktop = false;
   tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet; onLoaded = quiet;
 
@@ -326,14 +326,19 @@ export class Browser {
       return (await ask(`(text => (globalThis.pasted = '', text))(globalThis.pasted)`)).result.value;
     } catch (error) { this.#desk = null; throw error; }
   }
-  // 网页复制了：把字交给正在看的人。一次一次地读。
-  #copied(tab) {
-    if (tab !== this.#active || !this.#view) return;
+  // 网页复制了：把字交给那时正在看的人，读的时候换了人就不给。一次一次地读。`sure`：肯定写了；不肯定的，与上次读到的（`#clip`）
+  // 不同才算，不然是网页取消了复制，剪贴板里还是旧的。
+  #copied(tab, sure) {
+    if (tab !== this.#active) return;
+    const { tell } = this;
     clearTimeout(this.#copying);
+    this.#sure ||= sure;
     this.#copying = setTimeout(() => {
+      const certain = this.#sure;
+      this.#sure = false;
       this.#reading = this.#reading.then(async () => {
-        const text = await this.#clipboard();
-        if (text) this.tell({ type: 'copied', text: short(text) });
+        const before = this.#clip, text = this.#clip = await this.#clipboard();
+        if (text && (certain || text !== before) && tell === this.tell) tell({ type: 'copied', text: short(text) });
       }).catch(quiet);
     }, COPIED);
   }
@@ -471,6 +476,8 @@ export class Browser {
     'Page.javascriptDialogClosed': (_, tab) => {
       tab.dialog = null;
       this.#changed();
+      // 复制完马上弹窗的，Chrome 有时不再说剪贴板变了：弹窗没了，自己看一眼。
+      this.#copied(tab, false);
       if (tab === this.#active) this.onShown();
     },
     'Page.fileChooserOpened': ({ mode }) => this.tell({ type: 'file', multiple: mode === 'selectMultiple', message: '远程浏览器里还不能选文件上传' }),
@@ -481,7 +488,7 @@ export class Browser {
       if (kind === 'select') return void this.#offer(tab, session, executionContextId, told).catch(quiet);
       // 排在它引起的焦点变化后面说。
       if (kind === 'tap') return queueMicrotask(() => { if (tab === this.#active) this.tell({ type: 'tap' }); });
-      if (kind === 'copied') return this.#copied(tab);
+      if (kind === 'copied') return this.#copied(tab, told.sure);
       if (kind === 'picked') { if (tab === this.#active) this.tell({ type: 'picked', text: short(told.text), editable: told.editable }); return; }
       if (kind === 'title') { tab.title = told.title; return this.#changed(); }
       // 焦点从一个框架移到另一个，两边各报一次：离开的只能清掉自己报的。

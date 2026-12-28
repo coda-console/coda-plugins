@@ -63,6 +63,10 @@ export class Keyboard {
   type(text) {
     const [first, ...rest] = text;
     if (first && this.latched.size && code(first)) { this.tap(first); text = rest.join(''); }
+    this.paste(text);
+  }
+  // 粘贴的字原样送去，按着的修饰键不管它，也就此松开。
+  paste(text) {
     this.latched.clear();
     for (const part of pieces(text)) this.#send({ type: 'text', text: part });
   }

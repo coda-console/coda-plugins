@@ -241,7 +241,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。一个都没有时，机主�
 | `dialog` | `dialog: null` 或 `{ kind, message, default, url }`，`kind` 是 `alert`、`confirm`、`prompt`、`beforeunload` |
 | `select` | `select: null` 或 `{ id, multiple, options: [{ index, label, group, disabled, selected }], rect }`；`rect` 是 `{ x, y, width, height }`，算不出时为 `null` |
 | `tap` | 无：刚才点到了能打字的地方，在它引起的 `focus` 之后；网页自己聚焦不说，网页取消了触摸又没让那里得到焦点的也不说 |
-| `copied` | `text`：网页写了剪贴板，里面的文字；没有文字的不说，超过 10 万字的是 `null` |
+| `copied` | `text`：网页写了剪贴板，里面的文字；没有文字的、网页取消了复制的不说，只说给复制那一刻的这次连接，超过 10 万字的是 `null` |
 | `picked` | `text, editable`：手指长按选中的文字，太长同上；空的、密码框里的是空串，`editable` 是按在能打字的地方。两样都没有的不说 |
 | `file` | `multiple, message`：文件选择被拦下 |
 | `download` | `url, name, message`：下载被取消 |
