@@ -114,6 +114,13 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
 
+**客体的 `git`（1.37.3 起）。** Claude Code 会自己启动 `git`（不经 Bash），在客体里跑就要隔着网络挂载遍历仓库，看得到整台项目机时还会跟到工作区以外的 worktree `.git/`。所以客体的 `/usr/bin/git` 和 `/bin/git` 只有两种结果：
+
+- **交给项目机。** 项目机在 `coda.workspace-files` 握手的 `projectEnvironment.readonlyPrograms` 里声明了 `git`，运行器又支持时（Linux 要 `features` 含 `exec-read`，Mac 另要 `exec-read-local`），两个路径各下发一条 `provider-read`：`program` 为 `git`，`argv0` 为 `false`，`local` 在 Linux 上是 `/bin/false`，在 Mac 上是 `/usr/bin/false`。项目机做一次只读运行，不弹审批卡；它不接这次运行时，客体里启动的是 `local`，命令以失败结束。Mac 上这两个路径同时移出 `view.absent`。
+- **隐藏。** 否则（旧项目机、旧运行器，以及没有项目机信息的目录探测），客体里没有 `git`：Linux 上是两条 `exec.rules` `refuse`（`ENOENT`），Mac 上两个路径留在 `view.absent`。
+
+Mac 上只有项目机声明了 `git` 时，预检才会多读一次运行器的 `version --json` 查 `exec-read-local`，读不到就按隐藏处理。Bash 里写的 `git` 命令照旧在项目机上执行，不受这两种结果影响。
+
 **看到整台项目机（1.37.0 起，目前只在 Linux 出借生效）。** Claude Code 会把后台命令的输出、太长的结果写进自己的临时目录，再让模型用 `cat` 或 `Read` 去看。命令在项目机上跑，这个目录却在出借机上，`cat` 就读不到。所以运行器的 `features` 含 `machine-tree`，项目机又在 `projectEnvironment` 里给了 `sessionTmp` 时：
 
 - 描述的 `requires` 加 `machine-tree`，客体看到项目机的整棵目录树，路径与项目机相同。仍在出借机上的只有 Claude Code 自己运行要用的 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib32`、`/lib64`、`/libx32`、`/etc`、`/proc`、`/sys`、`/dev`、`/run` 和客体的 `/workspace`（含私有 HOME）。这张名单由运行器定死，不随出借机的系统配置变（解析器配置指到 `/var` 之类的目录也不占用它），插件照它判断。这些路径用 `Read` 读到的是出借机的内容，要看项目机的就在 Bash 里 `cat`。
@@ -128,7 +135,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `exec.rules` 里一条 `provider-read`：`/usr/bin/rg`，`program` 为 `rg`，`local` 是 `harness.source`，`argv0` 为 `rg`。
 - `harness.env` 里 `USE_BUILTIN_RIPGREP=0`。Claude Code 因此在客体的 `PATH`（`/bin:/usr/bin`）里找 `rg`，找到的就是这条规则。
 
-启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收到的描述与以前相同。
+启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收不到这两样。
 
 **审批。** 审批分两层，各管各的。
 
@@ -182,7 +189,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
-- `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell）。客体不能访问项目机的钥匙串。
+- `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell；git 由项目机运行时不去掉，见上文「客体的 `git`」）。客体不能访问项目机的钥匙串。
 
 **凭据。** `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN` 由 `harness.env` 传入，客体不声明凭据文件，拒绝执行 `/usr/bin/security`。`CODA_CLAUDE_OAUTH_TOKEN_FILE` 仍在出借机展开成 OAuth token，优先于云服务商设置。模型目录继续由出借机 SDK 探测，没有登录时 `readiness.credentials.state` 为 `missing`。
 

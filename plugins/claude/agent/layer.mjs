@@ -43,6 +43,13 @@ const SECURITY = '/usr/bin/security';
 // which by that name is ripgrep. The guest's PATH (`/bin:/usr/bin`) has it at this rule once Claude Code is told to take the PATH's.
 // Only Linux lending does this for now.
 const RG = '/usr/bin/rg';
+// The guest's `git`, which would walk the workspace's repository over its mount (a worktree's, outside it, with `machine-tree`).
+// Where the project machine says it runs `git` read-only (`projectEnvironment.readonlyPrograms`) and the runner can have it
+// (lend@1 `provider-read`), it does so unasked; where not, the guest has no `git`. `local` is what the guest starts in place of a
+// run that machine does not take: it only fails.
+const GIT = ['/usr/bin/git', '/bin/git'];
+const hostGit = facts => Array.isArray(facts?.readonlyPrograms) && facts.readonlyPrograms.includes('git');
+const gitReads = local => GIT.map(path => ({ path, action: 'provider-read', program: 'git', local, argv0: 'false' }));
 const MCP_CONFIG = '.coda-mcp.json';
 // Claude Code's own shell stays in the guest: what it starts by itself (`<shell> -c env`, before its first command) is neither asked
 // about on the project machine nor told of that machine's environment.
@@ -68,8 +75,8 @@ const LINUX_LOOPBACK = 'loopback.layer.test';
 const LOOPBACK_URL = /^(https?):\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?(?=[/?#]|$)/i;
 // Claude Code's own variables. The rest of the lender's environment, its locale too, stays out of the guest.
 const OWN = /^(?:(?:CLAUDE|ANTHROPIC|ENABLE|DISABLE|BUN|MCP)_\w+|TZ)$/;
-// Measured with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git,
-// and no keychain of the project machine's.
+// Measured with Claude Code 2.1.333 (nocturne lend/tests/claude-transparent.test.mjs): no managed settings, no git
+// (but where the project machine runs it, GIT), and no keychain of the project machine's.
 const ABSENT = ['/Library', '/Library/Application Support/ClaudeCode/managed-mcp.json',
   '/Library/Application Support/ClaudeCode/managed-settings.d', '/Library/Application Support/ClaudeCode/managed-settings.json',
   '/Library/Managed Preferences/com.anthropic.claudecode.plist', '/Library/Managed Preferences/unknown/com.anthropic.claudecode.plist',
@@ -143,13 +150,14 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
       let refusedAs = 'unavailable', message;
       try {
         const command = claudeBinary(), sha256 = await cliDigest(command, env.CODA_PLUGIN_STATE);
+        const gitRead = result.supportsExecRead && hostGit(facts);
         const description = JSON.stringify(claudeDescriptor({ command, args: [], env }, GUEST_HOME,
-          { linux: true, sha256, execRead: result.supportsExecRead, tmp }));
+          { linux: true, sha256, execRead: result.supportsExecRead, gitRead, tmp }));
         const { stdout, code } = await lendCommand(result.binary, ['check'], { directory, description, signal, timeout: checkTimeoutMs });
         const { schema, supported, ready, startable, readiness } = JSON.parse(stdout);
         if (schema === 'nocturne-lend-check@1' && supported?.ok === true && ready?.ok === true
           && (!directory || startable?.ok === true && code === 0))
-          return { ...result, sha256, tmp };
+          return { ...result, sha256, gitRead, tmp };
         const { reason, message: said } = readiness ?? {};
         if (typeof reason === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(reason)) refusedAs = reason;
         if (typeof said === 'string' && !/[\0\r\n]/.test(said)) message = said.trim();
@@ -182,22 +190,34 @@ export async function layerUnready(candidates, signal, env = process.env, bindin
   return selected.supported ? selected : { ...selected, supported: false, fallback: false };
 }
 
-async function macUnready(candidates, signal, env, binding) {
+// A Mac runner of before takes `provider-read` for a `local` that is the harness alone, and refuses the whole description for
+// another: one that takes it says `exec-read-local`. Where it cannot be asked, the guest has no `git`.
+async function readsLocal(runner, signal, timeout) {
+  try {
+    const { stdout } = await lendCommand(runner, ['version', '--json'], { signal, timeout });
+    return JSON.parse(stdout).features.includes('exec-read-local');
+  } catch { return false; }
+}
+
+async function macUnready(candidates, signal, env, binding, { checkTimeoutMs, facts }) {
   const cloud = env.CODA_CLAUDE_OAUTH_TOKEN_FILE === undefined && cloudRefusal(cloudLogin(env));
   return cloud || selectLayer(candidates, { schema: 'lend@1', requires: nativeLogin(env) ? WITH_LOGIN : REQUIRES }, signal, {
     binding,
     async check(result) {
       try {
-        return { ...result, sha256: await cliDigest(claudeBinary(), env.CODA_PLUGIN_STATE) };
+        const sha256 = await cliDigest(claudeBinary(), env.CODA_PLUGIN_STATE);
+        const gitRead = result.supportsExecRead && hostGit(facts) && await readsLocal(result.binary, signal, checkTimeoutMs);
+        return { ...result, sha256, gitRead };
       } catch { return compatibility('check-failed', result.version, [], '出借机预检 Claude 失败，可重试'); }
     },
   });
 }
 
 // The SDK's launch as a lend@1 description. Paths under the private HOME are the guest's; the MCP configuration goes into it.
-// Of what `layerUnready` chose, `sha256` is the CLI's as it checked it; `execRead`, whether the runner has `exec-read`; `tmp`, the
-// directory on the project machine for Claude Code's temporary files, or none.
-export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead, tmp } = {}) {
+// Of what `layerUnready` chose, `sha256` is the CLI's as it checked it; `execRead`, whether the runner has `exec-read`; `gitRead`,
+// whether the project machine runs the guest's `git`; `tmp`, the directory on the project machine for Claude Code's temporary
+// files, or none.
+export function claudeDescriptor({ command, args, env }, home, { linux = linuxNative(), sha256, execRead, gitRead, tmp } = {}) {
   const tcp = {}, files = { ...NO_SNAPSHOTS };
   const guest = path => {
     const rest = relative(home, path);
@@ -237,6 +257,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
     // Both or neither: told of the PATH's `rg` without the rule, the guest has none there.
     const reads = execRead ? [{ path: RG, action: 'provider-read', program: 'rg', local: command, argv0: 'rg' }] : [];
     if (execRead) vars.USE_BUILTIN_RIPGREP = '0';
+    const git = gitRead ? gitReads('/bin/false') : GIT.map(path => ({ path, action: 'refuse', errno: 'ENOENT' }));
     const requires = native ? LINUX_WITH_LOGIN : LINUX_REQUIRES;
     return {
       schema: 'lend@1', name: 'Claude Code', requires: tmp ? [...requires, MACHINE_TREE] : requires,
@@ -244,21 +265,23 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
         path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
       home: guestHome,
-      exec: { rules: [FORWARDED, ...reads], env: FORWARDED_ENV },
+      exec: { rules: [FORWARDED, ...git, ...reads], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: RUN_LIMIT },
       startupFiles: CLAUDE_STARTUP_FILES,
     };
   }
   if (native) vars.USER = 'claude';
+  const absent = native ? ABSENT : [...ABSENT, SECURITY];
   return {
     schema: 'lend@1', name: 'Claude Code', requires: native ? WITH_LOGIN : REQUIRES,
     ...native && { credentials: [{ id: 'login', version: 'v1', format: 'json', writeback: true,
       path: vars.CLAUDE_CONFIG_DIR + '/.credentials.json', keychainService: keychainService(vars.CLAUDE_CONFIG_DIR), keychainAccount: vars.USER }] },
     harness: { source: command, sha256, argv, env: vars },
     home: guestHome,
-    view: { absent: native ? ABSENT : [...ABSENT, SECURITY] },
-    exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }, FORWARDED], env: FORWARDED_ENV },
+    view: { absent: gitRead ? absent.filter(path => !GIT.includes(path)) : absent },
+    exec: { rules: [native ? { path: SECURITY, action: 'provider' } : { path: SECURITY, action: 'refuse', errno: 'ENOENT' }, FORWARDED,
+      ...gitRead ? gitReads('/usr/bin/false') : []], env: FORWARDED_ENV },
     network: { tcp },
     startupFiles: CLAUDE_STARTUP_FILES,
   };
@@ -269,9 +292,9 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
 // workspace was mounted, the guest's cwd. On Linux the runner keeps the HOME at `home` in the session's own `directory`, where
 // linux.mjs reads and writes its history.
 export function lendProcess(launch, { manifest, callback, home, onRunning, security, stderr = process.stderr, linux = linuxNative(), directory, sha256,
-  execRead, tmp }) {
+  execRead, gitRead, tmp }) {
   // A launch that cannot be described (its MCP configuration unreadable) fails here, before there is a process to wait for.
-  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, tmp });
+  const descriptor = claudeDescriptor(launch, home, { linux, sha256, execRead, gitRead, tmp });
   const adapter = { descriptor, ...descriptor.credentials && lendAuth(launch.env, stderr, security) };
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), killed: false, exitCode: null, signalCode: null });
   const stop = new AbortController(), graceful = linux && nativeLogin(launch.env);
