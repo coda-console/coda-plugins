@@ -60,8 +60,10 @@ export function createFriendAdd(coda, { accord, now, setTimer, clearTimer, host 
   }
 
   // 一条申请所属的群里，本人与对方此刻都还在籍、对方没被拉黑：失去群籍的旧群申请不参与仲裁。
+  // 群日志不能重放（隔离不成、代次认不出）的群这一轮不算共享，别的错照常抛出。
   async function stillShared(group, author, machine) {
-    const info = await ledger().info(group);
+    let info;
+    try { info = await ledger().info(group); } catch (e) { if (e?.unreplayable) return false; throw e; }
     return isMember(info, owner()) && isMember(info, author) && !blockedPeer({ author, machine });
   }
   async function findShared(requests, test, peerOf) {
@@ -167,13 +169,16 @@ export function createFriendAdd(coda, { accord, now, setTimer, clearTimer, host 
 
   // 启动时按 requestId 对照私密状态与本人的群日志，补上中断留下的不一致：落盘了申请、却没追加出 friend-request 的出站申请关掉
   // （销毁私钥，可重新申请）；已追加本人 friend-invite、却还记着待审的入站申请推进为 invited（不重复审批）。
+  // 已签发的从所有读得出的日志（含重建过的）里找；只有没重建过的完整日志才能凭「找不到」断定申请没签出，
+  // 日志隔离了、隔离不成或重建过的群，申请连同私钥留着，等自然过期或明确结案。
   async function recoverFriendAdds(from, root) {
-    const issued = new Set();
+    const issued = new Set(), intact = new Set();
     for (const group of await from.groups()) {
+      if (!await from.rebuilt(group)) intact.add(group);
       for (const { record } of await from.friendEvents(group)) if (record.author === root) issued.add(`${record.body.type}\n${group}\n${record.body.requestId}`);
     }
     for (const one of Object.values(await from.outgoingRequests())) {
-      if (one.status === 'pending' && Object.hasOwn(one, 'recipientPrivateKey') && !issued.has(`friend-request\n${one.group}\n${one.requestId}`)) await from.closeOutgoingRequest(one.requestId, 'failed');
+      if (one.status === 'pending' && Object.hasOwn(one, 'recipientPrivateKey') && intact.has(one.group) && !issued.has(`friend-request\n${one.group}\n${one.requestId}`)) await from.closeOutgoingRequest(one.requestId, 'failed');
     }
     for (const one of Object.values(await from.incomingRequests())) {
       if (one.status === 'pending' && issued.has(`friend-invite\n${one.group}\n${one.requestId}`)) await from.saveIncomingRequest({ requestId: one.requestId, status: 'invited' });

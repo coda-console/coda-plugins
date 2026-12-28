@@ -3,14 +3,25 @@
 // - events.ndjson：每行 { receivedAt, record }，只追加不重写。重放只取签名原件，按行恢复 logSeq。
 //   末尾没写完的半截行（无换行，或最后一行解析不了）按它在原始字节里的起点截掉，前面的历史不动；
 //   与前面已入账的是同一原件的行跳过、留在文件里（换版本时新旧两个进程同时活着，会把同一条各写一遍）；
-//   其余每条完整行都必须直接入账，否则报带行号的损坏错误，不静默丢历史。
+//   其余每条完整行都必须直接入账。做不到（不是合法 JSON、缺 receivedAt / record、签名者公钥不合法、验收不是 accepted / duplicate，如缺 create 的 text）的群整目录
+//   rename 进 `<rootDir>/groups-v2-isolated/<groupHash>.<隔离时刻>.<随机>/`，字节原样、不再被扫描，并记一条带群 ID、原目录、隔离目录、行号与原因的错误日志；
+//   没有 state.json、完整的首行又认不出群的目录按目录名同样隔离（不读旧裸行推断群籍；只有半截首行的不动）。
+//   原群 ID 路径随之从空状态重来，本人其他电脑的搬运记录（group-carry.mjs）经既有扫描与验签补齐前置后才重新落盘、投影。隔离副本不自动覆写或合并。
+//   隔离 rename 失败就不动原文件，该群这次报损坏错误、下次访问再试；读盘等普通文件系统错误照常抛出，不隔离。
+// - 重建代次：与群目录同级的 `groups-v2/<groupHash>.rebuild.json`（群枚举跳过它）`{ v: 1, generation, used }`，没有即第 0 代。
+//   隔离时先原子写下新一代（上一代 + 1，used 为假），再 rename 坏目录：写不进就不动坏目录、这次扣住这个群；
+//   写下了而 rename 失败或进程就此中断，标记留着，下次隔离沿用这一代（used 为假说明这一代还没写过事件、没发出过游标），不回退也不白涨。
+//   这一代第一次往日志追加事件前把 used 记为真。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读。
+//   隔离目录只在隔离时用到，平时载入不读。
+//   对外同步游标（pull / events 的数字串）第 g 代是 `g × 10¹² + logSeq`：别的代的游标（隔离前对端手里的、上一次重建的）从这一代日志的开头给，
+//   重复的由对端去重；这一代的照常分页。
 // - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 // 加好友的私密状态另存 `<stateDir>/roots/<rootHash>/friend-add-secrets.json`（0600，临时文件 + chmod + rename 原子替换，不进事件日志与 state.json）：
 // `{ v: 1, inboxKey, outgoingRequests, incomingRequests }`，inboxKey 是本机持群后端的长期 X25519 收件密钥对，两类申请按 requestId 存；
 // 本机发出的申请带一次性收件私钥 recipientPrivateKey，申请结案、取消、忽略或过期时由 closeOutgoingRequest 立即删掉并落盘。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
@@ -20,10 +31,16 @@ import { generateX25519KeyPair } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
-const EVENTS = 'events.ndjson', STATE = 'state.json', SECRETS = 'friend-add-secrets.json', MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
+const EVENTS = 'events.ndjson', STATE = 'state.json', REBUILD = '.rebuild.json', SECRETS = 'friend-add-secrets.json', ISOLATED = 'groups-v2-isolated', MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
 
 const eventRecord = parsed => (parsed && typeof parsed === 'object' && Number.isSafeInteger(parsed.receivedAt) && parsed.receivedAt >= 0 && parsed.record && typeof parsed.record === 'object' && !Array.isArray(parsed.record) ? parsed.record : null);
-const corrupt = (line, reason) => new Error(`events.ndjson 第 ${line} 行损坏：${reason}`);
+const corrupt = (line, reason) => Object.assign(new Error(`events.ndjson 第 ${line} 行损坏：${reason}`), { unreplayable: true });
+// 一代同步游标的区间，也是普通日志序号的上界；代次要让这一代与下一代的游标都在安全整数内。
+const SPAN = 1e12, SYNC_CURSOR = /^[1-9]\d{0,15}$/;
+const usable = generation => Number.isSafeInteger(generation) && generation >= 0 && (generation + 2) * SPAN <= Number.MAX_SAFE_INTEGER;
+// 对外同步游标换成第 `generation` 代的本地 logSeq：别的代的从头给，格式不对的原样交给状态机报错。
+const localCursor = (after, generation) => (typeof after !== 'string' || !SYNC_CURSOR.test(after) ? after
+  : Math.floor(Number(after) / SPAN) === generation && Number(after) % SPAN ? String(Number(after) % SPAN) : undefined);
 const readOrNull = async path => {
   try { return await readFile(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
 };
@@ -43,8 +60,70 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     return result;
   }
 
+  // 目录 `name` 的重建代次标记 `{ v, generation, used }`；读不了或认不出就扣住这个群这一轮（不能重放的错，不隔离）。`label` 写进日志。
+  async function markOf(name, label) {
+    const path = join(base, `${name}${REBUILD}`);
+    let mark, problem;
+    try {
+      const bytes = await readOrNull(path);
+      if (bytes === null) return { v: 1, generation: 0, used: true };
+      try { mark = JSON.parse(bytes); } catch {}
+      if (mark?.v === 1 && usable(mark.generation) && mark.generation > 0 && typeof mark.used === 'boolean') return mark;
+      problem = '认不出重建代次';
+    } catch (e) { problem = `读不了（${e?.code ?? e?.message ?? e}）`; }
+    const error = Object.assign(new Error(`${label}的重建代次 ${path} ${problem}，这一轮暂不可用`), { unreplayable: true });
+    console.error(`[friend-chat] ${error.message}`);
+    throw error;
+  }
+
+  async function writeMark(name, mark) {
+    const target = join(base, `${name}${REBUILD}`), temporary = `${target}.${process.pid}.${++counter}.tmp`;
+    await mkdir(base, { recursive: true, mode: 0o700 });
+    try {
+      await writeFile(temporary, `${JSON.stringify(mark)}\n`, { mode: 0o600 });
+      await rename(temporary, target);
+    } catch (e) { await rm(temporary, { force: true }).catch(() => {}); throw e; }
+  }
+
+  // 把 groups-v2 下的目录 `name` 原样移进隔离处：先确立新一代代次并落盘，再 rename；给新一代的标记。
+  // 任一步失败都不动坏目录、抛出 `error`（不能重放的那个错），已写下的代次留着。`label` 写进日志。
+  async function isolate(name, label, error) {
+    const from = join(base, name), target = join(rootDir, ISOLATED, `${name}.${now()}.${randomBytes(4).toString('hex')}`);
+    let mark;
+    try {
+      const current = await markOf(name, label);
+      mark = current.used ? { v: 1, generation: current.generation + 1, used: false } : current;
+      if (!usable(mark.generation)) throw new Error('重建代次用完了');
+      if (mark !== current) await writeMark(name, mark);
+    } catch (e) {
+      console.error(`[friend-chat] ${label}的日志不能重放（${from}，${error.message}），没能确立新一代重建代次，原文件未动，暂不可用：`, e?.message ?? e);
+      throw error;
+    }
+    try {
+      await mkdir(join(rootDir, ISOLATED), { recursive: true, mode: 0o700 });
+      await rename(from, target);
+    } catch (e) {
+      console.error(`[friend-chat] ${label}的日志不能重放（${from}，${error.message}），已确立第 ${mark.generation} 代，隔离到 ${target} 失败，原文件未动，下次再试：`, e?.message ?? e);
+      throw error;
+    }
+    console.error(`[friend-chat] ${label}的日志不能重放（${error.message}），已把 ${from} 原样移到 ${target}，原处换第 ${mark.generation} 代，等本人其他电脑的搬运记录补齐后恢复`);
+    return mark;
+  }
+
+  // 载入群；日志不能重放的整目录移进隔离处，给一份空的、标了 isolated 的新一代状态（groups() 据此不列它）。
   async function load(group) {
     if (loaded.has(group)) return loaded.get(group);
+    const label = `群 ${group} `, mark = await markOf(digest(group), label);
+    let entry;
+    try { entry = { ...await replay(group), mark }; } catch (e) {
+      if (!e?.unreplayable) throw e;
+      entry = { state: createGroupState(group), size: 0, peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], isolated: true, mark: await isolate(digest(group), label, e) };
+    }
+    loaded.set(group, entry);
+    return entry;
+  }
+
+  async function replay(group) {
     const dir = dirOf(group), path = join(dir, EVENTS), state = createGroupState(group), bytes = await readOrNull(path);
     let size = 0;
     for (let line = 1; bytes && size < bytes.length; line++) {
@@ -57,6 +136,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       }
       const record = eventRecord(parsed);
       if (!record) throw corrupt(line, '缺少有效的 receivedAt 或 record');
+      if (!isAuthor(signerOf(record))) throw corrupt(line, '签名者公钥不合法');
       const { status, reason } = state.accept(record, signerOf(record));
       if (status !== 'accepted' && status !== 'duplicate') throw corrupt(line, reason ?? status);
       size = end + 1;
@@ -64,9 +144,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     if (bytes && size < bytes.length) await truncate(path, size);
     const saved = JSON.parse((await readOrNull(join(dir, STATE))) ?? 'null');
     for (const record of saved?.neighbors ?? []) state.accept(record, signerOf(record));
-    const entry = { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
-    loaded.set(group, entry);
-    return entry;
+    return { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
   }
 
   async function saveState(group, entry) {
@@ -84,11 +162,17 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     const path = join(dirOf(group), EVENTS), before = entry.size;
     try {
       await mkdir(dirOf(group), { recursive: true, mode: 0o700 });
+      if (appended.length && !entry.mark.used) {
+        // 这一代要开始发出游标了：先记下，再追加。
+        await writeMark(digest(group), { ...entry.mark, used: true });
+        entry.mark = { ...entry.mark, used: true };
+      }
       if (appended.length) {
         const receivedAt = now();
         const batch = Buffer.from(appended.map(({ record }) => `${JSON.stringify({ receivedAt, record })}\n`).join(''));
         await appendFile(path, batch, { mode: 0o600 });
         entry.size += batch.length;
+        entry.isolated = false;
       }
       if (stateChanged) await saveState(group, entry);
     } catch (e) {
@@ -242,24 +326,38 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     consumed: (group, hash) => serial(group, ({ state }) => state.consumed(hash)),
     has: (group, hash) => serial(group, ({ state }) => state.has(hash)),
 
-    /** 磁盘上的群 ID：取自 state.json，没有它（如建群落盘了日志、还没写 state.json 就中断）就取 events.ndjson 第一行的群。 */
+    /**
+     * 磁盘上的群 ID：取自 state.json，没有它（如建群落盘了日志、还没写 state.json 就中断）就取 events.ndjson 第一行的群；完整首行认不出群的目录按目录名隔离。
+     * 逐个载入，日志不能重放的（已隔离或隔离失败）不列，不拖累别的群。
+     */
     async groups() {
       let dirs;
       try { dirs = await readdir(base); } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
       const found = [];
       for (const dir of dirs) {
+        if (dir.includes(REBUILD)) continue;
         let group = JSON.parse((await readOrNull(join(base, dir, STATE))) ?? 'null')?.group;
         if (group === undefined) {
           const bytes = await readOrNull(join(base, dir, EVENTS)), end = bytes?.indexOf(0x0a) ?? -1;
           try { group = end > 0 ? eventRecord(JSON.parse(bytes.subarray(0, end).toString('utf8')))?.body?.group : undefined; } catch {}
+          if (end >= 0 && !(isGroupId(group) && digest(group) === dir)) {
+            await isolate(dir, `目录 ${dir} `, corrupt(1, '认不出是哪个群')).catch(() => {});
+            continue;
+          }
         }
-        if (isGroupId(group) && digest(group) === dir) found.push(group);
+        if (isGroupId(group) && digest(group) === dir && await serial(group, entry => !entry.isolated).catch(e => { if (e?.unreplayable) return false; throw e; })) found.push(group);
       }
       return found;
     },
 
-    /** 对外同步页，见 createGroupState 的 exportEvents。 */
-    exportEvents: (group, options) => serial(group, ({ state }) => state.exportEvents(options)),
+    /** 对外同步页，见 createGroupState 的 exportEvents；`after` 与 `nextCursor` 是带重建代次的对外游标（见文件头）。 */
+    exportEvents: (group, { after, ...options } = {}) => serial(group, ({ state, mark: { generation } }) => {
+      const page = state.exportEvents({ ...options, after: localCursor(after, generation) });
+      return { ...page, nextCursor: page.nextCursor && String(generation * SPAN + Number(page.nextCursor)) };
+    }),
+
+    /** 本机这个群的日志隔离重建过（或刚被隔离）：不能据它断定某条事件从没写过。 */
+    rebuilt: group => serial(group, ({ mark }) => mark.generation > 0),
 
     /** coda/session@1 read 的消息页，见 createGroupState 的 readTexts。 */
     readTexts: (group, options) => serial(group, ({ state }) => state.readTexts(options)),

@@ -35,10 +35,14 @@ export function createCarry(coda) {
         if (seen.has(cursor) || (met && !full)) break;
         seen.add(cursor);
       } while (cursor);
+      // 一个群收不下（如日志隔离不成、读盘出错）不耽误别的群；这个群的都不记为已处理，抛出第一个错，由调用方稍后重读。
+      let failure = null;
       for (const [group, records] of fresh) {
-        const statuses = await take(group, records);
+        let statuses;
+        try { statuses = await take(group, records); } catch (e) { failure ??= e; continue; }
         records.forEach((record, index) => { if (statuses[index] !== 'pending') carried.add(record.id); });
       }
+      if (failure) throw failure;
     },
 
     /** 把群 `group` 日志里目录还没有的事件写成搬运记录；`exportEvents` 见 group-store.mjs。 */

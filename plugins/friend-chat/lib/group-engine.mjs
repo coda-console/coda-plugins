@@ -229,12 +229,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
 
   // ---- 本人各台之间 ----------------------------------------------------------------------------------------------------
-  // 先收别台搬来的，再把本机新入账的搬出去；空间里只有这一台就不写。
+  // 先收别台搬来的，再把本机新入账的搬出去；空间里只有这一台就不写。收的时候有群失败（如坏群隔离不成）也照样往外搬，最后再抛出、留着重扫。
   async function replicate() {
     const from = store, owner = root;
     if (!from) return;
     const op = writer(owner);
     const siblings = (await coda.list(MACHINE)).length > 1;
+    let failure = null;
     if (scan) {
       const full = now() >= fullAt;
       scan = false;
@@ -250,6 +251,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
             part.forEach(({ index }, at) => { if (had[at]) statuses[index] = 'duplicate'; });
             wanted.forEach(({ index }, at) => { statuses[index] = results[at].status; });
           }
+          // 之前读不了没登记的群（如代次文件暂时没权限）这次读通了、本人入过群：搬来的都是已有原件也照常登记、刷新会话与对齐。
+          if (from === store && !known.has(group) && await from.entered(group, owner)) changed(group);
           if (from === store) await recoverInvites(from, owner, group, undelivered);
           return statuses;
         }, { full });
@@ -260,10 +263,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         }
         if (siblings) fullTimer ??= setTimer(() => { fullTimer = null; scan = true; reconcileSoon(); }, FULL_SCAN);
         fullTimer?.unref?.();
-      } catch (e) { scan = true; throw e; }
+      } catch (e) { scan = true; failure = e; }
     }
-    if (!siblings) return;
-    for (const group of known) if (await from.entered(group, owner)) await carry.write(owner, group, from.exportEvents, () => !stopped && from === store);
+    if (siblings) for (const group of known) if (await from.entered(group, owner)) await carry.write(owner, group, from.exportEvents, () => !stopped && from === store);
+    if (failure) throw failure;
   }
 
   // 同步循环与后台投递登记在 background：stop() 等它们收尾（落盘写完；它们受停止信号约束，不会被名片查询拖住）。
