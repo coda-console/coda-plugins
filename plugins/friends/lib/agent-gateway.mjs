@@ -56,9 +56,9 @@ const offerSchema = object({ v: { const: 1 }, target: uuid, agent: { type: 'stri
   defaultModel: { type: 'string', maxLength: 200 }, efforts: choices, isolated: { const: true }, tiers },
   ['v', 'target', 'agent', 'title', 'models', 'defaultModel', 'efforts', 'isolated']);
 const keysAre = (value, keys) => value !== null && typeof value === 'object' && Object.keys(value).sort().join() === keys;
+const nonEmpty = value => typeof value === 'string' && value.length > 0;
 // core 只由宿主在同空间跨机验签后写进调用上下文。
-const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core === true
-  && typeof caller.machine === 'string' && caller.machine.length > 0;
+const fromRemoteCore = (caller, keys) => keysAre(caller, keys) && caller.core === true && nonEmpty(caller.machine);
 
 /** `pages`、`onAccord`：网关的翻页读取与 Accord 变化通知。 */
 /** `onTargets`：目录换了内容后叫一次（借用对照 lib/lending-record.mjs 跟着它重写）。`onPoll`：每次定时巡检叫一次（借用额度的轮后刷新）。 */
@@ -69,9 +69,12 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
   // 本机组件：查询带本网关记录作 parent，开流什么也不带；machine 都是本机。
+  // 首份目录写入前 runtimeId / runtimeOwner 还是 null，宿主重启后本机 Core 拿着持久化的网关记录来查 catalog 时，先按本机 Core 固定查询形状与目标记录核对，再由未就绪分支答暂不可用。
   const fromCoda = {
-    query: (caller, kind, id, machine) => keysAre(caller, 'machine,parent') && caller.machine === machine && keysAre(caller.parent, 'id,kind')
-      && caller.parent.kind === kind && caller.parent.id === id,
+    query: (caller, kind, id, machine) => keysAre(caller, 'machine,parent')
+      && (machine === null ? nonEmpty(caller.machine) : caller.machine === machine)
+      && keysAre(caller.parent, 'id,kind') && caller.parent.kind === kind
+      && nonEmpty(caller.parent.id) && (id === null || caller.parent.id === id),
     stream: (caller, machine) => keysAre(caller, 'machine') && caller.machine === machine,
   };
   const refuseRuntime = () => fail('forbidden', '隔离网关需要宿主认证的 Core 调用');
@@ -202,8 +205,10 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
   return {
     refresh, binding, runtimeId: () => runtimeId, borrowed: () => current.borrowed, targets: () => current.targets,
     async start() {
-      const catalog = await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { caller }) => {
-        if (!(fromCoda.query(caller, RUNTIME_GATEWAY, runtimeId, runtimeOwner)
+      const catalog = await coda.handle(RUNTIME_GATEWAY, 'catalog', (_input, { record, caller } = {}) => {
+        const expectedId = runtimeId === null ? (record ? record.id : null) : runtimeId;
+        const expectedOwner = runtimeId === null ? null : runtimeOwner;
+        if (!(fromCoda.query(caller, RUNTIME_GATEWAY, expectedId, expectedOwner)
           || fromRemoteCore(caller, 'core,machine') || fromRemoteCore(caller, 'core,machine,parent')))
           throw refuseRuntime();
         // 与 route 同一就绪判断：首份目录没发布前答不上，免得 Core 把空表当成网关记录上旧 revision 的目录缓存。

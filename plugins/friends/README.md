@@ -276,7 +276,7 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 Friends 0.27.3 支持 Core 58。仍有效的好友 Agent 授权保留原授权号。有隔离运行时的 Agent 可直接在选择器里新开借用会话。旧壳会话的历史仍可在项目机查看，快捷预设需重新选择真实 Agent。
 
-借用端从已核验的好友定向目录发现目标，经 `coda/agent-runtime-gateway@1` 转发隔离运行时。较早的机器授权目录照读。Friends 0.27.6 将隔离运行时的转发交给 Core，需要 Core 60 或更高版本。升级过的出借 Agent 提供这些档位时，选择器按模型显示。好友桥仍可接收发给出借方的旧版好友请求，借用端自身使用隔离运行时。Friends 0.32.1 起，网关首份目录算好并写进网关记录之前，`catalog` 与 `route` 一样对已认证的 Core 查询答 `service_unavailable`（非法调用仍是 `forbidden`），不把还没算好的空表当成目录；算好后确实没有目标才答空表。
+借用端从已核验的好友定向目录发现目标，经 `coda/agent-runtime-gateway@1` 转发隔离运行时。较早的机器授权目录照读。Friends 0.27.6 将隔离运行时的转发交给 Core，需要 Core 60 或更高版本。升级过的出借 Agent 提供这些档位时，选择器按模型显示。好友桥仍可接收发给出借方的旧版好友请求，借用端自身使用隔离运行时。Friends 0.32.1 起，网关首份目录算好并写进网关记录之前，`catalog` 与 `route` 一样对已认证的 Core 查询（0.47.3 起含插件宿主重启后本机 Core 持持久化网关记录发起的查询）答 `service_unavailable`（非法调用仍是 `forbidden`），不把还没算好的空表当成目录，也不在启动窗口误拒本机 Core；算好后确实没有目标才答空表。
 
 好友网关分别校验目录中的可选字段 `capabilities` 和 `readiness`。`capabilities.residualMetaTools` 最多可列 32 项。超过上限时，网关省略整个 `capabilities`，仍保留有效的 `readiness`。
 

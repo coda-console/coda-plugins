@@ -454,7 +454,8 @@ test('fixed Core 57 deduplicates gateway targets but keeps a saved gateway bindi
   });
 
 // 首份目录算好、网关记录写进去之前，合法的 catalog 查询答不上（service_unavailable），不把空表当成这一版的目录；
-// 非法调用仍先按认证拒绝。不依赖 Core 57：借用端 D 的好友 B 发来一份旧版定向目录，D 的网关读 Accord 时卡住首次 refresh。
+// 非法调用仍先按认证拒绝。不依赖 Core 57：借用端 D 的好友 B 发来一份旧版定向目录，D 的网关重启后读 Accord 时卡住首次 refresh，
+// 本机 Core 已持有重启前持久化的网关记录 ID 来查 catalog。
 async function catalogRig(t, { offered = true } = {}) {
   const net = network();
   if (offered) {
@@ -469,36 +470,59 @@ async function catalogRig(t, { offered = true } = {}) {
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : host.coda.watch(kind, listener, options)) };
   const gw = createGateway(coda, null);
   await gw.start();
+  const timers = { setInterval: () => 1, clearInterval() {} };
+  const previous = createAgentGateway(coda, { pages: gw.pages, log: () => {}, timers });
+  await previous.start();
+  const record = { kind: RUNTIME_GATEWAY, id: previous.runtimeId() };
+  previous.stop();
   let release;
   const first = new Promise(resolve => { release = resolve; });
   const gateway = createAgentGateway({ ...coda, get: async ref => { await first; return coda.get(ref); } },
-    { pages: gw.pages, log: () => {}, timers: { setInterval: () => 1, clearInterval() {} } });
+    { pages: gw.pages, log: () => {}, timers });
   t.after(async () => { gateway.stop(); gw.stop(); await host.close(); });
   const started = gateway.start();
   await new Promise(resolve => setImmediate(resolve));
-  const catalog = caller => host.call({ kind: RUNTIME_GATEWAY, id: NOWHERE }, 'catalog', {}, { caller });
-  return { release, started, catalog };
+  const catalog = (caller, target = record) => host.call(target, 'catalog', {}, { caller });
+  return { release, started, catalog, record, localCore: { machine: TEST_OWNER, parent: record } };
 }
 const remoteCore = { core: true, machine: 'core-machine' };
 
 test('catalog answers service_unavailable to an authenticated query until the first directory is published, then the targets', async t => {
-  const { release, started, catalog } = await catalogRig(t);
+  const { release, started, catalog, record, localCore } = await catalogRig(t);
+  await assert.rejects(catalog(localCore), { code: 'service_unavailable', effects: 'none' }, '本机 Core 持持久化网关记录在首次刷新完前查 catalog 也必须答暂不可用，不能误抛 forbidden');
   await assert.rejects(catalog(remoteCore), { code: 'service_unavailable', effects: 'none' }, '还没算好时不能答空表');
   await assert.rejects(catalog({ ...remoteCore, parent: { kind: RUNTIME_GATEWAY, id: NOWHERE } }), { code: 'service_unavailable', effects: 'none' });
-  await assert.rejects(catalog({ machine: 'core-machine' }), { code: 'forbidden' }, '未就绪时非法调用仍是认证拒绝');
-  await assert.rejects(catalog({ ...remoteCore, extra: true }), { code: 'forbidden' });
+  for (const bad of [
+    undefined,
+    { machine: 'core-machine' },
+    { machine: TEST_OWNER },
+    { ...localCore, plugin: 'other' },
+    { ...localCore, role: 'client' },
+    { ...localCore, friend: { machine: B } },
+    { machine: '', parent: record },
+    { machine: TEST_OWNER, parent: { kind: 'coda/agent@1', id: record.id } },
+    { machine: TEST_OWNER, parent: { kind: RUNTIME_GATEWAY, id: '' } },
+    { machine: TEST_OWNER, parent: { kind: RUNTIME_GATEWAY, id: NOWHERE } },
+    { machine: TEST_OWNER, parent: { ...record, extra: true } },
+    { ...remoteCore, extra: true },
+  ]) await assert.rejects(catalog(bad), { code: 'forbidden' }, '未就绪时非法调用仍是认证拒绝');
   release();
   await started;
-  const { targets } = await catalog(remoteCore);
-  assert.deepEqual(targets.map(one => one.id), [targetId(B, `${PARTICIPANT}\0${PRIMARY}`)]);
+  const expected = [targetId(B, `${PARTICIPANT}\0${PRIMARY}`)];
+  assert.deepEqual((await catalog(localCore)).targets.map(one => one.id), expected);
+  assert.deepEqual((await catalog(remoteCore, { kind: RUNTIME_GATEWAY, id: NOWHERE })).targets.map(one => one.id), expected);
   await assert.rejects(catalog({ machine: 'core-machine' }), { code: 'forbidden' });
+  await assert.rejects(catalog({ machine: 'core-machine', parent: record }), { code: 'forbidden' }, '就绪后非本机且无 core 标记的调用必须拒绝');
+  await assert.rejects(catalog({ machine: TEST_OWNER, parent: { kind: RUNTIME_GATEWAY, id: NOWHERE } }), { code: 'forbidden' });
 });
 
 test('catalog answers an empty list once the directory is published and there really are no targets', async t => {
-  const { release, started, catalog } = await catalogRig(t, { offered: false });
+  const { release, started, catalog, localCore } = await catalogRig(t, { offered: false });
+  await assert.rejects(catalog(localCore), { code: 'service_unavailable', effects: 'none' });
   await assert.rejects(catalog(remoteCore), { code: 'service_unavailable', effects: 'none' });
   release();
   await started;
+  assert.deepEqual(await catalog(localCore), { targets: [] });
   assert.deepEqual(await catalog(remoteCore), { targets: [] });
 });
 
