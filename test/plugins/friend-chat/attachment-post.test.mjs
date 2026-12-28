@@ -193,8 +193,8 @@ for (const [name, prepare] of Object.entries(talks)) {
     await clean();
     assert.equal(signed(), before);
     // 撤干净之后照样能重发。
-    await say([file(one)]);
-    assert.equal(await head(), '1');
+    const sent = await say([file(one)]);
+    assert.equal(await head(), sent.message.cursor);
   });
 
   test(`${name}：同一文件此前在这里发成过，或别的对话在用：这次没发成不动它们`, async t => {
@@ -236,7 +236,7 @@ for (const [name, prepare] of Object.entries(talks)) {
       const results = await Promise.allSettled([say([file(upload)]), say([file(upload)])]);
       assert.deepEqual(results.map(one => one.status === 'fulfilled'), order);
       assert.deepEqual(await fetch(sha(bytes)), { sha256: sha(bytes), size: bytes.length });
-      assert.equal(await head(), String(index + 1));
+      assert.equal(await head(), results.find(one => one.status === 'fulfilled').value.message.cursor);
     }
   });
 

@@ -12,8 +12,8 @@ export const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const KINDS = new Set([GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND]);
 
 /**
- * 本机 Accord 记录里群引擎要用的：`{ selfRoot, selfMachine, certified, certUntil, friends, blocked }`；没绑个人根时 selfRoot 为 null，
- * certified 表示此刻能以个人身份签发（24h 个人证书有效、本机记录的作者就是个人根），certUntil 是这张证书的到期时刻（不知道为 null）。
+ * 本机 Accord 记录里群引擎要用的：`{ selfRoot, selfMachine, certified, certFrom, certUntil, friends, blocked }`；没绑个人根时 selfRoot 为 null，
+ * certified 表示此刻能以个人身份签发（24h 个人证书有效、本机记录的作者就是个人根），certFrom、certUntil 是这张证书的起止时刻（不知道为 null）。
  */
 export function accordView(entry) {
   const certificate = entry?.status?.certificate ?? null;
@@ -21,19 +21,20 @@ export function accordView(entry) {
     selfRoot: certificate?.root ?? null,
     selfMachine: certificate?.key ?? entry?.spec?.author ?? null,
     certified: Boolean(certificate?.root) && certificate.active === true && entry?.spec?.author === certificate.root,
+    certFrom: Number.isSafeInteger(certificate?.from) ? certificate.from : null,
     certUntil: Number.isSafeInteger(certificate?.until) ? certificate.until : null,
     friends: entry?.status?.friends ?? [],
     blocked: new Set((entry?.status?.blocked ?? []).map(one => one.author)),
   };
 }
 
-/** 能搬运群同步的直连好友通道：`[{ author, machine, channel, scope }]`，对端 24h 证书过期（`bound: false`）照样算。 */
-export function carriers({ friends, blocked }) {
-  return friends.filter(f => f.machine && !f.conflict && f.author && !blocked.has(f.author) && !blocked.has(f.machine))
+/** 能搬运群同步的直连好友通道：`[{ author, machine, channel, scope }]`，对端 24h 证书过期（`bound: false`）照样算；一个人可以有多条。 */
+export function carriers({ selfRoot, friends, blocked }) {
+  return friends.filter(f => f.machine && !f.conflict && f.author && f.author !== selfRoot && !blocked.has(f.author) && !blocked.has(f.machine))
     .map(f => ({ author: f.author, machine: f.machine, channel: f.node, scope: f.scope }));
 }
 
-/** 可邀请入群的直连好友：能搬运、且绑定了个人身份（`certified: true`，裸机器钥匙好友不算）；形状同 carriers。 */
+/** 可邀请入群的直连好友的通道：能搬运、且绑定了个人身份（`certified: true`，裸机器钥匙好友不算）；形状同 carriers。 */
 export const invitees = view => carriers({ ...view, friends: view.friends.filter(f => f.certified === true) });
 
 /** 好友来访放行：`ctx.caller.friend` 的机器钥匙与绑定作者都在、都没被拉黑（此刻作者可以为 null），给 `{ author, machine, channel, scope }`，否则 null。 */
@@ -66,9 +67,9 @@ export function directPeers(entry) {
 
 export function accordClient(coda) {
   return {
-    /** 以本机个人身份签出一条保留种类的完整原件。 */
-    async sign(selfRoot, kind, id, body) {
-      const { record } = await coda.call(ACCORD, 'sign', { kind, id, body, expectAuthor: selfRoot });
+    /** 以本机个人身份签出一条保留种类的完整原件；`version` 是签名时间，不给由宿主取此刻。 */
+    async sign(selfRoot, kind, id, body, version) {
+      const { record } = await coda.call(ACCORD, 'sign', { kind, id, body, ...(version === undefined ? {} : { version }), expectAuthor: selfRoot });
       return record;
     },
     /** 宿主验签：通过给签名者，不通过或不是群的保留种类给 null。历史补齐与邀请链不要求证书此刻有效。 */

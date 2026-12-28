@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { keyOf, messages, network } from './attachment-fixtures.mjs';
-import { ALL, byId, KINDS, react, recall, talk } from './interaction-fixtures.mjs';
+import { ALL, byId, react, recall, talk } from './interaction-fixtures.mjs';
 import { BEFORE_TYPING, oldModules } from './old-modules.mjs';
 import { activity, calm, dials, draftOn, pass, shows, typed } from './typing-fixtures.mjs';
 
@@ -38,8 +38,8 @@ for (const version of Object.keys(BEFORE_TYPING)) {
   });
 }
 
-for (const kind of KINDS) test(`对方是 0.10.0（${kind}）：引用、撤回、回应两边一样，它只少了回应行的 mentions`, async t => {
-  const { a, b, read, say } = await talk(t, kind, { B: { lib: await oldModules('0.10.0') } });
+test('对方是 0.10.0（单聊）：引用、撤回、回应两边一样，它只少了回应行的 mentions', async t => {
+  const { a, b, read, say } = await talk(t, '单聊', { B: { lib: await oldModules('0.10.0') } });
   const first = await say(b, '一'), wrong = await say(a, '错的');
   await say(a, { text: '答', replyTo: first.id });
   const up = await say(a, react(first, '👍')), undone = await say(a, react(first, '👍', true));

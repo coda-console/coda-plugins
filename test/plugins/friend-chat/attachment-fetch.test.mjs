@@ -10,7 +10,11 @@ import { EVENT_KIND, buildMessageEvent, parseEventRecord } from '../../../plugin
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
 import { answer, arrived, bytesOf, convOf, get, groupOf, keyOf, messages, network, sha } from './attachment-fixtures.mjs';
+import { GROUP_EVENT_KIND, eventHash, eventId } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { groupNetwork, until } from './group-network-host.mjs';
+
+const exported = async (node, group) => (await createGroupStore(node.dir, node.root).exportEvents(group, { limit: 100 })).events;
 
 const PROVIDE = 'friend-chat.provideSessions', SOON = '正在取回', AWAY = '等对方的电脑上线后取回';
 /** `from` 把 `bytes` 接管成发给 `to`（`{ peer }` 或 `{ group }`）的附件，给描述。 */
@@ -240,9 +244,11 @@ test('描述逐项校验：坏的丢掉，文字和好的照常；全坏就只�
   const group = await groupOf(a, b);
   const { sha256, size } = await attach(a, { group }, randomBytes(50));
   // 绕过发送一侧的校验，直接签出带坏描述的群事件：对方版本不同或有意为之。
-  const sign = a.coda.call;
-  a.coda.call = (ref, operation, input) => sign(ref, operation, operation === 'sign' && input.body.attachments ? { ...input, body: { ...input.body, attachments: [...bad, ...input.body.attachments] } } : input);
-  await a.engine.sendText(group, '[文件] n', undefined, { attachments: [{ type: 'file', name: 'n', size, sha256 }] });
+  const [{ termHash }] = (await exported(a, group)).filter(({ body }) => body.type === 'create').map(record => ({ termHash: eventHash(record) }));
+  const event = { author: a.root, kind: GROUP_EVENT_KIND, version: net.clock.now() + 1000, body: { v: 2, group, type: 'text', termHash, text: '[文件] n', attachments: [...bad, { type: 'file', name: 'n', size, sha256 }] } };
+  const { record } = await a.coda.call({ kind: 'coda/accord@1', id: 'local' }, 'sign', { kind: event.kind, id: eventId(event), body: event.body, version: event.version, expectAuthor: a.root });
+  const suffix = `/${['link:B', 'coda-tailnet/test', 'friend-chat/group-sync@1', b.syncRecordId].map(encodeURIComponent).join('/')}/streams/sync`;
+  assert.deepEqual((await (await a.open({ suffix, body: JSON.stringify({ op: 'push', group, events: [record] }) })).json()).results, ['accepted']);
   await until(async () => (await b.texts(group)).includes('[文件] n'), 'B 收到');
   assert.deepEqual((await messages(b, group)).at(-1).parts.map(part => part.name), ['n']);
   await arrived(b, await blobOf(b, group));
@@ -479,27 +485,29 @@ test('读一页的预算算进媒体片段：缩略图塞满的消息一页放�
   const [net, a, b] = await network(t, ['A', 'B']), total = 60, thumb = 'A'.repeat(8192);
   const list = Array.from({ length: 9 }, (_, i) => ({ type: 'image', name: '图'.repeat(200) + i, size: 1, sha256: String(i).repeat(64), thumb, preview: { sha256: 'e'.repeat(64), size: 1 } }));
   const group = await groupOf(a, b);
+  let last;
   for (let i = 0; i < total; i++) {
     await send(net, a, b, list, { id: `big${i}`, text: `第 ${i} 条`, tell: false });
-    await a.engine.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
+    last = await a.engine.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
   }
   await deliver(net, b);
-  await until(async () => { try { return (await b.sessions())[keyOf(b, group)].status.head === String(total); } catch { return false; } }, '群里都收到');
+  await until(async () => { try { return (await b.sessions())[keyOf(b, group)].status.head === last.cursor; } catch { return false; } }, '群里都收到');
   const expected = Array.from({ length: total }, (_, i) => `第 ${i} 条`);
   for (const other of [a, group]) {
     const back = [], forth = [], sizes = [];
+    let first;
     for (let before; ;) {
       const page = await b.read(keyOf(b, other), { limit: 100, ...(before ? { before } : {}) });
       sizes.push([page.messages.length, Buffer.byteLength(JSON.stringify(page))]);
       back.unshift(...page.messages.map(message => message.text));
-      if (!page.more) break;
+      if (!page.more) { first = page.messages[0]; break; }
       before = page.messages[0].cursor;
     }
-    for (let after = '0', page; !page || page.more; after = page.cursor) {
-      page = await b.read(keyOf(b, other), { limit: 100, ...(after === '0' ? { before: '2' } : { after }) });
+    forth.push(first.text);
+    for (let after = first.cursor, page; !page || page.more; after = page.cursor) {
+      page = await b.read(keyOf(b, other), { limit: 100, after });
       sizes.push([page.messages.length, Buffer.byteLength(JSON.stringify(page))]);
       forth.push(...page.messages.map(message => message.text));
-      if (after === '0') page = { ...page, more: true };
     }
     assert.deepEqual([back, forth], [expected, expected]);
     assert.ok(sizes.length > 4 && sizes.every(([, size]) => size <= 768 * 1024), JSON.stringify(sizes));

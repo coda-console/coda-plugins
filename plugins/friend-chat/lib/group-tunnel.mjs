@@ -1,7 +1,7 @@
 // 好友隧道（coda/accord@1 的 friend-tunnels）：本插件既是群内多跳的中继放行策略的所有者，也开放点对点附件端点 `attachment`（群与单聊共用）与单聊的 `typing`。
 // - 任期：本机在籍的每个群按本人当前任期（termHash）持有一个 AbortController；退群、任期变化、换身份或引擎停止即 abort，
 //   宿主随之断开借道本机的该群中继，本机作为终点在服务的该群端点流也一并销毁；
-// - 中继：票据的 policy 是本插件、context 是群 ID，本机与路由上的源、目标、前后跳都是该群钉死机器的活跃成员且没拉黑，
+// - 中继：票据的 policy 是本插件、context 是群 ID，本机与路由上的源、目标、前后跳都是在籍的人公布过的机器且没拉黑，
 //   前后两条边在群的双向邻接图里（前后跳因此都是本机实际绑定的直连好友），才放行并交出任期信号；
 // - 拨号：按双向图取确定性最短路，建链前可换路且 effects 明确为 none 的失败排除坏边（宿主没指明哪条边就排除试过的整条路）重选，
 //   至多 maxAttempts（1 到 3）次；建链后不重放。本机在该群的任期信号与调用方的 signal 一并管住换路、开通与交出的流，任一触发即销毁流；
@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { MAX_ATTACHMENT_BYTES, isSha256 } from './envelope.mjs';
-import { isGroupId } from './group-events.mjs';
+import { isGroupId, nodeKey } from './group-events.mjs';
 import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelError, routeKey } from './group-routing.mjs';
 import { isDmId } from './identity.mjs';
 
@@ -39,7 +39,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
   const terms = new Map(), directs = new Map(), serving = new Set(), typers = new Map();
   let typing = null;
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
-  const pinned = (graph, node) => isAuthor(node?.author) && graph.nodes.get(node.author)?.machine === node.machine;
+  const known = (graph, node) => isAuthor(node?.author) && graph.nodes.has(nodeKey(node));
 
   // 本机在籍、任期控制器还在的群的图；不在籍给 null。
   async function graphOf(group) {
@@ -55,10 +55,10 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
     const found = await graphOf(group);
     if (!found) return false;
     const { graph, term } = found, me = route[hopIndex];
-    if (me?.author !== graph.self.author || me.machine !== graph.self.machine) return false;
-    if (![source, target, prevHop, nextHop].every(node => pinned(graph, node))) return false;
-    const edges = graph.adjacency.get(me.author);
-    if (!edges.includes(prevHop.author) || !edges.includes(nextHop.author)) return false;
+    if (!me || nodeKey(me) !== nodeKey(graph.self)) return false;
+    if (![source, target, prevHop, nextHop].every(node => known(graph, node))) return false;
+    const edges = graph.adjacency.get(nodeKey(me));
+    if (!edges.includes(nodeKey(prevHop)) || !edges.includes(nodeKey(nextHop))) return false;
     return { allow: true, signal: term.ctrl.signal };
   }
 
@@ -67,7 +67,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
     if (isDmId(peer.context)) return true;
     if (!isGroupId(peer.context)) return false;
     const found = await graphOf(peer.context);
-    return Boolean(found) && pinned(found.graph, peer);
+    return Boolean(found) && known(found.graph, peer);
   }
 
   // 单聊放行，缺一不可：对端就是这段单聊的那位好友、此刻仍可对话，且这个摘要是本机在这段单聊里发出过的；否则给 null。
@@ -174,12 +174,12 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
   }
 
   /**
-   * 拨群友 `targetAuthor` 的端点 `endpoint`：取双向图上的最短路，建链前可换路的失败排除坏边（`err.edge` 指的那条；没指明就排除试过的
+   * 拨群友 `targetAuthor`（给了 `targetMachine` 就只拨那一台，否则拨他最近的一台）的端点 `endpoint`：取双向图上的最短路，建链前可换路的失败排除坏边（`err.edge` 指的那条；没指明就排除试过的
    * 整条路，不误伤路上的健康边）后重选，至多 `maxAttempts`（1 到 3，默认 3）次；不可换路的失败原样抛出。换不出别的路时，有一条回过
    * busy 就抛它，否则抛 no_route；拨满次数时，有一条回过 busy 就抛它，否则原样抛最后一次的失败。
    * 本机在该群的任期结束（退群、换身份、停机）或 `signal` 中止，都立即停止换路、取消开通，并销毁已交出的流。给已建好的 `Duplex`。
    */
-  async function openGroupTunnel({ group, targetAuthor, endpoint, signal, maxAttempts = MAX_ATTEMPTS }) {
+  async function openGroupTunnel({ group, targetAuthor, targetMachine, endpoint, signal, maxAttempts = MAX_ATTEMPTS }) {
     if (!isGroupId(group)) throw fail('invalid_input', '群 ID 不合法');
     if (!isAuthor(targetAuthor)) throw fail('invalid_input', '对方须为 ed25519:… 公钥');
     if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS) throw fail('invalid_input', `maxAttempts 须为 1 到 ${MAX_ATTEMPTS} 的整数`);
@@ -187,14 +187,14 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
     if (!found) throw fail('invalid_state', '本机不是这个群的成员');
     const { graph, term } = found;
     if (targetAuthor === graph.self.author) throw fail('invalid_input', '不能拨自己');
-    if (!graph.nodes.has(targetAuthor)) throw fail('invalid_state', '对方不是这个群的成员或已被拉黑');
+    if (![...graph.nodes.values()].some(node => node.author === targetAuthor && (targetMachine === undefined || node.machine === targetMachine))) throw fail('invalid_state', '对方不是这个群的成员、已被拉黑，或那台电脑还没有公布过');
     const cut = signal ? AbortSignal.any([term.ctrl.signal, signal]) : term.ctrl.signal;
     const excludedEdges = new Set(), excludedRoutes = new Set();
     // busy：有一条路只是一时太忙，换不出别的路或拨满次数时抛它，调用方才知道过一会儿就行。
     let last = null, busy = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (cut.aborted) throw fail('aborted', '已取消，或本机在这个群的任期已结束');
-      const picked = findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor, excludedEdges, excludedRoutes });
+      const picked = findShortestGroupRoute({ graph, targetAuthor, targetMachine, excludedEdges, excludedRoutes });
       if (!picked) throw busy ?? fail('no_route', `群里没有到对方的可用路径${last ? `（最后一次失败：${last.message}）` : ''}`);
       const { route, fullRoute } = picked;
       let stream;
@@ -204,7 +204,7 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
         if (!isReroutableTunnelError(e)) throw e;
         last = e;
         if (e.code === 'busy') busy = e;
-        if (Number.isInteger(e.edge) && e.edge >= 0 && e.edge < route.length) excludedEdges.add(edgeKey(fullRoute[e.edge].author, fullRoute[e.edge + 1].author));
+        if (Number.isInteger(e.edge) && e.edge >= 0 && e.edge < route.length) excludedEdges.add(edgeKey(nodeKey(fullRoute[e.edge]), nodeKey(fullRoute[e.edge + 1])));
         else excludedRoutes.add(routeKey(fullRoute));
         continue;
       }
@@ -271,10 +271,10 @@ export function createGroupTunnels(coda, { snapshot, direct, attachments, reclai
     return head;
   }
 
-  /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件：`{ group, fromAuthor, sha256, size?, offset?, signal? }`，写进 `sink`（见 pull）。 */
-  async function pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, sink) {
+  /** 经群内隧道向群友 `fromAuthor` 的机器 `fromMachine`（签发那条消息的那台；没给就取最近的一台）取授权给本群的附件：`{ group, fromAuthor, fromMachine?, sha256, size?, offset?, signal? }`，写进 `sink`（见 pull）。 */
+  async function pullGroupAttachment({ group, fromAuthor, fromMachine, sha256, size, offset, signal }, sink) {
     if (!isSha256(sha256)) throw fail('invalid_input', 'sha256 须为 64 位小写十六进制');
-    return pull(await openGroupTunnel({ group, targetAuthor: fromAuthor, endpoint: ENDPOINT, signal }), { sha256, size, offset }, sink);
+    return pull(await openGroupTunnel({ group, targetAuthor: fromAuthor, targetMachine: fromMachine, endpoint: ENDPOINT, signal }), { sha256, size, offset }, sink);
   }
 
   /**
