@@ -37,13 +37,16 @@ function world(binding) {
   let pressing;
   // 能粘贴的：焦点真的进去了才算，不然字会落到别的输入框里。
   const enter = element => { element.focus({ preventScroll: true }); return document.hasFocus() && focused() === element; };
-  // 字从它里面接着排过去，中间不断开：行内的标签算，链接、按钮、换行与图片不算。
+  // 字从它里面接着排过去，中间不断开：行内的标签算，链接、按钮、换行、图片与透明的不算。
   const flows = element => {
-    const { display, userSelect } = getComputedStyle(element);
-    return ['inline', 'inline-block', 'contents'].includes(display) && userSelect !== 'none' && !element.matches('a, br, button, img, input, select, svg, textarea, [role=button]');
+    const { display, opacity, userSelect } = getComputedStyle(element);
+    return ['inline', 'inline-block', 'contents'].includes(display) && opacity !== '0' && userSelect !== 'none' && !element.matches('a, br, button, img, input, select, svg, textarea, [role=button]');
   };
-  // 不占地方的：没显示的，和不随着字排的（只给读屏念的多是这样）。
-  const aside = element => { const { display, position } = getComputedStyle(element); return display === 'none' || ['absolute', 'fixed'].includes(position); };
+  // 不占地方的：没显示的，和不随着字排、又小得看不见的（只给读屏念的多是这样）。
+  const aside = element => {
+    const { display, position } = getComputedStyle(element), { width, height } = element.getBoundingClientRect();
+    return display === 'none' || ['absolute', 'fixed'].includes(position) && Math.min(width, height) <= 1;
+  };
   const rangeOf = (from, to) => { const range = document.createRange(); range.setStart(...from); range.setEnd(...to); return range; };
   const sized = text => [...rangeOf([text, 0], [text, text.length]).getClientRects()].some(({ width, height }) => width > 0 && height > 0);
   // 这一点上没有空格的一整串，按看得见的算：一串字常被网页拆在几个标签里，中间还夹着看不见的。不在看得见的字上是 null。

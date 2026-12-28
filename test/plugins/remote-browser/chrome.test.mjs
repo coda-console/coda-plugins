@@ -73,7 +73,9 @@ const PAGES = {
     <div ${box('b', 80, 'white-space:nowrap')}>一行<br>二行</div>
     ${['hidden', 'style="visibility:hidden;font-size:0"', 'style="font-size:0"', 'style="position:absolute;width:1px;height:1px;overflow:hidden"', 'style="visibility:hidden"'].map((how, i) =>
       `<div ${box(`h${i}`, 140 + i * 60, 'white-space:nowrap')}><span>AB</span><span ${how}>IGNORED</span><span>123</span></div>`).join('')}
-    <div style="position:absolute;left:20px;top:440px;width:30px">AB <b>123</b></div>`,
+    <div style="position:absolute;left:20px;top:440px;width:30px">AB <b>123</b></div>
+    <div ${box('t', 520, 'white-space:nowrap')}><span>AB</span><span style="opacity:0">IGNORED</span><span>123</span></div>
+    <div ${box('k', 580, 'white-space:nowrap')}><span>AB</span><button style="position:absolute;left:40px;width:60px;height:40px">钮</button><span style="margin-left:90px">123</span></div>`,
   '/press': port => `<title>长按</title><body style="margin:0;font:20px/40px monospace">
     <p ${box('code', 20, 'margin:0;white-space:nowrap')}>码： 4/0Ab-C_d 后面</p><input ${box('only', 80)} readonly value="只读 码"><input ${box('empty', 140)}><input ${box('secret', 200)} type=password value=不能给>
     <div ${box('still', 260, 'user-select:none')}>不让选</div><div ${box('own', 320)}>自己处理</div><div ${box('host', 380)}></div><button ${box('held', 500)}>按住验证</button>
@@ -389,7 +391,9 @@ test('手指长按拆在几个标签里的一串字：按在哪一段都是整�
   const code = 20 + 36;
   for (const [x, top, text] of [[code + 6, 20, '4/0Ab-C_d'], [code + 42, 20, '4/0Ab-C_d'], [code + 66, 20, '4/0Ab-C_d'], [code + 90, 20, '4/0Ab-C_d'], [code + 112, 20, '复制'], [30, 80, '一行'],
     // 夹着看不见的字：不占地方的跳过，占着地方的看上去是一段空。
-    [50, 140, 'AB123'], [50, 200, 'AB123'], [50, 260, 'AB123'], [50, 320, 'AB123'], [26, 320, 'AB123'], [26, 380, 'AB'], [26, 440, 'AB']]) {
+    [50, 140, 'AB123'], [50, 200, 'AB123'], [50, 260, 'AB123'], [50, 320, 'AB123'], [26, 320, 'AB123'], [26, 380, 'AB'], [26, 440, 'AB'],
+    // 透明的字、绝对定位但看得见的按钮，都隔开。
+    [146, 520, '123'], [26, 520, 'AB'], [152, 580, '123']]) {
     const from = page.events('picked').length;
     await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y: top + 20 }] }]);
     await until(`长按 ${x}`, () => page.events('picked').length > from);
