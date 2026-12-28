@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.11.3` 的制品来自 nocturne 提交 `1fb3436`（[nocturne-linux-amd64-1fb3436](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-1fb3436)，归档 SHA-256 `7d0a5431962a6330564aff2c7779cd78c38f3fb9fcfbec235d0927a90f5b922f`，构建时设 `LAYER_VERSION=2.11.3`）。小文件（64 KiB 以内）读过后按版本留在会话的连接里，同一版本不再重读。整机目录（`machine-tree`）里这样的文件，2.5 秒内再次以只读方式打开时不再跨机核对，减少 Git 反复读取工作树元数据的往返。其他程序或仍在运行的命令所做的改动，只读打开最多晚 2.5 秒看到，已经打开的文件再加至多 2.5 秒。会话写入、命令结束或授权变化时立即重新核对，以写方式打开始终核对；检出目录里的打开不放宽。
+
 `2.11.2` 的制品来自 nocturne 提交 `bba6ebe`（[nocturne-linux-amd64-bba6ebe](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-bba6ebe)，归档 SHA-256 `5a9ac58cc55fd2d84a863fe1e852358bcd2336dbc7bf37ea16789682b550dfbb`，构建时设 `LAYER_VERSION=2.11.2`）。整机目录（`machine-tree`）约每分钟核对一次工作区上级目录。启动面之外的文件和目录属性、路径不存在的结果和目录首页各缓存一分钟，减少启动和恢复会话时反复扫描技能目录的跨机往返。其他程序或仍在运行的命令所做的改动可能延迟一分钟才可见。会话写入时仍立即作废相关缓存，命令结束时仍清空属性和目录页，打开文件时仍核对版本。
 
 `2.11.1` 的制品来自 nocturne 提交 `ec1d5bd`（[nocturne-linux-amd64-ec1d5bd](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-ec1d5bd)，归档 SHA-256 `eea0af53e0b260441535a6107cb108c702361256897b17a5be53c50516015836`，构建时设 `LAYER_VERSION=2.11.1`），修正整机目录（`machine-tree`）在高延迟出借机上很慢：工作区以上各级目录的清单整个会话保留，命令结束后一起核对，不再逐个重查；工作区外的目录属性保留 10 秒（原来 1 秒）。后台核对失败时丢掉旧的结果，重新去问。

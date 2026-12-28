@@ -1,19 +1,19 @@
 {
   "name": "@coda-console/nocturne",
-  "version": "1.14.2",
+  "version": "1.14.3",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@coda-console/nocturne",
-      "version": "1.14.2",
+      "version": "1.14.3",
       "license": "MIT",
       "engines": {
         "coda": 96
       },
       "optionalDependencies": {
         "@coda-console/nocturne-darwin-arm64": "3.0.0",
-        "@coda-console/nocturne-linux-x64": "2.11.2"
+        "@coda-console/nocturne-linux-x64": "2.11.3"
       }
     },
     "node_modules/@coda-console/nocturne-darwin-arm64": {
@@ -30,9 +30,9 @@
       ]
     },
     "node_modules/@coda-console/nocturne-linux-x64": {
-      "version": "2.11.2",
-      "resolved": "https://registry.npmjs.org/@coda-console/nocturne-linux-x64/-/nocturne-linux-x64-2.11.2.tgz",
-      "integrity": "sha512-uj/8Jc80FIHXJ0m6VgNffj9jsVSn8oRozbsSVvJUfkke8c1Q1uP8NXJ1EmVT3/i+deYRyZXcXbKKpKzMQbSg9Q==",
+      "version": "2.11.3",
+      "resolved": "https://registry.npmjs.org/@coda-console/nocturne-linux-x64/-/nocturne-linux-x64-2.11.3.tgz",
+      "integrity": "sha512-68V/xdfMtLjxV0QeBXNdOxcAL/ZStm7wnQiXsgJNKWMqjAQzuw/lfrGig5eWc5WRPijRRChBYCfoyxRe38G+9g==",
       "cpu": [
         "x64"
       ],
