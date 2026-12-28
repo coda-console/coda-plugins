@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,8 +18,9 @@ const gone = child => assert.throws(() => process.kill(child.pid, 0), { code: 'E
 const messages = text => ({ prompt: [{ type: 'text', text }] });
 
 // An isolated session whose every query has a process of its own, slow to exit; `login`: the lender's own login as it is now;
-// `now`: its clock; `offered`: the MCP names the borrower offers, null for a borrower that names none.
-async function isolatedSession(t, { login, now, offered = ['coda'] } = {}) {
+// `now`: its clock; `offered`: the MCP names the borrower offers, null for a borrower that names none, whose controller at `probed`
+// is then asked for its tools.
+async function isolatedSession(t, { login, now, offered = ['coda'], probed } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-session-'));
   const fixture = fixtureSdk(), launches = [], notifications = [], ends = [];
   const c = { directory, launches, notifications, ends, holdStart: null };
@@ -38,7 +40,7 @@ async function isolatedSession(t, { login, now, offered = ['coda'] } = {}) {
     return query;
   } };
   c.session = new ClaudeSession({ sdk, now, onEnded: error => ends.push(error),
-    borrowed: { directory, login, server: { type: 'http', url: 'http://127.0.0.1:9/token' }, isolated: { signal: new AbortController().signal } } });
+    borrowed: { directory, login, probeRoot: !!probed, server: { type: 'http', url: probed ?? 'http://127.0.0.1:9/token' }, isolated: { signal: new AbortController().signal } } });
   t.after(async () => { await c.session.close(); await rm(directory, { force: true, recursive: true }); });
   c.session.client = { notify: async (method, params) => notifications.push({ method, params }) };
   c.sessionId = (await c.session.open({ cwd: '/project', ...(offered && { _meta: { coda: { friendMcpNames: offered } } }) })).sessionId;
@@ -519,6 +521,28 @@ test('a compaction stopped before the CLI takes it is taken back, and what is gi
   assert.deepEqual(query.entries.filter(entry => entry.type === 'user').map(entry => entry.text), ['one', 'two']);
   assert.equal(launches.length, 1);
   assert.deepEqual(ends, []);
+});
+
+for (const workspace of [true, false]) test(`a borrower that names no services: ${workspace ? 'with the workspace among its tools, /compact is a command' : 'with no workspace among them, /compact is text and no command is listed'}`, { timeout: 5000 }, async t => {
+  const controller = createServer(async (request, response) => {
+    let raw = ''; for await (const chunk of request) raw += chunk;
+    const { id, method } = raw ? JSON.parse(raw) : {};
+    if (id === undefined) return response.writeHead(202).end();
+    const result = method === 'tools/list' ? { tools: [{ name: workspace ? 'workspace__bash' : 'other', inputSchema: { type: 'object' } }] }
+      : { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  await new Promise(resolve => controller.listen(0, '127.0.0.1', resolve));
+  t.after(() => { controller.closeAllConnections(); controller.close(); });
+  const { session, sessionId, launches, turn, notifications } = await isolatedSession(t, { offered: null, probed: `http://127.0.0.1:${controller.address().port}/token` });
+  const [{ query }] = launches;
+  query.system('commands_changed', { commands: [{ name: 'compact', description: 'Compact' }] });
+  await turn('one');
+  await turn('/compact');
+  assert.equal(query.received.at(-1).client_composed, workspace ? undefined : true);
+  assert.equal(told(notifications, 'available_commands_update').length > 0, workspace);
+  await until(t, () => session.sessionState({ sessionId }).execution === 'idle');
+  assert.equal((await session.compact({ sessionId })).compacted, true, 'Coda has it compacted either way');
 });
 
 for (const workspace of [true, false]) test(`an isolated session ${workspace ? 'takes no command but /compact' : 'with no workspace takes no command'}: any other goes to the model as it was written`, { timeout: 5000 }, async t => {

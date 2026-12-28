@@ -353,6 +353,7 @@ export class ClaudeSession {
           const signal = this.borrowed.isolated?.signal;
           try { this.borrowed.root = await workspaceOffered(this.borrowed.server.url, signal ? AbortSignal.any([signal, timeout]) : timeout); }
           catch { throw new RequestError(-32603, UNREADY, { code: 'service_unavailable', effects: 'none' }); }
+          this.borrowed.noWorkspace = !this.borrowed.root;
         }
       }
       const servers = this.borrowed ? this.mcpServersForBorrowing() : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>

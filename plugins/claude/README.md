@@ -35,7 +35,7 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 ## 封装会话（`CODA_AGENT_POLICY=packaged`）
 
-1.26.5 起，封装会话和明确未提供 `workspace` 的隔离会话不向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的隔离会话只有 `/compact` 一条命令，见「[隔离借用的压缩](#隔离借用的压缩)」。
+1.26.5 起，封装会话和没有 `workspace` 的隔离会话（名单里没有，或旧桥没传名单、探测到没有工作区工具）不向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的隔离会话只有 `/compact` 一条命令，见「[隔离借用的压缩](#隔离借用的压缩)」。
 
 宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
 
