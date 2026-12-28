@@ -368,7 +368,7 @@ const CHECKS_LIMIT = 120_000;
 // 用户在批准卡上选过「暂不合并」（ledger.deferred，记着当时的预授权卡是哪一轮出的）：只要还是那张预授权卡（或认不出是不是），之后的签署都由用户批准，原地续跑也一样。没有就是空串。
 const deferral = ({ deferred }) => deferred && (!deferred.preauthAttempt || !env.PREAUTH_ATTEMPT || deferred.preauthAttempt === env.PREAUTH_ATTEMPT)
   ? '你在批准卡上选过「暂不合并」，之后的签署都由你批准' : '';
-// 能不能自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡、也没设合并策略为空）。
+// 能不能自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡、没设合并策略、又不能确认是本人开工时为空）。
 // 授权来历：预授权有效就用它，不看合并策略；否则预授权卡没被明确拒绝、合并策略有效、又是本人开工，用合并策略；都不是就没有来历。
 // 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
 // 授权有效、其余条件都满足，才逐个成员读现在的 GitHub 检查；有一个不算通过、或累计读得太久，就不再读后面的，免得超过步骤时限。
@@ -401,7 +401,8 @@ function autoSigning(ledger) {
   const preauthNotice = !offered || origin && !reason ? ''
     : !preauth ? `这次按没有预授权处理：没有收到你的有效预授权。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
     : `已预授权，但这次仍需你批准：${reason}。`;
-  const policyNotice = preauth || policy.state === 'none' ? ''
+  const policyNotice = preauth ? ''
+    : policy.state === 'none' ? startProblem(env) ? '' : '没有设置合并策略，这次由你批准。'
     : blocked[0] === expiredReading(until) ? `${blocked[0]}，这次按没有合并策略处理。`
     : policy.state !== 'valid' ? `${policyProblem(policy)}，这次按没有合并策略处理。`
     : !origin ? `合并策略有效，但${refused.join('；')}，这次仍需你批准。`

@@ -122,10 +122,23 @@ test('策略不成立时出批准卡并写明：已过期、超过 7 天、读�
   ]) asks(made, env, notice, why);
 });
 
-test('没设策略：出批准卡，与没有这个功能时逐字相同', t => {
+const NO_POLICY = '没有设置合并策略，这次由你批准。';
+
+test('没设策略、本人开工：批准卡顶写明；出过预授权卡但没答的接在它的说明后面', t => {
+  const made = toSign(t);
+  assert.ok(made.plain.body.startsWith('**交付**：'));
+  for (const env of [{ CODA_RUN_START: 'user' }, policy({}, setting(null)), policy({}, setting([])), policy({}, { CODA_PLUGIN_SETTINGS: '{}' })]) asks(made, env, NO_POLICY, env.CODA_PLUGIN_SETTINGS);
+  asks(made, { ...preauth({}, { PREAUTH: '' }), CODA_RUN_START: 'user' }, `${NO_CARD}\n${NO_POLICY}`, '没答预授权卡');
+});
+
+test('没设策略、旧版宿主没有开工来历：批准卡与没有这个功能时逐字相同', t => {
   const { plain, card } = toSign(t);
-  assert.ok(plain.body.startsWith('**交付**：'));
-  for (const env of [{ CODA_RUN_START: 'user' }, policy({}, setting(null)), policy({}, setting([])), policy({}, { CODA_PLUGIN_SETTINGS: '{}' })]) assert.deepEqual(card(env), plain);
+  for (const env of [{}, setting(null), setting([])]) assert.deepEqual(card(env), plain);
+});
+
+test('没设策略、不是本人开工：批准卡与没有这个功能时逐字相同', t => {
+  const { plain, card } = toSign(t);
+  assert.deepEqual(card({ ...setting([]), CODA_RUN_START: 'other' }), plain);
 });
 
 test('策略有效但成员条件不满足：缺当前提交的评审通过、带问题放行、放行评审不是当前提交、有本人决定项、说不清有没有，都出批准卡写明', t => {

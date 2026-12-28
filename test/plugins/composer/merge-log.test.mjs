@@ -13,7 +13,8 @@ import { evaluateTyped } from './feel.mjs';
 
 const released = r => ({ ...r, overrideReview: { head: r.head, kind: r.source === 'simple' ? 'simple' : 'overall' },
   reviewOverride: { by: 'agent', reworks: 2, reason: '只影响已淘汰的目录\n下一版删掉', openFindings: [{ level: 'must', title: '脚本读不到旧布局' }] } });
-const month = (back = 0) => { const at = new Date(); return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() - back, 15)).toISOString().slice(0, 7); };
+// at 往前第 back 个月（YYYY-MM）。
+const month = (at, back = 0) => { const date = new Date(at); return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - back, 15)).toISOString().slice(0, 7); };
 const logDir = f => join(f.root, 'state', 'merge-log');
 const linesIn = dir => existsSync(dir) ? readdirSync(dir).sort().flatMap(name => readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean)) : [];
 const entries = f => linesIn(logDir(f)).map(line => JSON.parse(line));
@@ -106,20 +107,19 @@ test('合并时没写成、整理结果时能写了：补上且结果里不提',
   assert.deepEqual(entries(f).map(e => [e.name, e.origin, e.title]), [['coda', 'user', '跨仓需求']]);
 });
 
-test('跨月重放：去重查到上月的那条', t => {
-  const f = signed(t), before = readFileSync(join(f.artifacts, 'deliver.json'), 'utf8');
-  f.run('merge');
-  const [first] = entries(f), previous = `${month(1)}-15T00:00:00.000Z`;
-  rmSync(join(logDir(f), `${first.at.slice(0, 7)}.jsonl`));
-  writeFileSync(join(logDir(f), `${month(1)}.jsonl`), `${JSON.stringify({ ...first, at: previous })}\n`);
-  writeFileSync(join(f.artifacts, 'deliver.json'), before);
-  assert.equal(f.run('merge').outputs.route, 'hooks');
-  assert.deepEqual(entries(f).map(e => e.at), [previous]);
-});
-
 const NOW = Date.parse('2027-01-01T12:00:00Z');
 const entry = (over = {}) => ({ v: 1, at: '2027-01-01T11:00:00.000Z', delivery: 'd1', title: '需求一', member: 'm', name: 'coda', repo: 'github.com/acme/coda', pr: 1,
   url: 'https://github.com/acme/coda/pull/1', base: 'main', head: sha('a'), mergeCommit: sha('b'), origin: 'merge-policy', until: '2027-01-02T00:00:00+08:00', ...over });
+
+test('跨月重放：去重查到上月的那条，两个月以前的不查', t => {
+  const at = '2027-02-01T00:00:01.000Z', now = new Date(at);
+  for (const [earlier, expected] of [['2027-01-15T00:00:00.000Z', ['2027-01-15T00:00:00.000Z']], ['2026-12-15T00:00:00.000Z', ['2026-12-15T00:00:00.000Z', at]]]) {
+    const dir = tempDir(t);
+    writeFileSync(join(dir, `${earlier.slice(0, 7)}.jsonl`), `${JSON.stringify(entry({ at: earlier }))}\n`);
+    append(dir, entry({ at }), now);
+    assert.deepEqual(linesIn(dir).map(line => JSON.parse(line).at), expected);
+  }
+});
 
 test('追加时删掉 12 个月以前的月份文件，近的不动；上次只写了半行不连累下一条', t => {
   const dir = tempDir(t), now = new Date('2027-01-15T00:00:00Z');
@@ -132,18 +132,19 @@ test('追加时删掉 12 个月以前的月份文件，近的不动；上次只�
   assert.deepEqual(readFileSync(join(dir, '2027-01.jsonl'), 'utf8').split('\n').slice(1), [JSON.stringify(entry({ at: '2027-01-15T00:00:00.000Z' })), '']);
 });
 
-test('回看成文：只列时段内自动合并的，按交付分组、新的在前；all 连用户批准的一起列', () => {
+test('回看成文：按交付分组、新的在前，来历没有记录的不算自动合并、照样列出；all 连用户批准的一起列', () => {
   const list = [
     entry({ at: '2027-01-01T09:00:00.000Z' }),
     entry({ delivery: 'd2', title: '需求二', at: '2027-01-01T10:00:00.000Z', repo: 'github.com/acme/ui', pr: 7, url: 'https://github.com/acme/ui/pull/7', mergeCommit: sha('c'),
-      origin: 'preauthorization', until: undefined, releasedScopes: ['dataMigration'] }),
+      origin: 'preauthorization', until: undefined, releasedScopes: ['dataMigration'], override: { reason: '理由', openFindings: ['条目'] } }),
     entry({ pr: 2, url: 'https://github.com/acme/coda/pull/2', at: '2027-01-01T11:00:00.000Z', origin: 'unrecorded', until: undefined,
       override: { reason: '只影响已淘汰的目录\n下一版删掉', reworks: 2, openFindings: ['脚本读不到旧布局'] } }),
     entry({ pr: 3, url: 'https://github.com/acme/coda/pull/3', at: '2027-01-01T08:00:00.000Z', origin: 'user' }),
     entry({ pr: 4, url: 'https://github.com/acme/coda/pull/4', at: '2026-12-31T11:59:59.000Z' }),
   ];
   assert.equal(report({ entries: list, unreadable: 0 }, { hours: 24, all: false, now: NOW }), [
-    '过去 24 小时自动合并了 3 个仓，属于 2 条交付，其中带问题放行 1 个。',
+    '过去 24 小时自动合并了 2 个仓，属于 2 条交付，其中带问题放行 1 个。',
+    '另有 1 个仓的签署来历没有记录，单独标出。',
     '',
     '### 需求一',
     '2027-01-01 11:00 UTC',
@@ -160,13 +161,36 @@ test('回看成文：只列时段内自动合并的，按交付分组、新的�
     '2027-01-01 10:00 UTC',
     '',
     '- [acme/ui #7](https://github.com/acme/ui/pull/7) · `cccccccccccc` · 预授权，放行了受保护范围：需求内数据迁移与存储变更',
+    '  - ⚠ 带问题放行，主 Agent 的理由：',
+    '    > 理由',
+    '  - 未关条目：',
+    '    - 条目',
   ].join('\n'));
   const all = report({ entries: list, unreadable: 2 }, { hours: 25, all: true, now: NOW });
-  assert.ok(all.startsWith('过去 25 小时自动合并了 4 个仓，属于 2 条交付，其中带问题放行 1 个。\n另有你批准的 1 个一并列出。\n'), all);
+  assert.ok(all.startsWith('过去 25 小时自动合并了 3 个仓，属于 2 条交付，其中带问题放行 1 个。\n另有 1 个仓的签署来历没有记录，单独标出。\n另有你批准的 1 个一并列出。\n'), all);
   assert.ok(all.includes('pull/3) · `bbbbbbbbbbbb` · 用户批准'), all);
   assert.ok(all.includes('pull/4)'), all);
   assert.ok(all.endsWith('\n\n⚠ 台账里有 2 行读不懂，没有列出。'), all);
   assert.equal(report({ entries: [list[3]], unreadable: 0 }, { hours: 24, all: false, now: NOW }), '过去 24 小时没有自动合并。');
+});
+
+test('回看成文：只有来历没有记录的：第一行是没有自动合并，另行计数并列出', () => {
+  const list = [entry({ origin: 'unrecorded', until: undefined, override: { reason: '理由', openFindings: ['条目'] } }),
+    entry({ pr: 2, url: 'https://github.com/acme/coda/pull/2', at: '2027-01-01T10:00:00.000Z', origin: 'unrecorded', until: undefined })];
+  assert.equal(report({ entries: list, unreadable: 0 }, { hours: 24, all: false, now: NOW }), [
+    '过去 24 小时没有自动合并。',
+    '另有 2 个仓的签署来历没有记录，单独标出。',
+    '',
+    '### 需求一',
+    '2027-01-01 11:00 UTC',
+    '',
+    '- [acme/coda #1](https://github.com/acme/coda/pull/1) · `bbbbbbbbbbbb` · ⚠ 签署来历没有记录',
+    '  - ⚠ 带问题放行，主 Agent 的理由：',
+    '    > 理由',
+    '  - 未关条目：',
+    '    - 条目',
+    '- [acme/coda #2](https://github.com/acme/coda/pull/2) · `bbbbbbbbbbbb` · ⚠ 签署来历没有记录',
+  ].join('\n'));
 });
 
 // 对着状态目录 root 跑回看脚本。
@@ -184,20 +208,38 @@ test('回看脚本：成文要用的字段类型不对的行计入读不懂，�
     { override: { ...override, reason: 1 } }, { override: { ...override, openFindings: 'x' } }, { override: { ...override, openFindings: [1] } }, { releasedScopes: 'dataMigration' }]
     .map(over => entry({ at, pr: 3, ...over }));
   mkdirSync(join(root, 'merge-log'));
-  writeFileSync(join(root, 'merge-log', `${month()}.jsonl`), [good[0], ...bad, good[1]].map(line => `${JSON.stringify(line)}\n`).join(''));
+  writeFileSync(join(root, 'merge-log', `${at.slice(0, 7)}.jsonl`), [good[0], ...bad, good[1]].map(line => `${JSON.stringify(line)}\n`).join(''));
   const { status, stderr, text } = lookBack(root);
   assert.equal(status, 0, stderr);
   assert.ok(text.startsWith('过去 24 小时自动合并了 2 个仓，') && text.includes('pull/1)') && text.includes('pull/2)'), text);
   assert.ok(text.endsWith(`⚠ 台账里有 ${bad.length} 行读不懂，没有列出。\n`), text);
 });
 
+test('回看脚本与追加：日期、类别名、到期时间里的异常值和四种以外的来历只废掉那一行', t => {
+  const root = tempDir(t), dir = join(root, 'merge-log'), at = new Date().toISOString(), path = join(dir, `${at.slice(0, 7)}.jsonl`), odd = { toString: null };
+  const good = [entry({ at }), entry({ at, pr: 2, url: 'https://github.com/acme/coda/pull/2' })];
+  mkdirSync(dir);
+  for (const over of [{ at: odd }, { origin: 'preauthorization', releasedScopes: [odd] }, { origin: '__proto__' }, { origin: 'foo' }, { until: odd }]) {
+    const bad = JSON.stringify(entry({ at, pr: 3, ...over }));
+    writeFileSync(path, `${JSON.stringify(good[0])}\n${bad}\n${JSON.stringify(good[1])}\n`);
+    const { status, stderr, text } = lookBack(root);
+    assert.equal(status, 0, stderr);
+    assert.ok(text.includes('pull/1)') && text.includes('pull/2)'), text);
+    assert.ok(!text.includes('#3]') && text.endsWith('⚠ 台账里有 1 行读不懂，没有列出。\n'), text);
+    const added = entry({ at, pr: 4 });
+    append(dir, added);
+    append(dir, added);
+    assert.deepEqual(readFileSync(path, 'utf8').split('\n').slice(3), [JSON.stringify(added), '']);
+  }
+});
+
 test('回看脚本：跨月读全部月份文件、读不懂的行计数；没有台账是没有记录；hours 不是正整数报错', t => {
   const root = tempDir(t), run = env => lookBack(root, env);
   assert.equal(run().text, '过去 24 小时没有自动合并。\n');
-  const dir = join(root, 'merge-log'), at = new Date().toISOString();
+  const dir = join(root, 'merge-log'), at = new Date().toISOString(), last = month(at, 1);
   mkdirSync(dir);
-  writeFileSync(join(dir, `${month(1)}.jsonl`), `${JSON.stringify(entry({ at: `${month(1)}-15T00:00:00.000Z` }))}\n坏行\n`);
-  writeFileSync(join(dir, `${month()}.jsonl`), `${JSON.stringify(entry({ at, pr: 2 }))}\n\n{"v":2,"at":"${at}"}\n{"v":1}\n`);
+  writeFileSync(join(dir, `${last}.jsonl`), `${JSON.stringify(entry({ at: `${last}-15T00:00:00.000Z` }))}\n坏行\n`);
+  writeFileSync(join(dir, `${at.slice(0, 7)}.jsonl`), `${JSON.stringify(entry({ at, pr: 2 }))}\n\n{"v":2,"at":"${at}"}\n{"v":1}\n`);
   const day = run().text;
   assert.ok(day.startsWith('过去 24 小时自动合并了 1 个仓，') && day.endsWith('⚠ 台账里有 3 行读不懂，没有列出。\n'), day);
   assert.ok(run({ HOURS: '2000', ALL: 'true' }).text.startsWith('过去 2000 小时自动合并了 2 个仓，'));

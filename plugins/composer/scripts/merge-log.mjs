@@ -1,5 +1,5 @@
 // 落地台账与「合并回看」：需求交付（deliver.mjs）每合并一个仓记一条，按月（UTC）追加在插件状态目录的 merge-log/YYYY-MM.jsonl；
-// 流程 merge-log 直接运行本文件，按时段列出自动合并的条目。格式见 README「落地台账与合并回看」。
+// 流程 merge-log 直接运行本文件，按时段列出自动合并和来历没有记录的条目。格式见 README「落地台账与合并回看」。
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { categoryNames, MERGE_POLICY, PREAUTHORIZED, releasedScopes } from './deliver-lib.mjs';
@@ -21,13 +21,15 @@ const readText = path => { try { return readFileSync(path, 'utf8'); } catch (err
 const logFiles = dir => { try { return readdirSync(dir).filter(name => MONTH_FILE.test(name)).sort(); } catch (error) { return absent(error, []); } };
 
 const isString = value => typeof value === 'string';
-// 版本认识、有时间、成文与去重要用的字段类型都对。
-const readable = entry => entry?.v === 1 && !Number.isNaN(Date.parse(entry.at))
-  && [entry.delivery, entry.title, entry.repo, entry.url, entry.mergeCommit, entry.origin].every(isString) && typeof entry.pr === 'number'
-  && (entry.override === undefined || isString(entry.override?.reason) && Array.isArray(entry.override.openFindings) && entry.override.openFindings.every(isString))
-  && (entry.releasedScopes === undefined || Array.isArray(entry.releasedScopes));
+const isStrings = value => Array.isArray(value) && value.every(isString);
+// 版本认识、有时间、成文与去重要用的字段类型都对，来历是 ORIGINS 里的一种。
+const readable = entry => entry?.v === 1
+  && [entry.at, entry.delivery, entry.title, entry.repo, entry.url, entry.mergeCommit, entry.origin].every(isString) && !Number.isNaN(Date.parse(entry.at)) && typeof entry.pr === 'number' && Object.hasOwn(ORIGINS, entry.origin)
+  && (entry.until === undefined || isString(entry.until))
+  && (entry.override === undefined || isString(entry.override?.reason) && isStrings(entry.override.openFindings))
+  && (entry.releasedScopes === undefined || isStrings(entry.releasedScopes));
 
-// 一份月份文件的内容：读得懂的条目，和读不懂的行数（不是 JSON、版本不认识、没有时间、字段类型不对）。空行不算。
+// 一份月份文件的内容：读得懂的条目，和读不懂的行数（不是 JSON、版本或来历不认识、没有时间、字段类型不对）。空行不算。
 export function parseLog(text) {
   const entries = [];
   let unreadable = 0;
@@ -90,7 +92,7 @@ const minute = at => `${new Date(at).toISOString().slice(0, 16).replace('T', ' '
 
 function entryLines(entry) {
   const { repo, pr, url, mergeCommit, origin, override } = entry;
-  const lines = [`- [${repo.split('/').slice(1).join('/')} #${pr}](${url}) · \`${mergeCommit.slice(0, 12)}\` · ${ORIGINS[origin]?.(entry) ?? origin}`];
+  const lines = [`- [${repo.split('/').slice(1).join('/')} #${pr}](${url}) · \`${mergeCommit.slice(0, 12)}\` · ${ORIGINS[origin](entry)}`];
   if (!override) return lines;
   const { reason, reworks, openFindings } = override;
   lines.push(`  - ⚠ 带问题放行${Number.isInteger(reworks) ? `（已返工 ${reworks} 轮）` : ''}，主 Agent 的理由：`,
@@ -99,16 +101,20 @@ function entryLines(entry) {
   return lines;
 }
 
-// 回看结果：第一行是结论，然后按交付分组、新的在前。all 时连用户批准的一起列。
+// 回看结果：第一行是结论（只数预授权与合并策略两种自动来历），然后按交付分组、新的在前。
+// 来历没有记录的另起一行计数、照样列出。all 时连用户批准的一起列。
 export function report({ entries, unreadable }, { hours, all, now = Date.now() }) {
   const recent = entries.filter(entry => Date.parse(entry.at) >= now - hours * 3_600_000).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const automatic = recent.filter(entry => entry.origin !== 'user'), shown = all ? recent : automatic;
+  const automatic = recent.filter(entry => [PREAUTHORIZED, MERGE_POLICY].includes(entry.origin));
+  const notByUser = recent.filter(entry => entry.origin !== 'user'), shown = all ? recent : notByUser;
+  const unrecorded = notByUser.length - automatic.length;
   const deliveries = list => Map.groupBy(list, entry => entry.delivery);
   const overridden = automatic.filter(entry => entry.override).length;
   const lines = [automatic.length
     ? `过去 ${hours} 小时自动合并了 ${automatic.length} 个仓，属于 ${deliveries(automatic).size} 条交付，其中带问题放行 ${overridden} 个。`
     : `过去 ${hours} 小时没有自动合并。`];
-  if (shown.length > automatic.length) lines.push(`另有你批准的 ${shown.length - automatic.length} 个一并列出。`);
+  if (unrecorded) lines.push(`另有 ${unrecorded} 个仓的签署来历没有记录，单独标出。`);
+  if (shown.length > notByUser.length) lines.push(`另有你批准的 ${shown.length - notByUser.length} 个一并列出。`);
   for (const [delivery, list] of deliveries(shown)) {
     lines.push('', `### ${oneLine(list[0].title || delivery)}`, minute(list[0].at), '', ...list.flatMap(entryLines));
   }
