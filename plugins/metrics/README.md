@@ -3,13 +3,13 @@
 每台采集机一个本地 SQLite 时序库：后台按周期采样本机持有的各个观测来源，分三档保存，并经公开协议 `metrics/series@1` 提供目录、区间数据、统计与存储管理。
 库文件是状态目录下的 `metrics.sqlite`（含 `-wal`、`-shm`），历史只存在采集它的那台机器上，不跨机汇总；别的机器要看，经协议带 `machine` 去问持有机。
 
-插件停下或启动中途失败时，停掉采样、撤掉登记并关闭数据库连接。需要 API Level 102 的 Coda。
+插件停下或启动中途失败时，停掉采样、撤掉登记并关闭数据库连接。需要 API Level 108 的 Coda。
 
 ## 三种身份
 
 | 名称 | 是什么 | 用在哪 |
 | --- | --- | --- |
-| `objectId` | 被观测对象的规范 Coda 资源地址 `coda://<种类>/<UUID>`，UUID 入库归一化为小写 | 同一对象的多个来源共用它；`describe` 可按它筛选 |
+| `objectId` | 被观测对象的规范 Coda 资源地址 `coda://<种类>/<UUID>`，UUID 入库归一化为小写；内置对象也收新址 `coda://coda.<模块>/<类型>/<UUID>`（不带参数，模型来源除外），入库换成同一对象的旧址。同一对象的几种旧址（别名与协议的转义短名，如 `coda://machines/…`、`coda://coda-1control-21/…`）等价：来源换写法不算改绑，已登记的地址与历史序列原样保留，`describe` 用哪种都查得到 | 同一对象的多个来源共用它；`describe` 可按它筛选 |
 | `sourceId` | 一条 `metrics/source@1` 来源记录的 ID | 按来源统计、`describe`、`purge-source` |
 | `metrics/series@1` 记录 | 持有机发布的唯一一条发现记录（来源数、序列数与有界微曲线预览） | 查询与管理的目标：`coda.list('metrics/series@1', { scope: 'local' }, { machine })` 找到它，再带同一个 `machine` 调用操作 |
 

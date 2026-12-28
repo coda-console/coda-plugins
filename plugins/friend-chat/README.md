@@ -2,7 +2,7 @@
 
 和已经互认、并且双方都绑了个人身份的好友收发文字、图片、视频、文件与语音，好友发来的附件自动取回。消息是 `coda/accord@1` 签名的记录，插件把它们投影成 `coda/session@1` 会话，所以在 Coda 的会话列表里像别的外部会话一样读、发、提醒。
 
-版本 `0.11.0`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment', 'typing'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`，与单聊的「正在输入」端点 `typing`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
+版本 `0.11.1`，需要 Coda API Level 43（`engines.coda: 43`）。`uses['coda/accord@1']` 为 `read`、`publish`、`manage`、`friend-streams`、`friend-tunnels`；清单 `contributes.friendTunnels` 声明 `{ relay: true, endpoints: ['attachment', 'typing'] }`（本插件为群隧道做中继放行，并开放群与单聊共用的点对点附件端点 `attachment`，与单聊的「正在输入」端点 `typing`）。保留的 Accord 种类（只归本插件）：`friend-chat/event`、`friend-chat/group-event`、`friend-chat/group-neighbors`、`friend-chat/group-endpoint`、`friend-chat/friend-invite-request`（群内加好友的申请原件，只出现在密封的 `friend-request` 里）。
 
 ## 职责边界
 
@@ -71,7 +71,7 @@
 两项能力给会话里的 Agent 用，不经客户端会话，也不读私聊正文：
 
 - `friend-chat-list`（`query` 可选）：经 `coda self list-sessions` 列出空间里各台机器上的好友对话（好友、机器、状态）。多条同名、同一好友在多台上或无匹配时，要先问用户，不要猜。
-- `friend-chat-send`（`record`、`text`）：先预检（目标须仍 `active`、文本合规），再发出。来源会话只认宿主给的 `CODA_THREAD_ID`，不在会话里运行一律拒绝。
+- `friend-chat-send`（`record`、`text`；`record` 写记录 UUID、`coda://sessions/<UUID>` 或 `coda://coda.session/external/<UUID>`，不带参数）：先预检（目标须仍 `active`、文本合规），再发出。来源会话只认宿主给的 `CODA_THREAD_ID`，不在会话里运行一律拒绝。
   - **默认弹确认卡**，逐字展示收件人、发件账号与机器和正文；用户可取消，取消不写授权、不发信。
   - **免确认**只在勾选「本会话对该联系人免确认」后生效，按（会话、对话记录、发件身份、对端公钥）记在状态目录 `agent-send-grants.json`：换会话、换机器、换发件身份或对端公钥都回到弹卡。
   - 发出前再核对一次目标仍可用、身份没变；用运行 ID 派生的稳定调用 ID 调 `post`，同一运行重来不会发两条。

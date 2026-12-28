@@ -37,8 +37,10 @@ const stateOf = (record, now) => userState(record) === 'ready' && typeof record.
 const identityOf = (record, identity) => identity !== 'default' ? identity : runsAsBot(record) ? 'bot' : 'user';
 const usable = (record, identity, now) => identityOf(record, identity) === 'bot' ? record.spec.state !== 'unconfigured' : stateOf(record, now) === 'ready';
 const notReady = (alias, record, now) => said(NOT_READY[stateOf(record, now)](alias, record.location), 'not_ready', 409);
-// The address of a `feishu/account@1` record, which a `coda-record` setting holds.
+// The address of a `feishu/account@1` record, which a `coda-record` setting holds; and the object address of the account of this plugin as it is
+// published, exact and with no parameters. Either only says which record to look for: the account is one the listed records have.
 const ADDRESS = /^coda:\/\/feishu-1account-21\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const OBJECT = /^coda:\/\/coda-console\.feishu\/account\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 // What a lease kept is of: its host's record, the app, the site, the sign-in and the App Secret.
 const keyOf = record => JSON.stringify([record.owner, record.id, record.spec.appId ?? '', record.spec.site ?? '', record.spec.sessionVersion ?? '',
   record.spec.secretVersion ?? '']);
@@ -75,8 +77,8 @@ export class FeishuRouter {
       return { alias: ready[0].spec.account, record: ready[0] };
     }
     if (/^coda:\/\//i.test(alias)) {
-      const uuid = ADDRESS.exec(alias)?.[1].toLowerCase();
-      if (!uuid) throw said(`「${alias}」不是飞书账号的记录地址（应为 coda://feishu-1account-21/<UUID>）：请在「默认账号」（feishu.account）里重新点选`, 'bad_account', 400);
+      const uuid = (ADDRESS.exec(alias) ?? OBJECT.exec(alias))?.[1].toLowerCase();
+      if (!uuid) throw said(`「${alias}」不是飞书账号的记录地址（应为 coda://feishu-1account-21/<UUID> 或 coda://coda-console.feishu/account/<UUID>）：请在「默认账号」（feishu.account）里重新点选`, 'bad_account', 400);
       const found = records.find(entry => entry.id.toLowerCase() === uuid);
       if (found) return { alias: found.spec.account, record: found };
       const away = all.find(entry => entry.id.toLowerCase() === uuid);

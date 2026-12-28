@@ -29,10 +29,13 @@ test('the manifest defines observe/inbox@1 with a submit group that is not open 
   assert.equal(definitionProblem(inbox, { namespace: 'observe', where: inbox.name }), null);
   assert.equal(inbox.name, 'observe/inbox@1');
   assert.equal(inbox.operations.report.safe, undefined);
-  assert.deepEqual(inbox.permissions, { submit: { title: inbox.permissions.submit.title, read: true, operations: ['report'] } });
-  assert.equal(inbox.friendCapabilities, undefined);
-  assert.deepEqual(inbox.resourceCapabilities, { 'submit-report': { title: '上报观测窗口', operations: ['report'] } });
-  assert.deepEqual(MANIFEST.contributes.protocols[1].resourceCapabilities, { 'read-range': { title: '查询时间范围内的观测数据', operations: ['range'] } });
+  assert.deepEqual(inbox.capabilities, {
+    submit: { title: inbox.capabilities.submit.title, read: true, operations: ['report'], audiences: { plugin: {} } },
+    'submit-report': { title: '上报观测窗口', operations: ['report'], audiences: { owner: {} } },
+  });
+  const query = MANIFEST.contributes.protocols[1].capabilities;
+  assert.deepEqual(Object.keys(query), ['read-range', 'read']);
+  assert.deepEqual(query['read-range'], { title: '查询时间范围内的观测数据', operations: ['range'], audiences: { owner: {} } });
   assert.deepEqual(MANIFEST.contributes.protocolImplementations, ['observe/inbox@1', 'observe/query@1', 'observe/outage@1']);
 });
 

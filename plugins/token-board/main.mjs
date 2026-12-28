@@ -27,7 +27,7 @@ import { join } from 'node:path';
 import { MODELS_DEV_PROVIDERS, MODELS_DEV_URL, PRICE_URL, buildPriceRecord, modelsDevTable, priceTable, resolveAcross, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, LENDING_SYNC_KIND, RESOURCE_USAGE_KIND, TODAY_CURVE_KIND, buildArchiveBodies, buildTodayBody,
-  buildMeteredBodies, fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
+  buildMeteredBodies, confirmServices, fetchUsageBuckets, isPublicAudience, isWithdrawn, markSame, namedServices, needsInterface, needsSame, outranksReceipt, ownBuckets, ownedBySource, recoverBuckets,
 } from './lib/usage.mjs';
 import { LENDING_KIND, buildLendingSyncBodies, lendingBody, lendingMap, lendingParts, lendingUsageItems, markFactsSame } from './lib/lending.mjs';
 
@@ -163,7 +163,7 @@ class Board {
     this.lastSyncAt = null;
     this.lastError = null;
     this.curveError = null;      // 分钟曲线重建失败不改写完整同步的结果；任一路重建曲线成功就清除。
-    this.meteredError = null;    // 本机记账（读宿主用量桶）上次重算失败的原因：只写进状态的 error 给页脚，不碰好友发布与撤回的状态；重算成功就清除
+    this.meteredError = null;    // 本机记账（读宿主用量桶）上次重算失败、或有未决行没计入的原因：只写进状态的 error 给页脚，不碰好友发布与撤回的状态；重算成功就清除
     this.local = new Map();      // 本机用量记录的全集：月块日归档与 48 小时曲线，按 `<kind>\0<id>`
     this.friends = [];           // 好友网关给的好友作者
     this.mirror = new Map();     // 镜像来的签名记录的全集：`<作者>\0<kind>` → 这一批的 spec
@@ -172,6 +172,8 @@ class Board {
     this.lendingState = null;      // 最近一次 refreshLending 的结果：'fresh' 读到了、'unavailable' 明确没有这组能力、'stale' 瞬时没读到
     this.lending = [];           // 这台的借用记录体（lib/lending.mjs 的 lendingParts）；没有借用或读不到是空的
     this.lendingFresh = null;    // 最近一次 refreshLending 读到的、要发给好友的借用汇总 `{ 月块键: 记录体 }`；没读成是 null
+    this.services = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'services.json'), {}) : {}));   // 见过的模型服务：UUID → 带接口的引用（`coda://<接口>/<UUID>`），只留在本机
+    this.servicesDirty = false;  // 上面的映射有变化还没写进 services.json：没写成就一直留着，下次认接口时再写
     this.metered = [];           // 本机记账的记录 spec（访客的 Agent 轮次与插件自报，buildMeteredBodies），每次同步整份重算
     this.provider = null;        // 本机记账生效（至少重算成功过一次）后是这台的来源 ID，写进状态记录：页面据此把这台提供的回执只当对账
     this.receipts = [];          // 本机提供机投影来的已签 coda/resource-usage 回执（coda/usage@1 的 receipts），去掉 audience 后的 `{ author, kind, id, version, sig, body }`
@@ -236,9 +238,10 @@ class Board {
     this.save('models-dev-prices.json', { attemptedAt: this.modelsDevAttemptAt, prices: this.modelsDevPrices });
     if (table) await this.project();
   }
+  // 写成了返回 true；没有状态目录或写不进去返回 false，不抛错。
   save(name, value) {
-    if (!this.dir) return;
-    try { mkdirSync(this.dir, { recursive: true }); writeJson(join(this.dir, name), value); } catch (e) { console.error(`Token 消耗榜存不下 ${name}：`, message(e)); }
+    if (!this.dir) return false;
+    try { mkdirSync(this.dir, { recursive: true }); writeJson(join(this.dir, name), value); return true; } catch (e) { console.error(`Token 消耗榜存不下 ${name}：`, message(e)); return false; }
   }
 
   start() {
@@ -343,7 +346,19 @@ class Board {
     return { owner, buckets: await this.mapped((await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets, loadSame) };
   }
   async mapped(fetched, loadSame) {
-    return (await loadSame(fetched)).reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), fetched);
+    const same = await loadSame(fetched);
+    return same.reduce((rows, [names, services, final]) => markSame(rows, names, services, { final }), await this.confirmed(fetched, same.flatMap(([, services]) => services)));
+  }
+  // 服务写成对象地址（不说接口）的行，换成同一个 UUID 的带接口的引用：只认见过并存下的、同型号映射给的与空间的模型服务目录里的（后面的更新前面的）；目录只在有这样的行时读，读不到就按前两者。
+  async confirmed(rows, refs) {
+    const listed = needsInterface(rows) ? await this.coda.modelServices.listPhysical().catch(() => []) : [];
+    const services = new Map([...namedServices(rows.map(row => row.service)), ...this.services, ...namedServices([...refs, ...listed.map(({ kind, id }) => `coda://${kind}/${id}`)])]);
+    if ([...services].some(([id, ref]) => this.services.get(id) !== ref)) {
+      this.services = services;
+      this.servicesDirty = true;
+    }
+    if (this.servicesDirty) this.servicesDirty = !this.save('services.json', Object.fromEntries(services));
+    return confirmServices(rows, [...services.values()]);
   }
   // 插件自报桶（`scope: 'app'`，每行带 app）：宿主没声明这个能力（旧宿主）、没有提供机记录或报 invalid_input 就没有这一路，返回空；别的错照抛，留着上一份本机记账。
   async appBuckets(from, to, loadSame) {
@@ -356,10 +371,13 @@ class Board {
   }
   // 本机记账：Agent 轮次桶里不算机主自用的（访客）加上插件自报桶，按（UTC 日, 人）打成记录；提供方是这台的来源 ID（即提供机给回执写的 provider）。
   async refreshMetered(buckets, owner, from, to, loadSame, author) {
-    const visitors = buckets.filter(bucket => bucket.person && bucket.person !== owner);
-    const rows = [...visitors, ...await this.appBuckets(from, to, loadSame)];
+    const isGuest = bucket => bucket.person && bucket.person !== owner;
+    const all = [...buckets.filter(isGuest), ...await this.appBuckets(from, to, loadSame)];
+    // 访客行的服务还说不出接口的是未决，不记：写成没有接口就和它的回执对不上，会被错算成未签。
+    const rows = all.filter(bucket => !isGuest(bucket) || !needsInterface([bucket])), pending = all.length - rows.length;
     this.metered = buildMeteredBodies(rows, { provider: this.sourceId, owner }).map(({ body }) => ({ record: 'metered', author, sourceId: this.sourceId, body }));
     this.provider = this.sourceId;
+    this.meteredError = pending ? `有 ${pending} 条访客用量暂时查不到模型服务的接口，这次先不计入本机记账` : null;
   }
   // 本机核心资源 coda/accord@1 的 spec.author（机主本人的根身份，与好友网关签名用的是同一个）；没装、没权限、没绑定都是 null，不抛错。
   async accordOwner() {
@@ -644,7 +662,7 @@ class Board {
         const kept = [...this.local].filter(([key]) => key.startsWith(lendingKey('')));
         this.local = new Map([...kept, ...jobs.map(([kind, id, body]) => [`${kind}\0${id}`, this.usageSpec(kind, id, body, author)])]);
         this.curveError = null;
-        try { await this.refreshMetered(all, owner, from, now + 1, loadSame, author); this.meteredError = null; } catch (e) { this.meteredError = `读不到本机记账的用量：${message(e)}`; }
+        try { await this.refreshMetered(all, owner, from, now + 1, loadSame, author); } catch (e) { this.meteredError = `读不到本机记账的用量：${message(e)}`; }
         await this.refreshMirror(gateway);
         await this.refreshReceipts();
         if (!gateway) return;

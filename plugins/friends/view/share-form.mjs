@@ -299,7 +299,7 @@ export function createShareForm(env) {
     build();
     if (item.type === 'model') loadModels(f, { kind: item.raw.kind, id: item.id, holder: item.holder });
   }
-  // 整段粘贴或按回车确认的模型服务引用 coda://<接口名>/<UUID>?model=<型号>（型号经 URL 解码）记作 `f.ref`；逐字输入只当搜索词，并丢掉没用上的引用。
+  // 整段粘贴或按回车确认的模型服务引用 coda://<接口名>/<UUID>?model=<型号> 或 coda://coda.model/source/<UUID>?model=<型号>（型号经 URL 解码）记作 `f.ref`；逐字输入只当搜索词，并丢掉没用上的引用。
   function searchRef(text, confirmed) {
     f.ref = confirmed ? models.parseRef(text) : null;
     return applyRef();
@@ -308,9 +308,9 @@ export function createShareForm(env) {
   // 读到后 drawPicker 再对一次；对不上（不在清单里、不能选）的丢掉，照常当搜索词。
   function applyRef() {
     if (!f.ref || f.resource || f.catalog.model === null) return false;
-    const { kind, id, model } = f.ref;
+    const { ref } = f, { model } = ref;
     f.ref = null;
-    const item = items().find(one => one.type === 'model' && one.raw.kind === kind && one.id.toLowerCase() === id && !one.why);
+    const item = models.findRef(items().filter(one => one.type === 'model' && !one.why), ref);
     if (!item) return false;
     f.picker.clear();
     pick(item, model);

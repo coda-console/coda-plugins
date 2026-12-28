@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
-import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
+import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, parseRegistration, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { ownerDecisions } from '../../../plugins/composer/scripts/owner-decisions.mjs';
 import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, preauth } from './deliver-harness.mjs';
 
@@ -82,6 +82,13 @@ test('插件目录自己能解析运行时依赖 @coda-console/protocol/workflow
   assert.ok(found.stdout.trim().startsWith(new URL('node_modules/@coda-console/protocol/', `file://${plugin}`).href), found.stdout);
 });
 
+test('插件目录自己能解析运行时依赖 @coda-console/protocol/address', () => {
+  const plugin = fileURLToPath(new URL('../../../plugins/composer/', import.meta.url));
+  const found = spawnSync(process.execPath, ['--input-type=module', '-e', "console.log(import.meta.resolve('@coda-console/protocol/address'))"], { cwd: plugin, encoding: 'utf8' });
+  assert.equal(found.status, 0, found.stderr);
+  assert.ok(found.stdout.trim().startsWith(new URL('node_modules/@coda-console/protocol/', `file://${plugin}`).href), found.stdout);
+});
+
 test('环境发现：收集任务逐仓列出阻塞（含候选项目）、无净改动与可交付成员的交接指引；不合规范的清单直接失败', t => {
   const f = fixture(t);
   f.run('environment', { SNAPSHOT: JSON.stringify(snapshot(member('lib', { ...gone, disposition: 'unchanged', reasons: [] }))) }, 1);
@@ -147,6 +154,30 @@ for (const error of ['「读取环境改动」失败：读不到环境的改动�
 }
 
 // —— 2. 登记 ——
+test('登记成员：裸运行 ID、旧址与新址归一到同一运行 ID 并去重；别的类型、带参数的地址不收', () => {
+  const [a, b] = ['0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b', '1f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b'], modern = id => `coda://coda.workflow/run/${id}`, legacy = id => `coda://workflow-runs/${id}`;
+  for (const [x, y] of [[a, b], [legacy(a), legacy(b)], [modern(a), modern(b)], [modern(a), legacy(b)]]) {
+    assert.deepEqual(parseRegistration(`${x}\n\n ${y} `), { stages: [{ members: [a, b], after: [] }], reported: [] });
+    assert.deepEqual(parseRegistration(JSON.stringify({ stages: [{ members: [x] }, { members: [y] }] })).stages.map(stage => stage.members), [[a], [b]]);
+  }
+  for (const [x, y] of [[a, modern(a)], [legacy(a), modern(a)], [modern(a), modern(a)]]) assert.deepEqual(parseRegistration(`${x}\n${y}`), { error: '同一个成员运行不能登记两次' });
+  for (const bad of [`${modern(a)}?attempt=1`, `${legacy(a)}?attempt=1`, `${modern(a)}#x`, `coda://coda.workflow/workflow/${a}`, `coda://coda.session/thread/${a}`, `coda://alice.workflow/run/${a}`,
+    'coda://coda.workflow/run/simple-1', `coda://threads/${a}`]) {
+    assert.match(parseRegistration(`${b}\n${bad}`).error, /^成员须写运行 ID、/, bad);
+    assert.match(parseRegistration(JSON.stringify({ stages: [{ members: [bad] }] })).error, /^成员须写运行 ID、/, bad);
+  }
+});
+test('新址登记：核对同一条成员运行，报告里的链接仍是旧址', t => {
+  const f = fixture(t), id = '0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b';
+  f.discover(snapshot());
+  const only = f.add(ready(id));
+  f.files.followers[only.pr.url] = [{ id: 'pr-run-1' }];
+  assert.equal(f.register(`coda://coda.workflow/run/${id}`).route, 'collect');
+  assert.match(f.run('context').outputs.text, /接管：coda:\/\/workflow-runs\/pr-run-1/);
+  delete f.files.followers[only.pr.url];
+  assert.equal(f.register(`coda://coda.workflow/run/${id}`).route, 'sign');
+  assert.deepEqual(f.ledger().members.map(m => m.id), [id]);
+});
 test('simple 与 develop 双入口登记：核对本机运行、delivery、停在待交付、memberReady v1、项目在冻结环境、没被接管、PR 仍是交出的版本', t => {
   const f = fixture(t);
   f.discover(snapshot(member('ui', { projectId: 'p-ui', candidates: [{ id: 'p-ui', name: 'ui' }], head: sha('c') })));

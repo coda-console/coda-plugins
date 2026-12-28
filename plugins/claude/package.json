@@ -3,9 +3,9 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.37.0",
+  "version": "1.37.1",
   "engines": {
-    "coda": 96
+    "coda": 108
   },
   "categories": [
     "Agent"
@@ -154,7 +154,7 @@
             "subprotocol": "coda-claude-acp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false }
           }
         },
-        "permissions": {
+        "capabilities": {
           "session": {
             "title": "启动和关闭受限的 Claude 好友借用会话",
             "read": true,
@@ -164,7 +164,8 @@
             ],
             "streams": [
               "session"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

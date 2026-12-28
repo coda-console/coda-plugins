@@ -56,7 +56,7 @@ export function fakeModelServices(leaves = []) {
       const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
       const reject = state.reject;
       const handle = {
-        id, api: entry.api, name: `models/s-${id}`, service: `coda://${entry.api}/${uuid}`, entry: structuredClone(entry), updates: [], disposed: false,
+        id, api: entry.api, name: `models/s-${id}`, service: state.serviceOf?.(entry.api, uuid) ?? `coda://${entry.api}/${uuid}`, entry: structuredClone(entry), updates: [], disposed: false,
         ready: Promise.resolve(state.gate).then(() => { if (reject) throw reject; }),
         update(next) { this.updates.push(next); },
         async dispose() { this.disposed = true; },

@@ -56,8 +56,24 @@ export async function fetchUsageBuckets(queryBuckets, { from, to }) {
 
 /** 接口种类：模型服务引用 `coda://<接口种类>/<UUID>` 里的种类名；没有服务返回 null。服务的 UUID 不出这台机器。 */
 export const serviceKind = ref => (typeof ref === 'string' ? /^coda:\/\/([a-z][a-z0-9-]*)\//.exec(ref)?.[1] ?? null : null);
-/** 本机记账与回执对账用的服务键，同宿主写回执的 `i`：`coda://` 引用取接口种类，别的服务标识（如 `decisions`、`model-router/source@1/…`）原样；没有服务是 null。 */
-export const serviceKey = ref => serviceKind(ref) ?? (typeof ref === 'string' && ref ? ref : null);
+/** 本机记账与回执对账用的服务键，同宿主写回执的 `i`：`coda://` 引用取接口种类（说不出接口的是 null，服务的 UUID 不进记录），别的服务标识（如 `decisions`、`model-router/source@1/…`）原样；没有服务是 null。 */
+export const serviceKey = ref => serviceKind(ref) ?? (typeof ref === 'string' && ref && !ref.startsWith('coda://') ? ref : null);
+// 模型服务的对象地址 `coda://coda.model/source/<UUID>`（不带参数）只说是哪个服务，不说接口；`coda://<接口>/<UUID>` 两样都说。
+const INTERFACES = ['openai-completions', 'openai-responses', 'anthropic-messages', 'openai-speech', 'gemini-generate'];
+const sourceId = ref => (typeof ref === 'string' ? /^coda:\/\/coda\.model\/source\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(ref)?.[1] : undefined);
+const sameService = (a, b) => a === b || [[a, b], [b, a]].some(([source, named]) => sourceId(source) && INTERFACES.some(api => named === `coda://${api}/${sourceId(source)}`));
+/** 服务引用里说得出接口的（`coda://<接口>/<UUID>`），给成 `[UUID, 引用]`。 */
+export const namedServices = refs => refs.flatMap(ref => {
+  const id = INTERFACES.includes(serviceKind(ref)) ? ref.slice(`coda://${serviceKind(ref)}/`.length) : null;
+  return id && sourceId(`coda://coda.model/source/${id}`) ? [[id, ref]] : [];
+});
+/** 有没有行的服务写成对象地址：有才需要去问接口（confirmServices 的 `refs`）。 */
+export const needsInterface = buckets => buckets.some(bucket => sourceId(bucket.service));
+/** 服务写成对象地址的行，换成可信的引用 `refs`（`coda://<接口>/<UUID>`）里同一个服务的那条；里面没有的不动，它的接口就说不出（serviceKey 是 null）。 */
+export const confirmServices = (buckets, refs) => buckets.map(bucket => {
+  const service = sourceId(bucket.service) && refs.find(ref => serviceKind(ref) && sameService(ref, bucket.service));
+  return service ? { ...bucket, service } : bucket;
+});
 
 // 原始型号归并（精确别名、单次剥 `-free`／`:free`）在 lib/price-core.mjs，与好友插件的那份逐字节一致。
 export { KIMI_K31_PRO, aliasModelName, canonicalModelName, modelName, stripFreeSuffix } from './price-core.mjs';
@@ -66,7 +82,7 @@ export { KIMI_K31_PRO, aliasModelName, canonicalModelName, modelName, stripFreeS
  * 只套 `service` 在 `services` 里、没有实际型号（`served` 为空）、`asked` 在 `names` 里、还没有被别的映射套过（`same` 为空，两路的服务本不相交，真重叠时先套的生效）的行，名字记在桶的 `same` 上；
  * 有 `served` 的行、旧标签行、别台或别的插件提供的服务的行、映射里没有的 `asked` 都不动。映射只属于本机，别人记录里的行不走这里。
  */
-const mappable = (bucket, services) => services.includes(bucket.service) && bucket.served == null && bucket.same == null && typeof bucket.asked === 'string';
+const mappable = (bucket, services) => services.some(ref => sameService(ref, bucket.service)) && bucket.served == null && bucket.same == null && typeof bucket.asked === 'string';
 export const needsSame = buckets => buckets.some(bucket => bucket.service && bucket.served == null && typeof bucket.asked === 'string');
 // 旧版 Magpie（1.9.5 及之前）自动推导出的映射：去掉第一段前缀（`provider/m-free`、`auto/m-free`）或手建组（`group/...`）；
 // 其余（模型路由 `a=g → u=special:free`、显式重命名 `a=p/m → u=special:free`）属于显式命名，兼容读取时保留原样。

@@ -7436,6 +7436,22 @@ test('按型号授权：粘贴 coda://<接口名>/<UUID>?model=<型号>（型号
   assert.deepEqual(issuesOf(log), [['b', { models: ['strata/qwen4-35b-a3b-ud-iq4-xs'] }]]);
 });
 
+test('按型号授权：粘贴新址 coda://coda.model/source/<UUID>——按清单里的接口选中并签发；带不认的参数、含控制字符的型号、清单里没有的不选', async t => {
+  const { page, log, form } = await openForm(t, { share: { ...MODEL_SHARE_REPLIES, 'models.targets': () => [nativeService()] }, grants: issuing('gm8') });
+  await flush();
+  for (const ref of [`coda://coda.model/source/${NATIVE}?model=gpt-x&effort=high`, `coda://coda.model/source/${NATIVE}?model=x%0Ay`, `coda://coda.model/source/${ORCA}?model=gpt-x`, `coda://coda.model/receiver/${NATIVE}`]) {
+    pasteInto(inputIn(page, form, '搜索资源'), ref);
+    await flush();
+    assert.ok(inputIn(page, form, '搜索资源') && !scopeRadios(page, form).length, `没有选中：${ref}`);
+  }
+  pasteInto(inputIn(page, form, '搜索资源'), `coda://coda.model/source/${NATIVE}?model=gpt-x`);
+  await flush();
+  assert.ok(form.textContent.includes('Magpie') && !inputIn(page, form, '搜索资源'), '选中了这项服务');
+  buttonIn(page, footOf(page, form), '授权调用').fire('click');
+  await flush();
+  assert.deepEqual(log.calls.filter(c => c.op === 'issue').map(c => [c.input.resource.kind, c.input.resource.id, c.input.conditions]), [['openai-completions', NATIVE, { models: ['gpt-x'] }]]);
+});
+
 test('按型号授权：逐字输入完整的引用（含 ?model=）只当搜索词——不选中、搜索框不收起；按回车确认才应用', async t => {
   const { page, form } = await openForm(t, { share: { ...MODEL_SHARE_REPLIES, 'models.targets': () => [nativeService()] }, grants: issuing('gm9') });
   await flush();

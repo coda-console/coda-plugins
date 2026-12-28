@@ -35,7 +35,7 @@ test('the manifest defines observe/query@1 as safe read operations open to sessi
   assert.equal(ownedProtocolsProblem(MANIFEST), null);
   assert.equal(definitionProblem(QUERY, { namespace: 'observe', where: QUERY.name }), null);
   assert.deepEqual(Object.keys(QUERY.operations).sort(), ['range', 'status', 'top-growth']);
-  assert.deepEqual(QUERY.permissions.read, { title: QUERY.permissions.read.title, read: true, sessions: true, operations: ['range', 'top-growth', 'status'] });
+  assert.deepEqual(QUERY.capabilities.read, { title: QUERY.capabilities.read.title, read: true, operations: ['range', 'top-growth', 'status'], audiences: { plugin: { sessions: true } } });
   for (const [name, operation] of Object.entries(QUERY.operations)) {
     assert.equal(operation.safe, true, name);
     assert.ok(operation.description.length > 20 && !operation.description.includes('\n'), name);

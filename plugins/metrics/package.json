@@ -7,13 +7,13 @@
     "symbol": "chart.xyaxis.line",
     "color": "teal"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "categories": [
     "机器与资源"
   ],
   "engines": {
     "node": ">=24",
-    "coda": 102
+    "coda": 108
   },
   "type": "module",
   "main": "main.mjs",
@@ -102,8 +102,8 @@
           "properties": {
             "objectId": {
               "type": "string",
-              "description": "被观测对象的规范 Coda 对象资源地址 coda://<种类>/<UUID>（UUID 大小写不限，入库归一化为小写；允许离线对象）；同一对象的多个来源共用。一个来源记录终身绑定一个对象，换目标请发布新的来源记录。",
-              "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "description": "被观测对象的规范 Coda 对象资源地址 coda://<种类>/<UUID>（UUID 大小写不限，入库归一化为小写；允许离线对象），也收内置对象的 coda://coda.<模块>/<类型>/<UUID>（不带参数，入库换成前一种）；同一对象的多个来源共用。一个来源记录终身绑定一个对象，换目标请发布新的来源记录。",
+              "pattern": "^coda://(?:[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|coda\\.[a-z][a-z0-9-]{0,39}/[a-z0-9][a-z0-9-]{0,39}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
               "maxLength": 256
             },
             "name": {
@@ -291,13 +291,14 @@
             "timeout": 15000
           }
         },
-        "permissions": {
+        "capabilities": {
           "collect": {
             "title": "读取观测来源的记录并采样当前观测",
             "read": true,
             "operations": [
               "sample"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       },
@@ -476,8 +477,8 @@
                 },
                 "objectId": {
                   "type": "string",
-                  "description": "只列这个对象（规范 Coda 对象资源地址，UUID 大小写不限）。",
-                  "pattern": "^coda://[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                  "description": "只列这个对象（规范 Coda 对象资源地址，UUID 大小写不限；也收内置对象的 coda://coda.<模块>/<类型>/<UUID>）。",
+                  "pattern": "^coda://(?:[a-z][a-z0-9-]{0,62}/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|coda\\.[a-z][a-z0-9-]{0,39}/[a-z0-9][a-z0-9-]{0,39}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
                   "maxLength": 256
                 },
                 "cursor": {
@@ -1840,16 +1841,16 @@
             "idempotent": true
           }
         },
-        "permissions": {
+        "capabilities": {
           "read": {
             "title": "读取观测存储的目录、区间数据、统计与存储占用",
             "read": true,
-            "sessions": true,
             "operations": [
               "describe",
               "range",
               "storage"
-            ]
+            ],
+            "audiences": { "plugin": { "sessions": true } }
           },
           "admin": {
             "title": "预演与应用保留期、按来源清除观测数据",
@@ -1857,7 +1858,8 @@
               "preview-retention",
               "apply-retention",
               "purge-source"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

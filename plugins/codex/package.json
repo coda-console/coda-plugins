@@ -3,14 +3,14 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.12.11",
+  "version": "2.12.12",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
     "onStartupFinished"
   ],
   "engines": {
-    "coda": 96
+    "coda": 108
   },
   "uses": { "coda/agent@1": ["read"] },
   "optionalUses": { "friends/agent-bridge@1": ["execution-grant"] },
@@ -156,13 +156,14 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "session": {
             "title": "关闭 Codex 好友隔离会话",
             "read": true,
             "operations": [
               "forget-isolated"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       },
@@ -436,7 +437,7 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "pool": {
             "title": "向空间里的 Codex 托管机领取账号的短期令牌、上报账号故障和请求重新采集额度",
             "operations": [
@@ -446,7 +447,8 @@
             ],
             "streams": [
               "tokens"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

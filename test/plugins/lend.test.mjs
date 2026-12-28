@@ -421,7 +421,7 @@ test('only Nocturne ships the platform package', async () => {
       assert.deepEqual(await readJSON(new URL('npm-shrinkwrap.json', dir)), lock);
       assert.ok(pkg.files.includes('npm-shrinkwrap.json'));
     }
-    assert.equal(pkg.engines.coda, 96);
+    assert.equal(pkg.engines.coda, 108);
     assert.equal(lock.version, pkg.version);
     assert.equal(pkg.layerManifestSha256, undefined);
     assert.ok(!JSON.stringify([pkg, lock]).includes(name));
