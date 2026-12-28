@@ -3,6 +3,7 @@
 
 import { acceptanceHost } from './acceptance-host.mjs';
 import assert from 'node:assert/strict';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
@@ -449,6 +450,53 @@ test('构造式交付：阶段末立即回收，待卸载不挡下一阶段，�
   assert.equal(f.run('acceptance-cleanup').outputs.route, 'stop');
   assert.deepEqual(calls().slice(-2), ['down ' + first, 'down ' + second]);
   assert.deepEqual(ledgers(), []);
+});
+
+// 两个阶段的构造式交付：第一个仓合并时台账写不成（merge-log 被一个文件占着）。放弃时第二阶段还没开轮次就直接结束，开了就回收后结束。
+function abandonAfterMerge(t, { cleanup, writable }) {
+  const { f, coda } = accepting(t);
+  const two = f.add(ready('simple-2', { repo: BACKEND, project: uuid('b'), number: 2, head: sha('d') }));
+  const note = JSON.stringify({ stages: [{ members: [coda.runId] }, { members: [two.runId] }] });
+  assert.equal(f.answer('register', { choice: 'register', note }, { DEVICES: 'true' }).route, 'acceptance');
+  const { start } = acceptanceHost(t, f);
+  const log = join(f.env.CODA_PLUGIN_STATE, 'merge-log');
+  mkdirSync(f.env.CODA_PLUGIN_STATE, { recursive: true });
+  writeFileSync(log, '');
+  f.run('acceptance-heads');
+  start({ platform: 'ios' });
+  approveConstructed(f);
+  assert.equal(f.run('merge').outputs.route, 'hooks');
+  assert.equal(f.run('hook-next', { DEVICES: 'true' }).outputs.route, 'acceptance');
+  if (cleanup) {
+    f.run('acceptance-heads');
+    start();
+  }
+  if (writable) rmSync(log);
+  let out = f.answer('register', { choice: 'stop' });
+  if (cleanup) {
+    assert.deepEqual([out.route, out.unlogged], ['cleanup', undefined]);
+    out = f.run('acceptance-cleanup').outputs;
+    assert.equal(out.summary, '');
+  }
+  assert.equal(out.route, 'stop');
+  assert.equal(f.ledger().state, 'stopped');
+  return { unlogged: out.unlogged, log };
+}
+
+test('放弃交付：合并时台账没写成、放弃时仍写不成，两条放弃路径的运行结果都列出仓和原因', t => {
+  for (const cleanup of [false, true]) {
+    const { unlogged } = abandonAfterMerge(t, { cleanup, writable: false });
+    assert.match(unlogged, /^### 落地台账没写成（「合并回看」里可能查不到）\n- github\.com\/coda-console\/coda PR #1：.*ENOTDIR.*$/, String(cleanup));
+  }
+});
+
+test('放弃交付：放弃时状态目录已可写，两条放弃路径都补记成功、带交付标题，结果里不再报', t => {
+  for (const cleanup of [false, true]) {
+    const { unlogged, log } = abandonAfterMerge(t, { cleanup, writable: true });
+    assert.equal(unlogged, '', String(cleanup));
+    const lines = readdirSync(log).flatMap(name => readFileSync(join(log, name), 'utf8').split('\n').filter(Boolean));
+    assert.deepEqual(lines.map(line => JSON.parse(line)).map(e => [e.name, e.pr, e.title, e.origin]), [['coda', 1, '跨仓需求', 'unrecorded']], String(cleanup));
+  }
 });
 
 test('交付放弃时保留待卸载提示，重放同一步不立即重试，取消时只补收未结设备', t => {

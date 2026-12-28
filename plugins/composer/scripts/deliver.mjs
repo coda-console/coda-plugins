@@ -10,6 +10,7 @@ import { command, output as write, ownEnv } from './shared.mjs';
 import { allowedScopesOf, allowsOverrides, approvalPayload, categoryNames, canonical, clip, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, MERGE_POLICY, mergedDrift, mergePolicy, newLedger, reviewedOverride,
   OWNER_ONLY, ownerDecisionsOf, parseRegistration, prDrift, preauthFields, PREAUTHORIZED, preauthorization, PROTECTED_CATEGORIES, readyOf, releasedScopes, reviewPassOf, saveAtomic, startProblem, workflowValidators } from './deliver-lib.mjs';
 import { githubChecksProblem } from './github-checks.mjs';
+import { logMerge } from './merge-log.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -135,6 +136,14 @@ const originText = ledger => signatures(ledger).flatMap(approval => {
   }
   return lines;
 }).join('\n');
+// 合并时没写成的落地台账再补一次（记过的按去重键略过），返回仍写不成的那一段，没有是空串。交付结果与放弃的两个出口共用。
+const unloggedText = ledger => {
+  const lines = ledger.members.filter(member => member.merge).flatMap(member => {
+    const problem = logMerge(env, member, signatureOf(ledger, member));
+    return problem ? [`- ${member.ready.repo} PR #${member.ready.pr.number}：${problem}`] : [];
+  });
+  return lines.length ? ['### 落地台账没写成（「合并回看」里可能查不到）', ...lines].join('\n') : '';
+};
 // 各阶段合并所依据的设备验收：每次签署一行，写验收的 head、逐端结论与跳过原因，全部跳过写明 0 端实测（已确认）。没有设备验收是空串。
 const acceptanceText = ledger => signatures(ledger).filter(approval => approval.payload.acceptance).map(({ payload }) => {
   const { items, installed, allSkipped, confirmUnverified } = payload.acceptance, summary = summarizeAcceptance({ verdicts: items });
@@ -466,6 +475,8 @@ function recordMerged(ledger, member, pr) {
   if (ledger.releaseGuards) delete ledger.releaseGuards[member.id];
   ledger.state = 'approved';
   save(ledger);
+  const unlogged = logMerge(env, member, signatureOf(ledger, member));
+  if (unlogged) console.error(`落地台账没写成：${unlogged}。整理交付结果时再补一次。`);
   output('route', 'hooks');
 }
 // 旧版运行台账里遗留的 merge.hold（因目标分支前进或读不到落点暂停）：点「再查一次」放行。
@@ -599,7 +610,14 @@ switch (action) {
     break;
   case 'register': {
     const { choice, note = '', options } = response(), found = environment();
-    if (choice === 'stop') { ledger.state = 'stopped'; finish('stop'); break; }
+    if (choice === 'stop') {
+      ledger.state = 'stopped';
+      const route = afterCleanup('stop');
+      output('route', route);
+      // 要先回收验收环境的，由 acceptance-cleanup 补记。
+      if (route === 'stop') output('unlogged', unloggedText(ledger));
+      break;
+    }
     if (choice === 'rescan') { output('route', 'discover'); break; }
     if (found.mode === 'failed') { tell(`读取冻结环境失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
     if (choice === 'scope') {
@@ -1229,7 +1247,9 @@ switch (action) {
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
     const origins = originText(ledger), devices = acceptanceText(ledger), cleanup = cleanupText(ledger);
-    output('text', [lines.join('\n') || '没有合并任何成员。', ...origins ? ['### 批准', origins] : [], ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : []].join('\n'));
+    const unlogged = unloggedText(ledger);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...origins ? ['### 批准', origins] : [], ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : [],
+      ...unlogged ? [unlogged] : []].join('\n'));
     break;
   }
   case 'acceptance-cleanup': {
@@ -1237,6 +1257,7 @@ switch (action) {
     save(ledger);
     output('route', route);
     output('summary', cleanupText(ledger));
+    if (route === 'stop') output('unlogged', unloggedText(ledger));
     break;
   }
   case 'verify': {

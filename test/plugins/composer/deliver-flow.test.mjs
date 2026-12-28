@@ -219,7 +219,7 @@ test('预授权合并：开关默认关；开了才并行出一张只有本人�
   assert.deepEqual(envOf(nodes, 'preauth-mark'), attempt);
   assert.deepEqual(envOf(nodes, 'sign-card'), { TITLE: '=init.title', ...preauth });
   assert.deepEqual(envOf(nodes, 'auto-approval'), preauth);
-  assert.deepEqual(envOf(nodes, 'merge'), marked);
+  assert.deepEqual(envOf(nodes, 'merge'), { TITLE: '=init.title', ...marked });
   for (const [id, MODE] of [['approve', 'options'], ['approve-list', 'list']]) assert.deepEqual(envOf(nodes, id.replace('approve', 'approval')), { RESPONSE: `=${id}`, MODE, ...marked });
 });
 

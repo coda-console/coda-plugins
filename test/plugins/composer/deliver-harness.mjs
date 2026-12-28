@@ -132,8 +132,8 @@ if (!found) process.exit(1);
 console.log(found);`);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root, GITHUB_RUN_ID: RUN,
     GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY,
-    // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的插件设置与开工来历。
-    CODA_PLUGIN_SETTINGS: undefined, CODA_RUN_START: undefined };
+    // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的插件设置与开工来历，落地台账写进自己的状态目录。
+    CODA_PLUGIN_SETTINGS: undefined, CODA_RUN_START: undefined, CODA_PLUGIN_STATE: join(root, 'state') };
   writeFileSync(join(root, 'calls'), '');
   // 照流程定义接线：sign-record 的 MEMBER 来自 sign-next，hook-done 的 MEMBER、HOOK 来自 hook-next 最近一次的输出；
   // 记录验收意见的 CARD 来自 device-card。

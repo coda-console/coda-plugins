@@ -198,8 +198,8 @@
     <sequenceFlow id="refreshed-register" sourceRef="refreshed" targetRef="register" />
     <scriptTask id="register" name="登记成员" scriptFormat="bash" coda:checkout="false" coda:timeout="10" coda:retry="3">
       <extensionElements>
-        <coda:env name="RESPONSE" value="=if inputs.continuous then collect-continuous else collect" /><coda:env name="DEVICES" value="=inputs.devices" /><coda:env name="CONTINUOUS" value="=inputs.continuous" />
-        <coda:output name="route" />
+        <coda:env name="RESPONSE" value="=if inputs.continuous then collect-continuous else collect" /><coda:env name="DEVICES" value="=inputs.devices" /><coda:env name="CONTINUOUS" value="=inputs.continuous" /><coda:env name="TITLE" value="=init.title" />
+        <coda:output name="route" /><coda:output name="unlogged" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" register</script>
     </scriptTask>
@@ -216,7 +216,10 @@
     <!-- 顶层的 nothing、stopped、done 都是终止结束事件：普通结束只结束自己这一支，没答的预授权卡会让运行一直挂着。 -->
     <endEvent id="nothing" name="无待交付成员"><terminateEventDefinition /></endEvent>
     <endEvent id="stopped" name="已放弃">
-      <extensionElements><coda:output name="cleanup" value='=if acceptance-cleanup.route = "stop" then acceptance-cleanup.summary else ""' /></extensionElements>
+      <extensionElements>
+        <coda:output name="cleanup" value='=if acceptance-cleanup.route = "stop" then acceptance-cleanup.summary else ""' />
+        <coda:output name="unlogged" value='=if register.route = "stop" then register.unlogged else acceptance-cleanup.unlogged' />
+      </extensionElements>
       <terminateEventDefinition />
     </endEvent>
 
@@ -467,7 +470,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
          进了合并队列（自动合并已受理）保留 merging 停在「确认 PR 合并状态」；合并后与批准记录不符（head、目标分支名、缺合并提交）也停在这张卡，不跑挂点、不合后续仓。
          合并时目标分支已前进或读不到落点只记进台账，照常进合并后流程。退回登记时本轮验收与签署作废，回收本轮验收环境后再回到登记。 -->
     <scriptTask id="merge" name="合并" scriptFormat="bash" coda:checkout="false" coda:timeout="10">
-      <extensionElements><coda:env name="PREAUTH_ATTEMPT" value="=preauth-mark.attempt" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
+      <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:env name="PREAUTH_ATTEMPT" value="=preauth-mark.attempt" /><coda:env name="RUN_ATTEMPT" value="=run.attempt" /><coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" merge</script>
     </scriptTask>
     <sequenceFlow id="merge-route" sourceRef="merge" targetRef="after-merge" />
@@ -487,6 +490,7 @@ iPhone 的 ios-preview-install 成功即装好，Mac 直接安装时也一样。
       <extensionElements>
         <coda:env name="RESPONSE" value="=reconcile" />
         <coda:env name="HOLD" value='=if reconcile-result.hold = null or reconcile-result.hold = "" then merge.hold else reconcile-result.hold' />
+        <coda:env name="TITLE" value="=init.title" />
         <coda:output name="route" /><coda:output name="problem" /><coda:output name="hold" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" reconcile</script>
@@ -675,7 +679,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
 
     <!-- 段外清理。按原决定继续，普通验收没有需要回收的轮次就跳过。 -->
     <scriptTask id="acceptance-cleanup" name="回收验收环境" scriptFormat="bash" coda:checkout="false" coda:timeout="15">
-      <extensionElements><coda:output name="route" /><coda:output name="summary" /></extensionElements>
+      <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:output name="route" /><coda:output name="summary" /><coda:output name="unlogged" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" acceptance-cleanup</script>
     </scriptTask>
     <sequenceFlow id="cleanup-route" sourceRef="acceptance-cleanup" targetRef="after-cleanup" />
@@ -686,7 +690,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     <sequenceFlow id="cleanup-collect" sourceRef="after-cleanup" targetRef="context" />
 
     <scriptTask id="summary" name="整理交付结果" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:output name="text" /></extensionElements>
+      <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:output name="text" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" summary</script>
     </scriptTask>
     <sequenceFlow id="summary-verify" sourceRef="summary" targetRef="verify" />
