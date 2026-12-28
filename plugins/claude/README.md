@@ -186,7 +186,7 @@ Mac 上只有项目机声明了 `git` 时，预检才会多读一次运行器的
 
 **旧会话。** Nocturne 会话按会话 ID 保存提供方和实现名，升级后可继续使用同一提供方。没有绑定的旧会话按原生历史所在的 cwd 判断，私有工作区属于内置 MCP，项目机挂载根只允许原 Nocturne 提供方。恢复成功后补记绑定。
 
-**轮次。** 一次 `nocturne-lend run` 覆盖 CLI 的整个生命期，各轮都在里面跑。运行器的时限和资源上限因此按整个进程计。Linux 描述里的时限是 4 小时，超过 1 小时的运行会在下一轮开始前换掉（见「[隔离借用的进程](#隔离借用的进程)」）。连接重开或 CLI 换过之后是一次新的 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
+**轮次。** 一次 `nocturne-lend run` 覆盖 CLI 的整个生命期，各轮都在里面跑。运行器的时限和资源上限因此按整个进程计。运行器支持不限时的，不写时限；还要求写时长的旧运行器写 4 小时，超过 1 小时的运行会在下一轮开始前换掉（见「[隔离借用的进程](#隔离借用的进程)」）。连接断了又接回同一个 CLI 时，它还在原来那次运行里；只有 CLI 要重新拉起时才是一次新的 `nocturne-lend run`，用原生 `--resume <会话>` 接上。`nocturne-lend` 的私有目录就是会话的 `claude-private`，客体 HOME `/workspace/view/home` 对应出借机的 `claude-private/home`，跨运行保留。客体的 cwd 就是 `state running` 给的对齐挂载根，私有历史按这个路径找回，出借机上的 `getSessionInfo`、标题读写也按它查找。发给模型的环境说明里，工作目录是项目机路径。
 
 **宿主路径映射。** 描述里 `requires` 至少包含 `workspace`、`transparent-stdio`。程序是 SDK 平台包里的原版 `claude`，argv 和 env 都取自 SDK：
 
