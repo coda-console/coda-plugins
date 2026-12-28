@@ -532,8 +532,8 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const { release: manifest, sha256, supportsExecRead: execRead, gitRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, gitRead, tmp });
+          const { release: manifest, sha256, supportsExecRead: execRead, untimed, gitRead, tmp } = this.layer;
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, untimed, gitRead, tmp });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
@@ -682,11 +682,11 @@ export class ClaudeSession {
     const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
     try {
       // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
-      // does a run on Linux, whose limit a turn could come up to (layer.mjs).
+      // does a run on Linux that has a limit, which a turn could come up to (layer.mjs).
       const login = this.resting ? await this.lentLogin(signal) : this.login;
       signal.throwIfAborted();
       await this.configured();
-      const expiring = this.sandbox && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
+      const expiring = this.sandbox && !this.layer.untimed && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
       if (this.phase === 'sleeping' || this.resting && (login !== this.login || expiring)) await this.wakeIsolated(signal);
       else if (this.resting) await this.mcpReady(signal, { again: true });
       await this.configured();
