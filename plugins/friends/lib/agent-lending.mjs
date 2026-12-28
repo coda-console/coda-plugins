@@ -82,6 +82,8 @@ export function createLending(coda, { store, packets = null, transit = () => nul
   const connected = new Map(); // 授权号 → 桥上开着的 acp-out 条数
   const dirty = new Map(); // 定向目录还没跟上的受授机器 → 没做成的那个错误
   const unclean = new Map(); // forget 没做成的授权号 → 那个错误
+  const MAX_ROUTE_INDEX = 512;
+  const routeIndex = new Map(); // target UUID → 实时复核索引（只记去哪儿查，不记是否有权限）
   let projection = Promise.resolve(), published;
 
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
@@ -109,6 +111,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const friends = accord?.status?.friends;
     return Array.isArray(friends) ? new Set(friends.map(friend => friend?.machine).filter(isAuthor)) : null;
   }
+  const getOptional = (kind, id) => coda.get({ kind, id }).catch(error => { if (error?.code === 'not_found') return null; throw error; });
   // 本机发布的、转借上游目标 `agent` 的中转运行时记录；没有给 null。
   async function transitRecord(id, agent) {
     const record = await coda.get({ kind: RUNTIME, id }).catch(error => { if (error?.code !== 'not_found') throw error; });
@@ -993,6 +996,75 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     return packetDrain;
   }
 
+  function rememberRoute(target, entry) {
+    if (stopped || !isUuid(target)) return;
+    routeIndex.delete(target);
+    routeIndex.set(target, entry);
+    if (routeIndex.size > MAX_ROUTE_INDEX) routeIndex.delete(routeIndex.keys().next().value);
+  }
+  function touchRoute(target) {
+    const entry = routeIndex.get(target);
+    if (!entry) return null;
+    routeIndex.delete(target);
+    routeIndex.set(target, entry);
+    return entry;
+  }
+  const dropRoute = (target, entry) => { if (routeIndex.get(target) === entry) routeIndex.delete(target); };
+
+  async function resolveIndexedRoute(target, entry, caller, rootAuthor, machine) {
+    if (entry.kind === 'local') {
+      if (entry.holder !== machine) {
+        dropRoute(target, entry);
+        return { status: 'miss' };
+      }
+      const row = await grantRow(entry.grant);
+      if (!row || !row.subject || row.revokedAt !== undefined || row.holder.machine !== machine) {
+        dropRoute(target, entry);
+        return { status: 'denied' };
+      }
+      if (!matchesAgentSubject(row, caller)) return { status: 'denied' };
+      if (row.sourceKind === 'borrowed') {
+        if (row.transitRuntime === entry.runtime && target === targetId(machine, `${row.id}\0${row.transitRuntime}`))
+          return { status: 'hit', local: { target, grant: row.id, runtime: row.transitRuntime } };
+        dropRoute(target, entry);
+        return { status: 'miss' };
+      }
+      const [record, provider] = await Promise.all([agentRecord(row.agent), getOptional(RUNTIME, entry.runtime)]);
+      if (!record || !(row.friendMcp && localClaude(record) || lendable(record) || lendsCodex(record))) {
+        dropRoute(target, entry);
+        return { status: 'denied' };
+      }
+      if (provider?.local === true && matchesRuntime(provider, record) && target === targetId(machine, `${row.id}\0${provider.id}`))
+        return { status: 'hit', local: { target, grant: row.id, runtime: provider.id } };
+      dropRoute(target, entry);
+      return { status: 'miss' };
+    }
+
+    if (!rootAuthor) return { status: 'denied' };
+    const [bridge, provider, record] = await Promise.all([
+      getOptional(BRIDGE, entry.bridgeId),
+      getOptional(RUNTIME, entry.runtimeId),
+      entry.transit ? null : getOptional(AGENT, entry.agentId),
+    ]);
+    if (!bridge || bridge.local || bridge.plugin !== 'friends' || bridge.spec?.author !== entry.author) {
+      dropRoute(target, entry);
+      return { status: 'miss' };
+    }
+    const offer = (bridge.status?.offers ?? []).find(one => one.grant === entry.grant && one.runtime === entry.runtimeId
+      && target === targetId(bridge.spec.author, `${one.grant}\0${one.runtime}`));
+    if (!offer) {
+      dropRoute(target, entry);
+      return { status: 'denied' };
+    }
+    if (offer.subject?.key !== rootAuthor) return { status: 'denied' };
+    const valid = (offer.transit === true) === entry.transit && offer.agent === entry.agentId && Boolean(provider) && (entry.transit
+      ? provider.id === offer.runtime && provider.owner === bridge.owner && provider.plugin === 'friends' && provider.spec?.transit?.upstreamTarget === offer.agent
+      : Boolean(record) && native(record) && record.id === offer.agent && record.owner === bridge.owner && provider.id === offer.runtime && matchesRuntime(provider, record));
+    if (valid) return { status: 'hit', remote: { offer, bridge } };
+    dropRoute(target, entry);
+    return { status: 'miss' };
+  }
+
   // 目标 UUID 固定授权号和签回执的原生运行时记录。
   async function gatewayGrant(target, caller, machine) {
     for (const row of await grantRows()) {
@@ -1014,7 +1086,28 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const { target, ...search } = input;
     const { rootAuthor } = caller.friend;
     const { machine } = await identity({ strict: true });
-    const local = await gatewayGrant(target, caller, machine);
+
+    let local = null, remote = null;
+    const indexed = touchRoute(target);
+    if (indexed) {
+      const resolved = await resolveIndexedRoute(target, indexed, caller, rootAuthor, machine);
+      if (resolved.status === 'denied') return null;
+      if (resolved.status === 'hit') ({ local = null, remote = null } = resolved);
+    }
+    if (!local && !remote) {
+      local = await gatewayGrant(target, caller, machine);
+      if (local) {
+        rememberRoute(target, { kind: 'local', holder: machine, grant: local.grant, runtime: local.runtime });
+      } else {
+        remote = rootAuthor && (await spaceOffers()).find(({ offer, bridge }) => offer.subject.key === rootAuthor
+          && target === targetId(bridge.spec.author, `${offer.grant}\0${offer.runtime}`));
+        if (remote) {
+          rememberRoute(target, { kind: 'remote', author: remote.bridge.spec.author, bridgeId: remote.bridge.id,
+            grant: remote.offer.grant, agentId: remote.offer.agent, runtimeId: remote.offer.runtime, transit: remote.offer.transit === true });
+        }
+      }
+    }
+
     if (local) {
       if (search.participant && !await store.checkAgentParticipant({
         grant: local.grant, target: local.runtime, participant: search.participant, caller,
@@ -1023,8 +1116,6 @@ export function createLending(coda, { store, packets = null, transit = () => nul
       return { runtime: { id: local.runtime }, delegate: owner, search };
     }
 
-    const remote = rootAuthor && (await spaceOffers()).find(({ offer, bridge }) => offer.subject.key === rootAuthor
-      && target === targetId(bridge.spec.author, `${offer.grant}\0${offer.runtime}`));
     if (!remote) return null;
     const { offer, bridge } = remote;
     if (stream === 'runtime-out' && !renew) {
@@ -1147,6 +1238,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     },
     stop() {
       stopped = true;
+      routeIndex.clear();
       sessions.stop();
       for (const held of active.values()) for (const controller of held) controller.abort();
       if (timer) timers.clearInterval(timer);
