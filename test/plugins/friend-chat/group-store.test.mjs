@@ -41,7 +41,7 @@ test('落盘布局：events.ndjson 每条永久原件一行、只追加；state.
   assert.deepEqual(lines, records);
   assert.equal(lines.length, (await store.info(GROUP)).size);
   const saved = JSON.parse(await readFile(join(groupDir(stateDir), 'state.json'), 'utf8'));
-  assert.deepEqual(saved, { v: 2, group: GROUP, root: SELF, neighbors: [neighbors], held: [], peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], headSeq: 4 });
+  assert.deepEqual(saved, { v: 2, group: GROUP, root: SELF, neighbors: [neighbors], peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], headSeq: 4 });
   assert.equal((await stat(groupDir(stateDir))).mode & 0o777, 0o700);
   for (const name of ['events.ndjson', 'state.json']) assert.equal((await stat(join(groupDir(stateDir), name))).mode & 0o777, 0o600);
   assert.deepEqual((await readdir(groupDir(stateDir))).sort(), ['events.ndjson', 'state.json']);
@@ -216,24 +216,23 @@ test('落盘失败：日志已追加但 state.json 写不进，日志截回这�
   assert.deepEqual((await store.ingest(GROUP, items(batch))).map(r => r.status), ['accepted', 'accepted', 'accepted']);
 });
 
-test('落盘失败：放出到点的扣留事件时 state.json 写不进，日志不变，重新加载看不到这批；恢复后再放照常生效', async () => {
-  let time = T0;
-  const stateDir = await fresh(), store = createGroupStore(stateDir, SELF, { now: () => time }), { records, a } = chain();
+test('新事件超前超过五分钟就拒收，时钟调慢后仍能重放已入账的原件', async () => {
+  const stateDir = await fresh(), store = createGroupStore(stateDir, SELF, { now: () => T0 }), { records, a } = chain();
+  const minute = 60_000;
+  const futureCreate = a.draft('create', { nonce: NONCE, title: '将来的群' }, { at: T0 + 5 * minute + 1 });
+  assert.deepEqual(await store.ingest(GROUP, items([futureCreate])), [{ status: 'rejected', reason: '签名时间超前本机 6 分钟' }]);
+  await assert.rejects(stat(groupDir(stateDir)), { code: 'ENOENT' });
+
+  const boundary = a.draft('text', { text: '恰好快五分钟' }, { at: T0 + 5 * minute });
+  const futureNeighbors = a.neighbors([{ author: KB, machine: MB }], { at: T0 + 6 * minute + 1 });
   await store.ingest(GROUP, items(records));
-  // profile 不推进 head，放出时只有扣留表变了。
-  assert.deepEqual((await store.ingest(GROUP, items([a.sign('profile', { title: '新名' }, { at: T0 + 3_600_000 })]))).map(r => r.status), ['held']);
-  const path = join(groupDir(stateDir), 'events.ndjson'), statePath = join(groupDir(stateDir), 'state.json');
-  const before = await readFile(path), saved = await readFile(statePath);
-  await rm(statePath);
-  await mkdir(join(statePath, 'blocker'), { recursive: true });
-  time = T0 + 3_600_000;
-  await assert.rejects(store.releaseHeld(GROUP));
-  assert.deepEqual(await readFile(path), before, '日志与调用前逐字节一致');
-  await rm(statePath, { recursive: true });
-  await writeFile(statePath, saved);
-  for (const one of [store, createGroupStore(stateDir, SELF, { now: () => time })]) assert.equal((await one.info(GROUP)).title, '小组');
-  assert.equal(await store.releaseHeld(GROUP), true);
-  assert.equal((await store.info(GROUP)).title, '新名');
+  assert.deepEqual(await store.ingest(GROUP, items([futureNeighbors, boundary])), [
+    { status: 'rejected', reason: '签名时间超前本机 7 分钟' }, { status: 'accepted' },
+  ]);
+  const saved = await snapshot(store);
+  assert.equal(saved.exported.events.some(record => record.id === futureCreate.id), false);
+  assert.deepEqual(saved.info.neighbors, []);
+  assert.deepEqual(await snapshot(createGroupStore(stateDir, SELF, { now: () => T0 - 10 * minute })), saved);
 });
 
 test('落盘失败：追加写到一半出错，日志截回这批之前，重新加载看不到这批', async () => {

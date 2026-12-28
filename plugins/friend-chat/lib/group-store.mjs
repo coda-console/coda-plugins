@@ -4,9 +4,7 @@
 //   末尾没写完的半截行（无换行，或最后一行解析不了）按它在原始字节里的起点截掉，前面的历史不动；
 //   与前面已入账的是同一原件的行跳过、留在文件里（换版本时新旧两个进程同时活着，会把同一条各写一遍）；
 //   其余每条完整行都必须直接入账，否则报带行号的损坏错误，不静默丢历史。
-// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, held, peerCursors, pendingInvites, pendingLeavePeers, headSeq }`。
-//   held 是签名时间超前本机时钟 HOLD_MS 以上、已验签的事件：到点才入账（releaseHeld），不入账就不显示、不转发，但也不拒收；
-//   每人至多 HELD_EACH 条、每群至多 HELD_MAX 条，超出的先丢最超前的。
+// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers, headSeq }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 // 加好友的私密状态另存 `<stateDir>/roots/<rootHash>/friend-add-secrets.json`（0600，临时文件 + chmod + rename 原子替换，不进事件日志与 state.json）：
@@ -17,11 +15,11 @@ import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, truncate, writ
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { invalidInput } from './envelope.mjs';
-import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, compareOrder, eventHash, groupEventProblem, isGroupId, qualification, signerOf } from './group-events.mjs';
+import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, compareOrder, eventHash, isGroupId, qualification, signerOf } from './group-events.mjs';
 import { generateX25519KeyPair } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
 
-export const HOLD_MS = 300_000, HELD_EACH = 20, HELD_MAX = 200;
+export const MAX_SKEW_MS = 300_000, SKEW_REASON = '签名时间超前本机';
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
 const EVENTS = 'events.ndjson', STATE = 'state.json', SECRETS = 'friend-add-secrets.json', NONE = new Set(), MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
 
@@ -30,7 +28,7 @@ const readOrNull = async path => {
   try { return await readFile(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
 };
 
-/** 本机 selfRoot 在 stateDir 下的群组存储。同一群的操作按调用顺序串行，加好友的私密状态另一条串行。`now` 给私密状态的时间戳，测试注入。 */
+/** 本机 selfRoot 在 stateDir 下的群组存储。同一群的操作按调用顺序串行，加好友的私密状态另一条串行。`now` 用于验收新事件和记录私密状态的时间戳。 */
 export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
   if (!isAuthor(selfRoot)) throw new TypeError('selfRoot 不是合法的 Accord 公钥');
   const rootDir = join(stateDir, 'roots', digest(selfRoot)), base = join(rootDir, 'groups-v2');
@@ -64,14 +62,14 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     if (bytes && size < bytes.length) await truncate(path, size);
     const saved = JSON.parse((await readOrNull(join(dir, STATE))) ?? 'null');
     for (const record of saved?.neighbors ?? []) state.accept(record, signerOf(record));
-    const entry = { state, size, held: saved?.held ?? [], peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [], headSeq: saved?.headSeq ?? 0 };
+    const entry = { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [], headSeq: saved?.headSeq ?? 0 };
     loaded.set(group, entry);
     return entry;
   }
 
   async function saveState(group, entry) {
     const target = join(dirOf(group), STATE), temporary = `${target}.${process.pid}.${++counter}.tmp`;
-    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), held: entry.held, peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites, pendingLeavePeers: entry.pendingLeavePeers, headSeq: entry.headSeq };
+    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites, pendingLeavePeers: entry.pendingLeavePeers, headSeq: entry.headSeq };
     try {
       await writeFile(temporary, `${JSON.stringify(content)}\n`, { mode: 0o600 });
       await rename(temporary, target);
@@ -98,32 +96,22 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     }
   }
 
-  // 太早的先扣下；给各条的结果，null 是不用扣、照常验收的。
-  function hold(group, entry, items) {
-    const limit = now() + HOLD_MS, results = [];
-    for (const { record, signer } of items) {
-      if (!(record?.version > limit)) { results.push(null); continue; }
-      // 邻居快照会反复送来，不用存。
-      if (record.kind === GROUP_NEIGHBORS_KIND) { results.push({ status: 'stale' }); continue; }
-      const problem = signer !== signerOf(record) ? '签名者与记录不符' : groupEventProblem(record, group);
-      if (problem) { results.push({ status: 'rejected', reason: problem }); continue; }
-      results.push({ status: 'held' });
-      if (!entry.held.some(one => one.id === record.id)) entry.held.push(structuredClone(record));
-    }
-    const seen = new Map();
-    entry.held = entry.held.sort((a, b) => compareOrder([a.version, a.id], [b.version, b.id]))
-      .filter(({ author }) => { const count = (seen.get(author) ?? 0) + 1; seen.set(author, count); return count <= HELD_EACH; }).slice(0, HELD_MAX);
-    return results;
+  // 每批新事件只取一次本机时间；日志重放直接走状态机。
+  function checkTimes(items) {
+    const at = now();
+    return items.map(({ record }) => {
+      const ahead = record?.version - at;
+      return ahead > MAX_SKEW_MS ? { status: 'rejected', reason: `${SKEW_REASON} ${Math.ceil(ahead / 60_000)} 分钟` } : null;
+    });
   }
 
   // 一批里先收资格事件，再按签名时间先后收内容（一起补来的消息因此按时间排），最后收邻居快照；结果与 items 逐条对应。
-  // `stateChanged`：调用方已改了易变状态（如放出扣留），与这批同一次落盘。
-  async function accept(group, entry, items, blocked = NONE, stateChanged = false) {
-    const before = JSON.stringify(entry.held.map(one => one.id)), results = hold(group, entry, items), appended = [];
+  async function accept(group, entry, items, results, blocked = NONE) {
+    const appended = [];
     const rank = ({ record }) => (record?.kind === GROUP_NEIGHBORS_KIND ? 2 : MEMBERSHIP.has(record?.body?.type) ? 0 : 1);
     const order = items.map((item, index) => ({ item, index, rank: rank(item) })).filter(({ index }) => results[index] === null)
       .sort((a, b) => a.rank - b.rank || (a.rank === 1 ? compareOrder([a.item.record.version, a.item.record.id], [b.item.record.version, b.item.record.id]) : 0) || a.index - b.index);
-    let changed = stateChanged || JSON.stringify(entry.held.map(one => one.id)) !== before;
+    let changed = false;
     for (const { item: { record, signer }, index } of order) {
       const { appended: added, neighbors, ...result } = entry.state.accept(record, signer);
       appended.push(...added);
@@ -209,29 +197,20 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
      * 一批已验签的 `{ record, signer }` 依次验收并落盘：各自的 `{ status, reason? }`（status 见 createGroupState）。
      * `blocked`：此刻拉黑的公钥；这批里新入账的 text 只有作者与签名机器都不在其中，才推进会话 head。
      */
-    ingest: (group, items, { blocked } = {}) => serial(group, entry => accept(group, entry, items, blocked)),
-
-    /** 扣下的里面到点的入账：给有没有新入账。 */
-    releaseHeld: (group, { blocked } = {}) => serial(group, async entry => {
-      const limit = now() + HOLD_MS, due = entry.held.filter(record => record.version <= limit), held = entry.held;
-      if (!due.length) return false;
-      entry.held = held.filter(record => record.version > limit);
-      const size = entry.state.size();
-      await accept(group, entry, due.map(record => ({ record, signer: signerOf(record) })), blocked, true);
-      return entry.state.size() > size;
-    }),
-    /** 扣下的里面最早一条到点的时刻，没有为 null。 */
-    heldUntil: group => serial(group, ({ held }) => (held.length ? held[0].version - HOLD_MS : null)),
+    ingest: (group, items, { blocked } = {}) => serial(group, entry => accept(group, entry, items, checkTimes(items), blocked)),
 
     /**
-     * 非成员推来的入群证明：已验签的资格事件与它本人的邻居快照 `items`。先在当前状态重放出的隔离副本上推演这批资格事件，
+     * 非成员推来的入群证明：已验签的资格事件与它本人的邻居快照 `items`。剔除超前的事件，再在当前状态重放出的隔离副本上推演资格事件，
      * 没有一条被拒收、最终确实让 `author` 在籍，才把证明它所需的最小资格事件连同邻居快照依次验收落盘、给各自的结果；
      * 否则什么也不写，给 null。这批资格事件本机都已入账时（如重投的退群）只答 duplicate。判断与写入在同一个串行里。
      */
     enter: (group, items, { author }) => serial(group, async entry => {
-      const facts = items.filter(({ record }) => record.kind !== GROUP_NEIGHBORS_KIND);
-      if (facts.length && facts.every(({ record }) => entry.state.has(eventHash(record)))) return items.map(({ record }) => ({ status: record.kind === GROUP_NEIGHBORS_KIND ? 'stale' : 'duplicate' }));
-      if (facts.some(({ record }) => record.version > now() + HOLD_MS)) return null;
+      const results = checkTimes(items);
+      const facts = items.filter(({ record }, index) => !results[index] && record.kind !== GROUP_NEIGHBORS_KIND);
+      if (facts.length && facts.every(({ record }) => entry.state.has(eventHash(record)))) {
+        if (results.some(Boolean) && !entry.state.isActive(author)) return null;
+        return items.map(({ record }, index) => results[index] ?? { status: record.kind === GROUP_NEIGHBORS_KIND ? 'stale' : 'duplicate' });
+      }
       const sandbox = createGroupState(group), trusted = [], proved = [];
       for (let after; ;) {
         const page = entry.state.exportEvents({ after, limit: 100 });
@@ -247,8 +226,19 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       }
       if (!sandbox.isActive(author)) return null;
       const needed = new Set(qualification([...trusted, ...proved], author));
-      const minimal = proved.filter(record => needed.has(record)).map(record => ({ record, signer: signerOf(record) }));
-      return accept(group, entry, [...minimal, ...items.filter(({ record }) => record.kind === GROUP_NEIGHBORS_KIND)]);
+      const minimal = proved.filter(record => needed.has(record));
+      const neighbors = items.filter(({ record }, index) => !results[index] && record.kind === GROUP_NEIGHBORS_KIND);
+      const batch = [...minimal.map(record => ({ record, signer: signerOf(record) })), ...neighbors];
+      const accepted = await accept(group, entry, batch, batch.map(() => null));
+      const proofResults = new Map(minimal.map((record, index) => [eventHash(record), accepted[index]]));
+      let nextNeighbor = minimal.length;
+      return items.map(({ record }, index) => {
+        if (results[index]) return results[index];
+        if (record.kind === GROUP_NEIGHBORS_KIND) return accepted[nextNeighbor++];
+        const hash = eventHash(record), result = proofResults.get(hash);
+        if (proofResults.delete(hash)) return result;
+        return entry.state.has(hash) ? { status: 'duplicate' } : { status: 'rejected', reason: '不属于来访者的入群证明' };
+      });
     }),
 
     /** 群的当前概况：`{ title, members: [{ author }], neighbors（各台机器的快照原件）, pending, size, texts }`。 */

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { GROUP_SYNC } from '../../../plugins/friend-chat/lib/group-engine.mjs';
-import { deriveGroupId, eventHash, eventId, GROUP_EVENT_KIND } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { deriveGroupId, eventId, GROUP_EVENT_KIND } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { electPublisher } from '../../../plugins/friend-chat/lib/group-presence.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { groupNetwork, invite, until, ACCORD } from './group-network-host.mjs';
@@ -173,31 +173,26 @@ test('发布机器解绑身份后，同一空间的另一台接手群会话', as
   assert.equal(Object.hasOwn(await a.sessions(), keyOf(b, group)), false);
 });
 
-test('只搬来一条超前六分钟的 create，到点后新群出现', async t => {
+test('只搬来一条超前六分钟的 create，时钟追上后仍没有新群', async t => {
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B', { sameRoot: a });
   const nonce = 'a'.repeat(32), group = deriveGroupId(a.root, a.machine, nonce), at = net.clock.now();
-  await carryEvent(a, await signEvent(a, { group, type: 'create', nonce, title: '未来的群' }, at + 6 * MINUTE));
+  const future = await signEvent(a, { group, type: 'create', nonce, title: '未来的群' }, at + 6 * MINUTE);
+  const query = b.coda.query, verified = [];
+  t.mock.method(b.coda, 'query', async (ref, operation, input) => {
+    if (operation === 'verify' && input.record.id === future.id) verified.push(input.record.id);
+    return query(ref, operation, input);
+  });
+  await carryEvent(a, future);
   await b.settled();
-  assert.equal(await ledger(b).heldUntil(group), at + MINUTE);
+  assert.deepEqual(verified, [future.id]);
+  assert.deepEqual(await ledger(b).groups(), []);
+
+  await net.clock.advance(MINUTE);
+  net.touch(b);
+  await b.settled();
+  assert.deepEqual(verified, [future.id], '搬运记录算读过');
   assert.deepEqual(await b.engine.listGroups(), []);
-
-  await net.clock.advance(MINUTE);
-  await until(async () => (await b.engine.listGroups()).some(one => one.group === group && one.active), 'B 到点放出建群事件');
-});
-
-test('只有另一台能投递的超前邀请，到点后由它投出', async t => {
-  const { net, air, mini, bob } = await people(t);
-  const { group } = await air.engine.createGroup({ title: '群' });
-  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group), 'mini 补齐群');
-  assert.deepEqual(air.engine.listInvitees(), []);
-  const at = net.clock.now(), record = await signEvent(air, { group, type: 'admit', invitee: bob.root }, at + 6 * MINUTE);
-  await carryEvent(air, record);
-  await mini.settled();
-  assert.equal(await ledger(mini).heldUntil(group), at + MINUTE);
-  assert.deepEqual(await bob.engine.listPendingInvites(), []);
-
-  await net.clock.advance(MINUTE);
-  await until(async () => (await bob.engine.listPendingInvites()).some(one => one.admitHash === eventHash(record)), 'bob 到点收到 mini 投递的邀请');
+  assert.deepEqual(await ledger(b).groups(), []);
 });
 
 test('搬运验签期间换绑身份，旧群事件不写进新身份账本', async t => {

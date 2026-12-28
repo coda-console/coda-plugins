@@ -27,7 +27,7 @@ import { createPresence } from './group-presence.mjs';
 import { CLOCK_SKEW_MS, REQUEST_KIND, REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, generateX25519KeyPair, openFriendInviteEnvelope, openFriendRequest, sealFriendRequest,
   validateFriendInviteRequestRecord } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
-import { HOLD_MS, createGroupStore } from './group-store.mjs';
+import { MAX_SKEW_MS, SKEW_REASON, createGroupStore } from './group-store.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
 import { attachmentContent, changeText, linksOf } from './envelope.mjs';
@@ -94,8 +94,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   // endpoints：好友机器钥匙 → 它的同步记录 ID（读名片得来，Accord 变了清空）；inflight：不挂在常规同步上的出站 POST；leaving：在投的退群通知。
   // carry：本人各台之间的搬运；scan：Accord 变了，搬运记录要重读一遍。
   const carry = createCarry(coda);
-  // fullAt：到这时刻再整份读一遍（0 为马上），平时只读新的。heldTimer：最早一条扣留事件的入账时间，或写盘失败后的重试时间。
-  let scan = true, fullAt = 0, heldTimer = null, fullTimer = null;
+  // fullAt：到这时刻再整份读一遍（0 为马上），平时只读新的。
+  let scan = true, fullAt = 0, fullTimer = null;
   // outdated：名片写明还是旧版插件的好友机器。
   const outdated = new Set();
   const endpoints = new Map(), inflight = new Set(), leaving = new Set();
@@ -204,8 +204,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (!root) throw fail('invalid_state', '本机还没有绑定个人身份');
     return accord.sign(root, kind, id, body, version);
   }
-  // 签名时间：此刻与「已见最新一条 + 1 毫秒」取较大者，回复因此总排在它所回的后面；最多超前本机时钟 HOLD_MS，也不越出证书的有效期。
-  const stamp = after => Math.max(Math.min(Math.max(now(), after + 1), now() + HOLD_MS, view.certUntil ?? Infinity), view.certFrom ?? 0);
+  // 签名时间：此刻与「已见最新一条 + 1 毫秒」取较大者，回复因此总排在它所回的后面；最多超前本机时钟 MAX_SKEW_MS，也不越出证书的有效期。
+  const stamp = after => Math.max(Math.min(Math.max(now(), after + 1), now() + MAX_SKEW_MS, view.certUntil ?? Infinity), view.certFrom ?? 0);
   // 排队前固定个人根和账本。即便切回同一根，新加载的账本也不能接手旧操作。
   function writer(owner = root) {
     const from = store;
@@ -274,10 +274,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     op?.check();
     const from = op?.from ?? store, owner = op?.owner ?? root, before = await from.term(group, owner);
     const results = items.length ? await from.ingest(group, items, { blocked: view.blocked }) : [];
-    if (from === store && results.some(result => result.status === 'held')) {
-      known.add(group);
-      await scheduleHeld();
-    }
     if (from === store && results.some(result => result.status === 'accepted')) {
       // 本人在另一台机器上退了群：这台随之停下，也帮着告诉它连得到的群友。
       if (before && !await from.term(group, owner)) track(lock(group, () => departed(group, before.hash, from, owner)).catch(() => {}));
@@ -299,35 +295,6 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     const { peerCursors } = await store.meta(group);
     if (peerCursors[machine] !== cursor) await store.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
   });
-  // 太早的事件到点入账。
-  function armHeld(delay) {
-    heldTimer = setTimer(() => {
-      heldTimer = null;
-      track(releaseHeld().catch(() => {
-        if (!stopped && heldTimer === null) armHeld(RETRY_MAX);
-      }));
-    }, delay);
-    heldTimer?.unref?.();
-  }
-  async function scheduleHeld() {
-    if (heldTimer !== null) clearTimer(heldTimer);
-    heldTimer = null;
-    let at = Infinity;
-    for (const group of known) at = Math.min(at, await store?.heldUntil(group) ?? Infinity);
-    if (stopped || at === Infinity || heldTimer !== null) return;
-    armHeld(Math.max(0, at - now()));
-  }
-  async function releaseHeld() {
-    if (stopped || !store) return;
-    for (const group of [...known]) {
-      const from = store, owner = root, before = await from.term(group, owner);
-      if (!await from.releaseHeld(group, { blocked: view.blocked }) || from !== store) continue;
-      if (before && !await from.term(group, owner)) track(lock(group, () => departed(group, before.hash, from, owner)).catch(() => {}));
-      await recoverInvites(from, owner, group, undelivered);
-      changed(group);
-    }
-    await scheduleHeld();
-  }
 
   // ---- 本人各台之间 ----------------------------------------------------------------------------------------------------
   // 先收别台搬来的，再把本机新入账的搬出去；空间里只有这一台就不写。
@@ -905,7 +872,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     readCards();
     if (!announced) await announceOrRetry();
     // 换了个人身份，本机的群随之变，通知监听重算（group 为 null：不指某个群）。
-    if (root !== rootBefore) { emit(null); await releaseHeld(); }
+    if (root !== rootBefore) emit(null);
     cut();
     // 缺名片而在退避的同步，Accord 一变就补拨。
     for (const link of links.values()) if (link.missing) link.retry();
@@ -971,18 +938,18 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     // 非成员自证群籍的窄通道：只收资格事件与它本人的邻居快照，夹带正文或别的、有一条验签不过都整批拒收；在本机状态的隔离副本上
     // 推演，确实让来访者本人在籍，才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
     // 否则一条不写、不转发。
-    const items = [];
+    const items = [], slots = [];
     for (const record of records) {
-      if (record?.kind === GROUP_NEIGHBORS_KIND && record.author !== peer.author) continue;
+      if (record?.kind === GROUP_NEIGHBORS_KIND && record.author !== peer.author) { slots.push(-1); continue; }
       if (record?.kind !== GROUP_NEIGHBORS_KIND && !(record?.kind === GROUP_EVENT_KIND && MEMBERSHIP.has(record.body?.type))) return refuse(403, '非成员只能推资格事件');
       const signer = await verified(record);
       if (!signer) return refuse(403, '推来的事件验签不过');
-      items.push({ record: originalOf(record), signer });
+      slots.push(items.push({ record: originalOf(record), signer }) - 1);
     }
     const results = await store.enter(group, items, peer);
     if (!results) return refuse(403, '这些资格事件不能让来访者入群');
     if (results.some(result => result.status === 'accepted')) changed(group);
-    return json(200, { results: results.map(result => result.status) });
+    return json(200, { results: slots.map(index => index < 0 ? 'rejected' : results[index].status) });
   }
 
   async function onEvents(request, ctx) {
@@ -1054,7 +1021,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       closeAll,
       () => Promise.allSettled([...background]),
       () => attachments.close(),
-      () => { for (const timer of [retryTimer, announceTimer, expiryTimer, heldTimer, fullTimer]) if (timer !== null) clearTimer(timer); retryTimer = announceTimer = expiryTimer = heldTimer = fullTimer = null; },
+      () => { for (const timer of [retryTimer, announceTimer, expiryTimer, fullTimer]) if (timer !== null) clearTimer(timer); retryTimer = announceTimer = expiryTimer = fullTimer = null; },
     ]);
   }
   try {
@@ -1149,8 +1116,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         try {
           if (!pending) throw fail('invalid_state', '没有这个群的待处理邀请');
           const results = await receive(group, pending.events, op);
-          partial ||= results.some(one => ['accepted', 'pending', 'held'].includes(one.status));
-          if (results.some(one => one.status === 'held')) throw fail('invalid_state', '对方电脑的时间比这台快 5 分钟以上，请两边校准时间后再同意');
+          partial ||= results.some(one => ['accepted', 'pending'].includes(one.status));
+          if (results.some(one => one.reason?.startsWith(SKEW_REASON))) throw fail('invalid_state', '对方时钟快了，请校准后重发邀请');
           await signMembership(group, 'join', { admitHash }, op);
           await from.setMeta(group, { pendingInvites: {}, pendingLeavePeers: [] });
           return { invite: pending };
