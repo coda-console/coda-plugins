@@ -42,6 +42,25 @@ test('在 Air 上建群，好友通道只在 mini：mini 补齐群后签发邀�
   assert.ok(carries.length > 0 && carries.every(record => record.audience.length === 0));
 });
 
+test('搬运来的建群事件落盘，源端离线后重启仍能恢复群', async t => {
+  const net = groupNetwork(t), air = await net.node('air'), mini = await net.node('mini', { sameRoot: air });
+  const title = '小组', { group } = await air.engine.createGroup({ title });
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group && one.active), 'mini 补齐建群');
+
+  const { events: [create] } = await ledger(air).exportEvents(group);
+  assert.equal(create.body.type, 'create');
+  const { events } = await ledger(mini).exportEvents(group);
+  assert.deepEqual(events, [create], 'mini 磁盘保留了 Air 的签名建群原件');
+
+  net.offline(air);
+  await mini.stop();
+  const { records } = await mini.coda.query({ kind: ACCORD, id: 'local' }, 'records', { kind: CARRY_KIND, author: mini.root });
+  assert.deepEqual(records, [], '重启时没有可重新搬运的记录');
+  await mini.start();
+  const restored = (await mini.engine.listGroups()).find(one => one.group === group);
+  assert.deepEqual(restored && { title: restored.title, active: restored.active }, { title, active: true });
+});
+
 test('会话只由一台在线机器发布；那台离线换另一台，回来后不抢回去；关了显示的不参选', async t => {
   const { net, air, mini } = await people(t, { sessions: true }), { group } = await mini.engine.createGroup({ title: '群' });
   await until(async () => await publishes(mini, group), 'mini 发布');
