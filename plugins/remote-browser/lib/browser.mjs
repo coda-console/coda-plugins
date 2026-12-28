@@ -11,6 +11,11 @@ const DESKTOP_WIDTH = 1280;
 // 画面流被拒时：隔这么久补试一次（主要靠网页事件），这么久还开不了就告诉页面。
 const RECAST = 200, CAST_WITHIN = 5000;
 const quiet = () => {};
+// 读剪贴板用的空白页：网页看不到它，也不用给网站任何剪贴板权限。粘贴进来的只留文字。
+const DESK = `document.body.append(Object.assign(document.createElement('textarea'), { onpaste(event) { event.preventDefault(); globalThis.pasted = event.clipboardData.getData('text/plain'); } }))`;
+// 复制出来的字最多这么长，再长的占线太久；同一次复制，几个框架会先后说，隔这么久没有再说的才读，毫秒。
+const LONGEST = 100_000, COPIED = 30;
+const short = text => text.length > LONGEST ? null : text;
 // JPEG 的宽高，读不出是 null。
 function sizeOf(data) {
   const jpeg = Buffer.from(data.slice(0, 4096), 'base64');
@@ -22,7 +27,7 @@ const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title
 
 export class Browser {
   #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null; #stalled = null;
-  #tabs = new Map(); #restoring = false; #closing = false;
+  #tabs = new Map(); #restoring = false; #closing = false; #desk = null; #copying = null; #reading = Promise.resolve();
   desktop = false;
   tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet; onLoaded = quiet;
 
@@ -302,6 +307,36 @@ export class Browser {
       this.#send(tab, 'Runtime.evaluate', { contextId: context, expression: 'codaSelected()', returnByValue: true }, session).then(({ result }) => result.value, () => null));
     return { text: tab.dialog ? '' : (await Promise.all(asked)).find(text => typeof text === 'string') ?? '' };
   }
+  // 开一张标签页里没有的空白页，头一次要读时才开，一直用到浏览器关闭。
+  async #open() {
+    const { targetId } = await this.#cdp.send('Target.createTarget', { url: BLANK, hidden: true, background: true });
+    const { sessionId } = await this.#cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    // 让它以为自己有焦点，才收得到粘贴；正在看的网页的焦点不动。
+    await this.#cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId);
+    await this.#cdp.send('Runtime.evaluate', { expression: DESK }, sessionId);
+    return sessionId;
+  }
+  // 剪贴板里的文字，没有文字是空串。那张空白页出了事，下次另开。
+  async #clipboard() {
+    this.#desk ??= this.#open();
+    try {
+      const session = await this.#desk, ask = expression => this.#cdp.send('Runtime.evaluate', { expression, returnByValue: true }, session, { timeout: 5000 });
+      await ask(`globalThis.pasted = ''; document.querySelector('textarea').focus()`);
+      await this.#cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'v', commands: ['paste'] }, session);
+      return (await ask(`(text => (globalThis.pasted = '', text))(globalThis.pasted)`)).result.value;
+    } catch (error) { this.#desk = null; throw error; }
+  }
+  // 网页复制了：把字交给正在看的人。一次一次地读。
+  #copied(tab) {
+    if (tab !== this.#active || !this.#view) return;
+    clearTimeout(this.#copying);
+    this.#copying = setTimeout(() => {
+      this.#reading = this.#reading.then(async () => {
+        const text = await this.#clipboard();
+        if (text) this.tell({ type: 'copied', text: short(text) });
+      }).catch(quiet);
+    }, COPIED);
+  }
   async #offer(tab, session, context, { serial, multiple, options, rect: [left, top, width, height], at }) {
     const { cssVisualViewport: view } = await this.#send(tab, 'Page.getLayoutMetrics');
     // 点开的：框架里的点对上刚才点按的位置，哪一层 iframe 都一样；按键打开的只在顶层框架里算得出。
@@ -446,6 +481,8 @@ export class Browser {
       if (kind === 'select') return void this.#offer(tab, session, executionContextId, told).catch(quiet);
       // 排在它引起的焦点变化后面说。
       if (kind === 'tap') return queueMicrotask(() => { if (tab === this.#active) this.tell({ type: 'tap' }); });
+      if (kind === 'copied') return this.#copied(tab);
+      if (kind === 'picked') { if (tab === this.#active) this.tell({ type: 'picked', text: short(told.text), editable: told.editable }); return; }
       if (kind === 'title') { tab.title = told.title; return this.#changed(); }
       // 焦点从一个框架移到另一个，两边各报一次：离开的只能清掉自己报的。
       if (!told.editable && tab.focusFrom !== from) return;

@@ -1,4 +1,4 @@
-// 在每个框架的隔离环境里运行的脚本：接管下拉框，报告焦点在不在可输入处、点到了可输入处，和标题的变化。网页的主环境看不到这里的任何东西，
+// 在每个框架的隔离环境里运行的脚本：接管下拉框，长按选字，报告焦点在不在可输入处、点到了可输入处、剪贴板变了，和标题的变化。网页的主环境看不到这里的任何东西，
 // 绑定也只登记给这个名字的隔离环境（Runtime.addBinding 的 executionContextName）。
 export const WORLD = 'coda-remote-browser', BINDING = 'codaRemoteBrowserTell';
 
@@ -32,10 +32,36 @@ function world(binding) {
     offer(select, [clientX, clientY]);
   };
   document.addEventListener('mousedown', event => { if (event.button === 0) point(event); }, true);
+  // 电脑版的 Chrome 不会用手指选字：长按时选中手指下没有空格的一整串，输入框是全部。按钮（可能要人按住）、网页自己处理触摸的、不让选的不动。
+  const HOLD = 500, NEAR = 16;
+  let pressing;
+  const press = (event, path) => {
+    const [element] = path, { clientX: x, clientY: y } = event.touches[0], input = typed(element);
+    if (began !== event || event.defaultPrevented || element.closest('button, [role=button]')) return;
+    if (input !== null || typeof element.selectionStart === 'number') {
+      element.focus({ preventScroll: true });
+      if (input !== 'richtext') element.select();
+      return tell({ kind: 'picked', text: input === 'richtext' || element.type === 'password' ? '' : element.value, editable: input !== null });
+    }
+    const { offsetNode: node, offset } = document.caretPositionFromPoint(x, y, { shadowRoots: path.filter(each => each instanceof ShadowRoot) }) ?? {};
+    if (node?.nodeType !== Node.TEXT_NODE || getComputedStyle(node.parentElement).userSelect === 'none') return;
+    const range = document.createRange(), before = node.data.slice(0, offset).match(/\S*$/)[0].length, after = node.data.slice(offset).match(/^\S*/)[0].length;
+    range.setStart(node, offset - before);
+    range.setEnd(node, offset + after);
+    // 空白处也会给出最近的字，隔多远都给：手指在字上或紧挨着才算。
+    if (![...range.getClientRects()].some(({ left, right, top, bottom }) => x >= left - NEAR && x <= right + NEAR && y >= top - NEAR && y <= bottom + NEAR)) return;
+    getSelection().setBaseAndExtent(node, offset - before, node, offset + after);
+    tell({ kind: 'picked', text: range.toString(), editable: false });
+  };
   // 一根手指点按的那次 touchstart；多根手指、滑开了的是 null。
   let began = null;
   const near = ({ changedTouches: [{ clientX, clientY }] }) => Math.hypot(clientX - began.touches[0].clientX, clientY - began.touches[0].clientY) < 10;
-  document.addEventListener('touchstart', event => { began = event.touches.length === 1 ? event : null; }, { capture: true, passive: true });
+  document.addEventListener('touchstart', event => {
+    began = event.touches.length === 1 ? event : null;
+    clearTimeout(pressing);
+    if (began?.isTrusted) pressing = setTimeout(press, HOLD, event, event.composedPath());
+  }, { capture: true, passive: true });
+  for (const name of ['touchend', 'touchcancel']) document.addEventListener(name, () => clearTimeout(pressing), { capture: true, passive: true });
   document.addEventListener('touchmove', event => { if (began && !near(event)) began = null; }, { capture: true, passive: true });
   document.addEventListener('touchend', event => {
     if (!event.isTrusted || !began || !near(event)) return;
@@ -70,6 +96,12 @@ function world(binding) {
   document.addEventListener('focusout', () => focus(null), true);
   if (document.hasFocus()) focus(document.activeElement);
   document.addEventListener('click', event => { if (event.isTrusted && typed(target(event))) tell({ kind: 'tap' }); }, true);
+
+  // 网页写了剪贴板：只说一声，字由 browser.mjs 去读。`copy`、`cut` 在写进去之前就来，等这一下做完再说；网页自己调剪贴板接口的，
+  // 只有 `clipboardchange`（Chrome 144 起，https 网页，用户在这一页操作过才有）。同一次复制可能说好几声。
+  const copied = () => tell({ kind: 'copied' });
+  for (const name of ['copy', 'cut']) document.addEventListener(name, event => { if (event.isTrusted) setTimeout(copied); }, true);
+  navigator.clipboard?.addEventListener('clipboardchange', copied);
 
   // Chrome 只在换网址时报一次标题，网页后来改的由这里报。
   if (globalThis === globalThis.top) {

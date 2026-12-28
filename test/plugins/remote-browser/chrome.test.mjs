@@ -45,6 +45,24 @@ const PAGES = {
     <p ${box('p', 20, 'margin:0')} onclick="getSelection().selectAllChildren(this)">一段正文</p><input ${box('plain', 80)} value=输入框里的字 onfocus="this.select()">
     <input ${box('secret', 140)} type=password value=不能给 onfocus="this.select()"><textarea ${box('low', 560)}>靠下的</textarea>
     <iframe src="/inner-words" style="position:absolute;left:20px;top:200px;width:200px;height:60px;border:0"></iframe>`,
+  // 各种写剪贴板的办法；标题说网页收到了什么。
+  '/copy': port => `<title>复制</title><body style="margin:0">
+    <button ${box('api', 20)} onclick="navigator.clipboard.writeText('码-接口').then(()=>document.title='写了'+(window.n=(window.n||0)+1))">接口</button>
+    <button ${box('old', 80)} onclick="const a=document.createElement('textarea');a.value='码-旧办法';document.body.append(a);a.select();document.execCommand('copy');a.remove()">旧办法</button>
+    <button ${box('rich', 140)} onclick="navigator.clipboard.write([new ClipboardItem({'text/plain':new Blob(['第一行\\n  第二行'],{type:'text/plain'}),'text/html':new Blob(['<b>富</b>'],{type:'text/html'})})])">富文本</button>
+    <button ${box('late', 200)} onclick="setTimeout(()=>navigator.clipboard.writeText('码-晚到').then(()=>alert('已复制')),800)">晚到又弹窗</button>
+    <button ${box('long', 260)} onclick="navigator.clipboard.writeText('长'.repeat(100001))">太长</button>
+    <button ${box('image', 320)} onclick="const c=document.createElement('canvas');c.width=c.height=2;c.toBlob(b=>navigator.clipboard.write([new ClipboardItem({'image/png':b})]).then(()=>document.title='图写了'))">图</button>
+    <input ${box('field', 380)} value=码-选中的 onfocus="this.select()">
+    <iframe src="http://localhost:${port}/copy-frame" style="position:absolute;left:20px;top:440px;width:200px;height:40px;border:0"></iframe>`,
+  '/press': port => `<title>长按</title><body style="margin:0;font:20px/40px monospace">
+    <p ${box('code', 20, 'margin:0;white-space:nowrap')}>码： 4/0Ab-C_d 后面</p><input ${box('only', 80)} readonly value="只读 码"><input ${box('empty', 140)}><input ${box('secret', 200)} type=password value=不能给>
+    <div ${box('still', 260, 'user-select:none')}>不让选</div><div ${box('own', 320)}>自己处理</div><div ${box('host', 380)}></div><button ${box('held', 500)}>按住验证</button>
+    <iframe src="http://localhost:${port}/press-frame" style="position:absolute;left:20px;top:440px;width:200px;height:40px;border:0"></iframe>
+    <script>own.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
+      host.attachShadow({ mode: 'open' }).innerHTML = '<span>影子-码</span>';</script>`,
+  '/press-frame': () => '<body style="margin:0;font:20px/40px monospace">框架-码',
+  '/copy-frame': () => `<body style="margin:0"><button style="width:200px;height:40px" onclick="const a=document.createElement('textarea');a.value='码-框架里';document.body.append(a);a.select();document.execCommand('copy');a.remove()">框架</button>`,
   '/inner-words': () => '<body style="margin:0"><input value=框架里的字 onfocus="this.select()" style="width:200px;height:40px">',
   '/wide': () => ({ bare: `<!doctype html><meta charset=utf-8><title>宽</title><body style="margin:0;height:4000px"><input autofocus ${box('q', 20, 'width:600px')}><script>q.focus();requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='画好了'));addEventListener('click',e=>{const v=visualViewport;if(e.target!==q)document.title=[e.pageX,e.pageY,v.pageLeft,v.pageTop,v.scale]})</script>` }),
   // 自己处理触摸的网页：取消触摸，Chrome 就不再合成 click。标题记下网页收到了第几次抬手，和收到的可信 click 数。
@@ -107,7 +125,7 @@ const until = (what, find, ms = 4000, why) => wait(what, find, ms, why);
 const size = jpeg => { for (let i = 2; i < jpeg.length; i += 2 + jpeg.readUInt16BE(i + 2)) if ([192, 193, 194].includes(jpeg[i + 1])) return [jpeg.readUInt16BE(i + 7), jpeg.readUInt16BE(i + 5)]; };
 const tapAt = async (page, x, y) => { await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y }] }, { type: 'touch', phase: 'end', points: [] }]); };
 const tap = (page, top) => tapAt(page, 60, top + 20);
-const titled = (page, title) => until(`标题「${title}」`, () => page.events('page').at(-1)?.title === title);
+const titled = (page, title) => until(`标题「${title}」`, () => page.events('page').at(-1)?.title === title, undefined, () => `现在是「${page.events('page').at(-1)?.title}」`);
 let opened = 0;
 const phone = async (path = '/', viewport = VIEWPORT, zone) => {
   const page = client(remote, PHONE, { acks: true }), answer = await page.connect(viewport, { zone });
@@ -286,6 +304,64 @@ test('取选中的文字：正文、输入框、框架里的；密码框不给',
     await sleep(400);
     assert.deepEqual((await page.act({ action: 'selection' })).body, { text });
   }
+});
+
+test('网页写了剪贴板：把字说一次；标签页、焦点与网页都不受影响', { skip }, async () => {
+  const page = await phone('/copy'), told = () => page.events('copied').map(({ text }) => text);
+  const { tabs } = page.events('tabs').at(-1);
+  let count = 0;
+  const says = async (what, text) => {
+    await until(what, () => told().length > count);
+    await sleep(300);
+    assert.deepEqual(told().slice(count++), [text], what);
+  };
+  for (const [top, text] of [[20, '码-接口'], [20, '码-接口'], [80, '码-旧办法'], [140, '第一行\n  第二行'], [260, null], [440, '码-框架里']]) {
+    await tap(page, top);
+    await says(text ?? '太长', text);
+  }
+  // 复制完马上弹窗的，答了弹窗才说得出来。
+  await tap(page, 200);
+  await until('弹窗', () => page.events('dialog').at(-1)?.dialog);
+  await page.act({ action: 'dialog', accept: true });
+  await says('晚到', '码-晚到');
+  // Ctrl+C 也算（Mac 版 Chrome 不认它）；读过以后网页的焦点还在。
+  await tap(page, 380);
+  await until('焦点', () => page.events('focus').at(-1)?.editable);
+  if (process.platform === 'linux') {
+    await page.input([{ type: 'key', phase: 'down', key: 'c', code: 'KeyC', modifiers: 2 }, { type: 'key', phase: 'up', key: 'c', code: 'KeyC', modifiers: 2 }]);
+    await says('Ctrl+C', '码-选中的');
+  }
+  assert.equal(page.events('focus').at(-1).editable, true);
+  // 图片没有文字，不说。
+  await tap(page, 320);
+  await titled(page, '图写了');
+  await sleep(400);
+  assert.equal(told().length, count);
+  assert.deepEqual(page.events('tabs').at(-1).tabs.map(tab => tab.id), tabs.map(tab => tab.id));
+});
+
+test('手指长按：选中没有空格的一整串，说选了什么；不该选的都不说', { skip }, async () => {
+  const page = await phone('/press'), said = () => page.events('picked').map(({ text, editable }) => [text, editable]);
+  const press = async (x, top, ms = 700) => {
+    const from = said().length;
+    await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y: top + 20 }] }]);
+    await sleep(ms);
+    await page.input([{ type: 'touch', phase: 'end', points: [] }]);
+    await sleep(200);
+    return said().slice(from);
+  };
+  assert.deepEqual(await press(100, 20), [['4/0Ab-C_d', false]]);
+  assert.deepEqual((await page.act({ action: 'selection' })).body, { text: '4/0Ab-C_d' });
+  for (const [what, x, top, expected] of [['只读输入框', 60, 80, [['只读 码', false]]], ['空输入框', 60, 140, [['', true]]], ['密码框', 60, 200, [['', true]]],
+    ['影子里的', 40, 380, [['影子-码', false]]], ['跨域框架里的', 40, 440, [['框架-码', false]]],
+    ['不让选的', 40, 260, []], ['网页自己处理触摸的', 40, 320, []], ['按钮', 60, 500, []], ['空白处', 300, 600, []]]) assert.deepEqual(await press(x, top), expected, what);
+  assert.deepEqual(await press(100, 20, 100), [], '点一下');
+  await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x: 100, y: 40 }] }, { type: 'touch', phase: 'move', points: [{ id: 0, x: 100, y: 70 }] }]);
+  await sleep(700);
+  await page.input([{ type: 'touch', phase: 'end', points: [] }]);
+  // 拖着的手指刚抬起就换连接，Chrome 有时不再把触摸交给这个标签页里的网页：等抬手做完，别带累后面的用例。
+  await sleep(200);
+  assert.equal(said().length, 6, '滑开了');
 });
 
 test('正在输入的框滚进视口，回答它在视口里的上下边；不在输入时没有', { skip }, async () => {

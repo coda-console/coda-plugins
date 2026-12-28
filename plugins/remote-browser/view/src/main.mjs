@@ -162,6 +162,15 @@ const heard = {
     if (select) { typing.close(); panels.select(select, indexes => act({ action: 'select', id: select.id, indexes })); }
     else if (panels.kind === 'select') panels.close();
   },
+  copied({ text }) {
+    if (performance.now() - touched > FRESH) return;
+    keep(text);
+  },
+  // 长按选中了字，或按在输入框上：在手指旁边问要做什么。
+  picked({ text, editable }) {
+    const items = [text === '' ? null : ['复制', true, () => keep(text)], editable ? ['粘贴', true, actions.paste] : null].filter(Boolean);
+    if (items.length && !panels.kind) panels.menu(pressed.x, pressed.y, items, { above: true });
+  },
   file: () => toast('暂不支持选择文件'),
   download: () => toast('暂不支持下载'),
   error: event => toast(event.code === 'navigation_failed' ? '打不开这个网页' : event.message),
@@ -251,6 +260,20 @@ setInterval(() => {
   $('delay').textContent = `${Math.max(1, Math.round(ms))} 毫秒`;
 }, 1000);
 
+// —— 剪贴板 ——
+// 放进本机剪贴板；回答放没放成。太长的受控端不给，是 null。
+async function keep(text) {
+  if (text === null) { toast('复制的文字太长，没有放进这台设备的剪贴板'); return false; }
+  try { await coda.copy(text); } catch (error) { toast(error.message); return false; }
+  toast('已复制');
+  return true;
+}
+// 上一次在这一页点按、按键是什么时候：不是人刚操作过引起的，不动本机剪贴板。
+const FRESH = 15_000;
+let touched = -Infinity, pressed = { x: 0, y: 0 };
+addEventListener('pointerdown', event => { touched = performance.now(); pressed = { x: event.clientX, y: event.clientY }; }, true);
+addEventListener('keydown', () => { touched = performance.now(); }, true);
+
 // —— 地址栏与工具 ——
 const panels = new Panels({ root: app, mac, closed: () => { if (mac && !addressing) ime.focus({ preventScroll: true }); } });
 const actions = {
@@ -264,11 +287,10 @@ const actions = {
   'close-tab': () => act({ action: 'close-tab', tab: tabs.active }),
   async copy() {
     const text = (await act({ action: 'selection' }))?.text;
-    if (!text) return false;
-    try { await coda.copy(text); } catch (error) { toast(error.message); return false; }
-    toast('已复制');
-    return true;
+    return !!text && keep(text);
   },
+  // 只能在用户点按里调用。
+  paste: () => coda.paste().then(text => { if (text) type(text); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
   // 字确实到了本机剪贴板才剪。
   async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
 };
@@ -390,8 +412,8 @@ if (!mac) {
     const asking = act({ action: 'selection' });
     const [, , copy] = panels.menu(event.clientX, event.clientY, [
       ['返回', page.back, actions.back], ['重新载入', true, () => act({ action: 'reload' })], null,
-      ['复制所选文字', false, async () => { await coda.copy((await asking).text); toast('已复制'); }],
-      ['粘贴', true, () => coda.paste().then(text => { if (text) keyboard.type(text); else toast('剪贴板里没有文字'); }, error => toast(error.message))],
+      ['复制所选文字', false, async () => keep((await asking).text)],
+      ['粘贴', true, actions.paste],
     ]);
     asking.then(answer => { copy.disabled = !answer?.text; });
   });
@@ -448,13 +470,17 @@ $('keyboard').addEventListener('click', () => {
   typing.ask();
 });
 // 这一排按下就算，焦点不离开输入框，键盘就不会收起。
-for (const button of document.querySelectorAll('#keys button')) {
+for (const button of document.querySelectorAll('#keys button:not(#paste)')) {
   button.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
   button.addEventListener('pointerdown', event => {
     event.preventDefault();
     if (button.dataset.latch) { keyboard.latch(button.dataset.latch); latches(); } else tap(button.dataset.key);
   });
 }
+
+// 读剪贴板要一次真的点按，所以只拦焦点，不拦按下。
+$('paste').addEventListener('mousedown', event => event.preventDefault());
+$('paste').addEventListener('click', actions.paste);
 
 // —— 看与不看 ——
 const leave = () => { if (['opening', 'live', 'reconnecting', 'failed', 'installing'].includes(link.state.name)) link.stop(); };
