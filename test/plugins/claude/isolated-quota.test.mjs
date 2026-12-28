@@ -97,17 +97,21 @@ test('another login between turns is the account the next one\'s quota is of, an
   assert.equal(existsSync(local), false);
 });
 
-test('a borrowed session over the friend\'s stream signed in otherwise while its account was awaited tells the new login\'s quota at once, never as the account before', { timeout: 5000 }, async t => {
+test('a borrowed session over the friend\'s stream signed in otherwise while its account was awaited tells the new login\'s quota as that login\'s, and nothing of the query before', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const account = { apiProvider: 'firstParty', tokenSource: 'claude.ai' };
   const { session, reports, turn, file, local } = await isolated(t, account, {}, {});
   await turn();
   assert.equal(reports.length, 0);
   await storeToken('sk-ant-oat01-other', session.env);
   account.tokenSource = 'CLAUDE_CODE_OAUTH_TOKEN';
-  // The query before leaves its account behind, too late.
-  await writeFile(file, JSON.stringify({ oauthAccount: { emailAddress: 'a@example.com' } }));
   await turn();
-  assert.deepEqual(reports.map(({ accountId }) => accountId), [await readFile(local, 'utf8')]);
+  const own = await readFile(local, 'utf8');
+  assert.deepEqual(reports.map(({ accountId }) => accountId), [own]);
+  // The account of the query before, there once that has gone: whatever it still had to check for is over.
+  await writeFile(file, JSON.stringify({ oauthAccount: { emailAddress: 'a@example.com' } }));
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(reports.map(({ accountId }) => accountId), [own]);
 });
 
 test('expiry of profile checks never guesses an account, and a later event can still supply fresh windows', async t => {
