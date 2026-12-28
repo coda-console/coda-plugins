@@ -23,7 +23,7 @@ import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
-import { sdkEnvironment } from './auth.mjs';
+import { authOverrides, sdkEnvironment, storedLogin } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
@@ -193,6 +193,8 @@ export class ClaudeSession {
     // `titleWaits`: what stops each wait for a turn's title (settleIsolatedTitle), as Coda stops the session's work (cancel).
     if (borrowed?.isolated) { this.pendingInputs = []; this.lifetime = new AbortController(); this.titleWaits = new Set(); }
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
+    // Which long-lived login stored for Coda its CLI was started with (auth.mjs storedLogin), null for none.
+    this.storedLogin = null;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
@@ -321,6 +323,7 @@ export class ClaudeSession {
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
       else if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
       if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
+      this.storedLogin = storedLogin(this.env);
       const environment = await this.environment(this.env);
       this.sessionId = resume ?? randomUUID();
       // Bound before the first run: one that fails may already have written the session's history in the Linux sandbox.
@@ -534,8 +537,22 @@ export class ClaudeSession {
     this.queryEnded = ended.signal;
     this.pump = this.consume(this.query).then(() => ended.abort(failure('Claude 会话在初始化时结束', -32001)));
   }
+  // The long-lived login stored for Coda was made, replaced or removed (auth.mjs) since the CLI running was started: the next is
+  // started with what is chosen now.
+  async relogin() {
+    this.storedLogin = storedLogin(this.env);
+    const chosen = await this.environment(this.env);
+    for (const name of ['CODA_CLAUDE_OAUTH_TOKEN_FILE', ...authOverrides]) {
+      if (chosen[name] === undefined) delete this.launch.env[name]; else this.launch.env[name] = chosen[name];
+    }
+  }
+  // What says which login the lender has: the stored one, else Claude Code's own (layer.mjs currentLogin).
+  async lentLogin(signal) {
+    if (storedLogin(this.env) !== this.storedLogin) await this.relogin();
+    return this.storedLogin ?? await this.borrowed.login?.(this.launch.env, signal);
+  }
   async startIsolated(at, signal) {
-    this.login = await this.borrowed.login?.(this.launch.env, signal);
+    this.login = await this.lentLogin(signal);
     signal.throwIfAborted();
     this.startedAt = this.now();
     this.start(at, undefined, signal);
@@ -653,7 +670,7 @@ export class ClaudeSession {
     try {
       // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
       // does a run on Linux, whose limit a turn could come up to (layer.mjs).
-      const login = this.resting ? await this.borrowed.login?.(this.launch.env, signal) : this.login;
+      const login = this.resting ? await this.lentLogin(signal) : this.login;
       signal.throwIfAborted();
       await this.configured();
       const expiring = this.sandbox && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
@@ -809,8 +826,10 @@ export class ClaudeSession {
     if (this.phase !== 'running') throw refused(notRunning(this.endReason));
     // One that comes while the session moves waits for the move as well: the query is started (`rerouted` no longer says so)
     // before its servers are up.
-    if (this.rerouting || this.rerouted()) {
-      if (!this.rerouting) { this.cancelling = false; this.rerouting = this.reroute().finally(() => { this.rerouting = null; }); }
+    // Another login takes another query as well, once nothing goes on in this one: what goes on would end with it.
+    const relogin = this.resting && storedLogin(this.env) !== this.storedLogin;
+    if (this.rerouting || this.rerouted() || relogin) {
+      if (!this.rerouting) { this.cancelling = false; this.rerouting = (relogin ? this.relogin().then(() => this.reroute()) : this.reroute()).finally(() => { this.rerouting = null; }); }
       // A query that cannot be moved to fails here, before the input is pushed.
       try { await this.rerouting; } catch (error) { throw refused(error); }
       // Stopped while it moved: no input that waited is given to the new query.

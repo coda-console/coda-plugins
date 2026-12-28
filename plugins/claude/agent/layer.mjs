@@ -7,7 +7,7 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { claudeBinary } from '../scripts/sign-in.mjs';
-import { authOverrides } from './auth.mjs';
+import { authOverrides, chosenLogin } from './auth.mjs';
 import { keychainService, lendAuth } from './lend-auth.mjs';
 import { compatibility, matches, nocturne, reasons, selectLayer, runLend } from './lend.mjs';
 import { lendCommand, linuxNative } from './linux.mjs';
@@ -175,7 +175,8 @@ async function linuxUnready(candidates, signal, env, binding, { directory, check
 
 // Whether a session can run in Nocturne, for the catalog and the session both; asked only where this machine lends through it
 // (`claude.lendIsolation`), so what is wanting is always a refusal. A setup token file overrides the provider flags in sdkEnvironment.
-export async function layerUnready(candidates, signal, env = process.env, binding, { linux = linuxNative(), ...options } = {}) {
+export async function layerUnready(candidates, signal, given = process.env, binding, { linux = linuxNative(), ...options } = {}) {
+  const env = chosenLogin(given);
   // A new session is Nocturne's alone.
   const own = candidates.filter(({ provider, spec }) => matches(binding ?? nocturne, { provider, implementation: spec.implementation }));
   const selected = await (linux ? linuxUnready : macUnready)(own, signal, env, binding, options);

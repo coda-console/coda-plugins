@@ -15,6 +15,7 @@ import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { storeToken } from '../../../plugins/claude/agent/auth.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { nocturne } from '../../../plugins/claude/agent/lend.mjs';
 import { SandboxHistory, bindingPath } from '../../../plugins/claude/agent/linux.mjs';
@@ -216,6 +217,11 @@ test('whatever the sandbox lacks or does not take refuses the session, new or bo
   assert.equal(token.supported, true);
   const [{ descriptor }] = await runner.calls('check');
   assert.deepEqual(descriptor.network.tcp, { 'api.anthropic.com:443': 'api.anthropic.com:443' });
+  // So does the one stored for Coda, under what the environment says itself: no credentials of the lender's file are asked for.
+  const state = await scratch(), own = async env => { await unready(enabled(runner), { CODA_PLUGIN_STATE: state, ...env }); return (await runner.calls('check')).at(-1).descriptor.credentials; };
+  assert.ok(await own({}));
+  await storeToken('sk-ant-oat01-stored', { CODA_PLUGIN_STATE: state });
+  assert.equal(await own({}), undefined);
 });
 
 test('a native login on Linux: the file alone, its refresh address, and a runner that takes it', async t => {

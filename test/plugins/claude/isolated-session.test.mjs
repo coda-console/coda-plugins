@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { dropToken, sdkEnvironment, storeToken } from '../../../plugins/claude/agent/auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { fixtureSdk } from './fixture-sdk.mjs';
@@ -203,6 +204,23 @@ test('an isolated CLI is replaced for the next input once the lender signs in ot
   login = undefined;
   assert.equal((await turn('sixth')).stopReason, 'end_turn');
   assert.equal(launches.length, 3);
+  assert.deepEqual(ends, []);
+});
+
+test('an isolated CLI is replaced for the next input once a long-lived login is stored, replaced or removed, whatever Claude Code\'s own is', { timeout: 5000 }, async t => {
+  const state = await mkdtemp(join(tmpdir(), 'claude-isolated-login-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const { session, launches, turn, ends } = await isolatedSession(t, { login: async () => 'own' });
+  session.env = { CODA_PLUGIN_STATE: state }; session.environment = sdkEnvironment;
+  const token = () => launches.at(-1).query.options.env.CLAUDE_CODE_OAUTH_TOKEN;
+  await turn('one');
+  assert.equal(launches.length, 1);
+  for (const [change, count, expected] of [[() => storeToken('sk-ant-oat01-first', session.env), 2, 'sk-ant-oat01-first'], [() => {}, 2, 'sk-ant-oat01-first'],
+    [() => storeToken('sk-ant-oat01-second', session.env), 3, 'sk-ant-oat01-second'], [() => dropToken(session.env), 4, undefined]]) {
+    await change();
+    assert.equal((await turn('next')).stopReason, 'end_turn');
+    assert.deepEqual([launches.length, token()], [count, expected]);
+  }
   assert.deepEqual(ends, []);
 });
 
