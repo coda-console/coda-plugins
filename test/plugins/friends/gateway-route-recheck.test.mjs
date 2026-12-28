@@ -94,6 +94,7 @@ async function setupIngress(t, { dir, withPackets = false, remoteOffers, remoteB
   const state = {
     friends: structuredClone(friends),
     accordError: null,
+    bindError: null,
     hideGetRuntime,
     agents: new Map([
       [LOCAL_AGENT, localAgentRecord(LOCAL_AGENT, agySpec('Local Agy 1'))],
@@ -203,6 +204,7 @@ async function setupIngress(t, { dir, withPackets = false, remoteOffers, remoteB
       if (ref.kind === ACCORD && operation === 'publish') return { author: INGRESS_MK, kind: input.kind, id: input.id, version: 1, audience: input.audience };
       if (ref.kind === BRIDGE && operation === 'bind-participant') {
         counts.bindCalls.push({ ref: structuredClone(ref), input: structuredClone(input), options: structuredClone(options) });
+        if (state.bindError) throw state.bindError;
         return {};
       }
       if (operation === 'forget' || operation === 'forget-isolated') return {};
@@ -301,35 +303,42 @@ test('1/2/4 concurrent sessions to remote native & transit offers and local mult
   });
   assert.deepEqual(firstLocalBorrowed.runtime, { id: LOCAL_TRANSIT_RUNTIME });
 
-  // 索引已就绪：分别用 1、2、4 并发会话做高频 renew: true 复核，断言 0 次 coda.list 与 0 次 listAgentGrants。
+  // 索引已就绪：分别用 1、2、4 并发会话做高频 renew: true 复核（各会话使用独立 connection，覆盖 runtime-in 与 runtime-out renew: true），断言 0 次 coda.list 与 0 次 listAgentGrants。
+  const sessionConn = (concurrency, s) => `55555555-5555-4555-8555-${String(concurrency * 10 + s + 1).padStart(12, '0')}`;
   for (const concurrency of [1, 2, 4]) {
     h.resetCounts();
     const sessions = Array.from({ length: concurrency }, (_, s) => (async () => {
+      const connection = sessionConn(concurrency, s);
+      const expectedRemoteConn = targetId(INGRESS_MK, JSON.stringify([F1M, connection]));
       for (let i = 0; i < 15; i++) {
+        const stream = i % 2 === 0 ? 'runtime-in' : 'runtime-out';
         const r1 = await h.lending.gatewayRoute({
-          stream: 'runtime-in', renew: true, caller: friendCaller(),
-          input: { target: remoteNativeTarget, connection: CONNECTION_1 },
+          stream, renew: true, caller: friendCaller(),
+          input: { target: remoteNativeTarget, ...(stream === 'runtime-out' ? { participant: PARTICIPANT_1 } : {}), connection },
         });
         assert.deepEqual(r1.runtime, { id: REMOTE_RUNTIME, owner: HOLDER_OWNER });
-        assert.equal(r1.search.connection, targetId(INGRESS_MK, JSON.stringify([F1M, CONNECTION_1])));
+        assert.equal(r1.search.connection, expectedRemoteConn);
 
         const r2 = await h.lending.gatewayRoute({
-          stream: 'runtime-in', renew: true, caller: friendCaller(),
-          input: { target: remoteTransitTarget, connection: CONNECTION_1 },
+          stream, renew: true, caller: friendCaller(),
+          input: { target: remoteTransitTarget, ...(stream === 'runtime-out' ? { participant: PARTICIPANT_1 } : {}), connection },
         });
         assert.deepEqual(r2.runtime, { id: TRANSIT_RUNTIME, owner: HOLDER_OWNER });
+        assert.equal(r2.search.connection, expectedRemoteConn);
 
         const r3 = await h.lending.gatewayRoute({
-          stream: 'runtime-in', renew: true, caller: friendCaller(),
-          input: { target: localNativeTarget, participant: PARTICIPANT_1, connection: CONNECTION_1 },
+          stream, renew: true, caller: friendCaller(),
+          input: { target: localNativeTarget, participant: PARTICIPANT_1, connection },
         });
         assert.deepEqual(r3.runtime, { id: LOCAL_RUNTIME });
+        assert.equal(r3.search.connection, connection);
 
         const r4 = await h.lending.gatewayRoute({
-          stream: 'runtime-in', renew: true, caller: friendCaller(),
-          input: { target: localBorrowedTarget, participant: PARTICIPANT_1, connection: CONNECTION_1 },
+          stream, renew: true, caller: friendCaller(),
+          input: { target: localBorrowedTarget, participant: PARTICIPANT_1, connection },
         });
         assert.deepEqual(r4.runtime, { id: LOCAL_TRANSIT_RUNTIME });
+        assert.equal(r4.search.connection, connection);
       }
       return s;
     })());
@@ -574,4 +583,81 @@ test('route index is bounded at 512 entries and refreshes recency on hit', async
   h.resetCounts();
   assert.ok(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(), input: { target: targetOf(1), connection: CONNECTION_1 } }));
   assert.ok(h.counts.list > 0, '最早未访问的第 1 条已被淘汰，回退完整查找');
+});
+
+test('non-grantee probe does not refresh LRU order when route index is full', async t => {
+  const offers = Array.from({ length: 513 }, (_, i) => ({
+    grant: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`,
+    agent: REMOTE_AGENT,
+    runtime: REMOTE_RUNTIME,
+    subject: { kind: 'rootAuthor', key: F1 },
+    label: `offer-${i}`,
+    shareQuota: true,
+  }));
+  const h = await setupIngress(t, { remoteOffers: offers });
+  const targetOf = i => targetId(HOLDER_MK, `${offers[i].grant}\0${REMOTE_RUNTIME}`);
+
+  for (let i = 0; i < 512; i++) {
+    assert.ok(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(F1M, F1), input: { target: targetOf(i), connection: CONNECTION_1 } }));
+  }
+
+  // 非受授人 F2 探测最旧的第 0 条：答 null 且绝不能刷新其 LRU 顺序。
+  h.resetCounts();
+  assert.equal(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(F2M, F2), input: { target: targetOf(0), connection: CONNECTION_1 } }), null);
+  assert.equal(h.counts.list, 0);
+
+  // 写入第 513 条合法目标：应淘汰第 0 条，保留第 1 条。
+  assert.ok(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(F1M, F1), input: { target: targetOf(512), connection: CONNECTION_1 } }));
+
+  h.resetCounts();
+  assert.ok(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(F1M, F1), input: { target: targetOf(1), connection: CONNECTION_1 } }));
+  assert.equal(h.counts.list, 0, '第 1 条仍留在索引内，未被非受授人探测挤掉');
+
+  h.resetCounts();
+  assert.ok(await h.lending.gatewayRoute({ stream: 'runtime-in', renew: true, caller: friendCaller(F1M, F1), input: { target: targetOf(0), connection: CONNECTION_1 } }));
+  assert.ok(h.counts.list > 0, '最旧的第 0 条未被刷新，已正常淘汰并回退完整查找');
+});
+
+test('failed participant binding on first lookup does not insert into route index (remote bind-participant forbidden and local unbound renew)', async t => {
+  const h = await setupIngress(t);
+  const localGrant = await h.lending.self['agents.grant']({ subject: { kind: 'rootAuthor', key: F1 }, agent: LOCAL_AGENT });
+  const localTarget = targetId(INGRESS_MK, `${localGrant.grant}\0${LOCAL_RUNTIME}`);
+  const remoteTarget = targetId(HOLDER_MK, `${REMOTE_GRANT}\0${REMOTE_RUNTIME}`);
+
+  // 1. 远端首次 runtime-out 调 bind-participant 抛 forbidden：返回 null，且不得写入索引。
+  h.state.bindError = fail('forbidden', '参与者未获准绑定');
+  assert.equal(await h.lending.gatewayRoute({
+    stream: 'runtime-out', renew: false, caller: friendCaller(),
+    input: { target: remoteTarget, participant: PARTICIPANT_1, connection: CONNECTION_1 },
+  }), null);
+  h.state.bindError = null;
+  h.resetCounts();
+  const afterRemoteFail = await h.lending.gatewayRoute({
+    stream: 'runtime-out', renew: false, caller: friendCaller(),
+    input: { target: remoteTarget, participant: PARTICIPANT_1, connection: CONNECTION_1 },
+  });
+  assert.deepEqual(afterRemoteFail.runtime, { id: REMOTE_RUNTIME, owner: HOLDER_OWNER });
+  assert.ok(h.counts.list > 0, '首次 bind-participant 拒绝不应留下索引，后续须走完整查找');
+
+  // 2. 本机未绑定参与者以 renew: true 校验失败：返回 null，且不得写入索引。
+  assert.equal(await h.lending.gatewayRoute({
+    stream: 'runtime-out', renew: true, caller: friendCaller(),
+    input: { target: localTarget, participant: PARTICIPANT_2, connection: CONNECTION_2 },
+  }), null);
+  h.resetCounts();
+  const afterLocalFail = await h.lending.gatewayRoute({
+    stream: 'runtime-out', renew: false, caller: friendCaller(),
+    input: { target: localTarget, participant: PARTICIPANT_2, connection: CONNECTION_2 },
+  });
+  assert.deepEqual(afterLocalFail.runtime, { id: LOCAL_RUNTIME });
+  assert.ok(h.counts.list > 0, '本机参与者校验未通过不应留下索引，后续须走完整查找');
+
+  // 校验通过后才写入索引，之后的复核 0 coda.list。
+  h.resetCounts();
+  assert.deepEqual((await h.lending.gatewayRoute({
+    stream: 'runtime-out', renew: true, caller: friendCaller(),
+    input: { target: localTarget, participant: PARTICIPANT_2, connection: CONNECTION_2 },
+  })).runtime, { id: LOCAL_RUNTIME });
+  assert.equal(h.counts.list, 0);
+  assert.equal(h.counts.listAgentGrants, 0);
 });

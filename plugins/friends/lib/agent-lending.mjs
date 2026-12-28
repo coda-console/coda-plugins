@@ -1002,13 +1002,6 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     routeIndex.set(target, entry);
     if (routeIndex.size > MAX_ROUTE_INDEX) routeIndex.delete(routeIndex.keys().next().value);
   }
-  function touchRoute(target) {
-    const entry = routeIndex.get(target);
-    if (!entry) return null;
-    routeIndex.delete(target);
-    routeIndex.set(target, entry);
-    return entry;
-  }
   const dropRoute = (target, entry) => { if (routeIndex.get(target) === entry) routeIndex.delete(target); };
 
   async function resolveIndexedRoute(target, entry, caller, rootAuthor, machine) {
@@ -1087,23 +1080,26 @@ export function createLending(coda, { store, packets = null, transit = () => nul
     const { rootAuthor } = caller.friend;
     const { machine } = await identity({ strict: true });
 
-    let local = null, remote = null;
-    const indexed = touchRoute(target);
+    let local = null, remote = null, nextEntry = null;
+    const indexed = isUuid(target) ? routeIndex.get(target) : undefined;
     if (indexed) {
       const resolved = await resolveIndexedRoute(target, indexed, caller, rootAuthor, machine);
       if (resolved.status === 'denied') return null;
-      if (resolved.status === 'hit') ({ local = null, remote = null } = resolved);
+      if (resolved.status === 'hit') {
+        ({ local = null, remote = null } = resolved);
+        nextEntry = indexed;
+      }
     }
     if (!local && !remote) {
       local = await gatewayGrant(target, caller, machine);
       if (local) {
-        rememberRoute(target, { kind: 'local', holder: machine, grant: local.grant, runtime: local.runtime });
+        nextEntry = { kind: 'local', holder: machine, grant: local.grant, runtime: local.runtime };
       } else {
         remote = rootAuthor && (await spaceOffers()).find(({ offer, bridge }) => offer.subject.key === rootAuthor
           && target === targetId(bridge.spec.author, `${offer.grant}\0${offer.runtime}`));
         if (remote) {
-          rememberRoute(target, { kind: 'remote', author: remote.bridge.spec.author, bridgeId: remote.bridge.id,
-            grant: remote.offer.grant, agentId: remote.offer.agent, runtimeId: remote.offer.runtime, transit: remote.offer.transit === true });
+          nextEntry = { kind: 'remote', author: remote.bridge.spec.author, bridgeId: remote.bridge.id,
+            grant: remote.offer.grant, agentId: remote.offer.agent, runtimeId: remote.offer.runtime, transit: remote.offer.transit === true };
         }
       }
     }
@@ -1113,6 +1109,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         grant: local.grant, target: local.runtime, participant: search.participant, caller,
         create: stream === 'runtime-out' && !renew, allowUnbound: stream === 'runtime-result',
       })) return null;
+      rememberRoute(target, nextEntry);
       return { runtime: { id: local.runtime }, delegate: owner, search };
     }
 
@@ -1128,6 +1125,7 @@ export function createLending(coda, { store, packets = null, transit = () => nul
         throw error;
       }
     }
+    rememberRoute(target, nextEntry);
     // One lender can be reached through multiple ingress machines. Keep their upstream connection IDs distinct.
     if (search.connection) search.connection = targetId(machine, JSON.stringify([caller.friend.machine, search.connection]));
     return { runtime: { id: offer.runtime, owner: bridge.owner }, delegate: bridge.owner, search };
