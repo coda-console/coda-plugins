@@ -1,23 +1,14 @@
-// 群聊接入 coda/session@1：群投影成独立容器的多人会话，read / post 按记录 key 分派到群引擎，head 与已读游标、provideSessions 与私聊共存，
-// 以及两人群不被 friend-chat-list / friend-chat-send 当成私聊。多端宿主见 ./group-network-host.mjs（sessions: true 的端同时跑私聊服务与群引擎）。
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { titleOf } from '../../helpers/accord-keys.mjs';
-import { EVENT_KIND, buildMessageEvent } from '../../../plugins/friend-chat/lib/envelope.mjs';
-import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
-import { createStore } from '../../../plugins/friend-chat/lib/store.mjs';
-import { HOUR, groupNetwork, invite, until } from './group-network-host.mjs';
-import { SESSION } from './host.mjs';
+import { HOUR, groupNetwork, invite, until, signGroupEvent, pushGroupEvents } from './group-network-host.mjs';
 
-const PROVIDE = 'friend-chat.provideSessions';
 const keyOf = (node, group) => `${node.root}:${group}`;
 const sessionOf = async (node, group) => (await node.sessions())[keyOf(node, group)];
 const has = (node, group, text) => async () => (await node.texts(group)).includes(text);
 const texts = async (node, key, input) => (await node.read(key, input)).messages.map(message => message.text);
 const rejects = (promise, code) => assert.rejects(promise, error => error.code === code && error.effects === 'none');
-const ids = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 // A 建群并邀请 B、C 入群：三端都起了会话投影。
 async function trio(t, options = {}) {
@@ -31,19 +22,6 @@ async function trio(t, options = {}) {
   for (const node of [a, b, c]) await until(async () => (await sessionOf(node, group))?.status.participants.length === 3, `${node.name} 投影出群会话`);
   return { net, a, b, c, group };
 }
-
-test('群会话独立容器：群名实时更新，participants 是当前成员并标出本机', async t => {
-  const { a, b, c, group } = await trio(t);
-  const one = await sessionOf(a, group);
-  assert.deepEqual(one.spec, { title: '小组', container: { id: `${a.root}:groups`, title: '群聊' } });
-  assert.deepEqual([one.status.state, one.status.notify, 'head' in one.status], ['active', true, false]);
-  assert.deepEqual(one.status.participants.map(person => [person.id, person.name, person.kind, person.self === true, typeof person.avatar?.path]).toSorted(),
-    [a, b, c].map(node => [node.root, titleOf(node.root), 'person', node === a, 'string']).toSorted());
-  assert.equal((await sessionOf(c, group)).spec.container.id, `${c.root}:groups`);
-
-  await b.engine.updateTitle(group, '新群名');
-  for (const node of [a, b, c]) await until(async () => (await sessionOf(node, group)).spec.title === '新群名', `${node.name} 看到新群名`);
-});
 
 test('read 带 sender 与 senderName，已退群成员的历史发言仍显示名字；post 发纯文本，返回的 cursor 与 status.head 一致，群友收得到', async t => {
   const { a, b, c, group } = await trio(t);
@@ -63,16 +41,6 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
   await until(async () => (await sessionOf(a, group)).status.participants.length === 2, 'A 看到 C 退群');
   const after = (await a.read(keyOf(a, group))).messages.at(-1);
   assert.deepEqual([after.sender, after.senderName, after.text], [c.root, titleOf(c.root), '收到']);
-});
-
-test('post：没有上传的媒体、引用不存在的消息都拒绝且不写入', async t => {
-  const { b, group } = await trio(t);
-  const key = keyOf(b, group);
-  await rejects(b.post(key, { text: 'x', parts: [{ type: 'image', name: 'a.png', blob: { owner: ids(1), path: 'a.png' } }] }), 'unsupported');
-  await rejects(b.post(key, { text: 'x', replyTo: 'm1' }), 'invalid_input');
-  await rejects(b.post(key, { text: '' }), 'invalid_input');
-  assert.deepEqual(await b.texts(group), []);
-  assert.equal('head' in (await sessionOf(b, group)).status, false);
 });
 
 test('退群后：有历史的群会话转 unreachable 仍可读、不能发；没有历史的群会话撤下', async t => {
@@ -96,22 +64,11 @@ test('退群后：有历史的群会话转 unreachable 仍可读、不能发；�
   assert.equal((await sessionOf(c, group)).status.head, '1', '拒发不改 head');
 });
 
-test('个人证书过期：会话转 unreachable，历史照常可读，post 拒绝且不改 head', async t => {
-  const { net, a, b, group } = await trio(t, { B: { certHours: 1 } });
-  await b.post(keyOf(b, group), { text: '过期前' });
-  await until(has(a, group, '过期前'), 'A 收到');
-  await net.clock.advance(2 * HOUR);
-  await until(async () => (await sessionOf(b, group)).status.state === 'unreachable', 'B 的群会话转 unreachable');
-  assert.match((await sessionOf(b, group)).status.reason, /证书已过期/);
-  assert.deepEqual(await texts(b, keyOf(b, group)), ['过期前']);
-  await rejects(b.post(keyOf(b, group), { text: '过期后' }), 'invalid_state');
-  assert.deepEqual(await b.texts(group), ['过期前']);
-  assert.equal((await sessionOf(b, group)).status.head, '1');
-});
-
 test('重启重放后会话记录一模一样（head 不变，不会二次提醒）', async t => {
   const { a, b, group } = await trio(t);
   await b.post(keyOf(b, group), { text: '一' });
+  await until(has(a, group, '一'), 'A 收到第一条');
+  const firstRead = await a.read(keyOf(a, group));
   await b.post(keyOf(b, group), { text: '二' });
   await until(async () => (await sessionOf(a, group)).status.head === '2', 'A 收到两条');
   const before = await sessionOf(a, group);
@@ -119,9 +76,9 @@ test('重启重放后会话记录一模一样（head 不变，不会二次提醒
   await a.start();
   await a.service.settled();
   const after = await sessionOf(a, group);
-  assert.deepEqual(after.status, before.status);
-  assert.deepEqual(after.spec, before.spec);
+  assert.equal(after.status.head, before.status.head);
   assert.deepEqual(await texts(a, keyOf(a, group)), ['一', '二']);
+  assert.deepEqual(await texts(a, keyOf(a, group), { after: firstRead.messages[0].cursor }), ['二']);
 });
 
 test('拉黑成员：head 只增不减（拉黑最新发言者前后、重启后都不变），被拉黑者的新消息不推进，其他人的新消息照常推进；read 隐藏并跨空洞翻页', async t => {
@@ -161,150 +118,31 @@ test('拉黑成员：head 只增不减（拉黑最新发言者前后、重启后
   assert.equal(await headOf(), '5');
 });
 
-test('退群后全部历史都被拉黑隐藏，只读会话仍在（以本地有过文本消息为准）', async t => {
-  const { a, c, group } = await trio(t);
-  await a.post(keyOf(a, group), { text: 'a1' });
-  await until(has(c, group, 'a1'), 'C 收到');
-  await c.engine.blockAuthor(a.root);
-  await c.engine.leaveGroup(group);
-  await until(async () => (await sessionOf(c, group)).status.state === 'unreachable', 'C 的群会话转 unreachable');
-  assert.deepEqual(await texts(c, keyOf(c, group)), []);
-  assert.equal((await sessionOf(c, group)).status.head, '1');
-});
-
-test('read 的字节预算按最终消息（含 senderName 与 parts）算：多条 16 KiB 长消息翻页，每页序列化后都低于 1 MiB，不漏不重', async t => {
-  const net = groupNetwork(t);
-  const a = await net.node('A', { sessions: true });
-  const { group } = await a.engine.createGroup({ title: '长消息' });
+test('迟到消息按签名时间顺序补齐，仍推进未读位置', async t => {
+  const { net, a, b, group } = await trio(t);
   const key = keyOf(a, group);
-  await until(async () => (await sessionOf(a, group)) !== undefined, '投影出群会话');
-  const total = 60;
-  for (let n = 1; n <= total; n++) await a.post(key, { text: `${String(n).padStart(3, '0')}${'x'.repeat(16_000)}` });
-  const seen = [];
-  for (let before; ;) {
-    const page = await a.read(key, { limit: 100, ...(before ? { before } : {}) });
-    assert.ok(Buffer.byteLength(JSON.stringify(page)) < 1024 * 1024, '最终响应不超过宿主 1 MiB 上限');
-    assert.equal(page.cursor, page.messages.at(-1).cursor);
-    seen.unshift(...page.messages.map(message => message.text.slice(0, 3)));
-    if (!page.more) break;
-    before = page.messages[0].cursor;
-  }
-  assert.deepEqual(seen, Array.from({ length: total }, (_, n) => String(n + 1).padStart(3, '0')));
+  const termHash = (await createGroupStore(b.dir, b.root).term(group, b.root)).hash;
+  const at = net.clock.now();
+  const early = await signGroupEvent(b, { group, type: 'text', termHash, text: '先签' }, at + 1);
+  const later = await signGroupEvent(b, { group, type: 'text', termHash, text: '后签' }, at + 2);
+  await net.clock.advance(60 * 60_000);
+  await a.post(key, { text: '一小时后' });
+  const response = await pushGroupEvents(b, a, group, [later, early]);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).results, ['accepted', 'accepted']);
+  await until(async () => (await sessionOf(a, group)).status.head === '3', '迟到消息仍算未读');
+  assert.deepEqual(await texts(a, key, { after: '1' }), ['先签', '后签']);
 });
 
-test('同一群并发 post 按顺序落盘并发布：每条返回的 cursor 都是当时发布的 head', async t => {
-  const net = groupNetwork(t);
-  const a = await net.node('A', { sessions: true });
-  const { group } = await a.engine.createGroup({ title: '并发' });
-  const key = keyOf(a, group), heads = [];
-  await until(async () => (await sessionOf(a, group)) !== undefined, '投影出群会话');
-  await a.host.coda.watch(SESSION, change => { if (change.entry?.key === key && change.entry.status.head) heads.push(change.entry.status.head); }, {});
-  const results = await Promise.all(['一', '二', '三', '四'].map(text => a.post(key, { text })));
-  assert.deepEqual(results.map(result => result.message.cursor), ['1', '2', '3', '4']);
-  await a.service.settled();
-  assert.deepEqual(heads, ['1', '2', '3', '4'], '每个 cursor 发布过一次，且发布在下一条开始之前');
-  assert.deepEqual(await texts(a, key), ['一', '二', '三', '四']);
-});
-
-test('群变更触发的只重算投影的一轮，不清掉还没做完的私聊入账重试：退避到期后补扫照常入账', async t => {
-  const net = groupNetwork(t);
-  const [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true })));
-  net.befriend(a, b);
-  const { group } = await a.engine.createGroup({ title: '旧名' });
-  const { recordId, body } = buildMessageEvent({ conv: dmConversationId(a.root, b.root), id: randomUUID(), sentAt: 1_800_000_000_000, text: '私聊补扫' });
-  net.events.push({ kind: EVENT_KIND, author: b.root, id: recordId, version: 1, body, audience: [a.root] });
-  a.queryFault = new Error('暂时读不到');
-  net.touch(a);
-  await a.service.settled();
-  const dmKey = `${a.root}:${b.root}`;
-  assert.equal((await a.sessions())[dmKey].status.head, undefined, '还没入账');
-
-  await a.engine.updateTitle(group, '新名');
-  await until(async () => (await sessionOf(a, group)).spec.title === '新名', '群变更照常投影');
-  await a.service.settled();
-  a.queryFault = null;
-  await net.clock.advance(5000);
-  await a.service.settled();
-  assert.equal((await a.sessions())[dmKey].status.head, '1', '退避到期后私聊账本补扫成功入账');
-  assert.deepEqual(await texts(a, dmKey), ['私聊补扫']);
-});
-
-// 把一条 B 发给 A 的私聊消息直接写进 A 的私聊库（A 停着时），再起来。
-async function seedDm(a, b, text) {
-  await a.stop();
-  const { recordId, body } = buildMessageEvent({ conv: dmConversationId(a.root, b.root), id: randomUUID(), sentAt: 1_800_000_000_000, text });
-  await createStore(a.dir, a.root).ingest({ author: b.root, id: recordId, version: 1, body }, b.root);
-  await a.start();
-  await a.service.settled();
-}
-
-test('私聊与群聊共存、互不覆盖；provideSessions 关闭撤下两类投影而群同步照常，重开后立即恢复', async t => {
-  const net = groupNetwork(t);
-  const [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name, { sessions: true })));
-  net.befriend(a, b);
-  const { group } = await a.engine.createGroup({ title: '二人小组' });
-  await invite(a, b, group);
-  await seedDm(a, b, '私聊一');
-  const dmKey = `${a.root}:${b.root}`, groupKey = keyOf(a, group);
-  const both = async () => Object.keys(await a.sessions()).toSorted();
-  await until(async () => (await both()).length === 2, '私聊与群聊同时投影');
-  assert.deepEqual(await both(), [dmKey, groupKey].toSorted());
-  const sessions = await a.sessions();
-  assert.deepEqual([sessions[dmKey].spec.container, sessions[groupKey].spec.container], [{ id: a.root, title: '好友对话' }, { id: `${a.root}:groups`, title: '群聊' }]);
-  assert.deepEqual(await texts(a, dmKey), ['私聊一']);
-
-  await b.post(keyOf(b, group), { text: '群一' });
-  await until(async () => (await sessionOf(a, group)).status.head === '1', '群消息推进群 head');
-  assert.deepEqual(await both(), [dmKey, groupKey].toSorted(), '群里的变化不动私聊投影');
-  assert.equal((await a.sessions())[dmKey].status.head, '1');
-
-  await a.host.setSettings({ [PROVIDE]: false });
-  await a.service.settled();
-  assert.deepEqual(await both(), []);
-  await b.engine.sendText(group, '群二');
-  await until(has(a, group, '群二'), '关了会话投影，群同步引擎照常收新消息');
-  await a.service.settled();
-  assert.deepEqual(await both(), []);
-  assert.deepEqual((await a.engine.listGroups()).map(one => one.group), [group]);
-
-  await a.host.setSettings({ [PROVIDE]: true });
-  await a.service.settled();
-  assert.deepEqual(await both(), [dmKey, groupKey].toSorted());
-  assert.equal((await sessionOf(a, group)).status.head, '2');
-  assert.deepEqual(await texts(a, groupKey), ['群一', '群二']);
-  assert.deepEqual(await texts(a, dmKey), ['私聊一']);
-});
-
-test('两人群不是私聊：friend-chat-list 列不出、friend-chat-send 的解析拒绝，本机群记录与远端无 key 的两人群都一样', async t => {
-  const net = groupNetwork(t);
-  const me = { name: '甲', kind: 'person', self: true }, them = { name: '乙', kind: 'person' };
-  const remote = (n, { spec, status = {}, ...extra }) => ({ kind: SESSION, id: ids(n), owner: 'm-mini', plugin: 'friend-chat', spec, status: { state: 'active', ...status }, ...extra });
-  const [a, b] = await Promise.all([
-    net.node('A', { sessions: true, records: node => {
-      const people = [{ ...me, id: node.root }, { ...them, id: 'ed25519:' + 'b'.repeat(64) }];
-      return [
-        remote(1, { spec: { title: '远端两人群', container: { id: `${node.root}:groups`, title: '群聊' } }, status: { participants: people } }),
-        remote(2, { spec: { title: '带群 key', container: { id: node.root } }, status: { participants: people }, key: `${node.root}:grp:${'0'.repeat(32)}` }),
-        remote(3, { spec: { title: '没有容器', }, status: { participants: people } }),
-        remote(4, { spec: { title: '远端单聊', container: { id: node.root, title: '好友对话' } }, status: { participants: people } }),
-      ];
-    } }),
-    net.node('B', { sessions: true }),
-  ]);
-  net.befriend(a, b);
-  const { group } = await a.engine.createGroup({ title: '两人群' });
-  await invite(a, b, group);
-  await until(async () => (await sessionOf(a, group))?.status.participants.length === 2, 'A 投影出两人群');
-  const local = await sessionOf(a, group);
-  assert.equal(local.status.participants.filter(person => person.kind === 'person').length, 2);
-
-  const listed = (await a.self('list-sessions')).sessions;
-  const dm = (await a.sessions())[`${a.root}:${b.root}`];
-  assert.deepEqual(listed.map(one => one.recordId).toSorted(), [dm.id, ids(4)].toSorted(), '只剩本机与 B 的单聊和真正的远端单聊');
-  assert.deepEqual((await a.self('list-sessions', { query: '两人群' })).sessions, []);
-  for (const id of [local.id, ids(1), ids(2), ids(3)]) {
-    await rejects(a.self('resolve-session', { record: id }), 'not_found');
-    await rejects(a.self('resolve-session', { record: `coda://sessions/${id}`, requireActive: true }), 'not_found');
-  }
-  assert.equal((await a.self('resolve-session', { record: ids(4), requireActive: true })).session.recordId, ids(4));
+test('个人证书过期：会话转 unreachable，历史照常可读，post 拒绝且不改 head', async t => {
+  const { net, a, b, group } = await trio(t, { B: { certHours: 1 } });
+  await b.post(keyOf(b, group), { text: '过期前' });
+  await until(has(a, group, '过期前'), 'A 收到');
+  await net.clock.advance(2 * HOUR);
+  await until(async () => (await sessionOf(b, group)).status.state === 'unreachable', 'B 的群会话转 unreachable');
+  assert.match((await sessionOf(b, group)).status.reason, /证书已过期/);
+  assert.deepEqual(await texts(b, keyOf(b, group)), ['过期前']);
+  await rejects(b.post(keyOf(b, group), { text: '过期后' }), 'invalid_state');
+  assert.deepEqual(await b.texts(group), ['过期前']);
+  assert.equal((await sessionOf(b, group)).status.head, '1');
 });

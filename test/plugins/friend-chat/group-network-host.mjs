@@ -28,12 +28,13 @@ import assert from 'node:assert/strict';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { Duplex } from 'node:stream';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { EVENT_KIND } from '../../../plugins/friend-chat/lib/envelope.mjs';
-import { canonicalJson } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { GROUP_EVENT_KIND, canonicalJson, eventId } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { sealFriendInviteEnvelope } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { ENDPOINT_KIND, GROUP_SYNC, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
@@ -68,12 +69,13 @@ function derivedId(...parts) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-/** 轮询到 `check()` 为真（真实时间，至多约 3 秒）。 */
+/** 等待条件，3 秒只作为测试失败的期限。 */
 export async function until(check, what = '条件成立') {
-  for (let i = 0; i < 600; i++) {
+  const deadline = performance.now() + 3000;
+  do {
     if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
+    await nextTurn();
+  } while (performance.now() < deadline);
   assert.fail(`等不到：${what}`);
 }
 
@@ -84,7 +86,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   // tunnels：每次隧道拨号 `{ id, from, route（各跳名字）, result（'ok' 或错误码）, edge?, trace, events }`；active：还开着的隧道。
   // trace 是经 `net.wire` 送达对端的数据与 FIN；events 是诊断用的两端动作：`[role, 'write', 字节]`、`[role, 'end']`（结束写半边）、
   // `[role, 'eof']`（读到 EOF）、`[role, 'destroy', 错误码或 null]`、`['cut', 错误码]`。
-  const net = { clock, nodes, log, cards, events: [], carries: new Map(), carryPage: 200, tunnels: [], active: new Set(), wire: null };
+  const net = { clock, nodes, log, cards, events: [], carries: new Map(), tunnels: [], active: new Set(), wire: null };
   // 注入了传输故障的边（两端名字排序后用 `\0` 连接）。
   const failedEdges = new Set(), pairKey = (a, b) => [a.name, b.name].sort().join('\0');
   const certActive = node => node.root !== null && clock.now() >= node.cert.from && clock.now() <= node.cert.until;
@@ -183,8 +185,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     if (kind === CARRY_KIND) {
       // 照宿主：新的在前，一页 `limit` 条，`cursor` 从上一页接着给。
       const all = [...net.carries.values()].filter(({ record, from }) => record.author === author && author === node.root && (from === node || (from.online && node.online))).map(({ record }) => record)
-        .sort((x, y) => y.version - x.version || (x.id < y.id ? -1 : 1)), start = Number(cursor ?? 0), size = Math.min(limit, net.carryPage), end = start + size;
-      node.carryReads.push(start);
+        .sort((x, y) => y.version - x.version || (x.id < y.id ? -1 : 1)), start = Number(cursor ?? 0), end = start + limit;
       return { records: structuredClone(all.slice(start, end)), truncated: end < all.length, ...(end < all.length ? { nextCursor: String(end) } : {}) };
     }
     if (kind === EVENT_KIND) return { records: net.events.filter(record => (!author || record.author === author) && (!id || record.id === id) && (record.author === node.root || record.audience?.includes(node.root))).map(record => structuredClone(record)), truncated: false };
@@ -410,7 +411,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const keys = { root: sameRoot ? sameRoot.keys.root : keypair(seed && `${seed}/root`), machine: keypair(seed && `${seed}/machine`) };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
-    const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, space: sameRoot?.space ?? name, friends: new Set(), shared: new Set(), carryReads: [], blocked: new Map(), listeners: new Set(),
+    const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, space: sameRoot?.space ?? name, friends: new Set(), shared: new Set(), blocked: new Map(), listeners: new Set(),
       signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [], publish: [] }, uploads: new Map(), holdCard, certified: true, online: true, handling: new Set(), told: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
@@ -589,4 +590,19 @@ export async function invite(from, to, group) {
   await until(async () => (await to.engine.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
   await to.engine.acceptInvite(group);
   await until(async () => (await from.engine.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
+}
+
+/** 绕过引擎取时，用指定时间签一条真实的群事件。 */
+export async function signGroupEvent(node, fields, version) {
+  const body = { v: 2, ...fields };
+  const id = eventId({ author: node.root, kind: GROUP_EVENT_KIND, version, body });
+  const { record } = await node.coda.call({ kind: ACCORD, id: 'local' }, 'sign', {
+    kind: GROUP_EVENT_KIND, id, body, version, expectAuthor: node.root,
+  });
+  return record;
+}
+
+export function pushGroupEvents(from, to, group, events) {
+  const suffix = `/${[`link:${to.name}`, SCOPE, GROUP_SYNC, to.syncRecordId].map(encodeURIComponent).join('/')}/streams/sync`;
+  return from.open({ suffix, body: JSON.stringify({ op: 'push', group, events }) });
 }
