@@ -10,7 +10,7 @@ const PAGE = 100, READ = 200;
 
 /** `invalid_input`（太大等）重试也没用，跳过；其余失败抛出，由调用方稍后再来。 */
 export function createCarry(coda) {
-  // carried：目录里已有的搬运记录 ID；cursors：群 → 日志里已处理到哪。
+  // carried：目录里已有的搬运记录 ID；cursors：群 → 日志里已处理到哪 `{ after, generation }`。
   const carried = new Set(), cursors = new Map();
   return {
     reset() { carried.clear(); cursors.clear(); },
@@ -48,7 +48,7 @@ export function createCarry(coda) {
     /** 把群 `group` 日志里目录还没有的事件写成搬运记录；`exportEvents` 见 group-store.mjs。 */
     async write(root, group, exportEvents, going) {
       for (;;) {
-        const page = await exportEvents(group, { after: cursors.get(group), limit: PAGE });
+        const page = await exportEvents(group, { ...cursors.get(group), limit: PAGE });
         for (const record of page.events) {
           if (carried.has(record.id)) continue;
           if (!going()) return;
@@ -59,7 +59,7 @@ export function createCarry(coda) {
           if (!going()) return;
           carried.add(record.id);
         }
-        if (page.nextCursor) cursors.set(group, page.nextCursor);
+        if (page.nextCursor) cursors.set(group, { after: page.nextCursor, generation: page.generation });
         if (!page.more) return;
       }
     },

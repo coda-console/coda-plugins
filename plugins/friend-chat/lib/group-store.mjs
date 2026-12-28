@@ -13,9 +13,10 @@
 //   写下了而 rename 失败或进程就此中断，标记留着，下次隔离沿用这一代（used 为假说明这一代还没写过事件、没发出过游标），不回退也不白涨。
 //   这一代第一次往日志追加事件前把 used 记为真。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读；groups() 把这样跳过的群报给调用方。
 //   隔离目录只在隔离时用到，平时载入不读。
-//   对外同步游标（pull / events 的数字串）第 g 代是 `g × 10¹² + logSeq`：别的代的游标（隔离前对端手里的、上一次重建的）从这一代日志的开头给，
-//   重复的由对端去重；这一代的照常分页。
-// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers }`。
+//   对外同步游标（pull / events 的数字串）始终是这一代日志的 logSeq，与 0.12.0 一样能被旧版当日志位置用；代次另作 `generation` 随页给出。
+//   调用方给了 `generation` 而不是这一代的（隔离前对端手里的、上一次重建的），游标作废、从这一代日志的开头给，重复的由对端去重；没给的按这一代算。
+// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 2, group, root, neighbors, peerCursors, peerGenerations, pendingInvites, pendingLeavePeers }`；
+//   peerGenerations 是各对端机器那份游标曾明确收到的代次（没有：对端是没报代次的旧版，或旧版改写 state.json 丢掉了它；见 group-sync.mjs）。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 // 加好友的私密状态另存 `<stateDir>/roots/<rootHash>/friend-add-secrets.json`（0600，临时文件 + chmod + rename 原子替换，不进事件日志与 state.json）：
@@ -35,12 +36,7 @@ const EVENTS = 'events.ndjson', STATE = 'state.json', REBUILD = '.rebuild.json',
 
 const eventRecord = parsed => (parsed && typeof parsed === 'object' && Number.isSafeInteger(parsed.receivedAt) && parsed.receivedAt >= 0 && parsed.record && typeof parsed.record === 'object' && !Array.isArray(parsed.record) ? parsed.record : null);
 const corrupt = (line, reason) => Object.assign(new Error(`events.ndjson 第 ${line} 行损坏：${reason}`), { unreplayable: true });
-// 一代同步游标的区间，也是普通日志序号的上界；代次要让这一代与下一代的游标都在安全整数内。
-const SPAN = 1e12, SYNC_CURSOR = /^[1-9]\d{0,15}$/;
-const usable = generation => Number.isSafeInteger(generation) && generation >= 0 && (generation + 2) * SPAN <= Number.MAX_SAFE_INTEGER;
-// 对外同步游标换成第 `generation` 代的本地 logSeq：别的代的从头给，格式不对的原样交给状态机报错。
-const localCursor = (after, generation) => (typeof after !== 'string' || !SYNC_CURSOR.test(after) ? after
-  : Math.floor(Number(after) / SPAN) === generation && Number(after) % SPAN ? String(Number(after) % SPAN) : undefined);
+const usable = generation => Number.isSafeInteger(generation) && generation >= 0 && generation < Number.MAX_SAFE_INTEGER;
 const readOrNull = async path => {
   try { return await readFile(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
 };
@@ -117,7 +113,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     let entry;
     try { entry = { ...await replay(group), mark }; } catch (e) {
       if (!e?.unreplayable) throw e;
-      entry = { state: createGroupState(group), size: 0, peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], isolated: true, mark: await isolate(digest(group), label, e) };
+      entry = { state: createGroupState(group), size: 0, peerCursors: {}, peerGenerations: {}, pendingInvites: {}, pendingLeavePeers: [], isolated: true, mark: await isolate(digest(group), label, e) };
     }
     loaded.set(group, entry);
     return entry;
@@ -144,12 +140,12 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     if (bytes && size < bytes.length) await truncate(path, size);
     const saved = JSON.parse((await readOrNull(join(dir, STATE))) ?? 'null');
     for (const record of saved?.neighbors ?? []) state.accept(record, signerOf(record));
-    return { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
+    return { state, size, peerCursors: saved?.peerCursors ?? {}, peerGenerations: saved?.peerGenerations ?? {}, pendingInvites: saved?.pendingInvites ?? {}, pendingLeavePeers: saved?.pendingLeavePeers ?? [] };
   }
 
   async function saveState(group, entry) {
     const target = join(dirOf(group), STATE), temporary = `${target}.${process.pid}.${++counter}.tmp`;
-    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites, pendingLeavePeers: entry.pendingLeavePeers };
+    const content = { v: 2, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, peerGenerations: entry.peerGenerations, pendingInvites: entry.pendingInvites, pendingLeavePeers: entry.pendingLeavePeers };
     try {
       await writeFile(temporary, `${JSON.stringify(content)}\n`, { mode: 0o600 });
       await rename(temporary, target);
@@ -353,11 +349,14 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
       return found;
     },
 
-    /** 对外同步页，见 createGroupState 的 exportEvents；`after` 与 `nextCursor` 是带重建代次的对外游标（见文件头）。 */
-    exportEvents: (group, { after, ...options } = {}) => serial(group, ({ state, mark: { generation } }) => {
-      const page = state.exportEvents({ ...options, after: localCursor(after, generation) });
-      return { ...page, nextCursor: page.nextCursor && String(generation * SPAN + Number(page.nextCursor)) };
-    }),
+    /** 对外同步页，见 createGroupState 的 exportEvents，另给这一代的 `generation`；给了别的代的 `generation` 就不管 `after`、从头给（见文件头）。 */
+    exportEvents: (group, { after, generation, ...options } = {}) => serial(group, ({ state, mark }) => ({
+      ...state.exportEvents({ ...options, after: generation === undefined || generation === mark.generation ? after : undefined }),
+      generation: mark.generation,
+    })),
+
+    /** 这个群照 groups() 的规矩该列出：载入后没被隔离（代次文件读不了等不能重放的错照常抛出）。 */
+    listed: group => serial(group, entry => !entry.isolated),
 
     /** 本机这个群的日志隔离重建过（或刚被隔离）：不能据它断定某条事件从没写过。 */
     rebuilt: group => serial(group, ({ mark }) => mark.generation > 0),
@@ -380,12 +379,16 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** 当前最后一条可见消息的排序游标，与 readTexts 共用可见性规则。 */
     head: (group, options) => serial(group, ({ state }) => state.head(options)),
 
-    /** state.json 里给同步用的 `{ peerCursors, pendingInvites, pendingLeavePeers }`（pendingLeavePeers：还没确认收到本人那次 leave 的 `[{ author, machine, leaveHash }]`）。 */
-    meta: group => serial(group, ({ peerCursors, pendingInvites, pendingLeavePeers }) => ({ peerCursors, pendingInvites, pendingLeavePeers })),
+    /**
+     * state.json 里给同步用的 `{ peerCursors, peerGenerations, pendingInvites, pendingLeavePeers }`（peerGenerations 见文件头；
+     * pendingLeavePeers：还没确认收到本人那次 leave 的 `[{ author, machine, leaveHash }]`）。
+     */
+    meta: group => serial(group, ({ peerCursors, peerGenerations, pendingInvites, pendingLeavePeers }) => ({ peerCursors, peerGenerations, pendingInvites, pendingLeavePeers })),
 
-    /** 替换 `peerCursors` / `pendingInvites` / `pendingLeavePeers`（给了哪个换哪个）并原子落盘。 */
-    setMeta: (group, { peerCursors, pendingInvites, pendingLeavePeers } = {}) => serial(group, async entry => {
+    /** 替换 `peerCursors` / `peerGenerations` / `pendingInvites` / `pendingLeavePeers`（给了哪个换哪个）并原子落盘。 */
+    setMeta: (group, { peerCursors, peerGenerations, pendingInvites, pendingLeavePeers } = {}) => serial(group, async entry => {
       if (peerCursors !== undefined) entry.peerCursors = peerCursors;
+      if (peerGenerations !== undefined) entry.peerGenerations = peerGenerations;
       if (pendingInvites !== undefined) entry.pendingInvites = pendingInvites;
       if (pendingLeavePeers !== undefined) entry.pendingLeavePeers = pendingLeavePeers;
       await persist(group, entry, [], true);

@@ -36,7 +36,7 @@ test('重启恢复：重放 events.ndjson 与 state.json 后消息游标、成�
   const before = await snapshot(store);
   assert.equal(before.info.title, '新名');
   assert.deepEqual(before.info.neighbors.map(one => one.author), [KB]);
-  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
+  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, peerGenerations: {}, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
   const reopened = createGroupStore(stateDir, SELF);
   assert.deepEqual(await snapshot(reopened), before);
   // 重启后接着收：消息按签名排序，已有的不重复。
@@ -147,7 +147,7 @@ test('重放遇到完整的损坏行：整目录原样移进隔离处、不再�
       assert.match(String(silent.mock.calls.at(-1).arguments[0]), /第 2 行损坏/);
       await assert.rejects(stat(groupDir(stateDir)), { code: 'ENOENT' });
       assert.deepEqual([(await store.info(GROUP)).size, (await store.info(GROUP)).members], [0, []]);
-      assert.deepEqual(await store.meta(other), { peerCursors: { [KB]: '1' }, pendingInvites: {}, pendingLeavePeers: [] });
+      assert.deepEqual(await store.meta(other), { peerCursors: { [KB]: '1' }, peerGenerations: {}, pendingInvites: {}, pendingLeavePeers: [] });
     }
     assert.equal((await fsp.readdir(isolated)).length, 5, '每次隔离各占一个目录，不覆盖以前的');
     // 补齐后落在干净的原群路径，重启照常列出。
@@ -199,7 +199,7 @@ test('隔离 rename 失败：原文件不动，该群报损坏、不列出，别
   assert.equal((await fsp.readdir(isolated)).length, 1);
 });
 
-test('隔离重建换一代同步游标：坏文件只剩一条 text，旧代游标从重建日志开头给，当代多页前进；再次重建、隔离副本移走后重启都不把旧位置当新位置', async () => {
+test('隔离重建换一代同步游标：坏文件只剩一条 text，旧代游标从重建日志开头给，当代多页前进、游标仍是日志位置；再次重建、隔离副本移走后重启都不把旧位置当新位置', async () => {
   const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson');
   const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated'), other = `grp:${'e'.repeat(32)}`;
   await createGroupStore(stateDir, SELF).setMeta(other, {});
@@ -209,12 +209,13 @@ test('隔离重建换一代同步游标：坏文件只剩一条 text，旧代游
     await mkdir(groupDir(stateDir), { recursive: true });
     await fsp.writeFile(path, `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`);
   };
-  const pages = async (store, after) => {
+  // 对端持游标 `after`（属第 `generation` 代）分页，每页带上一页的代次。
+  const pages = async (store, after, generation) => {
     const seen = [];
-    for (let cursor = after, page; ; cursor = page.nextCursor) {
-      page = await store.exportEvents(GROUP, { after: cursor, limit: 2 });
+    for (let cursor = after, page; ; cursor = page.nextCursor, generation = page.generation) {
+      page = await store.exportEvents(GROUP, { after: cursor, generation, limit: 2 });
       seen.push(...page.events);
-      if (!page.more) return { seen, last: page.nextCursor };
+      if (!page.more) return { seen, last: page.nextCursor, generation: page.generation };
     }
   };
   try {
@@ -227,23 +228,24 @@ test('隔离重建换一代同步游标：坏文件只剩一条 text，旧代游
     await store.ingest(GROUP, items(records.slice(0, 3)));
     let first;
     for (const one of [store, createGroupStore(stateDir, SELF)]) {
-      for (const cursor of [undefined, '1', '6', old, '999999']) assert.deepEqual((await pages(one, cursor)).seen, records.slice(0, 3), `旧游标 ${cursor}`);
-      const { last } = await pages(one);
+      for (const cursor of [undefined, '1', '6', old, '999999']) assert.deepEqual((await pages(one, cursor, 0)).seen, records.slice(0, 3), `旧游标 ${cursor}`);
+      const { last, generation } = await pages(one);
       first ??= last;
       assert.equal(last, first, '重启后同一代');
-      assert.ok(Number(last) > 1e12, '重建日志的游标不和普通日志序号重叠');
-      assert.deepEqual((await one.exportEvents(GROUP, { after: last })).events, []);
+      assert.equal(last, '3', '游标仍是重建日志的位置');
+      assert.equal(generation, 1, '代次另给');
+      assert.deepEqual((await one.exportEvents(GROUP, { after: last, generation: 1 })).events, []);
     }
     // 隔离副本移走、再重启：代次不靠它们。
     await rm(isolated, { recursive: true });
-    assert.equal((await pages(createGroupStore(stateDir, SELF), first)).seen.length, 0);
+    assert.equal((await pages(createGroupStore(stateDir, SELF), first, 1)).seen.length, 0);
     // 再次重建：上一代的游标也从头给。
     await breakLog();
     const again = createGroupStore(stateDir, SELF);
     assert.equal((await again.info(GROUP)).size, 0);
     await again.ingest(GROUP, items(records.slice(0, 2)));
-    for (const cursor of [first, old]) assert.deepEqual((await pages(again, cursor)).seen, records.slice(0, 2));
-    assert.ok(Number((await pages(again)).last) > Number(first));
+    for (const [cursor, generation] of [[first, 1], [old, 0]]) assert.deepEqual((await pages(again, cursor, generation)).seen, records.slice(0, 2));
+    assert.equal((await pages(again)).generation, 2);
     // 代次认不出：只扣住这一群，不隔离、不改，别的群照常。
     const marker = markPath(stateDir), skipped = new Set();
     await fsp.writeFile(marker, '{oops');
@@ -318,8 +320,8 @@ test('隔离 rename 刚完成进程就中断：重启后照样是新一代，旧
     await restarted.ingest(GROUP, items(records.slice(3, 6)));
     for (const one of [restarted, createGroupStore(stateDir, SELF)]) {
       const seen = [];
-      for (let cursor = '6', page; ; cursor = page.nextCursor) {
-        page = await one.exportEvents(GROUP, { after: cursor, limit: 2 });
+      for (let cursor = '6', generation = 0, page; ; cursor = page.nextCursor, generation = page.generation) {
+        page = await one.exportEvents(GROUP, { after: cursor, generation, limit: 2 });
         seen.push(...page.events);
         if (!page.more) break;
       }

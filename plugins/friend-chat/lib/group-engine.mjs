@@ -222,11 +222,11 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   async function allEvents(group, from = store) {
     const all = [];
-    for (let after; ;) {
-      const page = await from.exportEvents(group, { after, limit: PAGE });
+    for (let after, generation; ;) {
+      const page = await from.exportEvents(group, { after, generation, limit: PAGE });
       all.push(...page.events);
       if (!page.more || !page.nextCursor) return all;
-      after = page.nextCursor;
+      ({ nextCursor: after, generation } = page);
     }
   }
 
@@ -360,22 +360,25 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     retryLater();
   }
 
-  // 账本 `from` 里本人 `owner` 入过、还没登记的群补登记：找回没送出的邀请，再登记（会话、对齐随之）。
+  // 登记账本 `from` 里的群：找回没送出的邀请，再登记（会话、对齐、待处理邀请随之）。
   // 读完后提交前核对仍是同一份账本、引擎没停、仍没登记；读不了就抛出。
-  async function enlist(from, owner, group) {
-    if (known.has(group) || !await from.entered(group, owner)) return;
+  async function register(from, owner, group) {
     const invites = new Map();
     await recoverInvites(from, owner, group, invites);
     if (from !== store || stopped || known.has(group)) return;
     for (const [hash, one] of invites) undelivered.set(hash, one);
     changed(group);
   }
+  // 搬运来的群：本人入过、还没登记的才补登记。
+  async function enlist(from, owner, group) {
+    if (!known.has(group) && await from.entered(group, owner)) await register(from, owner, group);
+  }
 
-  // 启动时没登记的 held 群再读一次：读通了就不再等、交给 enlist；还读不了的 60 秒后再试。
+  // 启动时没登记的 held 群再读一次：读通了就不再等，照启动枚举的规矩（没隔离就登记，不论本人入没入过，只有待处理邀请的也算）登记；还读不了的 60 秒后再试。
   async function revisit() {
     const from = store, owner = root, waiting = held;
     for (const group of [...waiting]) {
-      try { await enlist(from, owner, group); } catch { continue; }
+      try { if (!known.has(group) && await from.listed(group)) await register(from, owner, group); } catch { continue; }
       if (from !== store || stopped) return;
       waiting.delete(group);
     }
@@ -566,7 +569,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     standing: (info, peer) => ({ self: isMember(info, root), peer: isMember(info, peer.author) }),
     canFollow: (info, peer) => isMember(info, root) && isMember(info, peer.author) && !blockedPeer(peer)
       && carriers(view).some(one => one.author === peer.author && one.machine === peer.machine),
-    page: (group, after, limit) => store.exportEvents(group, { after, limit, blocked: view.blocked }),
+    page: (group, after, limit, generation) => store.exportEvents(group, { after, generation, limit, blocked: view.blocked }),
     visibleNeighbors,
     receive,
     admitInvite,

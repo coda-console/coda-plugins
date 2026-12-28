@@ -10,6 +10,7 @@ import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.m
 import { RETRY_MAX } from '../../../plugins/friend-chat/lib/group-sync.mjs';
 import { ACCORD, groupNetwork, invite, keypair, until, signGroupEvent } from './group-network-host.mjs';
 import { over } from './interaction-fixtures.mjs';
+import { oldModules } from './old-modules.mjs';
 
 const names = async (node, group) => (await node.engine.getGroup(group)).members.map(one => one.author).sort();
 const keyOf = (node, group) => `${node.root}:${group}`;
@@ -291,12 +292,114 @@ test('隔离重建后离线群友的旧同步游标不落进新日志：Bob 持�
   let seen = [];
   await until(async () => { await net.clock.advance(RETRY_MAX); seen = await bob.texts(group); return all.every(text => seen.includes(text)); }, 'Bob 收齐重建前后的消息');
   // 长读接着前进：Bob 的游标走到新日志末尾，之后的新消息照常送到。
-  const tail = async () => (await ledger(mini).exportEvents(group, { after: '6', limit: 100 })).nextCursor;
+  const tail = async () => (await ledger(mini).exportEvents(group, { limit: 100 })).nextCursor;
   await until(async () => await cursorOnMini() === await tail(), 'Bob 的游标前进到新日志末尾');
+  assert.equal((await ledger(bob).meta(group)).peerGenerations[mini.machine], 1);
   await mini.engine.sendText(group, '追加');
   await until(async () => (await bob.texts(group)).includes('追加'), 'Bob 经长读收到追加');
   await until(async () => await cursorOnMini() === await tail(), 'Bob 的游标再前进');
   assert.deepEqual((await ledger(mini).exportEvents(group, { after: await cursorOnMini() })).events, []);
+});
+
+test('Bob 同步过重建群后离线、mini 退回 0.12.0 再发：Bob 重连按 0.12.0 的分页补齐，长读接着前进；mini 再升回来照常', async t => {
+  const { net, air, mini, bob } = await people(t), { group } = await mini.engine.createGroup({ title: '回退' }), current = mini.lib;
+  const old = await oldModules('0.12.0');
+  await invite(mini, bob, group);
+  for (const text of ['b1', 'b2']) await bob.engine.sendText(group, text);
+  await until(async () => (await mini.texts(group)).includes('b2'), 'mini 收到 Bob 的消息');
+  await air.stop();
+  net.offline(air);
+  // mini 的日志坏到只剩最后一条 text，从搬运重建成新一代。
+  await mini.stop();
+  const path = join(groupDir(mini, group), 'events.ndjson'), lines = (await readFile(path, 'utf8')).trim().split('\n');
+  await fsp.writeFile(path, `${lines.at(-1)}\n`);
+  t.mock.method(console, 'error', () => {});
+  await mini.start();
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group) && (await mini.engine.getGroup(group)).size === lines.length, 'mini 从搬运重建');
+  assert.equal(await ledger(mini).rebuilt(group), true);
+  const cursorOnMini = async () => (await ledger(bob).meta(group)).peerCursors[mini.machine];
+  const tail = async () => (await ledger(mini).exportEvents(group, { limit: 100 })).nextCursor;
+  const generationOnMini = async () => (await ledger(bob).meta(group)).peerGenerations[mini.machine];
+  const logLines = async () => String((await readFile(path, 'utf8')).trim().split('\n').length);
+  await mini.engine.sendText(group, '重建后');
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('重建后') && await cursorOnMini() === await tail(); }, 'Bob 同步到重建日志末尾');
+  assert.equal(await cursorOnMini(), await logLines(), 'Bob 存的游标是旧版能用的日志位置');
+  assert.equal(await generationOnMini(), 1, '代次另存');
+  await mini.settled();
+
+  // Bob 离线期间 mini 退回 0.12.0 并发消息；此后 Bob 拒收 mini 的 push，只能靠他自己按游标 pull 与长读。
+  net.offline(bob);
+  bob.gate = sent => (sent.from === mini.name && sent.stream === 'sync' && sent.body?.op === 'push' ? new Response(null, { status: 503 }) : undefined);
+  await mini.stop();
+  mini.lib = old;
+  await mini.start();
+  await mini.settled();
+  await mini.engine.sendText(group, '回退后');
+  net.online(bob);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('回退后'); }, 'Bob 重连补齐 0.12.0 发的消息');
+  await until(async () => await cursorOnMini() === await tail(), 'Bob 的游标前进到 0.12.0 日志末尾');
+  await mini.engine.sendText(group, '回退后再发');
+  await until(async () => (await bob.texts(group)).includes('回退后再发') && await cursorOnMini() === await tail(), 'Bob 的游标再前进');
+  assert.equal(await cursorOnMini(), await logLines());
+  assert.equal(await generationOnMini(), undefined, '0.12.0 不报代次，不记成第 0 代');
+
+  // 再升回本版：仍是重建那一代，Bob 离线期间发的照样补齐。
+  net.offline(bob);
+  await mini.stop();
+  mini.lib = current;
+  await mini.start();
+  await mini.settled();
+  await mini.engine.sendText(group, '升回后');
+  net.online(bob);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('升回后'); }, 'Bob 重连补齐升回后的消息');
+  await until(async () => await cursorOnMini() === await tail(), 'Bob 的游标前进到末尾');
+  assert.equal(await generationOnMini(), 1, '升回后按代次重新补过');
+  assert.deepEqual((await bob.texts(group)).toSorted(), ['b1', 'b2', '升回后', '回退后', '回退后再发', '重建后'].toSorted());
+});
+
+test('Bob 持第 1 代位置 6 离线，mini 再次重建成三条资格事件后退回 0.12.0 发第 4 条：回显的 6 不当真，Bob 从头补齐、长读接着前进', async t => {
+  const { net, air, mini, bob } = await people(t), { group } = await mini.engine.createGroup({ title: '再重建' });
+  const old = await oldModules('0.12.0');
+  await invite(mini, bob, group);
+  for (const text of ['b1', 'b2']) await bob.engine.sendText(group, text);
+  await until(async () => (await mini.texts(group)).includes('b2'), 'mini 收到 Bob 的消息');
+  await air.stop();
+  net.offline(air);
+  t.mock.method(console, 'error', () => {});
+  const path = join(groupDir(mini, group), 'events.ndjson'), readLines = async () => (await readFile(path, 'utf8')).trim().split('\n');
+  // 日志坏到只剩最后一条 text，mini 从搬运重建。
+  const rebuild = async () => {
+    await mini.stop();
+    await fsp.writeFile(path, `${(await readLines()).at(-1)}\n`);
+    await mini.start();
+    await until(async () => (await mini.engine.listGroups()).some(one => one.group === group), 'mini 从搬运重建');
+  };
+  const meta = async () => (await ledger(bob).meta(group)), tail = async () => String((await readLines()).length);
+  await rebuild();
+  await mini.engine.sendText(group, '重建后');
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('重建后') && (await meta()).peerCursors[mini.machine] === await tail(); }, 'Bob 同步到第 1 代末尾');
+  assert.deepEqual([(await meta()).peerCursors[mini.machine], (await meta()).peerGenerations[mini.machine]], ['6', 1], 'Bob 持第 1 代位置 6');
+  await mini.settled();
+
+  // Bob 离线、拒收 mini 的 push；三条 text 的搬运记录不在了，mini 再次重建只剩三条资格事件。
+  net.offline(bob);
+  bob.gate = sent => (sent.from === mini.name && sent.stream === 'sync' && sent.body?.op === 'push' ? new Response(null, { status: 503 }) : undefined);
+  for (const line of (await readLines()).slice(3)) net.carries.delete(`${mini.root}\n${JSON.parse(line).record.id}`);
+  await rebuild();
+  await until(async () => (await mini.engine.getGroup(group)).size === 3, 'mini 第 2 代只有三条资格事件');
+  await mini.stop();
+  mini.lib = old;
+  await mini.start();
+  await mini.settled();
+  await mini.engine.sendText(group, '第 4 条');
+  assert.equal(await tail(), '4');
+
+  net.online(bob);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('第 4 条'); }, 'Bob 重连从头补齐第 4 条');
+  await until(async () => (await meta()).peerCursors[mini.machine] === await tail(), 'Bob 存下 0.12.0 日志里的真实位置');
+  assert.equal(Object.hasOwn((await meta()).peerGenerations, mini.machine), false, '0.12.0 没报代次，不记成第 0 代');
+  await mini.engine.sendText(group, '长读');
+  await until(async () => (await bob.texts(group)).includes('长读') && (await meta()).peerCursors[mini.machine] === await tail(), 'Bob 经长读收到并前进');
 });
 
 test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群原件不动、不投影', async t => {
@@ -354,7 +457,7 @@ test('只有一群的代次文件读不了（EACCES）：那群这一轮不可�
   await mini.start();
   await mini.settled();
   assert.deepEqual((await mini.engine.listGroups()).map(one => one.group).sort(), [healthy, other].sort());
-  assert.ok(Number((await ledger(mini).exportEvents(other, { limit: 100 })).nextCursor) > 1e12, '仍是第 1 代，不落回第 0 代');
+  assert.equal((await ledger(mini).exportEvents(other, { limit: 100 })).generation, 1, '仍是第 1 代，不落回第 0 代');
 });
 
 test('本地群只因代次文件读不了没登记、搬运目录为空：同一进程恢复读权限，不重启、没有新消息也重新登记群与会话并恢复同步，健康群与单聊照常', async t => {
@@ -406,6 +509,47 @@ test('本地群只因代次文件读不了没登记、搬运目录为空：同�
   await chat.say(mini, 'mini 单聊', bob);
   await mini.engine.sendText(healthy, '恢复后照常发');
   await until(async () => (await bob.texts(healthy)).includes('恢复后照常发'), 'bob 收到');
+});
+
+test('只有待处理邀请、本人从没入过群的群因代次文件读不了没登记：同一进程恢复读权限，不重启、不重投、不靠搬运，原邀请重新列出并能同意', async t => {
+  const net = groupNetwork(t), mini = await net.node('mini'), bob = await net.node('bob');
+  net.befriend(mini, bob);
+  const { group } = await mini.engine.createGroup({ title: '待办' });
+  await mini.engine.inviteFriend(group, mini.friend(bob));
+  await until(async () => (await bob.engine.listPendingInvites()).some(one => one.group === group), 'bob 收到邀请');
+  await mini.settled();
+  const pending = await bob.engine.listPendingInvites(), base = join(bob.dir, 'roots', digest(bob.root), 'groups-v2');
+  assert.equal(await ledger(bob).entered(group, bob.root), false, 'bob 从没入过群');
+  // 邀请人离线：这期间不会有重投。
+  net.offline(mini);
+  await bob.stop();
+  const marker = generationFile(bob, group);
+  await fsp.writeFile(marker, `${JSON.stringify({ v: 1, generation: 1, used: true })}\n`, { mode: 0o600 });
+  // 只对这个代次文件注入 EACCES，恢复时撤销；顺带数群目录被枚举了几次。
+  const realRead = fsp.readFile, realList = fsp.readdir;
+  let denied = true, scans = 0;
+  const reads = t.mock.method(fsp, 'readFile', async (file, ...rest) => {
+    if (denied && String(file) === marker) throw Object.assign(new Error('没有权限'), { code: 'EACCES' });
+    return realRead(file, ...rest);
+  });
+  const lists = t.mock.method(fsp, 'readdir', async (path, ...rest) => { if (String(path) === base) scans++; return realList(path, ...rest); });
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); lists.mock.restore(); syncBuiltinESMExports(); });
+  t.mock.method(console, 'error', () => {});
+  await bob.start();
+  await bob.settled();
+  assert.deepEqual(await bob.engine.listPendingInvites(), [], '扣住时不列');
+
+  const scanned = scans;
+  denied = false;
+  await net.clock.advance(RETRY_MAX);
+  await until(async () => (await bob.engine.listPendingInvites()).length > 0, 'bob 重新列出原邀请');
+  assert.deepEqual(await bob.engine.listPendingInvites(), pending, '同一封邀请、同一邀请人');
+  assert.equal(scans, scanned, '没有重新枚举群目录');
+  assert.deepEqual((await bob.coda.query({ kind: ACCORD, id: 'local' }, 'records', { kind: CARRY_KIND, author: bob.root })).records, [], '不靠搬运');
+  net.online(mini);
+  await bob.engine.acceptInvite(group);
+  await until(async () => (await mini.engine.getGroup(group)).members.some(member => member.author === bob.root), 'mini 看到 bob 入群');
 });
 
 test('启动枚举之后旧进程才把群写进同一账本、搬运原件全是已有的：不重启、没有新入账也登记该群并发布会话，健康群照常', async t => {
