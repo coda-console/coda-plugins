@@ -35,7 +35,7 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 ## 封装会话（`CODA_AGENT_POLICY=packaged`）
 
-1.26.5 起，封装会话和明确未提供 `workspace` 的隔离会话在 SDK 禁用斜杠命令的同时，也不再向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的借用会话保持原行为。
+1.26.5 起，封装会话和明确未提供 `workspace` 的隔离会话不向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的隔离会话只有 `/compact` 一条命令，见「[隔离借用的压缩](#隔离借用的压缩)」。
 
 宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
 
@@ -79,7 +79,13 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
 
-隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
+### 隔离借用的压缩
+
+1.39.0 起，隔离借用（内置 MCP 和 Nocturne）与普通会话一样，能在缓存过期前压缩上下文：`initialize` 宣告 `compact`，Coda 用 `_coda/session/compact` 请它压缩。何时压缩由项目机上的生命周期流程判断，开关是项目机的 `claude.idleCompaction`，出借机的设置不参与。压缩用出借方的额度，不计入任何一轮的用量。旧的好友流入口和封装会话不能压缩。
+
+- 压缩和普通输入排在同一个队里：CLI 不在、登录变了或运行快到时限，先换一个 CLI 再压；压缩期间来的消息等它结束再交给 CLI。
+- 停止会话会停掉压缩。CLI 在压缩途中退出时，压缩按失败答复，会话不结束，排着的消息交给新的 CLI。
+- `/compact` 要 Claude Code 开着命令，所以隔离借用不带 `--disable-slash-commands`。其他命令仍不执行：以 `/` 开头的输入和插话（带 `workspace` 的会话里 `/compact` 除外）都标上 `client_composed`，Claude Code 把它们原样交给模型。发布的命令表也只有 `compact`。Skill 工具不在工具清单里，仍不可用。
 
 ## 出借隔离方式
 

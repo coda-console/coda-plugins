@@ -693,11 +693,22 @@ async function working(t, calls) {
     request: async (method, params) => { cards.push(params); return { outcome: { outcome: 'selected', optionId: 'allow-once' } }; },
   };
   const { sessionId } = await session.open({ cwd: directory, ...opening });
-  return { project, root, layout, session, modes, cards, results: () => results(endpoint.requests), turn: async text => {
+  return { project, root, layout, session, release, modes, cards, results: () => results(endpoint.requests), turn: async text => {
     assert.equal((await say(session, sessionId, text)).stopReason, 'end_turn');
   } };
 }
 const bash = command => ['Bash', { command, description: 'x' }];
+
+test('a session in Nocturne compacts as Coda asks, in the run it has, and goes on', { timeout: 120_000 }, async t => {
+  const { session, turn, release } = await working(t, []);
+  await turn('hello');
+  const { sessionId } = session;
+  while (session.sessionState({ sessionId }).execution !== 'idle') await new Promise(resolve => setTimeout(resolve, 10));
+  const { compacted, reason } = await session.compact({ sessionId });
+  assert.equal(compacted, true, reason);
+  await turn('goes on');
+  assert.equal((await release.runs()).length, 1);
+});
 
 test('Claude Code\'s own Bash in Nocturne: each command one start on the project machine, whole, without the guest\'s cwd file or a snapshot', { timeout: 120_000 }, async t => {
   const commands = ['printf %s "$BASH_EXECUTION_STRING"', 'exit 0', 'printf out; exit 7', `printf '%s|' "a  b" 'c"d' "e'f" '$x'`, 'printf one\nprintf two', "printf 'b\\na\\n' | sort",

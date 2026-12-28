@@ -17,8 +17,8 @@ const gone = child => assert.throws(() => process.kill(child.pid, 0), { code: 'E
 const messages = text => ({ prompt: [{ type: 'text', text }] });
 
 // An isolated session whose every query has a process of its own, slow to exit; `login`: the lender's own login as it is now;
-// `now`: its clock.
-async function isolatedSession(t, { login, now } = {}) {
+// `now`: its clock; `offered`: the MCP names the borrower offers, null for a borrower that names none.
+async function isolatedSession(t, { login, now, offered = ['coda'] } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-session-'));
   const fixture = fixtureSdk(), launches = [], notifications = [], ends = [];
   const c = { directory, launches, notifications, ends, holdStart: null };
@@ -41,7 +41,7 @@ async function isolatedSession(t, { login, now } = {}) {
     borrowed: { directory, login, server: { type: 'http', url: 'http://127.0.0.1:9/token' }, isolated: { signal: new AbortController().signal } } });
   t.after(async () => { await c.session.close(); await rm(directory, { force: true, recursive: true }); });
   c.session.client = { notify: async (method, params) => notifications.push({ method, params }) };
-  c.sessionId = (await c.session.open({ cwd: '/project', _meta: { coda: { friendMcpNames: ['coda'] } } })).sessionId;
+  c.sessionId = (await c.session.open({ cwd: '/project', ...(offered && { _meta: { coda: { friendMcpNames: offered } } }) })).sessionId;
   c.turn = text => c.session.prompt(messages(text));
   return c;
 }
@@ -67,7 +67,6 @@ test('an isolated session keeps one CLI from turn to turn, as it is set now, unt
 
   assert.equal((await turn('one')).stopReason, 'end_turn');
   await until(t, () => session.sessionState({ sessionId }).execution === 'idle');
-  assert.match(session.compact({ sessionId }).reason, /无法使用 \/compact/);
   await assert.rejects(session.configure('mode', 'default'), { code: -32602 });
   await session.configure('model', 'fixture-model-v1[1m]');
   await session.configure('effort', 'high');
@@ -130,7 +129,6 @@ test('an isolated CLI that exits at rest is replaced for the next input, going o
   await exits(first);
   assert.deepEqual(ends, []);
   session.cancel({ sessionId });
-  assert.match(session.compact({ sessionId }).reason, /无法使用 \/compact/);
   assert.equal(session.sessionState({ sessionId }).execution, 'idle');
   await assert.rejects(session.configure('mode', 'default'), { code: -32602 });
   await session.configure('mode', 'dontAsk');
@@ -406,4 +404,135 @@ test('an isolated SDK that ends in a turn ends the ACP session', { timeout: 5000
   await ended.promise;
   await rejected;
   assert.equal(session.phase, 'ended');
+});
+
+const told = (notifications, kind) => notifications.map(({ params }) => params.update).filter(update => update?.sessionUpdate === kind);
+const given = query => query.received.map(m => m.message.content);
+
+test('asked by Coda, an isolated session compacts in the CLI it has, what is given meanwhile coming after', { timeout: 5000 }, async t => {
+  const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
+  const [{ query }] = launches;
+  await turn('one');
+  assert.deepEqual(await session.compact({ sessionId }), { compacted: true, before: 180000, after: 9000 });
+  assert.deepEqual(told(notifications, 'compaction_update').map(update => update.status), ['in_progress', 'completed']);
+  assert.ok(told(notifications, 'usage_update').at(-1)._meta.coda.compactedAt);
+
+  query.compactHeld = true;
+  const held = session.compact({ sessionId });
+  await until(t, () => told(notifications, 'compaction_update').length === 3);
+  assert.equal(session.sessionState({ sessionId }).execution, 'running');
+  assert.deepEqual(session.compact({ sessionId }), { compacted: false, reason: '会话正在进行一轮' });
+  assert.deepEqual(session.steer(messages('into it')), { outcome: 'promptRequired', reason: 'noRunningTurn' });
+  const after = turn('after');
+  await delay(20);
+  assert.deepEqual(given(query), ['one', '/compact', '/compact'], 'the prompt waits in Coda\'s adapter, not in the CLI');
+  query.compactHeld = false;
+  assert.equal((await held).compacted, true);
+  assert.equal((await after).stopReason, 'end_turn');
+  assert.deepEqual(given(query), ['one', '/compact', '/compact', 'after']);
+  assert.deepEqual(told(notifications, 'agent_message_chunk').map(update => update.content.text), ['one', 'after']);
+
+  const active = turn('manual');
+  await until(t, () => given(query).at(-1) === 'manual');
+  assert.deepEqual(session.compact({ sessionId }), { compacted: false, reason: '会话正在进行一轮' });
+  query.emit({ type: 'result', subtype: 'success', stop_reason: 'end_turn', user_message_uuids: [query.inputId] });
+  await active;
+  assert.equal(launches.length, 1);
+  assert.deepEqual(ends, []);
+});
+
+test('an isolated session with no CLI, or one the lender signed out of, compacts in another, going on from its history', { timeout: 5000 }, async t => {
+  let login = 'one';
+  const c = await isolatedSession(t, { login: async () => login });
+  const { session, sessionId, launches, turn, ends } = c;
+  await turn('one');
+  launches[0].query.close();
+  await until(t, () => session.phase === 'sleeping');
+  assert.equal((await session.compact({ sessionId })).compacted, true);
+  assert.equal(launches[1].query.options.resume, sessionId);
+  assert.deepEqual(given(launches[1].query), ['/compact']);
+  await until(t, () => session.sessionState({ sessionId }).execution === 'idle');
+  login = 'two';
+  assert.equal((await session.compact({ sessionId })).compacted, true);
+  assert.equal(launches.length, 3);
+
+  // Stopped as another CLI starts for it: it is not compacted, and the session goes on.
+  launches[2].query.close();
+  await until(t, () => session.phase === 'sleeping');
+  c.holdStart = Promise.withResolvers();
+  const stopped = session.compact({ sessionId });
+  await until(t, () => launches.length === 4);
+  session.cancel({ sessionId });
+  assert.deepEqual(await stopped, { compacted: false, reason: '压缩被取消' });
+  await until(t, () => session.phase === 'sleeping');
+  c.holdStart = null;
+  assert.equal((await turn('after')).stopReason, 'end_turn');
+  assert.deepEqual(ends, []);
+});
+
+test('an isolated session\'s compaction that is stopped, or whose CLI exits, is answered so and leaves the session going; closing answers it too', { timeout: 5000 }, async t => {
+  const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
+  const states = () => told(notifications, 'compaction_update').map(update => update.status);
+  const start = query => { query.compactHeld = true; const count = states().length, answer = session.compact({ sessionId }); return { answer, begun: until(t, () => states().length === count + 1) }; };
+  await turn('one');
+  const stopped = start(launches[0].query);
+  await stopped.begun;
+  const waiting = turn('never sent');
+  session.cancel({ sessionId });
+  assert.deepEqual(await waiting, { stopReason: 'cancelled' });
+  assert.deepEqual(await stopped.answer, { compacted: false, reason: '压缩被停止' });
+  assert.equal((await turn('two')).stopReason, 'end_turn');
+  assert.equal(launches.length, 1);
+
+  const cut = start(launches[0].query);
+  await cut.begun;
+  const behind = turn('three');
+  launches[0].query.close();
+  assert.deepEqual(await cut.answer, { compacted: false, reason: '压缩时 Claude 进程退出' });
+  assert.equal(states().at(-1), 'failed', 'its card does not go on');
+  assert.equal((await behind).stopReason, 'end_turn', 'what waited behind it is given to another CLI');
+  assert.deepEqual([launches.length, launches[1].query.options.resume], [2, sessionId]);
+  assert.deepEqual(ends, []);
+
+  const closed = start(launches[1].query);
+  await closed.begun;
+  const refused = assert.rejects(turn('four'), error => error.data._meta.coda.failure.input === 'not_accepted');
+  await session.close();
+  assert.equal((await closed.answer).compacted, false);
+  await refused;
+  gone(launches[1].child);
+});
+
+for (const workspace of [true, false]) test(`an isolated session ${workspace ? 'takes no command but /compact' : 'with no workspace takes no command'}: any other goes to the model as it was written`, { timeout: 5000 }, async t => {
+  const { session, launches, turn } = await isolatedSession(t, workspace ? { offered: null } : {});
+  const [{ query }] = launches;
+  assert.equal('disable-slash-commands' in query.options.extraArgs, false);
+  assert.deepEqual(query.options.tools, []);
+  const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' };
+  const cases = [['plain', false], ['/compact', !workspace], ['/compact keep the plan', !workspace], ['/context', true], [' \n/model opus', true], ['/compactor', true], ['/mcp__coda__x', true], ['/usr/bin/env is a path', true]];
+  for (const [text, marked] of cases) {
+    await turn(text);
+    assert.equal(query.received.at(-1).client_composed, marked ? true : undefined, text);
+    assert.equal(query.received.at(-1).message.content, text);
+  }
+  await session.prompt({ prompt: [image, { type: 'text', text: '/context' }] });
+  assert.equal(query.received.at(-1).client_composed, true);
+  await session.prompt({ prompt: [image, { type: 'text', text: 'look' }] });
+  assert.equal(query.received.at(-1).client_composed, undefined);
+  const active = turn('manual');
+  await until(t, () => query.received.at(-1).message.content === 'manual');
+  assert.deepEqual(session.steer(messages('/context')), { outcome: 'injected' });
+  await until(t, () => query.received.at(-1).message.content === '/context');
+  assert.deepEqual([query.received.at(-1).client_composed, query.received.at(-1).priority], [true, 'next']);
+  const stopped = session.close();
+  await assert.rejects(active, /会话已结束/);
+  await stopped;
+});
+
+test('an isolated session lists no command but /compact', { timeout: 5000 }, async t => {
+  const { launches, turn, notifications } = await isolatedSession(t, { offered: null });
+  const [{ query }] = launches;
+  query.system('commands_changed', { commands: [{ name: 'compact', description: 'Compact' }, { name: 'model', description: 'Model' }, { name: 'init', description: 'Init' }] });
+  await turn('one');
+  assert.deepEqual(told(notifications, 'available_commands_update').at(-1).availableCommands, [{ name: 'compact', description: 'Compact' }]);
 });
