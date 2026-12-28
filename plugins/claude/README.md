@@ -65,7 +65,7 @@ Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP �
 没有轮次和后台工作时，下列情况会换一个 CLI。新进程用原生历史恢复，沿用会话指令、MCP 定义、模型、强度、审批模式和主控的本会话审批：
 
 - CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话。
-- 出借机的原生登录变了，包括续期、更换和登出。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。
+- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#资源页额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。
 - Linux 上的 Nocturne 运行已超过 1 小时。运行器给一次运行 4 小时，到时不管是否在用都会停掉，提前换过之后，一轮至少还有 3 小时。Mac 和内置 MCP 不因此换。
 - 必选 MCP 服务没连上，见上一节。
 
@@ -273,7 +273,7 @@ SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，
 这些错误都标 `session_ended`（原生会话或进程已结束，不是上游服务的问题，Coda 不按服务故障重试）。`input` 只写插件能确定的：正在跑的那一轮的输入是 `accepted`，排在它后面没跑过的是 `not_accepted`，没有一轮在跑时输入有没有被读走说不准，不写。
 
 会话已结束后再来的 `session/prompt` 当场拒绝，错误文字是 `Claude 会话未在运行：<原因>`，标 `session_ended`、`input: "not_accepted"`（输入没有进原生会话，Coda 整条重发）。
-换模型服务时重启查询失败、输入还没交给新查询的，同样是 `session_ended` + `not_accepted`；失败本身已带别的类别（如额度、服务）的保留原类别，类别允许 `input` 时补上 `not_accepted`（`auth_required` 不带 `input`，原样保留）。设置项请求（`session/set_config_option`）只带原因，不带标记。
+换模型服务时重启查询失败、输入还没交给新查询的，同样是 `session_ended` + `not_accepted`；失败本身已带别的类别（如额度、服务）的保留原类别，类别允许 `input` 时补上 `not_accepted`（`auth_required` 不带 `input`，原样保留）。换用另一份登录时令牌读不了，会话并没有结束：输入以 `auth_required`（`login: "Anthropic OAuth"`）拒绝，原来的 CLI 留着，下一条输入再读一次。设置项请求（`session/set_config_option`）只带原因，不带标记。
 
 ## 提问被拒绝
 
@@ -374,13 +374,23 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 - 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
   后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。换了 CLI 后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
-- **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
+- **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，用的是插件依赖的 Claude SDK 自带的 CLI（与会话用的是同一个，不用 `PATH` 上另一份 Claude）。
+  1.38.0 起先选登录方式（`signIn.methods`，要 API Level 110 的 Coda），所选的 `id` 作操作的输入 `method`，不带时按「用户登录」：
+
+  | 方式 | `method` | 命令 | 凭据 |
+  | --- | --- | --- | --- |
+  | 用户登录 | `account` | `claude auth login --claudeai` | 由 Claude CLI 保存和续期，沿用服务账号的 `CLAUDE_CONFIG_DIR` |
+  | 长期登录 | `long-lived` | `claude setup-token` | 一年有效的令牌，存在插件状态目录的 `setup-token`，权限 0600，不续期，到期后重新登录 |
+
+  **以最后一次从 Coda 登录的为准**：长期登录存下令牌后，这台机器上 Coda 的 Claude 会话都用它。之后做成一次用户登录就删掉它。在终端里用 `claude` 登录不改变 Coda 用哪一份。环境里配置了 token 文件（`CODA_CLAUDE_OAUTH_TOKEN_FILE`）、OAuth token、API key、`ANTHROPIC_BASE_URL`、自定义请求头或云服务商时，仍用那些配置，不用存下的令牌，添加窗口里写明。
+  取哪份登录只在 `agent/auth.mjs` 里定（`chosenLogin`）：存下的令牌当作 token 文件交给下游，普通、封装和借用会话，以及出借目录与 Nocturne 预检都照此。已打开的会话空闲时，下一条输入前若发现令牌新存、换了或删了，就换一个用新登录的 CLI 接着做，之后的额度算在新账号上；还有后台任务时留到任务结束后。存下的令牌读不了（如权限不是 0600）时拒绝那条输入，不用旧登录接着做，修好后下一条照常。
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。
-  只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码）；报完才算登录结束，报失败登录就失败。
-  20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示。
+  只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码或令牌）；报完才算登录结束，报失败登录就失败。
+  20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示；长期登录的输出是画在终端上的，不取，写「Claude 登录没有完成，请重新登录。」。
   随后 `coda ask` 要授权码（`{ input: authorizationCode }`），用户贴回的授权码须是完整的 `<码>#<state>` 才交给 CLI：缺了一半写「授权码不完整」。链接写明 `state` 的，不相符就结束登录，写「授权码不对」；链接不透明的，是不是这次登录的由 CLI 核对。
-  授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的（它会接着等下一个，登录在这里结束），与说授权码没有被接受的。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
-  PKCE、令牌交换、凭据保存和续期都由 Claude CLI 负责，沿用服务账号的 `CLAUDE_CONFIG_DIR`。配置了 token 文件、OAuth token、API key 或云服务商时它们仍然优先，添加窗口里写明。
+  授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的，与说授权码没有被接受的（两种情形下 CLI 可能接着等，登录在这里结束）。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
+  `claude setup-token` 只在终端里能用：由系统自带的 `script` 给它一个 1000 列宽的终端，链接和令牌不会折行；令牌要整行显示完才算拿到，中途断掉的不存。`script` 的记录写到 `/dev/null`。这台机器没有 `script`（util-linux）时长期登录做不了，会写明原因，用户登录不受影响。
+  PKCE 与令牌交换由 Claude CLI 负责。
   SDK 0.3.354 的登录输出与原生二进制包布局是这里的版本边界，升级时复核。
 
 ### 用量上报的模型身份

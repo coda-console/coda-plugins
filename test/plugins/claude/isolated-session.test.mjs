@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { dropToken, sdkEnvironment, storeToken } from '../../../plugins/claude/agent/auth.mjs';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { fixtureSdk } from './fixture-sdk.mjs';
@@ -203,6 +204,37 @@ test('an isolated CLI is replaced for the next input once the lender signs in ot
   login = undefined;
   assert.equal((await turn('sixth')).stopReason, 'end_turn');
   assert.equal(launches.length, 3);
+  assert.deepEqual(ends, []);
+});
+
+test('an isolated CLI is replaced for the next input once a long-lived login is stored, replaced or removed, whatever Claude Code\'s own is', { timeout: 5000 }, async t => {
+  const state = await mkdtemp(join(tmpdir(), 'claude-isolated-login-'));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const { session, launches, turn, ends } = await isolatedSession(t, { login: async () => 'own' });
+  session.env = { CODA_PLUGIN_STATE: state }; session.environment = sdkEnvironment;
+  const token = () => launches.at(-1).query.options.env.CLAUDE_CODE_OAUTH_TOKEN;
+  await turn('one');
+  assert.equal(launches.length, 1);
+  for (const [change, count, expected] of [[() => storeToken('sk-ant-oat01-first', session.env), 2, 'sk-ant-oat01-first'], [() => {}, 2, 'sk-ant-oat01-first'],
+    [() => storeToken('sk-ant-oat01-second', session.env), 3, 'sk-ant-oat01-second'], [() => dropToken(session.env), 4, undefined]]) {
+    await change();
+    assert.equal((await turn('next')).stopReason, 'end_turn');
+    assert.deepEqual([launches.length, token()], [count, expected]);
+  }
+  // One that cannot be read: each input is refused, no CLI started on the login before, until it can.
+  await storeToken('sk-ant-oat01-third', session.env);
+  await chmod(join(state, 'setup-token'), 0o644);
+  const asked = error => { assert.match(error.message, /mode 0600/); assert.equal(error.data._meta.coda.failure.kind, 'auth_required'); return true; };
+  for (let i = 0; i < 2; i++) await assert.rejects(turn('refused'), asked);
+  assert.deepEqual([launches.length, session.phase], [4, 'running'], 'the CLI there is stays');
+  // Nor from a session at rest without one.
+  launches.at(-1).query.close();
+  await until(t, () => session.phase === 'sleeping');
+  await assert.rejects(turn('refused'), asked);
+  assert.equal(launches.length, 4);
+  await chmod(join(state, 'setup-token'), 0o600);
+  assert.equal((await turn('read again')).stopReason, 'end_turn');
+  assert.deepEqual([launches.length, token()], [5, 'sk-ant-oat01-third']);
   assert.deepEqual(ends, []);
 });
 

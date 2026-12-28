@@ -1,15 +1,19 @@
 #!/usr/bin/env node
-// The「Claude」resource type's sign-in (the `sign-in` operation of `coda/resource@1`): `claude auth login --claudeai` of the CLI
-// that comes with the plugin's own Claude SDK (the one its sessions run), never another on the PATH. It reports the
-// authorization link this prints (`coda progress`) and asks for the code the page gave (`coda ask`), once. Only the official
+// The「Claude」resource type's sign-in (the `sign-in` operation of `coda/resource@1`), by the CLI that comes with the plugin's own
+// Claude SDK (the one its sessions run), never another on the PATH. Its input's `method` is the way chosen: `account` (the one
+// taken when none is), `claude auth login --claudeai`, whose credentials the CLI keeps and renews; or `long-lived`, `claude
+// setup-token`, whose token of a year is kept in the plugin's state (agent/auth.mjs). Either way it reports the authorization
+// link the CLI prints (`coda progress`) and asks for the code the page gave (`coda ask`), once. Only the official
 // link is passed on, and only a whole code is handed to the CLI, bound to the link where the link says its state (since CLI
-// 2.1.354 it is opaque, and the CLI alone can tell); the CLI does the exchange, keeps and renews the credentials. What the
-// CLI says once it has the code is not passed on: it may carry the code.
+// 2.1.354 it is opaque, and the CLI alone can tell); the CLI does the exchange. What the
+// CLI says once it has the code is not passed on: it may carry the code, or the token.
 import { execFile, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
+import { authOverrides, dropToken, storeToken } from '../agent/auth.mjs';
 
 // Resolved beside the SDK, as its query() resolves it.
 export function claudeBinary() {
@@ -49,31 +53,75 @@ const coda = (...args) => new Promise((done, fail) => execFile('coda', args, (er
 const PROMPT = /Paste code here if prompted\s*>?/g;
 const lastLine = text => stripVTControlCharacters(text).replace(PROMPT, '').split('\n').map(line => line.trim()).filter(Boolean).at(-1);
 
+// The token `claude setup-token` shows, among all it drew: the longest that has its line to itself up to the end of it. One cut short,
+// by the CLI ending in the middle of it or by a line it went over, is none.
+export function setupToken(output) {
+  const found = stripVTControlCharacters(output).match(/sk-ant-oat01-[A-Za-z0-9_-]{80,}(?=[ \r]*\n)/g) ?? [];
+  return found.reduce((longest, token) => token.length > longest.length ? token : longest, '') || null;
+}
+
 const INCOMPLETE = '授权码不完整：要贴网页给出的完整授权码，包括中间的「#」，请重新登录。';
+const UNFINISHED = 'Claude 登录没有完成，请重新登录。';
+
+// Each way's CLI as `{ child, write(code), stop() }`: its output is the child's.
+function accountLogin(binary, env) {
+  const child = spawn(binary, ['auth', 'login', '--claudeai'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  return { child, write: code => child.stdin.write(`${code}\n`), stop: () => child.kill() };
+}
+// `claude setup-token` draws on a terminal and reads its keys: script(1) gives it one, of lines too wide for the link or the token to
+// go over, and keeps no copy. Its input has to be a pipe, which Node's own are not (macOS's script refuses a socket): `cat` makes it.
+// The terminal is a session of its own, so the CLI is ended by its PID, said first. `cat` ends with its input, once the terminal has.
+// Said after whatever the CLI left on its line, it is no part of a token begun there.
+const ENDED = '#coda-terminal-ended';
+function longLivedLogin(binary, env) {
+  const inner = 'stty cols 1000 rows 50; echo "coda-pid:$$"; exec "$CODA_CLAUDE_BINARY" setup-token';
+  const terminal = process.platform === 'darwin' ? 'script -q /dev/null /bin/sh -c "$CODA_CLAUDE_TERMINAL"' : 'script -qfec "$CODA_CLAUDE_TERMINAL" /dev/null';
+  const child = spawn('/bin/sh', ['-c', `cat | { ${terminal}; echo '${ENDED}'; }`], { stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...env, TERM: 'xterm-256color', CODA_CLAUDE_BINARY: binary, CODA_CLAUDE_TERMINAL: inner } });
+  let output = '', pid = null;
+  child.stdout.on('data', chunk => {
+    output = (output + chunk).slice(-4000);
+    pid ??= Number(/coda-pid:(\d+)\r?\n/.exec(output)?.[1]) || null;
+    if (output.includes(ENDED)) child.stdin.end();
+  });
+  // The Enter apart from the code: together they are one paste, the Enter a part of it.
+  return { child, write(code) { child.stdin.write(code); setTimeout(() => child.stdin.write('\r'), 200); },
+    stop() { if (pid) try { process.kill(pid); } catch {} child.stdin.end(); child.kill(); } };
+}
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const quit = message => { console.error(message); process.exit(1); };
+  const { method = 'account' } = JSON.parse(await text(process.stdin) || '{}');
+  if (!['account', 'long-lived'].includes(method)) quit(`不认识的登录方式：${method}`);
+  const longLived = method === 'long-lived';
   const binary = claudeBinary();
-  if (!binary) { console.error('找不到 Claude SDK 自带的 CLI'); process.exit(1); }
+  if (!binary) quit('找不到 Claude SDK 自带的 CLI');
   const env = { ...process.env, BROWSER: '/usr/bin/true', NO_COLOR: '1' };
-  // auth login otherwise silently imports this token instead of opening a fresh browser login.
-  delete env.CLAUDE_CODE_OAUTH_REFRESH_TOKEN; delete env.CLAUDE_CODE_OAUTH_SCOPES;
-  const child = spawn(binary, ['auth', 'login', '--claudeai'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  // auth login otherwise silently imports this token instead of opening a fresh browser login; setup-token minds any login set here.
+  for (const name of longLived ? authOverrides : ['CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_OAUTH_SCOPES']) delete env[name];
+  const { child, write, stop } = (longLived ? longLivedLogin : accountLogin)(binary, env);
   child.stdin.on('error', () => {});
   let output = '', answered = '', url = null, reporting = Promise.resolve(), exited = false, submitted = false, failed = null;
   // The first reason stays: what the CLI says when it is ended for it is not the reason.
-  const fail = message => { failed ??= message; child.kill(); };
+  const fail = message => { failed ??= message; stop(); };
+  // What a terminal is drawn with is no reason to read; that there is none to give is.
+  const said = () => (!longLived ? lastLine(output) : /\bscript: .*not found/.test(output) ? '这台机器没有 script 命令（util-linux），做不了长期登录，请改用「用户登录」。' : null) || UNFINISHED;
   // Without a link in 20 seconds, the login is over: the CLI gave one unknown here, or what it said last is the reason.
   const silent = setTimeout(() => fail(/oauth\/authorize|Paste code here/.test(output)
-    ? '没有认出 Claude 给出的登录链接，请把 Claude 插件更新到最新版再登录。'
-    : lastLine(output) || 'Claude 登录没有完成，请重新登录。'), 20_000);
-  let exchanging;
+    ? '没有认出 Claude 给出的登录链接，请把 Claude 插件更新到最新版再登录。' : said()), 20_000);
+  let exchanging, settling;
   // What the CLI says is kept until the code is given to it: after that it may carry the code.
   const heard = chunk => {
     if (submitted) {
-      // Known by what it says, in words of our own. Not whole to the CLI, it would wait for another code.
-      answered = (answered + chunk).slice(-8000);
-      if (/look like the full code/i.test(answered)) fail(INCOMPLETE);
-      else if (/code wasn.t accepted/i.test(answered)) failed ??= '授权码没有通过：可能不完整、已过期、已用过，或来自另一次登录，请重新登录。';
+      // Known by what it says, in words of our own; a terminal's lines come without their spaces. Not whole to the CLI, or refused by
+      // setup-token, it would wait for more.
+      answered = (answered + chunk).slice(-64_000);
+      const told = stripVTControlCharacters(answered).replace(/\s+/g, '');
+      if (/looklikethefullcode/i.test(told)) fail(INCOMPLETE);
+      else if (/codewasn.taccepted/i.test(told)) fail('授权码没有通过：可能不完整、已过期、已用过，或来自另一次登录，请重新登录。');
+      else if (longLived && /OAutherror/i.test(told)) fail(UNFINISHED);
+      // The token shown, it has nothing more to do: it ends, or is ended, once it has drawn it whole.
+      else if (longLived && setupToken(answered)) { clearTimeout(settling); settling = setTimeout(stop, 2000); }
       return;
     }
     output += chunk;
@@ -90,19 +138,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       if (!bound(code, url)) return fail('授权码不对：要贴这次登录的网页给出的完整授权码，请重新登录。');
       submitted = true;
       exchanging = setTimeout(() => fail('Claude 一直没有确认授权码，请重新登录。'), 60_000);
-      child.stdin.write(`${code}\n`);
+      write(code);
     }).catch(error => fail(error.message));
   };
-  child.stdout.on('data', heard); child.stderr.on('data', heard);
+  child.stdout.setEncoding('utf8').on('data', heard); child.stderr.setEncoding('utf8').on('data', heard);
   child.on('error', () => { failed ??= 'Claude CLI 没能启动'; });
   child.on('exit', () => { exited = true; });
   // Coda ends the whole group; one ended alone takes its CLI along.
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { child.kill(); process.exit(1); });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stop(); process.exit(1); });
   child.on('close', async code => {
-    clearTimeout(silent); clearTimeout(exchanging);
+    for (const timer of [silent, exchanging, settling]) clearTimeout(timer);
     await reporting;
-    if (code === 0 && !failed) { console.log('{}'); process.exit(0); }
-    console.error(failed ?? (submitted ? null : lastLine(output)) ?? 'Claude 登录没有完成，请重新登录。');
-    process.exit(1);
+    // The last login is the one used (agent/auth.mjs): the account's takes the place of a stored token.
+    const token = longLived ? setupToken(answered) : null;
+    if (!failed && (longLived ? token : code === 0)) {
+      try { await (longLived ? storeToken(token) : dropToken()); } catch { quit('登录成功，但没能保存到这台机器上，请检查磁盘后重新登录。'); }
+      console.log('{}'); process.exit(0);
+    }
+    quit(failed ?? (submitted ? UNFINISHED : said()));
   });
 }

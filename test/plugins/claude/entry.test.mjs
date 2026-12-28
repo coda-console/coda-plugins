@@ -15,8 +15,8 @@ import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { describeChange } from '../../../plugins/claude/agent/permissions.mjs';
 import { OTHER } from '../../../plugins/claude/agent/questions.mjs';
 import { nextRun } from '../../../plugins/claude/agent/waits.mjs';
-import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
-import { serviceSettings } from '../../../plugins/claude/agent/providers.mjs';
+import { dropToken, sdkEnvironment, storeToken, storedLogin } from '../../../plugins/claude/agent/auth.mjs';
+import { chosenServices, serviceSettings } from '../../../plugins/claude/agent/providers.mjs';
 import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { ToolCallCache } from '../../../plugins/claude/agent/tools.mjs';
 import { accountHash } from '../../../plugins/claude/agent/limits.mjs';
@@ -1046,6 +1046,30 @@ test('the plan windows a session reports are told to Coda as `_coda/quota` of th
   assert.equal(c.session.turnLimits, oneWindow, 'the failure classification still has what the event said');
 });
 
+test('the quota told after another login is of its account, made on a chosen service\'s model too, once back on Claude\'s own', async t => {
+  const sdk = signedInAs('a@example.com'), { query } = sdk;
+  // The account is the one of the token the query was started with.
+  sdk.query = options => { const made = query(options), read = made.initializationResult.bind(made), token = options.options.env.CLAUDE_CODE_OAUTH_TOKEN;
+    made.initializationResult = async () => { const result = await read(); return token ? { ...result, account: { ...result.account, email: 'b@example.com' } } : result; }; return made; };
+  const c = await setup(t, { sdk, environment: sdkEnvironment });
+  const service = await modelService(t);
+  c.session.env = { ...unsigned(), ...service.env, CODA_PLUGIN_STATE: c.cwd };
+  c.session.services = chosenServices(c.session.env);
+  await c.open();
+  await c.prompt('rate-limit');
+  await storeToken('sk-ant-oat01-other', c.session.env);
+  await c.prompt('rate-limit');
+  assert.deepEqual(quotas(c).map(q => q.accountId), ['a@example.com', 'b@example.com'].map(accountHash));
+  const model = value => c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value });
+  await model('magpie/anthropic/fake/alpha');
+  await dropToken(c.session.env);
+  await c.prompt('rate-limit');
+  assert.equal(quotas(c).length, 2);
+  await model('fixture-model-v1');
+  await c.prompt('rate-limit');
+  assert.deepEqual(quotas(c).slice(2).map(q => q.accountId), [accountHash('a@example.com')]);
+});
+
 test('a session without an account email reports quota under a stable local identity', async t => {
   const first = await setup(t, { sdk: signedInAs(null) });
   const sameMachine = await setup(t, { sdk: signedInAs(null), env: { CODA_PLUGIN_STATE: first.cwd } });
@@ -1150,6 +1174,73 @@ test('a token file is confined to the SDK\'s environment and supersedes conflict
   broken.session.environment = sdkEnvironment; broken.session.env = { CODA_CLAUDE_OAUTH_TOKEN_FILE: 'relative' };
   await broken.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
   assert.match((await broken.request('session/new', { cwd: broken.cwd, mcpServers: [] })).error.message, /must be absolute/);
+});
+
+// This machine's own environment without what it signs Claude in with.
+const unsigned = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(ANTHROPIC_|CLAUDE_CODE_OAUTH|CLAUDE_CODE_USE_|CODA_CLAUDE_OAUTH)/.test(name)));
+test('the long-lived login stored for Coda is used where the environment names none of its own', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sdk-auth-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { HOME: '/home/someone', CODA_PLUGIN_STATE: dir }, token = 'sk-ant-oat01-stored';
+  assert.deepEqual(await sdkEnvironment(env), env);
+  await storeToken(token, env);
+  assert.equal((await sdkEnvironment(env)).CLAUDE_CODE_OAUTH_TOKEN, token);
+  for (const own of [{ ANTHROPIC_API_KEY: 'key' }, { ANTHROPIC_AUTH_TOKEN: 'bearer' }, { ANTHROPIC_BASE_URL: 'https://gateway.example' }, { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_OAUTH_TOKEN: 'given' }]) {
+    assert.deepEqual(await sdkEnvironment({ ...env, ...own }), { ...env, ...own });
+    assert.equal(storedLogin({ ...env, ...own }), null);
+  }
+  const file = join(dir, 'explicit');
+  await writeFile(file, 'sk-ant-oat01-explicit', { mode: 0o600 });
+  assert.equal((await sdkEnvironment({ ...env, CODA_CLAUDE_OAUTH_TOKEN_FILE: file })).CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-explicit');
+  // Another once replaced, none once removed; what is no token is not stored.
+  const first = storedLogin(env);
+  await storeToken('sk-ant-oat01-second', env);
+  assert.notEqual(storedLogin(env), first);
+  await assert.rejects(storeToken('sk-ant-api03-other', env), error => !error.message.includes('sk-ant'));
+  assert.equal((await sdkEnvironment(env)).CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-second');
+  await dropToken(env); await dropToken(env);
+  assert.deepEqual(await sdkEnvironment(env), env);
+});
+
+test('a session open while a long-lived login is stored, replaced or removed goes on with the login there is from its next input at rest', async t => {
+  const c = await setup(t, { environment: sdkEnvironment });
+  c.session.env = { ...unsigned(), CODA_PLUGIN_STATE: c.cwd };
+  await c.open();
+  const token = () => queries.get(c.sessionId).options.env.CLAUDE_CODE_OAUTH_TOKEN;
+  const turn = async text => { assert.equal((await c.prompt(text)).result.stopReason, 'end_turn'); return queries.get(c.sessionId); };
+  const first = await turn('one');
+  assert.equal(token(), undefined);
+  assert.equal(await turn('two'), first, 'the login as it was, the query stays');
+  await storeToken('sk-ant-oat01-first', c.session.env);
+  const second = await turn('three');
+  assert.notEqual(second, first);
+  assert.deepEqual([token(), second.options.resume], ['sk-ant-oat01-first', c.sessionId]);
+  assert.equal(await turn('four'), second);
+  // Not under what still goes on in it.
+  second.system('task_started', { task_id: 'bg', task_type: 'local_bash', is_backgrounded: true });
+  await storeToken('sk-ant-oat01-second', c.session.env);
+  assert.equal(await turn('five'), second);
+  second.system('task_notification', { task_id: 'bg', status: 'completed' });
+  second.system('session_state_changed', { state: 'idle' });
+  await until(() => c.session.resting);
+  await turn('six');
+  assert.equal(token(), 'sk-ant-oat01-second');
+  // One that cannot be read: each input is refused, none goes on with the login before, until it can.
+  await storeToken('sk-ant-oat01-third', c.session.env);
+  await chmod(join(c.cwd, 'setup-token'), 0o644);
+  const kept = queries.get(c.sessionId), given = kept.received.length;
+  for (const text of ['refused', 'refused again']) {
+    const { error } = await c.prompt(text);
+    assert.match(error.message, /mode 0600/);
+    assert.deepEqual(marked(error), { kind: 'auth_required', login: 'Anthropic OAuth' }, 'the session has not ended');
+  }
+  assert.deepEqual([queries.get(c.sessionId), kept.received.length], [kept, given]);
+  await chmod(join(c.cwd, 'setup-token'), 0o600);
+  await turn('read again');
+  assert.equal(token(), 'sk-ant-oat01-third');
+  await dropToken(c.session.env);
+  await turn('seven');
+  assert.equal(token(), undefined);
 });
 
 test('unsafe or malformed token files fail closed without echoing secrets', async t => {
