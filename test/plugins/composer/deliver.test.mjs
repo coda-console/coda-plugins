@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
 import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, parseRegistration, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { ownerDecisions } from '../../../plugins/composer/scripts/owner-decisions.mjs';
-import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, preauth } from './deliver-harness.mjs';
+import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, patchReads, preauth } from './deliver-harness.mjs';
 
 const { environmentChangesProblem: libEnvironmentChangesProblem, optionsProblem } = await workflowValidators();
 
@@ -2075,17 +2075,6 @@ test('自动签署的成员合并前再读一次 GitHub 检查：第二仓不是
     assert.equal(checkCalls(f).length, read, '用户批准的签署不读');
   }
 });
-
-// 只改脚本读检查的那些 gh 调用（带 20 秒时限的），别的照旧：body 是替换它的函数体，可用 spawnSync、bin、args、options。
-const patchReads = (f, body) => {
-  const path = join(f.root, 'patch.mjs');
-  writeFileSync(path, `import child from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const { spawnSync } = child;
-child.spawnSync = (bin, args, options) => { if (options?.timeout !== 20_000) return spawnSync(bin, args, options); ${body} };
-syncBuiltinESMExports();`);
-  return { NODE_OPTIONS: `--import=${path}` };
-};
 
 test('gh 卡住不返回：到调用时限就按读不到处理。签署前照常出批准卡写明超时，不再读后面的成员；合并前当作没签、退回登记', t => {
   // 20 秒的调用时限在这里缩成 3 秒。

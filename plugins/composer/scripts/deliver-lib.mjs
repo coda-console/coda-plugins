@@ -133,7 +133,7 @@ export const PROTECTED_CATEGORIES = Object.keys(CATEGORY_LABELS);
 export const categoryNames = ids => ids.map(id => CATEGORY_LABELS[id]).join('、');
 // 预授权卡的字段（coda:fields）。
 export const preauthFields = [{ type: 'choices', id: 'allowedScopes', label: '允许自动放行的受保护范围', required: false, default: [], options: PREAUTH_SCOPES }];
-// 本人在预授权卡上勾选放行的范围，只认可预批的四类。
+// 本人在预授权卡上勾选放行的范围，只认可预批的四类。合并策略的来历没有卡的答复，恒为空。
 export function allowedScopesOf(origin) {
   const ticked = origin?.answer?.values?.allowedScopes;
   return Array.isArray(ticked) ? PREAUTH_SCOPES.map(({ id }) => id).filter(id => ticked.includes(id)) : [];
@@ -141,10 +141,12 @@ export function allowedScopesOf(origin) {
 // 一次自动签署实际按预授权放行的范围：登记时报备的类别，以及成员的检查报出了本人决定项时的 checkDecisions。
 export const releasedScopes = ({ protectedCategories = [], members }) => PROTECTED_CATEGORIES.filter(id => protectedCategories.includes(id)
   || id === 'checkDecisions' && members.some(member => member.ownerDecisions?.items.length));
-// 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }。旧记录没有它，按来源未记录处理。
+// 签署记录的来历 origin（放在记录上，不进 payload）：用户批准为 { kind: 答复里的 responder.kind }；预授权后自动签署为 { kind: PREAUTHORIZED, attempt, answer }；按合并策略自动签署为 { kind: MERGE_POLICY, until, overrides }。旧记录没有它，按来源未记录处理。
 export const PREAUTHORIZED = 'preauthorization';
 const ALLOW_OVERRIDES = 'authorize-overrides';
-export const allowsOverrides = origin => origin?.kind === PREAUTHORIZED && origin.answer?.choice === ALLOW_OVERRIDES;
+export const MERGE_POLICY = 'merge-policy';
+export const allowsOverrides = origin => origin?.kind === MERGE_POLICY ? origin.overrides === true
+  : origin?.kind === PREAUTHORIZED && origin.answer?.choice === ALLOW_OVERRIDES;
 // 放行记录也可能来自旧块或上次评完的提交。另有当前提交的独立评审凭据，才可以按扩展授权签署。
 export function reviewedOverride(ready) {
   const { overrideReview: review, reviewOverride: override, head, source } = ready;
@@ -152,7 +154,8 @@ export function reviewedOverride(ready) {
     && override?.by === 'agent' && isText(override.reason) && Array.isArray(override.openFindings) && override.openFindings.length > 0
     && override.openFindings.every(f => f?.level === 'must' && isText(f.title));
 }
-// 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null。
+// 流程定义传来的预授权：offered 是出没出过那张卡；origin 是有效授权的来历，无效为 null；declined 是明确拒绝过。
+// 明确拒绝只认两种：本人答了「不预授权」；卡被拒绝，宿主留下 { result: 'rejected' }（没有 responder）。别的都按没答。
 // 有效须是本人答了「预授权」，且现在的轮次不早于出卡的轮次：原地续跑（workflow_resume）轮次递增，授权照样有效；轮次没记下或读不懂是无效。
 const ATTEMPT = /^[1-9]\d*$/;
 export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RUN_ATTEMPT }) {
@@ -161,8 +164,28 @@ export function preauthorization({ PREAUTH_OFFERED, PREAUTH, PREAUTH_ATTEMPT, RU
   const offered = PREAUTH_OFFERED === 'true';
   const valid = offered && answer?.result === 'completed' && ['authorize', ALLOW_OVERRIDES].includes(answer.choice)
     && answer.responder?.kind === 'user' && ATTEMPT.test(PREAUTH_ATTEMPT) && ATTEMPT.test(RUN_ATTEMPT) && Number(RUN_ATTEMPT) >= Number(PREAUTH_ATTEMPT);
-  return { offered, origin: valid ? { kind: PREAUTHORIZED, attempt: PREAUTH_ATTEMPT, answer } : null };
+  const declined = offered && (answer?.result === 'rejected' || answer?.result === 'completed' && answer.choice === 'decline' && answer.responder?.kind === 'user');
+  return { offered, declined, origin: valid ? { kind: PREAUTHORIZED, attempt: PREAUTH_ATTEMPT, answer } : null };
 }
+// 合并策略（设置 composer.mergePolicy）在 now（毫秒）时的状态。设置是至多一行的列表，那一行是 { until, overrides }。
+// none 没有；unreadable 读不懂（problem 是原因）；expired 已过期；tooLong 超过 7 天；valid 有效。
+const POLICY_LIMIT = 7 * 24 * 60 * 60_000;
+const ZONED_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+export function mergePolicy(setting, now) {
+  if (setting === undefined || setting === null || Array.isArray(setting) && !setting.length) return { state: 'none' };
+  const unreadable = problem => ({ state: 'unreadable', problem });
+  if (!Array.isArray(setting) || setting.length > 1 || !isObject(setting[0])) return unreadable('只能写一行，列是 until 与 overrides');
+  const [{ until, overrides = false, ...unknown }] = setting, [, local] = ZONED_TIME.exec(until) ?? [];
+  // Date 会把 2 月 30 日、24:00 进位成下一个有效时刻：按 UTC 读回来对不上原文的不算有效时间。
+  const end = local && new Date(`${local}Z`).toJSON()?.startsWith(local) ? Date.parse(until) : NaN;
+  if (Object.keys(unknown).length) return unreadable('有不认识的列');
+  if (Number.isNaN(end)) return unreadable('until 不是有效的带时区时间');
+  if (typeof overrides !== 'boolean') return unreadable('overrides 不是布尔值');
+  return { state: end <= now ? 'expired' : end > now + POLICY_LIMIT ? 'tooLong' : 'valid', until, overrides };
+}
+// 宿主给每个脚本步骤的开工来历 CODA_RUN_START 为什么不算本人开工，是本人为空串。
+export const startProblem = ({ CODA_RUN_START }) => CODA_RUN_START === 'user' ? ''
+  : CODA_RUN_START ? '这次交付不是你本人开工的' : '这个版本的 Coda 没有提供开工来历，不能确认是你本人开工的';
 // 一次签署覆盖的内容：本阶段每个成员的 PR、版本、合并方式、验收证据与勾选的合并后动作，本阶段的设备验收（acceptanceSign，没开验收为 null），以及本阶段的依赖发布前置与后续阶段。
 // 签署内容也含成员的带问题放行记录（memberReady 的可选字段 reviewOverride，没有为 null）：放行内容变了，旧签署不再有效。
 // 带了形状合法的 reviewPass 才多这个键，带了 ownerDecisions 才多这个键（规范形式，就是批准卡列出的）：没带的成员，签署内容与摘要不变。
