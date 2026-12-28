@@ -67,6 +67,10 @@ const PAGES = {
   '/rich': () => `<title>富文本</title><body style="margin:0;font:20px/40px monospace"><input ${box('other', 20)} oninput="document.title='错了'">
     <div ${box('area', 80)} contenteditable oninput="document.title=this.textContent"><b><span id=inner>里面的字</span></b></div>
     <script>area.addEventListener('touchend', event => event.preventDefault(), { passive: false })</script>`,
+  // 一串字拆在几个标签里；到链接、按钮、换行为止。
+  '/split': () => `<title>拆开</title><body style="margin:0;font:20px/40px monospace">
+    <div ${box('a', 20, 'white-space:nowrap')}>码 <span>4/0</span><b>Ab<i>-C</i></b><span style="display:inline-block">_d</span><a href="#x">复制</a> 后面</div>
+    <div ${box('b', 80, 'white-space:nowrap')}>一行<br>二行</div>`,
   '/press': port => `<title>长按</title><body style="margin:0;font:20px/40px monospace">
     <p ${box('code', 20, 'margin:0;white-space:nowrap')}>码： 4/0Ab-C_d 后面</p><input ${box('only', 80)} readonly value="只读 码"><input ${box('empty', 140)}><input ${box('secret', 200)} type=password value=不能给>
     <div ${box('still', 260, 'user-select:none')}>不让选</div><div ${box('own', 320)}>自己处理</div><div ${box('host', 380)}></div><button ${box('held', 500)}>按住验证</button>
@@ -376,6 +380,20 @@ test('手指长按：选中没有空格的一整串，说选了什么；不该�
   assert.equal(said().length, 6, '滑开了');
 });
 
+test('手指长按拆在几个标签里的一串字：按在哪一段都是整串', { skip }, async () => {
+  const page = await phone('/split');
+  // 每个字宽约 12：「码」占两格、空格一格，后面是 4/0Ab-C_d 与链接。
+  const code = 20 + 36;
+  for (const [x, top, text] of [[code + 6, 20, '4/0Ab-C_d'], [code + 42, 20, '4/0Ab-C_d'], [code + 66, 20, '4/0Ab-C_d'], [code + 90, 20, '4/0Ab-C_d'], [code + 112, 20, '复制'], [30, 80, '一行']]) {
+    const from = page.events('picked').length;
+    await page.input([{ type: 'touch', phase: 'start', points: [{ id: 0, x, y: top + 20 }] }]);
+    await until(`长按 ${x}`, () => page.events('picked').length > from);
+    await page.input([{ type: 'touch', phase: 'end', points: [] }]);
+    await sleep(200);
+    assert.equal(page.events('picked').at(-1).text, text, `按在 ${x}`);
+  }
+});
+
 test('网页取消了复制、剪切：剪贴板里的旧字不当成新复制的；明文网页也一样', { skip }, async () => {
   for (const host of ['127.0.0.1', '0.0.0.0']) {
     const page = await phone('/plain'), told = () => page.events('copied').map(({ text }) => text);
@@ -407,9 +425,11 @@ test('长按富文本里的一小段：焦点进了编辑区才给粘贴，字�
   await until('长按', () => page.events('picked').length);
   await page.input([{ type: 'touch', phase: 'end', points: [] }]);
   await sleep(200);
-  assert.deepEqual(page.events('picked').map(({ text, editable }) => [text, editable]), [['', true]]);
-  await page.input([{ type: 'text', text: '贴' }]);
-  await until('落在编辑区', () => /^里.*贴.*字$|^贴里面的字$|^里面的字贴$/.test(page.events('page').at(-1).title));
+  const [{ text, editable, at }] = page.events('picked');
+  assert.deepEqual([text, editable], ['里面的字', true]);
+  // 选中的被换掉。
+  await page.input([{ type: 'text', text: '贴', at }]);
+  await titled(page, '贴');
 });
 
 test('正在输入的框滚进视口，回答它在视口里的上下边；不在输入时没有', { skip }, async () => {

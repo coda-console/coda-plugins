@@ -19,8 +19,8 @@
 
 授权码、验证码这类文字，两边直接复制粘贴，只管文字，图片与文件不行。
 
-- **从网页里拿出来**：点网页自己的「复制」按钮，或用别的办法让网页复制了，字就进了你正在用的这台 Mac 或 iPhone 的剪贴板，提示「已复制」。没有按钮的，iPhone 上长按那串字：选中手指下没有空格的一整串（输入框是全部），点「复制」；Mac 上选中按 ⌘C。
-- **放进网页里**：iPhone 点一下输入框，按键盘上方那排最右边的粘贴，或长按输入框点「粘贴」；Mac 按 ⌘V。系统可能问是否允许粘贴。
+- **从网页里拿出来**：点网页自己的「复制」按钮，或用别的办法让网页复制了，字就进了你正在用的这台 Mac 或 iPhone 的剪贴板，提示「已复制」。没有按钮的，iPhone 上长按那串字：选中手指下没有空格的一整串（输入框是全部），点「复制」，拆在几个标签里的也算一串，到链接、按钮为止；Mac 上选中按 ⌘C。
+- **放进网页里**：iPhone 点一下输入框，按键盘上方那排最右边的粘贴，或长按输入框点「粘贴」；Mac 按 ⌘V。选中着的字会被换掉。系统可能问是否允许粘贴；等的时候网页把焦点挪到了别处，就不贴，会提示。
 - **不会自己来回同步**：你最近 15 秒在这一页点按过、按过键，网页复制的才收；本机剪贴板里的字，只在你粘贴时发过去。
 - 只给正在看的那台设备，好友用时也只到好友自己的设备。内容不写日志，网站也没有因此多得到剪贴板权限。
 - 一次至多 10 万字，再长的不收，会提示。网页禁止选中的、自己处理触摸的地方，长按没有反应。
@@ -237,15 +237,15 @@ Chrome 或 Chromium，而且要能带沙箱启动。一个都没有时，机主�
 | `viewport` | `width, height, dpr, mobile, desktop`：网页实际排版的视口，改一次说一次，没变也说，之后的画面都是它的；输入坐标与下拉框位置都按它的 CSS 像素 |
 | `tabs` | `tabs: [{ id, url, title, loading }], active`；空白页的 `url`、`title` 是空串 |
 | `page` | 当前标签页 `id, url, title, loading, back, forward` |
-| `focus` | `editable, input, mode`：焦点在不在可输入处；`input` 是输入框的 `type`、`textarea` 或 `richtext`，`mode` 是网页写的 `inputmode`，没有为 `null` |
+| `focus` | `editable, input, mode, at`：焦点在不在可输入处；`input` 是输入框的 `type`、`textarea` 或 `richtext`，`mode` 是网页写的 `inputmode`，没有为 `null`；`at` 是这一处的编号，焦点每进一次能打字的地方就换一个，不在时为 `null` |
 | `dialog` | `dialog: null` 或 `{ kind, message, default, url }`，`kind` 是 `alert`、`confirm`、`prompt`、`beforeunload` |
 | `select` | `select: null` 或 `{ id, multiple, options: [{ index, label, group, disabled, selected }], rect }`；`rect` 是 `{ x, y, width, height }`，算不出时为 `null` |
 | `tap` | 无：刚才点到了能打字的地方，在它引起的 `focus` 之后；网页自己聚焦不说，网页取消了触摸又没让那里得到焦点的也不说 |
 | `copied` | `text`：网页写了剪贴板，里面的文字；没有文字的、网页取消了复制的不说，只说给复制那一刻的这次连接，超过 10 万字的是 `null` |
-| `picked` | `text, editable`：手指长按选中的文字，太长同上；空的、密码框里的是空串，`editable` 是按在能打字的地方。两样都没有的不说 |
+| `picked` | `text, editable, at`：手指长按选中的文字，太长同上；空的、密码框里的是空串，`editable` 是按在能打字的地方，`at` 同 `focus`。两样都没有的不说 |
 | `file` | `multiple, message`：文件选择被拦下 |
 | `download` | `url, name, message`：下载被取消 |
-| `error` | `code, message`：`navigation_failed`、`blocked_scheme`、`page_crashed` |
+| `error` | `code, message`：`navigation_failed`、`blocked_scheme`、`page_crashed`、`focus_moved`（没有粘贴） |
 | `stalled` | `reason`：画面流约 5 秒没开成时说一次原因，之后开成了说一次 `null` |
 | `taken` | `by`：被自己的哪台设备接管，之后流结束 |
 | `busy` | `by, owner`：被别人接过去了，含义同 409 `busy`，之后流结束 |
@@ -263,7 +263,7 @@ Chrome 或 Chromium，而且要能带沙箱启动。一个都没有时，机主�
 | `mouse` | `phase`（`move`、`down`、`up`）、`x, y, button`（`none`、`left`、`middle`、`right`）、`buttons, clicks` |
 | `wheel` | `x, y, dx, dy` |
 | `key` | `phase`（`down`、`up`）、`key`，可选 `code, keyCode, repeat`；只给键名也行，如 `Backspace` |
-| `text` | `text`：插入一段文字（输入法、粘贴） |
+| `text` | `text`：插入一段文字（输入法、粘贴）；可选 `at`：焦点还在 `focus` 说的这一处才插，不在就说 `focus_moved` |
 
 坐标都是视口里看到的位置，网页自己的缩放由受控端换算。都可带 `modifiers`：Alt 1、Ctrl 2、Meta 4、Shift 8 相加。远端是 Linux，全选、复制用 Ctrl。
 

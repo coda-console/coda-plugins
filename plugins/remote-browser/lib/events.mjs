@@ -19,7 +19,7 @@ const KINDS = {
   wheel: event => ({ ...at(event), dx: number(event.dx, 'dx'), dy: number(event.dy, 'dy'), modifiers: modifiers(event) }),
   key: event => ({ phase: one(event.phase, ['down', 'up'], 'phase'), key: text(event.key, 'key', 32), code: event.code === undefined ? undefined : text(event.code, 'code', 32),
     keyCode: event.keyCode === undefined ? undefined : whole(event.keyCode, 'keyCode', 255), repeat: event.repeat === true, modifiers: modifiers(event) }),
-  text: event => ({ text: text(event.text, 'text', 100_000) }),
+  text: event => ({ text: text(event.text, 'text', 100_000), ...(event.at === undefined ? {} : { at: event.at === null ? null : whole(event.at, 'at', 1e9) }) }),
 };
 
 export function checked(events) {

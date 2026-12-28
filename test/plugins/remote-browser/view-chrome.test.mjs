@@ -24,6 +24,7 @@ const PAGES = {
   '/code': `<title>授权码</title><body style="margin:0"><button ${box('b', 20)} onclick="navigator.clipboard.writeText('码-123')">复制</button>
     <button ${box('late', 80)} onclick="setTimeout(()=>navigator.clipboard.writeText('码-晚').then(()=>document.title='晚写了'),600)">晚</button>
     <p ${box('p', 140, 'margin:0;font:20px/40px monospace')}>4/0Ab-C_d</p><input ${box('i', 200)} oninput="document.title=this.value">`,
+  '/next': `<title>两个框</title><body style="margin:0"><input ${box('one', 20)}><input ${box('two', 80)} oninput="document.title='贴错了'"><script>one.onfocus=()=>setTimeout(()=>{two.focus();document.title='挪走了'},1500)</script>`,
   // 像百度首页：没有手机视口声明（按 980 宽排，缩着显示），一载入就把焦点放进搜索框。
   '/news': { bare: `<!doctype html><meta charset=utf-8><title>新闻站</title><body style="margin:0;height:4000px;font-size:24px" onscroll="document.title='滚到'+Math.round(scrollY)">
     <input ${box('q', 20, 'width:600px')} autofocus oninput="document.title=this.value">
@@ -103,6 +104,22 @@ test('手机长按：选中的字能复制，输入框能粘贴；键盘上方�
   await page.press('#paste');
   await page.titled('剪贴板里的字剪贴板里的字');
   assert.equal(await page.run('!!document.querySelector(".typing")'), true);
+  await page.close();
+});
+
+test('等着读剪贴板时网页把焦点挪到另一个框：不贴过去，说一声', { skip }, async () => {
+  const page = await phone();
+  await loaded(page, '/next', '两个框');
+  await page.run('window.paste = coda.paste; coda.paste = async () => { const text = await window.paste(); await new Promise(resolve => { window.allow = resolve; }); return text; }');
+  await page.inPage(60, 40);
+  await page.until('键盘弹起', '!!document.querySelector(".typing")');
+  await page.press('#paste');
+  await page.until('在等', '!!window.allow');
+  await page.titled('挪走了');
+  await page.run('allow()');
+  await page.until('说了', 'document.getElementById("toast").textContent.includes("没有粘贴")');
+  await sleep(200);
+  await page.titled('挪走了');
   await page.close();
 });
 

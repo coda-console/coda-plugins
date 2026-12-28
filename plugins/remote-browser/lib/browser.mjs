@@ -6,7 +6,8 @@ import { SCREEN } from './launch.mjs';
 import { BINDING, SOURCE, WORLD } from './world.mjs';
 
 const BLANK = 'about:blank';
-const NO_FOCUS = { editable: false, input: null, mode: null };
+// `at`：第几次把焦点放进能打字的地方，换个地方就换一个数。
+const NO_FOCUS = { editable: false, input: null, mode: null, at: null };
 const DESKTOP_WIDTH = 1280;
 // 画面流被拒时：隔这么久补试一次（主要靠网页事件），这么久还开不了就告诉页面。
 const RECAST = 200, CAST_WITHIN = 5000;
@@ -27,7 +28,7 @@ const shown = tab => ({ id: tab.id, url: tab.url === BLANK ? '' : tab.url, title
 
 export class Browser {
   #cdp; #scale; #sessions = new Map(); #active = null; #select = null; #serial = 0; #told = {}; #telling = false; #view = null; #cast = null; #stalled = null;
-  #tabs = new Map(); #restoring = false; #closing = false; #desk = null; #copying = null; #sure = false; #clip = ''; #reading = Promise.resolve();
+  #tabs = new Map(); #restoring = false; #closing = false; #desk = null; #copying = null; #sure = false; #clip = ''; #places = 0; #reading = Promise.resolve();
   desktop = false;
   tell = quiet; onFrame = (_data, done) => done(); onShown = quiet; onTurned = quiet; onLoaded = quiet;
 
@@ -326,11 +327,10 @@ export class Browser {
       return (await ask(`(text => (globalThis.pasted = '', text))(globalThis.pasted)`)).result.value;
     } catch (error) { this.#desk = null; throw error; }
   }
-  // 网页复制了：把字交给那时正在看的人，读的时候换了人就不给。一次一次地读。`sure`：肯定写了；不肯定的，与上次读到的（`#clip`）
+  // 网页复制了：把字交给那时正在看的人（`tell`），读的时候换了人就不给。一次一次地读。`sure`：肯定写了；不肯定的，与上次读到的（`#clip`）
   // 不同才算，不然是网页取消了复制，剪贴板里还是旧的。
-  #copied(tab, sure) {
+  #copied(tab, sure, tell = this.tell) {
     if (tab !== this.#active) return;
-    const { tell } = this;
     clearTimeout(this.#copying);
     this.#sure ||= sure;
     this.#copying = setTimeout(() => {
@@ -385,6 +385,8 @@ export class Browser {
       return this.#send(tab, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: event.dx, deltaY: event.dy, modifiers });
     }
     if (type === 'key') return this.#send(tab, 'Input.dispatchKeyEvent', keyEvent(event));
+    // 粘贴要读剪贴板，等的时候网页可能把焦点挪走了：不贴到别处。
+    if (event.at !== undefined && event.at !== tab.focus.at) return void this.tell({ type: 'error', code: 'focus_moved', message: '输入的地方变了，没有粘贴，请再试一次' });
     return this.#send(tab, 'Input.insertText', { text: event.text });
   }
 
@@ -471,13 +473,14 @@ export class Browser {
     },
     'Page.javascriptDialogOpening': ({ type, message, defaultPrompt, url }, tab) => {
       tab.dialog = { kind: type, message, default: defaultPrompt ?? '', url };
+      tab.asked = this.tell;
       this.#changed();
     },
     'Page.javascriptDialogClosed': (_, tab) => {
       tab.dialog = null;
       this.#changed();
-      // 复制完马上弹窗的，Chrome 有时不再说剪贴板变了：弹窗没了，自己看一眼。
-      this.#copied(tab, false);
+      // 复制完马上弹窗的，Chrome 有时不再说剪贴板变了：弹窗没了，自己看一眼，给弹窗时正在看的人。
+      this.#copied(tab, false, tab.asked);
       if (tab === this.#active) this.onShown();
     },
     'Page.fileChooserOpened': ({ mode }) => this.tell({ type: 'file', multiple: mode === 'selectMultiple', message: '远程浏览器里还不能选文件上传' }),
@@ -489,11 +492,11 @@ export class Browser {
       // 排在它引起的焦点变化后面说。
       if (kind === 'tap') return queueMicrotask(() => { if (tab === this.#active) this.tell({ type: 'tap' }); });
       if (kind === 'copied') return this.#copied(tab, told.sure);
-      if (kind === 'picked') { if (tab === this.#active) this.tell({ type: 'picked', text: short(told.text), editable: told.editable }); return; }
+      if (kind === 'picked') { if (tab === this.#active) this.tell({ type: 'picked', text: short(told.text), editable: told.editable, at: tab.focus.at }); return; }
       if (kind === 'title') { tab.title = told.title; return this.#changed(); }
       // 焦点从一个框架移到另一个，两边各报一次：离开的只能清掉自己报的。
       if (!told.editable && tab.focusFrom !== from) return;
-      tab.focus = told;
+      tab.focus = { ...told, at: told.editable ? ++this.#places : null };
       tab.focusFrom = from;
       this.#changed();
     },

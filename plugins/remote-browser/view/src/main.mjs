@@ -142,6 +142,7 @@ const heard = {
   tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
   page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
   focus(event) {
+    spot = event.at;
     typing.focus(event.editable);
     if (!event.editable) return;
     mode = modeOf(event);
@@ -167,8 +168,8 @@ const heard = {
     keep(text);
   },
   // 长按选中了字，或按在输入框上：在手指旁边问要做什么。
-  picked({ text, editable }) {
-    const items = [text === '' ? null : ['复制', true, () => keep(text)], editable ? ['粘贴', true, actions.paste] : null].filter(Boolean);
+  picked({ text, editable, at }) {
+    const items = [text === '' ? null : ['复制', true, () => keep(text)], editable ? ['粘贴', true, () => actions.paste(at)] : null].filter(Boolean);
     if (items.length && !panels.kind) panels.menu(pressed.x, pressed.y, items, { above: true });
   },
   file: () => toast('暂不支持选择文件'),
@@ -261,6 +262,8 @@ setInterval(() => {
 }, 1000);
 
 // —— 剪贴板 ——
+// 网页的焦点现在在哪一处，受控端给的编号；不在能打字的地方是 null。
+let spot = null;
 // 放进本机剪贴板；回答放没放成。太长的受控端不给，是 null。
 async function keep(text) {
   if (text === null) { toast('复制的文字太长，没有放进这台设备的剪贴板'); return false; }
@@ -289,8 +292,8 @@ const actions = {
     const text = (await act({ action: 'selection' }))?.text;
     return !!text && keep(text);
   },
-  // 只能在用户点按里调用。
-  paste: () => coda.paste().then(text => { if (text) insert(text); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
+  // 只能在用户点按里调用。读剪贴板要等，贴进点的时候焦点在的那一处。
+  paste: (at = spot) => coda.paste().then(text => { if (text) insert(text, at); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
   // 字确实到了本机剪贴板才剪。
   async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
 };
@@ -413,7 +416,7 @@ if (!mac) {
     const [, , copy] = panels.menu(event.clientX, event.clientY, [
       ['返回', page.back, actions.back], ['重新载入', true, () => act({ action: 'reload' })], null,
       ['复制所选文字', false, async () => keep((await asking).text)],
-      ['粘贴', true, actions.paste],
+      ['粘贴', true, () => actions.paste()],
     ]);
     asking.then(answer => { copy.disabled = !answer?.text; });
   });
@@ -436,7 +439,7 @@ function compose(text) {
 }
 function latches() { for (const button of document.querySelectorAll('[data-latch]')) button.setAttribute('aria-pressed', keyboard.latched.has(button.dataset.latch)); }
 function type(text) { if (link.live) keyboard.type(text); latches(); }
-function insert(text) { if (link.live) keyboard.paste(text); latches(); }
+function insert(text, at) { if (link.live) keyboard.paste(text, at); latches(); }
 function tap(key) { if (link.live) keyboard.tap(key); latches(); }
 
 addEventListener('keydown', event => {
@@ -481,7 +484,7 @@ for (const button of document.querySelectorAll('#keys button:not(#paste)')) {
 
 // 读剪贴板要一次真的点按，所以只拦焦点，不拦按下。
 $('paste').addEventListener('mousedown', event => event.preventDefault());
-$('paste').addEventListener('click', actions.paste);
+$('paste').addEventListener('click', () => actions.paste());
 
 // —— 看与不看 ——
 const leave = () => { if (['opening', 'live', 'reconnecting', 'failed', 'installing'].includes(link.state.name)) link.stop(); };

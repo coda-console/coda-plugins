@@ -35,34 +35,52 @@ function world(binding) {
   // 电脑版的 Chrome 不会用手指选字：长按时选中手指下没有空格的一整串，输入框是全部。按钮（可能要人按住）、网页自己处理触摸的、不让选的不动。
   const HOLD = 500, NEAR = 16;
   let pressing;
+  // 能粘贴的：焦点真的进去了才算，不然字会落到别的输入框里。
+  const enter = element => { element.focus({ preventScroll: true }); return document.hasFocus() && focused() === element; };
+  // 字从它里面接着排过去，中间不断开：行内的标签算，链接、按钮、换行与图片不算。
+  const flows = element => {
+    const { display, userSelect } = getComputedStyle(element);
+    return ['inline', 'inline-block', 'contents'].includes(display) && userSelect !== 'none' && !element.matches('a, br, button, img, input, select, svg, textarea, [role=button]');
+  };
+  // 这一点上没有空格的一整串的范围：一串字常被网页拆在几个标签里。
+  const wordAt = (node, offset) => {
+    let block = node.parentNode, run = [], found;
+    while (block instanceof Element && flows(block)) block = block.parentNode;
+    const cut = () => { if (run.includes(node)) found = run; run = []; };
+    const visit = parent => {
+      for (const child of parent.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) run.push(child);
+        else if (child instanceof Element) if (flows(child)) visit(child); else cut();
+      }
+    };
+    visit(block);
+    cut();
+    const text = found.map(each => each.data).join(''), at = found.slice(0, found.indexOf(node)).reduce((sum, each) => sum + each.length, offset), range = document.createRange();
+    const place = index => { for (const each of found) { if (index <= each.length) return [each, index]; index -= each.length; } };
+    range.setStart(...place(at - text.slice(0, at).match(/\S*$/)[0].length));
+    range.setEnd(...place(at + text.slice(at).match(/^\S*/)[0].length));
+    return range;
+  };
   const press = (event, path) => {
     const [element] = path, { clientX: x, clientY: y } = event.touches[0], input = typed(element);
     if (began !== event || event.defaultPrevented || element.closest('button, [role=button]')) return;
-    const { offsetNode: node, offset } = document.caretPositionFromPoint(x, y, { shadowRoots: path.filter(each => each instanceof ShadowRoot) }) ?? {};
-    // 能粘贴的：焦点真的进去了才算，不然字会落到别的输入框里。
-    const enter = host => { host.focus({ preventScroll: true }); return document.hasFocus() && focused() === host; };
-    if (input === 'richtext') {
-      // 按到的多半是编辑区里的一小段，能得到焦点的是整个编辑区。
-      let host = element;
-      while (host.parentElement?.isContentEditable) host = host.parentElement;
-      if (!enter(host)) return;
-      if (host.contains(node)) getSelection().collapse(node, offset);
-      return tell({ kind: 'picked', text: '', editable: true });
-    }
-    if (input !== null || typeof element.selectionStart === 'number') {
-      const entered = enter(element), text = element.type === 'password' ? '' : element.value;
+    if (input !== 'richtext' && (input !== null || typeof element.selectionStart === 'number')) {
+      const editable = enter(element) && input !== null, text = element.type === 'password' ? '' : element.value;
       element.select();
-      if (text || (entered && input !== null)) tell({ kind: 'picked', text, editable: entered && input !== null });
+      if (text || editable) tell({ kind: 'picked', text, editable });
       return;
     }
-    if (node?.nodeType !== Node.TEXT_NODE || getComputedStyle(node.parentElement).userSelect === 'none') return;
-    const range = document.createRange(), before = node.data.slice(0, offset).match(/\S*$/)[0].length, after = node.data.slice(offset).match(/^\S*/)[0].length;
-    range.setStart(node, offset - before);
-    range.setEnd(node, offset + after);
+    // 按到的多半是编辑区里的一小段，能得到焦点的是整个编辑区。
+    let host = input === 'richtext' ? element : null;
+    while (host?.parentElement?.isContentEditable) host = host.parentElement;
+    const editable = !!host && enter(host);
+    const { offsetNode: node, offset } = document.caretPositionFromPoint(x, y, { shadowRoots: path.filter(each => each instanceof ShadowRoot) }) ?? {};
+    const range = node?.nodeType === Node.TEXT_NODE && !(node.parentElement && getComputedStyle(node.parentElement).userSelect === 'none') ? wordAt(node, offset) : null;
     // 空白处也会给出最近的字，隔多远都给：手指在字上或紧挨着才算。
-    if (![...range.getClientRects()].some(({ left, right, top, bottom }) => x >= left - NEAR && x <= right + NEAR && y >= top - NEAR && y <= bottom + NEAR)) return;
-    getSelection().setBaseAndExtent(node, offset - before, node, offset + after);
-    tell({ kind: 'picked', text: range.toString(), editable: false });
+    const text = range && [...range.getClientRects()].some(({ left, right, top, bottom }) => x >= left - NEAR && x <= right + NEAR && y >= top - NEAR && y <= bottom + NEAR) ? range.toString() : '';
+    if (text) getSelection().setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
+    else if (editable && host.contains(node)) getSelection().collapse(node, offset);
+    if (text || editable) tell({ kind: 'picked', text, editable });
   };
   // 一根手指点按的那次 touchstart；多根手指、滑开了的是 null。
   let began = null;
