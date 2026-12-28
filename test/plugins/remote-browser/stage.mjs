@@ -60,7 +60,9 @@ const bridge = platform => `<script>(() => {
   document.documentElement.classList.add('coda-${platform}');
   window.emit = (name, value) => (listeners[name] ?? []).forEach(each => each(value));
   window.coda = { platform: '${platform}', machine: { id: 'm', name: 'dickda1' }, on: (name, run) => (listeners[name] ??= []).push(run), toolbar: async items => { said.toolbar = items; },
-    copy: async text => { said.copied.push(text); }, paste: async () => said.clipboard, scroll: async () => {}, close: async () => {} };
+    copy: async text => { said.copied.push(text); }, 
+    // 与宿主一样，只在用户点按之后给。
+    paste: async () => { if (!navigator.userActivation.isActive) throw new Error('粘贴只能在用户点按之后调用'); return said.clipboard; }, scroll: async () => {}, close: async () => {} };
   // 像 iOS 那样：焦点在输入框、inputmode 不是 none 时键盘升起，Coda 把可见高度减掉它盖住的那一截。\`keyboard\` 是它多高，0 是没给。
   window.keyboard = 336;
   let shown = 0, waiting;

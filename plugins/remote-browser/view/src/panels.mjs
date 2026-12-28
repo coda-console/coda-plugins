@@ -64,6 +64,10 @@ export class Panels {
     this.#dismiss = dismiss;
     this.#mask = el('div', { className: `mask${center ? ' center' : ''}`, onclick: event => { if (event.target === this.#mask) this.#dismiss?.(); } }, content);
     this.#mask.addEventListener('contextmenu', event => event.preventDefault());
+    // 浮层出来时手指还按着（长按）：松开那一下不是点它。按键盘的 `detail` 是 0。
+    let fresh = true;
+    this.#mask.addEventListener('pointerdown', () => { fresh = false; }, true);
+    this.#mask.addEventListener('click', event => { if (fresh && event.detail) event.stopImmediatePropagation(); }, true);
     this.#root.append(this.#mask);
     (content.querySelector('input, [data-first]') ?? content).focus({ preventScroll: true });
     content.querySelector('[data-first]')?.scrollIntoView({ block: 'center' });
@@ -158,8 +162,8 @@ export class Panels {
     ]);
   }
 
-  // `items`：[字, 能不能点, 做什么]，null 是分隔线；回答各个按钮，之后还能改能不能点。
-  menu(x, y, items) {
+  // `items`：[字, 能不能点, 做什么]，null 是分隔线；回答各个按钮，之后还能改能不能点。`above`：放在手指上方，不被手挡住；上面放不下才在下方。
+  menu(x, y, items, { above = false } = {}) {
     const buttons = [], list = el('div', { className: 'menu', role: 'menu', tabIndex: -1 }, ...items.map(item => {
       if (!item) return el('hr');
       const [label, enabled, run] = item, button = el('button', { role: 'menuitem', disabled: !enabled, onclick: () => { this.close(); run(); } }, label);
@@ -169,7 +173,8 @@ export class Panels {
     this.#show('menu', list);
     const box = this.#root.getBoundingClientRect();
     list.style.left = `${Math.max(4, Math.min(x - box.left, box.width - list.offsetWidth - 4))}px`;
-    list.style.top = `${Math.max(4, Math.min(y - box.top, box.height - list.offsetHeight - 4))}px`;
+    const high = list.offsetHeight, over = y - box.top - high - 24, top = !above ? y - box.top : over >= 4 ? over : y - box.top + 24;
+    list.style.top = `${Math.max(4, Math.min(top, box.height - high - 4))}px`;
     return buttons;
   }
 }
