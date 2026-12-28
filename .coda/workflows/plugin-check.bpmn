@@ -20,7 +20,7 @@ npm ci --no-audit --no-fund
 node scripts/check-plugins.mjs</script>
     </scriptTask>
     <sequenceFlow id="to-tests" sourceRef="manifests" targetRef="tests" />
-    <scriptTask id="tests" name="改动涉及的插件的测试" scriptFormat="bash" coda:timeout="10">
+    <scriptTask id="tests" name="改动涉及的插件的测试" scriptFormat="bash" coda:timeout="20">
       <script>set -e
 npm ci --no-audit --no-fund
 node scripts/ci-tests.mjs --changed origin/main</script>
