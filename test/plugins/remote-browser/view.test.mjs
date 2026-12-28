@@ -465,6 +465,12 @@ test('屏幕键盘：修饰键管到下一个键；长文字切开，不切断�
   keyboard.type('ab');
   assert.deepEqual(sent.map(each => each.text ?? `${each.phase} ${each.key} ${each.modifiers}`), ['down a 2', 'up a 2', 'b']);
   assert.equal(keyboard.latched.size, 0);
+  // 粘贴的字不当按键：锁着修饰键也原样送去。
+  for (const name of ['ctrl', 'alt', 'shift']) {
+    keyboard.latch(name);
+    keyboard.paste('abc');
+    assert.deepEqual([sent.splice(3), keyboard.latched.size], [[{ type: 'text', text: 'abc' }], 0]);
+  }
   keyboard.latch('shift');
   keyboard.latch('shift');
   keyboard.tap('Tab');

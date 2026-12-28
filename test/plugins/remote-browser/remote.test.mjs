@@ -613,7 +613,7 @@ test('焦点、文件选择、下载、网页跳到不许去的地方', async t 
   await tick();
   tell({ kind: 'focus', editable: false, input: null, mode: null }, 2);
   await tick();
-  assert.deepEqual(page.events('focus').at(-1), { type: 'focus', editable: true, input: 'email', mode: null });
+  assert.deepEqual(page.events('focus').at(-1), { type: 'focus', editable: true, input: 'email', mode: null, at: 1 });
   chrome.emit('Page.fileChooserOpened', { mode: 'selectSingle' }, 's-t1');
   chrome.emit('Browser.downloadWillBegin', { url: 'https://a.example/x.zip', suggestedFilename: 'x.zip' });
   chrome.emit('Page.frameNavigated', { frame: { id: 't1', url: 'file:///etc/passwd' } }, 's-t1');
@@ -623,6 +623,91 @@ test('焦点、文件选择、下载、网页跳到不许去的地方', async t 
   assert.equal(page.events('error')[0].code, 'blocked_scheme');
   assert.equal(chrome.of('Page.navigate').at(-1).params.url, 'about:blank');
   assert.equal(chrome.of('Browser.setDownloadBehavior')[0].params.behavior, 'deny');
+});
+
+test('网页复制了：字给复制那一刻正在看的设备，读到一半换了设备就不给；不肯定写了的，与上次不同才给', async t => {
+  let clip = '甲', hold = false;
+  const answers = { 'Runtime.evaluate': ({ expression }) => expression.includes('text => (') ? hold ? null : { result: { value: clip } } : { result: { value: true } } };
+  const { remote, page, chrome } = await opened(t, { answers, as: PHONE });
+  const told = who => who.events('copied').map(({ text }) => text);
+  const copied = async (sure, wait = 30) => {
+    chrome.emit('Runtime.bindingCalled', { name: 'codaRemoteBrowserTell', executionContextId: 1, payload: JSON.stringify({ kind: 'copied', sure }) }, 's-t1');
+    await tick();
+    t.mock.timers.tick(wait);
+    // 读一次要与 Chrome 来回好几趟。
+    await tick(100);
+  };
+  await copied(true);
+  await copied(true);
+  assert.deepEqual(told(page), ['甲', '甲']);
+  await copied(false);
+  assert.deepEqual(told(page), ['甲', '甲'], '取消了的复制，剪贴板里还是旧的');
+  clip = '乙';
+  await copied(false);
+  assert.deepEqual(told(page), ['甲', '甲', '乙']);
+  // 复制完马上弹窗，没说剪贴板变了：弹窗没了自己看，变了才给。
+  const dialog = async () => {
+    chrome.emit('Page.javascriptDialogOpening', { type: 'alert', message: '已复制', url: 'https://a.example/' }, 's-t1');
+    chrome.emit('Page.javascriptDialogClosed', {}, 's-t1');
+    await tick();
+    t.mock.timers.tick(30);
+    await tick(100);
+  };
+  await dialog();
+  assert.equal(told(page).length, 3);
+  clip = '弹窗前';
+  await dialog();
+  assert.deepEqual(told(page).slice(3), ['弹窗前']);
+  // 正在读；还没开始读。
+  const next = async () => { const other = client(remote, LOCAL); await other.connect(); await other.view(); return other; };
+  hold = true;
+  await copied(true);
+  const second = await next();
+  chrome.reply('Runtime.evaluate', { result: { value: '丙' } });
+  await tick(100);
+  hold = false;
+  assert.deepEqual([told(page).length, told(second)], [4, []]);
+  clip = '丁';
+  await copied(true, 10);
+  const third = client(remote, PHONE);
+  await third.connect();
+  await third.view();
+  t.mock.timers.tick(30);
+  await tick(100);
+  assert.deepEqual([told(second), told(third)], [[], []]);
+  await copied(true);
+  assert.deepEqual(told(third), ['丁']);
+  // 上一台复制完弹的窗，由接管的这台关掉：不给它。
+  clip = '戊';
+  chrome.emit('Page.javascriptDialogOpening', { type: 'alert', message: '已复制', url: 'https://a.example/' }, 's-t1');
+  await tick();
+  const fourth = await next();
+  chrome.emit('Page.javascriptDialogClosed', {}, 's-t1');
+  await tick();
+  t.mock.timers.tick(30);
+  await tick(100);
+  assert.deepEqual([told(third), told(fourth)], [['丁'], []]);
+});
+
+test('粘贴带着焦点的编号：还在那一处才插，挪到同样的另一个输入框就不插，说一声', async t => {
+  const { page, chrome } = await opened(t), inserted = () => chrome.of('Input.insertText').map(each => each.params.text);
+  const focus = async editable => {
+    chrome.emit('Runtime.bindingCalled', { name: 'codaRemoteBrowserTell', executionContextId: 1, payload: JSON.stringify({ kind: 'focus', editable, input: editable ? 'text' : null, mode: null }) }, 's-t1');
+    await tick();
+    return page.events('focus').at(-1).at;
+  };
+  const nowhere = page.events('focus').at(-1).at, first = await focus(true);
+  await page.input([{ type: 'text', text: '甲', at: first }]);
+  const second = await focus(true);
+  assert.notEqual(second, first);
+  await page.input([{ type: 'text', text: '乙', at: first }]);
+  await tick();
+  assert.equal(page.events('error').at(-1).code, 'focus_moved');
+  await page.input([{ type: 'text', text: '丙', at: second }, { type: 'text', text: '丁' }]);
+  assert.equal(await focus(false), null);
+  await page.input([{ type: 'text', text: '戊', at: second }, { type: 'text', text: '己', at: nowhere }]);
+  assert.deepEqual(inserted(), ['甲', '丙', '丁', '己']);
+  assert.equal((await page.ask('/input?session=' + page.session, { seq: ++page.seq, events: [{ type: 'text', text: '庚', at: 'x' }] })).status, 400);
 });
 
 test('网页开的窗口直接切过去，关了回到原来那页；最后一页关了开一张空白的', async t => {

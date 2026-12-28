@@ -21,6 +21,10 @@ const PAGES = {
   '/both': `<title>边打边拖</title><textarea id=t autofocus style="position:absolute;left:20px;top:20px;width:400px;height:120px"></textarea><div style="position:absolute;left:0;top:200px;width:800px;height:300px" onmousedown="event.preventDefault();on=1" onmousemove="if(window.on)last=event.clientX" onmouseup="on=0;ups=(window.ups||0)+1;show()"></div>
     <script>const show=()=>document.title=[t.value,window.last,window.ups].join('/');t.oninput=show</script>`,
   '/second': '<title>第二页</title><p id=p style="font-size:30px">选中这句话</p><script>onclick=()=>{getSelection().selectAllChildren(p);document.title="选好"}</script>',
+  '/code': `<title>授权码</title><body style="margin:0"><button ${box('b', 20)} onclick="navigator.clipboard.writeText('码-123')">复制</button>
+    <button ${box('late', 80)} onclick="setTimeout(()=>navigator.clipboard.writeText('码-晚').then(()=>document.title='晚写了'),600)">晚</button>
+    <p ${box('p', 140, 'margin:0;font:20px/40px monospace')}>4/0Ab-C_d</p><input ${box('i', 200)} oninput="document.title=this.value">`,
+  '/next': `<title>两个框</title><body style="margin:0"><input ${box('one', 20)}><input ${box('two', 80)} oninput="document.title='贴错了'"><script>one.onfocus=()=>setTimeout(()=>{two.focus();document.title='挪走了'},1500)</script>`,
   // 像百度首页：没有手机视口声明（按 980 宽排，缩着显示），一载入就把焦点放进搜索框。
   '/news': { bare: `<!doctype html><meta charset=utf-8><title>新闻站</title><body style="margin:0;height:4000px;font-size:24px" onscroll="document.title='滚到'+Math.round(scrollY)">
     <input ${box('q', 20, 'width:600px')} autofocus oninput="document.title=this.value">
@@ -57,6 +61,88 @@ test('手机：打开网页、滑动、点输入框弹键盘、中文、离开�
   for (let y = 480; y >= 100; y -= 20) { await page.ask('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 300, y }] }); await sleep(16); }
   await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await page.titled('滚到true');
+  await page.close();
+});
+
+test('网页里点「复制」，字到了本机剪贴板；很久没操作时来的不收', { skip }, async () => {
+  for (const options of [{}, { platform: 'mac', width: 900, height: 700 }]) {
+    const page = await phone(options);
+    await loaded(page, '/code', '授权码');
+    await page.inPage(60, 40);
+    await page.until('复制到了', 'said.copied[0] === "码-123"');
+    assert.equal(await page.run('document.getElementById("toast").textContent'), '已复制');
+    await page.inPage(60, 100);
+    await page.run('(() => { const { now } = Performance.prototype; performance.now = () => now.call(performance) + 20000; })()');
+    await page.titled('晚写了');
+    await sleep(300);
+    assert.deepEqual(await page.run('said.copied'), ['码-123']);
+    await page.close();
+  }
+});
+
+test('手机长按：选中的字能复制，输入框能粘贴；键盘上方也有粘贴', { skip }, async () => {
+  const page = await phone(), menu = '[...document.querySelectorAll(".menu button")].map(each => each.textContent).join()';
+  await loaded(page, '/code', '授权码');
+  const hold = async (x, y) => {
+    const top = await page.run('document.getElementById("picture").getBoundingClientRect().y');
+    await page.ask('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y + top }] });
+    await page.until('菜单', '!!document.querySelector(".menu")');
+    await page.ask('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(100);
+  };
+  await hold(60, 160);
+  assert.equal(await page.run(menu), '复制');
+  await page.press('复制');
+  await page.until('复制到了', 'said.copied[0] === "4/0Ab-C_d"');
+  await hold(60, 220);
+  assert.equal(await page.run(menu), '粘贴');
+  await page.press('.menu button');
+  await page.titled('剪贴板里的字');
+  // 点在字的后面。
+  await page.inPage(200, 220);
+  await page.until('键盘弹起', '!!document.querySelector(".typing")');
+  await page.press('#paste');
+  await page.titled('剪贴板里的字剪贴板里的字');
+  assert.equal(await page.run('!!document.querySelector(".typing")'), true);
+  await page.close();
+});
+
+test('等着读剪贴板时网页把焦点挪到另一个框：不贴过去，说一声', { skip }, async () => {
+  const page = await phone();
+  await loaded(page, '/next', '两个框');
+  await page.run('window.paste = coda.paste; coda.paste = async () => { const text = await window.paste(); await new Promise(resolve => { window.allow = resolve; }); return text; }');
+  await page.inPage(60, 40);
+  await page.until('键盘弹起', '!!document.querySelector(".typing")');
+  await page.press('#paste');
+  await page.until('在等', '!!window.allow');
+  await page.titled('挪走了');
+  await page.run('allow()');
+  await page.until('说了', 'document.getElementById("toast").textContent.includes("没有粘贴")');
+  await sleep(200);
+  await page.titled('挪走了');
+  await page.close();
+});
+
+test('等着读剪贴板时浏览器没了又重开：不贴进新的那个，说一声', { skip }, async () => {
+  const page = await phone();
+  await loaded(page, '/code', '授权码');
+  await page.run('window.paste = coda.paste; coda.paste = async () => { const text = await window.paste(); await new Promise(resolve => { window.allow = resolve; }); return text; }');
+  await page.inPage(60, 220);
+  await page.until('键盘弹起', '!!document.querySelector(".typing")');
+  await page.press('#paste');
+  await page.until('在等', '!!window.allow');
+  stage.kill();
+  await page.until('意外退出', 'document.getElementById("over").textContent.includes("浏览器意外退出了")');
+  await page.press('重新打开');
+  await page.titled('授权码', 10_000);
+  await page.until('重新连上', 'document.getElementById("over").hidden');
+  await sleep(500);
+  await page.inPage(60, 220);
+  await page.until('键盘又弹起', '!!document.querySelector(".typing")');
+  await page.run('allow()');
+  await page.until('说了', 'document.getElementById("toast").textContent.includes("没有粘贴")');
+  await sleep(300);
+  await page.titled('授权码');
   await page.close();
 });
 
@@ -392,7 +478,8 @@ test('⌘X：写进本机剪贴板了才剪', { skip }, async () => {
   await page.run('coda.copy = window.copy');
   await page.key('x', { modifiers: 4 });
   await page.titled('剪了');
-  assert.deepEqual(await page.run('said.copied'), ['要剪的字']);
+  // 远端剪下来的也会再送来一次，是同样的字。
+  assert.deepEqual([...new Set(await page.run('said.copied'))], ['要剪的字']);
   await page.close();
 });
 

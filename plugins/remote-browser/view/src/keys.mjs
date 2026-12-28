@@ -63,8 +63,12 @@ export class Keyboard {
   type(text) {
     const [first, ...rest] = text;
     if (first && this.latched.size && code(first)) { this.tap(first); text = rest.join(''); }
+    this.paste(text);
+  }
+  // 粘贴的字原样送去，按着的修饰键不管它，也就此松开。`at`：只贴进这一处，焦点已经不在那里就不贴；不写不管。
+  paste(text, at) {
     this.latched.clear();
-    for (const part of pieces(text)) this.#send({ type: 'text', text: part });
+    for (const part of pieces(text)) this.#send({ type: 'text', text: part, ...(at === undefined ? {} : { at }) });
   }
 }
 

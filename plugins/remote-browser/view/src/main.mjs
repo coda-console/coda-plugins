@@ -23,12 +23,12 @@ const me = String(crypto.getRandomValues(new Uint32Array(4)));
 const area = () => ({ width: stage.clientWidth, height: stage.clientHeight, mobile: !mac });
 const side = n => Math.min(4096, Math.max(100, Math.round(n)));
 const viewport = () => ({ width: side(stage.clientWidth), height: side(stage.clientHeight), dpr: devicePixelRatio, mobile: !mac });
-let asked = '';
+let asked = '', joined = 0;   // `joined`：连上过几次
 const link = new Link({
   fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
   hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }; },
   on: {
-    open() { turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
+    open() { joined++; turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
     state: render,
     event: event => heard[event.type]?.(event),
     // 视口的事件总在它的画面之前，到的时候是哪个视口，就是哪个的。
@@ -142,6 +142,7 @@ const heard = {
   tabs(event) { tabs = event; if (panels.kind === 'tabs') showTabs(); bars(); },
   page(event) { page = event; picture.setAttribute('aria-label', page.title ? `网页画面：${page.title}` : '网页画面'); bars(); },
   focus(event) {
+    spot = event.at;
     typing.focus(event.editable);
     if (!event.editable) return;
     mode = modeOf(event);
@@ -161,6 +162,15 @@ const heard = {
   select({ select }) {
     if (select) { typing.close(); panels.select(select, indexes => act({ action: 'select', id: select.id, indexes })); }
     else if (panels.kind === 'select') panels.close();
+  },
+  copied({ text }) {
+    if (performance.now() - touched > FRESH) return;
+    keep(text);
+  },
+  // 长按选中了字，或按在输入框上：在手指旁边问要做什么。
+  picked({ text, editable, at }) {
+    const items = [text === '' ? null : ['复制', true, () => keep(text)], editable ? ['粘贴', true, () => actions.paste(at)] : null].filter(Boolean);
+    if (items.length && !panels.kind) panels.menu(pressed.x, pressed.y, items, { above: true });
   },
   file: () => toast('暂不支持选择文件'),
   download: () => toast('暂不支持下载'),
@@ -251,6 +261,22 @@ setInterval(() => {
   $('delay').textContent = `${Math.max(1, Math.round(ms))} 毫秒`;
 }, 1000);
 
+// —— 剪贴板 ——
+// 网页的焦点现在在哪一处，受控端给的编号；不在能打字的地方是 null。
+let spot = null;
+// 放进本机剪贴板；回答放没放成。太长的受控端不给，是 null。
+async function keep(text) {
+  if (text === null) { toast('复制的文字太长，没有放进这台设备的剪贴板'); return false; }
+  try { await coda.copy(text); } catch (error) { toast(error.message); return false; }
+  toast('已复制');
+  return true;
+}
+// 上一次在这一页点按、按键是什么时候：不是人刚操作过引起的，不动本机剪贴板。
+const FRESH = 15_000;
+let touched = -Infinity, pressed = { x: 0, y: 0 };
+addEventListener('pointerdown', event => { touched = performance.now(); pressed = { x: event.clientX, y: event.clientY }; }, true);
+addEventListener('keydown', () => { touched = performance.now(); }, true);
+
 // —— 地址栏与工具 ——
 const panels = new Panels({ root: app, mac, closed: () => { if (mac && !addressing) ime.focus({ preventScroll: true }); } });
 const actions = {
@@ -264,10 +290,14 @@ const actions = {
   'close-tab': () => act({ action: 'close-tab', tab: tabs.active }),
   async copy() {
     const text = (await act({ action: 'selection' }))?.text;
-    if (!text) return false;
-    try { await coda.copy(text); } catch (error) { toast(error.message); return false; }
-    toast('已复制');
-    return true;
+    return !!text && keep(text);
+  },
+  // 只能在用户点按里调用。读剪贴板要等，贴进点的时候焦点在的那一处；等的时候断过线的不贴，编号只在那一次连接里认。
+  paste(at = spot) {
+    const began = joined;
+    return coda.paste().then(text => {
+      if (!text) toast('剪贴板里没有文字'); else if (!link.live || began !== joined) toast('连接断过，没有粘贴，请再试一次'); else insert(text, at);
+    }, error => toast(error.message));
   },
   // 字确实到了本机剪贴板才剪。
   async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
@@ -390,8 +420,8 @@ if (!mac) {
     const asking = act({ action: 'selection' });
     const [, , copy] = panels.menu(event.clientX, event.clientY, [
       ['返回', page.back, actions.back], ['重新载入', true, () => act({ action: 'reload' })], null,
-      ['复制所选文字', false, async () => { await coda.copy((await asking).text); toast('已复制'); }],
-      ['粘贴', true, () => coda.paste().then(text => { if (text) keyboard.type(text); else toast('剪贴板里没有文字'); }, error => toast(error.message))],
+      ['复制所选文字', false, async () => keep((await asking).text)],
+      ['粘贴', true, () => actions.paste()],
     ]);
     asking.then(answer => { copy.disabled = !answer?.text; });
   });
@@ -414,6 +444,7 @@ function compose(text) {
 }
 function latches() { for (const button of document.querySelectorAll('[data-latch]')) button.setAttribute('aria-pressed', keyboard.latched.has(button.dataset.latch)); }
 function type(text) { if (link.live) keyboard.type(text); latches(); }
+function insert(text, at) { if (link.live) keyboard.paste(text, at); latches(); }
 function tap(key) { if (link.live) keyboard.tap(key); latches(); }
 
 addEventListener('keydown', event => {
@@ -438,7 +469,7 @@ ime.addEventListener('beforeinput', event => {
   else if (['insertLineBreak', 'insertParagraph'].includes(event.inputType)) tap('Enter');
   else if (event.inputType === 'deleteContentBackward') tap('Backspace');
 });
-ime.addEventListener('paste', event => { event.preventDefault(); type(event.clipboardData.getData('text/plain')); });
+ime.addEventListener('paste', event => { event.preventDefault(); insert(event.clipboardData.getData('text/plain')); });
 ime.addEventListener('compositionupdate', event => compose(event.data));
 ime.addEventListener('compositionend', event => { compose(''); type(event.data); ime.value = ''; });
 ime.addEventListener('blur', () => { typing.close(); compose(''); keyboard.latched.clear(); latches(); });
@@ -448,13 +479,17 @@ $('keyboard').addEventListener('click', () => {
   typing.ask();
 });
 // 这一排按下就算，焦点不离开输入框，键盘就不会收起。
-for (const button of document.querySelectorAll('#keys button')) {
+for (const button of document.querySelectorAll('#keys button:not(#paste)')) {
   button.addEventListener('touchstart', event => event.preventDefault(), { passive: false });
   button.addEventListener('pointerdown', event => {
     event.preventDefault();
     if (button.dataset.latch) { keyboard.latch(button.dataset.latch); latches(); } else tap(button.dataset.key);
   });
 }
+
+// 读剪贴板要一次真的点按，所以只拦焦点，不拦按下。
+$('paste').addEventListener('mousedown', event => event.preventDefault());
+$('paste').addEventListener('click', () => actions.paste());
 
 // —— 看与不看 ——
 const leave = () => { if (['opening', 'live', 'reconnecting', 'failed', 'installing'].includes(link.state.name)) link.stop(); };

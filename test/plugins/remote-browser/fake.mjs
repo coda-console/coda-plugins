@@ -28,7 +28,7 @@ export class FakeChrome {
   }
   #usual(method, params) {
     if (method === 'Target.setDiscoverTargets') this.page('about:blank');
-    if (method === 'Target.createTarget') return { targetId: this.page(params.url) };
+    if (method === 'Target.createTarget') return { targetId: this.page(params.url, params.hidden ? 'other' : 'page') };
     if (method === 'Target.attachToTarget') return { sessionId: `s-${params.targetId}` };
     if (method === 'Target.closeTarget') this.emit('Target.targetDestroyed', { targetId: params.targetId });
     if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1 }] };
@@ -40,9 +40,10 @@ export class FakeChrome {
   }
   // 不应答的那一次，现在答。
   reply(method, result, error) { this.#write({ ...this.#owed.get(method), result, error }); }
-  page(url) {
+  // 隐藏的页，Chrome 报的种类是 `other`。
+  page(url, type = 'page') {
     const targetId = `t${++this.#tabs}`;
-    this.emit('Target.targetCreated', { targetInfo: { targetId, type: 'page', url, title: url } });
+    this.emit('Target.targetCreated', { targetInfo: { targetId, type, url, title: url } });
     return targetId;
   }
   emit(method, params, sessionId) { this.#write({ method, params, sessionId }); }

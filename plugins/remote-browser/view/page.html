@@ -71,6 +71,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .typing #keys { display: flex; }
 #keys button { flex: 1 1 0; min-width: 0; height: 48px; padding: 6px 2px; font-size: 15px; }
 #keys button span { display: grid; place-items: center; height: 36px; border-radius: 7px; background: var(--key); box-shadow: 0 1px 0 rgba(0,0,0,.2); }
+#keys svg { width: 19px; height: 19px; }
 #keys button[aria-pressed="true"] span { background: var(--accent); color: #fff; }
 @media (orientation: landscape) and (max-height: 500px) {
   .ios #dock { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
@@ -149,6 +150,10 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .mac .speed > * { min-height: 28px; padding: 3px 12px; }
 .mac .list button:hover:not(:disabled), .mac .menu button:hover:not(:disabled) { background: var(--fill); }
 .mac .menu { position: absolute; min-width: 168px; padding: 5px; border-radius: 9px; background: var(--card); border: .5px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.26); font-size: 13px; }
+.ios .mask:has(.menu) { background: none; }
+.ios .menu { position: absolute; display: flex; border-radius: 12px; overflow: hidden; background: var(--card); box-shadow: 0 6px 24px rgba(0,0,0,.3); outline: none; }
+.ios .menu button { width: auto; min-width: 72px; min-height: 44px; padding: 0 18px; border-radius: 0; text-align: center; font-size: 16px; }
+.ios .menu button + button { border-left: .5px solid var(--line); }
 .menu button { display: block; width: 100%; min-height: 28px; padding: 4px 10px; border-radius: 5px; text-align: left; }
 .menu button:disabled { opacity: .4; }
 .menu hr { border: 0; border-top: .5px solid var(--line); margin: 5px 10px; }
@@ -210,6 +215,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
     <button data-key="Escape"><span>esc</span></button><button data-key="Tab"><span>tab</span></button>
     <button data-latch="ctrl" aria-label="Control" aria-pressed="false"><span>⌃</span></button><button data-latch="alt" aria-label="Option" aria-pressed="false"><span>⌥</span></button><button data-latch="shift" aria-label="Shift" aria-pressed="false"><span>⇧</span></button>
     <button data-key="ArrowLeft" aria-label="左"><span>←</span></button><button data-key="ArrowUp" aria-label="上"><span>↑</span></button><button data-key="ArrowDown" aria-label="下"><span>↓</span></button><button data-key="ArrowRight" aria-label="右"><span>→</span></button>
+    <button id="paste" aria-label="粘贴"><span><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="16" rx="2.5"/><rect x="9" y="3" width="6" height="4" rx="1.2"/><path d="M9 12h6M9 16h4"/></svg></span></button>
   </div>
 </div>
 <script type="module" src="src/main.mjs"></script>
