@@ -60,7 +60,7 @@ test('清单里的设置声明：至多一行的列表，默认空，能整值�
 test('策略状态：没有、读不懂、已过期、超限、有效，边界按到期时刻与 7 天算；overrides 不写按关', () => {
   const now = Date.parse('2027-01-01T00:00:00Z'), state = value => mergePolicy(value, now).state, until = '2027-01-02T00:00:00Z';
   for (const value of [undefined, null, []]) assert.equal(state(value), 'none');
-  for (const value of ['x', { until }, [{ until }, { until }], [null], [[]], [{}], [{ until: 5 }], [{ until: '' }], [{ until: 'tomorrow' }], [{ until: '2027-01-02' }], [{ until: '2027-01-02T00:00:00' }],
+  for (const value of ['x', { until }, [{ until }, { until }], [null], [[]], [{}], [{ until: 5 }], [{ until: [until] }], [{ until: { until } }], [{ until: null }], [{ until: '' }], [{ until: 'tomorrow' }], [{ until: '2027-01-02' }], [{ until: '2027-01-02T00:00:00' }],
     [{ until: '2027-13-02T00:00:00Z' }], [{ until: '2027-01-01T24:00:00Z' }], [{ until: '2027-01-01T23:60:00Z' }], [{ until: '2027-01-01T23:59:60Z' }], [{ until: '2027-01-02T00:00:00+24:00' }],
     [{ until: '2027-01-02T00:00:00+08:60' }], [{ until, overrides: 'true' }], [{ until, overrides: null }], [{ until, extra: 1 }]]) assert.equal(state(value), 'unreadable', JSON.stringify(value));
   for (const [end, expected] of [['2026-12-31T23:59:59Z', 'expired'], ['2027-01-01T00:00:00Z', 'expired'], ['2027-01-01T08:00:00+08:00', 'expired'], ['2027-01-01T08:01+08:00', 'valid'],
@@ -116,6 +116,7 @@ test('策略不成立时出批准卡并写明：已过期、超过 7 天、读�
     ['已过期', policy({ until: past }), `合并策略已在 ${past} 到期，这次按没有合并策略处理。`],
     ['超过 7 天', policy({ until: far }), `合并策略的设置写得不对（到期时间 ${far} 超过现在起 7 天），这次按没有合并策略处理。`],
     ['时间没带时区', policy({ until: '2027-01-02T00:00:00' }), '合并策略的设置写得不对（until 不是有效的带时区时间），这次按没有合并策略处理。'],
+    ['时间包在数组里', policy({ until: [later()] }), '合并策略的设置写得不对（until 不是有效的带时区时间），这次按没有合并策略处理。'],
     ['两行', policy({}, setting([...row, ...row])), '合并策略的设置写得不对（只能写一行，列是 until 与 overrides），这次按没有合并策略处理。'],
     ['开工来历是 other', policy({}, { CODA_RUN_START: 'other' }), '合并策略有效，但这次交付不是你本人开工的，这次仍需你批准。'],
     ['没有 CODA_RUN_START', policy({}, { CODA_RUN_START: undefined }), '合并策略有效，但这个版本的 Coda 没有提供开工来历，不能确认是你本人开工的，这次仍需你批准。'],

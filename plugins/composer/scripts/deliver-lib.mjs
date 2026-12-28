@@ -175,7 +175,9 @@ export function mergePolicy(setting, now) {
   if (setting === undefined || setting === null || Array.isArray(setting) && !setting.length) return { state: 'none' };
   const unreadable = problem => ({ state: 'unreadable', problem });
   if (!Array.isArray(setting) || setting.length > 1 || !isObject(setting[0])) return unreadable('只能写一行，列是 until 与 overrides');
-  const [{ until, overrides = false, ...unknown }] = setting, [, local] = ZONED_TIME.exec(until) ?? [];
+  const [{ until, overrides = false, ...unknown }] = setting;
+  // 正则与 Date.parse 会把别的类型隐式转成字符串（单元素数组能过），先按类型判。
+  const [, local] = typeof until === 'string' && ZONED_TIME.exec(until) || [];
   // Date 会把 2 月 30 日、24:00 进位成下一个有效时刻：按 UTC 读回来对不上原文的不算有效时间。
   const end = local && new Date(`${local}Z`).toJSON()?.startsWith(local) ? Date.parse(until) : NaN;
   if (Object.keys(unknown).length) return unreadable('有不认识的列');
