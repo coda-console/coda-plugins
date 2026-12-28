@@ -376,13 +376,13 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
   | 长期登录 | `long-lived` | `claude setup-token` | 一年有效的令牌，存在插件状态目录的 `setup-token`，权限 0600，不续期，到期后重新登录 |
 
   **以最后一次从 Coda 登录的为准**：长期登录存下令牌后，这台机器上 Coda 的 Claude 会话都用它。之后做成一次用户登录就删掉它。在终端里用 `claude` 登录不改变 Coda 用哪一份。环境里配置了 token 文件（`CODA_CLAUDE_OAUTH_TOKEN_FILE`）、OAuth token、API key、`ANTHROPIC_BASE_URL`、自定义请求头或云服务商时，仍用那些配置，不用存下的令牌，添加窗口里写明。
-  取哪份登录只在 `agent/auth.mjs` 里定（`chosenLogin`）：存下的令牌当作 token 文件交给下游，普通、封装和借用会话，以及出借目录与 Nocturne 预检都照此。已打开的会话空闲时，下一条输入前若发现令牌新存、换了或删了，就换一个用新登录的 CLI 接着做；还有后台任务时留到任务结束后。
+  取哪份登录只在 `agent/auth.mjs` 里定（`chosenLogin`）：存下的令牌当作 token 文件交给下游，普通、封装和借用会话，以及出借目录与 Nocturne 预检都照此。已打开的会话空闲时，下一条输入前若发现令牌新存、换了或删了，就换一个用新登录的 CLI 接着做，之后的额度算在新账号上；还有后台任务时留到任务结束后。存下的令牌读不了（如权限不是 0600）时拒绝那条输入，不用旧登录接着做，修好后下一条照常。
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。
   只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码或令牌）；报完才算登录结束，报失败登录就失败。
   20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示；长期登录的输出是画在终端上的，不取，写「Claude 登录没有完成，请重新登录。」。
   随后 `coda ask` 要授权码（`{ input: authorizationCode }`），用户贴回的授权码须是完整的 `<码>#<state>` 才交给 CLI：缺了一半写「授权码不完整」。链接写明 `state` 的，不相符就结束登录，写「授权码不对」；链接不透明的，是不是这次登录的由 CLI 核对。
   授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的，与说授权码没有被接受的（两种情形下 CLI 可能接着等，登录在这里结束）。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
-  `claude setup-token` 只在终端里能用：由系统自带的 `script` 给它一个 1000 列宽的终端，链接和令牌不会折行，`script` 的记录写到 `/dev/null`。这台机器没有 `script`（util-linux）时长期登录做不了，会写明原因，用户登录不受影响。
+  `claude setup-token` 只在终端里能用：由系统自带的 `script` 给它一个 1000 列宽的终端，链接和令牌不会折行；令牌要整行显示完才算拿到，中途断掉的不存。`script` 的记录写到 `/dev/null`。这台机器没有 `script`（util-linux）时长期登录做不了，会写明原因，用户登录不受影响。
   PKCE 与令牌交换由 Claude CLI 负责。
   SDK 0.3.354 的登录输出与原生二进制包布局是这里的版本边界，升级时复核。
 

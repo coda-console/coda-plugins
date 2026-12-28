@@ -74,6 +74,8 @@ if (process.argv[2] === 'setup-token') {
     writeFileSync(join(process.env.CLAUDE_CONFIG_DIR, 'typed'), typed);
     if (process.env.TEST_REFUSED) return say("OAuth error: That code wasn't accepted. " + typed + ' Press Enter to retry');
     if (process.env.TEST_FAIL) return say('OAuth error: something else ' + typed);
+    // Gone in the middle of drawing it, all but its last characters out.
+    if (process.env.TEST_CUT) return process.stdout.write(process.env.TEST_TOKEN.slice(0, -4), () => process.exit(0));
     say('Your OAuth token (valid for 1 year):'); say(process.env.TEST_TOKEN); say("Store this token securely. You won't be able to see it again.");
     if (!process.env.TEST_STAYS) process.exit(0);
   });
@@ -216,7 +218,7 @@ test('the long-lived login gives its CLI a terminal, and keeps the token it show
 
 test('a long-lived login not completed says why and keeps the login before; a token cut short is none', async t => {
   for (const [extra, code, error] of [[{ TEST_REFUSED: '1' }, 'one-time-code#any-state', '授权码没有通过：可能不完整、已过期、已用过，或来自另一次登录，请重新登录。'],
-    [{ TEST_FAIL: '1' }, 'one-time-code#any-state', 'Claude 登录没有完成，请重新登录。'], [{ TEST_TOKEN: token.slice(0, 40) }, 'one-time-code#any-state', 'Claude 登录没有完成，请重新登录。'],
+    [{ TEST_FAIL: '1' }, 'one-time-code#any-state', 'Claude 登录没有完成，请重新登录。'], [{ TEST_CUT: '1' }, 'one-time-code#any-state', 'Claude 登录没有完成，请重新登录。'], [{ TEST_TOKEN: token.slice(0, 40) }, 'one-time-code#any-state', 'Claude 登录没有完成，请重新登录。'],
     [{}, 'one-time-code', INCOMPLETE]]) {
     const { dir, env } = await sdk(t), coda = await fakeCoda(dir, env({ CODA_PLUGIN_STATE: dir, TEST_TOKEN: token, ...extra }), { code });
     await writeFile(join(dir, 'setup-token'), 'before', { mode: 0o600 });
@@ -233,7 +235,8 @@ test('a long-lived login not completed says why and keeps the login before; a to
   assert.equal(await login.ended, 1);
   assert.equal(lastLine(login.stderr), '这台机器没有 script 命令（util-linux），做不了长期登录，请改用「用户登录」。');
   assert.equal(setupToken(`${token.slice(0, 95)}\r\n${token}\r\n`), token);
-  assert.equal(setupToken(token.slice(0, 60)), null);
+  assert.equal(setupToken(`${token.slice(0, 60)}\r\n`), null);
+  assert.equal(setupToken(token), null, 'not known to be whole before its line ends');
 });
 
 test('signing in with the account takes the place of a stored long-lived login, once it is done; a way not known is refused', async t => {

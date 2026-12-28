@@ -53,9 +53,10 @@ const coda = (...args) => new Promise((done, fail) => execFile('coda', args, (er
 const PROMPT = /Paste code here if prompted\s*>?/g;
 const lastLine = text => stripVTControlCharacters(text).replace(PROMPT, '').split('\n').map(line => line.trim()).filter(Boolean).at(-1);
 
-// The token `claude setup-token` shows, among all it drew: the longest. One cut short, by a line it went over, is none.
+// The token `claude setup-token` shows, among all it drew: the longest that has its line to itself up to the end of it. One cut short,
+// by the CLI ending in the middle of it or by a line it went over, is none.
 export function setupToken(output) {
-  const found = stripVTControlCharacters(output).match(/sk-ant-oat01-[A-Za-z0-9_-]{80,}/g) ?? [];
+  const found = stripVTControlCharacters(output).match(/sk-ant-oat01-[A-Za-z0-9_-]{80,}(?=[ \r]*\n)/g) ?? [];
   return found.reduce((longest, token) => token.length > longest.length ? token : longest, '') || null;
 }
 
@@ -70,11 +71,12 @@ function accountLogin(binary, env) {
 // `claude setup-token` draws on a terminal and reads its keys: script(1) gives it one, of lines too wide for the link or the token to
 // go over, and keeps no copy. Its input has to be a pipe, which Node's own are not (macOS's script refuses a socket): `cat` makes it.
 // The terminal is a session of its own, so the CLI is ended by its PID, said first. `cat` ends with its input, once the terminal has.
-const ENDED = 'coda-terminal-ended';
+// Said after whatever the CLI left on its line, it is no part of a token begun there.
+const ENDED = '#coda-terminal-ended';
 function longLivedLogin(binary, env) {
   const inner = 'stty cols 1000 rows 50; echo "coda-pid:$$"; exec "$CODA_CLAUDE_BINARY" setup-token';
   const terminal = process.platform === 'darwin' ? 'script -q /dev/null /bin/sh -c "$CODA_CLAUDE_TERMINAL"' : 'script -qfec "$CODA_CLAUDE_TERMINAL" /dev/null';
-  const child = spawn('/bin/sh', ['-c', `cat | { ${terminal}; echo ${ENDED}; }`], { stdio: ['pipe', 'pipe', 'pipe'],
+  const child = spawn('/bin/sh', ['-c', `cat | { ${terminal}; echo '${ENDED}'; }`], { stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...env, TERM: 'xterm-256color', CODA_CLAUDE_BINARY: binary, CODA_CLAUDE_TERMINAL: inner } });
   let output = '', pid = null;
   child.stdout.on('data', chunk => {

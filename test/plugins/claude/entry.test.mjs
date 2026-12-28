@@ -16,7 +16,7 @@ import { describeChange } from '../../../plugins/claude/agent/permissions.mjs';
 import { OTHER } from '../../../plugins/claude/agent/questions.mjs';
 import { nextRun } from '../../../plugins/claude/agent/waits.mjs';
 import { dropToken, sdkEnvironment, storeToken, storedLogin } from '../../../plugins/claude/agent/auth.mjs';
-import { serviceSettings } from '../../../plugins/claude/agent/providers.mjs';
+import { chosenServices, serviceSettings } from '../../../plugins/claude/agent/providers.mjs';
 import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { ToolCallCache } from '../../../plugins/claude/agent/tools.mjs';
 import { accountHash } from '../../../plugins/claude/agent/limits.mjs';
@@ -1046,6 +1046,30 @@ test('the plan windows a session reports are told to Coda as `_coda/quota` of th
   assert.equal(c.session.turnLimits, oneWindow, 'the failure classification still has what the event said');
 });
 
+test('the quota told after another login is of its account, made on a chosen service\'s model too, once back on Claude\'s own', async t => {
+  const sdk = signedInAs('a@example.com'), { query } = sdk;
+  // The account is the one of the token the query was started with.
+  sdk.query = options => { const made = query(options), read = made.initializationResult.bind(made), token = options.options.env.CLAUDE_CODE_OAUTH_TOKEN;
+    made.initializationResult = async () => { const result = await read(); return token ? { ...result, account: { ...result.account, email: 'b@example.com' } } : result; }; return made; };
+  const c = await setup(t, { sdk, environment: sdkEnvironment });
+  const service = await modelService(t);
+  c.session.env = { ...unsigned(), ...service.env, CODA_PLUGIN_STATE: c.cwd };
+  c.session.services = chosenServices(c.session.env);
+  await c.open();
+  await c.prompt('rate-limit');
+  await storeToken('sk-ant-oat01-other', c.session.env);
+  await c.prompt('rate-limit');
+  assert.deepEqual(quotas(c).map(q => q.accountId), ['a@example.com', 'b@example.com'].map(accountHash));
+  const model = value => c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value });
+  await model('magpie/anthropic/fake/alpha');
+  await dropToken(c.session.env);
+  await c.prompt('rate-limit');
+  assert.equal(quotas(c).length, 2);
+  await model('fixture-model-v1');
+  await c.prompt('rate-limit');
+  assert.deepEqual(quotas(c).slice(2).map(q => q.accountId), [accountHash('a@example.com')]);
+});
+
 test('a session without an account email reports quota under a stable local identity', async t => {
   const first = await setup(t, { sdk: signedInAs(null) });
   const sameMachine = await setup(t, { sdk: signedInAs(null), env: { CODA_PLUGIN_STATE: first.cwd } });
@@ -1201,6 +1225,15 @@ test('a session open while a long-lived login is stored, replaced or removed goe
   await until(() => c.session.resting);
   await turn('six');
   assert.equal(token(), 'sk-ant-oat01-second');
+  // One that cannot be read: each input is refused, none goes on with the login before, until it can.
+  await storeToken('sk-ant-oat01-third', c.session.env);
+  await chmod(join(c.cwd, 'setup-token'), 0o644);
+  const kept = queries.get(c.sessionId), given = kept.received.length;
+  for (const text of ['refused', 'refused again']) assert.match((await c.prompt(text)).error.message, /mode 0600/);
+  assert.deepEqual([queries.get(c.sessionId), kept.received.length], [kept, given]);
+  await chmod(join(c.cwd, 'setup-token'), 0o600);
+  await turn('read again');
+  assert.equal(token(), 'sk-ant-oat01-third');
   await dropToken(c.session.env);
   await turn('seven');
   assert.equal(token(), undefined);

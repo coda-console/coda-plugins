@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -221,6 +221,14 @@ test('an isolated CLI is replaced for the next input once a long-lived login is 
     assert.equal((await turn('next')).stopReason, 'end_turn');
     assert.deepEqual([launches.length, token()], [count, expected]);
   }
+  // One that cannot be read: each input is refused, no CLI started on the login before, until it can.
+  await storeToken('sk-ant-oat01-third', session.env);
+  await chmod(join(state, 'setup-token'), 0o644);
+  for (let i = 0; i < 2; i++) await assert.rejects(turn('refused'), /mode 0600/);
+  assert.equal(launches.length, 4);
+  await chmod(join(state, 'setup-token'), 0o600);
+  assert.equal((await turn('read again')).stopReason, 'end_turn');
+  assert.deepEqual([launches.length, token()], [5, 'sk-ant-oat01-third']);
   assert.deepEqual(ends, []);
 });
 

@@ -193,8 +193,9 @@ export class ClaudeSession {
     // `titleWaits`: what stops each wait for a turn's title (settleIsolatedTitle), as Coda stops the session's work (cancel).
     if (borrowed?.isolated) { this.pendingInputs = []; this.lifetime = new AbortController(); this.titleWaits = new Set(); }
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
-    // Which long-lived login stored for Coda its CLI was started with (auth.mjs storedLogin), null for none.
-    this.storedLogin = null;
+    // Which long-lived login stored for Coda its CLI is started with (auth.mjs storedLogin), null for none; and whether the account of
+    // the login there is now is known (`account`), read of a query on Claude's own API.
+    this.storedLogin = null; this.identified = false;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
@@ -323,8 +324,8 @@ export class ClaudeSession {
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
       else if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
       if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
-      this.storedLogin = storedLogin(this.env);
-      const environment = await this.environment(this.env);
+      const login = storedLogin(this.env), environment = await this.environment(this.env);
+      this.storedLogin = login;
       this.sessionId = resume ?? randomUUID();
       // Bound before the first run: one that fails may already have written the session's history in the Linux sandbox.
       if (this.sandbox) await this.bind();
@@ -538,13 +539,15 @@ export class ClaudeSession {
     this.pump = this.consume(this.query).then(() => ended.abort(failure('Claude 会话在初始化时结束', -32001)));
   }
   // The long-lived login stored for Coda was made, replaced or removed (auth.mjs) since the CLI running was started: the next is
-  // started with what is chosen now.
+  // started with what is chosen now. One that cannot be read fails the input it is asked for, and is asked for again at the next: the
+  // login is taken for changed until it is had.
   async relogin() {
-    this.storedLogin = storedLogin(this.env);
-    const chosen = await this.environment(this.env);
+    const login = storedLogin(this.env), chosen = await this.environment(this.env);
     for (const name of ['CODA_CLAUDE_OAUTH_TOKEN_FILE', ...authOverrides]) {
       if (chosen[name] === undefined) delete this.launch.env[name]; else this.launch.env[name] = chosen[name];
     }
+    // What was known of the account before is not this one's.
+    this.storedLogin = login; this.identified = false; this.account = null; this.turnLimits = this.window = null;
   }
   // What says which login the lender has: the stored one, else Claude Code's own (layer.mjs currentLogin).
   async lentLogin(signal) {
@@ -563,9 +566,10 @@ export class ClaudeSession {
       this.pump.then(() => { throw failure('Claude 会话在初始化时结束', -32001); }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(failure('Claude 初始化超时', -32001)), this.initializationTimeoutMs); })])
       .finally(() => clearTimeout(timer));
-    // Borrowed queries initialize again on wake. A service reroute in a regular session
-    // must not replace the identity of its original Claude login.
-    if (!this.borrowed && this.phase !== 'starting') return result;
+    // Borrowed queries initialize again on wake. A regular session's is of its Claude login, read once for each: a query on a
+    // service's model does not say it, nor does moving to one and back replace it.
+    if (!this.borrowed && (this.identified || this.serviceModel)) return result;
+    this.identified = true;
     const { account } = result;
     const email = account?.email;
     this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
