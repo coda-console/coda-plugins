@@ -176,9 +176,9 @@ test('the catalog follows the lending setting, and a probe of an earlier one is 
   f.probes[1].resolve({ supported: false, message: 'stale' });
   await stale;
   assert.deepEqual(await f.now(), READY);
-  // The same setting told again asks nothing.
+  // The same setting told again, beside another, asks nothing.
   const offers = f.offers.length;
-  await f.set({ ...NOCTURNE, 'claude.idleCompaction': true });
+  await f.set({ ...NOCTURNE, 'claude.modelProviders': [] });
   assert.equal(f.offers.length, offers);
   await f.set({});
   assert.deepEqual(await f.now(), SEALED);

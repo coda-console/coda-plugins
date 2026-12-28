@@ -1697,7 +1697,7 @@ test('a prompt stopped while the turn for what was said into it is going ends wi
   assert.ok(usage[1] < c.out.findIndex(m => m.result?.stopReason === 'cancelled'), 'answered as the turn going ended');
 });
 
-// Compaction before the cache expires (compaction.mjs): the plugin's lifecycle process decides by what each turn tells of the
+// Compaction before the cache expires (compaction.mjs): Coda's own lifecycle process decides by what each turn tells of the
 // main thread's cache, and Coda asks the session compacted (`_coda/session/compact`). A clock moved by hand, and what a
 // response of the main thread says of its context and its cache.
 const HOUR_CACHE = { input_tokens: 2, cache_read_input_tokens: 170000, cache_creation_input_tokens: 3000,
