@@ -205,7 +205,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 目录探测要求预检的 `supported` 和 `ready` 通过。打开会话时另带 `CODA_ISOLATED_DIR`，还要求 `startable` 通过且退出码为 0。拒绝码取自报告的 `readiness.reason`（小写字母、数字和连字符，最长 64 个字符，如 `busy`、`engine-changed`；缺失或不合格时为 `unavailable`）。公开说明取自 `readiness.message`，要求是不含换行和 NUL 的非空字符串，否则用插件对该码的说明；插件没收录的码说明为 `Nocturne 预检拒绝（<码>）`。打开会话被拒时，ACP 错误的 `data.reason` 带上拒绝码。`readiness.detail` 和 stderr 不对外展示。
 
-**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`、`startup-files`，`harness.sha256` 是本机 CLI 的摘要。`startupFiles` 同上。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。
+**描述。** `requires` 为 `workspace`、`transparent-stdio`、`linux-native`、`linux-exec`、`startup-files`，`harness.sha256` 是本机 CLI 的摘要。`startupFiles` 同上。显式凭据（`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 或 `CODA_CLAUDE_OAUTH_TOKEN_FILE`）经环境变量传入。未设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时补 `1`。`exec.rules` 将客体的 `/usr/bin/git` 和 `/bin/git` 以 `ENOENT` 隐藏，避免 Claude Code 自身在远程挂载的工作区（含整机目录下的外部 Git worktree `.git` 目录）上运行客体 `git`；转发到项目机的 shell 命令仍使用项目机的 `git`。
 
 `linux-exec`（1.32.0 起）用来把 shell 转发到项目机，需要 Nocturne 运行器 2.5.0。旧运行器会拒绝打开并提示升级，命令不会改在出借机上执行。
 

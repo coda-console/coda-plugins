@@ -31,6 +31,10 @@ const STARTUP = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp
   '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
   '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
+const HIDDEN_GIT = [
+  { path: '/usr/bin/git', action: 'refuse', errno: 'ENOENT' },
+  { path: '/bin/git', action: 'refuse', errno: 'ENOENT' },
+];
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
 
@@ -128,7 +132,7 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
       env: { ...KEY, ANTHROPIC_BASE_URL: 'http://127.0.0.1:4200/v1', CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', SHELL: '/bin/bash', TZ: 'Asia/Tokyo',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
         CLAUDE_CODE_SHELL_PREFIX: claudeDescriptor(launch, home, { linux: false }).harness.env.CLAUDE_CODE_SHELL_PREFIX } },
-    exec: { rules: [{ path: '/bin/zsh', action: 'provider' }], env: { inherit: ['TERM', 'LANG'] } },
+    exec: { rules: [{ path: '/bin/zsh', action: 'provider' }, ...HIDDEN_GIT], env: { inherit: ['TERM', 'LANG'] } },
     home: { directories: ['.claude'], files: { '.claude/shell-snapshots': '', '.coda-mcp.json': JSON.stringify({ mcpServers: {
       controller: { type: 'http', url: 'http://127.0.0.1:4100/abc' }, other: { type: 'http', url: 'http://127.0.0.1:4100/abc/other' } } }) } },
     network: { tcpDefault: 'deny', tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } },
@@ -220,12 +224,15 @@ test('whatever the sandbox lacks or does not take refuses the session, new or bo
 
 test('a native login on Linux: the file alone, its refresh address, and a runner that takes it', async t => {
   await fakeCli(t);
-  const describe = env => claudeDescriptor({ command: '/sdk/claude', args: [], env }, '/home', linux);
+  const describe = (env, options) => claudeDescriptor({ command: '/sdk/claude', args: [], env }, '/home', { ...linux, ...options });
   const same = (...targets) => Object.fromEntries(targets.map(target => [target, target]));
-  const { requires, credentials, network } = describe({});
+  const { requires, credentials, exec, network } = describe({});
   assert.deepEqual(requires, ['workspace', 'transparent-stdio', 'linux-native', 'linux-exec', 'startup-files', 'credentials', 'credential-writeback']);
   assert.deepEqual(credentials, [{ id: 'login', version: 'v1', format: 'json', writeback: true,
     path: '/workspace/view/home/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }]);
+  assert.deepEqual(exec.rules, [{ path: '/bin/zsh', action: 'provider' }, ...HIDDEN_GIT]);
+  assert.deepEqual(describe({}, { execRead: true }).exec.rules, [{ path: '/bin/zsh', action: 'provider' }, ...HIDDEN_GIT,
+    { path: '/usr/bin/rg', action: 'provider-read', program: 'rg', local: '/sdk/claude', argv0: 'rg' }]);
   assert.deepEqual(network.tcp, same('api.anthropic.com:443', 'platform.claude.com:443'));
   assert.deepEqual(describe({ ANTHROPIC_BASE_URL: 'https://models.example' }).network.tcp, same('models.example:443', 'platform.claude.com:443'));
   assert.equal(describe(KEY).credentials, undefined);
@@ -284,7 +291,7 @@ test('the check takes the CLI\'s digest on descriptor 3, the session\'s director
   assert.deepEqual(calls.map(call => [call.command, call.session]), [['check', undefined], ['check', directory]]);
   assert.equal(calls[0].descriptor.harness.sha256, hash('sha256', cli));
   assert.deepEqual(calls[0].descriptor.startupFiles, STARTUP);
-  assert.deepEqual(calls[0].descriptor.exec.rules.map(rule => rule.action), ['provider']);
+  assert.deepEqual(calls[0].descriptor.exec.rules, [{ path: '/bin/zsh', action: 'provider' }, ...HIDDEN_GIT]);
   assert.equal(calls[0].descriptor.harness.env.USE_BUILTIN_RIPGREP, undefined);
 });
 
@@ -294,7 +301,12 @@ test('the check of a runner with `exec-read` is of the description it will run, 
   const selected = await layerUnready(enabled(runner), undefined, KEY, undefined, linux);
   assert.equal(selected.supportsExecRead, true);
   const [{ descriptor }] = await runner.calls('check');
-  assert.deepEqual(descriptor.exec.rules.map(rule => rule.action), ['provider', 'provider-read']);
+  assert.deepEqual(descriptor.exec.rules.map(rule => [rule.path, rule.action, rule.errno]), [
+    ['/bin/zsh', 'provider', undefined],
+    ['/usr/bin/git', 'refuse', 'ENOENT'],
+    ['/bin/git', 'refuse', 'ENOENT'],
+    ['/usr/bin/rg', 'provider-read', undefined],
+  ]);
   assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
 });
 

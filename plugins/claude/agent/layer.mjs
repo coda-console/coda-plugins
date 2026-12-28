@@ -50,6 +50,12 @@ const SHELL = '/bin/bash';
 // The one shell whose starts go to the project machine (lend@1 `exec`, which runs that machine's login shell for it), with these
 // alone of the guest's environment.
 const FORWARDED = { path: '/bin/zsh', action: 'provider' }, FORWARDED_ENV = { inherit: ['TERM', 'LANG'] };
+// Aligned with Mac's `ABSENT`: Linux hides the guest's `git` through `exec.rules` so Claude Code never scans a remote-mounted
+// workspace (or an external worktree `.git` directory under `machine-tree`); forwarded commands still run the project machine's `git`.
+const LINUX_HIDDEN_GIT = [
+  { path: '/usr/bin/git', action: 'refuse', errno: 'ENOENT' },
+  { path: '/bin/git', action: 'refuse', errno: 'ENOENT' },
+];
 // Claude Code ends each command with `&& pwd -P >| <its own temporary file>`, a path of the guest's that the project machine does not
 // have: the command would fail for it. This prefix, run in the guest, takes exactly that off and has the project machine's shell run
 // the rest: one start a command. That shell is started by its bare name, found at /bin/zsh on the guest's PATH: the runner puts the
@@ -244,7 +250,7 @@ export function claudeDescriptor({ command, args, env }, home, { linux = linuxNa
         path: GUEST_HOME + '/.claude/.credentials.json', stagingPrefix: '.credentials.json.' }] },
       harness: { source: command, sha256, jit: true, argv, env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars } },
       home: guestHome,
-      exec: { rules: [FORWARDED, ...reads], env: FORWARDED_ENV },
+      exec: { rules: [FORWARDED, ...LINUX_HIDDEN_GIT, ...reads], env: FORWARDED_ENV },
       network: { tcpDefault: 'deny', tcp },
       limits: { memoryMiB: 768, pids: 256, tmpBytes: 67108864, homeBytes: 536870912, homeFiles: 16384, timeout: RUN_LIMIT },
       startupFiles: CLAUDE_STARTUP_FILES,
