@@ -79,16 +79,36 @@ export function modelsProblem(ids) {
   return new Set(ids).size === ids.length ? null : '型号有重复';
 }
 
+// 新址的限制同 @coda-console/protocol/address：参数解码后不含控制字符与改变显示方向的字符，值至多 4096、整串至多 8192 个 UTF-8 字节（键只认 `model`，到不了 128 字节的上限）。
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const VALUE_BYTES_MAX = 4096, ADDRESS_BYTES_MAX = 8192;
+const bytesOf = text => new TextEncoder().encode(text).length;
+
 /**
  * 粘贴或输入的模型服务引用 `coda://<接口名>/<UUID>?model=<型号>`：给回 `{ kind, id, model? }`（id 小写，model 经 URL 解码）；不是这几种接口的服务引用给 null。
+ * 也收对象地址 `coda://coda.model/source/<UUID>`：它不说接口，`kind` 给 null，由可分享的模型清单（findRef）定；参数只认一个写法规范的 `model`，有别的、含隐藏字符或超长就给 null。
  */
 export function parseRef(text) {
+  const source = /^coda:\/\/coda\.model\/source\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?model=([^&#]*))?$/.exec(text.trim());
+  if (source) {
+    let named;
+    try { named = decodeURIComponent(source[2] ?? ''); } catch { return null; }
+    if (encodeURIComponent(named).replace(/[!'()*]/g, mark => `%${mark.charCodeAt(0).toString(16).toUpperCase()}`) !== (source[2] ?? '')) return null;
+    if (HIDDEN.test(named) || bytesOf(named) > VALUE_BYTES_MAX || bytesOf(source[0]) > ADDRESS_BYTES_MAX) return null;
+    return { kind: null, id: source[1], ...(named ? { model: named } : {}) };
+  }
   const match = /^coda:\/\/([a-z-]+)\/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\/?(?:\?([^#]*))?(?:#.*)?$/.exec(text.trim());
   if (!match || !MODEL_APIS.includes(match[1])) return null;
   const raw = (match[3] ?? '').split('&').find(part => part.startsWith('model='))?.slice(6);
   let model;
   try { model = raw ? decodeURIComponent(raw) : undefined; } catch { return null; }
   return { kind: match[1], id: match[2].toLowerCase(), ...(model ? { model } : {}) };
+}
+
+/** 可分享的模型条目（`{ id, raw: { kind } }`）里引用 `ref` 指的那一条；引用没说接口（`kind` 为 null）时以清单里的接口为准，对上不止一条就不认。没有给 undefined。 */
+export function findRef(items, { kind, id }) {
+  const found = items.filter(one => one.id.toLowerCase() === id && MODEL_APIS.includes(one.raw.kind) && (kind === null || one.raw.kind === kind));
+  return kind === null && found.length > 1 ? undefined : found[0];
 }
 
 /**

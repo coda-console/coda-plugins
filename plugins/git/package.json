@@ -4,7 +4,7 @@
   "displayName": "Git 源",
   "description": "登记本机 Git 源，提供只读 smart HTTP",
   "icon": { "symbol": "arrow.triangle.branch", "color": "orange" },
-  "version": "0.10.2",
+  "version": "0.10.3",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
   "type": "module",
@@ -44,8 +44,8 @@
             "input": { "type": "object", "additionalProperties": false }
           }
         },
-        "permissions": {
-          "fetch": { "title": "读取 Git 源和它的代码", "read": true, "streams": ["transport"] }
+        "capabilities": {
+          "fetch": { "title": "读取 Git 源和它的代码", "read": true, "streams": ["transport"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -98,15 +98,15 @@
             }
           }
         },
-        "permissions": {
-          "manage": { "title": "让这台机器的会话登记、查看、撤下这台机器上的 Git 源", "sessions": true, "operations": ["register", "get", "delete"] }
+        "capabilities": {
+          "manage": { "title": "让这台机器的会话登记、查看、撤下这台机器上的 Git 源", "operations": ["register", "get", "delete"], "audiences": { "plugin": { "sessions": true } } }
         }
       }
     ],
     "protocolImplementations": ["git/source@1", "git/registry@1"],
     "skills": ["skills/git-source"]
   },
-  "engines": { "node": ">=24", "coda": 66 },
+  "engines": { "node": ">=24", "coda": 108 },
   "license": "MIT",
   "repository": {
     "type": "git",

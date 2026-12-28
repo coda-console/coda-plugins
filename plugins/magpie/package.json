@@ -4,9 +4,9 @@
   "displayName": "Magpie",
   "description": "接入本机 Magpie 的模型服务",
   "icon": { "symbol": "bird.fill", "color": "indigo" },
-  "version": "1.9.6",
+  "version": "1.9.7",
   "engines": {
-    "coda": 52
+    "coda": 108
   },
   "categories": ["模型与账号"],
   "contributes": {
@@ -88,8 +88,8 @@
             }
           }
         },
-        "permissions": {
-          "read": { "title": "读取本机 Magpie 的同型号映射", "read": true, "operations": ["names"] }
+        "capabilities": {
+          "read": { "title": "读取本机 Magpie 的同型号映射", "read": true, "operations": ["names"], "audiences": { "plugin": {} } }
         }
       }
     ],

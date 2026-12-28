@@ -3,6 +3,7 @@
 // lookup-request 查回的三种结果。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { parseAddress } from '@coda-console/protocol/address';
 import { spaceFriends } from '../../../plugins/friends/lib/view-members.mjs';
 import * as models from '../../../plugins/friends/view/model-adapter.mjs';
 import { projectResources } from '../../../plugins/friends/view/resource-model.mjs';
@@ -416,6 +417,44 @@ test('按型号授权 · 粘贴引用：coda://<接口名>/<UUID>?model=<型号>
   assert.equal(models.parseRef(`coda://openai-completions/not-a-uuid?model=x`), null);
   assert.equal(models.parseRef(`coda://openai-completions/${SVC}?model=%E0%A4%A`), null, '坏编码不认');
   assert.equal(models.parseRef('Magpie'), null);
+});
+
+test('按型号授权 · 粘贴新址 coda://coda.model/source/<UUID>：不说接口（kind 为 null）；参数只认写法规范的 model，别的一律不认', () => {
+  const source = `coda://coda.model/source/${SVC}`;
+  assert.deepEqual(models.parseRef(` ${source} `), { kind: null, id: SVC });
+  assert.deepEqual(models.parseRef(`${source}?model=strata%2Fqwen4%20%28a%29`), { kind: null, id: SVC, model: 'strata/qwen4 (a)' });
+  assert.deepEqual(models.parseRef(`${source}?model=`), { kind: null, id: SVC });
+  for (const bad of [`${source}?effort=high`, `${source}?model=x&effort=high`, `${source}?effort=high&model=x`, `${source}?model=a&model=b`, `${source}?`, `${source}#x`, `${source}/`, `${source}?model=%E0%A4%A`, `${source}?model=a/b`,
+    `coda://coda.model/source/${SVC.toUpperCase()}`, `coda://coda.model/receiver/${SVC}`, `coda://coda.agent/instance/${SVC}`, `coda://alice.model/source/${SVC}`, 'coda://coda.model/source/x'])
+    assert.equal(models.parseRef(bad), null, bad);
+});
+
+test('按型号授权 · 粘贴新址：参数的字符与长度限制同协议包的 parseAddress——控制字符、改变显示方向的字符、超长的值与整串都不认', () => {
+  const source = `coda://coda.model/source/${SVC}`, refOf = model => `${source}?model=${encodeURIComponent(model)}`;
+  const same = (model, ok) => {
+    assert.equal(parseAddress(refOf(model)) !== null, ok, `协议包：${JSON.stringify(model.slice(0, 20))}`);
+    assert.deepEqual(models.parseRef(refOf(model)), ok ? { kind: null, id: SVC, model } : null, JSON.stringify(model.slice(0, 20)));
+  };
+  assert.equal(models.parseRef(`${source}?model=x%0Ay`), null);
+  for (const [from, to] of [[0, 0x1f], [0x7f, 0x9f], [0x61c, 0x61c], [0x200e, 0x200f], [0x202a, 0x202e], [0x2066, 0x2069]]) {
+    for (let code = from; code <= to; code++) same(`x${String.fromCharCode(code)}y`, false);
+    for (const code of [from - 1, to + 1]) if (code > 0x20 && code !== 0x7e) same(`x${String.fromCharCode(code)}y`, true);
+  }
+  same('a'.repeat(4096), true);
+  same('a'.repeat(4097), false);
+  same('型'.repeat(900), true);
+  same('型'.repeat(910), false);   // 值才 2730 字节，编码后整串超过 8192 字节
+});
+
+test('按型号授权 · 引用对清单：新址的接口以可分享清单里的为准、再套允许列表；对不上、不止一条都不认；旧址仍按接口与 ID', () => {
+  const item = (kind, id = SVC) => ({ id, raw: { kind } }), modern = models.parseRef(`coda://coda.model/source/${SVC}`), legacy = models.parseRef(`coda://openai-completions/${SVC}`);
+  const other = '00000000-0000-4000-8000-000000000001', chat = item(CHAT), speech = item(SPEECH);
+  assert.equal(models.findRef([item(CHAT, other), speech], modern), speech);
+  assert.equal(models.findRef([item(CHAT, other)], modern), undefined);
+  assert.equal(models.findRef([item('gemini-generate')], modern), undefined, '清单里是不能分享的接口');
+  assert.equal(models.findRef([chat, speech], modern), undefined, '同一个 ID 两种接口：不猜');
+  assert.equal(models.findRef([speech, chat], legacy), chat);
+  assert.equal(models.findRef([speech], legacy), undefined);
 });
 
 test('按型号授权 · 型号列表：问空间里 model-router 的策略记录（model-router/policy@1 models，leafId 是服务 ID），持有机那台优先、再本机、再别台，问不成问下一台；都不成或没有就抛错', async () => {

@@ -7,7 +7,7 @@
     "symbol": "brain",
     "color": "purple"
   },
-  "version": "1.1.1",
+  "version": "1.1.2",
   "coda": {
     "channels": [
       "stable",
@@ -916,10 +916,9 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "use": {
             "title": "按名读写空间里的具名研究记忆",
-            "sessions": true,
             "operations": [
               "list",
               "create",
@@ -929,13 +928,15 @@
               "recall",
               "zoom",
               "forget"
-            ]
+            ],
+            "audiences": { "plugin": { "sessions": true } }
           },
           "peer": {
             "title": "研究记忆插件在各机之间按名查询与转发读写（只给本插件自己）",
             "streams": [
               "peer"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }
@@ -952,7 +953,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 90
+    "coda": 108
   },
   "license": "MIT",
   "repository": {

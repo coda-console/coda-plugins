@@ -37,7 +37,7 @@ const FS_ALLOWED = new Set(['lib/store.mjs', 'lib/queue.mjs', 'lib/declarations.
 // 脚本只许 import 这些插件模块：开场脚本不加载引擎，认领脚本只经 service.mjs 的 claim 写。
 const SCRIPT_IMPORTS = { 'scripts/instructions.mjs': ['lib/declarations.mjs'], 'scripts/claim.mjs': ['lib/service.mjs', 'lib/definitions.mjs'] };
 // R5：清单里写死的部分（其余数字与 definitions.mjs 比）。
-const PROTOCOL = 'memory/engine@2', STREAM = 'peer', LEVEL = 90, MIN_VERSION = [1, 0, 0], TOOL_BYTES_MAX = 12288;
+const PROTOCOL = 'memory/engine@2', STREAM = 'peer', LEVEL = 108, MIN_VERSION = [1, 0, 0], TOOL_BYTES_MAX = 12288;
 const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'], [PROTOCOL]: [STREAM] };
 const FILES = ['main.mjs', 'lib', 'scripts', 'skills', 'README.md'];
 const SETTINGS = ['memory.wakeLines', 'memory.disabledNames'];
@@ -273,7 +273,7 @@ export function checkMemoryPlugin(root) {
   const r5 = message => add('R5 清单契约', message), same = isDeepStrictEqual;
   const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(manifest.version ?? '')?.slice(1).map(Number);
   if (!version || [0, 1, 2].map(k => Math.sign(version[k] - MIN_VERSION[k])).find(Boolean) === -1) r5(`version 须是不低于 ${MIN_VERSION.join('.')} 的 x.y.z，现在是 ${manifest.version}`);
-  if (manifest.engines?.coda !== LEVEL) r5(`engines.coda 须为 ${LEVEL}（工作区成员 members 与 CODA_WORKSPACE_MEMBERS 的 Level）`);
+  if (manifest.engines?.coda !== LEVEL) r5(`engines.coda 须为 ${LEVEL}（协议定义 capabilities 的 Level）`);
   if (!same(manifest.uses, USES)) r5(`uses 须恰为 ${JSON.stringify(USES)}`);
   if (!same(manifest.files, FILES)) r5(`files 须恰为 ${JSON.stringify(FILES)}`);
   if (manifest.optionalUses !== undefined) r5('不得有 optionalUses');
@@ -299,12 +299,13 @@ export function checkMemoryPlugin(root) {
   }
   if (!same(Object.keys(operations), OPERATIONS)) r5(`操作须恰为 ${OPERATIONS.join('、')}（按这个顺序），现在是 ${Object.keys(operations).join('、')}`);
   // 权限：公开工具一组开放给会话；私有流单独一组，不开放给会话，也不夹带操作。
-  if (!same(Object.keys(protocol.permissions ?? {}), ['use', STREAM])) r5(`permissions 须恰有 use 与 ${STREAM} 两组`);
-  if (!same(protocol.permissions?.use?.operations, OPERATIONS)) r5(`permissions.use.operations 须恰为 ${OPERATIONS.join('、')}`);
-  if (protocol.permissions?.use?.sessions !== true) r5('permissions.use.sessions 须为 true');
-  if (protocol.permissions?.use?.streams !== undefined) r5('permissions.use 不得含流：私有流不对会话开放');
-  const peer = protocol.permissions?.[STREAM] ?? {};
-  if (peer.sessions !== undefined || peer.operations !== undefined || peer.read !== undefined || !same(peer.streams, [STREAM])) r5(`permissions.${STREAM} 须只含流 ${STREAM}，不写 sessions、operations、read（私有流只给本插件自己）`);
+  const capabilities = protocol.capabilities ?? {};
+  if (!same(Object.keys(capabilities), ['use', STREAM])) r5(`capabilities 须恰有 use 与 ${STREAM} 两项`);
+  if (!same(capabilities.use?.operations, OPERATIONS)) r5(`capabilities.use.operations 须恰为 ${OPERATIONS.join('、')}`);
+  if (!same(capabilities.use?.audiences, { plugin: { sessions: true } })) r5('capabilities.use.audiences 须恰为 plugin 且 sessions 为 true');
+  if (capabilities.use?.streams !== undefined) r5('capabilities.use 不得含流：私有流不对会话开放');
+  const peer = capabilities[STREAM] ?? {};
+  if (!same(peer.audiences, { plugin: {} }) || peer.operations !== undefined || peer.read !== undefined || !same(peer.streams, [STREAM])) r5(`capabilities.${STREAM} 须只含流 ${STREAM}，audiences 恰为 plugin 且不写 sessions，不写 operations、read（私有流只给本插件自己）`);
   if (!same(Object.keys(protocol.streams ?? {}), [STREAM])) r5(`streams 须恰有 ${STREAM}`);
   if (manifest.contributes?.friendStreams !== undefined) r5('不得有 contributes.friendStreams：私有流不对好友开放');
   const keysDeep = (node, visit, path = '') => {
@@ -414,18 +415,18 @@ const SEEDS = [
   ['R4', '模块表里的文件没了', dir => rmSync(join(dir, PLUGIN, 'scripts/instructions.mjs'))],
   ['R5', '操作顺序', manifestEdit((manifest, protocol) => { const { wake, note, ...rest } = protocol.operations; protocol.operations = { note, wake, ...rest }; })],
   ['R5', '多一个操作', manifestEdit((manifest, protocol) => { protocol.operations.where = protocol.operations.recall; })],
-  ['R5', 'permissions 的操作', manifestEdit((manifest, protocol) => { protocol.permissions.use.operations.pop(); })],
-  ['R5', 'sessions', manifestEdit((manifest, protocol) => { protocol.permissions.use.sessions = false; })],
-  ['R5', '私有流开放给会话', manifestEdit((manifest, protocol) => { protocol.permissions.peer.sessions = true; })],
-  ['R5', '私有流进了 use 组', manifestEdit((manifest, protocol) => { protocol.permissions.use.streams = ['peer']; delete protocol.permissions.peer; })],
-  ['R5', '私有流组夹带操作', manifestEdit((manifest, protocol) => { protocol.permissions.peer.operations = ['forget']; protocol.permissions.use.operations = protocol.permissions.use.operations.filter(op => op !== 'forget'); })],
+  ['R5', 'capabilities 的操作', manifestEdit((manifest, protocol) => { protocol.capabilities.use.operations.pop(); })],
+  ['R5', 'sessions', manifestEdit((manifest, protocol) => { protocol.capabilities.use.audiences.plugin.sessions = false; })],
+  ['R5', '私有流开放给会话', manifestEdit((manifest, protocol) => { protocol.capabilities.peer.audiences.plugin.sessions = true; })],
+  ['R5', '私有流进了 use 组', manifestEdit((manifest, protocol) => { protocol.capabilities.use.streams = ['peer']; delete protocol.capabilities.peer; })],
+  ['R5', '私有流组夹带操作', manifestEdit((manifest, protocol) => { protocol.capabilities.peer.operations = ['forget']; protocol.capabilities.use.operations = protocol.capabilities.use.operations.filter(op => op !== 'forget'); })],
   ['R5', '私有流开放给好友', manifestEdit(manifest => { manifest.contributes.friendStreams = ['memory/engine@2/peer']; })],
   ['R5', '多一条流', manifestEdit((manifest, protocol) => { protocol.streams.dump = protocol.streams.peer; })],
   ['R5', '公开记录列出记忆本名单', manifestEdit((manifest, protocol) => { protocol.spec.properties.books = { type: 'string' }; })],
   ['R5', '公开记录的 spec 不封闭', manifestEdit((manifest, protocol) => { delete protocol.spec.additionalProperties; })],
   ['R5', '公开记录的 status 带上条数', manifestEdit((manifest, protocol) => { protocol.status.properties.total = { type: 'integer' }; })],
   ['R5', '协议退回 @1', manifestEdit((manifest, protocol) => { protocol.name = 'memory/engine@1'; manifest.contributes.protocolImplementations = ['memory/engine@1']; })],
-  ['R5', 'engines.coda 不是 90', manifestEdit(manifest => { manifest.engines.coda = 89; })],
+  ['R5', 'engines.coda 不是 108', manifestEdit(manifest => { manifest.engines.coda = 107; })],
   ['R5', 'input 里的旧 project 参数', manifestEdit((manifest, protocol) => { protocol.operations.wake.input.properties.project = { type: 'string' }; })],
   ['R5', 'name 没有规范名的 pattern', manifestEdit((manifest, protocol) => { delete protocol.operations.note.input.properties.name.pattern; })],
   ['R5', 'result 不封闭', manifestEdit((manifest, protocol) => { protocol.operations.list.result.additionalProperties = true; })],

@@ -4,6 +4,8 @@
 
 `nocturne` 和 `nocturne-lend` 采用[专有许可](./LICENSE)，仅允许作为 Coda 官方插件的组件通过 npm 原样免费安装和运行，其他权利由 coda-console 保留。
 
+`2.11.1` 的制品来自 nocturne 提交 `ec1d5bd`（[nocturne-linux-amd64-ec1d5bd](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-ec1d5bd)，归档 SHA-256 `eea0af53e0b260441535a6107cb108c702361256897b17a5be53c50516015836`，构建时设 `LAYER_VERSION=2.11.1`），修正整机目录（`machine-tree`）在高延迟出借机上很慢：工作区以上各级目录的清单整个会话保留，命令结束后一起核对，不再逐个重查；工作区外的目录属性保留 10 秒（原来 1 秒）。后台核对失败时丢掉旧的结果，重新去问。
+
 `2.11.0` 的制品来自 nocturne 提交 `d1587b3`（[nocturne-linux-amd64-d1587b3](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-d1587b3)，归档 SHA-256 `7b252d87848dfbaac783242db16378d909cf66026156ed8e128428a9226f87e7`，构建时设 `LAYER_VERSION=2.11.0`），新增运行器特性 `machine-tree`：描述要了它，出借会话就按原路径看到项目机的整棵目录树（系统目录和 `/workspace` 仍是出借机的），项目机上的会话临时目录另走一条连接。
 
 `2.10.2` 的制品来自 nocturne 提交 `f7f9bb1`（[nocturne-linux-amd64-f7f9bb1](https://github.com/coda-console/coda-plugins/releases/tag/nocturne-linux-amd64-f7f9bb1)，归档 SHA-256 `f1b273406367291e48c4120dcf9aa047ef2825d0987c0fa3b7d3961aedc7cbd0`，构建时设 `LAYER_VERSION=2.10.2`），出借会话里有命令在跑时照常使用文件缓存：不再停用属性、目录列表、启动预取和长期缓存，命令开始时也不清空；命令结束时仍等它的改动通知（至多 2 秒）并作废短时缓存。

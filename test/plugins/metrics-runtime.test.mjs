@@ -828,6 +828,37 @@ test('a target moved A to B and back to A while a sample is in flight has the ol
   assert.deepEqual([w.state().state, w.store.storage().sources.map(source => [source.sourceId, source.objectId, source.rawPoints])], ['ok', [['mac', oid('mac'), 1]]]);
 });
 
+test('a source that writes the same object by its new address while a sample is in flight is not rebound: the reply is kept, under the older address', async t => {
+  const w = await inflightWorld(t), modern = oid('mac').replace('coda://machines/', 'coda://coda.machine/machine/');
+  w.target = modern;
+  await w.scheduler.reconcile();
+  w.first.resolve({ samples: [gauge('cpu', 1)] });
+  await advance(1);
+  assert.deepEqual([w.state().state, w.store.storage().sources.map(source => [source.sourceId, source.objectId, source.rawPoints])], ['ok', [['mac', oid('mac'), 1]]]);
+  assert.deepEqual(w.scheduler.activeIds(), ['mac']);
+  w.behaviors.mac = async () => ({ samples: [gauge('cpu', 2)] });
+  await advance(10 * SEC, SEC);
+  assert.deepEqual([w.state().state, w.store.storage().sources.map(source => [source.objectId, source.rawPoints])], ['ok', [[oid('mac'), 2]]]);
+});
+
+test('a source first stored under coda-1control-21 that switches to the new address, even while a sample is in flight, keeps sampling into the same history', async t => {
+  const w = await inflightWorld(t), stored = oid('mac').replace('machines', 'coda-1control-21');
+  w.target = stored;
+  await w.scheduler.reconcile();
+  w.first.resolve({ samples: [gauge('cpu', 1)] });
+  await advance(1);
+  w.store.db.prepare('UPDATE sources SET object_id = ?').run(stored);
+  const second = Promise.withResolvers();
+  w.behaviors.mac = () => second.promise;
+  await advance(10 * SEC, SEC);
+  w.target = oid('mac').replace('coda://machines/', 'coda://coda.machine/machine/');
+  await w.scheduler.reconcile();
+  second.resolve({ samples: [gauge('cpu', 2)] });
+  await advance(1);
+  assert.deepEqual([w.state().state, w.store.storage().sources.map(source => [source.objectId, source.rawPoints])], ['ok', [[stored, 2]]]);
+  assert.deepEqual(w.scheduler.activeIds(), ['mac']);
+});
+
 test('a source whose objectId was rebound is refused by the store and drops out of the previews at once, while its history stays in storage', async t => {
   const w = world(t, { records: [machine, mine('mac'), mine('nas')] });
   let target = null;

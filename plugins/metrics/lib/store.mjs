@@ -41,11 +41,39 @@ export function decodeSeriesId(id) {
 
 // 规范对象地址：coda://<种类复数名>/<UUID>（种类 ^[a-z][a-z0-9-]{0,62}$，同 @coda-console/protocol 的 plural）。
 // 入参里的 UUID 大小写不限，归一化为小写；无 scheme 的裸字符串、别的 scheme、?query、#fragment、多余路径段都不是。
+// 内置对象的新址 coda://coda.<模块>/<类型>/<UUID>（严格小写、不带参数）换成同一对象的旧址，库里只存旧址；同一对象的几种旧址见 objectKeys。
+// 表同 @coda-console/protocol/address 的 BUILTIN_TYPES：有别名用别名，没有的用协议的转义短名；模型来源（model/source）说不出旧址的接口，不收。
+const BUILTIN_KINDS = {
+  'session/thread': 'threads', 'session/external': 'sessions', 'agent/instance': 'agents', 'agent/gateway': 'agent-gateways',
+  'agent/sandbox': 'agent-sandboxes', 'agent/runtime': 'coda-1agent-0runtime-21', 'agent/runtime-gateway': 'coda-1agent-0runtime-0gateway-21', 'agent/quota': 'coda-1agent-0quota-21',
+  'model/receiver': 'coda-1model-0receiver-21', 'workflow/workflow': 'coda-1workflow-21', 'workflow/run': 'workflow-runs', 'workflow/group': 'coda-1group-21',
+  'run/run': 'coda-1run-21', 'card/card': 'cards', 'project/project': 'projects', 'environment/environment': 'coda-1work-0environment-23',
+  'environment/external': 'coda-1environment-21', 'machine/machine': 'machines', 'machine/inbox': 'coda-1inbox-21', 'plugin/shared': 'coda-1shared-0plugin-21',
+  'resource/type': 'resource-types', 'resource/sample': 'coda-1resource-0sample-21', 'access/grant-book': 'coda-1resource-0grant-21', 'access/share-receiver': 'coda-1share-0receiver-21',
+  'composer/composer': 'coda-1composer-21',
+};
+// 有别名的内置类型，别名与它的协议的转义短名并存，指同一个对象（同上表的 aliases 与 traits）。
+const ALIAS_KINDS = {
+  threads: ['coda-1thread-21'], sessions: ['coda-1session-21'], agents: ['coda-1agent-21'], 'agent-gateways': ['coda-1agent-0gateway-21'], 'agent-sandboxes': ['coda-1agent-0sandbox-21'],
+  'workflow-runs': ['coda-1workflow-0run-21'], cards: ['coda-1card-21'], projects: ['coda-1project-21'], machines: ['coda-1machine-21', 'coda-1control-21', 'coda-1macos-21'], 'resource-types': ['coda-1resource-21'],
+};
+const SAME_KINDS = new Map(Object.entries(ALIAS_KINDS).flatMap(([alias, names]) => [alias, ...names].map(kind => [kind, [alias, ...names]])));
+const BUILTIN_ID = /^coda:\/\/coda\.([a-z][a-z0-9-]*\/[a-z0-9][a-z0-9-]*)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const OBJECT_ID = /^coda:\/\/([a-z][a-z0-9-]{0,62})\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 export function normalizeObjectId(value) {
-  const match = typeof value === 'string' ? OBJECT_ID.exec(value) : null;
+  if (typeof value !== 'string') return null;
+  const builtin = BUILTIN_ID.exec(value);
+  if (builtin) return BUILTIN_KINDS[builtin[1]] ? `coda://${BUILTIN_KINDS[builtin[1]]}/${builtin[2]}` : null;
+  const match = OBJECT_ID.exec(value);
   return match && `coda://${match[1]}/${match[2].toLowerCase()}`;
 }
+/** 同一对象在库里可能登记成的全部旧址，等价的写法给出同一份（第一条是别名写法）；不是规范地址返回 []。 */
+export function objectKeys(value) {
+  const [, , kind, id] = normalizeObjectId(value)?.split('/') ?? [];
+  return kind ? (SAME_KINDS.get(kind) ?? [kind]).map(name => `coda://${name}/${id}`) : [];
+}
+/** 两个地址是不是同一个对象（都不是规范地址也算没变）。 */
+export const sameObject = (a, b) => objectKeys(a)[0] === objectKeys(b)[0];
 export const isCanonicalObjectId = value => typeof value === 'string' && normalizeObjectId(value) === value;
 
 const KINDS = new Set(['gauge', 'counter', 'delta']);
@@ -202,12 +230,12 @@ class Store {
   objectOf(sourceId) { return this.q('SELECT object_id FROM sources WHERE source_id = ?').get(sourceId)?.object_id; }
 
   // 超出容量预算且已无历史可删时（overBudget）整批拒收。
-  // 一个来源记录终身绑定一个目标对象：objectId 不是规范地址、或与已登记的不同，整批拒绝（抛错），不改 sources 与既有序列。
+  // 一个来源记录终身绑定一个目标对象：objectId 不是规范地址、或与已登记的不是同一个对象，整批拒绝（抛错），不改 sources 与既有序列；同一对象换了写法不算改绑，已登记的地址原样保留。
   ingest(source, samples) {
     const objectId = normalizeObjectId(source.objectId);
     if (objectId === null) throw invalid(`来源 ${source.sourceId} 的 objectId 不是规范 Coda 对象地址（coda://<种类>/<UUID>）`);
     const bound = this.objectOf(source.sourceId);
-    if (bound !== undefined && bound !== objectId) throw new MetricsError('conflict', `来源 ${source.sourceId} 已绑定 ${bound}，不能改绑 ${objectId}：换目标请发布新的来源记录`);
+    if (bound !== undefined && !sameObject(bound, objectId)) throw new MetricsError('conflict', `来源 ${source.sourceId} 已绑定 ${bound}，不能改绑 ${objectId}：换目标请发布新的来源记录`);
     const now = this.now(), result = { accepted: 0, duplicates: 0, skipped: 0, rejected: 0, late: 0, errors: [] };
     const reject = (sample, code) => { result.rejected++; if (result.errors.length < 20) result.errors.push({ seriesId: typeof sample?.seriesId === 'string' ? sample.seriesId : null, code }); };
     if (this.status.overBudget) { for (const sample of samples) reject(sample, 'over_budget'); return result; }
@@ -473,8 +501,8 @@ class Store {
     if (objectId !== undefined && normalizeObjectId(objectId) === null) throw invalid('objectId 须为规范 Coda 对象地址（coda://<种类>/<UUID>）');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw invalid('limit 须在 1 到 500 之间');
     const rows = this.q(`SELECT s.*, src.object_id FROM series s JOIN sources src USING (source_id)
-      WHERE s.active = 1 AND (?1 IS NULL OR s.source_id = ?1) AND (?2 IS NULL OR src.object_id = ?2) AND s.id > ?3 ORDER BY s.id LIMIT ?4`)
-      .all(sourceId ?? null, objectId === undefined ? null : normalizeObjectId(objectId), cursor === undefined ? 0 : Number(cursor), limit + 1);
+      WHERE s.active = 1 AND (?1 IS NULL OR s.source_id = ?1) AND (?2 IS NULL OR src.object_id IN (SELECT value FROM json_each(?2))) AND s.id > ?3 ORDER BY s.id LIMIT ?4`)
+      .all(sourceId ?? null, objectId === undefined ? null : JSON.stringify(objectKeys(objectId)), cursor === undefined ? 0 : Number(cursor), limit + 1);
     const page = rows.slice(0, limit);
     const series = page.map(row => {
       const e = this.q(`SELECT (SELECT MIN(${RAW_START}) FROM ${RAW_ROWS} WHERE t.series = ?1) AS rawLo, (SELECT MAX(${RAW_END}) FROM ${RAW_ROWS} WHERE t.series = ?1) AS rawHi,

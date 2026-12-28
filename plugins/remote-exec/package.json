@@ -4,7 +4,7 @@
   "displayName": "远程执行",
   "description": "让空间里别的机器上的 Agent 在这台机器上执行命令、拉取和推送文件",
   "icon": { "symbol": "terminal", "color": "blue" },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "coda": { "channels": ["stable", "preview"] },
   "categories": ["机器与资源"],
   "type": "module",
@@ -151,19 +151,19 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "use": {
             "title": "让会话在这台机器上以后端所在用户的身份执行命令、读写文件",
-            "sessions": true,
             "operations": ["exec"],
-            "streams": ["pull", "push"]
+            "streams": ["pull", "push"],
+            "audiences": { "plugin": { "sessions": true } }
           }
         }
       }
     ],
     "protocolImplementations": ["remote-exec/machine@1"]
   },
-  "engines": { "node": ">=24", "coda": 15 },
+  "engines": { "node": ">=24", "coda": 108 },
   "license": "MIT",
   "repository": {
     "type": "git",

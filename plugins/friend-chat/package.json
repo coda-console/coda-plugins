@@ -195,6 +195,6 @@
     "scripts"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.99.0"
+    "@coda-console/protocol": "6.105.0"
   }
 }

@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { attachmentParts, buildChangeEvent, buildMessageEvent, EVENT_KIND, groupParts, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_PREVIEW_BYTES, MAX_VOICE_SECONDS, outgoingAttachment, outgoingMedia,
   outgoingParts } from './envelope.mjs';
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
+import { parseAddress, recordOf } from '@coda-console/protocol/address';
 import { readFrames } from '@coda-console/protocol/frames';
 import { createFetcher } from './fetcher.mjs';
 import { fileResponse } from './file-response.mjs';
@@ -29,6 +30,12 @@ const AVATAR_CACHE = 256;
 const ATTACHMENT_PATH = /^\/([0-9a-f]{64})\/(dm|grp)\/([0-9a-f]{32})\/([0-9a-f]{64})$/;
 const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions', SHARE = 'friend-chat.shareTyping';
 const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+// 会话的写法：裸 UUID、`coda://sessions/<UUID>` 或新址 `coda://coda.session/external/<UUID>`（不带参数），给回记录 ID；别的给 undefined。
+function recordIdOf(text) {
+  const address = parseAddress(text);
+  if (address) return address.parameters.length ? undefined : recordOf(address, SESSION)?.id;
+  return typeof text === 'string' ? RECORD_ID.exec(text)?.[1].toLowerCase() : undefined;
+}
 const KEY = /^(ed25519:[0-9a-f]{64}):(ed25519:[0-9a-f]{64})$/;
 const GROUP_KEY = /^(ed25519:[0-9a-f]{64}):(grp:[0-9a-f]{32})$/;
 const MAX_DELAY = 2 ** 31 - 1;
@@ -595,8 +602,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   async function resolveSession(input) {
-    const id = typeof input?.record === 'string' ? RECORD_ID.exec(input.record)?.[1].toLowerCase() : undefined;
-    if (!id) throw coda.error('invalid_input', '会话须为 UUID 或 coda://sessions/<UUID>', { effects: 'none' });
+    const id = recordIdOf(input?.record);
+    if (!id) throw coda.error('invalid_input', '会话须为 UUID、coda://sessions/<UUID> 或 coda://coda.session/external/<UUID>', { effects: 'none' });
     const session = (await sessionViews()).find(one => one.recordId.toLowerCase() === id);
     if (!session) throw coda.error('not_found', '没有这个好友对话', { effects: 'none' });
     if (input.requireActive === true && session.state !== 'active') throw coda.error('invalid_state', session.reason ?? '这段对话当前不可用', { effects: 'none' });

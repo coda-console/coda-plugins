@@ -3,9 +3,9 @@
   "id": "antigravity",
   "displayName": "Antigravity",
   "description": "用 Antigravity CLI 跑会话",
-  "version": "1.27.1",
+  "version": "1.27.2",
   "engines": {
-    "coda": 96
+    "coda": 108
   },
   "main": "friend-runtime.mjs",
   "activationEvents": ["onStartupFinished"],
@@ -97,7 +97,7 @@
             }
           }
         },
-        "permissions": {
+        "capabilities": {
           "session": {
             "title": "启动和关闭受限的 Antigravity 好友借用会话",
             "read": true,
@@ -107,7 +107,8 @@
             ],
             "streams": [
               "session"
-            ]
+            ],
+            "audiences": { "plugin": {} }
           }
         }
       }

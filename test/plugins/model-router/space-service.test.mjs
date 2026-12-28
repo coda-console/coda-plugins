@@ -108,6 +108,30 @@ test('ready 失败（节点拒收）或 provide 当场拒绝：status 只写失�
   assert.deepEqual([record.status.service, record.status.serviceError], [uuidOf(h.provided().at(-1)), undefined]);
 });
 
+test('provide 给回新址 coda://coda.model/source/<UUID>：status.service 仍是裸 UUID；别的接口、别的类型、带参数的不收，撤下登记并写明原因，再保存会重试', async t => {
+  const h = await machine(t);
+  cleanup(t, h.state);
+  h.services.state.serviceOf = (api, uuid) => `coda://coda.model/source/${uuid}`;
+  await h.save(config({ spaceService: true }));
+  await waitFor(async () => (await h.record('main')).status.service, '登记好');
+  assert.deepEqual([(await h.record('main')).status.service, (await h.record('main')).status.serviceError], [uuidOf(h.provided().at(-1)), undefined]);
+  let n = 0;
+  for (const serviceOf of [(api, uuid) => `coda://coda.model/receiver/${uuid}`, (api, uuid) => `coda://coda.model/source/${uuid}?model=x`, (api, uuid) => `coda://${api}/${uuid}?model=x`, (api, uuid) => `coda://openai-responses/${uuid}`,
+    (api, uuid) => `coda://alice.model/source/${uuid}`, api => `coda://${api}/main`]) {
+    h.services.state.serviceOf = serviceOf;
+    await h.save(config({ spaceService: true, name: `改名 ${++n}` }));
+    await waitFor(async () => (await h.record('main')).status.serviceError, '写进失败原因');
+    const { status } = await h.record('main'), handle = h.provided().at(-1);
+    assert.equal(status.service, undefined);
+    assert.equal(status.serviceError, `登记给回的不是 openai-completions 的模型服务引用：${handle.service}`);
+    assert.equal(handle.disposed, true);
+    h.services.state.serviceOf = undefined;
+    await h.save(config({ spaceService: true, name: `改名 ${++n}` }));
+    await waitFor(async () => (await h.record('main')).status.service, '重试成功');
+    assert.deepEqual([(await h.record('main')).status.service, (await h.record('main')).status.serviceError], [uuidOf(h.provided().at(-1)), undefined]);
+  }
+});
+
 test('incarnation：重启、关掉再打开都不变（服务 ID 不变）；删掉后同 id 重建换新的；关闭、删除与停用都 dispose 并清掉 status.service', async t => {
   const state = mkdtempSync(join(tmpdir(), 'model-router-space-'));
   cleanup(t, state);

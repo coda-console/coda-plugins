@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildMeteredBodies, buildTodayBody, fetchUsageBuckets, filterBucketsByPerson,
-  LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readMeteredRecord, readTodayRecord, sourceOf, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
+  BUCKET_MS, DAY_MS, aggregateLeaderboard, canonicalModelName, aggregateTodayCurve, buildArchiveBodies, buildMeteredBodies, buildTodayBody, confirmServices, fetchUsageBuckets, filterBucketsByPerson,
+  LENDING_SYNC_KIND, Tally, isWithdrawn, markSame, modelName, needsInterface, needsSame, ownBuckets, ownedBySource, rangeWindow, readArchiveRecord, readLendingRecord, readMeteredRecord, readTodayRecord, sourceOf, serviceKey, serviceKind, settleTurns, summarizeBuckets, withdrawnBody,
 } from '../../../plugins/token-board/lib/usage.mjs';
 
 const bucket = (start, over = {}) => ({ start, agent: 'claude', model: 'opus', input: 10, output: 5, cacheRead: 100, cacheWrite: 1, turns: 2, reportedTurns: 2, ...over });
@@ -684,6 +684,27 @@ test('markSame：只套带服务、没有 served、asked 在映射里的本机�
   assert.equal(rows[0].same, undefined);
   assert.deepEqual(markSame(rows, {}, SERVICES), rows);
   assert.deepEqual([needsSame(rows), needsSame(rows.slice(1, 4)), needsSame([])], [true, false, false]);
+});
+
+test('服务写成新址 coda://coda.model/source/<UUID>：和旧址是同一个服务，两边哪边写新址都套映射；接口由可信引用确认，记录与旧址逐字相同', () => {
+  const modern = ref => ref.replace(/^coda:\/\/[a-z-]+\//, 'coda://coda.model/source/');
+  const rows = [viaMagpie(DAY0, 'group/ds-flash'), viaMagpie(DAY0, 'group/ds-flash', { service: OTHER_SERVICE, served: 'real' }), viaMagpie(DAY0, 'group/ds-flash', { service: FOREIGN })];
+  const newer = rows.map(row => ({ ...row, service: modern(row.service) }));
+  for (const [list, services] of [[newer, SERVICES], [rows, SERVICES.map(modern)], [newer, SERVICES.map(modern)]])
+    assert.deepEqual(markSame(list, NAMES, services).map(row => row.same), ['deepseek-v4.1-flash', undefined, undefined]);
+  assert.deepEqual([needsInterface(newer), needsInterface(rows), needsInterface([])], [true, false, false]);
+  assert.deepEqual(confirmServices(newer, [...SERVICES, FOREIGN]), rows);
+  assert.deepEqual(confirmServices(rows, SERVICES.map(modern)), rows, '旧址原样');
+  const now = DAY0 + 5 * 60_000;
+  for (const build of [buildArchiveBodies, list => buildTodayBody(list, { now })]) assert.deepEqual(build(confirmServices(newer, [...SERVICES, FOREIGN])), build(rows));
+  // 确认不了接口的、别的类型、带参数的：不当成任何接口，UUID 也不进键。
+  const id = SERVICE.split('/').at(-1);
+  for (const service of [modern(SERVICE), `coda://coda.model/receiver/${id}`, `${modern(SERVICE)}?model=x`, `coda://alice.model/source/${id}`]) {
+    assert.deepEqual([serviceKind(service), serviceKey(service)], [null, null], service);
+    assert.equal(confirmServices([viaMagpie(DAY0, 'x', { service })], [`coda://agents/${id}`, FOREIGN])[0].service, service);
+    if (service !== modern(SERVICE)) assert.deepEqual([confirmServices([viaMagpie(DAY0, 'x', { service })], SERVICES)[0].service, markSame([viaMagpie(DAY0, 'group/ds-flash', { service })], NAMES, SERVICES)[0].same], [service, undefined], service);
+  }
+  assert.deepEqual([SERVICE, 'decisions', 'model-router/source@1/main', '', null].map(serviceKey), ['openai-responses', 'decisions', 'model-router/source@1/main', null, null]);
 });
 
 test('本机行套映射：同型号的请求项并成一个型号行，展开得到原来的 asked 与接口种类；有 served 的行不套', () => {

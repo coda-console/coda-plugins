@@ -123,6 +123,23 @@ test('派一块：换人的行冒号后写 Agent 实例引用（本机的、借�
   }
 });
 
+test('派一块：换人的行也收新址 coda://coda.agent/instance/<UUID>，往下传一律是 coda://agents/<UUID>；别的类型、带参数、不规范的写法不派', t => {
+  const f = fixture(t); f.run('branch');
+  const [worker, spare, critic] = [instance('codex'), instance('claude-sdk', true), instance('kimi')], modern = ref => ref.replace('coda://agents/', 'coda://coda.agent/instance/');
+  const outputs = f.dispatch('piece', `执行者：${modern(worker)}，模型 big-1，强度 high，模式 build\n备用执行者：${modern(spare)}\n评审者：${modern(critic)}，强度 max\n标题\n任务`);
+  assert.deepEqual([outputs.route, outputs.executor, outputs.executorModel, outputs.executorEffort, outputs.executorMode, outputs.executor2, outputs.reviewer, outputs.reviewerEffort],
+    ['piece', worker, 'big-1', 'high', 'build', spare, critic, 'max']);
+  assert.deepEqual(f.dispatch('piece', `执行者：${modern(worker)}\n备用执行者：无\n评审者：无\n标题\n任务`), f.dispatch('piece', `执行者：${worker}\n备用执行者：无\n评审者：无\n标题\n任务`));
+  const id = worker.slice('coda://agents/'.length);
+  for (const who of [`${modern(worker)}?model=big-1`, `${modern(worker)}?`, `${modern(worker)}#x`, `coda://coda.agent/sandbox/${id}`, `coda://coda.session/thread/${id}`, `coda://alice.agent/instance/${id}`,
+    'coda://coda.agent/instance/codex', `coda://coda.agent/instance/${'A'.repeat(8)}${id.slice(8)}`, `coda://threads/${id}`])
+    for (const role of ['执行者', '备用执行者', '评审者']) {
+      const refused = f.dispatch('piece', `${role}：${who}\n标题\n任务`);
+      assert.equal(refused.route, 'progress', who);
+      assert.ok(refused.feedback.includes(`「${role}」那一行冒号后要先写 Agent 实例引用`), refused.feedback);
+    }
+});
+
 test('派块的写法解析不了、开工没填执行者备注也没写：不派，带着原因回到需求进行中，回来的原因保留', t => {
   const f = fixture(t); f.run('branch');
   f.run('check-failed', { STEP: '合并前检查' });

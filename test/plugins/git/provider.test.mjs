@@ -46,13 +46,13 @@ test('清单有 git/source@1 与 git/registry@1，定义合乎格式与命名空
   assert.deepEqual(manifest.contributes.protocols.map(definition => definition.name), [SOURCE, REGISTRY]);
   assert.deepEqual(manifest.contributes.protocolImplementations, [SOURCE, REGISTRY]);
   assert.deepEqual(manifest.coda, { channels: ['preview'] });
-  const [{ streams, permissions }] = manifest.contributes.protocols;
+  const [{ streams, capabilities }] = manifest.contributes.protocols;
   assert.deepEqual(Object.entries(streams).map(([name, { shape, subprotocol, input }]) => ({ name, shape, subprotocol, input })),
     [{ name: 'transport', shape: 'http', subprotocol: 'git-smart-http/2', input: { type: 'object', additionalProperties: false } }]);
-  assert.deepEqual(permissions, { fetch: { title: '读取 Git 源和它的代码', read: true, streams: ['transport'] } });
-  assert.deepEqual(manifest.contributes.protocols[1].permissions,
-    { manage: { title: '让这台机器的会话登记、查看、撤下这台机器上的 Git 源', sessions: true, operations: ['register', 'get', 'delete'] } });
-  assert.equal(manifest.engines.coda, 66);
+  assert.deepEqual(capabilities, { fetch: { title: '读取 Git 源和它的代码', read: true, streams: ['transport'], audiences: { plugin: {} } } });
+  assert.deepEqual(manifest.contributes.protocols[1].capabilities,
+    { manage: { title: '让这台机器的会话登记、查看、撤下这台机器上的 Git 源', operations: ['register', 'get', 'delete'], audiences: { plugin: { sessions: true } } } });
+  assert.equal(manifest.engines.coda, 108);
   const valid = spec => pointProblem(manifest.contributes.protocols[0].spec, spec, 'spec') === null;
   assert.equal(valid({ name: 'repo', path: '/tmp/repo' }), true);
   assert.equal(valid({ path: '/tmp/repo' }), false);

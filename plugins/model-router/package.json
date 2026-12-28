@@ -4,7 +4,7 @@
   "displayName": "模型管理与路由",
   "description": "管理空间里的上游模型连接（Sources，OpenAI Chat / Responses、Anthropic、Gemini、Decisions、System One 共 6 种协议，API Key 只存持有机本机），按逻辑模型组日常路由并在故障时自动切换，也可固定直连某条来源做评测；策略在各机之间无中心同步",
   "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
-  "version": "0.10.4",
+  "version": "0.10.5",
   "categories": ["模型与账号"],
   "type": "module",
   "main": "main.mjs",
@@ -288,10 +288,10 @@
             "input": { "type": "object" }
           }
         },
-        "permissions": {
-          "read": { "title": "查看本机的路由状态（策略版本、组名、叶子、冷却与最近的路由记录）、叶子的型号名与各机的策略记录", "read": true, "operations": ["status", "models"] },
-          "write": { "title": "修改模型路由策略", "operations": ["save"] },
-          "manage-sources": { "title": "代表本机用户经 model-router 确认单读写指定持有机的模型来源（含 API Key）", "streams": ["source-ops"] }
+        "capabilities": {
+          "read": { "title": "查看本机的路由状态（策略版本、组名、叶子、冷却与最近的路由记录）、叶子的型号名与各机的策略记录", "read": true, "operations": ["status", "models"], "audiences": { "plugin": {} } },
+          "write": { "title": "修改模型路由策略", "operations": ["save"], "audiences": { "plugin": {} } },
+          "manage-sources": { "title": "代表本机用户经 model-router 确认单读写指定持有机的模型来源（含 API Key）", "streams": ["source-ops"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -331,8 +331,8 @@
             }
           }
         },
-        "permissions": {
-          "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"] }
+        "capabilities": {
+          "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"], "audiences": { "plugin": {} } }
         }
       },
       {
@@ -426,9 +426,9 @@
             "input": { "type": "object", "additionalProperties": false }
           }
         },
-        "permissions": {
-          "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"] },
-          "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"] }
+        "capabilities": {
+          "read": { "title": "查看本机模型路由的上游连接（非密摘要）、它们的型号名与直连回执", "read": true, "operations": ["models", "receipt", "recent-receipts"], "audiences": { "plugin": {} } },
+          "invoke": { "title": "固定直连调用本机的模型来源（单次执行，不回退）", "read": true, "streams": ["direct"], "audiences": { "plugin": {} } }
         }
       }
     ],
@@ -445,7 +445,7 @@
       }
     ]
   },
-  "engines": { "node": ">=24", "coda": 81 },
+  "engines": { "node": ">=24", "coda": 108 },
   "license": "MIT",
   "repository": {
     "type": "git",

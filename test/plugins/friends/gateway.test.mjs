@@ -780,8 +780,8 @@ test('the protocol definition is valid and has only the friends, records, publis
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: definition.name }), null);
   assert.deepEqual(Object.keys(definition.operations), ['friends', 'records', 'publish', 'retract', 'outbox']);
   assert.equal(definition.streams, undefined);
-  assert.deepEqual(definition.permissions.read, { title: definition.permissions.read.title, read: true, operations: ['friends', 'records'] });
-  assert.deepEqual(definition.permissions.publish.operations, ['publish', 'retract', 'outbox']);
+  assert.deepEqual(definition.capabilities.read, { title: definition.capabilities.read.title, read: true, operations: ['friends', 'records'], audiences: { plugin: {} } });
+  assert.deepEqual(definition.capabilities.publish.operations, ['publish', 'retract', 'outbox']);
   assert.deepEqual(definition.operations.friends.result.required, ['selfAuthor', 'certState', 'friends']);
   assert.deepEqual(Object.keys(definition.operations.friends.result.properties), ['selfAuthor', 'certState', 'friends']);
   assert.ok(!manifest.description.includes('名片'));
