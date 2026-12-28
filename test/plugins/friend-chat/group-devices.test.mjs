@@ -229,8 +229,9 @@ test('退群入账后附件索引写不进：如实报 effects: some，记录保
 /**
  * B 先入群再退群，换绑成 A 入群、登记附件后退群；A 写待通知群友时卡住，`swap(b)` 换回 B 的某种时序后再让写盘失败。
  * 补投的身份复核读 Accord 时（调用栈里有 notifyLeave）记为检查点；无论哪种时序都不能从本机推出退群。
+ * `late`：A 签 leave 时占着群锁，bob 新发的一条只经 A 的出站同步到达，那一帧的游标写入排到群锁后面，换绑之后才轮到。
  */
-async function leaveWhileRebinding(t, swap) {
+async function leaveWhileRebinding(t, swap, { late = false } = {}) {
   const net = groupNetwork(t), me = await net.node('me'), bob = await net.node('bob');
   net.befriend(me, bob);
   const { group } = await bob.engine.createGroup({ title: '群' });
@@ -242,9 +243,19 @@ async function leaveWhileRebinding(t, swap) {
   const bMeta = await createGroupStore(me.dir, bRoot).meta(group);
 
   await adopt(net, me, keypair());
-  const aRoot = me.root;
+  const aRoot = me.root, { frames } = me.coda;
+  // 长读带游标的首帧：yield 之后生成器被恢复，才算 A 处理完这一帧（含排群锁写游标）。
+  let consumed = false;
+  me.coda.frames = { ...frames, async *read(...args) {
+    for await (const frame of frames.read(...args)) {
+      yield frame;
+      if (typeof frame.cursor === 'string') consumed = true;
+    }
+  } };
+  t.after(() => { me.coda.frames = frames; });
   await invite(bob, me, group);
-  await until(() => net.pipes(me, bob) > 0, 'A 在同步');
+  // A 对 bob 的初始 pull 游标已落盘、出站长读的首帧已处理完：之后不再有排在群锁后的初始游标写入。
+  await until(async () => consumed && Object.hasOwn((await createGroupStore(me.dir, aRoot).meta(group)).peerCursors, bob.machine), 'A 处理完长读首帧');
   const { sha256 } = await me.engine.registerGroupAttachment({ group, bytes: randomBytes(1000) });
   const aTerm = (await createGroupStore(me.dir, aRoot).term(group, aRoot)).hash;
   const target = join(groupDir(me, group), 'state.json'), rename = fsp.rename, writing = Promise.withResolvers(), release = Promise.withResolvers();
@@ -263,7 +274,26 @@ async function leaveWhileRebinding(t, swap) {
     return value;
   });
 
+  const signing = Promise.withResolvers(), signed = Promise.withResolvers();
+  if (late) {
+    const call = me.coda.call;
+    t.mock.method(me.coda, 'call', async (ref, op, input) => {
+      if (op === 'sign' && input.body?.type === 'leave') { signing.resolve(); await signed.promise; }
+      return call(ref, op, input);
+    });
+    me.gate = sent => (sent.stream === 'sync' && sent.body?.op === 'push' ? new Response(null, { status: 503 }) : undefined);
+  }
+
   const leaving = me.engine.leaveGroup(group);
+  if (late) {
+    await signing.promise;
+    await bob.engine.sendText(group, '迟到的一帧');
+    await until(async () => (await me.texts(group)).includes('迟到的一帧'), 'A 经出站同步收到');
+    me.gate = null;
+    // 入账之后到游标写入排进群锁只隔微任务。
+    await new Promise(setImmediate);
+    signed.resolve();
+  }
   await writing.promise;
   const mark = net.log.length, pushed = () => net.log.slice(mark).filter(one => one.from === 'me' && one.stream === 'sync' && one.body?.op === 'push');
   await swap(net, me, b);
@@ -304,4 +334,8 @@ test('引擎已采纳 B 后登记失败：补投在发起时就停下，不读 A
   // 补投是在登记失败、退群报错之前同步发起的，账本已换就当场返回。
   assert.deepEqual([run.checked, run.pushed()], [[], []]);
   await keptAfterRebind(run);
+});
+
+test('退群占着群锁时出站同步排队写游标，引擎随后采纳 B：放锁后不把 A 的游标写进 B 的账本', async t => {
+  await keptAfterRebind(await leaveWhileRebinding(t, adopt, { late: true }));
 });

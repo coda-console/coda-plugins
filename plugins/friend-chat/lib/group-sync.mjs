@@ -48,7 +48,7 @@ function abortable(promise, signal) {
 
 /**
  * `endpoint`：group-endpoint.mjs 的名片发现；`stopped()`：引擎已停止；`track(task)`：登记后台任务，引擎停止时等它收尾；
- * `host`：引擎交回的判断与账本——`ledger()` 当前账本（游标与概况从这里读写），`lock(group, run)` 群锁，`visitor(caller)` 放行的来访者，
+ * `host`：引擎交回的判断与账本——`ledger()` 当前账本（概况从这里读；出站同步建立时取定它，游标只在那份账本上读写），`lock(group, run)` 群锁，`visitor(caller)` 放行的来访者，
  * `standing(info, peer)` 本机与来访者此刻在不在籍 `{ self, peer }`，`canFollow(info, peer)` 来访者此刻能不能长读，
  * `page(group, after, limit)` 给来访者的导出页，`visibleNeighbors(info)`，`receive(group, records)` 入账，
  * `admitInvite(group, events, admitHash, peer)` 验收邀请，`enter(group, records, peer)` 非成员自证入群（这两个给 `{ refusal: [status, message] }` 或结果），
@@ -101,7 +101,7 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
     if (stopped()) return key;
     if (old && old.peer.author === peer.author && old.peer.channel === peer.channel && old.peer.scope === peer.scope) return key;
     old?.end();
-    const link = { key, group, peer, ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
+    const link = { key, group, peer, from: host.ledger(), ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
     // 退避中立即重试（名片刚到）；end 再加上中止。
     link.retry = () => {
       if (link.timer !== null) clearTimer(link.timer);
@@ -132,22 +132,25 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
       await new Promise(resolve => { link.wake = resolve; link.timer = setTimer(() => { link.timer = null; resolve(); }, delay); });
     }
   }
-  // 游标按对端机器记：各台的日志次序不同。
-  const saveCursor = (group, machine, cursor) => host.lock(group, async () => {
-    const { peerCursors } = await host.ledger().meta(group);
-    if (peerCursors[machine] !== cursor) await host.ledger().setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
+  // 游标按对端机器记：各台的日志次序不同。只在发起这条同步的账本上读写；排到群锁时、读完之后这条同步已结束或账本已换绑，就不写。
+  const current = link => !link.ctrl.signal.aborted && host.ledger() === link.from;
+  const cursorOf = async link => (await link.from.meta(link.group)).peerCursors[link.peer.machine];
+  const saveCursor = (link, cursor) => host.lock(link.group, async () => {
+    if (!current(link)) return;
+    const { group, peer: { machine }, from } = link, { peerCursors } = await from.meta(group);
+    if (current(link) && peerCursors[machine] !== cursor) await from.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
   });
   async function pull(link) {
     const { group, peer, ctrl: { signal } } = link;
     let introduced = false;
     for (;;) {
-      const after = (await host.ledger().meta(group)).peerCursors[peer.machine];
+      const after = await cursorOf(link);
       const { status, value } = await post(peer, 'sync', { op: 'pull', group, ...(after ? { after } : {}), limit: PAGE }, signal);
       // 对方还不认本机在籍（join 没送到）：把本人的入群证明推过去再拉一次。
       if (status === 403 && !introduced) { introduced = true; await introduce(link); continue; }
       if (status !== 200 || !Array.isArray(value?.events)) throw new Error(`pull 被拒：${status}`);
       await host.receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
-      if (typeof value.nextCursor === 'string') await saveCursor(group, peer.machine, value.nextCursor);
+      if (typeof value.nextCursor === 'string') await saveCursor(link, value.nextCursor);
       if (!value.hasMore) return;
     }
   }
@@ -157,12 +160,12 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   }
   async function follow(link) {
     const { group, peer, ctrl: { signal } } = link;
-    const after = (await host.ledger().meta(group)).peerCursors[peer.machine];
+    const after = await cursorOf(link);
     const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}` : ''}`, signal });
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); throw new Error(`events 被拒：${response.status}`); }
     for await (const frame of coda.frames.read(response.body, { maxBytes: MAX_FRAME_BYTES })) {
       await host.receive(group, [...(Array.isArray(frame.events) ? frame.events : []), ...Object.values(frame.neighbors ?? {})]);
-      if (typeof frame.cursor === 'string') await saveCursor(group, peer.machine, frame.cursor);
+      if (typeof frame.cursor === 'string') await saveCursor(link, frame.cursor);
     }
   }
 
