@@ -4,7 +4,7 @@
 // what it keeps going beside a turn, waits (waits.mjs); what it asks, permission requests and forms, withdrawn as the SDK
 // withdraws them. A turn Claude begins on its own is told by what it handles. The plan windows it reports are told to Coda
 // as `_coda/quota` (limits.mjs), not in the session's updates. Chosen, a session
-// that is to go on later is compacted before its cache expires, as the plugin's lifecycle process asks (compaction.mjs).
+// that is to go on later is compacted before its cache expires, as Coda asks (compaction.mjs).
 // What the SDK sends that is not registered, and native tools not known, are told to Coda (registry.mjs).
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -532,8 +532,8 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const { release: manifest, sha256, supportsExecRead: execRead, gitRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, gitRead, tmp });
+          const { release: manifest, sha256, supportsExecRead: execRead, untimed, gitRead, tmp } = this.layer;
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, untimed, gitRead, tmp });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
@@ -682,11 +682,11 @@ export class ClaudeSession {
     const signal = AbortSignal.any([wake.signal, this.borrowed.isolated.signal]);
     try {
       // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
-      // does a run on Linux, whose limit a turn could come up to (layer.mjs).
+      // does a run on Linux that has a limit, which a turn could come up to (layer.mjs).
       const login = this.resting ? await this.lentLogin(signal) : this.login;
       signal.throwIfAborted();
       await this.configured();
-      const expiring = this.sandbox && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
+      const expiring = this.sandbox && !this.layer.untimed && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
       if (this.phase === 'sleeping' || this.resting && (login !== this.login || expiring)) await this.wakeIsolated(signal);
       else if (this.resting) await this.mcpReady(signal, { again: true });
       await this.configured();
@@ -948,7 +948,7 @@ export class ClaudeSession {
     this.waits.settled();
     if (error) { this.usage.drop(); prompt.reject(error); } else prompt.resolve({ stopReason, ...this.usage.take() });
   }
-  // Coda asks the session compacted (the plugin's lifecycle process decides when, compaction.mjs): it compacts as /compact
+  // Coda asks the session compacted (its session plugin's process decides when, compaction.mjs): it compacts as /compact
   // would, in a turn that is neither Coda's nor Claude's own (result), and answers with the context before and after. One not
   // running, or in a turn, cannot now. An isolated one is given it as it is given an input (runIsolatedInput), in another CLI where
   // the last is gone or is to be replaced.

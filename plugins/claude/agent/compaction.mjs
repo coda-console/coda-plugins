@@ -1,9 +1,9 @@
-// What the plugin's lifecycle process (.coda/workflows/claude-compaction.bpmn, setting `claude.idleCompaction`) decides by
-// whether to compact a session before the prompt cache of its main thread expires, told to Coda with each turn's usage
-// (`usage_update` `_meta.coda`, which Coda passes on as the session's fact `usage`): when that cache was last used (the turn's
-// last request), how large the context it carries is, how long it lasts, and when the session was last compacted — by Claude
-// Code, by /compact or as asked —, which none is to follow. The process decides; the session only compacts when asked
-// (`_coda/session/compact`).
+// What Coda's process for every agent's sessions (its session plugin's session-compaction.bpmn, setting
+// `session.idleCompaction`) decides by whether to compact a session before the prompt cache of its main thread expires, told to
+// Coda with each turn's usage (`usage_update` `_meta.coda`, which Coda passes on as the session's fact `usage`): when that cache
+// was last used (the turn's last request), how large the context it carries is, how long it lasts, and when the session was last
+// compacted — by Claude Code, by /compact or as asked —, which none is to follow. The process decides; the session only
+// compacts when asked (`_coda/session/compact`).
 export class CacheUse {
   constructor({ now = Date.now } = {}) {
     this.now = now;
