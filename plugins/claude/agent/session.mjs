@@ -23,7 +23,7 @@ import { claudeFailure } from './errors.mjs';
 import { migratePackaged, privateLayout, refreshTools } from './private.mjs';
 import { projectContext } from './project-context.mjs';
 import { workspaceOffered } from './workspace.mjs';
-import { sdkEnvironment } from './auth.mjs';
+import { authOverrides, sdkEnvironment, storedLogin } from './auth.mjs';
 import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle, TITLE_WAIT_MS, settleTitle } from './titles.mjs';
@@ -72,6 +72,9 @@ function promptInput(prompt) {
     : block.type === 'image' ? [{ type: 'image', source: { type: 'base64', media_type: block.mimeType.toLowerCase(), data: block.data } }] : []);
   return { content, said };
 }
+// What Claude Code could take for a command, but for a /compact alone, which `compact` lets through (ClaudeSession composed).
+const commanding = (content, compact) => typeof content === 'string' ? /^\s*\//.test(content) && !(compact && /^\s*\/compact(?:\s|$)/.test(content))
+  : content.some(block => block.type === 'text' && /^\s*\//.test(block.text));
 const interrupted = m => ['interrupt', 'cancelled'].includes(m.stop_reason) || ['aborted_streaming', 'aborted_tools'].includes(m.terminal_reason);
 const errorText = m => (m.errors?.length ? m.errors : [m.result || m.subtype]).join('\n');
 // The inputs a result names as taken in by its turn.
@@ -93,6 +96,10 @@ const refused = error => {
   const failure = !own ? { kind: 'session_ended', input: 'not_accepted' } : own.kind === 'auth_required' ? own : { ...own, input: 'not_accepted' };
   return new RequestError(error.code ?? -32603, error.message, { _meta: { coda: { failure } } });
 };
+// The login chosen for Claude cannot be read (auth.mjs): the user's to mend by signing in again. The session itself goes on.
+class LoginUnreadable extends RequestError {
+  constructor({ message }) { super(-32603, message, { _meta: { coda: { failure: { kind: 'auth_required', login: 'Anthropic OAuth' } } } }); }
+}
 const denied = { behavior: 'deny', message: 'Coda 没有在请求结束前给出审批' };
 const planned = { behavior: 'deny', message: '当前审批模式不允许这个操作' };
 const sealed = { behavior: 'deny', message: '封装会话只能使用宿主传入的 MCP 工具' };
@@ -124,15 +131,16 @@ class InputStream {
 const CONTROLLER_PREFIX = 'mcp__controller__workspace__';
 const CONTROLLER_TOOLS = ['read_file', 'write_file', 'bash', 'bash_output', 'bash_stop'].map(name => `${CONTROLLER_PREFIX}${name}`);
 // What a borrowed and a packaged session share: no native tools, no settings files, no slash commands (so no skills), no
-// Coda variables in Claude's environment, and only the MCP servers that were configured (`mcp-config`).
-function seal(launch) {
+// Coda variables in Claude's environment, and only the MCP servers that were configured (`mcp-config`). `commands`: Claude Code
+// keeps its commands, without which it cannot compact when asked; the session then says which it takes (composed).
+function seal(launch, { commands = false } = {}) {
   for (const name of Object.keys(launch.env)) {
     if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete launch.env[name];
   }
   // A saved prompt snapshot can replay a stale schema for a still-present tool.
   launch.env.CLAUDE_CODE_HOST_PROMPT_SUPERSEDES_RECORD = '1';
   launch.env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false';
-  Object.assign(launch, { tools: [], settingSources: [], extraArgs: { ...launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null } });
+  Object.assign(launch, { tools: [], settingSources: [], extraArgs: { ...launch.extraArgs, 'strict-mcp-config': null, ...(!commands && { 'disable-slash-commands': null }) } });
   delete launch.additionalDirectories;
 }
 // What Claude Code has of its own in Nocturne: its files are the project machine's mounted there, its commands run on that machine
@@ -193,6 +201,9 @@ export class ClaudeSession {
     // `titleWaits`: what stops each wait for a turn's title (settleIsolatedTitle), as Coda stops the session's work (cancel).
     if (borrowed?.isolated) { this.pendingInputs = []; this.lifetime = new AbortController(); this.titleWaits = new Set(); }
     this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
+    // Which long-lived login stored for Coda its CLI is started with (auth.mjs storedLogin), null for none; and whether the account of
+    // the login there is now is known (`account`), read of a query on Claude's own API.
+    this.storedLogin = null; this.identified = false;
     this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
@@ -221,7 +232,7 @@ export class ClaudeSession {
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         const workspaceAccess = await this.workspaceAccess();
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.pendingInputs && !this.packaged && { compact: {} }), sessionState: {}, ...(workspaceAccess && { workspaceAccess }) } } },
+          agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { ...(!this.packaged && { additionalDirectories: {} }), systemPrompt: {} }, _meta: { coda: { waits: {}, ...(!this.packaged && { compact: {} }), sessionState: {}, ...(workspaceAccess && { workspaceAccess }) } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -321,7 +332,8 @@ export class ClaudeSession {
       if (resume && this.sandbox) await this.sandbox.refreshTools(resume, this.cwd);
       else if (resume && this.layout) await refreshTools(this.layout, resume, this.cwd);
       if (resume && !await this.hasHistory(resume)) throw failure('原生 Claude 会话不存在', -32002);
-      const environment = await this.environment(this.env);
+      const login = storedLogin(this.env), environment = await this.environment(this.env);
+      this.storedLogin = login;
       this.sessionId = resume ?? randomUUID();
       // Bound before the first run: one that fails may already have written the session's history in the Linux sandbox.
       if (this.sandbox) await this.bind();
@@ -341,6 +353,7 @@ export class ClaudeSession {
           const signal = this.borrowed.isolated?.signal;
           try { this.borrowed.root = await workspaceOffered(this.borrowed.server.url, signal ? AbortSignal.any([signal, timeout]) : timeout); }
           catch { throw new RequestError(-32603, UNREADY, { code: 'service_unavailable', effects: 'none' }); }
+          this.borrowed.noWorkspace = !this.borrowed.root;
         }
       }
       const servers = this.borrowed ? this.mcpServersForBorrowing() : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
@@ -385,7 +398,7 @@ export class ClaudeSession {
       // whether the host's MCP tools are asked about, and with `tools: []` and no settings there are no others to skip asking for.
       if (this.packaged) seal(this.launch);
       if (this.borrowed) {
-        seal(this.launch);
+        seal(this.launch, { commands: !!this.pendingInputs });
         if (!this.lent) this.current.mode = 'dontAsk';
         Object.assign(this.launch, {
           allowDangerouslySkipPermissions: !!this.lent,
@@ -519,8 +532,8 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const { release: manifest, sha256, supportsExecRead: execRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, tmp });
+          const { release: manifest, sha256, supportsExecRead: execRead, gitRead, tmp } = this.layer;
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, gitRead, tmp });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
@@ -534,8 +547,24 @@ export class ClaudeSession {
     this.queryEnded = ended.signal;
     this.pump = this.consume(this.query).then(() => ended.abort(failure('Claude 会话在初始化时结束', -32001)));
   }
+  // The long-lived login stored for Coda was made, replaced or removed (auth.mjs) since the CLI running was started: the next is
+  // started with what is chosen now. One that cannot be read fails the input it is asked for, and is asked for again at the next: the
+  // login is taken for changed until it is had.
+  async relogin() {
+    const login = storedLogin(this.env), chosen = await this.environment(this.env).catch(error => { throw new LoginUnreadable(error); });
+    for (const name of ['CODA_CLAUDE_OAUTH_TOKEN_FILE', ...authOverrides]) {
+      if (chosen[name] === undefined) delete this.launch.env[name]; else this.launch.env[name] = chosen[name];
+    }
+    // What was known of the account before is not this one's.
+    this.storedLogin = login; this.identified = false; this.account = null; this.turnLimits = this.window = null;
+  }
+  // What says which login the lender has: the stored one, else Claude Code's own (layer.mjs currentLogin).
+  async lentLogin(signal) {
+    if (storedLogin(this.env) !== this.storedLogin) await this.relogin();
+    return this.storedLogin ?? await this.borrowed.login?.(this.launch.env, signal);
+  }
   async startIsolated(at, signal) {
-    this.login = await this.borrowed.login?.(this.launch.env, signal);
+    this.login = await this.lentLogin(signal);
     signal.throwIfAborted();
     this.startedAt = this.now();
     this.start(at, undefined, signal);
@@ -546,9 +575,10 @@ export class ClaudeSession {
       this.pump.then(() => { throw failure('Claude 会话在初始化时结束', -32001); }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(failure('Claude 初始化超时', -32001)), this.initializationTimeoutMs); })])
       .finally(() => clearTimeout(timer));
-    // Borrowed queries initialize again on wake. A service reroute in a regular session
-    // must not replace the identity of its original Claude login.
-    if (!this.borrowed && this.phase !== 'starting') return result;
+    // Borrowed queries initialize again on wake. A regular session's is of its Claude login, read once for each: a query on a
+    // service's model does not say it, nor does moving to one and back replace it.
+    if (!this.borrowed && (this.identified || this.serviceModel)) return result;
+    this.identified = true;
     const { account } = result;
     const email = account?.email;
     this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
@@ -639,7 +669,7 @@ export class ClaudeSession {
   // Neither comes before the last turn's title has settled or been given up (settleIsolatedTitle): a turn's title is worked out
   // apart from the next one's.
   advanceIsolated() {
-    if (this.transition || this.prompts.size || this.titling || !this.pendingInputs.length || !['sleeping', 'running'].includes(this.phase)) return;
+    if (this.transition || this.prompts.size || this.compacting || this.titling || !this.pendingInputs.length || !['sleeping', 'running'].includes(this.phase)) return;
     this.transition = this.runIsolatedInput().finally(() => {
       this.transition = null;
       this.advanceIsolated();
@@ -653,7 +683,7 @@ export class ClaudeSession {
     try {
       // A CLI keeps the account it started with, and a login read from the keychain for a while: another login takes another CLI. So
       // does a run on Linux, whose limit a turn could come up to (layer.mjs).
-      const login = this.resting ? await this.borrowed.login?.(this.launch.env, signal) : this.login;
+      const login = this.resting ? await this.lentLogin(signal) : this.login;
       signal.throwIfAborted();
       await this.configured();
       const expiring = this.sandbox && this.now() - this.startedAt > RUN_RENEWED_AFTER_MS;
@@ -661,7 +691,8 @@ export class ClaudeSession {
       else if (this.resting) await this.mcpReady(signal, { again: true });
       await this.configured();
       if (this.phase === 'running' && this.pendingInputs.length) {
-        const { input, resolve, reject } = this.pendingInputs.shift();
+        const { input, compaction, resolve, reject } = this.pendingInputs.shift();
+        if (compaction) return void this.startCompaction(compaction);
         this.execution = 'running';
         // Its title, worked out as its result came (result), is told before it is answered: within its execution.
         this.sendPrompt(input).then(async answer => { await this.titleWait; resolve(answer); }, reject);
@@ -673,6 +704,8 @@ export class ClaudeSession {
       // The CLI itself did not answer: it is exiting, or no use.
       if (resting && !(error instanceof RequestError)) return await this.sleep();
       for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
+      // Its CLI, if one runs, is as it was: the next input asks for the login again.
+      if (error instanceof LoginUnreadable) return;
       // Servers not up in time leave the session asleep, to be woken for the input sent again.
       if (error.data?._meta?.coda?.failure?.kind === 'service_unavailable') { if (resting) await this.sleep(); }
       else if (this.query) this.end(this.query, error);
@@ -729,6 +762,7 @@ export class ClaudeSession {
   // query started for it, resuming what the last one said. Before a turn, as Coda sets a session's model before each.
   async reroute() {
     const previous = this.query;
+    this.quotaProfile?.close(); this.quotaProfile = null;
     this.query = null; this.input.close();
     try { previous.close(); } catch {}
     await this.pump;
@@ -809,8 +843,10 @@ export class ClaudeSession {
     if (this.phase !== 'running') throw refused(notRunning(this.endReason));
     // One that comes while the session moves waits for the move as well: the query is started (`rerouted` no longer says so)
     // before its servers are up.
-    if (this.rerouting || this.rerouted()) {
-      if (!this.rerouting) { this.cancelling = false; this.rerouting = this.reroute().finally(() => { this.rerouting = null; }); }
+    // Another login takes another query as well, once nothing goes on in this one: what goes on would end with it.
+    const relogin = this.resting && storedLogin(this.env) !== this.storedLogin;
+    if (this.rerouting || this.rerouted() || relogin) {
+      if (!this.rerouting) { this.cancelling = false; this.rerouting = (relogin ? this.relogin().then(() => this.reroute()) : this.reroute()).finally(() => { this.rerouting = null; }); }
       // A query that cannot be moved to fails here, before the input is pushed.
       try { await this.rerouting; } catch (error) { throw refused(error); }
       // Stopped while it moved: no input that waited is given to the new query.
@@ -821,10 +857,13 @@ export class ClaudeSession {
   sendPrompt({ content, said }) {
     const id = randomUUID();
     const answered = new Promise((resolve, reject) => this.prompts.set(id, { resolve, reject }));
-    this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content } });
+    this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content }, ...this.composed(content) });
     this.heard(said);
     return answered;
   }
+  // An isolated session takes one command, /compact, and with no workspace none. Claude Code's others would act on the lender's
+  // side: such an input is marked as text, which Claude Code does not look for a command in.
+  composed(content) { return this.pendingInputs && commanding(content, !this.borrowed.noWorkspace) ? { client_composed: true } : {}; }
   // A message into the turn going (docs/agent-protocol.md「插话」): Claude Code takes one sent with priority `next` into the
   // turn it runs at its next tool round, and runs one the turn ended before as a turn of its own right after, which the
   // prompt waits for too (result): either way it is that prompt's. With no prompt of Coda's going, Coda sends it as the next.
@@ -838,7 +877,7 @@ export class ClaudeSession {
     if (this.steering.size >= STEERING_LIMIT) return { outcome: 'promptRequired', reason: 'tooManyPending' };
     const id = randomUUID();
     this.steering.add(id);
-    this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content } });
+    this.input.push({ type: 'user', uuid: id, session_id: this.sessionId, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content }, ...this.composed(content) });
     this.heard(said);
     return { outcome: 'injected' };
   }
@@ -851,7 +890,7 @@ export class ClaudeSession {
       for (const input of this.pendingInputs.splice(0)) input.resolve({ stopReason: 'cancelled' });
       this.wake?.abort();
       if (this.phase === 'waking') this.query?.close();
-      if (this.phase !== 'running' || !this.prompts.size && !this.turning) return;
+      if (this.phase !== 'running' || !this.prompts.size && !this.turning && !this.compacting) return;
       for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     }
     // While the session moves to another query there is none to interrupt: the turn waiting on the move is stopped there.
@@ -859,7 +898,8 @@ export class ClaudeSession {
     // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
     if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
     // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
-    else if (this.compacting && this.prompts.size) this.dropQueued();
+    // An isolated session's prompts wait here instead (advanceIsolated), and its compaction the CLI has not taken is dropped too.
+    else if (this.compacting && (this.pendingInputs || this.prompts.size)) this.dropQueued();
     // A turn of Claude's own the native loop has already left (idle) has nothing to interrupt: what it still handles leaves it
     // now, as at that idle (idle).
     else if (this.executionState() === 'idle') this.idle();
@@ -896,6 +936,8 @@ export class ClaudeSession {
   dropped(ids = []) {
     if (!this.compacting || !ids.includes(this.compacting.id)) return;
     this.compacting.answer({ compacted: false, reason: '压缩被取消' }); this.compacting = null;
+    // No message of the CLI's need follow to give it what waited behind (consume).
+    if (this.pendingInputs) this.advanceIsolated();
   }
   // The prompt answered: as it ended, and with nothing of it left to take.
   settle(id, { stopReason, failure: error }) {
@@ -908,17 +950,24 @@ export class ClaudeSession {
   }
   // Coda asks the session compacted (the plugin's lifecycle process decides when, compaction.mjs): it compacts as /compact
   // would, in a turn that is neither Coda's nor Claude's own (result), and answers with the context before and after. One not
-  // running, or in a turn, cannot now.
+  // running, or in a turn, cannot now. An isolated one is given it as it is given an input (runIsolatedInput), in another CLI where
+  // the last is gone or is to be replaced.
   compact({ sessionId }) {
     if (sessionId !== this.sessionId) throw failure('没有这个会话', -32602);
-    if (this.pendingInputs) return { compacted: false, reason: '隔离 Claude 禁用了斜杠命令，无法使用 /compact' };
     if (this.packaged) return { compacted: false, reason: '封装会话禁用了斜杠命令，无法使用 /compact' };
-    if (this.phase !== 'running' || this.rerouting) return { compacted: false, reason: 'Claude 会话未在运行' };
-    if (this.prompts.size || this.turning || this.opening || this.compacting || this.waits.handling || this.waits.unclaimed) return { compacted: false, reason: '会话正在进行一轮' };
+    if (this.probe) return { compacted: false, reason: '模型目录探测会话没有可压缩的上下文' };
+    if (!(this.phase === 'running' || this.pendingInputs && this.phase === 'sleeping') || this.rerouting) return { compacted: false, reason: 'Claude 会话未在运行' };
+    if (this.prompts.size || this.turning || this.opening || this.compacting || this.waits.handling || this.waits.unclaimed || this.transition || this.pendingInputs?.length) return { compacted: false, reason: '会话正在进行一轮' };
     return new Promise(answer => {
-      this.compacting = { id: randomUUID(), answer, before: this.cacheUse.context ?? undefined };
-      this.input.push({ type: 'user', uuid: this.compacting.id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content: '/compact' } });
+      if (!this.pendingInputs) return this.startCompaction(answer);
+      this.pendingInputs.push({ compaction: answer, resolve: () => answer({ compacted: false, reason: '压缩被取消' }),
+        reject: error => answer({ compacted: false, reason: error.message }) });
+      this.advanceIsolated();
     });
+  }
+  startCompaction(answer) {
+    this.compacting = { id: randomUUID(), answer, before: this.cacheUse.context ?? undefined };
+    this.input.push({ type: 'user', uuid: this.compacting.id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content: '/compact' } });
   }
   // Coda checks how the session stands (docs/agent-protocol.md「会话状态对账」): read, and nothing changed or told. A subagent's
   // session's own state the SDK does not say: not known.
@@ -1038,11 +1087,19 @@ export class ClaudeSession {
     } catch (value) { if (this.phase !== 'closing') error = value; }
     // One the session moved off, or stopped as it was woken in, ends with nothing to say.
     if (query !== this.query || this.phase === 'waking' && this.wake.signal.aborted) return;
-    // The session ends with its query, but for an isolated one whose CLI was at rest: the next input wakes it in another.
-    if (!this.pendingInputs || !this.resting) return this.end(query, error);
-    process.stderr.write(`Claude 进程在空闲时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
+    // The session ends with its query, but for an isolated one whose CLI was at rest, or did no more than compact as Coda asked:
+    // the next input wakes it in another.
+    const { compacting } = this, compactingOnly = compacting && !this.prompts.size && !this.waits.pending && !this.waits.handling && !this.waits.unclaimed;
+    if (!this.pendingInputs || !this.resting && !compactingOnly) return this.end(query, error);
+    process.stderr.write(`Claude 进程在${compacting ? '压缩' : '空闲'}时退出，下一条输入会重新拉起：${error?.message ?? '没有给出错误'}\n`);
     this.phase = 'sleeping';
     for (const wait of this.titleWaits) wait.abort();
+    if (!compacting) return;
+    this.compacting = null; this.turnCompaction = {}; this.turning = false; this.opening = null; this.aside = [];
+    if (this.compaction?.active) this.update(this.sessionId, { sessionUpdate: 'compaction_update', compactionId: this.compaction.id, status: 'failed', error: null });
+    this.compaction = null;
+    compacting.answer({ compacted: false, reason: `压缩时 Claude 进程退出${error ? `：${error.message}` : ''}` });
+    this.advanceIsolated();
   }
   // The session ends with its query: what waits on it is let go, and the entry told unless it was closing.
   end(query, error) {
@@ -1240,7 +1297,7 @@ export class ClaudeSession {
   // Until the native init says which commands are the terminal's own, the list is not known.
   announceCommands() {
     if (this.packaged || this.borrowed?.noWorkspace || this.terminal === null) return;
-    this.update(this.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: this.commands.filter(c => !this.terminal.includes(c.name))
+    this.update(this.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: this.commands.filter(c => !this.terminal.includes(c.name) && (!this.pendingInputs || c.name === 'compact'))
       .map(c => ({ name: c.name, description: c.description ?? '', ...(c.argumentHint ? { input: { hint: c.argumentHint } } : {}) })) });
   }
   chunk(sessionId, type, messageId, said) {

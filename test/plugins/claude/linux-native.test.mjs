@@ -15,6 +15,7 @@ import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claudeDescriptor, layerUnready, lendProcess } from '../../../plugins/claude/agent/layer.mjs';
+import { storeToken } from '../../../plugins/claude/agent/auth.mjs';
 import { lendAuth } from '../../../plugins/claude/agent/lend-auth.mjs';
 import { nocturne } from '../../../plugins/claude/agent/lend.mjs';
 import { SandboxHistory, bindingPath } from '../../../plugins/claude/agent/linux.mjs';
@@ -31,6 +32,10 @@ const STARTUP = ['AGENTS.md', 'CLAUDE.md', 'CLAUDE.local.md', 'GEMINI.md', '.mcp
   '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json', '.claude/rules', '.claude/agents', '.claude/commands',
   '.claude/output-styles', '.claude/scheduled_tasks.json', '.claude/workflows'];
 const KEY = { ANTHROPIC_API_KEY: 'sk-ant-fake' };
+// The guest's `git`: hidden, or run by the project machine where it says so and the runner can have it (layer.mjs).
+const GIT = ['/usr/bin/git', '/bin/git'];
+const HIDDEN = GIT.map(path => ({ path, action: 'refuse', errno: 'ENOENT' }));
+const READ = GIT.map(path => ({ path, action: 'provider-read', program: 'git', local: '/bin/false', argv0: 'false' }));
 const PASSED = { supported: { ok: true }, ready: { ok: true }, startable: { ok: true }, readiness: { installed: true } };
 const refusedAt = (level, reason, message) => ({ ...PASSED, [level]: { ok: false }, readiness: { installed: false, reason, message, detail: 'private-detail' } });
 
@@ -128,7 +133,7 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
       env: { ...KEY, ANTHROPIC_BASE_URL: 'http://127.0.0.1:4200/v1', CLAUDE_CONFIG_DIR: '/workspace/view/home/.claude', SHELL: '/bin/bash', TZ: 'Asia/Tokyo',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
         CLAUDE_CODE_SHELL_PREFIX: claudeDescriptor(launch, home, { linux: false }).harness.env.CLAUDE_CODE_SHELL_PREFIX } },
-    exec: { rules: [{ path: '/bin/zsh', action: 'provider' }], env: { inherit: ['TERM', 'LANG'] } },
+    exec: { rules: [{ path: '/bin/zsh', action: 'provider' }, ...HIDDEN], env: { inherit: ['TERM', 'LANG'] } },
     home: { directories: ['.claude'], files: { '.claude/shell-snapshots': '', '.coda-mcp.json': JSON.stringify({ mcpServers: {
       controller: { type: 'http', url: 'http://127.0.0.1:4100/abc' }, other: { type: 'http', url: 'http://127.0.0.1:4100/abc/other' } } }) } },
     network: { tcpDefault: 'deny', tcp: { 'loopback.layer.test:4100': '127.0.0.1:4100', 'loopback.layer.test:4200': '127.0.0.1:4200' } },
@@ -136,13 +141,16 @@ test('the Linux description: the runner\'s fields alone, literal loopback URLs, 
     startupFiles: STARTUP,
   };
   assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256 }), expected);
-  assert.equal(JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256, execRead: false })),
+  assert.equal(JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256, execRead: false, gitRead: false })),
     JSON.stringify(claudeDescriptor(launch, home, { ...linux, sha256 })));
   // With `exec-read`: rg's rule and the variable that has Claude Code take it, together; `linux-exec` is required already.
   assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256, execRead: true }), { ...expected,
     harness: { ...expected.harness, env: { ...expected.harness.env, USE_BUILTIN_RIPGREP: '0' } },
     exec: { ...expected.exec, rules: [...expected.exec.rules,
       { path: '/usr/bin/rg', action: 'provider-read', program: 'rg', local: '/sdk/claude', argv0: 'rg' }] } });
+  // `git` run by the project machine takes the place of its being hidden, and nothing else changes.
+  assert.deepEqual(claudeDescriptor(launch, home, { ...linux, sha256, gitRead: true }),
+    { ...expected, exec: { ...expected.exec, rules: [{ path: '/bin/zsh', action: 'provider' }, ...READ] } });
   assert.equal(claudeDescriptor({ ...launch, env: { ...launch.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '0' } }, home, linux)
     .harness.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '0');
   // By the machine's own platform where the caller does not say.
@@ -216,6 +224,11 @@ test('whatever the sandbox lacks or does not take refuses the session, new or bo
   assert.equal(token.supported, true);
   const [{ descriptor }] = await runner.calls('check');
   assert.deepEqual(descriptor.network.tcp, { 'api.anthropic.com:443': 'api.anthropic.com:443' });
+  // So does the one stored for Coda, under what the environment says itself: no credentials of the lender's file are asked for.
+  const state = await scratch(), own = async env => { await unready(enabled(runner), { CODA_PLUGIN_STATE: state, ...env }); return (await runner.calls('check')).at(-1).descriptor.credentials; };
+  assert.ok(await own({}));
+  await storeToken('sk-ant-oat01-stored', { CODA_PLUGIN_STATE: state });
+  assert.equal(await own({}), undefined);
 });
 
 test('a native login on Linux: the file alone, its refresh address, and a runner that takes it', async t => {
@@ -284,7 +297,7 @@ test('the check takes the CLI\'s digest on descriptor 3, the session\'s director
   assert.deepEqual(calls.map(call => [call.command, call.session]), [['check', undefined], ['check', directory]]);
   assert.equal(calls[0].descriptor.harness.sha256, hash('sha256', cli));
   assert.deepEqual(calls[0].descriptor.startupFiles, STARTUP);
-  assert.deepEqual(calls[0].descriptor.exec.rules.map(rule => rule.action), ['provider']);
+  assert.deepEqual(calls[0].descriptor.exec.rules.map(rule => rule.action), ['provider', 'refuse', 'refuse']);
   assert.equal(calls[0].descriptor.harness.env.USE_BUILTIN_RIPGREP, undefined);
 });
 
@@ -294,8 +307,29 @@ test('the check of a runner with `exec-read` is of the description it will run, 
   const selected = await layerUnready(enabled(runner), undefined, KEY, undefined, linux);
   assert.equal(selected.supportsExecRead, true);
   const [{ descriptor }] = await runner.calls('check');
-  assert.deepEqual(descriptor.exec.rules.map(rule => rule.action), ['provider', 'provider-read']);
+  assert.deepEqual(descriptor.exec.rules.map(rule => rule.action), ['provider', 'refuse', 'refuse', 'provider-read']);
   assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
+});
+
+test('the guest\'s `git` is run by a project machine that says it runs it, on a runner with `exec-read`, and is hidden otherwise', async t => {
+  await fakeCli(t);
+  const reads = await fakeRunner({ features: [...FEATURES, 'exec-read'] }), older = await fakeRunner(), directory = await scratch();
+  const root = '/Users/me/repo', says = { root, readonlyPrograms: ['rg', 'git'] };
+  for (const [runner, facts, gitRead] of [
+    [reads, says, true],
+    [older, says, false],
+    // A catalog's probe, an older Coda on the project machine, one that does not run `git`, and a fact out of shape.
+    [reads, undefined, false],
+    [reads, { root }, false],
+    [reads, { root, readonlyPrograms: ['rg'] }, false],
+    [reads, { root, readonlyPrograms: 'git' }, false],
+  ]) {
+    const selected = await layerUnready(enabled(runner), undefined, KEY, undefined, { ...linux, directory, facts });
+    assert.deepEqual([selected.supported, selected.gitRead], [true, gitRead], JSON.stringify(facts));
+    // The check is of the description it will run.
+    const { rules } = (await runner.calls('check')).at(-1).descriptor.exec;
+    assert.deepEqual(rules.filter(rule => GIT.includes(rule.path)), gitRead ? READ : HIDDEN, JSON.stringify(facts));
+  }
 });
 
 // What the project machine says of itself where it gives the session a directory of its own.
@@ -847,7 +881,7 @@ async function controller(t, broken) {
 }
 
 // Sessions borrowed in `directory`, through the CLI of the SDK itself: `start` one the project machine gives the workspace `given`.
-async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'], now, sessionTmp }) {
+async function borrowing(t, { directory, runner, server, url, budget, names = ['workspace'], now, sessionTmp, readonlyPrograms }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const env = { PATH: process.env.PATH, HOME: directory, CODA_PLUGIN_STATE: directory, DISABLE_AUTOUPDATER: '1', ANTHROPIC_BASE_URL: url, CODA_MCP_RETRY_BUDGET_MS: budget, ...KEY };
   const layout = await privateLayout(env, directory);
@@ -857,7 +891,7 @@ async function borrowing(t, { directory, runner, server, url, budget, names = ['
     const titles = [];
     const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), isolation: 'nocturne', now,
       borrowed: { directory, server, isolated: { signal: new AbortController().signal },
-        initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given, sessionTmp } } } }),
+        initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: { root: given, sessionTmp, readonlyPrograms } } } }),
         layer: { ...linux, unready: (signal, binding, facts) => layerUnready(enabled(runner), signal, env, binding, { ...linux, directory, facts }),
           spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...linux, ...chosen, callback: 'http://127.0.0.1:9/callback',
             home: layout.env.HOME, directory, onRunning, stderr: quiet }) } } });
@@ -896,6 +930,19 @@ test('a session on a runner with `exec-read` is run with rg\'s rule', { timeout:
   const [{ descriptor }] = await runner.calls('run');
   assert.equal(descriptor.harness.env.USE_BUILTIN_RIPGREP, '0');
   assert.equal(descriptor.exec.rules.at(-1).action, 'provider-read');
+  assert.deepEqual(descriptor.exec.rules.filter(rule => GIT.includes(rule.path)), HIDDEN);
+});
+
+test('a session whose project machine runs `git` for it is run with git\'s rules', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const runner = await fakeRunner({ root, features: [...FEATURES, 'exec-read'] }), endpoint = await model(t), server = await controller(t);
+  const { start } = await borrowing(t, { directory, runner, server, url: endpoint.url, readonlyPrograms: ['git'] });
+  const session = start(root);
+  await session.open();
+  assert.equal(await session.say('hello'), 'end_turn');
+  const [{ descriptor }] = await runner.calls('run');
+  assert.deepEqual(descriptor.exec.rules.filter(rule => GIT.includes(rule.path)), READ);
 });
 
 test('a session whose project machine gives it a directory keeps Claude Code\'s temporary files there, and is told how to search that machine', { timeout: 120_000 }, async t => {

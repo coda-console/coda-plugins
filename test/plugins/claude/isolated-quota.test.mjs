@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
+import { storeToken } from '../../../plugins/claude/agent/auth.mjs';
 import { accountHash } from '../../../plugins/claude/agent/limits.mjs';
 import { readQuotaSummary } from '../../../plugins/friends/lib/agent-quota.mjs';
 import { projectResourceRecords } from '../../../plugins/friends/lib/borrowed-quota.mjs';
 import { fixtureSdk } from './fixture-sdk.mjs';
 
-async function isolated(t, account = { apiProvider: 'firstParty', tokenSource: 'claude.ai' }, env = {}) {
+async function isolated(t, account = { apiProvider: 'firstParty', tokenSource: 'claude.ai' }, env = {}, borrowed = { isolated: { signal: t.signal } }) {
   const directory = await mkdtemp(join(tmpdir(), 'claude-isolated-quota-'));
   const sdk = fixtureSdk(), start = sdk.query;
   sdk.query = options => {
@@ -21,7 +22,7 @@ async function isolated(t, account = { apiProvider: 'firstParty', tokenSource: '
   };
   const session = new ClaudeSession({ sdk, env: { CODA_PLUGIN_STATE: directory, ...env }, borrowed: {
     directory, server: { type: 'http', url: 'http://127.0.0.1:9/controller' },
-    isolated: { signal: t.signal },
+    ...borrowed,
   } });
   t.after(async () => { await session.close(); await rm(directory, { recursive: true, force: true }); });
   const reports = [];
@@ -94,6 +95,23 @@ test('another login between turns is the account the next one\'s quota is of, an
   await turn();
   assert.deepEqual(reports.map(r => r.accountId), [accountHash(account.email)]);
   assert.equal(existsSync(local), false);
+});
+
+test('a borrowed session over the friend\'s stream signed in otherwise while its account was awaited tells the new login\'s quota as that login\'s, and nothing of the query before', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const account = { apiProvider: 'firstParty', tokenSource: 'claude.ai' };
+  const { session, reports, turn, file, local } = await isolated(t, account, {}, {});
+  await turn();
+  assert.equal(reports.length, 0);
+  await storeToken('sk-ant-oat01-other', session.env);
+  account.tokenSource = 'CLAUDE_CODE_OAUTH_TOKEN';
+  await turn();
+  const own = await readFile(local, 'utf8');
+  assert.deepEqual(reports.map(({ accountId }) => accountId), [own]);
+  // The account of the query before, there once that has gone: whatever it still had to check for is over.
+  await writeFile(file, JSON.stringify({ oauthAccount: { emailAddress: 'a@example.com' } }));
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(reports.map(({ accountId }) => accountId), [own]);
 });
 
 test('expiry of profile checks never guesses an account, and a later event can still supply fresh windows', async t => {

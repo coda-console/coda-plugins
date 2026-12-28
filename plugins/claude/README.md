@@ -35,7 +35,7 @@ Claude Code 有一道自带的安全检查（大范围或目标不明的 `rm`、
 
 ## 封装会话（`CODA_AGENT_POLICY=packaged`）
 
-1.26.5 起，封装会话和明确未提供 `workspace` 的隔离会话在 SDK 禁用斜杠命令的同时，也不再向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的借用会话保持原行为。
+1.26.5 起，封装会话和没有 `workspace` 的隔离会话（名单里没有，或旧桥没传名单、探测到没有工作区工具）不向宿主发布原生命令表。首投和冷恢复均按普通文本处理斜杠开头的输入，保留同行图片。带 `workspace` 的隔离会话只有 `/compact` 一条命令，见「[隔离借用的压缩](#隔离借用的压缩)」。
 
 宿主设 `CODA_AGENT_POLICY=packaged` 启动入口时（`"packaged": true`），会话是封装会话：Agent 的工具只有宿主在 `session/new`、`session/load` 的 `mcpServers` 里交来的 stdio 服务（如 `coda`）。该变量未设是普通会话，设了而不是 `packaged`（含空字符串）一律拒绝：`entry.mjs` 往 stderr 写原因并以退出码 1 结束，`ClaudeSession` 抛错。封装与好友借用（`CODA_CLAUDE_FRIEND_MCP`、隔离入口）互斥，同时出现同样拒绝。校验在 `agent/policy.mjs`。
 
@@ -64,8 +64,8 @@ Claude Code 的 `initializationResult()` 只说明配置已收下，个别 MCP �
 
 没有轮次和后台工作时，下列情况会换一个 CLI。新进程用原生历史恢复，沿用会话指令、MCP 定义、模型、强度、审批模式和主控的本会话审批：
 
-- CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话。
-- 出借机的原生登录变了，包括续期、更换和登出。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。
+- CLI 自己退出或被杀。会话不结束，下一条输入重新拉起，原因写进插件的 stderr 日志。期间可以改配置、取消或查执行回执。执行中退出仍会结束会话，只有 Coda 请的压缩例外（见「[隔离借用的压缩](#隔离借用的压缩)」）。
+- 出借机的登录变了：原生登录续期、更换和登出，或从 Coda 做了[长期登录](#资源页额度与登录)、又换回用户登录。CLI 只在启动时读一次账号，钥匙串里的登录也会缓存约 30 秒，所以每条输入前先比对出借机的登录，变了就换。
 - Linux 上的 Nocturne 运行已超过 1 小时。运行器给一次运行 4 小时，到时不管是否在用都会停掉，提前换过之后，一轮至少还有 3 小时。Mac 和内置 MCP 不因此换。
 - 必选 MCP 服务没连上，见上一节。
 
@@ -79,7 +79,14 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 
 1.26.7 起，隔离借用在新建和恢复时，从已授权的 `coda.workspace-files` 初始化答复读取项目机名称、系统、登录 shell、工作区和时区，写在 Claude Code 预设系统提示之后、会话指令之前。缺失字段省略。时区只接受 ICU 时区名（含 `UTC`），`GMT+5`、`+05:00`、`Etc/GMT-5` 这类偏移写法和无法识别的名字都按无时区处理。提示里的当前日期和 Claude CLI 的 `TZ` 用同一个校验结果：有时区时都按项目机时区计算，无时区时都用 UTC，日期后也不标时区。这样 CLI 自己的「今天日期」和换天提示也按项目机计算。该服务只做初始化握手，不进 `mcp-config`，也不进模型工具表。同一入口还关闭自动记忆，不再出现出借机的记忆目录。项目机给了登录 shell 时，CLI 的 `SHELL` 会设成它（Nocturne 会话固定为客体的 `/bin/bash`，见「[Nocturne 出借](#nocturne-出借)」），环境说明里的 shell 会随之变化：bash、zsh 直接显示为 `bash`、`zsh`，其他 shell 显示为「本机 shell (login shell: 名字)」。系统提示不录入原生历史（`snapshot: false`），恢复时会使用当时的项目机信息。Claude Code 2.1.333 单独发送的环境说明里仍有出借机隔离目录、是否 git 仓库、平台和系统版本：工作目录取进程当前目录，平台是构建时写死的常量，系统版本来自本机 `uname`。CLI 里有改写这段说明的内部宿主选项 `toolsMachine`，但它初始为空，整个 CLI 里也没有任何地方设置它，settings、环境变量和命令行参数都传不进去。唯一能关掉这段说明的是 `--bare`（`CLAUDE_CODE_SIMPLE`），但该模式不读原生登录，借用无法使用。本机原生会话、封装会话和旧好友流借用不受影响。
 
-隔离借用禁用 `/compact` 和缓存过期前压缩。普通 Claude 会话可继续使用独立的 `claude.idleCompaction` 设置。
+### 隔离借用的压缩
+
+1.39.0 起，隔离借用（内置 MCP 和 Nocturne）与普通会话一样，能在缓存过期前压缩上下文：`initialize` 宣告 `compact`，Coda 用 `_coda/session/compact` 请它压缩。何时压缩由项目机上的生命周期流程判断，开关是项目机的 `claude.idleCompaction`，出借机的设置不参与。压缩用出借方的额度，不计入任何一轮的用量。旧的好友流入口和封装会话不能压缩。
+
+- 压缩和普通输入排在同一个队里：CLI 不在、登录变了或运行快到时限，先换一个 CLI 再压；压缩期间来的消息等它结束再交给 CLI。
+- 停止会话会停掉压缩，已经交给 CLI、还没开始的也会撤回。
+- CLI 在 Coda 请的压缩途中退出时，压缩按失败答复，会话不结束，排着的消息交给新的 CLI。用户手打的 `/compact` 是一轮输入，途中 CLI 退出与其他轮次一样会结束会话（见「[隔离借用的进程](#隔离借用的进程)」）。
+- `/compact` 要 Claude Code 开着命令，所以隔离借用不带 `--disable-slash-commands`。其他命令仍不执行：以 `/` 开头的输入和插话（带 `workspace` 的会话里 `/compact` 除外）都标上 `client_composed`，Claude Code 把它们原样交给模型。发布的命令表也只有 `compact`。Skill 工具不在工具清单里，仍不可用。
 
 ## 出借隔离方式
 
@@ -114,6 +121,13 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - 每条命令都从项目根目录开始（`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1`），`cd` 不跨命令保留。
 - 私有 HOME 里的 `.claude/shell-snapshots` 是一个空文件。Claude Code 因此不拍环境快照，命令里也不会去读项目机上没有的快照文件。
 
+**客体的 `git`（1.37.3 起）。** Claude Code 会自己启动 `git`（不经 Bash），在客体里跑就要隔着网络挂载遍历仓库，看得到整台项目机时还会跟到工作区以外的 worktree `.git/`。所以客体的 `/usr/bin/git` 和 `/bin/git` 只有两种结果：
+
+- **交给项目机。** 项目机在 `coda.workspace-files` 握手的 `projectEnvironment.readonlyPrograms` 里声明了 `git`，运行器又支持时（Linux 要 `features` 含 `exec-read`，Mac 另要 `exec-read-local`），两个路径各下发一条 `provider-read`：`program` 为 `git`，`argv0` 为 `false`，`local` 在 Linux 上是 `/bin/false`，在 Mac 上是 `/usr/bin/false`。项目机做一次只读运行，不弹审批卡；它不接这次运行时，客体里启动的是 `local`，命令以失败结束。Mac 上这两个路径同时移出 `view.absent`。
+- **隐藏。** 否则（旧项目机、旧运行器，以及没有项目机信息的目录探测），客体里没有 `git`：Linux 上是两条 `exec.rules` `refuse`（`ENOENT`），Mac 上两个路径留在 `view.absent`。
+
+Mac 上只有项目机声明了 `git` 时，预检才会多读一次运行器的 `version --json` 查 `exec-read-local`，读不到就按隐藏处理。Bash 里写的 `git` 命令照旧在项目机上执行，不受这两种结果影响。
+
 **看到整台项目机（1.37.0 起，目前只在 Linux 出借生效）。** Claude Code 会把后台命令的输出、太长的结果写进自己的临时目录，再让模型用 `cat` 或 `Read` 去看。命令在项目机上跑，这个目录却在出借机上，`cat` 就读不到。所以运行器的 `features` 含 `machine-tree`，项目机又在 `projectEnvironment` 里给了 `sessionTmp` 时：
 
 - 描述的 `requires` 加 `machine-tree`，客体看到项目机的整棵目录树，路径与项目机相同。仍在出借机上的只有 Claude Code 自己运行要用的 `/usr`、`/bin`、`/sbin`、`/lib`、`/lib32`、`/lib64`、`/libx32`、`/etc`、`/proc`、`/sys`、`/dev`、`/run` 和客体的 `/workspace`（含私有 HOME）。这张名单由运行器定死，不随出借机的系统配置变（解析器配置指到 `/var` 之类的目录也不占用它），插件照它判断。这些路径用 `Read` 读到的是出借机的内容，要看项目机的就在 Bash 里 `cat`。
@@ -128,7 +142,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `exec.rules` 里一条 `provider-read`：`/usr/bin/rg`，`program` 为 `rg`，`local` 是 `harness.source`，`argv0` 为 `rg`。
 - `harness.env` 里 `USE_BUILTIN_RIPGREP=0`。Claude Code 因此在客体的 `PATH`（`/bin:/usr/bin`）里找 `rg`，找到的就是这条规则。
 
-启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收到的描述与以前相同。
+启动 `rg` 时，运行器让项目机做一次只读运行，参数原样转发，项目机怎么跑由它的登记表决定。项目机不跑时（旧后端、工作目录不在工作区内等），客体里以 `rg` 之名启动 Claude Code 自己的二进制，它这样启动就是 ripgrep；这条回退仍在客体里遍历挂载，不比原来快。这类运行不弹审批卡。没有 `exec-read` 的运行器收不到这两样。
 
 **审批。** 审批分两层，各管各的。
 
@@ -182,7 +196,7 @@ Claude 1.28.0 需要 Core 96。旧宿主继续使用已发布的兼容版本。�
 - `SHELL` 固定为 `/bin/bash`。项目机的登录 shell 写在系统提示里。
 - `startupFiles` 列出 Claude Code 启动时要找的工作区文件：`AGENTS.md`、`CLAUDE.md`、`CLAUDE.local.md`、`GEMINI.md`、`.mcp.json`、`.git`、`.gitignore`、`.ignore`、`.rgignore`、`.claude/CLAUDE.md`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/rules`、`.claude/agents`、`.claude/commands`、`.claude/output-styles`、`.claude/scheduled_tasks.json`、`.claude/workflows`。运行器据此在客体启动前一次预热。只有 `features` 含 `startup-files` 的运行器（2.7.0 起）会收到这个字段，发给旧运行器前会去掉，因为旧运行器遇到不认识的字段会拒绝整份描述。Mac 上不把它写进 `requires`。
 - 客体里的 127.0.0.1 是客体自己的，所以出借机回环上的服务（MCP 回环、本机模型端点）改用 `loopback.nocturne.test:<端口>` 访问，再由 `network.tcp` 指回 `127.0.0.1:<端口>`。
-- `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell）。客体不能访问项目机的钥匙串。
+- `view.absent` 去掉托管设置和 git 等路径（不含 `/bin` 下的 shell；git 由项目机运行时不去掉，见上文「客体的 `git`」）。客体不能访问项目机的钥匙串。
 
 **凭据。** `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 和 `CLAUDE_CODE_OAUTH_TOKEN` 由 `harness.env` 传入，客体不声明凭据文件，拒绝执行 `/usr/bin/security`。`CODA_CLAUDE_OAUTH_TOKEN_FILE` 仍在出借机展开成 OAuth token，优先于云服务商设置。模型目录继续由出借机 SDK 探测，没有登录时 `readiness.credentials.state` 为 `missing`。
 
@@ -266,7 +280,7 @@ SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，
 这些错误都标 `session_ended`（原生会话或进程已结束，不是上游服务的问题，Coda 不按服务故障重试）。`input` 只写插件能确定的：正在跑的那一轮的输入是 `accepted`，排在它后面没跑过的是 `not_accepted`，没有一轮在跑时输入有没有被读走说不准，不写。
 
 会话已结束后再来的 `session/prompt` 当场拒绝，错误文字是 `Claude 会话未在运行：<原因>`，标 `session_ended`、`input: "not_accepted"`（输入没有进原生会话，Coda 整条重发）。
-换模型服务时重启查询失败、输入还没交给新查询的，同样是 `session_ended` + `not_accepted`；失败本身已带别的类别（如额度、服务）的保留原类别，类别允许 `input` 时补上 `not_accepted`（`auth_required` 不带 `input`，原样保留）。设置项请求（`session/set_config_option`）只带原因，不带标记。
+换模型服务时重启查询失败、输入还没交给新查询的，同样是 `session_ended` + `not_accepted`；失败本身已带别的类别（如额度、服务）的保留原类别，类别允许 `input` 时补上 `not_accepted`（`auth_required` 不带 `input`，原样保留）。换用另一份登录时令牌读不了，会话并没有结束：输入以 `auth_required`（`login: "Anthropic OAuth"`）拒绝，原来的 CLI 留着，下一条输入再读一次。设置项请求（`session/set_config_option`）只带原因，不带标记。
 
 ## 提问被拒绝
 
@@ -367,13 +381,23 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 - 借用 Claude 时，首次启动可能先收到额度，后收到账号资料。使用 Claude 原生登录且初始化缺少邮箱时，入口暂存每个窗口的最新读数，后台核对本次查询新建的私有配置 `.claude.json` 中的 `oauthAccount.emailAddress`。确认后只上报邮箱哈希和读数，不查共享登录目录，不沿用旧查询的资料。
   后台检查约 13 秒，后续读数和回合结束时再检查。仍无法确认时不新建本机额度记录，查询结束时丢弃未确认的读数。换了 CLI 后重新以当次 SDK 返回的账号为准。显式 setup token 等无邮箱登录仍按本机显示。
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
-- **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
+- **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，用的是插件依赖的 Claude SDK 自带的 CLI（与会话用的是同一个，不用 `PATH` 上另一份 Claude）。
+  1.38.0 起先选登录方式（`signIn.methods`，要 API Level 110 的 Coda），所选的 `id` 作操作的输入 `method`，不带时按「用户登录」：
+
+  | 方式 | `method` | 命令 | 凭据 |
+  | --- | --- | --- | --- |
+  | 用户登录 | `account` | `claude auth login --claudeai` | 由 Claude CLI 保存和续期，沿用服务账号的 `CLAUDE_CONFIG_DIR` |
+  | 长期登录 | `long-lived` | `claude setup-token` | 一年有效的令牌，存在插件状态目录的 `setup-token`，权限 0600，不续期，到期后重新登录 |
+
+  **以最后一次从 Coda 登录的为准**：长期登录存下令牌后，这台机器上 Coda 的 Claude 会话都用它。之后做成一次用户登录就删掉它。在终端里用 `claude` 登录不改变 Coda 用哪一份。环境里配置了 token 文件（`CODA_CLAUDE_OAUTH_TOKEN_FILE`）、OAuth token、API key、`ANTHROPIC_BASE_URL`、自定义请求头或云服务商时，仍用那些配置，不用存下的令牌，添加窗口里写明。
+  取哪份登录只在 `agent/auth.mjs` 里定（`chosenLogin`）：存下的令牌当作 token 文件交给下游，普通、封装和借用会话，以及出借目录与 Nocturne 预检都照此。已打开的会话空闲时，下一条输入前若发现令牌新存、换了或删了，就换一个用新登录的 CLI 接着做，之后的额度算在新账号上；还有后台任务时留到任务结束后。存下的令牌读不了（如权限不是 0600）时拒绝那条输入，不用旧登录接着做，修好后下一条照常。
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。
-  只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码）；报完才算登录结束，报失败登录就失败。
-  20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示。
+  只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码或令牌）；报完才算登录结束，报失败登录就失败。
+  20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示；长期登录的输出是画在终端上的，不取，写「Claude 登录没有完成，请重新登录。」。
   随后 `coda ask` 要授权码（`{ input: authorizationCode }`），用户贴回的授权码须是完整的 `<码>#<state>` 才交给 CLI：缺了一半写「授权码不完整」。链接写明 `state` 的，不相符就结束登录，写「授权码不对」；链接不透明的，是不是这次登录的由 CLI 核对。
-  授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的（它会接着等下一个，登录在这里结束），与说授权码没有被接受的。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
-  PKCE、令牌交换、凭据保存和续期都由 Claude CLI 负责，沿用服务账号的 `CLAUDE_CONFIG_DIR`。配置了 token 文件、OAuth token、API key 或云服务商时它们仍然优先，添加窗口里写明。
+  授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的，与说授权码没有被接受的（两种情形下 CLI 可能接着等，登录在这里结束）。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
+  `claude setup-token` 只在终端里能用：由系统自带的 `script` 给它一个 1000 列宽的终端，链接和令牌不会折行；令牌要整行显示完才算拿到，中途断掉的不存。`script` 的记录写到 `/dev/null`。这台机器没有 `script`（util-linux）时长期登录做不了，会写明原因，用户登录不受影响。
+  PKCE 与令牌交换由 Claude CLI 负责。
   SDK 0.3.354 的登录输出与原生二进制包布局是这里的版本边界，升级时复核。
 
 ### 用量上报的模型身份

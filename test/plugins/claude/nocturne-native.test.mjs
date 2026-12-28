@@ -62,6 +62,7 @@ test('in Nocturne the connection says where the project is mounted; the session 
   const c = await setup(t);
   const capabilities = await c.initialize();
   assert.deepEqual(capabilities._meta.coda.workspaceAccess, { mode: 'provider-mount', root: ROOT });
+  assert.deepEqual(capabilities._meta.coda.compact, {});
   assert.equal(agentCapabilitiesProblem(capabilities), null);
   await c.open();
   assert.deepEqual(c.handshakes, [FILES]);
@@ -91,7 +92,8 @@ test('in Nocturne Claude has its own twelve tools and the services by name, with
   assert.deepEqual(c.session.required, ['coda']);
   assert.deepEqual(options.allowedTools, ['Read', 'Glob', 'Grep', 'TaskStop', 'ToolSearch', 'mcp__coda__*']);
   assert.deepEqual(options.settingSources, []);
-  assert.deepEqual([options.extraArgs['strict-mcp-config'], options.extraArgs['disable-slash-commands']], [null, null]);
+  // Its commands stay, for /compact alone (isolated-session.test.mjs); no tool of its runs a skill.
+  assert.deepEqual([options.extraArgs['strict-mcp-config'], 'disable-slash-commands' in options.extraArgs], [null, false]);
   assert.equal(options.additionalDirectories, undefined);
   assert.equal(options.settings.autoMemoryEnabled, false);
   assert.deepEqual([options.env.CODA_TOKEN, options.env.CLAUDE_CODE_SHELL, options.env.ENABLE_CLAUDEAI_MCP_SERVERS, options.env.CLAUDE_CODE_HOST_PROMPT_SUPERSEDES_RECORD],

@@ -91,8 +91,8 @@ export function operation(t, id, file, env, input = {}) {
 }
 
 // `env` for a sign-in command to be followed by (quick-start.mjs): what it does is noted in the file `ack`, and the 20 seconds
-// it waits for its link are ended by the file `gate` appearing instead.
-export const probed = (env, { ack, gate }) => ({ ...env, TEST_START_ACK: ack, TEST_START_GATE: gate,
+// it waits for its link (or another wait of its, `wait` in milliseconds) are ended by the file `gate` appearing instead.
+export const probed = (env, { ack, gate, wait = 20_000 }) => ({ ...env, TEST_START_ACK: ack, TEST_START_GATE: gate, TEST_START_WAIT: String(wait),
   NODE_OPTIONS: [env.NODE_OPTIONS, `--import=${JSON.stringify(new URL('./quick-start.mjs', import.meta.url).href)}`].filter(Boolean).join(' ') });
 // What the login has noted in `ack`, as text.
 export const noted = ack => existsSync(ack) ? readFileSync(ack, 'utf8') : '';

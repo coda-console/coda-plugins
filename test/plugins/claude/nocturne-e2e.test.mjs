@@ -144,7 +144,7 @@ async function sdkFixture(t, subscriptionType, tools = []) {
     const prompt = new PassThrough({ objectMode: true });
     const q = query({ prompt, options: { env, cwd: layout.cwd, model: mainModel, resume,
       tools, allowedTools: tools, permissionMode: 'dontAsk', settingSources: [], spawnClaudeCodeProcess,
-      extraArgs: { 'strict-mcp-config': null, 'disable-slash-commands': null } } });
+      extraArgs: { 'strict-mcp-config': null } } });
     let result, startup;
     try {
       await q.initializationResult();
