@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { AGENT, BRIDGE, RUNTIME, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { openPacketStore } from '../../../plugins/friends/lib/packet-store.mjs';
-import { targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
+import { KIND_AGENT_TARGETS, agentTargetsId, targetId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
@@ -115,22 +115,34 @@ async function setup(t, { dir, withPackets = false } = {}) {
     watch: async (kind, listener, options) => (kind === AGENT ? { dispose() {} } : host.coda.watch(kind, listener, options)),
   };
   const onAccord = fn => { accord.listeners.add(fn); return { dispose: () => accord.listeners.delete(fn) }; };
+  const retractWaiters = new Map();
+  const retractRpc = async record => {
+    const key = `${record.kind}:${record.id}`;
+    retractWaiters.get(key)?.resolve();
+    retractWaiters.delete(key);
+  };
   const lending = createLending(coda, {
     store, packets, runtimeGateway: () => GATEWAY, platform: 'darwin',
-    signRpc: async () => {}, retractRpc: async () => {}, onAccord,
+    signRpc: async () => {}, retractRpc, onAccord,
     onError: () => {}, timers: { setInterval: () => 1, clearInterval: () => {} },
   });
   t.after(async () => { lending.stop(); await host.close(); });
   await lending.start();
   const reset = () => { counts.list = 0; counts.get = 0; counts.listAgentGrants = 0; counts.binds.length = 0; };
-  const setFriends = friends => {
-    accord.friends = structuredClone(friends);
+  const unbindMachine = async machine => {
+    const key = `${KIND_AGENT_TARGETS}:${agentTargetsId('machine', machine)}`;
+    const retracted = Promise.withResolvers();
+    retractWaiters.set(key, retracted);
+    accord.friends = structuredClone(accord.friends.filter(one => one.machine !== machine));
     for (const fn of accord.listeners) fn({ type: 'MODIFIED', id: 'local', entry: accordEntry() });
+    await retracted.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    await lending.syncSpace();
   };
   const route = ({ target, participant = uuid(1), connection = uuid(2), stream = 'runtime-out', renew = false, machine = F1M, rootAuthor = F1 }) =>
     lending.gatewayRoute({ stream, renew, caller: { friend: { machine, ...(rootAuthor ? { rootAuthor } : {}) } },
       input: { target, ...(participant ? { participant } : {}), ...(connection ? { connection } : {}) } });
-  return { dir, host, store, packets, lending, space, counts, bindControl, getDisabled, accord, reset, setFriends, route };
+  return { dir, host, store, packets, lending, space, counts, bindControl, getDisabled, accord, reset, unbindMachine, route };
 }
 
 test('1/2/4 concurrent connections recheck local, remote native and remote transit targets with zero coda.list and listAgentGrants, while new sessions still bind', async t => {
@@ -270,9 +282,8 @@ test('friend unbind, non-grantee probes, failed bind-participant and Accord erro
   }
   h.accord.error = null;
 
-  // 好友解绑触发单机授权撤权，下一帧立即答 null 且零全表查询。
-  h.setFriends(h.accord.friends.filter(one => one.machine !== F1M));
-  await new Promise(resolve => setTimeout(resolve, 20));
+  // 好友解绑触发单机授权撤权，等后台撤权与目录/空间清理完成后，下一帧立即答 null 且零全表查询。
+  await h.unbindMachine(F1M);
   h.reset();
   assert.equal(await h.route({ target: tLegacy, participant: uuid(502), rootAuthor: null, renew: true }), null);
   assert.deepEqual([h.counts.list, h.counts.listAgentGrants], [0, 0]);
