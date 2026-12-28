@@ -4,7 +4,7 @@
   "displayName": "输入框模式",
   "description": "交接、子会话、! 命令与 Ultra",
   "icon": { "symbol": "character.cursor.ibeam", "color": "blue" },
-  "version": "16.1.1",
+  "version": "16.2.0",
   "categories": [
     "工作流程"
   ],
@@ -76,6 +76,33 @@
             "required": [
               "template",
               "who"
+            ]
+          },
+          "default": []
+        },
+        "composer.mergePolicy": {
+          "title": "合并策略",
+          "description": "写一行并填到期时间后，需求交付在到期前对符合条件的阶段自动签署并合并，不再逐次出批准卡。留空即关闭；最多写一行，到期时间最长 7 天，超过或写错都按没有策略处理。只对你本人开工的交付生效。不放行受保护范围（施工活路牌、本人决定项、数据迁移、对外授权、协议大版本、更新通道）：涉及了仍出批准卡等你。自动合并前没有逐项批准。",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "until": {
+                "title": "到期时间",
+                "description": "带时区的时间，如 2027-01-05T18:00:00+08:00，最长到现在起 7 天。",
+                "type": "string",
+                "order": 0
+              },
+              "overrides": {
+                "title": "允许主 Agent 带问题放行",
+                "description": "打开后，评审要求修改、主 Agent 写明理由放行的提交也可以自动合并。",
+                "type": "boolean",
+                "default": false,
+                "order": 1
+              }
+            },
+            "required": [
+              "until"
             ]
           },
           "default": []

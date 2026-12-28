@@ -7,9 +7,10 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeFences, detailsBlock, escapeDetails } from './details.mjs';
 import { command, output as write, ownEnv } from './shared.mjs';
-import { allowedScopesOf, allowsOverrides, approvalPayload, categoryNames, canonical, clip, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, mergedDrift, newLedger, reviewedOverride,
-  OWNER_ONLY, ownerDecisionsOf, parseRegistration, prDrift, preauthFields, PREAUTHORIZED, preauthorization, PROTECTED_CATEGORIES, readyOf, releasedScopes, reviewPassOf, saveAtomic, workflowValidators } from './deliver-lib.mjs';
+import { allowedScopesOf, allowsOverrides, approvalPayload, categoryNames, canonical, clip, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, MERGE_POLICY, mergedDrift, mergePolicy, newLedger, reviewedOverride,
+  OWNER_ONLY, ownerDecisionsOf, parseRegistration, prDrift, preauthFields, PREAUTHORIZED, preauthorization, PROTECTED_CATEGORIES, readyOf, releasedScopes, reviewPassOf, saveAtomic, startProblem, workflowValidators } from './deliver-lib.mjs';
 import { githubChecksProblem } from './github-checks.mjs';
+import { logMerge } from './merge-log.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -117,13 +118,15 @@ const confirmOptions = ledger => acceptanceSummary(ledger)?.requiresUnverifiedCo
 // 已合并成员所依据的签署（批准时记下的 approvalDigest），每次签署一份。
 const signatureOf = (ledger, member) => ledger.approvals.findLast(a => a.payloadDigest === member.approvalDigest);
 const signatures = ledger => [...new Set(ledger.members.filter(member => member.merge).map(member => signatureOf(ledger, member)))].filter(Boolean);
-const preauthorized = approval => approval?.origin?.kind === PREAUTHORIZED;
+// 自动签署的两种授权来历各叫什么；用户批准的、没有来历的是 undefined。
+const AUTOMATIC = { [PREAUTHORIZED]: '预授权', [MERGE_POLICY]: '合并策略' };
+const automatic = approval => AUTOMATIC[approval?.origin?.kind];
 // 各次签署是谁批的；来源没有记录的不写。
 const originText = ledger => signatures(ledger).flatMap(approval => {
-  const by = preauthorized(approval) ? `预授权后自动合并（第 ${approval.origin.attempt} 轮的授权）` : approval.origin?.kind === 'user' ? '用户批准' : '';
+  const { origin } = approval, by = { [PREAUTHORIZED]: `预授权后自动合并（第 ${origin?.attempt} 轮的授权）`, [MERGE_POLICY]: `按合并策略自动合并（策略到期 ${origin?.until}）`, user: '用户批准' }[origin?.kind];
   const names = ledger.members.filter(member => member.merge && member.approvalDigest === approval.payloadDigest).map(member => member.name);
   if (!by) return [];
-  const extended = allowsOverrides(approval.origin), released = preauthorized(approval) ? releasedScopes(approval.payload) : [];
+  const extended = allowsOverrides(origin), released = origin.kind === PREAUTHORIZED ? releasedScopes(approval.payload) : [];
   const lines = [`- 第 ${approval.stage + 1} 阶段（${names.join('、')}）：${by}${extended ? '，允许主 Agent 带问题放行' : ''}${released.length ? `，按预授权放行的受保护范围：${categoryNames(released)}` : ''}`];
   if (extended) for (const { run, pr, expectedHead, reviewOverride: released } of approval.payload.members) {
     const member = byId(ledger, run);
@@ -133,6 +136,14 @@ const originText = ledger => signatures(ledger).flatMap(approval => {
   }
   return lines;
 }).join('\n');
+// 合并时没写成的落地台账再补一次（记过的按去重键略过），返回仍写不成的那一段，没有是空串。交付结果与放弃的两个出口共用。
+const unloggedText = ledger => {
+  const lines = ledger.members.filter(member => member.merge).flatMap(member => {
+    const problem = logMerge(env, member, signatureOf(ledger, member));
+    return problem ? [`- ${member.ready.repo} PR #${member.ready.pr.number}：${problem}`] : [];
+  });
+  return lines.length ? ['### 落地台账没写成（「合并回看」里可能查不到）', ...lines].join('\n') : '';
+};
 // 各阶段合并所依据的设备验收：每次签署一行，写验收的 head、逐端结论与跳过原因，全部跳过写明 0 端实测（已确认）。没有设备验收是空串。
 const acceptanceText = ledger => signatures(ledger).filter(approval => approval.payload.acceptance).map(({ payload }) => {
   const { items, installed, allSkipped, confirmUnverified } = payload.acceptance, summary = summarizeAcceptance({ verdicts: items });
@@ -163,6 +174,14 @@ function recheck(ledger, reason) {
 // merge.hold 只有旧版运行写过（现在合并后不再因目标分支前进暂停）：仍先停在确认卡，点「再查一次」放行。
 const settleText = member => member.merge.hold ? `；⚠ 旧版流程把它停在确认卡上（${member.merge.hold}）：批准后先回到这张卡，点「再查一次」后才合并后续成员`
   : member.status !== 'done' ? '；合并后流程还没做完，合并后续成员前先做完它' : '';
+// 合并策略每次从步骤环境现读：宿主在每个脚本进程启动时给出设置的当前值。
+const currentPolicy = () => mergePolicy(JSON.parse(env.CODA_PLUGIN_SETTINGS || '{}')['composer.mergePolicy'], Date.now());
+const policyProblem = ({ state, until, problem }) => ({ none: '合并策略已经清掉', unreadable: `合并策略的设置写得不对（${problem}）`,
+  expired: `合并策略已在 ${until} 到期`, tooLong: `合并策略的设置写得不对（到期时间 ${until} 超过现在起 7 天）` })[state];
+// 读 GitHub 检查可能很久，读完再比一次到期时间：期间到期的写明原因，没到期是空串。
+const expiredReading = until => `合并策略在读 GitHub 检查期间到期（${until}）`;
+const policyExpired = () => { const { state, until } = currentPolicy(); return state === 'expired' ? expiredReading(until) : ''; };
+const policyReady = () => currentPolicy().state === 'valid' && !startProblem(env);
 // 收集任务正文：环境发现（阻塞、无净改动、可交付及交接指引）、已登记成员、待处理反馈。
 function contextText(ledger) {
   const found = environment(), lines = [];
@@ -203,6 +222,7 @@ function contextText(ledger) {
     lines.push('非环境会话：成员须是本机停在「待交付」、交出 memberReady v1 的 review/simple 或 composer/develop 运行（inputs.delivery 为本运行）。宿主只许发起项目的跨项目挂点：非发起项目的成员只合并，不列、不跑合并后流程；需要跨仓挂点请从多仓环境会话发起交付。');
   } else lines.push(`读取冻结环境失败，不能登记也不能按「无待交付成员」结束：${found.error || '原因读不到'}\n排查后选「重新扫描」，或选「放弃」。`);
   if (!ledger.development) lines.push('', '复杂成员已在独立的 develop 分支开发、属于冻结环境的，也可凭它的 memberReady 登记：那个仓的冻结工作树须没有改动，或停在与它的 PR 相同的 head。');
+  if (policyReady()) lines.push('', '合并策略有效：逐仓核对后勾选「已逐仓排除须本人批准的改动」（noProtectedChanges）才会自动签署；涉及受保护类别就照常报备，由本人批准。');
   if (ledger.members.length) {
     lines.push('', '### 已登记成员');
     for (const member of ledger.members) {
@@ -322,19 +342,19 @@ function memberBlocks(member, origin) {
     ...decisions,
   ].filter(Boolean);
 }
-// 登记时报备的受保护类别：协议大版本与更新通道固定须本人批准，其余要在预授权卡上勾选放行；既没排除也没报备同样不能自动签署。
-function scopeBlocks({ noProtectedChanges, protectedCategories = [] }, allowedScopes) {
-  const fixed = protectedCategories.filter(id => OWNER_ONLY.includes(id));
+// 登记时报备的受保护类别：协议大版本与更新通道固定须本人批准，其余要在预授权卡上勾选放行（合并策略不放行任何一类）；既没排除也没报备同样不能自动签署。
+function scopeBlocks({ noProtectedChanges, protectedCategories = [] }, origin) {
+  const allowedScopes = allowedScopesOf(origin), fixed = protectedCategories.filter(id => OWNER_ONLY.includes(id));
   const refused = protectedCategories.filter(id => !fixed.includes(id) && !allowedScopes.includes(id));
   return [
     fixed.length && `本波涉及${categoryNames(fixed)}，固定须本人批准`,
-    refused.length && `本波涉及开场预授权没有勾选放行的受保护范围：${categoryNames(refused)}`,
+    refused.length && `本波涉及${origin?.kind === MERGE_POLICY ? '合并策略不放行' : '开场预授权没有勾选放行'}的受保护范围：${categoryNames(refused)}`,
     noProtectedChanges !== true && !protectedCategories.length && '登记时未排除须本人批准的改动（数据迁移、协议大版本、对外人的授权、更新通道等），也没有报备涉及哪些受保护类别',
   ];
 }
 function stageBlocks(ledger, stage, origin) {
   return [
-    ...scopeBlocks(ledger, allowedScopesOf(origin)),
+    ...scopeBlocks(ledger, origin),
     ...pendingIn(ledger, stage).flatMap(([member]) => memberBlocks(member, origin)),
   ].filter(Boolean);
 }
@@ -348,14 +368,17 @@ const CHECKS_LIMIT = 120_000;
 // 用户在批准卡上选过「暂不合并」（ledger.deferred，记着当时的预授权卡是哪一轮出的）：只要还是那张预授权卡（或认不出是不是），之后的签署都由用户批准，原地续跑也一样。没有就是空串。
 const deferral = ({ deferred }) => deferred && (!deferred.preauthAttempt || !env.PREAUTH_ATTEMPT || deferred.preauthAttempt === env.PREAUTH_ATTEMPT)
   ? '你在批准卡上选过「暂不合并」，之后的签署都由你批准' : '';
-// 能不能按预授权自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡为空）。
+// 能不能自动签署（整理批准卡与写签署共用）：能就给出签署来历 origin 与默认勾选的合并后流程 picked；不能时 origin 为 null，reason 是授权有效却不能自动的原因，notice 是批准卡最上面的说明（没出过预授权卡、没设合并策略、又不能确认是本人开工时为空）；没有授权来历时 lost 写明此刻哪一条不成立，自动签署据此记 handedBack。
+// 授权来历：预授权有效就用它，不看合并策略；否则预授权卡没被明确拒绝、合并策略有效、又是本人开工，用合并策略；都不是就没有来历。
 // 验收阶段或提交已变、台账不在签署阶段时，用户批准也会被退回登记，这里同样不自动签。
 // 授权有效、其余条件都满足，才逐个成员读现在的 GitHub 检查；有一个不算通过、或累计读得太久，就不再读后面的，免得超过步骤时限。
-// 按预授权签署时再判没过的（阶段上的 handedBack，记着登记版本、轮次与原因）：这次签署已经交给用户，只用记下的原因，不再判。重新登记或新一轮后对不上，重新判。
+// 自动签署时再判没过的（阶段上的 handedBack，记着登记版本、轮次与原因）：这次签署已经交给用户，只用记下的原因，不再判。重新登记或新一轮后对不上，重新判。
 function autoSigning(ledger) {
   const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger)), acceptance = acceptanceSummary(ledger);
   const { picked, missing } = decodeAnswer(ledger, { options: Object.fromEntries(options.map(o => [o.id, o.default === true])) }, optionMap, inputMap);
-  const { offered, origin } = preauthorization(env), { handedBack } = stageEntry(ledger), held = deferral(ledger);
+  const { offered, declined, origin: preauth } = preauthorization(env), policy = currentPolicy(), { until, overrides } = policy;
+  const { handedBack } = stageEntry(ledger), held = deferral(ledger), refused = [startProblem(env), declined && '你拒绝过这次交付的预授权卡'].filter(Boolean);
+  const origin = preauth ?? (policy.state === 'valid' && !refused.length ? { kind: MERGE_POLICY, until, overrides } : null);
   const blocked = handedBack?.revision === ledger.revision && handedBack.attempt === env.RUN_ATTEMPT ? [handedBack.reason] : [
     held,
     ...stageBlocks(ledger, stageOf(ledger), origin),
@@ -371,12 +394,29 @@ function autoSigning(ledger) {
       const problem = spent > CHECKS_LIMIT ? `GitHub 检查读不到：读得太慢，${members.length} 个成员只读了 ${read} 个就花了 ${Math.round(spent / 1000)} 秒` : checksBlock(member);
       if (problem) { blocked.push(problem); break; }
     }
+    const expired = !blocked.length && origin.kind === MERGE_POLICY && policyExpired();
+    if (expired) blocked.push(expired);
   }
   const reason = origin ? blocked.join('；') : '';
-  const notice = !offered ? ''
-    : !origin ? `这次按没有预授权处理：没有收到你的有效预授权。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
-    : reason ? `已预授权，但这次仍需你批准：${reason}。` : '';
-  return { picked, origin: reason ? null : origin, reason, notice };
+  const preauthNotice = !offered || origin && !reason ? ''
+    : !preauth ? `这次按没有预授权处理：没有收到你的有效预授权。${held ? `${held}，现在再去答预授权卡也不改变这一点` : '现在再去答那张卡，只对以后的签署有效，不改这一次'}。`
+    : `已预授权，但这次仍需你批准：${reason}。`;
+  const policyNotice = preauth ? ''
+    : policy.state === 'none' ? startProblem(env) ? '' : '没有设置合并策略，这次由你批准。'
+    : blocked[0] === expiredReading(until) ? `${blocked[0]}，这次按没有合并策略处理。`
+    : policy.state !== 'valid' ? `${policyProblem(policy)}，这次按没有合并策略处理。`
+    : !origin ? `合并策略有效，但${refused.join('；')}，这次仍需你批准。`
+    : reason ? `合并策略有效，但这次仍需你批准：${reason}。` : '';
+  const notice = [preauthNotice, policyNotice].filter(Boolean).join('\n');
+  const lost = origin ? '' : `自动签署前再看时${[offered && !declined && '没有收到你的有效预授权', policyProblem(policy), ...refused].filter(Boolean).join('；')}`;
+  return { picked, origin: reason ? null : origin, reason, lost, notice };
+}
+// 按合并策略签署后、合并每个仓之前重读环境：策略、开工来历或带问题放行的许可现在不成立的原因，都成立是空串。
+// 签署靠不靠带问题放行的许可，看落盘的签署内容：带问题放行的成员已经合并了也算。
+function policyLapse(ledger, { payload }) {
+  const policy = currentPolicy(), released = payload.members.filter(signed => signed.reviewOverride).map(signed => byId(ledger, signed.run).name);
+  return policy.state !== 'valid' ? policyProblem(policy)
+    : startProblem(env) || (released.length && !policy.overrides ? `合并策略现在不允许带问题放行（${released.join('、')} 是主 Agent 带问题放行的）` : '');
 }
 const tooMany = (ledger, options) => options.length + confirmOptions(ledger).length > PAGE;
 const withNotice = (notice, body) => notice ? `${notice}\n${body}` : body;
@@ -438,6 +478,8 @@ function recordMerged(ledger, member, pr) {
   if (ledger.releaseGuards) delete ledger.releaseGuards[member.id];
   ledger.state = 'approved';
   save(ledger);
+  const unlogged = logMerge(env, member, signatureOf(ledger, member));
+  if (unlogged) console.error(`落地台账没写成：${unlogged}。整理交付结果时再补一次。`);
   output('route', 'hooks');
 }
 // 旧版运行台账里遗留的 merge.hold（因目标分支前进或读不到落点暂停）：点「再查一次」放行。
@@ -567,10 +609,18 @@ switch (action) {
   case 'context':
     output('text', contextText(ledger));
     output('hasEnvironment', String(environment().mode === 'environment'));
+    output('mergePolicy', String(policyReady()));
     break;
   case 'register': {
     const { choice, note = '', options } = response(), found = environment();
-    if (choice === 'stop') { ledger.state = 'stopped'; finish('stop'); break; }
+    if (choice === 'stop') {
+      ledger.state = 'stopped';
+      const route = afterCleanup('stop');
+      output('route', route);
+      // 要先回收验收环境的，由 acceptance-cleanup 补记。
+      if (route === 'stop') output('unlogged', unloggedText(ledger));
+      break;
+    }
     if (choice === 'rescan') { output('route', 'discover'); break; }
     if (found.mode === 'failed') { tell(`读取冻结环境失败，不能登记也不能结束为无待交付成员：${found.error}\n排查后选「重新扫描」或「放弃」。`); output('route', 'collect'); break; }
     if (choice === 'scope') {
@@ -796,7 +846,7 @@ switch (action) {
     save(ledger);
     break;
   }
-  // 预授权有效且条件都满足时去自动签署（auto），不出卡，勾选项多少都一样；不满足就照常出卡，最上面写明原因（清单卡由 configure-next 写，先记在阶段上）。
+  // 有授权来历（预授权或合并策略）且条件都满足时去自动签署（auto），不出卡，勾选项多少都一样；不满足就照常出卡，最上面写明原因（清单卡由 configure-next 写，先记在阶段上）。
   // 单张批准卡：本阶段总勾选项不超过 12 个就直接放进卡里；超过时先分页配置（每页最多 12 项），再在卡上展示冻结的清单。
   case 'sign-card': {
     const { options, optionMap, inputMap } = cardOptions(ledger, stageIndexes(ledger));
@@ -809,12 +859,12 @@ switch (action) {
     else { await outputOptions([...options, ...confirmOptions(ledger)]); output('route', 'approve'); }
     break;
   }
-  // 自动签署：按这一刻的预授权再判一次，不满足就把这次签署交给用户的原因记在阶段上（handedBack）、交回整理批准卡直接出卡，免得读取时好时坏来回转；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
+  // 自动签署：按这一刻的预授权与合并策略再判一次，不满足（授权来历已经没了也算）就把这次签署交给用户的原因记在阶段上（handedBack）、交回整理批准卡直接出卡，免得读取时好时坏来回转；满足就写下与用户批准同形的签署，合并后流程取默认勾选的。
   case 'auto-approval': {
-    const { picked, origin, reason } = autoSigning(ledger), stage = stageOf(ledger);
+    const { picked, origin, reason, lost } = autoSigning(ledger), stage = stageOf(ledger);
     if (ledger.state === 'approved' && alreadySigned(ledger, stage, picked, false)) { output('route', 'merge'); break; }
     if (origin) recordSignature(ledger, stage, picked, false, origin);
-    if (reason) { stageEntry(ledger).handedBack = { revision: ledger.revision, attempt: env.RUN_ATTEMPT, reason }; save(ledger); }
+    else { stageEntry(ledger).handedBack = { revision: ledger.revision, attempt: env.RUN_ATTEMPT, reason: reason || lost }; save(ledger); }
     output('route', origin ? 'merge' : 'sign');
     break;
   }
@@ -910,11 +960,12 @@ switch (action) {
       break;
     }
     const approval = member && ledger.state === 'approved' ? currentApproval(ledger, member.stage) : null;
-    // 自动签署在原地续跑后仍有效；读不到轮次（或早于出卡的轮次），或用户选过「暂不合并」，就当作没签，不沿用它合并后面的仓。
-    const deferred = preauthorized(approval) && deferral(ledger), stale = preauthorized(approval) && !(Number(env.RUN_ATTEMPT) >= Number(approval.origin.attempt));
+    // 自动签署在原地续跑后仍有效；用户选过「暂不合并」，或按预授权签的读不到轮次（或早于出卡的轮次），就当作没签，不沿用它合并后面的仓。
+    const by = automatic(approval), voided = `本阶段是按${by}自动签署的，这次签署作废：请重新登记剩余成员并签署。`;
+    const deferred = by && deferral(ledger), stale = approval?.origin?.kind === PREAUTHORIZED && !(Number(env.RUN_ATTEMPT) >= Number(approval.origin.attempt));
     const unsigned = reason => { ledger.state = 'collecting'; tell(reason); output('route', abandonRound()); };
     if (!approval || stale || deferred) {
-      unsigned(deferred ? `${deferred}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。` : stale ? `本阶段是第 ${approval.origin.attempt} 轮按预授权自动签署的，现在是${env.RUN_ATTEMPT ? `第 ${env.RUN_ATTEMPT} 轮` : '读不到轮次的一轮'}，旧的预授权不再有效：请重新登记剩余成员并签署。`
+      unsigned(deferred ? `${deferred}。${voided}` : stale ? `本阶段是第 ${approval.origin.attempt} 轮按预授权自动签署的，现在是${env.RUN_ATTEMPT ? `第 ${env.RUN_ATTEMPT} 轮` : '读不到轮次的一轮'}，旧的预授权不再有效：请重新登记剩余成员并签署。`
         : '没有本阶段有效的签署：请重新登记成员并签署。');
       break;
     }
@@ -933,9 +984,10 @@ switch (action) {
     if (taken.length) stop(`PR ${ready.pr.url} 已被进行中的 pull-request 运行接管：${links(taken)}。先处理它（流程不会替你取消），再从这一步恢复。`);
     const drift = prDrift(pr, ready);
     if (drift.length || pr.mergeable === 'CONFLICTING') { recheck(ledger, `${member.name} 的 PR ${ready.pr.url} 与签署的不符：${[...drift, pr.mergeable === 'CONFLICTING' ? '与目标分支冲突' : ''].filter(Boolean).join('；')}。`); break; }
-    // 自动签署后可能等了前面的仓很久。合并前重验本阶段剩余成员的评审与本人决定项，再读一次 GitHub 检查，不满足就当作没签。
-    const unchecked = preauthorized(approval) && (stageBlocks(ledger, member.stage, approval.origin).join('；') || checksBlock(member));
-    if (unchecked) { unsigned(`${unchecked}。本阶段是按预授权自动签署的，这次签署作废：请重新登记剩余成员并签署。`); break; }
+    // 自动签署后可能等了前面的仓很久。合并前先看合并策略现在还成不成立（按它签的才看），再重验本阶段剩余成员的评审与本人决定项，再读一次 GitHub 检查，读完再看策略有没有到期，不满足就当作没签。
+    const byPolicy = approval.origin?.kind === MERGE_POLICY;
+    const unchecked = by && (byPolicy && policyLapse(ledger, approval) || stageBlocks(ledger, member.stage, approval.origin).join('；') || checksBlock(member) || byPolicy && policyExpired());
+    if (unchecked) { unsigned(`${unchecked}。${voided}`); break; }
     Object.assign(member, { phase: 'merging', intent: { head: ready.head, at: now() } });
     save(ledger);
     const done = spawnSync('gh', ['pr', 'merge', '-R', ready.repo, String(ready.pr.number), `--${ready.method}`, '--match-head-commit', ready.head], { encoding: 'utf8', env: ownEnv() });
@@ -1009,7 +1061,7 @@ switch (action) {
       output('repo', member.ready.repo);
       break;
     }
-    if (preauthorized(signatureOf(ledger, member)) && !member.selected.length && member.optionsDigest) member.selected.push({ workflow: CHECK, inputs: {}, check: true, state: 'pending' });
+    if (automatic(signatureOf(ledger, member)) && !member.selected.length && member.optionsDigest) member.selected.push({ workflow: CHECK, inputs: {}, check: true, state: 'pending' });
     const hook = firstPending(member);
     if (hook) {
       // 这一项正要交给 run-workflows：记下它，失败时认得出是哪一项。
@@ -1198,7 +1250,9 @@ switch (action) {
       ...member.selected.map(hook => `  - ${hook.workflow}：${{ succeeded: '已运行', skipped: `跳过（${hook.reason}）`, failed: '失败', pending: '未运行' }[hook.state]}`),
       `  成员运行 coda://workflow-runs/${member.id}：在它的「待交付」选「确认已合并」（acknowledge-merged）收尾`].join('\n'));
     const origins = originText(ledger), devices = acceptanceText(ledger), cleanup = cleanupText(ledger);
-    output('text', [lines.join('\n') || '没有合并任何成员。', ...origins ? ['### 批准', origins] : [], ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : []].join('\n'));
+    const unlogged = unloggedText(ledger);
+    output('text', [lines.join('\n') || '没有合并任何成员。', ...origins ? ['### 批准', origins] : [], ...devices ? ['### 设备验收', devices] : [], ...cleanup ? [cleanup] : [],
+      ...unlogged ? [unlogged] : []].join('\n'));
     break;
   }
   case 'acceptance-cleanup': {
@@ -1206,6 +1260,7 @@ switch (action) {
     save(ledger);
     output('route', route);
     output('summary', cleanupText(ledger));
+    if (route === 'stop') output('unlogged', unloggedText(ledger));
     break;
   }
   case 'verify': {

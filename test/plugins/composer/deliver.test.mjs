@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { environmentChangesProblem, optionsProblem as protocolOptionsProblem } from '@coda-console/protocol/workflow';
 import { approvalPayload, cardOptions, currentApproval, digestOf, ownerDecisionsOf, parseRegistration, readyOf, saveAtomic, workflowValidators } from '../../../plugins/composer/scripts/deliver-lib.mjs';
 import { ownerDecisions } from '../../../plugins/composer/scripts/owner-decisions.mjs';
-import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, preauth } from './deliver-harness.mjs';
+import { RUN, sha, DIGEST, member, snapshot, ready, record, joiner, many, fixture, plainFixture, BINDING, passed, patchReads, preauth } from './deliver-harness.mjs';
 
 const { environmentChangesProblem: libEnvironmentChangesProblem, optionsProblem } = await workflowValidators();
 
@@ -2076,17 +2076,6 @@ test('自动签署的成员合并前再读一次 GitHub 检查：第二仓不是
   }
 });
 
-// 只改脚本读检查的那些 gh 调用（带 20 秒时限的），别的照旧：body 是替换它的函数体，可用 spawnSync、bin、args、options。
-const patchReads = (f, body) => {
-  const path = join(f.root, 'patch.mjs');
-  writeFileSync(path, `import child from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const { spawnSync } = child;
-child.spawnSync = (bin, args, options) => { if (options?.timeout !== 20_000) return spawnSync(bin, args, options); ${body} };
-syncBuiltinESMExports();`);
-  return { NODE_OPTIONS: `--import=${path}` };
-};
-
 test('gh 卡住不返回：到调用时限就按读不到处理。签署前照常出批准卡写明超时，不再读后面的成员；合并前当作没签、退回登记', t => {
   // 20 秒的调用时限在这里缩成 3 秒。
   const quick = f => patchReads(f, 'return spawnSync(bin, args, { ...options, timeout: 3000 });');
@@ -2141,7 +2130,7 @@ test('只有自动签署读 GitHub 检查：开关关着、授权无效、别的
   }
 });
 
-test('预授权无效（没答、答了不预授权、答复人不是用户、没完成、轮次对不上或没记下）：照常出批准卡并说明，自动签署不写', t => {
+test('预授权无效（没答、答了不预授权、答复人不是用户、没完成、轮次对不上或没记下）：照常出批准卡并说明，自动签署不签、只记下这一阶段交给机主', t => {
   const { f, plain, card } = toSign(t), before = f.ledger();
   for (const [why, env] of Object.entries({
     没答: preauth({}, { PREAUTH: '' }), 不是JSON: preauth({}, { PREAUTH: '{' }), 不预授权: preauth({ choice: 'decline' }), 答复人是Agent: preauth({ responder: { kind: 'agent', threadId: 'thread-1' } }),
@@ -2154,8 +2143,10 @@ test('预授权无效（没答、答了不预授权、答复人不是用户、�
     assert.equal(shown.body.replace(NOTICE, ''), plain.body, why);
     assert.deepEqual(card({ ...env, PREAUTH_OFFERED: '' }), plain, why);
     assert.equal(f.run('auto-approval', env).outputs.route, 'sign', why);
+    const { reason } = f.ledger().stages[0].handedBack;
+    assert.ok(reason.startsWith('自动签署前再看时'), why);
+    assert.deepEqual(f.ledger(), { ...before, stages: [{ ...before.stages[0], handedBack: { revision: before.revision, attempt: env.RUN_ATTEMPT, reason } }] }, why);
   }
-  assert.deepEqual(f.ledger(), before);
 });
 
 // 首仓合并、做完合并后流程，停在合并第二仓之前。

@@ -196,7 +196,13 @@ test('预授权合并：开关默认关；开了才并行出一张只有本人�
   assert.deepEqual([preauthFields.length, preauthFields[0].id, preauthFields[0].required, preauthFields[0].default, preauthFields[0].options.map(o => o.id)],
     [1, 'allowedScopes', false, [], ['constructionRules', 'checkDecisions', 'dataMigration', 'externalAuth']]);
   assert.deepEqual(values(nodes, 'collect')[0].options.map(o => [o.id, o.shown, o.default]),
-    ['noProtectedChanges', ...PROTECTED_CATEGORIES].map(id => [id, '=inputs.offerPreauthorization or inputs.continuous', 'false']));
+    ['noProtectedChanges', ...PROTECTED_CATEGORIES].map(id => [id, '=inputs.offerPreauthorization or inputs.continuous or context.mergePolicy = true', 'false']));
+  // 只开了合并策略时登记卡也给勾选项；整理登记信息的 "true" / "false" 由引擎转成布尔值。
+  const shown = values(nodes, 'collect')[0].options[0].shown.slice(1);
+  for (const [offerPreauthorization, mergePolicy, expected] of [[false, false, false], [false, true, true], [true, false, true]]) {
+    assert.equal(evaluateTyped(shown, { inputs: { offerPreauthorization, continuous: false }, context: { mergePolicy: String(mergePolicy) } }), expected);
+  }
+  assert.ok(values(nodes, 'context').some(v => v.$type === 'coda:Output' && v.name === 'mergePolicy'));
   assert.deepEqual(values(nodes, 'collect-continuous')[0].options.map(o => [o.id, o.name, o.shown, o.default]), values(nodes, 'collect')[0].options.map(o => [o.id, o.name, undefined, 'false']), '长程模式总是给出');
   assert.ok(nodes.preauthorization.documentation[0].text.includes('\n\n任何一条不满足，照常出批准卡等你，卡上会写明原因。\n\n如果主 Agent 核对时遗漏了须你批准的改动，检查也没有报出来，仍可能自动合并。\n\n'));
   assert.ok(nodes.preauthorization.documentation[0].text.includes('\n- 各仓的检查没有报出留给你决定的改动，或者你勾选放行了「骨架与检查报出的本人决定项」。说不清有没有的，勾了也算不满足。\n'));
@@ -213,7 +219,7 @@ test('预授权合并：开关默认关；开了才并行出一张只有本人�
   assert.deepEqual(envOf(nodes, 'preauth-mark'), attempt);
   assert.deepEqual(envOf(nodes, 'sign-card'), { TITLE: '=init.title', ...preauth });
   assert.deepEqual(envOf(nodes, 'auto-approval'), preauth);
-  assert.deepEqual(envOf(nodes, 'merge'), marked);
+  assert.deepEqual(envOf(nodes, 'merge'), { TITLE: '=init.title', ...marked });
   for (const [id, MODE] of [['approve', 'options'], ['approve-list', 'list']]) assert.deepEqual(envOf(nodes, id.replace('approve', 'approval')), { RESPONSE: `=${id}`, MODE, ...marked });
 });
 

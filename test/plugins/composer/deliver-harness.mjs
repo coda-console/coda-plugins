@@ -131,7 +131,9 @@ const found = load('npm')[args.slice(1).join(' ')];
 if (!found) process.exit(1);
 console.log(found);`);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FIXTURE: root, CODA_ARTIFACTS: artifacts, RUNNER_TEMP: root, GITHUB_RUN_ID: RUN,
-    GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY };
+    GITHUB_OUTPUT: join(root, 'outputs'), CODA_THREAD_ID: 'thread-1', TITLE: '跨仓需求', PR_QUERY,
+    // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的插件设置与开工来历，落地台账写进自己的状态目录。
+    CODA_PLUGIN_SETTINGS: undefined, CODA_RUN_START: undefined, CODA_PLUGIN_STATE: join(root, 'state') };
   writeFileSync(join(root, 'calls'), '');
   // 照流程定义接线：sign-record 的 MEMBER 来自 sign-next，hook-done 的 MEMBER、HOOK 来自 hook-next 最近一次的输出；
   // 记录验收意见的 CARD 来自 device-card。
@@ -192,3 +194,19 @@ export const BINDING = [{ executionId: 'e2', state: 'failed', error: '「合并�
 export const passed = (memberReady, over = {}) => ({ ...memberReady, reviewPass: { head: memberReady.head, kind: memberReady.source === 'simple' ? 'simple' : 'overall', ...over } });
 export const preauth = (answer = {}, over = {}) => ({ PREAUTH_OFFERED: 'true', PREAUTH: JSON.stringify({ result: 'completed', choice: 'authorize', responder: { kind: 'user', threadId: null }, ...answer }),
   PREAUTH_ATTEMPT: '1', RUN_ATTEMPT: '1', ...over });
+
+// —— 合并策略：流程由本人开工，设置 composer.mergePolicy 是一行 ——
+export const later = (days = 1) => new Date(Date.now() + days * 86_400_000).toISOString();
+export const setting = value => ({ CODA_PLUGIN_SETTINGS: JSON.stringify({ 'composer.templates': [], 'composer.mergePolicy': value }) });
+export const policy = (row = {}, over = {}) => ({ ...setting([{ until: later(), overrides: false, ...row }]), CODA_RUN_START: 'user', RUN_ATTEMPT: '1', ...over });
+
+// 只改脚本读检查的那些 gh 调用（带 20 秒时限的），别的照旧：body 是替换它的函数体，可用 spawnSync、bin、args、options。
+export const patchReads = (f, body) => {
+  const path = join(f.root, 'patch.mjs');
+  writeFileSync(path, `import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const { spawnSync } = child;
+child.spawnSync = (bin, args, options) => { if (options?.timeout !== 20_000) return spawnSync(bin, args, options); ${body} };
+syncBuiltinESMExports();`);
+  return { NODE_OPTIONS: `--import=${path}` };
+};
