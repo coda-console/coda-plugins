@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
-import { append, entryOf, report } from '../../../plugins/composer/scripts/merge-log.mjs';
+import { append, entryOf, parseLog, readLog, report } from '../../../plugins/composer/scripts/merge-log.mjs';
 import { fixture, member, passed, policy, preauth, ready, RUN, sha, snapshot } from './deliver-harness.mjs';
 import { evaluateTyped } from './feel.mjs';
 
@@ -121,6 +121,23 @@ test('跨月重放：去重查到上月的那条，两个月以前的不查', t 
   }
 });
 
+test('读不懂的行不算记过：缺到期时间的合并策略行，同一次合并再记会补一条读得懂的，之后不再多记', t => {
+  const dir = tempDir(t), path = join(dir, '2027-01.jsonl'), broken = JSON.stringify(entry({ until: undefined }));
+  writeFileSync(path, `${broken}\n`);
+  for (let i = 0; i < 2; i++) append(dir, entry(), new Date(NOW));
+  assert.equal(readFileSync(path, 'utf8'), `${broken}\n${JSON.stringify(entry())}\n`);
+  assert.equal(report(readLog(dir), { hours: 24, all: false, now: NOW }), [
+    '过去 24 小时自动合并了 1 个仓，属于 1 条交付，其中带问题放行 0 个。',
+    '',
+    '### 需求一',
+    '2027-01-01 11:00 UTC',
+    '',
+    '- [acme/coda #1](https://github.com/acme/coda/pull/1) · `bbbbbbbbbbbb` · 合并策略（到期 2027-01-02T00:00:00+08:00）',
+    '',
+    '⚠ 台账里有 1 行读不懂，没有列出。',
+  ].join('\n'));
+});
+
 test('追加时删掉 12 个月以前的月份文件，近的不动；上次只写了半行不连累下一条', t => {
   const dir = tempDir(t), now = new Date('2027-01-15T00:00:00Z');
   mkdirSync(dir, { recursive: true });
@@ -191,6 +208,28 @@ test('回看成文：只有来历没有记录的：第一行是没有自动合�
     '    - 条目',
     '- [acme/coda #2](https://github.com/acme/coda/pull/2) · `bbbbbbbbbbbb` · ⚠ 签署来历没有记录',
   ].join('\n'));
+});
+
+test('回看成文：记录时间晚于现在的不计入时段，写明个数、单独列在最后；时间正好等于现在的算时段内', () => {
+  const at = (hour, pr, over = {}) => entry({ at: `2027-01-01T${hour}:00:00.000Z`, pr, url: `https://github.com/acme/coda/pull/${pr}`, ...over });
+  const list = [at('11', 1), at('13', 2), at('14', 3, { origin: 'user' })];
+  const line = (pr, origin = '合并策略（到期 2027-01-02T00:00:00+08:00）') => `- [acme/coda #${pr}](https://github.com/acme/coda/pull/${pr}) · \`bbbbbbbbbbbb\` · ${origin}`;
+  const head = '过去 24 小时自动合并了 1 个仓，属于 1 条交付，其中带问题放行 0 个。';
+  const note = n => `另有 ${n} 个仓的记录时间晚于现在（机器时钟可能被往回调过），不计入上面的时段，单独列出。`;
+  const group = ['', '### 需求一', '2027-01-01 11:00 UTC', '', line(1)];
+  const section = ['', '### 记录时间晚于现在（不计入上面的时段）'];
+  assert.equal(report({ entries: list, unreadable: 1 }, { hours: 24, all: false, now: NOW }),
+    [head, note(1), ...group, ...section, '', '2027-01-01 13:00 UTC', '', line(2), '', '⚠ 台账里有 1 行读不懂，没有列出。'].join('\n'));
+  assert.equal(report({ entries: list, unreadable: 0 }, { hours: 24, all: true, now: NOW }),
+    [head, note(2), ...group, ...section, '', '2027-01-01 14:00 UTC', '', line(3, '用户批准'), '', '2027-01-01 13:00 UTC', '', line(2)].join('\n'));
+  assert.equal(report({ entries: [list[0], list[2]], unreadable: 0 }, { hours: 24, all: false, now: NOW }), [head, ...group].join('\n'));
+  assert.equal(report({ entries: [at('12', 1)], unreadable: 0 }, { hours: 24, all: false, now: NOW }),
+    [head, '', '### 需求一', '2027-01-01 12:00 UTC', '', line(1)].join('\n'));
+});
+
+test('合并策略的条目要带能解析成时间的到期时间，否则读不懂；别的来历可以没有', () => {
+  for (const until of [undefined, 1, '明天']) assert.deepEqual(parseLog(JSON.stringify(entry({ until }))), { entries: [], unreadable: 1 }, String(until));
+  for (const origin of ['user', 'preauthorization']) assert.equal(parseLog(JSON.stringify(entry({ origin, until: undefined }))).entries.length, 1, origin);
 });
 
 // 对着状态目录 root 跑回看脚本。
