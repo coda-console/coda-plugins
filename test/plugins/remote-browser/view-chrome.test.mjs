@@ -123,6 +123,29 @@ test('等着读剪贴板时网页把焦点挪到另一个框：不贴过去，�
   await page.close();
 });
 
+test('等着读剪贴板时浏览器没了又重开：不贴进新的那个，说一声', { skip }, async () => {
+  const page = await phone();
+  await loaded(page, '/code', '授权码');
+  await page.run('window.paste = coda.paste; coda.paste = async () => { const text = await window.paste(); await new Promise(resolve => { window.allow = resolve; }); return text; }');
+  await page.inPage(60, 220);
+  await page.until('键盘弹起', '!!document.querySelector(".typing")');
+  await page.press('#paste');
+  await page.until('在等', '!!window.allow');
+  stage.kill();
+  await page.until('意外退出', 'document.getElementById("over").textContent.includes("浏览器意外退出了")');
+  await page.press('重新打开');
+  await page.titled('授权码', 10_000);
+  await page.until('重新连上', 'document.getElementById("over").hidden');
+  await sleep(500);
+  await page.inPage(60, 220);
+  await page.until('键盘又弹起', '!!document.querySelector(".typing")');
+  await page.run('allow()');
+  await page.until('说了', 'document.getElementById("toast").textContent.includes("没有粘贴")');
+  await sleep(300);
+  await page.titled('授权码');
+  await page.close();
+});
+
 // 自动聚焦、没有手机视口声明的网页；网页坐标缩着显示。
 const news = async options => {
   const page = await phone(options), k = await page.run('innerWidth') / 980, up = '!!document.querySelector(".typing")';

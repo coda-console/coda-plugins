@@ -42,24 +42,32 @@ function world(binding) {
     const { display, userSelect } = getComputedStyle(element);
     return ['inline', 'inline-block', 'contents'].includes(display) && userSelect !== 'none' && !element.matches('a, br, button, img, input, select, svg, textarea, [role=button]');
   };
-  // 这一点上没有空格的一整串的范围：一串字常被网页拆在几个标签里。
+  // 不占地方的：没显示的，和不随着字排的（只给读屏念的多是这样）。
+  const aside = element => { const { display, position } = getComputedStyle(element); return display === 'none' || ['absolute', 'fixed'].includes(position); };
+  const rangeOf = (from, to) => { const range = document.createRange(); range.setStart(...from); range.setEnd(...to); return range; };
+  const sized = text => [...rangeOf([text, 0], [text, text.length]).getClientRects()].some(({ width, height }) => width > 0 && height > 0);
+  // 这一点上没有空格的一整串，按看得见的算：一串字常被网页拆在几个标签里，中间还夹着看不见的。不在看得见的字上是 null。
   const wordAt = (node, offset) => {
     let block = node.parentNode, run = [], found;
     while (block instanceof Element && flows(block)) block = block.parentNode;
     const cut = () => { if (run.includes(node)) found = run; run = []; };
     const visit = parent => {
+      const seen = !(parent instanceof Element) || getComputedStyle(parent).visibility === 'visible';
       for (const child of parent.childNodes) {
-        if (child.nodeType === Node.TEXT_NODE) run.push(child);
-        else if (child instanceof Element) if (flows(child)) visit(child); else cut();
+        if (child.nodeType === Node.TEXT_NODE) {
+          // 空白总算隔开。看不见又占着地方的，看上去是一段空。
+          if (/\S/.test(child.data) && !sized(child)) continue;
+          if (seen) run.push(child); else cut();
+        } else if (child instanceof Element && !aside(child)) if (flows(child)) visit(child); else cut();
       }
     };
     visit(block);
     cut();
-    const text = found.map(each => each.data).join(''), at = found.slice(0, found.indexOf(node)).reduce((sum, each) => sum + each.length, offset), range = document.createRange();
+    if (!found) return null;
+    const text = found.map(each => each.data).join(''), at = found.slice(0, found.indexOf(node)).reduce((sum, each) => sum + each.length, offset);
+    const start = at - text.slice(0, at).match(/\S*$/)[0].length, end = at + text.slice(at).match(/^\S*/)[0].length;
     const place = index => { for (const each of found) { if (index <= each.length) return [each, index]; index -= each.length; } };
-    range.setStart(...place(at - text.slice(0, at).match(/\S*$/)[0].length));
-    range.setEnd(...place(at + text.slice(at).match(/^\S*/)[0].length));
-    return range;
+    return { text: text.slice(start, end), range: rangeOf(place(start), place(end)) };
   };
   const press = (event, path) => {
     const [element] = path, { clientX: x, clientY: y } = event.touches[0], input = typed(element);
@@ -75,10 +83,10 @@ function world(binding) {
     while (host?.parentElement?.isContentEditable) host = host.parentElement;
     const editable = !!host && enter(host);
     const { offsetNode: node, offset } = document.caretPositionFromPoint(x, y, { shadowRoots: path.filter(each => each instanceof ShadowRoot) }) ?? {};
-    const range = node?.nodeType === Node.TEXT_NODE && !(node.parentElement && getComputedStyle(node.parentElement).userSelect === 'none') ? wordAt(node, offset) : null;
+    const word = node?.nodeType === Node.TEXT_NODE && !(node.parentElement && getComputedStyle(node.parentElement).userSelect === 'none') ? wordAt(node, offset) : null;
     // 空白处也会给出最近的字，隔多远都给：手指在字上或紧挨着才算。
-    const text = range && [...range.getClientRects()].some(({ left, right, top, bottom }) => x >= left - NEAR && x <= right + NEAR && y >= top - NEAR && y <= bottom + NEAR) ? range.toString() : '';
-    if (text) getSelection().setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
+    const text = word && [...word.range.getClientRects()].some(({ left, right, top, bottom }) => x >= left - NEAR && x <= right + NEAR && y >= top - NEAR && y <= bottom + NEAR) ? word.text : '';
+    if (text) getSelection().setBaseAndExtent(word.range.startContainer, word.range.startOffset, word.range.endContainer, word.range.endOffset);
     else if (editable && host.contains(node)) getSelection().collapse(node, offset);
     if (text || editable) tell({ kind: 'picked', text, editable });
   };

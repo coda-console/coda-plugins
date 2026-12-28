@@ -23,12 +23,12 @@ const me = String(crypto.getRandomValues(new Uint32Array(4)));
 const area = () => ({ width: stage.clientWidth, height: stage.clientHeight, mobile: !mac });
 const side = n => Math.min(4096, Math.max(100, Math.round(n)));
 const viewport = () => ({ width: side(stage.clientWidth), height: side(stage.clientHeight), dpr: devicePixelRatio, mobile: !mac });
-let asked = '';
+let asked = '', joined = 0;   // `joined`：连上过几次
 const link = new Link({
   fetch: (...given) => fetch(...given), base: 'coda-view://service/page',
   hello: () => { const now = viewport(); asked = JSON.stringify(now); return { viewport: now, quality, page: me, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }; },
   on: {
-    open() { turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
+    open() { joined++; turning = 0; meter.reset(); receipts.start(); outbox.start(); outbox.push(...owed.splice(0)); latest.reset(); fit(); },
     state: render,
     event: event => heard[event.type]?.(event),
     // 视口的事件总在它的画面之前，到的时候是哪个视口，就是哪个的。
@@ -292,8 +292,13 @@ const actions = {
     const text = (await act({ action: 'selection' }))?.text;
     return !!text && keep(text);
   },
-  // 只能在用户点按里调用。读剪贴板要等，贴进点的时候焦点在的那一处。
-  paste: (at = spot) => coda.paste().then(text => { if (text) insert(text, at); else toast('剪贴板里没有文字'); }, error => toast(error.message)),
+  // 只能在用户点按里调用。读剪贴板要等，贴进点的时候焦点在的那一处；等的时候断过线的不贴，编号只在那一次连接里认。
+  paste(at = spot) {
+    const began = joined;
+    return coda.paste().then(text => {
+      if (!text) toast('剪贴板里没有文字'); else if (!link.live || began !== joined) toast('连接断过，没有粘贴，请再试一次'); else insert(text, at);
+    }, error => toast(error.message));
+  },
   // 字确实到了本机剪贴板才剪。
   async cut() { if (await actions.copy() && link.live) keyboard.press('x', 2); },
 };
