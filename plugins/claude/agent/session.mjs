@@ -897,7 +897,8 @@ export class ClaudeSession {
     // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
     if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
     // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
-    else if (this.compacting && this.prompts.size) this.dropQueued();
+    // An isolated session's prompts wait here instead (advanceIsolated), and its compaction the CLI has not taken is dropped too.
+    else if (this.compacting && (this.pendingInputs || this.prompts.size)) this.dropQueued();
     // A turn of Claude's own the native loop has already left (idle) has nothing to interrupt: what it still handles leaves it
     // now, as at that idle (idle).
     else if (this.executionState() === 'idle') this.idle();
@@ -934,6 +935,8 @@ export class ClaudeSession {
   dropped(ids = []) {
     if (!this.compacting || !ids.includes(this.compacting.id)) return;
     this.compacting.answer({ compacted: false, reason: '压缩被取消' }); this.compacting = null;
+    // No message of the CLI's need follow to give it what waited behind (consume).
+    if (this.pendingInputs) this.advanceIsolated();
   }
   // The prompt answered: as it ended, and with nothing of it left to take.
   settle(id, { stopReason, failure: error }) {

@@ -503,6 +503,24 @@ test('an isolated session\'s compaction that is stopped, or whose CLI exits, is 
   gone(launches[1].child);
 });
 
+test('a compaction stopped before the CLI takes it is taken back, and what is given next is not held behind it', { timeout: 5000 }, async t => {
+  const { session, sessionId, launches, turn, notifications, ends } = await isolatedSession(t);
+  const [{ query }] = launches;
+  await turn('one');
+  const resume = query.pause();
+  const asked = session.compact({ sessionId });
+  await until(t, () => query.received.length === 2);
+  session.cancel({ sessionId });
+  const next = turn('two');
+  assert.deepEqual(await asked, { compacted: false, reason: '压缩被取消' });
+  resume();
+  assert.equal((await next).stopReason, 'end_turn');
+  assert.deepEqual(told(notifications, 'compaction_update'), []);
+  assert.deepEqual(query.entries.filter(entry => entry.type === 'user').map(entry => entry.text), ['one', 'two']);
+  assert.equal(launches.length, 1);
+  assert.deepEqual(ends, []);
+});
+
 for (const workspace of [true, false]) test(`an isolated session ${workspace ? 'takes no command but /compact' : 'with no workspace takes no command'}: any other goes to the model as it was written`, { timeout: 5000 }, async t => {
   const { session, launches, turn } = await isolatedSession(t, workspace ? { offered: null } : {});
   const [{ query }] = launches;
