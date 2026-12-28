@@ -221,6 +221,52 @@ test('取消封装好友邀请不提交，重试仍由收到申请的机器办�
   assert.deepEqual(approved, [['b', GROUP, requestId, envelope]]);
 });
 
+test('同群两台各持一封邀请：处理所见的那封只发给持有它的机器并带它的哈希，拒绝 X 后仍可同意 Y', async t => {
+  const X = '1'.repeat(64), Y = '2'.repeat(64), invite = admitHash => ({ group: INVITED, admitHash, title: '等我确认的群', inviter: { author: BOB, name: 'Bob' } });
+  const reads = { a: snapshot({ pendingInvites: [invite(X)] }), b: snapshot({ pendingInvites: [invite(Y)] }) };
+  const writes = [];
+  const respond = type => ({ admitHash }, machine) => {
+    writes.push([type, machine, admitHash]);
+    if (reads[machine].pendingInvites[0]?.admitHash !== admitHash) throw Object.assign(new Error('这封邀请已失效'), { effects: 'none' });
+    reads[machine].pendingInvites = [];
+    if (type === 'groupAcceptInvite') reads[machine].groups = [group('等我确认的群', { group: INVITED })];
+    return {};
+  };
+  const page = await open(t, reads, { groupDeclineInvite: respond('groupDeclineInvite'), groupAcceptInvite: respond('groupAcceptInvite') });
+  await click(page, '拒绝');
+  assert.deepEqual(writes, [['groupDeclineInvite', 'a', X]]);
+  await click(page, '刷新');
+  assert.deepEqual(reads.b.pendingInvites.map(one => one.admitHash), [Y], '另一台的邀请没被一并拒绝');
+  assert.ok(!disabled(page.button('同意加入（签 join）')));
+  await click(page, '同意加入（签 join）');
+  assert.deepEqual(writes, [['groupDeclineInvite', 'a', X], ['groupAcceptInvite', 'b', Y]]);
+  assert.match(page.text(), /已加入群聊/);
+});
+
+test('拒绝邀请发给两台：一台已生效另一台明确未生效时逐台报告、保持待确认，刷新不重发', async t => {
+  const X = '1'.repeat(64), invite = { group: INVITED, admitHash: X, title: '等我确认的群', inviter: { author: BOB, name: 'Bob' } };
+  const reads = { a: snapshot({ pendingInvites: [invite] }), b: snapshot({ pendingInvites: [invite] }) };
+  const writes = [];
+  const page = await open(t, reads, {
+    groupDeclineInvite({ admitHash }, machine) {
+      writes.push([machine, admitHash]);
+      if (machine === 'b') throw Object.assign(new Error('磁盘写不进'), { effects: 'none' });
+      reads.a.pendingInvites = [];
+      return {};
+    },
+  });
+  await click(page, '拒绝');
+  assert.match(page.text(), /工作 Mac 已生效，家里 Mac 未生效（磁盘写不进）/);
+  assert.match(page.text(), /结果待确认/);
+  assert.deepEqual(writes, [['a', X], ['b', X]]);
+  for (let i = 0; i < 2; i++) {
+    await click(page, '刷新');
+    assert.ok(disabled(page.button('拒绝')) && disabled(page.button('同意加入（签 join）')), '部分生效不能当作可立即重试');
+    await click(page, '拒绝');
+  }
+  assert.deepEqual(writes, [['a', X], ['b', X]], '刷新与再点都不重发');
+});
+
 test('外来的群名和成员名按纯文本显示', async t => {
   const title = '<img src="group">', name = '<img src="member">';
   const page = await open(t, { a: snapshot({ groups: [group(title, { members: [member(BOB, name)] })] }) });
