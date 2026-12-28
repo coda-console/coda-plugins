@@ -32,7 +32,7 @@
     "node_modules/@coda-console/nocturne-linux-x64": {
       "version": "2.11.3",
       "resolved": "https://registry.npmjs.org/@coda-console/nocturne-linux-x64/-/nocturne-linux-x64-2.11.3.tgz",
-      "integrity": "sha512-68V/xdfMtLjxV0QeBXNdOxcAL/ZStm7wnQiXsgJNKWMqjAQzuw/lfrGig5eWc5WRPijRRChBYCfoyxRe38G+9g==",
+      "integrity": "sha512-huA9or3KYBWN60dZdWfFRidwQ+gwaVerkicMxd7qlBVf+i8Rj2E37F7iM+sgvZyJZIwA6WZ1naDrl33bL717jg==",
       "cpu": [
         "x64"
       ],
