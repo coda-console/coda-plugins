@@ -11,22 +11,25 @@ const PAGE = 100, READ = 200;
 /** `invalid_input`（太大等）重试也没用，跳过；其余失败抛出，由调用方稍后再来。 */
 export function createCarry(coda) {
   // carried：目录里已有的搬运记录 ID；retry：交给 take 时那群失败了的，写的一侧照样当已有，读的一侧下次还交；cursors：群 → 日志里已处理到哪 `{ after, generation }`。
-  const carried = new Set(), retry = new Set(), cursors = new Map();
-  const done = id => carried.has(id) && !retry.has(id);
+  // reset 换一份新的；读写各自固定开始时那份，reset 之前发起、之后才结束的不碰新的。
+  const fresh = () => ({ carried: new Set(), retry: new Set(), cursors: new Map() });
+  let state = fresh();
   return {
-    reset() { carried.clear(); retry.clear(); cursors.clear(); },
+    reset() { state = fresh(); },
 
     /**
      * 读本人 `root` 的搬运记录，没见过的按群交给 `take(group, 原件[])`；它答各条的 status，待决的下次再交。记录新的在前，平时读到整页都见过就停；
-     * 别的机器离线后补上来的可能排在后面，`full` 时读完全部。
+     * 别的机器离线后补上来的可能排在后面，`full` 时读完全部；上次失败待重试的还没读到时（可能被之后写出的挤到后页），也不停。
      */
     async read(root, take, { full }) {
-      const fresh = new Map(), seen = new Set();
+      const { carried, retry } = state, done = id => carried.has(id) && !retry.has(id);
+      const fresh = new Map(), seen = new Set(), missing = new Set(retry);
       let cursor;
       do {
         const page = await coda.query(ACCORD, 'records', { kind: CARRY_KIND, author: root, limit: READ, ...(cursor ? { cursor } : {}) });
-        const records = page?.records ?? [], met = records.length > 0 && records.every(({ id }) => done(id));
+        const records = page?.records ?? [], met = records.length > 0 && records.every(({ id }) => done(id)) && missing.size === 0;
         for (const { id, body } of records) {
+          missing.delete(id);
           const original = body?.record, group = original?.body?.group;
           if (done(id) || original === null || typeof original !== 'object' || original.id !== id || !isGroupId(group)) continue;
           if (!fresh.has(group)) fresh.set(group, []);
@@ -55,6 +58,7 @@ export function createCarry(coda) {
 
     /** 把群 `group` 日志里目录还没有的事件写成搬运记录；`exportEvents` 见 group-store.mjs。 */
     async write(root, group, exportEvents, going) {
+      const { carried, cursors } = state;
       for (;;) {
         const page = await exportEvents(group, { ...cursors.get(group), limit: PAGE });
         for (const record of page.events) {
