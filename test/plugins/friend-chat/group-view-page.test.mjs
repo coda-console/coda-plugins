@@ -52,7 +52,7 @@ test('合并本人各台的群、待办与拉黑名单，群资料和连接状�
   const page = await open(t, {
     a: snapshot({
       groups: [group('旧群名', { size: 4, members: [mine, member(BOB, 'Bob', { link: 'ready' })] })],
-      pendingInvites: [{ group: INVITED, title: '等我确认的群', inviter: { author: BOB, name: 'Bob' } }],
+      pendingInvites: [{ group: INVITED, admitHash: '1'.repeat(64), title: '等我确认的群', inviter: { author: BOB, name: 'Bob' } }],
     }),
     b: snapshot({
       groups: [group('新群名', { members: [mine, member(BOB, 'Bob')] })],
@@ -195,7 +195,9 @@ test('本人所有机器都要拉黑和解除，包括仍在用旧版的机器',
   assert.match(page.text(), /Bob/);
   await click(page, '解除拉黑');
   assert.deepEqual(Object.values(reads).map(one => one.blocked), [[], []]);
+  assert.match(page.text(), /已解除拉黑/);
   assert.match(page.text(), /没有被拉黑的公钥/);
+  assert.doesNotMatch(page.text(), /拉黑「Bob」/);
 });
 
 test('取消封装好友邀请不提交，重试仍由收到申请的机器办理', async t => {

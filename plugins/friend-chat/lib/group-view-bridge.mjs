@@ -37,8 +37,12 @@ export function createGroupViewBridge(coda, groups) {
     const payload = input.payload;
     if (!isAuthor(payload?.expectedRoot)) throw fail('invalid_input', '缺少有效的个人身份，请升级好友对话插件并刷新群聊页面，重新核对身份');
     checkRoot(payload.expectedRoot);
-    return action(payload, payload.expectedRoot);
+    return action(payload, payload.expectedRoot, true);
   };
+  const invitation = action => personal((input, owner, fromView) => {
+    if (fromView && !input?.admitHash) throw fail('invalid_input', '请刷新后重新核对邀请');
+    return action(groupId(input), owner, input.admitHash);
+  });
   // 一块 base64 正文：标准 base64（长度为 4 的倍数），解码后 1 字节到 48 KiB。
   const chunkOf = (value, what) => {
     const problem = () => fail('invalid_input', `${what}须为 base64，解码后 1 字节到 ${CHUNK_BYTES} 字节`);
@@ -64,12 +68,12 @@ export function createGroupViewBridge(coda, groups) {
     // 与私聊同一口径：个人根签名、证书 active（宿主按时间窗口算好的）。
     const certActive = resolveAccordPeers(entry).canSign;
     const listed = (await groups.listGroups()).filter(info => info.active || info.history);
-    const invites = new Map((await groups.listPendingInvites()).map(one => [one.group, one]));
+    const invites = await groups.listPendingInvites();
     // 在籍群的加好友摘要（只读，引擎已不含私钥与邀请凭据）；下面逐字段取，不整体转交页面。
     const adds = new Map(await Promise.all(listed.filter(info => info.active).map(async info => [info.group, await groups.getFriendAddSummary(info.group)])));
     const friends = groups.listInvitees(), blocked = entry?.status?.blocked ?? [];
     const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
-      ...[...invites.values()].map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
+      ...invites.map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
       ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.values(info.neighbors).flat()])])]);
     const provideSessions = (await coda.settings?.get())?.[PROVIDE] !== false;
     checkRoot(root);
@@ -88,7 +92,7 @@ export function createGroupViewBridge(coda, groups) {
           incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
         };
       }),
-      pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title, admitHash: one.admitHash,
+      pendingInvites: invites.map(one => ({ group: one.group, title: one.title, admitHash: one.admitHash,
         inviter: { author: one.from.author, name: titles.get(one.from.author) } })),
       friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
       blocked: blocked.map(one => ({ author: one.author, since: one.since, name: titles.get(one.author) })),
@@ -105,8 +109,8 @@ export function createGroupViewBridge(coda, groups) {
       if (!groups.listInvitees().some(one => one.author === input?.author)) throw fail('invalid_input', '对方不是可邀请的直连好友');
       return groups.inviteFriend(group, { author: input.author }, owner);
     }),
-    groupAcceptInvite: personal((input, owner) => groups.acceptInvite(groupId(input), owner)),
-    groupDeclineInvite: personal(async (input, owner) => { await groups.declineInvite(groupId(input), owner); return {}; }),
+    groupAcceptInvite: invitation(groups.acceptInvite),
+    groupDeclineInvite: invitation(async (...args) => { await groups.declineInvite(...args); return {}; }),
     groupRename: personal((input, owner) => groups.updateTitle(groupId(input), text(input?.title, '群名'), owner)),
     groupLeave: personal((input, owner) => groups.leaveGroup(groupId(input), owner)),
     async groupBlock(input) {
@@ -155,7 +159,10 @@ export function createGroupViewBridge(coda, groups) {
     commitGroupAttachment: async input => groups.commitGroupAttachment({ uploadId: text(input?.uploadId, '上传 ID') }),
     async fetchGroupAttachment(input) {
       const group = groupId(input), fromAuthor = authorOf({ author: input.fromAuthor });
-      const { sha256, size } = await groups.cacheGroupAttachment({ group, fromAuthor, sha256: input.sha256 });
+      const messages = await groups.attachedMessages(group);
+      const source = messages.find(one => one.author === fromAuthor && one.attachments.some(file =>
+        file.sha256 === input.sha256 || file.preview?.sha256 === input.sha256));
+      const { sha256, size } = await groups.cacheGroupAttachment({ group, fromAuthor, fromMachine: source?.machine, sha256: input.sha256 });
       return { sha256, size, chunkBytes: CHUNK_BYTES };
     },
     async readGroupAttachmentChunk(input) {

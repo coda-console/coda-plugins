@@ -5,7 +5,7 @@
 // - admit 有效只要求邀请人有过有效入群（签发时须在籍由引擎把关），不看收到时他还在不在籍：判断只依赖「有哪些事件」，不依赖到达顺序，
 //   所以各台最终得出同一份名单。代价是退群的人用改过的客户端仍签得出有效邀请。
 // 缺前置（所引用的 admit 或入群事件、邀请人的入群）的先进有界待决池，前置落地后级联重检。
-// 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts、localSeq）。
+// 加好友的 friend-request/friend-invite 同内容事件一样入账与作废，但只进只读索引 friendEvents，从不进消息（readTexts）。
 // 引用、提及、撤回、回应写在 text 事件的可选键里（`replyTo`、`mentions`、`about`），状态机照普通 text 入账、转发，怎么合成现在的样子在 interactions.mjs。
 // 拉黑不影响验收：只在导出同步页与读消息、加好友事件时按 blocked 过滤 text 与 friend-request/friend-invite。进出状态机的原件都深拷贝，调用方改不动内部已验签的数据。
 import { changeOf, cleanAttachments, digestsOf, invalidInput, linksOf } from './envelope.mjs';
@@ -14,9 +14,9 @@ import { fitting } from './store.mjs';
 import { GROUP_NEIGHBORS_KIND, compareOrder, deriveGroupId, eventHash, groupEventProblem, neighborsProblem, nodeKey, originalOf, signerOf } from './group-events.mjs';
 
 export const MAX_PENDING = 512, MAX_NODES = 16;
-/** 签名时间比本机已见的最新消息早这么多，算迟到。 */
-export const LATE_MS = 300_000;
-const CURSOR = /^[1-9]\d{0,15}$/, NONE = new Set(), FRIEND = new Set(['friend-request', 'friend-invite']), ENTRY = new Set(['create', 'join']);
+export const messageCursor = (version, hash) => `${version}/${hash}`;
+const MESSAGE_CURSOR = /^\d{1,16}\/[0-9a-f]{64}$/;
+const CURSOR = /^[1-9]\d{0,15}$/, NONE = new Set(), FRIEND = new Set(['friend-request', 'friend-invite']);
 // 导出同步页时，作者或签名机器被拉黑就不转发的事件类型。
 const BLOCKABLE = new Set(['text', ...FRIEND]);
 const ACCEPT = { status: 'accept' }, PENDING = { status: 'pending' };
@@ -51,10 +51,26 @@ export function createGroupState(group) {
   const people = new Map(), entries = new Map(), consumed = new Set(), byHash = new Map(), log = [], texts = [], profiles = [], friendEntries = [], pending = new Map();
   // neighbors：节点键 → 它的快照原件；calls：各作者的 post 调用（事件里的 `call`）→ 它签出的那条。
   const neighbors = new Map(), interactions = createInteractions(), calls = new Map();
-  let created = null, latest = 0, latestText = 0;
+  let created = null;
 
   const termsOf = author => [...people.get(author)?.values() ?? []], openTerm = author => termsOf(author).find(term => term.closedAt === null);
   const orderOf = entry => [entry.record.version, entry.hash];
+
+  // 同步日志只追加。消息索引按签名顺序插入，翻页只需排序键，锚点不可见或不在本机也能定位。
+  function boundary(order, after = false) {
+    let lo = 0, hi = texts.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2), diff = compareOrder(orderOf(texts[mid]), order);
+      if (diff < 0 || (after && diff === 0)) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function position(name, cursor) {
+    if (typeof cursor !== 'string' || !MESSAGE_CURSOR.test(cursor)) throw invalidInput(`${name} 游标不合法`);
+    const [version, hash] = cursor.split('/');
+    return boundary([Number(version), hash], name === 'after');
+  }
 
   // 单条永久事件此刻的判定：{ status: 'accept' | 'pending' | 'duplicate' | 'rejected', reason? }。
   function judge({ record: { author, version, body }, signer, hash }) {
@@ -88,7 +104,6 @@ export function createGroupState(group) {
     const { author, version, body } = record, entry = { record, hash, logSeq: log.length + 1, void: false };
     byHash.set(hash, entry);
     log.push(entry);
-    latest = Math.max(latest, version);
     switch (body.type) {
       case 'create':
         if (!created || compareOrder(orderOf(entry), orderOf(created)) < 0) created = entry;
@@ -109,10 +124,8 @@ export function createGroupState(group) {
         if (body.type === 'profile') profiles.push(entry);
         else if (FRIEND.has(body.type)) friendEntries.push(entry);
         else {
-          texts.push(entry);
-          entry.localSeq = texts.length;
-          entry.late = version < latestText - LATE_MS;
-          latestText = Math.max(latestText, version);
+          entry.cursor = messageCursor(version, hash);
+          texts.splice(boundary(orderOf(entry)), 0, entry);
           entry.attachments = Object.hasOwn(body, 'about') ? [] : cleanAttachments(body.attachments);
           entry.event = eventOf(record, hash, entry.attachments);
           interactions.add(entry);
@@ -206,8 +219,6 @@ export function createGroupState(group) {
     /** 这封邀请已被用过。 */
     consumed: hash => consumed.has(hash),
     has: hash => byHash.has(hash),
-    /** 已入账事件里最新的签名时间，没有为 0。 */
-    latest: () => latest,
     /** 在籍的人各台机器最新的邻居快照原件（拷贝）。 */
     neighbors: () => structuredClone([...neighbors.values()]),
     pendingCount: () => pending.size,
@@ -228,7 +239,7 @@ export function createGroupState(group) {
     },
 
     /**
-     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序，各条是 interactions.mjs 的 view（没按读的一方收尾）。`blocked` 里作者或签名机器的消息与作废的不出，
+     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 (version, hash) 升序，各条是 interactions.mjs 的 view（没按读的一方收尾）。`blocked` 里作者或签名机器的消息与作废的不出，
      * 跳过连续空洞凑满 `limit` 条或直到真正尽头；`more` 只在那一头还有可见消息（或因字节预算裁掉了）时为真。
      */
     readTexts({ after, before, limit = 50, blocked = NONE, accept } = {}) {
@@ -236,17 +247,18 @@ export function createGroupState(group) {
       if (after !== undefined && before !== undefined) throw invalidInput('after 与 before 不能同时带');
       const { shown, view: project } = reading(blocked);
       // 读的一方要引用片段、或消息带附件（附言在里面），才带上签名原件里的 parts（未经校验，由读的一层清洗）；附件描述已逐项校验。
-      // 迟到的带 `late: true`（只给插件自己看，会话协议没有这个字段）。
-      const view = entry => ({ ...project(entry, ({ attachments, record: { body } }) => ({ ...((accept?.includes('reference') || attachments.length) && body.parts ? { parts: body.parts } : {}),
-        ...(attachments.length ? { attachments } : {}) })), ...(entry.late ? { late: true } : {}) });
+      const view = entry => project(entry, ({ attachments, record: { body } }) => ({
+        ...((accept?.includes('reference') || attachments.length) && body.parts ? { parts: body.parts } : {}),
+        ...(attachments.length ? { attachments } : {}),
+      }));
       const found = [];
       if (after !== undefined) {
-        let index = cursorOf('after', after);
+        let index = position('after', after);
         for (; index < texts.length && found.length < limit; index++) if (shown(texts[index])) found.push(view(texts[index]));
         const page = found.slice(0, fitting(found, false));
         return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < found.length || texts.slice(index).some(shown) };
       }
-      let index = (before === undefined ? texts.length : Math.min(cursorOf('before', before) - 1, texts.length)) - 1;
+      let index = (before === undefined ? texts.length : position('before', before)) - 1;
       for (; index >= 0 && found.length < limit; index--) if (shown(texts[index])) found.unshift(view(texts[index]));
       const page = found.slice(found.length - fitting(found, true));
       return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < found.length || texts.slice(0, index + 1).some(shown) };
@@ -262,16 +274,12 @@ export function createGroupState(group) {
     /** 已生效的撤回收回了哪些附件，见 interactions.mjs 的 withdrawn；拉黑只影响读，不影响撤回。 */
     withdrawn: self => interactions.under(entry => !entry.void).withdrawn(self),
 
-    /** 已入账的 text 事件的 localSeq（即读消息用的游标），不是 text 或没入账为 null。 */
-    localSeqOf: hash => byHash.get(hash)?.localSeq ?? null,
-
-    /** 已入账的 text 事件此刻会不会给出来（不是 text 或没入账为假）。 */
-    shows: (hash, { blocked = NONE } = {}) => { const entry = byHash.get(hash); return Boolean(entry?.localSeq) && reading(blocked).shown(entry); },
+    head: ({ blocked = NONE } = {}) => texts.findLast(reading(blocked).shown)?.cursor ?? null,
 
     /** `author` 的 post 调用 `call` 已签出入账的那条消息 `{ id, cursor }`，没有为 null。 */
     posted(author, call) {
       const entry = calls.get(`${author}\n${call}`);
-      return entry ? { id: `${author}/${entry.hash}`, cursor: String(entry.localSeq) } : null;
+      return entry ? { id: `${author}/${entry.hash}`, cursor: entry.cursor } : null;
     },
 
     /** `author` 要发的变更或引用 `{ about?, replyTo? }` 核对目标，见 interactions.mjs 的 check。 */

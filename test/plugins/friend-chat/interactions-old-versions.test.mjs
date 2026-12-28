@@ -97,6 +97,6 @@ test('群里经 B 中转：改动转到 C 那里并生效；状态目录里没�
     // 状态目录里没有另存索引：事件日志一行一条原件，别的只有易变状态。
     const [root] = await readdir(join(c.dir, 'roots')), dir = join(c.dir, 'roots', root, 'groups-v2'), [one] = await readdir(dir);
     assert.deepEqual((await readdir(join(dir, one))).toSorted(), ['events.ndjson', 'state.json']);
-    assert.ok((await readFile(join(dir, one, 'events.ndjson'), 'utf8')).trim().split('\n').every(line => JSON.parse(line).sig));
+    assert.ok((await readFile(join(dir, one, 'events.ndjson'), 'utf8')).trim().split('\n').every(line => JSON.parse(line).record.sig));
     await until(async () => (await b.engine.getGroup(group)).members.length === 3, 'B 看到三人');
   });

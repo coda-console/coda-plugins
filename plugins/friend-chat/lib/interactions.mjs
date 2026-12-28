@@ -1,5 +1,5 @@
 // 好友对话的互动（引用、提及、撤回、回应）：单聊与群聊共用的一份解释——谁能改、谁先谁后、读出来是什么样、发之前怎么核对。
-// 单聊（store.mjs）与群聊（group-state.mjs）各把自己的签名事件翻成同一种条目 `{ localSeq, event }`，event 是
+// 单聊（store.mjs）与群聊（group-state.mjs）各把自己的签名事件翻成条目 `{ localSeq, event }` 或 `{ cursor, event }`，event 是
 // `{ id, author, order, at, text, replyTo?, mentions?, about?, files? }`：id 是读出来的消息 ID，files 是附件与预览图的摘要，order 是作者自己的先后（群 `[签名时间, 事件哈希]`、
 // 单聊 `[sentAt, 事件 ID]`，只在同一作者之间比），about 是 changeOf 认过的变更。不合规、没有可显示内容的条目 event 为 null。
 // - 撤回只认目标消息的作者本人；回应谁都能加，同一个人对同一条、同一个表情以他自己最新的一次为准；撤回后回应与引文都不再带出内容。
@@ -41,7 +41,10 @@ export function createInteractions() {
       if (states.has(id)) return states.get(id);
       const { author } = messages.get(id).event, latest = new Map();
       let recall = null;
-      for (const entry of changes.get(id) ?? []) {
+      // 群消息跨机到达顺序不同，首次撤回和回应的展示顺序都按签名顺序确定。单聊沿用入账顺序。
+      const edits = changes.get(id) ?? [];
+      const ordered = messages.get(id).cursor && edits.length > 1 ? edits.toSorted((a, b) => compare(a.event.order, b.event.order)) : edits;
+      for (const entry of ordered) {
         const { event } = entry, { change, value } = event.about;
         if (!usable(entry)) continue;
         if (change === 'recall' && event.author === author) recall ??= entry;
@@ -63,7 +66,7 @@ export function createInteractions() {
       return { quote: { sender, ...(stateOf(id).recall ? { recalled: true } : line ? { text: line } : {}) } };
     }
 
-    const place = ({ event: { id }, localSeq }) => ({ id, cursor: String(localSeq) });
+    const place = ({ event: { id }, cursor, localSeq }) => ({ id, cursor: cursor ?? String(localSeq) });
 
     return {
       /** 普通消息 `id` 是不是已撤回。 */

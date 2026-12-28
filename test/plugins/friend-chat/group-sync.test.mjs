@@ -55,15 +55,13 @@ test('非成员推送的入群证明无效或夹带正文时整批零写入', as
   const { group } = await a.engine.createGroup({ title: '小组' });
   const time = net.clock.now();
   const admit = await signGroupEvent(a, { group, type: 'admit', invitee: b.root }, time);
-  const join = await signGroupEvent(b, { group, type: 'join', admitHash: eventHash(admit) }, time);
-  const futureJoin = await signGroupEvent(b, join.body, time + 5 * 60_000 + 1);
+  const join = await signGroupEvent(b, { group, type: 'join', admitHash: eventHash(admit) }, time + 300_001);
   const text = await signGroupEvent(b, { group, type: 'text', termHash: eventHash(join), text: '夹带正文' }, time);
   const journal = () => eventsOf(a, a.root, group);
   const before = await journal();
   for (const [from, events, error] of [
     [b, [admit, { ...join, sig: 'invalid' }], '推来的事件验签不过'],
     [c, [admit, join], '这些资格事件不能让来访者入群'],
-    [b, [admit, futureJoin], '这些资格事件不能让来访者入群'],
     [b, [admit, join, text], '非成员只能推资格事件'],
   ]) {
     const response = await pushGroupEvents(from, a, group, events);
@@ -129,24 +127,28 @@ test('退群断开同步，已用邀请不可重投，新邀请可重入', async
   await until(has(b, group, '重新入群'), 'B 恢复同步');
 });
 
-test('群同步拒收超前超过五分钟的签名，同批边界消息照收', async t => {
+test('群同步接收证书期内的未来消息，本机签发只按本机时钟单调递增、不跟随他人时间', async t => {
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
   net.befriend(a, b);
   const { group } = await a.engine.createGroup({ title: '小组' });
   await invite(a, b, group);
-  await until(() => memberOf(a, group, b), 'A 确认 B 在籍');
+  await until(async () => (await a.engine.getGroup(group)).neighbors[a.root]?.includes(b.root), 'A 确认 B 在籍并更新邻居快照');
+  net.clock.pass(10_000);
   const termHash = (await createGroupStore(b.dir, b.root).term(group, b.root)).hash;
-  const threshold = net.clock.now() + 5 * 60_000;
-  const boundary = await signGroupEvent(b, { group, type: 'text', termHash, text: '恰好五分钟' }, threshold);
-  const future = await signGroupEvent(b, { group, type: 'text', termHash, text: '超过五分钟' }, threshold + 1);
-  const response = await pushGroupEvents(b, a, group, [future, boundary]);
-  assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).results, ['rejected', 'accepted']);
-  await net.clock.advance(60_000);
-  await a.stop();
-  await a.start();
-  assert.equal(await createGroupStore(a.dir, a.root).has(group, eventHash(future)), false);
-  assert.deepEqual(await a.texts(group), ['恰好五分钟']);
+  const at = net.clock.now();
+  const ahead = await signGroupEvent(b, { group, type: 'text', termHash, text: '快两秒' }, at + 2000);
+  const farFuture = await signGroupEvent(b, { group, type: 'text', termHash, text: '远未来十分钟' }, at + 10 * 60_000);
+  const pushed = await pushGroupEvents(b, a, group, [ahead, farFuture]);
+  assert.deepEqual((await pushed.json()).results, ['accepted', 'accepted']);
+  assert.ok((await a.texts(group)).includes('远未来十分钟'));
+
+  const first = await a.engine.sendText(group, '本机第一条');
+  const second = await a.engine.sendText(group, '本机第二条');
+  assert.equal(first.cursor, `${at}/${first.hash}`);
+  assert.equal(second.cursor, `${at + 1}/${second.hash}`);
+  net.clock.pass(50);
+  const third = await a.engine.sendText(group, '本机第三条');
+  assert.equal(third.cursor, `${at + 50}/${third.hash}`);
 });
 
 test('换绑身份时旧身份正在签的群名不落盘、不发给群友', async t => {

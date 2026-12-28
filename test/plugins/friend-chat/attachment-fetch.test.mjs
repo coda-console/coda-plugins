@@ -485,27 +485,29 @@ test('读一页的预算算进媒体片段：缩略图塞满的消息一页放�
   const [net, a, b] = await network(t, ['A', 'B']), total = 60, thumb = 'A'.repeat(8192);
   const list = Array.from({ length: 9 }, (_, i) => ({ type: 'image', name: '图'.repeat(200) + i, size: 1, sha256: String(i).repeat(64), thumb, preview: { sha256: 'e'.repeat(64), size: 1 } }));
   const group = await groupOf(a, b);
+  let last;
   for (let i = 0; i < total; i++) {
     await send(net, a, b, list, { id: `big${i}`, text: `第 ${i} 条`, tell: false });
-    await a.engine.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
+    last = await a.engine.sendText(group, `第 ${i} 条`, undefined, { attachments: list });
   }
   await deliver(net, b);
-  await until(async () => { try { return (await b.sessions())[keyOf(b, group)].status.head === String(total); } catch { return false; } }, '群里都收到');
+  await until(async () => { try { return (await b.sessions())[keyOf(b, group)].status.head === last.cursor; } catch { return false; } }, '群里都收到');
   const expected = Array.from({ length: total }, (_, i) => `第 ${i} 条`);
   for (const other of [a, group]) {
     const back = [], forth = [], sizes = [];
+    let first;
     for (let before; ;) {
       const page = await b.read(keyOf(b, other), { limit: 100, ...(before ? { before } : {}) });
       sizes.push([page.messages.length, Buffer.byteLength(JSON.stringify(page))]);
       back.unshift(...page.messages.map(message => message.text));
-      if (!page.more) break;
+      if (!page.more) { first = page.messages[0]; break; }
       before = page.messages[0].cursor;
     }
-    for (let after = '0', page; !page || page.more; after = page.cursor) {
-      page = await b.read(keyOf(b, other), { limit: 100, ...(after === '0' ? { before: '2' } : { after }) });
+    forth.push(first.text);
+    for (let after = first.cursor, page; !page || page.more; after = page.cursor) {
+      page = await b.read(keyOf(b, other), { limit: 100, after });
       sizes.push([page.messages.length, Buffer.byteLength(JSON.stringify(page))]);
       forth.push(...page.messages.map(message => message.text));
-      if (after === '0') page = { ...page, more: true };
     }
     assert.deepEqual([back, forth], [expected, expected]);
     assert.ok(sizes.length > 4 && sizes.every(([, size]) => size <= 768 * 1024), JSON.stringify(sizes));

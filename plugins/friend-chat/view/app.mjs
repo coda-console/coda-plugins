@@ -81,22 +81,33 @@ addEventListener('message', event => {
   if (ok) wait.resolve(value); else wait.reject(Object.assign(new Error(error), { effects, code, terminalFailure: ok === false }));
 });
 
-// 发给 `ids` 每一台，都有了结果才算完；有一台超时就先按超时结束等待，之后都到齐了再交给 late。几台里有失败的，可能有副作用的优先报。
+// 发给 `ids` 每一台，都有了结果才算完；有一台超时就先按超时结束等待，之后都到齐了再交给 late。只有每台都明确无副作用才允许立即重试。
 function askAll(type, input, ids, late) {
   if (ids.length === 1) return ask(type, input, ids[0], late);
   return new Promise((resolve, reject) => {
-    const errors = [];
-    let left = ids.length, expired = false;
-    const settled = error => {
-      if (error) errors.push(error);
-      if (--left) return;
-      const worst = errors.find(e => e.effects !== 'none') ?? errors[0] ?? null;
-      const failure = worst && errors.length < ids.length ? Object.assign(new Error(`有 ${errors.length} 台电脑没有生效：${worst.message}`), { ...worst }) : worst;
+    const results = new Map();
+    let expired = false;
+    const settled = (id, error) => {
+      results.set(id, error);
+      if (results.size < ids.length) return;
+      const errors = [...results.values()].filter(Boolean);
+      let failure = null;
+      if (errors.length) {
+        const effects = errors.length < ids.length || errors.some(e => e.effects === 'some') ? 'some'
+          : errors.every(e => e.effects === 'none') ? 'none' : 'unknown';
+        const detail = ids.map(id => {
+          const name = machines.find(m => m.id === id)?.name || id, error = results.get(id);
+          return `${name} ${!error ? '已生效' : error.effects === 'none' ? '未生效' : '待核对'}${error ? `（${error.message}）` : ''}`;
+        });
+        failure = Object.assign(new Error(detail.join('，')), { effects, terminalFailure: errors.every(e => e.terminalFailure) });
+      }
       if (expired) late?.(null, failure);
       else if (failure) reject(failure);
       else resolve();
     };
-    for (const id of ids) ask(type, input, id, (_, error) => settled(error)).then(() => settled(null), e => { if (e.timeout) { expired = true; reject(e); } else settled(e); });
+    for (const id of ids) ask(type, input, id, (_, error) => settled(id, error)).then(() => settled(id, null), e => {
+      if (e.timeout) { expired = true; reject(e); } else settled(id, e);
+    });
   });
 }
 // 依次试 `ids`，没送出去的换下一台；`onTry(id)` 说这次发给谁。
@@ -137,7 +148,10 @@ function merge() {
   return {
     root, certActive: certified.length > 0, provideSessions: mine.some(one => one.data.provideSessions), certified: certified.map(one => one.id), all: same.map(one => one.id),
     away: order.filter(id => !snaps.has(id) && down.has(id)).length, outdated: same.length - mine.length, groups,
-    pendingInvites: grouped(every(data => data.pendingInvites), one => one.group).filter(([{ one }]) => !active.has(one.group)).map(list => ({ ...list[0].one, at: list.map(({ id }) => id) })),
+    pendingInvites: grouped(every(data => data.pendingInvites), one => one.group).filter(([{ one }]) => !active.has(one.group)).map(list => {
+      const { one } = list.find(({ id }) => certified.some(machine => machine.id === id)) ?? list[0];
+      return { ...one, at: list.filter(item => item.one.admitHash === one.admitHash).map(item => item.id) };
+    }),
     friends: grouped(every(data => data.friends), one => one.author).map(list => ({ author: list[0].one.author, name: list[0].one.name, outdated: list.every(({ one }) => one.outdated),
       via: list.filter(({ one }) => !one.outdated).map(({ id }) => id) })),
     blocked: grouped(same.flatMap(({ id, data }) => data.blocked.map(one => ({ id, one }))), one => one.author)
@@ -204,8 +218,8 @@ async function write(op, row, type, input, { to = [], all, ok, done = () => {}, 
   Object.assign(ui, { busy: true, writing: slot, notice: { slot } });
   ui.notes.delete(slot);
   draw();
-  const job = { slot, who, machines: all ?? [], op, row, input, ok, done, target, invite, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title };
-  if (op === 'block') job.block = { author: row };
+  const job = { slot, who, machines: all ?? [], op, row, input, ok, done, target, invite, root: ui.data?.root, title: ui.data?.groups.find(one => one.group === row)?.title, unblock: type === 'groupUnblock' };
+  if (type === 'groupBlock') job.block = { author: row };
   try {
     const message = op === 'block' ? input : { payload: { expectedRoot: job.root, ...input } };
     const late = (_, error) => {
@@ -239,21 +253,21 @@ function finish(job, error) {
       job.confirmedAt = generation;
       pending.set(job.slot, job);
     }
-    if (ownsNotice && job.op !== 'block') {
+    if (ownsNotice && (job.op !== 'block' || job.unblock)) {
       ui.notice = { kind: 'ok', text: job.ok };
       if (job.op === 'invite') ui.notice.inviteGroup = job.row;
       if (job.op === 'respond') ui.notice.invite = job.row;
-    } else if (job.op !== 'respond' && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block, target: job.target });
+    } else if (job.op !== 'respond' && !job.unblock && !job.block?.undone) ui.notes.set(job.slot, { kind: 'hint', text: job.ok, block: job.block, target: job.target });
     job.done('ok', undefined, job.machines);
   } else if (error.effects === 'none') {
     if (ownsNotice && job.op === 'respond') ui.notice = null;
     // 旧持有机会按旧格式校验顶层字段。保留拒绝原因，绝不降级重投。
     const incompatible = job.op !== 'block' && error.code === 'invalid_input' && ['群 ID 不合法', '群名不能为空'].includes(error.message);
     const text = incompatible ? `${error.message}。请升级电脑上的好友对话插件，刷新后重新核对身份。` : error.message;
-    ui.notes.set(job.slot, { kind: 'error', rejected: true, text, target: job.target, invite: job.invite });
+    ui.notes.set(job.slot, { kind: 'error', rejected: true, text, target: job.target, invite: job.invite, ...(job.unblock ? { unblock: true } : {}) });
     job.done('rejected');
   } else {
-    job.note = error.timeout ? PENDING : `${error.message}（没有标明无副作用，结果待确认，在此之前不能重复提交）`;
+    job.note = error.timeout ? PENDING : `${error.message}（结果待确认，在此之前不能重复提交）`;
     if (job.op === 'respond') {
       job.canObserve = error.timeout || error.terminalFailure;
       if (ownsNotice) ui.notice = { slot: job.slot, kind: 'error', text: error.timeout ? TIMEOUT : job.note };
@@ -306,7 +320,7 @@ function observe(machine, data) {
     // 发给一台的看那台自己的说法，发给几台的看合起来的。
     const single = job.machines.length === 1;
     const told = single ? snaps.get(machine) : data;
-    const mine = !!data && told?.root === job.root && data.root === job.root && (!single || told.v === SNAPSHOT_VERSION);
+    const mine = !!data && told?.root === job.root && data.root === job.root && (!single || job.op === 'block' || told.v === SNAPSHOT_VERSION);
     if (job.confirmedAt !== undefined) {
       // 邀请成功只随行锁显示在原行。即使投影完全相同，解锁后也不能把这次结果算到当前待办上。
       if (mine && freshOf(job.machines) > job.confirmedAt) {
@@ -344,7 +358,7 @@ function closeWait(job) {
   replies.delete(job.rid);
   if (job.op === 'respond' && ui.notice?.slot === job.slot) ui.notice = null;
   const text = job.op === 'respond' ? '已结束等待（没有写任何东西），上次操作的结果仍无法确认。请核对当前邀请后再决定是否处理。' : CLOSED;
-  ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite });
+  ui.notes.set(job.slot, { kind: 'error', text, target: job.target, invite: job.invite, ...(job.unblock ? { unblock: true } : {}) });
   job.done('closed', job.seen);
   draw();
 }
@@ -556,11 +570,6 @@ const when = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', {
 const button = (label, onclick, { kind = '', disabled = false, aria } = {}) =>
   h('button', { class: `btn small ${kind}`.trim(), type: 'button', disabled, 'aria-label': aria, onclick }, label);
 const OPS = { respond: '处理群邀请', create: '新建群聊', rename: '改群名', invite: '邀请入群', block: '按公钥拉黑', leave: '退群' };
-// 只有结案提示跟随原邀请。没有签发标识时，只能按邀请人区分。
-function sameInvite(a, b) {
-  if (a.admitHash && b.admitHash) return a.admitHash === b.admitHash;
-  return a.inviter.author === b.inviter.author;
-}
 // 这一项在原处的说明：未决时是待确认、现状与「结束等待」（有发去的那台、同身份的新现状才可点），否则是上次的结果或错误。
 function noteOf(op, row, chosen) {
   const slot = slotOf(scope(), op, row), job = pending.get(slot), note = ui.notes.get(slot);
@@ -576,10 +585,10 @@ function noteOf(op, row, chosen) {
       job.observed ? [h('span', {}, `现状：${job.observed}`), h('span', {}, op === 'respond' ? '结束等待不会撤销原命令，原操作仍可能生效。再次提交可能重复处理。' : WAITING)] : h('span', {}, '等读到新的列表后可看现状；读不到时请点「刷新」。'),
       h('div', { class: 'line' }, button('结束等待', event => {
         if (event.currentTarget.isConnected) closeWait(job);
-      }, { kind: 'quiet', aria: `结束等待：${OPS[op]}${op === 'block' ? ` ${shortAuthor(row)}` : ''}`, disabled: !job.observed })));
+      }, { kind: 'quiet', aria: `结束等待：${op === 'block' ? `${job.unblock ? '解除拉黑' : OPS.block} ${shortAuthor(row)}` : OPS[op]}`, disabled: !job.observed })));
   }
   // 结案时行上可能已经换了邀请，不能等下一次读取才清理。
-  if (note?.invite && !sameInvite(note.invite, chosen)) {
+  if (note?.invite && note.invite.admitHash !== chosen.admitHash) {
     ui.notes.delete(slot);
     return null;
   }
@@ -609,7 +618,7 @@ function invites(data) {
   if (!data.pendingInvites.length) return null;
   // 同意只要一台签，拒绝要让收着它的每台都记下。
   const respond = (invite, type, ok, where) => event => {
-    if (event.currentTarget.isConnected) write('respond', invite.group, type, { group: invite.group }, { ...where, ok, invite });
+    if (event.currentTarget.isConnected) write('respond', invite.group, type, { group: invite.group, admitHash: invite.admitHash }, { ...where, ok, invite });
   };
   return h('section', {},
     h('h2', { class: 'sec' }, '待处理的群邀请', h('span', { class: 'count' }, String(data.pendingInvites.length))),
@@ -618,7 +627,7 @@ function invites(data) {
       h('div', { class: 'hint' }, `邀请人：${one.inviter.name || shortAuthor(one.inviter.author)}`),
       h('p', { class: 'hint' }, HISTORY_HINT),
       h('div', { class: 'line' },
-        button('同意加入（签 join）', respond(one, 'groupAcceptInvite', '已加入群聊', { to: one.at.filter(id => data.certified.includes(id)) }), { disabled: locked('respond', one.group) || !data.certActive }),
+        button('同意加入（签 join）', respond(one, 'groupAcceptInvite', '已加入群聊', { to: one.at.filter(id => data.certified.includes(id)) }), { disabled: locked('respond', one.group) || !one.at.some(id => data.certified.includes(id)) }),
         button('拒绝', respond(one, 'groupDeclineInvite', '已拒绝邀请', { all: one.at }), { kind: 'quiet', disabled: locked('respond', one.group) })),
       noteOf('respond', one.group, one)))));
 }
@@ -818,8 +827,9 @@ function blockNotes(data) {
   if (!targets.size) return null;
   const named = [...data.groups.flatMap(info => info.members), ...data.blocked, ...data.friends];
   return h('ul', { class: 'cards' }, [...targets].map(author => {
+    const slot = slotOf(scope(), 'block', author), action = pending.get(slot)?.unblock || ui.notes.get(slot)?.unblock ? '解除拉黑' : '拉黑';
     const name = named.find(one => one.author === author && one.name)?.name;
-    return h('li', { class: 'card' }, h('div', { class: 'name' }, name ? `拉黑「${name}」` : '拉黑'), h('div', { class: 'hint mono' }, author), noteOf('block', author));
+    return h('li', { class: 'card' }, h('div', { class: 'name' }, name ? `${action}「${name}」` : action), h('div', { class: 'hint mono' }, author), noteOf('block', author));
   }));
 }
 // 每笔拉黑从未决到成功沿用同一标记，在合起来的名单里见过入列再消失才算移除，避免投影滞后误清新结果。
@@ -836,10 +846,8 @@ function reconcileBlocks({ blocked, removed }) {
   for (const job of pending.values()) if (expired(job.block)) job.block.undone = true;
 }
 function unblock({ author, at }) {
-  act(() => askAll('groupUnblock', { author }, at), () => {
-    reconcileBlocks({ removed: author });
-    return '已解除拉黑';
-  });
+  write('block', author, 'groupUnblock', { author }, { all: at, ok: '已解除拉黑',
+    done: result => { if (result === 'ok') reconcileBlocks({ removed: author }); } });
 }
 function blocklist(data) {
   const off = locked('block', blockInput.value.trim());
@@ -856,7 +864,7 @@ function blocklist(data) {
         h('div', { class: 'line' }, h('span', { class: 'name' }, one.name || shortAuthor(one.author)), h('span', { class: 'spacer' }),
           one.missing ? h('span', { class: 'badge off' }, `${one.missing} 台电脑未生效`) : null,
           one.missing ? button('补上', () => block(one.author), { disabled: locked('block', one.author) }) : null,
-          button('解除拉黑', () => unblock(one), { kind: 'quiet', disabled: ui.busy })),
+          button('解除拉黑', () => unblock(one), { kind: 'quiet', disabled: locked('block', one.author) })),
         h('div', { class: 'hint mono' }, `${one.author}${when(one.since) ? ` · ${when(one.since)} 拉黑` : ''}`))))
       : h('p', { class: 'empty' }, '没有被拉黑的公钥。'));
 }

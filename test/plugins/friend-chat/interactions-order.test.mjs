@@ -81,12 +81,13 @@ for (const [kind, side] of Object.entries(SIDES)) {
     await me.put(change('a', 1, about(react(on, '👍'))), gone);
     assert.deepEqual([(await me.read()).messages, await me.head()], [[], null]);
     await me.put(target);
-    assert.equal(await me.head(), '3');
+    const first = (await me.read()).messages;
+    assert.equal(await me.head(), first.at(-1).cursor);
     await me.put(change('a', 2, about(react(on, '❤️'))), text('a', 3, '引用', { replyTo: on.id }), change('b', 3, about(recall(on))));
-    for (const accept of [undefined, ['interactions']]) for (const input of [{}, { before: '7' }, { after: '1' }]) {
+    for (const accept of [undefined, ['interactions']]) for (const input of [{}, { before: (await me.read()).cursor }, { after: first[0].cursor }]) {
       const page = await me.read({ limit: 100, accept, ...input });
       assert.ok(!JSON.stringify(page).includes('秘密'));
-      assert.deepEqual(byId(page.messages, on), { id: on.id, cursor: '3', sender: target.author, text: '消息已撤回', ...(accept ? { recalled: true } : {}), createdAt: page.messages.find(one => one.id === on.id).createdAt });
+      assert.deepEqual(byId(page.messages, on), { id: on.id, cursor: byId(first, on).cursor, sender: target.author, text: '消息已撤回', ...(accept ? { recalled: true } : {}), createdAt: page.messages.find(one => one.id === on.id).createdAt });
     }
     const { messages } = await me.read();
     assert.deepEqual(messages.at(-2).quote, { sender: target.author, recalled: true });
@@ -101,9 +102,9 @@ for (const [kind, side] of Object.entries(SIDES)) {
     await me.put(change('a', 3, about(recall(on))), change('b', 3, about(recall({ id: id(mine) }))), change('a', 4, about(recall({ id: id(up) }))), change('b', 4, about(react({ id: id(up) }, '👍'))),
       change('b', 5, about(react({ id: `${author.a}/别处` }, '👍'))), change('b', 6, about(react(on, '🎉'))), change('b', 7, { ...about(react(on, '😂')), remove: false }));
     assert.deepEqual([await me.read(), await me.head()], [before, head]);
-    // 不显示的照样占着序号，后面的消息照常。
+    // 不显示的改动不影响后续发言。
     await me.put(text('b', 8, '后面的'));
-    assert.deepEqual([(await me.read()).messages.at(-1).text, await me.head()], ['后面的', '11']);
+    assert.deepEqual([(await me.read()).messages.at(-1).text, await me.head()], ['后面的', kind === '单聊' ? '11' : (await me.read()).cursor]);
   });
 
   test(`${kind}：replyTo、mentions 写法不对的去掉，消息照收`, async t => {
@@ -121,22 +122,21 @@ test('群聊：带 about 又夹带附件、引用、提及的整条无效：照�
   for (const extra of [{ parts: [{ type: 'text', text: 'x' }] }, { attachments }, { replyTo: on }, { mentions: [KA] }, { about: null }, { about: { message: on, change: 'pin' } }]) {
     const record = b.sign('text', { text: '回应了 👍', about: change, ...extra });
     assert.deepEqual(feed(state, record), ['accepted']);
-    assert.equal(state.shows(eventHash(record)), false);
   }
   assert.deepEqual([state.readTexts(), state.attached()], [before, []]);
   assert.equal(state.exportEvents({ limit: 100 }).events.length, records.length + 6);
   assert.equal(a.author, KA);
 });
 
-test('群聊：about 是 edit 或别的动作的整条无效，本人改自己的也一样：照样入账转发、占序号，不显示、不推进 head', async t => {
+test('群聊：about 是 edit 或别的动作的整条无效，本人改自己的也一样：照样入账转发，不显示、不推进 head', async t => {
   const { text, change, id, open } = SIDES.群聊(t), target = text('b', 1, '原话'), message = id(target), me = await open();
   await me.put(target);
   const before = await me.read();
   await me.put(change('b', 2, { message, change: 'edit', value: '改后' }), change('b', 3, { message, change: 'edit' }), change('b', 4, { message, change: 'pin' }));
-  assert.deepEqual([await me.read(), await me.read({ limit: 100 }), await me.head()], [before, before, '1']);
+  assert.deepEqual([await me.read(), await me.read({ limit: 100 }), await me.head()], [before, before, before.cursor]);
   assert.deepEqual((await me.exported()).slice(-3).map(({ body }) => body.about.change), ['edit', 'edit', 'pin']);
   await me.put(text('b', 5, '后面的'));
-  assert.deepEqual([(await me.read()).messages.at(-1).text, await me.head()], ['后面的', '5']);
+  assert.deepEqual([(await me.read()).messages.at(-1).text, await me.head()], ['后面的', (await me.read()).cursor]);
 });
 
 test('群聊：签于退群之后的改动不算；拉黑的人的回应、对他的消息的引文与改动都不出，取消拉黑又回来', () => {

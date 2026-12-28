@@ -61,15 +61,47 @@ test('快照带成员加好友状态与收到的申请，整份快照与各动�
   await noSecrets(sent, prepared, approved);
 });
 
+test('提交时核对选中的邀请，不能拿新待办替换消失的旧邀请', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
+  net.befriend(a, b);
+  const { group } = await a.engine.createGroup({ title: '小组' }), view = bridgeOf(b);
+  const { admitHash } = await a.engine.inviteFriend(group, { author: b.root });
+  await until(async () => (await b.engine.listPendingInvites()).length === 1, 'B 收到邀请');
+  const second = await a.engine.inviteFriend(group, { author: b.root });
+  await until(async () => (await b.engine.listPendingInvites()).length === 2, 'B 收到第二封邀请');
+  const pending = async () => (await view.groupSnapshot()).pendingInvites.map(one => one.admitHash);
+  assert.deepEqual(await pending(), [admitHash, second.admitHash]);
+  const payload = { expectedRoot: b.root, group, admitHash: '0'.repeat(64) };
+  await rejects(view.groupAcceptInvite({ payload }, { fromView: true }), 'invalid_state');
+  await rejects(view.groupDeclineInvite({ payload }, { fromView: true }), 'invalid_state');
+  await view.groupDeclineInvite({ payload: { ...payload, admitHash } }, { fromView: true });
+  assert.deepEqual(await pending(), [second.admitHash]);
+  await view.groupAcceptInvite({ payload: { ...payload, admitHash: second.admitHash } }, { fromView: true });
+  assert.ok((await b.engine.getGroup(group)).active);
+});
+
+test('公开取件从签发消息的机器取得原件和预览，无消息时仍能按作者取', async () => {
+  const group = 'grp:' + '1'.repeat(32), fromAuthor = 'ed25519:' + 'ab'.repeat(32);
+  const [file, preview, other] = ['a', 'b', 'c'].map(c => c.repeat(64));
+  const view = createGroupViewBridge({}, {
+    attachedMessages: async () => [{ author: fromAuthor, machine: 'B', attachments: [{ sha256: file, preview: { sha256: preview } }] }],
+    async cacheGroupAttachment({ fromMachine, sha256 }) {
+      if ((fromMachine ?? 'A') !== (sha256 === other ? 'A' : 'B')) throw new Error('not_found');
+      return { sha256, size: 42 };
+    },
+  });
+  for (const sha256 of [file, preview, other]) assert.equal((await view.fetchGroupAttachment({ group, fromAuthor, sha256 })).sha256, sha256);
+});
+
 test('持有机已换身份时拒绝旧身份的同意邀请，并保留原邀请', async t => {
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
   net.befriend(a, b);
   const { group } = await a.engine.createGroup({ title: '小组' });
-  await a.engine.inviteFriend(group, { author: b.root });
+  const { admitHash } = await a.engine.inviteFriend(group, { author: b.root });
   await until(async () => (await b.engine.listPendingInvites()).length === 1, 'B 收到邀请');
   const owner = b.root, view = bridgeOf(b);
   b.rebind();
-  await rejects(view.groupAcceptInvite({ payload: { expectedRoot: owner, group } }, { fromView: true }), 'invalid_state');
+  await rejects(view.groupAcceptInvite({ payload: { expectedRoot: owner, group, admitHash } }, { fromView: true }), 'invalid_state');
   assert.equal((await b.engine.getGroup(group)).size, 0);
   assert.equal((await b.engine.listPendingInvites()).length, 1);
 });

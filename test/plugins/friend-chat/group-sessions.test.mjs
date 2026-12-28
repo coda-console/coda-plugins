@@ -24,19 +24,20 @@ async function trio(t, options = {}) {
 }
 
 test('read 带 sender 与 senderName，已退群成员的历史发言仍显示名字；post 发纯文本，返回的 cursor 与 status.head 一致，群友收得到', async t => {
-  const { a, b, c, group } = await trio(t);
+  const { net, a, b, c, group } = await trio(t);
   const sent = await b.post(keyOf(b, group), { text: '大家好' });
-  assert.equal(sent.message.cursor, '1');
+  assert.match(sent.message.cursor, /^\d{1,16}\/[0-9a-f]{64}$/);
   assert.equal((await sessionOf(b, group)).status.head, sent.message.cursor, '发完立即推进 head，宿主据此不给自己的发言推送');
   await until(has(a, group, '大家好'), 'A 收到');
   await until(has(c, group, '大家好'), 'C 收到');
   const [message] = (await a.read(keyOf(a, group))).messages;
-  assert.deepEqual(message, { id: sent.message.id, cursor: '1', sender: b.root, senderName: titleOf(b.root), text: '大家好', parts: [{ type: 'text', text: '大家好' }], createdAt: message.createdAt });
-  await until(async () => (await sessionOf(a, group)).status.head === '1', 'A 的 head 推进');
+  assert.deepEqual(message, { id: sent.message.id, cursor: sent.message.cursor, sender: b.root, senderName: titleOf(b.root), text: '大家好', parts: [{ type: 'text', text: '大家好' }], createdAt: message.createdAt });
+  await until(async () => (await sessionOf(a, group)).status.head === sent.message.cursor, 'A 的 head 推进');
 
+  net.clock.pass(10);
   const reply = await c.post(keyOf(c, group), { text: '收到' });
   await until(has(a, group, '收到'), 'A 收到回复');
-  assert.equal(reply.message.cursor, '2');
+  assert.equal((await a.read(keyOf(a, group))).cursor, reply.message.cursor);
   await c.engine.leaveGroup(group);
   await until(async () => (await sessionOf(a, group)).status.participants.length === 2, 'A 看到 C 退群');
   const after = (await a.read(keyOf(a, group))).messages.at(-1);
@@ -45,7 +46,7 @@ test('read 带 sender 与 senderName，已退群成员的历史发言仍显示�
 
 test('退群后：有历史的群会话转 unreachable 仍可读、不能发；没有历史的群会话撤下', async t => {
   const { a, c, group } = await trio(t);
-  await c.post(keyOf(c, group), { text: '我先说一句' });
+  const sent = await c.post(keyOf(c, group), { text: '我先说一句' });
   await until(has(a, group, '我先说一句'), 'A 收到');
   const { group: empty } = await a.engine.createGroup({ title: '空群' });
   await invite(a, c, empty);
@@ -57,11 +58,11 @@ test('退群后：有历史的群会话转 unreachable 仍可读、不能发；�
   await until(async () => (await sessionOf(c, group)).status.state === 'unreachable', '有历史的群转 unreachable');
   const left = await sessionOf(c, group);
   assert.match(left.status.reason, /不在这个群/);
-  assert.equal(left.status.head, '1');
+  assert.equal(left.status.head, sent.message.cursor);
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
   await rejects(c.post(keyOf(c, group), { text: '走了还说' }), 'invalid_state');
   assert.deepEqual(await texts(c, keyOf(c, group)), ['我先说一句']);
-  assert.equal((await sessionOf(c, group)).status.head, '1', '拒发不改 head');
+  assert.equal((await sessionOf(c, group)).status.head, sent.message.cursor, '拒发不改 head');
 });
 
 test('重启重放后会话记录一模一样（head 不变，不会二次提醒）', async t => {
@@ -69,8 +70,8 @@ test('重启重放后会话记录一模一样（head 不变，不会二次提醒
   await b.post(keyOf(b, group), { text: '一' });
   await until(has(a, group, '一'), 'A 收到第一条');
   const firstRead = await a.read(keyOf(a, group));
-  await b.post(keyOf(b, group), { text: '二' });
-  await until(async () => (await sessionOf(a, group)).status.head === '2', 'A 收到两条');
+  const second = await b.post(keyOf(b, group), { text: '二' });
+  await until(async () => (await sessionOf(a, group)).status.head === second.message.cursor, 'A 收到两条');
   const before = await sessionOf(a, group);
   await a.stop();
   await a.start();
@@ -81,44 +82,48 @@ test('重启重放后会话记录一模一样（head 不变，不会二次提醒
   assert.deepEqual(await texts(a, keyOf(a, group), { after: firstRead.messages[0].cursor }), ['二']);
 });
 
-test('拉黑成员：head 只增不减（拉黑最新发言者前后、重启后都不变），被拉黑者的新消息不推进，其他人的新消息照常推进；read 隐藏并跨空洞翻页', async t => {
+test('拉黑成员：head 跟随最后可见消息，被拉黑者的新消息不推进，其他人的新消息照常推进；read 隐藏并跨空洞翻页', async t => {
   const { net, a, b, c, group } = await trio(t);
   net.befriend(b, c);
   const key = keyOf(a, group), headOf = async () => (await sessionOf(a, group)).status.head;
   // A 磁盘上的全部文本（不看拉黑），用来等被隐藏的消息到达。
   const stored = async () => (await createGroupStore(a.dir, a.root).readTexts(group, { limit: 100 })).messages.map(message => message.text);
-  await c.post(keyOf(c, group), { text: 'c1' });
+  const first = (await c.post(keyOf(c, group), { text: 'c1' })).message.cursor;
   await until(has(a, group, 'c1'), 'A 收到 c1');
+  await until(has(b, group, 'c1'), 'B 收到 c1');
+  net.clock.pass(10);
   await b.post(keyOf(b, group), { text: 'b1' });
   await until(has(a, group, 'b1'), 'A 收到 b1');
-  await b.post(keyOf(b, group), { text: 'b2' });
-  await until(async () => (await headOf()) === '3', 'A 的 head 到 3');
+  const hidden = (await b.post(keyOf(b, group), { text: 'b2' })).message.cursor;
+  await until(async () => (await headOf()) === hidden, 'A 收到 b2');
 
   await a.engine.blockAuthor(b.root);
   await a.service.settled();
-  assert.equal(await headOf(), '3', '拉黑最新发言者，head 不退');
+  assert.equal(await headOf(), first, '拉黑后露出 c1');
   assert.deepEqual(await texts(a, key), ['c1']);
   await a.stop();
   await a.start();
   await a.service.settled();
-  assert.equal(await headOf(), '3', '重启后 head 不变');
+  assert.equal(await headOf(), first, '重启后 head 不变');
 
+  net.clock.pass(10);
   await b.post(keyOf(b, group), { text: 'b3' });
   await until(async () => (await stored()).includes('b3'), 'b3 经 C 到了 A（被拉黑者的消息照收不显示）');
   await a.service.settled();
-  assert.equal(await headOf(), '3', '被拉黑者的新消息不推进 head');
-  await c.post(keyOf(c, group), { text: 'c2' });
-  await until(async () => (await headOf()) === '5', '未拉黑者的新消息照常推进');
-  const page = await a.read(key, { after: '1', limit: 1 });
-  assert.deepEqual([page.messages.map(message => message.text), page.cursor, page.more], [['c2'], '5', false], '跨过被隐藏的 b1、b2、b3');
+  assert.equal(await headOf(), first, '被拉黑者的新消息不推进 head');
+  net.clock.pass(10);
+  const last = (await c.post(keyOf(c, group), { text: 'c2' })).message.cursor;
+  await until(async () => (await headOf()) === last, '未拉黑者的新消息照常推进');
+  const page = await a.read(key, { after: first, limit: 1 });
+  assert.deepEqual([page.messages.map(message => message.text), page.cursor, page.more], [['c2'], last, false], '跨过被隐藏的 b1、b2、b3');
   assert.deepEqual(await texts(a, key), ['c1', 'c2']);
 
   await a.engine.unblockAuthor(b.root);
   await until(async () => (await texts(a, key)).length === 5, '取消拉黑后历史恢复');
-  assert.equal(await headOf(), '5');
+  assert.equal(await headOf(), last);
 });
 
-test('迟到消息按签名时间顺序补齐，仍推进未读位置', async t => {
+test('旧消息补回原位，不改变末条游标', async t => {
   const { net, a, b, group } = await trio(t);
   const key = keyOf(a, group);
   const termHash = (await createGroupStore(b.dir, b.root).term(group, b.root)).hash;
@@ -126,17 +131,19 @@ test('迟到消息按签名时间顺序补齐，仍推进未读位置', async t 
   const early = await signGroupEvent(b, { group, type: 'text', termHash, text: '先签' }, at + 1);
   const later = await signGroupEvent(b, { group, type: 'text', termHash, text: '后签' }, at + 2);
   await net.clock.advance(60 * 60_000);
-  await a.post(key, { text: '一小时后' });
+  const last = (await a.post(key, { text: '一小时后' })).message.cursor;
   const response = await pushGroupEvents(b, a, group, [later, early]);
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).results, ['accepted', 'accepted']);
-  await until(async () => (await sessionOf(a, group)).status.head === '3', '迟到消息仍算未读');
-  assert.deepEqual(await texts(a, key, { after: '1' }), ['先签', '后签']);
+  await a.service.settled();
+  assert.deepEqual(await texts(a, key), ['先签', '后签', '一小时后']);
+  assert.deepEqual(await texts(a, key, { after: last }), []);
+  assert.equal((await sessionOf(a, group)).status.head, last);
 });
 
 test('个人证书过期：会话转 unreachable，历史照常可读，post 拒绝且不改 head', async t => {
   const { net, a, b, group } = await trio(t, { B: { certHours: 1 } });
-  await b.post(keyOf(b, group), { text: '过期前' });
+  const sent = await b.post(keyOf(b, group), { text: '过期前' });
   await until(has(a, group, '过期前'), 'A 收到');
   await net.clock.advance(2 * HOUR);
   await until(async () => (await sessionOf(b, group)).status.state === 'unreachable', 'B 的群会话转 unreachable');
@@ -144,5 +151,5 @@ test('个人证书过期：会话转 unreachable，历史照常可读，post 拒
   assert.deepEqual(await texts(b, keyOf(b, group)), ['过期前']);
   await rejects(b.post(keyOf(b, group), { text: '过期后' }), 'invalid_state');
   assert.deepEqual(await b.texts(group), ['过期前']);
-  assert.equal((await sessionOf(b, group)).status.head, '1');
+  assert.equal((await sessionOf(b, group)).status.head, sent.message.cursor);
 });

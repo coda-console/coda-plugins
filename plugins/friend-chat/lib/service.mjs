@@ -442,7 +442,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     // 撤回了的与改动那一行只有文字，别的都给片段。
     const partsOf = ({ text, parts, about, recalled }, attachments) => about || recalled ? {}
       : { parts: attachments ? attachmentParts(parts, attachments, pointerIn(root, group)) : groupParts(text, parts) };
-    const messages = page.messages.map(({ attachments, late, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
+    const messages = page.messages.map(({ attachments, ...message }) => ({ ...present(message, input.accept, titles), senderName: titles.get(message.sender), ...partsOf(message, attachments) }));
     // 字节预算按最终返回的消息算（senderName 与 parts 让每条更大）：放不下就从远离读取方向的一头少给，至少一条，`more` 置真。
     const kept = fitting(messages, input.after === undefined);
     if (kept === messages.length) return { ...page, messages };
@@ -483,7 +483,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
-    // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回的 cursor 就是当时发布的 head。
+    // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回所签消息自己的 cursor。
     return inOrder(group, async () => {
       const { sent: already, author } = await groups.checkInteraction(group, input);
       if (already) return { message: already };

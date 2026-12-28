@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, mock, test } from 'node:test';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
-import { GROUP, KA, KB, KX, MA, MB, MX, NONCE, T0, chain } from './group-fixtures.mjs';
+import { GROUP, KA, KB, KX, MA, MB, MX, T0, chain } from './group-fixtures.mjs';
 
 const SELF = KA, A1 = { author: KA, machine: MA };
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -24,9 +24,9 @@ const snapshot = async store => ({
   exported: await store.exportEvents(GROUP, { limit: 100 }), head: await store.head(GROUP), meta: await store.meta(GROUP),
 });
 
-test('重启恢复：重放 events.ndjson 与 state.json 后 localSeq、成员、群名、邻居、同步页完全一致', async () => {
+test('重启恢复：重放 events.ndjson 与 state.json 后消息游标、成员、群名、邻居、同步页完全一致', async () => {
   const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, b, c, admitD } = chain();
-  // 乱序喂入：入账顺序（logSeq / localSeq）由级联决定，重启后必须一模一样。
+  // 乱序喂入：入账顺序（logSeq）由级联决定，重启后必须一模一样。
   await store.ingest(GROUP, items(records.toReversed()));
   await store.ingest(GROUP, items([b.neighbors([A1]), c.sign('profile', { title: '新名' }), c.sign('text', { text: 'c2' })]));
   await store.setMeta(GROUP, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } } });
@@ -36,9 +36,9 @@ test('重启恢复：重放 events.ndjson 与 state.json 后 localSeq、成员�
   assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
   const reopened = createGroupStore(stateDir, SELF);
   assert.deepEqual(await snapshot(reopened), before);
-  // 重启后接着收：localSeq 接着涨，已有的不重复。
+  // 重启后接着收：消息按签名排序，已有的不重复。
   assert.deepEqual((await reopened.ingest(GROUP, items([records[0], c.sign('text', { text: 'c3' })]))).map(r => r.status), ['duplicate', 'accepted']);
-  assert.deepEqual((await reopened.readTexts(GROUP, { limit: 1 })).messages.map(m => [m.text, m.cursor]), [['c3', '6']]);
+  assert.deepEqual((await reopened.readTexts(GROUP, { limit: 1 })).messages.map(m => [m.text, m.cursor]), [['c3', await reopened.head(GROUP)]]);
   assert.deepEqual([await reopened.term(GROUP, c.author), await reopened.has(GROUP, eventHash(admitD))], [{ hash: c.term }, true]);
 });
 
@@ -60,7 +60,7 @@ test('落盘失败：日志已追加但 state.json 写不进，日志截回这�
   const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, a } = chain();
   await store.ingest(GROUP, items(records));
   const path = join(groupDir(stateDir), 'events.ndjson'), statePath = join(groupDir(stateDir), 'state.json'), before = await readFile(path);
-  await rm(statePath);
+  await rm(statePath, { force: true });
   await mkdir(join(statePath, 'blocker'), { recursive: true });
   const batch = [a.sign('text', { text: '这批' }), a.sign('text', { text: '都不留' }), a.neighbors([{ author: KB, machine: MB }])];
   await assert.rejects(store.ingest(GROUP, items(batch)));
@@ -92,23 +92,17 @@ test('落盘失败：追加写到一半出错，日志截回这批之前，重�
   for (const one of [store, createGroupStore(stateDir, SELF)]) assert.equal((await one.info(GROUP)).size, records.length);
 });
 
-test('新事件超前超过五分钟就拒收，时钟调慢后仍能重放已入账的原件', async () => {
+test('接收时间只在本机日志留底，重启后仍能发现群并原样导出', async () => {
   const stateDir = await fresh(), store = createGroupStore(stateDir, SELF, { now: () => T0 }), { records, a } = chain();
-  const minute = 60_000;
-  const futureCreate = a.draft('create', { nonce: NONCE, title: '将来的群' }, { at: T0 + 5 * minute + 1 });
-  assert.deepEqual(await store.ingest(GROUP, items([futureCreate])), [{ status: 'rejected', reason: '签名时间超前本机 6 分钟' }]);
-  await assert.rejects(stat(groupDir(stateDir)), { code: 'ENOENT' });
-
-  const boundary = a.draft('text', { text: '恰好快五分钟' }, { at: T0 + 5 * minute });
-  const futureNeighbors = a.neighbors([{ author: KB, machine: MB }], { at: T0 + 6 * minute + 1 });
-  await store.ingest(GROUP, items(records));
-  assert.deepEqual(await store.ingest(GROUP, items([futureNeighbors, boundary])), [
-    { status: 'rejected', reason: '签名时间超前本机 7 分钟' }, { status: 'accepted' },
-  ]);
-  const saved = await snapshot(store);
-  assert.equal(saved.exported.events.some(record => record.id === futureCreate.id), false);
-  assert.deepEqual(saved.info.neighbors, []);
-  assert.deepEqual(await snapshot(createGroupStore(stateDir, SELF, { now: () => T0 - 10 * minute })), saved);
+  const future = a.draft('text', { text: '以后' }, { at: T0 + 600_000 });
+  await store.ingest(GROUP, items([...records, future]));
+  const path = join(groupDir(stateDir), 'events.ndjson'), lines = (await readFile(path, 'utf8')).trim().split('\n');
+  assert.deepEqual(JSON.parse(lines.at(-1)), { receivedAt: T0, record: future });
+  await rm(join(groupDir(stateDir), 'state.json'), { force: true });
+  const reopened = createGroupStore(stateDir, SELF);
+  assert.deepEqual(await reopened.groups(), [GROUP]);
+  assert.deepEqual((await reopened.exportEvents(GROUP)).events, [...records, future]);
+  assert.deepEqual(await snapshot(reopened), await snapshot(store));
 });
 
 test('申请结案后重启：清掉中断写入的私钥副本，旧申请不能把私钥写回', async () => {
@@ -135,7 +129,7 @@ test('重放遇到完整的损坏行必须报错，保留后面的历史供恢�
   const stateDir = await fresh(), { records } = chain();
   await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
   const path = join(groupDir(stateDir), 'events.ndjson'), lines = (await readFile(path, 'utf8')).split('\n');
-  for (const broken of ['{oops', JSON.stringify({ ...records[0], body: { ...records[0].body, title: '篡改' } })]) {
+  for (const broken of ['{oops', JSON.stringify(records[0]), JSON.stringify({ receivedAt: T0 }), JSON.stringify({ receivedAt: -1, record: records[0] }), JSON.stringify({ receivedAt: T0, record: { ...records[0], body: { ...records[0].body, title: '篡改' } } })]) {
     const damaged = lines.toSpliced(1, 0, broken).join('\n');
     await fsp.writeFile(path, damaged);
     await assert.rejects(createGroupStore(stateDir, SELF).info(GROUP), /第 2 行损坏/);

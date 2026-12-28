@@ -53,10 +53,10 @@ for (const kind of KINDS) {
       for (const accept of [undefined, ALL, ['reference'], ['reference', 'attachments', 'interactions']]) {
         const whole = await page(node, { limit: 100, accept }), back = [], on = [];
         for (let before; ;) { const one = await page(node, { limit: 3, accept, before }); back.unshift(...one.messages); if (!one.more) break; before = one.messages[0].cursor; }
-        for (let after = '0'; ;) { const one = await page(node, { limit: 3, accept, ...(after === '0' ? { after: '1' } : { after }) }); on.push(...one.messages); if (!one.more) break; after = one.cursor; }
+        for (let after = whole.messages[0].cursor; ;) { const one = await page(node, { limit: 3, accept, after }); on.push(...one.messages); if (!one.more) break; after = one.cursor; }
         assert.deepEqual(back, whole.messages);
         assert.deepEqual(on, whole.messages.slice(1));
-        assert.ok(!JSON.stringify([whole, back, on]).includes('1234'), '撤回的内容读不到');
+        assert.ok(!JSON.stringify([whole, back, on]).includes('密码是 1234'), '撤回的内容读不到');
         if (!accept?.includes('interactions')) assert.equal(pointProblem(SESSION_PROTOCOL.operations.read.result, whole, '结果'), null, '合旧版协议');
       }
     }

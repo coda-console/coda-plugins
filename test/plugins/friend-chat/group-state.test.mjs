@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
-import { LATE_MS, MAX_NODES, MAX_PENDING, createGroupState } from '../../../plugins/friend-chat/lib/group-state.mjs';
+import { MAX_NODES, MAX_PENDING, createGroupState } from '../../../plugins/friend-chat/lib/group-state.mjs';
 import { GROUP, KA, KB, KC, KD, KX, MA, MB, MB2, MC, MX, NONCE, T0, actor, chain, feed, key } from './group-fixtures.mjs';
 
 const fresh = () => createGroupState(GROUP);
@@ -14,7 +14,7 @@ function withB() {
   feed(state, create, admit, b.sign('join', { admitHash: eventHash(admit) }));
   return { state, a, b };
 }
-const outcome = state => ({ members: membersOf(state), title: state.title(), texts: state.readTexts({ limit: 100 }).messages.map(m => m.id).sort(), pending: state.pendingCount() });
+const outcome = state => ({ members: membersOf(state), title: state.title(), texts: state.readTexts({ limit: 100 }).messages, pending: state.pendingCount() });
 // 固定种子的洗牌，失败了能重现。
 function shuffler(seed) {
   let seedState = seed;
@@ -58,10 +58,38 @@ test('乱序收敛：同一批事件任意顺序到达，名单、群名与可�
   }
 });
 
-test('迟到：签名时间比已见最新的早 5 分钟以上才标', () => {
-  const { state, a } = withB();
-  feed(state, a.draft('text', { text: '新' }, { at: T0 + 80_000_000 }), a.draft('text', { text: '刚好' }, { at: T0 + 80_000_000 - LATE_MS }), a.draft('text', { text: '迟到' }, { at: T0 + 80_000_000 - LATE_MS - 1 }));
-  assert.deepEqual(state.readTexts().messages.map(one => [one.text, one.late ?? false]), [['新', false], ['刚好', false], ['迟到', true]]);
+test('消息按签名时间和哈希翻页，锚点隐藏后仍可双向读，节点同步仍按追加顺序', () => {
+  const { state, a, b } = withB(), at = T0 + 500;
+  const pair = ['甲', '乙'].map(text => a.draft('text', { text }, { at })).sort((x, y) => eventHash(x).localeCompare(eventHash(y)));
+  const middle = b.draft('text', { text: '隐藏' }, { at: at + 1 }), end = a.draft('text', { text: '末尾', call: 'post' }, { at: at + 2 });
+  const cursor = record => `${record.version}/${eventHash(record)}`;
+  feed(state, end, middle);
+  const after = state.exportEvents().nextCursor;
+  feed(state, ...pair.toReversed());
+  assert.deepEqual(state.exportEvents({ after }).events, pair.toReversed());
+  assert.deepEqual(state.readTexts().messages.map(m => m.cursor), [...pair, middle, end].map(cursor));
+  assert.equal(state.posted(KA, 'post').cursor, cursor(end));
+  const blocked = new Set([KB]), page = state.readTexts({ before: cursor(middle), limit: 1, blocked });
+  assert.deepEqual([page.cursor, page.more], [cursor(pair[1]), true]);
+  assert.deepEqual(texts(state, { after: cursor(middle), blocked }), ['末尾']);
+  assert.deepEqual(texts(state, { after: cursor(pair[0]), limit: 1 }), [pair[1].body.text]);
+  assert.equal(state.head({ blocked: new Set([KA, KB]) }), null);
+  assert.throws(() => state.readTexts({ before: '1' }), { code: 'invalid_input' });
+});
+
+test('同一组撤回与回应任意先后入账，读出的每一行和重复撤回回执一致', () => {
+  const { records, a, b, c } = chain(), target = records.find(one => one.body.type === 'text');
+  const message = `${target.author}/${eventHash(target)}`, reaction = value => ({ text: '回应', about: { message, change: 'reaction', value } });
+  const events = [...records, b.sign('text', reaction('👍')), c.sign('text', reaction('❤️')), c.sign('text', reaction('👍'))];
+  const recall = { message, change: 'recall' }, first = a.sign('text', { text: '撤回', about: recall }), second = a.sign('text', { text: '撤回', about: recall });
+  const x = fresh(), y = fresh();
+  feed(x, ...events);
+  feed(y, ...events.toReversed());
+  assert.deepEqual(x.readTexts(), y.readTexts());
+  feed(x, first, second);
+  feed(y, second, first);
+  assert.deepEqual(x.readTexts(), y.readTexts());
+  assert.equal(y.check(KA, { about: recall }).sent.cursor, `${first.version}/${eventHash(first)}`);
 });
 
 test('neighbors：一个人至多留 MAX_NODES 台，挤掉最久没更新的', () => {
@@ -178,8 +206,9 @@ for (const [rule, blockedKey] of [['个人', KB], ['机器', MB]]) {
       admit, c.sign('join', { admitHash: eventHash(admit) }), b.sign('text', { text: '隐藏二' }),
       c.sign('text', { text: '可见' }), b.sign('text', { text: '隐藏三' }));
     const blocked = new Set([blockedKey]);
-    const { messages, more } = state.readTexts({ after: '1', limit: 1, blocked });
-    assert.deepEqual([messages.map(one => [one.text, one.cursor]), more], [[['可见', '4']], false]);
+    const [first, last] = state.readTexts({ blocked }).messages;
+    const { messages, more } = state.readTexts({ after: first.cursor, limit: 1, blocked });
+    assert.deepEqual([messages.map(one => [one.text, one.cursor]), more], [[['可见', last.cursor]], false]);
 
     const peer = fresh();
     let after;
