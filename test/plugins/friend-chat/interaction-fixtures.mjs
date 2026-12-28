@@ -12,18 +12,26 @@ export async function talk(t, kind, options = {}) {
   let group = null;
   if (kind === '群聊') { ({ group } = await a.engine.createGroup({ title: '群' })); await invite(a, b, group); }
   await Promise.all([a, b].map(async node => { await node.settled(); await node.service.settled(); }));
-  return { net, a, b, group, ...over(group, [a, b]) };
+  return { net, a, b, group, ...over(group, [a, b], net.clock) };
 }
 
 /** 一段对话的读写：`group` 为 null 是两端之间的单聊。 */
-export function over(group, nodes) {
+export function over(group, nodes, clock) {
   const key = node => `${node.root}:${group ?? nodes.find(one => one !== node).root}`;
   const page = (node, input = {}) => node.handlers.get('read')(input, { record: { key: key(node) } });
   const read = async (node, accept = ALL) => (await page(node, { limit: 100, ...(accept ? { accept } : {}) })).messages;
-  const post = async (node, input, options) => (await node.post(key(node), input, options)).message;
+  let speaker = null;
+  const post = async (node, input, options) => {
+    if (speaker && speaker !== node) clock?.pass(10);
+    speaker = node;
+    return (await node.post(key(node), input, options)).message;
+  };
   const head = async node => (await node.sessions())[key(node)]?.status.head;
   /** 等 `node` 读得到消息 `id`、会话 head 也推进到它。 */
-  const seen = (node, { id }) => until(async () => Number(byId(await read(node), { id })?.cursor) <= Number(await head(node)), `${node.name} 读到 ${id}`);
+  const seen = (node, { id }) => until(async () => {
+    const messages = await read(node);
+    return Boolean(byId(messages, { id })) && messages.at(-1).cursor === await head(node);
+  }, `${node.name} 读到 ${id}`);
   /** `node` 发一条，等 `others` 都读到。 */
   const say = async (node, input, ...others) => {
     const sent = await post(node, typeof input === 'string' ? { text: input } : input);

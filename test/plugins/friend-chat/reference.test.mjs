@@ -169,7 +169,7 @@ test('群：带 target 的引用发送被拒；只当提到的引用群友收得
   ];
   for (const [body, pieces] of forged) await a.engine.sendText(group, body, pieces);
   await until(async () => (await b.texts(group)).length === 6, 'B 收到');
-  assert.deepEqual(shown(await b.read(key(b), { after: '1', ...ACCEPT })), [
+  assert.deepEqual(shown(await b.read(key(b), { after: plain.cursor, ...ACCEPT })), [
     [WRITTEN, [text('给你用 '), BROWSER]],
     [WRITTEN, [text(WRITTEN)]],
     [WRITTEN, [text('给你用 '), BROWSER]],

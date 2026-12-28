@@ -1,15 +1,16 @@
 // 无群主群组的同步引擎：本机持有一条 friend-chat/group-sync@1 记录（key `local`），在它上面对相邻的直连好友开三条窄流，
 // 并经好友通道拨对端的同三条流，把群事件在相邻活跃成员之间逐跳传开（半双工：POST 发完整请求体再读回答，GET 长读 ndjson）：
-// - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`；宿主逐条验签、沙箱状态机验收整条资格链，确认是这位好友
-//   发给本人本机的有效 admit 后只记为待处理邀请：不签 join、不开放该群同步、不公布邻居、不转发；
+// - `POST invite`：直连好友投递首跳邀请 `{ group, events, admitHash }`；宿主逐条验签、沙箱状态机验收邀请人的入群证明，确认是这位好友
+//   发给本人的有效 admit 后只记为待处理邀请：不签 join、不开放该群同步、不公布邻居、不转发；
 // - `POST sync`：`pull` 按游标分页补齐（双方都须是活跃成员），`push` 推送事件；来访者还不是成员时只收它推来的资格事件（夹带正文即 403），
-//   在本机状态的隔离副本上推演能让它本人这台机器入群，才写入激活它所需的最小资格链，否则 403、一条不写；
+//   在本机状态的隔离副本上推演能让来访者本人在籍，才写入证明它所需的最小资格事件，否则 403、一条不写；
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
-// 出站：对每个本人在籍的群、每个能搬运的直连好友（同为活跃成员），先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，
-// 断了退避重连；本机签的新事件另向已连上的群友 push。退群时记下同群的直连好友（state.json 的 pendingLeavePeers），在后台把本人
+// 群籍按人算：同一个人的任一台机器都能签发、收发，好友的每台机器各连一条。
+// 出站：对每个本人在籍的群、每台能搬运的直连好友机器（那个人也在籍），先按 state.json 的 peerCursors 分页 pull，再挂 events 长读，
+// 断了退避重连；本机签的新事件另向已连上的群友 push。本人各台机器之间经搬运记录补齐（group-carry.mjs），在另一台退了群，这台随之收尾。退群时记下同群的直连好友（state.json 的 pendingLeavePeers），在后台把本人
 // leave 补投给还没确认收到的，送不到 60 秒后或 Accord 变化、重启时再试。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 寻址：同步记录的 ID 由宿主派生，好友猜不到；启动后用机器钥匙向好友目录发公开名片 friend-chat/group-endpoint（id `local`，
-// body `{ v: 1, syncRecordId }`，个人证书过期照常同步、受全局拉黑拦截），拨好友前按它的机器钥匙读名片拿到记录 ID，Accord 变了再补拨。
+// body `{ v: 1, syncRecordId, groups: 2 }`，groups 是群事件格式的版本，没有它或更低的是旧版插件，不与它同步、不投邀请，页面提示对方升级；个人证书过期照常同步、受全局拉黑拦截），拨好友前按它的机器钥匙读名片拿到记录 ID，Accord 变了再补拨。
 // 群内免扫码加好友（异步，经群日志逐跳转交，中继看不到明文）：邻居快照带本机长期收件公钥；C 把签好的 friend-invite-request 原件
 // 封给 A 的收件公钥发成 friend-request 事件，A 审批后把页面封好的 EnvelopeV1 发成 friend-invite 事件，C 用一次性私钥解开后
 // 在后台 accept + handshake 接成直连好友，互认后才销毁私钥。申请状态与私钥只在 0600 的私密状态里（见 group-store.mjs）。
@@ -19,11 +20,13 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createAttachments } from './attachments.mjs';
-import { ACCORD, accordClient, accordView, activeDirectFriend, carriers, directPeers, knownDirectFriend, visitor } from './group-accord.mjs';
-import { GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, isGroupId, originalOf, qualification, signerOf } from './group-events.mjs';
+import { ACCORD, accordClient, accordView, activeDirectFriend, carriers, directPeers, invitees, knownDirectFriend, visitor } from './group-accord.mjs';
+import { createCarry } from './group-carry.mjs';
+import { EVENT_VERSION, GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, compareOrder, deriveGroupId, eventHash, eventId, groupEventProblem, isGroupId, neighborsId, nodeKey, originalOf, qualification, signerOf } from './group-events.mjs';
+import { createPresence } from './group-presence.mjs';
 import { CLOCK_SKEW_MS, REQUEST_KIND, REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, generateX25519KeyPair, openFriendInviteEnvelope, openFriendRequest, sealFriendRequest,
   validateFriendInviteRequestRecord } from './group-seal.mjs';
-import { createGroupState } from './group-state.mjs';
+import { createGroupState, messageCursor } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
 import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
 import { createGroupTunnels } from './group-tunnel.mjs';
@@ -37,10 +40,13 @@ const MACHINE = 'coda/machine@1';
 // 本机那条同步记录的 key，也是名片的记录 ID。
 export const SYNC_KEY = 'local';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, NO_ENDPOINT = 'no_endpoint';
+const OUTDATED = '对方的「好友对话」版本较旧，不支持现在的群聊，请让对方把插件升级到 0.12.0 或更新';
 const MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
 // 长读一帧至多 PAGE 条事件，每条正文至多 group-events.mjs 的 MAX_BODY_BYTES，读帧的行上限按它放宽。
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024, MAX_FRAME_BYTES = 8 * 1024 * 1024, MAX_EVENTS = 1000, PAGE = 100, MAX_INVITES = 16;
-const HEARTBEAT = 30_000, RETRY_FIRST = 1000, RETRY_MAX = 60_000, LEAVE_NOTICE = 5000;
+// 本人的搬运记录隔多久整份核对一遍。
+const FULL_SCAN = 600_000;
+const HEARTBEAT = 30_000, RETRY_FIRST = 1000, RETRY_MAX = 60_000, LEAVE_NOTICE = 5000, INVITE_TIMEOUT = 30_000;
 // 对端确定性拒收（请求本身不对、无权、冲突等），重投也一样，不再重试；408、429 是暂时的。
 const refused = status => status >= 400 && status < 500 && status !== 408 && status !== 429;
 // 加好友：申请有效期比 24 小时上限留 30 秒余量；还没结案的出站、入站申请状态；C 端接入通道用的 linkId 由对方个人公钥确定性派生。
@@ -58,7 +64,7 @@ export const linkIdOf = author => `fc-${createHash('sha256').update(author).dige
 
 const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const refuse = (status, message) => json(status, { error: message });
-const isMember = (info, author, machine) => info.members.some(one => one.author === author && one.machine === machine);
+const isMember = (info, author) => info.members.some(one => one.author === author);
 
 // 请求体整个读完再解析 JSON；超过上限或不是 JSON 给 null。
 async function readJson(request) {
@@ -82,11 +88,18 @@ async function readJson(request) {
 export async function startGroupEngine(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout, heartbeatMs = HEARTBEAT } = {}) {
   const accord = accordClient(coda), stateDir = coda.plugin.state;
   const known = new Set(), links = new Map(), subscribers = new Set(), listeners = new Set(), locks = new Map();
-  // 本机签出、还没交到受邀人手里的 admit：哈希 → { group, invitee, machine, seq }；unsigned：签不出邻居快照时记下那份名单，Accord 变了再试。
-  const undelivered = new Map(), delivering = new Set(), unsigned = new Map(), background = new Set();
+  // 本机签出、还没交到受邀人手里的 admit：哈希 → { group, invitee }；unsigned：签不出邻居快照时记下那份名单，Accord 变了再试。
+  // concludedInvites：本次绑定期间已送达或确定被拒收的邀请，不再从日志找回。
+  const undelivered = new Map(), delivering = new Set(), concludedInvites = new Set(), unsigned = new Map(), background = new Set();
   // endpoints：好友机器钥匙 → 它的同步记录 ID（读名片得来，Accord 变了清空）；inflight：不挂在常规同步上的出站 POST；leaving：在投的退群通知。
+  // carry：本人各台之间的搬运；scan：Accord 变了，搬运记录要重读一遍。
+  const carry = createCarry(coda);
+  // fullAt：到这时刻再整份读一遍（0 为马上），平时只读新的。
+  let scan = true, fullAt = 0, fullTimer = null;
+  // outdated：名片写明还是旧版插件的好友机器。
+  const outdated = new Set();
   const endpoints = new Map(), inflight = new Set(), leaving = new Set();
-  let view = accordView(null), root = null, store = null, stopped = false, adopting = Promise.resolve(), reconciling = null, again = false, retryTimer = null;
+  let view = accordView(null), root = null, store = null, stopped = false, adopting = Promise.resolve(), reconciling = null, again = false, retryTimer = null, lastStamp = 0;
   let syncRecordId = null, announced = false, announceTimer = null, announceAttempts = 0;
   // 加好友：inbox 是本机收件公钥；seenFriend 是已处理完（收下或忽略）的加好友事件哈希；upgrading 是在后台接入互认的出站申请，retryAt 是它们失败后的下次重试时刻。
   // expiryTimer：到最近一条未结申请的到期时刻再对齐一遍，静默的群里过期申请也按时结案、销毁私钥。
@@ -111,18 +124,22 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const self = () => view.selfMachine;
   const blockedPeer = peer => view.blocked.has(peer.author) || view.blocked.has(peer.machine);
   // 邻居快照按作者与签名机器两头认拉黑。
-  const visibleNeighbors = info => Object.fromEntries(Object.entries(info.neighbors)
-    .filter(([author, record]) => !view.blocked.has(author) && !view.blocked.has(signerOf(record))));
+  const visibleNeighbors = info => info.neighbors.filter(record => !view.blocked.has(record.author) && !view.blocked.has(signerOf(record)));
+  // 这个人各台机器里最新的、带收件公钥的那份快照：`{ machine, inboxPublicKey, machineId }`，没有为 null。
+  const inboxOf = (info, author) => {
+    const best = visibleNeighbors(info).filter(record => record.author === author && record.body.inboxPublicKey)
+      .reduce((a, b) => (a && compareOrder([a.version, signerOf(a)], [b.version, signerOf(b)]) > 0 ? a : b), null);
+    return best && { machine: signerOf(best), inboxPublicKey: best.body.inboxPublicKey };
+  };
   function requireStore() {
     if (!store) throw fail('invalid_state', '本机还没有绑定个人身份');
     return store;
   }
-  // 群的路由视图（group-routing.mjs 的 buildGroupGraph 入参）：活跃成员连同各自当前任期、邻居快照与本机 Accord 的好友、拉黑；没绑个人身份给 null。
+  // 群的路由视图（group-routing.mjs 的 buildGroupGraph 入参）：在籍的人、他们各台机器的邻居快照与本机 Accord 的好友、拉黑；没绑个人身份给 null。
   async function routingView(group) {
     if (!store) return null;
-    const from = store, info = await from.info(group), members = [];
-    for (const member of info.members) members.push({ ...member, active: true, termHash: (await from.term(group, member.author))?.hash ?? null });
-    return { selfAuthor: root, selfMachine: self(), friends: view.friends, blocked: view.blocked, groupState: { members, neighbors: info.neighbors } };
+    const selfAuthor = root, { members, neighbors } = await store.info(group);
+    return { selfAuthor, selfMachine: self(), friends: view.friends, blocked: view.blocked, groupState: { members, neighbors } };
   }
 
   // 同一个群的本机签发与游标落盘一个接一个。
@@ -183,9 +200,15 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
 
   // ---- 签发 ------------------------------------------------------------------------------------------------------------
-  async function signed(kind, id, body) {
+  async function signed(kind, id, body, version) {
     if (!root) throw fail('invalid_state', '本机还没有绑定个人身份');
-    return accord.sign(root, kind, id, body);
+    return accord.sign(root, kind, id, body, version);
+  }
+  // 只按本机时钟与本机上次签发单调递增，限制在本机证书有效期内，不跟随他人事件的时间。
+  function stamp() {
+    const next = Math.max(now(), lastStamp + 1);
+    lastStamp = Math.max(view.certFrom ?? 0, Math.min(next, view.certUntil ?? Infinity));
+    return lastStamp;
   }
   // 排队前固定个人根和账本。即便切回同一根，新加载的账本也不能接手旧操作。
   function writer(owner = root) {
@@ -199,40 +222,40 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     const verify = async () => check(accordView(await coda.get(ACCORD)).selfRoot);
     return { owner, from, check, verify };
   }
-  async function issue(group, id, body, { owner, from, check }) {
-    const problem = groupEventProblem({ author: owner, kind: GROUP_EVENT_KIND, id, body }, group);
+  async function issue(group, type, fields, { owner, from, check }) {
+    const event = { author: owner, kind: GROUP_EVENT_KIND, version: stamp(), body: { v: EVENT_VERSION, group, type, ...fields } }, id = eventId(event);
+    const problem = groupEventProblem({ ...event, id }, group);
     if (problem) throw fail('invalid_input', problem);
     check();
-    const record = await accord.sign(owner, GROUP_EVENT_KIND, id, body);
+    const record = await accord.sign(owner, GROUP_EVENT_KIND, id, event.body, event.version);
     check(record.author);
-    const [result] = await from.ingest(group, [{ record, signer: signerOf(record) }], { blocked: view.blocked });
+    const [result] = await from.ingest(group, [{ record, signer: signerOf(record) }]);
     if (result.status !== 'accepted') throw coda.error('internal_error', `本机签出的事件没能入账：${result.reason ?? result.status}`, { effects: 'unknown' });
     if (from === store) changed(group);
     return record;
   }
   async function signMembership(group, type, fields, op) {
-    const tip = await op.from.tip(group, op.owner), seq = (tip?.seq ?? 0) + 1;
     await op.verify();
-    return issue(group, `${group}/m/${seq}`, { v: 1, group, seq, prevHash: tip?.hash ?? null, type, sentAt: now(), ...fields }, op);
+    return issue(group, type, fields, op);
   }
   async function signContent(group, type, fields, op = writer()) {
     const term = await op.from.term(group, op.owner);
     if (!term) throw fail('invalid_state', '本机不是这个群的成员');
-    const seq = term.contentSeq + 1;
-    return issue(group, `${group}/e/${term.seq}/${seq}`, { v: 1, group, seq, termHash: term.hash, type, sentAt: now(), ...fields }, op);
+    return issue(group, type, { termHash: term.hash, ...fields }, op);
   }
 
   // 本机邻居快照：同群、能搬运的直连好友、本机收件公钥与 Coda 机器 ID，没有邻居也发；名单、收件公钥、机器 ID 或任期变了才重签；证书过期签不出就沿用旧的。
   async function refreshNeighbors(group, info, peers, from = store) {
     if (from !== store) return;
-    const list = [...new Set(peers.map(peer => peer.author))].sort(), mine = info.neighbors[root], term = await from.term(group, root), id = await localMachineId();
+    const mine = info.neighbors.find(record => record.author === root && signerOf(record) === self()), term = await from.term(group, root), id = await localMachineId();
     if (!term || from !== store) return;
-    const key = JSON.stringify([list, inbox, id, term.hash]);
-    if ((mine && JSON.stringify([mine.body.peers, mine.body.inboxPublicKey ?? null, mine.body.machineId ?? null, mine.body.termHash]) === key) || unsigned.get(group) === key) return;
-    const seq = (mine?.body.termHash === term.hash ? mine.body.seq : 0) + 1;
+    const list = [...new Map(peers.map(({ author, machine }) => [nodeKey({ author, machine }), { author, machine }]))].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, node]) => node);
+    const key = JSON.stringify([list.map(nodeKey), inbox, id, term.hash]);
+    if ((mine && JSON.stringify([mine.body.peers.map(nodeKey), mine.body.inboxPublicKey ?? null, mine.body.machineId ?? null, mine.body.termHash]) === key) || unsigned.get(group) === key) return;
     try {
-      const record = await signed(GROUP_NEIGHBORS_KIND, `${group}/neighbors`, { v: 1, group, type: 'neighbors', termHash: term.hash, seq, updatedAt: now(), peers: list, inboxPublicKey: inbox,
-        ...(id ? { machineId: id } : {}) });
+      const version = Math.max(view.certFrom ?? 0, Math.min(Math.max(stamp(), (mine?.version ?? 0) + 1), view.certUntil ?? Infinity));
+      const record = await signed(GROUP_NEIGHBORS_KIND, neighborsId(group, self()), { v: EVENT_VERSION, group, type: 'neighbors', termHash: term.hash, peers: list, inboxPublicKey: inbox,
+        ...(id ? { machineId: id } : {}) }, version);
       if (from !== store) return;
       await from.ingest(group, [{ record, signer: signerOf(record) }]);
       if (from !== store) return;
@@ -254,9 +277,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       slots.push(signer ? items.push({ record: originalOf(record), signer }) - 1 : -1);
     }
     op?.check();
-    const from = op?.from ?? store;
-    const results = items.length ? await from.ingest(group, items, { blocked: view.blocked }) : [];
-    if (from === store && results.some(result => result.status === 'accepted')) changed(group);
+    const from = op?.from ?? store, owner = op?.owner ?? root, before = await from.openEntries(group, owner);
+    const results = items.length ? await from.ingest(group, items) : [];
+    if (from === store && results.some(result => result.status === 'accepted')) {
+      // 本人在另一台机器上退了群：这台随之停下，也帮着告诉它连得到的群友。
+      if (before.length && !await from.term(group, owner)) track(lock(group, () => departed(group, before, from, owner)).catch(() => {}));
+      changed(group);
+    }
     return slots.map(index => (index < 0 ? { status: 'rejected', reason: '验签不过' } : results[index]));
   }
   async function allEvents(group, from = store) {
@@ -268,17 +295,56 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       after = page.nextCursor;
     }
   }
-  const saveCursor = (group, author, cursor) => lock(group, async () => {
+  // 游标按对端机器记：各台的日志次序不同。
+  const saveCursor = (group, machine, cursor) => lock(group, async () => {
     const { peerCursors } = await store.meta(group);
-    if (peerCursors[author] !== cursor) await store.setMeta(group, { peerCursors: { ...peerCursors, [author]: cursor } });
+    if (peerCursors[machine] !== cursor) await store.setMeta(group, { peerCursors: { ...peerCursors, [machine]: cursor } });
   });
+
+  // ---- 本人各台之间 ----------------------------------------------------------------------------------------------------
+  // 先收别台搬来的，再把本机新入账的搬出去；空间里只有这一台就不写。
+  async function replicate() {
+    const from = store, owner = root;
+    if (!from) return;
+    const op = writer(owner);
+    const siblings = (await coda.list(MACHINE)).length > 1;
+    if (scan) {
+      const full = now() >= fullAt;
+      scan = false;
+      try {
+        await carry.read(owner, async (group, records) => {
+          const statuses = [];
+          // 资格事件先收：一批里内容再多，也不会因等前置挤出待决池。
+          const rank = record => (MEMBERSHIP.has(record.body.type) ? 0 : 1), order = records.map((record, index) => ({ record, index })).sort((a, b) => rank(a.record) - rank(b.record) || a.record.version - b.record.version);
+          for (let start = 0; start < order.length; start += MAX_EVENTS) {
+            op.check();
+            const part = order.slice(start, start + MAX_EVENTS), had = await Promise.all(part.map(({ record }) => from.has(group, eventHash(record))));
+            const wanted = part.filter((_, index) => !had[index]), results = wanted.length ? await receive(group, wanted.map(({ record }) => record), op) : [];
+            part.forEach(({ index }, at) => { if (had[at]) statuses[index] = 'duplicate'; });
+            wanted.forEach(({ index }, at) => { statuses[index] = results[at].status; });
+          }
+          if (from === store) await recoverInvites(from, owner, group, undelivered);
+          return statuses;
+        }, { full });
+        if (full) {
+          fullAt = now() + FULL_SCAN;
+          if (fullTimer !== null) clearTimer(fullTimer);
+          fullTimer = null;
+        }
+        if (siblings) fullTimer ??= setTimer(() => { fullTimer = null; scan = true; reconcileSoon(); }, FULL_SCAN);
+        fullTimer?.unref?.();
+      } catch (e) { scan = true; throw e; }
+    }
+    if (!siblings) return;
+    for (const group of known) if (await from.entered(group, owner)) await carry.write(owner, group, from.exportEvents, () => !stopped && from === store);
+  }
 
   // ---- 名片与拨好友 ----------------------------------------------------------------------------------------------------
   // 本机名片：目录里已是这个记录 ID 就不重发。
   async function announce() {
     const read = await coda.query(ACCORD, 'records', { kind: ENDPOINT_KIND, author: self(), id: SYNC_KEY });
-    if (!read?.records?.some(record => record.author === self() && record.body?.syncRecordId === syncRecordId)) {
-      await coda.call(ACCORD, 'publish', { kind: ENDPOINT_KIND, id: SYNC_KEY, signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId } });
+    if (!read?.records?.some(record => record.author === self() && record.body?.syncRecordId === syncRecordId && record.body.groups === EVENT_VERSION)) {
+      await coda.call(ACCORD, 'publish', { kind: ENDPOINT_KIND, id: SYNC_KEY, signer: 'machine', audience: ['public'], body: { v: 1, syncRecordId, groups: EVENT_VERSION } });
     }
     announced = true;
   }
@@ -293,15 +359,22 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       announceTimer = setTimer(() => { announceTimer = null; if (!announced) announceOrRetry(); }, Math.min(RETRY_FIRST * 2 ** announceAttempts++, RETRY_MAX));
     }
   }
-  // 好友的同步记录 ID，读它机器钥匙签的名片；还没读到给 null（不记下，下次再读）。
-  async function endpointOf(peer) {
-    if (!endpoints.has(peer.machine)) {
-      const read = await coda.query(ACCORD, 'records', { kind: ENDPOINT_KIND, author: peer.machine, id: SYNC_KEY });
-      const id = read?.records?.find(record => record.author === peer.machine)?.body?.syncRecordId;
-      if (typeof id !== 'string' || !UUID.test(id)) return null;
-      endpoints.set(peer.machine, id);
-    }
-    return endpoints.get(peer.machine);
+  // 好友这台机器的同步记录 ID，读它机器钥匙签的名片；还没读到或对方是旧版为 null，不记下、下次再读。
+  async function endpointOf({ machine }) {
+    if (endpoints.has(machine)) return endpoints.get(machine);
+    const read = await coda.query(ACCORD, 'records', { kind: ENDPOINT_KIND, author: machine, id: SYNC_KEY });
+    const { syncRecordId: id, groups } = read?.records?.find(record => record.author === machine)?.body ?? {};
+    const known = typeof id === 'string' && UUID.test(id);
+    if (known && !(groups >= EVENT_VERSION)) outdated.add(machine); else outdated.delete(machine);
+    if (!known || outdated.has(machine)) return null;
+    endpoints.set(machine, id);
+    return id;
+  }
+  // 这几条通道通向的机器已知都是旧版（读得到名片，但不认现在的群事件格式）。只看已经读到的，不等查询。
+  const allOutdated = peers => peers.length > 0 && peers.every(peer => outdated.has(peer.machine));
+  // 后台把可邀请的好友的名片都读一遍；不登记在 background，查询卡住也不拖住停止。
+  function readCards() {
+    for (const { machine } of invitees(view)) endpointOf({ machine }).catch(() => {});
   }
   // 等 promise，但 signal 一响就先拒绝：名片查询等不可中止的等待不拖住停止、退群、拉黑。
   function abortable(promise, signal) {
@@ -347,9 +420,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
 
   // 一条出站同步：先 pull 补齐，再挂 events 长读；断了按 1 秒起翻倍、封顶 60 秒退避重连，`end()` 立即停下。
   function ensureLink(group, peer) {
-    const key = `${group}\n${peer.author}`, old = links.get(key);
+    const key = `${group}\n${peer.machine}`, old = links.get(key);
     if (stopped) return;
-    if (old && old.peer.machine === peer.machine && old.peer.channel === peer.channel && old.peer.scope === peer.scope) return;
+    if (old && old.peer.author === peer.author && old.peer.channel === peer.channel && old.peer.scope === peer.scope) return;
     old?.end();
     const link = { key, group, peer, ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
     // 退避中立即重试（名片刚到）；end 再加上中止。
@@ -385,30 +458,30 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     const { group, peer, ctrl: { signal } } = link;
     let introduced = false;
     for (;;) {
-      const after = (await store.meta(group)).peerCursors[peer.author];
+      const after = (await store.meta(group)).peerCursors[peer.machine];
       const { status, value } = await post(peer, 'sync', { op: 'pull', group, ...(after ? { after } : {}), limit: PAGE }, signal);
-      // 对方还不认本机在籍（join 没送到）：把本人的资格链推过去再拉一次。
+      // 对方还不认本机在籍（join 没送到）：把本人的入群证明推过去再拉一次。
       if (status === 403 && !introduced) { introduced = true; await introduce(link); continue; }
       if (status !== 200 || !Array.isArray(value?.events)) throw new Error(`pull 被拒：${status}`);
       await receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
-      if (typeof value.nextCursor === 'string') await saveCursor(group, peer.author, value.nextCursor);
+      if (typeof value.nextCursor === 'string') await saveCursor(group, peer.machine, value.nextCursor);
       if (!value.hasMore) return;
     }
   }
   async function introduce(link) {
-    const tip = await store.tip(link.group, root);
-    if (!tip) return;
-    const mine = (await store.info(link.group)).neighbors[root];
-    await post(link.peer, 'sync', { op: 'push', group: link.group, events: qualification(await allEvents(link.group), root, tip.seq), neighbors: mine ? [mine] : [] }, link.ctrl.signal);
+    const from = store;
+    if (!await from.entered(link.group, root)) return;
+    const mine = (await from.info(link.group)).neighbors.filter(record => record.author === root && signerOf(record) === self());
+    await post(link.peer, 'sync', { op: 'push', group: link.group, events: qualification(await allEvents(link.group, from), root), neighbors: mine }, link.ctrl.signal);
   }
   async function follow(link) {
     const { group, peer, ctrl: { signal } } = link;
-    const after = (await store.meta(group)).peerCursors[peer.author];
+    const after = (await store.meta(group)).peerCursors[peer.machine];
     const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}` : ''}`, signal });
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); throw new Error(`events 被拒：${response.status}`); }
     for await (const frame of coda.frames.read(response.body, { maxBytes: MAX_FRAME_BYTES })) {
       await receive(group, [...(Array.isArray(frame.events) ? frame.events : []), ...Object.values(frame.neighbors ?? {})]);
-      if (typeof frame.cursor === 'string') await saveCursor(group, peer.author, frame.cursor);
+      if (typeof frame.cursor === 'string') await saveCursor(group, peer.machine, frame.cursor);
     }
   }
 
@@ -418,48 +491,70 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   function retryLater() {
     if (!stopped && retryTimer === null) retryTimer = setTimer(() => { retryTimer = null; reconcileSoon(); }, RETRY_MAX);
   }
-  // 把 admit 与它的资格链交给受邀人；送不到就留着再试，对端确定性拒收就不再投。
-  async function deliver(hash, one, peer) {
+  // 把 admit 与邀请人的入群证明交给受邀人，他的哪台机器收下都行；都送不到就留着再试，确定性拒收的不再投。
+  async function deliver(hash, one, peers) {
     const from = store;
-    if (delivering.has(hash)) return false;
+    if (delivering.has(hash)) return;
     delivering.add(hash);
+    let waiting = false;
     try {
-      const records = await allEvents(one.group, from), tip = await from.tip(one.group, one.invitee);
-      if (from !== store) return false;
-      const events = qualification(records, root, one.seq);
-      if (tip) events.unshift(...qualification(records, one.invitee, tip.seq).filter(record => !events.includes(record)));
-      const { status } = await send(one.group, peer, 'invite', { group: one.group, events, admitHash: hash });
-      if (status === 200 || refused(status)) { undelivered.delete(hash); return true; }
-    } catch {} finally { delivering.delete(hash); }
-    retryLater();
-    return false;
+      const events = qualification(await allEvents(one.group, from), root, [hash]);
+      if (from !== store) return;
+      for (const peer of peers) {
+        try {
+          const { status } = await send(one.group, peer, 'invite', { group: one.group, events, admitHash: hash }, { timeout: INVITE_TIMEOUT });
+          if (status === 200) { waiting = false; break; }
+          waiting ||= !refused(status);
+        } catch { waiting = true; }
+      }
+      if (!waiting && from === store) {
+        undelivered.delete(hash);
+        concludedInvites.add(hash);
+      }
+    } catch { waiting = true; } finally { delivering.delete(hash); }
+    if (waiting) retryLater();
   }
-  // 重启后找回还没生效的本人 admit：受邀人不在籍、链尾仍是 admit 写明的那次退群（或没有链）。
+  // 找回还没生效的本人 admit（重启后，或本人另一台签的）：没被用过，受邀人不在籍、那之后也没入过群。
   async function recoverInvites(from, owner, group, into) {
+    if (!isMember(await from.info(group), owner)) return;
     for (const record of await allEvents(group, from)) {
-      const { body } = record;
-      if (record.author !== owner || body.type !== 'admit') continue;
-      const tip = await from.tip(group, body.invitee);
-      if ((tip?.hash ?? null) === body.afterLeaveHash) into.set(eventHash(record), { group, invitee: body.invitee, machine: body.inviteeMachine, seq: body.seq });
+      const { body } = record, hash = eventHash(record);
+      if (record.author !== owner || body.type !== 'admit' || await from.consumed(group, hash) || await from.enteredAt(group, body.invitee) > record.version) continue;
+      if (!concludedInvites.has(hash) && !into.has(hash)) into.set(hash, { group, invitee: body.invitee });
     }
   }
-  // 把本人那次退群（`leaveHash`）连同本人的资格链前缀推给一位还没确认收到的群友（对端漏了退群前的 admit 也能当场收下 leave）；
-  // 对端答 200 且这条 leave 是 accepted / duplicate 才按 leaveHash 从 pendingLeavePeers 划掉，否则稍后再试。已不是本人最近一次退群的不投。
+  // 本人退了群 `group`（`closed` 是刚结束的各期任期哈希）：记下要告诉谁、停掉这个群的全部同步与在途请求、收回附件供应。须在群锁里调。
+  async function departed(group, closed, from, owner) {
+    const info = await from.info(group), leaveHash = (await allEvents(group, from)).filter(one => one.author === owner && one.body.type === 'leave').map(eventHash).at(-1);
+    if (from === store) {
+      tunnels.endGroup(group);
+      const peers = carriers(view).filter(peer => isMember(info, peer.author)).map(({ author, machine }) => ({ author, machine, leaveHash }));
+      await from.setMeta(group, { pendingLeavePeers: peers });
+      for (const link of [...links.values()]) if (link.group === group) link.end();
+      for (const sub of [...subscribers]) if (sub.group === group) sub.close();
+      abortSends(one => one.group === group && !one.notice);
+      for (const [hash, one] of undelivered) if (one.group === group) undelivered.delete(hash);
+    }
+    // 退群已生效：只收回刚结束的各期附件供应（同机另一个人身份在同群的不动），正文留着；收回失败不改变退群结果。
+    for (const termHash of closed) await attachments.revokeGroup(group, termHash).catch(() => {});
+    reconcileSoon();
+  }
+  // 把本人退群（连同入群证明，对端漏了前面的也能当场收下）推给一位还没确认收到的群友；对端答 200 且其中的退群都是 accepted / duplicate
+  // 才从 pendingLeavePeers 划掉，否则稍后再试。又入了群的不投。
   async function notifyLeave(group, peer, leaveHash) {
-    const from = store, owner = root, key = `${group}\n${peer.author}`;
+    const from = store, owner = root, key = `${group}\n${peer.machine}`;
     if (leaving.has(key)) return;
     leaving.add(key);
     try {
-      const tip = await from.tip(group, owner);
-      if (tip?.hash !== leaveHash) return;
-      const events = qualification(await allEvents(group, from), owner, tip.seq), index = events.findIndex(one => eventHash(one) === leaveHash);
+      if (await from.term(group, owner)) return;
+      const events = qualification(await allEvents(group, from), owner);
       if (from !== store) return;
       const { status, value } = await send(group, peer, 'sync', { op: 'push', group, events }, { timeout: LEAVE_NOTICE, notice: true });
-      const result = status === 200 && Array.isArray(value?.results) ? value.results[index] : null;
-      if (result === 'accepted' || result === 'duplicate') {
+      const told = events.flatMap((one, index) => (one.author === owner && one.body.type === 'leave' ? [value?.results?.[index]] : []));
+      if (status === 200 && told.length && told.every(result => result === 'accepted' || result === 'duplicate')) {
         await lock(group, async () => {
           const { pendingLeavePeers } = await from.meta(group);
-          if (from === store) await from.setMeta(group, { pendingLeavePeers: pendingLeavePeers.filter(one => one.author !== peer.author || one.machine !== peer.machine || one.leaveHash !== leaveHash) });
+          if (from === store) await from.setMeta(group, { pendingLeavePeers: pendingLeavePeers.filter(one => one.machine !== peer.machine || one.leaveHash !== leaveHash) });
         });
         return;
       }
@@ -471,10 +566,12 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   async function reconcile() {
     for (const [context, owner] of unclaimed) { unclaimed.delete(context); reclaimSoon(context, owner); }
     if (!store) return;
+    try { await replicate(); } catch { retryLater(); }
+    if (!store) return;
     const reach = carriers(view), wanted = new Set(), terms = new Map();
     for (const group of known) {
       const info = await store.info(group);
-      if (isMember(info, root, self())) terms.set(group, (await store.term(group, root)).hash);
+      if (isMember(info, root)) terms.set(group, (await store.term(group, root)).hash);
       else {
         for (const target of (await store.meta(group)).pendingLeavePeers) {
           const peer = reach.find(each => each.author === target.author && each.machine === target.machine);
@@ -482,15 +579,14 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         }
         continue;
       }
-      const peers = [];
-      for (const peer of reach) if (isMember(info, peer.author, peer.machine) && !peers.some(one => one.author === peer.author)) peers.push(peer);
-      for (const peer of peers) { wanted.add(`${group}\n${peer.author}`); ensureLink(group, peer); }
+      const peers = [...new Map(reach.filter(peer => isMember(info, peer.author)).map(peer => [peer.machine, peer])).values()];
+      for (const peer of peers) { wanted.add(`${group}\n${peer.machine}`); ensureLink(group, peer); }
       await refreshNeighbors(group, info, peers);
       for (const [hash, one] of undelivered) {
         if (one.group !== group) continue;
-        if (info.members.some(member => member.author === one.invitee)) { undelivered.delete(hash); continue; }
-        const peer = reach.find(each => each.author === one.invitee && each.machine === one.machine);
-        if (peer) track(deliver(hash, one, peer));
+        if (isMember(info, one.invitee)) { undelivered.delete(hash); continue; }
+        const to = reach.filter(each => each.author === one.invitee);
+        if (to.length) track(deliver(hash, one, to));
       }
     }
     for (const [key, link] of links) if (!wanted.has(key)) link.end();
@@ -521,10 +617,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     try { return await accord.verifyRequest(record); } catch (e) { if (e?.code === 'invalid_input') return null; throw e; }
   }
 
-  // 一条申请所属的群里，本人与对方（按群内锁定的机器）此刻都还在籍、对方没被拉黑：失去群籍的旧群申请不参与仲裁。
+  // 一条申请所属的群里，本人与对方此刻都还在籍、对方没被拉黑：失去群籍的旧群申请不参与仲裁。
   async function stillShared(group, author, machine) {
     const info = await store.info(group);
-    return isMember(info, root, self()) && isMember(info, author, machine) && !blockedPeer({ author, machine });
+    return isMember(info, root) && isMember(info, author) && !blockedPeer({ author, machine });
   }
   async function findShared(requests, test, peerOf) {
     for (const one of Object.values(requests)) if (test(one) && await stillShared(one.group, ...peerOf(one))) return one;
@@ -534,8 +630,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   // 收到发给本人本机的 friend-request：解开、逐项核对内层原件（含代签证书此刻在有效期 ±300 秒内）并经宿主验签，通过才记为待审；不合格的静默忽略。
   // 返回 true 表示这条处理完了（收下或忽略），不用再看。
   async function takeRequest(group, info, { author, body }, signer) {
-    const at = now(), requester = info.members.find(member => member.author === author);
-    if (!requester || signer !== requester.machine || blockedPeer(requester) || body.expires <= at) return true;
+    const at = now(), requester = { author, machine: signer };
+    if (!isMember(info, author) || blockedPeer(requester) || body.expires <= at) return true;
     if ((await store.incomingRequests())[body.requestId]) return true;
     const key = await store.inboxKey();
     let inner;
@@ -559,11 +655,11 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
 
   // 收到回给本人的 friend-invite：对上本人还持有私钥的申请、核对封套 header 并解开，交给后台接入互认；返回 true 表示不用再看。
   async function takeInvite(group, info, { author, body }, signer) {
-    const at = now(), issuer = info.members.find(member => member.author === author);
-    if (!issuer || signer !== issuer.machine || blockedPeer(issuer)) return true;
+    const at = now();
+    if (!isMember(info, author) || blockedPeer({ author, machine: signer })) return true;
     const pending = (await store.outgoingRequests())[body.requestId];
-    if (!pending || pending.group !== group || pending.targetAuthor !== author || !openOut(pending, at)) return true;
-    const { header } = body.envelope, issuerMachine = await store.machineId(group, author);
+    if (!pending || pending.group !== group || pending.targetAuthor !== author || pending.targetMachineKey !== signer || !openOut(pending, at)) return true;
+    const { header } = body.envelope, issuerMachine = info.neighbors.find(record => record.author === author && signerOf(record) === signer)?.body.machineId;
     // issuerMachine 是签发后端的 Coda 机器 ID（不是机器钥匙）：须有；对方邻居快照报过机器 ID 的还须相同。
     if (header.v !== 1 || header.requestId !== pending.requestId || header.expectedAuthor !== root || header.issuerAuthor !== author
       || header.recipientPublicKey !== pending.recipientPublicKey || header.expires <= at || typeof header.issuerMachine !== 'string' || !header.issuerMachine
@@ -603,7 +699,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
           }
           if (node) {
             const shaken = await accord.handshake({ node, peerNode: plaintext.peerNode, expectedAuthor: target });
-            // 这条通道此刻须绑定在对方本人、且是群里锁定的那台机器上，才算互认完成。
+            // 这条通道此刻须绑定在对方本人、且是申请时那台机器上，才算互认完成。
             const bound = (await live()).friends.find(f => f.node === (shaken.node ?? node));
             if (shaken.author !== target || bound?.bound !== true || bound.author !== target || bound.machine !== machine || bound.conflict) throw new Error('互认出的身份或机器不是群里的对方');
           }
@@ -685,7 +781,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     }
     for (const group of known) {
       const info = await store.info(group);
-      if (!isMember(info, root, self())) continue;
+      if (!isMember(info, root)) continue;
       for (const { record, hash } of await store.friendEvents(group, { blocked: view.blocked })) {
         if (seenFriend.has(hash) || record.author === root || record.body.to !== root) continue;
         try {
@@ -699,14 +795,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     return retry;
   }
 
-  // 收到的申请对本机此刻的资格：本机在籍、申请人仍在籍且没换机器、申请人的个人公钥与机器钥匙都没拉黑；合格给 null，否则给原因。approvable 与摘要共用。
+  // 收到的申请对本机此刻的资格：本人与申请人都在籍、申请人的个人公钥与机器钥匙都没拉黑；合格给 null，否则给原因。approvable 与摘要共用。
   function requesterProblem(info, one) {
-    if (!isMember(info, root, self())) return '本机不是这个群的成员';
-    const requester = info.members.find(member => member.author === one.requester);
-    if (!requester || requester.machine !== one.requesterMachineKey) return '申请人已不是这个群的成员';
-    return blockedPeer(requester) ? '申请人已被拉黑' : null;
+    if (!isMember(info, root)) return '本机不是这个群的成员';
+    if (!isMember(info, one.requester)) return '申请人已不是这个群的成员';
+    return blockedPeer({ author: one.requester, machine: one.requesterMachineKey }) ? '申请人已被拉黑' : null;
   }
-  // 待审申请此刻仍可同意：在籍、申请人仍在籍且没换机器、没拉黑、还不是直连好友、没过期、内层原件仍有效。
+  // 待审申请此刻仍可同意：在籍、申请人仍在籍、没拉黑、还不是直连好友、没过期、内层原件仍有效。
   async function approvable(group, requestId) {
     const one = (await requireStore().incomingRequests())[requestId];
     if (!one || one.group !== group) throw fail('not_found', '没有这条好友申请');
@@ -759,12 +854,15 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       if (nextStore) await recoverFriendAdds(nextStore, nextRoot);
       if (nextStore) for (const group of await nextStore.groups()) {
         nextKnown.push(group);
-        if (isMember(await nextStore.info(group), nextRoot, nextView.selfMachine)) await recoverInvites(nextStore, nextRoot, group, nextInvites);
+        await recoverInvites(nextStore, nextRoot, group, nextInvites);
       }
       view = nextView;
       closeAll();
       known.clear();
       undelivered.clear();
+      concludedInvites.clear();
+      carry.reset();
+      fullAt = 0;
       root = nextRoot;
       store = nextStore;
       inbox = nextInbox;
@@ -773,8 +871,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       for (const group of nextKnown) { known.add(group); reclaimSoon(group); }
       for (const [hash, one] of nextInvites) undelivered.set(hash, one);
     } else view = nextView;
+    scan = true;
     unsigned.clear();
     endpoints.clear();
+    readCards();
     if (!announced) await announceOrRetry();
     // 换了个人身份，本机的群随之变，通知监听重算（group 为 null：不指某个群）。
     if (root !== rootBefore) emit(null);
@@ -796,8 +896,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (!peer || !store) return refuse(403, '不接受这位好友的邀请');
     const { group, events, admitHash } = (await readJson(request)) ?? {};
     if (!isGroupId(group) || !Array.isArray(events) || events.length > MAX_EVENTS || typeof admitHash !== 'string') return refuse(400, '邀请不合法');
-    if (isMember(await store.info(group), root, self())) return refuse(409, '本机已是这个群的成员');
-    // 沙箱里验收整条资格链：只收资格事件，每条都过宿主验签。
+    if (isMember(await store.info(group), root)) return refuse(409, '本机已是这个群的成员');
+    // 沙箱里验收邀请人的入群证明：只收资格事件，每条都过宿主验签。
     const sandbox = createGroupState(group), accepted = new Set(), originals = [];
     for (const record of events) {
       if (record?.kind !== GROUP_EVENT_KIND || !MEMBERSHIP.has(record.body?.type)) return refuse(400, '邀请只带资格事件');
@@ -807,10 +907,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       for (const one of sandbox.accept(originals.at(-1), signer).appended) accepted.add(one.hash);
     }
     const admit = originals.find(record => eventHash(record) === admitHash);
-    if (!accepted.has(admitHash) || admit.body.type !== 'admit' || admit.body.invitee !== root || admit.body.inviteeMachine !== self()
-      || admit.author !== peer.author || signerOf(admit) !== peer.machine) return refuse(403, '这不是这位好友发给本机的有效邀请');
-    // 本机在这个群里有过资格链（退过群）：admit 须写明本机最近那次退群，否则是已失效的旧邀请。
-    if (admit.body.afterLeaveHash !== ((await store.tip(group, root))?.hash ?? null)) return refuse(409, '邀请已失效');
+    if (!accepted.has(admitHash) || admit.body.type !== 'admit' || admit.body.invitee !== root
+      || admit.author !== peer.author) return refuse(403, '这不是这位好友发给你的有效邀请');
+    // 一封邀请只能用一次，本人在哪台机器上用过都算。
+    if (await store.consumed(group, admitHash)) return refuse(409, '邀请已用过');
     await lock(group, async () => {
       const { pendingInvites } = await store.meta(group);
       if (pendingInvites[admitHash]) return;
@@ -828,8 +928,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     const body = await readJson(request);
     if (!isGroupId(body?.group)) return refuse(400, '群 ID 不合法');
     const { group } = body, info = await store.info(group);
-    if (!isMember(info, root, self())) return refuse(403, '本机不是这个群的成员');
-    const active = isMember(info, peer.author, peer.machine);
+    if (!isMember(info, root)) return refuse(403, '本机不是这个群的成员');
+    const active = isMember(info, peer.author);
     if (body.op === 'pull') {
       if (!active) return refuse(403, '来访者不是这个群的成员');
       let page;
@@ -841,26 +941,26 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     const records = [...body.events, ...(body.neighbors ?? [])];
     if (active) return json(200, { results: (await receive(group, records)).map(result => result.status) });
     // 非成员自证群籍的窄通道：只收资格事件与它本人的邻居快照，夹带正文或别的、有一条验签不过都整批拒收；在本机状态的隔离副本上
-    // 推演，确实让来访者本人这台机器成为活跃成员，才写入激活它所需的最小资格链与它的邻居快照（判断与写入同在本群的串行里）；
+    // 推演，确实让来访者本人在籍，才写入证明它所需的最小资格事件与它的邻居快照（判断与写入同在本群的串行里）；
     // 否则一条不写、不转发。
-    const items = [];
+    const items = [], slots = [];
     for (const record of records) {
-      if (record?.kind === GROUP_NEIGHBORS_KIND && record.author !== peer.author) continue;
+      if (record?.kind === GROUP_NEIGHBORS_KIND && record.author !== peer.author) { slots.push(-1); continue; }
       if (record?.kind !== GROUP_NEIGHBORS_KIND && !(record?.kind === GROUP_EVENT_KIND && MEMBERSHIP.has(record.body?.type))) return refuse(403, '非成员只能推资格事件');
       const signer = await verified(record);
       if (!signer) return refuse(403, '推来的事件验签不过');
-      items.push({ record: originalOf(record), signer });
+      slots.push(items.push({ record: originalOf(record), signer }) - 1);
     }
     const results = await store.enter(group, items, peer);
     if (!results) return refuse(403, '这些资格事件不能让来访者入群');
-    changed(group);
-    return json(200, { results: results.map(result => result.status) });
+    if (results.some(result => result.status === 'accepted')) changed(group);
+    return json(200, { results: slots.map(index => index < 0 ? 'rejected' : results[index].status) });
   }
 
   async function onEvents(request, ctx) {
     const peer = visitor(ctx.caller, view.blocked), { group, after } = ctx.input;
     if (!peer || !store) return refuse(403, '不与这位好友同步');
-    const allowed = info => isMember(info, root, self()) && isMember(info, peer.author, peer.machine) && !blockedPeer(peer)
+    const allowed = info => isMember(info, root) && isMember(info, peer.author) && !blockedPeer(peer)
       && carriers(view).some(one => one.author === peer.author && one.machine === peer.machine);
     if (!allowed(await store.info(group))) return refuse(403, '双方须都是这个群的成员');
     const encoder = new TextEncoder(), sub = { group, peer, ended: false, wake() {}, close() {} };
@@ -903,6 +1003,12 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     return new Response(body, { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
   }
 
+  const presence = createPresence(coda, {
+    kind: GROUP_SYNC, key: SYNC_KEY, now, setTimer, clearTimer,
+    onChange: () => { scan = true; fullAt = 0; reconcileSoon(); emit(null); },
+    onRecheck: () => emit(null),
+  });
+
   // ---- 启动 ------------------------------------------------------------------------------------------------------------
   const handles = [];
   let watcher = null;
@@ -912,6 +1018,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       closeAll,
       () => tunnels.setDirect([]),
       () => watcher?.dispose(),
+      () => presence.stop(),
       ...handles.map(handle => () => handle.dispose()),
       () => listeners.clear(),
       () => adopting,
@@ -919,7 +1026,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       closeAll,
       () => Promise.allSettled([...background]),
       () => attachments.close(),
-      () => { for (const timer of [retryTimer, announceTimer, expiryTimer]) if (timer !== null) clearTimer(timer); retryTimer = announceTimer = expiryTimer = null; },
+      () => { for (const timer of [retryTimer, announceTimer, expiryTimer, fullTimer]) if (timer !== null) clearTimer(timer); retryTimer = announceTimer = expiryTimer = fullTimer = null; },
     ]);
   }
   try {
@@ -934,6 +1041,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     tunnels.setDirect(directPeers(entry).keys());
     adopting = first.catch(() => {});
     await first;
+    // 多了一台机器，或别台起停：该搬的搬，会话由谁发布重新算。
+    await presence.start();
     watcher = await coda.watch(ACCORD.kind, change => heard(change.type === 'DELETED' ? null : change.entry), { id: ACCORD.id });
   } catch (e) {
     await stop().catch(error => console.error('[friend-chat] 群引擎启动失败后的回收出错：', error?.message ?? error));
@@ -941,17 +1050,20 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
 
   const refresh = async () => heard(await coda.get(ACCORD));
-  // 本机在 `group` 的本人当前任期 termHash；不在籍（或机器不是群里钉死的那台）给 invalid_state。
+  // 本机在 `group` 的本人当前任期 termHash；不在籍给 invalid_state。
   async function memberTerm(group) {
     const term = await requireStore().term(group, root);
-    if (!term || !isMember(await store.info(group), root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+    if (!term) throw fail('invalid_state', '本机不是这个群的成员');
     return term.hash;
   }
-  /** 群概况：`{ group, title, active, history（本地有过文本消息）, members, neighbors: { [author]: peers }, size }`，邻居只列没被拉黑的。 */
+  /**
+   * 群概况：`{ group, title, active, history（本地有过文本消息）, members: [{ author }], neighbors: { [author]: 他各台机器直连的群友[] }, size }`，邻居只列没被拉黑的；
+   * size 是已入账的事件条数，同一个群在本人各台上条数多的较新。
+   */
   async function getGroup(group) {
-    const info = await requireStore().info(group);
-    return { group, title: info.title, active: isMember(info, root, self()), history: info.texts > 0, members: info.members,
-      neighbors: Object.fromEntries(Object.entries(visibleNeighbors(info)).map(([author, record]) => [author, record.body.peers])), size: info.size };
+    const info = await requireStore().info(group), neighbors = {};
+    for (const record of visibleNeighbors(info)) neighbors[record.author] = [...new Set([...neighbors[record.author] ?? [], ...record.body.peers.map(peer => peer.author)])].sort();
+    return { group, title: info.title, active: isMember(info, root), history: info.texts > 0, members: info.members, neighbors, size: info.size };
   }
 
   return {
@@ -966,71 +1078,80 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       return { group };
     },
 
-    /** 邀请直连好友 `{ author, machine, channel, scope }`：签 admit、落盘、登记待投递后立即返回；经 POST invite 投给它在后台进行，送不到留着，之后补投。 */
-    async inviteFriend(group, friend, expectedRoot) {
-      const op = writer(expectedRoot);
+    /**
+     * 邀请好友 `{ author }`（只认人）：签 admit、落盘、登记待投递后立即返回；经 POST invite 投给他连得到的机器在后台进行，送不到留着，之后补投。
+     * 他连得到的机器都是旧版插件时不签。
+     */
+    async inviteFriend(group, { author } = {}, expectedRoot) {
+      const op = writer(expectedRoot), peers = () => carriers(view).filter(peer => peer.author === author);
       const one = await lock(group, async () => {
         op.check();
         const info = await op.from.info(group);
-        if (!isMember(info, op.owner, self())) throw fail('invalid_state', '本机不是这个群的成员');
-        if (info.members.some(member => member.author === friend?.author)) throw fail('invalid_state', '对方已是群成员');
-        if (blockedPeer(friend ?? {})) throw fail('invalid_input', '对方已被拉黑');
-        const tip = await op.from.tip(group, friend.author);
-        const record = await signMembership(group, 'admit', { invitee: friend.author, inviteeMachine: friend.machine, afterLeaveHash: tip?.hash ?? null }, op);
-        const hash = eventHash(record), entry = { group, invitee: friend.author, machine: friend.machine, seq: record.body.seq };
+        if (!isMember(info, op.owner)) throw fail('invalid_state', '本机不是这个群的成员');
+        if (isMember(info, author)) throw fail('invalid_state', '对方已是群成员');
+        if (view.blocked.has(author)) throw fail('invalid_input', '对方已被拉黑');
+        if (allOutdated(peers())) throw fail('invalid_state', OUTDATED);
+        const hash = eventHash(await signMembership(group, 'admit', { invitee: author }, op)), entry = { group, invitee: author };
         if (op.from === store) undelivered.set(hash, entry);
         return { hash, entry };
       });
-      if (op.from === store) track(deliver(one.hash, one.entry, friend));
+      if (op.from === store && peers().length) track(deliver(one.hash, one.entry, peers()));
       return { admitHash: one.hash };
     },
+    /** 此刻能邀请的好友（按人合并各条通道）：`[{ author, outdated }]`，outdated 是他连得到的机器都是旧版插件，要先升级。 */
+    listInvitees() {
+      const channels = invitees(view), people = [...new Set(channels.map(one => one.author))];
+      return people.map(author => ({ author, outdated: allOutdated(channels.filter(one => one.author === author)) }));
+    },
 
-    /** 同意待处理邀请：资格链入账、本人签 join、签初始邻居快照后立即返回；推给邀请人、与同群直连好友同步补齐历史在后台进行。 */
-    async acceptInvite(group, expectedRoot) {
+    /** 同意待处理邀请：邀请人的入群证明入账、本人签 join、签初始邻居快照后立即返回；推给邀请人、与同群直连好友同步补齐历史在后台进行。 */
+    async acceptInvite(group, expectedRoot, selected) {
       const op = writer(expectedRoot), { from, owner } = op;
-      const { record, invite } = await lock(group, async () => {
+      const { invite } = await lock(group, async () => {
         op.check();
         const { pendingInvites } = await from.meta(group);
-        if (isMember(await from.info(group), owner, self())) throw fail('invalid_state', '本机已是这个群的成员');
-        // 复核：admit 写明的退群须仍是本机最近那次（没有资格链时为 null），失效的清掉。
-        const last = (await from.tip(group, owner))?.hash ?? null;
-        const live = ([hash, one]) => one.declined || one.events.find(record => eventHash(record) === hash)?.body.afterLeaveHash === last;
-        const kept = Object.entries(pendingInvites).filter(live);
+        if (isMember(await from.info(group), owner)) throw fail('invalid_state', '本机已是这个群的成员');
+        // 复核：已在别处用过的清掉。
+        const kept = [];
+        for (const [hash, one] of Object.entries(pendingInvites)) if (one.declined || !await from.consumed(group, hash)) kept.push([hash, one]);
         await op.verify();
         let partial = kept.length < Object.keys(pendingInvites).length;
         if (partial) await from.setMeta(group, { pendingInvites: Object.fromEntries(kept) });
-        const [admitHash, pending] = kept.filter(([, one]) => !one.declined).at(-1) ?? [];
+        const [admitHash, pending] = kept.filter(([hash, one]) => !one.declined && (selected === undefined || hash === selected)).at(-1) ?? [];
         try {
           if (!pending) throw fail('invalid_state', '没有这个群的待处理邀请');
           const results = await receive(group, pending.events, op);
-          partial ||= results.some(one => one.status === 'accepted' || one.status === 'pending');
-          const joined = await signMembership(group, 'join', { admitHash }, op);
-          await from.setMeta(group, { pendingInvites: {} });
-          return { record: joined, invite: pending };
+          partial ||= results.some(one => ['accepted', 'pending'].includes(one.status));
+          await signMembership(group, 'join', { admitHash }, op);
+          await from.setMeta(group, { pendingInvites: {}, pendingLeavePeers: [] });
+          return { invite: pending };
         } catch (e) {
-          // 清理过旧邀请或已导入资格链，后续签发失败也不能声称什么都没写。
+          // 清理过旧邀请或已导入入群证明，后续签发失败也不能声称什么都没写。
           if (partial && e.effects === 'none') throw coda.error(e.code, e.message, { effects: 'some' });
           throw e;
         }
       });
       const info = await from.info(group);
-      await refreshNeighbors(group, info, carriers(view).filter(peer => isMember(info, peer.author, peer.machine)), from);
-      // 推不到也不要紧：同步连上邀请人时被拒会再把资格链推过去。
+      await refreshNeighbors(group, info, carriers(view).filter(peer => isMember(info, peer.author)), from);
+      // 推不到也不要紧：同步连上邀请人时被拒会再把入群证明推过去。
       track((async () => {
-        const mine = (await from.info(group)).neighbors[owner], events = qualification(await allEvents(group, from), owner, record.body.seq);
-        if (from === store) await send(group, invite.from, 'sync', { op: 'push', group, events, neighbors: mine ? [mine] : [] });
+        const neighbors = (await from.info(group)).neighbors.filter(one => one.author === owner && signerOf(one) === self()), events = qualification(await allEvents(group, from), owner);
+        if (from === store) await send(group, invite.from, 'sync', { op: 'push', group, events, neighbors });
       })().catch(() => {}));
       reconcileSoon();
       return { group };
     },
 
     /** 拒绝邀请：记下拒过，同一条邀请再投来不再列出。 */
-    async declineInvite(group, expectedRoot) {
+    async declineInvite(group, expectedRoot, selected) {
       const op = writer(expectedRoot);
       await lock(group, async () => {
-        const { pendingInvites } = await op.from.meta(group);
+        const pendingInvites = { ...(await op.from.meta(group)).pendingInvites };
+        if (selected !== undefined && (!Object.hasOwn(pendingInvites, selected) || pendingInvites[selected].declined ||
+          await op.from.consumed(group, selected))) throw fail('invalid_state', '这封邀请已失效，请刷新后重新核对');
         await op.verify();
-        await op.from.setMeta(group, { pendingInvites: Object.fromEntries(Object.keys(pendingInvites).map(hash => [hash, { declined: true, at: now() }])) });
+        for (const hash of selected === undefined ? Object.keys(pendingInvites) : [selected]) pendingInvites[hash] = { declined: true, at: now() };
+        await op.from.setMeta(group, { pendingInvites });
       });
       if (op.from === store) emit(group);
     },
@@ -1045,7 +1166,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const content = about ? { text: changeText(about), about } : attachments ? attachmentContent({ text, caption, attachments, links }) : { text, ...(parts ? { parts } : {}), ...links };
       const record = await lock(group, () => signContent(group, 'text', { ...content, ...(call ? { call } : {}) })), hash = eventHash(record);
       pushOut(group, [record]);
-      return { id: record.id, hash, cursor: String(await store.localSeq(group, hash)) };
+      return { id: record.id, hash, cursor: messageCursor(record.version, hash) };
     },
 
     /** 本机那次 post 调用 `call` 已经签出入账的消息 `{ id, cursor }`，没有为 null。 */
@@ -1057,61 +1178,53 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const op = writer(expectedRoot);
       const record = await lock(group, async () => {
         await op.verify();
-        return signContent(group, 'profile', { title, revision: (await op.from.info(group)).revision + 1 }, op);
+        return signContent(group, 'profile', { title }, op);
       });
       if (op.from === store) pushOut(group, [record]);
       return { id: record.id, hash: eventHash(record) };
     },
 
     /**
-     * 退群：封存本任期内容 seq 签 leave，把同群的直连好友连同这条 leave 的哈希记进 pendingLeavePeers，立即停掉这个群的全部同步
-     * 与在途请求；leave 由后台补投给它们，各自确认入账才划掉。
+     * 退群：对本人开着的每一期（通常一期）签 leave，把能直连的群友记进 pendingLeavePeers，立即停掉这个群的全部同步
+     * 与在途请求；leave 由后台补投给它们，各自确认入账才划掉。本人别的机器经搬运记录得知，随之停下。
      */
     async leaveGroup(group, expectedRoot) {
       const op = writer(expectedRoot);
-      const { leave: record, termHash } = await lock(group, async () => {
+      return lock(group, async () => {
         op.check();
-        const term = await op.from.term(group, op.owner);
-        if (!term) throw fail('invalid_state', '本机不是这个群的成员');
-        const info = await op.from.info(group);
-        const peers = carriers(view).filter(peer => isMember(info, peer.author, peer.machine)).map(({ author, machine }) => ({ author, machine }));
-        const leave = await signMembership(group, 'leave', { lastEventSeq: term.contentSeq }, op), leaveHash = eventHash(leave);
-        // leave 已入账：旧任期立即断流（借道本机的中继与本机在服务的端点），不等下面落盘与撤销附件授权。
-        if (op.from === store) tunnels.endGroup(group);
-        await op.from.setMeta(group, { pendingLeavePeers: peers.map(peer => ({ ...peer, leaveHash })) });
-        return { leave, termHash: term.hash };
+        const entries = await op.from.openEntries(group, op.owner);
+        if (!entries.length) throw fail('invalid_state', '本机不是这个群的成员');
+        let record;
+        for (const entryHash of entries) record = await signMembership(group, 'leave', { entryHash }, op);
+        await departed(group, entries, op.from, op.owner);
+        return { id: record.id, hash: eventHash(record) };
       });
-      if (op.from === store) {
-        for (const link of [...links.values()]) if (link.group === group) link.end();
-        for (const sub of [...subscribers]) if (sub.group === group) sub.close();
-        abortSends(one => one.group === group && !one.notice);
-      }
-      // 退群已生效：只收回刚结束的这一任期的附件供应（同机另一个人身份在同群的不动），正文留着；收回失败不改变退群结果。
-      await attachments.revokeGroup(group, termHash).catch(() => {});
-      reconcileSoon();
-      return { id: record.id, hash: eventHash(record) };
     },
 
     /** 全局拉黑 / 取消拉黑一把公钥（个人根或机器钥匙），随即按新的拉黑表断流、重对邻居。 */
     async blockAuthor(author) { const result = await accord.block(author); await refresh(); return result; },
     async unblockAuthor(author) { const result = await accord.unblock(author); await refresh(); return result; },
 
-    /** 本机在过（有本人资格链）的群。 */
+    /** 本人入过的群。 */
     async listGroups() {
       if (!store) return [];
       const groups = [];
-      for (const group of known) if (await store.tip(group, root)) groups.push(await getGroup(group));
+      for (const group of known) if (await store.entered(group, root)) groups.push(await getGroup(group));
       return groups;
     },
     getGroup,
-    /** 本机对群成员 `{ author, machine }` 的直连状态（按个人公钥与机器钥匙一起对）：`none` 没有这条直连好友通道（含同一个人换了机器）；`ready` 有通道且对方的群同步名片已发现或同步已建立；`no_card` 有通道但名片读不到；`pending` 有通道、名片还在查。 */
-    reachability(group, { author, machine }) {
-      if (!carriers(view).some(peer => peer.author === author && peer.machine === machine)) return 'none';
-      const link = links.get(`${group}\n${author}`);
-      return endpoints.has(machine) || link?.synced ? 'ready' : link?.missing ? 'no_card' : 'pending';
+    /** 本机对群友 `author` 的直连状态（他任一台机器连得上就算）：`none` 没有直连好友通道；`ready` 有通道且群同步名片已发现或同步已建立；`no_card` 有通道但名片读不到；`pending` 有通道、名片还在查。 */
+    reachability(group, author) {
+      const states = carriers(view).filter(peer => peer.author === author).map(({ machine }) => {
+        const link = links.get(`${group}\n${machine}`);
+        return endpoints.has(machine) || link?.synced ? 'ready' : link?.missing ? 'no_card' : 'pending';
+      });
+      return ['ready', 'pending', 'no_card'].find(state => states.includes(state)) ?? 'none';
     },
-    /** 会话 head：本机已发布的最大消息游标，没有为 null；只增不减，拉黑不让它退。 */
-    head: group => requireStore().head(group),
+    /** 本机该发布哪些群的会话，见 group-presence.mjs。 */
+    claimSessions: (groups, publishes) => presence.claim({ root, publishes, groups }),
+    /** 会话 head：最后一条可见消息的游标，没有为 null。 */
+    head: group => requireStore().head(group, { blocked: view.blocked }),
     /** 引擎此刻认的个人身份根；没绑为 null。 */
     selfRoot: () => root,
     readMessages: (group, options = {}) => requireStore().readTexts(group, { ...options, blocked: view.blocked }),
@@ -1120,15 +1233,16 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const invites = [];
       for (const group of known) {
         const { pendingInvites } = await store.meta(group);
+        if (isMember(await store.info(group), root)) continue;
         for (const [admitHash, one] of Object.entries(pendingInvites)) {
-          if (!one.declined) invites.push({ group, admitHash, title: one.title, from: { author: one.from.author, machine: one.from.machine }, receivedAt: one.receivedAt });
+          if (!one.declined && !await store.consumed(group, admitHash)) invites.push({ group, admitHash, title: one.title, from: { author: one.from.author }, receivedAt: one.receivedAt });
         }
       }
       return invites;
     },
     /**
      * 向群友 `targetAuthor` 申请加直连好友：已有直连（对方证书暂时过期也算）给 `{ status: 'already_friend' }`；对方先申请且本人公钥小（本人签发）给
-     * `{ status: 'incoming_pending', requestId, group, expires }`；任一仍共享的群里已有发给同一人同一台机器的在途申请（含已接入邀请、还在互认的）
+     * `{ status: 'incoming_pending', requestId, group, expires }`；任一仍共享的群里已有发给同一人的在途申请（含已接入邀请、还在互认的）
      * 给 `{ status: 'outgoing', requestId, expires }`，不另发；否则签好 friend-invite-request（有效期不超过 24 小时、也不超过本机证书到期）、
      * 封给对方收件公钥、先把申请连同一次性私钥落进私密状态，再签发 friend-request 群事件推给邻居，
      * 给 `{ status: 'requested', requestId, expires }`（发布前失败就关掉申请、销毁私钥）。
@@ -1137,20 +1251,20 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const result = await lock(group, async () => {
         const info = await requireStore().info(group), current = await live(), at = now();
         if (!current.certified) throw fail('invalid_state', '本机的 24 小时个人证书无效，暂时不能发好友申请');
-        if (!isMember(info, root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+        if (!isMember(info, root)) throw fail('invalid_state', '本机不是这个群的成员');
         if (targetAuthor === root) throw fail('invalid_input', '不能加自己为好友');
-        const target = info.members.find(member => member.author === targetAuthor);
-        if (!target) throw fail('invalid_state', '对方不是这个群的成员');
-        if (current.blocked.has(targetAuthor) || current.blocked.has(target.machine)) throw fail('invalid_input', '对方已被拉黑');
-        if (knownDirectFriend(current, targetAuthor, target.machine)) return { status: 'already_friend' };
-        const incoming = await findShared(await store.incomingRequests(), one => one.requester === targetAuthor && one.requesterMachineKey === target.machine && one.status === 'pending' && inDeadline(one) > at,
+        if (!isMember(info, targetAuthor)) throw fail('invalid_state', '对方不是这个群的成员');
+        if (current.blocked.has(targetAuthor)) throw fail('invalid_input', '对方已被拉黑');
+        if (knownDirectFriend(current, targetAuthor)) return { status: 'already_friend' };
+        const incoming = await findShared(await store.incomingRequests(), one => one.requester === targetAuthor && one.status === 'pending' && inDeadline(one) > at,
           one => [one.requester, one.requesterMachineKey]);
         if (incoming && root < targetAuthor) return { status: 'incoming_pending', requestId: incoming.requestId, group: incoming.group, expires: inDeadline(incoming) };
-        const existing = await findShared(await store.outgoingRequests(), one => one.targetAuthor === targetAuthor && one.targetMachineKey === target.machine && openOut(one, at),
+        const existing = await findShared(await store.outgoingRequests(), one => one.targetAuthor === targetAuthor && openOut(one, at),
           one => [one.targetAuthor, one.targetMachineKey]);
         if (existing) return { status: 'outgoing', requestId: existing.requestId, expires: outDeadline(existing) };
-        const targetInbox = await store.inboxPublicKey(group, targetAuthor);
-        if (!targetInbox) throw fail('invalid_state', '等待对方同步收件公钥，稍后再试');
+        // 他有几台机器时封给最近公布过收件公钥的那台，由那台审批、接成直连。
+        const target = inboxOf(info, targetAuthor);
+        if (!target) throw fail('invalid_state', '等待对方同步收件公钥，稍后再试');
         if (current.certUntil !== null && current.certUntil <= at) throw fail('invalid_state', '本机的 24 小时个人证书无效，暂时不能发好友申请');
         const term = await store.term(group, root), requestId = randomUUID(), pair = generateX25519KeyPair();
         const expires = Math.min(at + REQUEST_LIFETIME_MS - REQUEST_MARGIN, current.certUntil ?? Infinity);
@@ -1158,7 +1272,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         // 签出来用的证书若比读到的早到期（期间换过证书），申请会在证书失效后还挂着：不发，让调用方重试。
         const certUntil = inner.cert?.until ?? null;
         if (certUntil !== null && certUntil < expires) throw fail('invalid_state', '本机的个人证书刚刚变化，请重试');
-        const sealedRequest = sealFriendRequest(inner, { group, termHash: term.hash, requester: root, target: targetAuthor, requestId, inboxPublicKey: targetInbox });
+        const sealedRequest = sealFriendRequest(inner, { group, termHash: term.hash, requester: root, target: targetAuthor, requestId, inboxPublicKey: target.inboxPublicKey });
         await store.saveOutgoingRequest({ requestId, group, targetAuthor, targetMachineKey: target.machine, recipientPublicKey: pair.publicKey,
           recipientPrivateKey: pair.privateKey, linkId: linkIdOf(targetAuthor), expires, certUntil, status: 'pending' });
         let record;
@@ -1230,33 +1344,33 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
 
     /**
-     * 群里加好友的只读摘要：`{ group, members: [{ author, machine, status, requestId?, expires?, group?（申请在别的共享群里时）, error?（conflict 的原因） }],
+     * 群里加好友的只读摘要：`{ group, members: [{ author, status, requestId?, expires?, group?（申请在别的共享群里时）, error?（conflict 的原因） }],
      * pending: [{ requestId, requester, expires, receivedAt }] }`，status 为 friend、incoming、outgoing、invited、connecting、expired、conflict、no_inbox_key、none 之一；
-     * 别的群里发给（来自）同一人同一台机器、双方仍同在那个群的在途申请也投影到这里；pending 只列本群的。不含任何私钥与邀请凭据。
+     * 别的群里发给（来自）同一人、双方仍同在那个群的在途申请也投影到这里；pending 只列本群的。不含任何私钥与邀请凭据。
      */
     async getFriendAddSummary(group) {
       const info = await requireStore().info(group), at = now();
       const eligible = one => !requesterProblem(info, one);
       const requests = [];
       for (const one of [
-        ...Object.values(await store.outgoingRequests()).map(one => ({ ...one, who: one.targetAuthor, whoMachine: one.targetMachineKey, outgoing: true, deadline: outDeadline(one) })),
-        ...Object.values(await store.incomingRequests()).filter(eligible).map(one => ({ ...one, who: one.requester, whoMachine: one.requesterMachineKey, outgoing: false, deadline: inDeadline(one) })),
+        ...Object.values(await store.outgoingRequests()).map(one => ({ ...one, who: one.targetAuthor, outgoing: true, deadline: outDeadline(one) })),
+        ...Object.values(await store.incomingRequests()).filter(eligible).map(one => ({ ...one, who: one.requester, outgoing: false, deadline: inDeadline(one) })),
       ]) {
         if (one.group === group) requests.push(one);
-        else if (ACTIVE_STATUSES.has(requestStatus(one, at)) && isMember(info, root, self()) && isMember(info, one.who, one.whoMachine)
-          && await stillShared(one.group, one.who, one.whoMachine)) requests.push(one);
+        else if (ACTIVE_STATUSES.has(requestStatus(one, at)) && isMember(info, root) && isMember(info, one.who)
+          && await stillShared(one.group, one.who, one.outgoing ? one.targetMachineKey : one.requesterMachineKey)) requests.push(one);
       }
       requests.sort((x, y) => x.updatedAt - y.updatedAt);
       const members = [];
-      for (const { author, machine } of info.members) {
-        if (author === root || blockedPeer({ author, machine })) continue;
-        if (knownDirectFriend(view, author, machine)) { members.push({ author, machine, status: 'friend' }); continue; }
+      for (const { author } of info.members) {
+        if (author === root || view.blocked.has(author)) continue;
+        if (knownDirectFriend(view, author)) { members.push({ author, status: 'friend' }); continue; }
         // 已结案（settled、dismissed、superseded、failed）的不看；在途的优先于历史终态，各取最近的一条。
-        const shown = requests.filter(one => one.who === author && one.whoMachine === machine).map(one => ({ one, status: requestStatus(one, at) })).filter(one => one.status);
+        const shown = requests.filter(one => one.who === author).map(one => ({ one, status: requestStatus(one, at) })).filter(one => one.status);
         const pick = shown.findLast(one => ACTIVE_STATUSES.has(one.status)) ?? shown.at(-1);
-        if (pick) members.push({ author, machine, status: pick.status, requestId: pick.one.requestId, expires: pick.one.deadline, ...(pick.one.group === group ? {} : { group: pick.one.group }),
+        if (pick) members.push({ author, status: pick.status, requestId: pick.one.requestId, expires: pick.one.deadline, ...(pick.one.group === group ? {} : { group: pick.one.group }),
           ...(pick.status === 'conflict' && pick.one.error ? { error: pick.one.error } : {}) });
-        else members.push({ author, machine, status: (await store.inboxPublicKey(group, author)) ? 'none' : 'no_inbox_key' });
+        else members.push({ author, status: inboxOf(info, author) ? 'none' : 'no_inbox_key' });
       }
       const pending = requests.filter(one => one.group === group && !one.outgoing && one.status === 'pending' && one.deadline > at)
         .map(({ requestId, requester, deadline, receivedAt }) => ({ requestId, requester, expires: deadline, receivedAt }));
@@ -1264,7 +1378,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
 
     /**
-     * 群内到其他活跃成员的确定性最短路（按双向邻居图，第一跳是本机实际绑定的直连好友）：`{ group, routes: [{ target: { author, machine }, route }] }`，
+     * 群内到其他在籍的人各台机器的确定性最短路（按双向邻居图，第一跳是本机实际绑定的直连好友）：`{ group, routes: [{ target: { author, machine }, route }] }`，
      * route 是含本机的 `[self, hop1, ..., target]`，不可达为 null；给了 `targetAuthor` 只列它。
      */
     async listGroupRoutes(group, targetAuthor) {
@@ -1273,7 +1387,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const routes = [];
       for (const target of graph.nodes.values()) {
         if (target.author === graph.self.author || (targetAuthor !== undefined && target.author !== targetAuthor)) continue;
-        routes.push({ target, route: findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor: target.author })?.fullRoute ?? null });
+        routes.push({ target, route: findShortestGroupRoute({ graph, targetAuthor: target.author, targetMachine: target.machine })?.fullRoute ?? null });
       }
       return { group, routes };
     },
@@ -1292,19 +1406,19 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
     appendGroupAttachment: ({ uploadId, offset, bytes } = {}) => attachments.appendUpload({ uploadId, offset, bytes }),
     commitGroupAttachment: ({ uploadId } = {}) => attachments.commitUpload({ uploadId, termOf: group => memberTerm(group).catch(() => null) }),
-    /** 经群内隧道向群友 `fromAuthor` 取附件：`{ group, fromAuthor, sha256, signal? }`，给 `{ sha256, size, bytes }`。 */
+    /** 经群内隧道向群友 `fromAuthor` 取附件：`{ group, fromAuthor, fromMachine?, sha256, signal? }`，给 `{ sha256, size, bytes }`。 */
     fetchGroupAttachment: options => tunnels.fetchGroupAttachment(options),
     /**
-     * 经群内隧道向群友 `fromAuthor` 取附件、流式写进本机存储，校验通过才原子收下：`{ group, fromAuthor, sha256, size?, signal?, onStart? }`，
+     * 经群内隧道向群友 `fromAuthor` 取附件、流式写进本机存储，校验通过才原子收下：`{ group, fromAuthor, fromMachine?（发出它的那台）, sha256, size?, signal?, onStart? }`，
      * 给 `{ sha256, size }`；`size` 是描述里写的大小，对不上不收；`onStart()` 在对方开始给正文时调。断线时已收的留着，下次接着取；本机已有同一份就不再取。之后用 readGroupAttachmentChunk 分段读回。
      */
-    async cacheGroupAttachment({ group, fromAuthor, sha256, size, signal, onStart } = {}) {
+    async cacheGroupAttachment({ group, fromAuthor, fromMachine, sha256, size, signal, onStart } = {}) {
       return attachments.receive({ group, termHash: await memberTerm(group), sha256, size },
-        (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, sha256, size, offset, signal }, started(sink, onStart))).finally(() => reclaimSoon(group));
+        (offset, sink) => tunnels.pullGroupAttachment({ group, fromAuthor, fromMachine, sha256, size, offset, signal }, started(sink, onStart))).finally(() => reclaimSoon(group));
     },
     /** 分段读回本机在 `group` 里发过或取回过的附件（退了群也能读）：`{ group, sha256, offset, length（1 到 48 KiB） }`，给 `{ offset, size, eof, bytes }`。 */
     async readGroupAttachmentChunk({ group, sha256, offset, length } = {}) {
-      if (!await requireStore().tip(group, root)) throw fail('invalid_state', '本机没有加入过这个群');
+      if (!await requireStore().entered(group, root)) throw fail('invalid_state', '本机没有加入过这个群');
       return attachments.readChunk({ context: group, sha256, offset, length });
     },
     /** 直连向好友 `peer` 的机器 `machine`（发出那条消息的那台）取单聊附件存进本机：`{ peer, machine, sha256, size?, signal?, onStart? }`，同 cacheGroupAttachment；失败的意思见 pullDirectAttachment。 */
@@ -1337,9 +1451,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     openAttachment: options => attachments.openLocal(options),
     /** 此刻本机有哪些附件，见 attachments.mjs 的 holding。 */
     heldAttachments: () => attachments.holding(),
-    /** 群里带附件的消息（看得见、没撤回的），新的在前：`[{ id, author, attachments }]`。 */
+    /** 群里带附件的消息（看得见、没撤回的），新的在前：`[{ id, author, machine, attachments }]`。 */
     attachedMessages: group => requireStore().attached(group, { blocked: view.blocked }),
-    /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
+    /** 经群内隧道拨群友的端点：`{ group, targetAuthor, targetMachine?, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
     /** 单聊的「正在输入」，见 group-tunnel.mjs。 */
     openTyping: options => tunnels.openTyping(options),

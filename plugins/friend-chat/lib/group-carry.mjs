@@ -1,0 +1,63 @@
+// 搬运记录：同一个人的几台机器之间补齐群事件。群日志每台各存一份，群友只需送达其中一台；那台把每条入账的事件原件包进一条自己签的
+// Accord 记录 `friend-chat/group-carry`（id 与事件相同，body `{ v: 1, record }`），受众为空，宿主因此只在本人自己的机器之间同步它，不给任何好友。
+// 收的一方解出原件，照样逐条经宿主验签、状态机验收，不因为是自己搬来的就相信。
+// 空间里只有一台机器时不写；之后多了机器，再从头补写。
+import { ACCORD } from './group-accord.mjs';
+import { isGroupId, originalOf } from './group-events.mjs';
+
+export const CARRY_KIND = 'friend-chat/group-carry';
+const PAGE = 100, READ = 200;
+
+/** `invalid_input`（太大等）重试也没用，跳过；其余失败抛出，由调用方稍后再来。 */
+export function createCarry(coda) {
+  // carried：目录里已有的搬运记录 ID；cursors：群 → 日志里已处理到哪。
+  const carried = new Set(), cursors = new Map();
+  return {
+    reset() { carried.clear(); cursors.clear(); },
+
+    /**
+     * 读本人 `root` 的搬运记录，没见过的按群交给 `take(group, 原件[])`；它答各条的 status，待决的下次再交。记录新的在前，平时读到整页都见过就停；
+     * 别的机器离线后补上来的可能排在后面，`full` 时读完全部。
+     */
+    async read(root, take, { full }) {
+      const fresh = new Map(), seen = new Set();
+      let cursor;
+      do {
+        const page = await coda.query(ACCORD, 'records', { kind: CARRY_KIND, author: root, limit: READ, ...(cursor ? { cursor } : {}) });
+        const records = page?.records ?? [], met = records.length > 0 && records.every(({ id }) => carried.has(id));
+        for (const { id, body } of records) {
+          const original = body?.record, group = original?.body?.group;
+          if (carried.has(id) || original === null || typeof original !== 'object' || original.id !== id || !isGroupId(group)) continue;
+          if (!fresh.has(group)) fresh.set(group, []);
+          fresh.get(group).push(originalOf(original));
+        }
+        cursor = page?.nextCursor;
+        if (seen.has(cursor) || (met && !full)) break;
+        seen.add(cursor);
+      } while (cursor);
+      for (const [group, records] of fresh) {
+        const statuses = await take(group, records);
+        records.forEach((record, index) => { if (statuses[index] !== 'pending') carried.add(record.id); });
+      }
+    },
+
+    /** 把群 `group` 日志里目录还没有的事件写成搬运记录；`exportEvents` 见 group-store.mjs。 */
+    async write(root, group, exportEvents, going) {
+      for (;;) {
+        const page = await exportEvents(group, { after: cursors.get(group), limit: PAGE });
+        for (const record of page.events) {
+          if (carried.has(record.id)) continue;
+          if (!going()) return;
+          try { await coda.call(ACCORD, 'publish', { kind: CARRY_KIND, id: record.id, body: { v: 1, record }, audience: [], expectAuthor: root }); } catch (e) {
+            if (e?.code !== 'invalid_input') throw e;
+            console.error('[friend-chat] 有一条群事件搬不到本人的其他电脑：', e.message);
+          }
+          if (!going()) return;
+          carried.add(record.id);
+        }
+        if (page.nextCursor) cursors.set(group, page.nextCursor);
+        if (!page.more) return;
+      }
+    },
+  };
+}

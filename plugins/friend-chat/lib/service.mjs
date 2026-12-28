@@ -171,6 +171,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     if (groupRoot) for (const info of await groups.listGroups()) {
       if (info.active || info.history) listed.push({ ...info, head: await groups.head(info.group) });
     }
+    // 本人几台机器都有这些群，只由其中一台发布会话。
+    const claimed = groups?.claimSessions ? await groups.claimSessions(listed.map(one => one.group), provide) : null;
     const titles = identityTitles([...roots, ...state.peers.friends.map(friend => friend.author), ...[...headsOf.values()].flatMap(heads => [...heads.keys()]),
       ...listed.flatMap(one => one.members.map(member => member.author))]);
     for (const [root, heads] of headsOf) {
@@ -194,6 +196,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     }
     const container = { id: `${groupRoot}:groups`, title: '群聊' };
     for (const one of listed) {
+      if (claimed && !claimed.has(one.group)) continue;
       const reason = !one.active ? LEFT : state.canSign ? null : state.peers.reason ?? EXPIRED;
       entries.set(`${groupRoot}:${one.group}`, {
         spec: { title: one.title, container },
@@ -229,6 +232,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   // 关了会话投影：撤下本插件在本机发布的会话记录（状态目录里的历史文件不动），也不再排到期重算。
   async function withdraw() {
+    await groups?.claimSessions?.([], false);
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (published?.size === 0) return;
@@ -305,11 +309,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const known = root === selfRoot && !blocked.has(peer) && friends.some(friend => friend.author === peer), machines = directPeers(accord).get(conv)?.machines;
     return messages.map(message => ({ ...message, from: message.author !== peer || !known ? undefined : machines?.has(message.machine) ? message.machine : null }));
   }
-  // 群里同上：在籍成员从群里钉死的机器取；自己发的、自己或对方已退群的取不到了。
+  // 群里同上：在籍成员从签发那条消息的机器取；自己发的（含本人另一台发的）、自己或对方已退群的取不到了。
   async function groupFiles(root, group) {
     if (groups.selfRoot() !== root) return [];
     const messages = await groups.attachedMessages(group), { active, members } = await groups.getGroup(group);
-    return messages.map(message => ({ ...message, from: message.author !== root && active ? members.find(member => member.author === message.author)?.machine : undefined }));
+    return messages.map(message => ({ ...message, from: message.author !== root && active && members.some(member => member.author === message.author) ? message.machine : undefined }));
   }
   // 一段对话里没撤回的消息带着的每份附件与预览图，新的在前，原件紧跟在自己的预览图后面；形状见 fetcher.mjs，另带描述里的 mime 与来处 from。
   async function filesIn(root, context) {
@@ -319,7 +323,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       const source = `${context}\n${author}\n${from}`;
       const file = ({ sha256, size, mime }, more) => ({ context, author, from, source, key: `${source}\n${id}\n${sha256}\n${size}`, sha256, size, mime, ...more,
         fetch: options => direct ? groups.cacheDirectAttachment({ peer: author, machine: from, sha256, size, ...options })
-          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, sha256, size, ...options }) });
+          : groups.cacheGroupAttachment({ group: context, fromAuthor: author, fromMachine: from, sha256, size, ...options }) });
       return attachments.flatMap(({ preview, ...original }) => {
         const first = preview && file(preview);
         return first ? [first, file(original, { after: first.key })] : [file(original)];
@@ -470,7 +474,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   }
 
   // 群里发文字、附件（`media`，见 outgoingMedia）、只当提到的引用（不带 target）与撤回、回应：已退群或本机证书不能签名时不写入、不改 head。
-  // 内容序号按任期递增，同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
+  // 同一次调用重跑靠签进事件的 `call` 认出已签过的那条。
   async function postGroup({ root, group }, input, ctx, media) {
     const call = eventIdOf(ctx.id), before = await groups.postedMessage(group, call);
     if (before) return { message: before };
@@ -479,7 +483,7 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     const { active } = await groups.getGroup(group), state = standing(await coda.get(ACCORD));
     if (!active) throw coda.error('invalid_state', LEFT, { effects: 'none' });
     if (!state.canSign) throw coda.error('invalid_state', state.peers.reason ?? EXPIRED, { effects: 'none' });
-    // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回的 cursor 就是当时发布的 head。
+    // 同一个群的 post 一条接一条：落盘、发布 head、返回 cursor 三步做完下一条才开始，返回所签消息自己的 cursor。
     return inOrder(group, async () => {
       const { sent: already, author } = await groups.checkInteraction(group, input);
       if (already) return { message: already };
@@ -496,8 +500,8 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       const sent = media ? await sendAttached(media.files, { group }, ctx.signal, () => groups.postedMessage(group, call), attachments => say(undefined, { attachments, caption: media.caption }))
         : await say(parts.some(part => part.type === 'reference') ? parts : undefined);
       await exclusive(project);
-      // 与 read 里同一条消息的 id（`作者/任期/序号`）一致。
-      return { message: { id: `${root}/${sent.id.slice(group.length + 3)}`, cursor: sent.cursor } };
+      // 与 read 里同一条消息的 id（`作者/事件哈希`）一致。
+      return { message: { id: `${root}/${sent.id.slice(group.length + 1)}`, cursor: sent.cursor } };
     });
   }
 
