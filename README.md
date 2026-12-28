@@ -219,31 +219,20 @@ Claude 插件启动 SDK 时固定传入 `CLAUDE_CODE_ENTRYPOINT=coda`，覆盖�
 这是针对上游 [SDK 入口消耗更多 5 小时订阅额度](https://github.com/anthropics/claude-code/issues/97074)的临时处理，额度仍以上游报告为准，不承诺固定节省比例。
 该变量还参与 Claude Code 的功能分类；升级 SDK 时须复核审批、子 Agent 与后台任务的行为。更新插件后，新启动的会话进程才使用新标记。
 
-### Claude 缓存过期前压缩
+### Agent 插件怎样支持缓存过期前压缩
 
-Claude 的设置「缓存过期前压缩」（`claude.idleCompaction`，默认关）：会话停下后还要接着用时，在主线程的一小时提示词缓存过期前压缩一次上下文，
-同 `/compact`。摘要趁缓存还热时生成，回来接着做的那一轮只需缓存摘要，不必按原价重新缓存整段对话。判断全在插件的流程里，Agent 只报数据、只执行。
+什么时候压由 Coda 自带的会话生命周期插件统一判断（设置 `session.idleCompaction`，对所有 Agent 生效，规则见 Coda 的 docs/extensions/plugins.md「内置插件：会话生命周期」）。
+Agent 插件不带自己的策略和开关，只做下面三件事，做全了就自动生效：
 
-- **流程**：插件自带的生命周期流程「Claude 缓存过期前压缩」（`.coda/workflows/claude-compaction.bpmn`）以 `coda:agents="claude-sdk"`
-  只跟随 Claude SDK 的会话，一个会话一条运行，平时不占内存，只在会话事实变化或自己的计时到点时被唤醒；做了什么、为什么没做，都记在运行里。
-  它只读会话事实、只请 Agent 压缩，不改会话自己的状态：不登记活动、不改等待、不发布阶段。
-- **条件**：设置打开；进程在、没在跑一轮；还要接着用（置顶了，或在等你、等 Coda 跑的流程与子会话、等 Agent 自己的后台命令、子 Agent 与定时：
-  事实 `pinned`、`input`、`waitsForSystem`、`background`、`scheduled`）；缓存是一小时的、上下文不少于 15 万 token；最后一次请求之后没有压缩过
-  （最近一件事已经是压缩就不再压，不管是谁压的），也还没为这次请求请过。照 Claude Code 2.1.296 自带的空闲压缩
-  （启不启用由 Anthropic 的远程开关定，默认关，设置 `idleCompaction` 只能关不能开）：在缓存寿命的 9/10，即最后一次请求后 54 分钟，执行动作
-  `compact-session`；期间事实变了就重看，最后一次请求没变时期限不变；到点已过 58 分钟（机器睡过、后端停过，缓存多半已失效）就不压。
-  Claude Code 那边还看额度是否接近上限，Coda 看不到额度，这里不看。
-- **Agent 报什么**：每轮结束时，入口在 `usage_update` 的 `_meta.coda` 里带上主线程缓存的情况，Coda 原样作为会话事实 `usage`：
-  `lastRequestAt`（最后一次请求模型的时刻，缓存最后被用到；压缩那一轮不算）、`contextTokens`（那次请求带的上下文 token 数）、
-  `cacheTtl`（`PT1H` 或 `PT5M`，从回复写缓存的明细看出）、`compactedAt`（最近一次压缩，Claude Code 自动的、`/compact` 的、Coda 请的都算）。
-  `usage_update` 的 `used` 同样取主线程最近一次请求的上下文量（含缓存读取与写入），压缩后取摘要留下的 token 数；
-  不累加一轮中的多次请求，也不包含子 Agent 的上下文。尚无上下文量时不显示窗口用量；`cost` 保留 SDK 报的累计费用估算。
-- **压缩那一轮**：入口在 `initialize` 的 `agentCapabilities._meta.coda` 里声明 `compact: {}`，收到 `_coda/session/compact`（`{ sessionId }`，
-  两轮之间也可以发）就往 SDK 的输入送一条 `/compact`。这一轮不归 Coda 的哪个 `session/prompt`，也不登记活动；Coda 只看到 `compaction_update`，
-  命令输出不转成回复。期间 Coda 发来的一轮排在它后面照常回复，插话回 `promptRequired`。压完回答 `{ compacted: true, before, after }`（前后的
-  上下文 token 数）；会话没在运行、正在跑一轮、压缩失败或没压成，回 `{ compacted: false, reason }`。
-- 会话事实 `pinned`、`usage`，动作 `compact-session` 与流程属性 `coda:agents` 由 Coda 提供（见 Coda 仓 docs/workflows.md「生命周期流程」与
-  docs/agent-protocol.md），Coda 还没有这些时，这条流程读不进来，不会运行。
+- **声明**：`initialize` 的 `agentCapabilities._meta.coda` 里带 `compact: {}`。
+- **执行**：收到 `_coda/session/compact`（`{ sessionId }`，两轮之间也会发）就压缩。压完答 `{ compacted: true, before, after }`（前后的上下文 token 数）；
+  会话没在运行、正在跑一轮、压缩失败或没压成，答 `{ compacted: false, reason }`。期间 Coda 发来的一轮排在它后面。过程照常用 `compaction_update` 上报。
+- **报数据**：每轮结束时在 `usage_update` 的 `_meta.coda` 里带 `lastRequestAt`（主线程最后一次请求模型的时刻；压缩那一轮不算）和
+  `contextTokens`（那次请求带的上下文 token 数），压缩过的再带 `compactedAt`（最近一次压缩，不管是谁压的）。前两项缺一就不会提前压。
+
+目前只有 Claude 做全了。它的做法：收到请求就往 SDK 的输入送一条 `/compact`，这一轮不归 Coda 的哪个 `session/prompt`，也不登记活动，命令输出不转成回复，期间插话回 `promptRequired`。
+`usage_update` 的 `used` 取主线程最近一次请求的上下文量（含缓存读取与写入），压缩后取摘要留下的 token 数；不累加一轮中的多次请求，也不包含子 Agent 的上下文。
+尚无上下文量时不显示窗口用量；`cost` 保留 SDK 报的累计费用估算。它还报 `cacheTtl`（`PT1H` 或 `PT5M`，从回复写缓存的明细看出），现在的规则一律按一小时算，不看它。
 
 ### Claude Ultracode
 
