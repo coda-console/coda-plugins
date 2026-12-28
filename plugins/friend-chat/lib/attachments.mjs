@@ -9,7 +9,7 @@
 // 没发成的消息（release）撤回自己新加的，撤回了的消息（withdraw）收回它在那个对话里的那种用途；没有任何用途了才删正文。索引的读改写一个接一个。
 // 旧版（v1）的索引分 `blobs`（分享）与 `cache`（取回）两张表、正文分两个目录，第一次读索引时并成一份。
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { appendFile, chmod, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -190,6 +190,8 @@ export function createAttachments(dir, { now = Date.now } = {}) {
       const scope = scopeOf(where), temp = await incomingPath(randomUUID()), hash = createHash('sha256');
       let size = 0;
       try {
+        // 先建好临时文件再开抄：读的一头立刻出错时，写流晚到的打开不会在下面删掉之后再建出它。
+        const handle = await open(temp, 'wx', 0o600);
         await pipeline(bytes ? [bytes] : createReadStream(path), async function* measured(source) {
           for await (const chunk of source) {
             size += chunk.length;
@@ -197,7 +199,7 @@ export function createAttachments(dir, { now = Date.now } = {}) {
             hash.update(chunk);
             yield chunk;
           }
-        }, createWriteStream(temp, { mode: 0o600, flags: 'wx' }), { signal });
+        }, handle.createWriteStream(), { signal });
         sizeOk(size);
         const { sha256 } = await keep(scope, 'sent', { sha256: hash.digest('hex'), size }, temp, batch);
         return { sha256, size };

@@ -303,6 +303,44 @@ test('已签发邀请、存 invited 失败，重启时这群日志坏了被隔�
   assert.equal((await pendingOf(a, group)).some(one => one.requestId === requestId), false, '待审消失');
 });
 
+test('搬运补回的有效邀请已入账、记 invited 又失败一次：同一进程无新事件的重扫仍推进为 invited，健康群的搬运读写照常', async t => {
+  const trioed = await trio(t), { net, a, group } = trioed, a2 = await net.node('A2', { sameRoot: a });
+  const { group: other } = await a.engine.createGroup({ title: '只有本人' });
+  await until(async () => (await a2.engine.listGroups()).filter(one => [group, other].includes(one.group)).length === 2, 'A2 经搬运补齐两个群');
+  const requestId = await approvedButPending(t, trioed);
+  const [{ record: invited }] = (await createGroupStore(a.dir, a.root).friendEvents(group)).filter(({ record }) => record.body.type === 'friend-invite');
+  await until(() => net.carries.has(`${a.root}\n${invited.id}`), 'A 搬出了邀请');
+  await a.stop();
+  await breakLog(a, group);
+  await a2.engine.sendText(other, 'A 停机时 A2 说');
+  // 启动后从搬运补回邀请、入账，接着记 invited 的那次写不进。
+  const rename = fsp.rename, path = secretsPath(a);
+  let failed = false;
+  const stub = t.mock.method(fsp, 'rename', async (from, to) => {
+    if (to === path && !failed && JSON.parse(await readFile(from, 'utf8')).incomingRequests[requestId]?.status === 'invited') {
+      failed = true;
+      throw Object.assign(new Error('写盘失败'), { code: 'EIO' });
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+  t.mock.method(console, 'error', () => {});
+  await a.start();
+  await a.settled();
+  assert.ok(failed, '记 invited 失败了一次');
+  assert.ok(await createGroupStore(a.dir, a.root).has(group, eventHash(invited)), '邀请已入账');
+  assert.ok((await a.texts(other)).includes('A 停机时 A2 说'), '健康群照常收');
+
+  // 不重启、没有新事件：之后的重扫（本机搬出触发的、延后重试的）再对照一次。
+  await net.clock.advance(RETRY_MAX);
+  await a.settled();
+  assert.equal((await secretsOf(a)).incomingRequests[requestId].status, 'invited');
+  assert.equal((await pendingOf(a, group)).some(one => one.requestId === requestId), false, '待审消失');
+  await a.engine.sendText(other, 'A 恢复后说');
+  await until(async () => (await a2.texts(other)).includes('A 恢复后说'), 'A2 经搬运收到');
+});
+
 test('已签发邀请、存 invited 失败，本人另一台更早签的退群让它作废：重新入群、重启后搬来重复原件，申请仍待审', async t => {
   const trioed = await trio(t), { net, a, b, group } = trioed, a2 = await net.node('A2', { sameRoot: a });
   await until(async () => (await a2.engine.listGroups()).some(one => one.group === group), 'A2 经搬运补齐');

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import fsp, { mkdir, readFile, rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { deriveGroupId, eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
@@ -454,6 +454,88 @@ test('Bob 从 0.12.0 存下无代次位置 6 后离线，mini 升级隔离重建
   assert.deepEqual(pulls(), ['6', undefined, '100'], '长读接着前进，不再重拉');
 });
 
+test('0.12.0 的 Bob 存下位置 6 后离线，mini 重建成三条资格事件再发第 4 条：pull 与 events 都明确拒绝、提示升级，Bob 升级后从头补齐；新版首次连接的 Carol 照常同步', async t => {
+  const net = groupNetwork(t), old = await oldModules('0.12.0');
+  const air = await net.node('air'), mini = await net.node('mini', { sameRoot: air }), bob = await net.node('bob', { lib: old }), current = mini.lib;
+  net.befriend(mini, bob);
+  const { group } = await mini.engine.createGroup({ title: '旧收端' });
+  await invite(mini, bob, group);
+  await air.stop();
+  net.offline(air);
+  t.mock.method(console, 'error', () => {});
+  const path = join(groupDir(mini, group), 'events.ndjson'), readLines = async () => (await readFile(path, 'utf8')).trim().split('\n');
+  const cursorOnMini = async () => (await old.createGroupStore(bob.dir, bob.root).meta(group)).peerCursors[mini.machine], tail = async () => String((await readLines()).length);
+  for (const text of ['b1', 'b2', 'b3']) await bob.engine.sendText(group, text);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return await cursorOnMini() === '6' && await tail() === '6'; }, '0.12.0 的 Bob 存下位置 6');
+  await mini.settled();
+
+  // Bob 离线、拒收 mini 的 push；三条 text 的搬运记录不在了，mini 隔离重建只剩三条资格事件，再发第 4 条。
+  net.offline(bob);
+  bob.gate = sent => (sent.from === mini.name && sent.stream === 'sync' && sent.body?.op === 'push' ? new Response(null, { status: 503 }) : undefined);
+  for (const line of (await readLines()).slice(3)) net.carries.delete(`${mini.root}\n${JSON.parse(line).record.id}`);
+  await mini.stop();
+  await fsp.writeFile(path, `${(await readLines()).at(-1)}\n`);
+  await mini.start();
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group) && (await mini.engine.getGroup(group)).size === 3, 'mini 重建出三条资格事件');
+  await mini.engine.sendText(group, '第 4 条');
+  assert.equal(await tail(), '4');
+
+  const mark = net.log.length, fromBob = stream => net.log.slice(mark).filter(one => one.from === bob.name && one.to === mini.name && one.stream === stream);
+  net.online(bob);
+  const answered = () => fromBob('sync').filter(one => one.body?.op === 'pull' && one.status !== undefined);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return answered().length >= 2 || fromBob('events').length > 0; }, 'Bob 重连');
+  const pulls = answered();
+  assert.deepEqual([...new Set(pulls.map(one => `${one.body.after}/${one.body.generation}/${one.status}`))], ['6/undefined/409'], 'pull 明确拒绝');
+  assert.ok(pulls.length >= 2, 'Bob 一直在重试');
+  assert.deepEqual(fromBob('events'), [], '没当成同步成功去长读');
+  assert.equal(await cursorOnMini(), '6');
+  assert.equal((await bob.texts(group)).includes('第 4 条'), false);
+  // 旧版长读也只带 after：同样明确拒绝，不给空的长读。
+  const suffix = `/${[`link:${mini.name}`, 'coda-tailnet/test', 'friend-chat/group-sync@1', mini.syncRecordId].map(encodeURIComponent).join('/')}/streams/events`;
+  const refused = await bob.open({ suffix, search: `?group=${encodeURIComponent(group)}&after=6` });
+  assert.equal(refused.status, 409);
+  assert.match((await refused.json()).error, /升级/);
+
+  // Bob 升级：带着无代次的位置 6 按第 0 代问，mini 从头给；之后的长读带代次前进。
+  await bob.stop();
+  bob.lib = current;
+  await bob.start();
+  const generation = (await ledger(mini).exportEvents(group, { limit: 1 })).generation;
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await bob.texts(group)).includes('第 4 条'); }, '升级后的 Bob 补齐第 4 条');
+  await until(async () => await cursorOnMini() === await tail(), 'Bob 存下这一代的末尾');
+  assert.equal((await ledger(bob).meta(group)).peerGenerations[mini.machine], generation);
+  await mini.engine.sendText(group, '长读');
+  await until(async () => (await bob.texts(group)).includes('长读') && await cursorOnMini() === await tail(), 'Bob 经长读收到并前进');
+
+  // 新版的 Carol 首次连接这个重建群，本地没有游标。
+  const carol = await net.node('carol');
+  net.befriend(mini, carol);
+  await invite(mini, carol, group);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await carol.texts(group)).includes('长读'); }, 'Carol 补齐');
+  await mini.engine.sendText(group, '给 Carol');
+  await until(async () => (await carol.texts(group)).includes('给 Carol') && (await ledger(carol).meta(group)).peerCursors[mini.machine] === await tail(), 'Carol 经长读收到并前进');
+  assert.equal((await ledger(carol).meta(group)).peerGenerations[mini.machine], generation);
+});
+
+// 只对 `match(...参数)` 为真的 fs/promises `method` 调用注入 EACCES，与运行测试的 Unix 用户权限无关；`restore()` 撤销（清理时也撤销），`denied()` 数注入了几次。
+function denyFs(t, method, match) {
+  const real = fsp[method];
+  let count = 0, on = true;
+  const stub = t.mock.method(fsp, method, async (...args) => {
+    if (on && match(...args)) { count += 1; throw Object.assign(new Error('没有权限'), { code: 'EACCES' }); }
+    return real(...args);
+  });
+  syncBuiltinESMExports();
+  const restore = () => {
+    if (!on) return;
+    on = false;
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  return { restore, denied: () => count };
+}
+
 test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群原件不动、不投影', async t => {
   const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
   const { group: healthy } = await air.engine.createGroup({ title: '123' });
@@ -466,8 +548,8 @@ test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群�
   const isolated = join(mini.dir, 'roots', digest(mini.root), 'groups-v2-isolated');
   await mkdir(groupDir(mini, broken), { recursive: true });
   await fsp.writeFile(path, bad);
-  await mkdir(isolated, { recursive: true });
-  await fsp.chmod(isolated, 0o000);
+  // 移进隔离处的 rename 没有权限。
+  const fault = denyFs(t, 'rename', (from, to) => String(to).startsWith(`${isolated}${sep}`));
   t.mock.method(console, 'error', () => {});
   try {
     await mini.start();
@@ -478,7 +560,8 @@ test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群�
     await mini.engine.sendText(healthy, 'mini 照常发');
     await until(async () => (await air.texts(healthy)).includes('mini 照常发'), 'Air 收到');
     assert.equal(await readFile(path, 'utf8'), bad);
-  } finally { await fsp.chmod(isolated, 0o700); }
+    assert.ok(fault.denied() > 0, '隔离的 rename 遇到了 EACCES');
+  } finally { fault.restore(); }
 });
 
 // 群 `group` 的重建代次文件（身份账本根下，不在 groups-v2 里）。
@@ -492,7 +575,8 @@ test('只有一群的代次文件读不了（EACCES）：那群这一轮不可�
   await mini.stop();
   const marker = generationFile(mini, other), events = join(groupDir(mini, other), 'events.ndjson'), before = await readFile(events);
   await fsp.writeFile(marker, `${JSON.stringify({ v: 1, generation: 1, used: true })}\n`, { mode: 0o600 });
-  await fsp.chmod(marker, 0o000);
+  // 只有这群的代次文件读不了。
+  const fault = denyFs(t, 'readFile', file => String(file) === marker);
   const errors = t.mock.method(console, 'error', () => {});
   try {
     await mini.start();
@@ -504,7 +588,8 @@ test('只有一群的代次文件读不了（EACCES）：那群这一轮不可�
     await mini.engine.sendText(healthy, 'mini 照常发');
     await until(async () => (await air.texts(healthy)).includes('mini 照常发'), 'Air 收到');
     assert.deepEqual(await readFile(events), before, '原件不动');
-  } finally { await fsp.chmod(marker, 0o600); }
+    assert.ok(fault.denied() > 0, '代次文件的读取遇到了 EACCES');
+  } finally { fault.restore(); }
   await mini.stop();
   await mini.start();
   await mini.settled();

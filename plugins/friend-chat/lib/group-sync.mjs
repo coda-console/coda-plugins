@@ -5,8 +5,9 @@
 // - `POST sync`：`pull` 按游标分页补齐（双方都须是活跃成员），`push` 推送事件；来访者还不是成员时整批交给引擎的自证入群窄通道；
 // - `GET events`：长读 `after` 之后新入账的已过滤事件与最新邻居快照，定时写空行心跳；任一方退群、来访者被拉黑或流中止即结束。
 // 游标 `after` / `nextCursor` / 帧的 `cursor` 都是本机这一代日志的 logSeq（0.12.0 也这样用），代次另作可选的 `generation`（见 group-store.mjs）：
-// pull 请求带上来访者那份游标所属的代次，回答与每帧都带本机这一代；events 的查询参数只有 group 与 after（旧版不收别的），按本机这一代算。
-// 没带代次的请求（0.12.0 来访）一律按本机这一代算：它在本机隔离重建之前存的游标会被当成新日志里的位置，这个混跑组合补不回那一段。
+// pull 请求带上来访者那份游标所属的代次，回答与每帧都带本机这一代；events 另收可选的 `generation`（旧版不收别的，只发给报过代次的对端），由来访者按帧的代次核对。
+// 带了 after、没带代次的请求（0.12.0 来访）：本机没重建过（第 0 代）就按这一代算；重建过的，那个位置证明不了属于这一代日志，pull 与 events 都回 409、
+// 提示升级，不给空页或长读；升级后带上代次（没记的按第 0 代）从头补齐。不带 after 的从这一代开头给，新旧版都照常。
 // 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 与 peerGenerations 分页 pull，再挂 events 长读，
 // 断了退避重连。曾明确收到的代次（含 0）才记进 peerGenerations；对端的回答或帧里没有代次（0.12.0）就不记，与明确的第 0 代分开。
 // 对端这次不报代次（0.12.0，或退回了它）时，上次连接存下的位置没有凭据（对端可能在那之后隔离重建过，又退回了旧版）：每一轮 pull 头一回收到
@@ -26,6 +27,7 @@ export const MAX_EVENTS = 1000, PAGE = 100, RETRY_FIRST = 1000, RETRY_MAX = 60_0
 // 长读一帧至多 PAGE 条事件，每条正文至多 group-events.mjs 的 MAX_BODY_BYTES，读帧的行上限按它放宽。
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024, MAX_FRAME_BYTES = 8 * 1024 * 1024, HEARTBEAT = 30_000, NO_ENDPOINT = 'no_endpoint';
 
+const UPGRADE = '这个群在本机重建过日志，没带代次的同步位置无法确认，请把好友对话插件升级到 0.12.1 或更新后再同步';
 const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const refuse = (status, message) => json(status, { error: message });
 
@@ -182,7 +184,7 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   async function follow(link) {
     const { group, peer, ctrl: { signal } } = link;
     const { after, generation } = await cursorOf(link);
-    const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}` : ''}`, signal });
+    const response = await dial(peer, 'events', { search: `?group=${encodeURIComponent(group)}${after ? `&after=${after}${generation === undefined ? '' : `&generation=${generation}`}` : ''}`, signal });
     if (response.status !== 200) { await response.body?.cancel().catch(() => {}); throw new Error(`events 被拒：${response.status}`); }
     for await (const frame of coda.frames.read(response.body, { maxBytes: MAX_FRAME_BYTES })) {
       // 对端按它这一代（或旧版不分代）解读了这台所持的位置：这一帧的位置没有凭据，不推进游标，断开重新 pull。
@@ -193,6 +195,8 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   }
 
   // ---- 入站 ------------------------------------------------------------------------------------------------------------
+  // 来访者给的位置没带代次、本机这群又重建过：证明不了它属于这一代日志（见文件头）。
+  const unproven = async (group, after, generation) => after !== undefined && generation === undefined && await host.ledger().rebuilt(group);
   async function onInvite(request, ctx) {
     const peer = host.visitor(ctx.caller);
     if (!peer) return refuse(403, '不接受这位好友的邀请');
@@ -211,6 +215,7 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
     if (!standing.self) return refuse(403, '本机不是这个群的成员');
     if (body.op === 'pull') {
       if (!standing.peer) return refuse(403, '来访者不是这个群的成员');
+      if (await unproven(group, body.after, body.generation)) return refuse(409, UPGRADE);
       let page;
       try { page = await host.page(group, body.after, body.limit ?? PAGE, body.generation); } catch (e) { return refuse(400, e.message); }
       return json(200, { events: page.events, nextCursor: page.nextCursor, generation: page.generation, hasMore: page.more, neighbors: host.visibleNeighbors(info) });
@@ -224,9 +229,10 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   }
 
   async function onEvents(request, ctx) {
-    const peer = host.visitor(ctx.caller), { group, after } = ctx.input;
+    const peer = host.visitor(ctx.caller), { group, after, generation: held } = ctx.input;
     if (!peer) return refuse(403, '不与这位好友同步');
     if (!host.canFollow(await host.ledger().info(group), peer)) return refuse(403, '双方须都是这个群的成员');
+    if (await unproven(group, after, held)) return refuse(409, UPGRADE);
     const encoder = new TextEncoder(), sub = { group, peer, ended: false, wake() {}, close() {} };
     const body = new ReadableStream({
       start(controller) {

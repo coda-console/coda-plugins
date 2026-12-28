@@ -10,10 +10,11 @@ const PAGE = 100, READ = 200;
 
 /** `invalid_input`（太大等）重试也没用，跳过；其余失败抛出，由调用方稍后再来。 */
 export function createCarry(coda) {
-  // carried：目录里已有的搬运记录 ID；cursors：群 → 日志里已处理到哪 `{ after, generation }`。
-  const carried = new Set(), cursors = new Map();
+  // carried：目录里已有的搬运记录 ID；retry：交给 take 时那群失败了的，写的一侧照样当已有，读的一侧下次还交；cursors：群 → 日志里已处理到哪 `{ after, generation }`。
+  const carried = new Set(), retry = new Set(), cursors = new Map();
+  const done = id => carried.has(id) && !retry.has(id);
   return {
-    reset() { carried.clear(); cursors.clear(); },
+    reset() { carried.clear(); retry.clear(); cursors.clear(); },
 
     /**
      * 读本人 `root` 的搬运记录，没见过的按群交给 `take(group, 原件[])`；它答各条的 status，待决的下次再交。记录新的在前，平时读到整页都见过就停；
@@ -24,10 +25,10 @@ export function createCarry(coda) {
       let cursor;
       do {
         const page = await coda.query(ACCORD, 'records', { kind: CARRY_KIND, author: root, limit: READ, ...(cursor ? { cursor } : {}) });
-        const records = page?.records ?? [], met = records.length > 0 && records.every(({ id }) => carried.has(id));
+        const records = page?.records ?? [], met = records.length > 0 && records.every(({ id }) => done(id));
         for (const { id, body } of records) {
           const original = body?.record, group = original?.body?.group;
-          if (carried.has(id) || original === null || typeof original !== 'object' || original.id !== id || !isGroupId(group)) continue;
+          if (done(id) || original === null || typeof original !== 'object' || original.id !== id || !isGroupId(group)) continue;
           if (!fresh.has(group)) fresh.set(group, []);
           fresh.get(group).push(originalOf(original));
         }
@@ -35,12 +36,19 @@ export function createCarry(coda) {
         if (seen.has(cursor) || (met && !full)) break;
         seen.add(cursor);
       } while (cursor);
-      // 一个群收不下（如日志隔离不成、读盘出错）不耽误别的群；这个群的都不记为已处理，抛出第一个错，由调用方稍后重读。
+      // 一个群收不下（如日志隔离不成、读盘出错、入账后私密状态写不进）不耽误别的群；这个群的都不记为已处理（同轮写出也不取消），抛出第一个错，由调用方稍后重读。
       let failure = null;
       for (const [group, records] of fresh) {
         let statuses;
-        try { statuses = await take(group, records); } catch (e) { failure ??= e; continue; }
-        records.forEach((record, index) => { if (statuses[index] !== 'pending') carried.add(record.id); });
+        try { statuses = await take(group, records); } catch (e) {
+          failure ??= e;
+          for (const { id } of records) retry.add(id);
+          continue;
+        }
+        records.forEach((record, index) => {
+          retry.delete(record.id);
+          if (statuses[index] !== 'pending') carried.add(record.id);
+        });
       }
       if (failure) throw failure;
     },
