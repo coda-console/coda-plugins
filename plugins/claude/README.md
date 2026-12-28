@@ -369,10 +369,12 @@ ACP 2.6.0 只使用默认 stable v1。逐项经过真实连接的解析测试：
 - **显示**：记录命令 `scripts/resource.mjs` 只输出登录入口（类型「Claude」，不带资源），额度资源由 Coda 按上面的通知写进目录；没有会话报告过时「Claude」出现在「添加资源」里。
 - **登录**：记录里的 `signIn` 对应操作 `sign-in`，由 `scripts/sign-in.mjs` 实现，它启动插件依赖的 Claude SDK 自带的 `claude auth login --claudeai`（与会话用的是同一个，不用 `PATH` 上另一份 Claude），
   运行机不打开浏览器（`BROWSER=/usr/bin/true`），也不导入环境里的 refresh token，而是发起新的网页登录。
-  只把 CLI 输出里官方的授权链接（`claude.ai/oauth/authorize` 或 `claude.com/cai/oauth/authorize`，带 `state` 与 `code_challenge`）用 `coda progress` 报给 Coda，其余输出不传出（可能带着授权码）；报完才算登录结束，报失败登录就失败；20 秒内没有链接、或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行（授权码交给 CLI 之后它的输出不传出）。
-  随后 `coda ask` 要授权码（`{ input: authorizationCode }`），用户贴回的授权码须是 `<码>#<state>` 且 `state` 与这次的链接相符，才交给 CLI；不符就结束登录，写「授权码不对」。CLI 没登成时写固定的「Claude 登录没有完成，请重新登录。」，不回显它的输出。
+  只把 CLI 输出里官方的授权链接用 `coda progress` 报给 Coda：地址只认 `claude.ai/oauth/authorize` 与 `claude.com/cai/oauth/authorize`，参数认两种写法，CLI 2.1.354 起「?」后只有一段不透明字符，更早的写明 `state` 与 `code_challenge`。其余输出不传出（可能带着授权码）；报完才算登录结束，报失败登录就失败。
+  20 秒内 CLI 给了登录链接或在等授权码、但链接认不出来，写「没有认出 Claude 给出的登录链接」；没给链接，或 CLI 在拿到授权码之前就退出（也不再去问授权码），原因取 CLI 说的最后一行，不算它「Paste code here if prompted」的输入提示。
+  随后 `coda ask` 要授权码（`{ input: authorizationCode }`），用户贴回的授权码须是完整的 `<码>#<state>` 才交给 CLI：缺了一半写「授权码不完整」。链接写明 `state` 的，不相符就结束登录，写「授权码不对」；链接不透明的，是不是这次登录的由 CLI 核对。
+  授权码交给 CLI 之后它的输出不传出，只认两句话换成固定的中文：说授权码不完整的（它会接着等下一个，登录在这里结束），与说授权码没有被接受的。其余没登成的写「Claude 登录没有完成，请重新登录。」；60 秒没有结果也结束登录。
   PKCE、令牌交换、凭据保存和续期都由 Claude CLI 负责，沿用服务账号的 `CLAUDE_CONFIG_DIR`。配置了 token 文件、OAuth token、API key 或云服务商时它们仍然优先，添加窗口里写明。
-  SDK 0.3.296 的登录输出与原生二进制包布局是这里的版本边界，升级时复核。
+  SDK 0.3.354 的登录输出与原生二进制包布局是这里的版本边界，升级时复核。
 
 ### 用量上报的模型身份
 
