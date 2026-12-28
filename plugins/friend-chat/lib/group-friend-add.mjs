@@ -167,22 +167,49 @@ export function createFriendAdd(coda, { accord, now, setTimer, clearTimer, host 
     expiryTimer?.unref?.();
   }
 
-  // 启动时按 requestId 对照私密状态与本人的群日志，补上中断留下的不一致：落盘了申请、却没追加出 friend-request 的出站申请关掉
+  // 按 requestId 对照私密状态与本人在账本 `from`（个人身份 `root`）里群 `group` 的日志，补上中断留下的不一致：落盘了申请、却没追加出 friend-request 的出站申请关掉
   // （销毁私钥，可重新申请）；已追加本人 friend-invite、却还记着待审的入站申请推进为 invited（不重复审批）。
-  // 已签发的从所有读得出的日志（含重建过的）里找；只有没重建过的完整日志才能凭「找不到」断定申请没签出，
-  // 日志隔离了、隔离不成或重建过的群，申请连同私钥留着，等自然过期或明确结案。
-  async function recoverFriendAdds(from, root) {
-    const issued = new Set(), intact = new Set();
-    for (const group of await from.groups()) {
-      if (!await from.rebuilt(group)) intact.add(group);
-      for (const { record } of await from.friendEvents(group)) if (record.author === root) issued.add(`${record.body.type}\n${group}\n${record.body.requestId}`);
+  // 已签发的从读得出的日志（含重建过的）里找；只有没重建过的完整日志才能凭「找不到」断定申请没签出，
+  // 日志隔离了、隔离不成或重建过的群，申请连同私钥留着，等自然过期或明确结案。读不了这个群就抛出。
+  // `open` 见 openRequests，同一批的各群共用、可能已过时：写前按 requestId 复核当下状态。`keep()` 为假（引擎已停或已换绑）就不再写。改了什么给 true。
+  const pendingOut = one => one.status === 'pending' && Object.hasOwn(one, 'recipientPrivateKey');
+  async function openRequests(from) {
+    return { outgoing: Map.groupBy(await from.outgoingWhere(pendingOut), one => one.group),
+      incoming: Map.groupBy(await from.incomingWhere(one => one.status === 'pending'), one => one.group) };
+  }
+  async function settleGroup(from, root, group, open, keep = () => true) {
+    const issued = { 'friend-request': new Set(), 'friend-invite': new Set() };
+    for (const { record } of await from.friendEvents(group)) if (record.author === root) issued[record.body.type].add(record.body.requestId);
+    let changed = false;
+    for (const { requestId } of await from.rebuilt(group) ? [] : open.outgoing.get(group) ?? []) {
+      if (issued['friend-request'].has(requestId)) continue;
+      const one = await from.outgoingRequest(requestId);
+      if (!keep()) return changed;
+      if (!pendingOut(one)) continue;
+      await from.closeOutgoingRequest(requestId, 'failed');
+      changed = true;
     }
-    for (const one of Object.values(await from.outgoingRequests())) {
-      if (one.status === 'pending' && Object.hasOwn(one, 'recipientPrivateKey') && intact.has(one.group) && !issued.has(`friend-request\n${one.group}\n${one.requestId}`)) await from.closeOutgoingRequest(one.requestId, 'failed');
+    const invited = (open.incoming.get(group) ?? []).map(one => one.requestId).filter(requestId => issued['friend-invite'].has(requestId));
+    return await confirmInvites(from, group, invited, keep) || changed;
+  }
+  // 本人在群 `group` 签发、此刻有效的 friend-invite 回给的申请 `requestIds`：逐条按 requestId 读，还待审的推进为 invited；
+  // 每次读完、写之前复核 `keep()`，为假就停下。改了什么给 true。
+  async function confirmInvites(from, group, requestIds, keep) {
+    let changed = false;
+    for (const requestId of requestIds) {
+      const one = await from.incomingRequest(requestId);
+      if (!keep()) break;
+      if (one?.group !== group || one.status !== 'pending') continue;
+      await from.saveIncomingRequest({ requestId, status: 'invited' });
+      changed = true;
     }
-    for (const one of Object.values(await from.incomingRequests())) {
-      if (one.status === 'pending' && issued.has(`friend-invite\n${one.group}\n${one.requestId}`)) await from.saveIncomingRequest({ requestId: one.requestId, status: 'invited' });
-    }
+    return changed;
+  }
+  // 启动时对照账本 `from` 里列得出的群 `groups`，待对照的申请一次读出、按群分好。
+  // 没列出的（隔离、隔离不成、代次读不了或记不下）等它读通恢复时再对照。
+  async function recoverFriendAdds(from, root, groups) {
+    const open = await openRequests(from);
+    for (const group of groups) await settleGroup(from, root, group, open);
   }
 
   // 每轮对齐的收尾：过期的申请结案（销毁私钥）、已互认为直连好友的申请结案、补完同一对作者两个方向都还开着的仲裁，
@@ -279,8 +306,21 @@ export function createFriendAdd(coda, { accord, now, setTimer, clearTimer, host 
   }
 
   return {
-    /** 载入账本 `from`（个人身份 `root`）时补上中断留下的不一致，在换上它之前调。 */
+    /** 载入账本 `from`（个人身份 `root`）时按启动枚举列出的群 `groups` 补上中断留下的不一致，在换上它之前调。 */
     recover: recoverFriendAdds,
+    /** 一批对照共用的待对照申请（出站、入站各读一次，按群分好）。 */
+    openRequests,
+    /** 运行中某个群重新读通：在群锁里按群对照，`open` 是这一批共用的 openRequests，见 settleGroup。改了什么给 true。 */
+    settle: (from, root, group, open, keep) => lock(group, () => settleGroup(from, root, group, open, keep)),
+    /**
+     * 搬运补回（或重复搬来）的本人 friend-invite，事件哈希 `hashes`：在群锁里读一次账本 `from` 这群此刻有效（未作废）的加好友事件，
+     * 只认其中本人（`root`）签发的、哈希对得上的 friend-invite，再按它们的 requestId 把还待审的申请推进为 invited（只作正向确认，不凭缺失结案）。
+     * `keep()` 为假就不再写。改了什么给 true。
+     */
+    confirmInvites: (from, root, group, hashes, keep) => lock(group, async () => {
+      const wanted = new Set(hashes), valid = (await from.friendEvents(group)).filter(({ record, hash }) => wanted.has(hash) && record.author === root && record.body.type === 'friend-invite');
+      return confirmInvites(from, group, valid.map(({ record }) => record.body.requestId), keep);
+    }),
     /** 换了个人身份：处理过的事件与重试时刻作废。 */
     reset() { seenFriend.clear(); retryAt.clear(); },
     /** 每轮对齐的收尾，见 sweepFriends。 */

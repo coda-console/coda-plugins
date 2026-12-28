@@ -11,7 +11,8 @@
 // - 重建代次：身份账本根下的 `<rootDir>/<groupHash>.rebuild.json`（临时文件也在这里，不进 groups-v2，旧版枚举群目录不会碰到）`{ v: 1, generation, used }`，没有即第 0 代。
 //   隔离时先原子写下新一代（上一代 + 1，used 为假），再 rename 坏目录：写不进就不动坏目录、这次扣住这个群；
 //   写下了而 rename 失败或进程就此中断，标记留着，下次隔离沿用这一代（used 为假说明这一代还没写过事件、没发出过游标），不回退也不白涨。
-//   这一代第一次往日志追加事件前把 used 记为真。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读；groups() 把这样跳过的群报给调用方。
+//   这一代第一次往日志追加事件前把 used 记为真；载入时日志已有事件而 used 仍为假（隔离后旧版只写了日志），在给出这一代的任何游标之前先记为真，
+//   记不下就同样只扣住这个群这一轮。代次文件读不了或认不出时只扣住这个群这一轮（不落回第 0 代、不改原件），下次访问再读；groups() 把这样跳过的群报给调用方。
 //   隔离目录只在隔离时用到，平时载入不读。
 //   对外同步游标（pull / events 的数字串）始终是这一代日志的 logSeq，与 0.12.0 一样能被旧版当日志位置用；代次另作 `generation` 随页给出。
 //   调用方给了 `generation` 而不是这一代的（隔离前对端手里的、上一次重建的），游标作废、从这一代日志的开头给，重复的由对端去重；没给的按这一代算。
@@ -114,6 +115,16 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     try { entry = { ...await replay(group), mark }; } catch (e) {
       if (!e?.unreplayable) throw e;
       entry = { state: createGroupState(group), size: 0, peerCursors: {}, peerGenerations: {}, pendingInvites: {}, pendingLeavePeers: [], isolated: true, mark: await isolate(digest(group), label, e) };
+    }
+    // 这一代还记着没用过、日志却已有事件（隔离后旧版填回的，它不写代次）：先记下用过，再给出这一代的游标；记不下就扣住这一群这一轮，下次再试。
+    if (!entry.isolated && entry.size > 0 && !mark.used) {
+      const used = { ...mark, used: true };
+      try { await writeMark(digest(group), used); } catch (e) {
+        const error = Object.assign(new Error(`${label}的第 ${mark.generation} 代重建代次没能记为已用（${e?.code ?? e?.message ?? e}），这一轮暂不可用`), { unreplayable: true, held: true });
+        console.error(`[friend-chat] ${error.message}`);
+        throw error;
+      }
+      entry.mark = used;
     }
     loaded.set(group, entry);
     return entry;
@@ -253,6 +264,14 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
     /** 本机发出的、收到的申请：`{ [requestId]: request }`（拷贝）。 */
     outgoingRequests: () => secretly(state => ({ result: state.outgoingRequests })),
     incomingRequests: () => secretly(state => ({ result: state.incomingRequests })),
+
+    /** 按 requestId 取一条本机发出的、收到的申请（拷贝），没有给 null。 */
+    outgoingRequest: requestId => secretly(state => ({ result: state.outgoingRequests[requestId] ?? null })),
+    incomingRequest: requestId => secretly(state => ({ result: state.incomingRequests[requestId] ?? null })),
+
+    /** 本机发出的、收到的申请里 `test(request)` 为真的那些（只拷贝它们）：`[request]`。 */
+    outgoingWhere: test => secretly(state => ({ result: Object.values(state.outgoingRequests).filter(test) })),
+    incomingWhere: test => secretly(state => ({ result: Object.values(state.incomingRequests).filter(test) })),
 
     /** 本机发出的申请结案、取消、忽略或过期：记下 `status`，立即删掉一次性收件私钥并落盘。没有这条给 null。 */
     closeOutgoingRequest: (requestId, status) => secretly(state => {

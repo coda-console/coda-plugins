@@ -9,7 +9,9 @@
 // 没带代次的请求（0.12.0 来访）一律按本机这一代算：它在本机隔离重建之前存的游标会被当成新日志里的位置，这个混跑组合补不回那一段。
 // 出站：引擎对每个本人在籍的群、每台能搬运的直连好友机器调 ensureLink：先按 state.json 的 peerCursors 与 peerGenerations 分页 pull，再挂 events 长读，
 // 断了退避重连。曾明确收到的代次（含 0）才记进 peerGenerations；对端的回答或帧里没有代次（0.12.0）就不记，与明确的第 0 代分开。
-// 所持位置有明确代次、对端这次却不报（退回了 0.12.0）：它回显的位置没有凭据，pull 不收这页、从头分页，收下原件后再记本轮的真实位置。
+// 对端这次不报代次（0.12.0，或退回了它）时，上次连接存下的位置没有凭据（对端可能在那之后隔离重建过，又退回了旧版）：每一轮 pull 头一回收到
+// 不报代次的回答、所用位置又不是本轮确认的，就不收这页、从头分页，收下原件后再记本轮的真实位置；本轮之后的分页与长读接着用刚确认的位置。
+// 不凭回显、空页或位置大小推断对端的历史。所持位置有明确代次而对端改为不报，同样从头。
 // 长读每帧的代次（没报即没有）须与所持位置的一致（对端隔离重建了、退回或升回了），否则这帧不推进游标，断开重新 pull。
 // 本机签的新事件另向已连上的群友 push（pushOut）。拨号前经 group-endpoint.mjs 读好友的名片拿到同步记录 ID。
 import { ACCORD } from './group-accord.mjs';
@@ -155,7 +157,8 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
   });
   async function pull(link) {
     const { group, peer, ctrl: { signal } } = link;
-    let introduced = false, restart = false;
+    // confirmed：本轮已收下过一页，此后读到的位置是本轮确认的。
+    let introduced = false, restart = false, confirmed = false;
     for (;;) {
       const { after, generation } = restart ? {} : await cursorOf(link);
       // 没记代次的位置按第 0 代问：本版对端这一代不是 0 就从头给。
@@ -163,9 +166,10 @@ export function createGroupSync(coda, { setTimer, clearTimer, heartbeatMs = HEAR
       // 对方还不认本机在籍（join 没送到）：把本人的入群证明推过去再拉一次。
       if (status === 403 && !introduced) { introduced = true; await introduce(link); continue; }
       if (status !== 200 || !Array.isArray(value?.events)) throw new Error(`pull 被拒：${status}`);
-      // 所持位置有明确代次、对端不再报代次：这页与它回显的位置都不收，从头分页确认。
-      if (after && generation !== undefined && value.generation === undefined) { restart = true; continue; }
+      // 对端不报代次，所持位置是上次连接存下的或带着明确代次：这页与它回显的位置都不收，从头分页确认。
+      if (after && (!confirmed || generation !== undefined) && value.generation === undefined) { restart = true; continue; }
       restart = false;
+      confirmed = true;
       await host.receive(group, [...value.events, ...Object.values(value.neighbors ?? {})]);
       if (typeof value.nextCursor === 'string') await saveCursor(link, value.nextCursor, value.generation);
       if (!value.hasMore) return;

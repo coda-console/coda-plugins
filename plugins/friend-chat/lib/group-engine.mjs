@@ -256,6 +256,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
           // 列表里没有的群（启动枚举之后才由旧进程写进同一账本等），搬来的全是已有原件也照常登记。
           await enlist(from, owner, group);
           if (from === store) await recoverInvites(from, owner, group, undelivered);
+          // 搬来的本人 friend-invite（重复搬来的也算，前次私密状态落盘失败靠它再试）：确认是这份账本里此刻有效的那条，才把还待审的申请推进为 invited。
+          const invites = records.filter(record => record.author === owner && record.body.type === 'friend-invite').map(eventHash);
+          if (from === store && invites.length && await friendAdd.confirmInvites(from, owner, group, invites, () => from === store && !stopped)) emit(group);
           return statuses;
         }, { full });
         if (full) {
@@ -374,11 +377,19 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (!known.has(group) && await from.entered(group, owner)) await register(from, owner, group);
   }
 
-  // 启动时没登记的 held 群再读一次：读通了就不再等，照启动枚举的规矩（没隔离就登记，不论本人入没入过，只有待处理邀请的也算）登记；还读不了的 60 秒后再试。
+  // 启动时没登记的 held 群再读一次：读通了，先在这份账本上对照本人签发过的加好友事件（已经因搬运等登记了的也对照；待对照的申请这一批读一次、
+  // 各群共用），再照启动枚举的规矩（没隔离就登记，不论本人入没入过，只有待处理邀请的也算）登记。对照成功才不再等，还读不了或没对照成的 60 秒后再试。
   async function revisit() {
-    const from = store, owner = root, waiting = held;
+    const from = store, owner = root, waiting = held, keep = () => from === store && !stopped;
+    let open;
     for (const group of [...waiting]) {
-      try { if (!known.has(group) && await from.listed(group)) await register(from, owner, group); } catch { continue; }
+      try {
+        if (await from.listed(group)) {
+          open ??= await friendAdd.openRequests(from);
+          if (await friendAdd.settle(from, owner, group, open, keep)) emit(group);
+          if (!known.has(group)) await register(from, owner, group);
+        }
+      } catch { continue; }
       if (from !== store || stopped) return;
       waiting.delete(group);
     }
@@ -467,8 +478,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
       const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map(), nextHeld = new Set();
       const nextInbox = nextStore ? (await nextStore.inboxKey()).publicKey : null;
-      if (nextStore) await friendAdd.recover(nextStore, nextRoot);
-      if (nextStore) for (const group of await nextStore.groups({ held: nextHeld })) {
+      // 群目录只枚举这一次：加好友对账与登记用同一份结果，这次没列出的（含代次读不了、记不下的）都进 held，读通后再登记、对账。
+      const listed = nextStore ? await nextStore.groups({ held: nextHeld }) : [];
+      if (nextStore) await friendAdd.recover(nextStore, nextRoot, listed);
+      for (const group of listed) {
         nextKnown.push(group);
         await recoverInvites(nextStore, nextRoot, group, nextInvites);
       }

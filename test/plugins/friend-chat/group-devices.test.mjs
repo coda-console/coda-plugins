@@ -402,6 +402,58 @@ test('Bob 持第 1 代位置 6 离线，mini 再次重建成三条资格事件�
   await until(async () => (await bob.texts(group)).includes('长读') && (await meta()).peerCursors[mini.machine] === await tail(), 'Bob 经长读收到并前进');
 });
 
+test('Bob 从 0.12.0 存下无代次位置 6 后离线，mini 升级隔离重建成三条资格事件、退回 0.12.0 再发第 4 条起的多页：Bob 本轮从头读一次、接着翻页，长读接着前进', async t => {
+  const { net, air, mini, bob } = await people(t), { group } = await mini.engine.createGroup({ title: '无代次' }), current = mini.lib;
+  const old = await oldModules('0.12.0');
+  await invite(mini, bob, group);
+  await air.stop();
+  net.offline(air);
+  t.mock.method(console, 'error', () => {});
+  const path = join(groupDir(mini, group), 'events.ndjson'), readLines = async () => (await readFile(path, 'utf8')).trim().split('\n');
+  const meta = async () => (await ledger(bob).meta(group)), tail = async () => String((await readLines()).length);
+  // mini 先退到 0.12.0，Bob 跟它同步到位置 6：回答没有代次，Bob 不记代次。
+  await mini.stop();
+  mini.lib = old;
+  await mini.start();
+  await mini.settled();
+  for (const text of ['b1', 'b2', 'b3']) await bob.engine.sendText(group, text);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return (await meta()).peerCursors[mini.machine] === '6' && await tail() === '6'; }, 'Bob 从 0.12.0 存下位置 6');
+  assert.equal(Object.hasOwn((await meta()).peerGenerations, mini.machine), false, 'Bob 没有代次可证明位置 6');
+  await mini.settled();
+
+  // Bob 离线、拒收 mini 的 push；三条 text 的搬运记录不在了，mini 用本版隔离重建只剩三条资格事件，再退回 0.12.0 追加。
+  net.offline(bob);
+  bob.gate = sent => (sent.from === mini.name && sent.stream === 'sync' && sent.body?.op === 'push' ? new Response(null, { status: 503 }) : undefined);
+  for (const line of (await readLines()).slice(3)) net.carries.delete(`${mini.root}\n${JSON.parse(line).record.id}`);
+  await mini.stop();
+  await fsp.writeFile(path, `${(await readLines()).at(-1)}\n`);
+  mini.lib = current;
+  await mini.start();
+  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group) && (await mini.engine.getGroup(group)).size === 3, 'mini 重建出三条资格事件');
+  assert.equal(await ledger(mini).rebuilt(group), true);
+  await mini.stop();
+  mini.lib = old;
+  await mini.start();
+  await mini.settled();
+  // 第 4 条起共 101 条，本轮要翻过一页。
+  const sent = ['第 4 条', ...Array.from({ length: 100 }, (_, index) => `补 ${index}`)];
+  for (const text of sent) await mini.engine.sendText(group, text);
+  assert.equal(await tail(), '104');
+
+  const mark = net.log.length, pulls = () => net.log.slice(mark).filter(one => one.from === bob.name && one.stream === 'sync' && one.body?.op === 'pull').map(one => one.body.after);
+  net.online(bob);
+  // mini 日志里的每一条 Bob 都有（消息页只看得到最近 100 条）。
+  const hasAll = async () => (await Promise.all((await readLines()).map(line => ledger(bob).has(group, eventHash(JSON.parse(line).record))))).every(Boolean);
+  await until(async () => { await net.clock.advance(RETRY_MAX); return await hasAll(); }, 'Bob 重连从头补齐第 4 条起的全部');
+  assert.equal((await ledger(bob).info(group)).texts, 3 + sent.length);
+  await until(async () => (await meta()).peerCursors[mini.machine] === await tail(), 'Bob 存下 0.12.0 日志里的真实位置');
+  assert.deepEqual(pulls(), ['6', undefined, '100'], '本轮只从头读一次，后续分页用本轮确认的位置');
+  assert.equal(Object.hasOwn((await meta()).peerGenerations, mini.machine), false, '0.12.0 没报代次，不记成第 0 代');
+  await mini.engine.sendText(group, '长读');
+  await until(async () => (await bob.texts(group)).includes('长读') && (await meta()).peerCursors[mini.machine] === await tail(), 'Bob 经长读收到并前进');
+  assert.deepEqual(pulls(), ['6', undefined, '100'], '长读接着前进，不再重拉');
+});
+
 test('隔离目录没有权限（EACCES）：健康群与单聊照常，坏群原件不动、不投影', async t => {
   const { net, air, mini, bob } = await people(t, { sessions: true }), chat = over(null, [mini, bob], net.clock);
   const { group: healthy } = await air.engine.createGroup({ title: '123' });

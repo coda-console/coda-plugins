@@ -8,6 +8,7 @@ import { after, before, mock, test } from 'node:test';
 import { eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { GROUP, KA, KB, KX, MA, MB, MX, T0, chain } from './group-fixtures.mjs';
+import { oldModules } from './old-modules.mjs';
 
 const SELF = KA, A1 = { author: KA, machine: MA };
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -355,6 +356,61 @@ test('写不进新一代代次：坏目录不动、只扣住这一群，下次�
   }
   assert.equal((await createGroupStore(stateDir, SELF).info(GROUP)).size, 0, '下次隔离成功');
   assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
+});
+
+test('隔离后旧版 0.12.0 填回日志、不写代次：本版只读导出前先把这一代记为用过，再隔离换更高一代，旧游标从新日志开头读；记不下只扣住这一群、不隔离，下次再试', async () => {
+  const stateDir = await fresh(), { records } = chain(), path = join(groupDir(stateDir), 'events.ndjson'), old = await oldModules('0.12.0');
+  const isolated = join(stateDir, 'roots', digest(SELF), 'groups-v2-isolated'), damaged = `${JSON.stringify({ receivedAt: T0, record: records.at(-1) })}\n`;
+  const breakLog = async () => {
+    await mkdir(groupDir(stateDir), { recursive: true });
+    await fsp.writeFile(path, damaged);
+  };
+  const silent = mock.method(console, 'error', () => {}), real = fsp.writeFile;
+  try {
+    await createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
+    await breakLog();
+    assert.equal((await createGroupStore(stateDir, SELF).info(GROUP)).size, 0, '隔离了');
+    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
+    // 退回 0.12.0：从搬运把这群填回来，只写日志。
+    await old.createGroupStore(stateDir, SELF).ingest(GROUP, items(records));
+    const filled = await readFile(path, 'utf8');
+    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false }, '旧版不写代次');
+
+    // 升回本版、标记写不进：这一群这一轮扣住，不给游标、不隔离，日志原样；别的群照常。
+    mock.method(fsp, 'writeFile', async (file, ...rest) => {
+      if (String(file).includes('.rebuild.json')) throw Object.assign(new Error('磁盘满'), { code: 'ENOSPC' });
+      return real(file, ...rest);
+    });
+    syncBuiltinESMExports();
+    const failing = createGroupStore(stateDir, SELF), skipped = new Set();
+    try {
+      assert.deepEqual(await failing.groups({ held: skipped }), []);
+      assert.deepEqual([...skipped], [GROUP], '报给调用方等下次再读');
+      await assert.rejects(failing.exportEvents(GROUP, { limit: 100 }), /没能记为已用/);
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(await readFile(path, 'utf8'), filled, '可重放的日志不动');
+    assert.equal((await fsp.readdir(isolated)).length, 1, '没有误隔离');
+    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: false });
+
+    // 下次再试（同一份账本）：只读导出、不追加，给出第 1 代游标之前已记为用过。
+    const page = await failing.exportEvents(GROUP, { limit: 100 });
+    assert.deepEqual([page.events.length, page.generation], [records.length, 1]);
+    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 1, used: true });
+    const cursor = page.nextCursor;
+
+    // 再坏一次：换第 2 代，持第 1 代游标的对端从新日志开头读。
+    await breakLog();
+    const again = createGroupStore(stateDir, SELF);
+    assert.equal((await again.info(GROUP)).size, 0);
+    assert.deepEqual(await markOf(stateDir), { v: 1, generation: 2, used: false });
+    await again.ingest(GROUP, items(records.slice(0, 3)));
+    const reread = await again.exportEvents(GROUP, { after: cursor, generation: 1, limit: 100 });
+    assert.deepEqual([reread.events, reread.generation], [records.slice(0, 3), 2]);
+    assert.equal((await fsp.readdir(isolated)).length, 2);
+  } finally { silent.mock.restore(); }
 });
 
 test('重放边界：create 的证书公钥不合法按第 1 行损坏隔离；没有 state.json、完整首行认不出群的目录按目录名隔离，不读旧裸行，只有半截首行的不动', async () => {
