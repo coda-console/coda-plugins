@@ -35,6 +35,8 @@ const FORWARDED = { path: '/bin/zsh', action: 'provider' };
 const FEATURES = ['credentials', 'credential-writeback', 'workspace', 'transparent-stdio', 'project-root', 'mcp-forward', 'linux-native',
   'exec-read', 'startup-files'];
 const without = feature => FEATURES.filter(name => name !== feature);
+const GIT = ['/usr/bin/git', '/bin/git'];
+const GIT_READ = GIT.map(path => ({ path, action: 'provider-read', program: 'git', local: '/usr/bin/false', argv0: 'false' }));
 
 // Removed as the file ends: a test's `after`s run in order, so one here would come before its session is closed, while Claude
 // Code may still be writing into the directory.
@@ -198,6 +200,35 @@ test('only native login grants security and the fallback file, under the guest i
     assert.equal(launch.credentials, undefined);
     assert.equal(launch.harness.env[name], source[name]);
     assert.equal(launch.exec.rules[0].action, 'refuse');
+  }
+});
+
+test('on macOS the guest\'s `git` is run by the project machine only where that machine says so and the runner takes a local of its own', async t => {
+  const { manifest } = await fakeRelease(t, [...FEATURES, 'exec-read-local'], '/'), older = await fakeRelease(t, FEATURES, '/');
+  const bare = await fakeRelease(t, [...without('exec-read'), 'exec-read-local'], '/');
+  const home = await scratch(), root = '/Users/me/repo', says = { root, readonlyPrograms: ['git'] };
+  for (const env of [{ ANTHROPIC_API_KEY: 'k' }, { CLAUDE_CONFIG_DIR: join(home, '.claude') }]) {
+    const describe = gitRead => claudeDescriptor({ command: '/sdk/claude', args: [], env }, home, { ...mac, gitRead });
+    const plain = describe(false), reads = describe(true);
+    assert.equal(JSON.stringify(describe(undefined)), JSON.stringify(plain));
+    assert.ok(GIT.every(path => plain.view.absent.includes(path)));
+    assert.ok(plain.exec.rules.every(rule => !GIT.includes(rule.path)));
+    // Those two alone leave what is absent, and their rules alone join the others.
+    assert.deepEqual(reads, { ...plain, view: { absent: plain.view.absent.filter(path => !GIT.includes(path)) },
+      exec: { ...plain.exec, rules: [...plain.exec.rules, ...GIT_READ] } });
+  }
+  for (const [release, facts, gitRead] of [
+    [manifest, says, true],
+    // A runner of before: it would refuse the whole description.
+    [older.manifest, says, false],
+    [bare.manifest, says, false],
+    [manifest, undefined, false],
+    [manifest, { root }, false],
+    [manifest, { root, readonlyPrograms: ['rg'] }, false],
+    [manifest, { root, readonlyPrograms: 'git' }, false],
+  ]) {
+    const selected = await layerUnready([candidate(release)], undefined, { ANTHROPIC_API_KEY: 'k' }, undefined, { ...mac, facts });
+    assert.deepEqual([selected.supported, selected.gitRead], [true, gitRead], JSON.stringify(facts));
   }
 });
 
@@ -483,7 +514,7 @@ async function controller(t) {
 }
 
 // The isolated entry's session (isolated-entry.mjs) over the locked SDK, with `release` as its Nocturne.
-async function lent(t, { directory, release, endpoint, server, root, stderr, isolation = 'nocturne', now }) {
+async function lent(t, { directory, release, endpoint, server, root, stderr, isolation = 'nocturne', now, readonlyPrograms }) {
   const sdk = await import(pathToFileURL(resolveFrom('claude', '@anthropic-ai/claude-agent-sdk')).href);
   const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(PATH|LANG|LC_\w+|USER|LOGNAME)$/.test(name)));
   const env = { ...host, SHELL: '/bin/zsh', HOME: directory, CODA_PLUGIN_STATE: directory, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -491,12 +522,12 @@ async function lent(t, { directory, release, endpoint, server, root, stderr, iso
   const layout = await privateLayout(env, directory);
   // The SDK's history helpers read the entry's environment (private.mjs prepareEntry).
   process.env.CLAUDE_CONFIG_DIR = layout.env.CLAUDE_CONFIG_DIR;
-  const facts = { root, platform: 'linux', machineName: '构建机', loginShell: '/bin/bash' };
+  const facts = { root, platform: 'linux', machineName: '构建机', loginShell: '/bin/bash', readonlyPrograms };
   const session = new ClaudeSession({ sdk, env, layout, environment: value => ({ ...value }), titleWaitMs: 50, isolation, now,
     borrowed: { directory, server, isolated: { signal: new AbortController().signal },
       initializeProvider: async () => ({ _meta: { coda: { projectEnvironment: facts } } }),
-      layer: { unready: (signal, binding) => layerUnready(release ? [candidate(release.manifest)] : [mcp],
-        signal, env, binding, mac),
+      layer: { unready: (signal, binding, facts) => layerUnready(release ? [candidate(release.manifest)] : [mcp],
+        signal, env, binding, { ...mac, facts }),
         spawn: (launch, onRunning, chosen) => lendProcess(launch, { ...chosen, callback: 'http://127.0.0.1:9/callback',
           home: layout.env.HOME, onRunning, stderr, ...mac }) } } });
   session.client = { notify: async () => {} };
@@ -556,6 +587,18 @@ test('turns in Nocturne: one `nocturne-lend run` for them all, and one after it 
   // The runner exits after the Claude Code it ran: neither run is left.
   await session.close();
   for (const { pid } of runs) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
+test('a session on a Mac whose project machine runs `git` for it is run with git\'s rules', { timeout: 120_000 }, async t => {
+  const directory = await scratch(), root = join(await scratch(), 'repo');
+  await mkdir(root);
+  const release = await fakeRelease(t, [...FEATURES, 'exec-read-local'], root, { locked: true }), endpoint = await model(t), server = await controller(t);
+  const { session } = await lent(t, { directory, release, endpoint, server, root, stderr: quiet, readonlyPrograms: ['git'] });
+  const { sessionId } = await session.open({ cwd: directory, ...opening });
+  assert.equal((await say(session, sessionId, 'hello')).stopReason, 'end_turn');
+  const [{ descriptor }] = await release.runs();
+  assert.deepEqual(descriptor.exec.rules.filter(rule => GIT.includes(rule.path)), GIT_READ);
+  assert.ok(GIT.every(path => !descriptor.view.absent.includes(path)));
 });
 
 async function sdkInfo(layout, id, dir) {

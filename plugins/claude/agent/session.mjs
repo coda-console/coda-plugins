@@ -527,8 +527,8 @@ export class ClaudeSession {
         signal.throwIfAborted();
         if (input.ended) throw notRunning();
         if (this.lent) {
-          const { release: manifest, sha256, supportsExecRead: execRead, tmp } = this.layer;
-          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, tmp });
+          const { release: manifest, sha256, supportsExecRead: execRead, gitRead, tmp } = this.layer;
+          const child = this.borrowed.layer.spawn({ command, args, env }, mounted => { if (mounted?.root) this.cwd = mounted.root; }, { manifest, sha256, execRead, gitRead, tmp });
           this.nativeExit = new Promise(resolve => child.once('exit', resolve));
           return child;
         }
