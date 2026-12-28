@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { workerCommits } from './lead-review.mjs';
+import { logDeclined } from './merge-log.mjs';
 import { agentArgs, changes, checksText, clipReviewNote, declinedIn, git, instructions, output, resumeText, reviewDelivery, reviewIndex } from './shared.mjs';
 
 const env = process.env, action = process.argv[2];
@@ -40,7 +41,15 @@ if (env.LEAD_DIRECT_REVIEW === 'true') inputs.leadDirectReview = true;
 const state = action === 'execute'
   ? { ...(existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { feedback: '', returns: 0 }), ...inputs }
   : JSON.parse(readFileSync(statePath, 'utf8'));
-const save = () => writeFileSync(statePath, JSON.stringify(state));
+// 落地台账只取已落盘的关闭决定：每次保存成功后把带决定的条目都记一遍，记过的按去重键略过，上次没记上的由此补上。
+const save = () => {
+  writeFileSync(statePath, JSON.stringify(state));
+  for (const finding of state.findings ?? []) {
+    if (finding.status !== 'declined' || !finding.declined) continue;
+    const unlogged = logDeclined(env, state, finding);
+    if (unlogged) console.error(`落地台账没写成：${unlogged}`);
+  }
+};
 const branchHead = () => { git('fetch', 'origin', state.branch); return git('rev-parse', 'FETCH_HEAD'); };
 // 合进需求分支的提交在说明里带这一行：重跑合入前按它找，同一块不会合入两次。
 const trailer = `Coda-Piece: ${env.GITHUB_RUN_ID}`;
@@ -78,15 +87,15 @@ ${state.notes.map((note, i) => `第 ${i + 1} 次：\n${note}`).join('\n\n')}${de
 主 Agent 定了不改、已经关闭的条目（编号对应上面意见里的编号）：
 ${declined.map(findingLine).join('\n')}` : ''}`;
 };
-// 主 Agent 的「退回修改」：同一执行会话按备注修，之后复评。备注里单独一行写的「#编号 不改」（写法见 shared.mjs 的 declinedIn）就此关掉那条。
+// 主 Agent 的「退回修改」：同一执行会话按备注修，之后复评。备注里单独一行写的「#编号 不改」（写法见 shared.mjs 的 declinedIn）就此关掉那条，理由和时间随条目存进状态，之后的答复不改写。
 const sendBack = note => {
   state.feedback = note;
   state.returns++;
   (state.notes ??= []).push(note);
   state.rereview = true;
-  for (const { id } of declinedIn(note)) {
+  for (const { id, reason } of declinedIn(note)) {
     const f = state.findings?.find(f => f.id === id);
-    if (f?.status === 'open') f.status = 'declined';
+    if (f?.status === 'open') Object.assign(f, { status: 'declined', declined: { reason, at: new Date().toISOString() } });
   }
 };
 // 审查卡的「评审结论」：必须修逐条（一句加位置），小问题、原有问题只给条数。

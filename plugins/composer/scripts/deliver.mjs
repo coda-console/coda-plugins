@@ -10,7 +10,7 @@ import { command, output as write, ownEnv } from './shared.mjs';
 import { allowedScopesOf, allowsOverrides, approvalPayload, categoryNames, canonical, clip, PR_QUERY, cardOptions, currentApproval, decodeAnswer, digestOf, MERGE_POLICY, mergedDrift, mergePolicy, newLedger, reviewedOverride,
   OWNER_ONLY, ownerDecisionsOf, parseRegistration, prDrift, preauthFields, PREAUTHORIZED, preauthorization, PROTECTED_CATEGORIES, readyOf, releasedScopes, reviewPassOf, saveAtomic, startProblem, workflowValidators } from './deliver-lib.mjs';
 import { githubChecksProblem } from './github-checks.mjs';
-import { logMerge } from './merge-log.mjs';
+import { logMerge, logVerification } from './merge-log.mjs';
 import { checkAcceptanceRestart, cleanupInterrupted, cleanupRoute, cleanupText, closeRound, constructedRepoError, finishCleanup, installRound, prepareRound } from './acceptance-run.mjs';
 import { applyAcceptanceVerdict, cardKey, currentAcceptanceCard, initAcceptance, matchesAcceptanceHeads, parseInstallNote,
   summarizeAcceptance, validateApprovalWithAcceptance } from './acceptance.mjs';
@@ -1264,8 +1264,12 @@ switch (action) {
     break;
   }
   case 'verify': {
-    const { choice, note = '', attachments = [] } = response();
+    const answered = response(), { choice, note = '', attachments = [] } = answered;
     const missing = choice === 'no' && !note.trim() && !attachments.length;
+    if (!missing) {
+      const unlogged = logVerification(env, answered);
+      if (unlogged) console.error(`落地台账没写成：${unlogged}`);
+    }
     output('feedback', missing ? '有问题时必须在备注中写实际问题。' : '');
     output('route', missing ? 'verify' : 'done');
     break;

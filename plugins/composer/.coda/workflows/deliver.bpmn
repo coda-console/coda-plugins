@@ -706,7 +706,7 @@ sourceRun 是从该成员合并提交成功跑完的 GitHub Actions 运行（数
     </userTask>
     <sequenceFlow id="verify-result-flow" sourceRef="verify" targetRef="verify-result" />
     <scriptTask id="verify-result" name="记录真实环境结论" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
-      <extensionElements><coda:env name="RESPONSE" value="=verify" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
+      <extensionElements><coda:env name="TITLE" value="=init.title" /><coda:env name="RESPONSE" value="=verify" /><coda:output name="route" /><coda:output name="feedback" /></extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/deliver.mjs" verify</script>
     </scriptTask>
     <sequenceFlow id="verify-route" sourceRef="verify-result" targetRef="after-verify" />

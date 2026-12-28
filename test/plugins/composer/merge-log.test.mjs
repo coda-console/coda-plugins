@@ -306,3 +306,67 @@ test('流程定义：合并回看手动发起、不检出代码；写台账的�
   assert.equal(evaluateTyped(unlogged, { register: { route: 'stop', unlogged: '直接' } }), '直接');
   assert.equal(evaluateTyped(unlogged, { register: { route: 'cleanup' }, 'acceptance-cleanup': { unlogged: '回收后' } }), '回收后');
 });
+
+const declined = (over = {}) => ({ v: 1, kind: 'declined', at: '2027-01-01T11:00:00.000Z', run: 'p1', title: '块一', develop: 'dev1', finding: '#1', findingTitle: '漏了失败路径', reason: '', ...over });
+const verification = (over = {}) => ({ v: 1, kind: 'verification', at: '2027-01-01T11:00:00.000Z', delivery: 'd1', title: '需求一', choice: 'yes', note: '', attachments: 0, ...over });
+
+test('决定不改与验证结论写在同一本台账：读回原样，各按自己的键只记一次；字段不全、类别不认识的算读不懂', t => {
+  const dir = tempDir(t), now = new Date(NOW);
+  const recorded = [entry(), declined(), verification(), declined({ finding: '#2' }), declined({ run: 'p2' }), verification({ delivery: 'd2' })];
+  for (const item of [...recorded, entry(), declined({ reason: '重放' }), verification({ choice: 'no' })]) append(dir, item, now);
+  assert.deepEqual(readLog(dir), { entries: recorded, unreadable: 0 });
+
+  const broken = [...['at', 'run', 'title', 'develop', 'finding', 'findingTitle', 'reason'].map(field => declined({ [field]: undefined })),
+    ...['at', 'delivery', 'title', 'choice', 'note', 'attachments'].map(field => verification({ [field]: undefined })),
+    verification({ choice: 'maybe' }), declined({ kind: 'other' })];
+  assert.deepEqual(parseLog(broken.map(item => JSON.stringify(item)).join('\n')), { entries: [], unreadable: broken.length });
+});
+
+test('kind 不是缺省也不是认识的字符串：算读不懂、不抛错，同一文件里的正常行照常读出、照常去重', t => {
+  const dir = tempDir(t), bad = [{ toString: null }, {}, ['verification'], 1, null].map(kind => JSON.stringify(verification({ delivery: 'bad', kind })));
+  writeFileSync(join(dir, '2027-01.jsonl'), [...bad, JSON.stringify(entry()), JSON.stringify(verification()), ''].join('\n'));
+  assert.deepEqual(readLog(dir), { entries: [entry(), verification()], unreadable: bad.length });
+  for (const item of [entry(), verification(), declined()]) append(dir, item, new Date(NOW));
+  assert.deepEqual(readLog(dir), { entries: [entry(), verification(), declined()], unreadable: bad.length });
+});
+
+test('合并回看只列合并行：混进新的两类，输出与读不懂的计数都不变', () => {
+  const lines = items => parseLog(items.map(item => JSON.stringify(item)).join('\n'));
+  const merges = [entry(), { v: 2 }], mixed = [declined(), ...merges, verification()];
+  for (const all of [false, true]) {
+    const options = { hours: 24, all, now: NOW };
+    assert.equal(report(lines(mixed), options), report(lines(merges), options));
+  }
+});
+
+test('真实环境验证：答复通过校验记一条、重放不多记；退回卡片的那次不记', t => {
+  const f = fixture(t);
+  assert.equal(f.answer('verify', { choice: 'no', note: '  ' }).route, 'verify');
+  assert.deepEqual(entries(f), []);
+  for (let i = 0; i < 2; i++) assert.equal(f.answer('verify', { choice: 'no', note: '登录页白屏', attachments: ['a.png', 'b.png'] }).route, 'done');
+  const [{ at, ...written }, ...rest] = entries(f);
+  assert.equal(new Date(at).toISOString(), at);
+  assert.deepEqual([written, rest], [{ v: 1, kind: 'verification', delivery: RUN, title: '跨仓需求', choice: 'no', note: '登录页白屏', attachments: 2 }, []]);
+  // 流程定义把交付标题交给这一步。
+  const step = /<scriptTask id="verify-result"[\s\S]*?<\/scriptTask>/.exec(readFileSync(new URL('../../../plugins/composer/.coda/workflows/deliver.bpmn', import.meta.url), 'utf8'))[0];
+  assert.ok(step.includes('<coda:env name="TITLE" value="=init.title" />'), step);
+});
+
+test('验证备注超过 4000 字截断并标明，没超的原样记', t => {
+  for (const [length, expected] of [[4000, '验'.repeat(4000)], [4001, `${'验'.repeat(4000)}…（超过 4000 字，已截断）`]]) {
+    const f = fixture(t);
+    f.answer('verify', { choice: 'yes', note: '验'.repeat(length) });
+    assert.equal(entries(f)[0].note, expected);
+  }
+});
+
+test('验证结论写不成不拦收尾：没有状态目录或目录写不进，这一步照常走到结束、日志里写原因', t => {
+  for (const [state, reason] of [[undefined, /CODA_PLUGIN_STATE/], ['file', /ENOTDIR/]]) {
+    const f = fixture(t);
+    if (state) writeFileSync(join(f.root, state), '');
+    const result = f.run('verify', { RESPONSE: JSON.stringify({ choice: 'yes' }), CODA_PLUGIN_STATE: state && join(f.root, state) });
+    assert.deepEqual([result.outputs.route, result.outputs.feedback], ['done', '']);
+    assert.match(result.stderr, /落地台账没写成/);
+    assert.match(result.stderr, reason);
+  }
+});

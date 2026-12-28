@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { readWorkflow } from '@coda-console/protocol/workflow';
 import { evaluate } from 'feelin';
 import { evaluateTyped } from './feel.mjs';
+import { readLog } from '../../../plugins/composer/scripts/merge-log.mjs';
 import { DELIVERY_LIMIT, reviewDelivery } from '../../../plugins/composer/scripts/shared.mjs';
 
 const script = fileURLToPath(new URL('../../../plugins/composer/scripts/piece.mjs', import.meta.url));
@@ -28,7 +29,9 @@ function fixture(t, { sync = false, review = '5.6.0' } = {}) {
     BRANCH, BASE: 'main', TITLE: '输入框可以输入', TASK: '## 背景\n\n输入框没反应\n\n## 验收\n- 能输入', SYNC: String(sync),
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
-    FIXTURE: root, EXECUTOR: JSON.stringify({ agent: 'codex' }), CODA_PLUGIN_PATH: join(root, 'plugins', 'composer') };
+    FIXTURE: root, EXECUTOR: JSON.stringify({ agent: 'codex' }), CODA_PLUGIN_PATH: join(root, 'plugins', 'composer'),
+    // 测试可能就跑在 Coda 的流程步骤里：落地台账写进自己的状态目录。
+    CODA_PLUGIN_STATE: join(root, 'state') };
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: work, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -901,6 +904,57 @@ test('退回之后复评：只评上次评过的提交之后的变动，带上�
   assert.deepEqual(JSON.parse(afterSync.previous), [{ id: '#4', ...MUST }]);
   f.run('reviewed', verdict([], { RESOLUTIONS: JSON.stringify([{ id: '#4', status: 'resolved' }]) }));
   assert.equal(f.state().findings.at(-1).status, 'resolved');
+});
+
+test('「#编号 不改」生效时进落地台账，每关掉一条记一条；没写不改的退回不记，状态没存下不记，步骤重放不多记，写不成不拦退回、之后保存状态时补上', t => {
+  const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
+  f.run('reviewed', verdict([MUST, CONTRACT, { ...MUST, title: '另一处' }, { ...MUST, title: '再一处' }]));
+  const logged = () => readLog(join(f.env.CODA_PLUGIN_STATE, 'merge-log')).entries;
+  f.decide('revise', '修 #1');
+  assert.deepEqual(logged(), []);
+
+  const path = join(f.env.CODA_ARTIFACTS, 'piece.json'), note = '#2 不改：调用方已经跟着改了';
+  // 状态没存下：这一步失败，评审项没关，台账不记。
+  chmodSync(path, 0o444);
+  f.run('decide', { REVIEW: JSON.stringify({ choice: 'revise', note }), BACKUP: 'false' }, 1);
+  assert.deepEqual(logged(), []);
+  chmodSync(path, 0o644);
+  f.decide('revise', note);
+  const [{ at, ...entry }] = logged();
+  assert.equal(new Date(at).toISOString(), at);
+  assert.deepEqual(entry, { v: 1, kind: 'declined', run: 'pr-run-1', title: '输入框可以输入', develop: 'develop-1', finding: '#2', findingTitle: '改了输出格式', reason: '调用方已经跟着改了' });
+  // 同一答复重放：同一条不多记。
+  f.decide('revise', note);
+  assert.equal(logged().length, 1);
+
+  writeFileSync(join(f.root, 'file'), '');
+  for (const [finding, state, reason] of [['#3', join(f.root, 'file'), /ENOTDIR/], ['#4', undefined, /CODA_PLUGIN_STATE/]]) {
+    const result = f.run('decide', { REVIEW: JSON.stringify({ choice: 'revise', note: `${finding} 不改` }), BACKUP: 'false', CODA_PLUGIN_STATE: state });
+    assert.equal(result.outputs.route, 'revise');
+    assert.match(result.stderr, /落地台账没写成/);
+    assert.match(result.stderr, reason);
+    assert.equal(f.state().findings.find(x => x.id === finding).status, 'declined');
+  }
+  assert.equal(logged().length, 1);
+  // 别的步骤保存状态成功后也补上。
+  f.run('review-lost');
+  assert.deepEqual(logged().map(e => e.finding), ['#2', '#3', '#4']);
+});
+
+test('台账只取已落盘的关闭决定：没记上的之后补上，理由和时间是关闭那次的，后来的答复换理由不改；没存关闭决定的旧条目不记', t => {
+  const f = fixture(t); f.task('one', 'first'); f.run('execute'); f.delivered();
+  f.run('reviewed', verdict([MUST, CONTRACT, { ...MUST, title: '另一处' }]));
+  const logged = () => readLog(join(f.env.CODA_PLUGIN_STATE, 'merge-log')).entries;
+  const path = join(f.env.CODA_ARTIFACTS, 'piece.json'), old = f.state();
+  old.findings[1].status = 'declined';
+  writeFileSync(path, JSON.stringify(old));
+  writeFileSync(join(f.root, 'file'), '');
+  f.run('decide', { REVIEW: JSON.stringify({ choice: 'revise', note: '#1 不改：理由甲' }), BACKUP: 'false', CODA_PLUGIN_STATE: join(f.root, 'file') });
+  const closedBy = new Date().toISOString();
+  f.decide('revise', '修 #3\n#1 不改：理由乙\n#2 不改：理由丙');
+  const [{ at, finding, reason }, ...rest] = logged();
+  assert.deepEqual([finding, reason, rest], ['#1', '理由甲', []]);
+  assert.ok(at <= closedBy, `${at} 不是第一轮关闭的时间（${closedBy}）`);
 });
 
 // 换人、让执行者合并需求分支（审查卡上选，或合入时试合并有冲突）之后，到有一次完整评审评成为止都按完整评审算，不带之前的发现：

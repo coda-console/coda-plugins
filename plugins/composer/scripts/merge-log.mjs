@@ -1,5 +1,6 @@
 // 落地台账与「合并回看」：需求交付（deliver.mjs）每合并一个仓记一条，按月（UTC）追加在插件状态目录的 merge-log/YYYY-MM.jsonl；
-// 流程 merge-log 直接运行本文件，按时段列出自动合并和来历没有记录的条目。格式见 README「落地台账与合并回看」。
+// 流程 merge-log 直接运行本文件，按时段列出自动合并和来历没有记录的条目。
+// 同一本台账另记两类带 kind 的行：主 Agent 定了不改的评审项（piece.mjs）、真实环境验证的结论（deliver.mjs）。格式见 README「落地台账与合并回看」。
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { categoryNames, MERGE_POLICY, PREAUTHORIZED, releasedScopes } from './deliver-lib.mjs';
@@ -7,6 +8,7 @@ import { escapeDetails } from './details.mjs';
 
 const UNRECORDED = 'unrecorded';
 const KEEP_MONTHS = 12;
+const NOTE_LIMIT = 4000;
 const MONTH_FILE = /^\d{4}-\d{2}\.jsonl$/;
 // date 所在的月份往前数 back 个月的文件名。
 const monthFile = (date, back = 0) => `${new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - back)).toISOString().slice(0, 7)}.jsonl`;
@@ -22,14 +24,30 @@ const logFiles = dir => { try { return readdirSync(dir).filter(name => MONTH_FIL
 
 const isString = value => typeof value === 'string';
 const isStrings = value => Array.isArray(value) && value.every(isString);
-// 版本认识、有时间、成文与去重要用的字段类型都对，来历是 ORIGINS 里的一种；合并策略的还要有能解析成时间的到期时间。
-const readable = entry => entry?.v === 1
-  && [entry.at, entry.delivery, entry.title, entry.repo, entry.url, entry.mergeCommit, entry.origin].every(isString) && !Number.isNaN(Date.parse(entry.at)) && typeof entry.pr === 'number' && Object.hasOwn(ORIGINS, entry.origin)
-  && (entry.until === undefined ? entry.origin !== MERGE_POLICY : isString(entry.until) && (entry.origin !== MERGE_POLICY || !Number.isNaN(Date.parse(entry.until))))
-  && (entry.override === undefined || isString(entry.override?.reason) && isStrings(entry.override.openFindings))
-  && (entry.releasedScopes === undefined || isStrings(entry.releasedScopes));
+// 每类行各自的字段校验（成文与去重要用的）和去重键。合并行没有 kind；它的来历是 ORIGINS 里的一种，合并策略的还要有能解析成时间的到期时间。
+const KINDS = {
+  merge: {
+    readable: entry => [entry.delivery, entry.title, entry.repo, entry.url, entry.mergeCommit, entry.origin].every(isString) && typeof entry.pr === 'number' && Object.hasOwn(ORIGINS, entry.origin)
+      && (entry.until === undefined ? entry.origin !== MERGE_POLICY : isString(entry.until) && (entry.origin !== MERGE_POLICY || !Number.isNaN(Date.parse(entry.until))))
+      && (entry.override === undefined || isString(entry.override?.reason) && isStrings(entry.override.openFindings))
+      && (entry.releasedScopes === undefined || isStrings(entry.releasedScopes)),
+    key: ({ delivery, repo, pr, mergeCommit }) => [delivery, repo, pr, mergeCommit],
+  },
+  declined: {
+    readable: entry => [entry.run, entry.title, entry.develop, entry.finding, entry.findingTitle, entry.reason].every(isString),
+    key: ({ run, finding }) => [run, finding],
+  },
+  verification: {
+    readable: entry => [entry.delivery, entry.title, entry.note].every(isString) && ['yes', 'no'].includes(entry.choice) && typeof entry.attachments === 'number',
+    key: ({ delivery }) => [delivery],
+  },
+};
+const kindOf = ({ kind = 'merge' }) => kind;
+// 版本认识、有时间、类别认识且这一类的字段类型都对。
+const readable = entry => entry?.v === 1 && isString(entry.at) && !Number.isNaN(Date.parse(entry.at))
+  && isString(kindOf(entry)) && Object.hasOwn(KINDS, kindOf(entry)) && KINDS[kindOf(entry)].readable(entry);
 
-// 一份月份文件的内容：读得懂的条目，和读不懂的行数（不是 JSON、版本或来历不认识、没有时间、字段类型不对）。空行不算。
+// 一份月份文件的内容：读得懂的条目，和读不懂的行数（不是 JSON、版本、类别或来历不认识、没有时间、字段类型不对）。空行不算。
 export function parseLog(text) {
   const entries = [];
   let unreadable = 0;
@@ -41,8 +59,8 @@ export function parseLog(text) {
   }
   return { entries, unreadable };
 }
-// 同一次合并只记一条。
-export const keyOf = ({ delivery, repo, pr, mergeCommit }) => JSON.stringify([delivery, repo, pr, mergeCommit]);
+// 同一次合并、同一条定了不改的评审项、同一次交付的验证结论各只记一条。
+export const keyOf = entry => JSON.stringify([kindOf(entry), ...KINDS[kindOf(entry)].key(entry)]);
 
 // 需求交付台账里一个已合并成员的条目；approval 是它合并所依据的签署。
 export function entryOf({ GITHUB_RUN_ID, TITLE }, member, approval) {
@@ -56,8 +74,8 @@ export function entryOf({ GITHUB_RUN_ID, TITLE }, member, approval) {
     ...override && { override: { reason: override.reason, reworks: override.reworks, openFindings: override.openFindings.map(finding => finding.title) } } };
 }
 
-// 追加一条：这个月和上个月（按条目时间）的文件里已有同一次合并就不再记。一条一次追加写，并发的交付互不覆盖；顺手删掉 12 个月以前的月份文件。
-// 读不懂的行不算记过：同一次合并重放或补记时会补一条读得懂的。
+// 追加一条：这个月和上个月（按条目时间）的文件里已有同一个去重键就不再记。一条一次追加写，并发的运行互不覆盖；顺手删掉 12 个月以前的月份文件。
+// 读不懂的行不算记过：同一条重放或补记时会补一条读得懂的。
 export function append(dir, entry, now = new Date()) {
   const at = new Date(entry.at), path = join(dir, monthFile(at)), text = readText(path);
   const known = [text, readText(join(dir, monthFile(at, 1)))].some(found => parseLog(found).entries.some(other => keyOf(other) === keyOf(entry)));
@@ -68,15 +86,24 @@ export function append(dir, entry, now = new Date()) {
   for (const name of logFiles(dir).filter(name => name < monthFile(now, KEEP_MONTHS))) rmSync(join(dir, name), { force: true });
 }
 
-// 记下一个已合并的成员。写不成不影响合并：返回原因，写成（或早已记过）是空串。
-export function logMerge(env, member, approval) {
+// 记一条。写不成不影响调用它的步骤：返回原因，写成（或早已记过）是空串。
+function log(env, entry) {
   try {
-    append(logDir(env), entryOf(env, member, approval));
+    append(logDir(env), entry());
     return '';
   } catch (error) {
     return error.message;
   }
 }
+// 记下一个已合并的成员。
+export const logMerge = (env, member, approval) => log(env, () => entryOf(env, member, approval));
+// 记下块里主 Agent 定了不改的一条评审项，理由和时间取块状态里存的关闭决定；需求分支是 req/<监督开发运行 ID>。
+export const logDeclined = (env, { title, branch }, { id, title: findingTitle, declined: { at, reason } }) => log(env, () => ({ v: 1, kind: 'declined', at,
+  run: env.GITHUB_RUN_ID, title, develop: branch.replace(/^req\//, ''), finding: id, findingTitle, reason }));
+// 记下需求交付的真实环境验证结论（verify 卡上通过校验的答复）。
+export const logVerification = (env, { choice, note = '', attachments = [] }) => log(env, () => ({ v: 1, kind: 'verification', at: new Date().toISOString(),
+  delivery: env.GITHUB_RUN_ID, title: env.TITLE, choice, attachments: attachments.length,
+  note: [...note].length <= NOTE_LIMIT ? note : `${[...note].slice(0, NOTE_LIMIT).join('')}…（超过 ${NOTE_LIMIT} 字，已截断）` }));
 
 export function readLog(dir) {
   return parseLog(logFiles(dir).map(name => readText(join(dir, name))).join('\n'));
@@ -106,7 +133,7 @@ function entryLines(entry) {
 // 来历没有记录的另起一行计数、照样列出。all 时连用户批准的一起列。
 // 记录时间晚于 now 的（机器时钟被往回调过）不进时段和计数，按同样的列不列规则单独列在最后。
 export function report({ entries, unreadable }, { hours, all, now = Date.now() }) {
-  const sorted = entries.toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const sorted = entries.filter(entry => kindOf(entry) === 'merge').toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const recent = sorted.filter(entry => Date.parse(entry.at) >= now - hours * 3_600_000 && Date.parse(entry.at) <= now);
   const future = sorted.filter(entry => Date.parse(entry.at) > now && (all || entry.origin !== 'user'));
   const automatic = recent.filter(entry => [PREAUTHORIZED, MERGE_POLICY].includes(entry.origin));
