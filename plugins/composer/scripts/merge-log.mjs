@@ -22,10 +22,10 @@ const logFiles = dir => { try { return readdirSync(dir).filter(name => MONTH_FIL
 
 const isString = value => typeof value === 'string';
 const isStrings = value => Array.isArray(value) && value.every(isString);
-// 版本认识、有时间、成文与去重要用的字段类型都对，来历是 ORIGINS 里的一种。
+// 版本认识、有时间、成文与去重要用的字段类型都对，来历是 ORIGINS 里的一种；合并策略的还要有能解析成时间的到期时间。
 const readable = entry => entry?.v === 1
   && [entry.at, entry.delivery, entry.title, entry.repo, entry.url, entry.mergeCommit, entry.origin].every(isString) && !Number.isNaN(Date.parse(entry.at)) && typeof entry.pr === 'number' && Object.hasOwn(ORIGINS, entry.origin)
-  && (entry.until === undefined || isString(entry.until))
+  && (entry.until === undefined ? entry.origin !== MERGE_POLICY : isString(entry.until) && (entry.origin !== MERGE_POLICY || !Number.isNaN(Date.parse(entry.until))))
   && (entry.override === undefined || isString(entry.override?.reason) && isStrings(entry.override.openFindings))
   && (entry.releasedScopes === undefined || isStrings(entry.releasedScopes));
 
@@ -57,6 +57,7 @@ export function entryOf({ GITHUB_RUN_ID, TITLE }, member, approval) {
 }
 
 // 追加一条：这个月和上个月（按条目时间）的文件里已有同一次合并就不再记。一条一次追加写，并发的交付互不覆盖；顺手删掉 12 个月以前的月份文件。
+// 读不懂的行不算记过：同一次合并重放或补记时会补一条读得懂的。
 export function append(dir, entry, now = new Date()) {
   const at = new Date(entry.at), path = join(dir, monthFile(at)), text = readText(path);
   const known = [text, readText(join(dir, monthFile(at, 1)))].some(found => parseLog(found).entries.some(other => keyOf(other) === keyOf(entry)));
@@ -103,8 +104,11 @@ function entryLines(entry) {
 
 // 回看结果：第一行是结论（只数预授权与合并策略两种自动来历），然后按交付分组、新的在前。
 // 来历没有记录的另起一行计数、照样列出。all 时连用户批准的一起列。
+// 记录时间晚于 now 的（机器时钟被往回调过）不进时段和计数，按同样的列不列规则单独列在最后。
 export function report({ entries, unreadable }, { hours, all, now = Date.now() }) {
-  const recent = entries.filter(entry => Date.parse(entry.at) >= now - hours * 3_600_000).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const sorted = entries.toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const recent = sorted.filter(entry => Date.parse(entry.at) >= now - hours * 3_600_000 && Date.parse(entry.at) <= now);
+  const future = sorted.filter(entry => Date.parse(entry.at) > now && (all || entry.origin !== 'user'));
   const automatic = recent.filter(entry => [PREAUTHORIZED, MERGE_POLICY].includes(entry.origin));
   const notByUser = recent.filter(entry => entry.origin !== 'user'), shown = all ? recent : notByUser;
   const unrecorded = notByUser.length - automatic.length;
@@ -115,9 +119,11 @@ export function report({ entries, unreadable }, { hours, all, now = Date.now() }
     : `过去 ${hours} 小时没有自动合并。`];
   if (unrecorded) lines.push(`另有 ${unrecorded} 个仓的签署来历没有记录，单独标出。`);
   if (shown.length > notByUser.length) lines.push(`另有你批准的 ${shown.length - notByUser.length} 个一并列出。`);
+  if (future.length) lines.push(`另有 ${future.length} 个仓的记录时间晚于现在（机器时钟可能被往回调过），不计入上面的时段，单独列出。`);
   for (const [delivery, list] of deliveries(shown)) {
     lines.push('', `### ${oneLine(list[0].title || delivery)}`, minute(list[0].at), '', ...list.flatMap(entryLines));
   }
+  if (future.length) lines.push('', '### 记录时间晚于现在（不计入上面的时段）', ...future.flatMap(entry => ['', minute(entry.at), '', ...entryLines(entry)]));
   if (unreadable) lines.push('', `⚠ 台账里有 ${unreadable} 行读不懂，没有列出。`);
   return lines.join('\n');
 }
