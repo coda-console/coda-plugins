@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { CARRY_KIND } from '../../../plugins/friend-chat/lib/group-carry.mjs';
 import { deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
@@ -9,6 +12,7 @@ const names = async (node, group) => (await node.engine.getGroup(group)).members
 const keyOf = (node, group) => `${node.root}:${group}`;
 const publishes = async (node, group) => Object.hasOwn(await node.sessions(), keyOf(node, group));
 const ledger = node => createGroupStore(node.dir, node.root);
+const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
 
 const carryEvent = (node, record) => node.coda.call({ kind: ACCORD, id: 'local' }, 'publish',
   { kind: CARRY_KIND, id: record.id, body: { v: 1, record }, audience: [], expectAuthor: node.root });
@@ -40,25 +44,6 @@ test('在 Air 上建群，好友通道只在 mini：mini 补齐群后签发邀�
   assert.deepEqual((await bob.coda.query({ kind: ACCORD, id: 'local' }, 'records', filter)).records, []);
   const carries = [...air.publishes, ...mini.publishes].filter(one => one.kind === CARRY_KIND);
   assert.ok(carries.length > 0 && carries.every(record => record.audience.length === 0));
-});
-
-test('搬运来的建群事件落盘，源端离线后重启仍能恢复群', async t => {
-  const net = groupNetwork(t), air = await net.node('air'), mini = await net.node('mini', { sameRoot: air });
-  const title = '小组', { group } = await air.engine.createGroup({ title });
-  await until(async () => (await mini.engine.listGroups()).some(one => one.group === group && one.active), 'mini 补齐建群');
-
-  const { events: [create] } = await ledger(air).exportEvents(group);
-  assert.equal(create.body.type, 'create');
-  const { events } = await ledger(mini).exportEvents(group);
-  assert.deepEqual(events, [create], 'mini 磁盘保留了 Air 的签名建群原件');
-
-  net.offline(air);
-  await mini.stop();
-  const { records } = await mini.coda.query({ kind: ACCORD, id: 'local' }, 'records', { kind: CARRY_KIND, author: mini.root });
-  assert.deepEqual(records, [], '重启时没有可重新搬运的记录');
-  await mini.start();
-  const restored = (await mini.engine.listGroups()).find(one => one.group === group);
-  assert.deepEqual(restored && { title: restored.title, active: restored.active }, { title, active: true });
 });
 
 test('会话只由一台在线机器发布；那台离线换另一台，回来后不抢回去；关了显示的不参选', async t => {
@@ -135,4 +120,39 @@ test('在没有好友通道的那台上退群：另一台随之停下，并替�
   await air.engine.leaveGroup(group);
   await until(async () => (await names(bob, group)).join() === bob.root, 'bob 看到退群');
   await until(() => net.pipes(mini, bob) === 0, 'mini 与 bob 的长读断开');
+});
+
+test('Air 建的群经搬运落盘到 mini；Air 离线、搬运记录清空后只重启 mini，群与同一条签名 create 从 mini 磁盘恢复，Air 回来后两台互通', async t => {
+  const { net, air, mini } = await people(t), { group } = await air.engine.createGroup({ title: '验收' });
+  await air.engine.sendText(group, '重启前');
+  await until(async () => (await mini.texts(group)).includes('重启前'), 'mini 经搬运收到');
+  await mini.settled();
+  const carried = air.publishes.find(one => one.kind === CARRY_KIND && one.body.record.body.type === 'create' && one.body.record.body.group === group).body.record;
+  const path = join(mini.dir, 'roots', digest(mini.root), 'groups-v2', digest(group), 'events.ndjson');
+  const onDisk = async () => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const creates = async () => (await onDisk()).filter(line => line.record.body.type === 'create');
+  const before = await creates();
+  assert.equal(before.length, 1);
+  assert.ok(Number.isSafeInteger(before[0].receivedAt));
+  assert.deepEqual([before[0].record.id, before[0].record.sig], [carried.id, carried.sig], 'mini 落盘的是 Air 签的那条 create');
+
+  // 断掉搬运来源：Air 停机离线，目录里的搬运记录也清空，mini 重启后只剩本机磁盘。
+  await air.stop();
+  net.offline(air);
+  net.carries.clear();
+  await mini.stop();
+  await mini.start();
+  await mini.settled();
+  assert.deepEqual((await mini.engine.listGroups()).map(one => [one.group, one.title, one.active]), [[group, '验收', true]]);
+  assert.equal(await ledger(mini).has(group, eventHash(carried)), true);
+  assert.deepEqual(await creates(), before);
+  assert.deepEqual(await mini.texts(group), ['重启前']);
+  assert.ok([...net.carries.values()].every(({ from }) => from === mini), '重启后的搬运记录只来自 mini 自己');
+
+  net.online(air);
+  await air.start();
+  await mini.engine.sendText(group, 'mini 重启后说');
+  await until(async () => (await air.texts(group)).includes('mini 重启后说'), 'Air 收到 mini 的');
+  await air.engine.sendText(group, 'Air 回来说');
+  await until(async () => (await mini.texts(group)).includes('Air 回来说'), 'mini 收到 Air 的');
 });
