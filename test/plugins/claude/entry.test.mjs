@@ -1229,7 +1229,11 @@ test('a session open while a long-lived login is stored, replaced or removed goe
   await storeToken('sk-ant-oat01-third', c.session.env);
   await chmod(join(c.cwd, 'setup-token'), 0o644);
   const kept = queries.get(c.sessionId), given = kept.received.length;
-  for (const text of ['refused', 'refused again']) assert.match((await c.prompt(text)).error.message, /mode 0600/);
+  for (const text of ['refused', 'refused again']) {
+    const { error } = await c.prompt(text);
+    assert.match(error.message, /mode 0600/);
+    assert.deepEqual(marked(error), { kind: 'auth_required', login: 'Anthropic OAuth' }, 'the session has not ended');
+  }
   assert.deepEqual([queries.get(c.sessionId), kept.received.length], [kept, given]);
   await chmod(join(c.cwd, 'setup-token'), 0o600);
   await turn('read again');

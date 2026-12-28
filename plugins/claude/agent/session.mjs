@@ -93,6 +93,10 @@ const refused = error => {
   const failure = !own ? { kind: 'session_ended', input: 'not_accepted' } : own.kind === 'auth_required' ? own : { ...own, input: 'not_accepted' };
   return new RequestError(error.code ?? -32603, error.message, { _meta: { coda: { failure } } });
 };
+// The login chosen for Claude cannot be read (auth.mjs): the user's to mend by signing in again. The session itself goes on.
+class LoginUnreadable extends RequestError {
+  constructor({ message }) { super(-32603, message, { _meta: { coda: { failure: { kind: 'auth_required', login: 'Anthropic OAuth' } } } }); }
+}
 const denied = { behavior: 'deny', message: 'Coda 没有在请求结束前给出审批' };
 const planned = { behavior: 'deny', message: '当前审批模式不允许这个操作' };
 const sealed = { behavior: 'deny', message: '封装会话只能使用宿主传入的 MCP 工具' };
@@ -542,7 +546,7 @@ export class ClaudeSession {
   // started with what is chosen now. One that cannot be read fails the input it is asked for, and is asked for again at the next: the
   // login is taken for changed until it is had.
   async relogin() {
-    const login = storedLogin(this.env), chosen = await this.environment(this.env);
+    const login = storedLogin(this.env), chosen = await this.environment(this.env).catch(error => { throw new LoginUnreadable(error); });
     for (const name of ['CODA_CLAUDE_OAUTH_TOKEN_FILE', ...authOverrides]) {
       if (chosen[name] === undefined) delete this.launch.env[name]; else this.launch.env[name] = chosen[name];
     }
@@ -694,6 +698,8 @@ export class ClaudeSession {
       // The CLI itself did not answer: it is exiting, or no use.
       if (resting && !(error instanceof RequestError)) return await this.sleep();
       for (const input of this.pendingInputs.splice(0)) input.reject(refused(error));
+      // Its CLI, if one runs, is as it was: the next input asks for the login again.
+      if (error instanceof LoginUnreadable) return;
       // Servers not up in time leave the session asleep, to be woken for the input sent again.
       if (error.data?._meta?.coda?.failure?.kind === 'service_unavailable') { if (resting) await this.sleep(); }
       else if (this.query) this.end(this.query, error);
@@ -750,6 +756,7 @@ export class ClaudeSession {
   // query started for it, resuming what the last one said. Before a turn, as Coda sets a session's model before each.
   async reroute() {
     const previous = this.query;
+    this.quotaProfile?.close(); this.quotaProfile = null;
     this.query = null; this.input.close();
     try { previous.close(); } catch {}
     await this.pump;

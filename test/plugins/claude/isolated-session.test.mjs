@@ -224,7 +224,13 @@ test('an isolated CLI is replaced for the next input once a long-lived login is 
   // One that cannot be read: each input is refused, no CLI started on the login before, until it can.
   await storeToken('sk-ant-oat01-third', session.env);
   await chmod(join(state, 'setup-token'), 0o644);
-  for (let i = 0; i < 2; i++) await assert.rejects(turn('refused'), /mode 0600/);
+  const asked = error => { assert.match(error.message, /mode 0600/); assert.equal(error.data._meta.coda.failure.kind, 'auth_required'); return true; };
+  for (let i = 0; i < 2; i++) await assert.rejects(turn('refused'), asked);
+  assert.deepEqual([launches.length, session.phase], [4, 'running'], 'the CLI there is stays');
+  // Nor from a session at rest without one.
+  launches.at(-1).query.close();
+  await until(t, () => session.phase === 'sleeping');
+  await assert.rejects(turn('refused'), asked);
   assert.equal(launches.length, 4);
   await chmod(join(state, 'setup-token'), 0o600);
   assert.equal((await turn('read again')).stopReason, 'end_turn');
