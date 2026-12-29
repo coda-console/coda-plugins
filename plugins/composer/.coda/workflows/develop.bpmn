@@ -10,7 +10,7 @@
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="develop-definitions" targetNamespace="https://coda.pub/plugins/composer">
   <message id="cancel" name="workflow.cancel" />
-  <process id="develop" name="监督开发" isExecutable="true" coda:title='{{if inputs.title = "" then "监督开发" else "需求：" + inputs.title}}'>
+  <process id="develop" name="监督开发" isExecutable="true" coda:enabled="=vars.composer.developmentWorkflows" coda:title='{{if inputs.title = "" then "监督开发" else "需求：" + inputs.title}}'>
     <extensionElements>
       <coda:join hook="develop" />
       <coda:input name="title" label="需求名" default="" description="也是需求分支进目标分支的 PR 标题；留空时由主 Agent 在第一张任务里写" />

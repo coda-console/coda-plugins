@@ -5,7 +5,7 @@
        单张批准卡签署本阶段，逐仓串行合并，在每仓真实的合并提交上运行它批准的合并后流程；台账是产物里的 deliver.json v2。
        成员的 memberReady 带可选字段 reviewOverride（评审要求修改、主 Agent 带问题放行）时，批准卡在该成员下写明未关闭的必须修与放行理由，它也是签署内容的一部分。BPMN 2.0，由 Coda 执行。 -->
   <message id="cancel" name="workflow.cancel" />
-  <process id="deliver" name="需求交付" isExecutable="true" coda:title='{{if inputs.continuous then (if inputs.title = "" then "长程交付" else "长程交付：" + inputs.title) else (if inputs.title = "" then "需求交付" else "交付：" + inputs.title)}}'>
+  <process id="deliver" name="需求交付" isExecutable="true" coda:enabled="=vars.composer.developmentWorkflows" coda:title='{{if inputs.continuous then (if inputs.title = "" then "长程交付" else "长程交付：" + inputs.title) else (if inputs.title = "" then "需求交付" else "交付：" + inputs.title)}}'>
     <extensionElements>
       <coda:join hook="environment-develop" />
       <coda:input name="environmentMode" label="开发模式" default="" description="冻结环境用 simple 或 develop，留空沿用手动登记" />

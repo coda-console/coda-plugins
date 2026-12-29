@@ -1,0 +1,222 @@
+// 单仓开发（develop.bpmn）：照流程定义真跑脚本，核验、返工上限、签署、合并与交付成员。
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { describe, test } from 'node:test';
+import { agent, DELIVERY, later, repository, RUN, walk, world } from './engine.mjs';
+
+const REPORT = '### 做了什么\n- 支持了五种型号\n### 需要你知道\n无\n### 自报未做与未验\n型号 E 没有实机验过';
+const vars = { canon: { reviewers: { '*': { agent: 'codex', mode: 'agent' } } } };
+const block = (over = {}) => `核对过了。\n\n\`\`\`canon-verify\n${JSON.stringify({ mainPath: { status: 'verified', summary: '跑了 app，五种都有', screenshots: [] }, wordDeviations: [], counterexamples: [], recordOnly: [], ...over })}\n\`\`\``;
+const deviation = { id: 'W1', quote: '五种型号都要支持', expectedCount: 5, actualCount: 3, detail: '漏了 D 和 E' };
+const counter = { id: 'C1', title: '旧响应覆盖新状态', location: 'app.js:3', trigger: '连点两次刷新', consequence: '列表回到旧数据', baseline: 'base 上没有这个请求' };
+const note = { title: '变量名可以更清楚', location: 'app.js:9', note: '以后再说' };
+const hook = (id, over = {}) => ({ id, name: `流程 ${id}`, default: false, ...over });
+
+function setup(t, { answers = [], policy = false, joiners = [], runs, ...over } = {}) {
+  const w = world(t, { answers, runs: { [RUN]: { found: true, id: RUN, local: true, project: 'p-app', plugin: 'canon', workflow: 'develop', state: 'running', spec: {}, status: {} }, ...runs }, ...over }), repo = repository(w);
+  if (policy) w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later() }] });
+  const branch = `canon/${RUN}`, ran = [];
+  let n = 0;
+  // 交回改动的任务：先真提交再答复。
+  const work = (reply = {}) => () => { repo.commit(`改动 ${++n}`, branch); return { choice: 'done', note: REPORT, options: { noProtectedChanges: true }, ...reply }; };
+  const actions = {
+    'run-workflows': params => { ran.push(params); return { count: 0, runs: [] }; },
+    'hook-joiners': params => { assert.equal(params.hook, 'merged'); return { list: JSON.stringify(joiners), count: joiners.length, optionsDigest: 'sha256:x' }; },
+    'fast-forward-repo': () => ({ result: 'updated', reason: '' }),
+  };
+  const go = (answersOf, options = {}) => walk(w, 'develop', { inputs: { title: '支持五种型号' }, message: '五种型号都要支持', vars, ...options, actions: { ...actions, ...options.actions }, answers: { report: [work()], live: [{ choice: 'passed', note: '在 app 里看到五种' }], ...answersOf } });
+  return { w, repo, work, go, ran, branch, pr: () => Object.values(w.read().prs).at(-1), ready: () => w.artifact('develop').ready };
+}
+// 只留档的观察在任何任务卡上都不出现。
+const hidden = (result, title = note.title) => { for (const card of result.asked) assert.ok(!card.text.includes(title), `「${card.name}」里出现了只留档的观察`); };
+
+// 每条用例各有自己的仓库与替身，互不影响，同时跑。
+describe('单仓开发', { concurrency: 6 }, () => {
+test('干净的核验零返工：汇报缺自报一节先退回，按合并策略自动签署，合并后验证写进结束输出', async t => {
+  const f = setup(t, { answers: [block({ recordOnly: [note] })], policy: true, joiners: [hook('deploy', { default: true }), hook('notes')] });
+  const result = await f.go({ report: [f.work({ note: '### 做了什么\n- 做了' }), { choice: 'done', note: REPORT, options: { noProtectedChanges: true } }] });
+  assert.equal(result.end, 'done');
+  assert.deepEqual([result.times('report'), result.times('verify'), result.times('triage'), result.times('fix'), result.times('approve')], [2, 1, 0, 0, 0]);
+  assert.match(result.cards('report')[1].text, /没有「### 自报未做与未验」/);
+  assert.deepEqual([result.verification, result.note, result.localSync], ['passed', '在 app 里看到五种', 'updated']);
+  assert.deepEqual(f.ran.map(run => [run.hook, run.only]), [['check', undefined], ['premerge', undefined], ['merged', '["deploy"]']]);
+  // 核验提示词带机主原话、根会话引用与原样的自报；只留档的进 PR 正文的折叠块与产物。
+  const [{ prompt, args }] = f.w.read().prompts;
+  for (const text of ['五种型号都要支持', 'coda://threads/root', '型号 E 没有实机验过', '没有合并裁决权', '全集数量核对']) assert.ok(prompt.includes(text), text);
+  assert.doesNotMatch(prompt, /\{\{/);
+  assert.equal(args[args.indexOf('--agent') + 1], 'codex');
+  assert.match(f.pr().body, /<details>\s*<summary>仅留档观察（不触发返工），1 条<\/summary>[\s\S]*变量名可以更清楚/);
+  assert.match(f.pr().body, /已实测。跑了 app/);
+  assert.equal(f.w.artifact('verify').recordOnly.length, 1);
+  hidden(result);
+  // 流程自己管的 PR 不带会话，不会另起 pull-request 运行。
+  assert.ok(f.w.calls().filter(call => call.tool === 'gh').every(call => !call.thread));
+  assert.ok(f.w.calls().some(call => call.args[1] === 'merge' && call.args.includes('--match-head-commit') && call.args.includes(f.pr().headRefOid)));
+});
+
+test('缺触发、后果、基线之一的反例自动降级为只留档，不返工也不拦自动签署', async t => {
+  const { baseline, ...unproven } = counter;
+  const f = setup(t, { answers: [block({ counterexamples: [unproven] })], policy: true });
+  const result = await f.go({});
+  assert.deepEqual([result.end, result.times('triage'), result.times('approve')], ['done', 0, 0]);
+  assert.match(f.w.artifact('verify').recordOnly[0].note, /缺少 baseline/);
+  hidden(result, counter.title);
+});
+
+test('有原话偏离时「不改反例」被拦下；改一轮后只做窄复核，仍没解就交批准卡，不再开处理卡，也不自动签署', async t => {
+  const f = setup(t, { policy: true, answers: [block({ wordDeviations: [deviation], counterexamples: [counter], recordOnly: [note] }),
+    block({ resolutions: [{ id: 'W1', status: 'resolved', evidence: '五种都有了' }, { id: 'C1', status: 'open', evidence: '还会覆盖' }], counterexamples: [{ ...counter, id: 'N1', title: '增量带来的反例' }] })] });
+  const result = await f.go({ triage: [{ choice: 'declined', note: '不想改' }, f.work({ choice: 'fixed', note: '补了 D、E' })], approve: [{ choice: 'merge' }] });
+  assert.equal(result.end, 'done');
+  assert.deepEqual([result.times('verify'), result.cards('triage').length, f.w.artifact('develop').reworks], [2, 2, 1]);
+  assert.ok(result.cards('triage')[1].text.includes('主控无权单方放宽机主原话；确需放宽原话请选『请机主裁决原话分歧』，否则请补齐实现'));
+  assert.match(result.cards('triage')[0].text, /应有 5，实际 3/);
+  hidden(result);
+  const narrow = f.w.read().prompts[1].prompt;
+  for (const text of ['窄复核', '补了 D、E', 'W1、C1 各恰有一条']) assert.ok(narrow.includes(text), text);
+  const [card] = result.cards('approve');
+  assert.match(card.text, /合并策略这次没有自动签署：核验后还有没解的原话偏离或反例/);
+  assert.match(card.text, /已因核验返工 1 次[\s\S]*C1[\s\S]*C2[\s\S]*增量带来的反例/);
+  assert.doesNotMatch(card.text, /漏了 D 和 E/);
+  assert.ok(f.pr().body.startsWith('### ⚠ 核验后仍有没解的条目'));
+});
+
+test('不改反例：理由必填，不再复核，直奔门禁；理由在批准卡最上面，机主可以暂不合并', async t => {
+  const f = setup(t, { policy: true, answers: [block({ counterexamples: [counter] })] });
+  const result = await f.go({ triage: [{ choice: 'declined' }, { choice: 'declined', note: '这个时序到不了' }], approve: [{ choice: 'stop' }] });
+  assert.deepEqual([result.end, result.times('verify'), result.times('merge')], ['stopped', 1, 0]);
+  assert.match(result.cards('approve')[0].text, /不改上面的反例，理由\n这个时序到不了/);
+});
+
+test('原话分歧只认机主本人：放行后只剩反例回到处理卡；要求补齐则改一次再窄复核', async t => {
+  const answers = [block({ wordDeviations: [deviation], counterexamples: [counter] })];
+  const f = setup(t, { policy: true, answers: [...answers, block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })] });
+  const result = await f.go({ triage: [{ choice: 'ask-owner', note: '原话说的是三种常用的' }, f.work({ choice: 'fixed', note: '修了时序' })], 'owner-ruling': [{ choice: 'allow', ...agent }, { choice: 'allow', note: '先做三种' }] });
+  assert.deepEqual([result.end, result.times('verify'), result.times('approve')], ['done', 2, 0], '放行并修好反例后是干净的');
+  assert.match(result.cards('owner-ruling')[0].text, /漏了 D 和 E[\s\S]*原话说的是三种常用的/);
+  assert.match(result.cards('owner-ruling')[1].text, /只认机主本人/);
+  assert.doesNotMatch(result.cards('triage')[1].text, /漏了 D 和 E/);
+  assert.match(f.pr().body, /机主已裁决放行的原话分歧[\s\S]*先做三种/);
+
+  const g = setup(t, { answers: [...answers, block({ resolutions: [{ id: 'W1', status: 'resolved', evidence: '有了' }, { id: 'C1', status: 'resolved', evidence: '好了' }] })] });
+  const fixed = await g.go({ triage: [{ choice: 'ask-owner', note: '分歧' }], 'owner-ruling': [{ choice: 'require-fix', note: '五种都要' }], fix: [g.work()], approve: [{ choice: 'merge' }] });
+  assert.match(fixed.cards('fix')[0].text, /机主要求按原话补齐：五种都要[\s\S]*漏了 D 和 E/);
+  assert.deepEqual([fixed.end, fixed.times('triage'), g.w.artifact('develop').reworks], ['done', 1, 1]);
+});
+
+test('核验结果格式不对时在同一会话里请它改正一次；仍不对这一步失败，不当作通过', async t => {
+  const f = setup(t, { answers: ['看过了，没问题', block()] });
+  assert.equal((await f.go({ approve: [{ choice: 'merge' }] })).end, 'done');
+  assert.ok(f.w.read().prompts[1].args.includes('--continue'));
+  const g = setup(t, { answers: ['没有结果', '```canon-verify\n{"mainPath":{}}\n```'] });
+  await assert.rejects(g.go({}), /改正一次后仍读不出来/);
+});
+
+test('项目检查与 GitHub 检查失败都退回修改；没有新提交不重推', async t => {
+  const f = setup(t, { answers: [block(), block()] });
+  let failed = 0, checks = 0;
+  const result = await f.go({ fix: [{ choice: 'done', note: '还没提交' }, f.work(), f.work()], approve: [{ choice: 'merge' }] }, { actions: {
+    'run-workflows': ({ hook }) => {
+      if (hook === 'check' && !failed++) throw new Error('测试没过');
+      if (hook === 'premerge') f.w.change(now => { now.checks = Object.fromEntries(Object.keys(now.prs).map(url => [url, [{ name: 'CI', bucket: checks++ ? 'pass' : 'fail' }]])); });
+      return { runs: [] };
+    } } });
+  assert.equal(result.end, 'done');
+  assert.match(result.cards('fix')[0].text, /项目检查没通过/);
+  assert.match(result.cards('fix')[1].text, /没有新的提交/);
+  assert.match(result.cards('fix')[2].text, /GitHub 检查没通过[\s\S]*CI：没通过/);
+  assert.equal(f.w.artifact('develop').reworks, 0, '检查失败不算因核验返工');
+});
+
+test('自动签署的边界：非本人开工、策略写错、没确认受保护改动、检查报出决定项、挂点要填字，都出批准卡', async t => {
+  const decided = head => ({ found: true, state: 'succeeded', spec: { commit: head }, status: { outputs: { ownerDecisions: '施工约定变了' } } });
+  for (const [name, change, why] of [
+    ['非本人开工', f => { f.w.env.CODA_RUN_START = 'agent'; }, /不是你本人开工的/],
+    ['超过 7 天', f => { f.w.env.CODA_PLUGIN_SETTINGS = JSON.stringify({ 'canon.mergePolicy': [{ until: later(8) }] }); }, /超过现在起 7 天/],
+    ['没确认受保护改动', f => ({ report: [f.work({ options: {} })] }), /没有确认已排除须你批准的改动/],
+    ['挂点要填字', () => ({}), /要你填字（流程 notes 的「更新说明」）/, [hook('notes', { default: true, inputs: [{ id: 'text', label: '更新说明' }] })]],
+    ['检查报出决定项', f => { f.decide = decided; }, /留给你决定的改动/],
+  ]) await t.test(name, async t => {
+    const joiners = name === '挂点要填字' ? [hook('notes', { default: true, inputs: [{ id: 'text', label: '更新说明' }] })] : [];
+    const f = setup(t, { policy: true, answers: [block()], joiners }), extra = change(f) ?? {};
+    const actions = f.decide ? { 'run-workflows': ({ hook, commit }) => { f.w.change(now => { now.runs.check = f.decide(commit); }); return { runs: hook === 'check' ? [{ workflow: 'skeleton', run: 'check' }] : [] }; } } : {};
+    const result = await f.go({ approve: [{ choice: 'stop' }], ...extra }, { actions });
+    assert.deepEqual([result.end, result.cards('approve').length], ['stopped', 1]);
+    assert.match(result.cards('approve')[0].text, why);
+  });
+});
+
+test('批准卡只认本人；超过 12 个合并后流程先分页勾，仍是一张卡批准，没写的文字交主 Agent 补', async t => {
+  const joiners = Array.from({ length: 14 }, (_, i) => hook(`flow-${i}`, i === 13 ? { inputs: [{ id: 'text', label: '更新说明' }] } : {}));
+  const f = setup(t, { answers: [block()], joiners });
+  const result = await f.go({ configure: [{ choice: 'save', options: { 'flow-1': true } }, { choice: 'save', options: { 'flow-13': true } }], approve: [{ choice: 'merge' }], fill: [{ choice: 'done', note: '支持了更多型号' }],
+    live: [{ choice: 'unverified' }, { choice: 'unverified', note: '没有实机' }] });
+  assert.deepEqual(result.cards('configure').map(card => card.choices.save.length), [12, 2]);
+  assert.deepEqual([result.cards('approve').length, result.cards('approve')[0].choices.merge.length], [1, 0]);
+  assert.match(result.cards('approve')[0].text, /合并后运行\*\*：流程 flow-1、流程 flow-13/);
+  assert.match(result.cards('fill')[0].text, /「更新说明」：流程 flow-13要/);
+  assert.deepEqual([f.ran.at(-1).only, f.ran.at(-1).inputs], ['["flow-1","flow-13"]', '{"text":"支持了更多型号"}']);
+  assert.deepEqual([result.verification, result.cards('live').length], ['unverified', 2], '没写原因要重答');
+  const g = setup(t, { answers: [block()] });
+  await assert.rejects(g.go({ approve: [{ choice: 'merge', ...agent }] }), /只认机主本人/);
+});
+
+test('合并冲突退回修改并重新批准；合并后流程失败不推翻合并，写进真实环境验证', async t => {
+  const f = setup(t, { answers: [block(), block()], joiners: [hook('deploy')] });
+  const result = await f.go({ approve: [() => { f.w.change(now => { now.merge = 'fail'; Object.values(now.prs)[0].mergeable = 'CONFLICTING'; }); return { choice: 'merge', options: { deploy: true } }; }, { choice: 'merge', options: { deploy: true } }],
+    fix: [() => { f.w.change(now => { now.merge = ''; Object.values(now.prs)[0].mergeable = 'MERGEABLE'; }); return f.work()(); }], live: [{ choice: 'failed', note: '部署没成功' }] }, {
+    actions: { 'run-workflows': ({ hook }) => { if (hook === 'merged') throw new Error('部署失败'); return { runs: [] }; }, 'fast-forward-repo': () => { throw new Error('有本地改动'); } } });
+  assert.deepEqual([result.end, result.verification], ['done', 'failed']);
+  assert.match(result.cards('fix')[0].text, /有冲突，没有合并/);
+  assert.match(result.afterMerge, /没有全部成功/);
+  assert.match(result.localSync, /这一步出错/);
+});
+
+test('设备验收：不行就退回修改，新提交要重新验收', async t => {
+  const f = setup(t, { answers: [block(), block()] });
+  const result = await f.go({ preview: [{ choice: 'installed', note: 'Mac 已装' }, { choice: 'installed', note: 'Mac 已装' }], device: [{ choice: 'no', note: '按钮点不动' }, { choice: 'yes' }], fix: [f.work()], approve: [{ choice: 'merge' }] },
+    { inputs: { title: '改按钮', devices: true, device: '小测' }, actions: { 'resolve-testbed': () => ({ group: 'testbed:1' }), 'hold-group': ({ group }) => { assert.equal(group, 'testbed:1'); } } });
+  assert.deepEqual([result.end, result.times('device')], ['done', 2]);
+  assert.match(result.cards('fix')[0].text, /按钮点不动/);
+});
+
+test('交付成员：从交接提交开分支，门禁后交出 memberReady，退回修改后 attempt 加一，合并后只读核实', async t => {
+  const deliver = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: {}, status: {} };
+  const f = setup(t, { answers: [block({ counterexamples: [counter] }), block({ resolutions: [{ id: 'C1', status: 'resolved', evidence: '好了' }] })], runs: { [DELIVERY]: deliver } });
+  f.repo.git('checkout', '--quiet', '-b', 'work');
+  const head = f.repo.commit('冻结工作树里的改动');
+  const ref = `refs/heads/delivery/${DELIVERY}/${head}`;
+  f.repo.git('push', '--quiet', 'origin', `${head}:${ref}`);
+  f.repo.git('checkout', '--quiet', 'main');
+  const seen = [], merged = (state = 'MERGED') => f.w.change(now => { const pr = Object.values(now.prs)[0]; Object.assign(pr, { state, headRefOid: seen.at(-1).head, mergeCommit: { oid: 'e'.repeat(40) } }); });
+  const inputs = { title: '环境需求', delivery: DELIVERY, handoffRef: ref, handoffHead: head, base: 'main', devices: true };
+  const answers = { report: [{ choice: 'done', note: REPORT }], triage: [{ choice: 'declined', note: '到不了' }], fix: [f.work()], deliver: [
+    () => { seen.push(f.ready()); return { choice: 'revise', note: '还是修一下' }; }, () => { seen.push(f.ready()); return { choice: 'acknowledge-merged' }; }, () => { merged(); return { choice: 'acknowledge-merged' }; }] };
+  const result = await f.go(answers, { inputs });
+  assert.deepEqual([result.end, result.commit, result.times('preview'), result.times('approve'), result.times('merge')], ['delivered', 'e'.repeat(40), 0, 0, 0]);
+  const [first, second] = seen;
+  assert.deepEqual([first.v, first.source, first.delivery, first.runId, first.projectId, first.repo, first.pr.number, first.base, first.head, first.method], [1, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', head, 'squash']);
+  assert.deepEqual([first.attempt, first.cleanVerify, first.openCounterexamples.length, first.declinedReason, first.ownerDecisions], [1, false, 1, '到不了', { head, items: [], unknown: [] }]);
+  assert.deepEqual([second.attempt, second.cleanVerify, second.openCounterexamples, second.declinedReason, second.checks.githubHead], [2, true, [], '', second.head]);
+  assert.match(result.cards('deliver')[2].text, /还没合并/);
+
+  for (const [name, over, why] of [
+    ['引用与提交不符', { handoffHead: 'c'.repeat(40) }, /交接引用须是/],
+    ['交付不在', { delivery: 'nope' }, /不是本机进行中的 canon\/deliver/],
+  ]) await t.test(name, async () => { await assert.rejects(f.go(answers, { inputs: { ...inputs, ...over } }), why); });
+});
+
+test('没有会话设置的 PR 被别的 pull-request 运行接管时停下，不替用户取消', async t => {
+  const f = setup(t, { answers: [block()] });
+  await assert.rejects(f.go({}, { actions: { 'run-workflows': ({ hook }) => { if (hook === 'premerge') f.w.change(now => { now.followers[Object.keys(now.prs)[0]] = [{ id: 'other' }]; }); return { runs: [] }; } } }), /已被进行中的 pull-request 运行接管：coda:\/\/workflow-runs\/other/);
+});
+
+test('核验截图拷进产物，只在批准卡上展示', async t => {
+  const f = setup(t, {}), shot = f.w.at('shot.png');
+  writeFileSync(shot, 'png');
+  f.w.change(now => { now.answers = [block({ mainPath: { status: 'verified', summary: '看到了', screenshots: [shot, '/没有.png'] } })]; });
+  const result = await f.go({ approve: [{ choice: 'stop' }] });
+  assert.match(result.cards('approve')[0].text, /!\[运行态截图 1\]\(.*artifacts\/screenshots\/.*\.png\)/);
+  assert.match(f.pr().body, /运行态截图\*\*：1 张/);
+});
+});

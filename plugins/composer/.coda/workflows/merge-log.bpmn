@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   id="merge-log-definitions" targetNamespace="https://coda.pub/plugins/composer">
-  <process id="merge-log" name="合并回看" isExecutable="true" coda:title="合并回看：过去 {{inputs.hours}} 小时">
+  <process id="merge-log" name="合并回看" isExecutable="true" coda:enabled="=vars.composer.developmentWorkflows" coda:title="合并回看：过去 {{inputs.hours}} 小时">
     <extensionElements>
       <coda:input name="hours" label="回看小时数" type="number" default="24" description="列出过去这么多小时里的合并，须是正整数" />
       <coda:input name="all" label="连我批准的一起列" type="boolean" default="false" description="默认只列自动合并的；只看得到本机发起的需求交付" />

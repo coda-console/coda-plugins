@@ -1,0 +1,270 @@
+// 单仓开发（develop.bpmn）的各步：准备分支、推送、开 PR、记下核验并决定去向、批准与合并、给交付交出 memberReady。
+// 主 Agent 提交的分支与 PR 的分支都是 canon/<运行 ID>。运行到哪一步记在产物 develop.json，每次整份原子写；核验结果由 verify.mjs 写进 verify.json。
+// 核验结论只认它核验过的那个提交。因核验而返工至多一次：处理卡（triage）只开一次，之后没解的条目直接交机主。
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { closeFences } from './details.mjs';
+import { defaults, missingText, pagesOf, ticked } from './hooks.mjs';
+import { ownerDecisions } from './owner-decisions.mjs';
+import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
+import { attached, byOwner, fail, followers, gh, ghOrigin, git, isSha, json, mergedDrift, mergeMethod, now, output, outputs, ownEnv, parsePrUrl, prDrift, queued, recordLive, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
+import { deviationsText, evidenceText, isClean, openText, recordText, selfReported } from './verify-lib.mjs';
+
+const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, delivery = env.DELIVERY ?? '', branch = `canon/${runId}`;
+const statePath = join(env.CODA_ARTIFACTS, 'develop.json');
+const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null;
+const save = (changes = {}) => saveAtomic(statePath, Object.assign(state, changes));
+// 要主 Agent 改的地方，下一张「修改后答复」读它。
+const ask = (text, changes = {}) => save({ ...changes, feedback: text });
+const expected = () => ({ url: state.pr, base: state.base, head: state.head });
+const runLink = `coda://workflow-runs/${runId}`;
+const clean = () => isClean(state);
+const noted = answer => String(answer?.note ?? '').trim();
+const unprotected = answer => answer?.options?.noProtectedChanges === true;
+
+// PR 正文与批准卡共用的一份，最上面是要机主先看的。只留档的（recordText）只进 PR 正文。
+function bodyText({ card = false } = {}) {
+  const { verify, reworks, declinedReason, report } = state;
+  const open = verify ? openText(verify) : '';
+  return [open && `### ⚠ 核验后仍有没解的条目\n已因核验返工 ${reworks} 次，流程不再返工，由机主决定合不合。\n\n${open}`,
+    open && declinedReason && `### ⚠ 主 Agent 不改上面的反例，理由\n${closeFences(declinedReason)}`,
+    verify?.waived.length && `### 机主已裁决放行的原话分歧\n${deviationsText(verify.waived)}`,
+    card && decisionsText(state.ownerDecisions), closeFences(report), verify && evidenceText(verify, card), !card && verify && recordText(verify.recordOnly)].filter(Boolean).join('\n\n');
+}
+
+switch (action) {
+  // 改动交在哪条分支上。交付交来的是一个精确的提交：按引用取、核对提交号，就从它开；否则从目标分支的最新提交开。只开分支，主 Agent 自己开工作树。
+  case 'lane': {
+    const ref = env.HANDOFF_REF ?? '', head = env.HANDOFF_HEAD ?? '';
+    if (delivery) {
+      const found = self('run', { run: delivery });
+      if (!found.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) fail(`交付 ${delivery} 不是本机进行中的 canon/deliver 运行`);
+    }
+    if (!ref !== !head || ref && !delivery) fail('handoffRef 与 handoffHead 须同时给出，并给所属的 delivery');
+    if (ref && (!isSha(head) || ref !== `refs/heads/delivery/${delivery}/${head}`)) fail(`交接引用须是 refs/heads/delivery/${delivery}/<40 位小写提交>，且与 handoffHead 一致：${ref}`);
+    const base = env.BASE || targetBranch();
+    git('fetch', '--quiet', 'origin', ref || base);
+    if (ref && git('rev-parse', 'FETCH_HEAD') !== head) fail(`${ref} 的提交不是 handoffHead ${head}`);
+    if (tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`) === null) git('branch', '--no-track', branch, 'FETCH_HEAD');
+    if (!state) saveAtomic(statePath, { branch, base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: '', notes: [], noProtectedChanges: false, reworks: 0, triaged: false, attempt: 0, awaits: 'report', feedback: '' });
+    outputs({ branch, base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')), handed: Boolean(ref), policy: Boolean(currentPolicy()?.until) && !delivery });
+    break;
+  }
+  // 每次交回改动都从这里走。汇报不全、分支上没有新提交就交回去；推上去的是新提交时，核验后选的「已修改」才算一次返工。
+  case 'push': {
+    const back = (text, route = state.awaits === 'report' ? 'report' : 'fix') => { ask(text); outputs({ route, feedback: text }); process.exit(0); };
+    if (state.awaits === 'report') {
+      const answer = json('REPORT', {});
+      if (!selfReported(answer.note)) back('备注里没有「### 自报未做与未验」这一节，或它是空的。请如实补上：没做的原话子项、本地验不了的路径；全做完且全验过才写「无」。');
+      save({ report: noted(answer), noProtectedChanges: unprotected(answer) });
+    }
+    git('fetch', '--quiet', 'origin', state.base);
+    const head = tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
+    if (!head) back(`读不到分支 ${branch}：请把改动提交到这个分支再答复。`);
+    if (git('rev-list', '--count', `FETCH_HEAD..${head}`) === '0') back(`分支 ${branch} 上没有比 ${state.base} 新的提交：请提交后再答复。`);
+    if (head === state.head) back(`分支 ${branch} 上没有新的提交（还是 ${head}）：请修改并提交后再答复。`, 'fix');
+    // 流程自己的分支：主 Agent 可能变基过，所以强推。
+    git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${branch}`);
+    const { pendingRework, reworks } = state, reworked = pendingRework && pendingRework !== head;
+    save({ head, awaits: '', feedback: '', reworks: reworks + (reworked ? 1 : 0), pendingRework: reworked ? null : pendingRework,
+      title: state.title || git('log', '--reverse', '--format=%s', `FETCH_HEAD..${head}`).split('\n')[0] });
+    outputs({ route: 'checks', feedback: '', head });
+    break;
+  }
+  case 'failed':
+    ask(`${env.STEP}没通过，提交 ${state.head}。运行 ${runLink}：用 workflow_status 看「${env.STEP}」调用的流程、失败的步骤和日志，查明原因修好。${env.LINES ? `\n${env.LINES}` : ''}`);
+    break;
+  case 'problem':
+    output('text', state.feedback);
+    break;
+  // 「修改后答复」：说明留给核验者对照。
+  case 'fixed': {
+    const answer = json('ANSWER', {});
+    save({ notes: [...state.notes, ...noted(answer) ? [noted(answer)] : []], noProtectedChanges: unprotected(answer) });
+    break;
+  }
+  // 开 PR 或更新正文，再说接下来做什么：现在的提交还没核验就去核验。
+  case 'pr': {
+    const known = state.pr || JSON.parse(ghOrigin('pr', 'list', '--head', branch, '--base', state.base, '--state', 'open', '--json', 'url,headRefName,baseRefName,isCrossRepository'))
+      .find(pr => !pr.isCrossRepository && pr.headRefName === branch && pr.baseRefName === state.base)?.url;
+    const base = known && viewPr(known).baseRefName;
+    if (base && base !== state.base) {
+      ask(`PR ${known} 的目标分支现在是 ${base}，应是 ${state.base}：用 gh pr edit ${known} --base ${state.base} 改回后答复。`, { pr: known, head: '' });
+      output('route', 'fix');
+      break;
+    }
+    const path = join(env.RUNNER_TEMP, 'pr.md');
+    writeFileSync(path, bodyText());
+    if (known) gh('pr', 'edit', known, '--body-file', path);
+    save({ pr: known || ghOrigin('pr', 'create', '--base', state.base, '--head', branch, '--title', state.title, '--body-file', path) });
+    outputs({ route: state.verify?.head !== state.head ? 'verify' : env.DEVICES === 'true' && !delivery && state.deviceHead !== state.head ? 'device' : 'gates', url: state.pr, head: state.head });
+    break;
+  }
+  // 核验的去向：干净就零返工往下走；第一次有未解条目开处理卡；处理过或返工过的不再开，带着没解的往下走，交机主决定。
+  case 'verified': {
+    const verify = JSON.parse(readFileSync(join(env.CODA_ARTIFACTS, 'verify.json'), 'utf8'));
+    if (verify.head !== state.head) fail(`核验的是 ${verify.head}，不是现在的 ${state.head}`);
+    save({ verify });
+    const triage = !clean() && state.reworks === 0 && !state.triaged;
+    outputs({ route: triage ? 'triage' : 'pr', text: triage ? openText(verify) : '', clean: clean() });
+    break;
+  }
+  case 'triaged': {
+    const answer = json('ANSWER', {}), { verify } = state, again = feedback => outputs({ route: 'triage', feedback });
+    if (answer.choice === 'fixed') {
+      save({ triaged: true, pendingRework: state.head, notes: [...state.notes, ...noted(answer) ? [noted(answer)] : []], noProtectedChanges: unprotected(answer) });
+      outputs({ route: 'push', feedback: '' });
+    } else if (answer.choice === 'declined') {
+      if (verify.wordDeviations.length) again('主控无权单方放宽机主原话；确需放宽原话请选『请机主裁决原话分歧』，否则请补齐实现。');
+      else if (!noted(answer)) again('不改反例要在备注写明理由，机主批准时会先看它。');
+      else { save({ triaged: true, declinedReason: noted(answer) }); outputs({ route: 'pr', feedback: '' }); }
+    } else if (answer.choice === 'ask-owner') {
+      if (!verify.wordDeviations.length) again('没有原话偏离要裁决：反例请修改，或写明理由不改。');
+      else if (!noted(answer)) again('请在备注写明分歧点：机主的哪句话、你的理解、为什么现在这样做。');
+      else { save({ askReason: noted(answer) }); outputs({ route: 'ruling', feedback: '', ruling: `${deviationsText(verify.wordDeviations)}\n\n**主 Agent 说明的分歧**\n${closeFences(noted(answer))}` }); }
+    } else fail(`处理卡没有这个选项：${answer.choice}`);
+    break;
+  }
+  // 机主本人裁决原话分歧。放行的记下来不再算偏离；还有反例没处理的回到同一张处理卡，它只剩反例。
+  case 'ruled': {
+    const answer = json('ANSWER', {}), { verify } = state;
+    if (!byOwner(answer)) { outputs({ route: 'ruling', feedback: '这张卡只认机主本人的答复。' }); break; }
+    if (answer.choice === 'allow') {
+      const waived = verify.wordDeviations.map(w => ({ ...w, evidence: `机主本人于 ${now()} 裁决放行${noted(answer) ? `：${noted(answer)}` : ''}` }));
+      save({ verify: { ...verify, wordDeviations: [], waived: [...verify.waived, ...waived] }, triaged: !verify.counterexamples.length });
+      outputs({ route: verify.counterexamples.length ? 'triage' : 'pr', feedback: '', text: openText(state.verify) });
+    } else {
+      ask(`机主要求按原话补齐${noted(answer) ? `：${noted(answer)}` : '。'}\n\n${openText(verify)}\n\n只改这些，这是唯一一次因核验返工。`, { triaged: true, pendingRework: state.head });
+      outputs({ route: 'fix', feedback: '' });
+    }
+    break;
+  }
+  // 单仓的设备验收：通过绑定当前提交。
+  case 'accepted': {
+    const answer = json('DEVICE', {}), changed = json('PREVIEW', {});
+    if (changed.choice === 'changed') { save({ notes: [...state.notes, noted(changed)], noProtectedChanges: false }); output('route', 'push'); break; }
+    if (!byOwner(answer)) fail('设备验收只认机主本人的答复');
+    if (answer.choice === 'yes') { save({ deviceHead: state.head }); output('route', 'gates'); break; }
+    ask(`设备验收不通过（提交 ${state.head}）。${attached(answer) ? `\n${attached(answer)}` : ''}`);
+    output('route', 'fix');
+    break;
+  }
+  // 门禁都过了：PR 仍是这一版、没被别的运行接管。目标分支只是前进了照常走，冲突才交回。交付的成员在这里交出 memberReady。
+  case 'gate': {
+    const { project } = self('run', { run: runId }), taken = followers(project, state.pr);
+    if (taken) fail(`PR ${state.pr} 已被进行中的 pull-request 运行接管：${taken}。先处理它（流程不会替你取消），再从这一步恢复。`);
+    const pr = viewPr(state.pr);
+    if (pr.state === 'MERGED') fail(`PR ${state.pr} 已在流程之外合并，没有经过这里的批准。请核实后取消本次运行。`);
+    const drift = [pr.state !== 'OPEN' && `状态 ${pr.state}`, ...prDrift(pr, expected()), pr.mergeable === 'CONFLICTING' && `与 ${state.base} 有冲突`].filter(Boolean);
+    if (drift.length) {
+      ask(`检查期间 PR ${state.pr} 变了，之前的检查不算数：${drift.join('；')}。处理好（冲突就把最新的 ${state.base} 合进 ${branch}）、提交后答复。`, { head: '', ...pr.state !== 'OPEN' && { pr: '' } });
+      output('route', 'fix');
+      break;
+    }
+    const checks = { checkRuns: json('CHECK_RUNS', []), premergeRuns: json('PREMERGE_RUNS', []), githubHead: state.head };
+    const decisions = ownerDecisions(state.head, [...checks.checkRuns, ...checks.premergeRuns], run => { const found = trySelf('run', { run }); return found?.spec && { state: found.state, commit: found.spec.commit, outputs: found.status.outputs }; });
+    save({ ownerDecisions: decisions });
+    if (!delivery) { output('route', 'sign'); break; }
+    const { repo, number, url } = parsePrUrl(state.pr), { mainPath, wordDeviations, counterexamples, waived } = state.verify;
+    save({ attempt: state.attempt + 1 });
+    save({ ready: { v: 1, delivery, source: 'canon', runId, attempt: state.attempt, projectId: project, repo, pr: { number, url }, base: state.base, checkedBase: pr.baseRefOid, head: state.head, method: mergeMethod(),
+      checks, ownerDecisions: decisions, cleanVerify: clean(), mainPath, openDeviations: wordDeviations, openCounterexamples: counterexamples, waivedDeviations: waived,
+      declinedReason: counterexamples.length ? state.declinedReason ?? '' : '' } });
+    outputs({ route: 'ready', memberReady: JSON.stringify(state.ready) });
+    break;
+  }
+  // 能不能按合并策略自动签署；不能就出批准卡，超过 12 项先分页配置。
+  case 'sign': {
+    const options = json('JOINERS', []), policy = currentPolicy(), pages = pagesOf(options);
+    const blocked = [!clean() && '核验后还有没解的原话偏离或反例', !state.noProtectedChanges && '主 Agent 没有确认已排除须你批准的改动', ...decisionBlocks(state.ownerDecisions),
+      ticked(options, defaults(options)).missing.length && `默认勾选的合并后流程要你填字（${missingText(ticked(options, defaults(options)).missing)}）`].filter(Boolean);
+    if (policy?.until && !blocked.length) { output('route', 'auto'); break; }
+    if (state.sign?.head !== state.head || state.sign.digest !== env.DIGEST) save({ sign: { head: state.head, digest: env.DIGEST, pages: [] } });
+    const next = pages.length > 1 ? state.sign.pages.length : pages.length;
+    if (next < pages.length) {
+      outputs({ route: 'page', page: next, options: JSON.stringify(pages[next]), body: `合并后要跑哪些流程（第 ${next + 1}/${pages.length} 页，共 ${options.length} 项）。都选好后在一张卡上统一批准。` });
+      break;
+    }
+    const chosen = state.sign.pages.flat(), names = chosen.map(({ id }) => options.find(option => option.id === id).name).join('、') || '不运行';
+    outputs({ route: 'card', options: JSON.stringify(pages.length > 1 ? [] : options), body: [policy && `合并策略这次没有自动签署：${policy.problem ?? blocked.join('；')}。`, bodyText({ card: true }),
+      `---\n- **检查**：项目检查、合并前检查${env.LINES ? `、GitHub 检查都通过\n${env.LINES.replace(/^/gm, '  ')}` : '通过'}\n- **PR**：${state.pr}`, pages.length > 1 && `- **合并后运行**：${names}`].filter(Boolean).join('\n\n') });
+    break;
+  }
+  case 'configured': {
+    const page = Number(env.PAGE), pages = [...state.sign.pages];
+    pages[page] = ticked(pagesOf(json('JOINERS', []))[page], json('ANSWER', {})).picked;
+    save({ sign: { ...state.sign, pages } });
+    break;
+  }
+  // 批准落成要跑的流程与它们的文字；卡上没写的文字逐项交主 Agent 补。
+  case 'approval': {
+    const options = json('JOINERS', []), auto = env.AUTO === 'true', answer = auto ? defaults(options) : json('APPROVED', {});
+    if (!auto && !byOwner(answer)) fail('批准合并只认机主本人的答复');
+    const picked = !auto && pagesOf(options).length > 1 ? state.sign.pages.flat() : ticked(options, answer).picked, inputs = Object.assign({}, ...picked.map(hook => hook.inputs)), needs = {};
+    for (const { id } of picked) for (const input of options.find(option => option.id === id).inputs ?? []) if (!inputs[input.id]) (needs[input.id] ??= { label: input.label, for: [] }).for.push(id);
+    const nameOf = id => options.find(option => option.id === id).name;
+    save({ approval: { by: auto ? 'merge-policy' : 'user', until: auto ? currentPolicy()?.until : undefined, head: state.head, at: now() } });
+    outputs({ only: JSON.stringify(picked.map(hook => hook.id)), inputs: JSON.stringify(inputs), missing: Object.keys(needs).join(','), needs: JSON.stringify(Object.fromEntries(Object.entries(needs).map(([id, need]) => [id, need.for]))),
+      asks: Object.values(needs).map(need => `「${need.label}」：${need.for.map(nameOf).join('、')}要`).join('\n') });
+    break;
+  }
+  // 按批准的提交合并，再读回来核实。已经合并的（重跑这一步）只核实，绝不重发。
+  case 'merge': {
+    const merged = pr => {
+      const drift = mergedDrift(pr, expected());
+      if (drift.length) fail(`PR ${state.pr} 已合并，但与批准的不符：${drift.join('；')}`);
+      outputs({ route: 'merged', commit: pr.mergeCommit.oid, branch: state.base, repo: parsePrUrl(state.pr).repo });
+    };
+    const before = viewPr(state.pr);
+    if (before.state === 'MERGED') { merged(before); break; }
+    const drift = [before.state !== 'OPEN' && `状态 ${before.state}`, ...prDrift(before, expected())].filter(Boolean);
+    if (drift.length) fail(`PR ${state.pr} 与批准的不符，没有合并：${drift.join('；')}`);
+    if (queued(before)) fail(`PR ${state.pr} 已在合并队列里或开了自动合并：等 GitHub 合并后恢复运行，会从这一步核实。`);
+    // 签署后策略到期或清掉了：重新签署，这时会出批准卡。
+    if (state.approval.by === 'merge-policy' && !currentPolicy()?.until) { output('route', 'sign'); break; }
+    const done = spawnSync('gh', ['pr', 'merge', state.pr, '--repo', parsePrUrl(state.pr).repo, `--${mergeMethod()}`, '--match-head-commit', state.head, '--delete-branch'], { encoding: 'utf8', env: ownEnv() });
+    process.stdout.write(done.stdout ?? ''); process.stderr.write(done.stderr ?? '');
+    const after = viewPr(state.pr);
+    if (after.state === 'MERGED') { merged(after); break; }
+    if (after.mergeable === 'CONFLICTING') {
+      ask(`PR ${state.pr} 与目标分支 ${state.base} 有冲突，没有合并。把最新的 ${state.base} 合进 ${branch}、解决冲突、跑相关检查后提交；之后重跑检查并重新批准。`);
+      output('route', 'fix');
+      break;
+    }
+    fail(queued(after) ? `PR ${state.pr} 已进入合并队列，GitHub 还没合并：合并后恢复运行，会从这一步核实。` : `没有合并 ${state.pr}：${(done.stderr || done.stdout || after.state).trim().split('\n').at(-1)}`);
+    break;
+  }
+  // 主 Agent 补的文字；选「这一项这次不跑」的，要它的流程都不跑。
+  case 'filled': {
+    const inputs = json('INPUTS', {}), needs = json('NEEDS', {}), fills = json('FILLS', []), dropped = new Set();
+    (env.MISSING || '').split(',').filter(Boolean).forEach((id, i) => {
+      if (fills[i]?.choice === 'skip') needs[id].forEach(hook => dropped.add(hook));
+      else inputs[id] = noted(fills[i]) || fail(`合并后流程要的文字 ${id} 没有填写`);
+    });
+    outputs({ inputs: JSON.stringify(inputs), only: JSON.stringify(json('ONLY', []).filter(id => !dropped.has(id))) });
+    break;
+  }
+  // 合并后流程的结果写成一行，交给真实环境验证。没有 RUNS 是它们没有全部成功。
+  case 'ran': {
+    const names = Object.fromEntries(json('JOINERS', []).map(option => [option.id, option.name])), runs = json('RUNS');
+    output('line', runs ? `合并后的流程都成功了：${runs.map(run => names[run.workflow] ?? run.workflow).join('、')}` : `合并后的流程没有全部成功，详见 ${runLink} 的「合并后的流程」，请先处理`);
+    break;
+  }
+  case 'live':
+    recordLive(json('ANSWER', {}));
+    break;
+  // 交付退回修改：下次交出的 attempt 加一。
+  case 'revise':
+    ask(`交付要求修改：${noted(json('ANSWER', {}))}`, { ready: null });
+    break;
+  // 交付说已经合并了：只读核实。还开着就回去等；对不上或关掉了，这一版作废，带着原因交回。
+  case 'acknowledged': {
+    const pr = viewPr(state.pr), drift = pr.state === 'OPEN' ? prDrift(pr, expected()) : mergedDrift(pr, expected());
+    if (!drift.length) { outputs(pr.state === 'MERGED' ? { route: 'done', feedback: '', commit: pr.mergeCommit.oid } : { route: 'retry', feedback: `PR ${state.pr} 还没合并：等交付合并后再选「确认已合并」。` }); break; }
+    ask(`确认已合并时核对不上：${drift.join('；')}。这一版作废，处理好并提交后答复${pr.state === 'OPEN' ? '' : '，流程会另开一个 PR'}。`, { ready: null, head: '', ...pr.state !== 'OPEN' && { pr: '' } });
+    outputs({ route: 'fix', feedback: '' });
+    break;
+  }
+  default: fail(`未知的开发步骤：${action}`);
+}
