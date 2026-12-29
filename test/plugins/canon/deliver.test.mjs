@@ -9,8 +9,8 @@ const mount = (name, over = {}) => ({ mount: name, repo: `github.com/acme/${name
 const snapshot = (...members) => ({ version: 1, checkoutId: 'checkout-1', entryProjectId: 'p-env', members: [mount('self', { projectId: 'p-env', candidates: [{ id: 'p-env', name: 'env' }], mapping: 'entry', head: sha('9'), treeChanged: false, disposition: 'no-net-change' }), ...members] });
 const ready = (name, over = {}) => ({ v: 1, delivery: RUN, source: 'canon', runId: `run-${name}`, attempt: 1, projectId: `p-${name}`, repo: `github.com/acme/${name}`, pr: { number: 1, url: `https://github.com/acme/${name}/pull/1` }, base: 'main', checkedBase: sha('b'), head: sha('a'), method: 'squash',
   checks: { checkRuns: [], premergeRuns: [], githubHead: sha('a') }, ownerDecisions: { head: over.head ?? sha('a'), items: [], unknown: [] }, cleanVerify: true, mainPath: { status: 'verified', summary: '跑通了', screenshots: [] }, openDeviations: [], openCounterexamples: [], declinedReason: '', ...over });
-const record = (value, finishedAt = '2026-01-01T00:00:00.000Z', over = {}) => ({ found: true, id: value.runId, local: true, project: value.projectId, plugin: 'canon', workflow: 'develop', state: 'running', spec: { inputs: { delivery: RUN } },
-  status: { tasks: [{ step: 'deliver', state: 'open' }], jobs: [{ job: 'ready', state: 'succeeded', finishedAt, outputs: { memberReady: JSON.stringify(value) } }] }, ...over });
+const record = (value, finishedAt = '2026-01-01T00:00:00.000Z', over = {}) => ({ found: true, id: value.runId, local: true, project: value.projectId, plugin: 'canon', workflow: 'develop', state: 'succeeded', spec: { inputs: { delivery: RUN } },
+  status: { jobs: [{ job: 'ready', state: 'succeeded', finishedAt, outputs: { memberReady: JSON.stringify(value) } }] }, ...over });
 const prOf = value => ({ state: 'OPEN', number: value.pr.number, url: value.pr.url, baseRefName: value.base, baseRefOid: value.checkedBase, headRefOid: value.head, mergeCommit: null, mergeable: 'MERGEABLE' });
 const counter = { id: 'C1', title: '旧响应覆盖新状态', location: 'a.js:1', trigger: '连点', consequence: '数据变旧', baseline: 'base 没有' };
 const register = (note, options = {}) => ({ choice: 'register', note, options });
@@ -33,6 +33,17 @@ function setup(t, { members = [ready('api'), ready('app')], mounts = members.map
     answers: { live: [{ choice: 'passed', note: '在 app 里看到了' }], ...answers } });
   return { w, board, put, go, ran, told, merges: () => w.calls().filter(call => call.args[1] === 'merge').map(call => call.args[call.args.indexOf('--repo') + 1].split('/').at(-1)) };
 }
+
+// 两阶段：api 先发包，app 用上它，docs 不消费它。GitHub 与 npm 上的样子由用例给。
+const SPEC = '@acme/api@1.2.0', OID = '1e'.repeat(20), START = '2026-03-01T00:00:00Z', END = '2026-03-01T00:05:00Z', FRESH = '2099-01-01T00:00:00Z';
+const VIEW = `${SPEC} time dist.integrity --json`, flow = (over = {}) => ({ headSha: OID, status: 'completed', conclusion: 'success', workflowName: 'Publish', name: 'Publish', startedAt: START, createdAt: START, updatedAt: END, ...over });
+const onNpm = (time = '2026-03-01T00:06:00Z') => JSON.stringify({ time: { created: START, '1.2.0': time }, 'dist.integrity': 'sha512-ok' });
+const after = (dependents, over = {}) => ({ kind: 'npm-published', member: 'run-api', package: '@acme/api', version: '1.2.0', ...dependents && { dependents }, ...over });
+const staged = (dependents, ...later) => JSON.stringify({ stages: [{ members: ['run-api'], after: [after(dependents)] }, ...later.length ? [{ members: later }] : []] });
+const publish = (f, { npm = { [VIEW]: onNpm() }, runs = { 99: flow() } } = {}) => f.w.change(now => { Object.assign(now, { npm, actions: runs }); });
+// app 换了一条新运行交新版本，仍是同一个 PR。
+const renew = (f, id, head, finishedAt = FRESH) => { f.put(ready('app', { runId: id, head }), finishedAt); f.board.value = snapshot(...f.board.value.members.slice(1).map(m => m.mount === 'app' ? { ...m, head } : m)); };
+const wide = { inputs: { title: '跨仓需求', expected: 'api app docs' } };
 
 describe('环境交付', { concurrency: 6 }, () => {
 test('两个仓：给出交接命令，一张卡批准，串行合并并逐项跑挂点，验证结论进结束输出与短通知', async t => {
@@ -67,7 +78,8 @@ test('登记核对凭据、盘面与范围：不对的逐条退回，改对后�
     bad(null, /不是本机的 canon\/develop 运行/, 'run-none\nrun-app'),
     bad(() => f.put(ready('api', { delivery: 'other' })), /memberReady 不合法：delivery/),
     bad(() => f.put(ready('api', { openCounterexamples: [counter] })), /memberReady 不合法：cleanVerify/),
-    bad(() => f.put(api, undefined, { status: { tasks: [], jobs: [] } }), /没有停在「待交付」/),
+    bad(() => f.put(api, undefined, { state: 'running' }), /run-api 还没有过门禁并成功结束（running）/),
+    bad(() => f.put(api, undefined, { status: { jobs: [] } }), /没有 memberReady v1/),
     bad(() => f.put(ready('api', { head: sha('c') })), /api 的盘面是 a+，run-api 交出的是 c+/),
     bad(() => { f.put(api); f.w.change(now => { now.prs[api.pr.url].headRefOid = sha('d'); }); }, /与它交出的不符：提交 d+/),
     bad(() => { f.put(api); f.w.change(now => { now.prs[api.pr.url].autoMergeRequest = { enabledAt: 'x' }; }); }, /开了自动合并/),
@@ -153,45 +165,152 @@ test('自动签署后合并前再看一次策略与检查：不成立就改出�
   assert.match(result.merged, /api.*按合并策略[\s\S]*app.*你批准/);
 });
 
-test('两阶段依赖发布：回执逐项核实，之后旧凭据作废，须换新提交、attempt 更大、门禁晚于回执', async t => {
-  const f = setup(t), spec = '@acme/api@1.2.0', oid = '1e'.repeat(20), start = '2026-03-01T00:00:00Z', end = '2026-03-01T00:05:00Z';
-  const note = JSON.stringify({ stages: [{ members: ['run-api'], after: [{ kind: 'npm-published', member: 'run-api', package: '@acme/api', version: '1.2.0' }] }, { members: ['run-app'] }] });
-  const receipt = (over = {}) => JSON.stringify({ member: 'run-api', package: '@acme/api', version: '1.2.0', integrity: 'sha512-ok', sourceRun: '99', ...over });
-  const action = over => f.w.change(now => { now.actions['99'] = { headSha: oid, status: 'completed', conclusion: 'success', workflowName: 'Publish', name: 'Publish', startedAt: start, createdAt: start, updatedAt: end, ...over }; });
-  const npm = time => f.w.change(now => { now.npm = { [`${spec} time --json`]: JSON.stringify({ '1.2.0': time }), [`${spec} dist.integrity`]: 'sha512-ok' }; });
-  const fresh = '2099-01-01T00:00:00Z', at = (head, attempt, finishedAt) => () => { f.put(ready('app', { head, attempt }), finishedAt); f.board.value = snapshot(mount('api'), mount('app', { head })); return register('run-app'); };
+test('依赖发布自动核验通过、后续阶段都已登记：不出登记卡与发布卡，直接进下一阶段；没点名依赖的成员不作废', async t => {
+  const f = setup(t, { policy: true, members: [ready('api'), ready('app'), ready('docs')] });
+  publish(f);
+  const result = await f.go({ collect: [register(staged(undefined, 'run-app', 'run-docs'), clear)] }, { ...wide, replay: ['release-auto'] });
+  assert.deepEqual([result.end, f.merges(), result.times('collect'), result.times('release'), result.times('approve'), result.times('release-auto')], ['done', ['api', 'app', 'docs'], 1, 0, 0, 1], '落盘后重跑也走原出口');
+  const { stages, guards } = f.w.artifact('deliver');
+  assert.deepEqual(stages[0].receipts.map(({ at, ...receipt }) => receipt), [{ member: 'run-api', package: '@acme/api', version: '1.2.0', integrity: 'sha512-ok', sourceRun: '99' }]);
+  assert.deepEqual(guards, {});
+});
+
+test('只作废 dependents 点名的成员：它换新运行、新提交、门禁晚于回执才收，同一阶段的文档仓原样登记', async t => {
+  const f = setup(t, { members: [ready('api'), ready('app'), ready('docs')] });
+  publish(f);
+  const again = (id, head, finishedAt) => () => { renew(f, id, head, finishedAt); return register(`${id}\nrun-docs`); };
+  const result = await f.go({ collect: [register(staged(['coda://workflow-runs/run-app'], 'run-app', 'run-docs')), register('run-app\nrun-docs'), again('run-app-2', sha('a')), again('run-app-3', sha('c'), '2020-01-01T00:00:00Z'), again('run-app-4', sha('c'))], approve: [{ choice: 'approve' }, () => {
+    const { members, guards } = f.w.artifact('deliver');
+    assert.deepEqual(members.map(m => [m.id, Boolean(m.merge), Boolean(m.stale)]), [['run-api', true, false], ['run-app-4', false, false], ['run-docs', false, false]], '新运行换掉旧条目');
+    assert.deepEqual([Object.keys(guards), guards['p-app'].heads], [['p-app'], [sha('a')]], '按项目记，换了运行也还在');
+    return { choice: 'approve' };
+  }] }, { ...wide, limit: 800 });
+  assert.deepEqual([result.end, f.merges(), result.times('release')], ['done', ['api', 'app', 'docs'], 0]);
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[1], /已核实发布：@acme\/api@1\.2\.0[\s\S]*app 要更新依赖版本/);
+  assert.doesNotMatch(texts[1], /docs 要更新|run-docs[^\n]*须交出新版本/);
+  assert.match(texts[1], /"report":"<三节汇报>"/);
+  assert.match(texts[2], /run-app 是作废的旧运行/);
+  assert.match(texts[3], /run-app-2 仍是作废的旧提交/);
+  assert.match(texts[4], /run-app-3 的门禁在依赖发布回执（.*）之前就完成了/);
+  assert.match(result.cards('approve')[1].text, /\*\*app\*\*[\s\S]*依赖发布后更新过的新版本[\s\S]*\*\*docs\*\*/);
+  assert.equal(result.cards('approve')[1].text.split('依赖发布后更新过的新版本').length, 2);
+  assert.deepEqual(f.w.artifact('deliver').guards, {}, '合并后解除');
+});
+
+test('下游还没登记：预计目录里有它就回登记；确实没有别的成员了选「无待交付成员」接着往下走，不卡死', async t => {
+  const rest = () => mount('app', { head: sha('9'), treeChanged: false, disposition: 'no-net-change' });
+  const f = setup(t, { members: [ready('api')], mounts: [mount('api'), rest()] });
+  publish(f);
+  const result = await f.go({ collect: [register(staged()), () => { f.put(ready('app', { head: sha('c') }), FRESH); f.board.value = snapshot(mount('api'), mount('app', { head: sha('c') })); return register('run-app'); }], approve: [{ choice: 'approve' }, { choice: 'approve' }] });
+  assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app']]);
+  assert.match(result.cards('collect')[1].text, /预计目录里还没登记：app/);
+
+  for (const inputs of [{ title: 'x', expected: 'api app' }, { title: 'x', expected: '' }]) {
+    const g = setup(t, { members: [ready('api')], mounts: [mount('api'), rest()] });
+    publish(g);
+    const scope = inputs.expected ? [] : [{ choice: 'scope', note: 'api' }];
+    const none = await g.go({ collect: [...scope, register(staged()), { choice: 'none' }], approve: [{ choice: 'approve' }] }, { inputs });
+    assert.deepEqual([none.end, none.verification, g.merges(), none.times('release-auto')], ['done', 'passed', ['api'], 1]);
+  }
+  // 还有登记了没合并的，不能这样结束；预计目录登记全了就不回登记。
+  const h = setup(t, { members: [ready('api')] });
+  publish(h);
+  const all = await h.go({ collect: [register('run-api'), { choice: 'none' }, register(staged())], approve: [{ choice: 'stop' }, { choice: 'approve' }] }, { inputs: { title: 'x', expected: 'api' } });
+  assert.match(all.cards('collect')[2].text, /还有没交付的改动（api），不能按没有成员结束/);
+  assert.deepEqual([all.end, all.times('collect')], ['done', 3]);
+});
+
+test('自动核验会等：运行没登记、还在跑、npm 还没更新都接着查，好了就过；带 scope 的包默认源查不到再查公网源', async t => {
+  const f = setup(t, { policy: true }), busy = { databaseId: 99, ...flow({ status: 'in_progress', conclusion: '' }) }, done = { databaseId: 99, ...flow() };
+  f.w.env.RELEASE_TIMEOUT_MS = '60000';
+  f.w.change(now => { now.lists = [null, [], [{ databaseId: 7, ...flow({ workflowName: 'CI', name: 'CI', conclusion: 'failure' }) }], [busy], [done]]; now.npm = { [`${VIEW} --registry=https://registry.npmjs.org --@acme:registry=https://registry.npmjs.org`]: onNpm() }; });
+  const result = await f.go({ collect: [register(staged(undefined, 'run-app'), clear)] });
+  assert.deepEqual([result.end, result.times('release'), f.w.calls().filter(call => call.args[0] === 'run' && call.args[1] === 'list').length], ['done', 0, 5]);
+  assert.ok(f.w.calls().some(call => call.args[1] === 'list' && call.args.includes('--commit') && call.args.includes(OID) && call.args.includes('github.com/acme/api')));
+});
+
+test('自动核验没过才出「等依赖发布」卡并写明原因：发布运行都失败、时间对不上立刻停，超时才停的写明在等什么', async t => {
+  for (const [name, state, why] of [
+    ['都失败', { runs: { 98: flow({ conclusion: 'failure' }), 99: flow({ conclusion: 'cancelled' }), 7: flow({ workflowName: 'CI', name: 'CI' }) } }, /发布运行没有成功：.*Publish（98） failure、Publish（99） cancelled/],
+    ['拿旧版本冒充', { npm: { [VIEW]: onNpm('2026-02-01T00:00:00Z') } }, /不在这次运行的起止/],
+    ['没有发布运行', { runs: {} }, /等了 \d+ 分钟仍没核实：@acme\/api@1\.2\.0：合并提交 1e+[1e]* 上还没有发布运行/],
+    ['npm 查不到', { npm: {} }, /npm 上还查不到发布时间或 integrity/],
+  ]) await t.test(name, async t => {
+    const f = setup(t, { policy: true }), hopeless = ['都失败', '拿旧版本冒充'].includes(name);
+    if (hopeless) f.w.env.RELEASE_TIMEOUT_MS = '600000';
+    publish(f, state);
+    const result = await f.go({ collect: [register(staged(undefined, 'run-app'), clear)], release: [card => { assert.match(card.text, why); publish(f); return { choice: 'published', note: JSON.stringify({ ...after(), integrity: 'sha512-ok', sourceRun: '99' }) }; }] });
+    assert.deepEqual([result.end, result.times('release'), result.times('collect')], ['done', 1, 1], '手动回执也不株连没点名的成员');
+  });
+  // 这一步自己出错（这里是 GitHub 给了读不懂的一项）也落到同一张卡，不会卡住。
+  const f = setup(t, { policy: true });
+  publish(f);
+  f.w.change(now => { now.lists = [[null]]; });
+  const broken = await f.go({ collect: [register(staged(undefined, 'run-app'), clear)], release: [card => { assert.match(card.text, /没有通过：这一步出错/); return { choice: 'published', note: JSON.stringify({ ...after(), integrity: 'sha512-ok', sourceRun: '99' }) }; }] });
+  assert.deepEqual([broken.end, broken.times('release')], ['done', 1]);
+});
+
+test('手动回执逐项核实，不对的写明原因再问；核实后同样只作废点名的成员', async t => {
+  const f = setup(t), receipt = (over = {}) => JSON.stringify({ member: 'run-api', package: '@acme/api', version: '1.2.0', integrity: 'sha512-ok', sourceRun: '99', ...over });
   const releases = [
     [() => ({ choice: 'published', note: '好了' }), /每行写一个 JSON 回执/],
     [() => ({ choice: 'published', note: receipt() }), /不是 github.com\/acme\/api 在 1e+[1e]* 上成功完成的运行/],
-    [() => { action({ workflowName: 'CI', name: 'CI' }); return { choice: 'published', note: receipt() }; }, /不是发布流程/],
-    [() => { action(); return { choice: 'published', note: receipt() }; }, /查不到它的发布时间/],
-    [() => { npm('2026-02-01T00:00:00Z'); return { choice: 'published', note: receipt() }; }, /不在这次运行的起止/],
-    [() => { npm('2026-03-01T00:06:00Z'); return { choice: 'published', note: receipt({ integrity: 'sha512-bad' }) }; }, /与回执不符/],
+    [() => { publish(f, { npm: {}, runs: { 99: flow({ workflowName: 'CI', name: 'CI' }) } }); return { choice: 'published', note: receipt() }; }, /不是发布流程/],
+    [() => { publish(f, { npm: {} }); return { choice: 'published', note: receipt() }; }, /查不到它的发布时间/],
+    [() => { publish(f, { npm: { [VIEW]: onNpm('2026-02-01T00:00:00Z') } }); return { choice: 'published', note: receipt() }; }, /不在这次运行的起止/],
+    [() => { publish(f); return { choice: 'published', note: receipt({ integrity: 'sha512-bad' }) }; }, /与回执不符/],
     [() => ({ choice: 'published', note: receipt() }), null],
   ];
-  const result = await f.go({ collect: [register(note), register('run-app'), at(sha('a'), 2, fresh), at(sha('c'), 2, '2020-01-01T00:00:00Z'), at(sha('c'), 1, fresh), at(sha('c'), 2, fresh)], approve: [{ choice: 'approve' }, { choice: 'approve' }], release: releases.map(([answer]) => answer) },
-    { limit: 800 }).catch(error => error);
-  assert.equal(result.end, 'done', result.message);
-  assert.deepEqual([f.merges(), result.times('approve')], [['api', 'app'], 2], '每个阶段各签一次');
+  const result = await f.go({ collect: [register(staged(['run-app'], 'run-app')), () => { renew(f, 'run-app-2', sha('c')); return register('run-app-2'); }], approve: [{ choice: 'approve' }, { choice: 'approve' }], release: releases.map(([answer]) => answer) }, { limit: 800 });
+  assert.deepEqual([result.end, f.merges(), result.times('approve')], ['done', ['api', 'app'], 2], '每个阶段各签一次');
   releases.slice(0, -1).forEach(([, why], i) => assert.match(result.cards('release')[i + 1].text, why));
-  const collects = result.cards('collect').map(card => card.text);
   assert.match(result.cards('approve')[0].text, /第 1\/2 阶段[\s\S]*@acme\/api@1\.2\.0[\s\S]*第 2 阶段：app/);
-  assert.match(collects[1], /已核实发布：@acme\/api@1\.2\.0/);
-  assert.match(collects[2], /仍是作废的旧凭据（attempt 1）/);
-  assert.match(collects[3], /仍是依赖发布前的提交/);
-  assert.match(collects[4], /在依赖发布回执（.*）之前就完成了/);
-  assert.match(collects[5], /仍是作废的旧凭据/);
-  assert.match(result.cards('approve')[1].text, /依赖发布后更新过的新版本/);
-  assert.deepEqual(Object.keys(f.w.artifact('deliver').guards), [], '合并后解除');
+  assert.match(result.cards('collect')[1].text, /app 要更新依赖版本/);
 });
 
-test('合并冲突只作废这个成员：先合的保留，它交出新版本后重新登记', async t => {
-  const f = setup(t), app = ready('app');
-  const result = await f.go({ collect: [register('run-api\nrun-app'), register('run-app'), () => { f.put(ready('app', { attempt: 2, head: sha('c') })); f.board.value = snapshot(mount('api'), mount('app', { head: sha('c') })); return register('run-app'); }],
-    approve: [() => { f.w.change(now => { now.prs[app.pr.url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }] });
+test('合并冲突只作废这个成员：先合的保留，它由新运行换掉、沿用同一个 PR，回到原来的阶段', async t => {
+  const f = setup(t, { members: [ready('api'), ready('app'), ready('docs')] }), app = ready('app');
+  publish(f);
+  // app 在第一阶段冲突；它换了运行之后，docs 仍被 api 的发布点名，登记没再写 after 也不丢。
+  const first = JSON.stringify({ stages: [{ members: ['run-api', 'run-app'], after: [after(['run-docs'])] }, { members: ['run-docs'] }] }), second = id => JSON.stringify({ stages: [{ members: [id] }, { members: ['run-docs'] }] });
+  const result = await f.go({ collect: [register(first), register('run-docs'), register(second('run-app')), () => { renew(f, 'run-app-2', sha('c')); return register(second('run-app-2')); },
+    () => { f.put(ready('docs', { runId: 'run-docs-2', head: sha('d') }), FRESH); f.board.value = snapshot(mount('api'), mount('app', { head: sha('c') }), mount('docs', { head: sha('d') })); return register('run-docs-2'); }],
+    approve: [() => { f.w.change(now => { now.prs[app.pr.url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, () => {
+      const { stages, members } = f.w.artifact('deliver');
+      assert.deepEqual([stages.length, members.map(m => [m.id, stages.findIndex(stage => stage.id === m.stage)])], [2, [['run-api', 0], ['run-app-2', 0], ['run-docs', 1]]]);
+      assert.deepEqual(stages[0].after.map(a => [a.member, a.dependents]), [['run-api', ['run-docs']]]);
+      return { choice: 'approve' };
+    }, { choice: 'approve' }] }, { ...wide, limit: 800 });
+  assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app', 'docs']]);
+  const texts = result.cards('collect').map(card => card.text);
+  assert.match(texts[1], /与签署的不符：与 main 有冲突[\s\S]*重新发起 develop（inputs 带 report，沿用原来的分支与 PR）/);
+  assert.match(texts[2], /须重新登记剩余的成员，缺 app 的新运行（原来是 run-app）/);
+  assert.match(texts[3], /run-app 是作废的旧运行/);
+  assert.match(texts[4], /docs 要更新依赖版本/);
+  for (const card of result.asked) assert.doesNotMatch(card.text, /停在「待交付」|退回修改|确认已合并/);
+});
+
+test('发布点名的成员自己换过运行：点名跟着换，发布后照样作废它；没作废的成员也能换新运行', async t => {
+  const f = setup(t);
+  publish(f);
+  const url = ready('api').pr.url;
+  // 先在第一阶段冲突一次：api 换成 run-api-2，app 没作废也换成 run-app-2，after 用新的写。
+  const note = JSON.stringify({ stages: [{ members: ['run-api-2'], after: [after(['run-app-2'], { member: 'run-api-2' })] }, { members: ['run-app-2'] }] });
+  const result = await f.go({ collect: [register(staged(['run-app'], 'run-app')), () => {
+    f.w.change(now => { now.prs[url].mergeable = 'MERGEABLE'; });
+    f.put(ready('api', { runId: 'run-api-2', head: sha('d') }), FRESH); f.board.value = snapshot(mount('api', { head: sha('d') }), mount('app'));
+    renew(f, 'run-app-2', sha('c'));
+    return register(note);
+  }, () => { renew(f, 'run-app-3', sha('e')); return register('run-app-3'); }],
+    approve: [() => { f.w.change(now => { now.prs[url].mergeable = 'CONFLICTING'; }); return { choice: 'approve' }; }, { choice: 'approve' }, { choice: 'approve' }] }, { limit: 800 });
   assert.deepEqual([result.end, f.merges()], ['done', ['api', 'app']]);
-  assert.match(result.cards('collect')[1].text, /与签署的不符：与 main 有冲突[\s\S]*退回修改/);
-  assert.match(result.cards('collect')[2].text, /仍是作废的旧凭据/);
+  assert.match(result.cards('collect')[2].text, /app 要更新依赖版本/);
+  // 同一轮里同一个项目、同一个 PR 仍不能登记两次。
+  const g = setup(t);
+  g.put(ready('app', { runId: 'run-app-2' }));
+  const twice = await g.go({ collect: [register('run-api\nrun-app\nrun-app-2'), { choice: 'stop' }] });
+  assert.match(twice.cards('collect')[1].text, /同一个 PR 登记了两次/);
 });
 
 test('进了合并队列停在对账卡，不重复发起；合并后与批准的不符不往下走', async t => {
@@ -265,6 +384,9 @@ test('登记备注、勾选项与发布时间的边界', () => {
   assert.deepEqual(parseRegistration('a\ncoda://workflow-runs/b').stages, [{ members: ['a', 'b'], after: [] }]);
   for (const [note, why] of [['', /至少一个成员/], ['a\na', /不能登记两次/], ['{', /读不出来/], ['{"stages":[]}', /非空数组/], ['coda://threads/x', /至少一个成员/], ['{"stages":[{"members":["a"]}],"protected":["x"]}', /protected 每项/],
     ['{"stages":[{"members":["a"],"after":[{"kind":"npm-published","member":"b","package":"p","version":"1"}]}]}', /after 每项/], ['{"stages":[{"members":["a"],"after":[{"kind":"github-release","member":"a","package":"p","version":"1"}]}]}', /after 每项/]]) assert.match(parseRegistration(note).error, why, note);
+  assert.deepEqual(parseRegistration(staged(undefined, 'run-app')).stages[0].after[0].dependents, []);
+  assert.deepEqual(parseRegistration(staged(['coda://workflow-runs/run-app'], 'run-app')).stages[0].after[0].dependents, ['run-app']);
+  for (const dependents of ['run-app', ['run-api'], ['nope'], [''], [null], null]) assert.match(parseRegistration(JSON.stringify({ stages: [{ members: ['run-api'], after: [{ ...after(), dependents }] }, { members: ['run-app'] }] })).error, /dependents 须是数组，每项都是排在后面的阶段里的成员/, JSON.stringify(dependents));
   const long = '一个特别特别长的合并后流程名字用来检查截断之后还能不能区分开来以及会不会超过四十个字';
   const options = cardOptions([{ name: '很长很长的项目名字到底有多长呢', ready: ready('api'), offered: [{ id: 'a', name: long }, { id: 'b', name: long }] }]);
   assert.ok(options.every(o => [...o.name].length <= 40));

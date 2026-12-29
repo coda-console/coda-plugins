@@ -7,9 +7,10 @@ import { test } from 'node:test';
 import { contributionProblem, manifestProblem, SCHEMAS } from '@coda-console/protocol/validate';
 import { readWorkflow, workflowProblem } from '@coda-console/protocol/workflow';
 import { activate, deactivate } from '../../../plugins/canon/main.mjs';
+import { neverChecked, waitForChecks } from '../../../plugins/canon/scripts/github-checks.mjs';
 import { currentPolicy, mergePolicy } from '../../../plugins/canon/scripts/policy.mjs';
 import { isClean, openText, pickReviewer, readBlock, recordText, selfReported, settle, usedIds } from '../../../plugins/canon/scripts/verify-lib.mjs';
-import { later, PLUGIN, repository, world } from './engine.mjs';
+import { later, PLUGIN, repository, sha, world } from './engine.mjs';
 
 const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8')), lock = JSON.parse(readFileSync(join(PLUGIN, 'package-lock.json'), 'utf8'));
 const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 'utf8');
@@ -17,11 +18,11 @@ const bpmn = name => readFileSync(join(PLUGIN, `.coda/workflows/${name}.bpmn`), 
 test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 字并写明两种开工方式', () => {
   assert.equal(manifestProblem(manifest, PLUGIN), null);
   assert.equal(contributionProblem(SCHEMAS['instructions.json'], manifest, 'instructions', PLUGIN), null);
-  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '1.0.0', 112, '6.107.0']);
-  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['1.0.0', '1.0.0', '6.107.0']);
+  assert.deepEqual([manifest.name, manifest.id, manifest.version, manifest.engines.coda, manifest.dependencies['@coda-console/protocol']], ['@coda-console/canon', 'canon', '1.1.0', 112, '6.107.0']);
+  assert.deepEqual([lock.version, lock.packages[''].version, lock.packages['node_modules/@coda-console/protocol'].version], ['1.1.0', '1.1.0', '6.107.0']);
   const { instructions, configuration } = manifest.contributes;
   assert.ok([...instructions].length <= 200);
-  for (const part of ['confirm: true', 'message', 'deliver', 'develop', 'title', 'expected', 'delivery', 'handoffRef', 'handoffHead', 'base', 'canon-target-branch']) assert.ok(instructions.includes(part), part);
+  for (const part of ['用户只提需求', 'report', 'confirm: true', 'message', 'deliver', 'develop', 'title', 'expected', 'delivery', 'handoffRef', 'handoffHead', 'base', 'canon-target-branch']) assert.ok(instructions.includes(part), part);
   assert.deepEqual(Object.keys(configuration.properties), ['canon.reviewers', 'canon.targetBranch', 'canon.mergeMethod', 'canon.mergePolicy']);
   const { items } = configuration.properties['canon.mergePolicy'];
   assert.deepEqual([Object.keys(items.properties), items.required], [['until'], ['until']]);
@@ -29,7 +30,7 @@ test('清单合乎协议，版本与锁文件一致，开场说明不超过 200 
 
 test('两条流程合乎方言，挂点与输入照约定；只有本人能答的卡都带空的 coda:fields', async () => {
   const expected = {
-    develop: ['develop', ['title', 'delivery', 'handoffRef', 'handoffHead', 'base', 'reviewer', 'devices', 'device', 'contract'], ['owner-ruling', 'device', 'configure', 'approve']],
+    develop: ['develop', ['title', 'delivery', 'handoffRef', 'handoffHead', 'base', 'reviewer', 'devices', 'device', 'contract', 'report', 'noProtectedChanges'], ['owner-ruling', 'device', 'configure', 'approve']],
     deliver: ['environment-develop', ['expected', 'reviewer', 'title', 'devices', 'device'], ['device', 'configure', 'approve', 'reconfirm']],
   };
   for (const [name, [hook, inputs, cards]] of Object.entries(expected)) {
@@ -182,4 +183,47 @@ test('脚本不引入宿主没有的东西：流程只用宿主提供的动作�
   const source = readFileSync(join(PLUGIN, 'scripts/verify.mjs'), 'utf8');
   for (const file of ['verify', 'scope-full', 'scope-narrow']) for (const [, name] of readFileSync(join(PLUGIN, `prompts/${file}.md`), 'utf8').replace(/^<!--[\s\S]*?-->/, '').matchAll(/\{\{(\w+)\}\}/g)) assert.match(source, new RegExp(`\\b${name}(?::|,| })`), name);
 
+});
+
+test('等 GitHub 检查：确认不会有检查就零等待放行；说不准照旧等 120 秒登记，期间登记了就等它跑完；读不到不算通过', async () => {
+  const run = async (lists, silent) => {
+    let reads = 0, slept = 0, asked = 0;
+    const list = await waitForChecks('url', { list: () => lists[Math.min(reads++, lists.length - 1)], silent: () => { asked++; return silent; }, sleep: async ms => { assert.equal(ms, 10_000); slept += ms; } });
+    return [list, slept, asked];
+  };
+  const pass = [{ name: 'CI', bucket: 'pass' }], pending = [{ name: 'CI', bucket: 'pending' }];
+  assert.deepEqual(await run([[]], true), [[], 0, 1], '没有 CI：一次都不等');
+  assert.deepEqual(await run([[]], false), [[], 120_000, 1], '有工作流但一直没登记：等满窗口，只问一次');
+  assert.deepEqual(await run([[], [], pending, pass], false), [pass, 30_000, 1], '有工作流、稍后才登记：等它跑完');
+  assert.deepEqual(await run([pass], true), [pass, 0, 0], '已有检查就不用问');
+  assert.deepEqual(await run([null, []], true), [[], 10_000, 1], '先读不到，读到没有检查时再问');
+  assert.deepEqual(await run([null], true), [null, 40_000, 0], '连续 5 次读不到');
+});
+
+test('确认不会有检查：两个分支都没有相关工作流、提交上也没有检查与状态才算；有工作流或查不明白都不算', () => {
+  const head = sha('a'), at = (path, ref) => `repos/acme/app/contents/${path}?ref=${ref}`, dir = '.github/workflows', none = { [`repos/acme/app/commits/${head}/status`]: '0', [`repos/acme/app/commits/${head}/check-runs`]: '0' };
+  const file = name => ({ name, path: `${dir}/${name}`, type: 'file' });
+  const ask = (api, url = 'https://github.com/acme/app/pull/1') => neverChecked(url, (args, env) => {
+    assert.equal(env.GH_REPO, 'github.com/acme/app');
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ headRefOid: head, baseRefName: 'main' }), stderr: '' };
+    const found = api[args.find(arg => arg.startsWith('repos/'))];
+    if (found === undefined) return { status: 1, stdout: '{}', stderr: 'gh: Not Found (HTTP 404)' };
+    return found.stderr ? { status: 1, stdout: '', ...found } : { status: 0, stdout: typeof found === 'string' ? found : JSON.stringify(found), stderr: '' };
+  });
+  const flow = (name, text, refs = [head, 'main']) => Object.fromEntries(refs.flatMap(ref => [[at(dir, ref), [file(name)]], [at(`${dir}/${name}`, ref), text]]));
+  assert.equal(ask(none), true, '没有 .github/workflows');
+  assert.equal(ask({ ...none, [at(dir, head)]: [], [at(dir, 'main')]: [file('README.md')] }), true, '目录里没有工作流文件');
+  assert.equal(ask({ ...none, ...flow('nightly.yml', 'on:\n  schedule:\n    - cron: 0 0 * * *\n') }), true, '只有定时的工作流');
+  for (const [name, api] of Object.entries({
+    '有 pull_request 工作流，检查还没登记': flow('ci.yaml', 'on: [pull_request]'),
+    '有 push 工作流': flow('ci.yml', 'on:\n  push:\n'),
+    '只有目标分支上新加了工作流': flow('ci.yml', 'on: pull_request_target', ['main']),
+    '已有外部状态': { [`repos/acme/app/commits/${head}/status`]: '1' },
+    '已有检查运行': { [`repos/acme/app/commits/${head}/check-runs`]: '2' },
+    '查询出错': { [at(dir, head)]: { stderr: 'gh: Server Error (HTTP 502)' } },
+    '引用不在': { [at(dir, 'main')]: { stderr: 'gh: No commit found for the ref main (HTTP 404)' } },
+    '工作流内容读不到': { [at(dir, head)]: [file('ci.yml')] },
+    '状态读不到': { [`repos/acme/app/commits/${head}/status`]: { stderr: 'gh: Not Found (HTTP 404)' } },
+  })) assert.equal(ask({ ...none, ...api }), false, name);
+  assert.equal(ask(none, '不是 PR 地址'), false);
 });

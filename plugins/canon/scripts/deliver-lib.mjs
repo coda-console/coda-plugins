@@ -41,14 +41,12 @@ export function decisionsOf({ head, ownerDecisions: found }) {
   if (!(isObject(found) && Array.isArray(found.items) && found.items.every(line) && Array.isArray(found.unknown) && found.unknown.every(line))) return { items: [], unknown: [DOUBT] };
   return found.head === head ? { items: found.items, unknown: found.unknown } : { items: [], unknown: ['凭据里的这项信息说的不是要合并的提交'] };
 }
-// coda self run 读到的成员运行 → { ready, finishedAt }（交出凭据的「核对版本」完成的时刻）或 { error }。allowed 是冻结环境里能交付的项目，非环境会话为 null。
+// coda self run 读到的成员运行 → { ready, finishedAt }：成员过了门禁就成功结束，凭据在「核对版本」的输出里（finishedAt 是它完成的时刻）或 { error }。allowed 是冻结环境里能交付的项目，非环境会话为 null。
 export function readyOf(found, { id, delivery, allowed = null }) {
   if (!found?.local || found.plugin !== 'canon' || found.workflow !== 'develop') return { error: `${id} 不是本机的 canon/develop 运行` };
   if (found.spec?.inputs?.delivery !== delivery) return { error: `${id} 的 inputs.delivery 不是本交付 ${delivery}` };
-  // 开着人工任务时运行仍是 running：等答复的是 status.tasks 里开着的那张，或 status.current 里的节点。
-  const { tasks = [], current = [], jobs = [] } = found.status ?? {};
-  const waiting = [...tasks.filter(task => task?.state === 'open').map(task => task.step), ...current.map(place => place?.node ?? place)].includes('deliver');
-  if (!['running', 'waiting'].includes(found.state) || !waiting) return { error: `${id} 没有停在「待交付」（${found.state}）` };
+  if (found.state !== 'succeeded') return { error: `${id} 还没有过门禁并成功结束（${found.state}）` };
+  const { jobs = [] } = found.status ?? {};
   const job = (Array.isArray(jobs) ? jobs : Object.entries(jobs).map(([job, value]) => ({ job, ...value }))).findLast(job => job.job === 'ready');
   let ready;
   try { ready = JSON.parse(job.outputs.memberReady); } catch { /* 往下按没有凭据处理 */ }
@@ -72,7 +70,8 @@ function memberId(value) {
   const address = parseAddress(text);
   return address && !address.parameters.length ? recordOf(address, 'coda/workflow-run@1')?.id ?? null : null;
 }
-// 登记的备注：每行一个成员运行（一个阶段），或 {"stages":[{"members":[…],"after":[{kind,member,package,version}]}],"protected":[类别]}。
+// 登记的备注：每行一个成员运行（一个阶段），或 {"stages":[{"members":[…],"after":[{kind,member,package,version,dependents}]}],"protected":[类别]}。
+// dependents 是后续阶段里要用上这个产物的成员：发布核实后只作废它们。没写就是没有。
 export function parseRegistration(note) {
   const text = String(note ?? '').trim();
   let stages, reported = [];
@@ -83,19 +82,31 @@ export function parseRegistration(note) {
     reported = parsed.protected ?? [];
     if (!Array.isArray(reported) || !reported.every(id => Object.hasOwn(PROTECTED, id))) return { error: `protected 每项只能是 ${Object.keys(PROTECTED).join('、')}` };
     stages = parsed.stages.map(stage => ({ members: (Array.isArray(stage?.members) ? stage.members : []).map(memberId),
-      after: Array.isArray(stage?.after ?? []) ? (stage?.after ?? []).map(a => isObject(a) ? { ...a, member: memberId(a.member) } : a) : null }));
+      after: Array.isArray(stage?.after ?? []) ? (stage?.after ?? []).map(a => isObject(a) ? { ...a, member: memberId(a.member), dependents: a.dependents === undefined ? [] : Array.isArray(a.dependents) ? a.dependents.map(memberId) : null } : a) : null }));
   } else stages = [{ members: text.split(/\r?\n/).filter(row => row.trim()).map(memberId), after: [] }];
   const all = stages.flatMap(stage => stage.members);
   if (stages.some(stage => !stage.members.length) || all.some(id => !id)) return { error: '每个阶段至少一个成员，写运行 ID 或 coda://workflow-runs/<ID>' };
   if (new Set(all).size !== all.length) return { error: '同一个成员运行不能登记两次' };
   const known = (a, stage) => isObject(a) && a.kind === 'npm-published' && stage.members.includes(a.member) && isText(a.package) && isText(a.version) && (a.workflow === undefined || isText(a.workflow));
-  return stages.some(stage => !stage.after?.every(a => known(a, stage)))
-    ? { error: 'after 每项须是 {"kind":"npm-published","member":本阶段的成员,"package":…,"version":…}，可另给 workflow（发布它的流程名）' } : { stages, reported };
+  if (stages.some(stage => !stage.after?.every(a => known(a, stage)))) return { error: 'after 每项须是 {"kind":"npm-published","member":本阶段的成员,"package":…,"version":…}，可另给 workflow（发布它的流程名）与 dependents' };
+  const after = stages.map((_, i) => stages.slice(i + 1).flatMap(stage => stage.members));
+  return stages.some((stage, i) => stage.after.some(a => !a.dependents?.every(id => id && after[i].includes(id))))
+    ? { error: 'dependents 须是数组，每项都是排在后面的阶段里的成员运行 ID' } : { stages, reported };
 }
 
 // —— 依赖发布 ——
 export const sameReceipt = (a, b) => a.member === b?.member && a.package === b.package && a.version === b.version;
 export const receiptsDone = stage => stage.after.every(a => stage.receipts.some(r => sameReceipt(a, r)));
+// 发布流程：点了名（after.workflow）就只认它，否则名字里有 publish 或 release。
+export const isPublish = (after, ...flows) => flows.some(name => after.workflow ? name === after.workflow : /publish|release/i.test(name ?? ''));
+// 合并提交上的 GitHub Actions 运行里挑发布运行：{ done } 是成功的，新的在前；{ failed } 是都跑完了却没有一个成功；都没有就还要等，why 说明在等什么。
+export function publishRuns(after, oid, runs) {
+  const found = runs.filter(run => run.headSha === oid && isPublish(after, run.workflowName, run.name)), named = run => `${run.workflowName || run.name}（${run.databaseId}）`;
+  const done = found.filter(run => run.status === 'completed' && run.conclusion === 'success').sort((a, b) => b.databaseId - a.databaseId), busy = found.filter(run => run.status !== 'completed');
+  if (done.length) return { done, busy: busy.length > 0 };
+  if (found.length && !busy.length) return { failed: `合并提交 ${oid} 上的发布运行没有成功：${found.map(run => `${named(run)} ${run.conclusion}`).join('、')}` };
+  return { why: busy.length ? `发布运行还没跑完：${busy.map(named).join('、')}` : `合并提交 ${oid} 上还没有发布运行` };
+}
 // npm 上的发布时刻须在发布运行的起止之间：早了是拿旧版本冒充。npm 异步处理，允许晚于运行结束 15 分钟。没问题是空串。
 export function timeProblem(published, start, end) {
   const [from, to, at] = [start, end, published].map(Date.parse);

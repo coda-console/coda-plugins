@@ -49,7 +49,18 @@ say(found);`,
   gh: `
 const live = pr => pr.branch && pr.state === 'OPEN' ? { ...pr, headRefOid: execFileSync('git', ['-C', process.env.ORIGIN, 'rev-parse', 'refs/heads/' + pr.branch], { encoding: 'utf8' }).trim() } : pr;
 const value = name => args[args.indexOf(name) + 1];
-if (args[0] === 'api') {
+if (args[0] === 'api' && args[1] !== 'graphql') {
+  const path = args.find(a => a.startsWith('repos/'));
+  if (!Object.hasOwn(world.api, path)) no('gh: Not Found (HTTP 404)');
+  say(world.api[path]);
+} else if (args[0] === 'run' && args[1] === 'list') {
+  // actions 是运行 ID → 运行；lists 给了就每查一次用掉一项，最后一项留着，null 是读不到。
+  let runs = Object.entries(world.actions).map(([id, run]) => ({ databaseId: Number(id), ...run }));
+  if (world.lists) { runs = world.lists[0]; if (world.lists.length > 1) { world.lists.shift(); save(); } }
+  if (!runs) no('network');
+  say(runs.filter(run => !run || run.headSha === value('--commit')));
+} else if (args[0] === 'pr' && args[1] === 'view') { const pr = world.prs[args[2]] ? live(world.prs[args[2]]) : no('没有这个 PR'); say({ headRefOid: pr.headRefOid, baseRefName: pr.baseRefName }); }
+else if (args[0] === 'api') {
   const [owner, name, number] = ['owner', 'name', 'number'].map(key => args.find(a => a.startsWith(key + '=')).slice(key.length + 1));
   const pr = world.prs['https://' + value('--hostname') + '/' + owner + '/' + name + '/pull/' + number];
   if (!pr) no('没有这个 PR');
@@ -80,11 +91,11 @@ export function world(t, over = {}) {
   writeFileSync(at('calls'), '');
   const read = () => JSON.parse(readFileSync(at('world.json'), 'utf8'));
   const change = edit => { const now = read(); edit(now); writeFileSync(at('world.json'), JSON.stringify(now)); };
-  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, npm: {}, actions: {}, answers: [], prompts: [], merge: '',
+  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, npm: {}, actions: {}, api: {}, lists: null, answers: [], prompts: [], merge: '',
     context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '' }, ...over }));
   // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的开工来历、设置与会话。
   const env = { ...process.env, PATH: `${at('bin')}:${process.env.PATH}`, WORLD: at('world.json'), CALLS: at('calls'), ORIGIN: at('origin.git'), CODA_ARTIFACTS: at('artifacts'), RUNNER_TEMP: at('tmp'), CODA_PLUGIN_PATH: PLUGIN,
-    GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01',
+    GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01', RELEASE_POLL_MS: '1', RELEASE_TIMEOUT_MS: '1',
     GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid', GH_REPO: undefined,
     // 登录脚本会改 PATH，绕过替身；真的 gh 也不给它任何登录信息。
     BASH_ENV: undefined, ENV: undefined, GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_CONFIG_DIR: at('gh-config') };
