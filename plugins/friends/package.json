@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.47.4",
+  "version": "0.48.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -852,6 +852,7 @@
       "friends/rpc-answer",
       "friends/rpc-agents",
       "friends/rpc-agent-targets",
+      "friends/rpc-grant-update",
       "friends/session-read",
       "friends/session-read-notice",
       "friends/quota-packet",

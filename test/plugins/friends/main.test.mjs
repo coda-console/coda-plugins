@@ -49,7 +49,7 @@ test('activate registers the policy and sharing handlers, the gateway operations
   assert.deepEqual(h.operations.sort(), ['coda/agent-runtime-gateway@1/catalog', 'coda/agent-runtime-gateway@1/route',
     ...['execution-grant', 'forget', 'transit-route'].map(name => `coda/agent-runtime@1/${name}`),
     ...['execution-grant', 'list-grants', 'lookup-request', 'bound-root', 'grant', 'edit-grant', 'revoke-grant', 'bind-participant'].map(name => `friends/agent-bridge@1/${name}`),
-    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec',
+    ...['friends', 'outbox', 'publish', 'records', 'retract'].map(name => `friends/social@1/${name}`), 'remote-exec/machine@1/exec', 'remote-exec/machine@1/update', 'remote-exec/machine@1/updates',
     ...['scan', 'fetch', 'push', 'legacy-candidates'].map(name => `friends/graph-sync@1/${name}`)].sort());
   // 好友事实同步：原生客户端的具名服务与直连好友的隧道端点。
   assert.deepEqual(h.served, ['service graph-sync', 'tunnel graph-sync']);

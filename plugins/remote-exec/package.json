@@ -2,18 +2,19 @@
   "name": "@coda-console/remote-exec",
   "id": "remote-exec",
   "displayName": "远程执行",
-  "description": "让空间里别的机器上的 Agent 在这台机器上执行命令、拉取和推送文件",
+  "description": "让空间里别的机器上的 Agent 在这台机器上执行命令、拉取和推送文件，经本人确认后更新它的 Coda 后端与插件",
   "icon": { "symbol": "terminal", "color": "blue" },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "coda": { "channels": ["stable", "preview"] },
   "categories": ["机器与资源"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "uses": {
-    "coda/machine@1": ["read"]
+    "coda/machine@1": ["read", "update"]
   },
   "contributes": {
+    "capabilities": ["update-machine"],
     "configuration": {
       "title": "远程执行",
       "properties": {
@@ -22,7 +23,7 @@
           "type": "boolean",
           "order": 0,
           "default": false,
-          "description": "打开后，空间里的机器能以这台后端所在系统用户的权限在这台上执行任意命令、读写文件，相当于 SSH 登录这个账号。每次操作都会记在本插件的状态目录里。默认关闭；关闭后这台不再出现在可用机器里，对它的操作会被明确拒绝。"
+          "description": "打开后，空间里的机器能以这台后端所在系统用户的权限在这台上执行任意命令、读写文件，相当于 SSH 登录这个账号，也能更新这台的 Coda 后端与已装插件（每次更新前由发起的人在卡片上确认，不问这台）。每次操作都会记在本插件的状态目录里。默认关闭；关闭后这台不再出现在可用机器里，对它的操作会被明确拒绝。"
         }
       }
     },
@@ -30,7 +31,7 @@
       {
         "name": "remote-exec/machine@1",
         "title": "可远程执行的机器",
-        "description": "一台打开了远程执行的机器：空间里别的机器上的 Agent 能在它上面跑命令、拉取和推送文件。",
+        "description": "一台打开了远程执行的机器：空间里别的机器上的 Agent 能在它上面跑命令、拉取和推送文件，经本人确认后更新它的 Coda 后端与插件。",
         "spec": {
           "type": "object",
           "properties": {
@@ -121,6 +122,129 @@
               "additionalProperties": false
             },
             "timeout": 630000
+          },
+          "updates": {
+            "description": "查目标机的 Coda 后端与已装插件有什么可更新，什么也不装；给 updateId 时只答那次更新到哪一步了。只由「更新机器」流程与好友插件调用。",
+            "input": {
+              "type": "object",
+              "properties": { "updateId": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "description": "这次更新的编号，由发起方定。"} },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "backend": {
+                  "type": "object",
+                  "properties": {
+                    "state": { "enum": ["available", "current", "unavailable"] },
+                    "channel": { "type": "string" },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "message": { "type": "string" }
+                  },
+                  "required": ["state"],
+                  "additionalProperties": false
+                },
+                "plugins": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "outcome": { "type": "string", "description": "available 可更新，updated 已更新，up_to_date 已是最新，blocked、skipped、failed 见 message。" },
+                      "from": { "type": "string" },
+                      "to": { "type": "string" },
+                      "message": { "type": "string" },
+                      "target": { "type": "string", "minLength": 1 }
+                    },
+                    "required": ["id", "outcome", "from"],
+                    "additionalProperties": false
+                  }
+                },
+                "update": {
+                  "type": "object",
+                  "properties": {
+                    "updateId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "description": "这次更新的编号，由发起方定。" },
+                    "what": { "enum": ["backend", "plugins"] },
+                    "state": { "enum": ["running", "done", "failed", "unknown"] },
+                    "version": { "type": "string" },
+                    "message": { "type": "string" },
+                    "plugins": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string", "minLength": 1 },
+                          "outcome": { "type": "string", "description": "available 可更新，updated 已更新，up_to_date 已是最新，blocked、skipped、failed 见 message。" },
+                          "from": { "type": "string" },
+                          "to": { "type": "string" },
+                          "message": { "type": "string" }
+                        },
+                        "required": ["id", "outcome", "from"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["updateId", "state"],
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "timeout": 150000
+          },
+          "update": {
+            "description": "更新目标机的 Coda 后端（what 为 backend，to 是 updates 说的版本）或已装插件（what 为 plugins，各写 updates 说的 target）。版本已经不是查到的那个时以 update_changed 拒绝，什么也不做。开始了就答复，结果用 updateId 经 updates 查。只由「更新机器」流程（本人在卡片上确认之后）与好友插件调用，别的调用以 confirmation_required 拒绝。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "what": { "enum": ["backend", "plugins"] },
+                "updateId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "description": "这次更新的编号，由发起方定。" },
+                "to": { "type": "string", "minLength": 1 },
+                "plugins": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 200,
+                  "items": {
+                    "type": "object",
+                    "properties": { "id": {"type": "string", "minLength": 1}, "target": {"type": "string", "minLength": 1} },
+                    "required": ["id", "target"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["what", "updateId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "updateId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", "description": "这次更新的编号，由发起方定。" },
+                "what": { "enum": ["backend", "plugins"] },
+                "state": { "enum": ["running", "done", "failed", "unknown"] },
+                "version": { "type": "string" },
+                "message": { "type": "string" },
+                "plugins": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "outcome": { "type": "string", "description": "available 可更新，updated 已更新，up_to_date 已是最新，blocked、skipped、failed 见 message。" },
+                      "from": { "type": "string" },
+                      "to": { "type": "string" },
+                      "message": { "type": "string" }
+                    },
+                    "required": ["id", "outcome", "from"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["updateId", "state"],
+              "additionalProperties": false
+            },
+            "timeout": 150000
           }
         },
         "streams": {
@@ -163,7 +287,7 @@
     ],
     "protocolImplementations": ["remote-exec/machine@1"]
   },
-  "engines": { "node": ">=24", "coda": 108 },
+  "engines": { "node": ">=24", "coda": 113 },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -171,5 +295,10 @@
     "directory": "plugins/remote-exec"
   },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib"]
+  "files": [
+    "main.mjs",
+    "lib",
+    "scripts",
+    ".coda"
+  ]
 }

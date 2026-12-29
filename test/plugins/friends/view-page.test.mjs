@@ -2473,6 +2473,21 @@ test('the unified form is prefilled with the friend (changeable), its resource p
   assert.ok(form.textContent.includes('以目标机后端所在的系统用户（leavan）身份执行'), 'the whole machine warns it runs as that user');
 });
 
+test('整台机器的授权默认写明并带上「包含更新」，去掉就不带；已授出的不包含，改范围时才打开', async t => {
+  const box = (page, form) => page.all(n => n.tag === 'input' && n.attrs.type === 'checkbox', form)[0];
+  for (const on of [true, false]) {
+    const { page, log, form } = await openForm(t, { share: { 'grants.targets': () => TARGETS, 'grants.grant': msg => execOut('g2', { update: msg.update }) } });
+    pickIn(page, form, '书房的 Mac mini').fire('click');
+    assert.ok(form.textContent.includes('包含更新') && form.textContent.includes('每次由 TA 自己确认，不会问你'));
+    assert.ok('checked' in box(page, form).attrs, '默认勾上');
+    if (!on) box(page, form).fire('change', { target: { checked: false } });
+    assert.equal(footOf(page, form).textContent.includes('整台机器 · 包含更新'), on);
+    buttonIn(page, footOf(page, form), '授予').fire('click');
+    await flush();
+    assert.deepEqual(sentOf(log, 'grants.grant').map(s => s.msg.update), [on ? true : undefined]);
+  }
+});
+
 // 跨机会话授权（v2）：持有机 coda/resource-grant@1 上的一份授权。
 const v2Grant = (grantId, over = {}) => ({ grantId, resource: { kind: 'coda/thread@1', id: 'tb', holder: 'b' }, subject: { kind: 'rootAuthor', key: FRIEND }, capability: 'session-read',
   state: 'active', createdAt: 1, updatedAt: 1, ...over });
@@ -5884,7 +5899,7 @@ test('the friend detail is left by 关闭; a removal confirm has 取消 on the l
 for (const [heading, resource, field, value, action, expected] of [
   ['修改展示名', 'Claude 主力', '展示名', '新名称', '保存', { type: 'agents.edit', agent: AG, holder: 'b', grant: 'l1', label: '新名称' }],
   ['修改范围', '书房的 Mac mini', '第 1 行的路径', '/new', '保存范围', { type: 'grants.restrict', grant: 'g1', restrict: { dirs: [{ path: '/new', access: 'rw' }] } }],
-  ['授予', '车库的 Linux', null, null, '授予', { type: 'grants.grant', friend: FRIEND, target: { kind: GRANT_KIND, id: 'rx-3' } }],
+  ['授予', '车库的 Linux', null, null, '授予', { type: 'grants.grant', friend: FRIEND, target: { kind: GRANT_KIND, id: 'rx-3' }, update: true }],
 ]) {
   for (const [when, result] of [['before', 'found'], ['during', 'found'], ['during', 'missing'], ['before', 'failed'], ['clean', 'found']]) {
     test(`session lookup with an open ${heading} form: ${when} / ${result}`, async t => {

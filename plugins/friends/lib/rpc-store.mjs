@@ -20,7 +20,7 @@ import { chmod, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { lookupId, pruneRecords, recordFor, recordIn, recordOk, replayOf, requestTable } from './request-log.mjs';
-import { agentLabelOk, agentSubject, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, rebuildExecInput, requestDigest, restrictOk } from './rpc-format.mjs';
+import { agentLabelOk, agentSubject, agentSubjectOk, isAuthor, isUuid, matchesAgentSubject, UPDATE_OPS, rebuildInput, requestDigest, restrictOk } from './rpc-format.mjs';
 
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 export const LIMITS = Object.freeze({
@@ -59,7 +59,7 @@ const isFlag = value => typeof value === 'boolean';
 // 授权号以外的各项：新授权在 store 里查重没命中才生成授权号，先按这些校验。
 const grantFieldsOk = entry => isPlain(entry) && isPlain(entry.holder) && isAuthor(entry.holder.machine)
   && isAuthor(entry.grantee) && (entry.granteePerson === null || isFlag(entry.granteePerson)) && isTarget(entry.target) && Array.isArray(entry.ops) && entry.ops.length === 1 && entry.ops[0] === 'exec'
-  && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
+  && isTime(entry.createdAt) && optional(entry.restrict, restrictOk) && optional(entry.update, value => value === true && entry.restrict === undefined) && optional(entry.revokedAt, isTime) && optional(entry.endedBy, isText) && optional(entry.retractedAt, isTime);
 const isAgentRow = entry => entry?.type === 'agent';
 export const agentQuotaOk = quota => hasKeys(quota, ['from', 'to', 'limit'], ['totalLimit'])
   && isTime(quota.from) && isTime(quota.to) && quota.from < quota.to && quota.to <= 8_640_000_000_000_000
@@ -80,14 +80,14 @@ const grantOk = entry => (isAgentRow(entry) ? agentFieldsOk(entry) : grantFields
 // 终态还带着要写进操作记录的那一行（`ledger`），写进去以后去掉。`version` 是准入时那条请求的版本，取消须比它新。
 const inflightOk = entry => {
   // 存的是重建后的 exec 输入：按 rpc-format 的重建规则能原样重建（结果与存的完全相同）才算。
-  const inputOk = input => { const rebuilt = rebuildExecInput(input); return rebuilt.ok && isDeepStrictEqual(rebuilt.input, input); };
+  const inputOk = input => { const rebuilt = rebuildInput(entry?.op ?? 'exec', input); return rebuilt.ok && isDeepStrictEqual(rebuilt.input, input); };
   // `restrict` 是提交那一刻读到的授权范围（null 是整台机器），执行时才带上；准入时没有它。
   const callOk = call => isPlain(call) && isTarget(call.target) && inputOk(call.input) && optional(call.restrict, value => value === null || restrictOk(value));
   if (!(isPlain(entry) && isAuthor(entry.caller) && isText(entry.request) && isText(entry.grant) && isText(entry.digest) && isText(entry.key)
     && isTime(entry.notAfter) && isTime(entry.admittedAt) && STATES.includes(entry.state)
     && optional(entry.call, callOk) && optional(entry.canceled, value => value === true) && optional(entry.canceledAt, isTime) && optional(entry.canceledBy, isText)
     && optional(entry.signed, value => value === true) && optional(entry.outcome, outcome => isPlain(outcome) && isTime(outcome.finishedAt))
-    && optional(entry.finishedAt, isTime) && optional(entry.retracted, value => value === true) && optional(entry.version, Number.isSafeInteger)
+    && optional(entry.finishedAt, isTime) && optional(entry.retracted, value => value === true) && optional(entry.version, Number.isSafeInteger) && optional(entry.op, op => UPDATE_OPS.includes(op))
     && optional(entry.ledger, row => row?.outcome !== 'rejected' && completedRowOk(row)))) return false;
   if (entry.ledger !== undefined && !TERMINAL.includes(entry.state)) return false;
   if ((entry.canceled === undefined) !== (entry.canceledAt === undefined) || (entry.canceledBy !== undefined && entry.canceled === undefined)) return false;
@@ -111,11 +111,11 @@ const TABLES = {
   grants: { file: 'grants.json', field: 'grants', ok: grantOk, keyOf: entry => entry.id, requests: true,
     version: entries => {
       const rows = Object.values(entries);
-      return rows.some(entry => isAgentRow(entry) && entry.legacyDirect === true) ? 5
+      return rows.some(entry => entry?.update === true) ? 6 : rows.some(entry => isAgentRow(entry) && entry.legacyDirect === true) ? 5
         : rows.some(entry => isAgentRow(entry) && Object.hasOwn(entry, 'subject')) ? 4
         : rows.some(isAgentRow) ? 3 : rows.some(entry => entry?.restrict !== undefined) ? 2 : 1;
     } },
-  inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, keyOf: entry => inflightKey(entry.caller, entry.request) },
+  inflight: { file: 'inflight.json', field: 'entries', ok: inflightOk, version: entries => Object.values(entries).some(entry => entry?.op !== undefined) ? 2 : 1, keyOf: entry => inflightKey(entry.caller, entry.request) },
   outgoing: { file: 'outgoing.json', field: 'entries', ok: outgoingOk, keyOf: entry => entry.request },
 };
 
@@ -181,7 +181,7 @@ const rejectionRowOk = row => hasKeys(row, ['v', 'at', 'friend', 'outcome', 'cod
   && isText(row.code) && Number.isSafeInteger(row.count) && row.count >= 1;
 const completedRowOk = row => hasKeys(row, ['v', 'at', 'request', 'friend', 'grant', 'target', 'op', 'command', 'outcome', 'ms'], ['code', 'exitCode', 'restrict'])
   && row.v === 1 && isTime(row.at) && isText(row.request) && isAuthor(row.friend) && isText(row.grant)
-  && hasKeys(row.target, ['kind', 'id', 'name']) && ['kind', 'id', 'name'].every(key => isText(row.target[key])) && row.op === 'exec'
+  && hasKeys(row.target, ['kind', 'id', 'name']) && ['kind', 'id', 'name'].every(key => isText(row.target[key])) && ['exec', ...UPDATE_OPS].includes(row.op)
   && hasKeys(row.command, ['summary', 'sha256']) && typeof row.command.summary === 'string' && [...row.command.summary].length <= SUMMARY_CHARS && typeof row.command.sha256 === 'string' && SHA256.test(row.command.sha256)
   && isText(row.outcome) && optional(row.code, isText) && optional(row.exitCode, value => value === null || Number.isSafeInteger(value)) && optional(row.restrict, restrictOk)
   && Number.isSafeInteger(row.ms) && row.ms >= 0;
@@ -241,7 +241,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     return requests[requestId];
   });
   // 写操作的结果：调用方给 `respond(row)`（同步、按首次写入那一刻拼出给调用方的完整回答）就记它，不给记授权行的要点。
-  const execOutcome = entry => ({ grant: entry.id, friend: entry.grantee, target: entry.target, createdAt: entry.createdAt, ...(entry.restrict ? { restrict: entry.restrict } : {}),
+  const execOutcome = entry => ({ grant: entry.id, friend: entry.grantee, target: entry.target, createdAt: entry.createdAt, ...(entry.restrict ? { restrict: entry.restrict } : {}), ...(entry.update ? { update: true } : {}),
     ...(entry.revokedAt === undefined ? {} : { revokedAt: entry.revokedAt }) });
   const agentOutcome = entry => ({ grant: entry.id, agent: entry.agent, subject: agentSubject(entry), ...(entry.label === undefined ? {} : { label: entry.label }),
     createdAt: entry.createdAt, ...(entry.quota ? { quota: entry.quota } : {}), ...(entry.revokedAt === undefined ? {} : { revokedAt: entry.revokedAt }) });
@@ -267,14 +267,14 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     const result = await addGrantNow(grant, ended, options ?? {});
     return options ? result : { created: result.created, entry: result.entry };
   });
-  const addGrantNow = async ({ holder, grantee, granteePerson, target, createdAt, restrict }, ended, { request = null, respond = execOutcome, reuseOnly = false }) => {
-    const fields = { holder, grantee, granteePerson, target, ops: ['exec'], createdAt, ...(restrict ? { restrict } : {}) };
+  const addGrantNow = async ({ holder, grantee, granteePerson, target, createdAt, restrict, update }, ended, { request = null, respond = execOutcome, reuseOnly = false }) => {
+    const fields = { holder, grantee, granteePerson, target, ops: ['exec'], createdAt, ...(restrict ? { restrict } : {}), ...(update ? { update: true } : {}) };
     if (!grantFieldsOk(fields)) throw invalid('授权的各项不合格');
     const grants = await load('grants'), prior = replay(request);
     if (prior) return { created: false, replayed: true, entry: grants[prior.outcome.grant] ?? null, outcome: prior.outcome };
     const live = liveOf(grants, { holder, grantee, target }, ended);
     if (live) {
-      if (!isDeepStrictEqual(live.restrict ?? null, restrict ?? null)) return { created: false, replayed: false, mismatch: true, entry: live };
+      if (!isDeepStrictEqual(live.restrict ?? null, restrict ?? null) || (live.update === true) !== (update === true)) return { created: false, replayed: false, mismatch: true, entry: live };
       const outcome = respond(live, false);
       if (request) { remember(request, outcome); await save('grants', grants); }
       return { created: false, replayed: false, entry: live, outcome };
@@ -319,17 +319,17 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
     return { replayed: false, entry: grants[target], outcome, ...(inflightError ? { inflightError } : {}), ...(recordError ? { recordError } : {}) };
   });
 
-  // 改一条有效授权的范围（`restrict` 不给是整台机器），先落盘再返回；之后的准入与提交（markSubmitted）读到的都是新范围，已经提交的调用不动。
+  // 改一条有效授权的范围（`restrict` 不给是整台机器；`update` 是包不包含更新，只对整台机器有意义），先落盘再返回；之后的准入与提交（markSubmitted）读到的都是新范围，已经提交的调用不动。
   // 给 `{ ok: true, replayed, entry, outcome }`；没有这条授权是 `not_found`，已撤、已失效或 `ended(grant)` 给了原因（调用方还没落盘的失效）是 `revoked`。范围没变、也没带请求号的不写盘。
-  const setRestrict = (id, restrict, ended = () => null, { request = null, respond = execOutcome } = {}) => serial(async () => {
+  const setRestrict = (id, restrict, ended = () => null, { request = null, respond = execOutcome, update = false } = {}) => serial(async () => {
     const grants = await load('grants'), prior = replay(request);
     if (prior) return { ok: true, replayed: true, entry: grants[prior.outcome.grant] ?? null, outcome: prior.outcome };
     const entry = grants[id];
     if (!entry || isAgentRow(entry)) return { ok: false, code: 'not_found' };
     if (entry.revokedAt !== undefined || ended(entry)) return { ok: false, code: 'revoked', entry };
-    if (isDeepStrictEqual(entry.restrict, restrict ?? undefined) && !request) return { ok: true, replayed: false, entry, outcome: respond(entry) };
-    const { restrict: old, ...rest } = entry;
-    grants[id] = { ...rest, ...(restrict ? { restrict } : {}) };
+    if (isDeepStrictEqual(entry.restrict, restrict ?? undefined) && (entry.update === true) === update && !request) return { ok: true, replayed: false, entry, outcome: respond(entry) };
+    const { restrict: old, update: could, ...rest } = entry;
+    grants[id] = { ...rest, ...(restrict ? { restrict } : {}), ...(update ? { update: true } : {}) };
     const outcome = respond(grants[id]);
     remember(request, outcome);
     await save('grants', grants);
@@ -544,8 +544,8 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
    * `refusal`（`{ state, ending, row }`，同 finish 的终态与那一行操作记录）是准入前就拒绝、要签回终态的：同样去重、算配额，但写进去的就是终态，
    * 不带子调用参数，盘上没有可执行的一刻。
    */
-  const admit = ({ caller, request, grant, digest, key, notAfter, call, canceled, version, refusal }) => serial(async () => {
-    const at = now(), base = { caller, request, grant, digest, key, notAfter, admittedAt: at, ...(version === undefined ? {} : { version }) };
+  const admit = ({ caller, request, op, grant, digest, key, notAfter, call, canceled, version, refusal }) => serial(async () => {
+    const at = now(), base = { caller, request, ...(op === undefined || op === 'exec' ? {} : { op }), grant, digest, key, notAfter, admittedAt: at, ...(version === undefined ? {} : { version }) };
     const entry = refusal ? { ...base, state: refusal.state, outcome: refusal.ending, ledger: refusal.row }
       : { ...base, state: 'admitted', call, ...(canceled ? { canceled: true, canceledAt: at } : {}) };
     if (!inflightOk(entry) || !call) throw invalid('在途项的各项不合格');
@@ -604,6 +604,7 @@ export function createRpcStore(stateDir, { now = Date.now, newId = randomUUID, o
       if (!grant || grant.revokedAt !== undefined) return { ok: false, code: 'revoked', ...(grant?.endedBy ? { reason: grant.endedBy } : {}), entry };
       const reason = ended(grant);
       if (reason) return { ok: false, code: 'revoked', reason, entry };
+      if (entry.op !== undefined && grant.update !== true) return { ok: false, code: 'revoked', reason: 'update_not_granted', entry };
       if (now() >= entry.notAfter) return { ok: false, code: 'expired', entry };
       return tallyVerdict('executing', counts(entries, caller).executing) ?? { ...entry, state: 'submitted', call: { ...entry.call, restrict: grant.restrict ?? null } };
     });

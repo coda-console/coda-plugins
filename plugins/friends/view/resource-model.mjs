@@ -68,7 +68,7 @@ function mergeReceived(into, one) {
 }
 const liveActions = (status, more = []) => (['revoked', 'expired', 'pending', 'unconfirmed'].includes(status) ? [] : ['revoke', ...more]);
 const offline = (members, id) => memberById(members, id)?.offline === true;
-const execScope = restrict => (restrict ? `仅限目录：${(restrict.dirs ?? []).map(d => d.path).join('、')}` : '整台机器');
+const execScope = (restrict, update) => (restrict ? `仅限目录：${(restrict.dirs ?? []).map(d => d.path).join('、')}` : update ? '整台机器 · 包含更新' : '整台机器');
 
 // 本机的机器钥匙变了、好友换了签名身份：授权已失效（不可用、不能改范围），与撤了的一样处理。
 // 目标关了、不在了、读不出本机身份：停用（不是可用）。目标离线是持有机离线；网关读不到目标（如网关缺远程执行协议）另成一态，不说成持有机离线。
@@ -91,14 +91,14 @@ function execOut(member, grant, friends, members) {
   return row({ type: 'exec', direction: 'out', grantId: grant.grant, friend, status,
     resource: { kind: grant.target.kind, id: grant.target.id, name: grant.target.name ?? null, holder },
     gatewayMachine: member.id, revokeTargetMachine: member.id,
-    scopeSummary: execScope(grant.restrict),
+    scopeSummary: execScope(grant.restrict, grant.update),
     originNote: holder === member.id ? `单机签发：授权正本在 ${member.name}` : `网关正本：经 ${member.name} 授出 ${memberById(members, holder)?.name ?? holder} 上的远程执行，撤权由 ${member.name} 办理`,
     actions: liveActions(status, ['restrict']), raw: grant });
 }
 
 export const UNSYNCED_SCOPE = '权限范围尚未同步（待连接同步后确认）';
 /** 收到的远程执行的范围摘要：读回了授权记录才知道是整台机器还是仅限目录；只从本机代理记录读回的（`scope: 'unsynced'`）范围未知。 */
-export const proxyScope = proxy => (proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : execScope(proxy.restrict));
+export const proxyScope = proxy => (proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : execScope(proxy.restrict, proxy.update));
 
 function execIn(member, proxy, friends) {
   const friend = friendOnMember(friends, member, { machine: proxy.holder }) ?? machineFriend(friends, member.id, proxy.ownerAuthor ?? proxy.holder);
@@ -335,7 +335,7 @@ function requestRow(request, friends, members) {
   const friend = friends.find(f => f.key === request.friendKey) ?? machineFriend(friends, member.id, request.friendKey ?? '');
   return row({ type: request.type, direction: 'out', grantId: request.outcome?.grant ?? request.outcome?.id ?? request.outcome?.packetId ?? `request:${request.requestId}`, friend,
     resource: { kind: request.input?.target?.kind ?? null, id: request.input?.target?.id ?? request.input?.agent ?? null, name: null, holder: request.holderMachine ?? member.id },
-    gatewayMachine: member.id, revokeTargetMachine: request.holderMachine ?? member.id, scopeSummary: request.type === 'exec' ? execScope(request.input?.restrict) : '', status: request.state,
+    gatewayMachine: member.id, revokeTargetMachine: request.holderMachine ?? member.id, scopeSummary: request.type === 'exec' ? execScope(request.input?.restrict, request.input?.update) : '', status: request.state,
     originNote: REQUEST_LABELS[request.state], actions: request.state === 'pending' ? ['lookup'] : [], raw: request });
 }
 

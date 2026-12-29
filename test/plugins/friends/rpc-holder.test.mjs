@@ -368,11 +368,11 @@ test('revoking is written to disk first and takes effect even when the retractio
   assert.equal(revoked.status, 'revoked');
   const onDisk = JSON.parse(await readFile(join(h.dir, 'rpc', 'grants.json'), 'utf8')).grants[grant];
   assert.equal(onDisk.revokedAt, START);
-  assert.equal(h.accord.calls.length, 1, 'nothing sent while the machine key cannot be read');
+  assert.equal(h.accord.calls.length, 2, 'the grant and what goes with it, nothing sent while the machine key cannot be read');
   // 机器钥匙读得出了：证书过期也照撤。撤了的授权不再准入，之后来的请求被拒。
   await h.accord.change({ machine: MK, certificate: EXPIRED });
   await h.settle();
-  assert.deepEqual(h.accord.calls.at(-1), { kind: 'friends/rpc-grant', id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   const body = send(h, { grant });
   await h.settle();
   assert.equal(refusedWith(h, body), 'revoked');
@@ -390,7 +390,7 @@ test('a grant whose target is gone ends for good: it is no longer admitted, its 
   assert.equal((await h.store.getGrant(grant)).retractedAt, undefined, 'not retracted yet');
   gate();
   await until(async () => (await h.store.getGrant(grant)).retractedAt !== undefined, '撤回签出');
-  assert.deepEqual(h.accord.calls.at(-1), { kind: 'friends/rpc-grant', id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   const calls = h.accord.calls.length;
   h.targets.set('rx-1');
   await h.settle();
@@ -1417,7 +1417,7 @@ test('a grant record\'s publishes and retractions share one queue that reads the
   assert.equal((await h.store.getGrant(grant)).retractedAt, undefined, 'not retracted yet');
   gate();
   await until(async () => (await h.store.getGrant(grant)).retractedAt !== undefined, '撤回签出');
-  assert.deepEqual(h.accord.calls.at(-1), { kind: 'friends/rpc-grant', id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   // 可用性变化前先记下发布次数。
   const calls = h.accord.calls.length;
   h.targets.set('rx-1', { status: { available: false } });
@@ -1432,10 +1432,10 @@ test('a machine key change ends a grant for good, written at once; the retractio
   await h.settle();
   const ended = await h.store.getGrant(grant);
   assert.deepEqual([ended.endedBy, ended.retractedAt], ['machine_changed', undefined]);
-  assert.equal(h.accord.calls.filter(call => call.id === grant).length, 1, 'the new key does not sign for the old one');
+  assert.equal(h.accord.calls.filter(call => call.id === grant).length, 2, 'the new key does not sign for the old one');
   await h.accord.change({ machine: MK });
   await h.settle();
-  assert.deepEqual(h.accord.calls.at(-1), { kind: 'friends/rpc-grant', id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   assert.notEqual((await h.store.getGrant(grant)).retractedAt, undefined);
   assert.equal((await h.holder.self['grants.list']()).grants[0].status, 'machine_changed');
   // 回到授权时那把钥匙：授权已停用，签回失败终态。
@@ -1457,7 +1457,7 @@ test('a target deleted while the machine key cannot be read ends the grant at on
   assert.deepEqual([ended.endedBy, ended.retractedAt], ['target_missing', undefined]);
   await h.accord.change({ machine: MK });
   await h.settle();
-  assert.deepEqual(h.accord.calls.at(-1), { kind: 'friends/rpc-grant', id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: grant, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   const body = send(h, { grant });
   await h.settle();
   assert.equal(h.exec.runs, 0);
@@ -1956,7 +1956,7 @@ test('a grantee that changed its author (bound a personal identity, unbound, or 
   await until(async () => (await h.store.getGrant(toMachine)).endedBy === 'grantee_changed', '好友换了作者后失效落盘');
   await h.settle();
   assert.equal((await h.store.getGrant(toPerson)).revokedAt, undefined);
-  assert.deepEqual(h.accord.calls.filter(call => call.id === toMachine).at(-1), { kind: 'friends/rpc-grant', id: toMachine, body: {}, audience: [], signer: 'machine', expectAuthor: MK });
+  assert.deepEqual(h.accord.calls.filter(call => call.id === toMachine).slice(-2), ['friends/rpc-grant', 'friends/rpc-grant-update'].map(kind => ({ kind, id: toMachine, body: {}, audience: [], signer: 'machine', expectAuthor: MK })));
   assert.equal((await h.holder.self['grants.list']()).grants.find(row => row.grant === toMachine).status, 'grantee_changed');
   // 旧作者签的请求（例如换作者之前已发出的）不再执行。
   const stale = send(h, { from: F2, grant: toMachine });
@@ -2115,7 +2115,7 @@ test('at start a grant record with a live grant in the table is left alone; one 
   const again = await holderOf(t, h);
   await again.settle();
   assert.deepEqual([liveGrantRecords(again), liveGrantRecords(again, F2)], [[kept], []]);
-  assert.deepEqual(h.accord.calls.slice(calls).map(call => [call.id, call.audience]), [[gone, []]]);
+  assert.deepEqual(h.accord.calls.slice(calls).map(call => [call.kind, call.id, call.audience]), [['friends/rpc-grant', gone, []], ['friends/rpc-grant-update', gone, []]]);
 });
 
 // ---- coda self ----

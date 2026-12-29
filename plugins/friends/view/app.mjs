@@ -20,7 +20,7 @@ import { accordStatusSummary, resolveAvatar } from '../lib/avatar.mjs';
 import { encodeInvite, parseInvite } from '../lib/friends.mjs';
 import { applyEntry, applyOffline, identities, listMembers, memberOf, memberTitles, spaceFriends } from '../lib/view-members.mjs';
 import { accordName, loadAccordName } from './accord-name.mjs';
-import { ACCESS } from './directory-form.mjs';
+import { ACCESS, scopeSummary } from './directory-form.mjs';
 import { byFocusId, fill, focusable, h, identiconSvg, keepFocus, qrSvg, svg } from './dom.mjs';
 import { createPacketForm, daysLeft, usd } from './packet-form.mjs';
 import { UNSYNCED_SCOPE, execGrantFriend, projectResources, trackNotices } from './resource-model.mjs';
@@ -898,7 +898,7 @@ function resourceRow(d, f, row) {
     ];
   const borrowed = row.type === 'agent' && row.direction === 'in' && !raw.requestId ? borrowBody(d, row) : null;
   return shareRow({ key: row.key, name, tag: TYPE_TEXT[row.type], sub, busy: Boolean(write?.busy), kind: borrowed ? 'borrow' : null,
-    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict) : null,
+    scope: [row.type === 'exec' && !(row.direction === 'in' && raw.scope === 'unsynced') ? scopeView(`r:${row.key}`, raw.input?.restrict ?? raw.restrict, false, raw.input?.update ?? raw.update) : null,
       row.type === 'model' && row.direction === 'out' && !raw.requestId ? modelScopeView(`m:${row.key}`, models.scopedModels(raw)) : null, h('span', { class: 'g-sub origin' }, row.originNote),
       ...notes.filter(Boolean).map(text => h('span', { class: `g-sub${text === error ? ' error' : ''}` }, text)),
       raw.quota && row.direction === 'out' ? h('span', { class: 'g-sub' }, `[${formatUtc(raw.quota.from)}, ${formatUtc(raw.quota.to)}) · 最多 ${raw.quota.limit} 轮`) : null],
@@ -968,7 +968,7 @@ function drawExecDetail() {
     h('dl', { class: 'facts' },
       ...fact('目标机器', h('span', {}, proxyName(proxy)), proxy.os || proxy.user ? h('span', { class: 'g-sub' }, [proxy.os, proxy.user].filter(Boolean).join(' · ')) : null),
       ...fact('范围', proxy.scope === 'unsynced' ? UNSYNCED_SCOPE : proxy.restrict ? h('ul', { class: 'dirs' }, proxy.restrict.dirs.map(dir => h('li', {}, h('span', { class: 'tag' }, ACCESS[dir.access]), h('span', { class: 'mono selectable' }, dir.path))))
-        : '整台机器'),
+        : scopeSummary(null, proxy.update)),
       ...fact('状态', h('span', { class: `badge ${kind}` }, label), PROXY_NOTE[proxy.status] ? h('span', { class: 'g-sub' }, PROXY_NOTE[proxy.status]) : null),
       ...fact('接入', row.receiveRoutes.map(route => `经 ${machineName(route.memberId)}${route.offline ? '（离线）' : ''}`).join('、')),
       ...fact('来源', `${friendTitle(friend)} · 持有机 ${machineName(proxy.holder)}`),
@@ -1050,8 +1050,8 @@ function borrowedBadge(row) {
 // ---- 授权的范围与操作记录 ----
 const scopeOpen = new Set();
 // 整台机器，或第一条目录加「等 N 个」，点开看全部目录与各自的读写；short 是操作记录里的简短标记（整台机器的不标）。展开与否按 key 记着，重画不丢。
-function scopeView(key, restrict, short) {
-  if (!restrict) return short ? null : h('span', { class: 'g-sub truncate' }, '整台机器');
+function scopeView(key, restrict, short, update) {
+  if (!restrict) return short ? null : h('span', { class: 'g-sub truncate' }, scopeSummary(null, update));
   const { dirs } = restrict, [first] = dirs;
   return h('details', { class: 'scope', open: scopeOpen.has(key), ontoggle: e => { if (e.target.open) scopeOpen.add(key); else scopeOpen.delete(key); } },
     h('summary', { class: 'g-sub' }, short ? `仅限目录 · ${dirs.length} 个` : [h('span', { class: 'sum-main' }, `仅限目录 · ${first.path}`), h('span', { class: 'sum-tail' }, `（${ACCESS[first.access]}）${dirs.length > 1 ? `等 ${dirs.length} 个` : ''}`)]),

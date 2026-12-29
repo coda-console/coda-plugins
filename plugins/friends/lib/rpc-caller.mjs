@@ -24,12 +24,15 @@
 //   放行与限制都在持有方与目标机。代理记录的 `spec` 形状不变（登记在 remote-exec/machine@1 下，加字段旧节点会丢掉整条记录）：仅限目录的授权，
 //   `spec.cwd` 是授权记录里写的第一条 rw 目录。旧版收不下 v2 的授权记录（见 rpc-format），所以仅限目录的授权旧版好友看不到、已登记的会标成不可用。
 //   代理记录的 exec 不收 `restrict`：范围由授权定，当场拒绝，免得调用方以为自己收紧了、实际没有。
+// - 更新（updates、update）：授权附带的 friends/rpc-grant-update 说包含的才能调。说不包含的以 update_not_granted 拒绝；没有这一条的，
+//   是对方的网关太旧，以 holder_outdated 拒绝。都是当场拒绝，不发请求、也不改用 exec。
+//   只收本机空间里远程执行插件的调用：它的「更新机器」流程由本人在卡上确认之后才走到这里，会话直接调的拒绝。
 // - 本机作者变了：旧作者下的代理记录停用，正在等的请求不再处理，要等重新授予。
 // - 签名只经网关的内部入口（signRpc、retractRpc）。
 import { isDeepStrictEqual } from 'node:util';
 import { disambiguateTails, isAuthor, nicknameOf, shortAuthor, tailOf } from '@coda-console/protocol/accord';
-import { KIND_ANSWER, KIND_CALL, KIND_GRANT, MAX_WINDOW_MS, PROTOCOL, answerId, callRecord, cancelRecord, rebuildExecInput, requestId,
-  signerOf, verifyAnswer, verifyGrant } from './rpc-format.mjs';
+import { KIND_ANSWER, KIND_CALL, KIND_GRANT, KIND_GRANT_UPDATE, MAX_WINDOW_MS, PROTOCOL, UPDATE_OPS, answerId, callRecord, cancelRecord, rebuildInput, requestId,
+  signerOf, verifyAnswer, verifyGrant, verifyGrantUpdate } from './rpc-format.mjs';
 import { KEEP_AFTER_EXPIRY_MS } from './rpc-store.mjs';
 
 const ACCORD = { kind: 'coda/accord@1', id: 'local' };
@@ -105,6 +108,11 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       const checked = verifyGrant(record, { self: me.author, peer: record.author });
       if (checked.ok) found.set(proxyKey(record.author, checked.body.grant), { friend, body: checked.body });
     }
+    // 各条授权包不包含更新：同一把机器钥匙签的、与授权同号的附带记录；没有的（undefined）是对方网关太旧。
+    const updatable = new Map();
+    for (const record of found.size ? (await pages({ kind: KIND_GRANT_UPDATE, includeAudience: true }, Infinity)).records : []) {
+      if (record?.local !== true && verifyGrantUpdate(record, { self: me.author, peer: record?.author }).ok) updatable.set(proxyKey(record.author, record.body.grant), record.body.update);
+    }
     // 本机已有的代理记录（含重启前登记的）都要跟上。
     const mine = new Map((await coda.list(PROTOCOL, { scope: 'local' })).filter(entry => entry.plugin === coda.plugin.id && entry.key).map(entry => [entry.key, entry]));
     for (const [key, entry] of mine) {
@@ -114,7 +122,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       known.set(key, { holder, grant, grantee: null, spec: entry.spec, stem: entry.spec.name.slice(0, entry.spec.name.lastIndexOf('#')), tail, offered: false, present: false, scopeSynced: false });
     }
     for (const [key, { friend, body }] of found) {
-      known.set(key, { holder: body.holder, grant: body.grant, grantee: body.grantee, spec: body.spec, restrict: body.restrict, ...stemOf(body.spec.name, friend), offered: body.available, present: true });
+      known.set(key, { holder: body.holder, grant: body.grant, grantee: body.grantee, spec: body.spec, restrict: body.restrict, update: updatable.get(key), ...stemOf(body.spec.name, friend), offered: body.available, present: true });
     }
     const contests = new Map();
     for (const [key, grant] of known) {
@@ -179,18 +187,21 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
     grant.titleTail = others.length ? winner().labels?.[LABEL_TAIL] ?? null : null;
   }
 
-  // ---- exec ----
+  // ---- exec 与更新 ----
 
-  async function run(input, ctx) {
+  async function run(op, input, ctx) {
     await ready;
+    if (op !== 'exec' && ctx.caller?.plugin !== 'remote-exec') throw fail('confirmation_required', '更新只能经「更新机器」流程发起，由本人在卡片上确认');
     const me = await identity(), grant = known.get(ctx.record?.key), problem = problemOf(grant, me);
     if (problem) throw fail(...PROBLEMS[problem]);
     if (input?.restrict !== undefined) throw fail('invalid_input', 'restrict 不能由调用方给：好友的授权已定了范围（整台机器，或授权里列的目录），要收得更紧就在命令里自己做');
-    const rebuilt = rebuildExecInput(input);
+    if (op !== 'exec' && grant.update === undefined) throw fail('holder_outdated', '对方的好友插件版本太旧，还不支持更新');
+    if (op !== 'exec' && !grant.update) throw fail('update_not_granted', '好友的这条授权没有包含更新');
+    const rebuilt = rebuildInput(op, input);
     if (!rebuilt.ok) throw fail('invalid_input', rebuilt.message);
     const request = requestId(ctx.id), createdAt = now();
     // 超过 56 KiB（按序列化字节，含取消版本多出的字段）的，callRecord 当场以 invalid_input、none 拒绝。
-    const record = callRecord({ caller: me.author, holder: grant.holder, grant: grant.grant, request, input: rebuilt.input, createdAt,
+    const record = callRecord({ caller: me.author, holder: grant.holder, grant: grant.grant, request, op, input: rebuilt.input, createdAt,
       expiresAt: Math.min(ctx.deadline ?? Infinity, createdAt + MAX_WINDOW_MS) });
     const parent = ctx.caller?.parent;
     const entry = await store.addOutgoing({ call: ctx.id, key: ctx.record.key, machine: ctx.caller?.machine, parent: parent ? `${parent.kind}:${parent.id}` : null, body: record.body });
@@ -296,7 +307,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       signal ? { signal } : undefined);
     for (const record of read?.records ?? []) {
       const checked = verifyAnswer(record, { self: entry.author, peer: entry.holder });
-      if (checked.ok && checked.body.grant === entry.grant && checked.body.request === entry.request && checked.body.digest === entry.digest) return checked.body;
+      if (checked.ok && checked.body.grant === entry.grant && checked.body.request === entry.request && checked.body.digest === entry.digest && (checked.body.op ?? 'exec') === entry.body.op) return checked.body;
     }
     return null;
   }
@@ -379,7 +390,7 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
     const me = await identity(), holders = new Set(me.friends.filter(one => friend === undefined || one.author === friend).map(one => one.machine));
     return [...known].filter(([, grant]) => friend === undefined || holders.has(grant.holder))
       .map(([key, grant]) => ({ key, grant: grant.grant, holder: grant.holder, name: grant.title, os: grant.spec.os, user: grant.spec.user, status: problemOf(grant, me) ?? 'available',
-        ...(grant.restrict ? { restrict: grant.restrict } : {}), ...(grant.scopeSynced === false ? { scope: 'unsynced' } : {}), ...ownerParts(grant) }));
+        ...(grant.restrict ? { restrict: grant.restrict } : {}), ...(grant.update ? { update: true } : {}), ...(grant.scopeSynced === false ? { scope: 'unsynced' } : {}), ...ownerParts(grant) }));
   }
 
   // 名字沿用别家登记的那条时，要它的完整尾号与本机这一行的相同（尾号与公钥一一对应），才说明名字里的好友身份就是 ownerAuthor。
@@ -465,7 +476,9 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
       // 处理函数先同步登记，宿主在 activate 之后交来的调用不会落空；它们等第一遍发现做完再看。
       // 协议不在（没装远程执行插件）时登记会失败：也要结束就绪等待，别让读代理记录的一直等。
       try {
-        handles.push(coda.handle(PROTOCOL, 'exec', { run, resume }));
+        handles.push(coda.handle(PROTOCOL, 'exec', { run: (input, ctx) => run('exec', input, ctx), resume }));
+        // 本机的远程执行插件是旧版时协议里没有这两个操作，登记不上：执行命令照常，只是更新不了。
+        for (const op of UPDATE_OPS) try { handles.push(coda.handle(PROTOCOL, op, { run: (input, ctx) => run(op, input, ctx), resume })); } catch { /* 见上 */ }
         const streams = Promise.all(['pull', 'push'].map(name => coda.stream(PROTOCOL, name, () => { throw fail('unsupported', UNSUPPORTED); })));
         for (const handle of await streams) { if (stopped) handle?.dispose?.(); else handles.push(handle); }
         if (onAccord) subscriptions.push(onAccord(onAccordChange));

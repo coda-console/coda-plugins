@@ -3,15 +3,21 @@
 // 校验的结果一律是 `{ ok: true, ... }` 或 `{ ok: false, code }`：码是稳定的，持有方与调用方会把它记进操作记录。
 // 授权的范围（整台机器，或仅限目录的 `restrict`）：整台机器的授权正文是 v1，与加范围之前逐字节一样；仅限目录的授权正文是 v2，多一项 `restrict`。
 // v1 校验严格拒绝未知字段与 v2，所以旧版好友看不到仅限目录的授权（见 README「新旧版本互通」）；范围只在网关与目标机强制，好友一侧的只用来展示。
+// 授权里包不包含更新（目标机的 Coda 后端与插件）另发一条 friends/rpc-grant-update，与授权同号，包含不包含都发：授权正文一字不改，旧版好友不认识这一种、照旧能执行命令；
+// 好友收到授权却没有这一条，就知道对方的网关太旧、不认识更新。
+// 更新的两个操作（updates、update）的调用与回答是 v2，exec 的始终是 v1；只有收到那条附带记录说包含的调用方才会发 v2，所以旧版持有方不会收到看不懂的请求。
 // 第四种 friends/rpc-agents 是借给好友的 Agent 的定向目录：持有机给每台受授好友机器一条，受众恰是那台的机器钥匙，列出授给它的 Agent。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 
 export const KIND_GRANT = 'friends/rpc-grant', KIND_CALL = 'friends/rpc-call', KIND_ANSWER = 'friends/rpc-answer', KIND_AGENTS = 'friends/rpc-agents';
-export const KIND_AGENT_TARGETS = 'friends/rpc-agent-targets';
+export const KIND_AGENT_TARGETS = 'friends/rpc-agent-targets', KIND_GRANT_UPDATE = 'friends/rpc-grant-update';
 export const RPC_PREFIX = 'friends/rpc-';
-export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS, KIND_AGENT_TARGETS]);
+export const RPC_KINDS = Object.freeze([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS, KIND_AGENT_TARGETS, KIND_GRANT_UPDATE]);
 export const PROTOCOL = 'remote-exec/machine@1';
+/** 授权包含更新时才能调的操作：查有什么可更新（也查一次更新的结局）、更新。 */
+export const UPDATE_OPS = Object.freeze(['updates', 'update']);
+const OPS = ['exec', ...UPDATE_OPS];
 
 /** kind 是否落在保留的 `friends/rpc-` 前缀下（不论是不是那四种之一）。 */
 export const isRpcKind = kind => typeof kind === 'string' && kind.startsWith(RPC_PREFIX);
@@ -146,6 +152,23 @@ export function rebuildExecInput(input) {
   return { ok: true, input: { command, ...(cwd === undefined ? {} : { cwd }), ...(timeout === undefined ? {} : { timeout }), ...(stdin === undefined ? {} : { stdin }) } };
 }
 
+const text = value => isText(value) && value !== '';
+const pick = (value, keys) => Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+/** 更新的两个操作的输入，同样只留认识的字段（形状照 plugins/remote-exec/package.json 的 updates、update）。 */
+function rebuildUpdateInput(op, input) {
+  const fail = message => bad('bad_input', { message });
+  if (!isPlain(input)) return fail('input 须是对象');
+  const { updateId, what, to, plugins } = input;
+  if (updateId === undefined ? op === 'update' : !isUuid(updateId)) return fail('updateId 须是 UUID');
+  if (op === 'updates') return { ok: true, input: pick(input, ['updateId']) };
+  if (what === 'backend' && text(to)) return { ok: true, input: { what, updateId, to } };
+  if (what === 'plugins' && Array.isArray(plugins) && plugins.length >= 1 && plugins.length <= 200 && plugins.every(one => isPlain(one) && text(one.id) && text(one.target)))
+    return { ok: true, input: { what, updateId, plugins: plugins.map(({ id, target }) => ({ id, target })) } };
+  return fail('更新后端要给 to，更新插件要给 plugins（各写 id 与 target）');
+}
+/** 按操作重建输入。 */
+export const rebuildInput = (op, input) => op === 'exec' ? rebuildExecInput(input) : rebuildUpdateInput(op, input);
+
 // ---- 正文的形状 ----
 
 // 机器名会拼进代理记录的标题：含 C0、DEL、C1 控制字符、换行（含 U+2028/2029）、双向控制符，或首尾有空白的不收，也不替换、不裁剪。
@@ -170,15 +193,19 @@ const SHAPES = {
       ops: v => Array.isArray(v) && v.length === 1 && v[0] === 'exec', spec: specOk, available: v => typeof v === 'boolean', grantedAt: isTime },
     optional: { restrict: restrictOk },
   },
+  [KIND_GRANT_UPDATE]: {
+    required: { v: v => v === 1, holder: isAuthor, grantee: isAuthor, grant: v => isText(v) && UUID.test(v), update: v => typeof v === 'boolean', grantedAt: isTime },
+    optional: {},
+  },
   [KIND_CALL]: {
-    required: { v: v => v === 1, caller: isAuthor, holder: isAuthor, grant: v => isText(v) && UUID.test(v), request: v => isText(v) && REQUEST.test(v),
-      op: v => v === 'exec', input: isPlain, createdAt: isTime, expiresAt: isTime },
+    required: { v: v => v === 1 || v === 2, caller: isAuthor, holder: isAuthor, grant: v => isText(v) && UUID.test(v), request: v => isText(v) && REQUEST.test(v),
+      op: v => OPS.includes(v), input: isPlain, createdAt: isTime, expiresAt: isTime },
     optional: { cancel: v => v === true, canceledAt: isTime },
   },
   [KIND_ANSWER]: {
-    required: { v: v => v === 1, holder: isAuthor, caller: isAuthor, grant: v => isText(v) && UUID.test(v), request: v => isText(v) && REQUEST.test(v),
+    required: { v: v => v === 1 || v === 2, holder: isAuthor, caller: isAuthor, grant: v => isText(v) && UUID.test(v), request: v => isText(v) && REQUEST.test(v),
       digest: v => isText(v) && DIGEST.test(v), state: v => STATES.includes(v), acceptedAt: isTime },
-    optional: { finishedAt: isTime, result: isPlain, error: errorOk, cut: v => v === true },
+    optional: { op: v => UPDATE_OPS.includes(v), finishedAt: isTime, result: isPlain, error: errorOk, cut: v => v === true },
   },
   // 定向目录：`bridge` 是持有机上好友桥记录（friends/agent-bridge@1）的 ID；每项是授权号与那条 coda/agent@1 记录的 spec（同协议包 agent-gateway 的 Target.spec）。
   [KIND_AGENTS]: {
@@ -203,9 +230,25 @@ const EXEC_RESULT = { exitCode: v => v === null || Number.isInteger(v), signal: 
   timedOut: v => typeof v === 'boolean', truncated: v => typeof v === 'boolean', outputDir: v => v === null || isText(v), ms: v => Number.isInteger(v) && v >= 0 };
 const execResultOk = result => isPlain(result) && Object.entries(EXEC_RESULT).every(([key, check]) => Object.hasOwn(result, key) && check(result[key]));
 const knownExecResult = result => Object.fromEntries(Object.keys(EXEC_RESULT).map(key => [key, result[key]]));
+// 更新的两个操作的结果，同样核对已知的字段、丢掉不认识的。
+const UPDATED_PLUGIN = ['id', 'outcome', 'from', 'to', 'message'], UPDATE = ['updateId', 'what', 'state', 'version', 'message', 'plugins'];
+const pluginsOk = plugins => plugins === undefined || Array.isArray(plugins) && plugins.every(one => isPlain(one) && ['id', 'outcome', 'from'].every(key => isText(one[key])) && ['to', 'message', 'target'].every(key => one[key] === undefined || isText(one[key])));
+const updateOk = update => isPlain(update) && isUuid(update.updateId) && ['running', 'done', 'failed', 'unknown'].includes(update.state) && [undefined, 'backend', 'plugins'].includes(update.what)
+  && ['version', 'message'].every(key => update[key] === undefined || isText(update[key])) && pluginsOk(update.plugins);
+const knownUpdate = update => ({ ...pick(update, UPDATE), ...(update.plugins ? { plugins: update.plugins.map(one => pick(one, UPDATED_PLUGIN)) } : {}) });
+const BACKEND = ['state', 'channel', 'from', 'to', 'message'];
+const foundOk = ({ backend, plugins }) => isPlain(backend) && ['available', 'current', 'unavailable'].includes(backend.state) && BACKEND.every(key => backend[key] === undefined || isText(backend[key]))
+  && Array.isArray(plugins) && pluginsOk(plugins);
+const RESULTS = {
+  exec: { ok: execResultOk, known: knownExecResult },
+  update: { ok: updateOk, known: knownUpdate },
+  updates: { ok: result => isPlain(result) && (result.update === undefined ? foundOk(result) : updateOk(result.update)),
+    known: result => result.update ? { update: knownUpdate(result.update) } : { backend: pick(result.backend, BACKEND), plugins: result.plugins.map(one => pick(one, [...UPDATED_PLUGIN, 'target'])) } },
+};
+const resultOf = body => RESULTS[body.op ?? 'exec'];
 const ANSWER_STATE_OK = {
   running: body => !Object.hasOwn(body, 'result') && !Object.hasOwn(body, 'error'),
-  completed: body => execResultOk(body.result),
+  completed: body => resultOf(body).ok(body.result),
   failed: body => EFFECTS.includes(body.error?.effects),
   canceled: () => true,
 };
@@ -220,6 +263,9 @@ function shapeProblem(kind, body) {
   }
   for (const [key, check] of Object.entries(optional)) if (Object.hasOwn(body, key) && !check(body[key])) return 'bad_body';
   if (kind === KIND_CALL && Object.hasOwn(body, 'cancel') !== Object.hasOwn(body, 'canceledAt')) return 'bad_body';
+  // 调用与回答：v1 是 exec（回答里不写操作），v2 是更新的两个操作。
+  if (kind === KIND_CALL && (body.v === 1) !== (body.op === 'exec')) return 'bad_body';
+  if (kind === KIND_ANSWER && (body.v === 2) !== Object.hasOwn(body, 'op')) return 'bad_body';
   // 授权：v1 是整台机器、没有 restrict；v2 是仅限目录、必有 restrict。
   if (kind === KIND_GRANT && (body.v === 2) !== Object.hasOwn(body, 'restrict')) return 'bad_body';
   return null;
@@ -234,6 +280,7 @@ const audienceOk = (audience, self) => Array.isArray(audience) && audience.lengt
 const callSize = body => bytesOf({ ...body, cancel: true, canceledAt: Number.MAX_SAFE_INTEGER });
 const VERIFY = {
   [KIND_GRANT]: { sender: 'holder', receiver: 'grantee', id: body => body.grant, size: bytesOf, limit: Infinity },
+  [KIND_GRANT_UPDATE]: { sender: 'holder', receiver: 'grantee', id: body => body.grant, size: bytesOf, limit: Infinity },
   [KIND_CALL]: { sender: 'caller', receiver: 'holder', id: body => body.request, size: callSize, limit: MAX_CALL_BYTES },
   [KIND_ANSWER]: { sender: 'holder', receiver: 'caller', id: body => answerId(body.caller, body.request), size: bytesOf, limit: MAX_ANSWER_BYTES },
   [KIND_AGENTS]: { sender: 'holder', receiver: 'grantee', id: body => agentsId(body.grantee), size: bytesOf, limit: Infinity },
@@ -262,11 +309,12 @@ function verify(kind, record, { self, peer } = {}) {
   if (body[rule.receiver] !== self) return bad('bad_recipient');
   if (record.id !== rule.id(body)) return bad('bad_id');
   if (rule.size(body) > rule.limit) return bad('too_large');
-  if (kind === KIND_ANSWER && body.state === 'completed') return { ok: true, body: { ...body, result: knownExecResult(body.result) } };
+  if (kind === KIND_ANSWER && body.state === 'completed') return { ok: true, body: { ...body, result: resultOf(body).known(body.result) } };
   return { ok: true, body };
 }
 
 export const verifyGrant = (record, expect) => verify(KIND_GRANT, record, expect);
+export const verifyGrantUpdate = (record, expect) => verify(KIND_GRANT_UPDATE, record, expect);
 export const verifyCall = (record, expect) => verify(KIND_CALL, record, expect);
 export const verifyAnswer = (record, expect) => verify(KIND_ANSWER, record, expect);
 export const verifyAgents = (record, expect) => verify(KIND_AGENTS, record, expect);
@@ -286,14 +334,17 @@ function build(kind, body) {
 export const grantRecord = ({ holder, grantee, grant, spec, available, grantedAt, restrict }) =>
   build(KIND_GRANT, { v: restrict ? 2 : 1, holder, grantee, grant, protocol: PROTOCOL, ops: ['exec'], spec, available, grantedAt, ...(restrict ? { restrict } : {}) });
 
+/** 授权附带的那条：id 与授权同号，说这一条授权包不包含更新。 */
+export const grantUpdateRecord = ({ holder, grantee, grant, update, grantedAt }) => build(KIND_GRANT_UPDATE, { v: 1, holder, grantee, grant, update, grantedAt });
+
 /** 定向目录：id 由受授机器钥匙派生，受众是那台机器的钥匙。`agents` 是 `[{ grant, spec }]`。 */
 export const agentsRecord = ({ holder, grantee, bridge, agents }) => build(KIND_AGENTS, { v: 1, holder, grantee, bridge, agents });
 export const agentTargetsRecord = ({ holder, subject, bridge, gateway, machineName, agents }) =>
   build(KIND_AGENT_TARGETS, { v: 2, holder, grantee: subject.key, subjectKind: subject.kind, bridge, gateway, machineName, agents });
 
 /** 调用请求：id 是请求号（`requestId` 派生），受众是持有方。 */
-export const callRecord = ({ caller, holder, grant, request, input, createdAt, expiresAt }) =>
-  build(KIND_CALL, { v: 1, caller, holder, grant, request, op: 'exec', input, createdAt, expiresAt });
+export const callRecord = ({ caller, holder, grant, request, op = 'exec', input, createdAt, expiresAt }) =>
+  build(KIND_CALL, { v: op === 'exec' ? 1 : 2, caller, holder, grant, request, op, input, createdAt, expiresAt });
 
 /** 取消：同一请求号的更高版本，正文保留原来的各项，另加 `cancel: true`、`canceledAt`。`original` 是请求的正文。 */
 export const cancelRecord = (original, canceledAt) => build(KIND_CALL, { ...original, cancel: true, canceledAt });
@@ -302,8 +353,8 @@ export const cancelRecord = (original, canceledAt) => build(KIND_CALL, { ...orig
  * 回答：id 由调用方作者与请求号共同派生，受众是调用方。`finishedAt`、`result`、`error` 没有就不写；
  * 序列化后超过 60 KiB 的先 `fitAnswer` 截短（超不过的 `cut: true`）。
  */
-export const answerRecord = ({ holder, caller, grant, request, digest, state, acceptedAt, finishedAt, result, error }) =>
-  build(KIND_ANSWER, fitAnswer({ v: 1, holder, caller, grant, request, digest, state, acceptedAt,
+export const answerRecord = ({ holder, caller, grant, request, op = 'exec', digest, state, acceptedAt, finishedAt, result, error }) =>
+  build(KIND_ANSWER, fitAnswer({ ...(op === 'exec' ? { v: 1 } : { v: 2, op }), holder, caller, grant, request, digest, state, acceptedAt,
     ...(finishedAt === undefined ? {} : { finishedAt }), ...(result === undefined ? {} : { result }), ...(error === undefined ? {} : { error }) }));
 
 // ---- 回答的截短 ----

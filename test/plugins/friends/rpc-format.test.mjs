@@ -7,7 +7,7 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import {
   CLOCK_BACK_MS, FUTURE_SKEW_MS, KIND_AGENTS, KIND_AGENT_TARGETS, KIND_ANSWER, KIND_CALL, KIND_GRANT, MAX_ANSWER_BYTES, MAX_CALL_BYTES, MAX_WINDOW_MS, RPC_KINDS, RPC_PREFIX,
   agentTargetsRecord, agentsRecord, verifyAgents, verifyAgentTargets,
-  answerId, answerRecord, callRecord, cancelRecord, canonicalJson, clockWentBack, fitAnswer, grantRecord, idempotencyKey, isRpcKind, rebuildExecInput,
+  KIND_GRANT_UPDATE, answerId, answerRecord, callRecord, cancelRecord, canonicalJson, clockWentBack, fitAnswer, grantRecord, idempotencyKey, isRpcKind, rebuildExecInput,
   MAX_RESTRICT_DIRS, MAX_RESTRICT_PATH_BYTES, cleanRestrict, firstRw, machineOf, replayWindow, requestDigest, requestId, restrictOk, sandboxHint, signerOf, verifyAnswer, verifyCall, verifyGrant,
 } from '../../../plugins/friends/lib/rpc-format.mjs';
 
@@ -25,10 +25,10 @@ const answer = more => answerRecord({ holder: HOLDER, caller: CALLER, grant: GRA
 // 把构造出的记录当成 Accord records 的一项（已验的作者、带受众）。
 const received = (built, author, more = {}) => ({ author, kind: built.kind, id: built.id, version: 1, body: built.body, audience: built.audience, ...more });
 
-test('the five kinds and the reserved prefix', () => {
-  assert.deepEqual(RPC_KINDS, ['friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer', 'friends/rpc-agents', 'friends/rpc-agent-targets']);
+test('the six kinds and the reserved prefix', () => {
+  assert.deepEqual(RPC_KINDS, ['friends/rpc-grant', 'friends/rpc-call', 'friends/rpc-answer', 'friends/rpc-agents', 'friends/rpc-agent-targets', 'friends/rpc-grant-update']);
   assert.equal(RPC_PREFIX, 'friends/rpc-');
-  assert.deepEqual([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS, KIND_AGENT_TARGETS], RPC_KINDS);
+  assert.deepEqual([KIND_GRANT, KIND_CALL, KIND_ANSWER, KIND_AGENTS, KIND_AGENT_TARGETS, KIND_GRANT_UPDATE], RPC_KINDS);
   for (const kind of [...RPC_KINDS, 'friends/rpc-', 'friends/rpc-other']) assert.equal(isRpcKind(kind), true);
   for (const kind of ['friends/dm', 'friends/rpc', 'friends/rpcx', 'x/friends/rpc-call', 'rpc-call', '', undefined, null, 5]) assert.equal(isRpcKind(kind), false);
 });
@@ -132,7 +132,9 @@ test('the receiver in the body, the record id and the kind must all agree', () =
 test('a body with the wrong version, an unknown field, a missing field or a wrong type is refused', () => {
   const built = call(), expect = { self: HOLDER, peer: CALLER };
   const code = body => verifyCall(received({ ...built, body }, CALLER), expect).code;
-  assert.equal(code({ ...built.body, v: 2 }), 'bad_version');
+  assert.equal(code({ ...built.body, v: 3 }), 'bad_version');
+  assert.equal(code({ ...built.body, v: 2 }), 'bad_body', 'exec 只有 v1');
+  assert.equal(code({ ...built.body, op: 'update' }), 'bad_body', '更新只有 v2');
   assert.equal(code({ ...built.body, v: '1' }), 'bad_version');
   assert.equal(code({ ...built.body, extra: 1 }), 'bad_body');
   const { op, ...missing } = built.body;
