@@ -200,7 +200,8 @@ relay(agy.stdout, process.stdout, message => {
       for (const key of ['sessionCapabilities', 'session_capabilities']) {
         if (key === 'sessionCapabilities' || capabilities[key]) capabilities[key] = { ...capabilities[key], delete: {}, ...(instructed && { systemPrompt: {} }) };
       }
-      capabilities._meta = { ...capabilities._meta, coda: { ...capabilities._meta?.coda, probe: {}, waits: {} } };
+      // agy says nothing of a compaction, so Coda could not tell how its `/compact` went: it is the user's to send, never Coda's.
+      capabilities._meta = { ...capabilities._meta, coda: { ...capabilities._meta?.coda, probe: {}, waits: {}, compactCommand: false } };
     }
     const open = sessionRequests.get(id);
     if (open) sessionRequests.delete(id);
