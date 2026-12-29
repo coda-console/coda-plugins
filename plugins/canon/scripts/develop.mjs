@@ -9,7 +9,7 @@ import { checksProblem } from './github-checks.mjs';
 import { defaults, missingText, pagesOf, ticked } from './hooks.mjs';
 import { ownerDecisions } from './owner-decisions.mjs';
 import { currentPolicy, decisionBlocks, decisionsText } from './policy.mjs';
-import { byOwner, fail, followers, gh, ghOrigin, git, isSha, json, lastFailure, mergedDrift, mergeMethod, now, output, outputs, ownEnv, ownerContext, parsePrUrl, prDrift, queued, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
+import { byOwner, fail, followers, gh, ghOrigin, git, isSha, json, lastFailure, mergedDrift, mergeMethod, now, output, outputs, ownEnv, ownerContext, parentProblem, parsePrUrl, prDrift, queued, saveAtomic, self, targetBranch, tryGit, trySelf, viewPr } from './shared.mjs';
 import { deviationsText, evidenceText, isClean, openText, recordText, selfReported } from './verify-lib.mjs';
 
 const env = process.env, action = process.argv[2], runId = env.GITHUB_RUN_ID, delivery = env.DELIVERY ?? '';
@@ -38,6 +38,18 @@ function moved(tip) {
 // 每次交回改动是一轮推送：pushSeq 是现在这一轮，pushedSeq 是已推上去并落盘的那一轮。从已推的往下数，记这一步被重跑也还是同一轮。
 const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
 
+// 替换运行接着同一交付、同一项目以前的核验走：对着那次的提交只做窄复核，开过的处理卡不再开。以前核验的提交取不到了就只留处理过没有，重新全量核验。
+function priorVerify() {
+  const none = { verify: null, triaged: false, reworks: 0 };
+  if (!delivery) return none;
+  const prior = trySelf('prior-develop', { delivery, excludeRun: runId });
+  if (!prior) { console.log(`没有读到交付 ${delivery} 以前的核验，这次按首次核验处理。`); return none; }
+  const { verify, triaged, reworks } = { ...none, ...prior }, at = verify?.head;
+  const reachable = at && [() => tryGit('cat-file', '-e', `${at}^{commit}`), () => tryGit('fetch', '--quiet', 'origin', at)].some(read => read() !== null);
+  if (at) console.log(reachable ? `接着提交 ${at} 的核验做窄复核。` : `以前核验的提交 ${at} 已经取不到，这次重新全量核验。`);
+  return { verify: reachable ? verify : null, triaged: Boolean(triaged), reworks: Number(reworks) || 0 };
+}
+
 // PR 正文与批准卡共用的一份，最上面是要机主先看的。只留档的（recordText）只进 PR 正文。
 function bodyText({ card = false } = {}) {
   const { verify, reworks, declinedReason, report } = state;
@@ -54,8 +66,8 @@ switch (action) {
   case 'lane': {
     const ref = env.HANDOFF_REF ?? '', head = env.HANDOFF_HEAD ?? '';
     if (delivery) {
-      const found = self('run', { run: delivery });
-      if (!found.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) fail(`交付 ${delivery} 不是本机进行中的 canon/deliver 运行`);
+      const problem = parentProblem(self('run', { run: delivery }), delivery);
+      if (problem) fail(problem);
     }
     // 自己带的、或从所属交付继承的意图确认，不能用就不开分支。
     if (env.INTENT || delivery) ownerContext({ intent: env.INTENT, delivery });
@@ -80,8 +92,9 @@ switch (action) {
       git('fetch', '--quiet', 'origin', base);
       const start = git('rev-parse', `refs/heads/${branch}`), given = String(env.REPORT ?? '').trim(), ahead = git('rev-list', '--count', `FETCH_HEAD..${start}`) !== '0', direct = ahead && Boolean(selfReported(given));
       const feedback = !given || direct ? '' : `发起时带的 report 没有用上：${ahead ? '里面没有「### 自报未做与未验」这一节，或它是空的' : `分支 ${branch} 上还没有比 ${base} 新的提交`}。请在这里交上改动。`;
+      const { verify, triaged, reworks } = priorVerify();
       // handoffHead 是发起时带来的汇报说的那个提交，第一次推送要对得上；汇报走「交上改动」卡的，以那时的分支为准。
-      saveAtomic(statePath, { branch, remote, handoffHead: direct ? ref ? head : start : '', origin: ref ? '交接来的提交' : !ahead ? `${base} 的最新提交` : delivery ? `远端 ${remote} 的上一版` : '已有的提交', base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: direct ? given : '', notes: [], pushSeq: 1, pushedSeq: 0, reworks: 0, triaged: false, attempt: 0, awaits: direct ? '' : 'report', feedback });
+      saveAtomic(statePath, { branch, remote, handoffHead: direct ? ref ? head : start : '', origin: ref ? '交接来的提交' : !ahead ? `${base} 的最新提交` : delivery ? `远端 ${remote} 的上一版` : '已有的提交', base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: direct ? given : '', notes: [], pushSeq: 1, pushedSeq: 0, ...verify && { verify }, reworks, triaged, attempt: 0, awaits: direct ? '' : 'report', feedback });
     }
     const { awaits, feedback, origin } = state ?? JSON.parse(readFileSync(statePath, 'utf8'));
     outputs({ route: awaits === 'report' ? 'report' : 'push', feedback, branch, origin: origin ?? '准备分支时的提交', base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')) });
@@ -151,7 +164,8 @@ switch (action) {
     if (verify.head !== state.head) fail(`核验的是 ${verify.head}，不是现在的 ${state.head}`);
     save({ verify });
     const triage = !clean() && state.reworks === 0 && !state.triaged;
-    outputs({ route: triage ? 'triage' : 'pr', text: triage ? openText(verify) : '', clean: clean() });
+    // state 给同一交付的替换运行接着用（只读桥 prior-develop）。
+    outputs({ route: triage ? 'triage' : 'pr', text: triage ? openText(verify) : '', clean: clean(), state: JSON.stringify({ verify, triaged: Boolean(state.triaged || triage), reworks: state.reworks }) });
     break;
   }
   case 'triaged': {
@@ -218,11 +232,11 @@ switch (action) {
     const late = moved(pr.baseTip);
     if (late) { needs.unknown.push(late); save(); }
     if (!delivery) { output('route', 'sign'); break; }
-    const { repo, number, url } = parsePrUrl(state.pr), { mainPath, wordDeviations, counterexamples, waived } = state.verify;
+    const { repo, number, url } = parsePrUrl(state.pr), { mainPath, wordDeviations, counterexamples, waived, numbered } = state.verify;
     const ran = runs => (runs ?? []).map(({ workflow, runId, state }) => ({ workflow, runId, state }));
     save({ attempt: state.attempt + 1 });
     save({ ready: { v: 2, delivery, source: 'canon', runId, attempt: state.attempt, projectId: project, repo, pr: { number, url }, base: state.base, checkedBase: state.approvalBase, head: state.head, method: mergeMethod(),
-      checks: { approvalRuns: ran(approval), checkRuns: ran(check), premergeRuns: ran(premerge), githubHead: state.head }, approvalNeeds: needs, cleanVerify: clean(), mainPath, openDeviations: wordDeviations, openCounterexamples: counterexamples, waivedDeviations: waived,
+      checks: { approvalRuns: ran(approval), checkRuns: ran(check), premergeRuns: ran(premerge), githubHead: state.head }, approvalNeeds: needs, cleanVerify: clean(), mainPath, openDeviations: wordDeviations, openCounterexamples: counterexamples, waivedDeviations: waived, numbered, triaged: Boolean(state.triaged), reworks: state.reworks,
       declinedReason: counterexamples.length ? state.declinedReason ?? '' : '' } });
     outputs({ route: 'ready', result: JSON.stringify(state.ready) });
     break;

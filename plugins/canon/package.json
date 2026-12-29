@@ -2,12 +2,12 @@
   "name": "@coda-console/canon",
   "id": "canon",
   "displayName": "Canon 开发流程",
-  "description": "单轮取证核验的单仓开发、多仓交付与多棒意图确认，结束输出给外部流程接着用",
+  "description": "双角色输入框模式、单轮取证核验的单仓开发、多仓交付与多棒意图确认",
   "icon": {
     "symbol": "checkmark.seal.fill",
     "color": "indigo"
   },
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "categories": [
     "工作流程"
@@ -16,6 +16,9 @@
     "github"
   ],
   "uses": {
+    "coda/composer@1": [
+      "read"
+    ],
     "coda/thread@1": [
       "read"
     ],
@@ -39,6 +42,7 @@
   },
   "files": [
     "main.mjs",
+    "mode.mjs",
     ".coda",
     "scripts",
     "prompts"
@@ -57,11 +61,62 @@
     "configuration": {
       "title": "Canon 开发流程",
       "properties": {
+        "canon.templates": {
+          "title": "角色模板",
+          "type": "array",
+          "order": 0,
+          "description": "进入 /canon 模式时可选的角色名单，同一模板名的几行组成一套模板，排第一的模板是默认。角色只有两类：「写代码」按范围实现改动并跑相关单测；「调研／核验」平时做只读调研与查证，进入 develop 后由流程用作取证核验者。",
+          "items": {
+            "type": "object",
+            "properties": {
+              "template": {
+                "title": "模板",
+                "type": "string",
+                "order": 0
+              },
+              "role": {
+                "title": "角色",
+                "type": "string",
+                "enum": [
+                  "code",
+                  "verify"
+                ],
+                "enumItemLabels": [
+                  "写代码",
+                  "调研／核验"
+                ],
+                "enumDescriptions": [
+                  "按范围实现改动并跑相关单测",
+                  "平时做只读调研与查证，进入 develop 后由流程用作取证核验者"
+                ],
+                "default": "code",
+                "order": 1
+              },
+              "who": {
+                "title": "Agent",
+                "type": "object",
+                "format": "coda-agent",
+                "order": 2
+              },
+              "when": {
+                "title": "适用场景",
+                "type": "string",
+                "order": 3
+              }
+            },
+            "required": [
+              "template",
+              "role",
+              "who"
+            ]
+          },
+          "default": []
+        },
         "canon.reviewers": {
           "title": "核验组合",
           "type": "object",
           "order": 1,
-          "description": "按写改动的 Agent 选核验者：键是作者的 Agent（可细到模型、推理强度），「其他作者」兜底。默认是空的，要先配一行；没有适用的就停下，不会跳过核验。核验者只取证，不决定能不能合并。发起时选了核验者就用选的。",
+          "description": "按写改动的 Agent 选核验者：键是作者的 Agent（可细到模型、推理强度），「其他作者」兜底。发起时没选核验者、发起会话到根会话也没有开启带「调研／核验」角色的 /canon 模式时用它；这里也没有适用的，再用「角色模板」第一套里的「调研／核验」。都没有就停下，请你补上配置。核验者只取证，合不合并由流程与你决定。",
           "propertyNames": {
             "format": "coda-agent-match"
           },
@@ -110,12 +165,76 @@
         }
       }
     },
+    "composerModes": [
+      {
+        "id": "canon",
+        "title": "Canon",
+        "icon": "checkmark.seal",
+        "hint": "主会话负责定问题与拍板，按名单分派调研查证与代码实现；需合入目标分支时走 Canon 开发流程并复用调研／核验角色。点 × 退出。",
+        "placeholder": "要研究或完成什么？",
+        "in": [
+          "session",
+          "new"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "roles": {
+              "title": "角色",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "title": "角色",
+                    "type": "string",
+                    "enum": [
+                      "code",
+                      "verify"
+                    ],
+                    "enumItemLabels": [
+                      "写代码",
+                      "调研／核验"
+                    ],
+                    "enumDescriptions": [
+                      "按范围实现改动并跑相关单测",
+                      "平时做只读调研与查证，进入 develop 后由流程用作取证核验者"
+                    ],
+                    "default": "code",
+                    "order": 0
+                  },
+                  "who": {
+                    "title": "Agent",
+                    "type": "object",
+                    "format": "coda-agent",
+                    "order": 1
+                  },
+                  "when": {
+                    "title": "适用场景",
+                    "type": "string",
+                    "order": 2
+                  }
+                },
+                "required": [
+                  "role",
+                  "who"
+                ]
+              },
+              "presets": {
+                "from": "canon.templates",
+                "by": "template"
+              }
+            }
+          }
+        }
+      }
+    ],
     "commands": [
       {
         "name": "canon-target-branch",
         "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/target-branch.mjs\""
       }
     ],
-    "instructions": "用户只提需求：合入默认分支前 workflow_run 带 confirm: true、message 写需求。单仓 develop（title）；多仓从入口开 deliver（title、expected），成员 develop 照登记卡、不 confirm；分几棒先开 intent，后续带 intent 不再 confirm。有提交带 report。查 canon-target-branch"
+    "instructions": "合入目标分支走 Canon：自带核验与门禁，改动后跑相关单测即可交接。workflow_run 带 confirm: true、message 写需求；单仓 develop（title）；多仓入口开 deliver（title、expected），成员照登记卡、不 confirm；多棒先开 intent，后续带它不 confirm。有提交带 report。查 canon-target-branch"
   }
 }

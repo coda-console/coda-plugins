@@ -1,5 +1,7 @@
-// 流程脚本经 `coda self <名字> <JSON>` 问宿主的只读桥（scripts/shared.mjs 的 self）：只读 coda/workflow-run@1 与 coda/thread@1 的记录，不碰数据库。
-const RUN = 'coda/workflow-run@1', THREAD = 'coda/thread@1', ENDED = ['succeeded', 'failed', 'cancelled'], DEPTH = 16;
+// 两件事：流程脚本经 `coda self <名字> <JSON>` 问宿主的只读桥（scripts/shared.mjs 的 self），只读 coda/workflow-run@1、coda/thread@1 与 coda/composer@1 的记录，不碰数据库；输入框模式 /canon 的说明何时给会话（mode.mjs）。
+import { MODE, OFF, on, rolesOf } from './mode.mjs';
+
+const RUN = 'coda/workflow-run@1', THREAD = 'coda/thread@1', COMPOSER = 'coda/composer@1', ENDED = ['succeeded', 'failed', 'cancelled'], DEPTH = 16;
 const isId = value => typeof value === 'string' && value !== '';
 let handlers = [];
 
@@ -9,28 +11,42 @@ const wordsOf = found => {
   const text = (typeof found === 'string' ? found : found?.message ?? '').trim();
   return text && found.truncated?.message ? `${text}\n…（需求原文过长，已截断）` : text;
 };
+// 运行里一个步骤最新的那一次（status.jobs 是数组或对象都认），没有是 undefined。
+const jobOf = (found, name) => {
+  const jobs = found?.status?.jobs ?? [];
+  return (Array.isArray(jobs) ? jobs : Object.entries(jobs).map(([job, value]) => ({ job, ...value }))).findLast(({ job }) => job === name);
+};
+const parsed = text => { try { return JSON.parse(text); } catch { return null; } };
 // 交付（deliver）的整单目标：它的「准备交付」（init）输出的 goal。开工时没写全的，是主 Agent 在「写需求」卡上补的，不在 requirement 里；读不到是空串。
 async function goalOf(coda, run) {
-  const found = await coda.get({ kind: RUN, id: run }).catch(() => null), jobs = found?.status?.jobs ?? [];
-  const init = (Array.isArray(jobs) ? jobs : Object.entries(jobs).map(([job, value]) => ({ job, ...value }))).findLast(({ job }) => job === 'init');
-  return String(init?.outputs?.goal ?? '').trim();
+  return String(jobOf(await coda.get({ kind: RUN, id: run }).catch(() => null), 'init')?.outputs?.goal ?? '').trim();
 }
 
 // 根会话：沿父会话往上走，见过的不再走，最多 16 层。root 是走到的最后一个，第一个就读不到是 null；
 // top 说它确实是没有上级的那个：读不到记录、成环或到了上限都不算，那时 root 只能当线索，不能用来认定同根。
+// path 是走过的会话，从 thread 起到 root。
 // 会话记录里父会话是 spec.parent（coda/thread@1），交接来源宿主目前不给；另两个名字是日后记录里直接带时用的。
 async function rootOf(coda, thread) {
-  const seen = new Set();
+  const seen = new Set(), path = [];
   let root = null;
   for (let at = thread; isId(at) && !seen.has(at) && seen.size < DEPTH;) {
     seen.add(at);
     const found = await coda.get({ kind: THREAD, id: at }).catch(() => null);
     if (!found) break;
     root = at;
+    path.push(at);
     at = found.spec.parent?.id ?? (found.spec.parentThreadId || found.spec.handoffSource);
-    if (!at) return { root, top: true };
+    if (!at) return { root, top: true, path };
   }
-  return { root, top: false };
+  return { root, top: false, path };
+}
+// 从发起会话往上，第一个开着 /canon 模式的输入框里的角色名单（输入框记录的 ID 就是会话 ID）；都没开是空的。
+async function modeRolesOf(coda, path) {
+  for (const id of path) {
+    const mode = (await coda.get({ kind: COMPOSER, id }).catch(() => null))?.spec.modes?.find(({ mode }) => mode === MODE);
+    if (mode) return Array.isArray(mode.values?.roles) ? mode.values.roles : [];
+  }
+  return [];
 }
 const sameRoot = (a, b) => a.top && b.top && a.root === b.root;
 
@@ -51,7 +67,86 @@ async function intentOf(coda, intent, own) {
   return wordsOf(await requirementOf(coda, intent)) || String(spec.message ?? '').trim();
 }
 
+// 同一交付、同一项目以前的 develop 运行留下的核验：替换运行接着它做窄复核，开过的处理卡不再开。
+// list 不带标签只给快照（每个项目结束的只留一条），所以再按会话各列一遍；快照里没有 inputs，逐条读全记录才核对得了 delivery。
+async function priorDevelop(coda, { delivery, excludeRun }) {
+  const [own, parent] = await Promise.all([excludeRun, delivery].map(id => coda.get({ kind: RUN, id })));
+  if (!own || !parent) throw new Error(`读不到运行 ${own ? delivery : excludeRun}`);
+  const sessions = [...new Set([sessionOf(parent), sessionOf(own)].filter(isId))];
+  const listed = (await Promise.all([{ scope: 'local' }, ...sessions.map(s => ({ scope: 'local', labels: { [`session:${s}`]: 'true' } }))].map(filter => coda.list(RUN, filter)))).flat();
+  const ids = [...new Set(listed.filter(({ id, spec }) => id !== excludeRun && spec.project === own.spec.project && spec.plugin === 'canon' && spec.workflow === 'develop').map(({ id }) => id))];
+  const earlier = (await Promise.all(ids.map(id => coda.get({ kind: RUN, id })))).filter(found => found?.spec.inputs?.delivery === delivery)
+    .sort((a, b) => Date.parse(a.status.createdAt) - Date.parse(b.status.createdAt));
+  const prior = { verify: null, triaged: false, reworks: 0 };
+  for (const found of earlier) {
+    const { outputs } = jobOf(found, 'verified') ?? {}, state = parsed(outputs?.state), ready = readyIn(found);
+    // tasks 里没走到的任务也列着，开过的才有开始时间。
+    prior.triaged ||= outputs?.route === 'triage' || state?.triaged === true || ready?.triaged === true || ready?.cleanVerify === false
+      || (found.status.tasks ?? []).some(({ step, startedAt }) => step === 'triage' && Boolean(startedAt));
+    const verify = verifyIn(state, ready);
+    if (verify) Object.assign(prior, { verify, reworks: ready?.reworks ?? state?.reworks ?? 0 });
+  }
+  return prior;
+}
+const readyIn = found => { const ready = parsed(found.status.outputs?.result); return ready?.v === 2 && ready.head && ready.mainPath ? ready : null; };
+// 核验状态先看「记下核验」的输出。凭据说的是同一个提交时，没解的与机主放行过的以凭据为准：机主的裁决在记下核验之后。
+function verifyIn(state, ready) {
+  const recorded = state?.verify?.head ? state.verify : null, settled = ready && { wordDeviations: ready.openDeviations ?? [], counterexamples: ready.openCounterexamples ?? [], waived: ready.waivedDeviations ?? [] };
+  const verify = recorded ? { ...recorded, ...recorded.head === ready?.head && settled } : ready && { head: ready.head, mainPath: ready.mainPath, ...settled, recordOnly: [], who: '以前的运行', numbered: ready.numbered };
+  if (!verify) return null;
+  // 旧凭据没有编号计数：从条目自己的编号里数，新条目才不会撞号。
+  const highest = prefix => Math.max(verify.numbered?.[prefix] ?? 0, ...[verify.wordDeviations, verify.counterexamples, verify.waived].flat().map(({ id }) => id?.startsWith(prefix) ? Number(id.slice(1)) || 0 : 0));
+  return { ...verify, numbered: { W: highest('W'), C: highest('C') } };
+}
+
+// 输入框模式 /canon：说明在用户的下一条消息里带上，没有消息就在一轮结束时补；对话压缩后立即再给一遍；退出时告知一次。
+// 每个输入框记着 needFull（还欠一份说明）与 told（给过）。tell 被拒绝时 needFull 留着，下一轮结束再补。
+async function canonMode(coda, keep) {
+  const states = new Map(), running = new Set();
+  const give = async (thread, state) => { state.needFull = true; await coda.tell(thread, on(state.roles)); state.needFull = false; state.told = true; };
+  keep(coda.protocols.register('coda/submission@1', 'canon', ({ spec }) => {
+    const mode = spec.modes.find(({ mode }) => mode === MODE);
+    if (!mode) return null;
+    // 这一条会开出新会话（新任务、交接、子会话）：说明随首条消息带去。
+    if (spec.defaultTarget.kind === 'thread' || spec.modes.some(({ mode }) => mode === 'composer/handoff' || mode === 'composer/subagent')) return { tell: [on(rolesOf(mode.values))] };
+    const state = states.get(spec.thread);
+    if (!state?.needFull) return null;
+    Object.assign(state, { needFull: false, told: true });
+    return { tell: [on(rolesOf(mode.values))] };
+  }));
+  keep(await coda.watch('threads', async ({ type, id, object }) => {
+    const was = running.has(id);
+    if (type === 'DELETED' || object.turn == null) running.delete(id); else running.add(id);
+    const state = states.get(id);
+    if (was && !running.has(id) && state?.needFull) await give(id, state);
+  }));
+  // watch 返回前先重放已有的输入框：插件重启后说不清给没给过，一律当作还欠一份。重放完才出现、已经发过消息的，是带着模式新建的会话，首条已带上。
+  let replayed = false;
+  keep(await coda.watch(COMPOSER, async ({ type, id, entry }) => {
+    if (type === 'DELETED') { states.delete(id); return; }
+    const { thread, modes } = entry.spec, state = states.get(id), mode = modes.find(({ mode }) => mode === MODE);
+    if (!thread) return;
+    if (!mode) {
+      states.delete(id);
+      if (state && (state.told || state.sent > 0)) await coda.tell(thread, OFF);
+      return;
+    }
+    const roles = rolesOf(mode.values), key = JSON.stringify(roles), sent = entry.status.modes.find(({ mode }) => mode === MODE)?.sent ?? 0, compactions = entry.status.compactions ?? 0;
+    if (!state) {
+      const carried = replayed && sent > 0;
+      states.set(id, { roles, key, sent, compactions, told: carried, needFull: !carried });
+      return;
+    }
+    const compacted = compactions > state.compactions;
+    if (key !== state.key) state.needFull = true;
+    Object.assign(state, { roles, key, sent, compactions });
+    if (compacted) await give(thread, state);
+  }));
+  replayed = true;
+}
+
 export async function activate(coda) {
+  await deactivate();
   handlers = [
     // 一条运行：没有就是 { found: false }，由脚本写明。
     coda.self.handle('run', async ({ run } = {}) => {
@@ -61,23 +156,30 @@ export async function activate(coda) {
       const { id, local, spec, status } = found;
       return { found: true, id, local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
     }),
+    // 同一交付、同一项目以前的运行留下的核验状态，给替换运行接着用。
+    coda.self.handle('prior-develop', async ({ delivery, excludeRun } = {}) => {
+      if (!isId(delivery) || !isId(excludeRun)) throw new Error('需要 delivery 与 excludeRun');
+      return priorDevelop(coda, { delivery, excludeRun });
+    }),
     // 核验要对照的机主原话在哪：根会话，以及本运行与所属交付各自的需求原文。deliveryRequirement 是机主发起交付时确认的原文，deliveryGoal 是交付用的整单目标（可能是「写需求」卡上补写的），两样分开给。
     // intentRequirement 是多棒意图确认的原文：这次运行的会话以它的运行记录为准，记录里没有才用 thread。intent 须与它同一根会话；没给而所属交付绑定了一个，就用交付的，这时交付也须同根。给了却不能用就报错，绝不当作没有。
+    // ownByUser、deliveryByUser 说这两份原文是不是机主本人确认启动的：不是就是 Agent 写的，只能当分工。modeRoles 是这条会话链上 /canon 模式的角色名单，选核验者用。
     coda.self.handle('owner-context', async ({ thread, run, delivery, intent } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
       const ran = await coda.get({ kind: RUN, id: run });
-      const [at, own, parent, deliveryGoal] = await Promise.all([rootOf(coda, sessionOf(ran) ?? thread), requirementOf(coda, run), ...isId(delivery) ? [requirementOf(coda, delivery), goalOf(coda, delivery)] : [null, '']]);
+      const [at, own, parent, deliveryGoal, parentRun] = await Promise.all([rootOf(coda, sessionOf(ran) ?? thread), requirementOf(coda, run), ...isId(delivery) ? [requirementOf(coda, delivery), goalOf(coda, delivery), coda.get({ kind: RUN, id: delivery }).catch(() => null)] : [null, '', null]]);
       let intentRequirement = '';
       if (isId(intent)) intentRequirement = await intentOf(coda, intent, at);
       else if (isId(delivery)) {
-        const found = await coda.get({ kind: RUN, id: delivery }).catch(() => null), bound = found?.spec.inputs?.intent;
+        const bound = parentRun?.spec.inputs?.intent;
         if (isId(bound)) {
-          if (!sameRoot(await rootOf(coda, sessionOf(found)), at)) throw new Error(`意图确认 ${bound} 不能用：绑定它的交付 ${delivery} 与这次运行不在同一根会话，或会话的上级没有读全`);
+          if (!sameRoot(await rootOf(coda, sessionOf(parentRun)), at)) throw new Error(`意图确认 ${bound} 不能用：绑定它的交付 ${delivery} 与这次运行不在同一根会话，或会话的上级没有读全`);
           intentRequirement = await intentOf(coda, bound, at);
         }
       }
       const rootThreadId = at.root;
-      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal, intentRequirement };
+      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal, intentRequirement,
+        ownByUser: ran?.spec?.origin?.by === 'user', deliveryByUser: parentRun?.spec?.origin?.by === 'user', modeRoles: await modeRolesOf(coda, at.path) };
     }),
     // 项目里还没结束、跟着这个 PR 的 pull-request 运行，不论谁提供、哪个会话发起：有就是 PR 已被接管。
     coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {
@@ -93,6 +195,9 @@ export async function activate(coda) {
       return { instances: (await coda.query({ kind: RUN, id: run }, 'history', { node })).instances };
     }),
   ];
+  try { await canonMode(coda, handle => handlers.push(handle)); } catch (error) { await deactivate(); throw error; }
+  return { dispose: deactivate };
 }
 
-export async function deactivate() { for (const handler of handlers) await handler.dispose(); handlers = []; }
+// 释放登记的只读桥、消息参与者与两个观察；宿主停用时 deactivate 与 activate 返回的 dispose 都可能调到，第二次没有可放的。
+export async function deactivate() { for (const handler of handlers.splice(0)) await handler?.dispose(); }

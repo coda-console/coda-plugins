@@ -18,7 +18,7 @@
       <coda:input name="handoffRef" label="交接引用" default="" description="已有提交时给，与交接提交成对。先把提交推到这个引用：多仓交付的成员是 refs/heads/delivery/&lt;交付&gt;/&lt;提交&gt;，单仓是 refs/heads/canon/handoff/&lt;提交&gt;" />
       <coda:input name="handoffHead" label="交接提交" default="" description="40 位小写提交号，须是交接引用指向的提交。多仓与单仓都从它开流程的分支，再带 report 就跳过「交上改动」" />
       <coda:input name="base" label="目标分支" default="" description="留空用设置里的合并目标分支，再没有就用仓库默认分支" />
-      <coda:input name="reviewer" label="核验者" type="agent" description="不选按设置「核验组合」；两处都没有适用的就停下" />
+      <coda:input name="reviewer" label="核验者" type="agent" description="不选就依次用 /canon 模式的「调研／核验」角色、设置「核验组合」、「角色模板」；都没有适用的就停下" />
       <coda:input name="report" label="改动汇报" default="" description="可选：分支已有新提交时直接传入三节汇报（须含「### 自报未做与未验」），合规时跳过「交上改动」任务" />
     </extensionElements>
     <startEvent id="start" />
@@ -102,6 +102,7 @@
       <extensionElements>
         <coda:env name="REVIEWER" value="=inputs.reviewer" />
         <coda:env name="REVIEWERS" value="=vars.canon.reviewers" />
+        <coda:env name="TEMPLATES" value="=vars.canon.templates" />
         <coda:env name="SESSION" value="=github.event.coda.session" />
         <coda:env name="SESSION_AGENT_IMPL" value="=github.event.coda.sessionAgentImpl" />
         <coda:env name="DELIVERY" value="=inputs.delivery" />
@@ -114,7 +115,7 @@
     <sequenceFlow id="verify-record" sourceRef="verify" targetRef="verified" />
     <scriptTask id="verified" name="记下核验" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
-        <coda:output name="route" /><coda:output name="text" /><coda:output name="clean" />
+        <coda:output name="route" /><coda:output name="text" /><coda:output name="clean" /><coda:output name="state" />
       </extensionElements>
       <script>node "${CODA_PLUGIN_PATH}/scripts/develop.mjs" verified</script>
     </scriptTask>

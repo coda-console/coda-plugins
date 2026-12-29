@@ -44,6 +44,14 @@ export const trySelf = (name, input) => {
 };
 // 核验与开场都问的背景：根会话、各层需求原文与核实过的意图确认（intent 不能用时这一步失败，原因由只读桥写明）。
 export const ownerContext = ({ intent = '', delivery = '' }) => self('owner-context', { thread: process.env.CODA_THREAD_ID ?? '', run: process.env.GITHUB_RUN_ID, delivery, intent });
+// 所属交付（self run 读到的）能不能收这条 develop：本机进行中的 canon/deliver，且与现在这一代相符。说得过去是空串，否则是原因。
+// 代际看它「准备交付」输出的 v；2.0.0 的还没有 v，从它声明的输入认：有 intent、没有上一代的 noProtectedChanges。
+export function parentProblem(found, delivery) {
+  if (!found?.local || found.plugin !== 'canon' || found.workflow !== 'deliver' || !['waiting', 'running'].includes(found.state)) return `交付 ${delivery} 不是本机进行中的 canon/deliver 运行`;
+  const jobs = found.status?.jobs ?? [], init = Array.isArray(jobs) ? jobs.findLast(({ job }) => job === 'init') : jobs.init, inputs = found.spec?.inputs ?? {}, made = init?.outputs ?? {};
+  const fits = Object.hasOwn(made, 'v') ? String(made.v) === '2' : Object.hasOwn(inputs, 'intent') && !Object.hasOwn(inputs, 'noProtectedChanges');
+  return fits ? '' : `交付 ${delivery} 与现在的 canon/develop 不是同一代（它${Object.hasOwn(made, 'v') ? `是第 ${made.v || '?'} 代` : '由旧版 canon 发起'}，这里要第 2 代），没有开分支：放弃那次交付，用现在的版本重新发起 canon/deliver，再从它开各仓的 develop`;
+}
 // 本运行一个节点最新实例的失败原因与它调用的子运行；读不到时 error 为空。
 export const lastFailure = node => {
   const last = trySelf('node-history', { run: process.env.GITHUB_RUN_ID, node })?.instances?.at(-1);

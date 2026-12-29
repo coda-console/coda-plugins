@@ -30,18 +30,25 @@ const TOOLS = {
 if (args[0] === 'resources') { say('title  核验者甲'); process.exit(0); }
 if (args[0] !== 'self') no('替身没有这个命令');
 const input = JSON.parse(args[2]);
+// 真跑只读桥（main.mjs）：会话、输入框与运行的记录、需求原文都由用例写在这个世界里。运行记录可以只写 found 那一层的字段，这里补齐成宿主的样子。
+const record = found => found && { ...found, spec: { project: found.project, plugin: found.plugin ?? undefined, workflow: found.workflow, ...found.spec }, status: { state: found.state, ...found.status } };
+const bridge = () => import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(async ({ activate }) => {
+  const handlers = {}, nothing = { dispose() {} };
+  await activate({ self: { handle: (name, handler) => { handlers[name] = handler; return nothing; } }, protocols: { register: () => nothing }, watch: async () => nothing, tell: async () => {},
+    // 与宿主一样：不带标签只有快照（进行中的，与每个项目最后结束的一条），带会话标签是那个会话的；摘要里都没有 inputs。
+    list: async (kind, { labels } = {}) => {
+      const all = Object.values(world.runs).map(record), ended = run => ['succeeded', 'failed', 'cancelled'].includes(run.status.state);
+      const found = labels ? all.filter(run => labels['session:' + run.spec.origin?.session] === 'true') : all.filter(run => !ended(run) || run === all.filter(other => ended(other) && other.spec.project === run.spec.project).at(-1));
+      return found.map(({ id, spec: { inputs, ...spec }, status: { state } }) => ({ id, spec, status: { state } }));
+    },
+    get: async ({ kind, id }) => (kind === 'coda/workflow-run@1' ? record(world.runs[id]) : (kind === 'coda/thread@1' ? world.threads : world.composers)?.[id]) ?? null,
+    query: async ({ id }) => { if (!Object.hasOwn(world.requirements, id)) throw new Error('读不到'); return { message: world.requirements[id] }; } });
+  say(await handlers[args[1]](input));
+}).catch(error => no(error.message));
 if (args[1] === 'run') say(world.runs[input.run] ?? { found: false });
-else if (args[1] === 'owner-context') {
-  // threads 给了就真跑只读桥（main.mjs）：会话与运行的记录、需求原文都由用例写在这个世界里。
-  if (!world.threads) say(world.context);
-  else import(process.env.CODA_PLUGIN_PATH + '/main.mjs').then(async ({ activate }) => {
-    const handlers = {};
-    await activate({ self: { handle: (name, handler) => { handlers[name] = handler; return { dispose() {} }; } }, list: async () => [],
-      get: async ({ kind, id }) => (kind === 'coda/thread@1' ? world.threads : world.runs)[id] ?? null,
-      query: async ({ id }) => { if (!Object.hasOwn(world.requirements, id)) throw new Error('读不到'); return { message: world.requirements[id] }; } });
-    say(await handlers['owner-context'](input));
-  }).catch(error => no(error.message));
-}
+// threads 给了就真跑，没给就用用例直接写好的 context。
+else if (args[1] === 'owner-context') { if (world.threads) bridge(); else say(world.context); }
+else if (args[1] === 'prior-develop') { if (world.priorFails) no('断网'); else bridge(); }
 else if (args[1] === 'pull-request-runs') say({ runs: world.followers[input.url] ?? [] });
 else if (args[1] === 'node-history') say({ instances: world.history[input.node] ?? [] });
 else no('未知：' + args[1]);`,
@@ -92,8 +99,8 @@ export function world(t, over = {}) {
   writeFileSync(at('calls'), '');
   const read = () => JSON.parse(readFileSync(at('world.json'), 'utf8'));
   const change = edit => { const now = read(); edit(now); writeFileSync(at('world.json'), JSON.stringify(now)); };
-  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, api: {}, threads: null, requirements: {}, answers: [], prompts: [], merge: '',
-    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '' }, ...over }));
+  writeFileSync(at('world.json'), JSON.stringify({ runs: {}, followers: {}, history: {}, prs: {}, checks: {}, api: {}, threads: null, composers: {}, requirements: {}, answers: [], prompts: [], merge: '',
+    context: { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种型号都要支持', deliveryRequirement: '', deliveryGoal: '', intentRequirement: '', ownByUser: true, deliveryByUser: true, modeRoles: [] }, ...over }));
   // 测试可能就跑在 Coda 的流程步骤里：不沿用外面的开工来历、设置与会话。
   const env = { ...process.env, PATH: `${at('bin')}:${process.env.PATH}`, WORLD: at('world.json'), CALLS: at('calls'), ORIGIN: at('origin.git'), CODA_ARTIFACTS: at('artifacts'), RUNNER_TEMP: at('tmp'), CODA_PLUGIN_PATH: PLUGIN,
     GITHUB_OUTPUT: at('outputs'), GITHUB_STEP_SUMMARY: at('summary'), GITHUB_RUN_ID: RUN, CODA_THREAD_ID: 'thread-1', CODA_PLUGIN_SETTINGS: '{}', CODA_RUN_START: 'user', RETRY_SECONDS: '0.01', EVERY: '0.01',

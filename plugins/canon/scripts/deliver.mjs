@@ -189,7 +189,7 @@ switch (action) {
   case 'init':
     if (env.INTENT) ownerContext({ intent: env.INTENT });
     save({ plan: { ...ledger.plan, expected: names(env.EXPECTED), reviewer: json('REVIEWER') } });
-    outputs({ title: env.TITLE, goal: env.GOAL });
+    outputs({ title: env.TITLE, goal: env.GOAL, v: '2' });
     break;
   // 冻结环境的改动清单：不合规范直接失败，不当作没有改动。
   case 'environment': {
