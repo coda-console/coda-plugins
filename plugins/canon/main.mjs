@@ -9,6 +9,12 @@ const wordsOf = found => {
   const text = (typeof found === 'string' ? found : found?.message ?? '').trim();
   return text && found.truncated?.message ? `${text}\n…（需求原文过长，已截断）` : text;
 };
+// 交付（deliver）的整单目标：它的「准备交付」（init）输出的 goal。开工时没写全的，是主 Agent 在「写需求」卡上补的，不在 requirement 里；读不到是空串。
+async function goalOf(coda, run) {
+  const found = await coda.get({ kind: RUN, id: run }).catch(() => null), jobs = found?.status?.jobs ?? [];
+  const init = (Array.isArray(jobs) ? jobs : Object.entries(jobs).map(([job, value]) => ({ job, ...value }))).findLast(({ job }) => job === 'init');
+  return String(init?.outputs?.goal ?? '').trim();
+}
 
 // 根会话：沿父会话往上走，见过的不再走，最多 16 层；第一个就读不到是 null。
 // 会话记录里父会话是 spec.parent（coda/thread@1），交接来源宿主目前不给；另两个名字是日后记录里直接带时用的。
@@ -35,11 +41,11 @@ export async function activate(coda) {
       const { id, local, spec, status } = found;
       return { found: true, id, local, project: spec.project, plugin: spec.plugin ?? null, workflow: spec.workflow, state: status.state, spec, status, requirement: await requirementOf(coda, run) };
     }),
-    // 核验要对照的机主原话在哪：根会话，以及本运行与所属交付各自的需求原文。
+    // 核验要对照的机主原话在哪：根会话，以及本运行与所属交付各自的需求原文。deliveryRequirement 是机主发起交付时确认的原文，deliveryGoal 是交付用的整单目标（可能是「写需求」卡上补写的），两样分开给。
     coda.self.handle('owner-context', async ({ thread, run, delivery } = {}) => {
       if (!isId(run)) throw new Error('需要 run');
-      const [rootThreadId, own, parent] = await Promise.all([rootOf(coda, thread), requirementOf(coda, run), isId(delivery) ? requirementOf(coda, delivery) : null]);
-      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent) };
+      const [rootThreadId, own, parent, deliveryGoal] = await Promise.all([rootOf(coda, thread), requirementOf(coda, run), ...isId(delivery) ? [requirementOf(coda, delivery), goalOf(coda, delivery)] : [null, '']]);
+      return { rootThreadId, rootThreadRef: rootThreadId ? `coda://threads/${rootThreadId}` : null, requirement: wordsOf(own), deliveryRequirement: wordsOf(parent), deliveryGoal };
     }),
     // 项目里还没结束、跟着这个 PR 的 pull-request 运行，不论谁提供、哪个会话发起：有就是 PR 已被接管。
     coda.self.handle('pull-request-runs', async ({ project, url } = {}) => {

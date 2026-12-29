@@ -61,7 +61,17 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   threads.root = { spec: {} };
   requirements.run = { message: ' 五种都要 ' };
   requirements.delivery = { message: '整个环境的需求', truncated: { message: true } };
-  assert.deepEqual(await context({ thread: 'child', run: 'run', delivery: 'delivery' }), { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种都要', deliveryRequirement: '整个环境的需求\n…（需求原文过长，已截断）' });
+  assert.deepEqual(await context({ thread: 'child', run: 'run', delivery: 'delivery' }), { rootThreadId: 'root', rootThreadRef: 'coda://threads/root', requirement: '五种都要', deliveryRequirement: '整个环境的需求\n…（需求原文过长，已截断）', deliveryGoal: '' });
+  // 交付开工时没写需求、在「写需求」卡补的整单目标单独给，不冒充机主发起时的原文；jobs 是数组或对象都认，取最新的「准备交付」。
+  requirements.blank = { message: '' };
+  const jobs = [{ job: 'init', outputs: { goal: '旧的' } }, { job: 'ready', outputs: {} }, { job: 'init', outputs: { title: '跨仓', goal: ' 接口兼容旧客户端 ' } }];
+  for (const [shape, expected] of [[jobs, '接口兼容旧客户端'], [{ init: jobs[2] }, '接口兼容旧客户端'], [[{ job: 'init' }], ''], [undefined, '']]) {
+    runs.blank = { id: 'blank', local: true, spec: {}, status: { state: 'running', jobs: shape } };
+    const { deliveryRequirement, deliveryGoal, requirement } = await context({ thread: 'child', run: 'run', delivery: 'blank' });
+    assert.deepEqual([requirement, deliveryRequirement, deliveryGoal], ['五种都要', '', expected]);
+  }
+  runs.blank = new Error('没有权限');
+  assert.equal((await context({ thread: 'child', run: 'run', delivery: 'blank' })).deliveryGoal, '');
   threads.root.spec.parent = { id: 'child' };
   assert.equal((await context({ thread: 'child', run: 'run' })).rootThreadId, 'root', '成环停在最后一个没见过的');
   for (let i = 0; i < 30; i++) threads[`t${i}`] = { spec: { parent: { id: `t${i + 1}` } } };
@@ -69,7 +79,7 @@ test('只读桥：owner-context 沿父会话找根，防环、至多 16 层；�
   assert.equal((await context({ thread: 't0', run: 'run' })).rootThreadId, 't15');
   assert.equal(reads.length, 16);
   threads.lost = new Error('没有权限');
-  assert.deepEqual(await context({ thread: 'lost', run: 'none' }), { rootThreadId: null, rootThreadRef: null, requirement: '', deliveryRequirement: '' });
+  assert.deepEqual(await context({ thread: 'lost', run: 'none' }), { rootThreadId: null, rootThreadRef: null, requirement: '', deliveryRequirement: '', deliveryGoal: '' });
   assert.equal((await context({ run: 'run' })).rootThreadId, null, '定时等没有会话的运行');
   await assert.rejects(context({ thread: 'child' }), /需要 run/);
 

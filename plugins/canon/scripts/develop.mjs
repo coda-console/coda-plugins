@@ -22,6 +22,10 @@ const expected = () => ({ url: state.pr, base: state.base, head: state.head });
 const runLink = `coda://workflow-runs/${runId}`;
 const clean = () => isClean(state);
 const noted = answer => String(answer?.note ?? '').trim();
+// 交回修改时写的说明，留给核验者对照。这一步被重跑时不重复记。
+const notesWith = answer => { const text = noted(answer); return text && text !== state.notes.at(-1) ? [...state.notes, text] : state.notes; };
+// 每次交回改动是一轮推送：pushSeq 是现在这一轮，pushedSeq 是已推上去并落盘的那一轮。从已推的往下数，记这一步被重跑也还是同一轮。
+const nextPush = () => ({ pushSeq: state.pushedSeq + 1 });
 const unprotected = answer => answer?.options?.noProtectedChanges === true;
 
 // PR 正文与批准卡共用的一份，最上面是要机主先看的。只留档的（recordText）只进 PR 正文。
@@ -48,12 +52,14 @@ switch (action) {
     git('fetch', '--quiet', 'origin', ref || base);
     if (ref && git('rev-parse', 'FETCH_HEAD') !== head) fail(`${ref} 的提交不是 handoffHead ${head}`);
     if (tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`) === null) git('branch', '--no-track', branch, 'FETCH_HEAD');
-    if (!state) saveAtomic(statePath, { branch, base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: '', notes: [], noProtectedChanges: false, reworks: 0, triaged: false, attempt: 0, awaits: 'report', feedback: '' });
+    if (!state) saveAtomic(statePath, { branch, base, delivery, title: env.TITLE ?? '', head: '', pr: '', report: '', notes: [], pushSeq: 1, pushedSeq: 0, noProtectedChanges: false, reworks: 0, triaged: false, attempt: 0, awaits: 'report', feedback: '' });
     outputs({ branch, base, repo: dirname(git('rev-parse', '--path-format=absolute', '--git-common-dir')), handed: Boolean(ref), policy: Boolean(currentPolicy()?.until) && !delivery });
     break;
   }
   // 每次交回改动都从这里走。汇报不全、分支上没有新提交就交回去；推上去的是新提交时，核验后选的「已修改」才算一次返工。
   case 'push': {
+    // 这一轮已经推上去并落盘、出口还没记下就中断后重跑：照原出口去检查。没推过的一轮（交回改动的步骤会开新的一轮）往下照常核对。
+    if (state.pushedSeq === state.pushSeq && state.head) { outputs({ route: 'checks', feedback: '', head: state.head }); break; }
     const back = (text, route = state.awaits === 'report' ? 'report' : 'fix') => { ask(text); outputs({ route, feedback: text }); process.exit(0); };
     if (state.awaits === 'report') {
       const answer = json('REPORT', {});
@@ -68,7 +74,7 @@ switch (action) {
     // 流程自己的分支：主 Agent 可能变基过，所以强推。
     git('push', '--quiet', '--force', '--no-follow-tags', 'origin', `${head}:refs/heads/${branch}`);
     const { pendingRework, reworks } = state, reworked = pendingRework && pendingRework !== head;
-    save({ head, awaits: '', feedback: '', reworks: reworks + (reworked ? 1 : 0), pendingRework: reworked ? null : pendingRework,
+    save({ head, pushedSeq: state.pushSeq, awaits: '', feedback: '', reworks: reworks + (reworked ? 1 : 0), pendingRework: reworked ? null : pendingRework,
       title: state.title || git('log', '--reverse', '--format=%s', `FETCH_HEAD..${head}`).split('\n')[0] });
     outputs({ route: 'checks', feedback: '', head });
     break;
@@ -82,7 +88,7 @@ switch (action) {
   // 「修改后答复」：说明留给核验者对照。
   case 'fixed': {
     const answer = json('ANSWER', {});
-    save({ notes: [...state.notes, ...noted(answer) ? [noted(answer)] : []], noProtectedChanges: unprotected(answer) });
+    save({ ...nextPush(), notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
     break;
   }
   // 开 PR 或更新正文，再说接下来做什么：现在的提交还没核验就去核验。
@@ -114,7 +120,7 @@ switch (action) {
   case 'triaged': {
     const answer = json('ANSWER', {}), { verify } = state, again = feedback => outputs({ route: 'triage', feedback });
     if (answer.choice === 'fixed') {
-      save({ triaged: true, pendingRework: state.head, notes: [...state.notes, ...noted(answer) ? [noted(answer)] : []], noProtectedChanges: unprotected(answer) });
+      save({ ...nextPush(), triaged: true, pendingRework: state.head, notes: notesWith(answer), noProtectedChanges: unprotected(answer) });
       outputs({ route: 'push', feedback: '' });
     } else if (answer.choice === 'declined') {
       if (verify.wordDeviations.length) again('主控无权单方放宽机主原话；确需放宽原话请选『请机主裁决原话分歧』，否则请补齐实现。');
@@ -144,7 +150,7 @@ switch (action) {
   // 单仓的设备验收：通过绑定当前提交。
   case 'accepted': {
     const answer = json('DEVICE', {}), changed = json('PREVIEW', {});
-    if (changed.choice === 'changed') { save({ notes: [...state.notes, noted(changed)], noProtectedChanges: false }); output('route', 'push'); break; }
+    if (changed.choice === 'changed') { save({ ...nextPush(), notes: notesWith(changed), noProtectedChanges: false }); output('route', 'push'); break; }
     if (!byOwner(answer)) fail('设备验收只认机主本人的答复');
     if (answer.choice === 'yes') { save({ deviceHead: state.head }); output('route', 'gates'); break; }
     ask(`设备验收不通过（提交 ${state.head}）。${attached(answer) ? `\n${attached(answer)}` : ''}`);

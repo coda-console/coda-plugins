@@ -20,7 +20,7 @@
     <sequenceFlow id="brief-needed" sourceRef="brief-choice" targetRef="brief" />
     <userTask id="brief" name="写需求" coda:wake="false" coda:noteLabel="第一行需求名，空一行后是目标与完成标准">
       <documentation>用户在这个会话里开了环境交付：一个需求跨几个仓库，各仓单独开发与核验，一起批准合并。
-把和用户聊定的需求写下来，备注第一行是需求名，空一行后写目标与完成标准，保留用户的原话。各仓的核验者以它为准。
+把和用户聊定的需求写下来，备注第一行是需求名，空一行后写目标与完成标准，保留用户的原话。各仓的核验者会拿它当整单目标对照，但仍以用户的原话为准。
 {{if run.message = "" then "" else "发起时带的需求：\n" + run.message}}
 {{if brief-result.feedback = null then "" else brief-result.feedback}}</documentation>
       <extensionElements>

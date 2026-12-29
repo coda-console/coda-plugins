@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
+import { activate, deactivate } from '../../../plugins/canon/main.mjs';
 import { agent, DELIVERY, later, repository, RUN, walk, world } from './engine.mjs';
 
 const REPORT = '### 做了什么\n- 支持了五种型号\n### 需要你知道\n无\n### 自报未做与未验\n型号 E 没有实机验过';
@@ -234,8 +235,8 @@ test('交付成员：从交接提交开分支，门禁后交出 memberReady，�
   const [first, second] = seen;
   // 核验者两段都拿到：整单需求只作背景，本仓分工定范围；复核时也一样。
   for (const { prompt } of f.w.read().prompts) {
-    assert.match(prompt, /整单需求：[\s\S]*只作背景[\s\S]*api 加字段，app 支持五种型号[\s\S]*本仓分工：[\s\S]*判定范围的依据[\s\S]*只做 app 里的五种型号/);
-    assert.match(prompt, /只对本仓分工范围内应做的事判定 `wordDeviations`[\s\S]*没有违背整单目标和机主在根会话里的原话。明确归其他成员仓的工作不算本仓偏离/);
+    assert.match(prompt, /整单需求：机主发起交付时确认的原文[\s\S]*只作背景[\s\S]*api 加字段，app 支持五种型号[\s\S]*本仓分工：[\s\S]*判定范围的依据[\s\S]*只做 app 里的五种型号/);
+    assert.match(prompt, /只对本仓分工范围内应做的事判定 `wordDeviations`[\s\S]*没有违背整单目标、跨仓约束[\s\S]*和机主在根会话里的原话。明确归其他成员仓的工作不算本仓偏离/);
   }
   assert.match(f.w.read().prompts[0].prompt, /应有数量只数本仓分工范围内的/);
   assert.deepEqual([first.v, first.source, first.delivery, first.runId, first.projectId, first.repo, first.pr.number, first.base, first.head, first.method], [1, 'canon', DELIVERY, RUN, 'p-app', 'github.com/acme/app', 1, 'main', head, 'squash']);
@@ -247,6 +248,60 @@ test('交付成员：从交接提交开分支，门禁后交出 memberReady，�
     ['引用与提交不符', { handoffHead: 'c'.repeat(40) }, /交接引用须是/],
     ['交付不在', { delivery: 'nope' }, /不是本机进行中的 canon\/deliver/],
   ]) await t.test(name, async () => { await assert.rejects(f.go(answers, { inputs: { ...inputs, ...over } }), why); });
+});
+
+test('推送落盘后中断、重跑「推送改动」：照原出口去检查，不把刚交上的提交当成没有新提交退回', async t => {
+  const resolved = block({ resolutions: [{ id: 'W1', status: 'resolved', evidence: '五种都有了' }] }), pushes = result => result.context.push.route;
+  const f = setup(t, { policy: true, answers: [block({ wordDeviations: [deviation] }), resolved] });
+  const result = await f.go({ triage: [f.work({ choice: 'fixed', note: '补了 D、E' })] }, { replay: ['push', 'push', 'triaged'] });
+  assert.deepEqual([result.end, result.times('push'), result.times('report'), result.times('fix'), result.times('verify'), pushes(result)], ['done', 2, 1, 0, 2, 'checks']);
+  const { reworks, notes } = f.w.artifact('develop');
+  assert.deepEqual([reworks, notes], [1, ['补了 D、E']], '返工与说明都只记一次');
+
+  // 真没交新提交的照样退回：第一次交回没有提交、处理卡与修改卡都忘了提交。
+  const g = setup(t, { policy: true, answers: [block({ wordDeviations: [deviation] }), resolved] });
+  const lazy = await g.go({ report: [{ choice: 'done', note: REPORT }, g.work()], triage: [{ choice: 'fixed', note: '忘了提交' }], fix: [{ choice: 'done', note: '还是忘了' }, g.work({ note: '这次提交了' })] },
+    { replay: ['push', 'push', 'push', 'push', 'push', 'triaged', 'fixed', 'fixed'] });
+  assert.deepEqual([lazy.end, lazy.times('push'), lazy.times('report'), lazy.times('fix'), pushes(lazy)], ['done', 5, 2, 2, 'checks']);
+  assert.match(lazy.cards('report')[1].text, /没有比 main 新的提交/);
+  for (const card of lazy.cards('fix')) assert.match(card.text, /没有新的提交/);
+  assert.deepEqual([g.w.artifact('develop').reworks, g.w.artifact('develop').notes], [1, ['忘了提交', '还是忘了', '这次提交了']]);
+
+  // 设备验收前又改了代码也是新的一轮。
+  const h = setup(t, { answers: [block(), block()] });
+  const device = await h.go({ preview: [{ choice: 'changed', note: '改了安装脚本' }, { choice: 'installed', note: '装好了' }], fix: [h.work()], device: [{ choice: 'yes' }], approve: [{ choice: 'merge' }] }, { inputs: { title: '改按钮', devices: true }, replay: ['accepted', 'push', 'push', 'push'] });
+  assert.deepEqual([device.end, device.times('push'), device.times('fix')], ['done', 3, 1]);
+  assert.match(device.cards('fix')[0].text, /没有新的提交/);
+  assert.equal(h.w.artifact('develop').notes.filter(text => text === '改了安装脚本').length, 1);
+});
+
+test('交付开工时没写需求、在「写需求」卡补的整单目标也给成员的核验者，并与机主发起时的原文分开标明', async t => {
+  // 交付真走一遍「写需求」，它的「准备交付」输出就是只读桥要读的记录。
+  const parent = world(t, { runs: { [RUN]: { found: true, id: RUN, project: 'p-env' } } });
+  const { context: { init } } = await walk(parent, 'deliver', { message: '', answers: { brief: [{ choice: 'start', note: '跨仓需求\n\napi 加字段，接口兼容旧客户端' }], collect: [{ choice: 'stop' }] }, actions: { 'session-environment-changes': () => { throw new Error('没有本机会话'); } } });
+  assert.equal(init.goal, 'api 加字段，接口兼容旧客户端');
+  const handlers = new Map(), said = { [RUN]: '只做 app 里的五种型号', [DELIVERY]: '' };
+  await activate({ self: { handle: (name, handler) => { handlers.set(name, handler); return { dispose() {} }; } }, query: async ({ id }) => ({ message: said[id] }), list: async () => [],
+    get: async ({ kind, id }) => kind === 'coda/thread@1' ? { spec: {} } : id === DELIVERY ? { id, spec: {}, status: { state: 'running', jobs: [{ job: 'init', outputs: init }] } } : null });
+  t.after(deactivate);
+  const deliver = { found: true, id: DELIVERY, local: true, project: 'p-env', plugin: 'canon', workflow: 'deliver', state: 'running', spec: {}, status: {} };
+  const promptOf = async () => {
+    const context = await handlers.get('owner-context')({ thread: 'root', run: RUN, delivery: DELIVERY });
+    const f = setup(t, { answers: [block()], runs: { [DELIVERY]: deliver }, context });
+    await f.go({ deliver: [() => { f.w.change(now => { Object.assign(Object.values(now.prs)[0], { state: 'MERGED', headRefOid: f.ready().head, mergeCommit: { oid: 'e'.repeat(40) } }); }); return { choice: 'acknowledge-merged' }; }] }, { inputs: { title: '五种型号', delivery: DELIVERY }, message: said[RUN] });
+    return f.w.read().prompts[0].prompt;
+  };
+  const added = await promptOf();
+  assert.match(added, /所属多仓交付在「写需求」卡补写的整单目标与完成标准：不是机主发起时的原文[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：[\s\S]*只做 app 里的五种型号[\s\S]*只对本仓分工范围内应做的事判定/);
+  assert.doesNotMatch(added, /整单需求：机主发起交付时确认的原文|机主确认过的需求原文/);
+  // 发起时写了原文、卡上又整理过：两段都给，整理的不能放宽原文。
+  said[DELIVERY] = '两个仓一起改';
+  assert.match(await promptOf(), /整单需求：机主发起交付时确认的原文[\s\S]*两个仓一起改[\s\S]*「写需求」卡整理的整单目标与完成标准：[\s\S]*不得放宽机主确认的原文与根会话原话[\s\S]*接口兼容旧客户端[\s\S]*本仓分工：/);
+  // 发起时就写全了：目标就是那段原文，只给一次。
+  said[DELIVERY] = init.goal;
+  const same = await promptOf();
+  assert.equal(same.split(init.goal).length, 2);
+  assert.doesNotMatch(same, /「写需求」卡/);
 });
 
 test('没有会话设置的 PR 被别的 pull-request 运行接管时停下，不替用户取消', async t => {
